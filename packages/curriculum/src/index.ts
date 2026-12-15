@@ -1,0 +1,26 @@
+export {
+  CurriculumSchema,
+  LESSON_ID_PATTERN,
+  LessonKindSchema,
+  LessonSchema,
+  LessonStatusSchema,
+  MILESTONE_ID_PATTERN,
+  MilestoneSchema,
+  REMEDIAL_STAGE_ID,
+  SLUG_PATTERN,
+  STAGE_ID_PATTERN,
+  StageSchema,
+  type Curriculum,
+  type Lesson,
+  type LessonKind,
+  type LessonStatus,
+  type Milestone,
+  type Stage,
+} from './schema.ts';
+export {
+  expectedStageSlug,
+  lessonSlugPrefix,
+  validateCurriculum,
+  type CurriculumIssue,
+  type CurriculumValidationResult,
+} from './validate.ts';

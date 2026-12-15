@@ -1,0 +1,95 @@
+import { execFile } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
+import { afterAll, describe, expect, it } from 'vitest';
+import { transaction } from '../src/db/database.ts';
+import { acquireInstanceLock, InstanceLockError } from '../src/db/instance-lock.ts';
+
+const dir = mkdtempSync(join(tmpdir(), 'agent-core-node-test-'));
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+describe('事务', () => {
+  it('SQLite 已经自己回滚时，调用方拿到的是原始错误', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+    db.exec('INSERT INTO t VALUES (1)');
+    expect(() =>
+      transaction(db, () => {
+        db.exec('INSERT OR ROLLBACK INTO t VALUES (1)');
+      }),
+    ).toThrow(/UNIQUE constraint failed/);
+    expect(db.isTransaction).toBe(false);
+  });
+
+  it('出错时回滚全部写入', () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+    expect(() =>
+      transaction(db, () => {
+        db.exec('INSERT INTO t VALUES (1)');
+        throw new Error('中途失败');
+      }),
+    ).toThrow('中途失败');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()).toEqual({ n: 0 });
+  });
+});
+
+describe('独占数据文件', () => {
+  it('同一个数据文件第二次加锁失败，释放后可以再次加锁', () => {
+    const dbPath = join(dir, 'a.db');
+    const first = acquireInstanceLock(dbPath);
+    expect(() => acquireInstanceLock(dbPath)).toThrow(InstanceLockError);
+    first.release();
+    acquireInstanceLock(dbPath).release();
+  });
+
+  it('不同的数据文件互不影响', () => {
+    const a = acquireInstanceLock(join(dir, 'b.db'));
+    const b = acquireInstanceLock(join(dir, 'c.db'));
+    a.release();
+    b.release();
+  });
+});
+
+const run = promisify(execFile);
+const child = new URL('./lock-child.ts', import.meta.url).pathname;
+
+describe('独占数据文件：跨进程', () => {
+  it('两个进程同时加锁，恰好一个成功（连续 10 次）', async () => {
+    for (let round = 0; round < 10; round += 1) {
+      const dbPath = join(dir, `race-${round}.db`);
+      const results = await Promise.all([
+        run(process.execPath, [child, dbPath, '1500']),
+        run(process.execPath, [child, dbPath, '1500']),
+      ]);
+      const outputs = results.map((result) => result.stdout.trim());
+      expect(
+        outputs.filter((output) => output === 'locked'),
+        `第 ${round + 1} 次：${outputs.join(' / ')}`,
+      ).toHaveLength(1);
+      expect(outputs.find((output) => output !== 'locked')).toContain('正被另一个实例使用');
+    }
+  }, 60_000);
+
+  it('锁文件只读时报错，不会假装拿到了锁', () => {
+    const dbPath = join(dir, 'readonly.db');
+    writeFileSync(`${dbPath}.lock`, '');
+    chmodSync(`${dbPath}.lock`, 0o444);
+    expect(() => acquireInstanceLock(dbPath)).toThrow(/只读/);
+  });
+
+  it('锁文件损坏时说明是损坏，不说成被占用', () => {
+    const dbPath = join(dir, 'corrupt.db');
+    writeFileSync(`${dbPath}.lock`, 'not a sqlite file '.repeat(20));
+    expect(() => acquireInstanceLock(dbPath)).toThrow(/已损坏/);
+  });
+
+  it('锁文件的位置是目录时给出中文说明', () => {
+    const dbPath = join(dir, 'dir-as-lock.db');
+    mkdirSync(`${dbPath}.lock`);
+    expect(() => acquireInstanceLock(dbPath)).toThrow(/无法打开锁文件/);
+  });
+});

@@ -1,0 +1,96 @@
+import type { IncomingMessage } from 'node:http';
+import type { App } from '../app.ts';
+import { now } from '../clock.ts';
+import { transaction } from '../db/database.ts';
+import { ApiError, invalidRequest, notFound } from '../http/errors.ts';
+import { newId } from '../ids.ts';
+import { insertMessage } from '../store/messages.ts';
+import { getRun, hasUnfinishedRun, insertRun, type Run } from '../store/runs.ts';
+import { findSession, insertSession } from '../store/sessions.ts';
+import { characterCount } from '../text.ts';
+import { findIdempotentReplay, readIdempotencyKey, requestHashOf } from './idempotency.ts';
+
+const MAX_INPUT_LENGTH = 8000;
+
+export interface CreateRunResult {
+  run: Run;
+  /** false 表示幂等重放，返回的是已有的任务。 */
+  created: boolean;
+}
+
+// region 发起任务
+/**
+ * 按规格的顺序检查：请求格式 → 幂等键 → 会话归属 → 会话是否空闲，全部通过才创建。
+ * 后三项检查和写入放在同一个写事务里：先检查、后插入之间要是有空隙，
+ * 两个并发请求可能都通过「会话空闲」检查，或者同一个幂等键都判断为「没用过」、第二个插入时撞上唯一索引。
+ * 这个实现里两步之间没有 await，空隙其实不存在；换成异步驱动或多线程语言，就必须靠事务保证。
+ */
+export function createRun(
+  app: App,
+  owner: string,
+  request: IncomingMessage,
+  body: Record<string, unknown>,
+): CreateRunResult {
+  const { db } = app;
+  const idempotencyKey = readIdempotencyKey(request);
+  const { input, sessionId } = parseBody(body);
+  const requestHash = requestHashOf(input, sessionId);
+
+  const result = transaction(db, (): CreateRunResult => {
+    const replay = findIdempotentReplay(db, owner, idempotencyKey, requestHash);
+    if (replay !== undefined) return { run: replay, created: false };
+
+    if (sessionId !== null && findSession(db, sessionId, owner) === undefined) {
+      throw notFound('会话');
+    }
+    if (sessionId !== null && hasUnfinishedRun(db, sessionId)) {
+      throw new ApiError(409, 'session_busy', '这个会话还有未结束的任务');
+    }
+
+    const runId = newId('run');
+    const createdAt = now();
+    const session = sessionId ?? newId('ses');
+    if (sessionId === null) insertSession(db, { id: session, owner, createdAt });
+    insertRun(db, {
+      id: runId,
+      owner,
+      sessionId: session,
+      input,
+      idempotencyKey: idempotencyKey ?? null,
+      requestHash,
+      createdAt,
+    });
+    insertMessage(db, {
+      id: newId('msg'),
+      sessionId: session,
+      runId,
+      role: 'user',
+      content: input,
+      createdAt,
+    });
+    // 响应是创建那一刻的快照（queued）
+    return { run: getRun(db, runId), created: true };
+  });
+
+  // 提交之后才交给执行器；执行器会等这个请求处理完才开始
+  if (result.created) app.executor.start(result.run.id);
+  return result;
+}
+// endregion 发起任务
+
+function parseBody(body: Record<string, unknown>): { input: string; sessionId: string | null } {
+  const { input, session_id: sessionId } = body;
+  const invalid: string[] = [];
+  if (
+    typeof input !== 'string' ||
+    characterCount(input) < 1 ||
+    characterCount(input) > MAX_INPUT_LENGTH
+  ) {
+    invalid.push('input');
+  }
+  if (sessionId !== undefined && sessionId !== null && typeof sessionId !== 'string') {
+    invalid.push('session_id');
+  }
+  if (invalid.length > 0) throw invalidRequest(invalid);
+  return { input: input as string, sessionId: (sessionId as string | null | undefined) ?? null };
+}

@@ -1,0 +1,38 @@
+import { readFileSync } from 'node:fs';
+import type { Curriculum } from '@mll/curriculum';
+import { describe, expect, it } from 'vitest';
+import { validateLessonPage } from '../plugins/curriculum-pages.ts';
+
+const curriculum = JSON.parse(
+  readFileSync(new URL('../../curriculum/curriculum.json', import.meta.url), 'utf8'),
+) as Curriculum;
+
+describe('validateLessonPage', () => {
+  it('lesson 写对、目录对应时通过', () => {
+    expect(() =>
+      validateLessonPage({ lesson: '1.7' }, 'stage-1/1-7-minimal-chat/index.mdx', curriculum),
+    ).not.toThrow();
+  });
+
+  it('不写 lesson 的页面不检查', () => {
+    expect(() => validateLessonPage({}, 'guide/index.mdx', curriculum)).not.toThrow();
+  });
+
+  it('不加引号的 1.10 被 YAML 读成数字时报错，并提示加引号', () => {
+    expect(() =>
+      validateLessonPage({ lesson: 1.1 }, 'stage-1/1-10-tool-call-approval/index.mdx', curriculum),
+    ).toThrow(/要写成带引号的字符串，如 lesson: '1\.10'/);
+  });
+
+  it('编号与所在目录不一致时报错', () => {
+    expect(() =>
+      validateLessonPage({ lesson: '1.1' }, 'stage-1/1-7-minimal-chat/index.mdx', curriculum),
+    ).toThrow(/应放在 stage-1\/1-1-[a-z-]+\/ 目录/);
+  });
+
+  it('编号不在总表里时报错', () => {
+    expect(() => validateLessonPage({ lesson: '9.99' }, 'stage-9/x/index.mdx', curriculum)).toThrow(
+      /不在课程总表里/,
+    );
+  });
+});

@@ -1,0 +1,142 @@
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { describe, expect, it, onTestFinished } from 'vitest';
+import { expectContiguous, readEvents, readUntilClosed } from '../src/harness/events.ts';
+import { runToEnd, scenario, startForThisTest } from '../src/harness/fixtures.ts';
+import {
+  createTempDir,
+  isWindows,
+  restartTestTimeout,
+  spawnTarget,
+  startupTimeoutMs,
+  type ExitInfo,
+  type Target,
+} from '../src/harness/target.ts';
+
+function newDbPath(): string {
+  return join(createTempDir(), 'agent-core.db');
+}
+
+async function exitWithin(target: Target, ms: number): Promise<ExitInfo | undefined> {
+  return Promise.race([target.exited, sleep(ms).then(() => undefined)]);
+}
+
+// Windows 没有 SIGTERM / SIGINT，这两条在 Windows 上跳过；退出时的行为由 macOS / Linux 上的运行保证
+const itWithSignals = isWindows ? it.skip : it;
+
+describe('第 4 步 执行器：退出与重启', () => {
+  itWithSignals(
+    '收到 SIGTERM 后关闭事件流连接并退出进程（Windows 没有这个信号，跳过）',
+    async () => {
+      const { target, api } = await startForThisTest({ dbPath: newDbPath() });
+      const run = await api.createRun(scenario('slow'));
+      const stream = await api.openEvents(run.id);
+      await readEvents(stream, { until: (event) => event.type === 'message.delta' });
+
+      target.kill('SIGTERM');
+      expect(await exitWithin(target, 5000), '进程应在 5 秒内退出').toBeDefined();
+      // 连接被关闭：继续读会很快读到结束，而不是一直等下去
+      await readEvents(stream, { timeoutMs: 2000 });
+      expect(stream.closed).toBe(true);
+    },
+    restartTestTimeout(),
+  );
+
+  itWithSignals(
+    '收到 SIGINT 后退出进程（Windows 没有这个信号，跳过）',
+    async () => {
+      const { target } = await startForThisTest({ dbPath: newDbPath() });
+      target.kill('SIGINT');
+      expect(await exitWithin(target, 5000), '进程应在 5 秒内退出').toBeDefined();
+    },
+    restartTestTimeout(),
+  );
+
+  it(
+    '重启后，未结束的任务变为 failed（server_restarted），并补写 run.failed 事件',
+    async () => {
+      const dbPath = newDbPath();
+      const first = await startForThisTest({ dbPath });
+      const running = await first.api.createRun(scenario('slow'));
+      await first.api.waitForRun(running.id, (run) => run.last_seq >= 3);
+      await first.target.stop();
+
+      const second = await startForThisTest({ dbPath });
+      const run = await second.api.getRun(running.id);
+      expect(run.status).toBe('failed');
+      expect(run.error?.code).toBe('server_restarted');
+      expect(run.ended_at).not.toBeNull();
+      expect(run.last_seq).toBeGreaterThan(3);
+
+      const events = await readUntilClosed(await second.api.openEvents(running.id));
+      expectContiguous(events);
+      expect(events.at(-1)).toMatchObject({
+        type: 'run.failed',
+        data: { error: { code: 'server_restarted' } },
+      });
+      expect(events.filter((event) => event.type === 'run.failed')).toHaveLength(1);
+    },
+    restartTestTimeout(),
+  );
+
+  it(
+    '重启后，已结束任务的事件和会话消息仍可读取，内容不变',
+    async () => {
+      const dbPath = newDbPath();
+      const first = await startForThisTest({ dbPath });
+      const { run, events } = await runToEnd(first.api, scenario('default'));
+      const messages = await first.api.messages(run.session_id);
+      await first.target.stop();
+
+      const second = await startForThisTest({ dbPath });
+      expect(await second.api.getRun(run.id)).toEqual(run);
+      expect(await readUntilClosed(await second.api.openEvents(run.id))).toEqual(events);
+      expect(await second.api.messages(run.session_id)).toEqual(messages);
+    },
+    restartTestTimeout(),
+  );
+
+  it(
+    '进程被强制结束后可以立即重启：不会被残留的锁挡住，未结束的任务变为 server_restarted',
+    async () => {
+      const dbPath = newDbPath();
+      const first = await startForThisTest({ dbPath });
+      const running = await first.api.createRun(scenario('slow'));
+      await first.api.waitForRun(running.id, (run) => run.last_seq >= 2);
+      first.target.kill('SIGKILL');
+      expect(await exitWithin(first.target, 5000), '强制结束后进程应退出').toBeDefined();
+
+      const second = await startForThisTest({ dbPath });
+      expect(await second.api.getRun(running.id)).toMatchObject({
+        status: 'failed',
+        error: { code: 'server_restarted' },
+      });
+    },
+    restartTestTimeout(),
+  );
+
+  it(
+    '同一个数据文件已有实例在运行时，第二个实例退出（退出码非 0），不改动第一个实例的任务',
+    async () => {
+      const dbPath = newDbPath();
+      const first = await startForThisTest({ dbPath });
+      // slow 场景要输出约 15 秒；只看任务有没有被改成 failed，不看它是否已经结束，
+      // 这样不管第二个实例启动多慢，只要它动了数据（把任务当成上次没结束的），这里都能发现
+      const run = await first.api.createRun(scenario('slow'));
+      await first.api.waitForRun(run.id, (current) => current.status === 'running');
+
+      const second = await spawnTarget({ dbPath });
+      onTestFinished(() => second.stop());
+      const exit = await exitWithin(second, startupTimeoutMs());
+      expect(exit, '第二个实例应发现数据文件已被占用并退出').toBeDefined();
+      expect(exit?.code, `第二个实例的退出码应非 0；它的输出：\n${second.logs()}`).not.toBe(0);
+
+      const after = await first.api.getRun(run.id);
+      expect(
+        ['running', 'completed'],
+        `第一个实例的任务不应被第二个实例改成 failed（server_restarted），实际：${JSON.stringify(after)}`,
+      ).toContain(after.status);
+    },
+    restartTestTimeout(),
+  );
+});

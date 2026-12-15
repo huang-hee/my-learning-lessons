@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  # 推送只看 main；其他分支的改动通过拉取请求检查，同一次改动不跑两遍
+  push:
+    branches: [main]
+  pull_request:
+
+# 同一分支同一时间只跑一次：main 上新的运行排在旧的后面，保证部署按推送顺序进行；
+# 拉取请求的旧运行已经过时，直接取消
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# 默认只给读权限：拉取请求可能来自复刻仓库，令牌不能带写权限；需要更多权限的任务单独声明
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 密钥扫描要检查全部提交记录
+          fetch-depth: 0
+          persist-credentials: false
+      - id: node
+        uses: ./.github/actions/setup-node-pnpm
+      - id: python
+        uses: ./.github/actions/setup-python-uv
+      # 下面几项互不依赖：前一项失败时后面照样跑，一次看到全部问题；只有环境没装好时才不跑
+      - if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: pnpm lint
+      - if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: pnpm format:check
+      - if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: pnpm typecheck
+      # Python 课程的规范检查，ruff 版本来自各课程的锁文件
+      - if: ${{ !cancelled() && steps.node.outcome == 'success' && steps.python.outcome == 'success' }}
+        run: pnpm lint:py
+      - if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: pnpm secrets:scan
+
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm test
+
+  content:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm check:content
+
+  lessons:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Python 课的 uv.lock 必须与 pyproject.toml 一致，不允许判题时临时改锁文件
+      UV_LOCKED: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - uses: ./.github/actions/setup-python-uv
+      # 所有已上线课程：起始代码必须不通过，参考答案必须通过
+      - run: pnpm check:lessons
+      # 3.9 判题的自检：取消用例不误判正确写法，也能发现吞掉取消的写法
+      - name: 3.9 判题自检
+        if: ${{ !cancelled() }}
+        run: uv run --project lessons/stage-3/3-9-asyncio pytest -c lessons/stage-3/3-9-asyncio/pyproject.toml lessons/stage-3/3-9-asyncio/judge_checks
+
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - name: 参考实现通过契约测试
+        run: pnpm contract --target projects/agent-core/node
+      # 必须是「判题跑完、有要求没满足」。契约测试命令的退出码分不清这种情况和跑崩了，
+      # 所以通过课程命令判题：跑崩、没写出报告是 3，超时是 4，都算 CI 失败；
+      # 退出码 1 也可能是「要求全满足、只是测试命令非 0 退出」，所以还要看到有要求没满足
+      - name: 2.19 起始代码不通过契约测试
+        run: |
+          log="$RUNNER_TEMP/starter-2.19.log"
+          set +e
+          pnpm lesson test 2.19 --starter 2>&1 | tee "$log"
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -ne 1 ] || ! grep -q '条没满足' "$log"; then
+            echo "::error::2.19 起始代码应当跑完且有要求没满足，实际退出码是 $code，见上面的输出"
+            exit 1
+          fi
+
+  build:
+    needs: [lint, unit, content]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm build
+      # 构建后才有生成的图片和产物：单课图片不超过 2 MB、产物不超过 800 MB，产物不存在时失败
+      - run: pnpm check:size
+      - run: pnpm check:links
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: site/doc_build
+
+  deploy:
+    needs: [lint, unit, content, lessons, contract, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 部署只需要这两项，其余权限一律为 none
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # 同一时间只有一次部署；正在进行的部署不取消，排队中的只保留最新一次。
+    # 部署按推送顺序进行，由文件开头工作流层的并发组保证
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

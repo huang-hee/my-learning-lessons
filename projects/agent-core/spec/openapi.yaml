@@ -1,0 +1,308 @@
+openapi: 3.1.0
+info:
+  title: Agent 服务核心
+  version: '1'
+  description: |
+    四门语言共用的 Agent 服务规格。行为细节、事件顺序、边界情况见同目录的 README.md；
+    数据结构见 schemas/ 下的 JSON Schema，本文件直接引用它们。
+
+    跨域：请求的 Origin 在 CORS_ORIGINS 白名单内时，所有响应（包括错误响应）都带
+    Access-Control-Allow-Origin（该来源）和 Vary: Origin；不在白名单内时不带任何 Access-Control-Allow-* 响应头。
+    每个 /v1 路径都接受 OPTIONS 预检，不需要鉴权。
+
+    路径和请求体里的 id 是普通字符串，服务不校验格式：格式不对和不存在一样返回 404。
+servers:
+  - url: http://127.0.0.1:4020
+security:
+  - apiKey: []
+
+paths:
+  /healthz:
+    get:
+      summary: 就绪检查
+      security: []
+      responses:
+        '200':
+          description: 服务可以接收请求。响应体不做约定。
+
+  /v1/runs:
+    options:
+      summary: 跨域预检
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/Preflight' }
+    post:
+      summary: 发起任务
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [input]
+              properties:
+                input:
+                  description: 用户输入，长度按 Unicode 码点计 1～8000
+                  type: string
+                  minLength: 1
+                  maxLength: 8000
+                session_id:
+                  description: 省略或为 null 时新建会话；不存在（包括格式不对）时返回 404
+                  type: [string, 'null']
+      responses:
+        '201':
+          description: 新建的任务：创建那一刻的快照，status 为 queued，steps、last_seq 为 0
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunResponse' }
+        '200':
+          description: 幂等重放：同一 Idempotency-Key、同样的请求内容，返回原任务的当前状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunResponse' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: idempotency_conflict（同键不同内容）或 session_busy（会话已有未结束的任务）
+          content:
+            application/json:
+              schema: { $ref: './schemas/error-response.schema.json' }
+
+  /v1/runs/{run_id}:
+    options:
+      summary: 跨域预检
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/Preflight' }
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    get:
+      summary: 查询任务
+      responses:
+        '200':
+          description: 任务的当前状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/runs/{run_id}/events:
+    options:
+      summary: 跨域预检
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/Preflight' }
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    get:
+      summary: 任务事件流（SSE）
+      description: |
+        先补发游标之后已持久化的事件，再接实时事件；终态事件发出后服务端关闭连接。
+        连接建立后先发 `retry: 1000`，空闲时每 HEARTBEAT_MS 毫秒发一行注释 `: ping`。
+        每条事件：`id` 为序号，`event` 为事件类型，`data` 为一行 JSON（schemas/event.schema.json）。
+      parameters:
+        - name: after
+          in: query
+          description: 只返回序号大于它的事件，默认 0；请求带 Last-Event-ID 时忽略本参数。不是只含 0-9 的数字或大于 last_seq 时返回 400 invalid_cursor（不由参数格式校验返回别的错误）
+          schema: { type: string }
+        - name: Last-Event-ID
+          in: header
+          description: 客户端收到的最后一个事件序号；出现时优先于 after
+          schema: { type: string }
+      responses:
+        '200':
+          description: 事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: 每条事件的 data 符合 schemas/event.schema.json
+        '204':
+          description: 任务已结束，且游标已经是最后一个事件；客户端应停止重连
+        '400':
+          description: invalid_cursor：游标不是非负整数，或大于任务的 last_seq
+          content:
+            application/json:
+              schema: { $ref: './schemas/error-response.schema.json' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/runs/{run_id}/cancel:
+    options:
+      summary: 跨域预检
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/Preflight' }
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    post:
+      summary: 取消任务
+      description: 幂等。未结束的任务变为 cancelled；已结束的任务不变，返回当前状态。
+      responses:
+        '200':
+          description: 取消后的任务
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/runs/{run_id}/approvals/{call_id}:
+    options:
+      summary: 跨域预检
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/Preflight' }
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+      - name: call_id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: 确认或拒绝工具调用
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [approve, reject]
+                arguments:
+                  description: 只在 approve 时允许，替换模型给出的参数，按该工具的参数 Schema 校验
+                  type: object
+      responses:
+        '200':
+          description: 记录决定后的任务；重复提交相同的决定也返回 200
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunResponse' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: approval_conflict（已有不同的决定）或 run_not_waiting_approval（任务没在等这个调用的确认）
+          content:
+            application/json:
+              schema: { $ref: './schemas/error-response.schema.json' }
+        '422':
+          description: invalid_tool_arguments：approve 带的 arguments 不符合工具参数 Schema
+          content:
+            application/json:
+              schema: { $ref: './schemas/error-response.schema.json' }
+
+  /v1/sessions/{session_id}/messages:
+    options:
+      summary: 跨域预检
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/Preflight' }
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: 会话消息
+      responses:
+        '200':
+          description: 按写入顺序排列的消息
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages]
+                properties:
+                  messages:
+                    type: array
+                    items: { $ref: './schemas/message.schema.json' }
+                additionalProperties: false
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: API_KEYS 里的任意一个密钥；任务和会话归属创建它的密钥
+
+  parameters:
+    RunId:
+      name: run_id
+      in: path
+      required: true
+      description: 普通字符串；不存在（包括格式不对）时返回 404
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: 1～255 个字符（按 Unicode 码点计）；同一密钥下唯一
+      schema: { type: string, minLength: 1, maxLength: 255 }
+
+  schemas:
+    RunResponse:
+      type: object
+      required: [run]
+      properties:
+        run: { $ref: './schemas/run.schema.json' }
+      additionalProperties: false
+
+  headers:
+    AccessControlAllowOrigin:
+      description: 请求的 Origin 在白名单内时为该来源
+      schema: { type: string }
+    Vary:
+      description: 放行跨域时包含 Origin
+      schema: { type: string }
+
+  responses:
+    Preflight:
+      description: |
+        预检结果，不需要鉴权。来源在白名单内时带下面的放行头；不在白名单内时不带任何 Access-Control-Allow-* 响应头。
+      headers:
+        Access-Control-Allow-Origin: { $ref: '#/components/headers/AccessControlAllowOrigin' }
+        Vary: { $ref: '#/components/headers/Vary' }
+        Access-Control-Allow-Methods:
+          description: GET, POST, OPTIONS
+          schema: { type: string }
+        Access-Control-Allow-Headers:
+          description: 至少包含 Authorization、Content-Type、Idempotency-Key、Last-Event-ID
+          schema: { type: string }
+    InternalError:
+      description: internal_error：未预期的服务端错误
+      content:
+        application/json:
+          schema: { $ref: './schemas/error-response.schema.json' }
+    InvalidRequest:
+      description: invalid_request：请求体不是 JSON 对象、缺字段、类型或长度不对；details.fields 列出出错的字段
+      content:
+        application/json:
+          schema: { $ref: './schemas/error-response.schema.json' }
+    Unauthorized:
+      description: unauthorized：缺少或错误的密钥
+      headers:
+        WWW-Authenticate:
+          schema: { type: string, const: Bearer }
+      content:
+        application/json:
+          schema: { $ref: './schemas/error-response.schema.json' }
+    NotFound:
+      description: not_found：不存在，或属于其他密钥（不暴露是否存在）
+      content:
+        application/json:
+          schema: { $ref: './schemas/error-response.schema.json' }

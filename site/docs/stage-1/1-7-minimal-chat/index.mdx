@@ -1,0 +1,469 @@
+---
+lesson: '1.7'
+language: react
+goals:
+  - 说清一次流式对话请求经过哪些环节，每一段怎么中断，密钥为什么只能放在服务端
+  - 读懂模型流式接口的 SSE 格式，知道网络分片为什么不能逐片处理
+  - 设计对话的状态：哪些放 state、进行中的请求为什么放 ref
+  - 认出过期闭包让文字被覆盖的问题，用函数式更新追加文字
+  - 区分「用户停止」「服务端出错」「中途断流」，判断一条回复是不是完整的
+prerequisites:
+  - '1.2'
+  - '1.4'
+  - '1.6'
+---
+
+## 为什么需要
+
+Agent 产品里最常见的界面，是回答一段一段地流出来。它和普通的「请求、等待、显示结果」有三点不同：
+
+- 回复有一个「正在生成」的阶段，可能持续几十秒，页面要边收边显示。
+- 用户随时可能点「停止」，这时请求要真的断掉，不能只是界面上不显示了。
+- 流可能半路断掉。断了要看得出来，不能把半截回复当成完整的。
+
+这一节写一个 Hook `useChatStream`，把这三件事做对。页面组件已经写好，它只依赖这个 Hook 返回的状态和方法。后面的增量渲染 Markdown（1.8）、用状态机管理任务（1.9）、断线续传（1.11），都在这个 Hook 的基础上往上加。
+
+React 本身的用法这里不展开，重点放在流式场景才会遇到的几个问题上：状态怎么设计、进行中的请求放在哪里、过期闭包怎么产生、停止和出错怎么区分、怎么判断回复是完整的。
+
+## 原理
+
+### 一次请求经过哪些环节
+
+<Figure
+  name="stage-1/1-7-minimal-chat/request-path"
+  alt="三列结构图：浏览器、开发服务器、模型服务。浏览器里的 useChatStream 把对话历史发给开发服务器的 /api/chat 代理，代理补上模型名和密钥后请求模型服务；模型的 SSE 流经代理原样转回浏览器，再依次经过 readEvents、JSON.parse、appendToReply 显示到页面。每列下方的便签写这一段的中断方式：浏览器用 abort() 停止；代理在浏览器断开时中断发给模型的请求；模型返回非 2xx 或没发 [DONE] 就断开。"
+  caption="图 1　一次请求经过的环节，以及每一段怎么中断"
+/>
+
+浏览器不直接请求模型服务，中间隔着开发服务器上的 `/api/chat` 代理。原因是密钥：调用真实模型要带 API Key，而浏览器里的一切都能被用户看到，打包后的 JS、开发者工具的网络面板里都有。Vite 默认只把 `VITE_` 开头的环境变量打包进页面代码，官方文档也明确说这类变量不应该放 API Key。
+
+代理只运行在 Node 这一侧：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/dev/chat-proxy.ts" region="chat-proxy"
+```
+
+- 浏览器只发对话历史，模型名和 `Authorization` 头由代理补上，密钥来自开发服务器的环境变量，不会出现在页面里。
+- 浏览器中断请求时（点了停止、关了页面），`res` 触发 `close`，代理跟着中断发给模型的请求，模型不再白白生成。
+- 已经开始转发之后，模型的流半路断了，或者太久没有新数据，代理都用 `res.destroy()` 直接断开浏览器这边的连接，页面才能知道回复没有正常结束。
+- 这一层还顺带做了几件事：模型服务连续 `LLM_TIMEOUT_MS`（默认 30 秒，值不合法时也按 30 秒）不发数据就中断请求，还没开始转发时返回 504；连不上模型服务返回 502，说明里带上具体原因；请求体超过 1 MB 返回 413；浏览器读得慢时先等缓冲区腾出来再转发下一片。计时的细节在区域外的 `watchIdle` 里。
+
+不带密钥时，示例默认连本地的模拟模型，不产生费用。
+
+这个代理是 Vite 开发服务器的插件，只在开发时运行。`pnpm build` 打包出来的是静态页面，部署后没有这一层，`/api/chat` 要由自己的服务端提供同样的接口：2.5 会用 Node 原生 http 写一个流式服务，2.19 会写出完整的 Agent 服务。
+
+### 模型返回的是什么：SSE 事件
+
+模型的流式接口用的是 SSE（Server-Sent Events，服务端推送事件）格式：响应体是一段不断变长的文本，一行一个字段，空行表示一个事件结束。下面的示例启动本地模拟模型，请求一次，打印每个事件的关键字段：
+
+```js file="../../../../lessons/stage-1/1-7-minimal-chat/examples/stream-format.mjs" region="events"
+```
+
+```bash
+cd lessons/stage-1/1-7-minimal-chat
+node examples/stream-format.mjs
+```
+
+```text title="运行输出"
+状态码 200，Content-Type: text/event-stream; charset=utf-8
+第一个事件的原文：data: {"id":"chatcmpl-mock-default-1","object":"chat.completion.chunk","created":1700000000,"model":"mock","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}
+delta.content=""  finish_reason=null
+delta.content="你好"  finish_reason=null
+delta.content="，我"  finish_reason=null
+delta.content="是模"  finish_reason=null
+delta.content="拟模"  finish_reason=null
+delta.content="型。"  finish_reason=null
+delta.content=null  finish_reason=stop
+data: [DONE]  ← 结束标记
+```
+
+这一节用到的格式只有这几条：
+
+- SSE 层面：每个事件是若干行 `字段: 值`，以空行结束。`data` 是内容；以冒号开头的行是注释，服务端常拿它当心跳，客户端直接忽略。还有 `event`、`id` 两个字段，`id` 在断线续传时才用得上。
+- 模型接口层面（与 OpenAI Chat Completions 兼容）：每个 `data` 是一段 JSON，新增的文字在 `choices[0].delta.content`；最后一片带 `finish_reason`；整个流以 `data: [DONE]` 结束。
+
+`data: [DONE]` 是判断回复完整的依据。连接正常关闭不代表回复完整，模型服务出了问题也可能干净地关掉连接。只有收到 `[DONE]`，才算这条回复说完了。
+
+### 网络分片不按行切
+
+服务端一次写出的一个事件，到浏览器时可能被切成好几片，也可能好几个事件挤在一片里。切点落在哪里没有保证：可能在一行中间，可能在 `\r\n` 中间，还可能把一个汉字的 3 个字节拆开。下面的示例把同一段 SSE 文本故意切成 4 片，对比逐片处理和用解析器处理的结果：
+
+```js file="../../../../lessons/stage-1/1-7-minimal-chat/examples/split-chunks.mjs" region="chunks"
+```
+
+```text title="运行输出"
+收到的 4 片（每片单独解码后的样子）：
+   "data: {\"text\":\"你�"
+   "��\"}\r"
+   "\n\r\n: 心跳\n\ndata: [DO"
+   "NE]\n\n"
+① 每片单独解码，再按空行切：
+   事件："{\"text\":\"你�"
+   事件："[DO"
+② 用 readEvents 读同样的 4 片：
+   事件："{\"text\":\"你好\"}"
+   事件："[DONE]"
+```
+
+逐片处理时，「好」字被拆开变成了乱码，`[DONE]` 只剩半截，第一个事件的 JSON 也不完整。`readEvents` 是课程给出的解析器（1.4 会从零实现它），它把字节流读成一条条完整的事件：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/solution/src/readEvents.ts" region="read-events"
+```
+
+- `TextDecoder` 的 `decode(value, { stream: true })` 表示后面还有数据，被切开的半个汉字会留到下一片再拼。
+- `buffer` 保存还没收完的半行，下一片到了接着拼；行尾单独的 `\r` 也先留着，因为它可能是 `\r\n` 的前半，除非流已经结束。
+- 遇到空行就把攒下的 `data` 作为一个事件交出去。流结束时还没等到空行的半个事件，按 SSE 规范丢弃。
+- `finally` 里调用 `reader.cancel()`：调用方提前 `break`（比如收到 `[DONE]`）或出错时，释放底层连接。
+
+它是一个异步生成器，用 `for await` 遍历，每次拿到一个事件。本节只用它，不改它。
+
+### 状态怎么设计
+
+Hook 对外提供的状态和方法：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/solution/src/useChatStream.ts" region="types"
+```
+
+- `messages`：发送时一次性加入两条消息，用户的问题和一条内容为空的助手回复。之后收到的文字都追加到这条回复上，页面不用关心「回复还没出现」的中间状态。
+- `status` 只有三个值。生成正常结束和被停止，都回到 `idle`；只有真的出了问题才是 `error`。
+- `error` 是给用户看的说明，只在 `error` 状态下有值。
+
+<Figure
+  name="stage-1/1-7-minimal-chat/chat-status"
+  alt="状态图：起点进入 idle。idle 调用 send() 进入 streaming；streaming 收到 [DONE] 或调用 stop() 回到 idle；streaming 遇到非 2xx、断流、网络出错进入 error；error 调用 retry() 或 send() 回到 streaming。下方说明：stop() 和组件卸载导致的 AbortError 不进 error，streaming 期间再次 send() 直接忽略。"
+  caption="图 2　status 的三个值和触发迁移的事件"
+/>
+
+### 进行中的请求放在 ref 里
+
+停止生成要调用 `AbortController` 的 `abort()`，所以要有一个地方存着「当前这个请求的 controller」。它放在 `useRef` 里，不放在 state 里：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/solution/src/useChatStream.ts" region="in-flight"
+```
+
+理由有两条。第一，controller 不显示在页面上，改了它不需要重新渲染，而 ref 的改动正好不会触发渲染。第二，state 是每次渲染的快照，`set` 之后要等下一次渲染才看得到新值；ref 改了，后面的代码立刻读得到。
+
+第二条在用户快速双击「发送」时会体现出来。下面的示例在 Node 里用 jsdom 渲染真实的 React 组件，同一次事件里连续调用两次 `send`，一次用 `status` 判断是否正在请求，一次用 ref 判断：
+
+```js file="../../../../lessons/stage-1/1-7-minimal-chat/examples/react-closures.mjs" region="guard"
+```
+
+```bash
+node examples/react-closures.mjs
+```
+
+```text title="运行输出（第 ④⑤ 幕）"
+④ 用 status 判断，同一次事件里调用两次 send：发出的请求：2 个
+⑤ 用 ref 判断，同一次事件里调用两次 send：发出的请求：1 个
+```
+
+第二次调用读到的 `status` 还是这次渲染的快照 `'idle'`，所以又发了一个请求；ref 在第一次调用时就改了，第二次立刻看得到。
+
+`useEffect` 返回的清理函数在组件卸载时中断请求，否则流会继续往一个已经不存在的组件里写。
+
+### 过期闭包：后一片覆盖前一片
+
+流是一片一片异步到达的，每两片之间 React 都可能重新渲染。可是负责读流的那个 `async` 函数，是在发送那一刻的渲染里创建的，它闭包里的 state 一直是那一刻的值。这就是过期闭包（stale closure）。
+
+同一个示例的前三幕演示了它的后果。① 和 ② 只有一处不同：
+
+```js file="../../../../lessons/stage-1/1-7-minimal-chat/examples/react-closures.mjs" region="stale-text"
+```
+
+```text title="运行输出（第 ①②③ 幕）"
+① setText(text + piece)
+   第 1 片到达后，页面上：一
+   第 2 片到达后，页面上：二
+   第 3 片到达后，页面上：三
+② setText((current) => current + piece)
+   第 1 片到达后，页面上：一
+   第 2 片到达后，页面上：一二
+   第 3 片到达后，页面上：一二三
+③ setMessages(messages.map(...))，messages 来自发送那一刻
+   发送后，页面上：「你好」「」
+   第 1 片到达后，页面上：（空）
+```
+
+<Figure
+  name="stage-1/1-7-minimal-chat/stale-closure"
+  alt="时间轴对比图：横向是第 1、2、3 片到达的时刻。上面一行是 setText(text + piece)，因为 text 一直是调用那一刻的空字符串，页面依次显示「一」「二」「三」，后两格标红表示前面的文字被覆盖。下面一行是 setText((current) => current + piece)，React 每次传入最新值，页面依次显示「一」「一二」「一二三」，最后一格标绿表示完整的回复。"
+  caption="图 3　过期闭包让每一片都基于空字符串拼接，前面的文字被覆盖"
+/>
+
+① 里的 `text` 永远是空字符串，每一片都在空字符串上拼接，页面只剩最后一片。② 把函数传给 `setText`，React 会把排队中的最新值作为参数传进来，所以能接上。
+
+③ 是 Hook 里 `messages` 的情况，后果更严重：发送那一刻的 `messages` 里还没有这一问一答，拿它去 `map`，第一片到达后问题和回复一起消失了。所以追加文字一律用函数式更新：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/solution/src/useChatStream.ts" region="append"
+```
+
+### 停止和出错要分开处理
+
+一次流式请求有四种结局。下面的示例对本地模拟模型逐个触发，用的判断顺序和 Hook 里一样：
+
+```js file="../../../../lessons/stage-1/1-7-minimal-chat/examples/stop-or-error.mjs" region="ask"
+```
+
+```bash
+node examples/stop-or-error.mjs
+```
+
+```text title="运行输出"
+① 正常提问 → 完整结束，收到「你好，我是模拟模型。」
+② 0.5 秒后停止 → 用户停止：AbortError，已收到「流式输出」
+③ 服务端 500 → 服务端错误：状态码 500
+④ 中途断流 → 断流：读取时出错 TypeError（terminated），只收到「流式输出把一次完整的回复」
+```
+
+- **用户停止。** `abort()` 之后，正在等的 `fetch` 或正在读的流会抛出 `AbortError`。它走的也是 `catch`，所以 `catch` 里要先看 `controller.signal.aborted`：是自己中断的，就不是错误，已收到的文字保留，状态回到 `idle`。
+- **服务端返回错误状态码。** `fetch` 遇到 4xx、5xx 不会抛异常，要自己检查 `response.ok`。
+- **中途断流。** 有两种表现：连接被意外断开时，读取会抛出 `TypeError`（说明文字因运行环境而异，Node 里是 `terminated`）；连接被正常关闭时，`for await` 正常结束，但始终没收到 `[DONE]`。两种都是回复不完整。
+
+出错后的「重试」用同一个问题重新请求，模型从头生成一遍，失败的那条半截回复被替换掉。它和断线续传不是一回事：断线续传是网络断开后重新连上，从断开的位置接着收，已经生成的部分不重来。这要求服务端保存已发出的事件并给每个事件编号，客户端重连时告诉服务端收到了第几个。这部分在 1.11 讲，服务端那一侧在 [2.19 实战：Agent 服务核心（Node 版）](/stage-2/2-19-agent-core-node/) 里实现。
+
+## 动手写
+
+起始代码能发出请求，但要等整段回复到齐才一次性显示，不能停止，出错也不提示：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/starter/src/useChatStream.ts" region="starter-request"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.7" />
+
+```text title="判题输出（起始代码，节选）"
+正在判题，通常不到 1 分钟……
+
+没满足的要求（6 条）：
+  ✗ 发送后文字分多次追加，不是一次性出现
+  ✗ 停止生成会真正中断网络请求，已收到的文字保留，状态回到 idle
+  ✗ 服务端返回 500 时进入 error，可以用同一个问题重试
+  ✗ 流在结束标记之前断开时进入 error，已收到的文字保留
+  ✗ 正在生成时再次发送不会产生第二个请求
+  ✗ 组件卸载时中断请求
+
+已满足的要求（1 条）：
+  ✓ 追加文字不依赖过期闭包
+```
+
+「追加文字不依赖过期闭包」已经满足，是因为起始代码只在最后更新一次，而且用的是函数式更新。下面分三步改，每一步都能判题。
+
+### 第 1 步：每收到一片就追加
+
+把攒到最后一次性写入，改成每收到一片就调用 `appendToReply`。用下面的代码替换起始代码里的整个 `request` 函数，再在它后面加上 `appendToReply`：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/examples/steps/step1/src/useChatStream.ts" region="request"
+```
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/examples/steps/step1/src/useChatStream.ts" region="append"
+```
+
+`JSON.parse` 的结果用 `?.` 取值：`data` 也可能是 `null` 这类不是对象的 JSON，直接取属性会抛出看不懂的 `TypeError`。`appendToReply` 按 id 找到那条助手回复，用函数式更新接上新的一片，原因见过期闭包一节。
+
+判题结果：7 条中满足 2 条，新满足「发送后文字分多次追加，不是一次性出现」。
+
+### 第 2 步：用 ref 管住进行中的请求
+
+先把第一行的导入改成 `import { useEffect, useRef, useState } from 'react';`，再在三个 `useState` 后面加上 controller 的 ref 和卸载时的清理：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/examples/steps/step2/src/useChatStream.ts" region="in-flight"
+```
+
+然后整个替换 `request`。它开头创建 controller 存进 ref，把 `signal` 交给 `fetch`；`catch` 里先判断是不是自己中断的；`finally` 里清空 ref，下一次才能发送：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/examples/steps/step2/src/useChatStream.ts" region="request"
+```
+
+`finally` 里多了一个判断 `controllerRef.current === controller`：只清理自己存进去的那个。停止后马上发出的新请求已经换了 controller，旧请求收尾时不能把新的清掉。
+
+最后替换 `send` 和 `stop`：`send` 改用 ref 判断是否正在请求，`stop` 中断请求并回到 `idle`。`retry` 先不动，第 3 步再改：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/examples/steps/step2/src/useChatStream.ts" region="actions"
+```
+
+`send` 调用 `request` 时没有 `await`，可 ref 在第二次调用之前就已经有值了：async 函数被调用时，会同步执行到第一个 `await`，而创建 controller、存进 ref 都在第一个 `await` 之前。
+
+判题结果：7 条中满足 5 条，新满足的是：
+
+- 停止生成会真正中断网络请求，已收到的文字保留，状态回到 idle
+- 正在生成时再次发送不会产生第二个请求
+- 组件卸载时中断请求
+
+### 第 3 步：区分出错，支持重试
+
+先在 `useChatStream` 函数前面（`ChatCompletionChunk` 接口后面）加上两个把错误换成说明的函数：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/solution/src/useChatStream.ts" region="describe-errors"
+```
+
+两个函数按错误的来源分开：`describeError` 处理抛出来的异常，网络中断是 `TypeError`，数据解析失败是 `JSON.parse` 抛出的 `SyntaxError`，各给一句中文说明；`describeHttpError` 处理服务端返回的错误状态码，读出服务端给的原因，401、403 多半是密钥配错了，所以单独提示检查 `LLM_API_KEY`，或者去掉 `LLM_BASE_URL` 切回模拟模型。
+
+再把 `const [error] = useState<string | null>(null);` 改成 `const [error, setError] = useState<string | null>(null);`，后面要用 `setError`。
+
+然后整个替换 `request`，补上两种出错的判断，`catch` 里把真正的错误变成给用户看的说明：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/solution/src/useChatStream.ts" region="request"
+```
+
+- `!response.ok`：服务端返回了错误状态码，用 `describeHttpError` 拼成「服务端返回 500：…」这样的说明后抛出，交给 `catch` 统一处理。判题只要求说明里带上状态码。
+- `finished`：只有收到 `[DONE]` 才设为 `true`。循环结束时它还是 `false`，说明流在结束标记之前就断了。
+- `catch` 的顺序不能换：先排除自己中断的情况，剩下的才是错误。
+- 剩下的错误交给 `describeError` 换成给用户看的话。
+
+最后替换 `send`、`stop` 和 `retry` 三个函数。`send` 和 `stop` 与第 2 步相同，`retry` 去掉失败的那条回复，用同一个问题重新请求：
+
+```ts file="../../../../lessons/stage-1/1-7-minimal-chat/solution/src/useChatStream.ts" region="actions"
+```
+
+问题本身不重复加入对话，只换掉回复。内容为空的助手消息（比如出错前一个字都没收到）不会发给模型。
+
+`useChatStream` 上方那段「起始版本：……按课文「动手写」把它改成……」的说明已经过时，顺手删掉。
+
+判题结果：7 条全部满足，新满足的是：
+
+- 服务端返回 500 时进入 error，可以用同一个问题重试
+- 流在结束标记之前断开时进入 error，已收到的文字保留
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 追加文字不依赖过期闭包 | 1 / 7 |
+| 第 1 步 | 发送后文字分多次追加 | 2 / 7 |
+| 第 2 步 | 停止会中断请求；生成时再次发送不产生第二个请求；卸载时中断请求 | 5 / 7 |
+| 第 3 步 | 500 时进入 error 并能重试；断流时进入 error | 7 / 7 |
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.7 --mine" />
+
+这条命令会同时启动模拟模型和开发服务器，在浏览器里打开命令输出的地址。页面顶部的三个按钮会在问题前加上场景标记：「慢速回复」适合试停止（也可以按 Esc），「中途断流」和「服务端 500」用来看出错提示和重试。
+
+## 常见错误
+
+<Callout type="warning" title="回复只剩最后一小段，或者整条消失">
+  读流的函数用的是发送那一刻的 state，每一片都拼在旧值上。追加文字用函数式更新：`setMessages((current) => …)`。
+</Callout>
+
+<Callout type="warning" title="点了停止，网络面板里请求还在跑">
+  只把状态改回了 `idle`，没有中断请求：`signal` 没交给 `fetch`，或者没有调用 `abort()`。用了代理的话，代理也要在浏览器断开时中断发给模型的请求，否则模型会继续生成，真实模型还会继续计费。
+</Callout>
+
+<Callout type="warning" title="点了停止，页面却显示出错">
+  `abort()` 让 `fetch` 和读取抛出 `AbortError`，进了 `catch`。在 `catch` 开头先检查 `controller.signal.aborted`，是自己中断的就直接返回。
+</Callout>
+
+<Callout type="warning" title="网断了，页面却显示回复完成，内容只有半截">
+  把「流结束了」当成了「回复完成」。只有收到 `data: [DONE]` 才算完整；没收到就结束，要进入 `error`，保留已收到的文字并提供重试。
+</Callout>
+
+<Callout type="warning" title="快速双击发送，对话里出现两个一样的问题">
+  用 `status` 判断是否正在请求，同一次事件里两次调用读到的都是旧值。用 ref 存进行中的请求，在发出请求前同步设置好。
+</Callout>
+
+<Callout type="warning" title="回复里偶尔出现乱码，或者少了几个字">
+  把每个网络分片当成完整的行或完整的事件来处理了。解码要用 `{ stream: true }`，没收完的半行要留到下一片再拼。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="Hook 里有 `const [text, setText] = useState('')`。读流的循环里每收到一片就执行 `setText(text + delta)`，三片依次是「你」「好」「吗」，两片之间都发生过重新渲染。最后页面上显示什么？"
+  options={['你好吗', '吗', '你', '什么都不显示']}
+  answer={2}
+  explanation="读流的函数在发送那一刻创建，闭包里的 `text` 一直是空字符串，每一片都在空字符串上拼接，页面只剩最后一片。改成 `setText((current) => current + delta)` 才能接上。"
+/>
+
+<Quiz
+  type="single"
+  question="为什么把进行中请求的 `AbortController` 放在 `useRef` 里，而不是 `useState` 里？"
+  options={['state 不能保存对象', 'useRef 的读写性能更好', 'AbortController 不能被 React 序列化', 'ref 改了立刻读得到，也不触发重新渲染；controller 不需要显示在页面上']}
+  answer={4}
+  explanation="state 是每次渲染的快照，set 之后要到下一次渲染才看得到，同一次事件里的第二次调用会读到旧值。controller 不参与渲染，放 ref 正合适。state 完全可以保存对象，性能和序列化都不是原因。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端发完几片文字后，正常关闭了连接，但没有发 `data: [DONE]`。Hook 应该怎么处理？"
+  options={['进入 error，保留已收到的文字，允许重试', '回到 idle，当作回复已经完成', '清空这条回复，自动重新请求', '保持 streaming，等服务端继续发']}
+  answer={1}
+  explanation="连接正常关闭不代表回复完整，只有 [DONE] 才是完成的标志。已收到的文字对用户仍有价值，所以保留，同时进入 error 让用户决定要不要重试。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些情况应该让状态进入 `error`？"
+  options={['服务端返回 500', '用户点了停止', '流在 [DONE] 之前结束', '流式读取过程中组件被卸载', '读取响应体时网络出错']}
+  answer={[1, 3, 5]}
+  explanation="停止和卸载都是自己调用 abort() 造成的，抛出的 AbortError 不是错误。500、没收到 [DONE] 就结束、读取时网络出错，都意味着回复不完整或没拿到。"
+/>
+
+<Quiz
+  type="single"
+  question="要接入真实模型，API Key 应该放在哪里？"
+  options={['写进 VITE_API_KEY 环境变量，页面里用 import.meta.env 读取', '保存在 localStorage，第一次使用时让用户输入', '只放在开发服务器的环境变量里，由 /api/chat 代理加到请求头上', '写在代码里，打包时混淆一下']}
+  answer={3}
+  explanation="VITE_ 开头的变量会被打包进页面代码，localStorage 和混淆后的代码在浏览器里同样看得到。密钥只能留在服务端，浏览器只和自己的代理通信。"
+/>
+
+<Quiz
+  type="single"
+  question="回复生成到一半时网络断了，用户在本节的页面上点了「重试」。会发生什么？"
+  options={['从断开的位置接着收，已生成的部分不重来', '用同一个问题重新请求，模型从头生成，半截回复被替换', '只补发断开期间丢失的那几片', '浏览器会先自动重连，重连失败才显示重试按钮']}
+  answer={2}
+  explanation="本节的重试就是再请求一次，模型重新生成整段回答。从断开的位置接着收是断线续传，需要服务端保存事件并支持按编号补发，在 1.11 讲。"
+/>
+
+## 练习
+
+在 `workspace/1.7/src/useChatStream.ts` 里按「动手写」实现 Hook。判题会检查 7 条要求：
+
+- 发送后文字分多次追加，不是一次性出现
+- 停止生成会真正中断网络请求，已收到的文字保留，状态回到 idle
+- 服务端返回 500 时进入 error，可以用同一个问题重试
+- 流在结束标记之前断开时进入 error，已收到的文字保留
+- 正在生成时再次发送不会产生第二个请求
+- 组件卸载时中断请求
+- 追加文字不依赖过期闭包
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.7" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.7" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值，原因相同的几条会合并成一条。代码一运行就出错时，开头会先指出错误和出错的文件、行号，先修好它。通过后用 `pnpm lesson demo 1.7 --mine` 在页面上试一遍停止、断流和 500。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 停止后，在那条回复末尾显示一个「已停止」标记，让用户知道这条回复不完整。想一想这个信息应该存在哪里：消息本身，还是 Hook 的状态。
+2. 运行 `node examples/react-closures.mjs`，把第 ③ 幕的 `setMessages(messages.map(...))` 改成函数式更新，再运行一次，对比页面上的变化。
+
+## 小结
+
+- 浏览器只和自己的代理通信，密钥留在服务端。停止时一路中断：页面中断 `fetch`，代理中断发给模型的请求。
+- 模型的流是 SSE 事件：`data` 里是 JSON，文字在 `choices[0].delta.content`，以 `data: [DONE]` 结束。网络分片不按行切，要用解析器拼成完整的事件。
+- 状态只有 `idle`、`streaming`、`error`。进行中的请求放在 ref 里：改了立刻可见，也不触发渲染。
+- 读流的函数闭包里是发送那一刻的 state，追加文字要用函数式更新。
+- `catch` 里先查 `signal.aborted` 排除用户停止；`response.ok` 为假、没收到 `[DONE]`、读取出错才是错误。
+- 重试是重新生成一遍；断线续传是从断开处接着收，需要服务端支持，在 1.11 讲。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'MDN：fetch()（异常与 response.ok）', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Window/fetch' },
+    { title: 'MDN：AbortController', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/AbortController' },
+    { title: 'MDN：ReadableStreamDefaultReader', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/ReadableStreamDefaultReader' },
+    { title: 'MDN：TextDecoder.decode()', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/TextDecoder/decode' },
+    { title: 'HTML 标准：Server-sent events', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html' },
+    { title: 'OpenAI API 文档：Chat Completions（流式分片与 finish_reason）', href: 'https://developers.openai.com/api/reference/resources/chat' },
+    { title: 'React 文档：useRef', href: 'https://react.dev/reference/react/useRef' },
+    { title: 'React 文档：useState（根据前一个 state 更新）', href: 'https://react.dev/reference/react/useState#updating-state-based-on-the-previous-state' },
+    { title: 'React 文档：state 如同一张快照', href: 'https://react.dev/learn/state-as-a-snapshot' },
+    { title: 'Vite 文档：环境变量和模式', href: 'https://vite.dev/guide/env-and-mode' },
+  ]}
+/>

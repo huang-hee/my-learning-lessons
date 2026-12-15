@@ -1,0 +1,155 @@
+# 全栈 Agent 工程师教程
+
+一套由浅入深的中文图文课程：12 个阶段加 1 组按需补课，共 177 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和总装。
+
+每节课都有课文和一份可以在本地运行的代码：你在自己的电脑上改起始代码，用一条命令判题，判题会逐条告诉你哪条要求还没满足。示例默认连接仓库自带的模拟模型，不需要任何密钥。
+
+- 在线阅读：https://huang-hee.github.io/my-learning-lessons/
+- 课程安排：[课程大纲](docs/02-课程大纲.md)；范围与验收：[需求文档](docs/01-需求文档.md)
+
+已上线的课程在 [课程总表](curriculum/curriculum.json) 里标为 `published`，其余显示「编写中」。
+
+## 环境要求
+
+| 工具 | 版本 | 用在哪里 |
+| --- | --- | --- |
+| Node.js | 见 `package.json` 的 `engines.node`（目前为 `>=24.15`）；课程都在 `.nvmrc` 写的大版本上测过，用 nvm 的运行 `nvm use` | 所有课程、课程命令、本地站点 |
+| pnpm | 见 `package.json` 的 `packageManager`（目前为 `pnpm@12.29.0`） | 安装依赖、运行命令 |
+| Python | 见各 Python 课程 `pyproject.toml` 的 `requires-python`（目前为 `>=3.12`） | 只有 Python 课程需要 |
+| uv | 当前稳定版 | 只有 Python 课程需要，用来管理课程的虚拟环境 |
+
+装好后运行 `pnpm lesson doctor` 检查：缺哪个工具、版本太低，都会给出官方安装链接。只缺某门语言的工具时，不影响其他语言的课程。Python 课实际用的是 uv 按课程要求选出的 Python，本机自带的 `python3` 版本低也没关系，没有合适的版本时 uv 会自动下载。
+
+## 开始学第一节课
+
+以 1.7「最小流式对话页」为例，其他课程把编号换掉即可。
+
+```bash
+git clone https://github.com/huang-hee/my-learning-lessons.git
+cd my-learning-lessons
+pnpm install
+
+pnpm dev                 # 在本地打开教程站点阅读课文，地址见命令输出
+pnpm lesson start 1.7    # 把起始代码复制到 workspace/1.7
+pnpm lesson demo 1.7     # 先看参考答案运行起来的效果，按 Ctrl+C 结束
+pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
+```
+
+- 你的代码在 `workspace/<编号>`，这个目录不进版本库，更新课程不会和你的代码冲突。
+- 判题没通过时，先列出没满足的要求，再给出期望值与实际值；代码一运行就报错时先给出错误和位置；分步完成的课程（如 2.19）先给各步进度，只展开第一个没完成的步骤。加 `--verbose` 能看到全部要求和堆栈。
+- 判题没通过时，最后一行是 pnpm 的 `[ELIFECYCLE] Command failed with exit code 1.`：这是课程命令以退出码 1 结束时 pnpm 附带的提示，不是程序崩溃，看它上面的判题结论即可。
+- 想从头再来：`pnpm lesson reset 1.7`，原来的代码会先备份到 `workspace/.backup`。
+- 编辑器里直接打开 `workspace/<编号>` 即可：TypeScript 课已经链接好依赖和 tsconfig；Python 课的解释器选课程目录下的 `.venv`，`start` 时会打印具体路径。
+
+## 课程命令
+
+在仓库根目录运行，编号可以写成 `1.7`、`1-7` 或目录名 `1-7-minimal-chat`。
+
+| 命令 | 作用 |
+| --- | --- |
+| `pnpm lesson doctor [编号]` | 检查工具链；不写编号时检查所有已上线课程用到的工具 |
+| `pnpm lesson start <编号>` | 把起始代码复制到 `workspace/<编号>` 并准备编辑器环境；已经开始过的不覆盖你的代码，只补齐缺的编辑器环境 |
+| `pnpm lesson demo <编号>` | 运行参考答案的示例；`--mine` 运行自己的代码；`--port <端口>` 在默认端口被占用时换一个 |
+| `pnpm lesson test <编号>` | 判题自己的代码；`--verbose` 显示堆栈和测试工具的原始输出 |
+| `pnpm lesson reset <编号>` | 把自己的代码备份到 `workspace/.backup`，再恢复成起始代码；备份用来对照或复制回去，不能直接在那里运行 |
+
+退出码：
+
+| 退出码 | 含义 |
+| --- | --- |
+| 0 | 全部通过 |
+| 1 | 你的代码有问题：有要求没满足，或者代码一运行就报错（判题输出里会说明，并附上代码自己的输出） |
+| 2 | 命令或编号写错，或者还没有 `start` |
+| 3 | 环境问题：缺工具或版本不够、依赖没装、端口被占用、目录没有权限 |
+| 4 | 判题超时，比如死循环（测试已经全部跑完、只是进程没退出时，按测试结果判） |
+
+完整说明见 [packages/lesson-cli/README.md](packages/lesson-cli/README.md)。
+
+## 模拟模型与真实模型
+
+需要模型的示例（如 1.7）由 `pnpm lesson demo` 自动启动模拟模型，结束时自动关闭。也可以单独启动：
+
+```bash
+pnpm mock-llm                 # 默认端口 4010；换端口：pnpm mock-llm --port 4011 或 MOCK_LLM_PORT=4011
+```
+
+模拟模型兼容 OpenAI Chat Completions 接口，地址为 `http://127.0.0.1:4010/v1`。在问题里写 `[[scenario:名称]]` 可以模拟慢速回复、中途断流、服务端报错等情况，启动时会列出全部场景。
+
+想换成真实模型，运行示例前设置环境变量 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`；去掉 `LLM_BASE_URL` 就切回模拟模型。密钥只放在环境变量里，不要写进仓库。全部环境变量、默认值和说明见 [.env.example](.env.example)。
+
+## 维护命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `pnpm dev` | 生成图片后启动本地站点 |
+| `pnpm build` | 生成图片并构建站点到 `site/doc_build` |
+| `pnpm preview` | 按线上路径前缀 `/my-learning-lessons/` 在本地预览构建结果 |
+| `pnpm lint` | ESLint 检查 |
+| `pnpm lint:py` | 仓库里所有 Python 项目（带 pyproject.toml 的目录）的 ruff 检查和格式检查，ruff 版本来自各项目的锁文件；加 `--fix` 自动修复 |
+| `pnpm format` | Prettier 格式化代码与配置文件（Markdown 不在格式化范围内） |
+| `pnpm format:check` | 只检查格式、不改文件，CI 里运行 |
+| `pnpm typecheck` | 各工作区包的 TypeScript 类型检查 |
+| `pnpm test` | 各工作区包的单测 |
+| `pnpm check:content` | 内容检查：课程总表结构与大纲一致；`lesson.json` 与总表一致；课文与课程目录一一对应；课文里没有未引用源文件的代码块；课文小节顺序；已上线课程的课文里没有 TODO、待补充之类的占位标记。总表里有已上线的课程时，缺课文、缺课程目录都判为失败 |
+| `pnpm check:size` | 发布体积：单课图片不超过 2 MB、构建产物不超过 800 MB。要在 `pnpm build` 之后运行，产物不存在时判为失败 |
+| `pnpm check:links` | 站内链接：构建产物里每个站内链接、图片和脚本地址都能找到对应文件，锚点在目标页存在；按 GitHub Pages 的规则判断（`/x/` 找 `x/index.html`，`/x` 找 `x`、`x.html` 或 `x/index.html`）。要在 `pnpm build` 之后运行，产物不存在时判为失败 |
+| `pnpm check:lessons` | 对所有已上线课程判题：起始代码必须有要求没满足、参考答案必须通过且进程按时退出，用例名一致且不重名；`lesson.json` 写了 `steps` 的课程，再核对课文每一步满足的要求条数，快照里课文没引用的文件必须与参考答案逐字节相同。加 `--jobs <数>` 调整并行的课程数，默认 2 |
+| `pnpm secrets:scan` | 扫描会被提交的文件和全部提交记录里的密钥；确实是故意写的假值时，在同一行加注释 `secrets-scan: allow`；提交记录里已作废或误报的，按输出给出的条目写进 `.secrets-scan-allowlist`，每条写明原因 |
+| `pnpm mock-llm` | 启动模拟模型服务 |
+| `pnpm contract --target <目录>` | 按被测目录里的 `agent-core.json` 启动 Agent 服务，跑契约测试，如 `pnpm contract --target projects/agent-core/node`；加 `--junit <文件>` 输出 JUnit 报告 |
+
+推送到 `main` 和拉取请求会触发持续集成（`.github/workflows/ci.yml`）：代码检查、单测、内容检查、判题检查、契约测试、站点构建和体积检查；推送到 `main` 且全部通过后发布站点。
+
+## 目录说明
+
+```
+curriculum/curriculum.json   课程总表：阶段、里程碑、全部课程的编号、目录名、标题、说明、状态
+site/                        教程站点（Rspress）；课文在 site/docs/<阶段>/<课程>/
+lessons/<阶段>/<课程>/        一节课的代码：lesson.json、starter/、solution/、tests/
+workspace/<编号>/            你写代码的地方，不进版本库
+packages/curriculum/         课程总表的类型、JSON Schema、加载与校验
+packages/lesson-cli/         课程命令（pnpm lesson）
+packages/mock-llm/           模拟模型服务
+projects/agent-core/         Agent 服务规格、契约测试、Node 参考实现
+scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范
+docs/                        需求文档、课程大纲、技术方案
+```
+
+## 课程总表
+
+`curriculum/curriculum.json` 是课程信息的唯一来源，数组顺序就是学习顺序。
+
+- 阶段目录名为 `stage-<编号>`，补课组为 `remedial`。
+- 课程目录名（`slug`）为「编号（点换成连字符，小写）+ 英文短名」，如 `1-7-minimal-chat`、`r-1-narrowing-generics`。
+- 课程状态：`published` 已上线，`writing` 编写中。
+
+修改总表后运行 `pnpm check:content`。总表的结构定义在 `packages/curriculum/src/schema.ts`，改了定义要运行 `pnpm --filter @mll/curriculum generate:schema` 重新生成 `schema/curriculum.schema.json`。
+
+工作区内的其他包这样使用：
+
+```ts
+import { validateCurriculum, type Curriculum } from '@mll/curriculum'; // 不依赖 Node API，浏览器可用
+import { loadCurriculum } from '@mll/curriculum/node'; // 读取并校验仓库里的总表
+```
+
+## 开发约定
+
+- TypeScript 开启严格模式，不用 `any`；确有必要时写明原因。
+- Python 写完整的类型标注，用 ruff 检查和格式化（`pnpm lint:py`）。
+- 站点样式只用设计变量（`site/theme/styles/tokens.css`），不写死颜色。
+- 工作区包直接以 `.ts` 源码对外，由 Node 的类型剥离运行：导入写 `.ts` 扩展名，只用可擦除的语法（不用 `enum`、参数属性、`namespace`）。
+- 注释用中文，只解释为什么。
+- 文档和注释不写查证日期、执行日期、工具版本流水账。
+- 依赖锁定精确版本；多个包共用的依赖写在 `pnpm-workspace.yaml` 的 `catalog` 里，包内用 `catalog:` 引用。
+- 提交信息用中文，前缀沿用 `feat` / `fix` / `docs` / `chore`。
+
+## 许可证
+
+| 内容 | 许可证 |
+| --- | --- |
+| 代码：仓库里的全部源代码、脚本和配置，包括课文里引用和展示的代码 | [MIT](LICENSE) |
+| 课文和图片：`site/docs/` 下的课文与配图、`docs/` 下的文档、`curriculum/` 里的课程说明 | [CC BY 4.0](LICENSE-CC-BY-4.0) |
+
+转载或改编课文和图片时，注明出处（全栈 Agent 工程师教程，huanghe）、附上原文链接和许可证链接，并说明是否改动过。
+
+站点用到的第三方字体和图标不在上面的范围内，各自的许可证见 `site/docs/public/third-party-notices.txt`，随站点一起发布。

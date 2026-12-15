@@ -1,0 +1,265 @@
+/**
+ * 场景脚本：根据「当前是第几步」和「上一步的工具结果」决定这一步怎么回复。
+ * 回复内容、切片大小、间隔都是固定的，同样的请求总是得到同样的结果。
+ */
+
+export interface ToolResult {
+  toolCallId: string;
+  /** 工具结果原文，约定为 JSON：成功时是结果对象，失败时是 `{ "error": { … } }`。 */
+  content: string;
+  isError: boolean;
+  /** 成功时解析出的结果对象；不是合法 JSON 时为 undefined。 */
+  value: Record<string, unknown> | undefined;
+}
+
+export interface ScenarioContext {
+  /** 从 1 开始：最后一条 user 消息之后已有 n 条 assistant 消息，就是第 n + 1 步。 */
+  step: number;
+  /** 最后一条 assistant 消息之后的工具结果，按出现顺序。 */
+  toolResults: readonly ToolResult[];
+}
+
+export interface PlannedToolCall {
+  name: string;
+  /** 参数原文，不一定是合法 JSON（bad-arguments 场景故意不完整）。 */
+  arguments: string;
+}
+
+export type Reply =
+  | { type: 'text'; text: string; chunkSize: number; intervalMs: number }
+  | { type: 'tool_calls'; calls: readonly PlannedToolCall[]; intervalMs: number }
+  | {
+      type: 'stream_cut';
+      text: string;
+      chunkSize: number;
+      intervalMs: number;
+      chunksBeforeCut: number;
+    }
+  | { type: 'hang' }
+  | {
+      type: 'error';
+      status: number;
+      errorType: string;
+      code: string | null;
+      message: string;
+      retryAfterSeconds?: number;
+    };
+
+export interface Scenario {
+  name: string;
+  description: string;
+  /**
+   * 模拟真实服务的差异：每片带 obfuscation；不论是否要求都在 [DONE] 前发 choices 为空的用量分片
+   * （要求了用量时其余分片的 usage 为 null）；工具参数切成多片且只有第一片带 id 和 name。
+   */
+  vendorQuirks?: boolean;
+  reply(context: ScenarioContext): Reply;
+}
+
+export const DEFAULT_REPLY = '你好，我是模拟模型。';
+
+export const LONG_TEXT =
+  '流式输出把一次完整的回复拆成许多小片段，按生成顺序依次发送给客户端。' +
+  '客户端每收到一片就追加到界面上，用户不必等整段内容生成完毕就能开始阅读。' +
+  '这种方式缩短了首字等待时间，也带来了新的问题：连接可能中途断开，片段可能切在任意位置，' +
+  '界面要处理停止、重试和错误提示。客户端还应当按收到的顺序拼接片段，并在流结束时核对完整内容。' +
+  '本段文字用于演示普通的流式回复，每次发送四个字符。';
+
+const TEXT_INTERVAL_MS = 20;
+const SLOW_INTERVAL_MS = 300;
+const TOOL_INTERVAL_MS = 20;
+
+const text = (value: string, chunkSize = 4, intervalMs = TEXT_INTERVAL_MS): Reply => ({
+  type: 'text',
+  text: value,
+  chunkSize,
+  intervalMs,
+});
+
+/** 模拟模型给出的工具调用 id：第几步的第几个调用。回传的工具结果按它对应回调用。 */
+export function mockToolCallId(step: number, index: number): string {
+  return `call_mock_${step}_${index}`;
+}
+
+/** 按 tool_call_id 找某一步某个调用的结果：调用方回传结果的顺序不一定和调用顺序相同。 */
+function resultOf(
+  toolResults: readonly ToolResult[],
+  step: number,
+  index: number,
+): ToolResult | undefined {
+  return toolResults.find((result) => result.toolCallId === mockToolCallId(step, index));
+}
+
+const toolCalls = (...calls: PlannedToolCall[]): Reply => ({
+  type: 'tool_calls',
+  calls,
+  intervalMs: TOOL_INTERVAL_MS,
+});
+
+const calculator = (expression: string): PlannedToolCall => ({
+  name: 'calculator',
+  arguments: JSON.stringify({ expression }),
+});
+
+const SAVE_NOTE: PlannedToolCall = {
+  name: 'save_note',
+  arguments: JSON.stringify({ title: '购物清单', content: '牛奶、鸡蛋、面包' }),
+};
+
+function describeResult(result: ToolResult | undefined): string {
+  if (result === undefined) return '没有收到工具结果';
+  if (result.isError) return '工具执行失败';
+  const value = result.value?.value;
+  return typeof value === 'number' ? `结果是 ${value}` : '工具已执行';
+}
+
+const scenarioList: Scenario[] = [
+  {
+    name: 'default',
+    description: `没有场景标记时的默认回复「${DEFAULT_REPLY}」，每 2 字一片`,
+    reply: () => text(DEFAULT_REPLY, 2),
+  },
+  {
+    name: 'text',
+    description: '约 200 字的固定段落，每 4 字一片，间隔 20 ms',
+    reply: () => text(LONG_TEXT),
+  },
+  {
+    name: 'slow',
+    description: '同 text，间隔 300 ms，用于测试取消与心跳',
+    reply: () => text(LONG_TEXT, 4, SLOW_INTERVAL_MS),
+  },
+  {
+    name: 'tool-auto',
+    description: '第 1 步调用 calculator（1+2）；第 2 步根据工具结果回复',
+    reply: ({ step, toolResults }) =>
+      step === 1
+        ? toolCalls(calculator('1+2'))
+        : text(`1+2 的计算${describeResult(toolResults[0])}。`),
+  },
+  {
+    name: 'tool-approval',
+    description: '第 1 步调用需要确认的 save_note；第 2 步回复「已保存」或「已取消保存」',
+    reply: ({ step, toolResults }) => {
+      if (step === 1) return toolCalls(SAVE_NOTE);
+      return text(toolResults[0]?.isError === false ? '已保存' : '已取消保存');
+    },
+  },
+  {
+    name: 'multi-tool',
+    description: '第 1、2 步各调用一次 calculator，第 3 步回复',
+    reply: ({ step, toolResults }) => {
+      if (step === 1) return toolCalls(calculator('1+2'));
+      if (step === 2) return toolCalls(calculator('3*4'));
+      return text(`第二次计算${describeResult(toolResults[0])}。`);
+    },
+  },
+  {
+    name: 'tool-loop',
+    description: '每一步都调用 calculator，用于验证步数上限',
+    reply: () => toolCalls(calculator('1+1')),
+  },
+  {
+    name: 'slow-tool',
+    description: '第 1 步调用 slow_task（5 秒），用于测试取消与工具超时',
+    reply: ({ step }) =>
+      step === 1
+        ? toolCalls({ name: 'slow_task', arguments: JSON.stringify({ seconds: 5 }) })
+        : text('耗时任务已完成。'),
+  },
+  {
+    name: 'stream-cut',
+    description: '发出 3 个文字分片后直接断开连接，不发 [DONE]',
+    reply: () => ({
+      type: 'stream_cut',
+      text: LONG_TEXT,
+      chunkSize: 4,
+      intervalMs: TEXT_INTERVAL_MS,
+      chunksBeforeCut: 3,
+    }),
+  },
+  {
+    name: 'hang',
+    description: '返回响应头后不再发送数据，用于验证模型请求超时',
+    reply: () => ({ type: 'hang' }),
+  },
+  {
+    name: 'rate-limit',
+    description: '返回 429，Retry-After: 1',
+    reply: () => ({
+      type: 'error',
+      status: 429,
+      errorType: 'rate_limit_error',
+      code: 'rate_limit_exceeded',
+      message: '请求过于频繁，请稍后重试。',
+      retryAfterSeconds: 1,
+    }),
+  },
+  {
+    name: 'server-error',
+    description: '返回 500',
+    reply: () => ({
+      type: 'error',
+      status: 500,
+      errorType: 'server_error',
+      code: null,
+      message: '模拟的服务端错误。',
+    }),
+  },
+  {
+    name: 'bad-arguments',
+    description: '调用 calculator，参数是不完整的 JSON；第 2 步回复',
+    reply: ({ step }) =>
+      step === 1
+        ? toolCalls({ name: 'calculator', arguments: '{"expression": "1+' })
+        : text('参数格式有误，没能完成计算。'),
+  },
+  {
+    name: 'wrong-arguments',
+    description: '调用 calculator，参数是合法 JSON 但字段不对；第 2 步回复',
+    reply: ({ step }) =>
+      step === 1
+        ? toolCalls({ name: 'calculator', arguments: JSON.stringify({ expr: '1+2' }) })
+        : text('参数字段有误，没能完成计算。'),
+  },
+  {
+    name: 'unknown-tool',
+    description: '调用不存在的工具 get_weather；第 2 步回复',
+    reply: ({ step }) =>
+      step === 1
+        ? toolCalls({ name: 'get_weather', arguments: JSON.stringify({ city: '上海' }) })
+        : text('没有可用的天气工具。'),
+  },
+  {
+    name: 'tool-error',
+    description: '调用 calculator 计算 1/0，工具执行失败；第 2 步回复',
+    reply: ({ step, toolResults }) =>
+      step === 1 ? toolCalls(calculator('1/0')) : text(`计算${describeResult(toolResults[0])}。`),
+  },
+  {
+    name: 'parallel-tools',
+    description:
+      '第 1 步在同一次响应里返回 calculator（index 0）和 save_note（index 1）；第 2 步回复',
+    reply: ({ step, toolResults }) => {
+      if (step === 1) return toolCalls(calculator('1+2'), SAVE_NOTE);
+      const note = resultOf(toolResults, 1, 1)?.isError === false ? '笔记已保存' : '笔记没有保存';
+      return text(`计算${describeResult(resultOf(toolResults, 1, 0))}，${note}。`);
+    },
+  },
+  {
+    name: 'vendor-quirks',
+    description:
+      '每片带 obfuscation；不论是否要求都在 [DONE] 前发 choices 为空的用量分片；calculator 参数切成多片，id 和 name 只在第一片；第 2 步回复',
+    vendorQuirks: true,
+    reply: ({ step, toolResults }) =>
+      step === 1
+        ? toolCalls(calculator('(1+2)*3'))
+        : text(`(1+2)*3 的计算${describeResult(toolResults[0])}。`),
+  },
+];
+
+export const scenarios: ReadonlyMap<string, Scenario> = new Map(
+  scenarioList.map((scenario) => [scenario.name, scenario]),
+);
+
+export const scenarioNames: readonly string[] = scenarioList.map((scenario) => scenario.name);

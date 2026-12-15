@@ -1,0 +1,355 @@
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  lutimesSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer, type Server } from 'node:net';
+import { removeStaleStaging, renameWithRetry, reset } from '../src/commands/start.ts';
+import { findFreePort, isPortInUse } from '../src/ports.ts';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { runCli } from '../src/app.ts';
+import { ExitCode } from '../src/exit-codes.ts';
+import { captureOutput, LESSON_PATH, makeContext, makeRepo } from './helpers.ts';
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup();
+});
+
+function setup(edit?: Parameters<typeof makeRepo>[0]) {
+  const repo = makeRepo(edit);
+  cleanups.push(repo.cleanup);
+  const out = captureOutput();
+  return { root: repo.root, out, ctx: makeContext(repo.root, out) };
+}
+
+describe('参数与编号', () => {
+  it('没有参数时列出可用命令和已上线课程，退出码 2', async () => {
+    const { out, ctx } = setup();
+    expect(await runCli([], ctx)).toBe(ExitCode.usage);
+    expect(out.text()).toContain('doctor [编号]');
+    expect(out.text()).toContain('1.7 最小流式对话页');
+  });
+
+  it('命令写错时给出相近的命令', async () => {
+    const { out, ctx } = setup();
+    expect(await runCli(['tset', '1.7'], ctx)).toBe(ExitCode.usage);
+    expect(out.text()).toContain('你是不是要用 test？');
+  });
+
+  it('编号写错时给出相近的编号和已上线课程', async () => {
+    const { out, ctx } = setup();
+    expect(await runCli(['start', '1.77'], ctx)).toBe(ExitCode.usage);
+    expect(out.text()).toContain('没有编号为「1.77」的课程');
+    expect(out.text()).toContain('1.7 最小流式对话页');
+    expect(out.text()).toContain('已上线的课程：1.7、2.19、3.9');
+  });
+
+  it('编写中的课程说明还没有代码', async () => {
+    const { out, ctx } = setup();
+    expect(await runCli(['start', '1.8'], ctx)).toBe(ExitCode.usage);
+    expect(out.text()).toContain('还在编写中');
+  });
+
+  it('所有命令都接受 --verbose', async () => {
+    const { ctx, out } = setup();
+    expect(await runCli(['doctor', '1.7', '--verbose'], ctx)).not.toBe(ExitCode.usage);
+    expect(await runCli(['start', '1.7', '--verbose'], ctx)).toBe(ExitCode.ok);
+    expect(await runCli(['reset', '1.7', '--verbose'], ctx)).toBe(ExitCode.ok);
+    expect(out.text()).not.toContain('不支持');
+  });
+
+  it('命令不支持的选项直接报错', async () => {
+    const { out, ctx } = setup();
+    expect(await runCli(['start', '1.7', '--mine'], ctx)).toBe(ExitCode.usage);
+    expect(out.text()).toContain('start 命令不支持 --mine');
+  });
+
+  it('编号可以写成 1-7 或目录名', async () => {
+    const { ctx } = setup();
+    expect(await runCli(['start', '1-7'], ctx)).toBe(ExitCode.ok);
+    expect(await runCli(['reset', '1-7-minimal-chat'], ctx)).toBe(ExitCode.ok);
+  });
+});
+
+describe('start / reset', () => {
+  it('复制起始代码（不含依赖目录），链接课程依赖并写入 tsconfig；已开始过的不覆盖', async () => {
+    const { root, out, ctx } = setup();
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+
+    const workspace = join(root, 'workspace', '1.7');
+    expect(readFileSync(join(workspace, 'src/hook.ts'), 'utf8')).toContain('value');
+    expect(realpathSync(join(workspace, 'node_modules'))).toBe(
+      realpathSync(join(root, LESSON_PATH, 'node_modules')),
+    );
+    expect(readlinkSync(join(workspace, 'node_modules'))).not.toMatch(/^\//);
+    expect(existsSync(join(workspace, 'node_modules/some-package'))).toBe(true);
+    expect(readFileSync(join(workspace, 'tsconfig.json'), 'utf8')).toContain(
+      '"extends": "../../lessons/stage-1/1-7-minimal-chat/tsconfig.json"',
+    );
+
+    // 第一次 start 的「接下来」里有 reset 的用法
+    expect(out.text()).toContain('4. 想从头再来：pnpm lesson reset 1.7');
+
+    writeFileSync(join(workspace, 'src/hook.ts'), '// 我的代码\n');
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(out.text()).toContain('已经开始过');
+    expect(readFileSync(join(workspace, 'src/hook.ts'), 'utf8')).toBe('// 我的代码\n');
+  });
+
+  it('复制中途失败时不留下半成品，下次 start 仍能正常开始；意外错误给出中文说明，退出码 3', async () => {
+    const { root, out, ctx } = setup();
+    const secret = join(root, LESSON_PATH, 'starter/src/locked.ts');
+    writeFileSync(secret, '');
+    chmodSync(secret, 0o000);
+    try {
+      expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.environment);
+      expect(out.text()).toContain('没有权限访问');
+      expect(existsSync(join(root, 'workspace', '1.7'))).toBe(false);
+      expect(readdirSync(join(root, 'workspace'))).toEqual([]);
+    } finally {
+      chmodSync(secret, 0o644);
+    }
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+  });
+
+  it('workspace 目录是普通权限，不是临时目录的 0700；以前中断留下的临时目录会被清掉', async () => {
+    const { root, ctx } = setup();
+    const stale = join(root, 'workspace', '.tmp-1.7-old');
+    mkdirSync(stale, { recursive: true });
+    const old = new Date(Date.now() - 60 * 60_000);
+    utimesSync(stale, old, old);
+    const fresh = join(root, 'workspace', '.tmp-1.7-running');
+    mkdirSync(fresh);
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(statSync(join(root, 'workspace', '1.7')).mode & 0o777).toBe(0o777 & ~process.umask());
+    expect(existsSync(stale)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
+  });
+
+  it('清理临时目录时，失效的 .tmp-* 链接也能删掉，不会报错退出', () => {
+    const { root } = setup();
+    const workspace = join(root, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const dangling = join(workspace, '.tmp-1.7-dangling');
+    symlinkSync(join(root, 'gone'), dangling);
+    const old = new Date(Date.now() - 60 * 60_000);
+    lutimesSync(dangling, old, old);
+    expect(() => removeStaleStaging(workspace, '1.7')).not.toThrow();
+    expect(() => lstatSync(dangling)).toThrow();
+  });
+
+  it('Windows 上改名遇到占用时有限次重试，其他系统直接报错', () => {
+    const { root } = setup();
+    const from = join(root, 'from');
+    const lockedParent = join(root, 'locked');
+    mkdirSync(from);
+    mkdirSync(lockedParent);
+    chmodSync(lockedParent, 0o500);
+    try {
+      const started = Date.now();
+      expect(() =>
+        renameWithRetry(from, join(lockedParent, 'to'), { windows: true, delaysMs: [30, 30] }),
+      ).toThrow(/EACCES|EPERM/);
+      // 两次重试各等 30 毫秒
+      expect(Date.now() - started).toBeGreaterThanOrEqual(55);
+      expect(() => renameWithRetry(from, join(lockedParent, 'to'), { windows: false })).toThrow(
+        /EACCES|EPERM/,
+      );
+    } finally {
+      chmodSync(lockedParent, 0o700);
+    }
+    renameWithRetry(from, join(lockedParent, 'to'), { windows: true, delaysMs: [] });
+    expect(existsSync(join(lockedParent, 'to'))).toBe(true);
+  });
+
+  it('已经开始过时只补齐编辑器环境，不碰学习者的文件', async () => {
+    const { root, ctx } = setup();
+    await runCli(['start', '1.7'], ctx);
+    const workspace = join(root, 'workspace', '1.7');
+    writeFileSync(join(workspace, 'src/hook.ts'), '// 我的代码\n');
+    rmSync(join(workspace, 'node_modules'));
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(readFileSync(join(workspace, 'src/hook.ts'), 'utf8')).toBe('// 我的代码\n');
+    expect(existsSync(join(workspace, 'node_modules/some-package'))).toBe(true);
+  });
+
+  it('同一秒内连续 reset，备份目录名不冲突；输出说明备份不能直接运行', async () => {
+    const { root, out, ctx } = setup();
+    await runCli(['start', '1.7'], ctx);
+    const now = new Date(2026, 0, 2, 3, 4, 5);
+    expect(reset(ctx, '1.7', now)).toBe(ExitCode.ok);
+    expect(reset(ctx, '1.7', now)).toBe(ExitCode.ok);
+    expect(readdirSync(join(root, 'workspace/.backup')).sort()).toEqual([
+      '1.7-20260102-030405',
+      '1.7-20260102-030405-2',
+    ]);
+    expect(out.text()).toContain('不能直接在那里运行和判题');
+  });
+
+  it('reset 先备份再恢复起始代码', async () => {
+    const { root, ctx } = setup();
+    await runCli(['start', '1.7'], ctx);
+    const workspace = join(root, 'workspace', '1.7');
+    writeFileSync(join(workspace, 'src/hook.ts'), '// 我的代码\n');
+
+    expect(await runCli(['reset', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(readFileSync(join(workspace, 'src/hook.ts'), 'utf8')).toContain('value');
+    const [backup] = readdirSync(join(root, 'workspace/.backup'));
+    expect(backup).toMatch(/^1\.7-\d{8}-\d{6}$/);
+    expect(readFileSync(join(root, 'workspace/.backup', backup!, 'src/hook.ts'), 'utf8')).toBe(
+      '// 我的代码\n',
+    );
+  });
+});
+
+describe('test', () => {
+  it('还没有 start 时提示先开始，退出码 2', async () => {
+    const { out, ctx } = setup();
+    expect(await runCli(['test', '1.7'], ctx)).toBe(ExitCode.usage);
+    expect(out.text()).toContain('pnpm lesson start 1.7');
+  });
+
+  it('--starter 不通过、--solution 通过', async () => {
+    const { ctx } = setup();
+    expect(await runCli(['test', '1.7', '--starter'], ctx)).toBe(ExitCode.failed);
+    expect(await runCli(['test', '1.7', '--solution'], ctx)).toBe(ExitCode.ok);
+  });
+
+  it('代码一加载就报错时算学习者的问题，退出码 1，并说明判题测试没能运行', async () => {
+    const { root, out, ctx } = setup();
+    writeFileSync(join(root, LESSON_PATH, 'starter/mode.txt'), 'import-error');
+    expect(await runCli(['test', '1.7', '--starter'], ctx)).toBe(ExitCode.failed);
+    expect(out.text()).toContain('正在判题，通常不到 1 分钟');
+    expect(out.text()).toContain('判题测试没能运行：');
+    expect(out.text()).toContain('SyntaxError: Unexpected token');
+    expect(out.text()).toContain('判题测试没能运行，还不知道各条要求的情况');
+  });
+
+  it('判题命令没有写出报告时算环境问题，退出码 3，并附上测试工具的输出', async () => {
+    const { root, out, ctx } = setup();
+    writeFileSync(join(root, LESSON_PATH, 'starter/mode.txt'), 'crash');
+    expect(await runCli(['test', '1.7', '--starter'], ctx)).toBe(ExitCode.environment);
+    expect(out.text()).toContain('SyntaxError: boom');
+    expect(out.text()).toContain('代码让测试进程提前结束了');
+    expect(out.text()).toContain('测试工具本身没跑起来');
+  });
+
+  it('缺少课程需要的工具时退出码 3，并给出官方安装链接', async () => {
+    if (spawnSync('go', ['version']).error === undefined) return; // 本机装了 Go 时跳过
+    const { out, ctx } = setup((lesson) => {
+      lesson.toolchain = ['node', 'go'];
+    });
+    expect(await runCli(['test', '1.7', '--solution'], ctx)).toBe(ExitCode.environment);
+    expect(out.text()).toContain('https://go.dev/doc/install');
+  });
+
+  it('--solution 与 --starter 不能同时用', async () => {
+    const { ctx } = setup();
+    expect(await runCli(['test', '1.7', '--solution', '--starter'], ctx)).toBe(ExitCode.usage);
+  });
+});
+
+describe('demo', () => {
+  let server: Server | undefined;
+  afterEach(async () => {
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    server = undefined;
+  });
+
+  async function occupyPort(): Promise<number> {
+    server = createServer();
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    return typeof address === 'object' && address !== null ? address.port : 0;
+  }
+
+  it('端口被占用时给出端口和改端口的方法，建议的端口确实空闲，退出码 3', async () => {
+    const port = await occupyPort();
+    const { out, ctx } = setup((lesson) => {
+      lesson.demo = { command: ['node', '-e', '0'], port };
+    });
+    expect(await runCli(['demo', '1.7'], ctx)).toBe(ExitCode.environment);
+    expect(out.text()).toContain(`端口 ${port} 已被占用`);
+    const suggested = Number(/--port (\d+)/.exec(out.text())?.[1]);
+    expect(suggested).toBeGreaterThan(0);
+    expect(await isPortInUse(suggested)).toBe(false);
+  });
+
+  it('lesson.json 写了 hint 时用它说明怎么访问，而不是提示打开根路径', async () => {
+    const port = await findFreePort();
+    const { out, ctx } = setup((lesson) => {
+      lesson.demo = {
+        command: ['node', '-e', '0'],
+        port,
+        hint: '用 curl http://localhost:{port}/healthz 访问',
+      };
+    });
+    expect(await runCli(['demo', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(out.text()).toContain(`用 curl http://localhost:${port}/healthz 访问`);
+    expect(out.text()).not.toContain('打开 http://');
+  });
+
+  it('环境变量 MOCK_LLM_PORT 不是端口号时说明原因，退出码 3', async () => {
+    const { out, ctx } = setup((lesson) => {
+      lesson.demo = { command: ['node', '-e', '0'], needsMockLlm: true };
+    });
+    writeFileSync(
+      join(ctx.repoRoot, 'package.json'),
+      JSON.stringify({ scripts: { 'mock-llm': 'x' } }),
+    );
+    mkdirSync(join(ctx.repoRoot, 'packages/mock-llm'), { recursive: true });
+    const env: NodeJS.ProcessEnv = { ...ctx.env, MOCK_LLM_PORT: 'abc' };
+    delete env['LLM_BASE_URL'];
+    expect(await runCli(['demo', '1.7'], { ...ctx, env })).toBe(ExitCode.environment);
+    expect(out.text()).toContain('MOCK_LLM_PORT 应为 1～65535 的整数');
+  });
+
+  it('运行参考答案，把被测目录和端口传给示例', async () => {
+    const { ctx, root } = setup((lesson) => {
+      lesson.demo = {
+        command: [
+          'node',
+          '-e',
+          'require("fs").writeFileSync("seen.txt", process.env.LESSON_TARGET + "|" + process.argv[1])',
+          '{port}',
+        ],
+        port: 4999,
+      };
+    });
+    const port = await findFreePort();
+    expect(await runCli(['demo', '1.7', '--port', String(port)], ctx)).toBe(ExitCode.ok);
+    const seen = readFileSync(join(root, LESSON_PATH, 'solution/seen.txt'), 'utf8');
+    expect(seen).toBe(`${join(root, LESSON_PATH, 'solution')}|${port}`);
+  });
+
+  it('示例异常退出时退出码 1', async () => {
+    const { ctx } = setup((lesson) => {
+      lesson.demo = { command: ['node', '-e', 'process.exit(5)'] };
+    });
+    expect(await runCli(['demo', '1.7'], ctx)).toBe(ExitCode.failed);
+  });
+
+  it('需要模拟模型、仓库里却没有时说明原因，退出码 3', async () => {
+    const { out, ctx } = setup((lesson) => {
+      lesson.demo = { command: ['node', '-e', '0'], needsMockLlm: true };
+    });
+    const env = { ...ctx.env };
+    delete env['LLM_BASE_URL'];
+    expect(await runCli(['demo', '1.7'], { ...ctx, env })).toBe(ExitCode.environment);
+    expect(out.text()).toContain('需要模拟模型服务');
+  });
+});

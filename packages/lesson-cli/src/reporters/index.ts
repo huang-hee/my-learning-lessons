@@ -1,0 +1,10 @@
+import type { LessonJson } from '../lesson-json.ts';
+import { junitAdapter } from './junit.ts';
+import type { ReporterAdapter } from './types.ts';
+
+export type { CaseResult, ReporterAdapter } from './types.ts';
+
+/** lesson.json 的 test.reporter 到适配器的映射；Rust、Go 的适配器随对应阶段加进来。 */
+export const reporterAdapters: Record<LessonJson['test']['reporter'], ReporterAdapter> = {
+  junit: junitAdapter,
+};

@@ -1,0 +1,521 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  DEFAULT_REPLY,
+  LONG_TEXT,
+  scenarioNames,
+  startMockLlm,
+  type MockLlmServer,
+} from '../src/index.ts';
+
+let server: MockLlmServer;
+beforeAll(async () => {
+  server = await startMockLlm();
+});
+afterAll(async () => {
+  await server.close();
+});
+
+interface ToolCallDelta {
+  index: number;
+  id?: string;
+  type?: string;
+  function: { name?: string; arguments?: string };
+}
+
+interface Chunk {
+  id: string;
+  object: string;
+  model: string;
+  choices: {
+    index: number;
+    delta: { role?: string; content?: string | null; tool_calls?: ToolCallDelta[] };
+    finish_reason: string | null;
+  }[];
+  usage?: Record<string, number> | null;
+  obfuscation?: string;
+}
+
+interface ErrorBody {
+  error: { message: string; type: string; param: null; code: string | null };
+}
+
+interface Completion {
+  object: string;
+  choices: {
+    finish_reason: string;
+    message: { tool_calls: { function: { name: string } }[] };
+  }[];
+}
+
+interface Message {
+  role: string;
+  content: string | null;
+  tool_call_id?: string;
+}
+
+function user(text: string): Message {
+  return { role: 'user', content: text };
+}
+const assistant: Message = { role: 'assistant', content: null };
+function tool(content: unknown, toolCallId = 'call_mock_1_0'): Message {
+  return { role: 'tool', content: JSON.stringify(content), tool_call_id: toolCallId };
+}
+
+async function post(body: unknown): Promise<Response> {
+  return fetch(`${server.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer anything' },
+    body: JSON.stringify(body),
+  });
+}
+
+interface StreamResult {
+  raw: string;
+  chunks: Chunk[];
+  done: boolean;
+}
+
+async function stream(
+  messages: Message[],
+  extra: Record<string, unknown> = {},
+): Promise<StreamResult> {
+  const response = await post({ model: 'mock', stream: true, messages, ...extra });
+  expect(response.status).toBe(200);
+  expect(response.headers.get('content-type')).toContain('text/event-stream');
+  let raw = '';
+  const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+  const decoder = new TextDecoder();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      raw += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    // stream-cut 场景连接被直接断开，已经读到的内容保留在 raw 里
+  }
+  const datas = raw
+    .split('\n\n')
+    .filter((block) => block.startsWith('data: '))
+    .map((block) => block.slice('data: '.length));
+  const done = datas.at(-1) === '[DONE]';
+  const chunks = datas.filter((data) => data !== '[DONE]').map((data) => JSON.parse(data) as Chunk);
+  return { raw, chunks, done };
+}
+
+function contentOf(chunks: Chunk[]): string {
+  return chunks.map((chunk) => chunk.choices[0]?.delta.content ?? '').join('');
+}
+
+function toolCallsOf(chunks: Chunk[]): ToolCallDelta[] {
+  return chunks.flatMap((chunk) => chunk.choices[0]?.delta.tool_calls ?? []);
+}
+
+function argumentsOf(chunks: Chunk[]): string {
+  return toolCallsOf(chunks)
+    .map((call) => call.function.arguments ?? '')
+    .join('');
+}
+
+function finishReasonOf(chunks: Chunk[]): string | null | undefined {
+  return chunks.findLast((chunk) => chunk.choices.length > 0)?.choices[0]?.finish_reason;
+}
+
+function deltaContents(chunks: Chunk[]): (string | null | undefined)[] {
+  return chunks.map((chunk) => chunk.choices[0]?.delta.content);
+}
+
+function splitEvery(text: string, size: number): string[] {
+  const characters = Array.from(text);
+  const result: string[] = [];
+  for (let i = 0; i < characters.length; i += size)
+    result.push(characters.slice(i, i + size).join(''));
+  return result;
+}
+
+describe('基础接口', () => {
+  it('GET /healthz 返回 200', async () => {
+    const response = await fetch(`${server.url}/healthz`);
+    expect(response.status).toBe(200);
+  });
+
+  it('GET /v1/models 列出 mock 模型', async () => {
+    const body = (await (await fetch(`${server.baseUrl}/models`)).json()) as {
+      data: { id: string }[];
+    };
+    expect(body.data[0]?.id).toBe('mock');
+  });
+
+  it('请求体不是 JSON 时返回 400', async () => {
+    const response = await fetch(`${server.baseUrl}/chat/completions`, {
+      method: 'POST',
+      body: '{',
+    });
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as ErrorBody).error.type).toBe('invalid_request_error');
+  });
+
+  it('未知场景返回 400 并说明场景名', async () => {
+    const response = await post({ messages: [user('[[scenario:nope]]')] });
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as ErrorBody).error.message).toContain('nope');
+  });
+
+  it('不存在的接口返回 404', async () => {
+    expect((await fetch(`${server.url}/v1/other`)).status).toBe(404);
+  });
+});
+
+describe('流式格式', () => {
+  it('无标记时返回默认回复：第一片带 role，每 2 字一片，最后一片带 stop，再发 [DONE]', async () => {
+    const { chunks, done } = await stream([user('你好')]);
+    expect(done).toBe(true);
+    expect(chunks[0]?.choices[0]?.delta).toEqual({ role: 'assistant', content: '' });
+    expect(deltaContents(chunks.slice(1, -1))).toEqual(splitEvery(DEFAULT_REPLY, 2));
+    expect(chunks.at(-1)?.choices[0]).toMatchObject({ delta: {}, finish_reason: 'stop' });
+    for (const chunk of chunks) {
+      expect(chunk).toMatchObject({ object: 'chat.completion.chunk', model: 'mock' });
+      expect(chunk).not.toHaveProperty('obfuscation');
+    }
+  });
+
+  it('同一次请求的分片 id 相同，重复请求结果完全相同', async () => {
+    const first = await stream([user('[[scenario:tool-auto]] 算一下')]);
+    const second = await stream([user('[[scenario:tool-auto]] 算一下')]);
+    expect(new Set(first.chunks.map((chunk) => chunk.id)).size).toBe(1);
+    expect(second.raw).toBe(first.raw);
+  });
+
+  it('include_usage 为 true 时在 [DONE] 前多一个 choices 为空的用量分片', async () => {
+    const { chunks, done } = await stream([user('你好')], {
+      stream_options: { include_usage: true },
+    });
+    expect(done).toBe(true);
+    const last = chunks.at(-1);
+    expect(last?.choices).toEqual([]);
+    expect(last?.usage).toMatchObject({ completion_tokens: Array.from(DEFAULT_REPLY).length });
+    expect(chunks.slice(0, -1).every((chunk) => !('usage' in chunk))).toBe(true);
+  });
+
+  it('场景标记只看最后一条 user 消息，步骤从它之后的 assistant 消息数算起', async () => {
+    const history = [
+      user('[[scenario:tool-auto]]'),
+      assistant,
+      tool({ value: 3 }),
+      { role: 'assistant', content: '1+2 的计算结果是 3。' },
+    ];
+    const { chunks } = await stream([...history, user('[[scenario:tool-auto]] 再算一次')]);
+    expect(toolCallsOf(chunks)[0]?.function.name).toBe('calculator');
+  });
+});
+
+describe('各场景', () => {
+  it('text：约 200 字的段落，每 4 字一片', async () => {
+    const { chunks, done } = await stream([user('[[scenario:text]]')]);
+    expect(done).toBe(true);
+    expect(Array.from(LONG_TEXT).length).toBeGreaterThanOrEqual(180);
+    expect(Array.from(LONG_TEXT).length).toBeLessThanOrEqual(220);
+    expect(deltaContents(chunks.slice(1, -1))).toEqual(splitEvery(LONG_TEXT, 4));
+  });
+
+  it('slow：内容同 text，相邻分片间隔约 300 ms', async () => {
+    const response = await post({ stream: true, messages: [user('[[scenario:slow]]')] });
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    const times: number[] = [];
+    let buffer = '';
+    while (times.length < 4) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += new TextDecoder().decode(value);
+      const count = buffer.split('\n\n').length - 1;
+      while (times.length < count) times.push(performance.now());
+    }
+    await reader.cancel();
+    expect(times[3]! - times[2]!).toBeGreaterThanOrEqual(250);
+  });
+
+  it('tool-auto：第 1 步调用 calculator，第 2 步按工具结果回复', async () => {
+    const first = await stream([user('[[scenario:tool-auto]]')]);
+    const calls = toolCallsOf(first.chunks);
+    expect(calls[0]).toEqual({
+      index: 0,
+      id: 'call_mock_1_0',
+      type: 'function',
+      function: { name: 'calculator', arguments: '' },
+    });
+    expect(calls.slice(1).every((call) => Object.keys(call).join() === 'index,function')).toBe(
+      true,
+    );
+    expect(argumentsOf(first.chunks)).toBe('{"expression":"1+2"}');
+    expect(finishReasonOf(first.chunks)).toBe('tool_calls');
+
+    const second = await stream([user('[[scenario:tool-auto]]'), assistant, tool({ value: 3 })]);
+    expect(contentOf(second.chunks)).toBe('1+2 的计算结果是 3。');
+    expect(finishReasonOf(second.chunks)).toBe('stop');
+  });
+
+  it('tool-approval：第 2 步按工具结果回复「已保存」或「已取消保存」', async () => {
+    const first = await stream([user('[[scenario:tool-approval]]')]);
+    expect(toolCallsOf(first.chunks)[0]?.function.name).toBe('save_note');
+    const saved = await stream([
+      user('[[scenario:tool-approval]]'),
+      assistant,
+      tool({ note_id: 'n1' }),
+    ]);
+    expect(contentOf(saved.chunks)).toBe('已保存');
+    const rejected = await stream([
+      user('[[scenario:tool-approval]]'),
+      assistant,
+      tool({ error: { code: 'tool_rejected', message: '用户拒绝' } }),
+    ]);
+    expect(contentOf(rejected.chunks)).toBe('已取消保存');
+  });
+
+  it('multi-tool：第 1、2 步各调用一次 calculator，第 3 步回复', async () => {
+    const base = [user('[[scenario:multi-tool]]')];
+    expect(argumentsOf((await stream(base)).chunks)).toBe('{"expression":"1+2"}');
+    const step2 = [...base, assistant, tool({ value: 3 })];
+    expect(argumentsOf((await stream(step2)).chunks)).toBe('{"expression":"3*4"}');
+    const step3 = await stream([...step2, assistant, tool({ value: 12 })]);
+    expect(contentOf(step3.chunks)).toBe('第二次计算结果是 12。');
+  });
+
+  it('tool-loop：每一步都调用 calculator', async () => {
+    const messages: Message[] = [user('[[scenario:tool-loop]]')];
+    for (let step = 1; step <= 9; step += 1) {
+      const { chunks } = await stream(messages);
+      expect(toolCallsOf(chunks)[0]?.function.name).toBe('calculator');
+      messages.push(assistant, tool({ value: 2 }));
+    }
+  });
+
+  it('slow-tool：第 1 步调用 slow_task，参数为 5 秒', async () => {
+    const { chunks } = await stream([user('[[scenario:slow-tool]]')]);
+    expect(toolCallsOf(chunks)[0]?.function.name).toBe('slow_task');
+    expect(argumentsOf(chunks)).toBe('{"seconds":5}');
+  });
+
+  it('stream-cut：发出 3 个文字分片后断开，不发 [DONE]', async () => {
+    const { chunks, done } = await stream([user('[[scenario:stream-cut]]')]);
+    expect(done).toBe(false);
+    expect(deltaContents(chunks.slice(1))).toEqual(splitEvery(LONG_TEXT, 4).slice(0, 3));
+  });
+
+  it('hang：返回响应头后不再发送数据', async () => {
+    const response = await post({ stream: true, messages: [user('[[scenario:hang]]')] });
+    expect(response.status).toBe(200);
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    const result = await Promise.race([
+      reader.read().then(() => 'data'),
+      new Promise((resolve) => setTimeout(() => resolve('timeout'), 300)),
+    ]);
+    expect(result).toBe('timeout');
+    await reader.cancel();
+  });
+
+  it('rate-limit：返回 429、Retry-After: 1 和 rate_limit_error', async () => {
+    const response = await post({ stream: true, messages: [user('[[scenario:rate-limit]]')] });
+    expect(response.status).toBe(429);
+    expect(response.headers.get('retry-after')).toBe('1');
+    expect(await response.json()).toMatchObject({
+      error: { type: 'rate_limit_error', param: null },
+    });
+  });
+
+  it('server-error：返回 500 和 server_error', async () => {
+    const response = await post({ stream: true, messages: [user('[[scenario:server-error]]')] });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toMatchObject({ error: { type: 'server_error', param: null } });
+  });
+
+  it('bad-arguments：calculator 的参数是不完整的 JSON，第 2 步回复', async () => {
+    const { chunks } = await stream([user('[[scenario:bad-arguments]]')]);
+    expect(() => JSON.parse(argumentsOf(chunks)) as unknown).toThrow();
+    const second = await stream([
+      user('[[scenario:bad-arguments]]'),
+      assistant,
+      tool({ error: { code: 'invalid_tool_arguments' } }),
+    ]);
+    expect(finishReasonOf(second.chunks)).toBe('stop');
+  });
+
+  it('wrong-arguments：calculator 的参数是合法 JSON 但字段不对', async () => {
+    const { chunks } = await stream([user('[[scenario:wrong-arguments]]')]);
+    expect(JSON.parse(argumentsOf(chunks))).toEqual({ expr: '1+2' });
+  });
+
+  it('unknown-tool：调用不存在的工具 get_weather', async () => {
+    const { chunks } = await stream([user('[[scenario:unknown-tool]]')]);
+    expect(toolCallsOf(chunks)[0]?.function.name).toBe('get_weather');
+  });
+
+  it('tool-error：calculator 计算 1/0', async () => {
+    const { chunks } = await stream([user('[[scenario:tool-error]]')]);
+    expect(argumentsOf(chunks)).toBe('{"expression":"1/0"}');
+  });
+
+  it('parallel-tools：一次返回 index 0 的 calculator 和 index 1 的 save_note，第 2 步按两个结果回复', async () => {
+    const { chunks } = await stream([user('[[scenario:parallel-tools]]')]);
+    const calls = toolCallsOf(chunks);
+    const heads = calls.filter((call) => 'id' in call);
+    expect(heads.map((call) => [call.index, call.function.name])).toEqual([
+      [0, 'calculator'],
+      [1, 'save_note'],
+    ]);
+    expect(finishReasonOf(chunks)).toBe('tool_calls');
+    const second = await stream([
+      user('[[scenario:parallel-tools]]'),
+      assistant,
+      tool({ value: 3 }, 'call_mock_1_0'),
+      tool({ note_id: 'n1' }, 'call_mock_1_1'),
+    ]);
+    expect(contentOf(second.chunks)).toBe('计算结果是 3，笔记已保存。');
+  });
+
+  it('parallel-tools：工具结果按 tool_call_id 对应，不按回传的先后顺序', async () => {
+    const reversed = await stream([
+      user('[[scenario:parallel-tools]]'),
+      assistant,
+      tool({ error: { code: 'tool_rejected', message: '拒绝' } }, 'call_mock_1_1'),
+      tool({ value: 3 }, 'call_mock_1_0'),
+    ]);
+    expect(contentOf(reversed.chunks)).toBe('计算结果是 3，笔记没有保存。');
+  });
+
+  it('vendor-quirks：每片带 obfuscation，参数至少 3 片，id 和 name 只在第一片', async () => {
+    const { chunks, done } = await stream([user('[[scenario:vendor-quirks]]')]);
+    expect(done).toBe(true);
+    expect(chunks.every((chunk) => typeof chunk.obfuscation === 'string')).toBe(true);
+    // 没有要求用量也会发用量分片，保证调用方一定会遇到 choices 为空的分片
+    expect(chunks.at(-1)?.choices).toEqual([]);
+    expect(typeof chunks.at(-1)?.usage?.total_tokens).toBe('number');
+    expect(chunks.slice(0, -1).some((chunk) => 'usage' in chunk)).toBe(false);
+    const calls = toolCallsOf(chunks);
+    expect(calls.length).toBeGreaterThanOrEqual(3);
+    expect(calls[0]).toMatchObject({
+      index: 0,
+      id: 'call_mock_1_0',
+      function: { name: 'calculator' },
+    });
+    expect(calls[0]?.function.arguments).not.toBe('');
+    for (const call of calls.slice(1))
+      expect(Object.keys(call).sort()).toEqual(['function', 'index']);
+    expect(JSON.parse(argumentsOf(chunks))).toEqual({ expression: '(1+2)*3' });
+  });
+
+  it('vendor-quirks：带 include_usage 时其余分片 usage 为 null，最后有用量分片', async () => {
+    const { chunks } = await stream([user('[[scenario:vendor-quirks]]')], {
+      stream_options: { include_usage: true },
+    });
+    expect(chunks.slice(0, -1).every((chunk) => chunk.usage === null)).toBe(true);
+    expect(chunks.at(-1)?.choices).toEqual([]);
+    expect(typeof chunks.at(-1)?.usage?.total_tokens).toBe('number');
+  });
+
+  it('非流式请求返回完整的 chat.completion', async () => {
+    const response = await post({ messages: [user('[[scenario:parallel-tools]]')] });
+    const body = (await response.json()) as Completion;
+    expect(body.object).toBe('chat.completion');
+    expect(body.choices[0]?.finish_reason).toBe('tool_calls');
+    expect(body.choices[0]?.message.tool_calls.map((call) => call.function.name)).toEqual([
+      'calculator',
+      'save_note',
+    ]);
+  });
+
+  it('每个场景都有说明', () => {
+    expect(scenarioNames).toContain('vendor-quirks');
+    expect(scenarioNames).toContain('parallel-tools');
+  });
+});
+
+describe('测试辅助接口', () => {
+  it('GET /_mock/active 按用户消息里的标记统计还没结束的请求，客户端断开后归零', async () => {
+    const active = async () =>
+      (
+        (await (await fetch(`${server.url}/_mock/active?contains=marker-42`)).json()) as {
+          active: number;
+        }
+      ).active;
+    const response = await post({ stream: true, messages: [user('[[scenario:slow]] marker-42')] });
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    await reader.read();
+    expect(await active()).toBe(1);
+    await reader.cancel();
+    const deadline = Date.now() + 2000;
+    while ((await active()) !== 0 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await active()).toBe(0);
+  });
+});
+
+describe('测试辅助接口：请求记录', () => {
+  it('GET /_mock/requests 按用户消息里的标记返回收到的请求体', async () => {
+    await stream([user('[[scenario:default]] record-7')], {
+      stream_options: { include_usage: true },
+    });
+    const response = await fetch(`${server.url}/_mock/requests?contains=record-7`);
+    const { requests } = (await response.json()) as { requests: { stream_options?: unknown }[] };
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.stream_options).toEqual({ include_usage: true });
+  });
+
+  it('请求体发完后调用方立即断开的请求，不会一直算作进行中', async () => {
+    const { connect } = await import('node:net');
+    const tags = Array.from({ length: 10 }, (_, index) => `half-close-${index}`);
+    for (const [index, tag] of tags.entries()) {
+      const body = JSON.stringify({ stream: true, messages: [user(`[[scenario:slow]] ${tag}`)] });
+      const socket = connect(server.port, '127.0.0.1');
+      socket.on('error', () => undefined);
+      await new Promise((resolve) => socket.once('connect', resolve));
+      const head =
+        'POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n' +
+        `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n`;
+      // 整个请求写出去之后立即断开（一半用 end 半关闭，一半直接销毁）
+      socket.write(head + body, () => (index % 2 === 0 ? socket.end() : socket.destroy()));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const recorded = (await (
+      await fetch(`${server.url}/_mock/requests?contains=half-close-`)
+    ).json()) as { requests: unknown[] };
+    expect(recorded.requests.length, '请求应当确实到达了模拟模型').toBeGreaterThan(0);
+    const active = (await (
+      await fetch(`${server.url}/_mock/active?contains=half-close-`)
+    ).json()) as { active: number };
+    expect(active.active).toBe(0);
+  });
+
+  it('返回 400 的请求也会记录下来', async () => {
+    await post({ messages: [user('[[scenario:nope]] bad-request-9')] });
+    const { requests } = (await (
+      await fetch(`${server.url}/_mock/requests?contains=bad-request-9`)
+    ).json()) as { requests: unknown[] };
+    expect(requests).toHaveLength(1);
+  });
+});
+
+describe('关闭', () => {
+  it('有挂起的 hang 连接时 close 也能完成', async () => {
+    const other = await startMockLlm();
+    const pending = fetch(`${other.baseUrl}/chat/completions`, {
+      method: 'POST',
+      body: JSON.stringify({ stream: true, messages: [user('[[scenario:hang]]')] }),
+    })
+      .then((response) => response.text())
+      .catch(() => 'closed');
+    // 等到连接确实挂在服务端，再关闭，确保测的是「有挂起连接时关闭」
+    const activeHang = async () =>
+      (
+        (await (await fetch(`${other.url}/_mock/active?contains=hang`)).json()) as {
+          active: number;
+        }
+      ).active;
+    const deadline = Date.now() + 2000;
+    while ((await activeHang()) === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(await activeHang()).toBe(1);
+    await other.close();
+    expect(await pending).toBe('closed');
+  });
+});
