@@ -19,6 +19,7 @@ export interface MockLlmHandle {
  * 为示例准备模型服务。
  * - 学习者自己设置了 LLM_BASE_URL：说明要用真实模型，不启动模拟模型，原样沿用。
  * - 否则通过仓库根的 `pnpm mock-llm` 启动模拟模型，等 /healthz 就绪后返回；命令结束时由调用方 stop。
+ *   注入 LLM_BASE_URL 的同时注入 LESSON_MOCK_LLM=1，示例据此知道连的是模拟模型（端口被占用时会换）。
  */
 export async function startMockLlm(
   repoRoot: string,
@@ -81,7 +82,12 @@ export async function startMockLlm(
 
   notes.push(`模拟模型已启动：${baseUrl}（示例结束时自动关闭）`);
   return {
-    env: { LLM_BASE_URL: `${baseUrl}/v1`, LLM_MODEL: env['LLM_MODEL'] ?? 'mock' },
+    env: {
+      LLM_BASE_URL: `${baseUrl}/v1`,
+      LLM_MODEL: env['LLM_MODEL'] ?? 'mock',
+      // 明确告诉示例：这个地址是课程命令启动的模拟模型。端口可能被换掉，示例不能靠端口判断
+      LESSON_MOCK_LLM: '1',
+    },
     notes,
     stop: () => server.kill(),
   };

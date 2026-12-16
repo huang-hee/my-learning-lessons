@@ -205,6 +205,33 @@ test('打开时停在最新消息，生成新内容时自动贴底', async () =>
   );
 });
 
+test('滚动容器变高时（窗口变大、上方的提示条消失）仍然贴底，用户往上滚过时也不会被拉回', async () => {
+  const { list, scrollTo, update } = await mount(50);
+  // 停在底部时容器变高：浏览器把 scrollTop 收回到新的最大值，再派发 scroll 事件
+  await act(async () => {
+    layout.resizeViewport(700);
+    await Promise.resolve();
+  });
+  realHeights.set(49, 300);
+  await update({ count: 50, version: 1 });
+  expectScrollTop(
+    list,
+    49 * ESTIMATE + 300 - 700,
+    '容器从 600 变成 700 高之后，最后一条变高了，应该继续贴底。容器变高时浏览器会把 scrollTop 往回收并派发 scroll 事件，这时用上一次渲染存下的视口高度（600）去判断，会误以为离开了底部；滚动事件里要读滚动容器当前的 clientHeight',
+  );
+
+  // 用户往上滚了以后，容器再变高、变矮，都不能把他拉回底部
+  await scrollTo(1000);
+  for (const height of [800, 500]) {
+    await act(async () => {
+      layout.resizeViewport(height);
+      await Promise.resolve();
+    });
+    await update({ count: 51, version: height });
+    expectScrollTop(list, 1000, `用户往上滚过以后，容器变成 ${height} 高，不应该被拉回底部`);
+  }
+});
+
 test('用户往上滚之后不再被拉回底部，滚回底部后恢复贴底', async () => {
   const { list, scrollTo, update } = await mount(50);
   await scrollTo(1000);

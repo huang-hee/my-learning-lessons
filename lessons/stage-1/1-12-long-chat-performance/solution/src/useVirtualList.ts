@@ -151,8 +151,9 @@ export function useVirtualList({
     const container = containerRef.current;
     if (container === null) return;
     if (following) {
-      // 贴底：总高度变了（新消息、正在生成的消息变高）就滚到底
-      container.scrollTop = Math.max(0, totalHeight - viewport);
+      // 贴底：总高度变了（新消息、正在生成的消息变高）就滚到底。
+      // 视口高度读容器当前的值：容器刚变了大小时，state 里的 viewport 可能还是旧的
+      container.scrollTop = Math.max(0, totalHeight - container.clientHeight);
     } else if (pendingShiftRef.current !== 0) {
       // 滚动锚定：上方的项变高了多少，滚动位置就往下移多少，画面里的内容不动
       container.scrollTop += pendingShiftRef.current;
@@ -165,11 +166,14 @@ export function useVirtualList({
   function onScroll() {
     const container = containerRef.current;
     if (container === null) return;
+    // 位置、视口高度、是否贴底都读当前的值，不用这次渲染时的 state：
+    // 容器变高时，浏览器先收回 scrollTop、派发 scroll，React 还没用新的视口高度重新渲染
     const position = container.scrollTop;
+    const following = followingRef.current;
     // 内容变高时，离底部的距离也会变大，这不是用户离开了底部：只有往上滚才算离开
     const scrolledUp = position < lastPositionRef.current;
     lastPositionRef.current = position;
-    const atBottom = position + viewport >= heights.total() - BOTTOM_THRESHOLD;
+    const atBottom = position + container.clientHeight >= heights.total() - BOTTOM_THRESHOLD;
     const next = atBottom || (following && !scrolledUp);
     // 从底部离开的那一刻记下条数，之后多出来的就是「新消息」
     if (following && !next) setCountWhenLeft(count);

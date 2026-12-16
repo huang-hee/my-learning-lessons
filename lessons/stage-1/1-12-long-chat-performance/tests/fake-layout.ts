@@ -1,6 +1,6 @@
 /**
  * jsdom 不做布局：元素的高度都是 0，也没有 ResizeObserver。这里给判题补上一个假的布局：
- * - 滚动容器的 clientHeight 固定为 VIEWPORT；
+ * - 滚动容器的 clientHeight 开始是 VIEWPORT，resizeViewport() 可以改它，模拟窗口变大、上方提示条消失；
  * - 每一项（带 data-index 的元素）的高度由测试决定，通过 measureItem 交给被测组件；
  * - 内容高度 scrollHeight 按内联样式算：写了 height 的取 height，绝对定位的不占位置，其余把子元素加起来；
  * - scrollTop 和浏览器一样被限制在 0 到 scrollHeight - clientHeight 之间；
@@ -21,8 +21,9 @@ interface Size {
 }
 
 export function installLayout(heightOf: (index: number) => number) {
+  let viewport = VIEWPORT;
   const sizeOf = (element: Element): number =>
-    element.hasAttribute('data-index') ? heightOf(messageIndexOf(element)) : VIEWPORT;
+    element.hasAttribute('data-index') ? heightOf(messageIndexOf(element)) : viewport;
 
   /** 内容的高度：上下内边距，加上不是绝对定位的子元素各自占的高度 */
   function contentHeight(element: HTMLElement): number {
@@ -44,14 +45,16 @@ export function installLayout(heightOf: (index: number) => number) {
     return Number.isNaN(own) ? contentHeight(element) : own;
   }
 
-  const scrollHeightOf = (element: HTMLElement) => Math.max(VIEWPORT, contentHeight(element));
+  const scrollHeightOf = (element: HTMLElement) => Math.max(viewport, contentHeight(element));
   const positions = new WeakMap<HTMLElement, number>();
   const scrolled = new Set<HTMLElement>();
+  /** 设置过 scrollTop 的元素，视口变高时要把它们的滚动位置收回到新的最大值以内 */
+  const scrollers = new Set<HTMLElement>();
   Object.defineProperties(HTMLElement.prototype, {
     clientHeight: {
       configurable: true,
       get(this: HTMLElement) {
-        return this.hasAttribute('data-index') ? sizeOf(this) : VIEWPORT;
+        return this.hasAttribute('data-index') ? sizeOf(this) : viewport;
       },
     },
     scrollHeight: {
@@ -67,8 +70,9 @@ export function installLayout(heightOf: (index: number) => number) {
       },
       set(this: HTMLElement, value: number) {
         // 和浏览器一样，不能滚过内容的底部
-        const max = Math.max(0, scrollHeightOf(this) - VIEWPORT);
+        const max = Math.max(0, scrollHeightOf(this) - viewport);
         const next = Math.min(max, Math.max(0, value));
+        scrollers.add(this);
         if (next !== (positions.get(this) ?? 0)) scrolled.add(this);
         positions.set(this, next);
       },
@@ -134,6 +138,24 @@ export function installLayout(heightOf: (index: number) => number) {
       let notified = 0;
       for (const observer of observers) notified += observer.flush();
       return notified;
+    },
+    /**
+     * 滚动容器变成 height 高。顺序和 Chrome 一样：先重新布局，滚动位置被收回到新的最大值以内；
+     * 再通知 ResizeObserver；最后派发 scroll 事件。三件事在同一次调用里做完，
+     * 派发 scroll 时 React 还没来得及用新的视口高度重新渲染。要在 act 里调用。
+     */
+    resizeViewport(height: number) {
+      viewport = height;
+      const clamped: HTMLElement[] = [];
+      for (const element of scrollers) {
+        const max = Math.max(0, scrollHeightOf(element) - viewport);
+        if ((positions.get(element) ?? 0) > max) {
+          positions.set(element, max);
+          clamped.push(element);
+        }
+      }
+      for (const observer of observers) observer.flush();
+      for (const element of clamped) element.dispatchEvent(new Event('scroll'));
     },
     uninstall() {
       globalThis.ResizeObserver = original;

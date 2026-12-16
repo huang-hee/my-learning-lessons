@@ -261,6 +261,8 @@ describe('模拟模型', () => {
     try {
       expect(handle.notes[0]).toContain(`默认端口 ${busy} 被占用`);
       expect(handle.env['LLM_BASE_URL']).not.toContain(`:${busy}/`);
+      // 换了端口也明确告诉示例：这是课程命令启动的模拟模型
+      expect(handle.env['LESSON_MOCK_LLM']).toBe('1');
       const response = await fetch(`${handle.env['LLM_BASE_URL']!.replace(/\/v1$/, '')}/healthz`);
       expect(response.ok).toBe(true);
     } finally {

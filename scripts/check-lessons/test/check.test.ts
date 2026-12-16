@@ -9,6 +9,7 @@ import {
   checkLessons,
   compareCaseNames,
   compareSnapshotFiles,
+  mentionedNames,
   parseShard,
   shardLessons,
   judgeSolution,
@@ -217,6 +218,59 @@ describe('快照文件', () => {
     spawnSync('git', ['init', '-q'], { cwd: lessonDir });
     const inGit = compareSnapshotFiles(location, ['examples/steps/step1'], referenced);
     expect(inGit.ok ? [] : [...inGit.details].sort()).toEqual(expected);
+  });
+
+  it('实战课：与参考答案或起始代码相同、或在课文行内代码里提到的文件都通过，其余照样报出', () => {
+    const lessonDir = mkdtempSync(join(tmpdir(), 'snapshot-'));
+    roots.push(lessonDir);
+    const write = (path: string, content: string) => {
+      mkdirSync(join(lessonDir, path, '..'), { recursive: true });
+      writeFileSync(join(lessonDir, path), content);
+    };
+    write('solution/src/App.tsx', '完成的页面');
+    write('starter/src/App.tsx', '起始的页面');
+    write('solution/src/useChat.ts', '完成的 Hook');
+    write('examples/steps/step1/src/App.tsx', '起始的页面'); // 与起始代码相同
+    write('examples/steps/step2/src/App.tsx', '完成的页面'); // 与参考答案相同
+    write('examples/steps/step1/src/useChat.ts', '写到一半的 Hook'); // 课文提到了
+    write('examples/steps/step1/src/forgotten.ts', '忘了更新的'); // 说不清来历
+    const location = {
+      lessonDir,
+      solutionDir: join(lessonDir, 'solution'),
+      starterDir: join(lessonDir, 'starter'),
+    } as unknown as LessonLocation;
+    const mentioned = mentionedNames(
+      [
+        '这一步先写 `src/useChat.ts` 里的读取循环。',
+        '```ts',
+        '// forgotten.ts 只出现在代码块里，不算',
+        '```',
+      ].join('\n'),
+    );
+    const verdict = compareSnapshotFiles(
+      location,
+      ['examples/steps/step1', 'examples/steps/step2'],
+      new Set(),
+      {
+        project: true,
+        mentioned,
+      },
+    );
+    expect(verdict.ok ? [] : verdict.details).toEqual([
+      'examples/steps/step1/src/forgotten.ts：和参考答案、起始代码的同名文件都不一致，课文正文的行内代码里也没有提到它',
+    ]);
+    // 讲解课仍要求与参考答案逐字节相同
+    const lecture = compareSnapshotFiles(location, ['examples/steps/step1'], new Set());
+    expect(lecture.ok).toBe(false);
+  });
+});
+
+describe('mentionedNames', () => {
+  it('取行内代码里的路径和文件名，跳过围栏代码块', () => {
+    const names = mentionedNames(
+      '改 `./src/useChat.ts`，再看 `App.tsx`。\n```\n`hidden.ts`\n```\n',
+    );
+    expect([...names].sort()).toEqual(['App.tsx', 'src/useChat.ts', 'useChat.ts']);
   });
 });
 

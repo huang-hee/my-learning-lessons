@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { expectedStageSlug, type Curriculum, type Lesson } from '@mll/curriculum';
 import {
   CliError,
@@ -263,17 +263,49 @@ export async function checkLesson(
         location,
         steps.map((step) => step.dir),
         referencedFiles(repoRoot, lesson),
+        lesson.kind === 'project'
+          ? { project: true, mentioned: mentionedNames(lessonText(repoRoot, lesson) ?? '') }
+          : {},
       ),
     });
   }
   return { lesson, checks };
 }
 
+function lessonTextFile(repoRoot: string, lesson: Lesson): string | undefined {
+  const dir = join(repoRoot, 'site/docs', expectedStageSlug(lesson.stage), lesson.slug);
+  return ['index.mdx', 'index.md'].map((name) => join(dir, name)).find(existsSync);
+}
+
+/** 课文全文；没有课文时返回 undefined */
+export function lessonText(repoRoot: string, lesson: Lesson): string | undefined {
+  const file = lessonTextFile(repoRoot, lesson);
+  return file === undefined ? undefined : readFileSync(file, 'utf8');
+}
+
+/**
+ * 课文正文的行内代码里出现过的文件名和路径（如 `src/useChat.ts` 记下 src/useChat.ts 和 useChat.ts）。
+ * 围栏代码块不算正文，先去掉。
+ */
+export function mentionedNames(text: string): Set<string> {
+  const body = text.replace(/^(\s*)(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1\2[ \t]*$/gm, '');
+  const names = new Set<string>();
+  for (const [, span = ''] of body.matchAll(/`([^`\n]+)`/g)) {
+    for (const token of span.split(/[\s'"(),:;]+/)) {
+      const path = token.replace(/^\.\//, '');
+      if (path === '') continue;
+      names.add(path);
+      names.add(path.split('/').at(-1)!);
+    }
+  }
+  return names;
+}
+
 /** 课文里用 file="…" 引用的文件（绝对路径）。找不到课文时返回空集合，所有快照文件都按「没被引用」核对。 */
 export function referencedFiles(repoRoot: string, lesson: Lesson): Set<string> {
-  const dir = join(repoRoot, 'site/docs', expectedStageSlug(lesson.stage), lesson.slug);
-  const file = ['index.mdx', 'index.md'].map((name) => join(dir, name)).find(existsSync);
+  const file = lessonTextFile(repoRoot, lesson);
   if (file === undefined) return new Set();
+  const dir = dirname(file);
   const source = readFileSync(file, 'utf8');
   return new Set(
     [...source.matchAll(/\bfile=["']([^"']+)["']/g)].map((match) => resolve(dir, match[1]!)),
@@ -284,6 +316,43 @@ export function referencedFiles(repoRoot: string, lesson: Lesson): Set<string> {
  * 快照目录里会进仓库的文件。用 git 列出，__pycache__、.DS_Store 这类被 .gitignore 忽略的生成文件不算；
  * 不在 git 仓库里时（如单测的临时目录）逐个遍历，跳过常见的生成目录。
  */
+/**
+ * 实战课（总表里 kind 为 project）：课文不给完整代码，快照里必然有「写到一半」的文件。
+ * 课文没引用的快照文件满足其一即可：与参考答案相同；与起始代码相同；文件名在课文正文的行内代码里提到过。
+ * 都不满足的（随手多放的、忘了更新的）照样报出来。
+ */
+function compareProjectSnapshots(
+  location: LessonLocation,
+  stepDirs: readonly string[],
+  referenced: ReadonlySet<string>,
+  mentioned: ReadonlySet<string>,
+): Verdict {
+  const details: string[] = [];
+  const same = (file: string, other: string) =>
+    existsSync(other) && readFileSync(file).equals(readFileSync(other));
+  for (const stepDir of stepDirs) {
+    const root = join(location.lessonDir, stepDir);
+    if (!existsSync(root)) continue;
+    for (const file of listFiles(root)) {
+      if (referenced.has(file)) continue;
+      const rel = relative(root, file).split(sep).join('/');
+      if (
+        same(file, join(location.solutionDir, rel)) ||
+        same(file, join(location.starterDir, rel))
+      ) {
+        continue;
+      }
+      if (mentioned.has(rel) || mentioned.has(rel.split('/').at(-1)!)) continue;
+      details.push(
+        `${stepDir}/${rel}：和参考答案、起始代码的同名文件都不一致，课文正文的行内代码里也没有提到它`,
+      );
+    }
+  }
+  return details.length === 0
+    ? { ok: true, summary: '实战课：快照文件都与参考答案或起始代码相同，或在课文里提到' }
+    : fail('快照里有说不清来历的文件', details);
+}
+
 function listFiles(dir: string): string[] {
   const git = spawnSync(
     'git',
@@ -324,7 +393,11 @@ export function compareSnapshotFiles(
   location: LessonLocation,
   stepDirs: readonly string[],
   referenced: ReadonlySet<string>,
+  options: { project?: boolean; mentioned?: ReadonlySet<string> } = {},
 ): Verdict {
+  if (options.project === true) {
+    return compareProjectSnapshots(location, stepDirs, referenced, options.mentioned ?? new Set());
+  }
   const details: string[] = [];
   for (const stepDir of stepDirs) {
     const root = join(location.lessonDir, stepDir);
