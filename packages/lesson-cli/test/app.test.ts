@@ -210,6 +210,69 @@ describe('start / reset', () => {
     expect(existsSync(join(workspace, 'node_modules/some-package'))).toBe(true);
   });
 
+  it('课程依赖被练习目录里的 pnpm 安装换掉时，判题和 doctor 都说明怎么恢复', async () => {
+    const { root, out, ctx } = setup();
+    await runCli(['start', '1.7'], ctx);
+    writeFileSync(join(root, 'workspace/1.7/node_modules/.modules.yaml'), 'layoutVersion: 5\n');
+    expect(await runCli(['test', '1.7'], ctx)).toBe(ExitCode.environment);
+    await runCli(['doctor', '1.7'], ctx);
+    expect(out.text().match(/pnpm install --force/g)).toHaveLength(2);
+  });
+
+  it('练习目录里的 npm install 删掉了链接时，doctor、test、demo --mine 都说明怎么恢复，start 补好链接', async () => {
+    const { root, out, ctx } = setup();
+    await runCli(['start', '1.7'], ctx);
+    const link = join(root, 'workspace/1.7/node_modules');
+    rmSync(link); // npm install 先删掉不是目录的 node_modules，离线或失败时就什么都不剩
+    expect(await runCli(['doctor', '1.7'], ctx)).toBe(ExitCode.environment);
+    expect(await runCli(['test', '1.7'], ctx)).toBe(ExitCode.environment);
+    expect(await runCli(['demo', '1.7', '--mine'], ctx)).toBe(ExitCode.environment);
+    expect(out.text().match(/链接不见了（workspace\/1\.7\/node_modules）/g)).toHaveLength(3);
+    expect(out.text().match(/运行 pnpm lesson start 1\.7 重新建好链接/g)).toHaveLength(3);
+    // 只影响自己的代码：参考答案照常判题
+    expect(await runCli(['test', '1.7', '--solution'], ctx)).toBe(ExitCode.ok);
+
+    out.lines.length = 0;
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(out.text()).toContain('已重新建好 workspace/1.7/node_modules');
+    expect(realpathSync(link)).toBe(realpathSync(join(root, LESSON_PATH, 'node_modules')));
+    out.lines.length = 0;
+    expect(await runCli(['doctor', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(out.text()).toContain('✓ 练习目录的依赖链接到课程目录（workspace/1.7/node_modules）');
+  });
+
+  it('练习目录里装了一份自己的依赖时，说明删哪个目录再 start，自己不删', async () => {
+    const { root, out, ctx } = setup();
+    await runCli(['start', '1.7'], ctx);
+    const modules = join(root, 'workspace/1.7/node_modules');
+    rmSync(modules);
+    mkdirSync(join(modules, 'typescript'), { recursive: true });
+    writeFileSync(join(modules, 'typescript/package.json'), '{}');
+    expect(await runCli(['test', '1.7'], ctx)).toBe(ExitCode.environment);
+    expect(await runCli(['doctor', '1.7'], ctx)).toBe(ExitCode.environment);
+    expect(out.text().match(/删掉这个 node_modules 目录/g)).toHaveLength(2);
+
+    out.lines.length = 0;
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(out.text()).toContain('删掉这个 node_modules 目录');
+    expect(out.text()).not.toContain('已重新建好');
+    expect(lstatSync(modules).isSymbolicLink()).toBe(false);
+    expect(existsSync(join(modules, 'typescript/package.json'))).toBe(true);
+  });
+
+  it('练习目录的 node_modules 指向别处时，说明只删链接本身', async () => {
+    const { root, out, ctx } = setup();
+    await runCli(['start', '1.7'], ctx);
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    const link = join(root, 'workspace/1.7/node_modules');
+    rmSync(link);
+    symlinkSync(elsewhere, link, 'dir');
+    expect(await runCli(['demo', '1.7', '--mine'], ctx)).toBe(ExitCode.environment);
+    expect(out.text()).toContain('只删掉这个链接本身（不要删它指向的目录）');
+    expect(realpathSync(link)).toBe(realpathSync(elsewhere));
+  });
+
   it('同一秒内连续 reset，备份目录名不冲突；输出说明备份不能直接运行', async () => {
     const { root, out, ctx } = setup();
     await runCli(['start', '1.7'], ctx);

@@ -79,7 +79,10 @@ function findQuotedSecret(text: string, quotes: string): string | undefined {
     const names = [...window.matchAll(/[A-Za-z_][\w-]*/g)].map((match) => match[0]).reverse();
     const name = names.find((candidate) => nameParts(candidate).some((part) => isSecretName(part)));
     if (name === undefined || !isSecretName(name)) continue;
-    if (looksLikeSecretValue(literal.content, isPasswordName(name))) return literal.content;
+    const password = isPasswordName(name);
+    // 'model.firstToken' 这类带点、全是字母的代码名字不是值
+    if (!password && /^[A-Za-z_$]+(?:\.[A-Za-z_$]+)+$/.test(literal.content)) continue;
+    if (looksLikeSecretValue(literal.content, password)) return literal.content;
   }
   return undefined;
 }

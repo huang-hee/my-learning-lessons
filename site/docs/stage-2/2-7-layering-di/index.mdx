@@ -1,0 +1,589 @@
+---
+lesson: '2.7'
+language: typescript
+goals:
+  - 说清控制器、服务、仓储各管什么，判断一条规则该放在哪一层，说出别人的会话为什么返回 404
+  - 写出由服务层定义的仓储接口，让内存和 SQLite 两种实现通过同一套约定测试
+  - 写出从参数接收仓储、时钟和编号的服务，以及按启动参数切换存储的组装根
+  - 说清依赖注入和 React 的 props、Context 怎么对应，判断什么时候需要依赖注入容器
+prerequisites:
+  - '2.6'
+---
+
+## 为什么需要
+
+起始代码是一个会话服务：用户可以建会话、改标题、翻页列出自己的会话、往会话里加消息。它接着 2.6 的写法：鉴权、请求编号还是那两件事，只是写成了普通函数；2.6 的对话接口先拿掉，2.8 会以 `POST /api/sessions/:id/reply` 加回来。2.6 的 `SessionStore` 只有一个 `get`，这里要扩展成完整的仓储 `SessionRepository`；2.6 直接返回数据库那一行，字段用下划线命名，这里代码里的领域对象用小驼峰，转成 JSON 时再换成下划线。
+
+所有东西都写在 `src/app.ts` 的路由处理函数里。下面是「创建会话」这一个接口：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/steps/step1/src/app.ts" region="create-route"
+```
+
+20 行里混着五件事：读请求体、检查「标题去掉首尾空白后 1～60 个字」、取当前时间、生成编号、写进 `Map`。现在想给标题规则写个测试，会碰到三个问题：
+
+- 规则长在路由里，只能起一个 Fastify 实例、带上密钥发请求，才测得到它。
+- 数据在 `buildApp` 内部的 `Map` 里，想换成 SQLite，要把每个路由都改一遍。
+- 时间和编号在函数里现取。测试断言不了「`created_at` 等于多少」，只能写「看起来像个时间」。
+
+这节课把它拆成三层：控制器只管 HTTP，服务只管业务规则，仓储只管存取。服务需要的东西（仓储、时钟、编号）都从参数传进来，由一个地方统一组装。
+
+这节课写出的几样东西后面会原样沿用：
+
+- 仓储接口 `SessionRepository`、游标函数 `encodeCursor` / `decodeCursor`：2.9 用 PostgreSQL 再实现一遍。
+- 约定测试 `tests/session-repository.contract.ts`：2.9 拿它测 PostgreSQL 版，2.18 讲服务端测试时也用它。
+- 服务层的报错现在用最简单的写法，2.8 会把整个服务的错误统一起来。
+
+## 原理
+
+### 三层各管什么
+
+| 层 | 管什么 | 不该知道什么 |
+| --- | --- | --- |
+| 控制器 | 读请求、查格式、调服务、转 JSON | 业务规则、数据存在哪 |
+| 服务 | 标题规则、归属判断、翻页游标 | HTTP、状态码、SQL |
+| 仓储 | 存进去、按条件取出来 | 谁在调用、为什么调用 |
+
+控制器在 `http/routes.ts`，服务在 `session-service.ts`，仓储在 `repositories/` 下。
+
+<Figure
+  name="stage-2/2-7-layering-di/layers"
+  alt="分层图，自上而下三条横带。控制器层有 app.ts 的 buildApp（接上鉴权、请求编号，注册路由）和 routes.ts（读请求、检查格式、转成 JSON），buildApp 指向 routes.ts，标注「注册」。服务层有 session-service.ts（标题规则、归属、翻页游标）和 SessionRepository 接口（session-repository.ts，服务层要的六个方法）；routes.ts 向下指向 session-service.ts，标注「调用」；session-service.ts 指向 SessionRepository，标注「只认接口」。仓储实现层有 memory.ts、sqlite.ts 和 2.9 要写的 PostgreSQL 仓储，三者各用一条虚线向上指向 SessionRepository，标注「实现」。读图：存储实现依赖服务层定义的接口，而不是服务层依赖存储，换存储只动最下面一层。"
+  caption="图 1　调用从上往下；仓储接口由服务层定义，存储实现反过来依赖它"
+/>
+
+一条规则放在哪一层，问一句「换掉 HTTP 或者换掉数据库，这条规则还成立吗」：
+
+- `title` 要是字符串：这是请求格式，换成命令行调用就不存在这个问题，归控制器。
+- 标题去掉首尾空白后 1～60 个字：不管从网页、命令行还是定时任务创建会话都成立，归服务。
+- 同一个用户的会话按 `updated_at` 倒序：这是「怎么取」，归仓储。服务只说「要这个用户最新的 20 个」。
+
+**别人的会话为什么返回 404 而不是 403。** 403 的意思是「这个会话存在，但你不能看」，等于告诉调用方这个编号是有效的。编号会出现在网址、日志、截图里，403 让人能拿编号去试探别人的数据。所以服务层把「不存在」和「属于别人」当成同一种情况。2.19 的规格也是这样规定的。仓储的 `get` 只按编号取，不判断归属，归属是业务规则。
+
+### 依赖方向朝内：接口由使用方定义
+
+服务要存取会话，但不想知道存在哪。做法是由服务层写一个接口，列出它需要的方法：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/session-repository.ts" region="repository"
+```
+
+接口放在服务层这边（`src/session-repository.ts`），而不是放进 `repositories/` 目录。内存仓储、SQLite 仓储去实现它，依赖的箭头就从存储指向服务（图 1 的虚线）。这叫依赖倒置：接口由用它的一方定义，被调用的一方来适配。服务层不导入任何一个具体的仓储，换存储时服务层一行不改。
+
+两个细节：
+
+- **方法都返回 Promise。** 内存和 SQLite 的实现其实都是同步的，但 2.9 的 PostgreSQL 要走网络。接口按最慢的那种定义，换实现时调用方不用改。
+- **每个方法的行为写清楚，而不只是类型。** 比如「`id` 已存在时抛错」「`before` 只返回排在游标之后的」，类型系统表达不了这些，要靠下面的约定测试检查。
+
+### 同一套测试，多种实现
+
+`tests/session-repository.contract.ts` 导出 `describeSessionRepository(name, makeRepository)`。它把上面注释里的约定写成 14 项检查，只通过接口的六个方法观察行为，不读实现内部的数据，所以内存版、SQLite 版、2.9 的 PostgreSQL 版都能用它测：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/tests/3-repositories.test.ts" region="describe"
+```
+
+最容易写错的是翻页。游标是上一页最后一条的 `{ updatedAt, id }`，编码成不透明的字符串交给客户端：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/cursor.ts" region="cursor"
+```
+
+很多会话的 `updatedAt` 可能相同（同一毫秒批量导入的）。只按时间比较「早于游标」，和游标同一毫秒的其他会话就被跳过了。所以排序和比较都要带上 `id`：先比时间，时间相同再比 `id`。约定测试里专门放了 5 条时间相同的会话，每页 2 条，让页边界落在这一组中间。
+
+### 依赖注入就是「从参数传进来」
+
+服务需要的东西不自己造，由调用方传进来：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/session-service.ts" region="deps"
+```
+
+时钟和编号生成器也是依赖：服务里直接写 `new Date()`，测试就没法断言时间；直接调 `randomBytes`，测试就没法断言编号。这件事你在 React 里天天做：
+
+| React | 服务端 |
+| --- | --- |
+| 组件从 props 拿到 `onSave`，不自己 `fetch` | 服务从参数拿到 `repository`，不自己打开数据库 |
+| 测试里传一个假的 `onSave` | 测试里传一个假的仓储 |
+| Context：在根上注入一次，深处的组件取用 | 容器：启动时登记一次，用的地方按名字取 |
+| `main.tsx` 里套好真实的 Provider | `main.ts` 的组装根接好真实的依赖 |
+
+对照不成立的地方：
+
+- Context 的值在渲染时按组件在树里的位置查找，Provider 一变，下面的组件重新渲染。服务端的依赖在启动时接好一次，之后不变；要随请求变化的值（当前用户、请求编号）作为参数传给方法，或者交给容器的「请求作用域」。
+- React 没有「生命周期由谁负责」的问题，组件卸载就没了。服务端的依赖常常占着资源：SQLite 文件、2.9 的数据库连接池。谁创建的谁负责关，下面的组装根会讲。
+
+### 组装根：所有零件在一个地方接起来
+
+总得有一个地方决定「用真实的时钟、用 SQLite」。这个地方叫组装根（composition root），这节课是 `src/main.ts` 的 `createServer`：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/main.ts" region="compose"
+```
+
+<Figure
+  name="stage-2/2-7-layering-di/composition-root"
+  alt="对比图，左右两个分组。左边是 main.ts 的 createServer（运行时）：时钟 new Date()、编号「ses_ + 随机串」、仓储「按 --store 选内存或 SQLite」三个零件各自连到 createSessionService(deps)，标注 deps，服务再交给 buildApp({ sessions, apiKeys }) 然后 listen。右边是判题和单元测试：固定时钟（固定在 2031 年）、固定编号（ses_judge_1…）、判题的仓储（记下每次调用）连到同一个 createSessionService(deps)，再直接调用服务或交给 buildApp。读图：两边的服务是同一份代码，区别只在传进去的依赖，就像同一个组件在页面上传真实的 props、测试里传假的。"
+  caption="图 2　组装根决定给服务什么；判题换一套接法，服务代码不变"
+/>
+
+- 只有这里导入具体的仓储实现，其他文件都只认接口。
+- 谁打开的谁关：SQLite 仓储是在这里打开的，就在这里挂一个 `onClose` 钩子，服务关闭时关掉数据库。服务层不知道有文件要关。
+- `createServer` 只组装、不监听端口。判题直接调用它拿到实例，用 `inject` 发请求；命令行入口再调用 `listen`。
+
+### 容器替你做了什么
+
+依赖少的时候，像上面这样手写组装就够了。依赖多了（几十个服务互相依赖），手写组装的代码会很长，还要自己排好创建顺序。依赖注入容器做的是这件事：每样东西登记「怎么造」，用的时候按名字取，它顺着依赖关系把需要的先造出来。下面是一个 60 行的最小容器：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/container.ts" region="container"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/container.ts" region="resolve"
+```
+
+登记这节课的服务：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/container.ts" region="register"
+```
+
+```bash
+cd lessons/stage-2/2-7-layering-di
+node examples/container.ts
+```
+
+```text title="运行输出"
+① 按名字取服务，它依赖的仓储、时钟、编号由容器顺着造出来
+   创建了 ses_qvCmV6nu「容器造出来的服务」
+   再取一次是同一个对象（singleton）：true
+② 作用域：每个请求一个子容器
+   请求 A 取两次 requestId：14bf14、14bf14
+   请求 B 取到的：67477b
+   两个请求拿到的服务是同一个：true
+③ 循环依赖在取的时候才发现
+   循环依赖：a → b → a
+```
+
+编号是随机的，每次运行不同。容器替你做了三件事：按依赖顺序创建、管每样东西活多久（作用域）、发现循环依赖。代价是依赖关系从代码里看不出来了：手写组装时，少传一个参数类型检查就报错；用容器时，忘了登记要等运行到 `resolve` 才报错。
+
+NestJS 是 Node 上内置容器的框架，它的概念能和这个小容器一一对上：
+
+| NestJS | 这个小容器 |
+| --- | --- |
+| `@Module()` 的 `providers` | `register` |
+| 构造函数参数的类型 | `token` |
+| 作用域 `DEFAULT`、`REQUEST`、`TRANSIENT` | `singleton`、`request`、`transient` |
+
+Nest 按构造函数参数的类型找到要注入的提供者，相当于小容器里的 `token`。三种作用域分别是：整个应用一份（默认）、每个请求一份、每个使用方一份。
+
+NestJS 的文档还写明，`REQUEST` 作用域会沿依赖链向上传递：控制器依赖了一个请求作用域的提供者，控制器自己也变成每个请求新建一个。模块默认封装自己的提供者，只有 `exports` 列出的才能被导入它的模块使用。本课程不安装 NestJS，链接见延伸阅读。
+
+### 分层也有代价
+
+- 服务的方法只是原样转给仓储，没有任何规则，这一层就是纯粹的样板代码。
+- 接口永远只有一个实现、测试也不替换它，这个接口只是多了一次跳转。
+- 一个改动要同时改三个文件，阅读时要在三层之间来回跳。
+
+这节课的服务值得分层：标题规则、归属、翻页都在服务层，存储确实有两种实现，测试确实要替换时钟和编号。只有一个接口、几行代码的小服务，全写在路由里反而更清楚。
+
+### node:sqlite
+
+SQLite 是一个嵌入式数据库：没有单独的服务进程，整个库是一个文件，由程序直接读写。Node 22.5 起内置了 `node:sqlite` 模块，不用装依赖。官方文档目前把它标为稳定性 1.2「候选发布」（Release candidate，v24.15.0 起），在本课程要求的 Node 版本上使用不会打印实验性警告。
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/sqlite-basics.ts" region="sync-api"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/sqlite-basics.ts" region="foreign-key"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/sqlite-basics.ts" region="blocking"
+```
+
+```bash
+node examples/sqlite-basics.ts
+```
+
+```text title="运行输出（数字取决于机器）"
+① 接口都是同步的：没有 await，调用返回时 SQL 已经执行完
+   run 返回： { changes: 1, lastInsertRowid: 1 }
+   get 返回： [Object: null prototype] { id: 'ses_1', title: '第一个会话' }
+   查不到时： undefined
+② node:sqlite 默认打开外键检查
+   给不存在的会话加消息：FOREIGN KEY constraint failed
+③ 关掉再打开同一个文件，数据还在
+    [Object: null prototype] { n: 1 }
+④ 同步接口执行期间，事件循环停着：定时器到点了也触发不了
+   写入 30 万行用了 52 毫秒，这期间 10 毫秒一次的定时器触发了 0 次
+```
+
+- **同步。** `DatabaseSync` 的方法都是同步执行的。SQL 执行期间事件循环停着，其他请求都在等（2.2 讲过阻塞怎么量）。单个查询很快时问题不大，这也是 SQLite 适合单机小服务的原因。
+- **预编译语句。** `prepare` 一次、`run` / `get` / `all` 多次。值用 `?` 占位传入，不拼进 SQL 字符串，2.9 会演示拼字符串怎样被注入。
+- **外键默认打开。** SQLite 本身默认不检查外键，`node:sqlite` 打开数据库时默认打开（选项 `enableForeignKeyConstraints` 默认为 `true`）。仓储约定「给不存在的会话加消息要抛错」，靠的就是它。
+- **查出来的行是没有原型的对象**（`[Object: null prototype]`），字段值是 `unknown` 类型，要自己检查再转成领域对象。
+- **事务要自己写 SQL。** `node:sqlite` 没有事务的辅助函数，要执行 `BEGIN` / `COMMIT` / `ROLLBACK`（第 ④ 幕就是这样一次写 30 万行）。事务该放在哪一层，2.10 讲。
+
+## 动手写
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.7" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ 标题规则在服务层：不起 HTTP 服务，直接调用服务也会拒绝空白标题和超过 60 个字的标题
+  ✗ 依赖从参数传入：服务换成判题自带的仓储、时钟和编号，接口照样工作；仓储出错时回 500
+  ✗ 服务层不依赖 HTTP 和具体存储：session-service.ts 不直接或间接导入它们
+  ✗ 内存仓储通过同一套仓储测试
+  ✗ SQLite 仓储通过同一套仓储测试
+  ✗ 用 --store sqlite 启动时，重启服务后数据还在
+
+已满足的要求（3 条）：
+  ✓ 接口行为不变：创建、读取、改名会话和收发消息，状态码和响应格式与原来一样
+  ✓ 接口行为不变：列表从新到旧，用 next_cursor 翻页不重不漏，坏游标返回 400
+  ✓ 接口行为不变：别人的会话和不存在的会话一样返回 404
+```
+
+已满足的 3 条是这次重构的护栏：判题通过 HTTP 检查接口行为，拆完之后这 3 条必须仍然满足。起始代码里这些文件已经写好，不用改：
+
+- `src/domain.ts`：`ChatSession`、`ChatMessage` 两个类型。
+- `src/cursor.ts`：上面讲过的游标函数。
+- `src/http/auth.ts`、`src/http/request-id.ts`：鉴权和请求编号，`addAuth`、`requestIdOptions`、`addRequestIdHeader`。2.6 把它们写成 Fastify 插件；这里写成普通函数，做的是同一件事。它们只往传进来的那个实例上加钩子，不需要插件的封装作用域。
+
+组装根 `src/main.ts` 现在只是把参数原样交给 `buildApp`，还不认 `--store sqlite`：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/steps/step1/src/main.ts" region="compose"
+```
+
+命令行入口（`main.ts` 末尾的 `main` 函数）已经会读 `--store`、`--db`、`--port` 参数和环境变量 `API_KEYS`，这节课不用改它。
+
+### 第 1 步：仓储接口和内存仓储
+
+起始代码的数据放在 `buildApp` 里的两个 `Map`：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/steps/step1/src/app.ts" region="store"
+```
+
+这一步先把「存取」单独做成一层，`app.ts` 暂时不动。
+
+新建 `src/session-repository.ts`，内容就是「原理」里的接口。
+
+新建 `src/repositories/memory.ts`。先写两个比较函数：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/repositories/memory.ts" region="order"
+```
+
+再写仓储本身，用一个函数返回实现了接口的对象：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/repositories/memory.ts" region="memory"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/repositories/memory.ts" region="memory-write"
+```
+
+- **存进去和取出来都复制一份。** 不复制的话，调用方改了手上的对象，`Map` 里的数据也跟着变：它们是同一个对象。数据库天然没有这个问题，内存实现要自己做到。
+- **`newestFirst` 的参数是 `CursorPosition`。** 会话和游标都有 `updatedAt`、`id`，同一个函数既能排序，也能判断「排在游标之后」：比较结果大于 0 就是排在后面。
+- `before` 由服务层检查过格式，这里不再报错。
+- 方法前面的 `async` 让返回值成为 Promise，抛出的错误变成被拒绝的 Promise，满足接口的约定。
+
+判题结果：9 条中满足 4 条，新满足「内存仓储通过同一套仓储测试」。约定测试没通过时，会逐项列出没满足的约定，第 1 项附上期望和实际。
+
+### 第 2 步：服务层、控制器和组装根
+
+这一步把业务规则搬进服务层，让路由只做 HTTP 的事，再由组装根把它们接起来。
+
+**服务层。** 新建 `src/session-service.ts`。开头是依赖的类型（「原理」里讲过），然后是服务的错误和规则：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/session-service.ts" region="error"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/session-service.ts" region="rules"
+```
+
+服务层的错误只说「哪类错」（`not_found`、`invalid_request`）和哪个字段出错，不说状态码。状态码属于 HTTP，由控制器翻译。这是最简单的写法，2.8 会把整个服务的错误统一起来。
+
+`createSessionService` 返回一个对象，方法都从参数里的 `repository`、`now`、`newId` 取依赖：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/session-service.ts" region="service"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/session-service.ts" region="list"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/session-service.ts" region="messages"
+```
+
+- 标题按字符数检查：`[...trimmed].length` 按码点计，一个汉字、一个表情都算 1。`trimmed.length` 数的是 UTF-16 码元，一个表情算 2。
+- `list` 先检查游标格式，坏游标在服务层就拒绝，仓储收到的一定是合法的。它向仓储多要一条：多出来了，说明后面还有，才给出下一页的游标。
+- `rename` 先用 `getOwned` 检查归属，再改。
+- `SessionService` 类型从 `createSessionService` 的返回值推出来，不用另写一遍接口。
+
+**控制器。** 新建 `src/http/routes.ts`。先写转成 JSON 的函数和检查格式的小工具，对外的字段名用下划线，和 2.19 的规格一致：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/http/routes.ts" region="json"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/http/routes.ts" region="input"
+```
+
+再写路由。每个处理函数只做三件事：检查格式、调用服务、转成 JSON：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/http/routes.ts" region="routes"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/http/routes.ts" region="list-route"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/http/routes.ts" region="item-routes"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/http/routes.ts" region="message-routes"
+```
+
+`setErrorHandler` 把服务层的 `SessionError` 翻译成状态码。Fastify 自己发现的请求错误（请求体不是 JSON、超过上限）是带着 4xx `statusCode` 的 `Error`，交给 `reply.send` 按 Fastify 默认的格式回。剩下的都是程序出错：记一条 error 日志，回 500，原文不发给客户端。
+
+这里不把不认识的错误再往外抛。JavaScript 能 `throw` 任何值，仓储或第三方库抛出的可能是字符串、普通对象；错误处理函数再把它抛出去，Fastify 会用 200 把原文当正文发出去，抛的是 `Error` 时默认的处理又会把 `message` 原样返回。2.8 开头会演示这个现象。所以参数写成 `unknown`，不认识的一律自己回 500。
+
+Fastify 的错误处理函数只对设置它的那个实例和它下面的子实例生效，这里设在路由所在的 `/api` 这一层。
+
+**`app.ts`。** 用下面的代码替换整个文件。`buildApp` 不再自己存数据，服务从参数传进来：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/app.ts" region="app"
+```
+
+**组装根。** 把 `src/main.ts` 开头的导入和 `ServerConfig` 换成下面这样，多了服务和内存仓储的导入：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/steps/step2/src/main.ts" region="config"
+```
+
+再把 `createServer` 换成下面这样，这一步先只接内存仓储：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/examples/steps/step2/src/main.ts" region="compose"
+```
+
+判题结果：9 条中满足 7 条，新满足的是：
+
+- 标题规则在服务层：不起 HTTP 服务，直接调用服务也会拒绝空白标题和超过 60 个字的标题
+- 依赖从参数传入：服务换成判题自带的仓储、时钟和编号，接口照样工作；仓储出错时回 500
+- 服务层不依赖 HTTP 和具体存储：session-service.ts 不直接或间接导入它们
+
+「不依赖」这一条是静态检查：判题读 `session-service.ts` 的源码，沿着它导入的本地文件一路找下去，看有没有碰到 Fastify、Node 的 HTTP 模块、`node:sqlite`、`repositories/` 下的文件或 `main.ts`。`export … from`、`import()` 都算导入，相对路径带不带扩展名都能认出来。只有一处放行：用 `import type` 导入 `repositories/` 下的文件，这句编译后整句删掉，运行时不依赖存储。
+
+### 第 3 步：SQLite 仓储，按启动参数切换
+
+新建 `src/repositories/sqlite.ts`。先写表结构，和后面 2.9 的 PostgreSQL 版基本一致，只是时间存成文本：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/repositories/sqlite.ts" region="schema"
+```
+
+时间都是 `toISOString()` 生成的固定格式（UTC、毫秒、以 `Z` 结尾），按字符串比较就是按时间先后，所以可以直接存文本、按文本排序。
+
+打开数据库，预编译要用的语句：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/repositories/sqlite.ts" region="open"
+```
+
+六个方法和 `close`：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/repositories/sqlite.ts" region="methods"
+```
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/repositories/sqlite.ts" region="methods-write"
+```
+
+最后是把行转成领域对象的函数：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/repositories/sqlite.ts" region="rows"
+```
+
+- `(updated_at, id) < (?, ?)` 是行值比较：先比第一列，相同再比第二列，正好是「排在游标之后」。
+- 重复的编号、不存在的会话不用自己检查：主键和外键约束会让 `run` 抛错。
+- `rename` 看 `run` 返回的 `changes`：改到了 1 行就是存在。
+- 返回类型 `SqliteSessionRepository` 比接口多一个 `close`。只有组装根知道它是 SQLite，也只有组装根调用 `close`。
+
+`src/main.ts` 开头再加上 SQLite 仓储的导入：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/main.ts" region="config"
+```
+
+再把 `createServer` 改成按 `config.store` 选仓储，SQLite 的在服务关闭时关掉：
+
+```ts file="../../../../lessons/stage-2/2-7-layering-di/solution/src/main.ts" region="compose"
+```
+
+判题结果：9 条全部满足。「重启后数据还在」这一条会真的启动两次 `node src/main.ts --store sqlite --db <临时文件>`：第一次建一个会话后结束进程，第二次启动后查列表。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 接口行为的 3 条 | 3 / 9 |
+| 第 1 步 | 内存仓储通过约定测试 | 4 / 9 |
+| 第 2 步 | 标题规则在服务层；依赖从参数传入；服务层不依赖 HTTP 和存储 | 7 / 9 |
+| 第 3 步 | SQLite 仓储通过约定测试；重启后数据还在 | 9 / 9 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.7 --mine" />
+
+示例分四幕：直接调用服务、换两种仓储、SQLite 重启、服务层的导入关系。下面是参考答案的输出，编号和时间每次不同：
+
+```text title="pnpm lesson demo 2.7 输出（参考答案）"
+① 不起 HTTP 服务，直接调用服务层：时钟和编号都是注入的
+   create 返回：{"id":"ses_demo_1","ownerId":"user_1","title":"演示会话","createdAt":"2030-01-01T00:00:00.000Z","updatedAt":"2030-01-01T00:00:00.000Z"}
+   标题只有空白：标题去掉首尾空白后要有 1～60 个字符
+
+② 同一个服务，换两种仓储，调用代码一行不改
+   内存仓储，第一页：旅行计划、读书笔记，还有下一页：true
+   SQLite仓储，第一页：旅行计划、读书笔记，还有下一页：true
+
+③ 用 SQLite 启动服务，关掉再启动，数据还在
+   第一次启动：创建了「重启前写的」，然后关掉服务
+   第二次启动后的列表：{"sessions":[{"id":"ses_oqRjQLkBYRQkdT_x","title":"重启前写的","created_at":"2026-12-16T03:55:38.590Z","updated_at":"2026-12-16T03:55:38.590Z"}],"next_cursor":null}
+
+④ 服务层的导入关系：session-service.ts 碰不到 HTTP 和存储
+   没有发现：它只导入了领域类型、仓储接口和游标函数
+```
+
+第 ② 幕的三个会话时间相同（注入的固定时钟），顺序由编号决定：`ses_demo_3` 排在最前。还没写到的文件，示例会跳过对应的一幕。
+
+想手动试接口，可以直接启动服务，在另一个终端用 curl 访问（密钥 `demo-key`）：
+
+```bash
+cd workspace/2.7
+node src/main.ts --store sqlite --db data/sessions.db
+curl -s -X POST localhost:5430/api/sessions -H 'Authorization: Bearer demo-key' -H 'Content-Type: application/json' -d '{"title":"你好"}'
+```
+
+## 常见错误
+
+<Callout type="warning" title="判题说「服务层不依赖 HTTP」没满足，可服务里只写了 import type">
+  服务的方法签名里用了 `FastifyRequest`，或者把 `reply` 传进服务去设状态码。`import type` 运行时会被擦掉，但服务的接口已经和 HTTP 绑在一起了：换成命令行或定时任务调用时，没有 request 可传。让服务只接收普通的值（用户编号、标题），状态码交给控制器决定。
+</Callout>
+
+<Callout type="warning" title="用 --store sqlite 启动，重启后会话全没了">
+  组装根不管 `config.store` 是什么，都创建了内存仓储；或者给 SQLite 传了 `':memory:'`。判题会真的重启进程再查列表，并检查 `--db` 指定的文件是否存在。按 `config.store` 选仓储，把 `config.dbPath` 交给 `createSqliteSessionRepository`。
+</Callout>
+
+<Callout type="warning" title="翻页时有几条会话既不在上一页、也不在下一页">
+  判断「排在游标之后」时只比了时间（`updatedAt < cursor.updatedAt`）。和游标同一毫秒的其他会话被整组跳过了。先比时间，时间相同再比 `id`；SQLite 里写成 `(updated_at, id) < (?, ?)`。约定测试里「时间相同的一组被分在两页」这一项专门测这个。
+</Callout>
+
+<Callout type="warning" title="改了读出来的会话对象，仓储里的数据也跟着变了">
+  内存仓储的 `get` 直接 `return sessions.get(id)`，返回的是 `Map` 里的同一个对象。调用方给它改个字段，「数据库」就悄悄变了。存进去和取出来都复制一份（`{ ...session }`）。
+</Callout>
+
+<Callout type="warning" title="注入了固定的时钟，响应里的时间还是现在">
+  服务里还有一处直接写了 `new Date()`（常见于 `create` 或 `rename`），判题会分别检查创建和改名之后的时间。服务里所有取时间的地方都用参数里的 `now()`，所有生成编号的地方都用 `newId()`。在 `session-service.ts` 里搜一下 `new Date`、`randomBytes`、`randomUUID`。
+</Callout>
+
+<Callout type="warning" title="60 个字的表情标题被拒绝了">
+  用 `title.trim().length` 数长度。`length` 数的是 UTF-16 码元，一个表情占 2 个。按字符数要写 `[...title.trim()].length`。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="「同一个用户最多建 100 个会话」这条规则应该放在哪里？"
+  options={['控制器：在 POST /api/sessions 的处理函数里先查数量', '服务层：create 方法里先问仓储这个用户有多少个会话', '仓储：内存和 SQLite 的 create 各自检查数量', 'Fastify 的 preHandler 钩子：所有接口统一检查']}
+  answer={2}
+  explanation="它是业务规则：不管从网页、命令行还是导入脚本创建会话都要成立，归服务层。放在控制器里，别的入口就绕过了；放在仓储里，每种实现都要重写一遍，而且仓储不该知道「100」这种业务数字。仓储可以提供一个计数的方法给服务用。"
+/>
+
+<Quiz
+  type="single"
+  question="bob 用 alice 的会话编号请求 GET /api/sessions/ses_abc，服务返回 404 而不是 403。主要原因是？"
+  options={['404 比 403 更容易让前端处理', 'HTTP 规范规定访问别人的资源只能返回 404', '403 会告诉 bob「这个编号存在」，他可以拿编号试探别人的数据', '仓储的 get 按编号查不到 bob 的会话，只能返回 null']}
+  answer={3}
+  explanation="403 的含义是「资源存在，但你无权访问」，会暴露编号是否有效。HTTP 规范允许用 404 隐藏资源的存在，但没有强制。仓储的 get 只按编号取、不看归属，它是能查到这个会话的，是服务层发现归属不对后当成不存在处理。"
+/>
+
+<Quiz
+  type="single"
+  question="SessionRepository 接口为什么放在 src/session-repository.ts，而不是 src/repositories/ 目录里？"
+  options={['服务层定义自己需要什么，存储实现来适配它，依赖从存储指向服务', '放在 repositories/ 里 TypeScript 会报循环导入的错', 'src/repositories/ 目录只能放 .ts 实现文件，不能放类型', '这样内存仓储和 SQLite 仓储就不用导入它了']}
+  answer={1}
+  explanation="接口由使用方定义：服务说「我需要这六个方法」，各种存储去实现。这样服务层不导入 repositories/ 里的任何东西，依赖的方向一眼就看得出来；判题的静态检查只对 repositories/ 下的 import type 放行。TypeScript 不会因为目录报错，类型放在哪个目录都可以；实现仍然要导入接口才能声明自己实现了它。"
+/>
+
+<Quiz
+  type="single"
+  question="第一页最后一条是 { updatedAt: '…05.000Z', id: 'ses_c' }。仓储用 `WHERE updated_at < '…05.000Z'` 取下一页，另有 ses_a、ses_b 两条的 updatedAt 也是 '…05.000Z'。会发生什么？"
+  options={['ses_a、ses_b 会在下一页重复出现一次', 'ses_a、ses_b 永远不会出现在任何一页', 'SQLite 报错：缺少 id 的比较条件', '没有影响：SQLite 按插入顺序把它们排在后面']}
+  answer={2}
+  explanation="排序是 updatedAt 倒序、id 倒序，ses_c 之后本该是 ses_b、ses_a。下一页只要时间严格小于游标，和游标同一毫秒的 ses_b、ses_a 被跳过了，而上一页也没有它们，所以就漏了。改成 (updated_at, id) < (?, ?)。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些写法会让「注入固定的时钟和编号后，测试能断言出准确的 created_at 和 id」做不到？"
+  options={['服务的 create 里写 const time = new Date().toISOString()', '组装根里写 now: () => new Date()', '服务的 create 里用 newId("ses") 生成编号', '服务内部 import { randomUUID } from "node:crypto" 生成消息编号']}
+  answer={[1, 4]}
+  explanation="服务内部直接取时间、直接生成随机编号，测试传进去的 now 和 newId 就被绕过了。组装根里用真实的时钟是对的：组装根本来就是决定「用真的」的地方，测试不经过它。用参数里的 newId 生成编号正是要的写法。"
+/>
+
+<Quiz
+  type="single"
+  question="用这节课的小容器把 Sessions 登记为 singleton、RequestId 登记为 request。如果改成让 Sessions 的工厂函数里 resolve(RequestId)，会出现什么问题？"
+  options={['容器报循环依赖', '每个请求都会新建一个 Sessions，性能下降但结果正确', '第一次创建 Sessions 时取到的请求编号被永久记住，之后所有请求都用它', '类型检查报错：singleton 不能依赖 request']}
+  answer={3}
+  explanation="singleton 只造一次，造的时候取到的是当时那个请求的编号，之后所有请求共用同一个服务、同一个编号。这正是 NestJS 让 REQUEST 作用域沿依赖链向上传递的原因：依赖了请求作用域的东西，自己也得每个请求新建。小容器没做这个检查，也不会报错。"
+/>
+
+## 练习
+
+在 `workspace/2.7` 里按「动手写」把起始代码拆成三层。判题按下面的文件名和导出名加载代码，这几处要照写：
+
+| 文件 | 导出 |
+| --- | --- |
+| `src/main.ts` | `createServer(config)`，返回 Fastify 实例 |
+| `src/app.ts` | `buildApp({ sessions, apiKeys })` |
+| `src/session-service.ts` | `createSessionService({ repository, now, newId })` |
+| `src/repositories/memory.ts` | `createMemorySessionRepository()` |
+| `src/repositories/sqlite.ts` | `createSqliteSessionRepository(path)` |
+
+仓储接口、领域类型、游标函数放在哪里不限；放进 `repositories/` 时，`session-service.ts` 要用 `import type` 导入它。判题会检查 9 条要求：
+
+- 接口行为不变：创建、读取、改名会话和收发消息，状态码和响应格式与原来一样
+- 接口行为不变：列表从新到旧，用 next_cursor 翻页不重不漏，坏游标返回 400
+- 接口行为不变：别人的会话和不存在的会话一样返回 404
+- 标题规则在服务层：不起 HTTP 服务，直接调用服务也会拒绝空白标题和超过 60 个字的标题
+- 依赖从参数传入：服务换成判题自带的仓储、时钟和编号，接口照样工作；仓储出错时回 500
+- 服务层不依赖 HTTP 和具体存储：session-service.ts 不直接或间接导入它们
+- 内存仓储通过同一套仓储测试
+- SQLite 仓储通过同一套仓储测试
+- 用 --store sqlite 启动时，重启服务后数据还在
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.7" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.7" />
+
+<Note>判题会启动两次真实的服务进程，并在临时目录建 SQLite 文件，结束后删除。约定测试没通过时，会列出没满足的每一项约定。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给仓储加一个 `delete(id)`，消息一起删掉。先在约定测试里补上它的检查，再让两种实现都通过。SQLite 的外键写了 `on delete cascade`，内存版要自己删。
+2. 把这节课的 `createServer` 改成用 `examples/container.ts` 的小容器组装，对比两种写法：漏登记一个依赖时，分别在什么时候发现？
+
+## 小结
+
+- 控制器管 HTTP，服务管业务规则，仓储管存取。判断规则放哪层：换掉 HTTP 或数据库后它还成立，就属于服务。
+- 别人的会话和不存在的一样返回 404，不暴露编号是否有效；归属由服务层判断，仓储不管。
+- 仓储接口由服务层定义，存储实现来适配它，依赖方向朝内。接口按最慢的实现定义成 Promise，行为约定用一套约定测试检查。
+- 依赖注入就是把仓储、时钟、编号从参数传进来，和 React 用 props 传依赖是同一件事。组装根是唯一决定「用真的」的地方，也负责关掉它打开的资源。
+- 容器按依赖顺序创建、管作用域、发现循环依赖，代价是依赖关系从代码里看不出来；NestJS 的提供者和作用域就是这套东西。
+- 翻页游标按 `{ updatedAt, id }` 两列比较，只比时间会漏掉同一毫秒的数据。
+- `node:sqlite` 的接口是同步的，执行时会卡住事件循环；它默认打开外键检查，事务要自己写 `BEGIN` / `COMMIT`。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node.js 文档：SQLite（node:sqlite）', href: 'https://nodejs.org/docs/latest-v24.x/api/sqlite.html' },
+    { title: 'SQLite 文档：行值比较（Row Values）', href: 'https://www.sqlite.org/rowvalue.html' },
+    { title: 'SQLite 文档：外键约束', href: 'https://www.sqlite.org/foreignkeys.html' },
+    { title: 'Fastify 文档：Errors（默认错误处理、错误处理函数的作用域）', href: 'https://fastify.dev/docs/latest/Reference/Errors/' },
+    { title: 'NestJS 文档：Providers', href: 'https://docs.nestjs.com/providers' },
+    { title: 'NestJS 文档：Modules', href: 'https://docs.nestjs.com/modules' },
+    { title: 'NestJS 文档：Injection scopes', href: 'https://docs.nestjs.com/fundamentals/injection-scopes' },
+    { title: 'React 文档：Passing Data Deeply with Context', href: 'https://react.dev/learn/passing-data-deeply-with-context' },
+    { title: 'RFC 9110：403 Forbidden（想隐藏资源是否存在时可以改用 404）', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#name-403-forbidden' },
+  ]}
+/>

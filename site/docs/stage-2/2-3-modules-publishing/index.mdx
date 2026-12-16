@@ -1,0 +1,643 @@
+---
+lesson: '2.3'
+language: node
+goals:
+  - 说清 ESM 和 CommonJS 在加载时机、导出绑定、顶层 this 和 __dirname 上的差别，判断 Node 会把一个文件当成哪种模块
+  - 说清 exports 的条件按书写顺序匹配，写出带子路径、能挡住内部文件的 exports
+  - 判断一个同时带 ESM 和 CommonJS 两份构建的包会不会出现双包隐患，用 module-sync 让状态只有一份
+  - 写出同时支持 import、require 和 TypeScript 两种模块解析的包，并用真实的压缩包验证
+  - 判断改动 exports 是不是破坏性变更，说出发布前要检查哪几样
+prerequisites:
+  - 'R.8'
+---
+
+## 为什么需要
+
+一个应用里，自己的代码用 `import` 加载重试工具包 `@mll/retry`，某个老依赖用 `require` 加载同一个包。上线后出了两个怪问题：
+
+- 老依赖里重试失败抛出的 `RetryError`，应用代码用 `error instanceof RetryError` 判断，结果是 `false`，错误被当成未知错误上报。
+- 包里有一个进程级的重试统计 `getStats()`，监控面板上的数字总比实际少一截。
+
+包本身没有 bug。它同时发布了 ESM 和 CommonJS 两份构建，`import` 落到一份、`require` 落到另一份，进程里就有了两个 `RetryError` 类、两份统计。这叫双包隐患（dual package hazard）。
+
+[R.8](/remedial/r-8-frontend-tooling/) 讲过 `exports`、`files` 和 `types` 条件，那个组件包只给打包工具用，只发 ESM 就够了。服务端的包要同时面对 `import` 和 `require`，还要面对新旧不同的 Node 和 TypeScript 的不同设置。这一节从两种模块系统的差别讲起，最后把 `@mll/retry` 改成一个 `import`、`require`、TypeScript 都能正确使用、状态只有一份的包。后面拆多包工程（5.2）时，工作区里每个包的 `exports` 都照这一节写。
+
+## 原理
+
+### 两种模块系统
+
+CommonJS 是 Node 最早的模块系统：`require()` 是一个普通函数，运行到那一行才同步读文件、执行、返回 `module.exports`，和 PHP 的 `require_once` 很像。ESM（ECMAScript 模块）是语言标准里的模块系统，浏览器里写的 `import` 就是它：先把整张依赖图解析、链接好，再按顺序执行。两者在 Node 里并存，差别要靠运行来看：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/two-systems.ts" region="timing"
+```
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/two-systems.ts" region="binding"
+```
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/two-systems.ts" region="context"
+```
+
+```bash
+cd lessons/stage-2/2-3-modules-publishing
+node examples/two-systems.ts
+```
+
+```text title="运行输出"
+① 加载时机：CommonJS 的 require 运行到那一行才加载
+     main 开始
+     dep 执行
+     main 结束
+   ESM 的 import 写在中间，也在模块代码运行之前就加载、执行完
+     dep 执行
+     main 开始
+     main 结束
+② 导出绑定：ESM 导入的是变量本身，CommonJS 拿到的是赋值那一刻的值
+   ESM：increment() 之后 count = 1
+   CommonJS：increment() 之后 count = 0
+③ 顶层 this 和 __dirname
+   CommonJS：this === module.exports true ；__dirname string
+   ESM：this undefined ；__dirname undefined ；import.meta.dirname string
+```
+
+| 差别 | CommonJS | ESM |
+| --- | --- | --- |
+| 加载时机 | 运行到 `require` 那一行 | 执行前先加载整张依赖图 |
+| 导出 | 赋值那一刻的值 | 实时绑定，总是最新值 |
+| 顶层 `this` | `module.exports` | `undefined` |
+| 当前目录 | `__dirname` | `import.meta.dirname` |
+
+CommonJS 的 `__dirname` 不是全局变量：Node 把每个 CommonJS 文件包进一个函数，`exports`、`require`、`module`、`__filename`、`__dirname` 是这个函数的参数。ESM 文件没有这层包装，所以没有它们，改用 `import.meta.dirname`（Node 20.11、21.2 起）。
+
+### Node 怎么判断一个文件是哪种
+
+同样是 `.js` 文件，Node 要先决定按哪种模块执行。规则按顺序是：
+
+1. 扩展名：`.mjs` 一定是 ESM，`.cjs` 一定是 CommonJS。
+2. `.js` 看离它最近的 `package.json` 的 `type`：`"module"` 是 ESM，`"commonjs"` 是 CommonJS。
+3. 都没写时先按 CommonJS 执行；解析时遇到只有 ESM 才有的语法（`import`、`export` 语句，`import.meta`，顶层 `await`），改按 ESM 重新执行。这叫语法探测，Node 22.7、20.19 起默认打开。
+
+Node 直接运行的 `.ts` 文件（类型剥离）按同样的规则判断，`.mts`、`.cts` 对应 `.mjs`、`.cjs`。
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/which-format.ts" region="probe"
+```
+
+```bash
+node examples/which-format.ts
+```
+
+```text title="运行输出"
+文件                    package.json        结果
+no-type/plain.js        没写 type           CommonJS
+no-type/has-import.js   没写 type           ESM，有警告
+no-type/has-import.ts   没写 type           ESM，有警告
+no-type/explicit.mjs    没写 type           ESM
+module/plain.js         "type": "module"    ESM
+module/explicit.cjs     "type": "module"    CommonJS
+commonjs/has-import.js  "type": "commonjs"  报 SyntaxError
+```
+
+语法探测是给没写 `type` 的老代码兜底的：先试一遍 CommonJS 再重来，有额外开销，Node 还会打印 `MODULE_TYPELESS_PACKAGE_JSON` 警告。[Node 文档](https://nodejs.org/api/packages.html#determining-module-system)要求包作者总是写上 `type`，哪怕整个包都是 CommonJS。写了 `"type": "commonjs"` 的地方，探测就不再发生，`import` 语句直接报错。
+
+### require(esm)：CommonJS 直接加载 ESM
+
+过去 CommonJS 不能 `require` 一个 ES 模块，只能用异步的 `import()`。这是很多包要同时发两份构建的原因。现在 Node 可以了：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/require-esm.ts" region="modules"
+```
+
+```bash
+node examples/require-esm.ts
+```
+
+```text title="运行输出"
+① 这台机器的 Node（process.features.require_module = true）
+   require 拿到的： [Module: null prototype] {
+     __esModule: true,
+     default: [class Point],
+     distance: [Function: distance]
+   }
+   导出名叫 'module.exports' 时： [class Point]
+   有顶层 await 的模块： ERR_REQUIRE_ASYNC_MODULE
+② 加上 --no-require-module 关掉 require(esm)，相当于 Node 22.12、20.19 之前
+   require('./point.mjs') 报 ERR_REQUIRE_ESM
+```
+
+- `require` 返回的是模块命名空间对象，和 `await import()` 拿到的一样，默认导出在 `.default` 上；有默认导出时还会带上 `__esModule: true`，给转译工具生成的代码识别用。
+- 想让 `require` 直接拿到某个值，用字符串导出名 `'module.exports'` 导出它，代价是其他具名导出对 `require` 的一方不可见。
+- 模块里（包括它导入的模块里）有顶层 `await` 时不行：`require` 是同步的，等不了，报 `ERR_REQUIRE_ASYNC_MODULE`。
+- 版本：Node 22.12、20.19 起默认打开；22.13、20.19 起不再打印实验性警告；[24.15 起不再是实验特性](https://nodejs.org/docs/latest-v24.x/api/modules.html#loading-ecmascript-modules-using-require)。用 `process.features.require_module` 判断当前的 Node 支不支持，`--no-require-module` 可以关掉它。
+
+### exports 怎么匹配
+
+[R.8](/remedial/r-8-frontend-tooling/) 讲过：`exports` 把使用方写的每个导入路径对到包里的一个文件，没列出的路径一律不让导入；`types` 条件给 TypeScript 用。服务端的包还会用到更多条件。Node 认识的条件有六个：
+
+| 条件 | 什么时候匹配 |
+| --- | --- |
+| `node-addons`、`node` | 在 Node 里就匹配 |
+| `import` | 用 `import`、`import()` 加载时 |
+| `require` | 用 `require()` 加载时 |
+| `module-sync` | 不管哪种方式都匹配，指向不含顶层 `await` 的 ESM |
+| `default` | 总是匹配，兜底 |
+
+`types`、`module`、`browser` 这些是其他工具约定的条件，Node 不认，遇到就跳过。最容易误解的一点是：匹配顺序是 `exports` 对象里的书写顺序，不是上面这张表的顺序。Node 从前往后看，停在第一个认得的条件上：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/exports-match.ts" region="order"
+```
+
+```bash
+node examples/exports-match.ts
+```
+
+```text title="运行输出（第 ①② 幕）"
+① 条件按书写顺序匹配：import 和 require 先遇到哪个就用哪个
+   exports：{"import":"./esm.js","require":"./cjs.cjs","default":"./fallback.js"}
+   pkg                   import  → esm.js
+                         require → cjs.cjs
+   同样三项，default 写在最前
+   exports：{"default":"./fallback.js","import":"./esm.js","require":"./cjs.cjs"}
+   pkg                   都是 fallback.js
+② 匹配到的文件不存在时，Node 直接报错，不会换下一个条件
+   exports：{"import":"./missing.js","default":"./esm.js"}
+   pkg                   import  → ERR_MODULE_NOT_FOUND
+                         require → esm.js
+```
+
+`default` 写在最前，后面两项永远轮不到。匹配到的文件不存在时，Node 不会退回去试下一个条件，直接报错。所以[文档](https://nodejs.org/api/packages.html#conditional-exports)要求条件从具体到宽泛排列，`default` 总在最后。
+
+同一个 `exports`，不同的使用方认得的条件不同，落到的文件也就不同。下图是这节课最后要写成的 `exports`：
+
+<Figure
+  name="stage-2/2-3-modules-publishing/exports-match"
+  alt="表格图：表头从左到右是 exports 里 . 的四个条件，types、module-sync、module、default，下面一条箭头写书写顺序等于匹配顺序。五行使用方：TypeScript 在 types 命中，落到 dist/index.d.ts；新版 Node 的 import 和新版 Node 的 require 都跳过 types、在 module-sync 命中，落到 dist/index.js；Vite 等打包工具跳过 types 和 module-sync、在 module 命中，落到 dist/index.js；没有 require(esm) 的 Node 前三个都不认，在 default 命中，落到 dist/index.cjs。底部便签：default 什么情况都认，写在最前面后面三项永远轮不到；types 也要写在最前，TypeScript 先遇到 JS 的路径会去找那个文件旁边的声明文件。"
+  caption="图 1　同一个 exports，各个使用方从左往右找，停在第一个认得的条件上"
+/>
+
+子路径和封装：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/exports-match.ts" region="encapsulation"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 只有列出的路径能导入，文件存在也不行
+   exports：{".":"./esm.js","./backoff":"./backoff.js"}
+   pkg/backoff           都是 backoff.js
+   pkg/backoff.js        都是 ERR_PACKAGE_PATH_NOT_EXPORTED
+   pkg/internal/sleep.js 都是 ERR_PACKAGE_PATH_NOT_EXPORTED
+   pkg/package.json      都是 ERR_PACKAGE_PATH_NOT_EXPORTED
+   通配的子路径会放出整个目录
+   exports：{".":"./esm.js","./*":"./*.js"}
+   pkg/backoff           都是 backoff.js
+   pkg/internal/sleep    都是 internal/sleep.js
+   用 null 把内部目录排除
+   exports：{".":"./esm.js","./*":"./*.js","./internal/*":null}
+   pkg/backoff           都是 backoff.js
+   pkg/internal/sleep    都是 ERR_PACKAGE_PATH_NOT_EXPORTED
+```
+
+`"./backoff"` 让 `pkg/backoff` 能导入，写全文件名的 `pkg/backoff.js` 反而不行：键要和导入路径一字不差。连 `package.json` 都要列出来才能导入。`"./*"` 里的 `*` 是纯字符串替换，能替换成带 `/` 的路径，所以内部目录也被放了出来，要用 `null` 单独挡住。
+
+封装的意义在于版本升级：使用方只能依赖你列出的入口，`dist` 里的文件怎么挪、怎么改名都不会弄坏别人。这道墙只挡按包名导入，用绝对路径直接 `require` 文件照样能加载。
+
+包自己的内部文件也可以起别名，用 `imports` 字段，名字必须以 `#` 开头：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/exports-match.ts" region="imports"
+```
+
+```text title="运行输出（第 ④ 幕）"
+④ imports 字段：# 开头的路径只在包自己的文件里能用
+   exports：{".":"./esm.js","./uses-imports":"./uses-imports.js"}
+   pkg/uses-imports      都是 internal/sleep.js
+   #sleep                import  → ERR_PACKAGE_IMPORT_NOT_DEFINED
+                         require → MODULE_NOT_FOUND
+```
+
+包里的 `uses-imports.js` 写 `import … from '#sleep'` 能找到 `internal/sleep.js`；使用方写 `#sleep` 找的是它自己 `package.json` 的 `imports`，拿不到包里的。它和 Vite、tsconfig 里的路径别名作用相似，区别是 Node 自己认，不需要构建。
+
+### TypeScript 怎么按 exports 找类型
+
+TypeScript 也读 `exports`，同样按书写顺序，只是认得的条件不同。`types` 和 `default` 总是认；`nodenext` 解析时，ESM 文件再认 `import`、`node`，CommonJS 文件再认 `require`、`node`；`bundler` 解析按导入语法认 `import` 或 `require`。示例让 TypeScript 打印解析过程（`traceResolution`），只留下和条件有关的几行，最后一行是解析到的文件：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/ts-conditions.ts" region="conditions"
+```
+
+```bash
+node examples/ts-conditions.ts
+```
+
+```text title="运行输出"
+① 三种文件各用哪些条件（types 写在最前）
+   use.mts，nodenext：
+      Resolving in ESM mode with conditions 'import', 'types', 'node'.
+      Matched 'exports' condition 'types'.
+      → 解析到 node_modules/pkg/dist/index.d.ts
+   use.cts，nodenext：
+      Resolving in CJS mode with conditions 'require', 'types', 'node'.
+      Matched 'exports' condition 'types'.
+      → 解析到 node_modules/pkg/dist/index.d.ts
+   use.ts，bundler：
+      Resolving with conditions 'import', 'types'.
+      Matched 'exports' condition 'types'.
+      → 解析到 node_modules/pkg/dist/index.d.ts
+② default 写在最前：先按 .cjs 找旁边的 .d.cts，找不到才看后面的 types
+   Resolving in ESM mode with conditions 'import', 'types', 'node'.
+   Matched 'exports' condition 'default'.
+   Failed to resolve under condition 'default'.
+   Matched 'exports' condition 'types'.
+   → 解析到 node_modules/pkg/dist/index.d.ts
+```
+
+- 三种情况都在第一项 `types` 命中，拿到 `dist/index.d.ts`。TypeScript 不认 `module-sync`，遇到会跳过。
+- `.d.ts` 是 ESM 还是 CommonJS 的声明，看包的 `type`，和 Node 判断 `.js` 的规则一样；`.d.mts`、`.d.cts` 是固定的。这个包是 `"type": "module"`，`dist/index.d.ts` 就是 ESM 的声明。
+- `use.cts` 是 CommonJS 文件，导入的却是一个 ESM 的声明，没有报错：[TypeScript 5.8 起](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-8.html#support-for-require-of-ecmascript-modules-in---module-nodenext)，`--module nodenext` 对应 Node 的 require(esm)，允许 CommonJS 文件导入 ESM。本机的 TypeScript 6 上实测，`node20` 也允许，`node16`、`node18` 仍报 TS1479。
+- 第 ② 幕：`default` 在前时，TypeScript 先命中 `default`，按 `.cjs` 去找同名的 `.d.cts`。这台机器上的 TypeScript 找不到时会接着看后面的条件，最后还是找到了 `types`。但这一点 TypeScript 文档没有写明，而且那个位置真有一个声明文件时就会用它。[Node 文档](https://nodejs.org/api/packages.html#community-conditions-definitions)要求 `types` 总放第一位，照做就不用关心这些。
+
+### 双包隐患
+
+包里同时有 ESM 和 CommonJS 两份构建时，两份是不同的文件，各执行一遍，顶层的类和变量各有一份：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/dual-hazard.ts" region="builds"
+```
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/dual-hazard.ts" region="consumer"
+```
+
+先按最直观的写法，`import` 指向 ESM、`require` 指向 CommonJS：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/dual-hazard.ts" region="naive"
+```
+
+再换成 `module-sync` 指向 ESM、`default` 指向 CommonJS：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/dual-hazard.ts" region="module-sync"
+```
+
+```bash
+node examples/dual-hazard.ts
+```
+
+```text title="运行输出"
+① import 指向 ESM，require 指向 CommonJS
+   require 那份抛出的错误 instanceof import 拿到的 RetryError： false
+   计数：import 那份 0 ，require 那份 1
+② module-sync 指向 ESM，default 指向 CommonJS
+   require 那份抛出的错误 instanceof import 拿到的 RetryError： true
+   计数：import 那份 1 ，require 那份 1
+③ 同样的写法，关掉 require(esm)：module-sync 不生效，两边都退到 CommonJS
+   require 那份抛出的错误 instanceof import 拿到的 RetryError： true
+   计数：import 那份 1 ，require 那份 1
+```
+
+第 ① 幕就是开头的故障：`instanceof` 是 `false`，计数各记各的。
+
+第 ② 幕：有 require(esm) 的 Node 也认 `module-sync`，`import` 和 `require` 都在这一项命中，落到同一个 ESM 文件。同一个文件在进程里只执行一次，类和计数都只有一份。[Node 官方的包配置指南](https://nodejs.github.io/package-examples/04-cjs-esm-interop/shipping-esm-for-cjs/)推荐的就是这个写法：不认 `module-sync` 的旧版 Node 落到后面的条件。
+
+第 ③ 幕用 `--no-require-module` 模拟旧版 Node：`module-sync` 跟着失效，`import` 和 `require` 一起退到 `default` 的 CommonJS 文件，ESM 那边导入 CommonJS 也是同一份，还是一份。
+
+<Figure
+  name="stage-2/2-3-modules-publishing/dual-hazard"
+  alt="左右两栏对比图。左栏是写法一，import 指向 index.js、require 指向 index.cjs：应用代码用 import 加载到 dist/index.js，里面是 RetryError 类 A、统计 calls 为 0；某个依赖用 require 加载到 dist/index.cjs，里面是 RetryError 类 B、统计 calls 为 1；下方红框写 require 那份抛出的 RetryError，instanceof import 拿到的 RetryError 为 false，统计各记各的，单例变成两个。右栏是写法二，module-sync 指向 index.js、default 指向 index.cjs：应用代码的 import 和某个依赖的 require 都指向同一个 dist/index.js，里面只有一个 RetryError 类、统计 calls 为 1；下方绿框写两边拿到的是同一个模块，instanceof 为 true，统计只有一份，关掉 require(esm) 时两边一起退到 index.cjs。"
+  caption="图 2　双包隐患：两个文件各执行一次，就有两份类和状态"
+/>
+
+不只是 `instanceof`：模块顶层的缓存、连接池、计数器、单例，凡是「整个进程一份」的东西都会变成两份。
+
+### 只发 ESM，还是发两份
+
+有了 require(esm)，新包可以只发 ESM：`exports` 里 `types` 加 `default` 指向 ESM 构建，`require` 的一方靠 require(esm) 加载，天然只有一份。前提是使用方的 Node 都有 require(esm)（22.12、20.19 起），在 `package.json` 的 `engines` 里写明，模块里也不能有顶层 `await`。
+
+还要照顾没有 require(esm) 的环境时，才发两份。这时：
+
+- 用 `module-sync` 指向 ESM、`default` 指向 CommonJS，不要用 `import`、`require` 各指一份。
+- 再加一项 `module` 指向 ESM。[Vite](https://vite.dev/config/shared-options#resolve-conditions) 和 Rollup 的 [`@rollup/plugin-node-resolve`](https://github.com/rollup/plugins/tree/master/packages/node-resolve#exportconditions) 默认认这个条件，不认 `module-sync`，不加时会落到 `default`，打进 CommonJS 那份。[webpack 从 5.107.0 起](https://github.com/webpack/webpack/releases/tag/v5.107.0)两个都认，更早的版本只认 `module`。`pnpm lesson demo 2.3` 的第 ⑦ 幕能看到打包工具实际打进了哪个文件。
+- 这样写，类型声明只有 ESM 的 `dist/index.d.ts` 一份。要照顾旧版 TypeScript 的 CommonJS 使用方（5.8 以前的 `nodenext`，以及任何版本的 `node16`、`node18`，它们在 CommonJS 文件里导入 ESM 的声明会报 TS1479），还得给 `default` 那份 CommonJS 构建配上 `.d.cts` 声明，本节不展开。
+
+[webpack 的文档](https://webpack.js.org/guides/package-exports/#providing-commonjs-and-esm-version-stateful)里还有另一种做法：CommonJS 是唯一的实现，ESM 入口只是一层转发。它也能让状态只有一份，代价是新版 Node 也只用上 CommonJS。这一节的判题要求新版 Node 用 ESM 构建，所以按 `module-sync` 写。
+
+### 版本号和发布前检查
+
+包的版本号按[语义化版本](https://semver.org/lang/zh-CN/)写成「主版本.次版本.修订号」：不兼容的改动升主版本，新增功能升次版本，修 bug 升修订号。使用方的 `^1.0.0` 只会自动升到 `1.x`，主版本变了要他们自己决定升级。
+
+`exports` 就是包的公开接口，改它常常是不兼容的改动：
+
+- 给原来没有 `exports` 的包加上它：原来能导入的深层路径（连 `package.json`）全都导入不了。[Node 文档](https://nodejs.org/api/packages.html#package-entry-points)直说这很可能是破坏性变更。
+- 删掉或改名一个子路径，去掉 `require` 能用的那份构建：都是主版本。
+- 新增一个子路径：次版本。
+
+这个练习包不真的发布，它的 `package.json` 写着 `"private": true`，[npm 会拒绝发布](https://docs.npmjs.com/cli/v11/configuring-npm/package-json#private)。真要发布一个包时，发布前检查这几样：
+
+1. `npm pack --dry-run` 或 `npm publish --dry-run` 看要发布的文件清单：只有构建产物和 `package.json`、`README`，没有源码、测试、配置和 `.env`。
+2. 构建产物是新的：在 `prepublishOnly` 脚本里先构建、跑测试。
+3. `exports` 的每个入口都能用：这一节的判题就是这样做的，把 `npm pack` 打出的压缩包装给一个假的使用方，用 `import`、`require` 和 TypeScript 各试一遍。
+4. 版本号按上面的规则升了；`engines` 写明支持的 Node 版本。
+5. 来源证明（provenance）：在 GitHub Actions、GitLab CI 这样的云端流水线里用 `npm publish --provenance` 发布，npm 会公开记录这个包是从哪个仓库、哪次构建发出来的，使用方能核对包的内容确实来自那份源码。它要求 npm 9.5 以上和云端托管的运行器，用了 npm 的可信发布（trusted publishing）时自动生成，见 [npm 文档](https://docs.npmjs.com/generating-provenance-statements)。
+
+`npm publish --dry-run` 不上传，也不需要登录，只打印一行警告。但这台机器上的 npm 实测，它仍会向 registry 查询这个包名，加 `--offline` 才完全不联网。课程的示例把 registry 指到本机一个没人监听的端口，再加 `--offline`，保证什么都发不出去：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/examples/publish-dry-run.ts" region="dry-run"
+```
+
+```bash
+node examples/publish-dry-run.ts
+```
+
+```text title="运行输出（节选）"
+退出码 0
+npm notice package: @mll/retry@1.0.0
+npm notice Tarball Contents
+npm notice 433B README.md
+npm notice 402B dist/backoff.cjs
+npm notice 381B dist/backoff.d.ts
+npm notice 270B dist/backoff.js
+npm notice 1.1kB dist/index.cjs
+npm notice 1.0kB dist/index.d.ts
+npm notice 1.1kB dist/index.js
+npm notice 552B dist/internal/sleep.cjs
+npm notice 186B dist/internal/sleep.d.ts
+npm notice 613B dist/internal/sleep.js
+npm notice 775B package.json
+npm notice total files: 11
+npm warn publish This command requires you to be logged in to http://127.0.0.1:9/ (dry-run)
+npm notice Publishing to http://127.0.0.1:9/ with tag latest and default access (dry-run)
++ @mll/retry@1.0.0
+```
+
+`private: true` 在 `--dry-run` 时不拦，真的发布时才拒绝。文件大小取决于 TypeScript 和 Vite 的版本。
+
+## 动手写
+
+练习的包是 `@mll/retry`：`src/index.ts` 导出 `retry`、`RetryError` 和进程级的统计 `getStats()`，`src/backoff.ts` 是退避策略，对外是子路径 `@mll/retry/backoff`，`src/internal/sleep.ts` 只给包自己用。源码不用改，要改的是 `package.json` 和构建。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.3" />
+
+`workspace/2.3` 里的 `tsconfig.json` 和 `tsconfig.build.json` 是包自己的配置，不用改。判题会把你的包复制到临时目录，运行包自己的 `build` 脚本，用 `npm pack` 打出真的压缩包，解到一个假使用方的 `node_modules` 里，再用两个真实的 Node 子进程和 TypeScript 检查，几秒钟能出结果。
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ 子路径 @mll/retry/backoff 用 import 和 require 都能导入
+  ✗ 没列在 exports 里的内部文件导入不了
+  ✗ 关掉 require(esm) 的 Node 里，import 和 require 也都能用，而且还是同一份
+  ✗ TypeScript 在 nodenext（ESM 和 CommonJS 文件）和 bundler 解析下都拿到正确的类型
+  ✗ npm pack 打出的压缩包里只有构建产物，没有源码、测试和配置
+
+已满足的要求（3 条）：
+  ✓ ESM 使用方能 import @mll/retry 并完成一次重试
+  ✓ CommonJS 使用方能 require @mll/retry 并完成一次重试
+  ✓ import 和 require 加载的是同一份 ESM 构建：同一个类、同一份统计
+```
+
+起始代码的 `package.json` 用的是 `exports` 出现之前的写法，构建只用 `tsc` 输出 ESM 和类型声明：
+
+```json file="../../../../lessons/stage-2/2-3-modules-publishing/starter/package.json"
+```
+
+`require` 已经能用：新版 Node 有 require(esm)，`main` 指向的 ESM 文件可以直接 `require`。也因为只有一份构建，状态天然只有一份。
+
+### 第 1 步：exports 和 files
+
+改 `package.json`：删掉 `main` 和 `types`，在 `type` 后面加上 `files` 和 `exports`：
+
+```json file="../../../../lessons/stage-2/2-3-modules-publishing/examples/steps/step1/package.json" lines="6-16"
+```
+
+- `files: ["dist"]`：压缩包里只放构建产物。
+- `exports` 的 `"."` 对应 `import '@mll/retry'`，`types` 在前、`default` 在后，指向 `tsc` 输出的文件。
+- 有 `exports` 时，Node 和 TypeScript（`nodenext`、`bundler`）都以它为准，不再看 `main` 和 `types`，留着只会让人以为它们还管用。
+
+一旦写了 `exports`，`@mll/retry/dist/internal/sleep.js` 这样的深层路径就导入不了。判题结果：8 条中满足 5 条，新满足的是：
+
+- 没列在 exports 里的内部文件导入不了
+- npm pack 打出的压缩包里只有构建产物，没有源码、测试和配置
+
+### 第 2 步：子路径
+
+`@mll/retry/backoff` 还导入不了：
+
+```text title="判题输出（第 1 步，节选）"
+  ✗ 子路径 @mll/retry/backoff 用 import 和 require 都能导入
+    说明：有 exports 时只有列出的子路径能导入，exports 里没有 "./backoff"，或者它的条件不覆盖 import、require。现在 exports 是 {".":{"types":"./dist/index.d.ts","default":"./dist/index.js"}}
+    期望：两种方式都能导入，拿到 exponential 函数
+    实际：import：ERR_PACKAGE_PATH_NOT_EXPORTED：Package subpath './backoff' is not defined by "exports" in node_modules/@mll/retry/package.json imported from consumer.mjs；require：ERR_PACKAGE_PATH_NOT_EXPORTED：Package subpath './backoff' is not defined by "exports" in node_modules/@mll/retry/package.json
+```
+
+在 `exports` 里给它加一项，同样带上 `types`：
+
+```json file="../../../../lessons/stage-2/2-3-modules-publishing/examples/steps/step2/package.json" lines="10-19"
+```
+
+只加 `default` 不加 `types` 时，运行没问题，TypeScript 却找不到这个子路径的类型。判题结果：8 条中满足 7 条，新满足的是：
+
+- 子路径 @mll/retry/backoff 用 import 和 require 都能导入
+- TypeScript 在 nodenext（ESM 和 CommonJS 文件）和 bundler 解析下都拿到正确的类型
+
+到这里，它已经是一个合格的「只发 ESM」的包。剩下的一条要求它在没有 require(esm) 的 Node 里也能被 `require`：
+
+```text title="判题输出（第 2 步，节选）"
+  ✗ 关掉 require(esm) 的 Node 里，import 和 require 也都能用，而且还是同一份
+    说明：Node 22.12、20.19 之前没有 require(esm)，用 --no-require-module 关掉它时，require 只能加载 CommonJS 文件，现在 require 落到了 ESM 构建上。要再构建一份 CommonJS，并让 require 在这种 Node 里落到它上面（module-sync 在这种 Node 里不生效，会往后匹配）
+    期望：import、require 和两个子路径都能加载
+    实际：require：ERR_REQUIRE_ESM：require() of ES Module node_modules/@mll/retry/dist/index.js from consumer.mjs not supported.；require 子路径：ERR_REQUIRE_ESM：require() of ES Module node_modules/@mll/retry/dist/backoff.js from consumer.mjs not supported.
+```
+
+### 第 3 步：再构建一份 CommonJS
+
+`tsc` 只能按包的 `type` 输出 `.js`，CommonJS 那份交给 R.8 用过的 Vite 库模式。在包的根目录新建 `vite.config.ts`：
+
+```ts file="../../../../lessons/stage-2/2-3-modules-publishing/solution/vite.config.ts"
+```
+
+- `entry` 写成对象：`index` 和 `backoff` 两个对外的入口各输出一份，文件名是 `index.cjs`、`backoff.cjs`。包是 `"type": "module"`，CommonJS 文件必须用 `.cjs` 扩展名，否则 Node 会把它当成 ESM。
+- `formats: ['cjs']` 只输出 CommonJS，ESM 和 `.d.ts` 仍然由 `tsc` 输出。
+- `emptyOutDir: false`：R.8 讲过，`vite build` 开始时会清空 `dist`。这里 `tsc` 先运行，不关掉它，`tsc` 刚输出的文件就被删掉了。
+
+然后改 `package.json`：`build` 脚本在 `tsc` 之后运行 `vite build`，`devDependencies` 加上 `vite`，`exports` 改成 `module-sync`、`module`、`default` 三个条件。`vite` 已经装在课程目录里，改完不用运行 `npm install`：练习目录的 `node_modules` 是指向课程目录的链接，`npm install` 会先删掉这个链接，之后构建会报找不到类型（`pnpm lesson doctor 2.3` 能查出来，也会告诉你怎么恢复）。
+
+```json file="../../../../lessons/stage-2/2-3-modules-publishing/solution/package.json" lines="10-32"
+```
+
+四个条件的顺序就是图 1 的顺序：`types` 给 TypeScript；`module-sync` 给有 require(esm) 的 Node，`import` 和 `require` 落到同一个 ESM 文件；`module` 给打包工具；`default` 给没有 require(esm) 的 Node，`import` 和 `require` 一起落到 CommonJS。
+
+先别急着这样写：`"import": "./dist/index.js", "require": "./dist/index.cjs"`。它看起来最直观，判题会这样报：
+
+```text title="判题输出（import、require 各指一份，节选）"
+  ✗ import 和 require 加载的是同一份 ESM 构建：同一个类、同一份统计
+    说明：同一个包在进程里被加载了两份：import 和 require 各自落到一个文件，各有一个 RetryError 类、一份统计。require 那边抛出的 RetryError，用 import 拿到的类做 instanceof 判断是 false，统计也各记各的。新版 Node 里让两种方式落到同一个 ESM 文件（module-sync 条件，或者只发 ESM）
+    期望：RetryError 是同一个类，统计是同一份
+    实际：import 解析到 dist/index.js（ESM），require 解析到 dist/index.cjs（CommonJS）；同一个类：否；instanceof：false；import 那份统计 {"calls":1,"retries":1,"failures":0}，require 那份 {"calls":2,"retries":1,"failures":1}
+```
+
+这就是开头的故障：判题让 `require` 拿到的 `retry` 失败一次，`import` 拿到的 `RetryError` 认不出它抛的错误，两份统计的次数也对不上。
+
+按上面的 `module-sync` 写完，判题结果：8 条全部满足，新满足「关掉 require(esm) 的 Node 里，import 和 require 也都能用，而且还是同一份」。
+
+| 改完 | 改了什么 | 新满足的要求 | 满足条数 |
+| --- | --- | --- | --- |
+| 起始代码 | — | — | 3 / 8 |
+| 第 1 步 | `files`、`exports` 的 `"."` | 内部文件导入不了；压缩包干净 | 5 / 8 |
+| 第 2 步 | `"./backoff"` | 子路径；TypeScript 类型 | 7 / 8 |
+| 第 3 步 | Vite 输出 CommonJS、`module-sync` | 没有 require(esm) 时也能用 | 8 / 8 |
+
+### 看自己的包在使用方那里什么样
+
+<Command step={3} title="检查自己的包" command="pnpm lesson demo 2.3 --mine" />
+
+它和判题用的是同一套检查，分七幕打印：① 构建产物；② 压缩包里的文件；③ 用 `import` 和 `require` 各加载一次；④ 关掉 require(esm) 再来一次；⑤ 子路径和内部文件；⑥ TypeScript 的三种情况；⑦ 用 Vite 打包时打进来的是哪个文件。参考答案的第 ③④⑦ 幕：
+
+```text title="pnpm lesson demo 2.3（参考答案，节选）"
+③ 使用方用 import 和 require 各加载一次（这台机器的 Node，有 require(esm)）
+   import  → dist/index.js（ESM）
+   require → dist/index.js（ESM）
+   同一个 RetryError 类：是；require 抛出的错误 instanceof import 的类：true
+   import 读到的统计  {"calls":3,"retries":2,"failures":1}
+   require 读到的统计 {"calls":3,"retries":2,"failures":1}
+④ 同样的使用方，加上 --no-require-module 关掉 require(esm)
+   import  → dist/index.cjs（CommonJS）
+   require → dist/index.cjs（CommonJS）
+   同一个 RetryError 类：是；require 抛出的错误 instanceof import 的类：true
+   import 读到的统计  {"calls":3,"retries":2,"failures":1}
+   require 读到的统计 {"calls":3,"retries":2,"failures":1}
+⑦ 使用方用 Vite 打包（不在判题范围内）：打进来的是哪个构建
+   dist/backoff.js、dist/internal/sleep.js、dist/index.js
+```
+
+把 `exports` 里的 `module` 两项删掉再看第 ⑦ 幕，打进来的会变成 `.cjs`。
+
+## 常见错误
+
+<Callout type="warning" title="instanceof RetryError 是 false，统计数字对不上">
+  `exports` 写成了 `import` 指向 ESM、`require` 指向 CommonJS。两种方式落到两个文件，各执行一次，类和状态各有一份。用 `module-sync` 指向 ESM、`default` 指向 CommonJS，或者干脆只发 ESM。
+</Callout>
+
+<Callout type="warning" title="新版 Node 里 require 和 import 都加载了 .cjs">
+  `default` 写在了 `module-sync` 前面。条件按书写顺序匹配，`default` 什么都认，写在前面后面的永远轮不到。状态虽然只有一份，ESM 构建却白发了。`default` 永远放最后。
+</Callout>
+
+<Callout type="warning" title="关掉 require(esm) 后，require 报 ERR_REQUIRE_ESM">
+  只发了 ESM，或者写成了 `"default": "./dist/index.js", "require": "./dist/index.cjs"`：`default` 在前，`require` 也被它拦下，落到 ESM 文件。没有 require(esm) 的 Node 只能 `require` CommonJS。使用方都在新版 Node 上就在 `engines` 里写明；要照顾旧环境就按第 3 步发两份。
+</Callout>
+
+<Callout type="warning" title="构建成功，压缩包的 dist 里却只有 .cjs">
+  `vite.config.ts` 没写 `emptyOutDir: false`。`build` 先运行 `tsc`，`vite build` 开始时清空 `dist`，`tsc` 输出的 `.js` 和 `.d.ts` 全被删掉，使用方按 `exports` 找不到文件。
+</Callout>
+
+<Callout type="warning" title="@mll/retry/internal/sleep 能被使用方导入">
+  `exports` 用了 `"./*": "./dist/*.js"` 这样的通配，内部目录跟着被放了出来。`*` 能替换成带 `/` 的路径。逐个列出公开的子路径，或者加一项 `"./internal/*": null`。
+</Callout>
+
+<Callout type="warning" title="TypeScript 报 TS2307：找不到 @mll/retry/backoff">
+  `"./backoff"` 只写了运行时的条件，没写 `types`。TypeScript 落到 `.cjs` 时会去找 `.d.cts`，包里没有。每个子路径都带上 `types`，而且写在最前。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`main.mjs` 的内容依次是 `console.log('A')`、`import './dep.mjs'`、`console.log('B')`，`dep.mjs` 里是 `console.log('D')`。运行 `node main.mjs`，输出顺序是？"
+  options={['A、D、B：import 写在第二行，运行到那一行时才加载 dep.mjs', 'D、A、B：import 在模块代码运行之前就加载、执行完', 'A、B、D：ESM 的导入是异步的，等主模块跑完才执行 dep.mjs', '报错：import 语句必须写在文件最前面，写在中间是语法错误']}
+  answer={2}
+  explanation="ESM 先解析、链接整张依赖图，再按依赖顺序执行，import 写在哪一行都一样，dep.mjs 先执行完。运行到那一行才加载是 CommonJS 的 require。import 声明可以出现在模块顶层的任何位置，不是语法错误。"
+/>
+
+<Quiz
+  type="single"
+  question="`counter.cjs` 写 `let count = 0; function increment() { count += 1 }; module.exports = { count, increment }`。另一个文件 `const c = require('./counter.cjs'); c.increment(); console.log(c.count)`，打印什么？"
+  options={['1：require 拿到的是模块对象，属性随模块里的变量变化', '报错：CommonJS 模块不能导出 let 声明的变量', '0：module.exports 里的 count 是赋值那一刻复制过去的值', 'undefined：count 是局部变量，不在 module.exports 上']}
+  answer={3}
+  explanation="module.exports = { count, increment } 把当时 count 的值 0 放进了一个新对象，之后 increment 改的是模块里的局部变量，对象上的属性不变。ESM 的 export let count 才是实时绑定，导入方会看到 1。"
+/>
+
+<Quiz
+  type="single"
+  question={'一个目录的 `package.json` 只有 `{ "name": "tool" }`，里面的 `cli.js` 用了 `import { readFile } from \'node:fs/promises\'`。在 Node 24 里运行 `node cli.js`，会怎样？'}
+  options={['先按 CommonJS 解析，遇到 import 语句改按 ESM 运行，同时打印一条没写 type 的警告', '报 SyntaxError：没写 type 的 .js 一律按 CommonJS 执行，不能出现 import', '正常按 ESM 运行，不打印任何警告：Node 24 默认把 .js 当成 ESM', 'import 被当成 require 调用，读到的 readFile 是 undefined']}
+  answer={1}
+  explanation="没写 type 的 .js 先按 CommonJS 试，解析到 ESM 才有的语法就改按 ESM 重新执行，这是 22.7、20.19 起默认打开的语法探测；因为多了一次尝试，Node 会打印 MODULE_TYPELESS_PACKAGE_JSON 警告，建议写上 type。Node 24 没有把 .js 默认当成 ESM。"
+/>
+
+<Quiz
+  type="single"
+  question={'一个包的 `exports` 是 `{ ".": { "default": "./dist/index.cjs", "module-sync": "./dist/index.js" } }`。在有 require(esm) 的 Node 24 里，`import` 和 `require` 各加载哪个文件？'}
+  options={['import 加载 index.js，require 加载 index.cjs：两种方式各取自己需要的格式', 'import 和 require 都加载 index.js：Node 认得 module-sync，优先用它', '报 ERR_PACKAGE_PATH_NOT_EXPORTED：同一个路径不能同时写 default 和 module-sync', 'import 和 require 都加载 index.cjs：default 写在前面，后面的 module-sync 轮不到']}
+  answer={4}
+  explanation="条件按 exports 里的书写顺序匹配，default 什么情况都认，写在第一位就总是它。Node 文档里条件列表的顺序只是推荐的书写顺序，不是匹配优先级。要让 module-sync 生效，把 default 挪到最后。"
+/>
+
+<Quiz
+  type="single"
+  question="一个只发 ESM 的包，入口模块顶层写了 `const config = await loadConfig()`。CommonJS 的使用方在 Node 24 里 `require` 它，会怎样？"
+  options={['正常加载：require 会在内部同步等待 loadConfig 完成，拿到 config 之后再返回模块的导出', '抛出 ERR_REQUIRE_ASYNC_MODULE：require 是同步的，加载不了含顶层 await 的模块', '返回一个 Promise：使用方要写成 await require(...)，等顶层的 await 完成后才能拿到导出', '抛出 ERR_REQUIRE_ESM：require 在任何版本的 Node 里都加载不了 ES 模块，只能改用 import()']}
+  answer={2}
+  explanation="require(esm) 只支持整个模块图里都没有顶层 await 的 ES 模块，否则报 ERR_REQUIRE_ASYNC_MODULE，要改用 import()。ERR_REQUIRE_ESM 是没有 require(esm) 的 Node（或用 --no-require-module 关掉时）的报错，Node 24 默认是支持的。"
+/>
+
+<Quiz
+  type="multi"
+  question="`@mll/retry` 目前是 1.2.0。下面哪些改动要升到 2.0.0？"
+  options={['把 exports 里的 \"./backoff\" 改名成 \"./strategies\"', '在 exports 里新增一个子路径 \"./jitter\"', '不再构建 CommonJS，exports 里去掉 default 指向的 .cjs', '修复 src/internal/sleep.ts 里一个计时不准的 bug']}
+  answer={[1, 3]}
+  explanation="改名子路径会让 import '@mll/retry/backoff' 的使用方直接报错；去掉 CommonJS 会让没有 require(esm) 的使用方 require 失败，两者都不兼容，要升主版本。新增子路径不影响已有的用法，升次版本；内部文件被 exports 挡着，使用方本来就导入不了，修它的 bug 只升修订号。"
+/>
+
+<Quiz
+  type="single"
+  question="在包的目录里运行 `npm publish --dry-run`，没有登录过 npm，也没加别的参数。会发生什么？"
+  options={['报错退出：没有登录，dry-run 也要先 npm login', '把压缩包上传到 registry 的暂存区，等确认后才正式发布', '不上传，打印要发布的文件清单和一条需要登录的警告，但仍会向 registry 查询这个包名', '完全不联网，只在本地打包，和 npm pack --dry-run 没有任何区别']}
+  answer={3}
+  explanation="--dry-run 只报告会做什么，不上传，没登录也只是警告。实测它还会向 registry 查询这个包，所以并非完全离线，要加 --offline 才不联网。npm 没有「暂存区」这个概念。"
+/>
+
+## 练习
+
+在 `workspace/2.3` 里按「动手写」修改 `package.json`、新建 `vite.config.ts`，`src` 里的源码不用改。判题会检查 8 条要求：
+
+- ESM 使用方能 import @mll/retry 并完成一次重试
+- CommonJS 使用方能 require @mll/retry 并完成一次重试
+- 子路径 @mll/retry/backoff 用 import 和 require 都能导入
+- 没列在 exports 里的内部文件导入不了
+- import 和 require 加载的是同一份 ESM 构建：同一个类、同一份统计
+- 关掉 require(esm) 的 Node 里，import 和 require 也都能用，而且还是同一份
+- TypeScript 在 nodenext（ESM 和 CommonJS 文件）和 bundler 解析下都拿到正确的类型
+- npm pack 打出的压缩包里只有构建产物，没有源码、测试和配置
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.3" />
+
+<Command step={3} title="看参考答案在使用方那里的样子" command="pnpm lesson demo 2.3" />
+
+<Note>判题和 `pnpm lesson demo 2.3 --mine` 都在临时目录里构建、打包，不会在你的目录里留下 dist 和压缩包，也不联网、不往 `~/.npm` 里写东西。想在自己的目录里看，进入 `workspace/2.3` 运行 `npm run build`，再运行 `npm test` 跑包自己的测试。这里用 npm 而不用 pnpm：`workspace/2.3` 不在仓库的 pnpm 工作区里，`pnpm run` 会先按这个包的 `package.json` 装一遍依赖，装进链接过去的课程目录，把判题要用的依赖弄乱。</Note>
+
+做完后有两道选做题，不判题：
+
+1. 把 `exports` 改回「只发 ESM」（第 2 步的写法），在 `package.json` 里加上 `"engines": { "node": "^20.19.0 || >=22.12.0" }`，想一想：这个包的使用方在什么情况下会出问题，判题里哪一条会报出来。
+2. 删掉 `vite.config.ts` 里的 `emptyOutDir: false` 再判题，看判题怎么指出原因；再试试把 `build` 脚本改成先 `vite build` 后 `tsc`，不写 `emptyOutDir` 行不行，为什么。
+
+## 小结
+
+- CommonJS 运行到 `require` 才同步加载，导出的是当时的值；ESM 执行前先加载整张依赖图，导出是实时绑定。顶层 `this`、`__dirname` 也不同。
+- Node 先看扩展名，`.js` 再看最近的 `package.json` 的 `type`；都没写时靠语法探测。包里总是写上 `type`。
+- require(esm) 让 CommonJS 直接加载没有顶层 `await` 的 ES 模块，22.12、20.19 起默认打开，24.15 起不再是实验特性。
+- `exports` 的条件按书写顺序匹配，停在第一个认得的上；`types` 最前，`default` 最后。匹配到的文件不存在时不会换下一个。没列出的路径导入不了，通配要用 `null` 挡住内部目录。
+- 两份构建各被加载一次，就有两份类和状态。`module-sync` 指向 ESM、`default` 指向 CommonJS，新旧 Node 里都只有一份；使用方都有 require(esm) 时只发 ESM 更简单。
+- 改 `exports` 常常是破坏性变更，要升主版本。发布前用 `--dry-run` 看清单，把压缩包装给使用方真的试一遍。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node.js 文档：判断模块系统（扩展名、type、语法探测）', href: 'https://nodejs.org/api/packages.html#determining-module-system' },
+    { title: 'Node.js 文档：条件导出', href: 'https://nodejs.org/api/packages.html#conditional-exports' },
+    { title: 'Node.js 文档：子路径导出、通配与 imports', href: 'https://nodejs.org/api/packages.html#subpath-exports' },
+    { title: 'Node.js 文档：用 require() 加载 ES 模块', href: 'https://nodejs.org/api/modules.html#loading-ecmascript-modules-using-require' },
+    { title: 'Node.js 包配置指南：给 CommonJS 使用方发 ESM（module-sync）', href: 'https://nodejs.github.io/package-examples/04-cjs-esm-interop/shipping-esm-for-cjs/' },
+    { title: 'TypeScript 文档：模块参考（exports 的条件、模块格式判断）', href: 'https://www.typescriptlang.org/docs/handbook/modules/reference.html' },
+    { title: 'TypeScript 5.8 发布说明：nodenext 支持 require(esm)', href: 'https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-8.html' },
+    { title: 'webpack 文档：package exports 的条件与双包写法', href: 'https://webpack.js.org/guides/package-exports/' },
+    { title: 'npm 文档：npm publish（--dry-run、--provenance）', href: 'https://docs.npmjs.com/cli/v11/commands/npm-publish' },
+    { title: 'npm 文档：生成来源证明', href: 'https://docs.npmjs.com/generating-provenance-statements' },
+    { title: '语义化版本 2.0.0', href: 'https://semver.org/lang/zh-CN/' },
+  ]}
+/>

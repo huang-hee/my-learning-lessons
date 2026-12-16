@@ -1,0 +1,137 @@
+/* eslint-disable @typescript-eslint/no-unused-vars -- 起始代码保留了完整的参数，实现时会用到 */
+// 一条 WebSocket 连接：解析客户端消息、管理这条连接上的订阅、处理慢客户端。规格第 4、7 节。
+import type { WebSocket } from 'ws';
+import { parseClientMessage, type ClientMessage, type ServerMessage } from './protocol.ts';
+import type { RunFeeds } from './run-feed.ts';
+import type { SessionHubs } from './session-hub.ts';
+import { Subscription, type SubscriptionOwner } from './subscription.ts';
+import { todoMessage } from './todo.ts';
+
+// region 依赖
+export interface ConnectionDeps {
+  feeds: RunFeeds;
+  hubs: SessionHubs;
+  maxSubscriptions: number;
+  maxBufferedBytes: number;
+  slowClientTimeoutMs: number;
+  closeTimeoutMs: number;
+  /** 发出 resync_required、因为慢客户端关闭连接时计数（指标） */
+  onResync: () => void;
+  onSlowClose: () => void;
+}
+
+type SubscribeMessage = Extract<ClientMessage, { type: 'subscribe' }>;
+// endregion 依赖
+
+export class Connection implements SubscriptionOwner {
+  readonly ws: WebSocket;
+  readonly apiKey: string;
+  readonly subscriptions = new Map<string, Subscription>();
+  /** 心跳：上次发 ping 之后有没有收到 pong */
+  alive = true;
+  readonly #deps: ConnectionDeps;
+
+  constructor(ws: WebSocket, apiKey: string, deps: ConnectionDeps) {
+    this.ws = ws;
+    this.apiKey = apiKey;
+    this.#deps = deps;
+    // 文本帧在 ws 里是 Buffer（binaryType 默认是 nodebuffer）
+    ws.on('message', (data, isBinary) =>
+      this.#onMessage((data as Buffer).toString('utf8'), isBinary),
+    );
+    ws.on('pong', () => {
+      this.alive = true;
+    });
+    ws.on('close', () => this.#onClose());
+    // 写到已经断开的连接会报错；断开由 close 事件处理，这里只接住，不让它变成未捕获的异常
+    ws.on('error', () => {});
+  }
+
+  // region 收消息
+  #onMessage(text: string, isBinary: boolean): void {
+    if (isBinary) {
+      this.send({ type: 'error', code: 'invalid_message', message: '只接受文本帧' });
+      return;
+    }
+    const parsed = parseClientMessage(text);
+    if (!parsed.ok) {
+      const { id, code, message } = parsed;
+      this.send(
+        id === undefined ? { type: 'error', code, message } : { type: 'error', id, code, message },
+      );
+      return;
+    }
+    const message = parsed.message;
+    if (message.type === 'ping') this.send({ type: 'pong' });
+    else if (message.type === 'subscribe') this.#subscribe(message);
+    else this.#unsubscribe(message.id);
+  }
+  // endregion 收消息
+
+  // region 订阅
+  /**
+   * 第 2 步：按规格 4.3 的顺序检查编号重复、订阅数上限，回带编号的 error；
+   * 通过时 new Subscription(this, …)，登记进 this.subscriptions，再交给 feeds.attach 或 hubs.attach
+   */
+  #subscribe(message: SubscribeMessage): void {
+    const task = '实现 connection.ts 的 #subscribe';
+    this.send({
+      type: 'error',
+      id: message.id,
+      code: 'invalid_message',
+      message: todoMessage(2, task),
+    });
+  }
+
+  /** 第 2 步：找到订阅就 end('client')，找不到回 unknown_subscription */
+  #unsubscribe(id: string): void {
+    const task = '实现 connection.ts 的 #unsubscribe';
+    this.send({ type: 'error', id, code: 'invalid_message', message: todoMessage(2, task) });
+  }
+  // endregion 订阅
+
+  // region 发消息
+  send(message: ServerMessage): void {
+    if (this.ws.readyState !== this.ws.OPEN) return;
+    this.ws.send(JSON.stringify(message));
+  }
+
+  forget(subscription: Subscription): void {
+    if (this.subscriptions.get(subscription.id) === subscription) {
+      this.subscriptions.delete(subscription.id);
+    }
+  }
+  // endregion 发消息
+
+  // region 慢客户端
+  /**
+   * 第 6 步：ws.bufferedAmount 超过 maxBufferedBytes 时返回 false，记下这个订阅，
+   * 等积压都写进操作系统的缓冲区之后调用它的 pump()；从开始等算起 slowClientTimeoutMs 还没写出去，以 4008 关闭。
+   * 起始代码总是可写。
+   */
+  writable(subscription: Subscription): boolean {
+    return true;
+  }
+
+  /** 第 6 步：补发的代码用，可写时立即兑现，否则等积压写出去（或连接关闭）。起始代码总是立即兑现 */
+  whenWritable(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  resynced(): void {
+    this.#deps.onResync();
+  }
+  // endregion 慢客户端
+
+  // region 关闭
+  /** 第 6 步：发关闭帧后 closeTimeoutMs 内没完成关闭握手，用 ws.terminate() 直接断开 */
+  close(code: number, reason: string): void {
+    this.ws.close(code, reason);
+  }
+  // endregion 关闭
+
+  // region 清理
+  /** 第 5 步：连接断开后，这条连接上的订阅全部 drop()，主题那一侧才会释放上游、更新在线人数 */
+  #onClose(): void {}
+  // endregion 清理
+}

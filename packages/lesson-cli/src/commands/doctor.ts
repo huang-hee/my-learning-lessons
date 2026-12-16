@@ -10,9 +10,12 @@ import {
   describeDetection,
   detectServices,
   displayPath,
+  lessonDependenciesReplaced,
   pythonProjectOf,
   runToolChecks,
   toolsFor,
+  workspaceDependencies,
+  workspaceDependenciesProblem,
 } from './shared.ts';
 
 /** 课程总表里所有已经有 lesson.json 的课（不论是否上线），各自声明要用哪些服务，按总表顺序 */
@@ -59,10 +62,20 @@ export async function doctor(ctx: CliContext, input: string | undefined): Promis
     if (location.meta.language === 'typescript') {
       const modules = join(location.lessonDir, 'node_modules');
       notes.push(
-        existsSync(modules)
-          ? `  ✓ 课程依赖已安装（${displayPath(ctx, modules)}）`
-          : `  ✗ 课程依赖没有安装：在仓库根目录运行 pnpm install`,
+        !existsSync(modules)
+          ? `  ✗ 课程依赖没有安装：在仓库根目录运行 pnpm install`
+          : lessonDependenciesReplaced(modules)
+            ? `  ✗ 课程依赖被换掉了：在仓库根目录运行 pnpm install --force`
+            : `  ✓ 课程依赖已安装（${displayPath(ctx, modules)}）`,
       );
+      // 练习目录这一头：已经 start 过才查
+      const problem = workspaceDependenciesProblem(ctx, location);
+      if (problem.length > 0) {
+        notes.push(`  ✗ ${problem[0] ?? ''}`, ...problem.slice(1).map((line) => `    ${line}`));
+      } else if (workspaceDependencies(location) === 'linked') {
+        const link = displayPath(ctx, join(location.workspaceDir, 'node_modules'));
+        notes.push(`  ✓ 练习目录的依赖链接到课程目录（${link}）`);
+      }
     }
     for (const line of notes) out.log(line);
     const services = await detectServices(ctx, location.meta.services ?? []);

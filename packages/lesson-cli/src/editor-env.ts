@@ -72,21 +72,73 @@ function pointsTo(link: string, target: string): boolean {
   }
 }
 
-function linkNodeModules(lessonModules: string, link: string, workspaceDir: string): string[] {
+/**
+ * 练习目录的 node_modules 现在是什么样：
+ * linked 指向课程依赖；missing 不存在（npm install 会先删掉链接）；broken 失效的链接；
+ * elsewhere 指向别处的有效链接；directory 真实的目录或文件（比如在练习目录里装了一份依赖）。
+ */
+export type WorkspaceModules = 'linked' | 'missing' | 'broken' | 'elsewhere' | 'directory';
+
+export function workspaceModulesState(lessonModules: string, link: string): WorkspaceModules {
   const existing = lstatOrUndefined(link);
-  if (existing !== undefined && !existing.isSymbolicLink()) {
-    // 真实的目录或文件（比如学习者自己装了依赖）：不删，只提醒
-    return ['workspace 里已经有 node_modules（不是链接），没有改成指向课程依赖的链接。'];
+  if (existing === undefined) return 'missing';
+  if (!existing.isSymbolicLink()) return 'directory';
+  if (pointsTo(link, lessonModules)) return 'linked';
+  return existsSync(link) ? 'elsewhere' : 'broken';
+}
+
+/**
+ * 练习目录的 node_modules 不指向课程依赖时，说明原因和恢复办法；start 能自己补好的只说运行 start。
+ * 学习者装进来的目录、自己建的链接不替他删，写清删什么、不删什么。
+ */
+export function workspaceModulesAdvice(
+  state: Exclude<WorkspaceModules, 'linked'>,
+  id: string,
+  link: string,
+): string[] {
+  const noInstall = '课程要用的依赖都装在课程目录里，练习目录里不用运行 npm install。';
+  switch (state) {
+    case 'missing':
+      return [
+        `练习目录里指向课程依赖的链接不见了（${link}）：多半是在练习目录里运行过 npm install，它会先删掉这个链接。`,
+        `运行 pnpm lesson start ${id} 重新建好链接，你写的代码不受影响。${noInstall}`,
+      ];
+    case 'broken':
+      return [
+        `练习目录里指向课程依赖的链接失效了（${link}）。`,
+        `运行 pnpm lesson start ${id} 换成新的链接，你写的代码不受影响。`,
+      ];
+    case 'directory':
+      return [
+        `练习目录里有一份自己的 node_modules（${link}），没有链接到课程依赖：多半是在练习目录里运行过 npm install，依赖的版本可能和课程不一致。`,
+        `删掉这个 node_modules 目录（里面只有装进来的依赖，你写的代码不在里面），再运行 pnpm lesson start ${id} 重新链接到课程依赖。${noInstall}`,
+      ];
+    case 'elsewhere':
+      return [
+        `练习目录的 node_modules 是一个指向别处的链接（${link}），没有链接到课程依赖。`,
+        `只删掉这个链接本身（不要删它指向的目录），再运行 pnpm lesson start ${id} 重新链接到课程依赖。`,
+      ];
   }
-  if (existing !== undefined) {
-    if (pointsTo(link, lessonModules)) return [];
-    if (existsSync(link)) {
-      // 学习者自己建的、仍然有效的链接：不替换，只提醒
-      return ['workspace 里的 node_modules 链接指向别处，没有改成指向课程依赖。'];
-    }
-    // 失效的链接：只删除链接本身，不递归，避免顺着链接删到别处的文件
-    unlinkSync(link);
-  }
+}
+
+function linkNodeModules(
+  lessonModules: string,
+  link: string,
+  workspaceDir: string,
+  advice: (state: 'directory' | 'elsewhere') => string[],
+): string[] {
+  const state = workspaceModulesState(lessonModules, link);
+  if (state === 'linked') return [];
+  // 真实的目录或文件、学习者自己建的有效链接：不删、不替换，只说明怎么恢复
+  if (state === 'directory')
+    return [
+      'workspace 里已经有 node_modules（不是链接），没有改成指向课程依赖的链接。',
+      ...advice(state),
+    ];
+  if (state === 'elsewhere')
+    return ['workspace 里的 node_modules 链接指向别处，没有改成指向课程依赖。', ...advice(state)];
+  // 失效的链接：只删除链接本身，不递归，避免顺着链接删到别处的文件
+  if (state === 'broken') unlinkSync(link);
   if (isWindows) {
     // 普通符号链接在 Windows 上需要管理员权限或开发者模式，junction 不需要，但只接受绝对路径
     symlinkSync(lessonModules, link, 'junction');
@@ -99,13 +151,18 @@ function linkNodeModules(lessonModules: string, link: string, workspaceDir: stri
 }
 
 function prepareTypeScript(
-  { lessonDir, workspaceDir, starterDir }: LessonLocation,
+  { lessonDir, workspaceDir, starterDir, lesson }: LessonLocation,
   repoRoot: string,
 ): string[] {
   const notes: string[] = [];
   const lessonModules = join(lessonDir, 'node_modules');
   if (existsSync(lessonModules)) {
-    notes.push(...linkNodeModules(lessonModules, join(workspaceDir, 'node_modules'), workspaceDir));
+    const link = join(workspaceDir, 'node_modules');
+    // 第一行说明的是现状，start 自己的提示已经说了，这里只补恢复办法
+    const advice = (state: 'directory' | 'elsewhere') => [
+      `  ${workspaceModulesAdvice(state, lesson.id, posixPath(relative(repoRoot, link))).at(-1) ?? ''}`,
+    ];
+    notes.push(...linkNodeModules(lessonModules, link, workspaceDir, advice));
   } else {
     notes.push(
       `课程依赖还没有安装（${posixPath(relative(repoRoot, lessonModules))} 不存在）：先在仓库根目录运行 pnpm install，再运行一次 pnpm lesson start 补齐编辑器环境。`,

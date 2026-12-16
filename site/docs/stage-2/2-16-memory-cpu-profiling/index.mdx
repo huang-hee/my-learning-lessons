@@ -1,0 +1,506 @@
+---
+lesson: '2.16'
+language: typescript
+goals:
+  - 说清 process.memoryUsage() 各项的含义，判断一条内存曲线是泄漏，还是正常的锯齿和不回落的 rss
+  - 说清 V8 的堆怎样分代、什么叫「可达」，在代码里认出泄漏的四种常见来源
+  - 用 Chrome DevTools 拍两张堆快照做对比，顺着保留路径找到挂住对象的那个名字，再把它断开
+  - 用 CPU 分析找出自身耗时最多的函数，读懂火焰图的宽和高，判断该改热点函数本身还是调用它的地方
+  - 判断在线上拍堆快照、做 CPU 分析的代价和风险
+prerequisites:
+  - '2.2'
+  - '2.15'
+---
+
+<Note>这一节比前面的课难在：要写的代码不多，难的是用工具找到问题、在一堆干扰的数字里下判断。建议留出 3～4 个小时，其中一半时间在 DevTools 里。</Note>
+
+## 为什么需要
+
+一个 Agent 服务上线一周后，出现了两个现象：
+
+- 服务每天凌晨被系统杀掉重启一次。重启前的日志里没有报错，监控上内存一天比一天高。
+- 偶尔有一个接口一调用，所有人的流式回复一起停住一秒多。
+
+本节的练习服务复现了这两个现象。先 `pnpm lesson start 2.16` 复制起始代码，再 `pnpm lesson demo 2.16 --mine` 运行它（不带 `--mine` 运行的是参考答案），输出是：
+
+```text title="运行输出（起始代码，节选，数字取决于机器和 Node 版本）"
+第一幕：每处理 500 次请求量一次内存（heapUsed 先看回收前，再看强制回收后）
+  热身 200 次      回收前  17.7 MB  回收后  16.1 MB  rss 103.9 MB  监听器 200
+  再处理 500 次    回收前  40.4 MB  回收后  35.6 MB  rss 151.5 MB  监听器 700
+  再处理 500 次    回收前  69.4 MB  回收后  54.9 MB  rss 193.3 MB  监听器 1200
+  再处理 500 次    回收前  82.1 MB  回收后  74.0 MB  rss 228.4 MB  监听器 1700
+
+第三幕：截断 2000 条历史，主线程被占住多久
+  留下 125 条，用时 1088 毫秒
+  ⚠ 监控发现事件循环被阻塞了约 1088 毫秒：这段时间里所有请求都在等
+```
+
+2.15 的指标和 2.2 的事件循环延迟能告诉你「内存在涨」「主线程被占住了」，但说不出是哪段代码。这节课用 Node 自带的工具和 Chrome DevTools 找到它们：内存看堆快照，CPU 看火焰图。后面 2.20 的实时网关是长连接服务，内存问题会比一问一答的接口更常见。
+
+## 原理
+
+### V8 的堆：分代和「可达」
+
+JavaScript 对象放在 V8 的**堆**里。V8 按「大多数对象很快就没用了」的经验（V8 博客叫它分代假说）把堆分成两代：
+
+- **新生代**：新对象先放在这里。这一块小，回收时只把还活着的少数对象复制出去，代价小。
+- **老生代**：在新生代里熬过两次回收的对象搬到这里，回收时要标记整个堆，代价大。`node --max-old-space-size=…` 限的就是它。
+
+回收器判断一个对象还要不要，看的是**可达**：从一组**根**出发（调用栈、全局对象等），顺着引用能走到的对象都留着，走不到的才回收。在 Node 里，模块作用域里的变量、还在等的定时器，以及它们引用的一切，都能从根走到。
+
+所以 JavaScript 里的「内存泄漏」不是忘了释放，而是**不再需要的对象还能从根走到**。2.1 讲过，PHP 的变量活到请求结束，Node 的状态活到进程结束：一个请求顺手放进模块级 `Map` 的东西，进程不重启就永远可达。
+
+老生代达到上限时，进程直接崩溃：
+
+```text title="node --max-old-space-size=16 一个只进不出的数组（节选）"
+FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory
+```
+
+在容器里，往往还没到这一步，系统就按进程占的物理内存把它杀掉了，日志里什么都没有，就是开头那个「凌晨被杀掉」。
+
+### 先看趋势：process.memoryUsage() 怎么读
+
+| 字段 | 含义 |
+| --- | --- |
+| `rss` | 进程占的物理内存，包括 V8 堆、C++ 对象、代码 |
+| `heapTotal` | V8 向系统要来的堆空间 |
+| `heapUsed` | 堆里正在用的部分 |
+| `external` | V8 管着、但放在堆外的内存 |
+| `arrayBuffers` | `ArrayBuffer` 和 `Buffer` 的内容，也算在 `external` 里 |
+
+结论之前先找反例。下面的例子没有任何泄漏：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/examples/memory-usage.ts" region="sawtooth"
+```
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/examples/memory-usage.ts" region="release"
+```
+
+```text title="运行输出（node --expose-gc examples/memory-usage.ts，数字取决于机器和 Node 版本）"
+① 没有泄漏时，每 20 毫秒看一次 heapUsed
+   8.6 MB → 8.3 MB → 8.9 MB → 8.5 MB → 8.1 MB → 8.7 MB → 8.2 MB → 8.8 MB → 8.5 MB → 8.1 MB → 8.7 MB → 8.2 MB
+② 分配一大批对象，再全部丢掉
+   开始           heapUsed   7.7 MB  rss  75.0 MB
+   分配之后         heapUsed  68.9 MB  rss 194.8 MB
+   丢掉引用         heapUsed  68.9 MB  rss 194.8 MB
+   强制回收后        heapUsed   7.7 MB  rss 192.6 MB
+   又过了 1 秒      heapUsed   7.8 MB  rss 192.6 MB
+③ Buffer 的内容不在 V8 的堆里
+   分配 50 MB 的 Buffer：heapUsed −0.1 MB，arrayBuffers +50.0 MB，external +50.0 MB
+```
+
+- ①：`heapUsed` 忽高忽低，像锯齿：临时对象一直在分配，回收什么时候发生由 V8 决定。只看一两个读数，涨了也说明不了问题。
+- ②：引用丢掉以后，回收之前 `heapUsed` 一点没少；强制回收后回到了起点，`rss` 却几乎没动。V8 回收了对象，但已经向系统要来的内存不一定马上还回去。`rss` 高不等于有泄漏，修好了泄漏 `rss` 也不会立刻降。
+- ③：`Buffer` 的内容不在 V8 的堆里，只看 `heapUsed` 会漏掉它。
+
+判断有没有泄漏，用这个办法：**同样的请求分几批处理，每批之后强制回收（`node --expose-gc` 打开 `gc()`），再看 `heapUsed`**。没泄漏时，热身之后每批差不多；泄漏时每批都多出差不多的一截，就是开头那段输出。本节判题也这样量：在固定堆上限的子进程里比较「处理 N 次之后」和「处理 2N 次之后」的差，不看绝对值。`--expose-gc` 只用来诊断和测试，线上不要为了「省内存」手动调用 `gc()`。
+
+### 泄漏的四种常见来源
+
+下面每种各模拟 1000 次请求，回收之后看堆多了多少：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/examples/leak-sources.ts" region="sources"
+```
+
+```text title="运行输出（node --expose-gc examples/leak-sources.ts，数字取决于机器）"
+① 缓存没上限          1000 次请求后多了   5.0 MB
+② 监听器没移除         1000 次请求后多了   5.1 MB
+③ 闭包抓住大对象        1000 次请求后多了   5.1 MB
+④ 定时器没清          1000 次请求后多了   5.2 MB
+```
+
+四种的共同点：都有一个**活得比请求久的东西**（模块级的 `Map`、共用的 `EventEmitter`、模块级数组、还在等的定时器），请求把自己的数据挂了上去，用完却没摘下来。②③④ 挂的是函数，函数通过闭包抓住了外面的变量，抓住的东西也跟着活着。写 React 的话，②④ 就是 `useEffect` 里订阅了却没在清理函数里取消，只是服务端没有「组件卸载」这个时机提醒你。
+
+### 堆快照：拍两张、对比、看保留路径
+
+**堆快照**是某一刻堆里所有对象和它们之间引用关系的完整记录。拍快照有三种办法：
+
+- `node --inspect src/main.ts` 启动，在 Chrome 打开 `chrome://inspect`，在 Remote Target 下点 inspect（或者点「Open dedicated DevTools for Node」），在 Memory 面板点 Take snapshot。
+- `node --heapsnapshot-signal=SIGUSR2 src/main.ts` 启动，需要时 `kill -USR2 <进程编号>`，文件写在当前目录。
+- 代码里调用 `v8.writeHeapSnapshot()`，返回写出的文件名。拍好的文件可以在 Memory 面板里用 Load profile 打开。
+
+只拍一张看不出什么：服务里本来就有几十万个对象。**先热身，拍一张；再加压，拍第二张；用 Comparison 视图看两张之间多了什么**。下面是起始代码热身 200 次、再处理 1000 次请求前后的对比：
+
+<Figure
+  name="stage-2/2-16-memory-cpu-profiling/heap-comparison"
+  alt="Chrome DevTools 的 Memory 面板，视图选的是 Comparison，和 Snapshot 1 比较。表头是 Constructor、# New、# Deleted、# Delta、Alloc. Size、Freed Size、Size Delta。(string) 新增约 45000 个；RenderedMessage、TurnState、Function、system / Context 这几行都是 # New 1000、# Deleted 0、# Delta +1000。"
+  caption="图 1　两张快照的对比：处理了 1000 次请求，RenderedMessage 和 TurnState 各多了 1000 个，一个也没删（手机上点图看大图）"
+/>
+
+- **# New / # Deleted / # Delta**：两张快照之间新建了几个、删掉了几个、净增几个。处理了 1000 次请求，某个构造函数正好净增 1000 个、一个没删，它就是嫌疑对象。
+- 最上面的 `(string)` 增长最多，但字符串是被别的对象带着的。先找**自己代码里的类名**，它们更好追。
+- **Shallow Size** 是对象自身占的内存；**Retained Size** 是这个对象被删掉后，跟着变得不可达、能一起回收的内存。
+
+选中一个 `RenderedMessage`，下方的 Retainers（保留者）面板列出是谁引用着它，一层层往根的方向走：
+
+<Figure
+  name="stage-2/2-16-memory-cpu-profiling/heap-retainers"
+  alt="Memory 面板，用 Filter by class 过滤出 RenderedMessage，选中其中一个实例，每个实例旁边标着 render.ts:16。下方 Retainers 面板从上往下：1883 in (internal array)[]，table in Map，renderCache in system / Context（Retained Size 约 20 MB，27%），context in Generator，再往下是模块相关的内部对象。Distance 列从 14 往下递减。"
+  caption="图 2　RenderedMessage 的保留路径：被 renderCache 这个 Map 挂着，它一个就挂住了约 20 MB（手机上点图看大图）"
+/>
+
+从上往下读：这个对象是某个内部数组的第 1883 项；这个数组是一个 `Map` 的 `table`；这个 `Map` 是某个模块作用域（`system / Context`）里的 `renderCache` 变量。`renderCache` 是第一个在自己代码里能找到的名字，泄漏就在它身上。**Distance** 是离根的最短距离，越往下越接近根。
+
+<Figure
+  name="stage-2/2-16-memory-cpu-profiling/retainer-paths"
+  alt="两列从 GC 根往下的引用链。左列：GC 根，renderCache（Map，render.ts 的模块级变量），table（Map 内部的数组），RenderedMessage 乘 1000（每打开一条新消息多一个），html 和 plain 两段长字符串。右列：GC 根，settings._events.change（EventEmitter 上的监听器数组），onChange()（streamReply 里注册的闭包），turn（闭包抓住的变量），TurnState 乘 1000（每轮回复多一个）。下方说明：缓存设上限、满了删最久没用的那条；监听器在一轮结束时 off 掉；Retainers 面板里的顺序和图相反。"
+  caption="图 3　两处泄漏的保留路径：断开其中任何一环，下面的对象就不可达了"
+/>
+
+### CPU 分析：火焰图的宽和高
+
+另一个现象是主线程被占住。2.2 的监控能说出「被占了 1088 毫秒」，CPU 分析能说出「这 1088 毫秒在执行哪些函数」。V8 的 CPU 分析器是**采样**的：每隔一小段时间记下当时的调用栈（`--cpu-prof` 默认每 1000 微秒一次），最后按调用栈汇总。有两种拍法：
+
+- 在 DevTools 的 Performance 面板点 Record，触发慢的请求，再点 Stop。
+- `node --cpu-prof src/main.ts` 启动，复现以后正常退出（本节的 `main.ts` 收到 Ctrl+C 会正常退出），当前目录下会多一个 `.cpuprofile` 文件，在 Performance 面板里用 Load profile 打开。本节实测，没处理 Ctrl+C、被信号直接结束的进程不会写出这个文件。
+
+如果学过 R.7，在 React DevTools 里看过组件的火焰图，Chrome Performance 面板的**火焰图**是同一种读法：横向是时间，一格越宽，这个函数（连同它调用的函数）执行得越久；纵向是调用关系，上面一格调用了下面一格。
+
+<Figure
+  name="stage-2/2-16-memory-cpu-profiling/cpu-flame"
+  alt="Performance 面板的火焰图，放大到几十毫秒的范围。最上面一行是 On ignore list（Node 内部的帧），下面是 (anonymous)，再下面整行都是 fitToContext，fitToContext 下面是一排很短的 countTokens，彼此之间有小空隙。"
+  caption="图 4　放大后的火焰图：fitToContext 下面是一排很短的 countTokens，每次只有零点几毫秒（手机上点图看大图）"
+/>
+
+火焰图适合看「谁调用谁」，找花时间最多的函数用 Bottom-up 表：
+
+<Figure
+  name="stage-2/2-16-memory-cpu-profiling/cpu-bottom-up"
+  alt="Performance 面板。上半部分是时间线，fitToContext 占满了约 1.1 秒；下半部分是 Bottom-up 表，按 Self time 排序：countTokens tokens.ts:9:28，Self time 971.1 ms（78.4%），Total time 985.7 ms；fitToContext tokens.ts:35:29，Self time 132.4 ms，Total time 1120.3 ms（90.5%）；(idle) 111.9 ms；(garbage collector) 18.5 ms。"
+  caption="图 5　Bottom-up：countTokens 自身耗时约 970 毫秒，fitToContext 总耗时约 1120 毫秒（数字取决于机器）（手机上点图看大图）"
+/>
+
+- **Total time**（总耗时）：这个函数从进入到返回的时间，包括它调用的函数。
+- **Self time**（自身耗时）：只算它自己那几行代码执行的时间，在火焰图里就是一格里没被下一层盖住的部分。
+
+<Figure
+  name="stage-2/2-16-memory-cpu-profiling/flame-reading"
+  alt="示意图。横向箭头标着时间，越宽花的时间越多；纵向箭头标着谁调用谁。第一行是路由处理函数（anonymous），第二行是 fitToContext，总耗时约 1120 毫秒，第三行是一排小方块，标注 countTokens 调用了 1800 多次，每次零点几毫秒，加起来约 970 毫秒。下方说明：总耗时是一格从头到尾的宽度；自身耗时是没被下一层盖住的部分，countTokens 约 970 毫秒、fitToContext 约 130 毫秒；Bottom-up 第一行 countTokens 是花时间的地方，它被调用了上千次，要改的是调用它的 fitToContext。"
+  caption="图 6　火焰图怎么读：自身耗时最多的是 countTokens，可它慢在被调用了上千次"
+/>
+
+自身耗时最多的函数是「时间花在哪里」，不一定是「该改哪里」。`countTokens` 每次只要零点几毫秒，问题是被调用了 1800 多次；把它优化一倍，总时间也只少一半，还是一秒的量级。先看它为什么被调用这么多次。
+
+### 线上怎么安全地拍
+
+- **拍堆快照会停住进程**。Node 文档写明，生成快照是同步操作，期间事件循环被阻塞，时间取决于堆的大小；还需要大约堆大小两倍的内存，可能因此被系统杀掉。在线上拍，先把这台实例从负载均衡里摘掉。
+- **快照里有用户数据**。快照记下了堆里的所有字符串：本节实测，在起始代码的快照文件里能搜到消息里的英文句子 `The quick brown fox jumps over the lazy dog`。中文在快照文件里存成 `\u5148\u786E…` 这样的转义，直接搜中文搜不到，不等于快照里没有。按线上数据的规矩处理：不随手传、不放进代码仓库，用完删掉。本节示例把快照写在系统临时目录，结束时删除。
+- **CPU 分析**是采样的，开销比快照小，但同样运行在进程里，录的时间越长，文件越大。
+- **调试端口不要对外**。`--inspect` 默认只监听 `127.0.0.1:9229`。Node 文档提醒，绑在公网地址或 `0.0.0.0` 上，任何能连上这个端口的人都能在进程里执行任意代码；要远程调试，用 SSH 隧道。
+
+## 动手写
+
+练习的服务在 `app.ts`：打开消息（`render.ts`）、流式回复（`reply.ts`）、截断上下文（`tokens.ts`）三个接口，外加看内存的 `/debug/memory`。
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/starter/src/app.ts" region="routes"
+```
+
+要做的是：用工具找到两处泄漏和一个 CPU 热点，把结论写进 `diagnosis.ts`，再逐个修好。`diagnosis.ts` 的格式：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/starter/src/diagnosis.ts" region="diagnosis"
+```
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.16" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.16" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ 诊断：两处泄漏各填对了增长的构造函数和挂住它的名字，CPU 热点填对了函数
+  ✗ 渲染缓存有上限：几千条不同的消息过一遍后，最早的已被挤出；常用的消息仍有七成以上命中
+  ✗ 流式回复正常结束、模型出错、中途不读了之后，都不留下 change 监听器
+  ✗ 反复请求之后堆不再增长：强制回收后，处理 2N 次和 N 次时的堆大小差不多
+  ✗ 截断 600 条历史的耗时，不超过把每条消息各数一遍 token 的 20 倍
+
+已满足的要求（1 条）：
+  ✓ 功能不变：渲染结果、设置改动在回复中途生效、截断的结果都和原来一样
+```
+
+「功能不变」现在就满足：服务的功能没问题，问题只在内存和 CPU。修的时候不能把它改坏。
+
+判题怎么量：内存那一条在单独的子进程里跑（`--expose-gc --max-old-space-size=192`），热身 700 次后，比较「再处理 1000 次」和「再处理 2000 次」之后回收过的 `heapUsed`；CPU 那一条在同一个进程里交替测「截断」和「每条各数一遍」各几次，取最快的一次比倍数，机器忙闲对两边的影响差不多。
+
+### 第 1 步：第一处泄漏，跟着做
+
+开两个终端。第一个在练习目录 `workspace/2.16` 里，带着检查器启动服务：
+
+```bash
+node --inspect src/main.ts
+```
+
+Chrome 打开 `chrome://inspect`，在 Remote Target 下找到 `src/main.ts`，点 inspect。打开的 DevTools 是专门连这个 Node 进程的，切到 Memory 面板。
+
+第二个终端在课程目录 `lessons/stage-2/2-16-memory-cpu-profiling` 里，用加压脚本先热身 200 次：
+
+```bash
+node examples/load.ts 200
+```
+
+1. Memory 面板选 Heap snapshot，点 Take snapshot，拍第一张。
+2. 再加压 1000 次：`node examples/load.ts 1000`。
+3. 点左边的 Profiles 回到起始页，再拍一张。
+4. 第二张快照上方的视图从 Summary 换成 Comparison，和 Snapshot 1 比较，按 # Delta 看。
+
+你会看到图 1 那样的结果。自己写的类里，`RenderedMessage` 净增 1000 个，正好是这次打开的消息数。在 Filter by class 里输入 `RenderedMessage`，展开，选中任意一个实例，看下方的 Retainers：就是图 2。第一个在代码里能找到的名字是 `renderCache`。
+
+把它写进 `diagnosis.ts`：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/examples/steps/step1/src/diagnosis.ts" region="diagnosis"
+```
+
+再看 `render.ts` 里的缓存：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/starter/src/render.ts" region="cache"
+```
+
+每打开一条没打开过的消息就放进去一条，永远不删。缓存要有上限。把 `cache` 区域换成：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/solution/src/render.ts" region="cache"
+```
+
+- `Map` 按插入的先后遍历。命中时先删再放，它就挪到了最后；满了就删 `keys()` 的第一个，也就是最久没用过的。这叫 LRU（最近最少使用）。
+- 上限 500 条：常打开的消息远少于这个数，命中率不受影响；按每条十几 KB 算，最多占几 MB。
+- 满了整个清空、或者命中时不挪位置（先进先出），也都有上限。判题检查两件事：几千条不同的消息过一遍后，最早的已被挤出，所以上限要小于 5000；100 条常用消息占八成请求时命中率不低于七成，上限太小常用的也会被挤掉。本节实测，LRU 上限 200～2000、先进先出和整个清空上限 400～2000 都通过。直接去掉缓存不行，命中率会降到 0。
+
+判题结果：6 条中满足 2 条，新满足「渲染缓存有上限……」。内存那一条还是没满足：说明里会写回收之后堆又多了二十多 MB，「这时 settings 上还挂着 2500 个 change 监听器」。
+
+### 第 2 步：第二处泄漏，自己找
+
+用同样的办法：重启服务（修过的代码要重新加载）、热身、拍、加压、拍、对比。线索：
+
+- 对比里还有一个自己写的类净增 1000 个。
+- 启动服务的那个终端里，加压时打出过一行警告：
+
+```text title="服务的终端输出（节选）"
+(node:54547) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 change listeners added to [EventEmitter]. MaxListeners is 10. Use emitter.setMaxListeners() to increase limit
+```
+
+`EventEmitter` 默认一个事件超过 10 个监听器就打这行警告，提醒你可能忘了移除。它不会阻止你继续添加，也不说明是谁加的。
+
+找到以后，按图 2 的读法看那个类的 Retainers，把类名和「第一个在代码里能找到的名字」写进 `diagnosis.ts`，再修 `reply.ts`。修的时候注意判题的要求：一轮回复不管怎样结束（正常读完、模型出错、客户端断开不读了）都要收拾干净；回复中途改了设置，后面的段落仍然要用上新设置。
+
+<details>
+<summary>卡住了再看：诊断和改法</summary>
+
+对比里净增 1000 个的是 `TurnState`。它的 Retainers：
+
+<Figure
+  name="stage-2/2-16-memory-cpu-profiling/heap-retainers-turn"
+  alt="Memory 面板过滤出 TurnState，每个实例旁边标着 reply.ts:15。Retainers 面板从上往下：turn in system / Context，context in onChange()（reply.ts:34），[369] in Array，change in {change}，_events in EventEmitter（node:events:209），value in system / Cell，再往下是模块内部的对象。EventEmitter 那几行的 Retained Size 约 34 MB，45%。"
+  caption="图 7　TurnState 被 onChange 闭包抓着，闭包挂在 EventEmitter 的 change 监听器数组上（手机上点图看大图）"
+/>
+
+`turn` 是 `streamReply` 里的局部变量，被 `onChange` 闭包抓住；`onChange` 是 `settings` 的 `change` 事件监听器数组里的第 369 项。第一个在代码里能找到的名字是 `onChange`（写 `settings` 也算对）。
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/examples/steps/step2/src/diagnosis.ts" region="diagnosis"
+```
+
+起始代码：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/starter/src/reply.ts" region="stream"
+```
+
+把 `stream` 区域换成：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/solution/src/reply.ts" region="stream"
+```
+
+- `finally` 在三种情况下都会执行：循环正常结束；模型抛错；调用方不再读了。最后一种是因为调用方 `break` 或者流被销毁时，会调用生成器的 `return()`，生成器停在 `yield` 处直接跳到 `finally`。
+- 只在循环后面写 `settings.off`，出错和断开的两种情况就漏了。
+- 不能为了不泄漏把 `settings.on` 删掉：「设置改了立刻生效」是这个功能本身的要求。
+
+</details>
+
+判题结果：6 条中满足 4 条，新满足「流式回复……不留下 change 监听器」「反复请求之后堆不再增长……」。
+
+### 第 3 步：CPU 热点，自己找
+
+重启服务，在 DevTools 的 Performance 面板点 Record，然后在第二个终端里调一次截断上下文的接口：
+
+```bash
+curl -X POST http://127.0.0.1:5476/api/sessions/ses_1/context
+```
+
+服务的终端会打出「⚠ 事件循环被阻塞了约 … 毫秒」。回到 DevTools 点 Stop（第一次停下时会弹出一个 Keyboard shortcuts for flame chart 浮层盖住右侧，点 × 关掉），先看火焰图里哪个函数占满了那一秒多，再到 Bottom-up 表里按 Self time 排序。把「自身耗时最多的函数」和「调用它、要改写的函数」写进 `diagnosis.ts`，再改掉它。要求：截断的结果和原来完全一样（留下的是最后那一段，最后一条无论多长都留着）。
+
+想用命令行拍也可以：`node --cpu-prof src/main.ts` 启动，调一次接口，Ctrl+C 退出，把生成的 `.cpuprofile` 用 Performance 面板的 Load profile 打开。
+
+<details>
+<summary>卡住了再看：诊断和改法</summary>
+
+图 4、图 5 就是这一步拍到的。自身耗时最多的是 `countTokens`，调用它的是 `fitToContext`：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/solution/src/diagnosis.ts" region="diagnosis"
+```
+
+起始代码：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/starter/src/tokens.ts" region="fit"
+```
+
+每丢一条消息，都把剩下的全部拼起来重新数一遍。2000 条消息要丢 1875 条，就数了 1876 遍，每遍几十万个字：耗时和消息数的平方成正比。每条的 token 数不会变，数一次就够了。把 `fit` 区域换成：
+
+```ts file="../../../../lessons/stage-2/2-16-memory-cpu-profiling/solution/src/tokens.ts" region="fit"
+```
+
+- 每条只数一次，丢一条就从总数里减掉它的数，耗时和消息数成正比。
+- 结果和原来一样：拼接时用的换行符不算 token，也不会把两条消息的字连成一个词，所以「拼起来数」和「分开数再相加」相等。
+- 优化 `countTokens` 本身（比如换成正则）只能让每一遍快一点，数 1876 遍的结构没变，判题仍然不通过。
+
+</details>
+
+判题结果：6 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 功能不变 | 1 / 6 |
+| 第 1 步 | 渲染缓存有上限 | 2 / 6 |
+| 第 2 步 | 不留监听器、堆不再增长 | 4 / 6 |
+| 第 3 步 | 诊断、截断的耗时 | 6 / 6 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.16 --mine" />
+
+```text title="运行输出（参考答案，数字取决于机器和 Node 版本）"
+第一幕：每处理 500 次请求量一次内存（heapUsed 先看回收前，再看强制回收后）
+  热身 200 次      回收前  12.1 MB  回收后  11.7 MB  rss  90.8 MB  监听器 0
+  再处理 500 次    回收前  22.6 MB  回收后  16.8 MB  rss 122.6 MB  监听器 0
+  再处理 500 次    回收前  39.8 MB  回收后  16.7 MB  rss 130.8 MB  监听器 0
+  再处理 500 次    回收前  37.5 MB  回收后  16.5 MB  rss 159.5 MB  监听器 0
+
+第二幕：拍两张堆快照，中间处理 500 次请求，看哪些构造函数的对象多了
+  快照文件 12.9 MB、12.9 MB
+  Object                   现在    775 个，多了     3 个
+
+第三幕：截断 2000 条历史，主线程被占住多久
+  留下 125 条，用时 2 毫秒
+  监控没发现超过 50 毫秒的阻塞
+```
+
+第一幕里，回收后的 `heapUsed` 在缓存装满后就不再涨了，回收前的读数和 `rss` 却还在上下起伏、往上走：这就是原理一节的两个反例，判断泄漏只看回收后的趋势。第二幕在示例里拍了两张快照，按构造函数数出各多了几个，起始代码会在这里列出 `TurnState`、`RenderedMessage` 各多 500 个。
+
+## 常见错误
+
+<Callout type="warning" title="泄漏修好了，rss 还是一直涨">
+  `rss` 是进程向系统要来的内存，V8 回收了对象，也不一定马上还给系统。判断泄漏看强制回收后的 `heapUsed` 有没有随请求一批批增长；`rss` 只在怀疑堆外内存（比如 `Buffer`）时一起看。`node --expose-gc examples/memory-usage.ts` 的第 ② 幕能复现。
+</Callout>
+
+<Callout type="warning" title="只拍了一张快照，盯着最大的 (string) 查了半天">
+  一张快照里有几十万个对象，看不出哪些是「多出来的」。热身后拍一张、加压后再拍一张，用 Comparison 看净增；先找自己代码里的类名。字符串几乎总是排在前面，它们是被别的对象带着的，顺着那些对象找更快。
+</Callout>
+
+<Callout type="warning" title="把缓存删掉了，内存不涨了，命中率也没了">
+  泄漏的不是「有缓存」，是「缓存没有上限」。去掉缓存，每次打开消息都要重新渲染。判题会显示「命中率只有 0%」。给缓存设上限，满了删掉最久没用的那条。
+</Callout>
+
+<Callout type="warning" title="加了 settings.off，出错和断开的请求还是留下了监听器">
+  `settings.off` 写在了 `for await` 循环后面。模型抛错时直接跳出了函数；客户端断开时，生成器停在 `yield` 处被结束，循环后面的代码都不会执行。放进 `finally`。判题会分别显示「模型中途出错之后，多了 1 个 change 监听器」「读了一段就不读了之后，多了 1 个」。
+</Callout>
+
+<Callout type="warning" title="监听器不泄漏了，设置改了却不生效">
+  为了不泄漏，把 `settings.on('change', onChange)` 整个删掉了。这样回复中途改设置，后面的段落还用旧温度。「功能不变」那一条会显示「后面的段落没有用上新温度」。监听器要加，只是要在结束时移除。
+</Callout>
+
+<Callout type="warning" title="把 countTokens 优化了一倍，截断还是要半秒">
+  Bottom-up 的第一行是「时间花在哪里」，不一定是「该改哪里」。`countTokens` 被调用了 1800 多次，每次快一点，总量还是和消息数的平方成正比。看火焰图里它上面那一层：每丢一条就重新数一遍全部，改掉这个结构。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="服务每处理 500 次请求读一次 process.memoryUsage()（不强制回收），heapUsed 依次是 40、62、48、71、55 MB。下面哪个判断最合理？"
+  options={['heapUsed 总体在涨，已经可以确定有泄漏，下一步直接拍堆快照做对比，找出到底是哪个对象在增长', '这几个数忽高忽低，说明回收器工作正常，可以确定没有泄漏', '没回收前的读数里混着还没回收的临时对象，要每批之后强制回收再读，看回收后的读数是否一批批增长', 'heapUsed 不准，应该改看 rss，rss 一直在涨就是泄漏']}
+  answer={3}
+  explanation="回收什么时候发生由 V8 决定，没回收前的读数是锯齿，涨了跌了都说明不了问题。强制回收后再比较同样几批请求，才能分开「临时对象」和「留下来的对象」。rss 更不可靠：V8 回收了对象也不一定把内存还给系统。最容易选错的是第一项：这组数可能只是锯齿。"
+/>
+
+<Quiz
+  type="single"
+  question="下面这段代码在每个请求里执行一次：`const timer = setInterval(() => refresh(session), 60_000)`，请求结束时什么也没做。session 是这个请求的会话对象（里面有完整的历史消息）。会发生什么？"
+  options={['请求结束后 session 就不可达了，下次回收时连同定时器一起释放', '定时器还在等，它的回调和回调抓住的 session 都一直可达，每个请求留下一份', '只有定时器对象本身留下，session 很快会被回收，因为回调里只是读了它', 'setInterval 的回调只在定时器到点时才抓住变量，到点之前 session 不受影响']}
+  answer={2}
+  explanation="还在等的定时器能从根走到，它引用着回调函数，回调通过闭包引用着 session。所以只要不 clearInterval，每个请求的 session 都活着，这是泄漏的第四种常见来源。闭包在创建时就抓住了外面的变量，不是到点才抓；以为请求结束就自动释放，是把 Node 当成了 PHP。"
+/>
+
+<Quiz
+  type="single"
+  question="堆快照对比里，热身后再处理了 1000 次请求：`(string)` 净增 45000 个，`SessionSummary` 净增 3 个，`ToolResult` 净增 1000 个、删掉 0 个。你先追哪个？"
+  options={['(string)：它增长得最多，占的内存也最多，应该先查它从哪里来', 'SessionSummary：数量少但可能每个都很大，先看它的 Retained Size', 'ToolResult：净增正好等于请求数、一个也没删，是每个请求都留下了一个', '三个都不用追：快照对比里有增长是正常的，回收器还没来得及回收']}
+  answer={3}
+  explanation="净增正好等于请求数、一个没删，是「每个请求都留下一个」的典型样子，而且是自己代码里的类，保留路径好读。字符串几乎总是排在最前面，它们是被别的对象带着的。DevTools 文档写明，拍快照总是先做一次回收，快照里只有还可达的对象，不是「来不及回收」。"
+/>
+
+<Quiz
+  type="single"
+  question="一个对象的 Retainers 面板从上往下是：`[5] in Array`、`listeners in Object`、`bus in system / Context`。这说明什么？"
+  options={['这个对象引用着一个数组、一个对象和 bus 变量，它是泄漏的源头', '它是某个数组的第 5 项，这个数组是一个对象的 listeners 属性，那个对象挂在模块作用域的 bus 变量上', 'bus 是这个对象内部的一个属性，删掉这个属性就能修好泄漏', 'Retainers 列的是这个对象创建时的调用栈：先调用了 bus，再调用了 listeners，最后在数组的第 5 项里创建了它']}
+  answer={2}
+  explanation="Retainers 列的是「谁引用着它」，从对象本身开始，一层层往根的方向走。所以是 bus 变量引用着一个对象，那个对象的 listeners 属性引用着一个数组，数组的第 5 项是它。最容易选错的是第一项：方向反了，引用是从下面指向上面的。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些做法能让「每个流式回复加一个 change 监听器」不再泄漏，同时保留「设置改了立刻生效」？"
+  options={['在 try 里加监听器、读模型的流，在 finally 里 settings.off', '把 settings.setMaxListeners(0) 调大，警告就没了', '用 settings.once 代替 settings.on', '不加监听器，每生成一段时都调用 currentSettings() 读最新的设置']}
+  answer={[1, 4]}
+  explanation="finally 能覆盖正常结束、出错、断开三种情况。每段都读最新设置也能达到「立刻生效」，而且根本不用监听器。调大上限只是不打警告，监听器照样越积越多；once 在设置没变过的那些轮里永远不会触发，监听器照样留着，而且只生效一次。"
+/>
+
+<Quiz
+  type="single"
+  question="CPU 分析的 Bottom-up 表里，`parseLine` 的 Self time 是 800 毫秒，Total time 也是 800 毫秒；`importFile` 的 Self time 是 50 毫秒，Total time 是 860 毫秒。`parseLine` 被调用了 10 万次，每次处理一行。下面哪个判断对？"
+  options={['importFile 才是热点：它的 Total time 最大，说明它自己的代码最慢，应该先把 importFile 里的循环和读文件的逻辑优化掉', '数据量本来就有 10 万行，这是正常耗时，CPU 分析帮不上忙', 'parseLine 的 Self time 很高说明它内部有死循环，应该先找它的循环', '时间花在 parseLine 自己身上，次数来自数据本身；要么让每次更快，要么挪到后面 2.17 讲的 Worker 线程']}
+  answer={4}
+  explanation="Self time 是函数自己那几行花的时间，parseLine 占了大头。它被调用 10 万次是因为数据本身就有 10 万行，不是调用方重复计算（和本节练习不同），所以优化它本身是对的；算得久又躲不开时，挪出主线程。importFile 的 Total time 大，是因为包含了它调用的 parseLine，它自己只花了 50 毫秒。"
+/>
+
+## 练习
+
+在 `workspace/2.16/src/` 里按「动手写」找到问题、填写 `diagnosis.ts`，再修改 `render.ts`、`reply.ts`、`tokens.ts`。判题会检查 6 条要求：
+
+- 诊断：两处泄漏各填对了增长的构造函数和挂住它的名字，CPU 热点填对了函数
+- 渲染缓存有上限：几千条不同的消息过一遍后，最早的已被挤出；常用的消息仍有七成以上命中
+- 流式回复正常结束、模型出错、中途不读了之后，都不留下 change 监听器
+- 反复请求之后堆不再增长：强制回收后，处理 2N 次和 N 次时的堆大小差不多
+- 截断 600 条历史的耗时，不超过把每条消息各数一遍 token 的 20 倍
+- 功能不变：渲染结果、设置改动在回复中途生效、截断的结果都和原来一样
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.16" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.16" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.16" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐项给出原因。内存那一条在单独的进程里处理上千次请求，要几秒钟；说明里会带上回收后的堆大小和还挂着的监听器数。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 用 `node --heapsnapshot-signal=SIGUSR2 src/main.ts` 启动起始代码，加压前后各 `kill -USR2` 一次，把两个文件拖进 Memory 面板做对比。文件有多大？用文本编辑器搜一下消息里的句子 `The quick brown fox jumps over the lazy dog`，想想为什么快照不能随便发给别人。
+2. 在 Memory 面板试试 Allocation sampling：录制期间加压，看它按调用栈列出的分配量，和堆快照比各适合回答什么问题。
+
+## 小结
+
+- JavaScript 的泄漏是「不再需要的对象还能从根走到」。常见来源：没有上限的缓存、没移除的监听器、抓住大对象的闭包、没清的定时器；共同点是请求把数据挂在了活得比请求久的东西上。
+- 判断泄漏：同样的请求分批处理，每批之后强制回收，看 `heapUsed` 是否一批批增长。没回收前的读数是锯齿；`rss` 回收后也不一定降；`Buffer` 不在 `heapUsed` 里。
+- 堆快照拍两张做对比：净增数等于请求数、一个没删的类最可疑；Retainers 从对象往根读，第一个在自己代码里的名字就是要改的地方。
+- CPU 分析看两样：火焰图横向是时间、纵向是调用关系；Bottom-up 的 Self time 是时间花在哪里。自身耗时最多的函数被调用了异常多次时，要改的是调用它的地方。
+- 线上拍快照会停住进程、要大约两倍堆的内存、文件里有用户数据；调试端口只监听本机，远程用 SSH 隧道。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node.js 文档：process.memoryUsage()', href: 'https://nodejs.org/docs/latest-v24.x/api/process.html#processmemoryusage' },
+    { title: 'Node.js 文档：v8.writeHeapSnapshot()（阻塞、内存需求、文件名）', href: 'https://nodejs.org/docs/latest-v24.x/api/v8.html#v8writeheapsnapshotfilenameoptions' },
+    { title: 'Node.js 文档：命令行选项（--cpu-prof、--heapsnapshot-signal、--max-old-space-size）', href: 'https://nodejs.org/docs/latest-v24.x/api/cli.html' },
+    { title: 'Node.js 文档：Debugging Node.js（chrome://inspect、调试端口的安全）', href: 'https://nodejs.org/en/learn/getting-started/debugging' },
+    { title: 'Chrome DevTools 文档：Memory terminology（Shallow / Retained Size、Distance）', href: 'https://developer.chrome.com/docs/devtools/memory-problems/memory-101' },
+    { title: 'Chrome DevTools 文档：Record heap snapshots', href: 'https://developer.chrome.com/docs/devtools/memory-problems/heap-snapshots' },
+    { title: 'Chrome DevTools 文档：Performance features reference（火焰图、Bottom-up）', href: 'https://developer.chrome.com/docs/devtools/performance/reference' },
+    { title: 'V8 博客：Trash talk: the Orinoco garbage collector（分代、可达）', href: 'https://v8.dev/blog/trash-talk' },
+  ]}
+/>

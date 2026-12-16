@@ -1,0 +1,485 @@
+---
+lesson: '2.18'
+language: typescript
+goals:
+  - 判断一个错误该由单元、集成、契约哪一种测试来发现，说清哪些依赖用真的、哪些换成假的
+  - 写出连真 PostgreSQL 的集成测试，说清每个测试一个事务、一个库、清表、一个用户这四种隔离各自漏掉什么
+  - 写出用 JSON Schema 校验真实响应的契约测试，判断一次接口改动是否向后兼容
+  - 说清覆盖率说明什么、不说明什么，用「换上错误的实现看测试能不能发现」来判断一套测试有没有用
+prerequisites:
+  - '2.8'
+  - '2.9'
+---
+
+## 为什么需要
+
+一次真实会发生的上线：后端有一套单元测试，覆盖了会话服务的每条业务规则，全绿。上线半小时后前端报错，会话列表上的时间全部显示成 `Invalid Date`。原因是有人整理代码时，把响应里的 `created_at` 改成了 `createdAt`。
+
+单元测试测的是服务层，`createdAt` 在服务层本来就叫这个名字；把它转成 `created_at` 的那几行在 HTTP 那一层，没有任何测试看过响应长什么样。同样漏网的还有：新建接口从 201 变成 200、错误响应的格式变了、存储层读出来的时间丢了结尾的 `Z`、事务里有一条写入没走事务的连接。
+
+这一节不写新功能。练习里的会话服务是 2.7～2.10 的几块拼起来的，你来给它写三种测试：单元测试、连真 PostgreSQL 的集成测试、对照规格的契约测试。判题的方式和 1.13 一样：把你的测试在正确的实现上跑一遍，再换上 8 个各错一处的实现各跑一遍，看你的测试能不能把错误抓出来；最后在正确的实现上倒序、打乱顺序各跑一遍，看测试之间有没有互相影响。
+
+2.19 的 Agent 服务有 142 条契约测试，后面几个阶段用别的语言重写同一个服务时，用的是同一套测试；它的组织方式就是这一节的契约测试。
+
+## 原理
+
+### 三种测试，各防什么
+
+先认识被测的服务。`src/` 里分了三层（2.7 讲过）：HTTP 路由和错误处理、服务层的业务规则、存储。存储有两份实现：`memory-store.ts` 把数据放在内存里，`pg-store.ts` 连 PostgreSQL；服务层只认 `Store` 接口，不知道背后是哪一份。
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/src/store.ts" region="store"
+```
+
+接口有五个：新建会话、列出会话（分页）、读一个会话、写一条消息、列出消息。写消息要扣 1 条额度，可以带 `Idempotency-Key` 请求头，同一个键重发只写一次。完整的说明在练习目录的 `spec/openapi.json`。
+
+<Figure
+  name="stage-2/2-18-server-testing/test-layers"
+  alt="三行对照表。单元测试 unit.test.ts：直接调服务层 createSessionService，存储、时钟、编号是假的（内存版存储，结果每次一样），能发现翻页漏一个、读到别人的会话这类业务规则写错。集成测试 integration.test.ts：从 HTTP 进、到库里查（app.inject 加 pool.query），PostgreSQL 是真的、每个测试一个新用户，能发现事务没回滚、重复写两次、时间没带时区。契约测试 contract.test.ts：从 HTTP 进、只看响应（状态码加响应体），对照 spec 里的规格（JSON Schema），能发现字段改名、状态码改变、错误格式变了。结论：一种错误由最便宜、最能定位它的那一层负责，三层合起来 8 种错误都有人管。"
+  caption="图 1　三种测试各管一段"
+/>
+
+- **单元测试**只测一小块代码，它的依赖全部由测试控制。这里是服务层：存储换成内存版，时钟和编号生成器换成测试自己给的。它跑得快、失败时一眼能看出是哪条规则错了，适合把边界情况试个遍。
+- **集成测试**把几块真的拼在一起测，至少有一块是真的外部系统。这里是「HTTP → 服务 → PostgreSQL 版存储 → 真的数据库」。事务、类型转换、约束这类问题只有接上真的数据库才看得见。
+- **契约测试**只看接口对外的承诺：状态码、响应体的字段和类型、错误的格式。承诺写在规格里（这里是 OpenAPI 加 JSON Schema），测试拿真实的响应去对规格，不关心里面怎么实现。
+
+各写多少没有标准答案。常被引用的是测试金字塔：Mike Cohn 在 *Succeeding with Agile* 里提出，Martin Fowler 的文章把它总结成「底层的单元测试要比上层的端到端测试多得多」，因为越往上越慢、越难定位。这是经验建议，不是规则。这一节的做法是：一个错误该由哪一层发现，就在哪一层写测试，三层各管一段，不在三层重复测同一件事。
+
+### 什么用真的，什么用假的
+
+单元测试的 `setup` 把三个依赖都换掉了：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/unit.test.ts" region="setup"
+```
+
+时钟换成每调用一次往后走 1 秒，编号按顺序发，于是「从新到旧」的顺序、返回的编号每次都一样，测试可以写死期望值。这正是 2.7 把时钟和编号做成依赖的用处：真的时钟两次调用可能落在同一毫秒，随机编号的大小顺序每次不同，靠它们排序的测试会时好时坏。
+
+判断用真的还是假的，看这个依赖出错时你想不想知道：
+
+| 依赖 | 用什么 | 原因 |
+| --- | --- | --- |
+| 时钟、随机编号 | 假的 | 结果要能重复，测试才能写死期望值 |
+| 模型、外部服务 | 假的 | 慢、按次收费、结果不固定 |
+| 自己的数据库 | 集成测试里用真的 | 事务、约束、类型转换是你的代码的一部分 |
+
+数据库在单元测试里可以换成内存版，但内存版只能代表「接口说好的行为」，代表不了 PostgreSQL 的行为。练习的服务里，「事务没回滚」和「时间没带时区」两个错误都在 `pg-store.ts` 里，单元测试的内存存储根本不经过那个文件。判题的示例里，参考答案的单元测试「额度用完时拒绝写入，已经写下的消息不受影响」在「事务没回滚」的实现上照样通过，发现它的是集成测试。
+
+### 测试之间的隔离
+
+集成测试连着同一个库，前一个测试写进去的数据，后一个测试看得见。最常见的现象是：每个测试单独跑都过，按文件里的顺序跑也过，换个顺序就失败。判题会把你的测试倒序、打乱各跑一遍，专门查这个。
+
+隔离有四种常见做法。`examples/isolation.ts` 把每种都跑一遍，第 ① 幕是「每个测试一个事务」：测试开始 `BEGIN`、结束 `ROLLBACK`，被测代码借连接时也拿到这一条：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/examples/isolation.ts" region="per-test-transaction"
+```
+
+```bash
+cd lessons/stage-2/2-18-server-testing && node examples/isolation.ts
+```
+
+```text title="运行输出（数字取决于机器）"
+① 每个测试一个事务：测试开始 BEGIN、结束 ROLLBACK，被测代码借到的也是这一条连接
+   正确的实现：状态码 201、429，测试里查到 1 条
+   测试结束 ROLLBACK 之后，换一条连接还能查到 1 条
+   事务没回滚的实现：状态码 201、429，测试里查到 1 条
+   测试结束 ROLLBACK 之后，换一条连接还能查到 1 条
+② 清表：每个测试前 TRUNCATE，但漏了 quotas；两个测试都用同一个用户 alice
+   ✓ 额度用完返回 429  →  ✗ 发一条消息成功
+   ✓ 发一条消息成功  →  ✗ 额度用完返回 429
+③ 每个测试一个库：完全隔离，代价是每个测试都要建库、建表
+   建库、建表、删库 10 次，平均每次 53 毫秒
+④ 每个测试一个用户（本节的做法）：不清理，数据挂在各自的用户名下
+   两个测试各自查到 1、1 条，互不干扰
+   但库里的会话从 1 个变成 3 个：断言「全表一共几行」的测试没法写
+```
+
+| 做法 | 漏掉什么 |
+| --- | --- |
+| 每个测试一个事务 | 被测代码自己的事务：它的 `COMMIT` 提交了测试的事务 |
+| 清表 | 漏清的表让测试互相影响；同一个库不能并行 |
+| 每个测试一个库 | 不漏，但每个测试多几十毫秒 |
+| 每个测试一个用户 | 不能断言「全表一共几行」 |
+
+第 ① 幕最值得看。PostgreSQL 在事务里再收到 `BEGIN` 只给一个警告，事务照旧（见 [BEGIN 的文档](https://www.postgresql.org/docs/current/sql-begin.html)）；被测代码随后的 `COMMIT` 把测试的事务提交了，测试最后的 `ROLLBACK` 什么也撤销不了，数据留在了库里。更糟的是，「写入发给了连接池」的错误实现在这里和正确的实现表现完全一样：连接池借出的也是这一条连接，所有写入都在同一个事务里。这种隔离把要测的东西藏起来了。被测代码自己管理事务时，不要用这种做法。
+
+这一节的集成测试用第 ④ 种：会话、消息、额度、幂等记录都挂在用户名下，每个测试用 `randomUUID()` 生成新用户，互相看不见。测试文件之间靠第 ③ 种隔开：每个测试文件在 `beforeAll` 里用 `startPostgres()` 拿一个自己的库。
+
+### 契约测试：接口的形状由谁说了算
+
+前端按 `created_at` 读时间、按 201 判断新建成功、按 `error.code` 分支。这些约定如果只存在于后端代码里，改代码的人不会意识到自己改了约定。契约测试把约定写成机器能检查的规格，实现方和使用方都以它为准。
+
+<Figure
+  name="stage-2/2-18-server-testing/contract-placement"
+  alt="三栏图。左边是实现方：本节的会话服务、2.19 的 Agent 服务（Node）、后面几个阶段的其他语言实现，下面是契约测试，它向实现发真实请求，再拿响应去对照中间的规格。中间是规格 spec 目录，包括 openapi.json 和 JSON Schema。右边是使用方：前端页面、2.20 的实时网关、别人写的客户端，它们照着规格写，只看规格不看代码。结论：同一套契约测试可以测任何一种语言的实现，实现改了形状，先过不了的是契约测试而不是用户。"
+  caption="图 2　规格在中间，实现方对着它测，使用方照着它写"
+/>
+
+练习目录的 `spec/` 有两部分。`openapi.json` 列出每个接口、每个方法可能返回的状态码，以及每个状态码对应的响应体 Schema；`spec/schemas/` 下是 JSON Schema 文件，例如会话：
+
+```json file="../../../../lessons/stage-2/2-18-server-testing/solution/spec/schemas/session.schema.json"
+```
+
+`required` 让少了字段的响应不合格，`additionalProperties: false` 让多出没写进规格的字段也不合格。`created_at` 改名成 `createdAt` 时两条一起报出来。时间的格式在 `common.schema.json` 里同时写了 `format: date-time` 和要求结尾是 `Z` 的正则：没有时区的时间被浏览器的 `new Date()` 当成本地时间（见 [MDN：日期时间字符串格式](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Date#date_time_string_format)），东八区的用户看到的时间会差 8 小时。
+
+校验用 ajv。它默认不认识 `format: date-time`，严格模式下编译到这个关键字会直接报错，要用 `addFormat` 告诉它怎么检查（见 [ajv 文档：addFormat](https://ajv.js.org/api.html#ajv-addformat-name-string-format-format-ajv)）。2.19 的契约测试用的是同样的写法。
+
+### 向后兼容的判断
+
+规格也会变。判断一次改动兼不兼容，要分清方向：
+
+- **响应**：新服务给的东西，旧客户端还认不认。
+- **请求**：旧客户端发的东西，新服务还收不收。
+
+`examples/compat.ts` 用一份「旧客户端眼里的消息」去检查几种改动。旧客户端按前端的习惯解析响应：只读自己认识的字段，多出来的忽略。
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/examples/compat.ts" region="old-spec"
+```
+
+```bash
+node examples/compat.ts
+```
+
+```text title="运行输出"
+① 响应的改动：旧客户端还认不认新服务给的消息
+   ✓ 兼容   加一个字段 tokens
+   ✗ 不兼容 删掉 created_at：data must have required property 'created_at'
+   ✗ 不兼容 created_at 改成数字（毫秒时间戳）：data/created_at must be string
+   ✗ 不兼容 role 多了一个取值 tool（放宽枚举）：data/role must be equal to one of the allowed values
+② 请求的改动：新服务还收不收旧客户端发的请求
+   ✓ 兼容   加一个可选字段 client_id
+   ✗ 不兼容 加一个必填字段 client_id：拒绝了 {"role":"user","content":"你好"}
+   ✗ 不兼容 role 不再接受 assistant（收窄枚举）：拒绝了 {"role":"assistant","content":"导入的历史回复"}
+   ✓ 兼容   role 多接受一个 tool（放宽枚举；前提是响应里不会出现 tool）
+```
+
+规律是：响应只能「给得更多、取值更少」，请求只能「收得更宽」。加字段、删字段、改类型都好判断，枚举最容易看错：响应里多一个取值，旧前端写死的 `switch` 就走不到任何分支；请求里少一个取值，旧客户端照常发的请求就被拒绝。请求放宽枚举还有一个前提：这个值不会原样出现在响应里。`role` 写进库、列消息时又读出来，请求多收一个 `tool`，列消息的响应就可能出现 `tool`，对旧客户端成了「响应多一个取值」，照样不兼容。
+
+服务自己的契约测试用 `additionalProperties: false`，响应多一个字段它也会报错。这不矛盾：加字段对旧客户端兼容，但它是规格的改动，要先改规格、再改实现，契约测试就是在提醒这件事。
+
+### 不稳定的测试从哪里来
+
+时好时坏的测试比没有测试更糟：失败一次没人信，真出错时也被当成「又抽风了」。服务端测试最常见的几个来源：
+
+| 来源 | 现象 | 做法 |
+| --- | --- | --- |
+| 真实的时钟、随机编号 | 偶尔排序不对 | 注入假时钟、按顺序发编号 |
+| 测试共用数据 | 换个顺序就失败 | 每个测试一个用户或一个库 |
+| 测试文件共用一个库 | 并行跑时偶尔失败 | 每个文件 `startPostgres()` 一个库 |
+| 写死端口 | 端口被占用时失败 | `inject()`，或监听端口 `0` |
+| 用 `sleep` 等结果 | 机器一忙就等不够 | 等结果本身（1.13 讲过） |
+
+### 覆盖率说明什么、不说明什么
+
+覆盖率是测试运行时执行到了多少行、多少分支。它能说明的只有一件事：没执行到的代码，测试肯定发现不了里面的错误。反过来不成立：执行到了，不等于检查了结果。
+
+`examples/coverage/status-codes.test.ts` 是一套「每个接口、每种出错都请求一遍，只核对状态码」的测试。`examples/coverage.ts` 用 Node 自带的测试工具算出它的覆盖率，再把它在 8 个错误的实现上各跑一遍（Vitest 算覆盖率要另装 `@vitest/coverage-v8`，课程没装）：
+
+```bash
+node examples/coverage.ts
+```
+
+```text title="运行输出（节选；覆盖率的数字随 Node 版本会有出入）"
+① 在正确的实现上跑，带上覆盖率（节选：8 个错误所在的文件）
+   file                  | line % | branch % | funcs % | uncovered lines
+     error-handler.ts    |  95.24 |    88.00 |  100.00 | 54-56
+      routes.ts          | 100.00 |   100.00 |  100.00 |
+     pg-store.ts         | 100.00 |    92.86 |   94.12 |
+     session-service.ts  | 100.00 |   100.00 |  100.00 |
+   all files             |  99.56 |    93.51 |   95.00 |
+② 同一套测试换上 8 个错误的实现
+   ✗ 没发现  翻页时漏掉一个会话（session-service.ts 第 87 行执行到了）
+   ✓ 发现了  能读到别人的会话（session-service.ts 第 50 行执行到了）
+   ✗ 没发现  事务没回滚（pg-store.ts 第 172 行执行到了）
+   ✓ 发现了  重复请求写了两次（routes.ts 第 56 行执行到了）
+   ✓ 发现了  时间没带时区（pg-store.ts 第 28 行执行到了）
+   ✗ 没发现  字段改名（routes.ts 第 13 行执行到了）
+   ✓ 发现了  状态码改变（routes.ts 第 34 行执行到了）
+   ✗ 没发现  错误格式变了（error-handler.ts 第 42 行执行到了）
+   改错的 8 行有 8 行执行到了（全部文件的行覆盖率 99.56%），8 个错误发现了 4 个
+```
+
+每个错误后面的行号，是示例按覆盖率报告最后一列「没执行到的行」核对出来的：出错的那一行都执行到了，却有一半没被发现。改名的那一行执行了，但测试没看响应体；回滚的那一行执行了，但测试没去库里查。`error-handler.ts` 没执行到的 54～56 行是写日志失败时的兜底，和这 8 个错误无关。「时间没带时区」被发现得很偶然：没有 `Z` 的时间编进翻页游标后，第二页返回了 400。
+
+覆盖率适合用来找「完全没测到的代码」，不适合当目标。要知道一套测试有没有用，更直接的办法是故意把代码改错，看测试会不会失败，这叫变异测试。判题就是这样做的。
+
+### 判题怎么判你写的测试
+
+判题准备了 8 个各错一处的实现，每个对应一个真实会犯的错误。比如「事务没回滚」，就是把事务里的读写发给了连接池：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/dev/mutants.ts" lines="44-52"
+```
+
+<Figure
+  name="stage-2/2-18-server-testing/mutation-judge"
+  alt="判题示意图。左边是你的测试 tests/*.test.ts，箭头指向中间的 11 遍运行：正确的实现；8 个各错一处的实现，分别是翻页漏一个（游标取错了一条）、读到别人的会话（没比对 ownerId）、事务没回滚（写入发给了连接池）、重复请求写两次（请求头名用了大写）、时间没带时区（切掉了结尾的 Z）、字段改名（created_at 变成 createdAt）、状态码改变（201 变成 200）、错误格式变了（error 成了字符串）；以及正确的实现倒序跑、按固定种子打乱跑。右边是期望：正确的实现和两种换顺序的运行要全部通过，否则测试本身有错或者互相影响；每个错误的实现要至少一个测试失败，才算发现了。"
+  caption="图 3　同一份测试跑 11 遍"
+/>
+
+几个细节：
+
+- 错误的实现不写进文件，测试工具加载模块时才换上；每一遍的目录名是随机的。你的测试读到的文件、路径都和正确的实现一样，只能靠行为发现错误。
+- 你的测试要从 `src/` 里的入口拿到服务（`buildApp`、`createSessionService`、`createPgStore`），在测试进程里运行。另起一个进程去跑服务，判题就换不进错误的实现了。
+- PostgreSQL 只起一个。判题把它的地址放进环境变量 `TEST_DATABASE_URL`，你的 `startPostgres()` 看到这个变量，就在它上面建一个自己的库，不再另起实例。
+- 倒序那一遍把每一层的测试倒过来执行；打乱那一遍用 Vitest 的 `sequence.shuffle`，种子固定，每次判题顺序一样。
+
+`pnpm lesson demo 2.18` 把 11 遍的结果打印出来，一幕一遍，每个测试一行：
+
+```text title="运行输出（参考答案的测试，第 ④ 幕）"
+④ 错误的实现：事务没回滚
+   用户会看到：额度用完时接口返回 429，那条消息却已经留在了库里
+   ✓ unit.test.ts > 新建会话时去掉标题首尾的空白
+   ✓ unit.test.ts > 一页一页往后翻，每个会话恰好出现一次，从新到旧
+   ✓ unit.test.ts > 别人的会话：读不到、列不出消息、也写不进去，和不存在一样报 not_found
+   ✓ unit.test.ts > 标题去掉空白后是空的、或者超过 60 个字，都拒绝
+   ✓ unit.test.ts > 额度用完时拒绝写入，已经写下的消息不受影响
+   ✓ integration.test.ts > 写进去的时间原样读回来，带着表示 UTC 的 Z
+   ✗ integration.test.ts > 额度用完时返回 429，这一条消息不会留在库里
+   ✓ integration.test.ts > 同一个 Idempotency-Key 重发，只写一次，两次拿到同一条消息
+   ✓ contract.test.ts > 新建、读取、列出会话：状态码和响应体都符合规格
+   ✓ contract.test.ts > 写消息、重发、列出消息：状态码和响应体都符合规格
+   ✓ contract.test.ts > 出错时：401、400、404、429 的响应体都符合规格
+   → 发现了这个错误
+```
+
+加 `--mine` 就是用你自己的测试跑。
+
+## 动手写
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.18" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.18" />
+
+`workspace/2.18` 里，`src/`、`spec/`、`schema.sql` 是被测的服务和它的规格，不用改，判题时也会换成判题自带的版本。你只改 `tests/` 下的三个文件。`unit.test.ts` 已经有上面的 `setup` 和一个写好的例子：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/starter/tests/unit.test.ts" region="example"
+```
+
+三个文件后面都是 `test.todo` 占位，每一步把一个文件里的占位改成真正的测试。
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ 能发现：翻页时漏掉一个会话
+  ✗ 能发现：能读到别人的会话
+  ✗ 能发现：事务没回滚
+  ✗ 能发现：重复请求写了两次
+  ✗ 能发现：时间没带时区
+  ✗ 能发现接口契约被改坏：字段改名、状态码改变、错误格式变了
+
+已满足的要求（2 条）：
+  ✓ 测试在正确的实现上全部通过
+  ✓ 测试之间互不影响：倒序、打乱顺序也全部通过
+```
+
+写测试时不用每次都判题：在 `workspace/2.18` 里运行 `npx vitest`，它会在你保存时重新跑测试（集成测试第一次要起一个临时的 PostgreSQL，多等一两秒）。用 `pnpm lesson demo 2.18 --mine` 看每个测试抓住了哪种错误。
+
+### 第 1 步：单元测试
+
+改 `tests/unit.test.ts`，把两个 `test.todo` 换成真正的测试。
+
+第一个测翻页。只建一页的会话发现不了「漏一个」：错误的实现把下一页的游标取成了多取的那一条，第一页看起来完全正常，第二页才少了一个。所以要建 5 个会话，每页 2 个，用 `nextCursor` 一页页翻到底，再比较拿到的编号：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/unit.test.ts" region="pagination"
+```
+
+因为时钟每次往后走 1 秒，后建的会话 `updatedAt` 更新，期望的顺序就是建的顺序倒过来。
+
+第二个测归属。2.7 讲过，别人的会话要和不存在一样报 `not_found`。三个操作都要试：只试「读」的话，一个只在写消息时漏了检查的实现就漏过去了：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/unit.test.ts" region="ownership"
+```
+
+`rejects.toMatchObject({ code: 'not_found' })` 检查抛出的 `AppError`（2.8）的错误码，不比较提示文字：提示文字是给人看的，改了不算错。
+
+判题应满足 4 条：在第一条、最后一条之外，多了翻页和归属两条。
+
+### 第 2 步：集成测试
+
+改 `tests/integration.test.ts`。文件开头已经起好了库，这一步要用到的导入也补上，改完是这样：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/integration.test.ts" region="database"
+```
+
+`startPostgres()` 来自课程的工具包，和 2.9 判题用的是同一个：本机装了 PostgreSQL 就在临时目录起一个独立的实例，判题时则在判题的实例上建一个新库。起库要零点几秒到几秒，放在 `beforeAll`，限时用工具包导出的 `SERVICE_HOOK_TIMEOUT_MS`，Vitest 默认的 10 秒在慢机器上不够。收尾先关自己的连接池，再停库。
+
+在它后面加上 `setup`：每个测试一个新用户，再包几个发请求的小函数：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/integration.test.ts" region="setup"
+```
+
+`app.inject()` 是 Fastify 提供的（2.6 讲过）：不监听端口，直接把请求交给路由，响应和真实请求一样经过鉴权、校验、错误处理。
+
+然后把三个占位换成测试。第一个测时间。假时钟给一个带毫秒的固定时间，新建后**读回来**比较：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/integration.test.ts" region="timestamps"
+```
+
+新建接口返回的是服务层内存里那份对象，没经过数据库，拿它比较发现不了存储层的错误。
+
+第二个测回滚。额度只给 1 条，发第二条时服务先写下消息，再扣额度，扣不到就抛错，整个事务回滚。接口返回 429 之后，直接查库确认这条消息不在：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/integration.test.ts" region="rollback"
+```
+
+第三个测幂等。带同一个 `Idempotency-Key` 发两次同样的内容，第一次 201、第二次 200，两次的响应一样，库里只有一条：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/integration.test.ts" region="idempotency"
+```
+
+这条一定要从 HTTP 进。错误的实现错在路由读请求头那一行：Node 把请求头名统一转成小写（见 [Node 文档：message.headers](https://nodejs.org/api/http.html#messageheaders)），用 `request.headers['Idempotency-Key']` 永远读不到。直接调服务层、把键作为参数传进去的测试，跳过了出错的那一行。
+
+判题应满足 7 条。
+
+### 第 3 步：契约测试
+
+改 `tests/contract.test.ts`。先把规格读进来，交给 ajv：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/contract.test.ts" region="spec"
+```
+
+再写核心的检查函数：这个接口在规格里有没有写这个状态码；有的话，响应体符不符合对应的 Schema。`path` 写规格里的路径模板（`/api/sessions/{id}`），不是带着真实编号的地址：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/contract.test.ts" region="matches-spec"
+```
+
+契约测的是接口的形状，存储用内存版就够了，跑得快。两个用户 alice、bob，`call` 用来以某个人的身份发请求：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/contract.test.ts" region="setup"
+```
+
+三个测试分别覆盖会话、消息和出错。出错的响应同样是契约的一部分，前端靠 `error.code` 分支：
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/contract.test.ts" region="sessions"
+```
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/contract.test.ts" region="messages"
+```
+
+```ts file="../../../../lessons/stage-2/2-18-server-testing/solution/tests/contract.test.ts" region="errors"
+```
+
+「状态码在规格里」不等于「状态码对了」：新建会话返回 200 时，如果规格也给 `POST /api/sessions` 写了 200，`expectMatchesSpec` 就查不出来。所以第一个测试另外断言了 201，出错的测试也逐个断言了期望的状态码。
+
+判题应满足全部 8 条。
+
+## 常见错误
+
+**判题说没发现「时间没带时区」，可我比较了 `created_at`。**
+比较的多半是新建接口的响应。新建时返回的是服务层内存里那份对象，时间是服务自己 `toISOString()` 出来的，一定带 `Z`；错误在存储层读出数据的那一步。新建之后再 `GET` 一次，或者直接查库。如果第 2 步的幂等测试已经写了，这一条会因为它满足：重发时返回的消息是从库里读出来的，`toEqual(first.json())` 逐字比较就看出少了 `Z`。时间测试本身仍要改成读回来比较，不然哪天幂等测试改了写法，这个错误就没人管了。
+
+**集成测试全过，「事务没回滚」和「时间没带时区」都没发现。**
+检查 `setup` 里给 `buildApp` 的是不是 `createMemoryStore()`。这两个错误都在 `pg-store.ts` 里，接内存版存储的测试不经过那个文件。集成测试要接 `createPgStore(pool)`。
+
+**契约测试只比了状态码，「接口契约被改坏」这条没满足。**
+状态码对了，响应体可以是任何样子。「错误格式变了」的实现返回的状态码全对，只有拿响应体去对 `error-response.schema.json` 才看得出来。每个响应都过一遍 `expectMatchesSpec`，出错的响应也一样。
+
+**每个测试包在一个事务里回滚，「事务没回滚」怎么也发现不了。**
+被测代码借到的是测试开了事务的那条连接，它自己的 `COMMIT`、`ROLLBACK` 都作用在测试的事务上，写入发给连接池还是发给事务连接没有区别。被测代码自己管理事务时，改用「每个测试一个用户」或「每个测试一个库」。
+
+**倒过来跑就失败：「测试之间互不影响」这条没满足。**
+几个测试共用了一个固定的用户（比如都叫 `alice`），又断言了「列表里正好 3 个」「库里只有 1 条」这样的总数。按文件顺序跑时数字刚好对上，换个顺序就多出别的测试留下的数据。每个测试用 `randomUUID()` 生成自己的用户；断言只针对自己建的会话。
+
+**幂等写在服务层的单元测试里，「重复请求写了两次」没发现。**
+直接调 `service.addMessage(…, 'k')`，键是作为参数传进去的，跳过了路由读请求头的那一行，而错误就在那一行。重发要从 HTTP 进，带上 `idempotency-key` 请求头。
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个集成测试接着 PostgreSQL，用假时钟固定时间，新建会话后断言 POST 响应里的 created_at 等于这个时间。它为什么发现不了「时间没带时区」（存储层读出时切掉了 Z）？"
+  options={['新建接口返回的是服务层内存里的对象，没经过从数据库读出的那一步', '假时钟把时间固定住了，时区信息在测试里被换成了本地时间', 'toMatchObject 只比较对象的部分字段，不比较字符串的结尾', 'inject 不走真实网络，响应体没有经过 JSON 序列化']}
+  answer={1}
+  explanation="错误在 pg-store.ts 把数据库给的 Date 转成字符串的那一步，只有读出时才执行。新建时服务自己 toISOString()，原样返回，不读库。toMatchObject 对字符串是逐字比较的；inject 的响应同样经过序列化；假时钟给的是带 Z 的 UTC 时间。"
+/>
+
+<Quiz
+  type="single"
+  question="测试开始时在一条连接上 BEGIN，结束时 ROLLBACK，被测服务借连接时拿到的也是这一条。「额度只够一条、发第二条返回 429、库里只剩第一条」的测试在正确的实现上通过。换上「事务里的写入发给了连接池」的错误实现，结果是？"
+  options={['失败：写入走了连接池里的另一条连接，自动提交，回滚管不到', '失败：连接池借不到新连接，请求一直等到超时', '报错：在事务里再执行 BEGIN 是语法错误，测试跑不起来', '通过：连接池借出的也是这一条连接，两种实现的写入都落在同一个事务里']}
+  answer={4}
+  explanation="测试为了隔离，让连接池永远借出同一条连接，于是「发给事务连接」和「发给连接池」没有区别，错误被藏起来了。事务里再收到 BEGIN 只是警告，不是错误。真实的连接池才会借出别的连接，这也是这种隔离不适合测「被测代码自己的事务」的原因。"
+/>
+
+<Quiz
+  type="single"
+  question="规格里消息的 role 取值是 user、assistant。下面哪个改动对已经上线的旧客户端是兼容的？"
+  options={['响应里的 role 多出一个取值 tool', '写消息的请求不再接受 role 为 assistant', '写消息的请求多接受一个 role 取值 tool', '响应里去掉 created_at，改成单独的接口查']}
+  answer={3}
+  explanation="请求只要收得更宽，旧客户端发的东西照样被接受；前提是 tool 不会出现在响应里，否则列消息时旧客户端会读到不认识的 role。响应里多一个取值，旧前端写死的分支处理不了；请求里少一个取值，旧客户端照常发的请求会被拒绝；去掉响应字段，旧客户端读到 undefined。"
+/>
+
+<Quiz
+  type="multi"
+  question="集成测试共用一个库。哪些做法能让测试之间互不影响、倒序跑也能通过？"
+  options={['每个测试用 randomUUID() 生成自己的用户，只断言自己建的数据', '几个测试都用用户 alice，断言列表里的会话数时把前面测试建的也算上', '每个测试用 createDatabase() 建一个新库，执行 schema.sql 后再测', '每个测试前清空 sessions 和 messages，额度表留着，用户都叫 alice']}
+  answer={[1, 3]}
+  explanation="自己的用户、自己的库，都和别的测试没有交集。把前面测试的数据算进去，只在固定顺序下成立；漏清额度表时，前一个测试用掉的额度会留给下一个测试，哪个先跑都可能让另一个失败。"
+/>
+
+<Quiz
+  type="single"
+  question="一套测试让 routes.ts 的行覆盖率和分支覆盖率都是 100%，却没发现「会话的 created_at 被改名成 createdAt」，而改名就在 routes.ts 里。原因是什么？"
+  options={['改名的那一行没被执行到，行覆盖率只统计了函数的第一行', '那一行执行了，但测试只核对了状态码，没检查响应体', '分支覆盖率没有计入对象字面量，100% 是算错了', '改名出现在服务层，routes.ts 只负责转发请求']}
+  answer={2}
+  explanation="覆盖率只说明代码被执行过，不说明执行的结果被检查过。这一节的示例里，只核对状态码的测试让 8 个错误所在的行都执行到了，8 个错误里仍漏了 4 个。要判断测试有没有用，把代码故意改错，看测试会不会失败。"
+/>
+
+<Quiz
+  type="single"
+  question="「重复请求写了两次」的错误实现是在路由里用 request.headers['Idempotency-Key'] 读请求头。下面哪个测试能发现它？"
+  options={['单元测试：直接调 service.addMessage，两次传同一个键，检查第二次 replayed 为 true', '单元测试：用内存版存储直接调 claimIdempotencyKey 两次，检查第二次返回第一条消息', '契约测试：带 idempotency-key 发一次消息，检查响应体符合 message-response 的 Schema', '集成测试：用 inject 带 idempotency-key 发两次同样的消息，检查第二次是 200、库里只有一条']}
+  answer={4}
+  explanation="错误在路由读请求头那一行，只有从 HTTP 进、而且重发了的测试才会经过它并看出差别。直接调服务层或存储，键是作为参数传的，跳过了那一行；只发一次的契约测试，第一次本来就该是 201，看不出重发的问题。Node 的请求头名一律是小写，所以小写的 idempotency-key 和大写的 Idempotency-Key 在 HTTP 上是同一个头。"
+/>
+
+## 练习
+
+在 `workspace/2.18/tests/` 的三个文件里，把 `test.todo` 改成真正的测试。判题把你的测试在正确的实现、8 个错误的实现上各跑一遍，再在正确的实现上倒序、打乱各跑一遍，检查 8 条要求：
+
+- 测试在正确的实现上全部通过
+- 能发现：翻页时漏掉一个会话
+- 能发现：能读到别人的会话
+- 能发现：事务没回滚
+- 能发现：重复请求写了两次
+- 能发现：时间没带时区
+- 能发现接口契约被改坏：字段改名、状态码改变、错误格式变了
+- 测试之间互不影响：倒序、打乱顺序也全部通过
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.18" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.18" />
+
+<Command step={3} title="看参考答案的测试抓住了什么" command="pnpm lesson demo 2.18" />
+
+<Note>判题要把你的测试跑 11 遍，本机通常几秒钟。接口契约那条包含三种错误，没满足时说明里会列出还没发现的是哪几种、用户会看到什么、测试要检查什么方向；不会直接给出测试代码。</Note>
+
+做完后有两道选做题，不判题：
+
+1. 给「同一个 Idempotency-Key 换了内容」写一个契约测试：规格说要返回 409 `idempotency_conflict`。再想一想：两个带同一个键的请求同时到达时，`pg-store.ts` 的 `claimIdempotencyKey` 为什么不会让两条都写进去？
+2. 把 `contract.test.ts` 的 `setup` 改成接 PostgreSQL，跑一遍 `pnpm lesson demo 2.18 --mine`，看「时间没带时区」这一幕里多了哪个测试失败，想想契约测试该接内存版还是真的数据库。
+
+## 小结
+
+- 单元测试用假的依赖测业务规则，集成测试接真的数据库测事务、类型和约束，契约测试拿真实响应对照规格。一个错误由最便宜、最能定位它的那一层负责。
+- 时钟、随机编号、模型、外部服务用假的；自己的数据库在集成测试里用真的，内存版代表不了 PostgreSQL 的行为。
+- 隔离的四种做法：每个测试一个事务会吞掉被测代码自己的事务；清表漏一张就互相影响；一个库最干净但慢；一个用户最省事，但不能断言全表的总数。
+- 契约写进规格，`required` 和 `additionalProperties: false` 管字段，`openapi.json` 管状态码，出错的响应也要校验。响应只能给得更多、取值更少，请求只能收得更宽。
+- 覆盖率只说明代码被执行过。一套测试有没有用，看它能不能在实现写错时失败。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Martin Fowler：Test Pyramid', href: 'https://martinfowler.com/bliki/TestPyramid.html' },
+    { title: 'Vitest 文档：sequence.shuffle', href: 'https://vitest.dev/config/sequence' },
+    { title: 'Fastify 文档：测试（inject）', href: 'https://fastify.dev/docs/latest/Guides/Testing/' },
+    { title: 'OpenAPI 3.1 规范：Schema 对象', href: 'https://spec.openapis.org/oas/v3.1.0#schema-object' },
+    { title: 'JSON Schema：对象的 required 与 additionalProperties', href: 'https://json-schema.org/understanding-json-schema/reference/object' },
+    { title: 'ajv 文档：严格模式与未知的 format', href: 'https://ajv.js.org/strict-mode.html#unknown-formats' },
+    { title: 'PostgreSQL 文档：BEGIN', href: 'https://www.postgresql.org/docs/current/sql-begin.html' },
+    { title: 'Node.js 文档：测试覆盖率', href: 'https://nodejs.org/api/test.html#collecting-code-coverage' },
+    { title: 'Stryker 文档：变异测试是什么', href: 'https://stryker-mutator.io/docs/' },
+  ]}
+/>

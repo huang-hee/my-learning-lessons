@@ -79,6 +79,7 @@ describe('scanLine', () => {
     "const secretsDir = 'node_modules/.cache/secrets-scan-tmp';",
     "headers: { authorization: 'Bearer test-key-alice' }",
     "const PROBE_KEY = 'mll:progress:probe';",
+    "await sleep(firstTokenMs, 'model.firstToken');",
     // 幂等键、各种 id 的键在课文里大量出现，不是密钥
     "'Idempotency-Key': 'idem-create-run-0001',",
     "const runIdKey = 'run_01HZXYABCDEF';",

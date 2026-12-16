@@ -1,0 +1,582 @@
+---
+lesson: '2.6'
+language: typescript
+goals:
+  - 说清 Fastify 替 2.5 的代码做了哪些事、没做哪些事，判断什么时候值得用框架
+  - 判断一个钩子会作用到哪些路由，说出「钩子没生效」的原因，用 fastify-plugin 写出作用于整个作用域的插件
+  - 写出用 JSON Schema 校验请求、过滤响应字段的路由，说出没声明的字段为什么会被丢掉
+  - 写出 Fastify 里的流式响应：拿到第一片再发响应头，流里出错发 error 事件，关闭时结束在途的流
+  - 写出鉴权插件和请求编号插件，用 inject() 和真实端口分别测出它们的行为
+prerequisites:
+  - '2.5'
+---
+
+## 为什么需要
+
+2.5 的服务只有一个接口，`server.ts` 和 `http.ts` 合起来近两百行，其中一半在做和「对话」无关的事：
+
+- 看路径和方法，不对就回 404；
+- 一片片读请求体、数到上限回 413、关掉连接；
+- 检查请求体的结构，不对回 400；
+- 把各种错误变成 JSON 响应，并接住没人管的 Promise。
+
+现在要加第二个接口：按编号查询一个会话。照 2.5 的写法，这些事又要做一遍；再加上鉴权、请求编号，每个接口都得记着调用。框架就是把这部分做成统一的机制：路由表、请求体解析、校验、错误响应、生命周期钩子。这一节用 Fastify 把 2.5 的服务重写一遍，加上会话查询接口，再写两个插件：
+
+- 鉴权插件：检查 `Authorization: Bearer <密钥>`，通过后在 `request.userId` 放上用户编号。
+- 请求编号插件：每个响应带上 `x-request-id`，日志里的 `reqId` 和它一致。
+
+这两个插件的行为是后面几节的约定：2.7 把它们写成普通函数，2.8 统一错误处理，2.14 换成真正的登录，2.15 用请求编号把日志串起来。
+
+## 原理
+
+### 框架替你做了什么
+
+把 2.5 的代码逐条对照：
+
+| 2.5 里自己写的 | Fastify 里 |
+| --- | --- |
+| 看路径和方法，不对回 404 | `app.post(…)` 注册路由，没匹配上自动 404 |
+| `readJson`：限长、413 | 内置 JSON 解析，`bodyLimit` 默认 1 MiB |
+| `parseChatRequest`：检查结构 | 路由上写请求体的 JSON Schema，不符合自动回 400 |
+| `sendError`、`.catch()` | 处理函数抛出的错误由框架接住，回一个错误响应 |
+| 等 `drain`、断开时销毁 | 把流交给 `reply.send()`，背压和销毁由框架处理 |
+| `close()` | `app.close()`，外加钩子 |
+
+框架没替你做的，是和业务有关的部分：拿到第一片再发响应头、流里出错发 `error` 事件、断开时取消模型、关闭时怎样结束在途的流。这些下面逐个讲。
+
+Fastify 对请求体的处理和 2.5 一致：先看 `Content-Length`，再边收边数，超了回 413；出错时加上 `Connection: close`，源码注释写的理由是「客户端可能还在发数据」（`node_modules/fastify/lib/content-type-parser.js` 的 `rawBody`）。
+
+### 不做任何处理时，错误长什么样
+
+这一节的示例都在课程目录里运行：
+
+```bash
+cd lessons/stage-2/2-6-fastify
+```
+
+先看 Fastify 默认怎么回复各种错误：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/default-errors.ts" region="app"
+```
+
+```text title="node examples/default-errors.ts"
+请求体不是合法的 JSON：400，Connection: close
+   {"statusCode":400,"code":"FST_ERR_CTP_INVALID_JSON_BODY","error":"Bad Request","message":"Body is not valid JSON but content-type is set to 'application/json'"}
+请求体不符合 Schema：400
+   {"statusCode":400,"code":"FST_ERR_VALIDATION","error":"Bad Request","message":"body must have required property 'name'"}
+请求体超过 bodyLimit：413，Connection: close
+   {"statusCode":413,"code":"FST_ERR_CTP_BODY_TOO_LARGE","error":"Payload Too Large","message":"Request body is too large"}
+路由不存在：404
+   {"message":"Route GET:/nope not found","error":"Not Found","statusCode":404}
+处理函数抛错：500
+   {"statusCode":500,"error":"Internal Server Error","message":"连接 10.0.0.5:5432 失败：密码错误"}
+```
+
+- 状态码都对，格式是 Fastify 自己的 `{ statusCode, code, error, message }`，和课程约定的 `{ "error": { "code", "message" } }` 不同。
+- 最后一条：处理函数抛出的错误原文被原样返回给了客户端，数据库地址和「密码错误」都在里面。
+
+这一节需要报错的地方（401、404、模型出错的 500）自己用约定的格式回复；其余的先用 Fastify 的默认格式，2.8 会把所有错误统一起来。
+
+### 钩子的执行顺序
+
+一个请求从进来到响应发完，会依次经过这些钩子（[Fastify 文档：Lifecycle](https://fastify.dev/docs/latest/Reference/Lifecycle/)）。示例给每个钩子记一笔，再发四种请求：
+
+```text title="node examples/hook-order.ts"
+正常请求（200）：onRequest → preParsing → preValidation → preHandler → 【处理函数】 → preSerialization → onSend → onResponse
+处理函数抛错（500）：onRequest → preParsing → preValidation → preHandler → 【处理函数】 → onError → onSend → onResponse
+请求体校验失败（400）：onRequest → preParsing → preValidation → onError → onSend → onResponse
+路由不存在（404）：onRequest → preParsing → preValidation → preHandler → preSerialization → onSend → onResponse
+```
+
+<Figure
+  name="stage-2/2-6-fastify/hook-order"
+  alt="流程图，左列从上到下：onRequest（还没读请求体，鉴权放这里）；preParsing（可以改写原始的请求体流）；解析请求体（超过 bodyLimit 回 413，不是 JSON 回 400）；preValidation；按 Schema 校验（不符合回 400）；preHandler；处理函数（return 一个值，或 reply.send）；preSerialization（按响应 Schema 序列化之前，流不经过）；onSend（最后能改响应头和正文，写回 x-request-id）；onResponse（响应发完之后，记日志、计时）。右边一个红色的 onError（记日志用，不能改掉错误）：解析请求体出错、Schema 校验出错、处理函数抛错都用虚线指向它，它再用虚线指回 onSend。读图：钩子按注册它的作用域生效；onRequest 返回了响应（比如 401）时，后面的步骤直接跳过，只走 onSend 和 onResponse。"
+  caption="图 1　一个请求经过的钩子：出错时经过 onError，最后都要经过 onSend"
+/>
+
+这一节用到其中三个：
+
+- `onRequest` 最早执行，还没读请求体，鉴权放在这里：密钥不对就不必读请求体。
+- `onSend` 不管成功、出错、404 都会经过，是写回请求编号的地方。
+- `onError` 只用来记日志，文档写明它不是用来改错误的（[Fastify 文档：onError](https://fastify.dev/docs/latest/Reference/Hooks/#onerror)）。
+
+最后一行的 404 也经过了这些钩子：路由不存在时，由根作用域的 404 处理函数回复。这一点下一小节还会用到。
+
+### 插件和封装作用域：钩子为什么没生效
+
+Fastify 用插件组织代码：`app.register(插件)` 会调用插件函数，传给它一个新的实例。下面这个插件给它拿到的实例加一个 `onRequest` 钩子，没带 `x-key: secret` 就回 401：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/encapsulation.ts" region="check-key"
+```
+
+把它和一个路由并列注册在 `/api` 下，再看同一个插件用 `fp` 包一层后注册：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/encapsulation.ts" region="variants"
+```
+
+```text title="node examples/encapsulation.ts"
+① 普通插件，和路由并列注册：不带密钥 GET /api/data → 200，GET /healthz → 200
+② 用 fp 包一层再注册：不带密钥 GET /api/data → 401，GET /healthz → 200
+```
+
+第 ① 种不带密钥也拿到了数据，钩子没生效，也不报任何错。原因是**封装**：每次 `register` 都创建一个子作用域，插件里加的钩子、装饰器只属于这个子作用域和它下面的作用域，不会传回父作用域，也不会传给兄弟（[Fastify 文档：Encapsulation](https://fastify.dev/docs/latest/Reference/Encapsulation/)）。`checkKey` 的钩子加在了它自己那一层，那一层一个路由都没有；`/api/data` 是它的兄弟，不经过这个钩子。
+
+`fastify-plugin`（这里导入为 `fp`）做的只有一件事：给插件函数打一个标记，让 `register` 不为它新开作用域，插件里的东西直接加在注册它的那一层（源码就是设置 `Symbol.for('skip-override')`）。所以第 ② 种的钩子加在了 `/api` 这一层，管得到 `/api/data`，管不到外面的 `/healthz`。
+
+封装是故意的：两个插件可以各加各的钩子、各起同名的装饰器，互不干扰。规则可以记成一句：**要给别人用的东西（鉴权、请求编号、数据库连接）用 `fp` 包，只给自己用的路由不包。** 这一节的服务的作用域树见图 2：
+
+<Figure
+  name="stage-2/2-6-fastify/scope-tree"
+  alt="树状图。最上面是根作用域 Fastify({ genReqId, … })：requestId 插件用 fp 包过，它的 onSend 钩子挂在这里，所有响应都带 x-request-id；GET /healthz 和 404 处理函数也在这一层。箭头指向子作用域 /api（app.register 的回调）：auth 插件用 fp 包过，onRequest 钩子和 request.userId 挂在这里；/healthz 不在这一层，不受鉴权影响。/api 下面再分出两个子作用域：chatRoute（POST /api/chat，preClose 钩子）和 sessionRoutes（GET /api/sessions/:id，响应 Schema）。最下面一个红色框：如果 auth 不用 fp 包，它自己成了 /api 下的又一个子作用域，onRequest 钩子挂在 auth 自己那一层，那一层没有任何路由；chatRoute、sessionRoutes 是它的兄弟，不经过这个钩子，不带密钥也能访问。读图：父作用域的钩子、装饰器会传给子作用域，子作用域的不会传回父作用域，也不会传给兄弟。"
+  caption="图 2　本节服务的作用域树：钩子挂在哪一层，就管哪一层以下的路由"
+/>
+
+两个容易漏的地方：
+
+- `/api` 下不存在的路径（比如 `/api/nope`）由根作用域的 404 处理函数回复，`/api` 的鉴权钩子管不到它，不带密钥也会得到 404 而不是 401。
+- `fp` 只对它包的那一个插件生效。插件里面再 `register` 的、没包的插件，照样新开作用域（[Fastify 文档：Encapsulation](https://fastify.dev/docs/latest/Reference/Encapsulation/)）。
+
+### 装饰器和 TypeScript
+
+鉴权插件要把用户编号放在请求上，让后面的处理函数读 `request.userId`。Fastify 要求先用 `decorateRequest` 声明这个属性（给一个初始值），再在钩子里赋值；直接往请求对象上加属性，会让每个请求对象的结构不一样，拖慢 V8（[Fastify 文档：Decorators](https://fastify.dev/docs/latest/Reference/Decorators/)）。
+
+TypeScript 不知道运行时加了这个属性，要用声明合并告诉它：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/plugins/auth.ts" region="declare"
+```
+
+这和给 `window` 扩充全局类型是同一个写法。类型是全局生效的，`request.userId` 在任何路由里都是 `string`，类型系统不知道哪些路由经过了鉴权，所以没经过鉴权的路由里它是初始值 `''`。
+
+### JSON Schema：校验请求，过滤响应
+
+路由上可以写请求体、查询参数、路径参数和响应的 JSON Schema。请求的 Schema 用来校验，响应的 Schema 用来序列化：Fastify 按它生成一个专用的序列化函数，只写出 Schema 里列出的字段：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/response-schema.ts" region="routes"
+```
+
+```text title="node examples/response-schema.ts"
+/without-schema：{"session":{"id":"ses_1","owner_id":"user_a","title":"第一个会话","created_at":"2026-01-02T03:04:05.678Z","prompt_tokens":1234}}
+/with-schema：{"session":{"id":"ses_1","title":"第一个会话"}}
+```
+
+处理函数返回的是数据库那一行，里面有 `owner_id`、`prompt_tokens` 这些内部的列。有了响应 Schema，它们不会出现在响应里。文档给的理由正好是这两点：能大幅提高吞吐量，也能防止不小心泄露敏感信息（[Fastify 文档：Serialization](https://fastify.dev/docs/latest/Reference/Validation-and-Serialization/#serialization)）。
+
+它是一道兜底，不是唯一的防线：Schema 写漏了一个字段，前端就拿不到它；把字段写进了 Schema，它就照样发出去。2.7 会改成在代码里明确地把领域对象转换成响应的 JSON。
+
+### 流式响应的三种写法
+
+在 Fastify 里发 SSE 有三种写法。示例在根上加了一个 `onSend` 钩子（给响应加一个 `x-hook` 头）和一个 `onResponse` 钩子：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/stream-ways.ts" region="ways"
+```
+
+```text title="node examples/stream-ways.ts"
+/send：x-hook = onSend ran，正文 "data: 一\n\ndata: 二\n\n"
+/hijack：x-hook = （没有），正文 "data: 一\n\ndata: 二\n\n"
+/throw：x-hook = onSend ran，正文 "读取中断：other side closed"
+onResponse 记下的： /send、/hijack
+```
+
+- **`reply.send(流)`**：`onSend` 照常执行（它在第一片发出之前执行，能改响应头），背压由 Fastify 处理；客户端断开时 Fastify 销毁这个流，`Readable.from` 会调用生成器的 `return()`，生成器的 `finally` 就执行了。
+- **`reply.hijack()` 后写 `reply.raw`**：Fastify 不再管这个响应，跳过 `preSerialization`、`onSend` 这些发送前的钩子（[Fastify 文档：hijack](https://fastify.dev/docs/latest/Reference/Reply/#hijack)）；`onResponse` 仍会执行，上面的输出里它记下了 `/hijack`（[Fastify 文档：Lifecycle](https://fastify.dev/docs/latest/Reference/Lifecycle/)）。`onSend` 没执行，所以没有 `x-hook`；请求编号插件靠的就是 `onSend`，用这种写法时流式响应上就没有 `x-request-id`。背压、断开也都要像 2.5 一样自己处理。
+- **流在途中抛错**：响应头早就发出去了，Fastify 只能断开连接，客户端连已经收到的两片都读不完整，`onResponse` 也没执行。错误处理只管响应头发出之前，流里的错误要在生成器里自己接住，转成 `error` 事件。
+
+这一节用第一种。还有一种写法是不调用 `hijack` 直接写 `reply.raw`，绕过了 Fastify 却不告诉它，文档不建议这样用。
+
+`reply.send` 收到的是 Node 的可读流，`Readable.from()` 把异步生成器包成可读流（2.4 讲过 Web Streams 与 Node 流的互转，这里是另一种来源）。
+
+### 用 inject() 测试，能测到哪一步
+
+`app.inject()` 不开端口，直接把一个模拟的请求交给 Fastify 处理，测试快，也不会占端口（[Fastify 文档：Testing](https://fastify.dev/docs/latest/Guides/Testing/)）。流式响应能测到什么程度：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/inject.ts" region="inject"
+```
+
+```text title="node examples/inject.ts"
+① 普通的 inject：等整个响应结束才返回
+   1037 毫秒  返回了，body = "data: 第 1 片\n\ndata: 第 2 片\n\ndata: 第 3 片\n\ndata: 第 4 片\n\ndata: 第 5 片\n\n"
+② payloadAsStream：拿到响应头就返回，正文逐片读；signal 取消相当于客户端断开
+   1242 毫秒  返回了，状态码 200
+   1242 毫秒  收到 "data: 第 1 片\n\n"
+   1445 毫秒  收到 "data: 第 2 片\n\n"
+   1494 毫秒  取消 signal
+   1547 毫秒  服务端看到客户端断开了吗：true
+```
+
+毫秒数取决于机器。
+
+- 普通的 `inject` 等整个响应结束才返回，只能测格式，测不出「逐片」。
+- 加上 `payloadAsStream: true`，拿到响应头就返回，正文能一片片读；拿到响应头之后取消 `signal`，服务端看到的就是客户端断开。
+- 响应头发出之前取消 `signal` 也一样：服务端的 `reply.raw` 触发 `close`、`writableFinished` 为 `false`，`inject` 本身以 `AbortError` 拒绝，拿不到响应。
+- 测不了的：没有真实的套接字，测不了慢客户端和 `app.close()` 时的连接。这些要让服务真的监听一个端口。
+
+这一节的判题两种都用：格式、校验、鉴权、请求编号用 `inject`；断开和关闭用系统分配的端口。
+
+### 关闭时，在途的流怎么办
+
+`app.close()` 遇到一条正在进行的流：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/close.ts" region="pre-close"
+```
+
+```text title="node examples/close.ts 和 node examples/close.ts --hook"
+  272 毫秒  调用 app.close()
+ 3274 毫秒  3 秒了，app.close() 还没返回
+---
+  271 毫秒  调用 app.close()
+  272 毫秒  preClose：结束 1 条流，等它们的连接关掉
+  275 毫秒  app.close() 返回
+  275 毫秒  客户端：流结束，最后一段 "event: error\ndata: {\"error\":{\"code\":\"service_unavailable\"}}\n\n"
+```
+
+`app.close()` 内部也是调用 `server.close()`，和 2.5 一样会等在途的请求，而模型不停，流就不会结束。`preClose` 钩子在这一步之前执行，文档里举的例子正是「必须主动结束的 SSE 流」（[Fastify 文档：preClose](https://fastify.dev/docs/latest/Reference/Hooks/#preclose)）。
+
+要等这些流的连接都关掉再从钩子返回：Fastify 的 `forceCloseConnections` 默认是 `'idle'`，在 `preClose` 之后关掉空闲连接（[Fastify 文档：forceCloseConnections](https://fastify.dev/docs/latest/Reference/Server/#forcecloseconnections)）。流在那之前结束，它们的连接已经空闲，会被一并关掉；否则要等 keep-alive 超时，Fastify 把它默认设成 72 秒，比 Node 自己的 5 秒长得多。
+
+和 2.5 不同，这里不等回复自然结束，而是直接发一条 `error` 事件（`service_unavailable`，请客户端稍后重试）。两种都对：回复短、部署平台给的退出时间够长，就等；回复可能很长（Agent 任务要几分钟），就告诉客户端去重试。
+
+### 和 Express 的差别
+
+只说有官方依据的两点：
+
+- Express 的核心是中间件链 `(req, res, next)`。Fastify 从 v3 起默认不支持中间件，要用 `@fastify/express` 或 `@fastify/middie` 插件；它的组织方式是插件加钩子（[Fastify 文档：Middleware](https://fastify.dev/docs/latest/Reference/Middleware/)）。
+- `async` 处理函数抛出的错误：Fastify 一直会接住；Express 从 5 起才会自动交给错误处理中间件（[Express 文档：错误处理](https://expressjs.com/en/guide/error-handling.html)），Express 4 里要自己 `catch` 再调用 `next(error)`，否则就是 2.5 讲过的「没人接住的 Promise」。
+
+## 动手写
+
+起始代码在 `workspace/2.6/src/` 下：
+
+| 文件 | 内容 | 要改吗 |
+| --- | --- | --- |
+| `model.ts`、`sse.ts`、`demo-model.ts` | 从 2.5 带过来 | 不改 |
+| `sessions.ts` | `SessionRow`、`SessionStore` | 不改 |
+| `app.ts` | `buildApp`：组装整个服务 | 每一步都改 |
+| `main.ts` | 启动服务 | 不改 |
+| `routes/`、`plugins/` | 还没有，后面新建 | 新建 |
+
+`buildApp` 的选项从外面传进来，判题时换成假的模型和存储：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/app.ts" region="options"
+```
+
+存储层返回的一行带着内部的列：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/sessions.ts" region="session-row"
+```
+
+起始的 `buildApp` 只有健康检查：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/starter/src/app.ts" region="build-app"
+```
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.6" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（8 条）：
+  ✗ 回复逐片发出，事件格式和 2.5 相同
+  ✗ 客户端中途断开：模型的 signal 立刻取消，生成器的 finally 执行
+  ✗ 模型出错：还没给出内容时返回 500，给出过内容后发 error 事件再结束
+  ✗ 请求体不符合 Schema 返回 400，不调用模型
+  ✗ close() 时在途的流发一条 error 事件后结束，模型被取消，close() 随即返回
+  ✗ /api 下没带或带错密钥返回 401 和 WWW-Authenticate: Bearer；/healthz 不用密钥
+  ✗ 请求编号：合法的 x-request-id 沿用，否则生成；写回响应头，日志里的 reqId 与它一致
+  ✗ 查询会话：响应里只有 Schema 声明的字段；别人的、不存在的、编号格式不对的会话都返回 404
+```
+
+### 第 1 步：对话接口
+
+新建 `src/routes/chat.ts`，从上到下由六段组成。先是导入和请求体的 Schema，它替代了 2.5 的 `parseChatRequest`：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/chat.ts" region="imports"
+```
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/chat.ts" region="body-schema"
+```
+
+Schema 只管运行时校验。`request.body` 的类型由注册路由时的泛型参数 `{ Body: … }` 声明，不是从 Schema 推出来的，两者要自己保持一致，写得不一样也不会报错。从 Schema 自动推出类型要用 Fastify 的 type provider，本课不用。
+
+接着是把模型输出变成 SSE 事件的生成器：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/chat.ts" region="events"
+```
+
+- 第一片在发响应头之前已经拿到了，作为参数传进来，循环从它开始。
+- `catch` 分三种情况：客户端断开，什么都不发；服务关闭，发 `service_unavailable`；模型出错，记日志并发 `internal_error`。错误事件的 `data` 和 2.5 一样是 `{"error":{"code","message"}}`。
+- `finally` 里调用 `chunks.return()`：客户端断开时，Fastify 销毁流，`replyEvents` 结束，再由它让模型的生成器也结束。
+
+然后是插件本身：一个记录在途流的表，和注册路由的开头：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/chat.ts" region="route"
+```
+
+`reply.raw` 就是 2.5 里的 `res`，断开的判断和 2.5 相同。`closed` 这个 Promise 在连接关闭时完成，关闭服务时要等它。
+
+处理函数的后半段，和 2.5 一样先拿第一片：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/chat.ts" region="handler"
+```
+
+拿不到第一片时，用约定的格式回 500，错误原文只进日志；如果是客户端在这之前就断开、模型被取消，直接返回，不记日志。拿到了就把响应头和流一起交给 `reply.send`。
+
+最后是关闭时结束在途的流：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/chat.ts" region="pre-close"
+```
+
+`preClose` 钩子加在这个插件自己的作用域里也会在 `app.close()` 时执行：它是应用级的钩子，不经过请求的生命周期。
+
+`app.ts` 顶部导入 `import { chatRoute } from './routes/chat.ts';`，`buildApp` 换成：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/steps/step1/src/app.ts" region="build-app"
+```
+
+注册时给的 `prefix` 让插件里的 `/chat` 变成 `/api/chat`。判题结果：8 条中满足 5 条，前五条都满足了。
+
+### 第 2 步：请求编号和鉴权
+
+新建 `src/plugins/request-id.ts`：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/plugins/request-id.ts" region="imports"
+```
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/plugins/request-id.ts" region="request-id-options"
+```
+
+「沿用还是生成」不能写在插件里：`request.id` 在 Fastify 创建请求对象时就决定了，日志里的 `reqId` 也在那时绑定，任何钩子执行时都已经晚了。Fastify 自带的 `requestIdHeader` 选项会原样采用请求头里的值，不做检查；请求头是客户端随便写的，换行、引号、上万个字符都可能被写进日志。所以这里关掉它，用 `genReqId` 自己判断。
+
+插件只负责把编号写回响应头：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/plugins/request-id.ts" region="request-id-plugin"
+```
+
+`fp` 的第二个参数里，`name` 用在错误信息和插件依赖检查里，`fastify: '5.x'` 让 Fastify 在版本不符时启动报错。
+
+新建 `src/plugins/auth.ts`，导入和类型声明：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/plugins/auth.ts" region="imports"
+```
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/plugins/auth.ts" region="declare"
+```
+
+插件本身：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/plugins/auth.ts" region="auth-plugin"
+```
+
+- 方案名不区分大小写，`Bearer`、`bearer` 都行（[RFC 9110：Authentication Scheme](https://www.rfc-editor.org/rfc/rfc9110#section-11.1)）；401 要带 `WWW-Authenticate: Bearer`，告诉客户端该用哪种方式（[RFC 9110：401](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2)）。
+- 钩子里 `reply.send()` 之后 `return reply`，Fastify 就知道这个请求已经回复了，不再往下走。
+- 密钥表用 `Map` 而不是普通对象：普通对象上 `keys['constructor']` 能取到一个函数，拿 `constructor` 当密钥就可能通过检查。
+
+`app.ts` 顶部导入两个插件：`import { auth } from './plugins/auth.ts';`、`import { requestId, requestIdOptions } from './plugins/request-id.ts';`，`buildApp` 换成：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/examples/steps/step2/src/app.ts" region="build-app"
+```
+
+请求编号插件注册在根上，所有响应（包括 `/healthz`、404、401）都经过它；鉴权插件注册在 `/api` 的子作用域里，和图 2 一致。判题结果：8 条中满足 7 条，新满足的是鉴权和请求编号两条。
+
+在 `workspace/2.6` 下运行 `node src/main.ts`（它打开了日志），另开一个终端：
+
+```bash
+curl -i -X POST localhost:5425/api/chat -H 'x-request-id: try-1'
+```
+
+没带密钥，鉴权在读请求体之前就回了 401；响应头和日志里的编号都是请求带来的 `try-1`：
+
+```text title="curl 的输出（节选）"
+HTTP/1.1 401 Unauthorized
+www-authenticate: Bearer
+content-type: application/json; charset=utf-8
+x-request-id: try-1
+
+{"error":{"code":"unauthorized","message":"缺少或错误的密钥"}}
+```
+
+```text title="服务端日志（节选，省略了时间、进程号和主机名）"
+{"level":30,"reqId":"try-1","req":{"method":"POST","url":"/api/chat",…},"msg":"incoming request"}
+{"level":30,"reqId":"try-1","res":{"statusCode":401},"responseTime":3.03…,"msg":"request completed"}
+```
+
+### 第 3 步：会话查询接口
+
+新建 `src/routes/sessions.ts`：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/sessions.ts" region="imports"
+```
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/sessions.ts" region="schemas"
+```
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/routes/sessions.ts" region="route"
+```
+
+- 路径参数不写 Schema、不查格式：编号格式不对的会话一定查不到，和不存在的一样回 404 `not_found`。后面 2.7、2.8 和 2.19 的接口规格都这样处理。请求不合法回 400 由第 1 步的请求体 Schema 负责。
+- 处理函数原样返回存储层的那一行，响应 Schema 把 `owner_id` 和其他内部的列过滤掉。
+- 别人的会话和不存在的一样回 404。回 403 等于告诉对方「这个编号存在，只是不归你」，别人就能一个个试出哪些编号存在。
+
+`app.ts` 顶部导入 `import { sessionRoutes } from './routes/sessions.ts';`，`buildApp` 换成：
+
+```ts file="../../../../lessons/stage-2/2-6-fastify/solution/src/app.ts" region="build-app"
+```
+
+判题结果：8 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 8 |
+| 第 1 步 | 逐片发出；断开取消；两种出错；Schema 400；关闭时结束流 | 5 / 8 |
+| 第 2 步 | 鉴权；请求编号 | 7 / 8 |
+| 第 3 步 | 查询会话 | 8 / 8 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.6 --mine" />
+
+示例分五幕：带着密钥和请求编号发问、不带密钥访问、查询会话、请求体不符合 Schema、回复进行到一半时关闭服务。第三幕和第五幕的输出：
+
+```text title="运行输出（第三幕、第五幕）"
+第三幕：查询会话。存储层那一行还有 owner_id 和 prompt_tokens
+   GET /api/sessions/ses_demo → 200，x-request-id: 541bb8a2-0ed9-42a0-9ead-cc1cbaae36e1
+   第 1 毫秒：{"session":{"id":"ses_demo","title":"演示会话","created_at":"2026-01-02T03:04:05.678Z","updated_at":"2026-01-02T03:04:05.678Z"}}
+
+第五幕：回复进行到一半时调用 app.close()
+   POST /api/chat → 200，x-request-id: 6e0527ef-4615-4e57-8ccf-2b5b95882106
+   第 154 毫秒：event: delta  data: {"text":"一"}
+   第 306 毫秒：event: delta  data: {"text":"二"}
+   第 402 毫秒：调用 app.close()
+   第 405 毫秒：app.close() 返回
+   第 405 毫秒：event: error  data: {"error":{"code":"service_unavailable","message":"服务正在重启，请稍后重试"}}
+```
+
+编号每次运行都不同，毫秒数取决于机器。
+
+## 常见错误
+
+<Callout type="warning" title="不带密钥也能调用 /api/chat，服务端也不报错">
+  鉴权插件没用 `fp` 包。它的 `onRequest` 钩子加在了插件自己的子作用域里，`/api` 下的路由是它的兄弟，不经过这个钩子。用 `fp(plugin, { name, fastify: '5.x' })` 包起来再导出。
+</Callout>
+
+<Callout type="warning" title="/healthz 和 401 响应里没有 x-request-id">
+  请求编号插件注册在了 `/api` 的子作用域里，或者没用 `fp` 包。它的 `onSend` 钩子只管它所在的那一层。在根实例上 `app.register(requestId)`。
+</Callout>
+
+<Callout type="warning" title="请求头写 x-request-id: bad id，日志里的 reqId 也是 bad id">
+  用了 Fastify 的 `requestIdHeader: 'x-request-id'`。它照单全收请求头的值，不做检查。关掉它，用 `genReqId` 只接受 `^[A-Za-z0-9._-]{1,128}$`，其余的生成新编号。
+</Callout>
+
+<Callout type="warning" title="会话接口把 owner_id、prompt_tokens 也返回了">
+  路由没写响应 Schema，处理函数返回的对象原样被 `JSON.stringify`。给路由加上 `response: { 200: … }`，只列出要给前端的字段。
+</Callout>
+
+<Callout type="warning" title="模型中途出错时，前端连已经收到的内容都读不完整">
+  `replyEvents` 里没有 `try/catch`，错误从流里抛出去，Fastify 只能断开连接。在生成器里接住错误，发一条 `error` 事件，让流正常结束。
+</Callout>
+
+<Callout type="warning" title="有回复正在进行时，app.close() 一直不返回">
+  没有 `preClose` 钩子。`app.close()` 会等在途的请求结束，模型不停，流就不会结束。在 `preClose` 里取消这些流的模型，并等它们的连接关掉。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`app.register(async (api) => { api.addHook('onRequest', checkKey) }, { prefix: '/api' })`，然后在根上 `app.get('/api/data', …)`。不带密钥请求 `/api/data` 会怎样？"
+  options={['返回 401：prefix 是 /api，路径以 /api 开头的路由都经过这个钩子，不管注册在哪个实例上', '返回 200：钩子在子作用域里，/api/data 注册在根上，不经过它', '启动时报错：同一个前缀不能在两个作用域里用', '返回 404：/api 前缀已经被子作用域占用了']}
+  answer={2}
+  explanation="钩子挂在哪个作用域取决于在哪个实例上 addHook，和路径前缀无关。/api/data 注册在根作用域，根作用域没有这个钩子。prefix 只影响那个作用域里注册的路由的路径。"
+/>
+
+<Quiz
+  type="single"
+  question="用 Fastify 写 SSE 时，下面哪种写法会让请求编号插件（靠 onSend 钩子写回 x-request-id）在流式响应上失效？"
+  options={['reply.send(Readable.from(生成器))', '先 await 第一片，再 reply.send(Readable.from(生成器))', '先 reply.hijack()，再自己写 reply.raw', 'reply.header(…) 设好响应头后再 reply.send(流)']}
+  answer={3}
+  explanation="hijack 告诉 Fastify 这个响应由你自己处理，preSerialization、onSend 这些发送前的钩子都跳过；onResponse 仍会执行，但它在响应发完之后，改不了响应头。另外三种都经过 reply.send，onSend 在第一片发出之前执行。"
+/>
+
+<Quiz
+  type="single"
+  question="会话接口的响应 Schema 里，session 只列了 id 和 title。处理函数返回 `{ session: { id, title, owner_id, prompt_tokens } }`，客户端收到什么？"
+  options={['Fastify 返回 500：返回值里有 Schema 没声明的字段', '四个字段都收到：响应 Schema 只用来生成文档', '收到 400：响应 Schema 和返回值对不上', '只收到 id 和 title：序列化函数只写出 Schema 里列出的字段']}
+  answer={4}
+  explanation="响应 Schema 用来生成序列化函数，没列出的属性不写出，也不报错。这既是性能上的好处，也是防泄露的兜底；反过来，Schema 漏写了字段，前端就拿不到它。"
+/>
+
+<Quiz
+  type="multi"
+  question="服务的 x-request-id 用 `genReqId` 只接受 `^[A-Za-z0-9._-]{1,128}$`。下面哪些请求头的值会被原样沿用？"
+  options={['abc-123', 'trace.9f8e_7d', 'a b c', '一个由 200 个 x 组成的字符串', '（没带这个请求头）']}
+  answer={[1, 2]}
+  explanation="只有 1～128 个字母、数字或 . _ - 的值被沿用。带空格的、太长的、没带的都生成新的编号。这样日志里的 reqId 不会被客户端塞进换行或超长内容。"
+/>
+
+<Quiz
+  type="single"
+  question="服务有一条正在进行的 SSE 流，没有 preClose 钩子。调用 `app.close()` 后会怎样？"
+  options={['立刻返回：Fastify 默认的 forceCloseConnections 会断开所有连接，包括正在发数据的流', 'app.close() 等着流结束；模型不停，它就一直不返回', '流收到一条 error 事件后结束', '新请求和这条流都继续处理，直到 keep-alive 超时']}
+  answer={2}
+  explanation="app.close() 内部调用 server.close()，会等在途的请求结束。Fastify 的 forceCloseConnections 默认只关空闲连接，不会断开正在发数据的流。流不会自己结束，要在 preClose 里结束它。"
+/>
+
+<Quiz
+  type="single"
+  question="判题要测「客户端在模型给出第一片之前断开，模型被取消」。用 `app.inject({ payloadAsStream: true, signal })` 在 inject 返回之前取消 signal，结果会怎样？"
+  options={['服务端看到断开，模型被取消；inject 以 AbortError 拒绝，拿不到响应', '服务端看不到断开，模型继续等：inject 只在拿到响应头之后才把取消转告服务端', 'inject 照常返回 200 和空正文，服务端过了 keep-alive 超时才看到断开', 'Fastify 记录到客户端断开，回一个 499 状态码，inject 返回这个响应']}
+  answer={1}
+  explanation="inject 把 signal 挂在模拟的请求上，取消时销毁它，服务端的 reply.raw 触发 close、writableFinished 为 false，和真实的断开一样；响应头发出前后都是这样。inject 本身以 AbortError 拒绝。选第二项的，是以为 inject 的取消只在流开始之后才生效。inject 测不了的是要真实套接字的事：慢客户端、app.close() 时的连接。"
+/>
+
+## 练习
+
+在 `workspace/2.6/src/` 里按「动手写」新建 `routes/chat.ts`、`routes/sessions.ts`、`plugins/auth.ts`、`plugins/request-id.ts`，改 `app.ts`。判题会检查 8 条要求：
+
+- 回复逐片发出，事件格式和 2.5 相同
+- 客户端中途断开：模型的 signal 立刻取消，生成器的 finally 执行
+- 模型出错：还没给出内容时返回 500，给出过内容后发 error 事件再结束
+- 请求体不符合 Schema 返回 400，不调用模型
+- close() 时在途的流发一条 error 事件后结束，模型被取消，close() 随即返回
+- /api 下没带或带错密钥返回 401 和 WWW-Authenticate: Bearer；/healthz 不用密钥
+- 请求编号：合法的 x-request-id 沿用，否则生成；写回响应头，日志里的 reqId 与它一致
+- 查询会话：响应里只有 Schema 声明的字段；别人的、不存在的、编号格式不对的会话都返回 404
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.6" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.6" />
+
+<Note>判题用两个密钥：key-a 属于 user_a，key-b 属于 user_b；存储层返回的行里带着 prompt_tokens、api_key_hash 这些内部的列。日志通过 buildApp 的 logger 选项收集。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `/api` 加一个 404 处理函数（在 `/api` 的作用域里调用 `setNotFoundHandler`），让不带密钥访问 `/api/nope` 得到 401 而不是 404，不暴露哪些路径存在。
+2. 2.5 的心跳这里省略了。写一个异步生成器包在 `replyEvents` 外面：等下一片和等 15 秒两者先到哪个，先到的是计时器就发一条注释行。
+
+## 小结
+
+- 框架接管的是和业务无关的部分：路由、请求体解析和限长、Schema 校验、错误响应、背压。拿到第一片再发响应头、流里出错发 `error` 事件、断开时取消模型、关闭时结束流，还要自己写。
+- Fastify 默认的错误响应格式是 `{ statusCode, code, error, message }`，处理函数抛出的错误原文会原样返回；2.8 会统一。
+- 钩子按顺序是 `onRequest` → `preParsing` → `preValidation` → `preHandler` → 处理函数 → `preSerialization` → `onSend` → `onResponse`，出错时经过 `onError`。鉴权放 `onRequest`，写回响应头放 `onSend`。
+- 每次 `register` 新开一个作用域，钩子和装饰器只往下传。要给别人用的插件用 `fastify-plugin` 包，钩子才会加在注册它的那一层。
+- 响应 Schema 只写出列出的字段，是性能优化，也是防泄露的兜底。
+- 流式响应交给 `reply.send(Readable.from(…))`，`onSend` 照常执行；`hijack` 会跳过 `onSend` 等发送前的钩子，`onResponse` 仍会执行。`inject` 能测逐片和断开（响应头发出前后都行），测不了慢客户端和关闭时的真实连接。
+- `app.close()` 会等在途的请求，SSE 流要在 `preClose` 里主动结束，并等它们的连接关掉。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Fastify 文档：Lifecycle（请求生命周期）', href: 'https://fastify.dev/docs/latest/Reference/Lifecycle/' },
+    { title: 'Fastify 文档：Hooks', href: 'https://fastify.dev/docs/latest/Reference/Hooks/' },
+    { title: 'Fastify 文档：Encapsulation（封装作用域）', href: 'https://fastify.dev/docs/latest/Reference/Encapsulation/' },
+    { title: 'Fastify 文档：Validation and Serialization', href: 'https://fastify.dev/docs/latest/Reference/Validation-and-Serialization/' },
+    { title: 'Fastify 文档：Decorators', href: 'https://fastify.dev/docs/latest/Reference/Decorators/' },
+    { title: 'Fastify 文档：Reply（send、hijack）', href: 'https://fastify.dev/docs/latest/Reference/Reply/' },
+    { title: 'Fastify 文档：Testing（inject）', href: 'https://fastify.dev/docs/latest/Guides/Testing/' },
+    { title: 'fastify-plugin 的 README', href: 'https://github.com/fastify/fastify-plugin' },
+  ]}
+/>

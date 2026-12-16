@@ -1,0 +1,625 @@
+---
+lesson: '2.11'
+language: typescript
+goals:
+  - 说清 ORM 和查询构建器替你做了什么、没做什么，用查询日志发现 N+1，写出 Drizzle 的关系查询或 inArray 两条 SQL 的版本
+  - 写出一个迁移器：按顺序执行、迁移内容和执行记录放在同一个事务、用校验和发现被改过的文件、用咨询锁防止多个进程同时迁移
+  - 判断一条 alter table 会不会重写整张表、会不会挡住别的查询，用 lock_timeout 限制它等锁的时间
+  - 把一次不兼容的表结构变更拆成先加、再回填、最后删三步，说清每一步时哪两版代码同时在线
+  - 说清 down 的真实含义：能写出撤销的语句，不等于数据回得来
+prerequisites:
+  - '2.9'
+  - '2.10'
+---
+
+## 为什么需要
+
+三件事。
+
+第一件：消息要支持图片，`messages.content` 这一列的文字不够用了，要改成「几段内容组成的数组」。直接执行 `alter table messages alter column content type jsonb …`，这条语句要把整张表重写一遍，期间所有读写消息的请求都在等它。就算只是加一个空列，赶上有个慢查询还没结束，加列的语句排队等锁，排在它后面的普通查询也一起停下来。
+
+第二件：本地加过的列，测试环境的库里有，生产库里没有，因为那条 `alter table` 是手动执行的，换一台机器就忘了。代码和表结构对不上，要到上线报错才发现。
+
+第三件：2.9 讲过 N+1：先查出列表，再对每一项各查一次。用了 ORM 之后它更隐蔽：代码里只是在循环里 `await` 了一个看起来很普通的方法，看不到 SQL。
+
+这一节先用 Drizzle 改掉一个 N+1，再写一个约 100 行的迁移器，最后用它完成一次不停机的表结构变更。后面 2.19 的 `db/migrations.ts` 用同样的办法管理 SQLite 的表结构；从第 3 阶段起换成现成的迁移工具，原理和这里一样。
+
+## 原理
+
+### ORM 和查询构建器替你做什么
+
+**ORM**（对象关系映射）把表映射成代码里的类型，把一行映射成一个对象，查询写成方法调用。**查询构建器**只做其中一半：用函数拼出 SQL，结果带上类型，不管对象之间的关系。按各自官网的说法：
+
+| 库 | 官方定位 |
+| --- | --- |
+| Drizzle | 「headless TypeScript ORM」，有关系查询和接近 SQL 两套写法 |
+| Kysely | 「Type-safe SQL query builder for TypeScript」，不自称 ORM |
+| Prisma | 用建模语言写 schema，生成查询客户端；迁移用 Prisma Migrate |
+
+这一节用 Drizzle。先用 TypeScript 写出表的样子：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/solution/src/schema.ts" region="tables"
+```
+
+查询时，Drizzle 替你做了这几件事：
+
+- 拼 SQL，值一律走参数（2.9 讲过的参数化查询），不会拼出注入；
+- 列名和属性名互相转换：`owner_id` 读出来是 `ownerId`，`timestamptz` 读出来是 `Date`；
+- 类型：`db.select().from(sessions)` 的结果类型是从上面的定义推出来的，写错列名直接编译报错。
+
+它不替你做的：
+
+- 不知道数据库里真实的表结构。`schema.ts` 写的和库里不一样，类型检查照样通过，运行时才报错。表结构以迁移为准，`schema.ts` 跟着迁移改。
+- 不替你建索引、不替你选事务边界、不替你避免 N+1。
+- 不保证生成的 SQL 高效。生成的 SQL 要看日志，慢了照 2.10 的办法看执行计划。
+
+和前端对照：它有点像从 OpenAPI 生成的类型安全的请求函数，调用方便、类型可靠，但请求发了几次、慢不慢，还是要自己在网络面板里看。
+
+### N+1 在 ORM 里怎么来的
+
+起始代码里的会话列表，先查会话，再在循环里给每个会话查消息：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/starter/src/queries.ts" region="list"
+```
+
+单看每一句都很正常。打开 Drizzle 的查询日志就能看到问题。`drizzle()` 的 `logger` 选项可以传 `true`，也可以传一个带 `logQuery(query, params)` 方法的对象，每发出一条 SQL 调用一次：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/n-plus-one.ts" region="logger"
+```
+
+```bash
+cd lessons/stage-2/2-11-orm-migrations
+node examples/n-plus-one.ts
+```
+
+```text title="运行输出"
+起始代码：先查会话，再在循环里给每个会话查消息
+   1. select "id", "owner_id", "title", "created_at", "updated_at" from "sessi… 参数 ["user_1"]
+   2. select "id", "session_id", "role", "content", "created_at" from "message… 参数 ["ses_5"]
+   3. select "id", "session_id", "role", "content", "created_at" from "message… 参数 ["ses_4"]
+   4. select "id", "session_id", "role", "content", "created_at" from "message… 参数 ["ses_3"]
+   5. select "id", "session_id", "role", "content", "created_at" from "message… 参数 ["ses_2"]
+   6. select "id", "session_id", "role", "content", "created_at" from "message… 参数 ["ses_1"]
+关系查询（with）：
+   1. select "sessions"."id", "sessions"."owner_id", "sessions"."title", "sess… 参数 ["user_1"]
+   得到 5 个会话，共 5 条消息
+```
+
+日志里同一个形状的语句、只有参数在变，连续出现很多次，就是 N+1。两种改法，SQL 条数都不再随会话个数增加：
+
+<Figure
+  name="stage-2/2-11-orm-migrations/n-plus-one"
+  alt="三栏对比图，标题：一个用户有 6 个会话，三种写法各发几条 SQL。第一栏循环里查（for 里 await db.select()）：先 select … from sessions where owner_id = $1，再对 ses_6、ses_5……ses_1 每个会话各发一条 select … from messages where session_id = …，底部红色结论：1 + 6 = 7 条，会话越多越慢（N+1）。第二栏先查会话、再 inArray（两次 db.select()）：select … from sessions，再 select … from messages where session_id in ('ses_6', …, 'ses_1')，结论：2 条，不随会话个数增加。第三栏关系查询（db.query.sessions.findMany({ with })）：一条 select … from sessions left join lateral (select json_agg(…) from messages …) on true where owner_id = $1，结论：1 条，Drizzle 把消息拼成 JSON 数组。读图：三种写法结果一样；判断是不是 N+1，看 SQL 条数会不会跟着列表长度涨。"
+  caption="图 1　同一个会话列表的三种写法"
+/>
+
+- **先查会话，再一次查出全部消息**：`where(inArray(messages.sessionId, ids))`，在 JavaScript 里按 `sessionId` 分组。两条 SQL。
+- **关系查询**：先用 `relations()` 声明「一个会话有多条消息」，再用 `db.query.sessions.findMany({ with: { messages: true } })`。Drizzle 官网的说法是它总是只生成一条 SQL；上面日志里那一条就是：用 2.9 讲过的 `LEFT JOIN LATERAL` 给每个会话取消息，再用 `json_agg` 把它们拼成一个 JSON 数组。
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/solution/src/schema.ts" region="relations"
+```
+
+关系查询的写法在 Drizzle 的版本之间变过。课程用的 0.45 用上面的 `relations()`；Drizzle 官网的关系查询文档已经换成 1.0 测试版的 `defineRelations()`，两种写法不能混用。照网上的例子写之前，先看本地 `node_modules/drizzle-orm` 的类型定义。
+
+什么时候退回手写 SQL：ORM 表达不了的（窗口函数、复杂的报表），或者生成的 SQL 执行计划不好的。Drizzle 可以用 `sql` 模板直接写，2.9 的 `listWithLastMessage` 那样的查询直接用 `pg` 也行。不要为了「全用 ORM」把一条 SQL 拆成几条。
+
+### 表结构也要有版本：迁移
+
+**迁移**（migration）是一个个按顺序编号的 SQL 文件，每个文件把表结构从上一版改到下一版。库里有一张**迁移记录表**，记着执行过哪些。部署时，迁移器把还没执行过的按顺序执行一遍。代码和迁移文件一起提交，每台机器、每个环境执行的是同一组文件，表结构就和代码对上了。
+
+这一节的迁移文件放在 `migrations/`，`0001_init.up.sql` 是 2.10 的 `schema.sql` 和 `indexes.sql` 合在一起。文件名里的编号要补零：按字符串排序时，`10_x` 会排在 `2_x` 前面，`0010_x` 不会。
+
+**迁移内容和执行记录要放在同一个事务里。** 先说一个 PostgreSQL 的细节：一次发出的多条语句（用分号隔开，不带参数），本身就作为一个事务执行，中间出错，前面的也撤销（见[协议文档](https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT)）。所以迁移文件整个执行一次，单看文件本身是原子的。问题出在文件执行完、写记录之前：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/half-applied.ts" region="naive"
+```
+
+```bash
+node examples/half-applied.ts
+```
+
+```text title="运行输出"
+第一幕：一次发出的多条语句，中间出错，前面的也被撤销
+   出错：22012 division by zero
+   sessions 里有 0 行
+第二幕：迁移内容执行完、写记录之前，进程被杀
+   迁移进程结束：SIGKILL
+   parts 列：已经加上；执行记录：0 条
+   重新部署，再执行一次：42701 column "parts" of relation "messages" already exists
+```
+
+库已经改了，记录却没有，之后每次部署都会在这里失败，只能手动补记录。把 `begin`、迁移内容、写记录、`commit` 放在同一条连接上依次执行，两件事就一起生效或一起撤销。
+
+还有两点：
+
+- **用校验和发现被改过的文件。** 执行时把文件内容的 SHA-256 一起记下。之后有人改了一个已经执行过的文件，新环境按新文件建表，老环境还是老样子，两边悄悄分叉。迁移器发现校验和对不上就报错，一个迁移都不执行。要改表结构，写一个新的迁移。
+- **有的语句不能放进事务。** 比如 `create index concurrently`（建索引期间不挡写入）：
+
+```text title="运行输出（examples/alter-cost.ts 的最后一行）"
+事务里建索引 concurrently：25001 CREATE INDEX CONCURRENTLY cannot run inside a transaction block
+```
+
+现成的迁移工具通常允许给单个迁移标记「不放进事务」，这一节的迁移器不处理。
+
+### 多个进程同时迁移：咨询锁
+
+服务有 3 台机器，一起启动、一起执行迁移。两个进程都读到「0002 还没执行」，就会都去执行它，后执行的报「已存在」，或者更糟，把回填执行了两遍。
+
+**咨询锁**（advisory lock）是 PostgreSQL 提供的一把「按编号加的锁」：编号的含义由你定，数据库只保证同一个编号同一时刻只有一个会话拿得到，其他会话等着。迁移器约定一个编号，拿到锁才开始做事：
+
+- `pg_advisory_lock(编号)` 是**会话级**的：一直持有到显式解锁或连接断开，事务回滚也不释放。锁挂在连接上，所以加锁、迁移、解锁要在同一条连接上。从连接池借一条连接用到底，解锁之后再还。
+- `pg_advisory_xact_lock(编号)` 是**事务级**的：事务结束自动释放，没有解锁函数。把所有待执行的迁移放进同一个事务的工具（比如下面说的 Drizzle 自带的 `migrate()`）可以用它，代价是一个迁移出错，前面已经成功的也一起撤销。
+
+本节的要求是每个迁移单独一个事务：出错时只撤销出错的那一个，前面已经成功的保留，修好文件后从出错的那个接着做。锁要跨过好几个事务，所以用会话级的 `pg_advisory_lock`。
+- 两种的区别见[显式锁定：咨询锁](https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS)。咨询锁只在一个库里有效（[pg_locks](https://www.postgresql.org/docs/18/view-pg-locks.html) 的说明），两个库用同一个编号互不影响。判题给每条要求建一个新库，所以不会和别的判题抢锁。
+
+顺序很重要：**先拿锁，再读迁移记录。** 后到的进程等锁期间，先到的可能已经把迁移都做完了；拿到锁之后再读，才能看到它做完的结果，发现没什么要做，直接返回。反过来先读后拿锁，等到锁时手里还是过期的列表，又执行一遍。这和 2.10 的「先查再改」是同一个错误。
+
+后到的进程要**等**，不能「抢不到锁就跳过」：它返回之后，应用就开始用新的表结构了，而这时迁移还没执行完。
+
+### 生产环境用现成工具
+
+这一节的迁移器就是 Flyway、Alembic、sqlx 这类工具的核心：按顺序执行、记录、校验和、锁。比如 sqlx 的迁移器在 PostgreSQL 上先 `pg_advisory_lock`、再读已执行的迁移，[对比校验和](https://github.com/launchbadge/sqlx/blob/main/sqlx-core/src/migrate/migrator.rs)，对不上就报错；Flyway 的 [validate](https://documentation.red-gate.com/flyway/reference/commands/validate) 检查已执行的迁移在本地的校验和是否一致；Alembic 的每个迁移脚本里写 [`upgrade()` 和 `downgrade()`](https://alembic.sqlalchemy.org/en/latest/tutorial.html#create-a-migration-script)。
+
+生产环境用这些现成的工具，不用自己写的。它们还处理了这一节没处理的：不放进事务的迁移、多个 schema、已执行的迁移文件被删掉、执行到一半的状态标记、根据 schema 定义生成迁移文件等等。
+
+现成工具之间也有取舍，选之前看清楚。以本地安装的 drizzle-orm 0.45 为例，它自带的 `migrate()`（源码在 `pg-core/dialect.js`）把所有待执行的迁移放进一个事务，按时间戳判断哪些没执行过，不对比已执行文件的哈希，也不加咨询锁。
+
+### down 的真实含义
+
+**down** 是迁移的反方向：`up` 加列，`down` 删列。迁移器的 `down` 撤销最近执行的那个迁移。写得出 down，不等于数据回得来：
+
+```bash
+node examples/irreversible.ts
+```
+
+```text title="运行输出"
+执行：0001_init、0002_add_parts、0003_backfill_parts、0004_drop_content
+v3 写进去的：[{"text":"这只猫：","type":"text"},{"url":"https://example.com/cat.png","type":"image"}]
+撤销：0004_drop_content
+撤销：0003_backfill_parts
+撤销：0002_add_parts
+回到第 ① 步之前，content："这只猫："
+再执行：0002_add_parts、0003_backfill_parts、0004_drop_content
+v3 再读出来：[{"text":"这只猫：","type":"text"}]
+```
+
+新版代码写了一条带图片的消息。一路撤销到加 `parts` 之前，只剩 `content` 一列，图片没有地方放；再执行回来，图片也回不来了。删列、删表、合并数据、有损的类型转换都是这样。所以：
+
+- down 主要用在开发时改错了重来，和上线后**刚执行、还没有新数据写进来**时发现问题。
+- 上线一段时间后发现问题，通常是再写一个新的 up 往前修，而不是往回退。
+- 删数据的迁移执行之前先备份。
+
+### 哪些 alter table 会长时间锁表
+
+`alter table` 默认要拿最强的 ACCESS EXCLUSIVE 锁：拿着它的时候，这张表的读写全都要等。区别在拿多久。下面在 20 万行的 `messages` 上执行几条常见的变更，看表的数据文件编号（`relfilenode`）变没变，变了就是整张表重写了一遍：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/alter-cost.ts" region="measure"
+```
+
+```bash
+node examples/alter-cost.ts
+```
+
+```text title="运行输出（PostgreSQL 18，毫秒数取决于机器）"
+PostgreSQL 18.6，messages 有 20 万行
+   0.5 毫秒  没有重写  alter table messages add column parts jsonb
+   0.4 毫秒  没有重写  alter table messages add column lang text not null default 'zh'
+   0.2 毫秒  没有重写  alter table messages add column seen_at timestamptz default now()
+ 295.9 毫秒  重写了表  alter table messages add column token uuid default gen_random_uuid()
+   0.2 毫秒  没有重写  alter table messages alter column content drop not null
+  20.6 毫秒  没有重写  alter table messages alter column content set not null
+ 303.3 毫秒  重写了表  alter table messages alter column content type jsonb using to_jsonb(content)
+   0.2 毫秒  没有重写  alter table messages drop column lang
+```
+
+和 [ALTER TABLE 文档的说明](https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-NOTES)一致：
+
+- 加列带**非易变**的默认值（常量、`now()`），默认值算一次存在表的定义里，不重写。带**易变**的默认值（`gen_random_uuid()`、`clock_timestamp()`，每行算出来不一样）要重写整张表。
+- 改列的类型通常要重写；只有新旧类型二进制兼容、`USING` 不改内容时才不用。
+- `set not null` 不重写，但要扫一遍全表确认没有空值；有一个能证明不为空的有效 CHECK 约束时可以跳过扫描。
+- `drop column` 只是把列藏起来，很快，空间要等以后的更新慢慢回收。
+
+20 万行重写要 0.3 秒，几千万行就是几分钟，这期间整张表不能读写。
+
+不重写的语句也不是没有风险。它要先**拿到**锁，如果有一个事务正在读这张表、还没结束，它就排队等着；而排在它后面的普通查询，因为和它要的锁冲突，也排在它后面（[pg_locks](https://www.postgresql.org/docs/18/view-pg-locks.html) 的说明：等待的锁请求，冲突对象既包括已持有的锁，也包括正在等的锁）：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/lock-queue.ts" region="queue"
+```
+
+```bash
+node examples/lock-queue.ts
+```
+
+```text title="运行输出（毫秒数取决于机器）"
+PostgreSQL 18.6
+第一幕：一个慢查询还没结束时加列
+[  541 ms] 报表：开了事务，读过 messages，还没结束
+[  742 ms] 迁移：alter table 已发出
+[  945 ms] 普通请求：select 已发出
+[  947 ms] 在等锁：alter table messages add column parts jsonb（Lock / relation）
+[  947 ms] 在等锁：select count(*) from messages where session_i（Lock / relation）
+[ 1948 ms] 报表：结束事务
+[ 1951 ms] 迁移：加列完成
+[ 1952 ms] 普通请求：读到了
+第二幕：加上 lock_timeout，等不到锁就放弃，不挡住别人
+[ 2456 ms] 迁移：55P03 canceling statement due to lock timeout
+[ 2457 ms] 普通请求：读到了，用了 1 毫秒
+```
+
+一条 0.5 毫秒的加列，让一个普通的 `select` 等了 1 秒。报表事务要是开了 10 分钟，整个服务就停 10 分钟。办法是迁移前设 [`lock_timeout`](https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-LOCK-TIMEOUT)：等锁超过这个时间就报 55P03 放弃，过一会儿再试，而不是一直挡着别人：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/lock-queue.ts" region="lock-timeout"
+```
+
+### 不停机变更：先加、再回填、最后删
+
+部署新版本时，新旧两版代码会同时在线一段时间：滚动发布是一台台换的，有的机器已经是新代码，有的还是旧的。表结构的每一次变更，都要让这时在线的两版代码都能正常读写。把 `content`（文字）换成 `parts`（数组）一步改完做不到：改完的那一刻，旧代码还在读写 `content`。
+
+拆成三步。`src/versions/` 里有三版代码，读写的都是消息：
+
+- **v1 旧版**：只读写 `content`。
+- **v2 过渡版**：写的时候两列都写（`content` 写各段文字连起来的结果），读的时候优先读 `parts`，为空时退回 `content`。
+- **v3 新版**：只读写 `parts`。
+
+<Figure
+  name="stage-2/2-11-orm-migrations/expand-contract"
+  alt="时间线图，标题：三步变更，把 content 换成 parts；每一步执行时，正在运行的两版代码都能读写。上方三个迁移标记从左到右：① 先加（加 parts 列，content 改成可空）、② 回填（parts 为空的行按 content 补上）、③ 最后删（删 content 列，parts 不能为空），各自向下引一条虚线，把时间分成四段。线上代码一栏：v1 旧版（只读写 content）从第一段持续到第二段末尾，跨过 ①；v2 过渡版（两列都写，读 parts，为空时退回 content）从第二段持续到第三段末尾，跨过 ②；v3 新版（只读写 parts）从第三段持续到最后，跨过 ③。messages 表一栏四段依次是：content 不能为空；content 可空、parts 可空、旧版写的行为空；content 可空、parts 可空、每一行都有；parts 不能为空。同时在线一栏四段依次是：v1；v1 和 v2；v2 和 v3；v3。读图：① 之后 v2 才能上线；v1 全部下线后才回填、上线 v3；v2 全部下线后才执行 ③。"
+  caption="图 2　三步变更：每一步执行时，哪两版代码同时在线"
+/>
+
+- **① 先加**：加 `parts` 列，不带默认值、可以为空；同时把 `content` 改成可以为空。两条都不重写表。这时 v1 照常运行，v2 开始上线：v1 写的行 `parts` 为空，v2 据此退回去读 `content`；v2 写的行两列都有，v1 读得到文字。`content` 改成可空是给后面的 v3 准备的，它不写 `content`。
+- **② 回填**：v1 全部下线后，把 `parts` 为空的行按 `content` 补上，包括 ① 之后 v1 还在线时写进来的行。之后 v3 开始上线：v3 只读 `parts`，所以要先回填。表很大时，回填要分批做，每批一个小事务，不要一条 `update` 锁住几千万行。
+- **③ 最后删**：v2 全部下线后，删掉 `content`，`parts` 改成不能为空。这时只有 v3 在读写。
+
+每一步都是一个迁移，中间隔着一次部署。三步之间可以隔几天。
+
+## 动手写
+
+练习的文件：
+
+- `src/queries.ts`：会话列表 `listSessionsWithMessages(db, ownerId)`，起始代码是 N+1。
+- `src/migrate.ts`：迁移器，`migrateUp`、`migrateDown`、`migrationStatus`。读迁移文件的 `loadMigrations` 已经写好。
+- `migrations/`：已经有 `0001_init` 的 up 和 down，要加三步变更的三个迁移。
+- 不用改的：`src/schema.ts`、`src/db.ts`（Drizzle 的表定义和连接，上面讲过）；`src/cli.ts`（命令行入口）；`src/versions/`（v1、v2、v3 三版代码，判题用课程里的那份）。
+
+读迁移文件的部分：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/solution/src/migrate.ts" region="load"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.11" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.11" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（9 条）：
+  ✗ 按文件名顺序执行全部迁移，再执行一次什么都不做
+  ✗ 迁移中途出错：它的改动全部撤销、不留记录；修好文件后再执行，从出错的那个接着做
+  ✗ 已经执行过的迁移文件被改动后，migrateUp 报错并指出是哪个文件，一个迁移都不执行
+  ✗ 两个进程同时执行 migrateUp：每个迁移只执行一次，两个都等迁移做完才返回，结束后不留着锁
+  ✗ down 撤销最近一个迁移，回到上一版：数据还在、能正常读写，可以再 up 回来；没有 down 文件时报错，什么都不改
+  ✗ 会话列表最多发 2 条 SQL，不随会话个数增加（不是 N+1）
+  ✗ 第 ① 步（先加）之后，旧版 v1 和过渡版 v2 同时读写，彼此写的消息都能正确读出
+  ✗ 第 ② 步（回填）之后，过渡版 v2 和只认 parts 的新版 v3 同时读写，旧版写的消息 v3 也能读出
+  ✗ 第 ③ 步（最后删）之后 content 列没有了、parts 不能为空，新版 v3 正常读写；撤销第 ③ 步后过渡版 v2 照常读写
+
+已满足的要求（1 条）：
+  ✓ 会话列表结果正确：只有这个用户的会话，会话和消息的顺序、字段、时间格式都对
+```
+
+判题怎么检查：
+
+- 迁移器用判题自带的几组迁移文件，每条要求一个新库。
+- 「两个进程同时执行」真的启动两个子进程。为了不靠运气，判题先用另一条连接锁住一行数据，先拿到咨询锁的进程执行到第二个迁移时会卡在这行上；等两个进程都卡在锁上（一个等这行、一个等咨询锁），再放开。
+- 三步变更不经过你的 `migrate.ts`：判题逐个执行你写的迁移文件，每一步之后让对应的两版代码各写一条、再读出全部比较。
+
+### 第 1 步：用关系查询改掉 N+1
+
+`src/schema.ts` 里已经声明了会话和消息的关系，`src/db.ts` 创建 Drizzle 实例时传了 `schema`，`db.query.sessions` 才可以用：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/solution/src/db.ts" region="create-db"
+```
+
+把 `src/queries.ts` 里的 `listSessionsWithMessages` 换成：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/solution/src/queries.ts" region="list"
+```
+
+- `where`、`orderBy` 的写法和 `db.select()` 一样。`with` 里的 `messages` 是 `relations()` 里起的名字，它也可以带 `orderBy`。
+- 子查询的 `orderBy` 不能省：不写时 `json_agg` 按扫描到的顺序拼，和插入顺序有关，判题会发现顺序不对。
+- 顶部的 `import` 不用改：`asc`、`desc`、`eq` 和两张表都还在用。
+
+也可以不用关系查询：先查会话，再用 `inArray(messages.sessionId, ids)` 一次查出全部消息，在 JavaScript 里按 `sessionId` 分组。注意会话列表为空时不用再查消息。
+
+判题结果：10 条中满足 2 条，新满足的是「会话列表最多发 2 条 SQL，不随会话个数增加（不是 N+1）」。
+
+### 第 2 步：记录执行过的迁移
+
+现在的 `migrateUp` 每次把所有文件从头执行一遍：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/steps/step1/src/migrate.ts" region="up"
+```
+
+把文件顶部的 `import type { Pool } from 'pg';` 改成 `import type { Pool, PoolClient } from 'pg';`，然后在 `loadMigrations` 后面加上建记录表、读记录的函数：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/steps/step2/src/migrate.ts" region="applied"
+```
+
+`migrateUp` 整个换成：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/steps/step2/src/migrate.ts" region="up"
+```
+
+- 先检查所有已执行迁移的校验和，全部通过才开始执行。边检查边执行的话，被改过的文件排在后面时，前面的已经执行了。
+- `begin` 之后的迁移内容和写记录，必须是同一个 `client`。用 `pool.query` 的话，每次可能借到不同的连接，`begin` 开在一条连接上，迁移内容执行在另一条上，事务就不起作用了。
+- 出错时先 `rollback`，再把错误包一层抛出去，`cause` 里留着数据库的原始错误，报错信息里写清是哪个文件。
+
+`migrationStatus` 连同它上面的 `MigrationStatus` 接口一起换成：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/examples/steps/step2/src/migrate.ts" region="status"
+```
+
+判题结果：10 条中满足 5 条，新满足的是：
+
+- 按文件名顺序执行全部迁移，再执行一次什么都不做
+- 迁移中途出错：它的改动全部撤销、不留记录；修好文件后再执行，从出错的那个接着做
+- 已经执行过的迁移文件被改动后，migrateUp 报错并指出是哪个文件，一个迁移都不执行
+
+### 第 3 步：咨询锁和 down
+
+在 `appliedMigrations` 后面加上加锁的函数：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/solution/src/migrate.ts" region="lock"
+```
+
+解锁放在内层的 `finally` 里：迁移出错时也要解锁，解锁之后才 `release()`。连接还回池里时还拿着锁的话，这条连接下次被谁借走，谁就拿着这把锁，别的进程永远等不到。
+
+`migrateUp` 改成在锁里做事，借连接的事交给 `withMigrationLock`：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/solution/src/migrate.ts" region="up"
+```
+
+读记录的 `appliedMigrations` 放在拿到锁之后。
+
+把 `migrateDown` 换成：
+
+```ts file="../../../../lessons/stage-2/2-11-orm-migrations/solution/src/migrate.ts" region="down"
+```
+
+- `findLast` 找文件顺序里最后一个已执行的迁移。
+- 没有 down 文件时直接报错，什么都不改；down 的内容和删记录同样放在一个事务里。
+
+判题结果：10 条中满足 7 条，新满足的是：
+
+- 两个进程同时执行 migrateUp：每个迁移只执行一次，两个都等迁移做完才返回，结束后不留着锁
+- down 撤销最近一个迁移，回到上一版：数据还在、能正常读写，可以再 up 回来；没有 down 文件时报错，什么都不改
+
+想在命令行里试自己的迁移器：在仓库根目录运行 `node packages/lesson-kit/src/services/cli.ts postgres` 起一个临时实例，第一行输出就是连接地址（带随机密码，每次都不同），按 Ctrl+C 结束时实例和数据一起清理。再开一个终端：
+
+```bash
+cd workspace/2.11
+DATABASE_URL='<上一步输出的地址>' node src/cli.ts up
+DATABASE_URL='<上一步输出的地址>' node src/cli.ts status
+```
+
+### 第 4 步：三步变更
+
+在 `migrations/` 里加三个迁移，按顺序编号。每个都要有 `.up.sql`，第 ③ 步还要有 `.down.sql`。
+
+第 ① 步，`0002_add_parts.up.sql`：
+
+```sql file="../../../../lessons/stage-2/2-11-orm-migrations/solution/migrations/0002_add_parts.up.sql"
+```
+
+第 ② 步，`0003_backfill_parts.up.sql`：
+
+```sql file="../../../../lessons/stage-2/2-11-orm-migrations/solution/migrations/0003_backfill_parts.up.sql"
+```
+
+第 ③ 步，`0004_drop_content.up.sql`：
+
+```sql file="../../../../lessons/stage-2/2-11-orm-migrations/solution/migrations/0004_drop_content.up.sql"
+```
+
+第 ③ 步的 `0004_drop_content.down.sql`：
+
+```sql file="../../../../lessons/stage-2/2-11-orm-migrations/solution/migrations/0004_drop_content.down.sql"
+```
+
+`jsonb_array_elements(parts) with ordinality` 把数组展开成行，并带上序号；只取 `type` 是 `text` 的段，按序号连起来。图片拼不成文字，所以撤销第 ③ 步时，`content` 里只有文字；但 `parts` 还在，v2 读的是 `parts`，图片不丢。
+
+第 ③ 步的 `set not null` 要扫一遍全表确认没有空值，扫描期间一直持有 `ACCESS EXCLUSIVE` 锁，读写都被挡住。练习里的表很小，判题也不要求；表很大时这样拆：
+
+```sql file="../../../../lessons/stage-2/2-11-orm-migrations/examples/not-null-big-table.sql"
+```
+
+- 加 CHECK 约束时带 `not valid`：只管以后写入的行，不检查已有的行。要拿 `ACCESS EXCLUSIVE` 锁，但不扫表，一瞬间就结束。
+- `validate constraint` 检查已有的行，要扫全表，只拿 `SHARE UPDATE EXCLUSIVE` 锁，不挡普通的读写。它和上一句要分在两个迁移里：本节的迁移器一个迁移一个事务，上一句的锁要到事务提交才放。
+- `set not null` 还是要 `ACCESS EXCLUSIVE` 锁，但已经有一个有效的 CHECK 约束证明没有空值，它跳过扫描，一瞬间就结束；之后 CHECK 约束就多余了，同一个迁移里删掉。
+
+依据见 [ALTER TABLE 文档](https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-SET-DROP-NOT-NULL)的 `SET NOT NULL` 和 [`VALIDATE CONSTRAINT`](https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-DESC-VALIDATE-CONSTRAINT) 两节。
+
+参考答案里还有 `0002_add_parts.down.sql` 和 `0003_backfill_parts.down.sql`，判题不检查，原理里「down 的真实含义」的示例用到了它们。
+
+判题结果：10 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 会话列表结果正确 | 1 / 10 |
+| 第 1 步 | 会话列表不是 N+1 | 2 / 10 |
+| 第 2 步 | 顺序执行和记录；出错撤销；校验和 | 5 / 10 |
+| 第 3 步 | 两个进程同时执行；down | 7 / 10 |
+| 第 4 步 | 三步变更的每一步 | 10 / 10 |
+
+### 看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.11 --mine" />
+
+示例起一个临时的 PostgreSQL，分四幕：用你的迁移器执行两次；两个进程同时执行；三步变更每一步之后两版代码各写一条、再读全部；会话列表发了几条 SQL。
+
+```text title="运行输出（第二、三幕）"
+② 两个进程同时执行 migrateUp
+   进程 A：{"ok":true,"applied":["0001_init","0002_add_parts","0003_backfill_parts","0004_drop_content"]}
+   进程 B：{"ok":true,"applied":[]}
+③ 三步变更：每一步之后，同时在线的两版代码各写一条、再读全部
+   0001：建表，旧版 v1 写了「最早的消息」
+   第 ① 步之后（0002_add_parts.up.sql）：
+      v1、v2 各写了一条
+      v1 读到：最早的消息｜v1 写的｜v2 写的
+      v2 读到：最早的消息｜v1 写的｜v2 写的
+   第 ② 步之后（0003_backfill_parts.up.sql）：
+      v2、v3 各写了一条
+      v2 读到：最早的消息｜v1 写的｜v2 写的｜v2 写的｜v3 写的
+      v3 读到：最早的消息｜v1 写的｜v2 写的｜v2 写的｜v3 写的
+   第 ③ 步之后（0004_drop_content.up.sql）：
+      v3 写了一条
+      v3 读到：最早的消息｜v1 写的｜v2 写的｜v2 写的｜v3 写的｜v3 写的
+```
+
+哪个进程先拿到锁每次可能不同，后拿到的那个返回空数组。
+
+## 常见错误
+
+<Callout type="warning" title="重新部署时报 column … already exists，记录表里却没有这个迁移">
+  迁移内容执行完、写记录之前进程被杀了，两件事不在同一个事务里。`pool.query('begin')` 再 `pool.query(迁移内容)` 也一样：连接池同时在服务别的请求时，前后两次 `pool.query` 不一定落在同一条连接上。在 `pool.connect()` 借到的同一条连接上依次执行 `begin`、迁移内容、写记录、`commit`，出错时 `rollback`。示例 `examples/half-applied.ts` 能复现；判题会在写记录那一步杀掉执行迁移的进程，再检查库里有没有留下改动。
+</Callout>
+
+<Callout type="warning" title="迁移报错之后，库里留下了一半的改动">
+  把迁移文件按分号拆成一句句执行，又没有放进事务，出错之前的那几句已经生效。整个文件一次执行，并放在 `begin` 和 `commit` 之间。
+</Callout>
+
+<Callout type="warning" title="几台机器同时启动，有一台报 duplicate key 或「已存在」">
+  先读迁移记录、再拿锁（或者建记录表、读记录在锁外面），拿到锁时手里的列表已经过期。拿到咨询锁之后再建记录表、读记录、执行。
+</Callout>
+
+<Callout type="warning" title="一个进程迁移完了，另一个进程的迁移一直卡着不动">
+  加了会话级的咨询锁却没解锁，连接还回池里时还拿着锁，要等这条连接断开才会释放。解锁放在 `finally` 里，解锁之后再 `release()`。
+</Callout>
+
+<Callout type="warning" title="加列之后，新版读旧消息读出来是空数组">
+  第 ① 步加 `parts` 时带了 `not null default '[]'`，旧版写的行 `parts` 不再为空，新版就不退回去读 `content` 了。加列时不带默认值，让「为空」表示「这行还是旧格式」。
+</Callout>
+
+<Callout type="warning" title="回填之后，新版写消息报 null value in column content">
+  第 ① 步没有把 `content` 改成可以为空，只写 `parts` 的新版插入时违反了非空约束。在第 ① 步就执行 `alter column content drop not null`。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`0003_add_index.up.sql` 上周已经在生产库执行过。今天发现索引名拼错了，直接改了这个文件里的索引名再部署。用这一节的迁移器，会发生什么？"
+  options={['迁移器看到记录表里已经有 0003，直接跳过它；生产库里还是旧的索引名，部署日志里也没有任何提示', '迁移器报错指出 0003 被改过，一个迁移都不执行；应该把文件改回去，另写一个迁移去改索引名', '迁移器重新执行 0003，生产库里同时有新旧两个索引', '迁移器先执行 0003 的 down 再执行新的 up，索引名被改过来']}
+  answer={2}
+  explanation="执行过的迁移，迁移器比对记下的校验和，对不上就报错，什么都不执行。已经执行过的文件不能改：新环境会按新文件建表，老环境还是老样子。要改表结构就写一个新的迁移。迁移器不会自己去执行 down。"
+/>
+
+<Quiz
+  type="single"
+  question="迁移器的 `migrateUp` 先读出迁移记录，再调用 `pg_advisory_lock` 等锁，拿到锁后按读到的列表执行。两台机器同时启动，会怎样？"
+  options={['后拿到锁的那台按过期的列表又执行一遍，报「已存在」或者把回填执行两次', '两台都正常：咨询锁保证同一时刻只有一个进程在迁移，后到的那台拿到锁时迁移已经做完，不会再执行', '后到的那台会一直等不到锁，因为先到的那台没有释放', '两台会死锁，PostgreSQL 报 40P01，其中一台自动重试']}
+  answer={1}
+  explanation="锁保证的是两台不会同时执行，但后拿到锁的那台在等锁之前就读好了列表，那时先到的还没执行，列表里全是待执行。拿到锁之后再读记录，才能看到先到的执行完的结果。"
+/>
+
+<Quiz
+  type="single"
+  question="在 PostgreSQL 18 上，`messages` 表有几千万行。下面哪条 `alter table` 会把整张表重写一遍？"
+  options={['add column parts jsonb', 'add column created_on date not null default current_date', 'add column token uuid default gen_random_uuid()', 'alter column content drop not null']}
+  answer={3}
+  explanation="gen_random_uuid() 是易变函数，每行算出来不同，只能逐行写进去，要重写整张表。常量和 current_date 这类非易变的默认值算一次存在表的定义里，不重写；不带默认值的加列和 drop not null 只改定义。"
+/>
+
+<Quiz
+  type="single"
+  question="一条 `alter table messages add column parts jsonb` 单独执行只要 1 毫秒，可上线执行时所有读消息的请求都卡了 40 秒。最可能的原因和改法是？"
+  options={['加列时 PostgreSQL 把整张表重写了一遍，几千万行要几十秒；改成先建一张新表、复制数据、再改名', '加列会锁住每一行，行越多越慢；改成分批加列', '表上的索引太多，加列要逐个重建索引；先删掉索引再加列', '有个事务正读着这张表没结束，加列在排队等锁，后来的查询排在它后面；设 lock_timeout，等不到锁就放弃、过会儿再试']}
+  answer={4}
+  explanation="不带默认值的加列不重写表，本身很快。但它要先拿到 ACCESS EXCLUSIVE 锁，前面有事务读着这张表时就要等；它在等的时候，后来的普通查询和它冲突，也排在它后面。lock_timeout 让它等不到就报 55P03 放弃，不挡着别人。"
+/>
+
+<Quiz
+  type="multi"
+  question="把 content 换成 parts 的第 ① 步执行时，旧版 v1 和过渡版 v2 同时在线（v2 读 parts，为空时退回 content）。下面哪些写法会让其中一版读错或写不进去？"
+  options={["add column parts jsonb not null default '[]'", 'add column parts jsonb，再 alter column content drop not null', '加列之后紧接着执行一次回填，把已有的行都补上 parts', '加 parts 的同时 drop column content']}
+  answer={[1, 4]}
+  explanation="带默认值 '[]' 时，v1 写进来的行 parts 不为空，v2 不再退回 content，读出空数组。删掉 content 时 v1 立即出错。在第 ① 步顺带回填不会读错，只是 v1 之后写的行 parts 仍为空，第 ② 步还得再补一次。"
+/>
+
+<Quiz
+  type="single"
+  question="会话列表用 Drizzle 先查出会话，再在 `for` 循环里 `await db.select().from(messages).where(eq(messages.sessionId, s.id))`。下面哪种改法能让 SQL 条数不再随会话个数增加？"
+  options={['给 messages.session_id 加索引', '把循环改成 Promise.all，让每个会话的查询同时发出，总耗时只剩最慢的那一条', '用 inArray 一次查出这些会话的全部消息，再按 sessionId 分组', '给 drizzle() 打开 logger: true']}
+  answer={3}
+  explanation="索引让每条查询更快，但条数不变；Promise.all 让 N 条查询同时发出，条数还是 1 + N，还会一下占满连接池；logger 只是让你看见问题。inArray 把 N 条合成 1 条，总共 2 条。"
+/>
+
+<Quiz
+  type="single"
+  question="三步变更都执行完后，v3 写了几条带图片的消息。这时发现问题，连续执行三次 down 回到第 ① 步之前，再执行 up 回来。那几条消息的图片会怎样？"
+  options={['原样恢复：down 和 up 是一对，执行回来就和原来一样', '丢了：撤销第 ① 步删掉了 parts，图片只存在那一列里；只剩文字留在 content', '还在：PostgreSQL 的 drop column 只是把列藏起来，数据还留在磁盘上，再加回同名的列时会重新看到它们', 'down 会报错拒绝执行，因为 parts 里有 content 表示不了的数据']}
+  answer={2}
+  explanation="撤销第 ① 步要删 parts，图片只存在 parts 里，content 只能留下文字。之后再加回 parts，回填用的是 content，图片回不来。drop column 只是把列藏起来，但重新 add column 是一列新的列，看不到旧数据。down 的 SQL 能执行，不代表数据可逆。"
+/>
+
+## 练习
+
+在 `workspace/2.11` 里按「动手写」改 `src/queries.ts`、`src/migrate.ts`，在 `migrations/` 里加三步变更。判题会检查 10 条要求：
+
+- 按文件名顺序执行全部迁移，再执行一次什么都不做
+- 迁移中途出错：它的改动全部撤销、不留记录；修好文件后再执行，从出错的那个接着做
+- 已经执行过的迁移文件被改动后，migrateUp 报错并指出是哪个文件，一个迁移都不执行
+- 两个进程同时执行 migrateUp：每个迁移只执行一次，两个都等迁移做完才返回，结束后不留着锁
+- down 撤销最近一个迁移，回到上一版：数据还在、能正常读写，可以再 up 回来；没有 down 文件时报错，什么都不改
+- 会话列表结果正确：只有这个用户的会话，会话和消息的顺序、字段、时间格式都对
+- 会话列表最多发 2 条 SQL，不随会话个数增加（不是 N+1）
+- 第 ① 步（先加）之后，旧版 v1 和过渡版 v2 同时读写，彼此写的消息都能正确读出
+- 第 ② 步（回填）之后，过渡版 v2 和只认 parts 的新版 v3 同时读写，旧版写的消息 v3 也能读出
+- 第 ③ 步（最后删）之后 content 列没有了、parts 不能为空，新版 v3 正常读写；撤销第 ③ 步后过渡版 v2 照常读写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.11" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.11" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.11" />
+
+<Note>判题和示例会自动起一个临时的 PostgreSQL，结束时清理，不碰你自己的数据库。没有找到 PostgreSQL 时，命令会说明三种解决办法。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 第 ② 步的回填改成分批：每次只更新 1000 行（`where id in (select id from messages where parts is null limit 1000)`），每批一个事务，直到改到 0 行。想一想：这样的回填还适合放在迁移文件里吗？
+2. `migrationStatus` 再加一种状态 `missing`：记录表里有、目录里却没有对应文件的迁移。
+
+## 小结
+
+- ORM 和查询构建器替你拼 SQL、转换列名和类型、给出类型提示；表结构以迁移为准，索引、事务边界和 N+1 还是自己的事。
+- 用查询日志发现 N+1：同一个形状的语句、参数在变、连续出现很多次。用关系查询或 inArray 让条数不随列表长度增加。
+- 迁移器：按文件名顺序执行，迁移内容和执行记录在同一个事务里，用校验和发现被改过的文件，拿到咨询锁之后再读记录。生产环境用现成工具，原理相同。
+- `alter table` 要 ACCESS EXCLUSIVE 锁：重写表的变更锁得久，不重写的也会排队挡住后面的查询，迁移前设 `lock_timeout`。
+- 不兼容的变更拆成先加、再回填、最后删，每一步只让同时在线的两版代码都能读写。
+- down 写得出来不等于数据回得来；上线后的问题通常往前修，删数据前先备份。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'PostgreSQL 文档：ALTER TABLE 的 Notes（哪些变更会重写表）', href: 'https://www.postgresql.org/docs/18/sql-altertable.html#SQL-ALTERTABLE-NOTES' },
+    { title: 'PostgreSQL 文档：咨询锁', href: 'https://www.postgresql.org/docs/18/explicit-locking.html#ADVISORY-LOCKS' },
+    { title: 'PostgreSQL 文档：pg_locks（咨询锁只在一个库里有效、锁的等待）', href: 'https://www.postgresql.org/docs/18/view-pg-locks.html' },
+    { title: 'PostgreSQL 文档：lock_timeout', href: 'https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-LOCK-TIMEOUT' },
+    { title: 'PostgreSQL 文档：一次发出的多条语句作为一个事务执行', href: 'https://www.postgresql.org/docs/18/protocol-flow.html#PROTOCOL-FLOW-MULTI-STATEMENT' },
+    { title: 'Drizzle 文档：Overview', href: 'https://orm.drizzle.team/docs/overview' },
+    { title: 'Drizzle 文档：Logging', href: 'https://orm.drizzle.team/docs/goodies#logging' },
+    { title: 'Drizzle 文档：关系查询从 v1 升级到 v2（0.x 与 1.0 的写法差别）', href: 'https://orm.drizzle.team/docs/relations-v1-v2' },
+    { title: 'Kysely', href: 'https://kysely.dev/' },
+    { title: 'Prisma 文档：What is Prisma ORM?', href: 'https://www.prisma.io/docs/orm/overview/introduction/what-is-prisma' },
+    { title: 'Flyway 文档：validate', href: 'https://documentation.red-gate.com/flyway/reference/commands/validate' },
+    { title: 'Alembic 教程：Create a Migration Script', href: 'https://alembic.sqlalchemy.org/en/latest/tutorial.html#create-a-migration-script' },
+    { title: 'sqlx 源码：迁移器（加锁、读记录、比对校验和的顺序）', href: 'https://github.com/launchbadge/sqlx/blob/main/sqlx-core/src/migrate/migrator.rs' },
+  ]}
+/>

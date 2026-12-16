@@ -31,12 +31,12 @@ const ERROR_PREFIX = '[remark-lesson-code]';
 const META_ATTRIBUTE = /(?:^|\s)([\w-]+)=(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s]+))(?=\s|$)/g;
 
 /**
- * 区域标记的候选行：`// region 名字` / `# region 名字` 及对应的 endregion，`region` 前可带 `#`。
+ * 区域标记的候选行：`// region 名字`、`# region 名字`、`-- region 名字`（SQL）及对应的 endregion，`region` 前可带 `#`。
  * 名字取到行尾（去掉首尾空白），可以是中文、可以含空格，如「SSE 格式」。
  * 候选行只有成对出现（同名的 region 与 endregion，嵌套正确）才算标记，
  * 落单的行按普通注释处理，所以「# region 选择要看部署文档」这类注释不会被误删。
  */
-const MARKER_CANDIDATE = /^\s*(?:\/\/|#)\s*#?\s*(end)?region\s+(\S(?:.*\S)?)\s*$/;
+const MARKER_CANDIDATE = /^\s*(?:\/\/|#|--)\s*#?\s*(end)?region\s+(\S(?:.*\S)?)\s*$/;
 
 const LINES_PATTERN = /^(\d+)(?:-(\d*))?$/;
 

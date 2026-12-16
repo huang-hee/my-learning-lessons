@@ -1,0 +1,669 @@
+---
+lesson: '2.13'
+language: typescript
+goals:
+  - 说清至少一次和至多一次的区别，以及为什么只能做到「重复投递、只生效一次」，做不到「恰好投递一次」
+  - 写出用 PostgreSQL 做的任务队列：用 for update skip locked 领任务，租约到期重新可领，用令牌挡住过期的消费者，失败后指数退避重试，次数用完进死信
+  - 写出消费循环：处理期间定时续租，关闭时等手上的任务做完，出错的任务不拖住整个队列
+  - 写出幂等的处理函数：幂等记录和业务写入在同一个事务里，入队和业务写入在同一个事务里；说清发件箱解决什么问题
+  - 判断一个场景用 PostgreSQL 做队列，还是用 BullMQ、RabbitMQ、Kafka
+prerequisites:
+  - '2.10'
+---
+
+<Note>这一节比前面难在：要想的不是代码怎么跑通，而是进程可能死在任意一行、同一件事可能被做两遍时，结果还对不对。每一种失败都先运行示例看到现象，再看修法。建议留 4～5 小时。</Note>
+
+## 为什么需要
+
+新建会话后要自动生成一个标题：把前几条消息发给模型，让它概括成一句话，再扣用户 1 次额度。
+
+- 放在请求里做，用户要多等 3 秒才看到会话建好。
+- 放到内存里异步做，请求立刻返回；可服务一发版重启，还没做完的就没了：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/in-memory.ts" region="in-memory"
+```
+
+```bash
+cd lessons/stage-2/2-13-job-queue-idempotency
+node examples/in-memory.ts
+```
+
+```text title="运行输出"
+   服务进程：收下 ses_1，立刻返回
+   服务进程：收下 ses_2，立刻返回
+   服务进程：收下 ses_3，立刻返回
+   服务进程：收下 ses_4，立刻返回
+   服务进程：收下 ses_5，立刻返回
+   服务进程：做完 ses_1
+   服务进程：做完 ses_2
+服务进程重启了：收下 5 个，做完 2 个，3 个再也不会做了
+```
+
+- 把任务存进数据库，失败了重试，就不会丢了。可重试又带来新问题：模型其实已经回复了，只是写结果时超时，重试又调了一次模型，扣了两次额度。
+
+这一节写一个存在 PostgreSQL 里的任务队列、一个消费者，和一个重复执行也只生效一次的处理函数。后面 2.19 的 `Idempotency-Key` 就是这里的幂等，用在 HTTP 接口上。
+
+## 原理
+
+### 队列解决什么问题
+
+**任务队列**：请求只负责把「要做的事」记下来（入队），由另一个进程（**消费者**）取出来慢慢做。它解决三件事：
+
+- **和请求解耦**：请求不用等慢活做完。
+- **削峰**：一下子来了 1 万个任务，消费者按自己的速度做，不会把模型接口或数据库打垮。
+- **重试**：失败了过一会儿再做，次数用完就放进**死信**（单独存起来等人看），不丢。
+
+这一节的任务存在 `jobs` 表里（`queue.sql`），每个任务一行。先用到的几列：
+
+| 列 | 存什么 |
+| --- | --- |
+| `kind`、`payload` | 任务类型和参数，消费者按 `kind` 找处理函数 |
+| `status` | `queued` 排队中、`running` 被领走、`done` 完成、`dead` 进了死信 |
+| `priority`、`run_at` | 数字大的先做；`run_at` 之后才能被领，延迟任务和退避重试都靠它 |
+| `attempts`、`max_attempts` | 被领走过几次；到上限还没成功就进死信 |
+| `last_error` | 最后一次失败的原因 |
+
+表里还有 `lease_token`、`lease_until` 两列，后面「租约」一节讲。
+
+### 至少一次、至多一次
+
+消费者处理一个任务，有两件事：做，和告诉队列「做完了」（确认）。进程可能死在两件事之间，所以先后顺序决定了会出什么错。[Kafka 文档](https://kafka.apache.org/44/design/design/#message-delivery-semantics)对这几种保证的定义：
+
+| 顺序 | 死在中间时 | 叫法 |
+| --- | --- | --- |
+| 先确认，再做 | 任务丢了，不会再做 | 至多一次：可能丢，不会重复 |
+| 先做，再确认 | 任务回到队列，再做一遍 | 至少一次：不会丢，可能重复 |
+
+至少一次是常用的选择：丢了的任务找不回来，重复的可以想办法让它没有副作用。
+
+**恰好一次**呢？「做」和「确认」是两件事，中间总可能断，消费者没法同时完成两件。Kafka 提供的恰好一次，限于在 Kafka 自己的主题之间读、处理、再写；写到外部系统要[那个系统配合](https://kafka.apache.org/44/design/design/#message-delivery-semantics)。我们的处理函数要写 PostgreSQL、调模型，做不到恰好投递一次，只能做到：**任务可能投递多次，但只生效一次**。让它只生效一次的办法是**幂等**，后面讲。
+
+### 领任务：for update skip locked
+
+多个消费者同时领任务，最直接的写法是先 `select` 找到第一个排队中的任务，再 `update` 把它改成 `running`。这是 2.10 讲过的「先查再改」：两个消费者在同一时刻查到同一个任务，都改成了 `running`，各做一遍。
+
+办法是在找的时候锁住选中的行。`select … for update` 锁住选中的那一行，另一个消费者要等它；加上 `skip locked`，另一个消费者不等，直接跳过被锁住的行，去拿下一个：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/skip-locked.ts" region="compare"
+```
+
+[PostgreSQL 文档](https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE)说，跳过锁住的行看到的数据不完整，不适合一般的查询，但正适合多个消费者从一张「像队列一样的表」里取任务。
+
+再把「找」和「改」合成一条语句：子查询选中并锁住第一个排队中的任务，外层的 `update` 把它改成 `running`、次数加 1。两个消费者同时执行这一条：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/skip-locked.ts" region="claim"
+```
+
+```bash
+node examples/skip-locked.ts
+```
+
+```text title="运行输出（最后一段谁领到哪个，每次可能不同）"
+for update：
+   消费者 A 选中：任务 1（事务没结束，这一行还锁着）
+   消费者 B 选中：等了 1 秒还没返回，在等 A 的行锁
+for update skip locked：
+   消费者 A 选中：任务 1（事务没结束，这一行还锁着）
+   消费者 B 选中：任务 2
+一条 update 领任务，两个消费者同时领：
+   消费者 A 领到：任务 1；消费者 B 领到：任务 2
+```
+
+注意 `skip locked` 和「先查再改」不能拆开用：单独执行一条带 `for update skip locked` 的 `select`，没有包在事务里，语句一结束锁就释放了，再发的 `update` 和没加锁一样。
+
+### 租约：消费者死了，任务怎么回来
+
+任务改成 `running` 之后，领走它的消费者可能被杀、断电，再也不会回来报告结果。数据库看不到进程，只能约定一个期限：**租约**（Amazon SQS 叫[可见性超时](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html)）。领走时记下 `lease_until = 现在 + 30 秒`，到期还没完成，就当它死了，任务放回队列。放回去之前看一下次数，用完了直接进死信，否则一个每次都让消费者崩溃的任务会被无限次重新领走。
+
+两个配套：
+
+- **续租**（心跳）：任务本来就要做很久的，消费者处理期间每隔一段时间（比租约短得多）把 `lease_until` 往后推，别人就不会以为它死了。
+- **令牌**：每次领取生成一个随机令牌，`complete`、`extend`、`fail` 的条件里都带上它。A 只是卡了 40 秒，醒来时任务已经被 B 领走，A 带着旧令牌来标记完成，改到 0 行，不会把 B 正在做的任务标成完成。
+
+<Figure
+  name="stage-2/2-13-job-queue-idempotency/lease-recovery"
+  alt="时序图，标题：消费者崩溃后，任务怎么回到队列；租约 30 秒，消费者每 10 秒续一次。参与者从左到右：消费者 A、PostgreSQL 的 jobs 表、消费者 B。1：第 0 秒 A 执行 claim，得到令牌 t1，租约到第 30 秒。2：第 10 秒 A 执行 extend(t1)，租约延长到第 40 秒。红色注释：第 15 秒 A 被杀，没完成，也没报告失败。3：第 20 秒 B 执行 claim，领不到，因为租约没到期。4：第 40 秒 B 执行 claim，先把租约到期的放回队列，再领，得到令牌 t2，第 2 次。注释：假如 A 只是卡住了、没死，它带着 t1 来 complete，令牌对不上，改 0 行，不会覆盖 B 的结果。读图：任务至少被处理一次，也可能不止一次（A 可能做了一半），所以处理函数要幂等。"
+  caption="图 1　租约到期，任务回到队列"
+/>
+
+`jobs` 表上对应两列：
+
+```sql file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/queue.sql" lines="16-18"
+```
+
+参考答案的 `claim` 把这些合在一起：第一条 `update` 把租约到期的任务放回队列（次数用完的进死信）；第二条是上一节的领任务，多写了令牌和租约的到期时间，令牌返回给调用方：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/queue.ts" region="claim"
+```
+
+完成和续租，条件里都带着令牌：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/queue.ts" region="complete"
+```
+
+这一节的时间都由调用方传入（`now`），判题可以拨动假时钟，不用真等 30 秒。多台机器的时钟会有偏差，生产环境里比较时间通常交给数据库的 `now()`，这样所有消费者用的是同一个时钟。
+
+### 重试：指数退避加抖动，死信
+
+处理失败了，马上重试多半还是失败（模型接口正在限流、下游正在重启），还会一起把下游压得更死。[1.5](/stage-1/1-5-websocket-reconnect/) 讲过重连的指数退避加随机抖动，这里是同一个公式：第 n 次失败后，等 `random() × min(maxMs, baseMs × 2^(n−1))` 毫秒，把 `run_at` 设成那个时间，到点之前 `claim` 领不到它。次数用完，状态改成 `dead`，`last_error` 留着最后一次的错误：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/queue.ts" region="fail"
+```
+
+**毒消息**指每次处理都失败、甚至让消费者崩溃的任务。有次数上限和退避，它不会一直占着消费者；消费循环接住处理函数抛出的任何东西，它也不会让整个循环停下来。
+
+到这里，任务的每一种去向都讲过了。合起来是这样：
+
+<Figure
+  name="stage-2/2-13-job-queue-idempotency/job-states"
+  alt="状态图，标题：任务的状态；jobs 表的 status 列，每个箭头是一条 update，条件里写着从哪个状态来。enqueue 进入 queued（排队中，到点能领）。queued 经 claim 进入 running（被领走，带着租约），claim 时 attempts 加 1、发新令牌、租约等于现在加 30 秒。running 回到 queued 有两种：fail 且还有次数时 run_at 等于现在加退避；租约到期且还有次数时直接放回。running 经 complete（令牌对得上）进入 done（完成）。running 在 fail 或租约到期且次数用完时进入 dead（死信，保留 last_error）。说明面板 running 期间：extend 在令牌对得上时把租约延长到现在加 30 秒；令牌对不上（租约到期、被别人领走）时 complete、extend、fail 都改 0 行。读图：只有 running 会离开数据库的掌控；租约到期是数据库唯一能发现消费者已经死了的办法。"
+  caption="图 2　任务的状态"
+/>
+
+### 幂等：重复投递，只生效一次
+
+**幂等**：同一个操作做一次和做多次，结果一样。有的操作天生幂等，有的不是：
+
+| 操作 | 天生幂等吗 |
+| --- | --- |
+| `update sessions set title = '…' where id = …` | 是：设成同一个值，做几次都一样 |
+| `update quotas set remaining = remaining - 1 …` | 否：做几次扣几次 |
+| `insert … values ('固定的编号', …) on conflict do nothing` | 是：第二次插不进去 |
+| 调用模型、发邮件、扣第三方的钱 | 否，而且撤销不了 |
+
+不是天生幂等的，用**幂等键**：同一次请求的每次投递都带同一个键（这里是 `title:<会话编号>`），处理之前先在 `idempotency_keys` 表里插入这个键，主键冲突就说明处理过了，跳过。
+
+关键在于：**幂等记录和业务写入要放在同一个事务里**。不放在一起，有两种写错的方式：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/idempotency-gap.ts" region="check-then-act"
+```
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/idempotency-gap.ts" region="record-first"
+```
+
+```bash
+node examples/idempotency-gap.ts
+```
+
+```text title="运行输出（节选）"
+第一幕：先查再做，同一个任务同时投递 5 次（额度 10）
+   结果：done、done、done、done、done
+   额度剩 5，标题「PostgreSQL 索引入门」
+第二幕：先单独记下幂等键，再处理。额度是 0，处理失败；补上额度后重新投递
+   第一次：出错 额度用完了
+   补上额度后重新投递：duplicate
+   额度剩 1，标题「新会话」
+```
+
+- 第一种是「先查再改」：5 次投递同时查，都查到「没处理过」，各扣一次。
+- 第二种反过来：幂等键先提交了，后面的处理失败，键却留着。重试时被当成「处理过了」直接跳过，标题永远不会生成。
+
+放进同一个事务，插入幂等键就成了「占位」：第一个插入的事务没提交时，其他事务插同一个键要等它（主键上的唯一检查）；它提交了，其他的插入失败，跳过；它回滚了，键跟着撤销，下一次投递照常处理。示例的第三幕：
+
+```text title="运行输出（第三幕）"
+第三幕：幂等记录和业务写入在同一个事务里（参考答案的 generateTitle）
+   同时投递 5 次：duplicate、duplicate、duplicate、duplicate、done
+   额度剩 9，标题「PostgreSQL 索引入门」
+   额度是 0：出错 用户 user_1 的额度用完了
+   补上额度后重新投递：done
+   额度剩 0，标题「PostgreSQL 索引入门」
+```
+
+还有两点：
+
+- 调用模型这种外部操作没法放进数据库事务，也撤销不了。所以先在事务外查一下有没有处理过，处理过就不再调模型，省钱；真正保证只生效一次的，是事务里的插入。两次投递同时到达时，模型仍可能被调两次，但只有一次的结果会写进去、只扣一次额度。
+- 幂等键要存多久，看重复投递最晚会在多久之后出现。[Stripe 的 API](https://docs.stripe.com/api/idempotent_requests) 把键保存至少 24 小时，之后同一个键当作新请求。这一节不清理。
+
+后面 2.19 的 `Idempotency-Key` 用的是同一个思路，只是没有单独的幂等记录表：任务表上有 `(owner, idempotency_key)` 的唯一索引，幂等记录就是业务数据那一行本身，天然在同一个事务里。
+
+到这里有四样东西容易混，它们各管一件事：
+
+| 东西 | 管的是 | 没有它会怎样 |
+| --- | --- | --- |
+| 租约 `lease_until` | 时间 | 消费者死了，任务一直卡在 `running` |
+| 令牌 `lease_token` | 这次领取归谁 | 过期的消费者改掉别人正在做的任务 |
+| 次数 `attempts` | 处理过几次 | 毒消息无限重试 |
+| 幂等键 | 这件事做过没有 | 重复投递时多扣额度、多写一遍 |
+
+前三样在队列里，保证任务不丢、不被同时做，最多做到至少一次；只生效一次，靠处理函数里的幂等键。
+
+### 入队和业务写入在同一个事务里
+
+新建会话时要入队一个「生成标题」任务。两件事分开提交，同样有两种出错的方式：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/enqueue-gap.ts" region="write-then-enqueue"
+```
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/enqueue-gap.ts" region="enqueue-then-write"
+```
+
+```bash
+node examples/enqueue-gap.ts
+```
+
+```text title="运行输出"
+第一幕：会话先提交，再入队；两步之间进程被杀
+   会话 1 个、生成标题的任务 0 个：这个会话永远不会有标题
+第二幕：先入队，再写会话；写会话失败（标题是空的，违反约束）
+   出错：23514 new row for relation "sessions" violates check constraint "sessions_title_check"
+   会话 0 个、生成标题的任务 1 个：消费者会去处理一个不存在的会话
+第三幕：三件事在同一个事务里（参考答案的 createSessionWithFirstMessage）
+   消息写入失败：23514 new row for relation "messages" violates check constraint "messages_role_check"
+   会话 0 个、生成标题的任务 0 个
+   改好再来一次：会话 1 个、生成标题的任务 1 个
+```
+
+任务表和会话表在同一个库里，把任务的 `insert` 和会话的 `insert` 放进同一个事务就行了。`enqueue` 的第二个参数就是为这个准备的：传 2.10 的 `withTransaction` 交给你的 `tx`，任务和业务写入一起提交；不传，它用连接池另借一条连接，自己先提交了。
+
+### 发件箱：消息要发到数据库之外时
+
+如果任务不是存在同一个 PostgreSQL 里，而是发给另一个服务、或者外部的消息队列，就没法放进同一个事务了。先提交再发，发的时候对方连不上，消息丢了；先发再提交，提交失败，发出去一条不存在的会话的消息。
+
+**发件箱**（transactional outbox）的做法：业务写入和「要发的消息」写进同一个事务里的 `outbox` 表，再由一个**转发器**把还没发的消息发出去，发完再标记（[microservices.io 的说明](https://microservices.io/patterns/data/transactional-outbox.html)）：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/outbox.ts" region="relay"
+```
+
+<Figure
+  name="stage-2/2-13-job-queue-idempotency/outbox"
+  alt="流程图，标题：发件箱，先写进库里，再转发出去；消息要发到数据库之外时，补上提交和发出之间的缝。虚线框表示一个 PostgreSQL 事务，框内请求（新建会话）同时写入 sessions 一行和 outbox 一条要发的消息。框外转发器（for update skip locked）：① 从 outbox 取出没发的，② 发给外部消息服务（另一个服务、消息队列），③ 回到 outbox 标记已发。外部消息服务再交给收消息的一方，按 event_id 去重。说明面板各种失败的结果：事务回滚时会话和消息都没有，不会发出不存在的会话的消息；消息服务连不上时消息留在 outbox，转发器下次再发，不会丢；② 之后、③ 之前转发器崩溃，下次又发一遍，所以收的一方要去重。读图：只用 PostgreSQL 做队列时，jobs 表本身就是发件箱，入队传事务里的连接即可。"
+  caption="图 3　发件箱"
+/>
+
+```bash
+node examples/outbox.ts
+```
+
+```text title="运行输出（第三幕，编号每次不同）"
+第三幕：发件箱
+   转发：消息服务连不上，下次再试
+   转发：转发器在标记之前崩溃
+   库里有 1 个会话，消息服务收到 2 条：没丢，但重复了一次
+   收到 7b232d68…：处理
+   收到 7b232d68…：处理过，跳过
+```
+
+转发器发完、标记之前崩溃，下次会再发一遍。发件箱把「可能丢」换成了「可能重复」，收的一方仍然要按消息编号去重。这又是至少一次加幂等。
+
+### 什么时候用别的队列
+
+官方文档怎么说：
+
+| 系统 | 官方文档的说法 |
+| --- | --- |
+| PostgreSQL | `skip locked` 适合多个消费者从像队列的表里取任务 |
+| BullMQ | 分布式任务队列，跑在 Redis 上，也支持 PostgreSQL |
+| RabbitMQ | 消息代理；没确认的消息在连接断开后重新入队 |
+| Kafka | 事件流平台；消息消费后不删除，按保留时间保存 |
+
+BullMQ 的文档还列出了退避重试、延迟、优先级、限流、进程崩溃后恢复，并说每个任务至少投递一次；它有 Node.js、Python 等多种语言的版本。RabbitMQ 的文档提醒消费者要能处理重复投递。
+
+依据：[BullMQ 文档](https://docs.bullmq.io/)、[RabbitMQ：Consumer Acknowledgements](https://www.rabbitmq.com/docs/confirms)、[Kafka：Introduction](https://kafka.apache.org/intro)。下面是本课的建议，不是官方的说法：
+
+- 已经有 PostgreSQL、任务量不大、入队要和业务写入在同一个事务里：用表做队列，少运维一个系统。
+- 想要现成的重试、限流、监控界面：BullMQ 这类任务队列库。
+- 多个服务之间按规则路由消息：RabbitMQ 这类消息代理。
+- 很多系统订阅同一份事件流、需要回放历史：Kafka 这类事件流平台。
+
+按各自推荐的用法（处理完再确认、处理完再提交位点），它们都是「至少一次」；RabbitMQ 的自动确认、Kafka 先提交位点再处理，会变成至多一次，可能丢消息。换了哪个，处理函数都要幂等。外部的队列和数据库不在一个事务里，入队要靠发件箱。
+
+## 动手写
+
+练习的文件：
+
+- `src/queue.ts`：`createQueue(options)` 返回的队列，`claim`、`complete`、`extend`、`fail` 要改。`enqueue` 已经写好。
+- `src/worker.ts`：`startWorker(options)` 消费循环。
+- `src/handlers.ts`：`generateTitle(deps, payload)` 生成标题的处理函数。
+- `src/sessions.ts`：`createSessionWithFirstMessage(deps, session, message)` 新建会话并入队。
+- 不用改的：`schema.sql`、`indexes.sql`、`src/with-transaction.ts`、`src/quota.ts` 从 2.10 原样带来；`queue.sql` 是上面讲过的两张表。
+
+队列的选项和接口：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/queue.ts" region="options"
+```
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/queue.ts" region="queue"
+```
+
+起始代码就是会丢任务、会重复执行的版本。先看看它的问题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.13" />
+
+<Command step={2} title="运行自己的代码" command="pnpm lesson demo 2.13 --mine" />
+
+```text title="运行输出（起始代码）"
+① 一个任务，两个消费者同时领（先锁住这一行，让两个消费者都走到「领」这一步）
+   锁着时发出的两次领取：消费者 A：领到任务 1，消费者 B：领到任务 1
+   放开以后再同时领一次：消费者 A：没领到，消费者 B：没领到
+② 消费者领到任务后被杀，另一个消费者在 29 秒、30 秒后各领一次（租约 30 秒）
+   被杀的消费者领到了：{"id":"1"}
+   第 29 秒：领不到
+   第 30 秒：领不到
+③ 一个总是失败的任务，最多处理 3 次
+   第 1 次领到，失败：retry，0 毫秒后再领
+   第 2 次领到，失败：retry，0 毫秒后再领
+   第 3 次领到，失败：retry，0 毫秒后再领
+   第 4 次领到，失败：retry，0 毫秒后再领
+④ 消费者遇到毒消息（处理函数抛出字符串）和不认识的任务类型，后面还有两个正常任务
+消费循环出错，退出了： 炸了
+   0.5 秒后：explode running，mystery queued，ok1 queued，ok2 queued
+⑤ 同一个「生成标题」任务同时投递 5 次，额度 10（先锁住额度行，让 5 次都走到扣额度这一步）
+   5 次的结果：done、done、done、done、done
+   额度剩 5
+⑥ 新建会话、写第一条消息、入队；入队那一步出错
+   出错：入队之后出错了
+   留下了：会话 1 个、消息 1 条、任务 1 个
+```
+
+六幕各对应一个问题：同一个任务被领了两次；消费者死后任务永远卡在 `running`；失败了立刻重试、不限次数；一个出错的任务让整个消费循环退出；重复投递扣了 5 次额度；入队失败时会话和消息留下了。
+
+起始代码的 `claim` 先查再改：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/starter/src/queue.ts" region="claim"
+```
+
+消费循环没有续租，处理函数一出错就让整个循环退出：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/steps/step1/src/worker.ts" region="start"
+```
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/steps/step1/src/worker.ts" region="run"
+```
+
+处理函数没有幂等，新建会话的三条写入各自提交：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/steps/step1/src/handlers.ts" region="generate-title"
+```
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/steps/step1/src/sessions.ts" region="create"
+```
+
+判一次题：
+
+<Command step={3} title="判题" command="pnpm lesson test 2.13" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（10 条）：
+  ✗ 同一个幂等键同时投递 5 次：只扣一次额度，5 次处理都正常返回
+  ✗ 扣额度或写标题失败时，额度和幂等记录都撤销：重新投递能正常处理
+  ✗ 新建会话、写第一条消息、入队生成标题在同一个事务里：任何一步失败，三样都不留下
+  ✗ 同一个任务不会被两个消费者同时领到
+  ✗ 消费者中途被杀：租约到期前别人领不到，到期后重新可领
+  ✗ 租约过期被别人领走后，原来的消费者 complete、extend、fail 都不生效
+  ✗ 处理失败后按指数退避重试：第 n 次失败后等 random() × min(maxMs, baseMs × 2^(n−1))，没到时间领不到
+  ✗ 失败次数到上限进死信：状态是 dead，保留最后一次的错误，不再被领；租约反复过期也算
+  ✗ 处理时间长时，消费者定时续租，别的消费者领不到
+  ✗ 毒消息不会拖住整个队列：处理函数抛出任何东西、遇到不认识的任务类型，消费循环都继续，别的任务照常完成
+
+已满足的要求（2 条）：
+  ✓ 先来先做：优先级高的先领，同优先级按到点时间、再按入队顺序；没到点的不领
+  ✓ 关闭时等手上的任务做完，不再领新的
+```
+
+已满足的 2 条是起始代码的副作用：`order by` 已经写对；`stop()` 已经会等循环结束。后面每一步都要继续满足它们。
+
+判题怎么检查：
+
+- 时间：队列用判题传入的假时钟，租约到期、退避到点都是拨时钟，不等真实时间。消费者的轮询、续租间隔用很短的真实时间（5 毫秒、10 毫秒）。
+- 写标题失败：判题在 `sessions` 表上建一个触发器，让写标题那条 `update` 报错，再看额度和幂等记录有没有一起撤销。
+- 两个消费者同时领、5 次同时投递：为了不靠运气，判题先用另一条连接锁住那一行（任务行、额度行），等两个消费者（5 次投递）都卡在锁上或已经返回，再放开。先查再改的写法一定会查到同一个状态。
+- 消费者被杀：判题启动一个子进程领走任务，然后真的用 `SIGKILL` 杀掉它，进程来不及做任何收尾。
+
+### 第 1 步：队列
+
+在 `src/queue.ts` 顶部加上 `import { randomUUID } from 'node:crypto';`，然后把 `claim` 换成原理「租约」一节里参考答案的那一段：先把租约到期的放回队列（次数用完的进死信），再用一条语句领任务。生成的令牌要返回给调用方。
+
+把 `complete` 和 `extend` 换成原理里「租约」一节的那一段，`fail` 换成「重试」一节的那一段。
+
+- 三个函数的条件里都有 `status = 'running' and lease_token = $2`，改到 1 行才算成功。
+- `fail` 判断「次数用完」看的是领取时的 `job.attempts`，它在 `claim` 时已经加过 1。
+- `fail` 里的错误要转成文字：处理函数可能抛出不是 `Error` 的东西（`throw '字符串'`），`String(error)` 兜底。
+- 起始代码里那几行 `void random;`、`void later;` 只是为了不让检查报「没用到」，换掉函数时一起删掉。
+
+判题结果：12 条中满足 7 条，新满足的是：
+
+- 同一个任务不会被两个消费者同时领到
+- 消费者中途被杀：租约到期前别人领不到，到期后重新可领
+- 租约过期被别人领走后，原来的消费者 complete、extend、fail 都不生效
+- 处理失败后按指数退避重试：第 n 次失败后等 random() × min(maxMs, baseMs × 2^(n−1))，没到时间领不到
+- 失败次数到上限进死信：状态是 dead，保留最后一次的错误，不再被领；租约反复过期也算
+
+### 第 2 步：消费循环
+
+`src/worker.ts` 的选项：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/worker.ts" region="types"
+```
+
+`startWorker` 开头到 `loop` 结束的这一段换成下面的版本，`loop` 在领任务本身出错（比如数据库断了）时不退出，等一会儿再试：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/worker.ts" region="start"
+```
+
+`run` 换成：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/worker.ts" region="run"
+```
+
+- 处理期间用 `setInterval` 续租，处理完（不管成败）在 `finally` 里清掉。
+- 处理函数出错、找不到处理函数，都只是这个任务失败，调用 `fail`，循环继续。`catch` 接住的可能不是 `Error`。
+- 报告结果（`complete`、`fail`）本身出错时只记日志：租约到期后任务会被别人重新领走，这正是处理函数要幂等的原因。
+
+最后，`running` 那一行的 `.catch(…)` 不再需要，`stop` 部分换成：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/worker.ts" region="stop"
+```
+
+`stop()` 先通过 `AbortController` 叫醒正在等待的 `sleep`，循环看到 `stopping.signal.aborted` 就不再领新任务；`await running` 等手上的任务做完。
+
+判题结果：12 条中满足 9 条，新满足的是：
+
+- 处理时间长时，消费者定时续租，别的消费者领不到
+- 毒消息不会拖住整个队列：处理函数抛出任何东西、遇到不认识的任务类型，消费循环都继续，别的任务照常完成
+
+### 第 3 步：幂等的处理函数，入队放进事务
+
+现在的 `generateTitle` 和 `createSessionWithFirstMessage`：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/steps/step2/src/handlers.ts" region="generate-title"
+```
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/examples/steps/step2/src/sessions.ts" region="create"
+```
+
+在 `src/handlers.ts` 顶部加上 `import { withTransaction } from './with-transaction.ts';`，把 `generateTitle` 换成：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/handlers.ts" region="generate-title"
+```
+
+- 事务里第一件事是插入幂等键。`on conflict (key) do nothing` 在键已经存在时改到 0 行，不报错；别的事务正插着同一个键、还没提交时，这一句会等它。
+- 扣额度用 2.10 的 `consumeQuota`，传的是 `tx`。起始代码里这一句写的是 `consumeQuota(pool, …)`，在原来的函数外面自己包事务时最容易漏改：传 `pool` 时扣额度借的是连接池里的另一条连接，自己先提交了，后面写标题失败、事务回滚，额度却已经扣掉，重试时再扣一次。判题会让写标题失败，检查额度有没有一起撤销。
+- 额度不够、写标题失败都会抛错，事务回滚，幂等键也撤销。
+- 重复投递返回 `'duplicate'`，不抛错：抛错会让任务按失败处理，反复重试。
+
+在 `src/sessions.ts` 顶部加上同样的 `import`，把 `createSessionWithFirstMessage` 换成：
+
+```ts file="../../../../lessons/stage-2/2-13-job-queue-idempotency/solution/src/sessions.ts" region="create"
+```
+
+三条写入都用 `withTransaction` 给的 `tx`，`enqueue` 的第二个参数也是它。
+
+判题结果：12 条全部满足，新满足的是：
+
+- 同一个幂等键同时投递 5 次：只扣一次额度，5 次处理都正常返回
+- 扣额度或写标题失败时，额度和幂等记录都撤销：重新投递能正常处理
+- 新建会话、写第一条消息、入队生成标题在同一个事务里：任何一步失败，三样都不留下
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 先来先做；关闭时等任务做完 | 2 / 12 |
+| 第 1 步 | 不重复领；租约；令牌；退避；死信 | 7 / 12 |
+| 第 2 步 | 续租；毒消息 | 9 / 12 |
+| 第 3 步 | 重复投递只扣一次；失败时一起撤销；入队在事务里 | 12 / 12 |
+
+### 看效果
+
+<Command step={4} title="运行自己的代码" command="pnpm lesson demo 2.13 --mine" />
+
+```text title="运行输出（节选）"
+① 一个任务，两个消费者同时领（先锁住这一行，让两个消费者都走到「领」这一步）
+   锁着时发出的两次领取：消费者 A：没领到，消费者 B：没领到
+   放开以后再同时领一次：消费者 A：没领到，消费者 B：领到任务 1
+② 消费者领到任务后被杀，另一个消费者在 29 秒、30 秒后各领一次（租约 30 秒）
+   被杀的消费者领到了：{"id":"1"}
+   第 29 秒：领不到
+   第 30 秒：领到任务 1，这是第 2 次
+③ 一个总是失败的任务，最多处理 3 次
+   第 1 次领到，失败：retry，1000 毫秒后再领
+   第 2 次领到，失败：retry，2000 毫秒后再领
+   第 3 次领到，失败：dead，进了死信
+   第 4 次领：领不到（任务 dead）
+④ 消费者遇到毒消息（处理函数抛出字符串）和不认识的任务类型，后面还有两个正常任务
+   0.5 秒后：explode queued，mystery queued，ok1 done，ok2 done
+⑤ 同一个「生成标题」任务同时投递 5 次，额度 10（先锁住额度行，让 5 次都走到扣额度这一步）
+   5 次的结果：done、duplicate、duplicate、duplicate、duplicate
+   额度剩 9
+```
+
+第 ① 幕锁着的时候两个都跳过了那一行，放开之后只有一个领到；哪个领到每次可能不同。第 ④ 幕两个出错的任务在等退避，正常任务已经做完。
+
+## 常见错误
+
+<Callout type="warning" title="同一个任务被两个消费者各做了一遍">
+  先 `select` 找任务、再 `update` 改状态，分成了两条语句；或者单独执行了 `select … for update skip locked`，没有包在事务里，语句结束锁就没了。用一条 `update … where id = (select … for update skip locked)` 完成。
+</Callout>
+
+<Callout type="warning" title="消费者重启之后，有些任务永远停在 running">
+  只改了状态，没有租约，领走它的消费者死了就没人管。领取时记下 `lease_until`，`claim` 先把到期的放回队列。
+</Callout>
+
+<Callout type="warning" title="一个任务被标成完成了，可另一个消费者还在做它">
+  `complete` 只按 `id` 改，没有核对令牌。租约过期后任务被别人领走，原来的消费者醒来照样标成了完成。条件里带上 `lease_token`。
+</Callout>
+
+<Callout type="warning" title="一个出错的任务之后，所有任务都不动了">
+  处理函数的错误没接住，一路抛出，消费循环退出了；或者接住了却没调用 `fail`，任务一直是 `running`。在 `run` 里接住任何抛出的东西，调用 `fail`，循环继续。
+</Callout>
+
+<Callout type="warning" title="重试一次，额度扣了两次">
+  幂等记录和扣额度不在同一个事务里：先查有没有处理过，再处理，同时到达的几次都查到「没有」。或者事务包上了，扣额度却还传的是 `pool`：它在另一条连接上先提交，写标题失败、事务回滚时额度已经扣掉，重试再扣一次。在事务里先插入幂等键，插入成功才扣额度、写标题，三句都用 `tx`。
+</Callout>
+
+<Callout type="warning" title="额度补上了，可标题再也生成不出来">
+  幂等键先单独提交了，后面扣额度失败，键却留着，重试被当成「处理过了」跳过。幂等键和业务写入放在同一个事务里，失败时一起回滚。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="消费者的写法是：领到任务，先调用 complete 标记完成，再执行处理函数。处理函数执行到一半进程被杀，这个任务会怎样？"
+  options={['租约到期后被别的消费者重新领走、从头再做一遍：先确认还是先做都一样，都是至少一次', '已经标记完成，不会再被领走，这次处理就丢了：这是至多一次', '数据库发现连接断开，自动把任务改回 queued', 'complete 和处理函数在同一个事务里，一起回滚']}
+  answer={2}
+  explanation="先确认再做，死在中间时任务已经是 done，没人会再做它，这是至多一次。至少一次要先做完再确认。数据库不知道连接对应哪个任务，只能靠租约到期发现；这里两件事也不在一个事务里。"
+/>
+
+<Quiz
+  type="single"
+  question="claim 写成两条语句：`select id … for update skip locked limit 1` 拿到编号，再 `update jobs set status = 'running' where id = $1`，用的是连接池的 `pool.query`，没有开事务。两个消费者同时领一个任务，会怎样？"
+  options={['第一条语句结束锁就释放了，两个消费者可能拿到同一个编号，都改成 running', '没问题：skip locked 已经保证第二个消费者看不到被锁住的这一行，它会跳过去拿下一个任务', '第二个消费者会一直等第一个消费者的行锁', 'PostgreSQL 报错：for update 必须写在事务里']}
+  answer={1}
+  explanation="没有显式事务时，每条语句自己就是一个事务，select 结束锁就释放了。两个消费者的 select 可能都拿到同一个编号，再各自 update。要么合成一条语句，要么在同一个事务里先锁后改。PostgreSQL 允许在事务外写 for update。"
+/>
+
+<Quiz
+  type="single"
+  question="租约 30 秒。消费者 A 在第 0 秒领到任务，没有续租，卡住了 50 秒；B 在第 31 秒领走了同一个任务，第 45 秒做完并 complete。A 在第 50 秒醒来，带着自己的令牌调用 complete。按本节的实现，结果是？"
+  options={['complete 返回 true，任务被 A 再标记一次完成', 'complete 抛出错误，因为租约已经过期', 'A 的 complete 会把任务改回 running 再标记完成', 'complete 返回 false，什么都不改：任务已经是 done，令牌也对不上']}
+  answer={4}
+  explanation="complete 的条件是 status = 'running' 且 lease_token 等于 A 的令牌。任务已经被 B 完成，令牌也换成了 B 的（完成后清空），A 改到 0 行，返回 false。它不抛错，A 只要知道自己的结果没被采用。"
+/>
+
+<Quiz
+  type="single"
+  question="baseMs 1000、maxMs 8000，第 4 次失败后 random() 返回 0.5，按本节的公式要等多久？"
+  options={['8000 毫秒', '4000 毫秒', '16000 毫秒', '500 毫秒']}
+  answer={2}
+  explanation="上限是 min(8000, 1000 × 2³) = 8000，乘以 0.5 得 4000。8000 是没加抖动的值；16000 忘了上限，而且指数多算了一次。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些操作天生幂等，重复执行不需要额外的幂等记录？"
+  options={["update sessions set title = '索引入门' where id = 'ses_1'", 'update quotas set remaining = remaining - 1 where user_id = $1 and remaining > 0', "insert into messages values ('msg_1', …) on conflict (id) do nothing", '调用模型生成一段标题']}
+  answer={[1, 3]}
+  explanation="设成同一个值、用固定的主键插入并忽略冲突，做几次结果都一样。扣额度每次都减 1；调用模型每次都要花钱，结果还可能不同。"
+/>
+
+<Quiz
+  type="single"
+  question="generateTitle 先 `insert into idempotency_keys`（用 pool.query，自动提交），成功后再用 withTransaction 扣额度、写标题。额度是 0，第一次投递失败；补上额度后任务重试。会怎样？"
+  options={['重试时幂等键插入冲突，返回 duplicate，标题永远不会生成', '重试正常处理：失败时 withTransaction 会把幂等键一起回滚', '重试时扣两次额度：第一次虽然失败，额度已经扣过了', '幂等键插入时就会因为额度不够而失败']}
+  answer={1}
+  explanation="幂等键在自己的事务里已经提交，withTransaction 的回滚管不到它。重试时键已存在，被当成处理过了。幂等键要和扣额度、写标题放在同一个事务里。第一次扣额度失败，没有扣到；幂等键的插入和额度无关。"
+/>
+
+<Quiz
+  type="single"
+  question="会话存在 PostgreSQL，「生成标题」的消息要发到另一个服务的消息队列里。用了发件箱：会话和 outbox 一行在同一个事务里写入，转发器发出后再标记已发。下面说法正确的是？"
+  options={['消息恰好送达一次：事务保证了会话和 outbox 里的消息同时存在，转发器发出后又做了标记，不多发也不少发', '转发器在发出之后、标记之前崩溃，消息会丢', '转发器发出之后、标记之前崩溃，下次会再发一遍，收的一方要按消息编号去重', '有了发件箱，收的一方就不用幂等了']}
+  answer={3}
+  explanation="发件箱保证的是不丢：事务提交了，消息就在 outbox 里，迟早会发出去。发出和标记仍是两件事，中间崩溃会重复发送，所以收的一方仍要去重。它把「可能丢」换成了「可能重复」，不是恰好一次。"
+/>
+
+## 练习
+
+在 `workspace/2.13` 里按「动手写」改 `src/queue.ts`、`src/worker.ts`、`src/handlers.ts`、`src/sessions.ts`。判题会检查 12 条要求：
+
+- 同一个幂等键同时投递 5 次：只扣一次额度，5 次处理都正常返回
+- 扣额度或写标题失败时，额度和幂等记录都撤销：重新投递能正常处理
+- 新建会话、写第一条消息、入队生成标题在同一个事务里：任何一步失败，三样都不留下
+- 同一个任务不会被两个消费者同时领到
+- 先来先做：优先级高的先领，同优先级按到点时间、再按入队顺序；没到点的不领
+- 消费者中途被杀：租约到期前别人领不到，到期后重新可领
+- 租约过期被别人领走后，原来的消费者 complete、extend、fail 都不生效
+- 处理失败后按指数退避重试：第 n 次失败后等 random() × min(maxMs, baseMs × 2^(n−1))，没到时间领不到
+- 失败次数到上限进死信：状态是 dead，保留最后一次的错误，不再被领；租约反复过期也算
+- 处理时间长时，消费者定时续租，别的消费者领不到
+- 关闭时等手上的任务做完，不再领新的
+- 毒消息不会拖住整个队列：处理函数抛出任何东西、遇到不认识的任务类型，消费循环都继续，别的任务照常完成
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.13" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.13" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.13" />
+
+<Note>判题和示例会自动起一个临时的 PostgreSQL，结束时清理，不碰你自己的数据库。没有找到 PostgreSQL 时，命令会说明三种解决办法。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 续租返回 `false` 说明租约已经丢了，任务可能正在被别人做。给处理函数传一个 `AbortSignal`，续租失败时取消它，让它尽早停下。
+2. 写一个定时任务，删掉 24 小时前的 `idempotency_keys` 和 7 天前的 `done` 任务。想一想：幂等键删早了会怎样？
+
+## 小结
+
+- 队列把慢活从请求里拿出来，削峰、可重试、重启不丢。
+- 「做」和「确认」之间总可能断：先确认是至多一次，先做是至少一次。恰好投递一次做不到，能做到的是重复投递、只生效一次。
+- 领任务用一条 `update … where id = (select … for update skip locked)`，不要先查再改。
+- 租约到期把任务放回队列；处理期间续租；完成、续租、报告失败都带着令牌，过期的消费者改不动结果。
+- 失败后按指数退避加抖动重试，次数用完进死信；消费循环接住处理函数抛出的任何东西。
+- 幂等记录和业务写入放在同一个事务里；入队和业务写入放在同一个事务里；消息要发到库外时用发件箱，收的一方去重。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'PostgreSQL 文档：SELECT 的锁定子句（SKIP LOCKED）', href: 'https://www.postgresql.org/docs/18/sql-select.html#SQL-FOR-UPDATE-SHARE' },
+    { title: 'Kafka 文档：Message Delivery Semantics', href: 'https://kafka.apache.org/44/design/design/#message-delivery-semantics' },
+    { title: 'Amazon SQS 文档：Visibility timeout', href: 'https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html' },
+    { title: 'Stripe API：Idempotent requests', href: 'https://docs.stripe.com/api/idempotent_requests' },
+    { title: 'microservices.io：Transactional outbox', href: 'https://microservices.io/patterns/data/transactional-outbox.html' },
+    { title: 'AWS 架构博客：Exponential Backoff And Jitter', href: 'https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/' },
+    { title: 'BullMQ 文档', href: 'https://docs.bullmq.io/' },
+    { title: 'RabbitMQ 文档：Consumer Acknowledgements and Publisher Confirms', href: 'https://www.rabbitmq.com/docs/confirms' },
+    { title: 'Kafka：Introduction', href: 'https://kafka.apache.org/intro' },
+  ]}
+/>

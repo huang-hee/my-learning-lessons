@@ -1,0 +1,636 @@
+---
+lesson: '2.5'
+language: typescript
+goals:
+  - 说清一个 HTTP 请求在 Node 里从建立连接到响应结束经过哪些事件，判断「客户端走了」该看哪一个
+  - 写出用 SSE 逐片返回模型回复的接口，按响应头发出前后两种情况处理模型出错
+  - 写出客户端断开或读得慢时让模型停下来的代码：断开时取消，读不动时暂停
+  - 判断 keepAliveTimeout、headersTimeout、requestTimeout 各管哪一段，写出等在途请求、到时强制断开的 close()
+prerequisites:
+  - '1.4'
+  - '2.2'
+  - '2.4'
+---
+
+## 为什么需要
+
+前面一直站在浏览器这一端读流：[1.4](/stage-1/1-4-sse-parser/) 写了 SSE 解析器，[1.7](/stage-1/1-7-minimal-chat/) 的对话页把它接到 `/api/chat` 上。那个 `/api/chat` 是 Vite 开发服务器里的一段代理，部署以后就没有了，要由自己的服务端提供。这一节换到另一端，用 Node 自带的 `http` 模块写它，不用任何框架。
+
+起始代码是一个能用的版本，写法和 PHP 接口差不多：读请求体，调用模型，等回复全部生成完，再一次性返回 JSON。先运行示例看看它的表现：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.5" />
+
+<Command step={2} title="运行起始代码的示例" command="pnpm lesson demo 2.5 --mine" />
+
+```text title="运行输出（起始代码，节选）"
+第一幕：模型每 200 毫秒给出一片，客户端什么时候收到
+   第 611 毫秒：状态码 200，application/json; charset=utf-8
+   第 611 毫秒：{"reply":"你好，我是演示模型。"}
+
+第二幕：模型每 100 毫秒给出一片，第 250 毫秒客户端断开，模型还在不在生成
+   第 251 毫秒：客户端断开
+   1 秒后模型已经生成了 8 片（共 8 片），客户端早就不在了，还在花钱
+```
+
+毫秒数取决于机器。两个问题：
+
+- 用户要等到最后一片生成完才看到第一个字。
+- 用户关掉页面后，服务端还在向模型要字。模型按生成的字数收费，没人看的回复也照样付钱。
+
+这一节把它改成流式服务：逐片发出，客户端断开就取消模型，客户端读得慢就暂停，请求体太大就拒绝，退出时不掐断正在进行的回复。后面 2.6 会把它改写成 Fastify 版，2.8 在它的基础上统一流里的错误，2.19 的 Agent 服务用同样的方式推送任务事件。
+
+## 原理
+
+### 一个请求的生命周期
+
+先补两个词：
+
+- **TCP 连接**：客户端和服务端之间一条双向的字节通道。HTTP 的请求和响应都是在这条通道上按约定格式写的文字，一条连接可以先后跑好几个请求。
+- **套接字**（socket）：操作系统给这条连接的一端发的「把手」，程序通过它读写数据。Node 里它是 `net.Socket` 对象，`req.socket` 就是这个请求所在连接的套接字。
+
+下面的示例用原始的 TCP 连接手写 HTTP 请求：先发请求头，隔 300 毫秒发一半请求体，再隔 300 毫秒发另一半，收到回复后在同一条连接上再发一个请求：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/lifecycle.ts" region="server"
+```
+
+```bash
+cd lessons/stage-2/2-5-native-http-streaming
+node examples/lifecycle.ts
+```
+
+```text title="运行输出"
+   3 毫秒  服务端：新的 TCP 连接（connection）
+   3 毫秒  服务端：request 事件，请求头到了：POST /a
+ 305 毫秒  服务端：请求体的一片 "hello"
+ 606 毫秒  服务端：请求体的一片 "world"
+ 607 毫秒  服务端：请求体读完（end）
+ 610 毫秒  服务端：响应交给了操作系统（finish）
+ 611 毫秒  客户端：收到 "HTTP/1.1 200 OK"
+ 708 毫秒  服务端：request 事件，请求头到了：GET /b
+ 708 毫秒  服务端：请求体读完（end）
+ 708 毫秒  服务端：响应交给了操作系统（finish）
+ 708 毫秒  客户端：收到 "HTTP/1.1 200 OK"
+ 810 毫秒  服务端：TCP 连接关闭
+```
+
+能看出四件事：
+
+- **请求头一到，处理函数就被调用了**，这时请求体一个字节都还没到。`req` 是一个可读流（[2.4](/stage-2/2-4-buffer-stream/) 讲过），请求体要自己一片片读。
+- **响应结束不等于连接结束。** HTTP/1.1 默认保持连接（keep-alive），同一条连接上又来了第二个请求。
+- **`finish` 只说明响应交给了操作系统**，不说明客户端已经收到（[Node 文档：'finish' 事件](https://nodejs.org/docs/latest-v24.x/api/http.html#event-finish_1)）。
+- **整个过程里 http.Server 一直在。** [2.1](/stage-2/2-1-node-runtime/) 对照过 PHP：每个 PHP 请求从头执行脚本、执行完就清空；Node 是一个进程长期运行，所有连接、所有请求共用。一个请求没收拾干净（定时器、监听器、还在跑的模型），会一直留在进程里。
+
+流式回复的完整过程见图 1：
+
+<Figure
+  name="stage-2/2-5-native-http-streaming/request-lifecycle"
+  alt="时序图，四个参与者：客户端（浏览器或 curl）、http.Server（Node 内置）、处理函数（handle / streamReply）、模型（异步生成器），后三个在「服务端进程（一直运行）」的框里。依次是：1 客户端建立 TCP 连接，http.Server 收到 connection 事件；2 客户端发出请求头 POST /api/chat；3 http.Server 触发 request 事件，处理函数拿到 req、res；4 请求体一片片到，req 是可读流；5 处理函数读完、限长、解析 JSON；6 调用 model(messages, signal)；7 模型返回第一片；8 处理函数向客户端发出状态行、响应头（只此一次）和第一条 delta；然后是 loop 框「每一片」：9 模型返回下一片，10 处理函数发出 delta，write 返回 false 就等 drain；循环之后 11 发出 done，res.end()，触发 finish。最下方说明：连接留着给下一个请求复用（keep-alive），空闲超过 keepAliveTimeout 才关。读图：PHP 里每个请求从头跑到尾就结束，这里 http.Server 一直在，同一个进程处理所有连接。"
+  caption="图 1　一个流式请求的生命周期：请求头先到，请求体和响应体都是流"
+/>
+
+### 请求体是流：限长要边收边数
+
+起始代码把请求体全部读进内存再解析，不限大小：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/steps/step1/src/http.ts" region="read-json"
+```
+
+有人发一个 1 GB 的请求体，进程就要攒下 1 GB。限长有两层：
+
+- 请求头里有 `Content-Length` 而且超了上限：直接拒绝，一个字节都不用读。
+- 没有 `Content-Length`（分块传输，`Transfer-Encoding: chunked`，长度事先不知道）：只能边收边数，超了立刻拒绝。
+
+拒绝时回 413（Payload Too Large），还要关掉连接。Node 为了复用连接，会在回复之后把这个请求剩下的请求体读完再丢掉，对方要传 1 GB 就得收 1 GB。回复时带上 `Connection: close`，Node 写完响应就关掉连接。
+
+### 响应头只能发一次
+
+HTTP 响应的第一行是状态码，接着是响应头，然后才是响应体。第一片响应体写出去时，状态行和响应头已经一起发走了：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/headers-once.ts" region="server"
+```
+
+```text title="node examples/headers-once.ts"
+headersSent = true
+改响应头： ERR_HTTP_HEADERS_SENT Cannot set headers after they are sent to the client
+客户端收到的状态码： 200 ，X-Error： null
+```
+
+改 `statusCode` 不报错，但已经没用了；加响应头直接抛错。对流式接口，这意味着出错要分两种情况处理：
+
+| 出错的时候 | 还能做什么 |
+| --- | --- |
+| 响应头还没发 | 正常的错误响应：500 加 JSON 错误体 |
+| 响应头已经发出 | 状态码改不了：在流里发一条 `error` 事件，然后结束 |
+
+所以这一节等模型给出第一片之后才发响应头。模型连不上、密钥不对这类错误几乎都发生在第一片之前，客户端能拿到一个正常的 500。代价是第一片之前客户端什么都收不到；模型的首字通常一两秒内就来，可以接受。2.19 的 Agent 服务把「发起任务」和「订阅事件」拆成两个接口，就没有这个取舍。
+
+### SSE 的格式和响应头
+
+格式就是 1.4 解析的那种：`event:` 一行，`data:` 一行，空行结束一条事件。这一节的服务发三种事件：
+
+| 事件 | data | 什么时候 |
+| --- | --- | --- |
+| `delta` | `{"text":"…"}` | 模型给出一片 |
+| `done` | `{}` | 回复完整结束 |
+| `error` | `{"error":{"code":"…","message":"…"}}` | 发出过内容后出错，随后结束 |
+
+`error` 的 data 和错误响应体是同一个格式，2.8 会沿用。
+
+模型的回复里常有换行，甚至空行。SSE 按换行切行，直接把文字写进 `data:` 会被切断：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/sse-newline.ts" region="compare"
+```
+
+```text title="node examples/sse-newline.ts"
+原样写进 data，发出的原文："event: delta\ndata: 第一行\n\n第三行\n\n"
+   解析出 delta："第一行"
+用 JSON 写进 data，发出的原文："event: delta\ndata: {\"text\":\"第一行\\n\\n第三行\"}\n\n"
+   解析出 delta："{\"text\":\"第一行\\n\\n第三行\"}"
+```
+
+原样写时，空行提前结束了事件，「第三行」被当成一个不认识的字段丢掉了。`JSON.stringify` 会把换行写成 `\n` 两个字符，`data` 永远只占一行。另一种做法是把每一行拆成一个 `data:` 字段（1.4 讲过多行 data 用换行连接），这一节用 JSON，因为它还能带别的字段。
+
+响应头要有三个：
+
+- `Content-Type: text/event-stream`：客户端靠它知道这是事件流。
+- `Cache-Control: no-cache`：不让浏览器和中间的代理缓存它。
+- `X-Accel-Buffering: no`：Nginx 默认会先把上游的响应攒进缓冲区再转发，事件就一批批到，这个响应头让它对这个响应关掉缓冲（[Nginx 文档：proxy_buffering](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)）。服务前面没有 Nginx 时它不起作用，也没有坏处。
+
+模型长时间没有新内容时（比如在调用工具），代理和负载均衡会把空闲太久的连接断开。HTML 标准建议每隔 15 秒左右发一条注释行（冒号开头），客户端会忽略它（[HTML 标准：Authoring notes](https://html.spec.whatwg.org/multipage/server-sent-events.html#authoring-notes)）。这叫心跳，2.19 也这样做。
+
+### 客户端什么时候走了：close 和 finish
+
+客户端断开时，服务端要立刻知道，好去取消模型。`req` 和 `res` 都有 `close` 事件，但含义不同：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/disconnect.ts" region="server"
+```
+
+```text title="node examples/disconnect.ts"
+第一幕：客户端在第 300 毫秒断开
+      3 毫秒  req 的 close
+    302 毫秒  客户端断开
+    304 毫秒  res 的 close，writableFinished = false
+第二幕：服务端在第 200 毫秒正常结束响应
+      2 毫秒  req 的 close
+    204 毫秒  res 的 finish
+    204 毫秒  res 的 close，writableFinished = true
+```
+
+- `req` 的 `close` 在请求体读完时就触发了，和客户端在不在无关。Node 16 起是这样，以前是在连接关闭时触发（[Node 文档：IncomingMessage 的 'close'](https://nodejs.org/docs/latest-v24.x/api/http.html#event-close_3)）。网上的旧代码用它判断断开，在现在的 Node 上不灵。
+- `res` 的 `close` 在两种情况下触发：响应正常结束，或者连接在响应结束前断了（[Node 文档：ServerResponse 的 'close'](https://nodejs.org/docs/latest-v24.x/api/http.html#event-close_2)）。用 `res.writableFinished` 区分：正常结束时为 `true`。
+
+所以判断断开就是一句：`res` 的 `close` 触发而 `writableFinished` 为 `false`。1.7 的开发服务器代理里正是这样写的，断开时取消发给模型的请求。
+
+Node 24.16 起，`req` 上还有一个 `signal` 属性，连接提前关闭时取消；不过 24.20 之前，请求正常结束时它也会被取消，要到 24.20 起才只在提前关闭时取消（[Node 文档：message.signal](https://nodejs.org/docs/latest-v24.x/api/http.html#messagesignal)）。本课程要求的最低版本是 24.15，还没有它，这一节自己用 `AbortController`。
+
+取消要一路传到模型。服务端在等的东西有两种：等模型的下一片，或者等客户端把缓冲区读走（下一小节）。两处都要听同一个 `signal`：
+
+<Figure
+  name="stage-2/2-5-native-http-streaming/cancel-flow"
+  alt="流程图。用户关掉页面或点停止，浏览器断开 TCP 连接；服务端的套接字关闭，触发 res 的 close 事件，writableFinished 为 false；接着 controller.abort()，signal.aborted 变成 true。旁边一个红色框：不能用 req 的 close，它在请求体读完时就触发，和断开无关。abort 之后分两种情况：情况一，在等模型的下一片，模型里的 fetch 或 sleep 收到 signal，抛出 AbortError；情况二，在等 drain，once(res, 'drain', { signal }) 抛出 AbortError。两条都汇到最下面：生成器结束，finally 执行；情况一由模型自己结束，情况二由 for await 调用生成器的 return()。读图：断开之后服务端可能卡在两处等待，只取消模型而不让等 drain 的那一步也听 signal，生成器就永远停在 yield 上。"
+  caption="图 2　客户端断开时，取消从 res 的 close 一路传到模型"
+/>
+
+情况一要靠模型自己听 `signal`：把它交给 `fetch`、`sleep` 这类能取消的操作。模型不听 `signal` 时，只能等它给出下一片：写已经断开的 `res` 返回 `false`，循环走到等 `drain` 那一步，`once` 收到已取消的 `signal` 立刻抛错。所以等 `drain` 时带上 `signal`（第 3 步）也是不听 `signal` 的模型能停下来的地方。
+
+### 客户端读得慢：write 的返回值
+
+客户端网速慢、页面卡住时，读得比模型生成得慢。2.4 讲过：`write()` 返回 `false` 表示缓冲区已经到了 `highWaterMark`，数据照样收下，只是排在内存里；等 `drain` 事件再写。
+
+服务端从模型拿数据用的是 `for await`，它本身就是「要一片，处理完再要下一片」。只要在 `write()` 返回 `false` 时等 `drain`，循环就停在那里，不再向模型要下一片，模型也就跟着暂停。示例第三幕让客户端一个字节都不读：
+
+```text title="运行输出（第三幕，参考答案）"
+第三幕：客户端连上后一个字节都不读，服务端向模型要了多少
+   1 秒后：要了 18 片（每片 32 KB，约 0.6 MB）
+   套接字缓冲区满了以后，服务端停下来等客户端读，不再向模型要
+```
+
+停下来之前要了多少片，取决于操作系统给套接字的缓冲区有多大，macOS 和 Linux 不一样。不等 `drain` 的写法会把 1024 片全要过来，32 MB 都堆在服务端进程里。
+
+等 `drain` 时要用 `events.once(res, 'drain', { signal })`：客户端断开后不会再有 `drain`，不带 `signal` 的话这个 `await` 永远等下去（图 2 的情况二）。还有一种做法是积压太多就主动断开，让客户端凭序号重连：2.19 的事件都存在数据库里，断开不丢东西，那里会比较这两种做法。
+
+### 三个超时
+
+`http.Server` 有三个和连接有关的超时，管的是不同阶段：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/timeouts.ts" region="defaults"
+```
+
+```text title="node examples/timeouts.ts"
+第一幕：默认值（毫秒）
+   keepAliveTimeout = 5000
+   headersTimeout   = 60000
+   requestTimeout   = 300000
+第二幕：一个请求结束后连接空着（keepAliveTimeout 500）
+   3 毫秒：收到 "HTTP/1.1 200 OK"
+   1503 毫秒：服务端关掉了连接
+第三幕：请求头只发一半就不发了（headersTimeout 1000）
+   1025 毫秒：收到 "HTTP/1.1 408 Request Timeout"
+   1025 毫秒：服务端关掉了连接
+第四幕：请求头发完了，请求体每 500 毫秒才来一个字节（requestTimeout 2000）
+   2018 毫秒：收到 "HTTP/1.1 408 Request Timeout"
+   2019 毫秒：服务端关掉了连接
+```
+
+第二到第四幕把三个值改短了：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/timeouts.ts" region="shortened"
+```
+
+| 超时 | 从什么时候算 | 到点后 |
+| --- | --- | --- |
+| `keepAliveTimeout` | 上一个响应写完、连接空着 | 关掉连接 |
+| `headersTimeout` | 开始收这个请求 | 请求头还没收完就回 408 |
+| `requestTimeout` | 开始收这个请求 | 整个请求还没收完就回 408 |
+
+- 三个都只管「收」：请求收完以后，响应写多久都不受它们限制，SSE 流可以一直开着。
+- 第二幕连接在 1503 毫秒才关，比 500 毫秒晚了 1 秒。Node 24.6 起，实际的空闲时限是 `keepAliveTimeout` 加上 `keepAliveTimeoutBuffer`（默认 1000），让服务端比它告诉客户端的时间晚一点关，减少客户端刚好复用一条正在关闭的连接（[Node 文档：server.keepAliveTimeoutBuffer](https://nodejs.org/docs/latest-v24.x/api/http.html#serverkeepalivetimeoutbuffer)）。
+- 检查第三、四幕这两个超时的定时器默认每 30 秒才看一次（`connectionsCheckingInterval`），示例里改成了 100 毫秒，否则要等更久才会看到 408。
+- 文档里 `keepAliveTimeout` 的默认值写法不一致：`server.keepAliveTimeout` 一节写 5000，`http.createServer()` 的选项列表写 65000（[Node 文档：server.keepAliveTimeout](https://nodejs.org/docs/latest-v24.x/api/http.html#serverkeepalivetimeout)）。以运行结果为准：5000。
+- 慢慢发请求头、慢慢发请求体，是一种用很少的流量占住服务端连接的攻击方式，后两个超时就是防它的。文档要求服务前面没有反向代理时，它们不能设成 0。
+
+### 优雅退出
+
+部署新版本时，平台先给旧进程发 SIGTERM 信号，等一会儿再强制结束它。这段时间里该做的是：先不接新连接，等正在进行的回复结束，到时间还没结束的再强制断开。`server.close()` 做的是第一步，它到底等什么，看示例：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/shutdown.ts" region="close"
+```
+
+```text title="node examples/shutdown.ts"
+    5 毫秒  一条连接请求完 /healthz，空闲着
+    6 毫秒  另一条连接正在接收 /stream
+    6 毫秒  调用 server.close()
+    6 毫秒  服务端：一条连接关闭
+  507 毫秒  结束 /stream 这个响应
+ 6509 毫秒  server.close() 的回调：所有连接都关掉了
+ 6509 毫秒  服务端：一条连接关闭
+```
+
+- `server.close()` 立刻停止接新连接，并关掉此刻空闲的连接（Node 19 起，[Node 文档：server.close()](https://nodejs.org/docs/latest-v24.x/api/http.html#serverclosecallback)）。
+- 正在进行的响应不会被打断，`close()` 的回调要等所有连接都关掉才执行。
+- 坑在这里：`/stream` 在 507 毫秒结束了，回调却在 6509 毫秒才来。响应结束后那条连接变成空闲的 keep-alive 连接，`server.close()` 不会再回头关它，只能等 `keepAliveTimeout` 加缓冲的 6 秒。
+
+加上 `--idle` 运行，在关闭期间每个响应结束时调用 `server.closeIdleConnections()`，回调在 508 毫秒就来了。到时间还有请求没结束，就用 `server.closeAllConnections()` 全部断开（[Node 文档：server.closeAllConnections()](https://nodejs.org/docs/latest-v24.x/api/http.html#servercloseallconnections)）；断开会触发各自 `res` 的 `close`，模型跟着被取消。
+
+### 没人接住的 Promise 会让进程退出
+
+处理函数是 `async` 的，`createServer` 却不管它返回的 Promise。处理函数抛出的错误如果没人接住：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/unhandled.ts" region="server"
+```
+
+```text title="node examples/unhandled.ts（标准输出和标准错误，节选）"
+/ok → 200
+进程退出，退出码 1
+Error: 处理 /bad 时出错
+```
+
+浏览器里一个没人接住的 Promise 出错，只在控制台打一行。Node 默认的处理方式是 `throw`：当作未捕获的异常，整个进程退出（`node --help` 里 `--unhandled-rejections` 一项写着 `default: throw`）。进程一退出，所有人的连接一起断开。加上 `--catch` 运行，`/bad` 返回 500，后面的请求照常。所以 `createServer` 的回调里要给处理函数接一个 `.catch()`。
+
+## 动手写
+
+起始代码在 `workspace/2.5/src/` 下：
+
+| 文件 | 内容 | 要改吗 |
+| --- | --- | --- |
+| `model.ts` | 两个类型：`ChatTurn`、`ChatModel` | 不改 |
+| `http.ts` | 错误类型、发 JSON、读请求体、检查请求体 | 第 3 步改 `readJson` |
+| `server.ts` | `createChatServer` | 每一步都改 |
+| `demo-model.ts`、`main.ts` | 演示用的模型；启动服务 | 不改 |
+
+模型是注入进来的异步生成器，判题时换成由测试控制的假模型：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/model.ts" region="types"
+```
+
+`createChatServer` 的选项和返回值：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/server.ts" region="options"
+```
+
+先判一次题：
+
+<Command step={1} title="判题" command="pnpm lesson test 2.5" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（8 条）：
+  ✗ 回复逐片发出：模型给出一片，客户端就收到一片
+  ✗ 响应是 SSE，1.4 的解析器能读出每一片：回复里的换行和空行原样还原，最后一条是 done
+  ✗ 客户端中途断开：模型的 signal 立刻取消，生成器的 finally 执行
+  ✗ 请求体超过上限：立刻返回 413 并关掉连接，不等它传完
+  ✗ 模型出错：还没给出内容时返回 500，给出过内容后发 error 事件再结束
+  ✗ 模型长时间没有新内容时，定时发心跳注释
+  ✗ 客户端读得慢时，暂停向模型要数据；这时断开，模型照样被取消
+  ✗ close() 不再接新连接、等在途的流结束；超过等待时间就断开并取消模型，进程能退出
+```
+
+满足的一条是「请求体不是 JSON，或者不是 \{ messages: [...] \}，返回 400」：`parseChatRequest` 已经写好，`createServer` 的回调里也已经接好了 `.catch()`：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/starter/src/server.ts" region="create-server"
+```
+
+`sendError` 把 `HttpError` 变成 `{ "error": { "code", "message" } }` 响应，其他错误一律 500。2.8 会把错误统一成完整的模型，这里先用最简单的写法。
+
+### 第 1 步：逐片发出 SSE
+
+新建 `src/sse.ts`：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/sse.ts" region="sse"
+```
+
+在 `server.ts` 顶部的导入后面加一行 `import { sseEvent } from './sse.ts';`，再把 `streamReply` 整个换成：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/steps/step1/src/server.ts" region="stream-reply"
+```
+
+- `writeHead` 只是把状态码和响应头记下来，第一次 `write` 时和第一片一起发出去。
+- 每片一条 `delta` 事件，结束时一条 `done`。客户端靠 `done` 区分「回复完整结束」和「连接中途断了」，1.7 的页面靠 `[DONE]` 做同一件事。
+
+判题结果：9 条中满足 3 条，新满足的是「回复逐片发出」和「响应是 SSE……」。
+
+这时可以手动试一下。在 `workspace/2.5` 下运行 `node src/main.ts`，另开一个终端：
+
+```bash
+curl -N -X POST localhost:5420/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"你好"}]}'
+```
+
+`-N` 让 curl 收到一片就显示一片，不攒着。字会每 300 毫秒出来一段。
+
+### 第 2 步：断开时取消，两种出错，心跳
+
+`createChatServer` 开头取出选项的那一行，改成也取出 `heartbeatMs`：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/steps/step2/src/server.ts" region="defaults"
+```
+
+导入改成 `import { HEARTBEAT, sseEvent } from './sse.ts';`，在 `handle` 后面加一个发响应头、开始心跳的函数：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/server.ts" region="start-stream"
+```
+
+心跳的定时器在 `res` 的 `close` 里清掉：不管正常结束、出错还是客户端断开，`close` 都会触发。漏了这一句，每个请求都留下一个永远在跑的定时器，进程也退不出去。
+
+`streamReply` 换成：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/steps/step2/src/server.ts" region="stream-reply"
+```
+
+- `AbortController` 在调用模型之前创建、`close` 监听在调用模型之前注册：模型还没给出第一片时断开，也要能取消。
+- 拿到第一片才调用 `startStream`。模型一片都没给就结束时（空回复），循环后面补发响应头。
+- 出错时先看 `signal.aborted`：是客户端断开导致的，没人收回复，直接返回。
+- 响应头没发时抛出 `HttpError`，交给 `createServer` 回调里的 `.catch()` 回 500；发了就在流里发 `error` 事件。错误原文只打印到服务端日志，不发给客户端。
+
+判题结果：9 条中满足 6 条，新满足的是「客户端中途断开……」「模型出错……」「模型长时间没有新内容时，定时发心跳注释」。
+
+用 `node src/main.ts` 再试一次，curl 收到两三段后按 Ctrl+C，服务端的终端里能看到：
+
+```text title="服务端输出（节选）"
+[模型] 收到问题：你好
+[模型] 生成第 1 片
+[模型] 生成第 2 片
+[模型] 生成第 3 片
+[模型] 被取消，共生成 3 片
+```
+
+### 第 3 步：请求体限长，读得慢时暂停
+
+`http.ts` 里的 `readJson` 现在是这样，原理一节看过，不限大小：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/steps/step2/src/http.ts" region="read-json"
+```
+
+把它换成：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/http.ts" region="read-json"
+```
+
+`for await` 里抛出错误时，它会销毁 `req` 这个流，不再读剩下的请求体；对服务端收到的请求，Node 销毁它时不会关掉连接，所以还能回复 413。
+
+`server.ts` 里：
+
+1. 取出选项的那一行再加上 `maxBodyBytes`：
+
+   ```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/steps/step3/src/server.ts" region="defaults"
+   ```
+
+2. `handle` 里调用 `readJson` 时传入上限：`readJson(req, maxBodyBytes)`。
+3. `sendError` 多接收一个 `req`，请求体没读完就带上 `Connection: close`：
+
+   ```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/server.ts" region="send-error"
+   ```
+
+   `req.complete` 在请求体完整收到之后才是 `true`。`createServer` 回调里的调用相应改成 `sendError(req, res, error)`。
+
+4. 顶部导入 `import { once } from 'node:events';`，`streamReply` 循环里写 `delta` 的那一行换成：
+
+   ```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/examples/steps/step3/src/server.ts" region="stream-reply"
+   ```
+
+   只有 `for` 循环里多了一个 `await once(...)`，其余和第 2 步相同。`once` 收到已取消的 `signal` 会抛出 `AbortError`，循环体里抛出的错误让 `for await` 调用生成器的 `return()`，生成器的 `finally` 就执行了（图 2 的情况二）。
+
+判题结果：9 条中满足 8 条，新满足的是「请求体超过上限……」和「客户端读得慢时……」。
+
+### 第 4 步：优雅退出
+
+取出选项的那一行下面加一个关闭标记：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/server.ts" region="defaults"
+```
+
+`createServer` 的回调里加上关闭期间的收尾：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/server.ts" region="create-server"
+```
+
+`close` 换成：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/server.ts" region="close"
+```
+
+- `server.close()` 停止接新连接、关掉空闲连接；它的回调要等所有连接都关掉。
+- 在途的请求结束时，上面 `res` 的 `close` 回调关掉它变空闲的连接，不等 6 秒。
+- 到时间还没结束的，`closeAllConnections()` 全部断开，第 2 步的 `close` 监听会取消各自的模型。
+
+`main.ts` 收到 SIGINT、SIGTERM 时调用它，之后不调用 `process.exit()`：
+
+```ts file="../../../../lessons/stage-2/2-5-native-http-streaming/solution/src/main.ts" region="signals"
+```
+
+不强制退出是故意的：`close()` 做对了，定时器和连接都清干净，进程会自己结束；退不出去说明还有东西没收拾。
+
+判题结果：9 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 请求体不合法返回 400 | 1 / 9 |
+| 第 1 步 | 逐片发出；SSE 格式 | 3 / 9 |
+| 第 2 步 | 断开取消；两种出错；心跳 | 6 / 9 |
+| 第 3 步 | 413；读得慢时暂停 | 8 / 9 |
+| 第 4 步 | 优雅退出 | 9 / 9 |
+
+### 看自己代码的运行效果
+
+<Command step={2} title="运行自己的代码" command="pnpm lesson demo 2.5 --mine" />
+
+示例分四幕：逐片到达的时间、断开后模型生成了几片、客户端不读时向模型要了多少、流进行到一半时调用 `close()`。第四幕的输出：
+
+```text title="运行输出（第四幕）"
+第四幕：流进行到一半时调用 close()
+   第 204 毫秒：状态码 200，text/event-stream; charset=utf-8
+   第 204 毫秒：event: delta  data: {"text":"一"}
+   第 303 毫秒：调用 close(3000)
+   新连接：ECONNREFUSED
+   第 405 毫秒：event: delta  data: {"text":"二"}
+   第 606 毫秒：event: delta  data: {"text":"三"}
+   第 807 毫秒：event: delta  data: {"text":"四"}
+   第 1008 毫秒：close() 返回
+   第 1008 毫秒：event: delta  data: {"text":"五"}
+   第 1008 毫秒：event: done  data: {}
+```
+
+毫秒数取决于机器。调用 `close()` 之后新连接被拒绝，在途的回复照常发完，`close()` 在它结束时就返回。
+
+## 常见错误
+
+<Callout type="warning" title="客户端早就断开了，服务端日志里模型还在一片片生成">
+  用 `req.on('close')` 判断断开。从 Node 16 起，`req` 的 `close` 在请求体读完时就触发；`readJson` 读完请求体后才注册监听，它已经错过了，客户端断开时不会再触发。改成 `res.on('close')`，并用 `res.writableFinished` 排除正常结束。
+</Callout>
+
+<Callout type="warning" title="回复里一有空行，前端就少了后半段">
+  把模型的文字直接写成 `data: ${text}`。SSE 按换行切行，空行会提前结束这条事件，后面的行被当成不认识的字段丢掉。用 `JSON.stringify` 把文字放进 `data`，换行就变成了 `\n` 两个字符。
+</Callout>
+
+<Callout type="warning" title="模型服务连不上时，前端收到 200 和一条空的流">
+  一进 `streamReply` 就 `writeHead(200, …)`，模型在第一片之前出错，状态码已经改不了。等拿到第一片再发响应头，在这之前出错回 500。
+</Callout>
+
+<Callout type="warning" title="客户端读得慢的时候断开，模型再也不会结束">
+  等 `drain` 时写成 `await once(res, 'drain')`。断开的连接不会再有 `drain`，这个 `await` 永远等下去，生成器停在 `yield` 上，`finally` 不执行。给它传 `{ signal }`，断开时抛出 `AbortError`。
+</Callout>
+
+<Callout type="warning" title="发 SIGTERM 后，回复早就结束了，进程还要等 6 秒才退出">
+  `close()` 只调用了 `server.close()`。在途的请求结束后，它的连接成了空闲的 keep-alive 连接，`server.close()` 不会再去关它，要等 `keepAliveTimeout` 加缓冲时间。关闭期间，每个请求结束时调用 `server.closeIdleConnections()`。
+</Callout>
+
+<Callout type="warning" title="发了一个格式不对的请求，整个服务退出了">
+  `createServer` 的回调里直接 `void handle(req, res)` 或者什么都不接。`readJson` 抛出的 400 没人接住，Node 默认让进程以退出码 1 结束。给处理函数接 `.catch()`，把错误变成错误响应。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="处理函数里先 `await readJson(req)` 读完请求体，再写 `req.on('close', () => controller.abort())`，然后开始流式输出。客户端中途断开时会怎样？"
+  options={['模型立刻被取消：req 的 close 表示客户端断开了连接，和 res 的 close 一样，只是写在 req 上更直观', '模型不会被取消：req 的 close 在请求体读完时已经触发过，注册得太晚，断开时不会再触发', '注册监听时 Node 抛出 ERR_STREAM_DESTROYED', '只有客户端用 HTTP/2 时模型才会被取消']}
+  answer={2}
+  explanation="Node 16 起，req 的 close 表示请求已经收完，和连接无关。读完请求体后它已经触发，之后注册的监听永远等不到。判断断开要看 res 的 close 加 writableFinished。选第一项是按 Node 16 之前的行为理解的。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端发出两条 delta 后模型出错。这时把 `res.statusCode` 改成 500 再结束响应，客户端看到的是什么？"
+  options={['状态码 500：end() 时按新的状态码重发响应，前两条 delta 被丢弃', '状态码 500：前两条 delta 照常显示，状态码随 end() 补发', '连接被重置：改已发出的状态码触发 ERR_HTTP_HEADERS_SENT', '状态码仍是 200：状态行在第一片写出时已经发走，改了也没用']}
+  answer={4}
+  explanation="状态行和响应头随第一片响应体一起发出，之后改 statusCode 不报错也不生效。能做的只有在流里发一条 error 事件再结束。所以这一节等第一片到了才发响应头，在那之前出错还能回 500。"
+/>
+
+<Quiz
+  type="single"
+  question="一个 SSE 回复要持续 10 分钟，服务端的 requestTimeout 是默认的 5 分钟。第 5 分钟时会发生什么？"
+  options={['什么都不发生：requestTimeout 只限制接收请求的时间，请求收完之后响应写多久都不受它影响', '服务端发出 408 Request Timeout 并断开连接：从收到请求起，整个请求加响应超过了 5 分钟', '服务端断开连接，但不发 408', '服务端自动发一条心跳，重新开始计时']}
+  answer={1}
+  explanation="requestTimeout 和 headersTimeout 管的都是「收」：请求在时限内收完就不再计时。会断开长连接的是中间的代理和负载均衡，所以要发心跳。"
+/>
+
+<Quiz
+  type="multi"
+  question="客户端连上后一个字节都不读。服务端的循环是 `for await (const text of model(...)) res.write(sseEvent('delta', { text }))`，没有等 drain。下面哪些说法正确？"
+  options={['数据先塞满两端操作系统的套接字缓冲区', 'res.write 开始返回 false，但数据照样收下，排在进程内存里', '缓冲区满了以后 res.write 抛出异常，循环停止', '模型被一直要下去，没发出去的数据越堆越多', 'Node 自动暂停 for await，等客户端读走再继续']}
+  answer={[1, 2, 4]}
+  explanation="write 返回 false 只是提醒，不拒收也不抛错；for await 不知道这个返回值，会一直向模型要下一片。要在返回 false 时 await drain，循环才会停下来，模型也跟着暂停。"
+/>
+
+<Quiz
+  type="single"
+  question="模型的回复是 `好的\n\n第二段`。服务端写成 `event: delta\ndata: ${text}\n\n`，1.4 的解析器读出的 delta 是什么？"
+  options={['`好的\\n\\n第二段`', '`好的` 和 `第二段` 两条 delta', '`好的`，「第二段」那一行被当成不认识的字段丢掉', '解析出错，抛出异常']}
+  answer={3}
+  explanation="data 行之后的空行结束了这条事件，所以 delta 只有「好的」。「第二段」这一行没有冒号，整行被当成字段名、值为空，不认识的字段忽略。它也不会变成第二条 delta：它不是 data 字段，而且后面的空行派发时 data 缓冲是空的。"
+/>
+
+<Quiz
+  type="single"
+  question="`close()` 里只写了 `server.close()` 和到时间调用 `closeAllConnections()` 的定时器。一个回复在调用 close() 后 0.5 秒正常结束，客户端用 keep-alive。close() 大约多久返回？"
+  options={['0.5 秒左右：服务端已经不接新请求，回复一结束 server.close() 就顺手关掉这条连接', '大约 6 秒：连接变空闲后，要等 keepAliveTimeout 加缓冲时间才被关掉', '立刻返回，server.close() 不等任何连接', '永远不返回']}
+  answer={2}
+  explanation="server.close() 只在被调用的那一刻关掉空闲连接。之后变空闲的连接它不管，要等 keepAliveTimeout（5 秒）加 keepAliveTimeoutBuffer（1 秒）。在途请求结束时调用 closeIdleConnections()，才能 0.5 秒左右返回；如果等待时间设得比 6 秒短，就会被定时器强制断开。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端的某个请求处理函数里，有一个没有 await、也没有 catch 的 Promise 出错了。在 Node 默认设置下会怎样？"
+  options={['控制台打印一条警告，进程继续运行，和浏览器一样', '只有这个请求返回 500', '整个进程以退出码 1 结束，所有连接一起断开', '这个 Promise 被自动重试一次']}
+  answer={3}
+  explanation="--unhandled-rejections 的默认值是 throw：没人接住的拒绝当作未捕获的异常，进程退出。浏览器里同样的情况只在控制台打一行，这是最容易带进服务端的误解。"
+/>
+
+## 练习
+
+在 `workspace/2.5/src/` 里按「动手写」改 `server.ts`、`http.ts`，新建 `sse.ts`。判题会检查 9 条要求：
+
+- 回复逐片发出：模型给出一片，客户端就收到一片
+- 响应是 SSE，1.4 的解析器能读出每一片：回复里的换行和空行原样还原，最后一条是 done
+- 客户端中途断开：模型的 signal 立刻取消，生成器的 finally 执行
+- 请求体不是 JSON，或者不是 \{ messages: [...] \}，返回 400
+- 请求体超过上限：立刻返回 413 并关掉连接，不等它传完
+- 模型出错：还没给出内容时返回 500，给出过内容后发 error 事件再结束
+- 模型长时间没有新内容时，定时发心跳注释
+- 客户端读得慢时，暂停向模型要数据；这时断开，模型照样被取消
+- close() 不再接新连接、等在途的流结束；超过等待时间就断开并取消模型，进程能退出
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.5" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.5" />
+
+<Note>判题用的是由测试控制的假模型和 1.4 参考答案里的解析器，客户端分别用 `http.request` 和不经过 http 模块的原始 TCP 连接。每个用例用系统分配的空闲端口，结束时关掉所有连接。处理请求时有错误没人接住，失败说明会直接指出来。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 用 1.7 的对话页连这一节的服务：
+   1. 在 `workspace/1.7` 新建 `vite.config.ts`，只放 `plugins: [react()]` 和 `server: { proxy: { '/api/chat': 'http://127.0.0.1:5420' } }`（`react` 从 `@vitejs/plugin-react` 导入）。`pnpm lesson demo 1.7` 用的是课程目录里的另一份配置，它会把 `/api/chat` 转给模拟模型，所以这里另写一份。
+   2. 改 `workspace/1.7/src/useChatStream.ts`：`readEvents` 已经给出了 `event`，按 `delta`、`done`、`error` 分支处理，`done` 代替原来的 `[DONE]`，`error` 事件里的 `error.message` 当作错误说明。
+   3. 另开一个终端，在 `workspace/2.5` 运行 `node src/main.ts`；再在 `workspace/1.7` 运行 `npx vite`，打开它打印的地址。
+
+   页面上「慢速回复」「中途断流」「服务端 500」这几个标记只对模拟模型有效，连这一节的服务时不起作用。点「停止」或关掉标签页，服务端的终端里能看到「被取消」。
+2. 现在的心跳不管有没有内容都每 15 秒发一次。改成「距离上一次写出超过 15 秒才发」，想想要在哪几处记下写出的时间。
+
+## 小结
+
+- 请求头一到处理函数就被调用；请求体和响应体都是流。一条连接上可以先后跑多个请求，Node 进程一直在，请求留下的定时器和监听器不会自动消失。
+- 响应头随第一片响应体发出，之后改不了。流式接口拿到第一片再发响应头：之前出错回 500，之后出错发 `error` 事件再结束。
+- `data` 用 JSON，换行不会破坏格式。响应头带 `text/event-stream`、`Cache-Control: no-cache`，前面有 Nginx 时加 `X-Accel-Buffering: no`；没有内容时定时发注释行当心跳。
+- 判断客户端断开看 `res` 的 `close` 加 `writableFinished`，不看 `req` 的 `close`。断开时 `abort()`，模型和等 `drain` 的地方都听这个 `signal`。
+- `write()` 返回 `false` 就等 `drain`，`for await` 停下来，模型跟着暂停。
+- 三个超时都只管接收请求：`keepAliveTimeout` 管空闲连接，`headersTimeout`、`requestTimeout` 防慢速攻击。
+- 优雅退出：`server.close()` 停止接新连接，请求结束时 `closeIdleConnections()`，到时间 `closeAllConnections()`。处理函数的错误要接住，没人接的 Promise 会让整个进程退出。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node 文档：http 模块', href: 'https://nodejs.org/docs/latest-v24.x/api/http.html' },
+    { title: 'Node 文档：server.close() 与空闲连接', href: 'https://nodejs.org/docs/latest-v24.x/api/http.html#serverclosecallback' },
+    { title: 'Node 文档：IncomingMessage 的 close 事件（Node 16 的变化）', href: 'https://nodejs.org/docs/latest-v24.x/api/http.html#event-close_3' },
+    { title: 'Node 文档：events.once() 的 signal 选项', href: 'https://nodejs.org/docs/latest-v24.x/api/events.html#eventsonceemitter-name-options' },
+    { title: 'Node 文档：--unhandled-rejections', href: 'https://nodejs.org/docs/latest-v24.x/api/cli.html#--unhandled-rejectionsmode' },
+    { title: 'HTML 标准：Server-sent events 的 Authoring notes（心跳）', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#authoring-notes' },
+    { title: 'Nginx 文档：proxy_buffering 与 X-Accel-Buffering', href: 'https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering' },
+    { title: 'MDN：HTTP 413 Content Too Large', href: 'https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/413' },
+  ]}
+/>

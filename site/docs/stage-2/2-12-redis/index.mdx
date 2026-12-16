@@ -1,0 +1,672 @@
+---
+lesson: '2.12'
+language: typescript
+goals:
+  - 说清 Redis 单线程执行命令、数据在内存、键会过期这三点各带来什么，判断一个需求该放 PostgreSQL 还是 Redis
+  - 写出用 Lua 脚本实现的令牌桶：多个实例共用额度、并发时不超发、时间可以注入、键会过期
+  - 配置好 node-redis：Redis 连不上或卡住时按配置放行或拒绝，不把请求卡住，也不让进程退出
+  - 写出合并回源的缓存，说清缓存穿透、击穿、雪崩各是什么、怎么防
+  - 写出只能由持有者释放的锁，说清分布式锁防不住什么、围栏令牌怎么补上
+prerequisites:
+  - '2.10'
+---
+
+## 为什么需要
+
+模型接口按次收费。一个用户写了个脚本，每秒发 50 个请求。服务端有「每人每秒 10 次」的限流，但它是每台服务器在自己内存里计数：服务部署了 3 台，负载均衡把请求平均分过去，每台都觉得「这个用户每秒才十几次，放行 10 次」，加起来每秒放行了 30 次。服务一重启，计数还清零了。
+
+计数要放在 3 台服务器都能访问、又足够快的地方。2.10 的 PostgreSQL 原子更新也能做到不超发，那为什么还要再加一个 Redis？这一节先把这个问题讲清楚，再写三样东西：
+
+- `src/rate-limiter.ts`：令牌桶限流，3 个实例共用额度，Redis 出故障时按配置放行或拒绝。
+- `src/cache.ts`：带合并回源的缓存，热点数据过期的一瞬间只查一次数据库。
+- `src/lock.ts`：只能由持有者释放、带围栏令牌的锁。
+
+后面 2.20 的实时网关有多个实例时，会用这一节讲的发布订阅在实例之间转发消息。
+
+## 原理
+
+### Redis：放在内存里、一次执行一条命令的键值服务
+
+**Redis** 是一个独立运行的服务，程序通过网络连上它，用命令读写「键 → 值」。和 PostgreSQL 比，有三点不同：
+
+- 数据放在内存里，读写一次通常不到 1 毫秒。代价是内存贵、容量小；写磁盘靠定期快照或追加日志。默认只开快照、不开追加日志，按「1 小时内有 1 次改动、5 分钟内有 100 次、1 分钟内有 1 万次」存一次盘（见 [redis.conf 的 SNAPSHOTTING 一节](https://github.com/redis/redis/blob/unstable/redis.conf)），异常退出时上次快照之后的写入都会丢掉，[持久化文档](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/#rdb-disadvantages)的说法是要准备好丢掉最近几分钟的数据，写得少时可能接近 1 小时。
+- 执行命令是**单线程**的：同一时刻只执行一条命令，所有连接的命令排成一队。和 Node 的事件循环很像，[Redis 文档](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/#single-threaded-nature-of-redis)也拿 Node 做了对照。好处是每条命令天然不会被打断；坏处是一条慢命令会让所有人等着。
+- 键可以带过期时间，到点自己消失。
+
+本节的示例和判题都用 lesson-kit 起的临时 Redis，地址形如 `redis://:<随机密码>@127.0.0.1:<端口>`，每次运行密码和端口都不同；用环境变量 `TEST_REDIS_URL` 指定的外部 Redis 时，地址末尾还可能带编号库，如 `/3`。**编号库**是同一个 Redis 里互相隔开的几套键空间，用 `SELECT` 切换。代码一律把地址原样交给驱动，不自己拼主机、端口，也不假设是 0 号库。
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/basics.ts" region="types"
+```
+
+```bash
+cd lessons/stage-2/2-12-redis
+node examples/basics.ts
+```
+
+```text title="运行输出（第 ① 幕）"
+① 五种常用类型
+   字符串 INCR 计数：1 → 2
+   哈希 HGETALL：{"tokens":"4.5","ts":"1700000000000"}
+   列表 LRANGE：["ses_1","ses_2","ses_3"]
+   集合 SMEMBERS（重复的只留一个）：["user_1","user_2"]
+   有序集合 ZRANGE（按分数从小到大）：["user_2","user_1"]
+```
+
+| 类型 | 像 JavaScript 里的 | 常见用途 |
+| --- | --- | --- |
+| 字符串 | 一个字符串或数字 | 计数器、缓存一段 JSON、锁 |
+| 哈希 | 值都是字符串的对象 | 一个用户的令牌桶 |
+| 列表 | 数组，两头增删快 | 最近访问的会话 |
+| 集合 | `Set` | 在线用户 |
+| 有序集合 | 按分数排好序的 `Set` | 排行榜、按时间排的记录 |
+
+值都是字符串：哈希里存的 `4.5` 取回来是 `'4.5'`，要自己转数字。
+
+第 ③ 幕让一个连接执行一段空转的 Lua 脚本（下面会讲脚本），同时用另一个连接发 `PING`：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/basics.ts" region="single-thread"
+```
+
+```text title="运行输出（第 ③ 幕，数字取决于机器）"
+③ 单线程：一条慢命令执行时，别的连接的命令都要排队
+   平时 PING 一次：0.2 毫秒
+   慢脚本执行期间 PING 一次：97.9 毫秒
+```
+
+`PING` 本身不慢，它是在排队。所以放进 Redis 的每一步都要快：不在脚本里循环大量数据，不在线上用 `KEYS` 遍历所有键（文档建议用 `SCAN`）。
+
+### 过期与淘汰
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/basics.ts" region="expire"
+```
+
+```text title="运行输出（第 ② 幕）"
+② 过期：SET 时带 PX 100，100 毫秒后键自己消失
+   刚写入：PTTL=100，GET=user_1
+   150 毫秒后：PTTL=-2，GET=null
+   没设过期的键：PTTL=-1
+```
+
+`PTTL` 返回剩余的毫秒数，`-1` 表示没有过期时间，`-2` 表示键不存在。几条要记住的规则，见 [Redis 文档：EXPIRE](https://redis.io/docs/latest/commands/expire/)：
+
+- 过期的键有两种方式被删掉：有人访问时发现已经过期（被动），以及 Redis 定期随机抽查带过期时间的键（主动）。
+- 用 `SET` 覆盖一个键会清掉它原来的过期时间；`INCR`、`HSET` 这类「改内容」的命令不会动过期时间。
+- 过期时间的误差在 1 毫秒以内。
+
+过期是「到点删掉」，**淘汰**是「内存满了删掉别的」。64 位系统上 `maxmemory` 默认是 0，即不限制；本节的临时实例上 `maxmemory-policy` 是 `noeviction`：内存满了不删任何键，写入直接报错。专门做缓存的实例会改成 `allkeys-lru` 之类，满了先删最久没用的键，见 [Redis 文档：淘汰](https://redis.io/docs/latest/develop/reference/eviction/)。所以不能指望「反正会被淘汰」：限流和锁的键都要自己设过期时间。
+
+### 「先读再写」在 Redis 里也不是原子的
+
+单线程只保证**一条命令**不被打断。令牌桶要「读出还剩几个令牌 → 在代码里算 → 写回」，这是三条命令，两个请求的命令照样能交错，和 2.10 的丢失更新是同一回事：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/check-then-set.ts" region="interleave"
+```
+
+```bash
+node examples/check-then-set.ts
+```
+
+```text title="运行输出（第 ① 幕）"
+① 先读再写：桶里只剩 1 个令牌，A、B 两个请求交错执行
+   A  HGET tokens  →  "1"
+   B  HGET tokens  →  "1"
+   A  够用，HSET tokens 0  →  0
+   B  够用，HSET tokens 0  →  0
+   结果：A、B 都放行了，桶里还剩 0 个
+```
+
+（`HSET` 返回的是新增了几个字段，字段已经存在时是 0。）
+
+Redis 有两种办法，和 2.10 的解法一一对应：
+
+**WATCH 加事务**，相当于 2.10 的乐观锁。`MULTI` 之后的命令先排队，`EXEC` 时一起执行；`WATCH` 的键在 `EXEC` 之前被别人改过，整个事务放弃，要重新读一遍再试，见 [Redis 文档：事务](https://redis.io/docs/latest/develop/using-commands/transactions/)：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/check-then-set.ts" region="watch"
+```
+
+```text title="运行输出（第 ② 幕）"
+② WATCH 加事务（乐观锁）：读完之后键被别人改过，EXEC 就整个放弃
+   A  WATCH bucket:user_1  →  "OK"
+   A  HGET tokens  →  "1"
+   B  HSET tokens 0（B 先取走了）  →  0
+   A  EXEC 被放弃：WatchError，要重新读一遍再试
+```
+
+`WATCH` 是连接上的状态，几个请求共用一个客户端（node-redis 的客户端就是一条连接）时会互相干扰；同一个热点键上并发越多，重试越多。
+
+**Lua 脚本**，相当于 2.10 的原子更新。把读、判断、写写成一段脚本交给 Redis 执行。[Redis 文档](https://redis.io/docs/latest/develop/programmability/eval-intro/)保证脚本原子执行：脚本运行期间服务器不做别的事。
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/check-then-set.ts" region="lua"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ Lua 脚本：读、判断、写在 Redis 里一次执行完，中间插不进别的命令
+   A 得到 1，B 得到 0（1 是放行），桶里还剩 0 个
+```
+
+写脚本时注意三点：
+
+- 脚本用到的键名一律通过 `KEYS` 传进去，其他参数通过 `ARGV`，都是字符串。文档要求脚本只访问 `KEYS` 里给出的键，否则在集群部署下会出错。
+- 脚本返回数字时会**去掉小数部分**：返回 `2.5`，客户端拿到的是 `2`。要返回小数就转成字符串，见 [Redis 文档：Lua 到 RESP 的类型转换](https://redis.io/docs/latest/develop/programmability/lua-api/#lua-to-resp2-type-conversion)。反过来，把小数作为参数传给 `redis.call` 时会转成字符串，精度足够。
+- 脚本执行期间所有人都在等，只做几条命令就结束。`EVAL` 每次都把脚本原文发过去，Redis 按脚本的 SHA1 缓存编译结果；在意带宽时改用 `EVALSHA` 只发摘要，脚本不在缓存里时会报 `NOSCRIPT`，要重新加载。
+
+### 三种限流算法
+
+限流的规则一般写成「每秒最多 N 个」。三种常见算法在平时差别不大，差在窗口边界上：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/window-edge.ts" region="algorithms"
+```
+
+```bash
+node examples/window-edge.ts
+```
+
+```text title="运行输出"
+固定窗口：第 0.9 秒放行 10 个，第 1.0 秒放行 10 个，0.1 秒内共 20 个
+滑动窗口：第 0.9 秒放行 10 个，第 1.0 秒放行 0 个，0.1 秒内共 10 个
+令牌桶  ：第 0.9 秒放行 10 个，第 1.0 秒放行 1 个，0.1 秒内共 11 个
+```
+
+<Figure
+  name="stage-2/2-12-redis/rate-limit-edge"
+  alt="三行对比图，横轴是 0.5 秒到 1.5 秒的时间线，1.0 秒处有一条虚线标着整秒边界。规则都是每秒最多 10 个，第 0.9 秒和第 1.0 秒各来 10 个请求。固定窗口（按整秒分段计数）：0.9 秒放行 10，1.0 秒放行 10（红色），说明 0.1 秒内放行 20 个，边界两侧各算一个窗口。滑动窗口（只数最近 1 秒内的）：0.9 秒放行 10，1.0 秒拒绝 10，说明任何 1 秒内都不超过 10 个。令牌桶（容量 10，每秒补 10 个）：0.9 秒放行 10，1.0 秒放行 1，说明最多一次突发 10 个，之后按每秒 10 个补。读图：固定窗口在边界两侧各给一份额度，短时间内能放过两倍；滑动窗口最严；令牌桶允许的突发量就是桶的容量。"
+  caption="图 1　三种限流算法在窗口边界上的表现"
+/>
+
+- **固定窗口**最简单，一个 `INCR` 加过期时间就能实现，但边界两侧各算一个窗口，0.1 秒内能放过两倍。
+- **滑动窗口**要记下每次放行的时间（Redis 里用有序集合），最严格，但每个用户要存最近 N 条记录。
+- **令牌桶**只存两个数：桶里还剩几个令牌、上次是什么时候算的。每次取令牌时先按经过的时间补上（`经过的毫秒数 ÷ 补 1 个要多少毫秒`，最多补满），够 1 个就放行。容量决定一口气最多放过几个，补充速度决定长期的平均速度：任意 T 秒内最多放过 `容量 + 速度 × T` 个。
+
+本节用令牌桶：允许正常用户偶尔连点几下，又把长期速度限死；被拒绝时还能算出「再等多少毫秒能攒够 1 个令牌」，告诉客户端什么时候重试。HTTP 里用 429 状态码（[RFC 6585](https://www.rfc-editor.org/rfc/rfc6585#section-4)）加 `Retry-After` 响应头（[RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3)），2.8 已经登记了错误码 `rate_limited`。
+
+**时间从哪来**。令牌桶要知道「现在几点」。本节的限流器把时间作为脚本参数从 Node 传进去（`now()`，默认 `Date.now`），判题注入假时钟，不用真的等。生产里也可以在脚本里调用 Redis 的 `TIME` 命令：Redis 7.0 起脚本只按「效果」复制给副本，脚本里先读 `TIME` 再写入是允许的（见 [Redis 文档：脚本复制](https://redis.io/docs/latest/develop/programmability/eval-intro/#script-replication)）。两种做法的代价：
+
+| 时间来源 | 好处 | 代价 |
+| --- | --- | --- |
+| 应用传入 | 能注入，测试不用等 | 各台时钟有偏差，快的会提前补令牌 |
+| 脚本里读 `TIME` | 所有实例用一个时钟 | 测试控制不了时间，只能真的等 |
+
+本节的脚本遇到「现在」比上次记录的时间还早（时钟慢的实例）时不补令牌，只取令牌，不会因为时钟往回走多给。
+
+### Redis 连不上时：限流该放行还是拒绝
+
+加了 Redis，就多了一个会坏的东西。Redis 挂了，限流器是放行（失败开放）还是拒绝（失败关闭），是**产品决定**：放行，Redis 故障期间额度失效，模型接口的费用可能失控；拒绝，Redis 一挂整个服务都不能用。本节把它做成配置 `whenUnavailable: 'allow' | 'deny'`。
+
+不管选哪个，都不能让请求卡住。先看 node-redis 断线时默认怎么做：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/offline-queue.ts" region="queued"
+```
+
+```bash
+node examples/offline-queue.ts
+```
+
+```text title="运行输出（数字取决于机器）"
+① 默认配置，Redis 还没起来：INCR 等 200 毫秒放弃；500 毫秒后 Redis 起来了
+   INCR visits：超时，不等了
+   Redis 起来之后，visits = 1：调用方早就放弃了，命令还是执行了
+② 默认配置，Redis 一直起不来：命令在离线队列里最多等多久
+   GET visits：失败 TimeoutError：Command timed out after 5000ms waiting to be sent（5002 毫秒）
+③ disableOfflineQueue: true，Redis 起不来：没连上时命令立刻失败
+   GET visits：失败 ClientOfflineError：The client is offline（0 毫秒）
+④ 连上之后 Redis 卡住不回：命令已经发出去了，离线队列和它的超时都管不着
+   GET visits：返回 "超时，不等了"（6001 毫秒）
+```
+
+四幕各说明一件事：
+
+1. 没连上时，node-redis 默认把命令放进**离线队列**，等重连成功再发出去（`createClient` 的选项 `disableOfflineQueue` 默认是 `false`）。调用方放弃了，命令还在队列里，Redis 一恢复就执行了：限流时这意味着已经按故障处理过的请求，又扣了一次令牌。
+2. 排在离线队列里的命令默认最多等 5 秒，然后以 `TimeoutError` 失败。这个 5 秒来自 node-redis 6 的命令选项 `timeout` 的默认值（源码 `DEFAULT_COMMAND_TIMEOUT = 5000`），它只管「还没发出去」的命令。Redis 挂掉期间，每个请求都要白等 5 秒。
+3. `disableOfflineQueue: true`：没连上时命令立刻失败，调用方马上就能降级。
+4. 连接还在、Redis 却不回（机器卡死、网络半断）时，命令已经发出去了，上面两条都管不着，默认会一直等。只能自己加超时：等不到就不等了，按故障处理。
+
+还有一个更要命的默认行为：客户端是 EventEmitter，连接断开时它会发 `error` 事件，没有监听器时 Node 直接抛出，整个进程退出：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/no-error-listener.ts" region="crash"
+```
+
+```text title="node examples/no-error-listener.ts 的输出（节选）"
+服务在处理请求：PING → PONG
+服务在处理请求：PING → PONG
+Redis 的连接断了一次（网络抖动、Redis 重启都会这样）
+进程退出，退出码 1
+node:events:505
+    throw er; // Unhandled 'error' event
+    ^
+
+SocketClosedUnexpectedlyError: Socket closed unexpectedly
+```
+
+加上 `client.on('error', …)` 之后，驱动会自己按退避重连（默认每次等 `2^重试次数 × 50` 毫秒，最多 2 秒，再加 0～200 毫秒的随机抖动），服务照常运行。
+
+### 缓存：读写顺序和三种事故
+
+**缓存**是把算起来慢的结果（数据库查询、模型的摘要）先存在快的地方，下次直接拿。最常见的用法叫「旁路缓存」：
+
+- 读：先 `GET`，命中就返回；没命中就查数据库（**回源**），结果 `SET` 进缓存，带过期时间。
+- 写：先更新数据库，再**删掉**缓存，下次读的时候重新回源。不直接写缓存：两个写请求的「写数据库」和「写缓存」可能交错，缓存里留下的是旧值。先删缓存再改数据库也不行：删完、改完之前，一个读请求回源读到旧值，又把旧值写回了缓存。
+
+缓存出事故通常是下面三种：
+
+| 名字 | 现象 | 防法 |
+| --- | --- | --- |
+| 穿透 | 查不存在的数据，永远不命中 | 「查无此项」也缓存（存 `null`） |
+| 击穿 | 热点键过期的一瞬间，大量请求一起回源 | 同一个键同时只回源一次 |
+| 雪崩 | 一大批键同时过期，或 Redis 整个挂了 | 过期时间加随机量；挂了就直接回源 |
+
+<Figure
+  name="stage-2/2-12-redis/cache-stampede"
+  alt="左右两栏对比。左栏「不合并」：100 个请求同时到达 getOrLoad('ses_1', load)，GET cache:ses_1 100 次都没命中，100 次 load() 每个请求各查一次数据库（红色），100 次 SET 写回的都是同一个值，结论：数据库瞬间多出 100 倍的查询。右栏「合并回源」：同样 100 个请求、GET 都没命中，第 1 个请求调用 load() 并把 Promise 放进 loading 表（深蓝色），其余 99 个请求从 loading 表拿到同一个 Promise 一起等，结论：查 1 次数据库、SET 1 次，结束后（成功或失败）从 loading 表删掉。读图：合并只在一个进程里生效，3 个实例最多各回源 1 次；要做到全局只回源 1 次，要用 Redis 抢一把回源锁。"
+  caption="图 2　缓存击穿与合并回源"
+/>
+
+合并回源的关键是把「正在进行的回源」本身存起来：一个 `Map<键, Promise>`。前端写过请求去重的话，这是同一个办法。两个细节：查 `Map` 和放进 `Map` 之间不能有 `await`，否则两个请求都看到「没人在回源」；回源失败时也要从 `Map` 里删掉，否则后面的请求会一直拿到这次的错误。
+
+### 分布式锁：防得住什么，防不住什么
+
+有些事同一时刻只能有一个实例做，比如「给某个会话生成标题」。**分布式锁**就是在 Redis 里放一个键表示「有人在做」。[Redis 文档](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/#correct-implementation-with-a-single-instance)给出的单实例做法：
+
+- 加锁：`SET 锁的键 随机值 NX PX 30000`。`NX` 表示键不存在才设置，「有没有人占着」和「占上」一步完成；`PX` 让锁到时自动释放，持有者崩溃了锁也不会永远占着。
+- 解锁：只有锁的值还是自己当初写进去的随机值时才删除，判断和删除放在一个 Lua 脚本里（Redis 8.4 起可以用 `DELEX key IFEQ 随机值` 一条命令完成）。只用 `DEL` 不行：持有者卡住超过了锁的有效期，锁已经过期、被别人拿到，它这时再 `DEL`，删掉的是别人的锁。
+
+这把锁**防不住**的事，同一篇文档里列了这几种，前两种在最后的[「一致性说明」](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/#disclaimer-about-consistency)，第三种在[「为什么基于主从切换的做法不够」](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/#why-failover-based-implementations-are-not-enough)一节：
+
+- 锁过期了，持有者却不知道。垃圾回收、CPU 被抢、网络慢都可能让持有者停顿超过有效期，这时两个人都以为自己拿着锁。延长锁的有效期只能降低概率。文档的建议是实现**围栏令牌**（fencing token），并说明这一点适用于任何分布式锁系统。
+- Redis 的过期时间不是按单调时钟算的，服务器时间被调整时，锁可能被多个进程同时拿到。
+- 主节点挂了切到副本时，副本可能还没收到加锁的写入（复制是异步的），别人又能拿到同一把锁。
+
+围栏令牌是一个每次加锁都递增的数字。持有者写共享资源时带上它，资源那边记下见过的最大值，比它小的写入一律拒绝：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/fencing.ts" region="pause"
+```
+
+```bash
+node examples/fencing.ts
+```
+
+```text title="运行输出"
+① A 拿到锁，围栏令牌 1，锁 100 毫秒后过期
+② A 卡住了 200 毫秒（垃圾回收、CPU 被抢、网络慢都可能）
+③ 锁已过期，B 拿到锁，围栏令牌 2
+④ B 写入标题「B 的标题」：写入成功
+⑤ A 醒来，以为自己还拿着锁，写入「A 的标题」：被拒绝：令牌比见过的小
+⑥ A 释放锁：没删，锁已经不是 A 的了
+   最后的标题：B 的标题
+```
+
+真正挡住 A 的是第 ⑤ 步资源那边的检查，不是锁。资源是 PostgreSQL 的一行时，这个检查就是 2.10 的原子更新：`UPDATE … SET title = $1, fence = $2 WHERE id = $3 AND fence < $2`。反过来想：如果资源本身就在 PostgreSQL 里，很多时候直接用 2.10 的原子更新或 `SELECT … FOR UPDATE` 就够了，不需要 Redis 锁。
+
+### 发布订阅：只转发给此刻在线的人
+
+**发布订阅**（pub/sub）：订阅者 `SUBSCRIBE` 一个频道，发布者往频道 `PUBLISH` 一条消息，Redis 把它转给此刻所有订阅者。Redis 不保存这条消息，[文档](https://redis.io/docs/latest/develop/pubsub/#delivery-semantics)称之为「至多一次」（at-most-once）投递：消息发出去就不会再发，订阅者当时断线或处理出错，这条消息就永远丢了：
+
+```bash
+node examples/pubsub.ts
+```
+
+```text title="运行输出"
+① 还没有人订阅时发布：PUBLISH 返回收到的订阅者个数
+   PUBLISH → 0，这条消息没有保存下来
+② 两个订阅者在线时发布
+   PUBLISH → 2
+   订阅者乙收到：第 2 条
+   订阅者甲收到：第 2 条
+③ 订阅者甲断线重连期间发布：驱动会自动重新订阅，但断线期间的消息甲收不到
+   PUBLISH → 1
+   订阅者乙收到：第 3 条
+   甲重连后 PUBLISH → 2
+   订阅者乙收到：第 4 条
+   订阅者甲收到：第 4 条
+```
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/pubsub.ts" region="online"
+```
+
+- 用 RESP2 协议时，订阅中的连接只能发订阅相关的命令；node-redis 6 默认用 RESP3（源码 `DEFAULT_RESP = 3`），没有这个限制。示例仍让订阅者单独用一条连接，只收消息。
+- 频道不受编号库限制：在 10 号库发布，1 号库的订阅者也收得到（[Redis 文档](https://redis.io/docs/latest/develop/pubsub/#database--scoping)）。几个程序共用一个 Redis 时，频道名要带上能区分的前缀，示例里加了随机部分。
+- 断线期间的消息就丢了。需要不丢的，文档建议看 Redis Streams。2.20 的网关用发布订阅在实例之间转发通知，并在那一节讨论丢了怎么办。
+
+### 能用 PostgreSQL 解决的，先别加 Redis
+
+每加一个组件，就多一样要部署、监控、会出故障的东西（上面整整一小节都在处理 Redis 挂了怎么办）。判断标准是数据的性质：
+
+| 数据 | 放在哪 | 理由 |
+| --- | --- | --- |
+| 付费额度 | PostgreSQL | 丢了要赔钱；和别的写入同一个事务 |
+| 任务队列、幂等记录 | PostgreSQL | 和业务写入一起提交（2.13） |
+| 限流的令牌桶 | Redis | 每个请求写一次，丢了只是重新算 |
+| 缓存 | Redis | 本来就是副本，丢了重新回源 |
+| 实例之间的通知 | Redis | 发布订阅，只转发不保存（2.20） |
+
+限流为什么不放 PostgreSQL？2.10 的原子更新一样不会超发。差别在于**限流要拦的正是大量请求**：每个请求，包括被拒绝的，都要先在数据库上执行一条写语句。下面让一个用户的 1000 个请求同时涌来，同时另一个用户发一条普通查询：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/pg-vs-redis.ts" region="burst"
+```
+
+```bash
+node examples/pg-vs-redis.ts
+```
+
+```text title="运行输出（数字取决于机器）"
+限流放在 PostgreSQL 里：普通查询等了 23.3 毫秒
+限流放在 Redis 里     ：普通查询等了 0.4 毫秒
+PostgreSQL 那一轮：1000 个请求各发了一条写语句（真正改了这一行的 20 次），排队占满了连接池的 10 条连接
+```
+
+限流放在 PostgreSQL 里，一个人刷接口，所有人的查询都要排在他的写语句后面：限流本来是保护数据库的，结果把攻击流量原样送进了数据库。而且这两个临时实例都关掉了落盘，生产环境的 PostgreSQL 每次提交还要等日志写到磁盘（见 [PostgreSQL 文档：异步提交](https://www.postgresql.org/docs/current/wal-async-commit.html)），差距只会更大。限流的数据丢了无所谓、过一会儿就没用了，用不着这些保证；Redis 的过期时间还能自动清理。
+
+## 动手写
+
+练习有四个文件：
+
+- `src/redis.ts`：`createRedis(url)`，创建客户端并在后台连接。
+- `src/rate-limiter.ts`：`createRateLimiter(redis, options)`，返回带 `take(userId)` 的限流器。
+- `src/cache.ts`：`createCache(redis, options)`，返回带 `getOrLoad(key, load)` 的缓存。
+- `src/lock.ts`：`acquireLock(redis, name, { ttlMs })`，返回锁或 `null`。
+
+起始代码的 `createRedis` 已经监听了 `error` 事件，在后台调用 `connect()`：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/starter/src/redis.ts" region="create-redis"
+```
+
+限流器的选项和返回值已经定好：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/starter/src/rate-limiter.ts" region="options"
+```
+
+起始代码的 `take` 在 JavaScript 里先读、再算、再写回：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/starter/src/rate-limiter.ts" region="create"
+```
+
+起始代码的缓存没命中就回源，锁用 `SET NX PX` 加锁、`DEL` 解锁：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/starter/src/cache.ts" region="create"
+```
+
+```ts file="../../../../lessons/stage-2/2-12-redis/starter/src/lock.ts" region="acquire"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.12" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ 3 个实例同时收到 100 个请求：只放行桶里有的 10 个
+  ✗ 每个用户一个键：不同用户互不影响，键在补满之后就过期
+  ✗ Redis 连不上或不回应时，按配置放行或拒绝：连不上的立刻返回，卡住的不超过 timeoutMs
+  ✗ 缓存过期时，同时到达的 100 个请求只回源一次；命中缓存（包括结果是 null）时不回源
+  ✗ 锁同一时间只给一个人，只有持有者能释放；每次拿到锁的围栏令牌都比上一次大
+
+已满足的要求（3 条）：
+  ✓ 令牌用完时拒绝，并告诉调用方还要等多久
+  ✓ 时间往前走，令牌按速率补回来，最多补满一桶
+  ✓ 回源失败时不把错误写进缓存：调用方收到这个错误，下一次重新回源
+
+没满足的原因：
+  ✗ 3 个实例同时收到 100 个请求：只放行桶里有的 10 个
+    说明：3 个实例共用容量 10 的桶，100 个请求同时到达（判题先拦住它们的命令，凑齐再一起交给 Redis），放行的超过了 10 个：每个请求都先读到满桶、再各自写回。读、算、写要放进一个 Lua 脚本里一次执行
+    期望：放行 10 个、拒绝 90 个
+    实际：放行 100 个、拒绝 0 个
+```
+
+已满足的 3 条是起始代码的副作用：一个请求一个请求地取令牌时，先读再写算得没错；起始代码的缓存回源失败时什么都不写，自然不会把错误存进去。后面每一步都要继续满足它们。
+
+判题怎么制造「同时到达」：3 个实例各用一个独立的客户端，经过判题自己的一个转发程序连到 Redis。判题先让转发程序把收到的命令都扣下，等 100 个请求发出的第一条命令都到齐，再一起交给 Redis。这样先读再写的写法一定会让 100 个请求都读到满桶，不靠运气。时间用注入的 `now`，判题不等真实的时间。
+
+### 第 1 步：把令牌桶搬进 Lua 脚本
+
+在 `src/rate-limiter.ts` 的 `export interface RateLimiter` 那段后面，加上脚本：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/steps/step1/src/rate-limiter.ts" region="script"
+```
+
+再用下面的代码替换整个 `createRateLimiter`：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/examples/steps/step1/src/rate-limiter.ts" region="create"
+```
+
+- 脚本做的事和起始代码一样，只是整段在 Redis 里执行，中间插不进别的请求。
+- `HMGET` 取不到字段时，脚本里拿到的是 `false`，`tonumber(false)` 是 `nil`：第一次取令牌时桶是满的。
+- `PEXPIRE` 设成「补满还要多久」：补满之后，键不存在和满桶是一回事，留着只占内存。起始代码没有这一步，限流的键会永远留在 Redis 里。
+- 返回之前在脚本里取整：Lua 的小数返回给客户端时会被去掉小数部分，与其让它悄悄截断，不如自己写清楚。
+- `redis.eval` 的参数只能是字符串，数字要 `String()` 一下。
+
+判题结果：8 条中满足 5 条，新满足的是：
+
+- 3 个实例同时收到 100 个请求：只放行桶里有的 10 个
+- 每个用户一个键：不同用户互不影响，键在补满之后就过期
+
+### 第 2 步：Redis 出故障时不卡住请求
+
+两处改动。`src/redis.ts` 的 `createClient` 加上 `disableOfflineQueue: true`：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/solution/src/redis.ts" region="create-redis"
+```
+
+`src/rate-limiter.ts` 在脚本后面加一个超时函数：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/solution/src/rate-limiter.ts" region="with-timeout"
+```
+
+再把 `createRateLimiter` 改成：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/solution/src/rate-limiter.ts" region="create"
+```
+
+- 关掉离线队列管的是「没连上」：命令立刻失败，不用等满 `timeoutMs`。
+- `withTimeout` 管的是「连上了却不回」：命令已经发出去，只能不再等它。
+- 两种失败都走到 `catch`，按 `whenUnavailable` 返回，`unavailable: true` 让调用方知道这是降级的结果（比如记一条日志，或者返回 503 而不是 429）。
+- 只加超时、不关离线队列也能返回结果，但 Redis 挂掉期间每个请求都白等 `timeoutMs`，判题会判为不通过。另一种写法是 `take` 开头先看 `redis.isReady`，没连上就直接降级，也能通过。
+
+判题怎么模拟故障：一个没有程序监听的端口（连接被拒绝）、一个只接受连接从不回应的服务、一个连上之后不再转发任何数据的转发程序。`timeoutMs` 是 500，前两种要在 250 毫秒内返回，第三种要在 2.5 秒内返回。
+
+判题结果：8 条中满足 6 条，新满足「Redis 连不上或不回应时，按配置放行或拒绝：连不上的立刻返回，卡住的不超过 timeoutMs」。
+
+### 第 3 步：合并回源
+
+用下面的代码替换 `src/cache.ts` 里整个 `createCache`：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/solution/src/cache.ts" region="create"
+```
+
+- `loading` 存的是正在进行的回源。`redis.get` 之后到 `loading.set` 之间没有 `await`：先到的请求放进去，后到的一定能看到。
+- `finally` 里删掉：成功时缓存里已经有了，失败时下一次要重新回源。
+- 过期时间减掉 0～10% 的随机量，同一批写进去的键不会同一时刻过期（防雪崩）。
+- `null` 也照常 `JSON.stringify` 存进去，取回来是字符串 `'null'`，`cached !== null` 成立，算命中（防穿透）。
+
+判题怎么检查：100 个请求同时读一个没有缓存的键，回源函数先不返回；判题在同一条连接上再发一个 `PING`，它回来说明前面 100 次 `GET` 都已经有了结果，这时才让回源结束，再数回源了几次。
+
+判题结果：8 条中满足 7 条，新满足「缓存过期时，同时到达的 100 个请求只回源一次；命中缓存（包括结果是 null）时不回源」。
+
+### 第 4 步：只能删自己的锁，围栏令牌递增
+
+在 `src/lock.ts` 的 `export interface Lock` 那段后面加上两段脚本：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/solution/src/lock.ts" region="scripts"
+```
+
+再用下面的代码替换整个 `acquireLock`：
+
+```ts file="../../../../lessons/stage-2/2-12-redis/solution/src/lock.ts" region="acquire"
+```
+
+- 每次加锁生成一个新的随机值，`release` 只删「值还是它」的锁。
+- 加锁和围栏令牌加 1 放在一个脚本里：分成两步的话，两步之间锁可能已经过期、被别人拿走并先加了 1，令牌的大小就和拿锁的先后对不上了。判题会让转发程序放过 A 拿锁的第一条命令、扣下后面的，等 A 的锁过期、B 拿到之后再放开，检查 A 的令牌没有比 B 大。
+- 围栏令牌的键不设过期时间：它要一直递增，过期后从 1 重新数，资源那边就认不出旧的持有者了。
+
+判题会让 A 拿一把 100 毫秒的锁，等它过期、B 拿到之后再让 A 释放，检查 B 的锁还在。
+
+判题结果：8 条全部满足。
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.12 --mine" />
+
+示例用你的代码跑五幕。参考答案的输出：
+
+```text title="pnpm lesson demo 2.12 输出（参考答案，数字取决于机器）"
+① 3 个实例共用一个容量 10 的桶，同时来了 100 个请求
+   放行 10 个，拒绝 90 个
+   正确的实现：放行 10 个
+② 容量 5、每秒补 2 个：用完之后，时间往前走
+   第 6 次：拒绝，剩 0 个，500 毫秒后再来
+   过了 1.25 秒：放行，剩 1 个
+   正确的实现：拒绝，500 毫秒后再来；过了 1.25 秒放行，剩 1 个
+③ Redis 出故障，whenUnavailable 为 allow，timeoutMs 为 300
+Redis 连接出错：connect ECONNREFUSED 127.0.0.1:58857，后台继续重连
+   连不上：放行（Redis 不可用），用了 0 毫秒
+   连上后卡住：放行（Redis 不可用），用了 302 毫秒
+   正确的实现：连不上的立刻放行，卡住的约 300 毫秒后放行
+④ 缓存过期的一瞬间，100 个请求同时读热点会话
+   回源（查数据库）1 次
+   正确的实现：1 次
+⑤ A 的锁过期后被 B 拿走，A 这时才释放
+   A 的围栏令牌 1，B 的 2；A 释放：没删；C 再来拿：拿不到（B 还拿着）
+   正确的实现：A 没删，C 拿不到
+```
+
+起始代码在第 ① 幕放行 100 个，第 ③ 幕两种故障都卡满 3 秒，第 ④ 幕回源 100 次，第 ⑤ 幕 A 删掉了 B 的锁。
+
+## 常见错误
+
+<Callout type="warning" title="3 台机器、100 个并发请求，限流放行了 100 个">
+  取令牌时先 `HGET` 读出剩余、在 JavaScript 里减 1、再 `HSET` 写回。Redis 一次只执行一条命令，但三条命令之间能插进别人的命令，所有请求都读到了满桶。把读、算、写放进一个 Lua 脚本，用 `redis.eval` 执行。运行 `node examples/check-then-set.ts` 可以看到交错的过程。
+</Callout>
+
+<Callout type="warning" title="Redis 挂了以后，每个请求都慢了好几秒">
+  node-redis 默认在没连上时把命令放进离线队列，最多等 5 秒才失败；连上之后 Redis 不回应时，已经发出去的命令会一直等。`createClient` 加 `disableOfflineQueue: true`，再给每次调用加自己的超时，超时就按 `whenUnavailable` 降级。运行 `node examples/offline-queue.ts` 可以看到四种情况。
+</Callout>
+
+<Callout type="warning" title="Redis 重启了一下，整个服务进程退出了">
+  客户端没有监听 `error` 事件。连接断开时驱动会发 `error` 事件，EventEmitter 发现没有监听器就直接抛出。创建客户端后立刻 `client.on('error', …)`；有了监听器，驱动会自己重连。判题在子进程里用你的 `createRedis` 连上 Redis 再断开连接，检查进程没有退出、自己重新连上。运行 `node examples/no-error-listener.ts` 可以看到进程退出。
+</Callout>
+
+<Callout type="warning" title="热点数据的缓存一过期，数据库的查询量瞬间翻了一百倍">
+  缓存没命中时每个请求各自回源。用一个 `Map` 存正在进行的回源，同一个键后到的请求等同一个 Promise；查 `Map` 和放进 `Map` 之间不要有 `await`。多个实例时每个实例最多回源一次，要全局只回源一次，就在 Redis 里用 `SET NX` 抢一把回源锁，没抢到的稍后重读缓存。
+</Callout>
+
+<Callout type="warning" title="数据库恢复了，接口还是一直报同一个错">
+  两种写法会这样：回源失败时 `catch` 住返回 `null` 并写进了缓存，之后一直命中这个 `null`；或者合并回源的 `Map` 只在成功时删除，失败的 Promise 留在里面，后面的请求都拿到它。回源的错误原样抛给调用方，不写缓存；删除放在 `finally` 里。
+</Callout>
+
+<Callout type="warning" title="自己的锁被别人删了，两个实例同时在生成标题">
+  解锁直接 `DEL`。持有者 A 卡住超过了锁的有效期，锁过期后被 B 拿到，A 醒来执行 `DEL`，删掉的是 B 的锁，C 又能拿到。解锁前确认锁的值还是自己写进去的随机值，判断和删除放进一个 Lua 脚本。即使这样，A 醒来后照样会去写共享资源，要靠围栏令牌让资源拒绝它。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="服务有 3 台，每台在自己内存里按「每人每秒 10 次」限流。一个用户每秒发 50 个请求，负载均衡平均分到 3 台。每秒大约放行多少个？"
+  options={['10 个：每人每秒最多 10 次', '30 个：每台各放行 10 个', '50 个：每台收到的都不到 10 个', '不确定：取决于哪台先收到请求']}
+  answer={2}
+  explanation="每台每秒收到约 17 个，各自按 10 放行，合起来约 30 个。各台的计数互相看不见，这正是要把计数放到共享的 Redis 里的原因。选 50 的是把「每台收到 17 个」算错了；不会只有 10 个，因为没有任何一台知道别的台放行了多少。"
+/>
+
+<Quiz
+  type="single"
+  question="令牌桶容量 5、每秒补 1 个。第 0 秒连续取了 5 次，令牌用完。第 2.5 秒又连续取 3 次，结果是？"
+  options={['3 次都放行：过了 2.5 秒，桶已经补满了', '3 次都拒绝：要等桶补满才能再取', '放行 2 次，第 3 次拒绝，要再等 1000 毫秒', '放行 2 次，第 3 次拒绝，要再等 500 毫秒']}
+  answer={4}
+  explanation="2.5 秒补回 2.5 个令牌，取走 2 个后剩 0.5 个，第 3 次不够 1 个，还差 0.5 个，每秒补 1 个，要等 500 毫秒。等 1000 毫秒是忘了已经攒下的半个令牌；补满要 5 秒，2.5 秒时还远没补满。"
+/>
+
+<Quiz
+  type="single"
+  question="Lua 脚本最后写 `return { allowed, tokens }`，其中 tokens 是 2.5。node-redis 拿到的 tokens 是什么？"
+  options={['2：Lua 的数字返回给客户端时被转成整数', '2.5：Lua 和 JavaScript 的数字都是双精度浮点数', '字符串 \'2.5\'：Redis 返回的值都是字符串', '报错：脚本不能返回小数']}
+  answer={1}
+  explanation="Redis 把脚本返回的 Lua 数字转成整数回复，去掉小数部分。要返回小数得自己转成字符串。最容易选错的是 2.5：两边的数字类型确实一样，但中间隔着 Redis 的协议，协议里整数回复和字符串回复是两种东西。"
+/>
+
+<Quiz
+  type="single"
+  question="用 node-redis 的默认配置创建客户端。Redis 进程挂掉、端口上没有程序监听时，代码执行 `await client.get('k')`，会怎样？"
+  options={['立刻抛出 ClientOfflineError：node-redis 发现没连上，就不再把命令发出去', '返回 null：连不上时 node-redis 按键不存在处理，调用方照常往下走', '命令进离线队列等重连，默认最多等 5 秒后抛出 TimeoutError；期间 Redis 恢复就照常执行', '一直等下去：命令留在离线队列里，直到 Redis 恢复、重连成功才返回']}
+  answer={3}
+  explanation="离线队列默认打开，排队的命令受命令选项 timeout（默认 5000 毫秒）限制，只管还没发出去的命令。立刻失败是 disableOfflineQueue: true 时的行为。一直等是另一种情况：命令已经发出去、Redis 连着却不回应时，默认确实会一直等。"
+/>
+
+<Quiz
+  type="single"
+  question="实例 A 拿到锁（有效期 10 秒）后发生了一次 15 秒的停顿，期间锁过期、实例 B 拿到锁并写入了数据。A 醒来后接着写。哪种做法能让 A 的这次写入不生效？"
+  options={['解锁时用 Lua 脚本先比较随机值再删除，A 醒来后就删不掉 B 的锁', '每次写入带上加锁时拿到的围栏令牌，存储方拒绝比见过的还小的令牌', '把锁的有效期设成 60 秒，比可能出现的停顿都长', '改用 Redlock：在 5 个独立的 Redis 上同时加锁，过半数成功才算拿到']}
+  answer={2}
+  explanation="能挡住 A 的只有资源那边的检查。比较随机值只保证 A 不会删掉 B 的锁，挡不住 A 去写数据；有效期设长只是降低概率，停顿可以更长；Redis 文档也说围栏令牌适用于任何分布式锁系统，Redlock 一样需要它。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些数据更适合放在 Redis 里，而不是 PostgreSQL？"
+  options={['每个用户的令牌桶（限流）', '用户购买的付费额度', '热点会话列表的缓存，过期时间 60 秒', '「这个幂等键已经处理过」的记录，要和业务写入一起提交']}
+  answer={[1, 3]}
+  explanation="限流每个请求都要写一次，丢了只是重新算；缓存本来就是副本，丢了可以回源。付费额度丢了要赔钱，要用 2.10 的原子更新；幂等记录必须和业务写入在同一个事务里，放在 Redis 里就没法一起提交或一起回滚。"
+/>
+
+<Quiz
+  type="single"
+  question="订阅者的连接断了 2 秒，node-redis 重连后自动重新订阅了频道。这 2 秒里别的实例发布了 3 条消息，订阅者会怎样？"
+  options={['收不到这 3 条：发布订阅只转发给此刻在线的订阅者', '重连后 Redis 把这 3 条补发过来', '要用 SUBSCRIBE 带上偏移量才能取回', '能收到，只要发布者和订阅者用的是同一个编号库']}
+  answer={1}
+  explanation="PUBLISH 只把消息转给发布时在线的订阅者，Redis 不保存它，也没有偏移量可以回放。编号库和发布订阅无关：在任何一个库发布，所有库的订阅者都收得到。需要不丢消息时，要另想办法发现缺口并补齐，2.20 会讲。"
+/>
+
+## 练习
+
+在 `workspace/2.12/` 里按「动手写」完成 `src/redis.ts`、`src/rate-limiter.ts`、`src/cache.ts` 和 `src/lock.ts`。判题会检查 8 条要求：
+
+- 令牌用完时拒绝，并告诉调用方还要等多久
+- 时间往前走，令牌按速率补回来，最多补满一桶
+- 3 个实例同时收到 100 个请求：只放行桶里有的 10 个
+- 每个用户一个键：不同用户互不影响，键在补满之后就过期
+- Redis 连不上或不回应时，按配置放行或拒绝：连不上的立刻返回，卡住的不超过 timeoutMs
+- 缓存过期时，同时到达的 100 个请求只回源一次；命中缓存（包括结果是 null）时不回源
+- 回源失败时不把错误写进缓存：调用方收到这个错误，下一次重新回源
+- 锁同一时间只给一个人，只有持有者能释放；每次拿到锁的围栏令牌都比上一次大
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.12" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.12" />
+
+<Note>判题会真的等几次：Redis 卡住的那一种要等满 timeoutMs（500 毫秒），锁的那一条要等一把 100 毫秒的锁过期。起始代码在「Redis 连不上」那一条要等 2.5 秒才判为卡住。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. Redis 挂了时让缓存退化成直接回源：`GET` 失败当成没命中，`SET` 失败忽略。想一想：这时合并回源还在起作用吗？
+2. 用 Redis 的 `TIME` 命令改写令牌桶脚本，不再从参数传入时间。判题里哪几条会因此没法检查？
+
+## 小结
+
+- Redis 把数据放在内存里，一次只执行一条命令；一条慢命令会让所有连接排队。键可以带过期时间；内存满了时按淘汰策略处理，默认策略是写入报错。
+- 单线程只保证一条命令不被打断。「读、算、写」要放进一个 Lua 脚本（相当于原子更新），或者用 `WATCH` 加事务（相当于乐观锁）。脚本的键名通过 `KEYS` 传，返回的小数会被截成整数。
+- 令牌桶只存剩余令牌和上次计算的时间，容量决定突发量，补充速度决定长期速度；固定窗口在边界两侧能放过两倍。时间可以从应用传入（能注入、怕时钟偏差），也可以在脚本里读 `TIME`（一个时钟、没法注入）。
+- node-redis 默认把没连上时的命令排进离线队列最多 5 秒，已发出的命令一直等；没有 `error` 监听器时断线会让进程退出。关掉离线队列、加自己的超时、监听 `error`，Redis 挂了时按产品决定放行或拒绝。
+- 缓存的三种事故：穿透（缓存 `null`）、击穿（合并回源）、雪崩（过期时间加随机量）。写数据时先改数据库再删缓存。
+- 分布式锁用 `SET NX PX` 加随机值，解锁要比较随机值；锁过期了持有者却不知道的情况防不住，要靠资源那边检查围栏令牌。
+- 发布订阅只转发给此刻在线的订阅者，不保存消息，不分编号库。
+- 能用 PostgreSQL 解决的先别加 Redis：要持久、要和别的写入一起提交的放 PostgreSQL；每个请求都要写、丢了无所谓的（限流、缓存）放 Redis。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Redis 文档：用 Lua 写脚本（原子性、脚本缓存、复制）', href: 'https://redis.io/docs/latest/develop/programmability/eval-intro/' },
+    { title: 'Redis 文档：Lua API 与类型转换', href: 'https://redis.io/docs/latest/develop/programmability/lua-api/' },
+    { title: 'Redis 文档：事务（MULTI、WATCH）', href: 'https://redis.io/docs/latest/develop/using-commands/transactions/' },
+    { title: 'Redis 文档：EXPIRE 与过期的实现', href: 'https://redis.io/docs/latest/commands/expire/' },
+    { title: 'Redis 文档：淘汰策略', href: 'https://redis.io/docs/latest/develop/reference/eviction/' },
+    { title: 'Redis 文档：分布式锁', href: 'https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/' },
+    { title: 'Redis 文档：发布订阅', href: 'https://redis.io/docs/latest/develop/pubsub/' },
+    { title: 'Redis 文档：延迟排查（单线程、慢命令）', href: 'https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/' },
+    { title: 'RFC 6585：429 Too Many Requests', href: 'https://www.rfc-editor.org/rfc/rfc6585#section-4' },
+    { title: 'RFC 9110：Retry-After', href: 'https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3' },
+  ]}
+/>

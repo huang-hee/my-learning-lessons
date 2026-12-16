@@ -1,0 +1,669 @@
+---
+lesson: '2.15'
+language: typescript
+goals:
+  - 说清日志、指标、链路各回答什么问题，排查一次「刚才那次特别慢」时怎样从一种跳到另一种
+  - 写出带请求编号的结构化日志：用 AsyncLocalStorage 让深层代码不用传参也拿到编号，用 redact 遮住密钥和用户内容，判断一条脱敏路径遮不遮得住
+  - 写出计数器和直方图，按 Prometheus 文本格式输出，从分桶估算 P95，判断一个标签会不会让序列越来越多
+  - 用 OpenTelemetry 记下一次请求的 span 树：接上上游的 traceparent、传给下游，出错时标记，流式响应等最后一段发完才结束
+  - 写出 Agent 服务特有的指标：首字时间、总耗时、每秒字数、token 用量和工具调用结果
+prerequisites:
+  - '2.2'
+  - '2.6'
+  - '2.8'
+---
+
+## 为什么需要
+
+用户反馈：「刚才那次回复特别慢，等了好几秒才出第一个字。」你打开服务器上的日志，几万行，全是这样的：
+
+```text
+调用模型
+调用工具
+回复完成
+调用模型
+```
+
+几个请求同时在处理，这些行交错在一起，分不出哪几行属于那一次；就算分得出，也不知道那几秒花在了数据库、模型还是工具上。
+
+这节课给 2.6、2.8 那样的服务加上三样东西：每行带请求编号的 JSON 日志、能算 P95 的指标、一次请求的链路。做完以后，示例（`pnpm lesson demo 2.15`）能把一次请求画成一棵树，慢在哪一步一眼就看得出来：
+
+```text title="运行输出（第一幕，数字取决于机器）"
+POST /api/sessions/:id/reply       950 ms  ████████████████████████████████
+├─ db.loadHistory                   21 ms  █
+├─ model.stream                     81 ms   ███
+├─ tool.search                     310 ms      ██████████
+│  └─ 工具服务 POST /tools/search  302 ms      ██████████
+├─ model.stream                    514 ms                █████████████████
+└─ db.saveMessage                   21 ms                                 █
+```
+
+后面 2.16 用这节的指标和 2.2 的事件循环延迟判断「是不是主线程被占住了」，2.20 的实时网关沿用这节的日志和指标。
+
+## 原理
+
+### 三种数据，各回答一个问题
+
+<Figure
+  name="stage-2/2-15-observability/three-signals"
+  alt="三列卡片，从左到右用箭头连起来。指标回答「整体怎么样」：按时间累加的数字，比如首字时间的 P95，P95 涨了、错误率高了就告警，量小，只和序列数有关。箭头标着「挑慢的 trace」指向链路。链路回答「这一次慢在哪一步」：一次请求的 span 树，请求、模型、工具各多长，跨服务用 traceparent 请求头接上，量大，通常只留一部分。箭头标着「按 trace_id 查」指向日志。日志回答「这一步具体发生了什么」：一行一个 JSON 事件，带 reqId、trace_id、msg、err，带着错误、cause 链和堆栈，量最大。底部说明三种数据靠同一组编号连起来，指标不带编号。"
+  caption="图 1　三种数据各回答一个问题，排查时从指标到链路再到日志"
+/>
+
+- **指标**（metrics）：一组按时间累加的数字，比如「处理了多少请求」「首字时间落在各个区间的有几次」。它不记录某一次请求，只回答「整体怎么样」，所以量很小，适合画曲线、设告警。
+- **链路**（trace）：一次请求经过的每一步。每一步叫一个 **span**，有开始、结束、名字和属性；span 之间有父子关系，连成一棵树，就是开头那张图。它回答「这一次慢在哪一步」。
+- **日志**（logs）：代码在某个时刻写下的一条事件。它回答「这一步具体发生了什么」：报了什么错、参数是什么。
+
+三者靠编号连起来：日志里带上请求编号 `reqId` 和链路编号 `trace_id`，从一条慢的链路就能查到这次请求的所有日志。
+
+### 结构化日志：写字段，不拼字符串
+
+开头那种 `console.log('调用模型')` 只给人看。服务端的日志要交给程序去检索、统计，所以每行写成一个 JSON 对象，要记的东西放进字段：
+
+```text title="一行日志（换行是为了排版，实际在一行里）"
+{"level":30,"time":1797401816939,"pid":43913,"hostname":"…","reqId":"req-7",
+ "trace_id":"9aae203609758832f895c6d66bea9f34","span_id":"47aa5c6c54180c94",
+ "tool":{"name":"search","url":"http://127.0.0.1:9/tools/search",
+ "headers":{"authorization":"[Redacted]","content-type":"application/json",
+ "traceparent":"00-9aae203609758832f895c6d66bea9f34-47aa5c6c54180c94-01"}},"msg":"调用工具"}
+```
+
+这样才能查「`reqId` 是 req-7 的所有行」「`tool.name` 是 search 而且 `level` 大于等于 50 的行」。这节用 [pino](https://github.com/pinojs/pino) 写日志：它把每次调用写成一行 JSON，[Fastify 自带的日志器](https://fastify.dev/docs/latest/Reference/Logging/)就是它，2.6 起每行带的 `reqId` 也是它写的。调用写成 `log.info({ 字段 }, '消息')`：第一个参数是要合进这一行的字段，第二个是一句给人看的话。
+
+`level` 是数字：trace 10、debug 20、info 30、warn 40、error 50、fatal 60。日志器设成 `info` 时，低于 30 的调用直接丢掉。打多少合适：
+
+- **info**：每个请求几行，记下关键节点（收到、调用了谁、完成）。线上一般开到这一级。
+- **debug**：排查时才打开的细节，比如每次查询返回了几行。线上默认关着，所以 debug 写多一点没关系。
+- **warn**：出了问题但请求还能完成，比如工具失败、改用了备用回答。
+- **error**：请求失败了，要有人去看。2.8 的 `logUnexpected` 在这一级写下原始错误。pino 输出 `err` 字段时，会把 `cause` 链拼进 `message`（`读取历史消息失败: connect ECONNREFUSED 127.0.0.1:5432`），堆栈里也带着 `caused by:` 那一段。
+
+每秒几千个请求时，每个请求多写一行 info 就是每秒多几千行。日志按量收费、按量占盘，「每一步都 info 一下」很快就会让真正要找的那行淹没在里面。
+
+### 脱敏：redact 遮得住什么
+
+日志会被很多人看，也会被发到别的系统里存很久，密钥和用户写的内容不能进去。上面那行里 `authorization` 显示成 `[Redacted]`，是 pino 的 `redact` 选项做的：在写出之前，把指定路径上的值换掉。路径从日志对象的顶层写起，比如 `tool.headers.authorization`。[文档](https://github.com/pinojs/pino/blob/main/docs/redaction.md)里还支持 `*` 通配，但它只代表一层：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/redact-limits.ts" region="wildcard"
+```
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/redact-limits.ts" region="message"
+```
+
+```text title="运行输出（node examples/redact-limits.ts，节选）"
+① {"model":{"apiKey":"[Redacted]"},"msg":"一层：遮住了"}
+① {"tool":{"headers":{"authorization":"Bearer t-2"}},"msg":"两层：* 只代表一层，没遮住"}
+① {"apiKey":"sk-3","msg":"顶层：*.apiKey 要求前面还有一层，没遮住"}
+② {"tool":{"headers":{"authorization":"[Redacted]"}},"msg":"写全路径：遮住了"}
+② {"msg":"调用工具，请求头 authorization=Bearer t-5"}
+```
+
+- `*.authorization` 只匹配「顶层某个字段下面的 authorization」，深一层就漏了。pino 用来做脱敏的 `@pinojs/redact` 在自己的 README 里说 `*.password` 能匹配任意深度，本节用的版本实测只匹配一层。以实测为准，路径按日志实际的结构写全。
+- 拼进消息字符串里的值，redact 管不到。要遮的东西只放在字段里。
+- 传 `{ paths, remove: true }` 会连字段一起去掉，看不出这里原本有过一个值；默认的 `[Redacted]` 留着字段名，排查时知道「这里有个密钥，只是被遮住了」。
+
+用户发来的消息和模型的回复也要遮：它们可能有手机号、地址，而且往往很长。要知道回复有多长，记一个 `chars` 字段就够了。
+
+### 请求编号不用层层传：AsyncLocalStorage
+
+Fastify 给每个请求一个 `request.log`，它写的每一行都带着这个请求的 `reqId`。可是只有拿得到 `request` 的地方能用它：数据库、模型客户端在三四层以下，拿不到。
+
+最省事的写法是 2.1 演示过的「放进模块变量」。2.1 讲过，Node 一个进程处理所有请求，模块变量是大家共用的：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/shared-context.ts" region="module-variable"
+```
+
+```text title="运行输出（node examples/shared-context.ts，第 ①② 幕）"
+① 模块变量：req-a、req-b 同时处理，深层代码读到的编号
+   读取历史 ses_a，reqId=req-b
+   读取历史 ses_b，reqId=req-b
+② 请求都结束了，定时任务里再读一次：reqId=req-b
+```
+
+req-a 设好编号后在 `await` 处让出，req-b 进来把它改掉了；请求都结束了，变量里还留着最后一个请求的编号，启动时、定时任务里写的日志就带着一个不相干的编号。
+
+另一种写法是一层层把 `log` 当参数传下去，和 React 里把 props 一层层往下传是同一个问题。React 用 Context 解决；Node 的对应物是 `AsyncLocalStorage`（ALS）：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/shared-context.ts" region="als"
+```
+
+```text title="运行输出（第 ③～⑤ 幕）"
+③ AsyncLocalStorage：同样两个请求同时处理
+   读取历史 ses_a，reqId=req-a
+   读取历史 ses_b，reqId=req-b
+④ 请求之外：getStore() 返回 undefined
+⑤ 请求之外用 getStore()! 取：TypeError: Cannot read properties of undefined (reading 'length')
+```
+
+- `storage.run(值, fn)` 执行 `fn`，`fn` 里发起的 `await`、定时器、I/O 回调执行时，`getStore()` 都返回这个值。两个 `run` 互不影响，同时进行也不串。
+- 和 React Context 对照：Context 沿组件树往下传，ALS 沿「谁发起了这个异步操作」往下传。不成立的地方是：Context 的值变了组件会重新渲染，ALS 的值不会通知任何人，它只是在被读的时候查一下。
+- 不在任何 `run` 里时 `getStore()` 返回 `undefined`。启动、定时任务、队列消费者都在请求之外，读它的代码要处理这种情况，不能写成 `getStore()!`。
+
+在 Fastify 里，在 `onRequest` 钩子中用 `run` 包住 `done()`，之后的钩子、请求体解析、处理函数都在这个上下文里。本节实测，到 `onResponse` 钩子也还在。存进去的值就是 `request.log`，深层代码取出来用，每行自然带着 `reqId`。
+
+### 指标：计数器、直方图和 P95
+
+指标只有几种形状：
+
+- **计数器**（counter）：只增不减，比如处理了多少请求。「每秒多少个」由监控系统拿两次读数相减再除以时间得出，服务自己不算。
+- **仪表**（gauge）：可增可减的当前值，比如事件循环延迟、在途请求数。
+- **直方图**（histogram）：先定好一组上界，比如 0.1、0.5、1 秒，每来一个值就在它落进的那个桶上加 1，同时累加总和与次数。
+
+监控系统（比如 Prometheus）定时来读 `/metrics`，内容是[文本格式](https://prometheus.io/docs/instrumenting/exposition_formats/)：
+
+```text title="/metrics 里一个直方图（第四幕节选）"
+agent_time_to_first_token_seconds_bucket{model="fake-model",le="0.5"} 0
+agent_time_to_first_token_seconds_bucket{model="fake-model",le="0.75"} 24
+agent_time_to_first_token_seconds_bucket{model="fake-model",le="1"} 24
+agent_time_to_first_token_seconds_sum{model="fake-model"} 13.428344709
+agent_time_to_first_token_seconds_count{model="fake-model"} 24
+```
+
+- 每行是 `名字{标签} 值`。同一个名字、不同的标签组合，是不同的**时间序列**（series）。
+- 直方图的桶是累计的：`le="0.75"` 是「小于等于 0.75 秒的一共几个」。文档要求必须有 `le="+Inf"` 的桶，值等于 `_count`；同一个指标的行要挨在一起。每个指标前面应当有一行 `# TYPE`：文档允许省略，但省略了类型就按 untyped 处理，监控系统不知道这几行是一个直方图。
+- 名字按 Prometheus 的[命名约定](https://prometheus.io/docs/practices/naming/)：用基本单位（秒，不用毫秒），计数器以 `_total` 结尾。
+
+2.2 讲过为什么看 P99 而不是平均值。服务端常同时看 P95 和 P99。P95 从分桶里估算：
+
+<Figure
+  name="stage-2/2-15-observability/bucket-quantile"
+  alt="四根柱子是四个桶的累计计数：le=0.1 累计 60，le=0.5 累计 90，le=1 累计 100，le=+Inf 累计 100。每根柱子上半段是这个桶新增的样本，下半段是前面累计下来的。一条标着「排名 95」的虚线横穿，落在 le=1 那根柱子新增的那一段（第 91 到 100 个）正中间。右侧面板：排名是 100 乘 0.95 等于 95；累计计数第一次大于等于 95 的是 le=1，样本在 0.5 到 1 之间；这个桶有 10 个，前面已经有 90 个，假设均匀分布，第 95 个在第 5/10 处，P95 约等于 0.5 加 0.5 乘 5/10，等于 0.75 秒。另一个面板：真实值可能是 0.5 到 1 之间的任何值，桶越细越准；落进 +Inf 桶时只能返回最大的上界 1。"
+  caption="图 2　从分桶估算 P95：找到排名所在的桶，在桶里按均匀分布插值"
+/>
+
+这是 Prometheus 的 [`histogram_quantile`](https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile) 对普通直方图的算法：假设样本在桶里均匀分布；第一个桶的下界按 0 算；落进 `+Inf` 桶时返回第二高的桶的上界。估算的精度取决于桶怎么分：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/percentiles.ts" region="buckets"
+```
+
+```text title="运行输出（node examples/percentiles.ts，第 ① 幕）"
+① 1000 次请求的 P95（秒）
+   排序后直接取：1.551
+   桶 [0.5, 1, 5]：1.774
+   桶 [0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5]：1.633
+```
+
+2.2 用的 `monitorEventLoopDelay` 返回的也是直方图，来自 `node:perf_hooks`。它和这里的直方图有两点不同：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/percentiles.ts" region="perf-hooks"
+```
+
+```text title="运行输出（第 ② 幕）"
+② perf_hooks 直方图（记成微秒）：P95 = 1.551
+   record(0.4)：ERR_OUT_OF_RANGE，只收整数
+```
+
+- perf_hooks 的直方图按精度自动分出很细的桶（`figures` 选项，默认 3 位有效数字），分位数几乎是精确值；它只收正整数，秒要换成微秒或纳秒再记。
+- 它的分位数只能在这个进程里读。线上一个服务往往有好几台实例，监控系统要的是「所有实例合起来的 P95」。分位数不能求平均：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/percentiles.ts" region="merge"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 两台实例合起来的 P95（秒）
+   A 的 P95 0.719，B 的 P95 6.698，两者求平均：3.708
+   把桶计数相加再估算：1.988
+   所有请求排序后直接取：1.941
+```
+
+B 只处理了一成的请求，求平均却让它占了一半的分量。各实例输出累计的桶计数，监控系统把相同上界的计数相加、再按时间窗口相减（「最近 5 分钟」），最后估算，结果才对。这是服务端用分桶直方图的原因。
+
+### 标签越多，序列越多
+
+每一种标签取值的组合是一条序列，直方图的一条序列又是「桶数 + 3」行。标签的取值要有上限，比如方法、路由模板、状态码、模型名。用户编号、会话编号、完整的地址，来一个新用户就多一批序列，叫**标签基数爆炸**：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/cardinality.ts" region="url-label"
+```
+
+```text title="运行输出（node examples/cardinality.ts）"
+1000 个会话各发一次请求之后，/metrics 里这一个直方图有多少行
+  标签用 request.url：           11000 行，1053 KB
+  标签用 request.routeOptions.url：11 行，1155 字节
+```
+
+`request.url` 是 `/api/sessions/ses_0001/reply`，带着会话编号；`request.routeOptions.url` 是路由模板 `/api/sessions/:id/reply`。服务内存里的指标、每次抓取的数据量、监控系统的存储都跟着序列数涨。想按用户统计 token 用量（比如计费），写进数据库或日志，不放进指标的标签。
+
+### Agent 服务特有的指标
+
+普通接口看「多少个请求、各花了多久」就够了。流式回复的 Agent 服务，用户的感受由几个不同的时间决定，要分开记：
+
+| 指标 | 怎么算 | 回答什么 |
+| --- | --- | --- |
+| 首字时间 | 收到请求到发出第一段文字 | 用户等多久才看到回应 |
+| 总耗时 | 收到请求到最后一段发完 | 一轮回复占着连接多久 |
+| 每秒字数 | 第一段到最后一段之间的字数÷秒数 | 字出得快不快 |
+| token 用量 | 模型每次返回的输入、输出 token 累加 | 花了多少钱 |
+| 工具调用 | 按结果（ok / error）分开计数 | 工具靠不靠谱 |
+
+首字时间和总耗时必须分开：模型想得久（首字慢）和回答写得长（总耗时长）是两个问题，改法不同；混在一起看，两种问题都看不出来。工具失败率在监控系统里用两个计数器的比值算：`sum(rate(agent_tool_calls_total{outcome="error"}[5m])) / sum(rate(agent_tool_calls_total[5m]))`，服务只管分开计数。
+
+### 链路：trace、span 和 traceparent
+
+<Figure
+  name="stage-2/2-15-observability/trace-tree"
+  alt="横轴是 0 到 750 毫秒，三条横向分层带是三个服务。网关一行有一个贯穿全程的「网关转发请求」span，一条虚线箭头标着 traceparent 00-4bf9…-a1b2…-01 指向聊天服务。聊天服务里最上面是贯穿全程的 POST /api/sessions/:id/reply，下面按时间依次是很短的 db.loadHistory、较短的 model.stream（决定调用工具）、较长的 tool.search、较长的 model.stream（生成回答）、很短的 db.saveMessage。tool.search 下面一条虚线箭头标着 traceparent 00-4bf9…-c3d4…-01 指向工具服务一行的 POST /tools/search，长度和 tool.search 差不多。说明：trace 编号从网关一路传下来；traceparent 第三段是调用方 span 的编号，收到的一方把它当父 span；最长的条 tool.search 就是最慢的一步，时间几乎都花在工具服务里。"
+  caption="图 3　一次请求的链路：三个服务里的 span 靠 traceparent 连成一棵树"
+/>
+
+- 一次请求的所有 span 共用一个 **trace 编号**（32 位十六进制），每个 span 有自己的 **span 编号**（16 位），还记着父 span 的编号。追踪系统收齐以后按父子关系拼成树。
+- 跨服务时，调用方在请求头里带上 [W3C Trace Context](https://www.w3.org/TR/trace-context/) 规定的 `traceparent`：`00-<trace 编号>-<调用方 span 的编号>-<标志>`。最后的 `01` 是「已采样」标志，表示调用方可能记录了这条链路。收到的一方读出来，把自己的 span 接在它下面。全是 0 的 trace 编号不合法，收到时要忽略。
+- 按 OpenTelemetry 的 [HTTP 约定](https://opentelemetry.io/docs/specs/semconv/http/http-spans/)，服务端收到请求的 span 类型是 SERVER，名字写成「方法 路由模板」；状态码是 5xx 时标成错误，4xx 不标。
+
+**OpenTelemetry**（OTel）是一套采集日志、指标、链路的开放标准和各语言的实现。代码只依赖它的 API 包，记下来的数据交给谁（打印、发给 Jaeger、发给云厂商）由 SDK 的配置决定。这节用四个包：
+
+| 包 | 做什么 |
+| --- | --- |
+| `@opentelemetry/api` | 代码里用的接口：开 span、读当前 span |
+| `@opentelemetry/sdk-trace` | 真正记录 span：`TracerProvider`、处理器、导出器 |
+| `@opentelemetry/context-async-hooks` | 上下文管理器：让「当前 span」跟着 `await` 走 |
+| `@opentelemetry/core` | 传播器：读写 `traceparent` |
+
+上下文管理器 `AsyncLocalStorageContextManager` 内部就是一个 `AsyncLocalStorage`：`context.with(上下文, fn)` 就是 `run`。
+
+这样一个请求里就有两份 `AsyncLocalStorage`：第 1 步自己写的那份存 `RequestContext`（reqId 和 log），OTel 的这份存当前 span。两份各管各的，OTel 的那份由 SDK 维护，下面日志的 `mixin` 从它取 span 编号，不用合并。
+
+官方的 `sdk-trace` 说明里建议大多数人用更上层的 `@opentelemetry/sdk-node`：它按 `OTEL_*` 环境变量配好导出器等组件，默认用这个上下文管理器，可以再加上各种库的自动埋点（它自己不带埋点，标着实验性）。这节手动接，一是看清每个零件做什么，二是判题要把 span 收进内存逐个检查。
+
+网上大量教程用的是旧版写法（`NodeTracerProvider`、`provider.register()`），这节用的 3.x 不一样，以本地的类型定义为准：
+
+- 提供者是 `TracerProvider`，处理器通过构造参数 `spanProcessors` 传入；`new SimpleSpanProcessor({ exporter })` 的参数是对象。
+- 上下文管理器和传播器要自己注册：`context.setGlobalContextManager(…)`、`propagation.setGlobalPropagator(…)`。
+- 结束的 span 上，父 span 的编号在 `parentSpanContext?.spanId`。
+
+链路的量很大，线上通常只留一部分，叫**采样**。`sdk-trace` 自带按比例采样的 `TraceIdRatioBasedSampler`，常和 `ParentBasedSampler` 一起用：上游决定留下的，下游也留下，一条链路不会断成几截。这节记录全部。
+
+### 和 2.2 的事件循环延迟一起看
+
+示例服务的 `/metrics` 里还有 2.2 写的监控给出的事件循环延迟（`nodejs_eventloop_delay_p99_seconds`）。2.2 的快照每读一次重新计数，正好对上监控系统定时来读的方式。2.2 也讲过它的空档：每次读完后不到一个采样间隔（默认 10 毫秒）就开始的阻塞，直方图记不到。监控系统几秒到几十秒才读一次，落进空档的阻塞很少；一次都不想漏，就像 2.2 的示例服务那样在 `onBlocked` 里记一条日志：它用自己的定时器发现阻塞，不受重新计数影响。两组数字一起看：
+
+- 请求的 P95 涨了，事件循环延迟也涨了：主线程被占住了，所有请求一起变慢。2.16 讲怎么找出是哪段代码。
+- 请求的 P95 涨了，事件循环延迟还很低：进程在等别人，比如数据库、模型、工具。看链路里哪一步变长了。
+
+## 动手写
+
+练习的服务是「接口 → 数据库 → 模型 → 工具」：
+
+- `app.ts`：Fastify 服务，`POST /api/sessions/:id/reply` 以 SSE 流式回复，`GET /metrics` 输出指标。鉴权、请求编号、错误处理是 2.7、2.8 的原样。
+- `chat.ts`：一轮回复。先问模型，模型要调用 `search` 工具；拿到工具结果再问一次模型，边生成边发；最后存进数据库。
+- `fakes.ts`：假的数据库、模型和工具客户端，延迟可以调。工具在另一个服务里，走真的 HTTP。各层照常写日志，有几处把密钥和正文也写了进去。
+
+这三个文件是现成的，不用改。要写的是五个文件：`context.ts`、`logger.ts`、`tracing.ts`、`metrics.ts`、`agent-metrics.ts`。先看 `app.ts` 在哪里用到它们：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/starter/src/app.ts" region="build"
+```
+
+`chat.ts` 里，模型的流用 `tracing.traceStream` 包着，读历史、写消息、调工具用 `tracing.withSpan` 包着，每发一段文字调用一次 `turn.text`：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/starter/src/chat.ts" region="reply-events"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.15" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.15" />
+
+```text title="判题输出（起始代码，节选）"
+  ✗ 并发请求的日志各带自己的请求编号，请求之外写的日志不带编号也不报错
+    说明：有 3 处不对：
+            · 会话 ses_a 的「读取历史消息」带的 reqId 是 "req-b"，应该是 req-a
+            · 会话 ses_a 的「保存消息」带的 reqId 是 "req-b"，应该是 req-a
+            · 在请求之外写的日志带着 reqId "req-b"：它不属于任何请求，这是上一个请求留下的
+
+  ✗ 日志每行是合法的 JSON，密钥和消息正文被遮住，其余字段照常输出
+    说明：有 3 处不对：
+            · 模型的密钥出现在了日志「调用模型」里
+            · 工具服务的密钥出现在了日志「调用工具」里
+            · 用户发来的消息正文出现在了日志「收到消息」里
+
+9 条要求中 0 条满足，9 条没满足。
+```
+
+判题自己组装服务：日志写进内存，span 收进内存，时钟是假的（数据库、模型的「等待」只把时钟往前拨，不真的等），工具服务是一个真的本地 HTTP 服务。判「同时处理」时，让两个请求都走到读历史那一步才一起往下走；判「流式」时，在模型吐出第一段之后停住，看这时哪些 span 已经结束了。
+
+### 第 1 步：请求编号和脱敏
+
+`context.ts` 现在是模块变量的写法，就是原理里第 ① 幕串了编号的那种：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/starter/src/context.ts" region="storage"
+```
+
+把 `storage` 区域整个换成 `AsyncLocalStorage`，文件开头加上它的导入（`import { AsyncLocalStorage } from 'node:async_hooks';`）：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/context.ts" region="storage"
+```
+
+- `app.ts` 在 `onRequest` 钩子里调用 `runWithContext({ reqId: request.id, log: request.log }, done)`。`done()` 在 `run` 里面调用，之后整个请求都在这个上下文里。
+- 文件末尾现成的 `requestLog(fallback)` 用 `currentContext()?.log ?? fallback`：在请求里返回 `request.log`，不在请求里退回到传进来的日志器。`fakes.ts` 里的数据库、模型、工具客户端都这样取日志器，不用改。
+
+再看 `logger.ts`。`fakes.ts` 和 `app.ts`、`chat.ts` 写日志时，要遮的值在这几个位置：模型配置的 `model.apiKey`、工具请求头的 `tool.headers.authorization`、用户消息的 `message.content`、回复的 `reply.content`。在 `createLogger` 上面加一个路径列表：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/steps/step1/src/logger.ts" region="redact"
+```
+
+`createLogger` 里把它传给 pino：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/examples/steps/step1/src/logger.ts" region="create"
+```
+
+- 路径照日志实际的结构写全。写成 `*.authorization` 遮不到两层深的 `tool.headers.authorization`（「常见错误」第三条）。
+- pino 只在写出那一刻替换，日志调用方手里的对象不受影响，请求照样带着密钥发出去。
+
+判题结果：9 条中满足 2 条，新满足「并发请求的日志各带自己的请求编号……」「日志每行是合法的 JSON……」。
+
+### 第 2 步：链路
+
+`tracing.ts` 的类型已经写好，起始的 `createTracing` 什么也不记录。整个文件按下面的顺序改。先把文件开头的导入换成：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/tracing.ts" region="imports"
+```
+
+在 `types` 区域后面加上注册全局对象和标记错误的两个函数：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/tracing.ts" region="globals"
+```
+
+- `registerGlobals` 每次 `createTracing` 都会调用。`setGlobalContextManager` 在已经注册过时返回 `false`，这时把新建的那个关掉。
+- `recordException` 在 span 上记一个名为 `exception` 的事件，带着错误的类型、消息和堆栈；`setStatus` 把整个 span 标成错误。两样都要：前者说明出了什么错，后者让追踪系统把这条链路标红。
+
+再加两个开 span 的函数。第一个把一段异步代码记成一个 span：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/tracing.ts" region="with-span"
+```
+
+- `startActiveSpan` 在开 span 的同时把它设成「当前」，`fn` 和它 `await` 的一切都在这个上下文里。`fn` 里再开的 span，父亲自动是它。
+- 出错时标记、照原样抛出，由上面的代码决定怎么处理；`finally` 保证一定结束。
+
+第二个把一个流记成一个 span。`withSpan` 不能用在流上：`model.stream(…)` 一调用就返回一个还没开始读的流，`fn` 立刻结束，span 也跟着结束了（「常见错误」第四条）。流什么时候读完，只有读的一方知道，所以写成一个包住原来那个流的异步生成器：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/tracing.ts" region="trace-stream"
+```
+
+- 生成器的代码在第一次被读时才开始执行，所以 span 从开始读时算起；`for await` 读完原来的流，`finally` 才结束 span。
+- 读的一方提前不读了（客户端断开，Fastify 销毁流），生成器的 `return()` 也会走到 `finally`。
+
+把 `createTracing` 换成：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/tracing.ts" region="create"
+```
+
+- `provider.getTracer(serviceName)` 拿到开 span 用的对象。这里不注册全局的 `TracerProvider`：判题和示例在一个进程里建好几个，各用各的。
+- `injectHeaders` 用全局传播器把「当前 span」写进请求头。`chat.ts` 调工具时在 `tool.search` 的 `withSpan` 里，所以写进去的是 `tool.search` 的编号，工具服务的 span 就接在它下面。
+
+最后是 `traceRequests`：给每个请求开一个 SERVER span。把整个 `traceRequests`（连同上面那行注释）换成，注意参数也改了，直接解构出 `tracer`：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/tracing.ts" region="trace-requests"
+```
+
+- `propagation.extract(ROOT_CONTEXT, request.headers)` 从请求头里读 `traceparent`，有就返回一个以上游 span 为父亲的上下文，没有或格式不对就是空的上下文，新开一条 trace。
+- 钩子写成带 `done` 的回调形式，`done` 在 `context.with` 里面调用，和第 1 步的 `runWithContext` 一个道理。写成 `async` 钩子的话，钩子返回后上下文就没了，后面开的 span 都成了树根（「常见错误」第五条）。
+- 什么时候结束：流式响应在处理函数返回之后还要发很久。`reply.raw` 是 Node 的响应对象，它的 `close` 事件在响应发完、或者连接提前断开时触发，这时才结束。`writableFinished` 为 `false` 说明是断开的，记一个事件。
+- `onError` 钩子在 2.8 的错误处理之前执行，把原始错误记在请求 span 上。
+
+`logger.ts` 再改一处，让日志带上当前 span 的编号。文件开头加上 `import { trace } from '@opentelemetry/api';`，在 `REDACT_PATHS` 数组后面加上：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/logger.ts" region="trace-fields"
+```
+
+`createLogger` 的选项里加上 `mixin`：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/logger.ts" region="create"
+```
+
+`mixin` 在每写一行时调用一次，返回的字段合进这一行。字段名 `trace_id`、`span_id` 是 OpenTelemetry [对非 OTLP 日志格式的建议](https://opentelemetry.io/docs/specs/otel/compatibility/logging_trace_context/)。Fastify 在 `onRequest` 钩子之前就写了 `incoming request` 那一行，所以只有它不带这两个字段。
+
+判题结果：9 条中满足 6 条，新满足 span 树、出错标记、`traceparent`、流式回复四条。
+
+### 第 3 步：计数器和直方图
+
+`metrics.ts` 里，仪表 `createGauge` 是写好的，照着它写计数器和直方图。先看它和几个格式化函数：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/starter/src/metrics.ts" region="gauge"
+```
+
+```ts file="../../../../lessons/stage-2/2-15-observability/starter/src/metrics.ts" region="format"
+```
+
+`labelText` 把标签按名字排序后拼成 `{a="1",b="2"}`，同时作为 `Map` 的键：同样的标签不管传进来的顺序如何，都是同一条序列。它的第二个参数给直方图追加 `le` 标签用。
+
+把 `counter` 区域换成：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/metrics.ts" region="counter"
+```
+
+直方图分四段写，替换 `histogram` 区域。一条序列存每个桶各自的计数，观测时找到第一个上界大于等于这个值的桶：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/metrics.ts" region="histogram-series"
+```
+
+估算分位数，就是图 2 的三步：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/metrics.ts" region="quantile"
+```
+
+输出时把各桶的计数累加起来：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/metrics.ts" region="histogram-render"
+```
+
+最后把它们组装起来：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/metrics.ts" region="histogram"
+```
+
+- 存的是各桶自己的计数，输出时才累加。也可以观测时就把所有上界大于等于这个值的桶都加 1，直接存累计值，判题只看输出。忘了累加时，判题会显示「桶应该是累计的 le=0.1：2，le=0.5：3……实际 le=0.1：2，le=0.5：1……」。
+- `quantile` 读不到序列时直接返回 `NaN`，不用 `seriesOf` 新建一条空序列，免得「问了一次」就在 `/metrics` 里多出一条全是 0 的序列。
+
+判题结果：9 条中满足 7 条，新满足「指标按 Prometheus 文本格式输出……」。这时用 `pnpm lesson demo 2.15 --mine` 看第四幕，倒数第二行是「agent_turn_duration_seconds 共 24 条序列」：示例一共发了 24 个会话的请求，起始的 `agent-metrics.ts` 按用户、按会话打标签，每个会话一条。最后一行的 P95 是 `NaN`：示例按 `{model}` 查，这些序列都多带着 user、session 标签，一条也对不上。
+
+### 第 4 步：Agent 服务的指标
+
+起始的 `agent-metrics.ts` 只记了总耗时，还想按用户、按会话分开看：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/starter/src/agent-metrics.ts" region="turn"
+```
+
+在 `buckets` 区域补上每秒字数的桶：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/agent-metrics.ts" region="buckets"
+```
+
+把 `create` 区域换成六个指标：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/agent-metrics.ts" region="create"
+```
+
+`turn` 区域换成：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/agent-metrics.ts" region="turn"
+```
+
+`tool` 区域换成：
+
+```ts file="../../../../lessons/stage-2/2-15-observability/solution/src/agent-metrics.ts" region="tool"
+```
+
+- 标签只用 `model`、`kind`、`tool`、`outcome`，取值都只有几种。`userId`、`sessionId` 还在参数里，但不用。
+- 首字时间只在第一段时记一次。每段都记的话，一轮回复记了好几次，越往后的越接近总耗时（判题会显示「应该记了 2 次……实际 10 次」）。
+- 时间都用构造时传入的 `now()`，单位毫秒，记的时候除以 1000 换成秒。判题传入假时钟，算出来的数是确定的。
+- 速度用第一段到最后一段之间的时间算，不含等首字的时间：等首字慢是另一个指标的事。
+
+判题结果：9 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 9 |
+| 第 1 步 | 请求编号、脱敏 | 2 / 9 |
+| 第 2 步 | span 树、出错、traceparent、流式 | 6 / 9 |
+| 第 3 步 | Prometheus 格式和 P95 | 7 / 9 |
+| 第 4 步 | Agent 指标、标签 | 9 / 9 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.15 --mine" />
+
+示例用你的五个文件起服务，工具服务在本机 5471 端口，它也记 span，读出 `traceparent` 接在 `tool.search` 下面。第一幕是本节开头那棵树。第二幕是两个同时进来的请求，深层代码写的日志各带各的编号：
+
+```text title="运行输出（第二幕，参考答案）"
+  reqId=req-a  trace_id=ca19c8ce…  读取历史消息  sessionId=ses_a
+  reqId=req-b  trace_id=e9ddc957…  读取历史消息  sessionId=ses_b
+  reqId=req-a  trace_id=ca19c8ce…  调用工具  authorization="[Redacted]"
+  reqId=req-b  trace_id=e9ddc957…  调用工具  authorization="[Redacted]"
+  reqId=req-a  trace_id=ca19c8ce…  回复完成  content="[Redacted]"
+  reqId=req-b  trace_id=e9ddc957…  回复完成  content="[Redacted]"
+```
+
+第三幕让工具服务返回 500：只有工具那一层标成错误（`✗`），模型换了一种说法照常回答完：
+
+```text title="运行输出（第三幕，数字取决于机器）"
+  POST /api/sessions/:id/reply       1061 ms  ████████████████████████████████
+  ├─ db.loadHistory                    21 ms  █
+  ├─ model.stream                      81 ms   ██
+  ├─ tool.search                      302 ms     ✗✗✗✗✗✗✗✗✗                      ✗ 工具 search 返回了 500
+  │  └─ 工具服务 POST /tools/search   302 ms     ✗✗✗✗✗✗✗✗✗                      ✗ 搜索后端超时
+  ├─ model.stream                     635 ms              ███████████████████
+  └─ db.saveMessage                    21 ms                                 █
+  响应状态 200，最后一个事件：event: done
+```
+
+第四幕再发 20 个并发请求后读 `/metrics`。倒数第二行数的是整轮耗时有几条序列，参考答案只按 model 分，只有 1 条。最后一行是从分桶估算的 P95：首字时间约 0.74 秒，整轮约 1 秒，两个数分开看，才知道慢在「开始得晚」还是「写得长」。首字时间的平均值其实只有 0.56 秒（`_sum` 除以 `_count`）：样本全落在 0.5～0.75 这个桶里，估算按桶里均匀分布插值，桶太粗就偏高，桶越细越准。
+
+## 常见错误
+
+<Callout type="warning" title="并发时，日志里的 reqId 是另一个请求的">
+  请求编号放在了模块变量里。请求在 `await` 处让出时，另一个请求进来把它改掉了。换成 `AsyncLocalStorage` 的 `run`。`node examples/shared-context.ts` 的第 ① 幕能复现，判题会显示「会话 ses_a 的『读取历史消息』带的 reqId 是 "req-b"」。
+</Callout>
+
+<Callout type="warning" title="定时任务一调用数据库，就抛 Cannot read properties of undefined">
+  `currentContext()` 写成了 `storage.getStore()!`，或者深层代码直接用 `currentContext()!.log`。请求之外没有上下文，`getStore()` 返回 `undefined`。读它的地方都要有退路，比如 `requestLog` 的 `?? fallback`。第 ⑤ 幕能复现。
+</Callout>
+
+<Callout type="warning" title="写了 '*.authorization'，密钥还是出现在日志里">
+  pino 的 `*` 只代表一层：`*.authorization` 匹配 `headers.authorization`，不匹配 `tool.headers.authorization`，也不匹配顶层的 `authorization`。路径按日志实际的结构写全。拼进消息字符串里的值也遮不住。`node examples/redact-limits.ts` 能复现。
+</Callout>
+
+<Callout type="warning" title="模型输出了好几秒，链路里的 model.stream 只有零点几毫秒">
+  用 `withSpan('model.stream', async () => model.stream(messages))` 包了模型的流：`model.stream` 返回的流还没开始读，函数就结束了，span 也结束了。请求 span 在处理函数返回时结束，也是同一个错。流要等读完才结束 span，请求要等响应的 `close` 事件。判题会在模型输出到一半时检查，显示「第二轮模型还在输出时，它的 model.stream span 已经结束了」。
+</Callout>
+
+<Callout type="warning" title="请求 span 下面是空的，读历史、模型、工具各自成了一条 trace">
+  `onRequest` 钩子开了 span，但写成了 `async` 钩子，或者调用 `done()` 时没在 `context.with(…)` 里面。钩子返回以后「当前 span」就没了，后面开的 span 找不到父亲，各自成了树根。判题会显示「db.loadHistory、model.stream…… 不在请求的 trace 里」。
+</Callout>
+
+<Callout type="warning" title="/metrics 越来越大，监控系统开始报序列太多">
+  标签里放了用户编号、会话编号，或者用 `request.url` 当路由标签。每来一个新用户、新会话就多一批序列，直方图一批就是十几行。改用取值有限的标签：路由模板 `request.routeOptions.url`、模型名、状态码。`node examples/cardinality.ts` 能看到 1000 个会话时的行数。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`let current` 是模块变量。请求处理函数先 `current = reqId`，再 `await db.loadHistory()`，数据库代码里写日志时读 `current`。req-a、req-b 几乎同时到达，req-a 的数据库日志里会是什么编号？"
+  options={['一定是 req-a：每次请求都单独调用一遍处理函数，处理函数读写的变量也就各是各的一份，不会互相影响', '很可能是 req-b：req-a 在 await 处让出后，req-b 把 current 改掉了', '一定是 undefined：模块变量在 await 之后会被清空', '取决于 PHP-FPM 的进程数配置，每个进程有自己的一份变量']}
+  answer={2}
+  explanation="Node 一个进程处理所有请求，模块变量只有一份。req-a 在 await 处让出，req-b 的处理函数接着执行并改掉了 current，req-a 回来读到的就是 req-b。选「一定是 req-a」是把 Node 当成了 PHP：PHP 每个请求有自己的一份变量，Node 没有。"
+/>
+
+<Quiz
+  type="single"
+  question="pino 的 `redact` 设成 `['*.authorization']`，写一行 `log.info({ tool: { headers: { authorization: 'Bearer x' } } })`。输出里的 authorization 是什么？"
+  options={['[Redacted]：* 能匹配任意深度的字段', '整个 tool 字段被去掉了，因为它里面有要遮的值', '[Redacted]：pino 会自动遮住所有名为 authorization 的字段，不管它在第几层、路径怎么写', 'Bearer x：* 只代表一层，路径要写成 tool.headers.authorization']}
+  answer={4}
+  explanation="* 只代表一层，*.authorization 匹配的是「顶层某个字段下面的 authorization」，这里的 authorization 在第三层。最容易选错的是第一项：pino 用的 @pinojs/redact 自己的 README 也这样写，本节用的版本实测并不成立。"
+/>
+
+<Quiz
+  type="single"
+  question="一个直方图的上界是 0.1、0.5、1 秒，输出的累计计数是 le=0.1：40，le=0.5：80，le=1：100，le=+Inf：100。按 Prometheus 的算法，P95 约是多少？"
+  options={['0.875 秒：落在 (0.5, 1] 桶里，前面有 80 个，这个桶 20 个，0.5 + 0.5 × 15/20', '1 秒：P95 落在哪个桶，就取那个桶的上界作为结果', '0.95 秒：分位数 0.95 换算成秒，和桶的划分没有关系', '0.5 秒：累计计数显示 80% 的样本不超过 0.5，更高的那部分在桶里的具体位置无从得知，只能取下界']}
+  answer={1}
+  explanation="排名 100 × 0.95 = 95；累计计数第一次 ≥ 95 的是 le=1，这个桶有 100 − 80 = 20 个样本，第 95 个是其中第 15 个；假设均匀分布，0.5 + (1 − 0.5) × 15/20 = 0.875。取桶的上界是没有插值，会把所有估算都推到桶的边界上。"
+/>
+
+<Quiz
+  type="single"
+  question="两台实例：A 处理了 9000 次请求，P95 是 0.2 秒；B 处理了 1000 次，P95 是 3 秒。想知道所有请求合起来的 P95，该怎么做？"
+  options={['两个 P95 求平均，得到 1.6 秒', '按请求数加权平均：0.2 × 0.9 + 3 × 0.1 = 0.48 秒', '把两台各个桶的计数按上界相加，再从合起来的桶估算', '取两者中较大的 3 秒，宁可估高也不要估低']}
+  answer={3}
+  explanation="分位数不能做加减乘除：只知道两个 P95，算不出合起来的 P95，加权平均也不行。分桶计数可以相加，相加后的桶就是所有请求的分布，再估算才对。这也是服务端用分桶直方图、不直接输出 P95 的原因。"
+/>
+
+<Quiz
+  type="multi"
+  question="给 `agent_turn_duration_seconds` 加标签，下面哪些适合做标签？"
+  options={['model：模型名，服务只用两三个模型', 'status：结果，只有 ok、error 两种', 'user：用户编号，方便按用户看耗时', 'path：取 request.url，比如 /api/sessions/ses_42/reply']}
+  answer={[1, 2]}
+  explanation="标签的每种取值组合是一条序列。模型名和结果取值有限；用户编号和带会话编号的地址每来一个新用户、新会话就多一批序列，直方图一批就是十几行。按用户看的需求放进日志或数据库。"
+/>
+
+<Quiz
+  type="single"
+  question="`chat.ts` 里调工具的代码在 `withSpan('tool.search', …)` 里面调用 `tracing.injectHeaders(headers)`。工具服务收到的 traceparent 的第三段是谁的编号？"
+  options={['请求 span 的编号：一次请求只有一个 traceparent，从进来到调用下游，从头到尾都是同一个值', '工具服务自己新开的 span 的编号，由工具服务收到后填上', 'tool.search 这个 span 的编号：注入的是调用时「当前」的 span', 'trace 编号：第三段和第二段是同一个值，只是写了两遍']}
+  answer={3}
+  explanation="traceparent 的第三段是「调用方那个 span」的编号，injectHeaders 写进去的是当前 span。调用发生在 tool.search 的 withSpan 里，当前 span 就是它，所以工具服务的 span 接在 tool.search 下面。选第一项会画出一棵工具服务直接挂在请求下面的树，看不出是哪一次工具调用。"
+/>
+
+<Quiz
+  type="single"
+  question="首字时间的直方图，次数是请求数的好几倍，平均值也比预想的大很多。最可能的原因是？"
+  options={['模型本身就很慢，首字时间和总耗时本来就差不多', '每发一段文字都记了一次首字时间，越往后的值越接近总耗时', '直方图的桶分得太粗，估算出来的值都挤在同一个桶里，平均值也就跟着变大了', '假时钟没有往前拨，所有时间都记成了同一个值']}
+  answer={2}
+  explanation="次数是请求数的好几倍，说明一次请求记了好几次，正好是每段都记了一次；后面几段的「首字时间」其实是那一段发出的时间，越来越接近总耗时，平均值也就被拉大了。首字时间只在第一段时记。桶分得粗影响的是估算的 P95，不会让次数变多。"
+/>
+
+## 练习
+
+在 `workspace/2.15/src/` 里按「动手写」完成 `context.ts`、`logger.ts`、`tracing.ts`、`metrics.ts`、`agent-metrics.ts`。判题会检查 9 条要求：
+
+- 并发请求的日志各带自己的请求编号，请求之外写的日志不带编号也不报错
+- 日志每行是合法的 JSON，密钥和消息正文被遮住，其余字段照常输出
+- 一次请求的 span 组成一棵树：请求下面依次是读历史、模型、工具、模型、写消息，日志带着当前的 trace_id 和 span_id
+- 出错的那一层 span 标记为错误并记下异常：工具失败不影响请求的状态，数据库失败时请求的 span 也是错误
+- 带着上游的 traceparent 时接在它下面，调用工具时把 traceparent 传给工具服务
+- 流式回复的 span 在最后一段发完才结束
+- 指标按 Prometheus 文本格式输出计数器和直方图，能从分桶估算 P95
+- 首字时间和总耗时分开记录，另记每秒字数、token 用量和工具调用结果
+- 指标的标签里没有用户编号、会话编号这类越来越多的值
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.15" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.15" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.15" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐项列出哪里不对。链路的后三条要先有请求 span 和它下面的子 span，没满足第 3 条时它们会提示先满足它；Agent 指标的两条要先能输出直方图，会提示先满足第 7 条。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 第三幕里工具失败了，请求 span 没有标成错误。如果希望在链路里一眼看出「这次请求里有工具失败」，又不想把请求标成错误，可以怎么做？（提示：span 的属性和事件）
+2. `agent_tokens_total` 只按模型分。业务想知道「每个用户这个月用了多少 token」，在不加 `user` 标签的前提下，日志里该记哪些字段、怎么统计？
+
+## 小结
+
+- 指标回答「整体怎么样」，链路回答「这一次慢在哪一步」，日志回答「这一步发生了什么」；三者靠 `trace_id` 这类编号连起来。
+- 日志每行一个 JSON 对象，要记的放进字段。info 每个请求几行，debug 线上默认关。密钥和用户内容用 redact 遮住：路径写全，`*` 只代表一层，拼进消息字符串的遮不住。
+- 和请求有关的数据不放模块变量。`AsyncLocalStorage` 的 `run` 让里面发起的所有异步操作都拿到同一个值；请求之外 `getStore()` 返回 `undefined`，要有退路。
+- 计数器只增不减，直方图按桶计数；Prometheus 文本格式里桶是累计的、必须有 `+Inf`。P95 从分桶插值估算，精度取决于桶；分位数不能求平均，分桶计数可以相加。
+- 标签取值要有上限：路由模板而不是地址，不放用户编号、会话编号。
+- span 有父子关系，同一个 trace 编号连成树；`traceparent` 带着 trace 编号和调用方 span 的编号跨服务传递。流的 span 读完才结束，请求的 span 等响应的 `close` 事件。
+- Agent 服务分开记首字时间、总耗时、每秒字数、token 用量和工具结果；请求变慢时，和 2.2 的事件循环延迟一起看，判断是主线程被占住还是在等别人。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node.js 文档：Class: AsyncLocalStorage', href: 'https://nodejs.org/docs/latest-v24.x/api/async_context.html#class-asynclocalstorage' },
+    { title: 'pino 文档：Redaction（路径写法、remove、censor）', href: 'https://github.com/pinojs/pino/blob/main/docs/redaction.md' },
+    { title: 'Fastify 文档：Logging（Fastify 自带的 pino）', href: 'https://fastify.dev/docs/latest/Reference/Logging/' },
+    { title: 'Prometheus 文档：Exposition formats（文本格式）', href: 'https://prometheus.io/docs/instrumenting/exposition_formats/' },
+    { title: 'Prometheus 文档：Metric and label naming（单位、_total、标签基数）', href: 'https://prometheus.io/docs/practices/naming/' },
+    { title: 'Prometheus 文档：Histograms and summaries', href: 'https://prometheus.io/docs/practices/histograms/' },
+    { title: 'Prometheus 文档：histogram_quantile()', href: 'https://prometheus.io/docs/prometheus/latest/querying/functions/#histogram_quantile' },
+    { title: 'W3C：Trace Context（traceparent 的格式）', href: 'https://www.w3.org/TR/trace-context/' },
+    { title: 'OpenTelemetry JS：sdk-trace 说明（3.x 的手动接法）', href: 'https://github.com/open-telemetry/opentelemetry-js/tree/main/packages/sdk-trace' },
+    { title: 'OpenTelemetry 规范：HTTP spans（名字、类型、错误状态）', href: 'https://opentelemetry.io/docs/specs/semconv/http/http-spans/' },
+    { title: 'OpenTelemetry 规范：日志里的 trace_id、span_id 字段', href: 'https://opentelemetry.io/docs/specs/otel/compatibility/logging_trace_context/' },
+  ]}
+/>

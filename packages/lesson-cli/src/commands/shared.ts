@@ -7,6 +7,11 @@ import {
   type ServiceDetection,
 } from '@mll/lesson-kit/services';
 import { requiredNodeVersion, type CliContext } from '../context.ts';
+import {
+  workspaceModulesAdvice,
+  workspaceModulesState,
+  type WorkspaceModules,
+} from '../editor-env.ts';
 import { CliError, ExitCode } from '../exit-codes.ts';
 import type { Service, Tool } from '../lesson-json.ts';
 import type { LessonLocation } from '../lessons.ts';
@@ -51,7 +56,16 @@ export function ensureToolchain(ctx: CliContext, location: LessonLocation): void
   );
 }
 
-/** TypeScript 课的依赖装在课程目录，没装时给出明确的下一步，而不是让测试工具报一堆找不到模块。 */
+/**
+ * 课程目录的依赖是否被练习目录里的安装换掉了。
+ * 练习目录的 node_modules 链接到课程目录；在练习目录里运行 pnpm 的脚本或安装命令时，pnpm 把那里当成独立的项目，
+ * 按学习者的 package.json 重装一遍，顺着链接换掉课程的依赖。独立安装会留下 .modules.yaml，工作区里的包没有这个文件。
+ */
+export function lessonDependenciesReplaced(modules: string): boolean {
+  return existsSync(join(modules, '.modules.yaml'));
+}
+
+/** TypeScript 课的依赖装在课程目录，没装或被换掉时给出明确的下一步，而不是让测试工具报一堆找不到模块。 */
 export function ensureLessonDependencies(ctx: CliContext, location: LessonLocation): void {
   if (location.meta.language !== 'typescript') return;
   const modules = join(location.lessonDir, 'node_modules');
@@ -61,6 +75,42 @@ export function ensureLessonDependencies(ctx: CliContext, location: LessonLocati
       ExitCode.environment,
     );
   }
+  if (lessonDependenciesReplaced(modules)) {
+    throw new CliError(
+      [
+        `课程依赖被换掉了（${displayPath(ctx, modules)}）：多半是在 workspace 的练习目录里运行过 pnpm。`,
+        '在仓库根目录运行 pnpm install --force 恢复，你写的代码不受影响。',
+        '之后在练习目录里改用 npm run 和 npx，它们不会动依赖。',
+      ].join('\n'),
+      ExitCode.environment,
+    );
+  }
+}
+
+/**
+ * 练习目录这一头：workspace/<编号>/node_modules 应该是指向课程依赖的链接。
+ * 在练习目录里运行 npm install 会先删掉这个链接（离线或失败时就什么都不剩），成功时另装一份依赖；
+ * 之后构建报找不到类型，课程目录本身却完好。返回现状，课程不用 node_modules、练习目录还没建时返回 undefined。
+ */
+export function workspaceDependencies(location: LessonLocation): WorkspaceModules | undefined {
+  if (location.meta.language !== 'typescript') return undefined;
+  const lessonModules = join(location.lessonDir, 'node_modules');
+  if (!existsSync(lessonModules) || !existsSync(location.workspaceDir)) return undefined;
+  return workspaceModulesState(lessonModules, join(location.workspaceDir, 'node_modules'));
+}
+
+/** 不指向课程依赖时的说明和恢复办法；指向课程依赖或用不着检查时返回空数组 */
+export function workspaceDependenciesProblem(ctx: CliContext, location: LessonLocation): string[] {
+  const state = workspaceDependencies(location);
+  if (state === undefined || state === 'linked') return [];
+  const link = displayPath(ctx, join(location.workspaceDir, 'node_modules'));
+  return workspaceModulesAdvice(state, location.lesson.id, link);
+}
+
+/** 运行自己的代码之前检查练习目录的依赖：不先说明的话，学习者看到的是一堆找不到模块、找不到类型 */
+export function ensureWorkspaceDependencies(ctx: CliContext, location: LessonLocation): void {
+  const problem = workspaceDependenciesProblem(ctx, location);
+  if (problem.length > 0) throw new CliError(problem.join('\n'), ExitCode.environment);
 }
 
 export function ensureDirectory(ctx: CliContext, dir: string, what: string): void {

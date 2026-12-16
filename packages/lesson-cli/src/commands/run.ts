@@ -13,6 +13,7 @@ import {
   ensureLessonDependencies,
   ensureServices,
   ensureToolchain,
+  ensureWorkspaceDependencies,
 } from './shared.ts';
 
 export type TargetKind = 'mine' | 'solution' | 'starter';
@@ -54,6 +55,7 @@ export async function test(
   const targetDir = targetDirOf(ctx, location, options.target);
   ensureToolchain(ctx, location);
   ensureLessonDependencies(ctx, location);
+  if (options.target === 'mine') ensureWorkspaceDependencies(ctx, location);
   await ensureServices(ctx, location);
 
   const { out } = ctx;
@@ -98,6 +100,7 @@ export async function demo(
   const targetDir = targetDirOf(ctx, location, kind);
   ensureToolchain(ctx, location);
   ensureLessonDependencies(ctx, location);
+  if (kind === 'mine') ensureWorkspaceDependencies(ctx, location);
   await ensureServices(ctx, location);
 
   const { out } = ctx;

@@ -1,0 +1,582 @@
+---
+lesson: '2.8'
+language: typescript
+goals:
+  - 用 Zod 在边界上把请求变成可信的类型：一次报出所有出错的字段，拒绝没声明的字段，把查询参数转成数字
+  - 写出 AppError 和统一的错误处理，让所有错误响应都是同一种格式，说清错误码、message、details.fields 各给谁看
+  - 判断一个错误该用哪个状态码；未知异常对外只给错误码，对内把原文和原因链记进日志，用请求编号对上
+  - 说清响应头发出之后为什么改不了状态码，写出先等第一片再发响应头、流开始后出错发 error 事件的流式接口
+  - 用类型把错误码和状态码绑在一起，写错或漏写在编译时就报出来
+prerequisites:
+  - '2.6'
+  - '2.7'
+---
+
+## 为什么需要
+
+2.7 拆好的会话服务，这节课加了一个「生成回复」的接口：`POST /api/sessions/:id/reply`，用 SSE 流式返回模型的回复（流式响应 2.5 讲过）。现在它报错的方式有三种：
+
+- 2.7 的错误处理函数自己拼 `{ "error": { "code", "message" } }`，不认识的错误回 500。
+- 生成回复的接口忙的时候返回 `{ "message": "…" }`，流里出错时把错误原文放进 `error` 事件。
+- Fastify 自己发现的请求错误（请求体不是 JSON、太大）和不存在的路径，用 Fastify 默认的格式：`{ "statusCode", "error", "message" }`。
+
+前端要为这三种格式各写一套处理。2.7 为什么不认识的错误要自己回 500，而不是交给 Fastify 默认的处理？下面这个示例的前几个路由没设错误处理：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/default-errors.ts" region="routes"
+```
+
+另一组路由放在子作用域里，它的错误处理函数只处理自己认识的错误，其余的再抛出去：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/default-errors.ts" region="rethrow"
+```
+
+```bash
+cd lessons/stage-2/2-8-validation-errors
+node examples/default-errors.ts
+```
+
+```text title="运行输出"
+GET /db-error → 500 {"statusCode":500,"error":"Internal Server Error","message":"no such column: passwd in SELECT id, passwd FROM users WHERE name = 'alice'"}
+GET /throw-string → 500 内部令牌 sk-test-123 已过期
+GET /throw-object → 500 {"sql":"SELECT * FROM users"}
+POST /echo → 400 {"statusCode":400,"code":"FST_ERR_CTP_INVALID_JSON_BODY","error":"Bad Request","message":"Body is not valid JSON but content-type is set to 'application/json'"}
+GET /no-such-route → 404 {"message":"Route GET:/no-such-route not found","error":"Not Found","statusCode":404}
+GET /rethrown/throw-string → 200 内部令牌 sk-test-123 已过期
+GET /rethrown/throw-object → 200 {"sql":"SELECT * FROM users"}
+
+日志里 error 级别的记录（节选 err 字段）：
+  "no such column: passwd in SELECT id, passwd FROM users WHERE name = 'alice': 数据库连接 db.internal:5432 刚刚重连过"
+  "内部令牌 sk-test-123 已过期"
+  {"sql":"SELECT * FROM users"}
+```
+
+数据库的报错原文、SQL、抛出的字符串、抛出的对象，原样到了用户手里。Fastify 的文档写明了这一点：默认处理会把 `error.message` 原样放进响应，500 也一样，不区分开发和生产环境（链接见延伸阅读）。
+
+最后两行更糟：错误处理函数把不是 Error 的值再抛出去，Fastify 不交给上一层，直接交给默认的处理（文档同一页有这条说明），结果状态码是 200，原文就是响应体，日志里也没有记录。前端看到 200，会把它当成正常的数据。所以错误处理函数遇到不认识的错误，要自己记日志、自己回 500，不再往外抛。
+
+这节课把整个服务的报错统一成 2.19 规格的格式：外部输入在入口处一次校验完，错误分成几类、各用固定的错误码，程序自己的错对外只说「服务内部出错了」，细节进日志。2.19 的 Agent 服务、后面的 2.14 鉴权、2.15 日志都沿用这里写出的 `AppError`。
+
+## 原理
+
+### 在边界上把 unknown 变成可信的类型
+
+`request.body` 的类型是 `unknown`：它来自网络，可能是任何东西。2.7 的路由在每个处理函数里手写检查（`typeof body['title'] !== 'string'`），问题有三个：每个接口都要写一遍；遇到第一个错误就返回，表单上有三个字段写错，用户要提交三次才看全；检查完之后类型系统并不知道 `body` 已经可信，还得一路断言。
+
+做法是在边界（控制器）上，用一个 Schema 一次性把 `unknown` 变成具体的类型，后面的代码只接触可信的值。这节课用 Zod，它替你做两件事：按 Schema 检查一个值，并从同一个 Schema 推出 TypeScript 类型，不用把字段写两遍。
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/zod-basics.ts" region="safe-parse"
+```
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/zod-basics.ts" region="strict"
+```
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/zod-basics.ts" region="coerce"
+```
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/zod-basics.ts" region="infer"
+```
+
+```bash
+node examples/zod-basics.ts
+```
+
+```text title="运行输出"
+① safeParse 不抛错，返回 { success, data } 或 { success, error }
+   path=["role"] code=invalid_value Invalid option: expected one of "user"|"assistant"
+   path=["content"] code=invalid_type Invalid input: expected string, received number
+② 多余的字段：z.object 默认丢掉，z.strictObject 报错
+   z.object       → { title: '周报' }
+   z.strictObject → [
+  {
+    code: 'unrecognized_keys',
+    keys: [ 'ownerId' ],
+    path: [],
+    message: 'Unrecognized key: "ownerId"'
+  }
+]
+③ z.coerce.number() 先用 Number() 转，再检查
+   "5"    → 5
+   "abc"  → 不通过：Invalid input: expected number, received NaN
+   "2.5"  → 不通过：Invalid input: expected int, received number
+   ""     → 不通过：Too small: expected number to be >=1
+   " 7 "  → 7
+   "0x10" → 16
+④ 类型从 Schema 推出来：输入和输出可以不一样
+   Query.parse({}) → { limit: 20 }
+```
+
+- **`safeParse` 收集全部问题。** 每个问题（issue）有 `path`（哪个字段）、`code`（哪类问题）、`message`。两个字段都错，两个都报出来。
+- **多余的字段。** `z.object` 默认把没声明的字段丢掉，`z.strictObject` 把它们报成一个 `unrecognized_keys` 问题，字段名在 `keys` 里，`path` 是空的。
+- **`z.coerce`。** 查询参数和路径参数都是字符串，`z.coerce.number()` 先调用 `Number()` 再检查。`Number()` 很宽松：空字符串是 0，前后的空格会被忽略，`0x10` 是 16。要更严格，可以先用 `z.string().regex(/^\d+$/)` 再转。
+- **输入类型和输出类型。** 带 `.default(20)` 的字段，输入可以不写，输出一定有值。`z.input` 和 `z.output` 分别取这两个类型，`z.infer` 等于 `z.output`。
+
+**Zod 3 和 4 的写法有差别。** 网上很多例子是 Zod 3 的写法，本课程用的是 4，一律以本地安装的类型定义为准。这节课碰到的几处：自定义报错的参数从 `message` 改成了 `error`（旧的还能用，标为弃用）；`error.flatten()`、`error.format()` 标为弃用，改用 `z.flattenError()`、`z.treeifyError()` 这类函数；`.passthrough()` 标为弃用，改用 `z.looseObject()`；严格模式推荐直接写 `z.strictObject()`。
+
+**多余的字段该报错还是丢掉？** 两种都有道理：
+
+- 2.19 的 Agent 服务规定「其他字段忽略」。它是公开的接口，新版前端可能带着旧服务不认识的字段来请求，直接报错会让新旧版本没法共存。
+- 这节课的会话服务选择报错。前端把 `title` 写成了 `titel`，或者以为能顺手改 `ownerId`，丢掉的话请求「成功」了，却什么都没改，问题很难发现。
+
+不管选哪种，都不要把整个请求体原样交给下一层（`{ ...request.body }`）：多出来的 `ownerId`、`id` 会被一起写进数据库。
+
+### 校验和业务规则是两回事
+
+Zod 只管「长什么样」：`title` 是不是字符串、`limit` 是不是 1～100 的整数。「标题去掉首尾空白后 1～60 个字」是业务规则，2.7 已经放在服务层：不管从哪个入口创建会话都要成立。两者报出来的错误码相同（都是 `invalid_request`，因为都是调用方改了请求就能好），但检查的地方不同。
+
+有些规则只有服务层能判断，比如「会话正在生成回复」要看当前的状态，Schema 永远检查不出来。
+
+### 错误分三类
+
+<Figure
+  name="stage-2/2-8-validation-errors/status-choice"
+  alt="判断流程图，从上往下依次问五个问题，每个「是」指向右边的状态码和错误码，「否」接着问下一个，先认人再看请求：没带密钥或密钥不对，是则 401 unauthorized，带 WWW-Authenticate；请求本身的格式或字段不对，是则 400 invalid_request，details.fields 列出字段；不存在或者不是你的，是则 404 not_found，两种情况不区分；和资源当前的状态冲突，是则 409 session_busy，等状态变了再试；太频繁或服务暂时撑不住，是则 429 rate_limited 或 503 service_unavailable，带 Retry-After，可以重试；都不是，就是程序的错，500 internal_error，对外不给细节，对内日志留全。读图：前四类是调用方的错，改了请求再发；第五类是暂时的错，原样重发可能成功；最后一类是服务自己的错，调用方改不了。"
+  caption="图 1　选状态码时依次问的问题：先分清是谁的错、能不能重试"
+/>
+
+| 类别 | 状态码 | 调用方怎么办 | 对外说多少 |
+| --- | --- | --- | --- |
+| 调用方的错 | 4xx（429 除外） | 改了请求再发 | 哪里错、怎么改 |
+| 暂时的错 | 429、503 | 等 `Retry-After` 秒后重发 | 可以重试 |
+| 程序的错 | 500 | 改不了，只能报告 | 只说出错了 |
+
+只有第二类适合自动重试。重试之前还要想清楚：这个请求重复执行两次会怎样？读会话列表执行两次没关系；「创建会话」执行两次会多出一个会话。重复执行和执行一次效果相同的操作叫幂等，非幂等的请求怎样安全地重试，2.13 展开。
+
+### 错误码给程序，message 给人，details 给表单
+
+统一后的错误响应和 2.19 的规格相同：
+
+```text
+{ "error": { "code": "invalid_request", "message": "请求不合法。role：…", "details": { "fields": ["role", "content"] } } }
+```
+
+- **`code` 是契约。** 前端按它分支，改了它前端就坏了，所以要固定成一个有限的集合，只加不改。
+- **`message` 给人看。** 可以随时改写措辞，前端可以直接显示，也可以按 `code` 换成自己的说法。
+- **`details.fields` 给表单。** 列出出错的字段名，前端据此把对应的输入框标红。
+
+这正是第 1 阶段前端那一侧的写法。1.10 的 `agentApi.ts` 里，`AgentApiError` 把 `code` 和 `fields` 分开保存：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/solution/src/agentApi.ts" lines="17-32"
+```
+
+`readApiError` 把错误响应读成它，响应体不是这个格式时只带状态码：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/solution/src/agentApi.ts" lines="44-60"
+```
+
+1.14 显示任务失败的原因时，先按 `code` 查自己的说明，查不到才用服务端的 `message`，限流时再带上多久之后可以重试：
+
+```ts file="../../../../lessons/stage-1/1-14-streaming-chat-client/solution/src/runErrors.ts" region="describe"
+```
+
+服务端的格式只要固定下来，前端这两段代码就能处理所有接口的所有错误。
+
+### 未知异常：对外不给细节，对内留全
+
+<Figure
+  name="stage-2/2-8-validation-errors/error-path"
+  alt="流程图，左边四种错误来源：parse(schema, …) 字段不合法得到 invalid_request；服务层 throw AppError，如 not_found、session_busy；Fastify 自己的错，如 JSON 格式不对、请求体太大；意外的异常，如数据库报错、throw 字符串。四条线都进入中间的 toAppError：认识的原样用，其余包成 internal_error，原错误放进 cause。toAppError 向右分出两条：「对外」指向响应或 error 事件，格式是 { error: { code, message, details? } }，500 只说「服务内部出错了」；「对内」指向日志（status 大于等于 500），err 字段里有原文、cause 链和堆栈，reqId 和响应头 x-request-id 一致。读图：调用方的错原样告诉调用方怎么改；程序的错对外只给错误码，原文、SQL 和堆栈只进日志，靠请求编号把两边对上。"
+  caption="图 2　所有抛出来的东西先变成 AppError，再决定对外说什么、对内记什么"
+/>
+
+没预料到的异常，原文可能有 SQL、表名、内部地址、令牌，对外一个字都不给。但排查问题要靠它，所以完整地留在日志里：
+
+- **`cause` 保留原始错误。** 把意外的异常包成 `AppError('internal_error', …)` 时，用 ES2022 的 `new Error(message, { cause })` 把原来的错误挂在 `cause` 上，不丢信息。
+- **Fastify 自带的 pino 会展开 `cause`。** 把错误放进日志的 `err` 字段，`message` 里会把整条原因链用冒号接起来（上面示例的日志就是这样），堆栈也一起记下。
+- **请求编号把两边对上。** 用 `request.log` 记日志，每一行自动带上 `reqId`；响应头 `x-request-id` 是同一个值。用户报告「刚才出错了」，前端把响应头里的编号带上，就能在日志里找到那一次的完整原因。
+
+### 错误码在类型上是有限的集合
+
+错误码和状态码登记在一张表里，`ErrorCode` 从表的键推出来：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/errors.ts" region="codes"
+```
+
+`AppError` 是一个泛型类，`C` 从第一个参数推出来，第三个参数的类型就被限定成这个错误码登记的状态码：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/errors.ts" region="app-error"
+```
+
+于是三种写错都在编译时报出来：
+
+- `new AppError('not_fund', …)`：错误码没登记。
+- `new AppError('not_found', '…', 500)`：`C` 推出来是 `'not_found'`，状态码只能是 `404`。
+- `new AppError('session_busy', '…')`：漏写状态码。
+
+新增一个错误码时只在表里加一行，`ErrorCode` 跟着变，不可能出现「有错误码、没有状态码」。状态码明明能从表里查到，为什么还要求调用方写出来？它让读代码的人在 `throw` 那一行就看到这次会返回什么，类型系统保证写的和表里的一致。
+
+### Fastify 里的错误处理
+
+- **`setErrorHandler` 按封装作用域生效。** 设在根实例上，所有路由、钩子都由它处理；设在 `/api` 这一层，只管 `/api` 下的路由。
+- **不存在的路径不经过错误处理函数。** 它由 `setNotFoundHandler` 处理，也要设成统一格式。这里统一的只是格式：不带密钥访问 `/api/nope` 还是 404，2.19 规格要求 `/v1/` 下先鉴权、回 401，做法见 2.6 的选做题 1。
+- **抛出的不一定是 Error。** JavaScript 可以 `throw` 任何值，错误处理函数收到的可能是字符串、`undefined` 或普通对象。读它的 `message` 之前先判断。
+- **错误处理函数自己不能抛错。** 它抛出的错误会交给上一层的处理函数，最后落到 Fastify 默认的处理，原文又回到了响应里；抛的不是 Error 时，就是上面看到的 200。记日志这种可能出错的地方也要接住。
+- **自己写了错误处理函数，日志也要自己记。** Fastify 默认的处理会记录错误；换成自己的之后，没写 `request.log.error` 就什么都不记。
+
+### 响应头发出之后
+
+流式响应开始时，状态码 200 和响应头已经发出去了，之后出错没法再改成 500（2.5 讲过响应头只能发一次）。这时能做的是在流里发一条 `error` 事件，内容和错误响应体同一个格式，然后结束。错误处理函数也管不到流里的错误，日志要在流里自己记。
+
+所以能在响应头之前知道的错误，都放到响应头之前：
+
+- 会话在不在、忙不忙，在调用模型之前检查。
+- 模型一开始就出错（连不上、被限流），在第一片之前就知道了。和 2.5、2.6 一样，拿到第一片再发响应头，这类错误就交给错误处理函数，回 500、429 这些对应的状态码。
+
+客户端中途断开（用户点了「停止」）时，模型被取消，会抛出 `AbortError`。这不是程序的错，没人收回复，也不该记 error 日志：每点一次「停止」就多一条 error，真正的故障就淹没在里面了。
+
+## 动手写
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.8" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ 请求体有多处不合法时，一次返回 400 invalid_request，details.fields 列出全部出错的字段
+  ✗ 请求体里有没声明的字段时返回 400，details.fields 列出这些字段
+  ✗ 格式错误的 JSON、不存在的接口也返回统一格式的错误
+  ✗ 会话不存在或属于别人返回 404 not_found，会话正在生成回复时返回 409 session_busy
+  ✗ 模型在第一片之前出错返回统一格式的错误响应；回复流开始后出错，发一条统一格式的 error 事件再结束，不含原文
+  ✗ 错误码只能用登记过的，状态码要和错误码对上，写错或漏写都编译报错
+
+已满足的要求（3 条）：
+  ✓ 查询参数 limit 转成数字：不写时为 20，不是 1～100 的整数时返回 400
+  ✓ 未知异常返回 500 internal_error，响应里没有原文、堆栈和 SQL，抛出的不是 Error 也一样
+  ✓ 未知异常的日志里有完整的原因链和请求编号，请求编号和响应头 x-request-id 一致；客户端中途断开不记 error
+```
+
+已满足的 3 条是 2.7 的手写检查和错误处理函数做到的，改完之后要继续满足。起始代码是 2.7 的参考答案，加了生成回复的功能：
+
+- `src/reply-service.ts`：`createReplyService`，检查会话、标记「正在生成」、调用模型。模型的类型是 `ReplyModel`，参数从 2.5、2.6 的 `(messages, signal)` 换成了 `{ history, signal }`：对话历史由服务从仓储里读出来，不再由请求带来，一个对象参数以后加字段（比如模型名）也不用改调用方。
+- `src/http/reply-route.ts`：`POST /api/sessions/:id/reply`，以 SSE 返回 `delta`、`done` 事件。
+- `src/echo-model.ts`：示例用的假模型。
+
+判题会用自己的仓储和模型组装服务（和 2.7 一样，从参数注入），制造各种错误再检查响应和日志。
+
+### 第 1 步：AppError 和统一的错误处理
+
+**错误模型。** 新建 `src/errors.ts`，内容是「原理」里的 `ERROR_STATUS`、`AppError`，再加两个常用的构造函数：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/errors.ts" region="helpers"
+```
+
+**错误处理。** 新建 `src/error-handler.ts`。先是响应体的类型：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/error-handler.ts" region="imports"
+```
+
+把任何抛出来的东西变成 `AppError`：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/error-handler.ts" region="to-app-error"
+```
+
+- 自己抛的 `AppError` 原样用。
+- Fastify 自己报的错（JSON 格式不对是 400，请求体太大是 413）带着 `FST_` 开头的 `code` 和 `statusCode`，换成对应的错误码。别的库的错误也可能带 `statusCode`，但那个数字不能信，所以只认 `FST_` 开头的。
+- 其余一律是 `internal_error`，原来的东西放进 `cause`，不管它是不是 Error。
+
+再写响应体和日志：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/error-handler.ts" region="body"
+```
+
+- 只有 500 这类程序的错才记 error 级别的日志。调用方的错（4xx）每天大量发生，Fastify 已经在每个请求结束时记下了状态码。
+- 原来的错误是 Error 时，把它本身交给 `err`，pino 会展开它的 `cause` 链和堆栈；不是 Error 时，记下它的类型和内容。
+- 记日志本身也可能出错：抛出来的对象读某个属性就会抛错时，pino 序列化它就失败了。`try/catch` 接住，退一步只记一句话，保证错误处理函数自己不抛错。
+
+最后接到 Fastify 上：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/error-handler.ts" region="register"
+```
+
+**接到根实例上。** 用下面的代码替换 `src/app.ts` 的开头和 `buildApp`，在 `addRequestIdHeader(app)` 之后调用 `registerErrorHandler(app)`：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/app.ts" region="imports"
+```
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/app.ts" region="app"
+```
+
+**服务层改用 AppError。** 在 `src/session-service.ts` 里：
+
+- 删掉 `SessionError` 类（`// region error` 那一段），在开头加上 `import { invalidRequest, notFound } from './errors.ts';`。
+- 标题和内容的检查改成下面这样：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/session-service.ts" region="rules"
+```
+
+- `getOwned` 和 `rename` 里的 `throw new SessionError('not_found', …)` 换成 `throw notFound()`。
+- `list` 里检查游标的 `throw` 换成 `throw invalidRequest(['before'], 'before 不是有效的翻页游标')`。
+
+在 `src/reply-service.ts` 里，删掉 `SessionBusyError` 类，加上 `AppError` 的导入，「正在生成」时抛 `session_busy`：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/reply-service.ts" region="types"
+```
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/reply-service.ts" region="start"
+```
+
+**删掉各处自己拼的错误响应。** 在 `src/http/routes.ts` 里删掉 `addSessionRoutes` 开头的 `api.setErrorHandler(…)` 那一段、只有它用到的 `isClientError` 函数和 `SessionError` 的导入，函数开头变成：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/steps/step1/src/http/routes.ts" region="routes"
+```
+
+在 `src/http/reply-route.ts` 里删掉 `replies.start` 外面的 `try/catch` 和 `SessionBusyError` 的导入，路由变成：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/steps/step1/src/http/reply-route.ts" region="route"
+```
+
+判题结果：9 条中满足 6 条，新满足的是：
+
+- 格式错误的 JSON、不存在的接口也返回统一格式的错误
+- 会话不存在或属于别人返回 404 not_found，会话正在生成回复时返回 409 session_busy
+- 错误码只能用登记过的，状态码要和错误码对上，写错或漏写都编译报错
+
+「未知异常」这一条起始代码已经满足，换成统一的错误处理后要继续满足。判题用了真的 SQLite 报错：建好会话后从外面把消息表删掉，再读消息，得到 `no such table: messages`。另外让仓储抛出带 SQL 和原因链的 Error、字符串、`undefined`、普通对象，每一种都检查响应里没有原文，之后服务还能用。
+
+### 第 2 步：流的开头和中途出错
+
+生成回复的接口现在一调用 `replies.start` 就发出响应头：模型一开始就出错，客户端也只能收到 200 和一条 `error` 事件；流里出错时，起始代码把错误原文发了出去，也没记日志。
+
+在 `src/http/reply-route.ts` 开头加上错误处理函数的导入：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/http/reply-route.ts" region="imports"
+```
+
+把 `replyEvents` 换成下面这样：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/http/reply-route.ts" region="events"
+```
+
+- 第一片在发响应头之前已经拿到了，作为参数传进来，循环从它开始，和 2.6 的写法一样。
+- 出错时先看 `signal.aborted`：是客户端断开、模型被取消，直接结束，不记日志。
+- 其余的错误经过 `toAppError`、`logUnexpected`，`error` 事件的内容就是 `errorBody` 的返回值，和错误响应体同一个格式，前端可以用同一段代码解析。
+- `finally` 里调用 `chunks.return()`：客户端断开时 Fastify 销毁流，`replyEvents` 结束，再由它让模型的生成器也结束。
+
+路由换成：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/http/reply-route.ts" region="route"
+```
+
+- 拿到第一片再调用 `reply.send`。在这之前模型抛出的错误不用自己接：它从处理函数里抛出去，由第 1 步的错误处理函数变成对应的状态码。模型把上游的 429 抛成 `rate_limited` 时（选做题 1），客户端收到的就是 429 和 `Retry-After`。
+- 等第一片时客户端就走了，模型同样被取消，这时 `return reply` 结束，不交给错误处理函数，免得记成 500。
+
+判题结果：9 条中满足 7 条，新满足「模型在第一片之前出错返回统一格式的错误响应；回复流开始后出错，发一条统一格式的 error 事件再结束，不含原文」。日志那一条还会检查：流进行中客户端断开，日志里不能有 error 级别的记录。
+
+### 第 3 步：用 Zod 校验请求
+
+新建 `src/validation.ts`。先定义三个 Schema：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/validation.ts" region="schemas"
+```
+
+`z.config(z.locales.zhCN())` 把 Zod 自带的报错换成中文，它是全局设置，放在这个模块里，导入时执行一次。
+
+再写 `parse`：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/validation.ts" region="parse"
+```
+
+- 返回类型 `z.output<S>` 从 Schema 推出来：`parse(listQuery, …)` 的返回值里 `limit` 就是 `number`。
+- 多余的字段报在 `unrecognized_keys` 问题的 `keys` 里，`path` 是空的，要单独取出来。
+- 整体不是对象（比如请求体是数组）时 `path` 也是空的，记成 `body`，和 2.19 规格的写法一致。
+- 遍历全部 `issues`，不是只看第一个。
+
+**路由改用 parse。** `src/http/routes.ts` 里手写检查的这几个函数都删掉：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/examples/steps/step2/src/http/routes.ts" region="input"
+```
+
+开头的导入换成下面这样（转 JSON 的两个函数不变）：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/http/routes.ts" region="json"
+```
+
+再把 `addSessionRoutes` 整个换成：
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/http/routes.ts" region="routes"
+```
+
+```ts file="../../../../lessons/stage-2/2-8-validation-errors/solution/src/http/routes.ts" region="item-routes"
+```
+
+每个处理函数只剩三件事：`parse` 一下、调用服务、转成 JSON。出错时什么都不用写，抛出的 `AppError` 由第 1 步的错误处理统一接住。
+
+判题结果：9 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 查询参数转数字；未知异常不泄露；日志有原因链和请求编号 | 3 / 9 |
+| 第 1 步 | 统一格式；404 和 409；类型检查 | 6 / 9 |
+| 第 2 步 | 第一片之前出错回错误响应，流开始后发 error 事件 | 7 / 9 |
+| 第 3 步 | 一次报出所有字段；拒绝没声明的字段 | 9 / 9 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.8 --mine" />
+
+示例分五幕：请求不合法、数据库报错、抛出的不是 Error、流开始后出错、模型一开始就出错。下面是参考答案的输出：
+
+```text title="pnpm lesson demo 2.8 输出（参考答案）"
+① 请求体有两处不合法，还多了一个字段：一次全部报出来
+   POST /api/sessions/ses_judge_1/messages {"role":"system","content":42,"pinned":true}
+   → 400 {"error":{"code":"invalid_request","message":"请求不合法。role：无效选项：期望以下之一 \"user\"|\"assistant\"；content：无效输入：期望 string，实际接收 数字；pinned：出现未知的键(key): \"pinned\"","details":{"fields":["role","content","pinned"]}}}
+   GET /api/sessions?limit=abc
+   → 400 {"error":{"code":"invalid_request","message":"请求不合法。limit：无效输入：期望 数字，实际接收 NaN","details":{"fields":["limit"]}}}
+
+② 数据库报错：响应里只有统一的说法，原文和原因链进了日志
+   GET /api/sessions/ses_1（请求头 x-request-id: demo-req-1）
+   → 500 {"error":{"code":"internal_error","message":"服务内部出错了，请稍后再试"}}
+   响应头 x-request-id：demo-req-1
+   日志：reqId=demo-req-1 msg=未处理的异常 err.message="no such column: passwd in SELECT id, passwd FROM users WHERE name = 'alice': 数据库连接刚刚重连过"
+
+③ 抛出的不是 Error：字符串里带着令牌
+   → 500 {"error":{"code":"internal_error","message":"服务内部出错了，请稍后再试"}}
+
+④ 回复流发了两段之后模型出错：状态码已经是 200，只能发 error 事件
+   → 200
+     event: delta
+     data: {"text":"你"}
+     event: delta
+     data: {"text":"好"}
+     event: error
+     data: {"error":{"code":"internal_error","message":"服务内部出错了，请稍后再试"}}
+
+⑤ 模型一片都没给就出错：响应头还没发，还能回普通的错误响应
+   → 500 {"error":{"code":"internal_error","message":"服务内部出错了，请稍后再试"}}
+```
+
+起始代码跑同一个示例，第 ① 幕只报出第一个出错的字段，第 ④ 幕的 `error` 事件里是错误原文，第 ⑤ 幕得到的是 200 和一条 `error` 事件。
+
+## 常见错误
+
+<Callout type="warning" title="500 的响应里还是有数据库的报错原文">
+  错误处理函数对所有错误都用 `error.message` 做响应的 `message`。自己抛的 `AppError` 的 `message` 是写给用户的，可以照用；意外的异常的 `message` 是写给开发者的，可能有 SQL 和内部地址。先用 `toAppError` 把意外的异常包成 `internal_error`，响应只用包装之后的 `message`。
+</Callout>
+
+<Callout type="warning" title="接口返回了 500，日志里却找不到这次错误">
+  换成自己的错误处理函数之后，Fastify 不再替你记错误日志。在错误处理函数里对 500 这类错误调用 `request.log.error({ err }, …)`；用 `request.log` 而不是全局的日志对象，这样日志里才有 `reqId`。流开始后的错误不经过错误处理函数，要在流里自己记。
+</Callout>
+
+<Callout type="warning" title="/api 下的错误格式对了，不存在的路径还是 Fastify 默认的格式">
+  `setErrorHandler`、`setNotFoundHandler` 写在了 `/api` 这一层（比如和 `addAuth` 放在一起）。它们按封装作用域生效，`/api` 之外的路径、找不到路由的请求都不归它管。设在根实例上。
+</Callout>
+
+<Callout type="warning" title="请求体里多传的 ownerId 没有报错">
+  用了 `z.object`。它默认把没声明的字段丢掉，不报错。这节课的约定是报错，用 `z.strictObject`；`parse` 里还要从 `unrecognized_keys` 问题的 `keys` 取出字段名，它的 `path` 是空的。
+</Callout>
+
+<Callout type="warning" title="表单有两个字段写错，details.fields 里只有一个">
+  `parse` 只取了 `result.error.issues[0]`。遍历全部 `issues`，把每一个的字段名都收进 `fields`。
+</Callout>
+
+<Callout type="warning" title="new AppError('not_found', '…', 500) 编译通过了">
+  `AppError` 的 `status` 声明成了 `number`。让 `AppError` 带一个类型参数 `C extends ErrorCode`，`code: C`、`status: (typeof ERROR_STATUS)[C]`，状态码就只能是这个错误码登记的那一个。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="用户改标题时提交了 { title: '   ' }（只有空格）。这个请求应该在哪里被拒绝，返回什么？"
+  options={['在 Zod 的 titleBody 里给 title 加上 .trim().min(1)，由 parse 返回 400 invalid_request', '交给仓储：写数据库时被表上的检查约束拒绝，返回 500 internal_error', '服务层的标题规则拒绝，返回 400，fields 是 ["title"]', '控制器里先 if 判断 title.trim() 是否为空，直接返回 422 Unprocessable Content']}
+  answer={3}
+  explanation="「去掉首尾空白后 1～60 个字」是业务规则，不管从哪个入口改标题都要成立，属于服务层；它是调用方改了请求就能好的错，所以是 400 invalid_request。放进 Zod 也能拦住 HTTP 请求，但别的入口（脚本、定时任务）就绕过了。数据库约束是最后一道防线，走到那里说明前面漏了，返回的会是 500。"
+/>
+
+<Quiz
+  type="single"
+  question="错误处理函数收到一个 Error，message 是「duplicate key value violates unique constraint sessions_pkey」，没有 statusCode。应该怎么回应？"
+  options={['返回 400 invalid_request，message 原样返回，让调用方知道是哪个编号重复了', '返回 409，message 原样返回：主键冲突就是和资源当前状态的冲突', '500 internal_error，对外只说出错了，原文记进日志', '不返回响应，让进程崩溃，由进程管理器自动重启后恢复']}
+  answer={3}
+  explanation="它不是自己有意抛出的 AppError，说明代码没预料到这种情况，属于程序的错。原文里有约束名和表名，对外不能给。如果编号冲突确实是调用方能遇到的正常情况，应该在服务层先判断，抛出有明确错误码的 AppError，而不是把数据库的报错翻译给调用方。"
+/>
+
+<Quiz
+  type="single"
+  question="回复流已经发出了两条 delta，这时模型出错。下面哪种处理是对的？"
+  options={['在错误处理函数里调用 reply.code(500)，把已经发出的状态码改成 500', '发一条 error 事件，内容同错误响应体，然后结束', '什么都不发，直接断开连接，前端的 fetch 会收到网络错误，自然知道失败了', '调用 reply.raw.writeHead(500) 重新发送响应头，再写错误响应体']}
+  answer={2}
+  explanation="状态码和响应头在流开始时已经发出，HTTP 不允许再发一次，改状态码和重发响应头都做不到。直接断开连接时，前端分不清是网络断了还是服务出错，也拿不到错误码。发一条和错误响应体同格式的 error 事件，前端可以用同一段代码处理。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些错误让前端自动等一会儿再原样重发是合理的？"
+  options={['429 rate_limited，带 Retry-After: 5', '400 invalid_request，details.fields 是 ["title"]', '503 service_unavailable，带 Retry-After: 30', '404 not_found']}
+  answer={[1, 3]}
+  explanation="429、503 是暂时的错，等 Retry-After 说的秒数之后原样重发可能成功。400 和 404 是调用方的错，原样重发一定得到同样的结果，要改了请求再发。即使是暂时的错，重发之前也要确认请求是幂等的，2.13 会讲怎样让非幂等的请求也能安全重试。"
+/>
+
+<Quiz
+  type="single"
+  question="查询参数写的是 ?limit=%20%207，用 z.coerce.number().int().min(1).max(100) 校验，结果是？"
+  options={['不通过：limit 不是数字', '通过，得到字符串 "  7"', '不通过：limit 必须是 number 类型', '通过，得到数字 7']}
+  answer={4}
+  explanation="%20 是空格，limit 的值是「两个空格加 7」。z.coerce.number() 先调用 Number()，Number('  7') 会忽略前后空格得到 7，再检查是 1～100 的整数，通过。coerce 之后得到的是数字，不是字符串。想拒绝这类输入，要先用 z.string().regex(/^\d+$/) 检查再转。"
+/>
+
+<Quiz
+  type="single"
+  question="用户反馈「刚才生成回复失败了」，截图里只有「服务内部出错了，请稍后再试」。最快找到原因的办法是？"
+  options={['在服务端日志里按用户说的时间范围，把那几分钟所有 error 级别的记录都翻一遍', '按响应头 x-request-id 在日志里找同一个 reqId', '把错误处理函数临时改成在响应里返回原文，再让用户复现一次', '让用户打开浏览器开发者工具，把控制台和网络面板里的报错截图发过来']}
+  answer={2}
+  explanation="请求编号同时出现在响应头和这次请求的每一行日志里，按它能直接找到那一次的完整原因链和堆栈。按时间搜，并发的请求一多就分不清是哪一次；把原文放进响应等于把内部信息暴露给所有人；浏览器控制台里也只有服务端给的那句话。"
+/>
+
+## 练习
+
+在 `workspace/2.8` 里按「动手写」统一整个服务的校验和错误处理。判题会检查 9 条要求：
+
+- 请求体有多处不合法时，一次返回 400 invalid_request，details.fields 列出全部出错的字段
+- 请求体里有没声明的字段时返回 400，details.fields 列出这些字段
+- 查询参数 limit 转成数字：不写时为 20，不是 1～100 的整数时返回 400
+- 格式错误的 JSON、不存在的接口也返回统一格式的错误
+- 会话不存在或属于别人返回 404 not_found，会话正在生成回复时返回 409 session_busy
+- 未知异常返回 500 internal_error，响应里没有原文、堆栈和 SQL，抛出的不是 Error 也一样
+- 未知异常的日志里有完整的原因链和请求编号，请求编号和响应头 x-request-id 一致；客户端中途断开不记 error
+- 模型在第一片之前出错返回统一格式的错误响应；回复流开始后出错，发一条统一格式的 error 事件再结束，不含原文
+- 错误码只能用登记过的，状态码要和错误码对上，写错或漏写都编译报错
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.8" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.8" />
+
+<Note>最后一条要求用 TypeScript 检查 `src/errors.ts`：判题写几段用到 `AppError` 的代码，看它们该通过的通过、该报错的报错。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 模型服务返回 429 时（2.19 规格里的 `llm_rate_limited`），让模型抛出 `rate_limited` 的 `AppError`，`details` 里带上 `retry_after`，生成回复的接口就会返回 429 和 `Retry-After`。想一想：如果 429 出现在已经给出几片之后，客户端会收到什么？
+2. 给 `details` 加上每个字段的说明（如 `details.issues: [{ field, message }]`），让表单能在输入框下面显示具体原因。它会不会破坏 1.10 的 `readApiError`？
+
+## 小结
+
+- 外部输入在边界上用 Schema 一次变成可信的类型，后面的代码不再重复检查。Zod 的 `safeParse` 收集全部问题，`z.strictObject` 拒绝没声明的字段，`z.coerce` 把字符串转成数字（规则很宽松）。
+- 校验管「长什么样」，业务规则管「能不能这样做」，前者在控制器，后者在服务层。
+- 错误分三类：调用方的错（4xx，说清怎么改）、暂时的错（429、503，带 `Retry-After`，可以重试）、程序的错（500，对外不给细节）。
+- 错误码是给程序的契约，`message` 给人看，`details.fields` 给表单；格式固定后，前端一段代码处理所有错误。
+- 意外的异常包成 `internal_error`，原错误挂在 `cause` 上进日志，用请求编号把响应和日志对上。
+- 错误码登记在一张表里，`AppError` 用类型参数把错误码和状态码绑在一起，写错、漏写在编译时报出。
+- 错误处理函数设在根实例上，另设 `setNotFoundHandler`；它自己不能再抛错，抛出的不是 Error 时 Fastify 会用 200 把原文发出去。
+- 流式接口拿到第一片再发响应头，之前的错误交给错误处理函数；之后出错只能在流里发 `error` 事件，日志自己记。客户端断开导致的取消不记 error。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Fastify 文档：Errors（默认处理会原样返回 message，以及错误处理函数的作用域）', href: 'https://fastify.dev/docs/latest/Reference/Errors/' },
+    { title: 'Fastify 文档：Server 的 setErrorHandler 和 setNotFoundHandler', href: 'https://fastify.dev/docs/latest/Reference/Server/#seterrorhandler' },
+    { title: 'Zod 文档：Basic usage（parse 和 safeParse）', href: 'https://zod.dev/basics' },
+    { title: 'Zod 文档：Defining schemas（strictObject、coerce）', href: 'https://zod.dev/api' },
+    { title: 'Zod 文档：Formatting errors', href: 'https://zod.dev/error-formatting' },
+    { title: 'Zod 4 迁移指南', href: 'https://zod.dev/v4/changelog' },
+    { title: 'MDN：Error 的 cause', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Error/cause' },
+    { title: 'RFC 9110：状态码', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#name-status-codes' },
+    { title: 'RFC 9110：Retry-After', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after' },
+    { title: 'OWASP：Error Handling Cheat Sheet', href: 'https://cheatsheetseries.owasp.org/cheatsheets/Error_Handling_Cheat_Sheet.html' },
+  ]}
+/>

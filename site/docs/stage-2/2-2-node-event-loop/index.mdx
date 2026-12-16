@@ -1,0 +1,466 @@
+---
+lesson: '2.2'
+language: typescript
+goals:
+  - 说清 Node 事件循环的各个阶段，以及每个回调之后先清空 nextTick 队列、再清空微任务队列，写出一段代码的输出顺序
+  - 判断 setTimeout(0) 和 setImmediate 的先后什么时候确定，说出 nextTick 递归为什么会饿死 I/O、什么时候该用 queueMicrotask
+  - 用事件循环延迟和利用率量出「卡住」，说清 P99 为什么比平均值有用
+  - 写出 createLoopMonitor：发现阻塞时上报一次，给出平均、P99、最大延迟和利用率的快照，不阻止进程退出
+prerequisites:
+  - '1.1'
+  - '2.1'
+---
+
+## 为什么需要
+
+服务的健康检查接口 `/healthz` 只返回一个 `ok`，线上却偶尔要等好几百毫秒，严重时 2 秒，负载均衡因此把这台机器判成「不健康」摘掉了。日志里慢的全是健康检查，可它什么都没做。
+
+本节示例（`pnpm lesson demo 2.2`）复现了这个现象：每 50 毫秒查一次健康检查，中间有人调用了一次导出接口。
+
+```text title="运行输出（第二幕节选，数字取决于机器）"
+[ 0.22s] /healthz  217 毫秒
+[ 0.22s] 服务端 ⚠ 事件循环被阻塞了约 204 毫秒
+[ 0.22s] /healthz  169 毫秒
+[ 0.22s] /healthz  119 毫秒
+[ 0.22s] /healthz   67 毫秒
+[ 0.22s] /healthz   16 毫秒
+```
+
+慢的不是健康检查自己，是导出接口在主线程上同步序列化一份大 JSON，占住主线程 200 毫秒。2.1 讲过，所有请求在同一个进程、同一个主线程上处理，这 200 毫秒里到达的请求只能排队。第二行是这节课要写的监控：它不知道是哪个请求慢，但能准确地说出「主线程刚才被占了约 200 毫秒」。
+
+这节课先弄清 Node 的事件循环怎样一轮一轮地调度回调，再写一个 `createLoopMonitor`，量出主线程被占住的时长。后面 2.15 把它接到指标系统里，2.16 用它配合 CPU 分析找出是哪段代码在占主线程。
+
+## 原理
+
+### 一轮事件循环的各个阶段
+
+1.1 讲过浏览器的事件循环：取一个任务执行到底，清空微任务队列，需要时渲染。Node 的事件循环由 2.1 讲过的 libuv 提供，没有渲染，一轮分成几个**阶段**，每个阶段有自己的队列：
+
+<Figure
+  name="stage-2/2-2-node-event-loop/loop-phases"
+  alt="上半部分是一轮事件循环的五个阶段，从左到右：timers 处理到点的 setTimeout 和 setInterval；pending 处理上一轮推迟的少数系统回调；poll 处理 I/O 回调，比如文件读完、收到数据，没事做时在这里等；check 处理 setImmediate；close 处理 close 事件，比如 socket.on('close')。close 之后回到 timers，开始下一轮。下半部分：任何一个阶段里，每执行完一个回调（定时器、I/O、setImmediate 等），先清空 nextTick 队列（process.nextTick 排进来的），再清空微任务队列（Promise 回调、await 之后、queueMicrotask）；清空微任务时又排了 nextTick，就再来一遍。底部说明：和 1.1 的浏览器比，没有渲染这一步，多了 check 阶段和优先级更高的 nextTick 队列。"
+  caption="图 1　Node 事件循环的一轮：按阶段处理各自的队列，每个回调之后先清 nextTick、再清微任务"
+/>
+
+- **timers**：到点的 `setTimeout`、`setInterval` 回调。
+- **pending**：上一轮推迟到这一轮的少数系统回调（比如某些 TCP 错误），平时很少碰到。
+- **poll**：I/O 回调，比如文件读完、套接字收到数据。没有别的事可做时，事件循环就停在这里等，直到有 I/O 完成或者最近的定时器到点。
+- **check**：`setImmediate` 的回调。它紧跟在 poll 后面，这是 `setImmediate` 名字里「立即」的来历：I/O 回调里排的 `setImmediate`，本轮就会执行。
+- **close**：`close` 事件的回调，比如 `socket.on('close', …)`。
+
+官方文档的图从 timers 画起。从 libuv 1.45（Node 20）起，每一轮里的定时器改在 poll 之后执行，但把这几个阶段看成一个环时，先后没有变。
+
+和浏览器一样，一个回调执行期间不会被打断。不一样的是回调之间：**任何一个回调执行完，Node 都先清空 `process.nextTick` 队列，再清空微任务队列**（Promise 回调、`await` 之后的代码、`queueMicrotask`）。清空微任务时又排了 `nextTick`，就回到 `nextTick` 队列再来一遍，直到两个队列都空了，才执行同一阶段的下一个回调或进入下一个阶段。
+
+### setTimeout(0) 和 setImmediate 谁先
+
+在主模块里同时排下这两个，谁先执行是不确定的：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/order.ts" region="main-module"
+```
+
+```bash
+cd lessons/stage-2/2-2-node-event-loop
+node examples/order.ts
+```
+
+```text title="运行输出（第 ① 幕，次数取决于机器）"
+① 主模块里排完、又忙了 0 毫秒：20 个进程里 setTimeout 先 9 次，setImmediate 先 11 次
+① 主模块里排完、又忙了 2 毫秒：20 个进程里 setTimeout 先 20 次，setImmediate 先 0 次
+```
+
+`setTimeout(fn, 0)` 在 Node 里按 1 毫秒算。主模块执行完进入事件循环，第一站是 timers：这时已经过了 1 毫秒，定时器就先执行；还没到 1 毫秒，就先经过 poll、check 执行 `setImmediate`。过没过 1 毫秒取决于机器当时有多忙，所以官方文档说这个顺序「不确定」。第二行在排完后故意多忙了 2 毫秒，就每次都是定时器先。
+
+在 I/O 回调里排，顺序就确定了：I/O 回调在 poll 阶段执行，下一站一定是 check。
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/order.ts" region="in-io"
+```
+
+```text title="运行输出（第 ② 幕）"
+② 读文件的回调里排 20 次：
+   setImmediate 先：20 次
+```
+
+所以「动手写」第 1 步的 3 段代码都从一次读文件的回调里开始，起点是 poll 阶段，顺序才固定。
+
+### nextTick 递归会饿死 I/O
+
+`nextTick` 队列要清空了才往下走。如果每个 `nextTick` 回调又排一个新的，事件循环就一直出不了当前这一步，到不了 poll 阶段，I/O 回调全都等着：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/starve.ts" region="again"
+```
+
+```text title="运行输出（node examples/starve.ts，次数取决于机器）"
+nextTick       排了 2204968 次，读文件的回调在 100.3 毫秒时执行
+setImmediate   排了    8038 次，读文件的回调在   0.2 毫秒时执行
+```
+
+文件 0.2 毫秒就读完了，用 `nextTick` 递归的那一组，回调硬是等到 100 毫秒递归停下才执行。换成 `setImmediate`，每次递归都要等到下一轮的 check 阶段，中间经过 poll，读文件的回调马上就插进来了。这和 1.1 里「微任务一直排新的微任务，渲染就一直等着」是同一个道理。
+
+### nextTick 和 queueMicrotask 该用哪个
+
+两者都是「当前回调结束后、进入下一个回调之前」执行，区别是 `nextTick` 队列排在微任务队列前面。官方文档的建议是：大多数情况下用 `queueMicrotask`，拿不准时也用它；只有确实需要 `nextTick` 特有的行为时才用 `nextTick`。官方文档从 v22.7.0 起把 `process.nextTick` 标成了「遗留」（Legacy）。
+
+还有一个特例。ES 模块的顶层代码本身就在清空微任务队列的过程中执行，所以在 ES 模块顶层，`queueMicrotask` 反而先于 `nextTick`：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/order.ts" region="esm-top"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ ES 模块顶层：queueMicrotask → nextTick
+   定时器回调里：nextTick → queueMicrotask
+```
+
+这也说明了不要写依赖 `nextTick` 和微任务先后的代码：同一段代码放在不同位置，顺序就变了。
+
+### 阻塞：主线程被占住多久
+
+一段同步代码执行期间，所有回调都在排队，这叫**阻塞**事件循环。常见的阻塞来源，各自能占住主线程多久：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/block-sources.ts" region="sources"
+```
+
+```text title="运行输出（node examples/block-sources.ts，数字取决于机器）"
+JSON.stringify 30 万条消息                  49 毫秒
+JSON.parse 同一份（30 MB 字符）                44 毫秒
+readFileSync 读同一份文件                     94 毫秒
+sort 100 万个数字                          254 毫秒
+正则 /^(a+)+$/ 匹配 22 个 a 加一个 !            16 毫秒
+正则 /^(a+)+$/ 匹配 23 个 a 加一个 !            30 毫秒
+正则 /^(a+)+$/ 匹配 24 个 a 加一个 !            61 毫秒
+正则 /^(a+)+$/ 匹配 25 个 a 加一个 !           125 毫秒
+正则 /^(a+)+$/ 匹配 26 个 a 加一个 !           246 毫秒
+```
+
+- 大 JSON：序列化、解析都是同步的。对话记录、工具返回的大结果都可能很大。
+- 同步文件：`readFileSync` 在 2.1 讲过，启动时读配置可以，处理请求时不行。
+- 排序：100 万个元素排一次要几百毫秒。
+- 正则回溯：嵌套的量词遇到「差一点就匹配上」的输入，引擎会尝试指数级多的拆分方式。每多一个 `a`，时间翻一倍。用户输入进了这种正则，几十个字符就能卡住整个服务，这叫正则拒绝服务（ReDoS）。
+
+单看每一项，几十到几百毫秒似乎不多。但这段时间里，同一个进程上所有用户的请求都在等：
+
+<Figure
+  name="stage-2/2-2-node-event-loop/block-timeline"
+  alt="时间线图，横轴 0 到 250 毫秒。主线程一行：0 到 200 毫秒被 /api/export 的 JSON.stringify 占满，之后依次处理 4 个健康检查和监控的定时器。健康检查一行：在 20、70、120、170 毫秒到达的 4 个健康检查，每个只要 1 毫秒，却分别在到达后 184、138、92、46 毫秒才返回。监控的定时器一行：本该在 10 毫秒执行，被推迟到 200 毫秒以后，晚了约 200 毫秒，于是调用 onBlocked。底部说明：慢的是导出，日志里却是健康检查一个个变慢；监控的定时器晚了多久，就说明主线程被占了多久。"
+  caption="图 2　一次阻塞拖慢的是期间到达的所有请求；一个按时执行的定时器晚了多久，主线程就被占了多久"
+/>
+
+图 2 也给出了量的办法：放一个每 10 毫秒执行一次的定时器，它本该在 10 毫秒执行，实际 200 多毫秒才执行，晚了的这段时间就是主线程被占住的时长，叫作**事件循环延迟**。
+
+### 量出来：monitorEventLoopDelay 和 eventLoopUtilization
+
+Node 在 `node:perf_hooks` 里提供了两个现成的工具。
+
+**`monitorEventLoopDelay({ resolution })`**：在 C++ 里用一个每 `resolution` 毫秒（默认 10）触发一次的定时器采样，把每次的延迟记进一个直方图（histogram，按数值分桶计数的统计结构）。调用 `enable()` 开始采样，之后从它上面读 `min`、`max`、`mean`、`percentile(99)`、`count`，`reset()` 清空重新计数，`disable()` 停止。两点要注意：
+
+- 读数的单位是**纳秒**，除以 1e6 才是毫秒。
+- 本机实测，空闲时的读数约等于 `resolution` 本身：`resolution` 为 10 时空闲读数约 10～12 毫秒，为 50 时约 50～52 毫秒。官方文档只说它记录「事件循环延迟」，没写清是否包含采样间隔。要得到「多等了多久」，减掉 `resolution`。
+- 刚 `reset()` 完、还没有新样本时，`mean` 是 `NaN`，`min` 是一个极大的数，读之前先看 `count`。
+- `reset()` 也清掉了上一次采样的时刻，之后的第一次采样只记下时刻、不算延迟（[Node 源码](https://github.com/nodejs/node/blob/v24.x/src/histogram-inl.h) 里 `RecordDelta` 在没有上一次时刻时不记录）。所以 `reset()` 后不到一个采样间隔就开始的阻塞，直方图记不到。本节示例在读完 `/metrics` 后先等 50 毫秒再触发阻塞，就是为了避开这段空档；第 3 步用自己的定时器发现阻塞，不受它影响。
+
+**`performance.eventLoopUtilization()`**：事件循环利用率（ELU）。返回 `{ idle, active, utilization }`：`idle` 是事件循环在 poll 阶段等待的总毫秒数，`active` 是其余时间（在执行代码）的总毫秒数，`utilization` 是 `active` 占的比例。传入上一次的读数，`eventLoopUtilization(现在, 上次)` 返回这两次之间的差值，就能算「最近这段时间」的利用率。
+
+延迟回答「被卡了多久」，利用率回答「有多忙」。利用率接近 1，说明主线程几乎没有空闲，再来的请求一定要排队；利用率不高但偶尔有很大的延迟，说明有一段偶发的长计算。
+
+### 为什么看 P99 而不是平均值
+
+P99（第 99 百分位）是把所有样本从小到大排好，排在 99% 位置的那个值：99% 的样本不超过它。下面的示例让一个服务每 300 毫秒做一次 200 毫秒的同步计算，同时每 10 毫秒查一次健康检查，共 200 次：
+
+```text title="运行输出（node examples/p99.ts，数字取决于机器）"
+健康检查 200 次的耗时（毫秒）     平均    P50    P99    最大
+一次算完 200 毫秒                 63.5   41.0  200.4  200.4
+切成 5 毫秒一段                    5.0    6.6   10.1   10.6
+```
+
+第一行，平均 63 毫秒看起来还能接受，P99 却是 200 毫秒：每 100 个健康检查，就有一个要等 200 毫秒。平均值把少数很慢的请求和大量很快的请求平均掉了，而用户记住的正是那几次很慢的。所以监控延迟要看 P99 和最大值。
+
+第二行把同样的计算切成 5 毫秒一段，段与段之间让出主线程，P99 降到了 10 毫秒。这就是 1.1 的 `runInChunks` 的做法，搬到服务端时只有一处不同：Node 里用 `setImmediate` 让出。它排在 check 阶段，前面刚经过 poll，排着的 I/O 回调都能插进来；`setTimeout(0)` 在 Node 里至少等 1 毫秒。
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/p99.ts" region="chunked"
+```
+
+切开只是缓解：计算总量没变，主线程照样被占着一大半。真正算得久的工作应该挪出主线程，2.17 讲 Worker 线程。
+
+## 动手写
+
+练习有三部分，都在 `src/` 下：
+
+- `predict.ts`：预测 `snippets.ts` 里 3 段代码的输出顺序。判题会真的运行这 3 段代码，逐项对比。`snippets.ts` 只用来读，不用改。
+- `loop-monitor.ts`：写 `createLoopMonitor`。
+- `server.ts`：示例服务，把监控接到 `/metrics` 上。
+
+`loop-monitor.ts` 的类型已经写好：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/starter/src/loop-monitor.ts" region="types"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.2" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（9 条）：
+  ✗ 预测第 1 段的输出顺序：读文件回调里的同步代码和四种异步回调
+  ✗ 预测第 2 段的输出顺序：两个 setImmediate 之间的 nextTick 和 Promise
+  ✗ 预测第 3 段的输出顺序：nextTick 和 Promise 互相排队
+  ✗ 阻塞 200 毫秒会触发一次 onBlocked，报告的时长大致正确
+  ✗ 一次长阻塞只上报一次，两次分开的阻塞各上报一次
+  ✗ 空闲时不误报
+  ✗ stop() 后不再上报，监控本身不阻止进程退出
+  ✗ snapshot() 给出平均、P99、最大延迟和利用率，读出后重新计数
+  ✗ 示例服务的 /metrics 返回事件循环的快照，每次读出后重新计数
+```
+
+判题怎么制造阻塞：用一个空转的 `while` 循环同步占住主线程 200～500 毫秒，监控的阈值一般设为 100 毫秒；判空闲时不误报，阈值放宽到 300 毫秒，因为机器很忙时，空闲的进程也可能被操作系统晚调度几十毫秒。判题比较的是上报了几次、时长和最大延迟落在不在一个很宽的范围里，不比绝对时间。
+
+### 第 1 步：预测 3 段代码的输出顺序
+
+3 段代码都从一次读文件的回调里开始，也就是从 poll 阶段开始：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/starter/src/snippets.ts" region="snippet1"
+```
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/starter/src/snippets.ts" region="snippet2"
+```
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/starter/src/snippets.ts" region="snippet3"
+```
+
+推完写进 `predict.ts`，判一次题。还没填的题只提示要写几项；填错的，失败说明会并排列出「实际运行顺序」和「你的预测」。下面是答案：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/steps/step1/src/predict.ts" region="predictions"
+```
+
+- 第 1 段：读文件的回调先同步打印 A、B。回调结束，先清 `nextTick`（N），再清微任务（P）。接下来是 check 阶段（I），定时器要等下一轮的 timers（T）。
+- 第 2 段：两个 `setImmediate` 在同一个 check 阶段执行。I1 执行完，先清 `nextTick`（N），再清微任务（P），然后才是 I2。T 在下一轮。注意 P 在代码里写在 N 前面，却后执行。
+- 第 3 段：回调结束先清 `nextTick` 队列：N1 执行时排了微任务 P2。`nextTick` 队列空了，清微任务：P1、P2 按排队先后执行，P1 执行时排的 N2 要等这一轮微任务清完。然后回到 `nextTick` 队列执行 N2。最后是 check 阶段的 I。
+
+判题结果：9 条中满足 3 条，3 道预测题都满足了。
+
+### 第 2 步：快照：平均、P99、最大延迟和利用率
+
+起始的 `createLoopMonitor` 什么都不量：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/steps/step1/src/loop-monitor.ts" region="starter"
+```
+
+在文件开头加上导入：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/solution/src/loop-monitor.ts" region="imports"
+```
+
+再用下面的代码替换整个 `createLoopMonitor`（连同它上面那行「起始版本」的注释）：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/examples/steps/step2/src/loop-monitor.ts" region="create"
+```
+
+- 创建时就 `enable()` 开始采样，同时记下一次利用率的读数 `lastUtilization`。
+- `snapshot()` 先算利用率：`eventLoopUtilization(now, lastUtilization)` 是两次读数之间的差，再把 `lastUtilization` 换成这次的读数，下次就从这里算起。
+- 直方图的读数是纳秒，`toMs` 除以 1e6，再减掉采样间隔（原理一节实测的那部分），不让结果变成负数。
+- 没有样本时（`count` 为 0）直接给 0，避免把 `NaN` 交出去。
+- 读完调用 `reset()`，下一次快照只统计这之后的事。
+- `stop()` 先只需要 `disable()`。参数先只解构出 `resolutionMs`，`thresholdMs` 和 `onBlocked` 第 3 步再用。
+
+判题结果：9 条中满足 4 条，新满足「snapshot() 给出平均、P99、最大延迟和利用率，读出后重新计数」。
+
+### 第 3 步：发现阻塞时上报一次
+
+快照要有人来读才知道。线上更需要的是「被卡住的那一刻就记一条日志」。在 `let lastUtilization = …` 那一行后面加上一个自己的定时器：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/solution/src/loop-monitor.ts" region="detect"
+```
+
+函数签名解构出全部三个选项：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/solution/src/loop-monitor.ts" region="signature"
+```
+
+`stop()` 里同时清掉定时器：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/solution/src/loop-monitor.ts" region="stop"
+```
+
+- 这就是图 2 的办法：记下定时器本该执行的时刻 `expected`，执行时比一比，晚了 `lateMs` 毫秒，主线程就被占了大约这么久。空闲时 `lateMs` 只有一两毫秒，达到阈值才上报。
+- 为什么一次阻塞只报一次：主线程被占住期间定时器一次也执行不了，阻塞结束后它只执行一次，量到的就是整段时长；之后 `expected` 重新从这次算起，下一次就不晚了。
+- 为什么不直接拿直方图判断：直方图的最大值在 `reset()` 之前一直留着，每次都拿它和阈值比，同一次阻塞会被反复上报（「常见错误」第一条）；反过来，刚 `reset()` 后的空档里开始的阻塞，直方图又记不到（原理一节）。直方图负责统计，自己的定时器负责发现，各管一件事。
+- `timer.unref()`：一个还在等的定时器会让 Node 进程一直不退出。监控只是旁观者，不该因为它进程就退不出去。`unref()` 告诉事件循环：只剩它时不用等它。
+
+判题结果：9 条中满足 8 条，新满足「阻塞 200 毫秒会触发一次 onBlocked，报告的时长大致正确」「一次长阻塞只上报一次，两次分开的阻塞各上报一次」「空闲时不误报」「stop() 后不再上报，监控本身不阻止进程退出」。
+
+### 第 4 步：接到 /metrics
+
+`server.ts` 里的 `/metrics` 现在返回 501：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/starter/src/server.ts" region="metrics-starter"
+```
+
+改四处。文件开头导入：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/solution/src/server.ts" region="imports"
+```
+
+`createServer` 开头，把 `void thresholdMs;` 和 `void warn;` 两行换成创建监控：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/solution/src/server.ts" region="monitor"
+```
+
+`/metrics` 那个分支返回快照：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/solution/src/server.ts" region="metrics"
+```
+
+在 `return server;` 前面加上关闭时停掉监控：
+
+```ts file="../../../../lessons/stage-2/2-2-node-event-loop/solution/src/server.ts" region="close"
+```
+
+- 监控在服务启动时创建一次，所有请求共用。2.1 讲过，模块和服务级别的对象活到进程结束，这正是我们要的。
+- 每读一次 `/metrics` 就重新计数，所以指标系统定时来读，每次拿到的都是「这一段时间」的数字。2.15 会把它接到真正的指标系统上。
+
+判题结果：9 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 9 |
+| 第 1 步 | 3 道预测题 | 3 / 9 |
+| 第 2 步 | 快照 | 4 / 9 |
+| 第 3 步 | 上报、不重复、不误报、停止和退出 | 8 / 9 |
+| 第 4 步 | `/metrics` | 9 / 9 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.2 --mine" />
+
+```text title="运行输出（参考答案，第三幕，数字取决于机器）"
+第三幕：连读两次 /metrics，第一次看到刚才的阻塞，第二次已经重新计数
+[ 0.00s] /metrics → 平均 6.0、P99 207.2、最大 207.2 毫秒，利用率 37%
+[ 0.30s] /metrics → 平均 1.0、P99 1.1、最大 1.1 毫秒，利用率 1%
+```
+
+第一幕是空闲时的健康检查和 `/metrics`；第二幕就是本节开头那段输出。起始代码里看不到「服务端 ⚠」那一行，`/metrics` 返回「还没有实现」。
+
+## 常见错误
+
+<Callout type="warning" title="被卡了一次，告警却连着响了几十次">
+  定时器里拿直方图的 `max` 和阈值比。直方图的最大值在 `reset()` 之前一直留着，阻塞结束后的每次检查都还会超过阈值。用自己的定时器量「这一次晚了多久」，直方图只用来出快照。判题会显示「上报了 19 次」这样的次数。
+</Callout>
+
+<Callout type="warning" title="加了监控以后，脚本跑完不退出了">
+  `setInterval` 返回的定时器没有调用 `unref()`。只要它还在，事件循环就认为还有事要等，进程不会退出；测试运行器、一次性脚本都会卡在最后。监控的定时器调用 `unref()`，`stop()` 里再 `clearInterval`。判题会在单独的进程里只创建监控，看它能不能自己退出。
+</Callout>
+
+<Callout type="warning" title="最大延迟显示 200000000">
+  直方图的读数是纳秒，没有除以 1e6。同理，不减掉采样间隔的话，空闲时的平均延迟会显示成 10 毫秒左右，看起来像一直有点卡。判题会分别显示「最大延迟应该在 300 毫秒左右」和「平均延迟应该只有一两毫秒」。
+</Callout>
+
+<Callout type="warning" title="服务空闲了几分钟，利用率还显示 60%">
+  `eventLoopUtilization()` 不带参数时，算的是从进程启动到现在的利用率。启动阶段很忙，这个数字要很久才会降下来。传入上一次的读数，算两次之间的差值。
+</Callout>
+
+<Callout type="warning" title="用 process.nextTick 递归分批处理数据，期间所有请求都没有响应">
+  `nextTick` 队列要清空才往下走，递归地排 `nextTick` 等于一直不让事件循环走到 poll 阶段，和一个长的同步循环没有区别。分批让出用 `setImmediate`。`node examples/starve.ts` 能复现。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="在一个 `fs.readFile` 的回调里依次写：`setTimeout(() => log('T'), 0)`、`setImmediate(() => log('I'))`、`process.nextTick(() => log('N'))`、`Promise.resolve().then(() => log('P'))`。输出顺序是？"
+  options={['T I N P', 'N P T I', 'P N I T', 'N P I T']}
+  answer={4}
+  explanation="回调结束后先清 nextTick 队列（N），再清微任务（P）。读文件的回调在 poll 阶段，下一站是 check（I），定时器要等下一轮的 timers（T）。选 N P T I 是没注意到起点是 poll 阶段：在主模块里这两个的先后才不确定。"
+/>
+
+<Quiz
+  type="single"
+  question="一个 CommonJS 脚本的主模块里只有两行：`setTimeout(() => log('T'), 0)` 和 `setImmediate(() => log('I'))`。运行很多次，输出会怎样？"
+  options={['有时 T 先，有时 I 先，取决于进入事件循环时有没有过 1 毫秒', '总是 T 先，因为 timers 是一轮里的第一个阶段', '总是 I 先，因为 setImmediate 的意思就是立即执行', '总是 T 先，因为 setTimeout 写在 setImmediate 前面']}
+  answer={1}
+  explanation="setTimeout 的 0 毫秒按 1 毫秒算。进入事件循环时已经过了 1 毫秒，timers 阶段就执行它；还没到，就先经过 poll、check 执行 setImmediate。过没过 1 毫秒取决于机器当时有多忙，本节实测 20 次里两种都有。选「总是 T 先」是只记住了阶段的顺序，没想到定时器到点要时间。"
+/>
+
+<Quiz
+  type="single"
+  question="一个服务每 10 秒统计一次请求耗时：平均 40 毫秒，P99 900 毫秒。下面哪个判断最合理？"
+  options={['服务整体都慢：平均 40 毫秒本身就偏高，P99 又是它的 20 多倍，说明每个请求都在变慢', '平均值只有 40 毫秒，说明绝大多数时间都正常，P99 多半是统计出了错或者偶然的噪声，可以忽略', '大多数请求很快，但约 1% 的请求要等将近 1 秒，可能有偶发的长计算在阻塞主线程', '把监控的采样间隔从 10 毫秒调到 1 毫秒，统计得更细以后，P99 就会降到和平均值差不多']}
+  answer={3}
+  explanation="P99 是 99% 的请求都不超过的值，它远大于平均值，说明慢的是少数请求，而且慢得很多。偶发的同步长计算会把期间到达的所有请求一起拖慢，正好是这种形状。看平均值会以为一切正常；采样间隔只影响统计精度，不会让阻塞消失。"
+/>
+
+<Quiz
+  type="single"
+  question="监控每 10 毫秒检查一次 `histogram.max / 1e6 > 100`，超过就告警。主线程被一次 300 毫秒的计算卡住后又空闲了 5 秒。这 5 秒里会告警几次？"
+  options={['1 次：阻塞结束后的那次检查超过了阈值，之后主线程空闲，每次检查的延迟都很小', '0 次：阻塞期间检查用的定时器一次也执行不了，等它恢复时主线程已经空闲了', '大约 500 次：最大值在 reset 之前一直是 300 毫秒，每次检查都超过阈值', '1 次：直方图的 max 被读过一次之后会自动清零，之后的每次检查都不再超过阈值']}
+  answer={3}
+  explanation="直方图的 max 记的是 reset 以来的最大值，不会自己回落。每 10 毫秒检查一次，5 秒就是约 500 次告警。以为只告警一次，是把直方图的最大值当成了「这一次的延迟」。本节的做法是用自己的定时器量这一次晚了多久。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些写法在服务里处理请求时会长时间阻塞事件循环？"
+  options={['对一个 50 MB 的对话记录调用 JSON.parse', 'await fs.promises.readFile 读一个 50 MB 的文件', '用 /^(a+)+$/ 校验用户输入的一串字符', '用 process.nextTick 递归地分批处理 100 万条记录']}
+  answer={[1, 3, 4]}
+  explanation="JSON.parse 是同步的，几十 MB 就要几十毫秒以上；嵌套量词的正则遇到特意构造的输入会指数级回溯；nextTick 递归一直不让事件循环走到 poll 阶段，和一个长循环一样。异步的 readFile 在 2.1 的线程池里读，主线程不等它；但读回来以后如果再 JSON.parse，就又回到第一项了。"
+/>
+
+<Quiz
+  type="single"
+  question="给一个一次性的数据迁移脚本加上了 `createLoopMonitor`，结果脚本处理完所有数据后不退出了。最可能的原因是？"
+  options={['monitorEventLoopDelay 开启后会一直占着进程，必须调用 disable()', '监控里的 setInterval 没有调用 unref()，事件循环认为还有定时器要等', 'onBlocked 回调里抛出了异常，进程卡住了', '利用率太高，Node 会等利用率降下来再退出']}
+  answer={2}
+  explanation="还在等的定时器会让进程一直不退出，unref() 告诉事件循环只剩它时不用等。本节实测，只开启 monitorEventLoopDelay 而没有别的事要做时，进程会正常退出，所以第一项不是原因。回调里抛异常会让进程报错退出，而不是卡住。"
+/>
+
+## 练习
+
+在 `workspace/2.2/src/` 里按「动手写」完成 `predict.ts`、`loop-monitor.ts`、`server.ts`。判题会检查 9 条要求：
+
+- 预测第 1 段的输出顺序：读文件回调里的同步代码和四种异步回调
+- 预测第 2 段的输出顺序：两个 setImmediate 之间的 nextTick 和 Promise
+- 预测第 3 段的输出顺序：nextTick 和 Promise 互相排队
+- 阻塞 200 毫秒会触发一次 onBlocked，报告的时长大致正确
+- 一次长阻塞只上报一次，两次分开的阻塞各上报一次
+- 空闲时不误报
+- stop() 后不再上报，监控本身不阻止进程退出
+- snapshot() 给出平均、P99、最大延迟和利用率，读出后重新计数
+- 示例服务的 /metrics 返回事件循环的快照，每次读出后重新计数
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.2" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.2" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值。「空闲时不误报」「stop() 后不再上报」要先能发现阻塞，没满足第 4 条时它们会提示先满足它。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 在课程目录下运行 `node examples/p99.ts`，再把 `workInChunks` 的 `sliceMs` 改成 1 和 50 各跑一次。P99 和总用时怎么变？结合 1.1 讲的「预算」想一想服务端该怎么选。
+2. `snapshot()` 现在只在有人读 `/metrics` 时才重置。如果有两个指标系统同时来读，各自拿到的数字会怎样？想一个不互相干扰的办法（提示：每个读者记住自己上一次的读数）。
+
+## 小结
+
+- Node 的事件循环一轮分几个阶段：timers、pending、poll、check、close。poll 处理 I/O 回调，没事做时在这里等；check 处理 `setImmediate`。
+- 任何一个回调执行完，先清空 `nextTick` 队列，再清空微任务队列，期间新排的也一起清。
+- `setTimeout(0)` 和 `setImmediate` 的先后在主模块里不确定，在 I/O 回调里一定是 `setImmediate` 先。
+- `nextTick` 递归会让事件循环到不了 poll 阶段，饿死 I/O；分批让出用 `setImmediate`。官方建议一般场景用 `queueMicrotask` 而不是 `nextTick`。
+- 阻塞期间到达的所有请求都要等。事件循环延迟量「被卡了多久」，利用率量「有多忙」；看 P99 和最大值，不看平均值。
+- `monitorEventLoopDelay` 的读数是纳秒，本机实测包含采样间隔；`eventLoopUtilization` 传入上次的读数才得到区间值。监控自己的定时器要 `unref()`。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node.js 文档：The Node.js Event Loop（各阶段、setImmediate 与 setTimeout、nextTick）', href: 'https://nodejs.org/en/learn/asynchronous-work/event-loop-timers-and-nexttick' },
+    { title: 'Node.js 文档：When to use queueMicrotask() vs. process.nextTick()', href: 'https://nodejs.org/docs/latest-v24.x/api/process.html#when-to-use-queuemicrotask-vs-processnexttick' },
+    { title: 'Node.js 文档：perf_hooks.monitorEventLoopDelay()', href: 'https://nodejs.org/docs/latest-v24.x/api/perf_hooks.html#perf_hooksmonitoreventloopdelayoptions' },
+    { title: 'Node.js 文档：performance.eventLoopUtilization()', href: 'https://nodejs.org/docs/latest-v24.x/api/perf_hooks.html#performanceeventlooputilizationutilization1-utilization2' },
+    { title: 'Node.js 文档：Don’t Block the Event Loop（ReDoS、JSON 的例子）', href: 'https://nodejs.org/en/learn/asynchronous-work/dont-block-the-event-loop' },
+    { title: 'Node.js 文档：timeout.unref()', href: 'https://nodejs.org/docs/latest-v24.x/api/timers.html#timeoutunref' },
+    { title: 'libuv 文档：Design overview（事件循环的各个阶段）', href: 'https://docs.libuv.org/en/v1.x/design.html' },
+  ]}
+/>

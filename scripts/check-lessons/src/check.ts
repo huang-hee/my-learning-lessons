@@ -386,8 +386,8 @@ function walkFiles(dir: string): string[] {
 }
 
 /**
- * 快照里课文没引用的文件，学习者在这一步不会改到，必须与参考答案的同名文件逐字节相同，
- * 否则参考答案改了（如修了一个 bug），快照会悄悄留在旧版本。
+ * 快照里课文没引用的文件，学习者在这一步不会改到：已经改完的与参考答案相同，后面才改的与起始代码相同。
+ * 两边都不一样的报出来，否则参考答案或起始代码改了（如修了一个 bug），快照会悄悄留在旧版本。
  */
 export function compareSnapshotFiles(
   location: LessonLocation,
@@ -405,18 +405,20 @@ export function compareSnapshotFiles(
     for (const file of listFiles(root)) {
       if (referenced.has(file)) continue;
       const rel = relative(root, file);
-      const counterpart = join(location.solutionDir, rel);
+      const counterparts = [location.solutionDir, location.starterDir]
+        .map((dir) => join(dir, rel))
+        .filter((path) => existsSync(path));
       const display = `${stepDir}/${rel.split(sep).join('/')}`;
-      if (!existsSync(counterpart)) {
-        details.push(`${display}：课文没有引用它，参考答案里也没有同名文件`);
-      } else if (!readFileSync(file).equals(readFileSync(counterpart))) {
-        details.push(`${display}：课文没有引用它，但和参考答案的同名文件不一致`);
+      if (counterparts.length === 0) {
+        details.push(`${display}：课文没有引用它，参考答案和起始代码里也没有同名文件`);
+      } else if (!counterparts.some((path) => readFileSync(file).equals(readFileSync(path)))) {
+        details.push(`${display}：课文没有引用它，但和参考答案、起始代码的同名文件都不一致`);
       }
     }
   }
   return details.length === 0
-    ? { ok: true, summary: '课文没引用的文件都与参考答案一致' }
-    : fail('快照与参考答案分叉', details);
+    ? { ok: true, summary: '课文没引用的文件都与参考答案或起始代码一致' }
+    : fail('快照和参考答案、起始代码都对不上', details);
 }
 
 /**

@@ -1,0 +1,749 @@
+---
+lesson: '2.10'
+language: typescript
+goals:
+  - 说清事务的原子性，说清读已提交、可重复读、可串行化各能看到什么，用两条连接复现不可重复读和写偏斜
+  - 判断一段「先查再改」会不会丢失更新，按场景从原子更新、FOR UPDATE、乐观锁、提高隔离级别加重试里选一种写出来
+  - 写出 withTransaction：提交、回滚、遇到 40001 和 40P01 整体重试、嵌套时用保存点，连接一定归还
+  - 读懂 EXPLAIN 输出里的四样东西，按「等值条件的列在前、排序的列在后」设计复合索引，判断索引为什么没用上
+prerequisites:
+  - '2.9'
+---
+
+<Note>这一节比前面难在：问题只在两个请求同时到达时出现，一步一步单独执行永远是对的，要在脑子里同时跑两条时间线。建议留 3～4 小时，原理里的每个示例都跑一遍，对着输出一行行看。</Note>
+
+## 为什么需要
+
+两个线上问题。
+
+第一个：用户还剩 1 次额度，快速点了两下「发送」，两个请求都扣成功了。扣额度的代码是先查还剩几次、够的话再写回减 1 之后的值，单独测怎么都对。换成「直接减 1」也不行：两个请求都减，额度变成 -1，要不是表上有 `check (remaining >= 0)`，就真的存进去了。
+
+第二个：消息表到了 50 万行，打开一个长会话要先取最近的 50 条消息。本节的示例里，这条查询没有索引时用 13 毫秒，加上合适的索引是 0.02 毫秒，差了几百倍；而一个只有 `session_id` 的索引还要 0.4 毫秒，因为它省不掉排序。
+
+这一节写出的 `withTransaction` 后面会一直用：2.11 的迁移在事务里执行，2.13 的幂等记录和业务写入放在同一个事务里，2.18 测试事务有没有回滚。`quotas` 表和 `consumeQuota` 在 2.13 还会用到。
+
+<Note>本节的运行输出来自 PostgreSQL 18。16、17 的报错原文和执行计划的格式可能略有不同（下文会指出 18 才有的几处），错误码不变。</Note>
+
+## 原理
+
+### 事务：要么全做，要么全不做
+
+**事务**（transaction）把几条语句包成一个整体：`BEGIN` 开始，`COMMIT` 提交，全部生效；`ROLLBACK` 回滚，全部作废。下面把 u1 的 5 次额度转给 u2，先给 u2 加，再给 u1 减，减的时候违反了 `check` 约束：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/atomic.ts" region="transfer"
+```
+
+```bash
+cd lessons/stage-2/2-10-transactions-indexes
+node examples/atomic.ts
+```
+
+```text title="运行输出（第 ①② 幕）"
+① 不用事务：u1 转 5 次额度给 u2，先加后减，减的时候违反了 check 约束
+   A  UPDATE quotas SET remaining = remaining + 5 WHERE user_id = 'u2'  →  UPDATE 1 行
+   A  UPDATE quotas SET remaining = remaining - 5 WHERE user_id = 'u1'  →  报错 23514 new row for relation "quotas" violates check constraint "quotas_remaining_check"
+   结果：u1=3，u2=5（凭空多出了 5 次）
+② 放进一个事务：出错后回滚，两条都不生效
+   A  BEGIN  →  BEGIN
+   A  UPDATE quotas SET remaining = remaining + 5 WHERE user_id = 'u2'  →  UPDATE 1 行
+   A  UPDATE quotas SET remaining = remaining - 5 WHERE user_id = 'u1'  →  报错 23514 new row for relation "quotas" violates check constraint "quotas_remaining_check"
+   A  ROLLBACK  →  ROLLBACK
+   结果：u1=3，u2=0
+```
+
+不用事务时，每条语句自己就是一个事务，执行完立即提交，第一条已经生效，没法撤回。
+
+事务里的语句出错之后，PostgreSQL 把整个事务标记为失败：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/atomic.ts" region="aborted"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 事务里一条语句出错之后，后面的语句都被拒绝，COMMIT 也变成了回滚
+   A  BEGIN  →  BEGIN
+   A  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u2'  →  UPDATE 1 行
+   A  SELECT 1 / 0  →  报错 22012 division by zero
+   A  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u2'  →  报错 25P02 current transaction is aborted, commands ignored until end of transaction block
+   A  COMMIT  →  ROLLBACK
+   结果：u1=3，u2=0
+```
+
+两件事要记住：出错之后这条连接上的语句都会报 25P02，直到 `ROLLBACK`；`COMMIT` 不报错，只是悄悄变成了回滚（命令标签是 `ROLLBACK`）。所以一条连接出了错，要先 `ROLLBACK` 再还回连接池，否则下一个借到它的请求会莫名其妙地报 25P02。
+
+事务是**一条连接**上的状态。2.9 讲过 `pool.query` 每次可能借到不同的连接，所以开事务要先 `pool.connect()` 借一条，`BEGIN`、中间的语句、`COMMIT` 都在这一条上执行，见 [node-postgres 文档：事务](https://node-postgres.com/features/transactions)。
+
+### 两个事务同时读写
+
+PostgreSQL 让读和写互不阻塞：每条语句（或每个事务，看隔离级别）读到的是某一时刻已经提交的数据，像一张快照；别人正在改、还没提交的内容看不到。两个事务要**改同一行**时，后来的那个要等前一个提交或回滚，这叫**行锁**：锁是数据库替你加的，事务结束时自动释放。
+
+**隔离级别**决定一个事务里读到的快照有多「旧」、遇到别人的修改时怎么办。PostgreSQL 有三种（`read uncommitted` 和读已提交的表现一样，见[文档](https://www.postgresql.org/docs/current/transaction-iso.html)），默认是读已提交（read committed）。下面用两条真实的连接 A、B 一步步执行，A 在事务里读同一行两次，中间 B 改了它：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/isolation.ts" region="reread"
+```
+
+```text title="node examples/isolation.ts（第 ① 幕）"
+① READ COMMITTED：A 读了两次，中间 B 改了这一行并提交
+   A  BEGIN ISOLATION LEVEL READ COMMITTED  →  BEGIN
+   A  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":5}
+   B  UPDATE quotas SET remaining = 4 WHERE user_id = 'u1'  →  UPDATE 1 行
+   A  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":4}
+   A  COMMIT  →  COMMIT
+① REPEATABLE READ：A 读了两次，中间 B 改了这一行并提交
+   A  BEGIN ISOLATION LEVEL REPEATABLE READ  →  BEGIN
+   A  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":5}
+   B  UPDATE quotas SET remaining = 4 WHERE user_id = 'u1'  →  UPDATE 1 行
+   A  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":5}
+   A  COMMIT  →  COMMIT
+```
+
+读已提交每条语句取一次新快照，第二次读到了 B 提交的 4（不可重复读）；可重复读整个事务用第一条语句时的快照，两次都是 5。
+
+可重复读也有挡不住的：**写偏斜**。规则是「每人最多 3 个会话」，A、B 各自先数一下，都看到 2 个，于是各建一个：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/isolation.ts" region="write-skew"
+```
+
+```text title="node examples/isolation.ts（第 ② 幕）"
+② REPEATABLE READ：每人最多 3 个会话，已经有 2 个，A、B 各自先数再建
+   A  BEGIN ISOLATION LEVEL REPEATABLE READ  →  BEGIN
+   B  BEGIN ISOLATION LEVEL REPEATABLE READ  →  BEGIN
+   A  SELECT count(*) AS sessions FROM sessions WHERE owner_id = 'u1'  →  {"sessions":"2"}
+   B  SELECT count(*) AS sessions FROM sessions WHERE owner_id = 'u1'  →  {"sessions":"2"}
+   A  INSERT INTO sessions VALUES ('ses_a', 'u1', '新会话', now(), now())  →  INSERT 1 行
+   B  INSERT INTO sessions VALUES ('ses_b', 'u1', '新会话', now(), now())  →  INSERT 1 行
+   A  COMMIT  →  COMMIT
+   B  COMMIT  →  COMMIT
+   最后 u1 有 4 个会话
+② SERIALIZABLE：每人最多 3 个会话，已经有 2 个，A、B 各自先数再建
+   （前 7 行相同）
+   B  COMMIT  →  报错 40001 could not serialize access due to read/write dependencies among transactions
+   最后 u1 有 3 个会话
+```
+
+A、B 改的不是同一行（各插了一行新的），行锁管不到；可重复读下各自的快照里都只有 2 个。可串行化（serializable）会追踪「谁读了什么、谁又写了什么」，发现两个事务不可能排成先后执行的结果，就让其中一个失败，这里是在 B 提交时。
+
+| 隔离级别 | 事务里再读一次 | 改别人改过、还没提交或刚提交的行 | 写偏斜 |
+| --- | --- | --- | --- |
+| 读已提交（默认） | 看到新值 | 对方没提交就等；按提交后的新值重新判断再改 | 挡不住 |
+| 可重复读 | 还是旧值 | 报 40001 | 挡不住 |
+| 可串行化 | 还是旧值 | 报 40001 | 报 40001 |
+
+40001（`serialization_failure`）的意思是「这个事务和别人冲突了，重来一遍大概就能成功」。用可重复读和可串行化，就要准备好重试整个事务。
+
+### 丢失更新
+
+回到扣额度。起始代码先查、再在 JavaScript 里减 1、再写回：
+
+<Figure
+  name="stage-2/2-10-transactions-indexes/lost-update"
+  alt="时序图，参与者从左到右是请求 A、PostgreSQL 的 quotas 表、请求 B，额度还剩 1。1：A 执行 SELECT remaining 得到 1；2：B 执行 SELECT remaining 也得到 1；注释：两个请求读到的都是 1，各自判断还有额度。3：A 执行 UPDATE 把 remaining 设成 0（1 减 1）；4：返回成功 true；5：B 执行 UPDATE 把 remaining 设成 0（也是 1 减 1）；6：返回成功 true。红色注释：两次扣减都成功，额度只少了 1，B 写回的 0 覆盖了 A 写回的 0。底部读图：问题不在某一条语句，而在读和写之间别人也能读写；修法是把判断和修改合成一步，或者让别人等着。"
+  caption="图 1　丢失更新：两个请求都读到 1，各自写回 0"
+/>
+
+用两条连接照这个顺序执行：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/lost-update.ts" region="check-then-write"
+```
+
+```bash
+node examples/lost-update.ts
+```
+
+```text title="运行输出（第 ① 幕）"
+① 先查再改：额度还剩 1，A、B 两个请求几乎同时到达
+   A  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":1}
+   B  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":1}
+   A  UPDATE quotas SET remaining = 0 WHERE user_id = 'u1'  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = 0 WHERE user_id = 'u1'  →  UPDATE 1 行
+   两个请求都扣成功了，额度最后是 0：B 覆盖了 A 的写入
+```
+
+这和 1.7 里连点两下「发送」发出两个请求是同一个错：判断依据（1.7 里是这次渲染的 `status` 快照，这里是 `SELECT` 读到的 1）在做决定的时候已经过期了。前端靠 ref 在同一个线程里立即看到新值；服务端的两个请求可能在两个进程、两台机器上，只能靠数据库。
+
+只把写回改成 `remaining = remaining - 1` 也不够。B 要等 A 提交（行锁），然后拿最新的值 0 再减 1：
+
+```text title="运行输出（第 ② 幕）"
+② 原子更新但不带条件：remaining = remaining - 1
+   A  BEGIN  →  BEGIN
+   A  UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u1'  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u1'  →  （等待别人的锁……）
+   A  COMMIT  →  COMMIT
+   B  UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u1'  →  报错 23514 new row for relation "quotas" violates check constraint "quotas_remaining_check"
+   额度最后是 0：没有 check 约束的话，B 会把它扣成 -1
+```
+
+示例里的「等待别人的锁」不是猜的：示例查了 `pg_stat_activity`，看到 B 的连接卡在锁上，才让 A 提交。
+
+### 四种解法
+
+<Figure
+  name="stage-2/2-10-transactions-indexes/four-fixes"
+  alt="两行两列的四张卡片，每张分怎么做、冲突时、适合三行。① 原子更新：UPDATE SET n = n - 1 WHERE … AND n > 0，看改到了几行；冲突时后来的等前一个提交，再按最新的值判断条件；适合判断和修改能写进一条语句，如计数、扣减、状态迁移。② SELECT … FOR UPDATE：在事务里先锁住这一行再读，算好后写回；冲突时后来的在读这一步排队，读到的就是最新的值；适合要在代码里算一番才知道写什么，锁住期间别做慢事。③ 乐观锁：写回时带上条件，值或版本号还是读到的那个；冲突时改到 0 行，重新读再试；适合冲突少、读和写之间隔得久，如用户编辑表单再保存。④ 提高隔离级别加重试：BEGIN 时设隔离级别，外面包一层重试；冲突时数据库报 40001，整个事务重来；适合冲突少的场景，只防同一行的丢失更新时可重复读就够，规则涉及多行（每人最多 3 个会话）时只能用可串行化。读图：①② 让冲突的一方等着，③④ 冲突时失败、由代码重来，同一行上并发越多越该用 ①②。"
+  caption="图 2　丢失更新的四种解法"
+/>
+
+**① 原子更新**：把「还有没有」写进 `WHERE`，判断和扣减是同一条语句。B 等 A 提交后，读已提交会拿最新的行重新判断条件，`remaining > 0` 不成立，改到 0 行：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/lost-update.ts" region="atomic"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 解法一 原子更新：「还有没有」写进 WHERE，判断和扣减是一条语句
+   A  BEGIN  →  BEGIN
+   A  UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u1' AND remaining > 0  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u1' AND remaining > 0  →  （等待别人的锁……）
+   A  COMMIT  →  COMMIT
+   B  UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u1' AND remaining > 0  →  UPDATE 0 行
+   A 改到 1 行（扣到了），B 改到 0 行（额度用完）；额度最后是 0
+```
+
+**② SELECT … FOR UPDATE**：读的时候就给这一行加锁，别人也要 `FOR UPDATE` 读它时得排队，等 A 提交后读到的是最新值：
+
+```text title="运行输出（第 ④ 幕）"
+④ 解法二 SELECT … FOR UPDATE：读的时候就锁住这一行，别人要读来改得排队
+   A  BEGIN  →  BEGIN
+   B  BEGIN  →  BEGIN
+   A  SELECT remaining FROM quotas WHERE user_id = 'u1' FOR UPDATE  →  {"remaining":1}
+   B  SELECT remaining FROM quotas WHERE user_id = 'u1' FOR UPDATE  →  （等待别人的锁……）
+   A  UPDATE quotas SET remaining = 0 WHERE user_id = 'u1'  →  UPDATE 1 行
+   A  COMMIT  →  COMMIT
+   B  SELECT remaining FROM quotas WHERE user_id = 'u1' FOR UPDATE  →  {"remaining":0}
+   B  COMMIT  →  COMMIT
+   额度最后是 0
+```
+
+锁到事务结束才释放。锁住期间去调一个要 3 秒的接口，所有扣这个用户额度的请求都要等 3 秒。
+
+**③ 乐观锁**：不加锁，写回时检查值还是不是读到的那个（这里直接用 `remaining` 当版本号；通用的做法是加一个每次改都加 1 的 `version` 列）。改到 0 行说明被别人抢先了，重新读：
+
+```text title="运行输出（第 ⑤ 幕）"
+⑤ 解法三 乐观锁：写回时检查值还是不是读到的那个，不是就重新读
+   A  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":1}
+   B  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":1}
+   A  UPDATE quotas SET remaining = 0 WHERE user_id = 'u1' AND remaining = 1  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = 0 WHERE user_id = 'u1' AND remaining = 1  →  UPDATE 0 行
+   B  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":0}
+   额度最后是 0
+```
+
+**④ 提高隔离级别加重试**：代码还是先查再改，但事务用可重复读或可串行化，冲突时数据库报 40001，把整个事务重来一遍：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/lost-update.ts" region="isolation"
+```
+
+```text title="运行输出（第 ⑥ 幕，节选）"
+   A  UPDATE quotas SET remaining = 0 WHERE user_id = 'u1'  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = 0 WHERE user_id = 'u1'  →  （等待别人的锁……）
+   A  COMMIT  →  COMMIT
+   B  UPDATE quotas SET remaining = 0 WHERE user_id = 'u1'  →  报错 40001 could not serialize access due to concurrent update
+   B  ROLLBACK  →  ROLLBACK
+   B  SELECT remaining FROM quotas WHERE user_id = 'u1'  →  {"remaining":0}
+```
+
+怎么选：扣额度这种「判断和修改能写成一条语句」的，用 ①，最简单，冲突时只是排队。逻辑复杂、要在代码里算的，用 ②。冲突很少、读和写之间隔得久（用户打开编辑页、几分钟后保存），用 ③，不必长时间占着锁。规则涉及多行、没法锁住一行来保护的（上面的写偏斜），用 ④，而且隔离级别必须是可串行化：可重复读只挡得住同一行上的丢失更新，挡不住写偏斜。③④ 在同一行上并发很多时会反复失败重来，越挤越慢。
+
+### 死锁：40P01
+
+两个事务各锁住一行，又去等对方手里的那一行，谁也等不到，这叫**死锁**：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/deadlock.ts" region="opposite-order"
+```
+
+```text title="node examples/deadlock.ts（第 ① 幕）"
+① A 先改 u1 再改 u2，B 先改 u2 再改 u1
+   A  BEGIN  →  BEGIN
+   B  BEGIN  →  BEGIN
+   A  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u1'  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u2'  →  UPDATE 1 行
+   A  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u2'  →  （等待别人的锁……）
+   A  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u2'  →  报错 40P01 deadlock detected
+   B  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u1'  →  UPDATE 1 行
+   （数据库约 1.0 秒后发现死锁，中止了其中一个）
+   A  ROLLBACK  →  ROLLBACK
+   B  COMMIT  →  COMMIT
+```
+
+一个事务等锁超过 `deadlock_timeout`（默认 1 秒）后，PostgreSQL 检查有没有成环，有就中止其中一个，报 40P01，另一个继续。中止哪一个不要指望，文档说「难以预测」，见 [PostgreSQL 文档：死锁](https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-DEADLOCKS)。
+
+避免死锁：所有事务按同一个顺序加锁（比如按编号从小到大），后来的只会排队，不会成环：
+
+```text title="node examples/deadlock.ts（第 ② 幕）"
+② 两个事务都按编号从小到大加锁：后来的那个只是排队，不会成环
+   A  BEGIN  →  BEGIN
+   B  BEGIN  →  BEGIN
+   A  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u1'  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u1'  →  （等待别人的锁……）
+   A  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u2'  →  UPDATE 1 行
+   A  COMMIT  →  COMMIT
+   B  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u1'  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = remaining + 1 WHERE user_id = 'u2'  →  UPDATE 1 行
+   B  COMMIT  →  COMMIT
+```
+
+顺序没法完全统一时（几个事务各自经过不同的代码路径），死锁还是会偶尔发生。被中止的事务已经整体回滚，重来一遍通常就能成功，所以 40P01 和 40001 一样要重试。其他错误（违反约束、语法错误、业务规则不满足）重来也还是错，不要重试。
+
+### 事务里不要等网络请求
+
+事务开着的时候，它占着一条连接，改过的行一直锁着。在事务里 `await fetch(模型接口)`，这几秒里连接池少了一条连接，别的请求要改这些行也只能干等；网络请求失败重试、超时，等得更久。PostgreSQL 有 `idle_in_transaction_session_timeout` 设置，事务开着却闲置太久就断开连接（默认不启用），见[文档](https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-IDLE-IN-TRANSACTION-SESSION-TIMEOUT)。正确的顺序是：先在事务外把网络请求做完，再开一个短事务写结果；或者先写一条「进行中」的记录，做完再用另一个事务更新它（2.13 的任务队列就是这样）。
+
+### 和 SQLite 的差别
+
+后面 2.19 的 Agent 服务用的是 SQLite（Node 内置的 `node:sqlite`）。两种数据库在写事务上很不一样：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/sqlite-writers.ts" region="sqlite"
+```
+
+```text title="node examples/sqlite-writers.ts"
+① SQLite（2.19 用的 node:sqlite）：两个连接打开同一个数据库文件
+   A  BEGIN IMMEDIATE，改 u1  →  成功
+   B  BEGIN IMMEDIATE  →  报错 database is locked
+② PostgreSQL：两个连接各开一个事务，改不同的行
+   A  BEGIN  →  BEGIN
+   B  BEGIN  →  BEGIN
+   A  UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u1'  →  UPDATE 1 行
+   B  UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u2'  →  UPDATE 1 行
+   A  COMMIT  →  COMMIT
+   B  COMMIT  →  COMMIT
+```
+
+SQLite 同一时刻整个数据库只有一个写事务，别的写事务要么报错，要么设了 `busy_timeout` 后排队等，见 [SQLite 文档：隔离](https://www.sqlite.org/isolation.html)。再加上 `node:sqlite` 的接口是同步的：只要读和写之间没有 `await`，同一个进程里别的请求就插不进来，所以 2.19 那样的单进程服务里，这样写的「先查再改」碰巧不会出错；中间一旦有 `await`，照样会丢失更新。PostgreSQL 的写事务以行为单位加锁，改不同的行互不影响，并发高得多，但也就有了本节的这些问题。
+
+### withTransaction：提交、回滚、重试、嵌套
+
+把上面的结论收进一个函数：借一条连接，`BEGIN`，执行 `work(tx)`，成功 `COMMIT`，抛错 `ROLLBACK`，最后一定把连接还回去。遇到 40001、40P01，整个事务从 `BEGIN` 开始重来，最多 `maxAttempts` 次，两次之间等一小段随机时间（1.5 讲过的退避加抖动），免得冲突的几方又同时撞上。
+
+只重来出错的那一条语句不行：事务已经被数据库中止了，之前读到的值也可能都过期了，`work` 必须整个重新执行。这也意味着 `work` 里不要有「执行两遍会出问题」的副作用，比如发邮件、调外部接口。
+
+嵌套调用是什么情况：`work` 里又调用了一个自己也用 `withTransaction` 的函数（比如 `consumeQuota` 写成了事务版，被另一个事务调用）。本节的约定是：传给 `withTransaction` 的不是连接池、而是外层给的 `tx` 时，不开新事务，而是设一个**保存点**（savepoint）。保存点是事务里的一个记号，`ROLLBACK TO SAVEPOINT` 只撤销记号之后的写入，事务本身继续，见 [PostgreSQL 文档：SAVEPOINT](https://www.postgresql.org/docs/current/sql-savepoint.html)。这样内层出错只撤销内层自己的写入，错误抛给外层，外层可以接住后继续；内层成功的写入随外层一起提交或回滚。重试只在最外层做：内层遇到 40001 时外层整个事务都已经作废，只有从头来才有意义。
+
+### 索引：一本排好序的目录
+
+没有索引时，查「某个会话的消息」只能把整张表从头读一遍，这叫**全表扫描**（Seq Scan）。**索引**是额外存的一份「列的值 → 行在哪里」的对照，按值排好序。PostgreSQL 默认的索引是 B 树：像字典的目录，按顺序分层，几次比较就能定位到要找的那一段，再顺着往后读，见 [PostgreSQL 文档：索引类型](https://www.postgresql.org/docs/current/indexes-types.html)。
+
+复合索引按多列排序：先比第一列，第一列相同再比第二列，像电话簿先按姓、再按名排：
+
+<Figure
+  name="stage-2/2-10-transactions-indexes/composite-index"
+  alt="两列对比图，查询是 WHERE session_id = 'ses_long' ORDER BY created_at DESC, id DESC LIMIT 50。左列是复合索引 (session_id, created_at, id) 的条目：ses_a 的两条，接着是 ses_long 的一整段，按 3 月 1 日 08:00、08:01 一直到 3 月 2 日 23:59 排好，最后一条高亮，然后是 ses_m 的两条；下方说明：树按第一列定位，直接跳到 ses_long 这一段；这一段已经按 created_at、id 排好；从末尾往前读 50 条就是答案，不用排序。右列是只有 (session_id) 的索引：同样能跳到 ses_long 这一段，但段内按行在表里的位置排，不一定是时间顺序，要把 5000 条都取出来排序后留 50 条。读图：索引按列的顺序排序，只有等值条件的列在前、排序的列紧跟在后，才能省掉排序。"
+  caption="图 3　复合索引：等值条件的列在前，排序的列紧跟在后"
+/>
+
+所以设计复合索引的规则是：`WHERE` 里用 `=` 比较的列放最前面，`ORDER BY` 的列按同样的顺序紧跟在后。B 树正着读、倒着读都行，所以 `ORDER BY created_at DESC, id DESC` 用 `(session_id, created_at, id)` 也能省掉排序；`ORDER BY created_at DESC, id ASC` 这种方向混着的就不行，要在建索引时写明 `created_at DESC, id ASC`，见[文档：索引与 ORDER BY](https://www.postgresql.org/docs/current/indexes-ordering.html)。
+
+### EXPLAIN：看数据库打算怎么执行
+
+`EXPLAIN` 让数据库说出它的执行计划，加 `ANALYZE` 会真的执行一遍，带上实际的行数和用时，加 `BUFFERS` 再带上读了多少数据页。下面在 50 万条消息里取 `ses_long`（5000 条消息）最近的 50 条：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/explain.ts" region="before-after"
+```
+
+```bash
+node examples/explain.ts
+```
+
+```text title="运行输出（第 ① 幕，没有索引；数字取决于机器）"
+① 没有索引
+   Limit (actual time=12.316..13.089 rows=50.00 loops=1)
+     Buffers: shared hit=11702
+     ->  Gather Merge (actual time=12.316..13.086 rows=50.00 loops=1)
+           Workers Planned: 2
+           Workers Launched: 2
+           Buffers: shared hit=11702
+           ->  Sort (actual time=9.324..9.325 rows=33.67 loops=3)
+                 Sort Key: created_at DESC, id COLLATE "C" DESC
+                 Sort Method: top-N heapsort  Memory: 51kB
+                 Buffers: shared hit=11702
+                 Worker 0:  Sort Method: top-N heapsort  Memory: 51kB
+                 Worker 1:  Sort Method: top-N heapsort  Memory: 51kB
+                 ->  Parallel Seq Scan on messages (actual time=8.614..9.204 rows=1666.67 loops=3)
+                       Filter: (session_id = 'ses_long'::text)
+                       Rows Removed by Filter: 165000
+                       Buffers: shared hit=11600
+   Planning:
+     Buffers: shared hit=52 read=2
+   Planning Time: 0.103 ms
+   Execution Time: 13.097 ms
+```
+
+执行计划是一棵树，缩进越深越先执行，`->` 后面是节点。只看四样：
+
+1. **节点类型**：`Seq Scan` 是全表扫描，`Index Scan` / `Index Only Scan` / `Bitmap Index Scan` 用了索引，`Sort` 是单独排序。这里 3 个进程（`Workers Launched: 2` 加上自己）并行扫完全表，每个都排一次序再合并。
+2. **行数**：`rows` 是实际返回的行数（`loops` 次的平均）；`Rows Removed by Filter: 165000` 说明读了大量又扔掉的行，是该加索引的信号。
+3. **用时**：`actual time=启动..结束`，单位毫秒；最下面的 `Execution Time` 是总用时。
+4. **读了多少页**：`Buffers: shared hit=11702` 表示从内存缓存读了 11702 个数据页（每页 8 KB），`read=` 是从磁盘读的。数据不在内存里时，这个数决定了快慢。
+
+不加 `ANALYZE` 只给估算，不真的执行；`ANALYZE` 会真的执行，用在 `UPDATE`、`DELETE` 上会真的改数据，要放在事务里再回滚。PostgreSQL 18 起，`EXPLAIN ANALYZE` 默认就带上 `BUFFERS`，行数显示成带两位小数，还多了 `Index Searches` 一行；16、17 要自己写 `BUFFERS`，见 [PostgreSQL 18 发行说明](https://www.postgresql.org/docs/18/release-18.html)。
+
+加上两种索引之后（节选）：
+
+```text title="运行输出（第 ②③ 幕）"
+② 只有 (session_id) 的索引
+     ->  Sort (actual time=0.430..0.431 rows=50.00 loops=1)
+           Sort Key: created_at DESC, id COLLATE "C" DESC
+           Sort Method: top-N heapsort  Memory: 51kB
+           ->  Bitmap Heap Scan on messages (actual time=0.053..0.224 rows=5000.00 loops=1)
+                 ->  Bitmap Index Scan on messages_session_idx (actual time=0.046..0.046 rows=5000.00 loops=1)
+   Execution Time: 0.440 ms
+③ (session_id, created_at, id) 复合索引
+   Limit (actual time=0.009..0.013 rows=50.00 loops=1)
+     Buffers: shared hit=2 read=3
+     ->  Index Scan Backward using messages_recent_idx on messages (actual time=0.009..0.011 rows=50.00 loops=1)
+           Index Cond: (session_id = 'ses_long'::text)
+           Index Searches: 1
+           Buffers: shared hit=2 read=3
+   Execution Time: 0.019 ms
+```
+
+② 用索引找到了 5000 行，但还要全部取出来排序。③ 从索引里倒着（`Backward`）读到 50 行就停，只读了 5 个数据页。`Index Cond` 是索引直接定位用的条件；出现在 `Filter` 里的条件是读出来之后再一行行判断的。
+
+### 索引为什么没用上
+
+规划器（planner）按表的统计信息估算每种做法的代价，选最便宜的。统计信息由 `ANALYZE` 收集（自动清理进程也会定期收集）。下面几种情况，有索引也不用：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/explain.ts" region="pitfalls"
+```
+
+```text title="运行输出（第 ④ 幕，节选）"
+④ 有了索引也用不上的几种情况
+   对列做了运算：WHERE lower(session_id) = $1
+                 ->  Parallel Seq Scan on messages (actual time=10.806..12.118 rows=1666.67 loops=3)
+   Execution Time: 14.669 ms
+   跳过了第一列：WHERE created_at > $1（索引的第一列是 session_id）
+                 ->  Parallel Seq Scan on messages (actual time=7.533..8.066 rows=1666.67 loops=3)
+   Execution Time: 10.757 ms
+   条件筛不掉多少行：WHERE role = $1（一半的消息是 user）
+                 ->  Parallel Seq Scan on messages (actual time=0.003..9.115 rows=84166.67 loops=3)
+   Execution Time: 13.231 ms
+   表太小：quotas 只有 3 行，主键索引也不用
+   Seq Scan on quotas (actual time=0.002..0.002 rows=1.00 loops=1)
+   Execution Time: 0.004 ms
+```
+
+- **对列做了运算或类型转换**：索引里存的是 `session_id` 本身，不是 `lower(session_id)`。要么别对列做运算，要么建表达式索引（`CREATE INDEX … ON messages (lower(session_id))`）。
+- **跳过了第一列**：第一列没有条件时，索引没法直接定位到一段（最左前缀）。PostgreSQL 18 起，第一列不同的值很少时，规划器可以对它的每个值各查一次（跳跃扫描，执行计划里 `Index Searches` 大于 1）；像这里有上万个会话时就不划算，还是全表扫描，见 [PostgreSQL 文档：多列索引](https://www.postgresql.org/docs/18/indexes-multicolumn.html)。不论哪种，按 `created_at` 排序都省不掉。
+- **条件筛不掉多少行**：要返回一半的行时，顺着表读比按索引一行行跳着读便宜。
+- **表太小**：只有几个数据页时，直接读完最快。所以在开发环境的小数据上看执行计划，结论常常和线上相反，要造出接近线上的数据量再看。
+
+最后是代价：每个索引都要在写入时跟着更新，也占磁盘空间：
+
+```text title="运行输出（第 ⑤ 幕，数字取决于机器）"
+⑤ 索引的代价：每写一行，每个索引都要跟着改
+   0 个索引：插入 20 万行用了 85 毫秒
+   3 个索引：插入 20 万行用了 402 毫秒
+```
+
+所以索引只为实际在跑、确实慢的查询建，一个能覆盖的就不要建两个。另外 PostgreSQL 不会自动给外键列建索引，`messages.session_id` 上的索引要自己建；本节的复合索引第一列就是它，顺带也让按会话删除消息变快了。
+
+## 动手写
+
+练习有四个文件：
+
+- `indexes.sql`：给 `src/slow-queries.ts` 里的两条慢查询建索引。
+- `src/quota.ts`：`consumeQuota(db, userId)`，扣 1 次额度。
+- `src/with-transaction.ts`：`withTransaction(db, work, options)`。
+- `schema.sql` 和 `src/slow-queries.ts` 已经写好，不要改：`schema.sql` 是 2.9 的表加上 `quotas`，两条慢查询是：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/starter/src/slow-queries.ts" region="slow-queries"
+```
+
+起始代码的 `consumeQuota` 先查再改：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/steps/step1/src/quota.ts" region="consume"
+```
+
+起始代码的 `withTransaction` 只处理了一切顺利的情况：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/steps/step1/src/with-transaction.ts" region="with-transaction"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.10" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ work 抛错时整个事务回滚，错误原样抛给调用方，连接还回池里
+  ✗ 遇到 40001、40P01 时整个事务重来，最多执行 maxAttempts 次
+  ✗ 嵌套调用用保存点：内层出错只撤销内层的写入，外层还能继续提交
+  ✗ 并发 50 次扣减、额度为 10：恰好成功 10 次，最后剩 0
+  ✗ 某个会话最近的消息：用上索引，不扫全表，不单独排序
+  ✗ 会话列表的下一页：用上索引，不扫全表，不单独排序
+
+已满足的要求（4 条）：
+  ✓ work 正常结束时提交，返回它的结果，连接还回池里
+  ✓ 其他错误不重试，原样抛给调用方
+  ✓ 额度用完或没有额度记录时返回 false，不抛错
+  ✓ 没有多余的索引：indexes.sql 建的每个索引都被这两条查询用上
+```
+
+已满足的 4 条是起始代码的副作用：一切顺利时它确实会提交；它根本不重试，自然不会重试别的错误；额度用完时先查就返回了 `false`；一个索引都没建，也就没有多余的。后面每一步都要继续满足它们。
+
+判题怎么检查并发：额度 10，同时发 50 次扣减。为了不靠运气，判题先用另一条连接把 `quotas` 表锁住（读不受影响，写要等），等连接池的 10 条连接都卡在写上，再一起放开。这样先查再改的写法一定会读到同一个旧值，判题输出里能看到「成功 50 次，最后剩 9」。
+
+### 第 1 步：给两条慢查询建索引
+
+把 `indexes.sql` 改成：
+
+```sql file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/steps/step1/indexes.sql"
+```
+
+- 消息：`session_id = $1` 是等值条件，放第一列；`ORDER BY created_at DESC, id DESC` 的两列按顺序跟在后面，倒着读就是要的顺序。
+- 会话：`owner_id = $1` 放第一列；`(updated_at, id) < ($2, $3)` 和排序用的都是 `updated_at`、`id`，跟在后面。游标条件也能用索引直接定位到起点。
+- `id` 列在 2.9 的表结构里声明了 `collate "C"`，索引里的 `id` 跟着列的排序规则走，和查询里的排序一致。如果表结构没写、只在查询里写 `collate "C"`，这个索引就省不掉排序。
+
+判题怎么检查索引：判题只造了几千行数据，数据这么少时规划器宁可全表扫描（见原理里「表太小」），直接看它的选择，加对了索引也可能判为不通过。所以判题在看执行计划时关掉了全表扫描、位图扫描和单独排序（`enable_seqscan` 等设置，只对这一次 `EXPLAIN` 生效），问的是「有没有一种不扫全表、不单独排序的执行方式」。然后检查：没有 `Seq Scan`；用到的索引第一列是 `session_id`（或 `owner_id`）；没有 `Sort`。「没有多余的索引」的标准是：`indexes.sql` 新建的每个索引，都出现在这两条查询之一的执行计划里。
+
+判题结果：10 条中满足 6 条，新满足的是：
+
+- 某个会话最近的消息：用上索引，不扫全表，不单独排序
+- 会话列表的下一页：用上索引，不扫全表，不单独排序
+
+### 第 2 步：修好 consumeQuota
+
+用下面的代码替换整个 `consumeQuota`：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/solution/src/quota.ts" region="consume"
+```
+
+- 解法一：判断写进 `WHERE`，看 `rowCount` 知道扣没扣到。额度用完、没有这个用户，都是改到 0 行，返回 `false`。
+- 不能去掉 `AND remaining > 0` 靠 `check` 约束兜底：那样额度用完时抛 23514，调用方拿到的是错误而不是 `false`。
+- `db` 的类型是 `Pool | PoolClient`：以后可以把扣额度和别的写入放进同一个事务，传 `withTransaction` 给的 `tx` 进来。
+
+用解法二（在 `withTransaction` 里 `SELECT … FOR UPDATE`）或解法三（乐观锁，改到 0 行就重新读）也能通过。解法四（提高隔离级别、用 `withTransaction` 默认的 3 次重试）通不过：判题让 50 个请求先都读到同一个旧值再一起放开，每一波重试也这样，每一波只有一个能提交，其余报 40001，3 波之后还剩 47 个请求把重试次数用完、抛出错误。同一行上抢的人越多，解法四越吃亏，这里用解法一。
+
+判题结果：10 条中满足 7 条，新满足「并发 50 次扣减、额度为 10：恰好成功 10 次，最后剩 0」。
+
+### 第 3 步：出错时回滚，连接一定归还
+
+现在的 `withTransaction`：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/steps/step2/src/with-transaction.ts" region="with-transaction"
+```
+
+`work` 抛错时，`COMMIT` 和 `release` 都被跳过：连接再也回不到池里，而且还停在一个没结束的事务里。用下面的代码替换整个 `withTransaction`：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/examples/steps/step3/src/with-transaction.ts" region="with-transaction"
+```
+
+- `BEGIN` 放进 `try`：它失败时也要走到 `finally` 还连接。
+- `catch` 里先 `ROLLBACK`，再把原来的错误抛出去，不包装、不吞掉。
+- `ROLLBACK` 自己也失败了，说明连接已经坏了：`release(true)` 让连接池销毁它，和 2.9 的 `withClient` 一样。
+- 只 `release` 不 `ROLLBACK` 是不行的：连接带着没结束的事务回到池里，下一个借到它的请求会看到上一个请求没提交的写入，或者报 25P02。
+
+判题结果：10 条中满足 8 条，新满足「work 抛错时整个事务回滚，错误原样抛给调用方，连接还回池里」。
+
+### 第 4 步：重试和嵌套
+
+起始代码已经定义好了选项的类型、可重试的错误码和各隔离级别的 `BEGIN` 语句：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/solution/src/with-transaction.ts" region="options"
+```
+
+在它们下面加上记录「哪些连接正在事务里」的集合、保存点的计数和取错误码的小函数；文件开头删掉 `eslint-disable` 那行注释，加一行导入 `import { setTimeout as sleep } from 'node:timers/promises';`：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/solution/src/with-transaction.ts" region="state"
+```
+
+在 `withTransaction` 下面新加一个函数 `runOnce`，把第 3 步的事务逻辑挪进去，它负责执行一次：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/solution/src/with-transaction.ts" region="run-once"
+```
+
+`withTransaction` 改成：认出嵌套调用，否则按隔离级别反复调用 `runOnce`：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/solution/src/with-transaction.ts" region="with-transaction"
+```
+
+最后在文件末尾加上嵌套时用的 `withSavepoint`：
+
+```ts file="../../../../lessons/stage-2/2-10-transactions-indexes/solution/src/with-transaction.ts" region="savepoint"
+```
+
+- `BEGIN` 用的是 `BEGIN` 表里写死的语句，不把调用方传来的字符串拼进 SQL。
+- `active` 记下正在事务里的连接：`work` 拿到的 `tx` 被原样传回来时，就知道是嵌套调用。用 `WeakSet`，连接被销毁后不会留在里面。
+- 重试的判断只看错误码。`COMMIT` 也可能报 40001（可串行化常在提交时才发现冲突），它在 `runOnce` 的 `try` 里，同样会回滚、重来。
+- 用完 `maxAttempts` 次后，把最后一次的错误原样抛出。
+- 保存点的名字每次不同，`work` 里再嵌套一层也不会重名。
+
+判题结果：10 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 正常提交；不重试别的错误；额度用完返回 false；没有多余索引 | 4 / 10 |
+| 第 1 步 | 两条慢查询用上索引 | 6 / 10 |
+| 第 2 步 | 并发扣减 | 7 / 10 |
+| 第 3 步 | 出错回滚、归还连接 | 8 / 10 |
+| 第 4 步 | 重试；嵌套用保存点 | 10 / 10 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.10 --mine" />
+
+示例用你的代码跑三幕：50 个请求并发扣额度、两个事务死锁后重试、两条慢查询在执行 `indexes.sql` 前后的执行计划。参考答案的输出：
+
+```text title="pnpm lesson demo 2.10 输出（参考答案，数字取决于机器）"
+① 额度 10，50 个请求同时扣减（先让每个请求都读完、再一起写）
+   成功 10 次，额度不够 40 次；最后剩 0
+   正确的实现：成功 10 次、额度不够 40 次，最后剩 0
+② 两个事务按相反的顺序改两行，形成死锁
+   甲 成功（执行了 1 次）；乙 成功（执行了 2 次）
+   正确的实现：数据库约 1 秒后中止其中一个（40P01），withTransaction 重来一遍，两个都成功
+③ 两条慢查询：20 万条消息，执行 indexes.sql 前后
+   执行前｜会话 ses_1 最近的 50 条消息（它有 3000 多条）
+     Sort
+     Parallel Seq Scan on messages
+     Execution Time: 6.774 ms
+   执行前｜user_heavy 的会话列表下一页（他有 2000 个会话）
+     Sort
+     Seq Scan on sessions
+     Execution Time: 0.401 ms
+   执行后｜会话 ses_1 最近的 50 条消息（它有 3000 多条）
+     Index Scan Backward using messages_session_created_idx on messages
+     Execution Time: 0.036 ms
+   执行后｜user_heavy 的会话列表下一页（他有 2000 个会话）
+     Index Scan Backward using sessions_owner_updated_idx on sessions
+     Execution Time: 0.021 ms
+```
+
+起始代码在第一幕是「成功 50 次；最后剩 9」，第二幕被中止的那个事务直接失败。
+
+## 常见错误
+
+<Callout type="warning" title="额度还剩 1，连点两下都扣成功了">
+  先 `SELECT` 查剩余，再把算好的值 `UPDATE` 回去。两个请求在读和写之间交错，都读到旧值，后写的覆盖先写的。把判断写进 `UPDATE … WHERE remaining > 0`，或者在事务里 `SELECT … FOR UPDATE`。运行 `node examples/lost-update.ts` 可以看到每种写法的时间线。
+</Callout>
+
+<Callout type="warning" title="额度用完后再扣，报 23514（违反检查约束）">
+  写成了 `UPDATE quotas SET remaining = remaining - 1 WHERE user_id = $1`，靠表上的 `check` 约束拦住负数。约束确实拦住了，但调用方拿到的是一个错误，要么变成 500，要么还得专门捕获 23514。条件写进 `WHERE`，看改到了几行。
+</Callout>
+
+<Callout type="warning" title="一个请求出错之后，下一个请求莫名其妙地报 25P02">
+  `withTransaction` 出错时没有 `ROLLBACK` 就把连接还了回去。这条连接还停在一个出错的事务里，下一个借到它的请求的每条语句都报「current transaction is aborted」。`catch` 里先 `ROLLBACK`，失败了就 `release(true)` 销毁连接。
+</Callout>
+
+<Callout type="warning" title="主键冲突也重试了三遍，最后还是报 23505">
+  重试没有看错误码，什么错都重来。只有 40001（序列化失败）和 40P01（死锁）是「重来大概能成功」的；违反约束、语法错误、业务规则不满足，重来还是错，还白白多占了连接。
+</Callout>
+
+<Callout type="warning" title="加了 (session_id) 索引，执行计划里还有 Sort">
+  索引只能定位到这个会话的那一段，段内不是按时间排的，取最近 50 条还要把这个会话的消息全部取出来排序。把排序的列按顺序加到索引后面：`(session_id, created_at, id)`。写成 `(created_at, id, session_id)` 也不行：等值条件的列不在第一列，没法直接跳到那一段。
+</Callout>
+
+<Callout type="warning" title="外层接住了内层的错误继续写，报 25P02">
+  嵌套调用时直接执行了 `work(tx)`，没有设保存点。内层的语句出错，整个事务都被中止了，外层接住错误也救不回来。嵌套时用 `SAVEPOINT`，出错时 `ROLLBACK TO SAVEPOINT`，只撤销内层的写入。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="默认隔离级别（读已提交）下，事务 A 执行 `SELECT remaining FROM quotas WHERE user_id = 'u1'` 得到 5。这时另一个连接把它改成 4 并提交。A 在同一个事务里再执行一次同样的 SELECT，得到什么？"
+  options={['5：事务开始后看到的数据就固定了', '4：读已提交的每条语句都取一次新快照', '报错 40001：读到的行被别人改了', '一直等到 A 自己提交才返回']}
+  answer={2}
+  explanation="读已提交每条语句开始时取一次快照，第二次读能看到别人已经提交的修改，这就是不可重复读。整个事务固定用一份快照的是可重复读和可串行化。只读不改不会报 40001；读也不会被别人的写阻塞。"
+/>
+
+<Quiz
+  type="single"
+  question="额度还剩 1。两个请求同时执行 `UPDATE quotas SET remaining = remaining - 1 WHERE user_id = 'u1' AND remaining > 0`，都在读已提交下。会发生什么？"
+  options={['两个都改到 1 行，额度变成 -1：两条语句同时读到 remaining 等于 1', '后到的那个报 40001，需要重试', '后到的那个等前一个提交，再按最新的值判断条件，改到 0 行', '两个都改到 0 行：同时修改同一行会互相取消']}
+  answer={3}
+  explanation="改同一行时后到的要等行锁；前一个提交后，读已提交会拿这一行的最新版本重新判断 WHERE，remaining 已经是 0，条件不成立，改到 0 行。报 40001 是可重复读、可串行化下的行为。"
+/>
+
+<Quiz
+  type="single"
+  question="规则是「每人最多 3 个会话」。代码在可重复读的事务里先 `SELECT count(*)`，小于 3 才 `INSERT`。两个请求同时到达，用户原来有 2 个会话。结果最可能是？"
+  options={['用户有 4 个会话，两个事务都正常提交', '后提交的那个报 40001', '后插入的那个等前一个提交，然后发现已经有 3 个，不再插入', '后插入的那个报 23505 主键冲突']}
+  answer={1}
+  explanation="两个事务插入的是不同的新行，没有改同一行，行锁不起作用；可重复读下各自的快照里都只有 2 个，于是都插入了，这是写偏斜。可串行化才会让其中一个报 40001。主键不同，不会 23505。"
+/>
+
+<Quiz
+  type="single"
+  question="`withTransaction(pool, work)` 里，work 的第 3 条语句报了 40P01（死锁）。正确的处理是？"
+  options={['ROLLBACK 后，从 BEGIN 开始把整个 work 重新执行一遍', '只重新执行第 3 条语句：死锁只影响出错的这一条，前两条的写入还留在事务里', '直接 COMMIT，前两条已经成功了', '等 1 秒再执行第 3 条，等对方释放锁']}
+  answer={1}
+  explanation="死锁时数据库已经中止了这个事务，前两条的写入也一起作废，只能回滚后整个重来，重来时前面读到的值也要重新读。重新执行一条语句会得到 25P02；COMMIT 会变成回滚。"
+/>
+
+<Quiz
+  type="multi"
+  question="`messages` 上有索引 `(session_id, created_at, id)`。下面哪些查询能用这个索引直接定位、并且不需要单独排序？"
+  options={["WHERE session_id = $1 ORDER BY created_at DESC, id DESC LIMIT 50", "WHERE created_at > $1 ORDER BY created_at LIMIT 50", "WHERE session_id = $1 ORDER BY created_at, id", "WHERE lower(session_id) = $1 ORDER BY created_at LIMIT 50"]}
+  answer={[1, 3]}
+  explanation="第一列 session_id 是等值条件，后面的 created_at、id 正好是排序的列，正着读、倒着读都行，所以第一和第三个可以。第二个跳过了第一列，没法直接定位到一段：会话很多时全表扫描；PostgreSQL 18 在第一列不同的值很少时会用跳跃扫描，对每个会话各查一次，可结果混着各个会话，按 created_at 的排序还是省不掉。第四个对列做了运算，索引里存的不是 lower(session_id)。"
+/>
+
+<Quiz
+  type="single"
+  question="开发环境里 `messages` 表只有 20 行，加了正确的复合索引后，`EXPLAIN` 显示的还是 Seq Scan。最可能的原因是？"
+  options={['索引建错了，应该换列的顺序', '数据太少，全表扫描比走索引还便宜，规划器选了它', '还没执行 COMMIT，索引不生效', 'PostgreSQL 要重启才会用新建的索引']}
+  answer={2}
+  explanation="规划器按代价选计划，表只有一两个数据页时直接读完最快。要判断索引能不能用，造出接近线上的数据量并 ANALYZE，或者像本节判题那样临时关掉全表扫描再看。CREATE INDEX 不在事务里时立即生效，也不需要重启。"
+/>
+
+<Quiz
+  type="single"
+  question="扣额度和写一条用量记录要么都成功、要么都不成功。代码写成 `withTransaction(pool, async (tx) => { await consumeQuota(pool, userId); await tx.query('INSERT INTO usage …') })`，INSERT 失败时会怎样？"
+  options={['两个写入一起回滚：withTransaction 会把 pool 上的语句也放进当前事务', 'consumeQuota 被重新执行一次：INSERT 的错误让 withTransaction 整个重来', '整个调用卡住：pool 要等 tx 的事务结束才肯借出连接', '额度已经扣掉、没有回滚：consumeQuota 用的是 pool，在另一条连接上自动提交']}
+  answer={4}
+  explanation="事务是一条连接上的状态。consumeQuota 收到的是 pool，它借了另一条连接执行 UPDATE，执行完就提交了，和 tx 上的事务无关。要放进同一个事务，就把 tx 传给 consumeQuota。连接池有空闲连接时不会卡住；没有空闲时才可能一直等。"
+/>
+
+## 练习
+
+在 `workspace/2.10/` 里按「动手写」完成 `indexes.sql`、`src/quota.ts` 和 `src/with-transaction.ts`。判题会检查 10 条要求：
+
+- work 正常结束时提交，返回它的结果，连接还回池里
+- work 抛错时整个事务回滚，错误原样抛给调用方，连接还回池里
+- 遇到 40001、40P01 时整个事务重来，最多执行 maxAttempts 次
+- 其他错误不重试，原样抛给调用方
+- 嵌套调用用保存点：内层出错只撤销内层的写入，外层还能继续提交
+- 并发 50 次扣减、额度为 10：恰好成功 10 次，最后剩 0
+- 额度用完或没有额度记录时返回 false，不抛错
+- 某个会话最近的消息：用上索引，不扫全表，不单独排序
+- 会话列表的下一页：用上索引，不扫全表，不单独排序
+- 没有多余的索引：indexes.sql 建的每个索引都被这两条查询用上
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.10" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.10" />
+
+<Note>判题会制造真实的死锁，数据库要等约 1 秒才发现，所以「重试」这一条要一两秒。连接没还回池里时，判题每次借连接最多等 3 秒才判为不通过。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `withTransaction` 加一个检查：`work` 里接住了 SQL 错误又继续执行，`COMMIT` 会悄悄变成回滚（原理里 `node examples/atomic.ts` 的第 ③ 幕）。怎么发现这种情况并抛错？提示：看 `COMMIT` 返回的 `command`。
+2. 写一个 `transferQuota(db, from, to, amount)`：两个用户之间转额度。两个方向同时转时会不会死锁？按什么顺序加锁可以避免？
+
+## 小结
+
+- 事务让一组写入要么全部生效、要么全部作废。事务是一条连接上的状态，要用同一条连接执行；出错后整个事务失败，要先 `ROLLBACK` 才能还连接。
+- 读已提交每条语句看最新的已提交数据；可重复读整个事务用一份快照，改别人刚改过的行报 40001；可串行化还能挡住写偏斜，同样报 40001。
+- 「先查再改」在并发下会丢失更新。解法：原子更新（判断写进 `WHERE`）、`SELECT … FOR UPDATE`、乐观锁、提高隔离级别加重试。同一行上并发多时用前两种。
+- 死锁报 40P01，按统一顺序加锁可以避免。40001、40P01 要把整个事务重来，其他错误不重试。事务里不要等网络请求。
+- 索引按列的顺序排序：等值条件的列在前，排序的列紧跟在后，才能直接定位、省掉排序。对列做运算、跳过第一列、筛不掉多少行、表太小时用不上索引；每个索引都让写入变慢。
+- 看执行计划只看四样：节点类型、行数、用时、读了多少页。在接近线上的数据量上看，结论才可信。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'PostgreSQL 文档：事务隔离', href: 'https://www.postgresql.org/docs/current/transaction-iso.html' },
+    { title: 'PostgreSQL 文档：显式锁与死锁', href: 'https://www.postgresql.org/docs/current/explicit-locking.html' },
+    { title: 'PostgreSQL 文档：SELECT 的锁定子句（FOR UPDATE）', href: 'https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE' },
+    { title: 'PostgreSQL 文档：SAVEPOINT', href: 'https://www.postgresql.org/docs/current/sql-savepoint.html' },
+    { title: 'PostgreSQL 文档：使用 EXPLAIN', href: 'https://www.postgresql.org/docs/current/using-explain.html' },
+    { title: 'PostgreSQL 文档：多列索引', href: 'https://www.postgresql.org/docs/current/indexes-multicolumn.html' },
+    { title: 'PostgreSQL 文档：索引与 ORDER BY', href: 'https://www.postgresql.org/docs/current/indexes-ordering.html' },
+    { title: 'node-postgres 文档：事务', href: 'https://node-postgres.com/features/transactions' },
+    { title: 'SQLite 文档：隔离', href: 'https://www.sqlite.org/isolation.html' },
+  ]}
+/>

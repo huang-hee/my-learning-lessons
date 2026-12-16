@@ -1,0 +1,670 @@
+---
+lesson: '2.9'
+language: typescript
+goals:
+  - 写出会话与消息的表结构，用主键、外键、非空、检查约束让数据库拒绝不合规的数据，并说清每种约束违反时的错误码
+  - 说清 pg 把 bigint、numeric、timestamptz、jsonb 转成什么 JavaScript 值，判断时间该存 timestamptz 还是 timestamp
+  - 写出参数化查询，说清拼字符串为什么会被注入；用 LATERAL 在一条 SQL 里取出每个会话的最后一条消息
+  - 用游标分页写出会话列表，判断 OFFSET 翻页在什么情况下会重复或遗漏
+  - 说清连接池替你做了什么，写出出错时也一定归还连接的 withClient
+prerequisites:
+  - '2.7'
+---
+
+## 为什么需要
+
+2.7 把会话服务拆成了三层，仓储有两种实现：内存版重启就丢；SQLite 版存在一个本地文件里，只有这台机器上的进程能打开，服务部署成两台就各存各的。要让多个服务实例共用同一份数据，需要一个独立运行、通过网络访问的数据库服务。这一节用 PostgreSQL。
+
+还有一个需求：会话列表要显示每个会话的最后一条消息，并按「最近活跃」排序。在 JavaScript 里拼，就是先查出 100 个会话，再对每个会话查一次最后一条消息，一共 101 次查询，每次都要等一个网络往返。这一节用一条 SQL 做完它。
+
+这一节写出的东西后面会一直用：`schema.sql` 是 2.10（事务和索引）、2.11（迁移）、2.13（任务队列）的起点；`withClient` 在 2.10 会长成事务函数 `withTransaction`。
+
+<Note>本节的运行输出来自 PostgreSQL 18。16、17 的报错原文和输出格式可能略有不同，错误码不变。</Note>
+
+## 原理
+
+### 准备：拿到一个 PostgreSQL
+
+判题和示例要用 PostgreSQL 16 或更高的版本，课程工具会按顺序找下面三种来源，用第一个能用的：
+
+| 来源 | 准备 | 课程工具怎么用它 |
+| --- | --- | --- |
+| 本机安装 | 按[官方下载页](https://www.postgresql.org/download/)安装 | 在临时目录另起一个实例，不碰已有的数据和服务 |
+| Docker | 装好 Docker，让它运行着 | 起一个临时容器，用完删除 |
+| 连接地址 | 写进环境变量（见下） | 每次建一个新库，用完删掉 |
+
+各系统的官方安装方法：
+
+- macOS：[官方页面](https://www.postgresql.org/download/macosx/)列了 EDB 安装包、Postgres.app、Homebrew 等几种。课程工具会到这几种的默认安装位置找，没加进 `PATH` 也能找到。
+- Windows：[官方页面](https://www.postgresql.org/download/windows/)推荐 EDB 的图形安装包。
+- Linux：按发行版用官方软件源，如 [Ubuntu](https://www.postgresql.org/download/linux/ubuntu/)、[Debian](https://www.postgresql.org/download/linux/debian/)、[Red Hat 系](https://www.postgresql.org/download/linux/redhat/)。
+- 已有的连接地址：写进环境变量 `TEST_DATABASE_URL`，这个用户要有建库权限，课程工具只删自己建的库。
+- Docker：按 [Docker 官方文档](https://docs.docker.com/get-started/get-docker/)安装，镜像是 [Docker Hub 上的官方 postgres 镜像](https://hub.docker.com/_/postgres)，第一次用时自动下载。
+
+装好后检查一下课程会用哪一种：
+
+<Command step={1} title="检查环境" command="pnpm lesson doctor 2.9" />
+
+```text title="运行输出（本机装了 PostgreSQL 时）"
+环境检查：2.9 SQL 与 PostgreSQL 入门
+  ✓ Node.js 24.24.0
+  ✓ pnpm 12.29.0
+  ✓ 课程依赖已安装（lessons/stage-2/2-9-sql-postgresql/node_modules）
+  ✓ PostgreSQL 18.6（本机安装：/opt/homebrew/bin）
+```
+
+用 Docker 时最后一行写的是「Docker 临时容器」，用连接地址时写的是「环境变量」。三种都没有时，`doctor` 会列出找过哪些地方、各自为什么不能用。
+
+想手动试 SQL 时，运行示例会起一个带示例数据的实例，打印连接地址，按 Ctrl+C 结束时实例和数据一起删除：
+
+```bash
+pnpm lesson demo 2.9
+```
+
+```text title="运行输出（节选）"
+③ 实例在运行（PostgreSQL 18.6），连接地址：
+   postgres://postgres:<随机密码>@127.0.0.1:60733/postgres
+   地址里的密码和端口每次启动都不同。在另一个终端里试 SQL：
+   node lessons/stage-2/2-9-sql-postgresql/examples/sql.ts '<连接地址>' 'SELECT * FROM sessions'
+```
+
+连接地址的格式是 `postgres://用户:密码@主机:端口/库名`。程序里一律照收到的地址原样连接，不要自己拼主机、端口和库名：换一台机器、换一种来源，它们都会变。
+
+### 表、行、列和类型
+
+PostgreSQL 把数据存在**表**里。表像一张有固定列的电子表格：每一**列**有名字和类型，每一**行**是一条记录。和 JavaScript 对象不同，表的列是事先定好的，每一行都有同样的列，类型不对的值写不进去。
+
+会话和消息是两张表：
+
+<Figure
+  name="stage-2/2-9-sql-postgresql/tables"
+  alt="ER 图。左边 sessions 表（会话）：id text collate C 主键；owner_id text 非空；title text 非空，检查去掉首尾空白后 1～60 字；created_at、updated_at timestamptz 非空。右边 messages 表（消息）：id text collate C 主键；session_id text 非空，外键指向 sessions.id；role text，检查取值为 user 或 assistant；content text 非空；created_at timestamptz 非空。两表之间是一对多的连线，标注删除会话时消息一起删除。下方说明面板：主键是每行不重复、不为空的编号；非空、检查违反时报 23502、23514；外键要求引用的行存在，违反时报 23503，on delete cascade 表示被引用的行删掉时引用它的行一起删。"
+  caption="图 1　会话表和消息表：一个会话对应零到多条消息"
+/>
+
+查询结果进了 Node，每一列变成什么 JavaScript 值，由驱动 `pg` 决定：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/types.ts" region="types"
+```
+
+`值::类型` 是 PostgreSQL 的类型转换，把左边的值转成右边的类型，后面示例里的 `$1::text`、`unnest($1::text[])` 也是它。`(VALUES (1), (2), (3)) AS t(x)` 临时造出 3 行、一列 `x`，让 `count(*)` 有东西可数。
+
+```bash
+cd lessons/stage-2/2-9-sql-postgresql
+node examples/types.ts
+```
+
+```text title="运行输出（第 ①② 幕）"
+① 查询结果里每一列在 JavaScript 里的类型
+   integer_col      number  42
+   bigint_col       string  "9007199254740993"
+   count_col        string  "3"
+   numeric_col      string  "19.90"
+   timestamptz_col  Date    2026-01-02T03:04:05.678Z
+   jsonb_col        object  {"n":1,"tags":["a"]}
+   uuid_col         string  "8ce6c1a9-ab16-424c-8d35-78e1586d88dc"
+② bigint 为什么不转成 number
+   数据库里的值：9007199254740993
+   转成 number： 9007199254740992（超过 2^53 之后，相邻的整数 number 表示不了）
+```
+
+- `bigint`（8 字节整数）和 `count(*)` 的结果是字符串：它们可能超过 `Number.MAX_SAFE_INTEGER`，`pg` 不替你丢精度。确定不会超的，自己 `Number(...)`。
+- `numeric`（精确小数，常用来存金额）也是字符串：转成 `number` 会变成二进制浮点数，`0.1 + 0.2` 的问题又回来了。
+- `jsonb` 被解析成对象。它不保留键的顺序和重复的键，上面的 `tags` 和 `n` 换了位置，见 [PostgreSQL 文档：JSON 类型](https://www.postgresql.org/docs/current/datatype-json.html)。
+- `timestamptz` 变成 `Date`。仓储对外用 ISO 字符串，所以读出来要 `toISOString()`。
+
+时间为什么一律存 `timestamptz`：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/types.ts" region="timestamp"
+```
+
+```text title="运行输出（第 ③ 幕，Node 进程的时区是 Asia/Shanghai）"
+③ 同一个 UTC 时间分别存进 timestamptz 和 timestamp，再读回来
+   Node 进程的时区：Asia/Shanghai
+   timestamptz 读回：2026-01-02T03:04:05.678Z
+   timestamp   读回：2026-01-01T19:04:05.678Z
+   连接的时区设成 UTC          ，数据库把 timestamptz 显示成 2026-01-02 03:04:05.678+00
+   连接的时区设成 Asia/Shanghai，数据库把 timestamptz 显示成 2026-01-02 11:04:05.678+08
+```
+
+`timestamptz` 存的是一个确定的时刻（内部按 UTC 存），显示时才按连接的时区换算，读回来还是同一个时刻。`timestamp` 只存「年月日时分秒」，不知道是哪个时区的：写进去时末尾的 `Z` 被丢掉，读回来时 `pg` 只好按 Node 进程的时区去理解，于是差了 8 小时。你的机器在别的时区，差的小时数也不同。见 [PostgreSQL 文档：日期时间类型](https://www.postgresql.org/docs/current/datatype-datetime.html)。
+
+### 约束：最后一道防线
+
+服务层已经检查过标题长度，数据库为什么还要管？因为写数据的不只有这一段代码：别的接口、后台脚本、手工修数据、几年后接手的人。**约束**是写在表结构里的规则，任何人、任何代码写入都要满足，违反时整条语句失败。
+
+| 约束 | 写法 | 管什么 | 违反时的错误码 |
+| --- | --- | --- | --- |
+| 主键 | `primary key` | 每行一个不重复、不为空的编号 | 23505 |
+| 非空 | `not null` | 这一列必须有值 | 23502 |
+| 检查 | `check (条件)` | 取值满足条件 | 23514 |
+| 外键 | `references 表 (列)` | 引用的那一行必须存在 | 23503 |
+| 唯一 | `unique` | 这一列（或几列）的值不重复 | 23505 |
+
+错误码是 [SQLSTATE](https://www.postgresql.org/docs/current/errcodes-appendix.html)，5 个字符，各版本、各种语言的驱动都一样。程序判断错误看它，不要去匹配报错原文。下面的示例用参考答案的表结构，逐个试违反约束的写入：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/constraints.ts" region="attempts"
+```
+
+```text title="node examples/constraints.ts"
+① 合规的数据
+   新建会话 ses_1：成功
+   给 ses_1 加一条消息：成功
+② 违反约束的数据
+   主键重复：23505 duplicate key value violates unique constraint "sessions_pkey"
+   非空：owner_id 为 NULL：23502 null value in column "owner_id" of relation "sessions" violates not-null constraint
+   检查：标题只有空格：23514 new row for relation "sessions" violates check constraint "sessions_title_check"
+   检查：role 是 system：23514 new row for relation "messages" violates check constraint "messages_role_check"
+   外键：会话不存在：23503 insert or update on table "messages" violates foreign key constraint "messages_session_id_fkey"
+③ 删除会话，消息跟着删除（on delete cascade）
+   删除 ses_1 之后 messages 还剩 0 行
+```
+
+外键默认不许删除还被引用的行；写了 `on delete cascade`，删除会话时连带删除它的消息。
+
+编号为什么用 `ses_` 开头的随机字符串，而不用数据库自增的整数：自增编号是连续的，别人改一个数字就能猜到别人的会话编号，还能从编号推算出你有多少用户；随机编号猜不到，在哪台机器上生成都不会重复。2.19 的规格也是这样约定的。
+
+### 增删改查和执行顺序
+
+SQL 的四种基本语句：`INSERT` 插入、`SELECT` 查询、`UPDATE` 修改、`DELETE` 删除。关键字不区分大小写，本课的 `schema.sql` 用小写，代码里的查询用大写，只是习惯。
+
+两张表的数据要放在一起看时用**连接**（join）：按条件把两张表的行配成对。
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/queries.ts" region="join"
+```
+
+```text title="node examples/queries.ts（第 ①② 幕）"
+① 内连接（JOIN）：只留下两边都对得上的行，没有消息的 ses_b 不见了
+   {"id":"ses_a","message_id":"msg_1"}
+   {"id":"ses_a","message_id":"msg_2"}
+② 左连接（LEFT JOIN）：左边的行全部保留，对不上的那一边是 NULL
+   {"id":"ses_a","message_id":"msg_1"}
+   {"id":"ses_a","message_id":"msg_2"}
+   {"id":"ses_b","message_id":null}
+```
+
+**分组**（`GROUP BY`）把同一组的行合成一行，配合 `count`、`max` 这类聚合函数用；`HAVING` 在分组之后再筛选：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/queries.ts" region="group"
+```
+
+```text title="node examples/queries.ts（第 ③④ 幕）"
+③ 分组（GROUP BY）：每个会话一行。count(m.id) 不数 NULL，count(*) 数行
+   {"id":"ses_a","messages":"2","rows":"2"}
+   {"id":"ses_b","messages":"0","rows":"1"}
+   {"id":"ses_c","messages":"1","rows":"1"}
+④ HAVING 在分组之后筛选：只要有消息的会话
+   {"id":"ses_a","messages":"2"}
+   {"id":"ses_c","messages":"1"}
+```
+
+一条 `SELECT` 的书写顺序和执行顺序不一样。按 [PostgreSQL 文档](https://www.postgresql.org/docs/current/sql-select.html)的描述，逻辑上依次是：
+
+```text
+FROM / JOIN → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT
+```
+
+所以 `WHERE` 里不能用 `SELECT` 里起的别名，也不能用聚合函数（那时还没分组），筛选分组要用 `HAVING`；`ORDER BY` 在 `SELECT` 之后，可以用别名。这是逻辑顺序，数据库实际怎么执行由它自己优化，结果和按这个顺序执行一样。
+
+### NULL：不知道
+
+`NULL` 表示「没有值、不知道」，不是空字符串，也不是 0。和它比较的结果还是「不知道」，`WHERE` 只留下结果为真的行：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/queries.ts" region="null"
+```
+
+```text title="node examples/queries.ts（第 ⑤～⑦ 幕）"
+⑤ 和 NULL 比较，结果是 NULL（未知）；判断要用 IS NULL
+   {"NULL = NULL":null,"NULL <> 'a'":null,"NULL IS NULL":true,"coalesce":"默认值"}
+⑥ 找没有消息的会话，写成 m.id = NULL：WHERE 只留下结果为真的行
+   （没有行）
+⑦ 写成 m.id IS NULL
+   {"id":"ses_b"}
+```
+
+`NULL <> 'a'` 也不是真：写 `WHERE role <> 'user'` 时，`role` 为 `NULL` 的行同样被排除。`coalesce(a, b)` 取第一个不是 `NULL` 的值，后面「最近活跃」的排序会用到。见 [PostgreSQL 文档：比较运算](https://www.postgresql.org/docs/current/functions-comparison.html)。
+
+### 每组取最新一条
+
+回到开头的需求：每个会话带上最后一条消息。三种写法：
+
+<Figure
+  name="stage-2/2-9-sql-postgresql/latest-per-group"
+  alt="三栏对比图。第一栏逐个查（N+1）：Node 服务先向 PostgreSQL 查 1 次得到 100 个会话，再对每个会话查一次最后一条，共 100 次，合计 101 条 SQL、每条一次网络往返。第二栏窗口函数 row_number：按会话分组，组内按时间从新到旧给消息编号，ses_a 的三条消息编号 1、2、3，ses_b 的两条编号 1、2，只留 rn 等于 1 的行，1 条 SQL，但每条消息都要参与编号。第三栏 LEFT JOIN LATERAL：sessions 的每一行执行一次子查询，子查询 WHERE session_id = s.id ORDER BY created_at DESC LIMIT 1，能引用 s.id，1 条 SQL，没有消息的会话也保留，有合适的索引时每次只读一行。"
+  caption="图 2　每组取最新一条：逐个查、窗口函数、LATERAL"
+/>
+
+逐个查最直观，也是最常见的性能问题，叫 **N+1**：1 次查列表，再为列表里的 N 项各查一次。
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/latest-per-group.ts" region="n-plus-one"
+```
+
+**窗口函数**在不合并行的前提下，按分组给每行算一个值。`row_number() OVER (PARTITION BY session_id ORDER BY created_at DESC, id DESC)` 在每个会话内部按时间从新到旧编号，1 号就是最后一条：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/latest-per-group.ts" region="window"
+```
+
+**LATERAL** 让 `FROM` 里的子查询引用它左边那张表当前这一行的列：对每个会话执行一次「按时间倒序取 1 条」。用 `LEFT JOIN`，没有消息的会话也留下：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/latest-per-group.ts" region="lateral"
+```
+
+```text title="node examples/latest-per-group.ts（用时取决于机器）"
+逐个查（N+1）：发出 101 条 SQL，用时 14.0 毫秒，得到 100 行
+窗口函数：发出 1 条 SQL，用时 0.5 毫秒，得到 100 行
+LATERAL：发出 1 条 SQL，用时 2.2 毫秒，得到 100 行
+三种写法的结果完全相同，节选：[{"id":"ses_089","last_message":"msg_089_5"},{"id":"ses_090","last_message":"msg_090_5"},{"id":"ses_091","last_message":null},{"id":"ses_092","last_message":null}]
+```
+
+这里数据库就在本机，一次往返不到 0.1 毫秒；数据库在另一台机器上时，每次往返通常要零点几到几毫秒，101 次就是几十到上百毫秒。窗口函数要给每条消息都编号，消息多了算得多；LATERAL 每个会话只要一条，等 2.10 给消息表加上合适的索引，每次子查询只读一行。本节的 `listWithLastMessage` 用 LATERAL。
+
+### 参数化查询与 SQL 注入
+
+把用户给的值直接拼进 SQL 字符串，值里的引号就会结束字符串，后面的内容变成 SQL 的一部分。这叫 **SQL 注入**。下面在一个临时库里真的注入一次：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/injection.ts" region="concat"
+```
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/injection.ts" region="attacks"
+```
+
+```text title="node examples/injection.ts（第 ①② 幕）"
+① 拼字符串，输入 ses_none' OR '1'='1
+   拼出来的 SQL：SELECT id, content FROM messages WHERE session_id = 'ses_none' OR '1'='1' ORDER BY id
+   查到：我的消息、别人的秘密
+② 拼字符串，输入 ses_none'; DELETE FROM messages; --
+   拼出来的 SQL：SELECT id, content FROM messages WHERE session_id = 'ses_none'; DELETE FROM messages; --' ORDER BY id
+   查到：（没有）
+   messages 表还剩 0 行
+```
+
+第 ① 幕，条件变成了「编号等于 ses_none，或者 1 等于 1」，所有人的消息都查了出来。第 ② 幕，分号结束了查询，后面跟了一条 `DELETE`，`--` 把剩下的引号注释掉，整张表被清空。
+
+**参数化查询**把 SQL 和值分开发给数据库：SQL 里用 `$1`、`$2` 占位，值放在第二个参数里。数据库先把 SQL 解析好，值只会被当成值，不会再被解析成 SQL：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/injection.ts" region="params"
+```
+
+```text title="node examples/injection.ts（第 ③④ 幕）"
+③ 参数化查询，同样两个输入
+   输入 ses_none' OR '1'='1，查到：（没有）
+   输入 ses_none'; DELETE FROM messages; --，查到：（没有）
+   messages 表还剩 2 行
+④ 参数化查询里塞两条语句会怎样
+   42601 cannot insert multiple commands into a prepared statement
+```
+
+带参数时 `pg` 用的是另一种通信方式（扩展查询协议），一次只能有一条语句，第 ④ 幕的两条语句直接报错。不带参数时一个字符串里可以写多条语句，这正是第 ② 幕能得逞的原因。
+
+所有来自外部的值都用占位符传。表名、列名、`ORDER BY` 的方向不能用占位符，它们只能从代码里写死的几个选项里选，不能直接用请求里的字符串。见 [node-postgres 文档：参数化查询](https://node-postgres.com/features/queries#parameterized-query)和 [OWASP：防 SQL 注入](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html)。
+
+### 连接和连接池
+
+程序和 PostgreSQL 之间的一条**连接**，是一条 TCP 连接加上服务端为它单独起的一个进程（[PostgreSQL 文档](https://www.postgresql.org/docs/current/connect-estab.html)称为「一个用户一个进程」）。建立连接要握手、验证密码、起进程，比执行一条简单查询慢得多：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/pool.ts" region="cost"
+```
+
+```text title="node examples/pool.ts（第 ① 幕，数字取决于机器）"
+① 200 次查询：每次新建连接 vs 从连接池借
+   每次新建连接：477 毫秒
+   从连接池借：  13 毫秒
+   这个实例最多同时接受 100 条连接
+```
+
+而且服务端能接受的连接数有上限（`max_connections`，默认 100）。每个请求新建一条连接，慢不说，并发一高就会被拒绝。
+
+**连接池**事先开好几条连接反复用：要查询时借一条，用完还回去，借不到就排队。`pg` 的 `Pool` 默认最多 10 条。`pool.query(...)` 自己借、自己还，单条查询用它就行。要在**同一条连接**上连着执行几条语句时（后面 2.10 的事务就是这样），才用 `pool.connect()` 借一条，用完调用 `client.release()` 还回去。和 PHP 对照：PHP 每个请求结束时连接随进程一起清理；Node 进程长期存活，借出去不还的连接一直占着。
+
+借了不还会怎样：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/pool.ts" region="leak"
+```
+
+```text title="node examples/pool.ts（第 ② 幕）"
+② 连接池最多 2 条连接，出错时没把连接还回去
+   第 1 次查询出错（除以零）
+   第 2 次查询出错（除以零）
+   池里共 2 条连接，空闲 0 条，排队等连接的 0 个
+   第 3 次查询：等了 2 秒还没借到连接；池里共 2 条连接，空闲 0 条，排队等连接的 1 个
+```
+
+没有报错，也没有超时，后面的查询就这样一直排队。线上看到的现象是：服务跑一阵子后所有接口都卡住，重启就好。`pg` 的 `Pool` 有 `connectionTimeoutMillis` 选项，设了之后排队超时会报错，至少能看到问题。
+
+连接出了错，还能不能还回去？下面让服务端断开一条借出去的连接，查询失败后马上还回去：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/pool.ts" region="broken"
+```
+
+```text title="node examples/pool.ts（第 ③ 幕）"
+③ 连接被服务端断开，查询失败之后马上还回池里
+   release(false)，下一个查询：失败（read ECONNRESET）
+   release(true)，下一个查询：成功
+```
+
+`release()` 时连接池会检查这条连接还能不能用，能用才放回去。可是查询刚失败的那一刻，`pg` 可能还没处理到连接断开的事件，连接看上去还是好的，于是被放回池里，下一个借到它的查询失败（报错原文因系统而异）。`release(true)`（或传入一个错误）让连接池直接销毁这条连接，下次借的时候再新建。所以出错时传 `true` 更稳妥：代价只是重建一条连接。见 [node-postgres 文档：连接池](https://node-postgres.com/apis/pool)。
+
+### 游标分页
+
+会话列表一页一页地取。用 `OFFSET` 翻页，第 2 页就是「跳过前 3 行再取 3 行」：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/pagination.ts" region="offset"
+```
+
+用**游标**翻页，第 2 页是「排在上一页最后一条之后的 3 行」：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/pagination.ts" region="keyset"
+```
+
+`(updated_at, id) < ($1, $2)` 是按顺序比较两列：先比 `updated_at`，相等时再比 `id`，和 `ORDER BY updated_at DESC, id DESC` 的顺序一致。翻页中途来了一个新会话：
+
+```text title="node examples/pagination.ts"
+第 1 页：ses_06 ses_05 ses_04
+（这时用户新建了会话 ses_07，它排在最前面）
+第 2 页，OFFSET 3：ses_04 ses_03 ses_02
+第 2 页，游标（ses_04 之后）：ses_03 ses_02 ses_01
+```
+
+新会话把所有行往后挤了一位，`OFFSET 3` 跳过的是 ses_07、ses_06、ses_05，ses_04 第二次出现；删掉一行时则会漏掉一行。游标记的是位置，不受前面插入和删除的影响。另外，`OFFSET 10000` 也要先数过前一万行，翻得越深越慢。
+
+2.7 定下的游标是上一页最后一条的 `{ updatedAt, id }` 编码成的字符串，`decodeCursor` 把它解回来，格式不对时返回 `null`，由服务层报 400。
+
+还有一处细节：「时间相同按 `id` 从大到小」要和 JavaScript 比较字符串的结果一致（2.7 的约定测试就是这样检查的）。文本怎么排序取决于列的**排序规则**（collation），库的默认排序规则是建库时定的：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/collation.ts" region="collation"
+```
+
+```text title="node examples/collation.ts"
+JavaScript 从大到小：ses_a ses__y ses_B ses_0 ses_-x
+id text             从大到小：ses_B ses_a ses_0 ses_-x ses__y
+id text collate "C" 从大到小：ses_a ses__y ses_B ses_0 ses_-x
+```
+
+按英语习惯排序时忽略大小写和标点，和 JavaScript 不一致；`collate "C"` 按字符的编码逐字节比较，对只含 ASCII 字符的编号，结果和 JavaScript 一样。课程工具起的实例默认就是 C，你自己装的库多半不是。所以 `schema.sql` 在编号列上直接写 `collate "C"`，排序、比较游标、建在这一列上的索引都按它来，不依赖库的默认值。见 [PostgreSQL 文档：排序规则](https://www.postgresql.org/docs/current/collation.html)。
+
+## 动手写
+
+练习有三个文件：
+
+- `schema.sql`：建表语句，判题和示例在一个空库里执行它。
+- `src/pg-session-repository.ts`：用 `pg` 实现 2.7 的 `SessionRepository`，另加 `listWithLastMessage`。
+- `src/db.ts`：`withClient`，借一条连接执行一段代码。
+
+`src/domain.ts`、`src/session-repository.ts`、`src/cursor.ts` 原样来自 2.7，不用改。`listWithLastMessage` 的返回类型已经定义好：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/steps/step1/src/pg-session-repository.ts" region="summary"
+```
+
+起始代码已经写好了行到对象的转换，`create` 和 `get` 也写好了，可以照着写其余的方法：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/steps/step1/src/pg-session-repository.ts" region="rows"
+```
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/steps/step1/src/pg-session-repository.ts" region="create-get"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.9" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.9" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（7 条）：
+  ✗ PostgreSQL 版仓储通过 2.7 的全部约定检查
+  ✗ 数据库拒绝空白标题、超过 60 个字符的标题和不认识的角色
+  ✗ 给不存在的会话加消息会被拒绝；删除会话时它的消息一起删除
+  ✗ 标题、内容和编号里带引号、分号时原样存取，不会被当成 SQL 执行
+  ✗ listWithLastMessage 给每个会话带上最后一条消息，按最近活跃从新到旧排列
+  ✗ listWithLastMessage 只发 1 条 SQL，会话再多也一样
+  ✗ 查询出错后连接还回池里，之后的查询不会卡住
+```
+
+判题会起一个临时的 PostgreSQL，每条要求用一个新建的空库，先执行你的 `schema.sql`，再调用你的代码，最后删库。第一条要求就是 2.7 的约定测试：14 项检查，内存版、SQLite 版、PostgreSQL 版都要满足，没满足的会逐项列出。
+
+### 第 1 步：给表加上约束，借了连接一定还
+
+起始的 `schema.sql` 只有列和类型。在 `title`、`role` 两列加上检查约束，在 `messages.session_id` 上加外键，整个文件改成：
+
+```sql file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/steps/step1/schema.sql"
+```
+
+- `length(btrim(title)) between 1 and 60`：`btrim` 去掉首尾空白，只有空格的标题长度为 0，被拒绝。不去空白的话，`'   '` 的长度是 3，能写进去。
+- `role in ('user', 'assistant')`：只能是这两个值之一。
+- `references sessions (id) on delete cascade`：消息的 `session_id` 必须是存在的会话；会话删除时，它的消息一起删除。
+
+再看 `src/db.ts`。起始代码的 `withClient` 在 `work` 成功之后才 `release`：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/starter/src/db.ts" region="with-client"
+```
+
+`work` 抛错时 `client.release()` 不会执行，连接再也回不到池里。用下面的代码替换整个 `withClient`：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/steps/step1/src/db.ts" region="with-client"
+```
+
+- `finally` 不论成功还是抛错都会执行，连接一定会还回去。
+- 出错时 `release(true)`：连接可能已经断了，让连接池销毁它，见原理里 `node examples/pool.ts` 的第 ③ 幕。只写 `client.release()` 也能通过这条要求，出错时的连接交给连接池自己判断。
+- `return await work(client)`：要 `await`，`work` 抛错才会在 `try` 里被接住；直接 `return work(client)` 的话，`finally` 会在 `work` 结束之前就执行，连接提前还了回去。
+
+判题结果：7 条中满足 3 条，新满足的是：
+
+- 数据库拒绝空白标题、超过 60 个字符的标题和不认识的角色
+- 给不存在的会话加消息会被拒绝；删除会话时它的消息一起删除
+- 查询出错后连接还回池里，之后的查询不会卡住
+
+前两条直接用 SQL 往表里写数据，不经过仓储，检查的是表结构本身。
+
+### 第 2 步：实现仓储的基本方法
+
+在 `createPgSessionRepository` 返回的对象里，用下面的代码替换 `rename`、`addMessage`、`listMessages` 三个方法：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/steps/step2/src/pg-session-repository.ts" region="rename-messages"
+```
+
+- 所有值都用 `$1`、`$2` 传，不拼进 SQL。
+- `rename` 看 `rowCount`：改到 1 行说明会话存在，返回 `true`；0 行说明不存在。
+- `addMessage` 不自己检查会话在不在：外键会让 `INSERT` 失败（23503），错误原样抛给调用方，服务层再按 2.8 的错误模型转成对外的错误。先查再插还会多一次往返，而且查完到插入之间会话可能被删掉。
+- `listMessages` 的排序是 `created_at, id`：时间相同的两条消息也有确定的顺序。
+
+再用下面的代码替换 `listByOwner`，并在文件开头加上一行导入 `import { decodeCursor } from './cursor.ts';`：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/examples/steps/step2/src/pg-session-repository.ts" region="list-by-owner"
+```
+
+- 没有游标时取第一页；有游标时只取排在游标之后的。
+- 比较和排序都同时用 `updated_at` 和 `id`。只写 `updated_at < $2` 的话，和游标同一时刻的其他会话会被跳过。
+- 仓储收到的游标一定是合法的（2.7 的约定），所以这里不处理 `decodeCursor` 返回 `null` 的情况，当成第一页。
+
+判题结果：7 条中满足 5 条，新满足的是：
+
+- PostgreSQL 版仓储通过 2.7 的全部约定检查
+- 标题、内容和编号里带引号、分号时原样存取，不会被当成 SQL 执行
+
+### 第 3 步：一条 SQL 取出会话和最后一条消息
+
+在 `createPgSessionRepository` 的上面加上查询语句和行的类型：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/solution/src/pg-session-repository.ts" region="list-with-last-message-sql"
+```
+
+再用下面的代码替换 `listWithLastMessage`：
+
+```ts file="../../../../lessons/stage-2/2-9-sql-postgresql/solution/src/pg-session-repository.ts" region="list-with-last-message"
+```
+
+- `LEFT JOIN LATERAL ... ON true`：每个会话都留下，没有消息的那几列是 `NULL`。写成 `JOIN LATERAL`，没有消息的会话就不见了。
+- 子查询的排序 `created_at DESC, id DESC` 和 `listMessages` 正好相反，第一条就是 `listMessages` 的最后一条。
+- 外层按 `coalesce(m.created_at, s.updated_at)` 排：有消息看最后一条消息的时间，没有消息看会话的 `updated_at`。
+- 列名加 `m_` 前缀，免得和会话的 `id`、`created_at` 重名。`SummaryRow` 写成两种情况的联合：`m_id` 为 `NULL` 时其余三列也是 `NULL`，判断了 `m_id` 之后 TypeScript 就知道其余三列都有值。
+
+判题结果：7 条全部满足，新满足的是：
+
+- listWithLastMessage 给每个会话带上最后一条消息，按最近活跃从新到旧排列
+- listWithLastMessage 只发 1 条 SQL，会话再多也一样
+
+判题怎么数 SQL：它在连接池上记下你的代码发出的每一条语句，调用 `listWithLastMessage` 前后各数一次。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 7 |
+| 第 1 步 | 检查约束；外键和级联删除；出错时归还连接 | 3 / 7 |
+| 第 2 步 | 约定测试；引号和分号 | 5 / 7 |
+| 第 3 步 | 最后一条消息；只发 1 条 SQL | 7 / 7 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.9 --mine" />
+
+示例用你的 `schema.sql` 建表、灌入示例数据，再用你的 `listWithLastMessage` 列出 user_1 的会话，最后打印连接地址，实例一直运行到你按 Ctrl+C。参考答案的输出：
+
+```text title="pnpm lesson demo 2.9 输出（参考答案，节选）"
+② 用 listWithLastMessage 列出 user_1 的会话（按最近活跃）
+   五一去哪玩　　　　　　　 最后一条：2026-04-27T21:00:15.000Z 第一天到达后先去……
+   番茄炒蛋怎么做　　　　　 最后一条：2026-04-22T12:00:12.000Z 先炒蛋，盛出来，再炒番茄
+   《置身事内》读书笔记　　 最后一条：2026-04-21T09:00:40.000Z 第一章讲的是地方政府的……
+```
+
+「读书笔记」的 `updated_at` 是 4 月 25 日（改过名），但它的最后一条消息在 4 月 21 日，所以排在最后。实例运行期间，可以在另一个终端用示例打印的命令试本节的 SQL，比如：
+
+```bash
+node lessons/stage-2/2-9-sql-postgresql/examples/sql.ts '<连接地址>' "SELECT s.id, count(m.id) FROM sessions s LEFT JOIN messages m ON m.session_id = s.id GROUP BY s.id"
+```
+
+## 常见错误
+
+<Callout type="warning" title="只有空格的标题存进了数据库">
+  检查约束写成了 `length(title) between 1 and 60`。`'   '` 的长度是 3，满足条件。要先 `btrim` 再算长度，和服务层「去掉首尾空白后 1～60 个字符」的规则一致。判题会直接用 SQL 插入只有空格的标题。
+</Callout>
+
+<Callout type="warning" title="删除会话时报 23503，说还有消息引用它">
+  外键只写了 `references sessions (id)`。默认不许删除还被引用的行，要写 `on delete cascade`，删除会话时连带删除它的消息。
+</Callout>
+
+<Callout type="warning" title="标题里带一个单引号，改名就报语法错误">
+  把值拼进了 SQL 字符串。单引号结束了字符串字面量，剩下的部分被当成 SQL 解析；换成精心构造的输入，就能查出别人的数据或删表。所有值都用 `$1`、`$2` 传。运行 `node examples/injection.ts` 可以看到真的注入成功是什么样。
+</Callout>
+
+<Callout type="warning" title="listWithLastMessage 列出 30 个会话，发了 31 条 SQL">
+  先查会话，再在循环里逐个查最后一条消息，这是 N+1。数据库在另一台机器上时，每条都要一次网络往返。用 `LEFT JOIN LATERAL` 或窗口函数在一条 SQL 里取出来。判题输出会写出发了几条 SQL。
+</Callout>
+
+<Callout type="warning" title="没有消息的会话在列表里不见了">
+  写成了 `JOIN LATERAL` 或者普通的 `JOIN`。内连接只留下两边都对得上的行，没有消息的会话对不上任何一条消息。要用 `LEFT JOIN`。
+</Callout>
+
+<Callout type="warning" title="服务跑一阵子后所有查询都卡住，重启就好">
+  某处 `pool.connect()` 借了连接，出错时没有 `release`，连接池的连接被一条条耗光，后面的查询永远在排队。`release` 放进 `finally`。运行 `node examples/pool.ts` 的第 ② 幕可以看到这个现象。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`SELECT count(*) AS n FROM messages` 用 pg 执行，`result.rows[0].n` 是什么？"
+  options={['数字 3', '字符串 "3"', 'BigInt 3n', '取决于表里有多少行：少时是数字，多时是字符串']}
+  answer={2}
+  explanation="count 的结果类型是 bigint，pg 把 bigint 一律转成字符串，因为它可能超过 Number.MAX_SAFE_INTEGER。pg 不会按值的大小切换类型，也不会默认转成 BigInt；需要数字时自己 Number(...)。"
+/>
+
+<Quiz
+  type="single"
+  question="一张表的 `created_at` 列是 `timestamp`（不带时区）。服务 A 运行在时区为 UTC 的机器上，写入 `new Date('2026-01-02T03:04:05Z')`；服务 B 运行在 Asia/Shanghai 时区，读出这一行。B 读到的 Date 的 `toISOString()` 是什么？"
+  options={['2026-01-02T03:04:05.000Z', '2026-01-02T11:04:05.000Z', '2026-01-01T19:04:05.000Z', '读不出来，pg 会报错']}
+  answer={3}
+  explanation="timestamp 只存「年月日时分秒」。A 写入时按自己的时区得到 03:04:05；B 读出时把 03:04:05 当成上海时间，换成 UTC 是前一天 19:04:05。用 timestamptz 存的是确定的时刻，两边读出来一样。11:04:05 是把方向弄反了。"
+/>
+
+<Quiz
+  type="single"
+  question="`SELECT id FROM sessions WHERE title <> '周报'`。表里有 3 行，标题分别是 '周报'、'旅行'、NULL。返回几行？"
+  options={['3 行', '2 行', '0 行', '1 行']}
+  answer={4}
+  explanation="NULL <> '周报' 的结果是 NULL（未知），不是真，WHERE 只留下结果为真的行，所以只有 '旅行' 那一行。选 2 行是把 NULL 当成了「不等于周报」。要包含它得写 title IS DISTINCT FROM '周报' 或 title IS NULL OR title <> '周报'。"
+/>
+
+<Quiz
+  type="single"
+  question="会话列表用 `ORDER BY updated_at DESC, id DESC LIMIT 20 OFFSET 20` 取第 2 页。用户看第 1 页时，另一个标签页新建了一个会话。第 2 页会怎样？"
+  options={['第 1 页的最后一条在第 2 页又出现一次', '和没有新会话时完全一样', '第 2 页少了一条，第 1 页的最后一条被漏掉', '数据库检测到数据变化，报错']}
+  answer={1}
+  explanation="新会话排在最前面，所有行往后挤了一位，跳过 20 行之后的第一行是原来的第 20 行，也就是第 1 页的最后一条。漏掉一行发生在翻页中途有行被删除的时候。用游标翻页，按位置而不是按行数，不受插入和删除影响。"
+/>
+
+<Quiz
+  type="single"
+  question="一个仓储方法先用 replaceAll 把标题里的单引号全部删掉，再把它拼进 `WHERE title = '...'`，作者说「去掉了单引号，就结束不了字符串，安全了」。这种做法的问题是什么？"
+  options={['没有问题：PostgreSQL 的字符串字面量只能用单引号结束，去掉单引号之后值里的任何字符都只会被当成文本', '性能问题：拼出来的 SQL 每次都不一样，数据库每次都要重新解析和规划，所以应改用存储过程', '带单引号的合法标题被改掉了；安全只靠「这里恰好用单引号括起来」，值放在不加引号的位置（如 LIMIT 后面）时这招就不管用', 'replaceAll 是多余的：pg 的 query 发送前会对整段 SQL 文本调用 escapeLiteral，单引号已经被转义过了']}
+  answer={3}
+  explanation="过滤字符的做法依赖值所在的位置：这里值在单引号里，删掉单引号确实结束不了字符串，可是像 It's 这样的合法标题也被改掉了，存进去和查出来都不对；同样的过滤用在不加引号的位置（LIMIT 后面、数字比较）就挡不住 1; DELETE FROM messages 这类输入。参数化查询让值根本不经过 SQL 解析，不用去猜哪些字符危险。pg 不会改动你拼好的 SQL 文本。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些写法能做到：连接在 work 结束之后才还，work 成功或抛错都会还？（c 是 await pool.connect() 借到的连接）"
+  options={['const r = await work(c); c.release(); return r;', 'try { return await work(c); } finally { c.release(); }', 'try { return work(c); } finally { c.release(); }', 'let failed = false; try { return await work(c); } catch (e) { failed = true; throw e; } finally { c.release(failed); }']}
+  answer={[2, 4]}
+  explanation="第二种和第四种：finally 等 await 的 work 结束后一定执行，第四种还在出错时让连接池销毁连接。第一种 work 抛错时跳过了 release。第三种没有 await：return 一个还没结束的 Promise，finally 立刻执行，连接在 work 还在用的时候就被还了回去，别的请求可能借到同一条连接。"
+/>
+
+<Quiz
+  type="single"
+  question="`listWithLastMessage` 用 `FROM sessions s JOIN LATERAL (SELECT ... LIMIT 1) m ON true`。一个用户有 5 个会话，其中 2 个还没有消息。返回几项？"
+  options={['5 项，没有消息的 lastMessage 是 null', '3 项', '2 项', '报错：LATERAL 只能和 LEFT JOIN 一起用']}
+  answer={2}
+  explanation="LATERAL 子查询对没有消息的会话返回 0 行，内连接（JOIN）只留下对得上的行，这 2 个会话被丢掉，剩 3 项。要保留它们得写 LEFT JOIN LATERAL ... ON true。LATERAL 也可以和普通 JOIN、CROSS JOIN 一起用，不会报错。"
+/>
+
+## 练习
+
+在 `workspace/2.9/` 里按「动手写」完成 `schema.sql`、`src/pg-session-repository.ts` 和 `src/db.ts`。判题会检查 7 条要求：
+
+- PostgreSQL 版仓储通过 2.7 的全部约定检查
+- 数据库拒绝空白标题、超过 60 个字符的标题和不认识的角色
+- 给不存在的会话加消息会被拒绝；删除会话时它的消息一起删除
+- 标题、内容和编号里带引号、分号时原样存取，不会被当成 SQL 执行
+- listWithLastMessage 给每个会话带上最后一条消息，按最近活跃从新到旧排列
+- listWithLastMessage 只发 1 条 SQL，会话再多也一样
+- 查询出错后连接还回池里，之后的查询不会卡住
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.9" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.9" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.9" />
+
+<Note>判题要先启动一个临时的 PostgreSQL，本机安装的通常一两秒，Docker 第一次要下载镜像。最慢的一条要求（连接没归还时）每次借连接最多等 3 秒才判为不通过。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `listWithLastMessage` 加上翻页：游标该记哪几个值？提示：排序的依据是 `coalesce(m.created_at, s.updated_at)`，不是某一列。
+2. 用 `row_number()` 窗口函数重写 `listWithLastMessage`，在示例数据上比较两种写法的结果是否相同。
+
+## 小结
+
+- 表的列和类型事先定好。`pg` 把 `bigint`、`numeric` 转成字符串，`timestamptz` 转成 `Date`，`jsonb` 解析成对象。时间一律存 `timestamptz`。
+- 约束是最后一道防线：主键、非空、检查、外键、唯一。违反时整条语句失败，用错误码（23505、23502、23514、23503）判断是哪一种。
+- `SELECT` 的逻辑顺序是 `FROM → WHERE → GROUP BY → HAVING → SELECT → ORDER BY → LIMIT`。和 `NULL` 比较的结果是未知，要用 `IS NULL`。
+- 每组取最新一条：逐个查是 N+1；窗口函数和 `LEFT JOIN LATERAL` 都只要一条 SQL。
+- 值一律用 `$1`、`$2` 传。拼字符串会被注入，过滤字符挡不住。
+- 连接贵、数量有上限，用连接池复用。自己借的连接在 `finally` 里还；出错时 `release(true)` 让连接池销毁它。
+- 列表用游标分页：按「上一页最后一条的位置」取，排序和比较都带上唯一的 `id`。编号列用 `collate "C"`，排序和 JavaScript 一致。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'PostgreSQL 文档：教程（SQL 入门）', href: 'https://www.postgresql.org/docs/current/tutorial-sql.html' },
+    { title: 'PostgreSQL 文档：约束', href: 'https://www.postgresql.org/docs/current/ddl-constraints.html' },
+    { title: 'PostgreSQL 文档：日期时间类型', href: 'https://www.postgresql.org/docs/current/datatype-datetime.html' },
+    { title: 'PostgreSQL 文档：LATERAL 子查询', href: 'https://www.postgresql.org/docs/current/queries-table-expressions.html#QUERIES-LATERAL' },
+    { title: 'PostgreSQL 文档：窗口函数教程', href: 'https://www.postgresql.org/docs/current/tutorial-window.html' },
+    { title: 'PostgreSQL 文档：错误码', href: 'https://www.postgresql.org/docs/current/errcodes-appendix.html' },
+    { title: 'PostgreSQL 文档：排序规则', href: 'https://www.postgresql.org/docs/current/collation.html' },
+    { title: 'node-postgres 文档：数据类型', href: 'https://node-postgres.com/features/types' },
+    { title: 'node-postgres 文档：连接池', href: 'https://node-postgres.com/features/pooling' },
+    { title: 'OWASP：SQL 注入防护', href: 'https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html' },
+  ]}
+/>

@@ -1,0 +1,737 @@
+---
+lesson: '2.20'
+language: node
+goals:
+  - 说清浏览器连 WebSocket 为什么要用一次性票据，写出「先查来源、再原子地取出票据」的握手检查
+  - 写出按（密钥, 任务）共用上游连接的网关，判断「正在断开时又来了订阅」等三种竞态该怎么处理
+  - 用序号把补发、续传、上游断线和重复缺口都变成「从某个序号之后接着取」
+  - 判断慢客户端什么时候该暂停、什么时候该重新订阅、什么时候该断开，说出 bufferedAmount 和 terminate 各管什么
+  - 说清多实例之间为什么只拿 Redis 发布订阅当提醒，丢了的通知怎样回上游补
+prerequisites:
+  - '1.5'
+  - '1.11'
+  - '2.5'
+  - '2.12'
+  - '2.14'
+  - '2.15'
+  - '2.19'
+---
+
+<Note>这一节比前面难在：要同时照顾三方的先后顺序（客户端、网关、上游），很多错误只在特定时机出现，正常点几下页面看不出来；判题用了 7 步、49 条要求，还要起两个网关进程和一个临时的 Redis。建议留 6～8 小时，按步骤做，每一步判题通过再往下走。</Note>
+
+## 为什么需要
+
+2.19 的 Agent 服务给每个任务一条 SSE 事件流。工作台真正用起来时，这个做法很快不够用：
+
+- **标签页多了，连接不够。** 1.11 演示过：浏览器对同一个域名的 HTTP/1.1 连接最多同时开 6 个，第 7 个标签页连页面都加载不出来。一个窗口同时看会话列表、正在跑的任务、等待确认的任务，每样一条事件流，两三个窗口就用完了。
+- **别的设备发起的任务看不到。** 手机上发了一个问题，电脑上开着同一个会话，要等刷新才知道多了一个任务。SSE 只能订阅一个已经知道 id 的任务，「会话里多了一个任务」没有地方推。
+- **慢的客户端拖累自己。** 手机信号差，读得比模型生成得慢。2.19 的做法是积压太多就断开让它重连（见 2.19 设计取舍的「慢客户端」），重连靠的是一个任务一条连接。
+
+这节课写一个**实时网关**：客户端只连它，用一条 WebSocket 订阅任意多个主题；网关对上用 SSE 连 Agent 服务，同一个任务被很多人订阅时只连一次上游；会话里多了任务，网关通知订阅这个会话的所有窗口；网关可以开多个实例，实例之间用 Redis 传话。第 5 阶段的工作台、第 8 阶段的桌面端都通过它拿实时数据。
+
+<Figure
+  name="stage-2/2-20-realtime-gateway/architecture"
+  alt="三层结构图。最上层是客户端：浏览器窗口 A（一条 WebSocket，多个订阅）、浏览器窗口 B（订阅同一个会话）、桌面端（不带 Origin 的客户端）。中间一层是网关：网关实例 1（RunFeed 按密钥和任务共用上游，SessionHub 负责会话通知和在线人数）、Redis（票据和会话频道）、网关实例 2。窗口 A、B 连实例 1，标着换票据、握手、订阅三步；桌面端连实例 2。实例 1 指向 Redis，标着 GETDEL 票据和 PUBLISH 通知；Redis 用虚线推给实例 2。两个实例都向下连到最下层的 Agent 服务（2.19），标着 SSE 事件流、发起任务、读会话消息。说明面板写着三件事：同一个域名的 HTTP/1.1 连接有上限，一条 WebSocket 可以订阅很多主题；任务事件的来源、序号、归属都在 Agent 服务，补发续传都回那里按序号取；Redis 发布订阅丢了消息不会重发，只当提醒。"
+  caption="图 1　网关的位置：客户端只连网关，任务事件来自 Agent 服务，Redis 只在实例之间传话"
+/>
+
+<Note>本节命令都在仓库根目录运行；示例在课程目录 `lessons/stage-2/2-20-realtime-gateway` 下用 `node examples/<文件名>.ts` 运行。第 7 步和判题要用 Redis，来源和 2.12 一样：环境变量、本机程序或 Docker，判题自己起临时实例。</Note>
+
+## 规格
+
+规格在 `projects/realtime-gateway/spec/`：`README.md` 写行为，`schemas/` 下的 JSON Schema 写每种消息的字段。工作台和桌面端照它接入，所以每条消息、错误码、关闭码、序号规则都写死了。下面是写代码前要先记住的部分，细节以规格原文为准。
+
+**三个 HTTP 接口和一个握手。** 除了 `/healthz`、`/metrics`，都要带 `Authorization: Bearer <密钥>`，密钥和 Agent 服务的 `API_KEYS` 是同一份。
+
+| 方法与路径 | 作用 |
+| --- | --- |
+| `POST /v1/tickets` | 用密钥换一张票据，30 秒内有效、只能用一次 |
+| `GET /v1/ws?ticket=…` | WebSocket 握手 |
+| `POST /v1/runs` | 发起任务：原样转给 Agent 服务，成功后通知会话 |
+| `GET /metrics` | 连接数、订阅数等指标 |
+
+**两种主题。** `run:<任务 id>` 是一个任务的事件，序号和内容原样来自 Agent 服务；`session:<会话 id>` 是网关自己生成的通知，只有一种事件 `run.created`，序号是这个任务在会话里的位置（第 n 个任务就是 n）。
+
+**客户端发三种消息，网关回七种。**
+
+| 客户端发 | 网关回 |
+| --- | --- |
+| `subscribe { id, topic, last_seq? }` | `subscribed`，然后 `event`；失败时 `error` |
+| `unsubscribe { id }` | `unsubscribed`（`reason: client`） |
+| `ping` | `pong` |
+
+网关还会主动发 `presence`（会话的在线人数）、`unsubscribed`（`reason: ended` 任务结束，或 `upstream_unavailable`）和 `resync_required`（落后太多，请按 `last_seq` 重新订阅）。
+
+**一个订阅的消息顺序。** 先 `subscribed`，然后是序号连续的 `event`，第一个是 `last_seq + 1`；最后至多一条 `unsubscribed` 或 `resync_required`，之后这个编号可以再用。建立失败时只有一条带编号的 `error`。
+
+**错误码。** `invalid_message`、`invalid_topic`、`duplicate_subscription`、`unknown_subscription`、`too_many_subscriptions` 是消息本身的问题；`not_found`、`invalid_cursor`、`upstream_unavailable` 来自上游。握手被拒绝时是 HTTP 响应：403 `forbidden_origin`、401 `invalid_ticket`、503 `service_unavailable`。
+
+**关闭码。** `1001` 网关退出，`1009` 消息超过 64 KiB，`4008` 慢客户端。`4000`～`4999` 是 RFC 6455 留给应用自用的范围（[第 7.4.2 节](https://datatracker.ietf.org/doc/html/rfc6455#section-7.4.2)），`4008` 是本规格自定的。
+
+**配置。** 全部来自环境变量，时间和数量都能调，判题用很短的值。几个要先知道的默认值：
+
+| 变量 | 默认 | 含义 |
+| --- | --- | --- |
+| `TICKET_TTL_MS` | 30000 | 票据有效期 |
+| `HEARTBEAT_MS` | 15000 | 网关发 ping 帧的间隔 |
+| `UPSTREAM_IDLE_MS` | 5000 | 没人订阅后上游连接再留多久 |
+| `RUN_BUFFER_SIZE` | 1000 | 每个任务缓存最近几个事件 |
+| `MAX_BUFFERED_BYTES` | 1 MiB | 连接积压超过它就暂停发事件 |
+| `SLOW_CLIENT_TIMEOUT_MS` | 10000 | 暂停多久还写不出去就断开 |
+
+每个默认值为什么这样定，规格第 2 节逐条写了理由。
+
+先看看符合规格的网关是什么样子。示例 `examples/tour.ts` 启动参考实现和一个假的 Agent 服务，走一遍握手、订阅、共用上游和续传：
+
+```bash
+cd lessons/stage-2/2-20-realtime-gateway
+node examples/tour.ts
+```
+
+```text title="运行输出（任务 id 换成了 run_…）"
+第一幕：握手。票据放在地址里，只能用一次；来源不在白名单里的直接拒绝
+   来源 http://evil.example：403 {"error":{"code":"forbidden_origin","message":"这个来源的页面不能连接网关"}}
+   不带 Origin：101 升级成功
+   同一张票据再用一次：401 {"error":{"code":"invalid_ticket","message":"票据缺失、无效、已过期或已经用过"}}
+第二幕：订阅一个任务，事件原样转发，任务结束时订阅也结束
+   {"type":"subscribed","id":"a","topic":"run:run_…","last_seq":0}
+   {"type":"error","id":"b","code":"not_found","message":"任务不存在，或不属于这个密钥"}
+   { type: event, id: a, seq: 1, event: run.started }
+   { type: event, id: a, seq: 2, event: message.delta }
+   { type: event, id: a, seq: 3, event: run.completed }
+   {"type":"unsubscribed","id":"a","reason":"ended","last_seq":3}
+第三幕：两条连接、三个订阅同一个任务，网关只连一次上游
+   每个订阅收到的事件数：{"l1":6,"l2":6,"r1":6}
+   上游的事件流被请求了 1 次
+第四幕：断线重连后带 last_seq 订阅，只补发后面的
+   {"type":"subscribed","id":"l1","topic":"run:run_…","last_seq":4}
+   { type: event, id: l1, seq: 5, event: message.delta }
+   { type: event, id: l1, seq: 6, event: message.delta }
+```
+
+第一幕里同一张票据先被 403 拒绝、又成功握手了一次：被拒绝的握手不消耗票据。第二幕里两个订阅在同一条连接上，一个成功、一个失败，互不影响。
+
+## 契约测试说明
+
+契约测试在 `projects/realtime-gateway/contract-tests/`，和 2.19 一样是黑盒测试：读取被测目录的 `realtime-gateway.json`，把网关当作独立的进程启动，只通过 HTTP、WebSocket 和进程信号检查行为，不引用任何实现代码。
+
+- 上游是 `@mll/lesson-kit` 的假 Agent 服务（1.9 起的判题一直在用），由测试逐个放出事件，制造断线、重复和序号缺口。
+- 每个测试文件启动自己需要的网关，用随机端口和更短的配置（心跳 100 毫秒、积压上限 1 MiB 等）。多实例的用例起两三个网关进程，共用一个临时的 Redis，频道前缀带随机部分。
+- 收到的每条消息都用 `spec/schemas` 校验，字段名、类型、错误码写错会直接报出来。
+- 用例名以「第 N 步」开头，测试文件按步骤编号：
+
+| 文件 | 内容 |
+| --- | --- |
+| `00-basics` | 起始代码已提供：就绪检查、404、配置不对时启动失败 |
+| `01-connect` | 换票据、握手检查、消息格式 |
+| `02-subscribe` | 订阅、退订、订阅会话、在线人数 |
+| `03-upstream` | 共用上游、保留与断开、竞态、经网关发起任务 |
+| `04-resume` | 缓存以外的补发、上游断线重复缺口、游标边界 |
+| `05-lifecycle` | 心跳、连接清理、指标、退出 |
+| `06-slow-client` | 暂停、重新订阅、4008、强制断开 |
+| `07-cluster` | 多实例：票据、通知、在线人数、Redis 断线 |
+
+判题用 `pnpm lesson test 2.20`。只想跑某一个文件时，在仓库根目录直接调用契约测试，`--` 之后的参数交给 Vitest：
+
+```bash
+node projects/realtime-gateway/contract-tests/src/cli.ts --target workspace/2.20 -- tests/03-upstream.test.ts
+```
+
+只判第 N 步，就把最后的文件换成 `tests/0N-…`，比如第 4 步是 `tests/04-resume.test.ts`；只写编号 `-- 04` 也行，Vitest 按文件名的一部分筛选。
+
+本机整套判题约 4 秒。测试里所有「等某件事发生」的地方都有上限（多数是 5 秒）；你的代码少发了一条消息时，判题会在等满之后报出「等了 5 秒没有等到」，列出最近收到的消息和网关最近的几行输出。已经能看出等不到的（比如网关放弃了重连、慢客户端已经收完全部事件），判题会立即判不满足，不等满。做到一半时整套判题本机也在 10 秒以内。
+
+## 原理
+
+这一节讲六件事：票据和来源检查；一条连接上的多个订阅；共用上游连接和三种竞态；两种主题的序号从哪来；慢客户端；多实例。
+
+### 票据：浏览器的 WebSocket 带不了请求头
+
+1.5 讲过，浏览器的 `WebSocket` 构造函数只有地址和子协议两个参数（[WebSockets 标准](https://websockets.spec.whatwg.org/#dom-websocket-websocket)），放不了 `Authorization`。把密钥写进地址又会进访问日志，1.5 也提过，真要放进地址，就换成只能用一次、很快过期的短令牌。网关的做法正是这样：
+
+<Figure
+  name="stage-2/2-20-realtime-gateway/ticket-handshake"
+  alt="时序图，参与者是页面、网关、票据存储。1 页面发 POST /v1/tickets，带 Authorization: Bearer 密钥；2 网关在票据存储里只存票据和密钥的 SHA-256，30 秒过期；3 网关返回 201 和 ticket、expires_at；4 页面 new WebSocket，地址里带 ticket。之后是 alt 框：Origin 不在白名单时，5 网关直接返回 403 forbidden_origin，不碰票据；来源允许或者没带 Origin 时，6 网关向票据存储取出并删除票据（GETDEL），7 存储返回密钥的哈希或者没有，8 没有时返回 401 invalid_ticket，有时 101 升级。底部说明：票据被写进访问日志时，它多半已经用过或过期，日志里的票据换不来连接。"
+  caption="图 2　用票据建立连接：密钥只出现在换票据的请求头里，握手先查来源，再原子地取出并删除票据"
+/>
+
+票据的存法和 2.14 的登录会话一样：32 字节随机数，服务端只存它的 SHA-256。不同的是「用一次就作废」：取出和删除必须是一个原子操作，否则同一张票据同时发起的两次握手可能都查到它、都成功。单实例时存在 `Map` 里，JavaScript 一次只跑一段代码，`get` 和 `delete` 之间插不进别的请求；多实例时存在 Redis，用 [`GETDEL`](https://redis.io/docs/latest/commands/getdel/) 一条命令完成（Redis 6.2 起提供，课程要求 7.2 以上）。
+
+OWASP 的 WebSocket 安全清单不建议把令牌放进地址的查询参数，理由同样是会进日志，它推荐的是连上之后用第一条消息发令牌，验证通过之前不给任何数据（[OWASP WebSocket Security Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)）。两种做法的取舍放在「设计取舍」里讲。
+
+### 来源检查：防跨站 WebSocket 劫持
+
+浏览器发起 WebSocket 握手时会带上这个站点的 Cookie，并且不受同源策略限制：任何网站的脚本都能 `new WebSocket('wss://你的网关')`。如果网关靠 Cookie 认人，恶意网站就能借用户的登录状态连进来、读走数据，这叫跨站 WebSocket 劫持（CSWSH）。
+
+浏览器会在握手里带上 `Origin` 头，值是发起连接的页面的来源，页面脚本改不了它。OWASP 的要求是每次握手都检查 `Origin`，并且用白名单（[OWASP：Origin Header Validation](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html#origin-header-validation)）；RFC 6455 也写明只服务特定网站的服务端应当检查它，不接受时直接以 HTTP 错误拒绝握手（[第 10.2 节](https://datatracker.ietf.org/doc/html/rfc6455#section-10.2)）。
+
+网关靠票据认人、不用 Cookie，跨站页面拿不到票据，劫持本来就很难。仍然要查来源，原因有两个：将来有人在网关前面加了 Cookie 登录（第 5 阶段的工作台可能这样做），这道检查不能是那时才补；白名单也挡住了被注入到别的站点的脚本带着偷来的票据连进来。三条细则：
+
+- 逐字比较 `scheme://host[:port]`，不做前缀匹配：`https://app.example.evil.example` 以 `https://app.example` 开头，但它是另一个网站。
+- 不带 `Origin` 的握手放行。浏览器一定会带，不带的是桌面端、命令行这类非浏览器客户端，它们不在劫持的范围里，由票据把关。
+- 先查来源，再取票据。反过来的话，一次注定被拒绝的握手已经把票据用掉了。
+
+### 一条连接、多个订阅
+
+一条连接上可以有很多订阅，每个订阅用客户端起的编号区分。网关这一侧，每个订阅是一个 `Subscription` 对象，它在起始代码里已经写好了：
+
+```ts file="../../../../lessons/stage-2/2-20-realtime-gateway/starter/src/subscription.ts" region="接口"
+```
+
+- 订阅不是被「推」事件，而是带着自己的序号去事件来源里「取」：`pump()` 从 `delivered + 1` 开始，一个个调用 `source.eventAt(seq)`，直到返回 `'pending'`（还没有）、`'ended'`（主题结束）或 `'trimmed'`（被挤出缓存）。
+- 任务主题和会话主题各实现一个 `EventSource`，收到新事件后调用每个订阅的 `pump()`。
+- 消息顺序（先 `subscribed`、序号连续、至多一条结束消息）由 `Subscription` 的 `confirm`、`deliver`、`end`、`fail` 保证，主题那一侧只管什么时候调用它们。
+- `pump()` 还检查一件事：`eventAt(n)` 返回的事件序号必须正好是 `n`，不是就停下，并在网关的标准错误输出打一行说明。没有这道检查，`deliver` 不发它、`delivered` 不动，下一轮取到的还是同一个事件，网关在这里原地打转、占满主线程；判题等不到事件时，会把这行说明附在「实际」后面。
+
+这个「各取各的」的模型是为慢客户端准备的：快的订阅一直跟在最新事件后面，慢的订阅停在自己的位置，谁也不等谁。第 6 步会用到。
+
+### 共用上游连接和三种竞态
+
+同一个任务被 10 个窗口订阅，网关不该向 Agent 服务开 10 条事件流。注册表 `RunFeeds` 按「密钥的哈希 + 任务 id」找到共用的那条 `RunFeed`。键里一定要有密钥：Agent 服务按密钥判断归属，别人的任务返回 404。如果只按任务 id 共用，一个没有权限的密钥订阅同一个任务时，会直接接到别人已经打开的那条连接上，绕过了上游的归属检查。
+
+最后一个订阅走后，上游连接再保留 `UPSTREAM_IDLE_MS`：页面刷新、客户端重新订阅都会在几秒内回来，保留着就不用重连。共用、保留、断开交织在一起，下面三种情况都会真实发生：
+
+<Figure
+  name="stage-2/2-20-realtime-gateway/feed-races"
+  alt="时序图，参与者是客户端、RunFeeds 注册表、RunFeed、Agent 服务，分三个框。情况一，正在断开时又来了订阅：1 客户端退订 A，是最后一个；2 RunFeeds 调用 dispose，不留保留期；3 RunFeeds 同步地从表里删掉旧的；4 订阅 B 紧接着到达；5 表里没有，建新的 RunFeed，重新打开事件流。情况二，B 的 last_seq 比缓存里最早的还早：6 客户端订阅 B，last_seq 2，缓存只有 8 到 10；7 RunFeed 另开一次请求，Last-Event-ID 2；8 上游返回 3、4、5；9 补到 7，和缓存接上，断开这次请求，改从缓存取。情况三，上游断线重连期间来了订阅：10 上游事件流在 3 之后断开；11 RunFeed 退避后重连，Last-Event-ID 3；12 客户端订阅 B，last_seq 0；13 RunFeed 从缓存补发 1 到 3，不另开上游；14 上游返回 4、5，A 和 B 共用。"
+  caption="图 3　共用上游连接时的三种竞态：每个框里自上而下是时间顺序"
+/>
+
+**情况一：正在断开时又来了订阅。** `UPSTREAM_IDLE_MS` 为 0 时，最后一个订阅退订，网关决定断开上游；同一批消息里紧跟着一个同一任务的新订阅。断开要经过网络，`abort()` 之后连接不是立刻关掉的。如果注册表等连接真正关闭（比如在某个 `close` 回调里）才删掉这条 `RunFeed`，新订阅就会在表里找到它、接上去，收到 `subscribed`，然后再也等不到事件。规则是：**决定断开的那一刻就同步地从表里删掉**，之后来的订阅一定会建一条新的。保留期内来的订阅则相反：取消保留期的定时器，接着用。
+
+**情况二：续传的序号比缓存还旧。** 缓存只留最近 `RUN_BUFFER_SIZE` 个事件。客户端带着很旧的 `last_seq` 来，缓存里已经没有它要的那几个。不能从缓存的第一个开始发（中间缺了），也不能为它重开共用的那条连接（会打断别人）。做法是为它单独向上游请求一次 `Last-Event-ID: last_seq` 的事件流，补到和缓存接上，就断开这次请求，改从缓存取。2.19 讲过的「先订阅再补发、按序号去重」在这里换了个样子：缓存一直在收实时事件，补发的那条流追上它的那一刻切换，切换前后按序号去重。
+
+**情况三：上游重连期间来了新订阅。** 上游断线，`RunFeed` 正在等退避时间重连。这时来的新订阅不能再开一条上游连接：缓存里有已经收到的事件，直接补发；重连成功后，新事件进缓存，两个订阅都从缓存接着取。
+
+上游那一侧的问题也在 `RunFeed` 里消化掉：事件流在终态事件之前断开，带 `Last-Event-ID` 按退避重连；序号不大于已收到的直接丢掉（重复投递）；序号跳了（收到 6，上一个是 4），说明 5 没推过来，丢掉这条连接、立即按 4 重连，由 Agent 服务补发。Agent 服务的事件先持久化再推送、按序号可以重取（2.19 规格 6.3），这些做法才成立。
+
+### 两种主题的序号从哪来
+
+任务主题的序号就是 Agent 服务的序号，网关原样转发 `seq`、`type`、`at`、`data`，只是把 `type` 改叫 `event`（`type` 已经被消息种类用了）。续传带的 `last_seq` 直接变成上游的 `Last-Event-ID`；它比任务的最后序号还大时，上游返回 400，网关回 `invalid_cursor`。
+
+会话主题没有现成的序号：Agent 服务没有会话级的事件流。但它的会话消息接口（`GET /v1/sessions/{id}/messages`）按写入顺序返回，每个任务恰好写入一条 `user` 消息，并且带着 `run_id`（2.19 规格的消息结构）。所以「第 n 条 user 消息」就是「会话里第 n 个任务」，序号 n 由上游的数据决定：任何实例、任何时候都算得出同样的结果，丢了能回上游补。一个会话同时只能有一个未结束的任务，任务的创建天然有先后，不会出现两个任务抢同一个序号。
+
+网关通过 `POST /v1/runs` 知道有新任务：转发给 Agent 服务，返回 201 后读一次会话消息算出序号，通知订阅这个会话的人。直接在 Agent 服务上发起的任务网关不知道，它会在下一次补齐时出现（下一个通知跳了号、Redis 重连、客户端重新订阅）。
+
+### 慢客户端：暂停、重新订阅、断开
+
+`ws.send()` 不会因为对方读得慢而失败，数据先进操作系统的套接字缓冲区，满了才堆在进程里。`ws` 的 `bufferedAmount` 只数进程里的那部分，`send` 的回调在数据交给操作系统之后才调用（[ws 文档：bufferedAmount](https://github.com/websockets/ws/blob/master/doc/ws.md#websocketbufferedamount)，本地源码里它是套接字写缓冲的长度加上 `ws` 自己排队的字节数）。示例让客户端停止读取，看服务端这边的数字：
+
+```ts file="../../../../lessons/stage-2/2-20-realtime-gateway/examples/buffered-amount.ts" region="paused"
+```
+
+```text title="运行输出（数字取决于机器和操作系统）"
+第一幕：客户端停止读取，服务端每次发 64 KB，共 4 MB
+   已发 1.0 MB：bufferedAmount 0.44 MB，操作系统收下 0.56 MB；send 回调 9/16 条
+   已发 2.0 MB：bufferedAmount 1.44 MB，操作系统收下 0.56 MB；send 回调 9/32 条
+   已发 3.0 MB：bufferedAmount 2.44 MB，操作系统收下 0.56 MB；send 回调 9/48 条
+   已发 4.0 MB：bufferedAmount 3.44 MB，操作系统收下 0.56 MB；send 回调 9/64 条
+第二幕：客户端恢复读取
+   bufferedAmount 0，send 回调 64/64 条
+```
+
+- 本机 macOS 上，操作系统一共吸收了约 0.56 MB，之后每多发一字节，`bufferedAmount` 就涨一字节。换一台机器、一个系统，这个数会不同，但规律一样：`bufferedAmount` 涨起来时，操作系统那边已经满了，客户端确实读不动了。
+- `send` 回调停在第 9 条：后面的都还在进程里。客户端恢复读取后回调全部到齐，`bufferedAmount` 回到 0。「交出去的条数等于回调到达的条数」就是「积压都写出去了」的信号。
+
+2.5 的做法是等 `drain` 再写：服务端停下来，模型也跟着停。网关不能这样做，同一个任务有很多订阅，为一个慢客户端停下来，别人全都跟着等。所以网关按订阅分开处理：
+
+<Figure
+  name="stage-2/2-20-realtime-gateway/slow-client"
+  alt="示意图。上面一排是任务的事件序号 25 到 37，其中 25 到 28 是灰色，标着已挤出缓存；29 到 37 是 RunFeed 的缓存，最近 RUN_BUFFER_SIZE 个事件。三个箭头指着三个订阅的位置：快的订阅已发到 37，追上了，等新事件；积压中的订阅已发到 32，连接积压超过上限，暂停，等写出去再从 33 取；落后太多的订阅指着 27，要的 28 已被挤出，发 resync_required，last_seq 27。规则面板写着：每发一个事件前看连接的 bufferedAmount，超过 MAX_BUFFERED_BYTES 就暂停，事件留在缓存里，不在连接上排队；要的事件被挤出缓存就发 resync_required，客户端按 last_seq 重新订阅，补发同样遵守这条上限；暂停超过 SLOW_CLIENT_TIMEOUT_MS 还没写出去，以 4008 关闭，关闭握手超过 CLOSE_TIMEOUT_MS 就直接断开。"
+  caption="图 4　订阅按自己的序号从缓存里取：快的跟在最后，积压的暂停，落到缓存外面的要重新订阅"
+/>
+
+- **暂停。** 每发一个事件前看连接的 `bufferedAmount`，超过 `MAX_BUFFERED_BYTES` 就不发了，事件留在任务的缓存里，等积压写出去再从停下的地方接着取。网关进程里为这条连接排队的数据被限制在上限附近，不会无限涨。
+- **重新订阅。** 暂停期间缓存继续往前走，慢订阅要的下一个事件被挤出缓存时，网关发 `resync_required`（带它最后发出的序号）并结束这个订阅。客户端按这个序号重新订阅，网关回上游补。补发也按同样的规则暂停，否则一次补发就把几 MB 塞进这条连接，上限形同虚设。
+- **断开。** 暂停超过 `SLOW_CLIENT_TIMEOUT_MS` 还写不出去，以 `4008` 关闭。关闭帧也排在积压的数据后面，完全不读的客户端永远回不了它，所以发出关闭帧后再等 `CLOSE_TIMEOUT_MS`，到时间用 `terminate()` 直接销毁套接字（[ws 文档：terminate](https://github.com/websockets/ws/blob/master/doc/ws.md#websocketterminate)），客户端看到的是 `1006`。
+
+`ws` 的 `close()` 自己也有一个关闭握手的超时，默认 30 秒，本地源码里服务端可以用 `closeTimeout` 选项改；但项目用的 `@types/ws` 里还没有这个选项，参考实现自己计时，到时间调用 `terminate()`。
+
+心跳和这里是同一个问题的两面：对端已经不在的半开连接（1.5 讲过），`bufferedAmount` 不一定涨，连接却一直占着。网关每 `HEARTBEAT_MS` 发一个 ping 帧，浏览器收到会自动回 pong（[RFC 6455 第 5.5.2 节](https://datatracker.ietf.org/doc/html/rfc6455#section-5.5.2)），上一轮的 ping 到现在都没回的，直接 `terminate()`。这是 `ws` 文档里推荐的写法（[ws：How to detect and close broken connections](https://github.com/websockets/ws#how-to-detect-and-close-broken-connections)）。浏览器的页面代码看不到 ping 帧，所以协议里另有应用层的 `ping` / `pong`，给 1.5 那样的客户端心跳用。
+
+### 多实例：Redis 只传话，上游兜底
+
+网关开两个实例，前面的负载均衡把窗口 A 分到实例 1、窗口 B 分到实例 2。三件事要跨实例：票据（在实例 1 换、在实例 2 握手）、会话通知（在实例 1 发起的任务，实例 2 上的窗口也要知道）、在线人数（两边的人数要加起来）。
+
+任务事件不需要跨实例：每个实例各自连 Agent 服务，同一个任务最多每个实例一条上游连接。任务事件在 Agent 服务里有完整、有序、可以按序号重取的来源，经 Redis 转一手只会多一个丢消息的地方。
+
+会话通知和在线人数没有别的来源，走 Redis 的发布订阅。2.12 演示过，发布订阅只转发给此刻在线的订阅者，Redis 文档称之为「至多一次」投递：订阅方断线期间的消息就丢了（[Redis 文档：Delivery semantics](https://redis.io/docs/latest/develop/pubsub/#delivery-semantics)）。所以网关只拿它当「有新东西了」的提醒：
+
+<Figure
+  name="stage-2/2-20-realtime-gateway/cluster-repair"
+  alt="时序图，参与者是网关实例 A（有人在这里发起任务）、Redis（频道 gw:session:ses_1）、网关实例 B（窗口订阅着 ses_1）、Agent 服务（会话消息）。1 实例 A 向 Agent 服务 POST /v1/runs，会话里第 2 个任务；2 实例 A 读会话消息，它是第 2 条 user 消息，seq 2；3 实例 A PUBLISH run.created seq 2；4 Redis 推给实例 B，seq 2 正好是下一个，发给窗口。说明：B 和 Redis 的连接断了一会儿。5 实例 A PUBLISH run.created seq 3；6 Redis 推给 B 失败，B 不在线，这条丢了，不会重发；7 B 重新连上，补订频道；8 B 回上游读会话消息；9 上游返回 1、2、3，补发 seq 3。说明：平时收到的序号跳了，收到 5、已知 3，同样回上游补 4。"
+  caption="图 5　会话通知：Redis 传话，丢了回 Agent 服务按序号补"
+/>
+
+- 收到的通知序号跳了号，回上游读会话消息补齐。
+- 和 Redis 的连接恢复后，对本实例订阅着的每个会话回上游读一次，补发断线期间漏掉的。
+- 在线人数：每个实例发布自己的人数，各实例把别人报来的加起来。实例崩溃来不及说「我这里没人了」，所以每个实例定时重报，超过 `PRESENCE_TTL_MS` 没更新的记录作废。
+
+编号库隔不开发布订阅的频道（2.12 讲过），频道名和键都带 `REDIS_PREFIX`，几组网关共用一个 Redis 时互不干扰。
+
+## 动手写
+
+起始代码在 `lessons/stage-2/2-20-realtime-gateway/starter`。配置、日志、指标、HTTP 路由、上游客户端（SSE 解析、读会话消息、转发发起任务）、消息解析和 `Subscription` 已经写好，服务能启动，`/healthz` 可用。还没实现的地方返回 501 或回一条 `error`，说明里写着属于第几步、改哪个文件。每个文件开头的注释说明这个文件做什么，函数上方的注释说明这个函数要做到什么。
+
+参考实现在 `projects/realtime-gateway/node`，起始代码的 `src/<文件>` 对应它的同名文件。这是一节实战课，课文只讲每一步要做到什么、容易漏什么、怎样自查；卡住时先看函数上方的注释和规格，再展开每一步的提示，最后才对照参考实现。
+
+先复制起始代码、判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.20" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.20" />
+
+```text title="判题输出（起始代码，开头和结尾省略）"
+各步进度：
+  ✓ 起始代码已提供：3 条要求中 3 条满足
+  ✗ 第 1 步 连接与鉴权：8 条要求中 1 条满足
+  ✗ 第 2 步 订阅与退订：9 条要求中 0 条满足
+  ✗ 第 3 步 对接 Agent 服务：8 条要求中 0 条满足
+  ✗ 第 4 步 续传与补发：6 条要求中 0 条满足
+  ✗ 第 5 步 心跳与连接清理：4 条要求中 0 条满足
+  ✗ 第 6 步 慢客户端：4 条要求中 0 条满足
+  ✗ 第 7 步 多实例：7 条要求中 0 条满足
+
+先完成「第 1 步 连接与鉴权」，这一步还有 7 条要求没满足：
+  …
+  ✗ 第 1 步 连接与鉴权 > 没带票据、票据不对、已经用过、已经过期的握手，都返回 401 invalid_ticket
+    说明：这个功能还没实现：第 1 步还没完成：实现 handshake.ts 的 checkHandshake
+    期望：401 invalid_ticket
+    实际：501：{"error":{"code":"internal_error","message":"第 1 步还没完成：实现 handshake.ts 的 checkHandshake"}}
+```
+
+起始代码满足的 4 条：「起始代码已提供」的 3 条，加上第 1 步「没带密钥或密钥不对时，换票据和发起任务都返回 401」那一条：检查密钥的代码在已经写好的 `http.ts` 和 `auth.ts` 里。
+
+每一步都这样做：打开「要改的文件」，读文件开头和函数上方的注释，删掉 `todo(...)` 或 `todoMessage(...)` 的调用，换成自己的实现；然后判题。判题输出先列各步进度，再只展开第一个没完成的步骤。
+
+### 第 1 步：连接与鉴权
+
+**要解决的问题。** 用密钥换票据，握手时检查路径、来源和票据，限制单条消息的大小。
+
+**要改的文件。** `tickets.ts` 的 `createMemoryTicketStore`、`handshake.ts` 的 `checkHandshake`、`gateway.ts` 里创建 `WebSocketServer` 的那一行。
+
+- `issue` 用文件里的 `newTicket()` 生成票据。`Map` 的键是票据的 SHA-256（`auth.ts` 的 `sha256`），值里存密钥的 SHA-256 和过期的时刻；`consume` 无论有没有找到、有没有过期，都先删掉再判断。
+- `checkHandshake` 的检查顺序照规格 3.3 写，见函数上方的注释。来源要逐字和 `allowedOrigins` 比较；`Origin` 头不存在时（`req.headers.origin` 是 `undefined`）放行。票据对应的是密钥的哈希，用 `apiKeys.byHash` 找回密钥本身。
+- 单条消息的上限：`ws` 的 `WebSocketServer` 有一个选项限制收到的消息大小，超过时 `ws` 自己以 1009 断开。选项名到本地的 `node_modules/@types/ws/index.d.ts` 里找 `ServerOptions`。
+
+**容易漏的地方。**
+
+- 把来源检查放在取票据之后：判题的「不消耗票据」那条会失败。
+- 用 `startsWith` 比较来源。
+- 过期判断用 `<` 还是 `<=` 不要紧，要紧的是过期的票据也要删掉，包括发出去以后一直没人来用的，不然 `Map` 只增不减。
+
+**这一步通过的用例。** 新通过 7 条，都在「第 1 步 连接与鉴权」下，共 11 条。消息格式那一条不用写代码：解析消息的 `protocol.ts` 已经写好，握手通了它就通过。
+
+### 第 2 步：订阅与退订
+
+**要解决的问题。** 处理 `subscribe` 和 `unsubscribe`；订阅任务时打开上游事件流、转发事件；订阅会话时补发已有的任务、报告在线人数。这一步每个订阅各连一次上游，第 3 步再共用。
+
+**要改的文件。** `connection.ts` 的 `#subscribe`、`#unsubscribe`；`run-feed.ts` 的 `RunFeed`；`session-hub.ts` 的 `SessionHub`（`attach`、`eventAt`、`dispose`，以及在线人数）。
+
+- `#subscribe` 的检查顺序：编号重复 → 订阅数上限 → 交给主题（规格 4.3）。先把新的 `Subscription` 登记进 `this.subscriptions`，再交给 `feeds.attach` 或 `hubs.attach`：主题可能同步地就让它结束，结束时会调用连接的 `forget`。
+- `RunFeed.attach` 设置 `subscription.onEnd`，然后用 `upstream.openEvents` 打开事件流，游标是 `subscription.start`。按状态码处理见函数注释；成功后 `confirm()`、把 `subscription.source` 设成这个 `RunFeed`、调用 `pump()`，再开始读事件。每收到一个事件，存起来，调用订阅的 `pump()`。
+- `eventAt(seq)` 是订阅来取事件的地方。这一步先把收到的事件全部留着；序号还没到返回 `'pending'`；收到终态事件后，再往后要返回 `'ended'`，订阅就会以 `ended` 结束。
+- 订阅结束（退订、连接断开、任务结束）时，`onEnd` 被调用，这一步直接断开上游（`dispose`）。
+- `SessionHub.attach`：读上游会话消息，`runsOf` 把它变成 `run.created` 事件列表；`confirm()`、`pump()`、再发 `presence`。在线人数是订阅这个会话的**连接**数，同一条连接订阅两次算一次，用 `subscription.owner` 去重。人数变了才通知每个订阅。
+
+**容易漏的地方。**
+
+- 上游连不上时 `openEvents` 会抛 `UpstreamError`，要接住并回 `upstream_unavailable`。
+- 退订之后，读上游的那个循环还在跑：`dispose` 里要中止它（`AbortController`），读到的事件也不要再交给已经结束的订阅。
+- `presence` 只在人数变化时发；新订阅进来人数没变（同一条连接又订阅了一次），只给新来的这个发一次。
+
+<details>
+<summary>提示：pump 怎样知道任务结束了</summary>
+
+`Subscription.pump()` 遇到 `'ended'` 就调用 `end('ended')`。所以 `eventAt` 只要在「序号大于最后一个、而且已经收到过终态事件」时返回 `'ended'`，任务结束的 `unsubscribed` 就自动发出了。终态事件有三种：`run.completed`、`run.failed`、`run.cancelled`，起始代码的 `run-feed.ts` 里已经有 `TERMINAL` 集合。
+
+</details>
+
+**这一步通过的用例。** 新通过 10 条，共 21 条：「第 2 步 订阅与退订」9 条，加上第 4 步的「游标的边界」。这一步每个订阅都带着自己的 `last_seq` 去问上游，上游回 400 就是 `invalid_cursor`，回 204 就是「已结束、没有事件可发」，这一条检查的正是这两种回应有没有转对。
+
+### 第 3 步：对接 Agent 服务
+
+**要解决的问题。** 同一个密钥对同一个任务的订阅共用一条上游连接，没人订阅后保留一会儿再断开；经网关发起任务，并通知订阅这个会话的人。
+
+**要改的文件。** `run-feed.ts` 的 `RunFeeds.attach` 和 `RunFeed`；`session-hub.ts` 的 `SessionHubs.runCreated`、`SessionHub.receive`、`SessionHub.repair`。
+
+- `RunFeeds` 里放一个 `Map`，键是 `${sha256(apiKey)}:${runId}`。没有就建，建的时候把「从表里删掉自己」作为 `onDispose` 传进去；`dispose` 时同步调用它。
+- `RunFeed` 现在有了状态：还没打开、正在打开、已打开、已结束、已断开。正在打开时来的订阅先排队，打开的结果出来后一起处理；已打开时来的订阅，`last_seq` 在已收到的范围里就直接 `confirm()` 并从已有的事件补发（这一步先不限制留多少个事件）。
+- 最后一个订阅走了：`UPSTREAM_IDLE_MS` 为 0 就立即 `dispose()`，否则开一个定时器；定时器到点之前有人来，取消它。
+- `runCreated`：用调用方的密钥读会话消息，`runsOf` 算出这个任务的序号，交给这个会话的 `SessionHub.receive`（本实例没人订阅这个会话就什么都不做）。`http.ts` 只在上游返回 201 时调用它。
+- `receive`：序号正好是下一个就加进列表、叫醒每个订阅；比下一个大就 `repair()`（回上游读一次补齐）；不大于已知的丢掉。
+
+**容易漏的地方。**
+
+- 等上游连接真正关闭了才从表里删掉：判题「正在断开时又来了订阅」会失败，新订阅收到 `subscribed`，之后什么都收不到。
+- 键里只有任务 id：判题「共用上游连接按密钥区分」会失败。
+- 正在打开时来的订阅没有排队，而是又打开了一次。
+- 打开失败（404、400）时排队的订阅也要各自收到 `error`；带着不同 `last_seq` 的订阅，只有游标出错的那些回 `invalid_cursor`。
+- 第一次打开失败（404、400、连不上）之后，这条 `RunFeed` 也要处理掉：没人在排队就 `dispose()`，还有人在排队就回到「还没打开」再开一次。停在「正在打开」的话，同一任务后来的订阅永远在排队，判题「游标的边界」会报「之后的订阅一直没有回应」。
+
+<details>
+<summary>提示：注册表的写法</summary>
+
+注册表只做一件事：找到或建一条 `RunFeed`。要点在 `onDispose` 里那个判断：表里存的还是自己时才删，删的时机是 `dispose()` 被调用的那一刻。
+
+```ts file="../../../../projects/realtime-gateway/node/src/run-feed.ts" region="注册表"
+```
+
+</details>
+
+**自查。** 在 `RunFeed` 的 `dispose` 和打开上游的地方各加一行 `console.error`，跑 `node examples/tour.ts`（设 `LESSON_TARGET=../../../workspace/2.20`），第三幕应当只看到一次打开。示例脚本只显示网关的标准错误输出，`log.info` 写到标准输出，在这里看不到。
+
+**这一步通过的用例。** 新通过 8 条，都在「第 3 步 对接 Agent 服务」下，共 29 条。
+
+### 第 4 步：续传与补发
+
+**要解决的问题。** 缓存只留最近 `bufferSize` 个事件，比缓存还旧的另开请求补发；上游断线重连、重复丢弃、缺口重连；游标边界；会话的 `last_seq` 超过任务数。
+
+**要改的文件。** `run-feed.ts` 的 `RunFeed`；`session-hub.ts` 的 `SessionHub.attach`。
+
+- 缓存满了从头部丢掉。`eventAt` 要的序号已经被丢掉时返回 `'trimmed'`。
+- 新订阅的 `last_seq` 落在「缓存第一个的前一个」到「已收到的最后一个」之间，从缓存补发；否则另开一次请求补发（图 3 情况二），补到落进这个范围就断开这次请求，改从缓存取。比最后一个还新的也走这条路：可能只是网关还没收到，交给上游判断，上游回 400 就是 `invalid_cursor`。
+- 读上游事件时：序号不大于已收到的丢掉；比下一个大，丢掉这条连接，立即按已收到的序号重连。事件流在终态之前结束或出错，按 `retryMs × 2^(n−1)` 退避重连，收到 200 后失败次数清零；连续失败超过 `maxRetries` 次，给每个订阅发 `unsubscribed`（`upstream_unavailable`）。
+- 重连期间来的订阅按上一条处理就对了：缓存和最后序号都还在，不用另开上游。
+- 补发每发一个事件前先 `await subscription.owner.whenWritable()`。第 6 步之前它总是立即兑现，第 6 步会让它在积压时等待。
+- `SessionHub.attach` 里，`last_seq` 大于会话里的任务数时回 `invalid_cursor`。
+
+**容易漏的地方。**
+
+- 补发的那次请求也可能断、也可能有缺口：从这个订阅已发出的序号再请求一次。
+- 补发读到终态事件，要结束这个订阅，不要再去接缓存。
+- 补发途中订阅被退订了，要中止那次请求，不然它会一直开着（判题的指标会看到多出来的上游事件流）。
+
+<details>
+<summary>提示：缓存能接上的判断</summary>
+
+参考实现把「接得上」「取事件」写成两个小函数，补发和接入都用它们判断：
+
+```ts file="../../../../projects/realtime-gateway/node/src/run-feed.ts" region="接上订阅"
+```
+
+</details>
+
+**这一步通过的用例。** 新通过 5 条，都在「第 4 步 续传与补发」下，共 34 条（「游标的边界」第 2 步已经满足）。
+
+### 第 5 步：心跳与连接清理
+
+**要解决的问题。** 发现并断开没有回应的连接；连接断开后清理它的订阅；报告指标；收到 SIGTERM 时有序退出。
+
+**要改的文件。** `heartbeat.ts` 的 `startHeartbeat`；`connection.ts` 的 `#onClose`；`gateway.ts` 里「第 5 步」注释处的指标和 `close` 函数。
+
+- 心跳的做法见原理一节和函数注释。`Connection` 已经在收到 pong 时把 `alive` 设回 `true`。
+- `#onClose`：这条连接上的订阅全部 `drop()`。`drop` 不发消息，只触发主题那一侧的清理：`RunFeed` 没人了就进入保留期，`SessionHub` 更新在线人数。
+- 四个仪表的名字和含义见规格第 9 节。读数的函数在 `/metrics` 被请求时才调用，直接数现成的东西：连接数是 `connections.size`，订阅数是每条连接 `subscriptions.size` 的和，上游事件流数是 `upstream.openStreams()`，Redis 是 `bus.connected()`。
+- `close` 的顺序见函数注释。关闭连接用 `Connection` 的 `close(1001, …)`，然后等每条连接的 `close` 事件。
+
+**容易漏的地方。**
+
+- `#onClose` 里边遍历边删：`drop()` 会让连接的 `subscriptions` 变小，先复制一份再遍历。
+- 退出时没断开上游：进程不会自己退出，等到 `main.ts` 的 5 秒兜底才走。
+
+**这一步通过的用例。** 新通过 5 条，共 39 条：「第 5 步 心跳与连接清理」4 条，加上第 7 步的「没有配置 REDIS_URL 时单实例照常工作」。后者检查的东西这时都已经有了（它还看 `gateway_redis_connected` 指标为 0），它防的是第 7 步加 Redis 时把单实例改坏。
+
+### 第 6 步：慢客户端
+
+**要解决的问题。** 积压超过上限时暂停给这条连接发事件；暂停太久以 4008 关闭；关闭握手超时直接断开。
+
+**要改的文件。** `connection.ts` 的 `send`、`writable`、`whenWritable`、`close`。
+
+- `send` 改成带回调的 `ws.send(text, callback)`：记下交出去多少条、回调到了多少条，两者相等时就是「积压都写出去了」，这时叫醒所有在等的订阅（调用它们的 `pump()`）和补发。
+- `writable(subscription)`：`bufferedAmount` 没超过上限返回 `true`；超过时记下这个订阅，开始计时，返回 `false`。`whenWritable()` 是同一件事的 Promise 版本，第 4 步的补发每发一个事件前都在 `await` 它。
+- 计时从第一次超过上限开始，积压写出去时取消；到时间就以 4008 关闭。
+- `close` 加上关闭握手的超时：发出关闭帧后 `closeTimeoutMs` 内连接没关上，`terminate()`。
+- 会话的 `resync_required` 不会出现：会话的任务列表全部留着，订阅只会暂停，不会被挤出去。
+
+**容易漏的地方。**
+
+- 用 `await once(ws, 'drain')` 把整个转发循环停下来：一个慢客户端会拖住同一任务的所有订阅（判题第一条里「读得快的订阅者照常收到全部事件」会失败）。
+- 从缓存补发时绕过 `writable` 一口气发完：一次就把几 MB 塞进连接，上限形同虚设。走 `pump()` 就不会有这个问题。
+- 关闭握手没有超时：一直不读的客户端永远回不了关闭帧，连接一直占着。
+
+<details>
+<summary>提示：等积压写出去</summary>
+
+`ws` 没有 `drain` 事件可以直接监听。参考实现用 `send` 的回调计数：
+
+```ts file="../../../../projects/realtime-gateway/node/src/connection.ts" region="慢客户端"
+```
+
+</details>
+
+**这一步通过的用例。** 新通过 4 条，都在「第 6 步 慢客户端」下，共 43 条。
+
+### 第 7 步：多实例
+
+**要解决的问题。** 票据存进 Redis；会话通知和在线人数经 Redis 发布订阅在实例之间转发；丢了的通知回上游补。
+
+**要改的文件。** `tickets.ts` 的 `createRedisTicketStore`；`bus.ts` 的 `createRedisBus`；`session-hub.ts` 的 `SessionHubs.runCreated`（加上发布）和 `SessionHub` 的 `#onBus`、`announce`、`tick`，以及在线人数的合计。
+
+- 起始代码的 `gateway.ts` 已经写好：配了 `REDIS_URL` 就用这两个函数，没配就用内存里的票据和什么都不做的本地总线。`SessionHub` 一创建就订阅这个会话的频道（构造函数里的 `#ready`），`#onBus` 在收到频道消息时被调用。
+- 票据：`SET` 带 `PX` 过期，`GETDEL` 取出并删除；Redis 命令失败时抛 `TicketStoreUnavailable`。node-redis 的写法照本地的类型定义，`set` 的过期选项是 `{ expiration: { type: 'PX', value } }`。
+- 总线：两条连接，一条发布、存票据，一条只订阅；都用 `createRedis`（2.12 写过的那个），订阅那条的第三个参数是重新连上时的回调：先把断线期间没订阅成功的频道补上，再调用 `onReconnect`。
+- 在线人数：每个实例在本实例人数变化时发布 `presence`；`tick` 定时重报、作废超过 `presenceTtlMs` 没更新的其他实例；收到一个没见过的实例的人数时，马上 `announce()` 一次。合计 = 本实例 + 其他实例。
+
+**容易漏的地方。**
+
+- 频道名没带前缀：判题「REDIS_PREFIX 不同的另一组网关互不干扰」会失败。
+- 本实例发起的任务只发布、不直接发给本实例的订阅：Redis 断开时，本实例的订阅也收不到通知。
+- 订阅频道的那条连接没有监听 `error`（2.12 讲过，断线时进程会退出）。
+
+**这一步通过的用例。** 新通过 6 条，全部 49 条要求都满足。
+
+### 7 步实测
+
+| 改完 | 新满足 | 累计 |
+| --- | --- | --- |
+| 起始代码 | 已提供的 3 条，第 1 步的 401 | 4 / 49 |
+| 第 1 步 | 票据、握手、消息格式 | 11 / 49 |
+| 第 2 步 | 订阅、退订、会话、在线人数；第 4 步的游标边界 | 21 / 49 |
+| 第 3 步 | 共用上游、竞态、发起任务 | 29 / 49 |
+| 第 4 步 | 缓存外补发、断线、重复缺口 | 34 / 49 |
+| 第 5 步 | 心跳、清理、指标、退出 | 39 / 49 |
+| 第 6 步 | 慢客户端 | 43 / 49 |
+| 第 7 步 | 多实例 | 49 / 49 |
+
+### 看自己代码的运行效果
+
+示例页在两个窗口里订阅同一个会话。一个窗口勾选「模拟慢网络」后发起任务：示例页的服务器只给这个窗口的连接限速，网关那一侧真的写不出去。慢的窗口越落越远，另一个窗口照常收完；取消勾选，慢的窗口读完积压的数据，收到 `resync_required`，按序号重新订阅补齐。
+
+<Command step={1} title="参考实现" command="pnpm lesson demo 2.20" />
+
+<Command step={2} title="自己的代码" command="pnpm lesson demo 2.20 --mine" />
+
+```text title="慢窗口的控制消息（节选，时间和序号取决于机器）"
+run-2：subscribed run:run_…，从 0 之后开始
+run-2：resync_required，last_seq 82，重新订阅
+run-2：subscribed run:run_…，从 82 之后开始
+```
+
+页面的代码在 `examples/demo-page/`：浏览器里没有密钥，换票据和发起任务都经示例页的服务器转发；收到 `resync_required` 就用同一个编号、带 `last_seq` 重新订阅；断线后重新换票据、重新连接，把记下的订阅按序号再订一遍。第 5 阶段的工作台会照这个思路写一个完整的客户端。
+
+## 设计取舍
+
+### 票据放在地址里，还是连上后用第一条消息认证
+
+OWASP 推荐第一条消息认证：连接先建起来，客户端发的第一条消息带令牌，验证通过前不给任何数据。它的好处是令牌不进地址、不进日志。代价是每个连接，不管是不是认证过的，都要先完成握手、占一个连接，网关得为「还没认证」的连接单独计时、限数量，协议里也多了一种状态。
+
+票据放在地址里，未认证的请求在握手阶段就被 HTTP 401 拒绝，不会变成 WebSocket 连接。日志的风险靠票据本身化解：只能用一次、30 秒过期，日志里看到时它已经没用了；规格另外要求实现不记录握手地址的查询参数。两种做法都可以做对，这份规格选了拒绝得更早的那种。
+
+### 暂停加重新订阅，而不是无限缓冲或直接丢事件
+
+无限缓冲，一个慢客户端就能吃掉网关的内存。直接丢事件，客户端看到的序号就断了，而它可能永远不知道。暂停把积压挡在任务缓存里，这份缓存是所有订阅共用的，不随慢客户端的个数增长；落后得太多就明确告诉客户端「请按这个序号重新订阅」，事件一个都不丢，只是改成从上游补。代价是客户端要会处理 `resync_required`，而且补发的请求打到了 Agent 服务上。
+
+### 为什么用发布订阅，不用 Redis Streams
+
+Redis Streams 会保存消息、支持按位置重读，看起来正好解决「丢了怎么办」（Redis 文档在发布订阅的「投递语义」一节就建议需要更强保证时去看它）。但网关要跨实例传的只有两样：会话通知和在线人数。会话通知在 Agent 服务里本来就有完整的来源（会话消息），丢了回那里补；在线人数是此刻的状态，旧的没有意义。再存一份进 Streams，等于维护第二个事件来源，还要决定它保留多久、和 Agent 服务的数据不一致时信谁。所以只用发布订阅传提醒。
+
+### 任务事件为什么不经过 Redis
+
+如果一个实例连上游、把事件发布给其他实例，上游的连接数会更少（每个任务一条，而不是每个实例一条）。代价是：每个事件多经一次网络和 Redis；发布订阅丢了还是要回上游补；还要决定由哪个实例负责连上游，那个实例挂了谁接手。实例数一般是个位数，每个实例各连一条上游简单得多。
+
+### 共用的单位为什么是（密钥, 任务）
+
+只按任务共用，上游连接最少，但会绕过 Agent 服务的归属检查（见原理）。如果网关自己判断归属，就要把每个任务属于谁复制一份到网关，两边不一致时又是一个漏洞。按（密钥, 任务）共用，一个任务被同一个用户的多个窗口订阅时仍然只连一次，归属始终由 Agent 服务说了算。
+
+## 常见错误
+
+<Callout type="warning" title="跨站页面的握手被拒绝了，但用户自己的页面拿同一张票据也连不上">
+  握手先取出票据、再检查来源：被拒绝的那次已经把票据用掉了。把来源检查放到取票据之前，判题「来源不在白名单里的握手返回 403 forbidden_origin，而且不消耗票据」会检查这一点。
+</Callout>
+
+<Callout type="warning" title="退订后马上重新订阅，新订阅收到了 subscribed，之后一个事件也没有">
+  注册表在上游连接真正关闭时才删掉这条 `RunFeed`，新订阅在这之前找到了它，接在一条已经中止的连接上。决定断开时同步地从表里删掉，判题「正在断开时又来了订阅」会检查。
+</Callout>
+
+<Callout type="warning" title="另一个用户订阅了别人的任务，也收到了事件">
+  注册表的键只有任务 id：第二个用户直接接到了第一个用户打开的上游连接上，Agent 服务的归属检查没有机会执行。键里加上密钥的哈希，判题「共用上游连接按密钥区分」会检查。
+</Callout>
+
+<Callout type="warning" title="一直不读的客户端被以 4008 关闭之后，连接还一直占着">
+  关闭帧排在积压的数据后面，客户端不读就永远回不了它，关闭握手一直完不成。发出关闭帧后要自己计时，到 `CLOSE_TIMEOUT_MS` 用 `terminate()` 直接断开，判题「完全不读的客户端：关闭握手过了 CLOSE_TIMEOUT_MS 还没完成，网关直接断开它」会检查。
+</Callout>
+
+<Callout type="warning" title="一个客户端停止读取后，同一任务的其他窗口也卡住了">
+  转发循环里对每个订阅 `await` 了写入完成（比如等 `drain`），最慢的那个订阅决定了所有人的速度。按订阅分开处理：积压的订阅暂停，别的照常发，判题「停止读取的客户端落后超过缓存」会同时检查读得快的订阅者。
+</Callout>
+
+<Callout type="warning" title="Redis 闪断之后，另一个实例的窗口少了一个任务，等下一个任务出现才补上">
+  订阅频道的连接断线期间，发布的通知丢了。只靠「收到跳号的通知再回上游补」，要等下一个通知来了才发现缺了一个。和 Redis 重新连上时就回上游读一次会话消息，判题「实例 B 与 Redis 断线期间漏掉的通知，重连后按序号从上游补齐」会检查。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="工作台的页面想在 `new WebSocket('wss://gw.example/v1/ws')` 时带上 `Authorization: Bearer <密钥>`。下面哪个说法对？"
+  options={['构造函数的第二个参数可以传 headers 对象，照常带上', '先调用 socket.setRequestHeader 再连接即可', '同源时浏览器会自动带上 fetch 用过的 Authorization 头', '做不到：构造函数只收地址和子协议，所以先用密钥换票据放进地址']}
+  answer={4}
+  explanation="WebSockets 标准的构造函数只有地址和子协议两个参数，没有设置请求头的办法；浏览器也不会替你补 Authorization。Cookie 会自动带上，但网关不用 Cookie 认人。所以先用 fetch 带密钥换一张短期票据，再放进握手地址。"
+/>
+
+<Quiz
+  type="single"
+  question="网关的 `ALLOWED_ORIGINS` 是 `https://app.example`。下面三个握手请求分别带 `Origin: https://app.example`、`Origin: https://app.example.evil.example`、不带 Origin，票据都有效。结果是？"
+  options={['三个都成功：票据都有效，来源检查只是辅助', '第一个成功，第二个 403，第三个成功', '第一个成功，第二个和第三个都 403', '第一个和第二个成功（都以白名单开头），第三个 403']}
+  answer={2}
+  explanation="来源逐字比较，第二个只是以白名单开头，其实是另一个网站，403。不带 Origin 的是非浏览器客户端，不在跨站劫持的范围里，由票据把关，放行。最容易选错的是「第三个也 403」：那样桌面端、命令行就连不上了。"
+/>
+
+<Quiz
+  type="single"
+  question="`UPSTREAM_IDLE_MS` 为 0。某个实现的 `dispose()` 只调用 `abort()`，等上游响应的 `close` 事件里才把这条 `RunFeed` 从注册表删掉。客户端连着发了「退订最后一个订阅」和「订阅同一个任务」两条消息。会怎样？"
+  options={['新订阅接到了正在断开的 RunFeed 上：收到 subscribed，之后收不到事件', '新订阅另建一条上游连接，照常收到之后的全部事件，旧连接自己关掉', '新订阅收到 duplicate_subscription：表里已经有这个任务的 RunFeed', '新订阅收到 upstream_unavailable：上游连接已中止，客户端重试一次后正常']}
+  answer={1}
+  explanation="两条消息在同一段同步代码里先后处理，abort() 之后连接还没关上，close 事件还没来，注册表里仍然是旧的 RunFeed，新订阅接了上去。旧连接已经中止，不会再有事件，也不会报错。所以要在决定断开的那一刻同步地删掉。"
+/>
+
+<Quiz
+  type="single"
+  question="网关里某个任务的缓存是序号 300～1299（`RUN_BUFFER_SIZE` 为 1000）。一个客户端带 `last_seq: 120` 订阅这个任务。网关应当怎样？"
+  options={['从缓存的 300 开始补发，121～299 太旧了只能丢掉，由客户端自己处理', '回 resync_required：序号太旧，让客户端先拿最新的事件再说', '回 invalid_cursor：last_seq 比缓存里最早的序号还早，不合法', '另向上游请求 Last-Event-ID: 120 的事件流，补到和缓存接上，再改从缓存取']}
+  answer={4}
+  explanation="缓存里没有的事件，Agent 服务那里都有，按序号可以重取，所以回上游补。从 300 开始发会缺事件；invalid_cursor 是序号比任务的最后序号还大时才用；resync_required 是告诉客户端「请重新订阅」，它本来就是在订阅。"
+/>
+
+<Quiz
+  type="multi"
+  question="两个网关实例共用一个 Redis。实例 B 和 Redis 的连接断了 3 秒，这期间在实例 A 上发起了一个任务。哪些说法对？"
+  options={['B 重新连上 Redis 后，Redis 会把这条通知补发给 B', 'B 重新连上后回 Agent 服务读会话消息，给本实例的订阅补发这条 run.created', 'B 上订阅着某个任务（run:…）的窗口不受影响，任务事件不经过 Redis', '这 3 秒里在 B 上换票据会返回 503']}
+  answer={[2, 3, 4]}
+  explanation="发布订阅至多投递一次，断线期间的消息不会补发，所以第一项错。网关在重新连上时回上游补齐。任务事件每个实例各自连 Agent 服务，与 Redis 无关。票据存在 Redis 里，Redis 不可用时换票据明确返回 503，而不是存到本地、换来一张别的实例不认的票据。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端对一个停止读取的客户端 `ws.send()` 了 4 MB，此时 `bufferedAmount` 约 3.4 MB。另外那 0.6 MB 在哪里？"
+  options={['被 ws 丢掉了，因为超过了 maxPayload', '在双方操作系统的套接字缓冲区里，bufferedAmount 不算它们', '已经被客户端的页面代码收到并处理了', '在 ws 的另一个发送队列里，只是没算进 bufferedAmount']}
+  answer={2}
+  explanation="bufferedAmount 只数还在进程里的字节（套接字写缓冲加上 ws 自己排队的），已经交给操作系统的不算。客户端停止读取后，操作系统的缓冲区先被填满，剩下的才堆在进程里。maxPayload 限制的是收到的消息，与发送无关。"
+/>
+
+<Quiz
+  type="single"
+  question="网关对一个完全不读的客户端调用了 `close(4008, 'slow consumer')`，`CLOSE_TIMEOUT_MS` 到了之后又调用了 `terminate()`。客户端之后恢复读取，它的 close 事件里关闭码是多少？"
+  options={['4008：关闭帧在 terminate 之前就已经交给 ws 了', '1001：网关是在关闭这条连接，不是正常结束', '1006，连接没有经过关闭握手就断了', '1000：连接最终还是由网关主动、正常地关上了']}
+  answer={3}
+  explanation="关闭帧排在积压的数据后面，还没写出去套接字就被 terminate() 销毁了，客户端从来没收到关闭帧，只看到连接断了，所以是 1006。如果客户端在超时之前恢复读取、读完积压，它才能看到 4008。"
+/>
+
+## 练习
+
+在 `workspace/2.20` 里按「动手写」的 7 步实现网关，直到契约测试全部通过：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.20" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.20" />
+
+<Command step={3} title="看效果" command="pnpm lesson demo 2.20 --mine" />
+
+判题的全部要求：
+
+**起始代码已提供**
+
+- 就绪检查 /healthz 返回 200
+- 不存在的路径返回 404 not_found
+- 配置不合法时启动失败：心跳间隔为 0 时退出码非 0，并说明是哪个变量
+
+**第 1 步 连接与鉴权**
+
+- 没带密钥或密钥不对时，换票据和发起任务都返回 401 unauthorized，带 WWW-Authenticate: Bearer；发起任务不等请求体传完就拒绝
+- 用正确的密钥换到票据：201，票据是 tkt_ 加 43 个字符，带过期时间，每次都不同
+- 带有效票据能建立连接，发 ping 收到 pong
+- 没带票据、票据不对、已经用过、已经过期的握手，都返回 401 invalid_ticket
+- 来源不在白名单里的握手返回 403 forbidden_origin，而且不消耗票据
+- 白名单里的来源和不带 Origin 的客户端（非浏览器）都能连上
+- 消息格式不对时回 error，连接保持：不是 JSON、不是对象、type 缺失或不认识回 invalid_message；订阅的 topic 不对回 invalid_topic，编号或 last_seq 不对回 invalid_message
+- 超过 64 KiB 的消息以关闭码 1009 断开
+
+**第 2 步 订阅与退订**
+
+- 订阅任务：先回 subscribed（last_seq 为 0），再按序号转发上游的事件，seq、event、at、data 和上游一致
+- 带 last_seq 订阅：subscribed 的 last_seq 等于它，只收到序号更大的事件，再接上实时事件
+- 任务结束：转发终态事件之后发 unsubscribed，reason 为 ended，last_seq 是终态事件的序号
+- 订阅失败时只回带编号的 error，没有 subscribed：任务或会话不存在（上游返回 404）回 not_found，上游连不上回 upstream_unavailable
+- 同一条连接上订阅编号重复：回 duplicate_subscription，原来的订阅照常收事件
+- 退订：回 unsubscribed（reason 为 client），之后不再收到这个订阅的事件，编号可以再用；还在建立中就退订的只回这一条；退订不存在的编号回 unknown_subscription
+- 一条连接上的订阅数到 MAX_SUBSCRIPTIONS 后再订阅，回 too_many_subscriptions；退订一个之后又能订阅
+- 订阅会话：回 subscribed，按序号补发会话里已有任务的 run.created，再发 presence（count 为 1）
+- presence：订阅同一会话的连接数变化时，每个订阅都收到新的 count
+
+**第 3 步 对接 Agent 服务**
+
+- 同一任务的多个订阅（同一条连接上两个、另一条连接上一个）只连一次上游，每个订阅都收到完整的事件
+- 最后一个订阅结束后，上游连接在 UPSTREAM_IDLE_MS 之后断开
+- 保留期内又有订阅：继续用原来的上游连接，事件不缺
+- 后来的订阅从网关缓存补发，不再请求上游
+- 正在断开时又来了订阅（UPSTREAM_IDLE_MS 为 0，最后一个退订和新的订阅连着到达）：新订阅照样收到之后的事件
+- 共用上游连接按密钥区分：同一密钥的两条连接共用一条，别的密钥另连、用自己的密钥，没有权限就收到 not_found
+- 经网关发起任务：原样返回上游的状态码和响应体（201 新建、200 幂等重放、400 参数不对）
+- 经网关发起任务后，订阅这个会话的客户端收到 run.created，seq 是它在会话里的序号；幂等重放不再通知
+
+**第 4 步 续传与补发**
+
+- last_seq 比网关缓存的还旧：另向上游请求一次补齐，再接上实时事件，不重不漏；缓存里有的不再请求；比已收到的还新，交给上游判断，回 invalid_cursor
+- 上游断线：网关带 Last-Event-ID 重连，客户端收到的事件连续、不重复；连续失败超过 UPSTREAM_MAX_RETRIES 次，订阅收到 unsubscribed（upstream_unavailable）
+- 上游重复投递、序号有缺口：客户端收到的事件仍然连续、不重复
+- 上游断线重连期间来了新订阅：新订阅收到完整的事件，上游只重连一次
+- 游标的边界：last_seq 超过任务的最后序号回 invalid_cursor；任务已结束且 last_seq 等于最后序号，回 subscribed 后紧接 unsubscribed（ended）
+- 会话带 last_seq 订阅：只补发序号更大的 run.created；last_seq 超过任务数回 invalid_cursor
+
+**第 5 步 心跳与连接清理**
+
+- 网关按 HEARTBEAT_MS 发 ping 帧：正常回应的客户端经过几个间隔仍然连着，不回应的在两个间隔左右被断开
+- 客户端断开后，它的订阅全部清理：上游连接释放，同一会话的其他人收到减少后的 presence
+- /metrics 报告当前的连接数、订阅数和上游事件流数
+- 收到 SIGTERM：每个客户端收到关闭码 1001，退出期间的握手返回 503 service_unavailable，进程自己退出，退出码为 0
+
+**第 6 步 慢客户端**
+
+- 停止读取的客户端落后超过缓存：收到 resync_required，之前的事件连续，last_seq 是最后发出的序号，之后没有这个订阅的事件；读得快的订阅者照常收到全部事件
+- 按 resync_required 的 last_seq 重新订阅：补发也受积压上限约束，补齐之后的事件、接上实时事件，不会再被要求重新订阅
+- 积压超过上限后 SLOW_CLIENT_TIMEOUT_MS 内一直写不出去：以关闭码 4008 断开
+- 完全不读的客户端：关闭握手过了 CLOSE_TIMEOUT_MS 还没完成，网关直接断开它
+
+**第 7 步 多实例**
+
+- 在一个实例换的票据能在另一个实例握手，并且只能用一次
+- 经实例 A 发起任务，连在实例 B、订阅同一会话的客户端收到 run.created
+- presence 合计同一组实例上的订阅连接；REDIS_PREFIX 不同的另一组网关互不干扰
+- 实例被强制结束后，它的人数在 PRESENCE_TTL_MS 之后从其他实例的合计里消失
+- 实例 B 与 Redis 断线期间漏掉的通知，重连后按序号从上游补齐
+- 没有配置 REDIS_URL 时单实例照常工作：票据、经网关发起任务的通知、presence
+- Redis 断开时：已有的连接照常收任务事件和本实例发起的任务通知，换票据返回 503 service_unavailable
+
+两道选做题，不判题：
+
+1. **上游卡住。** Agent 服务的连接还开着，但一直不发数据（连心跳都没有）。网关现在发现不了。参照 1.11 的空闲超时，给 `RunFeed` 加一个「多久收不到任何数据就当作断线重连」的计时，想想它和 Agent 服务的 `HEARTBEAT_MS` 是什么关系。
+2. **限流。** OWASP 建议限制每条连接收消息的频率。给 `Connection` 加一个令牌桶（2.12 写过），超过时回什么错误码、要不要断开？先改规格，再改代码。
+
+## 小结
+
+- 浏览器的 WebSocket 带不了请求头：先用密钥换一张一次性、短期有效的票据，放进握手地址。票据只存哈希，取出和删除是一个原子操作；握手先查来源（逐字比较白名单，不带 Origin 的放行），再取票据。
+- 一条连接上的每个订阅带着自己的序号从事件来源里取：消息顺序由订阅保证，快的跟在最后，慢的停在自己的位置。
+- 同一个（密钥, 任务）共用一条上游连接，最后一个订阅走后保留一会儿；决定断开时同步地从注册表删掉；缓存以外的续传另开请求补发，补到接上为止；上游重连期间的新订阅从缓存补发，不另开上游。
+- 任务主题的序号来自 Agent 服务，会话主题的序号是任务在会话里的位置，同样来自 Agent 服务的数据：丢了、乱了、跳了，都能回上游按序号补。
+- 慢客户端：积压超过上限就暂停，事件留在共用的缓存里；落到缓存外面就要求重新订阅；暂停太久以 4008 关闭，关闭握手超时用 `terminate()` 断开。补发也遵守同一个上限。
+- 多实例：票据存 Redis，会话通知和在线人数经发布订阅传话；发布订阅至多投递一次，所以它只是提醒，跳号和重连时回上游补；在线人数靠定时重报和过期作废，扛住实例崩溃。
+
+这节课写出的网关是工作台的实时入口。第 5 阶段的工作台照 `projects/realtime-gateway/spec` 接入：会话列表、正在执行的任务、待确认的工具调用都经这一条 WebSocket 订阅，多个窗口、手机和电脑看到的是同一份进度；第 8 阶段的桌面端以不带 Origin 的客户端身份连接同一个网关。Agent 服务（2.19 和后面三门语言的实现）只管执行任务和保存事件，网关只管分发；两者之间的约定只有一条：事件带序号，可以按序号重取。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'WebSockets 标准：WebSocket 接口（构造函数、bufferedAmount、close）', href: 'https://websockets.spec.whatwg.org/' },
+    { title: 'RFC 6455：The WebSocket Protocol（Origin 的考虑、关闭码、Ping/Pong）', href: 'https://datatracker.ietf.org/doc/html/rfc6455' },
+    { title: 'IANA：WebSocket Close Code Number 登记表', href: 'https://www.iana.org/assignments/websocket/websocket.xhtml#close-code-number' },
+    { title: 'OWASP：WebSocket Security Cheat Sheet', href: 'https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html' },
+    { title: 'ws 文档：WebSocket 和 WebSocketServer 的 API', href: 'https://github.com/websockets/ws/blob/master/doc/ws.md' },
+    { title: 'ws：How to detect and close broken connections', href: 'https://github.com/websockets/ws#how-to-detect-and-close-broken-connections' },
+    { title: 'Redis 文档：Pub/Sub（投递语义、编号库与作用域）', href: 'https://redis.io/docs/latest/develop/pubsub/' },
+    { title: 'Redis 文档：GETDEL', href: 'https://redis.io/docs/latest/commands/getdel/' },
+    { title: 'Redis 文档：Redis Streams', href: 'https://redis.io/docs/latest/develop/data-types/streams/' },
+    { title: 'MDN：WebSocket', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/WebSocket' },
+  ]}
+/>

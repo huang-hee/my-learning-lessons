@@ -86,6 +86,14 @@ describe('sliceSource 区域', () => {
     expect(sliceSource(source, { region: 'SSE 格式' })).toBe('send();');
   });
 
+  it('SQL 用 -- 写区域标记', () => {
+    const source = ['-- region 表', 'create table t ();', '-- endregion 表', '-- 普通注释'].join(
+      '\n',
+    );
+    expect(sliceSource(source, { region: '表' })).toBe('create table t ();');
+    expect(sliceSource(source)).toBe('create table t ();\n-- 普通注释');
+  });
+
   it('落单的 region 注释是普通注释，保留在代码里', () => {
     const source = ['def f():', '    # region 选择要看部署文档', '    return 1'].join('\n');
     expect(sliceSource(source)).toBe(source);

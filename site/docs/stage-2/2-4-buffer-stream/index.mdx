@@ -1,0 +1,550 @@
+---
+lesson: '2.4'
+language: node
+goals:
+  - 说清 Buffer 和 Uint8Array 的关系，判断一段数据占的内存该看 rss、heapUsed 还是 arrayBuffers
+  - 说清 highWaterMark、write() 返回 false 和 drain 怎样组成背压，判断一段读写代码会不会让内存一直涨
+  - 用 pipeline 和异步生成器写出边读边处理的导出，出错和取消时所有的流都被关闭、错误交给调用方
+  - 写出能处理任意切点的按行解析：汉字被切开、最后一行没有换行、坏行跳过并记下行号
+  - 判断 Transform 里抛错和回调传错的差别，在 Web Streams 和 Node 的流之间互相转换
+prerequisites:
+  - '1.3'
+  - '2.1'
+---
+
+## 为什么需要
+
+运营要导出某个会话的全部对话日志。日志是按行分隔的 JSON（NDJSON），一行一条消息，最大的一份有 2 GB。第一版这样写：`readFile` 读进来，`toString()`，按换行切开，过滤、压缩后写出去。上线当天就报错：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/string-limit.ts" region="limit"
+```
+
+```bash
+cd lessons/stage-2/2-4-buffer-stream
+node examples/string-limit.ts
+```
+
+```text title="运行输出"
+一个字符串最多 536870888 个字符
+转成字符串： ERR_STRING_TOO_LONG Cannot create a string longer than 0x1fffffe8 characters
+```
+
+文件能整个读进 `Buffer`，却转不成一个字符串。小一点的文件不报错，内存却难看。同样导出 300 MB，整份读进来和边读边处理，各项内存的峰值：
+
+```bash
+node examples/whole-vs-stream.ts
+```
+
+```text title="运行输出（数字取决于机器和 Node 版本）"
+                      rss    heapUsed  arrayBuffers
+整份读进来再处理   1459 MB    154 MB    300 MB
+边读边处理          119 MB     27 MB      5 MB
+```
+
+[2.1](/stage-2/2-1-node-runtime/) 讲过，Node 的一个进程同时服务所有请求。一个导出把内存吃掉 1.4 GB，同一进程里的其他请求都跟着受影响，容器的内存上限一到，整个进程被杀掉。
+
+改成边读边写之后还有一个坑：目标是一块慢磁盘或者一个网速很慢的客户端时，读得比写得快，读进来的数据排在内存里，内存照样一直涨。这一节写 `exportMessages`：边读边过滤、脱敏、压缩，目标慢时源也停下，出错、取消时所有的流都关闭。后面 2.5 的服务端往客户端推数据，用的就是这一节的背压和取消。
+
+## 原理
+
+### Buffer：V8 堆外的一段字节
+
+Node 处理字节用 `Buffer`。它是 `Uint8Array` 的子类，浏览器里怎么用 `Uint8Array`，这里也一样能用；多出来的是编码转换（`toString('utf8')`、`Buffer.from(text)`）和一些读写整数的方法。
+
+区别在内存：`Buffer` 的字节不在 V8 管理的 JavaScript 堆里，而是另外向系统申请的。`process.memoryUsage()` 里能看到这几个数：
+
+| 字段 | 是什么 |
+| --- | --- |
+| `heapUsed` | V8 堆里正在用的部分：对象、数组、闭包 |
+| `arrayBuffers` | 所有 `ArrayBuffer`、`Buffer` 的字节 |
+| `external` | V8 之外由 JavaScript 对象持有的内存，包含 `arrayBuffers` |
+| `rss` | 进程实际占用的物理内存，上面全部加上代码、栈 |
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/memory.ts" region="memory"
+```
+
+```bash
+node --expose-gc examples/memory.ts
+```
+
+```text title="运行输出（本机 macOS，数字取决于机器和 Node 版本）"
+单位 MB                  rss  heap  ext  arrayBuffers
+开始                      72    8   11    3
+分配 200 MB 的 Buffer     73    8  211  203
+写满它                   273    8  211  203
+丢掉并回收               273    8    8    0
+```
+
+- 分配 200 MB 的 `Buffer`，`heapUsed` 一点没动，涨的是 `arrayBuffers` 和 `external`。只盯着 `heapUsed` 会以为内存没问题。
+- `allocUnsafe` 刚分配时 `rss` 也没动：系统只是答应给这么多，页面真被写到才占物理内存。
+- 丢掉并回收后 `arrayBuffers` 归零，`rss` 在这台机器上没有回落：释放的内存先留在进程里备用，还不还给系统、什么时候还，取决于系统的内存分配器。所以 `rss` 下不来不一定是泄漏，要看它是不是一直往上走。
+- `--max-old-space-size` 限制的是 V8 堆，管不到 `Buffer`。
+
+小的 `Buffer` 是从一块共用的内存池里切出来的：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/memory.ts" region="relation"
+```
+
+```text title="运行输出（节选，偏移取决于运行时的内存池）"
+Buffer 是 Uint8Array： true ；长度 6 字节
+小 Buffer 共用一块内存池：底层 ArrayBuffer 65536 字节，从第 1448 个字节开始
+```
+
+`buf.buffer` 是整块池子，不是这 6 个字节。把它交给只认 `ArrayBuffer` 的接口时，要带上 `byteOffset` 和 `length`，否则会把别人的数据一起带过去。
+
+字节转文字时，一个汉字的 3 个字节可能被切在两片里，[1.3](/stage-1/1-3-web-streams/) 讲过用 `TextDecoder` 的 `{ stream: true }` 接着解码。Node 里还有一个专门干这件事的 `StringDecoder`：`decoder.write(chunk)` 返回能解出来的文字，没凑齐的字节留到下一次，最后调用 `decoder.end()` 交出剩下的。
+
+### 四种流
+
+Node 的流和 1.3 的 Web Streams 是同一个思路、两套接口。对照着看：
+
+| Node 的流 | 对应的 Web Streams | 例子 |
+| --- | --- | --- |
+| `Readable` 可读流 | `ReadableStream` | 读文件、HTTP 请求体 |
+| `Writable` 可写流 | `WritableStream` | 写文件、HTTP 响应 |
+| `Duplex` 双工流 | 一对读写端 | TCP 连接 |
+| `Transform` 转换流 | `TransformStream` | `zlib` 的压缩 |
+
+`Duplex` 的两头互不相干，比如一条 TCP 连接，读到的是对方发来的，写进去的发给对方。`Transform` 是特殊的 `Duplex`：写进去的经过处理，从读的那头出来。
+
+两套接口的差别在细节：Node 的流是事件驱动的（`data`、`end`、`error`、`drain`），可读流还分「流动」和「暂停」两种模式；默认传 `Buffer`，开了 `objectMode` 才能传任意对象。日常不必记这些，用下面讲的 `pipeline` 和 `for await` 就绕开了。
+
+### 背压：highWaterMark、write() 返回 false、drain
+
+每个流内部有一个缓冲区，`highWaterMark` 是它的水位线：攒到这么多就不想再要了。可写流这边，信号是 `write()` 的返回值：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/backpressure.ts" region="slow-writable"
+```
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/backpressure.ts" region="write-false"
+```
+
+```bash
+node examples/backpressure.ts
+```
+
+```text title="运行输出（第 ①② 幕）"
+① 默认的 highWaterMark
+   字节流 65536 字节，对象模式 16 个
+② write() 的返回值：缓冲区达到 highWaterMark 后返回 false，数据照样收下
+   write('ab') → true，缓冲区里有 2 字节
+   write('cd') → false，缓冲区里有 4 字节
+   write('ef') → false，缓冲区里有 6 字节
+   write('gh') → false，缓冲区里有 8 字节
+   drain：缓冲区清空了，现在有 0 字节
+```
+
+- `write()` 返回 `false` 是在说「缓冲区到水位线了，先别写」，但这次的数据它照样收下了。继续写，它也照收，缓冲区就越过水位线一直涨。它是一个请求，不是一道闸门。
+- 缓冲区写空后触发 `drain` 事件，表示可以接着写了。
+- 默认的水位线：字节流 64 KiB（[Node 22 起](https://nodejs.org/api/stream.html#streamgetdefaulthighwatermarkobjectmode)，Windows 上是 16 KiB），对象模式 16 个。
+
+守规矩的写法是返回 `false` 就停下来等 `drain`：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/backpressure.ts" region="wait-drain"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 守规矩的写法：返回 false 就等 drain
+   写了 200 字节，缓冲区最多积了 2 字节
+   不等 drain：写完时缓冲区积了 200 字节
+```
+
+不等 `drain` 的那种，目标有多慢，内存里就积多少。换成几 GB 的日志和一个慢客户端，就是开头说的「边读边写内存还是一直涨」。
+
+对象模式下，水位线数的是个数，不管每个对象多大：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/backpressure.ts" region="object-mode"
+```
+
+```text title="运行输出（第 ④ 幕）"
+④ 对象模式：highWaterMark 数的是个数，不是字节
+   push 一个 1 字符的对象 → true，队列里有 1 个
+   push 一个 1048576 字符的对象 → false，队列里有 2 个
+   push 一个 5 字符的对象 → false，队列里有 3 个
+```
+
+可读流这边，`push()` 返回 `false` 表示队列满了，和 1.3 里 `desiredSize` 降到 0 是一个意思：流不再调用 `read()` 要数据，等下游读走一些再说。
+
+一条管道里，每一段都有自己的水位线。最下游写不动时，它的缓冲区先满，上一段停下来等 `drain`，上一段的缓冲区接着满，一直传回源，源就不再被读：
+
+<Figure
+  name="stage-2/2-4-buffer-stream/backpressure"
+  alt="上排四个方框从左到右是数据的方向：源（日志文件、可读流）、toOutput（切行、过滤、脱敏）、createGzip()（压缩）、目标（写得很慢），之间是标着数据的箭头。下排四个方框从右往左按编号用粗箭头连起来，标着背压：① 目标的 write 迟迟不回调，缓冲区攒到 highWaterMark，write() 返回 false；② pipeline 等 drain，不再从 gzip 读，gzip 的输出攒满；③ gzip 不再收，生成器停在 yield 上不往下跑；④ 源不再被读，停在 highWaterMark，文件不再往内存里读。底部便签：目标重新写得动时反过来，drain 触发，上一段接着往下送；内存里最多积着各段 highWaterMark 加起来那么多数据，和文件多大无关。"
+  caption="图 1　目标写不动时，背压沿着管道一段段传回源"
+/>
+
+### 用 for await 读流
+
+手动处理 `write()` 和 `drain` 很容易漏。读的这一边有更省事的写法：可读流支持异步迭代，`for await` 每次拿一片，循环体里的 `await` 没结束，就不会去要下一片：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/async-iterate.ts" region="iterate"
+```
+
+```bash
+node examples/async-iterate.ts
+```
+
+```text title="运行输出"
+处理了 10 片，源一共被要了 14 片；break 之后 destroyed = true
+```
+
+处理得慢，源就只比处理多跑出水位线那么几片。循环里 `break`、`return` 或者抛错时，[流会被销毁](https://nodejs.org/api/stream.html#readablesymbolasynciterator)，不会留着一个读到一半的文件。
+
+### pipeline，而不是 .pipe()
+
+`.pipe()` 是 Node 最早的串流方法：`a.pipe(b).pipe(c)`。它会处理背压，却不管出错：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/pipe-vs-pipeline.ts" region="pipe"
+```
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/pipe-vs-pipeline.ts" region="pipeline"
+```
+
+```bash
+node examples/pipe-vs-pipeline.ts
+```
+
+```text title="运行输出"
+源出错，用 .pipe()：    源关闭，中间开着，目标开着
+源出错，用 pipeline：   源关闭，中间关闭，目标关闭；Promise 拒绝：源出错
+目标出错，用 .pipe()：    源开着，中间开着，目标关闭
+目标出错，用 pipeline：   源关闭，中间关闭，目标关闭；Promise 拒绝：目标出错
+```
+
+[Node 文档](https://nodejs.org/api/stream.html#readablepipedestination-options)写明了 `.pipe()` 的这个限制：源出错时目标不会自动关闭，要手动关掉每一个流。目标是文件时，文件句柄（进程打开一个文件后拿到的编号，数量有上限）一直不释放；还有一个更隐蔽的后果：错误只发在出错的那个流上，等着目标写完的代码永远等不到结果。
+
+`node:stream/promises` 里的 `pipeline` 把这些都管了：任何一段出错，它销毁所有的流，返回的 Promise 以这个错误拒绝。最后一个参数传 `{ signal }`，取消时也是同样的收尾。它还能接受异步生成器函数作为中间的一段，下面的练习就这样写。
+
+<Figure
+  name="stage-2/2-4-buffer-stream/pipe-vs-pipeline"
+  alt="上下两行对比。上行 source.pipe(gzip).pipe(target)：源出错、自己销毁（红），gzip 开着、等不到结束（灰色虚线），目标开着、句柄不释放（灰色虚线），最右边调用方：等 finish 的 Promise 永远等不到（红）。下行 await pipeline(source, gzip, target)：源出错、自己销毁（红），gzip 和目标都被 pipeline 销毁（绿），调用方：Promise 以源的错误拒绝（绿）。底部便签：目标出错时也一样，.pipe() 只是断开连接，源停在那里不关；pipeline 把所有的流都销毁；最后一个参数传 signal，取消时也是同样的收尾。"
+  caption="图 2　源出错时，.pipe() 只关了出错的那一个，pipeline 关掉所有的流"
+/>
+
+### Transform 里怎么报错
+
+自己写 `Transform` 时，处理一片数据出错，有三种写法：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/transform-errors.ts" region="run"
+```
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/transform-errors.ts" region="three-ways"
+```
+
+```bash
+node examples/transform-errors.ts
+```
+
+```text title="运行输出"
+① 回调传错
+   pipeline 拒绝：解析失败
+② 同步抛错
+   pipeline 拒绝：解析失败
+③ async 函数里抛错
+   没人接住的拒绝：解析失败
+   1 秒后 pipeline 还没有结束
+```
+
+- ① 把错误传给回调，是文档规定的写法：流被销毁，`pipeline` 拒绝。
+- ② 同步抛错在这台机器上也被接住了，但 [Node 文档](https://nodejs.org/api/stream.html#errors-while-writing)把在 `_write()` 这类方法里直接抛错定为未定义行为，不要依赖它。
+- ③ 最危险：`transform` 写成 `async` 函数，里面抛的错变成一个被拒绝的 Promise，流根本不看这个返回值。回调永远没被调用，管道一直卡着；那个拒绝没人接住，在服务端默认会让整个进程退出。要在 `transform` 里用 `await`，就用 `try/catch` 包住，把错误交给回调；更省事的是像下面的练习那样，改用异步生成器。
+
+### Web Streams 和 Node 的流互转
+
+`fetch` 返回的 `response.body` 是 Web 的 `ReadableStream`，`zlib`、`fs`、HTTP 用的是 Node 的流，两边经常要接起来：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/web-interop.ts" region="from-web"
+```
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/web-interop.ts" region="to-web"
+```
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/web-interop.ts" region="from-generator"
+```
+
+```bash
+node examples/web-interop.ts
+```
+
+```text title="运行输出"
+① fromWeb 之后压缩： [ '{"id":"m1"}', '{"id":"m2"}' ]
+② toWeb 之后解码： 你好
+③ Readable.from(异步生成器)： [ '第 1 行', '第 2 行', '第 3 行' ]
+```
+
+- `Readable.fromWeb()`、`Readable.toWeb()`，还有可写流的 `Writable.fromWeb()`、`Writable.toWeb()`，在两种流之间转换，背压和取消会跟着传过去。它们在 [Node 24 起标为稳定](https://nodejs.org/api/stream.html#streamreadablefromwebreadablestream-options)。
+- `pipeline` 本身也能直接接受 Web 的流（18.16、19.7 起）。
+- `Readable.from()` 把一个可迭代对象或异步生成器包成可读流：下游要了，生成器才往下跑一步。
+
+## 动手写
+
+练习文件是 `src/export.ts`，要实现：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/starter/src/export.ts" lines="5-23"
+```
+
+`source` 是 NDJSON 格式的消息日志，一行一条消息（字段和 2.19 的消息一致）；导出时只留 `filter` 返回 `true` 的消息，每条先经过 `redact`，写成一行 JSON，gzip 压缩后写进 `sink`。解析一行用 `src/messages.ts` 里写好的 `parseMessage`（不合法时抛错），写成一行用 `toLine`。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.4" />
+
+判题会在一个只给 64 MB 堆的子进程里导出约 300 MB 的日志，数据边生成边读、不落盘，所以要几秒钟。
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ 在 64 MB 堆上限的子进程里导出约 300 MB 数据，Buffer 内存不跟着数据量涨
+  ✗ 坏行记下行号并跳过，不让整个导出失败
+  ✗ 目标很慢时，源被读取的量有上限
+  ✗ 源出错或目标出错时，三个流都关闭，错误交给调用方
+  ✗ 调用 abort 后导出很快停下，三个流都关闭，Promise 以取消拒绝
+
+已满足的要求（3 条）：
+  ✓ 导出的内容正确：按条件过滤、脱敏、gzip 压缩，统计数字对得上
+  ✓ 一行被切在任意位置（包括汉字中间）结果都一样
+  ✓ 最后一行没有换行符也会导出
+```
+
+起始代码就是开头那种写法，先读完再处理：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/starter/src/export.ts" region="starter"
+```
+
+它满足的三条都是靠「整份读进来」：所有字节拼在一起再解码、再切行，就不会切坏汉字，最后一行也在里面。等第 2 步改成边读边处理，这三条要重新保住。
+
+### 第 1 步：坏行跳过，记下行号
+
+几百万行的日志里总会混进几行坏的：写到一半进程被杀、手工改过。现在 `parseMessage` 一抛错，整个导出就失败了。在 `exportMessages` 的 `for` 循环里，把解析包进 `try/catch`，并加一个行号计数：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/steps/step1/src/export.ts" lines="39-61"
+```
+
+- `lineNumber` 在 `for` 之前声明，每一行（包括空行）先加 1，所以报出来的行号和用编辑器打开文件看到的一致。
+- 空行跳过，不算坏行，也不计入 `lines`。
+- `message` 声明在 `try` 外面、类型写成 `ChatMessage`：`catch` 里 `continue` 了，TypeScript 知道走到后面时它一定有值。
+
+判题结果：8 条中满足 4 条，新满足「坏行记下行号并跳过，不让整个导出失败」。
+
+### 第 2 步：用 pipeline 边读边处理
+
+现在把整份读进来的写法换掉。思路是一条四段的管道：源 → 一个把字节变成要写出的文字的异步生成器 → `createGzip()` → 目标，用 `pipeline` 串起来。
+
+先换顶部的导入，`gzipSync` 不用了：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/steps/step2/src/export.ts" lines="1-5"
+```
+
+然后用下面三段替换整个 `exportMessages`（连同它上面「起始版本」的注释）。第一段把第 1 步处理一行的逻辑抽成 `handle`，返回这一行要写出的内容：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/steps/step2/src/export.ts" lines="28-56"
+```
+
+第二段是管道中间的那一段，写在 `handle` 后面：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/steps/step2/src/export.ts" region="to-lines"
+```
+
+- `pipeline` 把源的每一片交给 `toOutput` 的参数 `chunks`，`toOutput` 每 `yield` 一次，就往 gzip 送一片。下游写不动时，`yield` 停在那里，`for await` 也就不去要源的下一片：背压是 `pipeline` 和异步生成器一起接上的，不用自己处理 `drain`。
+- `StringDecoder` 处理被切开的汉字；`rest` 存还没遇到换行的半行，和 1.3 的 `splitLines` 一个思路。
+- 一片里的所有行处理完拼成一个字符串再 `yield`，而不是每行 `yield` 一次：300 MB 的日志有几十万行，每行一次会多出几十万次很小的写入。
+- 循环结束后，`decoder.end()` 交出最后几个字节，`rest` 里剩下的就是没有换行的最后一行。
+
+第三段调用 `pipeline`，写在 `toOutput` 后面：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/examples/steps/step2/src/export.ts" lines="80-83"
+```
+
+改完，`exportMessages` 里没有任何一个地方攒着整份数据：同一时刻内存里只有各段缓冲区里的那么几片。判题结果：8 条中满足 7 条，新满足的是：
+
+- 在 64 MB 堆上限的子进程里导出约 300 MB 数据，Buffer 内存不跟着数据量涨
+- 目标很慢时，源被读取的量有上限
+- 源出错或目标出错时，三个流都关闭，错误交给调用方
+
+### 第 3 步：取消
+
+还剩取消：
+
+```text title="判题输出（第 2 步，节选）"
+  ✗ 调用 abort 后导出很快停下，三个流都关闭，Promise 以取消拒绝
+    说明：调用 abort 之后 3 秒，导出还没有停下。signal 要交给 pipeline（最后一个参数 { signal }），它会在取消时销毁所有的流
+    期望：很快以取消拒绝
+```
+
+参数的解构里加上 `signal`，再把它交给 `pipeline` 的最后一个参数：
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/solution/src/export.ts" lines="29-33"
+```
+
+```ts file="../../../../lessons/stage-2/2-4-buffer-stream/solution/src/export.ts" lines="80-83"
+```
+
+取消时 `pipeline` 以 `AbortError` 拒绝，它的 `cause` 是 `abort(reason)` 传进来的原因，调用方据此分清是用户取消还是真的出错。判题结果：8 条全部满足。
+
+| 改完 | 改了什么 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | — | 3 / 8 |
+| 第 1 步 | 解析放进 `try/catch` | 4 / 8 |
+| 第 2 步 | `pipeline` 加异步生成器 | 7 / 8 |
+| 第 3 步 | `{ signal }` | 8 / 8 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.4 --mine" />
+
+示例分四幕：导出一小段日志；300 MB 在 64 MB 堆的子进程里的内存峰值；目标卡住时源被读了多少；出错和取消时三个流的状态。下面是参考答案的输出：
+
+```text title="pnpm lesson demo 2.4 输出（参考答案，数字取决于机器）"
+① 导出一小段日志：只要会话 s-1，手机号打码
+   统计：{"lines":3,"exported":1,"filtered":1,"badLines":[3]}
+   解压后：{"id":"m1","sessionId":"s-1","role":"user","content":"我的手机号是 ***********","createdAt":"2026-01-01T00:00:01.000Z"}
+② 在只有 64 MB 堆的子进程里导出 300 MB（边生成边读，不落盘），各项内存的峰值
+   用时 0.9 秒，导出 23640 条
+   rss 119.1 MB，heapUsed 26.5 MB，arrayBuffers 5.3 MB（数字取决于机器）
+③ 目标卡住不动 1 秒，源被读了多少
+   源一共 48 MB，被读了 0.4 MB；目标缓冲区里排着 0.1 MB
+④ 出错和取消时，三个流的状态
+   源出错：拒绝：Error：读日志时磁盘出错
+     源已关闭，压缩流已关闭，目标已关闭
+   目标出错：拒绝：Error：目标磁盘满了
+     源已关闭，压缩流已关闭，目标已关闭
+   50 毫秒后取消：拒绝：AbortError：The operation was aborted
+     源已关闭，压缩流已关闭，目标已关闭
+```
+
+用起始代码跑（`pnpm lesson demo 2.4 --mine`），第 ① 幕遇到最后那个坏行，整个导出失败；第 ② 幕的 `arrayBuffers` 是 300 MB，第 ③ 幕源被读完了全部 48 MB，第 ④ 幕目标一直开着。
+
+## 常见错误
+
+<Callout type="warning" title="导出的内容偶尔有乱码，换个文件又好了">
+  每一片单独 `chunk.toString('utf8')`。切点落在一个汉字的字节中间时，前后两片各有半个字，都解成了替换字符「�」。用同一个 `StringDecoder` 接着解码。
+</Callout>
+
+<Callout type="warning" title="最后一条消息总是丢">
+  源读完后没有处理 `rest`。日志最后一行后面常常没有换行符，它一直留在 `rest` 里。循环结束后调用 `decoder.end()`，`rest` 不为空就当作最后一行处理。
+</Callout>
+
+<Callout type="warning" title="一行写坏了，整个导出失败">
+  `parseMessage` 的异常没有接住，它沿着生成器一路抛到 `pipeline`，整条管道被销毁。在处理一行的地方 `try/catch`，记下行号、跳过。
+</Callout>
+
+<Callout type="warning" title="目标慢的时候内存一直涨">
+  `for await` 读源，循环里 `gzip.write(...)` 却不看返回值。`write()` 返回 `false` 也照样收下数据，源被读得飞快，全堆在 gzip 的缓冲区里。用 `pipeline` 串起来；一定要自己写，就在返回 `false` 时 `await once(stream, 'drain')`。
+</Callout>
+
+<Callout type="warning" title="源出错后，导出的 Promise 一直不结束，目标文件一直开着">
+  用 `.pipe()` 串起来，再等目标的 `finish`。源出错时，错误只发在源上，目标不会被关闭，也永远等不到 `finish`。换成 `pipeline`。
+</Callout>
+
+<Callout type="warning" title="点了取消，导出还在后台跑完">
+  `signal` 收下了却没有交给 `pipeline`。取消要传到真正在干活的地方：`pipeline(..., { signal })` 会在取消时销毁所有的流。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个服务在内存里缓存了 500 个上传的图片，每个是 1 MB 的 Buffer。`process.memoryUsage()` 里哪一项会因此多出约 500 MB？"
+  options={['heapUsed：Buffer 是 Uint8Array 的子类，属于 JavaScript 对象，字节也放在 V8 的堆里', 'arrayBuffers：字节在 V8 堆外，算在 arrayBuffers 里', 'heapTotal：V8 先预留出一块足够大的堆空间，再把这些 Buffer 的字节放进去', '哪一项都不会：Buffer 都从共享的内存池里切出来，不会额外再占内存']}
+  answer={2}
+  explanation="Buffer 对象本身很小，在堆里；它的字节是向系统另外申请的，算在 arrayBuffers 里，arrayBuffers 又包含在 external 里。只看 heapUsed 会以为内存没问题。内存池只用于很小的 Buffer，1 MB 的不走池子。"
+/>
+
+<Quiz
+  type="single"
+  question="`const ok = file.write(chunk)` 返回了 `false`。这一片 chunk 怎么样了？"
+  options={['被丢弃了：缓冲区已经满了，这一片没写进去，要等 drain 之后重新写一遍', '还没决定收不收：先挂起这一片，等 drain 触发时再决定要不要写进去', '收下了，排在缓冲区里；false 只是说先别再写', '抛出一个缓冲区已满的异常，要用 try/catch 接住它，再决定是否重试']}
+  answer={3}
+  explanation="write() 返回 false 时数据照样收下，只是告诉你缓冲区已经达到 highWaterMark。继续写它也照收，缓冲区就越过水位线一直涨，这正是不等 drain 时内存上涨的原因。以为数据被丢弃，就会重复写入。"
+/>
+
+<Quiz
+  type="single"
+  question="一个对象模式的可读流，`highWaterMark` 是 16。每个对象带着一张 2 MB 的图片。下游不读时，队列里最多会积多少？"
+  options={['16 个对象，约 32 MB', '16 KB：对象模式下 highWaterMark 的单位是 KB，攒到 16 KB 就停', '16 字节：和字节流一样按字节算，第一个对象进来就超过了', '没有上限：对象模式下流不做背压，下游不读也会一直往队列里放']}
+  answer={1}
+  explanation="对象模式下 highWaterMark 数的是对象的个数，不管每个对象多大。16 个 2 MB 的对象就是 32 MB。对象很大时，要把水位线调小。"
+/>
+
+<Quiz
+  type="single"
+  question="`source.pipe(gzip).pipe(target)`，然后 `await finished(target)`。读源的时候磁盘出错了，会怎样？"
+  options={['finished(target) 以这个错误拒绝，pipe 会把三个流都关闭，和 pipeline 一样', '错误只发在 source 上，gzip 和 target 一直开着，finished 永远等不到', 'pipe 会自动重试读一次，再失败才把错误传给 gzip 和 target', 'target 收到 end，finished 正常完成，只是导出的文件少了后面一截']}
+  answer={2}
+  explanation=".pipe() 不传递错误：源出错后销毁的只有源自己，下游既不会被关闭，也不会收到 end，等 target 的 finished 永远等不到。pipeline 会销毁所有的流，并以这个错误拒绝。"
+/>
+
+<Quiz
+  type="single"
+  question="一个 Transform 写成 `transform: async (chunk, enc, callback) => { const row = await parse(chunk); callback(null, row); }`，`parse` 偶尔抛错。抛错时会怎样？"
+  options={['和 callback(error) 一样：流被销毁，pipeline 以这个错误拒绝', 'Node 会捕获这个错误，自动把这一片重新交给 transform 再试一次', '这一片被跳过，错误打印到控制台，后面的数据照常处理', '回调没被调用，管道一直卡着，还多出一个没人接住的拒绝']}
+  answer={4}
+  explanation="async 函数里抛的错变成返回的 Promise 被拒绝，而流不看 transform 的返回值。callback 永远没被调用，这一片一直「处理中」，管道卡住；那个被拒绝的 Promise 没人接，服务端默认会让进程退出。在里面 try/catch，把错误交给 callback。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些写法，在目标写得很慢时能让源停下来，内存不一直涨？"
+  options={['await pipeline(source, transform, createGzip(), target)', 'for await 读 source，每片 target.write(片)，不看返回值', 'for await 读 source，target.write(片) 返回 false 时 await once(target, \'drain\')', 'source.on(\'data\', (片) => target.write(片))']}
+  answer={[1, 3]}
+  explanation="pipeline 和等 drain 的写法都接上了背压。不看返回值的 write 会一直收数据；监听 data 事件让源进入流动模式，源有多快就推多快，也不管目标的 write 返回什么。"
+/>
+
+<Quiz
+  type="single"
+  question="`for await (const chunk of stream)` 读到一半，找到想要的内容后 `break` 了。stream 会怎样？"
+  options={['停在原地，之后还能用另一个 for await 接着读剩下的部分', '被销毁：中途退出循环时流会被销毁', '被暂停，留在内存里，等垃圾回收器回收时才真正关闭', '继续在后台读到结尾，只是读出来的数据没有人处理']}
+  answer={2}
+  explanation="Node 文档写明：异步迭代中途退出时流会被销毁。想读一部分后留着流，要用 stream.iterator({ destroyOnReturn: false })。"
+/>
+
+## 练习
+
+在 `workspace/2.4/src/export.ts` 里按「动手写」实现 `exportMessages`。判题会检查 8 条要求：
+
+- 在 64 MB 堆上限的子进程里导出约 300 MB 数据，Buffer 内存不跟着数据量涨
+- 导出的内容正确：按条件过滤、脱敏、gzip 压缩，统计数字对得上
+- 一行被切在任意位置（包括汉字中间）结果都一样
+- 最后一行没有换行符也会导出
+- 坏行记下行号并跳过，不让整个导出失败
+- 目标很慢时，源被读取的量有上限
+- 源出错或目标出错时，三个流都关闭，错误交给调用方
+- 调用 abort 后导出很快停下，三个流都关闭，Promise 以取消拒绝
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.4" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.4" />
+
+<Note>判题里的大数据在子进程里边生成边读，不写磁盘。没满足「内存不跟着数据量涨」时，说明会给出 arrayBuffers 的峰值；没满足「源被读取的量有上限」时，会给出源被读了多少 MB。</Note>
+
+做完后有两道选做题，不判题：
+
+1. 不用异步生成器，写一个 `Transform` 类完成同样的切行，放进 `pipeline` 的中间。最后一行要在 `flush` 里处理，坏行要交给回调还是跳过，想清楚再写。判题应该照样全部通过。
+2. 把 `toOutput` 里拼一片再 `yield` 改成每行 `yield` 一次，用 `pnpm lesson demo 2.4 --mine` 看第 ② 幕的用时怎么变。
+
+## 小结
+
+- `Buffer` 是 `Uint8Array` 的子类，字节在 V8 堆外：看内存要看 `arrayBuffers` 和 `rss`，只看 `heapUsed` 会漏掉它。`rss` 下不来不一定是泄漏，要看趋势。
+- 每个流有自己的 `highWaterMark`：字节流默认 64 KiB，对象模式默认 16 个、数的是个数。`write()` 返回 `false` 时数据照收，要停下来等 `drain`，否则目标多慢内存就涨多少。
+- 背压沿着管道一段段传回源；`for await` 读流自带背压，中途退出会销毁流。
+- 用 `pipeline` 而不是 `.pipe()`：任何一段出错或被取消，它销毁所有的流，并把错误交给调用方。
+- 按行处理要用 `StringDecoder` 接着解码、留住半行、最后处理剩下的那一行；坏行跳过并记下行号。
+- Transform 里出错要交给回调；`async` 函数里抛错会让管道卡住并产生没人接住的拒绝。Web Streams 和 Node 的流用 `fromWeb`、`toWeb` 互转。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node.js 文档：Stream（缓冲、背压、pipeline）', href: 'https://nodejs.org/api/stream.html' },
+    { title: 'Node.js 文档：stream.pipeline()', href: 'https://nodejs.org/api/stream.html#streampipelinesource-transforms-destination-options' },
+    { title: 'Node.js 学习指南：流里的背压', href: 'https://nodejs.org/en/learn/modules/backpressuring-in-streams' },
+    { title: 'Node.js 文档：Buffer', href: 'https://nodejs.org/api/buffer.html' },
+    { title: 'Node.js 文档：StringDecoder', href: 'https://nodejs.org/api/string_decoder.html' },
+    { title: 'Node.js 文档：process.memoryUsage()', href: 'https://nodejs.org/api/process.html#processmemoryusage' },
+    { title: 'Node.js 文档：Web Streams API', href: 'https://nodejs.org/api/webstreams.html' },
+    { title: 'NDJSON 格式说明', href: 'https://github.com/ndjson/ndjson-spec' },
+  ]}
+/>

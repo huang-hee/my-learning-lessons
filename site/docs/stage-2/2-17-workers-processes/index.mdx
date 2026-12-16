@@ -1,0 +1,510 @@
+---
+lesson: '2.17'
+language: typescript
+goals:
+  - 说清 Worker 线程、子进程、集群各是什么结构，判断一个场景该用哪种，或者根本不该用
+  - 判断线程之间传数据该复制、转移还是共享内存，说出各自的代价
+  - 写出一个线程池：有上限、能排队、结果对得上、线程崩溃能补上、能取消、能关闭
+  - 写出一个安全的命令执行器：不经过 shell、有时间和输出上限、结束时清理整棵进程树
+prerequisites:
+  - '2.1'
+  - '2.2'
+---
+
+## 为什么需要
+
+会话服务要加一个功能：导出长对话时，计算每两段回复之间的文本相似度，把重复的合并掉。算一次要将近 1 秒。上线后，每有人导出一次，所有人正在流式接收的回复就一起停住 1 秒。2.2 讲过原因：计算在主线程上同步执行，这 1 秒里别的回调一个也执行不了。
+
+本节示例（`pnpm lesson demo 2.17`）的第一幕对比了两种做法：
+
+```text title="运行输出（参考答案，第一幕，数字取决于机器）"
+第一幕：8 对长文本算相似度，主线程最长被占了多久
+  在主线程上算：总共 999 毫秒，主线程最长被占 990 毫秒
+  交给线程池（4 个线程）：总共 271 毫秒，主线程最长被占 1 毫秒
+```
+
+交给线程池以后，主线程几乎没被占用，而且 4 个线程一起算，总用时也短了。2.1 讲过 Node 自己有一个 libuv 线程池，但它只跑内置模块的 C++ 工作，不跑你的 JavaScript。要让 JavaScript 在别的线程上算，得自己开线程。
+
+这节课还要写一个命令执行器 `runCommand`。Agent 经常要运行外部命令：跑测试、调用 `git`、执行模型生成的脚本。命令可能永远不结束、输出没完没了、参数里带着用户输入。这个执行器是后面「让 Agent 运行代码」的雏形，真正的隔离（沙箱）在第 4 阶段和第 10 阶段讲。
+
+## 原理
+
+### 三种方式：Worker 线程、子进程、集群
+
+<Figure
+  name="stage-2/2-17-workers-processes/three-ways"
+  alt="三栏对比图。Worker 线程：一个进程里有主线程和工作线程，各自有自己的 V8 堆和事件循环，用 postMessage 传消息（复制、转移或共享内存），适合算得久的 JavaScript，代价是每个线程有自己的堆，启动和传大数据都要时间。子进程：Node 进程用 spawn、execFile、fork 启动另一个程序（git、python、另一个 node），通过标准输入、输出、错误这几条管道通信，适合运行别的程序、隔离出错，代价是一个完整的进程，内存不共享。集群：主进程接受连接，把新连接轮流分给几个子进程，适合在一台机器上用满多个核，是同一个服务的多份副本，各自独立。"
+  caption="图 1　三种方式：Worker 线程在同一个进程里，子进程和集群各开新的进程"
+/>
+
+**Worker 线程**（`node:worker_threads`）：在同一个进程里再开一个线程，它有自己的 V8 实例、自己的堆和自己的事件循环。主线程和它之间不共享 JavaScript 对象，只能互相发消息（`postMessage`）。官方文档说得明确：Worker 适合 CPU 密集的 JavaScript 运算，对 I/O 密集的工作帮助不大，Node 内置的异步 I/O 比 Worker 更高效。线程不是免费的：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/worker-cost.ts" region="cost"
+```
+
+```text title="运行输出（node examples/worker-cost.ts，数字取决于机器）"
+每个线程从创建到能收消息（毫秒）：13.6 11.4 12.6 11.8 11.8 11.6 11.7 11.8
+8 个空线程让进程的常驻内存多了 15.8 MB
+```
+
+本机上一个空线程启动要十几毫秒，多占约 2 MB 内存；线程里一加载代码和数据，内存还会更多。
+
+**子进程**（`node:child_process`）：启动另一个程序，它是一个独立的进程，内存完全不共享，通过标准输入、标准输出、标准错误这三条管道交换数据。三种常用的启动方式：
+
+| 方法 | 做什么 | 输出怎么拿 |
+| --- | --- | --- |
+| `spawn` | 启动一个程序 | 流，边产生边读 |
+| `execFile` | 启动一个程序，等它结束 | 结束后一次拿到，默认最多 1 MB |
+| `fork` | 启动另一个 Node 进程 | 多一条消息通道，用 `send` 传消息 |
+
+还有一个 `exec`，它把整行命令交给 shell 执行，下面会讲它的风险。
+
+**集群**（`node:cluster`）：主进程开几个子进程，它们一起监听同一个端口。按官方文档，除了 Windows，默认由主进程接受连接，再轮流分给各个子进程：
+
+```bash
+cd lessons/stage-2/2-17-workers-processes
+node examples/cluster.ts
+```
+
+```text title="运行输出（进程号取决于机器）"
+主进程 86878，8 个请求分别由这些进程处理：
+   86881 86880 86882 86879 86881 86880 86882 86879
+```
+
+集群解决的是「一个 Node 进程只有一个主线程，用不满多核机器」。现在更常见的做法是在一台机器上直接起几个容器或进程，前面放负载均衡，效果一样，还能单独重启、单独扩容。2.1 讲过，各个进程的内存互不相通，进程里的缓存、限流计数在几份副本之间不共享，2.12 用 Redis 解决这个问题。
+
+三种方式都不会让等待网络、等待数据库的代码变快，那些等待本来就不占主线程。只有「算」才需要挪走。
+
+### 线程之间怎么传数据：复制、转移、共享
+
+`postMessage` 默认**复制**：把数据按结构化克隆（structured clone，和浏览器里 `structuredClone` 同一套规则）序列化，对方收到一份新的。数据大时，复制本身就要时间，而且是在发送的线程上花的。
+
+对 `ArrayBuffer` 可以**转移**：把它放进 `postMessage` 的第二个参数（转移列表），所有权直接交给对方，不复制。官方文档说明，转移后发送这一侧就不能再用它了。
+
+还有 `SharedArrayBuffer`：两边看到同一块内存，一边写了另一边马上能读到，配合 `Atomics` 做同步。
+
+下面的示例里，工作线程收到消息就回复收到了多少字节；`roundTrip(data, transfer)` 发出一条消息，等到这条回复为止，量的是一来一回的总时间：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/clone-vs-transfer.ts" region="measure"
+```
+
+```text title="运行输出（node examples/clone-vs-transfer.ts，数字取决于机器）"
+复制：工作线程收到 200 MB，用了 37.8 毫秒；主线程这边的 byteLength 变成 209715200
+转移：工作线程收到 200 MB，用了 0.1 毫秒；主线程这边的 byteLength 变成 0
+共享：工作线程写入后，主线程读到 42
+```
+
+复制 200 MB 一来一回花了 38 毫秒，其中序列化那一段在主线程上，其余在工作线程那边；转移几乎不花时间，代价是主线程这边的 `ArrayBuffer` 变成了 0 字节，不能再用。共享内存最快，但两个线程同时读写同一块内存，要自己用 `Atomics` 保证顺序，容易出错，只在确实需要时用。
+
+### 线程池：为什么要限数量、为什么要排队
+
+每个任务开一个新线程，简单但不行：线程启动要时间、要内存；同时开几百个线程，2.1 讲过，超过核数的线程只是轮流用核，不会更快。所以和 2.1 的限流器一样，开固定上限个线程，任务多了就排队。
+
+<Figure
+  name="stage-2/2-17-workers-processes/pool-flow"
+  alt="线程池示意图。run(input) 返回 Promise，任务排进队尾；队列先来先做，有空闲线程就把队头的任务交给它；线程最多 2 个，每个线程一次只算一个任务，算完回一条消息，结果交回给 run。下方四行说明：线程崩溃（exit）时，手上的任务以 Error 拒绝，线程少了一个，有排队的任务就开新线程补上；取消排队中的任务，从队列里拿掉，以 signal.reason 拒绝，它不会开始；取消正在算的任务，JavaScript 的计算打断不了，terminate 这个线程，任务以 signal.reason 拒绝，再补新线程；close() 时排队中和正在算的都以 Error 拒绝，terminate 所有线程，之后的 run 直接拒绝。"
+  caption="图 2　线程池：排队、交付、补位，四种结束方式各怎么处理"
+/>
+
+这节的线程池让**每个线程一次只算一个任务**。好处是线程回消息时，一定是它手上那个任务的结果，对得上；线程崩溃时，也知道是哪个任务受了影响。
+
+两个只有线程才有的问题：
+
+- **线程会崩溃**。工作线程里调用了 `process.exit()`，或者有没被接住的异常，这个线程就结束了，Worker 对象先后触发 `error`（有异常时）和 `exit`。池子要把它手上的任务判为失败，再开一个新线程补位。
+- **正在算的任务打断不了**。2.1 的取消只能「排队中的不再开始」，因为线程池里的哈希停不下来。这里稍好一点：`worker.terminate()` 能结束整个线程，计算也就停了，返回一个在线程退出后完成的 Promise。代价是这个线程没了，要再开一个。
+
+### 子进程：shell 注入、输出堵塞、进程树
+
+**不要把参数拼进 shell 命令**。`exec` 把整行字符串交给 shell，分号、`$()`、反引号在 shell 里都有特殊含义。官方文档警告：不要把未经清理的用户输入交给 `exec`，含 shell 元字符的输入可以触发任意命令执行。下面只演示多输出一行字：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/shell-injection.ts" region="injection"
+```
+
+```text title="运行输出（node examples/shell-injection.ts，在 macOS、Linux 上运行）"
+exec（经过 shell）：
+标题：周报
+这一行是被注入的命令输出的
+execFile（不经过 shell）：
+标题： 周报; echo 这一行是被注入的命令输出的
+```
+
+`execFile` 和 `spawn` 默认不经过 shell，参数原样交给程序，分号只是普通字符。给它们加上 `shell: true`，就又回到了 `exec` 的风险。
+
+不经过 shell 还挡不住另一种注入：用户输入以 `-` 开头时，程序会把它当成选项。比如 `git log <输入>`，输入是 `--output=/tmp/x`，git 就会把结果写进这个文件。对策是在用户输入前面加一个 `--`（多数命令行程序约定 `--` 之后的都不是选项），或者先校验输入不以 `-` 开头。
+
+**输出要有人读**。管道有一个不大的缓冲区，子进程写满了，下一次写入就会卡住，一直等到另一端有人读走：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/pipe-full.ts" region="pipe"
+```
+
+```text title="运行输出（node examples/pipe-full.ts，字节数取决于系统）"
+父进程 1 秒没读：子进程写到 147456 字节就停住了
+开始读以后：子进程写完了 1048576 字节，正常退出
+```
+
+所以要么一直读，要么像 `execFile` 那样边读边累计，超过上限就结束子进程。官方文档说明，`exec`、`execFile` 的输出超过 `maxBuffer`（默认 1 MB）时，子进程会被结束、输出被截断。
+
+**结束命令，要结束整棵进程树**。命令自己又开了子进程（比如 `npm test` 会再开 `node`，shell 会再开具体的程序），只结束命令本身，孙进程会留下来继续运行。官方文档在 `subprocess.kill()` 一节专门提醒了这一点。在 macOS、Linux 上的办法是**进程组**：
+
+- 用 `spawn` 的 `detached: true` 启动，命令会成为一个新进程组的组长（官方文档：在非 Windows 平台上，子进程会成为新进程组和会话的组长），它开出的子孙进程默认留在这个组里。只有 `spawn` 支持 `detached`，`execFile`、`exec` 的选项里没有它，传了也会被忽略，负的进程号就找不到进程组。
+- 给负的进程号发信号，就是发给整个组：`process.kill(-pid, 'SIGKILL')`。这是 `kill` 系统调用的规则，见 Linux 和 macOS 的 kill(2) 手册。
+- 用 `SIGKILL` 而不是默认的 `SIGTERM`：`SIGTERM` 可以被程序忽略，`SIGKILL` 不能。生产环境常见的做法是先发 `SIGTERM` 给它一点时间收尾，过几秒还在再发 `SIGKILL`；这节课的判题只要求最后一定结束。
+
+新进程组还有一个副作用：在终端里按 Ctrl+C，信号只发给终端前台的那个进程组，`detached` 启动的命令不在里面，服务退出了它还在运行。所以服务退出时，要对还在运行的命令逐个 `killTree`，和 [2.5](/stage-2/2-5-native-http-streaming/) 的优雅退出放在一起做。
+
+Windows 没有进程组的这套规则，要用系统自带的 `taskkill /pid <进程号> /T /F`：按微软文档，`/T` 结束这个进程和它启动的所有子进程，`/F` 强制结束。本节的 Windows 分支按文档写，没有在 Windows 上实测。
+
+进程组也有挡不住的情况：孙进程自己再调用 `setsid` 开一个新会话（Node 里就是再用 `detached` 启动一个进程），就离开了这个组，给组发信号结束不了它。这时它还拿着输出管道，执行器要在命令退出后限时等输出关闭，到时间自己关掉管道，不然会一直等下去。要真正关住一段不可信的代码，需要操作系统级的隔离，第 4 阶段和第 10 阶段讲。
+
+## 动手写
+
+练习有两个文件要写，都在 `src/` 下：
+
+- `worker-pool.ts`：线程池 `createWorkerPool`。
+- `run-command.ts`：命令执行器 `runCommand`。
+
+另外两个文件已经写好，不用改：
+
+- `worker-runtime.ts`：工作线程这一侧的约定。工作文件调用 `serveTasks(handle)`，每收到一条消息就用 `handle` 算出结果，回一条 `WorkerReply`。
+- `similarity-worker.ts`：计算文本相似度的工作文件，示例用它。
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/starter/src/worker-runtime.ts" region="reply"
+```
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/starter/src/worker-runtime.ts" region="serve"
+```
+
+线程池的类型：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/starter/src/worker-pool.ts" region="types"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.17" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.17" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（10 条）：
+  ✗ 计算期间主线程延迟保持在低位
+  ✗ 同时运行的任务数不超过上限，也能用满上限
+  ✗ 工作线程崩溃后，线程池补上新线程，后面的任务照常完成
+  ✗ 取消排队中的任务不再执行，取消正在算的任务立刻结束
+  ✗ 关闭时拒绝没完成的任务，关闭后没有残留线程，进程能自己退出
+  ✗ 大数组用转移交给工作线程，而不是复制一份
+  ✗ 命令超时或自己退出后，它开出的子孙进程都不留下
+  ✗ 命令退出后输出收全，有进程一直占着输出也能按时返回
+  ✗ 参数里的特殊字符原样传给命令，不被当成命令执行
+  ✗ 输出超过上限时停止收集并结束命令
+
+已满足的要求（2 条）：
+  ✓ 每个任务拿到的是自己的结果
+  ✓ 任务抛错只让这个任务失败，不影响别的任务
+```
+
+判题用自己的工作文件：有的任务用 `Atomics.wait` 占住线程一段时间（不耗 CPU，机器忙时也不会误判），有的抛错，有的调用 `process.exit()` 模拟崩溃。主线程有没有被占住，看任务执行期间一个每 10 毫秒的定时器执行了几次。命令执行器用几个 Node 脚本当「不听话的命令」：一个忽略 `SIGTERM`、还开了一个同样忽略 `SIGTERM` 的孙进程，一个开出离开进程组的孙进程、让它在命令退出后再写一行并一直拿着输出管道，一个不停地输出。这些脚本开出的进程，判题结束时会按进程号结束；判题被 Ctrl+C 中断时，它们发现判题进程不在了也会自己退出，不管你的代码对不对。
+
+### 第 1 步：开线程、排队、对上结果
+
+起始的 `createWorkerPool` 直接在主线程上调用工作文件导出的 `handle`：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/starter/src/worker-pool.ts" region="starter"
+```
+
+在文件开头把导入换成：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/worker-pool.ts" region="imports"
+```
+
+在 `types` 区域后面加上任务和线程的记录：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/steps/step1/src/worker-pool.ts" region="job"
+```
+
+再用下面两段替换整个 `createWorkerPool`（连同它上面那行「起始版本」的注释）。前半段，状态、交结果和开线程：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/steps/step1/src/worker-pool.ts" region="head"
+```
+
+后半段，分派任务和对外的两个方法：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/steps/step1/src/worker-pool.ts" region="tail"
+```
+
+- 线程按需开：有任务排队、没有空闲线程、线程数还没到 `size`，才开一个新的。没有任务时一个线程也不开。
+- 每个线程用 `slot.job` 记着手上的任务。线程回消息时，结果一定属于这个任务，对得上；回完把 `slot.job` 清空，再 `dispatch()` 取下一个。
+- `dispatch` 里 `postMessage` 的第二个参数就是转移列表，调用方传进来的 `ArrayBuffer` 直接交给工作线程。
+- 工作线程这一侧的错误被 `serveTasks` 接住，回一条 `ok: false` 的消息；这边用它的名字和说明重新造一个 `Error`，线程本身不受影响。
+- `close()` 先只结束所有线程，第 3 步再补全。
+
+判题结果：12 条中满足 5 条，新满足「计算期间主线程延迟保持在低位」「同时运行的任务数不超过上限，也能用满上限」「大数组用转移交给工作线程，而不是复制一份」。
+
+### 第 2 步：线程崩溃时补位，支持取消
+
+`Job` 多记两样东西，再加一个把取消原因统一成 `Error` 的小函数。用下面的代码替换第 1 步加的 `interface Job` 和 `interface Slot`：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/steps/step2/src/worker-pool.ts" region="job"
+```
+
+`settle` 在交结果前移除取消的监听：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/steps/step2/src/worker-pool.ts" region="settle"
+```
+
+`spawn` 加上 `error` 和 `exit` 的处理：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/steps/step2/src/worker-pool.ts" region="spawn"
+```
+
+在 `dispatch` 后面加一个结束线程的函数：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/steps/step2/src/worker-pool.ts" region="retire"
+```
+
+`run` 换成：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/examples/steps/step2/src/worker-pool.ts" region="run"
+```
+
+- 线程意外退出时，`exit` 回调先从 `slots` 里删掉它，手上有任务就判失败；有 `error` 事件记下的异常就用它，没有就说明退出码。删掉以后 `dispatch()`，还有排队的任务时会开新线程补上。
+- 我们自己 `terminate` 的线程也会触发 `exit`。`retire` 已经先把它从 `slots` 里删掉了，`slots.delete` 返回 `false`，`exit` 回调就不再处理，不会把任务判两次。
+- 取消排队中的任务：从队列拿掉就行。取消正在算的：找到它所在的线程，`retire` 结束线程并判任务失败，等线程真的退出以后再 `dispatch()`，这样线程数不会短暂超过上限。
+- `signal.reason` 可能不是 `Error`（`abort()` 时可以传任何值），`toError` 统一一下，调用方总能拿到一个 `Error`。
+
+判题结果：12 条中满足 7 条，新满足「工作线程崩溃后，线程池补上新线程，后面的任务照常完成」「取消排队中的任务不再执行，取消正在算的任务立刻结束」。
+
+### 第 3 步：关闭
+
+工作线程会让进程一直不退出，用完必须关掉。在 `createWorkerPool` 开头 `const slots = …` 那一行下面加一个标记：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/worker-pool.ts" region="state"
+```
+
+`close` 换成：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/worker-pool.ts" region="close"
+```
+
+`run` 的开头拒绝关闭后的新任务：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/worker-pool.ts" region="run"
+```
+
+- 排队中的任务和正在算的任务都要以 `Error` 拒绝，否则调用方会一直等下去。
+- 关闭以后再 `run`，`dispatch` 会又开一个新线程，进程又退不出去了，所以要直接拒绝。
+- 判题在一个单独的进程里关闭线程池，看这个进程能不能自己退出。
+
+判题结果：12 条中满足 8 条，新满足「关闭时拒绝没完成的任务，关闭后没有残留线程，进程能自己退出」。
+
+### 第 4 步：安全的命令执行器
+
+`run-command.ts` 的类型：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/starter/src/run-command.ts" region="types"
+```
+
+起始的 `runCommand` 把参数拼成一行交给 shell，没有任何上限：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/starter/src/run-command.ts" region="starter"
+```
+
+把文件开头的导入换成：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/run-command.ts" region="imports"
+```
+
+在 `types` 区域后面加上结束整棵进程树的函数：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/run-command.ts" region="kill-tree"
+```
+
+再把起始的 `runCommand`（连同它上面那行注释）换成下面的写法。函数体是一个 `new Promise((resolve, reject) => { … })`，里面依次放四段。先是启动命令：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/run-command.ts" region="open"
+```
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/run-command.ts" region="spawn"
+```
+
+收集输出，超过上限就结束：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/run-command.ts" region="output"
+```
+
+时间上限和取消：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/run-command.ts" region="limits"
+```
+
+结束时交出结果，最后补上收尾的括号：
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/run-command.ts" region="finish"
+```
+
+```ts file="../../../../lessons/stage-2/2-17-workers-processes/solution/src/run-command.ts" region="end"
+```
+
+- `spawn(file, args)` 不经过 shell，参数原样交给程序。
+- 输出按字节累计，到了上限只留前面的部分、标记 `truncated`、立刻结束命令，不等它自己停。
+- 超时、取消、输出超限，三种情况都调用 `killTree`；结果里用 `timedOut`、`aborted`、`truncated` 区分原因。命令出错（退出码不是 0）不算异常，照常返回结果，由调用方决定怎么处理；只有命令根本没能启动时才拒绝。
+- 等 `close` 而不是 `exit`：`exit` 时输出可能还没读完，`close` 在输出管道都关闭以后才触发。
+- 命令自己退出时也清理一遍整个进程组：它留在后台的子孙进程会一直运行，还拿着输出管道的话，`close` 会一直等不到。
+- 离开了进程组的孙进程清理不到。命令退出后最多再等 500 毫秒，`close` 还没来，就 `destroy` 标准输出和标准错误的流，`close` 随后触发，交出已经收到的输出。
+
+判题结果：12 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 结果对得上、任务抛错只影响自己 | 2 / 12 |
+| 第 1 步 | 主线程不被占、上限、转移 | 5 / 12 |
+| 第 2 步 | 崩溃补位、取消 | 7 / 12 |
+| 第 3 步 | 关闭 | 8 / 12 |
+| 第 4 步 | 清理进程树、输出收全、参数不被解释、输出上限 | 12 / 12 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 2.17 --mine" />
+
+```text title="运行输出（参考答案，第二、三幕）"
+第二幕：一个要算很久的任务，100 毫秒后取消
+  100 毫秒时被拒绝：用户点了停止
+  线程池已关闭
+
+第三幕：用 runCommand 运行外部命令
+  参数带分号：命令收到 ["周报; echo 多出来的一行"]
+  不肯退出的命令：timedOut=true，它和它开出的进程还活着的有 0 个
+  不停输出的命令：收到 50000 字节，truncated=true，timedOut=false
+```
+
+用起始代码运行，第三幕的命令收到的参数只有「周报」，下面多出一行「多出来的一行」；不肯退出的命令等满 5 秒也没返回，两个进程都还活着（示例最后会把它们结束掉）。
+
+## 常见错误
+
+<Callout type="warning" title="加了线程池，但同时开了几十个线程，机器反而更卡">
+  每个任务都 `new Worker`，或者判断「要不要开新线程」时没有和 `size` 比。线程数要封顶，多出来的任务排队。判题会显示「同时有 6 个」这样的数字。
+</Callout>
+
+<Callout type="warning" title="点了停止，按钮显示已取消，CPU 却还满着，后面的任务都在等">
+  取消正在算的任务时只拒绝了 Promise，没有结束线程。工作线程里的 JavaScript 还在算，线程一直占着，后面排队的任务轮不到。正在算的任务只能 `terminate` 线程，再补一个新的。
+</Callout>
+
+<Callout type="warning" title="传给工作线程的大数组，主线程这边还能读到，内存多了一倍">
+  没有把 `transfer` 传给 `postMessage` 的第二个参数，`ArrayBuffer` 被复制了一份。复制大数据本身也会占住主线程几十毫秒。转移以后主线程这边的 `byteLength` 是 0，判题就看这一点。
+</Callout>
+
+<Callout type="warning" title="命令超时后报告已结束，ps 里却还能看到它开出的进程">
+  只结束了命令本身（`child.kill()`），或者给进程组发的是 `SIGTERM`。前者孙进程不在结束范围内；后者遇到忽略 `SIGTERM` 的程序就结束不了。用 `detached` 启动，超时时给整个进程组发 `SIGKILL`。判题会列出还活着的进程号。
+</Callout>
+
+<Callout type="warning" title="用户输入里有分号，命令执行了别的东西">
+  用了 `exec`，或者给 `spawn` 加了 `shell: true`。参数一旦经过 shell，分号、`$()`、反引号就成了命令的一部分。用 `spawn` 或 `execFile`，参数用数组传。`node examples/shell-injection.ts` 能复现。
+</Callout>
+
+<Callout type="warning" title="命令输出很多时，runCommand 要等到超时才返回">
+  超过输出上限时只是不再收集，没有结束命令。命令继续往管道里写，要么写满了卡住，要么一直写到超时。超过上限就调用 `killTree`。判题会显示「timedOut 为 true」。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个接口要并发调用 5 个第三方 API，再把结果合并返回。同事建议「每个调用放进一个 Worker 线程，能更快」。你的判断是？"
+  options={['对：5 个线程同时发请求，总用时会降到五分之一', '不对：等网络时主线程本来就空着，Promise.all 就能同时等 5 个', '对：网络请求在主线程上会阻塞事件循环，必须挪到工作线程里，别的请求才不会跟着被卡住', '不对：Worker 线程里不能发网络请求']}
+  answer={2}
+  explanation="等网络响应时主线程是空闲的（2.1 讲过，网络由操作系统通知），Promise.all 本来就能同时等；开线程只多了启动和传数据的开销。官方文档也说 Worker 对 I/O 密集的工作帮助不大。选第一项是把「同时等」和「同时算」混为一谈。Worker 里可以发请求，只是没必要。"
+/>
+
+<Quiz
+  type="single"
+  question="主线程把一个 100 MB 的 ArrayBuffer 用 `worker.postMessage(buffer, [buffer])` 交给工作线程，紧接着读 `buffer.byteLength`。会读到什么？"
+  options={['104857600：转移只是省掉了复制这一步，两边仍然可以各自读写这块内存', '0：buffer 的所有权已经转给工作线程，这一侧不能再用', '抛出异常，转移后访问 buffer 是错误', '要等工作线程处理完消息才变成 0']}
+  answer={2}
+  explanation="转移列表里的 ArrayBuffer 在 postMessage 返回时就已经交出去了，这一侧的 byteLength 变成 0，读它不会抛错。以为两边都能用的是 SharedArrayBuffer；普通 ArrayBuffer 转移后只属于对方。"
+/>
+
+<Quiz
+  type="single"
+  question="线程池里一个任务正在工作线程里跑一个不会结束的 while 循环。调用方对它的 signal 调用了 `abort()`。要让这个任务真的停下来，线程池必须做什么？"
+  options={['给工作线程发一条「停止」消息，让它收到以后自己跳出循环，再接着处理下一个任务', '什么都不用做，abort() 会自动打断那个线程里的代码', '调用 worker.terminate() 结束整个线程，再补一个新线程', '等那个循环自己结束，再把结果丢掉']}
+  answer={3}
+  explanation="工作线程正在执行同步的循环，它的事件循环转不起来，收不到任何消息；AbortSignal 只是一个标记，不会打断别的线程里的代码。能停下它的只有 terminate，代价是线程没了，要补一个。发消息让它退出，只对会定期让出、检查消息的代码有效。"
+/>
+
+<Quiz
+  type="multi"
+  question="用 `exec(`git log --author=${name}`)` 查某个作者的提交，name 来自用户输入。下面哪些输入会让服务器多执行一条命令？"
+  options={['张三', 'a; echo 多出来的一行', '$(echo 多出来的一行)', '张三 李四']}
+  answer={[2, 3]}
+  explanation="exec 把整行交给 shell：分号结束了上一条命令、开始下一条；$() 先执行里面的命令，再把输出填进来。「张三 李四」只会被 shell 拆成两个参数，让 git 报错，不会多执行命令，但也说明了参数已经被 shell 改写了。改用 execFile('git', ['log', `--author=${name}`]) 就没有这些问题。"
+/>
+
+<Quiz
+  type="single"
+  question="`runCommand` 超时后只调用了 `child.kill('SIGKILL')`。被运行的是 `sh -c 'node server.js'` 这类会再开子进程的命令。会怎样？"
+  options={['sh 和 node 都被结束，因为 SIGKILL 不能被忽略', '都不会被结束，SIGKILL 只对 Node 进程有效', 'sh 被结束了，但它开出的 node 进程可能还在运行，成了没人管的进程', 'node 被结束，sh 留下来']}
+  answer={3}
+  explanation="child.kill 只给 child.pid 这一个进程发信号。SIGKILL 确实不能被忽略，但它只发给了 sh，没有发给 sh 开出的 node。官方文档在 subprocess.kill 一节专门提醒过这一点。要连孙进程一起结束，用 detached 让命令成为进程组组长，给负的进程号发信号。"
+/>
+
+<Quiz
+  type="single"
+  question="一台 8 核的机器上部署 Node 服务，CPU 只用到一个核。下面哪种做法最常见、也最容易运维？"
+  options={['在同一台机器上跑多个服务进程（比如多个容器），前面用负载均衡分配请求', '把每个请求都交给 Worker 线程处理', '把 UV_THREADPOOL_SIZE 调到 8', '在服务里用 cluster 开 8 个进程，所有状态放在主进程的内存里共享']}
+  answer={1}
+  explanation="多个独立的进程各用一个核，前面分配请求，可以单独重启、单独扩容。cluster 也能用满多核，但各进程的内存不共享，主进程的内存也不会自动共享给它们。把每个请求交给 Worker 只适合计算重的请求；调大线程池只影响 2.1 讲的那些内置操作，不让你的 JavaScript 用上更多核。"
+/>
+
+## 练习
+
+在 `workspace/2.17/src/` 里按「动手写」完成 `worker-pool.ts` 和 `run-command.ts`。判题会检查 12 条要求：
+
+- 计算期间主线程延迟保持在低位
+- 同时运行的任务数不超过上限，也能用满上限
+- 每个任务拿到的是自己的结果
+- 任务抛错只让这个任务失败，不影响别的任务
+- 工作线程崩溃后，线程池补上新线程，后面的任务照常完成
+- 取消排队中的任务不再执行，取消正在算的任务立刻结束
+- 关闭时拒绝没完成的任务，关闭后没有残留线程，进程能自己退出
+- 大数组用转移交给工作线程，而不是复制一份
+- 命令超时或自己退出后，它开出的子孙进程都不留下
+- 命令退出后输出收全，有进程一直占着输出也能按时返回
+- 参数里的特殊字符原样传给命令，不被当成命令执行
+- 输出超过上限时停止收集并结束命令
+
+<Command step={1} title="开始练习" command="pnpm lesson start 2.17" />
+
+<Command step={2} title="判题" command="pnpm lesson test 2.17" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 2.17" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值。线程池的几条要求要先让任务在工作线程里执行，没满足第一条时它们会提示先满足它。起始代码判题要多等几秒：不肯退出、一直占着输出的命令要等到判题自己的时限。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 现在一个任务抛错时线程不退出，但如果工作文件里有内存泄漏，线程会越用越大。给线程池加一个选项：每个线程处理满 N 个任务后自动换一个新线程。
+2. 把 `killTree` 改成先发 `SIGTERM`，等 200 毫秒还没结束再发 `SIGKILL`。判题照样通过吗？给一个会处理 `SIGTERM` 做收尾的命令，两种写法的结果有什么不同？
+
+## 小结
+
+- Worker 线程在同一个进程里，有自己的堆和事件循环，只能传消息；子进程是另一个程序，内存不共享，靠管道通信；集群是同一个服务的多个进程，一起监听一个端口。
+- 只有「算」才需要挪出主线程。等网络、等数据库本来就不占主线程，开线程只会多出开销。
+- 线程之间传数据默认复制，大数据用转移（交出所有权，这一侧变成 0 字节），确实需要时才用 `SharedArrayBuffer` 共享。
+- 线程池：线程数封顶，任务排队；每个线程一次一个任务，结果才对得上；线程崩溃判失败并补位；正在算的任务只能 `terminate` 线程来取消；用完要关闭，否则进程退不出去。
+- 运行外部命令：不经过 shell，参数用数组传；输出要读，并设上限；超时时用进程组给整棵进程树发 `SIGKILL`，Windows 用 `taskkill /T /F`。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node.js 文档：Worker threads（适合 CPU 密集的工作、transferList、terminate）', href: 'https://nodejs.org/docs/latest-v24.x/api/worker_threads.html' },
+    { title: 'Node.js 文档：Child process（exec 的安全警告、maxBuffer、detached、subprocess.kill）', href: 'https://nodejs.org/docs/latest-v24.x/api/child_process.html' },
+    { title: 'Node.js 文档：Cluster（连接怎样分给各个进程）', href: 'https://nodejs.org/docs/latest-v24.x/api/cluster.html#how-it-works' },
+    { title: 'MDN：结构化克隆算法', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Web_Workers_API/Structured_clone_algorithm' },
+    { title: 'Linux 手册：kill(2)（负的进程号表示整个进程组）', href: 'https://man7.org/linux/man-pages/man2/kill.2.html' },
+    { title: 'Microsoft 文档：taskkill（/T 结束进程树、/F 强制结束）', href: 'https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill' },
+    { title: 'OWASP：OS Command Injection Defense Cheat Sheet', href: 'https://cheatsheetseries.owasp.org/cheatsheets/OS_Command_Injection_Defense_Cheat_Sheet.html' },
+  ]}
+/>

@@ -187,7 +187,7 @@ describe('快照文件', () => {
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  it('课文没引用的快照文件必须与参考答案逐字节相同，引用了的可以不同', () => {
+  it('课文没引用的快照文件必须与参考答案或起始代码逐字节相同，引用了的可以不同', () => {
     const lessonDir = mkdtempSync(join(tmpdir(), 'snapshot-'));
     roots.push(lessonDir);
     const write = (path: string, content: string) => {
@@ -196,6 +196,9 @@ describe('快照文件', () => {
     };
     write('solution/src/given.ts', '给好的代码');
     write('solution/src/hook.ts', '答案');
+    write('solution/src/later.ts', '后面的步骤才改');
+    write('starter/src/later.ts', '还没改的');
+    write('examples/steps/step1/src/later.ts', '还没改的'); // 与起始代码相同，可以
     write('examples/steps/step1/src/given.ts', '旧版本的给好的代码');
     write('examples/steps/step1/src/hook.ts', '第 1 步');
     write('examples/steps/step1/src/extra.ts', '多出来的');
@@ -205,11 +208,12 @@ describe('快照文件', () => {
     const location = {
       lessonDir,
       solutionDir: join(lessonDir, 'solution'),
+      starterDir: join(lessonDir, 'starter'),
     } as unknown as LessonLocation;
     const referenced = new Set([join(lessonDir, 'examples/steps/step1/src/hook.ts')]);
     const expected = [
-      'examples/steps/step1/src/extra.ts：课文没有引用它，参考答案里也没有同名文件',
-      'examples/steps/step1/src/given.ts：课文没有引用它，但和参考答案的同名文件不一致',
+      'examples/steps/step1/src/extra.ts：课文没有引用它，参考答案和起始代码里也没有同名文件',
+      'examples/steps/step1/src/given.ts：课文没有引用它，但和参考答案、起始代码的同名文件都不一致',
     ];
     const verdict = compareSnapshotFiles(location, ['examples/steps/step1'], referenced);
     expect(verdict.ok ? [] : [...verdict.details].sort()).toEqual(expected);
@@ -259,7 +263,7 @@ describe('快照文件', () => {
     expect(verdict.ok ? [] : verdict.details).toEqual([
       'examples/steps/step1/src/forgotten.ts：和参考答案、起始代码的同名文件都不一致，课文正文的行内代码里也没有提到它',
     ]);
-    // 讲解课仍要求与参考答案逐字节相同
+    // 讲解课不看课文有没有提到
     const lecture = compareSnapshotFiles(location, ['examples/steps/step1'], new Set());
     expect(lecture.ok).toBe(false);
   });

@@ -14,7 +14,13 @@ import type { CliContext } from '../context.ts';
 import { prepareEditorEnv } from '../editor-env.ts';
 import { CliError, ExitCode, type ExitCodeValue } from '../exit-codes.ts';
 import { locateLesson, workspaceRoot, type LessonLocation } from '../lessons.ts';
-import { detectServices, displayPath, ensureDirectory, missingServicesMessage } from './shared.ts';
+import {
+  detectServices,
+  displayPath,
+  ensureDirectory,
+  missingServicesMessage,
+  workspaceDependencies,
+} from './shared.ts';
 
 /** 复制起始代码时跳过的目录：依赖和缓存由课程目录统一管理，不该复制进 workspace。 */
 const SKIPPED_NAMES = new Set([
@@ -172,7 +178,17 @@ export async function start(ctx: CliContext, input: string): Promise<ExitCodeVal
       `${id} ${title} 已经开始过：${displayPath(ctx, location.workspaceDir)} 已存在，你的代码没有改动。`,
     );
     // 上次可能因为依赖没装等原因没准备好编辑器环境，这里补齐；只补缺的，不碰学习者的文件
+    const modulesBefore = workspaceDependencies(location);
     const env = prepareEditorEnv(location, ctx.repoRoot, (line) => out.log(line));
+    if (
+      (modulesBefore === 'missing' || modulesBefore === 'broken') &&
+      workspaceDependencies(location) === 'linked'
+    ) {
+      // 多半是在练习目录里运行过 npm install，删掉了链接
+      out.log(
+        `  已重新建好 ${displayPath(ctx, join(location.workspaceDir, 'node_modules'))}，指向课程依赖；练习目录里不用运行 npm install。`,
+      );
+    }
     if (!env.ready) {
       return envNotReady(
         ctx,
