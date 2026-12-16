@@ -35,13 +35,23 @@ jobs:
         run: pnpm lint
       - if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: pnpm format:check
-      - if: ${{ !cancelled() && steps.node.outcome == 'success' }}
-        run: pnpm typecheck
       # Python 课程的规范检查，ruff 版本来自各课程的锁文件
       - if: ${{ !cancelled() && steps.node.outcome == 'success' && steps.python.outcome == 'success' }}
         run: pnpm lint:py
       - if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: pnpm secrets:scan
+
+  # 类型检查与 lint 分开跑：两者都随课程数增长，放在一个任务里会逼近时限。
+  # 站点的类型检查只需要尺寸清单存在，不转换图片（见 site/package.json 的 typecheck）
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-node-pnpm
+      - run: pnpm typecheck
 
   unit:
     # 用到运行器自带的 PostgreSQL 和 Docker：固定镜像版本，免得 ubuntu-latest 换版本时 PostgreSQL 的大版本、位置跟着变
@@ -137,7 +147,7 @@ jobs:
           fi
 
   build:
-    needs: [lint, unit, content]
+    needs: [lint, typecheck, unit, content]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -145,6 +155,19 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
+      # 配图转换是构建里最慢的一步：生成的 WebP 和尺寸清单存进缓存，下次只转换内容变了的图，
+      # 删掉的图由转换脚本清掉对应输出。PNG 变了就按新键另存一份；没有完全对上的键时，
+      # 取同一份转换脚本存下的最近一份。恢复的输出是否最新由脚本判断（每张 PNG 的内容、转换参数、
+      # sharp 及其图像库版本都算进哈希），旧图不会被当成最新；转换脚本改了就不复用旧缓存，等于全量转换。
+      # 缓存只在任务成功时保存
+      - name: 恢复已转换的配图
+        uses: actions/cache@v6
+        with:
+          path: |
+            site/docs/public/images
+            site/theme/Figure/image-manifest.json
+          key: site-images-${{ runner.os }}-${{ hashFiles('site/scripts/build-images.ts') }}-${{ hashFiles('site/docs/**/assets/*.png') }}
+          restore-keys: site-images-${{ runner.os }}-${{ hashFiles('site/scripts/build-images.ts') }}-
       - run: pnpm build
       # 构建后才有生成的图片和产物：单课图片不超过 2 MB、产物不超过 800 MB，产物不存在时失败
       - run: pnpm check:size
@@ -155,7 +178,7 @@ jobs:
           path: site/doc_build
 
   deploy:
-    needs: [lint, unit, content, lessons, contract, build]
+    needs: [lint, typecheck, unit, content, lessons, contract, build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10

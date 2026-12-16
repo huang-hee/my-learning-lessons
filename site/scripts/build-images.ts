@@ -8,8 +8,10 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import sharp from 'sharp';
 
 /** 正文显示用的两档宽度；第三档是原尺寸，供点击放大 */
@@ -22,9 +24,25 @@ export const DISPLAY_WIDTHS = [800, 1600] as const;
  */
 export const DISPLAY_WEBP = { quality: 75, smartSubsample: true, effort: 6 } as const;
 export const ZOOM_WEBP = { quality: 40, smartSubsample: true, effort: 6 } as const;
+const RESIZE_OPTIONS = { withoutEnlargement: true } as const;
 
-/** 参数也算进内容哈希：改参数后所有图都会重新转换，图片地址里的 ?v= 也随之变化 */
-const ENCODER_SIGNATURE = JSON.stringify({ display: DISPLAY_WEBP, zoom: ZOOM_WEBP });
+/**
+ * 决定输出内容的参数也算进内容哈希：分档宽度、缩放与编码参数、sharp 及其自带 libvips、libwebp 等库的版本。
+ * 任何一项变了，所有图都会重新转换，图片地址里的 ?v= 也随之变化；从缓存恢复的旧输出不会被当成最新。
+ */
+export const ENCODER_SIGNATURE = JSON.stringify({
+  widths: DISPLAY_WIDTHS,
+  resize: RESIZE_OPTIONS,
+  display: DISPLAY_WEBP,
+  zoom: ZOOM_WEBP,
+  versions: sharp.versions,
+});
+
+/**
+ * 同时转换的图片数。每张图的三档各占 libuv 线程池的一个线程（默认 4 个），
+ * 多张图并行时线程池保持满载；再多只会排队，不会更快
+ */
+const CONVERT_CONCURRENCY = Math.min(4, availableParallelism());
 
 export interface ImageOutput {
   file: string;
@@ -152,7 +170,7 @@ async function convert(plan: ImagePlan): Promise<void> {
       const resized =
         output.maxWidth === undefined
           ? image
-          : image.resize({ width: output.maxWidth, withoutEnlargement: true });
+          : image.resize({ width: output.maxWidth, ...RESIZE_OPTIONS });
       const options = output.maxWidth === undefined ? ZOOM_WEBP : DISPLAY_WEBP;
       await resized.webp(options).toFile(output.file);
     }),
@@ -190,9 +208,34 @@ function writeManifest(manifestPath: string, manifest: ImageManifest): void {
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
+/** 最多 limit 个任务同时进行；各个 worker 共用同一个迭代器取下一项 */
+async function forEachLimited<T>(
+  items: readonly T[],
+  limit: number,
+  task: (item: T) => Promise<void>,
+): Promise<void> {
+  const iterator = items.values();
+  const worker = async () => {
+    for (const item of iterator) await task(item);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+/**
+ * 只保证尺寸清单存在：不存在时写空清单，不转换图片。
+ * 类型检查只需要清单文件能被导入；空清单不认领任何输出，下次完整运行时会全部转换。
+ */
+export function ensureManifest(manifestPath: string): boolean {
+  if (existsSync(manifestPath)) return false;
+  writeManifest(manifestPath, {});
+  return true;
+}
+
 /**
  * 把 docs 下的 PNG 转成三档 WebP 并重写尺寸清单。
  * 内容哈希与上次清单一致且三档输出都在时跳过转换（见 isUpToDate），但清单每次都完整重写，保证与当前 PNG 一一对应。
+ * 清单里的条目只在对应输出转换完成后才写入：转换前先写一份去掉待转换条目的清单，
+ * 中途失败或被中断时，转了一半的输出下次一定会重新转换。
  */
 export async function buildImages(options: BuildImagesOptions): Promise<BuildImagesResult> {
   const { docsDir, outDir, manifestPath } = options;
@@ -202,29 +245,55 @@ export async function buildImages(options: BuildImagesOptions): Promise<BuildIma
   const removed = removeStale(outDir, plans);
 
   const manifest: ImageManifest = {};
-  let converted = 0;
+  const pending: ImagePlan[] = [];
   for (const plan of plans) {
     const { width, height } = await sharp(plan.source).metadata();
     const hash = imageHash(readFileSync(plan.source));
     manifest[plan.key] = { width, height, widths: availableWidths(width), hash };
-    if (isUpToDate(plan, hash, previous)) continue;
-    await convert(plan);
-    converted += 1;
+    if (!isUpToDate(plan, hash, previous)) pending.push(plan);
+  }
+
+  if (pending.length > 0) {
+    const pendingKeys = new Set(pending.map((plan) => plan.key));
+    writeManifest(
+      manifestPath,
+      Object.fromEntries(Object.entries(manifest).filter(([key]) => !pendingKeys.has(key))),
+    );
+    await forEachLimited(pending, CONVERT_CONCURRENCY, convert);
   }
 
   writeManifest(manifestPath, manifest);
-  return { total: plans.length, converted, skipped: plans.length - converted, removed };
+  return {
+    total: plans.length,
+    converted: pending.length,
+    skipped: plans.length - pending.length,
+    removed,
+  };
 }
 
+/**
+ * node scripts/build-images.ts [--ensure-manifest]
+ * 不带参数：转换图片并重写清单（dev、build 之前运行）；
+ * --ensure-manifest：只保证清单存在（类型检查之前运行），见 ensureManifest
+ */
 if (import.meta.main) {
+  const { values } = parseArgs({ options: { 'ensure-manifest': { type: 'boolean' } } });
   const siteDir = fileURLToPath(new URL('..', import.meta.url));
   const docsDir = path.join(siteDir, 'docs');
-  const result = await buildImages({
-    docsDir,
-    outDir: path.join(docsDir, 'public', 'images'),
-    manifestPath: path.join(siteDir, 'theme', 'Figure', 'image-manifest.json'),
-  });
-  console.log(
-    `图片：共 ${result.total} 张，转换 ${result.converted} 张，跳过 ${result.skipped} 张，删除旧输出 ${result.removed} 个`,
-  );
+  const manifestPath = path.join(siteDir, 'theme', 'Figure', 'image-manifest.json');
+  if (values['ensure-manifest'] === true) {
+    if (ensureManifest(manifestPath))
+      console.log('图片：尺寸清单不存在，已写入空清单（未转换图片）');
+  } else {
+    const started = Date.now();
+    const result = await buildImages({
+      docsDir,
+      outDir: path.join(docsDir, 'public', 'images'),
+      manifestPath,
+    });
+    const seconds = ((Date.now() - started) / 1000).toFixed(1);
+    console.log(
+      `图片：共 ${result.total} 张，转换 ${result.converted} 张，跳过 ${result.skipped} 张，删除旧输出 ${result.removed} 个，用时 ${seconds} 秒`,
+    );
+  }
 }

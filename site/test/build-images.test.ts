@@ -15,10 +15,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   availableWidths,
   buildImages,
+  ensureManifest,
   planImages,
   type ImageManifest,
   imageHash,
   DISPLAY_WEBP,
+  DISPLAY_WIDTHS,
+  ENCODER_SIGNATURE,
   ZOOM_WEBP,
 } from '../scripts/build-images.ts';
 
@@ -167,6 +170,12 @@ describe('buildImages', () => {
     expect(await run()).toMatchObject({ converted: 1 });
   });
 
+  it('分档宽度和 sharp 及其图像库的版本也参与哈希：升级 sharp 后从缓存恢复的旧输出会重新转换', () => {
+    const signature = JSON.parse(ENCODER_SIGNATURE) as Record<string, unknown>;
+    expect(signature.widths).toEqual(DISPLAY_WIDTHS);
+    expect(signature.versions).toEqual(sharp.versions);
+  });
+
   it('正文两档与原尺寸档用不同参数，原尺寸档压得更狠', () => {
     expect(ZOOM_WEBP.quality).toBeLessThan(DISPLAY_WEBP.quality);
   });
@@ -205,8 +214,45 @@ describe('buildImages', () => {
     expect(Object.keys(readManifest())).toEqual(['stage-1/1-7-minimal-chat/stream-flow']);
   });
 
+  it('转换中途失败时，清单里没有待转换的条目，下次一定重新转换', async () => {
+    await writePng(WIDE, 4000, 240);
+    await writePng(NARROW, 600, 400);
+    await run();
+    const wideEntry = readManifest()['stage-1/1-7-minimal-chat/stream-flow'];
+
+    // 换成只剩文件头的 PNG：读得出尺寸，解码时失败
+    const narrow = await writePng(NARROW, 500, 300);
+    const complete = readFileSync(narrow);
+    writeFileSync(narrow, complete.subarray(0, 120));
+    await expect(run()).rejects.toThrow();
+    expect(readManifest()).toEqual({ 'stage-1/1-7-minimal-chat/stream-flow': wideEntry });
+
+    writeFileSync(narrow, complete);
+    expect(await run()).toEqual({ total: 2, converted: 1, skipped: 1, removed: 0 });
+    expect(await widthOf(narrowOut('.webp'))).toBe(500);
+  });
+
   it('没有任何 PNG 时写出空清单', async () => {
     expect(await run()).toEqual({ total: 0, converted: 0, skipped: 0, removed: 0 });
     expect(readFileSync(manifestPath, 'utf8')).toBe('{}\n');
+  });
+});
+
+describe('ensureManifest', () => {
+  it('清单不存在时写空清单，不转换图片', async () => {
+    await writePng(NARROW, 600, 400);
+    expect(ensureManifest(manifestPath)).toBe(true);
+    expect(readFileSync(manifestPath, 'utf8')).toBe('{}\n');
+    expect(existsSync(outDir)).toBe(false);
+    // 空清单不认领任何输出：下次完整运行时全部转换
+    expect(await run()).toMatchObject({ converted: 1 });
+  });
+
+  it('清单已存在时不改动', async () => {
+    await writePng(NARROW, 600, 400);
+    await run();
+    const before = readFileSync(manifestPath, 'utf8');
+    expect(ensureManifest(manifestPath)).toBe(false);
+    expect(readFileSync(manifestPath, 'utf8')).toBe(before);
   });
 });

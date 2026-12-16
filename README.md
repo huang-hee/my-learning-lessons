@@ -94,13 +94,13 @@ pnpm mock-llm                 # 默认端口 4010；换端口：pnpm mock-llm --
 | --- | --- |
 | `pnpm new:lesson <编号> --template <node-ts\|react\|python>` | 按课程总表生成新课的骨架：`lesson.json`、`package.json`、配置，以及最小的起始代码、参考答案和判题测试；课程目录已存在时不覆盖。生成后运行 `pnpm install` |
 | `pnpm dev` | 生成图片后启动本地站点 |
-| `pnpm build` | 生成图片并构建站点到 `site/doc_build` |
+| `pnpm build` | 生成图片并构建站点到 `site/doc_build`。生成图片只转换内容变了的 PNG（按内容哈希判断，同时转换 4 张），删掉的图对应的输出一并清掉 |
 | `pnpm preview` | 按线上路径前缀 `/my-learning-lessons/` 在本地预览构建结果 |
 | `pnpm lint [路径…] [--fix] [--jobs <数>]` | ESLint 检查（带类型信息）。分批运行：根目录文件一批，site、packages、scripts、projects 等顶层目录各一批，课程按 tsconfig 的份数凑批（React 课通常一节一批），每批一个独立进程、跑完释放内存，默认同时 2 批，峰值内存不随课程数上涨。新加的目录和课程自动纳入；有错误、某一批进程没能正常结束、有文件没被任何一批检查到，都判为失败。写了路径只检查这些目录或文件；不在 git 仓库里时改为遍历目录，跳过 `.gitignore` 里列的目录 |
 | `pnpm lint:py` | 仓库里所有 Python 项目（带 pyproject.toml 的目录）的 ruff 检查和格式检查，ruff 版本来自各项目的锁文件；加 `--fix` 自动修复 |
 | `pnpm format` | Prettier 格式化代码与配置文件（Markdown 不在格式化范围内） |
 | `pnpm format:check` | 只检查格式、不改文件，CI 里运行 |
-| `pnpm typecheck` | 各工作区包的 TypeScript 类型检查 |
+| `pnpm typecheck` | 各工作区包的 TypeScript 类型检查。站点只要求图片尺寸清单存在，不存在时写入空清单，不转换图片 |
 | `pnpm test` | 各工作区包的单测 |
 | `pnpm check:content` | 内容检查：课程总表结构与大纲一致；`lesson.json` 与总表一致；课文与课程目录一一对应；课文里没有未引用源文件的代码块；课文小节顺序；已上线课程的课文里没有 TODO、待补充之类的占位标记；自测题选项（单选题里正确项是唯一最长一项的超过一半、正确答案集中在同一位置超过六成、answer 超出选项范围、选项重复、缺解释，都判失败；少于 4 道单选题不判长度、少于 5 道不判位置）；课程先后（正文、自测题、提示框标题、图的 alt 和图注里写成「X.Y 讲过 / 学过 / 演示过」等的课，必须编号在本节前面或列进前置课程；R 组按需补课，主线课要列进前置课程才能这样写；「后面 X.Y 会讲」不算）。总表里有已上线的课程时，缺课文、缺课程目录都判为失败 |
 | `pnpm check:size` | 发布体积：单课图片不超过 2 MB、构建产物不超过 800 MB。要在 `pnpm build` 之后运行，产物不存在时判为失败 |
