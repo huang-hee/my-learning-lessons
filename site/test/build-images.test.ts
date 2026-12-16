@@ -55,6 +55,7 @@ function readManifest(): ImageManifest {
 }
 
 const run = () => buildImages({ docsDir, outDir, manifestPath });
+// 分档只看宽度。宽图保持正文配图的 4000 像素宽，高度取小，转换才不会慢到超时
 const WIDE = 'stage-1/1-7-minimal-chat/assets/stream-flow.png';
 const NARROW = 'stage-3/3-9-asyncio/assets/loop.png';
 const wideOut = (suffix: string) =>
@@ -91,7 +92,7 @@ describe('planImages', () => {
 
 describe('buildImages', () => {
   it('生成三档 WebP，窄图不放大，并写出清单', async () => {
-    await writePng(WIDE, 4000, 2400);
+    await writePng(WIDE, 4000, 240);
     await writePng(NARROW, 600, 400);
 
     expect(await run()).toEqual({ total: 2, converted: 2, skipped: 0, removed: 0 });
@@ -108,7 +109,7 @@ describe('buildImages', () => {
     expect(readManifest()).toEqual({
       'stage-1/1-7-minimal-chat/stream-flow': {
         width: 4000,
-        height: 2400,
+        height: 240,
         widths: [800, 1600, 4000],
         hash: expect.stringMatching(/^[0-9a-f]{10}$/) as unknown,
       },
@@ -122,18 +123,18 @@ describe('buildImages', () => {
   });
 
   it('清单里的哈希随 PNG 内容变化，内容不变时保持不变', async () => {
-    await writePng(WIDE, 4000, 2400);
+    await writePng(WIDE, 4000, 240);
     await run();
     const first = readManifest()['stage-1/1-7-minimal-chat/stream-flow']?.hash;
     await run();
     expect(readManifest()['stage-1/1-7-minimal-chat/stream-flow']?.hash).toBe(first);
-    await writePng(WIDE, 3000, 2000);
+    await writePng(WIDE, 3000, 200);
     await run();
     expect(readManifest()['stage-1/1-7-minimal-chat/stream-flow']?.hash).not.toBe(first);
   });
 
   it('内容没变时跳过转换；内容变了即使修改时间更旧也重新转换', async () => {
-    const wide = await writePng(WIDE, 4000, 2400);
+    const wide = await writePng(WIDE, 4000, 240);
     await writePng(NARROW, 600, 400);
     await run();
     const before = statSync(narrowOut('.webp')).mtimeMs;
@@ -143,7 +144,7 @@ describe('buildImages', () => {
     expect(Object.keys(readManifest())).toHaveLength(2);
 
     // 换成另一张图，但带着更旧的修改时间（cp -p、解压、从备份恢复都会这样）
-    await writePng(WIDE, 3000, 1800);
+    await writePng(WIDE, 3000, 180);
     const past = new Date(Date.now() - 86_400_000);
     utimesSync(wide, past, past);
     expect(await run()).toEqual({ total: 2, converted: 1, skipped: 1, removed: 0 });
@@ -178,7 +179,7 @@ describe('buildImages', () => {
   });
 
   it('不同源图会生成同名输出时报错', async () => {
-    await writePng(WIDE, 4000, 2400);
+    await writePng(WIDE, 4000, 240);
     await writePng('stage-1/1-7-minimal-chat/assets/stream-flow.800.png', 900, 400);
     await expect(run()).rejects.toThrow(/同名文件 stream-flow\.800\.webp/);
   });
@@ -192,7 +193,7 @@ describe('buildImages', () => {
   });
 
   it('删除已不存在的 PNG 对应的输出和空目录', async () => {
-    await writePng(WIDE, 4000, 2400);
+    await writePng(WIDE, 4000, 240);
     const narrow = await writePng(NARROW, 600, 400);
     await run();
 
