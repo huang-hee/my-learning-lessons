@@ -376,3 +376,71 @@ describe('demo', () => {
     expect(out.text()).toContain('需要模拟模型服务');
   });
 });
+
+describe('课程要用的服务（lesson.json 的 services）', () => {
+  // 设置了却连不上的地址：检查一定判为没有可用来源，不受本机装没装 PostgreSQL、Redis 影响
+  const unreachable = {
+    TEST_DATABASE_URL: 'postgres://postgres:secret@127.0.0.1:1/postgres',
+    TEST_REDIS_URL: 'redis://127.0.0.1:1',
+  };
+
+  function withServices() {
+    const repo = setup((lesson) => {
+      lesson.services = ['postgres', 'redis'];
+    });
+    return { ...repo, ctx: { ...repo.ctx, env: { ...repo.ctx.env, ...unreachable } } };
+  }
+
+  it('判题前先检查，没有可用来源时说明原因和办法，不开始判题，退出码 3', async () => {
+    const { out, ctx } = withServices();
+    expect(await runCli(['test', '1.7', '--solution'], ctx)).toBe(ExitCode.environment);
+    const text = out.text();
+    expect(text).toContain(
+      '1.7 最小流式对话页 的判题和示例要用 PostgreSQL、Redis，现在还没有可用的。',
+    );
+    expect(text).toContain('环境变量 TEST_DATABASE_URL 设置了，但用不了');
+    expect(text).toContain('环境变量 TEST_REDIS_URL 设置了，但用不了');
+    expect(text).not.toContain('secret');
+    expect(text).not.toContain('正在判题');
+  });
+
+  it('示例同样先检查', async () => {
+    const { out, ctx } = withServices();
+    expect(await runCli(['demo', '1.7'], ctx)).toBe(ExitCode.environment);
+    expect(out.text()).toContain('现在还没有可用的');
+    expect(out.text()).not.toContain('运行示例');
+  });
+
+  it('start 照常复制代码，只提醒判题前准备好，退出码 0', async () => {
+    const { root, out, ctx } = withServices();
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+    expect(existsSync(join(root, 'workspace', '1.7', 'src/hook.ts'))).toBe(true);
+    expect(out.text()).toContain('现在还没有可用的');
+    expect(out.text()).toContain('判题和运行示例之前按上面的办法准备好');
+  });
+
+  it('doctor <编号>：要用的服务缺了算失败，并列出找过的地方', async () => {
+    const { out, ctx } = withServices();
+    expect(await runCli(['doctor', '1.7'], ctx)).toBe(ExitCode.environment);
+    expect(out.text()).toContain('✗ PostgreSQL：还没有可用的');
+    expect(out.text()).toContain('改正这个地址，或者去掉 TEST_DATABASE_URL');
+  });
+
+  it('doctor 不写编号：缺服务只提醒哪一节要用，不计入失败', async () => {
+    const { out, ctx } = withServices();
+    await runCli(['doctor'], ctx);
+    const text = out.text();
+    expect(text).toContain(
+      '- PostgreSQL：还没有可用的（1.7 要用，学到 1.7 之前准备好即可；pnpm lesson doctor 1.7 会列出找过的地方和安装办法）',
+    );
+    expect(text).toContain('环境变量 TEST_REDIS_URL 设置了，但用不了');
+    expect(text).not.toMatch(/✗ (PostgreSQL|Redis)/);
+  });
+
+  it('课程没有声明 services 时不检查，也不显示', async () => {
+    const { out, ctx } = setup();
+    const env = { ...ctx.env, ...unreachable };
+    expect(await runCli(['doctor', '1.7'], { ...ctx, env })).toBe(ExitCode.ok);
+    expect(out.text()).not.toContain('PostgreSQL');
+  });
+});

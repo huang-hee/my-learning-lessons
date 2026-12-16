@@ -17,8 +17,18 @@
 | pnpm | 见 `package.json` 的 `packageManager`（目前为 `pnpm@12.29.0`） | 安装依赖、运行命令 |
 | Python | 见各 Python 课程 `pyproject.toml` 的 `requires-python`（目前为 `>=3.12`） | 只有 Python 课程需要 |
 | uv | 当前稳定版 | 只有 Python 课程需要，用来管理课程的虚拟环境 |
+| PostgreSQL | 16 或更高 | 只有用到数据库的课程需要（第 2 阶段 2.9 起），三种来源任选其一，见下 |
+| Redis | 7.2 或更高 | 只有用到 Redis 的课程需要（第 2 阶段 2.12 起），三种来源任选其一，见下 |
 
 装好后运行 `pnpm lesson doctor` 检查：缺哪个工具、版本太低，都会给出官方安装链接。只缺某门语言的工具时，不影响其他语言的课程。Python 课实际用的是 uv 按课程要求选出的 Python，本机自带的 `python3` 版本低也没关系，没有合适的版本时 uv 会自动下载。
+
+PostgreSQL 和 Redis 不用自己建库、不用启动服务，判题和示例会自己找一个来用，依次是：
+
+1. 环境变量 `TEST_DATABASE_URL` / `TEST_REDIS_URL` 给的地址：PostgreSQL 每次新建一个随机名字的库、用完删掉（这个用户要有建库权限）；Redis 每次占用一个空的编号库、用完清空。
+2. 本机装好的程序：在临时目录另起一个只给自己用的实例，只监听 `127.0.0.1` 的随机端口，不碰你已有的服务和数据。Homebrew 装的 `postgresql@18`、Debian/Ubuntu 的 `/usr/lib/postgresql/<版本>/bin`、Windows 的 `C:\Program Files\PostgreSQL\<版本>\bin` 不在 PATH 上也能找到。
+3. 正在运行的 Docker：起一个临时容器（`postgres:18-alpine`、`redis:8-alpine`），用完删除；第一次会下载镜像。
+
+`pnpm lesson doctor` 会显示用的是哪一种和版本；都没有时，说明找过哪些地方和这三种办法。
 
 ## 开始学第一节课
 
@@ -47,7 +57,7 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 
 | 命令 | 作用 |
 | --- | --- |
-| `pnpm lesson doctor [编号]` | 检查工具链；不写编号时检查所有已上线课程用到的工具 |
+| `pnpm lesson doctor [编号]` | 检查工具链和课程要用的 PostgreSQL、Redis；不写编号时检查所有已上线课程用到的工具，PostgreSQL、Redis 没有时只提醒哪一节要用 |
 | `pnpm lesson start <编号>` | 把起始代码复制到 `workspace/<编号>` 并准备编辑器环境；已经开始过的不覆盖你的代码，只补齐缺的编辑器环境 |
 | `pnpm lesson demo <编号>` | 运行参考答案的示例；`--mine` 运行自己的代码；`--port <端口>` 在默认端口被占用时换一个 |
 | `pnpm lesson test <编号>` | 判题自己的代码；`--verbose` 显示堆栈和测试工具的原始输出 |
@@ -111,7 +121,7 @@ workspace/<编号>/            你写代码的地方，不进版本库
 packages/curriculum/         课程总表的类型、JSON Schema、加载与校验
 packages/lesson-cli/         课程命令（pnpm lesson）
 packages/mock-llm/           模拟模型服务
-packages/lesson-kit/         课程判题和示例共用的工具：判类型、假的 Agent 服务、示例页后端
+packages/lesson-kit/         课程判题和示例共用的工具：判类型、假的 Agent 服务、示例页后端、临时的 PostgreSQL 和 Redis
 projects/agent-core/         Agent 服务规格、契约测试、Node 参考实现
 scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
 docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范

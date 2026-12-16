@@ -11,6 +11,7 @@ import {
   displayPath,
   ensureDirectory,
   ensureLessonDependencies,
+  ensureServices,
   ensureToolchain,
 } from './shared.ts';
 
@@ -53,6 +54,7 @@ export async function test(
   const targetDir = targetDirOf(ctx, location, options.target);
   ensureToolchain(ctx, location);
   ensureLessonDependencies(ctx, location);
+  await ensureServices(ctx, location);
 
   const { out } = ctx;
   const { id, title } = location.lesson;
@@ -96,6 +98,7 @@ export async function demo(
   const targetDir = targetDirOf(ctx, location, kind);
   ensureToolchain(ctx, location);
   ensureLessonDependencies(ctx, location);
+  await ensureServices(ctx, location);
 
   const { out } = ctx;
   const { id, title } = location.lesson;

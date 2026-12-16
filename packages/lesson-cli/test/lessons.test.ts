@@ -84,6 +84,18 @@ describe('lesson.json 校验', () => {
     );
   });
 
+  it('services 只能是 postgres、redis，不能重复', () => {
+    expect(validateLessonJson({ ...baseLessonJson(), services: ['postgres', 'redis'] }).ok).toBe(
+      true,
+    );
+    const issues = (services: string[]) => {
+      const result = validateLessonJson({ ...baseLessonJson(), services });
+      return result.ok ? [] : result.issues.map((issue) => `${issue.path} ${issue.message}`);
+    };
+    expect(issues(['postgres', 'mysql'])).toEqual([expect.stringContaining('services.1')]);
+    expect(issues(['redis', 'redis'])).toEqual(['services.1 「redis」重复了']);
+  });
+
   it('paths 不能是绝对路径或跑到仓库外', () => {
     const lesson = { ...baseLessonJson(), paths: { solution: '/etc', tests: '../outside' } };
     const result = validateLessonJson(lesson);

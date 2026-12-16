@@ -1,8 +1,9 @@
 import { existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import { detectService, SPECS, type ServiceDetection } from '@mll/lesson-kit/services';
 import { requiredNodeVersion, type CliContext } from '../context.ts';
 import { CliError, ExitCode } from '../exit-codes.ts';
-import type { Tool } from '../lesson-json.ts';
+import type { Service, Tool } from '../lesson-json.ts';
 import type { LessonLocation } from '../lessons.ts';
 import { checkTool, formatToolChecks, type ToolCheck } from '../toolchain.ts';
 
@@ -65,4 +66,49 @@ export function ensureDirectory(ctx: CliContext, dir: string, what: string): voi
 
 export function displayPath(ctx: CliContext, path: string): string {
   return relative(ctx.repoRoot, path).split('\\').join('/');
+}
+
+/** 这节课要用的服务（PostgreSQL、Redis）各自会用哪种来源；不真的启动服务 */
+export function detectServices(
+  ctx: CliContext,
+  services: readonly Service[],
+): Promise<ServiceDetection[]> {
+  return Promise.all(services.map((kind) => detectService(kind, { env: ctx.env })));
+}
+
+const SOURCE_NAMES = { env: '环境变量', local: '本机安装', docker: 'Docker 临时容器' } as const;
+
+/** 一行说明：用哪种来源、什么版本，如「PostgreSQL 18.6（本机安装：/opt/homebrew/bin）」 */
+export function describeDetection(detection: ServiceDetection): string {
+  const spec = SPECS[detection.kind];
+  if (!detection.ok || detection.source === undefined) return `${spec.label}：还没有可用的`;
+  const where =
+    detection.source === 'env'
+      ? `${SOURCE_NAMES.env} ${spec.envVar}：${detection.detail ?? ''}`
+      : `${SOURCE_NAMES[detection.source]}：${detection.detail ?? ''}`;
+  // Docker 来源的版本是镜像标签，已经写在 detail 里
+  const version = detection.source === 'docker' ? '' : ` ${detection.version ?? ''}`;
+  const note = detection.note === undefined ? '' : `；${detection.note}`;
+  return `${spec.label}${version}（${where}${note}）`;
+}
+
+/** 缺服务时的完整说明：每个缺的服务写清找过哪里、三种办法 */
+export function missingServicesMessage(
+  location: LessonLocation,
+  missing: readonly ServiceDetection[],
+): string {
+  const labels = missing.map((detection) => SPECS[detection.kind].label).join('、');
+  return [
+    `${location.lesson.id} ${location.lesson.title} 的判题和示例要用 ${labels}，现在还没有可用的。`,
+    ...missing.map((detection) => `\n${detection.message ?? ''}`),
+  ].join('\n');
+}
+
+/** 判题和示例之前检查：缺服务时先说明，而不是等判题跑到一半才报连不上 */
+export async function ensureServices(ctx: CliContext, location: LessonLocation): Promise<void> {
+  const services = location.meta.services ?? [];
+  if (services.length === 0) return;
+  const missing = (await detectServices(ctx, services)).filter((detection) => !detection.ok);
+  if (missing.length === 0) return;
+  throw new CliError(missingServicesMessage(location, missing), ExitCode.environment);
 }

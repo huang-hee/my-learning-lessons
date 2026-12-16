@@ -1,12 +1,13 @@
 # @mll/lesson-kit
 
-课程的判题测试和示例共用的工具，三个入口：
+课程的判题测试和示例共用的工具，四个入口：
 
 | 入口 | 给谁用 | 作用 |
 | --- | --- | --- |
 | `@mll/lesson-kit/types` | 0.3、R.1、R.2 的判题 | 判类型：在内存里检查学习者的文件和一组类型断言 |
 | `@mll/lesson-kit/fake-agent` | 1.9～1.14 的判题 | 进程内的假 Agent 服务，测试脚本逐个放出事件、制造断线和错误 |
 | `@mll/lesson-kit/vite-agent` | 1.10、1.11、1.14 的示例页 | Vite 插件：启动 Agent 服务作为后端，转发页面的 `/v1/*` |
+| `@mll/lesson-kit/services` | 2.9～2.14、2.20 的判题和示例；其他语言课程的判题通过命令行使用 | 临时的 PostgreSQL 和 Redis，以及断言 SQL 的小工具 |
 
 要用它的课程，在课程的 `package.json` 的 `devDependencies` 里手动加 `"@mll/lesson-kit": "workspace:*"` 再运行 `pnpm install`（`pnpm new:lesson` 生成的骨架不会自动加），以 `.ts` 源码直接导入。
 
@@ -231,3 +232,149 @@ const response = await fetch('/v1/runs', {
   body: JSON.stringify({ input: '你好' }),
 });
 ```
+
+## services：临时的 PostgreSQL 和 Redis
+
+```ts
+export interface StartServiceOptions {
+  sources?: readonly ('env' | 'local' | 'docker')[]; // 只用这些来源，按顺序尝试；默认 ['env', 'local', 'docker']
+  startupTimeoutMs?: number; // 等就绪的最长时间，默认本机 30 秒、Docker 120 秒（不含第一次下载镜像）
+  env?: NodeJS.ProcessEnv; // 来源的环境变量和 PATH 从这里读，默认 process.env
+}
+
+interface ServiceBase {
+  readonly url: string;
+  readonly source: 'env' | 'local' | 'docker'; // 实际用的来源
+  readonly version: string; // 服务端版本，如 18.6
+  readonly detail: string; // 程序目录、镜像和容器名、外部地址（密码已隐去）
+  readonly pid: number; // 看护进程的进程号
+  stop(): Promise<void>; // 结束并清理；可以重复调用
+  [Symbol.asyncDispose](): Promise<void>; // 支持 await using
+}
+
+export interface PostgresService extends ServiceBase {
+  createDatabase(): Promise<{ readonly name: string; readonly url: string; drop(): Promise<void> }>;
+}
+export interface RedisService extends ServiceBase {
+  flush(): Promise<void>; // 清空本次的数据
+}
+
+export function startPostgres(options?: StartServiceOptions): Promise<PostgresService>;
+export function startRedis(options?: StartServiceOptions): Promise<RedisService>;
+
+// 只看会用哪一种来源，不真的启动：pnpm lesson doctor 和课程命令的事先检查用
+export function detectService(
+  kind: 'postgres' | 'redis',
+  options?: { env?: NodeJS.ProcessEnv; sources?: readonly ('env' | 'local' | 'docker')[] },
+): Promise<ServiceDetection>;
+
+// 都没有可用来源时抛出；message 写清找过哪些地方、为什么不行、三种办法和官方安装页
+export class ServiceUnavailableError extends Error {
+  readonly kind: 'postgres' | 'redis';
+  readonly attempts: readonly { source: string; where: string; outcome: string }[];
+}
+```
+
+来源按顺序找，用第一个可用的：
+
+| 来源 | PostgreSQL | Redis |
+| --- | --- | --- |
+| 环境变量 | `TEST_DATABASE_URL`：每次新建 `mll_test_<随机>` 库，结束时删掉（还有连接时用 `WITH (FORCE)`），别的库不动；用户要有 `CREATEDB` 权限 | `TEST_REDIS_URL`：每次占用一个空的编号库（1 号起），结束时清空它 |
+| 本机程序 | `initdb` 到系统临时目录，只监听 `127.0.0.1` 的空闲端口、不开 Unix 套接字，`fsync` 等落盘等待关掉 | `redis-server` 只监听 `127.0.0.1` 的空闲端口，不落盘 |
+| Docker | `postgres:18-alpine` 临时容器 | `redis:8-alpine` 临时容器 |
+
+- 版本下限：PostgreSQL 16、Redis 7.2。本机的程序低于下限时跳过、换下一个来源；环境变量给的地址低于下限时报错。Redis 的下限来自课程用的 node-redis 6.x 的[支持范围](https://github.com/redis/node-redis#supported-redis-versions)（7.2 起）；PostgreSQL 的下限是课文的运行输出、执行计划和报错信息要对得上的版本，课程用到的功能（`LATERAL`、窗口函数、`jsonb`、`gen_random_uuid()`、`FOR UPDATE SKIP LOCKED`、`DROP DATABASE … WITH (FORCE)`）在 13 就都有了。
+- 环境变量是使用者明确指定的：设置了却用不了（连不上、版本低、没权限）时直接报错，不悄悄换成别的来源。
+- 本机程序除了 PATH，还查各系统的常见安装位置：Homebrew 的 `opt/postgresql@<版本>/bin`（带版本号的 formula 默认不链接进 PATH）、Postgres.app、`/Library/PostgreSQL/<版本>/bin`、Debian/Ubuntu 的 `/usr/lib/postgresql/<版本>/bin`、RHEL 系的 `/usr/pgsql-<版本>/bin`、Windows 的 `Program Files\PostgreSQL\<版本>\bin`；同一个版本多处出现只看一次，版本号大的优先。
+- PostgreSQL 统一用 `C` 区域（`LC_ALL=C`、`--locale=C`、UTF8 编码）：排序结果在各系统上一致、报错信息是英文原文；macOS 上 PostgreSQL 18 不设 `LC_ALL` 时启动失败（`postmaster became multithreaded during startup`）。
+- Docker 只用已经在运行的：不启动 Docker Desktop。镜像不在本机时先 `docker pull`，在标准错误里说明正在下载。容器带 `--rm` 和 `mll-lesson-kit` 标签，端口只映射到 `127.0.0.1` 的随机端口，结束时删除（`docker rm --force`）。
+- 外部 Redis 为什么用编号库而不用键名前缀：键名由学习者的代码决定，判题没法强制加前缀；编号库不需要学习者配合。占用规则：用名字带 `mll-lesson-kit:` 的连接 `SELECT` 这个库，先在库里 `SET mll-lesson-kit:allocating <随机值> NX PX 10000` 抢到判断权（抢不到说明别的判题正在判断这个库，换下一个），再看 `CLIENT LIST` 里这个库上有没有名字是 `mll-lesson-kit:owner:…` 的连接、库里除了这把锁还有没有别的键；都没有才把自己的连接改名为 owner、删掉锁。有数据的库可能是使用者自己的，也可能是被强制结束的判题留下的，都不碰。占用靠这条连接维持，看护进程不在了、连接断开，占用自然解除。0 号库不用；需要允许 `SET`、`EVAL`、`CLIENT LIST`、`CLIENT SETNAME`；Redis Cluster 只有 0 号库，不能这样用。
+- 编号库隔不开整个 Redis 共用的东西：发布订阅的频道（[Redis 文档](https://redis.io/docs/latest/develop/pubsub/#database--scoping)：发布订阅和库编号无关，在 10 号库发布、1 号库的订阅者也收得到）、`FLUSHALL`、`CONFIG SET`、脚本缓存。用到发布订阅的判题，频道名要带随机部分；判题不要调用 `FLUSHALL`，用 `flush()`。本机和 Docker 来源是独立实例，没有这些限制。
+
+清理：服务由看护进程 `cli.ts` 启动，它靠标准输入关闭得知调用方不在了。判题正常 `stop`、断言失败没 `stop` 就退出、忘了 `stop`、被 Ctrl+C、被强制结束（包括课程命令超时结束整个进程组）时，进程、容器、临时目录、本次建的库都会被清理，占用的编号库会被清空。看护进程自成一个进程组：终端的 Ctrl+C 和对进程组发的信号不会和调用方一起打到它，它从容收尾；空闲时不拖住调用方的事件循环。看护进程自己被单独强制结束（`kill -9` 它的进程号）时来不及收尾，Windows 上课程命令用 `taskkill /T` 结束整棵进程树时也会连它一起结束，这两种情况会留下实例和临时目录。
+
+收尾时先让连接自己断开：本机 PostgreSQL 先「智能关闭」（`SIGTERM`），1.5 秒后还有连接才「快速关闭」（`SIGINT`）；Docker 容器同样先发 `SIGTERM` 再删除；外部地址先不带 `FORCE` 删库，1.5 秒后还有连接才 `WITH (FORCE)`。pg 的 `Pool.end()` 不等连接真正关闭就返回，这样做之后 `await pool.end()` 紧接着 `stop()` 不会让连接收到「服务端断开」（`57P01`）的报错；忘了关连接池的，收尾多等 1.5 秒，连接池会收到这个报错，没有监听 `error` 事件时测试进程会崩掉。
+
+```ts
+import { Pool } from 'pg';
+import { afterAll, beforeAll, expect, test } from 'vitest';
+import { startPostgres, type PostgresService } from '@mll/lesson-kit/services';
+
+let pg: PostgresService;
+let pool: Pool;
+beforeAll(async () => {
+  pg = await startPostgres(); // 每个判题文件一个，互不影响
+  pool = new Pool({ connectionString: pg.url });
+});
+// 先关连接池再 stop：stop 会断开还开着的连接，没有监听 error 事件的连接池会让测试进程崩掉
+afterAll(async () => {
+  await pool?.end();
+  await pg?.stop();
+});
+
+test('……', async () => {
+  const db = await pg.createDatabase(); // 一条用例要一个全新的库时
+  // ……
+  await db.drop();
+});
+```
+
+### 命令行：其他语言的判题
+
+```text
+node packages/lesson-kit/src/services/cli.ts postgres|redis [--json] [--sources env,local,docker] [--startup-timeout 毫秒]
+```
+
+- 起好后标准输出第一行是连接地址（`--json` 时是 `{"url","source","version","detail"}`），来源和版本写在标准错误。
+- 之后标准输入每行一个 JSON 请求 `{"id", "op", …}`，标准输出每行一个回复 `{"id", "ok", …}`：postgres 有 `createDatabase`（回复 `name`、`url`）、`dropDatabase`（参数 `name`，只能删本次建的库）；redis 有 `flush`。
+- 标准输入关闭、收到 SIGINT / SIGTERM / SIGHUP 时收尾后以退出码 0 结束；服务意外退出时退出码 1；没有可用来源时退出码 3，原因写到标准错误（`--json` 时写在第一行的 `{"error","attempts"}`）。
+- 标准输入必须是启动方持有的管道：启动方退出时操作系统关掉它，命令行才知道要收尾。接 `/dev/null` 时会输出地址后立刻收尾。
+
+```python
+import subprocess
+
+service = subprocess.Popen(
+    ["node", "packages/lesson-kit/src/services/cli.ts", "postgres"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+)
+url = service.stdout.readline().strip()
+# ……用 url 连接
+service.stdin.close()
+service.wait()
+```
+
+### 断言 SQL
+
+```ts
+export function recordQueries(target: Pool | Client): QueryRecorder;
+export interface QueryRecorder {
+  readonly queries: readonly { text: string; values?: readonly unknown[] }[];
+  count(options?: { includeTransactionControl?: boolean }): number; // 默认不算 BEGIN、COMMIT 等事务控制语句
+  clear(): void;
+  stop(): void; // 恢复原来的 query 方法
+}
+
+export function explain(
+  db: Pool | Client | PoolClient,
+  sql: string,
+  values?: readonly unknown[],
+  options?: {
+    analyze?: boolean; // EXPLAIN ANALYZE，在事务里执行后回滚，不改数据
+    settings?: Record<string, string | number | boolean>; // 只对这次生效的参数，如 { enable_seqscan: 'off' }
+  },
+): Promise<PlanSummary>;
+export interface PlanSummary {
+  plan: PlanNode; // EXPLAIN (FORMAT JSON) 的根节点
+  indexes: string[]; // 用到的索引（Index Scan、Index Only Scan、Bitmap Index Scan）
+  seqScans: string[]; // 全表扫描的表
+  sorts: PlanNode[]; // 单独的排序节点（Sort、Incremental Sort）
+  nodeTypes: string[];
+  text: string; // 缩进的计划树，如「Index Scan using messages_session_idx on messages」，写失败说明用
+  usesIndex(name: string): boolean;
+  hasSeqScan(table?: string): boolean;
+  hasSort(): boolean;
+}
+```
+
+- `recordQueries` 记录连接池的 `query`、`connect()` 借出的连接上的 `query`，Drizzle 这类基于 pg 的库发出的语句也算。开始记录前就借出、还没归还的连接不会被记录。数 N+1 时对比「列表查询」前后的 `count()`。
+- 规划器按统计信息选计划：数据太少时宁可全表扫描。判「用上了索引」之前先造足数据并 `ANALYZE`，或用 `settings: { enable_seqscan: 'off' }` 只判「索引能用上」，两种判法在失败说明里写清楚是哪一种。

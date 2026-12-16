@@ -159,9 +159,9 @@ export async function runCli(argv: readonly string[], ctx: CliContext): Promise<
   try {
     switch (command.name) {
       case 'doctor':
-        return doctor(ctx, input);
+        return await doctor(ctx, input);
       case 'start':
-        return start(ctx, input!);
+        return await start(ctx, input!);
       case 'reset':
         return reset(ctx, input!);
       case 'demo':

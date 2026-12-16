@@ -14,7 +14,7 @@ import type { CliContext } from '../context.ts';
 import { prepareEditorEnv } from '../editor-env.ts';
 import { CliError, ExitCode, type ExitCodeValue } from '../exit-codes.ts';
 import { locateLesson, workspaceRoot, type LessonLocation } from '../lessons.ts';
-import { displayPath, ensureDirectory } from './shared.ts';
+import { detectServices, displayPath, ensureDirectory, missingServicesMessage } from './shared.ts';
 
 /** 复制起始代码时跳过的目录：依赖和缓存由课程目录统一管理，不该复制进 workspace。 */
 const SKIPPED_NAMES = new Set([
@@ -142,8 +142,26 @@ function envNotReady(ctx: CliContext, notes: string[], conclusion: string): Exit
   return ExitCode.environment;
 }
 
+/**
+ * 这节课要用的服务（PostgreSQL、Redis）还没有可用来源时提醒。不算失败：
+ * 代码照样复制好，可以先读、先改，判题和示例之前装好即可。
+ */
+async function warnMissingServices(ctx: CliContext, location: LessonLocation): Promise<void> {
+  const services = location.meta.services ?? [];
+  if (services.length === 0) return;
+  const missing = (await detectServices(ctx, services)).filter((detection) => !detection.ok);
+  if (missing.length === 0) return;
+  const { out } = ctx;
+  out.log();
+  out.log(out.paint('warning', missingServicesMessage(location, missing)));
+  out.log();
+  out.log(
+    out.paint('warning', '代码已经复制好，可以先读、先改；判题和运行示例之前按上面的办法准备好。'),
+  );
+}
+
 /** 复制起始代码到 workspace/<编号>，并准备编辑器环境。已经开始过的不覆盖。 */
-export function start(ctx: CliContext, input: string): ExitCodeValue {
+export async function start(ctx: CliContext, input: string): Promise<ExitCodeValue> {
   const location = locateLesson(ctx.repoRoot, ctx.curriculum, input);
   const { out } = ctx;
   const { id, title } = location.lesson;
@@ -164,6 +182,7 @@ export function start(ctx: CliContext, input: string): ExitCodeValue {
     }
     for (const note of env.notes) out.log(note);
     out.log(`  想从头再来：pnpm lesson reset ${id}（会先把现有代码备份到 workspace/.backup）`);
+    await warnMissingServices(ctx, location);
     return ExitCode.ok;
   }
 
@@ -182,6 +201,7 @@ export function start(ctx: CliContext, input: string): ExitCodeValue {
     ),
   );
   printNextSteps(ctx, location, env.notes, { withReset: true });
+  await warnMissingServices(ctx, location);
   return ExitCode.ok;
 }
 

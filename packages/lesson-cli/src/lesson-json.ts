@@ -6,8 +6,11 @@ import { z } from 'zod';
 export const LANGUAGES = ['typescript', 'python', 'rust', 'java', 'go'] as const;
 export const TOOLS = ['node', 'pnpm', 'python', 'uv', 'java', 'maven', 'rust', 'go'] as const;
 export const REPORTERS = ['junit'] as const;
+/** 判题和示例要用的服务，由 @mll/lesson-kit/services 提供（环境变量、本机程序或 Docker） */
+export const SERVICES = ['postgres', 'redis'] as const;
 
 export type Tool = (typeof TOOLS)[number];
+export type Service = (typeof SERVICES)[number];
 
 /** 各命令允许的占位符；`{report}` 只有判题有，`{port}` 只有示例有。 */
 const DEMO_PLACEHOLDERS = ['lesson', 'target', 'tests', 'port'] as const;
@@ -64,6 +67,8 @@ export const LessonJsonSchema = z
     prerequisites: z.array(z.string().regex(LESSON_ID_PATTERN, '格式应为「阶段.序号」')),
     difficulty: z.int().min(1).max(3),
     toolchain: z.array(z.enum(TOOLS)).min(1),
+    /** 这节课的判题或示例要用的服务；start、test、demo 会先检查有没有可用的来源 */
+    services: z.array(z.enum(SERVICES)).min(1).optional(),
     demo: DemoSchema,
     test: TestSchema,
     paths: z
@@ -107,6 +112,15 @@ export const LessonJsonSchema = z
         message: '示例命令用了 {port}，要写默认端口',
       });
     }
+    lesson.services?.forEach((service, index) => {
+      if (lesson.services!.indexOf(service) !== index) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['services', index],
+          message: `「${service}」重复了`,
+        });
+      }
+    });
     lesson.steps?.forEach((step, index) => {
       const previous = lesson.steps?.[index - 1];
       if (previous !== undefined && step.passed < previous.passed) {
