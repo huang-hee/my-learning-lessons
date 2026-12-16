@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Curriculum } from '@mll/curriculum';
 import { readLessonJson } from '@mll/lesson-cli/lesson-json';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -74,6 +74,24 @@ describe('createLesson', () => {
       for (const file of created.files) {
         expect(readFileSync(join(dir, file), 'utf8')).not.toMatch(/\{\{\w+\}\}/);
       }
+    },
+  );
+
+  it.each(['1.9', 'r.1'])(
+    'python 模板（%s）：lesson-kit 的路径依赖从课程目录指向仓库的 packages/lesson-kit-py',
+    async (id) => {
+      const root = tempRoot();
+      const created = await createLesson({
+        repoRoot: root,
+        curriculum,
+        id,
+        template: 'python',
+        lockPython: false,
+      });
+      const pyproject = readFileSync(join(root, created.dir, 'pyproject.toml'), 'utf8');
+      const path = /^lesson-kit = \{ path = "([^"]+)"/m.exec(pyproject)?.[1];
+      expect(path).toBeDefined();
+      expect(resolve(root, created.dir, path!)).toBe(join(root, 'packages', 'lesson-kit-py'));
     },
   );
 

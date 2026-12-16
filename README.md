@@ -97,7 +97,7 @@ pnpm mock-llm                 # 默认端口 4010；换端口：pnpm mock-llm --
 | `pnpm build` | 生成图片并构建站点到 `site/doc_build`。生成图片只转换内容变了的 PNG（按内容哈希判断，同时转换 4 张），删掉的图对应的输出一并清掉 |
 | `pnpm preview` | 按线上路径前缀 `/my-learning-lessons/` 在本地预览构建结果 |
 | `pnpm lint [路径…] [--fix] [--jobs <数>]` | ESLint 检查（带类型信息）。分批运行：根目录文件一批，site、packages、scripts、projects 等顶层目录各一批，课程按 tsconfig 的份数凑批（React 课通常一节一批），每批一个独立进程、跑完释放内存，默认同时 2 批，峰值内存不随课程数上涨。新加的目录和课程自动纳入；有错误、某一批进程没能正常结束、有文件没被任何一批检查到，都判为失败。写了路径只检查这些目录或文件；不在 git 仓库里时改为遍历目录，跳过 `.gitignore` 里列的目录 |
-| `pnpm lint:py` | 仓库里所有 Python 项目（带 pyproject.toml 的目录）的 ruff 检查和格式检查，ruff 版本来自各项目的锁文件；加 `--fix` 自动修复 |
+| `pnpm lint:py` | 仓库里所有 Python 项目（带 pyproject.toml 的目录）的 ruff 检查和格式检查，`pyproject.toml` 里写了 `[tool.mypy]` 的再跑 mypy 类型检查；工具版本来自各项目的锁文件；加 `--fix` 自动修复格式和部分规范问题 |
 | `pnpm format` | Prettier 格式化代码与配置文件（Markdown 不在格式化范围内） |
 | `pnpm format:check` | 只检查格式、不改文件，CI 里运行 |
 | `pnpm typecheck` | 各工作区包的 TypeScript 类型检查。站点只要求图片尺寸清单存在，不存在时写入空清单，不转换图片 |
@@ -123,6 +123,7 @@ packages/curriculum/         课程总表的类型、JSON Schema、加载与校�
 packages/lesson-cli/         课程命令（pnpm lesson）
 packages/mock-llm/           模拟模型服务
 packages/lesson-kit/         课程判题和示例共用的工具：判类型、假的 Agent 服务、示例页后端、临时的 PostgreSQL 和 Redis
+packages/lesson-kit-py/      Python 课程判题共用的工具：pytest 插件、三段式说明与断言、临时服务、子进程
 projects/agent-core/         Agent 服务规格、契约测试、Node 参考实现
 scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
 docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范
@@ -148,7 +149,7 @@ import { loadCurriculum } from '@mll/curriculum/node'; // 读取并校验仓库�
 ## 开发约定
 
 - TypeScript 开启严格模式，不用 `any`；确有必要时写明原因。
-- Python 写完整的类型标注，用 ruff 检查和格式化（`pnpm lint:py`）。
+- Python 写完整的类型标注，用 ruff 检查和格式化，写了 `[tool.mypy]` 的项目用 mypy 的 strict 模式检查类型（`pnpm lint:py`）。
 - 站点样式只用设计变量（`site/theme/styles/tokens.css`），不写死颜色。
 - 工作区包直接以 `.ts` 源码对外，由 Node 的类型剥离运行：导入写 `.ts` 扩展名，只用可擦除的语法（不用 `enum`、参数属性、`namespace`）。
 - 注释用中文，只解释为什么。

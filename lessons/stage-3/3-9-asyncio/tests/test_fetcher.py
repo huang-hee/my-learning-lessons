@@ -9,13 +9,9 @@ from types import ModuleType
 from typing import Any
 
 import httpx
+from lesson_kit import explain
 
 from lesson_support import LocalServer
-
-
-def explain(note: str, *, expected: object, actual: object) -> str:
-    """失败说明统一写成三行：说明、期望、实际，判题输出会分别展示。"""
-    return f"{note}\n期望：{expected}\n实际：{actual}"
 
 
 def body_text(body: bytes) -> str:
