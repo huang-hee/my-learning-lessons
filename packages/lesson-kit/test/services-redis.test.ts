@@ -1,7 +1,12 @@
 import { existsSync } from 'node:fs';
 import { createClient, type RedisClientType } from 'redis';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ServiceUnavailableError, startRedis, type RedisService } from '../src/services/index.ts';
+import {
+  detectService,
+  ServiceUnavailableError,
+  startRedis,
+  type RedisService,
+} from '../src/services/index.ts';
 import { LEASE_PREFIX } from '../src/services/redis.ts';
 import { cleanEnv, isAlive, localRedis, NO_REDIS } from './services-helpers.ts';
 
@@ -46,14 +51,41 @@ describe.skipIf(localRedis === undefined)(`本机安装的 Redis${NO_REDIS}`, ()
     expect(existsSync(dir)).toBe(false);
   }, 120_000);
 
+  it('地址带随机密码，不带密码执行命令被拒绝', async () => {
+    await using redis = await startRedis({ env: cleanEnv(), sources: ['local'] });
+    const url = new URL(redis.url);
+    expect(url.password).toMatch(/^[0-9a-f]{36}$/);
+    url.password = '';
+    const client: RedisClientType = createClient({
+      url: url.toString(),
+      socket: { reconnectStrategy: false },
+    });
+    client.on('error', () => {});
+    const error = await client
+      .connect()
+      .then((connected) => connected.ping())
+      .then(
+        () => undefined,
+        (caught: unknown) => caught as Error,
+      );
+    client.destroy();
+    expect(error?.message).toMatch(/NOAUTH/);
+  });
+
   it('flush 清空本次的数据', async () => {
     await using redis = await startRedis({ env: cleanEnv(), sources: ['local'] });
     await withClient(redis.url, (client) => client.set('k', 'v'));
     await redis.flush();
     expect(await withClient(redis.url, (client) => client.dbSize())).toBe(0);
   }, 120_000);
+});
 
-  describe('外部地址（TEST_REDIS_URL）', () => {
+// 外部地址的基础实例用任意可用来源起：本机没有 Redis 时（如 CI）由 Docker 提供，线上也真的跑到
+const baseSource = await detectService('redis', { env: cleanEnv() });
+
+describe.skipIf(!baseSource.ok)(
+  `外部地址（TEST_REDIS_URL），基础实例的来源：${baseSource.source ?? '无，跳过'}`,
+  () => {
     let base: RedisService;
     beforeAll(async () => {
       base = await startRedis({ env: cleanEnv(), sources: ['local'] });
@@ -134,5 +166,38 @@ describe.skipIf(localRedis === undefined)(`本机安装的 Redis${NO_REDIS}`, ()
       expect((error as Error).message).toContain('环境变量 TEST_REDIS_URL 设置了，但用不了');
       expect((error as Error).message).not.toContain('secret');
     }, 120_000);
-  });
-});
+
+    it('库上连着别的程序（哪怕库是空的）就不占它', async () => {
+      // 模拟学习者自己的程序连着 1 号库，此刻库是空的
+      const app: RedisClientType = createClient({ url: `${base.url}/1`, name: 'my-app' });
+      app.on('error', () => {});
+      await app.connect();
+      try {
+        const judge = await startRedis({ env: cleanEnv({ TEST_REDIS_URL: base.url }) });
+        try {
+          expect(dbOf(judge.url)).not.toBe(1);
+        } finally {
+          await judge.stop();
+        }
+      } finally {
+        app.destroy();
+      }
+    });
+
+    it('占用之后别的程序连上来写了数据，收尾时不清空，留下它的数据', async () => {
+      const judge = await startRedis({ env: cleanEnv({ TEST_REDIS_URL: base.url }) });
+      const db = dbOf(judge.url);
+      const app: RedisClientType = createClient({ url: `${base.url}/${db}`, name: 'my-app' });
+      app.on('error', () => {});
+      await app.connect();
+      try {
+        await app.set('user-session', 'important');
+        await judge.stop();
+        expect(await app.get('user-session')).toBe('important');
+      } finally {
+        await app.del('user-session');
+        app.destroy();
+      }
+    });
+  },
+);

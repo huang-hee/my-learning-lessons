@@ -129,4 +129,38 @@ describe.skipIf(localPostgres === undefined)(`SQL 断言工具${NO_POSTGRES}`, (
     );
     expect(Number(left.rows[0]!.count)).toBe(100);
   });
+
+  it('传入已经在事务里的连接时只撤销 explain 自己做的，不回滚调用方的事务', async () => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('INSERT INTO sessions VALUES (100001, 1)');
+      const plan = await explain(client, 'DELETE FROM sessions WHERE id = $1', [100001], {
+        analyze: true,
+        settings: { enable_seqscan: 'off' },
+      });
+      expect(plan.plan['Actual Rows']).toBeDefined();
+      // 调用方的事务还在，插入的行还在（DELETE 被撤销了），参数也恢复了
+      expect(client.getTransactionStatus()).toBe('T');
+      const row = await client.query('SELECT id FROM sessions WHERE id = 100001');
+      expect(row.rows).toHaveLength(1);
+      const setting = await client.query<{ value: string }>(
+        "SELECT current_setting('enable_seqscan') AS value",
+      );
+      expect(setting.rows[0]!.value).toBe('on');
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+  });
+
+  it('EXPLAIN 自己出错时报原来的错，连接照常还回池里可用', async () => {
+    const error = await explain(pool, 'SELECT * FROM no_such_table', [], { analyze: true }).then(
+      () => undefined,
+      (caught: unknown) => caught as Error,
+    );
+    expect(error?.message).toContain('no_such_table');
+    const ok = await pool.query('SELECT 1 AS n');
+    expect(ok.rows[0]).toEqual({ n: 1 });
+  });
 });

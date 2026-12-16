@@ -27,6 +27,8 @@ export interface ServiceDetection {
   detail?: string;
   /** 用这个来源时值得提醒的情况，如第一次会下载镜像 */
   note?: string;
+  /** Docker 来源、镜像还不在本机：判题之前要先 pullServiceImage */
+  imageMissing?: boolean;
   /** 找过但没用上的来源 */
   attempts: SourceAttempt[];
   /** ok 为 false 时给使用者的完整说明 */
@@ -38,14 +40,19 @@ export interface DetectOptions {
   sources?: readonly ServiceSource[];
 }
 
-async function externalVersion(kind: ServiceKind, url: string): Promise<string> {
+async function externalVersion(
+  kind: ServiceKind,
+  url: string,
+): Promise<{ version: string; supported: boolean }> {
   // 按需加载：只有设置了环境变量时才需要数据库驱动
   if (kind === 'postgres') {
-    const { postgresVersion } = await import('./postgres.ts');
-    return (await postgresVersion(url)).version;
+    const { postgresVersion, MIN_VERSION_NUM } = await import('./postgres.ts');
+    const info = await postgresVersion(url);
+    return { version: info.version, supported: info.versionNum >= MIN_VERSION_NUM };
   }
   const { redisVersion } = await import('./redis.ts');
-  return redisVersion(url);
+  const version = await redisVersion(url);
+  return { version, supported: compareVersions(version, SPECS.redis.minVersion) >= 0 };
 }
 
 export async function detectService(
@@ -68,8 +75,9 @@ export async function detectService(
       let problem: string | undefined;
       let version: string | undefined;
       try {
-        version = await externalVersion(kind, url);
-        if (compareVersions(version, spec.minVersion) < 0) problem = tooOldMessage(spec, version);
+        const found = await externalVersion(kind, url);
+        version = found.version;
+        if (!found.supported) problem = tooOldMessage(spec, version);
       } catch (error) {
         problem = `连不上 ${redactUrl(url)}：${error instanceof Error ? error.message : String(error)}`;
       }
@@ -107,7 +115,9 @@ export async function detectService(
         source,
         version: spec.dockerImage.split(':')[1] ?? spec.dockerImage,
         detail: `${spec.dockerImage}，Docker ${status.version ?? ''}`.trim(),
-        ...(present ? {} : { note: `第一次使用会下载镜像（${spec.imageSize}）` }),
+        ...(present
+          ? {}
+          : { note: `第一次使用会下载镜像（${spec.imageSize}）`, imageMissing: true }),
         attempts,
       };
     }

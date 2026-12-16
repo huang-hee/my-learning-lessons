@@ -148,13 +148,13 @@ export function tooOldMessage(spec: ServiceSpec, version: string): string {
   return `版本 ${version} 低于要求的 ${spec.minVersion}（${spec.minVersionReason}）`;
 }
 
-/** 把地址里的密码换成 ***，用在输出和报错里 */
+/**
+ * 把地址里的密码换成 ***，用在输出和报错里。按字符串处理，new URL 解析不了的写法
+ * （如 postgres://me@/mydb?host=/var/run/postgresql）也能隐去：
+ * 用户信息里的密码，以及查询参数里的 password、sslpassword 等。
+ */
 export function redactUrl(url: string): string {
-  try {
-    const parsed = new URL(url);
-    if (parsed.password !== '') parsed.password = '***';
-    return parsed.toString();
-  } catch {
-    return '（不是合法的地址）';
-  }
+  return url
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/[^:/?#@]*:)[^@/?#]*@/i, '$1***@')
+    .replace(/([?&;](?:[a-z_]*pass(?:word)?|pwd|requirepass)=)[^&#]*/gi, '$1***');
 }

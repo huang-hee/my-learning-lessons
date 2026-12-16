@@ -1,5 +1,10 @@
 import { dockerStatus } from './docker.ts';
-import type { RunningService, StartContext } from './instance.ts';
+import {
+  StartAborted,
+  throwIfAborted,
+  type RunningService,
+  type StartContext,
+} from './instance.ts';
 import { describeLocateMiss, locate } from './locate.ts';
 import { startDockerPostgres, startLocalPostgres, usePostgresUrl } from './postgres.ts';
 import { startDockerRedis, startLocalRedis, useRedisUrl } from './redis.ts';
@@ -23,6 +28,8 @@ export interface StartOptions {
   /** 不给时本机 30 秒、Docker 120 秒 */
   startupTimeoutMs?: number;
   note(text: string): void;
+  /** 看护进程收到结束信号时中止启动 */
+  signal: AbortSignal;
 }
 
 /**
@@ -40,9 +47,11 @@ export async function startService(
     env: options.env,
     startupTimeoutMs: options.startupTimeoutMs ?? defaultTimeout,
     note: (text) => options.note(text),
+    signal: options.signal,
   });
 
   for (const source of options.sources) {
+    throwIfAborted(options.signal);
     const where = sourceLabel(spec, source);
     if (source === 'env') {
       const url = options.env[spec.envVar];
@@ -79,6 +88,7 @@ export async function startService(
           ? await startLocalPostgres(install, ctx)
           : await startLocalRedis(install, ctx);
       } catch (error) {
+        if (error instanceof StartAborted || options.signal.aborted) throw new StartAborted();
         attempts.push({
           source,
           where,
@@ -97,6 +107,7 @@ export async function startService(
         const ctx = context(DOCKER_STARTUP_TIMEOUT_MS);
         return kind === 'postgres' ? await startDockerPostgres(ctx) : await startDockerRedis(ctx);
       } catch (error) {
+        if (error instanceof StartAborted || options.signal.aborted) throw new StartAborted();
         attempts.push({
           source,
           where,

@@ -7,6 +7,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
+  readdirSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,6 +19,7 @@ import {
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const stateDir = process.env.FAKE_DOCKER_DIR;
 if (!stateDir) {
@@ -26,7 +28,9 @@ if (!stateDir) {
 }
 const containersDir = join(stateDir, 'containers');
 mkdirSync(containersDir, { recursive: true });
+// 调用方在参数前加 --：不然 node 会把参数里的 --env-file 当成自己的选项去读文件
 const args = process.argv.slice(2);
+if (args[0] === '--') args.shift();
 appendFileSync(join(stateDir, 'calls.jsonl'), `${JSON.stringify(args)}\n`);
 
 function down() {
@@ -61,17 +65,52 @@ if (command === 'version') {
 } else if (command === 'image' && rest[0] === 'inspect') {
   process.exit(images().includes(rest.at(-1)) ? 0 : 1);
 } else if (command === 'pull') {
+  // FAKE_DOCKER_PULL_FAIL：模拟下载失败，值就是 docker 的报错原文
+  if (process.env.FAKE_DOCKER_PULL_FAIL) {
+    process.stderr.write(`${process.env.FAKE_DOCKER_PULL_FAIL}\n`);
+    process.exit(1);
+  }
+  for (const id of ['aaaaaaaaaaaa', 'bbbbbbbbbbbb'])
+    process.stdout.write(`${id}: Pulling fs layer\n`);
+  for (const id of ['aaaaaaaaaaaa', 'bbbbbbbbbbbb']) process.stdout.write(`${id}: Pull complete\n`);
   writeFileSync(imagesFile(), JSON.stringify([...images(), rest[0]]));
-  process.stdout.write(`${rest[0]}: Pulled (fake)\n`);
+  process.stdout.write(`Status: Downloaded newer image for ${rest[0]}\n`);
+} else if (command === 'run' && process.env.FAKE_DOCKER_RUN_DELAY_MS) {
+  // 模拟 docker 命令超时被结束、Docker 却在稍后才把容器建出来：另起一个后台进程延迟创建，自己一直等着
+  const env = { ...process.env };
+  delete env.FAKE_DOCKER_RUN_DELAY_MS;
+  const later = spawn(
+    process.execPath,
+    [
+      '-e',
+      `setTimeout(() => require('node:child_process').spawnSync(process.execPath, ${JSON.stringify([fileURLToPath(import.meta.url), '--', ...args])}, { stdio: 'ignore' }), ${Number(process.env.FAKE_DOCKER_RUN_DELAY_MS)})`,
+    ],
+    { env, detached: true, stdio: 'ignore' },
+  );
+  later.unref();
+  await new Promise((resolve) => setTimeout(resolve, 600_000));
 } else if (command === 'run') {
-  const valued = new Set(['--name', '--label', '--publish', '--env']);
+  const valued = new Set(['--name', '--label', '--publish', '--env', '--env-file', '--entrypoint']);
   let name;
+  const labels = [];
+  const containerEnv = {};
   let index = 0;
   for (; index < rest.length; index += 1) {
     const arg = rest[index];
     if (!arg.startsWith('--')) break;
     if (valued.has(arg)) {
-      if (arg === '--name') name = rest[index + 1];
+      const value = rest[index + 1];
+      if (arg === '--name') name = value;
+      if (arg === '--label') labels.push(value);
+      if (arg === '--env-file') {
+        // 和 docker 一样在运行时读文件：看护进程在 docker run 结束后就删掉它
+        // 延迟创建时文件可能已经被删掉了，当作没有环境变量
+        const content = existsSync(value) ? readFileSync(value, 'utf8') : '';
+        for (const line of content.split('\n')) {
+          const at = line.indexOf('=');
+          if (at > 0) containerEnv[line.slice(0, at)] = line.slice(at + 1);
+        }
+      }
       index += 1;
     }
   }
@@ -82,13 +121,26 @@ if (command === 'version') {
   if (image.startsWith('postgres')) {
     const bin = process.env.FAKE_DOCKER_PG_BIN;
     const env = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+    const pwfile = join(dir, 'pw');
+    writeFileSync(pwfile, `${containerEnv.POSTGRES_PASSWORD ?? ''}\n`, { mode: 0o600 });
     const init = spawnSync(
       join(bin, 'initdb'),
-      ['-D', join(dir, 'data'), '-U', 'postgres', '-A', 'trust', '--no-sync', '--no-instructions'],
+      [
+        '-D',
+        join(dir, 'data'),
+        '-U',
+        'postgres',
+        '-A',
+        'scram-sha-256',
+        `--pwfile=${pwfile}`,
+        '--no-sync',
+        '--no-instructions',
+      ],
       { env, encoding: 'utf8' },
     );
     if (init.status !== 0) {
       process.stderr.write(init.stderr);
+      rmSync(dir, { recursive: true, force: true });
       process.exit(125);
     }
     child = spawn(
@@ -106,18 +158,32 @@ if (command === 'version') {
       { env, detached: true, stdio: 'ignore' },
     );
   } else {
-    child = spawn(
-      join(process.env.FAKE_DOCKER_REDIS_BIN, 'redis-server'),
-      ['--port', String(port), '--bind', '127.0.0.1', '--save', '', '--dir', dir],
-      { detached: true, stdio: 'ignore' },
+    const config = join(dir, 'redis.conf');
+    writeFileSync(
+      config,
+      `port ${port}\nbind 127.0.0.1\nsave ""\ndir "${dir}"\nrequirepass ${containerEnv.REDIS_PASSWORD ?? ''}\n`,
+      { mode: 0o600 },
     );
+    child = spawn(join(process.env.FAKE_DOCKER_REDIS_BIN, 'redis-server'), [config], {
+      detached: true,
+      stdio: 'ignore',
+    });
   }
   child.unref();
   writeFileSync(
     join(containersDir, `${name}.json`),
-    JSON.stringify({ name, image, port, pid: child.pid, dir, args: rest }),
+    JSON.stringify({ name, image, port, pid: child.pid, dir, args: rest, labels }),
   );
   process.stdout.write(`fake${child.pid}\n`);
+} else if (command === 'ps') {
+  // docker ps --all --quiet --filter label=<键>=<值>
+  const filter = rest[rest.indexOf('--filter') + 1]?.replace(/^label=/, '');
+  for (const file of readdirSync(containersDir)) {
+    const container = JSON.parse(readFileSync(join(containersDir, file), 'utf8'));
+    if (filter === undefined || container.labels.includes(filter)) {
+      process.stdout.write(`${container.name}\n`);
+    }
+  }
 } else if (command === 'kill') {
   // docker kill --signal <信号> <名字>
   const file = join(containersDir, `${rest.at(-1)}.json`);
@@ -148,9 +214,10 @@ if (command === 'version') {
   }
   process.stdout.write(`127.0.0.1:${JSON.parse(readFileSync(file, 'utf8')).port}\n`);
 } else if (command === 'rm') {
-  const name = rest.at(-1);
-  const file = join(containersDir, `${name}.json`);
-  if (existsSync(file)) {
+  // docker rm --force <名字>…
+  for (const name of rest.filter((arg) => !arg.startsWith('--'))) {
+    const file = join(containersDir, `${name}.json`);
+    if (!existsSync(file)) continue;
     const container = JSON.parse(readFileSync(file, 'utf8'));
     const signal = (sig) => {
       try {
@@ -168,8 +235,8 @@ if (command === 'version') {
     }
     rmSync(container.dir, { recursive: true, force: true });
     unlinkSync(file);
+    process.stdout.write(`${name}\n`);
   }
-  process.stdout.write(`${name}\n`);
 } else {
   process.stderr.write(`fake docker 不支持：${args.join(' ')}\n`);
   process.exit(1);

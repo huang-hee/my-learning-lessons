@@ -85,7 +85,7 @@ export function fakeDocker(options: { down?: boolean; images?: string[] } = {}):
   const script = join(bin, 'docker');
   writeFileSync(join(dir, 'images.json'), JSON.stringify(options.images ?? []));
   mkdirSync(bin);
-  writeFileSync(script, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_DOCKER}" "$@"\n`);
+  writeFileSync(script, `#!/bin/sh\nexec "${process.execPath}" "${FAKE_DOCKER}" -- "$@"\n`);
   chmodSync(script, 0o755);
   const env = cleanEnv({
     PATH: `${bin}${delimiter}${process.env['PATH'] ?? ''}`,

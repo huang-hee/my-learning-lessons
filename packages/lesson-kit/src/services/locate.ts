@@ -132,7 +132,15 @@ export function locate(kind: ServiceKind, options: LocateOptions = {}): LocateRe
   const platform = options.platform ?? process.platform;
   const spec = kind === 'postgres' ? POSTGRES : REDIS;
   const pathDirs = (env['PATH'] ?? env['Path'] ?? '').split(delimiter).filter((dir) => dir !== '');
-  const dirs = [...pathDirs, ...(options.commonDirs ?? commonDirsFor(kind, platform, env))];
+  // MLL_SERVICES_COMMON_DIRS：替换常见安装位置（按 PATH 的分隔符分开，空字符串表示不查）。
+  // 用来模拟「本机没装某个程序」的环境，如在开发机上复现 CI 运行器（只有 PostgreSQL、没有 Redis）
+  const override = env['MLL_SERVICES_COMMON_DIRS'];
+  const common =
+    options.commonDirs ??
+    (override === undefined
+      ? commonDirsFor(kind, platform, env)
+      : override.split(delimiter).filter((dir) => dir !== ''));
+  const dirs = [...pathDirs, ...common];
 
   const result: LocateResult = { tooOld: [], searched: [] };
   const seen = new Set<string>();

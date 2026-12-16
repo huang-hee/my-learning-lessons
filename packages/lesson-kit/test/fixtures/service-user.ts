@@ -77,6 +77,8 @@ for (const kind of kinds.split(',')) {
 process.stdout.write(`${JSON.stringify(infos)}\n`);
 
 if (mode === 'stop') {
+  // 和推荐的写法一样：先关自己的连接，再 stop（外部 Redis 上还有别的连接时不清空库）
+  for (const close of closes) await close();
   for (const stop of stops) await stop();
   process.exit(0);
 } else if (mode === 'forget') {

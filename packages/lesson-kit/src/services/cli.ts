@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import type { RunningService } from './instance.ts';
+import { StartAborted, type RunningService } from './instance.ts';
 import {
   DEFAULT_SOURCES,
   ServiceUnavailableError,
@@ -76,8 +76,9 @@ if (values['startup-timeout'] !== undefined) {
   }
 }
 
-// 启动方已经不在时写标准输出会报 EPIPE，忽略：收尾照常进行
+// 启动方已经不在时写标准输出、标准错误会报 EPIPE，忽略：收尾（停服务、删库）照常进行
 process.stdout.on('error', () => {});
+process.stderr.on('error', () => {});
 
 function send(line: unknown): void {
   process.stdout.write(`${typeof line === 'string' ? line : JSON.stringify(line)}\n`);
@@ -99,10 +100,16 @@ async function shutdown(): Promise<void> {
   }
 }
 
+// 启动期间收到信号时中止启动（等就绪、initdb、docker 命令都尽快停下，已经起来的部分照常清理）。
+// 标准输入在启动期间关闭则不中止：启动完照常输出地址再收尾，`< /dev/null` 的用法靠这一点
+const startup = new AbortController();
 const input = createInterface({ input: process.stdin });
 input.on('close', () => void shutdown());
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
-  process.on(signal, () => void shutdown());
+  process.on(signal, () => {
+    if (service === undefined) startup.abort();
+    void shutdown();
+  });
 }
 
 try {
@@ -111,8 +118,10 @@ try {
     env: process.env,
     ...(startupTimeoutMs === undefined ? {} : { startupTimeoutMs }),
     note: (text) => process.stderr.write(`${text}\n`),
+    signal: startup.signal,
   });
 } catch (error) {
+  if (error instanceof StartAborted) process.exit(0);
   const message = error instanceof Error ? error.message : String(error);
   if (!json) fail(message, EXIT_UNAVAILABLE);
   // --json 时原因只写在第一行，调用方拿它抛错，不再重复写到标准错误

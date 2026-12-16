@@ -1,4 +1,12 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client, Pool } from 'pg';
@@ -8,7 +16,16 @@ import {
   startPostgres,
   type PostgresService,
 } from '../src/services/index.ts';
-import { cleanEnv, isAlive, localPostgres, NO_POSTGRES } from './services-helpers.ts';
+import { childPids } from '../src/services/instance.ts';
+import {
+  cleanEnv,
+  isAlive,
+  isWindows,
+  localPostgres,
+  NO_POSTGRES,
+  tempDir,
+  until,
+} from './services-helpers.ts';
 
 async function withClient<T>(url: string, run: (client: Client) => Promise<T>): Promise<T> {
   const client = new Client({ connectionString: url });
@@ -161,13 +178,81 @@ describe.skipIf(localPostgres === undefined)(`本机安装的 PostgreSQL${NO_POS
     });
   }, 120_000);
 
+  it('地址带随机密码，不带密码连不上', async () => {
+    await using pg = await startPostgres({ env: cleanEnv(), sources: ['local'] });
+    const url = new URL(pg.url);
+    expect(url.password).toMatch(/^[0-9a-f]{36}$/);
+    url.password = '';
+    const error = await withClient(url.toString(), () => Promise.resolve()).then(
+      () => undefined,
+      (caught: unknown) => caught as Error,
+    );
+    // 服务端要求密码认证（SCRAM），不带密码时 pg 在客户端就报错
+    expect(error?.message).toMatch(/password/i);
+  }, 120_000);
+
+  it.skipIf(isWindows)(
+    '启动失败时临时目录也删掉',
+    async () => {
+      const bin = tempDir('fake-pg-bin-');
+      const tmp = tempDir('pg-tmp-');
+      writeFileSync(join(bin, 'initdb'), '#!/bin/sh\nexit 0\n');
+      writeFileSync(
+        join(bin, 'postgres'),
+        '#!/bin/sh\n[ "$1" = "--version" ] && { echo "postgres (PostgreSQL) 18.0"; exit 0; }\necho "FATAL: 模拟启动失败" >&2\nexit 1\n',
+      );
+      chmodSync(join(bin, 'initdb'), 0o755);
+      chmodSync(join(bin, 'postgres'), 0o755);
+      const error = await startPostgres({
+        env: cleanEnv({ PATH: `${bin}:${process.env['PATH'] ?? ''}`, TMPDIR: tmp }),
+        sources: ['local'],
+      }).then(
+        () => undefined,
+        (caught: unknown) => caught as Error,
+      );
+      expect(error?.message).toContain('模拟启动失败');
+      expect(readdirSync(tmp)).toEqual([]);
+    },
+    120_000,
+  );
+
+  it.skipIf(isWindows)(
+    '主进程被 kill -9 后，收尾时清掉它留下的共享内存和信号量',
+    async () => {
+      const pg = await startPostgres({ env: cleanEnv(), sources: ['local'] });
+      const dataDir = await withClient(pg.url, async (client) =>
+        String(
+          (await client.query<{ d: string }>("SELECT current_setting('data_directory') AS d"))
+            .rows[0]!.d,
+        ),
+      );
+      const lines = readFileSync(join(dataDir, 'postmaster.pid'), 'utf8').split('\n');
+      const postmaster = Number(lines[0]);
+      const [key = 0, id = 0] = (lines[6] ?? '').trim().split(/\s+/).map(Number);
+      expect(id).toBeGreaterThan(0);
+      for (const pid of [...childPids(postmaster), postmaster]) process.kill(pid, 'SIGKILL');
+      // 看护进程发现服务没了，自己收尾后退出
+      await until(() => !isAlive(pg.pid), '看护进程收尾后退出');
+      expect(existsSync(dataDir)).toBe(false);
+      const ipc = spawnSync('ipcs', ['-m', '-s'], { encoding: 'utf8' }).stdout;
+      const tokens = new Set(ipc.split(/\s+/));
+      expect(tokens.has(String(id))).toBe(false);
+      // macOS 上信号量的键紧跟在共享内存的键后面
+      for (let offset = 1; offset <= 32; offset += 1) {
+        expect(tokens.has(`0x${(key + offset).toString(16).padStart(8, '0')}`)).toBe(false);
+      }
+      await pg.stop();
+    },
+    120_000,
+  );
+
   describe('外部地址（TEST_DATABASE_URL）', () => {
     let base: PostgresService;
     beforeAll(async () => {
       base = await startPostgres({ env: cleanEnv(), sources: ['local'] });
       await withClient(base.url, async (client) => {
         await client.query('CREATE DATABASE keep_me');
-        await client.query('CREATE ROLE no_createdb LOGIN');
+        await client.query("CREATE ROLE no_createdb LOGIN PASSWORD 'pw-no-createdb'");
       });
     }, 120_000);
     afterAll(async () => {
@@ -221,10 +306,72 @@ describe.skipIf(localPostgres === undefined)(`本机安装的 PostgreSQL${NO_POS
     it('用户没有建库权限时说明需要 CREATEDB', async () => {
       const url = new URL(base.url);
       url.username = 'no_createdb';
+      url.password = 'pw-no-createdb';
       const error = await startPostgres({
         env: cleanEnv({ TEST_DATABASE_URL: url.toString() }),
       }).catch((caught: unknown) => caught);
-      expect((error as Error).message).toContain('CREATEDB');
+      expect((error as Error).message).toContain('需要 CREATEDB');
+      expect(await leftovers()).toEqual([]);
+    }, 120_000);
+
+    /** base 上本工具建的库：每条用例结束后都应当没有 */
+    async function leftovers(): Promise<string[]> {
+      return (await databaseNames(base.url)).filter((name) => name.startsWith('mll_test_'));
+    }
+
+    it('new URL 解析不了、pg 能连的写法（主机写在查询参数里，套接字写法同理）照样能用，不留库', async () => {
+      const parsed = new URL(base.url);
+      const odd = `postgres://postgres:${parsed.password}@/postgres?host=127.0.0.1&port=${parsed.port}`;
+      const external = await startPostgres({ env: cleanEnv({ TEST_DATABASE_URL: odd }) });
+      try {
+        expect(external.url).toMatch(
+          /^postgres:\/\/postgres:[^@]+@\/mll_test_[0-9a-f]{12}\?host=127\.0\.0\.1&port=\d+$/,
+        );
+        const extra = await external.createDatabase();
+        expect(
+          await withClient(
+            extra.url,
+            async (client) =>
+              (await client.query<{ d: string }>('SELECT current_database() AS d')).rows[0],
+          ),
+        ).toEqual({ d: extra.name });
+      } finally {
+        await external.stop();
+      }
+      expect(await leftovers()).toEqual([]);
+    }, 120_000);
+
+    it('不支持的写法在建库之前就说明要改成什么，不留库', async () => {
+      const error = await startPostgres({
+        env: cleanEnv({ TEST_DATABASE_URL: 'socket:/var/run/postgresql?db=postgres' }),
+      }).then(
+        () => undefined,
+        (caught: unknown) => caught as Error,
+      );
+      expect(error?.message).toContain('写法不支持');
+      expect(error?.message).toContain('postgres://用户@/postgres?host=/var/run/postgresql');
+      expect(await leftovers()).toEqual([]);
+    }, 120_000);
+
+    it('建库失败但不是权限问题时，报出错误码，不说缺 CREATEDB', async () => {
+      // 有连接连着模板库 template1 时 CREATE DATABASE 失败（55006）
+      const holder = new Client({
+        connectionString: base.url.replace(/\/postgres$/, '/template1'),
+      });
+      await holder.connect();
+      try {
+        const error = await startPostgres({
+          env: cleanEnv({ TEST_DATABASE_URL: base.url }),
+        }).then(
+          () => undefined,
+          (caught: unknown) => caught as Error,
+        );
+        expect(error?.message).toContain('错误码 55006');
+        expect(error?.message).not.toContain('CREATEDB');
+      } finally {
+        await holder.end();
+      }
+      expect(await leftovers()).toEqual([]);
     }, 120_000);
   });
 });

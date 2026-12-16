@@ -202,14 +202,30 @@ export async function explain(
 ): Promise<PlanSummary> {
   const statement = `EXPLAIN (FORMAT JSON${options.analyze === true ? ', ANALYZE' : ''}) ${sql}`;
   const settings = Object.entries(options.settings ?? {});
-  const inTransaction = options.analyze === true || settings.length > 0;
+  const isolate = options.analyze === true || settings.length > 0;
 
   const client: Client | PoolClient = isPool(db) ? await db.connect() : db;
+  // 调用方传进来的连接可能已经在事务里（如判题先 BEGIN 再看计划）：这时用保存点，只撤销 explain 自己做的，
+  // 不把调用方的事务回滚掉；事务已经出错（E）时什么都执行不了，直接说明
+  const status = client.getTransactionStatus();
+  if (status === 'E') {
+    if (isPool(db)) (client as PoolClient).release();
+    throw new Error('这个连接上的事务已经出错，先 ROLLBACK 再调用 explain');
+  }
+  const nested = status === 'T';
+  const begin = nested ? 'SAVEPOINT mll_explain' : 'BEGIN';
+  const undo = nested
+    ? 'ROLLBACK TO SAVEPOINT mll_explain; RELEASE SAVEPOINT mll_explain'
+    : 'ROLLBACK';
+
+  let summary: PlanSummary | undefined;
+  let failure: Error | undefined;
+  let broken: Error | undefined;
   try {
-    if (inTransaction) await client.query('BEGIN');
+    if (isolate) await client.query(begin);
     try {
       for (const [name, value] of settings) {
-        // set_config 的第三个参数 true 等于 SET LOCAL：事务结束就失效
+        // set_config 的第三个参数 true 等于 SET LOCAL：事务（或回滚到保存点）结束就失效
         await client.query('SELECT set_config($1, $2, true)', [name, String(value)]);
       }
       const result = await client.query<{ 'QUERY PLAN': [{ Plan: PlanNode }] }>(statement, [
@@ -217,11 +233,26 @@ export async function explain(
       ]);
       const plan = result.rows[0]?.['QUERY PLAN'][0]?.Plan;
       if (plan === undefined) throw new Error(`EXPLAIN 没有返回执行计划：${sql}`);
-      return summarizePlan(plan);
-    } finally {
-      if (inTransaction) await client.query('ROLLBACK');
+      summary = summarizePlan(plan);
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
     }
+    if (isolate) {
+      try {
+        await client.query(undo);
+      } catch (error) {
+        // 撤销失败说明连接已经坏了：不盖掉原来的错误；坏连接不还回池里
+        broken = error instanceof Error ? error : new Error(String(error));
+        failure ??= broken;
+      }
+    }
+  } catch (error) {
+    // 连 BEGIN / SAVEPOINT 都失败了：同样当作坏连接
+    broken = error instanceof Error ? error : new Error(String(error));
+    failure ??= broken;
   } finally {
-    if (isPool(db)) (client as PoolClient).release();
+    if (isPool(db)) (client as PoolClient).release(broken);
   }
+  if (failure !== undefined) throw failure;
+  return summary!;
 }

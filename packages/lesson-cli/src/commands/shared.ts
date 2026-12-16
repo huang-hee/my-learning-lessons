@@ -1,6 +1,11 @@
 import { existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { detectService, SPECS, type ServiceDetection } from '@mll/lesson-kit/services';
+import {
+  detectService,
+  pullServiceImage,
+  SPECS,
+  type ServiceDetection,
+} from '@mll/lesson-kit/services';
 import { requiredNodeVersion, type CliContext } from '../context.ts';
 import { CliError, ExitCode } from '../exit-codes.ts';
 import type { Service, Tool } from '../lesson-json.ts';
@@ -108,7 +113,23 @@ export function missingServicesMessage(
 export async function ensureServices(ctx: CliContext, location: LessonLocation): Promise<void> {
   const services = location.meta.services ?? [];
   if (services.length === 0) return;
-  const missing = (await detectServices(ctx, services)).filter((detection) => !detection.ok);
-  if (missing.length === 0) return;
-  throw new CliError(missingServicesMessage(location, missing), ExitCode.environment);
+  const detections = await detectServices(ctx, services);
+  const missing = detections.filter((detection) => !detection.ok);
+  if (missing.length > 0) {
+    throw new CliError(missingServicesMessage(location, missing), ExitCode.environment);
+  }
+  // 要用 Docker、镜像还没下载：在判题、示例开始之前下载，下载时间不算进判题的限时
+  for (const detection of detections.filter((item) => item.imageMissing === true)) {
+    try {
+      await pullServiceImage(detection.kind, {
+        env: ctx.env,
+        note: (text) => ctx.out.log(ctx.out.paint('muted', text)),
+      });
+    } catch (error) {
+      throw new CliError(
+        error instanceof Error ? error.message : String(error),
+        ExitCode.environment,
+      );
+    }
+  }
 }

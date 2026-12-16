@@ -2,12 +2,12 @@
 
 课程的判题测试和示例共用的工具，四个入口：
 
-| 入口 | 给谁用 | 作用 |
-| --- | --- | --- |
-| `@mll/lesson-kit/types` | 0.3、R.1、R.2 的判题 | 判类型：在内存里检查学习者的文件和一组类型断言 |
-| `@mll/lesson-kit/fake-agent` | 1.9～1.14 的判题 | 进程内的假 Agent 服务，测试脚本逐个放出事件、制造断线和错误 |
-| `@mll/lesson-kit/vite-agent` | 1.10、1.11、1.14 的示例页 | Vite 插件：启动 Agent 服务作为后端，转发页面的 `/v1/*` |
-| `@mll/lesson-kit/services` | 2.9～2.14、2.20 的判题和示例；其他语言课程的判题通过命令行使用 | 临时的 PostgreSQL 和 Redis，以及断言 SQL 的小工具 |
+| 入口                         | 给谁用                                                         | 作用                                                        |
+| ---------------------------- | -------------------------------------------------------------- | ----------------------------------------------------------- |
+| `@mll/lesson-kit/types`      | 0.3、R.1、R.2 的判题                                           | 判类型：在内存里检查学习者的文件和一组类型断言              |
+| `@mll/lesson-kit/fake-agent` | 1.9～1.14 的判题                                               | 进程内的假 Agent 服务，测试脚本逐个放出事件、制造断线和错误 |
+| `@mll/lesson-kit/vite-agent` | 1.10、1.11、1.14 的示例页                                      | Vite 插件：启动 Agent 服务作为后端，转发页面的 `/v1/*`      |
+| `@mll/lesson-kit/services`   | 2.9～2.14、2.20 的判题和示例；其他语言课程的判题通过命令行使用 | 临时的 PostgreSQL 和 Redis，以及断言 SQL 的小工具           |
 
 要用它的课程，在课程的 `package.json` 的 `devDependencies` 里手动加 `"@mll/lesson-kit": "workspace:*"` 再运行 `pnpm install`（`pnpm new:lesson` 生成的骨架不会自动加），以 `.ts` 源码直接导入。
 
@@ -37,7 +37,12 @@ export interface TypeCheckOptions {
   displayRoot?: string; // 诊断里的路径相对它显示，默认是学习者文件所在目录
 }
 
-export interface TypeDiagnostic { file: string; line: number; column: number; message: string }
+export interface TypeDiagnostic {
+  file: string;
+  line: number;
+  column: number;
+  message: string;
+}
 export interface AssertionResult {
   requirement: string;
   passed: boolean;
@@ -203,7 +208,9 @@ export interface AgentBackend {
 }
 export function agentBackend(options?: AgentBackendOptions): Plugin<AgentBackendApi>;
 export function startAgentBackend(options?: AgentBackendOptions): Promise<AgentBackend>;
-export interface AgentBackendApi { backend(): Promise<AgentBackend> | undefined }
+export interface AgentBackendApi {
+  backend(): Promise<AgentBackend> | undefined;
+}
 ```
 
 - 后端用临时数据文件和随机端口，启动后等 `/healthz` 就绪；页面的 `/v1/*` 转发过去并补上 `Authorization`，事件流边收边转、不缓冲；页面断开时一并断开发给后端的请求。
@@ -262,7 +269,17 @@ export interface RedisService extends ServiceBase {
 export function startPostgres(options?: StartServiceOptions): Promise<PostgresService>;
 export function startRedis(options?: StartServiceOptions): Promise<RedisService>;
 
-// 只看会用哪一种来源，不真的启动：pnpm lesson doctor 和课程命令的事先检查用
+// beforeAll / afterAll 起停服务时推荐的限时：180 秒，不含第一次下载镜像
+export const SERVICE_HOOK_TIMEOUT_MS: number;
+
+// 下载 Docker 镜像，中文进度写给 note；失败时抛出中文说明。课程命令在判题之前调用
+export function pullServiceImage(
+  kind: 'postgres' | 'redis',
+  options: { env?: NodeJS.ProcessEnv; note: (text: string) => void },
+): Promise<void>;
+
+// 只看会用哪一种来源，不真的启动：pnpm lesson doctor 和课程命令的事先检查用；
+// 返回 ok、source、version、detail、note，Docker 来源镜像还不在本机时 imageMissing 为 true
 export function detectService(
   kind: 'postgres' | 'redis',
   options?: { env?: NodeJS.ProcessEnv; sources?: readonly ('env' | 'local' | 'docker')[] },
@@ -277,40 +294,63 @@ export class ServiceUnavailableError extends Error {
 
 来源按顺序找，用第一个可用的：
 
-| 来源 | PostgreSQL | Redis |
-| --- | --- | --- |
-| 环境变量 | `TEST_DATABASE_URL`：每次新建 `mll_test_<随机>` 库，结束时删掉（还有连接时用 `WITH (FORCE)`），别的库不动；用户要有 `CREATEDB` 权限 | `TEST_REDIS_URL`：每次占用一个空的编号库（1 号起），结束时清空它 |
-| 本机程序 | `initdb` 到系统临时目录，只监听 `127.0.0.1` 的空闲端口、不开 Unix 套接字，`fsync` 等落盘等待关掉 | `redis-server` 只监听 `127.0.0.1` 的空闲端口，不落盘 |
-| Docker | `postgres:18-alpine` 临时容器 | `redis:8-alpine` 临时容器 |
+| 来源     | PostgreSQL                                                                                                                          | Redis                                                                                |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| 环境变量 | `TEST_DATABASE_URL`：每次新建 `mll_test_<随机>` 库，结束时删掉（还有连接时用 `WITH (FORCE)`），别的库不动；用户要有 `CREATEDB` 权限 | `TEST_REDIS_URL`：每次占用一个空的、没有别的程序连着的编号库（1 号起），结束时清空它 |
+| 本机程序 | `initdb` 到系统临时目录，随机密码（`scram-sha-256`），只监听 `127.0.0.1` 的空闲端口、不开 Unix 套接字，`fsync` 等落盘等待关掉       | `redis-server` 随机密码（`requirepass`），只监听 `127.0.0.1` 的空闲端口，不落盘      |
+| Docker   | `postgres:18-alpine` 临时容器，随机密码                                                                                             | `redis:8-alpine` 临时容器，随机密码                                                  |
 
-- 版本下限：PostgreSQL 16、Redis 7.2。本机的程序低于下限时跳过、换下一个来源；环境变量给的地址低于下限时报错。Redis 的下限来自课程用的 node-redis 6.x 的[支持范围](https://github.com/redis/node-redis#supported-redis-versions)（7.2 起）；PostgreSQL 的下限是课文的运行输出、执行计划和报错信息要对得上的版本，课程用到的功能（`LATERAL`、窗口函数、`jsonb`、`gen_random_uuid()`、`FOR UPDATE SKIP LOCKED`、`DROP DATABASE … WITH (FORCE)`）在 13 就都有了。
-- 环境变量是使用者明确指定的：设置了却用不了（连不上、版本低、没权限）时直接报错，不悄悄换成别的来源。
-- 本机程序除了 PATH，还查各系统的常见安装位置：Homebrew 的 `opt/postgresql@<版本>/bin`（带版本号的 formula 默认不链接进 PATH）、Postgres.app、`/Library/PostgreSQL/<版本>/bin`、Debian/Ubuntu 的 `/usr/lib/postgresql/<版本>/bin`、RHEL 系的 `/usr/pgsql-<版本>/bin`、Windows 的 `Program Files\PostgreSQL\<版本>\bin`；同一个版本多处出现只看一次，版本号大的优先。
+- 本机和 Docker 来源的地址里带着随机密码（如 `postgres://postgres:<密码>@127.0.0.1:54321/postgres`、`redis://:<密码>@127.0.0.1:6380`）：同一台机器上的其他用户也连得到 `127.0.0.1`。密码经由只有自己能读的文件交给 `initdb`、`redis-server` 和容器（`--env-file`），不出现在任何进程的命令行参数里。直接用 `url` 连接即可，不要拆出主机和端口另拼地址。
+- 版本下限：PostgreSQL 16（按 `server_version_num` 比较）、Redis 7.2。本机的程序低于下限时跳过、换下一个来源；环境变量给的地址低于下限时报错。Redis 的下限来自课程用的 node-redis 6.x 的[支持范围](https://github.com/redis/node-redis#supported-redis-versions)（7.2 起）；PostgreSQL 的下限是课文的运行输出、执行计划和报错信息要对得上的版本，课程用到的功能（`LATERAL`、窗口函数、`jsonb`、`gen_random_uuid()`、`FOR UPDATE SKIP LOCKED`、`DROP DATABASE … WITH (FORCE)`）在 13 就都有了。
+- 环境变量是使用者明确指定的：设置了却用不了（连不上、版本低、没权限、写法不支持）时直接报错，不悄悄换成别的来源。
+- `TEST_DATABASE_URL` 支持 pg 认的 `postgres://` 写法，包括 `new URL` 解析不了的套接字写法 `postgres://用户@/postgres?host=/var/run/postgresql`：新库的地址只替换路径里的库名，其余原样保留。其他写法（如 `socket:`、在查询参数里写库名）在连接和建库之前就报错，说明要改成什么。建库之后任何一步失败都会把库删掉；报错按错误码区分，只有 `42501` 才说缺 `CREATEDB`。
+- 本机程序先查 PATH 上的目录，再按顺序查各系统的常见安装位置：Homebrew 的 `opt/postgresql@<版本>/bin`（带版本号的 formula 默认不链接进 PATH）、Postgres.app、`/Library/PostgreSQL/<版本>/bin`、Debian/Ubuntu 的 `/usr/lib/postgresql/<版本>/bin`、RHEL 系的 `/usr/pgsql-<版本>/bin`、Windows 的 `Program Files\PostgreSQL\<版本>\bin`，取第一个版本够用的；同一处有多个版本目录时版本号大的先查，同一套程序经由链接出现在几处只看一次。设置环境变量 `MLL_SERVICES_COMMON_DIRS` 可以替换常见安装位置（按 PATH 的分隔符分开，空字符串表示不查），用来在开发机上模拟没装某个程序的环境。
 - PostgreSQL 统一用 `C` 区域（`LC_ALL=C`、`--locale=C`、UTF8 编码）：排序结果在各系统上一致、报错信息是英文原文；macOS 上 PostgreSQL 18 不设 `LC_ALL` 时启动失败（`postmaster became multithreaded during startup`）。
-- Docker 只用已经在运行的：不启动 Docker Desktop。镜像不在本机时先 `docker pull`，在标准错误里说明正在下载。容器带 `--rm` 和 `mll-lesson-kit` 标签，端口只映射到 `127.0.0.1` 的随机端口，结束时删除（`docker rm --force`）。
-- 外部 Redis 为什么用编号库而不用键名前缀：键名由学习者的代码决定，判题没法强制加前缀；编号库不需要学习者配合。占用规则：用名字带 `mll-lesson-kit:` 的连接 `SELECT` 这个库，先在库里 `SET mll-lesson-kit:allocating <随机值> NX PX 10000` 抢到判断权（抢不到说明别的判题正在判断这个库，换下一个），再看 `CLIENT LIST` 里这个库上有没有名字是 `mll-lesson-kit:owner:…` 的连接、库里除了这把锁还有没有别的键；都没有才把自己的连接改名为 owner、删掉锁。有数据的库可能是使用者自己的，也可能是被强制结束的判题留下的，都不碰。占用靠这条连接维持，看护进程不在了、连接断开，占用自然解除。0 号库不用；需要允许 `SET`、`EVAL`、`CLIENT LIST`、`CLIENT SETNAME`；Redis Cluster 只有 0 号库，不能这样用。
+- Docker 只用已经在运行的：不启动 Docker Desktop。镜像不在本机时，`pnpm lesson test` / `demo` 在判题和示例开始之前先下载（`pullServiceImage`），用中文报告已完成几层、用了多久，下载时间不算进判题的限时；下载失败时说明原因和下一步（限流、网络或代理、磁盘空间）。直接运行判题时由 `startPostgres` / `startRedis` 下载。容器带 `--rm` 和 `mll-lesson-kit` 标签，端口只映射到 `127.0.0.1` 的随机端口；结束时删除，`docker run` 超时后 Docker 才建出来的容器也会按标签反复清理、删掉。
+- 建库、清空之前核对连上的确实是这次起的实例（PostgreSQL 看数据目录，Redis 看 `run_id`），端口在查到和监听之间被别的程序占了时换端口重试。
+- 外部 Redis 为什么用编号库而不用键名前缀：键名由学习者的代码决定，判题没法强制加前缀；编号库不需要学习者配合。占用规则：用名字带 `mll-lesson-kit:` 的连接 `SELECT` 这个库，先只读地看 `CLIENT LIST` 和 `DBSIZE`——这个库上有别的判题的 `mll-lesson-kit:owner:…` 连接、有任何不是本工具的连接（如学习者自己的程序，哪怕库是空的）、或库里有键，都不碰；都没有才 `SET mll-lesson-kit:allocating <随机值> NX PX 10000` 抢判断权（抢不到说明别的判题正在判断这个库，换下一个），拿到后再核对一遍，把自己的连接改名为 owner、删掉锁。占用靠这条连接维持，看护进程不在了、连接断开，占用自然解除。0 号库不用；需要允许 `DBSIZE`、`SET`、`EVAL`、`CLIENT LIST`、`CLIENT SETNAME`；Redis Cluster 只有 0 号库，不能这样用。
+- 外部 Redis 收尾时先等别的连接断开（最多 1.5 秒）；还有不是本工具的连接时不清空这个库，在标准错误里写明还有哪些连接、留下了几个键，这个库以后也不会再被占用。判题要先关掉自己的连接再 `stop()`。`flush()` 在判题进行中调用，判题和被测代码自己的连接本来就连着，没法和别的程序区分，它照常清空。**给判题用的 Redis 不要同时放自己的数据**：占用时和收尾时都会核对，但占用期间别的程序连上来写的数据，判题里的 `flush()` 会一起清掉。
 - 编号库隔不开整个 Redis 共用的东西：发布订阅的频道（[Redis 文档](https://redis.io/docs/latest/develop/pubsub/#database--scoping)：发布订阅和库编号无关，在 10 号库发布、1 号库的订阅者也收得到）、`FLUSHALL`、`CONFIG SET`、脚本缓存。用到发布订阅的判题，频道名要带随机部分；判题不要调用 `FLUSHALL`，用 `flush()`。本机和 Docker 来源是独立实例，没有这些限制。
 
-清理：服务由看护进程 `cli.ts` 启动，它靠标准输入关闭得知调用方不在了。判题正常 `stop`、断言失败没 `stop` 就退出、忘了 `stop`、被 Ctrl+C、被强制结束（包括课程命令超时结束整个进程组）时，进程、容器、临时目录、本次建的库都会被清理，占用的编号库会被清空。看护进程自成一个进程组：终端的 Ctrl+C 和对进程组发的信号不会和调用方一起打到它，它从容收尾；空闲时不拖住调用方的事件循环。看护进程自己被单独强制结束（`kill -9` 它的进程号）时来不及收尾，Windows 上课程命令用 `taskkill /T` 结束整棵进程树时也会连它一起结束，这两种情况会留下实例和临时目录。
+清理：服务由看护进程 `cli.ts` 启动，它靠标准输入关闭得知调用方不在了。判题正常 `stop`、断言失败没 `stop` 就退出、忘了 `stop`、被 Ctrl+C、被强制结束（包括课程命令超时结束整个进程组）时，进程、容器、临时目录、本次建的库都会被清理，占用的编号库会被清空。看护进程自成一个进程组：终端的 Ctrl+C 和对进程组发的信号不会和调用方一起打到它，它从容收尾；空闲时不拖住调用方的事件循环；`stop()` 等 60 秒还没结束时结束它所在的整个进程组。启动期间看护进程收到 SIGINT / SIGTERM 时不等启动完，`initdb`、等就绪、`docker` 命令都马上停下，已经起来的部分照常清理。
 
-收尾时先让连接自己断开：本机 PostgreSQL 先「智能关闭」（`SIGTERM`），1.5 秒后还有连接才「快速关闭」（`SIGINT`）；Docker 容器同样先发 `SIGTERM` 再删除；外部地址先不带 `FORCE` 删库，1.5 秒后还有连接才 `WITH (FORCE)`。pg 的 `Pool.end()` 不等连接真正关闭就返回，这样做之后 `await pool.end()` 紧接着 `stop()` 不会让连接收到「服务端断开」（`57P01`）的报错；忘了关连接池的，收尾多等 1.5 秒，连接池会收到这个报错，没有监听 `error` 事件时测试进程会崩掉。
+收尾时先让连接自己断开：本机 PostgreSQL 先「智能关闭」（`SIGTERM`），1.5 秒后还有连接才「快速关闭」（`SIGINT`），再不行「立即关闭」（`SIGQUIT`）；Docker 容器同样先发 `SIGTERM` 再删除；外部地址先不带 `FORCE` 删库，1.5 秒后还有连接才 `WITH (FORCE)`。pg 的 `Pool.end()` 不等连接真正关闭就返回，这样做之后 `await pool.end()` 紧接着 `stop()` 不会让连接收到「服务端断开」（`57P01`）的报错；忘了关连接池的，收尾多等 1.5 秒，连接池会收到这个报错，没有监听 `error` 事件时测试进程会崩掉。
+
+PostgreSQL 主进程被强制结束（`SIGKILL`）后，macOS 上它的 System V 共享内存和信号量会留在系统里（`kern.sysv.shmmni` 全系统只有 32 个，留多了你自己的 PostgreSQL 会起不来）。本工具尽量不强制结束；不得不强制结束、或它被别人 `kill -9` 时，收尾会在同一个数据目录上再正常启动、关闭一次，由 PostgreSQL 自己认出并删掉上次留下的共享内存和信号量。
+
+看护进程自己被单独强制结束（`kill -9` 它的进程号），或 Windows 上课程命令用 `taskkill /T` 结束整棵进程树时，它来不及收尾：临时目录里的 PostgreSQL / Redis 会一直运行（只监听 `127.0.0.1`、有随机密码），临时目录、外部地址上建的 `mll_test_` 库和占用的编号库都留着。照下面清理：
+
+```text
+ps -ax -o pid,command | grep -E 'mll-(postgres|redis)-'   # 找到还在运行的实例：命令行里带着临时目录
+kill -INT <PostgreSQL 主进程号>                            # 正常关闭，它会删掉自己的共享内存；Redis 用 kill <进程号>
+rm -rf "$TMPDIR"/mll-postgres-* "$TMPDIR"/mll-redis-*     # 确认上面的进程都已退出后再删
+docker ps -a --filter label=mll-lesson-kit                # Docker 来源的容器，用 docker rm -f <ID> 删除
+ipcs -m -s                                                # macOS：还剩属于自己的项、又确认没有自己在用的 PostgreSQL 时，ipcrm -m <ID> / ipcrm -s <ID>
+```
+
+外部地址上留下的库用 `DROP DATABASE "mll_test_…"` 删除，编号库用 `redis-cli -n <编号> FLUSHDB` 清空。
 
 ```ts
 import { Pool } from 'pg';
 import { afterAll, beforeAll, expect, test } from 'vitest';
-import { startPostgres, type PostgresService } from '@mll/lesson-kit/services';
+import {
+  SERVICE_HOOK_TIMEOUT_MS,
+  startPostgres,
+  type PostgresService,
+} from '@mll/lesson-kit/services';
 
 let pg: PostgresService;
 let pool: Pool;
+// 起服务要等进程就绪，线上机器比开发机慢几倍：钩子用推荐的限时，不用 Vitest 默认的 10 秒
 beforeAll(async () => {
   pg = await startPostgres(); // 每个判题文件一个，互不影响
   pool = new Pool({ connectionString: pg.url });
-});
+}, SERVICE_HOOK_TIMEOUT_MS);
 // 先关连接池再 stop：stop 会断开还开着的连接，没有监听 error 事件的连接池会让测试进程崩掉
 afterAll(async () => {
   await pool?.end();
   await pg?.stop();
-});
+}, SERVICE_HOOK_TIMEOUT_MS);
 
 test('……', async () => {
   const db = await pg.createDatabase(); // 一条用例要一个全新的库时
@@ -377,4 +417,5 @@ export interface PlanSummary {
 ```
 
 - `recordQueries` 记录连接池的 `query`、`connect()` 借出的连接上的 `query`，Drizzle 这类基于 pg 的库发出的语句也算。开始记录前就借出、还没归还的连接不会被记录。数 N+1 时对比「列表查询」前后的 `count()`。
+- `explain` 的 `analyze`、`settings` 在事务里做、做完撤销。传入的连接已经在事务里时（如判题先 `BEGIN`、改了数据再看计划）改用保存点，只撤销 explain 自己做的，不回滚调用方的事务；事务已经出错时直接报错。撤销失败时报原来的错误，坏掉的连接不还回连接池。
 - 规划器按统计信息选计划：数据太少时宁可全表扫描。判「用上了索引」之前先造足数据并 `ANALYZE`，或用 `settings: { enable_seqscan: 'off' }` 只判「索引能用上」，两种判法在失败说明里写清楚是哪一种。

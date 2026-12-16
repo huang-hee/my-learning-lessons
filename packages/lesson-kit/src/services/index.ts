@@ -3,8 +3,10 @@ import type { Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { pullImage } from './docker.ts';
 import {
   DEFAULT_SOURCES,
+  SPECS,
   ServiceUnavailableError,
   type ServiceKind,
   type ServiceSource,
@@ -32,6 +34,17 @@ export {
   type SourceAttempt,
 } from './shared.ts';
 export { detectService, type ServiceDetection } from './detect.ts';
+
+/**
+ * 下载某种服务的 Docker 镜像，用中文报告进度；失败时抛出中文说明。
+ * 课程命令在判题、示例开始之前调用（detectService 返回 imageMissing 时），下载时间不算进判题限时。
+ */
+export async function pullServiceImage(
+  kind: ServiceKind,
+  options: { env?: NodeJS.ProcessEnv; note: (text: string) => void },
+): Promise<void> {
+  await pullImage(SPECS[kind], options.env ?? process.env, { note: options.note });
+}
 export {
   explain,
   recordQueries,
@@ -96,6 +109,24 @@ const CLI = join(HERE, 'cli.ts');
 /** 关掉标准输入后等看护进程收尾的最长时间；收尾本身有各自的超时，这里只防万一 */
 const STOP_TIMEOUT_MS = 60_000;
 
+/**
+ * 判题里 beforeAll / afterAll 起停服务时推荐的限时（毫秒），如 beforeAll(fn, SERVICE_HOOK_TIMEOUT_MS)。
+ * 覆盖本机实例 30 秒、Docker 容器 120 秒的就绪等待，并为比开发机慢几倍的线上机器留了余量；
+ * 不含第一次下载镜像（课程命令在判题之前就下载好）。
+ */
+export const SERVICE_HOOK_TIMEOUT_MS = 180_000;
+
+/** 兜底时结束看护进程所在的整个进程组（它和它起的服务进程），不只是看护进程本身 */
+function killGroup(child: ChildProcessWithoutNullStreams): void {
+  try {
+    if (process.platform !== 'win32' && child.pid !== undefined)
+      process.kill(-child.pid, 'SIGKILL');
+    else child.kill('SIGKILL');
+  } catch {
+    child.kill('SIGKILL');
+  }
+}
+
 interface Ready {
   url: string;
   source: ServiceSource;
@@ -123,12 +154,15 @@ async function launch(kind: ServiceKind, options: StartServiceOptions): Promise<
     windowsHide: true,
   });
 
+  // 看护进程已经不在时写它的标准输入会报 EPIPE：不让它变成没人处理的 error 事件，请求按「服务已经结束」失败
+  child.stdin.on('error', () => {});
   let stderrTail = '';
   child.stderr.on('data', (chunk: Buffer) => {
     const text = chunk.toString('utf8');
     stderrTail = (stderrTail + text).slice(-8000);
     // 下载镜像之类的进度说明照样给使用者看
-    process.stderr.write(text);
+    // 判题进程的标准错误已经关闭时（如被管道截断）写入会报错，忽略，不影响收尾
+    if (process.stderr.writable) process.stderr.write(text);
   });
 
   let exitReason: string | undefined;
@@ -230,7 +264,7 @@ async function launch(kind: ServiceKind, options: StartServiceOptions): Promise<
         if (exitReason !== undefined) return;
         child.ref();
         child.stdin.end();
-        const timer = setTimeout(() => child.kill('SIGKILL'), STOP_TIMEOUT_MS);
+        const timer = setTimeout(() => killGroup(child), STOP_TIMEOUT_MS);
         await exited;
         clearTimeout(timer);
       })();

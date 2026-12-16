@@ -1,10 +1,19 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { createInterface, type Interface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
 import { describe, expect, it } from 'vitest';
+import { startPostgres } from '../src/services/index.ts';
 import { describeLocateMiss, locate, commonDirsFor } from '../src/services/locate.ts';
 import { formatUnavailable, POSTGRES, REDIS } from '../src/services/shared.ts';
 import {
@@ -76,7 +85,7 @@ describe.skipIf(localPostgres === undefined)(`命令行入口 cli.ts${NO_POSTGRE
   it('起好后第一行输出连接地址；标准输入关闭后收尾退出', async () => {
     const cli = startCli(['postgres', '--sources', 'local'], cleanEnv());
     const url = await cli.next();
-    expect(url).toMatch(/^postgres:\/\/postgres@127\.0\.0\.1:\d+\/postgres$/);
+    expect(url).toMatch(/^postgres:\/\/postgres:[0-9a-f]{36}@127\.0\.0\.1:\d+\/postgres$/);
     const dir = await dataDirOf(url);
     expect(cli.stderr()).toContain('来源：本机安装的 PostgreSQL');
     cli.child.stdin.end();
@@ -118,6 +127,56 @@ describe.skipIf(localPostgres === undefined)(`命令行入口 cli.ts${NO_POSTGRE
       expect(await cli.exited).toBe(0);
       expect(existsSync(dir)).toBe(false);
       await until(() => !isAlive(cli.child.pid!), '进程退出');
+    },
+    120_000,
+  );
+
+  it.skipIf(isWindows)(
+    '启动期间收到 SIGTERM 时不等启动完，尽快结束，不留临时目录',
+    async () => {
+      const tmp = tempDir('cli-tmp-');
+      const cli = startCli(['postgres', '--sources', 'local'], cleanEnv({ TMPDIR: tmp }));
+      // 临时目录建出来说明正在 initdb 或等就绪
+      await until(() => readdirSync(tmp).length > 0, '开始启动');
+      const started = Date.now();
+      cli.child.kill('SIGTERM');
+      expect(await cli.exited).toBe(0);
+      expect(Date.now() - started).toBeLessThan(15_000);
+      expect(readdirSync(tmp)).toEqual([]);
+    },
+    120_000,
+  );
+
+  it.skipIf(isWindows)(
+    '标准错误被对方关掉后，写入不会让看护进程崩掉，收尾照常',
+    async () => {
+      const cli = startCli(['postgres', '--sources', 'local'], cleanEnv());
+      cli.child.stderr.destroy();
+      const dir = await dataDirOf(await cli.next());
+      cli.child.stdin.end();
+      expect(await cli.exited).toBe(0);
+      expect(existsSync(dir)).toBe(false);
+    },
+    120_000,
+  );
+
+  it.skipIf(isWindows)(
+    '看护进程已经不在时，再发请求得到报错，判题进程不崩',
+    async () => {
+      const pg = await startPostgres({ env: cleanEnv(), sources: ['local'] });
+      const dir = await dataDirOf(pg.url);
+      const postmaster = Number(readFileSync(join(dir, 'postmaster.pid'), 'utf8').split('\n')[0]);
+      process.kill(pg.pid, 'SIGKILL');
+      await until(() => !isAlive(pg.pid), '看护进程退出');
+      const error = await pg.createDatabase().then(
+        () => undefined,
+        (caught: unknown) => caught as Error,
+      );
+      expect(error?.message).toContain('服务已经结束');
+      // 看护进程被单独 kill -9 时来不及收尾（README 写了这个后果）：这里替它停掉 PostgreSQL、删掉目录
+      process.kill(postmaster, 'SIGINT');
+      await until(() => !isAlive(postmaster), 'PostgreSQL 退出');
+      rmSync(join(dir, '..'), { recursive: true, force: true });
     },
     120_000,
   );
