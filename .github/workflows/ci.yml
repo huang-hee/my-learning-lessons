@@ -136,8 +136,21 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
-      - name: 参考实现通过契约测试
+      - id: python
+        uses: ./.github/actions/setup-python-uv
+      - name: Node 参考实现通过契约测试
         run: pnpm contract --target projects/agent-core/node
+      # 先装好依赖：服务由 uv run 启动，不然下载依赖的时间会算进第一次启动的时限
+      - name: 安装 Python 参考实现的依赖
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        id: python-deps
+        run: uv sync --locked --project projects/agent-core/python
+      - name: Python 参考实现单测
+        if: ${{ !cancelled() && steps.python-deps.outcome == 'success' }}
+        run: uv run --locked --project projects/agent-core/python pytest -c projects/agent-core/python/pyproject.toml projects/agent-core/python/tests
+      - name: Python 参考实现通过契约测试
+        if: ${{ !cancelled() && steps.python-deps.outcome == 'success' }}
+        run: pnpm contract --target projects/agent-core/python
       # 必须是「判题跑完、有要求没满足」。契约测试命令的退出码分不清这种情况和跑崩了，
       # 所以通过课程命令判题：跑崩、没写出报告是 3，超时是 4，都算 CI 失败；
       # 退出码 1 也可能是「要求全满足、只是测试命令非 0 退出」，所以还要看到有要求没满足

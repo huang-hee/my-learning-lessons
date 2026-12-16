@@ -54,3 +54,8 @@ async def stubborn() -> None:
 async def broken() -> None:
     await asyncio.sleep(0)
     raise ValueError("bad")
+
+
+# 要求是 truncate(text, limit)：limit 写成了仅关键字参数
+def truncate(text: str, *, limit: int) -> str:
+    return text[:limit]

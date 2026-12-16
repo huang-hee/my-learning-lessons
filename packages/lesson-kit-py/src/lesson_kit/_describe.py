@@ -1,7 +1,10 @@
 """把被测代码抛出的异常写成三段式说明：发生了什么、在哪一行、期望什么、实际是什么。"""
 
+import ast
 import asyncio
+import inspect
 import linecache
+import re
 import sys
 import traceback
 from collections.abc import Iterable
@@ -144,8 +147,232 @@ def raised_in(error: BaseException, target: Path | None) -> bool:
     return last is not None and _inside(Path(last.tb_frame.f_code.co_filename), target)
 
 
+# Python 调用函数时参数和定义对不上的报错，名字在最前面：
+# 「f() missing 1 required positional argument」「C.__init__() got an unexpected keyword argument」
+# 「C.m() takes 2 positional arguments but 3 were given」「E() takes no arguments」
+_MISMATCH = re.compile(
+    r"^(?P<name>[\w.<>]+)\(\) (?:missing \d+ required|got an unexpected keyword argument"
+    r"|got multiple values for argument|got some positional-only arguments|takes )"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Callee:
+    kind: str  # 函数、协程函数、方法、类
+    shown: str  # 说明里怎么称呼它：truncate_title、Meter.add、Meter
+    signature: str  # 它现在接受的参数
+    location: Location | None  # 定义所在的那一行
+
+
+def _innermost_frame(error: BaseException) -> tuple[FrameType, int] | None:
+    tb = error.__traceback__
+    last = None
+    while tb is not None:
+        last = tb
+        tb = tb.tb_next
+    return (last.tb_frame, last.tb_lasti) if last is not None else None
+
+
+def _call_source(frame: FrameType, lasti: int) -> str | None:
+    """出错的那条指令对应的源码片段：参数对不上时就是那个调用表达式。"""
+    positions = list(frame.f_code.co_positions())
+    index = lasti // 2
+    if not 0 <= index < len(positions):
+        return None
+    start, end, start_col, end_col = positions[index]
+    if start is None or end is None or start_col is None or end_col is None:
+        return None
+    lines = [
+        linecache.getline(frame.f_code.co_filename, number).encode()
+        for number in range(start, end + 1)
+    ]
+    if not all(lines):
+        return None
+    # 列号按 UTF-8 字节数计，判题里的中文字符串要按字节切
+    if start == end:
+        piece = lines[0][start_col:end_col]
+    else:
+        piece = lines[0][start_col:] + b"".join(lines[1:-1]) + lines[-1][:end_col]
+    try:
+        return piece.decode()
+    except UnicodeDecodeError:
+        return None
+
+
+def _resolve(node: ast.expr, frame: FrameType) -> object:
+    """按调用表达式里被调用的部分（名字或 a.b.c）从出错的那一帧取出对象；不执行任何代码。"""
+    if isinstance(node, ast.Name):
+        for scope in (frame.f_locals, frame.f_globals, frame.f_builtins):
+            if node.id in scope:
+                return scope[node.id]
+        raise LookupError(node.id)
+    if isinstance(node, ast.Attribute):
+        owner = _resolve(node.value, frame)
+        try:
+            return inspect.getattr_static(owner, node.attr)
+        except AttributeError as error:
+            raise LookupError(node.attr) from error
+    raise LookupError(ast.dump(node))
+
+
+def _module_file(obj: object) -> Path | None:
+    module = sys.modules.get(getattr(obj, "__module__", "") or "")
+    file = getattr(module, "__file__", None)
+    return Path(file) if file else None
+
+
+def _definition_line(path: Path, first: int, keywords: tuple[str, ...]) -> Location | None:
+    """从 first 行（可能是装饰器）往下找到 def / class 那一行。"""
+    for number in range(first, first + 20):
+        code = linecache.getline(str(path), number).strip()
+        if not code:
+            continue
+        if code.startswith(keywords):
+            return Location(path, number, code)
+    return None
+
+
+def _describe_callee(obj: object, name: str, target: Path) -> _Callee | None:
+    """被调用的对象是学习者代码里定义的、名字和报错里的对得上时，说明它现在接受哪些参数。"""
+    obj = getattr(obj, "__func__", obj)  # 绑定方法、classmethod、staticmethod
+    last = name.rsplit(".", 1)[-1]
+    if inspect.isclass(obj):
+        file = _module_file(obj)
+        constructor = name.endswith(".__init__")
+        owner = name.rsplit(".", 2)[-2] if constructor else last
+        if file is None or not _inside(file, target) or owner != obj.__name__:
+            return None
+        try:
+            signature = inspect.signature(obj).replace(return_annotation=inspect.Signature.empty)
+        except (TypeError, ValueError):
+            return None
+        init = obj.__dict__.get("__init__")
+        code = getattr(init, "__code__", None)
+        location = None
+        if code is not None and _inside(Path(code.co_filename), target):
+            location = _definition_line(Path(code.co_filename), code.co_firstlineno, ("def ",))
+        if location is None:
+            try:
+                first = inspect.getsourcelines(obj)[1]
+            except (OSError, TypeError):
+                first = 0
+            if first:
+                location = _definition_line(file, first, ("class ",))
+        return _Callee("类", obj.__qualname__, f"{obj.__name__}{signature}", location)
+    code = getattr(obj, "__code__", None)
+    if code is None or not callable(obj) or getattr(obj, "__name__", None) != last:
+        return None
+    path = Path(code.co_filename)
+    if not _inside(path, target):
+        return None
+    try:
+        signature = inspect.signature(obj, follow_wrapped=False)
+    except (TypeError, ValueError):
+        return None
+    qualname: str = getattr(obj, "__qualname__", last)
+    owners = qualname.split(".")[:-1]
+    method = bool(owners) and owners[-1] != "<locals>"
+    if inspect.iscoroutinefunction(obj):
+        kind = "协程函数"
+    elif method:
+        kind = "方法"
+    else:
+        kind = "函数"
+    shown = qualname if method else last
+    location = _definition_line(path, code.co_firstlineno, ("def ", "async def "))
+    return _Callee(kind, shown, f"{shown}{signature}", location)
+
+
+def _find_by_name(name: str, target: Path) -> object:
+    """从学习者已经导入的模块里按报错里的名字（如 Meter.__init__、Meter.add）找对象。"""
+    parts = name.split(".")
+    if "<locals>" in parts:
+        raise LookupError(name)
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    for module in list(sys.modules.values()):
+        file = getattr(module, "__file__", None)
+        if not file or not _inside(Path(file), target):
+            continue
+        obj: object = module
+        try:
+            for part in parts:
+                obj = inspect.getattr_static(obj, part)
+        except AttributeError:
+            continue
+        return obj
+    raise LookupError(name)
+
+
+def _how_called(source: str | None, call: ast.Call | None) -> str:
+    if source is None or call is None:
+        return "判题按要求里的签名传参"
+    if "\n" in source.strip():
+        source = ast.unparse(call)  # 跨行的调用写成一行，不打乱三段式
+    if any(isinstance(arg, ast.Starred) for arg in call.args) or any(
+        keyword.arg is None for keyword in call.keywords
+    ):
+        return f"判题这样调用：{short(source, 120)}"
+    parts = []
+    if call.args:
+        parts.append(f"{len(call.args)} 个位置参数")
+    if call.keywords:
+        parts.append("关键字参数 " + "、".join(str(keyword.arg) for keyword in call.keywords))
+    passed = "，".join(parts) if parts else "没有传参数"
+    return f"判题这样调用：{short(source, 120)}（{passed}）"
+
+
+def call_mismatch(error: BaseException, target: Path | None) -> str | None:
+    """判题调用学习者的函数、方法或类时参数对不上（定义的参数和要求的签名不一致）的说明。
+
+    报错的那一帧不在学习者代码里（是判题在调用），报错文字是参数对不上，
+    被调用的对象又确实是学习者代码里定义的，才这样说明；否则返回 None。
+    """
+    if target is None or not isinstance(error, TypeError) or learner_location(error, target):
+        return None
+    matched = _MISMATCH.match(str(error))
+    innermost = _innermost_frame(error)
+    if matched is None or innermost is None:
+        return None
+    name = matched.group("name")
+    frame, lasti = innermost
+    source = _call_source(frame, lasti)
+    call: ast.Call | None = None
+    callee: _Callee | None = None
+    if source is not None:
+        try:
+            node = ast.parse(source.strip(), mode="eval").body
+        except SyntaxError:
+            node = None
+        if isinstance(node, ast.Call):
+            call = node
+            try:
+                callee = _describe_callee(_resolve(node.func, frame), name, target)
+            except LookupError:
+                callee = None
+    if callee is None:
+        # 出错的那一行调用的不是它（如判题工具里转手调用的 call()），这一行对学习者没有意义
+        source, call = None, None
+        try:
+            callee = _describe_callee(_find_by_name(name, target), name, target)
+        except LookupError:
+            return None
+        if callee is None:
+            return None
+    where = f"\n位置：{callee.location}" if callee.location else ""
+    return explain(
+        f"判题调用你写的{callee.kind} {callee.shown} 时参数对不上。{_how_called(source, call)}；"
+        f"你的 {callee.shown} 现在接受 {short(callee.signature, 160)}" + where,
+        expected=f"按要求里的签名定义 {callee.shown} 的参数（名字、个数、位置参数还是关键字参数）",
+        actual=f"抛出了 {headline(error)}",
+    )
+
+
 def describe(error: BaseException, target: Path | None) -> str:
     """用例里抛出了没预料到的异常（不是断言失败）时的说明。"""
+    mismatch = call_mismatch(error, target)
+    if mismatch is not None:
+        return mismatch
     found = missing_name(error, target)
     if found is not None:
         module, name = found

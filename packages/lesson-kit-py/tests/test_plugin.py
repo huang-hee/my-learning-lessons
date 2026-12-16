@@ -213,3 +213,126 @@ def test_large_output_is_trimmed(pytester: pytest.Pytester) -> None:
     assert "line 99999" in run.stdout
     assert "line 100\n" not in run.stdout
     assert "个字符已省略" in run.stdout
+
+
+def test_signature_mismatch(pytester: pytest.Pytester) -> None:
+    module = """
+        import dataclasses
+
+
+        def truncate(text: str, *, limit: int) -> str:
+            return text[:limit]
+
+
+        async def fetch(url: str) -> str:
+            return url
+
+
+        class Meter:
+            def __init__(self) -> None:
+                self.total = 0
+
+            def add(self) -> None:
+                self.total += 1
+
+
+        class Plain:
+            pass
+
+
+        @dataclasses.dataclass
+        class Point:
+            x: int
+
+
+        def nothing() -> None:
+            return None
+
+
+        def misuse() -> str:
+            return truncate("abc", 1)
+    """
+    tests = '''
+        from lesson_kit import call_within
+
+
+        def test_function(mod) -> None:
+            """函数"""
+            mod.truncate("abc", 2)
+
+
+        async def test_coroutine(mod) -> None:
+            """协程函数"""
+            await mod.fetch("a", timeout=1)
+
+
+        def test_constructor(mod) -> None:
+            """构造函数"""
+            mod.Meter(10)
+
+
+        def test_method(mod) -> None:
+            """方法"""
+            meter = mod.Meter()
+            call_within(lambda: meter.add(5), seconds=1)
+
+
+        def test_plain_class(mod) -> None:
+            """没写 __init__ 的类"""
+            mod.Plain(limit=1)
+
+
+        def test_dataclass(mod) -> None:
+            """dataclass"""
+            mod.Point(1, 2)
+
+
+        def test_result(mod) -> None:
+            """返回值结构不对"""
+            len(mod.nothing())
+
+
+        def test_own_call(mod) -> None:
+            """学习者自己的代码里调用错了"""
+            mod.misuse()
+    '''
+    run = judge(pytester, module, tests)
+
+    def parts(name: str) -> list[str]:
+        return run.cases[name].message.splitlines()
+
+    function = parts("函数")
+    assert function[0] == (
+        "判题调用你写的函数 truncate 时参数对不上。"
+        '判题这样调用：mod.truncate("abc", 2)（2 个位置参数）；'
+        + "你的 truncate 现在接受 truncate(text: str, *, limit: int) -> str"
+    )
+    assert function[1].endswith(
+        "solution/mod.py 第 5 行：def truncate(text: str, *, limit: int) -> str:"
+    )
+    assert function[2].startswith("期望：按要求里的签名定义 truncate 的参数")
+    assert function[3] == (
+        "实际：抛出了 TypeError: truncate() takes 1 positional argument but 2 were given"
+    )
+    coroutine = parts("协程函数")
+    assert coroutine[0].startswith("判题调用你写的协程函数 fetch 时参数对不上。")
+    assert "（1 个位置参数，关键字参数 timeout）" in coroutine[0]
+    assert coroutine[0].endswith("你的 fetch 现在接受 fetch(url: str) -> str")
+    constructor = parts("构造函数")
+    assert constructor[0].startswith("判题调用你写的类 Meter 时参数对不上。")
+    assert constructor[0].endswith("你的 Meter 现在接受 Meter()")
+    assert constructor[1].endswith("第 14 行：def __init__(self) -> None:")
+    method = parts("方法")
+    assert method[0].startswith(
+        "判题调用你写的方法 Meter.add 时参数对不上。判题这样调用：meter.add(5)"
+    )
+    assert method[0].endswith("你的 Meter.add 现在接受 Meter.add(self) -> None")
+    plain = parts("没写 __init__ 的类")
+    assert plain[0].endswith("你的 Plain 现在接受 Plain()")
+    assert plain[1].endswith("第 21 行：class Plain:")
+    assert parts("dataclass")[0].endswith("你的 Point 现在接受 Point(x: int)")
+    # 返回值结构不对、学习者自己调用错了：维持原来的说明
+    assert parts("返回值结构不对")[0].startswith("判题处理你的代码给出的结果时出错了：TypeError")
+    own = parts("学习者自己的代码里调用错了")
+    assert own[0].startswith("你的代码抛出了 TypeError")
+    assert own[1].endswith('return truncate("abc", 1)')

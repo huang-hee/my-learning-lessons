@@ -10,6 +10,7 @@ from typing import Any
 
 from lesson_kit._describe import (
     Location,
+    call_mismatch,
     describe,
     headline,
     innermost_location,
@@ -213,9 +214,10 @@ def _wrong_exception(
     expected: type[BaseException] | tuple[type[BaseException], ...],
     error: BaseException,
 ) -> JudgeFailure:
-    if missing_name(error, target_dir_or_none()) is not None:
-        # 要调用的函数根本不存在：直接说没找到，比「抛出了 AttributeError」清楚
-        return JudgeFailure(describe(error, target_dir_or_none()))
+    target = target_dir_or_none()
+    if missing_name(error, target) is not None or call_mismatch(error, target) is not None:
+        # 要调用的函数不存在、参数对不上：直接说清楚，比「抛出了 AttributeError / TypeError」清楚
+        return JudgeFailure(describe(error, target))
     return JudgeFailure(
         explain(
             note,
@@ -291,8 +293,9 @@ def assert_no_raise[T](call: Callable[[], T], *, note: str, seconds: float | Non
     except (JudgeFailure, LessonKitError, KeyboardInterrupt):
         raise
     except BaseException as error:
-        if missing_name(error, target_dir_or_none()) is not None:
-            raise JudgeFailure(describe(error, target_dir_or_none())) from error
+        target = target_dir_or_none()
+        if missing_name(error, target) is not None or call_mismatch(error, target) is not None:
+            raise JudgeFailure(describe(error, target)) from error
         raise JudgeFailure(
             explain(note, expected="不抛出异常", actual=f"抛出了 {headline(error)}{_where(error)}")
         ) from error

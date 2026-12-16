@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import time
 from types import ModuleType
 
@@ -139,3 +140,42 @@ def test_assert_no_raise(tools: ModuleType) -> None:
         lines(caught.value)[2]
         == f"实际：抛出了 SystemExit: 3（{TOOLS} 第 25 行：raise SystemExit(3)）"
     )
+
+
+def test_signature_mismatch_is_named(tools: ModuleType) -> None:
+    with pytest.raises(AssertionError) as caught:
+        assert_raises(ValueError, lambda: tools.truncate("标题很长", 0), note="应当抛出")
+    first, where, expected, actual = lines(caught.value)
+    assert first == (
+        "判题调用你写的函数 truncate 时参数对不上。"
+        '判题这样调用：tools.truncate("标题很长", 0)（2 个位置参数）；'
+        "你的 truncate 现在接受 truncate(text: str, *, limit: int) -> str"
+    )
+    assert where.startswith(f"位置：{TOOLS} 第 ")
+    assert where.endswith("def truncate(text: str, *, limit: int) -> str:")
+    assert expected.startswith("期望：按要求里的签名定义 truncate 的参数")
+    assert actual == (
+        "实际：抛出了 TypeError: truncate() takes 1 positional argument but 2 were given"
+    )
+
+
+def test_signature_mismatch_through_call_within(tools: ModuleType) -> None:
+    with pytest.raises(AssertionError) as caught:
+        assert_no_raise(lambda: call_within(lambda: tools.truncate("a", lim=1), seconds=1), note="")
+    assert "（1 个位置参数，关键字参数 lim）" in lines(caught.value)[0]
+
+
+def test_signature_mismatch_multiline_and_indirect(tools: ModuleType) -> None:
+    with pytest.raises(AssertionError) as caught:
+        assert_no_raise(
+            lambda: tools.truncate(
+                "a",
+                2,
+            ),
+            note="",
+        )
+    assert "判题这样调用：tools.truncate('a', 2)（2 个位置参数）；" in lines(caught.value)[0]
+    # 判题工具转手调用时，出错的那一行不是判题的调用，不显示
+    with pytest.raises(AssertionError) as caught:
+        assert_no_raise(functools.partial(tools.truncate, "a", 2), note="", seconds=1)
+    assert "判题按要求里的签名传参；你的 truncate 现在接受" in str(caught.value)

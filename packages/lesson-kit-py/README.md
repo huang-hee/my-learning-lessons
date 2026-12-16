@@ -91,6 +91,7 @@ def test_bad_limit(tools: ModuleType) -> None:
   - 从学习者的模块里取一个不存在的名字（`AttributeError`）：「在 workspace/3.1/tools.py 里没找到 parse：名字拼错了，或者还没写」。
   - 学习者代码抛出的异常（含他自己写的 `assert`）：异常类型的中文解释、出错的那一行、Python 给的原文。
   - 学习者代码调用 `sys.exit`：说明函数里不能退出进程。
+  - 判题调用学习者的函数、协程函数、方法或类时参数对不上（参数名拼错、少一个参数、该按位置传的写成了仅关键字参数）：说明是哪个函数、判题怎样调用（几个位置参数、哪些关键字参数）、学习者的函数现在接受哪些参数和定义所在的那一行，期望「按要求里的签名定义参数」。判断条件：`TypeError` 抛在判题这一侧、报错文字是参数对不上的那几种、被调用的对象定义在学习者代码里；判题工具转手调用（如 `call_within(functools.partial(...))`）时不显示那一行调用。学习者自己的代码里调用错了，仍按「学习者代码抛出的异常」说明。
   - 异常在判题代码里抛出（如学习者返回了 `None`，判题去解包）：说明「出错的地方不在你的代码里，常见原因是返回值的类型或结构和要求不一致」。
   - 判题测试自己的 `assert`、`pytest-timeout` 的超时、跳过：不改，交给 `pnpm lesson test` 按原来的规则显示。
   - 原始调用栈放进 pytest 输出里的「lesson-kit：原始调用栈」一节，`pnpm lesson test --verbose` 能看到。
@@ -189,7 +190,7 @@ class LessonKitError(Exception)  # 环境或用法问题（找不到仓库、服
   - 到时间没完成：取消它，说明里带它卡在哪一行；取消后 1 秒还不结束（学习者接住了 `CancelledError`），让它正在等的那个 Future 抛出一个 `except asyncio.CancelledError` 接不住的异常，强制结束它，否则测试结束时 pytest-asyncio 关闭事件循环会一直等它。
   - 事件循环被卡住（`async def` 里 `time.sleep`、不 `await` 的死循环）：超过 `seconds + 0.5` 秒时打断，说明「事件循环被卡住了」和卡住的那一行。
   - 判断「等太久」和「卡住事件循环」的写法要分开时（如 3.9 要区分学习者自己抛出的 `TimeoutError`），在课程里自己写，用 `explain` 组织说明。
-- `assert_raises`、`assert_raises_async`、`assert_no_raise` 给了 `seconds` 时分别按 `call_within`、`await_within` 限时。
+- `assert_raises`、`assert_raises_async`、`assert_no_raise` 给了 `seconds` 时分别按 `call_within`、`await_within` 限时。要调用的函数不存在、调用时参数对不上，它们给出和判题插件相同的说明，不写成「期望抛出 ValueError，实际抛出了 TypeError」。
 - 这些函数收到返回协程的同步函数时抛出 `LessonKitError`，提示改用异步版本。
 - 课程 `pyproject.toml` 里的 `timeout`（pytest-timeout）只是兜底：它在 Windows 上会结束整个测试进程，可能卡住的调用都用上面的函数限时。
 
