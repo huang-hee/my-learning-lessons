@@ -35,19 +35,27 @@ function startCli(
   child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
   const lines = createInterface({ input: child.stdout });
   const queue: string[] = [];
-  const waiters: ((line: string) => void)[] = [];
+  const waiters: { resolve: (line: string) => void; reject: (error: Error) => void }[] = [];
+  let ended = false;
+  const endedError = () => new Error(`命令提前结束，没有更多输出。标准错误：\n${stderr}`);
   lines.on('line', (line) => {
     const waiter = waiters.shift();
     if (waiter === undefined) queue.push(line);
-    else waiter(line);
+    else waiter.resolve(line);
+  });
+  // 命令没起来就退出时立刻报错并带上原因，不要一直等到用例超时
+  child.once('close', () => {
+    ended = true;
+    for (const waiter of waiters.splice(0)) waiter.reject(endedError());
   });
   return {
     child,
     lines,
-    next: () =>
-      queue.length > 0
-        ? Promise.resolve(queue.shift()!)
-        : new Promise<string>((resolve) => waiters.push(resolve)),
+    next: () => {
+      if (queue.length > 0) return Promise.resolve(queue.shift()!);
+      if (ended) return Promise.reject(endedError());
+      return new Promise<string>((resolve, reject) => waiters.push({ resolve, reject }));
+    },
     exited: new Promise((resolve) => child.once('exit', (code) => resolve(code))),
     stderr: () => stderr,
   };
@@ -104,11 +112,11 @@ describe.skipIf(localPostgres === undefined)(`命令行入口 cli.ts${NO_POSTGRE
   it.skipIf(isWindows)(
     '收到 SIGTERM 时收尾退出',
     async () => {
-      const cli = startCli(['redis', '--sources', 'local'], cleanEnv());
-      const url = await cli.next();
-      expect(url).toMatch(/^redis:\/\/127\.0\.0\.1:\d+$/);
+      const cli = startCli(['postgres', '--sources', 'local'], cleanEnv());
+      const dir = await dataDirOf(await cli.next());
       cli.child.kill('SIGTERM');
       expect(await cli.exited).toBe(0);
+      expect(existsSync(dir)).toBe(false);
       await until(() => !isAlive(cli.child.pid!), '进程退出');
     },
     120_000,
