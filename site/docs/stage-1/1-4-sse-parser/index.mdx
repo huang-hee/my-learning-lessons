@@ -1,0 +1,458 @@
+---
+lesson: '1.4'
+language: typescript
+goals:
+  - 说清浏览器自带的 EventSource 为什么接不了模型接口，什么时候要自己解析 SSE
+  - 对照 HTML 标准的 event stream 解析规则，逐条写出 SseParser 的每个分支
+  - 判断 id、retry、BOM、半个事件这些边界输入该怎么处理，并说出规范里的依据
+  - 写出在任意字节位置切开都得到同样结果的 readEvents，说清每一种切点由谁接住
+prerequisites:
+  - '1.3'
+---
+
+## 为什么需要
+
+调用模型的流式接口，返回的是 SSE（Server-Sent Events，服务端推送事件）格式的文本：一行一个字段，空行结束一个事件。浏览器其实自带一个 SSE 客户端 `EventSource`，可它接不了模型接口。HTML 标准里它的构造函数只有两个参数：地址和 `{ withCredentials }`（[标准：EventSource 接口](https://html.spec.whatwg.org/multipage/server-sent-events.html#the-eventsource-interface)），没有地方设置请求方法、请求体和请求头。模型接口要用 POST 发一段 JSON，还要在请求头里带上密钥（OpenAI 用 `Authorization`，Anthropic 用 `x-api-key`），所以只能用 `fetch` 拿到响应体，自己把字节解析成事件。
+
+只想读出模型的回复，几十行就能写一个能用的解析器；可 SSE 还有不少规则：`retry` 字段、断线重连要用的 last event ID、只有 `id` 没有 `data` 的块、开头的 BOM。这一节照着 HTML 标准从零写一个完整的版本，拆成两部分：
+
+- `SseParser`：纯同步，喂进去文字，吐出事件，不碰网络，方便逐条测试。
+- `readEvents`：把响应体的字节交给解析器，一条条交出事件。
+
+后面的课都用它：1.6 用它读模型的流；1.7 的对话页用它的一个精简版，只保留对话需要的部分；1.11 断线续传时用 `lastEventId` 和 `retry` 决定怎么重连；2.19 会站在服务端那一侧写出同样格式的流。
+
+## 原理
+
+### 怎么读这一节规范
+
+SSE 的规则写在 HTML 标准的 [9.2 Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) 里，和解析有关的是两小节：
+
+- [Parsing an event stream](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream)：用 ABNF（一种描述文本格式的记法）写出合法的流长什么样。这是给服务端看的，规定它应该发什么。
+- [Interpreting an event stream](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)：客户端收到文本后一步一步怎么处理。这是给客户端看的，也是这一节要实现的部分。
+
+客户端照第二小节写，而不是照 ABNF 写。ABNF 只说明什么样的文本合法，不说明每一部分是什么意思：任意字段名、冒号后面多个空格在 ABNF 里都合法，可不认识的字段怎么办、多出来的空格算不算值，要看第二小节；没写完的半个事件在 ABNF 里不合法，网络断开时却一定会遇到，第二小节也规定了该怎么办。读的时候抓住三样东西：
+
+1. **三个缓冲**：data、event type、last event ID，都从空字符串开始。字段只往缓冲里写，不直接产生事件。
+2. **按行处理的四个分支**：空行、冒号开头、含冒号、不含冒号，每个分支做什么。
+3. **派发**：遇到空行时，用缓冲里的内容组成一个事件交出去，再清空其中两个缓冲。
+
+规范里每一条都对应代码里的一个分支。下面的图把它们画在一起，后面「动手写」的每一步都照着它写：
+
+<Figure
+  name="stage-1/1-4-sse-parser/line-rules"
+  alt="流程图：一行文字（换行符已去掉）依次经过三个判断。是空行就派发事件；以冒号开头就忽略这一行，它是注释，服务端常用作心跳；含有冒号就拆成字段名和值，名是第一个冒号之前的部分，值是冒号之后的部分并去掉开头一个空格；不含冒号就把整行当字段名，值为空字符串。拆出的字段按名字逐字比较处理：event 写进 event type 缓冲；data 在 data 缓冲后面接上值和一个换行；id 的值里没有 NUL 才写进 id 缓冲；retry 的值全是 ASCII 数字才更新 retry；其他字段忽略。最下方是派发的五步：一，lastEventId 等于 id 缓冲，没有 data 也照做；二，data 缓冲为空就清空 event type 缓冲并结束；三，去掉 data 缓冲末尾的一个换行；四，交出事件，类型取 event type 缓冲，为空时是 message；五，清空 data 和 event type 缓冲，id 缓冲留着。"
+  caption="图 1　一行文字怎么处理，以及空行触发的派发"
+/>
+
+几个容易读漏的地方：
+
+- **冒号后只去掉一个空格。** `data:  hi`（两个空格）的值是 ` hi`，前面还留一个空格。值从第一个冒号之后开始，`data: a: b` 的值是 `a: b`。
+- **字段名逐字比较。** `DATA`、`data `（冒号前多一个空格）都不是 `data`，按不认识的字段忽略。
+- **data 每行都追加一个换行，派发时只去掉最后一个。** 所以多行 data 用 `\n` 连起来；只写一个 `data`、不带冒号，值是空字符串，派发出来的事件内容也是空字符串。
+- **last event ID 在派发的第一步就生效，早于检查 data 是否为空。** 一个只有 `id: 7` 的块不产生事件，但 last event ID 已经变成 `7`。
+- **半个事件丢弃。** 原文是流结束时「any pending data must be discarded」：没等到空行，攒下的 data 不派发，其中的 `id` 也不生效。
+
+规范在这一节末尾给了几段示例流。把其中一段逐块喂给解析器（示例脚本的第一幕）：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/solution/src/demo.ts" region="spec-example"
+```
+
+```text title="运行输出（第一幕）"
+第一幕：规范里的示例流，逐块喂给解析器
+   ": test stream\n\n"            → （没有事件），lastEventId=""
+   "data: first event\nid: 1\n\n" → message "first event" id=1，lastEventId="1"
+   "data:second event\nid\n\n"    → message "second event"，lastEventId=""
+   "data:  third event\n\n"       → message " third event"，lastEventId=""
+```
+
+和规范的说明逐条对得上：只有注释的块什么都不派发；`id` 写在 `data` 后面也算这个事件的；不带值的 `id` 把 last event ID 清空；第三个事件的内容开头留着一个空格。
+
+### id 和 retry 是给重连用的
+
+`id` 和 `retry` 两个字段不影响事件内容，它们是浏览器 `EventSource` 断线重连时用的（[标准：Processing model](https://html.spec.whatwg.org/multipage/server-sent-events.html#sse-processing-model)）：
+
+- 连接断开后，浏览器至少等 reconnection time 再重连，规范允许它再多等一会儿，比如上一次也失败了就按指数退避。这个时间的初始值由浏览器决定，服务端用 `retry: 3000` 改成 3000 毫秒。
+- 重连请求里，last event ID 不是空字符串时才带上 `Last-Event-ID` 请求头，服务端据此从断开的位置接着发。
+
+自己用 `fetch` 读流时，这两件事都要自己做，所以 `SseParser` 把它们暴露出来：`lastEventId` 是当前生效的 last event ID，`retry` 是服务端最后一次给的重连间隔，没给过是 `null`。怎么用它们重连，1.11 再讲。
+
+规范要求 `retry` 的值「consists of only ASCII digits」才采用，否则整个字段忽略。`parseInt` 和 `Number` 都比这宽松：`parseInt('10x')` 是 10，`Number(' 500')` 是 500，`Number('2e3')` 是 2000，这几个值按规范都该忽略。用正则 `/^[0-9]+$/` 判断最直接。
+
+### 分片切在哪里，由谁接住
+
+`push` 收到的是任意一段文字，`readEvents` 收到的是任意一段字节，切点落在哪里没有保证：可能在一行中间，可能在 `\r\n` 中间，还可能把一个汉字的 3 个字节拆开。示例脚本的第二幕把一段字节在每个位置切开，验证结果都一样。一共有四种情况，各由一环接住：
+
+<Figure
+  name="stage-1/1-4-sse-parser/chunk-cuts"
+  alt="上方是一条链路：响应体的 Uint8Array 分片，经过 TextDecoderStream 把字节变成文字，经过 push(chunk) 把文字切成行，再经过 #processLine 把行变成事件。下方四行，左栏是切点位置和例子，右边是接住它的环节。第一行，切在一个字的字节中间，例如「你」是 E4 BD A0 三个字节，切成 E4 BD 和 A0，由 TextDecoderStream 接住，半个字留在解码器里，下一片到了拼成整字。第二行，切在 \r 和 \n 之间，由 push 里的 #afterCr 接住，\r 已经当作换行，下一段开头的 \n 跳过。第三行，切在一行中间，例如 da 和 ta: 你好，由 push 里的 #line 接住，split 后最后一段没有换行，留着等下一段接上。第四行，流结束时还剩半个事件，例如 data: 没写完，由 end() 处理，半行和半个事件都丢弃，lastEventId 不变。"
+  caption="图 2　四种切点，各由链路上的一环接住"
+/>
+
+`\r\n` 被切开这一种最容易漏。规范说的三种换行是：`\r\n`、前面不是 `\r` 的 `\n`、后面不是 `\n` 的 `\r`。一段文字以 `\r` 结尾时，看不到后面是不是 `\n`。有两种做法：
+
+- 先把这个 `\r` 留着，等下一段来了再判断。缺点是事件会晚交出：服务端发完 `data: a\r\r` 后停一会儿，这条事件要等下一片到了才出来；流在这里结束时，留着的 `\r` 还会让最后一个事件丢掉。
+- 立刻把 `\r` 当作换行，记下「上一段以 `\r` 结尾」，下一段如果以 `\n` 开头就跳过它。这一节用这种。
+
+还有 BOM（字节顺序标记 U+FEFF）。规范说解码时去掉开头的一个 BOM，只去一个。`TextDecoder` 和 `TextDecoderStream` 默认会去，解析器为了能单独使用也要去，两边都去就去了两个。所以 `readEvents` 创建解码器时传 `{ ignoreBOM: true }`，让 BOM 原样交给解析器，由解析器在流的开头去一次（[MDN：TextDecoderStream()](https://developer.mozilla.org/en-US/docs/Web/API/TextDecoderStream/TextDecoderStream)）。
+
+### 一个更简单的写法差在哪里
+
+后面 1.7 的对话页用的是一个更简单的写法：解析和读流写在同一个函数里，只保留对话页需要的部分（代码在 `lessons/stage-1/1-7-minimal-chat/solution/src/readEvents.ts`）。把这一节判题用到的输入原样交给它，在每个字节位置切成两片，再和本节的版本对比：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/compare-1-7.ts" region="compare"
+```
+
+```bash
+cd lessons/stage-1/1-4-sse-parser
+node examples/compare-1-7.ts
+```
+
+```text title="运行输出"
+① 同样的输入，在每一个字节位置切成两片，结果和本节的解析器是否相同：
+   基本事件：相同
+   多行 data：相同
+   注释和不认识的字段：相同
+   冒号后的空格：相同
+   id：相同
+   BOM：相同
+   半个事件：相同
+   三种换行：相同
+② 以 \r 结束的事件什么时候交出来：发出 data: a\r\r 之后，过 300 毫秒才有下一片
+   简化版（1.7 用）：第 300 毫秒交出 "a"
+   本节的 readEvents：第 0 毫秒交出 "a"
+③ 空的 id 字段把 last event ID 清空之后，下一条事件的 id：
+   简化版（1.7 用）："1"、""
+   本节的 readEvents："1"、不带 id
+④ 本节的解析器另外提供的：
+   retry=3000，lastEventId="7"
+```
+
+毫秒数取决于机器。简化版交出的事件都对，它省掉的是这几处：
+
+- **解析和读流混在一个函数里。** 只能整条流测，不能像 `SseParser` 那样喂一段文字立刻看结果；重连时也没法把上一条连接的 last event ID 带到下一条。
+- **没有 `retry`，也不对外提供 last event ID。** 对话页不重连，用不上；1.11 断线续传需要。
+- **行尾的 `\r` 先留着。** 就是上一小节的第一种做法，以 `\r` 结束的事件要等下一片才交出。对话页读的流用 `\n` 换行（课程的模拟模型就是这样），碰不到这种情况。
+- **清空 last event ID 后带的是 `id: ""`。** 本节约定 last event ID 为空时不带 `id`，两者表达的是同一件事。
+
+## 动手写
+
+起始代码里 `SseParser` 的方法都是空的，`readEvents` 每一片字节单独解码：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/starter/src/sse.ts" region="starter-read-events"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.4" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（9 条）：
+  ✗ 基本事件：空行结束一条事件，没写 event 时类型为 message
+  ✗ 多行 data 用换行连接
+  ✗ 注释、心跳和不认识的字段被忽略
+  ✗ 冒号后只去掉一个空格，字段名要完全一致
+  ✗ id 在后续事件上持续有效，含 NUL 的 id 被忽略
+  ✗ retry 只接受纯数字
+  ✗ 开头的 BOM 被去掉
+  ✗ 没等到空行的半个事件被丢弃
+  ✗ 混用三种换行时，在任意字节位置切开，结果都和一次收到相同
+```
+
+要改的只有 `workspace/1.4/src/sse.ts` 一个文件，分三步。
+
+### 第 1 步：按行切，处理字段，派发事件
+
+这一步对应图 1 的上半部分。在 `class SseParser {` 下面第一行加上三个字段：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step1/src/sse.ts" region="state"
+```
+
+`#` 开头的是类的私有字段，类外面读不到，也不会出现在 `Object.keys` 里。
+
+把 `push` 整个换成下面的代码。它把上次剩下的半行和这次的文字接起来，按三种换行切开：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step1/src/sse.ts" region="push"
+```
+
+`split` 的最后一段后面没有换行。文字以换行结尾时它是空字符串，否则是还没收完的半行，都存进 `#line`，不当作一行处理。如果把它当作一行，文字末尾的 `\n` 会多切出一个空行，提前派发事件。
+
+在 `end()` 后面加上逐行处理的三个私有方法。`#processLine` 是图 1 的四个分支：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step1/src/sse.ts" region="process-line"
+```
+
+`#processField` 先只处理 `event` 和 `data`，`id`、`retry` 第 2 步再加：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step1/src/sse.ts" region="process-field"
+```
+
+`#dispatch` 对应派发的第 ② ～ ⑤ 步：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step1/src/sse.ts" region="dispatch"
+```
+
+- data 缓冲为空时不交出事件，但 event type 缓冲也要清空。否则 `event: ping\n\n` 这样只有类型的块，会把 `ping` 留给下一个事件。
+- 交出事件后清空 data 和 event type。忘了清空 event type，下一个没写 `event` 的事件就不是 `message` 了。
+
+判题结果：9 条中满足 4 条，新满足的是前四条：基本事件、多行 data、注释和不认识的字段、冒号后的空格。
+
+### 第 2 步：id、retry 和 BOM
+
+把第 1 步加的三个字段，连同下面的 `lastEventId`、`retry` 两个 getter，整个换成：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step2/src/sse.ts" region="state"
+```
+
+`#idBuffer` 是规范里的 last event ID 缓冲，`#lastEventId` 是已经生效的值，派发时才从缓冲里取过来。分成两个是因为半个事件里的 `id` 不应生效：只有一个字段的话，`id: 9` 一写进去就生效了，没法撤回。
+
+在 `class SseParser` 上方（`SseEvent` 接口后面）加一个常量：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/solution/src/sse.ts" region="bom"
+```
+
+`push` 开头加上去 BOM 的判断：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step2/src/sse.ts" region="push"
+```
+
+`#atStart` 要等收到非空文字才变成 `false`。用 `TextDecoder` 自己解码时，收到被切开的半个字会得到空字符串，这时 BOM 还在后面，不能提前把「流的开头」用掉，所以空文字直接返回。
+
+`#processField` 加上 `id` 和 `retry` 两个分支：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step2/src/sse.ts" region="process-field"
+```
+
+`#dispatch` 开头加上派发的第 ① 步，交出事件时带上 `id`：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/examples/steps/step2/src/sse.ts" region="dispatch"
+```
+
+`this.#lastEventId = this.#idBuffer` 必须放在检查 data 之前，这就是规范里的顺序。放在后面的话，只有 `id` 的块就不会更新 last event ID。
+
+判题结果：9 条中满足 6 条，新满足的是：
+
+- id 在后续事件上持续有效，含 NUL 的 id 被忽略
+- retry 只接受纯数字
+
+「开头的 BOM 被去掉」还没满足，失败说明是：
+
+```text title="判题输出（第 2 步，节选）"
+  ✗ 开头的 BOM 被去掉
+    说明：readEvents 读到两个 BOM 开头的响应体，也只能去掉一个：TextDecoder 默认会去掉开头的 BOM，解析器又去一次就去了两个。解码时传 { ignoreBOM: true }，只让解析器去
+    期望：[]
+    实际：
+      [
+        {
+          "data": "a",
+          "event": "message",
+        },
+      ]
+```
+
+解析器本身已经对了，问题在 `readEvents` 的解码器，第 3 步改它。
+
+### 第 3 步：跨分片和流结束
+
+这一步对应图 2。先把状态字段换成下面的版本，多了一个 `#afterCr`：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/solution/src/sse.ts" region="state"
+```
+
+`push` 在去 BOM 之后、切行之前处理被切开的 `\r\n`：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/solution/src/sse.ts" region="push"
+```
+
+`#afterCr` 要按跳过 `\n` 之后的文字来算。一段文字只有一个 `\n` 时，跳过后剩下空字符串，`#afterCr` 变回 `false`；如果按跳过前的文字算，它会一直是 `true`，把后面某段开头真正的空行也吞掉。
+
+`end()` 换成：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/solution/src/sse.ts" region="end"
+```
+
+`end()` 表示这一条连接的流结束了，解析器之后还可以接着读重连后的新流。所以只丢弃属于这条流的东西：半行、半个事件、没生效的 id；`lastEventId` 和 `retry` 留着，重连时要用。新流的开头可能又有 BOM，`#atStart` 也恢复。
+
+规范的字面意思是每条流的三个缓冲都从空字符串开始，这里却把 id 缓冲退回到已经生效的 last event ID。这和 Chromium 的做法一致：它为每条新连接创建解析器时，用当前的 last event ID 作为 id 缓冲的初值（[event_source_parser.cc](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/modules/eventsource/event_source_parser.cc)）。区别只在新连接上第一个事件没有 `id` 时：按字面意思，last event ID 会被清空；这里会沿用原来的值。
+
+最后把整个 `readEvents`（连同上面的注释）换成：
+
+```ts file="../../../../lessons/stage-1/1-4-sse-parser/solution/src/sse.ts" region="read-events"
+```
+
+- `TextDecoderStream` 是 1.3 讲过的转换流，内部用一个解码器连续解码，被切开的半个字会等下一片。
+- 接上解码器之前把 `body` 的类型放宽了一下：在 TypeScript 的浏览器类型定义里（后面 1.7 的页面代码用的就是它），`ReadableStream<Uint8Array>` 直接接 `TextDecoderStream` 会报类型错误。这只影响类型检查，运行时没有区别。
+- 第二个参数可以传入一个已有的解析器，重连时用同一个，`lastEventId` 和 `retry` 就能接着用。
+- `finally` 在三种情况下都会执行：流读完、读取出错、调用方提前 `break`。这三种情况下这条流都结束了，所以都调用 `end()`；再取消读取，提前结束时让浏览器关掉连接。
+
+`SseParser` 上方注释里「起始版本：……」那一行已经过时，顺手删掉。
+
+判题结果：9 条全部满足，新满足的是：
+
+- 开头的 BOM 被去掉
+- 没等到空行的半个事件被丢弃
+- 混用三种换行时，在任意字节位置切开，结果都和一次收到相同
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 9 |
+| 第 1 步 | 基本事件；多行 data；注释和不认识的字段；冒号后的空格 | 4 / 9 |
+| 第 2 步 | id；retry | 6 / 9 |
+| 第 3 步 | BOM；半个事件；任意字节位置切开 | 9 / 9 |
+
+### 看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.4 --mine" />
+
+示例分三幕：第一幕是上面规范里的示例流；第二幕把一段带汉字、表情和 `\r\n` 的字节在每个位置切开，看结果是否都相同；第三幕启动一个本地 SSE 服务，按奇怪的位置分几次写出、最后半个事件没写完，看边收边解析的效果和读完后的 `lastEventId`、`retry`。
+
+```text title="运行输出（第二、三幕）"
+第二幕：同一段字节在每一个位置切成两片，结果是否都相同
+   一次收到：message "你好\n世界"；message "😀"
+   共 41 种切法，结果都相同
+
+第三幕：从本地 SSE 服务边收边解析，读完看 lastEventId 和 retry
+   第 206 毫秒收到：message "第一条" id=1
+   第 408 毫秒收到：message "第二条" id=2
+   流结束：lastEventId="2"，retry=2000
+   期望：lastEventId="2"，retry=2000。最后半个事件没等到空行，连同它的 id 3 一起丢弃；重连时带 Last-Event-ID: 2，等 2000 毫秒
+```
+
+毫秒数取决于机器。
+
+## 常见错误
+
+<Callout type="warning" title="值开头的空格全没了，或者值里冒号后面的部分丢了">
+  用 `value.trim()` 去空格会把 `data:  third` 的值变成 `third`，规范只去掉冒号后的一个空格。用 `line.split(':')` 拆字段，`data: a: b` 的值只剩 `a`。用 `indexOf(':')` 找第一个冒号，前后各取一段。
+</Callout>
+
+<Callout type="warning" title="retry: 10x、retry: 1.5 也被当成了重连间隔">
+  `parseInt` 会忽略数字后面的字符，`Number` 会接受小数、科学计数法和首尾空格。规范要求值全是 ASCII 数字，用 `/^[0-9]+$/` 判断，不满足就整个字段忽略，保留原来的值。
+</Callout>
+
+<Callout type="warning" title="服务端单独发了 id: 7，lastEventId 还是旧的">
+  只在交出事件时才更新 last event ID。规范的派发第一步就把 id 缓冲赋给 last event ID，然后才检查 data 是否为空，所以只有 `id` 的块也会更新它。把这一行放到 `#dispatch` 最前面。
+</Callout>
+
+<Callout type="warning" title="一条多行 data 的事件，偶尔被拆成了两条">
+  `\r\n` 正好被切在两段文字之间：前一段末尾的 `\r` 已经当作换行，后一段开头的 `\n` 又被当成一个空行，事件被提前派发。记下上一段是否以 `\r` 结尾，是的话跳过下一段开头的 `\n`。
+</Callout>
+
+<Callout type="warning" title="以 BOM 开头的字段被当成了 data，或者两个 BOM 都被去掉">
+  每次 `push` 都去 BOM，第二段文字开头的 BOM 也被去掉了；只有流的开头才去。解码器和解析器都去，就去了两个；`readEvents` 里的解码器要传 `{ ignoreBOM: true }`。
+</Callout>
+
+<Callout type="warning" title="断线重连后，上一条连接没写完的事件被发了出来">
+  流结束时没有丢弃半个事件，新连接的第一个空行把它派发了。`end()` 要清空半行、data 和 event type 缓冲，并把 id 缓冲退回到已生效的 last event ID。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="收到 `event: delta\ndata: 1\n\ndata: 2\n\n`，第二个事件的类型是什么？"
+  options={['delta', 'message', '空字符串', '第二个块没有 event 字段，不派发']}
+  answer={2}
+  explanation="event type 缓冲在派发后清空，第二个块没写 event，类型为空字符串，交出时换成 message。选 delta 是以为类型会一直沿用，那是 last event ID 的行为，不是 event type 的。"
+/>
+
+<Quiz
+  type="single"
+  question="`data:  hello`（冒号后两个空格）这一行，data 的值是什么？"
+  options={['`"hello"`', '`"  hello"`（两个空格）', '`" hello"`（一个空格）', '整行忽略，因为空格不合规范']}
+  answer={3}
+  explanation="规范只去掉冒号后的一个空格，第二个空格属于值。选 hello 是把去空格写成了 trim()。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端发了一个只有 `id: 42` 的块（后面跟空行，没有 data），随后连接断了。浏览器的 EventSource 重连时会怎么带 `Last-Event-ID`？"
+  options={['带上 `Last-Event-ID: 42`', '不带，因为这个块没有派发事件', '带上之前最后一个事件的 id', '不重连，因为没有 data 的块是错误']}
+  answer={1}
+  explanation="派发的第一步就把 id 缓冲赋给 last event ID，然后才检查 data 是否为空。所以这个块虽然不产生事件，last event ID 已经是 42。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪几行会把 retry 更新为新的值？"
+  options={['`retry: 3000ms`', '`retry:1500`', '`retry: -1`', '`retry: 500`', '`retry: 1e3`']}
+  answer={[2, 4]}
+  explanation="冒号后去掉一个空格后，值必须全是 ASCII 数字。`3000ms`、`-1`、`1e3` 都有非数字字符，整个字段忽略，retry 保持原值。`retry:1500` 冒号后没有空格也合法。"
+/>
+
+<Quiz
+  type="single"
+  question="为什么调用模型的流式接口时，浏览器里不用 `EventSource`，而用 `fetch` 加自己的解析器？"
+  options={['EventSource 不会自动重连', 'EventSource 解析不了多行 data', 'EventSource 只能在 Node 里用', 'EventSource 只接受地址和 withCredentials，没法发 POST 请求体，也没法带放密钥的请求头']}
+  answer={4}
+  explanation="模型接口要 POST 一段 JSON 并带密钥头，EventSource 的构造函数没有提供这些入口。它会自动重连，也能正确解析多行 data，这些都不是原因。"
+/>
+
+<Quiz
+  type="single"
+  question="`readEvents` 里每一片字节都用 `new TextDecoder().decode(chunk)` 单独解码，最可能看到什么现象？"
+  options={['偶尔出现乱码：一个汉字的几个字节被切到两片里时', '事件偶尔重复', '`\\r\\n` 被切开时事件被拆成两条', '没有影响，TextDecoder 会自动处理']}
+  answer={1}
+  explanation="单独解码的解码器不知道后面还有数据，半个汉字会被换成替换字符。要用同一个解码器连续解码（stream: true 或 TextDecoderStream）。`\r\n` 被切开是解析器按行切时的问题，和解码无关。"
+/>
+
+<Quiz
+  type="single"
+  question="解析器每次 `push` 都直接 `split(/\r\n|\r|\n/)`，没有记录上一段是否以 `\r` 结尾。先 `push('data: a\r')`，再 `push('\ndata: b\r\n\r\n')`，会得到什么？"
+  options={['一个事件，内容是 `a\\nb`', '一个事件，内容是 `a`', '两个事件：`a` 和 `b`', '没有事件']}
+  answer={3}
+  explanation="第一段末尾的 `\r` 已经结束了 `data: a` 这一行；第二段开头的 `\n` 又切出一个空行，a 被单独派发。完整收到时应该是一个内容为 `a\nb` 的事件。"
+/>
+
+## 练习
+
+在 `workspace/1.4/src/sse.ts` 里按「动手写」实现 `SseParser` 和 `readEvents`。判题会检查 9 条要求：
+
+- 基本事件：空行结束一条事件，没写 event 时类型为 message
+- 多行 data 用换行连接
+- 注释、心跳和不认识的字段被忽略
+- 冒号后只去掉一个空格，字段名要完全一致
+- id 在后续事件上持续有效，含 NUL 的 id 被忽略
+- retry 只接受纯数字
+- 开头的 BOM 被去掉
+- 没等到空行的半个事件被丢弃
+- 混用三种换行时，在任意字节位置切开，结果都和一次收到相同
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.4" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.4" />
+
+<Note>判题不通过时，失败说明里会写出喂给解析器的原文（换行显示成 `\n`），以及期望和实际得到的事件。最后一条会指出是在第几个字节切开时出错，并给出切点前后的几个字。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 浏览器的 `EventSource` 在服务端正常关闭连接后会自动重连。用 `readEvents` 的第二个参数，写一个循环：流结束后等 `parser.retry ?? 3000` 毫秒，带上 `Last-Event-ID` 重新请求。1.11 会把它做完整。
+2. 运行 `node examples/compare-1-7.ts`，把简化版里行尾 `\r` 先留着的做法改成本节的 `#afterCr` 做法，对比第 ② 幕交出事件的时间。
+
+## 小结
+
+- `EventSource` 只接受地址和 `withCredentials`，接不了要 POST、要带请求头的模型接口，只能 `fetch` 加自己的解析器。
+- 照规范的「Interpreting an event stream」写：三个缓冲、按行的四个分支、空行触发派发。字段只写缓冲，派发才产生事件。
+- 冒号后只去一个空格；字段名逐字比较；`retry` 只认全是 ASCII 数字的值。
+- last event ID 在派发的第一步生效，早于检查 data；半个事件连同它的 id 一起丢弃。
+- 四种切点各由一环接住：半个字由解码器，`\r\n` 由 `#afterCr`，半行由 `#line`，流结束由 `end()`。BOM 只去一次，解码器设 `ignoreBOM`。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'HTML 标准：Interpreting an event stream（解析规则）', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation' },
+    { title: 'HTML 标准：Parsing an event stream（ABNF 格式）', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream' },
+    { title: 'HTML 标准：EventSource 的重连与 Last-Event-ID', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#sse-processing-model' },
+    { title: 'HTML 标准：Authoring notes（心跳注释）', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#authoring-notes' },
+    { title: 'MDN：使用服务器发送事件', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Server-sent_events/Using_server-sent_events' },
+    { title: 'MDN：EventSource', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/EventSource' },
+    { title: 'MDN：TextDecoderStream() 构造函数（ignoreBOM）', href: 'https://developer.mozilla.org/en-US/docs/Web/API/TextDecoderStream/TextDecoderStream' },
+    { title: 'MDN：私有元素（#）', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Classes/Private_elements' },
+  ]}
+/>

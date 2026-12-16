@@ -148,7 +148,7 @@ JavaScript 调用 `greet('A')` 时，函数体同步执行到第一个 `await`�
 
 `await` 一个协程对象和 `await` 一个任务也不一样：`await` 协程对象是在当前任务里直接执行它，执行完才往下走，不会和别的代码并发；任务是独立排队的，创建之后就会和当前代码交替执行。想并发，就要创建任务。
 
-还有一处和 JavaScript 不一样：**`await` 不一定让出控制权。** 下面的示例先排一个别的任务，再分别 `await` 三种东西，看这期间别的任务有没有机会执行：
+还有一处和 JavaScript 不一样：**Python 的 `await` 不一定让出控制权。** 下面的示例先排一个别的任务，再分别 `await` 三种东西，看这期间别的任务有没有机会执行：
 
 ```python file="../../../../lessons/stage-3/3-9-asyncio/examples/await_yield.py" region="no-wait"
 ```
@@ -176,7 +176,7 @@ JavaScript 版本做同样的三次检查，别的任务用 `queueMicrotask` 排
 ③ await 一个普通值：期间别的任务执行了吗？执行了
 ```
 
-Python 的 `await` 只在真正要等的时候（等网络、等定时器，或者 `asyncio.sleep(0)` 这种主动让出）才把控制权交还事件循环。`await` 一个从头到尾不需要等待的协程，效果和普通函数调用一样；`await` 一个已经完成的任务，直接拿到结果。JavaScript 的 `await` 总会让出一次：哪怕等的是一个普通值，`await` 后面的代码也会放进微任务队列，排在已经排队的回调之后。
+Python 的 `await` 只在真正要等的时候（等网络、等定时器，或者 `asyncio.sleep(0)` 这种主动让出）才把控制权交还事件循环。`await` 一个从头到尾不需要等待的协程，效果和普通函数调用一样；`await` 一个已经完成的任务，直接拿到结果。JavaScript 的 `await` 总会暂停当前函数：哪怕等的是一个普通值，`await` 后面的代码也会放进微任务队列，排在已经排队的微任务之后。但这仍在同一轮事件循环里，定时器和渲染要等微任务队列清空才轮到，所以 1.1 说过，`await` 一个已经完成的 Promise 不算让出。
 
 所以在 Python 里，「写了 `await`」不等于「会让出」。下面的 `busy_loop` 在循环里一直 `await` 不会挂起的协程，调用方打算 0.05 秒后取消它：
 
@@ -198,7 +198,7 @@ Python 的 `await` 只在真正要等的时候（等网络、等定时器，或�
 | --- | --- | --- |
 | 调用 async 函数得到的 Promise | 调用协程函数得到的协程对象 | 不成立：Promise 代表已经开始的工作；协程对象还没开始，而且只能 `await` 一次，第二次会报 `RuntimeError` |
 | Promise | 任务（`create_task` 的返回值） | 大体成立：都已交给事件循环，都可以多次 `await` 拿结果。不同在于任务可以从外面取消，Promise 不行 |
-| `await promise` | `await 任务` | 大体成立：都是等结果。不同在于 JavaScript 的 `await` 总会让出一次；Python 等的任务已经完成时直接拿结果，不让出 |
+| `await promise` | `await 任务` | 大体成立：都是等结果。不同在于 JavaScript 的 `await` 总会暂停当前函数，后面的代码排进微任务队列；Python 等的任务已经完成时直接拿结果，不暂停 |
 | 无 | `await 协程对象` | 在当前任务里直接执行，不产生并发；协程里没有需要等待的地方时，也不让出 |
 
 调用协程函数却忘了 `await`，后果也和 JavaScript 不同。下面的 `save` 模拟写数据库，第一次调用忘了 `await`：
@@ -726,7 +726,7 @@ fetch_all 抛出 ExceptionGroup：(ValueError('解析失败：/delay/100?n=1'),)
 ## 小结
 
 - Python 的事件循环要用 `asyncio.run` 启动，`main` 返回时它会取消还没结束的任务并关闭；Node 会等定时器和 I/O，asyncio 不会。
-- 调用协程函数只得到协程对象，函数体不执行；`await` 它或用 `create_task` 包装成任务才执行。任务对应 JavaScript 的 Promise，但可以从外面取消。Python 的 `await` 只在真正等待时让出，JavaScript 的 `await` 总会让出一次。
+- 调用协程函数只得到协程对象，函数体不执行；`await` 它或用 `create_task` 包装成任务才执行。任务对应 JavaScript 的 Promise，但可以从外面取消。Python 的 `await` 只在真正等待时让出；JavaScript 的 `await` 总会暂停当前函数、把后面的代码排进微任务队列，但定时器和渲染仍要等这一轮的微任务清空。
 - `TaskGroup` 是结构化并发：离开 `async with` 时所有任务都已结束；一个任务失败，其余被取消。`gather` 和 `Promise.all` 不会取消其余任务。
 - `Semaphore` 限制同时进行的数量，多出来的任务在 `async with semaphore` 处排队。
 - `task.cancel()` 让任务在挂起等待的 `await` 处抛出 `CancelledError`。清理写在 `finally`，捕获后必须重新抛出，否则取消会失效；吞在 `asyncio.timeout` 块里面时，超时也会失灵。

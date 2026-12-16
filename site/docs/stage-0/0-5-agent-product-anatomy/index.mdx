@@ -1,0 +1,408 @@
+---
+lesson: '0.5'
+language: typescript
+goals:
+  - 说清一个 Agent 产品由哪几部分组成：界面、Agent 服务、数据库、模型、工具，各自负责什么
+  - 说清聊天机器人和 Agent 差在哪：模型提出调用工具，服务执行，结果交回模型，直到给出回答
+  - 判断几条边界为什么这样划：浏览器不直接连模型，工具由服务执行，需要确认的工具先经过用户
+  - 说清事件为什么先写入数据库再推送，断线后怎么从数据库补发
+  - 用课程地图说出每一部分在哪个阶段学
+prerequisites:
+  - '0.1'
+---
+
+## 为什么需要
+
+最简单的「AI 产品」是一个聊天页：浏览器把问题发给模型，模型的回答逐字显示出来。让它「把购物清单记成笔记」，问题马上暴露：
+
+- 它只能回一句「好的，已经记下了」，实际什么也没保存。模型只会生成文字，保存笔记要有人真的去执行。
+- 调用模型要带 API Key，浏览器直连模型，密钥就得放进页面。
+- 保存、删除这类会改动数据的操作，执行之前应该让用户看一眼、点一下批准。
+- 页面一刷新，正在生成的回复就没了。
+
+Agent 产品就是为了解决这些问题多出来的几层。这一节先看一次真实的任务从头到尾经过哪些环节，再用数据把它描述出来，判题检查这些环节之间的关系对不对。
+
+后面的课程就是一层一层把它们做出来：第 1 阶段做界面，[2.19](/stage-2/2-19-agent-core-node/) 写出 Agent 服务，第 4 阶段写 Agent 循环和工具。
+
+## 原理
+
+### 一次真实的任务
+
+下面的示例启动两样东西：仓库自带的模拟模型，以及 2.19 的参考实现，也就是一个真正的 Agent 服务；脚本自己扮演浏览器里的界面。用户要求保存一条笔记，模拟模型的 `tool-approval` 场景会让模型提出调用需要确认的工具 `save_note`：
+
+```bash
+cd lessons/stage-0/0-5-agent-product-anatomy
+node examples/record-run.ts
+```
+
+```text title="运行输出（note_id 每次不同）"
+第一幕：界面把用户的输入交给 Agent 服务，服务立刻返回一个任务
+  POST /v1/runs → 201，任务状态 queued
+
+第二幕：界面订阅事件流；模型要调用需要确认的工具，任务停下来等用户
+  #1 run.started
+  #2 tool.requested         save_note {"title":"购物清单","content":"牛奶、鸡蛋、面包"}
+  #3 tool.approval_required save_note 等用户确认
+
+第三幕：用户在界面上点了「批准」，界面把决定交给服务
+  POST /v1/runs/…/approvals/… → 200
+  #4 tool.approval_resolved 决定 approve
+  #5 tool.completed         结果 {"note_id":"note_RbswJu69IMZtoep2"}
+
+第四幕：工具执行完，界面这时断线了（比如用户刷新了页面）
+  界面收到的最后一个序号是 5；服务这边任务已 completed，存了 8 个事件
+
+第五幕：界面重新连上，带上 Last-Event-ID: 5，服务从存储里补发
+  #6 message.delta          「已保存」
+  #7 message.completed      整段「已保存」
+  #8 run.completed          最终回复「已保存」
+  终态事件之后服务关闭了连接
+
+第六幕：会话里留下的记录，下一次提问时作为上下文交给模型
+  user      [[scenario:tool-approval]] 把购物清单记成笔记：牛奶、鸡蛋、面包
+  tool      {"note_id":"note_RbswJu69IMZtoep2"}
+  assistant 已保存
+  这个任务请求了模型 2 次
+```
+
+逐幕看：
+
+**第一幕：发起任务和拿结果是两件事。** 界面把输入交给服务，服务马上返回 201 和一个状态为 `queued` 的任务，不等回答生成完：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/record-run.ts" region="create"
+```
+
+任务在服务端执行，进展通过事件告诉界面。事件按发生顺序编号，`#1` 到 `#8` 就是序号。这一共 11 种事件、6 种任务状态，在 `projects/agent-core/spec` 的规格里定义，后面的课程都用这一套。
+
+**第二幕：模型不执行工具。** `#2 tool.requested` 是模型的回复：要调用 `save_note`，参数是标题和内容。模型只生成了这段描述，执行要靠调用方。OpenAI 的工具调用文档把流程写成五步，第三步就是「在应用这一侧执行代码」。`save_note` 会写入数据，规格把它定为需要确认的工具，所以服务写出 `#3 tool.approval_required`，任务停在 `waiting_approval`。
+
+**第三幕：用户的决定经过界面交给服务。** 界面显示确认卡片，用户点「批准」，界面调用确认接口：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/record-run.ts" region="approve"
+```
+
+服务收到决定后才执行 `save_note`，结果 `note_id` 写进 `#5 tool.completed`。
+
+**第四幕：断线不影响任务。** 界面收到 `#5` 后断开了连接。服务照常执行：把工具结果交给模型，第二次请求模型，模型回复「已保存」，事件 `#6`～`#8` 写进数据库，只是没人收。
+
+**第五幕：重连后从数据库补发。** 界面重新连接时带上收到的最后一个序号：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/record-run.ts" region="resume"
+```
+
+服务从数据库里读出序号大于 5 的事件补发，发完终态事件 `run.completed` 后关闭连接。`Last-Event-ID` 是 SSE（服务端推送事件）标准里的请求头，1.11 会在界面这一侧实现断线续传。
+
+**第六幕：会话记录留在服务端。** 用户的问题、工具结果、模型的回答都写进了会话。下一次提问时，服务把这些记录连同新问题一起交给模型；模型本身不替你保存对话，规格要求每一步都由服务带上此前的对话去请求模型。「请求了模型 2 次」是一次请求、一次带上工具结果再请求。
+
+### 全链路
+
+<Figure
+  name="stage-0/0-5-agent-product-anatomy/full-chain"
+  alt="全链路结构图，从左到右：用户；浏览器里的界面（第 1、5 阶段）；你的服务端，包含 Agent 服务（第 2、3 阶段）、下方的数据库和工具；外部服务里的模型服务（第 4 阶段）。连线按编号：1 用户向界面提问；2 界面向 Agent 服务发起任务；3 服务请求模型；4 模型回复调用 save_note（虚线返回）；5 服务先把事件写入数据库；6 再把事件推送给界面（虚线）；7 界面给用户显示确认卡片（虚线）；8 服务执行工具并拿回结果（双向箭头）；10 断线重连时服务从数据库读出事件补发（虚线）。底部说明面板按 1 到 10 列出先后顺序，其中 9 是生成回复期间界面断线、服务照常执行并写入事件。"
+  caption="图 1　一个 Agent 产品的全链路，编号按上面那次任务的先后"
+/>
+
+和开头的聊天页比，多出来的东西都在服务端：
+
+| | 聊天页 | Agent 产品 |
+| --- | --- | --- |
+| 谁请求模型 | 浏览器 | Agent 服务，密钥只在服务端 |
+| 能不能做事 | 只能生成文字 | 模型提出调用工具，服务执行，结果交回模型 |
+| 一次提问请求几次模型 | 一次 | 不定：每调用一轮工具就多一次，直到模型给出最终回答 |
+| 要改数据时 | 无 | 需要确认的工具先等用户批准 |
+| 刷新、断线 | 回答丢了 | 任务照常执行，重连后按序号补发 |
+| 对话记录在哪 | 页面内存里 | 服务端的数据库 |
+
+第三行就是「Agent 循环」：请求模型 → 模型要调用工具 → 执行 → 把结果交回模型 → 再请求，直到模型不再调用工具。上面的任务转了一圈，所以请求了 2 次。第 4 阶段从零写这个循环。
+
+### 几条边界为什么这样划
+
+- **浏览器不直接连模型。** 页面里的一切用户都看得到，密钥放进页面等于公开。1.7 的开发服务器代理、2.19 的 Agent 服务，都是为了让密钥只留在服务端。
+- **工具由服务执行。** 模型只输出工具名和参数。执行在服务端，服务才能决定哪些工具可以用、参数合不合法、多久超时、要不要先问用户。
+- **需要确认的工具先经过用户。** 会改动数据的操作，执行前让人看一眼。模型的输出不可完全信任，比如它读到的网页里可能藏着诱导它做坏事的指令（提示注入，4.18 讲）。确认卡片要让用户看懂将要发生什么，1.10 实现。
+- **事件先写入数据库，再推送。** 反过来的话，推送之后、写入之前服务崩溃，界面看到过的事件就查不到了，断线重连也补不回来。规格要求「事件必须先持久化再推送」，2.19 的「先落库再推送」一节实现它。
+- **补发只能来自数据库。** 断线期间的事件从没到过浏览器，浏览器的本地存储里没有；模型也不记得它们。只有服务端的数据库里有完整的记录。
+
+### 课程地图
+
+<Figure
+  name="stage-0/0-5-agent-product-anatomy/course-map"
+  alt="课程地图，五条横带，每条是全链路的一部分，带里的卡片是学它的阶段。界面（浏览器、桌面）：第 1 阶段流式 Agent 界面、第 5 阶段 Agent 工作台前端、第 8 阶段 Tauri 桌面版。Agent 服务（连同数据库，四种语言）：第 2 阶段 Node.js、第 3 阶段 Python、第 8 阶段 Rust、第 9 阶段 Java。模型、工具与执行：第 4 阶段 Agent 与 RAG、第 10 阶段 Go 任务执行器。部署与交付：第 6 阶段部署、集成与 FDE 交付。贯穿全程：第 0 阶段起步与自测、R 组按需补课、第 7 阶段作品集与面试、第 11 阶段总装与收官。下方便签列出五个里程碑：学完第 1 阶段能做流式界面，第 4 阶段能独立写 Agent 后端，第 7 阶段具备独立交付能力，第 9 阶段四门语言都通过同一套契约测试，第 11 阶段完成整个作品。"
+  caption="图 2　全链路上的每一部分，由哪几个阶段来学"
+/>
+
+- **界面**在第 1 阶段先做成可靠的流式对话（逐字显示、工具卡片、断线续传），第 5 阶段扩展成工作台，第 8 阶段做桌面版。
+- **Agent 服务**有一份统一的规格（`projects/agent-core/spec`），Node.js、Python、Rust、Java 各写一遍，都要通过同一套契约测试；数据库在第 2、3 阶段里学。
+- **模型和工具**在第 4 阶段：工具调用、Agent 循环、MCP、知识库检索。第 10 阶段用 Go 写一个任务执行器，供工作台调用来执行任务，属于执行工具的这一侧。
+- **部署与交付**在第 6 阶段，把能演示的东西变成真正有人在用的系统。
+
+### 用数据描述链路
+
+练习要把上面那次任务写成数据：一个数组，每一项是一次传递，「谁把什么交给谁」，按发生的先后排列。能用的词都在 `vocabulary.ts` 里，你不用改它。节点有 8 个：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/starter/src/vocabulary.ts" region="nodes"
+```
+
+最后两个是干扰项：`browser-storage`（浏览器的本地存储）和 `model-memory`（模型自己的记忆）。用了不一定判错，但判题要求的环节不能靠它们完成，原因见上一小节最后一条。
+
+每次传递传的是什么，从 `CARRIES` 里选：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/starter/src/vocabulary.ts" region="carries"
+```
+
+传的是任务事件时，要写明是 11 种里的哪一种：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/starter/src/vocabulary.ts" region="events"
+```
+
+一次传递的类型。`carries` 是 `'event'` 时必须带 `event`，少写了类型检查会报错：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/starter/src/vocabulary.ts" region="hop"
+```
+
+同一个事件，写入、读出、推送是三次不同的传递，看 `from` 和 `to` 区分：`agent → store` 是写入，`store → agent` 是读出，`agent → web` 是推送。
+
+判题检查的是关系，不是写法：顺序只看「谁在谁之前」，中间多写几步（比如读写会话记录、在浏览器里缓存事件）不影响。
+
+## 动手写
+
+起始代码是开头那个聊天页：浏览器直接请求模型。
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/starter/src/pipeline.ts" region="pipeline"
+```
+
+<Command step={1} title="开始练习" command="pnpm lesson start 0.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 0.5" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ 浏览器不直接连模型，由 Agent 服务转发
+  ✗ 模型只提出要调用的工具，由 Agent 服务执行，结果再交回模型
+  ✗ 需要确认的工具，用户批准之后才执行
+  ✗ 每个任务事件先写入数据库，再推送给界面
+  ✗ 断线重连后，从数据库补发没收到的事件
+
+已满足的要求（1 条）：
+  ✓ 用户的输入经过界面送出，回复经过界面回到用户面前
+
+没满足的原因：
+  ✗ 浏览器不直接连模型，由 Agent 服务转发
+    说明：浏览器直接请求模型，API Key 就得放进页面，打开开发者工具就能看到。界面只和 Agent 服务通信
+    期望：'web' 和 'model' 之间没有直接的连线
+    实际：第 2 条 { from: 'web', to: 'model', carries: 'model-request' }
+```
+
+「实际」里的「第 2 条」指 `pipeline` 数组的第 2 项。用户提问、界面显示回答，这一圈已经闭合，所以第一条要求满足了。
+
+### 第 1 步：中间加上 Agent 服务和数据库
+
+界面改成把任务交给 Agent 服务，由服务请求模型；回答拆成任务事件，每个事件先写入数据库，再推送给界面。「先写入、再推送」每个事件都要来一遍，写成一个函数：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/steps/step1/src/pipeline.ts" region="publish"
+```
+
+先把导入改成 `import type { EventType, Hop } from './vocabulary.ts';`，在 `pipeline` 前面加上 `publish`，再整个替换 `pipeline`：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/steps/step1/src/pipeline.ts" region="pipeline"
+```
+
+`...publish('run.started')` 把返回的两项展开进数组。这一步还是只回答一段文字，没有工具，就是「经过服务端的聊天机器人」。
+
+判题结果：6 条中满足 3 条，新满足「浏览器不直接连模型，由 Agent 服务转发」「每个任务事件先写入数据库，再推送给界面」。
+
+### 第 2 步：调用需要确认的工具
+
+这一步把第一次模型回复改成调用 `save_note`，加上确认和执行，再请求一次模型拿到最终回答。数组变长了，拆成三段再拼起来。第一段，提问到模型提出调用：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/steps/step2/src/pipeline.ts" region="ask"
+```
+
+第二段，确认和执行，对应真实任务的 `#2`～`#5`：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/steps/step2/src/pipeline.ts" region="approval"
+```
+
+用户的决定先到界面（`user → web`，`decision`），再由界面交给服务（`web → agent`，`approval`）。用户只和界面打交道，不能直接连到服务。
+
+第三段，带上工具结果再请求一次模型，模型给出最终回答：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/steps/step2/src/pipeline.ts" region="answer"
+```
+
+最后把原来的 `pipeline` 换成三段拼接，`publish` 保持不变：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/examples/steps/step2/src/pipeline.ts" region="pipeline"
+```
+
+判题结果：6 条中满足 5 条，新满足「模型只提出要调用的工具，由 Agent 服务执行，结果再交回模型」「需要确认的工具，用户批准之后才执行」。
+
+### 第 3 步：断线和补发
+
+按真实任务的第四、五幕：界面收到 `tool.completed`（序号 5）后断线，之后的事件只写入数据库；界面重连后，服务从数据库读出来再推送。先在 `publish` 后面加两个函数：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/solution/src/pipeline.ts" region="store-replay"
+```
+
+再整个替换 `answer`：
+
+```ts file="../../../../lessons/stage-0/0-5-agent-product-anatomy/solution/src/pipeline.ts" region="answer"
+```
+
+判题结果：6 条全部满足，新满足「断线重连后，从数据库补发没收到的事件」。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 用户的输入经过界面送出，回复经过界面回到用户面前 | 1 / 6 |
+| 第 1 步 | 浏览器不直接连模型；事件先写入数据库再推送 | 3 / 6 |
+| 第 2 步 | 工具由服务执行，结果交回模型；需要确认的工具先经过用户 | 5 / 6 |
+| 第 3 步 | 断线重连后从数据库补发 | 6 / 6 |
+
+### 看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 0.5 --mine" />
+
+示例脚本把 `pipeline` 打印成一张表，再生成一段 Mermaid 时序图的文本：
+
+```text title="运行输出（节选）"
+第一幕：链路上的 32 次传递，按发生的先后
+   1  用户           → 浏览器里的界面  提问（把购物清单记成笔记）
+   2  浏览器里的界面 → Agent 服务      发起任务（POST /v1/runs）
+   3  Agent 服务     → 数据库          事件 run.started
+   4  Agent 服务     → 浏览器里的界面  事件 run.started
+   5  Agent 服务     → 模型服务        请求模型（第 1 次）
+   6  模型服务       → Agent 服务      模型回复（调用 save_note）
+……
+  25  浏览器里的界面 → Agent 服务      重连（Last-Event-ID: 5）
+  26  数据库         → Agent 服务      事件 message.delta
+  27  Agent 服务     → 浏览器里的界面  事件 message.delta
+……
+第二幕：Mermaid 时序图，粘贴到 https://mermaid.live 可以看到图
+sequenceDiagram
+  participant user as 用户
+  participant web as 浏览器里的界面
+……
+```
+
+把第二幕从 `sequenceDiagram` 开始的全部文本粘贴到 Mermaid 的在线编辑器里，就能看到你写的全链路时序图。
+
+## 常见错误
+
+<Callout type="warning" title="判题说「推送 … 之前没有把它写入数据库」">
+  `publish` 里两项的顺序写反了，先 `agent → web` 再 `agent → store`。先推送后写入，服务在两步之间崩溃时，界面看到过的事件在数据库里查不到。把写入放在前面。
+</Callout>
+
+<Callout type="warning" title="判题说「连到 'tools' 的只有 'agent'」，实际是 from: 'model'">
+  把工具写成了由模型执行。模型只在回复里说明要调用哪个工具、带什么参数；执行的是 Agent 服务：`{ from: 'agent', to: 'tools', carries: 'tool-call' }`。
+</Callout>
+
+<Callout type="warning" title="判题说「用户还没批准，工具就执行了」">
+  `tool-call` 排在了 `approval` 前面，比如推送确认请求后紧接着就执行工具。执行要等用户的决定经过界面到达服务之后。
+</Callout>
+
+<Callout type="warning" title="用户的批准直接连到了 Agent 服务">
+  写成了 `{ from: 'user', to: 'agent', … }`。用户只和界面打交道：先 `user → web`（`decision`），再 `web → agent`（`approval`）。这样写会同时让「用户的输入经过界面送出…」和「需要确认的工具…」两条不通过。
+</Callout>
+
+<Callout type="warning" title="判题说断线期间的事件「浏览器的本地存储里没有它」">
+  重连后从 `browser-storage` 读事件给界面。断线期间的事件从没到过浏览器，本地存储里不可能有。补发要 `store → agent`，再 `agent → web`。
+</Callout>
+
+<Callout type="warning" title="判题说「拿到工具结果后要再请求一次模型」">
+  执行完工具就直接把回答显示给用户了。工具结果要交回模型，模型看到结果才能给出最后的回复：工具结果之后要有 `{ from: 'agent', to: 'model', carries: 'model-request' }`。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。</Note>
+
+<Quiz
+  type="single"
+  question={'真实任务里，`#2 tool.requested` 带着参数 `{"title":"购物清单", …}`。这一刻笔记保存了吗？'}
+  options={['保存了：tool.requested 就是 save_note 执行完的通知，参数就是保存的内容', '保存了，只是界面要等用户确认后才把结果显示出来', '没有：要等用户批准，由服务执行', '没有：要等模型第二次回复时，由模型自己把笔记保存下来']}
+  answer={3}
+  explanation="模型只生成「调用哪个工具、带什么参数」，执行在服务端。save_note 需要确认，服务写出 tool.approval_required 后停下，批准之后才执行，结果在 #5 tool.completed 里。"
+/>
+
+<Quiz
+  type="single"
+  question="一次提问，服务一共请求了模型 2 次。为什么不是 1 次？"
+  options={['工具结果要交回模型，模型才给出最终回答', '第一次请求超时了，服务按规格自动重试了一次', '用户点批准时，界面绕过服务又请求了一次模型，让模型确认参数', '断线重连时，服务为了补发回复又请求模型重新生成了一遍']}
+  answer={1}
+  explanation="这就是 Agent 循环：每调用一轮工具，就要带上工具结果再请求一次模型，直到模型不再调用工具。规格要求模型请求出错时不自动重试；界面和重连都不会请求模型。"
+/>
+
+<Quiz
+  type="single"
+  question="界面收到序号 5 后断线，重连时带上 `Last-Event-ID: 5`。服务补发的 `#6`～`#8` 来自哪里？"
+  options={['浏览器的本地存储', '服务端的数据库', '模型重新生成一遍', '服务的内存缓存，重启后就没了']}
+  answer={2}
+  explanation="事件先写入数据库再推送，断线期间的事件照样写进了数据库，重连时按序号读出来补发。这些事件从没到过浏览器；模型也不会重新生成，那样内容可能不同。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些理由支持「工具由 Agent 服务执行，而不是浏览器或模型」？"
+  options={['服务能检查参数、限制超时、决定哪些工具需要用户确认', '执行工具要用到的密钥和数据库只在服务端', '模型生成的参数一定是对的，不需要检查', '浏览器断线时，服务端的任务还能继续执行下去']}
+  answer={[1, 2, 4]}
+  explanation="模型的输出不能完全信任，参数可能不合法，甚至受提示注入影响，所以服务要检查。其余三条都是放在服务端执行的理由。"
+/>
+
+<Quiz
+  type="single"
+  question="有人提议：「推送给界面更要紧，先推送，再异步写入数据库，延迟更低。」主要的风险是什么？"
+  options={['推送会变慢，因为每次推送都要先等数据库返回', '界面收到的事件会乱序，因为写入是异步完成的', '两步之间崩溃，界面看到过的事件就查不到了', '数据库里会出现重复的事件，因为异步写入失败后会自动重试']}
+  answer={3}
+  explanation="数据库是补发的唯一来源。先写入再推送，界面收到的每个事件都一定能从数据库里查到；反过来，推送后、写入前服务崩溃，就会出现「看到过却查不到」，断线重连也补不回来。"
+/>
+
+<Quiz
+  type="single"
+  question="按课程地图，「把正在生成的回复逐字显示，断线后能接着收」主要在哪个阶段学？"
+  options={['第 4 阶段 Agent 与 RAG', '第 1 阶段 流式 Agent 界面', '第 6 阶段 部署、集成与 FDE 交付', '第 9 阶段 Java 精通']}
+  answer={2}
+  explanation="逐字显示和断线续传是界面这一侧的事，在第 1 阶段（1.7、1.11）。服务端怎么配合补发，在 2.19 实现。"
+/>
+
+## 练习
+
+在 `workspace/0.5/src/pipeline.ts` 里按「动手写」把聊天页改成 Agent 产品的全链路。判题会检查 6 条要求：
+
+- 用户的输入经过界面送出，回复经过界面回到用户面前
+- 浏览器不直接连模型，由 Agent 服务转发
+- 模型只提出要调用的工具，由 Agent 服务执行，结果再交回模型
+- 需要确认的工具，用户批准之后才执行
+- 每个任务事件先写入数据库，再推送给界面
+- 断线重连后，从数据库补发没收到的事件
+
+<Command step={1} title="开始练习" command="pnpm lesson start 0.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 0.5" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 0.5" />
+
+<Note>没满足时，「实际」一行会指出是 `pipeline` 的第几条，并用 `pipeline.ts` 里的写法显示出来，方便对照着找。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把用户的决定改成「拒绝」，按规格（拒绝后写入 `tool.failed`，任务继续）改写第二段，再判一次题，看哪一条不再满足，想想判题为什么这样要求。
+2. 把 `pnpm lesson demo 0.5 --mine` 第二幕的 Mermaid 文本粘贴到在线编辑器里，对照图 1，找出时序图里哪几行对应图上的编号 5、6、10。
+
+## 小结
+
+- Agent 产品是：界面 ↔ Agent 服务 ↔ 模型，服务端还有数据库和工具。浏览器只和 Agent 服务通信，密钥只在服务端。
+- 模型只提出调用哪个工具、带什么参数；服务执行，把结果交回模型再请求，直到模型给出最终回答。这就是 Agent 循环。
+- 会改动数据的工具先经过用户：服务推送确认请求，界面显示，用户的决定经过界面交给服务。
+- 发起任务和接收进展分开；每个事件先写入数据库再推送，断线后按序号从数据库补发。
+- 界面在第 1、5 阶段，Agent 服务在第 2、3、8、9 阶段，模型和工具在第 4 阶段（Go 任务执行器在第 10 阶段），部署在第 6 阶段。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Agent 服务规格（projects/agent-core/spec/README.md）', href: 'https://github.com/huang-hee/my-learning-lessons/blob/main/projects/agent-core/spec/README.md' },
+    { title: 'OpenAI API 文档：Function calling（工具调用的五个步骤）', href: 'https://developers.openai.com/api/docs/guides/function-calling' },
+    { title: 'HTML 标准：Server-sent events（Last-Event-ID）', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html' },
+    { title: 'Mermaid 在线编辑器', href: 'https://mermaid.live' },
+  ]}
+/>

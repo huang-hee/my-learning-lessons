@@ -1,0 +1,422 @@
+---
+lesson: '1.6'
+language: typescript
+goals:
+  - 说清为什么要定义自己的模型事件，而不让界面和服务直接读某一家接口的分片
+  - 写出 toModelEvents，把 Chat Completions 的文字、工具调用、结束原因和用量分片转成统一事件
+  - 判断分片里哪些字段可能缺失、为空或不合法，并说出每一种该怎么处理
+  - 对照 Anthropic Messages 的流式格式，写出另一家的适配层要改哪些地方
+prerequisites:
+  - '1.4'
+---
+
+## 为什么需要
+
+读模型的流，最直接的写法是取每一片的 `choices[0].delta.content`。只有一条文字回复时这样就够了，后面 1.7 的对话页就这么写；可模型接口的流里还有别的东西：
+
+- 模型要调用工具时，参数在 `delta.tool_calls` 里分好几片到达，要自己拼起来；只调用工具、不说话时 `content` 是 `null`，模型也可以先说一段话再调用工具。
+- 请求了用量统计时，最后多出一片，`choices` 是空数组，`choices[0]` 就是 `undefined`。
+- 有的兼容服务每一片都多带几个字段，有的把参数切成更多片、只在第一片给出工具名。
+- 换一家模型，事件的名字、结束的标记、用量放在哪里全都不一样。
+
+如果界面、工具卡片、Agent 服务各自去读原始分片，这些差异要处理好几遍，换一家模型要改所有地方。办法是定义一套自己的事件 `ModelEvent`，由一个适配层把某一家的分片转过来，后面的代码只认这一套。这一节写 Chat Completions 的适配层 `toModelEvents`，再给一个 Anthropic Messages 的适配层做对照。
+
+后面的课都用这套事件：1.8 渲染 `text.delta` 拼出的 Markdown，1.10 用 `tool_call.*` 显示工具卡片，2.19 的 Agent 服务用它们驱动一次任务。1.9 还会讲另一套「任务事件」，到时候再说两者的区别。
+
+## 原理
+
+### 统一事件长什么样
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/solution/src/model-events.ts" region="model-event"
+```
+
+- 文字只有一种事件 `text.delta`，空文字不产生事件。
+- 工具调用拆成三种：`started` 给出 id 和工具名，界面可以立刻显示「正在调用 calculator」；`arguments` 是参数的一段原文，想边收边显示时用；`completed` 给出完整的参数原文和解析结果。
+- `index` 用来把同一个调用的分片对上。一次回复里可以有好几个工具调用。
+- `completed` 里的 `arguments` 是解析后的值，原文不是合法 JSON 时为 `undefined`，原文留在 `rawArguments` 里，交给调用方决定是报错还是让模型重来。
+- `finished` 的取值只有五个：`stop`、`length`、`tool_calls`、`content_filter` 照搬，各家其余的取值（包括 Chat Completions 已废弃的 `function_call`）都归为 `other`。
+
+### Chat Completions 的分片
+
+依据是 OpenAI 的 [API 参考：Chat Completions](https://developers.openai.com/api/reference/resources/chat) 和 [流式分片的字段说明](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events)。和本节有关的几条：
+
+- 每个事件只有一行 `data:`，内容是一个分片对象；整个流以 `data: [DONE]` 结束。
+- 文字在 `choices[0].delta.content`。第一片通常只有 `role`，`content` 是空字符串或 `null`。
+- 工具调用在 `choices[0].delta.tool_calls` 里，每项必有 `index`。函数调用指南说 id、函数名、type 这些字段通常只在每个调用的第一片出现（[Function calling：Streaming](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat#streaming)），之后的分片只带一段 `arguments`；指南的示例里，后续分片的 `id`、`name`、`type` 都是 `null`。
+- API 参考里 `function.arguments` 字段的说明写着「the model does not always generate valid JSON」，要在代码里校验。
+- `finish_reason` 中间的分片是 `null`，结束时是 `stop`、`length`、`tool_calls`、`content_filter` 之一，另有已废弃的 `function_call`。
+- 请求带 `stream_options.include_usage` 时，`[DONE]` 之前多一片：`choices` 是空数组，`usage` 是整次请求的用量。流中途断开时可能收不到这一片。
+
+没有哪个分片表示「某个工具调用结束了」。文档也没有保证一个调用的分片连在一起到达，所以不能用「出现了下一个 index」来判断。本节在 `finish_reason` 那一片把所有还在拼接的调用一起结束，`[DONE]` 时再兜一次底。
+
+下面是模拟模型一次工具调用（`multi-tool` 场景）的真实分片，以及每一片产生的事件：
+
+<Figure
+  name="stage-1/1-6-llm-stream-events/chunk-to-events"
+  alt="两列对照图，左边是分片里用到的字段，右边是产生的 ModelEvent，从上到下按到达顺序。第一片 delta 只有 role 和值为 null 的 content，不产生事件。第二片 tool_calls[0] 带 id、name 和空的 arguments，产生 tool_call.started，id 和 name 只在这一片。第三到第五片各带一段 arguments，各产生一个 tool_call.arguments。第六片 delta 为空、finish_reason 为 tool_calls，先产生 tool_call.completed 再产生 finished。第七片 choices 为空数组、带 usage，产生 usage，只有请求了用量才有这一片。最后的 [DONE] 表示正常结束，没收到就抛错。"
+  caption="图 1　一次工具调用的分片逐片变成哪些事件"
+/>
+
+### 判题用的是模拟模型的真实输出
+
+判题和示例用的分片都来自本地的模拟模型（`packages/mock-llm`），由 `dev/record-fixtures.ts` 请求各个场景录下来，存在 `tests/fixtures/` 里：
+
+| 场景 | 测什么 |
+| --- | --- |
+| 默认回复 | 文字分 5 片；第一片 `content` 为空字符串，最后一片 `delta` 为 `{}` |
+| `multi-tool` | 一个 calculator 调用，参数分 3 片 |
+| `vendor-quirks` | 第一片就带一段参数；每片多出 `obfuscation` 等字段；没请求也发了用量分片 |
+| `parallel-tools` | 一次回复里有两个工具调用，判题把它们的分片交错排列 |
+| `bad-arguments` | 参数不完整，不是合法 JSON |
+| `stream-cut` | 发了几段文字就断开，没有 `[DONE]` |
+
+两个用例在真实输出上做了改动：交错排列两个调用的分片；把结束原因换成其他取值。另有一个用例把后续分片的 `id`、`name` 改成 `null`，对应上面文档里说的情况。
+
+### 换一家：Anthropic Messages
+
+Anthropic 的流式格式见官方文档 [Streaming messages](https://platform.claude.com/docs/en/build-with-claude/streaming)。和 Chat Completions 比，几处主要的不同：
+
+| | Chat Completions | Anthropic Messages |
+| --- | --- | --- |
+| SSE 的形式 | 只有 `data:` 行 | `event:` 行加 `data:` 行 |
+| 文字 | `delta.content` | `text_delta` 的 `text` |
+| 工具调用开始 | 某个 `index` 第一次出现 | `tool_use` 块的 `content_block_start` |
+| 工具参数 | `function.arguments` | `input_json_delta` 的 `partial_json` |
+| 工具调用结束 | 没有专门的分片 | 这个块的 `content_block_stop` |
+| 结束原因 | `finish_reason` | `message_delta` 的 `stop_reason` |
+| 用量 | 最后一片的 `usage` | `message_start`、`message_delta` 的 `usage` |
+| 流结束 | `data: [DONE]` | `message_stop` 事件 |
+| 流中出错 | 见下文 | `error` 事件 |
+
+表里几处的细节：
+
+- Anthropic 的每个事件里，`data` 的 `type` 和 `event:` 行的事件名相同；`stop_reason` 的取值有 `end_turn`、`max_tokens`、`tool_use` 等。
+- `message_delta` 里的用量是累计值（文档原文 cumulative）。用到联网搜索这类服务端工具时，工具结果也会算进输入：文档的联网搜索示例里，`message_start` 的 `input_tokens` 是 2679，`message_delta` 的是 10682，后者才是整次请求的数（[Streaming request with web search tool use](https://platform.claude.com/docs/en/build-with-claude/streaming#streaming-request-with-web-search-tool-use)）。
+- Chat Completions 的文档没有说明流中途出错时发什么。官方 SDK openai-node 读流时，遇到事件名为 `error`、或者 `data` 里有 `error` 字段的分片，就抛出 `APIError`（[源码：streaming.ts](https://github.com/openai/openai-node/blob/main/src/core/streaming.ts)）。本节的 `toModelEvents` 没有处理这种分片，它会被当作空分片跳过；之后连接关闭、没有 `[DONE]` 时按断流抛错。
+
+文档还提到流里会穿插 `ping` 事件，以后也可能新增别的事件类型，代码要能忽略不认识的事件（[Other events](https://platform.claude.com/docs/en/build-with-claude/streaming#other-events)）。`stop_reason` 的完整取值见 [Stop reasons and fallback](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)。
+
+把这些差异装进另一个适配层：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/examples/anthropic.ts" region="adapter"
+```
+
+内容块的三种事件在同一个文件的 `fromBlock` 里处理，和 `toModelEvents` 一样按 `index` 拼参数。用一段按文档格式自拟的流跑一下（不需要密钥）：
+
+```bash
+cd lessons/stage-1/1-6-llm-stream-events
+node examples/anthropic.ts
+```
+
+```text title="运行输出"
+{"type":"text.delta","text":"我来算一下"}
+{"type":"tool_call.started","index":1,"id":"toolu_example","name":"calculator"}
+{"type":"tool_call.arguments","index":1,"delta":"{\"expression\":"}
+{"type":"tool_call.arguments","index":1,"delta":" \"1+2\"}"}
+{"type":"tool_call.completed","index":1,"id":"toolu_example","name":"calculator","rawArguments":"{\"expression\": \"1+2\"}","arguments":{"expression":"1+2"}}
+{"type":"finished","reason":"tool_calls"}
+{"type":"usage","inputTokens":25,"outputTokens":40}
+```
+
+和 Chat Completions 的输出是同一套事件。有一处不同：Anthropic 的 `index` 是内容块的序号，文字块占了 0，工具调用是 1。`index` 只用来把同一个调用的分片对上，后面的代码不依赖它从 0 开始。
+
+<Figure
+  name="stage-1/1-6-llm-stream-events/adapter-layer"
+  alt="分层图，自上而下五层。模型接口层：Chat Completions（只有 data 行，以 [DONE] 结束）和 Anthropic Messages（以 message_stop 结束）。解析层：两边都用 1.4 写的 readEvents。适配层：左边是本节要写的 toModelEvents，右边是 examples/anthropic.ts 里的 fromAnthropic。两个适配层都输出到统一事件层 ModelEvent，包括 text.delta、tool_call.started、arguments、completed、finished、usage。最下面的使用方是对话界面、工具卡片和 Agent 服务，对应 1.7、1.8、1.10、2.19。"
+  caption="图 2　换一家模型，只换适配层"
+/>
+
+## 动手写
+
+起始代码是最直接的写法，只取出文字：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/starter/src/model-events.ts" region="starter"
+```
+
+`src/sse.ts` 是 1.4 写好的解析器，本节直接用，不用改。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.6" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（8 条）：
+  ✗ 空的 delta 不产生事件
+  ✗ 工具参数跨片拼接，在 finished 之前给出解析好的参数
+  ✗ id 和 name 只在第一片，后续分片也归到同一个调用
+  ✗ 多个工具调用按 index 交错到达
+  ✗ 参数不是合法 JSON 时 arguments 为 undefined，rawArguments 保留原文
+  ✗ 结束原因映射到统一的取值
+  ✗ 只有用量的分片（choices 为空）变成 usage 事件
+  ✗ 没有 [DONE] 就断流要抛错
+
+已满足的要求（1 条）：
+  ✓ 文字片段按顺序变成 text.delta
+```
+
+要改的只有 `workspace/1.6/src/model-events.ts`，分三步。
+
+### 第 1 步：文字、结束原因、用量和结束标记
+
+把起始代码的 `toModelEvents`（连同上面的注释）换成下面三段。主函数只管结束标记，每一片交给 `fromChunk`：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/examples/steps/step1/src/model-events.ts" region="to-model-events"
+```
+
+`for await` 正常走完，说明事件流结束了却没见到 `[DONE]`，回复不完整，抛出错误。网络断开时 `readEvents` 自己会抛错，那个错误也会原样传出去。
+
+`fromChunk` 处理一片：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/examples/steps/step1/src/model-events.ts" region="from-chunk"
+```
+
+- 用 `find` 找 `index` 为 0 的 choice，而不是直接取 `choices[0]`：用量那一片 `choices` 是空数组，后面全用 `?.` 取值。
+- 文字要是非空字符串才产生事件，`null`、`undefined`、空字符串都跳过。
+- 用量不在 choice 里，在分片的顶层，和 choice 分开判断。
+
+结束原因的映射：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/examples/steps/step1/src/model-events.ts" region="finish-reason"
+```
+
+判题结果：9 条中满足 5 条，新满足的是：
+
+- 空的 delta 不产生事件
+- 结束原因映射到统一的取值
+- 只有用量的分片（choices 为空）变成 usage 事件
+- 没有 [DONE] 就断流要抛错
+
+### 第 2 步：拼接工具调用
+
+在 `ChatCompletionChunk` 接口后面加上工具调用的拼接状态：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/solution/src/model-events.ts" region="tool-call-state"
+```
+
+`toModelEvents` 换成下面的版本，多了一个按 `index` 存放调用的 `Map`，收到 `[DONE]` 时结束还没结束的调用：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/solution/src/model-events.ts" region="to-model-events"
+```
+
+`fromChunk` 换成下面的版本，多了两行：逐个处理 `tool_calls`；收到结束原因时，先结束所有调用，再交出 `finished`：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/solution/src/model-events.ts" region="from-chunk"
+```
+
+在文件末尾加上处理一个工具调用分片的 `fromToolCall`：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/solution/src/model-events.ts" region="from-tool-call"
+```
+
+- 第一次见到某个 `index` 时记下 id 和 name，交出 `started`。之后的分片不再读 id 和 name，所以它们缺失或为 `null` 都不会覆盖第一片的值。
+- 第一片也可能带着一段参数（`vendor-quirks` 就是这样），所以记下调用之后，不管是不是第一片都要处理 `arguments`。
+
+再加上 `completeCalls`，按 `index` 从小到大结束所有调用：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/examples/steps/step2/src/model-events.ts" region="complete-calls"
+```
+
+先 `calls.clear()` 再逐个交出：`[DONE]` 时还会调用一次，已经结束的调用不能再结束一遍。
+
+判题结果：9 条中满足 8 条，新满足的是：
+
+- 工具参数跨片拼接，在 finished 之前给出解析好的参数
+- id 和 name 只在第一片，后续分片也归到同一个调用
+- 多个工具调用按 index 交错到达
+
+### 第 3 步：参数不是合法 JSON
+
+现在 `bad-arguments` 场景会让 `JSON.parse` 抛错，整个流都中断了。判题输出：
+
+```text title="判题输出（第 2 步，节选）"
+  ✗ 参数不是合法 JSON 时 arguments 为 undefined，rawArguments 保留原文
+    说明：参数解析失败不应让整个流出错：JSON.parse 抛出的错误要接住
+    期望："没有出错"
+    实际："抛出了 SyntaxError：Unterminated string in JSON at position 18 (line 1 column 19)"
+```
+
+把 `completeCalls` 换成下面的版本，解析失败时给 `undefined`，原文照样留在 `rawArguments`：
+
+```ts file="../../../../lessons/stage-1/1-6-llm-stream-events/solution/src/model-events.ts" region="complete-calls"
+```
+
+适配层不决定参数错了怎么办：界面可能显示原文让用户看，Agent 服务可能把错误告诉模型让它重来（2.19 会这样做）。适配层只负责不崩，并把原文交出去。
+
+判题结果：9 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 文字片段 | 1 / 9 |
+| 第 1 步 | 空 delta；结束原因；用量；没有 [DONE] 要抛错 | 5 / 9 |
+| 第 2 步 | 参数拼接；id 和 name 只在第一片；交错到达 | 8 / 9 |
+| 第 3 步 | 参数不是合法 JSON | 9 / 9 |
+
+### 看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.6 --mine" />
+
+这条命令会启动模拟模型，依次请求普通回复、`vendor-quirks`、`parallel-tools`、`bad-arguments`、`stream-cut` 五个场景，打印转换出来的事件。请求时带了 `stream_options.include_usage`，所以每一幕最后都有 `usage`。
+
+```text title="运行输出（节选）"
+第一幕：普通的文字回复
+   {"type":"text.delta","text":"你好"}
+   {"type":"text.delta","text":"，我"}
+   {"type":"text.delta","text":"是模"}
+   {"type":"text.delta","text":"拟模"}
+   {"type":"text.delta","text":"型。"}
+   {"type":"finished","reason":"stop"}
+   {"type":"usage","inputTokens":2,"outputTokens":10}
+
+第四幕：参数不是合法 JSON（bad-arguments）
+   {"type":"tool_call.started","index":0,"id":"call_mock_1_0","name":"calculator"}
+   {"type":"tool_call.arguments","index":0,"delta":"{\"expres"}
+   {"type":"tool_call.arguments","index":0,"delta":"sion\": \""}
+   {"type":"tool_call.arguments","index":0,"delta":"1+"}
+   {"type":"tool_call.completed","index":0,"id":"call_mock_1_0","name":"calculator","rawArguments":"{\"expression\": \"1+"}
+   {"type":"finished","reason":"tool_calls"}
+   {"type":"usage","inputTokens":30,"outputTokens":28}
+
+第五幕：中途断流（stream-cut）
+   {"type":"text.delta","text":"流式输出"}
+   {"type":"text.delta","text":"把一次完"}
+   {"type":"text.delta","text":"整的回复"}
+   出错：terminated
+```
+
+第四幕的 `completed` 里没有 `arguments`：它的值是 `undefined`，`JSON.stringify` 不输出值为 `undefined` 的属性。第五幕是真实的网络断开，错误来自读取响应体（Node 里说明文字是 `terminated`）；判题用的录制文件是连接正常关闭、但没有 `[DONE]` 的情况，错误来自 `toModelEvents` 自己。
+
+## 常见错误
+
+<Callout type="warning" title="回复开头多了一个空的 text.delta">
+  第一片的 `content` 是空字符串，判断条件写成了 `content != null`。只有非空字符串才产生 `text.delta`。
+</Callout>
+
+<Callout type="warning" title="开了用量统计之后，读到最后一片就报 TypeError">
+  直接取 `chunk.choices[0].delta`，用量那一片的 `choices` 是空数组。用 `find` 或 `?.` 取 choice，用量在分片顶层单独判断。
+</Callout>
+
+<Callout type="warning" title="工具调用结束时 id 或工具名变成了 null">
+  每一片都用 `part.id`、`part.function.name` 覆盖记下的值，后续分片里它们缺失或为 `null`。只在第一次见到某个 `index` 时记录。
+</Callout>
+
+<Callout type="warning" title="一次两个工具调用，参数串到了一起">
+  按「最近一个调用」拼参数，而不是按 `index`。文档没有保证一个调用的分片连在一起，用 `Map` 按 `index` 分别存放。
+</Callout>
+
+<Callout type="warning" title="模型给了一段坏参数，整个回复都显示出错">
+  `JSON.parse` 抛出的错误没有接住，整个流中断了。解析失败时给 `undefined`，原文保留在 `rawArguments`，交给调用方处理。
+</Callout>
+
+<Callout type="warning" title="网断了，界面却当作回复已经完成">
+  事件流结束就直接返回了。只有收到 `[DONE]` 才算正常结束，没收到要抛错，让调用方进入出错状态。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="对话界面直接读 `choices[0].delta.content` 显示文字，不经过统一事件。下面哪种情况最先让它出问题？"
+  options={['回复特别长，一片里放不下，分片会被截断', '请求带了 stream_options.include_usage', '模型回复了一段中文，content 会按字节切开变成乱码', '网络很快，好几片挤在同一次读取里一起到']}
+  answer={2}
+  explanation="开了用量统计后，[DONE] 前多出一片 choices 为空数组的分片，choices[0] 是 undefined，再取 delta 就抛 TypeError。content 是解码后的字符串，不会被切成半个字；几片挤在一起由 1.4 的解析器拆开，也不影响分片的结构。"
+/>
+
+<Quiz
+  type="single"
+  question={"依次收到三片：`tool_calls: [{ index: 0, id: 'call_1', function: { name: 'calculator', arguments: '' } }]`、`tool_calls: [{ index: 0, id: null, function: { arguments: '{\"a\":' } }]`、`tool_calls: [{ index: 0, function: { arguments: '1}' } }]`。结束时 tool_call.completed 的 id 应该是什么？"}
+  options={['null', 'undefined', '空字符串', 'call_1']}
+  answer={4}
+  explanation="id 和 name 只在第一次见到这个 index 时记录，之后的分片缺失或为 null 都不覆盖。"
+/>
+
+<Quiz
+  type="single"
+  question="Chat Completions 的流里，本节在什么时候交出 tool_call.completed？"
+  options={['收到带 finish_reason 的那一片时，结束所有还在拼接的调用', '每收到一段 arguments 就检查一次能不能解析成 JSON，能解析就结束', '出现下一个 index 时，结束上一个调用', '只在收到 [DONE] 时结束']}
+  answer={1}
+  explanation="没有分片专门表示某个调用结束。参数拼到一半也可能恰好是合法 JSON（比如数字参数），文档也没保证一个调用的分片连在一起，所以「能解析就结束」和「出现下一个 index 就结束」都不可靠。[DONE] 时只是兜底，正常情况下 finish_reason 那一片就结束了，这样 completed 在 finished 之前。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些 finish_reason 会被映射成 `other`？"
+  options={['function_call', 'stop', 'content_filter', 'some_new_reason', 'length']}
+  answer={[1, 4]}
+  explanation="stop、length、tool_calls、content_filter 四种照搬，其余都是 other，包括已废弃的 function_call 和以后可能新增的取值。界面不用跟着每家的变化改。"
+/>
+
+<Quiz
+  type="single"
+  question={"模型给出的参数原文是 `{\"expression\": \"1+`。本节的 toModelEvents 会怎么做？"}
+  options={['抛出 SyntaxError，整个流中断，界面进入出错状态', '跳过这个工具调用，不交出 completed，只交出 finished', '在末尾补上引号和右括号，交出补全后的参数', '交出 completed，arguments 为 undefined，原文在 rawArguments']}
+  answer={4}
+  explanation="适配层只负责不崩并把原文交出去，参数错了怎么办由调用方决定。跳过会让调用方不知道模型想调用工具；猜着补全可能得到错误的参数。"
+/>
+
+<Quiz
+  type="single"
+  question="要接入 Anthropic Messages，下面哪个说法是对的？"
+  options={['它的流也以 data: [DONE] 结束，toModelEvents 直接就能用', '把 toModelEvents 里的字段名改一改，界面那边的判断也要跟着改', '另写一个适配层转成同一套 ModelEvent，界面和服务都不用改', 'Anthropic 只能整段返回工具调用，参数不会分片发送']}
+  answer={3}
+  explanation="Anthropic 的流以 message_stop 事件结束，没有 [DONE]；工具参数用 input_json_delta 分片发送。差异全部装进它自己的适配层，后面的代码只认 ModelEvent。"
+/>
+
+<Quiz
+  type="single"
+  question="连接正常关闭了，可最后一片不是 `[DONE]`。toModelEvents 为什么要抛错，而不是安静地结束？"
+  options={['连接正常关闭不代表回复完整，调用方要知道它可能只有一半', '为了让判题容易写：抛错比检查返回值更好断言', '因为 [DONE] 里带着用量，没收到就拿不到用量', '因为不抛错的话，for await 会一直等下一片']}
+  answer={1}
+  explanation="服务端出了问题也可能干净地关掉连接。只有收到 [DONE] 才能确定回复说完了，否则界面会把半截回复当成完整的。用量在 [DONE] 之前的那一片里，[DONE] 本身不带内容。"
+/>
+
+## 练习
+
+在 `workspace/1.6/src/model-events.ts` 里按「动手写」实现 `toModelEvents`。判题会检查 9 条要求：
+
+- 文字片段按顺序变成 text.delta
+- 空的 delta 不产生事件
+- 工具参数跨片拼接，在 finished 之前给出解析好的参数
+- id 和 name 只在第一片，后续分片也归到同一个调用
+- 多个工具调用按 index 交错到达
+- 参数不是合法 JSON 时 arguments 为 undefined，rawArguments 保留原文
+- 结束原因映射到统一的取值
+- 只有用量的分片（choices 为空）变成 usage 事件
+- 没有 [DONE] 就断流要抛错
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.6" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.6" />
+
+<Note>判题读的是 `tests/fixtures/` 里录好的分片，不连网络。失败说明会写出是哪个场景、期望得到哪些事件；想看原始分片，直接打开对应的 `.sse` 文件。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. Chat Completions 还有一个 `delta.refusal` 字段，模型拒绝回答时文字放在这里而不是 `content`。想一想要不要为它加一种事件，还是当作 `text.delta`，各有什么后果。
+2. 打开 `examples/anthropic.ts`，在自拟的流里加一个 `event: error` 事件，看适配层怎么处理，再对照 Chat Completions 的适配层，想一想它遇到服务端错误时会怎样。
+
+## 小结
+
+- 界面和服务只认自己定义的 `ModelEvent`，各家模型接口的差异装进各自的适配层。
+- 文字只在非空时产生事件；用量在分片顶层，那一片 `choices` 是空数组。
+- 工具调用按 `index` 拼接；id 和 name 只在第一次见到这个 `index` 时记录；在 `finish_reason` 那一片结束所有调用，先 `completed` 后 `finished`。
+- 参数原文不是合法 JSON 时给 `undefined`，原文保留，不让整个流崩掉。
+- 结束原因只保留四种常见值，其余都是 `other`。
+- 只有收到 `[DONE]` 才算正常结束，没收到就抛错。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'OpenAI API 参考：Chat Completions（stream_options 与流式示例）', href: 'https://developers.openai.com/api/reference/resources/chat' },
+    { title: 'OpenAI API 参考：Chat Completions 流式分片', href: 'https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events' },
+    { title: 'OpenAI 文档：Function calling（流式工具调用）', href: 'https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat#streaming' },
+    { title: 'OpenAI 文档：Streaming API responses（Chat Completions）', href: 'https://developers.openai.com/api/docs/guides/streaming-responses?api-mode=chat' },
+    { title: 'Claude 文档：Streaming messages', href: 'https://platform.claude.com/docs/en/build-with-claude/streaming' },
+    { title: 'Claude 文档：Stop reasons and fallback', href: 'https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons' },
+    { title: 'Claude 文档：Fine-grained tool streaming', href: 'https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming' },
+  ]}
+/>

@@ -12,7 +12,7 @@
 | `pnpm lesson test <编号>` | 判题自己的代码；`--solution` / `--starter` 判参考答案 / 起始代码；`--verbose` 显示堆栈和测试工具的原始输出 |
 | `pnpm lesson reset <编号>` | 把 `workspace/<编号>` 移到 `workspace/.backup/<编号>-<时间>`，再恢复起始代码。备份里指向课程依赖的链接和配置会失效，只用来对照或复制回去 |
 
-编号可以写成 `1.7`、`1-7` 或目录名 `1-7-minimal-chat`；写错时提示相近的编号。
+编号可以写成 `1.7`、`1-7` 或目录名 `1-7-minimal-chat`；写错时提示相近的编号。编号写错、不写编号时不逐个列出已上线的课程，只给出已上线的节数，完整列表见线上[学习路线](https://huang-hee.github.io/my-learning-lessons/roadmap/)或 `curriculum/curriculum.json`。
 
 编辑器环境：
 

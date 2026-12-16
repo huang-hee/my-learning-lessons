@@ -1,0 +1,458 @@
+---
+lesson: '1.2'
+language: typescript
+goals:
+  - 写出有上限的并发池：同时最多 N 个，有空位就补上，结果与输入同序，单个失败互不影响
+  - 说清取消为什么是协作式的，用 AbortController 把取消一路传到 fetch，让连接真的断开
+  - 说出用 Promise.race 做超时的问题，用 AbortSignal.timeout 和 AbortSignal.any 给单个任务限时并接上整体取消
+  - 区分超时、取消、出错三种失败，判断一段代码会不会留下监听器和定时器
+prerequisites:
+  - '1.1'
+---
+
+## 为什么需要
+
+Agent 回答一个问题，常常要同时查好几个资料来源、调好几个工具接口。这时有三件事要做好：
+
+- 多个请求同时进行，但数量要有上限。
+- 某个请求卡住或失败，不能拖垮整个回答。
+- 用户点了「停止」，所有进行中的请求都要真的停下来，没开始的也别再开始。
+
+先看第一件。下面的示例抓 12 个地址，本地服务处理每个请求要 100 毫秒，同一时刻最多接待 3 个，再多就返回 429（请求过多）。示例比较了三种抓法：
+
+<Note>本节示例都在课程目录 `lessons/stage-1/1-2-async-concurrency-cancel` 下用 `node examples/<文件名>.ts` 运行，本地服务由示例自己启动。输出里的时间是实测值，每次运行会略有不同。</Note>
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/all-at-once.ts" region="three-ways"
+```
+
+```bash
+cd lessons/stage-1/1-2-async-concurrency-cancel
+node examples/all-at-once.ts
+```
+
+```text title="运行输出"
+一个接一个：用时 1.25 秒，成功 12 个，被拒绝 0 个
+全部同时：用时 0.11 秒，成功 3 个，被拒绝 9 个
+最多同时 3 个：用时 0.41 秒，成功 12 个，被拒绝 0 个
+```
+
+- 一个接一个：全部成功，但 12 次等待叠加成了 1.25 秒。
+- 全部同时（`Promise.all`）：0.1 秒就结束，可是 9 个请求被拒绝。真实的服务可能因此限流甚至封禁。
+- 最多同时 3 个：0.4 秒，全部成功。第三种用的 `createPool` 就是这节课要写的并发池。
+
+这节课写的 `createPool` 把三件事都做了：并发上限、单个任务超时、整体取消，失败互不影响。后面的课都会用到这里的写法：1.7 的「停止生成」要把请求真的中断，2.19 的 Agent 服务要在用户取消时停掉正在执行的工具。3.9 会用 Python 的 asyncio 做同一件事，到时候可以对照这一节。
+
+## 原理
+
+### 有上限的并发：空出来的位置马上补上
+
+JavaScript 没有内置的「最多同时 N 个」。最容易想到的写法是分批：每 3 个一批，`await Promise.all` 等这一批结束，再开始下一批。它确实不会超过上限，问题是一批里最慢的那个决定了这一批多久：
+
+<Figure
+  name="stage-1/1-2-async-concurrency-cancel/pool-workers"
+  alt="时间轴对比图：横轴 0 到 1.4 秒，8 个请求分别耗时 0.5、0.2、0.4、0.3、0.2、0.5、0.3、0.2 秒，最多同时 3 个，三种颜色代表 3 个位置。上面一行「Promise.all 每批 3 个」：第一批 #1 #2 #3 同时开始，#2 在 0.2 秒结束后它的位置一直空着，直到 0.5 秒 #1 结束才开始第二批，第三批在 1.0 秒开始，1.3 秒全部完成。下面一行「工人领任务」：每个位置上的请求一结束，下一个请求马上补上，比如 #2 结束后 #4 在 0.2 秒开始，1.0 秒全部完成。"
+  caption="图 1　分批时快的请求要等整批最慢的那个；有空位就补上，总用时更短"
+/>
+
+另一种写法是「工人领任务」：开 3 个工人，每个工人做完手上的任务就去领下一个，直到任务领完。哪个位置先空出来，下一个任务就排到哪里。本节示例的第一幕就是这样跑的，下面是参考答案的输出，最后一列的方块数是服务端同时在处理的请求数：
+
+```text title="pnpm lesson demo 1.2 输出（参考答案，第一幕节选）"
+① 并发上限：8 个请求，每个 0.2～0.5 秒，最多同时 3 个
+  看「进行中」一列：始终不超过 3；前面的请求一结束，下一个马上补上。
+[ 0.01s] 服务端 → 收到 /delay/500?n=1         进行中 1 ■
+[ 0.01s] 服务端 → 收到 /delay/200?n=2         进行中 2 ■■
+[ 0.01s] 服务端 → 收到 /delay/400?n=3         进行中 3 ■■■
+[ 0.21s] 服务端 ✓ 响应 /delay/200?n=2     200 进行中 2 ■■
+[ 0.21s] 服务端 → 收到 /delay/300?n=4         进行中 3 ■■■
+[ 0.41s] 服务端 ✓ 响应 /delay/400?n=3     200 进行中 2 ■■
+[ 0.41s] 服务端 → 收到 /delay/200?n=5         进行中 3 ■■■
+```
+
+工人们共用一个「下一个要领的下标」`next`。几个工人同时在跑，读写同一个变量会不会冲突？不会：JavaScript 只有一个线程执行代码，`const index = next; next += 1;` 这两句中间没有 `await`，不会被别的工人插进来（1.1 讲过，一段同步代码会执行到底）。在 Java 这类多线程语言里，同样的写法需要加锁或者用原子变量，这里不用。
+
+### 取消是协作式的：AbortController 与 AbortSignal
+
+浏览器和 Node 用同一套接口表示「取消」：
+
+- `AbortController`：遥控器，持有它的一方调用 `abort(reason)` 发出取消。
+- `AbortSignal`：遥控器上的信号（`controller.signal`），交给被调用的一方。被调用方查看 `signal.aborted`、监听 `abort` 事件，或者把它继续交给 `fetch` 这类认识它的 API。
+
+取消的原因放在 `signal.reason` 里：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/signals.ts" region="reason"
+```
+
+```bash
+node examples/signals.ts
+```
+
+```text title="运行输出（第 ① 幕）"
+① reason：取消的原因
+   abort() 不传参数：AbortError：This operation was aborted
+   abort(new Error(...))：Error：用户点了停止
+   AbortSignal.timeout(50) 到点后：TimeoutError：The operation was aborted due to timeout
+```
+
+`fetch` 收到的 signal 被取消时，正在进行的请求会被中断，`fetch` 返回的 Promise 以 `signal.reason` 拒绝。
+
+所谓**协作式**，是说取消只是一个信号：被调用的代码收到并且理会它，才会停下。一个任务不接收 signal，或者收到了却不交给 `fetch`，`abort()` 对它就没有任何作用。JavaScript 没有办法从外面强行停掉一个 Promise。并发池能做的，是把 signal 交给每个任务，由任务交给 `fetch`。
+
+### 超时：Promise.race 为什么不够
+
+给异步操作限时，常见的写法是让它和一个定时器赛跑：`Promise.race([fetch(url), 超时])`。下面对比这种写法和把 `AbortSignal.timeout` 交给 `fetch`，`/hang` 这个地址一直不响应：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/race-timeout.ts" region="race"
+```
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/race-timeout.ts" region="signal"
+```
+
+```bash
+node examples/race-timeout.ts
+```
+
+```text title="运行输出"
+① Promise.race：300 毫秒后不再等
+[0.00s] 服务端：收到 /hang?race，进行中 1 个
+[0.30s] 调用方：超时，继续往下走
+[1.00s] 服务端：还在进行的请求 1 个
+② 把 AbortSignal.timeout(300) 交给 fetch
+[0.00s] 服务端：收到 /hang?signal，进行中 1 个
+[0.30s] 调用方：TimeoutError
+[0.30s] 服务端：连接断开 /hang?signal，进行中 0 个
+[1.00s] 服务端：还在进行的请求 0 个
+```
+
+第 ① 幕，调用方 0.3 秒就「超时」了，可 1 秒时服务端那个请求还开着。`Promise.race` 只是调用方不再等，请求本身没人去停。放在并发池里，后果更糟：池子以为那个位置空出来了，接着发下一个请求，服务端实际同时处理的请求就超过了上限；连接、内存也一直占着。
+
+第 ② 幕，`AbortSignal.timeout(300)` 创建一个 300 毫秒后自动取消的 signal，交给 `fetch` 后，到点时连接被断开，`fetch` 以 `TimeoutError` 拒绝。用它来区分「超时」和「用户取消」（`AbortError`）很方便。
+
+交给 `fetch` 的 signal 管到整个请求结束，不只管等响应头的那段时间。响应头已经到了、`fetch` 已经返回之后再取消，抛错的是读响应体的那一步（`response.text()`、`response.json()` 或读 `response.body`）。示例的第 ③ 幕，`/stall` 马上返回响应头，响应体却一直不发完：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/race-timeout.ts" region="body"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 响应头已经到了，读响应体时超时
+[0.00s] 服务端：收到 /stall，进行中 1 个
+[0.01s] 调用方：fetch 已经返回，状态码 200
+[0.30s] 调用方：读响应体时抛出 TimeoutError
+[0.30s] 服务端：连接断开 /stall，进行中 0 个
+[0.40s] 服务端：还在进行的请求 0 个
+```
+
+所以任务里 `await fetch(…)` 和 `await response.text()` 两处都可能因为取消而抛错，两处都要在 `try` 里。
+
+本节的本地服务走 HTTP/1.1，一个连接上同时只有一个请求，中断请求就是关掉这条连接，服务端看到的是「连接断开」。HTTP/2 和 HTTP/3 让多个请求共用一条连接，中断一个请求通常只是重置它自己的流（stream，HTTP/2 用 RST_STREAM 帧），连接留着给别的请求用。
+
+浏览器支持：`AbortSignal.timeout` 在 Firefox 100、Safari 16、Node 17.3 起可用。Chrome 103 起就有，但 124 之前到点时给出的是 `AbortError` 而不是 `TimeoutError`，靠错误名区分超时的代码在旧版 Chrome 上会判断错。这节课不看错误名，而是看超时的 signal 有没有被取消，见下文。
+
+### 组合两个信号：AbortSignal.any
+
+并发池里，每个任务要同时响应两件事：调用方取消整批、自己超时。`AbortSignal.any([a, b])` 把多个 signal 合成一个，任何一个取消，合成的那个就取消，`reason` 取先取消的那一个。调用 `AbortSignal.any` 时如果已经有不止一个输入是取消状态，分不出先后，取数组里排在前面的那个：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/signals.ts" region="any"
+```
+
+```text title="运行输出（第 ② 幕）"
+② AbortSignal.any：任何一个取消，组合出来的就取消
+   组合信号 aborted = true，reason = Error：用户点了停止
+   另一个输入（超时信号）没受影响：aborted = false
+```
+
+它在 Chrome 116、Firefox 124、Safari 17.4、Node 20.3 起可用。不用它的话，要自己写转发：在调用方的 signal 上 `addEventListener('abort', …)`，收到时取消任务自己的 controller。这样写有一个容易漏的坑：调用方的 signal 往往活得很久（比如整页共用一个「全部停止」），每个任务都在它上面挂一个监听器，任务结束了却没摘掉：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/signals.ts" region="listeners"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 一个长期存在的 signal（比如整页共用的「全部停止」），跑 1000 个任务之后：
+   用 addEventListener 转发：signal 上挂着 1000 个监听器
+   用 AbortSignal.any 组合：signal 上挂着 0 个监听器
+```
+
+每个监听器的闭包还引用着各自任务的 controller，它们都没法被回收。`getEventListeners` 是 Node 的 `node:events` 提供的调试函数，浏览器里没有，判题用它检查这一点。自己转发时，任务结束要 `removeEventListener`；`{ once: true }` 只在事件触发时才摘掉，signal 一直没取消的话照样留着。
+
+把两个信号合起来，加上任务失败后的分类，就是这节课 `runOne` 要做的事：
+
+<Figure
+  name="stage-1/1-2-async-concurrency-cancel/signal-flow"
+  alt="流程图：左边两个输入，调用方的 signal（run(tasks, { signal })，整批取消）和 AbortSignal.timeout（任务开始时创建，从这一刻计时），都连到 AbortSignal.any（任何一个取消它就取消），输出 combined 交给 task(combined)，任务把它交给 fetch，中止时连接被断开。任务成功得到 fulfilled，带上返回值；抛出异常时依次判断：调用方的 signal 已取消，是则为 aborted；否则看超时的 signal 已取消，是则为 timeout；否则为 error，即任务自己出的错。旁注：先判断整批取消，取消时超时的 signal 也可能刚好到点，按用户的操作算。"
+  caption="图 2　任务收到的 signal 由整批取消和单个超时合成；失败后按顺序分出三种结果"
+/>
+
+先判断整批取消，再判断超时，剩下的才是任务自己的错误。为什么不看抛出来的错误是什么：任务可能把 `fetch` 的错误包了一层再抛，错误名靠不住；而两个 signal 的 `aborted` 是确定的。
+
+### 和 Python 的 asyncio 对照
+
+3.9 会用 Python 写同样的抓取器，两边的做法可以对照着看：
+
+| 要做的事 | JavaScript（本节） | Python asyncio（3.9） |
+| --- | --- | --- |
+| 最多同时 N 个 | 自己写工人领任务 | 标准库的 `Semaphore` |
+| 取消 | 把 `AbortSignal` 一路传下去 | `task.cancel()` |
+| 单个任务限时 | `AbortSignal.timeout` | `asyncio.timeout`（3.11 起） |
+
+取消的方式不同：JavaScript 里任何一层忘了传 signal，取消就断在那一层；Python 的 `task.cancel()` 让任务在当前挂起的 `await` 处抛出 `CancelledError`，不用一层层传参。两边的取消都是协作式的：JavaScript 的任务不理会 signal 就停不下来，Python 里一段不挂起的代码同样停不下来。
+
+## 动手写
+
+练习文件是 `src/pool.ts`。类型已经定义好：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/starter/src/pool.ts" region="types"
+```
+
+- `Task<T>` 是一个接收 signal 的函数，任务要把 signal 交给 `fetch`，判题和示例里的任务都是这么写的。
+- `TaskResult<T>` 是每个任务的结果，`status` 区分成功和三种失败。
+- `run` 的结果与 `tasks` 同序；任务失败不会让 `run` 拒绝。
+
+起始代码一个接一个地执行，没有超时，也不理会 signal：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/starter/src/pool.ts" region="starter"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.2" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（4 条）：
+  ✗ 有空位就开始下一个任务，能用满上限
+  ✗ 单个任务出错不影响其他任务，结果里记下错误
+  ✗ 单个任务超时：结果标为 timeout，那个请求的连接被断开
+  ✗ 整体取消：进行中的任务被中断，没开始的不再开始
+
+已满足的要求（4 条）：
+  ✓ 同时进行的任务不超过 concurrency
+  ✓ 结果顺序与输入顺序一致，不受完成先后影响
+  ✓ 超时从任务开始执行时算起，排队的时间不算
+  ✓ 结束后不留下监听器和定时器
+```
+
+已满足的 4 条都是「什么都没做」的副作用：一次只跑一个，自然不超过上限，结果也按顺序；根本没有超时，排队的任务也就不会超时；没挂监听器、没设定时器，自然什么都没留下。后面每一步改完，这 4 条都要继续满足。判题会起一个本地 HTTP 服务，在服务端看连接什么时候建立、什么时候断开，而不只是看 Promise 的结果。
+
+### 第 1 步：工人领任务，失败只记在自己的结果里
+
+用下面的代码替换整个 `createPool`（连同它上面那段「起始版本」的注释）：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/steps/step1/src/pool.ts" region="create-pool"
+```
+
+再在文件末尾加上执行单个任务的 `runOne`：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/steps/step1/src/pool.ts" region="run-one"
+```
+
+- 结果按下标写进 `results[index]`，而不是按完成的先后 `push`，所以结果与输入同序。
+- 工人的个数是 `concurrency` 和任务数里小的那个：只有 2 个任务时不必开 3 个工人。
+- `runOne` 用 `try/catch` 接住任务的错误，记成 `{ status: 'error' }`。`await task(…)` 写在 `try` 里面，任务同步抛错（比如参数检查失败）也接得住。
+- 这一步还没有超时和取消，先给任务一个永远不会取消的 signal，满足 `Task` 的类型。
+
+判题结果：8 条中满足 6 条，新满足的是：
+
+- 有空位就开始下一个任务，能用满上限
+- 单个任务出错不影响其他任务，结果里记下错误
+
+### 第 2 步：给每个任务限时
+
+把 `createPool` 的参数解构改成 `{ concurrency, timeoutMs }`，调用 `runOne` 时多传一个 `timeoutMs`：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/steps/step2/src/pool.ts" region="create-pool"
+```
+
+再用下面的代码替换整个 `runOne`：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/examples/steps/step2/src/pool.ts" region="run-one"
+```
+
+- `AbortSignal.timeout` 在 `runOne` 里、任务开始之前创建，计时从任务开始执行算起。在 `run` 的开头统一创建的话，排在后面的任务还没轮到就超时了。
+- 超时的 signal 交给任务，任务交给 `fetch`，到点时连接被断开，任务以 `TimeoutError` 拒绝，`await` 处抛出。
+- `catch` 里看 `timeout.aborted` 区分超时和任务自己的错误。
+
+判题结果：8 条中满足 7 条，新满足「单个任务超时：结果标为 timeout，那个请求的连接被断开」。
+
+### 第 3 步：接上整体取消
+
+`run` 要接收第二个参数里的 `signal`，交给每个 `runOne`。用下面的代码替换整个 `createPool`：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/solution/src/pool.ts" region="create-pool"
+```
+
+再用下面的代码替换整个 `runOne`：
+
+```ts file="../../../../lessons/stage-1/1-2-async-concurrency-cancel/solution/src/pool.ts" region="run-one"
+```
+
+- 开头先看整批是否已经取消：取消之后工人还会继续领任务，领到的直接记成 `aborted`，不再执行。所以「没开始的不再开始」不需要额外的代码，工人照常把剩下的任务领完。
+- `AbortSignal.any` 把整批取消和单个超时合成一个 signal 交给任务，哪个先到都能中断请求。没传 signal 时直接用超时的那个。
+- `catch` 的判断顺序见图 2：先整批取消，再超时，最后才是任务自己的错误。
+- 所有任务都结束 `run` 才返回，被中断的任务也要等它真正结束。这样 `run` 返回时，不会还有请求在后台跑。
+
+判题结果：8 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 不超过上限；结果同序；排队不计时；不留监听器和定时器 | 4 / 8 |
+| 第 1 步 | 有空位就补上；单个出错互不影响 | 6 / 8 |
+| 第 2 步 | 单个超时中断连接 | 7 / 8 |
+| 第 3 步 | 整体取消 | 8 / 8 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.2 --mine" />
+
+示例分三幕：并发上限、超时与失败、整体取消。下面是参考答案第三幕的输出：
+
+```text title="pnpm lesson demo 1.2 输出（参考答案，第三幕）"
+③ 取消：6 个一直不响应的请求，最多同时 3 个，0.8 秒后取消整批
+  正确的实现：进行中的 3 个连接马上断开，没开始的 3 个不会发出，6 个结果都是「已取消」。
+[ 0.00s] 服务端 → 收到 /hang?n=1              进行中 1 ■
+[ 0.00s] 服务端 → 收到 /hang?n=2              进行中 2 ■■
+[ 0.00s] 服务端 → 收到 /hang?n=3              进行中 3 ■■■
+[ 0.80s] 调用方：取消整批
+[ 0.80s] 调用方：run 返回，用时 0.80 秒
+[ 0.80s] 服务端 ✗ 断开 /hang?n=3              进行中 2 ■■
+[ 0.80s] 服务端 ✗ 断开 /hang?n=2              进行中 1 ■
+[ 0.80s] 服务端 ✗ 断开 /hang?n=1              进行中 0 
+  结果（按输入顺序）：
+    1. 已取消
+    2. 已取消
+    3. 已取消
+    4. 已取消
+    5. 已取消
+    6. 已取消
+  服务端还在进行的请求：0 个
+```
+
+起始代码跑到第二幕就会卡住：`/hang` 一直不响应，又没有超时，示例等 5 秒后跳过这一幕。
+
+## 常见错误
+
+<Callout type="warning" title="设了最多同时 3 个，总用时却比预想的长">
+  用 `Promise.all` 分批：每批要等最慢的那个结束才开始下一批，快的任务结束后位置一直空着（图 1）。改成工人领任务，一个结束就领下一个。判题会显示「第 1 个任务结束前，开始了的是：…」，第 4 个任务不在其中。
+</Callout>
+
+<Callout type="warning" title="结果标成了超时，服务端的请求却还在跑">
+  用 `Promise.race` 让任务和定时器赛跑，只是调用方不再等，请求没有被中断，还占着连接，池子却以为位置空出来了。把超时做成 signal 交给任务，任务交给 `fetch`。运行 `node examples/race-timeout.ts` 可以看到两种写法的差别。
+</Callout>
+
+<Callout type="warning" title="排在后面的任务还没发出就超时了">
+  在 `run` 开头为整批创建了一个超时 signal，计时从排队就开始了。超时要在任务开始执行时才创建，每个任务一个。
+</Callout>
+
+<Callout type="warning" title="页面开久了，「全部停止」的 signal 上挂了成千上万个监听器">
+  每个任务都在调用方的 signal 上 `addEventListener('abort', …)` 转发取消，任务结束后没有摘掉。`{ once: true }` 只在取消发生时才摘。用 `AbortSignal.any` 组合，或者在任务结束时 `removeEventListener`。
+</Callout>
+
+<Callout type="warning" title="Node 脚本跑完了却迟迟不退出">
+  用 `setTimeout` 实现超时，任务正常结束后没有 `clearTimeout`。还没到点的定时器会让 Node 进程一直等到它触发，超时设成 60 秒就要等 60 秒。任务结束时清掉定时器，或者直接用 `AbortSignal.timeout`。
+</Callout>
+
+<Callout type="warning" title="用户点了停止，结果却显示「出错」或「超时」">
+  `catch` 里没有先判断整批是否已取消：被中止的 `fetch` 抛出的错误和普通错误一样进了 `catch`。按「整批取消 → 单个超时 → 任务自己的错误」的顺序判断。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="并发上限是 3，用 `for` 循环每 3 个一批 `await Promise.all(batch)`。8 个任务分别要 0.5、0.2、0.4、0.3、0.2、0.5、0.3、0.2 秒。全部完成大约要多久？"
+  options={['1.3 秒', '0.9 秒', '1.0 秒', '2.6 秒']}
+  answer={1}
+  explanation="每批的用时是这批最慢的那个：0.5 + 0.5 + 0.3 = 1.3 秒。1.0 秒是工人领任务的写法：一个位置空出来就马上补上。2.6 秒是一个接一个执行的总和。"
+/>
+
+<Quiz
+  type="single"
+  question="`await Promise.race([fetch(url), sleep(3000).then(() => { throw new Error('超时') })])`，服务端 10 秒后才响应。3 秒时会发生什么？"
+  options={['fetch 被中断，连接断开', '调用方收到「超时」，但请求还在进行，服务端照样处理', '整个 Promise.race 一直等到 10 秒后才返回', '浏览器自动重试这个请求']}
+  answer={2}
+  explanation="Promise.race 只决定调用方等谁，不会停掉落选的那个。fetch 没有收到 signal，请求会一直进行到服务端响应。要中断请求，得把 AbortSignal.timeout(3000) 交给 fetch。"
+/>
+
+<Quiz
+  type="single"
+  question="一个任务写成 `async (signal) => { const res = await fetch(url); return res.text(); }`，放进本节的并发池，调用方中途取消整批。这个任务会怎样？"
+  options={['fetch 立即被中断，任务以 AbortError 结束', '任务被池子强制停止，不再占用位置', 'run 立即返回，任务在后台被垃圾回收', '请求照常进行到结束：任务收到了 signal 却没交给 fetch']}
+  answer={4}
+  explanation="取消是协作式的：池子只能把 signal 交给任务，任务不交给 fetch，请求就停不下来。JavaScript 没有办法从外面强行停掉一个 Promise。本节的 run 会等所有任务真正结束才返回，所以它也要等这个请求结束。"
+/>
+
+<Quiz
+  type="multi"
+  question="一个页面上的「全部停止」按钮对应一个长期存在的 AbortController。每次发起一批任务都用它的 signal。下面哪些写法不会让这个 signal 上的监听器越积越多？"
+  options={['每个任务 pageSignal.addEventListener("abort", onAbort, { once: true })，任务结束时什么都不做', '每个任务 pageSignal.addEventListener("abort", onAbort)，监听器里判断任务是否已结束', '每个任务用 AbortSignal.any([pageSignal, AbortSignal.timeout(ms)])', '每个任务 addEventListener 之后，在 finally 里 removeEventListener']}
+  answer={[3, 4]}
+  explanation="AbortSignal.any 不在输入的 signal 上挂监听器；手动挂的监听器在任务结束时摘掉也没问题。once: true 只有在事件真的触发时才会摘掉，页面一直没点停止就一直留着；在监听器里判断是否结束，监听器本身还是挂在那里。"
+/>
+
+<Quiz
+  type="single"
+  question="runOne 的 catch 写成：先判断 `timeout.aborted` 返回 timeout，再判断整批的 `signal.aborted` 返回 aborted。用户点停止时某个任务的超时也刚好到点，这个任务的 catch 执行时，两个 signal 都已经取消了。它的结果会是？"
+  options={['aborted', 'timeout', 'error', '取决于哪个先发生，可能是 timeout 也可能是 aborted']}
+  answer={2}
+  explanation="catch 只看两个 signal 现在的状态，不知道谁先发生。两个都已取消时，先判断哪个就得到哪个：这里先判断了超时，结果是 timeout，用户的停止操作被记成了超时。选「取决于哪个先发生」是把判断顺序当成了发生顺序。本节按用户的操作算，先判断整批取消。"
+/>
+
+<Quiz
+  type="single"
+  question="`const c = AbortSignal.any([a, b])` 创建时 a 和 b 都还没取消。之后 b 先被取消，a 再被取消。`c.reason` 是什么？"
+  options={['固定是一个 AbortError', 'a 和 b 的 reason 合成的数组', 'b 的 reason', 'a 的 reason：数组里排在前面']}
+  answer={3}
+  explanation="组合信号在第一个输入取消时就跟着取消，reason 取那一个（b）；之后 a 再取消，c 已经是取消状态，不再变。只有调用 AbortSignal.any 时已经有多个输入是取消状态，才取数组里排在前面的那个，选 a 是把这两种情况混在了一起。"
+/>
+
+## 练习
+
+在 `workspace/1.2/src/pool.ts` 里按「动手写」实现 `createPool`。判题会检查 8 条要求：
+
+- 同时进行的任务不超过 concurrency
+- 有空位就开始下一个任务，能用满上限
+- 结果顺序与输入顺序一致，不受完成先后影响
+- 单个任务出错不影响其他任务，结果里记下错误
+- 单个任务超时：结果标为 timeout，那个请求的连接被断开
+- 超时从任务开始执行时算起，排队的时间不算
+- 整体取消：进行中的任务被中断，没开始的不再开始
+- 结束后不留下监听器和定时器
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.2" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.2" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值。判题会等真实的网络请求，最慢的一条要求等 3 秒才判为不通过，整个判题可能要十几秒。通过后用 `pnpm lesson demo 1.2 --mine` 对照参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `runOne` 加上重试：任务出错（`error`）时最多重试 2 次，超时和取消不重试。想清楚一件事：整批取消后，正在等下一次重试的任务要马上停下来，不能再发请求。
+2. 给 `run` 加一个 `onSettled(index, result)` 回调，每个任务一结束就调用，让页面能边跑边显示进度。它和「结果与输入同序」冲突吗？
+
+## 小结
+
+- 有上限的并发用「工人领任务」：一个位置空出来马上补上；`Promise.all` 分批会让快的任务等慢的。结果按下标写入，保证与输入同序。
+- 取消是协作式的：`AbortController` 发出取消，`AbortSignal` 要一路传给 `fetch` 才能真的断开连接；`signal.reason` 是取消的原因。
+- `Promise.race` 做超时只是不再等，请求还在跑。用 `AbortSignal.timeout` 生成到点自动取消的 signal，在任务开始时创建。
+- `AbortSignal.any` 把整批取消和单个超时合成一个 signal，不会在输入的 signal 上留下监听器。
+- 失败按「整批取消 → 单个超时 → 任务自己的错误」的顺序分类，看 signal 的 `aborted`，不看错误名。
+- 用 `setTimeout` 计时要记得 `clearTimeout`，挂了监听器要记得摘，否则会留下拖住进程的定时器和越积越多的监听器。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'MDN：AbortController', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/AbortController' },
+    { title: 'MDN：AbortSignal', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/AbortSignal' },
+    { title: 'MDN：AbortSignal.timeout()', href: 'https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static' },
+    { title: 'MDN：AbortSignal.any()', href: 'https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/any_static' },
+    { title: 'MDN：Promise.race()', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Promise/race' },
+    { title: 'DOM 标准：Aborting ongoing activities', href: 'https://dom.spec.whatwg.org/#aborting-ongoing-activities' },
+    { title: 'RFC 9113：HTTP/2 的 RST_STREAM（取消单个流，连接保留）', href: 'https://www.rfc-editor.org/rfc/rfc9113.html#section-6.4' },
+    { title: 'Node.js 文档：AbortSignal', href: 'https://nodejs.org/api/globals.html#class-abortsignal' },
+    { title: 'Node.js 文档：events.getEventListeners()', href: 'https://nodejs.org/api/events.html#eventsgeteventlistenersemitterortarget-eventname' },
+  ]}
+/>

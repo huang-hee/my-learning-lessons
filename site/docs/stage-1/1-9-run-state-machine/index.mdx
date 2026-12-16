@@ -1,0 +1,439 @@
+---
+lesson: '1.9'
+language: node
+goals:
+  - 说清模型事件和任务事件的区别：前者是模型接口的一次回复，后者是服务端记录的整个任务
+  - 判断散落的布尔值会组合出哪些不存在的状态，改用一个 status 字段加一张迁移表
+  - 写出纯函数 reduceRun：不修改传入的 state，按序号丢掉重复的事件、发现缺口
+  - 判断一个事件在当前状态下是否合法，不合法的忽略并记下来，不抛错
+  - 写出 canSend、canCancel、canApprove，让按钮能不能点从状态推出来
+prerequisites:
+  - '1.6'
+  - '1.7'
+---
+
+## 为什么需要
+
+[1.7](/stage-1/1-7-minimal-chat/) 的对话页只有三个状态：`idle`、`streaming`、`error`。Agent 的一次任务要复杂得多：它会调用工具，会停下来等用户确认，可能被取消，可能在服务端失败，断线重连后还会收到重复的事件。
+
+最顺手的写法，是每来一种事件就改几个布尔值。下面这段代码每个处理函数单看都没错：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/examples/flags-vs-status.ts" region="flags"
+```
+
+可是任务失败之后，重连时服务端又补发了一次 2 号事件：
+
+```bash
+cd lessons/stage-1/1-9-run-state-machine
+node examples/flags-vs-status.ts
+```
+
+```text title="运行输出（第 ① 幕）"
+① 散落的布尔值
+   1 run.started    isLoading=true isError=false 文字=
+   2 message.delta  isLoading=true isError=false 文字=正在
+   3 run.failed     isLoading=false isError=true 文字=正在
+   2 message.delta  isLoading=true isError=true 文字=正在正在
+   页面上同时出现了转圈和错误提示
+```
+
+页面同时显示「正在生成」和「出错了」，文字还重复了一遍。两个布尔值有 4 种组合，其中「又加载又出错」根本不是任务会处在的状态，但代码允许它出现。
+
+这一节把任务的状态收拢成一个纯函数 `reduceRun(state, event)`：给它当前状态和一个事件，它返回新状态。后面三节都直接用它：[1.10](/stage-1/1-10-tool-call-approval/) 用其中的工具调用表画工具卡片，[1.11](/stage-1/1-11-stream-resume/) 用其中的序号做断线续传，1.14 把它们合成完整的对话客户端。服务端在 [2.19](/stage-2/2-19-agent-core-node/) 里维护的是同一个状态机。
+
+## 原理
+
+### 模型事件和任务事件
+
+[1.6](/stage-1/1-6-llm-stream-events/) 把模型接口的流式分片转成了统一的模型事件，如 `text.delta`、`tool_call.completed`、`finished`。这一节处理的是另一种事件：Agent 服务的任务事件。
+
+1.7 的对话页里，浏览器通过开发服务器的代理，直接读模型接口的原始流。有了 Agent 服务以后，读模型的流是服务端的事，浏览器只拿任务事件。
+
+| | 模型事件（1.6） | 任务事件（本节） |
+| --- | --- | --- |
+| 描述什么 | 模型接口的一次回复 | 服务端记录的整个任务 |
+| 范围 | 一次模型请求：文字、工具调用的参数、结束原因 | 一次任务：可能请求模型好几次，中间执行工具、等用户确认 |
+| 谁能看到 | 只有服务端（调模型要密钥） | 浏览器通过 Agent 服务的事件流拿到 |
+| 编号 | 没有 | `seq` 从 1 开始连续递增，先存进数据库再推送 |
+| 断线以后 | 只能重新请求，模型从头生成 | 带上最后收到的序号重连，从断点接着收 |
+
+两者的关系是：Agent 服务请求模型，读模型事件，执行工具，再把发生的事一件件记成任务事件。模型给出一个工具调用，服务端会记一个 `tool.requested`；工具要确认，再记一个 `tool.approval_required`，然后停下来等。
+
+<Figure
+  name="stage-1/1-9-run-state-machine/event-layers"
+  alt="三列图，自上而下是时间顺序。左列是模型接口，有两次请求：第 1 次回复 tool_call 系列事件、finished 为 tool_calls；第 2 次回复 text.delta「已保存」、finished 为 stop。中列是 Agent 服务：开始执行、记录工具调用（save_note 需要确认）、等用户确认、执行 save_note、转发回复的文字、没有工具调用时结束。右列是浏览器收到的任务事件，序号 1 到 8：run.started、tool.requested、tool.approval_required、tool.approval_resolved、tool.completed、message.delta、message.completed、run.completed，每个都由同一行的服务端处理产生。结论：模型事件只覆盖一次请求、没有序号、只有服务端看得到；任务事件覆盖整个任务，每个都有序号。"
+  caption="图 1　一次任务里的两种事件：两次模型请求之间，服务端执行工具、等用户确认"
+/>
+
+浏览器只看得到最下面一层。本节的示例脚本用的就是一次真实任务录下的 8 个事件：启动 2.19 的参考实现和模拟模型，输入里带 `[[scenario:tool-approval]]`，批准 `save_note` 后录下的完整事件流。
+
+事件的类型定义在 `src/events.ts`，字段与 `projects/agent-core/spec/` 的规格一致，练习里不用改：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/solution/src/events.ts" region="types"
+```
+
+`AgentEvent` 是可辨识联合：`type` 决定 `data` 的形状。在 `switch (event.type)` 的某个分支里，TypeScript 会把 `event.data` 收窄成那一种事件的载荷。
+
+### 一个 status 字段加一张迁移表
+
+任务的状态只有 6 个：`queued`、`running`、`waiting_approval`，以及三个终态 `completed`、`failed`、`cancelled`。把它们放进一个 `status` 字段，「又加载又出错」就写不出来了：`status` 同一时刻只能是一个值。
+
+状态之间怎么转移，由事件决定，而且只有规定的转移才算数：
+
+<Figure
+  name="stage-1/1-9-run-state-machine/run-states"
+  alt="状态图。起点进入 queued（initialRun）。queued 收到 run.started 进入 running；running 收到 tool.approval_required 进入 waiting_approval，收到 tool.approval_resolved 回到 running；running 收到 run.completed 进入 completed，记下 output。queued、running、waiting_approval 在一个虚线框里，框上写着未结束时 canCancel 为 true、canSend 为 false；从框出发，run.failed 进入 failed（记下 error），run.cancelled 进入 cancelled。下方说明：每条线是迁移表 ALLOWED 的一项；message.delta、message.completed、tool.requested、tool.completed、tool.failed 只能出现在 running，不改变 status；三个终态不在表的任何一行里，任务结束后什么事件都不再生效，canSend 变成 true。"
+  caption="图 2　任务状态和触发转移的事件：图上没有的转移，一律不算数"
+/>
+
+图上的规则写成代码，就是一张表：每种事件允许在哪些状态下发生。
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/solution/src/runState.ts" region="transitions"
+```
+
+表里没有终态：任务结束之后，任何事件都不再生效。图上的箭头只标出了改变状态的事件，`message.delta` 这类只改内容的事件同样受这张表约束，只能在 `running` 时出现。
+
+这和 Redux 的 reducer 是同一个思路：状态只由「旧状态 + 事件」算出来，界面只读结果。区别在于这里的事件是服务端「已经发生的事」，客户端不能拒绝它们改变状态，只能在它们不合规矩时不应用、记下来。
+
+### 客户端为什么不能完全相信事件按序到
+
+规格保证：同一条连接里，事件按序号连续推送，不重不漏。可客户端收到的事件，不一定都来自同一条连接：
+
+- **断线重连。** 重连时客户端带上最后收到的序号，服务端从它后面补发。客户端如果拿错了序号（比如用了某个更早的值），就会再收到一遍已经处理过的事件。
+- **多条连接。** 同一个任务可以同时有好几条连接。React 开发模式的 StrictMode 会让 effect 先运行、清理、再运行一次，清理没写对时，两条连接会把事件喂进同一个状态。
+- **中间环节出错。** 代理、网关、客户端自己的代码都可能漏掉一个事件。
+
+`message.delta` 的处理是「追加」，同一个事件处理两次，文字就重复。所以每个事件先看序号：不大于 `lastSeq` 的是重复，直接忽略；大于 `lastSeq + 1` 的说明中间漏了，接着应用只会拼出错的内容，先不应用，标记 `needsResync`，由调用方从头补齐（1.11 实现补齐）。
+
+还有一种情况：服务端以后可能加新的事件类型。规格要求客户端忽略不认识的事件类型和字段。TypeScript 的类型只在编译时存在，网络上来的 JSON 是什么，运行时才知道，所以 `reduceRun` 要能接住一个类型声明里没有的事件。
+
+### 用类型挡住漏写
+
+迁移表的类型是 `Record<AgentEventType, readonly RunStatus[]>`，键必须覆盖所有事件类型。`applyEvent` 里的 `switch` 也没有 `default`，每个分支都要 `return`。这样做的好处是：规格哪天加了第 12 种事件，编译器会把要改的地方都指出来。
+
+做完「动手写」第 3 步以后可以亲手试一次：在自己的 `workspace/1.9/src/events.ts` 里，`AgentEvent` 的最后一项 `| Envelope<'run.cancelled', Record<string, never>>` 后面临时加一行 `| Envelope<'run.progress', { percent: number }>`（把原来行尾的分号挪到新行末尾），然后在仓库根目录做一次类型检查：
+
+```bash
+pnpm exec tsc -p workspace/1.9
+```
+
+```text title="运行输出（节选，行号以自己的文件为准）"
+workspace/1.9/src/runState.ts(83,7): error TS2741: Property '"run.progress"' is missing in type '{ 'run.started': "queued"[]; …' but required in type 'Record<"run.started" | … | "run.progress", readonly RunStatus[]>'.
+workspace/1.9/src/runState.ts(121,58): error TS2366: Function lacks ending return statement and return type does not include 'undefined'.
+```
+
+第一个说迁移表漏了新类型，第二个说 `applyEvent` 有一种事件没处理。试完把加的那一行删掉，分号放回原处。
+
+### 要不要用 XState 这类库
+
+XState 一类的状态机库提供了状态图的完整语义：嵌套状态、并行状态、定时转移、进入状态时启动和自动取消副作用，还能把状态机画成图来调试。本节的状态机用不上这些：6 个状态、平铺、所有转移都由服务端的事件触发，副作用（连接、重连）放在 1.11 的 Hook 里。一个纯函数加一张表就够了，而且测试只需要喂事件、看结果。
+
+需要多个层级的状态（比如连接状态里套着重连的几个阶段）、有大量定时转移，或者团队要靠可视化的状态图沟通时，再考虑引入这类库。
+
+## 动手写
+
+起始代码在 `src/runState.ts`：状态的类型和初始值已经写好，`reduceRun` 原样返回 state，三个判断函数都返回 `false`。
+
+状态里的工具调用：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/starter/src/runState.ts" region="tool-types"
+```
+
+整个任务的状态：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/starter/src/runState.ts" region="state"
+```
+
+- `messages`：每条助手回复一项。同一次模型回复的多段 `message.delta` 共用一个 `message_id`，按它拼接。
+- `toolCalls`：工具调用表，按到达顺序排。1.10 的工具卡片就是把它画出来。
+- `lastSeq`：已经应用的最后一个序号。1.11 重连时把它作为 `Last-Event-ID`。
+- `illegalEvents`：当前状态下不允许发生的事件，不应用，但记下来方便排查。
+
+要实现的部分：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/starter/src/runState.ts" region="starter"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.9" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.9" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（8 条）：
+  ✗ 按顺序应用一次任务的全部事件，得到正确的状态、文字、工具调用和输出
+  ✗ 重复的序号直接忽略，文字不会重复
+  ✗ 序号跳过时不应用这个事件，并标记 needsResync
+  ✗ 当前状态下不允许的事件被忽略并记进 illegalEvents，不抛错
+  ✗ 任务进入终态后，再来的事件都不生效
+  ✗ 不认识的事件类型只推进序号，其余不变
+  ✗ 只有任务结束后才能发送，没结束时才能取消
+  ✗ 等待确认期间只能批准正在等待的那个工具调用
+
+已满足的要求（1 条）：
+  ✓ 不修改传入的 state
+```
+
+「不修改传入的 state」已经满足，是因为起始代码什么都没改。下面分四步，每一步都能判题。
+
+### 第 1 步：把每种事件应用到状态上
+
+在 `reduceRun` 后面加一个 `applyEvent`，按事件类型返回新状态。先是任务状态、文字和工具调用的创建：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/examples/steps/step1/src/runState.ts" region="apply"
+```
+
+再是工具调用的后续进展，写在同一个 `switch` 里：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/examples/steps/step1/src/runState.ts" region="apply-tools"
+```
+
+三个辅助函数放在 `applyEvent` 后面：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/examples/steps/step1/src/runState.ts" region="helpers"
+```
+
+最后把 `reduceRun` 改成先推进 `lastSeq`，再交给 `applyEvent`：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/examples/steps/step1/src/runState.ts" region="reduce"
+```
+
+- 每个分支都返回新对象，数组也换成新数组：`[...messages, 新的]`、`messages.map(...)`。`{ ...state }` 只复制了一层，里面的数组还和旧 state 共用，在它上面 `push` 就改到了旧 state。
+- `message.completed` 用完整内容覆盖拼出来的文字：即使中间漏拼了几段，这里也能纠正。
+- 批准时 `arguments` 换成事件里的最终参数：用户可能改过参数（1.10）。
+- 判题会把每一步的 state 冻结（`Object.freeze`），在冻结的对象上 `push` 或赋值会直接报错。
+
+判题结果：9 条中满足 2 条，新满足「按顺序应用一次任务的全部事件，得到正确的状态、文字、工具调用和输出」。
+
+### 第 2 步：按序号去掉重复、发现缺口
+
+把 `reduceRun` 换成：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/examples/steps/step2/src/runState.ts" region="reduce"
+```
+
+两个判断的顺序不能换：重复的事件序号也「不等于 `lastSeq + 1`」，先判断缺口的话，重复的事件会被当成缺口，`needsResync` 被误标。
+
+发现缺口时返回的状态里，`lastSeq` 没有推进，缺口后面的事件也都会落进这个分支，直到调用方从头补齐。
+
+判题结果：9 条中满足 4 条，新满足的是：
+
+- 重复的序号直接忽略，文字不会重复
+- 序号跳过时不应用这个事件，并标记 needsResync
+
+### 第 3 步：用迁移表挡住不该发生的事件
+
+先把第一行的导入换成带上 `AgentEventType` 的版本：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/examples/steps/step3/src/runState.ts" lines="1-7"
+```
+
+在 `reduceRun` 前面加上「原理」里的迁移表 `ALLOWED`，再把 `reduceRun` 换成：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/examples/steps/step3/src/runState.ts" region="reduce"
+```
+
+- `ALLOWED[event.type]` 是 `undefined`，说明是不认识的事件类型：只推进序号。它也占了一个序号，不推进的话下一个事件会被当成缺口。
+- 当前状态不在允许的列表里：不应用，记进 `illegalEvents`，同样推进序号。不抛错：一个事件不合规矩，不该让整个页面崩掉。
+- `allowed` 的类型标成 `readonly RunStatus[] | undefined`：按类型声明，`ALLOWED[event.type]` 一定有值；这个标注提醒读代码的人，运行时它真的可能没有。
+
+判题结果：9 条中满足 7 条，新满足的是：
+
+- 当前状态下不允许的事件被忽略并记进 illegalEvents，不抛错
+- 任务进入终态后，再来的事件都不生效
+- 不认识的事件类型只推进序号，其余不变
+
+### 第 4 步：按钮能不能点
+
+把三个判断函数换成：
+
+```ts file="../../../../lessons/stage-1/1-9-run-state-machine/solution/src/runState.ts" region="guards"
+```
+
+- `canSend` 看的是「任务结束了没有」，不是「是不是 `running`」：`queued`、`waiting_approval` 时也不能发新任务，同一个会话同一时间只能有一个未结束的任务。
+- `canApprove` 要同时看任务和那个工具调用：任务在等确认，等的还得是这一个。等确认时任务被取消了，那个工具调用还停在 `waiting_approval`（`run.cancelled` 不改工具调用），只看工具调用的写法会让「批准」还能点。
+
+`reduceRun` 上方那段「起始版本：……」的说明已经过时，顺手删掉。
+
+判题结果：9 条全部满足，新满足的是：
+
+- 只有任务结束后才能发送，没结束时才能取消
+- 等待确认期间只能批准正在等待的那个工具调用
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 不修改传入的 state | 1 / 9 |
+| 第 1 步 | 按顺序应用全部事件 | 2 / 9 |
+| 第 2 步 | 重复的序号忽略；缺口标记 needsResync | 4 / 9 |
+| 第 3 步 | 非法事件忽略并记录；终态后不生效；不认识的类型只推进序号 | 7 / 9 |
+| 第 4 步 | 发送和取消的判断；批准的判断 | 9 / 9 |
+
+### 用录下的事件跑一遍
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.9 --mine" />
+
+示例脚本用那次真实任务录下的 8 个事件驱动 `reduceRun`，每一幕演示一个现象。参考答案的输出：
+
+```text title="运行输出"
+① 按顺序应用一次真实任务的 8 个事件
+    1 run.started            → status=running lastSeq=1 工具=无 文字=（无）
+    2 tool.requested         → status=running lastSeq=2 工具=save_note requested 文字=（无）
+    3 tool.approval_required → status=waiting_approval lastSeq=3 工具=save_note waiting_approval 文字=（无）
+    4 tool.approval_resolved → status=running lastSeq=4 工具=save_note approved 文字=（无）
+    5 tool.completed         → status=running lastSeq=5 工具=save_note completed 文字=（无）
+    6 message.delta          → status=running lastSeq=6 工具=save_note completed 文字=已保存
+    7 message.completed      → status=running lastSeq=7 工具=save_note completed 文字=已保存
+    8 run.completed          → status=completed lastSeq=8 工具=save_note completed 文字=已保存
+② 同一个事件收到两次（重连时的重复投递）
+   收到 1～6：status=running lastSeq=6 工具=save_note completed 文字=已保存
+   6 号再来一次：status=running lastSeq=6 工具=save_note completed 文字=已保存
+③ 漏了一个事件：收到 1～3 后直接来了 5
+   status=waiting_approval lastSeq=3 工具=save_note waiting_approval 文字=（无） needsResync
+④ 当前状态下不该发生的事件：等待确认时又来一个 run.started
+   status=waiting_approval lastSeq=4 工具=save_note waiting_approval 文字=（无） 非法事件 1 个
+   记下的非法事件：[{"seq":4,"type":"run.started","status":"waiting_approval"}]
+⑤ 任务结束后又来一段文字
+   status=completed lastSeq=9 工具=save_note completed 文字=已保存 非法事件 1 个
+⑥ 按钮能不能点
+   刚创建：发送 false，停止 true，批准 save_note false
+   等待确认：发送 false，停止 true，批准 save_note true
+   已完成：发送 true，停止 false，批准 save_note false
+```
+
+第 ① 幕能看出任务事件比模型事件多出来的部分：2 到 5 号是服务端在两次模型请求之间做的事，模型接口里没有它们。
+
+## 常见错误
+
+<Callout type="warning" title="页面同时显示「正在生成」和错误提示">
+  用了几个各管一摊的布尔值，某个事件把 `isLoading` 改回了 `true`，`isError` 却没人清。改成一个 `status` 字段，由 `reduceRun` 按迁移表改它。`node examples/flags-vs-status.ts` 的第 ① 幕就是这个现象。
+</Callout>
+
+<Callout type="warning" title="判题报「改动了传入的 state」，或者列表、effect 没跟着变">
+  在旧的 state 上 `push`、直接给字段赋值。`{ ...state }` 只复制一层，`messages`、`toolCalls` 还是原来的数组。顶层对象是新的，用 `useReducer` 的组件照样会重新渲染；出问题的是拿这些数组做引用比较的地方：用 `memo` 包起来、只接收 `messages` 的子组件，把 `messages` 写进依赖的 effect，都会以为它没变。旧的 state 也被悄悄改掉了。每一层都要换成新的对象和数组。
+</Callout>
+
+<Callout type="warning" title="重连之后，同一段文字出现了两遍">
+  没有按序号去重，补发的事件又追加了一次。`event.seq <= state.lastSeq` 时直接返回原来的 state。
+</Callout>
+
+<Callout type="warning" title="点了停止，任务显示已取消，后面还在冒字">
+  只改了 `status`，没有挡住终态之后的事件。终态不在迁移表的任何一行里，`run.cancelled` 之后的 `message.delta` 会被忽略。
+</Callout>
+
+<Callout type="warning" title="收到一个意外的事件，整个页面白屏">
+  在 reducer 里对非法迁移 `throw`，异常一路抛到渲染，页面崩掉。不合规矩的事件忽略、记进 `illegalEvents`，界面照常显示。
+</Callout>
+
+<Callout type="warning" title="等待确认时，用户还能发送下一个问题">
+  `canSend` 写成了 `status !== 'running'`。`queued`、`waiting_approval` 也是未结束的状态，只有三个终态才能发送。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一次任务里，模型先要调用 save_note，用户批准后工具执行成功，模型再回复「已保存」。下面哪个说法正确？"
+  options={['浏览器会收到两次 finished 模型事件，每次模型回复结束各一次', '任务事件和模型事件一一对应，只是 Agent 服务把它们改了名字', '任务事件里有两次模型请求之间发生的事，如 tool.completed', '浏览器应该直接请求模型接口，用模型事件自己拼出 tool.requested 这些任务事件']}
+  answer={3}
+  explanation="模型事件只描述一次模型请求，浏览器看不到；任务事件记录整个任务，包括服务端在两次请求之间执行工具、等用户确认（tool.approval_resolved、tool.completed）。最容易选错的是第一项：finished 是模型事件，只在服务端出现，浏览器收到的是 run.completed 这样的任务事件。"
+/>
+
+<Quiz
+  type="single"
+  question="state.lastSeq 是 5，这时收到序号为 7 的 message.delta。reduceRun 应该怎么做？"
+  options={['照常追加文字，lastSeq 改成 7：文字能接上，少的那段以后会补发', '当作重复事件忽略，lastSeq 保持 5', '抛出异常，让页面提示「序号不连续」并停止显示', '不应用这个事件，标记 needsResync，lastSeq 保持 5']}
+  answer={4}
+  explanation="中间漏了 6 号，接着应用只会拼出错的内容，所以先不应用，等调用方从头补齐。最容易选错的是第一项：文字看起来能接上，但 6 号里的那段已经永远丢了。"
+/>
+
+<Quiz
+  type="single"
+  question="处理 `message.delta` 的分支写成：`const next = { ...state, lastSeq: event.seq }; next.messages.push(新消息); return next;`。它有什么问题？"
+  options={['没有问题：next 是展开出来的新对象，push 改的只是 next 自己的那个数组', 'next.messages 和 state.messages 是同一个数组，push 改到了传入的 state', 'lastSeq 应该在 push 之后再改，否则序号和内容会对不上', 'message.delta 不该改 messages，文字只在 message.completed 时写入']}
+  answer={2}
+  explanation="展开运算符只复制一层，next.messages 还指向原来的数组，传入的 state 被改了。顶层对象是新的，useReducer 照样会重新渲染；出问题的是那些拿 messages 数组做比较的地方：用了 memo 的子组件、把它写进依赖的 effect 会以为没变，还拿着旧 state 的代码看到的内容也被悄悄改掉了。要写成 messages: [...state.messages, 新消息]。"
+/>
+
+<Quiz
+  type="single"
+  question="任务处在 waiting_approval，这时收到一个 message.delta。按本节的迁移表，结果是什么？"
+  options={['追加文字，状态保持 waiting_approval：文字和确认可以同时进行', '先把状态改回 running，再追加文字，替服务端补上漏掉的那次转移', '不应用，记进 illegalEvents，lastSeq 推进到这个事件的序号', '标记 needsResync：状态对不上，说明中间漏了事件']}
+  answer={3}
+  explanation="message.delta 只允许在 running 时出现。它的序号是连续的，所以不是缺口，只是当前状态下不该发生：不应用、记下来、推进序号。最容易选错的是第二项：客户端不替服务端「补」一个没发生的转移。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些状态下 canSend 应该返回 false？"
+  options={['queued', 'running', 'waiting_approval', 'cancelled', 'failed']}
+  answer={[1, 2, 3]}
+  explanation="同一个会话同一时间只能有一个未结束的任务，queued、running、waiting_approval 都是未结束。cancelled 和 failed 是终态，可以发起新任务。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端新加了一种事件 run.progress，客户端的代码还没更新。reduceRun 收到它时应该怎么做？"
+  options={['只推进 lastSeq，其余不变', '抛出异常，提醒升级客户端', '不推进 lastSeq，直接忽略', '记进 illegalEvents']}
+  answer={1}
+  explanation="规格要求客户端忽略不认识的事件类型。它也占了一个序号，不推进的话下一个事件会被误判为缺口。它不是「当前状态下不该发生」，所以不算非法事件。"
+/>
+
+<Quiz
+  type="single"
+  question="下面哪种情况，最值得考虑引入 XState 这类状态机库？"
+  options={['状态有 6 个、平铺，所有转移都由服务端的事件触发', '想把 reducer 写成纯函数，方便只喂事件、看结果来测试', '状态多层嵌套、有大量定时转移，团队要靠状态图沟通', '想把所有非法迁移记下来，出问题时方便排查']}
+  answer={3}
+  explanation="嵌套状态、定时转移、可视化是这类库的长处。本节的状态平铺、转移都由事件触发，一个纯函数加一张表就够了；纯函数和记录非法迁移自己写也很直接。"
+/>
+
+## 练习
+
+在 `workspace/1.9/src/runState.ts` 里按「动手写」实现 `reduceRun` 和三个判断函数。判题会检查 9 条要求：
+
+- 按顺序应用一次任务的全部事件，得到正确的状态、文字、工具调用和输出
+- 不修改传入的 state
+- 重复的序号直接忽略，文字不会重复
+- 序号跳过时不应用这个事件，并标记 needsResync
+- 当前状态下不允许的事件被忽略并记进 illegalEvents，不抛错
+- 任务进入终态后，再来的事件都不生效
+- 不认识的事件类型只推进序号，其余不变
+- 只有任务结束后才能发送，没结束时才能取消
+- 等待确认期间只能批准正在等待的那个工具调用
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.9" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.9" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.9" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值。说明里写着「这一条依赖『按顺序应用一次任务的全部事件』先满足」的，先把第一条改对。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `RunState` 加一个 `lastEventAt`，记下最后一个事件的 `at`。想一想：重复的事件和缺口后面的事件，应不应该更新它？
+2. 把 `RunState` 改成按 `status` 区分的联合类型，让 `error` 只在 `failed` 时存在、`output` 只在 `completed` 时存在。对比改之前，`applyEvent` 里哪些写法会被编译器拦下来。
+
+## 小结
+
+- 模型事件描述一次模型请求，只在服务端；任务事件描述整个任务，带序号，浏览器通过 Agent 服务的事件流拿到。
+- 几个布尔值能组合出不存在的状态。用一个 `status` 字段，转移由事件触发，规则写成一张表。
+- `reduceRun` 是纯函数：每一层都返回新的对象和数组，不修改传入的 state。
+- 序号不大于 `lastSeq` 的是重复，忽略；跳过序号的是缺口，不应用、标记 `needsResync`。
+- 当前状态下不允许的事件不应用、记进 `illegalEvents`、不抛错；终态之后什么都不再生效；不认识的类型只推进序号。
+- 按钮能不能点由状态推出来：发送看任务是否结束，批准看是否正在等这一个工具调用。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'TypeScript 手册：可辨识联合（Discriminated unions）', href: 'https://www.typescriptlang.org/docs/handbook/2/narrowing.html#discriminated-unions' },
+    { title: 'TypeScript 手册：Record<Keys, Type>', href: 'https://www.typescriptlang.org/docs/handbook/utility-types.html#recordkeys-type' },
+    { title: 'React 文档：用 reducer 整合状态逻辑', href: 'https://react.dev/learn/extracting-state-logic-into-a-reducer' },
+    { title: 'React 文档：更新 state 中的数组', href: 'https://react.dev/learn/updating-arrays-in-state' },
+    { title: 'MDN：Object.freeze()', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Object/freeze' },
+    { title: 'Stately 文档：XState', href: 'https://stately.ai/docs/xstate' },
+  ]}
+/>

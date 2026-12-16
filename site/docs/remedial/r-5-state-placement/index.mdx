@@ -1,0 +1,548 @@
+---
+lesson: 'R.5'
+language: react
+goals:
+  - 判断一份数据该放在哪里：服务端数据、派生值、URL、组件自己、公共父组件、Context、外部 store
+  - 说清 Context 的值变了哪些组件会渲染，判断拆分 Context、分开状态与操作、children 传入各自解决什么、代价是什么
+  - 写出一个约 30 行的外部 store，用 useSyncExternalStore 订阅，selector 返回新对象也不会无限渲染
+  - 说清 getSnapshot 为什么必须返回缓存值、什么时候要传 getServerSnapshot、store 的更新为什么不能放进过渡
+prerequisites:
+  - 'R.3'
+  - 'R.4'
+---
+
+## 为什么需要
+
+0.4 React 自测里「状态放在哪里」这类题错了，来这里。最常见的错法有三种，都不报类型错误，页面也能用：
+
+- 把共享状态全塞进一个 Context。输入一个字，读这个 Context 的组件全部重新渲染，包括只用了「全部已读」按钮的工具栏。
+- 自己写 store，selector 写成 `(state) => ({ total, chats })`。页面白屏，控制台报 `Maximum update depth exceeded`。
+- 把筛选结果另存一份 state。来了新消息，未读数变了，列表上的数字没变。
+
+这一节用同一个会话列表页写三版：状态提升、Context、外部 store。页面有搜索框、会话列表、未读数、会话详情、工具栏和页脚，共享三份状态：搜索词、选中项、各会话的未读数。页面组件已经写好，每个区块都显示自己的渲染次数，三版只改状态那一部分。哪一版让谁多渲染了，在页面上直接看得到。
+
+后面的流式对话客户端（1.14）要在多个组件之间共享任务状态、消息和工具调用，用的就是这里的判断和写法。渲染慢了怎么量、`memo` 什么时候有用，在 R.7 讲。
+
+## 原理
+
+### 先判断它该不该当成共享状态
+
+<Figure
+  name="remedial/r-5-state-placement/placement-decision"
+  alt="决策流程图：左列自上而下六个判断，右列是每个判断答「是」时的放法。从服务端取来的？是则属于服务端数据，交给请求缓存库，5.4 讲。能由别的数据算出来？是则不存，渲染时算，例如筛选结果、未读总数。要能分享链接、刷新后还在？是则放进 URL 查询参数。只有一个组件用？是则用组件自己的 useState。读它的组件离得近？是则提升到最近公共父组件，即本节第 1 版。很少变，或读它的组件都要跟着变？是则用 Context，本节第 2 版，按数据拆开。最后一个判断答否，落到外部 store 加 selector，本节第 3 版。右下角说明三种共享方式的代价：状态提升让父组件以下整棵子树跟着渲染；Context 让读它的组件全部渲染，要按数据拆开；外部 store 的订阅和比较要自己写，或者交给库。"
+  caption="图 1　从上往下问，第一个答「是」的地方就是它的位置"
+/>
+
+图 1 的前三问先把「不是状态」或「不归这里管」的数据分出去：
+
+- **服务端数据**是另一类东西。会话列表在真实产品里来自接口，它要缓存、过期、重新请求、和别的请求去重，这些和「放在哪个组件」不是一回事，在 5.4 讲。本节的会话数据写死在 `model.ts` 里，未读数在本地改，只为了专心讲归属。
+- **能算出来的就不存。** 筛选结果由会话和搜索词算出，未读总数由各会话的未读数算出，渲染时算就行。另存一份就得手动保持同步，忘了一处就出错，常见错误里有例子。React 文档把这条列为组织状态的原则之一（见延伸阅读「避免冗余的 state」）。
+- **要能分享、刷新后还在的**放进 URL 的查询参数。比如想把「搜索词」带进链接发给同事，它就该由路由读写，组件只是读。本节不做这一步，练习的选做题可以试。
+
+剩下的才是要选放法的共享状态。本节的三份状态被六个区块里的五个读，跨了好几层，变化也频繁，三种放法都说得通，正好用来比代价。
+
+页面组件和数据函数已经写好，学习者不用改。和本节有关的约定只有两条：
+
+- `model.ts` 里的函数不修改传入的数组，没变化时原样返回同一个数组。比如给已经是 0 未读的会话 `markRead`，返回的还是原来那个数组。后面靠引用判断「没变」，就依赖这一条。
+- 每个区块在函数体里调用 `countRender(名字)` 记下自己被调用了几次，并显示在右上角。示例页和判题都读这个数字。示例页没有包 `StrictMode`，因为开发模式下它会把每次渲染多调用一遍组件函数（R.3 讲过），数字就成了实际的两倍。
+
+### 状态提升：最简单，代价是整棵子树一起渲染
+
+第 1 版把三份状态放在页面组件 `LiftedPage` 里，派生值在渲染时算，再用 props 往下传：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/lifted/LiftedPage.tsx" region="lifted-state"
+```
+
+这是 React 默认的共享方式，代码最直接，数据从哪来一眼看得到。代价是 `LiftedPage` 每次 state 变化都重新渲染，它渲染出的所有区块都跟着渲染，包括什么数据都不用的页脚：父组件渲染时子组件也渲染，R.3 讲过。在示例页的「状态提升」版里依次输入「周」、点「前端周会」、让「产品评审」来一条消息，六个区块的次数都是 4（挂载 1 次，三次操作各 1 次）。
+
+页面小的时候这不是问题。组件多了、某个区块渲染很贵时，有两条路：把不读这些状态的部分移到状态所在组件的外面，作为 children 或别的 props 传进来；或者给子组件包 `memo`。`memo` 的适用条件在 R.7 讲。
+
+### Context：值换了，读它的组件全部渲染
+
+第 2 版把状态放进 Provider，区块用 Hook 读。先看 Context 的规则：Provider 收到的 `value` 和上一次用 `Object.is` 比较，不同就让所有调用了 `useContext` 读这个 Context 的组件重新渲染。读的是 value 里的哪个字段，React 不管；给读它的组件包 `memo` 也挡不住（React 文档 useContext 的 Caveats 一节）。
+
+下面的示例用几个最小的组件试了四种组织方式，每一幕只做一次更新，打印这次更新里渲染了谁：
+
+```bash
+cd lessons/remedial/r-5-state-placement
+node examples/context-scope.mjs
+```
+
+```text title="运行输出"
+① 一个 Context：改搜索词，渲染了：搜索框、未读数、工具栏
+② 拆开但 value 是新对象：改未读数，渲染了：搜索框、未读数
+③ 拆开且 value 稳定：改搜索词，渲染了：搜索框
+④ Provider 里直接写子组件：改搜索词，渲染了：搜索框、页脚
+   同样的组件作为 children 传进来：改搜索词，渲染了：搜索框
+```
+
+第 ① 幕把全部状态和操作放进一个 Context，value 已经用 `useMemo` 包好：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/context-scope.mjs" region="single"
+```
+
+只改了搜索词，可 value 是包含 `query` 的新对象，未读数和只用操作的工具栏也渲染了。`useMemo` 只能保证「依赖没变时不换对象」，依赖里任何一项变了，整个对象都会换。
+
+<Figure
+  name="remedial/r-5-state-placement/context-rerender"
+  alt="对比图：顶部事件 setQuery('周')，只有 query 变了。左列是一个 Context，value 里有 query、selectedId、conversations、actions，value 换了，读它的组件全部渲染：搜索框、会话列表、未读数、会话详情、工具栏都标红表示重新渲染，页脚不读 Context、作为 children 传入，标绿表示没有渲染。右列按数据拆成 Query、SelectedId、Conversations、Actions 四个 Context，只有 Query 的 value 换了，只有搜索框和会话列表标红，未读数、会话详情、工具栏、页脚都标绿。底部说明：拆开以后还要保证 value 稳定，value 写成对象字面量时每次渲染都是新对象；原始值直接传，对象用 useMemo 或 useReducer 的 dispatch 保持同一个引用。"
+  caption="图 2　输入一个字时，两种组织方式各让谁重新渲染"
+/>
+
+减少多余渲染的手段有三种，各有代价：
+
+**按数据拆开。** 一份数据一个 Context，组件只订阅自己读的那几份。第 ② 幕说明光拆开还不够：搜索词那个 Context 的 value 写成了对象字面量，Provider 每渲染一次它就是新对象，改未读数时搜索框也渲染了：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/context-scope.mjs" region="split-unstable"
+```
+
+拆开的代价：Provider 一层套一层；读几份数据就要调几个 Hook；粒度最细也只到「一个 Context 一份数据」。本节的会话数组是一份数据，哪个会话来了消息，读会话数组的组件全部渲染。示例页 Context 版里，来消息时会话详情也渲染了，虽然它显示的那个会话没变。
+
+**状态和操作分开。** 操作函数单独放一个 Context，value 从挂载起就不再换，只用操作的组件（工具栏）不会因为状态变化而渲染。第 ③ 幕就是拆开、每个 value 都稳定的写法：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/context-scope.mjs" region="split-stable"
+```
+
+代价：操作函数必须不依赖渲染时的 state，否则 value 稳定了，函数里读到的却是旧值（R.4 讲的过期闭包）。用 `useReducer` 的 `dispatch`，或者只用函数式更新的 setter，都能满足这一点。
+
+**children 作为 props。** 第 ④ 幕的 Provider 自己写出了页脚，Provider 的 state 一变，页脚跟着渲染；同样的页脚由上层创建、作为 children 传进来，就不渲染：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/context-scope.mjs" region="children"
+```
+
+children 是上层渲染时创建的元素，Provider 重新渲染时拿到的还是同一个元素对象，React 就跳过它，只有其中读到变化值的消费者单独渲染。代价是结构要写在 Provider 外面，Provider 没法再给子组件传 props。本节的 `ContextPage` 就是这样写的，区块元素在它里面创建，作为 children 交给 Provider：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/context/ContextPage.tsx" region="page"
+```
+
+React 文档对 value 稳定性的说法见 useContext 的「Optimizing re-renders when passing objects and functions」：value 是新对象，读它的组件就要重新渲染；用 `useMemo`、`useCallback` 包起来以后，底层数据没变就不必渲染。
+
+### 外部 store：每个组件只订阅自己选的那一份
+
+Context 的粒度停在「一个 value」。要更细，就让组件自己订阅：状态放在 React 外面的一个对象里，它提供读当前状态、改状态、订阅变化三个方法；组件用 `useSyncExternalStore(subscribe, getSnapshot)` 接上它。示例里的 store 只有十几行：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/store-snapshot.mjs" region="mini-store"
+```
+
+React 对每个用了 `useSyncExternalStore` 的组件分别做三件事：渲染时调用 `getSnapshot` 拿值；用 `subscribe` 注册一个回调；store 通知变化时，再调用一次 `getSnapshot`，用 `Object.is` 和上一次的结果比较，不同才让这个组件重新渲染。只要每个组件的 `getSnapshot` 只选出自己要的那部分，粒度就落到了组件上。本地 react-dom 的源码里，这段判断在 `checkIfSnapshotChanged` 和 `forceStoreRerender` 两个函数中。
+
+麻烦也出在这次比较上。下面的示例让同一个组件用三种 `getSnapshot` 读 store，挂载一次，再只改一个它不关心的字段 `query`：
+
+```bash
+node examples/store-snapshot.mjs
+```
+
+```text title="运行输出（第 ①②③ 幕）"
+① 每次返回新对象：渲染 55 次后抛出：Maximum update depth exceeded
+   React 先报的错：The result of getSnapshot should be cached to avoid an infinite loop
+② 按状态缓存：挂载渲染 1 次；只改 query 后又渲染 1 次
+③ 按状态缓存，再比较选出的内容：挂载渲染 1 次；只改 query 后又渲染 0 次
+```
+
+第 ① 幕的 `getSnapshot` 每次都返回一个新对象：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/store-snapshot.mjs" region="uncached"
+```
+
+开发模式下，React 渲染时会连着调用两次 `getSnapshot`，两次结果用 `Object.is` 比较不相等，就用 `console.error` 报出 `The result of getSnapshot should be cached to avoid an infinite loop`（只报一次，之后不再多调用）。接着，组件提交后 React 再检查一次快照，又是新对象，于是安排重新渲染；渲染完再检查，还是新对象……嵌套更新超过上限后抛出 `Maximum update depth exceeded`，整棵树被卸载，页面白屏。
+
+修法分两层，对应图 3 的两个虚线框：
+
+<Figure
+  name="remedial/r-5-state-placement/snapshot-cache"
+  alt="流程图：React 调用 getSnapshot()，时机是渲染时和 store 通知变化后。第一个判断在标着「第 3 步：按状态缓存」的虚线框里：状态和 selector 都没换？是则返回上次的结果，同一个引用。否则计算 next = selector(state)，可能是新对象。第二个判断在标着「第 4 步：比较内容」的虚线框里：isEqual(上次的结果, next)？是则仍返回上次的结果，内容没变引用也不变。否则记下并返回 next，引用变了，组件重新渲染。底部说明：React 用 Object.is 和上一次比较，不同就重新渲染；开发模式下多调用一次比较，两次结果不同就报 The result of getSnapshot should be cached to avoid an infinite loop；每次都返回新对象时几十次后抛出 Maximum update depth exceeded。"
+  caption="图 3　getSnapshot 的两层缓存：只有走到最下面一格，组件才重新渲染"
+/>
+
+- **第一层：状态没换，就返回上次的结果。** store 的每次修改都换一个新的状态对象，状态对象没换，选出的东西就不可能变。第 ② 幕这样写，死循环没了，但状态一换（哪怕换的是 `query`），selector 又算出一个新对象，组件还是渲染了一次：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/store-snapshot.mjs" region="cached-by-state"
+```
+
+- **第二层：选出的内容没变，仍返回旧的引用。** 第 ③ 幕在状态换了以后，再比较一次选出的内容，相等就把上次的对象交回去，`Object.is` 判为相等，组件不渲染：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/store-snapshot.mjs" region="cached-with-equal"
+```
+
+示例里的比较写死了字段；第 4 步会把它做成参数 `isEqual`，由使用的地方传进来，比如对 `{ total, chats }` 这种对象做浅比较。React 文档 useSyncExternalStore 的「Troubleshooting」一节讲的是同一件事：数据没变时，`getSnapshot` 要返回上一次的那个对象。
+
+### 服务端渲染：要第三个参数
+
+服务端渲染时没有订阅和更新，`useSyncExternalStore` 只读第三个参数 `getServerSnapshot`。不传它，本地 react-dom 的服务端实现直接抛错：
+
+```text title="运行输出（第 ④ 幕）"
+④ 没传 getServerSnapshot：抛出 Missing getServerSnapshot, which is required for server-rendered content. Will revert to client rendering.
+④ 传了 getServerSnapshot：输出 <p>未读 6</p>
+```
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/store-snapshot.mjs" region="server"
+```
+
+客户端注水（hydration，把服务端输出的 HTML 接管成可交互的页面）时，React 同样先用 `getServerSnapshot` 渲染，保证和服务端输出一致；不传会报同一句错。React 文档要求服务端和客户端的这个快照相同。
+
+还有一件事要注意：store 如果是模块顶层的一个对象，服务端进程里所有请求共用它，一个用户的请求改了它，下一个请求就会看到。本节的 `StorePage` 在组件里创建 store，再用 Context 传下去。Context 里放的是 store 对象本身，它从挂载到卸载都不换，读它不会引起渲染；状态变化仍然通过订阅按组件分发。Zustand 的 Next.js 指南也是这样建议的（见延伸阅读）。这样每个页面实例一份 store，判题的每个用例也拿到各自的一份：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/store/StorePage.tsx" region="store-context"
+```
+
+### 并发渲染下的撕裂，和 store 更新的优先级
+
+并发渲染时，React 可以把一次低优先级的渲染（过渡，R.6 讲）切成几段，中间让出主线程。如果组件直接读一个可变的外部变量，让出期间这个变量被改了，先渲染的组件和后渲染的组件就会显示同一份数据的两个版本，这叫撕裂（tearing，见延伸阅读里 React 18 工作组的讨论）。
+
+`useSyncExternalStore` 用两个办法避免它：
+
+- **提交前再核对一遍。** 低优先级的渲染做完、还没提交到页面之前，React 把这次渲染里每个组件读到的快照用 `getSnapshot` 重新取一遍比较。有对不上的，就丢掉这次结果，改成一口气、不让出主线程地重新渲染一遍，保证页面上只出现同一个版本。React 文档 useSyncExternalStore 的 Caveats 里也写了：过渡期间 store 被改，这次更新会退回成阻塞式的。（react-dom 源码里对应 `isRenderConsistentWithExternalStores`。）
+- **store 的更新一律按同步优先级。** store 通知变化引起的重新渲染，React 总是按同步优先级安排：和点击、输入这类紧急更新一样，马上渲染、中途不让出，也不能被别的更新打断。（源码里 `forceStoreRerender` 固定用 `SyncLane`；lane 是 React 内部给更新标优先级的位标记。）
+
+第二条的后果：store 的更新没法放进过渡。下面第 ⑤ 幕在 `startTransition` 里同时改组件 state 和 store，store 的新值在下一轮微任务里就到了页面上，组件 state 要等过渡在之后的宏任务里完成：
+
+```js file="../../../../lessons/remedial/r-5-state-placement/examples/store-snapshot.mjs" region="priority"
+```
+
+```text title="运行输出（第 ⑤ 幕）"
+⑤ 挂载后：组件 state=0，store unread=6
+   过渡里同时改两处，一轮微任务后：组件 state=0，store unread=7
+   再过一个宏任务：组件 state=1，store unread=7
+```
+
+所以，由 store 数据驱动的一大块渲染，套上 `startTransition` 也不会变成可以被打断的低优先级渲染。React 文档还提醒，不要根据 store 的值让渲染挂起（Suspense），因为它的更新不能标成过渡，会直接退回到最近的 Suspense 占位。
+
+### 状态库替你做了什么
+
+Zustand 这类库的核心就是上面这些，再加一些方便的东西。以 Zustand 5 的源码和文档为准：
+
+- `create` 返回一个绑定好 store 的 Hook；`useStore(api, selector)` 内部就是 `useSyncExternalStore(api.subscribe, () => selector(api.getState()), () => selector(api.getInitialState()))`，服务端快照取初始状态。
+- 默认不缓存 selector 的结果。selector 返回新对象或新数组时，迁移到 v5 的文档写明会无限循环、报 `Maximum update depth exceeded`，改法是包一层 `useShallow`：它用一个 ref 记住上次的结果，浅比较相等就返回旧引用，相当于图 3 的第二层。要自定义相等比较，用 `zustand/traditional` 的 `createWithEqualityFn`，它基于 `use-sync-external-store` 包的 `useSyncExternalStoreWithSelector`，需要另装这个包。
+- `setState` 默认把传入的部分状态浅合并进去；新旧状态 `Object.is` 相等时不通知订阅者；订阅回调能拿到新旧两份状态。
+- 中间件：`persist` 把状态存起来，刷新页面后还在；`devtools` 接上 Redux DevTools 扩展；另有 `immer`、`redux`、`combine`、`subscribeWithSelector`。
+
+本节自己写的 store 只覆盖了订阅、selector 和相等比较，没有合并、中间件和调试工具。项目里用库，原理不变：selector 只选自己要的，返回对象时要配相等比较，服务端每个请求一份 store。
+
+## 动手写
+
+要改的只有三个文件，每版一个，其余都已写好：
+
+```text
+workspace/R.5/src/
+  lifted/LiftedPage.tsx            第 1 版：要改
+  context/ConversationContext.tsx  第 2 版：要改
+  context/ContextPage.tsx          Context 版的页面，不用改
+  store/conversationStore.ts       第 3 版：要改
+  store/StorePage.tsx              store 版的页面，不用改
+  store/shallowEqual.ts            浅比较，不用改
+  model.ts                         数据和纯函数，不用改
+  components.tsx                   各区块的组件，不用改
+  renderLog.ts                     渲染计数，不用改
+  App.tsx                          示例页的版本切换，不用改
+```
+
+起始代码里三版都能显示初始数据，但操作什么也不做。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.5" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（7 条）：
+  ✗ 状态提升版：搜索、选中、来消息、全部已读后，列表、未读数和详情都正确
+  ✗ Context 版：搜索、选中、来消息、全部已读后，列表、未读数和详情都正确
+  ✗ store 版：搜索、选中、来消息、全部已读后，列表、未读数和详情都正确
+  ✗ Context 版：状态变化时，没用到这份数据的组件不重新渲染
+  ✗ store 版：组件只在自己选取的数据变了时才重新渲染
+  ✗ store 版：selector 每次返回新对象也不会无限渲染
+  ✗ store 版：取消订阅后不再收到通知，其他订阅者不受影响
+
+已满足的要求（1 条）：
+  ✓ store 版：服务端渲染时输出初始状态
+```
+
+「服务端渲染」已经满足，是因为起始的 `useStore` 只在渲染时读一次 store，根本没用 `useSyncExternalStore`。第 3 步接上它的时候，这一条要继续满足。
+
+### 第 1 步：状态提升
+
+起始的 `LiftedPage` 把数据写死成初始值，操作都是空函数：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/starter/src/lifted/LiftedPage.tsx" region="starter"
+```
+
+先把文件开头的两段导入换成下面这样，加上 `useState` 和后面要用的几个数据函数：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/lifted/LiftedPage.tsx" region="imports"
+```
+
+再把整个 `LiftedPage` 换成下面两段。第一段放状态和由它们算出的值，第二段把它们交给各区块：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/lifted/LiftedPage.tsx" region="lifted-state"
+```
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/lifted/LiftedPage.tsx" region="lifted-render"
+```
+
+- 只存三份状态。`visible`、`selected`、`summary` 每次渲染时重新算，永远和状态一致。
+- `select` 一次改两份状态，同一个事件里的两次 `set` 会合并成一次渲染（R.3）。
+- 改会话数组都用函数式更新，`setConversations(markAllRead)` 是把函数本身传进去，React 把当前数组交给它。
+- 详情从全部会话里找选中项，不从筛选后的 `visible` 里找：选中的会话被搜索词筛掉了，选中项也不能丢。
+
+判题结果：8 条中满足 2 条，新满足「状态提升版：搜索、选中、来消息、全部已读后，列表、未读数和详情都正确」。
+
+### 第 2 步：Context 版
+
+`ContextPage` 里的区块是这样读数据的，四个 Hook 的名字和类型就是 `ConversationContext.tsx` 要提供的接口：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/context/ContextPage.tsx" region="consumers"
+```
+
+起始代码只有一个 Context，值写死成初始状态。把 `ConversationContext.tsx` 整个换成下面五段。先是导入：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/context/ConversationContext.tsx" region="imports"
+```
+
+状态更新集中在一个 reducer 里。选中会话时，选中项和未读数在同一次更新里一起改：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/context/ConversationContext.tsx" region="reducer"
+```
+
+一份数据一个 Context，操作单独一个。默认值用 `undefined` 表示「外面没有 Provider」：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/context/ConversationContext.tsx" region="contexts"
+```
+
+Provider 把状态的三个字段分别交给三个 Context。搜索词和选中项是原始值，会话数组只在 reducer 真的改了它时才换引用，都不用再包；操作对象只依赖 `dispatch`，用 `useMemo` 包一次，之后一直是同一个对象：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/context/ConversationContext.tsx" region="provider"
+```
+
+`useMemo` 的依赖数组是空的，因为 `dispatch` 本身从不改变，`react-hooks` 的 lint 规则也知道这一点，不会要求把它写进依赖。[React 19 起](https://react.dev/reference/react/createContext#provider)可以直接把 Context 当作 Provider 渲染（`<ActionsContext value={actions}>`），不必写 `.Provider`。
+
+最后是四个 Hook，外面没有 Provider 时给出明确的报错：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/context/ConversationContext.tsx" region="hooks"
+```
+
+判题结果：8 条中满足 4 条，新满足的是：
+
+- Context 版：搜索、选中、来消息、全部已读后，列表、未读数和详情都正确
+- Context 版：状态变化时，没用到这份数据的组件不重新渲染
+
+不用 reducer、改用三个 `useState` 加 `useMemo` 包好的操作对象，也能通过；只要每个 Context 的 value 只在自己的数据变了时才换。
+
+### 第 3 步：外部 store，先做到不死循环
+
+`StorePage` 的区块这样选数据。搜索框、列表、详情选出的都是原始值或者数组里原有的对象；未读数选出的是 `unreadSummary` 算出的新对象 `{ total, chats }`，并传了 `shallowEqual` 作为比较函数：
+
+```tsx file="../../../../lessons/remedial/r-5-state-placement/solution/src/store/StorePage.tsx" region="select-derived"
+```
+
+`conversationStore.ts` 里，`createConversationStore` 已经写好，它用 `createStore` 建一个 store，再配上四个操作。要写的是 `createStore` 和 `useStore`。先在文件第一行加上导入：
+
+```ts file="../../../../lessons/remedial/r-5-state-placement/solution/src/store/conversationStore.ts" lines="1"
+```
+
+然后把 `// region starter` 和 `// endregion starter` 之间的内容（`Store` 接口、`createStore`、`useStore`）换成下面两段。先是 store 本身：
+
+```ts file="../../../../lessons/remedial/r-5-state-placement/solution/src/store/conversationStore.ts" region="store"
+```
+
+- 监听函数放在 `Set` 里，`subscribe` 返回的函数只删自己那一个。
+- `setState` 收的是「由旧状态算新状态」的函数，新状态必须是新对象。直接改旧对象的字段，`getState` 返回的还是同一个引用，React 比较时认为没变，页面不会更新。
+
+再是 `useStore`，先只做图 3 的第一层：
+
+```ts file="../../../../lessons/remedial/r-5-state-placement/examples/steps/step3/src/store/conversationStore.ts" region="use-store"
+```
+
+- 缓存放在 `useRef` 里，跟着组件实例走。缓存的键是「状态对象 + selector」：区块里的 selector 都是写在组件里的箭头函数，每次渲染都是新函数，换了 selector 就要重新算。同一次渲染里 React 连调两次 `getSnapshot`，第二次就命中缓存。
+- `subscribe` 直接用 store 上的方法，它在 store 创建时定下，之后不变。`subscribe` 每次渲染都换的话，React 会每次都退订再重新订阅（React 文档 Caveats 第二条）。
+- 第三个参数传同一个 `getSnapshot`：store 跟着页面创建，服务端读到的就是这一份的初始状态。
+- `isEqual` 这一步还用不上，`void isEqual;` 让 lint 不报「声明了没用」，下一步就删掉。
+
+判题结果：8 条中满足 7 条。剩下的一条说明了原因：
+
+```text title="判题输出（第 3 步，节选）"
+没满足的原因：
+  ✗ store 版：组件只在自己选取的数据变了时才重新渲染
+    说明：输入搜索词：只有搜索词变了，只有搜索框和会话列表应该重新渲染。未读数也渲染了的话：它的 selector 每次返回新对象 { total, chats }，要用传入的 isEqual 判断内容没变，返回上一次的结果
+    期望：
+      [
+        "搜索框",
+        "会话列表",
+      ]
+    实际：
+      [
+        "搜索框",
+        "会话列表",
+        "未读数",
+      ]
+```
+
+### 第 4 步：选出的内容没变，就不渲染
+
+把 `useStore` 整个换成下面这段，加上图 3 的第二层：
+
+```ts file="../../../../lessons/remedial/r-5-state-placement/solution/src/store/conversationStore.ts" region="use-store"
+```
+
+状态换了以后，用 `isEqual` 比较上次选出的结果和这次的，相等就把上次的对象交回去。默认的 `Object.is` 对原始值和原有对象够用；未读数传了 `shallowEqual`，`{ total, chats }` 两个字段都没变，就算没变。
+
+判题结果：8 条全部满足，新满足「store 版：组件只在自己选取的数据变了时才重新渲染」。
+
+把缓存放进 `useMemo` 创建的闭包里（依赖 `[store, selector, isEqual]`），而不是 `useRef`，也能通过全部判题：selector 换了，闭包跟着换，store 通知变化时 React 用的总是最近一次渲染的那个 `getSnapshot`。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | store 版：服务端渲染时输出初始状态 | 1 / 8 |
+| 第 1 步 | 状态提升版的行为 | 2 / 8 |
+| 第 2 步 | Context 版的行为；Context 版没用到的组件不渲染 | 4 / 8 |
+| 第 3 步 | store 版的行为；不会无限渲染；取消订阅 | 7 / 8 |
+| 第 4 步 | store 版组件只在自己选取的数据变了时渲染 | 8 / 8 |
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo R.5 --mine" />
+
+在浏览器里打开命令输出的地址。页面顶部切换三个版本，切换或点「清零重来」时页面重新挂载、次数清零。每个版本都依次做三件事：搜索框输入「周」、点「前端周会」、在工具栏点「产品评审」让它来一条消息。做完后各区块的渲染次数（含挂载那 1 次）：
+
+| 区块 | 状态提升 | Context | 外部 store |
+| --- | --- | --- | --- |
+| 搜索框 | 4 | 2 | 2 |
+| 会话列表 | 4 | 4 | 4 |
+| 未读数 | 4 | 3 | 3 |
+| 会话详情 | 4 | 3 | 2 |
+| 工具栏 | 4 | 1 | 1 |
+| 页脚 | 4 | 1 | 1 |
+
+Context 版和 store 版只差会话详情：「产品评审」来消息时，Context 版里读会话数组的详情也渲染了；store 版的详情选出的是「前端周会」这个对象，它没变。会话列表三版都是 4 次，它确实每次都要变。
+
+## 常见错误
+
+<Callout type="warning" title="输入一个字，未读数和工具栏也跟着渲染">
+  所有状态和操作放在同一个 Context 里。value 是一个对象，任何一项变了它就换，读这个 Context 的组件全部渲染，`useMemo` 也只能保证依赖没变时不换。按数据拆成几个 Context，操作单独一个。判题的「Context 版：状态变化时，没用到这份数据的组件不重新渲染」会列出多渲染的区块；`examples/context-scope.mjs` 第 ① 幕复现了它。
+</Callout>
+
+<Callout type="warning" title="拆开了 Context，没用到这份数据的组件还在渲染">
+  拆开后的 value 写成了 `{ query, setQuery }` 这样的对象字面量，或者操作对象每次渲染都重新创建。Provider 每渲染一次它就是新对象，消费者照样渲染。原始值直接传，对象用 `useMemo` 包好，操作只依赖 `dispatch` 或函数式更新。`examples/context-scope.mjs` 第 ② 幕复现了它。
+</Callout>
+
+<Callout type="warning" title="页面白屏，控制台报 Maximum update depth exceeded">
+  `getSnapshot` 每次都返回新对象，常见写法是 `() => selector(store.getState())` 配上返回对象或数组的 selector（`filter`、`map` 也算）。React 每次比较都认为数据变了，渲染几十次后放弃。先按状态对象缓存选出的结果；还要避免多余的渲染，再用相等比较返回旧引用。之前会先看到 `The result of getSnapshot should be cached to avoid an infinite loop`。判题的「store 版：selector 每次返回新对象也不会无限渲染」和示例第 ① 幕都能复现。
+</Callout>
+
+<Callout type="warning" title="服务端渲染报 Missing getServerSnapshot">
+  浏览器里一切正常，一到服务端渲染或注水就报错：`useSyncExternalStore` 没传第三个参数。服务端没有订阅，只能用它取数据，而且它返回的要和客户端第一次渲染时一致。判题的「store 版：服务端渲染时输出初始状态」和示例第 ④ 幕都能复现。
+</Callout>
+
+<Callout type="warning" title="来了新消息，列表上的未读数没变">
+  把筛选结果另存成了一份 state，只在输入搜索词时更新。会话数组变了，这份副本没人更新。能由别的状态算出来的值就在渲染时算，不存。不管在哪一版这样写，那一版的行为要求都会在「点击「前端周会」后它的未读清零，列表里这一行不再显示未读数」这一步不通过。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`<UserContext value={useMemo(() => ({ theme, user }), [theme, user])}>`。组件 A 只写了 `const { theme } = useContext(UserContext)`。现在 `user` 变了，`theme` 没变，A 会怎样？"
+  options={['不渲染，它只解构了 theme', '重新渲染，value 换成了一个新对象', '不渲染，因为 value 用 useMemo 包过', '只有 A 包了 memo 时才不渲染']}
+  answer={2}
+  explanation="Context 用 Object.is 比较整个 value。user 是依赖之一，它一变 useMemo 就返回新对象，所有读 UserContext 的组件都渲染，React 不看你解构了哪个字段。最容易选错的是「包了 memo 就不渲染」：memo 挡不住 Context 引起的渲染。要让 A 不渲染，把 theme 和 user 拆成两个 Context。"
+/>
+
+<Quiz
+  type="single"
+  question="Provider 写成 `<CountContext value={{ count, setCount }}>`，它所在的组件还有一个和 count 无关的 state `open`。`open` 变了、`count` 没变时，读 CountContext 的组件会怎样？"
+  options={['不渲染，count 没变', '不渲染，setCount 是 React 保证稳定的函数，对象里的两项都没变', '只有第一次 open 变化时渲染', '重新渲染，value 是每次渲染新建的对象']}
+  answer={4}
+  explanation="对象字面量每次渲染都是新的，Object.is 判为不同，消费者全部渲染。count 和 setCount 各自没变也没用，比较的是外面那个对象。用 useMemo 包 value（依赖 [count]），或者把 count 和 setCount 放进两个 Context。"
+/>
+
+<Quiz
+  type="single"
+  question="`useSyncExternalStore(store.subscribe, () => store.getState().todos.filter((todo) => !todo.done))` 会怎样？"
+  options={['渲染几十次后抛出 Maximum update depth exceeded', '正常工作，只是每次 store 变化都会渲染', '只在开发模式下报一个警告，生产环境正常', 'TypeScript 报类型错误']}
+  answer={1}
+  explanation="filter 每次都返回新数组，React 比较两次 getSnapshot 的结果永远不相等，组件提交后又被安排重新渲染，形成循环，最后抛出 Maximum update depth exceeded。开发模式下还会先报 The result of getSnapshot should be cached。生产环境没有那句警告，但循环一样存在。要按状态缓存 filter 的结果。"
+/>
+
+<Quiz
+  type="single"
+  question="列表页的「排序方式」，希望复制链接给同事时对方看到同样的排序，刷新后也不变。它该放在哪里？"
+  options={['列表组件自己的 useState', '页面顶层的 Context', 'URL 的查询参数', '外部 store']}
+  answer={3}
+  explanation="要能分享、刷新后还在，就得放进 URL，组件从路由读它。useState、Context、store 都只在内存里，刷新就没了，也带不进链接。"
+/>
+
+<Quiz
+  type="single"
+  question="`startTransition(() => store.setState(next))`，其中 store 用 `useSyncExternalStore` 接入 React。这次更新会怎样？"
+  options={['作为过渡渲染，可以被打断', '仍按同步优先级渲染，过渡不起作用', '被忽略，store 的修改不能放在 startTransition 里', '等所有过渡完成后才渲染']}
+  answer={2}
+  explanation="store 通知变化时，React 用同步优先级安排重新渲染，和调用处是否在过渡里无关。示例第 ⑤ 幕里，store 的新值一轮微任务后就上了页面，同一个过渡里的组件 state 要等之后的宏任务。修改本身照常生效，没有被忽略。"
+/>
+
+<Quiz
+  type="multi"
+  question="工具栏组件只调用 `select`、`markAllRead` 两个操作，不读任何状态。下面哪些做法能让它在状态变化时不重新渲染？"
+  options={['操作单独放一个 Context，value 用 useMemo 包好，只依赖 dispatch', '给工具栏包上 memo，继续从装着全部状态的 Context 里读操作', '用外部 store，工具栏从 store 对象上取操作，不订阅状态', '把操作和状态放进同一个 Context，value 用 useMemo 包，依赖是 [state]']}
+  answer={[1, 3]}
+  explanation="操作单独一个稳定的 Context，或者从不变的 store 对象上取操作，工具栏都读不到会变的值。包 memo 没用：Context 的值一换，读它的组件照样渲染。依赖写 [state] 的 useMemo 在每次状态变化时都会换对象。"
+/>
+
+<Quiz
+  type="single"
+  question="在 Node 服务端渲染的应用里，把 store 写成模块顶层的 `export const store = createStore(initial)`，最主要的问题是什么？"
+  options={['服务端没有 useSyncExternalStore，会报错', '每次渲染都会重新创建 store，用户刚改的状态在下一次渲染时就丢了', '模块顶层的变量不能在组件里读', '服务端进程里所有请求共用这一个 store，一个用户改的状态会被下一个请求看到']}
+  answer={4}
+  explanation="模块在服务端进程里只加载一次，顶层的 store 活得和进程一样长，各个请求读写的是同一份。应当在组件里按请求创建 store，再用 Context 传下去，就像本节的 StorePage。服务端可以用 useSyncExternalStore，只是要传 getServerSnapshot。"
+/>
+
+## 练习
+
+在 `workspace/R.5/src/` 下按「动手写」改三个文件：`lifted/LiftedPage.tsx`、`context/ConversationContext.tsx`、`store/conversationStore.ts`。判题会检查 8 条要求：
+
+- 状态提升版：搜索、选中、来消息、全部已读后，列表、未读数和详情都正确
+- Context 版：搜索、选中、来消息、全部已读后，列表、未读数和详情都正确
+- store 版：搜索、选中、来消息、全部已读后，列表、未读数和详情都正确
+- Context 版：状态变化时，没用到这份数据的组件不重新渲染
+- store 版：组件只在自己选取的数据变了时才重新渲染
+- store 版：selector 每次返回新对象也不会无限渲染
+- store 版：取消订阅后不再收到通知，其他订阅者不受影响
+- store 版：服务端渲染时输出初始状态
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.5" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo R.5" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值。判题不包 StrictMode，渲染次数就是组件函数被调用的次数。还没写的那一版不影响别的版本的要求。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把搜索词放进 URL：store 版里，`setQuery` 同时用 `history.replaceState` 改查询参数，页面加载时从 `location.search` 读出初始搜索词。想一想刷新和前进后退时，状态该以谁为准。
+2. 让 store 版的会话列表每一行自己订阅自己的那个会话和「是否选中」，选中一个会话时只有两行重新渲染。需要给每一行加渲染计数才看得到效果，R.7 会用 `memo` 做同样的事并对比。
+
+## 小结
+
+- 先排除不是共享状态的：服务端数据交给请求缓存（5.4）；能算出来的不存；要分享、刷新后保留的放 URL。
+- 状态提升最简单，代价是状态所在组件以下整棵子树一起渲染。
+- Context 的值用 `Object.is` 比较，换了就让所有读它的组件渲染，不看读了哪个字段，`memo` 挡不住。按数据拆开、操作单独放、value 保持稳定、结构用 children 从外面传入，能把范围缩到读到变化值的组件。
+- 外部 store 让每个组件自己订阅、只取自己选的那一份。`getSnapshot` 必须在数据没变时返回同一个引用：先按状态缓存，再用相等比较；否则会无限渲染。
+- 服务端渲染和注水要传 `getServerSnapshot`；服务端每个请求一份 store，用 Context 传 store 对象本身。
+- store 的更新按同步优先级渲染，不能放进过渡；并发渲染中 store 变了，React 会改成同步重渲染，避免撕裂。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'React 文档：组件间共享状态（状态提升）', href: 'https://react.dev/learn/sharing-state-between-components' },
+    { title: 'React 文档：选择 State 结构（避免冗余的 state）', href: 'https://react.dev/learn/choosing-the-state-structure#avoid-redundant-state' },
+    { title: 'React 文档：useContext（Caveats 与传递对象时的优化）', href: 'https://react.dev/reference/react/useContext#optimizing-re-renders-when-passing-objects-and-functions' },
+    { title: 'React 文档：使用 Reducer 和 Context 拓展你的应用', href: 'https://react.dev/learn/scaling-up-with-reducer-and-context' },
+    { title: 'React 文档：useSyncExternalStore', href: 'https://react.dev/reference/react/useSyncExternalStore' },
+    { title: 'React 文档：useSyncExternalStore 支持服务端渲染', href: 'https://react.dev/reference/react/useSyncExternalStore#adding-support-for-server-rendering' },
+    { title: 'React 18 工作组：What is tearing?', href: 'https://github.com/reactwg/react-18/discussions/69' },
+    { title: 'Zustand 文档：迁移到 v5（selector 返回新引用与 useShallow）', href: 'https://zustand.docs.pmnd.rs/reference/migrations/migrating-to-v5' },
+    { title: 'Zustand 文档：useShallow', href: 'https://zustand.docs.pmnd.rs/reference/hooks/use-shallow' },
+    { title: 'Zustand 文档：在 Next.js 里使用（每个请求一份 store）', href: 'https://zustand.docs.pmnd.rs/learn/guides/nextjs' },
+  ]}
+/>

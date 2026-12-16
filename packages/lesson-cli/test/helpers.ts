@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,20 +32,38 @@ export function baseLessonJson(): LessonJson {
   };
 }
 
+/** 测试仓库里默认已上线的课；其余一律编写中，不随真实总表每批上线变化 */
+export const FIXTURE_PUBLISHED: readonly string[] = ['1.7', '2.19', '3.9'];
+
+/** 真实总表的编排和课名，上线状态由测试指定 */
+export function fixtureCurriculum(
+  published: readonly string[] | 'all' = FIXTURE_PUBLISHED,
+): string {
+  const data = JSON.parse(
+    readFileSync(join(realRepoRoot, 'curriculum/curriculum.json'), 'utf8'),
+  ) as {
+    lessons: { id: string; status: string }[];
+  };
+  for (const lesson of data.lessons) {
+    lesson.status = published === 'all' || published.includes(lesson.id) ? 'published' : 'writing';
+  }
+  return `${JSON.stringify(data, null, 2)}\n`;
+}
+
 /**
- * 在临时目录里搭一个最小仓库：真实的课程总表 + 一节假的 1.7。
+ * 在临时目录里搭一个最小仓库：真实总表的编排（上线状态见 FIXTURE_PUBLISHED）+ 一节假的 1.7。
  * 目录名故意带空格和中文，所有用例都顺带验证路径处理。
  */
-export function makeRepo(edit?: (lesson: LessonJson) => void): {
+export function makeRepo(
+  edit?: (lesson: LessonJson) => void,
+  published: readonly string[] | 'all' = FIXTURE_PUBLISHED,
+): {
   root: string;
   cleanup: () => void;
 } {
   const root = mkdtempSync(join(tmpdir(), '课程 仓库-'));
   mkdirSync(join(root, 'curriculum'));
-  cpSync(
-    join(realRepoRoot, 'curriculum/curriculum.json'),
-    join(root, 'curriculum/curriculum.json'),
-  );
+  writeFileSync(join(root, 'curriculum/curriculum.json'), fixtureCurriculum(published));
   writeFileSync(join(root, 'package.json'), JSON.stringify({ engines: { node: '>=24.15' } }));
 
   const lessonDir = join(root, LESSON_PATH);

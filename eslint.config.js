@@ -26,6 +26,11 @@ export default defineConfig(
       globals: globals.browser,
     },
   },
+  // 自测课的起始代码故意漏写依赖；写成行内注释等于告诉学习者问题在哪一行，所以在这里关掉
+  {
+    files: ['lessons/stage-0/0-4-react-self-check/starter/**'],
+    rules: { 'react-hooks/exhaustive-deps': 'off' },
+  },
   {
     files: ['**/*.{js,mjs,cjs}'],
     extends: [tseslint.configs.disableTypeChecked],

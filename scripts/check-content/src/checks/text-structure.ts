@@ -19,14 +19,12 @@ export const INLINE_LANGUAGES: ReadonlySet<string> = new Set([
   'ps1',
   'cmd',
   'bat',
-  // 输出与纯文本
+  // 输出、纯文本和目录树。目录树也写 text：站点的高亮器不认识 tree，会让构建失败
   'text',
   'txt',
   'plaintext',
   'output',
   'log',
-  // 目录树
-  'tree',
 ]);
 
 /**
@@ -85,8 +83,7 @@ export function findInlineCode(file: string, source: string): CheckIssue[] {
     if (fence.lang === '') {
       issues.push({
         location,
-        message:
-          '代码块要写语言：命令行用 bash，输出用 text，目录树用 tree，代码用 file= 引用源文件',
+        message: '代码块要写语言：命令行用 bash，输出和目录树用 text，代码用 file= 引用源文件',
       });
     } else if (!INLINE_LANGUAGES.has(fence.lang)) {
       issues.push({

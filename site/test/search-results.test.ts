@@ -1,4 +1,4 @@
-import type { Lesson } from '@mll/curriculum';
+import type { Curriculum, Lesson } from '@mll/curriculum';
 import { loadCurriculum } from '@mll/curriculum/node';
 import { describe, expect, it } from 'vitest';
 import {
@@ -16,7 +16,22 @@ import {
 import { findLessonByPath } from '../theme/lib/curriculum.ts';
 
 const real = loadCurriculum();
-const resolve = (link: string): Lesson | undefined => findLessonByPath(real, link);
+
+/** 真实总表的课名和简介，上线状态由测试指定：不随仓库每批上线而变 */
+function withPublished(ids: readonly string[] | 'all'): Curriculum {
+  return {
+    ...real,
+    lessons: real.lessons.map((lesson) => ({
+      ...lesson,
+      status: ids === 'all' || ids.includes(lesson.id) ? 'published' : 'writing',
+    })),
+  };
+}
+
+// 默认只有 1.7、2.19 已上线，其余（如 1.11）编写中
+const fixture = withPublished(['1.7', '2.19']);
+const resolverOf = (curriculum: Curriculum) => (link: string) => findLessonByPath(curriculum, link);
+const resolve = resolverOf(fixture);
 const order = (lesson: Lesson) => real.lessons.findIndex((item) => item.id === lesson.id);
 
 describe('normalizeQuery', () => {
@@ -234,8 +249,10 @@ describe('真实课程数据的搜索排序', () => {
         statement: `……${query}……`,
       })),
     );
+  // 这几节课的上线状态不影响排序规则：全部按已上线处理
+  const resolveAll = resolverOf(withPublished('all'));
   const firstLesson = (ids: string[], query: string) =>
-    toLessonResults(contentHits(ids, query), query, resolve, order)[0]?.lesson.id;
+    toLessonResults(contentHits(ids, query), query, resolveAll, order)[0]?.lesson.id;
 
   it('「断线续传」：2.19 的简介命中，排在正文命中更多的 1.7 前面', () => {
     expect(lessonOf('2.19').summary).toContain('断线续传');

@@ -8,19 +8,55 @@ export interface TextSegment {
 
 /**
  * 按反引号切分文字：frontmatter、组件 props 里的字符串不经过 Markdown 解析，
- * 作者仍习惯用反引号标代码。没有配对的反引号按普通文字保留。
+ * 作者仍习惯用反引号标代码。规则与 Markdown 的行内代码一致：
+ * - 连续 n 个反引号开头，遇到同样恰好 n 个反引号才结束，所以含反引号的代码用双反引号包住，如 `` `a${string}` ``；
+ * - 代码两端各有一个空格且不全是空格时，去掉这两个空格（便于代码以反引号开头或结尾）；
+ * - 找不到配对的反引号按普通文字保留。
  */
 export function splitInlineCode(text: string): TextSegment[] {
   const segments: TextSegment[] = [];
-  const pattern = /`([^`]+)`/g;
-  let last = 0;
-  for (const match of text.matchAll(pattern)) {
-    const index = match.index;
-    if (index > last) segments.push({ text: text.slice(last, index), code: false });
-    segments.push({ text: match[1] ?? '', code: true });
-    last = index + match[0].length;
+  let plain = '';
+  let index = 0;
+  const runLength = (at: number) => {
+    let end = at;
+    while (text[end] === '`') end += 1;
+    return end - at;
+  };
+  while (index < text.length) {
+    if (text[index] !== '`') {
+      plain += text[index];
+      index += 1;
+      continue;
+    }
+    const open = runLength(index);
+    let close = -1;
+    for (let cursor = index + open; cursor < text.length;) {
+      if (text[cursor] !== '`') {
+        cursor += 1;
+        continue;
+      }
+      const length = runLength(cursor);
+      if (length === open) {
+        close = cursor;
+        break;
+      }
+      cursor += length;
+    }
+    if (close < 0) {
+      plain += text.slice(index, index + open);
+      index += open;
+      continue;
+    }
+    let code = text.slice(index + open, close);
+    if (code.length >= 2 && code.startsWith(' ') && code.endsWith(' ') && code.trim() !== '') {
+      code = code.slice(1, -1);
+    }
+    if (plain) segments.push({ text: plain, code: false });
+    plain = '';
+    segments.push({ text: code, code: true });
+    index = close + open;
   }
-  if (last < text.length) segments.push({ text: text.slice(last), code: false });
+  if (plain) segments.push({ text: plain, code: false });
   return segments;
 }
 

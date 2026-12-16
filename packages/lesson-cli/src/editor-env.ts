@@ -99,7 +99,7 @@ function linkNodeModules(lessonModules: string, link: string, workspaceDir: stri
 }
 
 function prepareTypeScript(
-  { lessonDir, workspaceDir }: LessonLocation,
+  { lessonDir, workspaceDir, starterDir }: LessonLocation,
   repoRoot: string,
 ): string[] {
   const notes: string[] = [];
@@ -131,12 +131,22 @@ function prepareTypeScript(
   // 只在没有这个文件、或内容和要生成的一样时才写：学习者改过的（哪怕留着生成标记）一律不动
   if (!existsSync(workspaceTsconfig)) {
     writeFileSync(workspaceTsconfig, config);
-  } else if (readFileSync(workspaceTsconfig, 'utf8') !== config) {
+  } else if (
+    readFileSync(workspaceTsconfig, 'utf8') !== config &&
+    !sameAsStarter(workspaceTsconfig, join(starterDir, 'tsconfig.json'))
+  ) {
+    // 起始代码自带的 tsconfig（如 R.8 故意给的）学习者没改过时，是课程有意的配置，不提示改它
     notes.push(
       `保留了 workspace 里已有的 tsconfig.json；编辑器报找不到类型时，让它 extends ${posixPath(relative(workspaceDir, lessonTsconfig))}。`,
     );
   }
   return notes;
+}
+
+function sameAsStarter(file: string, starterFile: string): boolean {
+  return (
+    existsSync(starterFile) && readFileSync(file, 'utf8') === readFileSync(starterFile, 'utf8')
+  );
 }
 
 function preparePython(

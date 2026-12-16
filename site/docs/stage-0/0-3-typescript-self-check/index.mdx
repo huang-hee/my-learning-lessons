@@ -1,0 +1,399 @@
+---
+lesson: '0.3'
+language: typescript
+goals:
+  - 判断自己在收窄、泛型、条件类型、映射类型四块里，哪一块需要补课
+  - 说清自测题里每段代码为什么报错或不报错，而不是凭印象猜
+  - 写出 4 个小练习：从 unknown 里取错误说明、带约束的泛型函数、用 infer 取参数类型、用映射类型改键
+---
+
+## 为什么需要
+
+第 1 阶段开始的课程默认你能读写这样的类型：
+
+- 服务端推来的事件是一个联合，判断了 `type` 之后直接读对应的字段；漏处理一种事件时编译报错。
+- 一个函数的返回类型跟着参数的值走，`pickEvents(events, 'tool.requested')` 直接得到那种事件的数组。
+- 从函数类型里取出参数、从事件名里取出前缀、把联合改写成查找表。
+
+写了几年业务代码，前两条多半天天在用，但常常是「照着能编译的写法写」：换个写法就不知道为什么报错了，或者不知道为什么不报错。后一条是类型编程，业务代码里少见，库的类型定义里到处都是。
+
+这一节不讲新知识，只帮你找出漏洞：先做 15 道自测题，再做 4 个小练习。哪类题错了，去补对应的 R 组课；全对就跳过 R.1、R.2，继续 0.4。
+
+## 原理
+
+### 怎么自测
+
+15 道题分成五类，五类合起来对应 R.1、R.2 两节补课：收窄、泛型、`satisfies` 三类对应 R.1，条件类型、映射类型与模板字面量两类对应 R.2。两节补课都按「哪道题错了看哪一小节」组织，不用从头学。
+
+<Figure
+  name="stage-0/0-3-typescript-self-check/self-check-map"
+  alt="对应关系图：左边是自测题的五类。收窄与可辨识联合是第 1～4 题，泛型约束与推断是第 5～8 题，satisfies 与类型注解是第 15 题，这三类和练习 1、练习 2 指向右边的 R.1 类型收窄与泛型。条件类型与 infer 是第 9～11 题，映射类型与模板字面量是第 12～14 题，这两类和练习 3、练习 4 指向 R.2 条件类型与映射类型。R.2 以 R.1 为前置。全部答对、练习全部通过的，跳过这两节。"
+  caption="图 1　自测题、练习与补课的对应关系"
+/>
+
+先做自测题，再做练习。做题时注意三点：
+
+- 每道题以第一次作答为准，15 道题都做完后，题组下方会列出要补的课和对应的题号。先自己判断，不要先去编辑器里试。
+- 题目里的代码都在 `lessons/stage-0/0-3-typescript-self-check/examples/quiz/` 下，答案以本课程使用的 TypeScript 的编译结果为准，`node examples/check-quiz.ts` 会逐题核对。答错后可以打开对应的文件，在编辑器里看报错。
+- 猜对的题也算漏洞。解释里说了「为什么」，读完解释还说不出原因的，同样去补那一小节。
+
+### 怎么看补课清单
+
+15 道题都做完后，题组下方的「自测结果」列出要补的课，每节课后面写着是哪几道题指向它；全部答对时，提示可以跳过 R 组。清单只看第一次作答，重做不会改变它；结果只保存在当前页面，刷新后要重新作答。
+
+练习的判题没通过时，失败说明的最后一句写着对应哪节补课。自测题和练习都没问题，就跳过 R.1、R.2，继续 0.4。
+
+## 自测题
+
+<Note>十五道题，单选题点选后立即显示对错，多选题选好后提交。每道题的代码在题目上方，行尾的 ①②③ 是题目里提到的位置，窄屏上左右滑动代码块可以看到。编译选项与本仓库一致：开着 `strict` 和 `noUncheckedIndexedAccess`，没开 `noImplicitReturns`（第 3 题的答案与它有关）。</Note>
+
+<SelfCheck>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q01.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="上面的代码里，哪几行报类型错误？"
+  options={['只有 ② 报错', '只有 ① 报错', '① ② 都报错', '都不报错']}
+  answer={2}
+  explanation="收窄只在联合的成员之间挑选。`LooseEvent` 只有一个成员，判断 `event.type` 只收窄了 `event.type` 自己，`event.data` 仍是两种的联合，读不到 `delta`。`StrictEvent` 是两个成员的联合，判断 `type` 排除了 `run.failed` 那个成员，`data` 跟着确定。选「都不报错」的，是以为判断 `type` 总能带动 `data`。"
+  remedial="R.1"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q02.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="① 这一行的类型检查结果是？"
+  options={['能通过类型检查', '报错：`object` 类型上没有 `code` 属性', '报错：`in` 的右边不能是 `unknown`', '报错：`error` 可能是 `null`']}
+  answer={4}
+  explanation="`typeof null` 也是 `'object'`，所以 `typeof error === 'object'` 之后 `error` 是 `object | null`，对 `null` 用 `in` 会在运行时抛错。加上 `error !== null` 后，`'code' in error` 把类型收窄成 `object & Record<'code', unknown>`（TypeScript 4.9 起），不会报「没有 `code` 属性」。`in` 右边的 `unknown` 已经被 `typeof` 收窄过，不是报错原因。"
+  remedial="R.1"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q03.ts" region="question"
+```
+
+<Quiz
+  type="multi"
+  question="`RunEvent` 里新加了 `run.cancelled`，三个函数都没有处理它。哪些函数会报类型错误？"
+  options={['`label`', '`labelWithReturnType`', '`labelChecked`', '三个都不报错，要到运行时才发现']}
+  answer={[2, 3]}
+  explanation="`label` 没写返回类型，漏掉的情况被推断成返回 `undefined`，不报错。`labelWithReturnType` 声明返回 `string`，函数可能走到末尾没有 `return`，报错。`labelChecked` 的 `default` 里 `event` 是 `{ type: 'run.cancelled' }`，传不进参数类型为 `never` 的 `assertNever`，报错，而且报错信息写出了漏掉的是哪一种。本仓库没开 `noImplicitReturns`；开了它，`label` 也会因为有的分支没有 `return` 而报错。"
+  remedial="R.1"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q04.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="哪几行报类型错误？"
+  options={['都不报错', '只有 ① 报错', '只有 ② 报错', '都报错：回调里的收窄总会失效']}
+  answer={3}
+  explanation="回调什么时候执行，编译器不知道。`reportThenReset` 在 `if` 之后又给 `run` 赋了值，回调可能在赋值之后才执行，收窄作废。`report` 里 `run` 之后不再被赋值，收窄在回调里仍然有效（TypeScript 5.4 起按最后一次赋值的位置判断）。「回调里的收窄总会失效」是旧印象。"
+  remedial="R.1"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q05.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="哪几行报类型错误？"
+  options={['只有 ①', '① 和 ③', '只有 ③', '都不报错']}
+  answer={2}
+  explanation="数组和对象的内容以后可以改，编译器把里面的字面量放宽成 `string`：`wanted` 是 `string[]`，`options.type` 是 `string`，用 `const` 声明变量也一样。`as const` 让数组变成只读元组，元素保留字面量类型，② 能通过。只选 ① 的，是以为 `const` 声明的对象会保留字段的字面量。"
+  remedial="R.1"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q06.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="`value` 的类型是？"
+  options={['`string`', '`number`', "`'name' | 'attempts'`", '`string | number`']}
+  answer={4}
+  explanation="实参是 `'name' | 'attempts'`，`K` 推断成这个联合；`T[K]` 是 `T['name'] | T['attempts']`，即 `string | number`。`'name' | 'attempts'` 是 `K`，不是返回值的类型。"
+  remedial="R.1"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q07.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="① 为什么报错？"
+  options={['`T` 由调用方决定，可能是带更多字段的类型，`{ retries: 3 }` 不一定满足它', '对象字面量要写成 `{ retries: 3 } as const`，否则 `3` 被放宽成 `number`，不满足约束', '泛型函数不能返回对象字面量，返回值只能由 `T` 类型的参数构造出来', '约束里不能写接口，要改成默认类型参数 `T = RetryOptions`']}
+  answer={1}
+  explanation="约束只规定 `T` 至少有 `retries`。调用方写 `defaults<{ retries: number; timeoutMs: number }>()` 时，期望拿到带 `timeoutMs` 的对象，函数却返回了 `{ retries: 3 }`。报错原文的第二句就是这个意思：返回值满足约束，但 `T` 可能是约束的另一个子类型。`3` 放宽成 `number` 并不影响满足 `retries: number`。"
+  remedial="R.1"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q08.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="这段代码的类型检查和运行结果是？"
+  options={['类型检查报错：JSON 里没有 `name` 字段', '类型检查通过；运行时 `parseJson` 按 `ToolCall` 校验，抛出异常', '类型检查通过；运行到 `call.name.toUpperCase()` 时抛出 `TypeError`', '类型检查通过，运行也正常，`upper` 是 `undefined`']}
+  answer={3}
+  explanation="`T` 只出现在返回值上，调用方写什么它就是什么，`parseJson<ToolCall>(text)` 等于 `JSON.parse(text) as ToolCall`。类型只在编译时存在，运行时没有任何校验；`call.name` 是 `undefined`，对它调用 `toUpperCase` 抛出 `TypeError`。"
+  remedial="R.1"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q09.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="`A` 和 `B` 分别是什么？"
+  options={['都是 `(string | number)[]`', '`A` 是 `(string | number)[]`，`B` 是 `string[] | number[]`', '都是 `string[] | number[]`', '`A` 是 `string[] | number[]`，`B` 是 `(string | number)[]`']}
+  answer={4}
+  explanation="`extends` 左边是泛型参数本身、传入的是联合时，条件类型把联合拆开逐个计算：`ToArray<string> | ToArray<number>`，得到 `string[] | number[]`。两边套上方括号后 `[T]` 不再是泛型参数本身，联合作为整体计算，得到 `(string | number)[]`。"
+  remedial="R.2"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q10.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="`A` 和 `B` 分别是什么？"
+  options={['`A` 是 `{ value: number }`，`B` 是 `never`', '`A` 是 `Promise<{ value: number }>`，`B` 是 `{ id: string }`', '`A` 是 `{ value: number }`，`B` 是 `{ id: string }`', '都是 `never`']}
+  answer={1}
+  explanation="`calculator` 返回 `Promise<{ value: number }>`，匹配上 `Promise<infer R>`，`R` 是尖括号里的 `{ value: number }`。`save_note` 返回的不是 `Promise`，匹配不上，走 `never` 分支。条件类型只认结构，不会把普通返回值当成「已经 resolve 的 Promise」。"
+  remedial="R.2"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q11.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="`A` 和 `B` 分别是什么？"
+  options={['`A` 是 `false`，`B` 是 `false`', '`A` 是 `boolean`，`B` 是 `false`', '`A` 是 `boolean`，`B` 是 `never`', '`A` 是 `false`，`B` 是 `never`']}
+  answer={3}
+  explanation="联合被拆开计算：`'tool.requested'` 得 `true`，`'run.started'` 得 `false`，合起来是 `boolean`。`never` 是没有成员的联合，拆开后什么都不计算，结果仍是 `never`，不是 `false`。"
+  remedial="R.2"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q12.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="哪几行报类型错误？"
+  options={['都不报错', '只有 ① 报错', '只有 ② 报错', '都报错']}
+  answer={2}
+  explanation="`Readonly` 是映射类型，只给第一层字段加上 `readonly`：`event.data` 不能重新赋值，`event.data.delta` 仍然可以改。要整棵对象都只读，得自己写递归的映射类型。"
+  remedial="R.2"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q13.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="`A` 是什么？"
+  options={["`['run', 'step.started']`", "`['run.step', 'started']`", "`['run', 'step', 'started']`", '`never`']}
+  answer={1}
+  explanation="`infer` 遇到多个可能的切点时取最左边的：`Head` 是第一个点之前的 `'run'`，后面的部分全部留给 `Rest`。这个模板只有一个点，不会切成三段。"
+  remedial="R.2"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q14.ts" region="question"
+```
+
+<Quiz
+  type="multi"
+  question="① 报错 `Type 'K' does not satisfy the constraint 'string'`。下面哪些改法能让 `RunSetters` 得到 `{ setStatus: …; setSteps: … }`？"
+  options={['把 `keyof T` 改成 `keyof T & string`', '把 `Capitalize<K>` 改成 `Capitalize<K & string>`', '去掉 `Capitalize`，直接用 `K` 拼出键名', '把 `keyof T` 改成 `string`']}
+  answer={[1, 2]}
+  explanation="`keyof T` 可能含 `number` 和 `symbol`，`Capitalize` 只接受字符串。前两种改法都只留下字符串键。直接用 `K` 拼键名仍然报错：`symbol` 不能放进模板字面量。遍历 `string` 时 `K` 不再是 `T` 的键，`T[K]` 报错。"
+  remedial="R.2"
+/>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/quiz/q15.ts" region="question"
+```
+
+<Quiz
+  type="single"
+  question="哪几行报类型错误？"
+  options={['只有 ②', '② 和 ③', '① 和 ②', '都不报错']}
+  answer={2}
+  explanation="类型注解把 `annotated` 的类型换成了 `Record<string, Handler>`：读任何键都合法，拼错的 ① 不报错；读出来的值可能是 `undefined`（开着 `noUncheckedIndexedAccess`），参数也要按 `Handler` 传，所以 ③ 报错。`satisfies` 只检查、不改类型，`checked` 仍是对象字面量本身的类型，② 拼错的键报错，④ 是 `() => void`，能直接调用。"
+  remedial="R.1"
+/>
+
+</SelfCheck>
+
+## 练习
+
+判题会检查 6 条要求：
+
+- 练习 1：errorMessage 从 Error、字符串、带 message 字段的对象里取出说明，其他值返回「未知错误」
+- 练习 2：pluck 按原来的顺序取出每一项的指定字段
+- 练习 2：pluck 的返回值类型就是该字段的类型
+- 练习 2：pluck 传入不存在的字段名时报类型错误
+- 练习 3：ArgsOf 取出函数参数的类型，不是函数时得到 never
+- 练习 4：HandlerMap 以事件名为键，每个回调的参数是对应的事件
+
+做完自测题再做练习。四个练习都在 `workspace/0.3/exercises/` 下，每个文件只有一个导出，彼此独立，可以按任意顺序做。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 0.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 0.3" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ 练习 1：errorMessage 从 Error、字符串、带 message 字段的对象里取出说明，其他值返回「未知错误」
+  ✗ 练习 2：pluck 的返回值类型就是该字段的类型
+  ✗ 练习 2：pluck 传入不存在的字段名时报类型错误
+  ✗ 练习 3：ArgsOf 取出函数参数的类型，不是函数时得到 never
+  ✗ 练习 4：HandlerMap 以事件名为键，每个回调的参数是对应的事件
+
+已满足的要求（1 条）：
+  ✓ 练习 2：pluck 按原来的顺序取出每一项的指定字段
+```
+
+类型的要求由判题在内存里写几段用到你的导出的代码，再用 TypeScript 编译：该通过的要通过，该报错的要报错。每个练习先自己写，写不出来再展开参考答案，答案下面附了容易写错的地方。各段写的判题条数，按练习 1 到 4 的顺序做时成立。
+
+### 练习 1：从 unknown 里取出错误说明
+
+`catch (error)` 拿到的 `error` 是 `unknown`，可能是 `Error`、字符串，也可能是服务端返回的 `{ message: '…' }`。起始代码只处理了 `Error`：
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/starter/exercises/error-message.ts" region="starter"
+```
+
+改写 `exercises/error-message.ts` 里的 `errorMessage`：`Error` 取 `message`，字符串原样返回，带字符串 `message` 字段的对象取这个字段，其余（包括 `null`、数字、`message` 不是字符串的对象）返回「未知错误」。不要用 `as` 和 `any`。
+
+判题结果：6 条中满足 2 条，新满足「练习 1」。卡住时看 R.1 的「收窄」一小节。
+
+<details>
+<summary>参考答案</summary>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/solution/exercises/error-message.ts" region="solution"
+```
+
+容易写错：只判断 `typeof error === 'object'` 就用 `'message' in error`。`typeof null` 也是 `'object'`，`errorMessage(null)` 会在运行时抛出 `TypeError`，编译器也会报 `'error' is possibly 'null'`。
+
+</details>
+
+### 练习 2：返回类型跟着字段走
+
+起始代码的 `pluck` 运行结果是对的，但返回 `unknown[]`，字段名拼错也不报错：
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/examples/steps/step1/exercises/pluck.ts" region="starter"
+```
+
+改写 `exercises/pluck.ts`：`pluck(calls, 'name')` 的返回类型是 `name` 字段的类型组成的数组，`pluck(calls, 'nmae')` 报类型错误。返回类型不能是 `any[]`。
+
+判题结果：6 条中满足 4 条，新满足练习 2 的两条类型要求。卡住时看 R.1 的「泛型」一小节。
+
+<details>
+<summary>参考答案</summary>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/solution/exercises/pluck.ts" region="solution"
+```
+
+容易写错：写成 `(item as any)[key]` 或返回 `any[]`，赋给 `boolean[]` 也不报错，类型检查等于关掉了；字段名参数写成 `string`，`pluck(calls, 'nmae')` 不报错，返回一组 `undefined`。
+
+</details>
+
+### 练习 3：用 infer 取出参数类型
+
+这个练习只写类型。Agent 的工具常写成「只接收一个参数对象」的函数，`ArgsOf` 要从函数类型里取出这个参数的类型：
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/starter/exercises/args-of.ts" region="starter"
+```
+
+改写 `exercises/args-of.ts`：`ArgsOf<(args: { city: string }) => Promise<string>>` 是 `{ city: string }`，`ArgsOf<string>` 是 `never`。
+
+判题结果：6 条中满足 5 条，新满足「练习 3」。卡住时看 R.2 的「条件类型与 infer」一小节。
+
+<details>
+<summary>参考答案</summary>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/solution/exercises/args-of.ts" region="solution"
+```
+
+容易写错：条件类型的「否」分支写成 `unknown`，`ArgsOf<string>` 就得到 `unknown` 而不是 `never`。
+
+</details>
+
+### 练习 4：把事件联合变成处理函数表
+
+这个练习也只写类型。起始代码的键是任意字符串，每个回调收到的是整个联合：
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/starter/exercises/handler-map.ts" region="starter"
+```
+
+改写 `exercises/handler-map.ts`：对事件联合 `E`，`HandlerMap<E>` 的每个键是一种事件的 `type`，值是只接收这种事件的回调，每个键都可以不写；写了不存在的事件名报类型错误。
+
+判题结果：6 条全部满足。卡住时看 R.2 的「映射类型」一小节。
+
+<details>
+<summary>参考答案</summary>
+
+```ts file="../../../../lessons/stage-0/0-3-typescript-self-check/solution/exercises/handler-map.ts" region="solution"
+```
+
+容易写错：写成 `Record<E['type'], (event: E) => void>`，键对了，但每个回调收到的仍是整个联合，而且每个键都必须写。要遍历联合的每个成员 `[Ev in E as Ev['type']]?`，回调参数才是那个成员本身。
+
+</details>
+
+| 做完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | pluck 的运行结果 | 1 / 6 |
+| 练习 1 | errorMessage | 2 / 6 |
+| 练习 2 | pluck 的返回类型；拼错的字段名报错 | 4 / 6 |
+| 练习 3 | ArgsOf | 5 / 6 |
+| 练习 4 | HandlerMap | 6 / 6 |
+
+### 看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 0.3 --mine" />
+
+示例逐个练习打印运行结果，再请编译器说出关键位置的类型。起始代码在第 2 幕显示 `names: unknown[]`，第 3 幕显示 `unknown`；参考答案的输出：
+
+```text title="运行输出（第 2～4 幕）"
+第 2 幕：pluck 取出字段，返回值的类型
+  pluck(calls, 'name') → ["calculator","save_note"]
+  names: string[]
+  attempts: number[]
+
+第 3 幕：ArgsOf 算出来的类型
+  fromGetWeather: { city: string; }
+  fromString: never
+
+第 4 幕：HandlerMap 里回调参数的类型
+  onDelta: (event: { type: "message.delta"; data: { delta: string; }; }) => void
+```
+
+<Command step={4} title="看参考答案的效果" command="pnpm lesson demo 0.3" />
+
+<Note>每条要求没通过时，说明的最后一句写着对应哪节补课。文件本身有类型错误时，类型要求会先提示「你的文件自身有 N 处类型错误」，先把文件改到能通过类型检查。</Note>
+
+做完后可以试一道选做题，不判题：给 `HandlerMap` 加一个运行时函数 `dispatch(handlers, event)`，按 `event.type` 找到回调并调用。写的时候注意：从 `handlers[event.type]` 取出的回调，编译器能不能确认它接收的正是这个 `event`。
+
+## 小结
+
+- 自测题分五类，收窄、泛型、`satisfies` 对应 R.1，条件类型、映射类型与模板字面量对应 R.2。
+- 每道题以第一次作答为准；猜对但说不出原因的也去补。
+- 练习的失败说明写明了对应的补课；练习全部通过、自测全对，就跳过 R.1、R.2。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'TypeScript 手册：Narrowing', href: 'https://www.typescriptlang.org/docs/handbook/2/narrowing.html' },
+    { title: 'TypeScript 手册：Generics', href: 'https://www.typescriptlang.org/docs/handbook/2/generics.html' },
+    { title: 'TypeScript 手册：Conditional Types', href: 'https://www.typescriptlang.org/docs/handbook/2/conditional-types.html' },
+    { title: 'TypeScript 手册：Mapped Types', href: 'https://www.typescriptlang.org/docs/handbook/2/mapped-types.html' },
+    { title: 'TypeScript Playground：在浏览器里试类型', href: 'https://www.typescriptlang.org/play' },
+  ]}
+/>

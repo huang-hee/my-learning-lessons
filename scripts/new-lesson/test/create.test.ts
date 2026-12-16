@@ -1,0 +1,117 @@
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { Curriculum } from '@mll/curriculum';
+import { readLessonJson } from '@mll/lesson-cli/lesson-json';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createLesson, NewLessonError } from '../src/create.ts';
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function tempRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), 'new-lesson-'));
+  roots.push(root);
+  return root;
+}
+
+/** 固定的样例总表，不随仓库里的总表变化 */
+const curriculum: Curriculum = {
+  version: 1,
+  milestones: [],
+  stages: [
+    { id: '1', slug: 'stage-1', title: '阶段一', goal: '目标', direction: 'A', optional: false },
+    { id: 'R', slug: 'remedial', title: '补课', goal: '目标', direction: 'A', optional: true },
+  ],
+  lessons: [
+    {
+      id: '1.9',
+      stage: '1',
+      slug: '1-9-run-state-machine',
+      title: '用状态机管理一次任务',
+      summary: '讲什么',
+      deliverable: '产物',
+      kind: 'lesson',
+      status: 'writing',
+    },
+    {
+      id: 'R.1',
+      stage: 'R',
+      slug: 'r-1-narrowing-generics',
+      title: '类型收窄与泛型',
+      summary: '讲什么',
+      deliverable: '产物',
+      kind: 'lesson',
+      status: 'writing',
+    },
+  ],
+};
+
+describe('createLesson', () => {
+  it.each(['node-ts', 'react', 'python'] as const)(
+    '%s 模板：按总表的编号、标题、目录名生成，lesson.json 合法',
+    async (template) => {
+      const root = tempRoot();
+      const created = await createLesson({
+        repoRoot: root,
+        curriculum,
+        id: '1.9',
+        template,
+        lockPython: false,
+      });
+      expect(created.dir).toBe('lessons/stage-1/1-9-run-state-machine');
+      const dir = join(root, created.dir);
+      const meta = readLessonJson(join(dir, 'lesson.json'));
+      expect(meta.ok ? meta.lesson : meta.issues).toMatchObject({
+        id: '1.9',
+        title: '用状态机管理一次任务',
+      });
+      for (const sub of ['starter', 'solution', 'tests'])
+        expect(existsSync(join(dir, sub))).toBe(true);
+      // 占位符全部替换掉了
+      for (const file of created.files) {
+        expect(readFileSync(join(dir, file), 'utf8')).not.toMatch(/\{\{\w+\}\}/);
+      }
+    },
+  );
+
+  it('react 模板以 1.7 为准：jsdom + Vitest、Vite 示例页，依赖都走 catalog', async () => {
+    const root = tempRoot();
+    const created = await createLesson({
+      repoRoot: root,
+      curriculum,
+      id: 'r.1',
+      template: 'react',
+    });
+    expect(created.dir).toBe('lessons/remedial/r-1-narrowing-generics');
+    const dir = join(root, created.dir);
+    expect(readFileSync(join(dir, 'dev/vitest.config.ts'), 'utf8')).toContain(
+      "environment: 'jsdom'",
+    );
+    expect(existsSync(join(dir, 'starter/index.html'))).toBe(true);
+    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+      name: string;
+      devDependencies: Record<string, string>;
+    };
+    expect(pkg.name).toBe('@mll/lesson-r-1-narrowing-generics');
+    expect(Object.values(pkg.devDependencies).every((version) => version === 'catalog:')).toBe(
+      true,
+    );
+  });
+
+  it('目录已存在时拒绝，不覆盖；编号或模板不对时给出说明', async () => {
+    const root = tempRoot();
+    mkdirSync(join(root, 'lessons/stage-1/1-9-run-state-machine'), { recursive: true });
+    await expect(
+      createLesson({ repoRoot: root, curriculum, id: '1.9', template: 'node-ts' }),
+    ).rejects.toThrow(/已经存在，没有覆盖/);
+    await expect(
+      createLesson({ repoRoot: root, curriculum, id: '9.9', template: 'node-ts' }),
+    ).rejects.toBeInstanceOf(NewLessonError);
+    await expect(
+      createLesson({ repoRoot: root, curriculum, id: 'R.1', template: 'vue' as 'react' }),
+    ).rejects.toThrow(/不认识的模板/);
+  });
+});

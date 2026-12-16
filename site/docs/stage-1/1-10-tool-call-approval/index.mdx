@@ -1,0 +1,466 @@
+---
+lesson: '1.10'
+language: react
+goals:
+  - 说清一次人工确认的往返：事件带来「等待确认」，确认接口只记录决定，工具的结果还要等后面的事件
+  - 写出工具卡片：按工具调用的进度显示状态，参数按文本显示
+  - 处理提交中的重复点击、422（保留输入、指出字段）和 409（以服务端为准）
+  - 判断乐观更新在确认卡片上为什么危险
+  - 让键盘用户能完成确认，按钮消失后焦点不丢
+prerequisites:
+  - '1.7'
+  - '1.9'
+---
+
+## 为什么需要
+
+Agent 会调用工具。有些工具只读数据，模型要调就让它调；有些会改数据，比如 `save_note` 会保存一条笔记，规格要求它执行前先让用户确认。任务走到这里会停下来，等用户在页面上点「批准」或「拒绝」。
+
+这个确认看起来就是两个按钮，做起来却有不少地方会出错：
+
+- 网络慢，用户点了「批准」没反应，又点了「拒绝」：服务端先后收到两个相反的决定。
+- 用户改了参数再批准，服务端说参数不合法：刚改的内容要是被清空，用户只能重来。
+- 用户在两个标签页里开着同一个任务，在另一个页签已经拒绝了：这个页签要是先把卡片显示成「已批准」，用户看到的就是假的。
+- 点了「批准」，卡片立刻显示「成功」：可是工具还没执行，执行也可能失败。
+
+这一节写工具卡片 `ToolCard` 和提交决定的 Hook `useRunTools`，把这几件事做对。卡片的数据来自 [1.9](/stage-1/1-9-run-state-machine/) 的 `reduceRun` 算出的工具调用表，1.14 的完整客户端直接用这张卡片。
+
+## 原理
+
+### 一次确认的往返
+
+确认分成两半：服务端通过事件告诉页面「在等你」，页面通过接口告诉服务端「我的决定」。决定送达之后，工具执行到哪一步，页面还是从事件里知道。
+
+<Figure
+  name="stage-1/1-10-tool-call-approval/approval-sequence"
+  alt="时序图，参与者是用户、页面（ToolCard 和 useRunTools）、Agent 服务的确认接口和事件流。1 事件流推送 tool.requested、tool.approval_required；2 页面显示参数和三个按钮；3 用户点批准；4 页面把按钮标为不可用（aria-disabled）；5 页面向确认接口提交 decision approve；6 接口返回 200，决定已记录，任务回到 running；说明：卡片仍显示执行中，200 不代表工具执行成功；7 事件流推送 tool.approval_resolved；8 推送 tool.completed 或 tool.failed；9 页面显示成功和结果，焦点留在卡片上。下方说明确认接口的另外两种响应：422 表示参数不合法，调用仍在等待确认，保留输入改好再交；409 表示已有不同的决定或任务不在等它，以事件流的结果为准。"
+  caption="图 1　一次人工确认：接口只负责送达决定，卡片的状态始终来自事件"
+/>
+
+下面的示例启动 2.19 的参考实现和模拟模型，发起一个需要确认的任务，再调用确认接口：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/approval-flow.ts" region="approve"
+```
+
+```bash
+cd lessons/stage-1/1-10-tool-call-approval
+node examples/approval-flow.ts
+```
+
+```text title="运行输出（第 ① 幕，时间取决于机器）"
+① 批准：响应先回来，工具的结果随后在事件流里
+    196ms 事件 3 tool.approval_required {"title":"购物清单","content":"牛奶、鸡蛋、面包"}
+    198ms POST approve → 200 run.status=running
+    200ms 事件 4 tool.approval_resolved approve {"title":"购物清单","content":"牛奶、鸡蛋、面包"}
+    200ms 事件 5 tool.completed {"note_id":"note_…"}
+    224ms 事件 6 message.delta 已保存
+    264ms 事件 7 message.completed 已保存
+    264ms 事件 8 run.completed 已保存
+```
+
+确认接口返回的是任务对象，里面只有 `status: running`，没有工具的结果。规格对 200 的定义是「记录决定，任务回到 running」。工具接下来是成功、失败还是超时，看后面的 `tool.completed` 或 `tool.failed`。这里的 `save_note` 一瞬间就执行完了，换成耗时的工具，200 和结果之间可能隔好几秒。所以点了批准不等于执行成功，卡片在这段时间里显示「执行中」。
+
+### 卡片显示什么
+
+卡片的状态完全从工具调用表推出来。1.9 里每个工具调用有 6 种进度，卡片上显示成 7 种文字：任务进行中是「等待确认」「执行中」「已拒绝」「成功」「失败」5 种；任务已经结束、调用却还没有结果时，另有「未执行」「未完成」2 种。
+
+<Figure
+  name="stage-1/1-10-tool-call-approval/tool-card-states"
+  alt="状态图，每个方框是一种工具调用的 status，下面是卡片显示的文字。起点经 tool.requested 进入 requested（执行中）。requested 收到 tool.approval_required 进入 waiting_approval（等待确认加三个按钮），收到 tool.completed 进入 completed（成功，显示结果），收到 tool.failed 进入 failed（失败，显示错误说明）。waiting_approval 收到 approve 进入 approved（执行中），收到 reject 进入 rejected（已拒绝）。approved 收到 tool.completed 进入 completed，收到 tool.failed 进入 failed。rejected 随后收到 tool.failed 进入错误码为 tool_rejected 的 failed，仍显示已拒绝。下方规则：requested 和 approved 都显示执行中；只有 waiting_approval 且任务正在等这一个调用时才显示按钮；任务已结束而调用没有结果时显示未完成或未执行。"
+  caption="图 2　工具调用的进度和卡片上的文字"
+/>
+
+参数是模型生成的，模型的输入又可能来自网页、文件这些不可信的内容。参数里出现 `<img src=x onerror=…>` 这样的文字并不稀奇。卡片要把它们当文本显示：React 的 `{value}` 会转义，`dangerouslySetInnerHTML` 不会。显示成格式化的 JSON 还有一个好处：用户能看清每个字段，知道「将要发生什么」。
+
+### 改参数：整个替换原参数
+
+确认接口的 `arguments` 是最终执行的完整参数，不是补丁。示例的第 ② 幕先只发改过的 `title`，再发一个空标题：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/approval-flow.ts" region="invalid"
+```
+
+```text title="运行输出（第 ② 幕）"
+② 改参数：arguments 会整个替换原参数
+    449ms 事件 3 tool.approval_required {"title":"购物清单","content":"牛奶、鸡蛋、面包"}
+    450ms 只发改过的 title → 422 {"code":"invalid_tool_arguments","message":"参数不合法：content","details":{"fields":["content"]}}
+    451ms title 改成空字符串 → 422 {"code":"invalid_tool_arguments","message":"参数不合法：title","details":{"fields":["title"]}}
+```
+
+只发 `title`，服务端认为 `content` 缺了。所以卡片批准时要把没改的字段也带上。422 时 `details.fields` 指出了哪个字段不对，这个调用仍在等待确认，可以改了再交：卡片要保留用户刚输入的内容，标出出错的输入框。
+
+### 同一个调用提交两次
+
+第 ③ 幕对同一个调用先拒绝，再拒绝一次，再批准：
+
+```text title="运行输出（第 ③ 幕）"
+③ 同一个调用提交两次
+    452ms reject → 200 run.status=running
+    453ms 事件 4 tool.approval_resolved reject {"title":"购物清单","content":"牛奶、鸡蛋、面包"}
+    453ms 事件 5 tool.failed tool_rejected
+    454ms 再 reject 一次 → 200 run.status=running
+    455ms 又来一个 approve → 409 {"code":"approval_conflict","message":"这个调用已经是 reject，不能改为 approve"}
+    477ms 事件 6 message.delta 已取消保
+    498ms 事件 7 message.delta 存
+    542ms 事件 8 message.completed 已取消保存
+    542ms 事件 9 run.completed 已取消保存
+```
+
+- 相同的决定再交一次，返回 200，也不再产生事件。网络超时后重试同一个决定是安全的。
+- 不同的决定返回 409 `approval_conflict`：先到的决定算数。任务已经不在等这个调用（取消了、结束了）时，同样是 409，错误码是 `run_not_waiting_approval`。
+- 拒绝之后任务没有结束：服务端写入 `tool.failed`（`tool_rejected`），把这个结果交给模型，模型接着回复「已取消保存」。拒绝的是这一次工具调用，不是整个任务。
+
+409 是在告诉页面：你看到的状态已经过时了。页面能做的是说明这次提交没有生效，然后以事件流带来的结果为准。
+
+### 乐观更新为什么危险
+
+乐观更新是指不等服务端确认，先把界面改成成功后的样子，失败了再改回来。点赞、改昵称常这么做：失败的概率低，回滚的代价小，也没有别人同时在改。
+
+确认卡片三条都不满足：
+
+- 提交可能失败，而且不罕见：参数不合法（422）、别处已经处理（409）。
+- 别人在同时改：另一个标签页、另一位用户，甚至任务被取消。卡片上先显示「已批准」，事件流随后带来「已拒绝」，用户看到的是来回跳。
+- 「已批准」本身就不是终点，后面的执行还可能失败。
+
+所以 `useRunTools` 只管两件事：这个调用的决定是否正在提交，提交失败时的说明。卡片显示的进度一律来自事件。
+
+### 按钮消失时焦点去哪
+
+确认完成后，三个按钮从卡片上消失。键盘用户刚才的焦点就在「批准」按钮上，按钮没了，焦点去哪？
+
+HTML 标准规定：获得焦点的元素被移出页面时，焦点立即退回到整个文档；元素变成不可用（比如加上 `disabled`）时，在下一次渲染更新时退回（focus fixup）。这之后 `document.activeElement` 是 `body`。在 Chrome 里，按钮加上 `disabled` 或被移除后，`activeElement` 都会变成 `body`；加上 `aria-disabled="true"` 时焦点留在按钮上。焦点落到 `body` 上，读屏软件不会说明发生了什么，再按 Enter、空格也没有反应。Chrome 会记住原来的位置，下一次按 Tab 从附近继续，但用户得先知道要按 Tab。
+
+所以卡片做两件事：提交期间用 `aria-disabled` 标出按钮不可用、在点击处理里忽略点击，而不是用 `disabled`；按钮消失时，如果焦点原本在卡片里，就把焦点放到卡片本身（`tabIndex={-1}` 让它能用代码获得焦点，又不进入 Tab 顺序）。
+
+判题只检查确认结束、按钮消失之后焦点是否留在卡片上，不检查提交期间焦点在哪里，所以提交期间用 `disabled` 也能通过。仍然推荐 `aria-disabled`：网络慢时提交可能要好几秒，用 `disabled` 的话，这几秒里焦点已经掉到了 `body` 上，读屏软件不会告诉用户正在提交，用户按 Enter、空格也没有反应；用 `aria-disabled`，焦点一直在按钮上，读屏软件会读出它不可用。
+
+## 动手写
+
+需要改两个文件：`src/ToolCard.tsx` 和 `src/useRunTools.ts`。其余文件是现成的：`runState.ts` 是 1.9 的参考答案，`useRun.ts` 订阅事件流并用 `reduceRun` 算出状态（这一版断线后不重连，1.11 再补上），`agentApi.ts` 封装了几个接口：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/solution/src/agentApi.ts" region="endpoints"
+```
+
+服务返回错误时，`decideToolCall` 抛出 `AgentApiError`，带着 `status`、`code` 和 `fields`（`details.fields`）。
+
+页面 `App.tsx` 也是现成的，它为每个工具调用画一张卡片：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/solution/src/App.tsx" lines="101-111"
+```
+
+起始的卡片只显示工具名：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/starter/src/ToolCard.tsx" lines="1-29"
+```
+
+起始的 `useRunTools` 什么也不做，类型已经定好：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step1/src/useRunTools.ts" lines="1-36"
+```
+
+判题用一个假的 Agent 服务：页面真的发请求、读事件流，测试脚本决定服务端什么时候发出哪个事件、返回什么错误。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.10" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（8 条）：
+  ✗ 卡片按工具调用的进度显示：等待确认、执行中、成功、失败
+  ✗ 参数按文本显示，不会被当成 HTML
+  ✗ 提交期间按钮不可用，再点也只发出一个请求
+  ✗ 改过参数后批准，请求带上完整的新参数
+  ✗ 服务返回 422 时保留输入，并指出出错的字段
+  ✗ 服务返回 409 时以服务端的结果为准，不显示成已批准
+  ✗ 拒绝后任务继续，卡片显示已拒绝
+  ✗ 只用键盘就能批准，提交后焦点留在卡片里
+```
+
+### 第 1 步：卡片显示进度、参数和结果
+
+在 `ToolCard.tsx` 的 `ToolCardProps` 后面加两个函数，一个把进度换成文字，一个把参数格式化成文本：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step1/src/ToolCard.tsx" region="status-label"
+```
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step1/src/ToolCard.tsx" region="format"
+```
+
+再把 `ToolCard` 连同上方「起始版本」的说明整个换掉。开头多取一个 `runEnded`，算出状态文字：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step1/src/ToolCard.tsx" region="component"
+```
+
+参数先单独放进一个变量，第 3 步要换成可编辑的版本：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step1/src/ToolCard.tsx" region="args-view"
+```
+
+然后显示状态、参数、结果和工具给的错误：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step1/src/ToolCard.tsx" region="render"
+```
+
+- `requested` 和 `approved` 都显示「执行中」：自动执行的工具一请求就开始执行；需要确认的工具，批准后才开始。
+- 被拒绝的调用，服务端会写入错误码为 `tool_rejected` 的 `tool.failed`。它显示「已拒绝」，不显示成「失败」，也不显示错误说明：这是用户的选择，不是出了故障。
+- 任务已经结束、调用还没有结果（比如执行中被取消），显示「未完成」，不让它一直停在「执行中」。
+- 参数放在 `<pre>` 里，用 `{}` 插入文本，不用 `dangerouslySetInnerHTML`。
+
+判题结果：8 条中满足 2 条，新满足的是：
+
+- 卡片按工具调用的进度显示：等待确认、执行中、成功、失败
+- 参数按文本显示，不会被当成 HTML
+
+### 第 2 步：提交决定，防止重复提交
+
+先实现 `useRunTools`。把开头的导入换成：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step2/src/useRunTools.ts" lines="1-3"
+```
+
+在类型后面加一个把错误换成说明的函数，这一步先统一处理：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step2/src/useRunTools.ts" region="describe-failure"
+```
+
+再把 `useRunTools` 连同上方「起始版本」的说明整个换掉：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step2/src/useRunTools.ts" region="hook"
+```
+
+- 正在提交的调用记在 ref 里，和 1.7 防止重复发送是同一个道理：同一个事件里连续触发两次，第二次也能立刻看到标记。
+- 成功时只是清掉「提交中」，不记「已批准」：卡片接下来显示什么，等事件。
+- 失败时也不碰卡片的进度，只记下说明。
+
+然后改卡片。`ToolCard` 的开头改成取出全部属性：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step2/src/ToolCard.tsx" region="component"
+```
+
+在 `label` 后面加上提交函数：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step2/src/ToolCard.tsx" region="submit"
+```
+
+在 `argsView` 后面加上按钮：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step2/src/ToolCard.tsx" region="actions"
+```
+
+`actions` 放在 `argsView` 后面。返回值里加上失败说明、按钮和「正在提交」的提示：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step2/src/ToolCard.tsx" region="render"
+```
+
+按钮只在 `canDecide` 时出现：任务在等的正是这个调用。提交期间按钮标为 `aria-disabled`，点击处理先看 `submission.pending`，正在提交就直接返回。
+
+判题结果：8 条中满足 5 条，新满足的是：
+
+- 提交期间按钮不可用，再点也只发出一个请求
+- 服务返回 409 时以服务端的结果为准，不显示成已批准
+- 拒绝后任务继续，卡片显示已拒绝
+
+409 这一条不用专门处理也满足了：卡片的进度只来自事件，提交失败只多显示一条说明。
+
+### 第 3 步：改参数，处理 422
+
+`ToolCard.tsx` 第一行加上 `import { useState } from 'react';`，在 `formatArguments` 后面加一个函数，取出能改的字段：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step3/src/ToolCard.tsx" region="editable"
+```
+
+在 `ToolCard` 里 `label` 的后面加上正在修改的参数：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step3/src/ToolCard.tsx" region="draft"
+```
+
+提交函数换成下面这样：批准时带上完整的参数，并多一个切换修改的函数：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step3/src/ToolCard.tsx" region="submit"
+```
+
+`argsView` 换成修改时显示输入框的版本，按钮里加上「修改参数」：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step3/src/ToolCard.tsx" region="args-view"
+```
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/examples/steps/step3/src/ToolCard.tsx" region="actions"
+```
+
+- 每个输入框用 `<label>` 包起来，文字是字段名：读屏软件能读出它是哪个字段，测试也按这个找输入框。
+- `aria-invalid` 标出服务端指出的出错字段。
+- 422 之后 `draft` 不动，输入框里还是用户刚输入的内容。
+
+最后在 `useRunTools.ts` 里把 `describeFailure` 换成分开处理 422 和 409 的版本：
+
+```ts file="../../../../lessons/stage-1/1-10-tool-call-approval/solution/src/useRunTools.ts" region="describe-failure"
+```
+
+判题结果：8 条中满足 7 条，新满足的是：
+
+- 改过参数后批准，请求带上完整的新参数
+- 服务返回 422 时保留输入，并指出出错的字段
+
+### 第 4 步：按钮消失后焦点留在卡片上
+
+第一行的导入换成 `import { useEffect, useRef, useState } from 'react';`，在提交函数前面加上：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/solution/src/ToolCard.tsx" region="focus"
+```
+
+再给卡片的根元素加上 `ref={cardRef}` 和 `tabIndex={-1}`：
+
+```tsx file="../../../../lessons/stage-1/1-10-tool-call-approval/solution/src/ToolCard.tsx" region="render"
+```
+
+- 用 ref 记住上一次的 `canDecide`，在 effect 里比较：从「能决定」变成「不能决定」，按钮就是这时消失的。
+- 只在焦点原本在卡片里、或者已经掉到 `body` 上时才移动焦点。用户这时如果在别处输入，不能把焦点抢过来。
+
+判题结果：8 条全部满足，新满足「只用键盘就能批准，提交后焦点留在卡片里」。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 8 |
+| 第 1 步 | 按进度显示；参数按文本显示 | 2 / 8 |
+| 第 2 步 | 提交期间不能重复提交；409 以服务端为准；拒绝后任务继续 | 5 / 8 |
+| 第 3 步 | 带上完整的新参数；422 保留输入并指出字段 | 7 / 8 |
+| 第 4 步 | 键盘能完成确认，焦点留在卡片里 | 8 / 8 |
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.10 --mine" />
+
+这条命令会同时启动模拟模型和 Agent 服务（2.19 的参考实现），在浏览器里打开命令输出的地址：
+
+- 「保存笔记（需要确认）」：试批准、拒绝、修改参数。把 `title` 清空再批准，看 422 的提示；用 Tab 移到「批准」上按 Enter，看焦点最后落在哪。
+- 「慢工具（5 秒）」：自动执行的 `slow_task`，卡片在「执行中」停 5 秒。
+- 「工具出错」：`calculator` 计算 `1/0`，卡片显示「失败」和工具给的说明，任务继续。
+- 有调用在等确认时，「模拟冲突：另一处先拒绝」会先替你在别处拒绝，再从这张卡片批准，看 409 之后卡片显示什么。
+
+## 常见错误
+
+<Callout type="warning" title="网络慢时连点批准和拒绝，弹出「已经处理过」的错误">
+  提交期间按钮还能用，两个相反的决定都发了出去，后到的得到 409。提交期间把按钮标为不可用，点击处理里先看是否正在提交。
+</Callout>
+
+<Callout type="warning" title="服务端说参数不对，刚改的内容却没了">
+  422 之后退出了修改状态，或者把输入框重置成了原参数。422 时调用仍在等待确认，保留 `draft`，用 `aria-invalid` 标出 `fields` 里的字段。
+</Callout>
+
+<Callout type="warning" title="改了一个字段再批准，服务端说另一个字段缺了">
+  只发了改过的字段。`arguments` 会整个替换原参数，要发完整的对象：`{ ...call.arguments, ...draft }`。
+</Callout>
+
+<Callout type="warning" title="卡片先显示「执行中」，又跳回「已拒绝」">
+  点了批准就在本地记下「已批准」，没等服务端。另一处先拒绝时，事件流带来拒绝，本地的记录又盖在上面。卡片的进度只从事件里来，本地只记「提交中」和失败说明。
+</Callout>
+
+<Callout type="warning" title="点了拒绝，整个任务都停了">
+  把拒绝做成了调用取消接口。拒绝只是这一个工具不执行，服务端会把结果交给模型，任务继续。取消是另一个按钮、另一个接口。
+</Callout>
+
+<Callout type="warning" title="用 Tab 走到批准按钮，按 Enter 没反应；或者确认之后焦点跑到了页面开头">
+  按钮是加了 `onClick` 的 `div`，键盘按不动；或者按钮消失时没管焦点，它落到了 `body`。用真正的 `<button>`，按钮消失时把焦点放回卡片。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="用户点了「批准」，确认接口返回 200。这时卡片应该显示什么？"
+  options={['显示「成功」', '显示「执行中」', '仍显示「等待确认」', '显示「已批准」']}
+  answer={2}
+  explanation="200 只表示决定已记录、任务回到 running，工具接下来可能成功、失败或超时，这些都在后面的 tool.completed 或 tool.failed 里，这段时间显示「执行中」。最容易选错的是「成功」：把「服务端收到了决定」当成了「工具执行成功」。「等待确认」也不对：决定已经记下，不会再等；「已批准」不是卡片上的一种状态，批准之后到有结果之前就是「执行中」。"
+/>
+
+<Quiz
+  type="single"
+  question="save_note 的原参数是 `{ title: '购物清单', content: '牛奶' }`。用户只把 title 改成「周末采购」，批准时请求体的 arguments 应该是什么？"
+  options={['`{ title: \'周末采购\' }`', '不带 arguments，服务端会自动合并', '`{ title: \'周末采购\', content: \'牛奶\' }`', '`{ title: \'周末采购\', content: null }`']}
+  answer={3}
+  explanation="arguments 是最终执行的完整参数，会整个替换原参数。只发 title，服务端会因为缺 content 返回 422。"
+/>
+
+<Quiz
+  type="single"
+  question="用户点了批准，请求还在路上，事件流先带来了这个调用的 tool.approval_resolved（reject），随后批准请求返回 409 approval_conflict。卡片应该怎样？"
+  options={['显示「执行中」：用户点的是批准，以这个页面上的操作为准', '自动再提交一次批准，直到服务端接受为止', '调用取消接口，把整个任务停掉，免得两边的状态对不上', '显示「已拒绝」，并说明这次提交没有生效']}
+  answer={4}
+  explanation="409 表示这个调用已经有了别的决定，事件流里的结果才是真的。卡片以事件为准，同时让用户知道自己的点击没有生效。重试同样的批准只会再得到 409。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些情况，卡片应该保持「等待确认」，让用户还能再决定？"
+  options={['批准请求返回 422', '批准请求因为网络中断失败了', '批准请求返回 409 run_not_waiting_approval', '收到了 tool.approval_resolved']}
+  answer={[1, 2]}
+  explanation="422 时调用仍在等待确认，可以改了再交；网络中断时决定可能没送达，服务端也还在等（重交同样的决定是安全的）。409 run_not_waiting_approval 说明任务已经不在等它，tool.approval_resolved 说明已经有了决定。"
+/>
+
+<Quiz
+  type="single"
+  question="提交期间，为什么本节用 aria-disabled 标出按钮不可用，而不是 disabled？"
+  options={['给按钮加上 disabled 属性', '加上 aria-disabled，点击处理里判断是否正在提交', '先把批准、拒绝、修改参数三个按钮从卡片上移除，等响应回来再放回', '把按钮换成 div，用 CSS 显示成灰色']}
+  answer={2}
+  explanation="获得焦点的按钮加上 disabled 或被移除，焦点都会退回到 body（HTML 标准的 focus fixup），读屏软件不再报告任何东西，键盘用户丢了位置；div 根本按不动。aria-disabled 只是告诉辅助技术它不可用，按钮仍拿着焦点、仍会触发 onClick，所以点击处理里要自己判断。"
+/>
+
+<Quiz
+  type="single"
+  question="键盘用户的焦点在「批准」按钮上，按 Enter 提交。提交期间要让按钮不能再点，本节的做法是哪一个？"
+  options={['原样显示这段文字，不会执行', '显示一张裂开的图片，并弹出对话框', 'React 报错，拒绝渲染', '文字被 JSON.stringify 去掉了']}
+  answer={1}
+  explanation="React 的 {} 插入的是文本，会被转义，不会变成元素。换成 dangerouslySetInnerHTML 才会生成 img 元素并执行 onerror。"
+/>
+
+## 练习
+
+在 `workspace/1.10/src/ToolCard.tsx` 和 `workspace/1.10/src/useRunTools.ts` 里按「动手写」实现卡片和提交。判题会检查 8 条要求：
+
+- 卡片按工具调用的进度显示：等待确认、执行中、成功、失败
+- 参数按文本显示，不会被当成 HTML
+- 提交期间按钮不可用，再点也只发出一个请求
+- 改过参数后批准，请求带上完整的新参数
+- 服务返回 422 时保留输入，并指出出错的字段
+- 服务返回 409 时以服务端的结果为准，不显示成已批准
+- 拒绝后任务继续，卡片显示已拒绝
+- 只用键盘就能批准，提交后焦点留在卡片里
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.10" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.10" />
+
+<Note>判题时，测试找卡片靠的是根元素上的 `aria-label`（「工具调用 工具名」），找输入框靠的是 `<label>` 里的字段名，找按钮靠的是按钮上的文字「批准」「拒绝」「修改参数」。这些在起始代码和「动手写」里都已经写好，改的时候别动它们。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 参数里有数字、布尔值时，卡片只能原样显示、不能改。给 `editableFields` 加上数字字段，提交前把文本转回数字，转不了时在本地就提示，不用等服务端的 422。
+2. 「修改参数」状态下，按 Esc 退出修改并把焦点放回「修改参数」按钮上。
+
+## 小结
+
+- 确认分两半：事件带来「等待确认」，接口送达决定。接口返回 200 只说明决定记下了，工具的结果在后面的事件里。
+- 卡片的进度只从工具调用表推出来；本地只记「是否正在提交」和失败说明，不做乐观更新。
+- 参数按文本显示。改参数要发完整的对象，422 时保留输入、标出字段，调用仍在等待确认。
+- 相同的决定重交返回 200，不同的决定返回 409：以事件流的结果为准，告诉用户这次没有生效。
+- 拒绝的是一次工具调用，任务会继续；取消才是停下整个任务。
+- 提交期间用 `aria-disabled` 并在点击处理里判断；按钮消失时，把焦点放回卡片。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'React 文档：dangerouslySetInnerHTML', href: 'https://react.dev/reference/react-dom/components/common#dangerously-setting-the-inner-html' },
+    { title: 'OWASP：跨站脚本（XSS）防御速查表', href: 'https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html' },
+    { title: 'HTML 标准：focus fixup 规则', href: 'https://html.spec.whatwg.org/multipage/webappapis.html#focus-fixup-rule' },
+    { title: 'MDN（英文）：aria-disabled', href: 'https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-disabled' },
+    { title: 'MDN（英文）：aria-invalid', href: 'https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-invalid' },
+    { title: 'MDN：tabindex', href: 'https://developer.mozilla.org/zh-CN/docs/Web/HTML/Reference/Global_attributes/tabindex' },
+    { title: 'WAI-ARIA 编写实践：管理焦点', href: 'https://www.w3.org/WAI/ARIA/apg/practices/keyboard-interface/' },
+    { title: 'HTTP 语义（RFC 9110）：409 Conflict', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#name-409-conflict' },
+    { title: 'HTTP 语义（RFC 9110）：422 Unprocessable Content', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#name-422-unprocessable-content' },
+  ]}
+/>

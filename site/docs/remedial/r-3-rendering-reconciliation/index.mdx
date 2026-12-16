@@ -1,0 +1,458 @@
+---
+lesson: 'R.3'
+language: react
+goals:
+  - 说清一次更新经过的触发、渲染、提交三步，以及「组件渲染了」和「DOM 变了」的区别
+  - 判断一段代码点一次、输入一次会让组件渲染几次：批处理、相同的值、父子组件、effect 里再 set
+  - 说清 React 按位置、类型和 key 决定复用还是重建，用稳定的 id 修好下标当 key 造成的错位
+  - 说清 StrictMode 在开发时多调用了什么，读懂开和关时不同的计数
+---
+
+## 为什么需要
+
+0.4 自测里「渲染与批处理」那几道题做错了，或者练习 1 没通过，从这里补起。
+
+写了多年 React，对「这里会不会多渲染一次」多半靠感觉：有时觉得 `await` 之后的几次 `set` 会各渲染一次，有时又以为传了相同的值就一定不渲染。感觉在平时够用，到了流式界面就不够了：模型每秒推几十片文字，每一片都会触发更新，多出来的每一次渲染都乘以几十。1.8 增量渲染 Markdown、1.12 长会话性能，都要先能说清「这次更新会让谁渲染、渲染几次」。
+
+另一类问题和次数无关，但出在同一个机制上：列表里删掉一行，输入框里的内容跑到了别的行。这是 React 决定「复用哪个组件」的规则在起作用。
+
+这一节先把规则讲清，再让你预测 5 个场景的渲染次数，判题会真的渲染一遍来对比；最后修好一个用下标当 key 的附件列表。
+
+## 原理
+
+### 触发、渲染、提交
+
+React 处理一次更新分三步：
+
+<Figure
+  name="remedial/r-3-rendering-reconciliation/render-phases"
+  alt="三列流程图：触发、渲染、提交。触发列：调用 set 函数，更新先放进队列；React 刷新之前攒下的更新合成一次渲染，点击、输入里的更新在事件结束后的微任务里刷新，其他更新在下一个宏任务里刷新；新值和旧值相同时可以跳过，但有时要先调用一次组件才能确认。渲染列：调用组件函数得到新的元素树，StrictMode 下开发时每次调用两遍；父组件渲染时里面写的子组件也渲染，从外面传进来的 children 不会；和上一次的树对比，同一位置、同一类型、同一 key 复用并留下 state，否则卸载旧的、挂载新的。提交列：只改有差别的 DOM；执行 effect，先清理上一次的再执行这一次的；effect 里又 set 会回到触发，多出一轮渲染。"
+  caption="图 1　一次更新的三步，以及每一步里决定渲染次数的规则"
+/>
+
+- **触发**：首次挂载，或者调用了 set 函数。set 不会立刻渲染，只是把更新放进队列。
+- **渲染**：React 调用组件函数，拿到新的元素树，和上一次的比较。这一步只是计算，页面还没变。
+- **提交**：把比较出来的差别写进 DOM，然后执行 effect。
+
+本节说的「渲染一次」，指组件函数被调用一次，不是 DOM 被改了一次。组件渲染了、结果和上次一样，提交阶段什么都不用改。所以「渲染次数」主要影响的是计算量：组件函数里的计算越重、子树越大，多一次渲染越贵。
+
+下面每个结论都有一段能运行的示例。示例在 Node 里用 jsdom 渲染真实的 React 组件，派发真实的点击，打印组件函数被调用的次数：
+
+```bash
+cd lessons/remedial/r-3-rendering-reconciliation
+node examples/principles.mjs
+```
+
+### 批处理：一批更新只渲染一次
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/principles/index.tsx" region="batching"
+```
+
+```text title="运行输出（第 ① 幕）"
+① 批处理：每个按钮点一次，组件渲染几次
+   同一个事件里：1 次
+   定时器回调里：1 次
+   用 flushSync 隔开：2 次
+```
+
+同一个事件处理函数里调用两次 set，只渲染一次。React 18 起，定时器回调、Promise 回调里的多次 set 也会合并，这叫自动批处理（automatic batching）。只有 `flushSync` 能强制把前面的更新立刻渲染出来。
+
+批处理的单位不是「一段同步代码」，也不是「一个 async 函数」，而是「React 下一次刷新之前攒下的所有更新」。什么时候刷新，看更新的优先级：
+
+- 点击、输入这类离散事件里的更新，优先级最高，React 在事件处理结束后的微任务里刷新。
+- 其他更新（定时器、网络回调、`await` 之后的代码）是默认优先级，React 交给调度器，在下一个宏任务里刷新。
+
+本地 `react-dom` 的源码里，set 函数先按当前事件决定优先级（`resolveUpdatePriority` 读 `window.event`，事件已经结束就是默认优先级），再由 `scheduleTaskForRootDuringMicrotask` 分流：同步优先级留在微任务里直接刷新，其余交给调度器排成宏任务。所以 `await` 前后是不是两批，要看 `await` 等的东西什么时候完成：
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/principles/index.tsx" region="batching-await"
+```
+
+```text title="运行输出（第 ①-b 幕）"
+①-b 有 await 时：每个按钮点一次，组件渲染几次
+   点击里 await 三次已完成的 Promise：2 次
+   点击里 await 一个 10 毫秒的定时器：2 次
+   定时器回调里 await 一次已完成的 Promise：1 次
+```
+
+- 第一个按钮切成了 4 段，却只渲染 2 次：点击里的 `setA` 在事件后的微任务里刷新，算一批；后面三段都在微任务里接连执行，更新是默认优先级，等到下一个宏任务才刷新，三段攒成了一批。
+- 第二个按钮 `await` 的是一个真实的定时器，后半段在 10 毫秒后的另一个宏任务里，前一批早已刷新，所以是 2 次。等网络请求也是这样。
+- 第三个按钮在定时器回调里，两次更新都是默认优先级，`await Promise.resolve()` 只是切了一个微任务，刷新之前两次更新已经都排好了，只渲染 1 次。
+
+流式界面正好会遇到第一种情况：网络缓冲里已经攒了好几片时，`reader.read()` 接连在微任务里返回，这几片的 set 会合成一次渲染；数据一片一片慢慢到时，才是每片各渲染一次。所以不要假设「收到几片就渲染几次」。
+
+### 相同的值：可以跳过，但不保证
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/principles/index.tsx" region="same-value"
+```
+
+```text title="运行输出（第 ② 幕）"
+② 相同的值：每个按钮点一次，组件渲染几次
+   传回同一个对象：0 次
+   传一个内容相同的新对象：1 次
+```
+
+React 用 `Object.is` 比较新旧值，相同就跳过。比较的是引用，内容相同的新对象算不同。
+
+「跳过」有一个容易忽略的限定。React 文档的原话是：值相同时会跳过组件和它的子组件，「虽然有些情况下 React 仍可能需要先调用你的组件，再跳过子组件」。场景 ② 会让你遇到这种情况，原因在动手写第 2 步讲。
+
+### 父组件渲染时，子组件也渲染
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/principles/index.tsx" region="parent-child"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 父组件渲染：点两次「父组件 +1」
+   Child 渲染、Child 渲染
+```
+
+`Child` 没有任何 props，父组件每渲染一次，它也渲染一次。原因是父组件函数每次执行，都会新建一个 `<Child />` 元素对象（JSX 就是 `createElement` 调用）。React 拿到的是一个新对象，不比较 props 的内容，直接再调用一次 `Child`。
+
+反过来，如果某个元素对象和上一次是同一个引用，React 会跳过它。什么时候元素对象不变？它不是这次渲染新建的，比如从外面通过 `children` 传进来的元素。场景 ③ 会验证这一点。
+
+用 `memo` 让 React 先比较 props 再决定调不调，是另一种办法，它什么时候有用、什么时候没用，在 R.7 讲。
+
+### 位置、类型和 key 决定复用还是重建
+
+渲染阶段的比较叫调和（reconciliation）。React 按元素在树里的位置一一对应：同一位置、同一类型（同一个组件函数或同一个标签名）、同一个 key，就认为是同一个组件，复用它，state 留下；否则卸载旧的、挂载新的，state 从头开始。
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/principles/index.tsx" region="position"
+```
+
+```text title="运行输出（第 ④ 幕）"
+④ 位置和 key：先把计数点到 3，再切换 flag，看计数还在不在
+   SamePosition：切换后显示「乙：3」
+   WrapperChanged：切换后显示「乙：0」
+   KeyChanged：切换后显示「乙：0」
+```
+
+- `SamePosition`：两个分支在同一位置、都是 `Counter`。在 React 看来这是同一个组件换了 props，计数留下。条件表达式写成两个分支，不代表是两个组件。
+- `WrapperChanged`：外面多包了一层 `div`，`Counter` 在树里的位置变了，计数清零。
+- `KeyChanged`：位置和类型都没变，key 变了，React 按「另一个组件」处理，计数清零。想让一个组件在某个值变化时重置全部 state，换 key 是最直接的办法。
+
+列表里的 key 是同一条规则：React 按 key 把新旧两次的子元素配对。key 用下标，配对的依据就成了「排第几」，而不是「是哪一条」：
+
+<Figure
+  name="remedial/r-3-rendering-reconciliation/key-reuse"
+  alt="两组对比。key={index} 时：移除前三行是 key 0 需求.md 备注写清验收标准、key 1 截图.png 备注报错时的界面、key 2 日志.txt 备注最近一小时；移除需求.md 后，key 0 被认作同一行，变成截图.png 却带着写清验收标准，key 1 变成日志.txt 带着报错时的界面，两行都标红表示备注错位，key 2 被卸载，最近一小时被丢掉。key={item.id} 时：key b 截图.png 和 key c 日志.txt 各自留下自己的备注，标绿；卸载的是 key a 需求.md。"
+  caption="图 2　移除第一行后，两种 key 分别把每一行的 state 交给谁"
+/>
+
+用下标当 key，移除第一行后，原来的第 2 行变成了第 1 行，React 却把第 1 行的 state 交给了它：文件名是新的（来自 props），备注是旧的（来自 state）。只在末尾追加、从不删除和插入的列表，用下标不会出问题；一旦有删除、插入、排序，就要用每一条自己的 id。
+
+### StrictMode 在开发时多做了什么
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/principles/index.tsx" region="strict"
+```
+
+```text title="运行输出（第 ⑤ 幕）"
+⑤ StrictMode：挂载，再把 room 从 a 改成 b
+   不开 StrictMode
+     挂载：渲染 a → effect：连接 a
+     更新：渲染 b → 清理：断开 a → effect：连接 b
+   开 StrictMode
+     挂载：渲染 a → 渲染 a → effect：连接 a → 清理：断开 a → effect：连接 a
+     更新：渲染 b → 渲染 b → 清理：断开 a → effect：连接 b
+```
+
+开发模式下，StrictMode 做两件额外的事：
+
+- 每次渲染都把组件函数调用两遍，用来暴露渲染期间的副作用（比如在函数体里改外部变量）。所以计数会翻倍。
+- 组件挂载时多走一遍「执行 effect → 清理 → 再执行」，用来暴露忘了写清理函数的 effect。更新时不会多走。
+
+这两件事只在开发环境发生，生产构建里没有。本节的预测和判题都按不开 StrictMode 算；示例页可以切换开关，对比两种计数。
+
+## 动手写
+
+练习有两部分：`AttachmentList.tsx` 是一个用下标当 key 的附件列表，要修好；`predictions.ts` 要填 5 个场景的渲染次数预测。场景代码在 `src/scenarios/` 里，只读不改。
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.3" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（7 条）：
+  ✗ 移除一行后，其余各行填好的备注还跟着自己的文件
+  ✗ 在最前面加一行后，原有各行的备注不变，新的一行备注是空的
+  ✗ 预测 ① 与实际一致：点一次「保存」，SaveDraft 渲染几次
+  ✗ 预测 ② 与实际一致：连点三次「置顶」，PinButton 渲染几次
+  ✗ 预测 ③ 与实际一致：点一次「置顶」，两种写法里 Avatar 各渲染几次
+  ✗ 预测 ④ 与实际一致：点两次「切换」，两种写法里 DraftBox 各新挂载几次
+  ✗ 预测 ⑤ 与实际一致：输入框里打一个字，FilteredList 渲染几次
+```
+
+### 第 1 步：给附件一个固定的 id
+
+起始代码里，附件只有文件名，渲染时用下标当 key，移除也按下标：
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/starter/src/AttachmentList.tsx" region="rows"
+```
+
+文件名也不能当 key：列表里允许有两个同名文件，同名的两行 key 相同，React 分不清。要在附件加入列表时生成一个 id，之后不再变。
+
+打开 `workspace/R.3/src/AttachmentList.tsx`，把文件开头的 `Attachment` 接口换成下面的代码，加上 `id` 字段和创建附件的函数：
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/AttachmentList.tsx" region="item"
+```
+
+`crypto.randomUUID()` 是浏览器自带的，生成一个随机的唯一字符串。id 只能在创建时生成一次：写在渲染里（如 `key={crypto.randomUUID()}`），每次渲染 key 都不同，每一行每次都被当成新的，备注全部清空。
+
+然后把 `useState` 的初始值改成 `useState(() => initialNames.map(createAttachment))`，再替换 `addToTop` 和 `remove`，加入列表时生成 id，移除按 id：
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/AttachmentList.tsx" region="actions"
+```
+
+最后把渲染行的 key 换成 id：
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/AttachmentList.tsx" region="rows"
+```
+
+判题结果：7 条中满足 2 条，新满足的是：
+
+- 移除一行后，其余各行填好的备注还跟着自己的文件
+- 在最前面加一行后，原有各行的备注不变，新的一行备注是空的
+
+### 第 2 步：预测场景 ①～③
+
+打开 `predictions.ts`，结构如下，每个字段对应一个场景，次数都不含第一次挂载：
+
+```ts file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/steps/step1/src/predictions.ts" region="types"
+```
+
+起始代码里每个字段都是 `null`：
+
+```ts file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/steps/step1/src/predictions.ts" region="answers"
+```
+
+三个场景的代码：
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/scenarios/SaveDraft.tsx" region="scene"
+```
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/scenarios/PinButton.tsx" region="scene"
+```
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/scenarios/HeaderScenes.tsx" region="scene"
+```
+
+`countRender` 每被调用一次记一次渲染。先自己想好再填，填完判题；判题会把实际次数写在「期望」里。对完再展开看答案和解释。
+
+<details>
+<summary>答案和解释</summary>
+
+```ts file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/steps/step2/src/predictions.ts" region="answers"
+```
+
+- **①** 点击时的 `setStatus` 和 `setSaves` 在点击结束后的微任务里一起刷新，渲染一次；`saveDraft()` 是 10 毫秒后才完成的请求，`await` 之后的 `setStatus` 和 `setSavedAt` 在另一个宏任务里，再攒成一批。两次。以为是 1 次，是把整个 async 函数当成了一批；以为是 3 次，是 React 17 的规则，那时只有事件处理函数里的同步部分会合并。
+- **②** 第 1 次点击把 `false` 改成 `true`，渲染一次。第 2 次点击值相同，但 React 跳不过去：set 函数先检查「这个组件现在有没有还没处理的更新」，有就只能先渲染再说，渲染完发现值没变，才跳过子组件。React 给每个组件保留两份内部记录（当前显示的一份、正在计算的一份），第 1 次更新的标记还留在旧的那份上，直到第 2 次渲染时才被清掉。第 3 次点击时两份都干净了，直接跳过。所以是 2 次。这正是文档那句「有时仍需要先调用你的组件」，次数随 React 内部实现可能变化，写代码时不要依赖它。
+- **③** `InlineHeader` 每次渲染都新建 `<Avatar />` 元素，Avatar 跟着渲染 1 次。`ShellHeader` 里的 `<Avatar />` 是 `ShellHeader` 渲染时建的，作为 `children` 交给 `HeaderShell`；点「置顶」只让 `HeaderShell` 重新渲染，它返回的 `children` 还是同一个对象，React 跳过 Avatar，0 次。
+
+把这一段替换 `predictions` 对象，场景 ④⑤ 先保持 `null`。
+
+</details>
+
+判题结果：7 条中满足 5 条，新满足预测 ①、②、③ 三条。
+
+### 第 3 步：预测场景 ④⑤
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/scenarios/ModeSwitch.tsx" region="scene"
+```
+
+```tsx file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/scenarios/FilteredList.tsx" region="scene"
+```
+
+`countMount` 写在依赖为 `[]` 的 effect 里，每挂载一次记一次。同样先预测、判题，再展开看答案。
+
+<details>
+<summary>答案和解释</summary>
+
+```ts file="../../../../lessons/remedial/r-3-rendering-reconciliation/solution/src/predictions.ts" region="answers"
+```
+
+- **④** `ModeSwitch` 两个分支在同一位置、都是 `DraftBox`，切换只是换了 `label`，DraftBox 一直是同一个，0 次；输入框里的字也会留着。`KeyedModeSwitch` 每次切换 key 都变，旧的卸载、新的挂载，两次切换 2 次。
+- **⑤** 打字触发一次渲染；提交后 effect 执行，`setVisible` 又触发一次。2 次。`visible` 完全可以从 `query` 算出来，在渲染时直接算，就只剩 1 次，也不用担心两个 state 不同步。这类「effect 里同步 state」的写法会被 ESLint 的 `react-hooks/set-state-in-effect` 规则报错，场景代码里关掉了这条规则，R.4 会讲 ESLint 能发现什么。
+
+把这一段替换 `predictions` 对象。
+
+</details>
+
+判题结果：7 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 7 |
+| 第 1 步 | 移除一行、在最前面加一行，备注都不错位 | 2 / 7 |
+| 第 2 步 | 预测 ①②③ | 5 / 7 |
+| 第 3 步 | 预测 ④⑤ | 7 / 7 |
+
+### StrictMode 开和关的实测次数
+
+判题不开 StrictMode。下面的示例把 5 个场景各跑两遍，一遍不开、一遍开：
+
+```js file="../../../../lessons/remedial/r-3-rendering-reconciliation/examples/count-renders.mjs" region="harness"
+```
+
+```bash
+node examples/count-renders.mjs
+```
+
+```text title="运行输出"
+① SaveDraft：点一次「保存」
+   不开 StrictMode：SaveDraft 渲染 2 次
+   开 StrictMode：SaveDraft 渲染 4 次
+② PinButton：连点三次「置顶」
+   不开 StrictMode：PinButton 渲染 2 次
+   开 StrictMode：PinButton 渲染 4 次
+③-a InlineHeader：点一次「置顶」
+   不开 StrictMode：Avatar 渲染 1 次
+   开 StrictMode：Avatar 渲染 2 次
+③-b ShellHeader：点一次「置顶」
+   不开 StrictMode：Avatar 渲染 0 次
+   开 StrictMode：Avatar 渲染 0 次
+④-a ModeSwitch：点两次「切换」
+   不开 StrictMode：DraftBox 新挂载 0 次
+   开 StrictMode：DraftBox 新挂载 0 次
+④-b KeyedModeSwitch：点两次「切换」
+   不开 StrictMode：DraftBox 新挂载 2 次
+   开 StrictMode：DraftBox 新挂载 4 次
+⑤ FilteredList：输入一个字
+   不开 StrictMode：FilteredList 渲染 2 次
+   开 StrictMode：FilteredList 渲染 4 次
+```
+
+- 渲染次数都正好翻倍：每次渲染调用两遍组件函数。没渲染的（③-b）还是 0。
+- 挂载次数：④-a 没有新挂载，开不开都是 0；④-b 每次新挂载都多走一遍「执行、清理、再执行」，`countMount` 被调用两次，2 变成 4。
+- 在 Chrome 里打开示例页，切换 StrictMode 开关，数到的次数和上面一致。
+
+开发时在控制台或 React DevTools 里看到的次数，要先想清楚开没开 StrictMode，再去和预期比。
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo R.3 --mine" />
+
+页面上半部分选一个场景，点「计数清零」，再照着「操作」做一遍，对比实际次数和你填的预测；顶部的开关决定场景外面包不包 StrictMode。下半部分是附件列表：给每一行填上备注，移除第一行，或者在最前面加一个同名文件，看备注有没有跟着文件走。
+
+## 常见错误
+
+<Callout type="warning" title="移除一行后，下面每一行的备注都往上串了一行">
+  key 用了下标。移除后每一行的下标都变了，React 按下标把 state 交给了新排在那个位置的文件。给每一条数据一个创建时生成、之后不变的 id 当 key。
+</Callout>
+
+<Callout type="warning" title="加了一个同名文件，原来那一行的备注跑到了新行上">
+  key 用了文件名。两行同名，key 就相同，React 把旧行的 state 配给了排在前面的新行，控制台还会警告 key 重复。key 要能唯一标识一条数据，文件名、标题这类可能重复的字段不行。
+</Callout>
+
+<Callout type="warning" title="每次增删一行，所有备注都被清空">
+  key 写成了 `Math.random()` 或在渲染时调用 `crypto.randomUUID()`。每次渲染 key 都不同，每一行每次都被卸载重建。id 要在数据创建时生成一次，存进 state。
+</Callout>
+
+<Callout type="warning" title="开发时数到的渲染次数是预期的两倍">
+  开着 StrictMode。开发模式下每次渲染都调用两遍组件函数，挂载时 effect 还会多走一遍。先确认开没开，再和预期比；生产构建里没有这些额外调用。
+</Callout>
+
+<Callout type="warning" title="在 effect 里根据 state 算出另一个 state，每次输入渲染两次">
+  effect 在提交之后才执行，里面的 set 会再触发一轮渲染。能从现有 props 和 state 算出来的值，直接在渲染时算；计算很重时用 `useMemo` 缓存。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。题目都不开 StrictMode。</Note>
+
+<Quiz
+  type="single"
+  question="一个点击处理函数里依次执行 `setA(1)`、`await save()`、`setB(2)`、`setC(3)`，`save()` 发请求保存，几十毫秒后返回。React 19 下点一次，这个组件渲染几次？"
+  options={['1 次：整个函数里的更新合成一批', '3 次：await 之后的更新不再合并', '2 次：await 前一批、await 后一批', '0 次：async 函数里的更新要等函数结束才生效']}
+  answer={3}
+  explanation="点击里的 setA 在事件结束后的微任务里刷新，渲染一次；请求几十毫秒后才返回，之后的 setB、setC 是默认优先级，在下一个宏任务里一起刷新，再渲染一次。React 18 起 Promise 回调里的更新也会合并，所以不是 3 次。要是 await 的是一个已经完成的 Promise，后面的更新可能和别的更新攒到同一批里。"
+/>
+
+<Quiz
+  type="single"
+  question="父组件里写着 `<Panel><Chart /></Panel>`，`Panel` 内部有一个 `open` state。点 Panel 的按钮切换 `open`，只有 Panel 重新渲染。Chart 会渲染吗？"
+  options={['会，Panel 渲染时它的子元素都会渲染', '不会，Chart 元素是父组件创建的，Panel 渲染时它还是同一个对象', '会，因为 Chart 没有用 memo', '不会，因为 Chart 没有 props']}
+  answer={2}
+  explanation="`<Chart />` 是父组件渲染时创建的元素，作为 children 交给 Panel。只有 Panel 重新渲染时，它返回的 children 还是那个对象，React 直接跳过。没有 props 不是原因：写在 Panel 内部的无 props 子组件照样会跟着渲染。"
+/>
+
+<Quiz
+  type="single"
+  question="`{isEditing ? <TitleInput placeholder='编辑标题' /> : <TitleInput placeholder='预览' />}`，在输入框里打了几个字后切换 `isEditing`。输入框里的字会怎样？"
+  options={['清空，两个分支是两个不同的组件', '清空，因为 placeholder 变了', '取决于有没有给 TitleInput 加 memo', '保留，同一位置、同一类型的组件被复用']}
+  answer={4}
+  explanation="React 只看位置、类型和 key。两个分支在同一位置、都是 TitleInput、都没有 key，React 认为是同一个组件换了 props，state 保留。要让它重置，给两个分支不同的 key。"
+/>
+
+<Quiz
+  type="single"
+  question="待办列表用 `key={index}`，每一行用自己的 state 存「已勾选」。删掉第一行后会怎样？"
+  options={['原来第一行的勾选状态出现在新的第一行上', '所有行的勾选状态都被清空', '一切正常，删除后 React 会重新分配 state', '控制台报错，页面不更新']}
+  answer={1}
+  explanation="下标当 key 时，删除后新的第一行拿到的 key 还是 0，React 把 key 0 的 state 交给了它，于是勾选状态跟着位置走了。最后一个 key 被卸载，原来最后一行的状态丢失。"
+/>
+
+<Quiz
+  type="single"
+  question="开发环境开着 StrictMode，一个带 `useEffect(() => { connect(); return disconnect; }, [])` 的组件挂载。下面哪个顺序是对的？"
+  options={['render → connect', 'render → connect → render → connect', 'render → render → connect → disconnect → connect', 'render → render → connect']}
+  answer={3}
+  explanation="StrictMode 在开发时把每次渲染的组件函数调用两遍；挂载时还会多走一遍 effect 的「执行、清理、再执行」，用来暴露漏写的清理函数。生产构建里只有 render → connect。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些情况会让一个组件多渲染一次？"
+  options={['在 useEffect 里根据 props 调用 setState 同步出另一个 state', '同一个事件处理函数里连续调用三次 setState', '父组件重新渲染，而这个组件（没有用 memo）写在父组件的 JSX 里', '调用 setState 传入一个内容相同的新数组']}
+  answer={[1, 3, 4]}
+  explanation="effect 在提交后执行，里面的 set 会再触发一轮；父组件渲染时，写在它 JSX 里的子组件也会被调用；新数组和旧数组不是同一个引用，Object.is 不相等。同一个事件里的三次 setState 会合成一次渲染，不会多出来。"
+/>
+
+## 练习
+
+在 `workspace/R.3/src/` 里改 `AttachmentList.tsx`、填 `predictions.ts`。判题会检查 7 条要求：
+
+- 移除一行后，其余各行填好的备注还跟着自己的文件
+- 在最前面加一行后，原有各行的备注不变，新的一行备注是空的
+- 预测 ① 与实际一致：点一次「保存」，SaveDraft 渲染几次
+- 预测 ② 与实际一致：连点三次「置顶」，PinButton 渲染几次
+- 预测 ③ 与实际一致：点一次「置顶」，两种写法里 Avatar 各渲染几次
+- 预测 ④ 与实际一致：点两次「切换」，两种写法里 DraftBox 各新挂载几次
+- 预测 ⑤ 与实际一致：输入框里打一个字，FilteredList 渲染几次
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.3" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo R.3" />
+
+<Note>预测对不上时，判题输出的「期望」是真的渲染一遍数出来的次数，「实际」是你填的数。先想清楚差在哪一步，再回看原理里对应的一节，不要只把数字改过去。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `FilteredList` 改成在渲染时直接算出 `visible`，去掉那个 effect，再运行 `node examples/count-renders.mjs`，看第 ⑤ 幕的次数变成多少。
+2. 在示例页打开 StrictMode，对场景 ② 连点五次「置顶」，记下次数；再想一想，为什么不该让业务逻辑依赖「渲染了几次」。
+
+## 小结
+
+- 一次更新分触发、渲染、提交三步。渲染是调用组件函数并比较，提交才改 DOM、执行 effect。
+- React 刷新之前攒下的更新合成一次渲染：点击、输入里的更新在事件后的微任务里刷新，其他更新在下一个宏任务里刷新。`await` 一个真实的请求或定时器，前后是两批；`await` 已经完成的 Promise，后面几段可能合成一批。
+- 值相同（`Object.is`）时 React 会跳过，但有时要先调用一次组件才能确认，不要依赖具体次数。
+- 父组件渲染时，它这次新建的子元素都会被调用；元素对象没变（比如从外面传进来的 children）就跳过。
+- 同一位置、同一类型、同一 key 才复用，state 跟着组件走。列表的 key 要用创建时生成、之后不变的 id。
+- StrictMode 在开发时把渲染调用两遍、挂载时多走一遍 effect，计数要先确认开没开。
+- effect 里再 set 会多一轮渲染，能在渲染时算出来的值不要放进 state。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'React 文档：渲染和提交', href: 'https://react.dev/learn/render-and-commit' },
+    { title: 'React 文档：把一系列 state 更新加入队列', href: 'https://react.dev/learn/queueing-a-series-of-state-updates' },
+    { title: 'React 文档：useState 的 set 函数（相同的值会跳过）', href: 'https://react.dev/reference/react/useState#setstate' },
+    { title: 'React 文档：对 state 进行保留和重置', href: 'https://react.dev/learn/preserving-and-resetting-state' },
+    { title: 'React 文档：用 key 保持列表项的顺序', href: 'https://react.dev/learn/rendering-lists#keeping-list-items-in-order-with-key' },
+    { title: 'React 文档：StrictMode', href: 'https://react.dev/reference/react/StrictMode' },
+    { title: 'React 文档：你可能不需要 Effect', href: 'https://react.dev/learn/you-might-not-need-an-effect' },
+    { title: 'React 18 发布说明：自动批处理', href: 'https://react.dev/blog/2022/03/29/react-v18#new-feature-automatic-batching' },
+  ]}
+/>

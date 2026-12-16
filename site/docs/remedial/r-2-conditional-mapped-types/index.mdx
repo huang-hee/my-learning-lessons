@@ -1,0 +1,542 @@
+---
+lesson: 'R.2'
+language: typescript
+goals:
+  - 写出带 infer 的条件类型，逐步推出它对一个联合的计算结果，说清它为什么会把联合拆开、怎样不拆
+  - 用模板字面量类型从事件名里取出前缀，拼出「前缀.*」这样的通配写法
+  - 写出用 as 改键的映射类型，把事件联合改写成「事件名 → 事件」的查找表
+  - 写出类型安全的事件总线：订阅的写法决定回调参数的类型，拼错的事件名报类型错误
+prerequisites:
+  - 'R.1'
+---
+
+<Note>0.3 自测的第 9～14 题答错，或者 0.3 的练习 3、练习 4 没通过，来这一节。这一节接着用 R.1 写好的 `AgentEvent`，没学 R.1 的先看 R.1 的「可辨识联合」和「泛型」两小节。</Note>
+
+## 为什么需要
+
+Agent 页面上好几个部分都关心任务事件：消息区要 `message.delta`，工具卡片要全部 `tool.` 开头的事件，状态栏只关心任务什么时候结束。让它们各自去 `switch` 全部事件，代码会散得到处都是。常见的做法是放一个事件总线（event bus）：收到事件就 `emit`，各部分按需 `on` 订阅。
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/starter/src/bus.ts" region="starter"
+```
+
+这是起始代码。它能按完整的事件名订阅，但还缺几样东西：
+
+- `on('tool.*', …)` 这样的通配订阅收不到任何事件；`once` 和取消订阅都没做。
+- 回调参数是全部 7 种事件的联合。订阅了 `'tool.requested'`，回调里还要再判断一次 `type` 才能读 `data.name`。
+- 第一个参数是 `string`，`on('tool.request', …)` 拼错了不报错，回调永远不会被调用。
+
+运行时的部分是普通的 JavaScript。难的是类型：回调参数的类型要从第一个参数的值算出来，`'tool.requested'` 算出 `ToolRequested`，`'tool.*'` 算出 `ToolRequested | ToolCompleted`。这需要三样工具：条件类型、模板字面量类型、映射类型。这一节先分别讲清三样工具，再把它们拼成总线的类型。
+
+## 原理
+
+<Note>本节示例在课程目录 `lessons/remedial/r-2-conditional-mapped-types` 下运行。`examples/types/` 里是只看类型的示例，用 `node examples/inspect.ts <文件>` 查看：它按行号打印类型错误，以及标了 `// 看类型` 的那一行算出来的类型，行号与代码块左侧的行号一致。</Note>
+
+### 条件类型与 infer：在类型里写判断（第 10 题）
+
+条件类型（conditional type）写成 `A extends B ? X : Y`：`A` 能赋值给 `B` 时结果是 `X`，否则是 `Y`。在 `B` 里写 `infer D`，表示「这个位置是什么类型，就把它叫作 `D`」，匹配上之后可以在 `X` 里用：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/conditional.ts" region="infer"
+```
+
+```bash
+node examples/inspect.ts examples/types/conditional.ts
+```
+
+```text title="运行输出（第 16、17 行）"
+第 16 行  ToolData = { call_id: string; name: string; arguments: Record<string, unknown> | null; raw_arguments?: string | undefined; }
+第 17 行  NotAnEvent = never
+```
+
+逐步代入：
+
+```text title="推导过程"
+DataOf<ToolRequested>
+① 代入：ToolRequested extends { data: infer D } ? D : never
+② 匹配：ToolRequested 有 data 字段，D = ToolRequested['data']
+③ 结果：{ call_id: string; name: string; arguments: …; raw_arguments?: … }
+
+DataOf<string>
+① 代入：string extends { data: infer D } ? D : never
+② 匹配：string 上没有 data，走 : 后面的分支
+③ 结果：never
+```
+
+`infer` 能放在任何位置：函数参数、返回值、`Promise<infer R>` 的尖括号里。0.3 的 `ArgsOf` 就是把它放在函数参数的位置。
+
+### 遇到联合时逐个成员计算（第 9、11 题）
+
+R.1 的 `pickEvents` 用了内置的 `Extract<AgentEvent, { type: K }>`，它的定义就是一个条件类型。下面自己写一个同样的 `OnlyRequested`，看它怎样从 7 个成员里挑出一个：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/conditional.ts" region="distribute"
+```
+
+```text title="运行输出（第 24～28 行）"
+第 24 行  Step1 = never
+第 25 行  Step2 = never
+第 26 行  Step3 = ToolRequested
+第 27 行  Whole = ToolRequested
+第 28 行  AllData = Record<string, never> | { message_id: string; delta: string; }
+```
+
+把 `AgentEvent` 整个放进去时，`AgentEvent` 本身不能赋值给 `{ type: 'tool.requested' }`（其中 6 个成员的 `type` 不对），按字面理解结果该是 `never`。实际结果是 `ToolRequested`，因为条件类型把联合拆开了：
+
+```text title="推导过程"
+OnlyRequested<AgentEvent>
+① 展开联合：OnlyRequested<RunStarted | MessageDelta | ToolRequested | … | RunCancelled>
+② 拆开，逐个成员代入：
+     OnlyRequested<RunStarted>     = RunStarted extends { type: 'tool.requested' } ? … : never = never
+     OnlyRequested<MessageDelta>   = never
+     OnlyRequested<ToolRequested>  = ToolRequested
+     OnlyRequested<ToolCompleted>  = never
+     OnlyRequested<RunCompleted>   = never
+     OnlyRequested<RunFailed>      = never
+     OnlyRequested<RunCancelled>   = never
+③ 合并：never | never | ToolRequested | never | never | never | never
+④ never 在联合里不占位置：ToolRequested
+```
+
+<Figure
+  name="remedial/r-2-conditional-mapped-types/distributive"
+  alt="展开图：左边是 OnlyRequested<AgentEvent>。AgentEvent 被拆成 7 个成员，每个成员各自代入条件类型 E extends { type: 'tool.requested' } ? E : never，得到 6 个 never 和 1 个 ToolRequested；右边把 7 个结果用竖线合并，never 被去掉，最终是 ToolRequested。下方对照：两边套上方括号的写法 [E] extends [...] 不拆开，AgentEvent 整体判断失败，结果是 never。"
+  caption="图 1　条件类型遇到联合：拆开、逐个计算、再合并"
+/>
+
+这叫分布式条件类型（distributive conditional type）。拆开只在一种情况下发生：`extends` 左边是一个泛型参数本身（这里的 `E`），而传进来的是联合。`AllData` 也是这样算的：两个成员的 `data` 各取一次，再合起来。
+
+不想拆开时，两边各套一层方括号，`[E]` 不再是「泛型参数本身」：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/conditional.ts" region="no-distribute"
+```
+
+```text title="运行输出（第 35、36 行）"
+第 35 行  WholeResult = never
+第 36 行  SingleResult = ToolRequested
+```
+
+拆开还有两个容易被忽略的后果：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/conditional.ts" region="never"
+```
+
+```text title="运行输出（第 42、43 行）"
+第 42 行  Mixed = boolean
+第 43 行  FromNever = never
+```
+
+- `Mixed`：拆开后一个成员得 `true`、一个得 `false`，合起来是 `true | false`，也就是 `boolean`。想问「是不是全都是」时要套方括号。
+- `FromNever`：`never` 是没有成员的联合，拆开后一个成员也没有，什么都不计算，结果仍是 `never`，连 `false` 都不是。
+
+依据见 TypeScript 手册的 [Distributive Conditional Types](https://www.typescriptlang.org/docs/handbook/2/conditional-types.html#distributive-conditional-types)。
+
+### 模板字面量：拼出字符串类型，也能拆开它（第 13 题）
+
+模板字面量类型（template literal type）的写法和 JavaScript 的模板字符串一样，只是写在类型的位置上。它可以和 `infer` 一起用，从字符串里取出一段。总线需要的「事件名 → 通配写法」就这样写：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/template.ts" region="wildcard"
+```
+
+```bash
+node examples/inspect.ts examples/types/template.ts
+```
+
+```text title="运行输出（第 11～13 行）"
+第 11 行  One = "tool.*"
+第 12 行  NoDot = never
+第 13 行  All = "tool.*" | "run.*" | "message.*"
+```
+
+```text title="推导过程"
+Wildcard<'tool.requested'>
+① 代入：'tool.requested' extends `${infer Prefix}.${string}` ? `${Prefix}.*` : never
+② 匹配：在第一个 . 处切开，Prefix = 'tool'，后面的 'requested' 由 ${string} 接住
+③ 结果：`${'tool'}.*` = 'tool.*'
+
+Wildcard<EventType>
+① EventType 是 7 个事件名的联合，T 是泛型参数本身，逐个成员计算：
+     'run.started' → 'run.*'      'message.delta' → 'message.*'    'tool.requested' → 'tool.*'
+     'tool.completed' → 'tool.*'  'run.completed' → 'run.*'        'run.failed' → 'run.*'
+     'run.cancelled' → 'run.*'
+② 合并，重复的成员只留一个：'tool.*' | 'run.*' | 'message.*'
+```
+
+`infer` 遇到多个可能的切点时取最左边的那个：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/template.ts" region="leftmost"
+```
+
+```text title="运行输出（第 19 行）"
+第 19 行  ThreeParts = ["run", "step.started"]
+```
+
+`Head` 是第一个 `.` 之前的部分，后面的 `.` 都留给 `Rest`。所以 `Wildcard<'a.b.c'>` 得到 `'a.*'`，与运行时 `startsWith('a.')` 的判断一致。
+
+反过来，`` `tool.${string}` `` 本身也是一个类型，表示「以 `tool.` 开头的任意字符串」。用它做 `Extract` 的条件，就能按前缀挑出事件名；联合放在插值的位置时，会展开成所有组合：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/template.ts" region="match-prefix"
+```
+
+```text title="运行输出（第 23、24 行）"
+第 23 行  ToolTypes = "tool.requested" | "tool.completed"
+第 24 行  Combined = "run.started" | "run.failed" | "tool.started" | "tool.failed"
+```
+
+### 映射类型：遍历一组键生成对象类型（第 12、14 题）
+
+映射类型（mapped type）写成 `{ [K in 键的联合]: 值的类型 }`，对每个键生成一个字段。`Partial`、`Readonly`、`Record` 都是这样定义的。`in` 后面不一定是 `keyof`，可以是任何联合；`as` 子句把键改成别的值：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/mapped.ts" region="event-map"
+```
+
+```bash
+node examples/inspect.ts examples/types/mapped.ts
+```
+
+```text title="运行输出（第 11、12 行）"
+第 11 行  Table = { "run.started": RunStarted; "message.delta": MessageDelta; "tool.requested": ToolRequested; "tool.completed": ToolCompleted; "run.completed": RunCompleted; "run.failed": RunFailed; "run.cancelled": RunCancelled; }
+第 12 行  Found = ToolRequested
+```
+
+```text title="推导过程"
+EventMap<AgentEvent>
+① Ev 依次取 AgentEvent 的每个成员
+② 每个成员生成一个字段：键是 as 后面的 Ev['type']，值是 Ev 本身
+     Ev = RunStarted    → 键 'run.started'，值 RunStarted
+     Ev = MessageDelta  → 键 'message.delta'，值 MessageDelta
+     ……
+③ 合成一个对象类型，按事件名就能查到事件：EventMap<AgentEvent>['tool.requested'] = ToolRequested
+```
+
+`as` 的结果是 `never` 时，这个字段不生成，用它可以过滤：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/mapped.ts" region="filter-keys"
+```
+
+```text title="运行输出（第 17 行）"
+第 17 行  ToolTable = { "tool.requested": ToolRequested; "tool.completed": ToolCompleted; }
+```
+
+改键时最常见的错误是忘了 `keyof T` 不只是字符串：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/mapped.ts" region="rename-keys"
+```
+
+```text title="运行输出（第 26～28 行）"
+第 26 行  RunSetters = { setStatus: (value: string) => void; setSteps: (value: number) => void; }
+第 28 行  报错：Type 'K' does not satisfy the constraint 'string'.
+          Type 'keyof T' is not assignable to type 'string'.
+          Type 'string | number | symbol' is not assignable to type 'string'.
+          Type 'number' is not assignable to type 'string'.
+```
+
+对象的键可以是 `string`、`number`、`symbol`，`keyof T` 的类型是三者的子集，而 `Capitalize` 只接受字符串。`keyof T & string` 只留下字符串键；也可以写成 `Capitalize<K & string>`。
+
+映射类型只处理一层。`Readonly<{ data: { delta: string } }>` 让 `data` 字段不能重新赋值，`data.delta` 却仍然可以改。依据见 TypeScript 手册的 [Mapped Types](https://www.typescriptlang.org/docs/handbook/2/mapped-types.html#key-remapping-via-as) 和 [Template Literal Types](https://www.typescriptlang.org/docs/handbook/2/template-literal-types.html)。
+
+### 拼起来：on('tool.*') 的回调参数怎么算出来
+
+总线的类型分两部分。第一部分规定 `on` 的第一个参数能写什么：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/solution/src/bus.ts" region="pattern"
+```
+
+第二部分规定写了之后回调收到什么：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/solution/src/bus.ts" region="match"
+```
+
+`on` 把两部分连起来：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/solution/src/bus.ts" region="bus-types"
+```
+
+用这两部分算几个例子：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/types/match.ts" region="compute"
+```
+
+```bash
+node examples/inspect.ts examples/types/match.ts
+```
+
+```text title="运行输出"
+第 9 行  Patterns = "run.started" | "message.delta" | "tool.requested" | "tool.completed" | "run.completed" | "run.failed" | "run.cancelled" | "run.*" | "message.*" | "tool.*"
+第 10 行  ByWildcard = ToolRequested | ToolCompleted
+第 11 行  ByName = RunFailed
+第 12 行  ByUnion = ToolRequested | ToolCompleted | RunFailed
+```
+
+调用 `bus.on('tool.*', handler)` 时，编译器的推导：
+
+```text title="推导过程"
+bus.on('tool.*', (event) => …)，总线是 createBus<AgentEvent>()，E = AgentEvent
+
+① 推断 P：实参是字面量 'tool.*'，P = 'tool.*'
+② 检查约束：P extends Pattern<AgentEvent>
+     Pattern<AgentEvent> = EventType | Wildcard<EventType>
+                         = 7 个事件名 | 'run.*' | 'message.*' | 'tool.*'
+     'tool.*' 在里面，通过；写成 'tools.*' 就不在，报错
+③ 回调参数：Match<AgentEvent, 'tool.*'>
+     'tool.*' extends `${infer Prefix}.*` → 匹配，Prefix = 'tool'
+     → Extract<AgentEvent, { type: `tool.${string}` }>
+④ Extract 逐个成员计算：
+     RunStarted 的 type 'run.started' 不以 tool. 开头 → never
+     MessageDelta → never
+     ToolRequested 的 type 'tool.requested' 以 tool. 开头 → ToolRequested
+     ToolCompleted → ToolCompleted
+     RunCompleted、RunFailed、RunCancelled → never
+⑤ 结果：event 的类型是 ToolRequested | ToolCompleted
+
+bus.on('run.failed', …)
+③ 'run.failed' 不以 .* 结尾，第一个条件不成立
+   → 'run.failed' 是 EventMap<AgentEvent> 的键 → EventMap<AgentEvent>['run.failed'] = RunFailed
+```
+
+<Figure
+  name="remedial/r-2-conditional-mapped-types/match-wildcard"
+  alt="类型演算流程图：bus.on('tool.*', handler) 先推断 P 为 'tool.*'；再检查约束，Pattern<AgentEvent> 由 7 个事件名和 Wildcard 算出的 'run.*'、'message.*'、'tool.*' 组成，'tool.*' 在其中；然后进入 Match：判断 P 是否形如「前缀.*」，是的分支用 infer 取出 Prefix = 'tool'，再用 Extract 按 tool. 前缀挑出 ToolRequested 和 ToolCompleted；否的分支（如 'run.failed'）用映射类型 EventMap 按事件名查表，得到 RunFailed。最终结果作为 handler 的参数类型。"
+  caption="图 2　订阅的写法如何一步步变成回调参数的类型"
+/>
+
+`Match` 的两个分支各用了一样工具：通配写法用 `infer` 拆出前缀、模板字面量挑事件；完整事件名用映射类型查表。完整事件名换成 `Extract<E, { type: P }>` 结果相同，这里用查表是为了用上映射类型。`ByUnion` 一行说明 `Match` 对 `P` 也会拆开计算：`P` 是两种写法的联合时，结果是两边匹配到的事件合在一起。
+
+## 动手写
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.2" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ on('tool.*') 收到 tool. 开头的全部事件，不收其他事件
+  ✗ once 的回调只调用一次，不影响排在它后面的回调
+  ✗ 调用 on、once 返回的函数后，不再收到事件
+  ✗ on('tool.requested') 的回调参数就是 tool.requested 事件
+  ✗ on('tool.*') 的回调参数是全部 tool. 事件的联合
+  ✗ 拼错的事件名、不存在的通配前缀报类型错误
+
+已满足的要求（2 条）：
+  ✓ on 只收到指定类型的事件，多个回调按订阅顺序调用
+  ✓ emit 只接受字段与 type 对得上的事件
+```
+
+`workspace/R.2/src/events.ts` 是 R.1 写好的事件类型，不用改。下面分三步改 `workspace/R.2/src/bus.ts`：先把运行行为做对，再分两步把类型做对。
+
+### 第 1 步：通配、once 和取消订阅
+
+`Handler`、`Unsubscribe`、`Bus` 三个类型先不动。在 `Bus` 接口后面加上判断是否匹配的函数：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/steps/step1/src/bus.ts" region="matches"
+```
+
+`slice(0, -1)` 只去掉 `*`，保留点：`'tool.*'` 变成 `'tool.'`，`tools.listed` 不会被匹配上。
+
+然后整个替换 `createBus`：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/steps/step1/src/bus.ts" region="create-bus"
+```
+
+- 每个订阅是一个 `{ pattern, handler }` 对象，取消订阅时按对象删除。同一个函数订阅两次是两个订阅，取消一个不影响另一个。
+- `once` 用 `on` 订阅一个包装函数，第一次被调用时先取消自己再调用原来的回调。
+- `emit` 先复制一份再遍历。`once` 的回调会在分发途中取消订阅，直接遍历原来的集合（或者用数组加 `splice`）会让排在后面的回调漏掉或多收，「常见错误」里有演示。
+
+判题结果：8 条中满足 5 条，新满足的是：
+
+- on('tool.*') 收到 tool. 开头的全部事件，不收其他事件
+- once 的回调只调用一次，不影响排在它后面的回调
+- 调用 on、once 返回的函数后，不再收到事件
+
+### 第 2 步：按事件名订阅时推断回调参数
+
+把 `Bus` 接口换成下面的写法：第一个参数成为泛型参数 `K`，回调参数用 `Extract` 从事件联合里挑出对应的成员。
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/steps/step2/src/bus.ts" region="bus-types"
+```
+
+`createBus` 里的 `on` 和 `once` 也要换成同样的签名，`emit` 不变：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/examples/steps/step2/src/bus.ts" region="create-bus"
+```
+
+`handler as Handler<E>` 是整个文件唯一的断言。集合里存的回调要能接收任意事件，传进来的回调只接收挑出来的那种；`emit` 只把匹配的事件交给它，这一点编译器推不出来，由 `matches` 在运行时保证。断言放在存进集合的这一处，对外的类型仍然精确。
+
+判题结果：8 条中满足 6 条，新满足「on('tool.requested') 的回调参数就是 tool.requested 事件」。这时 `on('tool.*', …)` 反而报类型错误了：`'tool.*'` 不是事件名，不满足 `K extends E['type']`。
+
+### 第 3 步：加上通配写法
+
+在文件开头（`Handler` 之前）加上原理一节的两段类型：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/solution/src/bus.ts" region="pattern"
+```
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/solution/src/bus.ts" region="match"
+```
+
+再把 `Bus` 接口换成用 `Pattern` 和 `Match` 的版本：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/solution/src/bus.ts" region="bus-types"
+```
+
+最后整个替换 `createBus`，`on` 和 `once` 的签名跟着换成 `P extends Pattern<E>`：
+
+```ts file="../../../../lessons/remedial/r-2-conditional-mapped-types/solution/src/bus.ts" region="create-bus"
+```
+
+删掉文件开头「起始版本：……」那两行说明。
+
+判题结果：8 条全部满足，新满足的是：
+
+- on('tool.*') 的回调参数是全部 tool. 事件的联合
+- 拼错的事件名、不存在的通配前缀报类型错误
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 按订阅顺序调用；emit 的参数类型 | 2 / 8 |
+| 第 1 步 | 通配订阅；once；取消订阅 | 5 / 8 |
+| 第 2 步 | 按事件名订阅时的回调参数 | 6 / 8 |
+| 第 3 步 | 通配订阅时的回调参数；拼错的写法报错 | 8 / 8 |
+
+### 看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo R.2 --mine" />
+
+示例建三个订阅，依次 emit 一次任务的 6 个事件，最后请编译器说出回调参数的类型。参考答案的输出：
+
+```text title="运行输出"
+第 1 幕：三个订阅，依次 emit 一次任务的 6 个事件
+  [once run.*]    #1 run.started
+  [message.delta] #2 我来算一下
+  [tool.*]        #3 tool.requested
+  [tool.*]        #4 tool.completed
+  [message.delta] #5 结果是 42
+
+第 2 幕：once 已经触发过，再取消一次也没有影响；再 emit 一个 run.completed
+  （上面没有新的输出才对）
+
+第 3 幕：编译器眼里的回调参数
+  on('tool.requested')：ToolRequested
+  on('tool.*')：ToolRequested | ToolCompleted
+```
+
+`once('run.*')` 只收到第一个 `run.` 事件，第 6 个事件 `run.completed` 到来时它已经取消了。
+
+## 常见错误
+
+<Callout type="warning" title="once 的回调执行后，排在它后面的回调这一次没被调用">
+  回调存在数组里，`once` 在分发途中 `splice` 掉自己，`forEach` 的下标后移一位，跳过了下一个回调。运行 `node examples/bus-pitfalls.ts` 的第 ① 幕能看到只调用了 once。分发前先复制一份再遍历，或者用 `Set` 存订阅。
+</Callout>
+
+<Callout type="warning" title="订阅 tool.* 却收到了 tools.listed">
+  去掉的是 `'.*'`，剩下的 `'tool'` 也是 `'tools.listed'` 的开头。只去掉 `*`，保留点，见第 ② 幕。
+</Callout>
+
+<Callout type="warning" title="on('tool.*') 的回调里读 event.type 报「不存在于 never」">
+  回调参数直接写成了 `Extract<E, { type: P }>`。没有一个事件的 `type` 恰好是 `'tool.*'`，挑出来的结果是 `never`。通配写法要先用 `infer` 取出前缀，再按 `` `${Prefix}.${string}` `` 挑选。
+</Callout>
+
+<Callout type="warning" title="on('tools.*') 写错了前缀也不报错">
+  第一个参数的类型写成了 `string` 或者 `` `${string}.*` ``，任何前缀都能通过。用 `Wildcard<E['type']>` 从已有的事件名生成通配写法，只有真实存在的前缀才合法。
+</Callout>
+
+<Callout type="warning" title="订阅了 tool.requested，回调里还要再判断一次 type">
+  `on` 的第一个参数不是泛型参数，回调参数只能是全部事件的联合。让第一个参数成为泛型参数，回调参数的类型由它算出来。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。题目里的事件类型都是 R.1 的版本。</Note>
+
+<Quiz
+  type="single"
+  question="`type DataOf<E> = E extends { data: infer D } ? D : never`，`DataOf<RunCompleted | RunFailed>` 是什么？"
+  options={['`never`：两个成员的 `data` 结构不同，联合作为整体匹配不上 `{ data: infer D }`', '`{ output: string } & { error: … }`：两边的 `data` 合并成一个对象', '`{ output: string } | { error: { code: string; message: string; details?: … } }`', '`unknown`']}
+  answer={3}
+  explanation="`E` 是泛型参数本身，传入联合时逐个成员计算：`RunCompleted` 的 `data` 是 `{ output: string }`，`RunFailed` 的是 `{ error: … }`，再用 `|` 合并成联合，不是交叉类型 `&`。"
+/>
+
+<Quiz
+  type="single"
+  question="`type Whole<E> = [E] extends [{ type: 'tool.requested' }] ? E : never`，`Whole<ToolRequested | ToolCompleted>` 是什么？"
+  options={['`ToolRequested`', '`never`', '`ToolRequested | ToolCompleted`', '`boolean`']}
+  answer={2}
+  explanation="套上方括号后 `[E]` 不再是泛型参数本身，联合不拆开，`ToolRequested | ToolCompleted` 作为整体判断。其中 `ToolCompleted` 的 `type` 不是 `'tool.requested'`，整体不能赋值，结果是 `never`，不会只挑出 `ToolRequested`。"
+/>
+
+<Quiz
+  type="single"
+  question="原理里的 `Wildcard` 用 infer 在点处切开事件名，取出前缀再拼上 `.*`。`Wildcard<'run.step.started' | 'cancelled'>` 是什么？"
+  options={["`'run.*'`", "`'run.step.*'`", "`'run.*' | 'cancelled.*'`", '`never`：有一个成员匹配不上，整体就是 `never`']}
+  answer={1}
+  explanation="联合逐个成员计算：`'run.step.started'` 在最左边的点处切开，得到 `'run.*'`；`'cancelled'` 没有点，得到 `never`。合并时 `never` 不占位置，结果是 `'run.*'`。"
+/>
+
+<Quiz
+  type="multi"
+  question="``type RunTable = { [Ev in AgentEvent as Ev['type'] extends `run.${string}` ? Ev['type'] : never]: Ev['data'] }``，下面哪些说法对？"
+  options={['`RunTable` 有 4 个键：`run.` 开头的 4 种事件名', "`RunTable['run.failed']` 是 `{ error: { code: string; message: string; details?: … } }`", "`RunTable['message.delta']` 是 `never`", "`RunTable['run.started']` 是 `RunStarted`"]}
+  answer={[1, 2]}
+  explanation="`as` 子句不以 `run.` 开头的事件名得到 `never`，这些键不生成，所以 `RunTable` 上根本没有 `message.delta` 这个键，读它是类型错误。值写的是 `Ev['data']`，不是事件本身，`run.started` 的值是它的 `data`，即 `Record<string, never>`。"
+/>
+
+<Quiz
+  type="single"
+  question="用本节的 `Match`，`Match<AgentEvent, 'message.*' | 'run.cancelled'>` 是什么？"
+  options={['`never`：`P` 是联合时，两个分支的条件都不成立', "`MessageDelta`：`'run.cancelled'` 不是通配写法，在第一个分支就被丢掉了", '`MessageDelta | RunCancelled`', '`RunCancelled`']}
+  answer={3}
+  explanation="`Match` 判断的是泛型参数 `P` 本身，`P` 是联合时逐个计算：`'message.*'` 按前缀挑出 `MessageDelta`，`'run.cancelled'` 查表得到 `RunCancelled`，再合起来。"
+/>
+
+<Quiz
+  type="single"
+  question="`emit` 为什么要先复制一份订阅再遍历？"
+  options={['复制成数组后遍历更快，`Set` 的迭代器比数组慢得多，订阅多了会拖慢 emit', '分发途中有回调取消或新增订阅时，原集合在变，会漏调用或多调用', '`Set` 不能直接用 `for…of` 遍历', '防止某个回调修改事件对象，影响排在后面的回调收到的内容']}
+  answer={2}
+  explanation="`once` 的回调会在分发途中取消自己，别的回调也可能新增订阅。遍历一份快照，这一次分发要调用的回调在开始时就定下来了。"
+/>
+
+## 练习
+
+在 `workspace/R.2/src/bus.ts` 里按「动手写」实现事件总线。判题会检查 8 条要求：
+
+- on 只收到指定类型的事件，多个回调按订阅顺序调用
+- on('tool.*') 收到 tool. 开头的全部事件，不收其他事件
+- once 的回调只调用一次，不影响排在它后面的回调
+- 调用 on、once 返回的函数后，不再收到事件
+- on('tool.requested') 的回调参数就是 tool.requested 事件
+- on('tool.*') 的回调参数是全部 tool. 事件的联合
+- 拼错的事件名、不存在的通配前缀报类型错误
+- emit 只接受字段与 type 对得上的事件
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.2" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo R.2" />
+
+<Note>类型的要求由判题在内存里写一段用到 `createBus<AgentEvent>()` 的代码再编译。没通过时，「说明」写的是那段代码做了什么，「实际」是编译器的原始报错。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 支持 `on('*', …)` 订阅全部事件：`Pattern` 里加上 `'*'`，`Match` 里加一个分支，`matches` 也要认它。
+2. 把 `EventMap` 改成接收 `{ 'run.started': {}; 'message.delta': { message_id: string; delta: string }; … }` 这样的「事件名 → data」对象，反过来用映射类型生成 `AgentEvent` 联合。
+
+## 小结
+
+- 条件类型 `A extends B ? X : Y` 在类型里做判断，`infer` 把匹配到的一部分取出来用。
+- `extends` 左边是泛型参数本身、传入的是联合时，逐个成员计算再合并；`never` 在联合里消失。不想拆开就两边套方括号。传入 `never` 时结果直接是 `never`。
+- 模板字面量类型能拼出字符串类型，配合 `infer` 能按分隔符拆开字符串，`infer` 取最左边的切点。
+- 映射类型可以遍历任何联合，`as` 改键，改成 `never` 的键被丢掉；`keyof T` 可能含 `number`、`symbol`，拼字符串前要 `& string`。
+- 事件总线的类型 = 用 `Wildcard` 生成合法的订阅写法 + 用 `Match` 把写法换成事件。运行时只有一处断言，由 `matches` 保证它成立。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'TypeScript 手册：Conditional Types（infer、分布式条件类型）', href: 'https://www.typescriptlang.org/docs/handbook/2/conditional-types.html' },
+    { title: 'TypeScript 手册：Mapped Types（用 as 改键、过滤键）', href: 'https://www.typescriptlang.org/docs/handbook/2/mapped-types.html' },
+    { title: 'TypeScript 手册：Template Literal Types', href: 'https://www.typescriptlang.org/docs/handbook/2/template-literal-types.html' },
+    { title: 'TypeScript 手册：Keyof Type Operator', href: 'https://www.typescriptlang.org/docs/handbook/2/keyof-types.html' },
+    { title: 'TypeScript 手册：Utility Types（Extract、Partial、Readonly）', href: 'https://www.typescriptlang.org/docs/handbook/utility-types.html' },
+  ]}
+/>

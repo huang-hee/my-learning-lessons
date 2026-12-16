@@ -1,0 +1,442 @@
+---
+lesson: '1.5'
+language: typescript
+goals:
+  - 判断一个场景该用 SSE 还是 WebSocket，说出浏览器 WebSocket 不能带请求头、不能发 ping 时的替代做法
+  - 写出指数退避加随机抖动的重连，说清不加抖动、不清零失败次数各会造成什么后果
+  - 说清半开连接为什么等不到 close 事件，用心跳超时判定断线，并摘掉旧连接的回调
+  - 写出断线期间的有上限消息队列，说清「重连成功」不等于「消息没丢」
+prerequisites:
+  - '1.2'
+  - '1.4'
+---
+
+## 为什么需要
+
+调用模型是一问一答：发一个请求，收一条流，用 1.4 讲的 SSE 正合适。有些场景需要同一条连接上双向、随时收发：多人协作编辑时，别人的改动要推过来，自己的改动要随时发出去；语音对话时，音频片段两个方向同时在走。这类场景用 WebSocket。
+
+WebSocket 连上之后会一直开着，可网络不会一直好：笔记本合盖、Wi-Fi 换成 4G、代理把空闲连接掐掉、服务端发版重启。浏览器的 `WebSocket` 断了就是断了，不会自己重连。随手写的重连代码，常见三个问题：
+
+- 断了立刻重连，连不上就一直狂试。服务端一重启，所有客户端在同一时刻一起涌上来，刚起来的服务又被打垮。
+- 对端已经没了，连接却一直显示「已连接」，消息发出去石沉大海。
+- 断线那几秒里用户发的消息丢了，或者重连后又重复发了一遍。
+
+这一节写一个 `ReconnectingSocket`，把这三件事做对。判题用假的时钟和假的连接，不等真实时间；另有一条用真实的 `ws` 服务跑通。1.11 会在 SSE 上做断线续传，到那时还要解决这一节留下的问题：重连成功后，断线前后丢掉的消息怎么补回来。
+
+## 原理
+
+### SSE 和 WebSocket 怎么选
+
+| | SSE | WebSocket |
+| --- | --- | --- |
+| 方向 | 服务端到客户端 | 双向 |
+| 数据 | 文本 | 文本或二进制 |
+| 协议 | 普通的 HTTP 响应 | HTTP 握手后升级，按帧收发 |
+| 断线重连 | `EventSource` 自动重连；`fetch` 读时自己写 | 自己写 |
+| 请求头 | `EventSource` 不能设；`fetch` 可以 | 浏览器里不能设 |
+
+SSE 的客户端要发东西，另发一个 HTTP 请求；SSE 是普通的 HTTP 响应，代理、网关、日志都认识。它还有一个限制：不用 HTTP/2 时，每个浏览器对同一个域名最多同时开 6 个连接，多开几个标签页就可能用完。
+
+依据：SSE 是单向的、连接数的限制见 [MDN：EventSource](https://developer.mozilla.org/en-US/docs/Web/API/EventSource)；WebSocket 双向、可以发二进制见 [MDN：WebSockets API](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API) 和 [WebSockets 标准：send()](https://websockets.spec.whatwg.org/#dom-websocket-send)。
+
+判断的办法：一次请求对应一次回复，回复要边生成边显示，用 SSE。模型接口、这套课程的 Agent 服务（2.19）都是这样，客户端发消息走普通的 POST，事件流走 SSE。两个方向都要随时说话，再用 WebSocket。
+
+### 浏览器 WebSocket 的几个限制
+
+**不能带自定义请求头。** 标准里构造函数只有地址和子协议两个参数（[WebSockets 标准：构造函数](https://websockets.spec.whatwg.org/#dom-websocket-websocket)），没有地方放 `Authorization`。常见的替代做法：
+
+- 用 Cookie。握手请求会带上这个站点的 Cookie（标准规定握手的 credentials mode 是 `include`，见 [opening handshake](https://websockets.spec.whatwg.org/#websocket-opening-handshake)）。服务端还要检查 `Origin` 头，防止别的网站借用户的 Cookie 连进来（[MDN：编写 WebSocket 服务器](https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API/Writing_WebSocket_servers#the_websocket_handshake)）。
+- 把令牌放在地址的查询参数里。地址会被写进服务器和代理的访问日志，OAuth 的 Bearer 令牌规范因此不建议这样传（[RFC 6750 第 2.3 节](https://datatracker.ietf.org/doc/html/rfc6750#section-2.3)）。真要用，就换成只能用一次、很快过期的短令牌。
+
+**不能发 ping 帧，也收不到 pong。** WebSocket 协议有 ping、pong 两种控制帧，可标准明说它们没有暴露给 JavaScript（[WebSockets 标准：Ping and Pong frames](https://websockets.spec.whatwg.org/#ping-and-pong-frames)）。服务端发来 ping，浏览器会自动回 pong（[RFC 6455 第 5.5.2 节](https://datatracker.ietf.org/doc/html/rfc6455#section-5.5.2)），但页面代码不知道这件事。所以客户端要检测连接是否还活着，只能在应用层自己发心跳消息，比如定时发一条 `ping` 文本，服务端回一条 `pong`。
+
+**close 事件的 code。** `1000` 是正常关闭；`1006` 表示连接没有经过关闭握手就断了，这个值不能由代码发出，只会出现在 close 事件里（[RFC 6455 第 7.4.1 节](https://datatracker.ietf.org/doc/html/rfc6455#section-7.4.1)）。页面调用 `close(code)` 只能传 `1000` 或 `3000`～`4999`，别的值会抛 `InvalidAccessError`（[WebSockets 标准：close()](https://websockets.spec.whatwg.org/#dom-websocket-close)）。
+
+**send() 只在 OPEN 时可靠。** 还在连接中（`readyState` 为 0）时调用会抛 `InvalidStateError`（[标准：send()](https://websockets.spec.whatwg.org/#dom-websocket-send)）；已经在关闭或关闭了，调用不抛错，数据直接丢掉（[MDN：WebSocket.send()](https://developer.mozilla.org/en-US/docs/Web/API/WebSocket/send)）。所以发之前要看状态，不是 OPEN 就先排队。
+
+Node 从 22.0.0 起也有全局的 `WebSocket`，是照浏览器的接口实现的（[Node.js 文档：WebSocket](https://nodejs.org/api/globals.html#class-websocket)），这一节的代码在浏览器和 Node 里都能跑。
+
+### 断线有两种：等得到 close 和等不到 close
+
+服务端正常关闭、进程崩溃、连接被重置，客户端都会收到 close 事件，在里面安排重连就行。
+
+麻烦的是另一种：对端已经没了，本端却什么都不知道。比如服务器断电、中间的网络设备丢掉了这条连接的记录。TCP 把这叫半开连接（half-open）：一端已经不在了，另一端不知道（[RFC 9293 第 3.5.1 节](https://datatracker.ietf.org/doc/html/rfc9293#section-3.5.1)）。本端不发数据，就不会收到任何错误，close 事件也就一直不来。TCP 自带的 keepalive 不一定能及时发现：规范要求它默认关闭，开启后连接空闲多久才开始探测，默认值不少于两小时（[RFC 9293 第 3.8.4 节](https://datatracker.ietf.org/doc/html/rfc9293#section-3.8.4)），Linux 的默认值也是 2 小时（[Linux 内核文档：tcp_keepalive_time](https://docs.kernel.org/networking/ip-sysctl.html)）。有的程序会自己打开并调短：桌面版 Chrome 给自己的 TCP 连接打开 keepalive，空闲 45 秒就开始探测（[Chromium 源码：tcp_socket_posix.cc](https://chromium.googlesource.com/chromium/src/+/main/net/socket/tcp_socket_posix.cc)）。即使这样，探测几次都没有回应、操作系统判定连接已断，还要再等一阵；Node、代理和服务端那一侧也不一定这样设置。应用层心跳不依赖这些设置，多久算断线由自己决定。
+
+办法是应用层心跳：连接打开期间定时发一条心跳消息，服务端收到就回一条；客户端记下最后一次收到消息的时间，超过时限收不到任何消息，就认定连接已经断了。
+
+<Figure
+  name="stage-1/1-5-websocket-reconnect/heartbeat-timeline"
+  alt="时间线图，横轴 0 到 6 秒，心跳间隔 1 秒、超时 3 秒。第一行客户端在 1、2、3、4、5 秒各发出一次 ping；第二行服务端只在 1 秒和 2 秒回了 pong；2.5 秒处一条红色虚线标着对端掉线。第三行从 2 秒到 5 秒是一段「3 秒没收到任何消息」，5 秒时判定断线、开始重连。下方说明：没有心跳时客户端不发也收不到东西，TCP 不会察觉对端没了，close 事件迟迟不来，state 一直是 open；TCP keepalive 按规范默认关闭，开启后默认空闲 2 小时才开始探测；5 秒发现，还是按默认设置两个小时后才开始探测，差别就在应用层的心跳。"
+  caption="图 1　半开连接等不到 close 事件，靠心跳超时发现"
+/>
+
+判定断线之后，不能再等这条旧连接的 close 事件，直接安排重连。旧连接以后也许还会发出 close 事件，那时新连接可能已经连上了，所以关闭它之前先把它的回调摘掉，免得迟到的事件再触发一次重连。
+
+### 退避加随机抖动
+
+连不上时，每次失败后等的时间翻倍，叫指数退避：第 1 次等 0.5 秒，第 2 次 1 秒，第 3 次 2 秒，到上限后不再增长。只有退避还不够：服务端重启时，所有客户端在同一刻断线，算出来的等待时间完全一样，还是在同一刻一起重连。所以等待时间要再乘一个随机数，把它们错开：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/backoff.ts" region="backoff"
+```
+
+```bash
+cd lessons/stage-1/1-5-websocket-reconnect
+node examples/backoff.ts
+```
+
+```text title="运行输出（加抖动的数字每次运行都不同）"
+不加抖动：5 个客户端前 4 次重连的时刻（毫秒）
+   客户端 1：500、1500、3500、7500
+   客户端 2：500、1500、3500、7500
+   客户端 3：500、1500、3500、7500
+   客户端 4：500、1500、3500、7500
+   客户端 5：500、1500、3500、7500
+加抖动：5 个客户端前 4 次重连的时刻（毫秒）
+   客户端 1：37、926、2825、6689
+   客户端 2：161、493、2155、4615
+   客户端 3：144、891、914、2394
+   客户端 4：340、612、1821、5221
+   客户端 5：34、809、1927、4454
+```
+
+在 0 到「退避值」之间均匀取随机数，这种做法叫 full jitter，出自 AWS 架构博客的 [Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/)，文中还比较了另外几种抖动方式。判题不限定哪一种：间隔要按指数增长、有上限、会随随机数变化。
+
+连上之后，失败次数要清零。否则一条连了一整天的连接断开时，会按昨天累积的失败次数等上很久。
+
+### 四个状态
+
+<Figure
+  name="stage-1/1-5-websocket-reconnect/socket-states"
+  alt="状态图：起点进入 connecting（第一次连接）。connecting 收到 onopen 进入 open（收发消息、发心跳）；connecting 没连上进入 reconnecting（等退避时间，再新建连接）。open 遇到 close 事件或心跳超时进入 reconnecting；reconnecting 收到 onopen 回到 open。reconnecting 调用 close() 进入 closed（不再重连）。下方说明：open 时失败次数清零、发出排队的消息、开始心跳；reconnecting 时等 random() 乘以 min(上限, 基数乘 2 的失败次数次方) 毫秒，send 进队列；closed：任何状态调用 close() 都到这里，清掉定时器和队列；旧连接的回调先摘掉再关闭，它迟到的 close 事件不再起作用。"
+  caption="图 2　ReconnectingSocket 的四个状态"
+/>
+
+对外的接口：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/solution/src/socket.ts" region="options"
+```
+
+- `createSocket`、`clock`、`random` 三项是为了测试注入的：判题传入假连接、假时钟和固定的随机数，所有时间都由测试拨动，不用真的等。不传时用全局的 `WebSocket`、真实的定时器和 `Math.random`。
+- `send` 返回 `false` 表示这条消息没被接收：已经关闭，或者队列满了。队列满了拒绝新消息，不挤掉已经排队的，调用方能知道是哪一条没发出去。
+
+### 重连成功不等于消息没丢
+
+示例脚本的第二幕：服务端踢掉连接，客户端在还没察觉时发了一条，一察觉断线（进入 `reconnecting`）又发了一条：
+
+```text title="运行输出（第二幕，时间取决于机器）"
+第二幕：服务端踢掉连接；断开那一刻发出的消息和断线期间发出的消息
+   [ 5513 ms] 断开后立刻 send('断开时发的')：返回 true
+   [ 5513 ms] 客户端：状态 → reconnecting
+   [ 5513 ms] 察觉断线后 send('断线期间发的')：返回 true
+   [ 5613 ms] 客户端：发起连接
+   [ 5615 ms] 客户端：状态 → open
+   [ 7013 ms] 服务端收到：["断线期间发的"]
+```
+
+两条都返回 `true`，服务端只收到了后一条。前一条发出时，客户端的连接还是 OPEN，数据交给了一条已经断掉的连接，就这样没了。队列只能接住「已经知道断了」之后的消息。真要不丢，需要给每条消息编号，对方确认收到后才算发出，断线重连后按编号补发。1.11 在事件流上做这件事。
+
+## 动手写
+
+起始代码只连一次，断了就停在 `closed`，断线期间的消息直接丢掉：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/starter/src/socket.ts" region="starter-constructor"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.5" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（7 条）：
+  ✗ 断线后按指数退避重连，间隔有上限，并带随机抖动
+  ✗ 重新连上后，下次断线的退避从头算
+  ✗ 心跳：空闲时按间隔发送，超时收不到任何消息就断开重连，不等 close 事件
+  ✗ 断线期间发送的消息排队，连上后按顺序发出
+  ✗ 排队有上限，超出时 send 返回 false，不挤掉已排队的消息
+  ✗ 主动关闭后不再重连，也不留下定时器
+  ✗ 真实的 ws 服务：服务端断开后自动重连，断线期间的消息送达
+
+已满足的要求（1 条）：
+  ✓ 连上后状态变为 open，收到的消息交给 onMessage
+```
+
+要改的只有 `workspace/1.5/src/socket.ts`，分三步。
+
+### 第 1 步：断线后退避重连
+
+先在 `ReconnectOptions` 接口后面加上默认的时钟和一个常量：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step1/src/socket.ts" region="defaults"
+```
+
+类上方注释里「起始版本：……」那一句已经过时，删掉。然后把 `class ReconnectingSocket { … }` 里面的内容整个换掉，依次是下面六段。字段：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step1/src/socket.ts" region="fields"
+```
+
+构造函数把选项和默认值合起来，然后发起第一次连接：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step1/src/socket.ts" region="constructor"
+```
+
+`#connect` 新建一条连接，挂上回调。每次重连都调用它，所以它不能只在构造函数里写一次：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step1/src/socket.ts" region="connect"
+```
+
+连接打开时把失败次数清零。不监听 `error`：连接出错之后一定会跟着 close 事件，重连统一放在 close 里，免得同一次断线安排两次重连。
+
+断线处理和退避：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step1/src/socket.ts" region="disconnect"
+```
+
+- `#dropSocket` 先把旧连接的三个回调设成 `null`，再关闭它。这一步现在看起来多余，第 3 步心跳超时的时候就用上了。
+- `#backoff` 就是上一节的 full jitter。`attempt` 从 0 开始，第一次重连的上限是 `baseDelayMs`。
+
+`send` 这一步还不排队，没连着就返回 `false`：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step1/src/socket.ts" region="send"
+```
+
+`close` 要取消等待中的重连，并且不走 `#handleDisconnect`：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step1/src/socket.ts" region="close"
+```
+
+如果 `close()` 只是调用底层连接的 `close()`，连接的 close 事件会照常进入 `#handleDisconnect`，客户端就又自己连上了。`#dropSocket` 先摘掉回调，这个问题就不会出现。
+
+判题结果：8 条中满足 4 条，新满足的是：
+
+- 断线后按指数退避重连，间隔有上限，并带随机抖动
+- 重新连上后，下次断线的退避从头算
+- 主动关闭后不再重连，也不留下定时器
+
+### 第 2 步：断线期间的消息排队
+
+字段里加一个队列：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step2/src/socket.ts" region="fields"
+```
+
+`#connect` 的 `onopen` 里，状态变成 `open` 之后发出排队的消息：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step2/src/socket.ts" region="connect"
+```
+
+`send` 换成下面的版本，并在它后面加上 `#flushQueue`：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step2/src/socket.ts" region="send"
+```
+
+- 判断能不能直接发，要同时看自己的状态和底层连接的 `readyState`。
+- `#flushQueue` 先把队列换成空数组再逐条发，发过的就不在队列里了，下一次重连不会重发。
+
+`close` 里加一行清空队列：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/examples/steps/step2/src/socket.ts" region="close"
+```
+
+判题结果：8 条中满足 7 条，新满足的是：
+
+- 断线期间发送的消息排队，连上后按顺序发出
+- 排队有上限，超出时 send 返回 false，不挤掉已排队的消息
+- 真实的 ws 服务：服务端断开后自动重连，断线期间的消息送达
+
+最后一条启动了一个真实的 `ws` 服务，端口由系统随机分配，服务端收到 `bye` 就直接断开 TCP 连接。客户端一进入 `reconnecting` 就发一条 `during`，检查它在重连后由第 2 个连接送到服务端。
+
+### 第 3 步：心跳
+
+字段里加两个定时器：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/solution/src/socket.ts" region="fields"
+```
+
+在 `#handleDisconnect` 那一段后面加上心跳的三个方法：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/solution/src/socket.ts" region="heartbeat"
+```
+
+- `#startHeartbeat` 每隔 `heartbeatIntervalMs` 发一次心跳，用 `setTimeout` 一次次往后排，不用 `setInterval`：注入的时钟只有 `setTimeout`。
+- `#resetDeadTimer` 每次都先清掉上一个计时器再重新计时。到时间就直接调用 `#handleDisconnect`，不等 close 事件。
+
+`#connect` 里三处要调用它们：发起连接时开始计时（握手一直没有回音也算断线），打开后开始心跳，每收到一条消息重新计时：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/solution/src/socket.ts" region="connect"
+```
+
+`#dropSocket` 开头加上 `this.#stopHeartbeat()`，旧连接的心跳要跟着停：
+
+```ts file="../../../../lessons/stage-1/1-5-websocket-reconnect/solution/src/socket.ts" region="disconnect"
+```
+
+`close()` 也是通过 `#dropSocket` 关闭连接的，所以关闭后不会留下心跳的定时器。
+
+判题结果：8 条全部满足，新满足的是「心跳：空闲时按间隔发送，超时收不到任何消息就断开重连，不等 close 事件」。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 连上后状态变为 open | 1 / 8 |
+| 第 1 步 | 退避和抖动；退避从头算；主动关闭 | 4 / 8 |
+| 第 2 步 | 排队；队列上限；真实的 ws 服务 | 7 / 8 |
+| 第 3 步 | 心跳 | 8 / 8 |
+
+### 看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.5 --mine" />
+
+示例在本机起一个 `ws` 服务，分四幕制造断线：服务端拒绝连接 3 秒，看重连间隔怎么增长；服务端踢掉连接，看两条消息的下场；服务端不再回应也不关连接，对比有心跳和没心跳的客户端；主动关闭之后是否还会重连。
+
+```text title="运行输出（第三幕，时间取决于机器）"
+第三幕：服务端不再回应、也不关连接（半开），有心跳和没心跳的区别
+   [ 7068 ms] 有心跳：发起连接
+   [ 7068 ms] 没心跳：发起连接
+   [ 7069 ms] 有心跳：状态 → open
+   [ 7069 ms] 没心跳：状态 → open
+   [ 7569 ms] 服务端开始沉默
+   [ 8373 ms] 有心跳：状态 → reconnecting
+   [ 8376 ms] 有心跳：发起连接
+   [ 8637 ms] 有心跳：发起连接
+   [ 9071 ms] 有心跳的客户端：reconnecting；没心跳的客户端：open
+```
+
+服务端沉默之后，有心跳的客户端在最后一次收到 pong 的 1 秒后判定断线，开始重连；没心跳的那个一直以为自己连着。
+
+## 常见错误
+
+<Callout type="warning" title="服务端一重启，所有客户端在同一时刻一起重连">
+  退避没有乘随机数，大家算出来的等待时间完全一样。用 `random() * min(上限, 基数 * 2 ** 失败次数)`，把重连时刻错开。
+</Callout>
+
+<Callout type="warning" title="断过几次之后，每次断线都要等很久才重连">
+  连上之后没有把失败次数清零，退避一直按累积的次数算。在 `onopen` 里把它归零。
+</Callout>
+
+<Callout type="warning" title="服务器断电后，客户端一直显示已连接">
+  只在 close 事件里安排重连。半开的连接等不到 close 事件。连接打开期间定时发心跳，超过时限收不到任何消息就自己判定断线，直接安排重连。
+</Callout>
+
+<Callout type="warning" title="心跳超时重连之后，过一会儿又多出一条连接">
+  旧连接的回调还挂着，它迟到的 close 事件又触发了一次重连。判定断线时先把旧连接的 `onopen`、`onmessage`、`onclose` 设成 `null`，再关闭它。
+</Callout>
+
+<Callout type="warning" title="调用 close() 之后，它又自己连上了">
+  `close()` 只关了底层连接，close 事件照常走进了重连逻辑；或者等待中的重连定时器没有取消。关闭时先取消定时器、摘掉回调，再关连接，状态直接设成 `closed`。
+</Callout>
+
+<Callout type="warning" title="断线期间发的消息丢了，或者重连后又发了一遍">
+  没连着时直接返回 `false` 会丢消息；发出队列后没有清空，下次重连会重发。没连着就排队，连上后先把队列换成空数组再逐条发。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="要做一个多人实时协作的白板：每个人的笔画要立即推给其他人，自己也随时在画。下面哪种方案最合适？"
+  options={['每隔一秒用 fetch 轮询一次', '用 SSE 接收别人的笔画，自己的笔画用 POST 发出', '用 WebSocket 双向收发', '用 EventSource 双向收发']}
+  answer={3}
+  explanation="两个方向都要随时、频繁地发消息，WebSocket 最合适。SSE 加 POST 也能做，但每一笔都是一个新的 HTTP 请求，开销大。EventSource 只能接收，不能发送。"
+/>
+
+<Quiz
+  type="single"
+  question="浏览器里怎样给 WebSocket 连接带上登录凭证，说法正确的是哪一个？"
+  options={['在 `new WebSocket(url, { headers })` 里传 Authorization 头', '握手请求会带上这个站点的 Cookie，服务端检查 Cookie 和 Origin', '连上之后发一个 ping 帧，把令牌放在帧里', '浏览器会自动把 localStorage 里的令牌放进握手请求']}
+  answer={2}
+  explanation="浏览器的 WebSocket 构造函数只接受地址和子协议，不能设置请求头；ping 帧也不对 JavaScript 开放。握手请求的 credentials mode 是 include，会带上 Cookie，服务端还要检查 Origin，防止别的网站借用 Cookie。"
+/>
+
+<Quiz
+  type="single"
+  question="连接一直显示 open，可服务器其实早就断电了。为什么客户端收不到 close 事件？"
+  options={['浏览器把 close 事件吞掉了，要监听 error 才能知道', '服务器断电前没来得及发 close 帧，close 事件会带着 code 1000 晚一点到', 'onclose 只在页面自己调用 close() 时触发', '这是半开连接：本端不发数据就收不到任何错误，TCP keepalive 也不一定及时']}
+  answer={4}
+  explanation="对端没来得及发任何东西就没了，本端不发数据就不会发现。TCP keepalive 按规范默认关闭，开启后默认空闲两小时才开始探测，即使有的浏览器调短了也要等一阵，所以要靠应用层心跳。没有关闭握手的断线，close 事件的 code 是 1006，不是 1000。"
+/>
+
+<Quiz
+  type="single"
+  question="基数 500 毫秒、上限 30 秒，按 full jitter 计算。已经连续失败 3 次（attempt = 3），random() 返回 0.25，这次等多久？"
+  options={['1000 毫秒', '4000 毫秒', '1250 毫秒', '7500 毫秒']}
+  answer={1}
+  explanation="上限是 min(30000, 500 × 2³) = 4000，乘以 0.25 得 1000。4000 是没加抖动的值。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端刚断开连接，客户端还没收到 close 事件，这时调用了浏览器 WebSocket 的 `send('hi')`。会怎样？"
+  options={['`send` 抛出 InvalidStateError', '浏览器把它存起来，重连后自动发出', '`send` 不报错，数据交给一条已经断掉的连接，丢了', '`send` 一直等到连接恢复才返回']}
+  answer={3}
+  explanation="这时 readyState 还是 OPEN，send 照常接收数据，可这条连接已经断了，数据送不到。浏览器不会重连，更不会补发。要不丢，得给消息编号、等对方确认，断线后按编号补发。"
+/>
+
+<Quiz
+  type="multi"
+  question="心跳超时判定断线时，下面哪些做法是必要的？"
+  options={['等旧连接的 close 事件到了再安排重连', '把失败次数清零', '先摘掉旧连接的回调，再关闭它', '停掉旧连接的心跳定时器']}
+  answer={[3, 4]}
+  explanation="半开的连接可能永远等不到 close 事件，不能等。旧连接的回调不摘掉，迟到的 close 事件会再触发一次重连；心跳定时器不停，会继续往旧连接上发。失败次数在连上时才清零，断线时不清。"
+/>
+
+<Quiz
+  type="single"
+  question="队列上限是 2，断线期间依次调用 `send('a')`、`send('b')`、`send('c')`。本节的实现里，连上后发出什么，`send('c')` 返回什么？"
+  options={['发出 b、c；返回 true', '发出 a、b；返回 false', '发出 a、b、c；返回 true', '什么都不发；返回 false']}
+  answer={2}
+  explanation="队列满了拒绝新消息，不挤掉已经排队的，并用返回值告诉调用方这条没被接收。挤掉最早的 a 会让调用方以为 a 已经交出去了。"
+/>
+
+## 练习
+
+在 `workspace/1.5/src/socket.ts` 里按「动手写」实现 `ReconnectingSocket`。判题会检查 8 条要求：
+
+- 连上后状态变为 open，收到的消息交给 onMessage
+- 断线后按指数退避重连，间隔有上限，并带随机抖动
+- 重新连上后，下次断线的退避从头算
+- 心跳：空闲时按间隔发送，超时收不到任何消息就断开重连，不等 close 事件
+- 断线期间发送的消息排队，连上后按顺序发出
+- 排队有上限，超出时 send 返回 false，不挤掉已排队的消息
+- 主动关闭后不再重连，也不留下定时器
+- 真实的 ws 服务：服务端断开后自动重连，断线期间的消息送达
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.5" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.5" />
+
+<Note>前七条用假时钟和假连接，时间由测试拨动，失败说明里会写出当时的假时间和期望的间隔。最后一条连真实的本地服务，最多等 3 秒；没通过时先看前七条有没有通过。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 服务端用 4000～4999 的关闭码表示「不要再重连了」（比如登录已失效）。在 `onclose` 里读 `event.code`，遇到这类关闭码就直接进入 `closed`。
+2. 现在心跳消息会照样交给 `onMessage`。改成心跳的回应（`pong`）只用来计时，不交给调用方。
+
+## 小结
+
+- 一次请求对应一次流式回复用 SSE；两个方向都要随时收发才用 WebSocket。
+- 浏览器 WebSocket 不能设置请求头，不能发 ping 帧；登录靠 Cookie 加 Origin 检查，存活检测靠应用层心跳。
+- 重连间隔用指数退避加随机抖动，有上限；连上后失败次数清零。
+- 半开连接等不到 close 事件。超过时限收不到任何消息就自己判定断线，先摘掉旧连接的回调再关闭它。
+- 断线期间的消息进有上限的队列，连上后按顺序发出；主动关闭要取消定时器、不再重连。
+- 重连成功不等于消息没丢：断开那一刻发出的消息会丢，要靠编号和确认补发，1.11 讲。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'WebSockets 标准：WebSocket 接口', href: 'https://websockets.spec.whatwg.org/#the-websocket-interface' },
+    { title: 'WebSockets 标准：Ping and Pong frames', href: 'https://websockets.spec.whatwg.org/#ping-and-pong-frames' },
+    { title: 'RFC 6455：The WebSocket Protocol（关闭码见第 7.4 节）', href: 'https://datatracker.ietf.org/doc/html/rfc6455#section-7.4' },
+    { title: 'MDN：WebSocket', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/WebSocket' },
+    { title: 'MDN：WebSocket.send()（各状态下的行为）', href: 'https://developer.mozilla.org/en-US/docs/Web/API/WebSocket/send' },
+    { title: 'RFC 9293：TCP（半开连接与 keep-alive）', href: 'https://datatracker.ietf.org/doc/html/rfc9293#section-3.8.4' },
+    { title: 'AWS 架构博客：Exponential Backoff And Jitter', href: 'https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/' },
+    { title: 'ws 库：How to detect and close broken connections?', href: 'https://github.com/websockets/ws#how-to-detect-and-close-broken-connections' },
+    { title: 'Node.js 文档：全局 WebSocket', href: 'https://nodejs.org/api/globals.html#class-websocket' },
+  ]}
+/>

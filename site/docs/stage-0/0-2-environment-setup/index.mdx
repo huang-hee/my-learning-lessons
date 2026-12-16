@@ -1,0 +1,518 @@
+---
+lesson: '0.2'
+language: typescript
+goals:
+  - 按官方文档在 macOS、Windows、Linux 上装好 Git、Node.js、pnpm，判断 Python 和 uv 什么时候装
+  - 说清版本管理器解决什么问题，用 .nvmrc 把 Node.js 切到仓库要求的版本
+  - 说清 pnpm install 和锁文件做了什么，对照 uv 说出 Python 这边的同一套东西
+  - 命令找不到时，顺着 PATH 查出原因
+  - 用 pnpm lesson doctor 和本节判题确认环境可用
+prerequisites:
+  - '0.1'
+---
+
+## 为什么需要
+
+同一台电脑、同一个仓库，在两个目录里查 pnpm 的版本：
+
+```bash
+cd ~ && pnpm --version
+cd my-learning-lessons && pnpm --version
+```
+
+```text title="运行输出（版本号取决于机器）"
+12.3.4
+12.29.0
+```
+
+版本不一样，原因是仓库里写明了要用哪个版本，pnpm 进到仓库后自动换了过去。Node.js 也一样：版本太低时，课程命令直接拒绝运行。
+
+这一节装好前几个阶段要用的工具，并弄清每个工具为什么要这样装。装完后，你在 `env.ts` 里填上本机的工具版本，判题核对它们和本机一致、满足仓库要求。后面所有课程都靠这套环境运行，第 3 阶段的 Python 课还要用到 uv。
+
+## 原理
+
+### 每个工具管什么
+
+<Figure
+  name="stage-0/0-2-environment-setup/toolchain"
+  alt="三层结构图。最上层是仓库里的文件，由 git clone 得到：.nvmrc 写着 Node 的大版本，package.json 写着 engines 和 packageManager，pnpm-lock.yaml 写着每个依赖的精确版本，pyproject.toml 和 uv.lock 用于 Python 课。中间层是你装的工具：nvm 或 fnm 读 .nvmrc；Git 负责拿到仓库、跟上更新；pnpm 按 package.json 的 packageManager 换成指定版本，并照着 pnpm-lock.yaml 安装；uv 读 pyproject.toml。最下层是装出来的东西：nvm 安装、切换出 Node.js，pnpm install 装出 node_modules，uv sync 装出 Python 与 .venv。最下方的便签写着 Docker 第 6 阶段、Rust 第 8 阶段、Java 第 9 阶段、Go 第 10 阶段，用到时再装。"
+  caption="图 1　工具读仓库里写好的版本，装出和别人一样的环境"
+/>
+
+| 工具 | 管什么 | 什么时候装 |
+| --- | --- | --- |
+| Git | 把仓库拿下来，之后用 `git pull` 跟上更新 | 现在 |
+| Node.js | 运行课程命令和全部 TypeScript 课 | 现在 |
+| pnpm | 安装依赖、运行 `pnpm lesson` | 现在 |
+| uv | 管理 Python 版本和 Python 课的依赖 | 第 3 阶段之前 |
+| Python | 运行 Python 课 | 由 uv 按需下载 |
+| Docker、Rust、Java、Go | 各自阶段的课 | 第 6、8、9、10 阶段 |
+
+Node.js 和 pnpm 的版本要求写在根目录的 `package.json` 里，判题也直接读这两项：`engines.node` 是 Node.js 的最低版本，`packageManager` 是 pnpm 的版本：
+
+```json file="../../../../package.json" lines="5-8"
+```
+
+### 版本管理器：为什么不直接装一个 Node.js
+
+从官网下载安装包装一个 Node.js 也能用，问题出在「只有一个」：
+
+- 不同项目要的版本不同。公司项目还在 Node.js 22，这套课程要 24 以上，只装一个就得来回卸载重装。
+- 系统级的 Node.js 由安装包或系统包管理器管着，全局安装的包要管理员权限，升级时也可能被系统一起改掉。
+
+版本管理器把多个版本装在你自己的用户目录里，每个终端可以用不同的版本，切换只是改了这个终端去哪里找 `node`。它和 PHP 的 phpenv、Python 的 pyenv 是同一类工具。
+
+仓库根目录的 `.nvmrc` 只有一行，写着大版本号 `24`。在仓库根目录运行 `nvm use`，nvm 读这个文件，切到已经装好的 24 系列里最新的那个：
+
+```text title="运行输出（节选，版本号取决于机器）"
+Now using node v24.22.2 (npm v11.19.1)
+```
+
+`.nvmrc` 管的是「默认用哪个」，`engines.node` 管的是「最低能接受哪个」。版本低于 `engines.node` 时，课程命令在做任何事之前就停下，退出码 3：
+
+```text title="运行输出（用 Node.js 22 运行课程命令）"
+当前 Node.js 版本是 22.23.3，课程命令需要 >=24.15。
+安装方法：https://nodejs.org/en/download
+用 nvm 等版本管理工具的，在仓库根目录运行 nvm use（版本写在 .nvmrc 里）。
+[ELIFECYCLE] Command failed with exit code 3.
+```
+
+nvm 只支持 macOS、Linux 和 Windows 的 WSL。Node.js 官网下载页为 Windows 列出的方式里有 fnm，它同样读 `.nvmrc`。
+
+### pnpm 的版本也由仓库决定
+
+`packageManager` 写着 `pnpm@12.29.0`。pnpm 发现当前项目要求的版本和自己不同，默认会下载并改用要求的那个版本（设置项 `pmOnFail`，默认值 `download`）。所以你装的 pnpm 版本略有不同也没关系，进到仓库里，`pnpm --version` 显示的是 12.29.0，就是「为什么需要」里那两行输出的原因。
+
+用 pnpm 官方独立脚本装的 pnpm 12 是一个独立的可执行文件，运行它不需要 Node.js；用 npm 装的 pnpm 仍然要靠 Node.js 运行。Node.js 从 25 起不再自带 Corepack，pnpm 的安装页也已经不再介绍 Corepack，下面的安装步骤不用它。
+
+### pnpm install 和锁文件
+
+依赖的版本由两个文件共同决定：
+
+- `package.json` 写「要什么」。这个仓库的公共依赖版本集中写在 `pnpm-workspace.yaml` 的 `catalog` 里，各课程用 `catalog:` 引用。
+- `pnpm-lock.yaml` 写「实际装了什么」：每个包、包依赖的包，各自的精确版本和校验值。
+
+`pnpm install` 照着锁文件装，所以你装出来的和课程作者测试时完全一样。写过 PHP 的话，这和 `composer.json` 加 `composer.lock` 是同一套做法。CI 里默认加 `--frozen-lockfile`：锁文件和 `package.json` 对不上时直接失败，不会悄悄改锁文件。
+
+这个仓库是 pnpm 的工作区（workspace）：根目录的 `pnpm-workspace.yaml` 列出所有子项目，每节课都是一个子项目，有自己的 `node_modules`，里面只放这节课用到的包：
+
+```bash
+ls lessons/stage-0/0-1-course-guide/node_modules
+```
+
+```text title="运行输出"
+@types
+typescript
+vite
+vitest
+```
+
+这些都是链接。包的文件实际只在仓库根目录的 `node_modules/.pnpm` 里存一份，几十节课共用，不会每节课各占一份空间。
+
+忘了运行 `pnpm install` 也不要紧：pnpm 运行 `pnpm lesson` 这类脚本之前，会先检查 `node_modules` 是不是最新的，不是就自动装一遍（设置项 `verifyDepsBeforeRun`，默认值 `install`）。
+
+### uv 和 pnpm 对照
+
+Python 这边的同一套东西由 uv 一个工具管：
+
+| | Node.js / TypeScript | Python |
+| --- | --- | --- |
+| 运行时的版本 | nvm、fnm 管 Node.js | uv 管 Python，缺了自动下载 |
+| 声明依赖 | `package.json` | `pyproject.toml` |
+| 锁文件 | `pnpm-lock.yaml` | `uv.lock` |
+| 装出来的依赖 | `node_modules` | 虚拟环境 `.venv` |
+| 按锁文件安装 | `pnpm install` | `uv sync` |
+| 用项目的依赖运行命令 | `pnpm exec` | `uv run` |
+
+3.9 的 `pyproject.toml` 里，`requires-python` 写 Python 的最低版本，`dependencies` 写依赖：
+
+```toml file="../../../../lessons/stage-3/3-9-asyncio/pyproject.toml" lines="5-7"
+```
+
+对照不成立的地方：
+
+- **找依赖的方式不同。** Node.js 找包时从当前文件所在目录往上，逐级找 `node_modules`，依赖放在哪个项目里就自然生效。Python 只在当前解释器自己的路径里找，所以要用虚拟环境里的那个解释器运行：用 `uv run` 运行，或者在编辑器里选中课程目录下 `.venv` 里的解释器。
+- **虚拟环境连 Python 本身都隔离了。** `.venv` 里有一个指向具体 Python 版本的解释器；`node_modules` 里没有 Node.js。
+
+这也是 `pnpm lesson start` 对 Python 课会先 `uv sync` 建好 `.venv`、再告诉你解释器路径的原因。
+
+### 命令找不到：PATH
+
+在终端里输入 `pnpm`，shell 会按环境变量 `PATH` 里列出的目录，一个一个去找叫 `pnpm` 的可执行文件，找到第一个就运行。都找不到时：
+
+```bash
+zsh -c 'PATH=/usr/bin:/bin; pnpm --version'
+```
+
+```text title="运行输出（新开一个 zsh，PATH 里只留系统目录）"
+zsh:1: command not found: pnpm
+```
+
+安装脚本通常会把自己的目录加进 `PATH`：nvm 的安装脚本往 `~/.zshrc`、`~/.bashrc` 这类 shell 配置文件里加几行；pnpm 和 uv 的安装脚本在 macOS、Linux 上同样改 shell 配置文件，在 Windows 上改用户环境变量。这些改动只对**新打开的终端**生效，所以装完后要关掉终端重新打开。
+
+还是找不到，按顺序查：
+
+1. 这个命令到底在哪里。macOS、Linux 上运行 `command -v pnpm`，Windows PowerShell 里运行 `Get-Command pnpm -All`。没有输出说明不在 `PATH` 里。
+2. `PATH` 里有哪些目录。macOS、Linux 上运行 `echo $PATH`，Windows PowerShell 里运行 `$env:Path -split ';'`，看安装脚本提示的那个目录在不在里面。
+3. 同名命令有好几个时，排在 `PATH` 前面的那个生效。macOS、Linux 上 `which -a node` 会按顺序列出所有找到的 `node`，比如 Homebrew 装的和 nvm 装的同时存在。
+
+### 用编辑器打开 workspace
+
+TypeScript 课 `start` 之后，`workspace/<编号>` 里已经链接好依赖、生成了 `tsconfig.json`。在编辑器里直接打开这个文件夹，类型提示和报错就能工作。
+
+VS Code 可以从命令行打开：macOS 上先在命令面板（Cmd+Shift+P）运行「Shell Command: Install 'code' and optionally 'copilot' commands in PATH」，Windows 上安装程序已经把 `code` 加进了 `PATH`。之后在仓库根目录运行 `code workspace/0.2`。
+
+## 动手写
+
+### 第 1 步：装 Git、Node.js、pnpm，填进 env.ts
+
+下面的命令来自各工具的官方安装页（链接见延伸阅读）。macOS 的部分在本机实际运行过；Windows 和 Linux 的部分按官方文档写，以官方页面为准。
+
+**Git**
+
+```bash
+# macOS：二选一。前者装苹果的命令行开发工具（自带 Git），后者用 Homebrew
+xcode-select --install
+brew install git
+
+# Debian、Ubuntu（官方文档以 root 身份运行，普通用户前面加 sudo）
+apt-get install git
+# Fedora
+dnf install git
+```
+
+Windows 从 [Git for Windows 下载页](https://git-scm.com/install/windows) 下载安装程序，或者在 PowerShell 里：
+
+```powershell
+winget install --id Git.Git -e --source winget
+```
+
+**Node.js：先装版本管理器**
+
+macOS、Linux 用 nvm，命令来自 Node.js 官网下载页：
+
+```bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh | bash
+\. "$HOME/.nvm/nvm.sh"
+```
+
+Windows 用 fnm，在 PowerShell 里：
+
+```powershell
+winget install Schniz.fnm
+fnm env --use-on-cd --shell powershell | Out-String | Invoke-Expression
+```
+
+第二行只对当前窗口生效。fnm 的 README 要求把这一行加到 PowerShell 配置文件的末尾，以后每个窗口都会执行；配置文件在「文档」下的 `PowerShell\Microsoft.PowerShell_profile.ps1`（Windows PowerShell 5 是 `WindowsPowerShell` 目录）。
+
+**拿到仓库，装 Node.js**
+
+```bash
+git clone https://github.com/huang-hee/my-learning-lessons.git
+cd my-learning-lessons
+nvm install
+```
+
+`nvm install` 不写版本号时读 `.nvmrc`，装上 24 系列的最新版。Windows 上把 `nvm install` 换成 `fnm install`，再运行 `fnm use`。官网下载页默认给的命令是 `nvm install 26`，26 也满足 `>=24.15`，不过课程都是在 24 上测的。
+
+**pnpm**
+
+macOS、Linux：
+
+```bash
+curl -fsSL https://get.pnpm.io/install.sh | sh -
+```
+
+Windows 上 pnpm 官方提醒安装脚本可能被 Windows Defender 拦下，建议用 npm 装（Node.js 自带 npm）：
+
+```powershell
+npm install -g pnpm@latest
+```
+
+重新打开终端，回到仓库根目录安装依赖：
+
+```bash
+pnpm install
+```
+
+```text title="运行输出（节选；第一次安装要下载，耗时取决于网络和机器）"
+Done in 733ms using pnpm v12.29.0
+```
+
+**填版本**
+
+开始练习，先判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 0.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 0.2" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（4 条）：
+  ✗ Node.js：填的是本机的版本，且不低于仓库要求
+  ✗ pnpm：填的是在仓库里运行 pnpm --version 的结果，且是仓库指定的版本
+  ✗ Git：填的是本机的版本
+  ✗ Python 和 uv：填了版本的要与本机一致，没装或暂时不用的填 null
+
+已满足的要求（1 条）：
+  ✓ 环境检查 pnpm lesson doctor 0.2 通过
+```
+
+「环境检查」已经满足：`pnpm lesson doctor 0.2` 查这节课要的 Node.js、pnpm 和课程依赖，能运行判题就说明它们没问题。另外 4 条要你把版本填进 `workspace/0.2/src/env.ts`。起始代码全是空字符串：
+
+```ts file="../../../../lessons/stage-0/0-2-environment-setup/starter/src/env.ts" region="env"
+```
+
+`env` 的类型 `ToolVersions` 定义在同一目录的 `probe.ts` 里，Python 和 uv 两项允许填 `null`：
+
+```ts file="../../../../lessons/stage-0/0-2-environment-setup/starter/src/probe.ts" region="tool-versions"
+```
+
+在**仓库根目录**依次运行：
+
+```bash
+node --version
+pnpm --version
+git --version
+```
+
+```text title="运行输出（版本号取决于机器）"
+v24.22.2
+12.29.0
+git version 2.56.1
+```
+
+把每一行原样填进对应的字段，比如 `node: 'v24.22.2'`。填整行输出或者只填版本号都行，判题比较的是从中取出的版本号。
+
+下面是这一步的快照。快照要在任何机器上都能判题，所以用 `probe.ts` 里的函数读取版本；你直接写字符串，效果一样：
+
+```ts file="../../../../lessons/stage-0/0-2-environment-setup/examples/steps/step1/src/env.ts" region="env"
+```
+
+判题结果：5 条中满足 4 条，新满足 Node.js、pnpm、Git 三条。
+
+### 第 2 步：Python 和 uv
+
+Python 和 uv 到第 3 阶段才用到。现在装可以；没装或暂时不用，就在 `env.ts` 里填 `null`，判题照样通过。
+
+要装的话只装 uv，Python 交给它。macOS、Linux：
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Windows PowerShell：
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+
+也可以用 `brew install uv`（macOS）或 `winget install --id=astral-sh.uv -e`（Windows）。uv 在需要某个 Python 版本时会自动下载，不用另外装 Python；想提前装好，运行 `uv python install 3.12`。
+
+然后查版本，填进 `python` 和 `uv`：
+
+```bash
+python3 --version
+uv --version
+```
+
+```text title="运行输出（版本号取决于机器）"
+Python 3.15.2
+uv 0.13.8 (3d97a6aad 2026-11-12 aarch64-apple-darwin)
+```
+
+`python3` 指的是 `PATH` 上的那个 Python，可能是系统自带的，版本低于 3.12 也照实填：Python 课实际用的是 uv 按 `requires-python` 选出的版本。Windows 上运行 `python --version`。哪个命令找不到，那一项就填 `null`。
+
+```text title="判题输出（第 2 步之后）"
+判题 0.2 环境准备 · 你的代码（workspace/0.2）
+正在判题，通常不到 1 分钟……
+
+已满足的要求（5 条）：
+  ✓ Node.js：填的是本机的版本，且不低于仓库要求
+  ✓ pnpm：填的是在仓库里运行 pnpm --version 的结果，且是仓库指定的版本
+  ✓ Git：填的是本机的版本
+  ✓ Python 和 uv：填了版本的要与本机一致，没装或暂时不用的填 null
+  ✓ 环境检查 pnpm lesson doctor 0.2 通过
+
+全部 5 条要求都满足了。
+可以对照参考答案：lessons/stage-0/0-2-environment-setup/solution
+```
+
+参考答案没有手填，而是调用 `probe.ts` 读取，所以在任何机器上都通过：
+
+```ts file="../../../../lessons/stage-0/0-2-environment-setup/solution/src/env.ts" region="env"
+```
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 环境检查 pnpm lesson doctor 0.2 通过 | 1 / 5 |
+| 第 1 步 | Node.js、pnpm、Git 三条 | 4 / 5 |
+| 第 2 步 | Python 和 uv | 5 / 5 |
+
+### 确认环境
+
+<Command step={3} title="对照填的版本和本机" command="pnpm lesson demo 0.2 --mine" />
+
+```text title="运行输出（版本号取决于机器）"
+第一幕：你填的版本和本机实际的版本
+  Node.js ✓ 一致，填的是 "v24.22.2"
+  pnpm    ✓ 一致，填的是 "12.29.0"
+  Git     ✓ 一致，填的是 "git version 2.56.1"
+  Python  ✓ 一致，填的是 "Python 3.15.2"
+  uv      ✓ 一致，填的是 "uv 0.13.8"
+
+第二幕：实际运行的命令和输出
+  $ node --version
+    v24.22.2
+  $ pnpm --version
+    12.29.0
+  $ git --version
+    git version 2.56.1
+  $ python3 --version
+    Python 3.15.2（第 3 阶段才用到）
+  $ uv --version
+    uv 0.13.8 (3d97a6aad 2026-11-12 aarch64-apple-darwin)（第 3 阶段才用到）
+```
+
+不写编号的 `pnpm lesson doctor` 检查所有已上线课程用到的工具，并标出每个工具是哪几节课要用的：
+
+```text title="运行输出（节选，版本号取决于机器）"
+环境检查：所有已上线课程用到的工具
+  ✓ Node.js 24.22.2（所有课程）
+  ✓ pnpm 12.29.0（所有课程）
+  ✓ Python 3.15.2（3.9 要用）
+  ✓ uv 0.13.8（3.9 要用）
+
+环境没有问题。
+```
+
+缺了 Python 或 uv 时，这里会打 ✗ 并给出安装链接，同时说明只影响用到它的课程。
+
+## 常见错误
+
+<Callout type="warning" title="pnpm 判为不一致：期望 12.29.0，实际 12.3.4">
+  在仓库外面运行了 `pnpm --version`，看到的是你装的那个 pnpm，不是仓库要求的版本。回到仓库根目录再运行一次，按输出改正。
+</Callout>
+
+<Callout type="warning" title="课程命令提示「当前 Node.js 版本是 22.23.3，课程命令需要 >=24.15」">
+  这个终端用的 Node.js 版本太低，退出码 3。在仓库根目录运行 `nvm use`（Windows 上 `fnm use`），切到 `.nvmrc` 写的版本；还没装过就先 `nvm install`。
+</Callout>
+
+<Callout type="warning" title="装完提示 command not found: pnpm">
+  安装脚本改的 shell 配置只对新打开的终端生效。关掉终端重新打开；还不行，按「命令找不到：PATH」一节的三步查。
+</Callout>
+
+<Callout type="warning" title="判题说「本机没有找到 python，却填了版本」">
+  `env.ts` 里的版本是从别的地方抄来的，比如另一台电脑，或者以为装了其实没装。本机运行 `python3 --version` 找不到命令时，填 `null`。
+</Callout>
+
+<Callout type="warning" title="Node.js 判为不一致，可终端里明明是这个版本">
+  查版本的终端和运行判题的终端不是同一个 Node.js：比如一个终端运行过 `nvm use`，另一个没有。在运行 `pnpm lesson test 0.2` 的那个终端里重新运行 `node --version`，按它填。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。</Note>
+
+<Quiz
+  type="single"
+  question="仓库的 `.nvmrc` 写着 `24`，`package.json` 的 `engines.node` 写着 `>=24.15`。机器上装着 Node.js 22 和 26，当前终端用的是 26。运行课程命令会怎样？"
+  options={['被拦下：.nvmrc 写的是 24，课程命令只接受 24 系列', '被拦下：26 还没有经过课程测试，课程命令会提示先切回 24', '能运行：26 满足 >=24.15', '能运行，但 nvm 会先自动切到 .nvmrc 写的 24，再执行课程命令']}
+  answer={3}
+  explanation="课程命令检查的是 engines.node 的最低版本，26 满足。.nvmrc 只在运行 nvm use、nvm install 时被读取，不会自动生效。课程在 24 上测过，所以推荐 24，但 26 不会被拦下。"
+/>
+
+<Quiz
+  type="single"
+  question="你装的是 pnpm 11，进到仓库根目录运行 `pnpm --version`，最可能看到什么？"
+  options={['12.29.0', '11 开头的版本号：pnpm --version 显示的永远是自己装的那个版本', '报错退出：当前 pnpm 和 packageManager 不一致，要求先手动升级', '提示先运行 corepack enable，由 Corepack 接管 pnpm 的版本']}
+  answer={1}
+  explanation="pmOnFail 默认是 download：项目要求的版本和当前 pnpm 不同时，下载并改用要求的版本。所以在仓库里看到的是 packageManager 写的 12.29.0，在仓库外看到的才是你装的那个。"
+/>
+
+<Quiz
+  type="single"
+  question="同事说他电脑上能跑，你这里 `pnpm install` 后同一个测试失败了。两台电脑的 `pnpm-lock.yaml` 一样。下面哪个不太可能是原因？"
+  options={['两人的 Node.js 版本不同', '两人装出来的 vitest 版本不同', '一人运行的是 workspace 里自己的代码，另一人运行的是参考答案', '一人的终端没有切到 .nvmrc 的版本']}
+  answer={2}
+  explanation="锁文件相同，pnpm install 装出的每个包版本就相同，这正是锁文件的作用。Node.js 版本不在锁文件里管，由版本管理器和 engines 管。"
+/>
+
+<Quiz
+  type="single"
+  question="在 macOS 上装完 uv，同一个终端里运行 `uv --version` 提示 `command not found`。最先该做什么？"
+  options={['重新运行一次 uv 的安装脚本，上次可能没有装成功', '关掉终端重新打开', '把 uv 复制到 /usr/bin，那是所有终端都会查找的目录', '改用 pip install uv，用 Python 的包管理器再装一次']}
+  answer={2}
+  explanation="安装脚本把 uv 所在目录写进 shell 配置文件，已经打开的终端不会重新读取它。重开终端后还找不到，再用 command -v uv、echo $PATH 查。往系统目录里复制文件既需要管理员权限，也绕开了升级。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些说法对 Python 的虚拟环境 `.venv` 成立，对 `node_modules` 不成立？"
+  options={['里面有一个指向具体版本的解释器', '要用它里面的解释器运行，依赖才生效，比如用 uv run', '按锁文件装出来', '每个项目各有一份']}
+  answer={[1, 2]}
+  explanation="node_modules 里没有 Node.js 本身，Node.js 找包时会自动往上逐级找 node_modules。按锁文件安装、每个项目一份，两边都一样。"
+/>
+
+<Quiz
+  type="single"
+  question="只装了 Node.js、pnpm、Git，还没装 Python 和 uv。`env.ts` 的 `python` 和 `uv` 应该怎么填？"
+  options={["填空字符串 ''，表示这一项先不管", '照着别人电脑上的版本填，判题只检查格式对不对', '填仓库要求的最低版本 >=3.12', '填 null']}
+  answer={4}
+  explanation="null 表示没装或暂时不用，判题只核对填了版本的项。空字符串表示还没填，判为不通过；填别处的版本会和本机对不上。"
+/>
+
+## 练习
+
+在 `workspace/0.2/src/env.ts` 里填上本机的工具版本。判题会检查 5 条要求：
+
+- Node.js：填的是本机的版本，且不低于仓库要求
+- pnpm：填的是在仓库里运行 pnpm --version 的结果，且是仓库指定的版本
+- Git：填的是本机的版本
+- Python 和 uv：填了版本的要与本机一致，没装或暂时不用的填 null
+- 环境检查 pnpm lesson doctor 0.2 通过
+
+<Command step={1} title="开始练习" command="pnpm lesson start 0.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 0.2" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 0.2" />
+
+<Note>没满足时，说明里会写出该在仓库根目录运行哪条命令，以及缺工具时的官方安装链接。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 在仓库外的目录和仓库里各运行一次 `pnpm --version`，再看根目录 `package.json` 的 `packageManager`，说出两个结果为什么不同。
+2. 在 macOS 或 Linux 上运行 `ls -la lessons/stage-0/0-2-environment-setup/node_modules`，看看 `typescript` 这个链接指向哪里。
+
+## 小结
+
+- Git 拿仓库；Node.js 和 pnpm 现在装；Python 和 uv 第 3 阶段之前装；Docker、Rust、Java、Go 用到时再装。
+- 用版本管理器装 Node.js：nvm（macOS、Linux）或 fnm（Windows），在仓库根目录运行 `nvm install`、`nvm use`，读 `.nvmrc`。
+- `engines.node` 是最低版本，太低时课程命令以退出码 3 停下；`packageManager` 让 pnpm 在仓库里自动换成指定版本。
+- `pnpm install` 照锁文件装，装出来的和别人一样；uv 用 `uv.lock`、`uv sync`、`uv run` 做同样的事，但要用 `.venv` 里的解释器运行。
+- 命令找不到：先重开终端，再用 `command -v`、`echo $PATH`（Windows 用 `Get-Command`、`$env:Path`）查。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Node.js 下载页（各系统的安装方式）', href: 'https://nodejs.org/en/download' },
+    { title: 'nvm：安装和 .nvmrc 的用法', href: 'https://github.com/nvm-sh/nvm' },
+    { title: 'fnm：Windows 上的 Node.js 版本管理器', href: 'https://github.com/Schniz/fnm' },
+    { title: 'pnpm 文档：安装', href: 'https://pnpm.io/installation' },
+    { title: 'pnpm 文档：pmOnFail（packageManager 版本不一致时怎么办）', href: 'https://pnpm.io/settings/cli' },
+    { title: 'pnpm 文档：verifyDepsBeforeRun', href: 'https://pnpm.io/settings/build' },
+    { title: 'pnpm 文档：pnpm install 与 --frozen-lockfile', href: 'https://pnpm.io/cli/install' },
+    { title: 'Git 官网：macOS 上安装', href: 'https://git-scm.com/install/mac' },
+    { title: 'Git 官网：Windows 上安装', href: 'https://git-scm.com/install/windows' },
+    { title: 'Git 官网：Linux 上安装', href: 'https://git-scm.com/install/linux' },
+    { title: 'uv 文档：安装', href: 'https://docs.astral.sh/uv/getting-started/installation/' },
+    { title: 'uv 文档：安装 Python', href: 'https://docs.astral.sh/uv/guides/install-python/' },
+    { title: 'uv 文档：锁文件与同步', href: 'https://docs.astral.sh/uv/concepts/projects/sync/' },
+    { title: 'Node.js 文档：从 node_modules 目录加载模块', href: 'https://nodejs.org/api/modules.html#loading-from-node_modules-folders' },
+    { title: 'Python 文档：venv 虚拟环境', href: 'https://docs.python.org/3/library/venv.html' },
+    { title: 'Microsoft 文档：Get-Command', href: 'https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/get-command' },
+    { title: 'VS Code 文档：在 macOS 上安装（code 命令）', href: 'https://code.visualstudio.com/docs/setup/mac' },
+  ]}
+/>

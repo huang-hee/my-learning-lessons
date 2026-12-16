@@ -225,6 +225,12 @@ describe('课文里的代码块', () => {
     expect((await issuesOf(outcome))[0]?.message).toContain('找不到任何课文');
   });
 
+  it('没写语言的代码块，提示目录树也用 text（站点的高亮器不认识 tree）', () => {
+    const [issue] = findInlineCode('x.mdx', ['```', 'a/', '```'].join('\n'));
+    expect(issue?.message).toContain('输出和目录树用 text');
+    expect(issue?.message).not.toContain('tree');
+  });
+
   it('引用块里的围栏也能识别', () => {
     const source = ['> 注意：', '> ```ts', '> const a = 1;', '> ```'].join('\n');
     expect(findInlineCode('x.mdx', source).map((issue) => issue.location)).toEqual(['x.mdx:2']);

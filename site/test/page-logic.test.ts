@@ -270,9 +270,16 @@ describe('roadmapItems / roadmapEntries', () => {
   });
 
   it('真实总表的当前阶段与首页按钮一致', () => {
-    const action = homeAction(real, {}, '2.19');
+    // 只用真实的阶段和课程编排；上线状态固定为全部已上线，不随每批上线变化
+    const published: Curriculum = {
+      ...real,
+      lessons: real.lessons.map((lesson) => ({ ...lesson, status: 'published' })),
+    };
+    const action = homeAction(published, {}, '2.19');
     expect(action).toMatchObject({ kind: 'continue', lesson: { id: '2.19' } });
-    const current = roadmapEntries(real, {}, '2.19').filter((entry) => entry.status === 'current');
+    const current = roadmapEntries(published, {}, '2.19').filter(
+      (entry) => entry.status === 'current',
+    );
     expect(current.map((entry) => entry.item.type !== 'milestone' && entry.item.stage.id)).toEqual([
       '2',
     ]);

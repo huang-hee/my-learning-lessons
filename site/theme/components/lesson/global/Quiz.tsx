@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useRef, useState } from 'react';
 import { Icon } from '../../../icons/Icon.tsx';
 import { Button } from '../../ui/Button.tsx';
 import { InlineText } from '../InlineText.tsx';
@@ -8,6 +8,7 @@ import {
   quizOptionState,
   type QuizOptionState,
 } from '../lesson-utils.ts';
+import { SelfCheckContext, SelfCheckIndexContext } from '../self-check-context.ts';
 import '../authoring.css';
 
 export interface QuizProps {
@@ -21,8 +22,10 @@ export interface QuizProps {
   answer: number | number[];
   /** 判定后显示的解释 */
   explanation?: string;
-  /** 题号；不写时按本页出现顺序自动编号 */
+  /** 题号；不写时按出现顺序自动编号（自测组内从 1 开始） */
   number?: number;
+  /** 答错时要补的课，写课程编号，如 "R.1"，多个写数组；只在 SelfCheck 里生效 */
+  remedial?: string | string[];
 }
 
 const RESULT_TEXT: Partial<Record<QuizOptionState, string>> = {
@@ -71,6 +74,16 @@ export default function Quiz(props: QuizProps) {
   const id = useId();
   const questionId = `${id}-question`;
   const correct = judged && isQuizCorrect(spec.correct, selected);
+  const selfCheck = useContext(SelfCheckContext);
+  const selfCheckIndex = useContext(SelfCheckIndexContext);
+
+  // 在自测组里时把判定结果报上去，自测组只记第一次
+  const judge = (picked: number[]) => {
+    setJudged(true);
+    if (selfCheck && selfCheckIndex !== null) {
+      selfCheck.report(selfCheckIndex, isQuizCorrect(spec.correct, picked));
+    }
+  };
 
   // 判定或重做后选项会锁定 / 解锁、按钮会换掉，把焦点放到下一步要操作的地方
   useEffect(() => {
@@ -84,7 +97,7 @@ export default function Quiz(props: QuizProps) {
   const chooseSingle = (index: number) => {
     if (judged) return;
     setSelected([index]);
-    setJudged(true);
+    judge([index]);
   };
 
   const toggleMulti = (index: number) => {
@@ -96,7 +109,7 @@ export default function Quiz(props: QuizProps) {
   const submit = () => {
     if (selected.length === 0) return;
     pendingFocus.current = 'redo';
-    setJudged(true);
+    judge(selected);
   };
 
   const redo = () => {

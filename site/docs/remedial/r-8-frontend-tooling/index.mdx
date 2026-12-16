@@ -1,0 +1,479 @@
+---
+lesson: 'R.8'
+language: react
+goals:
+  - 说清转译、类型检查、打包、Lint 各自做什么，判断一个错误该由哪一步拦下
+  - 写出能发布的 package.json：exports、files、peerDependencies、sideEffects 各管哪一件事
+  - 用 Vite 库模式构建组件包，让 React 留给使用方提供，样式单独输出
+  - 用 TypeScript 生成类型声明，判断使用方拿到的类型是不是 any
+  - 判断没用到的组件为什么还留在使用方的产物里，用拆文件加 sideEffects 去掉它
+prerequisites: []
+---
+
+## 为什么需要
+
+这一节不对应 0.3、0.4 的哪类题。要把自己写的组件给另一个项目用，或者到第 5 阶段拆分多包工程（5.2）之前，来这里补一下。
+
+起始代码是一个组件包 `@mll/chat-ui`：消息气泡 `MessageBubble` 和「正在生成」提示 `TypingIndicator`。它带着一个演示页，`pnpm dev` 能打开，`pnpm build` 也能成功，组件本身没有问题。可是把它交给别的项目用，几乎每一步都会出事：
+
+- 构建出来的是一个网站：`index.html` 加一个 214 kB 的 JS，里面连 React 都打进去了。
+- 别人 `import '@mll/chat-ui'`，拿到的是 `src/index.ts` 源码，运行时直接报错。
+- 发布清单里有源码、测试、演示页和配置，类型声明却一个都没有。
+- 别人只用了 `MessageBubble`，打包后 `TypingIndicator` 还在。
+
+这一节一步改一处配置，每改一处就构建一次、看产物怎么变，直到它能发布。后面拆多包工程（5.2）、写同时支持两种模块格式的包（2.3），都在这个基础上继续。
+
+## 原理
+
+### 转译、类型检查、打包是三件事
+
+`vite build` 成功，不代表代码没有类型错误。下面的示例把同一段有类型错误的代码分别交给三种工具：
+
+```ts file="../../../../lessons/remedial/r-8-frontend-tooling/examples/three-jobs.ts" region="source"
+```
+
+```bash
+cd lessons/remedial/r-8-frontend-tooling
+node examples/three-jobs.ts
+```
+
+```text title="运行输出"
+① 转译：Vite 用 Oxc 把 main.ts 变成 JS，一次只看一个文件
+   import { label } from "./label.ts";
+   export const title = label("robot");
+② 类型检查：TypeScript 读进全部文件，才知道 label 接受什么
+   TS2345 Argument of type '"robot"' is not assignable to parameter of type '"user" | "assistant"'.
+③ 打包：Vite 从入口出发，把用到的模块合成一个文件
+   main.mjs：
+   // label.ts
+   function label(role) {
+   	return role === "user" ? "你" : "助手";
+   }
+   // main.ts
+   var title = label("robot");
+   export { title };
+```
+
+- **转译**只看一个文件，把类型注解删掉，`label('robot')` 原样留下。它不知道 `label` 在另一个文件里接受什么，也就没法报错。Vite 开发和构建时都只做这一步，所以页面照样跑、构建照样成功。
+- **类型检查**由 `tsc` 做，它要读进整个项目，才发现 `'robot'` 不在 `'user' | 'assistant'` 里。它不产出 JS，发包时顺带产出类型声明（`.d.ts`）。
+- **打包**从入口出发，顺着 `import` 把用到的模块合成少数几个文件，没用到的代码摇掉。没写进 `external` 的依赖也会被一起打进来，这一点下面马上会用到。
+
+还有第四件事：**Lint**。ESLint 按规则检查写法，比如 Hook 写在条件里、Promise 没有处理。它也是一次看一个文件；开了类型感知的规则后会借用 TypeScript 的类型信息，但不报类型错误本身。
+
+<Figure
+  name="remedial/r-8-frontend-tooling/three-jobs"
+  alt="四行对照表：转译（Vite 里的 Oxc）一次看一个文件，产出去掉类型的 JS，只拦语法错误；类型检查（tsc）看整个项目，不出 JS、发包时顺带出 .d.ts，拦类型错误如 TS2345；打包（Vite 里的 Rolldown）看从入口出发的依赖图，产出合并后的少数文件、外置的依赖留成 import，拦导入找不到并摇掉没用到的代码；Lint（ESLint）一次看一个文件，只报告不出文件，拦写法问题如 Hook 写在条件里。类型检查一行用白底，表示只有它检查类型。"
+  caption="图 1　四种工具各看多大范围、产出什么、拦得下什么"
+/>
+
+所以仓库根目录的 `package.json` 里，`lint` 和 `typecheck` 是两条命令，构建之外都要单独运行：前者用 ESLint 查写法，后者用 `tsc` 查类型，谁也替代不了谁。这节课的判题只看构建产物，类型和写法的检查交给仓库自己的 `pnpm typecheck`、`pnpm lint`。
+
+### 发布出去的是什么
+
+使用方装上一个包，拿到的只是 `npm pack` 打进压缩包的那些文件。哪些文件进去、使用方从哪个文件开始读，由 `package.json` 的几个字段决定：
+
+| 字段 | 管什么 | 没写时 |
+| --- | --- | --- |
+| `files` | 哪些文件进发布清单 | 除了少数默认忽略的，整个目录都进去 |
+| `exports` | 使用方按包名导入时，每个路径对到哪个文件 | 退回 `main`；包里任何路径都能直接导入 |
+| `peerDependencies` | 要求使用方自己装的依赖，如 React | 只能写进 `dependencies`，跟着包一起装 |
+| `sideEffects` | 哪些文件有副作用，没用到时不能丢 | 打包工具按「都可能有副作用」处理 |
+
+`package.json`、`README` 和 `LICENSE` 不管 `files` 怎么写都会进清单。`exports` 一旦写了，没列出的路径一律不让导入，连 `@mll/chat-ui/dist/index.js` 这种真实存在的路径也不行。
+
+<Figure
+  name="remedial/r-8-frontend-tooling/package-map"
+  alt="三列对照图：左列是使用方写的三种导入（按包名导入组件、TypeScript 找类型、导入 @mll/chat-ui/styles.css），中列是 package.json 的 exports 里对应的三项（点号的 default 指向 ./dist/index.js，点号的 types 指向 ./dist/index.d.ts，./styles.css 指向 ./dist/styles.css），右列是发布清单里的三个文件，每一行从左到右用箭头连起来。底部三格：左边是使用方自己装的 react，由 peerDependencies 要求它提供；中间便签写没列在 exports 里的路径一律不让导入；右边虚线框写 src、测试、配置不在清单里，使用方拿不到。"
+  caption="图 2　一行 import 经过 exports 的一项，落到发布清单里的一个文件"
+/>
+
+React 为什么写进 `peerDependencies`：页面上只能有一份 React。组件库自己带一份、使用方再装一份，Hook 用的是库里那份的内部状态，渲染用的是使用方那份，就会报 Invalid hook call。所以库的产物里不能有 React，`package.json` 也不能让包管理器给它单独装一份，而是声明「需要使用方提供 React 19」。动手写第 1 步会看到把 React 打进产物的真实后果。
+
+### 一个检查脚本，看每一步的产物
+
+这一节的每一步都要看产物怎么变。课程准备了一个脚本，它把包复制到临时目录，运行包自己的 `build` 脚本，再从使用方的角度看一遍，构建结果不会写进你的目录：
+
+```bash
+pnpm lesson demo R.8 --mine
+```
+
+它分五幕打印：① 构建出了哪些文件；② 产物里有没有 React 自己的代码；③ `npm pack --dry-run` 列出的发布清单；④ 一个假的使用方按包名导入组件、样式和类型的结果，这个使用方只拿得到发布清单里的文件；⑤ 使用方只导入 `MessageBubble` 时打包出的代码。判题用的是同一套检查。不加 `--mine` 时看的是参考答案。
+
+## 动手写
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.8" />
+
+`start` 会提示「保留了 workspace 里已有的 tsconfig.json」：这节课的 `tsconfig.json` 是包自己的配置，不需要改成继承课程的配置。判题要真的构建一次、再用 TypeScript 检查使用方的代码，所以要几秒钟。
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（7 条）：
+  ✗ 构建产物里没有打进 React
+  ✗ React 由使用方提供：写在 peerDependencies，不在 dependencies
+  ✗ 使用方能按包名导入组件并渲染
+  ✗ 使用方能按包名拿到组件的类型
+  ✗ 样式能从 @mll/chat-ui/styles.css 导入
+  ✗ 发布清单里只有构建产物，没有源码、测试和配置
+  ✗ 使用方只导入一个组件时，没用到的组件不进它的产物
+```
+
+起始代码的 `vite.config.ts` 和普通 React 应用一样：
+
+```ts file="../../../../lessons/remedial/r-8-frontend-tooling/starter/vite.config.ts" region="config"
+```
+
+`package.json` 把入口指向源码，React 写在 `dependencies` 里：
+
+```json file="../../../../lessons/remedial/r-8-frontend-tooling/starter/package.json" lines="6-16"
+```
+
+用检查脚本看一眼它的产物：
+
+```text title="pnpm lesson demo R.8 --mine（起始代码，节选）"
+① 构建：vite build
+   dist/assets/index-Ceg8o2Q0.css 692 B
+   dist/assets/index-U_kjUdAw.js 214.65 kB
+   dist/index.html              561 B
+② 产物里有没有 React 自己的代码
+   有：dist/assets/index-U_kjUdAw.js
+④ 使用方按包名导入 @mll/chat-ui
+   JS：导入失败，Stripping types is currently unsupported for files under node_modules, for "node_modules/@mll/chat-ui/src/index.ts"
+```
+
+构建出来的是演示页这个网站，React 在 214 kB 的 JS 里。使用方的 Node 拿到 `src/index.ts`，不会替 `node_modules` 里的包去掉类型，直接报错。文件名里的哈希和大小随依赖版本变化，下同。
+
+### 第 1 步：库模式，React 留给使用方
+
+先改 `vite.config.ts`，打开库模式：
+
+```ts file="../../../../lessons/remedial/r-8-frontend-tooling/examples/steps/step1/vite.config.ts" region="config"
+```
+
+- `build.lib.entry` 换掉了默认的 `index.html`：构建的起点是要导出给使用方的模块。路径相对项目根目录。
+- `formats: ['es']` 只输出 ES 模块。同时输出 CommonJS 是 2.3 的内容。
+- `fileName: 'index'` 让产物叫 `index.js`。不写时取 `package.json` 里的包名，叫 `chat-ui.js`。
+- `rolldownOptions.external` 告诉打包工具：遇到这些导入不要打进来，原样留成 `import`。Vite 8 的打包工具是 Rolldown，以前的 `rollupOptions` 现在是它的别名。
+
+`external` 两项都要写。组件里的 JSX 编译后会从 `react/jsx-runtime` 导入函数，它和 `react` 是两个导入路径，只写 `react` 时 `jsx-runtime` 会被打进来，连带一份 React 的 CommonJS 代码。
+
+只加 `lib`、不写 `external` 时，判题会看到：
+
+```text title="判题输出（只打开库模式、没写 external，节选）"
+  ✗ 构建产物里没有打进 React
+    说明：React 被打进了构建产物：使用方自己也装了 React，页面上就会有两份，组件里的 Hook 会报 Invalid hook call，体积也白白变大。React 要留给使用方提供：库模式下把 react 和 react/jsx-runtime 都列进 external
+    期望：dist 里的 JS 不包含 React 自己的代码
+    实际：这些文件里有 React 的代码：dist/index.js（43.88 kB）
+```
+
+两个组件的代码不到 1 kB，产物却有 43.88 kB，多出来的全是 React。
+
+然后改 `package.json`：删掉 `dependencies`，React 改写在 `peerDependencies` 里；自己开发、跑演示页和测试时还要用 React，再在 `devDependencies` 里写一份：
+
+```json file="../../../../lessons/remedial/r-8-frontend-tooling/examples/steps/step1/package.json" lines="13-25"
+```
+
+改完再看产物：
+
+```text title="pnpm lesson demo R.8 --mine（第 1 步，节选）"
+① 构建：vite build
+   dist/index.js                958 B
+② 产物里有没有 React 自己的代码
+   没有：React 留给使用方提供
+```
+
+判题结果：7 条中满足 2 条，新满足的是「构建产物里没有打进 React」和「React 由使用方提供：写在 peerDependencies，不在 dependencies」。
+
+### 第 2 步：告诉使用方从哪里导入、发布哪些文件
+
+产物有了，可使用方还找不到它：`main` 指向源码，发布清单里什么都有。先在 `vite.config.ts` 里把样式也作为一个入口输出：
+
+```ts file="../../../../lessons/remedial/r-8-frontend-tooling/examples/steps/step2/vite.config.ts" region="config"
+```
+
+组件的 JS 里不导入 CSS，样式是一个独立的入口，使用方自己 `import '@mll/chat-ui/styles.css'`。库模式默认把所有样式合成一个文件，也不允许样式作入口，所以要把 `cssCodeSplit` 打开。`entry` 写成数组后，产物按入口文件名叫 `index.js` 和 `styles.css`，原来的 `fileName` 就不需要了。
+
+再改 `package.json`：删掉 `main`，加上 `files` 和 `exports`：
+
+```json file="../../../../lessons/remedial/r-8-frontend-tooling/examples/steps/step2/package.json" lines="6-13"
+```
+
+- `files: ["dist"]`：发布清单里只放构建产物。
+- `exports` 的 `"."` 对应 `import '@mll/chat-ui'`，`"./styles.css"` 对应 `import '@mll/chat-ui/styles.css'`。路径以 `./` 开头，相对包的根目录。
+
+改之前和改之后的发布清单：
+
+```text title="③ 发布清单（第 1 步）"
+   demo/main.tsx                639 B
+   dist/index.js                958 B
+   index.html                   464 B
+   package.json                 609 B
+   README.md                    185 B
+   src/index.ts                 355 B
+   src/MessageBubble.test.tsx   435 B
+   src/MessageBubble.tsx        593 B
+   src/styles.css               876 B
+   src/TypingIndicator.tsx      651 B
+   tsconfig.json                469 B
+   vite.config.ts               476 B
+```
+
+```text title="③ 发布清单和 ④ 使用方导入（第 2 步）"
+③ 发布清单（npm pack --dry-run）
+   dist/index.js                958 B
+   dist/styles.css              692 B
+   package.json                 700 B
+   README.md                    185 B
+④ 使用方按包名导入 @mll/chat-ui
+   JS：能导入，导出了 MessageBubble、TypingIndicator
+   样式：解析到 node_modules/@mll/chat-ui/dist/styles.css
+   类型：TS7016：Could not find a declaration file for module '@mll/chat-ui'. 'node_modules/@mll/chat-ui/dist/index.js' implicitly has an 'any' type.
+```
+
+`README.md` 和 `package.json` 没写进 `files` 也在清单里，它们总会被打进去。JS 和样式都找到了，类型还没有：TypeScript 只找到 `index.js`，把整个包当成 `any`。
+
+判题结果：7 条中满足 5 条，新满足的是：
+
+- 使用方能按包名导入组件并渲染
+- 样式能从 @mll/chat-ui/styles.css 导入
+- 发布清单里只有构建产物，没有源码、测试和配置
+
+### 第 3 步：生成类型声明
+
+Vite 转译时把类型删掉了，类型声明要让 TypeScript 自己生成。新建 `tsconfig.build.json`，只在构建时用：
+
+```json file="../../../../lessons/remedial/r-8-frontend-tooling/solution/tsconfig.build.json"
+```
+
+- 继承 `tsconfig.json` 的编译选项，再把 `noEmit` 关掉：编辑器检查时不输出文件，构建时要输出。
+- `declaration` 加 `emitDeclarationOnly`：只输出 `.d.ts`，JS 仍然由 Vite 负责。
+- `rootDir: "src"` 让 `src/index.ts` 对应 `dist/index.d.ts`。TypeScript 6.0 起，`rootDir` 默认是 `tsconfig.json` 所在的目录，不写就会输出到 `dist/src/` 下，`tsc` 还会报 TS5011 让你明确写出来。
+- 测试文件不需要类型声明，用 `exclude` 排除。
+
+源码里相对导入写的是 `./MessageBubble.js` 而不是 `.tsx`：TypeScript 会把它对应到 `MessageBubble.tsx`，生成的 `index.d.ts` 里也保持 `.js`，和产物里的文件名对得上。
+
+然后改 `package.json` 的 `build` 脚本，在 Vite 之后运行 `tsc`，`exports` 的 `"."` 改成两个条件：
+
+```json file="../../../../lessons/remedial/r-8-frontend-tooling/examples/steps/step3/package.json" lines="10-21"
+```
+
+- `types` 给 TypeScript 用，`default` 给运行时和打包工具用。`exports` 里条件的先后有意义，`default` 要放在最后。
+- 顺序不能反：`vite build` 开始时会清空 `dist`，先跑 `tsc` 的话，类型声明刚生成就被删掉了。
+
+改完的构建产物和使用方拿到的类型：
+
+```text title="pnpm lesson demo R.8 --mine（第 3 步，节选）"
+① 构建：vite build && tsc -p tsconfig.build.json
+   dist/index.d.ts              160 B
+   dist/index.js                958 B
+   dist/MessageBubble.d.ts      292 B
+   dist/styles.css              692 B
+   dist/TypingIndicator.d.ts    421 B
+④ 使用方按包名导入 @mll/chat-ui
+   类型：从包里读到 dist/MessageBubble.d.ts、dist/TypingIndicator.d.ts、dist/index.d.ts
+```
+
+判题会让使用方写一次 `<MessageBubble role="robot" … />`，类型生效时它应当报错。判题结果：7 条中满足 6 条，新满足「使用方能按包名拿到组件的类型」。
+
+### 第 4 步：让没用到的组件能被摇掉
+
+还剩最后一条。看第 3 步的第 ⑤ 幕，使用方只导入了 `MessageBubble`：
+
+```text title="⑤ 使用方只导入 MessageBubble（第 3 步，节选）"
+   共 981 B，TypingIndicator 还在
+   …
+   memo(function({ label: e = "正在生成" }) {
+   	return /* @__PURE__ */ jsxs("span", {
+   		className: "mll-typing",
+```
+
+`TypingIndicator` 的函数体被留了下来，外面包着 `memo(...)`。打包工具能删掉没人用的变量，可是删不掉一次函数调用：它不知道 `memo` 里面会不会改全局状态、发请求。普通函数组件不受影响，`memo`、`forwardRef`、`createContext` 这类在模块顶层调用的写法都会这样。
+
+`package.json` 的 `sideEffects` 就是给打包工具的承诺：这些文件没有副作用，一个导出都没用到时，可以整个不要。但它是按文件算的。产物只有一个 `index.js` 时，`MessageBubble` 用到了，这个文件就得留下，里面的 `memo(...)` 也跟着留下。所以要两件事一起做：产物按源文件拆开，再声明 `sideEffects`。
+
+<Figure
+  name="remedial/r-8-frontend-tooling/tree-shaking"
+  alt="左右对比图。左边是第 3 步：使用方 import MessageBubble，产物只有一个 dist/index.js，里面同时有 MessageBubble 和 memo 包着的 TypingIndicator，打包后使用方的产物里两者都在，标红；便签写 memo 调用可能有副作用，和用到的代码在一个文件里只能留下。右边是第 4 步：dist/index.js 只做转发，分别指向 MessageBubble.js 和 TypingIndicator.js，使用方用到了 MessageBubble.js，TypingIndicator.js 是虚线框表示被丢掉，使用方的产物只有 MessageBubble，标绿；便签写 sideEffects 声明 JS 没有副作用，没用到的文件整个丢掉。"
+  caption="图 3　sideEffects 按文件生效：产物先拆开，没用到的文件才能整个丢掉"
+/>
+
+第 3 步时 `vite.config.ts` 里的 `rolldownOptions` 是：
+
+```ts file="../../../../lessons/remedial/r-8-frontend-tooling/examples/steps/step3/vite.config.ts" lines="12-15"
+```
+
+给它加上 `output`，整个配置变成：
+
+```ts file="../../../../lessons/remedial/r-8-frontend-tooling/solution/vite.config.ts" region="config"
+```
+
+`preserveModules` 让每个源文件输出成一个文件，`preserveModulesRoot: 'src'` 去掉路径里的 `src/` 这一层，产物是 `dist/index.js`、`dist/MessageBubble.js`、`dist/TypingIndicator.js`。
+
+再在 `package.json` 的 `exports` 后面加上 `sideEffects`：
+
+```json file="../../../../lessons/remedial/r-8-frontend-tooling/solution/package.json" lines="10-19"
+```
+
+写成 `["*.css"]` 而不是 `false`：JS 文件都没有副作用，可样式文件只是被导入、不导出任何东西，正是靠「副作用」起作用的。
+
+判题用 Vite 打包来检查，写成 `false` 也能通过，所以判题不判这一项：Vite 处理普通 CSS 时不看包的 `sideEffects`，样式总会保留。但发布出去的包不知道使用方用什么打包工具。[webpack 的 Tree Shaking 文档](https://webpack.js.org/guides/tree-shaking/)写明，只为副作用导入的 CSS 文件要列进 `sideEffects`，否则可能被当成没用的导入丢掉，使用方的 `import '@mll/chat-ui/styles.css'` 就失效了。所以写成列出样式文件的形式，对哪种打包工具都成立。
+
+改完再看第 ⑤ 幕：
+
+```text title="⑤ 使用方只导入 MessageBubble（第 4 步，节选）"
+   共 609 B，TypingIndicator 不在了
+   import { useId } from "react";
+   import { jsx, jsxs } from "react/jsx-runtime";
+   // node_modules/@mll/chat-ui/dist/MessageBubble.js
+   function r({ role: r, text: i }) {
+```
+
+判题结果：7 条全部满足，新满足「使用方只导入一个组件时，没用到的组件不进它的产物」。
+
+| 改完 | 改了什么 | 新满足的要求 | 满足条数 |
+| --- | --- | --- | --- |
+| 起始代码 | — | — | 0 / 7 |
+| 第 1 步 | 库模式、external、peerDependencies | 没打进 React；React 由使用方提供 | 2 / 7 |
+| 第 2 步 | 样式入口、exports、files | 能按包名导入；能导入样式；清单里只有产物 | 5 / 7 |
+| 第 3 步 | tsconfig.build.json、build 脚本、types 条件 | 能拿到类型 | 6 / 7 |
+| 第 4 步 | preserveModules、sideEffects | 没用到的组件能摇掉 | 7 / 7 |
+
+## 常见错误
+
+<Callout type="warning" title="使用方渲染时报 Invalid hook call 或 Cannot read properties of null (reading 'useId')">
+  React 被打进了产物，页面上有两份 React：组件里的 Hook 走库里那份，渲染由使用方那份做。只开了库模式、没写 `external` 就会这样。只写了 `react`、漏了 `react/jsx-runtime` 时，React 的 CommonJS 代码也会被带进来，使用方加载时报 `Calling require for "react" in an environment that doesn't expose the require function`。`external` 里两项都要写。
+</Callout>
+
+<Callout type="warning" title="构建报 TS5011，类型文件跑到了 dist/src/ 下">
+  `tsconfig.build.json` 没写 `rootDir`。TypeScript 6.0 起它默认是 `tsconfig.json` 所在的目录，`src/index.ts` 就输出成 `dist/src/index.d.ts`，和 `exports` 写的 `./dist/index.d.ts` 对不上。写上 `"rootDir": "src"`。
+</Callout>
+
+<Callout type="warning" title="dist 里明明生成过 .d.ts，发布清单里却没有">
+  `build` 脚本写成了 `tsc -p tsconfig.build.json && vite build`。`vite build` 开始时会清空 `dist`，刚生成的类型声明被删掉了，使用方报 TS7016。先 Vite、后 `tsc`。
+</Callout>
+
+<Callout type="warning" title="写了 sideEffects，没用到的组件还在">
+  产物还是一个文件。`sideEffects` 按文件判断能不能整个丢掉，用到的组件和没用到的在同一个文件里，这个文件只能留下，里面的 `memo(...)` 调用也跟着留下。打开 `preserveModules`，让每个组件单独成文件。
+</Callout>
+
+<Callout type="warning" title="发布清单里有 src、测试和 tsconfig">
+  没写 `files`。不写时整个目录都进清单，源码、测试、演示页、配置都被发布出去，可能还带出不想公开的内容。用 `files: ["dist"]` 只列构建产物，发布前用 `npm pack --dry-run` 看一眼。
+</Callout>
+
+<Callout type="warning" title="import '@mll/chat-ui/styles.css' 报找不到">
+  写了 `exports` 却没列样式。`exports` 一旦存在，没列出的路径一律不让导入，样式也要单独写一项 `"./styles.css"`。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个组件库的 vite.config.ts 只写了 `build.lib`，没写 `external`。使用方装上它，渲染组件时报 Invalid hook call，组件里的 Hook 都写在顶层。最可能的原因是什么？"
+  options={['使用方装的 React 比库在 peerDependencies 里要求的版本低，Hook 的实现对不上', 'StrictMode 下组件渲染了两次，第二次渲染时 Hook 的调用顺序变了', '库的产物里自带一份 React，组件调用的 Hook 和使用方渲染用的不是同一份', 'exports 里没写 types 条件，使用方加载组件时拿不到 Hook 的类型，运行时出错']}
+  answer={3}
+  explanation="没写 external，React 被打进了库的产物。组件里的 useId 走的是库里那份 React，渲染却由使用方那份 React 做，前者的内部状态是空的，于是报 Invalid hook call 或 Cannot read properties of null (reading 'useId')。StrictMode 渲染两次不会改变 Hook 的顺序；types 只影响类型检查，运行时根本不读它。"
+/>
+
+<Quiz
+  type="single"
+  question="代码里有 `label('robot')` 这样的类型错误，`vite build` 却成功了。为什么？"
+  options={['Vite 转译时一次只看一个文件，只把类型删掉，不管类型对不对', 'Vite 只在开发服务器里检查类型，vite build 为了快跳过了这一步', 'Rolldown 把类型错误当成警告打印出来，没有中断构建', 'vite build 用的 tsconfig 关掉了 strict，这类错误不再报出来']}
+  answer={1}
+  explanation="转译只把类型注解删掉，不知道 label 在别的文件里接受什么，也就不会报类型错误；开发服务器也一样不检查。检查类型要单独运行 tsc。strict 和 tsconfig 影响的是 tsc 的检查，Vite 构建不做类型检查，和它们无关。"
+/>
+
+<Quiz
+  type="single"
+  question="package.json 写了 `exports: { '.': './dist/index.js' }`，`dist/styles.css` 也在发布清单里。使用方写 `import '@mll/chat-ui/dist/styles.css'`，结果是？"
+  options={['能导入：文件确实在发布清单里，按包里的真实路径总能找到', '能导入，但打包工具会提示这个路径没写在 exports 里', '打包工具会按 exports 的写法自动改成 ./styles.css', '报错：exports 没列出的路径一律不让导入，文件存在也不行']}
+  answer={4}
+  explanation="exports 一旦存在，包就只暴露列出的路径，没列出的，即使文件真的存在也不让导入。要让使用方导入样式，在 exports 里单独写一项。"
+/>
+
+<Quiz
+  type="multi"
+  question="package.json 写了 `files: ['dist']`。下面哪些文件会出现在 npm pack 的清单里？"
+  options={['package.json', 'README.md', 'src/index.ts', 'tsconfig.json', 'dist/index.js']}
+  answer={[1, 2, 5]}
+  explanation="files 列出的 dist 会进清单；package.json、README、LICENSE 不管 files 怎么写都会进去。src 和 tsconfig.json 没被列出，不在清单里。"
+/>
+
+<Quiz
+  type="single"
+  question="产物只有一个 dist/index.js，package.json 写了 `sideEffects: false`。使用方只导入 MessageBubble，用 memo 包着的 TypingIndicator 还在使用方的产物里吗？"
+  options={['不在：sideEffects: false 说整个包没有副作用，没用到的导出连同 memo(...) 调用一起删掉', '还在：sideEffects 以文件为单位，这个文件用到了，里面的 memo(...) 调用照样留着', '不在：memo 是 React 自己的函数，打包工具认得它没有副作用，会直接删掉', '取决于使用方开没开压缩：开发构建里会留着，生产构建压缩时才会摇掉']}
+  answer={2}
+  explanation="sideEffects 说的是没用到的文件能不能整个丢掉。index.js 里有用到的 MessageBubble，整个文件都要留下，里面的 memo(...) 调用打包工具不能确定没有副作用，也一起留下。打包工具不认识 memo 是什么，摇树也不看压不压缩。产物按源文件拆开后，TypingIndicator.js 才能被整个丢掉。"
+/>
+
+<Quiz
+  type="single"
+  question="TypeScript 6 下，tsconfig.build.json 写了 `include: ['src']` 和 `outDir: 'dist'`，没写 rootDir。运行 `tsc -p tsconfig.build.json` 会怎样？"
+  options={['正常输出 dist/index.d.ts：rootDir 默认取所有源文件的公共目录，也就是 src', '把 .d.ts 输出到 src 里每个源文件的旁边，dist 里什么都没有', '跳过类型声明：没写 rootDir 时 declaration 不生效', '报 TS5011，类型文件输出到 dist/src/ 下，和 exports 写的路径对不上']}
+  answer={4}
+  explanation="TypeScript 6.0 起 rootDir 默认是 tsconfig.json 所在的目录，src/index.ts 相对它是 src/index.ts，输出就成了 dist/src/index.d.ts，tsc 还会报 TS5011 提醒你写明 rootDir。第一项是 6.0 以前的行为，老项目升级时容易照旧这样以为。"
+/>
+
+<Quiz
+  type="single"
+  question="build 脚本写成 `tsc -p tsconfig.build.json && vite build`，两步都成功了。使用方会遇到什么？"
+  options={['没有问题：两步都输出到 dist，先后顺序只影响构建快慢', '找不到类型声明：vite build 开始时清空了 dist，刚生成的 .d.ts 被删掉', '拿到两份 JS：tsc 先输出一份，Vite 再输出一份，产物里的代码重复', 'Vite 把 dist 里已有的 .d.ts 当成资源也打包进了 JS，产物变大但还能正常使用']}
+  answer={2}
+  explanation="vite build 在 outDir 位于项目内时默认先清空它。先跑 tsc 再跑 vite，类型声明就被删掉了，使用方报 TS7016。tsc 开了 emitDeclarationOnly，不输出 JS；Vite 也不会把 .d.ts 打包进 JS。先 vite 后 tsc 就没有这个问题。"
+/>
+
+## 练习
+
+在 `workspace/R.8` 里按「动手写」修改 `vite.config.ts`、`package.json`，新建 `tsconfig.build.json`，组件源码不用改。判题会检查 7 条要求：
+
+- 构建产物里没有打进 React
+- React 由使用方提供：写在 peerDependencies，不在 dependencies
+- 使用方能按包名导入组件并渲染
+- 使用方能按包名拿到组件的类型
+- 样式能从 @mll/chat-ui/styles.css 导入
+- 发布清单里只有构建产物，没有源码、测试和配置
+- 使用方只导入一个组件时，没用到的组件不进它的产物
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.8" />
+
+<Command step={3} title="看参考答案的产物" command="pnpm lesson demo R.8" />
+
+<Note>判题和 `pnpm lesson demo R.8 --mine` 都在临时目录里构建，不会在你的目录里留下 dist。想在自己的目录里看，进入 `workspace/R.8` 运行 `pnpm build`，产物在 `workspace/R.8/dist`。判题要构建一次、再用 TypeScript 检查使用方的代码，所以要几秒钟。</Note>
+
+做完后有两道选做题，不判题：
+
+1. 不打开 `preserveModules`，改成在 `memo(` 前面加上 `/* @__PURE__ */` 注释，再用 `pnpm lesson demo R.8 --mine` 看第 ⑤ 幕。想一想这种做法和拆文件各适合什么情况。
+2. 在 `workspace/R.8` 里运行 `pnpm exec tsc --noEmit`，再故意把 `demo/main.tsx` 里的 `role="user"` 改成 `role="robot"`，分别运行 `pnpm build` 和 `pnpm exec tsc --noEmit`，对比结果。
+
+## 小结
+
+- 转译只删类型、一次看一个文件；类型检查要读整个项目；打包从入口合并模块、摇掉没用到的代码；Lint 查写法。`vite build` 成功不代表没有类型错误，`tsc` 和 ESLint 要单独运行。
+- 库模式把入口从 `index.html` 换成要导出的模块。React 写进 `external` 和 `peerDependencies`，产物里不能有它，页面上只能有一份 React。
+- 使用方只拿得到发布清单里的文件：`files` 决定清单，`exports` 决定每个导入路径对到哪个文件，没列出的路径不让导入。
+- 类型声明由 `tsc` 单独生成，写明 `rootDir`，在 `vite build` 之后运行，用 `types` 条件指给使用方。
+- `sideEffects` 按文件生效：产物先按模块拆开，再声明 JS 没有副作用，样式文件要排除在外。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Vite 文档：库模式', href: 'https://vite.dev/guide/build#library-mode' },
+    { title: 'Vite 文档：build.lib', href: 'https://vite.dev/config/build-options#build-lib' },
+    { title: 'Vite 文档：build.cssCodeSplit（库模式下默认 false）', href: 'https://vite.dev/config/build-options#build-csscodesplit' },
+    { title: 'Rolldown 文档：output.preserveModules', href: 'https://rolldown.rs/reference/OutputOptions.preserveModules' },
+    { title: 'Node.js 文档：包的入口（exports 与条件导出）', href: 'https://nodejs.org/api/packages.html#package-entry-points' },
+    { title: 'npm 文档：package.json 的 files', href: 'https://docs.npmjs.com/cli/v11/configuring-npm/package-json#files' },
+    { title: 'npm 文档：peerDependencies', href: 'https://docs.npmjs.com/cli/v11/configuring-npm/package-json#peerdependencies' },
+    { title: 'npm 文档：npm pack', href: 'https://docs.npmjs.com/cli/v11/commands/npm-pack' },
+    { title: 'webpack 文档：Tree Shaking 与 sideEffects', href: 'https://webpack.js.org/guides/tree-shaking/' },
+    { title: 'TypeScript 文档：发布类型声明', href: 'https://www.typescriptlang.org/docs/handbook/declaration-files/publishing.html' },
+    { title: 'TypeScript 6.0 发布说明（rootDir 默认值）', href: 'https://www.typescriptlang.org/docs/handbook/release-notes/typescript-6-0.html' },
+    { title: 'typescript-eslint 文档：类型感知的 Lint', href: 'https://typescript-eslint.io/getting-started/typed-linting' },
+  ]}
+/>

@@ -32,13 +32,12 @@ describe('仓库里的课程总表', () => {
     ]);
   });
 
-  it('只有三节样章已上线', () => {
+  // 上线的课会越来越多，这里只守住不该退回的；已上线课程的目录和课文齐不齐由 check:content 检查
+  it('三节样章保持已上线', () => {
     const published = curriculum.lessons.filter((lesson) => lesson.status === 'published');
-    expect(published.map((lesson) => lesson.slug)).toEqual([
-      '1-7-minimal-chat',
-      '2-19-agent-core-node',
-      '3-9-asyncio',
-    ]);
+    expect(published.map((lesson) => lesson.slug)).toEqual(
+      expect.arrayContaining(['1-7-minimal-chat', '2-19-agent-core-node', '3-9-asyncio']),
+    );
   });
 
   it('实战课都标为 project', () => {

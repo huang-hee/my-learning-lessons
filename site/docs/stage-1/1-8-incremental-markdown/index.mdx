@@ -1,0 +1,522 @@
+---
+lesson: '1.8'
+language: react
+goals:
+  - 说清流式输出时整段重新渲染 Markdown 的代价，以及半截语法为什么会闪
+  - 写出 splitBlocks：只在安全的空行处切块，让已完成的块只解析、渲染一次
+  - 写出 closeOpenSyntax：补全行内语法，暂缓显示还看不出含义的半行，处理没闭合的代码围栏
+  - 判断一种 Markdown 写法在切块和补全下会不会出问题，出了问题是什么样子
+  - '说清 react-markdown 默认怎样处理模型输出里的 HTML 和 javascript: 链接'
+prerequisites:
+  - '1.6'
+  - '1.7'
+---
+
+## 为什么需要
+
+1.7 的对话页把回复当纯文本显示。模型的回复其实是 Markdown：有标题、列表、表格、代码块。把收到的文字直接交给 react-markdown 渲染，能显示出格式，但流式输出时会出两个问题：
+
+- **越来越慢。** 每来一片，整段文字从头解析、整棵树重新渲染一遍。回复越长，每一片的代价越大。
+- **半截语法会闪。** 文字还没写完时，`**判题` 会把两个星号原样显示出来，`[文档](https://re` 会变成一个指向半截地址的链接，「步骤：」后面刚出现一个 `-` 时整行会闪成标题。
+
+这一节写一个组件 `StreamingMarkdown`，解决这两个问题。它只接收三个属性：到目前为止的全部文字、是否还在生成、可选的 `components`，不关心文字从哪里来。1.14 的对话客户端会直接用它渲染每一条助手消息，文字是服务端推来的任务事件 `message.delta` 拼起来的结果，任务事件在后面 1.9 会讲到。
+
+## 原理
+
+### react-markdown 每次渲染都从头解析
+
+react-markdown 的默认导出 `Markdown` 是一个同步组件。打开课程目录下的 `node_modules/react-markdown/lib/index.js` 可以看到，它的函数体只做三件事：`createProcessor` 建处理器，`processor.parse` 和 `runSync` 把文字解析成语法树，`post` 把语法树转成 React 元素。
+
+没有缓存，所以组件每渲染一次，`children` 里的整段文字就解析一次。下面的示例模拟流式输出：同一篇回复每次多 3 个字，一种是每次把全部文字交给 react-markdown，另一种只解析新出现的完整块和还在生成的尾部（怎么切，后面讲）：
+
+```js file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/parse-cost.mjs" region="measure"
+```
+
+```bash
+cd lessons/stage-1/1-8-incremental-markdown
+node examples/parse-cost.mjs
+```
+
+```text title="运行输出（数字取决于机器）"
+文档 1040 字，每次多 3 个字，共 347 次：
+   整段解析：累计解析 181133 字，耗时 193 毫秒
+   只解析尾部：累计解析 31868 字，耗时 34 毫秒
+文档 5208 字，每次多 3 个字，共 1736 次：
+   整段解析：累计解析 4523148 字，耗时 2709 毫秒
+   只解析尾部：累计解析 158727 字，耗时 165 毫秒
+```
+
+文档长 5 倍，整段解析的工作量涨了 25 倍：每一片都要把前面所有的字再解析一遍，总量和长度的平方成正比。只解析尾部时，总量和长度大致成正比。这里只算了解析和生成 HTML，浏览器里还要加上 React 比对和更新 DOM 的时间。
+
+### 半截的 Markdown 会显示成什么
+
+下面的示例把几段文字在写到一半的位置截断，交给 react-markdown 渲染：
+
+```js file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/partial-syntax.mjs" region="render"
+```
+
+```bash
+node examples/partial-syntax.mjs
+```
+
+```text title="运行输出（第 ①② 幕）"
+① 行内语法写到一半
+   "运行 `pnpm" → <p>运行 `pnpm</p>
+   "先读**判题" → <p>先读**判题</p>
+   "详见[文档](https://re" → <p>详见[文档](<a href="https://re">https://re</a></p>
+② 块级语法写到一半
+   "步骤：\n-" → <h2>步骤：</h2>
+   "1. 安装\n2" → <ol><li>安装⏎2</li></ol>
+   "| 命令 | 作用 |\n| --" → <p>| 命令 | 作用 |⏎| --</p>
+   "```py\nx ** 2\n``" → <pre><code class="language-py">x ** 2⏎``</code></pre>
+```
+
+每一条都是 Markdown 规则（CommonMark 和 GitHub 的扩展 GFM）的正常结果，只是文字还没写完：
+
+- 行内代码和加粗要等到结尾的标记出现才成立，在那之前标记按普通字符显示。
+- 链接的 `)` 还没到，`[文档](` 是普通文字；GFM 会把裸露的网址自动变成链接，于是半截的 `https://re` 成了一个可以点的链接。
+- 「文字」下一行只有 `-`，按 CommonMark 是二级标题的写法（setext 标题）。等 `-` 后面出现文字，它才变回列表项。
+- `2` 还不是列表标记，按「懒惰续行」规则并进了上一项；写到 `2. ` 才变成第二项。
+- 表头写完、分隔行还没写完时，它只是一行带竖线的普通文字；分隔行写完的那一刻，整段才变成表格。
+- 代码围栏没闭合时，CommonMark 规定代码块一直延续到文档末尾，所以代码本身显示得没问题；但结尾的 ` ``` ` 只写了两个反引号时，这两个反引号是代码的一部分。
+
+这些中间状态每个只存在几十毫秒，但模型输出很快，用户看到的就是格式和符号在不停地闪。
+
+### 切块：已完成的块只渲染一次
+
+Markdown 的块（段落、标题、列表、代码块、表格）之间用空行隔开。前面的块一旦写完，后面再来多少文字都不会改变它的渲染结果。所以可以把收到的文字切成两部分：已完成的块用 `memo` 包起来，文字不变就跳过渲染；只有还在生成的尾部，每来一片都重新解析。
+
+<Figure
+  name="stage-1/1-8-incremental-markdown/split-blocks"
+  alt="结构图：左边是收到的文字，从上到下切成块 0（标题和列表）、块 1（中间有空行的代码块，围栏里的空行不切）、块 2（列表项之间有空行，空行后是列表项所以不切）和正在生成的尾部。三个已完成的块各自交给一个用 memo 包起来的 MarkdownBlock，文字不变就跳过，只解析、渲染一次；尾部先经过 closeOpenSyntax 补全、暂缓，再交给 MarkdownBlock，每来一片都重新渲染。下方说明在哪里切：只在代码围栏外的空行处切，要等空行后面那一行开了头才切，空行后是缩进的行或列表项时不切，拿不准就不切。"
+  caption="图 1　splitBlocks 把文字分成已完成的块和尾部"
+/>
+
+难点在「在哪里切」。不是每个空行都是块的边界，下面的示例对比「每个空行都切」和本节的 `splitBlocks`，把切出来的块分别渲染再拼起来，和整篇一次解析比较：
+
+```js file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/where-to-split.mjs" region="naive"
+```
+
+```bash
+node examples/where-to-split.mjs
+```
+
+```text title="运行输出"
+① 代码块里有空行
+   整篇一次解析：<pre><code class="language-js">const a = 1;⏎⏎console.log(a);</code></pre><p>完成。</p>
+   每个空行都切：<pre><code class="language-js">const a = 1;</code></pre><p>console.log(a);</p><pre><code></code></pre><p>完成。</p>
+   splitBlocks： <pre><code class="language-js">const a = 1;⏎⏎console.log(a);</code></pre><p>完成。</p>
+                 切成 2 块：["```js\nconst a = 1;\n\nconsole.log(a);\n```","完成。"]
+② 列表项之间有空行
+   整篇一次解析：<ol><li><p>安装依赖</p></li><li><p>启动服务</p></li></ol><p>完成。</p>
+   每个空行都切：<ol><li>安装依赖</li></ol><ol start="2"><li>启动服务</li></ol><p>完成。</p>
+   splitBlocks： <ol><li><p>安装依赖</p></li><li><p>启动服务</p></li></ol><p>完成。</p>
+                 切成 2 块：["1. 安装依赖\n\n2. 启动服务","完成。"]
+③ 列表项下面缩进的续行
+   整篇一次解析：<ul><li><p>第一步</p><p>先确认版本。</p></li></ul><p>完成。</p>
+   每个空行都切：<ul><li>第一步</li></ul><p>先确认版本。</p><p>完成。</p>
+   splitBlocks： <ul><li><p>第一步</p><p>先确认版本。</p></li></ul><p>完成。</p>
+                 切成 2 块：["- 第一步\n\n  先确认版本。","完成。"]
+```
+
+三种情况都是空行不能切：
+
+- **代码围栏里的空行**是代码的一部分。切开后，围栏后半段的代码变成了普通段落，结尾的 ` ``` ` 又开了一个空代码块。
+- **空行后面是列表项**时，空行两边是同一个列表（列表项之间有空行的「松散列表」，每一项会包在 `<p>` 里）。切开后变成两个列表，第二个从 2 开始编号。模型的回复里这种写法很常见。
+- **空行后面是缩进的行**时，它可能是上一个列表项的续行，也可能是缩进代码块。
+
+`splitBlocks` 返回切好的两部分：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/splitBlocks.ts" region="types"
+```
+
+它的规则是：只在代码围栏外的空行处切，而且要等空行后面那一行开了头、确定它开始了一个新块才切。空行后面的那一行以空格、`-`、`*`、`+` 或数字开头时，再等一等或者干脆不切。拿不准就不切：少切一刀，只是这一块多解析几次；切错一刀，渲染结果就变了。
+
+### 尾部：补全、暂缓、补围栏
+
+尾部还在生成，渲染之前先交给 `closeOpenSyntax`，把它变成「现在就能正确显示」的 Markdown。它做三类事：
+
+<Figure
+  name="stage-1/1-8-incremental-markdown/close-tail"
+  alt="三列对照表，每行是同一段半截文字的原文、直接渲染看到的样子、closeOpenSyntax 处理后的样子。补全：运行反引号 pnpm 补成行内代码；先读两个星号判题补成加粗；详见方括号文档圆括号 https://re 只显示「详见文档」，地址写完才变成链接。暂缓：「步骤：」下一行只有减号时直接渲染是二级标题，处理后减号先不显示；「1. 安装」下一行只有 2 时直接渲染并进上一项，处理后 2 先不显示；表头加半截分隔行直接渲染是带竖线的文字，处理后整段先不显示，等分隔行写完。补围栏：代码块末尾多出两个反引号，处理后去掉半截围栏、补上完整的结束围栏，代码里的两个星号不动。下方规则：补全只看最后一行，先找没闭合的行内代码；暂缓针对只有标记的最后半行和还没等到分隔行的表头；尾部停在没闭合的代码围栏里时只补围栏。"
+  caption="图 2　closeOpenSyntax 对尾部做的三类处理"
+/>
+
+同一个示例的第 ③ 幕，先交给 `closeOpenSyntax` 再渲染：
+
+```js file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/partial-syntax.mjs" region="closed"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 先交给 closeOpenSyntax，再渲染
+   "运行 `pnpm" → "运行 `pnpm`" → <p>运行 <code>pnpm</code></p>
+   "先读**判题" → "先读**判题**" → <p>先读<strong>判题</strong></p>
+   "详见[文档](https://re" → "详见文档" → <p>详见文档</p>
+   "步骤：\n-" → "步骤：\n" → <p>步骤：</p>
+   "1. 安装\n2" → "1. 安装\n" → <ol><li>安装</li></ol>
+   "| 命令 | 作用 |\n| --" → "" → （不显示）
+   "```py\nx ** 2\n``" → "```py\nx ** 2\n```" → <pre><code class="language-py">x ** 2</code></pre>
+```
+
+- **补全**：行内代码和加粗在后面补上结尾的标记，立刻按格式显示；链接的地址没写完时只显示链接文字，地址写完才变成链接，不会出现指向半截地址的链接。
+- **暂缓**：最后半行只有标记、还没有文字时（`-`、`1.`、`|`、` `` `、`---`），先不显示它，等它的含义确定；表头要等分隔行写完才显示。暂缓的代价是这几个字晚出现几十毫秒，比闪一下好。
+- **补围栏**：尾部停在没闭合的代码围栏里时，里面全是代码，`**`、`[`、反引号都是普通字符，不能做行内补全。只去掉写到一半的结束围栏，再补上完整的结束围栏。按 CommonMark 规则，不补也会显示成代码块，补上之后这段 Markdown 不依赖「到文档末尾自动结束」这条规则，也更容易看出它的范围。
+
+补全只在生成过程中做。生成结束后，尾部按原文渲染：回复最后一行如果真的以 `[1]` 结尾，它就应该显示成 `[1]`，而不是被当成没写完的链接去掉方括号。
+
+### 处理了什么，没处理什么
+
+切块和补全只覆盖模型回复里最常见的写法，不可能覆盖全部 Markdown。没处理的写法，最终结果仍然正确（生成结束后按原文渲染），只是生成过程中会闪一下，或者渲染和整篇解析不同：
+
+处理了的写法：
+
+| 写法 | 本节怎么处理 |
+| --- | --- |
+| 行内代码、加粗、链接、图片 `![` | 补全，或只显示文字 |
+| 只有标记的最后半行、表头 | 暂缓显示 |
+| 代码围栏（反引号和 `~~~` 两种） | 围栏里不切、不补全，补结束围栏 |
+| 列表项之间的空行、缩进的续行 | 不切 |
+
+没处理的写法，生成过程中会这样：
+
+| 写法 | 会怎样 |
+| --- | --- |
+| 斜体 `*文字*`、`_文字_`，删除线 `~~` | 写完之前显示星号、下划线、波浪线 |
+| 跨行的加粗、行内代码 | 只看最后一行，换行之后才按格式显示 |
+| 裸网址（没有方括号的链接） | 写完之前链接指向半截地址 |
+| 引用式链接、脚注 | 定义在别的块里时不生效，显示成普通文字 |
+| 原始 HTML 块里的空行 | 被切开；HTML 本来就按文字显示，看不出差别 |
+| 很长的代码块 | 整块都在尾部，每来一片都重新解析整块 |
+
+还有一种看起来像 bug、其实是 CommonMark 规则的情况：`**重点：**后面` 不会加粗，因为结尾的 `**` 前面是标点、后面紧跟文字，不算「右侧定界」。它和流式无关，整篇一次解析也一样。
+
+### 模型输出里的 HTML 和链接
+
+模型的输出不可信：它可能从网页、用户输入里抄来一段 HTML。react-markdown 默认就是安全的，下面的示例对比默认设置和把 `urlTransform` 改成原样返回：
+
+```js file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/unsafe-html.mjs" region="render"
+```
+
+```bash
+node examples/unsafe-html.mjs
+```
+
+```text title="运行输出"
+① 默认设置
+   &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;<p><a href="">点我</a></p><p><a href="https://react.dev/">官方文档</a></p>
+② urlTransform 原样返回地址
+   &lt;img src=&quot;x&quot; onerror=&quot;alert(1)&quot;&gt;<p><a href="javascript:throw new Error(&#x27;React has blocked a javascript: URL as a security precaution.&#x27;)">点我</a></p><p><a href="https://react.dev/">官方文档</a></p>
+```
+
+- **原始 HTML 按文字显示。** react-markdown 把 Markdown 里的 HTML 当成文字节点输出（`skipHtml` 为 true 时直接丢掉），`<img onerror>` 不会变成真的元素。它的 README 说明，要让 HTML 生效得加 `rehype-raw` 插件，而且只适合「信得过」的内容，模型输出不在此列。
+- **危险的链接地址被清空。** 默认的 `defaultUrlTransform` 只放行 `http`、`https`、`mailto` 等协议和相对地址，`javascript:` 地址被换成空字符串。
+- **React 19 自己也有一道兜底。** 第 ② 幕把 `urlTransform` 改成原样返回，`javascript:` 地址到了 React 手里，被换成了一段只会抛错的代码。这是 react-dom 的行为（源码里的 `sanitizeURL`），只针对 `javascript:`；其他协议照样放过去。不要依赖它，react-markdown 的 README 也写明，把 `urlTransform` 改成不安全的写法会带来 XSS 风险。
+
+`closeOpenSyntax` 只增删 Markdown 符号，不生成 HTML，所以补全之后仍然走 react-markdown 的这两道检查。
+
+## 动手写
+
+起始代码的 `StreamingMarkdown` 每来一片就把整段文字交给 react-markdown，`splitBlocks` 和 `closeOpenSyntax` 还是空壳：
+
+```tsx file="../../../../lessons/stage-1/1-8-incremental-markdown/starter/src/StreamingMarkdown.tsx" region="starter"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.8" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ 已完成的块在后续文字到达时不再重新渲染
+  ✗ 代码块没写完时就按代码块显示，看不到围栏的反引号
+  ✗ 列表和表格流到一半时不闪：不会冒出标题、竖线或错位的列表项
+  ✗ 链接没写完时不显示半截语法，也不会指向半截地址
+  ✗ 行内代码和加粗没写完时已按格式显示，看不到反引号和星号
+
+已满足的要求（3 条）：
+  ✓ 代码块里的空行不会把代码块切开
+  ✓ 原始 HTML 和 javascript: 链接不会生效
+  ✓ 逐字到达和一次性给全文，最终显示的内容相同
+```
+
+已满足的三条，是因为起始代码整篇交给 react-markdown，不切也不改。下面切块和补全时，要保证它们仍然满足。
+
+判题怎么检查：把一段文字一个字一个字地交给组件（`streaming` 为 true），每到一个字检查一次页面，最后把 `streaming` 改成 false。「只渲染一次」通过 `components` 数段落被渲染了几次。
+
+### 第 1 步：切块，已完成的块用 memo
+
+把 `src/splitBlocks.ts` 里 `SplitResult` 下面的内容整个换掉。先是识别代码围栏的两个函数：反引号围栏和 `~~~` 围栏都认，缩进不限；结束围栏用同一种字符，长度不短于开头：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/splitBlocks.ts" region="fence"
+```
+
+然后是判断「空行后面这一行能不能开始新块」的函数。它返回三种结果，`'wait'` 表示这一行还没写完，看不出来：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/splitBlocks.ts" region="new-block"
+```
+
+最后是 `splitBlocks` 本身。逐行扫描，记着当前是不是在围栏里、上一行是不是空行，遇到能开始新块的行就把前面的文字作为一个完整的块收起来：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/splitBlocks.ts" region="split"
+```
+
+- 最后一行后面没有换行，可能还没写完，所以空行和结束围栏都只认「完整的行」。
+- 块的文字去掉了结尾的空行：同一个块后面再多几个空行，它的文字也不变，`memo` 才不会失效。
+
+再改 `src/StreamingMarkdown.tsx`。导入换成：
+
+```tsx file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/steps/step1/src/StreamingMarkdown.tsx" lines="1-4"
+```
+
+把 `// region starter` 那一段换成下面两段。先是渲染一个块的组件：
+
+```tsx file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/steps/step1/src/StreamingMarkdown.tsx" region="block"
+```
+
+`memo` 比较前后两次的 props，每一项都相同（`Object.is`）才跳过渲染。所以传给 `MarkdownBlock` 的每个 prop 都要稳定：文字是字符串，内容不变就相等；插件列表放在模块顶层，所有块共用一个数组；`components` 由调用方传进来，原样往下传。
+
+然后是 `StreamingMarkdown`：
+
+```tsx file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/steps/step1/src/StreamingMarkdown.tsx" region="component"
+```
+
+- 已完成的块只会在末尾追加，前面的不会变，下标就是稳定的 key。
+- 尾部用单独的 key `"tail"`。尾部变成完整的块时，那个块挂载一次，之后就不再渲染。
+- 返回的是 Fragment，不给每块套外层元素，切在哪里都不影响页面结构。
+
+判题结果：8 条中满足 4 条，新满足「已完成的块在后续文字到达时不再重新渲染」。
+
+### 第 2 步：补全行内语法
+
+把 `src/closeOpenSyntax.ts` 的内容整个换成下面三段。第一段找没闭合的行内代码：反引号串按「同样长度的才能配对」的规则配对，已经闭合的行内代码换成等长的空格，后面找 `**` 和 `[` 时就不会误认代码里的字符：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/steps/step2/src/closeOpenSyntax.ts" region="inline-code"
+```
+
+第二段补全最后一行：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/steps/step2/src/closeOpenSyntax.ts" region="inline"
+```
+
+- 顺序是先行内代码，再链接，再加粗。行内代码里的 `**` 和 `[` 不算标记。
+- 链接用一个从行尾往前找的正则：`[文字`、`[文字]`、`[文字](地址` 都换成文字本身；已经有 `)` 的完整链接匹配不上，保持原样。`!` 开头的图片同样处理。
+- 结尾单独一个 `*` 多半是 `**` 的前一半，星号总数是奇数时先去掉它，否则 `**判题说明*` 补上 `**` 后会多出一个星号。
+- 开头的标记后面还没有字（`先读**`、`` 运行 ` ``）时，补上结尾只会得到一对空标记，所以直接去掉开头的标记。
+- `**重点 ` 这种结尾有空格的，`**` 要补在空格前面，否则不算加粗。
+
+第三段是这一步的 `closeOpenSyntax`，只处理最后一行：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/examples/steps/step2/src/closeOpenSyntax.ts" region="close"
+```
+
+最后在 `StreamingMarkdown.tsx` 里用上它。导入加一行：
+
+```tsx file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/StreamingMarkdown.tsx" lines="4"
+```
+
+`StreamingMarkdown` 换成下面的样子：参数里加上 `streaming`，生成过程中尾部先补全，生成结束后按原文渲染：
+
+```tsx file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/StreamingMarkdown.tsx" region="component"
+```
+
+判题结果：8 条中满足 6 条，新满足的是：
+
+- 链接没写完时不显示半截语法，也不会指向半截地址
+- 行内代码和加粗没写完时已按格式显示，看不到反引号和星号
+
+### 第 3 步：暂缓半行，处理代码围栏
+
+在 `closeOpenSyntax.ts` 开头加上处理代码围栏的两个函数：判断尾部是不是停在没闭合的围栏里，以及去掉写到一半的结束围栏、补上完整的：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/closeOpenSyntax.ts" region="open-fence"
+```
+
+接着加上暂缓显示的函数：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/closeOpenSyntax.ts" region="hold-back"
+```
+
+- 「只有标记」的字符集合里有数字，因为 `12.` 也是列表标记。代价是一行只有数字时（比如 `2024`）会晚出现，直到后面出现别的字或者换行。
+- 表头的判断：最后一行有内容的那一行以 `|` 开头、上一行不是，它就是还没等到分隔行的表头。分隔行写完、换了行之后，它下面一行也以 `|` 开头，表格才显示出来。
+
+最后把 `closeOpenSyntax` 换成完整的版本：先看是不是在围栏里，是就只补围栏；不是再暂缓、再补全最后一行：
+
+```ts file="../../../../lessons/stage-1/1-8-incremental-markdown/solution/src/closeOpenSyntax.ts" region="close"
+```
+
+判题结果：8 条全部满足，新满足的是：
+
+- 代码块没写完时就按代码块显示，看不到围栏的反引号
+- 列表和表格流到一半时不闪：不会冒出标题、竖线或错位的列表项
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 代码块里的空行不切；HTML 不生效；最终显示相同 | 3 / 8 |
+| 第 1 步 | 已完成的块不再重新渲染 | 4 / 8 |
+| 第 2 步 | 链接不显示半截语法；行内代码和加粗按格式显示 | 6 / 8 |
+| 第 3 步 | 代码块没写完时按代码块显示；列表和表格不闪 | 8 / 8 |
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.8 --mine" />
+
+在浏览器里打开命令输出的地址。页面上有两栏（窄屏上下排列）：「整段重新渲染」每来一片就把整段文字交给 react-markdown，「增量渲染」用你的 `StreamingMarkdown`，两栏都显示块渲染的次数和 React 渲染的累计耗时。速度选「慢放」能看清第一栏里的半截语法；文档长度选「5 倍」，再看两栏的次数差多少。在本机 Chrome 上，1 倍长度、每次 12 个字播放完，整段重新渲染的块渲染了 1180 次，增量渲染 184 次；5 倍长度时是 23749 次对 916 次（数字取决于机器和播放速度）。
+
+## 常见错误
+
+<Callout type="warning" title="代码块在空行处断成两截，后半段变成了普通段落">
+  切块时没有跳过代码围栏里的空行。逐行扫描时记住「当前在不在围栏里」，在围栏里的空行不算块的边界。
+</Callout>
+
+<Callout type="warning" title="生成结束后，一个列表变成了两个，第二个从 2 开始编号">
+  在列表项之间的空行处切开了。空行后面那一行以列表标记或缩进开头时不切；还看不出是不是列表标记（只有 `-` 或 `1`）时先等一等。
+</Callout>
+
+<Callout type="warning" title="加了 memo，已完成的段落还是每来一片都重新渲染">
+  传给块组件的 props 每次都是新对象：比如 `remarkPlugins={[remarkGfm]}` 写在父组件的 JSX 里，或者把 `components` 展开成 `{ ...components }` 再传下去。插件列表放到模块顶层，`components` 原样传递。
+</Callout>
+
+<Callout type="warning" title="代码里的 x ** 2 后面多出两个星号，或者 [x 的方括号不见了">
+  行内补全没有跳过代码围栏。尾部停在没闭合的围栏里时，里面全是代码，只补结束围栏，不做行内补全。
+</Callout>
+
+<Callout type="warning" title="回复最后一行的 [1] 变成了 1">
+  生成结束后还在调用 `closeOpenSyntax`。补全只在 `streaming` 为 true 时做，结束后尾部按原文渲染。
+</Callout>
+
+<Callout type="warning" title="链接还没写完就能点，点进去是半截地址">
+  补全链接时给它补上了 `)`，地址是半截的。地址没写完时只显示链接文字，`)` 到了才让它变成链接。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="页面每来一片就渲染一次 `<Markdown>{text}</Markdown>`。一条回复共 5000 字、每片 3 个字，最后一片到达时，react-markdown 这一次解析了多少字？"
+  options={['3 个字', '5000 个字', '只解析最后一个块', '0 个字，内容大部分没变会用缓存']}
+  answer={2}
+  explanation="react-markdown 的 Markdown 组件每次渲染都新建处理器、把 children 从头解析一遍，没有缓存。所以每一片都要解析全部文字，总量和长度的平方成正比。「只解析最后一个块」是本节切块之后的效果，不是它的默认行为。"
+/>
+
+<Quiz
+  type="single"
+  question={'已收到的文字是 `"1. 安装依赖\\n\\n2. 启"`。按本节的规则，`splitBlocks` 返回什么？'}
+  options={[
+    'blocks 为 ["1. 安装依赖"]，tail 为 "2. 启"',
+    'blocks 为 ["1. 安装依赖", "2. 启"]，tail 为空字符串',
+    'blocks 为空数组，tail 是全部文字',
+    'blocks 为 ["1. 安装依赖\\n"]，tail 为 "\\n2. 启"',
+  ]}
+  answer={3}
+  explanation="空行后面那一行以列表标记 2. 开头，可能和上一项属于同一个列表，所以不切，全部留在尾部。如果在这里切开，生成结束后会变成两个列表，第二个从 2 开始编号。"
+/>
+
+<Quiz
+  type="single"
+  question={'正在生成，尾部是 `"注意事项：\\n-"`。`closeOpenSyntax` 会怎么处理最后的 `-`？'}
+  options={[
+    '先去掉，等它后面出现文字',
+    '补成「- 」，显示一个空的列表项',
+    '原样保留，react-markdown 会把它显示成列表',
+    '把「注意事项：」也一起暂缓',
+  ]}
+  answer={1}
+  explanation="「文字」下一行只有 -，按 CommonMark 是二级标题的写法，直接渲染会闪成标题。它只有标记、还没有文字，含义不确定，所以先不显示。补成空列表项也不对：空列表项不能打断段落，结果仍然是标题。"
+/>
+
+<Quiz
+  type="single"
+  question="块组件已经用 `memo` 包好了，父组件这样渲染每个块：`<MarkdownBlock key={index} text={block} plugins={[remarkGfm]} />`。已完成的块仍然每来一片都重新渲染，原因是什么？"
+  options={[
+    'key 用了下标，每来一片下标都会重新分配，React 每次都把块卸载再重新挂载',
+    'memo 只比较 children，不比较其他 props',
+    '每次渲染都创建一个新的 [remarkGfm] 数组，memo 比较时认为 props 变了',
+    'react-markdown 的 Markdown 组件内部用 useEffect 异步解析，外面包了 memo 也拦不住它自己重新渲染',
+  ]}
+  answer={3}
+  explanation="memo 用 Object.is 逐个比较 props，每次渲染写出的数组字面量都是新对象。插件列表放到模块顶层就好。已完成的块只在末尾追加，下标作 key 是稳定的，不会导致重新挂载。默认导出的 Markdown 是同步组件，不用 useEffect；用 useEffect 的是另一个导出 MarkdownHooks。"
+/>
+
+<Quiz
+  type="multi"
+  question="本节的 `closeOpenSyntax` 会补全或暂缓显示下面哪些写到一半的语法？"
+  options={['没闭合的行内代码', '没闭合的斜体 *文字', '没写完的 [文字](地址', '没写完的裸网址 https://re', '只有 | 的最后半行']}
+  answer={[1, 3, 5]}
+  explanation="行内代码会补上结尾的反引号，链接只显示文字，只有标记的半行先不显示。斜体和裸网址都没有处理：斜体的 * 和列表标记、乘号容易混淆，裸网址没有结尾标记，看不出是否写完。"
+/>
+
+<Quiz
+  type="single"
+  question="回复的最后一行是 `参考资料：[1]`。生成过程中和生成结束后，页面上分别显示什么？"
+  options={[
+    '两种情况都显示「参考资料：[1]」',
+    '生成过程中显示「参考资料：1」，生成结束后显示「参考资料：[1]」',
+    '两种情况都显示「参考资料：1」',
+    '生成过程中显示「参考资料：[1]」，生成结束后显示「参考资料：1」',
+  ]}
+  answer={2}
+  explanation="生成过程中，行尾的 [1] 可能是还没写完的链接，按规则只显示文字。生成结束后尾部按原文渲染，没有链接地址的 [1] 是普通文字，方括号显示出来。如果结束后还在补全，方括号就永远丢了。"
+/>
+
+<Quiz
+  type="single"
+  question="模型的回复里出现了 `<img src=x onerror=alert(1)>`。用 react-markdown 的默认设置渲染，页面上会怎样？"
+  options={['图片加载失败，执行 alert(1)', '图片显示出来，但不执行脚本', '整段被删掉，什么都不显示', '按文字原样显示这段 HTML']}
+  answer={4}
+  explanation="react-markdown 默认把 Markdown 里的原始 HTML 当成文字节点输出，不会变成真的元素。只有设置 skipHtml 时才整段丢掉；加了 rehype-raw 插件才会变成元素，那只适合信得过的内容。"
+/>
+
+## 练习
+
+在 `workspace/1.8/src/` 里按「动手写」实现 `splitBlocks.ts`、`closeOpenSyntax.ts` 和 `StreamingMarkdown.tsx`。判题会检查 8 条要求：
+
+- 已完成的块在后续文字到达时不再重新渲染
+- 代码块没写完时就按代码块显示，看不到围栏的反引号
+- 代码块里的空行不会把代码块切开
+- 列表和表格流到一半时不闪：不会冒出标题、竖线或错位的列表项
+- 链接没写完时不显示半截语法，也不会指向半截地址
+- 行内代码和加粗没写完时已按格式显示，看不到反引号和星号
+- 原始 HTML 和 javascript: 链接不会生效
+- 逐字到达和一次性给全文，最终显示的内容相同
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.8" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.8" />
+
+<Note>最后一条用一篇覆盖常见语法的样例文档（标题、各种行内格式、嵌套列表、任务列表、列表项之间有空行的列表、引用、带空行的代码块、表格、分隔线），逐字和按随机大小的片各给一遍，和整篇一次解析的结果逐块比较。不通过时，说明里会给出第一处不同的块。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. `splitBlocks` 每次都从头扫描全部文字。改成记住上一次切到哪里，只从那里往后扫，再运行 `node examples/parse-cost.mjs` 对比耗时。想一想：文字被整个换掉（比如重试后换了一条回复）时要怎么办。
+2. 给 `closeOpenSyntax` 加上斜体：`*文字` 补成 `*文字*`。先列出它会和哪些写法混淆（列表标记、乘号、`**`），再决定规则。
+
+## 小结
+
+- react-markdown 每次渲染都从头解析。流式输出时整段重新渲染，总工作量和长度的平方成正比。
+- 把文字切成已完成的块和尾部：块用 `memo` 包起来只渲染一次，尾部每来一片都重新渲染。传给块的 props 都要稳定。
+- 只在代码围栏外的空行处切，而且要等下一行开了头再切；空行后面是列表项或缩进行时不切。拿不准就不切。
+- 尾部在渲染前补全行内语法、暂缓只有标记的半行和还没等到分隔行的表头；停在代码围栏里时只补围栏。
+- 补全只在生成过程中做，生成结束后按原文渲染。
+- react-markdown 默认把 HTML 当文字、清空危险的链接地址；不要为了显示 HTML 加 `rehype-raw`。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'react-markdown README（安全、HTML、urlTransform）', href: 'https://github.com/remarkjs/react-markdown' },
+    { title: 'CommonMark 规范：代码围栏', href: 'https://spec.commonmark.org/0.31.2/#fenced-code-blocks' },
+    { title: 'CommonMark 规范：setext 标题', href: 'https://spec.commonmark.org/0.31.2/#setext-headings' },
+    { title: 'CommonMark 规范：懒惰续行', href: 'https://spec.commonmark.org/0.31.2/#lazy-continuation-line' },
+    { title: 'CommonMark 规范：行内代码', href: 'https://spec.commonmark.org/0.31.2/#code-spans' },
+    { title: 'GFM 规范：表格', href: 'https://github.github.com/gfm/#tables-extension-' },
+    { title: 'GFM 规范：自动链接', href: 'https://github.github.com/gfm/#autolinks-extension-' },
+    { title: 'React 文档：memo', href: 'https://react.dev/reference/react/memo' },
+    { title: 'Streamdown 文档：流式 Markdown 组件的配置（未闭合语法补全、按块渲染）', href: 'https://streamdown.ai/docs/configuration' },
+  ]}
+/>

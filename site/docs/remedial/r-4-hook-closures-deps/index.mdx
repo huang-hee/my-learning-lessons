@@ -1,0 +1,452 @@
+---
+lesson: 'R.4'
+language: react
+goals:
+  - 说清 effect 里的回调为什么会读到旧值，依赖数组到底决定了什么
+  - 判断按 ESLint 提示补全依赖什么时候能修好问题、什么时候会让计时器停摆或请求停不下来
+  - 用 useEffectEvent 或「在 effect 里更新的 ref」读最新值，说清为什么不能在渲染时写 ref
+  - 写出完整的清理函数：移除监听、清掉定时器、中断并丢弃过期的请求
+  - 说清 react-hooks 的 ESLint 规则能发现哪些问题、发现不了哪些
+prerequisites:
+  - 'R.3'
+---
+
+## 为什么需要
+
+0.4 自测里「闭包与 effect」那几道题做错了，或者练习 2 没通过，从这里补起。
+
+Agent 界面里有大量「挂在组件外面」的东西：显示「已等待 12 秒」的计时器、按 Esc 停止生成的键盘监听、输入停下来才去搜索的防抖、切换会话时加载历史消息的请求。它们都由 effect 创建，回调都是闭包，最常见的四类问题是：
+
+- 回调读到的是很久以前那次渲染的值（过期闭包）；
+- 为了读到新值把回调放进依赖，结果计时器、订阅被反复重建；
+- 组件卸载了，监听和定时器还在；
+- 先发的请求后返回，把新结果盖掉了。
+
+这一节修好 4 个各带一类问题的 Hook：`useInterval`、`useEventListener`、`useDebouncedValue`、`useLatestRequest`。1.11 的断线续传要在组件卸载、`runId` 变化时断开连接、丢掉过期事件，用的就是这里的清理和竞态处理。
+
+## 原理
+
+### 每次渲染都有自己的一套值
+
+R.3 说过，渲染就是调用一次组件函数。每次调用，函数里的 props、state 和新建的箭头函数都是这一次的，下一次渲染会得到一套新的。effect 里创建的计时器、监听器拿着的是「创建它那一次」的函数，这个函数闭包里的值永远停在那一刻。
+
+<Figure
+  name="remedial/r-4-hook-closures-deps/render-snapshots"
+  alt="三行三列的对比表。列是三个时刻：挂载时 count 为 0、第 1 秒计时器触发、第 2 秒计时器触发。第一行依赖写 []：挂载时创建计时器并记住挂载时的回调；第 1 秒调用挂载时的回调 setCount(0 + 1)，count 变成 1；第 2 秒还是挂载时的回调，setCount(0 + 1)，count 停在 1，标红。第二行依赖写 [callback, delay]：组件每 0.3 秒渲染一次，每次都清掉重建，第 1 秒、第 2 秒都没有触发，标红。第三行 useEffectEvent，依赖只有 [delay]：计时器创建后不再重建，第 1 秒调用最近提交的回调变成 1，第 2 秒 setCount(1 + 1) 变成 2，标绿。"
+  caption="图 1　同一个计时器，三种写法下调用的是哪一次渲染的回调"
+/>
+
+下面的示例在 Node 里用 jsdom 渲染真实的 React 组件，对比起始代码和参考答案里的 Hook：
+
+```bash
+cd lessons/remedial/r-4-hook-closures-deps
+node examples/closures.mjs
+```
+
+```js file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/closures.mjs" region="stale"
+```
+
+```text title="运行输出（第 ① 幕，次数取决于机器）"
+① 计时器每 50 毫秒执行 setCount(count + 1)，过 300 毫秒后：
+   起始代码（依赖写 []）：count = 1
+   参考答案：count = 6
+```
+
+起始代码的 `useInterval` 依赖写 `[]`，计时器在挂载时创建，一直调用挂载那次的回调，里面的 `count` 永远是 0，`setCount(0 + 1)` 执行多少次结果都是 1。
+
+这个例子里把 `setCount(count + 1)` 换成函数式更新 `setCount((c) => c + 1)` 也能修好，1.7 就是这么做的。但它只解决「更新 state」这一种情况；回调要读 props、调用父组件传进来的函数时，函数式更新帮不上忙，要从 Hook 本身解决。
+
+### 依赖数组决定什么时候重新同步
+
+依赖数组不是「这个 effect 用到了哪些变量」的清单，而是「这些值变了，就把 effect 清理掉、重新执行一遍」。最直接的修法是按 ESLint 提示把 `callback` 补进依赖：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/lint-cases/interval-deps-added.ts" region="hook"
+```
+
+ESLint 不再提示，回调也总是最新的。可调用方几乎总是传一个箭头函数，每次渲染都是新的；组件渲染一次，计时器就被清掉重建一次：
+
+```js file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/closures.mjs" region="reset"
+```
+
+```text title="运行输出（第 ② 幕，次数取决于机器）"
+② 每 20 毫秒重新渲染一次，间隔 50 毫秒，300 毫秒内回调执行了几次：
+   按提示补上依赖 [callback, delay]：0 次
+   参考答案：6 次
+```
+
+组件渲染得比间隔还勤，计时器永远等不到触发。在 Agent 界面里这很常见：流式输出时每秒几十次更新，页面上的「已等待 N 秒」就停住了。
+
+同样的事发生在请求上。把加载函数 `load` 补进依赖，调用方又传了内联函数，每次渲染都重新请求，请求返回又引起渲染：
+
+```js file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/closures.mjs" region="inline-load"
+```
+
+```text title="运行输出（第 ⑥ 幕，次数取决于机器）"
+⑥ 调用方每次渲染都传一个新的加载函数，200 毫秒内发出的请求数：
+   按提示补上依赖 [key, load]：4311 个
+   参考答案：1 个
+```
+
+所以要分清两类值：
+
+- 变了就该重新同步的：`delay`、事件类型、请求的关键词。它们放进依赖。
+- 只是要在回调执行时读到最新的：回调本身、它闭包里的 props 和 state。它们变了不应该重启计时器、重新订阅、重新请求。
+
+第二类值要从依赖里拿出来，又要能读到最新的，有两种做法。
+
+### 读最新值又不重启：useEffectEvent
+
+React 19.2 起提供 `useEffectEvent`：把一个函数包起来，返回的函数在 effect 里调用时，执行的总是最近一次提交的那个版本。
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/solution/src/useInterval.ts" region="hook"
+```
+
+`onTick` 不写进依赖，依赖只剩 `delay`。它有几条限制，ESLint 会检查：
+
+- 只能在 effect 里（或者从 effect 里调用的函数里）调用，渲染期间调用会直接抛错：React 的源码里，这个函数一进来就检查当前是不是在渲染。
+- 不能放进依赖数组。它的身份每次渲染都会变，放进去就又回到了「每次渲染都重启」。
+- 不能传给别的组件或 Hook。它只在本组件的 effect 里有意义。
+- 不要用它来逃避依赖。真正该触发重新同步的值（比如 `delay`），照样写进依赖。
+
+React 是在提交阶段把这个函数指向新版本的（本地 `react-dom` 源码里，提交 DOM 修改时逐个替换），没提交的渲染不会影响它。这一点在下一节很重要。
+
+### 不能在渲染时写 ref
+
+`useEffectEvent` 出现之前，常见写法是把回调存进 ref：effect 里调用 `ref.current()`，渲染时更新 `ref.current = callback`。后一半有问题：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/lint-cases/ref-in-render.ts" region="hook"
+```
+
+渲染不一定会提交。过渡（`startTransition`）里如果有组件挂起，React 会丢掉这次渲染，页面保持原样；可渲染期间写进 ref 的值已经改了：
+
+```js file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/closures.mjs" region="discarded"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 过渡里换成 B 时有组件挂起，React 丢掉这次渲染；之后计时器触发：
+   渲染时写 ref.current：页面上是「A」，回调读到「B」
+   参考答案（useEffectEvent）：页面上是「A」，回调读到「A」
+```
+
+页面上显示的是 A，回调却按 B 执行了，用的是一次从没显示出来的渲染。过渡和 `Suspense` 在 R.6 讲，这里只需要知道「渲染了不等于提交了」。
+
+ref 的写法也能改对：把赋值挪进 `useLayoutEffect(() => { ref.current = callback; })`，effect 只在提交后执行。判题对这两种写法一视同仁。
+
+### 清理函数
+
+effect 返回的函数在两个时候执行：依赖变了、下一次 effect 执行之前；组件卸载时。起始代码的 `useEventListener` 没有返回清理函数：
+
+```js file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/closures.mjs" region="cleanup"
+```
+
+```text title="运行输出（第 ④ 幕）"
+④ 监听的事件类型从 keydown 换成 keyup，再卸载组件，之后分别派发一次 keydown 和 keyup：
+   起始代码（没有清理函数）：卸载后还收到了 2 个事件 ["keydown","keyup"]
+   参考答案：卸载后还收到了 0 个事件 []
+```
+
+换了事件类型后，旧的 keydown 监听没被移除；卸载后，两个监听都还挂在 `window` 上。这类问题在开发时会被 StrictMode 放大：挂载时它会多走一遍「执行、清理、再执行」（R.3 讲过），没有清理函数，监听就会挂两份，按一次键处理两次。
+
+React 18 起，组件卸载后再调用 set 函数不再有警告，什么也不会发生。所以「卸载后还更新」本身不再报错，危害在于 effect 留下的东西还在跑：定时器到点照样执行，如果它去发请求、写存储，副作用就真的发生了。
+
+### 竞态：先发的请求后返回
+
+关键词从「a」改成「ag」，发出了两个请求；网络不保证先发的先回来：
+
+<Figure
+  name="remedial/r-4-hook-closures-deps/request-race"
+  alt="时间线图，四个时刻：发出 a、改成 ag、ag 返回、a 返回。请求 a 从第一个时刻持续到第四个时刻，请求 ag 从第二个时刻持续到第三个时刻。起始代码一行：第三个时刻显示 ag 的结果，第四个时刻被 a 的结果覆盖，标红。参考答案一行：第二个时刻清理函数 abort 请求 a，第三个时刻显示 ag 的结果，第四个时刻 a 返回但已中断，结果被丢掉。下方说明：abort 让 fetch 尽早放弃，但加载函数不一定理会 signal；回来时再看一眼 signal.aborted，已中断的结果不写进 state。"
+  caption="图 2　先发的请求后返回时，两种写法显示什么"
+/>
+
+```js file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/closures.mjs" region="race"
+```
+
+```text title="运行输出（第 ⑤ 幕）"
+⑤ 先搜「a」（100 毫秒后返回），马上改搜「ag」（20 毫秒后返回）：
+   起始代码：关键词是「ag」，页面上显示 「a」的结果
+   参考答案：关键词是「ag」，页面上显示 「ag」的结果
+```
+
+修法是在清理函数里做两件事：调用 `abort()` 让请求尽早放弃；请求回来时检查 `signal.aborted`，已经中断的结果一律丢掉。只做第一件不够：加载函数不一定理会 `signal`（比如它内部缓存了结果、或者调用的接口不支持中断），结果照样会回来。
+
+### ESLint 能发现什么
+
+仓库给 `lessons/` 下的代码开了 `eslint-plugin-react-hooks` 的推荐规则。下面的脚本用同一套规则检查起始代码和几个反例，并且忽略文件里的 `eslint-disable` 注释（起始代码用这些注释跳过了仓库的检查）：
+
+```js file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/lint-hooks.mjs" region="config"
+```
+
+```bash
+node examples/lint-hooks.mjs
+```
+
+```text title="运行输出"
+starter/src/useDebouncedValue.ts：没有提示
+starter/src/useEventListener.ts：
+   第 13 行 警告 react-hooks/exhaustive-deps：React Hook useEffect has missing dependencies: 'handler' and 'target'. Either include them or remove the dependency array.
+starter/src/useInterval.ts：
+   第 10 行 警告 react-hooks/exhaustive-deps：React Hook useEffect has missing dependencies: 'callback' and 'delay'. Either include them or remove the dependency array.
+starter/src/useLatestRequest.ts：
+   第 35 行 警告 react-hooks/exhaustive-deps：React Hook useEffect has a missing dependency: 'load'. Either include it or remove the dependency array. If 'load' changes too often, find the parent component that defines it and wrap that definition in useCallback.
+examples/lint-cases/effect-event-misuse.ts：
+   第 13 行 警告 react-hooks/exhaustive-deps：Functions returned from `useEffectEvent` must not be included in the dependency array. Remove `onSave` from the list.
+   第 16 行 错误 react-hooks/rules-of-hooks：`onSave` is a function created with React Hook "useEffectEvent", and can only be called from Effects and Effect Events in the same component.
+examples/lint-cases/interval-deps-added.ts：没有提示
+examples/lint-cases/ref-in-render.ts：
+   第 8 行 错误 react-hooks/refs：Error: Cannot access refs during render
+examples/lint-cases/request-deps-added.ts：没有提示
+```
+
+`effect-event-misuse.ts` 把 `useEffectEvent` 返回的函数放进了依赖，又交给了另一个 Hook：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/lint-cases/effect-event-misuse.ts" region="hook"
+```
+
+对照 4 个 Hook 的问题：
+
+| 问题 | ESLint 的反应 |
+| --- | --- |
+| `useInterval` 回调过期 | 警告漏了依赖 |
+| `useEventListener` 处理函数过期 | 警告漏了依赖 |
+| `useEventListener` 没有清理函数 | 没有提示 |
+| `useDebouncedValue` 没清定时器 | 没有提示 |
+| `useLatestRequest` 竞态、没中断 | 只警告漏了 `load` |
+| 渲染时写 `ref.current` | `refs` 规则报错 |
+| Effect Event 放进依赖、传给别的 Hook | 警告和报错 |
+
+照提示补依赖之后：`useInterval` 的计时器被每次渲染打断（第 ② 幕）；`useEventListener` 能用，但每次渲染都重新注册监听，也补不出清理函数；`useLatestRequest` 在调用方传内联函数时请求停不下来（第 ⑥ 幕）。
+
+结论：
+
+- ESLint 能发现的是「写法」：漏了哪个依赖、在渲染时碰了 ref、Hook 和 Effect Event 用错了地方。
+- 它发现不了「行为」：该不该清理、会不会竞态、补上依赖后会不会重启得太频繁。`exhaustive-deps` 只保证 effect 不会读到旧值，不保证这样改是对的。
+- 它的提示是「漏了什么」，不是「该怎么改」。遇到回调、函数类的依赖，先想清楚它变了该不该重新同步。
+
+## 动手写
+
+4 个 Hook 分两步改：第 1 步解决过期闭包（`useInterval`、`useEventListener`），第 2 步解决清理和竞态（`useDebouncedValue`、`useLatestRequest`）。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.4" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（8 条）：
+  ✗ useInterval：回调总是页面上正显示的那次渲染传进来的
+  ✗ useInterval：只有 delay 变了才重新计时，组件重新渲染不会打断计时
+  ✗ useEventListener：卸载或换了监听目标、事件类型后，旧的监听被移除
+  ✗ useEventListener：处理函数用的是最新一次渲染传进来的
+  ✗ useDebouncedValue：值连续变化时，停下 delay 毫秒后才更新，中间的值不会出现
+  ✗ useDebouncedValue：组件卸载后，还没到点的定时器被清掉
+  ✗ useLatestRequest：先发的请求后返回时，不会覆盖后发请求的结果
+  ✗ useLatestRequest：关键词变了或组件卸载时，中断还没返回的请求
+
+已满足的要求（1 条）：
+  ✓ useLatestRequest：调用方每次渲染都传一个新的加载函数，关键词不变就不会重新请求
+```
+
+起始代码的 `useLatestRequest` 依赖只写了 `[key]`，碰巧满足最后一条；它防的是按 ESLint 提示把 `load` 补进依赖的改法（第 ⑥ 幕）。
+
+### 第 1 步：useInterval 和 useEventListener
+
+起始代码的 `useInterval` 依赖写 `[]`：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/starter/src/useInterval.ts" region="hook"
+```
+
+把 `workspace/R.4/src/useInterval.ts` 整个换成下面的代码（导入里多了 `useEffectEvent`，依赖改成 `[delay]`，原来那行 `eslint-disable` 注释也不再需要）：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/solution/src/useInterval.ts"
+```
+
+`onTick` 是在计时器回调里调用的，计时器又是 effect 创建的，属于「从 effect 里调用」，这是 `useEffectEvent` 允许的用法。
+
+起始代码的 `useEventListener` 有三个问题：处理函数过期、换了 `target` 不重新注册、没有清理函数：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/starter/src/useEventListener.ts" region="hook"
+```
+
+把 `useEventListener.ts` 整个换成：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/solution/src/useEventListener.ts"
+```
+
+- 处理函数经过 `useEffectEvent`，不进依赖；`target`、`type` 变了要重新注册，写进依赖。
+- `addEventListener` 和 `removeEventListener` 必须传同一个函数对象，所以先存进 `listener` 变量。直接写 `removeEventListener(type, (e) => onEvent(e))` 是另一个新函数，什么也移除不了。
+- 清理函数在依赖变化和卸载时都会执行，换目标、换类型、卸载三种情况一起解决。
+
+判题结果：9 条中满足 5 条，新满足的是 `useInterval` 和 `useEventListener` 的 4 条。
+
+### 第 2 步：useDebouncedValue 和 useLatestRequest
+
+起始代码的 `useDebouncedValue` 每次值变化都新开一个定时器，从不清理：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/steps/step1/src/useDebouncedValue.ts" region="hook"
+```
+
+值连续变化时，每个定时器到点都会把那一刻的值写进去，中间值一个不少地出现，等于没有防抖。在 effect 里返回清掉定时器的函数就行，把整个 `useDebouncedValue` 函数换成：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/solution/src/useDebouncedValue.ts" region="hook"
+```
+
+值变了，清理函数先清掉上一个还没到点的定时器，再开新的；卸载时也清掉。只有停下来超过 `delay` 的那个定时器能执行。
+
+起始代码的 `useLatestRequest` 创建了 `AbortController`，却从没调用 `abort()`，请求回来也不检查：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/examples/steps/step1/src/useLatestRequest.ts" region="hook"
+```
+
+返回值的设计先说明一下：`settled` 存最近一次完成的请求是哪个 key、拿到了什么。当前 key 的结果没回来时 `loading` 为真，`data` 先显示上一次的，界面不闪空。这样不用在 effect 里同步地 `setLoading(true)`，ESLint 的 `set-state-in-effect` 规则不允许这样写（R.3 场景 ⑤ 讲过它的代价）。
+
+替换整个 `useLatestRequest` 函数，导入改成 `import { useEffect, useEffectEvent, useState } from 'react';`：
+
+```ts file="../../../../lessons/remedial/r-4-hook-closures-deps/solution/src/useLatestRequest.ts" region="hook"
+```
+
+- `load` 经过 `useEffectEvent`，依赖只有 `[key]`：调用方传内联函数也不会反复请求。
+- 清理函数调用 `abort()`：关键词变了、组件卸载，正在路上的请求都被中断。
+- 成功和失败的回调都先查 `signal.aborted`：中断之后才回来的结果（包括 `abort()` 引起的 `AbortError`）一律丢掉。
+
+判题结果：9 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 内联加载函数不重复请求 | 1 / 9 |
+| 第 1 步 | useInterval、useEventListener 各 2 条 | 5 / 9 |
+| 第 2 步 | useDebouncedValue、useLatestRequest 各 2 条 | 9 / 9 |
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo R.4 --mine" />
+
+页面上四块各对应一个 Hook：计时器勾选「每 300 毫秒重新渲染一次」后数字也不能停；按键监听点「前缀换成 B」后按键要带新前缀，取消勾选「挂载监听按键的组件」后按键不再出现；快速输入时防抖的变化记录里只多出完整的内容；搜索框快速打出「re」，最后显示的应该是「re」的结果。用起始代码运行，每一块的问题都看得见。
+
+## 常见错误
+
+<Callout type="warning" title="页面上的计时停在 1">
+  计时器的回调是挂载那次渲染的，里面的 state 永远是初始值。依赖写 `[]` 又要读最新值，用 `useEffectEvent` 包住回调，或者把回调存进在 effect 里更新的 ref。
+</Callout>
+
+<Callout type="warning" title="按 ESLint 提示补上依赖后，计时器一次都不触发了">
+  调用方每次渲染都传新的箭头函数，`callback` 一进依赖，每次渲染都清掉计时器重新开始。回调不该决定什么时候重新计时，从依赖里拿出来，用 `useEffectEvent` 读最新的；依赖只留 `delay`。
+</Callout>
+
+<Callout type="warning" title="页面上显示的是 A，计时器回调用的却是 B 的值">
+  在渲染期间写了 `ref.current = callback`。被丢弃的渲染（过渡里有组件挂起）也会改掉 ref，回调用上了一次没显示出来的渲染。把赋值挪进 `useLayoutEffect`，或者改用 `useEffectEvent`；ESLint 的 `react-hooks/refs` 会报这个错。
+</Callout>
+
+<Callout type="warning" title="离开页面后，按键还会触发旧页面的处理函数">
+  effect 没有返回清理函数，或者清理时传给 `removeEventListener` 的不是注册时那个函数对象。把监听函数存进变量，注册和移除用同一个。ESLint 不会提示漏写清理函数。
+</Callout>
+
+<Callout type="warning" title="搜索结果偶尔对不上输入框里的关键词">
+  先发的请求后返回，覆盖了新结果。清理函数里调用 `abort()`，请求回来时先查 `signal.aborted`，已经中断的结果丢掉。ESLint 不会提示竞态。
+</Callout>
+
+<Callout type="warning" title="补上 load 依赖后，网络面板里的请求一个接一个停不下来">
+  调用方传的是内联函数，每次渲染都是新的；请求返回引起渲染，渲染又触发新请求。加载函数不该决定什么时候重新请求，用 `useEffectEvent` 包住它，依赖只留关键词。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。</Note>
+
+<Quiz
+  type="single"
+  question="`useEffect(() => { const id = setInterval(() => onTick(), 1000); return () => clearInterval(id); }, [onTick])`，父组件每次渲染都传一个新的箭头函数作为 `onTick`，而且每 200 毫秒渲染一次。5 秒内 onTick 被调用几次？"
+  options={['5 次', '0 次', '25 次', '1 次']}
+  answer={2}
+  explanation="onTick 每次渲染都变，effect 每 200 毫秒就清掉计时器重建一次，计时永远到不了 1 秒，一次都不触发。依赖写 [onTick] 能保证读到最新的函数，却让计时器跟着渲染重启。"
+/>
+
+<Quiz
+  type="single"
+  question="下面哪种写法能让 effect 里的计时器调用最新的回调，又不因为回调变化而重建计时器，而且不会受被丢弃的渲染影响？"
+  options={['在组件函数体里写 `ref.current = callback`，计时器里调用 `ref.current()`，依赖写 `[delay]`', '把 callback 放进依赖数组，React 会比较函数内容，内容没变就不重建', '`const onTick = useEffectEvent(callback)`，计时器里调用 `onTick()`', '父组件用 useCallback 包住 callback，再把它放进依赖数组，引用就稳定了']}
+  answer={3}
+  explanation="useEffectEvent 返回的函数在 effect 里调用时，执行的是最近一次提交的版本，不进依赖。渲染时写 ref 会被没提交的渲染改掉；放进依赖会重建计时器；useCallback 只有在它自己的依赖都不变时才稳定，回调读 state 时照样每次都变。"
+/>
+
+<Quiz
+  type="single"
+  question="`const onSave = useEffectEvent(() => save(draft))` 之后，下面哪种用法是允许的？"
+  options={['在 useEffect 里的定时器回调中调用 `onSave()`', '把 onSave 放进 useEffect 的依赖数组，draft 变了 effect 就会重新执行', '作为 `onClick={onSave}` 传给按钮，点按钮时保存的就是最新的 draft', '在组件函数体里直接调用 `onSave()`，挂载时先保存一次初始草稿']}
+  answer={1}
+  explanation="Effect Event 只能在 effect 里（或从 effect 调用的函数里）调用。它的身份每次渲染都变，放进依赖没有意义，ESLint 会警告；传给别的组件或 Hook 会报错；渲染期间调用会直接抛错。按钮的点击处理用普通函数就行。"
+/>
+
+<Quiz
+  type="single"
+  question="React 19 里，组件卸载之后，一个忘了清理的定时器到点调用了 `setState`。会发生什么？"
+  options={['控制台警告「Can’t perform a React state update on an unmounted component」', '抛出异常，页面崩溃', '组件被重新挂载', '什么也不发生，但定时器回调里的其他副作用（比如发请求）照样执行']}
+  answer={4}
+  explanation="React 18 起去掉了这条警告，卸载后的 setState 被静默忽略。问题不在 setState，而在定时器本身还活着：它里面如果发请求、写存储，这些都会真的发生。所以该清理的还是要在清理函数里清掉。"
+/>
+
+<Quiz
+  type="multi"
+  question="一个 Hook 用 react-hooks 的推荐 ESLint 规则检查，一条提示都没有。它仍然可能有哪些问题？"
+  options={['先发的请求后返回，覆盖了新结果', 'effect 漏了依赖，读到旧的 props', '组件卸载后，监听器还挂在 window 上', '防抖的定时器在值变化时没有清掉，中间值都会出现']}
+  answer={[1, 3, 4]}
+  explanation="exhaustive-deps 只检查依赖有没有写全，漏了依赖一定会提示。是否清理、会不会竞态属于行为，规则看不出来，要靠测试和理解。"
+/>
+
+<Quiz
+  type="single"
+  question="`useEffect(() => { fetchUser(id).then(setUser); }, [id])`，id 从 1 快速换成 2，用户 1 的请求比用户 2 的晚回来。最少要改哪里才能保证显示用户 2？"
+  options={['把 id 从依赖里拿掉，只在挂载时请求一次', '清理函数把这次请求标成过期，then 里先检查再 setUser', '把 setUser 换成函数式更新 `setUser(() => user)`，保证用的是最新的 state', '给 fetchUser 加上按 id 缓存的结果，第二次请求就会比第一次快']}
+  answer={2}
+  explanation="清理函数在 id 变化、下一次 effect 执行前运行，把上一次请求标成过期，晚回来的结果就会被丢掉。能中断的请求再加上 abort()，可以省下流量。函数式更新解决的是读旧 state，和请求谁先回来无关。"
+/>
+
+## 练习
+
+在 `workspace/R.4/src/` 里改 4 个 Hook。判题会检查 9 条要求：
+
+- useInterval：回调总是页面上正显示的那次渲染传进来的
+- useInterval：只有 delay 变了才重新计时，组件重新渲染不会打断计时
+- useEventListener：卸载或换了监听目标、事件类型后，旧的监听被移除
+- useEventListener：处理函数用的是最新一次渲染传进来的
+- useDebouncedValue：值连续变化时，停下 delay 毫秒后才更新，中间的值不会出现
+- useDebouncedValue：组件卸载后，还没到点的定时器被清掉
+- useLatestRequest：先发的请求后返回时，不会覆盖后发请求的结果
+- useLatestRequest：关键词变了或组件卸载时，中断还没返回的请求
+- useLatestRequest：调用方每次渲染都传一个新的加载函数，关键词不变就不会重新请求
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.4" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo R.4" />
+
+<Note>判题用假时钟推进时间，不用真的等。想看自己的代码在 ESLint 眼里是什么样，在课程目录下运行 `node examples/lint-hooks.mjs ../../../workspace/R.4/src`：仓库的检查不覆盖 workspace，这个脚本可以。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `useInterval` 改成「ref 加 `useLayoutEffect`」的写法，判题应该照样全部通过；再把赋值挪回渲染期间，看哪一条不通过、说明里怎么写。
+2. 给 `useLatestRequest` 加一个 `reload()`：不换关键词，强制重新请求一次。想一想它要放进哪个 state、依赖怎么写。
+
+## 小结
+
+- 每次渲染都有自己的一套 props、state 和函数；effect 里创建的计时器、监听器拿着的是创建它那次渲染的函数。
+- 依赖数组的意思是「这些值变了就重新同步」。只是要读最新值的东西（回调、加载函数）不该放进去，否则计时器被打断、请求停不下来。
+- 读最新值又不重启：React 19.2 起用 `useEffectEvent`，只在 effect 里调用、不进依赖、不往外传；或者用在 effect 里更新的 ref。不要在渲染期间写 ref。
+- 清理函数在依赖变化前和卸载时执行。监听要用同一个函数对象移除，定时器要清掉；卸载后的 setState 不再报警，但留下的副作用照样会执行。
+- 请求要在清理函数里中断，回来时再查一次是否已中断，丢掉过期的结果。
+- ESLint 能发现写法问题（漏依赖、渲染时碰 ref、Effect Event 用错），发现不了行为问题（漏清理、竞态、补依赖后的重启）。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'React 文档：useEffectEvent', href: 'https://react.dev/reference/react/useEffectEvent' },
+    { title: 'React 19.2 发布说明（useEffectEvent）', href: 'https://react.dev/blog/2025/10/01/react-19-2' },
+    { title: 'React 文档：将事件从 Effect 中分开', href: 'https://react.dev/learn/separating-events-from-effects' },
+    { title: 'React 文档：移除 Effect 依赖', href: 'https://react.dev/learn/removing-effect-dependencies' },
+    { title: 'React 文档：useEffect（获取数据与竞态）', href: 'https://react.dev/reference/react/useEffect#fetching-data-with-effects' },
+    { title: 'React 文档：useRef（不要在渲染期间读写 ref.current）', href: 'https://react.dev/reference/react/useRef#caveats' },
+    { title: 'React 文档：eslint-plugin-react-hooks 的规则', href: 'https://react.dev/reference/eslint-plugin-react-hooks' },
+    { title: 'MDN：AbortController', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/AbortController' },
+  ]}
+/>

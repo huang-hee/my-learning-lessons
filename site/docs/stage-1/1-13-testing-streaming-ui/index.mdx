@@ -1,0 +1,487 @@
+---
+lesson: '1.13'
+language: react
+goals:
+  - 判断流式界面的一个行为该放在哪一层测：单元测试、组件测试还是端到端
+  - 写出用可控假服务驱动的组件测试：测试决定每一片什么时候到，不靠 sleep
+  - 说清 act 警告在提醒什么，写出不触发它的等待方式
+  - 说清假时钟为什么会让 findBy 和 user-event 卡住，判断什么时候该用它
+  - 判断一个测试能不能发现某种错误：断言「没发生」时先等该发生的发生完
+prerequisites:
+  - '1.7'
+---
+
+## 为什么需要
+
+1.7 的判题替你检查了 `useChatStream`：逐片追加、停止、出错、断流。那几条测试是课程写好的。到了 1.14 的实战和以后自己的项目，测试要自己写，流式界面的测试又特别容易写出两种坏结果：
+
+- **时好时坏。** 用 `sleep(100)` 等下一片，机器一忙就等不够，CI 上偶尔红一次，没人说得清为什么。
+- **全过，但什么都没抓住。** 测试只在最后看一眼完整的文字，「攒到最后一次性显示」的实现照样通过；断言「没有出错提示」时，错误提示还没来得及出现。
+
+这一节不写新功能。`useChatStream` 和页面用的是 1.7 的参考答案，你来给它写测试。判题的方式也不一样：它会把你的测试在正确的实现上跑一遍，再换上 6 个各错一处的实现各跑一遍，看你的测试能不能把错误抓出来。1.14 的实战会用这一节的写法自测。
+
+## 原理
+
+### 三层测试，各测什么
+
+<Figure
+  name="stage-1/1-13-testing-streaming-ui/test-layers"
+  alt="三行对照表，从上到下是端到端、组件测试、单元测试。端到端用 Playwright，测真实 Chrome 里的整个页面，只有模型是模拟的，本节例子是 examples/e2e 的 3 个场景，每个几百毫秒到几秒。组件测试用 Vitest 加 jsdom，测 ChatPage 和 Hook，fetch 换成假服务、浏览器换成 jsdom，本节例子是 chat.test.tsx 的 5 个组件测试，每个几十毫秒。单元测试用 Vitest，只测 readEvents 一个函数，没有网络、输入是手工切好的字节，在每个字节处切开调用几十次也只要几毫秒。"
+  caption="图 1　越往上越接近真实，也越慢、越难定位"
+/>
+
+- **单元测试**只测一个函数。`readEvents` 是纯粹的「字节进、事件出」，输入完全由测试控制，适合把切包的各种情况试个遍。
+- **组件测试**把页面渲染进 jsdom（在 Node 里模拟的 DOM），像用户一样输入、点按钮，再看页面上的文字。网络换成假服务，什么时候来哪一片由测试决定。这一节的大部分测试在这一层。
+- **端到端测试**在真实浏览器里打开真实的页面，后面是真的开发服务器和模拟模型。它能发现前两层发现不了的问题（代理没转发、样式把按钮盖住了），代价是慢、要启动一整套服务，出错时也难定位到哪一行。只给几条关键路径写。
+
+### 测用户看到的，不测内部状态
+
+1.7 的判题用 `renderHook` 直接读 Hook 返回的 `status`、`messages`。这一节的组件测试换个角度：渲染整个 `ChatPage`，按标签找输入框、按名字找按钮，最后读页面上的文字。
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/solution/src/chat.test.tsx" region="helpers"
+```
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/solution/src/chat.test.tsx" region="last-reply"
+```
+
+`getByLabelText('输入问题')`、`getByRole('button', { name: '发送' })` 找的是用户和读屏软件看到的东西。把 `status` 改名、把状态挪进 reducer，这些测试都不用动；页面上按钮的名字变了、读屏软件读不出来了，它们会失败。Testing Library 推荐的查询顺序也是先按角色，再按标签和文字，最后才是 `data-testid`。
+
+有些事页面上看不出来，比如「请求有没有中断」。这类要到假服务那一侧去看，下面就是。
+
+### 让测试决定每一片什么时候到
+
+真实的服务端什么时候发下一片，测试控制不了，只能 `sleep` 一会儿再看，等短了会失败，等长了拖慢测试。这一节换成一个可控的假服务，它替换全局 `fetch`，拦下页面的每个请求，回不回响应、发哪一片、怎么结束，都由测试一步步调用：
+
+```ts file="../../../../lessons/stage-1/1-13-testing-streaming-ui/starter/src/test-utils/fake-chat-server.ts" region="install"
+```
+
+```ts file="../../../../lessons/stage-1/1-13-testing-streaming-ui/starter/src/test-utils/fake-chat-server.ts" region="request"
+```
+
+- `open()` 回 200 和一个空的流；`text()` 往流里写一片，格式和模型的流式接口一样；`done()` 发 `[DONE]` 后关闭；`cut()` 不发 `[DONE]` 直接关闭；`fail(500)` 回错误状态码。
+- `aborted` 告诉你页面有没有中断这个请求。中断时，它像真的 `fetch` 一样让响应和流以 `AbortError` 失败。
+
+测试的节奏变成：让假服务发一片，再等页面变成期望的样子，然后发下一片。
+
+<Figure
+  name="stage-1/1-13-testing-streaming-ui/drive-stream"
+  alt="时序图，四个参与者：测试代码、假服务、useChatStream、页面。1 测试 user.click 发送；2 页面调用 send；3 useChatStream 调用 fetch，请求被假服务拦下先挂着；4 测试调用 request.open 和 text 我是；5 假服务让流里多了一片，异步到达 useChatStream；6 useChatStream 调用 setMessages 重新渲染页面；7 测试用 waitFor 反复看页面，直到出现我是；说明条写下一片什么时候来由测试决定，不用 sleep，也不用猜要等多久；8 测试调用 request.done。"
+  caption="图 2　测试先动假服务，再等页面跟上，两步交替推进"
+/>
+
+「等页面变成期望的样子」用 `waitFor` 或 `findBy…`：它们反复执行检查（默认每 50 毫秒一次，DOM 变化时也会立刻再查），通过就往下走，1 秒还不通过才算失败。顺利时只等几毫秒，机器慢时多等一会儿，不用猜固定的时间。
+
+### act 警告在提醒什么
+
+React 把状态更新攒起来，稍后再渲染。测试里如果在更新还没渲染完时就去读 DOM，读到的是旧的页面。`act` 就是用来包住「会引起更新的操作」的：等 `act` 结束，更新都已经渲染完。React 发现有更新没被 `act` 包住时，会打印 `not wrapped in act(...)` 警告。
+
+下面两个测试做的事一样，只是等待的方式不同：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/act-warning.test.tsx" region="sleep"
+```
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/act-warning.test.tsx" region="wait-for"
+```
+
+```bash
+cd lessons/stage-1/1-13-testing-streaming-ui
+pnpm exec vitest run --config dev/examples.vitest.config.ts act-warning --reporter=verbose
+```
+
+```text title="运行输出（节选）"
+stderr | examples/act-warning.test.tsx > ① 发一片，睡 20 毫秒再看
+An update to ChatPage inside a test was not wrapped in act(...).
+ ✓ examples/act-warning.test.tsx > ① 发一片，睡 20 毫秒再看 79ms
+ ✓ examples/act-warning.test.tsx > ② 发一片，用 waitFor 等页面变成期望的样子 23ms
+```
+
+两个都通过了，① 多了一条警告，还慢了几倍（毫秒数取决于机器）。① 里，流的那一片在睡眠期间到达、触发了更新，没有任何东西包着它；它碰巧在 20 毫秒内渲染完，测试才通过。② 的 `waitFor` 由 Testing Library 包着，等待期间的更新不算警告，而且一看到期望的文字就返回。所以警告不是要你到处加 `act`，而是在说：这里有一个测试没在等的更新，你的断言可能读到旧页面。用 `waitFor`、`findBy` 等结果，警告自然就没了。
+
+示例开头有一行把 `IS_REACT_ACT_ENVIRONMENT` 设为 `true`：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/act-warning.test.tsx" region="act-environment"
+```
+
+React 只在这个全局变量为 `true` 时检查 act。Testing Library 在测试框架提供全局的 `beforeAll` 时会自动打开它，比如 Jest，或者开了 `globals: true` 的 Vitest；课程的 Vitest 配置没开 `globals`，所以平时看不到这个警告，测试文件里也要自己写 `afterEach(cleanup)`。在别的项目里看到这条警告时，按上面的思路处理。
+
+### 假时钟和流一起用：哪里会卡住
+
+假时钟（`vi.useFakeTimers()`）把 `setTimeout`、`setInterval` 这些换成假的，时间只在测试调用 `vi.advanceTimersByTime()` 时才走。测超时、重连退避时很有用，一万毫秒的等待瞬间就过去了。可是放进流式界面的组件测试里，下面两种写法都会卡住：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/fake-timers.test.tsx" region="user-event"
+```
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/fake-timers.test.tsx" region="find-by"
+```
+
+```bash
+pnpm exec vitest run --config dev/examples.vitest.config.ts fake-timers --reporter=verbose
+```
+
+```text title="运行输出（节选）"
+ × examples/fake-timers.test.tsx > ① 开了假时钟，user-event 的输入卡住 1004ms
+   → Test timed out in 1000ms.
+ × examples/fake-timers.test.tsx > ② 开了假时钟，页面已经更新，findBy 还是不返回 1003ms
+   → Test timed out in 1000ms.
+ ✓ examples/fake-timers.test.tsx > ③ 让假时钟跟着真实时间走，user-event 也用它推进 65ms
+```
+
+- ① `user.type` 输入时，user-event 每个按键之间用 `setTimeout` 让出一次，假时钟不走，它就一直等。点击也一样。
+- ② 流的数据靠 Promise 传递，Vitest 默认不替换微任务，数据照样到达，页面也更新了；卡住的是 Testing Library：`findBy` 找到元素后还要用 `setTimeout(0)` 再等一轮才返回，它只会自动推进 Jest 的假时钟，不认识 Vitest 的。
+- ③ 是能用的配置：`shouldAdvanceTime: true` 让假时钟跟着真实时间往前走，`advanceTimers` 告诉 user-event 用假时钟推进自己的等待。
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/fake-timers.test.tsx" region="advance"
+```
+
+结论：流的节奏交给假服务控制，用不着假时钟。只有被测代码自己有计时器时（比如 1.11 的断线重连退避）才开它，并按 ③ 配好。
+
+### 判题怎么判你写的测试
+
+一个测试有没有用，要看它能不能在代码写错时失败。判题准备了 6 个各错一处的实现，每个对应 1.7 里讲过的一种错误。比如「停止后请求没有中断」，就是在参考答案的 `stop()` 里删掉 `abort()` 这一行：
+
+```ts file="../../../../lessons/stage-1/1-13-testing-streaming-ui/dev/mutants.ts" lines="47-59"
+```
+
+<Figure
+  name="stage-1/1-13-testing-streaming-ui/mutation-judge"
+  alt="判题示意图。左边是你的测试 chat.test.tsx，箭头指向中间的一组实现，每个实现跑一遍：正确的实现（1.7 的参考答案），以及六个各错一处的实现：一次性出现（攒到 DONE 才显示）、后一片覆盖前一片（过期闭包）、停止不中断请求（没调用 abort）、停止后显示出错（没先查 signal.aborted）、断流当成完成（没检查 DONE）、汉字被切成乱码（decode 没加 stream）。右边是期望：正确的实现要全部通过，否则测试本身有错；每个错误的实现要至少一个测试失败，才算发现了。"
+  caption="图 3　同一份测试换着实现跑 7 遍"
+/>
+
+在正确的实现上就失败的测试不算数：它对任何实现都会失败，说明不了什么。这种做法叫变异测试，Stryker 这类工具会自动往代码里插入大量这样的「变异体」，这里只挑了 6 个最典型的。
+
+`pnpm lesson demo 1.13` 把这个过程打印出来，一幕一种实现，每个测试一行：
+
+```bash
+pnpm lesson demo 1.13
+```
+
+```text title="运行输出（参考答案的测试，第 ④⑤ 幕）"
+④ 错误的实现：停止后请求没有中断
+   用户会看到：点了停止，页面看着停了，请求却还在跑，模型继续生成、继续计费
+   ✓ readEvents（单元测试） > 分片切在任何一个字节上，读出的事件都一样
+   ✓ 对话页（组件测试） > 服务端返回 500 时显示错误说明和重试按钮
+   ✓ 对话页（组件测试） > 回复一片一片地出现，每一片接在前面的文字后面
+   ✗ 对话页（组件测试） > 点停止会中断请求，已经显示的文字留着
+   ✓ 对话页（组件测试） > 点停止不提示出错
+   ✓ 对话页（组件测试） > 没收到结束标记连接就断了，提示回复不完整，已经收到的文字留着
+   → 发现了这个错误
+
+⑤ 错误的实现：停止后页面显示出错
+   用户会看到：用户自己点了停止，页面却弹出错误提示和重试按钮，像是出了故障
+   ✓ readEvents（单元测试） > 分片切在任何一个字节上，读出的事件都一样
+   ✓ 对话页（组件测试） > 服务端返回 500 时显示错误说明和重试按钮
+   ✓ 对话页（组件测试） > 回复一片一片地出现，每一片接在前面的文字后面
+   ✓ 对话页（组件测试） > 点停止会中断请求，已经显示的文字留着
+   ✗ 对话页（组件测试） > 点停止不提示出错
+   ✓ 对话页（组件测试） > 没收到结束标记连接就断了，提示回复不完整，已经收到的文字留着
+   → 发现了这个错误
+```
+
+加 `--mine` 就是用你自己的测试跑。
+
+### 端到端：在真实浏览器里跑一遍
+
+端到端的例子在 `examples/e2e/`，用 Playwright 驱动本机的 Chrome，测的是 1.7 的示例页：真实的开发服务器、`/api/chat` 代理和模拟模型都在里面。
+
+```js file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/e2e/chat.spec.mjs" region="slow-stop"
+```
+
+```js file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/e2e/chat.spec.mjs" region="stream-cut"
+```
+
+这一层控制不了每一片什么时候到，只能用模拟模型的场景标记（`slow` 每 300 毫秒发一片、`stream-cut` 发 3 片后断开）制造情况，再用会自动重试的断言等结果：`expect(locator).toHaveText(...)` 和 `expect.poll(...)` 都会反复检查，直到通过或超时。唯一的固定等待是「停止后等 1 秒，文字不该再变」：要证明一件事没有发生，只能等过它本该发生的时间，这里等过了三片的间隔。
+
+配置文件指定用本机的 Chrome，并从环境变量 `CHAT_URL` 读页面地址：
+
+```js file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/e2e/playwright.config.mjs"
+```
+
+Playwright 不在仓库的依赖里，也不进判题和 CI。想自己跑，在仓库外面建一个目录单独装，两个文件复制过去：
+
+```bash
+# 终端 1：在仓库根目录启动 1.7 的示例（模拟模型 + 开发服务器），默认地址 http://localhost:5173
+pnpm lesson demo 1.7
+
+# 终端 2：在仓库外面建一个目录，只装一次
+mkdir ~/chat-e2e && cd ~/chat-e2e
+npm init -y
+npm install -D @playwright/test
+cp <仓库目录>/lessons/stage-1/1-13-testing-streaming-ui/examples/e2e/* .
+npx playwright test
+```
+
+`channel: 'chrome'` 用的是本机已装的 Google Chrome，不用另外下载浏览器。本机没有 Chrome 时，运行 `npx playwright install chromium` 下载 Playwright 自带的浏览器，再删掉配置里的 `channel`。示例页不在 5173 端口时，用 `CHAT_URL=http://localhost:端口 npx playwright test` 指定。
+
+```text title="运行输出（毫秒数取决于机器）"
+Running 3 tests using 1 worker
+
+  ✓  1 chat.spec.mjs:13:1 › 慢速回复：文字逐渐变长，点停止后不再变长，也不提示出错 (2.5s)
+  ✓  2 chat.spec.mjs:34:1 › 中途断流：提示回复不完整，已经收到的文字留着 (290ms)
+  ✓  3 chat.spec.mjs:43:1 › 服务端 500：提示里带着状态码 (268ms)
+
+  3 passed (3.8s)
+```
+
+## 动手写
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.13" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.13" />
+
+`workspace/1.13/src` 里，`ChatPage.tsx`、`useChatStream.ts`、`readEvents.ts` 是 1.7 的参考答案，不用改；判题时也会换成判题自带的版本。`test-utils/fake-chat-server.ts` 是上面讲的假服务。你只改 `chat.test.tsx`。它已经有上面的 `setup`、`ask` 两个辅助函数和一个写好的例子：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/starter/src/chat.test.tsx" region="example"
+```
+
+后面是 5 个 `test.todo` 占位，每一步把其中一两个改成真正的测试。
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ 能发现：回复要等到结束才一次性出现
+  ✗ 能发现：后到的一片覆盖了前面的内容
+  ✗ 能发现：停止后请求没有中断
+  ✗ 能发现：停止后页面显示出错
+  ✗ 能发现：没收到结束标记就断开时被当成正常结束
+  ✗ 能发现：网络分片切开汉字时出现乱码
+
+已满足的要求（1 条）：
+  ✓ 测试在正确的实现上全部通过
+
+没满足的原因：
+  ✗ 能发现：回复要等到结束才一次性出现
+    说明：换上一个有错误的实现：回复要等到结束才一次性出现。用户会看到：生成的几十秒里页面上只有一个省略号，整段回复最后一下子冒出来。你的测试全都通过了，没有发现它。测试要在流结束之前、每发一片之后就看一次页面，只在最后检查完整文字发现不了它。
+    期望：至少一个测试在这个实现上失败
+    实际：全部 1 个测试都通过了
+```
+
+写测试时不用每次都判题：在 `workspace/1.13` 里运行 `pnpm exec vitest`，它会在你保存时重新跑测试；用 `pnpm lesson demo 1.13 --mine` 看每个测试抓住了哪种错误。
+
+### 第 1 步：单元测试，在每个字节处切开
+
+先写最底层的测试。把文件开头的导入换成下面这样，加上 `readEvents`、`SseEvent` 和 `streamOf`：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/steps/step1/src/chat.test.tsx" lines="1-6"
+```
+
+`streamOf` 是假服务文件里给单元测试用的小工具，把几段字节拼成一个流，每段是一次网络分片：
+
+```ts file="../../../../lessons/stage-1/1-13-testing-streaming-ui/starter/src/test-utils/fake-chat-server.ts" region="stream-of"
+```
+
+再把 `describe('readEvents（单元测试）', …)` 整段换成下面这样，占位的 `test.todo` 换成了真正的测试，前面多了一个收集事件的辅助函数 `collect`：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/steps/step1/src/chat.test.tsx" region="unit"
+```
+
+- 先把整段字节一次喂进去，得到正确的结果，再在每一个字节处切成两片，结果都要和它一样。这比挑几个切点更可靠：汉字是 3 个字节，`\r\n` 是 2 个，挨个切总能切到它们中间。
+- `expect` 的第二个参数是失败时显示的说明，切在第几个字节一眼就能看到。
+- 这段文字有 49 个字节，循环跑 48 次，单元测试照样只要几毫秒。
+
+判题结果：7 条中满足 2 条，新满足「能发现：网络分片切开汉字时出现乱码」。那个错误实现解码时没加 `{ stream: true }`，只有切在汉字中间时才出问题，组件测试里一片一个完整事件，永远碰不到它。
+
+### 第 2 步：回复一片一片地出现
+
+把第一行的导入改成 `import { cleanup, render, screen, waitFor, within } from '@testing-library/react';`，在 `ask` 后面加上读回复的辅助函数：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/steps/step2/src/chat.test.tsx" region="last-reply"
+```
+
+再把 `test.todo('回复一片一片地出现，每一片接在前面的文字后面')` 这一行换成：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/steps/step2/src/chat.test.tsx" region="pieces"
+```
+
+- 每发一片就用 `waitFor` 等页面上出现这一片为止的文字。只在 `done()` 之后检查一次的话，「攒到最后一次性显示」的实现也能得到「我是模拟模型」，发现不了。
+- 第二次等的是「我是模拟模型」，不是「模拟模型」：过期闭包的实现会让后一片覆盖前一片，或者把整条消息弄丢。
+- 最后等「发送」按钮回来，表示这次回复已经结束。
+
+判题结果：7 条中满足 4 条，新满足的是：
+
+- 能发现：回复要等到结束才一次性出现
+- 能发现：后到的一片覆盖了前面的内容
+
+### 第 3 步：停止
+
+停止要检查两件事，分成两个测试，分别换掉「点停止会中断请求，已经显示的文字留着」和「点停止不提示出错」两个占位。第一个看请求有没有真的中断：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/steps/step3/src/chat.test.tsx" region="stop"
+```
+
+页面上看不出请求还在不在跑，所以直接问假服务：`request.aborted`。
+
+第二个看停止后有没有误报错误：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/examples/steps/step3/src/chat.test.tsx" region="stop-no-error"
+```
+
+这是在断言一件事**没有发生**，难点在于什么时候断言。错误的实现里，`abort()` 让读流的代码抛出 `AbortError`，进了 `catch`，再设成出错状态，中间隔着好几轮异步。断言得太早，错误提示还没出现，测试照样通过：
+
+- 用 `fireEvent.click` 点停止后立刻断言：`fireEvent` 是同步的，那几轮异步还没来得及跑。
+- 用 `fireEvent.click` 点停止后，再写 `await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())`：`waitFor` 第一次检查就通过了，立刻返回，根本没在等。
+
+换成 `await user.click(...)` 之后，上面两种写法都能抓到这个错误。那是因为 user-event 每次操作内部都会用 `setTimeout` 让出几轮，等它返回时错误提示已经出现了。这是 user-event 的实现细节，不是测试在等：换成同步的 `fireEvent`、或者让错误来得更晚一点，测试就又发现不了。
+
+可靠的做法是先等一件「停止之后一定会发生」的事，这里是「发送」按钮回来，再断言错误提示不在。
+
+判题结果：7 条中满足 6 条，新满足的是：
+
+- 能发现：停止后请求没有中断
+- 能发现：停止后页面显示出错
+
+### 第 4 步：断流
+
+最后把「没收到结束标记连接就断了……」这个占位换成：
+
+```tsx file="../../../../lessons/stage-1/1-13-testing-streaming-ui/solution/src/chat.test.tsx" region="cut"
+```
+
+`cut()` 不发 `[DONE]` 就关闭连接。页面要提示回复不完整，已经收到的文字留着。`findByRole('alert')` 等错误提示出现，等不到就失败，把它当成正常结束的实现在这里被抓住。
+
+判题结果：7 条全部满足，新满足「能发现：没收到结束标记就断开时被当成正常结束」。
+
+| 改完 | 新写的测试 | 新发现的错误 | 满足条数 |
+| --- | --- | --- | --- |
+| 起始代码 | 例子：服务端 500 | — | 1 / 7 |
+| 第 1 步 | readEvents 在每个字节处切开 | 汉字乱码 | 2 / 7 |
+| 第 2 步 | 回复一片一片地出现 | 一次性出现；后一片覆盖前一片 | 4 / 7 |
+| 第 3 步 | 停止中断请求；停止不提示出错 | 停止不中断；停止后显示出错 | 6 / 7 |
+| 第 4 步 | 断流提示不完整 | 断流当成完成 | 7 / 7 |
+
+## 常见错误
+
+<Callout type="warning" title="测试全过，判题却说发现不了「回复要等到结束才一次性出现」">
+  只在 `done()` 之后检查了完整的文字。一次性显示的实现最后也会显示同样的文字。每发一片就用 `waitFor` 看一次页面，检查流结束之前的中间状态。
+</Callout>
+
+<Callout type="warning" title="判题说发现不了「停止后页面显示出错」">
+  断言「没有错误提示」时，错误提示还没来得及出现：用 `fireEvent.click` 点停止后立刻断言，或者 `fireEvent.click` 之后用 `waitFor` 包着一个「不存在」的断言（它第一次检查就通过）。换成 `user.click` 能抓到，只是因为 user-event 内部让出过几轮，不可靠。先等停止之后一定会发生的事（「发送」按钮回来），再断言错误提示不在。
+</Callout>
+
+<Callout type="warning" title="控制台出现 not wrapped in act(...)">
+  用 `sleep` 等下一片，那一片在睡眠期间触发了没人在等的更新。改成 `waitFor` 或 `findBy` 等页面变成期望的样子。只有打开了 `IS_REACT_ACT_ENVIRONMENT` 时才会看到这条警告，课程的配置默认没开，见「act 警告在提醒什么」。
+</Callout>
+
+<Callout type="warning" title="开了假时钟，测试卡到超时">
+  `vi.useFakeTimers()` 后，user-event 的点击和 `findBy`、`waitFor` 的返回都要等一个永远不触发的 `setTimeout`。流的节奏由假服务控制，不需要假时钟；确实要用时，开 `shouldAdvanceTime: true`，并用 `userEvent.setup({ advanceTimers: vi.advanceTimersByTime })`。
+</Callout>
+
+<Callout type="warning" title="判题说某个测试「没有调用过 expect」">
+  测试只操作、不检查，在任何实现上都会通过。至少用一个 `expect` 检查页面上的结果或者假服务的状态。
+</Callout>
+
+<Callout type="warning" title="判题等了 30 秒，说测试没有结束">
+  测试里用 `while` 循环等页面变化。循环一直占着线程，React 没机会渲染，页面永远等不到更新，单个测试的超时也打断不了它。用 `waitFor` 或 `findBy` 等。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个测试先让假服务发出「我是」和「模拟模型」两片，再发 [DONE]，然后断言页面上是「我是模拟模型」。它能发现下面哪种错误实现？"
+  options={['攒到 [DONE] 才一次性显示', '停止后请求没有中断', '后一片覆盖了前面的内容', '断流被当成正常结束']}
+  answer={3}
+  explanation="后一片覆盖前一片时，最后的文字就不对了，只看结尾也能发现。攒到最后一次性显示的实现，最后显示的文字完全一样，只在结尾检查发现不了它，要在每一片之后检查。停止和断流的场景这个测试根本没走到。"
+/>
+
+<Quiz
+  type="single"
+  question="测试用 `fireEvent.click` 点了停止，紧接着写 `await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())`。一个会在停止后显示错误提示的实现，能被这个测试发现吗？"
+  options={['能：waitFor 会反复检查到 1 秒超时才结束，错误提示总会在这期间冒出来', '不能：waitFor 第一次检查时错误提示还没出现，断言通过就立刻返回了', '能：queryByRole 找不到元素时会自己等它出现，和 findByRole 一样', '不能：queryByRole 找不到元素时直接抛错，测试在断言之前就失败了']}
+  answer={2}
+  explanation="waitFor 是等到断言通过为止，第一次就通过时马上返回。fireEvent 同步派发事件，错误提示要再过几轮异步才出现，这时测试已经结束了。换成 await user.click 时这个测试碰巧能抓到，因为 user-event 内部让出过几轮，但这是它的实现细节，不可靠。queryByRole 找不到时返回 null，既不抛错也不会等，会等的是 findBy。"
+/>
+
+<Quiz
+  type="single"
+  question="下面哪种情况最适合写成单元测试，而不是组件测试？"
+  options={['点停止后，发送按钮重新出现，焦点也回到了输入框', '服务端返回 500 时，页面上显示带状态码的错误说明和一个重试按钮', '回复一片一片地追加，每一片都接在前面的文字后面', '同一段 SSE 字节在任意位置切开，解析出的事件都一样']}
+  answer={4}
+  explanation="切包只和 readEvents 一个函数有关，输入输出都是数据，要试几十个切点，放在单元测试里最快、出错时也最好定位。其余三项都是用户在页面上看到的行为，要渲染页面才能检查，属于组件测试。"
+/>
+
+<Quiz
+  type="single"
+  question="一个测试用 `await new Promise((r) => setTimeout(r, 20))` 等下一片，测试通过了，但打开 act 检查后控制台出现 not wrapped in act 警告。这条警告在提醒什么？"
+  options={['有一个状态更新发生在测试没有在等的时候，断言读到的可能还是更新之前的旧页面', '测试里没有手动调用 act：每个会触发更新的操作都要自己用 act 包起来才算合规', 'React 和 Testing Library 的版本对不上，把两者都升到最新版警告就会消失', 'jsdom 里的 setTimeout 和浏览器的行为不一样，测试环境里不能用它来等待']}
+  answer={1}
+  explanation="那一片在睡眠期间触发了更新，没有任何东西在等它；20 毫秒碰巧够，测试才通过，机器慢时就不一定。改用 waitFor、findBy 等结果，更新发生在它们的等待期间，不会警告，也不用猜时间。Testing Library 的 render、user-event、waitFor 已经替你包了 act，不需要到处手写；警告和版本、setTimeout 本身都无关。"
+/>
+
+<Quiz
+  type="multi"
+  question="在流式对话页的组件测试里开了 `vi.useFakeTimers()`（默认选项）。下面哪些会卡住直到测试超时？"
+  options={['user.type 输入问题', '假服务发出的一片通过 Promise 到达 useChatStream', 'await screen.findByText(...)', 'fireEvent.click 点发送按钮']}
+  answer={[1, 3]}
+  explanation="user-event 在按键之间用 setTimeout 让出，findBy 找到元素后还要用 setTimeout(0) 再等一轮，假时钟不走，它们都卡住。流的数据靠 Promise 传递，Vitest 默认不替换微任务，照常到达；fireEvent 是同步派发事件，也不依赖计时器。"
+/>
+
+<Quiz
+  type="single"
+  question="判题里，一个测试在正确的实现上就失败了，换上「停止后请求没有中断」的实现也失败。判题会怎么看这个测试？"
+  options={['算作发现了这个错误：只要在错误的实现上失败就算，正确实现上的结果不影响', '算作发现了所有错误：它在每个错误实现上都会失败，6 条「能发现」全部满足', '不算数：它在正确的实现上就失败，对哪个实现都会失败，说明不了任何错误', '判题会自动跳过它，只用其余测试来判，第一条要求照样满足']}
+  answer={3}
+  explanation="只有在正确实现上通过、在错误实现上失败的测试，才说明它抓住了错误。在正确实现上就失败的测试，对任何实现都会失败，判题不拿它算「发现」，「测试在正确的实现上全部通过」这一条也会不满足。"
+/>
+
+<Quiz
+  type="single"
+  question="端到端测试里要证明「点停止后文字不再变长」。下面哪种做法最合理？"
+  options={['点停止后立刻读一次文字，再立刻读一次比较', '点停止后等过几片的发送间隔，再检查文字和停止时一样', '用 expect.poll 反复检查文字长度不变，通过就结束', '把模拟模型换成一次性返回全部文字的场景']}
+  answer={2}
+  explanation="要证明一件事没发生，只能等过它本该发生的时间。慢速场景每 300 毫秒一片，等过几片的间隔后文字仍然不变，才说明请求真的停了。立刻读两次、或者第一次通过就返回的轮询，都在下一片到达之前就结束了；换成一次性返回的场景就测不到停止。"
+/>
+
+## 练习
+
+在 `workspace/1.13/src/chat.test.tsx` 里，把 5 个 `test.todo` 改成真正的测试。判题会把你的测试在正确的实现和 6 个错误的实现上各跑一遍，检查 7 条要求：
+
+- 测试在正确的实现上全部通过
+- 能发现：回复要等到结束才一次性出现
+- 能发现：后到的一片覆盖了前面的内容
+- 能发现：停止后请求没有中断
+- 能发现：停止后页面显示出错
+- 能发现：没收到结束标记就断开时被当成正常结束
+- 能发现：网络分片切开汉字时出现乱码
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.13" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.13" />
+
+<Command step={3} title="看参考答案的测试抓住了什么" command="pnpm lesson demo 1.13" />
+
+<Note>判题要启动一次测试工具，把你的测试跑 7 遍，所以要几秒钟。没满足时，说明里会写出哪种错误没被发现、它会让用户看到什么，以及测试要检查什么方向；不会直接给出测试代码。用 `pnpm lesson demo 1.13 --mine` 看自己每个测试在每种实现上的结果。</Note>
+
+做完后有两道选做题，不判题：
+
+1. 1.7 的判题还检查了「组件卸载时中断请求」和「重试时问题不重复添加」。给它们各写一个组件测试。想一想：卸载要怎么在组件测试里做到，判断「请求被中断」时看哪里。
+2. 按「端到端」一节在仓库外装好 Playwright，跑通 `examples/e2e`，再加一个测试：按 Esc 也能停止生成。
+
+## 小结
+
+- 单元测试测一个函数、试遍各种输入；组件测试渲染页面、像用户一样操作，测大部分行为；端到端在真实浏览器里只测几条关键路径。
+- 测用户看得到的东西：按角色、标签找元素，读页面上的文字；页面上看不出来的（请求有没有中断），到假服务那一侧去看。
+- 流的节奏由可控的假服务决定：发一片，用 `waitFor`、`findBy` 等页面跟上，再发下一片，不用 `sleep`。
+- `not wrapped in act` 提醒有更新发生在测试没在等的时候；用 `waitFor`、`findBy` 等结果就不会出现。
+- 假时钟会卡住 user-event 和 `findBy` 的返回；只在被测代码自己有计时器时才开，并配好 `shouldAdvanceTime` 和 `advanceTimers`。
+- 断言「没发生」之前，先等一件之后一定会发生的事。一个测试有没有用，看它能不能在实现写错时失败。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Testing Library 文档：查询的优先顺序', href: 'https://testing-library.com/docs/queries/about#priority' },
+    { title: 'Testing Library 文档：异步工具 waitFor 与 findBy', href: 'https://testing-library.com/docs/dom-testing-library/api-async' },
+    { title: 'Testing Library 文档：在 Vitest 里自动清理', href: 'https://testing-library.com/docs/react-testing-library/setup#auto-cleanup-in-vitest' },
+    { title: 'user-event 文档：advanceTimers 选项', href: 'https://testing-library.com/docs/user-event/options#advancetimers' },
+    { title: 'React 文档：act 与 IS_REACT_ACT_ENVIRONMENT', href: 'https://react.dev/reference/react/act' },
+    { title: 'Vitest 文档：vi.useFakeTimers', href: 'https://vitest.dev/api/vi.html#vi-usefaketimers' },
+    { title: 'Playwright 文档：安装与第一个测试', href: 'https://playwright.dev/docs/intro' },
+    { title: 'Playwright 文档：使用本机的 Chrome', href: 'https://playwright.dev/docs/browsers#google-chrome--microsoft-edge' },
+    { title: 'Stryker 文档：变异测试是什么', href: 'https://stryker-mutator.io/docs/' },
+  ]}
+/>

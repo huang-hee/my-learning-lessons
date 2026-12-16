@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/app.ts';
 import { ExitCode } from '../src/exit-codes.ts';
+import { ROADMAP_URL } from '../src/lessons.ts';
 import { captureOutput, LESSON_PATH, makeContext, makeRepo } from './helpers.ts';
 
 const cleanups: (() => void)[] = [];
@@ -29,19 +30,39 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-function setup(edit?: Parameters<typeof makeRepo>[0]) {
-  const repo = makeRepo(edit);
+function setup(edit?: Parameters<typeof makeRepo>[0], published?: Parameters<typeof makeRepo>[1]) {
+  const repo = makeRepo(edit, published);
   cleanups.push(repo.cleanup);
   const out = captureOutput();
   return { root: repo.root, out, ctx: makeContext(repo.root, out) };
 }
 
 describe('参数与编号', () => {
-  it('没有参数时列出可用命令和已上线课程，退出码 2', async () => {
+  it('没有参数时列出可用命令和已上线节数，退出码 2', async () => {
     const { out, ctx } = setup();
     expect(await runCli([], ctx)).toBe(ExitCode.usage);
     expect(out.text()).toContain('doctor [编号]');
-    expect(out.text()).toContain('1.7 最小流式对话页');
+    expect(out.text()).toContain(
+      `已上线 3 节，完整列表见 ${ROADMAP_URL} 或 curriculum/curriculum.json`,
+    );
+    expect(out.text()).toContain('例子：pnpm lesson start 1.7');
+    // 不逐个列出已上线的课
+    expect(out.text()).not.toContain('2.19');
+  });
+
+  it('全部上线后提示也只有一行，不列出一百多个编号', async () => {
+    const { out, ctx } = setup(undefined, 'all');
+    expect(await runCli([], ctx)).toBe(ExitCode.usage);
+    expect(await runCli(['start', '9.99'], ctx)).toBe(ExitCode.usage);
+    const total = ctx.curriculum.lessons.length;
+    expect(out.text()).toContain(`已上线 ${total} 节，完整列表见 ${ROADMAP_URL}`);
+    expect(out.text()).not.toMatch(/2\.19|R\.1/);
+  });
+
+  it('没有已上线的课程时如实说明', async () => {
+    const { out, ctx } = setup(undefined, []);
+    expect(await runCli([], ctx)).toBe(ExitCode.usage);
+    expect(out.text()).toContain('还没有已上线的课程');
   });
 
   it('命令写错时给出相近的命令', async () => {
@@ -55,13 +76,15 @@ describe('参数与编号', () => {
     expect(await runCli(['start', '1.77'], ctx)).toBe(ExitCode.usage);
     expect(out.text()).toContain('没有编号为「1.77」的课程');
     expect(out.text()).toContain('1.7 最小流式对话页');
-    expect(out.text()).toContain('已上线的课程：1.7、2.19、3.9');
+    expect(out.text()).toContain(`已上线 3 节，完整列表见 ${ROADMAP_URL}`);
+    expect(out.text()).not.toContain('3.9');
   });
 
   it('编写中的课程说明还没有代码', async () => {
     const { out, ctx } = setup();
     expect(await runCli(['start', '1.8'], ctx)).toBe(ExitCode.usage);
-    expect(out.text()).toContain('还在编写中');
+    expect(out.text()).toContain('「1.8 增量渲染 Markdown」还在编写中，暂时没有代码');
+    expect(out.text()).toContain('已上线 3 节');
   });
 
   it('所有命令都接受 --verbose', async () => {

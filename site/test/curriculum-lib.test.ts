@@ -32,17 +32,26 @@ function lesson(id: string, slug: string, status: LessonStatus): Lesson {
   };
 }
 
-// 小数据：首节是编写中，补课组夹在两个阶段之间，末节是已上线
+// 测试自己构造的小总表，不依赖仓库里哪些课已上线：首节是编写中，补课组夹在两个阶段之间，
+// 已上线和编写中混排（R.2、1.1、1.3 编写中），末节已上线
 const small: Curriculum = {
   version: 1,
   milestones: [],
-  stages: [stage('0', 'stage-0'), stage('R', 'remedial'), stage('1', 'stage-1')],
+  stages: [
+    stage('0', 'stage-0'),
+    stage('R', 'remedial'),
+    stage('1', 'stage-1'),
+    stage('2', 'stage-2'),
+  ],
   lessons: [
     lesson('0.1', '0-1-intro', 'writing'),
     lesson('0.2', '0-2-check', 'published'),
     lesson('R.1', 'r-1-types', 'published'),
+    lesson('R.2', 'r-2-hooks', 'writing'),
     lesson('1.1', '1-1-stream', 'writing'),
     lesson('1.2', '1-2-chat', 'published'),
+    lesson('1.3', '1-3-resume', 'writing'),
+    lesson('2.1', '2-1-server', 'published'),
   ],
 };
 
@@ -100,17 +109,19 @@ describe('adjacentLessons', () => {
   });
 
   it('末节没有下一节', () => {
-    expect(adjacentLessons(small, '1.2')).toEqual({ prev: byId(small, '1.1'), next: undefined });
+    expect(adjacentLessons(small, '2.1')).toEqual({ prev: byId(small, '1.3'), next: undefined });
     expect(adjacentLessons(real, real.lessons.at(-1)?.id ?? '').next).toBeUndefined();
   });
 
   it('相邻是编写中的课也照样返回，跨阶段按总表顺序', () => {
-    const { prev, next } = adjacentLessons(real, '1.7');
-    expect(prev?.id).toBe('1.6');
+    const { prev, next } = adjacentLessons(small, '1.2');
+    expect(prev?.id).toBe('1.1');
     expect(prev?.status).toBe('writing');
-    expect(next?.id).toBe('1.8');
+    expect(next?.id).toBe('1.3');
+    expect(next?.status).toBe('writing');
     expect(adjacentLessons(small, '0.2').next?.id).toBe('R.1');
-    expect(adjacentLessons(small, 'R.1').next?.id).toBe('1.1');
+    expect(adjacentLessons(small, 'R.2').next?.id).toBe('1.1');
+    expect(adjacentLessons(small, '1.3').next?.id).toBe('2.1');
   });
 
   it('未知编号返回空对象', () => {
@@ -120,40 +131,53 @@ describe('adjacentLessons', () => {
 
 describe('进度统计', () => {
   it('stageLessons 按总表顺序列出', () => {
-    expect(stageLessons(small, '1').map((item) => item.id)).toEqual(['1.1', '1.2']);
+    expect(stageLessons(small, '1').map((item) => item.id)).toEqual(['1.1', '1.2', '1.3']);
     expect(stageLessons(small, '9')).toEqual([]);
-    expect(stageLessons(real, '1')).toHaveLength(14);
   });
 
   it('stageProgress 分母含编写中的课，编写中与未知编号不计入完成', () => {
-    expect(stageProgress(small, '1', {})).toEqual({ done: 0, total: 2, published: 1 });
-    expect(stageProgress(small, '1', done('1.1', '1.2', '9.9'))).toEqual({
+    expect(stageProgress(small, '1', {})).toEqual({ done: 0, total: 3, published: 1 });
+    expect(stageProgress(small, '1', done('1.1', '1.2', '1.3', '9.9'))).toEqual({
       done: 1,
-      total: 2,
+      total: 3,
       published: 1,
     });
-    expect(stageProgress(real, '1', done('1.7'))).toEqual({ done: 1, total: 14, published: 1 });
-    expect(stageProgress(real, '1', done('2.19'))).toEqual({ done: 0, total: 14, published: 1 });
+    // 别的阶段完成的课不计入本阶段
+    expect(stageProgress(small, '1', done('2.1', 'R.1'))).toEqual({
+      done: 0,
+      total: 3,
+      published: 1,
+    });
   });
 
   it('siteProgress：0 节完成', () => {
-    expect(siteProgress(real, {})).toEqual({ done: 0, published: 3, total: 177 });
+    expect(siteProgress(small, {})).toEqual({ done: 0, published: 4, total: 8 });
   });
 
   it('siteProgress：全部完成，编写中和未知编号不计入', () => {
-    const all = done(...real.lessons.map((item) => item.id), 'X.1', '99.1');
-    expect(siteProgress(real, all)).toEqual({ done: 3, published: 3, total: 177 });
+    const all = done(...small.lessons.map((item) => item.id), 'X.1', '99.1');
+    expect(siteProgress(small, all)).toEqual({ done: 4, published: 4, total: 8 });
   });
 
   it('siteProgress 计入补课组', () => {
-    expect(siteProgress(small, done('R.1'))).toEqual({ done: 1, published: 3, total: 5 });
+    expect(siteProgress(small, done('R.1'))).toEqual({ done: 1, published: 4, total: 8 });
   });
 });
 
 describe('homeAction', () => {
   it('没有进度时开始学习第一节已上线的课（跳过编写中的首节）', () => {
     expect(homeAction(small, {}, undefined)).toEqual({ kind: 'start', lesson: byId(small, '0.2') });
-    expect(homeAction(real, {}, undefined)).toEqual({ kind: 'start', lesson: byId(real, '1.7') });
+    // 首个阶段整段都在编写中时，跨阶段找到第一节已上线的课
+    const laterStart: Curriculum = {
+      ...small,
+      lessons: small.lessons.map((item) =>
+        ['0.2', 'R.1'].includes(item.id) ? { ...item, status: 'writing' } : item,
+      ),
+    };
+    expect(homeAction(laterStart, {}, undefined)).toEqual({
+      kind: 'start',
+      lesson: byId(laterStart, '1.2'),
+    });
   });
 
   it('只有未知编号或指向编写中课程的 lastVisited 不算有进度', () => {
@@ -181,9 +205,10 @@ describe('homeAction', () => {
       kind: 'continue',
       lesson: byId(small, '1.2'),
     });
-    expect(homeAction(real, done('1.7'), undefined)).toEqual({
+    // 跨阶段并跳过编写中的课
+    expect(homeAction(small, done('0.2', 'R.1', '1.2'), undefined)).toEqual({
       kind: 'continue',
-      lesson: byId(real, '2.19'),
+      lesson: byId(small, '2.1'),
     });
   });
 
@@ -195,8 +220,11 @@ describe('homeAction', () => {
   });
 
   it('全部已上线课程完成', () => {
-    expect(homeAction(small, done('0.2', 'R.1', '1.2'), '1.2')).toEqual({ kind: 'allDone' });
-    expect(homeAction(real, done('1.7', '2.19', '3.9'), undefined)).toEqual({ kind: 'allDone' });
+    expect(homeAction(small, done('0.2', 'R.1', '1.2', '2.1'), '1.2')).toEqual({ kind: 'allDone' });
+    // 编写中的课没完成也算全部完成
+    expect(homeAction(small, done('0.2', 'R.1', '1.2', '2.1'), undefined)).toEqual({
+      kind: 'allDone',
+    });
   });
 
   it('没有任何已上线课程', () => {

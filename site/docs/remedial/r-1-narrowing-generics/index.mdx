@@ -1,0 +1,581 @@
+---
+lesson: 'R.1'
+language: typescript
+goals:
+  - 写出以 type 为判别字段的可辨识联合，判断一段收窄代码在哪里失效（null、回调里重新赋值、返回 boolean 的判断函数）
+  - 用 never 和 assertNever 写出穷尽检查，说清它只在编译时起作用，网络数据要在入口先过滤
+  - 写出带约束的泛型函数，让返回类型跟着参数里的字面量走
+  - 判断泛型参数会推断成什么，认出被放宽的字面量和「只出现在返回值上」的泛型参数
+prerequisites:
+  - '0.3'
+---
+
+<Note>0.3 自测的第 1～8 题、第 15 题答错，或者 0.3 的练习 1、练习 2 没通过，来这一节。每一小节标出了对应的题号，可以直接跳到答错的地方。</Note>
+
+## 为什么需要
+
+后面几节课要在浏览器里处理 Agent 服务推来的任务事件：1.9 用它们驱动任务状态机，1.10 画工具调用卡片，R.2 在它们上面做事件总线。事件名和字段都来自 `projects/agent-core/spec`，比如 `message.delta` 带 `message_id` 和 `delta`，`tool.requested` 带 `call_id`、`name` 和 `arguments`。
+
+最常见的写法是把 `type` 和 `data` 各写成一个联合：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/starter/src/events.ts" region="starter-event"
+```
+
+处理事件时，每读一个字段都要写一次 `as`：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/starter/src/events.ts" region="starter-summarize"
+```
+
+这段代码运行起来没问题，问题都在编译器帮不上忙的地方：
+
+- `as` 写错了编译器不管。`case 'message.delta'` 里写成 `as ToolRequestedData` 照样通过，运行时读出 `undefined`。
+- 服务端后来加了一种事件，这里不会有任何提示。
+- 挑选事件的 `pickEvents(events, 'tool.request')` 拼错了事件名也能通过，返回空数组；挑出来的事件还得再 `as` 一次才能读字段。
+
+这一节把类型改成编译器能检查的写法：判断了 `type`，`data` 自动跟着变；漏处理一种事件，编译报错；挑选函数的返回值直接就是那种事件。
+
+## 原理
+
+<Note>本节示例都在课程目录 `lessons/remedial/r-1-narrowing-generics` 下运行。`examples/types/` 里是只看类型的示例，有的故意带类型错误，用 `node examples/inspect.ts <文件>` 查看：它用本课程的 TypeScript 编译这个文件，按行号打印类型错误，以及标了 `// 看类型` 的那一行的类型。输出里的行号与代码块左侧的行号一致。</Note>
+
+### 收窄：判断之后，变量的类型跟着变（第 2 题）
+
+收窄（narrowing）是编译器沿着代码的执行路径，根据 `typeof`、`in`、`===` 这类判断，把一个变量的类型改成更具体的类型。最容易错的是从 `unknown` 里取字段：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/narrowing.ts" region="unknown-error"
+```
+
+```bash
+node examples/inspect.ts examples/types/narrowing.ts
+```
+
+```text title="运行输出"
+第 6 行  报错：'error' is possibly 'null'.
+第 14 行  withCode: object & Record<"code", unknown>
+```
+
+- `typeof null` 的结果也是 `'object'`，这是 JavaScript 早期留下的行为。所以 `typeof error === 'object'` 之后，`error` 是 `object | null`，对 `null` 用 `in` 会在运行时抛 `TypeError`，编译器提前报错。
+- 补上 `error !== null` 后，`'code' in error` 把类型收窄成 `object & Record<"code", unknown>`：确定有 `code` 这个字段，但不知道它是什么类型，所以还要再用 `typeof` 判断一次。`in` 能给类型「补上」字段，是 [TypeScript 4.9](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html#unlisted-property-narrowing-with-the-in-operator) 开始的行为。
+
+### 可辨识联合：判断 type，data 才会跟着变（第 1 题）
+
+为什么起始代码判断了 `event.type`，`event.data` 还是联合？下面把两种写法放在一起：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/discriminated.ts" region="loose"
+```
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/discriminated.ts" region="strict"
+```
+
+```bash
+node examples/inspect.ts examples/types/discriminated.ts
+```
+
+```text title="运行输出"
+第 16 行  data: { delta: string; } | { error: { code: string; }; }
+第 17 行  报错：Property 'delta' does not exist on type '{ delta: string; } | { error: { code: string; }; }'.
+          Property 'delta' does not exist on type '{ error: { code: string; }; }'.
+第 31 行  data: { delta: string; }
+第 34 行  rest: { type: "run.failed"; data: { error: { code: string; }; }; }
+```
+
+收窄只能在联合的成员之间挑选。`LooseEvent` 本身不是联合，它只有一个成员，`type` 和 `data` 是这个成员上两个互不相干的字段。判断 `event.type` 只能收窄 `event.type` 这一个表达式，`event.data` 不受影响。
+
+`StrictEvent` 是两个成员的联合，每个成员都带着自己的 `type`。判断 `event.type === 'message.delta'` 时，编译器逐个成员看：`type` 是 `'run.failed'` 的那个不可能，排除掉，剩下的成员里 `data` 就只有 `{ delta: string }`。
+
+这种写法叫可辨识联合（discriminated union），`type` 叫判别字段。判别字段要满足两条：每个成员上都有，类型是字面量（`'message.delta'` 这种具体的值，不是 `string`）。
+
+按这个写法改出来的事件类型，每种事件一个接口，共用的字段放在信封 `Envelope` 里：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/solution/src/events.ts" region="events"
+```
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/solution/src/events.ts" region="events-more"
+```
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/solution/src/events.ts" region="union"
+```
+
+`AgentEvent['type']` 是索引访问类型：对联合取 `type` 字段，得到各成员 `type` 的联合，也就是 7 个事件名。事件名只写在各个接口里一次，`EventType` 自动跟着变。
+
+`switch` 是同一回事，每个 `case` 排除一部分成员：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/switch-narrowing.ts" region="walk"
+```
+
+```bash
+node examples/inspect.ts examples/types/switch-narrowing.ts
+```
+
+```text title="运行输出"
+第 9 行  before: RunStarted | MessageDelta | ToolRequested | ToolCompleted | RunCompleted | RunFailed | RunCancelled
+第 12 行  delta: MessageDelta
+第 18 行  finished: RunCompleted | RunFailed | RunCancelled
+第 22 行  others: RunStarted | ToolRequested | ToolCompleted
+第 24 行  left: RunStarted
+```
+
+<Figure
+  name="remedial/r-1-narrowing-generics/switch-narrowing"
+  alt="收窄过程图：最上面是 AgentEvent 的 7 个成员。switch (event.type) 分出三路：case 'message.delta' 里只剩 MessageDelta；三个终态的 case 合在一起时剩 RunCompleted、RunFailed、RunCancelled；default 里剩下没被 case 列出的 RunStarted、ToolRequested、ToolCompleted。default 里再排除两个 tool 事件，只剩 RunStarted。如果 case 把 7 种都列全，default 里一个成员也不剩，就是 never。"
+  caption="图 1　每个分支从联合里排除一部分成员，全部排除后剩下 never"
+/>
+
+`default` 分支里剩下的，是前面所有 `case` 都没排除的成员。7 种全列出来，`default` 里就一个不剩，这时 `event` 的类型是 `never`：表示「不可能有值」的类型。下一小节的穷尽检查就靠它。
+
+### 穷尽检查：让漏处理变成编译错误（第 3 题）
+
+联合里新加了 `run.cancelled`，下面三种写法谁能发现漏处理：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/exhaustive.ts" region="run-event"
+```
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/exhaustive.ts" region="no-return-type"
+```
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/exhaustive.ts" region="return-type"
+```
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/exhaustive.ts" region="assert-never"
+```
+
+```bash
+node examples/inspect.ts examples/types/exhaustive.ts
+```
+
+```text title="运行输出"
+第 20 行  text: "开始" | "完成" | undefined
+第 24 行  报错：Function lacks ending return statement and return type does not include 'undefined'.
+第 46 行  报错：Argument of type '{ type: "run.cancelled"; }' is not assignable to parameter of type 'never'.
+```
+
+- `label` 没写返回类型，编译器把漏掉的情况推断成返回 `undefined`，不报错。调用方拿到 `undefined`，页面上显示一片空白。
+- `labelWithReturnType` 写了返回类型 `string`，函数末尾可能走到「没有 `return`」，编译器报错。这能发现漏处理，但报错的位置在函数签名上，也说不出漏了哪一种。
+- `labelChecked` 在 `default` 里把 `event` 交给 `assertNever(value: never)`。列全时 `event` 是 `never`，能传进去；漏了一种，`event` 是那个成员，传不进去，报错信息直接写出漏的是 `{ type: "run.cancelled"; }`。
+
+`assertNever` 的函数体在正常情况下永远不会执行。它在运行时抛异常，只为一种情况兜底：传进来的值和类型对不上。对任务事件来说，这种情况真的会发生：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/runtime-pitfalls.ts" region="unknown-event"
+```
+
+```bash
+node examples/runtime-pitfalls.ts
+```
+
+```text title="运行输出（第 ①② 幕）"
+① 直接把 JSON.parse 的结果当成 AgentEvent：
+    抛出异常： 没有处理的事件：{"seq":4,"run_id":"run_1","at":"2026-01-01T00:00:00Z","type":"tool.failed","data":{"call_id":"call_1","error":{"code":"tool_timeout","message":"超时"}}}
+② 先用 isKnownEvent 过滤：
+    不认识的事件，忽略
+```
+
+类型只在编译时存在。`JSON.parse(line) as AgentEvent` 只是告诉编译器「相信我」，运行时没有任何检查。服务端发来客户端还不认识的 `tool.failed`，它一路走到 `default`，`assertNever` 抛出异常。规格（`projects/agent-core/spec/README.md` 的 6.2 节）要求客户端忽略不认识的事件类型，所以要在数据进入程序的地方先过滤：`isKnownEvent` 只放行 7 种认识的类型，之后的代码才能放心地相信类型。
+
+### 收窄的边界：回调和判断函数（第 4 题）
+
+收窄是编译器对执行顺序的推理，推理不了的地方就不收窄。第一种是回调：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/guards.ts" region="closure"
+```
+
+```bash
+node examples/inspect.ts examples/types/guards.ts
+```
+
+```text title="运行输出（节选）"
+第 21 行  报错：Property 'startedAt' does not exist on type 'Run'.
+          Property 'startedAt' does not exist on type '{ status: "queued"; }'.
+```
+
+回调什么时候执行，编译器不知道。`reportThenReset` 在 `if` 后面又给 `run` 赋了值，回调可能在赋值之后才执行，那时 `run` 已经是 `queued`，所以回调里的收窄作废。`report` 里没有后续的赋值，收窄在回调里仍然有效。规则是看最后一次赋值的位置：参数和 `let` 变量在最后一次赋值之后创建的回调里保留收窄，之前创建的不保留。即使变量在 `if` 之前被重新赋过值，只要回调创建在那之后也照样收窄，这是 [TypeScript 5.4](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-4.html#preserved-narrowing-in-closures-following-last-assignments) 开始的行为。
+
+第二种是把判断抽成函数。返回 `boolean` 的函数，调用方得到的只是一个真假值，和参数的类型没有关系：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/guards.ts" region="predicate"
+```
+
+```text title="运行输出（同一个文件，节选）"
+第 38 行  annotated: RunStarted | MessageDelta | ToolRequested | ToolCompleted | RunCompleted | RunFailed | RunCancelled
+第 41 行  inferred: RunCompleted | RunFailed
+```
+
+要让调用方收窄，返回类型写成类型谓词（type predicate）`event is TerminalEvent`：返回 `true` 时 `event` 是 `TerminalEvent`，返回 `false` 时是剩下的成员。[TypeScript 5.5](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-5.html#inferred-type-predicates) 起，没写返回类型、函数体又只是一个判断表达式时，编译器会自己推断出类型谓词，这就是 `isTerminalInferred` 能收窄的原因；写了 `: boolean` 就不会推断。
+
+类型谓词有一个代价：编译器不检查函数体和谓词是否一致。
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/guards.ts" region="lying-guard"
+```
+
+`isDelta` 判断的是 `run.completed`，却声称结果是 `MessageDelta`，这段代码没有任何类型错误。`as` 也是一样，下面是同一个示例的第 ③ 幕：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/runtime-pitfalls.ts" region="as-cast"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ 用 as 把 run.completed 当成 message.delta 读：
+    readDelta 返回 undefined
+```
+
+类型谓词和 `as` 都是「由你担保」的写法。能用 `switch`、`===` 让编译器自己收窄的地方，就不写它们。
+
+### 泛型：让返回类型跟着参数走（第 5～8 题）
+
+`pickEvents(events, 'tool.requested')` 要返回 `ToolRequested[]`，返回类型取决于第二个参数的值。泛型参数（generic parameter）就是在调用时才确定的类型，像函数参数一样从实参里得到：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/solution/src/events.ts" region="pick-events"
+```
+
+- `K extends EventType` 是约束：`K` 只能是 7 个事件名之一，拼错的名字传不进来。
+- `Extract<AgentEvent, { type: K }>` 是内置的工具类型，从 `AgentEvent` 里挑出能赋值给 `{ type: K }` 的成员。它为什么能逐个成员挑选，R.2 讲。
+- `filter` 的回调写成类型谓词：`event.type === type` 这个判断里 `type` 是泛型，编译器推断不出谓词，要写出来。
+
+调用时，编译器这样算出返回类型：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/generics.ts" region="pick"
+```
+
+```text title="推导过程"
+pickEvents(events, 'tool.requested')
+
+① 推断 K：实参是字面量 'tool.requested'，K = 'tool.requested'
+② 检查约束：'tool.requested' 是 EventType 的成员，通过
+③ 代入返回类型：Extract<AgentEvent, { type: 'tool.requested' }>[]
+④ 展开 Extract，逐个成员判断能否赋值给 { type: 'tool.requested' }：
+     RunStarted     → 不能，去掉
+     MessageDelta   → 不能，去掉
+     ToolRequested  → 能，保留
+     ToolCompleted、RunCompleted、RunFailed、RunCancelled → 不能，去掉
+⑤ 结果：ToolRequested[]
+```
+
+<Figure
+  name="remedial/r-1-narrowing-generics/pick-events-inference"
+  alt="推导流程图：从调用 pickEvents(events, 'tool.requested') 出发，第一步从实参推断 K 等于 'tool.requested'；第二步检查约束 K extends EventType，通过；第三步把 K 代入返回类型 Extract<AgentEvent, { type: K }>[]；第四步 Extract 对 AgentEvent 的 7 个成员逐个判断，只有 ToolRequested 保留，其余 6 个去掉；最后得到 ToolRequested[]。旁边标注：如果实参是 string 类型的变量，第二步约束检查失败，直接报错。"
+  caption="图 2　pickEvents 的返回类型怎样从实参算出来"
+/>
+
+```bash
+node examples/inspect.ts examples/types/generics.ts
+```
+
+```text title="运行输出（第 10、11 行）"
+第 10 行  requested: ToolRequested[]
+第 11 行  finished: (RunCompleted | RunFailed)[]
+```
+
+第 11 行传入的是 `'run.completed' | 'run.failed'`，`K` 推断成这个联合，返回值就是两种事件的数组。
+
+推断的第 ① 步依赖实参是字面量。字面量在什么时候被放宽（widening）成 `string`，是最常见的坑：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/generics.ts" region="widening"
+```
+
+```text title="运行输出（第 15～22 行）"
+第 15 行  wanted: string[]
+第 16 行  报错：Argument of type 'string' is not assignable to parameter of type '"tool.requested" | "run.started" | "message.delta" | "tool.completed" | "run.completed" | "run.failed" | "run.cancelled"'.
+第 18 行  wantedConst: readonly ["tool.requested", "tool.completed"]
+第 21 行  single: "tool.requested"
+第 22 行  options: { type: string; }
+```
+
+- `const single = 'tool.requested'` 不会再变，保留字面量类型。
+- 数组和对象的内容以后可以改，编译器按「可以放进去的值」推断：`wanted` 是 `string[]`，`options.type` 是 `string`，即使变量本身用 `const` 声明。
+- 要保留字面量，加 `as const`：数组变成只读元组，对象的字段变成只读的字面量。
+
+`K extends keyof T` 配合 `T[K]` 是另一种常见的约束，`keyof T` 是 `T` 所有键的联合：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/generics.ts" region="index-access"
+```
+
+```text title="运行输出（第 30～32 行）"
+第 30 行  name: string
+第 31 行  either: string | number
+第 32 行  报错：Argument of type '"nmae"' is not assignable to parameter of type '"name" | "call_id" | "attempts"'.
+```
+
+第 31 行的实参是 `'name' | 'attempts'`，`K` 推断成这个联合，`T[K]` 是 `T['name'] | T['attempts']`，即 `string | number`。
+
+约束只规定了「下限」，泛型参数可以是任何满足约束的更具体的类型：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/generics.ts" region="subtype"
+```
+
+```text title="运行输出（第 40 行）"
+第 40 行  报错：Type '{ retries: number; }' is not assignable to type 'T'.
+          '{ retries: number; }' is assignable to the constraint of type 'T', but 'T' could be instantiated with a different subtype of constraint 'RetryOptions'.
+```
+
+`T` 由调用方决定。调用方写 `defaults<{ retries: number; timeoutMs: number }>()`，期望拿到带 `timeoutMs` 的对象，函数却只返回了 `{ retries: 3 }`。报错的第二行说的就是这件事：返回值满足约束，但不一定满足 `T`。
+
+最后一种泛型只出现在返回值上：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/generics.ts" region="return-only"
+```
+
+```text title="运行输出（第 53 行）"
+第 53 行  parsed: ToolCall
+```
+
+JSON 里根本没有 `name`，`parsed` 的类型却是 `ToolCall`。`T` 没有出现在任何参数上，调用方写什么它就是什么，`parseJson<ToolCall>(text)` 和 `JSON.parse(text) as ToolCall` 没有区别，只是把 `as` 藏了起来。typescript-eslint 的 [no-unnecessary-type-parameters](https://typescript-eslint.io/rules/no-unnecessary-type-parameters/) 规则专门找这种只用了一次的泛型参数。来自网络的数据要像 `isKnownEvent` 那样在运行时检查过，才能得到可信的类型。
+
+### 类型注解与 satisfies（第 15 题）
+
+给对象字面量写类型有两种方式，检查的内容相同，变量最后的类型不同：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/satisfies.ts" region="satisfies"
+```
+
+```bash
+node examples/inspect.ts examples/types/satisfies.ts
+```
+
+```text title="运行输出（第 15～17 行）"
+第 15 行  fromAnnotated: Handler | undefined
+第 16 行  报错：Property 'run.strated' does not exist on type '{ 'run.started': () => void; }'. Did you mean 'run.started'?
+第 17 行  报错：Expected 1 arguments, but got 0.
+第 17 行  报错：Cannot invoke an object which is possibly 'undefined'.
+```
+
+- 类型注解 `: Record<string, Handler>` 把变量的类型换成了注解的类型。之后读任何键都合法，拼错的 `'run.strated'` 不报错；读出来的值可能是 `undefined`（仓库开着 [`noUncheckedIndexedAccess`](https://www.typescriptlang.org/tsconfig/noUncheckedIndexedAccess.html)），而且参数要按 `Handler` 传。
+- [`satisfies`](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html#the-satisfies-operator)（TypeScript 4.9 起）只检查对象满足 `Record<string, Handler>`，变量仍是对象字面量本身的类型：拼错的键报错，`checked['run.started']` 就是 `() => void`。
+
+检查是真的会做的：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/types/satisfies.ts" region="satisfies-check"
+```
+
+```text title="运行输出（第 23 行）"
+第 23 行  报错：Type '(data: string) => number' is not assignable to type 'Handler'.
+          Types of parameters 'data' and 'data' are incompatible.
+          Type 'unknown' is not assignable to type 'string'.
+```
+
+`runtime-pitfalls.ts` 里的 `KNOWN_TYPES` 就用了 `satisfies EventType[]`：列表里写错事件名会报错，`Set` 的元素类型仍按 `new Set<string>` 的写法是 `string`。
+
+## 动手写
+
+起始代码的运行结果都对，类型都帮不上忙。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.1" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.1" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ isTerminal 判断为真时，事件被收窄成三种终态事件
+  ✗ switch 漏处理一种事件时，assertNever 那一行报类型错误
+  ✗ AgentEvent 新加一种事件、summarize 没有处理时，编译报错
+  ✗ pickEvents 的返回值能直接读到该类型事件的字段
+  ✗ pickEvents 传入不存在的事件名时报类型错误
+
+已满足的要求（3 条）：
+  ✓ isTerminal 只对 run.completed、run.failed、run.cancelled 返回 true
+  ✓ summarize 按事件类型返回对应的说明
+  ✓ pickEvents 按原来的顺序返回指定类型的事件
+```
+
+类型的要求由判题在内存里写几段用到你的函数的代码，用 TypeScript 编译，看该报错的地方有没有报错、不该报错的地方有没有通过。其中一条会在内存里给你的 `AgentEvent` 多加一种规格里的 `tool.failed` 事件，看 `summarize` 会不会因为没处理它而报错，你的文件本身不会被改动。下面分三步改 `workspace/R.1/src/events.ts`。
+
+### 第 1 步：改成可辨识联合
+
+删掉从 `export type EventType` 开始、到 `AgentEvent` 接口结束的全部类型（包括五个 `…Data` 接口），换成下面三段：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/steps/step1/src/events.ts" region="events"
+```
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/steps/step1/src/events.ts" region="events-more"
+```
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/steps/step1/src/events.ts" region="union"
+```
+
+`EventType` 仍然导出，名字和值都没变，只是改成从 `AgentEvent` 里取。
+
+再整个替换 `summarize`：去掉所有 `as`，加上 `default` 分支调用 `assertNever`。起始代码里已经有 `assertNever` 函数，直接用，不用再写一个。
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/steps/step1/src/events.ts" region="summarize"
+```
+
+改完 `isTerminal`、`pickEvents` 不用动，仍能通过类型检查。
+
+判题结果：8 条中满足 5 条，新满足的是：
+
+- switch 漏处理一种事件时，assertNever 那一行报类型错误
+- AgentEvent 新加一种事件、summarize 没有处理时，编译报错
+
+### 第 2 步：isTerminal 返回类型谓词
+
+把 `isTerminal` 换成下面的写法，返回类型从 `boolean` 改成 `event is TerminalEvent`：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/examples/steps/step2/src/events.ts" region="terminal"
+```
+
+`TerminalEvent` 单独导出，别处判断任务是否结束时可以直接用它。
+
+判题结果：8 条中满足 6 条，新满足「isTerminal 判断为真时，事件被收窄成三种终态事件」。
+
+### 第 3 步：pickEvents 改成泛型函数
+
+整个替换 `pickEvents`：
+
+```ts file="../../../../lessons/remedial/r-1-narrowing-generics/solution/src/events.ts" region="pick-events"
+```
+
+最后删掉文件开头「起始版本：……」那行说明。
+
+判题结果：8 条全部满足，新满足的是：
+
+- pickEvents 的返回值能直接读到该类型事件的字段
+- pickEvents 传入不存在的事件名时报类型错误
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | isTerminal 的运行结果；summarize；pickEvents 的运行结果 | 3 / 8 |
+| 第 1 步 | 漏处理一种事件时报类型错误；新加事件时 summarize 报错 | 5 / 8 |
+| 第 2 步 | isTerminal 收窄成终态事件 | 6 / 8 |
+| 第 3 步 | pickEvents 的返回类型；错误的事件名报错 | 8 / 8 |
+
+### 看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo R.1 --mine" />
+
+示例用一次任务的 6 个事件试一遍这些函数，最后两幕请编译器说出关键位置的类型。参考答案的输出：
+
+```text title="运行输出（第 3、4 幕）"
+第 3 幕：pickEvents 挑出 tool.requested
+  运行结果：#3
+  编译器看到的返回类型：ToolRequested[]
+
+第 4 幕：if (isTerminal(event)) 里，event 是什么类型
+  RunCompleted | RunFailed | RunCancelled
+```
+
+起始代码在这两幕显示的是 `AgentEvent[]` 和 `AgentEvent`：运行结果一样，编译器什么都不知道。
+
+## 常见错误
+
+<Callout type="warning" title="判断了 event.type，event.data 上还是点不出字段">
+  事件类型写成了一个接口，`type` 和 `data` 各是一个联合，两者的对应关系没写进类型。改成每种事件一个成员的联合，每个成员的 `type` 是字面量。判题里「漏处理一种事件时报类型错误」和「pickEvents 的返回值能直接读到字段」都会因此不通过。
+</Callout>
+
+<Callout type="warning" title="if (isTerminal(event)) 里还是读不到 event.data.output">
+  `isTerminal` 的返回类型写成了 `boolean`。改成类型谓词 `event is TerminalEvent`，或者去掉返回类型让编译器推断（TypeScript 5.5 起）。
+</Callout>
+
+<Callout type="warning" title="联合里加了新事件，编译通过，页面上那一行是空白">
+  `switch` 漏了新事件，函数又没写返回类型，编译器把漏掉的情况推断成返回 `undefined`；`default` 里返回一句兜底的文字也是一样。在 `default` 里调用 `assertNever(event)`，漏处理就变成编译错误，报错信息里写着漏的是哪一种。判题里「AgentEvent 新加一种事件、summarize 没有处理时，编译报错」查的就是这一点。
+</Callout>
+
+<Callout type="warning" title="服务端加了一种事件，页面直接抛异常">
+  把 `JSON.parse` 的结果直接 `as AgentEvent`，不认识的事件走到了 `assertNever`。在数据进入程序的地方用类型谓词过滤，不认识的事件类型按规格忽略，见 `examples/runtime-pitfalls.ts` 的 `isKnownEvent`。
+</Callout>
+
+<Callout type="warning" title="pickEvents(events, 'tool.request') 拼错了也不报错，返回空数组">
+  第二个参数写成了 `string`。改成泛型参数 `K extends EventType`，拼错的名字就传不进来。
+</Callout>
+
+<Callout type="warning" title="编译通过，运行时读出 undefined">
+  用 `as` 或者写错的类型谓词把一种事件当成了另一种。编译器不检查这两种写法，能用 `switch`、`===` 收窄的地方就不用它们。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。题目里的 `AgentEvent`、`pickEvents` 都是本节写出的版本。</Note>
+
+<Quiz
+  type="single"
+  question="`function isDone(event: AgentEvent) { return event.type === 'run.completed' || event.type === 'run.failed'; }`（没写返回类型），`events.filter(isDone)` 的类型是什么？"
+  options={['`AgentEvent[]`：filter 不会改变数组的元素类型', '`(RunCompleted | RunFailed)[]`', '`TerminalEvent[]`', '`boolean[]`']}
+  answer={2}
+  explanation="没写返回类型、函数体只是一个判断表达式，TypeScript 5.5 起会推断出类型谓词 `event is RunCompleted | RunFailed`，`filter` 的重载按谓词收窄数组。`TerminalEvent` 还包含 `RunCancelled`，这里没判断它。写成 `: boolean` 才会得到 `AgentEvent[]`。"
+/>
+
+<Quiz
+  type="single"
+  question="下面哪种写法里，判断 `event.type === 'tool.requested'` 之后能直接读 `event.data.name`？"
+  options={['`interface E { type: EventType; data: DeltaData | ToolData }`：`type` 已经是字面量的联合', '`interface E { type: string; data: Record<string, unknown> }`', '`type E = { type: string; data: DeltaData } | { type: string; data: ToolData }`：两个成员都带着 `type`', "`type E = { type: 'message.delta'; data: DeltaData } | { type: 'tool.requested'; data: ToolData }`"]}
+  answer={4}
+  explanation="收窄只能在联合的成员之间挑选，判别字段要在每个成员上，而且是字面量。第 1、2 种只有一个成员；第 3 种虽然是联合，但两个成员的 `type` 都是 `string`，判断它排除不了任何成员。"
+/>
+
+<Quiz
+  type="single"
+  question="`let type = 'tool.requested'; pickEvents(events, type);` 会怎样？"
+  options={['能通过，返回 `ToolRequested[]`', '能通过：`K` 推断不出字面量，退回约束本身，返回 `AgentEvent[]`', '报类型错误：`type` 的类型是 `string`，不满足 `K extends EventType`', '能通过，但 `K` 推断成 `never`，返回 `never[]`，运行时也挑不出任何事件']}
+  answer={3}
+  explanation="`let` 声明的变量以后可以改成别的字符串，编译器把它的类型放宽成 `string`，传给 `pickEvents` 时不满足约束。改成 `const type = 'tool.requested'` 保留字面量类型，就能通过并返回 `ToolRequested[]`。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端发来一个 `type` 为 `tool.failed` 的事件，客户端的 `AgentEvent` 里还没有它。代码是 `summarize(JSON.parse(line) as AgentEvent)`，会发生什么？"
+  options={['编译时报错：`assertNever` 会提示 `tool.failed` 这种事件没有被处理', '`summarize` 没有匹配的 `case`，走完 `switch` 返回 `undefined`', '走到 `default` 分支，`assertNever` 抛出异常', '`JSON.parse` 抛出异常']}
+  answer={3}
+  explanation="类型只在编译时存在，`as` 没有任何运行时检查。编译时 `AgentEvent` 里没有 `tool.failed`，编译器无从报错；运行时它和所有 `case` 都对不上，走到 `default`。数据进入程序时要先用类型谓词过滤。"
+/>
+
+<Quiz
+  type="multi"
+  question="`const handlers = { 'run.started': () => {} } satisfies Record<string, Handler>`，下面哪些说法对？"
+  options={['`handlers.foo` 报类型错误', '`handlers` 的类型是 `Record<string, Handler>`', "`handlers['run.started']()` 能直接调用，不用判断 `undefined`", '值不满足 `Handler` 时也会报错']}
+  answer={[1, 3, 4]}
+  explanation="`satisfies` 检查对象满足 `Record<string, Handler>`，但变量仍是对象字面量本身的类型，所以没写的键报错、写了的键类型确定。写成类型注解时，变量的类型才会变成 `Record<string, Handler>`。"
+/>
+
+<Quiz
+  type="single"
+  question="`function first<T>(text: string): T { return JSON.parse(text) as T; }`，`first<ToolCall>('{}')` 的结果在运行时是什么？"
+  options={['抛出异常：缺少 `call_id` 和 `name`', '`{}`', '`undefined`', '`{ call_id: undefined, name: undefined }`']}
+  answer={2}
+  explanation="`T` 只出现在返回值上，调用方写的 `ToolCall` 只影响编译器眼里的类型，等于一次 `as`，运行时什么也不检查，原样返回解析结果 `{}`。"
+/>
+
+## 练习
+
+在 `workspace/R.1/src/events.ts` 里按「动手写」改写类型和函数。判题会检查 8 条要求：
+
+- isTerminal 只对 run.completed、run.failed、run.cancelled 返回 true
+- isTerminal 判断为真时，事件被收窄成三种终态事件
+- summarize 按事件类型返回对应的说明
+- switch 漏处理一种事件时，assertNever 那一行报类型错误
+- AgentEvent 新加一种事件、summarize 没有处理时，编译报错
+- pickEvents 按原来的顺序返回指定类型的事件
+- pickEvents 的返回值能直接读到该类型事件的字段
+- pickEvents 传入不存在的事件名时报类型错误
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.1" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.1" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo R.1" />
+
+<Note>类型的要求没通过时，「实际」一行是编译器的原始报错。文件本身有类型错误时，所有类型要求都会先提示「你的文件自身有 N 处类型错误」，先把文件改到能通过类型检查。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `AgentEvent` 加上规格里的 `tool.failed`（`data` 是 `{ call_id, error: { code, message } }`），看编译器在哪些地方报错，逐个补上。
+2. `isKnownEvent` 只检查了 `type`。改写它，让 `message.delta` 事件还要检查 `data.delta` 是字符串。
+
+## 小结
+
+- 收窄只发生在联合的成员之间。判别字段在每个成员上、类型是字面量，判断它才能顺带收窄其他字段。
+- `typeof x === 'object'` 不排除 `null`；`in` 能给类型补上字段，类型是 `unknown`。
+- 列全所有情况后剩下 `never`，`assertNever(value: never)` 把漏处理变成编译错误。它只管编译时，网络数据要在入口先过滤。
+- 回调里的收窄在变量之后不再被赋值时才有效；返回 `boolean` 的函数不收窄，要写类型谓词。类型谓词和 `as` 都不被检查。
+- 泛型参数从实参推断，约束限定它的范围。字面量放进数组和对象会被放宽，用 `as const` 保留。只出现在返回值上的泛型参数等于 `as`。
+- `satisfies` 检查对象满足某个类型，但不改变变量自己的类型。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'TypeScript 手册：Narrowing（收窄、可辨识联合、never 与穷尽检查）', href: 'https://www.typescriptlang.org/docs/handbook/2/narrowing.html' },
+    { title: 'TypeScript 手册：Generics（泛型与约束）', href: 'https://www.typescriptlang.org/docs/handbook/2/generics.html' },
+    { title: 'TypeScript 手册：Indexed Access Types', href: 'https://www.typescriptlang.org/docs/handbook/2/indexed-access-types.html' },
+    { title: 'TypeScript 手册：Utility Types（Extract）', href: 'https://www.typescriptlang.org/docs/handbook/utility-types.html#extracttype-union' },
+    { title: 'TypeScript 4.9 发布说明：in 运算符的收窄、satisfies', href: 'https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html' },
+    { title: 'TypeScript 5.4 发布说明：回调里保留收窄', href: 'https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-4.html#preserved-narrowing-in-closures-following-last-assignments' },
+    { title: 'TypeScript 5.5 发布说明：推断类型谓词', href: 'https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-5.html#inferred-type-predicates' },
+    { title: 'typescript-eslint：no-unnecessary-type-parameters', href: 'https://typescript-eslint.io/rules/no-unnecessary-type-parameters/' },
+  ]}
+/>

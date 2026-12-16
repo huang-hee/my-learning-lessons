@@ -43,7 +43,7 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 
 ## 课程命令
 
-在仓库根目录运行，编号可以写成 `1.7`、`1-7` 或目录名 `1-7-minimal-chat`。
+在仓库根目录运行，编号可以写成 `1.7`、`1-7` 或目录名 `1-7-minimal-chat`。编号写错时提示相近的编号和已上线的节数，已上线课程的完整列表见线上[学习路线](https://huang-hee.github.io/my-learning-lessons/roadmap/)。
 
 | 命令 | 作用 |
 | --- | --- |
@@ -81,19 +81,20 @@ pnpm mock-llm                 # 默认端口 4010；换端口：pnpm mock-llm --
 
 | 命令 | 作用 |
 | --- | --- |
+| `pnpm new:lesson <编号> --template <node-ts\|react\|python>` | 按课程总表生成新课的骨架：`lesson.json`、`package.json`、配置，以及最小的起始代码、参考答案和判题测试；课程目录已存在时不覆盖。生成后运行 `pnpm install` |
 | `pnpm dev` | 生成图片后启动本地站点 |
 | `pnpm build` | 生成图片并构建站点到 `site/doc_build` |
 | `pnpm preview` | 按线上路径前缀 `/my-learning-lessons/` 在本地预览构建结果 |
-| `pnpm lint` | ESLint 检查 |
+| `pnpm lint [路径…] [--fix] [--jobs <数>]` | ESLint 检查（带类型信息）。分批运行：根目录文件一批，site、packages、scripts、projects 等顶层目录各一批，课程按 tsconfig 的份数凑批（React 课通常一节一批），每批一个独立进程、跑完释放内存，默认同时 2 批，峰值内存不随课程数上涨。新加的目录和课程自动纳入；有错误、某一批进程没能正常结束、有文件没被任何一批检查到，都判为失败。写了路径只检查这些目录或文件；不在 git 仓库里时改为遍历目录，跳过 `.gitignore` 里列的目录 |
 | `pnpm lint:py` | 仓库里所有 Python 项目（带 pyproject.toml 的目录）的 ruff 检查和格式检查，ruff 版本来自各项目的锁文件；加 `--fix` 自动修复 |
 | `pnpm format` | Prettier 格式化代码与配置文件（Markdown 不在格式化范围内） |
 | `pnpm format:check` | 只检查格式、不改文件，CI 里运行 |
 | `pnpm typecheck` | 各工作区包的 TypeScript 类型检查 |
 | `pnpm test` | 各工作区包的单测 |
-| `pnpm check:content` | 内容检查：课程总表结构与大纲一致；`lesson.json` 与总表一致；课文与课程目录一一对应；课文里没有未引用源文件的代码块；课文小节顺序；已上线课程的课文里没有 TODO、待补充之类的占位标记。总表里有已上线的课程时，缺课文、缺课程目录都判为失败 |
+| `pnpm check:content` | 内容检查：课程总表结构与大纲一致；`lesson.json` 与总表一致；课文与课程目录一一对应；课文里没有未引用源文件的代码块；课文小节顺序；已上线课程的课文里没有 TODO、待补充之类的占位标记；自测题选项（单选题里正确项是唯一最长一项的超过一半、正确答案集中在同一位置超过六成、answer 超出选项范围、选项重复、缺解释，都判失败；少于 4 道单选题不判长度、少于 5 道不判位置）；课程先后（正文、自测题、提示框标题、图的 alt 和图注里写成「X.Y 讲过 / 学过 / 演示过」等的课，必须编号在本节前面或列进前置课程；R 组按需补课，主线课要列进前置课程才能这样写；「后面 X.Y 会讲」不算）。总表里有已上线的课程时，缺课文、缺课程目录都判为失败 |
 | `pnpm check:size` | 发布体积：单课图片不超过 2 MB、构建产物不超过 800 MB。要在 `pnpm build` 之后运行，产物不存在时判为失败 |
 | `pnpm check:links` | 站内链接：构建产物里每个站内链接、图片和脚本地址都能找到对应文件，锚点在目标页存在；按 GitHub Pages 的规则判断（`/x/` 找 `x/index.html`，`/x` 找 `x`、`x.html` 或 `x/index.html`）。要在 `pnpm build` 之后运行，产物不存在时判为失败 |
-| `pnpm check:lessons` | 对所有已上线课程判题：起始代码必须有要求没满足、参考答案必须通过且进程按时退出，用例名一致且不重名；`lesson.json` 写了 `steps` 的课程，再核对课文每一步满足的要求条数，快照里课文没引用的文件必须与参考答案逐字节相同。加 `--jobs <数>` 调整并行的课程数，默认 2 |
+| `pnpm check:lessons` | 对所有已上线课程判题：起始代码必须有要求没满足、参考答案必须通过且进程按时退出，用例名一致且不重名；`lesson.json` 写了 `steps` 的课程，再核对课文每一步满足的要求条数，快照里课文没引用的文件必须与参考答案逐字节相同。加 `--jobs <数>` 调整并行的课程数，默认 2；加 `--shard <第几片>/<总片数>`（如 `--shard 2/3`）只检查其中一片，已上线的课程按总表顺序轮流分片，各片合起来恰好是全部课程，CI 分 3 片并行。输出末尾列出耗时最长的 5 节，用来判断要不要加片 |
 | `pnpm secrets:scan` | 扫描会被提交的文件和全部提交记录里的密钥；确实是故意写的假值时，在同一行加注释 `secrets-scan: allow`；提交记录里已作废或误报的，按输出给出的条目写进 `.secrets-scan-allowlist`，每条写明原因 |
 | `pnpm mock-llm` | 启动模拟模型服务 |
 | `pnpm contract --target <目录>` | 按被测目录里的 `agent-core.json` 启动 Agent 服务，跑契约测试，如 `pnpm contract --target projects/agent-core/node`；加 `--junit <文件>` 输出 JUnit 报告 |
@@ -110,9 +111,10 @@ workspace/<编号>/            你写代码的地方，不进版本库
 packages/curriculum/         课程总表的类型、JSON Schema、加载与校验
 packages/lesson-cli/         课程命令（pnpm lesson）
 packages/mock-llm/           模拟模型服务
+packages/lesson-kit/         课程判题和示例共用的工具：判类型、假的 Agent 服务、示例页后端
 projects/agent-core/         Agent 服务规格、契约测试、Node 参考实现
-scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范
-docs/                        需求文档、课程大纲、技术方案
+scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
+docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范
 ```
 
 ## 课程总表

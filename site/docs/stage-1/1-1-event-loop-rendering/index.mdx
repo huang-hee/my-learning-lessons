@@ -1,0 +1,403 @@
+---
+lesson: '1.1'
+language: typescript
+goals:
+  - 说清一轮事件循环里任务、微任务、渲染的先后，写出一段异步代码的输出顺序
+  - 判断一段代码会不会挡住渲染：说清微任务为什么能饿死渲染，requestAnimationFrame 在一帧里的位置
+  - 写出 runInChunks：按时间预算把长计算切成小段，用宏任务让出主线程，支持取消
+  - 判断该用 setTimeout、MessageChannel 还是 scheduler.yield 让出，说出它们在浏览器和 Node 里的差别
+---
+
+## 为什么需要
+
+Agent 的回复流完之后，页面常要做一件重活：把几千行 Markdown 解析成 DOM、给代码块做语法高亮、在长会话里重新算一遍搜索索引。这些代码就算写在 `async` 函数里，也照样会让页面卡住：输入框打不进字，「停止」按钮点了没反应，加载动画停在原地。
+
+下面是本节示例页（`pnpm lesson demo 1.1`）的第 ① 部分，同一段约 1.5 秒的计算，用三种方式执行。计算期间在输入框里连续按键：
+
+| 执行方式 | 用时 | 最长多久没画新帧 | 按键等了多久 |
+| --- | --- | --- | --- |
+| 一次算完 | 1709 毫秒 | 1708 毫秒 | 1461 毫秒 |
+| `await Promise.resolve()` 分段 | 1382 毫秒 | 1375 毫秒 | 1136 毫秒 |
+| `runInChunks` 切开 | 2072 毫秒 | 9 毫秒 | 2 毫秒 |
+
+<Note>表里的数字是本机 Chrome、120Hz 显示器上的一次实测，数字取决于机器和显示器的刷新率。</Note>
+
+第二行最值得注意：代码已经「分段」并且 `await` 了，画面还是从头到尾没有更新，按键也要等到算完才处理。第三行是这节课要写的 `runInChunks`：总用时多了一些，换来的是动画不断、按键几毫秒内就有反应。
+
+要看懂这三行的差别，得先弄清浏览器的主线程一轮一轮在做什么。后面的课都会用到这里的结论：1.8 增量渲染 Markdown 要决定一次渲染多少，1.12 长会话性能要让一万条消息的页面不卡。3.9 讲 Python 的 asyncio 时，也会拿这一节的事件循环来对照。
+
+## 原理
+
+### 一轮事件循环：任务、微任务、渲染
+
+浏览器页面里的 JavaScript 只在一个线程上执行，这个线程叫主线程。它同时还要处理输入事件、计算样式和布局、绘制画面。事件循环（event loop）是主线程的调度方式：手上有几个队列，每一轮从里面取一件事做完，再取下一件。
+
+队列里的事分两种：
+
+- **任务**（task，也常叫宏任务）：定时器到点的回调、点击和按键的事件回调、网络响应的回调、`MessageChannel` 收到的消息。
+- **微任务**（microtask）：Promise 的 `then` 回调、`await` 之后的代码、`queueMicrotask` 排进来的函数。
+
+一轮事件循环按固定的顺序走：
+
+<Figure
+  name="stage-1/1-1-event-loop-rendering/event-loop-round"
+  alt="循环图：一轮事件循环分三步。① 取一个任务执行到底，执行期间不会被打断；② 清空微任务队列，期间新排进来的微任务也在这一步接着执行（画成指回自己的箭头）；③ 该画帧时更新渲染：rAF 回调、样式和布局、绘制。不用画帧时，② 结束后直接回到 ① 进入下一轮；画完一帧也回到 ①。下方两块说明：任务包括定时器到点的回调、点击和按键等事件回调、网络响应的回调、MessageChannel 收到的消息；微任务包括 Promise 的 then 回调、await 之后的代码、queueMicrotask 排进来的函数。底部注明 Node 的事件循环没有第 ③ 步，也没有 requestAnimationFrame。"
+  caption="图 1　一轮事件循环：一个任务，清空微任务，需要时更新渲染"
+/>
+
+1. 取一个任务，执行到底。执行期间不会被打断，哪怕它要跑 2 秒。
+2. 清空微任务队列。执行微任务时新排进来的微任务，也在这一步里接着执行，直到队列空了为止。
+3. 如果到了该画下一帧的时候，更新渲染：先执行 `requestAnimationFrame` 的回调，再计算样式和布局，最后绘制。显示器每秒刷新 60 次时，大约每 16.7 毫秒有一次这样的机会。
+
+下面的示例在 Node 里运行。Node 的事件循环同样是「一个任务，然后清空微任务」，只是没有第 3 步：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/order.ts" region="basic"
+```
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/order.ts" region="await-split"
+```
+
+```bash
+cd lessons/stage-1/1-1-event-loop-rendering
+node examples/order.ts
+```
+
+```text title="运行输出（第 ①③ 幕）"
+① 同一段代码里排下一个定时器和一个 Promise 回调
+   同步代码执行完了
+   Promise 回调
+   定时器回调
+③ async 函数：await 之前同步执行，await 之后排进微任务队列
+   save：await 之前
+   调用 save() 的下一行
+   save：await 之后
+```
+
+- ①：整段脚本本身就是一个任务。它执行完，先清空微任务（Promise 回调），下一轮才轮到定时器这个任务。`setTimeout(…, 0)` 的 0 毫秒只表示「尽快排进任务队列」，不表示「马上执行」。
+- ③：调用 async 函数时，函数体同步执行到第一个 `await`；`await` 后面的代码被包装成一个微任务，等当前任务（这里是调用 `save()` 的那段同步代码）执行完才执行。
+
+### 微任务为什么能饿死渲染
+
+第 2 步「清空微任务队列」的意思是一直清到空。如果每个微任务又排一个新的微任务，这一步就永远结束不了，后面的任务和渲染都得等着：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/order.ts" region="starve"
+```
+
+```text title="运行输出（第 ② 幕，次数取决于机器）"
+② 微任务里不停地排微任务，一个 0 毫秒的定时器要等多久
+   定时器终于执行：等了 100 毫秒，期间微任务执行了 3249028 次
+```
+
+0 毫秒的定时器等了整整 100 毫秒，直到微任务不再往队列里加新的。
+
+这就是开头表格第二行的原因。`await Promise.resolve()` 等的是一个已经完成的 Promise，它后面的代码排进的是微任务队列。计算一段、`await` 一下、再计算一段，全程都在第 2 步里打转，主线程一次也没回到第 3 步，所以计算期间画面一直没更新，按键事件（它们是任务）也只能排队。**`await` 一个已经完成的 Promise 不是让出**，它只是把后面的代码往后挪了一点。
+
+真正的让出，是把后面的代码放进一个新的**任务**：当前任务结束，事件循环走完第 2、3 步，才轮到它。
+
+### requestAnimationFrame 在哪里
+
+`requestAnimationFrame(callback)` 请浏览器在下一次绘制之前调用 `callback`（MDN 原话是 before the next repaint）。它的回调在第 3 步里执行，一帧一次，频率一般跟显示器的刷新率一致。所以它适合做动画：每次回调里改一点 DOM，这一帧马上画出来。
+
+它和 `setTimeout(…, 0)` 谁先执行，没有固定的答案：取决于排下它们时离下一帧还有多远。示例页的第 ② 部分同时排下这两个回调，重复 40 次：
+
+| 一次运行（本机 Chrome） | 次数 |
+| --- | --- |
+| `requestAnimationFrame` 先执行 | 10 |
+| `setTimeout` 先执行 | 30 |
+
+再点一次，比例会变。代码要是依赖这两者的先后，就会时对时错。
+
+两点和 Node 不同：Node 没有渲染这一步，也没有 `requestAnimationFrame`；浏览器里，页面切到后台标签页时，大多数浏览器会暂停 `requestAnimationFrame` 的回调。所以不要用它来切分长计算：切到后台，计算就停了。定时器在后台也会被节流，MDN 列出的例子是 Firefox 桌面版在后台标签页里定时器至少 1 秒触发一次，所以后台标签页里切开的计算会变得很慢，但不会停。
+
+### 长任务挡住渲染
+
+一个任务执行期间，第 2、3 步都轮不到。连续占住主线程 50 毫秒及以上的任务叫作长任务（long task），Chromium 内核的浏览器用性能监测接口 `PerformanceLongTaskTiming` 按这个标准上报，Firefox 和 Safari 不支持这个接口。
+
+<Figure
+  name="stage-1/1-1-event-loop-rendering/long-task-timeline"
+  alt="时间线对比图：横轴 0 到 150 毫秒，竖虚线标出 60Hz 显示器每 16.7 毫秒一次的画帧时机，2 毫秒时有一次按键到达。上面一行「一次算完」：一个 100 毫秒的长任务从 0 占到 100 毫秒，期间 5 次画帧时机都打了叉表示错过，100 毫秒后才处理按键、画一帧。下面一行「每 10 毫秒让出一次」：计算切成 10 段，每段 10 毫秒，段与段之间留出让出的空当；按键在第一段结束后就处理，每个画帧时机过后的下一个空当里都画了一帧，全部算完到了约 140 毫秒。"
+  caption="图 2　同样 100 毫秒的计算：一次算完时错过了所有画帧时机，切开后每一帧都能画"
+/>
+
+解决办法是把计算切成小段，每段不超过一个预算（比如 10 毫秒），段与段之间让出主线程：排一个任务，在那个任务里接着算下一段。两段之间，事件循环有机会处理排着的按键，也有机会画一帧。代价是总用时变长：每次让出都要等一轮事件循环。开头表格里 `runInChunks` 多花的 300 多毫秒就是这么来的。
+
+### 用什么让出：setTimeout、MessageChannel、scheduler.yield
+
+能排一个新任务的写法有好几种，它们的代价和效果不一样。先看浏览器。示例页的第 ③ 部分用每种方式连续计算 1 秒，每算 5 毫秒让出一次，数这 1 秒里画了几帧：
+
+| 让出方式 | 让出次数 | 画了几帧 | 最长多久没画新帧 |
+| --- | --- | --- | --- |
+| `await Promise.resolve()`（不算让出） | 200 | 0 | 1000 毫秒 |
+| `setTimeout(0)` | 107 | 120 | 9 毫秒 |
+| `MessageChannel` | 200 | 121 | 9 毫秒 |
+| `scheduler.yield()` | 200 | 9 | 177 毫秒 |
+
+<Note>本机 Chrome、120Hz 显示器上的一次实测，数字取决于机器和显示器的刷新率。</Note>
+
+- **`setTimeout(0)`**：所有浏览器和 Node 都有。代价是 HTML 标准规定的下限：嵌套调用 `setTimeout` 5 次之后，延迟至少 4 毫秒。所以同样 1 秒，它只让出了 107 次，其余时间花在等这 4 毫秒上。
+- **`MessageChannel`**：给自己发一条消息，收到消息的回调就是一个新任务。它没有 4 毫秒的下限，让出了 200 次，帧也一帧没少。React 的调度器（`scheduler` 包）就是这么切分渲染工作的：每段预算 5 毫秒，有 `setImmediate` 时（Node）用它让出，否则用 `MessageChannel`，两者都没有才退回 `setTimeout`。
+- **`scheduler.yield()`**：专门为让出设计的 API，Chrome 129、Firefox 142 起支持，Safari 还不支持。按 MDN 的说明，它让浏览器有机会先处理排着的输入等事情，而它的后续代码排在同优先级的 `scheduler.postTask` 任务前面。实测里它让出了 200 次，但 1 秒只画了 9 帧。这是 Chrome 调度器的实现决定的：让出后的代码优先级比画帧高，画帧要等到距上一帧已满 100 毫秒（源码里的 [`kDefaultRenderingStarvationThreshold`](https://chromium.googlesource.com/chromium/src/+/main/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h)），才被调高到排在它前面。所以在 Chrome 里连续用它让出，保住了输入响应，保不住用 `requestAnimationFrame` 驱动的动画。
+
+再看 Node。Node 里没有渲染，让出的意义是让别的定时器和 I/O 回调有机会执行：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/yield-in-node.ts" region="ways"
+```
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/yield-in-node.ts" region="measure"
+```
+
+```text title="运行输出（毫秒数取决于机器）"
+await Promise.resolve()  让出 20 次用了  0.0 毫秒，先排的定时器20 次都让完了才执行
+setTimeout(0)            让出 20 次用了 23.1 毫秒，先排的定时器第 1 次让出时就执行了
+MessageChannel           让出 20 次用了  0.1 毫秒，先排的定时器20 次都让完了才执行
+Node 里有全局的 scheduler 吗？undefined
+```
+
+`ways` 里的三种写法和示例页第 ③ 部分一一对应，只是 Node 的 `MessagePort` 用 `once('message', …)` 收消息。和浏览器有三处不同：
+
+- Node 的 `setTimeout` 没有嵌套 4 毫秒的规定，延迟小于 1 毫秒时按 1 毫秒算，所以 20 次用了二十多毫秒。
+- Node 处理 `MessageChannel` 的消息是成批的：一批至少连续处理 1000 条（取开始处理时队列里的条数和 1000 中较大的那个，见 Node 源码 [`src/node_messaging.cc`](https://github.com/nodejs/node/blob/main/src/node_messaging.cc) 里的 `processing_limit`），处理完一批才回到事件循环。示例里 20 条消息在同一批里处理完，先排的定时器一直等到 20 次都让完。在浏览器里每条消息都是一次让出，在 Node 里要攒满一批才让出一次。
+- Node 没有全局的 `scheduler`。`node:timers/promises` 里有一个同名的 `scheduler.yield()`，还处于实验阶段，效果等于 `setImmediate`。Node 的事件循环分成几个阶段，`setImmediate` 和 `process.nextTick` 都和这些阶段有关，2.2 再讲。
+
+这节课的 `runInChunks` 既要在 Node 里判题，又要在示例页里运行，所以用 `setTimeout(0)` 让出：两边都是真正的让出，浏览器在两段之间能画帧、能处理输入。它的代价是浏览器里每次让出至少等 4 毫秒，所以预算不要设得太小：开头表格里预算是 10 毫秒，总用时多了约两成。
+
+最后补一句顺序：下面「动手写」第 1 步的 4 段代码只用到定时器、Promise 和 `queueMicrotask`，在 Node 和 Chrome 里的输出顺序完全一样，示例页的第 ② 部分可以验证。
+
+## 动手写
+
+练习有两部分，都在 `src/` 下：
+
+- `predictions.ts`：预测 `snippets.ts` 里 4 段代码的输出顺序。判题会真的运行这 4 段代码，逐项对比。`snippets.ts` 只用来读，不用改。
+- `runInChunks.ts`：把一大批计算切成小段执行。它的选项和起始代码如下：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/starter/src/runInChunks.ts" region="options"
+```
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/steps/step1/src/runInChunks.ts" region="starter"
+```
+
+起始的 `runInChunks` 一口气同步算完，返回的是一个已经完成的 Promise。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.1" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.1" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ 预测第 1 段的输出顺序：同步代码、微任务、定时器
+  ✗ 预测第 2 段的输出顺序：async 函数在 await 处被切开
+  ✗ 预测第 3 段的输出顺序：微任务里排的微任务、定时器之间的微任务
+  ✗ 预测第 4 段的输出顺序：用微任务让出和用定时器让出
+  ✗ 按预算切段：连续执行超过 budgetMs 就让出主线程，没到预算不让出
+  ✗ 取消后不再处理剩下的项，Promise 以 signal.reason 拒绝
+
+已满足的要求（1 条）：
+  ✓ 结果与逐项处理相同，单项超出预算时也能处理完
+```
+
+已满足的那一条，是一口气算完的副作用：每项都处理了，顺序也没变。判题怎么知道有没有让出：它在旁边排了一串定时器，每执行一次记一笔；两项之间这笔数没变，说明它们是在同一段里连续执行的。每项的「耗时」由判题用假时钟拨出来，和机器快慢无关。
+
+### 第 1 步：预测 4 段代码的输出顺序
+
+打开 `snippets.ts`，按原理一节的三步规则，逐段推出 `log` 打印的先后，写进 `predictions.ts`。每段代码如下：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/starter/src/snippets.ts" region="snippet1"
+```
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/starter/src/snippets.ts" region="snippet2"
+```
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/starter/src/snippets.ts" region="snippet3"
+```
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/starter/src/snippets.ts" region="snippet4"
+```
+
+推完自己判一次题。还没填的题只会提示要写几项；填了但不对的，失败说明会并排列出「实际运行顺序」和「你的预测」，再给一句提示。下面是答案，`predictions.ts` 里的 `predictions` 改完应该是这样：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/steps/step1/src/predictions.ts" region="predictions"
+```
+
+- 第 1 段：同步的 A、E 先打印；任务结束后清空微任务，C 和 D 按排队先后执行；B 在下一个任务里。
+- 第 2 段：`task()` 同步打印 B，在 `await` 处排了第一个微任务（后半段 D）；接着 `Promise.resolve().then` 排了第二个（C）。清空微任务时先执行 D，`task()` 返回，它的 Promise 完成，这时才把打印 E 的回调排进队列，排在 C 后面。定时器 F 最后。
+- 第 3 段：M1 执行时排进来的 M2，在同一次清空里接着执行，所以 M2 排在两个定时器前面。T1 是一个任务，它结束后先清空微任务（M3），再执行下一个任务 T2。
+- 第 4 段：两次 `await Promise.resolve()` 都只排了微任务，先排好的定时器一直等着；第一次 `await` 一个定时器时，才轮到它。
+
+判题结果：7 条中满足 5 条，4 道预测题都满足了。
+
+### 第 2 步：按预算切段，用定时器让出
+
+在 `runInChunks.ts` 的 `ChunkOptions` 后面加上 `yieldToMain`：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/steps/step2/src/runInChunks.ts" region="yield"
+```
+
+再用下面的代码替换整个 `runInChunks`（连同它上面那段「起始版本」的注释）：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/examples/steps/step2/src/runInChunks.ts" region="run-in-chunks"
+```
+
+- 每处理完一项看一次时间，这一段连续执行满 `budgetMs` 就 `await yieldToMain()`。`await` 等的是一个要等定时器执行才完成的 Promise，后面的代码因此落进了一个新任务里。
+- 先处理一项再看时间：单项本身就超出预算时，每段至少处理一项，不会一直让出却不往下走。
+- 让出回来后重新计时：`sliceStart` 不重置的话，第一段之后每处理一项就会让出一次。
+- 最后一项处理完不再让出，直接返回结果。
+- 选项改成了解构的 `{ budgetMs }`，`signal` 第 3 步再用。
+
+判题结果：7 条中满足 6 条，新满足「按预算切段：连续执行超过 budgetMs 就让出主线程，没到预算不让出」。
+
+### 第 3 步：支持取消
+
+用户点了「取消」，剩下的项就不该再算了。用下面的代码替换整个 `runInChunks`：
+
+```ts file="../../../../lessons/stage-1/1-1-event-loop-rendering/solution/src/runInChunks.ts" region="run-in-chunks"
+```
+
+和第 2 步比，多了两行 `signal?.throwIfAborted()`，选项的解构里加上了 `signal`：
+
+- 开头一行：传进来的 `signal` 已经取消了，就一项都不做。
+- 让出回来后一行：同步执行的一段中间不可能被取消，取消只会发生在让出期间（用户的点击也是一个任务，只能在两段之间执行），所以每次让出回来检查一次就够了。
+- `throwIfAborted()` 在已取消时抛出 `signal.reason`，`async` 函数返回的 Promise 就以它拒绝。调用方据此知道结果不完整，而不是拿到一份缺了后半截的数组。AbortSignal 的更多用法在 1.2 讲。
+
+判题结果：7 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 结果与逐项处理相同 | 1 / 7 |
+| 第 1 步 | 4 道预测题 | 5 / 7 |
+| 第 2 步 | 按预算切段 | 6 / 7 |
+| 第 3 步 | 取消 | 7 / 7 |
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.1 --mine" />
+
+在浏览器里打开命令输出的地址。第 ① 部分的「runInChunks 切开」用的就是你写的 `runInChunks`，计算期间点「取消」可以试第 3 步；第 ② 部分在浏览器里运行 4 段代码，和你的预测对比；第 ③ 部分是上面三种让出方式的对比。起始代码的 `runInChunks` 和「一次算完」一样卡。
+
+## 常见错误
+
+<Callout type="warning" title="改成 async 分段之后，页面照样卡死">
+  段与段之间写的是 `await null` 或 `await Promise.resolve()`。它们只排了一个微任务，主线程没有回到事件循环，渲染和输入都轮不到。让出要排一个任务，比如 `await new Promise((resolve) => setTimeout(resolve, 0))`。判题输出会显示「第 0～99 项连续执行了 100 毫秒」。
+</Callout>
+
+<Callout type="warning" title="切开之后，总用时变成了原来的好几倍">
+  每处理一项就让出一次，或者让出回来没有重置计时，第一段之后每项都在让出。浏览器里每次 `setTimeout` 让出至少等 4 毫秒，一万项就是 40 秒。连续执行满预算再让出，让出回来重新计时。判题会显示「切成了 100 段」这样的段数。
+</Callout>
+
+<Callout type="warning" title="某一项特别慢时，runInChunks 再也不结束">
+  先判断时间再处理，并且判断写成了循环：一项还没处理，计时已经超了，于是一直让出、一直超时。先处理一项再看时间，保证每段至少前进一项。
+</Callout>
+
+<Callout type="warning" title="点了取消，计算还在跑，或者页面显示「完成」">
+  只在开头检查了 `signal`，让出回来没有再检查；或者检查到取消后 `return` 了已有的结果，调用方分不清是算完了还是被取消了。每次让出回来调用 `signal.throwIfAborted()`，以 `signal.reason` 拒绝。
+</Callout>
+
+<Callout type="warning" title="浏览器里切得好好的，在 Node 里判题却说没有让出">
+  用 `MessageChannel` 让出。浏览器把每条消息当成一个任务，Node 却会把接连到达的消息成批连着处理，一批至少 1000 条，中间定时器插不进来（运行 `node examples/yield-in-node.ts` 可以看到）。两边都要跑的代码用 `setTimeout`。
+</Callout>
+
+<Callout type="warning" title="动画代码有时先拿到新数据，有时晚一帧">
+  代码依赖 `requestAnimationFrame` 和 `setTimeout(0)` 的先后。两者的先后取决于离下一帧还有多远，示例页第 ② 部分 40 次里两种顺序都有。要在下一帧之前改 DOM，就把改动放进 `requestAnimationFrame` 的回调里，不要靠定时器碰运气。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="按钮的点击回调里依次执行：`setTimeout(() => log('1'), 0)`、`Promise.resolve().then(() => log('2'))`、`log('3')`。输出顺序是？"
+  options={['1 2 3', '3 1 2', '3 2 1', '2 3 1']}
+  answer={3}
+  explanation="点击回调本身是一个任务：同步的 3 先打印；任务结束后清空微任务，打印 2；定时器是下一个任务，打印 1。选 3 1 2 是把 0 毫秒的定时器当成了「马上执行」，它只是尽快排进任务队列。"
+/>
+
+<Quiz
+  type="single"
+  question="一段 2 秒的计算改写成：每算 10 毫秒就 `await Promise.resolve()` 一次。计算期间，页面上用 requestAnimationFrame 驱动的动画会怎样？"
+  options={['每 10 毫秒画一帧，动画流畅', '一直停住，计算结束后才继续动', '每隔 4 毫秒画一帧', '动画照常，只是输入框打字会慢']}
+  answer={2}
+  explanation="await 一个已经完成的 Promise，后面的代码排进的是微任务队列。整个计算都在「清空微任务」这一步里打转，主线程回不到渲染那一步，动画和输入都停住。以为每 10 毫秒能画一帧，是把 await 当成了让出。"
+/>
+
+<Quiz
+  type="single"
+  question="`async function f() { log('a'); await g(); log('b') }`，其中 g 是一个立刻返回的 async 函数。主流程执行 `f(); log('c')`，输出顺序是？"
+  options={['a c b', 'a b c', 'c a b', 'a c，b 要等下一个定时器']}
+  answer={1}
+  explanation="调用 f 时函数体同步执行到 await：先打印 a，g() 也同步执行完。await 之后的代码排进微任务队列，主流程接着打印 c，当前任务结束后清空微任务，打印 b。await 后面的代码是微任务，不用等定时器。"
+/>
+
+<Quiz
+  type="multi"
+  question="想把一段长计算切开，让浏览器在两段之间能画帧。下面哪些写法能做到？"
+  options={['await null', 'await new Promise((r) => setTimeout(r, 0))', 'await new Promise((r) => queueMicrotask(r))', '用 MessageChannel 给自己发一条消息，在 onmessage 里接着算']}
+  answer={[2, 4]}
+  explanation="定时器回调和 MessageChannel 的消息都是新的任务，执行它之前事件循环有机会走到渲染。await null 和 queueMicrotask 排的都是微任务，在同一轮里就被清空，渲染轮不到。"
+/>
+
+<Quiz
+  type="single"
+  question="一个页面在 Chrome 里用 `scheduler.yield()` 切分一段 3 秒的计算，用户反馈「点按钮有反应，但进度条动画一卡一卡的」。最可能的原因是？"
+  options={['scheduler.yield 只排了微任务，没有让出', 'Chrome 不支持 scheduler.yield，代码报错了', '每段的预算设得太大，超过了 50 毫秒', '让出后的代码排在其他任务前面，渲染隔一百多毫秒才插进来一次']}
+  answer={4}
+  explanation="scheduler.yield 确实让出了，所以点击能及时处理；但它的后续代码优先级高，本节实测连续让出时 1 秒只画了 9 帧。要保证动画流畅，可以改用 MessageChannel 或 setTimeout 让出。Chrome 从 129 起支持它，不会报错。"
+/>
+
+<Quiz
+  type="single"
+  question="`runInChunks` 只在开头检查了一次 `signal.aborted`，之后每次让出回来没有检查。计算进行到一半时调用 `abort()`，会怎样？"
+  options={['计算在下一次让出时停下，Promise 以 AbortError 拒绝', '剩下的项照样算完，Promise 正常返回', 'Promise 立即拒绝，但计算在后台继续', 'abort() 抛出异常，因为计算还没结束']}
+  answer={2}
+  explanation="AbortSignal 只是一个标记，取消是协作式的：被调用的代码不检查它，就什么也不会发生。以为会在下一次让出时停下，是默认了让出的地方会自动检查 signal，其实那一行要自己写。abort() 本身不会打断正在执行的代码，也不会让 Promise 自动拒绝。"
+/>
+
+## 练习
+
+在 `workspace/1.1/src/` 里按「动手写」完成 `predictions.ts` 和 `runInChunks.ts`。判题会检查 7 条要求：
+
+- 预测第 1 段的输出顺序：同步代码、微任务、定时器
+- 预测第 2 段的输出顺序：async 函数在 await 处被切开
+- 预测第 3 段的输出顺序：微任务里排的微任务、定时器之间的微任务
+- 预测第 4 段的输出顺序：用微任务让出和用定时器让出
+- 结果与逐项处理相同，单项超出预算时也能处理完
+- 按预算切段：连续执行超过 budgetMs 就让出主线程，没到预算不让出
+- 取消后不再处理剩下的项，Promise 以 signal.reason 拒绝
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.1" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.1" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.1" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值。预测题填错时，失败说明会并排列出「实际运行顺序」和「你的预测」，先对照原理一节想清楚为什么，再改预测。通过后用 `pnpm lesson demo 1.1 --mine` 在浏览器里看自己的 `runInChunks`。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把示例页里 `runInChunks` 的 `budgetMs` 分别改成 2 和 50（在 `lessons/stage-1/1-1-event-loop-rendering/dev/page/main.ts` 里搜 `budgetMs`），各运行一次。对比总用时、最长多久没画新的一帧，想一想预算该怎么定。
+2. 把 `yieldToMain` 改成：有 `scheduler.yield` 就用它，没有再用 `setTimeout`。判题照样通过吗？在示例页里动画有什么变化？结合原理一节的实测解释。
+
+## 小结
+
+- 一轮事件循环：取一个任务执行到底，清空微任务队列（包括期间新排的），到了画帧的时候更新渲染。Node 没有渲染这一步。
+- 定时器、事件、网络回调、`MessageChannel` 消息是任务；Promise 回调、`await` 之后的代码、`queueMicrotask` 是微任务。
+- 微任务一直排新的微任务，渲染和别的任务就一直等着。`await` 一个已经完成的 Promise 不是让出。
+- `requestAnimationFrame` 的回调在绘制之前执行，一帧一次，后台标签页会暂停；它和 `setTimeout(0)` 的先后不固定。
+- 长计算按时间预算切段，段与段之间排一个任务让出。先处理一项再看时间，让出回来重新计时、检查取消。
+- `setTimeout(0)` 两边都能用，浏览器里嵌套后每次至少 4 毫秒；`MessageChannel` 在浏览器里没有这个下限，在 Node 里要攒满一批消息（至少 1000 条）才让出一次；`scheduler.yield` 让浏览器先处理输入，Safari 不支持，在 Chrome 里连续使用时画帧要等满 100 毫秒。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'HTML 标准：Event loops（事件循环的处理模型）', href: 'https://html.spec.whatwg.org/multipage/webappapis.html#event-loops' },
+    { title: 'MDN：深入：微任务与 JavaScript 运行时环境', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/HTML_DOM_API/Microtask_guide/In_depth' },
+    { title: 'MDN：Window.requestAnimationFrame()', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Window/requestAnimationFrame' },
+    { title: 'MDN：setTimeout()（延迟比指定值更长的原因）', href: 'https://developer.mozilla.org/en-US/docs/Web/API/Window/setTimeout#reasons_for_longer_delays_than_specified' },
+    { title: 'MDN：Scheduler.yield()', href: 'https://developer.mozilla.org/en-US/docs/Web/API/Scheduler/yield' },
+    { title: 'MDN：PerformanceLongTaskTiming（长任务）', href: 'https://developer.mozilla.org/en-US/docs/Web/API/PerformanceLongTaskTiming' },
+    { title: 'MDN：AbortSignal.throwIfAborted()', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/AbortSignal/throwIfAborted' },
+    { title: 'web.dev：Optimize long tasks（文中说嵌套 setTimeout 至少 5 毫秒，HTML 标准规定的是 4 毫秒）', href: 'https://web.dev/articles/optimize-long-tasks' },
+    { title: 'Node.js 文档：Timers（setTimeout 的最小延迟、timers/promises 的 scheduler）', href: 'https://nodejs.org/api/timers.html' },
+    { title: 'Node.js 文档：The Node.js Event Loop', href: 'https://nodejs.org/en/learn/asynchronous-work/event-loop-timers-and-nexttick' },
+  ]}
+/>

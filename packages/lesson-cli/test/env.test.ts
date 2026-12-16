@@ -93,6 +93,21 @@ describe('编辑器环境（TypeScript）', () => {
     ).toBe(true);
   });
 
+  it('起始代码自带 tsconfig.json、学习者没改过时，不提示让它 extends 课程配置；改过才提示', () => {
+    const base = tempDir();
+    const starterDir = join(base, 'starter');
+    const workspace = join(base, 'workspace');
+    mkdirSync(starterDir);
+    mkdirSync(workspace);
+    const own = '{ "compilerOptions": { "strict": true } }\n';
+    writeFileSync(join(starterDir, 'tsconfig.json'), own);
+    writeFileSync(join(workspace, 'tsconfig.json'), own);
+    const location = { ...real17(workspace), starterDir };
+    expect(prepareEditorEnv(location, realRepoRoot).notes.join('\n')).not.toContain('extends');
+    writeFileSync(join(workspace, 'tsconfig.json'), '{ "compilerOptions": {} }\n');
+    expect(prepareEditorEnv(location, realRepoRoot).notes.join('\n')).toContain('extends');
+  });
+
   it('生成的 tsconfig 被改过（哪怕还留着生成标记）时不重写；和要生成的一样时不提示', () => {
     const workspace = join(tempDir(), '1.7');
     mkdirSync(workspace, { recursive: true });

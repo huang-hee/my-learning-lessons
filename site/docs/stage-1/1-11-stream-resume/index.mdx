@@ -1,0 +1,503 @@
+---
+lesson: '1.11'
+language: react
+goals:
+  - 说清断开连接和取消任务是两件事：各在什么时候发生，各调用什么
+  - 写出用 fetch 读事件流的 Hook：断线后按退避重连并带上 Last-Event-ID，任务结束或收到 204 时停止
+  - 判断哪些失败该重连、哪些重连多少次都没用
+  - 说清刷新页面后恢复要存什么（任务 id）、不用存什么（文字和序号），序号有缺口时从头补齐
+  - 用空闲超时发现「连着但没有数据」的连接，不把心跳期间的安静误判成断线
+prerequisites:
+  - '1.3'
+  - '1.5'
+  - '1.7'
+  - '1.9'
+---
+
+## 为什么需要
+
+[1.10](/stage-1/1-10-tool-call-approval/) 的页面只连一次事件流：网络一抖，连接断了，页面就停在「执行中」不动；刷新一下，页面连这个任务是哪个都不记得了。可服务端那边，任务一直在跑。
+
+下面的示例启动 [2.19](/stage-2/2-19-agent-core-node/) 的参考实现和模拟模型，发起一个任务，收到 3 个事件后断开连接：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/resume-real.ts" region="disconnect"
+```
+
+```bash
+cd lessons/stage-1/1-11-stream-resume
+node examples/resume-real.ts
+```
+
+```text title="运行输出（第 ① 幕）"
+① 收到 3 个事件后断开连接
+   刚断开：status=running last_seq=3
+   1.5 秒后：status=completed last_seq=49
+```
+
+页面断开之后，任务照样执行完了，49 个事件都存在服务端。断线不会丢掉任务，丢的只是页面上的那份状态，而它可以补回来。
+
+这一节写一个 Hook `useRunEvents(runId)`：断线后自动重连，从断开的地方接着收；刷新页面后，凭任务 id 把整个任务补齐；用户点「停止」时，真的让服务端停下来。它用 [1.9](/stage-1/1-9-run-state-machine/) 的 `reduceRun` 把事件变成状态，1.14 的完整客户端直接用它。
+
+## 原理
+
+### 断开连接和取消任务是两件事
+
+| | 断开连接 | 取消任务 |
+| --- | --- | --- |
+| 什么时候发生 | 断网、刷新、关页面、组件卸载、切到别的任务 | 用户点「停止」 |
+| 客户端做什么 | 中断 fetch（`AbortController`） | 调用 `POST /v1/runs/{run_id}/cancel` |
+| 服务端的任务 | 照常执行，事件照常存下 | 停止执行，写入 `run.cancelled` |
+| 之后 | 重新连上，补发错过的事件 | 等 `run.cancelled` 到达，连接随后关闭 |
+
+[1.7](/stage-1/1-7-minimal-chat/) 里「停止」就是中断请求，因为那时回答就活在这一个请求里。Agent 的任务活在服务端，中断连接只是页面不看了。反过来，组件卸载也不该取消任务：用户可能只是切到了别的页面，回来还要接着看。
+
+### 带上最后的序号重连
+
+每个事件都有序号 `seq`，SSE 里的 `id` 就是它。重连时把最后应用的序号放进 `Last-Event-ID` 请求头，服务端只补发它之后的事件，再接着推实时事件。示例接着用这个任务：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/resume-real.ts" region="resume"
+```
+
+```text title="运行输出（第 ②③ 幕）"
+② 带 Last-Event-ID: 3 重连
+   收到 46 个事件：4～49，读完后服务端关闭了连接
+③ 带 Last-Event-ID: 49 再连一次
+   204，响应体为空：true
+```
+
+- 补发从 4 号开始，到终态事件 49 号为止，然后服务端主动关闭连接：任务结束了，不会再有事件。
+- 游标已经是最后一个序号、任务也结束了，服务端返回 204：没有更多事件。客户端据此停止重连。
+
+<Figure
+  name="stage-1/1-11-stream-resume/resume-sequence"
+  alt="时序图，参与者是 useRunEvents（记着 run.lastSeq）、Agent 服务里的事件流接口和任务执行。1 不带 Last-Event-ID 连接；2 返回 retry 1000 和事件 1 到 3；说明：连接断了，任务照常执行，4 到 6 号照常存下；3 客户端按退避等一会儿；4 带 Last-Event-ID 3 重连；5 补发 4 到 6，再推实时的 7；6 任务写出终态事件 8；7 推送 8 后关闭连接；8 客户端收到终态，连接状态 closed，不再重连。两条说明：刷新页面时内存清空，凭任务 id 从头订阅，补发 1 到 8 重建状态；发现序号缺口时丢掉已有状态，同样从头订阅。9 已经收到 8 的客户端又带 Last-Event-ID 8 来连；10 服务端返回 204，任务已结束、游标之后没有事件，客户端停止重连。"
+  caption="图 1　断线续传：带上最后应用的序号重连，服务端补发之后的事件"
+/>
+
+浏览器自带的 `EventSource` 会自动重连、自动带 `Last-Event-ID`，可它不能带 `Authorization` 请求头，也只能发 GET。规格因此建议浏览器用 fetch 读事件流，自己解析 SSE、自己带这两个请求头。解析用的 `readEvents` 是 1.7 给出的那一份，[1.4](/stage-1/1-4-sse-parser/) 讲它怎样逐条实现 SSE 规范。
+
+### 什么时候不该重连
+
+断线该重连，但不是所有失败都值得再试。示例的最后一幕：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/resume-real.ts" region="errors"
+```
+
+```text title="运行输出（第 ⑤ 幕）"
+⑤ 重连多少次都没用的错误
+   不存在的任务：404 {"error":{"code":"not_found","message":"任务不存在"}}
+   不带密钥：401 {"error":{"code":"unauthorized","message":"缺少或错误的 API Key"}}
+```
+
+任务不存在、密钥不对，再连一百次结果也一样，只会白白给服务端增加负担。按结果分开处理：
+
+| 连接的结果 | 怎么办 |
+| --- | --- |
+| 收到终态事件（`run.completed`、`run.failed`、`run.cancelled`） | 停止，连接状态 `closed` |
+| 204 | 停止，连接状态 `closed` |
+| 4xx（408 请求超时、429 限流除外） | 停止，连接状态 `failed`，给出说明 |
+| 5xx、网络错误、连接没等到终态就结束了 | 等一会儿再连 |
+
+「等一会儿」用指数退避加随机抖动（[1.5](/stage-1/1-5-websocket-reconnect/) 讲过它为什么要这样）：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/solution/src/useRunEvents.ts" region="backoff"
+```
+
+一旦重新连上，等待时间从头算。服务端在事件流开头发的 `retry: 1000` 就是在建议这个起点。
+
+### 连着但没有数据
+
+还有一种断线不会报错：TCP 连接的另一头已经没了（比如笔记本合上盖子、换了网络），这一头却没收到任何通知，连接看起来还开着，只是再也没有数据来。这叫半开连接。等着它自己报错，可能要很久。
+
+服务端的办法是心跳：连接空闲时，每隔 `HEARTBEAT_MS`（默认 15 秒）发一行注释。示例的第 ④ 幕把心跳调成 300 毫秒，任务停在等确认，连接上没有事件：
+
+```text title="运行输出（第 ④ 幕）"
+④ 任务在等确认，连接空闲时的原文
+   event: run.started | event: tool.requested | event: tool.approval_required | : ping | : ping | : ping
+```
+
+`: ping` 是 SSE 的注释行，解析器会丢掉它，页面上什么也看不到。可它说明连接还活着。客户端据此设一个空闲超时：连续这么久没收到任何数据（事件和心跳都算），就当连接已经断了，主动中断、重连。默认取 45 秒，是心跳间隔的 3 倍，偶尔慢一两拍也不会误判。
+
+计时要从字节流上算，不能从解析出的事件上算：任务在等用户确认时，可能几分钟都没有事件，只有心跳。
+
+### 两个状态机
+
+断线续传以后，页面上同时有两个状态：
+
+<Figure
+  name="stage-1/1-11-stream-resume/two-machines"
+  alt="左右两个状态图。左边是 useRunEvents 维护的连接状态：idle 有了任务 id 进入 connecting；connecting 收到 200 进入 open，收到 4xx 进入 failed，收到 204 进入 closed；open 断线或空闲超时进入 retrying；retrying 连上回到 open，收到 4xx 进入 failed，收到 204 进入 closed；open 收到终态事件进入 closed。右边是 reduceRun 算出的任务状态：queued 收到 run.started 进入 running，running 和 waiting_approval 互相转换，二者收到终态事件进入 completed、failed、cancelled。一条虚线从右边的终态连到左边的 closed：任务进入终态，连接转为 closed。下方说明：页面上可以同时是重连中和执行中；连接状态只由请求结果改变，任务状态只由事件改变；唯一的联系是终态；图上的 4xx 不含 408 和 429，这两个按退避重连；204 是连接时收到的回答。"
+  caption="图 2　连接状态和任务状态各管各的：连接断开重连多少次，任务都在继续"
+/>
+
+- 任务状态来自事件，由 `reduceRun` 算出。
+- 连接状态由 Hook 自己维护：`connecting`、`open`、`retrying`、`closed`、`failed`。
+
+两者只有一处相连：任务进入终态，连接就不再需要了。页面上「重连中」和「执行中」可以同时出现，这是真实情况，不是 1.9 开头那种矛盾。
+
+### 刷新以后靠什么恢复
+
+刷新页面，内存里的一切都没了。要接着看这个任务，需要存下什么？
+
+只需要任务 id。文字、工具调用、序号，服务端都存着，从 0 开始订阅就能全部补回来。示例页把 id 存在 `sessionStorage` 里：
+
+```tsx file="../../../../lessons/stage-1/1-11-stream-resume/solution/src/App.tsx" region="storage"
+```
+
+`sessionStorage` 跟着标签页：刷新后还在，另开一个标签页是空的，每个标签页各看各的任务。用 `localStorage` 的话，所有标签页会共用同一个任务 id。
+
+不要只存序号：刷新后用存下的序号续传，服务端只会补发它之后的事件，前面的文字就再也拿不回来了。序号和它对应的状态是一体的，状态在内存里，序号也只该在内存里。
+
+事件序号出现缺口时（1.9 的 `needsResync`），说明这条连接上的事件已经不可靠，要换一条连接。本节的做法是丢掉状态，从 0 开始重新订阅：服务端存着全部事件，重建出来的状态一定和服务端一致。带上当前的 `lastSeq` 重连也能补上缺的事件，从头补齐多传一些数据，换来的是不用推敲缺口前后哪些状态还可信。
+
+### 多开几个标签页
+
+每个打开的页面都占着一条事件流连接。浏览器对同一个域名的 HTTP/1.1 连接数有上限，MDN 在 `EventSource` 的页面里专门提醒过 SSE 的这个问题：上限按浏览器和域名计算，只有 6 个。HTTP/2 在一条连接上同时跑多条流，上限高得多，由浏览器和服务器协商（默认 100）。fetch 读事件流占用的是同样的连接。
+
+示例页的开发服务器是 HTTP/1.1，可以亲手试：在同一个浏览器里开 7 个标签页，每个都点「等待确认（连接一直开着）」。在 Chrome 里，前 6 个都显示「已连接」，第 7 个标签页连页面本身都加载不出来，一直在转圈；关掉其中一个，它立刻加载出来。
+
+正式部署时，事件流一般经过支持 HTTP/2 的反向代理，多条事件流共用一条连接，同时开几个标签页就不会互相挤占了。
+
+## 动手写
+
+需要改的只有 `src/useRunEvents.ts`。它对外的类型已经定好：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/starter/src/useRunEvents.ts" region="types"
+```
+
+`retryDelay` 和 `idleTimeoutMs` 可以从外面传，判题就靠它们把等待缩到十几毫秒、几百毫秒，不用等真实的几十秒。
+
+起始版本只连一次，`cancel` 什么也不做：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/starter/src/useRunEvents.ts" region="starter-effect"
+```
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/starter/src/useRunEvents.ts" region="starter-cancel"
+```
+
+页面 `App.tsx` 是现成的：发起任务、把任务 id 存进 `sessionStorage`、显示当前序号和连接状态，还有「断开网络」「刷新页面」「停止任务」三个按钮。
+
+判题用一个假的 Agent 服务：Hook 真的发请求、读事件流，测试脚本决定什么时候断线、重复发送某个事件、跳过某个事件、返回 204 或 401。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.11" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.11" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（5 条）：
+  ✗ 断线后按退避等待，带上 Last-Event-ID 重连，从断点继续
+  ✗ 收到终态事件或 204 后不再重连
+  ✗ 序号有缺口时从头重新补齐
+  ✗ 停止时调用取消接口，收到 run.cancelled 后不再重连
+  ✗ 有心跳时不误判断线；长时间收不到任何数据时主动重连
+
+已满足的要求（4 条）：
+  ✓ 重复投递的事件不会重复显示
+  ✓ 重新挂载（刷新页面）后从头补齐，文字完整
+  ✓ 401、404 不重试，显示错误
+  ✓ 卸载时断开连接，但不取消任务
+```
+
+已经满足的 4 条，靠的是现成的部分：`reduceRun` 按序号丢掉重复的事件；每次挂载都从 0 开始订阅；起始版本根本不重连，自然也不会对 401 重连；卸载时中断了 fetch。后面改的时候，这 4 条要一直保持。
+
+### 第 1 步：停止就是取消任务
+
+第二行的导入加上 `cancelRun`：`import { authHeaders, cancelRun, eventsUrl, sameOriginApi, type AgentApi } from './agentApi.ts';`，再把 `cancel` 换成：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step1/src/useRunEvents.ts" region="cancel"
+```
+
+`cancel` 不中断连接，也不改本地状态：服务端写入 `run.cancelled` 后会推过来，`reduceRun` 把任务改成 `cancelled`，服务端随后关闭连接。
+
+判题结果：9 条中满足 5 条，新满足「停止时调用取消接口，收到 run.cancelled 后不再重连」。
+
+### 第 2 步：拆出「连一次」，任务结束就停
+
+这一步先不重连，只把一次连接拆成几个小函数，让每次连接都能得出一个结论：任务结束了、该重连了、还是遇到了重连也没用的错误。第 3 步的重连循环就建立在这个结论上。
+
+先把开头的导入换成：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step2/src/useRunEvents.ts" lines="1-12"
+```
+
+在类型后面加一个判断「重连有没有用」的函数（见「原理」里的表）：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step2/src/useRunEvents.ts" region="helpers"
+```
+
+然后把整个 `useEffect` 换掉。开头和起始版本一样，准备好卸载用的 `AbortController`、当前状态和发布函数：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step2/src/useRunEvents.ts" region="effect-start"
+```
+
+`run` 和 `connection` 是 effect 里的局部变量，不是 state：后面每次连接都要立刻读到最新的序号，等下一次渲染就晚了。`publish` 把它们交给 React 显示。
+
+发起一次连接，按响应得出结论：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step2/src/useRunEvents.ts" region="open"
+```
+
+读一条连接：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step2/src/useRunEvents.ts" region="read"
+```
+
+把两者合成一次连接，每次连接有自己的 `AbortController`，卸载时一起中断：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step2/src/useRunEvents.ts" region="connect-once"
+```
+
+先只连一次，按结论设置连接状态，最后是清理：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step2/src/useRunEvents.ts" region="single"
+```
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step2/src/useRunEvents.ts" region="effect-end"
+```
+
+- `Last-Event-ID` 用的是 `run.lastSeq`：`reduceRun` 真正应用了的最后一个序号。被它当成缺口、没有应用的事件不算收到。这一步只连一次，它总是 0；第 3 步重连时才用得上。
+- 读到终态事件就返回 `ended`，不等服务端关闭连接再判断。204 也是 `ended`。
+- 每次 `await` 之后都先看是不是已经卸载了，卸载后不再改状态。
+
+`useRunEvents` 上方那段「起始版本：……」的说明已经过时，顺手删掉。
+
+写完在页面上试：任务正常结束时连接状态变成「已结束」；中途断网会变成「连接失败」，因为还没有重连。
+
+判题结果：9 条中满足 6 条，新满足「收到终态事件或 204 后不再重连」。
+
+### 第 3 步：断线后按退避重连
+
+在 `isPermanent` 前面加上退避函数（见「原理」），再把辅助函数这一段换成下面这样，多了一个能被卸载打断的 `sleep`：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step3/src/useRunEvents.ts" region="backoff"
+```
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step3/src/useRunEvents.ts" region="helpers"
+```
+
+`sleep` 在卸载时提前结束等待，卸载后不会再发起连接。
+
+Hook 开头取出 `retryDelay`：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step3/src/useRunEvents.ts" region="options"
+```
+
+把只连一次的那段换成重连循环：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step3/src/useRunEvents.ts" region="reconnect"
+```
+
+最后在依赖里加上 `retryDelay`：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/examples/steps/step3/src/useRunEvents.ts" region="effect-end"
+```
+
+- `failures` 是连续失败的次数，作为 `attempt` 交给 `retryDelay`：一直连不上，等待越来越长；连上过一次，下次断线从 0 算起。
+- 每次重连都把 `reconnects` 加 1，页面上的「重连次数」就是它。
+- 依赖里有 `retryDelay`：它变了，连接会重建。所以要传一个稳定的函数，判题传的是定义在组件外面的函数。
+
+写完在页面上试：断开网络后，重连次数越涨越慢；恢复网络后，等下一次重连连上，序号跳到服务端的最新值。
+
+判题结果：9 条中满足 7 条，新满足「断线后按退避等待，带上 Last-Event-ID 重连，从断点继续」。
+
+### 第 4 步：缺口从头补齐，空闲时主动重连
+
+在 `sleep` 后面加上空闲计时，再加一个常量 `const DEFAULT_IDLE_TIMEOUT_MS = 45_000;`：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/solution/src/useRunEvents.ts" region="idle"
+```
+
+`watchIdle` 在响应体和解析器之间插一个 `TransformStream`（1.3 讲过），每过一片数据就重新计时，数据原样往下传。心跳在这一层还在，到了解析器才被丢掉。
+
+Hook 开头多取一个 `idleTimeoutMs`：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/solution/src/useRunEvents.ts" region="options"
+```
+
+`read` 换成带空闲计时、能发现缺口的版本：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/solution/src/useRunEvents.ts" region="read"
+```
+
+`connectOnce` 多了一种结果 `resync`，读的时候把中断这次连接的函数交给 `read`：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/solution/src/useRunEvents.ts" region="connect-once"
+```
+
+重连循环里，`resync` 不等待，立刻从 0 开始连：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/solution/src/useRunEvents.ts" region="reconnect"
+```
+
+最后在依赖里加上 `idleTimeoutMs`：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/solution/src/useRunEvents.ts" region="effect-end"
+```
+
+- 发现缺口时把 `run` 换回 `initialRun`，`lastSeq` 回到 0，下一次连接自然不带 `Last-Event-ID`，从头补齐。
+- 空闲超时只中断这一次连接（`attempt`），不影响卸载用的那个；中断让读取抛错，按「断网」处理，走退避重连。
+
+判题结果：9 条全部满足，新满足的是：
+
+- 序号有缺口时从头重新补齐
+- 有心跳时不误判断线；长时间收不到任何数据时主动重连
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 重复不显示；重新挂载后补齐；401、404 不重试；卸载不取消 | 4 / 9 |
+| 第 1 步 | 停止时调用取消接口 | 5 / 9 |
+| 第 2 步 | 终态或 204 后不再重连 | 6 / 9 |
+| 第 3 步 | 按退避、带 Last-Event-ID 重连 | 7 / 9 |
+| 第 4 步 | 缺口从头补齐；心跳与空闲超时 | 9 / 9 |
+
+### 在页面上制造断线
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.11 --mine" />
+
+这条命令会同时启动模拟模型和 Agent 服务，在浏览器里打开命令输出的地址。点「慢速回复（约 15 秒）」，文字开始一段段出来，再试：
+
+- 「断开网络」：开发服务器切断正在转发的事件流，之后的请求都连不上。连接状态变成「重连中」，重连次数越涨越慢（退避）；当前序号停住不动。点「恢复网络」后，要等下一次重连才会连上：断网越久，重连前等得越久，最长约 30 秒，页面上会提示这一点。连上之后，序号跳到服务端的最新值，文字补齐。
+- 「刷新页面」：重新加载后，页面从 `sessionStorage` 读出任务 id，从头补齐。重连次数从 0 开始，因为这是一个新的页面。
+- 「停止任务」：任务状态变成「已取消」，连接状态变成「已结束」。断网时点停止，取消请求本身也发不出去，页面会提示。
+
+「断开网络」是示例页开发服务器上的一个开关，只断开页面和开发服务器之间这一段，Agent 服务里的任务不受影响：
+
+```ts file="../../../../lessons/stage-1/1-11-stream-resume/dev/network-switch.ts" region="network-switch"
+```
+
+## 常见错误
+
+<Callout type="warning" title="点了停止，过一会儿刷新，任务还在生成">
+  `cancel` 只中断了连接。中断连接只是页面不看了，要调用取消接口，服务端才会停下来。
+</Callout>
+
+<Callout type="warning" title="每次断线重连，网络面板里都从 1 号事件重新收一遍">
+  重连时没带 `Last-Event-ID`，服务端只能从头发。`reduceRun` 的去重让页面看起来没问题，但每断一次就重传一遍整个任务。重连时带上 `run.lastSeq`。
+</Callout>
+
+<Callout type="warning" title="任务早就结束了，网络面板里还在一遍遍请求事件流">
+  没在终态事件后停下，或者把 204 当成了「连接意外结束」。终态事件和 204 都表示不会再有事件。
+</Callout>
+
+<Callout type="warning" title="密钥配错了，页面却在不停地重连">
+  把 401、404 也当成了网络问题。这类错误重连多少次结果都一样，进入 `failed`，告诉用户原因。
+</Callout>
+
+<Callout type="warning" title="任务在等确认，每隔 45 秒就重连一次">
+  空闲计时只在解析出事件时重置，心跳被解析器丢掉了，不算数。要在字节流上计时：任何数据到达都重新计时。
+</Callout>
+
+<Callout type="warning" title="刷新之后，前面的文字没了，只剩刷新以后的">
+  把序号存进了 `sessionStorage`，刷新后用它续传。刷新后内存里没有任何状态，只存任务 id，从 0 开始订阅。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="用户切到别的页面，对话组件被卸载了。useRunEvents 应该怎么做？"
+  options={['中断 fetch，不调用取消接口', '调用取消接口，因为没人看了', '保持连接，回来时直接用', '中断 fetch，并把文字存进 localStorage']}
+  answer={1}
+  explanation="卸载只是页面不看了，任务还要在服务端继续，回来时从服务端补齐。最容易选错的是第二项：把「断开连接」当成了「取消任务」。"
+/>
+
+<Quiz
+  type="single"
+  question="客户端已经应用到 7 号事件，这时连接断了。重连请求应该怎么带游标？"
+  options={['带 `Last-Event-ID: 0`，从头再收一遍最保险', '带 `Last-Event-ID: 8`，表示要第 8 个', '带 `Last-Event-ID: 7`', '不带游标，服务端会记得这个客户端收到了哪里']}
+  answer={3}
+  explanation="游标是「已经收到的最后一个序号」，服务端补发它之后的事件。服务端不记录每个客户端的进度，同一个任务可以有很多连接。从 0 开始虽然也能靠去重得到正确结果，但会重传整个任务。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些情况，Hook 应该等一会儿再重连？"
+  options={['服务端返回 503', '服务端返回 404', '连接被关闭了，但还没收到终态事件', '服务端返回 204', '连续 45 秒没有收到任何数据']}
+  answer={[1, 3, 5]}
+  explanation="503 是暂时的服务端问题；连接提前结束、空闲超时都是断线。404 表示任务不存在或不属于这个密钥，重连没有用；204 表示任务已结束、没有更多事件。"
+/>
+
+<Quiz
+  type="single"
+  question="任务停在 waiting_approval，用户 3 分钟没点确认。服务端每 15 秒发一次心跳，客户端的空闲超时是 45 秒，但计时只在解析出事件时重置。会发生什么？"
+  options={['什么也不会发生，心跳会重置计时', '每 45 秒误判一次断线，中断后重连', '45 秒后进入 failed，不再重连', '服务端发现客户端不活跃，取消任务']}
+  answer={2}
+  explanation="心跳是注释行，解析器不会把它当成事件，按事件计时就看不到它。等确认期间一个事件也没有，计时器每 45 秒到点一次。计时要放在字节流上。"
+/>
+
+<Quiz
+  type="single"
+  question="用户刷新页面后，要接着看刷新前的任务。最少需要在浏览器里存什么？"
+  options={['任务 id 和最后的序号', '任务 id', '任务 id 和已经显示的全部文字', '什么都不用存，服务端会推过来']}
+  answer={2}
+  explanation="文字、工具调用、序号服务端都存着，凭任务 id 从 0 开始订阅就能全部补齐。只存序号反而有害：刷新后内存里没有前面的状态，用它续传会丢掉前面的文字。"
+/>
+
+<Quiz
+  type="single"
+  question="reduceRun 返回的状态里 needsResync 变成了 true。Hook 应该怎么做？"
+  options={['忽略它，后面的事件会补上缺的内容', '带上刚收到的那个事件的序号重连', '进入 failed，提示用户刷新', '丢掉当前状态，从 0 开始重新订阅']}
+  answer={4}
+  explanation="这条连接上已经漏了事件，要换一条连接；本节从 0 开始重新订阅，重建出的状态一定和服务端一致。第一项不行：缺口之后的事件 reduceRun 一律不应用，等不来「补上」。第二项会让服务端从那个序号之后发，漏掉的事件永远补不回来。"
+/>
+
+<Quiz
+  type="single"
+  question="在同一个 Chrome 里，对同一个 HTTP/1.1 的开发服务器开了 7 个标签页，每个页面都开着一条事件流。第 7 个标签页会怎样？"
+  options={['正常工作，每个标签页的连接互不影响', '事件流能连上，但收不到心跳', '连页面本身都加载不出来，要等前面的连接释放', '浏览器自动把 7 条事件流合并成一条']}
+  answer={3}
+  explanation="HTTP/1.1 下浏览器对同一个域名最多开 6 条连接，6 条都被事件流长期占着，第 7 个页面的任何请求都要排队。HTTP/2 可以在一条连接上同时跑很多条流，上限由双方协商（默认 100），几个标签页不会把连接占满。"
+/>
+
+## 练习
+
+在 `workspace/1.11/src/useRunEvents.ts` 里按「动手写」实现断线续传。判题会检查 9 条要求：
+
+- 断线后按退避等待，带上 Last-Event-ID 重连，从断点继续
+- 重复投递的事件不会重复显示
+- 重新挂载（刷新页面）后从头补齐，文字完整
+- 收到终态事件或 204 后不再重连
+- 401、404 不重试，显示错误
+- 序号有缺口时从头重新补齐
+- 卸载时断开连接，但不取消任务
+- 停止时调用取消接口，收到 run.cancelled 后不再重连
+- 有心跳时不误判断线；长时间收不到任何数据时主动重连
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.11" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.11" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.11" />
+
+<Note>判题里的断线、心跳、空闲超时用的是真实时间，但都缩短了：重连等待 10 毫秒，心跳 20 毫秒，空闲超时 400 毫秒。整节判题需要几秒钟。没满足的要求会多等一会儿才报出来，因为测试要等到超时才能确定「没有发生」。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 页面切到后台时（`document.visibilityState` 变成 `hidden`）主动断开，回到前台再连上。想一想：这样能缓解多标签页占满连接的问题吗？代价是什么？
+2. 服务端在事件流开头发了 `retry: 1000`。把它读出来作为退避的起点，替换写死的 1 秒。
+
+## 小结
+
+- 断开连接是页面不看了，任务照常执行；取消任务要调用取消接口。卸载只断开，停止才取消。
+- 重连时把最后应用的序号放进 `Last-Event-ID`，服务端补发之后的事件；收到终态事件或 204 就停。
+- 5xx、网络错误、连接提前结束要退避重连；401、404 这类错误重连没用，直接报错。
+- 刷新后只靠任务 id 从头补齐，不存文字，也不存序号；序号出现缺口时，同样丢掉状态从头补齐。
+- 空闲超时在字节流上计时，心跳也算数据，既能发现半开连接，又不会在等确认时误判。
+- HTTP/1.1 下同一个域名最多 6 条连接，长期占用的事件流会挤占其他请求；HTTP/2 在一条连接上多路复用，上限高得多（由双方协商，默认 100）。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'HTML 标准：Server-sent events（Last-Event-ID 与重连）', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html' },
+    { title: 'MDN：EventSource（HTTP/1.1 下的连接数限制）', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/EventSource' },
+    { title: 'MDN：使用服务器发送事件', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Server-sent_events/Using_server-sent_events' },
+    { title: 'MDN：AbortController', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/AbortController' },
+    { title: 'MDN：TransformStream', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/TransformStream' },
+    { title: 'MDN：Window.sessionStorage', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Window/sessionStorage' },
+    { title: 'AWS 架构博客：指数退避与抖动', href: 'https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/' },
+    { title: 'HTTP/2（RFC 9113）：流与多路复用', href: 'https://www.rfc-editor.org/rfc/rfc9113.html' },
+  ]}
+/>

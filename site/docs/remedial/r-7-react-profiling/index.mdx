@@ -1,0 +1,485 @@
+---
+lesson: 'R.7'
+language: react
+goals:
+  - 用示例页的渲染面板、React DevTools Profiler 和 Chrome 性能面板的 React 轨道，说清一次交互里哪些组件渲染了、为什么渲染
+  - 判断定位问题和评估代价各该看开发构建还是生产构建，写出让生产构建也能测量的 profiling 配置
+  - 用状态下移、稳定的 props 引用和 memo 去掉多余的渲染，判断 memo 在哪些情况下不起作用
+  - 说清 React Compiler 自动做了哪些记忆化，哪些调整仍然要自己做
+prerequisites:
+  - 'R.3'
+  - 'R.5'
+---
+
+## 为什么需要
+
+0.4 React 自测里「性能」这类题错了，来这里补。最常见的错法是：页面卡了，就给组件包 `memo`、给函数包 `useCallback`，包完以为好了。这一节的判题会告诉你，只加 `memo`，6 条要求一条都不会多过。
+
+练习是一个会话列表页，3000 个会话，顶部一个「新会话标题」输入框。功能都对，可是在输入框里每打一个字，3000 行全部重新渲染一遍；点选一个会话，也是 3000 行全部重新渲染。这一节先量出这件事，找到原因，再改三处：状态下移、稳定的 props 引用、`memo`。
+
+<Figure
+  name="remedial/r-7-react-profiling/demo-page"
+  alt="示例页截图：顶部是「会话」标题和新会话标题输入框，框里输入了「周报」，右边是「新建」按钮。左栏是会话列表，每行有头像、标题（如「会话 1：周报整理」）、最后一条消息、时间，部分行带红色未读数。右栏是选中会话的详情。右下角浮着渲染面板，列出最近两次提交，每次都渲染了 3000 / 3000 行。"
+  caption="图 1　练习的会话列表页，右下角是渲染面板（起始代码，开发构建）"
+/>
+
+渲染次数和耗时怎么量、该看哪种构建，后面的课都会用到：1.8 的增量 Markdown 要证明完成的块不再渲染，1.12 的长会话要在一万条消息里找瓶颈。渲染的触发、提交和 StrictMode 双重渲染在 R.3 讲过，Context 让哪些组件重新渲染在 R.5 讲过，这里直接用。
+
+## 原理
+
+### 先量：一次交互渲染了什么
+
+示例页右下角有一个渲染面板，每一行是一次提交（commit，React 把渲染结果写进页面的那一步）：这次提交里重新渲染了几行，`<Profiler>` 报告的耗时是多少。下图是起始代码在开发构建下的样子，先打了 3 个字，再点了两个会话，最后新建了一个会话：
+
+<Figure
+  name="remedial/r-7-react-profiling/panel-starter-dev"
+  alt="示例页渲染面板的截图，标题旁写着开发构建。表格有 7 次提交，编号 #2 到 #8，阶段都是 update。#2 到 #7 每次渲染的行都是 3000 / 3000，#8 是 3001 / 3001（新建的会话、会话 1、会话 2……）。actualDuration 在 35 到 89 毫秒之间，baseDuration 与 actualDuration 接近。"
+  caption="图 2　起始代码：打字、选中、新建，每次都是整个列表重新渲染（开发构建，数字取决于机器）"
+/>
+
+面板的数据有两个来源。耗时来自包在整个页面外面的 `<Profiler>`：
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/solution/src/main.tsx" region="profiler"
+```
+
+```ts file="../../../../lessons/remedial/r-7-react-profiling/solution/src/perf/perfStore.ts" region="record-commit"
+```
+
+`onRender` 在每次提交后调用，这一节只看其中两个参数：
+
+- `actualDuration`：这次更新里，渲染 `<Profiler>` 和它的子孙实际花的毫秒数。被跳过的组件不算在内。
+- `baseDuration`：假设不做任何记忆化、把整棵子树重新渲染一遍，估计要花多久。官方文档建议拿 `actualDuration` 和它比，看记忆化有没有起作用。
+
+渲染的行数由行组件自己上报。`SessionRow` 和 `SessionDetail` 是写好的页面组件，不用改，它们每次渲染都调用这个 Hook：
+
+```ts file="../../../../lessons/remedial/r-7-react-profiling/solution/src/renderLog.ts" region="use-render-log"
+```
+
+计数放在不带依赖数组的 `useLayoutEffect` 里，而不是在组件函数里直接加一，口径是「真正提交到页面上的渲染」。开发构建里 StrictMode 会把组件函数调用两次（R.3 讲过），在函数体里计数会翻倍；被 `memo` 跳过的组件不渲染，effect 也不运行，正好不计。判题用的是同一份记录。
+
+`SessionRow` 还调用了同一个文件里的 `useMountLog`，记下每一行的挂载和卸载，判题用它认出「行被卸载又重新挂载」这种情况（见常见错误）。
+
+也不能用 `useRef` 在渲染时加一：React 不保证每次调用组件函数都会提交，lint 也会直接报错，见后面 React Compiler 一节的示例 ⑥。
+
+### 渲染范围：为什么 3000 行都跟着渲染
+
+把图 2 的数字对回组件树：
+
+<Figure
+  name="remedial/r-7-react-profiling/render-scope"
+  alt="三条横带，每条是同一个页面的组件树：上面是 SessionPage，下面是它的子组件。第一条「起始代码 打一个字」：SessionPage 持有 title 所以渲染，SessionRow × 3000 和 SessionDetail 标红，表示多余的渲染。第二条「改完 打一个字」：只有 NewSessionForm 渲染，SessionPage、SessionRow × 3000、SessionDetail 都是虚线框，表示没有渲染。第三条「改完 选中会话 5」：SessionPage 因为 selectedId 变了而渲染；NewSessionForm 跟着父组件渲染，标红；会话 1、会话 5 两行因为 selected 变了而渲染；其余 2998 行 memo 比较相等而跳过；SessionDetail 因为 session 变了而渲染。"
+  caption="图 3　改动前后，同一次操作重新渲染的组件"
+/>
+
+起始代码把输入框的 `title` 放在 `SessionPage` 里。打一个字，`SessionPage` 的 state 变了，它重新渲染；父组件渲染时，子组件默认全部跟着渲染，于是 3000 行和详情都渲染了一遍，可它们的输出和 `title` 毫无关系。
+
+改法分两类，对应图 3 的第二、三条：
+
+- **状态下移**：`title` 只有输入框用，就把它移进只包含输入框的组件。打字只让这个小组件渲染，`SessionPage` 根本不渲染，后面的子组件也就不会渲染。这一步不需要任何记忆化。
+- **`memo` + 稳定的 props**：选中会话时，`selectedId` 必须在 `SessionPage` 里，因为列表和详情都要用，`SessionPage` 一定会渲染。这时要让 3000 行里 props 没变的那 2998 行跳过渲染，靠的是 `memo`；`memo` 能跳过的前提，是每个 prop 都和上次「相等」。
+
+### memo 什么时候没用
+
+`memo` 用 `Object.is` 逐个比较新旧 props，全部相等才跳过。下面的示例在 Node 里用 jsdom 渲染真实的 React 组件，父组件重新渲染 3 次，数一个 `memo` 子组件渲染了几次：
+
+```js file="../../../../lessons/remedial/r-7-react-profiling/examples/memo-cases.mjs" region="props"
+```
+
+```js file="../../../../lessons/remedial/r-7-react-profiling/examples/memo-cases.mjs" region="children"
+```
+
+```js file="../../../../lessons/remedial/r-7-react-profiling/examples/memo-cases.mjs" region="context"
+```
+
+```bash
+cd lessons/remedial/r-7-react-profiling
+node examples/memo-cases.mjs
+```
+
+```text title="运行输出"
+① props 每次是新对象：父组件渲染 3 次，子组件渲染 3 次
+   对象提到组件外：父组件渲染 3 次，子组件渲染 0 次
+② props 每次是新函数：父组件渲染 3 次，子组件渲染 3 次
+   用 useCallback 固定：父组件渲染 3 次，子组件渲染 0 次
+③ children 每次是新元素：父组件渲染 3 次，子组件渲染 3 次
+   元素用 useMemo 固定：父组件渲染 3 次，子组件渲染 0 次
+④ 读了 Context，value 每次是新对象：父组件渲染 3 次，子组件渲染 3 次
+   value 保持同一个对象：父组件渲染 3 次，子组件渲染 0 次
+```
+
+- ① ②：对象字面量、箭头函数每次渲染都是新的，`Object.is` 不相等。官方文档的说法是，只要有一个 prop 「总是新的」，整个组件的记忆化就失效了。
+- ③：`children` 也是一个 prop，JSX 每次执行都创建新的元素对象。给包着子元素的组件加 `memo`，通常白加。
+- ④：`memo` 只管 props。组件读了一个 Context，Provider 的 `value` 一变，它照样重新渲染（R.5 讲过 Context 的重新渲染范围）。
+
+<Figure
+  name="remedial/r-7-react-profiling/memo-check"
+  alt="流程图：父组件重新渲染，子组件用 memo 包过。第一个判断「每个 prop 都相等？逐个用 Object.is 比较」，否则渲染，memo 白包了，旁边便签写每次渲染都新建的对象、函数、JSX 元素（包括 children）都不相等。是则进入第二个判断「读的 Context 没变？」，否则渲染，memo 拦不住，便签写 Provider 的 value 每次渲染都是新对象。是则进入第三个判断「自己的 state 没变？」，否则渲染，本来就该渲染，便签写组件自己调用了 set 函数且值不同。三个都是「是」才跳过，不调用组件函数，子树也不渲染。"
+  caption="图 4　memo 包过的组件，三件事都没变才跳过渲染"
+/>
+
+回到练习：起始代码传给每一行的 `onSelect` 是组件里声明的普通函数，每次渲染都是新的，落在第一个判断的「否」上。选中时它还把每个会话都复制了一遍，连 `session` 也全是新对象。只加 `memo`，这两处任何一处没改，3000 行照样全部渲染。
+
+`memo` 还有一个代价：比较本身也要花时间。3000 行全部跳过，`SessionPage` 仍然要渲染、仍然要对 3000 个元素逐个比较 props。能用状态下移让父组件不渲染的，就不必靠 `memo`。
+
+### 用 DevTools 找「为什么渲染」
+
+示例页的面板只回答「渲染了几行」。在自己的项目里，要知道每个组件为什么渲染，用 React DevTools 的 Profiler：
+
+1. 装好 [React Developer Tools](https://react.dev/learn/react-developer-tools) 浏览器扩展，打开开发构建的页面，开发者工具里会多出 Components 和 Profiler 两个面板。
+2. 在 Profiler 面板的设置（齿轮）里勾选「Record why each component rendered while profiling」。
+3. 点录制，在输入框里打两个字，再点一个会话，停止录制。
+4. 每次提交对应顶部的一根竖条。火焰图里灰色的组件表示这次提交里没有渲染。
+5. 点一个 `SessionRow`，右侧「Why did this render?」会写明原因：「The parent component rendered.」是父组件渲染了，「Props changed:」后面列出变了的 prop，比如 `onSelect`。
+
+常规设置里还有「Highlight updates when components render」，打开后页面上重新渲染的组件会闪一下框，适合快速看范围。DevTools 的界面随版本变化，上面的名字以 React 仓库里 DevTools 的源码为准；完整的操作说明只有 2018 年的旧博客（见延伸阅读），界面截图已经过时，但录制、按提交浏览、火焰图和排名图的用法没变。
+
+React 19.2 起，Chrome 的性能面板里还有 React 自己的轨道（Performance Tracks）。在 Performance 面板点录制，操作，停止，时间线上会出现两组轨道：
+
+- **Scheduler ⚛**：按优先级分成 Blocking、Transition、Suspense、Idle 几条子轨，每次更新再分成 Update、Render、Commit、Remaining Effects 等阶段。打字、点击触发的更新在 Blocking 里。
+- **Components ⚛**：每个组件渲染花了多久，排成火焰图。开发构建里点一次渲染，还能看到哪些 props 变了。
+
+它的好处是和浏览器自己的主线程、布局、绘制放在同一条时间线上：一次按键里 React 渲染占了多少，样式计算和绘制又占了多少，一眼能看出来。
+
+### 看开发构建还是生产构建
+
+同一个页面，开发构建和生产构建量出来的数字差好几倍。下面是在一台笔记本上用示例页面板读出的 `actualDuration` 中位数，每格是 4～6 次操作，数字取决于机器：
+
+| 构建 | CPU | 打一个字：起始代码 → 参考答案 | 选中一行：起始代码 → 参考答案 |
+| --- | --- | --- | --- |
+| 开发构建 | 不降速 | 35.1 → 0.1 ms | 86.1 → 22.9 ms |
+| 开发构建 | 4 倍降速 | 338.8 → 0.5 ms | 352.1 → 149.6 ms |
+| profiling 构建 | 不降速 | 7.9 → 0.1 ms | 7.4 → 0.6 ms |
+| profiling 构建 | 4 倍降速 | 33.5 → 0.0 ms | 31.3 → 2.3 ms |
+
+渲染的行数在三种构建里完全一样：起始代码每次 3000 行，参考答案打字 0 行、选中 2 行。变的只是耗时。
+
+开发构建慢，是因为它多做了很多事：StrictMode 把组件函数调用两次；开发版本的 `react-dom` 体积接近生产版本的两倍，带着两百多处开发期的检查和警告（生产版本里的 `console.error` 只剩两处）；它还给每个组件的每次渲染往性能面板写一条记录。这些开销也不按比例放大：参考答案选中一行只渲染两行，开发构建里仍要 20 多毫秒，profiling 构建里不到 1 毫秒。
+
+所以两种构建各管一件事：
+
+- **找原因用开发构建**：哪些组件渲染了、为什么渲染，开发构建的信息最全，组件名也是源码里的名字。渲染次数和构建无关，在开发构建里数就够了。
+- **判断值不值得改用生产构建**：「这次按键要花多久、会不会掉帧」只能在生产构建里量，再用 Chrome 性能面板的 CPU 降速模拟用户的设备。官方文档也是这样建议的。上表里，起始代码在开发构建下看起来很卡，在这台机器的生产构建里一次按键不到 8 毫秒；降速 4 倍后到了 33 毫秒，超过一帧，才是真问题。
+
+问题是普通的生产构建测不到耗时：
+
+<Figure
+  name="remedial/r-7-react-profiling/panel-starter-production"
+  alt="示例页渲染面板的截图，标题旁写着生产构建，下方提示「没有收到 onRender：普通生产构建不调用它，只有行数，没有耗时。」表格 7 次提交，渲染的行都是 3000 / 3000（最后一次 3001 / 3001），阶段、actualDuration、baseDuration 三列都是短横线。"
+  caption="图 5　普通生产构建：onRender 一次都没被调用，只剩行组件自己上报的行数"
+/>
+
+`<Profiler>` 的文档写明，profiling 在生产构建里默认关闭。`react-dom` 的生产版本里根本没有调用 `onRender` 的代码，要换成它单独提供的 profiling 版本。`react-dom` 的 `package.json` 在 `exports` 里提供了 `react-dom/profiling` 入口，导出与 `react-dom/client` 相同的 `createRoot`。官方建议在构建时用别名把 `react-dom/client` 换成它，页面代码不用改。本课的 Vite 配置这样写：
+
+```ts file="../../../../lessons/remedial/r-7-react-profiling/dev/vite.config.ts" region="profiling-alias"
+```
+
+别名用正则 `^react-dom\/client$` 只匹配这一个入口，`react-dom` 的其他导入不受影响。用课程提供的脚本构建并启动预览服务器（`vite build` 加 `vite preview`）：
+
+```bash
+node lessons/remedial/r-7-react-profiling/dev/production-build.ts --profiling
+```
+
+去掉 `--profiling` 就是普通生产构建，加 `--mine` 运行 `workspace/R.7` 里自己的代码。profiling 构建在性能面板里也有 Scheduler 轨道；Components 轨道默认只列出 `<Profiler>` 包住的组件，组件名是压缩后的短名（实测看到的是 `fe`、`be` 这样的名字），所以「哪个组件」还是回开发构建里看。普通生产构建两组轨道都没有。
+
+### React Compiler 能替代哪些手工优化
+
+React Compiler 是一个构建时插件，1.0 是它的第一个稳定版本。它支持 React 17 及以上，17、18 要把 `target` 设成对应版本并安装 `react-compiler-runtime`。
+
+它做的事情：
+
+- 只处理组件和 Hook，在里面自动缓存渲染时算出的值、JSX 和回调函数。`memo` 的文档写的是，编译器相当于自动给所有组件加上了 `memo`。
+- 缓存不跨组件共享。真正昂贵、多处都要用的计算，官方建议在 React 之外自己缓存。
+- 遇到违反 React 规则的组件或 Hook，编译器会跳过它，不做优化，应用的其余部分照常编译。违反规则而没被发现时，编译后可能出错。
+
+`eslint-plugin-react-hooks` 的 `recommended-latest` 规则集里有一组从编译器派生的规则（`purity`、`refs`、`immutability`、`static-components` 等），不用编译器也能用，本仓库已经开启。下面的示例用这组规则检查几段代码：
+
+```js file="../../../../lessons/remedial/r-7-react-profiling/examples/compiler-lint.mjs" region="snippets"
+```
+
+```bash
+node examples/compiler-lint.mjs
+```
+
+```text title="运行输出"
+① useCallback 依赖为空，却读了 sessions
+   警告 react-hooks/exhaustive-deps：React Hook useCallback has a missing dependency: 'sessions'. Either include it or remove the dependency array. You can also do a functional update 'setSessions(s => ...)' if you only need 'sessions' in the 'setSessions' call.
+② useCallback 依赖写了 sessions，每次选中都换新函数
+   （没有报告）
+③ 在组件里调用 memo，用在 map 里
+   （没有报告）
+④ 在组件里调用 memo，直接用
+   错误 react-hooks/static-components：Cannot create components during render
+⑤ 渲染时读当前时间
+   错误 react-hooks/purity：Cannot call impure function during render
+⑥ 用 ref 在渲染时数渲染次数
+   错误 react-hooks/refs：Cannot access refs during render
+```
+
+⑤ ⑥ 这类不纯的写法，lint 报出来的正是编译器会跳过的组件。可 ② ③ 这样让 `memo` 失效的写法，lint 一条都不报；③ 和 ④ 是同一个错误，换个位置就报不出来。性能问题靠 lint 发现不了，要靠量。
+
+编译器替代不了的，在这个练习里有四处：
+
+- **回调读了 state**：起始代码的 `select` 直接读 `sessions`，把它映射成新数组。编译器做的是「相当于手写的记忆化」，回调按它用到的值缓存：文档的例子里，`Item` 只在 `onClick` 变了时才重新渲染。`select` 用到了 `sessions`，每次选中 `sessions` 都变，缓存失效，3000 行拿到的 `onSelect` 又是新函数，照样全部重新渲染。和手写 `useCallback(…, [sessions])` 是一回事，要靠函数式更新 `setSessions((current) => …)` 让回调不读 state。依据是 [React Compiler 介绍](https://react.dev/learn/react-compiler/introduction#what-does-react-compiler-do) 里的这段说明，本仓库没装编译器，没有实测编译结果。
+- **数据本身是新的**：起始代码选中时把每个会话都复制成新对象。编译器缓存的是渲染时算出的值，事件处理函数里新建的对象照样是新对象，3000 行的 `session` 都变了，谁来比较都不相等。
+- **state 放在哪个组件**：编译器只给已有的组件加缓存，不会替你把 `title` 移进表单组件。`title` 留在 `SessionPage` 里，打字时 `SessionPage` 自己的 state 变了，它一定会渲染。
+- **被跳过的组件**：不纯的组件不会被优化，先让 lint 干净。
+
+已经写好的 `useMemo`、`useCallback`、`memo`，官方建议原样保留，或者充分测试后再删，删除会改变编译结果；新代码交给编译器，需要精确控制时（比如一个值要作为 effect 的依赖）再手写。
+
+在 Vite 里接入：`@vitejs/plugin-react` 6 有两种方式。一是 `react({ compiler: true })`，用的是编译器的 Rust 移植版 `oxc-transform-react`，README 标为实验性；二是装 `@rolldown/plugin-babel`、`@babel/core`、`babel-plugin-react-compiler`，配置成 `plugins: [react(), babel({ presets: [reactCompilerPreset()] })]`。6 的选项里没有 `babel` 这一项，`react({ babel: { plugins: [...] } })` 这种写法对它不适用。本仓库没有装编译器，这一节不演示编译后的效果；判题只看渲染次数和行为，用编译器写出的代码按同样的标准判。
+
+## 动手写
+
+起始代码的 `SessionPage` 把三份 state 都放在一起，`select` 和 `create` 都是普通函数：
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/starter/src/SessionPage.tsx" region="page-state"
+```
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/starter/src/SessionPage.tsx" region="page-view"
+```
+
+行组件的 props 如下，`onSelect` 由行在点击时调用，参数是这一行的会话 id：
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/solution/src/SessionRow.tsx" region="row-props"
+```
+
+只改 `src/SessionPage.tsx`，其余文件是写好的页面组件和面板。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.7" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（3 条）：
+  ✗ 在新会话标题里打字时，列表里的行一次都不重新渲染
+  ✗ 选中一行时，只重新渲染之前选中的和新选中的两行
+  ✗ 新建会话时，只渲染新加的那一行，已有的行不重新渲染
+
+已满足的要求（3 条）：
+  ✓ 点击一行后，详情显示这个会话，它的未读数清零
+  ✓ 输入标题后按回车或点「新建」，新会话出现在列表最上面，输入框清空
+  ✓ 新建会话、连续切换之后，列表里的会话一个不少，点过的都保持已读
+
+没满足的原因：
+  ✗ 在新会话标题里打字时，列表里的行一次都不重新渲染
+    说明：在标题框里输入「周报」（按键 2 次）后，列表里的行不该重新渲染：标题和列表无关。把标题的 state 移进只包含输入框的组件，或者让行组件跳过 props 没变的渲染
+    期望："没有行重新渲染"
+    实际："80 次行渲染（会话 1、会话 2、会话 3、会话 4……）"
+```
+
+判题渲染 40 个会话，不包 StrictMode，计数口径和示例页一样。功能相关的 3 条已经满足，后面每一步都不能把它们改坏。
+
+### 第 1 步：把标题的 state 移进表单组件
+
+用下面的代码替换起始代码里的整个 `SessionPage` 函数，连同它上面那行「起始版本」的注释。文件里 `// region`、`// endregion` 开头的行是课文引用代码用的标记，可以一起删掉：
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/examples/steps/step1/src/SessionPage.tsx" region="page"
+```
+
+再在文件末尾加上表单组件：
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/examples/steps/step1/src/SessionPage.tsx" region="form"
+```
+
+- `title` 和提交逻辑整个搬进 `NewSessionForm`，`SessionPage` 只留下 `create(title)`，表单提交时把去掉空白的标题交给它。
+- 打字只改 `NewSessionForm` 自己的 state，它的父组件 `SessionPage` 不渲染，列表也就不渲染。
+
+判题结果：6 条中满足 4 条，新满足「在新会话标题里打字时，列表里的行一次都不重新渲染」。
+
+### 第 2 步：给行组件加 memo
+
+把第一行的导入改成 `import { memo, useState, type FormEvent, type ReactElement } from 'react';`，在 `SessionPage` 函数前面加上：
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/examples/steps/step2/src/SessionPage.tsx" region="memo-row"
+```
+
+再把 `sessions.map` 里的 `<SessionRow` 改成 `<MemoSessionRow`。
+
+判题结果：还是 6 条中满足 4 条。没满足的两条，说明里写的仍是 40 行全部重新渲染。用 `pnpm lesson demo R.7 --mine` 打开页面点一个会话，面板上还是 3000 / 3000。对照图 4 的第一个判断：
+
+- `onSelect={select}`：`select` 是组件里声明的普通函数，每次渲染都是新的。
+- `session={session}`：选中时 `sessions.map(... { ...session ... })` 把每个会话都复制成了新对象。
+
+只要有一个 prop 每次都不同，`memo` 就白包了。
+
+### 第 3 步：让 props 在没变时保持同一个引用
+
+把导入改成 `import { memo, useCallback, useState, type FormEvent, type ReactElement } from 'react';`，用下面的代码替换 `select` 函数：
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/solution/src/SessionPage.tsx" region="stable-handlers"
+```
+
+再在 `SessionPage` 函数后面加上 `markRead`：
+
+```tsx file="../../../../lessons/remedial/r-7-react-profiling/solution/src/SessionPage.tsx" region="mark-read"
+```
+
+- `select` 用 `useCallback` 包住，依赖为空，所以每次渲染拿到的都是同一个函数。依赖为空的前提是函数里不读这次渲染的 state：`setSessions` 改用函数式更新，从 `current` 读最新的列表。用 `sessions.map(...)` 而依赖为空，就是过期闭包（R.4 讲过），新建的会话会在下一次点击时消失。
+- `markRead` 只替换未读数真的变了的那一个会话，其余元素原样返回。数组是新的，但 2998 个会话还是原来的对象，`memo` 比较 `session` 时相等。
+- `create` 不用改：它只传给没有 `memo` 的 `NewSessionForm`，每次渲染换一个新函数不影响任何组件跳过渲染。
+
+判题结果：6 条全部满足，新满足的是：
+
+- 选中一行时，只重新渲染之前选中的和新选中的两行
+- 新建会话时，只渲染新加的那一行，已有的行不重新渲染
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 功能相关的 3 条 | 3 / 6 |
+| 第 1 步 | 打字时行不重新渲染 | 4 / 6 |
+| 第 2 步 | 没有新满足的：`onSelect`、`session` 每次都是新的 | 4 / 6 |
+| 第 3 步 | 选中只渲染两行；新建只渲染新的一行 | 6 / 6 |
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo R.7 --mine" />
+
+在浏览器里打开命令输出的地址，打字、点选、新建，面板上的行数应当是 0、2、1。要看生产构建的耗时，运行 profiling 构建：
+
+<Command title="用 profiling 构建运行自己的代码" command="node lessons/remedial/r-7-react-profiling/dev/production-build.ts --profiling --mine" />
+
+<Figure
+  name="remedial/r-7-react-profiling/panel-solution-profiling"
+  alt="示例页渲染面板的截图，标题旁写着生产构建（profiling）。7 次提交：#2 到 #4 是打字，渲染 0 / 3000 行，actualDuration 0.0 到 0.1 毫秒；#5 渲染 2 / 3000（会话 1、会话 5），1.0 毫秒；#6 渲染 2 / 3000（会话 5、会话 9），0.6 毫秒；#7 渲染 0 行；#8 渲染 1 / 3001（新建的会话），0.9 毫秒。baseDuration 一直在 8.5 到 9.8 毫秒。"
+  caption="图 6　参考答案的 profiling 构建：actualDuration 远小于 baseDuration，记忆化起作用了（数字取决于机器）"
+/>
+
+`baseDuration` 一直在 9 毫秒左右，这是整棵树全部重新渲染的估计值；`actualDuration` 只有零点几到一毫秒，差出来的就是被跳过的部分。
+
+## 常见错误
+
+<Callout type="warning" title="加了 memo，选中一行还是整个列表重新渲染">
+  传给行的 `onSelect` 每次渲染都是新函数：组件里声明的普通函数，或者 `onSelect={(id) => select(id)}` 这样的箭头函数。`memo` 比较到这个 prop 就不相等。用 `useCallback` 固定它，并且确认 `session` 也没有每次都被复制。
+</Callout>
+
+<Callout type="warning" title="onSelect 包了 useCallback，选中后还是全部重新渲染">
+  依赖里写了 `sessions` 或 `selectedId`。选中会改这两个值，`useCallback` 就返回一个新函数，所有行又都变了。函数里改用函数式更新 `setSessions((current) => …)`，不读这次渲染的 state，依赖才能为空。lint 不会报这种写法，它的依赖是「完整」的。
+</Callout>
+
+<Callout type="warning" title="选中只渲染两行了，可新建的会话在点击后消失">
+  过期闭包：`useCallback` 依赖为空，函数里却读了 `sessions`，拿到的永远是第一次渲染时的列表。另一种来源是给 `memo` 写了忽略 `onSelect` 的比较函数，没重新渲染的行里留着旧的 `onSelect`。前一种 lint 会给 `exhaustive-deps` 警告，后一种 lint 不报。
+</Callout>
+
+<Callout type="warning" title="onSelect 已经稳定，选中一行时 3000 行仍然全部重新渲染">
+  `markRead` 把每个会话都复制成新对象，比如 `{ ...session, unread: session.id === id ? 0 : session.unread }`。数据变成新对象，`memo` 比较 `session` 时不相等。只替换真的变了的那一个，其余原样返回。
+</Callout>
+
+<Callout type="warning" title="每次操作所有行都被卸载重建">
+  在组件里写了 `const Row = memo(SessionRow)`。每次渲染得到一个新的组件类型，React 认为是另一种组件，旧的整行卸载、新的重新挂载，比不加 `memo` 还慢。`memo` 放在模块顶层。lint 只在直接写 `<Row />` 时报 `static-components`，用在 `map` 里时不报。判题会数行的挂载和卸载，出现这种情况时失败说明写的是「行被卸载后重新挂载」。
+</Callout>
+
+<Callout type="warning" title="新建会话后所有行都重新渲染">
+  `key` 用了数组下标。新会话插在最前面，每一行的下标都加一，React 按下标对应新旧元素，每个位置拿到的都是另一个会话，props 全变了。用会话 id 当 `key`。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`Child` 用 `memo` 包过。父组件每次渲染都写 `<Child style={{ padding: 8 }} />`，父组件重新渲染 3 次，`Child` 渲染几次？"
+  options={['0 次，style 的内容没变', '1 次，第一次之后 memo 记住了', '3 次', '6 次，开发模式下翻倍']}
+  answer={3}
+  explanation="对象字面量每次渲染都是新对象，`Object.is` 比较不相等，memo 每次都判为 props 变了。最容易选的是 0 次：memo 是浅比较引用，不比较对象的内容。把对象提到组件外或用 useMemo 固定，才是 0 次。"
+/>
+
+<Quiz
+  type="single"
+  question="参考答案在 profiling 构建里打一个字，面板显示 `actualDuration` 0.1 ms、`baseDuration` 9.7 ms。这说明什么？"
+  options={['实际只花 0.1 ms；整棵树都重新渲染约要 9.7 ms，多数组件被跳过了', '这次提交一共花了 9.7 ms，其中 0.1 ms 是 React 调度和提交自己的开销', '测量出错了，两个值应该相等', '页面掉帧了：9.7 ms 超过了半帧，用户打字会明显感觉到卡']}
+  answer={1}
+  explanation="`baseDuration` 是不做任何记忆化时把整棵子树重新渲染一遍的估计值，`actualDuration` 是这次实际花的时间，被跳过的组件不计。两者差得越多，记忆化（或状态下移）省下的越多。"
+/>
+
+<Quiz
+  type="single"
+  question="同事说页面在开发模式下一次按键要 35 ms，要求马上优化。要判断这个卡顿值不值得改，应该看哪个数字？"
+  options={['开发构建的 actualDuration，它带着全部检查，最接近用户的真实情况', '普通生产构建里 onRender 报告的耗时', '判题里统计的渲染次数', 'profiling 构建的耗时，并用 CPU 降速模拟用户的设备']}
+  answer={4}
+  explanation="开发构建有 StrictMode 双重调用和大量开发期检查，数字会夸大好几倍，而且不按比例。普通生产构建根本不调用 onRender。渲染次数能说明「多做了什么」，说明不了「多慢」。判断代价要用 profiling 构建，再降速模拟慢设备。"
+/>
+
+<Quiz
+  type="single"
+  question="用普通的 `vite build` 构建后，页面上的 `<Profiler onRender={…}>` 一次都没有调用。原因是什么？"
+  options={['生产构建去掉了 StrictMode，Profiler 靠它的双重渲染计时，跟着失效了', '生产版 react-dom 不调用 onRender，要用别名换成 react-dom/profiling', 'Profiler 只能在开发模式下使用，生产环境没有任何办法测量渲染耗时', 'onRender 每次渲染都是新函数，要先用 useCallback 包起来才会被调用']}
+  answer={2}
+  explanation="profiling 在生产构建里默认关闭。react-dom 单独提供了 profiling 版本（exports 里的 react-dom/profiling），构建时用别名把 react-dom/client 换成它，onRender 就会被调用。生产环境不是不能测，而是要用这个版本。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些情况，用 `memo` 包过的子组件仍会在父组件渲染时重新渲染？"
+  options={['props 里有一个每次渲染都新建的箭头函数', '父组件的 state 变了，但传给它的每个 prop 都是同一个引用', '它读的 Context，Provider 的 value 每次都是新对象', '父组件写的是 `<Card><Avatar /></Card>`，Card 用 memo 包过', '它的兄弟组件重新渲染了']}
+  answer={[1, 3, 4]}
+  explanation="新函数、新的 children 元素都让 props 比较不相等；Context 的 value 变了，memo 拦不住。父组件的 state 变了但 props 都相同，正是 memo 能跳过的情况；兄弟组件渲染与它无关。"
+/>
+
+<Quiz
+  type="single"
+  question="项目开启了 React Compiler。对照本节的练习，下面哪一项仍然要自己改？"
+  options={['给 SessionRow 包 memo，让 props 没变的行跳过渲染', '给 select 包 useCallback，让它在两次渲染之间保持同一个引用', '删掉所有已有的 useMemo、useCallback，全部交给编译器', '选中时只替换变了的那个会话']}
+  answer={4}
+  explanation="编译器相当于给每个组件加 memo，第 1 项它能代劳。第 2 项它也会做，但它按回调用到的值缓存：select 读了 sessions，缓存照样每次失效，要改成函数式更新，这和包不包 useCallback 无关。事件处理函数里新建的对象照样是新对象，数据本身变了谁比较都不相等，所以第 4 项要自己改。已有的 useMemo、useCallback，官方建议保留或测试后再删。"
+/>
+
+<Quiz
+  type="single"
+  question="有人不做状态下移，`title` 留在 `SessionPage` 里，只给行加 `memo` 并稳定 `onSelect`。判题 6 条也全过了。和状态下移相比，差在哪里？"
+  options={['没有差别，两种写法每次按键做的事一样', '每次按键 SessionPage 仍要渲染，并对 3000 行逐个比较 props', '输入框每打一个字都会失去焦点，因为 SessionPage 会被卸载重建', '新建会话后列表顺序会错，因为被 memo 跳过的行拿不到新数据']}
+  answer={2}
+  explanation="判题只查行有没有渲染，memo 让 3000 行都跳过了。可 SessionPage 自己的 state 变了，它每次都要渲染，还要创建 3000 个元素、逐个比较 props。状态下移后 SessionPage 根本不渲染，这些都省了。输入框失焦是组件被重新挂载时才有的问题。"
+/>
+
+## 练习
+
+在 `workspace/R.7/src/SessionPage.tsx` 里按「动手写」修改。判题会检查 6 条要求：
+
+- 在新会话标题里打字时，列表里的行一次都不重新渲染
+- 选中一行时，只重新渲染之前选中的和新选中的两行
+- 新建会话时，只渲染新加的那一行，已有的行不重新渲染
+- 点击一行后，详情显示这个会话，它的未读数清零
+- 输入标题后按回车或点「新建」，新会话出现在列表最上面，输入框清空
+- 新建会话、连续切换之后，列表里的会话一个不少，点过的都保持已读
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.7" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo R.7" />
+
+<Note>判题数的是行组件「提交到页面」的渲染次数，不看耗时，换一台机器结果也一样。不通过时，说明里的「实际」会列出这次重新渲染的行，对照图 4 找是哪个 prop 每次都变了。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 用 `useReducer` 重写 `SessionPage`：选中和新建都写成 action，`onSelect` 怎样保持稳定？`dispatch` 本身需不需要放进依赖？写完用判题验证。
+2. 在 Chrome 性能面板里打开 4 倍 CPU 降速，分别对起始代码的开发构建和 profiling 构建录一次打字，在 Scheduler ⚛ 轨道里比较一次 Blocking 更新的 Render 段有多长。
+
+## 小结
+
+- 先量再改。渲染次数说明多做了什么，耗时说明值不值得改；判题只看次数，次数和机器无关。
+- 找原因用开发构建，组件名和「为什么渲染」都在；评估代价用 profiling 构建加 CPU 降速。普通生产构建不调用 `onRender`。
+- 只有一处用到的 state 放进用它的组件，父组件不渲染，子树就都不渲染，不需要任何记忆化。
+- `memo` 要和稳定的 props 一起用：新对象、新函数、新的 children 元素都会让它白包；读了会变的 Context，它拦不住。
+- 稳定的回调靠「不读这次渲染的 state」：函数式更新加空依赖。数据更新只替换变了的那一项。
+- React Compiler 自动做组件和 Hook 里的记忆化；数据怎么更新、state 放在哪里、不纯的代码，仍然要自己处理。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'React 文档：<Profiler>（onRender 的参数）', href: 'https://react.dev/reference/react/Profiler' },
+    { title: 'React 文档：React Performance Tracks（含 profiling 构建的配置）', href: 'https://react.dev/reference/dev-tools/react-performance-tracks' },
+    { title: 'React 博客：React 19.2（Performance Tracks）', href: 'https://react.dev/blog/2025/10/01/react-19-2' },
+    { title: 'React 文档：memo（什么时候 memo 没用）', href: 'https://react.dev/reference/react/memo#should-you-add-memo-everywhere' },
+    { title: 'React 文档：useMemo（怎样判断一个计算是否昂贵）', href: 'https://react.dev/reference/react/useMemo#how-to-tell-if-a-calculation-is-expensive' },
+    { title: 'React 文档：React Developer Tools', href: 'https://react.dev/learn/react-developer-tools' },
+    { title: 'React 旧博客：Introducing the React Profiler（DevTools Profiler 的用法）', href: 'https://legacy.reactjs.org/blog/2018/09/10/introducing-the-react-profiler.html' },
+    { title: 'React 文档：React Compiler 介绍', href: 'https://react.dev/learn/react-compiler/introduction' },
+    { title: 'React 博客：React Compiler v1.0', href: 'https://react.dev/blog/2025/10/07/react-compiler-1' },
+    { title: 'React 文档：eslint-plugin-react-hooks', href: 'https://react.dev/reference/eslint-plugin-react-hooks' },
+    { title: 'Vite 文档：vite preview', href: 'https://vite.dev/guide/cli#vite-preview' },
+    { title: 'Vite 文档：resolve.alias', href: 'https://vite.dev/config/shared-options#resolve-alias' },
+  ]}
+/>

@@ -1,0 +1,448 @@
+---
+lesson: '1.3'
+language: typescript
+goals:
+  - 说清可读流、可写流、转换流各管什么，用 pipeThrough 和 pipeTo 把它们接成管道
+  - 用 desiredSize 和 pull 说清背压怎么从下游传到上游，用计数验证上游有没有停下
+  - 写出 splitLines：处理任意切法的文字片，认三种换行，空行保留，最后一行不丢
+  - 判断一段读流的代码会不会破坏背压和取消，说出锁和 tee 的代价
+prerequisites:
+  - '1.2'
+---
+
+## 为什么需要
+
+`fetch` 返回的 `response.body` 是一个 `ReadableStream<Uint8Array>`：字节一片一片地到，切点没有任何保证，可能落在一行中间、`\r\n` 中间，甚至一个汉字的 3 个字节中间。模型的流式回复、SSE 事件、日志、按行分隔的 JSON，第一步都是把这些字节变成一行一行的文字。
+
+把字节变成行，最直接的写法是自己写循环：`getReader()`，`while` 读到底，读一片解码一片，放进新的流里。这样写能跑，但有两个看不见的问题。下面是本节示例第二幕的输出：上游能给 10000 段，下游每 100 毫秒才读一行。左边是这种写法，右边是这节课要写的 `lines()`：
+
+| 下游读到第几行 | 自己写循环读：上游被读了几次 | `lines()`：上游被读了几次 |
+| --- | --- | --- |
+| 1 | 5 | 2 |
+| 2 | 10000 | 4 |
+| 3 | 10000 | 4 |
+| 4 | 10000 | 4 |
+| 5 | 10000 | 5 |
+
+自己写的循环不管下游要不要，一口气把上游读完，10000 段全堆在内存里。真实场景里这就是一个几百兆的下载被整个读进内存。第三幕还会看到：下游不要了，自己写的循环收不到取消，上游一直开着，对网络请求来说就是请求一直不结束、数据还在下载。
+
+这节课写 `splitLines()`（文字切成行的转换流）和 `lines()`（字节流 → 行流），用 Web Streams 的管道把背压和取消都接上。1.4 的 SSE 解析器、1.6 的模型事件、1.11 的断线续传都从「一行一行地读」开始。
+
+## 原理
+
+### 三种流和管道
+
+Web Streams 有三种流，浏览器和 Node（18 起全局可用）是同一套接口：
+
+- **可读流** `ReadableStream`：数据从哪来。创建时给一个 source：`start` 开始时调用一次，`pull` 在队列有空位时调用来要更多数据，`cancel` 在读的一方不要了时调用。
+- **可写流** `WritableStream`：数据到哪去。给一个 sink：`write` 处理每一片，`close` 在结束时调用。
+- **转换流** `TransformStream`：一头可写、一头可读。写进 `writable` 的每一片交给 `transform`，处理后用 `controller.enqueue` 放到 `readable` 那头；写的一方结束时调用 `flush`。
+
+`readable.pipeThrough(transform)` 把可读流接到转换流的可写端，返回转换流的可读端，可以接着串；`readable.pipeTo(writable)` 接到终点，返回一个 Promise，全部写完时完成：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/basics.ts" region="pipe"
+```
+
+```bash
+cd lessons/stage-1/1-3-web-streams
+node examples/basics.ts
+```
+
+```text title="运行输出（第 ① 幕）"
+① 写进终点的：WEB STREAMS DEMO
+```
+
+读一个可读流有两种写法：`getReader()` 拿到读者，反复 `await reader.read()`，直到 `done` 为 `true`；或者直接 `for await (const chunk of stream)`。后一种叫异步迭代，Chrome 124、Firefox 110、Safari 27、Node 16.5 起支持。`for await` 循环中途 `break` 或抛错时，流会被取消；不想取消要写 `stream.values({ preventCancel: true })`。
+
+### 锁：一个流同一时刻只有一个读者
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/basics.ts" region="lock"
+```
+
+```text title="运行输出（第 ② 幕）"
+② 锁
+   getReader 之后 locked = true
+   再要一个读者：TypeError
+   releaseLock 之后 locked = false
+   pipeThrough 之后 locked = true，接手的是返回的新流：locked = false
+```
+
+`getReader()` 会锁住流，再要一个读者就抛 `TypeError`；`releaseLock()` 解锁。`pipeThrough` 和 `pipeTo` 在管道期间一直锁着源头，之后只能从它返回的新流读。这是有意的设计：两个读者分着读同一个流，每人只能拿到一部分数据。所以拿到 `response.body` 后，要么交给管道，要么自己读，不能两样都做。
+
+### 背压：desiredSize 和 pull
+
+可读流内部有一个队列。`highWaterMark`（高水位线）是队列里最多想攒几片，`controller.desiredSize` 是「还想要几片」，等于高水位线减去队列里已有的片数。流在两种情况下调用 source 的 `pull` 要数据：`desiredSize` 大于 0（队列还没攒满），或者有读者正在等数据（调用了 `read()` 还没拿到）。两样都不满足时就不再调用，等队列被读走一些、或者有人来读时再说（规则见 Streams 标准的 [ReadableStreamDefaultControllerShouldCallPull](https://streams.spec.whatwg.org/#readable-stream-default-controller-should-call-pull)）。这就是背压（backpressure）：下游消化不了，上游就慢下来。
+
+下面的示例让上游按 `pull` 生产，队列最多攒 2 片；下游每写一片要 100 毫秒：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/backpressure.ts" region="slow-sink"
+```
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/backpressure.ts" region="pull"
+```
+
+```bash
+node examples/backpressure.ts
+```
+
+```text title="运行输出（第 ① 幕）"
+① 上游按 pull 生产：下游要了才给
+[0.00s] 上游第 1 次被拉取，enqueue 之后 desiredSize = 2
+[0.00s] 上游第 2 次被拉取，enqueue 之后 desiredSize = 1
+[0.00s] 上游第 3 次被拉取，enqueue 之后 desiredSize = 0
+[0.10s] 　　下游写完 第 1 片
+[0.10s] 上游第 4 次被拉取，enqueue 之后 desiredSize = 0
+[0.21s] 　　下游写完 第 2 片
+[0.21s] 上游第 5 次被拉取，enqueue 之后 desiredSize = 0
+[0.31s] 　　下游写完 第 3 片
+[0.31s] 上游第 6 次被拉取，enqueue 之后 desiredSize = 0
+[0.41s] 　　下游写完 第 4 片
+[0.51s] 　　下游写完 第 5 片
+[0.62s] 　　下游写完 第 6 片
+```
+
+一开始上游被连着拉取 3 次：第 1 片马上被管道交给下游去写，第 2、3 片填满队列，`desiredSize` 降到 0，上游就停了。之后下游每写完一片，管道从队列里取走一片，上游才被拉取一次。下游慢，上游就跟着慢，队列里始终只有 2 片。
+
+管道之所以知道下游慢，是因为可写流也有自己的队列和 `desiredSize`：下游的 `write` 还没完成，可写流的队列就是满的，`pipeTo` 不再从可读流里取。背压就这样一级一级往上传。
+
+如果上游不看 `desiredSize`，一开始就把数据全塞进队列：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/backpressure.ts" region="push"
+```
+
+```text title="运行输出（第 ② 幕）"
+② 上游不看 desiredSize，一开始就把 1000 片全塞进队列
+[0.00s] 上游塞完了，desiredSize = -998
+[0.10s] 　　下游写完 第 1 片
+[0.21s] 　　下游写完 第 2 片
+[0.31s] 　　下游写完 第 3 片
+[0.35s] 下游写完 3 片时，队列里还积着 996 片
+[0.41s] 　　下游写完 第 4 片
+```
+
+`enqueue` 从不拒绝，`desiredSize` 变成了 -998，1000 片全在内存里等着。背压只是一个信号，上游不理会它就不起作用（取消时正在写的第 4 片会写完）。开头表格里「自己写循环读」的问题也在这里：循环在 `start` 里一口气 `read` 到底，从不看下游要不要。
+
+`pull` 的第二个条件（有读者在等）在 `highWaterMark` 为 0 时最明显：队列一片都不攒，`desiredSize` 一直是 0，只有读者在等时才去拉取：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/backpressure.ts" region="waiting-read"
+```
+
+```text title="运行输出（第 ③ 幕）"
+③ highWaterMark 为 0：队列永远「满」，有读者在等时照样被拉取
+   还没有人读：被拉取 0 次
+   第 1 次 pull，此时 desiredSize = 0
+   第 2 次 pull，此时 desiredSize = 0
+   读了 2 次：被拉取 2 次
+```
+
+没有人读时，一次都不拉取；每 `read()` 一次，拉取一次。管道末端的下游也是这样拉动整条管道的：下游不 `read`，最后一级的队列满了不再往上要，下游一 `read`，又往上拉一片。
+
+<Figure
+  name="stage-1/1-3-web-streams/pipe-backpressure"
+  alt="管道图：从左到右四个方框，body（字节流 ReadableStream）、TextDecoderStream（字节变文字，半个汉字留到下一片）、splitLines()（文字变一行一行，半行留到下一片）、下游 reader（reader.read() 或 for await），相邻两个之间画着两格小队列，数据箭头从左指向右，标注下游每读一次上游才被拉取一次。下面一条从右往左的实线箭头是背压：下游不读了，splitLines 的队列满了，TextDecoderStream 的队列满了，body 不再被 pull。再下面一条从右往左的虚线箭头是取消：下游 cancel('不看了')，一路传到 body，原因不变。"
+  caption="图 1　lines() 的管道：数据从左往右，背压和取消从右往左"
+/>
+
+### 取消一路往上传
+
+管道不只传背压，也传取消。下游调用 `reader.cancel(reason)` 时，转换流把取消转成可写端的错误，`pipeTo` 看到目标出错，就用同一个原因取消源头（除非传了 `preventCancel: true`）。`fetch` 的 body 被取消，这个请求就被中断：HTTP/1.1 下是关掉连接；HTTP/2、HTTP/3 让多个请求共用一条连接，通常只重置这一个请求的流，连接留着给别的请求用。本节示例的第三幕会看到上游收到的原因和下游给的完全一样。
+
+自己写循环读的时候，这条路是断的：新流的 `cancel` 没有转给原来的 reader，上游不知道有人不要了。
+
+### 解码：TextDecoderStream
+
+UTF-8 里一个汉字占 3 个字节，网络分片不管字的边界，一个字的 3 个字节可能被分在两片里。每片单独 `decode`，前一片末尾的半个字和后一片开头的半个字都解不出来，变成替换字符「�」：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/decode.ts" region="decode"
+```
+
+```bash
+node examples/decode.ts
+```
+
+```text title="运行输出"
+字节：6 个，切成 3 片，每片 2 个
+① 每片单独 decode：�����
+② 同一个解码器，decode 时传 { stream: true }：你好
+③ TextDecoderStream：你好
+```
+
+`decode(piece, { stream: true })` 告诉解码器后面还有数据，没解完的字节先留着，和下一片拼起来再解；最后不带参数调用一次 `decode()`，把剩下的交出来。所以要一直用同一个解码器。`TextDecoderStream` 是同一件事的转换流版本：字节写进去，文字读出来，切开的半个字由它自己留着。它在 Chrome 71、Firefox 105、Safari 14.1、Node 18 起可用。后面 1.7 的对话页读模型的流时也要这样解码。
+
+### tee 的代价
+
+`tee()` 把一个流分成两个，两个分支各自能读到全部数据。代价在内存：源头的每一片都要给两个分支各留一份，读得慢的那个分支没读的部分全攒在它的队列里。
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/tee.ts" region="tee"
+```
+
+```text title="运行输出"
+fast 分支读完了 1000 片，上游被拉取 1000 次；slow 分支一片都没读
+slow 分支接着读出 1000 片，上游又被拉取 0 次：这些都是一直积在它队列里的
+```
+
+快的分支读到哪，上游就被拉到哪，慢分支的队列跟着涨，背压在这里不起作用。所以 `tee` 只适合两个分支读得差不多快的场合，比如一份显示、一份同时写缓存。一个分支可能长时间不读时，不要用它。
+
+## 动手写
+
+练习文件是 `src/lines.ts`，有两个函数：`splitLines()` 返回一个转换流，把一段段文字切成一行一行；`lines(body)` 把字节流变成行流。起始代码如下：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/starter/src/lines.ts" region="starter"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.3" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（7 条）：
+  ✗ 按 \n、\r\n、\r 三种换行切开，一行分在几片里时拼成一行
+  ✗ \r\n 被分在两片里时只算一个换行
+  ✗ 空行保留
+  ✗ 最后一行没有换行也输出，结尾的换行不多出空行
+  ✗ 一个汉字的字节被分在两片里，也能正确解码
+  ✗ 下游不读时，上游很快停下，不会被一直读下去
+  ✗ 下游取消时，上游收到取消和原因
+
+没满足的原因：
+  ✗ 按 \n、\r\n、\r 三种换行切开，一行分在几片里时拼成一行
+    说明：三种换行都要认；一行被分在几片里时，要等到换行才算一行，先把前半段留着。输入的几片是 ["甲\n乙\r\n丙\r丁\n"]
+    期望：["甲","乙","丙","丁"]
+    实际：["甲","乙\r","丙\r丁"]
+```
+
+7 条一条都没满足。判题会把同一段文本在每一个位置切开、把汉字的字节在每一个字节处切开，结果都要和不切时一样；背压和取消则数上游被读了几次、看上游的 `cancel` 有没有被调用。
+
+### 第 1 步：留住半行，结束时补上最后一行
+
+用下面的代码替换起始代码里的 `splitLines`（连同它上面那段「起始版本」的注释）：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/steps/step1/src/lines.ts" region="split-lines"
+```
+
+- `buffer` 存着还没遇到换行的半行。每来一片，先拼在它后面，再按 `\n` 切开。
+- 切开后的最后一段后面没有换行，不知道这一行完没完，`pop` 出来放回 `buffer`；其余每段都是完整的一行，包括空字符串（空行）。
+- 文本以 `\n` 结尾时，最后一段是空字符串，正好留在 `buffer` 里，不会多输出一个空行。
+- `flush` 在写的一方结束时调用，这时 `buffer` 里还有内容，就是没有换行结尾的最后一行。
+
+`buffer` 和闭包里的变量放在 `splitLines` 里面、`new TransformStream` 之前：每次调用 `splitLines()` 得到一个新的转换流，各有各的 `buffer`。
+
+判题结果：7 条中满足 2 条，新满足的是：
+
+- 空行保留
+- 最后一行没有换行也输出，结尾的换行不多出空行
+
+### 第 2 步：认 \r\n 和 \r
+
+HTTP 的头部用 `\r\n` 换行，SSE 规范也规定 `\r\n`、`\r`、`\n` 三种都算行尾，服务端用哪种都合规。用下面的代码替换整个 `splitLines`：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/examples/steps/step2/src/lines.ts" region="split-lines"
+```
+
+- 正则 `/\r\n|\r|\n/` 先试 `\r\n`，所以 `\r\n` 只算一个换行。
+- 难点在 `\r\n` 被切在两片之间：上一片以 `\r` 结尾，正则已经把它当成换行切掉了；下一片以 `\n` 开头，如果照常处理，就会多出一个空行。`afterCR` 记住「上一片以 `\r` 结尾」，下一片开头的 `\n` 和它是同一个换行，去掉。
+- 为什么不干脆把末尾的 `\r` 留到下一片再决定：这样也对，但流在 `\r` 处停住、迟迟不来下一片时，这一行就一直出不来。现在的写法遇到 `\r` 立刻输出这一行。
+- 空的一片直接跳过，不改变 `afterCR`：判题会在 `\r` 和 `\n` 之间夹一片空字符串。
+
+下图是三片文字依次到达时，每一步的状态：
+
+<Figure
+  name="stage-1/1-3-web-streams/split-lines-steps"
+  alt="表格图：列依次是收到的一片、拼上 buffer 并去掉和 \r 配对的 \n、输出的行、留下的 buffer、afterCR。第一行：收到 甲\r，处理后是 甲\r，输出 甲，buffer 为空，afterCR 为是。第二行：收到 \n乙\n\n丙，开头的 \n 和上一片的 \r 配对被去掉，处理后是 乙\n\n丙，输出 乙 和空行，buffer 为 丙，afterCR 为否。第三行：收到 丁，拼上 buffer 得到 丙丁，没有输出，buffer 为 丙丁，afterCR 为否。最后一行：流结束调用 flush，buffer 不为空，输出 丙丁。"
+  caption="图 2　splitLines 处理三片文字：\r\n 被分开时只算一个换行，最后一行在 flush 里输出"
+/>
+
+判题结果：7 条中满足 4 条，新满足的是：
+
+- 按 \n、\r\n、\r 三种换行切开，一行分在几片里时拼成一行
+- \r\n 被分在两片里时只算一个换行
+
+### 第 3 步：用管道接起 lines()
+
+用下面的代码替换起始代码里的 `lines`（连同它上面那段「起始版本」的注释）：
+
+```ts file="../../../../lessons/stage-1/1-3-web-streams/solution/src/lines.ts" region="lines"
+```
+
+一行代码，三件事都有了：
+
+- `TextDecoderStream` 处理被切开的汉字。
+- 背压：下游不读，`splitLines` 的可读端队列满了，管道不再往它的可写端写，`TextDecoderStream` 的队列跟着满，最后 `body` 不再被拉取（图 1）。
+- 取消：下游 `cancel(reason)`，管道把同一个原因一路传到 `body`。
+
+判题结果：7 条全部满足。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 7 |
+| 第 1 步 | 空行保留；最后一行没有换行也输出 | 2 / 7 |
+| 第 2 步 | 三种换行；`\r\n` 被分开时只算一个 | 4 / 7 |
+| 第 3 步 | 汉字被切开；背压；取消 | 7 / 7 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.3 --mine" />
+
+示例分三幕：按行切开一段被切成 5 片的 SSE 文本、背压、取消。下面是参考答案的输出：
+
+```text title="pnpm lesson demo 1.3 输出（参考答案）"
+① 按行切开：一段 SSE 文本被切成 5 片，切点落在汉字中间和 \r\n 中间
+  第 1 片：13 个字节
+  第 2 片：9 个字节
+  第 3 片：7 个字节
+  第 4 片：11 个字节
+  第 5 片：14 个字节
+  lines() 读出的每一行（JSON 形式，空行显示为 ""）：
+    "event: delta"
+    "data: 你好"
+    ""
+    ": 心跳"
+    ""
+    "data: [DONE]"
+    ""
+
+② 背压：上游能给 10000 段，下游每 100 毫秒才读一行，一共读 5 行
+  正确的实现：上游只比下游多读几片；一口气读完的实现，读到第 2 行时上游已经被读了 10000 次。
+  下游读了第 1 行 "event: delta"，此时上游一共被读了 2 次
+  下游读了第 2 行 "data: 第 1 段"，此时上游一共被读了 4 次
+  下游读了第 3 行 ""，此时上游一共被读了 4 次
+  下游读了第 4 行 "event: delta"，此时上游一共被读了 4 次
+  下游读了第 5 行 "data: 第 2 段"，此时上游一共被读了 5 次
+
+③ 取消：下游读了 2 行就不要了，调用 cancel("不看了")
+  正确的实现：取消一路传到上游，上游收到同样的原因（对网络请求来说就是中断这个请求）。
+  上游收到取消，原因：不看了
+```
+
+起始代码第一幕的行尾带着 `\r`，「你」字变成了乱码；第二幕读第 2 行时上游已经被读了 10000 次；第三幕上游没有收到取消。
+
+## 常见错误
+
+<Callout type="warning" title="最后一行总是丢">
+  没有写 `flush`，流结束时 `buffer` 里没有换行结尾的最后一行被扔掉了。SSE 和日志通常以换行结尾，测的时候不容易发现，遇到不以换行结尾的服务端才出问题。在 `flush` 里输出非空的 `buffer`。
+</Callout>
+
+<Callout type="warning" title="每一行末尾多了一个看不见的 \r">
+  只按 `\n` 切，服务端用的是 `\r\n`，`\r` 留在了行尾。打印出来看不出来，可是 `line === 'data: [DONE]'` 永远不成立。按 `/\r\n|\r|\n/` 切。
+</Callout>
+
+<Callout type="warning" title="偶尔多出一个空行，换个网络又好了">
+  按 `/\r\n|\r|\n/` 切了，但没有处理 `\r\n` 被切在两片之间：上一片的 `\r` 和下一片的 `\n` 各算了一次换行。只有切点恰好落在 `\r` 和 `\n` 中间时才出现，所以时有时无。用 `afterCR` 记住上一片以 `\r` 结尾。
+</Callout>
+
+<Callout type="warning" title="回复里偶尔出现乱码">
+  每一片字节单独 `new TextDecoder().decode(chunk)`，切在汉字中间的那一片被解成了替换字符。用 `TextDecoderStream`，或者复用同一个 `TextDecoder` 并传 `{ stream: true }`。
+</Callout>
+
+<Callout type="warning" title="下载一个大文件，内存一路涨到几百兆">
+  在新流的 `start` 里写循环，把上游一口气读到底再 `enqueue`，不看下游要不要，背压断了。用 `pipeThrough` 接管道；一定要自己读时，在 `pull` 里每次只读一片。
+</Callout>
+
+<Callout type="warning" title="页面上点了停止，网络面板里的请求还在下载">
+  自己读上游时，新流没有写 `cancel`，或者 `cancel` 里没有调用原来的 `reader.cancel(reason)`，下游的取消传不到上游。用 `pipeThrough`，取消会自动往上传。
+</Callout>
+
+## 自测题
+
+<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`splitLines` 依次收到三片：`'甲\r'`、`'\n乙'`、`'\n'`。正确的输出是？"
+  options={['甲、乙', '甲、空行、乙', '甲\\r、乙', '甲、乙、空行']}
+  answer={1}
+  explanation="第一片末尾的 \r 和第二片开头的 \n 是同一个 \r\n，只算一个换行；最后一片的 \n 结束了「乙」这一行，后面没有内容，不多出空行。选「甲、空行、乙」是把被切开的 \r\n 算成了两个换行。"
+/>
+
+<Quiz
+  type="single"
+  question="一个可读流的 highWaterMark 是 2，现在队列里有 5 片（上游没看 desiredSize 直接 enqueue 的）。`controller.desiredSize` 是多少？"
+  options={['2', '0', '-3', '5']}
+  answer={3}
+  explanation="desiredSize 等于高水位线减去队列里的片数：2 - 5 = -3。它可以是负数，enqueue 不会因此报错，这正说明上游没理会背压。"
+/>
+
+<Quiz
+  type="single"
+  question="拿到 `response.body` 后，先 `const reader = body.getReader()` 读了第一片，接着又调用 `body.pipeThrough(new TextDecoderStream())`。会怎样？"
+  options={['pipeThrough 从第二片开始读，前后衔接', 'pipeThrough 从头重新读一遍', '两边各读到一半的数据', 'pipeThrough 抛出 TypeError：流已经被锁住了']}
+  answer={4}
+  explanation="getReader 会锁住流，锁着的流不能再交给管道或别的读者。要先 reader.releaseLock()，管道才能接手，而且只能接着读剩下的部分。流没有「从头重读」，要两份数据得用 tee。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些写法，在下游不读时能让上游停下来？"
+  options={['body.pipeThrough(new TextDecoderStream()).pipeThrough(splitLines())', '新建 ReadableStream，在 start 里 for await 读完 body 并逐片 enqueue', '新建 ReadableStream，在 start 里 setInterval 每 10 毫秒读一片并 enqueue', '新建 ReadableStream，在 pull 里调用一次 reader.read() 并 enqueue 这一片']}
+  answer={[1, 4]}
+  explanation="pipeThrough 会按下游的需要读；pull 只在队列有空位或有读者在等时才被调用，每次读一片也尊重背压。在 start 里循环读或定时读，都不管 desiredSize，数据一直往队列里堆。"
+/>
+
+<Quiz
+  type="single"
+  question="用 `tee()` 把模型的流分成两份：一份显示在页面上，一份交给一个只在流结束后才开始读的统计函数。回复很长时会怎样？"
+  options={['统计函数读不到前面的数据，只能拿到 tee 之后的部分', '页面显示被拖慢，要等统计函数读完每一片', '整段回复都积在统计那个分支的队列里，直到它开始读', '浏览器自动丢弃统计分支来不及读的数据']}
+  answer={3}
+  explanation="tee 的两个分支都能读到全部数据。显示分支读到哪，上游就被拉到哪，统计分支没读的部分全留在它的队列里，内存跟着回复长度涨。tee 不会拖慢读得快的分支，也不会丢数据。"
+/>
+
+<Quiz
+  type="single"
+  question="用 `for await (const line of lines(body))` 读，读到第 3 行就 `break`。上游的 body 会怎样？"
+  options={['被取消，请求被中断', '什么都不发生，body 继续在后台下载', '流被锁住，之后再也无法读取，但请求保持', '抛出异常，因为流还没读完']}
+  answer={1}
+  explanation="异步迭代中途退出时会取消流，取消沿着管道传到 body，请求被中断。不想取消要用 stream.values({ preventCancel: true })。"
+/>
+
+## 练习
+
+在 `workspace/1.3/src/lines.ts` 里按「动手写」实现 `splitLines` 和 `lines`。判题会检查 7 条要求：
+
+- 按 \n、\r\n、\r 三种换行切开，一行分在几片里时拼成一行
+- \r\n 被分在两片里时只算一个换行
+- 空行保留
+- 最后一行没有换行也输出，结尾的换行不多出空行
+- 一个汉字的字节被分在两片里，也能正确解码
+- 下游不读时，上游很快停下，不会被一直读下去
+- 下游取消时，上游收到取消和原因
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.3" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.3" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值；切行相关的要求会写出是哪几片输入出的错，照着它在脑子里走一遍 `transform`。通过后用 `pnpm lesson demo 1.3 --mine` 对照参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 不用 `pipeThrough`，自己写 `lines()`：新建一个 `ReadableStream`，在 `pull` 里每次 `reader.read()` 一片，用 `TextDecoder` 的 `{ stream: true }` 解码，再交给 `splitLines`。别忘了 `cancel`。还有一点：每次 `pull` 里至少要 `enqueue` 一片或者关闭流，否则流不会再调用 `pull`，读的一方就一直等下去。判题应该照样全部通过。
+2. 写一个 `limitLineLength(max)` 转换流：一行超过 `max` 个字符就抛错。想一想抛错之后，上游的 body 会发生什么，用判题里 `countingSource` 的写法验证。
+
+## 小结
+
+- 可读流是来源，可写流是终点，转换流两头各一个；`pipeThrough` 返回新的可读流，`pipeTo` 接到终点。
+- 一个流同时只有一个读者：`getReader` 和管道都会锁住它。
+- `desiredSize` = 高水位线 − 队列里的片数。`desiredSize` 大于 0 或者有读者在等数据时才调用 `pull`；管道只在下游有空位时才往下写，背压就这样一级级往上传。不看 `desiredSize` 的上游会把数据全堆进内存。
+- 取消也沿管道往上传，原因不变；自己写循环读时，背压和取消都要自己接。
+- 切行要留住半行、认三种换行、处理被切开的 `\r\n`，结束时在 `flush` 里输出最后一行；解码用 `TextDecoderStream`。
+- `tee` 让两个分支都拿到全部数据，读得慢的分支会把没读的数据都留在内存里。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'MDN：Streams API 概念（背压、管道、锁）', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Streams_API/Concepts' },
+    { title: 'MDN：ReadableStream（含异步迭代）', href: 'https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream' },
+    { title: 'MDN：TransformStream', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/TransformStream' },
+    { title: 'MDN：ReadableStream.pipeTo()', href: 'https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream/pipeTo' },
+    { title: 'MDN：ReadableStream.tee()', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/ReadableStream/tee' },
+    { title: 'MDN：TextDecoderStream', href: 'https://developer.mozilla.org/en-US/docs/Web/API/TextDecoderStream' },
+    { title: 'Streams 标准', href: 'https://streams.spec.whatwg.org/' },
+    { title: 'RFC 9113：HTTP/2 的 RST_STREAM（取消单个流，连接保留）', href: 'https://www.rfc-editor.org/rfc/rfc9113.html#section-6.4' },
+    { title: 'HTML 标准：Server-sent events（解析事件流，三种行尾）', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream' },
+    { title: 'Node.js 文档：Web Streams API', href: 'https://nodejs.org/api/webstreams.html' },
+  ]}
+/>

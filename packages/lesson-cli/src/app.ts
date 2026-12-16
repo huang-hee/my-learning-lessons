@@ -4,7 +4,7 @@ import { demo, test } from './commands/run.ts';
 import { reset, start } from './commands/start.ts';
 import type { CliContext } from './context.ts';
 import { CliError, ExitCode, type ExitCodeValue } from './exit-codes.ts';
-import { describeLesson, levenshtein, publishedLessons } from './lessons.ts';
+import { levenshtein, publishedHint, publishedLessons } from './lessons.ts';
 
 interface CommandSpec {
   name: string;
@@ -65,9 +65,7 @@ export function usage(ctx: Pick<CliContext, 'curriculum'>): string {
     '',
   ];
   const published = publishedLessons(ctx.curriculum);
-  if (published.length > 0) {
-    lines.push('已上线的课程：', ...published.map((lesson) => `  ${describeLesson(lesson)}`), '');
-  }
+  lines.push(publishedHint(ctx.curriculum), '');
   lines.push('所有命令都可以加 --verbose：出错时显示详细的错误堆栈。', '');
   lines.push(`例子：pnpm lesson start ${published[0]?.id ?? '1.7'}`);
   return lines.join('\n');

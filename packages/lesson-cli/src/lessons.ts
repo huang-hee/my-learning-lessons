@@ -101,9 +101,15 @@ export function describeLesson(lesson: Lesson): string {
   return `${lesson.id} ${lesson.title}${lesson.status === 'writing' ? '（编写中）' : ''}`;
 }
 
-function publishedHint(curriculum: Curriculum): string {
-  const ids = publishedLessons(curriculum).map((lesson) => lesson.id);
-  return ids.length > 0 ? `已上线的课程：${ids.join('、')}` : '还没有已上线的课程';
+/** 线上路线图：已上线课程的完整列表，与 README「在线阅读」的站点地址一致 */
+export const ROADMAP_URL = 'https://huang-hee.github.io/my-learning-lessons/roadmap/';
+
+/** 已上线课程的提示：只给节数和完整列表在哪，不逐个列出（全部上线后有一百多节） */
+export function publishedHint(curriculum: Curriculum): string {
+  const count = publishedLessons(curriculum).length;
+  return count > 0
+    ? `已上线 ${count} 节，完整列表见 ${ROADMAP_URL} 或 curriculum/curriculum.json`
+    : '还没有已上线的课程';
 }
 
 /**

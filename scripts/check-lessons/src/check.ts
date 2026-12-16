@@ -23,6 +23,36 @@ export interface Check {
 export interface LessonReport {
   lesson: Lesson;
   checks: Check[];
+  /** 这节课判题用了多久（毫秒）；checkLessons 填写 */
+  durationMs?: number;
+}
+
+export interface Shard {
+  /** 第几片，从 1 开始 */
+  index: number;
+  total: number;
+}
+
+/**
+ * 解析 --shard 的写法「第几片/总片数」，如 2/3；写错时返回 undefined。
+ */
+export function parseShard(text: string): Shard | undefined {
+  const match = /^(\d+)\/(\d+)$/.exec(text.trim());
+  if (match === null) return undefined;
+  const index = Number(match[1]);
+  const total = Number(match[2]);
+  if (total < 1 || index < 1 || index > total) return undefined;
+  return { index, total };
+}
+
+/**
+ * 按总表顺序轮流分片：第 i 节（从 0 数）归第 i % total + 1 片。
+ * 各片的课程数最多差 1；同一组课程、同样的片数，每次分法相同；新上线的课自动落进某一片；
+ * 所有片合起来恰好是全部课程，不重不漏。轮流分而不是按段切，相邻（同一阶段、耗时相近）的课会分散到各片。
+ */
+export function shardLessons<T>(lessons: readonly T[], shard: Shard | undefined): T[] {
+  if (shard === undefined) return [...lessons];
+  return lessons.filter((_, position) => position % shard.total === shard.index - 1);
 }
 
 export type Judge = (location: LessonLocation, targetDir: string) => Promise<JudgeOutcome>;
@@ -324,16 +354,21 @@ export async function checkLessons(
   repoRoot: string,
   curriculum: Curriculum,
   runJudge: Judge,
-  options: { jobs?: number; onReport?: (report: LessonReport) => void } = {},
+  options: { jobs?: number; shard?: Shard; onReport?: (report: LessonReport) => void } = {},
 ): Promise<LessonReport[]> {
-  const lessons = curriculum.lessons.filter((lesson) => lesson.status === 'published');
+  const lessons = shardLessons(
+    curriculum.lessons.filter((lesson) => lesson.status === 'published'),
+    options.shard,
+  );
   const reports: (LessonReport | undefined)[] = lessons.map(() => undefined);
   let next = 0;
   const worker = async () => {
     while (next < lessons.length) {
       const index = next;
       next += 1;
+      const started = Date.now();
       const report = await checkLesson(repoRoot, curriculum, lessons[index]!, runJudge);
+      report.durationMs = Date.now() - started;
       reports[index] = report;
       options.onReport?.(report);
     }

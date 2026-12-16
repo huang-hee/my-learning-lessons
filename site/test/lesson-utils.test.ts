@@ -34,6 +34,31 @@ describe('splitInlineCode', () => {
     expect(splitInlineCode('`abort()`')).toEqual([{ text: 'abort()', code: true }]);
     expect(splitInlineCode('')).toEqual([]);
   });
+
+  it('双反引号包住含反引号的代码，两端各去掉一个空格（与 Markdown 一致）', () => {
+    expect(splitInlineCode('模板字面量类型 `` `tool.${string}` `` 按前缀匹配')).toEqual([
+      { text: '模板字面量类型 ', code: false },
+      { text: '`tool.${string}`', code: true },
+      { text: ' 按前缀匹配', code: false },
+    ]);
+    expect(splitInlineCode('``a`b``')).toEqual([{ text: 'a`b', code: true }]);
+  });
+
+  it('结束的反引号个数要与开头相同；不同个数的反引号留在代码里', () => {
+    expect(splitInlineCode('```a``b```')).toEqual([{ text: 'a``b', code: true }]);
+    expect(splitInlineCode('``a` 没有配对')).toEqual([{ text: '``a` 没有配对', code: false }]);
+  });
+
+  it('单反引号的写法不变：代码里的空格原样保留，只有一侧有空格时不去掉', () => {
+    expect(splitInlineCode('` `')).toEqual([{ text: ' ', code: true }]);
+    expect(splitInlineCode('`a `')).toEqual([{ text: 'a ', code: true }]);
+    expect(splitInlineCode('用 `fetch`、`abort()`')).toEqual([
+      { text: '用 ', code: false },
+      { text: 'fetch', code: true },
+      { text: '、', code: false },
+      { text: 'abort()', code: true },
+    ]);
+  });
 });
 
 describe('pathCandidates', () => {

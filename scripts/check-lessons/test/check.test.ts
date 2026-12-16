@@ -9,6 +9,8 @@ import {
   checkLessons,
   compareCaseNames,
   compareSnapshotFiles,
+  parseShard,
+  shardLessons,
   judgeSolution,
   judgeStarter,
   judgeSteps,
@@ -215,5 +217,33 @@ describe('快照文件', () => {
     spawnSync('git', ['init', '-q'], { cwd: lessonDir });
     const inGit = compareSnapshotFiles(location, ['examples/steps/step1'], referenced);
     expect(inGit.ok ? [] : [...inGit.details].sort()).toEqual(expected);
+  });
+});
+
+describe('分片', () => {
+  it('解析「第几片/总片数」，写错时返回 undefined', () => {
+    expect(parseShard('2/3')).toEqual({ index: 2, total: 3 });
+    for (const bad of ['0/3', '4/3', '2', 'a/3', '1/0', '-1/3'])
+      expect(parseShard(bad)).toBeUndefined();
+  });
+
+  it('所有片合起来恰好覆盖全部课程，不重不漏，各片课程数最多差 1；每次分法相同', () => {
+    for (const count of [0, 1, 3, 7, 180]) {
+      const lessons = Array.from({ length: count }, (_, index) => `L${index}`);
+      for (const total of [1, 2, 3, 5]) {
+        const shards = Array.from({ length: total }, (_, index) =>
+          shardLessons(lessons, { index: index + 1, total }),
+        );
+        expect(shards.flat().sort()).toEqual([...lessons].sort());
+        const sizes = shards.map((shard) => shard.length);
+        expect(Math.max(...sizes) - Math.min(...sizes)).toBeLessThanOrEqual(1);
+        expect(shardLessons(lessons, { index: 1, total })).toEqual(shards[0]);
+      }
+    }
+  });
+
+  it('课程比片数少时，有的片分不到课', () => {
+    expect(shardLessons(['L0'], { index: 2, total: 3 })).toEqual([]);
+    expect(shardLessons(['L0', 'L1'], undefined)).toEqual(['L0', 'L1']);
   });
 });

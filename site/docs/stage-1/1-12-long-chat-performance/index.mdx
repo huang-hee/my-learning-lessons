@@ -1,0 +1,526 @@
+---
+lesson: '1.12'
+language: react
+goals:
+  - 判断一个长列表需不需要虚拟化，说清 content-visibility 能省什么、省不了什么
+  - 写出 createHeights：用前缀和记下不定高消息的位置，按滚动位置二分查找
+  - 写出 useVirtualList：只渲染视口和上下缓冲，量出真实高度，上方变高时补偿滚动位置
+  - 写出贴底逻辑：生成时跟着滚到底，用户往上滚之后不再拉回，并提示新消息
+  - 说清虚拟列表的代价：页内查找、选中复制、读屏
+prerequisites:
+  - '1.1'
+  - '1.7'
+---
+
+## 为什么需要
+
+Agent 的会话会很长：一个任务里有几十次工具调用，每次都带参数和结果；用户在同一个会话里来回追问，几天下来就是几千上万条消息。1.7 的对话页把每条消息都渲染出来，消息一多就出问题。
+
+下面是本节示例页在本机 Chrome 里测的一万条消息（开发模式，数字取决于机器）：
+
+| 一万条消息 | DOM 节点 | 首次渲染 | 生成新回复时的帧率 |
+| --- | --- | --- | --- |
+| 全部渲染 | 40001 | 267 毫秒 | 42 帧/秒 |
+| 全部渲染，CPU 降速 4 倍 | 40001 | 1135 毫秒 | 10 帧/秒，最长一次卡顿 303 毫秒 |
+| 虚拟列表 | 47 | 16 毫秒 | 60 帧/秒 |
+| 虚拟列表，CPU 降速 4 倍 | 47 | 23 毫秒 | 60 帧/秒 |
+
+开发者用的电脑很快，全部渲染看起来还行；把 CPU 降速 4 倍模拟一台普通笔记本，生成回复时每秒只剩 10 帧，打字都会卡。
+
+这一节写一个虚拟列表组件 `VirtualList`：不管有多少条消息，只渲染看得见的几十条。消息长什么样由调用方渲染，列表只管位置和滚动。1.14 的对话客户端直接用它显示消息列表。
+
+## 原理
+
+### 先判断需不需要虚拟化
+
+虚拟列表有代价（本节最后讲），先看更简单的办法够不够。CSS 的 `content-visibility: auto` 让屏幕外的元素跳过布局和绘制，元素本身还在 DOM 里：
+
+```css file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/styles.css" lines="112-116"
+```
+
+- `contain-intrinsic-size` 给还没渲染过的元素一个估计高度，否则它们高度为 0，滚动条忽长忽短。前面的 `auto` 表示渲染过一次以后，记住实际高度。
+- MDN 写明，`auto` 跳过的内容仍在 DOM 和无障碍树里，页内查找、Tab 键导航都照常可用。这一点比虚拟列表好。
+- 支持情况（MDN 兼容表）：Chrome 85、Firefox 125 起支持 `content-visibility: auto`；Safari 18 起部分支持，跳过的内容页内查找找不到，Safari 26 起完整支持。
+
+示例页里第三种渲染方式就是它。同样在本机测一万条（数字取决于机器）：
+
+| 一万条消息 | 首次渲染 | 生成新回复时的帧率 |
+| --- | --- | --- |
+| 全部渲染 + content-visibility | 175 毫秒 | 52 帧/秒 |
+| 同上，CPU 降速 4 倍 | 769 毫秒 | 9 帧/秒 |
+
+它省了一部分布局和绘制，但省不了两样东西：DOM 节点还是四万个；每来一片文字，React 还是要把一万条消息比对一遍。生成回复时卡，主要卡在后者。
+
+判断的办法：先在示例页或自己的页面上量。几百条消息什么都不用做；几千条、内容基本不变的，先试 `content-visibility`；上万条、或者经常更新（流式生成就是每秒几十次更新），用虚拟列表。
+
+### 虚拟列表怎么摆放
+
+<Figure
+  name="stage-1/1-12-long-chat-performance/virtual-window"
+  alt="示意图：左边是一万条消息的整个列表，每条估计 80 像素、视口高 600、滚到 8000 时，第 0 到 95 条不渲染只算高度，第 96 到 99 条是上方缓冲，第 100 到 107 条在虚线框表示的视口里，第 108 到 111 条是下方缓冲，第 112 到 9999 条不渲染；左侧数字是每段顶部的位置：0、7680、8000、8640、8960，总高度 800000。右边是计算过程：前缀和表里每条的顶部等于前面所有高度之和；indexAt(8000) 等于 100，在前缀和里二分查找；indexAt(8600) 等于 107；渲染第 96 到 111 条，前后各多 4 条缓冲。"
+  caption="图 1　只渲染视口和上下缓冲，位置靠前缀和算出来"
+/>
+
+- 滚动容器里放一个占位元素，高度是所有消息的总高度，滚动条才和全部渲染时一样长。
+- 每条消息按自己的顶部位置绝对定位。第 i 条的顶部，等于前 i 条的高度之和，这叫前缀和。
+- 滚动时，用「滚动位置落在第几条」算出第一条可见的消息，用「滚动位置加视口高度落在第几条」算出最后一条，前后各多渲染几条作缓冲，快速滚动时不露白。
+- 消息的高度事先不知道，先按估计值算；渲染出来以后量到真实高度，改掉它，它后面所有消息的位置都跟着变。
+
+### 前缀和与二分查找
+
+「滚动位置落在第几条」最直接的写法是从第一条开始逐条累加高度。前缀和存好以后，每条的顶部是递增的，可以二分查找。下面的示例比较两种写法每次查找的耗时：
+
+```js file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/find-index.mjs" region="linear"
+```
+
+```bash
+cd lessons/stage-1/1-12-long-chat-performance
+node examples/find-index.mjs
+```
+
+```text title="运行输出（数字取决于机器）"
+    10000 条：逐条累加每次 3.8 微秒，二分查找每次 0.03 微秒
+   100000 条：逐条累加每次 16.6 微秒，二分查找每次 0.03 微秒
+  1000000 条：逐条累加每次 217.7 微秒，二分查找每次 0.03 微秒
+```
+
+说实话，一万条时逐条累加也只要几微秒，真正的瓶颈是 DOM。二分查找的意义在于同一个组件放到日志、表格这类十万、百万行的场景也能用：一帧只有 16 毫秒，滚动时每帧要查好几次。判题用 20 万条测它。
+
+改了一条消息的高度，它后面所有的前缀和都要重算。本节的做法是不立刻重算，只记下「从第几条开始失效」，等查询用到时再算到需要的位置。测量几乎都发生在视口附近，查询也在视口附近，所以每次只需要重算一小段。
+
+### 滚动锚定：上方变高，画面不跳
+
+往上滚动时，上方缓冲里的消息第一次被渲染、第一次量出真实高度。它比估计的高，下面所有消息的位置都往下移，用户正在读的那一行就跳走了：
+
+<Figure
+  name="stage-1/1-12-long-chat-performance/scroll-anchor"
+  alt="三列对比图，每列是第 97 到 102 条消息和一个虚线框表示的视口，第 100 条是用户正在读的消息。第一列量之前，scrollTop 为 8000，第 100 条在视口顶部。第二列第 98 条量出来高 120，比估计的 80 高了 40，scrollTop 还是 8000，第 100 条在视口里往下跳了 40，用户读到的那一行不见了。第三列量了之后补偿，scrollTop 加 40 变成 8040，视口跟着下移，第 100 条还在视口顶部。下方规则：顶部在视口上沿之上的项变高多少，scrollTop 就加多少；视口里和视口下面的项变高不补偿；同一轮先量的项已经把后面的位置推下去了，比较时视口上沿要加上这一轮攒下的补偿；补偿在新的总高度写进 DOM 之后再加，贴底时不补偿。"
+  caption="图 2　上方的消息变高多少，scrollTop 就加多少"
+/>
+
+浏览器有自带的滚动锚定（CSS 属性 `overflow-anchor`，默认开启）：内容在视口上方变化时，浏览器会自动调整滚动位置。但 CSS Scroll Anchoring 规范列了一组「取消调整」的条件，其中一条是从锚点元素到滚动容器这条路径上，有元素的 `top`、`transform`、尺寸等属性变了。虚拟列表正是靠改 `top` 和总高度来摆放消息，浏览器的调整靠不住。所以本节在滚动容器上设 `overflow-anchor: none` 关掉它，自己补偿，免得两边同时调整。另外按 MDN 兼容表，Safari 从 27 才支持 `overflow-anchor`。
+
+在本机 Chrome 的示例页里实测：从一万条的底部用滚轮往上滚 25 次、每次 300 像素，看某一条消息在屏幕上的位移是不是正好 300 像素。有补偿时最大偏差 0.9 像素；去掉补偿，最大偏差 226 像素（数字取决于机器和消息内容）。
+
+### 贴底与新消息提示
+
+<Figure
+  name="stage-1/1-12-long-chat-performance/follow-state"
+  alt="状态图：起点经「打开会话」进入「贴底」状态，贴底时内容变高、来了新消息都滚到底，scrollTop 由总高度减视口高度推出来。「用户往上滚」时记下当时的条数，进入「不贴底」状态，这时内容变高、来了新消息都不动，新消息计数加一，上方消息变高时补偿 scrollTop。「滚回底部，或点 N 条新消息」回到贴底。下方说明：内容变高时离底部的距离也会变大，用户什么都没做，只按离底部多远判断，生成得快时会误以为用户离开了底部；往下滚到离底部不到几个像素，就算回到了底部。"
+  caption="图 3　贴底还是不贴底，只看用户有没有往上滚"
+/>
+
+- 打开会话时停在最新的消息。之后内容变高（正在生成的消息越来越长）或来了新消息，都滚到底。
+- 用户往上滚，说明他在读上面的内容，这时新内容一来就把他拉回底部，是最让人恼火的体验。离开底部之后不再跟随，在列表下方显示「N 条新消息」，点了才回到底部。
+- 「离开底部」只看用户有没有往上滚，不看离底部多远。原因在图 3 下方：内容变高时离底部的距离也变大，如果此时恰好来了一个滚动事件，按距离判断会误以为用户离开了底部。
+
+### 在 jsdom 里怎么测
+
+判题在 jsdom 里运行，jsdom 不做布局：所有元素的高度都是 0，也没有 `ResizeObserver`。判题给它补了一层假的布局：
+
+- 滚动容器的 `clientHeight` 固定为 600；每条消息的高度由测试决定，通过组件的 `measureItem` 属性交给被测代码。浏览器里不传它，默认用 `getBoundingClientRect().height`。
+- `scrollHeight` 按内联样式算，`scrollTop` 和浏览器一样被限制在内容范围内；滚动位置变了，派发 `scroll` 事件。
+- 假的 `ResizeObserver` 在测试改了消息高度之后通知回调。
+
+所以组件要做到两点：每条消息的外层元素带 `data-index`；量高度一律调用 `measureItem`，不直接读 `offsetHeight`。真实的帧率、浏览器里的滚动锚定，jsdom 测不了，要在示例页上看。
+
+### 虚拟列表的代价
+
+没渲染的消息不在 DOM 里，靠 DOM 工作的浏览器功能都看不到它们：
+
+- **页内查找**（Ctrl+F / ⌘F）只能找到已经渲染的消息。需要搜索历史时，在应用里自己做搜索，跳到对应的消息。
+- **选中复制**：从第 1 条拖到第 100 条选中，中间没渲染的消息复制不出来。可以给每条消息加「复制」按钮，或者提供「复制整段对话」。
+- **读屏软件**只能读到渲染出来的部分。本节给每一项加了 `aria-setsize` 和 `aria-posinset`，告诉读屏软件「这是 10000 条里的第 5001 条」。
+
+`content-visibility: auto` 没有这些代价，这也是先考虑它的原因。
+
+### 成熟的库怎么选
+
+生产项目一般用现成的库，这一节自己写一遍，是为了看清它们在做什么、出了问题知道往哪里查：
+
+- **TanStack Virtual**：只给计算结果、不管渲染（headless），DOM 结构自己写。`estimateSize` 给估计高度，`measureElement` 量真实高度；它的聊天列表文档用 `anchorTo: 'end'` 让往上加载历史和底部变高时位置稳定，用 `followOnAppend` 只在停在底部时跟随新内容。
+- **react-virtuoso**：直接给组件，`followOutput` 控制新内容到来时是否滚到底，`atBottomStateChange` 通知是否在底部，判断底部的阈值 `atBottomThreshold` 默认 4 像素。它另有一个专门做消息列表的包 `@virtuoso.dev/message-list`，按官方说明是商业许可。
+
+选的时候看三点：能不能处理不定高和高度变化；有没有贴底、往上加载历史时保持位置这类聊天场景的支持；许可证是否允许商用。
+
+## 动手写
+
+起始代码把每一条消息都渲染出来：
+
+```tsx file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step1/src/VirtualList.tsx" region="starter"
+```
+
+`createHeights` 已经能用，但每次都从第一条开始逐条累加：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/starter/src/heights.ts" region="starter"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.12" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（7 条）：
+  ✗ 一万条消息时，页面上只渲染可见的几十条
+  ✗ 滚到中间时，渲染的正好是视口里的消息和上下少量缓冲
+  ✗ 上方的消息变高时补偿滚动位置，画面不跳
+  ✗ 打开时停在最新消息，生成新内容时自动贴底
+  ✗ 用户往上滚之后不再被拉回底部，滚回底部后恢复贴底
+  ✗ 不在底部时来了新消息，显示「N 条新消息」，点击回到底部
+  ✗ 按滚动位置找消息是对数级：20 万条里查 5 万次不到 300 毫秒
+
+已满足的要求（1 条）：
+  ✓ 更新一条消息的高度后，后面每一条的位置都跟着变
+```
+
+`Heights` 的接口已经定好，下面分四步改。
+
+### 第 1 步：前缀和加二分查找
+
+把 `src/heights.ts` 里 `// region starter` 那一段换成下面四段。先是存储：每条的高度 `sizes`、前缀和 `offsets`、「前缀和算到第几条为止是对的」`valid`，以及总高度：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/heights.ts" region="create"
+```
+
+`ensure(index)` 把前缀和补算到第 `index` 条。改高度时不重算，只把 `valid` 往前挪：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/heights.ts" region="update"
+```
+
+- 改了第 `index` 条，它自己的顶部不变，从下一条开始失效，所以 `valid` 设成 `index`。
+- 总高度单独维护，加上变化量就行，不用把前缀和算到底。
+- `set` 返回变化量，第 3 步补偿滚动位置要用。
+
+查找：先在已经算好的范围里二分；目标在范围外时，往后补算到越过它为止：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/heights.ts" region="search"
+```
+
+最后返回对外的接口：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/heights.ts" region="api"
+```
+
+判题结果：8 条中满足 2 条，新满足「按滚动位置找消息是对数级：20 万条里查 5 万次不到 300 毫秒」。
+
+### 第 2 步：只渲染可见范围
+
+新建 `src/useVirtualList.ts`，下面各段代码按顺序写进这个文件。先是导入和对外的类型：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" lines="1-2"
+```
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="types"
+```
+
+`atBottom`、`newCount`、`scrollToBottom` 这一步先返回固定值，第 4 步实现。接着是函数开头和状态：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="signature"
+```
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="state"
+```
+
+高度表是一个可变对象，用 `useState` 的初始化函数建一次，之后一直是同一个对象。改了它 React 不知道，所以另有一个 `version`，量到新高度时加一，触发重新渲染。不放在 ref 里，是因为渲染时要读它，而渲染期间读 ref 会被 ESLint 的 React Hooks 规则拦下。
+
+然后在渲染时算出要渲染哪几条：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="total"
+```
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="top"
+```
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="range"
+```
+
+测量：每条消息挂载时量一次；之后内容变了（正在生成的消息变长、图片加载完），由 `ResizeObserver` 通知再量：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="measure"
+```
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="observe"
+```
+
+- `measureRef` 是一个 ref 回调，React 19 起它可以返回清理函数，元素卸载时断开观察。
+- 它用 `useCallback` 保持引用不变。引用一变，React 会对每条消息先调用旧回调的清理、再调用新回调，等于全部重量一遍。
+- 下标从元素的 `data-index` 属性读，所有消息共用一个回调。
+
+滚动容器：挂上时读一次视口高度，窗口大小变了再读；滚动时记下位置：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="container"
+```
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="scroll"
+```
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step2/src/useVirtualList.ts" region="return"
+```
+
+再改 `src/VirtualList.tsx`。导入换成：
+
+```tsx file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/VirtualList.tsx" lines="1-2"
+```
+
+把 `// region starter` 那一段换成下面两段：
+
+```tsx file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/VirtualList.tsx" region="component"
+```
+
+```tsx file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/VirtualList.tsx" region="render"
+```
+
+- 容器里只有一个子元素，高度是总高度；每条消息绝对定位在算好的位置上。
+- 容器设 `overflowAnchor: 'none'`，关掉浏览器自带的滚动锚定，原因见原理部分。
+- `tabIndex={0}` 让键盘用户能把焦点放到列表上，用方向键和翻页键滚动。
+- 「N 条新消息」按钮这一步先写好，`newCount` 一直是 0，不会显示。
+
+判题结果：8 条中满足 4 条，新满足的是：
+
+- 一万条消息时，页面上只渲染可见的几十条
+- 滚到中间时，渲染的正好是视口里的消息和上下少量缓冲
+
+### 第 3 步：滚动锚定
+
+导入加上 `useLayoutEffect`：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step3/src/useVirtualList.ts" lines="1"
+```
+
+在 `const containerRef = useRef<HTMLElement | null>(null);` 这一行后面加一个 ref，攒着还没加到 `scrollTop` 上的补偿：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step3/src/useVirtualList.ts" region="anchor-state"
+```
+
+把 `const measure = useCallback(…)` 整个换成下面的样子：测量时先判断这一条在不在视口上沿之上，在的话把变化量攒起来：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step3/src/useVirtualList.ts" region="measure"
+```
+
+- 先判断位置，再改高度：判断的是这一条原来的位置。
+- 一次提交里往往要量好几条，先量的已经把后面的位置推下去了。所以视口上沿要加上这一轮已经攒下的补偿，否则后量的几条会被误判成「在视口里」，补偿少一截。
+
+补偿在新的总高度写进 DOM 之后再加。在 `function onScroll()` 前面加上：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/examples/steps/step3/src/useVirtualList.ts" region="sync-scroll"
+```
+
+为什么不在测量回调里直接改 `scrollTop`：那时占位元素的高度还是旧的总高度，浏览器会把 `scrollTop` 限制在「旧的总高度减视口高度」以内。离底部还远时没有影响；靠近底部时，当前位置加上补偿会超过这个上限，补偿就被截掉一截。`useLayoutEffect` 在 React 把新的总高度写进 DOM 之后、浏览器绘制之前执行，这时再改，既不会被截，用户也看不到中间那一帧。
+
+判题结果：8 条中满足 5 条，新满足「上方的消息变高时补偿滚动位置，画面不跳」。
+
+### 第 4 步：贴底和新消息提示
+
+在 `const defaultMeasure = …` 这一行前面（对外的类型定义后面）加上判断「到底了」的阈值：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/useVirtualList.ts" region="threshold"
+```
+
+在 `const pendingShiftRef = useRef(0);` 这一行后面加上贴底用的状态：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/useVirtualList.ts" region="follow-state"
+```
+
+贴底时，滚动位置不用等滚动事件，直接由总高度推出来。把 `const top = scrollTop;` 这一行换成：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/useVirtualList.ts" region="top"
+```
+
+贴底时不补偿，直接滚到底。把 `const measure = useCallback(…)` 再整个换一次，攒补偿之前多判断一下是否贴底：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/useVirtualList.ts" region="measure"
+```
+
+把第 3 步加的 `useLayoutEffect(…)` 整个换成：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/useVirtualList.ts" region="sync-scroll"
+```
+
+滚动事件里判断用户有没有离开底部。把 `function onScroll()` 整个换成下面两个函数：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/useVirtualList.ts" region="scroll"
+```
+
+- 往上滚就离开底部；到了离底部不到 8 像素的地方，就算回到了底部。
+- 离开底部的那一刻记下当时的条数，之后多出来的就是新消息。
+- `following` 改的时候同时改 `followingRef`：测量回调是 `useCallback` 建的，读 state 会读到旧值。
+
+最后，把函数末尾的 `return { … };` 换成真正的值（代码块里最后的 `}` 是函数本身的结尾）：
+
+```ts file="../../../../lessons/stage-1/1-12-long-chat-performance/solution/src/useVirtualList.ts" region="return"
+```
+
+判题结果：8 条全部满足，新满足的是：
+
+- 打开时停在最新消息，生成新内容时自动贴底
+- 用户往上滚之后不再被拉回底部，滚回底部后恢复贴底
+- 不在底部时来了新消息，显示「N 条新消息」，点击回到底部
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 更新高度后位置跟着变 | 1 / 8 |
+| 第 1 步 | 按滚动位置查找是对数级 | 2 / 8 |
+| 第 2 步 | 一万条只渲染几十条；滚到中间渲染对应的消息 | 4 / 8 |
+| 第 3 步 | 上方变高时补偿滚动位置 | 5 / 8 |
+| 第 4 步 | 贴底；往上滚后不拉回；新消息提示 | 8 / 8 |
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 1.12 --mine" />
+
+示例页顶部可以切换渲染方式（虚拟列表、全部渲染、全部渲染加 `content-visibility`）和条数，并显示列表里的 DOM 节点数、帧率和首次渲染的耗时。「开始生成」在末尾逐字生成一条长回复，可以试贴底：生成时往上滚，新内容不会把你拉回去；「追加一条」配合往上滚，能看到「N 条新消息」；「滚动测试」从当前位置往上匀速滚 3 秒，报告平均帧率和最长的一帧。要模拟慢一些的电脑，在 Chrome 开发者工具的 Performance 面板里把 CPU 设成降速 4 倍。
+
+## 常见错误
+
+<Callout type="warning" title="往上滚动时画面一跳一跳的">
+  上方的消息第一次量出真实高度，比估计的高，没有补偿滚动位置。顶部在视口上沿之上的消息变高多少，`scrollTop` 就加多少。
+</Callout>
+
+<Callout type="warning" title="正在读的消息变长时，画面也被往下挪了">
+  不管变高的消息在哪里都补偿了。只有顶部在视口上沿之上的消息才补偿；视口里和视口下面的消息变高，不动 `scrollTop`。
+</Callout>
+
+<Callout type="warning" title="往上滚得快时，画面还是会跳一小段">
+  同一轮量了好几条，判断「在不在视口之上」时只用了 DOM 上的 `scrollTop`，没算这一轮已经攒下的补偿，后量的几条被误判成在视口里。比较时视口上沿用 `scrollTop` 加上已攒下的补偿。
+</Callout>
+
+<Callout type="warning" title="往上翻历史时被拉回底部，或者滚回底部后不再跟随">
+  贴底状态没有跟着用户的滚动更新：只在打开时设成贴底，往上滚后没有关掉；或者关掉以后，滚回底部时没有重新打开。每个滚动事件都要重新判断。
+</Callout>
+
+<Callout type="warning" title="「N 条新消息」的数字比实际多">
+  新消息从打开会话时开始数，而不是从离开底部那一刻开始数。离开底部时记下当时的条数，提示的是之后多出来的条数。
+</Callout>
+
+<Callout type="warning" title="生成得快时，偶尔突然不再贴底，还冒出「新消息」提示">
+  按「离底部超过几个像素」判断用户离开了底部。最后一条刚变高、还没滚到底时来了一次滚动事件，离底部的距离已经变大，被误当成用户往上滚了。离开底部只看滚动位置有没有变小，回到底部才看距离。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个会话有一万条消息，给每条消息加上 `content-visibility: auto` 之后，下面哪一项基本不会改善？"
+  options={['屏幕外消息的布局和绘制', '打开页面时，浏览器要给全部一万条消息计算布局和绘制的耗时', '每来一片文字时 React 比对一万条消息的耗时', '屏幕外代码块和长段落的绘制']}
+  answer={3}
+  explanation="content-visibility 让浏览器跳过屏幕外元素的布局和绘制，打开时也能省一部分；但元素都还在 DOM 里，React 每次更新仍要比对全部消息，生成回复时卡主要卡在这里。"
+/>
+
+<Quiz
+  type="single"
+  question="5 条消息的高度依次是 80、120、80、200、80，下标从 0 数。滚动位置是 250 时，`indexAt(250)` 返回几？"
+  options={['2', '1', '3', '4']}
+  answer={1}
+  explanation="前缀和是 0、80、200、280、480，表示每条的顶部。250 在 200 和 280 之间，落在顶部为 200 的那一条，下标是 2。容易错选 1 或 3：200 是下标 0、1 两条的高度之和，它是下标 2 的顶部；下标 3 的顶部是 280。"
+/>
+
+<Quiz
+  type="single"
+  question="用户停在第 100 条附近，第 97 条（在视口上方）量出来比估计高了 40，同一轮里第 103 条（在视口里）也高了 60。`scrollTop` 应该怎么改？"
+  options={['加 100', '加 40', '加 60', '不改']}
+  answer={2}
+  explanation="只有视口上方的消息变高会把正在读的内容往下推，所以只补偿第 97 条的 40。第 103 条在视口里，它变高只影响它下面的内容。"
+/>
+
+<Quiz
+  type="single"
+  question="为什么补偿滚动位置放在 `useLayoutEffect` 里做，而不是在测量回调里直接改 `scrollTop`？"
+  options={[
+    '测量回调里不能访问 DOM',
+    '测量回调执行时，占位元素还是旧的总高度，scrollTop 会被浏览器限制在旧的最大值以内',
+    'useLayoutEffect 在测量回调之前执行，能赶在 React 改 DOM 之前先把滚动位置改好',
+    'React 不允许在 ref 回调里修改 DOM 属性，改了会在下一次渲染时被覆盖回去',
+  ]}
+  answer={2}
+  explanation="scrollTop 不能超过「内容高度减视口高度」。测量回调执行时，新的总高度还没写进 DOM，靠近底部时补偿会被截掉。useLayoutEffect 在 DOM 更新之后、绘制之前执行，这时改既不会被截，也不会被用户看到。它比 ref 回调晚执行，不是更早。"
+/>
+
+<Quiz
+  type="single"
+  question="模型正在快速生成回复，列表贴着底部。某一刻最后一条消息变高了 300 像素，新的高度已经量到、还没滚到底，这时来了一个滚动事件。如果用「离底部超过 8 像素就算离开底部」来判断，会怎样？"
+  options={[
+    '没有影响：下一帧内容就会被滚到底，用户感觉不到区别',
+    '会把这 300 像素当成上方的消息变高，补偿滚动位置，画面往下跳一下',
+    '会误以为用户离开了底部，之后不再跟随，还冒出新消息提示',
+    '会抛出错误',
+  ]}
+  answer={3}
+  explanation="内容变高时离底部的距离也变大，用户什么都没做。按距离判断会把这种情况当成用户往上滚了。所以离开底部只看「往上滚」，回到底部才看距离。补偿只针对视口上方的消息，最后一条在底部，不会触发补偿。"
+/>
+
+<Quiz
+  type="multi"
+  question="一万条消息用本节的 VirtualList 显示，下面哪些功能会受影响？"
+  options={['用 Ctrl+F 查找很早以前的一条消息', '从第 1 条拖到第 100 条选中后复制', '在输入框里打字', '读屏软件读出列表的条数和当前位置', '点击消息里的链接']}
+  answer={[1, 2]}
+  explanation="没渲染的消息不在 DOM 里，页内查找找不到，跨越它们的选中也复制不出来。读屏软件的条数和位置可以用 aria-setsize、aria-posinset 告诉它，本节已经加上；输入和点击渲染出来的链接不受影响。"
+/>
+
+<Quiz
+  type="single"
+  question="为什么每条消息量高度时调用 `measureItem(element)`，而不是直接读 `element.offsetHeight`？"
+  options={[
+    'offsetHeight 在浏览器里不准',
+    'jsdom 不做布局，元素高度都是 0，判题要通过 measureItem 注入高度',
+    'measureItem 会缓存量过的高度，比每次读 offsetHeight 快，也不会触发强制布局',
+    'React 不允许读 offsetHeight',
+  ]}
+  answer={2}
+  explanation="浏览器里 measureItem 默认就是读 getBoundingClientRect().height。把「怎么量」做成可注入的参数，判题才能在没有布局的 jsdom 里给出指定的高度。它不缓存任何东西，和速度无关。"
+/>
+
+## 练习
+
+在 `workspace/1.12/src/` 里按「动手写」实现 `heights.ts`、`useVirtualList.ts` 和 `VirtualList.tsx`。判题会检查 8 条要求：
+
+- 一万条消息时，页面上只渲染可见的几十条
+- 滚到中间时，渲染的正好是视口里的消息和上下少量缓冲
+- 上方的消息变高时补偿滚动位置，画面不跳
+- 打开时停在最新消息，生成新内容时自动贴底
+- 用户往上滚之后不再被拉回底部，滚回底部后恢复贴底
+- 不在底部时来了新消息，显示「N 条新消息」，点击回到底部
+- 按滚动位置找消息是对数级：20 万条里查 5 万次不到 300 毫秒
+- 更新一条消息的高度后，后面每一条的位置都跟着变
+
+<Command step={1} title="开始练习" command="pnpm lesson start 1.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 1.12" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 1.12" />
+
+<Note>「对数级」那一条要等真实时间：20 万条里随机查 5 万次，参考答案在本机用不到 30 毫秒，上限留了 10 倍以上的余量；逐条累加的写法查几千次就会超时，判题提前结束，不会等它跑完。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `useLayoutEffect` 里 `container.scrollTop += pendingShiftRef.current;` 这一行注释掉，在示例页里从底部快速往上滚，看画面怎么跳；再恢复它对比。
+2. 往上滚到顶时加载更早的消息，它们插在列表最前面。想一想：按下标存的高度表要怎么挪？用户正在读的那条消息怎么保持不动？
+
+## 小结
+
+- 先量再决定：几百条不用管；几千条、内容基本不变的先试 `content-visibility: auto`；上万条或者频繁更新的用虚拟列表。
+- 虚拟列表只渲染视口和上下缓冲。每条的位置是前缀和，按滚动位置找第几条用二分查找。
+- 没量过的消息按估计高度算，渲染出来再量；改了一条，它后面的位置都要重算，可以等用到时再算。
+- 视口上方的消息变高多少，`scrollTop` 就加多少，在新的总高度写进 DOM 之后再加。浏览器自带的滚动锚定在这里靠不住，关掉它。
+- 贴底时内容一变就滚到底；只有用户往上滚才离开底部，离开后提示新消息。
+- 虚拟列表让页内查找、跨消息复制和读屏变差，需要额外补偿。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'MDN：content-visibility', href: 'https://developer.mozilla.org/zh-CN/docs/Web/CSS/content-visibility' },
+    { title: 'web.dev：content-visibility 提升渲染性能', href: 'https://web.dev/articles/content-visibility' },
+    { title: 'MDN：overflow-anchor', href: 'https://developer.mozilla.org/zh-CN/docs/Web/CSS/overflow-anchor' },
+    { title: 'CSS Scroll Anchoring 规范（锚点选择和取消调整的条件）', href: 'https://drafts.csswg.org/css-scroll-anchoring/' },
+    { title: 'MDN：ResizeObserver', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/ResizeObserver' },
+    { title: 'MDN：Element.scrollTop', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Element/scrollTop' },
+    { title: 'TanStack Virtual 文档：聊天列表（anchorTo、followOnAppend）', href: 'https://tanstack.com/virtual/latest/docs/chat' },
+    { title: 'TanStack Virtual 文档：Virtualizer', href: 'https://tanstack.com/virtual/latest/docs/api/virtualizer' },
+    { title: 'react-virtuoso 文档：Virtuoso 组件', href: 'https://virtuoso.dev/react-virtuoso/api-reference/virtuoso/' },
+    { title: 'Chrome 开发者工具：Performance 面板（CPU 降速）', href: 'https://developer.chrome.com/docs/devtools/performance/reference' },
+  ]}
+/>

@@ -1,0 +1,486 @@
+---
+lesson: 'R.6'
+language: react
+goals:
+  - 说清延后值和过渡是「可以被打断的低优先级渲染」，和防抖差在哪里，为什么救不了单次就很慢的渲染
+  - 判断组件挂起时 React 会显示占位还是保留旧画面：看更新紧不紧急，看 Suspense 边界是不是新挂载的
+  - 写出按关键词缓存 Promise 的读取函数，说清不缓存时为什么会请求个不停，失败的 Promise 为什么不能一失败就移出缓存
+  - 说清服务端流式渲染里外壳和占位怎么先到、内容怎么靠内联脚本替换，和模型文字流有什么区别
+  - 写出不卡输入的搜索框：useDeferredValue 让列表落后于输入，配合 memo 生效，旧结果变暗并提示「结果正在更新」
+prerequisites:
+  - 'R.3'
+  - 'R.4'
+---
+
+## 为什么需要
+
+0.4 React 自测里「Suspense 与并发」那类题错了，从这里补。最常见的两种错法：把 `useDeferredValue`、`startTransition` 当成 React 版的防抖；以为用了 Suspense，换个关键词就一定会闪一下「加载中」。这两种理解都会让你写出卡顿或者闪烁的界面，还以为是 React 的问题。
+
+拿一个 Agent 产品里常见的搜索框来说：输入关键词，下面列出远程返回的建议，列表很长、每条还要高亮和排版，渲染一次要一两百毫秒。最直接的写法会同时出三个问题：
+
+- 打字跟不上手。每按一个键，都要等整个列表渲染完，输入框才显示刚打的字。
+- 每换一个关键词，列表先变成「正在加载」，新结果到了再出来，整块一闪一闪。
+- 先发的请求后回来，旧关键词的结果盖掉了新关键词的结果。
+
+这一节用 Suspense 和 `use` 读取建议，用 `useDeferredValue` 让列表落后于输入，把三个问题都去掉。手写的 Promise 缓存在 5.4 会换成请求缓存库，这一节先弄清楚它为什么必须存在。怎么用 Profiler 找出慢在哪里、`memo` 什么时候没用，在 [R.7 React 性能定位](/remedial/r-7-react-profiling/) 讲。
+
+## 原理
+
+### 延后值是可以被打断的后台渲染，不是防抖
+
+同一个慢列表（200 条，每条渲染 1 毫秒），同一串按键（每 50 毫秒按一个，打出 suspense），换五种写法，量两个数：按键之后多久输入框才显示新字，列表一共渲染了几次。示例在 Node 里用 jsdom 渲染真实的 React 组件，派发真实的输入事件：
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/typing-lag.mjs" region="slow-list"
+```
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/typing-lag.mjs" region="pages"
+```
+
+```bash
+cd lessons/remedial/r-6-suspense-concurrent
+node examples/typing-lag.mjs
+```
+
+```text title="运行输出（数字取决于机器）"
+① 列表直接用输入值
+   按键到输入框更新：平均 747 毫秒，最长 1281 毫秒
+   列表提交了 8 次（8 次按键）：s、su、sus、susp、suspe、suspen、suspens、suspense
+   最后一次按键到列表显示「suspense」：1281 毫秒
+② 防抖 300 毫秒
+   按键到输入框更新：平均 2 毫秒，最长 2 毫秒
+   列表提交了 1 次（8 次按键）：suspense
+   最后一次按键到列表显示「suspense」：511 毫秒
+③ 延后值，列表用 memo 包住
+   按键到输入框更新：平均 2 毫秒，最长 3 毫秒
+   列表提交了 1 次（8 次按键）：suspense
+   最后一次按键到列表显示「suspense」：206 毫秒
+④ 延后值，列表没有 memo
+   按键到输入框更新：平均 738 毫秒，最长 1273 毫秒
+   列表提交了 9 次（8 次按键）：（空）、（空）、（空）、（空）、（空）、（空）、（空）、（空）、suspense
+   最后一次按键到列表显示「suspense」：1482 毫秒
+⑤ 延后值，但慢在一个组件里
+   按键到输入框更新：平均 77 毫秒，最长 153 毫秒
+   列表提交了 1 次（8 次按键）：suspense
+   最后一次按键到列表显示「suspense」：253 毫秒
+```
+
+<Figure
+  name="remedial/r-6-suspense-concurrent/render-timeline"
+  alt="时间图：每 50 毫秒按一个键（r、re、rea），列表渲染一次 200 毫秒，三行对比。① 直接用输入值：三段 200 毫秒的红色紧急渲染首尾相接，每段都包含输入框和列表，按下 rea 之后 500 毫秒输入框才显示 rea。② 防抖 300 毫秒：每次按键只有一条很短的蓝色紧急渲染更新输入框，最后一次按键后等定时器 300 毫秒，再用一段 200 毫秒的红色紧急渲染画出列表，这期间按键也要排队。③ 延后值：每次按键同样只有很短的紧急渲染，r 和 re 的后台渲染刚开始就被下一次按键打断并丢弃，rea 的绿色后台渲染跑完 200 毫秒，按下 rea 后约 200 毫秒列表追上，输入框一直不等。"
+  caption="图 1　连按三个键时，三种写法各在什么时候渲染"
+/>
+
+① 是问题本身。输入事件里的 `setQuery` 是紧急更新，React 要一口气把这次渲染做完才能处理下一个按键。列表在同一次渲染里，200 毫秒的列表就让每次按键多等 200 毫秒，按键还会排队，越打越落后。
+
+② 防抖让输入框不卡了，代价有两个。第一，停下来之前列表根本不渲染新结果，停下来以后还要先等满 300 毫秒。这个数字是写死的，机器快的时候白等，机器慢的时候又可能不够。第二，定时器到点后的那次 `setState` 仍然是紧急更新，列表那 200 毫秒照样一口气渲染完，这期间按下的键照样排队，只是卡顿挪到了停顿之后。
+
+③ 是延后值。`useDeferredValue(query)` 在紧急渲染里返回上一次的值，同时安排一次低优先级的后台渲染，在那次渲染里才返回新值。两点决定了它和防抖不同：
+
+- **不等时间，等空闲。** 紧急渲染一提交，后台渲染马上开始，机器越快追得越快。③ 在最后一次按键后 206 毫秒就显示了结果，正好是列表渲染一次的时间；② 要 511 毫秒。
+- **能被打断。** 后台渲染每处理完一个组件就看一眼时间，连续干了约 5 毫秒就把主线程让出来。这时来了新的按键，React 先处理按键的紧急渲染，原来那次后台渲染作废，用最新的值重新开始。所以 ③ 列表只提交了 1 次，中间 7 个值的后台渲染都被丢掉了。
+
+`startTransition` 是同一套机制：放进去的 `setState` 产生的就是这种低优先级渲染。区别只在入口：`useDeferredValue` 拿一个值，`startTransition` 包住一次更新。
+
+④ 说明延后值要配 `memo` 才有用。紧急渲染时，父组件照常重新渲染，传给列表的还是旧值。列表没有 `memo` 的话，React 不知道它可以跳过，每次按键都会用旧值把 200 条重新渲染一遍，输出里那 8 次「（空）」就是这么来的，卡顿和 ① 一样。用 `memo` 包住以后，props 没变，紧急渲染直接跳过整个列表。React 文档在 [useDeferredValue 的注意事项](https://react.dev/reference/react/useDeferredValue#deferring-re-rendering-for-a-part-of-the-ui) 里专门写了这一点。
+
+⑤ 说明它救不了单次就很慢的渲染。同样 200 毫秒，这次全在一个组件里。React 只能在两个组件之间停下来，不能在一个组件执行到一半时停下来，于是后台渲染一旦开始处理这个组件，按键就得等它跑完，最长等了 153 毫秒。这种情况要先让单次渲染变快：把计算拆开或者挪出渲染（R.7 讲怎么量），列表太长就只渲染看得见的部分（1.12 讲虚拟列表）。
+
+### 挂起之后：显示占位，还是保留旧画面
+
+`use` 读到一个还没完成的 Promise 时，组件挂起，React 去找外面最近的 `<Suspense>`。找到以后是换成占位，还是保持原样，取决于两件事。下面的示例每一幕都从「已经显示了 a 的结果」开始，输入 ab，新数据 100 毫秒后才到：
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/fallback-or-stale.mjs" region="scenes"
+```
+
+```bash
+node examples/fallback-or-stale.mjs
+```
+
+```text title="运行输出（第 ①～④ 幕）"
+① 紧急更新：列表直接用输入值
+   输入 ab 后 10 毫秒：输入框「ab」，显示占位「正在加载」，列表「a 建议」（被 display: none 藏起来）
+   ab 的数据到了以后：输入框「ab」，列表「ab 建议」
+② 延后值：列表用 useDeferredValue 的值
+   输入 ab 后 10 毫秒：输入框「ab」，列表「a 建议」
+   ab 的数据到了以后：输入框「ab」，列表「ab 建议」
+③ 过渡：setQuery 整个放进 startTransition
+   输入 ab 后 10 毫秒：输入框「a」，列表「a 建议」
+   ab 的数据到了以后：输入框「ab」，列表「ab 建议」
+④ 延后值，但 Suspense 的 key 跟着关键词变
+   输入 ab 后 10 毫秒：输入框「ab」，显示占位「正在加载」，没有列表
+   ab 的数据到了以后：输入框「ab」，列表「ab 建议」
+```
+
+<Figure
+  name="remedial/r-6-suspense-concurrent/fallback-or-stale"
+  alt="流程图：组件挂起（use 读到的 Promise 还没完成）后先问「这次渲染是紧急更新吗」，是则显示占位，已显示的内容被 display: none 藏起来；否（过渡、延后值）再问「最近的 Suspense 边界是这次新挂载的吗」，是（第一次出现，或者 key 变了）则这个新边界显示占位；否（已经显示过内容）则保留旧画面，这次渲染先不提交，数据到了再提交，这条是延后值列表走的路径，用粗线标出。右侧说明：保留旧画面期间整个更新都停在旧画面，放进过渡的 setQuery 连输入框也停在旧值；要提示「结果正在更新」看 isPending 或者比较 query 和 deferredQuery。底部说明：紧急是输入、点击这类事件里直接调用的 setState；不紧急是 startTransition 里的更新和 useDeferredValue 用新值做的后台渲染。"
+  caption="图 2　组件挂起后，React 用两个问题决定显示什么"
+/>
+
+- **紧急更新里挂起，只能换成占位（①）。** 紧急更新的意思是「马上把结果给用户看」，React 不能把它扣下，于是把已经显示的内容用 `display: none` 藏起来，换上占位。藏起来而不是删掉，数据到了以后原来的 DOM 直接恢复显示。
+- **不紧急的渲染里挂起，保留旧画面（②）。** 后台渲染本来就是「有空再做」，React 干脆不提交这次渲染，页面停在旧的样子，等数据到了再提交。React 文档的原话是 [只在不紧急的更新里避免不必要的占位](https://react.dev/reference/react/Suspense#preventing-unwanted-fallbacks)，要用 `startTransition` 或 `useDeferredValue` 主动选择。
+- **停在旧画面的是整个更新（③）。** 把 `setQuery` 整个放进过渡，输入框的新值和列表在同一次低优先级渲染里，列表挂起，输入框也跟着停在旧值。所以输入框的 state 必须是紧急更新，只把列表那一份放进过渡，`useDeferredValue` 正好就是这样拆的。
+- **新挂载的边界照样显示占位（④）。** 保留旧画面的前提是这个边界已经显示过内容，没有旧画面可保留就只能显示占位。给 Suspense 一个随关键词变化的 `key`，每次都是一个新边界，延后值也救不了。React 文档在 [导航时重置 Suspense 边界](https://react.dev/reference/react/Suspense#resetting-suspense-boundaries-on-navigation) 一节专门用 `key` 做这件事，那是「换了一个人的主页」这种想要占位的场景，搜索框不是。
+
+还有一个容易被忽略的细节：数据到了以后，React 显示挂起内容最快 300 毫秒一次，几个边界在这段时间里陆续准备好，会一起显示，见 [Suspense 的注意事项](https://react.dev/reference/react/Suspense#caveats)。示例在每幕开头多等一会儿就是这个原因。
+
+第一次渲染没有「上一次的值」，`useDeferredValue(value)` 直接用 `value` 渲染，挂起就显示占位。React 19 给它加了第二个参数 `initialValue`：第一次渲染先用它，再在后台用真正的值渲染一次（见 [React 19 发布说明](https://react.dev/blog/2024/12/05/react-19#use-deferred-value-initial-value)）：
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/fallback-or-stale.mjs" region="initial-value"
+```
+
+```text title="运行输出（第 ⑤ 幕）"
+⑤ 首次渲染：useDeferredValue(query) 和 useDeferredValue(query, '')
+   不传初始值，挂载后 10 毫秒：正在加载
+   不传初始值，数据到了以后：react 建议
+   初始值为 ''，挂载后 10 毫秒：（还没有结果）
+   初始值为 ''，数据到了以后：react 建议
+```
+
+本节的搜索框一开始关键词就是空字符串，用不到它。从地址栏带着关键词打开页面时，可以先显示空列表，再在后台加载结果。
+
+### use 读的 Promise 必须缓存
+
+`use` 和 Hook 有两点不同。它可以写在条件和循环里（`if (show) use(promise)` 是合法的），但不能写在 `try/catch` 里，`eslint-plugin-react-hooks` 会报「cannot be called in a try/catch block」。Promise 被拒绝时，`use` 把拒绝的原因抛出来，交给外面最近的错误边界处理，用 `try/catch` 也接不住。
+
+更容易出错的是 Promise 从哪里来。直接在渲染里调用 `fetch`：
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/promise-cache.mjs" region="uncached"
+```
+
+和按关键词缓存的写法对比：
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/promise-cache.mjs" region="cached"
+```
+
+```bash
+node examples/promise-cache.mjs
+```
+
+```text title="运行输出（第 ①②③ 幕）"
+① 渲染里新建 Promise，请求 30 毫秒后回来
+   1 秒后页面上：正在加载，一共请求了 34 次
+   React 的报错：没有
+② 渲染里新建 Promise，而且已经完成
+   1 秒后页面上：react 建议，一共请求了 3 次
+   React 的报错：A component was suspended by an uncached promise. Creating promises inside a Client Component or hook is not yet supported, except via a Suspense-compatible library or framework.
+③ 按关键词缓存 Promise
+   1 秒后页面上：react 建议，一共请求了 1 次
+   React 的报错：没有
+```
+
+组件第一次挂载就挂起时，React 不保留这次渲染的任何东西，数据到了以后从头再渲染一遍（[Suspense 的注意事项](https://react.dev/reference/react/Suspense#caveats) 第一条）。从头渲染就会再调用一次 `fetchSuggestions`，拿到一个新的、还没完成的 Promise，于是又挂起、又等、又重来。① 一秒钟发了 34 个请求，页面始终是「正在加载」，而且没有任何报错。
+
+② 里 React 打出了那句「uncached promise」的警告，但它只在 Promise 很快就完成的时候出现：React 在同一次渲染里重试，发现同一个位置换了一个 Promise，就报警告并沿用第一个。真实的网络请求不会这么快，所以别指望靠这个警告发现问题，看到「一直加载、请求不断」就先查 Promise 有没有缓存。
+
+缓存的要求是：同一个关键词，每次都返回同一个 Promise 对象。React 文档的说法是 [交给 use 的 Promise 必须缓存](https://react.dev/reference/react/use#caching-promises-for-client-components)，最好在渲染之前就创建好（事件处理函数、路由加载器、服务端组件），再交给调用 `use` 的组件。
+
+缓存带来一个新问题：失败的 Promise 也在缓存里。直觉是「失败了就从缓存里删掉，下次重新请求」，可这样会出问题：
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/promise-cache.mjs" region="loader"
+```
+
+```text title="运行输出（第 ④⑤ 幕）"
+④ 失败的 Promise 留在缓存里，点「重试」才移出（只有第一次请求失败）
+   查 x：出错：加载「x」失败
+   换成 y：y 建议
+   换回 x：出错：加载「x」失败，一共请求了 2 次
+   点重试：x 建议，一共请求了 3 次
+⑤ 一失败就移出缓存（服务端一直失败）
+   1 秒后页面上：正在加载，一共请求了 31 次
+```
+
+Promise 被拒绝后 React 会重新渲染，好让错误边界接住错误。如果这时缓存里的 Promise 已经删掉了，重新渲染拿到的是一个新请求，又挂起；服务端一直失败，就一直这样循环下去，错误永远显示不出来（⑤）。所以失败的 Promise 留在缓存里，让错误先显示出来，等用户点「重试」时再移出缓存（④）。
+
+### 服务端流式渲染：外壳先到，内容后到
+
+前面讲的都发生在浏览器里。Suspense 在服务端还有一个用处：页面不用等最慢的数据就能开始输出。下面的示例用 `react-dom/server` 的 `renderToReadableStream` 渲染一个页面，建议列表包在 Suspense 里，数据 400 毫秒后才回来：
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/ssr-stream.mjs" region="page"
+```
+
+逐片读出渲染结果，打印每一片到达的时间和内容节选：
+
+```js file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/ssr-stream.mjs" region="read"
+```
+
+```bash
+node examples/ssr-stream.mjs
+```
+
+```text title="运行输出（数字取决于机器）"
+   5 毫秒  <main><h1>搜索建议</h1><!--$?--><template id="B:0"></template><p>正在加载建议</p><!--/$--> …… tion(){$RT=performance.now()});</script>
+ 403 毫秒  <div hidden id="S:0"><ul><li>react 渲染</li><li>react 并发</li></ul></div><script>$R …… emoveChild(b)};$RC("B:0","S:0")</script>
+```
+
+- **外壳先到。** Suspense 边界以外的部分叫外壳（shell）。第一片在几毫秒内就到了，里面是标题和占位「正在加载建议」，浏览器可以先把它显示出来，首屏不用等最慢的那份数据。`renderToReadableStream` 返回的 Promise 也是外壳渲染完就完成，不等边界里的内容。
+- **占位靠流里的内联脚本替换，先排队、再统一换。** 占位被 `<!--$?-->` 和 `<!--/$-->` 两个注释夹住，`<template id="B:0">` 标出边界的位置。数据到了以后，React 在同一个响应里接着写出第二片：真实内容放在隐藏的 `<div id="S:0">` 里，后面跟一段脚本。脚本里的 `$RC("B:0","S:0")` 不马上动页面，只把这个边界放进待替换的队列；等到下一帧，或者离上一次显示满 300 毫秒，再把队列里的边界一起换掉：删掉占位，把内容挪进原来的位置。这就是前面说的「显示挂起内容最快 300 毫秒一次」，服务端输出的 HTML 里同样生效，几个边界先后到达时会一起出现。这些都不需要等页面的 JS 包加载，HTML 自己就能完成替换（[React 文档：流式输出更多内容](https://react.dev/reference/react-dom/server/renderToReadableStream#streaming-more-content-as-it-loads)）。
+- **它和 1.7 的模型文字流不是一回事。** 两者都是一个不断变长的 HTTP 响应，但这里流的是 HTML，由浏览器和 React 消费，你的代码不读它；[1.7](/stage-1/1-7-minimal-chat/) 流的是 SSE 数据，由你自己的 `readEvents` 解析、自己决定怎么显示。Agent 产品里两者常同时存在：页面用服务端流式渲染先出外壳，进入页面后，对话内容再走模型的数据流。
+
+页面到了浏览器以后，React 怎么接管这段 HTML（水合）不在本节展开。
+
+## 动手写
+
+页面组件、输入框 `SearchInput`、列表 `SuggestionList`、错误边界 `SuggestionsBoundary` 都已经写好，要改的只有 `src/SearchPage.tsx` 和 `src/suggestions.ts`。列表已经用 `memo` 包住，原因见上一节的第 ④ 幕：
+
+```tsx file="../../../../lessons/remedial/r-6-suspense-concurrent/solution/src/SuggestionList.tsx" region="suggestion-list"
+```
+
+起始代码是常见的 effect 写法：关键词一变就在 effect 里请求，结果回来前显示加载占位：
+
+```tsx file="../../../../lessons/remedial/r-6-suspense-concurrent/starter/src/SearchPage.tsx" region="starter"
+```
+
+`suggestions.ts` 里只有发请求的函数：
+
+```ts file="../../../../lessons/remedial/r-6-suspense-concurrent/starter/src/suggestions.ts" region="fetch"
+```
+
+先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.6" />
+
+```text title="判题输出（起始代码，节选）"
+正在判题，通常不到 1 分钟……
+
+没满足的要求（5 条）：
+  ✗ 列表落后于输入：输入框先更新，列表随后自己追上，不靠任何定时器
+  ✗ 新结果没到时，旧结果变暗并显示「结果正在更新」，追上后恢复
+  ✗ 切换关键词时保留旧结果，不闪回加载占位
+  ✗ 同一个关键词只请求一次：重新渲染、删回旧关键词都不会再发请求
+  ✗ 响应先后颠倒时，列表显示的仍是最后输入的关键词的结果
+
+已满足的要求（1 条）：
+  ✓ 输入框立刻显示输入的内容，等新建议时也不会被加载占位替换
+```
+
+判题用假的 `fetch` 控制每个请求什么时候回来、按什么顺序回来，再看页面上显示什么。下面分三步改。
+
+### 第 1 步：用 Suspense 和 use 读取建议
+
+先在 `src/suggestions.ts` 的 `fetchSuggestions` 后面加上缓存，`getSuggestions` 给 `use` 读，`forgetSuggestions` 给「重试」按钮用：
+
+```ts file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/steps/step1/src/suggestions.ts" region="cache"
+```
+
+再把 `src/SearchPage.tsx` 整个换掉。导入：
+
+```tsx file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/steps/step1/src/SearchPage.tsx" region="imports"
+```
+
+读取建议的组件。数据没到时 `use` 让它挂起：
+
+```tsx file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/steps/step1/src/SearchPage.tsx" region="suggestions"
+```
+
+页面组件。`useEffect` 和存结果的 state 都不要了，渲染时读到什么就显示什么：
+
+```tsx file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/steps/step1/src/SearchPage.tsx" region="page"
+```
+
+- Suspense 只包住列表，不包输入框。包住输入框的话，列表一挂起，整块连输入框一起换成占位。
+- 错误边界包在 Suspense 外面：请求失败时显示错误和「重试」按钮。`resetKey` 换了就清掉错误，换个关键词能恢复；点「重试」时先调用 `onRetry` 把失败的 Promise 移出缓存，再重新渲染。
+- 先发的请求后回来也不会盖掉新结果：渲染时读的永远是当前关键词的 Promise，旧关键词的结果没人读，自然不会显示。用 effect 写的时候，这件事要自己处理（R.4 讲过）。
+
+判题结果：6 条中满足 3 条，新满足的是：
+
+- 同一个关键词只请求一次：重新渲染、删回旧关键词都不会再发请求
+- 响应先后颠倒时，列表显示的仍是最后输入的关键词的结果
+
+「切换关键词时保留旧结果」还没满足：输入事件里的 `setQuery` 是紧急更新，列表在这次渲染里挂起，只能换成占位，正是原理里的第 ① 幕。
+
+### 第 2 步：列表用延后的值
+
+在 `SearchPage` 里加上 `useDeferredValue`，把传给列表、错误边界的值都换成 `deferredQuery`。导入改成 `import { Suspense, use, useDeferredValue, useState, type ReactElement } from 'react';`，页面组件换成：
+
+```tsx file="../../../../lessons/remedial/r-6-suspense-concurrent/examples/steps/step2/src/SearchPage.tsx" region="page"
+```
+
+输入框还用 `query`，每次按键是一次很短的紧急渲染。列表在后台用新值渲染：数据已经在缓存里就直接显示；还没到就挂起，而这个边界已经显示过内容，React 保留旧列表，数据到了再提交。
+
+错误边界的 `resetKey` 也要用 `deferredQuery`。用 `query` 的话，出错后再输入，紧急渲染里 `resetKey` 已经变了，错误边界清掉错误重新渲染子树，可子树里的列表还在用旧的 `deferredQuery` 读那个失败的 Promise，又抛一次错；之后 `resetKey` 不再变化，页面就一直停在错误上，连新关键词的请求都不会发出。
+
+判题结果：6 条中满足 5 条，新满足的是：
+
+- 列表落后于输入：输入框先更新，列表随后自己追上，不靠任何定时器
+- 切换关键词时保留旧结果，不闪回加载占位
+
+### 第 3 步：旧结果变暗，提示「结果正在更新」
+
+现在旧结果停在那里，用户分不清这是新结果还是旧结果。`query` 和 `deferredQuery` 不一样，就说明列表还没追上。页面组件换成：
+
+```tsx file="../../../../lessons/remedial/r-6-suspense-concurrent/solution/src/SearchPage.tsx" region="page"
+```
+
+- 包住列表的 `div` 加上 `aria-busy`，样式表里 `[aria-busy='true']` 会把它变暗；读屏软件也能从它知道这块内容正在更新。
+- 提示文字放在一个一直存在的 `role="status"` 元素里，只改它的文字。读屏软件只朗读已经存在的状态区域里的变化，状态区域跟着文字一起出现，往往读不出来。
+- `stale` 是渲染时算出来的，不用另存 state。紧急渲染里两个值不同，提示出现；后台渲染提交时两个值相同，提示消失。
+
+判题结果：6 条全部满足，新满足的是「新结果没到时，旧结果变暗并显示「结果正在更新」，追上后恢复」。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 输入框立刻显示输入的内容 | 1 / 6 |
+| 第 1 步 | 同一个关键词只请求一次；响应先后颠倒时显示最后的关键词 | 3 / 6 |
+| 第 2 步 | 列表落后于输入、不靠定时器追上；切换关键词时不闪回占位 | 5 / 6 |
+| 第 3 步 | 旧结果变暗并显示「结果正在更新」 | 6 / 6 |
+
+判题里看不到「卡不卡」：测试在 React 的 `act` 里运行，`act` 用同步的方式把排好的渲染一次做完，不会让出主线程。所以判题检查的是能观察到的结果：输入框那次提交时列表显示的是不是旧结果，不推进任何定时器列表能不能追上。卡不卡要在示例页上看。
+
+### 在页面上看效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo R.6 --mine" />
+
+示例页能在三种写法之间切换：「直接用输入值」「防抖 300 毫秒」，以及你写的 `SearchPage`。上面的统计面板显示按键到输入框更新等了多久、列表提交了几次、闪回占位几次、发了几个请求。每条建议故意渲染得很慢（默认 1 毫秒一条，一次 200 条），耗时可以调。
+
+- 快速输入 concurrent：直接用输入值的写法每换一个关键词都闪回「正在加载」；防抖的写法停下来 300 毫秒后才请求，数据到之前同样闪回占位；你的写法一直保留旧列表，只是变暗。
+- 结果出来后连按退格删掉它：每个前缀的建议都已经缓存，不用等网络。直接用输入值的写法每按一次都要等列表渲染完，按键到输入框更新要等两百毫秒左右；你的写法几乎不等。
+- 输入「出错」：示例的开发服务器对带这两个字的关键词返回 500，可以看到错误边界和「重试」按钮。
+
+示例页没有用 `StrictMode` 包住：开发模式下 `StrictMode` 会把每次渲染执行两遍，慢列表的耗时跟着翻倍，统计面板上的数字就和生产环境对不上了。
+
+## 常见错误
+
+<Callout type="warning" title="输入框停在旧值，新建议到了才一起变">
+  把 `setQuery` 整个放进了 `startTransition`。输入框和列表在同一次低优先级渲染里，列表挂起时 React 保留整个旧画面，输入框也在里面。输入框的 state 要用紧急更新，只把列表用的值延后：`useDeferredValue(query)`，或者用两个 state，只把列表那个放进过渡。
+</Callout>
+
+<Callout type="warning" title="页面刚打开或者打字时，输入框跟着变成「正在加载」">
+  Suspense 把输入框也包了进去。紧急更新里挂起时，最近的边界整块换成占位，输入框也被藏起来、失去焦点。列表改用延后值也只能救打字那一段：页面第一次加载时没有旧画面可保留，输入框连同列表一起换成占位，要等第一批数据回来才能输入。判题第 1 条在页面刚打开的那一刻就会检查输入框。Suspense 只包住会挂起的列表。
+</Callout>
+
+<Callout type="warning" title="停下来以后才出结果，而且总要等一下">
+  用防抖代替了延后值。防抖在停顿前根本不渲染新结果，停顿后还要等满固定的时间，和机器快慢无关；到点后那次渲染仍是紧急更新，不能被打断。延后值不靠定时器，紧急渲染一提交就开始在后台追，新的输入会打断它。判题的「不靠任何定时器追上」一条专门查这个。
+</Callout>
+
+<Callout type="warning" title="用了 useDeferredValue，输入还是卡">
+  先看列表有没有用 `memo` 包住：没有的话，紧急渲染会用旧值把列表重新渲染一遍，和没延后一样（`examples/typing-lag.mjs` 第 ④ 幕）。再看慢的是不是一个组件：React 只能在组件之间停下来，一个组件自己就要跑两百毫秒，延后值也没办法（第 ⑤ 幕），要先让它变快。
+</Callout>
+
+<Callout type="warning" title="一直显示「正在加载」，网络面板里请求发个不停">
+  交给 `use` 的 Promise 每次渲染都是新建的。数据到了以后 React 从头重新渲染，又拿到一个新请求接着等。按关键词缓存 Promise，同一个关键词返回同一个对象。这时 React 通常不报任何错，那句「uncached promise」的警告只在 Promise 很快完成时才出现。
+</Callout>
+
+<Callout type="warning" title="已经用了延后值，换关键词还是闪占位">
+  给 Suspense 加了随关键词变化的 `key`，或者把 Suspense 放在一个会随关键词卸载重建的组件里。新挂载的边界没有旧画面可保留，过渡里也只能显示占位。去掉 `key`，让边界一直挂着。
+</Callout>
+
+## 自测题
+
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="列表用 `memo` 包住，传给它的是 `useDeferredValue(query)`，渲染一次要 200 毫秒。用户每 50 毫秒按一个键，连打 8 个字母后停下。列表会怎样渲染？"
+  options={['每个字母都在后台完整渲染一次，按键不受影响，一共渲染 8 次', '停下来 300 毫秒后渲染一次', '后台渲染被新按键打断、作废，停下后用最后的值完整渲染一次', '每个字母都先在紧急渲染里用旧值渲染一次，再在后台用新值渲染一次']}
+  answer={3}
+  explanation="后台渲染能被打断：新按键来了，React 先处理紧急渲染，原来那次后台渲染作废，用最新的值重新开始。最容易选错的是第 2 项：那是防抖，延后值不等固定时间，紧急渲染一提交就开始追。第 4 项的前半句是没有 memo 时才会发生的事。"
+/>
+
+<Quiz
+  type="single"
+  question="关于防抖 300 毫秒和 `useDeferredValue`，下面哪个说法对？"
+  options={['延后值不靠定时器，新输入能打断它的渲染；防抖到点后的渲染打断不了', '两者是一回事，延后值只是 React 内置的防抖，等待时间由 React 按机器快慢自动决定', '防抖的结果出来得更快，因为它少渲染了中间几次', '延后值会把每次输入都渲染出来，所以比防抖更费性能']}
+  answer={1}
+  explanation="防抖停顿前不渲染、停顿后还要等满固定时间，到点后的 setState 仍是紧急更新，渲染时按键照样排队。延后值不靠定时器，追上的时间只取决于渲染本身。第 3 项反了：示例里防抖 511 毫秒才出结果，延后值 206 毫秒。"
+/>
+
+<Quiz
+  type="single"
+  question="下面的代码用了延后值，输入还是很卡。最可能的原因是什么？代码是 `const deferred = useDeferredValue(query);` `return <><input value={query} … /><SlowList text={deferred} /></>;`，`SlowList` 是一个普通的函数组件。"
+  options={['useDeferredValue 只能在 startTransition 的回调里调用，放在组件顶层不生效', 'input 应该改用 deferred', '应该再套一层 startTransition，把 setQuery 也放进过渡里，让输入变成低优先级', 'SlowList 没有用 memo 包住，紧急渲染时它也会用旧值重新渲染一遍']}
+  answer={4}
+  explanation="紧急渲染时父组件照常重新渲染，SlowList 收到的还是旧值，但没有 memo 的话 React 不会跳过它，200 毫秒一点没省。第 2 项会让输入框也落后于输入，更糟；第 3 项把 setQuery 放进过渡，输入框也会跟着落后，而且解决不了 SlowList 被重新渲染的问题。"
+/>
+
+<Quiz
+  type="single"
+  question="搜索框已经显示了 a 的结果。列表用延后值，但写成了 `<Suspense key={deferredQuery} fallback={…}>`。输入 ab、新数据还没到时，页面上是什么？"
+  options={['保留 a 的结果并变暗：延后值的后台渲染挂起时，React 总会保留旧画面', '显示占位：key 变了，这是一个新挂载的边界，没有旧画面可保留', '报错：Suspense 不能有 key', '输入框和列表都停在 a']}
+  answer={2}
+  explanation="保留旧画面的前提是这个边界已经显示过内容。key 变了 React 就当它是新边界，新边界在过渡里也先显示占位。第 1 项错在「总会」，去掉 key 以后才是这个结果。"
+/>
+
+<Quiz
+  type="multi"
+  question="列表所在的 Suspense 边界已经显示过结果。下面哪些写法在新数据没到时会把列表换成占位？"
+  options={['输入事件里调用 `setQuery`，列表直接用 `query`', '`startTransition(() => setListQuery(value))`，列表用 `listQuery`', '列表用 `useDeferredValue(query)`', '列表用防抖 300 毫秒后的值']}
+  answer={[1, 4]}
+  explanation="占位只在紧急更新里挂起时出现。直接用 query 是紧急更新；防抖到点后的 setState 也是普通的紧急更新，所以同样会闪。过渡和延后值都是不紧急的渲染，边界已经显示过内容，React 保留旧画面。"
+/>
+
+<Quiz
+  type="single"
+  question="组件里写 `const items = use(fetchSuggestions(query));`，`fetchSuggestions` 每次调用都发一个请求，请求要 100 毫秒。页面会怎样？"
+  options={['正常显示，React 会自动缓存同一个 query 的请求', '报错并显示错误边界', '先显示占位，100 毫秒后显示结果，只请求一次', '一直显示占位，请求一个接一个地发']}
+  answer={4}
+  explanation="第一次挂载就挂起时，React 不保留这次渲染，数据到了从头再渲染，又调用 fetchSuggestions 拿到一个新的、没完成的 Promise，于是循环下去。React 不会替你缓存，而且这种情况下通常连警告都没有。"
+/>
+
+<Quiz
+  type="single"
+  question="列表组件里有一段排版计算，自己就要跑 300 毫秒，没有子组件。给它用上 `useDeferredValue` 和 `memo` 之后，输入会怎样？"
+  options={['完全不卡，后台渲染随时能停', '后台渲染一旦开始处理这个组件，按键就要等它跑完，最长会等几百毫秒', '比不用延后值更卡', 'React 会自动把这个组件拆成几段执行']}
+  answer={2}
+  explanation="React 只能在两个组件之间停下来检查有没有更紧急的事，不能在一个组件执行到一半时停。延后值救不了单次就很慢的渲染，要先把计算拆开、挪出渲染或者减少要渲染的东西。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端用 `renderToReadableStream` 渲染页面，评论区包在 `<Suspense fallback={<p>加载评论</p>}>` 里，评论数据要 2 秒。浏览器什么时候能看到页面的标题？"
+  options={['2 秒后，服务端要等评论数据回来、整页都渲染完，才把 HTML 一次性发出去', '要等页面的 JS 包下载并执行完，React 在浏览器里渲染出整页以后才显示', '外壳随第一片 HTML 到达，评论处先显示占位，2 秒后同一响应里的脚本把它换掉', '标题和评论分两次 HTTP 请求返回：先返回不含评论的页面，评论再由浏览器单独请求']}
+  answer={3}
+  explanation="Suspense 边界以外的外壳先输出，占位跟着外壳一起到。评论好了以后，React 在同一个响应里写出隐藏的内容和一段内联脚本，由它替换占位，不用等 JS 包。第 1 项是没有 Suspense 边界时的情况；第 4 项把它和客户端再发请求混为一谈了。"
+/>
+
+## 练习
+
+在 `workspace/R.6/src/suggestions.ts` 和 `workspace/R.6/src/SearchPage.tsx` 里按「动手写」完成搜索框。判题会检查 6 条要求：
+
+- 输入框立刻显示输入的内容，等新建议时也不会被加载占位替换
+- 列表落后于输入：输入框先更新，列表随后自己追上，不靠任何定时器
+- 新结果没到时，旧结果变暗并显示「结果正在更新」，追上后恢复
+- 切换关键词时保留旧结果，不闪回加载占位
+- 同一个关键词只请求一次：重新渲染、删回旧关键词都不会再发请求
+- 响应先后颠倒时，列表显示的仍是最后输入的关键词的结果
+
+<Command step={1} title="开始练习" command="pnpm lesson start R.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test R.6" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo R.6" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值。「不靠任何定时器追上」那条没过，多半是用了防抖或者 `setTimeout`；「保留旧结果」那条没过，先看列表用的是不是延后的值、Suspense 有没有随关键词变化的 `key`。通过后用 `pnpm lesson demo R.6 --mine` 在页面上对比三种写法。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 不用 `useDeferredValue`，改用 `useTransition`：输入框一个 state，列表另一个 state，只把后者的更新放进 `startTransition`，用 `isPending` 显示「结果正在更新」。判一次题，看 6 条是否仍然满足，想一想两种写法各适合什么场景（提示：你能不能拿到触发更新的那个事件）。
+2. 在示例页把每条建议的渲染耗时调到 2 毫秒，切到你的写法连按退格，再改用 `examples/typing-lag.mjs` 第 ⑤ 幕的思路，想一想如果慢在一个组件里，统计面板上的哪个数字会变大。
+
+## 小结
+
+- 延后值和过渡是可以被打断的低优先级渲染：不等固定时间，有空就开始，新的紧急更新来了就作废重来。防抖只是把那次不能打断的渲染往后挪。
+- 延后值要配 `memo`：紧急渲染里传给列表的是旧值，`memo` 让 React 跳过它。它救不了单次就很慢的组件，React 只能在组件之间停下来。
+- 挂起时显示什么：紧急更新里挂起，换成占位；不紧急的渲染里挂起、边界已经显示过内容，保留旧画面；新挂载的边界（包括 `key` 变了）总是先显示占位。
+- 停在旧画面的是整个更新：输入框的 state 要紧急更新，只把列表用的值延后。旧画面要变暗、提示「结果正在更新」，条件是 `query !== deferredQuery` 或 `isPending`。
+- 交给 `use` 的 Promise 必须缓存，否则一直加载、请求不断，而且通常没有警告。失败的 Promise 留在缓存里让错误边界显示错误，用户点重试时再移出。
+- 服务端流式渲染：Suspense 外面的外壳先输出，边界里的内容好了再写进同一个响应，由内联脚本替换占位。它流的是 HTML，由 React 消费；模型的文字流是数据，由自己的代码消费。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'React 文档：useDeferredValue', href: 'https://react.dev/reference/react/useDeferredValue' },
+    { title: 'React 文档：useDeferredValue 和防抖、节流有什么不同', href: 'https://react.dev/reference/react/useDeferredValue#how-is-deferring-a-value-different-from-debouncing-and-throttling' },
+    { title: 'React 文档：useTransition', href: 'https://react.dev/reference/react/useTransition' },
+    { title: 'React 文档：Suspense（避免不必要的占位）', href: 'https://react.dev/reference/react/Suspense#preventing-unwanted-fallbacks' },
+    { title: 'React 文档：use（缓存客户端组件里的 Promise）', href: 'https://react.dev/reference/react/use#caching-promises-for-client-components' },
+    { title: 'React 文档：用错误边界显示错误', href: 'https://react.dev/reference/react/Component#catching-rendering-errors-with-an-error-boundary' },
+    { title: 'React 文档：renderToReadableStream（流式输出更多内容）', href: 'https://react.dev/reference/react-dom/server/renderToReadableStream#streaming-more-content-as-it-loads' },
+    { title: 'React 文档：memo', href: 'https://react.dev/reference/react/memo' },
+    { title: 'MDN：ARIA live regions', href: 'https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Guides/Live_regions' },
+    { title: 'React 19 发布说明：use 与 useDeferredValue 的初始值', href: 'https://react.dev/blog/2024/12/05/react-19' },
+  ]}
+/>

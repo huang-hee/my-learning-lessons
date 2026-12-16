@@ -3,6 +3,7 @@ import { defineConfig } from '@rspress/core';
 import { loadCurriculum } from '@mll/curriculum/node';
 import { curriculumPages } from './plugins/curriculum-pages.ts';
 import remarkLessonCode from './plugins/remark-lesson-code.ts';
+import { remarkSelfCheck } from './plugins/remark-self-check.ts';
 import { shikiSourceLines } from './plugins/shiki-source-lines.ts';
 import { guardThemeScript } from './plugins/theme-script-guard.ts';
 
@@ -10,9 +11,15 @@ const siteDir = import.meta.dirname;
 const repoRoot = path.resolve(siteDir, '..');
 const docDirectory = path.join(siteDir, 'docs');
 // 课文作者组件：登记为全局组件，课文里不用 import
-const authorComponents = ['Callout', 'Quiz', 'Command', 'Figure', 'ReadingList', 'Note'].map(
-  (name) => path.join(siteDir, 'theme/components/lesson/global', `${name}.tsx`),
-);
+const authorComponents = [
+  'Callout',
+  'Quiz',
+  'SelfCheck',
+  'Command',
+  'Figure',
+  'ReadingList',
+  'Note',
+].map((name) => path.join(siteDir, 'theme/components/lesson/global', `${name}.tsx`));
 
 // 构建时校验课程总表，不通过直接让构建失败
 const curriculum = loadCurriculum();
@@ -52,7 +59,11 @@ export default defineConfig({
     exclude: ['**/assets/**', '**/_*'],
   },
   markdown: {
-    remarkPlugins: [[remarkLessonCode, { repoRoot, docDirectory }]],
+    remarkPlugins: [
+      [remarkLessonCode, { repoRoot, docDirectory }],
+      // 自测组的补课编号必须在总表里，写错时构建失败
+      [remarkSelfCheck, { curriculum }],
+    ],
     image: { checkDeadImages: true },
     globalComponents: authorComponents,
     shiki: { transformers: [shikiSourceLines()] },
