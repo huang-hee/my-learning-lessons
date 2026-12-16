@@ -88,7 +88,7 @@ describe.skipIf(!baseSource.ok)(
   () => {
     let base: RedisService;
     beforeAll(async () => {
-      base = await startRedis({ env: cleanEnv(), sources: ['local'] });
+      base = await startRedis({ env: cleanEnv() });
       // 0 号库和 2 号库放着「使用者自己的数据」
       await withClient(base.url, (client) => client.set('mine', '0'));
       await withClient(`${base.url}/2`, (client) => client.set('mine', '2'));

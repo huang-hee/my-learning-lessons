@@ -230,7 +230,17 @@ describe.skipIf(localPostgres === undefined)(`本机安装的 PostgreSQL${NO_POS
       const postmaster = Number(lines[0]);
       const [key = 0, id = 0] = (lines[6] ?? '').trim().split(/\s+/).map(Number);
       expect(id).toBeGreaterThan(0);
-      for (const pid of [...childPids(postmaster), postmaster]) process.kill(pid, 'SIGKILL');
+      // 先结束主进程：先结束子进程的话，主进程会立刻重启其余子进程，名单就过期了。
+      // 主进程没了以后子进程会自己退出，可能赶在这里之前
+      const children = childPids(postmaster);
+      process.kill(postmaster, 'SIGKILL');
+      for (const pid of children) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // 已经退出
+        }
+      }
       // 看护进程发现服务没了，自己收尾后退出
       await until(() => !isAlive(pg.pid), '看护进程收尾后退出');
       expect(existsSync(dataDir)).toBe(false);
