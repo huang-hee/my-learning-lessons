@@ -1,9 +1,9 @@
 """3.9 判题：可取消的并发抓取器。每个测试的 docstring 第一行就是判题输出里的要求。"""
 
 import asyncio
+import threading
 import time
 from collections.abc import Coroutine
-from contextlib import suppress
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -258,39 +258,36 @@ async def test_blocking(
 ) -> None:
     """阻塞调用不能卡住事件循环"""
 
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    ran_on_loop = threading.Event()
+    no_reply = threading.Event()
+
     def slow_parse(body: bytes) -> str:
-        time.sleep(0.3)  # 模拟很慢的同步解析
-        return body.decode()
+        if threading.get_ident() == loop_thread:
+            # 同一线程不可能在 parse 返回前处理自己的回调，不必真的阻塞它。
+            ran_on_loop.set()
+        elif not no_reply.is_set():
+            # 每次解析都单独等回执，避免复用上次的信号，或在解析结束后才检查。
+            reply = threading.Event()
+            loop.call_soon_threadsafe(reply.set)
+            if not reply.wait(timeout=1):
+                no_reply.set()
+        return f"已解析 {body.decode()}"
 
-    gaps: list[float] = []
-
-    async def heartbeat() -> None:
-        last = time.perf_counter()
-        while True:
-            await asyncio.sleep(0.01)
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last = now
-
-    beating = asyncio.create_task(heartbeat())
-    try:
-        urls = [server.url(f"/delay/0?n={index}") for index in range(3)]
-        results = await fetch_all_within(fetcher, client, urls, slow_parse, limit=3, timeout=5)
-    finally:
-        beating.cancel()
-        # 取消之后也要等它真正结束，不留下没人等待的任务
-        with suppress(asyncio.CancelledError):
-            await beating
-
-    longest = max(gaps, default=0.0)
-    assert longest < 0.15, explain(
-        "parse 是会阻塞 0.3 秒的同步函数，要放到线程里执行，事件循环不能被它卡住",
-        expected="事件循环最长停顿小于 0.15 秒",
-        actual=f"停顿了 {longest:.2f} 秒",
+    urls = [server.url(f"/delay/0?n={index}") for index in range(3)]
+    results = await fetch_all_within(fetcher, client, urls, slow_parse, limit=3, timeout=5)
+    assert not ran_on_loop.is_set() and not no_reply.is_set(), explain(
+        "parse 可能阻塞，试试用 await asyncio.to_thread 把它交给工作线程",
+        expected="解析期间事件循环能处理回调",
+        actual="parse 直接在事件循环线程里执行"
+        if ran_on_loop.is_set()
+        else "事件循环未及时响应解析线程",
     )
     values = [getattr(result, "value", describe(result)) for result in results]
-    assert values == [f"/delay/0?n={index}" for index in range(3)], explain(
+    expected = [f"已解析 /delay/0?n={index}" for index in range(3)]
+    assert values == expected, explain(
         "parse 的返回值应该放进结果的 value",
-        expected=[f"/delay/0?n={index}" for index in range(3)],
+        expected=expected,
         actual=values,
     )
