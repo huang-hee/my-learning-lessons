@@ -1,0 +1,264 @@
+---
+lesson: '6.7'
+language: typescript
+goals:
+  - 说清健康检查、请求日志和分组指标分别能证明什么
+  - 写出对照探针，把故障缩小到灰度版本、生成依赖或政策缓存
+  - 判断何时该回退、转人工或刷新缓存，何时需要继续取证
+  - 写出止血后的复查，检查状态码、引用和业务处理模式
+prerequisites:
+  - '5.15'
+  - '6.1'
+  - '6.6'
+---
+
+## 为什么需要
+
+试点同事说「差旅核对不能用了」。你访问健康接口，HTTP 状态是 200。再问一句「哪一步不行」，有人看到页面报错，有人收到一条看起来很完整的答复，金额却还是旧制度里的每晚 500 元。
+
+这三类现象需要的操作不同。本节用一台本地服务演练三起故障，拿到请求日志、计算分组指标、选择一次影响最小的操作。止血是先减少对用户的影响，后续再修导致故障的代码或流程。到 6.16 写上线记录时，可以直接沿用「样本 → 证据 → 操作 → 复查」的顺序。
+
+## 原理
+
+### 从三个可比较的请求开始
+
+主动探针是自己发的一次代表性请求。每起故障都用同一轮三组探针：`travel-primary` 访问差旅稳定版，`travel-canary` 访问差旅灰度版，`finance-primary` 访问财务稳定版。灰度的意思是先让一小部分流量用新版本。用差旅稳定版和灰度版对照，可以看出结果是否随版本变化。财务对照能检查这次操作有没有把问题带到另一个库。
+
+演练用合成数据。差旅库当前的 `expense-policy` 是第 2 版，每晚 650 元。第 1 版为 500 元。财务库也有 `expense-policy`，本课夹具给它的当前版本是第 1 版、550 元。版本号要和库一起读。这里用本机内存保存缓存和日志，超时由夹具直接返回，三个场景各起一个新进程。
+
+<Figure
+  name="stage-6/6-7-production-troubleshooting/incident-flow"
+  alt="对同一轮差旅稳定版、差旅灰度版、财务对照先复现，再用请求 ID 对齐日志。仅灰度缺模板就回退灰度，两组差旅生成超时就转人工，两组差旅返回旧引用就刷新差旅缓存。操作后重跑三组，查状态码、引用和人工状态。"
+  caption="图 1　从同一组探针找到影响范围，再复查止血结果"
+/>
+
+### 日志看单条，指标看范围
+
+响应里的 `requestId` 对应日志中同 ID 的一条记录。日志记下实际处理的 `build`、失败信号 `signal`、结果模式 `mode`、返回引用 `citation`。探针再从权威源取当前政策，作为 `expected` 写入本地对照记录。线上日志适合放请求 ID、版本和错误类型，涉及原始用户输入时先考虑数据权限和脱敏。
+
+指标把一组日志压成数字。这一课每组保留四个计数：
+
+- `requests` 是分母。本轮三组各一次。加测灰度两次时，灰度的分母也要跟着变。
+- `serverErrors` 是 5xx 次数。三组整体报错 1/3 的同时，灰度这组可能是 1/1。
+- `stale` 统计状态 200 但引用和源政策不一致的次数。该计数也能提示金额错、库错或证据丢失。真正判定缓存落后还需要同库的旧版本证据。
+- `manual` 是状态 200 且明确交给人工处理的次数。已经取到证据的人工件与生成草稿是两种结果。
+
+`/health` 只检查实验进程能响应。第 2 起故障里它返回 200 时，差旅业务入口仍返回 504。第 3 起里业务入口也返回 200，要和源文档比对才看得出差错。一次操作前后各跑一轮，分别看这两个窗口，混算会把旧故障同时计入恢复窗口。关于从外部和服务内部观察的差别，见 [Google SRE 的监控章节](https://sre.google/sre-book/monitoring-distributed-systems/#definitions-2ksZhN)。
+
+## 动手写
+
+先在仓库根目录运行 `pnpm lesson start 6.7`，生成 `workspace/6.7`。三步都改练习目录里的 `src/index.ts`。每完成一步，回到仓库根执行 `pnpm lesson test 6.7`。
+
+### 第 1 步：按探针组算指标
+
+`src/lab.ts` 已经提供探针类型、场景和引用比较。把 `src/index.ts` 的第一行导入替换为下面这一行，保留 `Totals`。
+
+```ts file="../../../../lessons/stage-6/6-7-production-troubleshooting/examples/steps/step1/src/index.ts" lines="1"
+```
+
+替换 `summarize`。每条日志先进入它自己的探针组，再累计四个计数。5xx 没有生成引用，因此不算作一次过期命中。空窗口返回空对象，便于看出是否根本没采到样本。
+
+```ts file="../../../../lessons/stage-6/6-7-production-troubleshooting/examples/steps/step1/src/index.ts" region="summarize"
+```
+
+判题应满足 **2 条**。用 `pnpm lesson demo 6.7 --mine` 看每组请求数和错误数。处置此时仍显示「继续取证」。
+
+### 第 2 步：只在证据收敛时选择动作
+
+替换原来的 `chooseAction`，把 `observe` 放在它前面。先将单条日志变成可核对的结论。两份旧引用都来自差旅库且版本较低，才有理由刷新差旅缓存。只看金额差异，无法确定是缓存、提取过程还是政策源出了问题。
+
+```ts file="../../../../lessons/stage-6/6-7-production-troubleshooting/examples/steps/step2/src/index.ts" region="observation"
+```
+
+再看三组能否相互印证。每组都需要样本，同一组的重复探针也要一致。这个规则适用于本课的单故障受控演练。真实线上会出现部分失败，可以继续按发布版本、区域和时间分组，补上能区分原因的样本。
+
+```ts file="../../../../lessons/stage-6/6-7-production-troubleshooting/examples/steps/step2/src/index.ts" region="choose-action"
+```
+
+判题应满足 **6 条**。演示脚本会执行刚选出的操作，三幕分别输出 `rollback`、`evidence-only` 和 `refresh-travel-cache`。处置命令的返回只表示操作已应用，复查仍显示「仍需排查」。
+
+### 第 3 步：用新一轮探针复查
+
+更新 `src/index.ts` 第一行导入，增加 `samples`。
+
+```ts file="../../../../lessons/stage-6/6-7-production-troubleshooting/examples/steps/step3/src/index.ts" lines="1"
+```
+
+替换 `verify`，要求新窗口覆盖三组，每条都通过。回退要看到灰度原先的探针实际由稳定版处理。转人工时差旅要返回 `manual`，并且带当前政策的引用，财务要保持 `draft`。刷新缓存后再次读取差旅政策，引用的库、版本和金额需与源文档一致。
+
+```ts file="../../../../lessons/stage-6/6-7-production-troubleshooting/examples/steps/step3/src/index.ts" region="verify"
+```
+
+判题应满足 **8 条**。现在运行自己的演示，确认三次复查均通过。
+
+### 在本机逐案值班
+
+使用 Node 和 curl。每个场景在终端 A 从练习目录 `workspace/6.7` 启动。服务只监听 `127.0.0.1`，由系统分配端口并打印完整地址。终端 B 可以在任意目录执行探针。
+
+**案一 · 灰度模板缺失。** 在终端 A 执行：
+
+```bash
+node src/serve.ts rollout
+```
+
+在终端 B 将 `base` 设为刚打印的地址。下面是示意端口，执行前替换它。每案保留同一组探针命令，操作前后各跑一遍。
+
+```bash
+base=http://127.0.0.1:49152
+curl -sS "$base/health"
+for sample in travel-primary travel-canary finance-primary; do
+  curl -sS -w 'HTTP %{http_code}\n' "$base/probe/$sample"
+done
+curl -sS "$base/logs"
+curl -sS "$base/metrics?window=3"
+```
+
+在日志中用灰度响应的 `review-2` 定位到 `build: "canary"` 和 `signal: "template_missing"`。三组中仅灰度出现 500，表明模板故障跟这版发布有关。健康接口返回 `up` 容易让人漏掉用户路径。
+
+```text title="运行输出（节选）"
+{"status":"up"}
+{"requestId":"review-2","mode":"error","citation":null}
+HTTP 500
+```
+
+在终端 B 执行下列操作，再运行三条探针和指标。恢复窗口内 `serverErrors` 都为 0，原灰度探针的新日志 `review-5` 的 `build` 变为 `stable`，引用为差旅第 2 版。收尾时修复灰度模板配置、补发布前的真实请求检查，再考虑恢复灰度。
+
+```bash
+curl -sS -X POST "$base/ops/rollback"
+```
+
+**案二 · 差旅生成依赖超时。** 在终端 A 按 Ctrl+C 停掉上一案，再启动 `node src/serve.ts deadline`，终端 B 更新 `base`。重跑同一组探针。灰度也失败容易让人怀疑刚才那版，但是稳定版同样返回 504，两条日志都有 `enrichment_timeout`，财务仍成功。504 用来表示网关等不到及时的上游响应，本课的夹具在差旅生成这一步模拟该结果。制度源仍能读取，执行：
+
+```bash
+curl -sS "$base/source/travel"
+curl -sS -X POST "$base/ops/evidence-only"
+```
+
+重跑后应见两个差旅请求成功且标记为人工复核，财务仍返回草稿。观察 `manual` 两个组各 1 次。要恢复自动生成，先单独验证依赖健康，再逐步恢复差旅流量并观察错误与人工积压。
+
+```text title="运行输出（节选）"
+{"requestId":"review-4","mode":"manual","citation":{"library":"travel","version":2,"limit":650}}
+HTTP 200
+```
+
+**案三 · 差旅缓存落后。** 在终端 A 按 Ctrl+C 停掉上一案，再启动 `node src/serve.ts stale-cache`，终端 B 更新 `base`。三组探针都返回 200。运行 `curl -sS "$base/source/travel"`，对照用户看到的版本和金额。
+
+```text title="运行输出（节选）"
+{"requestId":"review-1","mode":"draft","citation":{"library":"travel","version":1,"limit":500}}
+HTTP 200
+{"library":"travel","version":2,"limit":650}
+```
+
+源文档是第 2 版，稳定版和灰度版却都读到第 1 版。此时差旅两组 `stale` 都为 1。只驱逐差旅缓存，这样下一次读取会从源文档重新填充差旅条目。刷新后再次确认两个差旅请求返回 650 元，财务对照仍为自己的第 1 版，差旅 `stale` 降到 0。后续补制度更新触发的缓存失效，并对照已经产生的旧草稿。
+
+```bash
+curl -sS -X POST "$base/ops/refresh-travel-cache"
+```
+
+`/logs` 保留当前进程的完整日志。`/metrics?window=3` 汇总最近三条业务探针，适合这里一轮三条的固定节奏。每案做完后用 Ctrl+C 停止终端 A 的进程。实验状态都在该进程内存里，重启可重新演练。
+
+## 常见错误
+
+### 整体只报一次错，灰度用户却每次都失败
+
+`rollout` 的第一轮整体错误率是 1/3，灰度组的错误率是 1/1。改成按探针组分别累计分母和失败次数，才能看出故障的集中范围。
+
+### 看到 504 也选回退，差旅照样超时
+
+在 `deadline` 里对照两组，稳定版和灰度版都在同一个生成依赖上超时。把这一案的动作临时传成 `rollback`，再发相同探针，差旅仍然返回 504。先保留证据交人工，再单独检查生成依赖。
+
+### 三个 200 就宣布恢复，旧金额仍在答复里
+
+`stale-cache` 在操作前已经全是 200。把 `verify` 改成只判断 200，旧引用会触发复查用例失败。复查要比对库、版本和金额，人工兜底时还要检查模式。
+
+### 缺了一份财务样本，却把整轮当成通过
+
+把财务行从窗口移掉，剩余两条可以全是成功结果。先检查期望的三组都出现，再检查每一行。有过期行混在报告里时也应拒绝通过。
+
+### 金额不同就刷新缓存，同版本的金额错也被误判
+
+用「差旅两组都返回 200，第 2 版金额却写成了 -1」运行判题，只按差异选刷新会失败。缓存落后需要同库且版本较低的证据，同版本金额不一致要继续核对源数据和提取过程。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="健康接口返回 200，只有差旅灰度请求返回 500。第一步该保留哪份对照？"
+  options={['差旅稳定版同一问题的响应和日志', '整个站点近一周的请求数和请求路径', '健康接口在两个终端里的状态码', '财务同名文档的发布时间和维护人']}
+  answer={1}
+  explanation="同一个差旅问题走稳定版，可以将版本差异和业务输入区分开。健康接口主要证明进程能响应，无法代替业务路径。"
+/>
+
+<Quiz
+  type="single"
+  question="这一轮有 20 个差旅稳定版探针全成功，2 个灰度探针全失败。灰度错误率的分母是什么？"
+  options={['本轮总请求数 22', '本轮成功请求数 20', '灰度组的请求数 2', '参与对照的版本数 2']}
+  answer={3}
+  explanation="灰度错误率是该组的失败数除以该组请求数，也就是 2/2。用 22 作分母得到的是两组汇总的错误率。"
+/>
+
+<Quiz
+  type="single"
+  question="差旅稳定版和灰度版都返回 enrichment_timeout，制度源正常且财务结果正常。此时怎样先降低影响？"
+  options={['撤回差旅灰度并继续生成', '差旅返回当前证据交人工', '清除两个库的政策缓存', '让财务和差旅暂停证据查询']}
+  answer={2}
+  explanation="超时发生在差旅的生成环节，制度证据仍可引用。灰度回退无法帮助已经运行稳定版并且同样超时的请求。"
+/>
+
+<Quiz
+  type="single"
+  question="操作后出现一条新的差旅 200 响应，版本为 2，金额 500 元。源文档第 2 版为 650 元。怎么判定？"
+  options={['已恢复，因为收到 HTTP 200', '已恢复，因为版本号符合预期', '可恢复，因为 500 曾是有效金额', '仍需核对，因为金额与引用不符']}
+  answer={4}
+  explanation="业务复查需要库、版本和金额都对应源文档。500 元曾经有效，但与这次引用的第 2 版不符。"
+/>
+
+<Quiz
+  type="multi"
+  question="差旅启用仅证据模式后，这一轮哪些情况应让复查失败？"
+  options={['财务样本缺失', '两条差旅都带当前引用且标记 manual', '稳定差旅仍然返回 504', '财务仍有草稿且引用当前版本', '灰度差旅返回当前引用却标记 draft']}
+  answer={[1, 3, 5]}
+  explanation="复查需要有财务对照，也要核对差旅确实避开了生成。只看引用会放过错误的 draft 模式。"
+/>
+
+<Quiz
+  type="single"
+  question="发布操作返回 applied，差旅灰度原探针的新记录还显示 build 为 canary。你该怎么写演练结论？"
+  options={['继续排查，回退效果还没看到', '处置完成，接口已接收回退请求', '通过，只要稳定组返回正常', '等缓存刷新后默认通过']}
+  answer={1}
+  explanation="控制操作已应用是一条事件，灰度探针真正改走稳定版才是观察到的回退效果。复查要引用业务探针的记录。"
+/>
+
+## 练习
+
+在仓库根目录执行：
+
+```bash
+pnpm lesson start 6.7
+pnpm lesson test 6.7
+pnpm lesson demo 6.7 --mine
+```
+
+判题检查以下要求：
+
+1. 指标按探针组统计请求数与失败数
+2. 指标单独统计过期证据和转人工
+3. 灰度独有的模板错误应回退
+4. 差旅两组都遇到生成超时应转人工
+5. 差旅两组引到旧版本应刷新差旅缓存
+6. 证据不够或互相冲突时保留继续取证
+7. 止血后用三组新样本验证实际恢复
+8. 复查能拦下旧引用、错误模式和未回退的灰度
+
+选做：为任意一案写四行值班记录，记下用户现象、带请求 ID 的对照证据、实际操作、操作后的复查结果。再补一句还需要长期修复什么。
+
+## 小结
+
+- 健康接口、业务状态码、引用正确性各覆盖一层；同一问题的稳定版和灰度版有助于定位发布差异。
+- 止血操作贴着影响范围走。回退灰度、差旅转人工和刷新差旅缓存各有当案证据。
+- 用同样的三组新请求复查，给状态、引用、业务模式和对照样本分别留证据。
+
+## 延伸阅读
+
+- [Google SRE Workbook · Incident Response](https://sre.google/workbook/incident-response/#incident-management-at-google) 介绍故障期间的角色、沟通和协调。
+- [HTTP Semantics · 504 Gateway Timeout](https://www.rfc-editor.org/rfc/rfc9110.html#name-504-gateway-timeout) 定义 504 的使用条件。

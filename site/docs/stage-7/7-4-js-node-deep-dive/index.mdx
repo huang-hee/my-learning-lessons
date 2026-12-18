@@ -1,0 +1,711 @@
+---
+lesson: '7.4'
+language: typescript
+goals:
+  - 说清 Node 里的任务怎样排队，并给出对应入口条件下的输出
+  - 判断等待、限流和取消分别改变了哪些查询的执行状态
+  - 说清怎样沿流的写入、解码和监听边界定位故障
+  - 判断内存问题应先检查引用路径还是外部字节分配
+prerequisites:
+  - '1.2'
+  - '2.2'
+  - '2.4'
+  - '2.16'
+  - '2.17'
+---
+
+## 为什么需要
+
+审核员点停止，页面立刻恢复可操作，服务日志却继续出现查询完成。稍后，同一台服务又报出内存持续增长，但仪表盘上的 JavaScript 堆基本不动。两件事都发生在一套差旅工作台里，追下来需要两条不同的证据链。
+
+这节课有 20 道口述题，带你从运行顺序讲到取消、流和内存。例子用独立脚本复现，手续、日志和查询都是课堂样本。差旅制度沿用 travel 库 `expense-policy` 第 1 版每晚 500 元、第 2 版 650 元的设定。finance 库里的同名文档有自己的身份和权限。样例不需要启动工作台或安装服务。这些回答可以直接带进 7.6 的模拟面试。
+
+## 原理
+
+### 先给判断，再画出能验证的过程
+
+拿到一题，先讲具体会发生什么。接着指出是谁启动了工作、谁接收完成信号、哪个动作实际归还资源。最后报出一条可验证的证据和它的适用条件。
+
+<Figure
+  name="stage-7/7-4-js-node-deep-dive/evidence-slots"
+  alt="查询 0 与 1 占据两个槽位。查询 1 先完成，立即让查询 2 使用同一槽位。查询 0 可继续等待，全部完成后按提交下标 0、1、2 返回。"
+  caption="图 1　启动依据是空槽，返回依据是提交下标"
+/>
+
+例如，要求同时最多查两个证据。判定是否做到，数的是**已经调用查询函数且尚未结算**的任务。把三个函数都调用，再逐个等它们的 Promise，服务已经收到三份工作。相反，等两项都完了才补下一项，虽然守住上限，却会让空槽闲着。在不同结束顺序下分别记录「什么时候调用」和「写回哪个下标」，才能区分这两种现象。第 9 题和练习都用这组判断。
+
+### 演练方式
+
+每轮挑四题，按题目所在分组轮换。每题先用 90 秒口述主问题，记下判断和预测。然后展开这题下方的「追问」，用 30 秒作答。两问都答完，再运行对应题号，最后到「参考推演」展开同编号的参考。以下命令从仓库根运行。
+
+```bash
+cd lessons/stage-7/7-4-js-node-deep-dive
+node examples/evidence.mjs 3
+node examples/evidence.mjs all
+```
+
+自己记下每题的三个观察点，每项做到记 1 分。能说出特定场景的结果，能沿代码解释因果，能说出一条证据及其适用边界。追问另记一句「哪个条件改变了我的结论」。下一轮只回做漏掉观察点的题。比如把第 3 题的欠项写成「我漏问代码跑在模块顶层还是 I/O 回调里」，复做时交换条件再回答。
+
+### 题面 · 运行时（1–5）
+
+#### 1. 闭包里的版本到底是哪一个？
+
+差旅界面把待审核行保存在 `selected`。注册两个回调，一个直接读 `selected.version`，一个先用 `const captured = selected` 再读 `captured.version`。注册后切到第 2 版，又把旧对象的 `version` 原地改成 3。两个回调各读到多少？若提交审核时必须绑定点击那刻的事实，还需要保存什么？
+
+<details>
+<summary>第 1 题追问</summary>
+
+如果把 `const captured = selected` 换成 `const captured = { ...selected }`，两个回调分别会读到什么？
+
+</details>
+
+#### 2. 调用 resolve 之后，then 已经执行了吗？
+
+旧库返回一个带 `then` 方法的对象。构造 Promise 时同步输出 `executor`，调用 `resolve(thenable)` 后输出 `after resolve`。这个 `thenable.then` 会打印自己的名字，再提供「第 2 版」。外层注册成功回调打印版本，并打印 `sync end`。报出五条日志的顺序，解释为什么调用 `resolve` 之后还能看到后面的同步日志。
+
+<details>
+<summary>第 2 题追问</summary>
+
+executor 在 resolve 后又抛错呢？
+
+</details>
+
+#### 3. 同一段代码搬到 ESM 顶层为什么变序？
+
+两个脚本的顶层依次登记 `process.nextTick`、`Promise.resolve().then`、`queueMicrotask`，并同步打印 `sync`。三个回调各打印自己的名字。分别预测独立执行的 CJS 和 ESM 的输出顺序。
+
+<details>
+<summary>第 3 题追问</summary>
+
+把三次登记都搬到同一个 `readFile` 回调里，输出顺序会变吗？
+
+</details>
+
+#### 4. 读文件回调里的 immediate 和 timeout 谁先？
+
+在同一个 `fs.readFile` 完成回调里先登记 `setTimeout(fn, 0)`，再登记 `setImmediate(fn)`。分别记录两条日志。哪一个先输出？
+
+<details>
+<summary>第 4 题追问</summary>
+
+如果把两次登记直接挪到模块顶层，还能用同样的推理确定顺序吗？
+
+</details>
+
+#### 5. 加了 await，为什么心跳还是插不进来？
+
+证据索引循环分三批同步工作，每批末尾写 `await Promise.resolve()`。第一批开始前已经安排了一个 `setImmediate` 心跳。预测心跳会夹在哪两批之间或末尾。改成 `await` 一个由 `setImmediate` 完成的 Promise，预测有何变化。
+
+<details>
+<summary>第 5 题追问</summary>
+
+换成 `setImmediate` 后，如果每批仍需同步计算约 300 ms，心跳会怎样？你会怎么改？
+
+</details>
+
+### 题面 · 异步（6–12）
+
+#### 6. 两次 await 慢在了哪里？
+
+查询 travel 和 finance 两份证据，两项之间无数据依赖。第一种写法逐项调用并等待，第二种把两个调用写进同一个 `Promise.all`。用「开始、完成」描述两条路径，说明什么时候第二种写法不能直接采用。
+
+<details>
+<summary>第 6 题追问</summary>
+
+finance 查询需要 travel 返回的授权上下文怎么办？
+
+</details>
+
+#### 7. Promise.all 抛错后，数据库还是被修改了？
+
+一个批次同时启动证据读取和审核记录写入。读立刻失败，写被实验闸门挡住。等待 `Promise.all` 的调用者先看到失败，随后闸门放行。写入可能发生吗？要是产品要求读失败后绝不产生审核记录，需要哪一层承诺？
+
+<details>
+<summary>第 7 题追问</summary>
+
+调用方超时后准备重试写入呢？
+
+</details>
+
+#### 8. 点击停止以后，哪些工作真的会停？
+
+同一批中，A 使用支持 `signal` 的 Node 计时 Promise 模拟上游，B 的 Promise 只等待自己的闸门，底层从未读过 signal。先调用 `abort()`，观察 A，再放行 B。分别会发生什么？你打算用哪两类证据分别说明界面停止等待和后端资源结束？
+
+<details>
+<summary>第 8 题追问</summary>
+
+客户端 abort 与后端提交同时发生呢？
+
+</details>
+
+#### 9. 一个 Promise 数组能在事后限制并发吗？
+
+代码已经执行 `jobs.map(start => start())`，然后把得到的三个 Promise 交给一个号称最多并发两项的收集器。三个查询在各自第一个 `await` 前记录启动。收集器读到列表之前已有几条启动日志？如何改输入契约，让第 2 项先完成时马上补第 3 项？
+
+<details>
+<summary>第 9 题追问</summary>
+
+把它叫限速会误导什么？
+
+</details>
+
+#### 10. 为什么日志丢了最早的错误？
+
+读取证据在 `try` 中抛出 `read failed`，在 `finally` 中异步关闭连接又抛出 `close failed`。调用方实际收到哪个错误？如果日志必须报告读取失败和关闭失败，应该在哪一层保留两份原因？
+
+<details>
+<summary>第 10 题追问</summary>
+
+读取成功、清理失败呢？
+
+</details>
+
+#### 11. Worker 和 libuv 线程池能互相代替吗？
+
+一个 Node 服务有三种耗时：大附件的纯 JS 计算、`crypto.pbkdf2` 回调等待、HTTP 响应慢。队友提议增大 `UV_THREADPOOL_SIZE` 同时解决三种问题。逐项说明它可能改变什么，并说出一个适合验证的对照。
+
+<details>
+<summary>第 11 题追问</summary>
+
+每次短请求都新建 Worker 呢？
+
+</details>
+
+#### 12. 两个并发请求的 requestId 到哪去了？
+
+两个请求以各自 ID 调用 `AsyncLocalStorage.run`，都经过一次受 Node 跟踪的异步回调。请求 A 在其作用域里给共享 EventEmitter 注册普通回调和一个经 `AsyncLocalStorage.bind` 绑定的回调。稍后，外部调度器在两个作用域之外触发事件。请求中的两条日志和事件中的两条日志分别归到哪？
+
+<details>
+<summary>第 12 题追问</summary>
+
+收到没有上下文的消息可照样鉴权吗？
+
+</details>
+
+### 题面 · 流与内存（13–20）
+
+#### 13. write 返回 false，那段数据要重发吗？
+
+慢速写入端的 `highWaterMark`（缓冲阈值）设为 1 字节，写 `a` 时 `write` 返回 `false`，写入端等外部信号才完成。写入端最后要按顺序得到 `a` 和 `b`。如何安排下一次写入？如果写入端在等待期间报错或提前关闭，怎样防止等待永远挂起？
+
+<details>
+<summary>第 13 题追问</summary>
+
+忽略 `false` 继续写会怎样？
+
+</details>
+
+#### 14. 为什么完整汉字进来以后变成了替换字符？
+
+UTF-8 字符「住」用三个字节编码。网络分片恰好切成首个字节和后两个字节。分别 `toString('utf8')` 后拼接和用流式 `TextDecoder` 解码后拼接，各得到什么？收到完整字符后，是否就一定收到了完整的 SSE 事件？
+
+<details>
+<summary>第 14 题追问</summary>
+
+尾部缺字节怎么办？
+
+</details>
+
+#### 15. 一次性监听为什么越攒越多？
+
+每次查询通过 `events.once(bus, 'reply')` 等待消息。有些调用的上层等待会超时，之后再也收不到对应的 reply。另有一版给 `once` 传 signal，并在超时时 abort。怎样证明第二版撤销了订阅？如果多个请求共用一个未带请求 ID 的 reply 事件，又会出什么问题？
+
+<details>
+<summary>第 15 题追问</summary>
+
+怎样同时解决遗留监听与关联？
+
+</details>
+
+#### 16. RSS 涨了，怎么从四个指标缩小范围？
+
+批量下载后的内存图显示 RSS 和 `arrayBuffers` 上升，`heapUsed` 变化很小。有人只看 V8 堆，说肯定没有内存问题。解释 `rss`、`heapUsed`、`external`、`arrayBuffers` 分别覆盖什么，给出下一条要追的证据。哪些指标不能相加？
+
+<details>
+<summary>第 16 题追问</summary>
+
+buffer 已释放而 RSS 没回落呢？
+
+</details>
+
+#### 17. 清空局部变量为什么没释放证据？
+
+长期存活的 Map 保存 `runId → 回调`。回调闭包捕获了本次请求对象，而处理函数把另一个指向同一对象的变量设成 `null`。为什么之后还能从 Map 读到内容？画出保留路径，并说如何区分合理缓存和无界增长。
+
+<details>
+<summary>第 17 题追问</summary>
+
+只把回调写成箭头函数能解决吗？
+
+</details>
+
+#### 18. 把 Map 换成 WeakMap 能获得自动过期缓存吗？
+
+核对员按字符串 `docId` 查缓存，需要枚举条目并按数量淘汰。队友推荐 WeakMap，因为它看起来能省内存。把两个内容相同的对象分别作为键和查询项，会命中吗？这个需求适合怎样的缓存结构？什么样的元数据适合 WeakMap？
+
+<details>
+<summary>第 18 题追问</summary>
+
+给所有 docId 创建一个长期 Map 里的包装对象再作为弱键呢？
+
+</details>
+
+#### 19. 缓存一个字节，为什么还占一整块？
+
+用 `Buffer.alloc(4096, 65)` 创建源 Buffer，取 `subarray(0, 1)` 得到视图，再用 `Buffer.from(view)` 复制。把源 Buffer 的第一个字节从 65（`A`）改为 66（`B`）。视图与副本各读到什么？视图的 `byteLength` 和 `buffer.byteLength` 各是多少？
+
+<details>
+<summary>第 19 题追问</summary>
+
+何时宜用视图？
+
+</details>
+
+#### 20. 把 ArrayBuffer 传给 Worker 后，主线程还能读吗？
+
+转交一个独占的 4 字节 ArrayBuffer，首字节为 65。发送方还有一个指着同一底层区域的 Uint8Array。使用 transfer list 以后，发送方 buffer、发送方视图、接收方 buffer 的长度各是多少？若主线程仍需访问这份数据，怎么选复制、转移或共享？
+
+<details>
+<summary>第 20 题追问</summary>
+
+主线程只需要显示首字节怎么办？
+
+</details>
+
+### 参考推演
+
+主问题和追问都答完后，再展开同编号的参考。每题实验用 `node examples/evidence.mjs` 加上题号运行。
+
+<details>
+<summary>1. 闭包捕获与引用别名</summary>
+
+**推演**　输出 `[2,3]`。第一个闭包访问同一个可重新赋值的绑定，调用时该绑定已指向第 2 版对象。第二个闭包访问另一个绑定，它一直指向原对象，原地修改对这个引用可见。提交事件要用点击当刻的取证字段，例如知识库、文档 ID、版本号和引用区间，用值构建独立记录。
+
+**证据**　脚本对同一个初始对象同时做了一次替换和一次原地修改。只删掉 `captured.version = 3`，会得到 `[2,1]`。
+
+**易错点**　`const` 固定绑定。绑定里的对象仍可被其他引用原地修改。
+
+**追问参考**　直接读 `selected` 的回调仍读到 2，读副本的回调会读到 1。浅拷贝复制了本题的数值字段，嵌套对象字段仍共享引用。要让审计记录独立，应明确提取字段，或按可复制的数据契约复制。
+
+</details>
+
+<details>
+<summary>2. executor、thenable 和反应回调</summary>
+
+**推演**　`executor → after resolve → sync end → thenable.then → 第 2 版`。构造器同步调用 executor。输入是 thenable（有可调用 `then` 的对象），`resolve` 安排后续工作采用它的结果。本题的 `then` 是普通方法，方法体在后续 Promise job 里运行，成功回调随后执行。
+
+**证据**　两条同步日志都在 `thenable.then` 之前。把对象换成一段普通字符串，成功回调仍晚于 `sync end`。若 `then` 是 getter，读取属性本身可在调用 resolve 时产生同步副作用。
+
+**易错点**　把「调用 resolve」说成「同步执行所有成功回调」。采用一个未结算的 thenable 后，目标 Promise 可继续等待。
+
+**追问参考**　本轮 resolve 已接管结算权，后续 reject 不会覆盖它采用的结果。
+
+</details>
+
+<details>
+<summary>3. 两类入口的调度顺序</summary>
+
+**推演**　CJS 是 `sync → nextTick → promise → microtask`。ESM 是 `sync → promise → microtask → nextTick`。Node 有自己的 next-tick 队列，Promise 回调与 `queueMicrotask` 使用微任务队列。在本题的独立 ESM 入口里，模块执行已经位于微任务内，排入同一队列的工作先继续运行。
+
+**证据**　同一字符串由两个子进程以不同 `--input-type` 执行，回调和打印完全相同。两个输出的差异来自执行上下文。
+
+**易错点**　把 CJS 顶层观察到的顺序套进任何回调。
+
+**追问参考**　把这段代码放进普通 I/O 回调，会得到 `sync → nextTick → promise → microtask`。Node 处理该回调之后先处理 next-tick 队列。用子进程复测移动后的代码。
+
+</details>
+
+<details>
+<summary>4. I/O 回调之后的 check 阶段</summary>
+
+**推演**　`immediate → timeout`。从该 I/O 回调返回后，事件循环可以进入 check 阶段执行 `setImmediate`。这个回调内新建的 timer 要在定时器的调度机会到来后执行。定时器的延迟参数是最早可调度阈值。
+
+**证据**　实际读本课源码的完成回调内登记两项，timer 登记得更早，日志仍是 immediate 在前。
+
+**易错点**　以为先登记的回调一定先执行，或者把 `0` 当作同步调用。
+
+**追问参考**　顶层的启动时机取决于入口和运行条件。若业务要求有序，让第二步由第一步显式调用，或等待第一步的确认。
+
+</details>
+
+<details>
+<summary>5. 微任务让步与事件循环让步</summary>
+
+**推演**　使用已 fulfilled 的 Promise 时是 `batch 1 → batch 2 → batch 3 → heartbeat`。后续批次都进入微任务队列，队列清空才轮到心跳。改成每批等待 `setImmediate` 的完成信号，本题心跳先登记，得到 `batch 1 → heartbeat → batch 2 → batch 3`。
+
+**证据**　两个分支仅改变批次末尾的等待对象。用顺序而非毫秒值可复验这件事。
+
+**易错点**　把所有 `await` 都说成「让 I/O 有机会」。要看等待的操作何时、在哪个调度机会完成。
+
+**追问参考**　主线程仍会被单批占住 300 ms 左右。缩小批次，或把大段纯 JS 计算移到有界 Worker 池。用事件循环延迟和端到端响应时间分别复核。
+
+</details>
+
+<details>
+<summary>6. 独立调用的启动点</summary>
+
+**推演**　逐项写法是「启动 travel、travel 完成、启动 finance、finance 完成」。本题的模拟查询要等到 `setImmediate` 才完成，所以同时调用时两个启动都在第一个完成之前。是调用 `query` 启动工作，`Promise.all` 负责等待。它按输入位置返回结果。
+
+**证据**　脚本用 `setImmediate` 作为两个查询的完成信号，分别记录启动与完成。证据显示重叠，耗时收益仍取决于资源和上游容量。
+
+**易错点**　仅凭代码里有 `Promise.all` 就判断并发。如果数组里写的是两个已等待完成的值，并发机会已经错过。
+
+**追问参考**　先等待 travel，再调用 finance。依赖解除后，无依赖的校验项可以受限并发。
+
+</details>
+
+<details>
+<summary>7. 聚合 Promise 和业务副作用</summary>
+
+**推演**　输出先是 `batch rejected`，放行后仍有 `write committed`。聚合 Promise 的拒绝改变了调用方观察到的结果，先前启动的写入仍由数据库或服务执行。要求读失败不落记录时，应确认读结果后再写，或者用业务存储支持的事务边界保证原子性。
+
+**证据**　脚本先承接聚合拒绝，再放行写入。如果先放行再等待，写还可能早于调用方看到失败。真实排查要比对操作 ID 与存储中记录的状态。
+
+**易错点**　把 fail-fast 当成取消或回滚。两者都要工作执行方提供配合或保证。
+
+**追问参考**　保留原操作 ID 做幂等，并先查原操作的提交状态。连接断开不能证明存储未提交。
+
+</details>
+
+<details>
+<summary>8. 取消需要传到执行方</summary>
+
+**推演**　`abort()` 发出取消信号，计时 Promise 收到后以 `AbortError` 拒绝；忽略信号的 B 在闸门开启后仍然完成。分别验证界面停止更新的状态证据，以及后端停止读写、释放资源的证据。
+
+**证据**　日志先出现 `AbortError`，放行后仍出现 `unaware finished`。前者证明该 API 接受 signal 并取消了计时，不能推出另一项停止。
+
+**易错点**　用 `Promise.race` 得到超时分支就宣布请求停止。竞争的其他分支仍能继续。
+
+**追问参考**　检查后端的最终状态，使用操作 ID 查询或幂等重试。信号可能到得太晚。
+
+</details>
+
+<details>
+<summary>9. 把启动权交给有空位的执行者</summary>
+
+**推演**　已出现三条启动日志。接受一组可调用但尚未调用的函数，只有空槽占用时才调用；每项结算释放一槽；结束时按提交下标读结果。
+
+**证据**　下面在调用 `Promise.allSettled` 前已经读到 `[1,2,3]`。练习里的闸门能观察初始只启动两项、第二项先完成后立即启动第三项。
+
+```js file="../../../../lessons/stage-7/7-4-js-node-deep-dive/examples/async.mjs" region="q09"
+```
+
+**易错点**　用限流器包住已启动的 Promise，或者每凑两项等整批完成再继续。前者来不及限制，后者空槽补位慢。
+
+**追问参考**　本课限制的是同时在途的数量。查询很快时，同一秒仍可能启动很多项。每秒预算需要单独设计。
+
+</details>
+
+<details>
+<summary>10. finally 的失败怎样覆盖原失败</summary>
+
+**推演**　`finally` 里异步清理完又抛出错误，调用者收到 `close failed`。在接收正文异常时保留原失败，对清理使用独立的异常处理。对外按错误契约以读取失败为主并记录清理失败，或显式返回聚合错误供调用方读取。
+
+**证据**　第一条 close 日志来自清理，第二条 close 日志是调用方看到的错误。去掉清理的 throw，调用方才看到 `read failed`。
+
+**易错点**　把 `finally` 当成不影响结果的观察回调。从其中 throw 或 return 都会改变控制流。
+
+**追问参考**　按资源安全的约定决定能否返回读取结果，同时保留清理失败。遇到连接状态不确定时，先阻止归还连接供下个请求使用。
+
+</details>
+
+<details>
+<summary>11. 哪份工作在哪个线程上执行</summary>
+
+**推演**　纯 JS 计算默认占调用它的 JS 线程，可移入 `worker_threads`；libuv 的共享线程池主要承担若干异步文件、加密、压缩和 `dns.lookup` 等操作，扩大池子可能改变 `pbkdf2` 的排队时间。HTTP socket 通常由操作系统就绪通知驱动。先确认慢在 DNS、建立连接、上游响应或应用回调中的哪段。
+
+**证据**　脚本里的求和返回 `workerIsMain: false`，校验值为 5000050000。这组输出只回答纯 JS 计算在哪条线程执行。Node 的线程池文档列出了异步 `pbkdf2` 和 `dns.lookup`。要验证实际排队，启动两个线程池大小不同的进程，保持加密任务数量和参数一致，观察加密、`dns.lookup` 和 HTTP 各阶段的等待。HTTP 对照可以用 IP 直连绕开 DNS，再单独计量远端响应等待。 [Node.js 线程池大小](https://nodejs.org/docs/latest-v24.x/api/cli.html#uv_threadpool_sizesize)
+
+**易错点**　把 libuv 池当作可接收任意 JS 回调的 Worker 池。
+
+**追问参考**　先量启动、传输、计算三段的成本。使用常驻且有界的队列，超预算时拒绝或延后。
+
+</details>
+
+<details>
+<summary>12. 请求上下文和事件触发点</summary>
+
+**推演**　两次 `run` 中创建的异步路径分别得到 A、B。普通监听器在 `emit` 的调用上下文运行，本题在那里无上下文。绑定的回调捕获了创建时的上下文，得到 A。
+
+**证据**　同一 emitter、同一个同步 `emit`，两个监听器结果分别是「无上下文」和 A。独立的异步路径得到 `["A","B"]`。
+
+**易错点**　把上下文传播等同于「所有注册时活跃的上下文都被捕获」。普通 EventEmitter 的注册只保存回调。
+
+**追问参考**　根据消息携带的经验证身份重新进入处理作用域。requestId 用来关联日志，不能证明身份。
+
+</details>
+
+<details>
+<summary>13. 背压是暂停继续写的信号</summary>
+
+**推演**　`write('a')` 已把该片交给写入端。`false` 表示缓冲达到阈值，后续写入应暂停，等 `drain` 后再写 `b`。手写等待要让 `error`、提前 `close` 和取消进入同一清理路径。若其他代码能提前调用 `end()`，还要处理 `finish`。它表示可写端已结束，可能先于 `close`，此时不能继续写 `b`。掌控整条流时，可用 `pipeline` 传播错误和处理停止。
+
+**证据**　脚本在放行前已观测到 `a`，正常结束后收到 `["a","b"]`，`acceptedMore` 是 false。另一条路径用无错误的 `destroy()` 提前关闭写入端。收到 `close` 后，`prematureClose` 仍显示 `drained: false`、`drainListeners: 1`。单等 `drain` 无法处理中途关闭，示例随后用 signal 清掉残留监听。
+
+**易错点**　重发 `a` 会复制数据。缓冲阈值也不是进程的硬内存上限。
+
+**追问参考**　增长速度可能压过释放速度。记录在途、写缓冲长度和连接结束路径，再决定限速或断开慢消费者。
+
+</details>
+
+<details>
+<summary>14. 字符边界和事件边界</summary>
+
+**推演**　逐片解码得到 `���`，流式解码得到 `住`。用同一个 decoder，逐片传 `{ stream: true }`，末尾无参 `decode()` 收尾。字符恢复后仍要用 SSE 的空行边界组事件，并按协议检查完成信号。
+
+**证据**　下面的两种方式接收完全相同的三个字节。
+
+```js file="../../../../lessons/stage-7/7-4-js-node-deep-dive/examples/memory.mjs" region="q14"
+```
+
+**易错点**　用每个 chunk 的边界对齐字符，或把字符恢复当作完整事件。
+
+**追问参考**　默认解码器在最终 flush 时会产出替换字符。若协议要求错误可见，可以用 `fatal: true`，并为截断定义错误处理。
+
+</details>
+
+<details>
+<summary>15. 取消等待，同时移除监听</summary>
+
+**推演**　本题调用带 signal 的事件等待，调用 abort 后以 `AbortError` 退出并清除订阅。只把外层超时 Promise 和事件等待竞争，订阅还留着。共享 reply 事件若无相关 ID，一次响应可能唤醒多个等候，交给错误的请求。
+
+**证据**　传 signal 的路径里，`listenerCount('reply')` 从 1 变为 0，等待以 `AbortError` 结束。另一条路径用 `Promise.race` 模拟外层超时，超时后仍有 1 个监听器。随后再加一个监听器并发出一条响应，两项都收到「请求 A 的响应」。
+
+**易错点**　以为「最多触发一次」等价于「会及时释放」。一直等不到事件时，订阅不会靠触发自行删除。
+
+**追问参考**　用请求 ID 路由到单个等待者。完成、失败、取消和超时都通过同一个移除路径。
+
+</details>
+
+<details>
+<summary>16. 先定位哪类字节在增长</summary>
+
+**推演**　RSS 是该进程当前驻留的内存总量，包含堆、代码和原生内存等。`heapUsed` 是 V8 堆已用空间。`external` 统计 V8 管理的 JS 对象所绑定的外部 C++ 内存。`arrayBuffers` 统计 ArrayBuffer、SharedArrayBuffer 及 Node Buffer 的底层分配，已计入 `external`。RSS 衡量进程驻留内存，和 V8 堆、外部内存的统计口径不同。把 RSS 与任一项相加无法算出总内存。观察同负载下多轮请求结束后的基线和在途量，再追缓存、队列、未消费流是否长期保留 Buffer。
+
+**证据**　脚本在分配并填充 8 MiB Buffer 前后采样。一次样本的 `arrayBuffers` 及 `external` 各增 8 MiB，`heapUsed` 取整后变化为 0 MiB。RSS 和堆差值依机器、分配器及采样时机而变，单次测量不足以证明泄漏。
+
+**易错点**　把 arrayBuffers 与 external 再相加，或只看堆指标推断整个进程的内存状态。
+
+**追问参考**　分配器可能保留内存供再利用。检查后续请求能否复用、RSS 是否趋稳，再看原生分配或碎片证据。
+
+</details>
+
+<details>
+<summary>17. 从长寿命 Map 找保留路径</summary>
+
+**推演**　路径是「长寿命持有者 → Map → 回调 → 闭包保留的绑定 → 请求对象」。清掉另一条引用不会切断这条路径。用可控容量或清理策略约束生命周期，核对实际流量下保留条目的数量和年龄，并比较重复负载结束后的堆快照。
+
+**证据**　清空外层变量后仍能通过 Map 读到「travel 第 2 版」。删除条目后计数为 0，证据说明这条保留路径被切断。何时 GC 和是否还有其他路径需要另查。
+
+**易错点**　只统计请求总数和内存总量就判断泄漏。应在生命周期结束的同一阶段量，并验证谁仍持有对象。
+
+**追问参考**　箭头函数同样能捕获绑定。缩小闭包里保留的对象，或在工作完结时清理长寿命容器。
+
+</details>
+
+<details>
+<summary>18. WeakMap 的键身份和回收边界</summary>
+
+**推演**　本题同对象命中，新的同 ID 对象 miss。WeakMap 使用对象身份，也支持未注册的 symbol 键。它不提供枚举和容量查询，回收跟着键的可达性。字符串 docId 的缓存可用 Map 加 TTL 或容量策略；绑定到某个实例的可选元数据则适合 WeakMap。
+
+**证据**　脚本用同一个对象和一个内容相同的新对象分别查询，结果为「第 2 版」和 miss，且没有迭代器。这个实验不需要也不尝试证明 GC 时间。
+
+**易错点**　把弱引用想成按内容比较，或当成到时自动失效的 TTL。
+
+**追问参考**　包装对象仍被长期强引用。WeakMap 在这条路径下无法随条目生命周期自动释放。
+
+</details>
+
+<details>
+<summary>19. 视图长度与底层字节数</summary>
+
+**推演**　视图为 B，副本为 A。视图长度为 1，引用的底层区域为 4096。缓存的小视图还可能阻止大区域回收。需要长期保留少量字节时复制出来，并测总复制成本和持有的底层大小。
+
+**证据**　脚本使用题面给出的 `Buffer.alloc(4096, 65)`，输出 `view: "B"`、`copy: "A"`、`viewBytes: 1`、`viewBackingBytes: 4096`。把源分配改成 `Buffer.from(new ArrayBuffer(8192), 0, 4096).fill(65)` 后，源 Buffer 仍有 4096 字节，`viewBackingBytes` 变为 8192。`Buffer.from(view)` 复制视图中的数据，副本自身的底层分配由 Node 决定。 [Buffer.buffer](https://nodejs.org/docs/latest-v24.x/api/buffer.html#bufbuffer)
+
+**易错点**　把视图理解成拷贝，或依据 Buffer 的 `slice` 名字套用普通数组的复制语义。
+
+**追问参考**　解析中短期切片且源底层区域本就要保留时，可减少复制。长期缓存的小块则先量保留成本。
+
+</details>
+
+<details>
+<summary>20. 转移对象会使发送方的区域分离</summary>
+
+**推演**　长度依次是 0、0、4，接收方首字节仍为 65。独占的 ArrayBuffer 进 transfer list 后，发送方的底层区域从原对象分离，同一底层区域上的视图都失去字节。双方都需要独立修改数据时可复制。明确交出所有权时转移。确实要并发共享时使用 SharedArrayBuffer，并在有并发写入约束的地方设计同步。
+
+**证据**　脚本使用同样支持 transfer list 的 MessageChannel，观察发送方和接收方长度。第 11 题另证实实际 Worker 的计算位置。
+
+**易错点**　把子视图当成独占资源。Node 某些 Buffer 的底层区来自池，复制或转移前先验证分配方式、范围和其他视图。
+
+**追问参考**　可以先复制那一个值再转移。这样保留最小需要的信息，无需复制整块数据。
+
+</details>
+
+## 动手写
+
+你会把第 6～10 题落成一个证据收集器。调用方给它查询函数和并发上限，拿回每项的结算记录。函数暂时不负责超时、取消或重试，整批返回时每项都已结算。第 8 题的取消要由查询函数的 I/O 接口配合。
+
+### 第一步：先保存每个查询的结算记录
+
+从仓库根用 `pnpm lesson start 7.4` 开始。用下面整段替换 `workspace/7.4/src/index.ts`。每个查询都在自己的 `try` 中调用并等待，所以同步抛错和异步拒绝都能用同一分支处理。查询可以直接返回值，也可以返回 Promise 或其他带 `then` 方法的 `PromiseLike`，由 `await` 等它结算。失败记录保留原原因，原原因是对象时也保留其引用。
+
+```ts file="../../../../lessons/stage-7/7-4-js-node-deep-dive/examples/steps/step1/src/index.ts" region="sequential"
+```
+
+从仓库根运行 `pnpm lesson test 7.4`，此时应满足 4 条，缺少并发补位和乱序完成两条。这个版本先把失败语义走通，一次只启动一个查询。
+
+### 第二步：用空槽启动并按下标结算
+
+再次用下面整段替换同一文件。让 `nextIndex` 同时充当「下一个待启动项」的游标，`runSlot` 在调用查询前领取下标，结算后立即领取下一项。领取发生在第一次等待之前，不同槽不会领到同一项。每个结果写回领取时的下标，调用方会拿到与提交顺序一致的列表。
+
+```ts file="../../../../lessons/stage-7/7-4-js-node-deep-dive/examples/steps/step2/src/index.ts" region="concurrent"
+```
+
+再次判题应满足 6 条。运行 `pnpm lesson demo 7.4 --mine`，对照模拟的证据查询与返回记录。finance 访问失败后，仍能查询 travel 的第 1 版。业务上引用时要分别核对知识库、文档 ID、版本，以及查询权限。
+
+```text title="运行输出"
+第 1 幕：并发上限为 2，查询各自结算
+开始：travel 第 2 版
+开始：finance 同名文档
+开始：travel 第 1 版
+第 2 幕：按提交顺序交给核对员
+1 fulfilled 每晚 650 元
+2 rejected 当前身份无权限
+3 fulfilled 每晚 500 元
+```
+
+## 常见错误
+
+### 上限明明是 2，三条查询都已经启动
+
+先对列表 `map(job => job())` 会把启动动作提前。用第 9 题脚本看聚合等待之前的启动数。练习中让槽位领取函数后再调用，判题会扣住在途项检查是否提前启动。
+
+### 第二项完成了，第三项还在排队
+
+按固定批次调用 `Promise.all`，同批未完成的慢查询会挡住下批。练习判题先在两个槽位里只放行第二项，验证第三项会补位。再用三个槽位让第二项拒绝，第一项和第三项仍在等待，此时第四项也应开始。
+
+### 返回列表的第二条记录被当成第一条引用
+
+把完成记录依次 push，会得到完成顺序。练习判题先放行第二个查询再放行第一个，要求保留对应的提交下标。
+
+### 页面提示超时，服务随后仍写入记录
+
+外层聚合失败或等待超时后，已启动的工作可能仍在运行。用第 7、8 题看写入完成与忽略信号两种现象。把取消传给支持它的执行方，对已提交的写入按业务契约核对终态。
+
+### 只保留一个字节，快照里却还有整个底层缓冲区
+
+`subarray` 返回共享底层区域的视图，视图长度不代表底层大小。用第 19 题看别名修改与字节数。独立保存时复制所需片段，确认缓存不会继续握着源视图。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="CJS 和 ESM 顶层对 nextTick、Promise 回调的输出顺序不同。面试官把片段改放进同一个 readFile 回调，哪条推理还成立？"
+  options={[
+    '先确认执行上下文，再推演 Node 如何处理两条队列',
+    '由文件的模块格式决定，回调从哪里进入完全无关',
+    '三个回调会统一进入同一队列，按照全局登记顺序执行',
+    '只要含有 ESM import，Promise 回调一定抢在 nextTick 之前',
+  ]}
+  answer={1}
+  explanation="独立 ESM 顶层已处在微任务上下文。readFile 回调有自己的进入时机，不能套用顶层输出，也不能把 next-tick 与微任务当成一个队列。"
+/>
+
+<Quiz
+  type="single"
+  question="并发上限为 2，查询 0 还悬着，查询 1 刚完成，查询 2 等待开始。为了用满空槽并保持结果顺序，此刻怎么办？"
+  options={[
+    '等待查询 0 完成后，再把下一批一起启动',
+    '启动查询 2，按提交下标保存每项结算结果',
+    '启动查询 2，并按完成顺序逐项追加结果',
+    '把三个查询都预先启动，再限制等待的数量',
+  ]}
+  answer={2}
+  explanation="查询 1 结算后已有空槽。按下标保存可以保留提交顺序。等查询 0 才放下一批会让空槽闲置。"
+/>
+
+<Quiz
+  type="single"
+  question="上层用了 Promise.race 限制等待时间，已经返回超时。日志后来仍写出已提交。哪项解释符合这两条证据？"
+  options={[
+    '超时定时器自动把同批其他 Promise 变成了拒绝状态',
+    '只要调用方遇到超时，原写入就会被数据库自动回滚',
+    '超时先结束调用方等待，执行方随后仍可提交写入',
+    '写入日志来自 Promise.race 把失败分支改成了成功',
+  ]}
+  answer={3}
+  explanation="race 只转发先结算的结果。要停止实际操作得传递执行方能响应的信号，提交以后还要查终态。"
+/>
+
+<Quiz
+  type="single"
+  question="写了一个块，write 返回 false，写入端仍打开且稍后能正常排空。下一步怎么安排？"
+  options={[
+    '先重写同一个块，用第二次返回值判断有没有成功',
+    '立即 end，等待排空后再向结束的流写入下一块',
+    '把同一块再排队，等 drain 后和下一块一起发',
+    '保留已交给流的数据，等 drain 再写下一块',
+  ]}
+  answer={4}
+  explanation="false 表示要暂停后续写入，当前块已经交给写入端。重写会导致重复数据。"
+/>
+
+<Quiz
+  type="single"
+  question="一段在请求完成后留下的 Buffer 视图只有 1 字节，快照还显示它引用着 4096 字节的底层内存。最直接的验证是什么？"
+  options={[
+    '打印 view.length，和整个流程开始前的请求数做对比',
+    '同时量视图和 backing buffer 的字节数，观察引用路径',
+    '只监听 GC 通知，出现回收事件就认为这块已经释放',
+    '把 RSS 和 heapUsed 相加，检查数值是否等于视图长度',
+  ]}
+  answer={2}
+  explanation="视图和底层区域是两处不同的观测点。有短视图引用大区域时，视图的长度不足以说明保留成本。"
+/>
+
+<Quiz
+  type="single"
+  question="请求 A 在 run 内注册普通 EventEmitter 监听，之后由无上下文的批处理代码 emit。哪项能解释监听里拿不到 A？"
+  options={[
+    '普通监听随 emit 的调用上下文执行，可用 bind 捕获 A',
+    '不同的 EventEmitter 必须各自创建新 AsyncLocalStorage',
+    '跨过任何一个异步操作后，AsyncLocalStorage 都会丢失',
+    '只要监听函数捕获普通局部变量，就会自动捕获异步上下文',
+  ]}
+  answer={1}
+  explanation="普通注册只保存回调，触发点决定其执行时看到的上下文。绑定回调才会捕获注册时的上下文。"
+/>
+
+## 练习
+
+在 `workspace/7.4/src/index.ts` 完成 `collectEvidence`。判题逐项核对以下行为：
+
+- 拒绝非法并发上限，并且不启动任何查询
+- 空列表返回空结果，重复提交的同一个查询各执行一次
+- 同步抛错和异步拒绝都保留原原因，后续查询继续
+- 等待已启动的异步查询结算后才返回
+- 在途查询用满并发上限，任一查询结束就补进下一项
+- 查询乱序完成时按提交顺序返回结果
+
+<Command step={1} title="开始练习" command="pnpm lesson start 7.4" />
+<Command step={2} title="检查要求" command="pnpm lesson test 7.4" />
+<Command step={3} title="看自己的执行效果" command="pnpm lesson demo 7.4 --mine" />
+
+口述复盘任选一题做条件变更。以第 7 题为例，先预测把「开始写入」挪到「读取成功」之后的结果，再复述生产环境里怎样核对一项写操作已经提交。带着这份证据去回答第 8 题的追问。
+
+## 小结
+
+- 事件顺序要说清入口条件，同一个任务的结束与下一次调度可以分别观察。
+- 启动、等待、取消和回滚各有执行方；单项结算和批次结果保留各自的状态。
+- 流的缓冲阈值、字节边界和消息边界各有单独的检查点。
+- 内存先看增长范围，再沿引用路径和资源生命周期确认原因。
+
+## 延伸阅读
+
+- [Node.js 事件循环与 I/O 回调](https://nodejs.org/learn/asynchronous-work/event-loop-timers-and-nexttick) · [nextTick 与微任务队列](https://nodejs.org/docs/latest-v24.x/api/process.html#when-to-use-queuemicrotask-vs-processnexttick)
+- [ECMAScript Promise resolve 函数](https://tc39.es/ecma262/#sec-promise-resolve-functions) · [Promise.all](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Promise/all)
+- [Node.js 计时 Promise 的取消](https://nodejs.org/docs/latest-v24.x/api/timers.html#cancelling-timers) · [AsyncLocalStorage.bind](https://nodejs.org/docs/latest-v24.x/api/async_context.html#static-method-asynclocalstoragebindfn)
+- [Node.js 线程池大小](https://nodejs.org/docs/latest-v24.x/api/cli.html#uv_threadpool_sizesize) · [Worker 与转移列表](https://nodejs.org/docs/latest-v24.x/api/worker_threads.html#considerations-when-transferring-typedarrays-and-buffers)
+- [Node.js Writable.write 和背压](https://nodejs.org/docs/latest-v24.x/api/stream.html#writablewritechunk-encoding-callback) · [TextDecoder.decode](https://nodejs.org/docs/latest-v24.x/api/util.html#textdecoderdecodeinput-options) · [events.once](https://nodejs.org/docs/latest-v24.x/api/events.html#eventsonceemitter-name-options)
+- [Node.js 内存指标](https://nodejs.org/docs/latest-v24.x/api/process.html#processmemoryusage) · [Buffer.subarray](https://nodejs.org/docs/latest-v24.x/api/buffer.html#bufsubarraystart-end) · [WeakMap](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/WeakMap)

@@ -6,6 +6,7 @@ import { ExitCode } from '../src/exit-codes.ts';
 import { judge, judgeExitCode, printJudgeOutcome, type JudgeOutcome } from '../src/judge.ts';
 import { locateLesson } from '../src/lessons.ts';
 import type { CaseResult } from '../src/reporters/index.ts';
+import { parseJUnitXml } from '../src/reporters/junit.ts';
 import { captureOutput, makeContext, makeRepo } from './helpers.ts';
 
 const repos: { cleanup(): void }[] = [];
@@ -272,6 +273,91 @@ describe('printJudgeOutcome', () => {
     expect(text).toContain('3 条要求都还没法验证');
     expect(text).not.toContain('第 1 步 存储 > 甲');
     expect(text).toContain('3 条要求中 0 条满足，3 条没满足。');
+  });
+
+  it('模块初始化的英文异常放在实际诊断里，仅详细输出显示堆栈', () => {
+    const results = parseJUnitXml(`<testsuite>
+      <testcase classname="tests/index.test.ts" name="tests/index.test.ts">
+        <failure message="lesson module failed to initialize" type="Error">
+Error: lesson module failed to initialize
+ ❯ solution/src/index.ts:44:7
+        </failure>
+      </testcase>
+    </testsuite>`);
+    const loadFailure = { ...completed(results), output: '测试工具给出的原始输出' };
+    const options = { verbose: false, retryCommand: 'pnpm lesson test 6.10' };
+    const out = captureOutput();
+    printJudgeOutcome(loadFailure, out, options);
+    expect(out.lines).toEqual(
+      expect.arrayContaining([
+        '  说明：判题测试在加载或准备时失败，请根据实际错误检查相关代码或测试环境。',
+        '  期望：判题测试能完成加载和准备，并开始运行',
+        '  实际：Error: lesson module failed to initialize',
+        '各条要求都还没法验证。',
+      ]),
+    );
+    expect(out.text().match(/lesson module failed to initialize/g)).toHaveLength(1);
+    expect(out.text()).not.toContain('solution/src/index.ts:44:7');
+    expect(out.text()).not.toContain('测试工具给出的原始输出');
+    expect(out.text()).not.toContain('没满足的要求');
+    expect(judgeExitCode(loadFailure)).toBe(ExitCode.failed);
+
+    const verbose = captureOutput();
+    printJudgeOutcome(loadFailure, verbose, { ...options, verbose: true });
+    expect(verbose.text()).toContain('堆栈：');
+    expect(verbose.text()).toContain('solution/src/index.ts:44:7');
+    expect(verbose.text()).toContain('测试工具给出的原始输出');
+  });
+
+  it('保留加载失败已有的说明、期望、实际和定位，只显示一次错误', () => {
+    const root = tmpdir();
+    const targetDir = join(root, 'load-failure-target');
+    const error = 'ReferenceError: missingConfig is not defined';
+    const out = captureOutput();
+    printJudgeOutcome(
+      completed([
+        {
+          name: '判题测试没能运行（tests/index.test.ts）',
+          passed: false,
+          loadFailed: true,
+          message: '初始化连接配置失败',
+          expected: '加载连接配置后开始判题',
+          actual: error,
+          stack: `${error}\n ❯ ${join(targetDir, 'index.ts')}:44:7`,
+        },
+      ]),
+      out,
+      { verbose: false, retryCommand: 'x', dirs: { lessonDir: root, targetDir, repoRoot: root } },
+    );
+    expect(out.lines).toEqual(
+      expect.arrayContaining([
+        '  说明：初始化连接配置失败',
+        '  期望：加载连接配置后开始判题',
+        `  实际：${error}`,
+        '  位置：load-failure-target/index.ts 第 44 行',
+      ]),
+    );
+    expect(out.text().match(/期望：/g)).toHaveLength(1);
+    expect(out.text().match(/实际：/g)).toHaveLength(1);
+    expect(out.text().match(/missingConfig is not defined/g)).toHaveLength(1);
+  });
+
+  it('测试文件加载失败但报告没有诊断时，仍然显示中文期望和实际', () => {
+    const out = captureOutput();
+    printJudgeOutcome(
+      completed([
+        { name: '判题测试没能运行（tests/index.test.ts）', passed: false, loadFailed: true },
+      ]),
+      out,
+      { verbose: false, retryCommand: 'x' },
+    );
+    expect(out.lines).toEqual(
+      expect.arrayContaining([
+        '  说明：判题测试在加载或准备时失败，请根据实际错误检查相关代码或测试环境。',
+        '  期望：判题测试能完成加载和准备，并开始运行',
+        '  实际：测试工具没有提供错误说明',
+      ]),
+    );
   });
 
   it('超时时说明可能的原因', () => {

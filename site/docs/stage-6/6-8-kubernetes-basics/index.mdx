@@ -1,0 +1,341 @@
+---
+lesson: '6.8'
+language: typescript
+goals:
+  - 说清 Deployment 如何维持 Pod 副本，以及 Service 如何找到就绪端点
+  - 写出本地服务的 Deployment、Service 和 HTTP 探针
+  - 判断更新是否已交接、坏版停在哪一步，以及该回退到哪个修订
+  - 写出隔离的 kind 实验命令并用集群内请求验证恢复
+prerequisites:
+  - '6.2'
+  - '6.4'
+---
+
+## 为什么需要
+
+差旅工作台的「每晚最多报销多少」查询正在被试点小组使用。下一版查询服务要花几秒加载规则。先停掉旧容器再起新容器，这几秒内就没人能回答。如果新版本一直加载失败，等待时间会变成一次中断。
+
+这节把制度查询放进临时 Kubernetes 集群，让新旧实例交接。同一个地址先返回 v1，交接时可能同时采到 v1 和 v2，完成后再验证能否收到 v2。随后部署一个能启动却始终无法接单的版本，靠运行状态、就绪证据和真实 HTTP 请求判断怎样恢复。6.16 的发布记录也会用到这三个问题：新版本接单了吗、坏版有影响吗、恢复后验证了吗。
+
+## 原理
+
+### Pod 会换，入口要稳定
+
+**Pod** 是 Kubernetes 调度的运行单元。本课一个 Pod 里运行一个 Node 容器。同一个服务有两个 Pod，它们的 IP 各不相同。替换 Pod 时，名字和 IP 都可能变。
+
+**Deployment** 声明副本数和 Pod 模板。控制器不断对照声明和集群实际状态。它通过 **ReplicaSet** 管理一组使用同一模板的 Pod。把镜像改成 v2 会改变模板，发布时能看到代表不同版本的两组 Pod。只改副本数属于扩缩容，模板还是原来的模板。
+
+**Service** 提供固定入口。集群内同命名空间的客户端访问 `http://travel-policy/policy`，集群 DNS 把服务名解析到 Service 地址。Service 根据标签选择 Pod，控制器用 **EndpointSlice** 发布这些端点及其就绪状态。默认情况下，流量会发往就绪端点。本课 Service 对客户端开放 80，Pod 实际监听 8080。
+
+<Figure
+  name="stage-6/6-8-kubernetes-basics/service-endpoints"
+  alt="临时 kind 集群里，客户端访问 travel-policy 的 80 端口。Service 按 app=travel-policy 标签找到两个就绪的 v2 Pod 和一个未就绪的 bad Pod。请求发往 v2 Pod 的 8080，bad Pod 匹配标签但就绪探针返回 503，因此继续等待就绪。"
+  caption="坏版启动后，两个就绪的 v2 Pod 仍在给 Service 接单"
+/>
+
+标签选择条件有两处。Deployment 的 `spec.selector` 管自己模板产生的 Pod，Service 的 `spec.selector` 决定请求候选。Deployment 必须声明非空选择器，Pod 模板的标签也必须满足它的每一个条件，否则 API 会拒绝创建。Service 选择器写错时，Service 地址仍能解析，客户端却找不到可接单的目标。
+
+### 进程活着与业务接单分开测
+
+**探针**是节点上的 kubelet 定期做的检查。本课 HTTP 探针访问 Pod 的 IP 和容器监听的端口。省略 `httpGet.host`，kubelet 就会使用 Pod IP。写成 `127.0.0.1` 会让本课的检查连到节点的回环地址。服务代码把存活、就绪和业务查询分成三个路径：
+
+```js file="../../../../lessons/stage-6/6-8-kubernetes-basics/starter/app/response.mjs" lines="1-20"
+```
+
+- `/healthz` 回答「进程还能响应吗」。存活探针连续失败达到阈值会触发容器重启。
+- `/readyz` 回答「这一刻接业务请求行吗」。就绪失败会使端点暂停接流量，进程可继续等待依赖恢复。
+- `/policy` 是实验用的只读接口。镜像 `release` 变动时，所有发布版用的都是同一条差旅制度样本，`travel/expense-policy` 第 2 版，每晚 650 元。
+
+启动后服务会预热六秒。坏版会一直卡在就绪之前，进程照常响应存活检查。如果应用在启动很长时间后才开监听端口，可以用启动探针给它留出启动窗口。启动探针成功后，存活和就绪探针才开始检查。本课进程很快开始监听，由就绪探针覆盖预热阶段，启动探针可以省略。如果额外配置 HTTP 启动探针，访问 `/healthz`，让预热中的正常进程和坏版都能通过启动检查。这样才能继续用就绪探针区分它们。
+
+从仓库根运行 `pnpm lesson demo 6.8`，离线脚本直接调用容器使用的响应逻辑。第二幕的输出如下。
+
+```text title="运行输出（节选）"
+v1，启动后 0 ms：/healthz 200，/readyz 503，/policy 503
+v1，启动后 6000 ms：/healthz 200，/readyz 200，/policy 200
+bad，启动后 6000 ms：/healthz 200，/readyz 503，/policy 503
+```
+
+### Ready 以后再等一等
+
+滚动更新让 Deployment 分批替换 Pod。这个实验保留两个可用副本的预算（`maxUnavailable: 0`），每次可以在期望副本数之外多创建一个（`maxSurge: 1`）。预热通过后，新 Pod 可以进入 Service 的流量范围。连续就绪达到 `minReadySeconds` 后，Deployment 才把新 Pod 算进可用副本，随后可以缩减旧 ReplicaSet。正在退出的 Pod 短时间内仍可能显示在列表里。
+
+新 Pod 一直未就绪时，更新可能停在交接前。创建新副本、就绪副本增加、可用副本增加、缩减旧副本，都能被控制器记作进展。如果超过 `progressDeadlineSeconds` 没观察到新的进展，控制器会报告 `ProgressDeadlineExceeded`。恢复时要明确选择已验证的上一版，并再次检查 Service 的实际响应。
+
+## 动手写
+
+从仓库根运行 `pnpm lesson start 6.8`。四步都编辑 `workspace/6.8/` 中的 JSON 清单。Kubernetes 接受 JSON 和 YAML，字段含义相同。每步回到仓库根执行 `pnpm lesson test 6.8`，可以边改边核对。真实集群放在第四步后的独立实验里。
+
+### 第一步 · 声明两个副本
+
+在 `k8s/deployment.json` 把 `spec.replicas` 改为 2。对照下面的片段核对 `spec.selector.matchLabels` 和 `spec.template.metadata.labels` 都有 `app: travel-policy`。`template` 后面的容器声明保留现成代码，`imagePullPolicy: Never` 让本课 Pod 只使用预先导入 kind 的镜像。
+
+```json file="../../../../lessons/stage-6/6-8-kubernetes-basics/examples/steps/step1/k8s/deployment.json" lines="7-21"
+```
+
+改完应满足 **2 / 9** 条。离线示例加上 `--mine`，第一幕会显示副本数 2。
+
+### 第二步 · 接通 Service
+
+用下方内容替换 `k8s/service.json`。客户端端口是 `port: 80`，`targetPort: "http"` 取目标 Pod 中命名为 `http` 的端口，也就是 8080。
+
+```json file="../../../../lessons/stage-6/6-8-kubernetes-basics/examples/steps/step2/k8s/service.json" lines="1-19"
+```
+
+Deployment 沿用第一步的副本数。用下面这一行确认 `spec.replicas` 仍是 2。
+
+```json file="../../../../lessons/stage-6/6-8-kubernetes-basics/examples/steps/step2/k8s/deployment.json" lines="8-8"
+```
+
+改完应满足 **4 / 9** 条。离线示例第一幕中两边的 `app` 相同，端口从 80 指向 `http`。
+
+### 第三步 · 配置两种探针
+
+回到 `k8s/deployment.json`，在 `spec.template.spec.containers` 中找到 `"name": "policy"` 的容器，用下面的内容替换该容器对象。用相同的 `http` 端口名访问两个不同的路径。JSON 对象内各字段之间要有逗号。
+
+```json file="../../../../lessons/stage-6/6-8-kubernetes-basics/examples/steps/step3/k8s/deployment.json" lines="23-47"
+```
+
+改完应满足 **6 / 9** 条。离线示例第三幕能看到两个路径。
+
+### 第四步 · 给交接设置预算和停滞期限
+
+在 `k8s/deployment.json` 的外层 `spec` 中，把 `revisionHistoryLimit` 从 0 改为 3。然后把原来的 `strategy` 字段替换为下面的三个字段。`progressDeadlineSeconds` 的 45 秒给本地实验留出进展时间，持续停滞超过期限后可看到 Deployment 报告失败。本课判题要求 `minReadySeconds` 至少为 5，留出可观察的就绪窗口。进展期限至少比该窗口多 8 秒，最多 90 秒。
+
+```json file="../../../../lessons/stage-6/6-8-kubernetes-basics/examples/steps/step4/k8s/deployment.json" lines="51-59"
+```
+
+如果给启动探针或就绪探针配置了 `initialDelaySeconds`，这个值从容器进入运行状态开始计时。两个初始等待可以重叠，启动探针通过后就绪探针才能执行。例如，启动探针或就绪探针要先等 60 秒，而进展期限只有 45 秒，这段初始等待本身就超过了本课给单次进展的预算。判题只检查探针最少要等多久，以及这段等待是否超过期限。实际何时就绪或报告超时，还取决于探针何时执行、控制器何时观察到进展。
+
+改完应满足 **9 / 9** 条。现在开始实机实验，检验离线判题无法观察的控制器和流量行为。
+
+### 实机验证 · 用 kind 创建临时集群
+
+kind 用本地容器扮演 Kubernetes 节点。实验需要运行中的 Docker、兼容的 `kind` 和 `kubectl`，以及拉取节点镜像和 `node:24-alpine` 所需的网络。安装方式和校验文件见 [kind Quick Start](https://kind.sigs.k8s.io/docs/user/quick-start/#installation)。以下命令在 `workspace/6.8` 中新开的 zsh 或 Bash 终端执行。教学集群用随机名称和新配置文件，`k` 每次同时指定文件、上下文和命名空间。
+
+```text
+export KIND_EXPERIMENTAL_PROVIDER=docker
+LAB_TMP="$(mktemp -d)"
+LAB_ID="$(node -p "require('node:crypto').randomBytes(5).toString('hex')")"
+CLUSTER="mll-b7-08-lab-$LAB_ID"
+IMAGE="mll-travel-$CLUSTER"
+export KUBECONFIG="$LAB_TMP/kubeconfig"
+export BUILDX_CONFIG="$LAB_TMP/buildx"
+k() {
+  kubectl --kubeconfig "$KUBECONFIG" --context "kind-$CLUSTER" --namespace default "$@"
+}
+
+if [ ! -e "$KUBECONFIG" ] &&
+   docker ps -aq --filter "label=io.x-k8s.kind.cluster=$CLUSTER" > "$LAB_TMP/nodes" &&
+   [ ! -s "$LAB_TMP/nodes" ]; then
+  kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --wait 90s
+fi
+k get nodes
+```
+
+等本次节点显示 `Ready` 再继续。首次启动需要下载镜像和初始化集群，时间取决于机器。镜像构建、配置文件和服务访问限定在本次本地实验。
+
+构建三份镜像并导入这个 kind 集群。创建 Deployment 时，`set image --local` 把本课清单里的镜像名换成本次实验的唯一镜像名，再由 `apply` 提交。修改发生在管道里，保留练习文件以便重跑。
+
+```text
+for release in v1 v2 bad; do
+  docker build -t "$IMAGE:$release" --build-arg "RELEASE=$release" .
+done
+kind load docker-image "$IMAGE:v1" "$IMAGE:v2" "$IMAGE:bad" --name "$CLUSTER"
+k set image --local -f k8s/deployment.json policy="$IMAGE:v1" -o yaml | k apply -f -
+k apply -f k8s/service.json
+k rollout status deployment/travel-policy --timeout=90s
+k get pods,svc
+k get endpointslices -l kubernetes.io/service-name=travel-policy
+```
+
+看到两个 Pod 就绪后，从其中一个 Pod 向 Service 发一条业务请求：
+
+```text
+k exec deployment/travel-policy -- node -e 'fetch("http://travel-policy/policy").then(async (res) => { console.log(res.status, await res.text()); process.exitCode = res.ok ? 0 : 1; });'
+```
+
+响应里应有 HTTP 200、`release: "v1"`、`policyVersion: 2` 和 `hotelLimitCnyPerNight: 650`。访问的是 Service 地址，应用返回的 `pod` 能指出由谁实际回答。用这个方法采样能经过集群转发。若用 `kubectl port-forward service/...`，转发会绑定到选中的一个 Pod，该 Pod 退出时会话也会结束。
+
+### 实机验证 · 观察 v1 与 v2 交接
+
+新建观测 Pod。它通过 Service 每约一秒发一次请求，记录 HTTP 结果、发布版本和响应 Pod，最后统计成功与失败。每次请求关闭连接，便于采到不同端点。把下面命令作为一个命令组运行，观测 Pod 开跑后随即更新镜像。
+
+```text
+k run observe-update --image="$IMAGE:v1" --image-pull-policy=Never --restart=Never --command -- node /app/observe.mjs 38
+k wait --for=condition=Ready pod/observe-update --timeout=30s
+k set image deployment/travel-policy policy="$IMAGE:v2"
+k get deployment travel-policy
+k get rs,pods -l app=travel-policy
+k rollout status deployment/travel-policy --timeout=90s
+k logs -f observe-update
+```
+
+`rollout status` 等控制器报告发布结果，`logs -f` 等观测窗口结束。先看到旧版，过渡期可能有两个版本，交接以后能继续采到新版。一次本地观测的输出如下，次数取决于进程启动、采样和连接分配。
+
+```text title="运行输出（节选）"
+7s HTTP 200 release=v1 pod=travel-policy-778c976486-7g9sw
+8s HTTP 200 release=v2 pod=travel-policy-8686f989b9-nqzgb
+9s HTTP 200 release=v1 pod=travel-policy-778c976486-7g9sw
+{"seconds":38,"successfulByRelease":{"v1":18,"v2":20},"failures":0}
+```
+
+这里的 0 次失败只覆盖本机这 38 秒的采样。如果启动特别慢，窗口可能漏掉交接末尾。以 `rollout status` 和再次向 Service 请求到的版本作为发布完成的证据。试用更长的就绪窗口时，可以相应增加观察时长和客户端的 `--timeout`。
+
+### 实机验证 · 定位坏版并恢复
+
+新开一段采样，再更新到 `bad`。先读 Deployment 实际使用的进展期限，给采样窗口多留 25 秒，给 `rollout status` 的客户端等待多留 20 秒。按第四步的 45 秒配置，这两个值分别是 70 秒和 65 秒。
+
+```text
+DEADLINE="$(k get deployment travel-policy -o 'jsonpath={.spec.progressDeadlineSeconds}')"
+k run observe-bad --image="$IMAGE:v1" --image-pull-policy=Never --restart=Never --command -- node /app/observe.mjs "$((DEADLINE + 25))"
+k wait --for=condition=Ready pod/observe-bad --timeout=30s
+k set image deployment/travel-policy policy="$IMAGE:bad"
+sleep 10
+k get pods -l app=travel-policy -o wide
+k get endpointslices -l kubernetes.io/service-name=travel-policy -o 'jsonpath={range .items[*].endpoints[*]}{.targetRef.name}{" ready="}{.conditions.ready}{"\n"}{end}'
+k get events --field-selector reason=Unhealthy
+k rollout status deployment/travel-policy --timeout="$((DEADLINE + 20))s"
+k get deployment travel-policy -o 'jsonpath={.status.conditions[?(@.type=="Progressing")].reason}{"\n"}'
+```
+
+对照同一个 Pod 的记录。坏版的 `STATUS` 是 `Running`，`READY` 是 `0/1`，它在 EndpointSlice 中是 `ready=false`。旧 Pod 启动时也会留下就绪失败事件，按 Pod 名和当前就绪状态归因。`rollout status` 预期退出失败。用最后一条命令查看控制器是否已报告 `ProgressDeadlineExceeded`。客户端等待超时只说明 `kubectl` 停止了等待。
+
+```text title="运行输出（节选）"
+travel-policy-8686f989b9-nqzgb ready=true
+travel-policy-8686f989b9-6ljws ready=true
+travel-policy-75cc8d967d-lrd56 ready=false
+error: deployment "travel-policy" exceeded its progress deadline
+ProgressDeadlineExceeded
+```
+
+查看历史，确认要恢复的模板中镜像是 `v2`。按本课顺序首次运行时，v1、v2、bad 对应修订 1、2、3。再次发布后修订号会变，先用 `rollout history --revision=编号` 查看镜像再选。
+
+```text
+k rollout history deployment/travel-policy
+k rollout history deployment/travel-policy --revision=2
+k rollout undo deployment/travel-policy --to-revision=2
+k rollout status deployment/travel-policy --timeout=90s
+k get deployment travel-policy -o 'jsonpath={.spec.template.spec.containers[0].image}{"\n"}'
+k logs -f observe-bad
+```
+
+看见镜像回到 `v2` 后，再用前面的 `k exec` 请求一次 Service。应得到 HTTP 200、`release: "v2"` 和 650 元。一次本地观测的 70 秒中，70 次请求都由 v2 回答，0 次失败。次数取决于机器与采样。回滚恢复的是 Deployment 的 Pod 模板。如果声明还由文件管理，后续应用文件前把该文件里的目标镜像同步到确认可用的版本。
+
+实验结束清理本次集群和三份教学镜像，然后退出实验终端。保留基础镜像以供其他容器使用。
+
+```text
+if kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG"; then
+  docker image rm "$IMAGE:v1" "$IMAGE:v2" "$IMAGE:bad"
+  rm -rf "$LAB_TMP"
+fi
+```
+
+## 常见错误
+
+### 容器在运行，Service 却没有可用端点
+
+Service 的标签条件拼错时，Service 资源仍在，EndpointSlice 中看不到符合条件的目标。比对 `k8s/service.json` 的选择器和 Pod 模板标签，修正后再看端点就绪状态。离线判题的「Service 选择本课 Pod 并避开未就绪的端点」会指出两边的值。
+
+### EndpointSlice 找到了 Pod，查询仍然连接失败
+
+把 `targetPort` 写成 8081 会请求到没人监听的端口。使用容器声明里的 `http` 名称，或写实际监听的 8080。离线判题会显示解析出的实际目标端口。
+
+### 坏版能被选中，业务却返回 503
+
+就绪探针如果访问 `/healthz`，坏版存活时就会被当成能接单。让就绪探针访问 `/readyz`，用离线示例第二幕核对坏版在两个端点上的状态码。
+
+### 还在预热，节点却反复重启容器
+
+把存活探针指向 `/readyz` 后，预热时间超过容许的失败窗口就可能触发重启。改成 `/healthz`。判题会用预热中和坏版存活阶段检验这个路径。
+
+### 更新时旧实例先退出
+
+`Recreate` 会先终止旧实例。改用 `RollingUpdate`，给两个副本配置额外 1 个和不可用 0 个的预算。离线判题能检查配置，实际交接用 Service 请求和 `rollout status` 复核。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="Pod 换版以后名字、IP 都变了。集群内调用方继续用原地址，需要保持哪一条契约？"
+  options={['Service 名和端口稳定，选择器仍匹配新旧 Pod', '把原 Pod IP 写到新 Pod 模板里', '用旧 ReplicaSet 的名字作为业务域名', '每轮更新后把最新 Pod IP 写回客户端']}
+  answer={1}
+  explanation="Service 是稳定入口，根据标签和就绪状态找到新端点。显式保存旧 Pod IP 仍然把调用方绑在会被替换的实例上。"
+/>
+
+<Quiz
+  type="single"
+  question="bad Pod 已经 Running，/healthz 一直 200，/readyz 一直 503。两种探针各指向对应路径时会怎样？"
+  options={['一返回 503 就由存活探针触发重启', 'Running 的 Pod 立即开始接单', '容器继续运行，Service 暂不向它接单', '控制器先把两个旧 Pod 都缩到零']}
+  answer={3}
+  explanation="存活检查继续通过，就绪失败会让端点保持未就绪。Running 只描述运行阶段，接单还要看就绪条件。"
+/>
+
+<Quiz
+  type="multi"
+  question="更新镜像后没有收到 v2 的业务响应。哪些证据能帮助判断问题位于新版本就绪这一步？"
+  options={['新 Pod 的事件显示 /readyz 返回 503', '本地镜像构建结束时退出码为 0', '新 Pod 在 EndpointSlice 上为 ready=false', '当前使用的容器镜像名称更长']}
+  answer={[1, 3]}
+  explanation="探针事件指出了失败的请求，EndpointSlice 显示端点因此无法提供常规流量。镜像构建通过只说明产出了镜像。"
+/>
+
+<Quiz
+  type="single"
+  question="新 v2 Pod 刚标记 Ready，配置要求 minReadySeconds 为 8。这一刻怎样理解？"
+  options={['旧 Pod 会立即全部被停掉', 'Service 可用新端点，Deployment 还在等待持续就绪', 'Service 要等发布完成才更新地址', '新 Pod 必须第二次变成 Running 才会进入 Service']}
+  answer={2}
+  explanation="Service 以端点就绪状态接流量，Deployment 还要求连续就绪满 8 秒才把它计入可用副本。两个观察点的时间可以不同。"
+/>
+
+<Quiz
+  type="single"
+  question="修订 3 停滞，已确认修订 2 对应 v2。哪组动作能验证恢复到了预期版本？"
+  options={['删除 bad Pod，再查看它是否从列表消失', '只等上报 ProgressDeadlineExceeded，随后结束观察', '把 Service 端口改成新 Pod 的监听端口，再检查 DNS', '回滚到修订 2，等发布完成并通过 Service 核对响应']}
+  answer={4}
+  explanation="指定已验证的历史模板能恢复预期镜像，再用集群内请求核对业务。只删坏 Pod 时，Deployment 的目标仍是坏版，它会按原模板补 Pod。"
+/>
+
+<Quiz
+  type="single"
+  question="本地 port-forward service/travel-policy 的会话在旧 Pod 退出时中断。要确认是否真的中断了集群内流量，下一步看什么？"
+  options={['从集群内客户端请求 Service 并看响应和端点', '增加端口转发的会话超时，再用旧会话重试', '把 port-forward 换成指定另一个旧 Pod 的名字', '检查观察者的 Dockerfile 是否声明了 EXPOSE']}
+  answer={1}
+  explanation="转发会话固定在选中的一个 Pod。集群内访问 Service 才能走端点选择，验证同一入口是否继续有响应。"
+/>
+
+## 练习
+
+在 `workspace/6.8/k8s/` 修改两个清单。离线判题检查以下 9 条要求：
+
+- Deployment 维持两个期望副本
+- Deployment 的选择器匹配自己的 Pod 模板
+- Service 选择本课 Pod 并避开未就绪的端点
+- 集群内 Service 的 80 端口转发到容器的 8080
+- 就绪探针只在服务能够回答时通过
+- 存活探针在预热和坏版不就绪期间仍能通过
+- 滚动更新最多多起一个副本并保持两个可用
+- 新 Pod 持续就绪后才算可用且发布停滞有期限
+- Deployment 保留至少一个旧修订供回滚
+
+以下命令从仓库根运行。起始满足 1 / 9 条。判题读真实清单，调用实际容器中的响应逻辑，全程离线。控制器调度、端点转发和回滚结果用实机步骤检验。
+
+```text
+pnpm lesson start 6.8
+pnpm lesson test 6.8
+pnpm lesson demo 6.8 --mine
+```
+
+选做：把 Service 的 `targetPort` 换成数字 8080，复跑判题并解释这两种配置如何指向同一个监听端口。
+
+## 小结
+
+- Deployment 声明副本和 Pod 模板，Service 通过标签和就绪端点维持稳定的请求入口。
+- 用就绪探针决定何时接业务请求，用存活探针判断何时重启容器。
+- 发布停滞时核对端点、进度条件和业务流量。回滚到已验证的修订后，再通过 Service 核对实际发布版本和业务数据。
+
+## 延伸阅读
+
+- [kind 官方文档 · 创建集群和载入本地镜像](https://kind.sigs.k8s.io/docs/user/quick-start/#creating-a-cluster)
+- [Kubernetes 官方文档 · Service 和 EndpointSlice](https://kubernetes.io/docs/concepts/services-networking/service/#endpointslices)
+- [Kubernetes 官方文档 · HTTP 探针如何影响容器与流量](https://kubernetes.io/docs/concepts/workloads/pods/probes/)
+- [Kubernetes 官方文档 · RollingUpdate 和回滚](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment)

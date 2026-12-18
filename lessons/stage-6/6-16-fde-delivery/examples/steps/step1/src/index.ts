@@ -1,0 +1,72 @@
+import { actsInTravel, failure } from './contract.ts';
+import type { Active, AuditEvent, Desk, Document, Release, Result, Review } from './contract.ts';
+import { resolveEvidence } from './evidence.ts';
+import { documents, releases } from './fixtures.ts';
+
+export function createDesk(
+  source: readonly Document[] = documents,
+  releaseOptions: readonly Release[] = releases,
+  initialId = 'pilot-a',
+): Desk {
+  const registry = new Map(releaseOptions.map((release) => [release.id, release]));
+  const initial = registry.get(initialId);
+  if (!initial) throw new Error('初始发布不存在');
+  const state = { current: initial, previous: undefined as Release | undefined, epoch: 1 };
+  const reviews = new Map<string, Review>();
+  const events: AuditEvent[] = [];
+
+  function snapshot(): Active {
+    return { releaseId: state.current.id, epoch: state.epoch };
+  }
+
+  function append(event: Omit<AuditEvent, keyof Active | 'sequence'>): void {
+    events.push({ ...snapshot(), ...event, sequence: events.length + 1 });
+  }
+
+  return {
+    active: () => ({ status: 200, body: snapshot() }),
+    check(actor, input): Result {
+      if (!actor || !actsInTravel(actor)) return failure(403, 'forbidden');
+
+      const manual = (reason: NonNullable<AuditEvent['reason']>): Result => {
+        append({ kind: 'manual', actor, reason });
+        return { status: 202, body: { status: 'manual', reason, queue: 'travel-ops' } };
+      };
+      if (input.subject !== 'lodging') return manual('unsupported_subject');
+      if (input.exception) return manual('exception');
+
+      const amountYuan = input.nightlyYuan;
+      if (amountYuan === undefined) return manual('missing_amount');
+      if (!Number.isSafeInteger(amountYuan) || amountYuan <= 0) return failure(400, 'invalid_body');
+
+      const evidence = state.current.citation;
+      const verified = resolveEvidence(source, evidence);
+      if (!verified.ok) return manual(verified.reason);
+      const { limitYuan } = verified;
+      const review: Review = {
+        ...snapshot(),
+        id: `review-${reviews.size + 1}`,
+        status: 'draft',
+        evidence,
+        amountYuan,
+        limitYuan,
+        outcome: amountYuan <= limitYuan ? 'within_limit' : 'over_limit',
+      };
+      reviews.set(review.id, review);
+      append({ kind: 'draft', actor, reviewId: review.id });
+      return { status: 201, body: review };
+    },
+    decide(): Result {
+      return failure(501, 'decide_unimplemented');
+    },
+    promote(): Result {
+      return failure(501, 'promote_unimplemented');
+    },
+    rollback(): Result {
+      return failure(501, 'rollback_unimplemented');
+    },
+    audit(): Result {
+      return failure(501, 'audit_unimplemented');
+    },
+  };
+}

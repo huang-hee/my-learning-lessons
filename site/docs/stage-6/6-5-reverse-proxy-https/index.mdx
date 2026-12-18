@@ -1,0 +1,230 @@
+---
+lesson: '6.5'
+language: node
+goals:
+  - 说清客户端到 Nginx、Nginx 到上游是怎样的两段连接
+  - 写出只对流式路由关闭响应缓冲的 Nginx 配置
+  - 判断失败发生在证书信任、主机名校验还是 HTTP 请求阶段
+  - 用首个完整事件和结束标记的到达时间验证代理保留了流式体验
+prerequisites:
+  - '1.4'
+  - '2.5'
+  - '6.2'
+---
+
+## 为什么需要
+
+差旅核对工作台在本地能逐段显示「差旅制度 v2」和「住宿每晚 650 元，等待人工确认」。架上 HTTPS 入口后，同一个页面先转圈，随后两段和结束标记一起出现。响应仍是 200，正文也都在。如果测试只检查状态码和最终字符串，就会放过这个问题。
+
+这节把 UI 从排查链路上暂时拿掉。用同一个客户端直连 Node，再通过 Nginx 请求两个地址，只改变其中一条路由的响应缓冲。记录首段和结束标记到达的时间，就能判断代理这层有没有改变用户的等待体验。在 [6.7](/stage-6/6-7-production-troubleshooting/) 里，还会用对照探针缩小故障范围。
+
+本节用固定的差旅话术让三次请求可比。650 元是示例的差旅制度第 2 版，脚本只生成教学事件。
+
+## 原理
+
+### 一个 URL 背后有两段连接
+
+Nginx 作为**反向代理**，接收发给服务入口的请求，按 URL 决定转发到哪个后端，再把后端响应交还客户端。那个后端就是**上游**。客户端只需要知道入口的地址。
+
+<Figure
+  name="stage-6/6-5-reverse-proxy-https/proxy-path"
+  alt="客户端用 HTTPS 访问 Nginx，Nginx 在独立的容器网络里用 HTTP 请求 Node 的 /events。响应的 SSE 字节沿原路返回。/buffered 与 /stream 共用证书和上游，前者保留响应缓冲，后者关闭。"
+  caption="图 1　同一条 SSE 流，客户端到入口用 HTTPS，入口到上游用 HTTP"
+/>
+
+TLS 是给网络连接提供加密与身份验证的协议。本节由 Nginx **终止 TLS**，也就是在代理入口完成握手，并解密客户端的 HTTP 请求。代理再向 Node 发起独立的 HTTP 请求。证书和私钥由 Nginx 读取，用来证明「这个入口确实由证书持有者控制」。Node 在本课的专用容器网络里接收明文；换成跨机器或跨信任边界的上游，需要单独保护那一跳。
+
+客户端验证证书时会检查两件事。
+
+- **这张证书能否追溯到可信的签发方？** 实验用 OpenSSL 生成一次性根证书及私钥，再用根私钥给 Nginx 的证书签名。CA 是签发证书的机构，实验里由这张临时根证书代表。探针只在这次 HTTPS 请求中用 `ca` 信任本次的根证书。
+- **它能否证明我要访问的名字？** 证书的 SAN，也就是「主题备用名称」，列出它适用的名字。本次只有 `DNS:localhost`。访问相同端口的 `127.0.0.1` 时要校验 IP 地址，名字仍会对不上。
+
+握手失败时，客户端还没向入口送出 HTTP 请求，所以没有 HTTP 状态码可查。TLS 成功后才轮到 Nginx 按 `location` 选路由。
+
+### 上游写出首段，客户端什么时候读到？
+
+[1.4](/stage-1/1-4-sse-parser/) 用空行把 SSE 字节切成一个个完整事件。一个 `write()` 对应应用这边的一次交付，传输层可以把它切开，也可以把几次写入合在一次读取里。客户端按完整事件计时，单独收到响应头与收到首段是两件事。
+
+先跑离线基线。之后的仓库命令也从根目录运行。
+
+```bash
+pnpm lesson demo 6.5
+```
+
+脚本用本机临时端口直连 Node。它在发请求前开始计时，收到首个完整的正文事件和完整的 `[DONE]` 时分别记时间。本节的 `[DONE]` 是业务结束标记，确认结束还需要它。下面是使用真实 Nginx 的对照结果，第三步可以重跑。时间单位是毫秒，数字取决于机器。
+
+```text title="运行输出（节选）"
+第 1 幕｜直连上游 HTTP
+首段 4 ms，[DONE] 1420 ms，逐段到达
+第 2 幕｜HTTPS /buffered
+首段 1435 ms，[DONE] 1435 ms，集中到达
+第 3 幕｜HTTPS /stream
+首段 9 ms，[DONE] 1422 ms，逐段到达
+```
+
+**响应缓冲**让 Nginx 先从上游读取响应，暂存在内存或临时文件里，再按自己的节奏下发。本节的事件短、间隔长，开启缓冲时，实验样本在结束附近一起下发；响应更大或上游有其他刷新设置时可以更早到达。关闭缓冲时，Nginx 会把从上游读到的内容尽快交给客户端。两条路由都使用 TLS，结果不同的变量是缓冲设置。压缩也可能改变观察结果，所以本实验在两条路由上统一关闭 Nginx 的 gzip。
+
+[2.5](/stage-2/2-5-native-http-streaming/) 的 SSE 上游会发送 `X-Accel-Buffering: no`。Nginx 默认会处理这个响应头，即使 `/buffered` 配了 `proxy_buffering on`，这一次响应也会关闭缓冲。本实验已在 `server` 里配置 `proxy_ignore_headers X-Accel-Buffering`，让两条路由各自的 `proxy_buffering` 决定对照结果。
+
+## 动手写
+
+先运行 `pnpm lesson start 6.5`。下面只改 `workspace/6.5` 的三个文件。每步结束都在仓库根运行 `pnpm lesson test 6.5`。
+
+### 第一步：让上游在等待时已经写出第一段
+
+在 `src/index.ts` 中，用下方代码完整替换起始代码的 `serveEvents` 函数。文件顶部的类型和下方的 `makeHandler` 已经提供。监听响应关闭并中止等待的处理也在 `makeHandler` 里。
+
+```ts file="../../../../lessons/stage-6/6-5-reverse-proxy-https/solution/src/index.ts" region="serve-events"
+```
+
+第一段写出后，`await pause(signal)` 给客户端留出观察窗口。接着写第二段，再等一次，用 `end(done)` 送出结束事件并关闭响应。两次暂停各约 700 毫秒。这个函数用带空行的教学消息验证代理，真实模型的事件格式可以参照 [1.6](/stage-1/1-6-llm-stream-events/)。
+
+运行 `pnpm lesson demo 6.5 --mine`。第 1 幕应显示两段文字和 `[DONE]`，首段时间明显小于结束时间。分类暂时显示「证据不足」，第三步会补齐。此时判题应满足 **6 条**。
+
+### 第二步：让两个 HTTPS 路由使用不同的响应缓冲
+
+打开 `lab/nginx.conf`。外层 `server` 已经监听 `8443 ssl`，证书和私钥的路径由脚本挂载。找到其中的 `location = /stream`，完整替换该区块。等号表示精确匹配这个路径。保留同级的 `location = /buffered`。
+
+```nginx file="../../../../lessons/stage-6/6-5-reverse-proxy-https/solution/lab/nginx.conf" lines="26-29"
+```
+
+`proxy_pass` 把请求交给容器网络里的 `upstream:8080` 并转发到 `/events`。这两个入口因此收到同样的 SSE 响应。`proxy_buffering off` 控制的是从上游收到的**响应**，`proxy_request_buffering off` 控制的是发往上游的请求体。这里的 GET 连请求体都没有，改后者不会缩短等待。
+
+此时离线判题应满足 **7 条**。它读取本实验用到的 Nginx 配置指令，检查两个入口是否指向同一上游、各自的响应缓冲是否正确。也支持给同一个后端配置一个固定的 `upstream` 组名。实际 Nginx 是否能加载配置、能否握手、是否按预期交付首段，由下面的真实实验验证。
+
+### 第三步：用首段和结束事件的时间差判断是否集中到达
+
+打开 `src/timing.ts`，保留文件开头的 `Timing` 和 `Verdict`，将现有的 `classify` 函数整体替换成下方实现。
+
+```ts file="../../../../lessons/stage-6/6-5-reverse-proxy-https/solution/src/timing.ts" region="classify"
+```
+
+先检查有没有同时收到两个事件，时间是否有效。再用终点减去起点。本次取 200 毫秒作为实验阈值，远小于上游设置的两次等待。这个阈值只用于本课造出的一长一短两种情况。如果线上正常事件的间隔本来很短，要结合上游的实际发出时间和多次观测判断。
+
+重复判题，应满足 **8 条**。再次用 `pnpm lesson demo 6.5 --mine` 观察，第 1 幕判为「逐段到达」，第 2 幕的样本缺少 `[DONE]`，判为「证据不足」。
+
+**用真实 Nginx 重跑。** 启动本机 Docker。准备 Node 24、Bash、支持 `-addext` 和 `-noenc` 的 OpenSSL 3 或更新版本，以及 curl。镜像还未缓存时，先在仓库根下载。
+
+```bash
+docker pull node:24-alpine
+docker pull nginx:stable-alpine
+npm --prefix workspace/6.5 run lab
+```
+
+可以将最后一行的目录换为 `lessons/stage-6/6-5-reverse-proxy-https/solution` 来跑参考答案。实验脚本 `lab/run.sh` 使用 `mktemp` 生成临时目录，证书的 SAN 由 `lab/localhost.ext` 指定。脚本用本次唯一的容器名和专用网络，宿主机端口由 Docker 动态分配，仅绑定 `127.0.0.1`。正常结束或按 Ctrl+C 后，脚本会移除本次创建的容器、网络和临时目录。
+
+运行时先看证书验证和 `nginx -t`，再看三组数据。脚本比较三组事件内容和到达方式。直连和 `/stream` 应逐段到达，`/buffered` 应集中到达。内容不同、缺少事件或时序不符合预期时，脚本会报出哪一组有偏差并以失败退出。对照通过后，最后一幕会故意省去 CA，再用相同端口访问 IP，分别观察信任与名字校验失败。
+
+```text title="运行输出（证书失败，节选）"
+  code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'
+  code: 'ERR_TLS_CERT_ALTNAME_INVALID',
+```
+
+如果 Docker 报镜像不存在，先补齐两条 `docker pull`。如果 `nginx -t` 前就退出，脚本会把代理启动日志打印出来，检查日志里的配置文件和指令。三次探测任一路返回 502 时，先确认两个 `proxy_pass` 的后端都能在容器网络里找到 `upstream:8080`，转发的请求路径是 `/events`。证书只在本实验进程里受信，临时私钥只保存在该次实验的临时目录。
+
+## 常见错误
+
+### 直连时首段也等到最后才显示
+
+把第一段、第二段和 `[DONE]` 累加成一个字符串，最后才调用 `end`，会重现这个现象。上游本身还没交出首段，关代理缓冲也没用。用 `write` 在第一次暂停前发送第一段，判题会在上游暂停时尝试读到它。
+
+### 直连返回 200，探针却拒绝读流
+
+把 `Content-Type` 留成 `text/plain` 会复现。探针先检查状态和媒体类型，SSE 要声明 `text/event-stream`。离线示例对起始代码会显示观察失败，判题也检查这个响应头。
+
+### 改了缓冲设置，两条 HTTPS 路由还是一起到达
+
+将 `/stream` 的指令改成 `proxy_request_buffering off` 就能复现。响应缓冲仍沿用默认的 `on`。找到 `lab/nginx.conf` 中精确匹配 `/stream` 的区块，设置 `proxy_buffering off`，并保留 `/buffered` 下的 `on` 作为对照。
+
+### 带上 CA 之后，换成 IP 仍然连不上
+
+真实实验最后一幕会请求 `https://127.0.0.1` 上的同一端口。它信任了签发方，但证书只适用于 `localhost`。使用证书 SAN 列出的名称访问，或者给另一个确有需要的名字签发有对应 SAN 的证书。
+
+### 收到第一段就记为逐段到达
+
+用 `{ firstMs: 10 }` 调 `classify` 即可复现缺少结束时间的场景。没有 `[DONE]`，就没法比较两端的时间，同时也缺了本课的完成证据。先返回「证据不足」，再排查流为何提前结束。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="Node 收到的是 HTTP 请求，客户端地址栏却是 HTTPS。按本课配置，哪一段完成了 TLS 握手？"
+  options={['客户端和 Node', '客户端和 Nginx', 'Nginx 和 Node', '客户端和临时 CA']}
+  answer={2}
+  explanation="Nginx 在入口终止 TLS，再向容器网络里的 Node 建立 HTTP 连接。临时 CA 用于验证身份，客户端无需为这次请求与 CA 建立连接。"
+/>
+
+<Quiz
+  type="single"
+  question="直连首段 8 ms，HTTPS A 的首段与结束都是 1415 ms，HTTPS B 的首段 10 ms，三条路径都有相同正文。A 和 B 只差一项配置。最先对照什么？"
+  options={['Node 生成首段的文本长短', 'Node 两次暂停采用的计时器', '两个入口共用的证书过期时间', '两个入口的响应缓冲设置']}
+  answer={4}
+  explanation="直连和 HTTPS B 都及时收到首段，且 A 与 B 用的是同一张证书和同一上游。对照代理各路由生效的 proxy_buffering 即可定位差异。"
+/>
+
+<Quiz
+  type="single"
+  question="探针已经拿到本次临时 CA，访问 IP 后报 ERR_TLS_CERT_ALTNAME_INVALID。这次应改哪里？"
+  options={['使用证书 SAN 中的 localhost', '让上游的 Content-Type 带 UTF-8', '把 proxy_pass 的协议改成 HTTPS', '给两个代理入口分别设置缓冲']}
+  answer={1}
+  explanation="该错误来自目标主机名或 IP 校验。本实验的 SAN 只有 DNS:localhost。改 proxy_pass 影响第二段连接，客户端在第一段握手就已经失败。"
+/>
+
+<Quiz
+  type="single"
+  question="这次探针在 7 ms 读到首段，响应正常关闭，但没读到 [DONE]。应记录什么结论？"
+  options={['逐段到达且已完整结束', '代理把两个事件合在一起了', '证据不足，缺少结束事件', '客户端连到了受信的证书']}
+  answer={3}
+  explanation="首段到达只证明已经读到第一条业务事件，连接关闭不能补出结束标记，也无法计算首段到结束的时间差。"
+/>
+
+<Quiz
+  type="single"
+  question="将服务端 pause 保持为 700 ms，探针先收到半条 data 行，稍后才收到末尾空行。哪一刻算首个事件到达？"
+  options={['收到 HTTP 200 的时刻', '读到事件结尾空行时', '收到 data 行第一个字节时', '读完 [DONE] 之后']}
+  answer={2}
+  explanation="SSE 用空行结束完整事件。收到首字节可以测传输进度，但那时还不能把完整事件交给应用。"
+/>
+
+<Quiz
+  type="single"
+  question="给带主要响应缓冲问题的 GET 路径加上 proxy_request_buffering off，首段的时间没有改善。接下来怎么验证？"
+  options={['把客户端的读流计时挪到结束以后', '把证书重新签发成覆盖两个地址', '让服务端只返回一次完整字符串', '对流式位置关闭 proxy_buffering']}
+  answer={4}
+  explanation="proxy_request_buffering 控制客户端请求体一侧。proxy_buffering 控制上游响应，改后要用同一个上游与保留缓冲的路由对照，并确认文本序列相同。"
+/>
+
+## 练习
+
+完成 `src/index.ts`、`lab/nginx.conf` 和 `src/timing.ts`，判题检查以下 8 条要求。
+
+- 未知路径返回 404
+- 事件接口用 SSE 内容类型返回 200
+- 上游暂停期间仍能读到首个完整事件
+- 答复包含两段有序事件并以 [DONE] 结束
+- /buffered 转发同一个上游接口并保留响应缓冲
+- /stream 转发同一个上游接口并关闭响应缓冲
+- 用首段和 [DONE] 的时间差区分逐段与集中到达
+- 缺少事件或事件时间无效时返回证据不足
+
+<Command step={1} title="开始练习" command="pnpm lesson start 6.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 6.5" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 6.5" />
+
+判题通过后，用 `npm --prefix workspace/6.5 run lab` 重跑真实代理。保留第一、二、三幕中各自的首段与结束时间，写一句话说明哪一组证明部署后仍能及时收到首段。
+
+## 小结
+
+- TLS 在客户端与 Nginx 之间握手，证书信任与主机名分别校验。代理会为上游再建立一段连接。
+- 先直连确定上游在等待前写出了事件，再用同一上游的两条 HTTPS 路由比较响应缓冲行为。
+- 探针在完整事件到达时计时。首段到达明显早于 `[DONE]`，才有本课的流式交付证据。
+
+## 延伸阅读
+
+- [Nginx 的 proxy_buffering](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)
+- [Nginx 的 HTTPS 与证书链](https://nginx.org/en/docs/http/configuring_https_servers.html#chains)
+- [Node.js 的 TLS 客户端选项](https://nodejs.org/docs/latest-v24.x/api/tls.html#tlsconnectoptions-callback)
+- [OpenSSL 证书扩展的 SAN](https://docs.openssl.org/3.5/man5/x509v3_config/#subject-alternative-name)
+- [Docker 宿主机端口发布](https://docs.docker.com/engine/network/port-publishing/)

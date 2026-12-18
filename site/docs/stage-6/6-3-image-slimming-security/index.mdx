@@ -1,0 +1,247 @@
+---
+lesson: '6.3'
+language: typescript
+goals:
+  - 说清上下文过滤、镜像层和多阶段构建各自影响哪些文件
+  - 写出用相同口径比较镜像大小并核对 HTTP 行为的检查
+  - 判断镜像默认身份、实际服务进程 UID 和构建工具检查分别说明什么
+  - 说清组件清单、漏洞库不可用和零匹配的区别
+prerequisites:
+  - '6.2'
+---
+
+## 为什么需要
+
+差旅工作台的制度服务只查一份 JSON，却要把一个很大的镜像交给试点团队。后续每次更新，部署机器都要处理镜像。更麻烦的是，镜像里有只在构建时用的工具，服务默认还以 root 运行。
+
+这一节把同一个服务做成两份镜像。用相同架构、相同测量字段比较体积，再检查制度响应、进程身份和多余工具。到 6.4 用 Compose 编排服务时，这些证据可以帮助判断应启动哪一份镜像。示例接口属于课堂实验，沿用 4.20 的示例数据，当前差旅版本为第 2 版，每晚 650 元。
+
+## 原理
+
+### 从哪些文件构建，最终保留哪些文件
+
+构建上下文是 Docker 构建能读取的一组文件。命令最后的 `.` 指向本课的 `lab/`，该目录里的 `.dockerignore` 先排除所有文件，再放行应用源码、生成脚本和制度版本数据。构建器可以读取 Dockerfile 和忽略规则本身，它们已被排除在 `COPY` 的文件范围外。
+
+镜像的文件系统由一组叠加的层组成。可以把它想成按顺序盖上的透明片。前一层添加了文件，后一层通过删除记录把它遮住，前一层的字节还在。将 `RUN rm …` 加到基线末尾，只能让正常运行时看不见对应文件，无法让已经打入上一层的字节消失。
+
+<Figure
+  name="stage-6/6-3-image-slimming-security/image-build"
+  alt="从上到下有三张卡片。lab 构建上下文放行服务源码、生成脚本和制度版本数据。build 阶段生成 policy.json。运行阶段从独立的 slim 基底开始，从上下文放入 server.mjs，从 build 阶段只复制 policy.json。"
+  caption="图 1　用独立的运行阶段控制最终镜像中的文件"
+/>
+
+基线用一趟构建完成，`COPY . .` 把允许的生成脚本、版本数据和服务源码都放进去，之后生成运行用的 `policy.json`。
+
+```dockerfile file="../../../../lessons/stage-6/6-3-image-slimming-security/starter/lab/Dockerfile.baseline" lines="1-5"
+```
+
+优化版把生成和运行拆开。第二个 `FROM` 从 slim 基底开始，两个 `COPY` 明确提供服务源码和生成好的 JSON。构建器仍可能留存第一阶段的缓存，交付的运行镜像只含第二阶段及其基底所需的层。
+
+```dockerfile file="../../../../lessons/stage-6/6-3-image-slimming-security/starter/lab/Dockerfile" lines="1-11"
+```
+
+优化版同时做了两件事。多阶段构建划定了文件交接范围，slim 基底减少了 Debian 系统包。最终的体积差是两项改动的合计。要单独测其中一项，可以仅把优化版的第二个 `FROM` 改成和基线相同的标签后重测，其他指令保持原样。
+
+### 体积和 HTTP 要分别测
+
+`docker image inspect` 的 `Size` 字段给出本地镜像大小的字节值。一个标签可能在不同架构上解析到不同镜像。本课同时记录镜像 ID、平台和 `Size`，用相同平台下的两个字节值计算差。这个差值适合比较本实验的两个构建。压缩传输量、多个镜像共享的本地层、构建缓存占用，都要分别测量。
+
+HTTP 探针从容器内部访问真实服务。它访问 `GET /policy` 和 `GET /missing`，比较状态码和完整响应体。本课的应用直接发送生成的 JSON，可以用字节相等作为接口回归判断。要允许 JSON 属性顺序变化的 API，可在契约里定义哪些字段及取值必须相同。
+
+### 身份和组件各自给出一部分证据
+
+在 Linux 里，UID 是用户的数字编号，0 对应 root。这里使用 `USER 1000:1000` 给优化版设定默认的用户和组。服务只读镜像内的两个应用文件，监听非特权端口 8080，无需为此扩大写权限。运行时可以覆盖镜像默认用户，因此实验还从 `/proc/1/status` 读取容器内服务进程的有效 UID。这里 PID 1 就是 Node 服务，换用进程管理器后要定位到服务自己的 PID。
+
+组件清单记录镜像带了什么。实验列出已安装的 Debian 包名、版本、架构，并额外记录 Node 运行时版本。它用精确包名在 Debian 清单中找 `gcc`、`g++`、`make`，同时报告实际 UID 和两个构建输入的存在性。这个服务的运行路径只用 Node，命中这些包就可以回查它属于基底还是构建阶段，然后缩减基底或只交接运行产物，重新跑 HTTP 验证。其他服务可能会在运行期编译扩展，此时应先核对真实依赖再决定是否移除。清单规则也会漏掉手工安装的二进制、名称不同的工具和 npm 依赖。
+
+漏洞匹配是在组件清单之上，再拿组件标识和版本查已知漏洞数据库。库不可访问时只能记为「未得出匹配结论」。成功完成匹配后得到零条结果，意思是当前识别出的组件在所用数据库里没有匹配，业务代码和运行配置仍在这次匹配范围之外。本课实际执行组件与配置检查，漏洞库状态用课堂样本练习。
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 6.3`。代码改在 `workspace/6.3/src/index.ts`，类型和实验目录已准备好。没有 Docker 时，直接用随课的实测样本完成三步，判题无需联网。
+
+### 第 1 步：计算体积差，核对两个 HTTP 响应
+
+打开 `src/index.ts`，保留文件顶部的类型导入，把 `savedBytes` 和 `preservesResponses` 替换成下面两个完整函数。基线减优化可能得到负数，这表示体积增大。两组平台不同，或任一组没有有效的正整数字节数时，返回 `null`。比较响应前还要核对基线的 200 和 404，否则两边同样坏掉也可能通过。
+
+```ts file="../../../../lessons/stage-6/6-3-image-slimming-security/examples/steps/step1/src/index.ts" region="comparison"
+```
+
+回到仓库根目录运行 `pnpm lesson test 6.3`，应满足 3 条要求。
+
+### 第 2 步：用运行证据检查身份和构建输入
+
+仍在 `src/index.ts`，替换 `runsWithoutRoot` 和 `omitsBuildInputs`。前者读取实际进程的有效 UID，有效值为正整数时判为非 root。后者读取文件探针的观测值。即使运行进程权限低，镜像仍可能携带多余文件，两个结果分别记录。
+
+```ts file="../../../../lessons/stage-6/6-3-image-slimming-security/examples/steps/step2/src/index.ts" region="runtime"
+```
+
+回到仓库根目录运行 `pnpm lesson test 6.3`，应满足 5 条要求。
+
+### 第 3 步：记录漏洞匹配的状态
+
+在 `src/index.ts` 里替换 `summarizeScan`。只有状态为 `matched` 时才检查匹配列表。课堂用一个空列表和一个带教学条目的列表分别模拟零匹配和有匹配。
+
+```ts file="../../../../lessons/stage-6/6-3-image-slimming-security/solution/src/index.ts" region="scan"
+```
+
+回到仓库根目录运行 `pnpm lesson test 6.3`，应满足 7 条要求。运行 `pnpm lesson demo 6.3 --mine`，用随课样本看完整报告。
+
+```text title="运行输出（节选）"
+基线 linux/arm64：1616165228 B
+优化 linux/arm64：346024771 B
+基线减优化：1270140457 B
+HTTP 响应一致：true
+有效 UID：0 → 1000
+优化服务用非 root 身份运行：true
+优化镜像未带本实验构建输入：true
+Debian 系统包数：413 → 88
+基线命中的构建工具包：g++、gcc、make
+优化命中的构建工具包：零命中
+本次证据：未执行漏洞匹配
+```
+
+体积和包数取决于本机平台和基础镜像版本。这里的差值来自 `linux/arm64` 的一次构建。两个标签都使用 Node 22 的 Debian Bookworm 镜像，标签可能随更新指向新的镜像。
+
+### 用本地 Docker 重建并产生自己的证据
+
+需要本机运行的 Docker Engine 或 Docker Desktop、Buildx 和可用的 Node。第一次构建可能从镜像仓库下载公开的两个 Node 基础镜像。在仓库根目录启动实验：
+
+```bash
+cd workspace/6.3
+node lab/collect.mjs
+```
+
+脚本用同一个平台和构建上下文跑两次 `docker build`。构建步骤和容器都没有外部网络，容器只通过自身回环接口处理探测请求。脚本为本次运行生成独立的镜像标签和容器名，结束时清理它们，保留报告和可供重复构建使用的 Docker 层缓存。日志里的「证据文件」会显示报告的绝对路径。若清理命令失败，错误会显示对应资源名或 ID，按该标识重试清理即可。
+
+把下面命令中的证据路径替换为刚才打印的路径：
+
+```bash
+node src/demo.ts '/实际路径/evidence.json'
+```
+
+- 在 `evidence.json` 对照 `imageId`、`platform`、`sizeBytes`，再看两个 HTTP 响应和有效 UID。基线和优化版的 `policy` 都应返回第 2 版与 650 元。
+- 在同目录的两个 `.history.txt` 看 `COPY`、`RUN` 和 `USER`。优化历史中有复制产物的步骤，生成产物的 `RUN` 属于另外的构建阶段。
+- 在两个 `.packages.tsv` 查报告命中的包名、版本和架构。基线中有三个命中，优化版中这三个名字均未出现。用实测的文件和 UID 再核对运行配置。
+- `scan.state` 为 `not-run` 表示这次没执行漏洞匹配。重新读取同一份清单也不会改变这个状态。
+
+## 常见错误
+
+1. **优化后省下的字节总是正数。** 对差值取绝对值掩盖了体积增长。用基线字节减优化字节，调换两份证据试一次。
+2. **跨架构还在计算体积收益。** 同一个标签可对应多平台镜像。给报告里的优化平台换一个架构再运行离线演示，正确结果是「两组体积不可比较」。
+3. **路径坏了还显示 HTTP 一致。** 先把报告副本里优化版的 `missing.status` 改成 500，重新读取应得到 `false`。再把基线的 `missing.status` 也改成 500。两份记录即使又一样了，也应得到 `false`，因为基线的 `/missing` 必须返回 404。
+4. **声明了 `USER`，却仍以 root 运行。** 在 `workspace/6.3` 把 `lab/` 复制到临时目录，保留 Dockerfile 里的 `USER 1000:1000`。
+
+   ```bash
+   user_lab="$(mktemp -d)"
+   cp -R lab "$user_lab/lab"
+   printf '%s\n' "$user_lab/lab/collect.mjs"
+   ```
+
+   打开打印出的脚本路径，找到 `collect` 函数中调用 `docker('run', …)` 的那行。在最后一个参数 `tag` 前插入 `...(role === 'optimized' ? ['--user', '0:0'] : []),`。这样只有优化版会用本次运行的 `--user` 参数覆盖镜像默认值。
+
+   运行 `node "$user_lab/lab/collect.mjs"` 并读取新报告。优化版的 `configuredUser` 仍是 `1000:1000`，实际 `effectiveUid` 变为 0。此时 HTTP 响应仍一致，身份检查按有效 UID 返回 `false`。
+5. **运行镜像仍留着生成脚本。** 在最后一个阶段把定向复制改成 `COPY . .` 会把上下文允许的生成脚本和版本数据都带进去。重建后文件检查应显示未排除。恢复定向复制并重测。
+6. **漏记漏洞库不可用。** 直接把缺失结果转成空数组，会混淆「没结论」和「零匹配」。用演示最后两条教学样本对比输出。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="基线先用 COPY 写入版本文件，再在一个新的 RUN 层删除。容器内已经看不见这个文件。怎样让最终镜像真正省去早期那层的文件字节？"
+  options={['在后面再加一条 RUN rm', '用独立运行阶段只复制生成产物', '在运行时关掉读权限', '给已构建镜像重新打标签']}
+  answer={2}
+  explanation="删除产生后续层的遮盖记录，已有层仍在。独立的运行阶段可以只挑选需要交付的文件。"
+/>
+
+<Quiz
+  type="single"
+  question="基线报告来自 linux/arm64，优化报告来自 linux/amd64。优化报告的小得多，这次应该怎样写结论？"
+  options={['先写差值和百分比，注明架构', '用较大的数作为标准换算', '用报告中的包数取代体积', '同平台重测后再计算字节差']}
+  answer={4}
+  explanation="不同架构的基底和组件可能不同。注明架构会保留样本信息，依然无法用这个差值衡量本次优化。"
+/>
+
+<Quiz
+  type="single"
+  question="镜像默认用户配置显示 1000:1000，容器里的服务 PID 的有效 UID 却是 0。报告应采用哪项证据？"
+  options={['有效 UID 为 0，查运行时的覆盖', '用配置值，因为它在构建时已确定', '用文件所有者推断程序身份', '用 HTTP 200 判断身份已正确']}
+  answer={1}
+  explanation="镜像字段是默认值，运行配置可能覆盖它。有效 UID 记录实际执行服务的身份。"
+/>
+
+<Quiz
+  type="single"
+  question="优化前后的 /policy 都是 200，金额也一样，但 /missing 从 404 变成 500。哪项结论符合本课契约？"
+  options={['主路径相同，接口行为一致', '只要失败状态仍非 2xx 就一致', '错误路径的行为发生了回归', '需要先比较组件清单才能判断']}
+  answer={3}
+  explanation="错误响应也是调用契约的一部分。两个非 2xx 状态可能触发不同的客户端处理。"
+/>
+
+<Quiz
+  type="multi"
+  question="这次只拿到了 Debian 包清单和有效 UID。哪些结论可以写进交付记录？"
+  options={['可以列出规则命中的 Debian 包名', '可以声称完全没有已知漏洞', '可以记录这次观测到的进程 UID', '可以断定 npm 依赖都已纳入检查']}
+  answer={[1, 3]}
+  explanation="清单和进程探针支持包名和 UID 结论。漏洞匹配依赖数据库，npm 依赖还需要其他清单来源。"
+/>
+
+<Quiz
+  type="single"
+  question="团队的另一项服务在运行时需要 make 生成文件。这节课的包名规则命中 make，应该怎么处理？"
+  options={['按本课规则删去包就交付', '先核对运行用途和契约测试', '把命中写成库不可用', '把命中标为 CVE 并停止启动']}
+  answer={2}
+  explanation="这条规则表达的是本节教学服务的需求。另一个服务有运行期依赖时应先验证用途，再决定是否调整运行方式或检查规则。"
+/>
+
+## 练习
+
+在 `workspace/6.3/src/index.ts` 完成三个步骤。判题检查 7 条要求。
+
+- 按同平台的实际字节数计算差值并保留负号
+- 平台不同或体积缺少有效字节时标为不可比较
+- 对照成功响应和错误响应的状态码与响应体
+- 用实际服务进程的有效 UID 判断是否以非 root 身份运行
+- 用运行镜像中的文件探测判断构建输入是否已排除
+- 区分未执行漏洞匹配、漏洞库不可用与零匹配
+- 完成匹配且命中条目时报告有匹配
+
+<Command step={1} title="开始练习" command="pnpm lesson start 6.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 6.3" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 6.3" />
+
+选做一。将优化版的运行基底临时换回基线同款，保留多阶段和非 root 设置，重跑 Docker 实验。先比较体积和工具包检查，再恢复原标签。
+
+选做二。在 `workspace/6.3` 里复制一份独立实验，把基线 Dockerfile 作为对比版，再追加一层删除构建输入。原来的实验文件可以继续使用。
+
+```bash
+layer_lab="$(mktemp -d)"
+cp -R lab "$layer_lab/lab"
+cp "$layer_lab/lab/Dockerfile.baseline" "$layer_lab/lab/Dockerfile"
+printf '\nRUN rm build-policy.mjs policy-versions.json\n' >> "$layer_lab/lab/Dockerfile"
+node "$layer_lab/lab/collect.mjs"
+```
+
+读取这次生成的报告。探针看不到两个输入，但对比版仍带着基线的前序层。试跑的一次结果为 1,616,165,231 B → 1,616,174,012 B，大小随镜像和环境变化。
+
+## 小结
+
+- 上下文规定构建可见的文件，最终阶段规定要交付的镜像内容。
+- 固定比较口径后记录字节差，同时用 HTTP 契约检查服务行为。
+- 默认用户、实际进程身份、文件探测和组件清单分别提供证据。
+- 漏洞库不可用时记录缺失状态。零匹配只覆盖成功执行的清单和数据库范围。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Docker：构建上下文与忽略规则', href: 'https://docs.docker.com/build/concepts/context/#dockerignore-files' },
+    { title: 'Docker：多阶段构建', href: 'https://docs.docker.com/build/building/multi-stage/' },
+    { title: 'Dockerfile：USER 指令', href: 'https://docs.docker.com/reference/dockerfile/#user' },
+    { title: 'Docker：读取镜像详细信息', href: 'https://docs.docker.com/reference/cli/docker/image/inspect/' },
+    { title: 'Debian：dpkg-query 输出字段', href: 'https://manpages.debian.org/bookworm/dpkg/dpkg-query.1.en.html' },
+    { title: 'Docker Scout：组件清单与已知漏洞分析', href: 'https://docs.docker.com/scout/explore/analysis/' },
+  ]}
+/>

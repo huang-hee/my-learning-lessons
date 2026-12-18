@@ -1,0 +1,280 @@
+---
+lesson: '6.4'
+language: typescript
+goals:
+  - 写出只在本机提供入口的三服务 Compose 配置
+  - 说清服务名、容器端口和宿主机端口各在哪里使用
+  - 判断进程存活、服务就绪和请求成功分别需要什么证据
+  - 写出依赖下线时的错误响应，并验证依赖恢复后查询可以继续
+prerequisites:
+  - '6.2'
+---
+
+## 为什么需要
+
+试点团队要在自己电脑上启动差旅制度核对服务。你依次启动了网关、后端和制度目录。网关已经在监听端口，第一笔查询却报错，几秒后又能查了。把这三条命令交给业务同事，他怎么知道什么时候可以开始操作？目录中途掉线时，他怎么知道系统暂不可用，而非制度没有查到？
+
+[6.2](/stage-6/6-2-docker-basics/) 用两个容器联调。本节把启动命令、连接地址和等待条件写进 Compose 文件。**Compose** 根据这份声明创建容器和网络。应用仍要处理运行中发生的故障，稍后会实际停一次制度目录。下一节使用独立的 Node 服务，观察 Nginx 的 HTTPS 入口如何影响 SSE。
+
+制度目录是课内 HTTP 服务，沿用 `travel/expense-policy` 第 1 版每晚 500 元、第 2 版 650 元的教学数据。`GET /policy` 是本课的教学接口，返回版本和待人工确认标记。财务知识库的同名制度不参与这个查询。
+
+## 原理
+
+### 请求沿服务名走，启动沿依赖倒着走
+
+<Figure
+  name="stage-6/6-4-docker-compose/compose-network"
+  alt="宿主机端口映射到 gateway 的 8080 端口。网关通过 backend:8080 请求后端，后端通过 catalog:8080 请求目录。启动沿相反方向，目录健康才启动后端，后端健康才启动网关。"
+  caption="图 1　请求方向与启动顺序"
+/>
+
+宿主机是运行 Docker 的电脑。它走 `127.0.0.1:WORKBENCH_PORT` 进网关，`ports` 将这个宿主机端口转发到网关容器的 8080。网关在容器里访问 `http://backend:8080`。Compose 的默认网络把 `backend` 解析成当前后端容器的地址。三个服务能同时监听 8080，因为它们分别在自己的容器里监听。网关里的 `127.0.0.1` 又指回网关自己。
+
+`depends_on` 描述启动依赖。短列表只表达依赖已经启动。给依赖配置 `condition: service_healthy`，Compose 会等到依赖探针成功才启动当前服务。健康探针是在容器内定期执行的命令，退出码 0 表示本轮成功。初始化期间容器可能已创建或运行，业务仍在等健康结果。
+
+### 什么叫「可以接请求」
+
+| 信号 | 本课怎样取得 | 回答的问题 |
+| --- | --- | --- |
+| 存活 | `GET /livez` 在本容器内直接回复 | 这个进程现在还能接 HTTP 吗？ |
+| 就绪 | `GET /readyz` 沿查询要走的链路检查 | 依赖和制度版本都能用吗？ |
+| 查询成功 | `GET /policy` 检查完整响应 | 业务拿到了哪个库、文档、版本和金额？ |
+
+这里让 Compose 查就绪，因为网关刚起来时就需要能查询制度。目录启动时留出 3.5 秒教学初始化窗口。这个数值是配置，实际观测时间还受探针间隔影响。
+
+```js file="../../../../lessons/stage-6/6-4-docker-compose/starter/src/probe.mjs" region="probe"
+```
+
+探针在**被检查的容器内部**运行，用 `127.0.0.1` 访问自身。探针超时，或者 HTTP 返回 503，都会退出 1。后端和网关的就绪接口各向自己的上游检查一次，因此也能发现运行中发生的依赖故障。
+
+不用 Docker 也能先观察相同的 HTTP 服务和探针。在仓库根目录运行演示，服务使用临时回环端口，退出时关闭。
+
+```bash
+pnpm lesson demo 6.4
+```
+
+```text title="运行输出节选"
+第一幕 · 进程已监听，目录仍在初始化
+/livez HTTP 200 {"live":true}
+/readyz HTTP 503 {"reason":"policy_unavailable"}
+catalog 探针退出码 1
+
+第二幕 · 目录就绪，回读差旅制度
+catalog 探针退出码 0
+backend 探针退出码 0
+gateway 探针退出码 0
+/policy HTTP 200 {"library":"travel","documentId":"expense-policy","version":2,"perNightCny":650,"needsHumanReview":true}
+```
+
+本地演示把容器服务名换成本机临时端口再发请求。Compose 的容器、DNS 和启动顺序用下面的 Docker 实验观察。
+
+## 动手写
+
+在仓库根运行 `pnpm lesson start 6.4`。本节在 `workspace/6.4/` 里编辑 `compose.yaml` 和 `src/relay.mjs`，其余代码已经提供。每一步改完回仓库根跑 `pnpm lesson test 6.4`。离线判题解析 Compose 配置，并启动相同的 HTTP 服务验证查询和探针。要检查练习代码的类型，在仓库根运行 `pnpm exec tsc --noEmit -p workspace/6.4`。TypeScript 会读取 JavaScript 中的 JSDoc 类型，容器仍直接运行 `.mjs`。
+
+### 第 1 步　连接三个服务
+
+打开 `compose.yaml`。三个服务用相同的 Node 镜像启动各自的角色。`volumes` 把 `src/` 只读挂到容器的 `/lab/src`。按下面的快照，在各服务下新增 `environment`，只给网关添加 `ports`。也可以用整个代码块替换文件。
+
+```yaml file="../../../../lessons/stage-6/6-4-docker-compose/examples/steps/step1/compose.yaml"
+```
+
+`${WORKBENCH_PORT:-6464}` 由启动 Compose 的命令行求值，变量为空或未设时用 6464。`environment` 的值会传给容器，`src/server.mjs` 通过 `process.env` 读取。`WORKBENCH_PORT` 决定宿主机的转发规则，`POLICY_VERSION` 由目录进程用来选择数据。`CATALOG_INIT_MS` 的值是毫秒数，默认写 `3500`。后端和目录没有 `ports`，同一网络里的其他服务仍能访问它们。
+
+这一步应满足 **2 条**。功能链路已经连通，目录初始化期间，原先的转发代码可能给首笔查询回 502。
+
+### 第 2 步　让启动等到就绪
+
+在 `compose.yaml` 的三个服务下分别添加相同的 `healthcheck`，与 `environment` 对齐。探针的 `CMD` 列表直接执行 `node` 并传入脚本路径。探针内的请求限时 1.5 秒，Docker 允许探针进程共运行 2 秒。
+
+```yaml file="../../../../lessons/stage-6/6-4-docker-compose/examples/steps/step2/compose.yaml" region="probe-config"
+```
+
+`interval` 控制两轮探针之间的间隔，`retries` 是判为不健康前允许的连续失败次数。这里每轮间隔 1 秒，允许连续 12 次失败，给目录约 3.5 秒的默认初始化留出时间。
+
+在 `gateway` 和 `backend` 下分别加等待条件。目录服务不加依赖。
+
+```yaml file="../../../../lessons/stage-6/6-4-docker-compose/examples/steps/step2/compose.yaml" region="wait-backend"
+```
+
+```yaml file="../../../../lessons/stage-6/6-4-docker-compose/examples/steps/step2/compose.yaml" region="wait-catalog"
+```
+
+现在应满足 **4 条**。从头启动时，目录健康后才会看到后端启动，后端健康后才会看到网关启动。容器创建得更早也可以，关键是业务进程何时开始运行。
+
+### 第 3 步　让运行中的故障可识别、可恢复
+
+等待条件负责启动时的顺序。目录下线后，网关进程仍可存活，Docker 会随探测结果更新容器健康状态。应用要为当下的查询生成准确的失败响应。
+
+把 `src/relay.mjs` 中原有的整个 `relay` 函数替换成下面的版本。连接断开、请求超时或上游已回 503 时，统一报告制度暂不可用。其他上游非成功响应维持 502。依赖恢复时，下一笔查询重新连接，没有缓存之前的失败。
+
+```js file="../../../../lessons/stage-6/6-4-docker-compose/solution/src/relay.mjs" region="recovery"
+```
+
+现在应满足 **6 条**。在仓库根运行 `pnpm lesson demo 6.4 --mine`，第三幕会显示网关存活、查询失败以及恢复后重新查询的结果。
+
+### 用 Docker 复核和清理
+
+准备本机运行的 Docker Engine 或 Docker Desktop、`docker compose` 和 `curl`。先用 `docker compose up --help` 确认有 `--wait`，首次启动需要能取得 `node:22-alpine` 镜像。用 `docker context show` 查看当前 context，再用 `docker context inspect` 确认它连接本机 Docker。若显示的是远端，请先切换至本机 context。确认后在同一个 Bash 或 Zsh 终端里从仓库根开始，为实验取单独的项目名和回环端口。
+
+```bash
+docker context show
+docker info --format '{{.ServerVersion}}'
+cd workspace/6.4
+project="mll-b7-64-lab-$(openssl rand -hex 5)"
+export WORKBENCH_PORT="$(node --input-type=module -e '
+  import { createServer } from "node:net"
+  const server = createServer().listen(0, "127.0.0.1", () => {
+    console.log(server.address().port)
+    server.close()
+  })
+')"
+unset CATALOG_INIT_MS TRAVEL_POLICY_VERSION
+base="http://127.0.0.1:$WORKBENCH_PORT"
+stack() { docker compose --env-file /dev/null --project-name "$project" -f compose.yaml "$@"; }
+
+docker ps -a --filter "label=com.docker.compose.project=$project"
+docker network ls --filter "label=com.docker.compose.project=$project"
+```
+
+两条清单应为空。若端口释放后被别的进程抢占，启动时会报告绑定失败。用同一项目名执行 `stack down`，再选择新端口。这里给每条命令同一个项目名、显式文件和空环境文件，相关变量由当前终端提供。
+
+一条 `up` 足以启动整套系统。先从 `config` 核对实际端口、传给容器的变量、依赖条件，再用 `ps` 核对三项服务健康。最后发一次实际业务请求。
+
+```bash
+stack config
+stack up --wait --wait-timeout 45
+stack ps
+curl -fsS "$base/policy"
+```
+
+```text title="首次制度查询"
+{"library":"travel","documentId":"expense-policy","version":2,"perNightCny":650,"needsHumanReview":true}
+```
+
+`ps` 中只有网关有宿主机端口映射。在 `up` 的输出里，`catalog` 的 `Healthy` 在 `backend` 的 `Starting` 前。后端与网关也依次满足这个关系。如果启动超时，运行 `stack ps -a` 查哪一个最早异常，再用 `stack logs catalog` 等命令查具体服务。例如目录日志显示监听，下一步才是验证其探针。
+
+现在停掉目录，记下故障中的三种响应。再只重建目录，核对网关容器 ID 和响应。
+
+```bash
+gateway_before="$(stack ps -q gateway)"
+stack stop catalog
+for endpoint in livez readyz policy; do
+  curl -sS -w ' HTTP %{http_code}\n' "$base/$endpoint"
+done
+
+stack up --wait --wait-timeout 45 --no-deps --force-recreate catalog
+gateway_after="$(stack ps -q gateway)"
+test "$gateway_before" = "$gateway_after" && echo '网关容器未重建'
+curl -fsS "$base/policy"
+```
+
+```text title="故障期间的三次请求"
+{"live":true} HTTP 200
+{"reason":"policy_unavailable"} HTTP 503
+{"reason":"policy_unavailable"} HTTP 503
+```
+
+目录恢复后读到原来的第 2 版。还可以给下面这条命令临时传 `TRAVEL_POLICY_VERSION=1`。`up` 根据环境配置变化替换目录容器，查询应返回第 1 版、每晚 500 元。单纯 `restart` 旧容器仍会使用它原有的环境变量。
+
+```bash
+TRAVEL_POLICY_VERSION=1 stack up --wait --wait-timeout 45 --no-deps catalog
+curl -fsS "$base/policy"
+
+stack down
+docker ps -a --filter "label=com.docker.compose.project=$project"
+docker network ls --filter "label=com.docker.compose.project=$project"
+```
+
+结束时两条清单应再次为空。实验的源文件只读挂载，制度数据由目录服务提供。清理范围是这个项目的容器和默认网络。
+
+## 常见错误
+
+- **把 `BACKEND_URL` 改成 `http://127.0.0.1:8080`。** 网关会请求自己。离线判题会指出服务名不符，改回 `backend:8080`。
+- **删掉网关端口里的 `127.0.0.1:`。** `stack config` 的网关端口失去 `host_ip`，绑定范围扩大。恢复回环地址后再启动。
+- **给后端改用 `depends_on: [catalog]`。** 后端只等目录启动。目录 `/livez` 返回 200 时，`/readyz` 仍可能失败。恢复 `service_healthy`，再查 `up` 日志。
+- **在探针命令末尾加 `/livez`。** 初始化中的目录也会被标成健康。离线判题会观察到探针退出 0。去掉参数，使用默认的 `/readyz`。
+- **恢复起始版 `relay`，再停止目录。** `/policy` 返回 502 和 `upstream_error`，调用方缺少「制度暂不可用」的信号。把上游 503 和连接故障映射成 503，再验证其他上游错误仍返回 502。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="网关发布端口是 127.0.0.1:6464:8080。网关容器内怎样访问监听 8080 的后端？"
+  options={['访问 http://127.0.0.1:6464', '访问 http://backend:8080', '访问 http://backend:6464', '发布后端 8080 后再走宿主机']}
+  answer={2}
+  explanation="容器经默认网络使用服务名和目标容器端口。6464 是宿主机访问网关用的映射端口。"
+/>
+
+<Quiz
+  type="single"
+  question="目录已经能返回 /livez 200，/readyz 却返回 503。后端读到制度才能处理请求，应采用什么启动条件？"
+  options={['探测目录 /livez 加 service_healthy', '只等目录容器开始运行，然后马上把宿主机流量转给网关', '给目录添加另一个端口', '探测目录 /readyz 加 service_healthy']}
+  answer={4}
+  explanation="就绪接口会检查目录是否已经初始化。即使配置了 service_healthy，探测存活接口也会让 Compose 过早启动后端。"
+/>
+
+<Quiz
+  type="single"
+  question="系统启动后停止目录，网关进程还在运行。哪组 HTTP 结果能正确表达当前情况？"
+  options={['/livez 是 200，/policy 是 503', '/livez 是 503，/policy 是 200', '两个接口都是 200', '两个接口都是 404']}
+  answer={1}
+  explanation="网关仍能处理 HTTP，因此存活接口正常。制度来源暂不可用，查询应返回 503。返回 200 会让调用方以为业务成功。"
+/>
+
+<Quiz
+  type="single"
+  question="刚把目录的 POLICY_VERSION 从 2 改为 1。哪条命令会让 Compose 应用变化的配置？"
+  options={['stack ps catalog', 'stack restart --timeout 10 catalog', 'stack up --wait --no-deps catalog', 'stack logs catalog']}
+  answer={3}
+  explanation="up 会对比服务配置的变化，必要时重建容器。restart 会重新运行现成的容器，它会保留旧环境变量。"
+/>
+
+<Quiz
+  type="single"
+  question="目录容器换了 IP，但 Compose 服务名不变。后端怎样连才能在下一次查询时找到它？"
+  options={['把旧 IP 写进 CATALOG_URL', '让 CATALOG_URL 使用服务名和容器端口', '改用网关的宿主机映射端口', '让后端缓存原来的地址并继续访问同一个 IP']}
+  answer={2}
+  explanation="默认网络的 DNS 会把服务名关联到现在的容器。固定旧 IP 的配置无法跟着容器更新。"
+/>
+
+<Quiz
+  type="single"
+  question="依赖恢复后，哪组证据最能证明同一个网关容器恢复了查询？"
+  options={['三项容器的名字都没变', '旧网关还在运行，目录重建后日志出现监听端口且探针也返回 0', '网关的 /livez 仍返回 200', '网关 ID 与前次相同，/policy 从 503 回到 200']}
+  answer={4}
+  explanation="网关 ID 说明验证用的是同一容器，查询回到 200 说明业务链已恢复。只查存活接口无法确认目录路径。"
+/>
+
+## 练习
+
+在起始项目补齐启动配置和请求故障响应。在仓库根目录运行下面的命令，依次开始练习、判题和查看效果。
+
+```bash
+pnpm lesson start 6.4
+pnpm lesson test 6.4
+pnpm lesson demo 6.4 --mine
+```
+
+判题检查以下 6 项。
+
+- 仅网关用可配置的回环端口对宿主机提供入口
+- 容器按服务名转发，回读配置指定的制度版本
+- 三项健康检查验证真正就绪，目录初始化中探针失败
+- 网关等待后端健康，后端等待目录健康
+- 依赖下线时，网关仍存活并提示制度暂不可用
+- 依赖恢复后，同一个网关可以再次读到真实制度
+
+做完后写一份交付记录，记下项目名、启动命令、故障中的三个 HTTP 状态、恢复后的制度版本。判题验证回环 HTTP 服务和配置，实际 Docker 启停按实验步骤复核。
+
+## 小结
+
+`ports` 决定宿主机入口，默认网络为内部查询提供服务名。`healthcheck` 把就绪信息交给 Compose，`service_healthy` 用它管理启动。运行中的临时故障由应用反馈，恢复后从业务接口查到版本和金额。
+
+## 延伸阅读
+
+- [Docker Compose 启动与关闭顺序](https://docs.docker.com/compose/how-tos/startup-order/)
+- [Compose 网络与容器更新](https://docs.docker.com/compose/how-tos/networking/)
+- [Compose 变量插值](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/)
+- [docker compose config](https://docs.docker.com/reference/cli/docker/compose/config/)
+- [docker compose down](https://docs.docker.com/reference/cli/docker/compose/down/)

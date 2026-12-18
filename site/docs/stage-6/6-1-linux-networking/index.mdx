@@ -1,0 +1,315 @@
+---
+lesson: '6.1'
+language: typescript
+goals:
+  - 说清进程存在、端口监听、TCP 连通和 HTTP 响应分别证明了什么
+  - 判断请求卡在域名解析、建立连接还是服务处理
+  - 写出按证据指出首个失败环节的排查函数
+  - 判断修复后的 HTTP 正文是否来自指定制度版本
+prerequisites:
+  - '2.5'
+---
+
+## 为什么需要
+
+差旅工作台打开制度页面，显示「暂时无法核对限额」。同事说 Node 一直在运行，另一个人说刚刚收到 503。两条消息可以同时成立。进程可以正常运行，也可以成功接收请求，最后却因为读不到制度回 503。
+
+这节用一台电脑重现这些现象。先在服务端确认进程和监听，再从客户端看解析、连接和响应。最后把观察结果交给一个小函数，找出第一项失败或待补的证据。6.2 把服务放进容器后，还是这套排查思路，只是要问清观察命令在哪个网络环境里运行。
+
+## 原理
+
+<Figure
+  name="stage-6/6-1-linux-networking/diagnostic-path"
+  alt="排查顺序从上到下是进程、监听、域名解析、TCP、HTTP 与业务。ps 确认本次服务的 PID，ss 或 lsof 核对地址和端口，dig 核对域名返回的 IP，curl 的 Connected 行确认 TCP 已连，随后读 HTTP 状态及制度正文。前一项有证据再向下，修复后用同一目标复查。"
+  caption="图 1　从服务端状态查到客户端结果"
+/>
+
+### 准备两个终端
+
+实验需要 Node、带 `ps` 的 shell、`curl` 和 `dig`。Linux 用 `ss`，macOS 用 `lsof`，任选所在平台对应的一条监听命令。下面只使用本课刚创建的进程和 `127.0.0.1`。这是 IPv4 回环地址，发给它的数据留在本机。脚本让操作系统分配空闲端口，每次启动后都从终端 A 抄当前值。
+
+终端 A 从仓库根运行，先启动一个只开了本地 DNS、没开 HTTP 的进程：
+
+```bash
+cd lessons/stage-6/6-1-linux-networking
+node examples/local-lab.mjs idle
+```
+
+```text title="运行输出（数字取决于机器）"
+LAB_PID=98579 DNS_PORT=54393
+HTTP=idle（进程运行中，尚未监听 TCP）
+```
+
+### 进程存在和端口监听是两份证据
+
+进程是操作系统正在运行的一份程序。PID 是它这一次运行的编号。`ps` 的 `-p` 按 PID 选进程，`-o` 选输出列。把终端 A 输出的数字填给终端 B 的 `LAB_PID`，再看命令列是否对应本课：
+
+```bash
+read -r LAB_PID
+ps -p "$LAB_PID" -o pid=,stat=,command=
+```
+
+运行 `read` 后粘贴本次 PID 数字并回车。示例进程存在，因此能看到一行：
+
+```text title="运行输出（PID 取决于机器）"
+98579 S    node examples/local-lab.mjs idle
+```
+
+监听是程序请操作系统在某个地址和端口接收新的连接。端口给系统一个接收入口，地址再限定这个入口接收发往哪里的连接。`127.0.0.1` 和 IPv6 的 `::1` 都指当前机器，分别属于不同的地址族。本实验客户端只用 IPv4，IPv6 的监听条件不能填成已经满足。
+
+**Linux** 查本次 PID 的 TCP 监听行。`-l` 只看监听，`-n` 直接显示数字，`-t` 选 TCP，`-p` 显示进程，`-H` 去表头。用当前用户运行实例以便看见进程信息：
+
+```bash
+ss -Hlntp | awk -v pid="$LAB_PID" 'index($0, "pid=" pid ",")'
+```
+
+**macOS** 用等价的 PID、协议和状态过滤，`-a` 让条件取交集：
+
+```bash
+lsof -nP -a -p "$LAB_PID" -iTCP -sTCP:LISTEN
+```
+
+`idle` 模式预期没有 TCP 监听行。对这种状态，先让应用完成监听，再查域名和请求。终端 A 按 Ctrl+C，终端 B 重跑 `ps`，原 PID 对应的本课进程消失。然后在终端 A 运行：
+
+```bash
+node examples/local-lab.mjs unavailable
+```
+
+```text title="运行输出（数字取决于机器）"
+LAB_PID=98592 DNS_PORT=55462
+HTTP_PORT=50715 MODE=unavailable
+```
+
+在终端 B 运行下面一行，按顺序粘贴本次 PID、DNS 端口、HTTP 端口三个数字，中间用空格隔开，最后回车。重跑 `ps` 和对应系统的监听命令。监听行的地址、端口和 PID 都要和终端 A 一致。
+
+```bash
+read -r LAB_PID DNS_PORT HTTP_PORT
+```
+
+示例的 macOS 监听行末尾是 `TCP 127.0.0.1:50715 (LISTEN)`。Linux 也要看本地地址列的 `127.0.0.1:端口` 和进程字段。若命令权限让进程字段缺失，先补进程归属这份证据。
+
+### 域名解析给出连接地址
+
+DNS 是查询域名记录的系统。A 记录返回 IPv4 地址。浏览器或 Node 的系统解析还可能用本地映射和缓存。这里用 `dig` 明确问刚启动的实验 DNS，便于观察这一台 DNS 的真实返回。命令里的 `@127.0.0.1` 和 `-p "$DNS_PORT"` 把查询固定在本机这个进程。`+norecurse` 表示请求直接回答，实验服务认识下面两个名字。
+
+终端 B 逐条运行，一条是误拼写，另一条是预期域名：
+
+```bash
+dig @127.0.0.1 -p "$DNS_PORT" travle.test A +norecurse +noall +comments +answer +tries=1 +time=2
+dig @127.0.0.1 -p "$DNS_PORT" travel.test A +norecurse +noall +comments +answer +tries=1 +time=2
+```
+
+```text title="运行输出（节选，查询 ID 取决于机器）"
+;; ->>HEADER<<- opcode: QUERY, status: NXDOMAIN, id: 46107
+;; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 54595
+travel.test.            0       IN      A       127.0.0.1
+```
+
+`NXDOMAIN` 表示这台 DNS 回答「域名不存在」。如果超时没收到 DNS 回答，只能记录这次未取得解析证据。还有一种情况是域名能解析，返回的地址却不是本次服务预期的地址。此时应先校对名称和地址。DNS 成功也只给出地址，HTTP 端口仍来自 URL。
+
+### 一次 curl 看两层证据
+
+TCP 建立连接之后，客户端才在这条连接上发送本课的 HTTP 请求。`curl -v` 把建连和 HTTP 交互放在一起打印，可以看出失败是在 `Connected` 之前、之后，还是服务确实返回了一个错误状态。
+
+终端 B 定义下面的命令。`-q` 放在第一个选项位置，使 curl 跳过本机的默认配置文件。`--noproxy '*'` 直连本机。`--resolve` 把刚用 `dig` 核对的地址交给本次 curl，请求里的主机名仍是 `travel.test`。这一行只覆盖当前 curl 调用的解析结果，适合把 DNS 诊断和 TCP/HTTP 诊断拆开做。`--connect-timeout 2` 限住连接阶段，`--max-time 4` 限住整次请求。
+
+```bash
+probe() {
+  local result=0
+  curl -q --noproxy '*' -sv \
+    --resolve "travel.test:$HTTP_PORT:127.0.0.1" \
+    --connect-timeout 2 --max-time 4 \
+    "http://travel.test:$HTTP_PORT/$1" || result=$?
+  printf '\n'
+  return "$result"
+}
+probe policy
+```
+
+```text title="运行输出（节选，端口取决于机器）"
+* Connected to travel.test (127.0.0.1) port 50715
+> GET /policy HTTP/1.1
+< HTTP/1.1 503 Service Unavailable
+{"code":"POLICY_UNAVAILABLE"}
+```
+
+`Connected` 证明这一次连接已建好。接着出现 `503`，说明已收到 HTTP 响应，且应用明确报告制度暂时不可用。终端 A 同时打印 `GET /policy -> 503`。再运行 `probe wrong`，可以看到 `404 Not Found`，此时请求到了服务，却没有命中本课的接口路径。
+
+按本课参数，完整收到 503 响应时，`probe` 的退出码仍为 0。可以紧接着运行 `echo $?` 查看。退出码描述 curl 这次传输的结果，服务返回的结果仍要看 HTTP 状态和正文。
+
+### 修复后复查同一个目标
+
+在终端 A 输入 `old` 并回车，服务会打印 `MODE=old`，继续使用同一个进程和端口。终端 B 再运行 `probe policy`。拿到 200 之后，仍要读正文：
+
+```text title="运行输出（节选）"
+< HTTP/1.1 200 OK
+{"libraryId":"travel","documentId":"expense-policy","version":1,"nightlyLimitCny":500}
+```
+
+实验模拟差旅库 `travel` 的 `expense-policy`。第一版每晚 500 元，第二版 650 元。本课要求第二版。同名文档还可能属于 `finance` 库，因此库、文档、版本和限额都要核对。这里的 `GET /policy` 是本课的教学接口。
+
+现在在终端 A 输入 `ready` 并回车。在终端 B 重复 `ps`、监听命令、正确域名的 `dig` 和 `probe policy`。预期 PID、地址和端口一致，路径不变，响应从旧版切到指定版本：
+
+```text title="运行输出（节选）"
+< HTTP/1.1 200 OK
+{"libraryId":"travel","documentId":"expense-policy","version":2,"nightlyLimitCny":650}
+```
+
+最后在终端 A 按 Ctrl+C 关掉本课进程。立即在终端 B 用刚才的目标再试一次 `probe policy`，可以看到 `Connection refused`，这次没有 HTTP 状态行。进程和监听已经撤掉，这个结果与前面拿到的 503 有不同的证据。复查也说明监听记录有采集时点，服务可能在取完记录后退出。结束后在终端 B 执行 `unset LAB_PID DNS_PORT HTTP_PORT`。
+
+## 动手写
+
+实验靠人看输出。现在把每一条观察记成结构化字段，写一个函数回答「最先在哪一步缺证据或已确认失败」。判断顺序用于整理本地观察。线上只有客户端权限时，可以先采解析、TCP 和 HTTP，再请服务方补进程及监听证据。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 6.1" />
+<Command step={2} title="判题" command="pnpm lesson test 6.1" />
+
+打开 `workspace/6.1/src/index.ts`。`Observation` 的 `target` 是本轮确认要连的 IPv4 地址和端口。`listener` 是自己的服务进程是否开了这个入口。它为 `null` 表示查过、没看到，练习输入已知 PID 是否运行。同一轮中，DNS、TCP 和 HTTP 的 `null` 表示尚未取得可用观测。结果的 `blocked` 表示证据已指向该层，`unobserved` 表示先补这一层，`ready` 表示连通且业务内容通过。
+
+```ts file="../../../../lessons/stage-6/6-1-linux-networking/starter/src/index.ts" region="observation"
+```
+
+起始代码里 `diagnose` 已串起三个函数。`??` 让它在第一个得出结论的函数处停止，返回 `null` 才继续。起始状态满足 0 条。
+
+```ts file="../../../../lessons/stage-6/6-1-linux-networking/starter/src/index.ts" region="diagnose"
+```
+
+### 第 1 步：确认进程和监听
+
+用下面的代码替换 `src/index.ts` 中的 `inspectHost`。对照 `ps` 和监听输出填写它用的三个字段。只看到进程还不够，地址和端口也要同时匹配。练习的端点限定为精确绑定的回环地址。
+
+```ts file="../../../../lessons/stage-6/6-1-linux-networking/examples/steps/step1/src/index.ts" region="inspect-host"
+```
+
+回到仓库根运行 `pnpm lesson test 6.1`，应满足 2 条。进程退出时，即使同时没有监听，也会先提示查进程。
+
+### 第 2 步：读 DNS 和 TCP 结果
+
+在同一文件替换 `inspectConnection`。只有记录含本次预期地址，才能接着判断该地址的 TCP 观测。匹配的是完整地址，目标排在任意位置都算。TCP 结果明确来自 `target`，所以其余地址不参与本轮判定。没有观测时先提示补采，避免把缺数据当成网络坏了。
+
+```ts file="../../../../lessons/stage-6/6-1-linux-networking/examples/steps/step2/src/index.ts" region="inspect-connection"
+```
+
+回到仓库根运行 `pnpm lesson test 6.1`，应满足 5 条。`refused` 对应建立连接时明确拒绝，`timeout` 在这份数据里只表示连接阶段超时。若 `curl` 已经打印 `Connected` 后才达到总时限，TCP 已通，接着查 HTTP。
+
+### 第 3 步：核对 HTTP 和制度正文
+
+在同一文件替换 `inspectResponse`。先确认已取得响应、状态为 200。收到 201 仍停在 HTTP 层。状态为 200 时，再把未知正文当成外部数据逐项校验。版本和限额必须分别是数字 `2` 和 `650`，对应的字符串会停在制度核对这一层。只有四个业务字段全匹配才返回 `ready`。
+
+```ts file="../../../../lessons/stage-6/6-1-linux-networking/examples/steps/step3/src/index.ts" region="inspect-response"
+```
+
+回到仓库根运行 `pnpm lesson test 6.1`，应满足 8 条。再运行 `pnpm lesson demo 6.1 --mine`，对照终端里实际见过的几种情况。离线示例按各层的观察输入运行，不启动服务：
+
+```text title="运行输出（节选）"
+4. 有监听记录，复查时 TCP 连接被拒绝
+{"status":"blocked","layer":"tcp"}
+5. TCP 已连接，接口返回 503
+{"status":"blocked","layer":"http"}
+6. HTTP 200，正文仍是旧版
+{"status":"blocked","layer":"policy"}
+7. 修复后重查同一目标
+{"status":"ready"}
+```
+
+## 常见错误
+
+### ps 有结果，就继续查 503
+
+终端 A 用 `idle` 启动就能观察到这个反例。先查该 PID 有没有 HTTP 的 TCP 监听。只有正确的地址和端口在监听，才有理由继续追客户端请求。
+
+### 域名查不到，把失败记在 TCP 层
+
+向实验 DNS 查 `travle.test` 会得到 `NXDOMAIN`。这份证据停在域名解析。对照服务名改为 `travel.test`，再用返回的 IP 复查 TCP。
+
+### 看到过 LISTEN，就把后来的连接一律记为成功
+
+先记录运行时的监听，随后 Ctrl+C 停服务，再跑 `probe policy`。新请求可能在连接阶段被拒绝。取证时要记清先后，重新看当前进程和监听。
+
+### TCP 已经连上，503 仍然按网络问题处理
+
+`unavailable` 模式能看到 `Connected` 和 `503` 同时出现。对照服务日志和响应正文，检查应用用到的制度数据。
+
+### 收到 200 就通知业务方已经恢复
+
+输入 `old` 后仍能得到 200，但正文展示第一版 500 元。用响应体核对库、文档、版本和限额，再报告结论。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="终端 A 启动 idle 模式。ps 有 PID，lsof 没有任何 TCP LISTEN 行。手上的证据支持哪个判断？"
+  options={['先查应用为什么没有打开 HTTP 监听', '回环地址已连通，继续核对响应正文', '本机 DNS 已失败，先换一个解析器', '接口一定已收到请求，继续等服务日志']}
+  answer={1}
+  explanation="本次进程存在，但还没有 HTTP 的 TCP 入口。这个 PID 也能运行 DNS，ps 的进程行本身无法说明客户端连得上。"
+/>
+
+<Quiz
+  type="single"
+  question="dig 得到 travel.test 的 A 记录为 127.0.0.1，但你还没发 curl。下一步可以验证什么？"
+  options={['根据 A 记录确认服务在本次 HTTP 端口上已经收到 GET', '带上本次 HTTP 端口发起请求，看能否建立 TCP 连接', '读取 dig 的回答，按返回的状态判断接口是 200 还是 503', '把解析结果填为连接失败，因为域名映射到的是回环地址']}
+  answer={2}
+  explanation="A 记录给出 IPv4 地址。客户端还要拿这个地址和 URL 端口建立连接。dig 的 DNS 状态对应 DNS 查询。"
+/>
+
+<Quiz
+  type="single"
+  question="curl 先打印 Connected，随后打印 HTTP/1.1 503。此时最接近直接证据的结论是什么？"
+  options={['DNS 已失败，所以根本没发出 HTTP 请求', '对方拒绝建立 TCP，端口一定没在监听', 'TCP 已建立，且本次收到了失败的 HTTP 响应', '整个工作台已经通过业务验收，可以恢复使用']}
+  answer={3}
+  explanation="Connected 和 HTTP 状态分别是两层证据。503 已经是服务处理后的响应，可以结合服务日志检查制度为什么不可用。"
+/>
+
+<Quiz
+  type="single"
+  question="第一分钟前记录了 LISTEN，新的 curl 却在 Connected 前报告 Connection refused。下一步怎么做？"
+  options={['把这次请求标成 HTTP 503', '继续沿用上一条 HTTP 成功日志', '断言 DNS 一定解析错了', '重新核对当前进程和同一个地址、端口']}
+  answer={4}
+  explanation="LISTEN 是当时的状态。服务可能已经退出或改变了监听地址，要对照同一目标取新证据。Connection refused 发生在收到 HTTP 响应之前。"
+/>
+
+<Quiz
+  type="single"
+  question="接口恢复为 200，正文里库和文档正确，版本为 1、限额 500 元。本课要求版本 2、650 元，判断应停在哪里？"
+  options={['业务正文，检查取到的制度版本', 'TCP，检查是否连到了这个端口', 'DNS，检查域名是否已经过期', '进程，检查 Node 是否还在运行']}
+  answer={1}
+  explanation="本次请求已取得成功的 HTTP 响应，失败在制度契约。只看状态码会把旧规则发布给业务方。"
+/>
+
+<Quiz
+  type="multi"
+  question="用 unavailable 启动后，在同一进程切换到 ready。哪些证据一起支持本课的端到端恢复结论？"
+  options={['监听仍对应本次 PID、回环地址和端口', 'dig 返回的地址是 127.0.0.1', 'curl 只打印了 Trying 就算连接成功', '同一路径返回 200 和 travel 库指定文档的第 2 版、650 元']}
+  answer={[1, 2, 4]}
+  explanation="要对上服务实例、解析地址和请求结果。Trying 表示开始尝试，收到 HTTP 响应才证明这次请求已经越过连接阶段。"
+/>
+
+## 练习
+
+在 `workspace/6.1/src/index.ts` 完成排查函数。提供观察数据时使用同一目标、同一轮的证据。判题检查以下 8 条：
+
+- 进程已退出时先指出进程问题
+- 进程仍在时核对监听的地址和端口
+- 域名不存在或解析结果没有目标地址时指出解析问题
+- TCP 被拒绝和连接超时都停在连接层
+- 缺少解析或连接观测时提示补采第一项证据
+- TCP 已通时按 HTTP 观测区分错误状态和证据缺失
+- HTTP 200 时核对库、文档、版本和限额
+- 贯通各层并拿到指定制度版本后报告可用
+
+<Command step={1} title="开始练习" command="pnpm lesson start 6.1" />
+<Command step={2} title="判题" command="pnpm lesson test 6.1" />
+<Command step={3} title="看效果" command="pnpm lesson demo 6.1 --mine" />
+
+选做：重新切一次 `unavailable → ready`。写四行交接记录，分别写请求目标、第一处失败及证据、现场做的修复、同一路径复查的版本和限额。把命令和得到的行放在一起，让下一位同事能照着重跑。
+
+## 小结
+
+进程和监听从服务端验证，域名解析、TCP 和 HTTP 从客户端验证。找到第一处缺失证据或已确认失败的环节，再做局部修复。复查用相同的请求目标和业务契约。
+
+## 延伸阅读
+
+- [Linux ss 手册](https://man7.org/linux/man-pages/man8/ss.8.html#OPTIONS)
+- [BIND dig 查询选项](https://bind9.readthedocs.io/en/latest/manpages.html#dig-dns-lookup-utility)
+- [curl --resolve 与单次地址覆盖](https://curl.se/docs/manpage.html#--resolve)
+- [HTTP 503 的语义](https://www.rfc-editor.org/rfc/rfc9110.html#name-503-service-unavailable)

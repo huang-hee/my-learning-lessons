@@ -1,0 +1,51 @@
+type Layer = 'process' | 'listener' | 'dns' | 'tcp' | 'http' | 'policy';
+type Endpoint = { address: string; port: number };
+
+// #region observation
+export type Observation = {
+  processRunning: boolean;
+  target: Endpoint;
+  listener: Endpoint | null;
+  dns: readonly string[] | 'nxdomain' | null;
+  tcp: 'connected' | 'refused' | 'timeout' | null;
+  http: { status: number; body: unknown } | null;
+};
+
+export type Finding = { status: 'blocked' | 'unobserved'; layer: Layer } | { status: 'ready' };
+// #endregion observation
+
+// #region inspect-host
+export function inspectHost(evidence: Observation): Finding | null {
+  if (!evidence.processRunning) {
+    return { status: 'blocked', layer: 'process' };
+  }
+  if (
+    evidence.listener === null ||
+    evidence.listener.address !== evidence.target.address ||
+    evidence.listener.port !== evidence.target.port
+  ) {
+    return { status: 'blocked', layer: 'listener' };
+  }
+  return null;
+}
+// #endregion inspect-host
+
+// #region inspect-connection
+export function inspectConnection(evidence: Observation): Finding | null {
+  void evidence;
+  return null;
+}
+// #endregion inspect-connection
+
+// #region inspect-response
+export function inspectResponse(http: Observation['http']): Finding {
+  void http;
+  return { status: 'unobserved', layer: 'http' };
+}
+// #endregion inspect-response
+
+// #region diagnose
+export function diagnose(evidence: Observation): Finding {
+  return inspectHost(evidence) ?? inspectConnection(evidence) ?? inspectResponse(evidence.http);
+}
+// #endregion diagnose

@@ -1,0 +1,327 @@
+---
+lesson: '6.2'
+language: typescript
+goals:
+  - 说清镜像、容器可写层和命名卷分别保存什么，判断重建时会丢失哪些数据
+  - 写出只发布网关端口的启动配置，通过容器网络别名联通 Node 和 Python
+  - 判断业务 404 和上游故障 502 出现在哪一段，用请求和服务日志核实
+  - 写出挂载命名卷的配置，用容器 ID 与回读结果验证数据跨容器保留
+prerequisites:
+  - '2.5'
+  - '6.1'
+---
+
+## 为什么需要
+
+差旅答复的复核人收到一条引用，说 travel 库的 `expense-policy` 第 2 版允许每晚报销 650 元。她要回读制度，再留下一条「已核对」标记。Node 网关在你电脑上能跑，换到同事电脑后，Python 路径和运行环境得重新配。两个人好不容易把进程跑起来，网关访问的 `localhost:8000` 又连不上，重建服务后还得找之前的核对记录。
+
+这节课把网关和制度服务各装进一份镜像。实际请求走「本机 → 网关 → 制度服务」，写入的核对记录留在命名卷里。你会亲手停掉 Python，观察错误，再换一个 Python 容器确认标记还在。[6.4 Compose 编排](/stage-6/6-4-docker-compose/) 会把这类多容器的启动配置收进一份声明式配置。
+
+## 原理
+
+### 镜像用来创建容器，卷用来保存运行数据
+
+`docker build` 接收 Dockerfile 和构建上下文。构建上下文是构建器能读取的文件集合，命令末尾的 `.` 表示当前目录。课堂的 `.dockerignore` 只开放网关源码、Python 文件和包清单，练习目录的 `node_modules` 等文件留在上下文外。
+
+网关镜像从 Node 镜像起步，再加入应用文件。Dockerfile 里运行时入口用 `CMD` 指定，构建阶段的语法检查放在 `RUN`。Python 镜像的 `RUN` 建立 `/data`，同时用 Python 标准库预编译代码。两份镜像都能直接从本课目录构建。
+
+```dockerfile title="Dockerfile.gateway" file="../../../../lessons/stage-6/6-2-docker-basics/solution/Dockerfile.gateway"
+```
+
+```dockerfile title="Dockerfile.policy" file="../../../../lessons/stage-6/6-2-docker-basics/solution/Dockerfile.policy"
+```
+
+镜像文件系统由只读的层组成。像 `COPY policy/server.py ./` 这样的指令会记录文件差异，`CMD`、`EXPOSE` 则为镜像写入配置。构建器可以复用输入未变化的步骤。同一份 Python 源码再构建一遍，可以在输出看见 `COPY` 和 `RUN` 显示 `CACHED`。改动 `server.py` 后，依赖它的构建步骤会重算，基础镜像和前面未受影响的步骤仍可复用。
+
+`docker run` 会用镜像创建并启动容器。可以把镜像类比为前端发布的构建产物，每个容器是从这份产物启动的一次独立运行。区别在于容器还为该实例提供一层可写文件系统。停下再启动原容器，原来的可写层仍在。删除原容器再运行同一镜像，会得到一层新的可写层。因此，仅凭重启后看见旧数据，无法证明数据能跨容器保留。
+
+命名卷是 Docker 按名称管理的一块独立存储。挂到 `/data` 后，Python 写入 `/data/reviews.sqlite3` 的数据进入该卷。SQLite 把本课这张小表存到一个文件里，不需要额外运行数据库服务。实验每轮用独立的卷名，换容器时仍用这一轮的卷名。删除卷则会删除这一轮的核对记录。
+
+### 宿主机与容器各有自己的回环地址
+
+<Figure
+  name="stage-6/6-2-docker-basics/container-path"
+  alt="宿主机 curl 请求 127.0.0.1 上的随机端口，Docker 将它发布到 Node 容器的 3000。Node 在本次 bridge 网络里通过 policy 别名访问 Python 的 8000。Python 把核对记录写到挂载于 /data 的命名卷。"
+  caption="图 1　端口发布、容器间请求和数据挂载"
+/>
+
+三个地址各有一个使用者。
+
+| 地址 | 谁使用 |
+| --- | --- |
+| `127.0.0.1:随机端口` | 你在宿主机敲的 `curl` |
+| `0.0.0.0:3000` | Node 监听网关容器的网络接口 |
+| `http://policy:8000` | 网关从容器网络请求 Python |
+
+两端位于同一个自定义 bridge 网络，也就是 Docker 为这轮实验建立的一张本机虚拟网。Python 容器注册别名 `policy` 后，网关使用 Docker 的 DNS 解析这个名字。替换 Python 容器后可能分到另一个 IP，别名随新容器重新注册，调用地址可以保持一致。Node 容器内的 `127.0.0.1` 只指 Node 容器本身，所以填 `http://127.0.0.1:8000` 找不到 Python。
+
+`EXPOSE 3000` 记录网关预期使用的容器端口。要用宿主机的回环地址访问网关，还需要发布端口。实验中只给网关用 `--publish 127.0.0.1::3000`，中间留空让 Docker 选宿主机端口，`127.0.0.1` 把入口限制在宿主机回环接口。Python 监听容器内的 `0.0.0.0:8000`，同网的网关可以访问，启动命令不给 Python 发布宿主机端口。
+
+### 先把业务结果与上游故障分开
+
+本课只复用 [4.20 的差旅样本](/stage-4/4-20-knowledge-base-agent/)和 [5.18 的制度回读用法](/stage-5/5-18-workbench-web/)。下面的 HTTP 路径与核对计数是本课教学契约。通过库、文档 ID 和版本三个字段定位记录，输入不完整时，Python 返回 `400 INVALID_EVIDENCE_KEY`。travel 第 1、2 版的每晚限额分别是 500 和 650 元，finance 第 1 版的同名文档讲 3000 元审批门槛。
+
+| 调用网关 | Python 收到 | 成功结果 |
+| --- | --- | --- |
+| `GET /evidence` | `GET /policies` | 200，返回指定版本的制度 |
+| `GET /reviews` | `GET /reviews` | 200，返回这份制度的核对次数 |
+| `POST /reviews` | `POST /reviews` | 201，次数加一后回读 |
+
+客户输入的证据键跟随查询参数转发，网关从自己的环境变量取上游地址。核对次数仅用于观察持久化，提交动作每调用一次就增加一次。请在终端手动提交一次，随后用 GET 复查。
+
+假如 Python 返回 `404 POLICY_NOT_FOUND`，说明网关已经抵达 Python，且 Python 确认不存在该版本。用户可以核对库和版本，再决定是否交给人工。上游返回 200、201、400 或 404 时，网关解析并透传 JSON。连接失败、超时、其他状态码和 JSON 解析失败都返回 `502 POLICY_UNAVAILABLE`。此时保留待核对状态，恢复服务后再回读。
+
+```bash
+pnpm lesson demo 6.2
+```
+
+```text title="运行输出（节选，模拟上游）"
+第二幕 · 网关转发（模拟制度服务）
+Node 请求 http://policy:8000/policies?library=travel&id=expense-policy&version=2
+200 {"library":"travel","id":"expense-policy","version":"2","nightly_limit_cny":650}
+
+第三幕 · 版本不存在与连不上服务（模拟）
+404 {"code":"POLICY_NOT_FOUND"}
+502 {"code":"POLICY_UNAVAILABLE"}
+```
+
+## 动手写
+
+先从仓库根目录运行 `pnpm lesson start 6.2`。练习目录已有两个 Dockerfile、HTTP 入口 `src/server.ts` 和 Python 服务 `policy/server.py`。改动只涉及 `src/options.ts` 和 `src/index.ts`。下列每步的判题与示例都能离线运行。最后一节实验需要可用的本地 Docker 引擎与基础镜像。
+
+### 第 1 步 · 给宿主机一个网关入口
+
+在 `workspace/6.2/src/options.ts` 中替换 `gatewayOptions`。把网关对外发布的宿主机地址与容器端口写入 `publish`，`src/lab.ts` 会把它组装成 `--publish 127.0.0.1::3000`。保持 `policyOptions` 里没有 `publish`。
+
+```ts title="src/options.ts · gatewayOptions" file="../../../../lessons/stage-6/6-2-docker-basics/examples/steps/step1/src/options.ts" lines="14-20"
+```
+
+回到仓库根运行 `pnpm lesson test 6.2`，应该满足 **1/8** 条。运行 `pnpm lesson demo 6.2 --mine`，第一幕的网关命令里有了端口发布参数。
+
+### 第 2 步 · 加入同一网络，并把请求交给 Python
+
+把 `src/options.ts` 的 `gatewayOptions` 和 `policyOptions` 一起替换为下列内容。原文件里的 `networkName` 已经把实验标识拼进了网络名。创建网络与加入网络用同一个名字，Python 用 `alias` 给网关一个稳定的访问地址。
+
+```ts title="src/options.ts · 两个容器的网络配置" file="../../../../lessons/stage-6/6-2-docker-basics/examples/steps/step2/src/options.ts" lines="14-31"
+```
+
+把 `src/index.ts` 的 `relay` 整个替换成下面的函数。原文件的 `route` 负责约束可转发的 HTTP 路径，`upstreamUnavailable` 构造 502。向上游发送时复制查询参数，保留 HTTP 方法。如果省略 `method`，`POST /reviews` 会变成 GET，标记次数不会增加。
+
+```ts title="src/index.ts · relay" file="../../../../lessons/stage-6/6-2-docker-basics/solution/src/index.ts" lines="13-35"
+```
+
+`fetch` 收到 HTTP 404 时会给出一个 `Response`。网络失败或请求被取消时，Promise 可能被拒绝。本课网关检查状态并解析 JSON，业务字段由 Python 服务负责。从发出上游请求起，等响应头和读完响应体共用 2.5 秒的超时预算。任一步失败都归到 502。
+
+回到仓库根运行 `pnpm lesson test 6.2`，应该满足 **7/8** 条。再运行 `pnpm lesson demo 6.2 --mine`，看到 Node 请求 `policy:8000` 和两类错误。
+
+### 第 3 步 · 把 SQLite 文件写进能重新挂载的卷
+
+在 `src/options.ts` 里替换 `policyOptions`。传入由 `volumeName(run)` 生成的卷名，并把卷挂在容器的 `/data`。`start` 创建卷，`replace` 用当前实验标识和同一份选项再次运行 Python 容器。
+
+```ts title="src/options.ts · policyOptions" file="../../../../lessons/stage-6/6-2-docker-basics/solution/src/options.ts" lines="24-32"
+```
+
+回到仓库根运行 `pnpm lesson test 6.2`，应该满足 **8/8** 条。离线测试检查实际传给启动脚本的选项和网关调用行为。卷是否依然可读，要用接下来的 Docker 实验核实。
+
+### 第 4 步 · 真实构建、联调、替换和清理
+
+用 macOS 或 Linux 的终端，准备 Docker Desktop 或本地 Docker Engine（引擎版本 28.0.0 或更新）、Node 和 curl。先从仓库根执行以下命令，后续在同一终端继续，保留 `RUN`。首次构建如果缺少基础镜像，需要 Docker 能访问镜像仓库。旧版引擎对回环端口的隔离 [有例外](https://docs.docker.com/engine/network/port-publishing/#publishing-ports)，请在支持回环端口限制的版本上做实验。
+
+```bash
+cd workspace/6.2
+docker version
+RUN=$(node -p '"mll-b7-02-" + require("node:crypto").randomBytes(6).toString("hex")')
+node src/lab.ts start "$RUN"
+```
+
+`start` 依次构建镜像、创建网络和卷、启动两个容器。脚本会打印实际的 Docker 命令，并检查计划创建的资源名是否已存在。镜像与容器可以有相同的名称前缀，`:latest` 是这里指向本地构建产物的标签。
+
+观察 Python 镜像的构建历史，再用同一个标签重建一次。
+
+```bash
+docker image history --format '{{.CreatedBy}}' "$RUN-policy:latest"
+docker build --label "mll.lesson.run=$RUN" -t "$RUN-policy:latest" -f Dockerfile.policy .
+docker network inspect --format '{{.Driver}} {{len .Containers}}' "$RUN-network"
+docker inspect --format '{{range .Mounts}}{{.Type}} {{.Name}} {{.Destination}}{{end}}' "$RUN-policy"
+```
+
+```text title="运行输出（节选）"
+CMD ["python" "-u" "server.py"]
+EXPOSE [8000/tcp]
+RUN /bin/sh -c mkdir /data && python -m comp…
+COPY policy/server.py ./ # buildkit
+WORKDIR /app
+```
+
+第二次构建里，源码和基础镜像未变化时应看见 `CACHED`。网络查询显示 `bridge 2`，两个容器都加入了这张网。最后一条命令会打印 `volume`、带本次标识的卷名和 `/data`。
+
+接着查出分配的宿主机端口，发请求并看 Python 日志。
+
+```bash
+HOST=$(docker port "$RUN-gateway" 3000/tcp)
+BASE="http://$HOST"
+KEY='library=travel&id=expense-policy&version=2'
+curl -fsS --retry 5 --retry-all-errors --retry-delay 1 "$BASE/evidence?$KEY"
+printf '\n'
+curl -sS -w '\n%{http_code}\n' "$BASE/evidence?library=travel&id=expense-policy&version=99"
+curl -sS -w '\n%{http_code}\n' "$BASE/evidence?library=travel&id=expense-policy"
+docker logs "$RUN-policy"
+```
+
+第一条 GET 允许启动后短暂重试。真实日志里可以看到 Python 收到的是 `GET /policies?...version=2`，状态为 200。查版本 99 时，客户端和 Python 日志里都应看到 404。省略版本时，两边都应看到 400。对照日志里的路径与状态，核对网关做了路径转换，并保留了 Python 的业务答复。
+
+```text title="运行输出（节选）"
+{"library":"travel","id":"expense-policy","version":"2","nightly_limit_cny":650}
+{"code":"POLICY_NOT_FOUND"}
+404
+{"code":"INVALID_EVIDENCE_KEY"}
+400
+```
+
+提交一次核对标记，随后停下 Python。网关还在原端口接单，这次回读制度应该收到 502。
+
+```bash
+curl -sS -w '\n%{http_code}\n' -X POST "$BASE/reviews?$KEY"
+OLD=$(docker inspect --format '{{.Id}}' "$RUN-policy")
+docker stop "$RUN-policy"
+curl -sS -w '\n%{http_code}\n' "$BASE/evidence?$KEY"
+```
+
+```text title="运行输出（节选）"
+{"library":"travel","id":"expense-policy","version":"2","review_count":1}
+201
+{"code":"POLICY_UNAVAILABLE"}
+502
+```
+
+`replace` 会删除已停下的 Python 容器，从镜像创建新容器，再挂载原来的卷。对比删除前后的两个 ID，并用 GET 回读刚才写入的标记。
+
+```bash
+node src/lab.ts replace "$RUN"
+NEW=$(docker inspect --format '{{.Id}}' "$RUN-policy")
+printf '旧容器 %s\n新容器 %s\n' "$OLD" "$NEW"
+curl -fsS --retry 5 --retry-all-errors --retry-delay 1 "$BASE/reviews?$KEY"
+printf '\n'
+```
+
+```text title="运行输出（节选）"
+{"library":"travel","id":"expense-policy","version":"2","review_count":1}
+```
+
+两个 ID 应不同，具体值由 Docker 分配。复查时可能先看见一次 502，随后重试读到 200。两个现象合起来说明旧实例被替换了，记数还能从原卷回读。希望再次检验时，可以先用 GET 记下当前次数，再 POST 一次，替换后确认数值仍为写入后的值。
+
+最后清理本次实验。此命令会永久删除本轮练习写入的卷数据，请在结束实验时运行。即使中途构建或启动失败，也可以用同一个 `RUN` 清理已创建且标签匹配的资源。
+
+```bash
+node src/lab.ts clean "$RUN"
+```
+
+## 常见错误
+
+### 宿主机访问不到网关
+
+检查 `gatewayOptions` 是否配置 `publish`，以及 `docker port "$RUN-gateway" 3000/tcp` 是否给出一个以 `127.0.0.1:` 开头的地址。只有 Dockerfile 中的 `EXPOSE` 时，宿主机侧没有发布端口。略过第 1 步会触发相应的判题失败。
+
+### 网关能接单，但每次读制度都返回 502
+
+先检查两个容器是否都出现在 `docker network inspect "$RUN-network"`，再核对 Python 的网络别名与 `POLICY_ORIGIN`。如果把上游填成 `127.0.0.1:8000`，Node 会在自己的容器里找 8000。把 `POLICY_ORIGIN` 改回 `http://policy:8000`，再新建使用该配置的网关容器。判题会检查这两个地址设置。
+
+### 提交显示成功，核对次数还是原值
+
+在 Python 日志里找这次 `/reviews`，确认动词是 POST。网关调用 `fetch` 时若漏传 `method`，Python 收到的是读次数的 GET，会给 200。补上转发方法后，第一次提交返回 201，响应里的次数比提交前多一。这个错误会被路径与方法检查捕捉。
+
+### 查了不存在的版本，页面却提示上游断开
+
+在 Python 日志里若找得到 404，说明这次请求已经到达上游。把所有 `!response.ok` 统一当 502 会掩盖这个事实。识别本课契约里的 404 并按原状态返回，停止 Python 的情况才用连接失败路径确认 502。
+
+### 停了再开能读到计数，删除后重建却归零
+
+这通常是数据写进了容器自身的可写层。也可能是选项挂了卷，但挂载点与实际写入目录不一致。对照 `docker inspect` 的 `.Mounts`，确认本轮命名卷挂在 `/data`，替换前后都用同一个 `RUN`。省掉挂载或挂错路径都过不了第 3 步的判题。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="本机 curl 使用 Docker 分配的 50745 端口。Node 应该用哪个地址请求同一张容器网络里的 Python？"
+  options={['http://127.0.0.1:50745', 'http://policy:8000', 'http://policy:50745', 'http://127.0.0.1:8000']}
+  answer={2}
+  explanation="policy 是 Python 容器在本轮网络注册的别名，8000 是它的监听端口。50745 是本机调用网关时用的入口，Node 访问 Python 用容器网络。"
+/>
+
+<Quiz
+  type="single"
+  question="构建了网关镜像，里面有 EXPOSE 3000。docker run 时没有加端口发布。宿主机从哪个端口请求网关？"
+  options={['固定从宿主机的 3000 请求', '随机分配一个宿主机端口后请求', '从 Python 的 8000 端口转发过去', '当前没有该网关的宿主机发布端口']}
+  answer={4}
+  explanation="EXPOSE 记录容器端口。这里需要通过 --publish 明确建立本机入口，同网容器仍能直接访问容器监听端口。"
+/>
+
+<Quiz
+  type="single"
+  question="日志里 Python 已经对第 99 版返回 POLICY_NOT_FOUND，网关应该怎么答复？"
+  options={['保留状态 404 和业务错误码', '把响应状态改为 502', '用第 2 版结果代替并返回 200', '保留状态 200，并把 404 放进体内']}
+  answer={1}
+  explanation="请保留已收到的业务结论，以便复核人修正证据键。502 表示网关没有拿到可用的上游答复，定位问题时要走另一条路径。"
+/>
+
+<Quiz
+  type="single"
+  question="POST 已经让核对次数变为 1。下面哪一项能验证删除容器后记录仍在？"
+  options={['重新请求一次 POST 看次数有没有增加', '对原容器 docker stop、docker start，再读取', '对比替换前后的容器 ID，再 GET 读回 1', '检查两次操作是否用了同一个镜像标签']}
+  answer={3}
+  explanation="不同容器 ID 证明实例换过，GET 原样读取存量。stop 和 start 保留原容器的可写层，即使完全没挂卷，仍可能读到 1。"
+/>
+
+<Quiz
+  type="single"
+  question="只改了 policy/server.py。原构建步骤为 WORKDIR、COPY、RUN 预编译。哪种缓存表现符合这份 Dockerfile？"
+  options={['全部步骤都复用，文件路径没变', 'WORKDIR 可复用，COPY 和后面的预编译重算', '只重跑 WORKDIR，COPY 和预编译仍复用', '改文件必定重新下载整个 Python 基础镜像']}
+  answer={2}
+  explanation="COPY 的文件内容变了，预编译依赖新内容，两步都要重算。位于 COPY 前面的 WORKDIR 和未变的基础镜像仍可复用。"
+/>
+
+<Quiz
+  type="single"
+  question="你把卷挂到 /app/data，但服务仍写 /data/reviews.sqlite3。第一次 POST 收到了 201。换掉容器后会怎样？"
+  options={['Docker 会把写入同步到 /app/data', '新容器从镜像里的数据库文件读到 1', '容器名相同，旧的可写层也会保留', '数据库留在旧的可写层，重建后会从 0 开始']}
+  answer={4}
+  explanation="写入路径落在挂载点之外，201 只证明旧容器写入成功。需要把卷挂到 /data，再用换容器与 GET 一起验证。"
+/>
+
+## 练习
+
+在 `workspace/6.2` 完成启动选项和网关转发。网关从发出上游请求起，在 2.5 秒内等待响应头并读完响应体，超时返回 502。离线判题检查 8 条要求。
+
+- 只有网关把容器端口 3000 发布到宿主机回环地址
+- 两个容器加入同一次实验的网络
+- 网关用制度容器的网络别名和容器端口访问上游
+- 网关按契约转发路径、方法和证据键
+- 制度服务成功时保留实际状态和返回的数据
+- 缺少证据字段或找不到制度版本时保留业务状态和错误码
+- 连接失败、上游超时、上游 500 或响应无法解析时返回 502
+- 重建制度容器时仍将本次的命名卷挂载到 /data
+
+<Command step={1} title="开始练习" command="pnpm lesson start 6.2" />
+<Command step={2} title="判题" command="pnpm lesson test 6.2" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 6.2" />
+
+选做题：在真实实验里把查询键换成 `library=finance&id=expense-policy&version=1`。先读财务库的审批阈值，再对差旅的第 1 版、差旅的第 2 版与财务的第 1 版分别回读核对次数。检查新实验的初始计数，以及三条独立记录的写入是否互相影响。
+
+## 小结
+
+- 镜像层保存构建时的文件差异。容器实例增加可写层。删除容器后，要从独立卷继续读运行时数据。
+- 发布端口负责宿主机到网关。网关调用同网服务时用网络别名与容器端口。
+- HTTP 404 可以来自正常工作的上游。连不上上游或收到不可用响应时，本课网关返回 502。
+- 用不同的容器 ID 和原值回读验证持久化，实验结束后按本轮标识清理。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Docker：镜像层与构建缓存', href: 'https://docs.docker.com/learn/content/how-image-layers-and-the-build-cache-work/' },
+    { title: 'Dockerfile 指令参考', href: 'https://docs.docker.com/reference/dockerfile/' },
+    { title: 'Docker：自定义 bridge 网络', href: 'https://docs.docker.com/engine/network/drivers/bridge/' },
+    { title: 'Docker：发布端口', href: 'https://docs.docker.com/engine/network/port-publishing/' },
+    { title: 'Docker：数据卷', href: 'https://docs.docker.com/engine/storage/volumes/' },
+  ]}
+/>

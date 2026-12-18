@@ -1,0 +1,286 @@
+---
+lesson: '6.12'
+language: typescript
+goals:
+  - 说清 npm 包版本、HTTP 接口版本和制度版本各由谁选择
+  - 写出外部 TypeScript 项目可安装的知识库 SDK，并用实际服务核对请求和返回
+  - 判断业务拒答、HTTP 失败、网络故障、坏响应和取消各该怎样交给调用方
+  - 写出支持取消和精确回读文档版本的公开方法
+prerequisites:
+  - '4.20'
+  - '5.18'
+---
+
+## 为什么需要
+
+差旅机器人准备把工作台的住宿标准接到工单里。调用方第一次提问得到每晚 650 元，第二次打开引用时却读到了旧版的 500 元。排查发现工单只保存了 `expense-policy`。差旅库有这份文档的第 1、2 版，财务库也有同名文档。调用方得同时带上库、文档 ID 和版号。
+
+[5.18 工作台](/stage-5/5-18-workbench-web/) 已经使用 [4.20 知识库服务](/stage-4/4-20-knowledge-base-agent/)。这一节把提问和原文回读封装成 SDK，也就是一份外部程序能安装、导入、按类型调用的软件包。工单只需要调用两个方法，路线、JSON 转换和失败语义由 SDK 管。可以把这次联调的记录用作 6.16 的交付证据，说明哪个制度版本和哪条原文参与了答复。
+
+先在仓库根目录跑参考答案。示例启动一个只监听在本机的教学服务，能安全触发四种现象。
+
+```bash
+pnpm lesson demo 6.12
+```
+
+```text title="运行输出（节选）"
+第 1 幕　读取引用指向的版本
+{"kbId":"travel","docId":"expense-policy","version":2,"title":"差旅与报销","markdown":"住宿每晚最高报销 650 元。"}
+第 2 幕　有业务结果，也可能是拒答
+{"status":"refused","reason":"no_evidence"}
+第 3 幕　区分 HTTP 错误和坏 JSON
+http / 404 / not_found
+invalid_response
+第 4 幕　正文没传完时取消
+cancelled
+```
+
+## 原理
+
+### 先确定公开的两个方法
+
+<Figure
+  name="stage-6/6-12-sdk-design/sdk-path"
+  alt="外部 Node 项目通过包入口及类型声明调用 KnowledgeClient。ask 或 document 接收调用者的 AbortSignal，再给 4.20 的 HTTP v1 发带身份的请求。SDK 检查状态和响应结构，绑定库并核对文档版号。外部项目最终收到回答或指定版原文、带原因的拒答，或带错误码的 SdkError。"
+  caption="图 1　外部项目从 SDK 收到三类结果"
+/>
+
+- **提问**。调用 `ask({ kbId, question })`，向 `/v1/knowledge-bases/{kbId}/ask` 发 `POST`。JSON 只带 `question`，结果是当前制度的回答和引用，或业务拒答。
+- **回读原文**。调用 `document({ kbId, docId, version })`，向 `/v1/knowledge-bases/{kbId}/documents/{docId}/{version}` 发 `GET`。结果是指定版本的原文。
+
+两条请求都带 `Authorization: Bearer <token>`。示例用 4.20 的只读教学标签。应用在 Node 里提供服务地址和身份。浏览器端调用可以继续沿用 5.18 的同源代理，由服务器持有真实凭据。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/starter/src/contracts.ts" region="contract"
+```
+
+`AskResult` 按 `status` 收窄。命中时 `citations` 里每条都有完整的 `DocumentKey`，直接传给 `document` 就能找回出处。没有依据或证据互相冲突时，服务可能以 HTTP 200 返回 `refused`。工单可以把拒答原因交给人工处理。有答案时还可以按引用里的 `start`、`end` 核对文字，偏移以 Unicode 码点计，应用 `Array.from(markdown).slice(start, end).join('')` 对齐 4.20。
+
+### 三种版本各自独立
+
+- **SDK `1.0.0`**。包维护者按语义化版本发布，调用方选择依赖版本。删除公开方法或改变它的参数会影响调用代码。
+- **HTTP `/v1`**。服务定义支持的契约，SDK 选定与之配套的版本。路由与请求、响应格式决定能否互通。
+- **制度 `version: 2`**。服务把实际用到的版号放入引用，工单按版号回读对应的历史原文。
+
+语义化版本把不兼容、兼容地增加功能、兼容的修复分别归到主、次、补丁版本。假如 SDK 下一次重命名 `document`，可以先加新方法并保留旧方法，再在下一主版本删旧方法。已装的 `1.x` 仍按它的文档工作。服务增加了新版 HTTP 路由时，也可先保留 `/v1` 让旧包继续发原来的请求。差旅制度更新到第 3 版则可以与这些改动完全独立，之前的引用仍带自己的 version。 [语义化版本规范](https://semver.org/lang/zh-CN/)
+
+### 类型需要运行时的数据作证
+
+`fetch()` 的响应先带回 HTTP 状态与头，接着用 `json()` 读正文并解析。上游的 JSON 和类型声明各走一条路。给 `await response.json()` 加 `as AskResult`，代理回传 HTML 照样会抛错，服务漏了 `citations` 也照样能通过编译。本课先把数据当作 `unknown`，用起始代码里的 `readAsk`、`readDocument` 检查，再返回公开类型。 [MDN Fetch 的响应处理](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch#checking_response_status)
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/starter/src/decode.ts" region="decode-ask"
+```
+
+判断失败时先看请求到了哪一步。收到非 2xx 时保留 HTTP 状态，正文没有服务码也能告诉工单是 502。收到 2xx 响应头后，正文截断或内容不符合约定，报告 `invalid_response`。连接断在收到响应头之前，报告 `network`。当调用方停止等待时，检查实际传给 Fetch 的 `signal`，统一报告 `cancelled`。这个取消覆盖等待响应头和读取正文，服务端可能已经开始处理问题。 [AbortController.abort](https://developer.mozilla.org/en-US/docs/Web/API/AbortController/abort)
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/starter/src/contracts.ts" region="error"
+```
+
+## 动手写
+
+在仓库根目录运行 `pnpm lesson start 6.12`，然后编辑 `workspace/6.12/src/index.ts`。起始代码已经准备好类型、解码器和文件顶部的导入。三步都只改这一个文件。每一步写完在仓库根目录运行 `pnpm lesson test 6.12`，检查当前满足的条数。
+
+### 第 1 步　发送真实请求，回读精确版本
+
+把 `request` 整段换成下面的实现。把身份放到头部，并明确请求 JSON。教学服务两个读取路由都直接回应，所以本课保留服务器给出的跳转状态，由调用方决定怎样处理。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step1/src/index.ts" region="request"
+```
+
+接着替换 `checkedId`。4.20 接受由小写 ASCII 字母、数字或连字符组成的标识，1～64 个字符，首位限字母或数字。提前检查使 `..` 无法经过 URL 解析变成上一层路径。再替换 `createKnowledgeClient`，`ask` 把问题原样放进 JSON，`document` 用正的安全整数表示版号。解码响应时把发出请求的库和版本带进去。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step1/src/index.ts" region="id"
+```
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step1/src/index.ts" region="client"
+```
+
+判题应满足 **4 条**。可以读指定版原文，能区分回答与拒答。此时遇到 404 会走正常解码，这正是下一步要修的地方。
+
+### 第 2 步　让调用方看懂失败
+
+把 `request` 换成下方整段。收到响应头以后才可检查 `ok`。正文解析失败时，2xx 要报 `invalid_response`，非 2xx 仍要保留状态。利用 `isRecord` 读取响应中的服务码，调用方依赖稳定的 `code` 和状态做判断，错误文案可以随用户语言调整。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step2/src/index.ts" region="request"
+```
+
+判题应满足 **7 条**。访问不存在的版本得到 `http / 404 / not_found`，收到 502 的 HTML 也能保留 502，连接在响应前断开时得到 `network`。
+
+### 第 3 步　把取消连接到正文读取
+
+在 `request` 前加 `checkCancelled`，再更换 `request`。同一个调用者信号传进 Fetch，开始前先检查一次。等待响应头和读取正文都可能因取消而失败，所以这两个 `catch` 都先检查它。传入自定义原因，例如 `controller.abort('离开页面')` 时，用 `signal.aborted` 识别比猜异常名字更直接。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step3/src/index.ts" region="cancelled"
+```
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step3/src/index.ts" region="request"
+```
+
+判题应满足 **9 条**。运行 `pnpm lesson demo 6.12 --mine`，看第 4 幕从服务器写了一部分正文到调用端得到 `cancelled`。
+
+### 在仓库外安装并调用
+
+有了 TypeScript 源文件，还需要让包的运行时入口和声明入口对得上。本课参考答案的 `solution/tsconfig.build.json` 生成 `dist/*.js` 和 `dist/*.d.ts`，编译时改写相对导入中的 `.ts` 扩展名。`package.json` 导出的根入口指向这两个产物，`files` 让 `npm pack` 收进需要的构建文件。安装者写包名即可调用。 [Node.js 的包入口](https://nodejs.org/api/packages.html#package-entry-points) · [TypeScript 的扩展名改写](https://www.typescriptlang.org/tsconfig/rewriteRelativeImportExtensions.html)
+
+```json file="../../../../lessons/stage-6/6-12-sdk-design/solution/package.json" lines="1-19"
+```
+
+在仓库根目录运行下面的命令。需要项目已有的 Node、npm 和依赖，以及本机 `python3`（3.12 或更新）。第一条命令打包参考答案。加 `--mine` 后，脚本用同样的包配置编译 `workspace/6.12/src/index.ts`，可以用来检验刚写好的 SDK。两种模式都在临时目录建独立项目、离线安装并检查类型，再用系统分配的回环端口启动 4.20 的参考服务和临时 SQLite。结束时关闭服务并清理临时目录。
+
+```bash
+node lessons/stage-6/6-12-sdk-design/examples/external.mjs
+node lessons/stage-6/6-12-sdk-design/examples/external.mjs --mine
+```
+
+外部项目通过包名导入。下面先提问并核对出处，再按精确版本读取历史资料，用差旅身份尝试打开财务库。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/consumer.ts" region="ask"
+```
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/consumer.ts" region="old-version"
+```
+
+```text title="运行输出"
+外部项目：已安装本地压缩包，类型检查通过
+提问：住宿每晚最高报销 650 元。
+引用：travel/expense-policy v2，原文吻合
+历史原文：v1 含 500 元
+跨库回读：http / 404 / not_found
+```
+
+## 常见错误
+
+### 能提问，旧工单却打开了新制度
+
+回读时从全局选了当前版，或在路径里写死了版号。把引用里的库、文档 ID、版号一起传给 `document`。判题会分别请求第 1、2 版并核对正文，还会检查 SDK 能否拒绝服务返回的错误版本。
+
+### 业务拒答被显示成故障
+
+把所有非 `answered` 的状态都抛成异常。HTTP 200 的 `refused` 也符合契约，保留 `no_evidence` 或 `ambiguous` 让调用方选择人工处理方式。
+
+### 代理明明回 502，应用里却只看到 JSON 解析失败
+
+先调用 `json()` 并直接抛它的异常，导致状态码丢失。服务正文无法解码时仍检查 `response.ok`，把 502 作为 HTTP 失败交给调用方。
+
+### JSON 能解析，页面访问引用时还是崩了
+
+把响应直接断言成 `AskResult`。判题会发送一个缺少有效引用的 `answered`，再用错版原文测试另一条路。先检查运行时结构，必要字段都到齐才解码成功。
+
+### 点了停止，服务器连接还在等待正文
+
+只在 SDK 开始时查看了 `signal.aborted`，或只在界面清除了加载状态。把 `signal` 传给 Fetch，正文读取被打断后仍将结果归到 `cancelled`。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="同事六个月前的工单引用 travel/expense-policy 第 1 版。当前差旅制度已到第 2 版，财务库也有同名文档。应怎样回读？"
+  options={[
+    '传原工单的库、文档 ID 和第 1 版',
+    '传文档 ID，由服务选当前能访问的最新版本',
+    '重新提问，再把新答案的引用替换到原工单',
+    '先读财务库同名文档，读不到再试差旅库',
+  ]}
+  answer={1}
+  explanation="原文由库、文档和版本共同定位。重新提问按当前制度作答，会改变历史工单所引用的证据。"
+/>
+
+<Quiz
+  type="single"
+  question="代理回 HTTP 502，正文是一段 HTML。JSON 解码抛错后，SDK 该交出什么？"
+  options={[
+    'invalid_response，让调用方检查字段映射',
+    'http，status 为 502',
+    'network，按尚未收到响应处理',
+    'refused，reason 为 no_evidence',
+  ]}
+  answer={2}
+  explanation="响应头已经带回明确的失败状态。HTML 只意味着没有 JSON 服务码，调用方仍可根据 502 排查上游。"
+/>
+
+<Quiz
+  type="single"
+  question="外部项目通过类型检查，服务实际回传 200 和 {status: 'answered', answer: '650 元'}。SDK 应怎样处理？"
+  options={[
+    '用空数组补齐 citations，然后交给页面正常渲染',
+    '根据 answer 文案推断制度版本后补一条引用',
+    '报告 invalid_response',
+    '改成业务拒答并写成 reason: ambiguous',
+  ]}
+  answer={3}
+  explanation="回答必须附有有效引用。TypeScript 检查的是程序声明，远端数据仍需运行时检查。空数组会让调用方误以为这条有依据的回答已经验证成功。"
+/>
+
+<Quiz
+  type="single"
+  question="服务先发了 HTTP 200 和一部分正文，用户此时关闭工单面板。SDK 已在 fetch 上绑定该面板的 signal。此时调用 abort() 后应该怎样处理？"
+  options={[
+    '把已收到的半份 JSON 直接返回',
+    '忽略信号，等正文读完再结束等待',
+    '把 abort 的自定义文本当作 HTTP 服务码',
+    '中止读取并返回 cancelled 错误',
+  ]}
+  answer={4}
+  explanation="取消作用于请求和正文读取，调用方可用 cancelled 收尾。已开始的服务器工作是否停止，要由服务端自己的生命周期协议决定。"
+/>
+
+<Quiz
+  type="single"
+  question="旧 SDK 的包版本为 1.0.0，走 HTTP /v1。业务上传了第 3 版住宿制度。工单引用仍带 version: 2。要做什么？"
+  options={[
+    '继续用原 SDK 回读第 2 版',
+    '把 npm 包升为 3.0.0 再读第 2 版',
+    '把回读 HTTP 路由改成 /v3 才能访问旧版',
+    '省略 version 让服务自动查当时使用的内容',
+  ]}
+  answer={1}
+  explanation="包版本标记调用面的兼容性，HTTP 版本决定线路契约。制度版号是引用数据，原来使用第 2 版的工单仍按第 2 版回读。"
+/>
+
+<Quiz
+  type="multi"
+  question="团队准备公开一个新的 SDK 包主版本。哪些检查能提前发现外部调用者装包后才会遇到的问题？"
+  options={[
+    '在仓库外安装实际压缩包，用包名导入',
+    '只在仓库里用相对路径从 src 目录导入',
+    '对外部项目运行类型检查，再运行一次真实请求',
+    '在工作台 UI 看见成功，就标记 SDK 的声明入口已通过',
+  ]}
+  answer={[1, 3]}
+  explanation="隔离安装加包名导入会实际走 exports。外部类型检查覆盖声明入口，真实请求覆盖 JavaScript 入口和服务互通。源码相对导入可以绕开两条包入口。"
+/>
+
+## 练习
+
+在 `workspace/6.12/src/index.ts` 实现两个方法和共用的 HTTP 请求逻辑。判题用本机临时 HTTP 服务，检查以下 9 条：
+
+- 提问发送带身份的 POST 和 question，并给引用补上知识库
+- 回读以库、文档和指定版本发 GET，并返回同版原文
+- 非法路径标识或文档版本在发请求前报 invalid_input
+- HTTP 200 的业务拒答保留 refused 和原因
+- 非 2xx 保留 HTTP 状态，有服务错误码时一并返回
+- 成功响应的截断正文、破损 JSON、错误问答结构或错版原文报 invalid_response
+- 未收到响应头时连接中断报 network
+- 调用前已取消时不发 HTTP 请求，并报 cancelled
+- 等待响应头或读取正文时取消会中断请求，并报 cancelled
+
+<Command step={1} title="开始练习" command="pnpm lesson start 6.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 6.12" />
+
+<Command step={3} title="看自己的实现" command="pnpm lesson demo 6.12 --mine" />
+
+选做。写一段新的调用方代码，把 `refused` 送人工确认，将 `http` 里的 404 显示为「原文不可访问」。用教学服务分别触发两条路径，观察人工队列收到的内容。
+
+## 小结
+
+- 引用把知识库、文档 ID 和制度版号绑在一起。回读用引用携带的版本。
+- 包的声明帮助调用方写代码，SDK 的运行时检查保证收到的数据可以交给调用方。
+- 把业务拒答作为结果，把链路失败、坏响应和取消作为稳定的错误码。
+- 从包名安装并调用真实服务，验证包入口、类型和 HTTP 契约三处接缝。
+
+## 延伸阅读
+
+- [Node.js 的 exports 和包入口](https://nodejs.org/api/packages.html#package-entry-points)
+- [MDN Fetch 的状态检查与取消](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch)
+- [npm pack 及本地压缩包选项](https://docs.npmjs.com/cli/v11/commands/npm-pack/)
+- [语义化版本规范](https://semver.org/lang/zh-CN/)

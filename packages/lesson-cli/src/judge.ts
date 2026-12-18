@@ -333,14 +333,35 @@ function printLoadFailures(
 ): void {
   out.log(out.paint('failure', '判题测试没能运行：'));
   for (const group of groupByReason(loadFailures, true)) {
-    const [first] = group.results;
-    const crash = dirs === undefined ? undefined : findCrash(first!, dirs);
-    if (crash !== undefined) {
+    const result = group.results[0]!;
+    const crash = dirs === undefined ? undefined : findCrash(result, dirs);
+    const message = result.message?.trim();
+    const hasValues = result.expected !== undefined || result.actual !== undefined;
+    // Vitest 的简短消息可能不带错误类型，从堆栈标题补齐，但默认不显示堆栈。
+    const headline = crash?.headline ?? result.stack?.split('\n', 1)[0];
+    const [firstLine = '', ...rest] = (message ?? '').split('\n');
+    const diagnostic =
+      firstLine !== '' && headline?.endsWith(`: ${firstLine}`) === true
+        ? [headline, ...rest].join('\n')
+        : message || crash?.headline;
+    const details = {
+      ...result,
+      message:
+        (hasValues && message) ||
+        '判题测试在加载或准备时失败，请根据实际错误检查相关代码或测试环境。',
+      expected: result.expected ?? '判题测试能完成加载和准备，并开始运行',
+      actual: result.actual ?? (hasValues ? undefined : diagnostic) ?? '测试工具没有提供错误说明',
+    };
+    if (
+      crash !== undefined &&
+      ![details.message, details.expected, details.actual].some((part) =>
+        part.includes(crash.headline),
+      )
+    ) {
       out.log(`  代码运行就出错了，先修好它：${crash.headline}`);
-      if (crash.location !== undefined) out.log(`  位置：${crash.location}`);
-      out.log();
     }
-    printMessage(first!, out, '  ');
+    printMessage(details, out, '  ');
+    if (crash?.location !== undefined) out.log(`  位置：${crash.location}`);
     out.log();
   }
   out.log(

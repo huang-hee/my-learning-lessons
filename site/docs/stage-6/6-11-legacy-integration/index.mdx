@@ -1,0 +1,243 @@
+---
+lesson: '6.11'
+language: typescript
+goals:
+  - 说清 SQLite 只读连接与服务端数据库只读账号各自限制什么
+  - 写出按制度版本查询并转换金额与时间字段的适配器
+  - 写出一个在查库前限流的 MCP 工具
+  - 判断查无记录、参数错误、请求过快和数据库故障时该怎么处理
+prerequisites:
+  - '2.10'
+  - '4.9'
+---
+
+## 为什么需要
+
+业务方问「第二版的差旅制度，每晚最多报多少？」旧库里有两条编号为 `expense-policy` 的第二版记录。差旅库那条写着 `65000`，财务库也有同名记录。如果客户端只按文档编号搜索，或者把旧字段的分误读成元，就会给出错误的报销上限。
+
+这节课给工作台接上一项窄用途 MCP 工具。屏幕或模型只提交版本号。工具把来源、版本、金额和更新时间一起交给调用方，供人工确认。6.16 的交付实战也需要说明一次读请求依赖什么证据，以及什么时候转人工。
+
+从仓库根目录运行 `pnpm lesson demo 6.11`，先看读取端的第一幕。
+
+```text title="运行输出（节选）"
+第一幕：用读取端连接探测写入
+SQLITE_READONLY
+```
+
+示例和判题只使用各自新建的临时 SQLite 文件。差旅住宿上限采用课程沿用的第 1 版 500 元与第 2 版 650 元。时间、财务的同名条目和另一份制度是课堂合成样本。这个工具是本课的教学接口。
+
+## 原理
+
+### 业务动作要比 SQL 窄
+
+在 [4.9](/stage-4/4-9-mcp-typescript/) 里，客户端先用 `tools/list` 发现工具，再用 `tools/call` 传参。这次公开的工具叫 `lookup_travel_policy`，输入只有必填的正整数 `version`，上限是 `Number.MAX_SAFE_INTEGER`（9007199254740991）。字符串、超出范围的数字和额外字段都属于参数错误。库、文档和列都由服务端选定。这样一来，客户端可以查某个版本，但不能通过参数选择其他制度或列。
+
+适配器负责隔开两侧的数据契约。工作台使用明确命名的字段，旧库继续保留旧列名。固定 SQL 的 `?` 是参数位置。调用 `.get(version)` 时，版本作为值交给 SQLite，查询结构已经由 `.prepare()` 定好。三列联合主键保证同一库、同一文档、同一版本最多有一行。即使财务库也有第二版，差旅工具仍只查 `travel`。
+
+<Figure
+  name="stage-6/6-11-legacy-integration/legacy-read-path"
+  alt="MCP 客户端提交版本号。适配服务先校验正整数，再经过每秒两次的滑动窗口。超额会返回等待毫秒。放行后通过 SQLite 只读连接查询具体差旅制度，命中后保留金额分值并把 Unix 秒转成 UTC。"
+  caption="图 1　查库前校验和限流，命中后再映射证据"
+/>
+
+### 把只读权限落实在数据库层
+
+本课的装载脚本先写入刚创建的临时合成库，关掉写入连接。接着用 `DatabaseSync(path, { readOnly: true })` 打开读连接。SQLite 对这个连接执行只读限制，即使直接下达 `UPDATE` 也会拒绝。文件不存在时，连接会打开失败。把查询写成 `SELECT` 或在工具元数据中声明 `readOnlyHint`，都不能赋予这个保障。前者约定当前代码怎样查，后者让 MCP 客户端知道工具的预期行为。
+
+SQLite 在同一进程内访问文件，连接只读限制只覆盖这次打开的数据库。进程的操作系统身份如果还可以写文件，仍可能重开一个可写连接。部署 SQLite 读取端时，可把给读取端的快照通过只读挂载提供给进程，文件更新由另一个身份负责。要限制可见数据，可以先交付仅含允许数据的快照。本课用含干扰行的合成文件练习固定查询，借此观察查询是否选对记录。
+
+PostgreSQL 这类服务端数据库会核对登录角色的权限。接入时可以给专用登录角色授予目标 schema 的访问权限和指定报表视图的 `SELECT`。视图是数据库保存的一条查询，可以只给读取者需要的字段和行。用该角色复核能查目标视图、不能改表、不能查不相关的表。还要核对角色继承、`PUBLIC` 授权和对象所有权，避免实际权限超出预期。账号解决的是数据库连接身份的权限，业务上谁能看到哪条记录仍要按真实访问规则约束。
+
+### 金额、时间和失败都进入契约
+
+- 来源与版本：`lib_code`、`doc_code`、`doc_ver` 对应 `library`、`documentId`、`version`，用来定位证据。
+- 金额与币种：`nightly_fen` 和 `ccy` 对应 `nightlyLimitMinor` 和 `currency`。金额保留整数分，65000 分显示为 650 元。接口只支持 `CNY`，遇到其他币种时按字段契约失败处理。
+- 更新时间：`updated_epoch_s` 对应 `updatedAt`，秒乘 1000 后转换为 UTC ISO 字符串。
+- 内部备注：`internal_note` 未获批准，SQL 不读取这一列。
+
+Unix 秒是从 UTC 的 1970 年 1 月 1 日开始累计的秒数。JavaScript 的 `Date` 用毫秒，直接把 `1751328000` 传给 `new Date()` 会得到 1970 年的日期。用带单位的字段名，可以让调用方从接口上检查自己传入和收到的值。
+
+工具返回 `structuredContent` 供代码直接判断，也把同一对象编码进文本内容。客户端的下一步取决于状态。
+
+| 得到什么 | 调用方怎么处理 |
+| --- | --- |
+| `found` | 把版本、金额、币种和时间带给审核人 |
+| `not_found` | 这次查询成功，但指定版本缺失。请审核人补充来源 |
+| `rate_limited`、`isError: true` | 等到 `retryAfterMs` 后按调用预算重试 |
+| `unavailable`、`isError: true` | 当前无法取证。避免引用猜测值，展示来源故障并转人工 |
+| 参数校验失败、`isError: true` | 按工具公布的输入约束改参数后再发 |
+
+本课 SDK 会把输入校验错误放进工具失败结果。客户端连不上服务时，调用也可能直接拒绝，得不到工具结果。如果配置的库文件从一开始就打不开，应让启动失败并报告依赖问题。已经启动的服务遇到读取异常时，把它转成短小的 `unavailable`，不把驱动异常或旧表名转给调用方。
+
+### 滑动窗口怎样压住突发查询
+
+滑动窗口按当前时刻向前看一秒，每个工具实例最多放行两次数据库查询。假设请求分别在 950 ms 和 999 ms 获准。再等到 1000 ms 发第三次，这两次仍在最近一秒之内，所以要等到 1950 ms。若只在整秒处清空计数，就会让整秒两侧的请求挤在一起。缺少记录的合法查询也占一次，因为它已经访问数据库。SDK 拒绝的无效参数则还没走到限流器。
+
+这里运行一个工具实例，用 `performance.now()` 获得单调递增的间隔时钟。它适合衡量一秒过去了多久。工具创建时把额度留在一个闭包里，在这一进程内共享给该实例的调用。换两个进程，两个计数器都会各自放行两次。如果试点部署多实例，先确定需要限制的是每个调用方、服务总量还是两者，再选择相应的共享限流位置。课内阈值是为了用三次请求看清窗口行为。
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 6.11`，打开 `workspace/6.11/src`。每步改完回仓库根目录跑 `pnpm lesson test 6.11`。
+
+### 第 1 步：打开只读库，把旧列映射成证据
+
+`src/fixture.ts` 已经提供临时合成库。写入连接在建表与写完样本后关闭，运行结束便清理临时目录。本课查询依赖下面的联合主键和数据行，保持装载脚本即可。
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/fixture.ts" region="fixture"
+```
+
+打开 `src/report.ts`，将首行的 `import type { DatabaseSync }` 改成值导入。构造数据库对象要用运行时的 `DatabaseSync`。保留 `PolicyEvidence` 类型，用下面两段替换 `openReport` 和 `findPolicy`。
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/report.ts" lines="1"
+```
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/report.ts" region="open-report"
+```
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/report.ts" region="lookup-report"
+```
+
+先找指定的行，找不到就返回 `undefined`。SQLite 驱动的列值可能是字符串、数字、二进制或空值。映射前检查当前接口能接收的类型和单位，金额保留整数分，日期转成 UTC。在这一步暂时让异常向上抛，第三步会负责把工具失败翻译给客户端。这一步满足 **3 条**。判题直接对只读连接执行一次写入，也会查第 1、2 版和缺失的第 3 版。
+
+### 第 2 步：在实例里保存最近放行的时间
+
+打开 `src/limit.ts`，替换 `createLimiter`。每次调用 `take()` 获取当前时刻，依次清掉已经满 1000 ms 的记录。如果余下两条，就根据队首计算还要等几毫秒，并向上取整。只有放行时才追加新记录。
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/limit.ts" region="limit"
+```
+
+`0` 表示可以继续查库，正数表示需要等待。创建时可以传入一个取当前毫秒数的函数。判题直接推进测试时钟，在不用真实等待的情况下核对跨整秒和刚好到期的边界。此时满足 **5 条**。
+
+### 第 3 步：注册 MCP 工具并贴合失败语义
+
+打开 `src/index.ts`，把原有导入全部替换成下面这一段。在 `createPolicyServer` 前加上 `toolResult`。
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/index.ts" region="imports"
+```
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/index.ts" region="tool-result"
+```
+
+替换 `createPolicyServer`，为 SDK 注册工具的唯一名字、参数约束和处理函数。`strictObject` 会拒绝额外字段，`int()` 要求安全整数。只有 SDK 校验通过才会进入处理函数。处理函数先问限流器，再决定是否查询。如果 SQL 查询或字段转换失败，把结果标成 `unavailable`。
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/index.ts" region="register"
+```
+
+本课的 `src/client.ts` 已接好 SDK 的进程内传输。它把 Client 和 Server 连成一对，经历真实 MCP 握手和工具消息往返，全程不需要端口。演示从 Client 调用工具，然后关闭连接，最后清理临时文件。
+
+```ts file="../../../../lessons/stage-6/6-11-legacy-integration/solution/src/client.ts" region="roundtrip"
+```
+
+这一步满足 **8 条**。运行 `pnpm lesson demo 6.11 --mine`。第三幕先连查两次用完额度，第三次拿到等待毫秒。随后把时钟推进一秒去查第 3 版，演示未收录。最后分别传字符串版本和关闭数据库连接。
+
+```text title="运行输出（节选）"
+第三幕：查询过快、未收录、格式有误、来源故障
+窗口内第三次： {"status":"rate_limited","retryAfterMs":1000}
+已过一秒： {"status":"not_found"}
+字符串版本 isError： true
+连接已关闭： {"status":"unavailable"}
+```
+
+## 常见错误
+
+### 只有 SELECT，写入探测却通过了
+
+只检查查询字符串，看不到 SQLite 的真实连接权限。删掉 `readOnly: true` 再跑判题，第一条会发现原生 `UPDATE` 返回成功。读端应直接用只读模式打开。示例打印的 `SQLITE_READONLY` 是 SQLite 结果名。Node 抛出的异常在 `errcode` 里提供 SQLite 的数字结果 8，`code` 则是 `ERR_SQLITE_ERROR`。探测只在临时合成库里做。
+
+### 第 3 版返回了另一份制度
+
+同一库可以有多个文档。删掉 `doc_code = 'expense-policy'`，第 3 版会错误地命中 `other-policy`。同名文档也可能出现在其他库，判题额外加入了只在财务库存在的版本。把库、文档、版本三个条件合在同一个查询里。找不到时保留缺失结果。
+
+### 650 元变成 650 分，时间回到 1970 年
+
+`nightlyLimitMinor` 的单位是分，提前除以 100 会把公开契约的数值缩小 100 倍。Unix 秒传给 `Date` 则需要先乘 1000。判题会同时比较金额和 UTC 时间，调用方显示金额时再换算。
+
+### 跨过整秒还能立刻查第三次
+
+若每到整秒就清空计数，950 ms 与 999 ms 的两次读取不会阻止 1000 ms 的第三次。保留最近获准的时间，只移除各自满一秒的记录。
+
+### 关闭数据库后，工具声称没有这版制度
+
+把异常处理成 `not_found` 会将来源故障伪装成一次成功读取。判题会在 SDK 已连上后关闭数据库，检查工具是否返回 `unavailable`。只有 `get()` 正常运行且没有命中时才返回 `not_found`。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="一位同事看到工具声明了 readOnlyHint。对刚打开的 SQLite 读取端，哪条证据能验证该连接确实禁止修改文件中的行？"
+  options={['工具清单显示 readOnlyHint 为 true', '同一连接执行 UPDATE 收到 SQLITE_READONLY', '固定 SQL 语句能顺利读出两条旧记录', '调用工具的服务进程没有收到写请求']}
+  answer={2}
+  explanation="原生 UPDATE 绕过工具层，因数据库只读权限被拒绝。readOnlyHint 供工具调用方参考，本身不参与连接权限的检查。"
+/>
+
+<Quiz
+  type="single"
+  question="差旅库与财务库有同名文档，差旅库也有另一份同版本制度。要用指定版本定位差旅住宿上限，查询怎么写？"
+  options={['筛选文档编号与版本，再按更新时间降序取一条', '选取每晚金额最大的记录，再用文档标题校对', '筛选差旅库和版本，再取查询返回的第一条', '同时匹配差旅库、文档编号与指定版本']}
+  answer={4}
+  explanation="旧库的身份由库、文档和版本共同确定。筛选库和版本仍可能返回该库的另一份制度，排序也不能补齐身份条件。"
+/>
+
+<Quiz
+  type="single"
+  question="旧库查到了 nightly_fen 等于 65000 的 CNY 记录，调用方准备显示成人能看的金额。工具和界面各自该做哪一步？"
+  options={['工具返回 65000 分，界面显示 650 元', '工具将整数截为 650 分，界面再除以 100', '工具返回带人民币符号的文本作为证据值', '工具返回 650，界面读取后标记为分']}
+  answer={1}
+  explanation="公开字段的单位是分，所以工具返回整数 65000。显示为元属于界面格式化。若先把 65000 除以 100 再标为分，消费者会少算 100 倍。"
+/>
+
+<Quiz
+  type="single"
+  question="两次查库分别在 950 ms 与 999 ms 获准。1000 ms 马上发来第三次，请求还要等多久才能进下一次查库？"
+  options={['0 ms，因为整秒的计数已经重新开始', '999 ms，等第二次请求完全移出窗口', '950 ms，到最早一次请求满 1000 ms', '1000 ms，从被限流的这次请求重新计时']}
+  answer={3}
+  explanation="1950 ms 时 950 ms 的记录刚好到期，此时窗口空出一个位置。第三次被拒绝，不会增加等待时间。"
+/>
+
+<Quiz
+  type="single"
+  question="业务方要核对第 3 版。SQLite 的 SELECT 正常执行，但返回空行。调用方这时应看到什么？"
+  options={['一个来源不可用状态，随后按退避规则重试', '一个正常的 not_found 状态，请审核人补证据', '数据库最新的制度证据，并注明系统自动回退', '一个参数错误，要求把版本从数字改成字符串']}
+  answer={2}
+  explanation="调用成功且证据缺失，适合把缺失结果传给审核人。返回最近版本会混淆证据版本，无法确认用户问的第 3 版。"
+/>
+
+<Quiz
+  type="single"
+  question="部署把同一套工具改成两个进程，两边都用本课的内存限流。总查询量可能怎样变化？"
+  options={['两个进程共享两次额度，因为工具名字一致', '各自只有一次额度，因为两边查询同一个文件', '在任何一秒内仍最多两次，MCP Client 会分配额度', '每个进程各自允许两次，总量可能达到四次']}
+  answer={4}
+  explanation="本课的限流记录保存在各自进程里的闭包。即使查询同一个数据库，记录也不会由数据库或 MCP 自动合并。"
+/>
+
+## 练习
+
+按上面三步完成 `workspace/6.11/src`。判题检查以下 8 条要求。
+
+- SQLite 连接在数据库层拒绝写入，缺失文件时拒绝打开
+- 返回指定差旅版本的证据，保留分并将 Unix 秒转为 UTC
+- 指定版本缺失时不回退到另一版本或另一份制度
+- 任意一秒最多放行两次，超额时按最早到期时间给出等待毫秒
+- 限流额度随实例独立，并在过期后恢复
+- MCP 客户端能发现唯一的只读工具，公开输入只有版本
+- MCP 仅接受正整数版本，命中与缺失都返回可判读结果
+- MCP 超额先拒绝查询，数据库故障只返回通用错误
+
+```bash
+pnpm lesson start 6.11
+pnpm lesson test 6.11
+pnpm lesson demo 6.11 --mine
+```
+
+## 小结
+
+- 对外定义一个明确的读动作，查询用绑定参数和稳定的业务键定位证据。
+- SQLite 通过只读连接约束写入，服务端数据库通过专用账号和对象权限实现最小授权。
+- 公开接口写清金额和时间单位，并区分命中、缺失、限流和来源故障。
+- 限流在查询前执行，多实例共享额度需要明确的协调位置。
+
+## 延伸阅读
+
+- [Node.js SQLite API](https://nodejs.org/docs/latest-v24.x/api/sqlite.html#new-databasesyncpath-options)　只读打开选项和文件不存在时的行为。
+- [PostgreSQL 对象权限](https://www.postgresql.org/docs/current/ddl-priv.html)　角色、对象所有权和授权方式。
+- [MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)　工具清单、调用、文本与结构化结果和工具错误。
