@@ -69,7 +69,8 @@ def mypy(tmp_path: Path, paths: list[Path], *, extra: tuple[str, ...] = ()) -> l
 @pytest.fixture(scope="module")
 def probes() -> Iterator[tuple[Path, list[Diagnostic]]]:
     with TemporaryDirectory(prefix="mll-3-5-probes-") as directory:
-        folder = Path(directory)
+        # 与下方诊断路径统一使用真实路径，兼容临时目录经过符号链接的情况。
+        folder = Path(directory).resolve()
         probe = folder / "type_probes.py"
         probe.write_text(
             """from typing import assert_type
