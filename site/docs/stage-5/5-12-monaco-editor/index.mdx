@@ -1,0 +1,217 @@
+---
+lesson: '5.12'
+language: react
+goals:
+  - 写出只在编辑区打开时加载 Monaco 的 React 集成
+  - 说清 Monaco 编辑器、文本模型和 JSON worker 各自持有什么
+  - 写出读取最新草稿的保存校验，并核对草稿与已保存参数的差异
+  - 判断切换视图、关闭编辑区和生产部署时有哪些资源需要检查
+prerequisites:
+  - '5.3'
+  - '5.7'
+---
+
+## 为什么需要
+
+Agent 查到《差旅与报销》第 2 版规定住宿每晚最高报销 **650 元**。它先填了 600 元，操作人要对照制度调整金额。填成字符串 `"650"` 或误填 980 元时，页面应该标出是哪一行。即使改完立刻点保存，也要守住 650 元的上限。改多处时，操作人还要看清哪些字段变了。
+
+本节用 4.20 的制度样本，保留知识库 `travel`、文档 `expense-policy` 和版本 `2`。工具名 `draft_travel_notice` 和参数形状是本节教学数据。页面只保存本次打开期间的参数快照。5.7 处理审批，本节的保存按钮只更新本地草稿基准。实际接入时，由审批界面把校验后的对象交给 Agent 服务的审批接口，服务端再独立验证参数。见 [4.20 知识库 Agent](/stage-4/4-20-knowledge-base-agent/)和 [Agent 审批契约](/stage-2/2-19-agent-core-node/)。
+
+## 原理
+
+### 视图可以关掉，草稿还在
+
+Monaco 把 `editor`（光标、滚动位置、显示区域）和 `ITextModel`（文本、语言、URI、编辑历史）分开。这里每次打开编辑区创建一个 JSON 模型，并把编辑内容同步回 React。关闭时销毁编辑器与模型，重新打开时从 React 的草稿文本创建新模型。草稿保留，原模型的撤销历史随模型释放。
+
+`EditorHost` 的 DOM 容器存在后才创建视图。打开编辑区触发动态 `import()`，首次只看参数快照时不请求 Monaco 代码。用户快速关闭时，已经发出的模块请求仍可能完成。清理函数标记这次挂载已结束，迟到的模块结果就跳过创建视图。React Strict Mode 的开发期 Effect 重建也走这条路径。
+
+### 诊断与保存读同一份规则
+
+<Figure
+  name="stage-5/5-12-monaco-editor/diagnostics-and-save"
+  alt="草稿中的金额是 980 元。左路由 JSON worker 异步匹配 Schema，回传第 5 行的诊断。右路由 validateDraft 在点击保存时同步校验最新文本，拒绝 980 元并保留已保存的 600 元。"
+  caption="图 1　编辑期间定位错误，保存时校验当前文本"
+/>
+
+`parameterSchema` 约束必填项、固定的引用版本、金额范围及晚数。相同规则送给 Monaco 的 JSON 服务和 Ajv。这样把金额上限改成新版本时，两条路径读的是同一个常量。
+
+`fileMatch` 把规则限定在名为 `draft-parameters.json` 的模型。URI 带有递增的编号，每次创建都有独立身份。Monaco 的诊断事件给出发生变化的 URI，订阅者先筛当前 URI，再读取该模型的 markers。样例关闭了远程 Schema 下载，规则内容直接内嵌。
+
+语言服务异步计算，用户看到的提示可能落后于光标下的文本。保存时直接读 `latest.current`，用 `JSON.parse` 检查语法，再用 Ajv 校验规则。语法错误和超出制度上限是两种失败，因此有不同的提示。保存失败时保留上一份 `saved`。即使诊断区一时显示「暂无错误」，980 元也保存不了。
+
+### 差异视图用两份模型
+
+把 `saved` 放进 `original`，把 `draft` 放进 `modified`，差异才会按「已保存 → 草稿」的方向解释。视图两侧只读。窄屏自动用行内差异，让删除和新增仍能在同一个编辑区看见。关闭对比时先释放视图，再释放两份模型。关闭 JSON 编辑区时还需要释放草稿变更与 marker 订阅。
+
+## 动手写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.12" />
+
+在 `workspace/5.12/src/` 里改下面的文件。工作台、按钮、草稿状态和 React 宿主已经写好。起始代码会通过 2 条要求。合法的样例能保存，宿主也能丢弃关闭后才到达的加载结果。
+
+### 第一步：让保存拒绝不合法的 JSON
+
+`parameters.ts` 已经定义好这一份 Schema：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/parameters.ts" region="schema"
+```
+
+- 在 `parameters.ts` 顶部加上 `import { Ajv } from 'ajv';`。
+- 把文件底部的 `validateDraft` 占位实现替换为下面整段。它包含新加的 `matchesSchema` 声明和完整的 `validateDraft` 函数。编译规则只需要一次，每次保存只运行编译后的函数。
+- 解析结果先放进 `unknown`。`JSON.parse` 接受数字、数组和 `null`，下一步仍要用规则确保它是包含指定字段的对象。
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/parameters.ts" region="validate"
+```
+
+`App.tsx` 已写好保存入口。它同步读取当前草稿，验证通过才前移对比基准：
+
+```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/App.tsx" region="save"
+```
+
+先运行 `pnpm lesson test 5.12`，这时应满足 **3/6**。也可以在仓库根目录运行下面的例子，分别看同一份规则怎样处理合法金额、超限金额和未写完的 JSON。
+
+```bash
+node lessons/stage-5/5-12-monaco-editor/examples/check-draft.mjs
+```
+
+```text title="运行输出"
+按制度填写 → 允许保存
+金额高于上限 → 每晚金额须为 1～650 元的整数。
+删掉结尾大括号 → JSON 格式有误，请检查引号、逗号和括号。
+```
+
+### 第二步：装载 JSON 编辑器，离开时释放
+
+用下面整段替换 `loadEditor.ts` 的内容。入口使用 Monaco 的完整注册模块，整体放在延迟加载边界之后。Vite 的 `?worker` 导入给出 worker 构造函数。工厂根据语言标签返回实例，Vite 在生产构建时为两种 worker 生成独立资产。Diff 使用通用编辑器 worker，JSON 诊断使用 JSON worker。对照 [Vite 的 Web Worker 文档](https://vite.dev/guide/features.html#web-workers)和 [Monaco 的 ESM 集成指南](https://github.com/microsoft/monaco-editor/blob/main/docs/integrate-esm.md)。
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/loadEditor.ts" region="configure"
+```
+
+在 `editorModel.ts` 的 `draftFile` 后加上 `let nextModel = 0;`。用下列两段连续的代码替换原来整个 `mountEdit` 函数，第一段创建视图并接入订阅，第二段紧接着返回生命周期方法。
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/editorModel.ts" region="edit-model"
+```
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/editorModel.ts" region="edit-release"
+```
+
+现成的 `EditorHost.tsx` 从 Effect 调用动态加载入口，拿到 Monaco 后才挂载。看看宿主怎样收住「关掉之后才加载完」的结果。Effect Event 让挂载读取最新的草稿，输入变化不用触发一次新的加载。
+
+```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/EditorHost.tsx" region="host-types"
+```
+
+```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/EditorHost.tsx" region="mount-current"
+```
+
+```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/EditorHost.tsx" region="load-effect"
+```
+
+现在应满足 **5/6**。用 `pnpm lesson demo 5.12 --mine` 打开页面。点「编辑 JSON」和「填入 980 元」，等第 5 行出现标记，再点保存。把金额改回 650，能保存。关闭编辑区再打开，草稿文本仍在。
+
+### 第三步：用已保存版本比较草稿
+
+在 `diffModel.ts` 里替换 `mountDiff` 函数，保留顶部类型导入。创建 Diff 视图，分别传入两份模型。跟编辑视图一样，为模型留出明确的释放位置。
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/diffModel.ts" region="diff-model"
+```
+
+现在应满足 **6/6**。在一张新打开的页面填 650，还没保存时点「比较改动」，差异应显示 600 元到 650 元。回编辑区点保存后再比较，两侧没有差异。比较过程中继续用键盘输入，模型保持原值。
+
+### 检查打包后的 worker
+
+开发服务器能加载编辑器之后，再核对生产资产。从仓库根目录运行下面这组命令。两条 Vite 命令都用 `LESSON_TARGET` 指向你的练习目录，把产物放到新建的临时目录。
+
+```bash
+cd lessons/stage-5/5-12-monaco-editor
+target="$(cd ../../../workspace/5.12 && pwd)"
+output="$(mktemp -d)"
+LESSON_TARGET="$target" pnpm exec vite build --config dev/vite.config.ts --outDir "$output" --base ./
+LESSON_TARGET="$target" pnpm exec vite preview --config dev/vite.config.ts --outDir "$output" --port 5312 --strictPort
+```
+
+用预览命令输出的网址打开页面，清空 Network 面板并刷新。初始页应只有页面代码和样式。点编辑后查找 `loadEditor-…js` 与 `json.worker-…js`，填 980 后应出现诊断。点对比查看 `editor.worker-…js`，核对差异内容。两个 worker 地址应来自同一预览服务。若 Network 里脚本 404，先查部署路径和产物是否完整。控制台出现主线程回退信息时，进一步核对 worker 入口和响应类型。
+
+## 常见错误
+
+- **980 元刚输入就能保存。** 保存使用了上一轮诊断的结果。点击时重新读当前文本，再解析并校验。
+- **关闭编辑区后，已保存参数变成半截 JSON。** 字段校验之前先调用 `JSON.parse`，并在失败时保留上次的 `saved`。重新打开编辑区时仍可接着修复未保存的草稿。
+- **刚关闭编辑区，加载完成后又创建了视图。** 每次 Effect 都有自己的退出标记，异步继续时检查它，已经退出的 Effect 直接返回。
+- **关闭再开，多出来一个模型或一条诊断订阅。** 管理创建资源的 React 宿主负责调用 `dispose`。编辑器实例、外部传入的模型、订阅各自释放。
+- **600 元显示成新增，650 元显示成删除。** 对比基准是 `saved`，用它创建 `original`。当前草稿才对应 `modified`。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="已有参数是 600 元。用户输入 980 元，旧的 markers 仍为空，立刻点击保存。应发生什么？"
+  options={['就地校验 980 元并拒绝保存', '先更新已保存参数，等 markers 返回后再撤销', '把 980 元按上限截成 650 元并保存', '只检查 JSON 能解析，然后保存 980 元']}
+  answer={1}
+  explanation="保存入口进行同步语法与范围检查，所以 980 会被拒绝，600 仍是已保存基准。JSON 能解析只说明格式正确，范围还要用 Schema 检查。"
+/>
+
+<Quiz
+  type="single"
+  question="同一张页面上还有另一份 JSON 模型，它的 marker 更新了。为什么本课订阅者先对比 URI？"
+  options={['URI 用来强制重跑一次 JSON.parse', 'marker 变化事件可涉及其他模型，要筛出当前草稿', 'URI 和当前金额绑定，金额变化时必须重新注册语言', '只要文件都是 JSON，就可以合并显示两份诊断']}
+  answer={2}
+  explanation="事件携带变化涉及的 URI。按当前 URI 筛选可以避免把其他文档的错误带到草稿诊断区。文件语言相同也不代表文档相同。"
+/>
+
+<Quiz
+  type="single"
+  question="用户在 import() 完成前关闭编辑区。加载 Promise 随后成功，清理还应保证什么？"
+  options={['把下载好的模块从浏览器缓存删掉', '关掉整个页面的 worker 工厂', '跳过本次视图与模型创建', '在不可见的容器重建视图以提前预热']}
+  answer={3}
+  explanation="清理给本次挂载写入退出标记，迟到的 Promise 继续运行时就跳过视图与模型创建。模块可留给下一次打开复用。"
+/>
+
+<Quiz
+  type="multi"
+  question="JSON 编辑区成功加载后，应用能在关闭该视图时立即清理哪些由 mountEdit 创建的资源？"
+  options={['草稿模型', '当前编辑器实例', '由模块加载器缓存的 JavaScript 模块', '本次创建的内容和诊断订阅']}
+  answer={[1, 2, 4]}
+  explanation="编辑器实例、草稿模型和订阅由挂载过程创建，可以立即释放。已经下载和加载的 JavaScript 模块由浏览器管理，留给后续打开。"
+/>
+
+<Quiz
+  type="single"
+  question="当前对比显示 600 元变成 650 元。保存 650 元后，在不继续改稿的情况下重新打开对比，应看到什么？"
+  options={['依然显示 600 元变成 650 元，因为对比应固定最初版本', '在原侧保留 600 元，并把草稿清空', '显示 650 元变成 600 元，让用户知道如何恢复', '两侧都是 650 元，没有差异']}
+  answer={4}
+  explanation="本节的基准是最近一次已保存参数。保存成功让 saved 前移到 650 元，草稿也仍为 650 元。若产品要查历史改动，需要另外存历史快照。"
+/>
+
+<Quiz
+  type="single"
+  question="生产预览里编辑器能显示，但修改 JSON 后诊断始终没有更新。网络面板显示 json.worker 地址返回 404。先查什么？"
+  options={['核对 worker 产物和部署路径', '先改保存按钮的禁用条件', '把 Schema 的最大金额改成 980 元', '把 createEditor 换成 createDiffEditor']}
+  answer={1}
+  explanation="404 表明该请求没拿到 worker 脚本，先核对构建资产是否上传以及部署基路径。Schema 最大值只影响检查规则，改它无法修复请求地址。"
+/>
+
+## 练习
+
+- 保存前拒绝超出制度上限的草稿并保留旧值
+- 合法草稿保存后成为新的已保存版本
+- 首次打开才加载编辑器且关闭后丢弃迟到的结果
+- JSON 编辑区同步草稿并只显示当前模型的错误诊断
+- 关闭 JSON 编辑区时释放视图模型与订阅
+- 差异视图只读对比已保存和草稿且关闭时释放两个模型
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.12" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.12" />
+
+## 小结
+
+- React 保存草稿快照。Monaco 视图和模型跟随编辑区打开与关闭。
+- Worker 指出编辑中的问题，保存入口对点击时的文本校验。
+- Diff 的原始侧是上一份保存结果，修改侧是当前草稿。
+
+## 延伸阅读
+
+- [Monaco 编辑器 API](https://microsoft.github.io/monaco-editor/typedoc/)
+- [Monaco 的 JSON 语言服务](https://microsoft.github.io/monaco-editor/typedoc/modules/languages_features_json_register.html)
+- [Ajv 编译与复用验证函数](https://ajv.js.org/guide/getting-started.html#basic-data-validation)

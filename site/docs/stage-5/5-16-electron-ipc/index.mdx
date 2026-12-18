@@ -1,0 +1,205 @@
+---
+lesson: '5.16'
+language: react
+goals:
+  - 说清 React 页面、preload 和 Electron 主进程各自能做什么
+  - 写出只暴露一个业务方法的异步 IPC 桥接
+  - 判断哪些请求可以触发主进程读取登记的本地文件
+  - 写出能区分文档拒绝、读取失败和通信中断的返回契约
+prerequisites:
+  - '5.3'
+---
+
+## 为什么需要
+
+差旅工作台要核对「住宿每晚最高能报销多少」。Agent 可以先给出数字，但人工确认时还要看到制度原文。桌面版把 [4.20 的差旅制度](/stage-4/4-20-knowledge-base-agent/) 中的住宿条款带到离线工作台，保留知识库 `travel`、文档 `expense-policy` 和版本 2。打开原文时，React 页面只知道这三个业务字段。真正读取的是应用启动时准备的本地样本。
+
+如果页面能直接使用 Node 文件系统，页面里执行的任何脚本都获得了同样的权限。桌面应用要给页面一项更小的能力：请求打开已登记的差旅制度，并收到文本或稳定的错误码。
+
+从仓库根目录运行 `pnpm lesson demo 5.16`。窗口打开后点「读取制度原文」，会看到「住宿每晚最高报销 650 元」。再点「请求未授权文档」，页面会显示拒绝并清掉上次结果。首次运行 Electron 可能需要联网下载桌面运行时。示例使用 [4.20](/stage-4/4-20-knowledge-base-agent/) 的教学样本文字，本节独立运行，不调用知识库服务。关窗即结束演示，临时目录由启动脚本清理。[5.17](/stage-5/5-17-electron-packaging/) 会接着讲如何把桌面应用分发给别的机器。
+
+## 原理
+
+### 一个进程有两个 JavaScript 上下文
+
+<Figure
+  name="stage-5/5-16-electron-ipc/policy-ipc"
+  alt="渲染进程分为 React 页面和隔离的 preload。React 调用 readPolicy，preload 通过 policy:read 通道向主进程发送文档 ID。主进程校验窗口、主框架、精确页面地址和已登记的 ID，才读取临时样本文件。文本或错误码经原通道和 preload 返回 React。"
+  caption="图 1　从 React 点击按钮到主进程读取文件"
+/>
+
+| 位置 | 负责什么 |
+| --- | --- |
+| 主进程 | 创建窗口、注册 IPC 处理器、执行本地文件操作。 |
+| 渲染进程的页面上下文 | 跑 Chromium 中的 React，渲染制度文字和请求状态。 |
+| 渲染进程的 preload 上下文 | 把一个用途明确的函数接到 IPC。页面通过 `contextBridge` 调用它。 |
+
+preload 在渲染进程里运行。上下文隔离让 preload 和页面有各自的全局对象，即使两个上下文都能接触同一个页面的 DOM。进程沙箱约束的是整个渲染进程对系统资源的访问。关掉 Node 集成则让页面拿不到 Node 的 `require`。三个选项作用的层面各不相同。开启沙箱后，示例的 preload 只用 Electron 提供的有限接口。参见 [进程模型](https://www.electronjs.org/docs/latest/tutorial/process-model)、[上下文隔离](https://www.electronjs.org/docs/latest/tutorial/context-isolation) 和 [进程沙箱](https://www.electronjs.org/docs/latest/tutorial/sandbox)。
+
+这些设置已在起始代码的 `desktop/main.mjs` 中提供：
+
+```js file="../../../../lessons/stage-5/5-16-electron-ipc/solution/desktop/main.mjs" region="window"
+```
+
+窗口只加载本次构建产出的本地页面，启动脚本会先用相对资源地址打包 React。主进程拦住页面或框架发起的跨文档导航，并拒绝新窗口。HTML 的内容安全策略限制内联脚本、网络访问和子框架。这些措施减少页面加载额外代码的机会。即使某段代码已经在工作台页面中执行，也仍要受主进程允许的文档范围约束。参见 [Electron 安全指南](https://www.electronjs.org/docs/latest/tutorial/security)。
+
+### 请求与结果都走显式契约
+
+IPC 是进程之间传消息。本节用 `ipcRenderer.invoke` 发起一次请求，用 `ipcMain.handle` 的返回值结算对应的 Promise。通道名由应用约定。参数和结果穿过 IPC 时会被序列化，跨边界用字符串、普通对象等可以传递的数据。本节不需要另开监听器去匹配响应。参见 [Electron IPC 指南](https://www.electronjs.org/docs/latest/tutorial/ipc)。
+
+主进程要在读取前完成两次判断。第一，调用来自本窗口的顶层页面，且地址就是本次加载的完整地址。单查窗口不能区分同窗口的子框架，单查 `file:` 也不能区分不同的本地页面。第二，调用传入的值恰好是允许的文档 ID。路径由主进程固定，页面没机会指定目录、文件名或版本。这里的单 ID 映射只配给当前这一个知识库和历史版本。若扩成多知识库，同一个 ID 可能重复，要用知识库、文档 ID 和版本一起授权。
+
+下面的脚本单独运行主进程使用的文件读取器。它先写入临时样本，再分别请求已登记文档、未知文档和已登记但文件缺失的文档。
+
+```js file="../../../../lessons/stage-5/5-16-electron-ipc/examples/observe.mjs" region="observe"
+```
+
+```bash
+node lessons/stage-5/5-16-electron-ipc/examples/observe.mjs
+```
+
+```text title="运行输出"
+允许文档：住宿每晚最高报销 650 元。
+未知文档：UNKNOWN_DOCUMENT
+样本缺失：READ_FAILED
+```
+
+已拒绝是业务结果，Promise 可以正常完成。文件失败也只返回应用预先约定的错误码，底层异常中的路径和系统消息留在主进程这一侧。IPC 自身抛错或桥接缺失时，页面另给能行动的提示。
+
+## 动手写
+
+在仓库根目录执行下列命令。起始代码已有 React 布局、窗口安全选项、临时文件准备和接口类型，初始满足 0 条。在工作台中点「读取制度原文」，起始代码会提示桌面桥接尚不可用。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.16" />
+
+### 第一步　只根据文档 ID 读取样本
+
+在 `workspace/5.16/desktop/policy.mjs` 的第一行加入 `import { readFile } from 'node:fs/promises';`，然后把 `createPolicyReader` 的函数体替换为下面这段。它收下启动时选定的 `policyFile`，返回能被 IPC 处理器调用的异步函数。参数类型写 `unknown`，因为待会儿它来自 IPC。即使页面类型声明写的是 `string`，运行时仍要比较实际收到的值。
+
+```js file="../../../../lessons/stage-5/5-16-electron-ipc/solution/desktop/policy.mjs" region="read-policy"
+```
+
+先比较 ID，才能进入 `readFile`。读取使用固定路径，成功时将原文和引用身份一起交回。文件是课程启动器写入本次专用临时目录的一份教学样本，应用退出后它会随目录清掉。判题会自己写入合成文件再修改文件内容，能发现写死结果的实现。运行 `pnpm lesson test 5.16`，应满足 **3 条**。
+
+### 第二步　在主进程检查发送方
+
+打开 `workspace/5.16/desktop/ipc.mjs`，保留 `registerPolicyRead` 的签名和上方类型说明，替换函数体：
+
+```js file="../../../../lessons/stage-5/5-16-electron-ipc/solution/desktop/ipc.mjs" region="register"
+```
+
+先取 `senderFrame`。发送框架已销毁时它可能为空。拿到框架，再同时核对目标窗口、该窗口的主框架、框架当前 URL。以上检查在调用读取器前完成。窗口创建后，起始代码已经负责把这些可信值从主进程传进来：
+
+```js file="../../../../lessons/stage-5/5-16-electron-ipc/solution/desktop/main.mjs" region="wire"
+```
+
+处理器在页面加载前注册。所以页面发请求时，`policy:read` 已经有对应的处理器。运行 `pnpm lesson test 5.16`，应满足 **5 条**。
+
+### 第三步　把一个受限方法接到 React
+
+将 `workspace/5.16/desktop/preload.cjs` 整个替换为下面的代码。由 preload 决定通道名，调用方只传文档 ID。这个 CommonJS 预加载脚本在沙箱提供的有限 `require` 环境中运行。
+
+```js file="../../../../lessons/stage-5/5-16-electron-ipc/solution/desktop/preload.cjs" region="expose"
+```
+
+然后在 `workspace/5.16/src/policyDesk.ts` 中，保留 `PolicyDocument`、`PolicyResult` 和 `Window` 的接口声明，替换 `readLocalPolicy`：
+
+```ts file="../../../../lessons/stage-5/5-16-electron-ipc/solution/src/policyDesk.ts" region="client"
+```
+
+`return await` 让 Promise 在当前 `try` 中等待，异步拒绝才能被这个 `catch` 转为 `IPC_FAILED`。现成的 `App` 会在请求期间禁用两个按钮、清掉旧结果，并用状态区报告进度或拒绝。运行 `pnpm lesson test 5.16`，应满足 **7 条**。再运行 `pnpm lesson demo 5.16 --mine`，按顺序点读取、请求未授权、再读取，检查原文从显示到清除再恢复。
+
+## 常见错误
+
+- **文件已经改了，页面仍显示同一段文字。** 读取器内返回了写死的文字。应从本次登记的临时文件读 UTF-8，每次调用都以读取结果为准。
+- **传一个路径也能拿到内容。** 读取器把 IPC 参数用于拼接文件名。把参数当成业务 ID 来比较，只有已登记 ID 才能触发固定路径的读取。
+- **提示里出现了绝对路径。** 把文件异常对象里的消息交给了页面。读取异常归一为 `READ_FAILED`，界面用固定提示解释失败。
+- **顶层页面与同窗口子框架都能请求。** 只核对了 `event.sender`。同时核对 `senderFrame` 是否为目标窗口的主框架和它的完整 URL。
+- **页面可以指定任意 IPC 通道。** 预加载暴露了通用调用函数。公开方法只接收文档 ID，并在其中固定 `policy:read` 通道。
+- **第二次请求失败时还显示第一次的原文。** 页面保留了已失效的结果。开始请求时清除旧结果，读取成功才重新显示原文。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="第一次做桌面版时，React 组件里直接导入了 Node 的文件模块。文件读取该迁到哪里？"
+  options={['主进程，由它根据登记 ID 读取', '渲染进程，等按钮点击后再动态导入', 'preload，把整个文件模块挂在 window 上', '用页面地址的路径部分决定文件位置']}
+  answer={1}
+  explanation="主进程承担本地文件操作，并根据登记的 ID 授权。动态导入不会给沙箱页面增加文件权限，把整个文件模块挂到 window 则会给页面太多权限。"
+/>
+
+<Quiz
+  type="single"
+  question="另一个框架与主页面属于同一个窗口。IPC 处理器只检查 event.sender 会遗漏什么？"
+  options={['页面是否已经渲染出最新版本', '文件系统是否支持 UTF-8', '调用是否来自这个窗口的主框架', 'Promise 是否完成异步结算']}
+  answer={3}
+  explanation="event.sender 标识 WebContents，同一个窗口内的框架共享它。应用需要检查 senderFrame，才能限定调用来自预期的主框架。"
+/>
+
+<Quiz
+  type="single"
+  question="有人把 documentId 传成一个本机路径。即便路径正好指向教学样本，主进程应怎样处理？"
+  options={['转成绝对路径后直接读取', '只读文件名以 .md 结尾的路径', '先读文件，再检查内容是不是差旅制度', '直接拒绝，只有登记的业务 ID 可触发读取']}
+  answer={4}
+  explanation="IPC 入参只接受业务 ID，主进程掌握固定文件路径。按文件扩展名过滤不能表达这个授权边界，先读再校验也已经触发了本地访问。"
+/>
+
+<Quiz
+  type="single"
+  question="调用已经通过文档 ID 检查，但临时文件不存在。React 应该收到什么？"
+  options={['Node 异常的完整消息和文件绝对路径', '表示本地读取失败的稳定错误码', '成功结果，其中的原文是一段空字符串', '表示窗口没有权限调用桥接的错误码']}
+  answer={2}
+  explanation="ID 已经获准，所以这是读取失败。用 READ_FAILED 表示明确的业务结果，页面可以据此提示重试。空字符串仍是成功值，会把读不到和确实为空混在一起。"
+/>
+
+<Quiz
+  type="single"
+  question="若 preload 把页面传入的通道名交给 ipcRenderer.invoke，会有什么影响？"
+  options={['页面可以通过该方法尝试调用其他通道', '只能改变日志中的名字，不能改变调用路径', '开启上下文隔离后，新增参数会自动被丢弃', 'IPC 会把通道名限制在 readPolicy 有权限的集合里']}
+  answer={1}
+  explanation="invoke 使用它得到的通道名。上下文隔离不会自动按业务授权通道，通道应该由 preload 固定，接收侧还需要自己的调用方和数据校验。"
+/>
+
+<Quiz
+  type="single"
+  question="main 的处理器已返回 { ok: false, code: 'UNKNOWN_DOCUMENT' }，页面里的 await 会怎样？"
+  options={['抛出异常，因为任何 ok 为假的对象都会被当作错误', '一直等待，直到再收到一条成功消息', '得到对象，界面用 ok 和 code 决定显示什么', '得到 undefined，因为 IPC 只支持成功返回']}
+  answer={3}
+  explanation="处理器正常返回普通对象，invoke 正常完成。只有通信或处理器异常才走拒绝分支，业务拒绝由结果里的字段表达。"
+/>
+
+## 练习
+
+判题不启动桌面窗口。文件测试使用独立的临时目录，IPC 测试直接检查处理器，页面测试在模拟 DOM 中触发按钮。要求如下：
+
+1. 按登记的文档 ID 读取临时文件并返回引用版本
+2. 拒绝路径、未知文档和非字符串参数
+3. 文件不可读时只返回通用错误码
+4. 指定页面的主框架可通过固定通道读取制度
+5. 窗口、主框架或页面地址不匹配时拒绝 IPC
+6. 预加载仅暴露读制度能力且请求发送到固定通道
+7. 页面展示制度原文，拒绝后清除旧结果
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.16" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.16" />
+
+<Command step={3} title="打开桌面示例" command="pnpm lesson demo 5.16" />
+
+## 小结
+
+- 页面负责交互，preload 暴露最小业务接口，主进程保管本地能力。
+- 在 IPC 处理器内先核对窗口、主框架、精确地址，再根据登记 ID 读取固定路径。
+- 普通对象可承载业务成功或拒绝，通信异常由调用侧单独处理。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Electron：进程模型', href: 'https://www.electronjs.org/docs/latest/tutorial/process-model' },
+    { title: 'Electron：上下文隔离', href: 'https://www.electronjs.org/docs/latest/tutorial/context-isolation' },
+    { title: 'Electron：IPC 指南', href: 'https://www.electronjs.org/docs/latest/tutorial/ipc' },
+    { title: 'Electron：安全指南', href: 'https://www.electronjs.org/docs/latest/tutorial/security' },
+    { title: 'Electron：ipcMain API', href: 'https://www.electronjs.org/docs/latest/api/ipc-main' },
+  ]}
+/>

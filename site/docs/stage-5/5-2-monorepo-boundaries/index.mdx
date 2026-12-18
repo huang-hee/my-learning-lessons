@@ -1,0 +1,247 @@
+---
+lesson: '5.2'
+language: typescript
+goals:
+  - 说清工作区链接、包的公开入口和依赖方向分别约束什么
+  - 写出先建依赖、再建使用方的构建计划，并拒绝循环依赖
+  - 判断一次改动会使哪些包的构建结果失效
+  - 写出同时校验输入和本地产物的构建缓存
+prerequisites:
+  - '5.1'
+---
+
+## 为什么需要
+
+差旅工作台要根据制度生成住宿通知。政策包从 650 元改到 710 元，工作台源码一个字都没变，生成的通知却必须更新。同时，单独改审计日志的标签，住宿通知也跟着重建就浪费了。
+
+[5.1](../5-1-workbench-architecture/) 划分了工作台的模块。这一节把依赖关系落到三个真实的包：政策管制度数据，工作台拿制度数据生成通知，审计维护自己的标签。后面的 [5.3](../5-3-components-tokens/) 会遇到类似的问题：工作台使用组件库的公开入口，组件库也得知道哪些修改会影响使用方。
+
+从仓库根目录运行 `pnpm lesson demo 5.2`。四幕分别展示首次构建、重复构建、修改政策和修改审计。课内快照取自 [4.20](../../stage-4/4-20-knowledge-base-agent/) 的差旅制度演示数据，保留知识库 `travel`、文档 ID `expense-policy` 和第 2 版。不同知识库可以使用相同的文档 ID，所以通知也显示知识库。演示切换到教学用第 3 版时，只改临时文件。
+
+## 原理
+
+### 工作区负责链接，包入口负责暴露能力
+
+Monorepo 把多个项目放在同一仓库里。工作区告诉包管理器该仓库里哪些目录是项目。课内工程位于 `lessons/stage-5/5-2-monorepo-boundaries/examples/workbench/`，工作区声明很短：
+
+```yaml file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/workbench/pnpm-workspace.yaml"
+```
+
+工作台包声明依赖 `@desk/policy`。在这个工程里，`workspace:*` 要求 pnpm 使用当前工作区中的政策包。它找不到本地包时安装失败。包名能解析后，Node 再按包的 `exports` 查找入口。工作台和政策包都只声明 `"."` 这个公开入口，指向各自的 `dist/index.mjs`。[pnpm 工作区协议](https://pnpm.io/workspaces#workspace-protocol-workspace) · [Node.js 包入口](https://nodejs.org/docs/latest-v24.x/api/packages.html#package-entry-points)
+
+```json file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/workbench/packages/workbench/package.json"
+```
+
+`@desk/workbench` 在构建时调用公开的 `getPolicy()`，把当时版本的通知写入产物。以后运行产物，读到的是当时构建出来的通知。读文件的包也可以通过公开函数拿到制度数据，下游无需依赖政策包的目录布局。
+
+```js file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/workbench/packages/workbench/build.mjs"
+```
+
+```text title="运行输出（第 1 幕节选）"
+  住宿上限：每晚 650 元（travel/expense-policy 第 2 版）
+  直读政策源文件：ERR_PACKAGE_PATH_NOT_EXPORTED
+```
+
+这里的「直读」指 `import '@desk/policy/src/index.mjs'`。用绝对路径或相对路径跨目录读文件，仍然可能绕开包名解析。团队可在 lint 或 CI 另加跨包路径规则。依赖声明也要有方向规则。例如政策包一旦依赖通知文案，另一个应用想复用政策时，也得带上这套工作台。把文案留在使用方，就能单独构建政策包。
+
+<Figure
+  name="stage-5/5-2-monorepo-boundaries/package-boundaries"
+  alt="同一个工作区有三个包。@desk/workbench 用 workspace:* 依赖 @desk/policy 的公开入口，@desk/audit 独立。构建时先生成政策包的产物，再由工作台生成通知。政策改动重建这两个包，审计改动只重建审计包。"
+  caption="工作台依赖政策，审计独立"
+/>
+
+### 先构建依赖，再构建使用方
+
+工作台的构建脚本一启动就要读 `@desk/policy`。工作区安装已经建立了链接，但链接目标指向的入口文件得等政策包构建才存在。没有旧产物时，工作台先构建会找不到入口。有旧产物时，反而可能成功生成一份过期的通知。
+
+把每个包看成一个点，每条依赖看成一条边。拓扑顺序就是一份满足所有依赖先后关系的任务顺序。这里唯一需要保证的是政策先于工作台。审计可以先做，也可以后做。如果两个包在构建时互相等待，干净环境里没有能先启动的那个包，应该在执行任务前拒绝这张图。
+
+### 缓存按任务失效，依赖的变化也会传下去
+
+每次构建给包算一个任务指纹。指纹是输入内容的摘要，相同输入算出相同指纹。在本课里，输入包括：
+
+- 自己的源码、包清单，以及包内构建脚本。
+- 根清单、工作区配置、锁文件、共用构建脚本和 Node 版本。这些是课内三个任务共用的输入。
+- 构建依赖的指纹。政策的指纹变化，工作台的指纹也跟着变。
+
+只有任务指纹相同，且本地 `dist/index.mjs` 仍存在、内容摘要也吻合，才跳过构建。这里的「缓存」复用手头的产物。CI 如果要在一台干净机器上命中，还得能从缓存存储恢复产物。真实工程若在构建时读取环境变量、编译配置或外部生成文件，也要把它们加入输入。[Turborepo 构建缓存](https://turborepo.dev/docs/crafting-your-repository/caching)
+
+```text title="运行输出（第 3、4 幕节选）"
+第 3 幕：换用教学样本第 3 版政策
+  @desk/audit  命中
+  @desk/policy  执行
+  @desk/workbench  执行
+  住宿上限：每晚 710 元（travel/expense-policy 第 3 版）
+
+第 4 幕：只改审计标签
+  @desk/audit  执行
+  @desk/policy  命中
+  @desk/workbench  命中
+  住宿上限：每晚 710 元（travel/expense-policy 第 3 版）
+```
+
+课内演示在每次启动时创建独立临时工作区，随副本保留自己的 `pnpm-lock.yaml`。安装时用离线、冻结锁文件模式。锁文件记录的是依赖怎么链接；构建缓存记录的是某次构建结果能否复用。没有外部依赖，也需要把本地包声明与链接记录配套保存，才能冻结安装。
+
+## 动手写
+
+<Command title="开始练习" command="pnpm lesson start 5.2" />
+
+三包工程和单包构建脚本已备好。本节只改 `workspace/5.2/src/` 下的四个 TypeScript 文件。每一步都从仓库根目录运行 `pnpm lesson test 5.2`。起始代码能构建这份工程，但仅满足 **1 条**要求。
+
+### 第 1 步：把依赖放到包前面
+
+在 `workspace/5.2/src/plan.ts` 里替换整个 `planBuild`。传入的 `graph` 记录「包名 → 它使用的包名列表」。递归沿依赖走，某个包的依赖都安排好后，才把这个包加入 `done`。
+
+`pending` 保存当前还没走完的链。如果从链上的某个包一路走回它自己，就是一个环。不同分支共享同一个依赖时，第一次走完它就已经在 `done` 里，第二条分支会直接复用这个结果。这里利用 `Set` 保留插入顺序，返回时依赖已经排在使用方前面。
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/steps/step1/src/plan.ts" region="plan"
+```
+
+改完运行判题，应满足 **3 条**。默认样例的目录顺序恰好可构建，判题会用另一张依赖图验证你确实按依赖排过顺序。
+
+### 第 2 步：禁止政策反向依赖工作台
+
+在 `workspace/5.2/src/workspace.ts` 里替换整个 `assertBoundaries`。当前工程唯一允许的边是「工作台 → 政策」，并要求用 `workspace:*`。先检查允许的包名，再检查清单里声明的版本范围。构建入口已经在排任务前调用它。
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/steps/step2/src/workspace.ts" region="boundary"
+```
+
+改完运行判题，应满足 **5 条**。即使审计依赖政策不会成环，构建入口也应在执行任务前拒绝这条边。
+
+### 第 3 步：根据输入和现有产物决定跳过
+
+在 `workspace/5.2/src/cache.ts` 的 `node:fs` 导入里加上 `globSync`，再替换整个 `taskKey`。固定的输入路径和文本内容一起参与计算。相同内容换了路径，仍会改变输入。先排序文件路径，目录枚举先后变化时，摘要才不会白变。
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/solution/src/cache.ts" region="key"
+```
+
+在 `workspace/5.2/src/index.ts` 把文件开头的导入替换为下面七行：
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/solution/src/index.ts" lines="1-7"
+```
+
+保留 `buildWorkspace` 从开头到 `const order = planBuild(graph);` 的代码。在它下面，把原来的 `return order.map(...)` 替换成以下代码。按排好的顺序查缓存，所以构建工作台时，政策的本轮指纹已经进了 `next`。重建成功并确认产物存在后再记录当前结果。
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/solution/src/index.ts" region="build"
+```
+
+改完运行判题，应满足 **9 条**。运行 `pnpm lesson demo 5.2 --mine`，确认第二幕全命中、第三幕只重建政策和工作台、第四幕只重建审计。
+
+## 常见错误
+
+### 目录改名后，首次构建找不到政策入口
+
+任务顺序来自目录扫描顺序。名字靠前的工作台先运行，导入政策包时产物还不存在。把目录顺序换成清单依赖图的拓扑顺序。
+
+### 单独给构建计划传入循环依赖图，递归直到报错
+
+沿边递归时没有区分「正在遍历这条链」和「已经安排好」。只用一个集合很容易漏报环，或把共享依赖认成环。用 `pending` 识别回边，用 `done` 复用已经安排的任务。完整的三包构建入口会更早拒绝政策反向依赖工作台。
+
+### 政策包开始引用工作台内部文案
+
+只检查两个名字都在工作区，没检查谁可以依赖谁。对照允许方向拒绝这条边。通知文案由工作台持有，政策包只需要提供生成文案所需的数据。
+
+### 政策已改到 710 元，通知还是 650 元
+
+工作台只用自己的源码算指纹，没看到政策在构建时换了。让工作台的指纹纳入政策的本轮指纹。把全仓所有包的源码塞进每个指纹也能更新通知，但只改审计标签时会无端重建政策和工作台。
+
+### 清理或手动修改产物后仍显示命中
+
+缓存记录还在，但 `dist/index.mjs` 已经缺失或与上次生成的内容不同。命中时同时检查产物是否存在、内容摘要是否匹配。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="冷构建先执行工作台脚本，工作区已经装好，Node 却找不到政策包入口。为什么？"
+  options={['工作台没有把政策清单复制到自己的 src', '链接能找到政策包，但它导出的 dist 入口还没生成', '工作台早于政策包创建，所以包名没有映射', '锁文件应该记录构建产物的文件内容']}
+  answer={2}
+  explanation="安装属于依赖解析，链接找到的是政策包的位置。政策的 exports 指向构建文件，必须先生成它。把清单复制到工作台也不会生成该文件。"
+/>
+
+<Quiz
+  type="single"
+  question="工作台依赖政策，审计包无依赖。下列哪个计划不符合先构建依赖的要求？"
+  options={['先审计，再政策，最后工作台', '先政策，再审计，最后工作台', '先政策，再工作台，最后审计', '先工作台，再政策，最后审计']}
+  answer={4}
+  explanation="政策必须在工作台之前完成。审计与这两个包没有边，放在开头、中间或结尾都可以。"
+/>
+
+<Quiz
+  type="single"
+  question="只更新政策源码，工作台源码、清单和构建脚本都保持原样。工作台从哪项输入的变化得知需要重建？"
+  options={['政策包的任务指纹改变', '工作台源码的内容摘要改变', '审计包的任务指纹改变', '发布版本的标签已更新']}
+  answer={1}
+  explanation="政策是工作台构建时真正读取的输入。只检查工作台源码会漏掉政策变化；审计包与通知没有构建依赖。"
+/>
+
+<Quiz
+  type="single"
+  question="工作台的任务指纹与上次相同，缓存 JSON 还在，但 dist 目录已经被清除。接下来怎么做？"
+  options={['沿用上一次的命中记录，直接读取工作台入口', '修改上次的任务指纹，保留已有构建产物', '重建工作台并重新记录产物的摘要', '安装一次工作区依赖后复用原产物']}
+  answer={3}
+  explanation="日志和摘要只能验证产物，无法凭空恢复文件。这套本地机制要重新生成产物；安装只负责链接，无法恢复构建文件。"
+/>
+
+<Quiz
+  type="multi"
+  question="工作台想从政策包读取住宿上限。哪些做法保留了本节约定的包边界？"
+  options={['在工作台清单写 @desk/policy 的 workspace:* 依赖', '给政策包添加 @desk/workbench 的依赖，以便复用通知模板', '使用包名导入公开的 getPolicy', '沿相对路径直接导入政策包内部源文件']}
+  answer={[1, 3]}
+  explanation="清单声明工作台依赖政策，代码使用政策公开入口。反向依赖会让政策包带上工作台，相对路径导入虽然可能运行，却绑定了政策源码布局。"
+/>
+
+<Quiz
+  type="single"
+  question="遍历构建图时，工作台和另一个工具都依赖政策包。处理第二条分支时，政策已经在 done 里。这表示什么？"
+  options={['政策在当前递归链里，已经成环', '政策已经安排过，可以直接返回', '政策是独立包，需要移出计划', '政策的任务指纹已改变，需要再排一次']}
+  answer={2}
+  explanation="done 存放已经完成排序的包。只有访问一个还在 pending 中的包，才表示沿当前依赖链走回了它自己。"
+/>
+
+## 练习
+
+判题检查 9 条要求：
+
+- 把每个依赖排在使用它的包前，独立包也只安排一次
+- 依赖成环时拒绝生成构建计划
+- 空产物时能从公开入口读到第 2 版通知，按包名深层导入失败
+- 拒绝政策包反向依赖工作台，允许工作台依赖政策包
+- 内部依赖必须声明 workspace:*，构建前拒绝未允许的依赖方向
+- 输入和产物未变时跳过三个包，共用构建脚本更新时重建三个包
+- 只改政策版本和金额时，重建政策包与工作台，通知读到 710 元
+- 只改审计源码时，仅重建审计，工作台继续复用原通知
+- 产物缺失或内容被修改时重新执行对应的构建
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.2" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.2" />
+
+想单独试包管理器的链接和包入口，可以从仓库根目录运行下面这组命令。第一行创建一个独立目录，随后只在副本里安装和构建。主仓库的 `workspace/5.2` 只放练习代码。
+
+```bash
+desk_copy="$(mktemp -d)"
+cp -R lessons/stage-5/5-2-monorepo-boundaries/examples/workbench/. "$desk_copy/"
+(
+  cd "$desk_copy" &&
+    pnpm install --offline --frozen-lockfile --ignore-scripts &&
+    (cd packages/policy && node --run build) &&
+    (cd packages/workbench && node --run build &&
+      node --input-type=module -e "import { notice } from '@desk/workbench'; console.log(notice);")
+)
+```
+
+## 小结
+
+- 工作区链接把包名指向本地包，`exports` 为包名导入划定公开入口。
+- 依赖方向由包的职责决定。构建顺序先满足被依赖包，再执行使用方。
+- 用包自身的输入和依赖指纹决定失效范围。跳过构建前还要验证产物可以复用。
+
+## 延伸阅读
+
+- [pnpm 工作区与 workspace 协议](https://pnpm.io/workspaces#workspace-protocol-workspace)
+- [pnpm install 的离线与冻结锁文件选项](https://pnpm.io/cli/install)
+- [Node.js 的包入口与导出规则](https://nodejs.org/docs/latest-v24.x/api/packages.html#package-entry-points)
+- [Turborepo 的任务输入与产物缓存](https://turborepo.dev/docs/crafting-your-repository/caching)

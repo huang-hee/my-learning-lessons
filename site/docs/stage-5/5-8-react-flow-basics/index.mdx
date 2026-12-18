@@ -1,0 +1,219 @@
+---
+lesson: '5.8'
+language: react
+goals:
+  - 说清节点、连线、视口分别描述画布的哪一部分
+  - 写出节点、连线和视口的受控更新
+  - 判断浏览器坐标何时需要转换成流程坐标
+  - 写出一次保存和恢复整张草稿的操作
+prerequisites: []
+---
+
+## 为什么需要
+
+在差旅制度核对的工作流里，把「查阅差旅制度 v2」拖到右侧，再将它连向「确认通知草稿」。点「保存快照」后把视口放大，改一条连线，再点「恢复快照」。画面应该回到保存时的排布、连接关系和缩放位置。
+
+只存连线关系无法复原排布。只存节点位置，画布放到很大、平移很远以后，恢复的节点也可能留在屏幕外。受控画布把这三部分的当前值交给同一个 React 组件管理。
+
+本节用课内数据做一个可操作的编辑器。侧栏的引用来自 [4.20 的示例资料](/stage-4/4-20-knowledge-base-agent/)，是 `travel` 知识库中 `expense-policy` 第 2 版，住宿上限每晚 650 元。画布上的步骤只用来编排。5.9 在这个结构上加入命名端口和业务连线校验。5.10 再处理编辑历史、自动布局和持久化。
+
+## 原理
+
+### 拖动更新节点，平移更新视口
+
+画布有三组输入：
+
+- `nodes` 是节点列表。每个节点有稳定的 `id`、流程坐标 `position` 和业务数据 `data`。本课的内置节点用 `data.label` 显示文字。
+- `edges` 是连线列表。边的 `source` 和 `target` 放节点 ID。改显示文字或移动节点后，边仍指向原节点。
+- `viewport` 描述从画布哪个位置看、放多大，包含平移 `x`、`y` 和缩放 `zoom`。平移空白处时，所有节点看起来都动了，节点的流程坐标保持原值。
+
+这和受控输入框的 `value` / `onChange` 相似。React Flow 把用户动作交给回调。应用把变化应用到当前状态，再把新值传回 React Flow。保存按钮也从这三组状态取值。
+
+<Figure
+  name="stage-5/5-8-react-flow-basics/controlled-flow"
+  alt="受控画布回写循环：React Flow 画布触发交互回调，回调发出变更集、连接或新视口，应用更新 nodes、edges、viewport 并作为 props 传回画布。保存记录三项，恢复一次替换三项。"
+  caption="图 1　画布回调与受控状态的更新路径"
+/>
+
+节点与边的回调收到一批针对当前图的变更。React Flow 13 起，这批变更封装成变更集，回调通过 `changes.applyTo(current)` 得到下一份列表。一次点击可能产生选中状态变化，拖动也可能同时更新多个节点。用函数式更新接住同一轮渲染前的连续变更。[React Flow 13 迁移说明](https://reactflow.dev/learn/troubleshooting/migrate-to-v13)
+
+从一个端口接到另一个端口时，`onConnect` 收到的是连接的两端。用 `addEdge` 把这次连接放进已有边列表。连接的两端和端口都相同会被去重。差旅流程允许哪些步骤相连，是 5.9 的业务校验。[addEdge 文档](https://reactflow.dev/api-reference/utils/add-edge)
+
+`defaultViewport` 只取初始值。要让侧栏显示正在使用的视口，也能在点恢复时从外部指定视口，就传入 `viewport` 和 `onViewportChange`。回调回写的是一整组 `x`、`y`、`zoom`。[React Flow 组件的视口属性](https://reactflow.dev/api-reference/react-flow#viewport-props)
+
+### 为什么放大后备注会落在另一处
+
+点「添加备注」后再点画布空白处，事件的 `clientX`、`clientY` 是相对于浏览器内容区的像素。节点的 `position` 是图里用于布局的坐标。本课使用默认节点原点，坐标对应节点左上角。
+
+如果画布左上角在 `(180, 120)`，视口平移 `(40, -20)`，放大到 200%，点浏览器中的 `(340, 200)` 会依次经过这三组数值：
+
+```js file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/coordinates.mjs" region="coordinate-math"
+```
+
+```bash
+node lessons/stage-5/5-8-react-flow-basics/examples/coordinates.mjs
+```
+
+```text title="运行输出"
+浏览器坐标 (340, 200)
+画布内像素 (160, 80)
+流程坐标 (60, 50)
+```
+
+先减容器左上角的位置，再减视口平移，最后除以缩放。页面代码直接把事件的客户区坐标交给已初始化的实例 `screenToFlowPosition`。该方法内部已扣除容器的偏移。用 `pageX` 或手动先减画布偏移，都可能让备注离开鼠标点。[React Flow 实例的坐标方法](https://reactflow.dev/api-reference/types/react-flow-instance)
+
+### 快照和视口一起恢复
+
+这里的快照是用户点「保存快照」时记录的三组受控值，停留在当前页面。之后拖动或增删节点，会生成新的列表。快照仍引用保存时的列表，前提是列表和其中的数据始终按不可变更新。以后写节点参数编辑器时，也要复制发生变化的 `data` 对象。
+
+只保存 `nodes` 和 `edges` 时，流程结构能还原，但用户仍留在后来缩放或平移后的视野。把 `viewport` 一并恢复，就能回到保存时的视线位置。
+
+## 动手写
+
+在仓库根目录开始。起始代码有三张节点卡片、一条边、工具栏和侧栏。打开示例就能看到初始布局。需要接通的操作集中在 `workspace/5.8/src/useFlowDraft.ts`。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.8" />
+<Command step={2} title="启动自己的画布" command="pnpm lesson demo 5.8 --mine" />
+
+每一步改完，在仓库根目录运行 `pnpm lesson test 5.8`。起始代码 0 项通过。画布外壳已经引入 React Flow 的样式并给容器设了高度，三组受控值也已传入组件。
+
+### 第 1 步　接上节点与连线
+
+打开 `useFlowDraft.ts`。在 `@xyflow/react` 的导入中加上 `addEdge`。把 `const [nodes]` 改成 `const [nodes, setNodes]`，把 `const [edges]` 改成 `const [edges, setEdges]`，保持对应的初值不变。用下列代码替换 `onNodesChange`、`onEdgesChange`、`onConnect`：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step1/src/useFlowDraft.ts" region="graph"
+```
+
+拖动「② 查阅差旅制度 v2」后松手。再把它底部的圆点拖到「③ 确认通知草稿」顶部的圆点。侧栏应从 1 条边变成 2 条。点击新边并按 Delete，侧栏回到 1 条。判题应通过 3 项。
+
+### 第 2 步　接上视口与备注放置
+
+在同一文件里，把 `const [viewport]` 改成 `const [viewport, setViewport]`。在 `instance` 的声明下新增 `const nextNote = useRef(1);`。从 `onInit` 到 `place` 换成下面的写法：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step2/src/useFlowDraft.ts" region="placement"
+```
+
+实例存进 `ref` 供放置动作调用，侧栏依赖的是 `viewport` 状态。用画布上的「放大」和「缩小」，或拖空白处平移。节点、连线数量保持原值，缩放百分比和平移坐标跟着变。
+
+点「添加备注」，再点空白处。备注的左上角应落在点击位置。放置一次后退出该模式。也可以先启用放置，再按「放在画布中央」完成键盘操作。编号由 `nextNote` 递增，恢复节点列表时可以继续用新编号。判题应通过 6 项。
+
+### 第 3 步　保存并恢复快照
+
+把 `const [snapshot]` 改成 `const [snapshot, setSnapshot]`，把 `const [status]` 改成 `const [status, setStatus]`。替换 `save` 和 `restore`：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/useFlowDraft.ts" region="snapshot"
+```
+
+按以下顺序操作，观察应用状态和画布回到同一时刻：
+
+1. 接上第二条边，移动「② 查阅差旅制度 v2」，放大一次。点「保存快照」。
+2. 移动节点、删除一条边，再放一张备注。继续平移或缩放。
+3. 点「恢复快照」。备注消失，保存时的连线和位置恢复，侧栏缩放和平移的数值也回到保存时。
+
+判题应全部通过。命令末行如下：
+
+```text title="运行输出（节选）"
+全部 7 条要求都满足了。
+```
+
+## 常见错误
+
+### 连续收到两个拖动更新，前一个节点又跳回去了
+
+两次从闭包里的 `nodes` 计算，新一份会覆盖前一份。用 `setNodes((current) => changes.applyTo(current))` 把每批变更接到前一批之后。第 1 条判题在同一轮渲染前发送两批位置更新。
+
+### 连续接上两条不同的边，只留住了最后一条
+
+同一轮渲染前，两次调用 `setEdges(addEdge(connection, edges))` 会各自从旧边列表开始计算。用 `setEdges((current) => addEdge(connection, current))` 依次接上两条边。第 3 条判题在同一轮连接两条不同的边，再重复第二条，检查原有边和两条新边各保留一条。
+
+### 删除之后，原来的边仍然可见
+
+只接 `onConnect` 可以创建边，删除和选中变化从 `onEdgesChange` 进来。接上变更集的回写，第 2 条判题先检查选中、再检查移除。
+
+### 画布放大了，侧栏还是 100%
+
+只接受组件内部的缩放，或回调只写了部分字段，应用里用于保存的 `viewport` 就会和画布脱节。受控视口把完整的新值写回 state。第 4 条判题连续发送不同的平移量和缩放倍率。
+
+### 备注总落在点击点旁边
+
+原样存入 `clientX`、`clientY` 会漏掉容器与视口的变换。先自行扣容器位置再调用实例方法，则减了两次。第 5 条判题同时给画布偏移、非零平移和缩放，能区分这两种错法。
+
+### 连线恢复了，节点还在屏幕外
+
+恢复时只更新图的内容，用户仍看着后来平移到的位置。把快照里的视口也传回受控画布。第 7 条判题分别比较图和视口的保存前后值。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="把鼠标放在空白处，拖动画布向右 100 像素。假设没有其他动作，应该更新哪项数据？"
+  options={['所有节点的 position.x 都增加 100', 'viewport.x 的平移量', '每条连线的 source 和 target', 'viewport.zoom 与每个节点的尺寸']}
+  answer={2}
+  explanation="平移是视线位置变化。节点和边属于图数据，它们的流程坐标和连接关系保持原值。缩放倍率也没有变化。"
+/>
+
+<Quiz
+  type="single"
+  question="同一轮渲染前连续收到 A、B 两个节点的位置变更。每次都调用 setNodes(changes.applyTo(nodes))，使用的 nodes 来自同一轮渲染。最后可能发生什么？"
+  options={['A 移动，B 仍留在原位', 'React Flow 保证两批合并，两节点都移动', 'B 移动，A 的位置变更丢失', '两个节点都不动，等待下一次点击']}
+  answer={3}
+  explanation="第二批在旧 nodes 上应用，得到的列表保留 A 的旧位置。函数式更新让第二批接到第一批已应用的结果。"
+/>
+
+<Quiz
+  type="single"
+  question="把节点的显示文字从「查阅规则」改成「查阅差旅制度」，节点 ID 没变。已有边的源端字段该怎样改？"
+  options={['保留原来的节点 ID', '改成新的显示文字', '改成节点在列表里的下标', '替换为新的节点坐标']}
+  answer={1}
+  explanation="边的源端用稳定 ID 查找节点。显示文字和坐标都可能在编辑时改变，适合放在节点数据中。"
+/>
+
+<Quiz
+  type="single"
+  question="已取得画布实例。画布左上角在浏览器内容区的 (180, 120)，单击事件给出 clientX=340、clientY=200。传给 screenToFlowPosition 什么坐标？"
+  options={['容器相对坐标 (160, 80)', '扣除缩放后的图内坐标', '加入页面滚动量后的坐标', '事件的原始坐标 (340, 200)']}
+  answer={4}
+  explanation="screenToFlowPosition 接收事件客户区坐标，内部已经扣除容器原点，再处理视口平移和缩放。先减容器原点会重复减一次。"
+/>
+
+<Quiz
+  type="single"
+  question="点了保存后，在同一个 nodes 数组里直接把 node.position.x 改成 400。快照对象引用了保存时的数组。点恢复会怎样？"
+  options={['恢复旧位置，React 在 setState 时深复制了数组', '恢复到横坐标 400，因为快照读到同一个节点对象', '恢复旧位置，因为数组变量声明时用的是 const', '抛出异常，因为快照对象自动冻结了节点字段']}
+  answer={2}
+  explanation="快照和活跃状态此时共享数组与节点对象。直接修改会同时改变两边看到的值。按不可变方式创建新节点和列表，才能让旧快照保留原位置。"
+/>
+
+<Quiz
+  type="single"
+  question="恢复快照后，侧栏节点与连线数量已经对了，缩放仍停在恢复前的 200%。应用最可能漏了哪一步？"
+  options={['把同一份节点列表再写一遍', '按缩放倍率批量改节点的 position', '把快照的 viewport 写回视口状态', '给保存下来的连线重新生成 ID']}
+  answer={3}
+  explanation="节点和边决定图的内容，视口决定从哪里、放多大看图。恢复时写入保存的视口，就能一起还原缩放和平移。"
+/>
+
+## 练习
+
+- 拖动节点后将新位置写回节点列表
+- 删除选中的连线后将结果写回连线列表
+- 连线时保留已有边并且只添加一条同向连线
+- 平移和缩放后把三个视口字段一起写回
+- 在有偏移且已缩放的画布上按点击位置放置备注
+- 只在放置模式中添加备注并给每个备注独立 ID
+- 恢复时同时还原节点、边和保存时的视口
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.8" />
+<Command step={2} title="判题" command="pnpm lesson test 5.8" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.8" />
+
+## 小结
+
+- 节点和连线决定图的内容。视口决定用户正在看哪里、放多大。
+- 受控回写用最新列表应用变更。新连线从 `onConnect` 进入，选中和删除等变更从对应列表的回调进入。
+- 浏览器点击坐标交给 `screenToFlowPosition`，所得流程坐标写进节点位置。
+- 快照保存并恢复节点、边和视口。按不可变方式编辑才能保留原快照。
+
+## 延伸阅读
+
+- [React Flow 交互和受控画布](https://reactflow.dev/learn/concepts/adding-interactivity)
+- [React Flow 保存与恢复示例](https://reactflow.dev/examples/interaction/save-and-restore)

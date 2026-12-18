@@ -1,0 +1,250 @@
+---
+lesson: '5.6'
+language: react
+goals:
+  - 说清事件序号、录制时刻和播放时钟各自解决什么问题
+  - 写出可前后定位的历史快照，让截止时刻决定可见的回复和工具结果
+  - 写出基于实际经过时间的播放控制，支持暂停、跳转和切换速度
+  - 判断回放代码在哪里可能重复写入，并用假时钟验证播放边界
+prerequisites:
+  - '1.9'
+  - '5.5'
+---
+
+## 为什么需要
+
+同事问 Agent「住宿每晚能报多少？核对后保存一条笔记」。录制结束后，他想拖回人工确认的时刻，查清批准前的笔记里有没有写明制度出处。如果只有时间条退回，右侧仍保留最终参数和笔记编号，他会误以为审核时就看到了这些内容。
+
+本节做一个可以拖动、播放和暂停的历史记录。拖到 3.5 秒，页面还在等待确认。6.1 秒才出现确认后的参数，7.5 秒才出现保存结果。第 5.18 节的 Web 工作台会用到这种回放。这里使用本地录制样本，住宿金额和文档版本来自 [4.20 的差旅教学库](/stage-4/4-20-knowledge-base-agent/)（`travel / expense-policy / v2`）。事件沿用 Agent core 契约，样本可以断网播放。
+
+<Command step={1} title="打开参考示例" command="pnpm lesson demo 5.6" />
+
+在「差旅制度核对」里点三次「下一事件」，停在「等待人工确认」。再按两次，看到「记录工具结果」和 `note_travel_v2`。点时间线上的「等待人工确认」回退，确认前的参数重新出现，笔记编号消失。
+
+## 原理
+
+### 序号控制发生顺序，时间控制播放距离
+
+日志保留 5.5 用过的 `{ seq, run_id, type, at, data }`。两个任务都可能有第 2 条，先选 `run_id`，再按 `seq` 去重和排序。样本有一条回复片段重复投递，还把第 5 条放到了第 4 条前面。
+
+`at` 是服务端记录的绝对时刻。时间条用相对值 `offsetMs`，把按序号排序后的第一条事件放在 0 毫秒。假如序号 2 在 500 毫秒、序号 3 的时钟退到了 400 毫秒，让序号 3 沿用 500 毫秒，在同一位置按顺序应用 2、3。这样播放时间单调不减，多个事件可以共用同一落点。示例接收已正确解码的事件。生产录制需要在上游校验事件信封与载荷，缺失序号时应提醒用户历史不完整。
+
+<Figure
+  name="stage-5/5-6-run-replay/replay-prefix"
+  alt="normalizeReplay 筛选任务、去重和排序。游标为 3500 毫秒时，projectReplay 只应用第 1 到第 5 条事件，页面显示核对提示和待确认参数。第 6 到第 11 条仍留在日志里，确认后的参数、工具结果和完结状态都还未出现。"
+  caption="图 1　游标停在 3.5 秒时的事件前缀"
+/>
+
+### 同一位置应得到同一份快照
+
+`projectReplay` 从空白状态遍历时间轴，读到首条 `offsetMs > positionMs` 就停。把前面这段日志换算成任务状态、回复、工具参数与结果，叫作「投影」。
+
+- `message.delta` 按 `message_id` 追加，`message.completed` 用完整文本接替拼出来的片段。样本先结束「正在核对差旅制度。」这轮消息，再请求工具。工具完成后开始一条新消息，8999 毫秒只能看到「经核对，」，9000 毫秒才看到拼接后的完整回复。末轮消息和 `run.completed.output` 的全文一致，页面只展示一次。
+- `tool.approval_resolved` 带来确认结果和当时的参数，`tool.completed` 带来执行结果。实时执行由服务端负责处理写入，回放只从日志读取已发生的动作。
+- 确认被拒绝后，工具先显示「已拒绝」，任务恢复运行。收到 `tool.failed` 时，把错误写在对应的工具调用上。收到 `run.failed` 才显示任务失败和任务错误摘要。
+- 延续 5.5 的终态规则。任务结束时，把仍未结束的工具调用标为「已中断」，保留已经完成或失败的工具记录。回到取消前的等待确认时刻，会重新看到当时的等待状态。
+- 从 9.5 秒退回 3.5 秒时，重新从空帧计算到 3.5 秒。时间条可以一直显示总时长，快照只展示已经抵达的内容。若用户没有权限读取部分数据，服务端应先裁剪日志，浏览器里的隐藏逻辑无法执行访问控制。
+
+在仓库根目录运行：
+
+```bash
+node lessons/stage-5/5-6-run-replay/examples/inspect.mjs
+```
+
+```js file="../../../../lessons/stage-5/5-6-run-replay/examples/inspect.mjs" region="inspect"
+```
+
+```text title="运行输出"
+3500 ms | 等待确认 | 5 条 | 未记录
+7499 ms | 运行中 | 6 条 | 未记录
+7500 ms | 运行中 | 8 条 | note_travel_v2
+9500 ms | 已完成 | 11 条 | note_travel_v2
+3500 ms | 等待确认 | 5 条 | 未记录
+```
+
+7500 毫秒已经看得到工具结果，此时整个任务还在运行。最后一行回到 3500 毫秒，工具结果随着快照回退消失。
+
+### 播放游标按时钟差推进
+
+页面每 50 毫秒请求刷新一次。回调的实际间隔可能更大，按「刷新次数 × 50」计算会让播放跟着页面的忙碌程度变慢。用 `performance.now()` 得到实际经过时间，再乘当前的播放速度。[MDN：performance.now()](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)
+
+从 0 开始放，125 毫秒把 1× 改成 2×，再过 125 毫秒，位置应是 `125 × 1 + 125 × 2 = 375` 毫秒。切速度时先用旧速度算到点击时刻，再存新速度。暂停也先补上最后这一小段，然后丢掉时钟锚点。恢复时从新的时刻计时。切换录制时，页面用 `key={recording.id}` 重置播放器，旧定时器随 Effect 清理。[React：保留和重置状态](https://react.dev/learn/preserving-and-resetting-state) · [React：useEffect 清理](https://react.dev/reference/react/useEffect)
+
+## 动手写
+
+起始代码接好了录制切换和控制界面。日志未重新排序，快照内容没有重建，点击播放也不会推进游标。这四步只改 `src` 下的四个文件，组件和 Hook 已经接好。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.6" />
+
+在仓库根目录执行命令，修改 `workspace/5.6` 里的文件。起始代码满足 0 / 8 条。
+
+### 第 1 步　规范化所选任务的日志
+
+在 `src/normalizeReplay.ts` 保留类型导入，替换整个 `normalizeReplay`。重复包保留首份，排序以序号为准，用已经经过的最大相对时间兜住时钟回跳。空日志直接返回空数组。
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step1/src/normalizeReplay.ts" region="normalize"
+```
+
+判题应满足 2 / 8 条。乱序包、重复包和跨任务同号事件能正确归位，时间戳回跳不会倒置事件。
+
+### 第 2 步　重建游标之前的状态
+
+在 `src/projectReplay.ts` 首行的类型导入里加入 `RunEvent`，保留现有类型和 `emptyFrame`。替换 `projectReplay`。用 `>` 判断何时停，正好到达的事件要计入。若这一帧已经到达任务终态，再收尾当前帧中尚未结束的工具。
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="project"
+```
+
+在文件底部加入 `applyEvent`。状态只写到本轮创建的 `frame` 中，已经返回的快照和事件日志仍可复用。
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="apply"
+```
+
+紧接着添加 `ToolEvent` 类型和 `applyToolEvent`。用 `call_id` 更新工具条目，确认时替换参数，完成时补上结果。完成事件只带调用 ID 和结果，工具名来自这一帧已经应用的请求事件。
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="tools"
+```
+
+判题应满足 5 / 8 条。拖动时间条，回复、工具参数和任务状态应回到当时的值。切到「复查差旅制度」并拖到末尾，会看到「已取消」。
+
+### 第 3 步　跳到严格相邻的时间点
+
+在 `src/jump.ts` 保留类型导入，替换整个 `jump`。从 1700 毫秒往后跳应该到 2400 毫秒，往回跳到 1100 毫秒。两条事件位于同一毫秒时，把这一组视作同一落点。按钮和拖动都会调用 `player.seek`，停在新的位置。
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step3/src/jump.ts" region="jump"
+```
+
+判题应满足 6 / 8 条。分别按「下一事件」和「上一事件」，时间和快照会一起切换。
+
+### 第 4 步　按实际时间更新播放游标
+
+在 `src/playback.ts` 保留 `Player` 和 `PlayerAction`，在 `updatePlayer` 前加入 `advance`。没在播放时 `anchorMs` 是 `null`，直接返回。到达录制末尾也清掉锚点，Effect 据此停掉定时器。
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/solution/src/playback.ts" region="advance"
+```
+
+再替换 `updatePlayer`。暂停与切速度时先算到动作传入的 `nowMs`。跳转直接把位置设到目标，停在末尾再播放则回到开头。
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/solution/src/playback.ts" region="player"
+```
+
+判题应满足 8 / 8 条。用 `pnpm lesson demo 5.6 --mine` 看自己的版本。播放后暂停，再继续播放，游标应从原位置走。播放中改成 4×，到末尾应显示「重新播放」。再播一次并切到另一条记录，新的进度应停在开头。
+
+### 用假时钟检查两次刷新之间的切换
+
+判题用 Vitest 同时接管间隔定时器和 `performance.now()`。每次推进假时钟时，React 的 `act` 会在读取游标前处理触发的画面更新。
+
+```tsx file="../../../../lessons/stage-5/5-6-run-replay/tests/replay.test.tsx" region="fake-clock"
+```
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/tests/replay.test.tsx" region="speed-boundary"
+```
+
+在仓库根目录运行 `pnpm lesson test 5.6`，即可执行这段检查。125 毫秒落在第 100 和第 150 毫秒的两次刷新之间。切速时要把刚过去的 25 毫秒按 1× 算完，接下来的 125 毫秒才按 2× 算，游标应为 375 毫秒。若把测试里的切换点放在第 100 毫秒，切换正好撞上刷新，漏算两次刷新之间时间的实现也可能通过。
+
+## 常见错误
+
+### 回复里的同一句话出现两次
+
+补传把相同的 `message.delta` 带了回来。合并日志时先过滤任务，再用序号把重复包压成一条。
+
+### 确认结果出现在确认请求前
+
+只按 `at` 排序会在时钟回跳时颠倒因果顺序。按 `seq` 排列，把回跳的时间压到上一个播放位置，同一位置的事件仍按序应用。
+
+### 拖回等待确认，笔记编号还在
+
+拖动时只改了游标，却沿用了末尾的工具对象。每次从空快照应用到当前游标，后面的工具结果就不会进入这次计算。
+
+### 点击「下一事件」后游标停在原地
+
+用 `>=` 会命中当前事件。往后找严格更大的时间，往前找严格更小的时间，两条同刻事件共享一个落点。
+
+### 播放中提速，时间轴突然多走了一截
+
+把两次刷新之间的时间都乘以新速度，会给切换前的毫秒也提速。先用旧速度结算到点击时刻，再按新速度推进。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="收到 run_a 的第 3 条两次，随后又收到 run_b 的第 3 条。当前查看 run_a，应该怎样重建第 3 条？"
+  options={['按 at 合并，两任务同一毫秒只留一条', '先筛 run_a，按 seq 保留首次收到的第 3 条', '按 seq 全局去重，优先用最后收到的一条', '按到达顺序同时显示 run_a 的两条重复记录']}
+  answer={2}
+  explanation="seq 只在同一任务内唯一。全局按 seq 去重会让 run_b 的第 3 条覆盖当前任务的记录。本节先选任务，同序号只保留首份。"
+/>
+
+<Quiz
+  type="single"
+  question="第 2 条相对时间是 600 ms，第 3 条的时间戳回到 450 ms。本课游标到 600 ms 时应该应用哪些事件？"
+  options={['依次应用第 1、2、3 条', '依次应用第 1、3、2 条，保留时间戳顺序', '只应用第 1、2 条，把回跳事件当作重复包', '先应用第 1、2 条，等到 1050 ms 再应用第 3 条']}
+  answer={1}
+  explanation="序号决定顺序，回跳使第 3 条与第 2 条共享 600 ms 的位置。时间戳排序会提前应用第 3 条。"
+/>
+
+<Quiz
+  type="single"
+  question="笔记结果位于 7500 ms，游标从 9500 ms 拖回 7499 ms。怎样重建工具状态？"
+  options={['沿用末尾快照，只把工具标签改为「执行中」', '回读现在的笔记列表，把第一条笔记当成结果', '从空快照应用截止 7499 ms 的事件', '按相反顺序执行每条工具事件对应的撤销操作']}
+  answer={3}
+  explanation="重新应用事件前缀会保留工具请求与确认参数。只改标签会留下末尾快照里的笔记编号。"
+/>
+
+<Quiz
+  type="single"
+  question="事件落点是 0、300、300、700 ms，已处在 300 ms。按一次「下一事件」后怎么显示？"
+  options={['留在 300 ms，才开始显示其中较晚的一个事件', '到 301 ms，用多走的一毫秒绕过同刻事件', '留在 300 ms，但把 700 ms 的详情显示出来', '到 700 ms，保留 300 ms 的两条记录']}
+  answer={4}
+  explanation="下一事件的落点必须严格更大，700 ms 的快照包含此前前缀。301 ms 虽然略过 300，但那里还没有新事件。"
+/>
+
+<Quiz
+  type="single"
+  question="从 0 开始以 1× 播放，125 ms 时改为 2×，再播 125 ms。没到末尾时游标应该在哪？"
+  options={['375 ms，前后两段按各自倍速算', '500 ms，把切换前的时间也按 2× 结算', '250 ms，改速后的第一段仍用旧速度推进', '125 ms，等回调次数翻倍后再继续推进']}
+  answer={1}
+  explanation="先结算 125 ms，再以新倍速增加 250 ms。500 ms 的算法把已播放的那一段也重新按新速度计算了。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些观察可以直接验证回放只读和工具结果的显示边界？"
+  options={['在 7499 ms 看不到笔记编号，7500 ms 才出现', '第一次播放到末尾时总时长一栏始终没变', '回退并再次经过完成事件，网络写入调用次数仍为 0', '回放窗口顶部一直显示同一个任务标题']}
+  answer={[1, 3]}
+  explanation="事件前后 1 ms 的对照验证了显示边界，反复经过完成事件时的写入计数验证了只读。总时长和标题可以在错误实现中同样保持稳定。"
+/>
+
+## 练习
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.6" />
+
+<Command step={3} title="查看自己的效果" command="pnpm lesson demo 5.6 --mine" />
+
+判题检查这 8 条要求：
+
+1. 回放只读取选中任务并按序号去重排序
+2. 时间戳回跳时保留事件顺序并让游标时间单调
+3. 游标恰好到达事件时才显示该事件的内容
+4. 任意回退会恢复历史快照且重复经过工具结果保持只读
+5. 前后跳转落在严格相邻的事件时间
+6. 播放可暂停且恢复后不计入暂停的时间
+7. 切换倍速按各段实际时间推进并在末尾停住
+8. 拖动进度会暂停，切换任务会从新日志起点重建
+
+选做：给长日志加快照索引。每隔若干条保存一个快照，定位时从最近且不晚于目标时间的快照继续应用后续事件。用同一份日志逐个对比事件时间，两种实现投影出的回复、工具状态和终态应该一致。
+
+## 小结
+
+- 任务 ID 定位日志，序号控制应用次序，相对时间控制播放距离。
+- 游标位置决定应用哪段事件前缀，工具动作在回放中表现为只读记录。
+- 暂停和倍速切换先结算已经播放的部分，拖动和切换任务会结束当前播放。
+
+## 延伸阅读
+
+- 定时器如何随 Effect 清理。[React：useEffect](https://react.dev/reference/react/useEffect)
+- 播放时钟的单调时间与时间原点。[MDN：Performance.now()](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)
+- 用假时钟逐段推进播放器。[Vitest：vi.useFakeTimers](https://vitest.dev/api/vi#vi-usefaketimers)
+- 在断言前应用测试触发的界面更新。[React：act](https://react.dev/reference/react/act)

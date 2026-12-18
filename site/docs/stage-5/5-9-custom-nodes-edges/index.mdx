@@ -1,0 +1,213 @@
+---
+lesson: '5.9'
+language: react
+goals:
+  - 写出含多个命名输入和输出的 React Flow 节点
+  - 判断两条边是否连接同一对端口，并拒绝类型不兼容的连线
+  - 写出从目标节点查回源节点的成环检测
+  - 写出复用连线规则且失败时保留原图的批量导入
+prerequisites:
+  - '5.8'
+---
+
+## 为什么需要
+
+差旅知识库 `travel` 中，制度 `expense-policy` 第 2 版（`v2`）规定每晚住宿上限为 650 元。画布里，「读取制度」的输出是一段条款引用，「核对地区」的输入有两个，一个接条款，一个接上游核对结论。如果两条线最后都只写成 `policy → region`，后续执行器就分不清把条款交给哪个输入。
+
+核对地区的结论先流向核对金额，再流向起草通知。如果把起草通知的「复核请求」接回核对地区，两个端口的数据类型完全匹配，整个流程却排不出先后顺序。
+
+本节接着用受控画布，给端口身份、数据类型和有向依赖立约定。样例数据来自本地。5.10 会处理编辑历史和保存载入，5.11 再让流程逐步执行。
+
+<Command step={1} title="打开参考画布" command="pnpm lesson demo 5.9" />
+
+## 原理
+
+### 端口 ID 决定数据交给谁
+
+端口是节点明确声明的数据入口或出口。`Handle` 把端口放到画布上，拖线结果带四个字段。比如住宿条款接到地区检查的制度条款时，`source` 是 `policy`，`sourceHandle` 是 `excerpt`，`target` 是 `region`，`targetHandle` 是 `citation`。
+
+`Port.kind` 表示数据类型。本节的 `citation` 是条款引用，`decision` 是核对结论。端口名可以改成「报销条款」，只要稳定的 ID `excerpt` 仍在，历史连线就能找到它。不同节点可复用同一个端口 ID，比如核对地区和核对金额都有 `previous`，节点 ID 会限定查找范围。
+
+重复连线比较四个字段。只比较两端节点会误拒同一对节点之间的另一条合法连线。只比较系统分配的边 ID 会漏掉内容相同、ID 不同的连线。本节直接用四个字段生成稳定的边 ID：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/workflow.ts" region="edge-identity"
+```
+
+### 判断一条边会不会围成环
+
+候选边是 **源 → 目标**。从目标出发，只沿已有边的箭头走。能走到源，就能接上候选边回到起点。假如改成从源找目标，已有路径和新边同方向时会判错。例如已有 `A → B → C` 时，加 `A → C` 是合法的捷径，加 `C → A` 才会围成环。
+
+<Figure
+  name="stage-5/5-9-custom-nodes-edges/connection-cycle"
+  alt="已有实线从核对地区指向核对金额，再指向起草通知。虚线候选从起草通知回到核对地区。沿已有实线已经能从候选目标核对地区走回候选源起草通知，加入虚线就会成环。"
+  caption="图 1　沿已有边从候选目标走回候选源，就能确认成环"
+/>
+
+把已有边按源节点建一张下游索引，再用栈遍历可达节点。这就是深度优先搜索。记录访问过的节点可避免汇合分支反复展开，也能在遇到异常数据里的环时结束。建索引与最多扫描全图的成本随节点数和边数线性增长。
+
+### 拖线、提交和导入的检查时机
+
+拖动时，React Flow 调用 `isValidConnection` 判断候选端点能否连接。松手后，应用在更新边列表时再判一次，读取 reducer 手里当前那份列表。同一次渲染后提交两次，第二次就会看到第一次已添加的边。连接面板也派发同样的动作。
+
+导入时先解析 JSON，再检查四个字段。每通过一条就放进临时边列表，下一条连线基于这个列表检查。这会抓到只在文件内部形成的重复或环。全部通过后一次性更新画布，批次中途出错时继续显示导入前的边。
+
+在仓库根目录运行 `node lessons/stage-5/5-9-custom-nodes-edges/examples/check-links.ts`，前三幕直接调用连线校验，第四幕导入含有相同回边的一批连线：
+
+```text title="运行输出"
+第 1 幕 · 条款接到结论输入：输出与输入的数据类型不一致。
+第 2 幕 · 重复连接住宿条款：这对端口已经连接。
+第 3 幕 · 通知回连核对地区：目标节点已能沿已有连线回到源节点。
+第 4 幕 · 导入同一批连线：第 4 条连线。目标节点已能沿已有连线回到源节点。
+```
+
+## 动手写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.9" />
+
+在 `workspace/5.9` 下改文件。每步结束回仓库根目录运行 `pnpm lesson test 5.9`，也可以用 `pnpm lesson demo 5.9 --mine` 看画布。起始代码有四个节点和一条初始连线的记录，但卡片还没有端口，起始判题 0/9。
+
+### 第 1 步：用声明渲染真实端口
+
+把 `src/WorkflowCard.tsx` 全文替换为下面的代码。`workflow.ts` 里已经定义各个节点的 `data.ports`。给每个 `Handle` 传入声明中的 `id` 和 `direction`，让输出在右侧、输入在左侧。把 `nodeTypes` 定义在模块级，React Flow 渲染节点时可持续使用同一组组件定义。
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/WorkflowCard.tsx" region="workflow-card"
+```
+
+判题应满足 1/9。初始那条边接到「核对地区」的制度条款端口。试着从条款引用拖到上游结论，此时仍可以添加，修复在下一步。
+
+### 第 2 步：在连线前同时检查端口和整张图
+
+编辑 `src/rules.ts`。保留现有的导入、`Rejection` 和 `rejectionText`。在 `validateConnection` 前加入 `canReach`：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/rules.ts" region="can-reach"
+```
+
+将 `validateConnection` 完整替换为下面的实现。查端点时同时核对 ID 和方向。自环直接排除，之后检查类型和重复，最后才做遍历。
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/rules.ts" region="validate-connection"
+```
+
+起始代码中的 `App.tsx` 已把规则接入两处。画布的 `isValidConnection` 读取当前边用于预览。提交时，画布或连接面板调用 `connect`，在 reducer 更新时用 `state.edges` 再检查：
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/App.tsx" region="graph-update"
+```
+
+判题应满足 7/9。如果第 1 步试过添加错误连线，先刷新页面恢复初始画布。拖「核对地区」的结论到「核对金额」的上游结论，计数从 1 到 2。再次尝试这对端口，状态显示「这对端口已经连接。」，计数保持为 2。
+
+### 第 3 步：先在临时图中验证，再替换当前图
+
+将 `src/importEdges.ts` 全文替换为下面两段，按顺序拼接。第一段将每条输入转换为含四个字符串字段的连线请求。这里仅取端点字段，边的显示选项和标识仍由应用生成。
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/importEdges.ts" region="read-connection"
+```
+
+第二段解析 JSON 数组，从空临时边列表开始，把候选逐条交给同一个 `validateConnection`。发生错误时返回条目序号和拒绝原因。允许空数组，用它可以清空现有连线。
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/importEdges.ts" region="import-edges"
+```
+
+判题应满足 9/9。运行自己的画布，点「填入合法样例」再「校验并替换连线」，应显示「已导入 3 条连线。」。点「填入成环样例」再提交，应收到第 4 条成环的原因，当前画布保持三条合法连线。也可以直接在画布上拖「起草通知」的复核请求到「核对地区」的上游结论，观察同样的拒绝。
+
+## 常见错误
+
+### 输入端口能用作连线起点
+
+按端口名找到声明后就接受，漏查了方向。检查 `sourceHandle` 时限定 `source`，检查 `targetHandle` 时限定 `target`。节点或端口 ID 找不到时直接拒绝。
+
+### 类型不同的两个端口也能连接
+
+只检查 `Handle` 的方向和位置，没有比较两个端口的 `kind`。给连接面板选择住宿条款作为输出、上游结论作为输入，就能复现这种错误。
+
+### 同一对节点换一对端口后连不上
+
+把 `source + target` 当作边唯一标识会把多端口节点合并。判重需要两端节点 ID 和两端端口 ID，共四项。
+
+### 闭环前的一条边能连上
+
+只查已有边里有没有 `目标 → 源` 这条直连边，漏掉经过多个节点的路径。从目标用栈一直向下游查，地区 → 金额 → 通知也能被发现。
+
+### 导入报错后工作流已经变了
+
+在循环里一条一条更新画布时，前两条可能已生效，第 3 条才失败。让导入函数先返回完整的新边列表，提交失败时仍用原列表。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="把卡片上的「制度条款」改成「报销依据」。旧连线要继续命中原输入，应该保留哪个值？"
+  options={['这个输入的稳定端口 ID', '卡片上端口标签的文案', '端口在卡片中的坐标', '当前节点的显示标题']}
+  answer={1}
+  explanation="旧边保存 targetHandle，和 target 一起定位到输入端口。标签或坐标变了，连线端点仍有相同的身份。"
+/>
+
+<Quiz
+  type="single"
+  question="已有 A.out1 → B.in1，现拖 A.out1 → B.in2，且两个端口方向、类型兼容。按本节规则怎么处理？"
+  options={['拒绝，因为 A 和 B 已经相连', '拒绝，因为 out1 在画布上已连过一次', '允许，因为这是不同的端口组合', '先删除原连线，把 out1 移到第二个输入']}
+  answer={3}
+  explanation="目标端口不同，四元组不同。已有 A → B 和候选是同方向，单凭这条已有边不会构成从 B 返回 A 的路径。"
+/>
+
+<Quiz
+  type="single"
+  question="已有 A → B → C → D。输入和输出都匹配。哪根候选边加入时会成环？"
+  options={['A → C', 'B → D', 'A → D', 'D → B']}
+  answer={4}
+  explanation="候选的目标 B 已能经 C 到达源 D，接上 D → B 闭环。A → D 只是给正向路径增加一条捷径。"
+/>
+
+<Quiz
+  type="single"
+  question="拖线预览检查已通过。两个添加动作在同一次渲染后连续提交，为何 reducer 要重查第二个动作？"
+  options={['重新读取 DOM 中端口的颜色', '使用已包含第一个动作的当前边列表', '刷新节点尺寸才能重新生成端口 ID', '按边 ID 的字符长度处理冲突']}
+  answer={2}
+  explanation="预览用的是它运行那刻的边。reducer 顺序处理动作，第二次检查能看到第一次已添加的边。"
+/>
+
+<Quiz
+  type="multi"
+  question="用户粘贴一批要替换当前图的连线。哪些处理可以保证文件有坏边时仍保留当前图？"
+  options={['先用临时列表记录这批已通过的边', '每条合法边立即追加到画布', '全通过时一次性替换画布的边', '始终只对着导入前的边检查']}
+  answer={[1, 3]}
+  explanation="在临时列表内能看到同一批此前的合法边。始终用旧图会漏掉批内的冲突，也可能被将要移除的旧边干扰。"
+/>
+
+<Quiz
+  type="single"
+  question="导入对象里有 sourceHandle: null，而这个节点目前只有一个输出。按本节输入契约怎么做？"
+  options={['拒绝这条记录并反馈条目位置', '用节点标题作为输出端口的 ID', '挑唯一的输出端口补上空字段', '默认为符合目标端口类型的第一个输出']}
+  answer={1}
+  explanation="连线完全由四个字符串字段标识。静默补端口可能把旧文件的数据接到语义已变化的输出，应该由发出文件的一方明确端点。"
+/>
+
+## 练习
+
+实现三步后运行判题。判题检查 9 条要求：
+
+1. 画布按名称和方向呈现各个节点端口
+2. 拒绝不存在的节点、缺失端口或反向端口
+3. 只允许数据类型相同的输出和输入相连
+4. 按两端节点和端口判重
+5. 拒绝方向和类型都正确的自环
+6. 沿目标的下游查找源节点，拒绝间接成环
+7. 画布拖线与连接面板都只提交合法连线
+8. 导入先读取完整端口字段，再逐条检查候选图
+9. 合法导入替换整批连线，坏批次保留当前画布
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.9" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.9" />
+
+<Command step={3} title="查看自己的画布" command="pnpm lesson demo 5.9 --mine" />
+
+## 小结
+
+- 命名端口让边明确指向数据的输入和输出。边的业务身份由两个节点 ID 和两个端口 ID 决定。
+- 遍历现有有向边，检查候选目标能否回到候选源。
+- 交互预览和实际写入都复用同一规则。导入用临时图逐条检查，整批通过才提交。
+
+## 延伸阅读
+
+- [React Flow 的命名端口和多端口示例](https://reactflow.dev/learn/customization/handles)
+- [React Flow 的连线事件与候选校验回调](https://reactflow.dev/api-reference/react-flow)
+- [React Flow 的成环检查示例](https://reactflow.dev/examples/interaction/prevent-cycles)

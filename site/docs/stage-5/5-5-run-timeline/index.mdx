@@ -1,0 +1,259 @@
+---
+lesson: '5.5'
+language: react
+goals:
+  - 说清事件序号、工具调用标识和 React 列表键分别解决什么问题
+  - 写出能按任务隔离、按序处理并去重的时间线
+  - 判断执行中、等待确认和结束后各段耗时怎么计算
+  - 写出可以用键盘折叠且保留同一任务视图状态的时间线
+prerequisites:
+  - '1.9'
+  - '1.11'
+  - '2.19'
+---
+
+## 为什么需要
+
+[4.20 的差旅制度](/stage-4/4-20-knowledge-base-agent/) `travel/expense-policy` 第 2 版写着住宿每晚最多 650 元。Agent 用计算器算两晚的上限，接着请求保存一条核对笔记。用户等了两秒，页面却只写着「处理中」。不知道这两秒花在算金额，还是花在等自己确认。
+
+一条「人工确认」行应出现在发起写入的工具下面，展开就能看到它的状态和耗时。用户点取消，页面要继续保留已经完成的计算，并注明未结束的工作已中断。连接重建时，服务端可能补发旧事件，用户也可能已切到另一个任务。这两种情况都不能制造多余的行或把甲的记录放到乙下面。
+
+本节把收到的事件转换成一棵可折叠的树。5.6 会用同样的思路，把某个时间点之前的事件做成可定位的回放。
+
+## 原理
+
+### 用三个层次的标识关联事件
+
+沿用 [2.19 的 Agent 服务](/stage-2/2-19-agent-core-node/)。SSE 的 `data` 里有 `run_id`、`seq`、`type`、`at` 和带类型的 `data`，本节用现成的 `AgentEvent` 表达这两个层次。示例中的 `calculator`、`save_note`、`slow_task` 和载荷遵循服务契约，事件和时间是本地教学样本。按钮只向页面递交样本，不会发 HTTP 请求或写入真实笔记。
+
+| 标识 | 在时间线里用来做什么 |
+| --- | --- |
+| `run_id` | 选出同一任务的事件，标识根节点 |
+| `seq` | 在任务内去重、重建事件顺序 |
+| `data.call_id` | 把一次工具调用的请求、审批、结果或失败接在一起 |
+
+先筛任务，再去重，再按序号处理。两个任务都有 `seq: 1`。先全局丢掉第二个序号 1，再筛任务，可能恰好丢掉选中任务的起点。一个任务里也能用两次 `calculator`，因此工具行用 `call_id`。审批有自己的行，键取 `tool.approval_required` 当时的 `seq`。
+
+现有事件没有通用的 `parent_id`，也没有模型调用开始事件可拿来建立一层模型步骤。这里的嵌套关系是页面的解释：任务里面有本次各工具调用，工具里面有它等待的人工确认。消息事件仍留在原日志里，时间线不逐片加行。示例函数接收已交付的事件数组，排序可以重建其中的既有顺序；发现缺失事件后如何按游标续传，见 [1.11](/stage-1/1-11-stream-resume/)。
+
+### 耗时从哪一刻开始，在哪里停住
+
+<Figure
+  name="stage-5/5-5-run-timeline/approval-span"
+  alt="600 毫秒请求 save_note，750 毫秒开始等待确认，2250 毫秒收到决定，2600 毫秒工具结束。工具行包含确认行。工具耗时 2000 毫秒，确认耗时 1500 毫秒已经包含在工具耗时内。"
+  caption="图 1　同一工具的审批等待和工具耗时"
+/>
+
+起点和终点都用事件的 `at`。工具行从 `tool.requested` 到工具完成或失败，包含校验和审批等待，本节能算出这段总经过时间。人工确认从 `tool.approval_required` 到 `tool.approval_resolved`，它的耗时已经含在工具行里。任务执行耗时从 `run.started` 算到终态，包括模型生成和人工确认。开始前的排队时间不计入。
+
+只要还没有结束事件，就用页面传入的 `nowMs` 暂时算到此刻。函数不读系统时钟，拿同一份输入和时刻就重现同一个结果。真实页面的取样时钟需要与服务器时间基准对齐。演示用固定时钟，「再等 500 ms」只推进取样位置，不会收到新事件。若取样时刻比开始早，界面把结果压到零。任务可能在启动前就被取消，此时起点未知，耗时显示「—」。
+
+`tool.approval_resolved` 结束等待阶段。无论同意还是拒绝，任务和工具都离开等待状态。拒绝后，工具行先显示「执行中」，收到服务发出的 `tool.failed` 才显示「失败」。工具失败也可能只是给模型返回一个错误，任务可以继续。收到 `run.completed`、`run.failed` 或 `run.cancelled` 才结束任务。终态后停止解释事件，画面上仍开启的行统一在终态时刻封口并标为「已中断」，已经落下结果的行保留原状。
+
+下面的脚本把两批相同的事件和另一任务的事件混在一起，再对照完成与取消。它跑的就是页面调用的函数。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/compare.ts" region="compare"
+```
+
+```bash
+node lessons/stage-5/5-5-run-timeline/examples/compare.ts
+```
+
+```text title="运行输出"
+重复与跨任务投递：14 个事件，2 条工具行
+取样中：任务 1250 ms，笔记 650 ms，确认 500 ms（waiting）
+已完成：任务 3000 ms，笔记 2000 ms，确认 1500 ms（approved）
+已取消：任务 900 ms，笔记 700 ms，确认 550 ms（interrupted）
+```
+
+### 折叠由视图自己保存
+
+同一工具收到新事件时，React 应继续复用原来的工具组件，折叠状态跟随该调用。点开另一个任务时，时间线根节点用新 `run.id` 作键，重建它下面的视图；另一任务恰巧用相同 `call_id` 也会按默认状态展开。本课的切换规则是重新进入任务时恢复默认展开，样本递交进度仍按任务保留。
+
+折叠控制用原生按钮。按钮的 `aria-expanded` 表示现在是否展开，`aria-controls` 指向被控制的容器。隐藏容器使用 `hidden`，子组件仍挂载，因此折叠整个任务再打开，工具自己的折叠状态还在。
+
+## 动手写
+
+<Command step={1} title="生成练习目录" command="pnpm lesson start 5.5" />
+
+在 `workspace/5.5/src` 里改代码。起始代码已有事件类型、样本递交、取样时钟、样式和静态列表。先判题会满足 1 条。每一步完成都可以从仓库根目录再次运行 `pnpm lesson test 5.5`。
+
+### 第 1 步 · 生成任务和工具行
+
+打开 `timeline.ts`，替换开头两行导入，保留已有的 `emptyTimeline`。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="imports"
+```
+
+在 `emptyTimeline` 下面依次增加这些函数。先用 `orderedEvents` 筛选、去重并排序；`filter` 给出了新数组，排序不会修改来包。然后用 `newTool` 初始化单条工具行。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="ordered"
+```
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="new-tool"
+```
+
+增加 `applyToolEvent` 和 `applyRunEvent`。工具结果要先用 `call_id` 找到在处理这份输入期间创建的工具行。任务和工具处理各自的事件，本步先跳过审批事件。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="tool-events"
+```
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="run-events"
+```
+
+增加 `finishTool`，用任务终态关闭仍开放的工具。耗时由起始代码中的 `duration` 计算。用本步代码替换原有的 `buildTimeline`，把这些操作串起来。对象和 Map 都由本次调用创建，对它们就地更新不会修改入参。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="finish-tool"
+```
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="project"
+```
+
+判题应满足 5 条。用 `pnpm lesson demo 5.5 --mine` 打开页面，新建的两条工具行应各有自己的耗时。点击「重放已收事件」，递交条数增加，工具行数不变。
+
+### 第 2 步 · 在工具下挂确认阶段
+
+继续在 `timeline.ts` 修改。先把 `applyToolEvent` 换成下面的版本，再在它下面新增 `applyApproval`。审批申请创建子行，决定只关闭工具里面尚在等待的审批行。审批处于等待时，工具也显示「等待确认」。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="tool-events"
+```
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="approvals"
+```
+
+接着替换 `finishTool` 和 `buildTimeline`。工具封口时也结束仍未得到决定的审批，保留已做出的决定。遍历完后，只在任务仍为执行中且某个工具在等待时，将根行显示成「等待确认」。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="finish-tool"
+```
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="project"
+```
+
+判题应满足 7 条。默认样本停在「等待确认」。点「收下一条事件」，确认行变成「已同意」，工具行变成「执行中」。点左侧「取消住宿核对」，工具与审批应分别显示「已中断」。
+
+### 第 3 步 · 给有内容的行加折叠按钮
+
+打开 `TimelinePanel.tsx`。替换从 `react` 导入的那一行，其他导入和 `Metrics` 保留。在 `Metrics` 与原来的 `TimelinePanel` 之间加入 `Disclosure` 与 `ToolRow`。每个 `Disclosure` 持有自己的开关。`useId` 关联按钮和容器，列表键继续从业务数据取。
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="ui-import"
+```
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="disclosure"
+```
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="tool-row"
+```
+
+用下面这段替换原来的 `TimelinePanel`。现成的 `App.tsx` 已在渲染它时给了 `key={run.id}`。
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="timeline-panel"
+```
+
+判题应满足 8 条。用 Tab 找到 `save_note` 的按钮，按 Enter 折叠。先重放再递交下一条事件，该行仍保持折叠。合上再打开「任务执行」，工具行保持折叠。切到「取消住宿核对」，那里的 `save_note` 默认展开。
+
+## 常见错误
+
+### 切到新任务后，新任务缺少开头几条记录
+
+只按 `seq` 全局去重，后做任务筛选，会误丢序号相同的事件。先保留当前 `run_id` 的事件，再按序号去重和排序。
+
+### 调用两次计算器，界面只有一行
+
+工具名称会复用。按名称存 Map 或找结果，会把两次调用合在一起。用 `call_id` 找到各自的请求。
+
+### 用户点了同意，工具马上变成「已完成」
+
+审批决定只结束等待，工具仍要等结果事件。先关闭确认行，再在工具结果到达后关闭工具行。
+
+### 任务已取消，确认行上的数字还在往上跳
+
+没有收到审批决定并不表示继续等待。以任务终态时间关闭仍开放的工具和确认行。已结束的行以自己的结束时刻为准。
+
+### 折叠笔记后切任务，另一条同名笔记也被折叠
+
+根视图在同一位置又没有任务键时，React 可能复用原来的折叠状态。用 `run.id` 作为根视图的键让切换后重新初始化，用 `call_id` 在同一个任务内保留工具视图身份。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="任务乙的 seq 1 先到，任务甲的 seq 1 随后到。页面正在看甲，应该保留哪个？"
+  options={['保留乙，因为先到的序号才有效', '保留甲，因为先按任务取事件', '两个都忽略，等到序号更大', '用乙补上甲，避免起点缺失']}
+  answer={2}
+  explanation="序号只在单任务内唯一。先用 run_id 取甲的事件，再按 seq 去重。乙先到只描述网络到达顺序，与甲的起点无关。"
+/>
+
+<Quiz
+  type="single"
+  question="同一个任务先算两晚住宿，又算一晚住宿，两次工具名都是 calculator。哪个字段把每份结果接回对应请求？"
+  options={['工具名 name', '参数里的 expression', '事件发生时刻 at', '调用标识 call_id']}
+  answer={4}
+  explanation="服务为每次工具调用生成 call_id，并在后续工具事件里回传。相同名称和参数都可能重复出现。"
+/>
+
+<Quiz
+  type="single"
+  question="600 ms 请求工具，750 ms 开始等确认，2250 ms 收到同意，2600 ms 工具完成。工具行与确认行各显示多久？"
+  options={['2000 ms 与 1500 ms', '3500 ms 与 1500 ms', '1650 ms 与 1500 ms', '2000 ms 与 350 ms']}
+  answer={1}
+  explanation="工具耗时是 2600−600，确认耗时是 2250−750。确认在工具时间段内，再累加会重复计算。"
+/>
+
+<Quiz
+  type="single"
+  question="用户刚同意保存，但还没收到工具结果。时间线应该怎么显示？"
+  options={['工具已完成，确认已同意', '工具仍等待确认，确认已完成', '工具执行中，确认已同意', '工具已中断，确认仍等待']}
+  answer={3}
+  explanation="收到同意只证明有决定了，完成还要等 tool.completed。现在仍看不到工具结果。"
+/>
+
+<Quiz
+  type="single"
+  question="任务执行中，计算器已完成，笔记在等待确认。随后收到 run.cancelled。两条工具行如何显示？"
+  options={['计算器已完成，笔记已中断', '计算器与笔记都改成已中断', '计算器已完成，笔记继续等待', '计算器与笔记都改成已取消']}
+  answer={1}
+  explanation="任务终态关掉仍未结束的笔记及其审批，计算器已经有明确结果，不能被覆盖。"
+/>
+
+<Quiz
+  type="multi"
+  question="任务和工具都能折叠。哪些做法能让状态在更新时保持一致？"
+  options={['在单个任务内以 call_id 给工具行加键', '工具收到新事件时改用该事件的 seq 作键', '用 hidden 隐藏内容，保留子组件的开关', '按工具标题共享一份折叠开关']}
+  answer={[1, 3]}
+  explanation="工具组件身份由 call_id 稳定下来，hidden 隐藏内容但保留局部状态。每次更换成新事件的 seq 会重新挂载工具，破坏已有折叠状态。"
+/>
+
+## 练习
+
+实现 `workspace/5.5/src/timeline.ts` 的事件投影和 `TimelinePanel.tsx` 的折叠。判题检查 8 条：
+
+- 没有事件时显示等待开始且没有耗时
+- 不同任务的同编号事件和同标识工具互不污染
+- 重复投递不增加执行行且同名调用各有一行
+- 进行中随取样时钟变化而已结束的耗时固定
+- 按任务终态停止更新并保留已发生的工具结果
+- 确认阶段嵌在对应工具内且决定只结束确认阶段
+- 取消时仍开放的工具和确认阶段标记中断并冻结耗时
+- 键盘可独立折叠各层且接收事件和切换任务不串状态
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.5" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.5" />
+
+## 小结
+
+- `run_id` 隔离任务，`seq` 排序去重，`call_id` 关联一次工具调用。
+- 已结束的跨度只看事件时间，开放跨度随取样时刻增长。任务终态会封住仍开放的行。
+- 事件推进事实，局部视图状态决定展开。稳定的工具键保留同一任务内的视图状态。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'React 文档 · 保留和重置状态', href: 'https://react.dev/learn/preserving-and-resetting-state' },
+    { title: 'React 文档 · useId', href: 'https://react.dev/reference/react/useId' },
+    { title: 'W3C · 展开与折叠的可访问性模式', href: 'https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/' },
+  ]}
+/>

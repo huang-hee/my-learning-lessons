@@ -1,0 +1,220 @@
+---
+lesson: '5.13'
+language: react
+goals:
+  - 写出只在光标处识别独立查询词的提及和斜杠菜单
+  - 说清可见的引用名称、文档身份和编辑器草稿各自保留哪些数据
+  - 判断回车、方向键和粘贴应由输入法、菜单还是编辑器处理
+prerequisites:
+  - '1.7'
+  - '4.20'
+---
+
+## 为什么需要
+
+在差旅工作台输入「按 @差旅制度 v2 核对住宿上限」时，页面要知道你选中了差旅知识库里哪一版制度。把文字交给正则去猜身份，会把手打或粘贴的同名文字也当作引用。到了查证环节，原本输入的草稿还可能指向错误的版本。
+
+本节把 [1.7 的对话输入](/stage-1/1-7-minimal-chat/)扩展为 Lexical 编辑器。输入 `@` 选择文档版本，输入 `/` 插入提问模板。预览里可以看到正文和引用分别是什么。演示沿用 [4.20 的差旅知识库](/stage-4/4-20-knowledge-base-agent/)样本，差旅制度第 2 版的住宿上限是每晚 650 元。请求预览是本节的教学结构，所有操作都在本页完成。5.18 实战会把提问和依据回读接到工作台里。
+
+<Command title="打开 Lexical 演示" command="pnpm lesson demo 5.13" />
+
+1. 输入 `/`，按回车选择「核对住宿标准」。在模板前空出一格，键入 `@`，选择「差旅制度 v2」。
+2. 点「预览请求」，引用文档列表显示 `travel / expense-policy / v2`。展开「查看请求 JSON」，在 `text` 里可以看到标签，在 `documents` 里可以看到 `{ "kbId": "travel", "docId": "expense-policy", "version": 2 }`。
+3. 点「保存草稿」→「清空」→「恢复草稿」。引用重新显示为绿色标签，再次预览仍得到同一版本。
+4. 清空编辑器，把同样的标签 `@差旅制度 v2` 作为网页文字粘贴回来。预览仍能看到文字，引用文档变为空。
+
+## 原理
+
+### 一份编辑器状态，两种输出
+
+<Figure
+  name="stage-5/5-13-lexical-input/editor-boundary"
+  alt="上方是 Lexical EditorState，含普通文字和文档引用节点。左侧保存草稿时调用 toJSON，保留可见文字、节点类型和引用 ID，可通过 parseEditorState 恢复节点。右侧预览请求时读取状态，提取正文以及引用的知识库、文档 ID 和版本。"
+  caption="图 1　编辑器草稿保留可编辑结构，请求只使用业务字段"
+/>
+
+Lexical 用 `EditorState` 管理节点树与当前选区。React 可以显示建议列表和预览结果，编辑区的内容则由 Lexical 自己同步到 DOM。读取节点与选区放在 `editorState.read` 中，修改节点放在 `editor.update` 或命令回调中。光标、浏览器选区和节点树因此能一起参与编辑。把每次输入拼成一段 HTML 再重新渲染，会让选区和输入法组合态更难维持。
+
+点「保存草稿」时，序列化的是节点树。读取时先用 `parseEditorState` 解析，再用 `setEditorState` 装回编辑器。这个快照保存在页面内存，刷新后清空。它能恢复文字和引用，光标位置需要另行保存。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/App.tsx" region="draft"
+```
+
+`@` 产生的节点里有两样数据。可见文本供人阅读，节点状态里的 `refId` 供程序识别。这里 `expense-policy/2` 是本节差旅样本目录里的选项 ID。预览根据它查到三元组 `kbId`、`docId`、`version`，同一引用出现多次也只产生一组业务字段。换到真实系统后，服务端还要按调用者权限校验这些标识。斜杠选项只插入提问模板。
+
+### 菜单由光标与当前查询决定
+
+在 `ops@team` 的中间移动光标时，菜单保持关闭。输入 `请核对 @差旅` 时，光标前有以空白开始的独立查询词，所以显示两个制度版本。DOM 焦点留在编辑区，编辑区的 `aria-activedescendant` 指向当前高亮选项的 ID。列表项通过 `aria-selected` 标记自己是否被选中。
+
+本节把位置记为节点键加上该节点内的起止偏移。选择建议时，再读一次当前光标重新得到查询。如果用户已经离开原位置，这个旧建议就失效。仍然有效时，先选中查询词，再插入文档节点或普通文本。光标两侧其它文字继续留在原处。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/edit.ts" region="replace"
+```
+
+### 同一个按键有三种去处
+
+拼音输入法有一段组合期，即用户正在把按下的字母转成汉字。这个阶段，方向键可能用于切候选，回车可能用于确认候选。Lexical 在自己的组合期会跳过快捷键分发，本节再用原始键盘事件的 `isComposing` 判断，并兼容上报 `keyCode === 229` 的事件。高优先级处理器返回 `true` 截止 Lexical 后续处理，同时保留浏览器对输入法的默认行为。
+
+普通回车按下面的顺序处理。菜单打开时只确认高亮选项。菜单关闭时生成本机预览。带 Shift 的回车交给 Lexical 换行。接受菜单选项或预览时阻止普通回车的默认行为，避免多插入一行。
+
+粘贴和逐字键入也走不同路径。粘贴只采用 `text/plain`，按当前选区插入，并把 CRLF、CR 统一成 LF。同名标签或其它剪贴板表示不会带入引用。粘贴标记 `PASTE_TAG` 还让菜单可以暂时忽略这次更新产生的触发词，接下来继续键入就重新匹配。
+
+## 动手写
+
+先在仓库根目录运行 `pnpm lesson start 5.13`，再到 `workspace/5.13/src` 修改。起始代码已经包含编辑器、选项数据、菜单控制器和教学界面。每步之后在仓库根目录运行 `pnpm lesson test 5.13`，也可以用 `pnpm lesson demo 5.13 --mine` 操作当前代码。
+
+### 第一步：从光标读出查询词
+
+修改 `trigger.ts`。保留 `Trigger` 类型和 `sameTrigger`，替换文件顶部的两个 import。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/trigger.ts" lines="1-2"
+```
+
+用以下实现替换 `$getTrigger`。先排除范围选择、非文本选区和引用节点，再从光标向左匹配独立词。光标右侧如果仍在词内，菜单就保持关闭。正则允许汉字等 Unicode 字母，本例用显示名称过滤两个菜单。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/trigger.ts" region="trigger"
+```
+
+运行判题应满足 **4 条**。用 `/` 找模板，再输入 `ops@team` 检查词中间不会触发。此时 `@` 菜单能插入可见文字，预览里的引用仍为空。
+
+### 第二步：给选中的文档保留身份
+
+分三段替换整个 `reference.ts`。先写下列导入。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/reference.ts" lines="1-11"
+```
+
+注册 `ReferenceNode`。它是带 `refId` 的文本节点，使用 token 模式，把引用当成一个编辑单元。节点声明的状态会参与 JSON 序列化，起始页面已将 `referenceNodes` 交给 Lexical。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/reference.ts" region="reference-node"
+```
+
+接着加上 `$readRequest`。先从引用节点取 ID，再从教学目录读取对应的业务字段。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/reference.ts" region="request"
+```
+
+运行判题应满足 **6 条**。在页面用 `@` 按方向键选 v1，点保存、清空、恢复，最后预览。引用文档列表应出现 `travel / expense-policy / v1`，请求 JSON 中的 `version` 仍为 `1`。
+
+### 第三步：让输入法先接键盘，只接收纯文本剪贴板数据
+
+分两段替换整个 `inputPolicy.ts`。以下是导入。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/inputPolicy.ts" lines="1-10"
+```
+
+接着实现 `composingKey` 和 `registerInputPolicy`。先在高优先级键盘命令检查组合态，再控制粘贴。纯文本为空时直接结束这次粘贴，编辑区保留原内容。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/inputPolicy.ts" region="input-policy"
+```
+
+运行判题应满足 **全部 8 条**。可以切到中文拼音输入法，在编辑区输入拼音后按方向键和回车选字，观察请求预览保持原样，退出候选后再用普通回车预览。自动判题覆盖了组合态按键事件，候选窗和平台输入法行为通过上述操作观察。
+
+```text title="运行输出（节选）"
+  ✓ 中文输入法正在选字时，按键交给输入法
+  ✓ 粘贴以纯文本替换所选内容，保留换行并且不附带引用
+  ✓ 直接粘贴触发词不会弹出建议，随后键入仍可匹配
+
+全部 8 条要求都满足了。
+```
+
+## 常见错误
+
+**在邮箱地址里也弹出 @ 提及。** 查询从整个文本查找最后一个 `@` 时会匹配邮箱。先判断光标是折叠的文本选区，再限定查询词出现在行首或空白后。
+
+**确认模板时同时生成了预览。** 同一个回车触发了选项和提交两个处理器。先根据菜单是否打开决定由谁消费，并拦下普通回车的默认行为。
+
+**手打标签也带出了文档 ID。** 从文案做字符串匹配会把普通文字升级为实体。只从注册过的引用节点读出 `refId`。
+
+**输入法选字时提前提交。** 只检查键名 `Enter` 会把输入法的确认键当成应用快捷键。先让组合期按键留给输入法，再进入菜单或预览逻辑。
+
+**粘贴带进了剪贴板里的 URI。** 纯文本为空时继续读其它 MIME 类型会改变用户贴进编辑区的内容。本节只读 `text/plain`，保留选区原内容。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="用户手打了正确的 @差旅制度 v2 标签，预览中的 documents 应该是什么？"
+  options={['包含 v2，因为标签与选项同名', '空数组，手打文字没有引用节点', '包含 v1，先选列表中的历史版本', '由浏览器从文字样式里推断版本']}
+  answer={2}
+  explanation="正文仍包含手打标签。只有从菜单插入的引用节点携带 refId，同名字符串无法证明用户选中了哪一版。"
+/>
+
+<Quiz
+  type="single"
+  question="菜单显示时，用户按下组合期的 Enter，此时应当发生什么？"
+  options={['保留输入法处理权，由输入法确认候选', '先确认菜单候选，再让输入法提交汉字', '关闭菜单，把当前拼音作为草稿发出', '只插入一个换行，保留菜单高亮']}
+  answer={1}
+  explanation="组合期的回车归输入法。应用若先确认菜单，可能改变选区或插入节点，干扰输入法继续提交文字。"
+/>
+
+<Quiz
+  type="single"
+  question="有一个草稿只存 text 字段。恢复后文字完整，但引用列表为空。草稿应该存什么？"
+  options={['编辑区的全部 CSS 样式和隐藏属性', '预览字符串，再额外采样光标位置', 'Lexical 节点树的 JSON 和引用节点状态', '菜单里最近选中的版本号及高亮序号']}
+  answer={3}
+  explanation="恢复编辑能力需要节点树。业务请求里的正文属于其他用途，推不出文档节点原来位于哪里。"
+/>
+
+<Quiz
+  type="single"
+  question="选择建议前光标已经移动到另一段。为什么点击处理器还要重新读取当前选区？"
+  options={['确保菜单顺序每次都从最后一项开始', '重算列表布局以免窄屏滚动', '按当前鼠标位置拼接完整的草稿', '旧建议可能已失效，不能再替换原区间']}
+  answer={4}
+  explanation="菜单渲染后还可能发生选区变化。确认时验证查询范围能避免在另一个位置插入或替换文字。"
+/>
+
+<Quiz
+  type="single"
+  question="剪贴板提供了 HTML 和 URI 表示，text/plain 没有内容。本节的编辑区怎样处理？"
+  options={['取 URI 当作文本插入，减少丢失数据', '原内容保留，等待用户提供纯文本', '导入 HTML，再从 DOM 读真实标签', '优先读取 HTML，只有空选区才读 URI']}
+  answer={2}
+  explanation="本节的边界只接收 text/plain。HTML 与 URI 表示即便存在也不会进入草稿，更不会凭外观变成引用。"
+/>
+
+<Quiz
+  type="single"
+  question="用户选择了 v2，之后服务新增 v3。预览请求中的文档版本应取哪一个？"
+  options={['仍然是 v2，引用记录了选择时的版本', '自动替换成 v3，跟着目录最新版本走', '丢弃版本号，之后由查询接口补全', '同时送 v2 和 v3，让模型决定读哪一版']}
+  answer={1}
+  explanation="保留选中的版本才能回读当时的依据。失去版本后，即便文档 ID 相同，也可能读到不同的住宿上限。"
+/>
+
+## 练习
+
+在 `workspace/5.13/src` 按三步完成编辑器行为。判题会检查以下要求。
+
+- 仅在光标处的独立查询词打开对应建议
+- 可用方向键和点击选择建议，选项确认与请求预览分开
+- Escape 关闭建议并保留文字，Shift 加回车换行
+- 真实引用携带版本标识，手打相同文字仍是正文
+- 保存和恢复草稿后保留正文及引用版本
+- 中文输入法正在选字时，按键交给输入法
+- 粘贴以纯文本替换所选内容，保留换行并且不附带引用
+- 直接粘贴触发词不会弹出建议，随后键入仍可匹配
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.13" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.13" />
+
+<Command step={3} title="查看参考答案" command="pnpm lesson demo 5.13" />
+
+选做题：将草稿保存到浏览器存储，允许刷新后恢复。遇到无法解析的草稿时，保留现在的编辑内容，并在页面提示用户。
+
+## 小结
+
+- Lexical 保存编辑器状态，React 管理建议列表和请求预览。
+- 提及节点同时保存可见标签和业务身份。保存草稿和生成请求需要各自的数据结构。
+- 组合期键盘事件交给输入法，普通按键再根据菜单和修饰键分流。粘贴只接收纯文本。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Lexical · Editor State', href: 'https://lexical.dev/docs/concepts/editor-state' },
+    { title: 'Lexical · Commands', href: 'https://lexical.dev/docs/concepts/commands' },
+    { title: 'Lexical · NodeState', href: 'https://lexical.dev/docs/concepts/node-state' },
+    { title: 'MDN · KeyboardEvent.isComposing', href: 'https://developer.mozilla.org/en-US/docs/Web/API/KeyboardEvent/isComposing' },
+    { title: 'WAI-ARIA APG · Combobox Pattern', href: 'https://www.w3.org/WAI/ARIA/apg/patterns/combobox/' },
+  ]}
+/>

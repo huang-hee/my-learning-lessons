@@ -1,0 +1,232 @@
+---
+lesson: '5.10'
+language: react
+goals:
+  - 说清拖动预览与一次可撤销编辑的提交边界
+  - 写出保持原图、重映射端口连线的子图复制
+  - 写出根据前置依赖分列的自动布局
+  - 判断一份快照何时能安全替换当前工作流
+prerequisites:
+  - '5.8'
+  - '5.9'
+---
+
+## 为什么需要
+
+把「核对金额」拖到「核对地区」同一行，手滑了就点一下撤销。如果每次鼠标移动都进历史，撤销十几次还在半路。再选中「核对地区」和「核对金额」复制一份，用来对比两条分支。如果新连线含着原节点的 ID，画布上看似多了两个步骤，依赖关系却还接在原图上。
+
+这一节沿用 5.8 的受控画布和 5.9 的命名端口，用「读取制度 → 核对地区 → 核对金额 → 起草通知」做编辑样例。样例取自 [4.20 的差旅制度库](/stage-4/4-20-knowledge-base-agent/)（`travel`）的 `expense-policy` 第 2 版，每晚住宿报销上限 650 元。本页只编辑本地教学文档。5.11 会另做本地执行，让图上的前置依赖决定哪些步骤可以开始。
+
+<Command step={1} title="打开工作流编辑器" command="pnpm lesson demo 5.10" />
+
+把一个节点拖远一点，再点一次「撤销」和「重做」。在右侧勾选「核对地区」和「核对金额」，点「复制子图」，底栏从 4 节点、3 连线变成 6 节点、4 连线。点「自动布局」整理两条支路。保存后移除一个已选节点，再载入本地，看到被移除的部分恢复。展开「JSON 快照」，点「生成 JSON」，把 `version` 改成 2，再点「应用 JSON」。底栏提示格式或版本不受支持，画布保留原图。
+
+## 原理
+
+### 画布与文档各存什么
+
+文档里只有节点 ID、种类、位置和带端口名的边。React Flow 根据这些字段渲染节点。选中状态在另一份集合里，缩放和平移由画布管理。拿起节点只是准备编辑，画布测量节点尺寸和用户勾选节点都无需修改文档。撤销和重做时清空选区，避免后来复用同一 ID 的节点继承之前的勾选状态。
+
+React Flow 把一批通知按类型分开。用 `getByType('position')` 取本批坐标，用 `getByType('select')` 更新选中状态。还有一类 `dimensions` 通知，包含卡片的实测宽高。把宽高记在画布状态里，重新生成受控节点时填回 `measured`。这样坐标或选区变化时仍能保留尺寸和端口测量，也不会把这些值写进撤销历史或保存文件。
+
+键盘移动也会发出位置变更。指针拖动中有开始、位置更新和结束，键盘移动在本例按收到的一批坐标提交。这里保留 ID，避开用标题把两个同名节点认成同一个。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/App.tsx" region="canvas-events"
+```
+
+### 一次拖动记一笔
+
+<Figure
+  name="stage-5/5-10-workflow-editor/editor-history"
+  alt="从左向右是拖动起点 A、多次位置预览和最终文档 B。历史只记 A 到 B 一条。撤销后 A 回到当前，B 进入未来分支；从 A 改成 C 时，原未来分支清空。"
+  caption="图 1　拖动预览和历史提交的边界"
+/>
+
+`present` 是可显示的文档，`past` 末尾是下次撤销的目标，`future` 开头是下次重做的目标。拖动开始时，把原来的 `present` 记在 `dragStart`。每批新坐标替换节点对象和位置对象，于是预览可以变，`dragStart` 仍指向原来的快照。抬手时将起点交给 `commit`，拖回原处就保留原历史。
+
+下面的脚本在开始拖动后把节点先移到 20、再移到 80。撤销回到 0 后，又移到 120。
+
+```bash
+node lessons/stage-5/5-10-workflow-editor/examples/history.ts
+```
+
+```text title="运行输出"
+拖动预览：x=80，历史=0，可重做=0
+松手：x=80，历史=1，可重做=0
+撤销：x=0，历史=0，可重做=1
+撤销后另做编辑：x=120，历史=1，可重做=0
+```
+
+### 先分配 ID，再复制边
+
+把「核对地区」和「核对金额」视为一个子图，也就是两张被选中的节点卡片，以及两端都被选中的连线。给新节点分配好 ID，得到一张旧 ID 到新 ID 的映射。之后再扫描原图的边，映射中同时能找到源和目标才复制边，端口名原样保留。这样「读取制度」通往旧分支的边会保留，新分支可以由用户自行接上同一个入口。
+
+布局优化的是节点坐标。先用入度，也就是指向每个节点的边数，找出没有前置步骤的节点。它们放第 0 列。处理完一条前置边，给目标的剩余入度减一，将目标列号更新为已经走过的前置列号加一的最大值。目标必须等所有前置都处理完才入队，否则汇合节点可能跟最晚到达它的前置排在同一列。同列的节点从上向下错开，复制出来的独立分支也能排进去。
+
+### 保存是文档边界
+
+示例使用 `localStorage` 存一份带版本号的 JSON。按「载入本地」或「应用 JSON」都先解码并验证。JSON 能被解析，只能说明文本语法正确。还需要验证节点种类、有限坐标、ID 唯一、边的端点和端口，以及是否形成环。画布接线也调用同一个 `checkLink`，避免界面拒绝的线绕过导入进入文档。
+
+验证过程中把已经验证的边放进临时数组。每加入一条 `A → B`，就沿暂存的边检查 `B` 能否回到 `A`。全部通过后，才把整份图交给历史，用户能撤销一次载入。
+
+## 动手写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.10" />
+
+起始应用能拖动、接线、添加节点和选择节点。三个步骤都编辑 `workspace/5.10/src/` 内的文件。画布已接好按钮和回调，由下面三个模块补完业务行为。
+
+### 第 1 步：给编辑建立历史边界
+
+在 `history.ts` 的首行导入中加入 `samePositions`，其余导入保留。这个函数和 `move` 已经在 `workflow.ts` 中。替换 `commit`、`undo` 和 `redo`。原文档直接入栈，后续通过不可变更新保持它的内容。普通新编辑清除整个 `future`，撤销和重做则只在三个位置间转移快照。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" region="branches"
+```
+
+接着替换 `edit`。拖动期间的位置通知只更新 `present`。抬手后用 `dragStart` 重建提交前的状态再提交，没位移时保留它。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" region="edit"
+```
+
+运行 `pnpm lesson test 5.10` 应满足 4 条。用自己的示例页拖动后只按一次撤销，节点应直接回到起点。
+
+### 第 2 步：补上复制和布局
+
+在 `operations.ts` 中，把开头的导入改为从 `./workflow.ts` 导入 `move`、`nextId`、`type Point`、`type Workflow`。替换 `duplicate`。节点和连线各自分配 ID，位移新增的节点让副本与原节点都能点到。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/operations.ts" region="duplicate"
+```
+
+在 `duplicate` 与 `layout` 之间插入 `getLayers`。队列先包含入度为零的节点，循环会继续处理后续入队的节点。进入编辑器的工作流都已排除成环连线，所以每个节点都有列号。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/operations.ts" region="layers"
+```
+
+再替换 `layout`。每列按节点在文档中的顺序分配行，同一份图重排得到相同坐标。已有的 `move` 在没有坐标变化时返回原文档，所以再点一次布局不会增加历史。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/operations.ts" region="layout"
+```
+
+运行 `pnpm lesson test 5.10` 应满足 6 条。复制中间两个节点后，检查新增边只接到副本，再用一次撤销移除这三项变化。
+
+### 第 3 步：校验 JSON 再载入
+
+打开 `storage.ts`，把首行导入改为从 `./workflow.ts` 导入 `checkLink`、`steps`、`type Link`、`type Step`、`type StepKind`、`type Workflow`。替换 `ReadResult` 声明，在其后加入 `record` 和 `id`。继续在 `serialize` 前插入 `readNode`、`readEdge`，逐个挑出文档需要的字段。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/storage.ts" region="shape"
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/storage.ts" region="read-node"
+```
+
+替换 `serialize`、`parse`，再在其后插入 `readGraph`。前两个函数处理文档外壳，后一个函数把所有通过校验的节点和边组装为文档。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/storage.ts" region="envelope"
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/storage.ts" region="read-graph"
+```
+
+运行 `pnpm lesson test 5.10` 应满足 8 条。展开「JSON 快照」并点「生成 JSON」，将 `edges` 里某条边的 `target` 改成不存在的 ID，再应用。画布应继续显示原图，底栏应指出悬空的连线。恢复正确的 ID，再把「读取制度」（`policy`）的 `position.y` 加 100。应用后应看见节点移到新位置，点一次「撤销」应回到原处。
+
+## 常见错误
+
+### 一次撤销只退回几个像素
+
+每批坐标都进了历史。把拖动开始时的文档留到松手，在这之间仅刷新 `present`。拖回原位也无需提交。
+
+### 撤销到起点，节点却已经在终点
+
+旧快照和当前文档共享了被原地修改的位置对象。替换有变化的节点对象和坐标对象，让历史仍能读到原先坐标。
+
+### 撤销后另做编辑，重做又跳回旧路线
+
+新编辑把旧的未来分支留了下来。在提交新文档时清空 `future`，把新的当前位置当作分叉点。
+
+### 复制出两张卡片，却没有相连
+
+复制的是旧端点，或者只按一端是否被选中来决定复制。使用旧 ID 到新 ID 的映射查两次，两个端点都能映射才新增边。
+
+### 汇合节点与一条分支排到同一列
+
+第一次遇到节点就确定了它的列。每条边都要参与更新列号，直到节点入度归零才将它入队。
+
+### 载入后有线从不存在的步骤出发
+
+把能解析的 JSON 当成有效文档。逐条查端口、端点和成环情况，全部有效再替换画布。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="节点起初在 x=0，拖动中的位置依次是 20、45、80，最后松手。按一次撤销后，x 是多少？"
+  options={['45，撤销最后一条位置通知', '0，回到这次拖动的起点', '20，回到第一条位置通知', '80，撤销时只处理选中状态']}
+  answer={2}
+  explanation="整次拖动只提交一次，位置通知只是预览。45 是把最后一条通知误当一笔操作时才会得到的结果。"
+/>
+
+<Quiz
+  type="single"
+  question="文档原先是 A，编辑到 B，撤销回 A，随后编辑到 C。此时按重做会发生什么？"
+  options={['回到 B，保留所有分支', '回到 A，再从当前文档重新出发', '往返 B 和 C，按上一次访问时间选择', '保持 C，新的编辑清空了重做分支']}
+  answer={4}
+  explanation="B 原来位于 future。提交 C 时清空 future，重做已经没有目标。撤销仍可以回到 A。"
+/>
+
+<Quiz
+  type="single"
+  question="有 P → A → B → Q，只选 A 和 B。复制后要新增哪条连线？"
+  options={['A 的副本 → B 的副本', 'P → A 的副本和 B 的副本 → Q', '原 A → B 的副本', 'A 的副本 → 原 B']}
+  answer={1}
+  explanation="子图的边要求两端都在选区，再将两端指到副本。P、Q 只与选区有一端接触，复制时不会新建它们相连的边。"
+/>
+
+<Quiz
+  type="single"
+  question="有 A → B → D，另有 A → D。A 在第 0 列，按本课布局规则，D 放哪一列？"
+  options={['第 0 列，D 有两条入边', '第 1 列，可以直接从 A 到 D', '第 2 列，等 B 的依赖路径处理完', '第 3 列，因为全图中有三条边']}
+  answer={3}
+  explanation="B 在第 1 列，D 必须在 B 后一列。A → D 这条短路径不足以提前 D 的列号。"
+/>
+
+<Quiz
+  type="single"
+  question="载入的数据是合法 JSON、版本正确、每条边的端口也匹配。加入第三条边后，三条边连成了环。编辑器应该怎样处理？"
+  options={['应用前三条边，打开画布后让用户删掉其中一条', '拒绝整个载入，当前文档继续可用', '自动丢掉第三条边，提交另外两条', '先替换当前文档，按撤销时再报告错误']}
+  answer={2}
+  explanation="画布接受的是通过整体校验的文档。自动丢边会悄悄更改用户的工作流，拒绝后应该保留载入前的图。"
+/>
+
+<Quiz
+  type="single"
+  question="已经撤销一次，画布上有可重做的编辑。现在拖动节点又放回完全相同的坐标。此时重做按钮应怎样？"
+  options={['禁用，开始拖动等同新编辑', '禁用，松手一定产生历史', '启用，但先恢复拖动过程中经过的位置', '启用，文档没有变化所以保留原来的未来']}
+  answer={4}
+  explanation="比较最终坐标与拖动起点即可判断有没有新提交。经过的任何中间位置都属于预览。"
+/>
+
+## 练习
+
+- 画布显示节点，添加按钮更新节点列表
+- 拖动期间持续预览，松手后只撤销一次
+- 撤销后编辑会清空旧分支，且历史文档保持原样
+- 拖回原位后松手不增加历史也不丢失重做
+- 复制子图换新节点和边的 ID，只复制内部连线
+- 自动布局让依赖从左到右，同层节点不重叠
+- 保存的工作流能恢复坐标和端口，并剥离额外字段
+- 拒绝坏 JSON、未知版本、重复 ID、悬空边和成环关系
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.10" />
+
+<Command step={3} title="查看自己的编辑器" command="pnpm lesson demo 5.10 --mine" />
+
+## 小结
+
+拖动期间刷新预览，结束时提交一次。不可变更新保存旧快照，撤销以后做新编辑会截断原来的重做分支。复制先重映射节点再处理内部边，布局按所有前置步骤确定列号。用同一套连接规则验证交互和载入，整份文档有效后才进入历史。
+
+## 延伸阅读
+
+- [React Flow 的节点变更与拖动回调](https://reactflow.dev/api-reference/react-flow)
+- [React Flow 的防止成环示例](https://reactflow.dev/examples/interaction/prevent-cycles)
+- [React Flow 的保存和恢复示例](https://reactflow.dev/examples/interaction/save-and-restore)

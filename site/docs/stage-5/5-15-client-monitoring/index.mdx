@@ -1,0 +1,259 @@
+---
+lesson: '5.15'
+language: react
+goals:
+  - 判断一条工作台事件该作为日志、行为、异常还是性能上报
+  - 写出有字段白名单、容量上限和单批确认的客户端队列
+  - 判断哪些失败值得重试，以及重试时怎样保持事件编号
+  - 写出与 React 组件生命周期一致的浏览器监听和销毁逻辑
+prerequisites:
+  - '2.1'
+  - '4.20'
+---
+
+## 为什么需要
+
+用户说：「点开差旅制度之前卡住了，页面最后又好了。」单看 200 响应，很难判断用户点过哪里、脚本有没有崩过、核对到底慢在哪里。把完整问答和报错堆栈一股脑发到服务端，又可能把专有制度、邮箱或凭据带进监控系统。
+
+这一节做一条能在本机反复试的上报链路。工作台使用 [4.20 的差旅样例](/stage-4/4-20-knowledge-base-agent/) 中 `travel` 库的 `expense-policy` 第 2 版，住宿上限为每晚 650 元。课内接收端旁边有一个返回这份固定资料的教学接口。打开引用、触发错误、核对住宿上限时，可以在页面底部看到接收端真正收到了什么。后面的 Web 工作台实战可以复用这条采集路径。
+
+<Command title="启动参考工作台" command="pnpm lesson demo 5.15" />
+
+## 原理
+
+### 四类信号回答四个问题
+
+| 类别 | 回答的问题 | 本节事件 |
+| --- | --- | --- |
+| 日志 | 程序走到了什么状态？ | 工作台已开启，或核对请求失败 |
+| 行为 | 用户做了哪个动作？ | 打开制度引用 |
+| 异常 | 哪类故障逃出了业务处理？ | 脚本报错，或 Promise 无人处理 |
+| 性能 | 一个明确的操作用了多久？ | 请求资料到读完 JSON 的耗时 |
+
+点「核对住宿上限」时，页面用 `performance.now()` 记下起点，响应 JSON 解码完成后调用 `performance.measure()`。这个数字覆盖资料请求与解析，范围在 React 提交与绘制之前。频繁测量时清理同名时间条目，观察器接收后只取指定名称的耗时。浏览器支持观察 `measure` 时才注册观察器，日志、点击和异常采集无需依赖它。 [User Timing 测量](https://developer.mozilla.org/en-US/docs/Web/API/Performance/measure) · [PerformanceObserver.observe](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceObserver/observe)
+
+浏览器脚本抛错时，`window` 会收到 `ErrorEvent`。Promise 拒绝后仍无人处理时，浏览器派发 `unhandledrejection`。本节只在字段白名单中保留两种事件名。资源加载也能派发 `error`，因此这里检查 `ErrorEvent`，只采集运行时错误。浏览器自己的错误报告照常进行。 [window.error](https://developer.mozilla.org/en-US/docs/Web/API/Window/error_event) · [window.unhandledrejection](https://developer.mozilla.org/en-US/docs/Web/API/Window/unhandledrejection_event)
+
+### 入队前去敏，收到确认才交账
+
+<Figure
+  name="stage-5/5-15-client-monitoring/report-flow"
+  alt="浏览器将日志、行为、异常和性能投影到字段白名单，再放进最多四十条的内存队列。发送时最多取八条进入在途批次，接收端校验字段并按编号去重，收到 2xx 才清空原批次。临时错误退避后重发，永久错误丢弃，销毁停止监听和发送。"
+  caption="图 1　从浏览器采集到接收端确认"
+/>
+
+每条事件从允许的名称现组一个对象。共用字段只有类别、事件名和随机事件编号，性能类多一个按 10 毫秒取整且封顶的耗时。日志或点击的调用者就算附上自由文本，也不会把文本复制到队列。上报请求省略 Cookie 等请求凭据，也省略来源页。编号只为去重，同一批重试沿用原编号，客户端没有生成常驻用户编号。 [Fetch 凭据和请求选项](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch)
+
+容积按照「正在发送或等待重试的批次 + 尚未出队的事件」一起算。满 40 条时，后来的事件计入丢弃。常规定时每秒尝试一次，手动发送也调用同一个 `flush()`。在途和退避期间，调用只返回，原批次仍受管。新事件排在它后面。
+
+`fetch()` 收到 HTTP 503 会兑现并给出 `Response`。网络失败、请求被中止或请求配置无效时，`fetch()` 可能拒绝。这里的请求地址和选项固定，发送器把请求拒绝当作传输失败处理。遇到传输失败（包括 3 秒超时），或收到 429、5xx 时，第一次和第二次失败后分别等待 1.2 秒和 2.4 秒。第三次仍失败就丢弃整批，400 这类拒收直接丢弃。发送器把失败变成自己的状态和计数，避免上报失败触发新的异常采集。 [Fetch 错误状态](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch#checking_response_status) · [请求拒绝的原因](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch#exceptions)
+
+### 本机接收端也独立校验
+
+客户端队列只约束自己的调用。其他进程可以直接发 HTTP，所以接收端把请求体限制为 4 KiB，检查批次长度及每条记录的所有字段。一个批次有坏事件就整体拒收，避免客户端以为剩余几条也已确认。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/dev/receiver.ts" region="receiver-schema"
+```
+
+服务端可能先收到了记录，浏览器随后才丢了响应。重试就可能把已收到的事件送第二次，接收端用最近 256 个事件编号过滤重复。界面展示最近 40 条，两个窗口都只存在进程内存中。刷新页面会丢弃客户端未确认事件，重启服务会清空接收端记录，超过去重窗口的重发可能被再次接收。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/dev/receiver.ts" region="receiver-batch"
+```
+
+下面的脚本使用同一个接收器，临时监听回环地址，发真实 HTTP 请求。一条记录遇到 503 后恢复接收，再重复发送相同编号。最后额外带上引用正文，接收端拒收。
+
+```bash
+node lessons/stage-5/5-15-client-monitoring/examples/receiver-demo.ts
+```
+
+```text title="运行输出"
+故障开关启用后： 503
+恢复后重试、重复递送： 200 200
+携带额外字段的事件： 400
+上报请求 / 失败开关拒绝 / 接收： 4 1 1
+```
+
+## 动手写
+
+<Command title="开始练习" command="pnpm lesson start 5.15" />
+
+在 `workspace/5.15/src` 修改 `capture.ts` 和 `monitor.ts`。起始代码已经有页面、事件类型和接收端，也已经用 Effect 挂载采集器。当用户选「停止采集」或组件卸载，Effect 调用 `dispose()`。重新开启时由新的采集器拥有计时器和监听器。
+
+```tsx file="../../../../lessons/stage-5/5-15-client-monitoring/starter/src/App.tsx" region="owner"
+```
+
+### 第 1 步　投影事件并批量发送
+
+在 `capture.ts` 删除原来的 `Report` 类型导入，替换 `toReport` 函数为下面的导入和实现，保留下方 `attachCapture` 空实现。名称通过枚举以后才生成新对象，业务侧的任意字段在这里截断。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/capture.ts" region="project-event"
+```
+
+将 `monitor.ts` 整个替换为下面依次给出的五段。前两段定义创建参数、队列以及采集入口。每次进队时计算待确认总数，所以发送过程中的一批也占容量。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="imports"
+```
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="monitor-state"
+```
+
+接着写 `flush`。先把队首移进 `batch`，在第一次 `await` 之前占住 `active`，这样两个调用无法同时各算各的。调用 `finish` 时本次请求已经结束。这一步失败只记丢弃，下一步再接入重试。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="send"
+```
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="retry"
+```
+
+最后装上定时发送，函数结尾返回对外入口。销毁后只处理资源回收，在途结果即使后来返回也已经被 `disposed` 挡住。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="dispose"
+```
+
+在仓库根目录运行 `pnpm lesson test 5.15`，此时应满足 **4 条**。用 `pnpm lesson demo 5.15 --mine` 打开自己的工作台。展开「制度引用」，等一个发送周期，接收记录出现「打开引用」。在浏览器网络面板看 `POST /__monitor/events`，可以看到事件的编号、类别和名称。
+
+### 第 2 步　失败时退避并重发原批次
+
+接收端按事件编号识别重试。继续沿用第 1 步的投影，编号只在入队前生成一次。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/capture.ts" region="project-event"
+```
+
+按顺序用下面五段替换 `monitor.ts`。文件头加上退避基准值，`createMonitor` 增加批次尝试次数和退避计时器。新事件依然进入队尾，记状态时还能区分「发送中」和「等待重试」。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="imports"
+```
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="monitor-state"
+```
+
+`flush` 检查退避中的状态，并把网络失败和临时 HTTP 状态标给 `finish`。它使用已有的 `batch`，因此不重新生成编号。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="send"
+```
+
+`finish` 只在成功、永久拒收或预算耗尽后清空批次。在退避回调里先释放定时器标记，再交给 `flush`。销毁时也清理退避定时器。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="retry"
+```
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="dispose"
+```
+
+运行 `pnpm lesson test 5.15`，此时应满足 **6 条**。试着开启「模拟接收失败」。如果第 1 步已展开「制度引用」，先收起再打开。打开引用后点「立即发送」。看到「等待重试」后马上点「恢复接收」，接收端会在之后的重试收到原事件，且只收一次。也可以保持故障开关直到重试用尽，观察「待确认」归零和「已丢弃」增加。
+
+### 第 3 步　接入异常和耗时，并跟随组件销毁
+
+替换 `capture.ts` 下方的 `attachCapture`。回调只认运行时错误、未处理拒绝以及指定测量名。事件原始对象保留在浏览器，采集函数只接到固定名字和耗时。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step3/src/capture.ts" region="attach-listeners"
+```
+
+在 `monitor.ts` 首行导入 `toReport` 的花括号里加上 `attachCapture`。将 `const interval` 到文件结尾替换成下面的代码。这样 `createMonitor` 拥有清理回调，`dispose` 可以统一释放监听器和传输资源。
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step3/src/monitor.ts" region="dispose"
+```
+
+运行 `pnpm lesson test 5.15`，此时应满足 **9 条**。用自己的工作台点一次「核对住宿上限」，再分别点两种异常按钮。接收记录应该新增「核对耗时」「运行时错误」「未处理的拒绝」。耗时取决于机器和当次请求。点「停止采集」，等已经确认的旧记录显示后，再点异常按钮，接收端计数不应增加。
+
+## 常见错误
+
+### 请求体里出现了原始引用或原始异常
+
+把业务数据用展开语法塞进上报对象，原文、邮箱、参数和错误堆栈都会一起发送。用事件名查白名单，再逐字段构造上报对象。终端脚本里额外带引用正文的那批也会被接收端拒绝。
+
+### 定时发送与手动发送同时发出
+
+只在请求结束后写入发送状态，两个调用能一起越过检查。先同步获取请求占用，再执行 `await`。判题故意延迟第一次响应，在等待期间添加新事件并重复请求发送。
+
+### 碰到 503 就清空队列
+
+503 也会进入 `fetch` 的成功回调。读取 `response.ok` 和状态码决定确认、重试还是丢弃。用故障开关能在同一条真实链路上看到失败与恢复。
+
+### 监控端失联后，异常记录越报越多
+
+在发送器里重新抛出未捕获异常，监听器就会把上报器自己的拒绝当作新故障。将上报错误收在传输逻辑里，维护有限的重试和丢弃计数。
+
+### 点停止后，过几秒仍在发送
+
+只拆监听器会留下发送间隔、退避回调和在途请求。用 `dispose` 一并取消。判题在等待退避和请求未决时分别销毁，再推进时钟。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="业务调用 record('citation_opened', { excerpt, email })。上报前该怎么做？"
+  options={['输出对象只含固定类别、事件名和随机事件编号', '先发整个对象，再由接收端忽略两个私有字段', '把业务对象转成 JSON 字符串作为事件正文', '将 email 加入随机编号，接收端就能按人去重']}
+  answer={1}
+  explanation="上报对象在客户端逐字段构造，私有值不会进入队列或网络。到接收端再忽略时，原文已经随请求离开了浏览器。"
+/>
+
+<Quiz
+  type="single"
+  question="当前在途批次 8 条，待发送队列 32 条。此时再采集一次打开引用，会发生什么？"
+  options={['把旧批次里的第一条换成这次点击', '舍弃新点击，待确认总数仍为四十条', '允许入队，队列还剩八条的空余容量', '立刻并发发送新点击，给它单开一批']}
+  answer={2}
+  explanation="容量按在途和排队的总数算。只看尚未发送的 32 条会把重试中的原批排除在内存上限之外。"
+/>
+
+<Quiz
+  type="single"
+  question="接收端已经记录了事件，浏览器却没收到响应。重试时该沿用哪个编号？"
+  options={['新分配编号，靠接收时间推测重复', '改成事件名，相同类别都用一个编号', '沿用原编号，让接收端可识别重复', '用事件在队列中的下标生成新编号']}
+  answer={3}
+  explanation="同一次采集的事件编号跨网络尝试保持稳定。仅凭时间或事件名去重，可能把用户两次真实点击合并为一次。"
+/>
+
+<Quiz
+  type="single"
+  question="故障开关使上报 POST 返回 503。发送器的下一步是什么？"
+  options={['等待 catch 做重试，HTTP 错误总会进入 catch', '直接认为成功，fetch 已经给到了 Response', '重新抛出错误，让全局监听器收下一条异常', '检查状态码并保留该批，按退避时间重试']}
+  answer={4}
+  explanation="fetch 对 HTTP 状态 503 通常正常兑现。发送器自行检查状态码，避免丢弃临时故障，也避免被异常采集器捕捉后循环上报。"
+/>
+
+<Quiz
+  type="single"
+  question="测量起点在 fetch 之前，终点在响应 JSON 解码后。该数字可以说明什么？"
+  options={['本次资料请求到读完 JSON 的耗时', '工作台文本在屏幕上出现的时间', '接收端写下监控记录的具体用时', '用户从打开网页到首次交互的耗时']}
+  answer={1}
+  explanation="测量区间由两个时间点决定，当前终点在 React 完成绘制之前。监控端何时接收记录，也和这段资料请求是两个操作。"
+/>
+
+<Quiz
+  type="multi"
+  question="组件卸载时，采集器正等待重试。哪些资源需要一并处理？"
+  options={['浏览器监听器与性能观察器', '等待重试的计时器', '接收端之前已确认的记录', '常规发送间隔和仍在途的请求']}
+  answer={[1, 2, 4]}
+  explanation="销毁本地采集器要撤销它拥有的监听、观察、计时和请求。已确认的接收记录属于接收端，不随浏览器组件卸载。"
+/>
+
+## 练习
+
+判题会检查 9 条要求：
+
+- 上报只包含白名单事件与允许的字段
+- 队列满时保留旧事件并丢弃新事件
+- 每批最多发送八条并保留批外事件
+- 定时发送与手动发送共用同一个在途请求
+- 网络错误与服务端故障退避后重发同一批
+- 拒收或重试用尽时丢弃批次，上报失败不会产生异常记录
+- 浏览器异常只记录类别，不发送错误详情
+- 只采集指定测量项并限制耗时精度与上限
+- 销毁取消上报、定时器与浏览器监听
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.15" />
+<Command step={2} title="判题" command="pnpm lesson test 5.15" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.15" />
+
+## 小结
+
+- 日志、行为、异常和性能各自有固定事件名。白名单和字段投影在入队前完成。
+- 一批在途记录占用容量，重试时沿用原编号，接收端用编号去重。超过重试预算后释放该批。
+- 采集器的所有监听、超时和请求都归一个组件生命周期管理。故障只更新状态，避免监控失败递归触发监控。
+
+## 延伸阅读
+
+- [MDN · 使用 Fetch](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch) 讲响应状态、凭据和取消请求。
+- [MDN · PerformanceObserver.observe](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceObserver/observe) 说明怎样按条目类型订阅性能记录。
+- [Vite · 插件 API](https://vite.dev/guide/api-plugin.html#configurepreviewserver) 说明开发和本地预览怎样装载 Node 中间件。生产打包只输出客户端资源，部署时由同源服务实现接收路由。

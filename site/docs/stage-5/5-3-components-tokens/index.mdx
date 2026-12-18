@@ -1,0 +1,215 @@
+---
+lesson: '5.3'
+language: react
+goals:
+  - 说清工作台主题、语义令牌和组件变体各自控制什么
+  - 写出可在表单内复用、支持键盘和忙碌状态的原生按钮
+  - 判断何时用原生 disabled，何时保留焦点并拦截激活
+  - 写出有可访问名称和可见焦点的图标按钮
+prerequisites:
+  - '5.1'
+---
+
+## 为什么需要
+
+用户用 Tab 移到「生成草稿」再按 Enter。请求还在进行，按钮被替换成一个转圈图标。原按钮从 DOM 消失，焦点丢了，图标也没名字。等生成完成，用户不知道该往哪按。另一位开发者给「确认草稿」单独写了个深色样式，浅色切回去后，文本颜色仍沿用深色方案。
+
+这两个故障有不同的归属。主题负责把「表面」「正文」「主要操作」映射为颜色。组件负责保持可预测的键盘、命名和激活行为。页面负责知道草稿正在生成还是可以确认。5.7 的人工干预界面同样会遇到等待期间反复确认和焦点留在哪的问题。
+
+示例从 4.20 的 `travel / expense-policy / 2` 教学样本取住宿标准「住宿每晚最高报销 650 元」。出处可展开，草稿在本地生成和确认。
+
+## 原理
+
+### 主题换的是取值，变体选的是用途
+
+<Figure
+  name="stage-5/5-3-components-tokens/theme-boundary"
+  alt="工作台设置 data-theme 为 light 或 dark，决定本容器的语义令牌值。ActionButton 和 IconButton 从工作台继承令牌，IconButton 复用 ActionButton 的次按钮样式和焦点环。"
+  caption="图 1　工作台设置主题，两个按钮继承令牌"
+/>
+
+`--teal` 是一项颜色原料，`--action-bg` 描述它被用在什么地方。组件引用后者。将来主操作改用其他色系时，可以换映射，调用者仍传 `variant="primary"`。`primary` 控制视觉强调。忙碌、禁用和焦点是另一组状态，可以出现在任意变体上。
+
+`.workbench` 定义默认值。带 `data-theme="dark"` 的工作台覆写同样的变量。CSS 自定义属性沿 DOM 继承，所以同页两个工作台可以各用一套颜色。关键是变量的作用域：如果之后把弹层 Portal 到 `body`，它是 DOM 上另一个分支，读取不到工作台的局部令牌。让 Portal 挂到工作台内，或将同一组令牌显式应用到弹层的 DOM 根。
+
+### 可操作、暂时忙碌和真正不可用
+
+Tab 移动焦点，Enter 和空格激活已经聚焦的原生 `button`。两种按键激活都经过 `click` 处理器。如果又在 `keydown` 手动调用业务回调，一次 Enter 可能执行两次。普通操作默认 `type="button"`，防止放进表单就触发提交；调用者明确传 `type="submit"` 时，保留表单行为。
+
+| 状态 | 焦点 | 激活 |
+| --- | --- | --- |
+| 可以操作 | 进入 Tab 顺序 | 触发回调，显式提交时触发表单 |
+| 生成中 | 保持原焦点，仍能 Tab 到 | `aria-disabled` 表达不可操作，由组件拦截 |
+| 没有草稿可确认 | Tab 跳过 | 原生 `disabled` 禁用 |
+
+`aria-disabled` 是语义，浏览器仍会派发激活事件。忙碌时既要跳过业务回调，也要调用 `preventDefault()`，否则一个忙碌的 `type="submit"` 按钮还能提交表单。事件守卫的范围是这个按钮。其他入口也能提交同一个业务操作时，需要在对应表单或业务入口做状态检查。这里本地演示用 `pending.current` 持有在途计时器，React 还没重渲染时重复调用也会被挡住。
+
+可访问名称保持为「生成草稿」。按钮上的 `aria-busy` 表达忙碌，旁边常驻的 `role="status"` 提供「正在生成草稿」「草稿已生成，等待确认」等业务消息。这样等待状态有可读文本，重新定位控件也仍然用同一个名字。真禁用优先采用原生行为，等待当前操作结束才恢复时才选择本例的保留焦点策略。
+
+### 图标、名称和焦点各管一件事
+
+纸张 SVG 只帮助辨认控件。「制度出处」描述控件本身，由按钮的 `aria-label` 提供。内层图标用 `aria-hidden` 从可访问树移除。展开与否用 `aria-expanded` 表达，`aria-controls` 指向出处区域。深色主题是开关，名称保持「深色主题」，用 `aria-pressed` 报告是否打开。
+
+`:focus-visible` 让浏览器判断何时应显示键盘焦点提示。主题给焦点环提供独立颜色，`outline-offset` 可以调整环与按钮边框的距离。示例用轮廓，零位移、零模糊的 `box-shadow` 也能用扩展半径画出实边环。判题对比文字和图标按钮在浅色、深色主题下按 Tab 前后的样式，检查新出现的轮廓或实边阴影环。用浏览器确认实际绘制效果，包括环有没有被裁掉、与周围颜色是否容易区分。
+
+## 动手写
+
+在仓库根目录开始练习。下文的 `src/` 路径都相对于 `workspace/5.3`。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.3" />
+
+起始代码已经准备了工作台、教学数据、计时器和实时状态文案。打开 `src/App.tsx`，看到 `dark` 控制容器的 `data-theme`，`generateDraft` 控制生成状态。用 `pnpm lesson demo 5.3 --mine` 打开，深色开关能切换，配色还是同一套。按 Enter 和空格能激活原生按钮，起始判题满足 1 条要求。
+
+### 第一步　给工作台定义两套语义令牌
+
+把 `src/tokens.css` 全部替换为下面的内容。保留工作台容器作为作用域。`--action-bg` 仍然引用 `--teal`。深色主题改了 `--teal`，同一容器中的主操作就会取到深色主题的值。
+
+```css file="../../../../lessons/stage-5/5-3-components-tokens/solution/src/tokens.css" lines="2-29"
+```
+
+用 `pnpm lesson test 5.3` 判题，应满足 **2 条**。在自己的示例里先展开制度出处，再切到深色。出处仍在原处，背景和正文已经换色。判题渲染两个工作台来验证作用域，切换其中一个时，另一个应保持原主题。
+
+### 第二步　让 ActionButton 同时掌握原生行为和变体
+
+把 `src/ActionButton.tsx` 替换为以下两段，按顺序拼接。第一段定义原生按钮属性和组件自己的输入。第二段先转交调用者的原生属性，再明确覆盖由组件负责的样式、ARIA 状态和激活逻辑。默认类型可被调用者显式覆盖。
+
+```tsx file="../../../../lessons/stage-5/5-3-components-tokens/solution/src/ActionButton.tsx" region="action-props"
+```
+
+```tsx file="../../../../lessons/stage-5/5-3-components-tokens/solution/src/ActionButton.tsx" region="action-button"
+```
+
+把 `src/controls.css` 全部替换为下段。主次变体共用 `layout.css` 的尺寸、圆角和布局，由 `data-variant` 决定颜色。悬停规则只匹配可操作的按钮，避免忙碌时指针划过又刷回可操作状态。
+
+```css file="../../../../lessons/stage-5/5-3-components-tokens/solution/src/controls.css" lines="2-26"
+```
+
+用 `pnpm lesson test 5.3` 判题，应满足 **7 条**。按 Tab 到「生成草稿」，按 Enter 后立即再按空格。状态先显示「正在生成草稿」，约一秒后显示「草稿已生成，等待确认」。焦点留在「生成草稿」。此时再按 Tab 可以到「确认草稿」。
+
+### 第三步　给图标按钮命名并补上焦点环
+
+把 `src/IconButton.tsx` 全部替换为下段。把语义变化留给调用者传入的 `aria-expanded` 等属性。SVG 不参与计算名称。
+
+```tsx file="../../../../lessons/stage-5/5-3-components-tokens/solution/src/IconButton.tsx" region="icon-button"
+```
+
+把 `src/focus.css` 全部替换为下段，主次按钮和图标按钮共用这一条规则。
+
+```css file="../../../../lessons/stage-5/5-3-components-tokens/solution/src/focus.css" lines="2-5"
+```
+
+用 `pnpm lesson test 5.3` 判题，应满足 **9 条**。在浅色和深色主题下分别从页面开头按 Tab，检查主题开关、制度出处和生成按钮都有清楚的焦点环。「确认草稿」初始会被跳过，生成完成后才进入 Tab 顺序。焦点在「制度出处」时按空格，可展开文档 ID 和版本，再按一次收起。
+
+```text title="运行输出（节选）"
+全部 9 条要求都满足了。
+```
+
+## 常见错误
+
+### 切了深色开关，背景还是浅色
+
+只更新了 React 的 `data-theme`。CSS 需要在对应选择器下给同一组变量换值。先看工作台背景有无变化，再检查按钮是否仍写死了颜色。
+
+### 在表单里点「预览」，表单提前提交
+
+`button` 在表单里省略 `type` 通常就是提交按钮。组件应给普通动作默认 `type="button"`，允许调用者在确实要提交时传 `type="submit"`。判题会在同一个表单中依次操作两种按钮。
+
+### 按钮看起来在等待，再按 Enter 仍然提交
+
+只设置了 `aria-disabled`，或者在回调前返回，却没取消提交按钮的默认行为。组件需要在忙碌分支同时取消默认动作和跳过回调。判题会分别尝试 Enter、空格和鼠标点击。
+
+### 用键盘能展开出处，按按钮名称却找不到它
+
+裸 SVG 没有为按钮提供动作名称。给外层按钮一个描述动作的名称，并隐藏图形本身的可访问节点。判题既用「展开附件」检查组件能否复用，也用「制度出处」检查页面上的按钮名称、区域关联和展开状态。
+
+### 焦点已经到了，当前控件还是看不出来
+
+清除默认轮廓后需要补上可见的焦点提示。透明轮廓和按钮原来就有的装饰阴影无法提示焦点移动。给 `:focus-visible` 加独立的焦点颜色，按 Tab 分别查看深浅主题。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="同一页面并排放两个工作台。希望左边保持浅色，右边独立切到深色。主题令牌应该定义在哪？"
+  options={['每个工作台自己的容器', '只在 body 上切换全局类名', '整页只在 :root 改一组值', '由右侧第一个按钮写入 React 全局 Context 后替换页面']}
+  answer={1}
+  explanation="自定义属性从 DOM 祖先继承。各工作台有自己的容器和主题值时可以独立切换。改 body 或 :root 会让整页的后代都看到同一套继承值。"
+/>
+
+<Quiz
+  type="single"
+  question="生成按钮是 type=submit。它已经获得焦点，接着进入忙碌状态。既要保留焦点又要防止再次提交，应该怎么做？"
+  options={['改为原生 disabled，浏览器将永久保持它的焦点', '设置 aria-disabled 并在点击处理器里取消默认动作', '只加 aria-busy 并用较浅颜色表示等待', '把按钮替换成同尺寸的纯文本节点，依靠 Tab 自动回到原按钮']}
+  answer={2}
+  explanation="aria-disabled 保留这个控件的聚焦能力，点击时同时跳过回调并取消默认提交。aria-busy 只表达忙碌。用原生 disabled 会让它退出正常的键盘焦点顺序。"
+/>
+
+<Quiz
+  type="single"
+  question="浅色、深色的主按钮使用完全不同的 RGB 值。调用按钮的业务组件该传哪个 prop？"
+  options={['传 CSS 颜色字符串，由每个业务页决定颜色', '传 dark 或 light，由按钮切全局主题', '传 variant=primary，让当前主题提供取值', '传 active=true，让辅助技术把主按钮读成按下状态']}
+  answer={3}
+  explanation="primary 表达强调程度。主题只换令牌值。单纯因为主要按钮更显眼就报告按下状态，会把普通按钮误说成开关。"
+/>
+
+<Quiz
+  type="single"
+  question="把一个工作台内的弹层 Portal 挂到 body，弹层找不到只定义在工作台里的令牌。原因是什么？"
+  options={['DOM 祖先路径变了，弹层不再继承局部令牌', '按钮的 type=button 阻止 CSS 自定义属性继承', '令牌名不能以两个短横线开头', '切换 data-theme 时 React 会从页面删除所有用 Portal 渲染的节点']}
+  answer={1}
+  explanation="CSS 从实际 DOM 祖先继承。Portal 的 React 父子关系保留，DOM 挂载点却可以移到别处。在实际挂载根补主题也可以恢复取值。"
+/>
+
+<Quiz
+  type="single"
+  question="纸张图标用于展开制度出处。哪种做法能让它的作用和展开状态都能被读到？"
+  options={['给 SVG 一个“纸张”名称，按钮节点自身保持空白', '用大号边框区分打开状态，让按钮的名称始终留空', '展开时把按钮替换成纯文本“出处展开了”，移除可操作节点', '给按钮名称“制度出处”，用 aria-expanded 表达状态']}
+  answer={4}
+  explanation="名称指向控制的内容，expanded 表达开关位置。颜色和描边不会提供可访问状态。SVG 自己的形状名也无法说明该按钮会执行什么动作。"
+/>
+
+<Quiz
+  type="multi"
+  question="团队看到一个原生按钮只注册了 onClick，想再写一套键盘代码。应当先确认哪些行为？"
+  options={['按 Enter 会触发原生按钮的激活', '按空格会触发原生按钮的激活', 'onClick 只接鼠标输入', '抹掉轮廓后要给键盘焦点提供可见样式']}
+  answer={[1, 2, 4]}
+  explanation="原生按钮的鼠标、Enter 和空格最终都走激活事件。重复处理按键可能重跑业务逻辑。样式层仍要保留可见焦点。"
+/>
+
+## 练习
+
+- 切换主题会改变当前工作台的配色，保留已有页面状态
+- 主按钮和次按钮在浅色及深色主题下使用不同的底色
+- 普通操作按钮在表单中默认不提交，显式提交仍有效
+- 真正不可用的操作不会被点击，Tab 会跳过它
+- 忙碌按钮保留焦点和名称，阻止鼠标与键盘再次提交
+- 同一个原生按钮支持 Enter 和空格激活
+- 图标按钮以传入的动作作为可访问名称，隐藏装饰图标
+- 键盘焦点落到两类按钮时都有随主题变化的可见焦点环
+- 生成草稿期间无法确认，生成完成后可以本地确认
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.3" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.3" />
+
+要看自己的实现，在仓库根目录运行 `pnpm lesson demo 5.3 --mine`。
+
+## 小结
+
+- 工作台容器提供语义令牌，基础组件消费令牌，变体表达操作的重要程度。
+- 真正不可操作时用原生 `disabled`。要让忙碌中的按钮留在焦点顺序里，需要同步声明语义、拦截回调和默认动作。
+- 文字和图标按钮都复用原生键盘行为。图标按钮补上动作名称，焦点环独立于状态文案和变体样式。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'MDN · CSS 自定义属性与继承', href: 'https://developer.mozilla.org/en-US/docs/Web/CSS/Guides/Cascading_variables/Using_custom_properties' },
+    { title: 'MDN · button 的原生表单行为', href: 'https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/button' },
+    { title: 'MDN · aria-disabled 的事件区别', href: 'https://developer.mozilla.org/en-US/docs/Web/Accessibility/ARIA/Reference/Attributes/aria-disabled' },
+    { title: 'MDN · :focus-visible', href: 'https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Selectors/:focus-visible' },
+    { title: 'WAI APG · 按钮的键盘操作和可访问名称', href: 'https://www.w3.org/WAI/ARIA/apg/patterns/button/' },
+  ]}
+/>
