@@ -13,11 +13,17 @@ import {
 } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { loadCurriculum } from '@mll/curriculum/node';
 import { afterEach, describe, expect, it } from 'vitest';
 import { nodeVersionProblem } from '../bin/node-version.mjs';
-import { GENERATED_MARKER, prepareEditorEnv, setVscodeInterpreter } from '../src/editor-env.ts';
+import {
+  GENERATED_MARKER,
+  posixPath,
+  prepareEditorEnv,
+  setVscodeInterpreter,
+  venvPython,
+} from '../src/editor-env.ts';
 import { CliError } from '../src/exit-codes.ts';
 import { validateLessonJson } from '../src/lesson-json.ts';
 import { locateLesson, type LessonLocation } from '../src/lessons.ts';
@@ -125,6 +131,69 @@ describe('编辑器环境（TypeScript）', () => {
 });
 
 describe('编辑器环境（Python 的虚拟环境）', () => {
+  const pythonAvailable =
+    spawnSync('uv', ['python', 'find', '--no-project', '--', '>=3.12']).status === 0;
+
+  it.skipIf(!pythonAvailable)('练习项目的解释器和 pyright 指向练习目录，重开保留设置', () => {
+    const repo = tempDir();
+    const lessonDir = join(repo, 'lesson');
+    const workspaceDir = join(repo, 'workspace/1.7');
+    const starterDir = join(lessonDir, 'starter');
+    const solutionDir = join(lessonDir, 'solution');
+    for (const dir of [workspaceDir, starterDir, solutionDir]) mkdirSync(dir, { recursive: true });
+    const project = '[project]\nname = "course"\nversion = "0"\nrequires-python = ">=3.12"\n';
+    writeFileSync(join(lessonDir, 'pyproject.toml'), project);
+    writeFileSync(join(solutionDir, 'pyproject.toml'), project);
+    // 真实课程自带锁文件。只在创建临时样本时解锁，后面的同步仍沿用外层环境。
+    const lock = spawnSync('uv', ['lock', '--offline'], {
+      cwd: lessonDir,
+      env: { ...process.env, UV_LOCKED: undefined, UV_FROZEN: undefined },
+      encoding: 'utf8',
+    });
+    expect(lock.status, lock.stderr).toBe(0);
+    const base = real17(workspaceDir);
+    const location = {
+      ...base,
+      lessonDir,
+      workspaceDir,
+      starterDir,
+      solutionDir,
+      meta: { ...base.meta, language: 'python' as const },
+    };
+    const first = prepareEditorEnv(location, repo);
+    expect(first.ready).toBe(true);
+    expect(first.notes.join('\n')).toContain('请选练习目录的虚拟环境');
+    expect(first.notes.join('\n')).toContain('运行 uv sync 后');
+    expect(existsSync(venvPython(workspaceDir))).toBe(false);
+    const settings = join(workspaceDir, '.vscode/settings.json');
+    const pyright = join(workspaceDir, 'pyrightconfig.json');
+    expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({
+      'python.defaultInterpreterPath': posixPath(venvPython(workspaceDir)),
+    });
+    expect(JSON.parse(readFileSync(pyright, 'utf8'))).toEqual({ venvPath: '.', venv: '.venv' });
+
+    // 模拟完成课文里的同步，让重开时能选到解释器。
+    const python = venvPython(workspaceDir);
+    mkdirSync(dirname(python), { recursive: true });
+    writeFileSync(python, '');
+    const learnerSettings = `{ "editor.tabSize": 4, "python.defaultInterpreterPath": ${JSON.stringify(python)} }\n`;
+    const learnerPyright = '{ "venvPath": ".", "venv": ".venv", "typeCheckingMode": "strict" }\n';
+    writeFileSync(settings, learnerSettings);
+    writeFileSync(pyright, learnerPyright);
+    const reopen = prepareEditorEnv(location, repo);
+    expect(reopen.notes.join('\n')).toContain('默认解释器设置已指向此路径');
+    expect(reopen.notes.join('\n')).not.toContain('运行 uv sync 后');
+    expect(readFileSync(settings, 'utf8')).toBe(learnerSettings);
+    expect(readFileSync(pyright, 'utf8')).toBe(learnerPyright);
+
+    const legacy = `{ "python.defaultInterpreterPath": ${JSON.stringify(venvPython(lessonDir))} }\n`;
+    writeFileSync(settings, legacy);
+    const withLegacy = prepareEditorEnv(location, repo);
+    expect(withLegacy.notes.join('\n')).toContain('已经有解释器设置，已保留');
+    expect(withLegacy.notes.join('\n')).toContain('请选练习目录的虚拟环境');
+    expect(readFileSync(settings, 'utf8')).toBe(legacy);
+  });
+
   it('虚拟环境没装好（如断网、没有 uv）时返回没就绪，不写编辑器设置，也不说已自动选好', () => {
     const workspace = join(tempDir(), '3.9');
     mkdirSync(workspace);
@@ -161,24 +230,28 @@ describe('编辑器环境（Python 的 VS Code 设置）', () => {
     ['带注释', '{\n  // 我的设置\n  "editor.tabSize": 4\n}\n', '带注释或格式不对'],
     ['内容是 null', 'null\n', '不是设置对象'],
     ['内容是数组', '[]\n', '不是设置对象'],
-    ['已经设了别的解释器', '{ "python.defaultInterpreterPath": "/my/python" }\n', '别的解释器'],
+    [
+      '已经设了别的解释器',
+      '{ "python.defaultInterpreterPath": "/my/python" }\n',
+      '已经有解释器设置',
+    ],
   ])('%s时不写入，返回原因', (_name, content, reason) => {
     const { dir, file } = settingsFile(content);
     const result = setVscodeInterpreter(dir, '/lesson/.venv/bin/python');
-    expect(result.written).toBe(false);
-    expect(result.written ? '' : result.reason).toContain(reason);
+    expect(result.status).toBe('preserved');
+    expect(result.status === 'preserved' ? result.reason : '').toContain(reason);
     expect(readFileSync(file, 'utf8')).toBe(content);
   });
 
   it('普通对象只改解释器这一项，其余设置保留；没有文件时新建', () => {
     const { dir, file } = settingsFile('{ "editor.tabSize": 4 }\n');
-    expect(setVscodeInterpreter(dir, '/py').written).toBe(true);
+    expect(setVscodeInterpreter(dir, '/py').status).toBe('written');
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
       'editor.tabSize': 4,
       'python.defaultInterpreterPath': '/py',
     });
     const empty = settingsFile(undefined);
-    expect(setVscodeInterpreter(empty.dir, '/py').written).toBe(true);
+    expect(setVscodeInterpreter(empty.dir, '/py').status).toBe('written');
   });
 });
 
@@ -204,9 +277,25 @@ describe('工具链', () => {
       join(dir, 'pyproject.toml'),
       '[project]\nname = "x"\nversion = "0"\nrequires-python = ">=99"\n',
     );
-    const check = checkTool('python', { pythonProject: dir });
+    const env = { ...process.env, UV_PYTHON: '' };
+    const check = checkTool('python', { pythonProject: dir, env });
     expect(check.ok).toBe(true);
     expect(check.warning).toContain('uv 会自动下载');
+  });
+
+  it('按 UV_PYTHON 检查解释器，找不到指定的解释器时不显示另一份版本', () => {
+    const uv = spawnSync('uv', ['--version']);
+    if (uv.error !== undefined) return;
+    const dir = tempDir();
+    writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname = "x"\nversion = "0"\n');
+    const env = {
+      ...process.env,
+      UV_PYTHON: join(dir, 'missing-python'),
+      UV_PYTHON_DOWNLOADS: 'never',
+    };
+    const check = checkTool('python', { pythonProject: dir, env });
+    expect(check.version).toBeUndefined();
+    expect(check.warning).toContain('尚未找到 UV_PYTHON 指定的解释器');
   });
 });
 

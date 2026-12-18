@@ -18,7 +18,7 @@
 
 - TypeScript 课：`workspace/<编号>/node_modules` 链接到课程目录的 `node_modules`（Windows 用 junction），并生成继承课程 tsconfig 的 `tsconfig.json`。tsconfig 只在不存在、或内容与要生成的完全一样时才写，改过的一律保留；真实的 `node_modules` 目录和指向别处的有效链接也保留不动，只说明删什么再运行 `start`。
 - 练习目录的依赖：在 `workspace/<编号>` 里运行 `npm install` 会先删掉指向课程依赖的链接，失败时什么都不剩，成功时另装一份，之后构建报找不到类型。`doctor <编号>` 检查这个链接；`test`、`demo --mine` 运行自己的代码之前也检查，不对时以退出码 3 结束并说明怎么恢复。链接不见了或失效时，再运行一次 `start` 就会重新建好；课程目录的依赖被练习目录里的 pnpm 换掉（课程目录出现 `.modules.yaml`）是另一种情况，要在仓库根目录运行 `pnpm install --force`。
-- Python 课：先 `uv sync` 建好课程的虚拟环境（显示 uv 的进度）。没装好时（如断网）代码照样复制好，以退出码 3 结束并说明联网后再运行一次 start 即可补齐；装好后再把解释器写进 `.vscode/settings.json`（其余设置保留；文件带注释、不是对象、或已经设了别的解释器时不改，提示手动选择）、在没有 `pyrightconfig.json` 时生成一份，并说明其他编辑器怎么选。
+- Python 课：先 `uv sync` 建好课程的虚拟环境（显示 uv 的进度）。没装好时（如断网）代码照样复制好，以退出码 3 结束并说明联网后再运行一次 start 即可补齐；装好后为 VS Code 和 Pyright 配置解释器。默认用课程目录的 `.venv`。起始代码或参考答案带有 `pyproject.toml` 的练习会使用 `workspace/<编号>/.venv`，解释器在练习目录运行 `uv sync` 后才可用。已有的解释器设置和 `pyrightconfig.json` 会保留。VS Code 配置带注释、格式不符或已设置其他解释器时，会提示如何手动选择。
 
 ## 退出码
 
@@ -31,7 +31,7 @@
 | 4 | 判题超过总时长、也没写出完整报告（如死循环），已结束整棵进程树。报告已经完整写出、只是进程没退出时，按报告的结果判，并提示可能有没关掉的定时器或连接 |
 | 130 | 被 Ctrl+C 或终止信号打断，子进程已全部结束 |
 
-工具链检查：Node 检查正在运行命令的这个 Node；Python 课有 uv 时用 `uv python find --project <课程目录>` 按 `requires-python` 查找，系统 `python3` 版本低只提醒、不拦截。
+工具链检查：Node 检查正在运行命令的这个 Node；Python 课有 uv 时用 `uv python find --project <课程目录>` 按 `requires-python` 查找，显式设置了 `UV_PYTHON` 时也会传给 uv，系统 `python3` 版本低只提醒、不拦截。
 
 ## lesson.json
 
@@ -43,6 +43,7 @@
 - `demo.hint`：示例启动后告诉学习者怎么访问，可以用 `{port}`，如 `用 curl http://localhost:{port}/healthz 查看`。没有页面的服务要写它；不写时有端口就提示打开 `http://localhost:{port}/`。
 - `services`：判题或示例要用的服务，可选 `postgres`、`redis`，如 `["postgres", "redis"]`。`start` 发现还没有可用来源时只提醒，代码照样复制；`test`、`demo` 在运行判题和示例之前就检查，缺了以退出码 3 结束，说明找过哪些地方和三种办法（本机安装、Docker、环境变量），不会等判题跑到一半才报连不上。来源的规则见 `packages/lesson-kit/README.md` 的 services 一节。
 - `steps`：课文「动手写」各步的快照，按顺序列出 `{ "dir": "examples/steps/step1", "passed": 2 }`，`dir` 相对课程目录，`passed` 是这一步应满足的要求条数，后一步不能比前一步少。最后一步就是参考答案，不放快照、不列出。`pnpm check:lessons` 对每一步判题，核对条数，并要求从起始代码、各步到参考答案，前一步满足的要求后一步都仍然满足。
+- 每次运行 Python 示例或判题时都从新的路径读取字节码，并禁止常规导入写入字节码。这样即使一秒内改了等长的源码，也能读到新的内容。
 - 运行示例和判题时注入环境变量 `LESSON_TARGET`（被测代码目录的绝对路径）；示例有端口时注入 `PORT`；`demo.needsMockLlm` 为 true 时通过 `pnpm mock-llm` 启动模拟模型并注入 `LLM_BASE_URL`、`LLM_MODEL`，示例结束时关闭。已设置 `LLM_BASE_URL` 时视为使用真实模型，不启动模拟模型。
 
 ## 判题结果

@@ -29,6 +29,7 @@ const SKIPPED_NAMES = new Set([
   '__pycache__',
   '.pytest_cache',
   '.ruff_cache',
+  '.mypy_cache',
   'dist',
   'target',
 ]);

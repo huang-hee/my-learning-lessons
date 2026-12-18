@@ -51,14 +51,17 @@ export function expectStatus(response: StatusAndBody, expected: number, hint?: s
   expect(response.status, text).toBe(expected);
 }
 
-/** 对还没读过响应体的原始响应断言状态码；读的是克隆，原响应体留给用例继续读取。 */
+/** 断言响应状态码。可读的响应体从克隆中读取，留给用例继续使用。 */
 export async function expectResponseStatus(
   response: Response,
   expected: number,
   hint?: string,
 ): Promise<void> {
   if (response.status === expected) return;
-  const body = parseBody(await response.clone().text());
+  // 误返回 200 时，SseReader 已持有响应体的读取器。直接报状态码，以免克隆报错或等事件流结束。
+  const body = response.body?.locked
+    ? '响应体正在作为事件流读取'
+    : parseBody(await response.clone().text());
   expectStatus({ status: response.status, body }, expected, hint);
 }
 

@@ -1,5 +1,30 @@
+from collections.abc import AsyncGenerator
+
+from anyio import CancelScope
+from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
+
 from agent_core.store.events import RunEvent, to_json_text
 from agent_core.web.serialize import event_json
+
+
+class EventStreamResponse(StreamingResponse):
+    def __init__(self, events: AsyncGenerator[str, None]) -> None:
+        super().__init__(
+            events,
+            media_type="text/event-stream",
+            # 让 Nginx 等反向代理不要缓冲，事件才能立即到达客户端
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+        self._events = events
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # 断开也可能发生在发送数据时，生成器仍停在 yield，必须显式关闭。
+            with CancelScope(shield=True):
+                await self._events.aclose()
 
 
 # region SSE 格式

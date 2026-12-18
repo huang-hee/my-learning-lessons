@@ -133,6 +133,27 @@ describe('start / reset', () => {
     expect(readFileSync(join(workspace, 'src/hook.ts'), 'utf8')).toBe('// 我的代码\n');
   });
 
+  it('start / reset 跳过起始代码里的 Python 缓存，reset 保留学习者原有的缓存', async () => {
+    const { root, ctx } = setup();
+    const workspace = join(root, 'workspace/1.7');
+    const names = ['__pycache__', '.pytest_cache', '.ruff_cache', '.mypy_cache'];
+    for (const name of names) {
+      mkdirSync(join(root, LESSON_PATH, 'starter/src', name));
+    }
+
+    expect(await runCli(['start', '1.7'], ctx)).toBe(ExitCode.ok);
+    for (const name of names) expect(existsSync(join(workspace, 'src', name))).toBe(false);
+    mkdirSync(join(workspace, 'src/.mypy_cache'));
+    writeFileSync(join(workspace, 'src/.mypy_cache/local'), 'learner cache');
+
+    expect(await runCli(['reset', '1.7'], ctx)).toBe(ExitCode.ok);
+    for (const name of names) expect(existsSync(join(workspace, 'src', name))).toBe(false);
+    const [backup] = readdirSync(join(root, 'workspace/.backup'));
+    expect(
+      readFileSync(join(root, 'workspace/.backup', backup!, 'src/.mypy_cache/local'), 'utf8'),
+    ).toBe('learner cache');
+  });
+
   it('复制中途失败时不留下半成品，下次 start 仍能正常开始；意外错误给出中文说明，退出码 3', async () => {
     const { root, out, ctx } = setup();
     const secret = join(root, LESSON_PATH, 'starter/src/locked.ts');
@@ -347,6 +368,76 @@ describe('test', () => {
     const { ctx } = setup();
     expect(await runCli(['test', '1.7', '--solution', '--starter'], ctx)).toBe(ExitCode.usage);
   });
+});
+
+describe('Python 字节码', () => {
+  const python = spawnSync('uv', ['python', 'find', '--no-project', '--', '>=3.12'], {
+    encoding: 'utf8',
+  }).stdout?.trim();
+
+  it.skipIf(!python).each(['test', 'demo'])(
+    '%s 用源码执行同一秒内的等长修改，保留现有缓存',
+    async (command) => {
+      const code = [
+        'import os, sys',
+        'from pathlib import Path',
+        'sys.path.insert(0, os.environ["LESSON_TARGET"])',
+        'from exercise import VALUE',
+        'ok = VALUE == "new"',
+        'if len(sys.argv) > 1:',
+        '    failure = "" if ok else "<failure>stale bytecode</failure>"',
+        `    Path(sys.argv[1]).write_text('<testsuite><testcase name="读到新源码">' + failure + '</testcase></testsuite>', encoding="utf-8")`,
+        'raise SystemExit(0 if ok else 1)',
+      ].join('\n');
+      const run = [
+        'uv',
+        'run',
+        '--no-project',
+        '--offline',
+        '--no-python-downloads',
+        '--python',
+        python,
+        'python',
+        '-c',
+        code,
+      ];
+      const { root, out, ctx } = setup((lesson) => {
+        lesson.language = 'python';
+        lesson.toolchain = ['uv'];
+        lesson.demo.command = run;
+        lesson.test.command = [...run, '{report}'];
+      });
+      const workspace = join(root, 'workspace/1.7');
+      mkdirSync(workspace, { recursive: true });
+      const source = join(workspace, 'exercise.py');
+      const time = new Date('2025-01-01T00:00:00.000Z');
+      writeFileSync(source, 'VALUE = "old"\n');
+      utimesSync(source, time, time);
+      const env = { ...ctx.env, PYTHONPYCACHEPREFIX: '', PYTHONDONTWRITEBYTECODE: '' };
+      const warm = spawnSync(python, ['-B', '-m', 'py_compile', source], {
+        env,
+        encoding: 'utf8',
+      });
+      expect(warm.status, warm.stderr).toBe(0);
+      const cache = join(workspace, '__pycache__');
+      const [pyc] = readdirSync(cache);
+      const original = readFileSync(join(cache, pyc!));
+
+      writeFileSync(source, 'VALUE = "new"\n');
+      utimesSync(source, time, time);
+      const stale = spawnSync(python, ['-B', '-c', 'from exercise import VALUE; print(VALUE)'], {
+        cwd: workspace,
+        env,
+        encoding: 'utf8',
+      });
+      expect(stale.stdout.trim()).toBe('old');
+
+      const args = command === 'demo' ? ['demo', '1.7', '--mine'] : ['test', '1.7'];
+      expect(await runCli(args, { ...ctx, env }), out.text()).toBe(ExitCode.ok);
+      expect(readdirSync(cache)).toEqual([pyc]);
+      expect(readFileSync(join(cache, pyc!))).toEqual(original);
+    },
+  );
 });
 
 describe('demo', () => {

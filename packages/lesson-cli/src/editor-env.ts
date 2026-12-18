@@ -8,7 +8,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { spawnSync } from 'cross-spawn';
 import type { LessonLocation } from './lessons.ts';
 
@@ -207,16 +207,16 @@ function sameAsStarter(file: string, starterFile: string): boolean {
 }
 
 function preparePython(
-  { lessonDir, workspaceDir }: LessonLocation,
+  { lessonDir, workspaceDir, starterDir, solutionDir }: LessonLocation,
   repoRoot: string,
   progress: (line: string) => void,
 ): EditorEnv {
   const notes: string[] = [];
-  const python = venvPython(lessonDir);
-  // 先建好课程的虚拟环境，编辑器才有解释器可选。第一次要下载依赖，uv 的进度直接显示出来
+  const coursePython = venvPython(lessonDir);
+  // 先建好判题和示例用的课程环境。第一次要下载依赖，uv 的进度直接显示出来
   // 已经装好的（如 reset 时）不再说「第一次需要下载依赖」；只建了一半的（如上次断网）照样要下载
   const synced =
-    existsSync(python) &&
+    existsSync(coursePython) &&
     spawnSync('uv', ['sync', '--check', '--quiet', '--project', lessonDir], {
       stdio: 'ignore',
       timeout: 60_000,
@@ -244,23 +244,44 @@ function preparePython(
     return { notes: [`没能准备课程的虚拟环境（${reason}）。`], ready: false };
   }
 
+  // 练习本身是 uv 项目时，环境由课文里的命令创建。起始代码可能还没写出 pyproject.toml。
+  const ownProject = [starterDir, solutionDir].some((dir) =>
+    existsSync(join(dir, 'pyproject.toml')),
+  );
+  const editorProject = ownProject ? workspaceDir : lessonDir;
+  const python = venvPython(editorProject);
+  const pythonPath = posixPath(relative(repoRoot, python));
+  notes.push(
+    `编辑器的 Python 解释器请选${ownProject ? '练习目录' : '课程'}的虚拟环境：${pythonPath}`,
+  );
+  const hasPython = existsSync(python);
+  if (ownProject && !hasPython) {
+    notes.push('  按课文在练习目录里运行 uv sync 后，这个解释器才会出现。');
+  }
+
   const vscode = setVscodeInterpreter(workspaceDir, posixPath(python));
+  if (vscode.status === 'written') {
+    notes.push('  已将路径写入 VS Code 的默认解释器设置（.vscode/settings.json）。');
+  } else if (vscode.status === 'existing') {
+    notes.push('  VS Code 的默认解释器设置已指向此路径。');
+  } else {
+    notes.push(`  ${vscode.reason}如需切换，在 VS Code 里手动选择上面的路径。`);
+  }
+  if (hasPython) {
+    notes.push('  PyCharm：设置 → Python 解释器 → 添加解释器 → 选择现有环境，填上面的路径。');
+  }
+
   // Pylance、basedpyright 等基于 pyright 的编辑器插件读这个文件；已经有了就不覆盖
   const pyright = join(workspaceDir, 'pyrightconfig.json');
+  const venvPath = ownProject ? '.' : posixPath(relative(workspaceDir, editorProject));
   if (!existsSync(pyright)) {
-    writeFileSync(
-      pyright,
-      `${JSON.stringify({ venvPath: posixPath(relative(workspaceDir, lessonDir)), venv: '.venv' }, null, 2)}\n`,
+    writeFileSync(pyright, `${JSON.stringify({ venvPath, venv: '.venv' }, null, 2)}\n`);
+  } else if (ownProject) {
+    notes.push(
+      '  已保留 pyrightconfig.json。如它还指向课程环境，将 venvPath 改为 "."，venv 设为 ".venv"。',
     );
   }
 
-  notes.push(
-    `编辑器的 Python 解释器请选课程的虚拟环境：${posixPath(relative(repoRoot, python))}`,
-    // 说明要和实际一致：只有真的写进了 settings.json，才说 VS Code 已经选好
-    vscode.written
-      ? '  VS Code 已自动选好（.vscode/settings.json）；PyCharm：设置 → Python 解释器 → 添加解释器 → 选择现有环境，填上面的路径。'
-      : `  ${vscode.reason}在 VS Code 里手动选择上面的解释器；PyCharm：设置 → Python 解释器 → 添加解释器 → 选择现有环境，填上面的路径。`,
-  );
   return { notes, ready: true };
 }
 
@@ -271,7 +292,7 @@ function preparePython(
 export function setVscodeInterpreter(
   workspaceDir: string,
   python: string,
-): { written: true } | { written: false; reason: string } {
+): { status: 'written' } | { status: 'existing' } | { status: 'preserved'; reason: string } {
   const dir = join(workspaceDir, '.vscode');
   const file = join(dir, 'settings.json');
   let settings: Record<string, unknown> = {};
@@ -281,19 +302,29 @@ export function setVscodeInterpreter(
       parsed = JSON.parse(readFileSync(file, 'utf8'));
     } catch {
       // VS Code 自己写的文件常带注释，这种文件不能安全地改写
-      return { written: false, reason: '.vscode/settings.json 带注释或格式不对，没有修改；' };
+      return { status: 'preserved', reason: '.vscode/settings.json 带注释或格式不对，已保留。' };
     }
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      return { written: false, reason: '.vscode/settings.json 的内容不是设置对象，没有修改；' };
+      return {
+        status: 'preserved',
+        reason: '.vscode/settings.json 的内容不是设置对象，已保留。',
+      };
     }
     settings = parsed as Record<string, unknown>;
     const current = settings['python.defaultInterpreterPath'];
-    if (typeof current === 'string' && current !== python) {
-      return { written: false, reason: '.vscode/settings.json 里已经设了别的解释器，没有修改；' };
+    if (current !== undefined) {
+      const currentPath =
+        typeof current === 'string'
+          ? resolve(workspaceDir, current.replace(/^\$\{workspaceFolder\}(?=[/\\])/, workspaceDir))
+          : undefined;
+      if (currentPath !== undefined && relative(currentPath, python) === '') {
+        return { status: 'existing' };
+      }
+      return { status: 'preserved', reason: '.vscode/settings.json 里已经有解释器设置，已保留。' };
     }
   }
   settings['python.defaultInterpreterPath'] = python;
   mkdirSync(dir, { recursive: true });
   writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
-  return { written: true };
+  return { status: 'written' };
 }

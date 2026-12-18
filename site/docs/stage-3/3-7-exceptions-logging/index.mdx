@@ -1,0 +1,350 @@
+---
+lesson: '3.7'
+language: python
+goals:
+  - 判断哪个异常该处理、哪个该继续抛出，以及清理代码什么时候会吞掉异常
+  - 写出保留原始原因的业务异常，用 ExceptionGroup 报出一个批次的全部失败
+  - 说清一条日志经过哪些对象，定位重复、缺失和请求编号串线的原因
+  - 写出按请求编号关联的一行 JSON 日志，保留异常类型和栈帧并打码工具参数
+prerequisites:
+  - '3.4'
+  - '3.6'
+  - '2.15'
+---
+
+## 为什么需要
+
+Agent 一次回答可能调三个工具。第一个参数有误，第二个照常返回，第三个连不上服务。如果工具执行器把每个异常都变成空字符串，调用方收到三个结果，却分不清谁成功了。排查时也不知道该修参数还是该检查连接。
+
+起始代码里的 `run_tool` 就会吞掉异常。在仓库根目录运行：
+
+```bash
+pnpm lesson start 3.7
+pnpm lesson demo 3.7 --mine
+```
+
+```text title="运行输出（节选）"
+① 单次调用能追到原始异常
+调用返回 ''，没有看到异常
+② 一个批次的两个失败一起交给调用方
+结果是 ['', '']，没有看到异常组
+```
+
+这节课会让工具层把失败抛给调用层，再由请求边界记一条可检索的日志。调用方能沿异常链定位失败，日志里有请求编号，同时给工具的原始参数打码。后面的 [3.9](/stage-3/3-9-asyncio/) 会用异常分组处理并发任务的失败，3.10 会遇到同样的请求边界问题。
+
+## 原理
+
+原理示例在课程目录运行：
+
+```bash
+cd lessons/stage-3/3-7-exceptions-logging
+```
+
+### 先做，只接能处理的异常
+
+Python 常用 EAFP。这个缩写在这里指先做操作，等操作失败时处理预期的异常。例如，字典里没有 `mode` 时用默认值，直接读 `settings["mode"]` 并处理 `KeyError`。JavaScript 对象读取缺失属性通常得到 `undefined`，用 `settings.mode ?? "default"` 就行。Python 字典的 `[]` 会抛 `KeyError`，它也提供 `settings.get("mode", "default")` 作为这个场景的简写。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/patterns.py" region="eafp"
+```
+
+```bash
+uv run python examples/patterns.py
+```
+
+```text title="运行输出（节选）"
+读到了配置
+结束读取
+fast
+结束读取
+default
+```
+
+- `try` 只围住可能抛出预期异常的那一步。把其他操作塞进去，可能误接它们的错误。
+- `except KeyError` 处理读不到键的情况。`except Exception` 会接住大多数普通错误，也会接住程序写错时的 `TypeError`、`RuntimeError`。只接自己知道如何处理的类型。
+- `else` 在 `try` 执行到底且没出错时运行。它自己的异常不会被同一个 `try` 的 `except` 接住。
+- `finally` 在离开这个结构前执行，即使刚准备返回或继续抛出。把它用来归还资源，就像 [3.4](/stage-3/3-4-generators-context-managers/) 的上下文管理器离开时做清理一样。
+
+同一个示例里还有一个清理反例。在 `finally` 里提前返回会覆盖原先的结局。下面的函数本应报解析错误，调用方却收到了正常的 `ok`。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/patterns.py" region="swallow"
+```
+
+```text title="运行输出（节选）"
+调用方收到： ok
+```
+
+Python 3.14 起，编译器会对这种离开 `finally` 的 `return` 发出 `SyntaxWarning`。把返回值放回正常路径，清理留在 `finally`。[Python 的 try 语句](https://docs.python.org/3/reference/compound_stmts.html#the-try-statement)
+
+`KeyboardInterrupt` 是键盘中断，例如终端按 Ctrl+C。`asyncio.CancelledError` 表示异步任务收到取消。它们继承 `BaseException`，所以 `except Exception` 接不到。让取消和中断往外走，需要清理就用 `finally`。[Python 的取消异常](https://docs.python.org/3/library/asyncio-exceptions.html#asyncio.CancelledError)
+
+### 换成业务异常时，把原始原因接上
+
+工具把字符串转整数失败时会得到 `ValueError`。调用层处理的是工具参数错误，将来底层换成别的解析器，也想使用同一个业务异常类型。用 `raise ToolError(...) from cause` 翻译这层含义，`__cause__` 会指向原来的异常对象。JavaScript 的近似写法是 `new Error(message, { cause })`。Python 即使省略 `from`，在处理异常时又抛出的异常仍可通过 `__context__` 找到上一条异常。显式的 `from cause` 表示这两者之间有你认可的因果关系。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/chains.py" region="chain"
+```
+
+```bash
+uv run python examples/chains.py
+```
+
+```text title="运行输出（节选）"
+cause： ValueError
+context： ValueError
+省略默认显示的上下文： True
+附注： ['字段 count']
+cause： NoneType
+context： ValueError
+省略默认显示的上下文： True
+附注： ['字段 count']
+```
+
+两个分支都设置了 `__suppress_context__`。显式 `from cause` 让默认回溯优先显示原因，`from None` 使默认回溯省去上一条异常。例如给命令行用户展示设计过的错误时，可以只显示外层提示。`__context__` 对象仍在，序列化异常时依然要小心。
+
+`add_note` 把补充说明挂在同一个异常对象上，例如出错的是第几个工具。它随普通回溯一起显示，异常类型和原因链仍然保留。附注也可能含敏感信息，本课只往附注里放工具位置。每次失败都新建一个业务异常。若重复抛出同一个实例，两次的位置就会累积在同一份附注里。
+
+### 一个批次的多次失败，用异常组一起交给调用方
+
+异常链描述「这个错误由谁引起」。异常组描述「这次操作里发生了哪些错误」。JavaScript 的 `AggregateError` 也能装多条错误，Python 的 `except*` 则能直接按类型拆开异常组。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/chains.py" region="group"
+```
+
+```text title="运行输出（节选）"
+已处理参数问题： ['A', 'C']
+向外层继续抛出服务问题： ['B']
+```
+
+内层 `except* ValueError` 得到只剩匹配项的子组。剩余的 `OSError` 向外层继续抛出。组里还有嵌套时，匹配发生在最里层的异常上，匹配项原有的分组层次仍然保留。同一个 `try` 只能选普通 `except` 或 `except*`。普通 `except ExceptionGroup` 适合在边界处理整个组。`ExceptionGroup` 和 `except*` 从 Python 3.11 开始可用。[Python 的异常组与 except*](https://docs.python.org/3/tutorial/errors.html#raising-and-handling-multiple-unrelated-exceptions)
+
+练习里的批次按输入顺序逐个执行，可预期的工具错误只收集，循环结束后统一抛出。请求取消或遇到未约定的异常时直接中止。例如第一个工具的参数错误已记入列表，第二个工具抛出未约定的 `RuntimeError` 时，调用方立即收到原来的 `RuntimeError`，第三个工具不会执行。
+
+### 日志器接收调用，处理器决定输出去向
+
+[2.15](/stage-2/2-15-observability/) 讲过如何用请求编号串起日志，以及为什么要在写出前打码。Python 标准库把写日志分成四种对象。日志器（`Logger`）接收 `info` 等调用，级别允许时产生一条 `LogRecord`。处理器（`Handler`）选择目的地并检查自己的级别。过滤器（`Filter`）可以筛掉记录或给记录补字段。格式器（`Formatter`）把记录变成输出文本。图中用的是处理器上的过滤器。
+
+<Figure
+  name="stage-3/3-7-exceptions-logging/log-route"
+  alt="Logger 收到 info 调用并通过级别检查后生成 LogRecord。向下经 Handler 的级别检查、Filter 补上请求编号、Formatter 转成 JSON，最后写出一行。开启传播时同一记录也会交给祖先的 Handler，不检查祖先 Logger 的级别。两个 Handler 都写出时，就会打印两遍。"
+  caption="图 1　处理器负责输出，开启传播时祖先的处理器也可能输出同一条记录"
+/>
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/log_path.py" region="route"
+```
+
+```bash
+uv run python examples/log_path.py
+```
+
+```text title="运行输出（节选）"
+子 INFO 执行 lookup
+根 INFO 执行 lookup
+子 INFO 执行 lookup
+```
+
+子日志器和根日志器各有一个处理器，第一条事件走了两路。给日志器装了自己的输出处理器时，可以在应用入口把这个日志器的 `propagate` 设成 `False`。如果要让应用统一从根日志器输出，库使用有名字的日志器，由应用入口配置处理器。传播把记录直接给祖先的处理器，祖先日志器的级别和过滤器不会再检查它。排查缺失的日志，先看发起调用的日志器的有效级别，再看实际接收记录的处理器的级别和过滤器。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/log_path.py" region="lazy-and-stack"
+```
+
+```text title="运行输出（节选）"
+正在生成描述
+子 WARNING 准备执行 lookup
+子 ERROR 工具失败
+Traceback (most recent call last):
+```
+
+把格式串和参数分别传入 `logger.debug("准备执行 %s", value)`，拼接会等到格式化记录时才做。日志被级别挡住时，示例里的 `Label.__str__` 没有为 `debug` 运行。参数表达式仍会先执行，传入 `expensive()` 依然会先调用它。
+
+在 `except` 里用 `logger.exception(...)` 会以 ERROR 级别记录并附上当前异常。用默认格式器能看到原始异常和回溯。工具异常的消息、附注和源码行都可能含有私密信息，所以练习先提取允许写入日志的字段，再调用 `logger.error`。[Python 日志指南](https://docs.python.org/3/howto/logging.html)
+
+### 让请求编号在 await 前后保持一致
+
+[Node 的请求上下文](/stage-2/2-15-observability/) 可以通过 `AsyncLocalStorage` 隐式传递请求编号。Python 对应用 `ContextVar`，读取的是当前执行上下文的值。两个 asyncio 任务可以在同一线程交错运行，普通全局变量或线程本地变量挡不住它们互相覆盖。用 `ContextVar.set` 设置编号，它会返回一个 token。退出时用这个 token 恢复之前的值，嵌套调用和异常退出都适用。
+
+练习会让过滤器在产生日志的任务里读取编号。示例里 A 等待 B 开始，B 又等 A 收尾再恢复。运行 `pnpm lesson demo 3.7` 前要回到仓库根目录。
+
+```text title="运行输出（节选）"
+{"level": "INFO", "event": "first_waiting", "request_id": "req-A"}
+{"level": "INFO", "event": "second_started", "request_id": "req-B"}
+{"level": "INFO", "event": "first_resumed", "request_id": "req-A"}
+```
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 3.7`。起始代码满足 **2 / 9** 条。每一步改完，在仓库根目录运行 `pnpm lesson test 3.7`，再用 `pnpm lesson demo 3.7 --mine` 观察自己的代码。
+
+### 第 1 步　替换吞错误的 run_tool
+
+打开 `workspace/3.7/executor.py`。文件顶部已经定义 `Tool` 和 `ToolCall` 两个类型别名，以及三个异常类，保留这些定义。工具接收一段原始参数字符串，被 `await` 后返回字符串。`ToolCall` 把工具函数和传给它的字符串放在一个二元元组里。
+
+把 `run_tool` 整个函数替换为下面的版本，暂时保留原来的 `run_batch`。两条 `except` 只围住工具调用，分别翻译参数错误和工具服务错误。调用方能沿着 `__cause__` 找到原对象。其他异常让调用方自己处理。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step1/executor.py" region="single"
+```
+
+判题应满足 **4 / 9** 条。示例第一幕会输出：
+
+```text title="运行输出（节选）"
+ToolInputError ← ValueError
+```
+
+### 第 2 步　跑完批次再报出已收集的失败
+
+同一文件里，替换整个 `run_batch`。用 `enumerate(..., start=1)` 从 1 开始给调用编号。失败时给 `ToolError` 加位置附注，然后接着执行后面的工具。所有调用结束后，只有失败列表非空时才构造 `ExceptionGroup`。成功批次返回有序的结果列表，空批次返回空列表。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step2/executor.py" region="batch"
+```
+
+附注格式固定为 `第 1 个工具调用失败` 这种样式。示例使用 `except* ToolError` 取得匹配的子组，并逐个打印每次失败的类型和附注。第 1 步只有一条异常也能预览第二幕，`except*` 匹配普通异常时会为它构造一个单项异常组。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/demo.py" region="group"
+```
+
+判题应满足 **5 / 9** 条。第二幕会输出：
+
+```text title="运行输出（节选）"
+ToolInputError，['第 1 个工具调用失败']
+ToolUnavailableError，['第 2 个工具调用失败']
+```
+
+### 第 3 步　在请求边界输出一条安全 JSON 日志
+
+用下面四个代码块依次替换 `workspace/3.7/request_logs.py` 的全部内容。第一块引入标准库和已经写好的执行器，再定义模块级的请求编号变量。任务在没有请求值时读到 `None`。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step3/request_logs.py" region="imports"
+```
+
+第二块把异常对象变成可以序列化的树。每个节点只保留类型和栈帧的函数名、行号。有显式原因就沿着它往下走，没有显式原因时才考虑未隐藏的上下文。异常组的成员放在 `children`。`ancestors` 记录当前路径上的异常对象编号，遇到异常链自己指回上游时就停止向下展开。同一个异常在不同分支上出现时，每条分支照样会包含它。环检测只能防止绕回同一个对象。这里用递归处理一般的调用链，遇到人为构造的上千层嵌套仍可能超过递归深度。生产环境还要限制展开的层数，并标记截断位置。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step3/request_logs.py" region="error-tree"
+```
+
+第三块让过滤器在这个处理器上读取请求编号，格式器用 `json.dumps` 生成一条 JSON 文本。出错时使用固定值 `[REDACTED]` 代替参数。交给日志器的异常树里没有异常原文、源码、附注或原始参数。事件名、请求编号由应用提供，应来自可信来源。换行进入字符串值时，JSON 编码会把它转义，每一行都可独立解析。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step3/request_logs.py" region="logging"
+```
+
+最后是唯一的错误记录点。进入边界先设置请求号，捕获异常组时带着安全的异常树写一次 `tool_batch_failed`，再用裸 `raise` 把原来的组重新抛给调用方。`finally` 恢复进入边界前的请求号。日志器由调用方传进来。库里只创建需要的处理器，示例入口决定把它装在哪里、是否传播。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step3/request_logs.py" region="boundary"
+```
+
+判题应满足 **9 / 9** 条。第三幕里，`tool_batch_failed` 只有一行，`arguments` 是 `[REDACTED]`。沿着 `error.children[0].cause` 能找到 `ValueError`。A、B 的日志各带各的编号，两个请求都结束后的编号为 `null`。
+
+```text title="运行输出（节选）"
+{"level": "INFO", "event": "second_resumed", "request_id": "req-B"}
+{"level": "INFO", "event": "after_requests", "request_id": null}
+日志出现原始参数：否
+```
+
+## 常见错误
+
+### 调用方看到了空字符串
+
+`except Exception: return ""` 把业务失败和程序错误一起藏了起来。示例的第一幕能复现。只接住本层能翻译的错误，让其余错误继续抛出。
+
+### 看到了 ToolInputError，却找不到它的原因
+
+在 `except` 里只写 `raise ToolInputError(...)` 时，`__cause__` 仍为空。默认回溯可能通过 `__context__` 展示上一条异常，判题会检查调用方能否直接沿显式的 `__cause__` 取到原对象。
+
+### 批次报告了第一项失败，后面的调用都没跑
+
+在循环里的 `except ToolError` 中直接 `raise` 会立即离开循环。先按输入顺序收集失败，再在循环结束时用一个异常组抛出。
+
+### 一次故障打出了两遍
+
+在子日志器和根日志器都安装输出处理器时，传播会让同一条记录写两次。`examples/log_path.py` 的前两行可以复现。如果工具层已经打了一次日志，边界再打也会重复。应用入口负责配置传播，工具层抛错，请求边界统一记一次。
+
+### A 恢复执行后，日志带着 B 的请求编号
+
+用普通全局变量记录编号时，B 在 A 等待期间覆盖了这份状态。让请求编号成为 `ContextVar`，在边界内 `set`，退出时用 token `reset`。
+
+### JSON 已经打码，异常消息里仍有原始参数
+
+格式器只把 `arguments` 改成占位符，却调用 `str(error)` 或输出原始异常堆栈。异常消息、附注甚至源码行可能带着输入。练习先取异常类型和栈帧位置，再记录安全的树。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="run_tool 捕获 ValueError 后写 raise ToolInputError('工具参数无效') from cause。调用方该从哪里直接读到 cause？"
+  options={['从 ToolInputError 的 args[0] 取', '从异常的 __cause__ 属性取', '从异常的 __notes__ 第一项取', '从 ToolInputError 类的父类取']}
+  answer={2}
+  explanation="from cause 让 __cause__ 指向原来的异常对象。args[0] 通常是构造外层异常时传入的消息，本例只是一个字符串。"
+/>
+
+<Quiz
+  type="single"
+  question="批次抛出一个包含两条 ValueError、一条 OSError 的 ExceptionGroup。内层只写 except* ValueError，外层会收到什么？"
+  options={['外层收不到异常，内层已经处理整组', '外层依次收到三条独立异常', '一个只包含 OSError 的子组', '原封不动的 ExceptionGroup']}
+  answer={3}
+  explanation="内层拿到 ValueError 子组。只有未匹配的 OSError 继续向外传播，外层看到的仍然是一个组。"
+/>
+
+<Quiz
+  type="single"
+  question="函数在 try 里抛出 ValueError，finally 却执行了 return 'ok'。调用者会看到什么？"
+  options={['函数正常返回字符串 ok', '函数抛出原来那条 ValueError', '函数抛出包装后的 RuntimeError', '函数先返回，再向调用者抛异常']}
+  answer={1}
+  explanation="离开 finally 的 return 覆盖了原先要抛出的异常，所以调用方收到 ok。Python 3.14 起的编译期警告也不会把这次返回变成运行时异常。"
+/>
+
+<Quiz
+  type="single"
+  question="子日志器的级别是 INFO，自有处理器和根处理器也都允许 INFO，传播开着，根日志器本身设置 ERROR。子日志器执行 info 会写几行？"
+  options={['零行，根日志器的级别拦住 INFO', '一行，只输出到根日志器的处理器', '一行，只输出到子日志器的处理器', '两行，各个处理器各写一行']}
+  answer={4}
+  explanation="子日志器接受了记录，子处理器和根处理器都允许它。传播会直接交给根处理器，根日志器的 ERROR 级别不再检查这条记录。"
+/>
+
+<Quiz
+  type="multi"
+  question="工具可能把带密钥的原始参数放进 ValueError 的消息。哪些字段可以按本课设计直接写进日志？"
+  options={['异常类型名和栈帧行号', '对工具异常调用 str 得到的消息', '用固定值替代的 arguments 字段', '工具异常的任意附注和源码行']}
+  answer={[1, 3]}
+  explanation="类型和位置能帮助定位，固定占位值能提示参数已打码。消息、源码行和附注里可能已有输入，给 arguments 打码也挡不住那条泄漏路径。"
+/>
+
+<Quiz
+  type="single"
+  question="同一任务先进入请求 A，又临时进入请求 B。B 完成时调用 reset(token_B)，紧接着在 A 内打日志，此时应带什么编号？"
+  options={['带 B 的编号，因为最后一次 set 是 B', '带 A 的编号，恢复进入 B 前的值', '编号为 null，reset 会清空值', '打日志时抛错，因为编号已被释放']}
+  answer={2}
+  explanation="每次 set 给出的 token 记着修改前的值。B 的 token 恢复成 A，A 的 token 才恢复到进入 A 之前的状态。"
+/>
+
+## 练习
+
+完成 `workspace/3.7/executor.py` 和 `workspace/3.7/request_logs.py` 后，判题会检查 9 条要求：
+
+- 成功的调用返回工具结果，批次结果保持输入顺序
+- 参数错误和服务错误有各自的工具异常，且保留原始原因
+- 键盘中断、取消和未约定的异常原样抛出
+- 批次用 ExceptionGroup 报出所有工具失败，并注明出错位置
+- 每个失败的批次只记一次日志
+- 两个交错请求的编号互不串线，请求退出后恢复原上下文
+- 日志每行都是 JSON，并保留异常组及每条原因链的类型和调用栈
+- 工具参数在日志里打码，异常消息、附注和原始参数不会输出
+- 导入与调用库代码不改变根日志器的配置
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.7" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.7" />
+
+## 小结
+
+- 用窄范围的 `try` 接预期异常。清理放到 `finally`，让原本的返回或异常照常继续。
+- 用 `raise ... from ...` 保留因果关系，用 `ExceptionGroup` 汇总同批失败，用 `except*` 处理部分匹配。
+- 在请求边界记一次，配置留给应用入口。日志器的有效级别、处理器和传播决定一条记录最终出现几次。
+- 让 `ContextVar` 跟着请求，用 token 恢复此前的值。日志只保存允许写进日志系统的字段。
+
+## 延伸阅读
+
+- [Python 教程中的错误与异常](https://docs.python.org/3/tutorial/errors.html)
+- [Python 语言参考中的 raise](https://docs.python.org/3/reference/simple_stmts.html#the-raise-statement)
+- [Python logging 文档](https://docs.python.org/3/library/logging.html)
+- [Python contextvars 文档](https://docs.python.org/3/library/contextvars.html)
+- [Python traceback 文档](https://docs.python.org/3/library/traceback.html#traceback.walk_tb)

@@ -1,0 +1,309 @@
+---
+lesson: '3.6'
+language: python
+goals:
+  - 说清 TypedDict、dataclass 和 Pydantic 在运行时各做什么
+  - 写出拒绝类型错误、多余字段和越界值的工具参数模型
+  - 写出包含所有出错字段的反馈，让模型一次改完
+  - 写出与参数校验共用定义的 JSON Schema，并给内部日志各自创建默认列表
+prerequisites:
+  - '3.5'
+  - '2.8'
+---
+
+## 为什么需要
+
+模型让 Agent 调用 `slow_task`，送来一段文本 `{"seconds":"12"}`。工具接到字符串可能在等待时才报错。用默认配置的 Pydantic 可以跑起来，但它会悄悄把字符串改成整数。参数说明写的是「发数字」，服务实际接受的输入却更宽。
+
+再看一次 `save_note` 调用。模型给了数字标题、漏了正文，还多发了 `debug`。如果只告诉它「参数不合法」，模型只能猜哪里出错。服务可以在工具运行前就把三个问题一起告诉模型。这样的入口叫**边界**：数据从模型进入程序，跨过这道关以后，内部代码才能依赖参数的类型和值。
+
+本节练习用 Python 版 Agent 服务的三个工具 `calculator`、`save_note` 和 `slow_task`。你会写出收参数的校验和发给模型的参数说明。3.10 会把同类边界校验用到 HTTP 请求，3.18 会用到完整的 Python Agent 服务。
+
+## 原理
+
+<Figure
+  name="stage-3/3-6-data-modeling/tool-argument-flow"
+  alt="模型返回工具名和 JSON 文本。先按名称找到参数模型，再解析 JSON 对象，然后检查字段。未知工具、JSON 格式错误和字段错误分别返回说明，成功时才把参数对象交给工具。"
+  caption="图 1　从模型发来的 JSON 文本到工具可用的参数对象"
+/>
+
+### 进来的东西不同，选的模型也不同
+
+[2.8 请求校验](../../stage-2/2-8-validation-errors/)用过 Zod。Pydantic 和 Zod 一样能在运行时验输入。Zod 用 `z.object(...)` 写规则，再从 Schema 推导 TypeScript 类型。Python 的类型标注在运行时可读，Pydantic 用字段标注和配置构造校验器。
+
+| 写法 | 适用位置 | 运行时做什么 |
+| --- | --- | --- |
+| `TypedDict` | 已有可信数据，仍以字典传递 | 告诉检查器有哪些键。值还是普通字典 |
+| `dataclass` | 内部传递配置、上下文和结果 | 生成构造方法等，可添加初始化检查 |
+| Pydantic `BaseModel` | 模型输出、HTTP 请求等外部数据 | 读取标注和约束，校验并构造对象 |
+
+`dataclass` 会读取标注来找到字段，但不会自动按标注校验赋值。需要检查内部约定时可以写 `__post_init__`。它会在自动生成的构造方法初始化字段后执行。这里用 `ToolContext` 存一次调用的运行编号和诊断信息。
+
+<Note>原理示例在课程目录 `lessons/stage-3/3-6-data-modeling` 运行。使用 `-m`，Python 从当前目录按模块名找到示例。</Note>
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/boundaries.py" region="imports"
+```
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/boundaries.py" region="record"
+```
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/boundaries.py" region="probe"
+```
+
+```bash
+cd lessons/stage-3/3-6-data-modeling
+uv run python -m examples.boundaries
+```
+
+```text title="运行输出"
+冻结对象里的列表： ['等候超时'] []
+更换被冻结的字段：失败
+dataclass 收到数字编号： int
+读取普通字典： str
+宽松模式： 12
+严格模式： Input should be a valid integer
+__post_init__： run_id 不能为空
+```
+
+- `slots=True` 给实例预先定好属性位置。这里的实例只能用声明的属性，拼错名字时不能临时加一个新属性。
+- `frozen=True` 禁止重新给字段赋值。它不会递归冻结字段内容，所以 `context.errors.append(...)` 会成功。需要连里面也固定时，可用 `tuple[str, ...]` 存不可变的字符串序列。
+- `field(default_factory=list)` 传入创建列表的函数。每次省略 `errors` 时都调用 `list()`，拿到各自的空列表。Pydantic 对不可哈希的默认值会逐实例深拷贝，也可以用 `Field(default_factory=list)` 直接表达创建意图。
+- 有默认值和允许空值是两件事。`str | None` 允许显式传 `None`，加上 `= None` 后才允许调用方省略字段。Pydantic 默认不校验默认值，要校验可以显式写 `Field(default=None, validate_default=True)`，其中 `None` 也必须符合字段类型。
+
+### 两道检查，先读 JSON 再验字段
+
+`[]` 是合法 JSON，但工具参数要求顶层是对象。Python 的 `json.loads` 默认还接受 `NaN` 和 `Infinity`，它们不是标准 JSON 字面量。本课先完成 JSON 解析，确认顶层是字典，再把字典交给 `model_validate`。这样可以给语法错误和字段错误不同的提示。
+
+`strict=True` 能阻止整数自动接收 `"12"` 和 `true`。JSON Schema 对整数的判断还有一个细节：`12.0` 和 `12` 都是数学上的整数。Python 的 JSON 解析却分别给出 `float` 和 `int`。我们用一个在字段校验前执行的转换，只把整数值的浮点数改成 `int`，再检查 1～60。数字字符串仍被拒绝，`12.5` 也被拒绝。
+
+`is_integer()` 检查的是解析后的 `float`。例如 `1.00000000000000001` 在解析时已舍入成 `1.0`，因此本课与实际 Agent 都会把它当成 1 秒。要按输入中的十进制数值判断，需要在解析阶段保留精度。
+
+额外字段由 `extra` 决定。默认 `ignore` 会忽略它，`allow` 会保留它，`forbid` 会将它作为错误。工具输入要对齐 `additionalProperties: false`，因此这里使用 `forbid`。这也能发现模型拼错可选字段，避免调用看起来成功、拼错的设置实际没生效。
+
+### 字段规则和对象规则各写在哪
+
+`Annotated[T, 规则]` 给类型 `T` 附加信息。类型检查器仍将字段看作 `T`，Pydantic 会读取后面的约束。`Field(ge=1, le=60)` 既能检查范围，也能生成 JSON Schema 中的 `minimum`、`maximum`。`BeforeValidator` 可以先规范化收到的值。另一个写法是 `@field_validator`，适合把逻辑命名后留在类里。它默认在字段类型校验后执行，拿到的是已经过类型校验的值。
+
+如果一条规则要同时看多个字段，例如结束页不能小于开始页，把它放进 `@model_validator(mode="after")`。此时字段已校验，`self` 是构建好的模型。`Self` 表示返回当前对象对应的类型。若默认值也要经过字段校验器，需开启 `validate_default`。
+
+下面用一个独立的搜索配置演示这些写法。它只用来观察校验，没有注册到工具列表。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/model_shapes.py" region="validators"
+```
+
+某个 API 允许「按编号」或「按范围」查找时，可以用 `kind` 先确定是哪种结构，再按那种结构校验。它叫**带判别字段的联合**，和 TypeScript 的 discriminated union 思路相同。`Literal["range"]` 表示字段只能是字面值 `"range"`。`Field(discriminator="kind")` 让 Pydantic 按这个字段选分支，`TypeAdapter` 可以直接校验整个联合。本课的工具名已经和参数分开传，直接用工具名查表即可。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/model_shapes.py" region="union"
+```
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/model_shapes.py" region="probe"
+```
+
+```bash
+uv run python -m examples.model_shapes
+```
+
+```text title="运行输出"
+{'kind': 'range', 'query': {'start': 2, 'end': 6, 'displayLabel': '本周'}}
+Value error, end 不能比 start 小
+```
+
+输入字段仍叫 `label`。因为定义了序列化别名，调用 `model_dump(by_alias=True)` 后输出字段叫 `displayLabel`。模型属性依然是 `label`，所以内部代码不需要跟着外部字段命名改。给模型发的是**输入**规则，本课用 `model_json_schema()` 的默认校验模式。
+
+## 动手写
+
+目标文件是 `workspace/3.6/tool_models.py`。工具表 `TOOL_MODELS` 已经写好，每个名字关联一段描述和一个参数模型。后续保留登记表，修改参数、解析和说明的生成方式。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/starter/tool_models.py" region="registry"
+```
+
+`parse_tool_call(name, raw_arguments)` 成功时返回参数对象，失败时返回一段字符串供模型修改调用。`tool_definitions()` 返回给模型的工具定义列表。`ToolCallLog(tool_name)` 是本练习的内部记录对象，调用者可用 `errors.append(...)` 记录错误。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.6" />
+
+起始代码满足 2 条。三个工具能收合法输入，也能提示调用了不存在的工具。它还会把 `"12"` 当作 12，缺少范围检查，也没有生成工具说明。
+
+### 第 1 步：写出三种工具的字段和约束
+
+把文件开头两行导入改成下面两行，再整体替换 `ToolArguments` 到 `SlowTaskArguments` 的类定义。新代码在基类下面增加了 `integral_float_to_int`。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/steps/step1/tool_models.py" lines="1-3"
+```
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/steps/step1/tool_models.py" region="models"
+```
+
+- `calculator` 先限制表达式可用的字符和长度。像 `1 +` 的字符串仍可能通过，处理表达式语法是计算工具执行时的工作。
+- `save_note` 要求标题与内容都有值，各自有长度上限。校验通过只表示参数合规，3.18 的执行器还会在写笔记之前等待用户确认。
+- `slow_task` 在检查类型和范围之前会调用 `integral_float_to_int`。这里把 `BeforeValidator` 放在 `Field` 后面，使生成的 Schema 能用标准的 `minimum` 和 `maximum` 表示范围。
+
+<Command step={3} title="判题" command="pnpm lesson test 3.6" />
+
+现在通过 5 条。新增通过了字段类型、字段范围和校验后不能重新赋值三条。运行示例对照数字字符串和同值的数字。
+
+```bash
+pnpm lesson demo 3.6 --mine
+```
+
+```text title="运行输出（第 1 步，第 1 幕节选）"
+{"seconds":"12"} → 参数不合法
+{"seconds":12.0} → {'seconds': 12}
+```
+
+### 第 2 步：分清 JSON 错误和字段错误
+
+在文件第一行加 `import json`，然后把原来的 `parse_tool_call` 整体替换成下面的两个函数，位置仍在 `TOOL_MODELS` 之后。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/steps/step2/tool_models.py" region="parse"
+```
+
+`parse_constant` 指定读到非标准数值字面量时怎么处理。这里让它抛异常，阻止 `NaN` 被当成数据。编码这一步与实际 Agent 服务的用途相同。例如 `"\ud800"` 可以被读成孤立的 Unicode 代理码点，却无法编码成 UTF-8。键和值都要检查。成对的转义如 `\ud83d\ude03` 会解码成一个 😃，可以正常通过。先发现孤立的码点，避免之后存储工具结果时报编码错误。
+
+`ValidationError.errors()` 返回结构化的错误列表。`loc` 是出错位置，`msg` 是给读者看的原因。这里的参数字段没有嵌套，位置通常只有一个字段名。遍历所有问题，只使用位置与原因。把字段名放进 `json.dumps` 可保留汉字，也能把键名里的换行写成转义。措辞可以自定，只要告诉模型具体字段以及怎样修正。3.18 的完整 Agent 会先处理 JSON，再检查工具名，字段校验失败时返回需修正的字段列表。本课先查工具名，再用详细的逐字段原因练习反馈。
+
+<Command step={4} title="判题" command="pnpm lesson test 3.6" />
+
+现在通过 7 条。新增通过了非法 JSON 对象、一次报告所有字段错误两条。再次运行 `pnpm lesson demo 3.6 --mine`，看第 2 幕。
+
+```text title="运行输出（第 2 步，第 2 幕节选）"
+参数不合法：
+"title"：Input should be a valid string
+"content"：Field required
+"debug"：Extra inputs are not permitted
+```
+
+### 第 3 步：从同一模型生成 Schema，给日志各建一张列表
+
+把文件开头、直到 `from pydantic import...` 为止的全部导入替换成以下代码。旧日志里的 `ClassVar` 不再需要。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/tool_models.py" region="imports"
+```
+
+替换整个 `tool_definitions`。工具定义里的 `function.parameters` 就是供模型参考的 JSON Schema。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/tool_models.py" region="schema"
+```
+
+运行时校验和工具说明读取同一份字段约束。比如修改秒数上限时，生成的 Schema 会跟着更新。Pydantic 还会添加 `title` 等展示信息。3.18 的 Agent 服务为了匹配工具规格，在发出前清掉这些自动生成的标题，本课保留它们。
+
+把文件末尾整个 `ToolCallLog` 类替换成内部 dataclass。省略 `errors` 时，构造函数调用 `list()` 创建列表。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/tool_models.py" region="log"
+```
+
+<Command step={5} title="判题" command="pnpm lesson test 3.6" />
+
+现在 9 条全通过。再运行 `pnpm lesson demo 3.6 --mine`。第 3 幕能看到 `slow_task` 的 `parameters` 中有 `"additionalProperties": false`，第 4 幕的输出如下。
+
+```text title="运行输出（第 3 步，第 4 幕节选）"
+第一条：['参数错误']；第二条：[]
+```
+
+## 常见错误
+
+### `"12"` 或 `true` 也能让工具开始等待
+
+没有开启严格模式时，Pydantic 可以把这两种输入转换成整数。给基类开启 `strict=True`。只为已经解析成浮点数的整数值做转换，避免 `int(value)` 把数字字符串、布尔值或小数也收进去。用示例第 1 幕验证。
+
+### 发来 `seconds: 61.0` 也能通过
+
+把数字规范成 `int` 后仍要校验范围。类型说明只有 `int` 时，Pydantic 不知道业务只允许 1～60 秒。用 `Field(ge=1, le=60)` 声明数值范围。计算和笔记字段的长度也要显式声明。用「拒绝不合规的运算表达式、笔记长度和等待秒数」验证。
+
+### 参数有三个问题，模型只收到一个提示
+
+只读 `errors()[0]` 会丢下剩余字段，用 `str(error)` 又会把 Pydantic 的模型名和链接一起发出去。遍历 `errors()`，根据 `loc` 和 `msg` 汇总。开启 `extra="forbid"` 后，多余字段才会进错误列表。用示例第 2 幕验证。
+
+### 执行工具前还能把 1 秒改成 2 秒
+
+基类既不校验赋值也没被冻结时，一次构造校验无法约束后面的修改。基类加上 `frozen=True`，这样已校验的字符串和整数不能被重新赋值。用「校验成功后不能重新给参数字段赋值」验证。
+
+### 记第一条调用的错误，第二条也出现同一条错误
+
+把同一个类属性列表给每个实例，改动会留在共享列表里。用 dataclass 的 `field(default_factory=list)`，每个实例创建自己的列表。用示例第 4 幕验证。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="给 TypedDict 的 seconds 标成 int，从 JSON 解析后得到 {'seconds': '12'}，在运行时读这个字典的 seconds 会怎样？"
+  options={['返回整数 12，标注会自动转换数字字符串', '返回字符串，TypedDict 不负责运行时校验', '抛出 ValidationError，字段没通过类型检查', '返回 None，因为不匹配的字段读不到']}
+  answer={2}
+  explanation="对象仍是普通字典，读取键会得到字符串。TypedDict 能让静态检查器指出代码中的类型问题，运行时转换和拒绝输入要由校验代码完成。"
+/>
+
+<Quiz
+  type="single"
+  question="本课的 slow_task 只允许范围为 1～60 的整数值。以下哪一组的两个 JSON 参数值都能通过？"
+  options={['1 和 60.0', '1.5 和 60', 'true 和 1', '0.0 和 60']}
+  answer={1}
+  explanation="1 与 60.0 都是整数值，且在边界内。60.0 会在检查类型之前转为 int。0.0 也可以先转成 int，但之后的下限检查仍会失败。"
+/>
+
+<Quiz
+  type="single"
+  question="标题与内容都合法，只多传了 debug: true，模型设置为 extra='ignore'。校验会怎样？"
+  options={['报错，任何模型都会拒绝没声明的字段', '成功，debug 会留在结果中供工具读取', '成功，debug 会被丢掉', '成功，但 debug 在结果中的值会变成 None']}
+  answer={3}
+  explanation="ignore 会在构造模型时丢掉额外字段。若希望保留它用 allow，若希望字段多出来时失败用 forbid。"
+/>
+
+<Quiz
+  type="single"
+  question="dataclass 设置 frozen=True，字段 errors 用 field(default_factory=list)。在第一个实例执行 errors.append('超时') 会怎样？"
+  options={['抛 FrozenInstanceError，列表也被冻结', '追加成功，两条调用都会看到同一条错误', '抛 TypeError，default_factory 让列表变成了元组', '追加成功，只影响第一个实例的列表']}
+  answer={4}
+  explanation="冻结选项限制字段赋值，append 改动的是字段已经指向的列表。default_factory 为省略 errors 的每次构造调用 list()，所以两个实例不共享列表。"
+/>
+
+<Quiz
+  type="single"
+  question="要保证 end 不小于 start，并希望比较前先完成两个字段的类型校验，应该把规则放在哪？"
+  options={['对象校验器，用 after 模式比较两个字段', 'end 的序列化别名，把边界规则写进名字', '给 start 设置默认值，每次比较都会自动执行', '用判别字段选模型，把 end 同时当成模型标签']}
+  answer={1}
+  explanation="after 对象校验器拿到完整的模型，可直接访问已校验的 start 和 end。字段的序列化别名只影响输出名，无法实现值之间的关系。"
+/>
+
+<Quiz
+  type="single"
+  question="只设置 serialization_alias='displayLabel'，输入仍叫 label。调用 model_dump(by_alias=True) 后字段名是什么？"
+  options={['label，输入与输出必须保留同名字段', 'displayLabel，序列化时使用输出别名', 'label 和 displayLabel，两个键会同时输出', '没有这个字段，有别名时默认不序列化']}
+  answer={2}
+  explanation="输入仍由 label 对应。开启 by_alias 后，输出用 displayLabel 这个序列化别名，Python 对象内部的属性名仍是 label。"
+/>
+
+## 练习
+
+实现 `workspace/3.6/tool_models.py`，判题检查 9 条要求。
+
+- 三个工具都能把合法 JSON 转成参数对象
+- 工具名未注册时返回未知工具的说明
+- 字段类型错误时拒绝输入，数字字符串和布尔值不能代替整数
+- 拒绝不合规的运算表达式、笔记长度和等待秒数
+- 校验成功后不能重新给参数字段赋值
+- 非法 JSON 或顶层不是对象时返回 JSON 对象错误
+- 一次报出缺失、类型错误和多余的字段，去掉库的内部信息
+- 三个工具的 Schema 包含字段说明、实际约束，并禁止多余字段
+- 每条调用日志的默认错误列表独立
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.6" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.6" />
+
+## 小结
+
+- Pydantic 用于边界校验，dataclass 用于内部记录，TypedDict 为字典提供静态类型。
+- 工具名决定使用哪个参数模型。先解析 JSON 对象，再验证字段，并把所有字段错误一起返回。
+- 参数校验与工具说明共用字段定义。提前选择严格程度、额外字段规则以及整数值需要的转换。
+- 冻结限制字段替换，默认工厂负责为每个实例创建独立的可变默认值。
+
+## 延伸阅读
+
+- [Python dataclasses](https://docs.python.org/3/library/dataclasses.html)
+- [Pydantic 严格模式](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/)
+- [Pydantic 字段与对象校验器](https://pydantic.dev/docs/validation/latest/concepts/validators/)
+- [Pydantic JSON Schema](https://pydantic.dev/docs/validation/latest/concepts/json_schema/)
+- [JSON Schema 数值类型](https://json-schema.org/understanding-json-schema/reference/numeric)

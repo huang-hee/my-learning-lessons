@@ -49,8 +49,8 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 - 判题没通过时，先列出没满足的要求，再给出期望值与实际值；代码一运行就报错时先给出错误和位置；分步完成的课程（如 2.19）先给各步进度，只展开第一个没完成的步骤。加 `--verbose` 能看到全部要求和堆栈。
 - 判题没通过时，最后一行是 pnpm 的 `[ELIFECYCLE] Command failed with exit code 1.`：这是课程命令以退出码 1 结束时 pnpm 附带的提示，不是程序崩溃，看它上面的判题结论即可。
 - 想从头再来：`pnpm lesson reset 1.7`，原来的代码会先备份到 `workspace/.backup`。
-- 在 `workspace/<编号>` 里不用安装依赖，也不要运行 `npm install`、`pnpm install`，依赖已经从课程目录链接过来；运行脚本和工具用 `npm run …`、`npx …`，不用 `pnpm …`（它会先重装一遍，弄乱课程的依赖）。不小心装了，`pnpm lesson doctor <编号>` 会告诉你怎么恢复。
-- 编辑器里直接打开 `workspace/<编号>` 即可：TypeScript 课已经链接好依赖和 tsconfig；Python 课的解释器选课程目录下的 `.venv`，`start` 时会打印具体路径。
+- TypeScript 课在 `workspace/<编号>` 里不用安装依赖，也不要运行 `npm install`、`pnpm install`，依赖已经从课程目录链接过来；运行脚本和工具用 `npm run …`、`npx …`，不用 `pnpm …`（它会先重装一遍，弄乱课程的依赖）。不小心装了，`pnpm lesson doctor <编号>` 会告诉你怎么恢复。
+- 编辑器里直接打开 `workspace/<编号>` 即可。TypeScript 课已经链接好依赖和 tsconfig。Python 课通常选课程目录的 `.venv`，具体解释器路径见 `start` 的提示。3.2 和 3.18 的练习本身是独立项目，编辑器用 `workspace/<编号>/.venv` 里的解释器。按课文在练习目录同步依赖后，这个环境才会生成。`start` 会保留已有的自选配置，需要切换时可按提示手动选择。3.2 的判题和示例使用课程环境。3.18 的契约测试会启动被测项目，参考服务与练习服务各用自己的环境。
 
 ## 课程命令
 

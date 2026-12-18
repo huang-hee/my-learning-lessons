@@ -115,8 +115,24 @@ describe('第 5 步 工具：失败后任务继续', () => {
     expect(tools[0]?.data.arguments).toEqual({ expr: '1+2' });
   });
 
-  it('调用不存在的工具：tool.failed（unknown_tool）', async () => {
+  it('调用不存在的工具或模型没给工具名：tool.failed（unknown_tool）', async () => {
     await expectToolFailureThenCompleted('unknown-tool', 'unknown_tool');
+
+    const { run, tools } = await expectToolFailureThenCompleted(
+      'missing-tool-name',
+      'unknown_tool',
+    );
+    expect(tools[0]?.data).toMatchObject({ name: '', arguments: {} });
+    expect(run.output).toBe('工具执行失败。');
+    const messages = await fixture().api.messages(run.session_id);
+    expect(messages.map((message) => message.role)).toEqual(['user', 'tool', 'assistant']);
+    expect(messages[1]).toMatchObject({
+      tool_call_id: tools[0]?.data.call_id,
+      tool_name: tools[0]?.data.name,
+    });
+    expect(JSON.parse(messages[1]!.content)).toMatchObject({
+      error: { code: tools[1]?.data.error?.code },
+    });
   });
 
   it('工具执行出错（除以零）：tool.failed（tool_error）', async () => {

@@ -1,0 +1,368 @@
+---
+lesson: '3.11'
+language: python
+goals:
+  - 写出边读模型分片边发送的 SSE 接口
+  - 判断响应头发出前后应该怎么报告上游错误
+  - 写出等待下一片时的心跳与服务停机事件
+  - 说清客户端断开后怎样取消读取并完成清理
+prerequisites:
+  - '2.5'
+  - '3.9'
+  - '3.10'
+---
+
+## 为什么需要
+
+用户问完问题，聊天界面出现一个正在等待的光标。服务端如果要等模型写完整段才发响应，用户连第一句也看不到。用户点「停止」后，模型连接还可能留在服务器里，继续生成根本没人会读的文字。
+
+这节课写一个 `POST /v1/chat`。模型每吐一片，客户端就收到一条 SSE 消息。客户端断开后，接口关掉属于这次请求的模型连接。先在仓库根目录运行参考示例，模型由课程在本机启动。
+
+<Command step={1} title="看流式回复和断开" command="pnpm lesson demo 3.11" />
+
+```text title="运行输出（节选）"
+① 第一片到达后逐片显示
+HTTP 200 · text/event-stream; charset=utf-8
+delta {'text': '你好'}
+delta {'text': '，我'}
+delta {'text': '是模'}
+delta {'text': '拟模'}
+delta {'text': '型。'}
+done {}
+
+③ 客户端收一片就断开
+收到 {'text': '流式输出'}
+断开前模型请求数 1
+断开后模型请求数 0
+```
+
+练习按 [2.5 原生 HTTP 流](../../stage-2/2-5-native-http-streaming/) 的方式处理字节流，继续用 [3.9 的任务取消](../3-9-asyncio/) 和 3.10 的应用工厂、生命周期。3.18 会用 SSE 发送已记录的任务事件。那里的订阅者离开后，后台任务还有自己的生命周期。本课的模型请求由当前聊天连接独占。
+
+## 原理
+
+### 一条消息在哪里结束
+
+SSE（Server-Sent Events）是 HTTP 响应正文里的一种文本格式。事件名写在 `event:` 行，数据写在 `data:` 行，一条事件用空行结尾。以冒号开头的行是注释，适合做心跳，也就是发一点数据让连接保持活跃。
+
+```text title="SSE 响应正文"
+event: delta
+data: {"text":"你好"}
+
+: ping
+
+event: done
+data: {}
+
+```
+
+服务端一次 `yield` 可以交给框架一条完整事件。到了客户端，一个网络块可能包含半条、整条或好几条事件。和 2.5 相同，用 `fetch` 发 POST 后读取 `response.body`，按 UTF-8 解码和 SSE 的空行组装消息。用户点停止时调用给这次 `fetch` 的 `AbortController.abort()`。浏览器内置的 `EventSource` 适合直接订阅 GET 地址，这个 POST 需要带问题的 JSON 请求体。
+
+用 `json.dumps` 编码文本，模型内容中的换行会成为 JSON 字符串里的转义。客户端把整条事件的 `data` 解成 JSON，得到原文字。直接把模型文本拼到 `data:` 行里，文本中的空行可能让一条事件提前结束。
+
+SSE 只在 CRLF、CR 或 LF 处换行。上游 JSON 可以把 U+2028 这样的 Unicode 字符原样放在字符串里。起始代码用 HTTPX 的文本迭代器做增量解码，再按 SSE 的规则找行尾。
+
+### 先确认上游状态，再承诺下游状态
+
+每次聊天都有两条 HTTP 连接。网关一边做客户端，通过 HTTPX 请求模拟模型，另一边做服务端，把事件送给浏览器。
+
+1. 路由先打开模型连接并检查 HTTP 状态。模型返回 500，或网关连不上模型时，网关仍来得及向浏览器返回 502 和 JSON 错误体。
+2. 模型握手成功后，网关交给 FastAPI 一个流式响应。响应对象先发送下游 HTTP 状态和响应头，随后再迭代响应正文。
+3. 正文发到一半模型断开，浏览器已经看到 200。此时发送最后一条 `error` 事件，然后正常关闭下游响应。即使握手已经成功、模型第一片正文还没到，响应一旦开始，也走这条错误路径。
+
+起始代码的 `open_model()` 使用 `client.send(..., stream=True)`。调用返回时，上游状态和响应头已经可用，正文由后面的迭代器接着读。握手期间由 HTTPX 的连接和读取超时约束等待，开始 SSE 响应后才进入下面的断开处理。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/starter/upstream.py" region="connect"
+```
+
+示例分别请求模拟模型的 `server-error`（直接返回 500）和 `stream-cut`（发几片，再中断连接）。
+
+```text title="运行输出（节选）"
+② 响应头前后，上游出错
+响应头前 502 {'error': {'code': 'upstream_error', 'message': '模型响应失败'}}
+开始响应 200
+响应头后 {'code': 'upstream_error', 'message': '模型响应失败'}
+```
+
+### 异步生成器把控制权交回框架
+
+`async def` 中写 `yield` 得到**异步生成器**。和 JavaScript 的 `async function*` 一样，每次请求下一项时，它可以先等待 I/O，再交出一项。Python 的 `async for` 会不断异步取下一项。只要 `yield` 已经把数据交出去，发送者就能先写网络，再来请求下一项。
+
+提前 `break` 时，生成器可能停在上一次的 `yield`。用 `contextlib.aclosing` 为取数据的代码划出生命周期，离开作用域会调用并等待生成器的 `aclose()`。
+
+以下探针在课程目录中运行。示例的 HTTP 服务在本机。
+
+```bash
+cd lessons/stage-3/3-11-streaming-disconnect
+uv run python -m examples.probes
+```
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/probes.py" region="close"
+```
+
+```text title="运行输出（节选）"
+① 提前退出 async for
+第一片
+已跳出循环
+执行 finally
+已离开 aclosing
+```
+
+生成器 `yield` 后，调用方可以继续执行。把 `asyncio.timeout` 的作用域留在 `yield` 外面，超时取消可能落到调用方接下来执行的 `await` 上。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/probes.py" region="timeout"
+```
+
+```text title="运行输出（节选）"
+② 把 timeout 留在 yield 外层
+第一片
+超时取消落到了调用方
+```
+
+`TaskGroup` 也绑定进入它的父任务。生成器停在 `yield` 时，组里的子任务失败，会取消目前可能正在发送响应的父任务。把超时限制在一次等待内，把任务组的生命周期放到生成器的调用者一侧，或者用本课这种形式显式持有、取消并等待读任务。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/probes.py" region="taskgroup"
+```
+
+```text title="运行输出（节选）"
+第一片
+子任务失败，调用方收到取消
+重新进入生成器，任务组报告失败
+```
+
+
+### 连接断开时，有两处可能停下来
+
+<Figure
+  name="stage-3/3-11-streaming-disconnect/disconnect"
+  alt="浏览器断开下游连接，Uvicorn 发现断开并送出 http.disconnect。Starlette 取消发送任务，退出响应时等待上游读取和连接清理。模拟模型发现上游连接关闭并停止生成。"
+  caption="图 1　取消从客户端传到当前聊天使用的上游连接"
+/>
+
+本课的 Uvicorn HTTP 服务器使用 ASGI HTTP 2.3。ASGI 是 Python Web 框架与服务器传递请求和响应消息的接口。Starlette 为这个流式响应启动发送任务，同时等 `http.disconnect`。这时有两种可能。
+
+- 发送任务正在等待生成器的下一项。任务被取消，生成器会在等待处收到 `CancelledError`。
+- 生成器已经交出一片，任务正在等把这一片写进网络。生成器停在 `yield`，这时由外层响应对象负责等它关闭。
+
+Starlette 在 ASGI HTTP 2.4 及以上使用另一条路径，从发送失败发现连接关闭。本课的真实断开判题覆盖 Uvicorn HTTP 2.3，并另造一个「写网络写到一半」的场景核对收尾。
+
+清理自己的异步操作也会遇到取消。Starlette 在这里使用 AnyIO 的取消作用域，作用域一旦取消，任务在新的挂起点还可能再次收到取消。如果 `finally` 里的 `await` 要做必要的清理，把这一小段放进 `CancelScope(shield=True)`。把正常工作留在屏蔽范围外，取消才能尽快打断它。
+
+### 心跳与中间件
+
+收到第一片前、两片之间都有可能空闲。心跳每隔一段空闲时间向客户端发一行注释，用来降低连接被中间设备当作空闲连接切断的概率。等待心跳截止时间时，模型读取要继续。可以给读取建一个任务，再用 `asyncio.wait` 等它。等待超时时发送注释，下一轮继续等同一个任务。
+
+FastAPI 的声明式写法是给路由写 `response_class=EventSourceResponse`，在路由体里直接 `yield ServerSentEvent`。框架会编码 SSE，并给空闲连接加心跳。这种写法的心跳间隔由 FastAPI 固定。显式返回 `EventSourceResponse` 时，示例自行编码消息、发心跳，也能在交出响应对象前完成模型握手。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/probes.py" region="declaration"
+```
+
+```text title="运行输出（节选）"
+③ FastAPI 声明式 SSE
+自动编码 Frame(event='delta', data={'text': '你好'})
+自动编码路由断开后已清理
+```
+
+框架收到一条事件后，中间件仍然决定什么时候交给网络。下面的探针先发第一片，再用一扇「门」阻止尾片，并观察开门前能不能收到正文。第一种直接发送。第二、三种走 `GZipMiddleware`，分别发送 SSE 和二进制正文。第四种用一个会收齐正文才发送的中间件。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/probes.py" region="buffered"
+```
+
+```text title="运行输出（节选）"
+④ 中间件什么时候交付第一片
+直接返回 SSE（压缩：无）· 放行尾片前收到正文：是
+启用 GZipMiddleware，返回 SSE（压缩：无）· 放行尾片前收到正文：是
+启用 GZipMiddleware，返回二进制流（压缩：gzip）· 放行尾片前收到正文：是
+中间件收齐正文，返回 SSE（压缩：无）· 放行尾片前收到正文：否
+```
+
+Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二进制响应虽然有 gzip 压缩，第一片也能读到。换成另一层压缩或代理时，沿实际部署路径检查第一条完整事件什么时候到。响应头 `X-Accel-Buffering: no` 是给支持它的反向代理的提示。上面的收齐正文中间件依然会攒住事件。
+
+## 动手写
+
+在仓库根目录运行命令，起始代码复制到 `workspace/3.11/`。本节编辑这个目录里的 `chat.py`。每步的导入区是从文件第一行到 `class ChatRequest` 上方的空行，新增、替换代码请保留 `ChatRequest`、`UPSTREAM_ERROR` 和 `chat()`。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.11" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.11" />
+
+起始代码的 `collect()` 从模型读完整段文本，最后才发送一个 JSON 对象。判题已满足 1 条，也就是模型 HTTP 握手失败时返回 502。前置检查在 `chat()` 里，后续每步都继续用它。它调用起始代码提供的 `open_model()`，成功后把仍然打开的上游响应交给 `reply()`。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/starter/chat.py" region="shared"
+```
+
+### 第 1 步：每片文本写成一条 SSE 消息
+
+先替换 `chat.py` 的导入区。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step1/chat.py" region="imports"
+```
+
+把现有的 `collect()` 和 `reply()` 替换成下面这段。调用 `model_text()` 得到上游文本流，每拿到一片就编码成一个 `delta` 事件。正常迭代完发送 `done`。`aclosing` 让模型生成器和 HTTP 响应在离开时关闭。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step1/chat.py" region="manual"
+```
+
+再次判题，应满足 5 条。首片已经可以独立到达，两个请求各自的迭代器互不干扰。用 `pnpm lesson demo 3.11 --mine` 看第一幕，`delta` 会逐行打印。第二幕的流中断仍会让下游看到异常断开。
+
+### 第 2 步：接住中途失败，加心跳和确定的清理
+
+替换导入区，再把 `SSE_HEADERS` 到文件结尾替换为下面三个代码块，按顺序排列。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step2/chat.py" region="imports"
+```
+
+第一块换用 FastAPI 自带的 `EventSourceResponse` 和 SSE 编码函数，将上游连接与生成器一起交给 `ManagedSSE` 管理。它的 `finally` 覆盖读取下一片、发送当前片和发送响应头的过程。嵌套的 `aclosing` 先关闭正文生成器，再关闭上游响应。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step2/chat.py" region="response"
+```
+
+第二块让模型读取独立等待。`asyncio.wait` 超时后，`next_chunk` 仍然运行，下一轮继续等它。拿到一片并发送完，再建下一次读取任务。模型中途失败时发送 `error`。取消请求时，`CancelledError` 会穿过这两个具体的异常分支，由 `finally` 关闭读任务和迭代器。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step2/chat.py" region="events"
+```
+
+第三块把响应、上游和生成器接起来。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step2/chat.py" region="reply"
+```
+
+再次判题，应满足 8 条。示例第二幕现在会打印 `error` 数据，即使模型把自己的连接直接断开。第三幕会看到关闭客户端一侧后，模拟模型的在途请求数从 1 变成 0。
+
+### 第 3 步：服务停机时发最后一条消息
+
+应用启动时，`chat_app.py` 把应用工厂和 HTTP 服务连接到同一个 `asyncio.Event`。这个事件像一个单向开关。一旦切到停止，所有等待它的流都能得知。Uvicorn 开始关服务时，`ChatServer` 先设置这个开关，再请父类排空在途 HTTP 请求。排空后才进入应用的 lifespan 收尾。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/starter/chat_app.py" region="shutdown"
+```
+
+把 `chat.py` 的 `events()` 和 `reply()` 换成下面两块。等待范围增加一个停机任务，等其中任意一个就绪。如果两个任务都已就绪，优先发 `shutdown`，然后退出。最后把两个任务都关掉。停机事件是给仍连接着的客户端的。
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/solution/chat.py" region="events"
+```
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/solution/chat.py" region="reply"
+```
+
+再次判题，应满足 9 条。停机用例让模型握手后一直保持沉默，客户端看到心跳后才启动服务器关闭。收到 `shutdown` 并读到 HTTP 正文结束，模拟模型的连接也会释放。
+
+## 常见错误
+
+<Callout type="warning" title="聊天窗口一直显示等待，最后突然出现整段文字">
+  起始代码先拼接所有模型分片。遇到逐片生成的上游，在异步生成器里收到一片就发一条 delta。也检查有没有中间件收齐正文才发送。
+</Callout>
+
+<Callout type="warning" title="客户端先看到 200，随后连接异常中止">
+  把连接模型、检查模型状态放进送正文的生成器，会让 HTTP 200 在握手前就发出。先完成握手。之后正文读取失败时，用最后一条 error 报告错误。
+</Callout>
+
+<Callout type="warning" title="一发心跳，后面的文字就断了">
+  对正在读取分片的任务直接使用 wait_for，超时时它会尝试取消这个读任务。等待同一个任务时，可用 asyncio.wait 的 timeout 保留仍在进行的读取。
+</Callout>
+
+<Callout type="warning" title="请求已断开，上游连接还开着">
+  发送中断时，生成器可能正停在 yield。把确定的清理放在响应对象的 finally 中，关闭暂停的生成器，再关闭底下的 HTTP 响应。遇到 AnyIO 取消作用域时，让必要的异步清理在屏蔽范围内完成。
+</Callout>
+
+<Callout type="warning" title="停机后，最后几个聊天窗口一直等着">
+  Uvicorn 先等在途请求结束，之后才给应用 lifespan 发关闭消息。若停机开关只在 lifespan 收尾时设置，流和服务器就会互相等。让服务器开始排空前先发出应用层信号。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="一条 delta 被拆到两个网络块里，第一个块只带 data 行的前半截。客户端什么时候更新界面？"
+  options={['第一个网络块到达就直接 JSON.parse', '缓冲到 SSE 事件的空行，再解析并更新', '等整条 HTTP 响应结束，再对所有数据解析', '等到 TCP 连接进入下一次请求，再更新界面']}
+  answer={2}
+  explanation="网络块和 SSE 事件是两种边界。完整事件的空行到齐后，该事件的数据才交给 JSON 解析。等整个 HTTP 流结束会丢掉逐片显示的效果。"
+/>
+
+<Quiz
+  type="single"
+  question="网关已经发出 200 和两条 delta，模拟模型随后断开。客户端还在连接上，网关应当做什么？"
+  options={['把状态改成 502，再输出错误 JSON', '直接关闭 socket，让客户端从协议异常猜原因', '发 done，正文到此为止就视为成功', '发一条 error 事件，随后结束响应']}
+  answer={4}
+  explanation="HTTP 状态已经送出，后续由 SSE 事件传达业务结果。done 表示模型正常生成完成，提前断开时发它会误报成功。"
+/>
+
+<Quiz
+  type="single"
+  question="两片模型文本之间，等待任务第一次在 asyncio.wait 里超时。接下来怎么做？"
+  options={['发心跳，继续等待原来的读任务', '取消原来的读任务，再启动一次新的读取', '提交一个新的模型请求等待下一片文本', '发结束事件，让客户端重新发请求']}
+  answer={1}
+  explanation="wait 只结束这次等待，模型读取仍在进行。取消任务再起一个读取会中断原来的读操作，可能连同上游流一并关闭。"
+/>
+
+<Quiz
+  type="single"
+  question="生成器刚 yield 一片，发送任务在向客户端写的时候被取消。哪层能可靠地开始清理？"
+  options={['生成器下一次继续运行时，再去关上游', '应用 lifespan 中统一关闭所有共享客户端', '包着整个发送过程的响应对象 finally', '模型看到下次请求后，自行回收旧连接']}
+  answer={3}
+  explanation="生成器停在 yield，可能没有下一次迭代。响应对象能看到发送过程退出，可以显式关闭生成器。等应用 lifespan 会把单个请求的资源留到整个应用关闭。"
+/>
+
+<Quiz
+  type="single"
+  question="进程开始优雅停机，模型已经握手却没有输出。怎样让仍在线的浏览器收到停机事件？"
+  options={['先通知在途流，再进入服务器排空流程', '在 lifespan 的最后一行设置停机标记', '等模型主动结束，再开始停止 HTTP 服务', '把读超时改成 0，让所有等待立即失败']}
+  answer={1}
+  explanation="流同时等待停机信号和模型读取，停机信号可以先到。Uvicorn 在排空在途流之后才进入 lifespan 收尾，届时再通知会让流一直等。"
+/>
+
+<Quiz
+  type="single"
+  question="一次客户端断开触发 AnyIO 的取消。finally 里还有一个需要等待的 aclose()，如何让它有机会收尾？"
+  options={['把整个请求都放进屏蔽取消的作用域', '只在必要的异步清理期间屏蔽取消', '用 except BaseException 把取消转换为 error', '把关闭操作丢给一个无人等待的后台任务']}
+  answer={2}
+  explanation="AnyIO 的取消可能在 finally 的下一个挂起点再次生效。把屏蔽范围缩到 aclose 等清理操作，正常的模型读取仍能被立即打断。整个请求都屏蔽会推迟断开生效。"
+/>
+
+## 练习
+
+实现 `POST /v1/chat`，请求体是 `{"question":"你好"}`。事件约定如下。
+
+| 事件 | 数据 |
+| --- | --- |
+| `delta` | `{"text":"第一片"}` |
+| `done` | `{}` |
+| `error` | `{"code":"upstream_error","message":"模型响应失败"}` |
+| `shutdown` | `{}` |
+
+使用 `Content-Type: text/event-stream` 和 `X-Accel-Buffering: no`，`Cache-Control` 里包含 `no-cache`。首片之前和两片之间空闲时，发送 SSE 注释 `: ping`。
+
+下游还未开始响应时，模型握手失败返回 HTTP 502，响应体是 `{"error":{"code":"upstream_error","message":"模型响应失败"}}`。下游已经开始响应时，即使没有发出第一条 `delta`，模型读取失败也要发送一条 `error` 并结束响应。
+
+判题检查以下 9 条。
+
+1. 响应声明 SSE 且告诉代理不要缓冲
+2. 模型第一片文本生成后立即送给客户端
+3. 客户端断开后关闭仍在生成的上游连接
+4. 下游响应开始前遇到模型握手失败，返回 502
+5. 下游响应开始后遇到模型读取失败，发送 error 并结束
+6. 等下一片时发送心跳且不丢失分片
+7. 一个流停止时另一个流仍能独立完成
+8. 服务关闭时给正在等待模型的客户端发送 shutdown
+9. 客户端在发送期间断开时异步清理仍能完成
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.11" />
+<Command step={2} title="判题" command="pnpm lesson test 3.11" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.11" />
+
+## 小结
+
+- SSE 的事件按空行划分。模型的每一片可单独编成一条事件。
+- 上游 HTTP 握手失败可以返回 502。下游响应开始后，用 SSE 的 `error` 表达失败。
+- 心跳超时只结束一次等待。读任务继续运行，断开时取消并等待它退出。
+- 发送侧退出时，显式关闭生成器和上游连接。服务停机信号要在 HTTP 排空之前送达在途流。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'HTML 标准：解析 SSE 事件流', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream' },
+    { title: 'FastAPI：Server-Sent Events', href: 'https://fastapi.tiangolo.com/tutorial/server-sent-events/' },
+    { title: 'Python：contextlib.aclosing', href: 'https://docs.python.org/3/library/contextlib.html#contextlib.aclosing' },
+    { title: 'AnyIO：取消作用域与屏蔽', href: 'https://anyio.readthedocs.io/en/stable/cancellation.html' },
+    { title: 'ASGI：HTTP 请求、响应及断开消息', href: 'https://asgi.readthedocs.io/en/latest/specs/www.html' },
+  ]}
+/>

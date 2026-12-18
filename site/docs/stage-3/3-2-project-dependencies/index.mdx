@@ -1,0 +1,573 @@
+---
+lesson: '3.2'
+language: python
+goals:
+  - 写出一个 uv 项目的 pyproject.toml：Python 版本要求、运行依赖、开发依赖组和命令行入口，并用 uv.lock 锁定
+  - 说清虚拟环境是什么、和 node_modules 差在哪，判断为什么一个环境里每个包只能有一个版本
+  - 说清 import 按 sys.path 的顺序找模块，判断一段导入为什么换个目录就失败，说出 src 布局解决了什么
+  - 把散装脚本改成 src 布局的包，验证它在别的目录、干净的环境里都能装好、能运行
+prerequisites:
+  - '3.1'
+---
+
+## 为什么需要
+
+这个仓库有一条约定：Python 项目的直接依赖要写死版本。同事写了个小工具检查这件事，读一份 `pyproject.toml`，列出没有写死版本的依赖。它由两个文件组成，入口是 `scripts/check_pins.py`：
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/starter/scripts/check_pins.py"
+```
+
+判断规则在起始代码根目录的 `pin_rules.py` 里，用到了第三方库 `packaging` 来解析依赖。从仓库根目录运行下面的命令。它用课程的虚拟环境运行起始代码：
+
+```bash
+uv run --directory lessons/stage-3/3-2-project-dependencies/starter --project .. python scripts/check_pins.py samples/demo-project.toml
+```
+
+```text title="运行输出"
+samples/demo-project.toml：4 个依赖没有写死版本
+  httpx>=0.28                 （dependencies）
+  pydantic~=2.14              （dependencies）
+  ruff                        （dependency-groups.dev）
+  mypy==2.*                   （dependency-groups.lint）
+```
+
+换一个地方就不行了。本节的示例把项目复制到临时目录，当成一台刚 `git clone` 下来的新机器，看它能不能装起来、跑起来：
+
+```bash
+cd lessons/stage-3/3-2-project-dependencies
+uv run python demo.py starter
+```
+
+```text title="运行输出"
+① 项目自己说明了什么
+  没有 pyproject.toml：不知道要哪个 Python、要装哪些包
+
+② 按说明装一个只有运行依赖的干净环境
+  没有可以照着装的清单，只能建一个空环境
+
+③ 运行
+  在项目根目录、用干净环境的 Python：python scripts/check_pins.py samples/demo-project.toml
+    ✗ ModuleNotFoundError: No module named 'packaging'
+  在另一个目录、用装着 packaging 的课程环境：python …/scripts/check_pins.py
+    ✗ ModuleNotFoundError: No module named 'pin_rules'
+```
+
+这个工具能跑，靠的是三件没写下来的事：
+
+- **装着 packaging。** 外层课程项目把 packaging 写在 `dev` 组里，判题和示例会用它。起始代码没有自己的依赖清单，借用课程环境才找得到它。
+- **从项目根目录运行。** `sys.path.insert(0, ".")` 加进去的是当前目录，换个目录，`pin_rules` 就找不到了。
+- **Python 是 3.12 以上。** `pin_rules.py` 里有一行 `type Finding = …`，这是 3.12 才有的写法，旧版本一导入就报 `SyntaxError`。
+
+这节课把它改成一个项目：用 `pyproject.toml` 写清要什么，用 `uv.lock` 锁定装出来的是什么，把代码放进包里、装成一条命令，在哪个目录都能运行。后面每节课的课程目录也都是这样一个 uv 项目，读懂它们的 `pyproject.toml` 和 `uv.lock` 就从这里开始。
+
+## 原理
+
+### 虚拟环境：一个解释器加一个装包的目录
+
+[0.2](/stage-0/0-2-environment-setup/) 里讲过 uv 和 pnpm 的对应关系：`pyproject.toml` 对应 `package.json`，`uv.lock` 对应 `pnpm-lock.yaml`，`uv sync` 装出来的 `.venv` 对应 `node_modules`。这里打开 `.venv` 看看它到底是什么。在上一步进入的课程目录里，给参考答案同步一次依赖，再看生成的环境：
+
+```bash
+uv sync --project solution
+ls solution/.venv
+ls solution/.venv/bin
+cat solution/.venv/pyvenv.cfg
+```
+
+```text title="运行输出（节选，路径和版本取决于机器）"
+CACHEDIR.TAG  bin  lib  pyvenv.cfg
+
+activate  activate.fish  …  pin-check  py.test  pygmentize  pytest  python  python3  python3.15  ruff
+
+home = /opt/homebrew/opt/python@3.15/bin
+implementation = CPython
+uv = 0.13.8
+version_info = 3.15.2
+include-system-site-packages = false
+prompt = pin-check
+```
+
+- `bin/python` 是一个指向本机 Python 的链接，`pyvenv.cfg` 的 `home` 记着它指向哪里。虚拟环境不复制 Python，只借用它。
+- 装好的包都在 `lib/python3.15/site-packages` 这一个目录里，平铺着放。
+- 用 `.venv/bin/python` 运行时，Python 读到 `pyvenv.cfg`，就把这个环境的 `site-packages` 加进自己找模块的路径。`uv run` 做的就是用这个解释器运行命令。
+
+<Figure
+  name="stage-3/3-2-project-dependencies/deps-layout"
+  alt="上下两条带对照 Node.js 和 Python。Node.js：src/app.js 写 import a from 'a'，先在 node_modules/a 找到项目用的 a 1.x，找不到就往上一级目录的 node_modules 找；node_modules/b/node_modules/a 里还有 b 自己用的 a 2.x，同一个包可以同时有几个版本。Python：src/pin_check/cli.py 写 import packaging，按 sys.path 在 .venv 的 site-packages 里找到 packaging 26.4；.venv/bin/python 链接到 Python 安装目录。一个环境里每个包只有一个版本。"
+  caption="图 1　Node.js 按代码所在目录往上找依赖；Python 只看运行它的解释器"
+/>
+
+和 `node_modules` 对照，有两处不成立：
+
+- **找依赖不看代码在哪。** Node.js 从代码文件所在的目录往上逐级找 `node_modules`，同一台机器上两个项目各用各的，不用做任何选择。Python 只在当前解释器的路径里找：同一份代码，用课程的 `.venv` 运行能找到 packaging，用系统的 `python3` 运行就找不到。所以 Python 项目总是「用哪个环境运行」的问题，编辑器也要选对解释器。
+- **一个环境里每个包只能有一个版本。** `site-packages` 里只有一个 `packaging` 目录。npm 遇到两个包要同一个依赖的不同版本，可以给其中一个嵌套装一份；Python 做不到，要求冲突时，uv 在锁定的时候就报错：
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/examples/conflict.py" region="conflict"
+```
+
+```text title="运行输出（uv run python examples/conflict.py）"
+error: No solution found when resolving dependencies
+  cause: Because pytest>=9.2.0 depends on pluggy>=1.6,<2 and your project depends on pluggy<1.0, we can conclude that your project and pytest>=9.2.0 are incompatible.
+         And because your project depends on pytest==9.2.0, we can conclude that your project's requirements are unsatisfiable.
+```
+
+解决办法只有调整版本要求，让所有包对同一个依赖的要求有交集。这也是 Python 库通常把依赖写成范围（如 `pluggy>=1.6,<2`）的原因：写得太死，别人就没法把它和其他库装在同一个环境里。应用（最终运行的服务、工具）可以写死版本，因为它不会被别人当依赖装。
+
+### import 去哪里找：sys.path
+
+`import x` 先查 `sys.modules` 这个缓存。没有命中时，Python 可以优先找到内置模块，例如 `sys`。对本节的普通文件模块，Python 按 `sys.path` 的顺序找 `x.py` 或带 `__init__.py` 的 `x/`。找到后先把模块对象放进 `sys.modules`，再执行文件的顶层代码。下次导入会直接用缓存里的模块。
+
+<Figure
+  name="stage-3/3-2-project-dependencies/import-lookup"
+  alt="普通文件模块的导入流程。import x 先查 sys.modules，命中就复用模块。没有则按 sys.path 找 x.py 或 x 包。找到后先把模块对象放进 sys.modules，再执行顶层代码。找不到时报 ModuleNotFoundError。右侧列出查找顺序：脚本所在目录（python -m 时是当前目录）、PYTHONPATH 里的目录、标准库、site-packages（.venv 里装的包）。"
+  caption="图 2　sys.path 的第一项是脚本所在目录，排在标准库前面"
+/>
+
+打印出来看一看。`short` 是示例里的一个小函数，把机器相关的长路径换成了说明文字：
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/examples/where_imports.py" region="path"
+```
+
+```text title="uv run python examples/where_imports.py"
+0 <课程目录>/examples
+1 <Python 安装目录>/lib/python315.zip
+2 <Python 安装目录>/lib/python3.15
+3 <Python 安装目录>/lib/python3.15/lib-dynload
+4 <课程的 .venv>/lib/python3.15/site-packages
+5 <仓库>/packages/lesson-kit-py/src
+packaging 来自： <课程的 .venv>/lib/python3.15/site-packages/packaging/__init__.py
+```
+
+```text title="uv run python -m examples.where_imports（节选）"
+0 <课程目录>
+```
+
+- 第 0 项取决于怎么启动：`python 文件路径` 时是脚本所在的目录，`python -m 模块名` 时是当前目录。起始代码的 `sys.path.insert(0, ".")` 把当前目录也塞了进去，所以只在项目根目录运行时能找到 `pin_rules.py`。
+- 最后一项是 lesson-kit-py 的源码目录：它是以可编辑方式安装的，`site-packages` 里只有一个 `.pth` 文件，把这个目录加进 `sys.path`。后面装自己的项目时也会看到同样的东西。
+
+脚本所在目录排在标准库前面，带来一个常见的坑：脚本旁边有个和标准库同名的文件，导入的就是它。
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/examples/shadow/main.py" region="shadow"
+```
+
+```text title="uv run python examples/shadow/main.py（节选）"
+AttributeError: module 'json' has no attribute 'dumps' (consider renaming '…/examples/shadow/json.py' since it has the same name as the standard library module named 'json' and prevents importing that standard library module)
+```
+
+`examples/shadow/` 里有一个没有 `dumps` 的 `json.py`，`import json` 导入的是它。从 Python 3.13 起，报错会提示是哪个文件遮住了标准库。更早的版本只说没有 `dumps`。起名时避开 `json.py`、`random.py`、`types.py` 这类标准库的名字。[Python 3.13 更新说明](https://docs.python.org/3/whatsnew/3.13.html#improved-error-messages)
+
+### 包、`__name__` 和 src 布局
+
+目录里放一个 `__init__.py`，这个目录就是一个包，包名就是目录名。包里的模块用 `包名.模块名` 导入：`src/pin_check/rules.py` 是 `pin_check.rules`，同一个包里也可以写成相对导入 `from .rules import load`。
+
+每个模块都有一个 `__name__`：被导入时是它的模块名，被直接运行时是 `"__main__"`。`if __name__ == "__main__":` 下面的代码只在直接运行时执行，被导入时不执行：
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/examples/tool.py" region="tool"
+```
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/examples/use_tool.py" region="use"
+```
+
+```text title="uv run python examples/tool.py"
+tool.py 的顶层代码在执行，__name__ = '__main__'
+执行 main()
+```
+
+```text title="uv run python -m examples.use_tool"
+tool.py 的顶层代码在执行，__name__ = 'examples.tool'
+导入完成，tool.main 没有自动执行： main
+```
+
+起始代码的 `check_pins.py` 最后一行直接写了 `sys.exit(main())`，没有这层判断：谁导入它，谁就会运行检查并退出。
+
+**src 布局**是把包放在 `src/` 目录下，例如 `src/pin_check/`。如果把包直接放在项目根目录，从那里运行 `uv run python -m pytest` 会把当前目录放进 `sys.path`。测试可以直接导入根目录的源码，即使项目没成功安装。`uv run pytest` 启动的是虚拟环境里的入口脚本，当前目录不会因这个启动方式进入 `sys.path`。把包放进 `src/` 后，正常运行测试需要先安装项目，因而能发现漏写构建配置的问题。是否漏声明运行依赖，还要在只有运行依赖的干净环境里验证。
+
+装进环境还有一个好处：可以在 `pyproject.toml` 的 `[project.scripts]` 里声明命令行入口。`pin-check = "pin_check.cli:main"` 的意思是：装好以后，环境的 `bin/` 里有一个叫 `pin-check` 的可执行文件，运行它就是导入 `pin_check.cli`、调用 `main()`，`main()` 返回的整数就是退出码。这相当于 `package.json` 里的 `bin`。
+
+### pyproject.toml 和 package.json 对照
+
+| package.json / pnpm | pyproject.toml / uv |
+| --- | --- |
+| `name`、`version` | `[project]` 的 `name`、`version` |
+| `engines.node` | `requires-python` |
+| `dependencies` | `[project]` 的 `dependencies` |
+| `devDependencies` | `[dependency-groups]` 的 `dev` |
+| `bin` | `[project.scripts]` |
+| `pnpm add -D x` | `uv add --dev x` |
+| `pnpm exec x` | `uv run x` |
+| `npx x` | `uvx x` |
+
+几处要注意：
+
+- **依赖的写法。** `httpx==0.29.0` 是写死版本；`>=0.28`、`~=2.14`（2.14 及以上、3.0 以下）、`==2.*` 都是范围；`uvicorn[standard]` 里的 `[standard]` 是附加依赖（extras），要那个包额外的一组依赖。
+- **包名和导入名可以不同。** 项目叫 `pin-check`，导入的包叫 `pin_check`：包名里的 `-` 在导入名里要换成 `_`。有些包差得更远，比如装 `PyYAML`、用 `import yaml`，装 `Pillow`、用 `import PIL`。报 `No module named …` 时，先查这个模块对应的包叫什么。
+- **开发依赖组不会跟着包发布。** `[dependency-groups]` 只给这个项目自己开发时用，别人安装 `pin-check` 时不会装 pytest、ruff。uv 默认启用 `dev` 组，项目也可以指定其他默认组。`uv sync --no-dev` 只跳过 `dev`，要跳过所有默认组用 `uv sync --no-default-groups`。
+- **`uvx` 不进锁文件。** `uvx ruff check` 临时下载一个 ruff 来运行，和 `npx` 一样方便，但每台机器拿到的版本可能不同；团队共用的工具放进 `dev` 组，由 `uv.lock` 锁定版本。
+
+### 轮子和源码包
+
+`uv.lock` 里每个包记着从哪里下载、文件的哈希。packaging 这一项：
+
+```toml file="../../../../lessons/stage-3/3-2-project-dependencies/examples/steps/step1/uv.lock" lines="24-30"
+```
+
+`sdist` 是源码包（`.tar.gz`），`wheels` 是轮子（`.whl`），也就是已经构建好、解压就能用的包。packaging 是纯 Python 的，一个 `py3-none-any` 的轮子所有平台通用。带 C 扩展的包要为每个平台、每个 Python 版本各发一个轮子；你的平台恰好没有对应的轮子时，uv 只能下载源码包现场编译，需要本机有编译器，又慢又容易失败。npm 里需要 node-gyp 编译的包是同一回事。新的 Python 版本刚发布时，一些包还没发对应的轮子，最容易遇到这种情况。
+
+### 旧做法怎么认
+
+在别的项目里会看到这些写法：
+
+- `requirements.txt` 加 `pip install -r`、`python -m venv .venv`：手动建环境、手动装包。`requirements.txt` 只是一份清单，有时写死了全部版本（`pip freeze` 导出的），有时只写了直接依赖。
+- `[tool.poetry]` 和 `poetry.lock`：Poetry，和 uv 是同一类工具。
+- `pipx install x`：把命令行工具装进各自独立的环境，对应 `uv tool install`。
+- `environment.yml`：conda，常见于数据科学项目，也管 Python 以外的二进制依赖。
+
+## 动手写
+
+目标是把 `workspace/3.2` 改成一个项目：在任何目录、任何一台装了 uv 的机器上，`uv sync` 之后都能运行 `pin-check`。
+
+<Note>这一节的练习会建自己的 uv 项目。第 1 步会在 `workspace/3.2/` 里生成 `.venv` 和 `uv.lock`。其他 Python 课的练习代码使用课程目录的环境。`workspace/` 整个不进 Git，判题在临时目录另装环境，重置则会把练习目录连同 `.venv` 一起移进备份。</Note>
+
+打开一个在仓库根目录的终端。在这个终端运行 `pnpm lesson` 命令，先复制起始代码并判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.2" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的原因：
+  ✗ 下面 6 条要求的原因相同：
+      pyproject.toml 写明 Python 版本要求（3.12 起）并把运行依赖 packaging 固定在 26.4
+      pytest、ruff 写在开发依赖组 dev 里，不在运行依赖里
+      uv.lock 和 pyproject.toml 一致
+      换一个目录、只按 uv.lock 装运行依赖，能装好
+      装好后 pin-check 命令在任意目录都能运行，结果正确
+      装上开发依赖组后，项目自带的测试用 pytest 能跑通，ruff check 没有报错
+    说明：workspace/3.2 里还没有 pyproject.toml：换一台机器，没人知道要装哪些包、用哪个 Python
+    期望：workspace/3.2/pyproject.toml
+    实际：没有这个文件
+
+  ✗ 代码放在 src/pin_check 包里，导入不靠改 sys.path
+    说明：workspace/3.2 里还没有 src/pin_check/__init__.py：代码要放进 src 目录下的 pin_check 包
+    期望：src/pin_check/__init__.py、src/pin_check/cli.py 等
+    实际：现有的 .py 文件：pin_rules.py, scripts/check_pins.py
+```
+
+判题时不联网：它只从本机 uv 的缓存里装包。你在练习目录里运行 `uv lock`、`uv run` 时会联网下载，下载过的包留在缓存里，判题就能用。
+
+### 第 1 步：写 pyproject.toml，让 uv 管环境
+
+在 `workspace/3.2` 里新建 `pyproject.toml`：
+
+```toml file="../../../../lessons/stage-3/3-2-project-dependencies/examples/steps/step1/pyproject.toml"
+```
+
+- `name` 是项目名，用连字符；`version` 先写 `0.1.0`。
+- `requires-python` 写代码真正需要的最低版本。`type` 语句要 3.12，所以是 `>=3.12`。
+- `dependencies` 只写代码 `import` 了的第三方包，也就是 `packaging`，写死成和课程环境一样的 26.4。pytest、ruff 是开发时用的，写进 `dev` 组。
+
+另开一个终端，从仓库根目录进入练习目录。锁定并运行，第一次可能需要联网：
+
+```bash
+cd workspace/3.2
+uv lock
+uv run python scripts/check_pins.py samples/demo-project.toml
+```
+
+```text title="运行输出（节选）"
+Resolved 8 packages in 1.32s
+Creating virtual environment at: .venv
+Installed 6 packages in 6ms
+samples/demo-project.toml：4 个依赖没有写死版本
+```
+
+`uv lock` 解析出全部 8 个包（项目本身、packaging、pytest 和它的依赖、ruff）的确切版本，写进 `uv.lock`。`uv run` 发现还没有环境，按 `uv.lock` 建好 `.venv` 再运行；之后改了 `pyproject.toml`，`uv run` 也会先自动重新锁定、同步，再运行。以后第 2、3 步的练习命令继续在这个终端运行。`uv.lock` 里这个项目自己的一项：
+
+```toml file="../../../../lessons/stage-3/3-2-project-dependencies/examples/steps/step1/uv.lock" lines="32-44"
+```
+
+`source = { virtual = "." }` 表示项目本身没有被安装，只装了它的依赖：现在还没有告诉 uv 怎样把它打包。
+
+<Note>`uv init --package` 能直接生成项目骨架，但它按本机的 Python 写 `requires-python`（本机是 3.15 就写 `>=3.15`），还会从 git 配置里取你的名字和邮箱写进 `authors`。用它起步时，这两处要按实际改。</Note>
+
+完成这一步后，用编辑器打开 `workspace/3.2`，选择练习目录内的解释器。macOS、Linux 的路径是 `.venv/bin/python`，Windows 的路径是 `.venv/Scripts/python.exe`。
+
+- VS Code 在命令面板运行 `Python: Select Interpreter`，选这个解释器。重新打开练习时，如果状态栏显示的仍是课程目录的解释器，再选一次。旧练习如果有指向课程目录的 `pyrightconfig.json`，把其中的 `venvPath` 改为 `"."`，`venv` 改为 `".venv"`。[VS Code 的解释器选择说明](https://code.visualstudio.com/docs/python/environments#_select-an-environment)
+- PyCharm 在设置的 Python Interpreter 页选择或添加已有的本地解释器，路径填上面对应的文件。重新打开练习时，在同一页核对解释器路径。[PyCharm 的解释器配置说明](https://www.jetbrains.com/help/pycharm/configuring-python-interpreter.html)
+
+回到仓库根目录的终端再判一次题，7 条中满足 4 条。新满足的是：
+
+- pyproject.toml 写明 Python 版本要求（3.12 起）并把运行依赖 packaging 固定在 26.4
+- pytest、ruff 写在开发依赖组 dev 里，不在运行依赖里
+- uv.lock 和 pyproject.toml 一致
+- 换一个目录、只按 uv.lock 装运行依赖，能装好
+
+### 第 2 步：改成 src 布局的包，加命令行入口
+
+先把文件挪进包里：`pin_rules.py` 移到 `src/pin_check/rules.py`，`scripts/check_pins.py` 移到 `src/pin_check/cli.py`，删掉空了的 `scripts` 目录。macOS、Linux 上在 `workspace/3.2` 里运行：
+
+```bash
+mkdir -p src/pin_check
+mv pin_rules.py src/pin_check/rules.py
+mv scripts/check_pins.py src/pin_check/cli.py
+rmdir scripts
+```
+
+Windows 上在文件管理器或编辑器里做同样的移动。再新建 `src/pin_check/__init__.py`，写一行说明：
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/solution/src/pin_check/__init__.py"
+```
+
+`rules.py` 不用改。`cli.py` 改成：
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/solution/src/pin_check/cli.py"
+```
+
+和原来的 `check_pins.py` 比，改了三处：
+
+- 删掉 `sys.path.insert(0, ".")` 和它的注释。装好的包在 `site-packages` 里，不需要改 `sys.path`。
+- `from pin_rules import …` 换成 `from pin_check.rules import …`。
+- 最后一行的 `sys.exit(main())` 放进 `if __name__ == "__main__":` 下面，导入 `cli` 时不再运行检查。
+
+最后在 `pyproject.toml` 里加两段：`[project.scripts]` 加在 `[project]` 那一段后面，`[build-system]` 加在文件末尾。
+
+```toml file="../../../../lessons/stage-3/3-2-project-dependencies/examples/steps/step2/pyproject.toml" lines="8-9"
+```
+
+```toml file="../../../../lessons/stage-3/3-2-project-dependencies/examples/steps/step2/pyproject.toml" lines="14-16"
+```
+
+`[build-system]` 告诉 uv 用什么把项目打成包，这里用的是 uv 自带的构建后端 `uv_build`；它默认在 `src/<导入名>/` 找代码。版本范围和仓库里其他 Python 项目一致，本机的 uv 版本落在范围里时不用下载。没有这一段，uv 不会安装项目本身，`[project.scripts]` 也就不会生效。
+
+运行看看，同样在 `workspace/3.2` 里：
+
+```bash
+uv run pin-check samples/demo-project.toml
+uv run pin-check
+```
+
+```text title="运行输出（节选）"
+   Building pin-check @ file:///…/workspace/3.2
+      Built pin-check @ file:///…/workspace/3.2
+Installed 1 package in 1ms
+samples/demo-project.toml：4 个依赖没有写死版本
+  httpx>=0.28                 （dependencies）
+  …
+pyproject.toml：依赖都写死了版本
+```
+
+不带参数时检查当前目录的 `pyproject.toml`，也就是它自己。在仓库根目录的终端，用 `--project` 指定项目，同样能运行。文件参数仍然相对于当前目录：
+
+```bash
+uv run --project workspace/3.2 pin-check workspace/3.2/samples/demo-project.toml
+```
+
+```text title="运行输出（节选）"
+workspace/3.2/samples/demo-project.toml：4 个依赖没有写死版本
+```
+
+再判一次题，7 条中满足 6 条。新满足的是：
+
+- 代码放在 src/pin_check 包里，导入不靠改 sys.path
+- 装好后 pin-check 命令在任意目录都能运行，结果正确
+
+### 第 3 步：加测试和 ruff 配置
+
+新建 `tests/test_rules.py`：
+
+```python file="../../../../lessons/stage-3/3-2-project-dependencies/solution/tests/test_rules.py"
+```
+
+测试直接 `from pin_check.rules import …`。`uv sync` 以可编辑方式把项目装进了 `.venv`（`site-packages` 里有一个指向 `src` 的 `.pth` 文件），所以改了代码不用重装，测试导入的也是装好的那份。
+
+再在 `pyproject.toml` 末尾加上 pytest 和 ruff 的配置：
+
+```toml file="../../../../lessons/stage-3/3-2-project-dependencies/solution/pyproject.toml" lines="18-26"
+```
+
+- `testpaths` 让 pytest 只在 `tests` 目录里找测试。
+- ruff 是检查和格式化工具，对应 ESLint 加 Prettier。`select` 选要开的规则组：E、F 是基本的错误，I 是导入顺序，B 是常见的坑（3.1 的可变默认参数就是 B006），UP 提示可以换成新版本 Python 写法的地方。
+
+运行测试和检查：
+
+```bash
+uv run pytest
+uv run ruff check
+uv run ruff format --check
+```
+
+```text title="运行输出（节选）"
+3 passed in 0.02s
+All checks passed!
+4 files already formatted
+```
+
+再判一次题，7 条全部满足，和参考答案（`pnpm lesson test 3.2 --solution`）的结果一致。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 无 | 0 / 7 |
+| 第 1 步 | 版本和依赖；开发依赖组；锁文件；能装好 | 4 / 7 |
+| 第 2 步 | src 布局的包；命令在任意目录能运行 | 6 / 7 |
+| 第 3 步 | 测试和 ruff 通过 | 7 / 7 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 3.2 --mine" />
+
+示例把你的项目复制到临时目录，只按 `uv.lock` 装运行依赖，再到另一个目录运行 `pin-check`：
+
+```text title="pnpm lesson demo 3.2 输出（参考答案，节选）"
+② 按说明装一个只有运行依赖的干净环境
+  uv sync --locked --offline --no-default-groups --no-editable
+  装好了：packaging==26.4、pin_check==0.1.0
+
+③ 运行
+  在另一个目录里：pin-check demo-project.toml
+    demo-project.toml：4 个依赖没有写死版本
+    …
+    退出码：1
+  在同一个目录里、不带参数：pin-check
+    pyproject.toml：4 个依赖没有写死版本
+    …
+    退出码：1
+```
+
+示例把同一份有问题的清单放在另一个目录里，先传文件名，再省略文件名。两次都找到了未固定版本的依赖，第二次读的是当前目录的 `pyproject.toml`。环境里只有 packaging 和项目本身。`--no-default-groups` 跳过默认依赖组，`--no-editable` 把项目打成轮子再安装。
+
+## 常见错误
+
+<Callout type="warning" title="换个目录运行，报 No module named 'pin_rules'">
+  导入靠的是当前目录或脚本所在目录碰巧在 `sys.path` 里。把代码放进包，包内用 `from pin_check.rules import …`，装进环境后用命令入口运行，不要改 `sys.path`。
+</Callout>
+
+<Callout type="warning" title="自己能跑，干净的环境里报 No module named 'packaging'">
+  依赖没写进 `[project]` 的 `dependencies`，你的环境里有它只是碰巧：别的包依赖它，或者以前装过。`uv tree` 能看到每个包是谁带进来的。代码里 `import` 的第三方包都要写进 `dependencies`。
+</Callout>
+
+<Callout type="warning" title="判题说 uv.lock 和 pyproject.toml 对不上">
+  改了 `pyproject.toml` 之后没有重新锁定。在练习目录里运行 `uv lock`（或任意一条 `uv run`，它会自动重新锁定）。团队里约定提交前锁文件必须是最新的，CI 可以用 `uv lock --check` 检查。
+</Callout>
+
+<Callout type="warning" title="写了 [project.scripts]，装好后还是没有 pin-check 命令">
+  没写 `[build-system]`，uv 把项目当成只装依赖、不装自己的项目，入口不会生成；`uv sync` 的输出里有一行 `Skipping installation of entry points`。加上 `[build-system]`，并确认代码在 `src/pin_check/` 下。
+</Callout>
+
+<Callout type="warning" title="requires-python 写成了 >=3.15">
+  `uv init` 按本机的 Python 生成了这一行。它限制的是谁能装这个项目：写高了，用 3.12、3.13 的人装不了。按代码实际用到的语法和标准库写最低版本。
+</Callout>
+
+<Callout type="warning" title="AttributeError: module 'json' has no attribute 'dumps'">
+  脚本旁边有个自己写的 `json.py`，它排在标准库前面被导入了。给文件换个不和标准库重名的名字。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="起始代码在项目根目录运行正常，在别的目录运行 `python /path/to/scripts/check_pins.py` 报 `No module named 'pin_rules'`。原因是？"
+  options={['pin_rules 没有装进虚拟环境', "sys.path.insert(0, '.') 加的是当前目录，pin_rules.py 不在当前目录", 'Python 版本低于 3.12', 'scripts 目录里少了 __init__.py']}
+  answer={2}
+  explanation="'.' 指当前工作目录，不是脚本所在目录。脚本所在目录（scripts/）会自动排在 sys.path 第一项，但 pin_rules.py 在它的上一级。把它装进环境确实能解决问题，但现在报错的原因是导入路径，不是没安装。"
+/>
+
+<Quiz
+  type="single"
+  question="项目的 `dependencies` 是 `['httpx==0.29.0']`，`dev` 组是 `['pytest==9.2.0']`。运行 `uv sync --no-default-groups` 之后，列出的依赖会安装哪些？"
+  options={['只有 httpx', '什么都没有，只建空环境', 'httpx、pytest 和它们各自的依赖', 'httpx 和它的依赖，没有 pytest']}
+  answer={4}
+  explanation="--no-default-groups 跳过默认依赖组，运行依赖照常安装。httpx 及其依赖都会一起装上。"
+/>
+
+<Quiz
+  type="single"
+  question="库 A 要求 `pydantic<2`，库 B 要求 `pydantic>=2`，两个都写进同一个项目的 dependencies。`uv lock` 会怎样？"
+  options={['给 A、B 各装一份它要的 pydantic', '装上 pydantic 2，运行到 A 时才报错', '报错：找不到同时满足两个要求的版本', '装上 pydantic 1，忽略 B 的要求']}
+  answer={3}
+  explanation="一个环境里每个包只有一个版本，uv 在解析时发现两个要求没有交集，直接报 No solution found。各装一份是 npm 嵌套 node_modules 的做法，Python 的 site-packages 做不到。"
+/>
+
+<Quiz
+  type="single"
+  question="`main.py` 旁边有一个没有定义 `dumps` 的 `json.py`。`main.py` 先 `import json` 再调用 `json.dumps(...)`。用 Python 3.13 或更新版本执行 `python main.py`，会看到什么？"
+  options={['AttributeError，提示 json.py 和标准库重名', '正常输出：import 优先找标准库', 'ModuleNotFoundError：找不到 json', 'SyntaxError：json 是保留字']}
+  answer={1}
+  explanation="脚本所在目录是 sys.path 的第一项，排在标准库前面，导入的是旁边的 json.py，它没有 dumps。3.13 起报错会提示改名。以为优先找标准库，是按 Node 的内置模块优先的习惯推断的。"
+/>
+
+<Quiz
+  type="single"
+  question="包直接放在项目根目录的 `pin_check/`，项目没有配置打包。开发环境中的 pytest 恰好带进了漏写的运行依赖 packaging。此时从项目根目录运行 `uv run python -m pytest`，可能怎样？"
+  options={['收集测试时一定报错，import pin_check 只查已安装的包', '测试可以导入 pin_check 和 packaging，即使项目没有安装', 'pytest 要看到目标项目的 wheel，找不到就会要求先 uv build', 'pytest 会把 packaging 自动补进 pyproject.toml 的 dependencies']}
+  answer={2}
+  explanation="python -m 把当前目录放进 sys.path，因此测试可以导入根目录的源码。packaging 已经随 pytest 装进环境，这次导入也能成功。检查给用户的安装还要用只装运行依赖的干净环境。"
+/>
+
+<Quiz
+  type="single"
+  question="`[project.scripts]` 里写了 `pin-check = 'pin_check.cli:main'`，`main()` 发现有依赖没写死版本时 `return 1`。在终端运行 `pin-check` 后，`echo $?` 打印什么？"
+  options={['0：函数正常返回了', '1', '什么都不打印，返回值被丢弃', '报错：main 不能有返回值']}
+  answer={2}
+  explanation="生成的入口文件执行的是 sys.exit(main())，返回的整数就是进程的退出码。CI 正是靠非 0 的退出码判断检查没通过。"
+/>
+
+<Quiz
+  type="multi"
+  question="pin-check 运行时导入 packaging。本节用 pytest 和 ruff 做开发检查。假设项目还会用 mypy 做类型检查，哪些包应写在 `[dependency-groups]` 的 `dev` 组？"
+  options={['pytest', 'ruff', 'packaging', 'mypy']}
+  answer={[1, 2, 4]}
+  explanation="pytest、ruff、mypy 只在开发时运行测试和检查，用户安装 pin-check 时不需要。packaging 是 rules.py 运行时 import 的，必须在 dependencies 里，否则干净环境里会报 No module named 'packaging'。"
+/>
+
+## 练习
+
+在 `workspace/3.2` 里按「动手写」把散装脚本改成项目。判题会检查 7 条要求：
+
+- pyproject.toml 写明 Python 版本要求（3.12 起）并把运行依赖 packaging 固定在 26.4
+- pytest、ruff 写在开发依赖组 dev 里，不在运行依赖里
+- 代码放在 src/pin_check 包里，导入不靠改 sys.path
+- uv.lock 和 pyproject.toml 一致
+- 换一个目录、只按 uv.lock 装运行依赖，能装好
+- 装好后 pin-check 命令在任意目录都能运行，结果正确
+- 装上开发依赖组后，项目自带的测试用 pytest 能跑通，ruff check 没有报错
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.2" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.2" />
+
+<Note>判题复制 `workspace/3.2` 的项目文件，在临时目录按锁文件离线安装。提示「缓存里缺了要装的包」时，恢复联网后在练习目录运行 `uv sync --locked --no-default-groups --group dev --reinstall` 再判题。`--reinstall` 会重装已安装的包，让 uv 补齐缓存。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 加一个 `src/pin_check/__main__.py`，内容是从 `pin_check.cli` 导入 `main` 并 `sys.exit(main())`。之后 `uv run python -m pin_check` 和 `uv run pin-check` 效果一样。想一想：为什么 `-m` 后面写的是包名，不是文件路径？
+2. 在练习目录运行 `uv build`，看看 `dist/` 里生成的 `.whl` 和 `.tar.gz`。轮子是一个 zip 文件，解压后对照一下：里面有没有 `tests` 目录、有没有 `pyproject.toml`？
+
+## 小结
+
+- 虚拟环境是一个借用本机 Python 的解释器加一个 `site-packages` 目录；用哪个解释器运行，就用哪套包，不像 `node_modules` 按代码位置往上找。
+- 一个环境里每个包只有一个版本，冲突在锁定时报出来；库的依赖写范围，应用可以写死。
+- 普通文件模块按 `sys.path` 顺序找。脚本所在目录（`-m` 时是当前目录）通常排在标准库目录前面，起名时避开标准库同名文件。
+- 包是带 `__init__.py` 的目录；`if __name__ == "__main__"` 区分直接运行和被导入；src 布局让测试用到的是装好的包。
+- `pyproject.toml` 写要什么：`requires-python`、`dependencies`、`[dependency-groups]`、`[project.scripts]`、`[build-system]`；`uv.lock` 记装出来的是什么，改了前者要重新锁定。
+- 「能复现」要验证：换个目录、换个只按锁文件装出来的干净环境，再跑一次。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'uv 文档：Working on projects', href: 'https://docs.astral.sh/uv/guides/projects/' },
+    { title: 'uv 文档：Managing dependencies（依赖组、来源）', href: 'https://docs.astral.sh/uv/concepts/projects/dependencies/' },
+    { title: 'uv 文档：Locking and syncing', href: 'https://docs.astral.sh/uv/concepts/projects/sync/' },
+    { title: 'uv 文档：Build backend（uv_build）', href: 'https://docs.astral.sh/uv/concepts/build-backend/' },
+    { title: 'Python 打包指南：src 布局与平铺布局', href: 'https://packaging.python.org/en/latest/discussions/src-layout-vs-flat-layout/' },
+    { title: 'Python 打包指南：编写 pyproject.toml', href: 'https://packaging.python.org/en/latest/guides/writing-pyproject-toml/' },
+    { title: 'Python 打包指南：依赖组规范', href: 'https://packaging.python.org/en/latest/specifications/dependency-groups/' },
+    { title: 'Python 文档：导入系统', href: 'https://docs.python.org/zh-cn/3/reference/import.html' },
+    { title: 'Python 文档：sys.path 的初始化', href: 'https://docs.python.org/zh-cn/3/library/sys_path_init.html' },
+    { title: 'Python 文档：__main__ 顶层代码环境', href: 'https://docs.python.org/zh-cn/3/library/__main__.html' },
+    { title: 'Python 文档：venv 虚拟环境', href: 'https://docs.python.org/zh-cn/3/library/venv.html' },
+  ]}
+/>

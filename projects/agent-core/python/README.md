@@ -81,7 +81,7 @@ cd ../../.. && pnpm contract --target projects/agent-core/python   # 跑契约�
 - 超时：`asyncio.timeout` 包在读流的循环外面，不写进异步生成器里；工具的超时用 `runner/deadline.py`，到时间就不再等，不依赖工具响应取消。
 - 退出：资源按 `with` 的嵌套创建，退出时自然倒序收尾。uvicorn 默认把第二次 SIGINT 当作强制退出、并在结束后重新触发信号，`main.py` 的 `AgentServer` 改掉了这两点。
 - 鉴权写成 ASGI 中间件：FastAPI 在执行依赖之前就解析了请求体，没法做到规格要求的「先鉴权」。跨域也没用 Starlette 自带的中间件，原因写在 `web/cors.py`。
-- 请求体限制 1 MiB，读得极慢的事件流连接积压超过 1000 个事件时断开（客户端带 `Last-Event-ID` 重连后从数据库补发），退出时最多等连接收尾 2 秒。
+- 请求体限制 1 MiB。事件流连接积压超过 1000 个事件时，在同一连接上重建订阅，从最后已发送的序号查库补发。客户端断开时，响应显式关闭生成器并取消订阅，后台任务继续执行。退出时最多等连接收尾 2 秒。
 - 模型请求不读取 `HTTP_PROXY` 等代理环境变量（httpx 默认会读），和 Node 的 `fetch` 一致。
 
 在 Windows 上，数据文件的锁由 SQLite 用 `LockFileEx` 实现，进程结束后由系统释放；系统释放锁可能有短暂延迟，紧接着重启时最多等 0.5 秒。Windows 没有 SIGTERM，契约测试在 Windows 上直接结束进程树。

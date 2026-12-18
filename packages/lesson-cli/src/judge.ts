@@ -6,6 +6,7 @@ import { ExitCode, type ExitCodeValue } from './exit-codes.ts';
 import type { LessonLocation } from './lessons.ts';
 import { fillPlaceholders } from './placeholders.ts';
 import { OutputTail, spawnManaged } from './process.ts';
+import { isolatedPythonBytecode } from './python-bytecode.ts';
 import {
   findCrash,
   groupByReason,
@@ -65,6 +66,7 @@ export async function judge(
       cwd: lessonDir,
       env: {
         ...options.env,
+        ...(meta.language === 'python' ? isolatedPythonBytecode(reportDir) : {}),
         LESSON_TARGET: options.targetDir,
         // 报告里的错误信息不要带终端颜色码
         NO_COLOR: '1',

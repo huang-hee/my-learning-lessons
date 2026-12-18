@@ -20,7 +20,7 @@ export interface ScenarioContext {
 }
 
 export interface PlannedToolCall {
-  name: string;
+  name?: string;
   /** 参数原文，不一定是合法 JSON（bad-arguments 场景故意不完整）。 */
   arguments: string;
 }
@@ -229,6 +229,12 @@ const scenarioList: Scenario[] = [
       step === 1
         ? toolCalls({ name: 'get_weather', arguments: JSON.stringify({ city: '上海' }) })
         : text('没有可用的天气工具。'),
+  },
+  {
+    name: 'missing-tool-name',
+    description: '第 1 步返回缺少 function.name 的工具调用；第 2 步根据工具结果回复',
+    reply: ({ step, toolResults }) =>
+      step === 1 ? toolCalls({ arguments: '{}' }) : text(`${describeResult(toolResults[0])}。`),
   },
   {
     name: 'tool-error',

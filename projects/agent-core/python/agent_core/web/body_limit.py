@@ -1,7 +1,7 @@
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from agent_core.web.errors import ApiError, error_response, invalid_request
+from agent_core.web.errors import ApiError, invalid_request
 
 MAX_BODY_BYTES = 1024 * 1024
 """本服务最大的合法请求约 8000 个字符，1 MiB 足够，再大直接拒绝。"""
@@ -15,8 +15,8 @@ class BodyLimitMiddleware:
     """限制请求体大小。uvicorn 和 FastAPI 默认不限，一个几百 MB 的请求体会被整个读进内存。
 
     FastAPI 的 max_body_size 也能限制，但超限时直接回纯文本的 413，不是规格的统一错误格式。
-    带 Content-Length 的请求在读之前就拒绝；分块传输的请求边读边数，超了就抛 BodyTooLarge，
-    由 web/server.py 转成和上面一样的 400。
+    只有路由实际读取请求体时才检查 Content-Length，保留路由先返回 404 的机会。
+    读取时还会累计实际字节数，超限时抛 BodyTooLarge，由 web/server.py 转成统一的 400。
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -26,20 +26,20 @@ class BodyLimitMiddleware:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
-        length = Headers(scope=scope).get("content-length", "")
-        # 先比位数：8 位以上的数一定超过 1 MiB，也免得对几千位的数字串调用 int()
-        if (
+        length = Headers(scope=scope).get("content-length", "").lstrip("0") or "0"
+        # 前导零不影响数值。先比有效位数，避免对过长的数字串调用 int()。
+        declared_too_large = (
             length.isascii()
             and length.isdigit()
-            and (len(length) > 7 or int(length) > MAX_BODY_BYTES)
-        ):
-            await error_response(too_large())(scope, receive, send)
-            return
+            and (len(length) > len(str(MAX_BODY_BYTES)) or int(length) > MAX_BODY_BYTES)
+        )
 
         received = 0
 
         async def counted_receive() -> Message:
             nonlocal received
+            if declared_too_large:
+                raise BodyTooLarge
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))

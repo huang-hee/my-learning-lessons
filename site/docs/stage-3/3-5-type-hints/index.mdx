@@ -1,0 +1,330 @@
+---
+lesson: '3.5'
+language: python
+goals:
+  - 判断类型错误该由检查器发现，还是该在运行时校验
+  - 写出接收兼容工具的 Protocol，并给按名字调用的入口加上类型
+  - 写出保留原函数参数和返回值类型的泛型装饰器
+  - 判断 mypy 是否在预期的调用行拦住了错误参数
+prerequisites:
+  - '3.3'
+---
+
+## 为什么需要
+
+模型给了一个文本工具参数 `"2"`，你却把它交给签名是 `triple(value: int) -> int` 的函数。Python 打印了 `222`。它把字符串重复了三次，代码甚至没有抛异常。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/runtime.py" region="source"
+```
+
+```bash
+cd lessons/stage-3/3-5-type-hints
+uv run --locked python examples/runtime.py
+uv run --locked mypy examples/runtime.py
+```
+
+```text title="运行输出"
+{'value': <class 'int'>, 'return': <class 'int'>}
+222
+```
+
+```text title="mypy 输出（节选）"
+examples/runtime.py:10: error: Argument 1 to "triple" has incompatible type "str"; expected "int"  [arg-type]
+```
+
+mypy 是静态类型检查器。它读代码，推断 `"2"` 是 `str`，再与 `int` 对照。开发时已知的错误可以在这里拦住。模型发来的真实数据要等程序运行时才拿得到，3.6 会用 Pydantic 校验工具参数。3.10 的 FastAPI 路由也会用到请求数据的标注。
+
+本节给一个工具注册表加类型。它已经能按名字调用工具、缓存结果，也能用装饰器注册工具。给它补好类型后，合法的 Python 调用照常执行，错参调用会被 mypy 标在对应的行上。
+
+## 原理
+
+### 一份标注有几个使用者
+
+<Figure
+  name="stage-3/3-5-type-hints/annotation-consumers"
+  alt="同一个 value: int 标注有三种用途。mypy 分析调用，发现传入 str 的错误。Python 直接执行函数体。Pydantic 读取模型字段标注，并按配置转换或拒绝输入。"
+  caption="图 1　同一份类型标注在静态检查、普通调用与输入校验中的用途"
+/>
+
+在 TS 里，类型标注供 `tsc` 检查，生成的 JavaScript 没有这些标注。Python 的函数标注可以在运行时用 `get_type_hints` 读出来，上面的字典就是结果。普通调用仍按对象本身执行，例如 `str * int` 做的是字符串重复。
+
+Pydantic 的模型和 FastAPI 的参数解析会主动利用类型信息。Pydantic 对整数标注可以把 `"2"` 转换成整数，开启严格校验后这个字符串会被拒绝。[Pydantic 严格模式](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/) · [FastAPI 请求体](https://fastapi.tiangolo.com/tutorial/body/)
+
+### Protocol 约束工具长什么样
+
+注册表里的工具都得接受一个位置传入的字符串，返回一个字符串。`Protocol` 把这个最低要求写成一种类型。`__call__` 描述 `tool(text)` 怎么调用。还记得 3.3 的 `/` 吗？它允许工具自己的参数叫别的名字，只要能按位置传入。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/shapes.py" region="protocol"
+```
+
+`Upper()` 能传给 `invoke`，因为它满足 `TextTool` 描述的调用方式。这和 TS 的结构化接口相似。Python 的普通类采用名义类型关系。若把 `invoke` 的参数换成普通基类，类型检查器会检查继承关系。
+
+`registry.call("upper", text)` 里的名字可能来自运行时数据。类型检查保证注册表能用同一套调用方式使用所有工具。`"upper"` 有没有注册，要在读取字典时确定。
+
+### 用 TypedDict 说明字典的字段
+
+工具调用记录是普通字典，但不同键可以有不同的值类型。`TypedDict` 描述固定键及其类型，有点像 TS 的对象类型。`Literal` 把 `name` 限定到两个固定字符串，类似 TS 的字符串字面量联合。`Final` 表示变量只能赋值一次，限制由检查器执行。变量引用的对象仍按原本的规则读写。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/shapes.py" region="payload"
+```
+
+### 泛型保留关系，联合类型要求分支
+
+`def first[T]` 从 Python 3.12 开始可用，类似 TS 的 `function first<T>(...)`。方括号声明了类型参数。传 `Sequence[str]`，`T` 就是 `str`。序列可能为空，所以返回的仍是 `str | None`。分支先处理 `None`，之后检查器能确定 `item` 是字符串。把多种可能缩到当前分支确知的类型，叫**类型收窄**。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/shapes.py" region="generic"
+```
+
+```bash
+uv run --locked python examples/shapes.py
+uv run --locked mypy examples/shapes.py
+```
+
+```text title="运行输出"
+{'name': 'upper', 'text': 'seed'}
+SEED
+（没有输入）
+LEAF
+```
+
+`object` 类似 TS 的 `unknown`。它能接住任意普通对象，读取字符串专用方法前得先收窄。`Any` 类似 TS 的 `any`，会让检查器放行很多原本无法证明安全的操作，结果也容易继续传播为 `Any`。本节的起始代码故意用它留出迁移前后的差异。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/narrow.py" region="object"
+```
+
+```bash
+uv run --locked python examples/narrow.py
+```
+
+```text title="运行输出"
+note
+（不是文本）
+```
+
+检查被提取到一个返回 `bool` 的辅助函数时，调用方只知道它返回真或假。Python 3.13 起，`typing.TypeIs` 可以把这个判断承诺给检查器。例子中返回真时是 `str`，返回假时就只剩 `int`。被断言的类型必须与输入类型相容，函数也必须真的做对判断，否则两个分支的推断都可能失真。下面两条命令让 uv 为这个示例选择 Python 3.13 或更高版本。如果当前只有 Python 3.12，且环境无法安装新版本，可以跳过该示例，练习主体可在 3.12 上运行。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/type_is.py" region="source"
+```
+
+```bash
+uv run --locked --python '>=3.13' python examples/type_is.py
+uv run --locked --python '>=3.13' mypy --python-version 3.13 examples/type_is.py
+```
+
+```text title="运行输出"
+CAT 8
+```
+
+### 只读取元素时用 Sequence
+
+`str` 属于 `object`，但检查器不会把 `list[str]` 当成 `list[object]`。这叫**不变型**。要是允许代换，对方就能往你的字符串列表追加整数。下面故意写了这一行，Python 执行成功了，mypy 会报错。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/variance.py" region="source"
+```
+
+```bash
+uv run --locked python examples/variance.py
+uv run --locked mypy examples/variance.py
+```
+
+```text title="运行输出"
+cat
+['cat', 42]
+```
+
+`format_all` 只需要读元素，`Sequence[object]` 就够用。`Sequence[str]` 可以交给它，`list[str]` 和元组也都能按对应的序列接口来读。这叫**协变**。它只约束函数能通过这个类型做什么。同一个列表依然可以被其他持有引用的代码修改。
+
+### 把检查器接进已有项目
+
+先选一个常改的模块，给对外签名补标注，然后在开发和 CI 里逐个模块扩大检查范围。有运行时输入的入口先用 `object` 接住，再收窄或校验。mypy 的 `--strict` 会启用一组选项，其中包括要求函数有标注。比如函数标成返回 `str`，直接返回一个 `Any` 值会得到 `[no-any-return]` 诊断。它仍接受显式写下来的 `Any`。本节判题还会检查这个缺口。可以在文件顶部用 `# mypy: warn_unreachable` 加上不可达代码的告警。
+
+- **mypy** 是本项目在 CI 用的检查器。已有代码可按模块逐步开启更严格的规则。[mypy 迁移指南](https://mypy.readthedocs.io/en/stable/existing_code.html)
+- **Pyright** 是微软的静态检查器，也用于编辑器里的类型反馈。已有 Pyright 配置的团队可以沿用它，并让 CI 使用同样的规则。[Pyright 官方仓库](https://github.com/microsoft/pyright)
+- **ty** 是 Astral 的静态检查器，也提供语言服务器。评估切换时，可以用同一批有意写错的调用比较诊断，再决定 CI 是否一起切换。[ty 官方文档](https://docs.astral.sh/ty/)
+
+## 动手写
+
+在仓库根目录执行这两条命令，拿到 `workspace/3.5/registry.py` 并确认起始结果。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.5" />
+
+```text title="判题输出（起始代码，节选）"
+已满足的要求（4 条）：
+  ✓ 按名字调用已注册的工具，找不到名字时抛出 KeyError
+  ✓ 结果按工具名和输入分别缓存，同名工具替换后只清除它的旧结果
+  ✓ 装饰器把工具注册进去，并原样返回该函数
+  ✓ traced 报告函数名、原样转发参数和结果，并保留函数元信息
+```
+
+每步改完都在仓库根目录再跑 `pnpm lesson test 3.5`。想单独检查注册表的 strict 类型错误，也可以运行这条命令。
+
+```bash
+uv run --locked --project lessons/stage-3/3-5-type-hints mypy --config-file lessons/stage-3/3-5-type-hints/pyproject.toml workspace/3.5/registry.py
+```
+
+### 第 1 步：给注册入口、调用入口和缓存标注类型
+
+在 `registry.py` 开头把 `from typing import Any` 改为 `from typing import Any, Protocol`，然后在 `traced` 前加入下面的类。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/steps/step1/registry.py" region="tool"
+```
+
+把 `ToolRegistry` 里的 `__init__`、`register`、`call` 三个方法换成下面的代码，放在类内，保持四个空格的缩进。字典一边存工具，一边存运行结果。工具都能以一段文本调用，缓存键由两个字符串组成。替换工具时删掉这个名字对应的缓存，其他工具还可以复用各自的结果。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/steps/step1/registry.py" region="register-and-call"
+```
+
+再判一次题，应满足 **5 条**。新增的一条检查合法工具能传给 `register`，也检查错工具、错名称和错输入分别在自己的调用行报错。入参是 `str`，所以传 `None` 也会报错。
+
+### 第 2 步：让装饰器返回它收到的那个类型
+
+在 `Tool` 后、`traced` 前，加入 `Registration`。它描述的是 `registered(name)` 返回的装饰器。泛型参数 `T: Tool` 表示 `T` 至少满足 `Tool`，返回的仍是输入中那种具体的 `T`。同一个装饰器可以用于不同的工具，`T` 会在每一次调用时推断。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/steps/step2/registry.py" region="registration"
+```
+
+用下面的代码替换 `ToolRegistry.registered`，同样缩进四个空格放在类里。注册表只会用它的通用部分。直接调用装饰后的函数时，调用方还能传入这个工具自己的可选关键字参数。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/steps/step2/registry.py" region="registered"
+```
+
+再判一次题，应满足 **6 条**。新增的一条用同一个装饰器注册两种兼容工具，再分别检查它们的调用。
+
+### 第 3 步：用 ParamSpec 穿过包装层
+
+回到 [3.3 的装饰器](../3-3-functions-decorators/)：`@wraps` 保留名字等运行时信息，`Callable[..., Any]` 却把检查器要用的签名放宽了。这里用 `**P` 声明参数规格（`ParamSpec`），用 `R` 表示返回类型。一个类型参数记下位置参数、关键字参数及省略规则，另一个记下结果。
+
+用下面的代码替换 `traced`，并从 `typing` 的导入中去掉 `Any`，保留 `Protocol`。前面已有 `Callable` 和 `wraps` 的导入。里层的 `P.args` 和 `P.kwargs` 配对出现，用来把两类参数继续转发。`@wraps(func)` 保留函数名和文档字符串，也让 `inspect.signature` 能读到原函数的签名。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/solution/registry.py" region="traced"
+```
+
+再判一次题，应满足 **8 条**。新增的两条分别检查 mypy 能否在包装后识别原函数的参数和返回类型，以及整个注册表是否通过严格检查。运行时的函数名、文档字符串和签名由已有的包装行为用例检查。
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 3.5 --mine" />
+
+```text title="运行输出（节选）"
+① 按名字调用两次，工具只执行一次
+    surround 真正执行，收到 'cat'
+    [cat]
+    [cat]
+    surround 真正执行，收到 'cat'
+    <cat]
+
+② traced 保持运行时行为
+    调用了 count
+    6
+
+③ mypy 检查 traced 的合法调用与错参调用
+static_calls.py:6: error: Argument "scale" has incompatible type "str"; expected "int"  [arg-type]
+Found 1 error in 1 file (checked 1 source file)
+```
+
+前两幕执行真实调用。第一幕最后一行来自直接调用 `surround`，它可以接收 `left`。第三幕把一对调用交给 mypy。第 5 行传 `scale=2` 正常，第 6 行传 `scale='2'` 才会被标记。起始代码的第三幕会显示 `Success: no issues found in 1 source file`，正是这节要解决的漏报。
+
+## 常见错误
+
+### 调用者把文本传给只接收整数的工具，mypy 没提示
+
+`register` 的工具参数是 `Any`，检查器失去了约束。用 `Tool` 描述注册表会用到的签名。这里只传一个位置字符串，所以工具额外要求另一项必填参数也不行。
+
+### 合法的关键字参数在注册后变成了「多余参数」
+
+把 `registered` 的结果标成 `Callable[[Tool], Tool]` 会抹掉工具自己的签名。保留 `T` 这层关系，让装饰器接受哪个兼容工具，就返回哪个类型。
+
+### 包装后写错关键字或接错返回类型，mypy 不报错
+
+`Callable[..., Any]` 会放宽参数和返回值的约束。即使用了 `@wraps`，检查器也需要看到 `Callable[P, R]` 在包装前后成对出现。
+
+### 类型都写上了，判题还是指出有忽略指令
+
+`cast` 和 `# type: ignore` 能让检查器相信某个结论，实际数据仍然是原来的对象。修签名中的关系，或者先用真实的运行时检查收窄。判题会检查这些绕过手段。
+
+### 接收字符串列表时报「需要 list[object]」
+
+`list[object]` 允许调用者写入任意对象，`list[str]` 承受不了这个写入承诺。跑 `examples/variance.py` 就能看到整数进入了字符串列表。如果调用者只读，用 `Sequence[object]` 描述它需要的接口。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="`triple(value: int) -> int` 执行 `return value * 3`。传入字符串 '2' 时，普通 Python 调用的结果是什么？"
+  options={['返回整数 6', '返回字符串 222', '进入函数前抛出 TypeError', '函数结束时检查返回值并报错']}
+  answer={2}
+  explanation="Python 调用时照常执行字符串乘整数，结果是重复三次的字符串。标注可被读取，调用也不会按标注把 '2' 转成数字。"
+/>
+
+<Quiz
+  type="single"
+  question="注册入口接收能被 `tool(text)` 调用并返回 str 的对象。下面哪一个函数可以注册？"
+  options={['接收一个位置字符串，返回 int', '接收两个必填位置字符串，返回 str', '只接收一个必填关键字字符串，返回 str', '接收位置字符串，可选关键字 prefix，返回 str']}
+  answer={4}
+  explanation="注册表只传一个位置字符串，候选函数可以有别的选填参数。只接收关键字的函数即使只有一个参数，也接不了这次的位置调用。"
+/>
+
+<Quiz
+  type="single"
+  question="`first[T](items: Sequence[T]) -> T | None` 收到一个类型为 `tuple[str, ...]` 的变量。调用结果在处理空序列前是什么类型？"
+  options={['str | None', 'object | None', 'str，因为元组里装的是字符串', 'Sequence[str]，沿用输入的容器']}
+  answer={1}
+  explanation="元素类型决定 T 是 str，返回标注还允许 None。只选 str 会漏掉空元组。"
+/>
+
+<Quiz
+  type="single"
+  question="函数需要读取一个 list[str]，同事想把函数的入参标成 list[object]。mypy 为什么会拦住这个调用？"
+  options={['str 在 Python 里没有 object 基类', '把列表传给函数会把元素复制为 object', '函数可以通过该标注往列表写其他对象', '函数必须写成接受元组才可以读元素']}
+  answer={3}
+  explanation="接收 list[object] 的函数被允许追加整数。字符串列表不能承受这个承诺。只读访问可用 Sequence 表达，列表照样能传入。"
+/>
+
+<Quiz
+  type="single"
+  question="`count(text: str, /, *, scale: int = 1) -> int` 经正确标注的 traced 包装后，哪句能通过 mypy？"
+  options={['result: int = wrapped("a", scale=2)', 'result: int = wrapped(text="a")', 'result: str = wrapped("a")', 'result: int = wrapped("a", factor=2)']}
+  answer={1}
+  explanation="ParamSpec 保留了位置限制和关键字名，返回类型参数仍是 int。第二项把只能按位置传的 text 写成了关键字。"
+/>
+
+<Quiz
+  type="multi"
+  question="一个旧模块的调用参数来自外部 JSON。给它逐步引入检查时，哪些做法可以保留对输入的真实验证？"
+  options={['用 object 接住值，再用 isinstance 等检查收窄', '只加 TypedDict 标注，直接读取外部字段', '对需要的字段做运行时校验，再传给已标注的工具', '用 cast 告诉 mypy 输入符合要求，立即按该类型使用']}
+  answer={[1, 3]}
+  explanation="运行时真正发生的检查才能确认外部输入。TypedDict 描述字典形状，cast 改变检查器的看法，单独使用都不会验证输入。"
+/>
+
+## 练习
+
+在 `workspace/3.5/registry.py` 按「动手写」完成类型标注，保留注册、按名调用、缓存和包装行为。判题检查以下 8 条要求。
+
+- 按名字调用已注册的工具，找不到名字时抛出 KeyError
+- 结果按工具名和输入分别缓存，同名工具替换后只清除它的旧结果
+- 装饰器把工具注册进去，并原样返回该函数
+- traced 报告函数名、原样转发参数和结果，并保留函数元信息
+- 类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名
+- 注册装饰器只接受兼容的工具，并保留原函数的完整签名
+- traced 保留原函数的位置参数、关键字参数和返回类型
+- 注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.5" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.5" />
+
+## 小结
+
+- mypy 在执行前检查调用。外部数据进入程序时，需要实际运行的校验。
+- `Protocol` 给一组实现规定共同的调用方式。泛型可以把输入的具体类型传到返回值。
+- `ParamSpec` 保留参数的类型、顺序和传参方式。搭配表示返回类型的类型参数，包装前后能遵守同一份调用规则。
+- 判题同时检查合法调用和错参诊断，也执行运行用例确认原有行为。
+
+## 延伸阅读
+
+- [Python typing：标注、泛型、Protocol、TypedDict 和 TypeIs](https://docs.python.org/3/library/typing.html)
+- [mypy：泛型与装饰器](https://mypy.readthedocs.io/en/stable/generics.html)
+- [mypy：结构化类型与可调用协议](https://mypy.readthedocs.io/en/stable/protocols.html)
+- [mypy：strict 模式的命令行选项](https://mypy.readthedocs.io/en/stable/command_line.html#cmdoption-mypy-strict)

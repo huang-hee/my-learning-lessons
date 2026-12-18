@@ -1,0 +1,278 @@
+---
+lesson: '3.8'
+language: python
+goals:
+  - 判断抓取和纯 Python 文本计算各自的瓶颈，结合耗时、进程号和 GIL 选择执行方式
+  - 写出有上限的线程池，将结果按输入顺序返回，并保留每项失败的信息
+  - 写出用 spawn 启动且能在返回前完成收尾的进程池
+  - 写出线程安全的用量计数器，说清读、改、写之间怎样丢掉一笔增量
+prerequisites:
+  - '2.17'
+  - '3.4'
+  - '3.7'
+---
+
+## 为什么需要
+
+Agent 同时去多个地址找资料。第一版逐个抓取，每个地址等到响应才开始下一个。后来加了线程池，抓取阶段缩短了一截。接着把返回的文档做词频统计，照样加线程却没见多少改善。
+
+两个阶段看起来都是「对一批数据做同一件事」，花时间的地方却不同。抓取在等网络，统计在执行 Python 循环。这节课用标准库写 `run_io` 和 `run_cpu`，再给多个线程共享的用量计数器 `UsageMeter` 加锁。3.9 会接着用 asyncio 做一个可取消的抓取器，处理大量能异步等待的 I/O。
+
+先从仓库根目录运行对比示例。示例用 `sleep` 模拟网络等待，词频统计用真实的纯 Python 循环。两幕各自用同一批输入跑三次。
+
+```text
+pnpm lesson demo 3.8
+```
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/lesson_demo.py" region="work"
+```
+
+```text title="运行输出"
+第 1 幕：同一批地址，模拟网络等待
+串行：0.744 秒
+线程方案：0.373 秒，结果一致
+进程方案：0.440 秒，结果一致
+第 2 幕：同一批文档，用 Python 循环做词频统计
+串行：0.014 秒
+线程方案：0.012 秒，结果一致
+进程方案：0.055 秒，结果一致
+第 3 幕：进程方案在哪个进程执行
+所有任务都由其他进程执行：True
+```
+
+数字取决于机器。第一幕里，两个工作线程可以一起等待，等待时间大约从六轮缩成三轮。第二幕里的文档很短，启进程加上传输数据的成本超过了并行计算省下的时间。第三幕直接检查任务的进程号，进程池有没有把任务移到别的进程，从这里判断。
+
+## 原理
+
+### GIL 管的是解释器执行权
+
+2.17 的 Node Worker 在线程里启动自己的 V8 实例。这里的 Python 线程在同一个进程里，共用解释器和内存。在普通、启用了 GIL 的 CPython 里，线程执行 Python 字节码前需要持有 GIL（Global Interpreter Lock，同一解释器的一把锁）。就算机器有多个 CPU 核，同一个解释器也只能让一个线程同时执行 Python 字节码。其他进程有自己的解释器及其 GIL。
+
+CPython 的网络等待等阻塞 I/O 可以释放 GIL。线程 A 发出请求后，操作系统等数据；线程 B 此时能拿到 GIL，继续执行 Python 或发出另一个请求。响应到达后，A 要重新拿到 GIL 才能运行处理响应的 Python 代码。多个请求的等待可以重叠，执行 Python 代码仍然轮流来。参见 [CPython 的线程状态与 GIL](https://docs.python.org/3.14/c-api/threads.html)。
+
+<Figure
+  name="stage-3/3-8-gil-threads-processes/gil-handoff"
+  alt="上下两条泳道分别是抓取线程 A 和计算线程 B。A 发出请求后释放 GIL 并等待网络，B 取得 GIL 执行 Python 循环。图中随后 B 完成统计并释放 GIL，A 重新拿到 GIL 处理响应。"
+  caption="图 1　线程在等网络时，另一个线程可以持有 GIL 并执行 Python"
+/>
+
+线程并发做纯 Python 计算时会轮流拿 GIL。两份循环的计算量都还在，多几个线程无法让两份字节码在同一解释器里同时算。I/O 调用或底层计算库可能有自己的行为。例如 NumPy 的许多底层操作会释放 GIL，这时也可以实测线程的收益。操作包含 Python 对象的 `dtype=object` 数组是例外。参见 [NumPy 线程安全说明](https://numpy.org/doc/stable/reference/thread_safety.html)。
+
+### GIL 不保证一笔更新的完整性
+
+一次计数可以拆成读旧值、计算新值、写回。A 读到 0，还没写回时 B 也读到 0。A 写入 1、B 再写入 1，总数就少了一笔。这里没有任何时刻要求两条 Python 指令真的同时执行。
+
+从课程目录运行示例。第一版用 `Barrier(2)` 强制两个线程都先读到旧值，再允许它们写回。第二版把同步点放在锁外，谁拿到锁，谁一次做完读和写。
+
+```text
+cd lessons/stage-3/3-8-gil-threads-processes
+uv run python examples/counter_race.py
+```
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/examples/counter_race.py" region="race"
+```
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/examples/counter_race.py" region="lock"
+```
+
+```text title="运行输出"
+第 1 幕：两次加 1，不加锁，最终为 1
+第 2 幕：两次加 1，加锁后，最终为 2
+```
+
+`nonlocal total` 让内部函数给外层函数的 `total` 赋值。实际业务中，更新可能还要判断余额或额度；依赖旧值的判断也属于这段需要保护的代码。一把锁要覆盖整笔更新。把等待第二个线程的同步点放进锁里，先拿锁的线程会等第二个线程，后者又在等锁。
+
+### 进程池如何收发任务
+
+Node Worker 用消息传数据。Python 的进程池也有一道数据边界，只是由池负责通信。主进程用 `submit(work, item)` 投递函数和参数，拿到代表单个任务的 `Future`。调用它的 `result()` 会等结果，有异常就在调用处重新抛出。类似拿到一个尚未完成的 Promise，但这里的 `result()` 会阻塞当前线程。
+
+进程池用 pickle 在进程之间传函数、参数和返回值。pickle 为顶层函数记录模块名和函数名，子进程需要能导入它。测试可以从课程目录运行下列示例，检查哪些东西能被 pickle 打包：
+
+```text
+uv run python examples/pickle_limits.py
+```
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/examples/pickle_limits.py" region="experiment"
+```
+
+```text title="运行输出"
+第 1 幕：顶层函数和整数参数 成功
+第 2 幕：lambda PicklingError
+第 3 幕：已打开的文件 TypeError
+```
+
+把工作函数放在模块顶层，把已打开的文件换成文件路径，让工作函数在自己的进程中打开并关闭它。示例里的 `pickle.dumps` 只是把对象打包成字节；实际跨进程传输还要让子进程能按名字找到该函数。参见 [pickle 支持的对象](https://docs.python.org/3.14/library/pickle.html#what-can-be-pickled-and-unpickled)。
+
+### 为什么要保护启动入口
+
+`spawn` 启动一个新的 Python 解释器。它会加载入口文件，把其中的函数定义准备好。如果文件顶层直接跑 `main()`，子进程加载时也会跑一遍，又试图开进程。把启动调用放进 `if __name__ == "__main__":`，正常直接运行脚本时执行，子进程加载时跳过。提交给进程池的工作函数放在这个判断外。
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/demo.py" region="entry"
+```
+
+本课传 `mp_context=get_context("spawn")`，让不同平台走同一套入口规则。常见平台默认值如下：
+
+| 平台 | Python 3.12～3.13 | Python 3.14 起 |
+| --- | --- | --- |
+| Windows | `spawn` | `spawn` |
+| macOS | `spawn` | `spawn` |
+| Linux | `fork` | `forkserver` |
+
+`fork` 从当前进程的状态派生，子进程只保留执行 fork 的那个线程。在多线程主进程里，子进程可能继承一把已被其他线程持有的锁，又没有负责释放锁的线程。`forkserver` 由单独的服务器进程派生工作进程，避开直接从多线程业务进程 fork。参见 [多进程启动方式](https://docs.python.org/3.14/library/multiprocessing.html#contexts-and-start-methods)和 [Python 3.14 默认值变更](https://docs.python.org/3.14/whatsnew/3.14.html#multiprocessing)。
+
+### 按瓶颈作选择
+
+同一批任务先串行跑，分清主要时间花在等待还是计算。多数时间在等同步 I/O，可以试线程池。纯 Python 计算持续时间长，试进程池并把启动和数据传输一起算进耗时。数据量大时，可以试传路径、按较粗的粒度分派任务，少在进程间搬大对象。
+
+<Figure
+  name="stage-3/3-8-gil-threads-processes/choose-executor"
+  alt="从测量单任务耗时出发。主要在等 I/O 时试线程池；主要做耗时的纯 Python 计算时试进程池，计入启动与数据复制；短小的任务先保留串行。底层计算库释放 GIL 时也测线程池。"
+  caption="图 2　先区分等待与计算，再看进程开销能否抵消并行收益"
+/>
+
+还有两种方式值得认识：
+
+- **自由线程 CPython**。3.13 起实验性提供，3.14 成为正式支持的可选构建。禁用 GIL 时，同一解释器的线程能在多核上并行执行 Python。共享数据的业务更新仍然需要同步。一些扩展不支持这种运行方式，导入时可能重新启用 GIL。要采用它，先查依赖是否支持，再用代表性任务验证收益。参见 [自由线程构建](https://docs.python.org/3.14/howto/free-threading-python.html)和 [PEP 779](https://peps.python.org/pep-0779/)。
+- **子解释器**。3.14 提供 `InterpreterPoolExecutor`，每个工作线程拥有隔离的解释器和自己的 GIL，能并行执行 Python。可变对象不能直接由两个解释器共用，池会序列化任务和结果。它要求 3.14 起，并且要核对依赖能否在多个解释器运行。本课的练习仍用 3.12 能运行的进程池。参见 [InterpreterPoolExecutor](https://docs.python.org/3.14/library/concurrent.futures.html#concurrent.futures.InterpreterPoolExecutor)。
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 3.8`，打开 `workspace/3.8/batch.py`。模板已给出导入和 `BatchResult`，可以直接判题，起始代码满足 2/8 条。
+
+### 第 1 步：先投递线程任务，再按输入顺序收结果
+
+打开 `batch.py`。找到 `_collect`，把整个函数换成下面这段。`run_io` 已把 `max_workers` 交给 `ThreadPoolExecutor`。保持它不动。
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/examples/steps/step1/batch.py" region="collect"
+```
+
+列表推导先调用完所有 `submit`，随后才逐个取结果。即使第一项慢，其他工作线程也能继续跑。按原顺序配对输入和 `Future`，重复输入保留独立位置。`zip(..., strict=True)` 在两边长度不同时报错。`enumerate` 提供从 0 开始的位置。
+
+把 `try/except` 放在循环里面，某项抛出普通异常就在这一项的 `error` 存下来。成功返回 `None` 也可以用 `error is None` 判断。`max_workers` 控制同时工作的数量。已经提交、还没轮到的任务继续排队。
+
+根目录运行 `pnpm lesson test 3.8`，应满足 4/8 条。用 `pnpm lesson demo 3.8 --mine`，第 1 幕可看到线程方案能重叠等待。第 3 幕仍显示 `False`。
+
+### 第 2 步：换成进程池做纯 Python 计算
+
+先替换 `batch.py` 顶部的整组导入，加入 `ProcessPoolExecutor` 和 `get_context`。
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/examples/steps/step2/batch.py" region="imports"
+```
+
+再把 `run_cpu` 换成下面的实现，删掉已经没有调用者的整个 `_run_serial` 函数。
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/examples/steps/step2/batch.py" region="cpu"
+```
+
+线程池与进程池都实现了 `Executor` 接口，所以沿用 `_collect`。如果某个任务抛出异常，`Future` 负责把异常送回来。离开 `with` 时，进程池按 `shutdown(wait=True)` 收尾，等工作进程退出后才把结果交还调用者。
+
+根目录运行 `pnpm lesson test 3.8`，应满足 7/8 条。自己的示例到第 3 幕应该看到：
+
+```text title="运行输出（节选）"
+第 3 幕：进程方案在哪个进程执行
+所有任务都由其他进程执行：True
+```
+
+### 第 3 步：一起保护计数的读和写
+
+在 `batch.py` 把 `UsageMeter` 类整体换成下面的代码。新建计数器不传参数时，它自己创建一把锁。`lock=` 可传另一把遵循上下文管理器协议的锁，判题用它观察第二个线程什么时候开始等。
+
+```python file="../../../../lessons/stage-3/3-8-gil-threads-processes/examples/steps/step3/batch.py" region="meter"
+```
+
+每次 `add` 用的是同一对象里的同一把锁，先取锁再做整笔增量。读取 `total` 时也用这把锁，读到的是某次已提交更新后的数字。计数器用于同一进程内共享它的线程。多进程传输普通对象时，工作进程看到的是自己的数据，线程锁不会把两个进程的值合在一起。
+
+根目录运行 `pnpm lesson test 3.8`，应满足 8/8 条。判题会在第一笔读到旧值后暂停它，安排第二笔尝试更新，确认最终记录了两笔。
+
+## 常见错误
+
+1. **两个 I/O 任务到不了同一个同步点。** 在提交循环里马上调用 `result()`，第二个任务要等第一个任务结束后才提交。先保留整批 `Future`，再收结果。
+2. **一项失败后，后面的成功项也没返回。** 用 `list(pool.map(work, items))` 直接消费，某项的异常会中断整次收集。按输入逐个取 `Future.result()`，分别记录异常。
+3. **提交后报序列化错误。** 在进程池里提交 lambda 或传入打开的文件，`result()` 可能抛出序列化错误。「进程池如何收发任务」里的示例已单独复现这两种输入。把工作函数定义在顶层，传文件路径。
+4. **已经拿到结果，工作进程仍在。** 把创建的池留在外面且没有关闭，批次函数返回时工作进程仍在。让拥有进程池的函数用 `with` 管理它，确保返回前等完收尾。
+5. **两笔增量进来了，总数只加了一笔。** 两个线程先后读到同一个旧值，后写的值覆盖了前一个。让 `add` 从读取到写回始终持有同一把锁。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="普通 CPython 中，线程 A 正阻塞等待网络响应，线程 B 有一段 Python 循环要执行。此时 B 为什么可以开始？"
+  options={['A 等待网络时释放了 GIL', '每个线程启动时自带一把 GIL', '操作系统为 B 启动了第二个解释器', '发出请求以后 Python 不再需要 GIL']}
+  answer={1}
+  explanation="阻塞等待给 B 腾出了 GIL，B 拿到后可以执行。A 收到响应后仍要重新取得执行权。两个线程共用解释器，所以「自带一把 GIL」不成立。"
+/>
+
+<Quiz
+  type="single"
+  question="有两个工作线程。代码对每项先调用 submit，紧接着在同一次循环里调用 result，然后才继续下一项。这批会怎样运行？"
+  options={['第二个线程会提前运行下一项', '各项依次提交，等待彼此不重叠', '第一个任务进程结束后才收结果', '已提交的所有结果会按完成顺序出现']}
+  answer={2}
+  explanation="第一次 result 会阻塞调用方，下一轮 submit 还没发生。线程池有空闲线程，也没有尚未提交的任务可取。"
+/>
+
+<Quiz
+  type="single"
+  question="输入 A、B、C。程序按 A、B、C 的顺序提交三项，再按提交顺序等待三个 Future，把拿到的结果依次追加到列表里。B 最早结束，A 其次，C 最晚。结果列表的顺序是什么？"
+  options={['B、A、C', 'C、A、B', 'A、B、C', '由空闲线程的任务分配决定']}
+  answer={3}
+  explanation="收结果的循环按原输入顺序访问 Future。B 可以先执行完，但它的值要等到循环处理 B 才追加。"
+/>
+
+<Quiz
+  type="single"
+  question="spawn 子进程加载主脚本。脚本的顶层写着 main()，main() 会创建进程池。怎样避免重复启动？"
+  options={['把 work 移进 main 里面', '把池的上限改为 1', '把所有 import 移到 main 里', '把 main() 调用放进入口判断']}
+  answer={4}
+  explanation="只有入口被当作主程序运行时才应调用 main。子进程加载定义时会跳过这个判断。把 work 移进 main 反而让它不能按模块和名字导入。"
+/>
+
+<Quiz
+  type="multi"
+  question="把纯 Python 的批量分词改为 spawn 进程池。以下哪些变化符合预期？"
+  options={['不同进程的 Python 字节码可以同时执行', '可以把已打开的普通文本文件直接放进任务参数', '启动和数据传输可能让小批量任务更慢', '工作进程改一个普通全局整数，调用进程马上能看到']}
+  answer={[1, 3]}
+  explanation="各进程有自己的解释器，能用多个核，但要承担启动和序列化成本。普通文件对象不能直接当作本课的进程池参数。普通的全局对象也各在各自的进程里。"
+/>
+
+<Quiz
+  type="single"
+  question="计数从 10 开始。A 先读到 10，B 在 A 写回前也读到 10。随后 A 写回 10 + 4，B 再写回 10 + 2。最后是多少？"
+  options={['14，先写的结果会保留', '12，后写的结果覆盖前一次', '16，两个增量都会保留', '18，第二次写会基于 16']}
+  answer={2}
+  explanation="B 用的是自己早先读到的 10，最后写入 12。16 只有在第二笔读取到第一笔的 14 时才成立。用锁包住整笔更新，可以防止两线程读到同一个旧值。"
+/>
+
+## 练习
+
+在 `workspace/3.8/batch.py` 实现 `run_io`、`run_cpu` 和 `UsageMeter`。判题会检查：
+
+- 两个 I/O 任务能同时在等待。
+- 线程池遵守传入的工作线程上限。
+- 线程任务按原输入顺序返回，重复输入各有一条结果。
+- 线程任务失败时保留出错的位置、输入和异常，也保留成功结果。
+- 计算任务用 spawn 在调用进程以外执行。
+- 进程池遵守工作进程上限，并按原顺序保留每项成功或失败。
+- 进程池返回前结束这批任务的工作进程。
+- 两个线程交错更新用量时，两笔增量都进入总数。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.8" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.8" />
+
+选做：在课程目录的 `lesson_demo.py` 增大每份文档的重复次数。先预测三种方式的耗时会怎么变，再从根目录运行示例。比较时把结果传回主进程和关闭池的耗时也算进去。
+
+## 小结
+
+- 有 GIL 的 CPython 中，同一解释器每次只有一个线程能执行 Python 字节码。阻塞 I/O 可以释放 GIL、重叠等待。
+- 同一批先提交，再逐项接收；按输入顺序收结果不妨碍任务同时执行。
+- 进程池适合较大的纯 Python 计算。函数和数据要能跨进程，启动入口要加保护，调用结束要等池收尾。
+- 共享计数的锁覆盖读、改、写整段。下一课的 asyncio 用更少的线程管理大量异步等待。
+
+## 延伸阅读
+
+- [concurrent.futures：Executor、Future 和三个执行器](https://docs.python.org/3.14/library/concurrent.futures.html)
+- [threading：Lock 与 Barrier](https://docs.python.org/3.14/library/threading.html)
+- [multiprocessing：进程启动方式与安全导入主模块](https://docs.python.org/3.14/library/multiprocessing.html)
+- [自由线程 CPython 与扩展兼容性](https://docs.python.org/3.14/howto/free-threading-python.html)

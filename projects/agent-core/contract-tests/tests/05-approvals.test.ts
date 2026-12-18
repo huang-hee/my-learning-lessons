@@ -242,14 +242,14 @@ describe('第 5 步 工具：人工确认', () => {
 describe('第 5 步 工具：等待确认时重启', () => {
   it(
     '等待确认的任务在服务重启后变为 failed（server_restarted）',
-    async () => {
+    async ({ onTestFinished }) => {
       const dbPath = join(createTempDir(), 'agent-core.db');
-      const first = await startForThisTest({ dbPath });
+      const first = await startForThisTest(onTestFinished, { dbPath });
       const run = await first.api.createRun(scenario('tool-approval'));
       await first.api.waitForRun(run.id, (current) => current.status === 'waiting_approval');
       await first.target.stop();
 
-      const second = await startForThisTest({ dbPath });
+      const second = await startForThisTest(onTestFinished, { dbPath });
       expect(await second.api.getRun(run.id)).toMatchObject({
         status: 'failed',
         error: { code: 'server_restarted' },

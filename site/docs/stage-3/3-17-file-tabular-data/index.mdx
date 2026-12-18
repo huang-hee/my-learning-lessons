@@ -1,0 +1,325 @@
+---
+lesson: '3.17'
+language: python
+goals:
+  - 说清 CSV 的编码和记录边界分别由哪一层处理
+  - 判断 Excel 单元格和 PDF 页面能提供哪些清洗依据
+  - 写出可逐条处理订单、保留拒收位置并防止导出文本变成公式的脚本
+  - 判断金额和日期可以规范化还是需要退回确认
+prerequisites:
+  - '3.4'
+---
+
+## 为什么需要
+
+同一批订单从三个系统导出。旧系统给的 CSV 里，备注有逗号和换行。门店 Excel 中的编号 `00005` 实际存成数字 `5`。对账系统只提供 PDF。业务方要一份统一的订单清单，还要能找到和确认每一条导入失败的记录。
+
+先从仓库根目录看清洗结果。
+
+<Command title="演示订单清洗" command="pnpm lesson demo 3.17" />
+
+```text title="运行输出（节选）"
+第 ① 幕　接收的订单
+00001 2025-02-28 1234.50 '一箱,分开装\r\n次日送'
+00003 2025-04-13 0.10 '文本：  ＝1+1'
+00008 2025-04-13 0.30 '加急'
+00005 2025-04-13 12.50 '数字编号有格式'
+00009 2025-04-16 9.00 '合并区域左上格'
+00010 2025-04-16 9.25 'store pickup'
+00012 2025-04-17 -6.00 'refund'
+
+第 ② 幕　拒收定位
+legacy.csv 4 日期有歧义
+legacy.csv 6 金额格式不符
+orders.xlsx 3 编号位数无法确认
+orders.xlsx 4 包含公式
+orders.xlsx 6 编号必须是五位数字
+orders.pdf 1:2 编号重复
+orders.pdf 2:2 日期格式不符
+
+第 ③ 幕　对账
+接收 7 条，拒收 7 条，共处理 14 条
+```
+
+`03/04/2025` 可以是 3 月 4 日，也可以是 4 月 3 日。脚本把它退回给能确认的人，同时继续处理后面的订单。后面的 4.11「文档解析与切分」也会遇到文件来源与内容定位问题。
+
+## 原理
+
+<Figure
+  name="stage-3/3-17-file-tabular-data/order-path"
+  alt="CSV、Excel 和 PDF 先读出带文件和位置的 RawRow。字段合法且编号首次出现时写入干净 CSV，否则写入带原因的拒收清单。两份结果的条数相加等于已读出的记录数。"
+  caption="图 1　订单的清洗和拒收流程"
+/>
+
+### CSV 先解码，再识别记录
+
+`bytes` 是文件里的字节，对应 JS 的 `Uint8Array`。`str` 是解码后的文字。浏览器里常用 `TextDecoder` 串起这两层。Python 的 `open(..., encoding=...)` 在读取时完成解码，`csv.reader` 接手解析字段。遇到无效字节会在解码时失败。能解码的文本也可能因为引号没有闭合而在解析时失败。
+
+这批文件有明确约定。开头三个字节是 UTF-8 的 BOM（编码标记），就用 `utf-8-sig` 读，顺便消去标记。没有这三个字节就按提供方约定读 GB18030。某串字节能以两种方式成功解码，仍可能得到两个不同的字符串，所以解码成功无法决定采用哪种编码。
+
+用固定的非法 UTF-8 字节观察三种错误处理。从课程目录执行下面的示例，后面的 Excel 和 PDF 输出也来自这条命令。
+
+```bash
+cd lessons/stage-3/3-17-file-tabular-data
+uv run python -m examples.inspect_formats
+```
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/examples/inspect_formats.py" region="codec_errors"
+```
+
+```text title="运行输出（节选）"
+第 ① 幕　字节怎样成为文本
+有 UTF-8 BOM： True
+strict 解码失败
+replace 'A�B'
+ignore 'AB'
+```
+
+`replace` 留下替换字符，适合人工预览。`ignore` 直接丢掉坏字节，可能悄悄改变订单编号。入库用 `strict`，坏编码需要提供方重新导出。即使传入 `newline=""`，文本流仍会识别行尾，但会把原始行尾交给 CSV 解析器。这样引号内的 `\r\n` 保持原样，写出时也由 CSV 写入器控制换行。CSV 的一条记录可以跨两行，所以本课记录它在文件里**起始**的行号。 [Python 编解码器](https://docs.python.org/3/library/codecs.html) · [Python CSV](https://docs.python.org/3/library/csv.html)
+
+### Excel 里显示、存储和计算是三件事
+
+JS 里给数字调用 `padStart`，是在创建另一段字符串。Excel 允许单元格继续存数字，只为显示层指定 `00000` 格式。打开课里的样本，看看 openpyxl 读到了什么。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/examples/inspect_formats.py" region="inspect_excel"
+```
+
+```text title="运行输出（节选）"
+第 ② 幕　Excel 的值、格式、公式缓存
+A2： 5 00000
+A3： 6 General
+B2： datetime
+C4： f =3+4
+A5 到 A6： 00009 None
+C4 的缓存： None
+```
+
+- **编号和日期**。A2 的 `00000` 给出了确切宽度，数值 5 和 5.0 都能恢复为 `00005`。带小数部分的 5.2 不能作为编号。A3 只剩一个数字，交回业务方确认。日期可能存成数字序号并配日期格式，本课样本读取后是 `datetime`，清洗时只接受没有时区、时间为午夜的值，再取日期部分。
+- **公式**。用 `data_only=False` 能看到公式，`data_type == "f"` 时拒收。用 `data_only=True` 读取的是工作簿存下的值，可能为空，也可能落后于最新输入。openpyxl 在这里没有替 Excel 重算。任意列都可能含公式。真实错误格也可能出现在任意列，`data_type == "e"` 时拒收。同样显示为 `#N/A` 的普通备注文本可以保留。
+- **合并格**。A5 的编号有值，A6 为空。把 A5 自动抄到 A6 会把两行绑到一起。本课按独立订单行处理，A6 缺编号就拒收。
+
+[openpyxl 的读取参数](https://openpyxl.readthedocs.io/en/stable/api/openpyxl.reader.excel.html) · [openpyxl 的日期存储](https://openpyxl.readthedocs.io/en/stable/datetime.html)
+
+### PDF 先确认有文字层，再确认模板
+
+PDF 会保存字符与放置位置，肉眼看到的表格边线通常不能直接当成字段。用 `extract_text()` 可以取文字层，分隔符、阅读顺序和行号仍要由输入模板确认。同一页如果是一张扫描图，得先经过 OCR（把图上的文字转回文本），再核对识别结果。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/examples/inspect_formats.py" region="inspect_pdf"
+```
+
+```text title="运行输出（节选）"
+第 ③ 幕　PDF 的文字层
+第 1 页
+order_id|day|amount|note
+00001|2025-02-28|1234.50|duplicate
+00010|04/16/2025|9.25|store pickup
+```
+
+本课的 PDF 来自一个固定模板。每页首行是表头，之后每个非空抽取行是一条订单，字段间只有 `|`。拒收位置用「页码:抽取文本行号」，例如 `2:2`。没有表头或没有可提取的文字时，调用方要按文件问题处理。生成脚本用 PDF 内建字体和 ASCII 文字，复现不需要找同一份中文字体。 [pypdf 的文字提取边界](https://pypdf.readthedocs.io/en/stable/user/extract-text.html)
+
+### 清洗按字段给规则，按记录给去向
+
+- **金额**。JS 的 `Number` 和 Python 的 `float` 都可能把十进制小数或长整数表示成近似值。先把已约定的数字形式转成字符串，再构造 `Decimal`。文本归一化用 `NFKC`（把兼容字符换成常见形式，例如全角、圈号和上标数字），所以 `￥１，２３４．５０` 能转成 `1234.50`。逗号每组必须是三位，允许前置负号和人民币符号，小数最多两位。Excel 提供数字时先取其字符串形式，这一步无法恢复 Excel 已舍掉的原始精度。 [Python Decimal](https://docs.python.org/3/library/decimal.html) · [Unicode 规范化](https://docs.python.org/3/library/unicodedata.html)
+- **日期**。接受 `YYYY-MM-DD`。斜线形式同时按月/日/年和日/月/年尝试。只有一个合法日期就接收，例如 `13/04/2025`。两种读法得到同一天也接收，例如 `04/04/2025`。有两个不同日期则退回确认。
+- **编号**。清洗后必须是五个 ASCII 数字。全批次按给定文件顺序处理，同编号第一条合法记录保留。坏记录不占名额，后面合法行即使内容完全一样，也要在拒收表留下位置。
+- **导出**。CSV 引号负责保住字段边界，但 Excel 读出格子内容后仍可能把文本当成公式。本课给危险备注和文件名加可见的 `文本：` 前缀。比较时识别全角、前导空白和公式起始符 `= + - @`，也对直接以制表符或换行开头的文本加前缀。原名本来以 `文本：` 开头时，再加一个前缀。回查文件名时，最多去掉开头的一个 `文本：`，就能把 `=same.csv` 和 `文本：=same.csv` 分开。已验证的负金额仍然按金额写出。Excel 里若要保留 `00005` 的前导零，导入时把编号列设成文本。 [OWASP CSV 注入说明](https://community.owasp.org/attacks/CSV_Injection)
+
+遇到字段错误，写一条拒收后继续。遇到文件打不开、编码非法、表头不符或无法判定记录边界，脚本报错，由调用方处理这次批次。字段规则只依赖已经读出的值，输出里保存原始位置，回查时用原文件。现场实施时，每次保留客户交来的原件和处理顺序，把拒收清单送回确认，再用约定的新输入重跑。
+
+### 为什么可以边读边写
+
+[3.4 的生成器](../3-4-generators-context-managers/)一次交出一条记录，JS 里对应的是 `function*` 加 `for…of`。这次记录消费后就写出，内存里额外记住接收过的编号。CSV 不需要装入所有行，但一条特别长的记录仍会占用相应内存。编号若扩展到远超内存能放的范围，可改用磁盘数据库上的唯一键保存进度。
+
+Excel 用 openpyxl 的只读迭代，工作簿仍有自己的结构和共享字符串开销。PDF 按页取文字，但单页内容流可能很大，不能把 CSV 的内存结论套给 PDF。等输入已经变成规则的表，任务以批量聚合、跨表连接为主时，可以再选 pandas 或 Polars。pandas 的 CSV 分块也需要处理跨块去重，Polars 的流式执行是否适用取决于运算。 [openpyxl 只读模式](https://openpyxl.readthedocs.io/en/stable/optimized.html) · [pandas CSV 分块](https://pandas.pydata.org/docs/reference/api/pandas.read_csv.html) · [Polars 流式执行](https://docs.pola.rs/user-guide/concepts/streaming/)
+
+## 动手写
+
+从仓库根目录开始，让 CLI 把起始代码复制到 `workspace/3.17`。先判一次，起始代码满足 **0/9** 条。接下来只修改这个练习目录里的四个文件。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.17" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.17" />
+
+`models.py` 已经提供 `RawRow`。它的 `values` 是尚未清洗的字段，`problem` 给读取器标记公式之类的已知数据问题。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/starter/models.py" lines="1-12"
+```
+
+### 第 1 步　读出 CSV 记录，清洗金额和日期
+
+用下面的完整代码替换 `csv_input.py`。在 `csv_rows` 中先探测三个字节，再按约定编码打开文本流。`csv.reader` 的 `strict=True` 会在引号未闭合等解析错误时抛出异常。每拉取一条新记录前保存 `line_num + 1`，因为 `line_num` 记录的是解析器已经消费了几行。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/csv_input.py" region="csv_input"
+```
+
+用下面两段按顺序替换 `normalizers.py`。先写导入和 `parse_amount`。通过正则检查整段文本，再去掉货币符号和千分位符。颠倒顺序会让错写的 `1,23` 变成合法的 `123`。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/normalizers.py" region="amount"
+```
+
+再接上 `parse_day`。`date(year, month, day)` 会检查闰年和月份天数。两个解析顺序若得到同一个日期，集合里仍只有一个值。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/normalizers.py" region="day"
+```
+
+运行 `pnpm lesson test 3.17`，应满足 **3/9** 条。
+
+### 第 2 步　让 Excel 和 PDF 提供同一种记录
+
+用下面三段按顺序替换 `office_inputs.py`。先写导入和 `restore_excel_id`。确认单元格的数字值可以表示为 0 到 99999 的整数，再用 `05d` 把整数左侧补零到五位。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/office_inputs.py" region="excel_cells"
+```
+
+接着写 `excel_rows`。有些导出工具写错工作表范围，只读迭代会因此漏掉范围外的行。这里用 `reset_dimensions()` 清掉这个范围提示，让迭代器按工作表的数据读取。缺失的末尾单元格按空值补齐，额外列保留到后续校验。把公式、错误值和无法恢复的数字编号通过 `problem` 传给下一步，并在 `finally` 里关闭工作簿。 [openpyxl 只读模式的工作表维度](https://openpyxl.readthedocs.io/en/stable/optimized.html#worksheet-dimensions)
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/office_inputs.py" region="excel"
+```
+
+再接上 `pdf_rows`。按页检查表头。空白行不产生订单，但仍占用本页的抽取行号。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/office_inputs.py" region="pdf"
+```
+
+运行 `pnpm lesson test 3.17`，应满足 **5/9** 条。
+
+### 第 3 步　串起校验、去重和两份导出
+
+用下面三段按顺序替换 `orders.py`。先导入三个读取器，并让 `clean_row` 校验一行的结构与字段。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/orders.py" region="convert"
+```
+
+用 `spreadsheet_text` 处理要写给表格软件的文字，`audit_file` 额外处理本来就带前缀的文件名，方便回查原文件。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/orders.py" region="spreadsheet"
+```
+
+再接上 `clean_orders`。输入是按顺序迭代的文件路径。同一批次使用各不相同的文件名来定位来源。两个输出都是调用者提供的可写文本流，应以 `newline=""` 打开。文件级异常从读取器向外抛，字段级错误在循环里写入拒收清单。只有成功写出的编号才加入 `seen`。
+
+```python file="../../../../lessons/stage-3/3-17-file-tabular-data/solution/orders.py" region="clean"
+```
+
+运行 `pnpm lesson test 3.17`，应满足 **9/9** 条。用 `pnpm lesson demo 3.17 --mine` 对照开头示例。要得到两个实际文件，在仓库根目录运行下面的命令。起始代码提供的 `export_orders.py` 每次创建新的 `orders-…` 目录，把 `accepted.csv` 和 `rejected.csv` 写进去。处理失败时会清理本次未完成的导出，原文件只读。
+
+```bash
+LESSON=lessons/stage-3/3-17-file-tabular-data
+SAMPLES="$LESSON/examples/samples"
+uv run --project "$LESSON" python workspace/3.17/export_orders.py \
+  "$SAMPLES/legacy.csv" "$SAMPLES/with-bom.csv" "$SAMPLES/orders.xlsx" "$SAMPLES/orders.pdf"
+```
+
+客户批次也要按约定次序列出输入路径，以便重跑时保留同一条订单。要从头生成一套样本，从课程目录运行 `uv run python -m examples.make_samples samples-copy`，输出目录 `samples-copy` 必须尚未存在。
+
+## 常见错误
+
+### 第一条备注被拆出两个字段和两行
+
+按换行切分再调用 `split(",")`，会把引号里的逗号和换行误认成分隔符。`legacy.csv` 第一条订单同时含这两种字符。用 `csv.reader` 从文本流组装完整记录。
+
+### 不合规的金额变成了 123
+
+先把 `1,23` 的逗号删掉，格式检查就失去了原来的分组信息。先匹配格式再去除逗号，文本金额也不要先转成 `float`。
+
+### 3 月 4 日的订单被导入了 4 月 3 日
+
+只要第一个日期格式能解析就返回，会用程序的尝试顺序代替客户的真实约定。对照 `legacy.csv` 第 4 行，收集两个合法解释后再决定去向。
+
+### Excel 公式格里出现了数字，脚本当作订单金额
+
+用 `data_only=True` 只看到缓存，无法用公式类型拦截这格的输入。判题构造了带缓存的版本，读到 7 也必须记录包含公式。保持 `data_only=False` 并检查 `data_type`。
+
+### 两条订单的编号突然一样
+
+把合并格的上一行编号填给下一行，或把 `General` 格式的数字一律补零，都会凭空增加来源没有确认的编号。Excel 样本里有这两种情况。只按明确的 `00000` 恢复数字编号，其余无法确认的记录进拒收清单。
+
+### 给备注加了 CSV 引号，Excel 仍然按公式处理
+
+引号只让 `=1+1` 成为一个完整字段。CSV 读取完成后，这个格子依然以等号开头。给可能触发公式的自由文本加上普通文字前缀，另外用 CSV 写入器处理文件里的引号和换行。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="没有 UTF-8 BOM 的 CSV 用 UTF-8 和 GB18030 都能打开，但两种结果里的备注不同。提供方约定无 BOM 就是 GB18030。本脚本选哪个？"
+  options={['选择字符看起来更像中文的一种', '按约定选 GB18030', '选 UTF-8，因为它更常见', '保留两段解码结果作为备注']}
+  answer={2}
+  explanation="解码不报错只能说明字节序列可被这套规则解释，不能证明原件用了这套编码。这里已有提供方约定，肉眼再猜字符会让重跑结果失去确定性。"
+/>
+
+<Quiz
+  type="single"
+  question="CSV 表头是第 1 行，第一条记录的引号里含一个换行，因此占据文件第 2、3 行。第二条记录如果要拒收，写哪个起始行号？"
+  options={['写 2，因为它排在第二条', '写 3，因为把表头也算上就到了第三项', '写 5，因为前面有一个换行', '写 4，对应记录在原件中的开头']}
+  answer={4}
+  explanation="第二条记录从原文件第 4 行开始。把表头算进去得到 3 的做法只是在数记录，漏掉了引号内的换行。"
+/>
+
+<Quiz
+  type="single"
+  question="Excel 某格的值是数字 7，单元格格式是 General，业务编号必须是五位。本课怎样处理？"
+  options={['退回确认原编号', '一律补零得到 00007', '作为七号订单接收，输出整数', '沿用前一条记录的编号再校验']}
+  answer={1}
+  explanation="只有明确的 00000 显示格式才足以触发本课的补零规则。直接写 00007 会把推测当成原始编号。"
+/>
+
+<Quiz
+  type="single"
+  question="本课同时尝试月/日/年与日/月/年，输入 04/04/2025。清洗结果是什么？"
+  options={['出现了两个有效解析，按歧义拒收', '选择先解析出来的日期，因为月在前', '得到唯一日期 2025-04-04', '把斜线日期视作缺少顺序信息的输入，一律退回']}
+  answer={3}
+  explanation="判断依据是有几个不同的合法日期，两条读法都得到 4 月 4 日。仅凭尝试到两种有效格式就拒收，会把这个可确定的输入错退。"
+/>
+
+<Quiz
+  type="multi"
+  question="程序要把客户备注放进供同事用 Excel 查看的一份 CSV。备注由客户填写。哪些做法符合本课规则？"
+  options={['用 csv.writer 写出含逗号和引号的备注', '写出潜在公式文本前加可见的普通文字前缀', '只要每格用双引号包着，就可以让等号居首', '给每个负金额加和危险备注相同的前缀']}
+  answer={[1, 2]}
+  explanation="CSV 写入器保住单元格边界，普通文字前缀改变潜在公式文本的开头。Excel 拆开 CSV 字段后仍能看到原始等号，双引号不能代替文本防护。经金额规则验证的负数保留其数值。"
+/>
+
+<Quiz
+  type="single"
+  question="同一编号先出现一个无效日期，再出现一条合法订单，最后出现一条完全相同的合法订单。本课三条记录怎样记账？"
+  options={['第一条占编号，其余两条都记重复', '第一条记日期错误，第二条接收，第三条记重复', '把第一条记成日期错误，再把内容相同的两条合法记录都收下', '第二条接收，第一条和第三条直接舍弃']}
+  answer={2}
+  explanation="只有写出的合法记录才占用编号。第一条无效日期和第三条重复记录都需要留在拒收清单里，直接舍弃会对不上输入总数。"
+/>
+
+## 练习
+
+在 `workspace/3.17` 实现三个文件读取器、金额和日期解析，以及 `clean_orders`。判题检查以下九条要求。
+
+- 按 BOM 和约定编码读取 CSV，保留带引号的逗号与换行并标记记录起始行
+- 用 Decimal 解析全角数字、合法千分位和人民币符号
+- 识别合法日期，多种解释得到不同日期时明确拒绝
+- 识别 Excel 日期、按明确格式补齐编号、标记公式和错误格并保留合并格的空值
+- 按约定的 PDF 文字模板读取订单，保留页码和文字行号
+- 同编号保留第一条合法订单，后续合法记录进入拒收清单
+- 三种来源的每条记录都有去向，拒收记录列出文件、位置和原因
+- 导出时为可能成为公式的备注和文件名加文本前缀，保留可区分的来源
+- 逐行处理大 CSV，不把全部记录或输出留在内存里
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.17" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.17" />
+
+<Command step={3} title="看自己的清洗结果" command="pnpm lesson demo 3.17 --mine" />
+
+选做。新增一份已约定为 UTF-8、没有 BOM 的 CSV 来源，给读取器传显式的编码配置。验证同一段能按两种编码解码的字节会按来源约定读取。
+
+## 小结
+
+- 先确认输入格式、编码和来源位置，再处理业务字段。
+- Excel 格式、公式与缓存提供的是不同的线索。PDF 文字抽取要有可验证的模板。
+- 金额精度、日期歧义、去重顺序和文本导出分别设规则。每条已读出的记录应在结果或拒收清单里占一条。
+- 保留输入，按同顺序重跑，等全批处理结束再使用导出文件。
+
+## 延伸阅读
+
+- [Python CSV 的 reader、writer 与 newline 参数](https://docs.python.org/3/library/csv.html)
+- [Python 文本编码、BOM 与错误处理](https://docs.python.org/3/library/codecs.html)
+- [Python Decimal 的十进制构造和计算](https://docs.python.org/3/library/decimal.html)
+- [openpyxl 的 optimised modes](https://openpyxl.readthedocs.io/en/stable/optimized.html)
+- [pypdf 的文字提取和 OCR 边界](https://pypdf.readthedocs.io/en/stable/user/extract-text.html)

@@ -1,0 +1,293 @@
+---
+lesson: '3.13'
+language: python
+goals:
+  - 判断一项工作适合留在 Web 进程、交给独立队列，还是交给工作流引擎
+  - 写出能在进程重启后接续的逐篇摘要，把结果和扣费放进同一个事务
+  - 写出覆盖整次任务的续租、失败退避和死信处理
+  - 写出任务进度和取消，并说清用户取消和消费者退出的区别
+prerequisites:
+  - '2.13'
+  - '3.9'
+  - '3.10'
+  - '3.12'
+---
+
+## 为什么需要
+
+会话里刚上传三篇资料。前端点「生成摘要」，服务端立刻回了「已接收」。第一篇已经生成，第二篇正等模型，服务恰好在发版。页面还在显示「处理中」，新进程里却没有这项工作。如果恢复同一个任务时从头开始，第一篇会重新生成，用户可能为它付两次额度。
+
+本节把任务和进度存进 PostgreSQL。消费者甲进程被结束后，消费者乙能认领同一个任务，从第一篇没有成功提交的资料接续。先在仓库根目录看一次效果。
+
+<Command step={1} title="看中断和恢复" command="pnpm lesson demo 3.13" />
+
+```text title="运行输出"
+第一幕：消费者甲停在资料 B
+甲：开始资料 A
+甲：开始资料 B
+进度 1/3，running，额度 4
+第二幕：模拟租约到期，消费者乙接手
+乙：开始资料 B
+乙：开始资料 C
+进度 3/3，done，额度 2
+汇总：摘要 A、摘要 B、摘要 C
+第三幕：最后一次租约到期，已有摘要仍能汇总
+恢复时模型调用 0 次
+进度 1/1，done，额度 1
+汇总：摘要 D
+第四幕：取消另一项等待中的任务
+取消成功：是
+进度 0/1，cancelled，额度 1
+```
+
+甲、乙是真实的 Python 子进程，摘要由本地函数生成。示例等甲开始处理 B 才结束它，然后在临时数据库里把它的租约移到过去，省去等自然到期的时间。B 调用过两次，数据库里只有一份 B 的摘要，也只扣了一次 B 的额度。
+
+[3.18 Python 版 Agent](/stage-3/3-18-agent-core-python/) 会继续用到这条边界。它维护当前进程的 run，并按项目约定在重启时把没结束的 run 标记为 `server_restarted`。本课的资料摘要需要跨进程接续，所以还要持久化步骤。
+
+## 原理
+
+### 先选进程边界
+
+后端里的「后台」至少有两个意思。页面可以先拿到响应，服务端随后继续工作。服务端也可以把工作交给别的进程，自己退出后它仍有机会完成。把 Node 里的一个 Promise 放到请求回调里且不等待，能做到前一种效果。只要工作还在该 Node 进程里，部署重启也会中断它。
+
+| 做法 | 适用场景 |
+| --- | --- |
+| FastAPI `BackgroundTasks` | 发完响应再做、允许丢失的小事，如本地诊断记录 |
+| `asyncio.create_task` | 进程内的协程，需要主动登记、等待或取消 |
+| 独立消费者和队列 | 请求负责入队，其他进程领取，重启后继续处理 |
+| 工作流引擎 | 多阶段流程要保存状态、等待外部事件或执行补偿 |
+
+FastAPI 的后台函数附在响应上，应用把最后一段响应体交给 ASGI 服务器后才调用它。此时 HTTP 响应的状态已经确定，后台函数失败也改不了它。用 `uv run python -m examples.in_process` 在课程目录运行下面的示例。ASGI 是 Python Web 应用和服务器交换请求、响应消息的接口。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/in_process.py" region="background"
+```
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/in_process.py" region="request"
+```
+
+手动创建任务时，`create_task` 的返回值放进集合，避免只剩事件循环里的弱引用。独立任务的异常在完成回调读取并报告，结束后从集合移除。示例用 `asyncio.wait` 等它结束，让读取异常的动作发生在回调里。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/in_process.py" region="tracked"
+```
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/in_process.py" region="main"
+```
+
+```text title="运行输出"
+ASGI：响应体已交给服务器
+同一个进程：记录已写
+ASGI：这次应用调用返回
+主流程还能继续，持有 1 项任务
+回调收到失败：OSError
+回调执行后，持有 0 项任务
+```
+
+两个例子都在当前进程里跑。如果进程突然没了，内存中的任务和回调也一起没了。FastAPI 和 Python 分别说明了响应后运行和任务引用的约定。[FastAPI Background Tasks](https://fastapi.tiangolo.com/tutorial/background-tasks/)、[Python Creating Tasks](https://docs.python.org/3.12/library/asyncio-task.html#creating-tasks)。
+
+用队列框架时，Celery 提供独立 worker、确认和重试，消息确认的时机要按任务能否重做选择。Dramatiq 用 actor 表示可投递到 worker 的函数，对异常提供自动重试。二者的重试都会重新调用任务处理函数，逐篇摘要的业务断点仍要由应用保存。Temporal 提供另一层能力，通过事件历史恢复 Workflow 执行进度，网络调用等副作用放进 Activity，重试的 Activity 仍需要考虑幂等。本课只有一种任务、一个逐篇往前的流程，一张步骤表就能表达剩余工作。[Celery Tasks](https://docs.celeryq.dev/en/stable/userguide/tasks.html)、[Dramatiq User Guide](https://dramatiq.io/guide.html)、[Temporal Workflow](https://docs.temporal.io/workflows)。
+
+### 一篇资料是一个提交单位
+
+[2.13 任务队列与幂等](/stage-2/2-13-job-queue-idempotency/) 已经做过认领和续租。认领时给任务一个令牌和有效期。有效期内由持有令牌的消费者处理，超时后别的消费者可以换一个令牌来接手。令牌必须在提交时检查，因为模型可能等到租约过期才返回。
+
+<Figure
+  name="stage-3/3-13-background-jobs/checkpoint-recovery"
+  alt="甲持令牌 T1 提交资料 A 和扣费，调用 B 的模型时被结束。租约到期后乙取得令牌 T2，发现 A 已提交，从 B 继续处理。"
+  caption="图 1　消费者中断后从最近一次提交继续"
+/>
+
+起始代码有 `jobs` 和 `job_steps` 两张表。入队时一次性保存资料位置和原文，后续查询不受原资料编辑影响。同一个 `job_id` 里，`position` 是资料的固定顺序。用 `summary is null` 表示该篇的处理结果尚未提交。
+
+```sql file="../../../../lessons/stage-3/3-13-background-jobs/starter/schema.sql" region="steps"
+```
+
+每篇的模型调用在事务外等。拿到结果后，短事务锁住任务行、校验租约、保存摘要、扣额度。锁和校验在同一个事务里，其他消费者接手和用户取消都要修改同一行。扣费失败时，摘要也随事务回滚。同一任务内，通过 `job_id` 和 `position` 识别已提交的一篇。前端重复点击会创建新的任务，入队去重可以复用 [2.13 的幂等键](/stage-2/2-13-job-queue-idempotency/)。
+
+模型即便早已生成答案，只要本地提交没完成，下次执行就可能再发送一次请求。若模型方支持幂等键，可尝试以任务编号和资料序号组成一个稳定键，并遵循该接口的保留期限与重放约定。
+
+这里每篇设一个断点。整批只写一个断点时，失败就要重做整批。每个模型 token 都记断点会产生大量写入，模型调用也未必提供从某个 token 原样接续的接口。本课保留每篇完整结果和已扣费的事实，失败最多重做当前未提交的一篇。全部写完后，短事务把摘要按资料顺序拼接，再把任务设成 `done`。
+
+如果最后一篇已提交，消费者在汇总前退出，已有摘要足够完成任务。还有尝试次数时，下一位消费者领到任务后直接汇总。最后一次租约已经到期时，下次认领先检查断点。若每篇摘要都已提交，就在数据库内完成汇总，保持领取次数和额度。还有未完成的篇目才进入死信。
+
+## 动手写
+
+<Note>本节需要 PostgreSQL。仓库的 lesson-kit 给判题与示例建临时库并在退出时释放。先用 `pnpm lesson doctor` 检查本机工具。下面的判题条数适用于 POSIX 环境。原生 Windows 会跳过 SIGTERM 用例。</Note>
+
+在仓库根目录运行 `pnpm lesson start 3.13`。本节改 `workspace/3.13` 下的 `job_store.py`、`worker.py`，起始的 `schema.sql` 已经包含任务、会话、额度和步骤表。起始代码已经能认领任务并调用第一篇摘要，尚不能提交结果。每步写完都在仓库根目录运行 `pnpm lesson test 3.13`。
+
+### 第一步：提交逐篇断点，查询进度
+
+在 `job_store.py` 替换 `JobStore.commit_summary`。现成的 `lock_lease` 先锁 `jobs` 行，再核对运行状态、令牌和当前数据库时间。调用者传的 `position` 来自同一任务的 `next_document`。只有摘要字段从空变成有值才扣费。同一位置重放时，`UPDATE` 影响零行，之前的摘要和额度都保留。这里的 `AsyncConnection` 上下文在正常返回时提交，抛出异常时回滚，并在退出时关闭连接。[Psycopg 事务](https://www.psycopg.org/psycopg3/docs/basic/transactions.html)。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step1/job_store.py" region="commit-summary"
+```
+
+然后替换同一个类的 `progress`。这次查询必须按会话所有者限权。左连接保留零篇资料的任务。`count(p.position)` 数真实步骤，`count(p.summary)` 只数已有摘要的步骤。已有的 `Progress` 接收这四列。原有的 `worker.py` 已按 `next_document` 找第一篇未完成的资料，查不到了就调用 `finish`。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step1/job_store.py" region="progress"
+```
+
+再替换 `JobStore.settle_exhausted`。认领时先锁住次数耗尽且租约已过期的运行中任务，再用下一条 SQL 查看这些任务已提交的摘要。分两条语句，让 PostgreSQL 在默认隔离级别下用新的快照读到取锁前刚提交的断点。计数相同就按位置拼接摘要，计数较少则标为死信。零篇资料的汇总是空字符串。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step1/job_store.py" region="settle-exhausted"
+```
+
+判题应满足 **4 条**。恢复断点、重放和扣款回滚、旧令牌拒绝、进度查询都能通过。重新运行 `pnpm lesson demo 3.13 --mine`，第二幕应从 B 开始，第三幕直接汇总 D。第四幕的取消还未实现。
+
+### 第二步：整次领取期间续租，失败后退避
+
+在 `worker.py` 替换 `Worker.process_with_heartbeat`。把整批资料包装成同一个 `asyncio.Task`。每轮等待达到心跳间隔，整批仍在处理，就用当前令牌续租。四篇各等 0.45 秒，单篇都短于 0.8 秒的心跳，整批却早已超过 1.2 秒的租约。等待对象覆盖整批，开始下一篇时心跳也继续计时。租约失效就从方法返回，`finally` 会取消整批处理并等它清理，包括正在等待的模型协程。现成的 `_model` 对单篇调用另有总时限。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step2/worker.py" region="with-heartbeat"
+```
+
+在 `job_store.py` 里已有 `renew`。读一下它的租约检查和新到期时间，再继续改 `worker.py`。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step2/job_store.py" region="renew"
+```
+
+再替换 `Worker.process`。失去租约就结束当前消费者的处理。模型出错时，用本次领取次数算下一次允许领取的时间。`fail` 已经按令牌更新任务，未达上限时放回队列，达到上限时标为 `dead`，也就是留存错误但禁止继续自动领取。如果异常发生在最后一次领取的汇总阶段，`fail` 会先用已提交的摘要再尝试一次本地汇总。汇总失败就回滚这次收尾并记录死信。
+
+这里退避是第一次等 1 秒、第二次等 2 秒，之后翻倍至多等 64 秒。跑判题时直接推进测试库里的 `run_at`，不实际睡这么久。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step2/worker.py" region="process-job"
+```
+
+判题应满足 **6 条**，新增任务处理期间续租、失败后退避和死信两项。
+
+### 第三步：区分消费者退出和用户取消
+
+发版时收到 SIGTERM，消费者只请求停止。当前篇正常返回后照常提交，下一次迭代看到停止标记就交回任务。暂停期间继续续租，让这次提交仍然有效。如果部署给的退出窗口比处理时间短，进程可能被强制结束，下一位消费者届时走租约恢复。在 `worker.py` 的 `import asyncio` 后加上 `import signal`，替换这两个方法。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step3/worker.py" region="process-documents"
+```
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step3/worker.py" region="serve"
+```
+
+`serve` 在 POSIX 主线程的事件循环注册信号处理器，信号回调只设事件。信号可能在查询下一篇时到来，所以查完后再看一次事件。现成的 `release` 清掉当前令牌，把任务放回队列，并归还这次主动交回的尝试次数。退出等待上限由部署环境设置，模型的 30 秒超时不会替部署延长窗口。
+
+用户取消时要阻止后续消费者接手。替换 `job_store.py` 的 `JobStore.cancel`，只允许任务所有者从排队或运行转到终态 `cancelled`。清掉令牌后，正在等待的消费者下次续租会发现失效。即使模型先于下一次续租返回，旧令牌也过不了提交前的检查。已经提交的摘要和对应扣费保留，用户可以继续查到已经完成的篇数。
+
+```python file="../../../../lessons/stage-3/3-13-background-jobs/examples/steps/step3/job_store.py" region="cancel"
+```
+
+判题应满足 **8 条**，新增收到 SIGTERM 后交回任务，以及取消排队或执行中的任务。用 `pnpm lesson demo 3.13 --mine` 跑一遍，第四幕应显示取消成功。
+
+## 常见错误
+
+<Callout type="warning" title="资料 A 已经有摘要，重放时额度又少了一份">
+  在检查步骤是否更新前就扣额度，会把重复提交当成新任务。根据更新行数决定要不要扣费，把这两次数据库写操作留在同一个事务里。余额不足时让异常离开事务，步骤也会回滚。
+</Callout>
+
+<Callout type="warning" title="新消费者已经接手，旧消费者回来时还能写摘要">
+  只在领任务时核对令牌，会错过随后发生的到期、重领或取消。提交时锁住任务行，再核对令牌、运行状态和有效期。
+</Callout>
+
+<Callout type="warning" title="模型一直在等，数据库中的租约到期时间一直没动">
+  直接等模型返回，长调用期间没有机会续租。每篇返回后重新计时，连续短调用也可能让租约过期。给整次处理设置心跳，续租失败就清理正在等待的模型。
+</Callout>
+
+<Callout type="warning" title="模型一报错，队列马上又把同一个任务交过来">
+  只把状态改回 queued 会立即再次领取。失败时把下一次可领取时间推进一段，最后一次失败时标为 dead。
+</Callout>
+
+<Callout type="warning" title="部署一发 SIGTERM，当前篇还没提交进程就退出了">
+  默认 SIGTERM 结束进程。注册处理器只设置停止事件，等当前篇提交后交回任务。收到停止事件后先检查它，再给模型发新请求。
+</Callout>
+
+<Callout type="warning" title="用户已取消，界面上还多了一篇摘要，额度也降了">
+  只写取消标记但仍让旧持有者提交，会产生迟到的数据库写入。取消与提交争用同一任务行。取消先落库时，提交必须读到终态和失效的令牌。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="用户点击「生成摘要」，服务重启后必须接着做。在 PostgreSQL 里保存待做资料和断点后，谁来继续工作？"
+  options={['用独立消费者从队列重新领任务', '用 BackgroundTasks 在响应发送后追加一个函数', '用 create_task 把协程留在当前事件循环', '把协程放在字典里等下一个 HTTP 请求读取']}
+  answer={1}
+  explanation="独立消费者重启后可以重新连接数据库并认领任务。BackgroundTasks 和字典都留在原来的 Web 进程里，响应的发送顺序不会让任务跨重启存活。"
+/>
+
+<Quiz
+  type="single"
+  question="模型已成功返回 B 的摘要，进程在数据库提交前被结束。恢复时可以从数据库确定什么？"
+  options={['模型已经生成过 B，可以直接用内存结果', '数据库会替模型补齐 B 的响应', 'B 还没有提交，需要接续处理 B', '应把已经提交的 A 和 B 一起重做']}
+  answer={3}
+  explanation="数据库只知道哪些步骤已经提交。模型有可能执行过 B，恢复时仍可能再次请求 B。重做已经提交的 A 会失去断点的作用。"
+/>
+
+<Quiz
+  type="single"
+  question="任务只有一次尝试机会。最后一篇的摘要和扣费已提交，汇总前进程退出。租约到期后下一次认领该怎么处理？"
+  options={['尝试次数已经用完，所以标为死信', '用数据库里的摘要汇总，并标为完成', '恢复一次尝试次数，从最后一篇开始', '归还最后一篇额度，等待用户再次提交']}
+  answer={2}
+  explanation="各篇已经提交，只剩本地的拼接和状态更新。认领过程可以在数据库里收尾，不用再发模型请求或消耗尝试次数。"
+/>
+
+<Quiz
+  type="single"
+  question="消费者甲按令牌 T1 发出模型请求，租约到期后乙已用 T2 领走同一个任务。甲的模型此时返回。甲的提交应该怎样处理？"
+  options={['请求先发出，所以允许甲保存摘要并扣费', '核对数据库中的令牌，拒绝甲的提交', '两个摘要暂时都保存，汇总时取较长的一份', '只检查已有无摘要，甲到得早就采用甲的']}
+  answer={2}
+  explanation="T1 在重新认领后失效。只检查摘要是否为空无法判断写入者有没有权提交，甲和乙都可能抢到一个尚未保存的位置。"
+/>
+
+<Quiz
+  type="single"
+  question="已经提交了两篇，第三篇模型还在等待。整批处理的 asyncio.wait 到了心跳间隔，这一轮该做什么？"
+  options={['再次调用模型，用较快的输出覆盖先前的请求', '等模型结束再续租，避免在中途接触数据库', '当作一次模型失败，把整个任务重新入队', '用当前令牌续租，再继续等待原任务']}
+  answer={4}
+  explanation="心跳跟着整次领取计时。令牌仍有效就续租，继续等待同一个处理任务。单篇模型的总超时由 _model 决定。"
+/>
+
+<Quiz
+  type="single"
+  question="消费者正处理 A 时收到 SIGTERM。模型按时返回，A 提交成功，B 还没开始。消费者接下来应该怎样做？"
+  options={['清掉租约，把带有 A 断点的任务交回', '把任务置为 cancelled，忽略等待中的 B', '先等 B 完成并汇总，再观察停止事件', '删掉 A 的摘要和额度记录，下次从头做']}
+  answer={1}
+  explanation="消费进程退出时，工作仍然有效，另一个消费者会从 B 接着做。置为 cancelled 会停止这项工作，是用户取消任务才需要的状态。"
+/>
+
+<Quiz
+  type="single"
+  question="余额只够生成一篇，两个工作同时尝试提交。某个短事务写好了摘要，扣费却发现余额已经是零。该怎么办？"
+  options={['保留摘要，再用负数额度记欠费', '保留摘要，下一次成功扣费时统一扣两篇', '让事务回滚，保留该篇未完成的状态', '删除任务及其他已经成功提交的摘要']}
+  answer={3}
+  explanation="摘要和扣费在同一个事务里，任一操作无法完成就一起回滚。保留摘要会导致下一位消费者把一篇未付费的资料当成已完成。"
+/>
+
+## 练习
+
+在 `workspace/3.13` 按「动手写」完成消费者。判题会检查 8 条要求。
+
+- 进程被强制结束后，从断点接着处理或汇总已提交的摘要
+- 同一篇资料重复提交只扣一次额度，扣款失败时摘要不会留下
+- 租约到期或被别人接手后，旧消费者不能写结果
+- 会话所有者能查询已完成篇数、总篇数和最终结果
+- 处理整个任务期间，消费者会续租
+- 模型失败后退避重试，用尽尝试次数后进入死信
+- 收到 SIGTERM 后保存当前篇，交回任务并退出
+- 会话所有者能取消排队中或执行中的任务，正在执行的结果不会再入库
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.13" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.13" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.13" />
+
+选做题：给前端一个读取进度的 API。复用 [3.10 的鉴权与错误格式](/stage-3/3-10-fastapi/)，把请求的当前用户交给 `progress`。不存在或属于别人的任务都返回 404，已有权限时返回状态和计数。用两个账户分别查自己和别人的任务，验证归属判断。
+
+## 小结
+
+- 进程内任务适合生命周期随进程结束的工作。需要跨重启继续时，持久化待办、结果和接续位置。
+- 模型调用可以重试。数据库用当前租约做写入权限检查，让每篇摘要和扣费在同一事务中提交一次。
+- 正常退出交回任务，用户取消则终止任务。两者都保留正在退出或取消之前已提交的步骤。
+
+## 延伸阅读
+
+- [FastAPI Background Tasks](https://fastapi.tiangolo.com/tutorial/background-tasks/)
+- [Python asyncio 的等待原语](https://docs.python.org/3.12/library/asyncio-task.html#waiting-primitives)
+- [PostgreSQL SELECT 的锁定子句](https://www.postgresql.org/docs/16/sql-select.html#SQL-FOR-UPDATE-SHARE)
+- [Temporal Workflow](https://docs.temporal.io/workflows)

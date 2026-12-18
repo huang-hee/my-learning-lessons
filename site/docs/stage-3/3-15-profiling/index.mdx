@@ -1,0 +1,352 @@
+---
+lesson: '3.15'
+language: python
+goals:
+  - 说清调用次数、自身时间和累计时间各自能回答什么问题
+  - 判断请求慢时该测 Python 函数、等待时间、内存分配还是启动导入
+  - 写出用批量查询和字典索引提速的会话列表，并用计数验证改动
+  - 写出按用户分键、有容量和有效期、能合并并发读取的缓存
+prerequisites:
+  - '2.16'
+  - '3.9'
+  - '3.10'
+  - '3.14'
+---
+
+## 为什么需要
+
+会话列表原来只显示标题。产品增加了消息数、标签和按用户规则算出的「精选」。一页 10 条时还很顺，切到 100 条之后变慢。打开 `list_stats.py`，里面只有一个普通循环。时间去哪了？
+
+用 Python 3.12 或更高版本。从仓库根目录进入课程的起始代码目录，用内存样本向列表服务连续请求三次，每次 100 条。
+
+```bash
+cd lessons/stage-3/3-15-profiling/starter
+python3 profile_request.py --size 100
+```
+
+```text title="运行输出（节选）"
+list_by_owner: 3
+list_labels: 3
+load_policy: 300
+message_queries: 300
+```
+
+只查了三页，怎么读了 300 次消息，又读了 300 次规则？这是数据源自己记下的次数。练习里查询只读内存。每次查询都跨网络时，这些数字就对应了大量数据库往返。接下来用剖析器看 Python 自己忙在什么地方。
+
+这节课给 [3.10](../3-10-fastapi/) 的 `GET /api/sessions` 增加统计。密钥决定用户身份，原有字段和游标分页照旧，每个会话多出 `message_count`、`label` 和 `featured`。最后用进程内的 HTTP 请求演示效果，方法见 [3.14](../3-14-pytest/)。后面的 [3.18](../3-18-agent-core-python/) 会把会话服务放回完整的 Agent 项目。
+
+## 原理
+
+### 一张表回答三个问题
+
+[2.16](../../stage-2/2-16-memory-cpu-profiling/) 用 DevTools 采样看过 Self time 和 Total time。Python 的 `cProfile` 在执行中记录函数调用，再把记录汇总成表。刚才的命令还打印了下面这些行。时间取决于机器，同样样本的调用次数可以复验。
+
+```text title="运行输出（节选）"
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+      300    0.001    0.000    0.002    0.000 list_stats.py:45(find_label)
+    14175    0.001    0.000    0.001    0.000 list_stats.py:41(same_session)
+
+find_label 自身 1.131 ms，累计 1.644 ms，占整次剖析的 12.7%
+```
+
+- `ncalls` 是调用次数。三页各 100 条，找标签调用 300 次。
+- `tottime` 是自身时间，扣掉了调用其他函数的部分。这里能看到 `find_label` 循环、取值的时间。
+- `cumtime` 是累计时间，包含内部调用的 `same_session`。把两行的累计时间相加，会重复计入比较 ID 的时间。
+- `percall` 是平均每次耗时。对这里的同步、非递归函数，各自用前一列时间除以调用次数。表格只显示到秒的小数点后三位，`0.000` 仍可能有耗时。
+
+报告的「谁调用了 same_session」能追到调用者 `find_label`。一次字符串比较很小，但三页比较了 14,175 次。把 `--size 100` 改成 `--size 50`，再跑三次请求，比较 3,552 次。输入约翻倍，比较次数接近 4 倍。有的会话没有标签，找它时还得扫到表尾。
+
+<Figure
+  name="stage-3/3-15-profiling/profile-reading"
+  alt="三次列表请求，每页 100 条时，find_label 调用 300 次，调用 same_session 比较 14,175 次。find_label 自身花 1.131 毫秒，连子调用一起花 1.644 毫秒。把页大小减到 50，比较只需 3,552 次。"
+  caption="图 1　顺着累计时间找到调用链，再核对调用次数"
+/>
+
+这个样本里，扫标签累计占整次剖析的 12.7%。分母包含事件循环和统计脚本自身的工作。数据分布、机器或剖析范围变了，这个比例会跟着变。判题检查能稳定复验的调用次数和增长比例。
+
+### 同一个慢字，可以有四种量法
+
+**哪些函数在跑。** 逐次记录能数清短函数调用次数，额外记录也会扰动耗时。采样是每隔一段时间拍一张调用栈，像 [2.16](../../stage-2/2-16-memory-cpu-profiling/) 的火焰图。出现得多的栈值得追，出现一瞬间的函数可能漏掉，样本数不能直接当调用次数。Python 3.15 把 `cProfile` 移到 `profiling.tracing`，保留旧名字，并新增标准库采样器 `profiling.sampling`。后者要读取目标进程，macOS 上需要管理员权限或具备相应调试授权的二进制。本节在自己的进程内运行 `cProfile`。见 [Python 3.15 的剖析工具变更](https://docs.python.org/3.15/whatsnew/3.15.html#pep-799-a-dedicated-profiling-package) 和 [采样器的平台要求](https://docs.python.org/3.15/library/profiling.sampling.html#platform-requirements)。
+
+**请求等了多久。** [3.9](../3-9-asyncio/) 里的协程在 `await` 时可能让出事件循环。用 `cProfile` 包住整个事件循环，能看到同步计算和事件循环自身的等待，却不能把等待时间自动归给每个请求。协程暂停后恢复，也可能在调用表里多记一次。刚才的完整报告把 `load_policy` 显示成 600 次，数据源入口实际被调用 300 次。
+
+在课程目录 `lessons/stage-3/3-15-profiling` 运行这个示例。两个请求各等约 0.05 秒，等待时间重叠。在单个请求前后用 `perf_counter()` 量经过时间。在查询入口记录实际查询次数。
+
+```bash
+python3 examples/async_probe.py
+```
+
+```python file="../../../../lessons/stage-3/3-15-profiling/examples/async_probe.py" region="probe"
+```
+
+```text title="运行输出（节选，时间取决于机器）"
+A 请求端到端：0.051 s
+B 请求端到端：0.051 s
+合计经过：0.052 s
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+       13    0.051    0.004    0.051    0.004 {method 'control' of 'select.kqueue' objects}
+```
+
+在这张 macOS 的表上，等的时间主要记在 `kqueue.control`。其他平台可能显示另一个系统等待函数。
+
+**哪种短写法更快。** 剖析先定位查找热点，再用 `timeit` 单独量两个写法。从课程目录进入 `starter`，下面两条命令各做五轮，每轮处理 2,000 批。每批查同样 100 个标签，写法二把建字典也计入时间。`-s` 里的输入准备不计时。
+
+```bash
+cd starter
+python3 -m timeit -r 5 -n 2000 \
+  -s 'from list_stats import find_label; labels = [(str(i), "项目") for i in range(100)]; ids = [str(i) for i in range(100)]' \
+  '[find_label(labels, key) for key in ids]'
+python3 -m timeit -r 5 -n 2000 \
+  -s 'labels = [(str(i), "项目") for i in range(100)]; ids = [str(i) for i in range(100)]' \
+  'index = dict(labels); [index.get(key) for key in ids]'
+```
+
+```text title="运行输出（时间取决于机器）"
+2000 loops, best of 5: 99 usec per loop
+2000 loops, best of 5: 3.36 usec per loop
+```
+
+反复从列表里找，就像每次从书的第一页翻到目标页。字典一次付建表成本，后面平均常数时间找到一个键。列表很小且只查一次时，建表也许不划算。真实接口还有查询往返和序列化，微基准的倍数不能当作接口提速倍数。
+
+**内存还是导入。** 缓存越堆越大时，用 `tracemalloc` 拍两个快照，按 `lineno` 看哪些分配位置的内存增加。它给出 Python 内存块的分配位置，和 [2.16](../../stage-2/2-16-memory-cpu-profiling/) 堆快照的引用路径是两类信息。启动慢时，在新进程里跑 `-X importtime`。它把每个导入的自身和累计耗时写到标准错误输出，单位是微秒。
+
+回到课程目录运行这两条命令。
+
+```bash
+python3 examples/memory_probe.py
+python3 -X importtime -c "import asyncio"
+```
+
+```python file="../../../../lessons/stage-3/3-15-profiling/examples/memory_probe.py" region="probe"
+```
+
+```text title="运行输出（节选，路径省略，数字取决于机器）"
+memory_probe.py:6: size=631 KiB (+631 KiB), count=601 (+601), average=1075 B
+清掉引用后：
+memory_probe.py:6: size=0 B (-631 KiB), count=0 (-601)
+
+import time:        97 |         97 |   asyncio.taskgroups
+import time:       191 |      25415 | asyncio
+```
+
+### 选对复用的范围
+
+一次请求里，批量查消息计数，一次取齐标签，只读一次规则。把本页的会话 ID 合批，为了判断下一页而多读的一条会话不入批。标签可能没有，这时返回 `null`。消息计数缺失时用 0。在真实数据库里，可以按会话 ID 分组计数，一次取代每个会话一次查询。这类「查主表一次，查明细 N 次」也叫 N+1。
+
+跨请求只复用精选门槛。消息条数随聊天变化，每个请求都重新查。门槛按用户保存，同一个用户的多个页面可以共用。这里规则只依赖用户 ID，所以用户 ID 就是缓存键。如果业务里同一个用户还有独立的组织规则，键就要加上组织 ID。
+
+<Figure
+  name="stage-3/3-15-profiling/cache-keys"
+  alt="Alice 门槛是 1，Bob 是 4。二人共用 policy 键时，Alice 先把 1 存进去，Bob 会读到 1。用各自的用户 ID 分键时，Alice 读 1，Bob 读 4。"
+  caption="图 2　数据依赖谁，复用时就得把谁算进键"
+/>
+
+[3.3](../3-3-functions-decorators/) 讲过装饰器。可以给同步纯函数加 `@lru_cache(maxsize=32)` 复用结果，并把最久没用的值挤出。这里还要限制规则的有效期（TTL），并合并同键的并发查询。普通 `lru_cache` 没有有效期，遇上还没完成的调用可能重复算。直接装饰 `async def` 会缓存协程对象，而协程对象执行完后不能再执行。这里分别保存有效期内的整数，和还在读取、能被多个请求共同等待的任务。
+
+## 动手写
+
+回到仓库根目录启动练习，生成 `workspace/3.15`。
+
+```bash
+pnpm lesson start 3.15
+pnpm lesson test 3.15
+```
+
+| 进度 | 应通过 |
+| --- | ---: |
+| 起始代码 | 2 / 9 |
+| 第 1 步　诊断 | 3 / 9 |
+| 第 2 步　合批和索引 | 5 / 9 |
+| 第 3 步　有界缓存 | 9 / 9 |
+
+### 第 1 步　读剖析结果，留下能复验的诊断
+
+在 `workspace/3.15` 运行两种大小的剖析，填完诊断后回到仓库根目录判题。
+
+```bash
+python3 profile_request.py --size 50
+python3 profile_request.py --size 100
+```
+
+先看 `same_session` 的 `ncalls`。消息查询和规则读取次数用数据源自己的计数。把 `find_label` 的自身耗时、累计耗时和比例记在个人笔记里。`diagnosis.py` 的判题只检查函数名、每页 100 条时三次请求的合计次数，以及下面的原因代码。
+
+- 每个会话都从头找标签，填 `repeat_scan`。
+- 每个会话各发一次消息查询，填 `per_session_query`。
+- 本可共用的规则在循环里多次读取和解析，填 `owner_policy_in_loop`。
+
+```python file="../../../../lessons/stage-3/3-15-profiling/examples/steps/step1/diagnosis.py" region="diagnosis"
+```
+
+判题通过 **3 / 9**。
+
+### 第 2 步　按页合批，再一次性建索引
+
+改 `list_stats.py` 的 `StatsService.list`。保留页外多读一条的做法，只把本页的会话 ID 传给消息计数和标签查询。把标签行一次转成字典。同一页只找一次用户规则，然后按原顺序组装每一行。文件里的 `same_session`、`find_label` 已无调用，可以删掉。其他声明和导入保留，替换的方法完整如下。
+
+```python file="../../../../lessons/stage-3/3-15-profiling/examples/steps/step2/list_stats.py" region="list"
+```
+
+再跑三次列表的剖析命令。每次请求发一次消息计数，每页也只读一次规则。
+
+```text title="运行输出（节选）"
+list_by_owner: 3
+list_labels: 3
+load_policy: 3
+message_queries: 3
+```
+
+判题通过 **5 / 9**。
+
+### 第 3 步　缓存解析结果，给并发请求同一个任务
+
+改 `policy_cache.py`。先把文件头从第一条导入到 `parse_policy` 整段替换，补上 `asyncio` 和 `OrderedDict` 的导入。
+
+```python file="../../../../lessons/stage-3/3-15-profiling/examples/steps/step3/policy_cache.py" region="policy"
+```
+
+在已有的 `class PolicyCache:` 下，用下面这段替换 `__init__` 和 `get`。
+
+```python file="../../../../lessons/stage-3/3-15-profiling/examples/steps/step3/policy_cache.py" region="cache"
+```
+
+每条规则以 `(过期时刻, 规则值)` 保存。读到还有效的值，把键挪到有序字典的末尾，记成最近使用。到期就删掉，从数据源重新取。`monotonic` 量的是经过时间，系统时间被拨快拨慢也不会影响期限。判题注入假时钟，可以直接跳到到期时刻。
+
+缓存未命中时，在等待前就把尚未完成的任务放进 `inflight`。同一事件循环里，检查和登记之间没有 `await`，第二个请求能看到已登记的任务。两个请求通过 `asyncio.shield` 等同一个任务。一个请求取消后，另一个仍可等结果，随后赶来的同键请求也能加入。不同用户各自有任务，可以同时读。
+
+最后把下面两个方法接在 `get` 后面，仍然放在 `PolicyCache` 类里。成功读完才记有效期，容量超了就移出头部那条最久没用的规则。读取失败会抛给等待者，`finally` 移走旧任务，下次能重试。若所有等待者都取消，回调仍取出任务的异常，避免事件循环报告无人处理。
+
+```python file="../../../../lessons/stage-3/3-15-profiling/examples/steps/step3/policy_cache.py" region="load"
+```
+
+缓存只在当前服务实例的事件循环里共享。两个服务进程各有自己的数据和读取任务。有效期控制下一次是否命中，容量控制留存条目。本节允许过期条目留到再次访问或容量淘汰。
+
+```text title="三次列表请求的运行输出（节选）"
+list_by_owner: 3
+list_labels: 3
+load_policy: 1
+message_queries: 3
+```
+
+判题通过 **9 / 9**。回仓库根目录执行 `pnpm lesson demo 3.15 --mine`。HTTP 演示另用每页 50 条，对比多个请求、两个用户和两个同键并发请求。
+
+```text title="运行输出"
+第 1 幕：同一用户重复请求，每页 50 条
+消息查询 3 次；读取规则 1 次
+
+第 2 幕：同样是 1 条消息，两个用户的精选规则不同
+ses_alice_0046: featured=True
+ses_bob_0046: featured=False
+
+第 3 幕：两个请求同时遇到同一个冷键
+状态码 [200, 200]；读取规则 1 次
+```
+
+## 常见错误
+
+### 一页仍发几十次消息查询
+
+把每条消息查询塞进 `asyncio.gather` 还能看到 N 次查询。等待方式变了，数据源承担的次数没变。用 `count_messages(session_ids)` 合成一次，再按 ID 取回各自的数。
+
+### 换成字典了，标签操作还是翻到约 4 倍
+
+如果在每个会话的循环里都写 `dict(label_rows)`，建索引的成本也会重复。把建表挪到循环外，每条会话查同一张表。
+
+### Bob 登录后沿用了 Alice 的精选门槛
+
+整个服务只存一个上次算出的门槛。Alice 先来时尚未暴露，Bob 来了也读到 Alice 的值。先从密钥得到用户身份，再按身份取对应条目。
+
+### 到了有效期，用户一直访问就永远不刷新
+
+每次命中都把过期时刻推到「现在加 TTL」，一直访问就会一直读旧值。有效期从数据源成功返回时开始算，命中只更新最近使用顺序。
+
+### 先走的请求把其他请求一起取消了
+
+两个请求直接 `await` 同一个任务时，取消一个等待者可能传到任务，另外的等待者也收不到结果。用 `asyncio.shield` 隔开等待方的取消和正在读取规则的任务。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="同一次剖析里，A 自身 1 ms、累计 21 ms，A 调用的 B 自身 20 ms。想知道这条调用链花了多久，应怎样读？"
+  options={['把 A、B 的累计时间相加，得到完整链路时间', '看 A 的累计 21 ms，再查 B 的耗时', '看 A 的自身 1 ms，忽略子函数的用时', '按两行的调用次数平均，得到单条链路时间']}
+  answer={2}
+  explanation="A 的累计时间已经算过这条调用链的 B。把两行累计时间相加会把 B 的时间重复计入。"
+/>
+
+<Quiz
+  type="single"
+  question="同批样本访问 50 条会话要比较 3,552 次，100 条要比较 14,175 次。最该检查哪一处？"
+  options={['列表返回前是否重复做了响应序列化', '数据源每次查询是否固定多等几毫秒', '缓存的时钟是否把秒误用成毫秒', '每个会话是否都从头扫标签表']}
+  answer={4}
+  explanation="返回行数只翻倍，标签比较却接近 4 倍，优先检查每行是否重复扫表。固定等待会改变耗时，不能解释比较次数增长。"
+/>
+
+<Quiz
+  type="single"
+  question="两个协程同时各等约 50 ms，剖析中事件循环的等待约 50 ms。要量 A 的请求经过多久，怎么测？"
+  options={['在 A 的入口与返回处各读一次 perf_counter()', '用事件循环的等待时间除以同时运行的请求数', '累加 A 从每次恢复到下一个挂起点的时间', '用剖析里的 ncalls 乘事件循环每轮的平均耗时']}
+  answer={1}
+  explanation="A 的经过时间包括它自己等待的时间。两个请求的等待会重叠，不能把事件循环等待平分给请求。"
+/>
+
+<Quiz
+  type="single"
+  question="规则 TTL 是 5 秒，0 秒读回旧值，4 秒命中一次，5 秒再取时数据源已有新值。本节的缓存应返回什么？"
+  options={['旧值，过期时刻顺延到 9 秒', '旧值，一直使用到容量不足时再清理', '新值，本次读取会重新访问数据源', '同时返回旧值和新值供调用方选择']}
+  answer={3}
+  explanation="命中只改变最近使用顺序，有效期从成功加载时算。到 5 秒已过期，读新值。"
+/>
+
+<Quiz
+  type="multi"
+  question="Alice 的两个请求和 Bob 的一个请求同时遇到冷缓存。Alice 的一个请求取消。哪些现象符合要求？"
+  options={['Alice 的规则只需要从数据源读一次', 'Bob 必须等 Alice 读完才可以开始', '取消 Alice 的请求也会清掉 Bob 的缓存', '另一个 Alice 请求可以继续等到规则']}
+  answer={[1, 4]}
+  explanation="两个 Alice 请求共享任务，shield 保护正在读取的任务。Bob 用自己的键，不必等 Alice，也不受 Alice 取消影响。"
+/>
+
+<Quiz
+  type="single"
+  question="第一条请求进入路由前就花了很多时间，怀疑在加载模块。接下来先测哪一项？"
+  options={['用 tracemalloc 比较两批消息对象的分配数量', '在新进程里用 -X importtime 查导入耗时', '用 timeit 反复取缓存键的哈希', '用调用次数判断标签有没有重复扫描']}
+  answer={2}
+  explanation="导入剖析能分出各模块自身和累计的加载耗时。标签查找和缓存计时发生在服务进入请求逻辑之后。"
+/>
+
+## 练习
+
+修改 `workspace/3.15` 的 `diagnosis.py`、`list_stats.py` 和 `policy_cache.py`。判题逐一检查下面 9 条要求。
+
+- 会话字段、统计值、排序与游标翻页保持一致
+- 接口用密钥对应的身份查询会话，无密钥返回 401
+- 写出三处热点的函数名、调用次数和重复原因
+- 每页合批查询一次最新消息统计，同次请求最多读取一次规则
+- 只合批查本页标签，页大小从 50 条增至 100 条时查找操作至多增到 3 倍
+- 同一用户规则可以复用，不同用户的规则互不串用
+- 规则从成功加载起计有效期，命中不续期，到期重新读取
+- 超出容量时淘汰最久未访问的规则
+- 同一用户的并发请求合并读取，取消或失败后仍能正常使用
+
+```bash
+pnpm lesson start 3.15
+pnpm lesson test 3.15
+pnpm lesson demo 3.15 --mine
+```
+
+想再测一组，可以改小 `make_source()` 的样本，分别测冷请求和随后三条请求。记录数据源调用次数和端到端时间。解释为什么改成缓存后，第一次冷请求仍要加载规则。
+
+## 小结
+
+- `cProfile` 用自身时间找花时间的函数，用累计时间和调用关系找到该改的调用点。用数据源计数验证 I/O 减了几次。
+- 先按页合并查询和建索引，再用相同结果、查询次数、增长倍数验证优化。
+- 按实际输入分缓存键，明确容量和有效期。用独立任务合并同键并发读取，等待者各自处理取消。
+
+## 延伸阅读
+
+- [Python 的剖析报告和 pstats](https://docs.python.org/3.12/library/profile.html)
+- [timeit：测量小段代码](https://docs.python.org/3.12/library/timeit.html)
+- [tracemalloc：比较分配快照](https://docs.python.org/3.12/library/tracemalloc.html)
+- [Python 命令行选项：-X importtime](https://docs.python.org/3.12/using/cmdline.html#cmdoption-X)
+- [functools.lru_cache](https://docs.python.org/3.12/library/functools.html#functools.lru_cache)
+- [asyncio.shield：隔离等待者取消](https://docs.python.org/3.12/library/asyncio-task.html#shielding-from-cancellation)

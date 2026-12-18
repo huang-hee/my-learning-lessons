@@ -1,0 +1,50 @@
+"""给工具注册表补上静态类型，运行行为保持不变。"""
+
+from collections.abc import Callable
+from functools import wraps
+from typing import Any
+
+
+# region traced
+def traced(func: Callable[..., Any], report: Callable[[str], None]) -> Callable[..., Any]:
+    @wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        report(func.__name__)
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
+# endregion traced
+
+
+class ToolRegistry:
+    # region register-and-call
+    def __init__(self) -> None:
+        self._tools: dict[Any, Any] = {}
+        self._cache: dict[tuple[Any, Any], Any] = {}
+
+    def register(self, name: Any, tool: Any) -> None:
+        self._tools[name] = tool
+        # 同名工具替换后，旧的结果不能继续用。
+        for key in tuple(self._cache):
+            if key[0] == name:
+                del self._cache[key]
+
+    def call(self, name: Any, payload: Any) -> Any:
+        key = (name, payload)
+        if key not in self._cache:
+            self._cache[key] = self._tools[name](payload)
+        return self._cache[key]
+
+    # endregion register-and-call
+
+    # region registered
+    def registered(self, name: Any) -> Callable[[Any], Any]:
+        def decorate(tool: Any) -> Any:
+            self.register(name, tool)
+            return tool
+
+        return decorate
+
+    # endregion registered

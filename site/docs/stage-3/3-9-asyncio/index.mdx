@@ -192,14 +192,16 @@ Python 的 `await` 只在真正要等的时候（等网络、等定时器，或�
 
 `busy_loop` 执行的 0.3 秒里，事件循环一直拿不回控制权，调用方的 `sleep(0.05)` 到时间了也没法醒来。等它醒来，`busy_loop` 已经跑完，取消也就无从谈起。后面讲取消和阻塞调用时还会用到这个结论。
 
-把三样东西放在一起对照：
+把「调用」「调度」「等待」分开看，就容易判断代码什么时候会执行。
 
-| JavaScript | Python | 对照是否成立 |
+| JavaScript | Python | 执行时机 |
 | --- | --- | --- |
-| 调用 async 函数得到的 Promise | 调用协程函数得到的协程对象 | 不成立：Promise 代表已经开始的工作；协程对象还没开始，而且只能 `await` 一次，第二次会报 `RuntimeError` |
-| Promise | 任务（`create_task` 的返回值） | 大体成立：都已交给事件循环，都可以多次 `await` 拿结果。不同在于任务可以从外面取消，Promise 不行 |
-| `await promise` | `await 任务` | 大体成立：都是等结果。不同在于 JavaScript 的 `await` 总会暂停当前函数，后面的代码排进微任务队列；Python 等的任务已经完成时直接拿结果，不暂停 |
-| 无 | `await 协程对象` | 在当前任务里直接执行，不产生并发；协程里没有需要等待的地方时，也不让出 |
+| 调用 async 函数 | 调用协程函数 | 前者已开始，后者只创建协程对象 |
+| Promise | `create_task` 返回的任务 | 都能多次等待并取得结果 |
+| `await promise` | `await 任务` | 结果已就绪时，只有前者必定暂停 |
+| 无直接对应 | `await 协程对象` | 在当前任务里执行，不增加并发 |
+
+JavaScript 的 `await` 会把后续代码排进微任务队列。Python 等一个已完成的任务时可以直接拿到结果，等一个协程时也可能一路执行到底。**同一个协程对象只能等待一次**，再次等待会抛出 `RuntimeError`。想让多个调用方等待同一份工作，可以把它交给 `create_task`。Python 任务还提供 `cancel()`，Promise 本身没有对应的方法。
 
 调用协程函数却忘了 `await`，后果也和 JavaScript 不同。下面的 `save` 模拟写数据库，第一次调用忘了 `await`：
 
@@ -344,7 +346,7 @@ Python 的任务可以直接从外面取消：调用 `task.cancel()`。被取消
 
 **取消在哪里发生。** `cancel()` 只是登记一个请求，调用后 `task.done()` 还是 `False`。任务正停在 `await asyncio.sleep(0.1)`，事件循环恢复它时，这个 `await` 不再正常返回，而是抛出 `CancelledError`。所以取消只会在任务挂起等待的那个 `await` 处抛出。一段代码只要没有真正挂起，不管是没有 `await` 的同步代码，还是一直 `await` 不会挂起的协程（前面的 `busy_loop`），执行到一半都不会被打断。
 
-**怎么清理。** `CancelledError` 是一个普通的异常，沿着调用栈往外抛。清理写在 `finally` 里（或者用 `async with` 管理资源），正常结束、出错、被取消都会执行。输出里的「关闭连接」就是 `finally` 打印的。
+**怎么清理。** 和 [3.7 里的异常](../3-7-exceptions-logging/)一样，`asyncio.CancelledError` 沿着调用栈往外抛。它直接继承 `BaseException`，所以 `except Exception` 捕获不到它。清理写在 `finally` 里（或者用 `async with` 管理资源），正常结束、出错、被取消都会执行。输出里的「关闭连接」就是 `finally` 打印的。
 
 **为什么不能吞掉它。** 下面的写法捕获了 `CancelledError`，然后当作没事发生，返回了一个值：
 

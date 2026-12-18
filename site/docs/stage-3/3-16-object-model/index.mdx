@@ -1,0 +1,376 @@
+---
+lesson: '3.16'
+language: python
+goals:
+  - 说清读取实例属性时，数据描述符、实例属性和普通方法谁先起作用
+  - 写出一个描述符，让类上的字段声明负责校验，每个实例各自保存字段值
+  - 写出支持默认值、继承和错误汇总的模型，并按声明顺序导出字段
+  - 判断循环导入里哪个名字还没被定义，并把依赖改为单向
+prerequisites:
+  - '3.2'
+  - '3.3'
+  - '3.5'
+---
+
+## 为什么需要
+
+前端提交了一条便签。标题有 61 个字符，`pinned` 是数字 `1`，请求体还多传了一个错拼的 `titel`。逐个检查并立即报错，前端要提交几次才能修完。即使创建时校验通过，后面给 `note.pinned` 赋值仍可能写进非法值。
+
+在 JavaScript 里，可以用一份 schema 校验输入，再用 getter 和 setter 接管属性。Python 能让同一个声明同时负责这两件事。下面的 `title` 是类上的字段对象，`note.title` 是某一条便签的标题。子类可以复用已有规则，再单独缩短标题。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/demo.py" region="models" title="demo.py"
+```
+
+从仓库根目录运行参考答案，先看错误长什么样。
+
+<Command title="查看参考答案" command="pnpm lesson demo 3.16" />
+
+```text title="运行输出（节选）"
+② 一次反馈多个输入错误
+  {'title': '最多 60 个字符', 'pinned': '需要布尔值', 'titel': '未知字段'}
+  赋值被拒绝：{'pinned': '需要布尔值'}，pinned 仍为 False
+```
+
+[3.10 的会话接口](/stage-3/3-10-fastapi/) 已经用 Pydantic 校验请求。后面的 [3.18 实战](/stage-3/3-18-agent-core-python/) 继续用 Pydantic。本节用一个小框架把声明、取值和校验拆开，便于看清库背后的 Python 机制。
+
+## 原理
+
+<Note>下面的 Python 小示例都在课程目录 <code>lessons/stage-3/3-16-object-model</code> 下运行。练习的 pnpm 命令仍在仓库根目录运行。</Note>
+
+### 属性名一样，结果要看访问的是谁
+
+`title = Text(max_length=60)` 在类体里执行一次，创建一个 `Text` 对象。这个对象会处理所有便签的 `title`，所以它适合存「最多 60 个字符」这种共同规则。当前标题要存进每一条便签自己的字典里。否则第二条便签一创建，第一条的标题就被盖掉了。
+
+**描述符**是放在类上的对象。它的类型定义了 `__get__`、`__set__`、`__delete__` 中至少一个时，Python 就能把属性读写交给它。字段对象定义了读写两种方法，所以 `note.title = "周报"` 会调用 `Text` 从 `Field` 继承的 `__set__`。从类上读 `CreateNote.title` 时，`__get__` 收到的实例是 `None`。本练习在这种情况下返回字段本身，调用方就能读到规则。
+
+JavaScript 的原型上也能放 getter 和 setter。读属性时，实例如有同名自有属性，会先得到自有属性。看下面的 Python 反例。给 `note` 的字典放入同名的 `title` 和 `label`，只有 `label` 被遮住。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/lookup.py" lines="1-25" title="examples/lookup.py"
+```
+
+```text
+uv run python -m examples.lookup
+```
+
+```text title="运行输出"
+调用类上的方法
+True
+调用类上的方法
+从 property 读取 / 实例标签
+summary 缺失
+```
+
+关键在于类成员的类型。定义了 `__set__` 或 `__delete__` 的描述符叫**数据描述符**。只读 `property` 也有 `__set__`，调用它会拒绝赋值。因此 `property` 的读取优先于实例字典。函数只有 `__get__`，是**非数据描述符**，读取时实例字典更优先。
+
+Python 先沿类的 **MRO**（方法解析顺序，也就是查找类成员的顺序）选中第一个同名类成员，再决定怎么读。若子类在同名位置声明普通属性，Python 会选中子类的普通属性。父类的数据描述符此时没有参与优先级比较。
+
+<Figure
+  name="stage-3/3-16-object-model/attribute-lookup"
+  alt="从 note.title 开始，先沿 MRO 找到第一个同名类成员。它若是有读取方法的数据描述符，就调用 __get__。否则检查实例字典，有同名值就返回。之后才处理普通类成员或非数据描述符。找不到属性时由 __getattr__ 兜底。"
+  caption="图 1　默认的实例属性查找顺序"
+/>
+
+从实例取得普通函数时，它的 `__get__` 会返回**绑定方法**，把 `note` 记为 `__self__`。所以 `bound = note.label` 之后单独调用 `bound()`，效果和 `Note.label(note)` 一样。JavaScript 中单独取出 `obj.method` 通常要用 `bind(obj)` 才能保留这次访问的接收者。
+
+`__getattribute__` 是实例读属性的入口，会参与每次点访问。要扩展它时，可把普通读取委托给 `super().__getattribute__(name)`。在方法里直接用 `self.x` 读取内部状态会再次进入同一个入口。只想补缺失值时，像示例那样用 `__getattr__`。正常查找抛出 `AttributeError` 后，点访问才会尝试它，描述符内部抛出的 `AttributeError` 也会触发这个回退。
+
+本练习使用有 `__dict__` 的实例。声明 `__slots__ = ("title",)` 时，Python 会为槽位创建管理读写的描述符。如果基类没提供实例字典，并且类也没把 `__dict__` 列入槽位，实例就没有字典，随手赋新属性会报 `AttributeError`。例如只给继承自 `Model` 的子类加 `__slots__ = ()`，基类提供的实例字典仍然存在。[Python 数据模型](https://docs.python.org/3/reference/datamodel.html#slots)
+
+### 创建类时准备规则，创建实例时填入值
+
+执行 `class CreateNote(Model): ...` 时，Python 运行类体并构造类对象。Python 的函数、类和实例都是对象。普通类的类型通常是 `type`，负责构造类的类型叫**元类**。这里用一个自定义元类打印过程，确认钩子的先后。`Self` 表示返回对象与当前的类一致，例如调用 `CreateNote.__new__` 得到 `CreateNote` 实例。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/creation.py" lines="1-30" title="examples/creation.py · 钩子"
+```
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/creation.py" region="use" title="examples/creation.py · 使用"
+```
+
+```text
+uv run python -m examples.creation
+```
+
+```text title="运行输出"
+类体：执行声明
+元类 __new__：进入
+__set_name__: CreateNote.title
+__init_subclass__: CreateNote
+元类 __new__：返回
+类的类型：Trace
+函数的类型：function
+实例 __new__
+实例 __init__
+```
+
+<Figure
+  name="stage-3/3-16-object-model/class-creation"
+  alt="类体先执行，元类的 __new__ 调用 type.__new__ 创建类。在 type.__new__ 返回前，Python 调用字段的 __set_name__，再调用基类的 __init_subclass__ 收集字段。类定义完成后才调用 CreateNote 创建便签，先进入实例的 __new__，再进入 __init__。"
+  caption="图 2　登记字段发生在类定义期间，初始化值发生在创建实例期间"
+/>
+
+- 类体里的 `title = Text(...)` 创建字段时，`Text` 只收到长度限制。随后 `__set_name__(owner, name)` 才告诉字段，它在 `CreateNote` 上叫 `title`。
+- `Model.__init_subclass__` 在名称登记之后执行。它收到新建的子类，可以用 `vars(cls)` 读出类自己声明的原始成员，读取过程不会触发描述符。我们的框架只需在这时收集字段。
+- 更早介入类创建，例如在类体执行前准备命名空间，或在调用 `type.__new__` 前处理类声明，可以用元类。在 Pydantic 里，`BaseModel` 的元类 `ModelMetaclass` 参与建立模型字段等信息。[Pydantic 模型文档](https://pydantic.dev/docs/validation/latest/concepts/models/)
+- SQLAlchemy 的 `DeclarativeBase` 用 `__init_subclass__` 参与声明式映射，把模型类与数据库表的定义关联起来。映射后的属性通过描述符提供两种读法。`Session.title` 可参与构造查询条件，`session.title` 读出某一条会话的值。这个分工和本课的「类上返回字段、实例上返回值」很像。[SQLAlchemy 的声明式映射](https://docs.sqlalchemy.org/en/20/orm/declarative_config.html)
+
+随后调用 `CreateNote(...)`，默认的创建流程会先用 `__new__` 得到实例。它返回该类的实例时，再用 `__init__` 初始化。框架只实现一个共享的 `Model.__init__`，子类沿用它，传参时用自己的字段表。这里的声明看起来像每个子类自动有了构造器，实际共享的是一个按字段表工作的初始化方法。
+
+### 模块已经在缓存里，名字还可能没定义
+
+[3.2](/stage-3/3-2-project-dependencies/) 讲过普通文件怎么被导入。先查 `sys.modules`。缓存未命中时，Python 按 `sys.meta_path` 询问**查找器**，寻找一份说明模块来源和加载方式的规格。常规的路径查找器会找对应的文件。确定来源后，**加载器**负责执行模块代码。新模块在执行顶层代码前就进入 `sys.modules`。
+
+如果 `model` 从 `views` 拿渲染函数，而 `views` 在顶层又从 `model` 取标题，就会遇到「模块在，名字还不在」。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/cycle_bad/model.py" lines="1-12" title="examples/cycle_bad/model.py"
+```
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/cycle_bad/views.py" lines="1-5" title="examples/cycle_bad/views.py"
+```
+
+```text
+uv run python -c 'import examples.cycle_bad.model'
+```
+
+```text title="运行输出（节选）"
+model 开始执行，已进入缓存：True
+```
+
+这条命令先导入 `model`。它执行到 `from .views import show` 时暂停，转去执行 `views`。`views` 回头读取 `model.TITLE` 时，`model` 还没运行到 `TITLE = "草稿"`，于是抛出 `ImportError`。若改成先导入 `views`，先被读到的未定义名字会是 `views.show`。只要两边在模块加载期间都不读取尚未定义的名字，有环也可能暂时能导入。排查时要看名字何时被读取。
+
+这个例子里 `views` 只要一个字符串。把标题改成入参，依赖就只剩从 `model` 到 `views`。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/cycle_fixed/views.py" lines="1-2" title="examples/cycle_fixed/views.py"
+```
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/cycle_fixed/model.py" lines="1-11" title="examples/cycle_fixed/model.py"
+```
+
+```text
+uv run python -m examples.cycle_fixed.model
+```
+
+```text title="运行输出"
+标题：草稿
+```
+
+项目里如果两边确实需要同一份类型或常量，可以把它挪到第三个模块，两边都导入第三个模块。只在调用时需要的依赖也能用函数内的导入延后，前提是调用发生时相关模块已经初始化完成。
+
+## 动手写
+
+四步都改 `workspace/3.16/validation.py`。起始文件已有 `_MISSING = object()` 和 `ValidationError`。用 `is` 比较 `_MISSING` 能区分「没设默认值」和「默认值就是 None」。`ValidationError.errors` 是字段名到原因的字典，供调用方逐项显示。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.16" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.16" />
+
+```text title="判题输出（起始代码，节选）"
+已满足的要求（1 条）：
+  ✓ 给一个实例赋值不会改动另一个实例
+```
+
+起始代码把传入的值放进实例字典，所以普通赋值已经互不影响。字段对象目前只提供读取默认值的回退，赋值还不会校验。
+
+### 第 1 步　用描述符校验并写入实例值
+
+保留文件开头的导入、`_MISSING` 和 `ValidationError`，用下面的代码替换整个 `Field` 类。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/steps/step1/validation.py" region="field" title="validation.py · Field"
+```
+
+`__set_name__` 把声明名记在字段上，`__set__` 用它决定写实例字典的哪个键。在 `__set__` 内部用 `setattr(instance, self.name, value)` 会再次触发 `__set__`。这里直接写实例字典，让这次赋值结束。读类属性时返回 `self`，读实例属性时返回字典里的值。这一步暂时允许在字典没有值时从字段声明读默认值。
+
+再替换整个 `Text` 和 `Flag` 类。两个类都只定义自己的校验，写入由 `Field` 统一处理。布尔字段只接受 `True` 或 `False`，`1` 和 `"false"` 都会被拒绝。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/steps/step1/validation.py" region="field_types" title="validation.py · Text 和 Flag"
+```
+
+原来的 `Model.__init__` 已经用 `setattr` 写入显式传入的值，所以这一步一改字段，创建和后续赋值就都开始校验。再判题，8 条中满足 3 条。新满足的是：
+
+- 从类上读取字段返回字段对象本身
+- 给字段赋非法值会指出字段并保留旧值
+
+### 第 2 步　收集字段并给实例复制默认值
+
+在 `from __future__ import annotations` 之后加入下面两个导入。`ClassVar` 标注这份表属于类，`deepcopy` 会把嵌套的列表和字典一起复制。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/steps/step2/validation.py" region="imports" title="validation.py · 新增导入"
+```
+
+把整个 `Model` 类换成下面这段。创建子类时，用 `vars(cls)` 只看子类自己的声明，按出现顺序记录字段。这里先处理单个类，继承留到第 4 步。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/steps/step2/validation.py" region="model" title="validation.py · Model"
+```
+
+有传值就赋传入的值。没传而且提供默认值时，每个实例复制一份，再走同一个赋值校验。显式给出的空标题 `""`、布尔值 `False` 都是值。`name in values` 能识别它们。`to_dict()` 按字段表的顺序读取，临时挂到实例上的其他属性不会被导出。
+
+现在默认值已经在初始化时写入实例。用下面的方法替换 `Field.__get__`，让 `def` 仍缩进 4 个空格，删掉从字段对象直接返回默认值的回退。缺了没有默认值的字段，先会在读取时抛出 `AttributeError`。下一步把错误提前到构造时。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/steps/step2/validation.py" region="read" title="validation.py · Field.__get__"
+```
+
+再判题，8 条中满足 5 条。新满足的是：
+
+- to_dict 按声明顺序导出字段并填入省略的默认值
+- 每个实例独立拥有可变默认值
+
+### 第 3 步　构造时一次交回整份错误
+
+用下面的方法替换 `Model.__init__`，让 `def` 仍缩进 4 个空格。仍然通过 `setattr` 触发校验。任何字段失败，都把它的原因加进 `errors`；缺字段也加进去。最后扫一遍调用方传入的名字，找出字段表里没有的键，再决定是否抛错。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/steps/step3/validation.py" region="init" title="validation.py · Model.__init__"
+```
+
+`self` 后面的 `/` 表示 `self` 只能按位置绑定，由 Python 把新实例传进来。调用者传入 `self="额外输入"` 时，这个关键字会进入 `values`，可以跟其他输入一起校验。少了 `/`，Python 会在进入 `__init__` 前因为 `self` 收到两个值而抛出 `TypeError`。[Python 参数文档](https://docs.python.org/3.12/tutorial/controlflow.html#special-parameters)
+
+只有预期的 `ValidationError` 会被汇总。如果实现本身出现了别的异常，调用方能看到真正的错误。创建失败时不会返回半成品。构造之后直接赋值只检查这一次写入，因此单字段失败仍会立即抛出。
+
+再判题，8 条中满足 7 条。新满足的是：
+
+- 构造时一次报出全部无效和缺失字段
+- 构造时拒绝未知参数并指出参数名
+
+### 第 4 步　让子类继承字段，也能覆盖规则
+
+把 `Model.__init_subclass__` 换成下面的方法，让 `def` 仍缩进 4 个空格。以父类字段为底，再覆盖子类的同名字段。字典里替换一个已存在的键不会改变它的位置，新增键排在后面。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/steps/step4/validation.py" region="subclass" title="validation.py · Model.__init_subclass__"
+```
+
+例如 `ShortNote` 收集到的字段是 `title`、`pinned`、`tags`、`archived`。`title` 仍然排在第一位，规则已从最多 60 个字符改为最多 8 个。每个子类都创建自己的字典，所以 `CreateNote` 的字段表不受这一改动影响。
+
+实现从 `cls.__mro__` 的最后一项开始处理，让实际查找优先级较高的声明最后覆盖。使用 `vars(owner)` 取各类自己声明的成员。如果优先级更高的类有一个同名普通属性，也会从字段表里移除这个名字，使表和点访问看到同一个成员。
+
+再判题，8 条全部满足。新满足的是：
+
+- 子类可加字段并覆盖规则，父类保持原样
+
+| 代码 | 满足条数 |
+| --- | --- |
+| 起始代码 | 1 / 8 |
+| 第 1 步 | 3 / 8 |
+| 第 2 步 | 5 / 8 |
+| 第 3 步 | 7 / 8 |
+| 第 4 步 | 8 / 8 |
+
+<Command title="运行自己的代码" command="pnpm lesson demo 3.16 --mine" />
+
+```text title="运行输出（参考答案节选）"
+③ 子类覆盖字段
+  子类：{'title': '待办', 'pinned': False, 'tags': [], 'archived': False}
+  父类：{'title': '一份稍微长一点的标题', 'pinned': False, 'tags': []}
+  子类拒绝同一标题：{'title': '最多 8 个字符'}
+```
+
+本练习的声明在类体里完成，字段名避开 `Model` 已有方法和内部属性，每个名字各用一个字段对象。可变默认值用能被 `deepcopy` 复制的数据。`to_dict()` 创建一个新的外层字典，字段值本身还是原来的对象。比如读取 `tags` 后对列表调用 `append`，没有给 `note.tags` 重新赋值，所以这次操作不会进入字段的 `__set__`。
+
+## 常见错误
+
+<Callout type="warning" title="第二条便签改了标题，第一条也跟着变">
+  在 `Field.__set__` 里把用户的值写成了 `self.value`。这个 `self` 是类上共用的字段对象。把标题写进收到的 `instance`，字段上只保存声明名、规则和默认值。
+</Callout>
+
+<Callout type="warning" title="只给一条便签加标签，所有便签都多了同一个标签">
+  默认值赋给各实例时仍是同一份对象。浅拷贝也只能换掉最外层，里面的列表还是同一个。每次取用可变默认值时做深拷贝。
+</Callout>
+
+<Callout type="warning" title="明明输入了两个坏值，界面只显示第一个字段错了">
+  `setattr` 一抛 `ValidationError`，构造就退出了。在每个字段的循环内部接住它，等检查完其他字段和未知参数，再抛出完整的错误字典。
+</Callout>
+
+<Callout type="warning" title="把 title 拼成 titel，构造居然照常返回">
+  构造器只遍历了字段表，把额外传来的参数漏掉了。单独遍历传参的键，凡是字段表上没有的都加入错误字典。
+</Callout>
+
+<Callout type="warning" title="父类导出时找不到子类新增的字段">
+  构建子类字段表时，直接修改了从父类继承来的同一份字典。创建子类自己的表，再覆盖同名字段。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="类上有只读的 `@property title`，返回「计算值」。执行 `vars(note)['title'] = '字典值'` 后，`note.title` 是什么？"
+  options={['取到「字典值」，因为实例字典先于类成员', '取到「计算值」，因为 property 先处理读取', '抛出 AttributeError，因为是只读 property', '取到 property 对象，因为两个值发生冲突']}
+  answer={2}
+  explanation="只读 property 仍是数据描述符，读属性时优先于实例字典。直接写字典避开了赋值钩子，但随后读取仍会走 property。"
+/>
+
+<Quiz
+  type="single"
+  question="类上定义了普通方法 `label(self)`。执行 `run = note.label` 后，再用 `note.label = '归档'` 写入同名实例属性。执行 `run()` 会怎样？"
+  options={['运行保存下来的方法，self 仍是 note', '抛出 TypeError，因为现在 note.label 是字符串', '调用原来的方法，但 self 参数已经被赋值移除', '先读取 note.label，再把「归档」作为参数传入']}
+  answer={1}
+  explanation="读取 note.label 时函数已变成绑定方法，run 保留了函数和接收者。后面的赋值只影响再读 note.label 的结果。"
+/>
+
+<Quiz
+  type="single"
+  question="字段 `data` 的默认值是 `{'tags': []}`。创建两个实例时分别用 `field.default.copy()`，再执行 `first.data['tags'].append('甲')`。第二个实例会怎样？"
+  options={['保持空列表，因为初始化时为每个实例复制了字典', '保持空列表，因为字段只在实例创建时处理赋值', '两条便签读取同一字典，因为字段对象存在类上', '两条便签的字典不同，但 tags 里的列表是同一个']}
+  answer={4}
+  explanation="dict.copy 只复制外层字典。两个字典里的 tags 仍指向同一个列表。用 deepcopy 才能让示例中的嵌套列表跟着复制。"
+/>
+
+<Quiz
+  type="single"
+  question="在本节框架中，父类声明 `title` 和 `pinned`，子类覆盖 `title` 并增加 `archived`。给子类合法值后，`to_dict()` 的键按什么顺序出现？"
+  options={['pinned、archived、title，覆盖会先删除再添加', 'title、archived，子类只能导出自己声明的字段', 'title、pinned、archived，覆盖保留原键的位置', '按创建实例时实参的顺序，最后补默认值的键']}
+  answer={3}
+  explanation="按类声明收集时，给字典里已有的 title 赋值只会换规则。pinned 继承，archived 作为新键追加。实参顺序没有参与收集。"
+/>
+
+<Quiz
+  type="single"
+  question="定义 `class Note(Model): title = Text(max_length=60)` 时，哪个动作让字段知道自己的声明名？"
+  options={['执行 Text 构造器时，Python 额外传入等号左侧的名字', '在创建类对象的过程中，Python 调用字段的 __set_name__', '第一次创建 Note 实例时，Model.__init__ 推断出字段名', '第一次访问 note.title 时，字段的 __get__ 收到名字字符串']}
+  answer={2}
+  explanation="执行类体只把字段对象和名字放进类命名空间。在 type.__new__ 创建类的过程中，__set_name__ 才收到类和名称。__get__ 接收的是实例和类。"
+/>
+
+<Quiz
+  type="single"
+  question="在新进程里先导入 `model`。它的顶层先导入 `views`，再声明 `TITLE`。`views` 顶层执行 `from .model import TITLE`。失败的直接原因是什么？"
+  options={['查找器必须等 model 的执行结束才知道 views 的位置', 'Python 在开始创建模块时就检测并禁止所有依赖环', 'TITLE 是模块常量，所以只能经由 model.TITLE 访问', 'model 已进入缓存，执行却还没走到 TITLE 的赋值']}
+  answer={4}
+  explanation="views 找得到 model 的模块对象，找不到它还未定义的 TITLE。这个例子把 TITLE 传给 views 的函数即可解开回读。若在同一时刻用 model.TITLE 访问，也会失败。"
+/>
+
+## 练习
+
+实现 `workspace/3.16/validation.py`。判题会检查八条要求：
+
+- 给一个实例赋值不会改动另一个实例
+- 从类上读取字段返回字段对象本身
+- 给字段赋非法值会指出字段并保留旧值
+- to_dict 按声明顺序导出字段并填入省略的默认值
+- 每个实例独立拥有可变默认值
+- 构造时一次报出全部无效和缺失字段
+- 构造时拒绝未知参数并指出参数名
+- 子类可加字段并覆盖规则，父类保持原样
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.16" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.16" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.16" />
+
+选做：给 `CreateNote` 的另一个子类写普通的 `title = "固定标题"`。不传 `title` 创建实例，对比读取 `note.title` 和调用 `note.to_dict()` 得到的内容，解释字段表为什么会去掉它。
+
+## 小结
+
+- 可读的数据描述符先于实例字典，普通函数的读取落在实例字典之后。读取实例上的普通方法会绑定 `self`。
+- 类创建时，`__set_name__` 确定字段名，`__init_subclass__` 收集子类规则。创建对象时，`__new__` 得到实例，`__init__` 校验并写入初始值。
+- 每个实例有自己的值和可变默认值。每个子类有自己的字段表，覆盖字段时沿用原字段的位置。
+- 模块进入 `sys.modules` 早于顶层代码执行完毕。循环导入出错时，追踪当时正在取用的名字是否已定义。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Python 文档：描述符指南', href: 'https://docs.python.org/3/howto/descriptor.html' },
+    { title: 'Python 文档：数据模型与类创建', href: 'https://docs.python.org/3/reference/datamodel.html#customizing-class-creation' },
+    { title: 'Python 文档：导入系统', href: 'https://docs.python.org/3/reference/import.html' },
+    { title: 'Pydantic 文档：模型', href: 'https://pydantic.dev/docs/validation/latest/concepts/models/' },
+    { title: 'SQLAlchemy 文档：声明式映射', href: 'https://docs.sqlalchemy.org/en/20/orm/declarative_config.html' },
+  ]}
+/>

@@ -31,6 +31,7 @@ export function runToolChecks(
   const nodeVersion = requiredNodeVersion(ctx.repoRoot);
   return tools.map((tool) =>
     checkTool(tool, {
+      env: ctx.env,
       minVersions: nodeVersion === undefined ? {} : { node: nodeVersion },
       ...(pythonProject === undefined ? {} : { pythonProject }),
     }),

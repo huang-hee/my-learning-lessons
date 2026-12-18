@@ -1,0 +1,680 @@
+---
+lesson: '3.1'
+language: python
+goals:
+  - 说清 Python 的赋值只是给对象多起一个名字，判断浅拷贝、深拷贝之后改动会不会传回原对象，写出不共享状态的默认参数
+  - 判断一个值在 Python 里是真是假，写出不把 0 和空字符串当成「没有」的判断，说清 or 和 JS 的 ?? 差在哪
+  - 认出 KeyError 的原因，用 get 取不一定存在的键
+  - 说清 /、//、%、round 和 JS 对应写法的差别，用整数运算写出 .5 进位的百分比
+  - 用 sorted 的 key 写出多条件排序，说清 list.sort() 为什么返回 None
+prerequisites:
+  - '0.2'
+---
+
+## 为什么需要
+
+第 3 阶段要把 Agent 服务的后端换成 Python。动手的第一件事往往是把前端已有的工具函数翻译过去：合并会话设置、追加消息、取最后一条用户消息、算进度、给工具调用排行。语法查一查就能翻译完，跑起来也不报错。
+
+这节课的起始代码就是这样一组翻译。每个函数上面留着 JS 对照，下面是逐行对应的 Python：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/starter/chat_utils.py" region="merge-settings"
+```
+
+运行一段会话流程，看看 Python 和 JavaScript 得到的结果。
+
+<Note>本节示例都在课程目录 `lessons/stage-3/3-1-python-for-js` 下运行。`uv run python …` 用课程的虚拟环境运行 Python，[0.2](/stage-0/0-2-environment-setup/) 里讲过 uv 的作用；JavaScript 对照示例用 `node examples/<文件名>.mjs`。输出来自 Python 3.15，个别报错文字在 3.12 上措辞略有不同。</Note>
+
+```bash
+cd lessons/stage-3/3-1-python-for-js
+uv run python demo.py starter
+```
+
+```text title="运行输出（节选）"
+① 两个会话从同一份默认设置出发
+  会话 B 不改设置：merge_settings(defaults, {})
+    ✗ {'model': 'small', 'tools': {'search': True, 'code': True}}，JS 对照是 {'model': 'small', 'tools': {'search': True, 'code': False}}：会话 A 的改动留在了 defaults 里
+
+② 连开两个新会话，都不传 history
+  append_message({'role': 'user', 'content': '会话 B：你好'})
+    ✗ [{'role': 'user', 'content': '会话 A：你好'}, {'role': 'user', 'content': '会话 B：你好'}]，JS 对照是 [{'role': 'user', 'content': '会话 B：你好'}]：会话 B 里出现了会话 A 的消息
+
+④ 进度条：把完成比例换成整数百分比
+  progress_percent(1, 8)
+    ✗ 12，JS 对照是 13：后端算出的百分比和前端显示的不一样
+```
+
+五个函数的结果都和 JS 对照不一样，却一个报错都没有。会话 A 打开的工具出现在会话 B 里，会话 B 的消息列表里有会话 A 的话：放到服务端，这就是两个用户的数据串在一起。
+
+这些错都出在「照 JS 的直觉写」上：Python 的语法和 JavaScript 很像，同样写法的意思却不完全一样。这节课先讲读懂 Python 需要的语法，再逐个讲这些不一样的地方，最后把这五个函数改对。后面 3.10 起的会话服务、仓储都会用到这些函数里的写法。
+
+## 原理
+
+### 先看懂一个 Python 文件
+
+下面这个文件用到了这节课大部分的语法。先通读一遍，再看后面的对照表：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/first_look.py" region="tour"
+```
+
+```text title="运行输出"
+1 用户问了：问题0 {"role": "user", "content": "问题0"}
+2 用户问了：问题0、问题1 {"role": "user", "content": "问题1"}
+3 用户问了：问题0、问题1，还有 1 条 {"role": "user", "content": "问题2"}
+```
+
+| JavaScript | Python |
+| --- | --- |
+| `{ … }` 包住代码块 | 行尾冒号加缩进 |
+| `function f(a, b = 1)` | `def f(a, b=1):` |
+| `name: string` | `name: str`、`-> str` |
+| `const`、`let` | 直接赋值 |
+| `null`、`undefined` | `None` |
+| `true`、`&&`、`\|\|`、`!` | `True`、`and`、`or`、`not` |
+| `` `${a}` `` | `f"{a}"` |
+| `c ? a : b` | `a if c else b` |
+| `for (const x of xs)` | `for x in xs:` |
+| `xs.map(f).filter(g)` | `[f(x) for x in xs if g(x)]` |
+| `arr.slice(0, 2)` | `xs[:2]` |
+| `import x from './x.js'` | `import x`、`from x import y` |
+
+几处要多说一句：
+
+- 缩进就是语法，同一块里的缩进必须一致，惯例是 4 个空格。
+- 函数体第一行的字符串是函数的说明（docstring）。
+- 类型标注只给人和检查工具看，运行时不检查，3.5 细讲。
+- 没有 `const`、`let`，第一次赋值就有了这个名字；`None` 只有一个，没有 `undefined`。
+- `[f(x) for x in xs if g(x)]` 叫推导式，字典的写法是 `{k: v for …}`；`xs[-1]` 是最后一个元素。
+- `import` 怎样找到模块，后面 3.2 会讲。
+
+解构也有对应的写法：`a, b = pair` 对应 `[a, b] = pair`，`first, *rest = items` 对应 `[first, ...rest] = items`，`{**a, **b}` 和 `[*a, *b]` 对应对象和数组的展开。
+
+### 作用域：if、for 不新建局部作用域
+
+JavaScript 的 `let`、`const` 有块级作用域。Python 普通 `for`、`if` 里的赋值发生在外层的作用域里，代码块结束后照样能用这个名字：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/scope.py" region="block"
+```
+
+```text title="运行输出"
+循环结束后：index = 2 ，doubled = 4
+if 外面也能读到： 在 if 里赋值
+```
+
+模块有自己的作用域，函数通常也有自己的局部作用域。没有 `global` 或 `nonlocal` 声明时，函数里只要给某个名字赋值（哪怕写在后面），这个名字在整个函数里都是局部变量。赋值之前读它就报错：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/scope.py" region="unbound"
+```
+
+```text title="运行输出"
+UnboundLocalError： cannot access local variable 'total' where it is not associated with a value
+```
+
+`total = total + 1` 在 JavaScript 里会读到外面的 `total`。Python 先看整个函数：有赋值，`total` 就是局部的，右边读它时它还没有值。要改外层函数的变量，用 `nonlocal` 声明；要改模块级的变量用 `global`，服务端代码里很少需要：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/scope.py" region="nonlocal"
+```
+
+```text title="运行输出"
+计数器： 1 2 3
+```
+
+### 赋值是起名字：浅拷贝和深拷贝
+
+Python 里每个值都是对象，变量只是指向对象的名字。`same = defaults` 不复制任何东西，只是给同一个字典多起一个名字。这一点和 JavaScript 里对象的引用一样，下面三种写法的差别也和 JS 相同：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/aliasing.py" region="assign"
+```
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/aliasing.py" region="shallow"
+```
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/aliasing.py" region="deep"
+```
+
+```text title="运行输出"
+① 赋值后改 same：   {'model': 'large', 'tools': {'search': True}}
+② 浅拷贝后改 shallow： {'model': 'small', 'tools': {'search': False}}
+③ 深拷贝后改 deep：   {'model': 'small', 'tools': {'search': True}}
+```
+
+<Figure
+  name="stage-3/3-1-python-for-js/copy-levels"
+  alt="三行对照图，每行左边两个名字、中间外层字典、右边 tools 字典。第一行赋值：defaults 和 same 两个名字指向同一个外层字典，它指向一个 tools 字典。第二行浅拷贝：defaults 和 shallow 各指向一个外层字典，两个外层字典都指向同一个 tools 字典，这个字典标成深色，表示两份共用。第三行深拷贝：两个名字、两个外层字典、两个 tools 字典各自独立。"
+  caption="图 1　浅拷贝只复制外层，嵌套的 tools 字典仍然两份共用"
+/>
+
+坑在名字上。`dict.copy()`、`dict(d)`、`{**d}`、`list(xs)`、`xs[:]` 都是浅拷贝。从 JS 翻译过来时，`structuredClone(defaults)` 很容易被翻成 `defaults.copy()`，名字里有 copy，做的却只是第一层。起始代码的 `merge_settings` 正是这样：浅拷贝之后调用 `base.update(value)`，改的是 `defaults` 里那个嵌套的字典。对应 `structuredClone` 的是标准库的 `copy.deepcopy`。
+
+比较也要换个习惯。JavaScript 的 `===` 比较对象时看是不是同一个；Python 的 `==` 比较内容，`is` 才比较是不是同一个对象：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/aliasing.py" region="equality"
+```
+
+```text title="运行输出"
+④ a == b： True   a is b： False   a is a： True
+```
+
+所以 `[1, 2] == [1, 2]` 在 Python 里是 `True`。`is` 主要用来和 `None` 比较：`None` 全程只有一个对象，写成 `x is None`。
+
+数字、字符串、元组（`tuple`，写成 `(1, 2)`，创建后不能改）是不可变的。对它们来说共用没有危险：`count += 1` 不是改了原来的数字，而是让 `count` 指向一个新数字。会出事的是列表、字典、集合这些可变对象。
+
+### 默认参数只求值一次
+
+JavaScript 每次调用函数时重新计算默认参数。Python 在执行 `def` 那一行、定义函数时计算一次，之后每次调用都用同一个对象：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/default_args.py" region="define"
+```
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/default_args.py" region="call"
+```
+
+```text title="Python 输出"
+定义 remember 之前
+  （创建默认的列表）
+定义 remember 之后
+第一次： ['a', 'b']
+第二次： ['a', 'b']
+是同一个列表： True
+```
+
+同样的写法在 JavaScript 里：
+
+```js file="../../../../lessons/stage-3/3-1-python-for-js/examples/default_args.mjs" region="call"
+```
+
+```text title="JavaScript 输出"
+第一次： [ 'a' ]
+第二次： [ 'b' ]
+是同一个数组： false
+```
+
+「（创建默认的列表）」只打印了一次，而且在调用之前。两次调用改的是同一个列表，第一次的返回值也跟着变了。默认值是列表、字典这类可变对象，函数又会改它时，状态就在调用之间留了下来。服务端进程长期运行，这个列表会一直长下去，所有请求共用。
+
+惯用写法是默认值写 `None`，在函数里换成新对象：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/default_args.py" region="fix"
+```
+
+```text title="运行输出"
+改用 None 之后： ['a'] ['b']
+```
+
+`list[str] | None` 读作「字符串列表，或者 None」。这里必须写 `is None`，不能写 `if not seen`，原因见下一小节。
+
+### 真假值、None 和取不到的键
+
+`if`、`and`、`or`、`not` 会把值当成真或假。两边的规则不一样：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/truthy.py" region="table"
+```
+
+```js file="../../../../lessons/stage-3/3-1-python-for-js/examples/truthy.mjs" region="table"
+```
+
+| 值 | JavaScript | Python |
+| --- | --- | --- |
+| `0`、`""` | 假 | 假 |
+| `"0"`、`" "` | 真 | 真 |
+| `[]`、`{}` | **真** | **假** |
+| `null` / `None` | 假 | 假 |
+| `NaN` | **假** | **真** |
+
+空列表、空字典在 Python 里是假值，这和 JavaScript 正好相反。`if not messages:` 是 Python 判断「列表为空」的惯用写法；反过来，把一个可能为空的列表当成「有没有传」来判断就错了：调用方传进来的 `[]` 会被当成没传。
+
+Python 没有 `??` 和 `?.`。`or` 和 JavaScript 的 `||` 一样，左边是假值就取右边，`0`、`""`、`[]` 都会被换掉。照 `a ?? b` 翻译成 `a or b`，就把「有值，但值是空的」当成了「没有值」：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/truthy.py" region="or"
+```
+
+```text title="Python 输出"
+content or '（没有消息）'          → '（没有消息）'
+content is None 时才换成默认值 → ''
+```
+
+```js file="../../../../lessons/stage-3/3-1-python-for-js/examples/truthy.mjs" region="or"
+```
+
+```text title="JavaScript 输出"
+content || '（没有消息）' → "（没有消息）"
+content ?? '（没有消息）' → ""
+```
+
+`??` 的对应写法是 `a if a is not None else b`。
+
+另一处差别是取不到的东西不会变成 `undefined`。字典里没有的键用 `[]` 取会抛出 `KeyError`，对象上没有的属性抛出 `AttributeError`。不确定有没有的键用 `get`，取不到时返回 `None` 或给定的默认值：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/truthy.py" region="missing"
+```
+
+```text title="运行输出"
+message.get('role')： None
+message.get('role', 'tool')： tool
+message['role']：KeyError 'role'
+```
+
+### 数字：除法、取整和大整数
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/numbers.py" region="division"
+```
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/numbers.py" region="round"
+```
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/numbers.py" region="bigint"
+```
+
+```text title="Python 输出"
+7 / 2 = 3.5   6 / 2 = 3.0
+7 // 2 = 3   -7 // 2 = -4
+-7 % 3 = 2   int(-3.5) = -3
+round： [0, 2, 2, 12, 14]
+round(2.675, 2) = 2.67
+2 ** 64 = 18446744073709551616
+10 ** 17 + 1 = 100000000000000001   转成 float 再算： 100000000000000000
+1 / 0：ZeroDivisionError division by zero
+```
+
+```js file="../../../../lessons/stage-3/3-1-python-for-js/examples/numbers.mjs" region="all"
+```
+
+```text title="JavaScript 输出"
+7 / 2 = 3.5   6 / 2 = 3
+Math.floor(-7 / 2) = -4   Math.trunc(-7 / 2) = -3
+-7 % 3 = -1
+Math.round： [ 1, 2, 3, 13, 14 ]
+2 ** 64 = 18446744073709552000   2n ** 64n = 18446744073709551616n
+10 ** 17 + 1 = 100000000000000000
+1 / 0 = Infinity
+```
+
+逐条对照：
+
+- Python 分整数 `int` 和浮点数 `float` 两种。两个整数用 `/` 相除也得到浮点数，`6 / 2` 是 `3.0`；`//` 是整除。
+- `//` 向负无穷取整，对应 `Math.floor`，不是 `Math.trunc`；`int(-3.5)` 才是向零取整。`%` 的结果和除数同号，`-7 % 3` 是 `2`，JavaScript 是 `-1`。
+- `round` 遇到正好一半时取偶数（见[官方文档](https://docs.python.org/zh-cn/3/builtins/functions.html#round)），`round(12.5)` 是 `12`；`Math.round` 遇到正好一半时取较大的整数，`Math.round(12.5)` 是 `13`。`round(2.675, 2)` 得到 `2.67` 是另一回事：`2.675` 存成浮点数后比 2.675 小一点点。
+- 整数没有大小上限，相当于 JavaScript 自动用上了 `BigInt`。只要中途转成了浮点数（比如经过 `/`），精度就和 JavaScript 的数字一样只有 53 位。
+- 除以 0 抛出 `ZeroDivisionError`，不会得到 `Infinity`。
+
+本节的进度条用非负整数计数，百分比正好落在半点时进位。前端先乘 100 再除，然后调用 `Math.round`。先除再乘也符合数学公式，但浮点数可能把半点算小。下面用 `node examples/numbers.mjs` 对照两种顺序：
+
+```js file="../../../../lessons/stage-3/3-1-python-for-js/examples/numbers.mjs" region="progress"
+```
+
+```text title="运行输出"
+23/40 先除：57.49999999999999 → 57
+23/40 先乘：57.5 → 58
+29/200 先除：14.499999999999998 → 14
+29/200 先乘：14.5 → 15
+1/201 先除：0.4975124378109453 → 0
+1/201 先乘：0.4975124378109453 → 0
+```
+
+后端用整数的商和余数判断有没有到半点，计算过程不经过浮点数。金额有自己的精度要求，3.17 会用到 `decimal`。
+
+### 字符串：len 数的是码点
+
+JavaScript 的 `length` 数的是 UTF-16 编码单元，表情这类码点超过 U+FFFF 的字符算 2 个。Python 的 `len` 数的是码点（Unicode 给每个字符的编号），一个表情算 1 个：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/strings.py" region="length"
+```
+
+```text title="Python 输出"
+abc  len = 3  码点：U+0061 U+0062 U+0063
+你好  len = 2  码点：U+4F60 U+597D
+😀  len = 1  码点：U+1F600
+👍🏽  len = 2  码点：U+1F44D U+1F3FD
+👨‍👩‍👧  len = 5  码点：U+1F468 U+200D U+1F469 U+200D U+1F467
+切片 '👨‍👩‍👧'[:2] → '👨‍'
+```
+
+```text title="JavaScript 输出（node examples/strings.mjs）"
+abc  length = 3  [...text].length = 3  字素 = 3
+你好  length = 2  [...text].length = 2  字素 = 2
+😀  length = 2  [...text].length = 1  字素 = 1
+👍🏽  length = 4  [...text].length = 2  字素 = 1
+👨‍👩‍👧  length = 8  [...text].length = 5  字素 = 1
+```
+
+Python 的 `len`、切片相当于 JavaScript 的 `[...text]`：单个表情不会被切成两半。但用户眼里的「一个字符」（字素）可能由几个码点组成：带肤色的 👍🏽 是 2 个，一家三口 👨‍👩‍👧 是 3 个人加 2 个连接符，共 5 个。按码点截断会把它们切开，上面的切片就只剩一个人和半个连接符。JavaScript 用 `Intl.Segmenter` 按字素切分；Python 到 3.15 才在标准库里加了 `unicodedata.iter_graphemes`，3.12～3.14 要用第三方库。
+
+和前端交换长度限制时要说清按什么数：前端输入框的 `maxLength` 按 UTF-16 单元数，Python 的 `len` 按码点数，带表情的同一个标题两边数出来不一样。
+
+### 字典、元组和排序
+
+字典按插入顺序保存所有的键。JavaScript 对象会把像整数的键提到最前面，Python 不会：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/sorting.py" region="order"
+```
+
+```text title="运行输出"
+字典按插入顺序： ['search', '2024', 'fetch', '7']
+```
+
+```text title="JavaScript 输出（node examples/sorting.mjs，节选）"
+对象的键： [ '7', '2024', 'search', 'fetch' ]
+```
+
+排序有两个函数。`sorted(xs)` 返回新列表；`xs.sort()` 原地排序，返回 `None`。JavaScript 的 `arr.sort()` 返回排好的数组本身，所以 `return items.sort()` 在 JS 里没问题，在 Python 里返回的是 `None`。`append`、`reverse`、`update` 这些原地修改的方法都返回 `None`：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/sorting.py" region="sort-none"
+```
+
+```text title="运行输出"
+tools.sort() 返回： None   tools 本身： ['calc', 'fetch', 'search']
+sorted 返回新列表： ['calc', 'fetch', 'search']
+```
+
+JavaScript 的 `sort` 接收比较函数 `(a, b) => …`；Python 接收 `key` 函数，给每个元素算出一个用来比较的值。多个条件就返回元组，元组逐项比较。`reverse=True` 把整个比较结果倒过来，元组里的每一项都跟着倒，所以「次数从多到少、名字按码点升序」不能写成 `key=(次数, 名字), reverse=True`，要把次数取负：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/sorting.py" region="key"
+```
+
+```text title="运行输出"
+key=(次数, 名字), reverse=True： [('search', 3), ('fetch', 2), ('code', 2), ('calc', 2)]
+key=(-次数, 名字)：            [('search', 3), ('calc', 2), ('code', 2), ('fetch', 2)]
+只按次数，reverse=True：       [('search', 3), ('fetch', 2), ('code', 2), ('calc', 2)]
+```
+
+第三行说明 Python 的排序是稳定的：次数相同的元素保持原来的先后（fetch、code、calc 是插入的顺序），加了 `reverse=True` 也一样。
+
+Python 比较字符串时，从第一个字符开始逐个比码点。`F` 的码点小于 `c` 和 `f`，所以 `Fetch` 会排在 `code`、`fetch` 前面。JavaScript 的 `localeCompare` 按语言区域的排序规则比较，英语规则下 `fetch` 可以排在 `Fetch` 前面。
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/sorting.py" region="names"
+```
+
+```js file="../../../../lessons/stage-3/3-1-python-for-js/examples/sorting.mjs" region="names"
+```
+
+```text title="运行输出（Python、JavaScript，节选）"
+按码点顺序： ['Fetch', 'code', 'fetch']
+按英语排序规则： [ 'code', 'fetch', 'Fetch' ]
+逐字符比较： [ 'Fetch', 'code', 'fetch' ]
+```
+
+本节对照的是 ASCII 工具名（如 `fetch`、`Fetch`、`search_docs`），大小写属于名字的一部分。这个范围内，JavaScript 用 `<`、`>` 逐字符比较的结果和 Python 的码点顺序相同。
+
+字典的键必须是可哈希的，也就是创建后不会变的值。元组可以当键，列表不行。计数用标准库的 `Counter`，它是带计数功能的字典：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/sorting.py" region="hashable"
+```
+
+```text title="运行输出"
+元组当键： 3
+列表当键：TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+Counter： [('search', 2), ('fetch', 1)]
+```
+
+### 模块就是文件，只执行一次
+
+一个 `.py` 文件就是一个模块。第一次 `import` 时从头执行一遍文件的顶层代码，结果缓存起来，之后再 `import` 拿到的是同一个模块对象：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/import_once.py" region="import"
+```
+
+```text title="运行输出"
+第一次 import noisy
+  noisy.py 的顶层代码在执行
+第二次 import noisy
+两次拿到的是同一个模块对象： True ['a']
+```
+
+这和 ES 模块一样。所以模块顶层的列表、字典是整个进程共用的，和上面的默认参数是同一类问题。`import` 怎样找到文件、`if __name__ == "__main__"` 是什么，后面 3.2 会讲。
+
+## 动手写
+
+目标是把五个函数改到满足练习要求，再用本节的会话样例和 JS 对照。参数和返回值的标注都写在起始代码里，消息、工具调用都是 `dict[str, str]`（键和值都是字符串的字典）。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.1" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.1" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ merge_settings 不改动传入的字典，改动返回的设置也不影响 defaults
+  ✗ append_message 不传 history 时每次开始新会话；传了列表（哪怕是空的）就加在它末尾
+  ✗ last_user_text 返回最后一条用户消息的内容，内容是空字符串也照样返回
+  ✗ last_user_text 跳过没有 role 的消息；没有用户消息时返回 fallback
+  ✗ progress_percent 将百分比四舍五入到整数，.5 进位，total 为 0 时返回 0
+  ✗ rank_tools 按调用次数从多到少排，次数相同的按工具名的码点顺序
+
+已满足的要求（1 条）：
+  ✓ merge_settings 返回合并后的设置：overrides 覆盖 defaults，嵌套一层的字典逐项合并
+```
+
+唯一满足的一条说明 `merge_settings` 的结果是对的，错在副作用：它改了传进来的 `defaults`。下面分三步改，改的都是 `workspace/3.1/chat_utils.py`。
+
+### 第 1 步：不改别人的对象，也不留状态
+
+先在文件开头的说明文字（三引号那几行）下面加一行 `import copy`。再把 `merge_settings` 整个换成：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/steps/step1/chat_utils.py" region="merge-settings"
+```
+
+先给 `defaults` 和 `overrides` 各做一份深拷贝，再合并。`base.update(value)` 改的是新字典里的 `tools`。覆盖项也要复制，因为 `overrides` 可能直接引用 `defaults` 中的列表。复制后，即使改了返回值里的深层字典或列表，`defaults` 也不会变。
+
+「只合并一层」说的是同名设置怎么覆盖。两边的 `tools` 都是字典时，合并它的各个键。里面的 `tools.flags` 如果也同名，就用覆盖项的 `flags` 整体替换。深拷贝决定的是嵌套对象是否共用。
+
+`append_message` 换成：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/steps/step1/chat_utils.py" region="append-message"
+```
+
+默认值换成 `None`，每次调用在函数里新建列表。判断必须用 `is None`：写成 `if not history` 或 `history = history or []`，调用方传进来的空列表也会被换成一个新列表，消息加到了新列表里，调用方手里的那个还是空的。
+
+再判一次题，7 条中满足 3 条，新满足的是：
+
+- merge_settings 不改动传入的字典，改动返回的设置也不影响 defaults
+- append_message 不传 history 时每次开始新会话；传了列表（哪怕是空的）就加在它末尾
+
+### 第 2 步：别把「空」当成「没有」
+
+`last_user_text` 换成：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/steps/step2/chat_utils.py" region="last-user-text"
+```
+
+- `reversed(messages)` 从后往前遍历，找到第一条用户消息就返回。它不改动 `messages`；`messages.reverse()` 会原地反转调用方的列表。
+- `message.get("role")` 遇到没有 `role` 的消息（比如工具结果）得到 `None`，不会抛出 `KeyError`。
+- 找到了就直接返回内容，空字符串也原样返回；只有一条用户消息都没有时才走到最后的 `return fallback`。不需要 `or`，也就不会把 `""` 换掉。
+
+`progress_percent` 换成：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/steps/step2/chat_utils.py" region="progress-percent"
+```
+
+先判断 `total == 0`，直接返回 0。否则先乘 100，再用 `divmod(done * 100, total)` 一次求出整数商和余数。余数占除数的一半或更多时，商加 1。用 `remainder * 2 >= total` 判断半点，两边都是整数。
+
+例如 `23 * 100` 除以 40，商是 57，余数是 20。`20 * 2 == 40`，刚好到半点，结果是 58。`1/201` 的百分比略小于 0.5，直接取整是 0。如果先把百分比取到两位小数，会得到 0.50，再取整数就误进了一位。
+
+再判一次题，7 条中满足 6 条，新满足的是：
+
+- last_user_text 返回最后一条用户消息的内容，内容是空字符串也照样返回
+- last_user_text 跳过没有 role 的消息；没有用户消息时返回 fallback
+- progress_percent 将百分比四舍五入到整数，.5 进位，total 为 0 时返回 0
+
+### 第 3 步：用 key 写出两个方向的排序
+
+`rank_tools` 只改最后一行，把次数取负，名字照常：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/solution/chat_utils.py" region="rank-tools"
+```
+
+`key` 返回 `(-次数, 名字)`：次数越多，负数越小，排在越前面；次数相同时按名字的码点顺序比较。不用 `reverse=True`。
+
+也可以排两次：先 `sorted(counts.items())` 按名字排，再对结果按次数 `reverse=True` 排一次。排序是稳定的，第二次排序里次数相同的元素保持按名字的顺序。
+
+再判一次题，7 条全部满足，和参考答案（`pnpm lesson test 3.1 --solution`）的结果一致。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | merge_settings 的合并结果 | 1 / 7 |
+| 第 1 步 | 不改 defaults；新会话不串消息 | 3 / 7 |
+| 第 2 步 | 保留空消息；跳过没有 role 的消息；百分比正确取整 | 6 / 7 |
+| 第 3 步 | 按次数和名字排序 | 7 / 7 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 3.1 --mine" />
+
+示例依次演示五个函数。调用结果符合预期时，显示 ✓。
+
+```text title="pnpm lesson demo 3.1 输出（参考答案，节选）"
+③ 用户最后发的是一条空消息（只传了附件）
+  last_user_text(messages, '（没有消息）')
+    ✓ ''，和 JS 对照一致
+
+④ 进度条：把完成比例换成整数百分比
+  progress_percent(1, 8)
+    ✓ 13，和 JS 对照一致
+  progress_percent(5, 8)
+    ✓ 63，和 JS 对照一致
+  progress_percent(23, 40)
+    ✓ 58，和 JS 对照一致
+  progress_percent(29, 200)
+    ✓ 15，和 JS 对照一致
+  progress_percent(1, 201)
+    ✓ 0，和 JS 对照一致
+  progress_percent(1, 0)
+    ✓ 0，和 JS 对照一致
+```
+
+## 常见错误
+
+<Callout type="warning" title="新会话里出现了上一个会话的消息">
+  默认参数写成了 `history=[]`。默认值只在定义函数时创建一次，所有不传 `history` 的调用共用这个列表。默认值写 `None`，在函数里用 `if history is None: history = []` 新建。ruff 的 B006 规则专门检查这种写法，3.2 会配置 ruff。
+</Callout>
+
+<Callout type="warning" title="传进去的空列表，调用后还是空的">
+  用了 `history = history or []` 或 `if not history:`。空列表是假值，调用方传的 `[]` 被换成了一个新列表，消息加进了新列表。判断「有没有传」要写 `is None`。
+</Callout>
+
+<Callout type="warning" title="改了一个会话的设置，后面所有会话都变了">
+  `dict.copy()`、`{**d}`、`dict(d)` 都只复制第一层，嵌套的字典两边共用，改它就改了原来的默认设置。先用 `copy.deepcopy` 复制默认值和覆盖项，再合并。只多复制一层，里面还可能共用更深的字典或列表。
+</Callout>
+
+<Callout type="warning" title="用户发了空消息，却显示「没有消息」">
+  把 JavaScript 的 `a ?? b` 翻译成了 `a or b`。`or` 会把 `""`、`0`、`[]` 都换成右边的值。只在 `None` 时换，写 `a if a is not None else b`。
+</Callout>
+
+<Callout type="warning" title="KeyError: 'role'">
+  用 `message["role"]` 取一个不一定存在的键。Python 取不到的键会抛出 `KeyError`，不会得到 `undefined`。不一定有的键用 `message.get("role")`。
+</Callout>
+
+<Callout type="warning" title="排序函数返回了 None，或者次数相同时名字倒着排">
+  `return items.sort(...)` 返回的是 `None`：`list.sort` 原地排序，要返回新列表用 `sorted`。`key=(次数, 名字), reverse=True` 会把名字也倒过来，把次数取负、不用 `reverse`。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`def add(tag, tags=[]): tags.append(tag); return tags`。依次执行 `add('a')`、`print(add('b'))`，打印的是？"
+  options={["['b']", "['a', 'b']", '报错：默认参数不能是列表', "['b', 'b']"]}
+  answer={2}
+  explanation="默认的列表在定义函数时创建一次，两次调用都往同一个列表里加，所以第二次打印出两项。以为是 ['b']，是按 JavaScript 每次调用重新计算默认值的习惯推断的。Python 允许列表作为默认值，不会报错。"
+/>
+
+<Quiz
+  type="single"
+  question="`settings = {'tools': {'search': True}}`，执行 `copied = {**settings}` 和 `copied['tools']['search'] = False` 之后，`settings` 是？"
+  options={["{'tools': {'search': True}}", '报错：字典不能用 ** 展开', "{'tools': {'search': False}}", '{}']}
+  answer={3}
+  explanation="{**settings} 是浅拷贝：外层是新字典，tools 对应的还是原来那个字典，改它就改到了 settings。以为不受影响，是把展开当成了深拷贝；JavaScript 的 {...settings} 也一样只复制一层。"
+/>
+
+<Quiz
+  type="single"
+  question="设置里 `max_tokens` 为 0 表示不限制，没设置时是 `None`、要用默认值 1024。哪种写法在 `max_tokens` 为 0 时保留 0？"
+  options={['max_tokens or 1024', 'max_tokens if max_tokens else 1024', '1024 if max_tokens is None else max_tokens', 'max_tokens if isinstance(max_tokens, int) and max_tokens else 1024']}
+  answer={3}
+  explanation="只有 is None 的判断把 0 和 None 分开。另外三种写法最后都按真假值判断 max_tokens，0 是假值，会被换成 1024。照 JavaScript 的 ?? 翻译成 or，是最常见的写法，也正是这个错。"
+/>
+
+<Quiz
+  type="single"
+  question="`print(round(2.5), -7 // 2, -7 % 3)` 的输出是？"
+  options={['2 -4 2', '3 -3 -1', '2 -3 -1', '3 -4 2']}
+  answer={1}
+  explanation="round 遇到正好一半时取偶数，得 2；// 向负无穷取整，得 -4；% 的结果和除数同号，得 2。3 -3 -1 是 JavaScript 里 Math.round、Math.trunc 和 % 的结果。"
+/>
+
+<Quiz
+  type="single"
+  question="函数里写了 `ranked = items.sort(key=len)`，接着 `return ranked`。调用方拿到的是？"
+  options={['按长度排好序的新列表', '报错：sort 不接受 key 参数', '按长度排好序的 items 本身', 'None；items 本身已经排好了序']}
+  answer={4}
+  explanation="list.sort 原地排序并返回 None，所以 ranked 是 None，items 本身被排好了。返回排好的数组本身是 JavaScript 的 arr.sort() 的行为；要拿到新列表用 sorted(items, key=len)。"
+/>
+
+<Quiz
+  type="single"
+  question="模块里有 `count = 0` 和 `def bump(): count += 1`。调用 `bump()` 会怎样？"
+  options={['抛出 UnboundLocalError', 'count 变成 1', '抛出 NameError：count 没有定义', '函数里新建了一个局部的 count，值是 1，模块的 count 不变']}
+  answer={1}
+  explanation="count += 1 是对 count 赋值，count 因此是整个函数的局部变量，读它的时候它还没有值。要改模块级的变量要先写 global count。以为 count 变成 1，是按 JavaScript 沿作用域链找到外层变量的习惯推断的。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些可以作为字典的键？"
+  options={["('user', '2026-12-01')", "['user', '2026-12-01']", "'user'", "{'id': 1}"]}
+  answer={[1, 3]}
+  explanation="键必须可哈希，也就是创建后不会变：元组和字符串可以，列表和字典是可变的，用作键会抛出 TypeError。要用两个值组合成键时，用元组。"
+/>
+
+## 练习
+
+在 `workspace/3.1/chat_utils.py` 里按「动手写」改好五个函数。判题会检查 7 条要求：
+
+- merge_settings 返回合并后的设置：overrides 覆盖 defaults，嵌套一层的字典逐项合并
+- merge_settings 不改动传入的字典，改动返回的设置也不影响 defaults
+- append_message 不传 history 时每次开始新会话；传了列表（哪怕是空的）就加在它末尾
+- last_user_text 返回最后一条用户消息的内容，内容是空字符串也照样返回
+- last_user_text 跳过没有 role 的消息；没有用户消息时返回 fallback
+- progress_percent 将百分比四舍五入到整数，.5 进位，total 为 0 时返回 0
+- rank_tools 按调用次数从多到少排，次数相同的按工具名的码点顺序
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.1" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.1" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.1" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值，原因相同的几条会合并成一条。代码一运行就出错时，开头会先指出错误和出错的文件、行号，先修好它。函数的参数和要求里的不一致时（比如少写了一个参数），说明会列出判题怎样调用、你的函数现在接受哪些参数。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `rank_tools` 改成用 `collections.Counter` 计数。注意 `Counter.most_common()` 在次数相同时按插入顺序排，不是按名字，最后仍要用 `sorted` 排一次。改完运行 `pnpm lesson test 3.1`，确认 7 条仍然满足。
+2. 写一个 `truncate_title(text, limit)`：`limit` 是至少为 1 的整数。超过 `limit` 个码点时截断，末尾加「…」，总长不超过 `limit`。用 `examples/strings.py` 里的几个表情试一试，看看一家三口 👨‍👩‍👧 被截断后剩下什么。
+
+## 小结
+
+- 缩进标记代码块。普通 `if`、`for` 不新建局部作用域，函数通常有自己的局部作用域。局部变量在赋值前被读取时抛出 `UnboundLocalError`。
+- 赋值只是给对象起名字。`copy()`、`{**d}`、切片都是浅拷贝，嵌套的对象两边共用；`copy.deepcopy` 才对应 `structuredClone`。`==` 比较内容，`is` 比较是不是同一个对象。
+- 默认参数在定义函数时求值一次；可变的默认值会在调用之间留下状态，用 `None` 代替。
+- 空列表、空字典是假值，和 JavaScript 相反；没有 `??`，`or` 会换掉所有假值，判断「没有值」写 `is None`。取不到的键抛出 `KeyError`，用 `get`。
+- 整数之间 `/` 也得浮点数，`//` 向负无穷取整，`%` 和除数同号，`round` 遇一半取偶数；整数没有上限。`len` 数码点，不数 UTF-16 单元，也不数字素。
+- 字典保持插入顺序；`sorted` 返回新列表，`list.sort` 返回 `None`；多条件排序用元组 key，方向不同的项取负。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Python 教程：更多控制流工具（函数定义、默认参数值）', href: 'https://docs.python.org/zh-cn/3/tutorial/controlflow.html#default-argument-values' },
+    { title: 'Python 语言参考：命名与绑定（作用域、UnboundLocalError）', href: 'https://docs.python.org/zh-cn/3/reference/executionmodel.html#naming-and-binding' },
+    { title: 'Python 文档：copy 模块（浅拷贝与深拷贝）', href: 'https://docs.python.org/zh-cn/3/library/copy.html' },
+    { title: 'Python 文档：逻辑值检测', href: 'https://docs.python.org/zh-cn/3/builtins/stdtypes.html#truth-value-testing' },
+    { title: 'Python 文档：内置函数 round', href: 'https://docs.python.org/zh-cn/3/builtins/functions.html#round' },
+    { title: 'Python 文档：内置函数 divmod', href: 'https://docs.python.org/zh-cn/3/builtins/functions.html#divmod' },
+    { title: 'Python 语言参考：字符串的码点比较', href: 'https://docs.python.org/zh-cn/3/reference/expressions.html#value-comparisons' },
+    { title: 'Python 文档：排序指南（key 函数、稳定性）', href: 'https://docs.python.org/zh-cn/3/howto/sorting.html' },
+    { title: 'Python 文档：collections.Counter', href: 'https://docs.python.org/zh-cn/3/library/collections.html#collections.Counter' },
+    { title: 'MDN：空值合并运算符（??）', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Operators/Nullish_coalescing' },
+    { title: 'MDN：Intl.Segmenter', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Intl/Segmenter' },
+    { title: 'MDN：Math.round()', href: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/round' },
+    { title: 'MDN：String.prototype.localeCompare()', href: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/localeCompare' },
+    { title: 'MDN：structuredClone()', href: 'https://developer.mozilla.org/zh-CN/docs/Web/API/Window/structuredClone' },
+  ]}
+/>

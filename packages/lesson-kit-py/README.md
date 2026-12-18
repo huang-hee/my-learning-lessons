@@ -191,6 +191,7 @@ class LessonKitError(Exception)  # 环境或用法问题（找不到仓库、服
   - 事件循环被卡住（`async def` 里 `time.sleep`、不 `await` 的死循环）：超过 `seconds + 0.5` 秒时打断，说明「事件循环被卡住了」和卡住的那一行。
   - 判断「等太久」和「卡住事件循环」的写法要分开时（如 3.9 要区分学习者自己抛出的 `TimeoutError`），在课程里自己写，用 `explain` 组织说明。
 - `assert_raises`、`assert_raises_async`、`assert_no_raise` 给了 `seconds` 时分别按 `call_within`、`await_within` 限时。要调用的函数不存在、调用时参数对不上，它们给出和判题插件相同的说明，不写成「期望抛出 ValueError，实际抛出了 TypeError」。
+- 即使写了 `assert_raises(KeyboardInterrupt, …)`，`KeyboardInterrupt` 也会原样抛出。`call_within` 会把工作线程抛出的异常带回调用线程，主线程里未捕获的 `KeyboardInterrupt` 会中断整次判题。要检查学习者的代码有没有吞掉这个异常，在传给 `call_within` 的函数里用 `try/except KeyboardInterrupt` 接住它，返回观察结果，再到外面做断言。
 - 这些函数收到返回协程的同步函数时抛出 `LessonKitError`，提示改用异步版本。
 - 课程 `pyproject.toml` 里的 `timeout`（pytest-timeout）只是兜底：它在 Windows 上会结束整个测试进程，可能卡住的调用都用上面的函数限时。
 

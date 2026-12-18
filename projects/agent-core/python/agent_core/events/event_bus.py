@@ -11,21 +11,29 @@ SUBSCRIPTION_LIMIT = 1000
 class Subscription:
     """一个事件流连接的收件箱。
 
-    容量有上限：客户端读得慢时，事件会在这里越积越多。满了就结束这个订阅，
-    连接随之关闭，客户端带 Last-Event-ID 重连后从数据库补发，积压不会占满服务端的内存。
+    容量有上限：积压太多时停止接收，由当前连接重建订阅并从数据库补发。
     """
 
     def __init__(self) -> None:
         self._queue: asyncio.Queue[RunEvent | None] = asyncio.Queue(maxsize=SUBSCRIPTION_LIMIT)
         self._closed = False
+        self._overflowed = False
+
+    @property
+    def accepting_events(self) -> bool:
+        return not self._closed and not self._overflowed
+
+    @property
+    def needs_replay(self) -> bool:
+        return self._overflowed and not self._closed
 
     def deliver(self, event: RunEvent) -> None:
-        if self._closed:
+        if not self.accepting_events:
             return
         try:
             self._queue.put_nowait(event)
         except asyncio.QueueFull:
-            self.close()
+            self._overflowed = True
 
     def close(self) -> None:
         if self._closed:
@@ -36,8 +44,8 @@ class Subscription:
             self._queue.put_nowait(None)
 
     async def next(self) -> RunEvent | None:
-        """下一个事件；订阅已结束、积压的事件也读完了时返回 None。"""
-        if self._closed and self._queue.empty():
+        """积压溢出时返回 None，由连接补发；关服时先发完未溢出的积压。"""
+        if self._overflowed or (self._closed and self._queue.empty()):
             return None
         return await self._queue.get()
 
@@ -71,12 +79,11 @@ class EventBus:
                 del self._subscribers[run_id]
 
     def publish(self, event: RunEvent) -> None:
-        # 先复制一份：deliver 可能因为队列满而结束订阅，遍历时不改正在遍历的集合
-        for subscription in list(self._subscribers.get(event.run_id, ())):
+        for subscription in self._subscribers.get(event.run_id, ()):
             subscription.deliver(event)
 
     def close(self) -> None:
-        """退出时结束所有订阅：每个事件流发完已积压的事件后结束响应，之后的订阅立即结束。"""
+        """退出时结束所有订阅，停止接收事件；已溢出的连接不再开始补发。"""
         self._closed = True
         for subscribers in self._subscribers.values():
             for subscription in subscribers:

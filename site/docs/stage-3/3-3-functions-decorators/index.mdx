@@ -1,0 +1,566 @@
+---
+lesson: '3.3'
+language: python
+goals:
+  - 写出只能按关键字传参的函数，以及用 `*args`、`**kwargs` 原样转发参数的包装函数，说清它们和 JavaScript 对象参数的差别
+  - 写出带参数的装饰器，说清三层函数各在什么时候执行，把每次调用独立的状态放在最里层
+  - 写出只接住指定异常的重试：不吞 KeyboardInterrupt，次数用完时抛出最后一次的异常
+  - 用 functools.wraps 保留被装饰函数的名字、说明和签名，判断几个装饰器叠加时谁在外层
+prerequisites:
+  - '3.2'
+---
+
+## 为什么需要
+
+Agent 服务调用模型接口时，连接偶尔会被重置。常见的处理是：失败了等一会儿再试，同时记下每次调用花了多久。这两件事每个调用外部服务的函数都要做，一个个写 `try` 循环和计时代码很快就乱了。
+
+在 JavaScript 里会写一个高阶函数 `withRetry(fn, options)`，返回包装后的新函数。Python 也这样做，只是多了一个专门的语法：装饰器（decorator），在函数定义上面写一行 `@retry(...)` 就套上了。
+
+装饰器看起来简单，坑却不少。下面两行输出来自同一对装饰器 `timed`（计时）和 `retry`（重试），只是叠加的顺序不同。被包住的函数前两次连接失败，第三次成功：
+
+<Note>本节示例都在课程目录 `lessons/stage-3/3-3-functions-decorators` 下运行。Python 示例用 `uv run python -m examples.<文件名>`，JavaScript 对照示例用 `node examples/<文件名>.mjs`。</Note>
+
+```bash
+cd lessons/stage-3/3-3-functions-decorators
+uv run python -m examples.stack_order
+```
+
+```text title="运行输出（节选）"
+③ timed 在外层：上报 1 次，耗时 [2.1]
+③ timed 在里层：上报 3 次，耗时 [0.2, 0.2, 0.2]
+```
+
+第一行是想要的：一次调用上报一次，耗时包括三次尝试和中间的等待。第二行每次尝试各报一次，监控上看到的是三个很快的请求，真正让用户等了 2.1 秒的事被拆散了。
+
+这节课的练习就是写出 `timed` 和 `retry`，并把它们按正确的顺序叠在一起。后面的课会大量用到装饰器：3.5 给装饰器补上精确的类型，3.10 的 FastAPI 用 `@app.get(...)` 注册路由，3.14 的 pytest 用 `@pytest.fixture` 定义夹具。
+
+## 原理
+
+### 参数：五种形式代替对象参数
+
+JavaScript 想要具名参数，通常传一个对象 `fn(id, { title, pinned })`。Python 的函数本身就支持按名字传参，参数一共有五种形式：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/params.py" region="kinds"
+```
+
+```text title="运行输出"
+owner_id='u1' title='新会话' tags=() pinned=False extra={}
+owner_id='u1' title='周报' tags=('工作', '草稿') pinned=True extra={'source': 'web'}
+```
+
+| 写法 | 叫法 | 怎么传 |
+| --- | --- | --- |
+| `owner_id, /` | 仅位置参数 | 只能按位置，`/` 之前的都是 |
+| `title="新会话"` | 普通参数 | 按位置、按名字都行 |
+| `*tags` | 可变位置参数 | 多出来的位置参数，收成元组 |
+| `pinned=False`（在 `*` 之后） | 仅关键字参数 | 只能按名字 |
+| `**extra` | 可变关键字参数 | 多出来的按名字传的参数，收成字典 |
+
+不需要 `*tags` 时，单写一个 `*` 也能把后面的参数变成仅关键字参数，练习里的 `retry` 就这样写。
+
+和对象参数最大的差别在出错的时候。下面三次调用都传错了：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/params.py" region="typo"
+```
+
+```text title="运行输出"
+仅位置参数按名字传：TypeError: create_session() missing 1 required positional argument: 'owner_id'
+仅关键字参数按位置传：TypeError: rename() takes 1 positional argument but 2 were given
+名字拼错了：TypeError: rename() got an unexpected keyword argument 'titel'. Did you mean 'title'?
+```
+
+同样拼错名字的 JavaScript：
+
+```js file="../../../../lessons/stage-3/3-3-functions-decorators/examples/params.mjs" region="typo"
+```
+
+```text title="运行输出"
+s1 改名为 undefined
+```
+
+JavaScript 的对象参数多一个、少一个属性都不会报错，拼错的名字变成了 `undefined`。Python 在调用的那一刻就报 `TypeError`，Python 3.13 起还会提示正确的名字（[3.13 的更新说明](https://docs.python.org/zh-cn/3/whatsnew/3.13.html#improved-error-messages)）。
+
+第一行是个例外：`create_session` 有 `**extra`，按名字传的 `owner_id` 被 `**extra` 收走了，仅位置参数 `owner_id` 却没人给，报的是「缺参数」。函数带了 `**kwargs`，拼错的名字也会被它悄悄收走，和 JavaScript 一样不报错。
+
+还有一点和 3.1 讲过的可变默认值有关：默认值在定义函数时求值一次。`sleep=time.sleep` 在定义 `retry` 时就拿到了那个函数，之后在别处替换 `time.sleep` 影响不到它。所以练习把时钟和等待都做成参数，测试时直接传假的进去。
+
+### 闭包：Python 记住的是变量，不是值
+
+闭包（closure）是记住了外层变量的函数，这一点和 JavaScript 相同。不同的是循环里创建闭包的时候。下面给三个工具各建一个回调：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/late_binding.py" region="late"
+```
+
+```text title="运行输出"
+['调用工具：记笔记', '调用工具：记笔记', '调用工具：记笔记']
+```
+
+同样的写法在 JavaScript 里：
+
+```js file="../../../../lessons/stage-3/3-3-functions-decorators/examples/late_binding.mjs" region="let"
+```
+
+```text title="运行输出"
+[ '调用工具：搜索', '调用工具：计算', '调用工具：记笔记' ]
+```
+
+JavaScript 的 `for (const name of …)` 每一轮都新建一个 `name` 绑定，三个箭头函数各记住各的。Python 没有块级作用域（3.1 讲过），`for` 的循环变量在整个函数里只有一个；三个 `lambda` 记住的是同一个变量 `name`，调用时才去读它，那时循环早已结束，值是最后一个。这和 JavaScript 用 `var` 写循环的结果一样（`examples/late_binding.mjs` 的第二段）。
+
+两种改法：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/late_binding.py" region="fix"
+```
+
+```text title="运行输出"
+['调用工具：搜索', '调用工具：计算', '调用工具：记笔记']
+['调用工具：搜索', '调用工具：计算', '调用工具：记笔记']
+```
+
+默认值在定义 `lambda` 时求值，正好把这一轮的值存进去；`functools.partial` 在创建时就把参数绑定好（后面「functools」一小节还会讲到它）。课程配置的 ruff 规则 B023 能发现这种写法，示例里那一行是故意留下的。
+
+闭包能读外层的变量；要给外层变量重新赋值，需要先声明 `nonlocal`（3.1 讲过）。装饰器里的状态放在哪一层闭包，决定了它被谁共享，下一小节会看到。
+
+### 装饰器：定义时执行一次，包装函数每次调用都执行
+
+装饰器就是一个接收函数、返回函数的函数。`@` 只是语法：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/when_runs.py" region="plain"
+```
+
+```text title="运行输出"
+① 定义 count_tokens
+  log_calls(count_tokens)：定义时执行，只执行这一次
+② 调用两次
+  wrapper：每次调用都执行，参数 ('a b c',)
+  结果 3
+  wrapper：每次调用都执行，参数 ('a b',)
+  结果 2
+```
+
+`log_calls` 在 `def count_tokens` 执行完时就被调用了，之后名字 `count_tokens` 指向的是它返回的 `wrapper`。调用 `count_tokens(...)` 实际调用的是 `wrapper`，`wrapper` 再调用原函数。模块被导入时，模块顶层的 `def` 都会执行，所以顶层函数上的装饰器在导入时就执行完了。
+
+`wrapper` 用 `*args, **kwargs` 接收任何参数，再原样传给原函数：被装饰的函数是什么签名，它都能转发。
+
+要给装饰器传参数（重试几次、等多久），就要再套一层：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/when_runs.py" region="layered"
+```
+
+```text title="运行输出"
+③ 定义 load：@ 后面的 retry_like(times=3) 先被调用
+  第一层 retry_like(times=3)：拿到参数，返回装饰器
+  第二层 decorate(load)：拿到函数，返回包装函数
+④ 调用两次
+  第三层 wrapper('s1',)：每次调用都执行，能读到 times=3 和 func
+  第三层 wrapper('s2',)：每次调用都执行，能读到 times=3 和 func
+```
+
+`@` 后面可以是任意表达式。`@retry_like(times=3)` 先调用 `retry_like(times=3)`，得到真正的装饰器 `decorate`，再用它装饰 `load`。三层函数执行的时机和次数都不同，变量放在哪一层，就被哪个范围共享：
+
+<Figure
+  name="stage-3/3-3-functions-decorators/decorator-layers"
+  alt="三行的图，从上到下是装饰器的三层：第一层 retry(times=3, …)、第二层 decorate(func)、第三层 wrapper(*args, **kwargs)，上一层的卡片用箭头指向下一层，标着返回 decorate、返回 wrapper。三列分别是什么时候执行、放在这一层的变量、被谁共享。第一层：定义时执行 1 次；变量 times、on、delays、sleep；被同一个 retry(...) 装饰的所有函数共享。第二层：定义时每个被装饰的函数执行 1 次；变量 func；被这个函数的所有调用共享。第三层：每次调用都执行；变量 attempt；只属于这一次调用。底部说明：记次数的 attempt 要放在第三层，放到第二层时各次调用共用一份，第一次调用就把次数用完；放到第一层时几个被装饰的函数共用一份。"
+  caption="图 1　带参数的装饰器：三层函数各在什么时候执行，变量放在哪层被谁共享"
+/>
+
+这个模式对 React 开发者不陌生：高阶组件 `withAuth(Component)` 也是接收一个组件、返回包装后的组件。对照一下：
+
+| | React 高阶组件 | ECMAScript / TS 装饰器 | Python 装饰器 |
+| --- | --- | --- | --- |
+| 能装饰什么 | 组件 | 类和类的成员 | 任意函数、方法和类 |
+| 写法 | `withAuth(Page)` | `@logged` 写在类或方法上 | `@timed(...)` 写在 `def` 上 |
+| 保留原来的名字 | 手动设 `displayName` | 不需要，原方法不变 | `functools.wraps` |
+
+ECMAScript 的[装饰器提案](https://github.com/tc39/proposal-decorators)只能用在类和类的成员上，不能装饰普通函数；Python 的装饰器可以用在任何函数上。
+
+### functools.wraps：让包装函数顶着原函数的名字
+
+被装饰之后，名字指向的是 `wrapper`。不做处理的话，函数的身份信息也换成了 `wrapper` 的：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/no_wraps.py" region="compare"
+```
+
+```text title="运行输出"
+用 plain 装饰：
+  __name__  = 'wrapper'
+  __doc__   = None
+  签名      = (*args, **kwargs)
+  __wrapped__ = （没有）
+用 wrapped 装饰：
+  __name__  = 'rename_session'
+  __doc__   = '修改会话标题。'
+  签名      = (session_id: str, title: str) -> bool
+  __wrapped__ = rename_session 原函数
+```
+
+在这个例子里，日志如果用 `__name__` 记录函数名，就会记成 `wrapper`。`help()` 也读不到原函数的说明，按签名工作的库看到的参数只有 `*args, **kwargs`。FastAPI 就是用 `inspect.signature` 读处理函数的参数，决定从路径、查询串还是请求体里取值（[源码 `fastapi/dependencies/utils.py`](https://github.com/fastapi/fastapi/blob/master/fastapi/dependencies/utils.py)）。
+
+`@functools.wraps(func)` 把原函数的 `__name__`、`__doc__` 等属性复制到 `wrapper` 上，再设一个 `__wrapped__` 指向原函数。[`inspect.signature`](https://docs.python.org/zh-cn/3/library/inspect.html#inspect.signature) 默认会顺着 `__wrapped__` 找到原函数的签名，所以签名也对了。它的作用相当于 React 高阶组件里手动设的 `displayName`，让调试工具认得出原来是谁。Python 的异常调用栈显示实际跑过的函数体，用了 `wraps` 仍会看到 `wrapper` 那一层。
+
+### 叠加：写在下面的先套上，写在上面的在最外层
+
+几个装饰器叠在一起时：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/stack_order.py" region="order"
+```
+
+```text title="运行输出"
+① 定义：
+  套上 下面的
+  套上 上面的
+② 调用：
+  进入 上面的
+  进入 下面的
+  执行 greet
+  离开 下面的
+  离开 上面的
+```
+
+`@上面的 @下面的 def greet` 等于 `greet = 上面的(下面的(greet))`：离 `def` 最近的先套上，写在最上面的包在最外层，调用时最先进入、最后离开。
+
+回到开头的例子。`timed` 在外层时，它量的是 `retry` 的整个过程（三次尝试加两次等待）；在里层时，`retry` 每试一次就调用一次被 `timed` 包住的函数，`timed` 只量到单次尝试：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/stack_order.py" region="timed-retry"
+```
+
+```text title="运行输出"
+③ timed 在外层：上报 1 次，耗时 [2.1]
+③ timed 在里层：上报 3 次，耗时 [0.2, 0.2, 0.2]
+```
+
+两种顺序都有用：想知道「用户等了多久」，`timed` 放外层；想知道「每次请求多快、失败率多少」，放里层。要想清楚要的是哪个。
+
+### functools 里的其他工具
+
+[`functools`](https://docs.python.org/zh-cn/3/library/functools.html) 里还有几个常用的高阶函数。`partial` 预先填好一部分参数，类似 JavaScript 的 `bind`：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/functools_tour.py" region="partial"
+```
+
+`cache` 和 `lru_cache` 按参数缓存返回值，参数相同时直接返回上次的结果。`lru_cache(maxsize=…)` 限制缓存条目数，满了就淘汰最久没用的一条。`cache` 没有上限：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/functools_tour.py" region="cache"
+```
+
+`singledispatch` 按第一个参数的类型选择实现，JavaScript 里没有对应的东西，通常要手写 `typeof` 判断：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/functools_tour.py" region="singledispatch"
+```
+
+```text title="运行输出"
+[audit] login: {'user': 'u1'}
+  读取模板 summary
+CacheInfo(hits=1, misses=1, maxsize=None, currsize=1)
+你好、42、工具
+```
+
+`lru_cache` 用在方法上有个坑：`self` 也是参数，会成为缓存键的一部分。缓存挂在类的方法上，同一个实例用不同参数调用可以占多条。只要还有相关条目，缓存就会继续持有该实例：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/lru_method.py" region="leak"
+```
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/lru_method.py" region="fix"
+```
+
+```text title="运行输出"
+方法上的 lru_cache：删掉实例后它还在吗？True
+  缓存里的键数：1
+缓存放在模块级函数上：删掉实例后它还在吗？False
+```
+
+`weakref.ref` 是弱引用，不阻止对象被回收，用来观察对象还在不在。相关条目全部被淘汰，或用 `cache_clear()` 清空缓存后，缓存就会放开对实例的引用。实例持有连接或大块数据时，即使条目数有限，长时间留着也有成本。计算本来就不依赖实例时，把缓存放到模块级函数上。ruff 的规则 B019 会提示这种写法，示例里那一行是故意留下的。后面 3.15 讲缓存的上限和过期时还会回到 `lru_cache`。
+
+### 这两个装饰器只适用于普通函数
+
+练习里的 `timed`、`retry` 只能装饰普通的 `def` 函数。用在 `async def` 上会悄悄出错：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/async_trap.py" region="trap"
+```
+
+```text title="运行输出"
+  report：ask_model 用时 0.000 秒
+  拿到 '回复'
+```
+
+函数明明等了 0.2 秒，`timed` 报的却是 0。调用 `async def` 函数时，函数体还没执行就返回了，`timed` 量到的只是「创建」的时间；`retry` 同样接不到它后来抛出的异常。后面 3.9 的「协程对象不是 Promise：调用时不执行」会讲协程什么时候开始跑。下一节 3.4 要讲的生成器函数也有同样的问题。
+
+## 动手写
+
+练习在 `decorators.py` 里写 `timed` 和 `retry`，最后用它们组装 `make_model_caller`。文件开头定义了几个类型别名：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/starter/decorators.py" region="types"
+```
+
+- `type 名字 = …` 是 Python 3.12 起的类型别名写法，相当于 TS 的 `type`。
+- `Callable[[str, float], None]` 表示「接收 `str` 和 `float`、不返回值的函数」。`Callable[..., Any]` 表示任意参数、任意返回值的函数；`Any` 相当于 TS 的 `any`。用它标注装饰器，类型检查器就不知道被装饰的函数原来是什么签名了，3.5 会用 `ParamSpec` 解决这个问题。
+
+`timed` 和 `retry` 的签名、说明已经写好，函数体现在只是原样返回被装饰的函数。`make_model_caller` 已经把两个装饰器叠在一起用上了。先复制起始代码，判一次题：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.3" />
+
+```text title="判题输出（起始代码，节选）"
+没满足的要求（6 条）：
+  ✗ timed 用传入的 clock 计时，把函数名和耗时交给 report，函数出错时也上报
+  ✗ retry 遇到 on 里的异常（含子类）时用传入的 sleep 按 delays 等待再重试，成功就返回
+  ✗ 次数用完后抛出最后一次的异常，附注里写明共尝试了几次
+  ✗ 每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响
+  ✗ 装饰后的函数保留原函数的名字、说明和签名，__wrapped__ 指向原函数
+  ✗ make_model_caller：每次调用只上报一次耗时，包含全部重试和等待
+
+已满足的要求（3 条）：
+  ✓ 装饰函数和方法都可以，参数、返回值和异常原样传递
+  ✓ 不在 on 里的异常（包括 KeyboardInterrupt）不重试，立即原样抛出
+  ✓ retry 的参数只能按关键字传
+```
+
+已满足的三条是起始代码的副作用：原样返回原函数，参数、返回值自然原样传递，也自然不会重试；`retry` 的签名里已经写好了 `*`。判题用的时钟和 `sleep` 都是假的，不会真等。下面分四步改。
+
+### 第 1 步：timed，包一层
+
+用下面的代码替换整个 `timed` 函数。和起始代码比，签名和说明没变，只是把 `# 还没写` 和 `return lambda func: func` 两行换成了真正的实现：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/steps/step1/decorators.py" region="timed"
+```
+
+- `timed(report, clock=…)` 本身就带参数，所以是三层：`timed` 返回 `decorate`，`decorate` 返回 `wrapper`。
+- 计时用传进来的 `clock`，不直接调 `time.perf_counter()`：判题传入假时钟，才能精确检查耗时。
+- 练习里的 `clock` 和 `report` 都能正常返回。这个前提下，原函数成功或失败都会在 `finally` 里上报一次，随后原样交回返回值或异常。
+- `finally` 在返回或抛出之前执行。如果结束计时时的 `clock()` 或 `report(...)` 自己抛出异常，调用者收到的是这个新异常。
+
+再判一次题，9 条中满足 4 条，新满足的是「timed 用传入的 clock 计时，把函数名和耗时交给 report，函数出错时也上报」。
+
+### 第 2 步：retry，状态放在最里层
+
+用下面的代码替换整个 `retry` 函数，签名和说明同样没变：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/steps/step2/decorators.py" region="retry"
+```
+
+- 第一层检查参数并记住 `times`、`on` 这些配置；`times` 小于 1 时在定义时就报错，不等到调用。
+- `attempt` 放在 `wrapper` 里：每次调用从 1 开始数。放在 `decorate` 里，同一个函数的各次调用会共用它；放在最外层，被同一个 `retry(...)` 装饰的所有函数都共用它（图 1）。
+- `except on as error`：`except` 后面可以是一个异常类型的元组，元组里任意一个类型或它的子类都能接住。不在 `on` 里的异常不被接住，直接往外抛。`KeyboardInterrupt`（按 Ctrl+C）不是 `Exception` 的子类，`on=(Exception,)` 也接不住它，用户按下 Ctrl+C 能马上停下。
+- 次数用完时，`error.add_note(...)` 给异常加一条附注（Python 3.11 起），再用不带参数的 `raise` 把这个异常原样抛出。调用栈打印出来时，附注显示在最后一行之后；3.7 讲异常时还会用到它。
+- 还有重试次数时，`delays[min(attempt, len(delays)) - 1]` 取第 `attempt` 次失败后的等待时间，超出长度时取最后一个。`delays` 为空时直接再试，连 `sleep(0)` 也不用调用。
+
+再判一次题，9 条中满足 7 条。新满足的是：
+
+- retry 遇到 on 里的异常（含子类）时用传入的 sleep 按 delays 等待再重试，成功就返回
+- 次数用完后抛出最后一次的异常，附注里写明共尝试了几次
+- 每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响
+
+剩下两条，一条是名字和签名丢了：
+
+```text title="判题输出（第 2 步，节选）"
+  ✗ 装饰后的函数保留原函数的名字、说明和签名，__wrapped__ 指向原函数
+    说明：被 timed 装饰后的函数要带上原函数的名字、说明和签名，并能用 __wrapped__ 找到原函数：用 __name__ 的日志、help() 和按签名工作的库（如 FastAPI、pytest）靠这些认出它。给包装函数加上 @functools.wraps(func)
+    期望：__name__ 是 'rename_session'，说明、签名和原函数相同，__wrapped__ 是原函数
+    实际：__name__ 是 'wrapper'；__doc__ 是 None；签名是 (*args: Any, **kwargs: Any) -> Any；没有 __wrapped__，找不到原函数
+```
+
+### 第 3 步：用 functools.wraps 保留原函数的信息
+
+在文件开头的导入里加一行 `from functools import wraps`，再在 `timed` 和 `retry` 里的 `def wrapper(...)` 上面各加一行 `@wraps(func)`。改完的 `timed`：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/steps/step3/decorators.py" region="timed"
+```
+
+`wraps(func)` 本身也是一个带参数的装饰器，它返回的装饰器把 `func` 的信息复制到 `wrapper` 上。再判一次题，9 条中满足 8 条。
+
+### 第 4 步：叠加时把 timed 放在外层
+
+最后一条没满足的原因：
+
+```text title="判题输出（第 3 步，节选）"
+  ✗ make_model_caller：每次调用只上报一次耗时，包含全部重试和等待
+    说明：一次 call_model 调用应该只上报一次，耗时从第一次发送开始算到拿到回复，包括中间的等待。上报了好几次、每次只有一小段，说明 timed 包在了 retry 里面，只量到单次尝试：写在上面的装饰器在最外层
+    期望：上报 1 次，耗时 2.1 秒
+    实际：上报 3 次，耗时分别是 [0.2, 0.2, 0.2]
+```
+
+起始代码的 `make_model_caller` 是这样叠的：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/starter/decorators.py" region="make-model-caller"
+```
+
+`make_model_caller` 每次被调用都会重新定义 `call_model`，两个装饰器也就重新执行一遍，用的是这次传进来的 `send`、`report`、`clock`、`sleep`。判题正是靠它换上假的发送函数和假时钟。
+
+`@timed(...)` 写在 `@retry(...)` 下面，离 `def` 更近，先套上，处在里层。把这两行装饰器对调：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/solution/decorators.py" region="make-model-caller"
+```
+
+再判一次题，9 条全部满足，和参考答案（`pnpm lesson test 3.3 --solution`）的结果一致。外层的 `timed` 上报的名字是 `call_model`，这也要靠第 3 步：`retry` 的包装函数没用 `wraps` 时，`timed` 拿到的名字是 `wrapper`。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 原样传递；不在 on 里的不重试；只能按关键字传 | 3 / 9 |
+| 第 1 步 | timed 计时上报 | 4 / 9 |
+| 第 2 步 | 按 delays 重试；次数用完抛出最后一次；各次调用互不影响 | 7 / 9 |
+| 第 3 步 | 保留名字、说明和签名 | 8 / 9 |
+| 第 4 步 | 叠加时只上报一次总耗时 | 9 / 9 |
+
+### 看自己代码的运行效果
+
+<Command step={3} title="运行自己的代码" command="pnpm lesson demo 3.3 --mine" />
+
+示例分四幕：用真实时钟计时、重试成功、次数用完、叠加后的 `call_model`。演示里的等待是假的，只打印出来。下面是参考答案的第四幕：
+
+```text title="pnpm lesson demo 3.3 输出（参考答案，第四幕）"
+④ 叠加：make_model_caller 里的 call_model，前 2 次连接失败
+    第 1 次发送：ConnectionError
+    sleep(0.5)：等 0.5 秒再试（假时钟往后拨，不真等）
+    第 2 次发送：ConnectionError
+    sleep(1)：等 1 秒再试（假时钟往后拨，不真等）
+    第 3 次发送：成功
+    report：call_model 用时 2.10 秒
+    返回 '（对「你好」的回复）'
+    期望：只上报 1 次，耗时 2.10 秒（3 次发送各 0.2 秒，加上等待 0.5 秒和 1 秒）
+    call_model 的名字和签名：call_model(prompt: str) -> str
+```
+
+## 常见错误
+
+<Callout type="warning" title="日志里的函数名全是 wrapper，help() 看不到说明">
+  包装函数没有用 `functools.wraps`，名字、说明、签名都换成了 `wrapper` 的，按签名工作的库（FastAPI、pytest）也会认错参数。在每个 `def wrapper` 上面加 `@functools.wraps(func)`。
+</Callout>
+
+<Callout type="warning" title="第一次调用会重试，第二次调用一失败就直接抛出">
+  记次数的变量放在了 `decorate` 或最外层，再用 `nonlocal` 在 `wrapper` 里修改：它在定义时只创建一次，被之后所有的调用共享，第一次调用就把次数用完了。把它放进 `wrapper` 的函数体，每次调用重新开始数。
+</Callout>
+
+<Callout type="warning" title="@retry 那一行报 TypeError: retry() takes 0 positional arguments">
+  带参数的装饰器忘了写括号：`@retry` 等于 `fetch = retry(fetch)`，函数被当成了第一个参数。`retry` 的参数都是仅关键字参数，所以立刻报错；`timed` 的第一个参数是普通参数，`@timed` 不会报错，被装饰的函数却变成了返回函数的函数（`examples/forgot_parens.py`）。带参数的装饰器一定要写 `@名字(...)`。
+</Callout>
+
+<Callout type="warning" title="按了 Ctrl+C，程序还在一遍遍重试">
+  重试时接住了所有异常：照着 JavaScript 的 `catch (e)` 写成不带类型的 `except:`，或者 `except BaseException`。`KeyboardInterrupt` 也被当成失败去重试了，`on` 里没列的异常也一样。写成 `except on as error`，只接调用方列出的类型。
+</Callout>
+
+<Callout type="warning" title="循环里注册的几个回调，执行的都是最后一个">
+  循环里写的 `lambda` 或内部函数记住的是循环变量本身，调用时它已经是最后一个值了。用默认值 `lambda name=name: …` 或 `functools.partial(fn, name)` 在创建时把值存下来。ruff 的 B023 规则能发现这种写法。
+</Callout>
+
+<Callout type="warning" title="监控上每次请求都很快，用户却等了好几秒">
+  `timed` 叠在了 `retry` 里面，量的是单次尝试：重试三次就上报三次，每次都很短，等待的时间哪里都没算。装饰器从下往上套，写在上面的在外层；要量总耗时，把 `@timed(...)` 写在最上面。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`fs = [lambda: i for i in range(3)]`，然后 `print([f() for f in fs])`。输出是？"
+  options={['[0, 1, 2]', '[0, 0, 0]', '[2, 2, 2]', '报 NameError：调用时 i 已经不存在了']}
+  answer={3}
+  explanation="三个 lambda 记住的是同一个变量 i，调用时才读它，那时循环已经结束，i 是 2。认为输出 [0, 1, 2] 是按 JavaScript 的 let 推断的：JavaScript 每一轮新建一个绑定，Python 不会。推导式结束后 i 仍被闭包引用着，不会报 NameError。"
+/>
+
+<Quiz
+  type="single"
+  question="模块里有 `@log_calls` 装饰的函数 `f`，`log_calls` 的函数体开头有一行 print，它返回的 `wrapper` 里也有一行 print。导入这个模块后调用 `f()` 三次，两行 print 各打印几次？"
+  options={['log_calls 那行 1 次，wrapper 那行 3 次', '两行各 3 次', 'log_calls 那行 0 次（要调用 f 才执行），wrapper 那行 3 次', 'log_calls 那行 3 次，wrapper 那行 1 次']}
+  answer={1}
+  explanation="装饰器在定义函数时执行，导入模块时 def 就执行了，所以 log_calls 只执行一次；之后每次调用 f 调用的都是 wrapper。以为要等到调用 f 才执行装饰器，是把装饰器当成了每次调用时的拦截。"
+/>
+
+<Quiz
+  type="single"
+  question="`@retry(times=3, on=(ConnectionError,))` 写在上面，`@timed(report)` 写在下面，装饰同一个函数。这个函数前两次抛出 ConnectionError、第三次成功，clock 和 report 都正常返回。调用一次，report 被调用几次？"
+  options={['1 次，耗时包括三次尝试和中间的等待', '2 次，只有失败的两次上报', '0 次，被 retry 接住的异常让 timed 来不及上报', '3 次，每次尝试各上报一次']}
+  answer={4}
+  explanation="写在下面的 timed 离 def 更近，处在里层，retry 每尝试一次就调用一次被 timed 包住的函数；timed 的上报写在 finally 里，失败的尝试也会上报，所以一共 3 次。只上报 1 次是 timed 在外层时的结果。"
+/>
+
+<Quiz
+  type="single"
+  question="有人把 retry 里记次数的 `attempt = 1` 写在了 `decorate` 里、`wrapper` 外，在 `wrapper` 里用 `nonlocal attempt` 加一。`times=3`，被装饰的函数每次调用都是前两次失败、第三次成功。连续调用它两次，结果是？"
+  options={['两次都成功：每次调用重新执行 decorate，attempt 重新从 1 开始', '两次都失败：nonlocal 让 attempt 没法加一', '第一次成功；第二次第 1 次失败就抛出，因为 attempt 已经是 3 了', '定义函数时就报 UnboundLocalError']}
+  answer={3}
+  explanation="decorate 在定义时只执行一次，attempt 只有一份，被所有调用共享。第一次调用把它加到了 3，第二次调用第一次失败时就认为次数用完了。decorate 并不会在每次调用时重新执行，这是最容易想错的一点。"
+/>
+
+<Quiz
+  type="multi"
+  question="`retry(times=3, on=(ConnectionError,))` 装饰的函数分别抛出下面这些异常，哪些会被重试？"
+  options={['ConnectionResetError', 'TimeoutError', 'BrokenPipeError', 'KeyboardInterrupt']}
+  answer={[1, 3]}
+  explanation="except 接住列出的类型和它的子类。ConnectionResetError 和 BrokenPipeError 都是 ConnectionError 的子类，会重试。TimeoutError 是 OSError 的子类，和 ConnectionError 是兄弟关系，不会重试。KeyboardInterrupt 不是 Exception 的子类，更不在 on 里。"
+/>
+
+<Quiz
+  type="single"
+  question="装饰器把 `rename(session_id: str, title: str)` 换成 `def wrapper(*args, **kwargs)` 定义的包装函数。这个 wrapper 没有类型标注，也没有额外设置签名或 `__wrapped__`。对装饰后的 rename 调用 `inspect.signature`，得到的是？"
+  options={['(session_id: str, title: str)：inspect 会自己找到原函数', '(*args, **kwargs)', '抛出 ValueError：包装过的函数没有签名', '()：包装函数没有声明参数']}
+  answer={2}
+  explanation="这个 wrapper 没有 __wrapped__ 指向原函数，inspect.signature 就读它自己的参数 *args, **kwargs。functools.wraps 会设置 __wrapped__，让 inspect.signature 默认顺着它去读原函数的签名。"
+/>
+
+<Quiz
+  type="single"
+  question="`class Client` 的方法 `count(self, text)` 加了 `@functools.lru_cache(maxsize=1024)`。程序为每个请求新建一个 Client，用完就丢。运行一段时间后最可能出现什么？"
+  options={['每个实例有自己的缓存，实例被回收时缓存一起释放', 'maxsize 限制缓存只占 1024 字节，实例占的内存不受影响', 'lru_cache 不能用在方法上，定义类时就报错', '缓存最多留 1024 个条目，有条目的实例仍被引用']}
+  answer={4}
+  explanation="self 是缓存键的一部分，所有实例共用这个方法的缓存。maxsize 限制条目数，同一实例用不同 text 时可以占多条。该实例的条目全部被淘汰或清空后，缓存会放开引用。"
+/>
+
+## 练习
+
+在 `workspace/3.3/decorators.py` 里按「动手写」实现 `timed`、`retry`，并改好 `make_model_caller` 的叠加顺序。判题会检查 9 条要求：
+
+- timed 用传入的 clock 计时，把函数名和耗时交给 report，函数出错时也上报
+- 装饰函数和方法都可以，参数、返回值和异常原样传递
+- retry 遇到 on 里的异常（含子类）时用传入的 sleep 按 delays 等待再重试，成功就返回
+- 不在 on 里的异常（包括 KeyboardInterrupt）不重试，立即原样抛出
+- 次数用完后抛出最后一次的异常，附注里写明共尝试了几次
+- 每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响
+- retry 的参数只能按关键字传
+- 装饰后的函数保留原函数的名字、说明和签名，`__wrapped__` 指向原函数
+- make_model_caller：每次调用只上报一次耗时，包含全部重试和等待
+
+附注里的总尝试次数包含第一次调用。用独立的阿拉伯数字、中文数字或英文数词写出实际次数即可，例如「总尝试次数：3」「总共试了三次」或「All three attempts failed.」。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.3" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.3" />
+
+<Note>判题不通过时，输出会先列出没满足的要求，再逐条给出说明、期望值和实际值，原因相同的几条会合并成一条。代码一运行就出错时，开头会先指出错误和出错的文件、行号，先修好它。通过后用 `pnpm lesson demo 3.3 --mine` 对照参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `retry` 加一个参数 `jitter: Callable[[float], float] | None = None`：有值时，实际等待的秒数是 `jitter(delays[...])`，比如传 `lambda d: random.uniform(0, d)`。随机抖动的原因见 2.13 的「重试：指数退避加抖动」。想一想：判题为什么能在不改测试的情况下继续通过？
+2. 把 `timed` 改成支持 `@timed` 和 `@timed(report=上报函数)`。没传 `report` 时打印到标准错误。这两种模式里，唯一的位置参数留给被装饰的函数，`report` 用关键字传。如果写成 `@timed(上报函数)`，传入的也是一个可调用对象，光看它能不能调用，分不出是哪种用途。
+
+## 小结
+
+- 参数有五种形式：`/` 之前仅位置，`*` 之后仅关键字，`*args`、`**kwargs` 收多余的参数。传错名字立即报 `TypeError`，带了 `**kwargs` 时例外。
+- 默认值在定义函数时求值一次。
+- 闭包记住的是变量，不是值。循环里创建的闭包调用时读到的都是最后一个值；用默认值或 `partial` 在创建时存下来。
+- 装饰器在定义函数时执行一次，返回的包装函数在每次调用时执行。带参数的装饰器有三层，状态放在哪层，就被哪个范围共享；每次调用独立的状态放在最里层。
+- `functools.wraps` 复制原函数的名字、说明，并设置 `__wrapped__`，`inspect.signature` 和按签名工作的库靠它找到原函数的签名。
+- 叠加时离 `def` 最近的先套上，写在最上面的在最外层、调用时最先执行。
+- 方法上的 `lru_cache` 会持有仍有缓存条目的实例。`partial` 预填参数，`singledispatch` 按类型选实现。
+- 同步的装饰器量不到 `async def` 和生成器函数真正的执行过程。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Python 教程：定义函数（参数的各种形式）', href: 'https://docs.python.org/zh-cn/3/tutorial/controlflow.html#more-on-defining-functions' },
+    { title: 'Python 术语表：decorator', href: 'https://docs.python.org/zh-cn/3/glossary.html#term-decorator' },
+    { title: 'Python 语言参考：函数定义（装饰器的求值顺序）', href: 'https://docs.python.org/zh-cn/3/reference/compound_stmts.html#function-definitions' },
+    { title: 'Python 文档：functools', href: 'https://docs.python.org/zh-cn/3/library/functools.html' },
+    { title: 'Python 文档：inspect.signature', href: 'https://docs.python.org/zh-cn/3/library/inspect.html#inspect.signature' },
+    { title: 'Python 文档：BaseException.add_note', href: 'https://docs.python.org/zh-cn/3/builtins/exceptions.html#BaseException.add_note' },
+    { title: 'Python 文档：异常层次结构', href: 'https://docs.python.org/zh-cn/3/builtins/exceptions.html#exception-hierarchy' },
+    { title: 'Python FAQ：为什么在循环里定义的 lambda 都返回相同的值', href: 'https://docs.python.org/zh-cn/3/faq/programming.html#why-do-lambdas-defined-in-a-loop-with-different-values-all-return-the-same-result' },
+    { title: 'Ruff 规则：B023 function-uses-loop-variable', href: 'https://docs.astral.sh/ruff/rules/function-uses-loop-variable/' },
+    { title: 'Ruff 规则：B019 cached-instance-method', href: 'https://docs.astral.sh/ruff/rules/cached-instance-method/' },
+    { title: 'React 旧版文档：高阶组件（包装显示名称）', href: 'https://legacy.reactjs.org/docs/higher-order-components.html' },
+    { title: 'TC39：装饰器提案', href: 'https://github.com/tc39/proposal-decorators' },
+  ]}
+/>

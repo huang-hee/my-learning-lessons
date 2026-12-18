@@ -21,12 +21,25 @@ describe('第 8 步 鉴权', () => {
   it.each(ENDPOINTS)(
     '%s %s 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer',
     async (method, path) => {
-      const response = await fixture()
-        .api.as(null)
-        .request(method, path, method === 'POST' ? { body: { input: '你好' } } : {});
+      const api = fixture().api.as(null);
+      const response = await api.request(
+        method,
+        path,
+        method === 'POST' ? { body: { input: '你好' } } : {},
+      );
       expectStatus(response, 401);
       expect((response.body as { error: { code: string } }).error.code).toBe('unauthorized');
       expect(response.headers.get('www-authenticate')).toMatch(/^Bearer\b/);
+
+      if (method === 'POST' && path === '/v1/runs') {
+        const malformed = await api.request(method, path, {
+          rawBody: '{"input":',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        expectStatus(malformed, 401, '创建任务应在解析 JSON 前鉴权');
+        expect((malformed.body as { error: { code: string } }).error.code).toBe('unauthorized');
+        expect(malformed.headers.get('www-authenticate')).toMatch(/^Bearer\b/);
+      }
     },
   );
 

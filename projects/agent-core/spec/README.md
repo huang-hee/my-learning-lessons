@@ -150,7 +150,7 @@
 
 - `user`：每个任务的 `input`，在创建任务时写入。
 - `assistant`：模型每次回复里非空的文字，`id` 与该回复的 `message.completed` 事件里的 `message_id` 相同。
-- `tool`：每个工具调用的结果，`tool_call_id`、`tool_name` 与事件里的 `call_id`、`name` 相同；`content` 是交给模型的工具结果原文（见 [5.3](#53-工具结果)）。
+- `tool`：每个工具调用的结果。`tool_call_id`、`tool_name` 必填，与 `tool.requested` 的 `call_id`、`name` 相同。模型未提供工具名时，`tool_name` 是空字符串。`content` 是交给模型的工具结果原文（见 [5.3](#53-工具结果)）。
 
 ## 5. 执行
 
@@ -184,10 +184,11 @@ queued → running ⇄ waiting_approval → completed / failed / cancelled
 
 每个工具调用的处理：
 
-1. 写入 `tool.requested`。`call_id` 由服务生成，不使用模型给的 id。参数不是合法 JSON 时 `arguments` 为 null、`raw_arguments` 为原文。
+1. 写入 `tool.requested`。`call_id` 由服务生成，不使用模型给的 id。`name` 是必填字符串，模型未提供工具名时写空字符串。参数不是合法 JSON 对象时，`arguments` 为 null、`raw_arguments` 为原文。
 2. 依次检查，失败时写入 `tool.failed`，把错误作为工具结果，**任务继续**：
-   - 参数不是合法 JSON 或不符合参数 Schema：`invalid_tool_arguments`；
-   - 工具不存在：`unknown_tool`。
+   - 参数不是合法 JSON 对象，错误码为 `invalid_tool_arguments`。
+   - 工具不存在（包括工具名为空字符串），错误码为 `unknown_tool`。
+   - 参数不符合该工具的参数 Schema，错误码为 `invalid_tool_arguments`。
 3. 需要确认的工具（`save_note`）：写入 `tool.approval_required`，任务进入 `waiting_approval`，等待决定。
    - `reject`：`tool.approval_resolved` 之后写入 `tool.failed`（`tool_rejected`），任务继续。
    - `approve`：用最终参数执行。
@@ -317,7 +318,7 @@ data: {"seq":3,…}
 
 - 逐行读取 `data: …`，遇到 `data: [DONE]` 结束；没收到它连接就断开算 `llm_stream_interrupted`。
 - 文字取 `choices[0].delta.content`，按到达顺序拼接。
-- 工具调用取 `choices[0].delta.tool_calls[]`，**按 `index` 拼接**：`id`、`function.name` 只保证出现在该调用的第一片，`function.arguments` 可能被切成任意多片，要全部拼起来再解析。
+- 工具调用取 `choices[0].delta.tool_calls[]`，**按 `index` 拼接**：`id` 只保证出现在该调用的第一片。`function.name` 可能只在第一片出现，也可能始终缺失。`function.arguments` 可能被切成任意多片，要全部拼起来再解析。
 - 忽略不认识的字段（如 `obfuscation`、`system_fingerprint`）；`choices` 为空数组的分片（用量分片）不是错误。
 
 下一步请求时，把上一步的回复作为 `assistant` 消息（带 `tool_calls`），每个工具结果作为 `role: "tool"` 消息（`tool_call_id` 为模型给的 id，`content` 见 [5.3](#53-工具结果)）一起发给模型。

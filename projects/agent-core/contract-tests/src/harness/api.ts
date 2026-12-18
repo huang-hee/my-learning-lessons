@@ -239,6 +239,10 @@ export class Api {
     const stuck = this.queuedWatchdog(runId);
     let run = await this.getRun(runId);
     while (!predicate(run)) {
+      // 终态之后不会再有状态变化或新事件，等满超时反而会掩盖任务失败的原因。
+      if (TERMINAL_STATUSES.includes(run.status)) {
+        throw new Error(`等待的条件尚未满足，任务已经结束：${JSON.stringify(run)}`);
+      }
       const reason = run.status === 'queued' ? await stuck() : undefined;
       if (reason !== undefined) throw new Error(`${reason}：${JSON.stringify(run)}`);
       if (Date.now() > deadline) {

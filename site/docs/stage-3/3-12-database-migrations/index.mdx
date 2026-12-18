@@ -1,0 +1,312 @@
+---
+lesson: '3.12'
+language: python
+goals:
+  - 说清异步会话、数据库事务和连接池各自的生命周期
+  - 写出稳定分页和批量获取最后一条消息的查询
+  - 写出一次请求内统一提交或回滚的仓储调用
+  - 判断一次添加字段的迁移能否让旧代码继续写入
+prerequisites:
+  - '2.9'
+  - '2.11'
+  - '3.10'
+---
+
+## 为什么需要
+
+[3.10 的会话服务](../3-10-fastapi/)把记录放在进程内存里。启动两个进程，同一用户从第一个进程创建会话，第二个进程查不到。换成 PostgreSQL，两个进程才有共同的数据来源。
+
+存得下来之后还有一个问题。一个请求先建会话，再保存第一条消息。如果建会话时就提交，保存消息失败也撤不回前一步，用户会看见一个空会话。打开本节示例，第②幕模拟第二步失败，并用另一次正常完成的请求作对照。失败请求在第一步建的会话会回滚，正常完成的请求会留下记录。
+
+<Command title="运行参考答案" command="pnpm lesson demo 3.12" />
+
+```text title="运行输出（节选）"
+② 两次写入共用一个事务
+模拟第二步失败
+成功请求的写入是否还在：True
+失败请求的第一步写入是否还在：False
+```
+
+本节把原来的仓储协议接到 PostgreSQL，写一条兼容旧程序的迁移。后面的 [3.13 后台任务与队列](../3-13-background-jobs/)会用到事务划分工作的思路。[3.18 实战](../3-18-agent-core-python/)用 SQLite，也要决定哪些写入必须一起成功。
+
+## 原理
+
+### 应用持有连接池，请求持有会话
+
+[2.9](../../stage-2/2-9-sql-postgresql/)已经用过连接池。可以把池理解成一排可借用的数据库连接。应用启动时创建一个 SQLAlchemy `AsyncEngine`，里面有与 PostgreSQL 通信的驱动和连接池。每个请求用 `async_sessionmaker` 造一个 `AsyncSession`，像为这次请求开一张工作单，执行 SQL 时才从池里借连接。这里的会话是**数据库操作对象**，代码中的 `ChatSession` 是用户的**聊天记录**。
+
+<Figure
+  name="stage-3/3-12-database-migrations/request-lifecycle"
+  alt="三行分别是请求、事务和池中连接。请求先创建 AsyncSession，第一次执行 SQL 才开启数据库事务并借连接。离开请求时正常提交或出错回滚，随后归还连接。"
+  caption="图 1　请求、数据库事务与连接的生命周期"
+/>
+
+Node 的 `pg.Pool` 用 `max` 控制连接上限。SQLAlchemy 的 `pool_size` 控制池保留的连接数，`max_overflow` 控制繁忙时可临时增加的数量。比如 `pool_size=5, max_overflow=2`，一个进程最多同时借出 7 条连接，归还后池里最多保留 5 条，池满后再归还的连接会关闭。达到上限时，新借用者先排队，超过 `pool_timeout` 就报超时。
+
+一个 `AsyncSession` 里有事务状态和待写入的对象。两个同时执行的请求共享它，A 回滚时会影响 B。连接池可以共享，每个并发任务各拿一个数据库会话。同一个事务内的两次仓储操作依次 `await`。
+
+### ORM 会跟踪对象，所以字段读取也可能发 SQL
+
+[2.11](../../stage-2/2-11-orm-migrations/)里，Drizzle 的查询返回一组行，修改某行的 JS 对象不会自动更新数据库。SQLAlchemy 的 Core 也能按表和列拼 SQL。ORM 在这之上多了对象跟踪。
+
+- **工作单元**记录新建、修改和删除的 ORM 对象。`add()` 把对象登记进去，`flush()` 把待执行的 SQL 发给数据库，数据库此时就能报主键冲突。只有执行 `commit`，另一个事务才看得到这些写入。
+- **身份映射**在一个会话里按主键复用 ORM 对象。重复查同一行，可以拿到同一个 Python 对象。第二条 `select` 仍可能发 SQL，身份映射关心返回哪一个对象。`get()` 找到已加载且未过期的对象时可以直接返回。
+
+下面的演示先在查询中故意允许懒加载。懒加载会等代码第一次读取关系属性时再发 SQL，普通属性读取没有 `await`，所以一到数据库 I/O 就会报错。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/dev/demo.py" region="load"
+```
+
+```text title="运行输出（节选）"
+③ ORM 对象怎样读
+同一会话的主键命中同一个对象：True
+直接读取未加载的关系：MissingGreenlet
+selectinload 和 joinedload 读到的消息数：1、1
+提交并关闭会话之后：对象身份
+```
+
+`MissingGreenlet` 的意思是当前调用点没有进入异步 ORM 的 I/O 上下文。驱动也可能把它包装进 `StatementError`，演示取出底层原因来打印。模型把关系设为 `lazy="raise"`，误读时会当场报错。需要关系数据时，就把读取写进可以 `await` 的查询。
+
+- `selectinload` 先取这一页会话，再用一条带 `IN` 的查询成批取这页的消息。父记录很多时加载器可以分批。
+- `joinedload` 一条查询做联接。有三条消息的会话会占三行。读取一对多集合时，用 `.unique()` 按对象身份去重。
+
+这两种写法会取关系里的消息集合。首页只需要最后一条消息，可以把「每个会话的最后一条」放在查询里，让数据库在返回前就挑出来。这样 Python 不用把整份聊天记录读进内存，也不会有「先查一页会话，再对每行单独查一次」的 N+1 问题。
+
+提交也会影响加载状态。默认提交后字段过期，后续访问可能重新查库。会话关掉之后连重新加载的上下文都没了。异步会话用 `expire_on_commit=False` 保留已经加载的值，访问没有加载过的关系仍需要显式查询。想看别的事务已经提交的新值时，用 `await db.refresh(row)` 主动重新读。
+
+### 旧程序还能写，添加字段才算兼容
+
+[2.11](../../stage-2/2-11-orm-migrations/)的先扩展再收缩也适用于 Alembic。发版时旧程序还在跑，直接新增一个没有数据库默认值的必填列，即使新程序会传值，旧程序的 `INSERT` 还是会失败。
+
+让 PostgreSQL 给 `archived` 填 `false`。已有的会话有了归档状态，旧语句省略该列也能继续写：
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/dev/demo.py" region="old_writer"
+```
+
+```text title="运行输出（节选）"
+④ 旧版写法不传 archived
+ses_legacy_before：archived=False
+ses_legacy_after：archived=False
+```
+
+`default=` 是 SQLAlchemy 这边补的值，旧程序可能用原生 SQL。这里需要 `server_default=`，默认值由 PostgreSQL 持有。只要旧 SQL 能省略 `archived`，PostgreSQL 就会补默认值。本课的旧写法显式列出列名，避免依赖表的列顺序。省略列名时，PostgreSQL 会按表定义的顺序匹配提供的值。本课的 `archived` 加在末尾，因此旧 SQL 只给前五列的值也能写入。要收缩结构，例如删除旧字段，等旧程序都不再读写它之后再做。
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 3.12`。这四步只改 `workspace/3.12` 里的文件。每做完一步，从仓库根目录跑 `pnpm lesson test 3.12`。示例和判题使用练习用的临时数据库，服务来源可用 `pnpm lesson doctor 3.12` 查看。起始代码能运行，还没有满足任何一条判题要求。
+
+### 第 1 步：映射已有的表，创建异步引擎
+
+已有的 `migrations/versions/0001_baseline.py` 沿用 2.9 的两张表。整体替换 `models.py`，依次放入下面三段。继承 `DeclarativeBase` 的类提供表结构的注册入口，`Mapped[类型]` 标注 Python 里读到的字段类型，`mapped_column()` 决定实际列怎么存。三个 ID 列沿用 PostgreSQL 的 `C` 排序规则，保证本课的 ASCII ID 次序与内存版相同。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step1/models.py" region="imports"
+```
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step1/models.py" region="sessions"
+```
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step1/models.py" region="messages"
+```
+
+接着替换 `database.py` 中从开头到 `Database.__init__` 最后一行的内容，保留 `request` 和 `close`。有的服务给 `postgres://` 地址，先正名为 `postgresql://`，再用 `make_url()` 解析并显式选择 `postgresql+psycopg`。修改 URL 对象能保留原密码转义及查询参数。这个驱动名传给 `create_async_engine()` 时选异步实现，迁移里的 `create_engine()` 使用同步实现。Windows 上 psycopg 的异步驱动要求不用 Proactor 事件循环，本课示例给 `asyncio.run` 传了 `SelectorEventLoop`。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step1/database.py" region="setup"
+```
+
+判题应满足 **1/9** 条，可以连上 PostgreSQL 并读取两个表对应的模型。
+
+### 第 2 步：实现仓储协议和最近活跃列表
+
+整体替换 `postgres_repository.py`。前两段从文件左边顶格粘贴。第一段放导入和转换函数，第二段定义 `PostgresSessionRepository`。第三到第五段是类方法，粘贴后把整段各向右缩进 4 个空格，让每段开头的 `async def` 都与第二段的 `async def create` 对齐。`ChatSession` 和 `ChatMessage` 是业务层用的值，`SessionRow` 和 `MessageRow` 是会话跟踪的数据库对象。读取时在仓储里做转换，库里即使按其他时区返回时间，业务拿到的仍是 UTC。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step2/postgres_repository.py" region="mappings"
+```
+
+`create` 和后面的 `add_message` 用 `flush()` 让 PostgreSQL 立刻检查主键和外键。仓储把提交留给调用方。`rename` 用 `UPDATE ... RETURNING` 一次拿到受影响的 ID，省去先查后改。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step2/postgres_repository.py" region="sessions"
+```
+
+普通列表用 `(updated_at, id)` 降序。严格小于上一页游标，才会跳过上一页最后一项，又保留其他更新时间相同的会话。标题、归属和游标格式的请求校验仍在 3.10 的服务层，仓储按用户做列表，`get` 依照协议只按 ID 查。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step2/postgres_repository.py" region="paging"
+```
+
+消息列表用 `(created_at, id)` 升序。添加消息只写消息表。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step2/postgres_repository.py" region="messages"
+```
+
+模型已经明示，不能从未加载的关系直接读取历史。下面的声明会在误取 `row.messages` 时及时报错。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step2/models.py" lines="29-29"
+```
+
+最近活跃列表是额外的查询。子查询用外层会话 ID 取最后一条消息的 ID。外连接保留没有消息的会话。`coalesce` 在有消息时拿最后一条消息的时间，否则拿会话的更新时间。一条 SQL 同时返回会话和消息，时间相同用 ID 决定次序。按最近活跃时间排好再取前 `limit` 条，原本排在普通列表后面的会话刚收到消息时也能进入榜单。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step2/postgres_repository.py" region="latest"
+```
+
+判题应满足 **5/9** 条。最近活跃列表最多两次查询，这里的写法只用一次，不依赖列表里有几项。运行 `pnpm lesson demo 3.12 --mine`，第②幕两项检查都会显示 `False`，因为此时还没实现请求结束后的提交。第①幕应按这个顺序显示：
+
+```text title="运行输出（节选）"
+① 会话与消息
+ses_replied：你好
+ses_newer：无消息
+```
+
+### 第 3 步：让一次请求持有自己的事务
+
+上一步的 `request` 只打开会话，正常结束也不会自行提交。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step2/database.py" lines="28-31"
+```
+
+在 `database.py` 里先用下面第一段替换开头到 `Database.__init__`。它更新会话工厂，让已加载的字段在提交后可以继续读取。再用第二段替换类里的 `request` 和 `close`。把复制的整段向右缩进 4 个空格，让 `@asynccontextmanager`、`async def request` 和 `async def close` 都与 `def __init__` 对齐。工厂的 `begin()` 进入时创建一个会话和事务边界，正常退出提交，有异常就回滚，最后关闭会话。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step3/database.py" region="setup"
+```
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step3/database.py" region="request"
+```
+
+调用者在 `async with database.request()` 里用同一个会话建仓储。异常由外面处理，事务边界才能看见失败。接回 3.10 的 HTTP 服务时，应用的 lifespan 管 `Database` 的开关。在请求处理路径里开事务并在构造成功响应之前退出事务。把 `AsyncSession` 或持有它的仓储挂在应用里会让并发请求共用状态。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/dev/demo.py" region="atomic"
+```
+
+判题应满足 **8/9** 条。运行 `pnpm lesson demo 3.12 --mine`，看第②幕的两行检查。正常完成的请求会留下写入，失败的请求会撤销写入。
+
+```text title="运行输出（节选）"
+成功请求的写入是否还在：True
+失败请求的第一步写入是否还在：False
+```
+
+第③幕末尾应当读到已提交记录的标题：
+
+```text title="运行输出（节选）"
+提交并关闭会话之后：对象身份
+```
+
+### 第 4 步：添加归档标记的兼容迁移
+
+上一步的模型有更新时间和消息关系，当前还没有归档字段。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step3/models.py" lines="28-29"
+```
+
+整体替换 `models.py` 的导入和 `Base` 部分，再替换 `SessionRow`。保留 `MessageRow`。模型新增的 `Mapped[bool]` 对应数据库里的布尔列，`server_default=false()` 把默认值写入列定义。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step4/models.py" region="imports"
+```
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step4/models.py" region="sessions"
+```
+
+新建 `migrations/versions/0002_archived.py`。现成的 `migrations/env.py` 已经把 `Base.metadata` 交给 Alembic。迁移文件要声明上一条版本号，升级加列，降级只移除本次添加的列。已有的 `0001_baseline.py` 留作独立的历史步骤。
+
+```python file="../../../../lessons/stage-3/3-12-database-migrations/examples/steps/step4/migrations/versions/0002_archived.py" lines="1-17"
+```
+
+判题应满足 **9/9** 条。它会把空库升到最新，也会从有数据的旧库升级并跑旧写入语句。再用 `alembic check` 对照现有结构和模型，最后降回基线和空库。升级到最新和降回基线后，判题还会读回已有消息，并用 SQL 验证数据库仍然拒绝不合法的消息角色和找不到所属会话的消息。自动生成和 `check` 的差异识别都有限，例如本课的配置不会检查消息角色的 `CHECK` 约束。比如把 `title` 改名为 `label` 时，自动生成通常只看得到一列消失、一列出现。那份脚本可能删除原本的标题，得在执行前审查并改成正确的改名操作。兼容性还要靠跑旧代码验证。降级会删除归档列和这一列里的值，判题使用的是临时库。
+
+## 常见错误
+
+- **翻到下一页又看到上一页最后一项。** 游标比较写成了 `<=`。用严格的 `<` 比较更新时间和 ID 的组合，并让查询排序使用同一组键。
+- **列表里多一项会话，就多一次数据库查询。** 在循环里查询该会话的最后一条消息会变成 N+1。把取最后一条消息并排序的工作交给成批查询。
+- **第二次写入失败，第一次写入已经留下。** 仓储方法内部提交了第一笔写入。把提交挪到请求的事务块结束处。如果请求能成功返回但新连接查不到数据，也要检查有没有漏提交。
+- **并发的另一个请求失败后，成功请求的数据也没留下。** 两项请求共用同一个 ORM 会话或事务。应用复用会话工厂，每项请求各创建一个会话。
+- **提交之后读标题报 `DetachedInstanceError`。** 默认提交使字段过期，会话关闭后无法再读库。给异步会话工厂设置 `expire_on_commit=False`，仓储继续只交付已经构造好的业务值。
+- **升级后旧代码新增会话失败。** 新列设了 `NOT NULL`，只在新 ORM 模型的 Python 层填值。迁移必须给列加数据库默认值，省略列的旧 SQL 才能继续工作。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="一个请求先调用 create 再调用 add_message。后者抛出异常，要求新会话也消失。提交放在哪里？"
+  options={['create 发出 INSERT 后马上提交', '外层请求事务正常退出时统一提交', '两次都成功后分别提交两次连接', '请求启动时提交，再依次执行两个写入']}
+  answer={2}
+  explanation="两次写入应该使用同一事务。create 里的 flush 会执行 INSERT 并检查约束。它还没提交，后续异常可以回滚全部写入。"
+/>
+
+<Quiz
+  type="single"
+  question="同一个 AsyncSession 已加载主键 ses_a 的 SessionRow，字段尚未过期。再调用 get 查同一个主键，会怎样？"
+  options={['可以直接返回同一个对象', '一定会创建新的 ORM 对象', '需要和相邻查询重新做一次联接', '自动复制行数据，返回字典']}
+  answer={1}
+  explanation="身份映射会复用这个会话里已加载的对象。新建 Python 对象是常见误解，get 在这一条件下连 SQL 都可以省掉。"
+/>
+
+<Quiz
+  type="single"
+  question="一页会话只展示最后一条消息。消息量相差悬殊时，哪个查询策略只返回真正需要的消息？"
+  options={['每行开一个查询并全部并行执行', '用 selectinload 读取这一页的全部消息', '先按每个会话在 SQL 中选出最后一条', '先 joinedload 整份历史，再在 Python 中取末条']}
+  answer={3}
+  explanation="只需要最后一条时，可以在 SQL 中分组选择或用关联子查询截断。selectinload 可以避免 N+1，却会加载整个关系集合。"
+/>
+
+<Quiz
+  type="single"
+  question="已加载普通字段的 ORM 对象，提交时保留了字段。关闭会话后首次读一个从未加载的 messages 关系，会怎样？"
+  options={['messages 会自动返回空列表', '连接池会为这个对象新建会话', '保留普通字段的设置也会预取消息', '未加载的关系仍不能在这里直接读取']}
+  answer={4}
+  explanation="expire_on_commit=False 只保留之前读到的值。未加载的消息需要事先显式加载，会话关闭后属性读取不会自己找新会话。"
+/>
+
+<Quiz
+  type="multi"
+  question="新版本给 sessions 增加 archived。旧进程仍用明确的列名写入会话，且省略 archived。哪些做法可以用于验证兼容性？"
+  options={['只检查 Python 类型有没有写 bool', '用旧的 INSERT 在升级后的临时库写一条记录', '查升级前留下的记录是否得到预期的默认值', '仅检查一次新版本是否能连接数据库']}
+  answer={[2, 3]}
+  explanation="执行旧写入检查真实写入路径，已有记录也要能在升级后读到预期值。只看类型或连接是否成功无法证明数据库会补齐新列。"
+/>
+
+<Quiz
+  type="single"
+  question="一页最后一项是时间 T、ID ses_z。下一页还应包含时间 T、ID ses_A 的会话，且不能重复上一页的最后一项。哪个过滤条件可行？"
+  options={['只比较时间 updated_at < T', '按 (updated_at, id) 严格小于 (T, ses_z) 比较', '按 (updated_at, id) 小于或等于 (T, ses_z) 比较', '只找 ID 和时间都严格小于上一项的会话']}
+  answer={2}
+  explanation="元组比较优先看时间，时间相同才看 ID。只比较时间会漏掉 ses_A，小于或等于会带回 ses_z。"
+/>
+
+## 练习
+
+在 `workspace/3.12` 实现 PostgreSQL 仓储、请求事务和迁移，满足以下九条。
+
+- 用异步引擎连上 PostgreSQL 并映射会话与消息表
+- 创建、读取和改名符合会话仓储协议
+- 按用户隔离列表并越过游标继续稳定分页
+- 消息按时间和 ID 升序且写消息不改变会话时间
+- 最近活跃列表带最后一条消息且最多查询两次
+- 请求成功才提交，出错回滚整次请求并归还连接
+- 两个并发请求各自持有会话，失败互不影响
+- 提交并关闭会话后仍能直接读取已加载字段
+- 迁移与模型一致，保留旧写入口并能逐级降回空库
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.12" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.12" />
+
+## 小结
+
+- `AsyncEngine` 持有连接池。`AsyncSession` 收集一次请求里的数据库操作，负责把它们放进同一事务。
+- `flush()` 发出待写入的 SQL，事务提交之后结果才对其他事务生效。
+- 异步代码把加载关系字段的动作放进显式查询。列表只需要最后一条消息时，SQL 可以直接挑出这一行。
+- 模型描述当前的表结构。迁移脚本记录数据库怎样走到当前结构。旧写入在临时库实际跑通，才能证实这条写入路径的兼容性。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'SQLAlchemy：AsyncSession、并发任务和隐式 I/O', href: 'https://docs.sqlalchemy.org/en/21/orm/extensions/asyncio.html' },
+    { title: 'SQLAlchemy：关系预加载与去重', href: 'https://docs.sqlalchemy.org/en/21/orm/queryguide/relationships.html' },
+    { title: 'SQLAlchemy：连接池参数', href: 'https://docs.sqlalchemy.org/en/21/core/pooling.html' },
+    { title: 'SQLAlchemy：PostgreSQL 的 psycopg 方言', href: 'https://docs.sqlalchemy.org/en/21/dialects/postgresql.html' },
+    { title: 'psycopg：异步连接和 Windows 事件循环', href: 'https://www.psycopg.org/psycopg3/docs/advanced/async.html' },
+    { title: 'Alembic：自动生成与 alembic check 的识别范围', href: 'https://alembic.sqlalchemy.org/en/latest/autogenerate.html' },
+    { title: 'PostgreSQL：INSERT 的列顺序与默认值', href: 'https://www.postgresql.org/docs/current/sql-insert.html' },
+    { title: 'PostgreSQL：给已有表添加列', href: 'https://www.postgresql.org/docs/current/ddl-alter.html' },
+  ]}
+/>

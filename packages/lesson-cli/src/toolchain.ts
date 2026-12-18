@@ -86,6 +86,7 @@ export function compareVersions(a: string, b: string): number {
 }
 
 export interface CheckToolOptions {
+  env?: NodeJS.ProcessEnv;
   /** 覆盖最低版本，如 Node 的要求来自根 package.json 的 engines */
   minVersions?: Partial<Record<Tool, string>>;
   /** Python 课程目录：用 uv 按它的 pyproject.toml 查找可用的 Python */
@@ -117,26 +118,49 @@ function checkPython(options: CheckToolOptions): ToolCheck {
       : requiredPythonVersion(options.pythonProject));
 
   if (options.pythonProject !== undefined) {
-    const found = spawnSync(
-      'uv',
-      ['python', 'find', '--project', options.pythonProject, '--show-version'],
-      { encoding: 'utf8', timeout: 15_000, windowsHide: true },
-    );
+    // uv run 从 UV_PYTHON 读请求；uv python find 只认位置参数。
+    const env = options.env ?? process.env;
+    const request = env['UV_PYTHON'];
+    const args = ['python', 'find', '--project', options.pythonProject, '--show-version'];
+    if (request) args.push('--', request);
+    const found = spawnSync('uv', args, {
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+      windowsHide: true,
+    });
     if (found.error === undefined && found.status === 0) {
-      return { ...base, ok: true, version: found.stdout.trim() };
+      const version = found.stdout.trim();
+      const number = extractVersion(version);
+      if (
+        minVersion !== undefined &&
+        number !== undefined &&
+        compareVersions(number, minVersion) < 0
+      ) {
+        return {
+          ...base,
+          ok: false,
+          version,
+          problem: `版本 ${version} 太低，需要 ${minVersion} 或更高`,
+        };
+      }
+      return { ...base, ok: true, version };
     }
-    const hasUv = spawnSync('uv', ['--version'], { timeout: 15_000, windowsHide: true });
+    const hasUv = spawnSync('uv', ['--version'], { env, timeout: 15_000, windowsHide: true });
     if (hasUv.error === undefined && hasUv.status === 0) {
       const want = minVersion === undefined ? '' : ` ${minVersion} 或更高版本的`;
       return {
         ...base,
         ok: true,
-        warning: `本机还没有${want} Python，第一次运行时 uv 会自动下载`,
+        warning: request
+          ? 'uv 尚未找到 UV_PYTHON 指定的解释器，运行时会按这个设置查找或下载'
+          : `本机还没有${want} Python，第一次运行时 uv 会自动下载`,
       };
     }
   }
 
   const system = checkTool('python', {
+    ...(options.env === undefined ? {} : { env: options.env }),
     minVersions: minVersion === undefined ? {} : { python: minVersion },
   });
   return system;
@@ -150,7 +174,12 @@ export function checkTool(tool: Tool, options: CheckToolOptions = {}): ToolCheck
   const base = { tool, label: spec.label, installUrl: spec.installUrl };
 
   for (const [file, ...args] of spec.candidates) {
-    const result = spawnSync(file!, args, { encoding: 'utf8', timeout: 15_000, windowsHide: true });
+    const result = spawnSync(file!, args, {
+      env: options.env,
+      encoding: 'utf8',
+      timeout: 15_000,
+      windowsHide: true,
+    });
     if (result.error !== undefined || result.status !== 0) continue;
     const version = extractVersion(`${result.stdout}\n${result.stderr}`);
     if (

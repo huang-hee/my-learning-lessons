@@ -107,13 +107,19 @@ class TestEventBus:
             bus.publish(event("a", 1))
             assert await second.next() == event("a", 1)
 
-    async def test_slow_subscriber_is_closed_after_backlog(self) -> None:
+    async def test_slow_subscriber_needs_replay_after_overflow(self) -> None:
         bus = EventBus()
         with bus.subscribe("a") as slow:
-            for seq in range(1, SUBSCRIPTION_LIMIT + 5):
+            for seq in range(1, SUBSCRIPTION_LIMIT + 1):
                 bus.publish(event("a", seq))
-            received = [await slow.next() for _ in range(SUBSCRIPTION_LIMIT)]
-            assert [item.seq for item in received if item] == list(range(1, SUBSCRIPTION_LIMIT + 1))
+            assert not slow.needs_replay
+
+            bus.publish(event("a", SUBSCRIPTION_LIMIT + 1))
+            assert slow.needs_replay
+            assert await slow.next() is None
+
+            bus.close()
+            assert not slow.needs_replay
             assert await slow.next() is None
 
     async def test_subscribe_after_close_ends_immediately(self) -> None:

@@ -349,6 +349,17 @@ describe('各场景', () => {
     expect(toolCallsOf(chunks)[0]?.function.name).toBe('get_weather');
   });
 
+  it('missing-tool-name：工具调用的所有分片都省略 function.name', async () => {
+    const { chunks, done } = await stream([user('[[scenario:missing-tool-name]]')], {
+      stream_options: { include_usage: true },
+    });
+    for (const call of toolCallsOf(chunks)) expect(call.function).not.toHaveProperty('name');
+    expect(argumentsOf(chunks)).toBe('{}');
+    expect(chunks.at(-1)?.usage?.completion_tokens).toBe(2);
+    expect(finishReasonOf(chunks)).toBe('tool_calls');
+    expect(done).toBe(true);
+  });
+
   it('tool-error：calculator 计算 1/0', async () => {
     const { chunks } = await stream([user('[[scenario:tool-error]]')]);
     expect(argumentsOf(chunks)).toBe('{"expression":"1/0"}');

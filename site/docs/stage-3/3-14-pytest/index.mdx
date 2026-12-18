@@ -1,0 +1,315 @@
+---
+lesson: '3.14'
+language: python
+goals:
+  - 说清夹具的作用域和依赖关系，写出能在断言失败后释放资源的夹具
+  - 写出带边界输入的参数化测试，并检查异常类型和错误字段
+  - 写出每条测试独享仓储的异步测试，用固定时钟和编号验证翻页
+  - 判断该从服务、ASGI 请求还是外部 HTTP 替身入手验证故障
+prerequisites:
+  - '2.18'
+  - '3.10'
+---
+
+## 为什么需要
+
+Alice 打开会话列表，看见了 Bob 的会话。你的测试也调用了列表，但只用 Alice 的密钥创建了一条会话，再断言列表里有它。即使服务删掉归属筛选，这个测试也会通过。要让错误显形，测试里得同时放进两个用户的数据，再核对完整结果。
+
+这节给 [3.10 的会话服务](../3-10-fastapi/)补测试，分别从标题规则、异步服务、HTTP 入口下手。沿用 [2.18 的判法](../../stage-2/2-18-server-testing/)，让同一份测试先在正确实现上通过，然后每次只换掉一个行为。例如把列表的归属筛选删掉，看看哪条测试会失败。3.18 的 Python 实战还会用到这种从 HTTP 请求核对契约的写法。
+
+## 原理
+
+### 夹具负责准备数据和收尾
+
+夹具（fixture）是给测试准备依赖的函数。Vitest 可以用 `beforeEach` 往外层变量里放一个客户端。pytest 的测试直接在参数中写 `client`，pytest 会找到同名夹具，把返回值交给测试。夹具也能声明参数，因此客户端可以依赖已启动的应用。
+
+示例先启动应用。`yield app` 把应用交给依赖它的夹具，函数停在这里。后面轮到它收尾时，才走出 `async with`，关闭应用。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_fixture_order.py" region="app"
+```
+
+`client` 参数写着 `ready_app`，所以它要等应用先启动。测试结束后，pytest 先继续执行 `client` 的 `yield` 后面的部分，最后继续执行 `ready_app`。即使测试断言失败，已经成功 `yield` 的夹具也会收尾。某个夹具在 `yield` 前抛错时，它的 `yield` 后半段不会运行，所以资源一拿到就交给 `with` 或 `try/finally` 管。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_fixture_order.py" region="client"
+```
+
+<Figure
+  name="stage-3/3-14-pytest/fixture-order"
+  alt="ready_app 启动应用并交给 client，client 交给 test_health。测试结束后按相反顺序收尾，先关闭 client，再退出应用的 lifespan。断言失败也会清理已经就绪的夹具。"
+  caption="图 1　测试用到的夹具先准备、后收尾"
+/>
+
+在课程目录 `lessons/stage-3/3-14-pytest` 运行：
+
+```bash
+uv run --locked pytest -o "pythonpath=starter ." -q -s examples/playground/test_fixture_order.py
+```
+
+```text title="运行输出（节选）"
+启动 app
+创建 client
+运行测试
+.关闭 client
+关闭 app
+```
+
+前面的点是 pytest 打印的通过标记。`-s` 让 `print` 的输出直接显示。夹具默认是 `scope="function"`，每条测试各准备一次，包括参数化生成的每一组用例。把内存仓储改为 `scope="module"` 后，同文件内上一条测试创建的会话还会留着。适合复用的是只读配置。会被改动的仓储、计数器和客户端可以每条测试新建。夹具放进同目录的 `conftest.py`，该目录及子目录的测试就能按参数名使用。
+
+### 同一个判断换几组输入
+
+`@pytest.mark.parametrize` 把多组输入展开成可单独运行的测试。标题按去掉首尾空白后的长度计算。成功组要有普通标题、去空白、1 字和 60 字。失败组要有纯空白和 61 字。只测「很长的一段」抓不住把上限误写成 61 的错误。
+
+pytest 会在导入它收集的测试模块时改写 `assert`。例如 `assert clean_title(raw) == expected` 失败时会显示比较值，类似 Vitest 的 `expect(value).toBe(expected)`，代码里直接写 Python 的等式就够了。普通辅助模块里的 `assert` 默认没有同样的改写。异常得用 `pytest.raises` 限定预期类型，再从 `caught.value` 检查业务字段，否则抛错的原因可能和预期无关。第 1 步会写完整的参数化用例。
+
+### 异步资源跟着事件循环走
+
+[3.9](../3-9-asyncio/) 已经演示过，调用一个 `async def` 只会拿到协程对象。pytest-asyncio 在事件循环中运行标了 `@pytest.mark.asyncio` 的测试，测试里再 `await` 服务方法。练习使用严格模式，异步夹具写 `@pytest_asyncio.fixture`。Vitest 会等待测试函数返回的 Promise，pytest 的异步测试由插件接手。
+
+夹具的 `scope` 决定**复用几条测试**，事件循环的 `loop_scope` 决定**在哪一圈事件循环里运行**。练习给测试和夹具都配置了函数级事件循环，每条测试有自己的循环。若要复用建在事件循环里的连接池，夹具作用域和循环作用域都要考虑。循环的作用域至少和异步夹具的缓存作用域一样大，使用绑定了循环的资源时，创建它和使用它还得在同一个循环里。练习通过新建应用、仓储和客户端回避跨循环复用。
+
+### 替身应该换在哪一层
+
+先看代码接收的东西。3.10 的服务已经接收时钟和编号生成器，测试可以直接传固定值。假时钟让两条会话拿到同一个毫秒，再用编号决定顺序。因此写翻页用例时可以强制出现「同毫秒」的边界，无需等时间流逝。固定时钟并不需要改系统时间。
+
+外部参数没有入口时，可以用 `monkeypatch` 临时替换名字。下面的 `snapshot.py` 已经执行了 `from examples.playground.clock import read_time`，所以保存时查找的是 `snapshot.read_time`。替换 `clock.read_time` 不会改动已经绑定到 `snapshot` 的名字。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/snapshot.py" lines="1-9"
+```
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_snapshot.py" lines="1-19"
+```
+
+`monkeypatch` 会在测试结束时恢复替换。`tmp_path` 给每条测试一个独立的 `Path`，同名文件也写在不同目录。`caplog` 捕获日志，可断言日志内容，`at_level` 临时让目标记录器的 INFO 也被捕获。这个用例同时检查写入的时间和保存日志。
+
+还有两类 HTTP 边界。应用内部的 FastAPI 依赖可以用 `app.dependency_overrides` 换，例如让指定仓储接到写入。键用路由依赖的原函数，用完在 `finally` 清掉。要测试鉴权时，让真实中间件读请求头。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_transports.py" region="override"
+```
+
+服务要往外发请求时，可以用 `httpx.MockTransport` 检查请求并当场返回一个响应。这个示例让外部接口直接返回 503。如果要测连接超时的异常分支，可以让替身抛出对应的 HTTPX 异常。请求自己的 FastAPI 时用 `ASGITransport`，它会把请求交给真实应用运行路由。这个 transport 不负责应用的启动和关闭，所以夹具显式进入应用的 `lifespan`。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_transports.py" region="outbound"
+```
+
+在课程目录运行这些示例：
+
+```bash
+uv run --locked pytest -o "pythonpath=starter ." -q examples/playground/test_snapshot.py examples/playground/test_transports.py
+```
+
+## 动手写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.14" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.14" />
+
+练习目录是 `workspace/3.14/`。`session_app/` 是 3.10 会话服务的独立副本。`specs/` 是你的测试目录，起始代码里只有一个查普通标题的测试。判题把 `specs/` 拷贝到临时目录，用课程提供的服务和 pytest 配置分别运行正确实现和各个错误实现。每条测试在正确实现上都必须实际通过。失败、跳过、收集或夹具错误以及 XFAIL（预期失败）、XPASS（意外通过）都会拦住这一关。
+
+判题在同一个临时目录连续跑两次，再换到新目录试倒序、固定乱序和最多三个轮转起点。轮转时把抽中的测试移到最前，完整执行剩下的测试。这样能抽查共享状态的依赖。要确认某一条能独立执行，可以用下文的单条运行命令。
+
+```text title="判题输出（起始代码，节选）"
+已满足的要求（2 条）：
+  ✓ 测试在正确的实现上全部通过
+  ✓ 测试换顺序且连续运行仍然通过
+```
+
+每一步都可以在练习目录先跑自己的测试。用课程的虚拟环境，测试入口仍然从练习目录找：
+
+```bash
+uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q
+```
+
+### 第 1 步：给标题准备边界输入
+
+用下面的完整代码替换 `specs/test_title.py`。保留普通标题的测试，再加两组参数。成功组比较返回字符串。失败组先检查 `ApiError`，再检查状态码和错误字段。`ids` 为各组参数起名字，失败时 pytest 会显示是哪一组。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/steps/step1/specs/test_title.py" lines="1-25"
+```
+
+在仓库根目录重新判题，9 条中满足 4 条。新满足：
+
+- 能发现标题保留首尾空白
+- 能发现标题长度边界或错误字段有误
+
+### 第 2 步：用两个用户和两页数据测异步服务
+
+新建 `specs/test_listing.py`，依次写入下面两段。函数级的 `service` 夹具每次创建新的仓储和编号迭代器。两条测试都从同一个时刻和编号 `ses_a` 开始。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/steps/step2/specs/test_listing.py" region="fixture"
+```
+
+第一条创建 Alice 和 Bob 的会话，然后只列 Alice 的。比较整个编号列表，才会在多出 Bob 的记录时失败。第二条给同一账号创建两条会话，每页只取一条。两条的时间相同，编号大的先出。拿第一页的游标查第二页，断言第二页恰好是另一条、游标已经结束。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/steps/step2/specs/test_listing.py" region="cases"
+```
+
+重新判题，9 条中满足 6 条。新满足：
+
+- 能发现列表混入其他用户的会话
+- 能发现翻页重复或末页仍返回游标
+
+### 第 3 步：从 HTTP 入口测鉴权和响应
+
+新建 `specs/test_http.py`，按顺序写入下面四段。夹具先创建应用，再同时管理应用生命周期和客户端。退出时，客户端先关闭，应用再释放仓储。这里在 `base_url` 用的是测试地址，请求交给 `ASGITransport` 处理。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/solution/specs/test_http.py" region="fixture"
+```
+
+先发一个没带密钥的列表请求，检查 401、认证提示和业务错误码。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/solution/specs/test_http.py" region="auth"
+```
+
+再用 Alice 创建，用 Bob 读取。把前置写入和目标请求都放在当前测试内。Bob 的密钥有效，访问别人的会话应得到 404。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/solution/specs/test_http.py" region="ownership"
+```
+
+最后比较新建会话的完整响应，包括固定时间、编号和允许公开的字段。仅检查某几个字段存在，发现不了额外冒出来的 `owner_id`。
+
+```python file="../../../../lessons/stage-3/3-14-pytest/solution/specs/test_http.py" region="fields"
+```
+
+重新判题，9 条全部满足。新满足：
+
+- 能发现未带密钥也可以访问会话接口
+- 能发现可以读取其他用户的会话
+- 能发现响应体公开了会话的归属字段
+
+### 定位单条失败
+
+判题的「实际」一行会指出出问题的阶段和测试，例如「夹具准备失败」。在仓库根目录运行 `pnpm lesson test 3.14 --verbose` 可看详细堆栈。若只想重跑某条测试，把报出的 `文件路径::测试名` 传给 pytest。
+
+下面在练习目录执行。练习配置已登记 `http` 标记，`-m http` 只选 HTTP 测试。`--lf` 重跑上次失败的测试。没有已知失败时默认跑全部。`-k` 按测试名等信息匹配。
+
+```bash
+uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q -m http
+uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q --lf
+uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q -k cursor
+uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q specs/test_listing.py::test_list_cursor_moves_past_last_row
+uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q --cov=session_app --cov-report=term-missing
+```
+
+最后一条由 pytest-cov 标出没执行的行。回到 [2.18](../../stage-2/2-18-server-testing/#覆盖率说明什么不说明什么) 的结论，一行执行过，只能说明测试经过了那里。要发现响应多了字段，还得断言完整响应。
+
+## 常见错误
+
+### 正序通过，倒序时却找不到会话
+
+把创建会话和检查会话拆到两条测试，让后一条依赖前一条写的数据。反过来执行，读到的仓储还是空的。把数据准备移进当前测试或函数级夹具。
+
+### 纯空白失败了，61 字却没人发现
+
+把两种无效标题的调用都塞进一个 `pytest.raises`。第一句一抛错，Python 就走出整个 `with`，第二句没运行。把两种输入参数化，让 pytest 各执行一次。
+
+### 两次查询成功，第二页还是第一页
+
+只断言两个请求有结果，没比较会话编号。使用第一页返回的游标，单独检查第二页的编号和最后的空游标。
+
+### 本地显示通过，测试却没执行异步服务
+
+在同步测试里调用异步方法，却只断言返回值存在。那个返回值是协程对象。给异步测试加 `@pytest.mark.asyncio`，用 `await` 等结果，再断言具体字段。练习还把未等待的协程警告设为错误。
+
+### 接口返回 201，响应体却多了私有字段
+
+只查状态码，没检查 JSON。`201` 说明创建成功，完整响应的比较还会发现新增字段、字段改名和时间格式变化。
+
+### 总在固定时间的断言上失败
+
+把替身打到了定义它的 `clock` 上，但 `snapshot` 早已把名字导入自己的模块。改成替换 `snapshot.read_time`。在替身示例改错这一处，固定时间的断言会显示实际写入的当前时间。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="test_health(client) 使用 client，client(ready_app) 再使用 ready_app。两个夹具都成功 yield 后，test_health 的断言失败。接下来哪条成立？"
+  options={['ready_app 先关闭应用，client 再关闭客户端', 'client 先关闭客户端，ready_app 再关闭应用', '两个夹具都留到当前模块结束时再关闭', '测试失败会跳过两个 yield 后面的代码']}
+  answer={2}
+  explanation="依赖先准备，收尾顺序反过来。client 依赖应用，所以应用最后关。测试体抛出断言错误后，已经 yield 的这两个夹具都会收尾。"
+/>
+
+<Quiz
+  type="single"
+  question="异步客户端在一个事件循环创建，两个测试各用函数级循环，夹具把同一个客户端交给两个测试。如果客户端内部复用了绑定创建者循环的连接，最容易出什么问题？"
+  options={['共享客户端会让两个测试自动切换到创建者循环，不影响连接', 'pytest 会把第二次请求改成同步调用，连接会被重新创建', '函数级循环会清空服务器的仓储，第二次读取返回空列表', '后一个测试使用连接时可能遇到循环不匹配或已关闭']}
+  answer={4}
+  explanation="夹具可以返回同一个对象，但对象内部的连接可能绑定创建它的循环。pytest 不会替你切换连接的循环，用函数级夹具重新创建资源可避免这里的共享。"
+/>
+
+<Quiz
+  type="single"
+  question="测试在一个 with pytest.raises(ApiError) 里先调用纯空白标题，再调用 61 字标题。第一个调用正确抛错，第二个错误实现却允许 61 字。这个测试会怎样？"
+  options={['通过，第二个调用被跳过', '失败，第二个调用未抛出异常', '失败，with 需要两次调用都抛出同一种异常才算通过', '跳过，因为 pytest.raises 不支持在块里写多次调用']}
+  answer={1}
+  explanation="第一次抛错就退出了整个 with，pytest.raises 记录这次预期异常。用参数化让两个输入分别执行，第二个测试才能发现错误。"
+/>
+
+<Quiz
+  type="multi"
+  question="要检查读取别人的会话时得到 404，哪些操作能够让测试经过真实的会话鉴权和路由？"
+  options={['分别用 Alice 与 Bob 的有效密钥发创建、读取请求', '替换客户端的 get，使它直接返回预设的 404', '用 ASGITransport 让请求进入应用，显式开启 lifespan', '直接调用仓储的 get，再根据仓储返回值推断 HTTP 状态码']}
+  answer={[1, 3]}
+  explanation="两个有效身份让请求经过鉴权后在归属检查处产生结果。ASGITransport 发给真实应用。预制 404 没走服务，直接调仓储也跳过鉴权和 HTTP 路由。"
+/>
+
+<Quiz
+  type="single"
+  question="snapshot.py 在模块顶层执行 from clock import read_time，并且函数体里直接调用 read_time()。模块都已经导入后，要把读取时间固定住，替换哪个名字？"
+  options={['clock.read_time，因为它是原始定义，所有导入者仍会实时从 clock 读取', 'datetime.datetime，因为模块导入时 pytest 会重新绑定全部时间函数', 'snapshot.read_time，因为调用时从 snapshot 模块查找', 'test_snapshot.read_time，因为从测试文件发起调用就会使用测试的全局名字']}
+  answer={3}
+  explanation="from import 已经把当时的对象绑定到 snapshot.read_time。后面单改 clock.read_time 不会替换这个绑定。"
+/>
+
+<Quiz
+  type="single"
+  question="标题规则、列表和 HTTP 测试在正确实现上通过。换到翻页错误的实现后，夹具连接服务就报错，任何测试都没发出翻页请求。这一轮能说明什么？"
+  options={['已经抓到翻页错误，因为不管哪里报错，结果都是红色', '还没有证据证明抓到翻页错误，要让用例完整运行并比较第二页', '说明游标解析有错，因为正确实现不会让夹具报错', '说明测试完全无用，需要删掉所有其他已通过的测试']}
+  answer={2}
+  explanation="夹具报错时没有执行翻页操作。要确认测试能识别错误，需要看到原来通过的用例真的走到翻页行为并失败。"
+/>
+
+## 练习
+
+在 `workspace/3.14/specs/` 内补齐测试。判题检查 9 条：
+
+- 测试在正确的实现上全部通过
+- 测试换顺序且连续运行仍然通过
+- 能发现标题保留首尾空白
+- 能发现标题长度边界或错误字段有误
+- 能发现列表混入其他用户的会话
+- 能发现翻页重复或末页仍返回游标
+- 能发现未带密钥也可以访问会话接口
+- 能发现可以读取其他用户的会话
+- 能发现响应体公开了会话的归属字段
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.14" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.14" />
+
+<Command step={3} title="看测试抓住了什么" command="pnpm lesson demo 3.14 --mine" />
+
+省略 `--mine` 可以看参考答案如何抓住代表性的错误。下面一幕说明翻页测试在错误实现上失败：
+
+```text title="运行输出（参考答案，第 ⑥ 幕）"
+⑥ 错误的实现：翻页重复返回上一页的会话
+   ✗ specs/test_listing.py::test_list_cursor_moves_past_last_row
+   → 测试发现了这个错误
+```
+
+选做：给 HTTP 用例加「带错密钥发列表请求」，检查 401、认证提示和错误码。再考虑如果客户端忘了发送密钥，前端应该如何区分登录失败和会话不存在。
+
+## 小结
+
+- 夹具用参数声明依赖，适当缩小作用域，让每条测试各自准备和清理。
+- 参数化让每个边界分别执行。异常用 `pytest.raises`，成功结果用普通 `assert`。
+- 固定时钟和编号可以构造精确边界。测试真实 HTTP 路由用 ASGI 客户端，换掉外部 HTTP 调用用 MockTransport。
+- 正确实现必须通过，错误实现需要在预期行为处失败。只看到红色或高覆盖率都不能证明测到了目标。
+
+## 延伸阅读
+
+- [pytest 夹具、作用域与清理](https://docs.pytest.org/en/stable/how-to/fixtures.html)
+- [pytest 参数化](https://docs.pytest.org/en/stable/how-to/parametrize.html)
+- [pytest-asyncio 的运行模式与事件循环](https://pytest-asyncio.readthedocs.io/en/stable/concepts.html)
+- [FastAPI 异步测试](https://fastapi.tiangolo.com/advanced/async-tests/)
+- [FastAPI 替换测试依赖](https://fastapi.tiangolo.com/advanced/testing-dependencies/)
+- [HTTPX Transports](https://www.python-httpx.org/advanced/transports/)

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, inject, onTestFinished } from 'vitest';
+import { afterAll, afterEach, beforeAll, inject, type TestContext } from 'vitest';
 import { Api, cancelCreatedRuns, type Run, type RunEvent } from './api.ts';
 import { readEvents, readUntilClosed } from './events.ts';
 import { startTarget, type Target, type TargetOptions } from './target.ts';
@@ -33,7 +33,10 @@ export function useTarget(options: TargetOptions = {}): () => TargetFixture {
  * 在用例里启动一个实例（重启类用例用），用例结束时无论成败都停止它，
  * 不留到测试进程退出时才清理。
  */
-export async function startForThisTest(options: TargetOptions = {}): Promise<TargetFixture> {
+export async function startForThisTest(
+  onTestFinished: TestContext['onTestFinished'],
+  options: TargetOptions = {},
+): Promise<TargetFixture> {
   const target = await startTarget(options);
   onTestFinished(() => target.stop());
   return { target, api: new Api(target.baseUrl) };

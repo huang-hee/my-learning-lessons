@@ -1,0 +1,418 @@
+---
+lesson: '3.10'
+language: python
+goals:
+  - 说清 Uvicorn、ASGI、Starlette 和 FastAPI 在一次 HTTP 请求里各管什么
+  - 写出带请求校验和公开响应模型的会话路由，并统一错误格式
+  - 写出能替换仓储的应用工厂，判断资源该由 lifespan 还是请求依赖收尾
+  - 判断鉴权要在哪一层执行，以及同步阻塞调用该放在哪里
+prerequisites:
+  - '2.8'
+  - '3.4'
+  - '3.9'
+---
+
+## 为什么需要
+
+前端向会话服务发了一个缺密钥、又不是合法 JSON 的请求。它应该先收到 401。换上正确密钥之后，服务才检查请求体，返回 400 和错误字段。假如把鉴权随手写进 FastAPI 路由的 `Depends`，同一条坏请求就可能先收到参数错误。
+
+这节课把 [2.8 的会话接口](../../stage-2/2-8-validation-errors/) 搬到 Python。先用 `pnpm lesson demo 3.10` 看完成后的行为。脚本只在进程内发请求，不会占用端口。
+
+```text title="运行输出"
+第 1 幕：公开健康检查，受保护接口先鉴权
+健康检查 200，缺密钥的坏 JSON 401
+第 2 幕：创建会话，对外只列出公开字段
+创建 201
+标题 第一份资料，字段 created_at、id、title、updated_at
+自己查询 200，别人查询 404
+第 3 幕：统一错误和请求编号
+参数错误 400，请求编号 demo-request
+方法未注册 404
+```
+
+3.12 会换掉这里的内存仓储，路由的请求和响应契约可以照用。3.14 会用这个服务形状练习测试。
+
+## 原理
+
+### 从网络连接到业务函数
+
+<Figure
+  name="stage-3/3-10-fastapi/request-layers"
+  alt="Uvicorn 接收 HTTP 后把 ASGI 事件交给应用。Starlette 的中间件先赋请求编号、再鉴权。通过后 FastAPI 匹配路由、校验参数并注入依赖，处理函数调用会话服务和仓储。"
+  caption="图 1　一次会话请求经过的层"
+/>
+
+- **Uvicorn** 是服务器进程，负责监听端口、解析 HTTP，并把应用发出的响应事件转回网络数据。可以把这部分和 Fastify 底下的 Node HTTP 服务对照着看。
+- **ASGI** 是服务器与 Python 应用之间的调用约定。应用拿到 `scope`（协议类型、路径、请求头等信息）以及 `receive`、`send` 两个异步调用。服务器可以用多个事件交付请求体和断开信号，应用也可分多次发送响应。它的前身 **WSGI** 以同步调用和返回可迭代响应为中心，可以流式发送 HTTP 响应，但接口里没有接收、发送 WebSocket 帧的约定。 [ASGI 简介](https://asgi.readthedocs.io/en/latest/introduction.html)
+- **Starlette** 在 ASGI 之上提供路由、中间件、请求和响应对象。FastAPI 在这套 HTTP 基础上加了依赖解析、Pydantic 校验与 OpenAPI 描述。用 Fastify 写服务时，经常会在插件里注册路由和钩子。这里用 `include_router` 组合路由，用 ASGI 中间件拦截进入应用的请求。路由前缀不会自动限定中间件范围，中间件要自己判断路径。 [FastAPI 的中间件](https://fastapi.tiangolo.com/tutorial/middleware/)
+
+图的主线只画了请求进入方向。回程中，中间件可以拦截 `http.response.start` 并写响应头。这次请求收到 200、401 还是 404，客户端都能用同一个请求编号查找日志。
+
+### 标注决定请求从哪里来，模型决定哪些字段能出去
+
+在 Fastify 中，常见做法是给路由挂独立的 JSON Schema。在 FastAPI 中，处理函数的参数名、标注和 `Query` 等元数据共同决定输入来源，Pydantic 负责校验。路径中的 `{session_id}` 对应同名参数，`limit` 从查询字符串取值，`body: TitleBody` 读取 JSON 请求体。下面是后面会写的模型。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/models.py" region="models"
+
+```
+
+`Annotated[int, Query(ge=1, le=100)]` 给 `int` 加了 FastAPI 能读取的元数据。URL 中的 `limit=1` 是字符串，校验后交给处理函数的是整数。请求体则启用严格模式，只接受字符串标题，`extra="forbid"` 会拒绝额外字段。标题要先去首尾空白再数长度，这个业务要求放在现成的 `SessionService` 里，换成其他入口时仍适用。
+
+普通 Python 函数的类型标注只提供信息。是框架读取这里的标注，才会执行校验并生成 OpenAPI 描述。对输出也一样。给路由声明 `response_model=SessionBody` 后，FastAPI 用模型校验并筛选处理函数返回的普通数据，即使内部字典包含 `owner_id`，它也不会出现在 JSON 里。直接返回 `JSONResponse` 会绕过这一步，所以后面只给错误处理器直接构造响应。 [FastAPI 的响应模型](https://fastapi.tiangolo.com/tutorial/response-model/)
+
+### Depends 把请求需要的对象传进来
+
+可以把 `Depends` 理解为框架帮你调用的参数工厂。处理函数需要 `Sessions`，FastAPI 就先解析它的 `get_service`，再沿参数查到 `get_repository`。依赖可以像 Fastify 的装饰器一样提供公共对象，但解析和缓存发生在每次请求里。两次请求都要找仓储时，依赖分别被调用。这节课两次拿到同一个仓储，是因为它们都从同一个应用实例的 `app.state` 里取。
+
+运行下面的示例。同一次请求里，两个参数使用相同的依赖和默认配置，`borrowed` 只执行一次。第二次请求重新执行它。
+
+```bash
+cd lessons/stage-3/3-10-fastapi
+uv run python -m examples.dependency_lifetime
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/dependency_lifetime.py" region="dependency"
+
+```
+
+```text title="运行输出"
+借出
+运行处理函数
+归还
+{'same': True}
+借出
+运行处理函数
+归还
+{'same': True}
+```
+
+带 `yield` 的请求依赖可以在前面获取资源，在 `finally` 里还回去，默认在响应发完后收尾。若声明 `Depends(..., scope="function")`，收尾提前到处理函数返回后、响应发送前。上面的客户端只在一次调用结束后打印结果，单看打印顺序区分不了这两个 scope。要让请求中的内容流继续使用资源，必须保持依赖活到流结束。 [FastAPI 的 yield 依赖与 scope](https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/)
+
+而应用级仓储由 `lifespan` 管理。它在实例启动时获取一次，在停机时释放。将来如果换成数据库，可以让应用级资源持有连接池，把某一次操作用的连接或事务放到更窄的范围里。记法是看谁复用资源，复用整个应用就让应用负责，用完一个请求就释放就让请求负责。 [FastAPI 的 lifespan](https://fastapi.tiangolo.com/advanced/events/)
+
+### 鉴权要早于读取请求体
+
+路由声明了请求体时，FastAPI 会在匹配到路由后读取它，随后解析 `Depends` 并校验参数。坏 JSON 可以在依赖执行前中断，完全没有匹配到路由也不会执行路由依赖。前两步的结果可以用这个练习复现：在第二步前，缺密钥的坏 JSON 没有得到 401。
+
+这里用中间件保证 `/api` 及其子路径先过认证。它在读取请求头时不调用 `receive`。只有鉴权成功才把真实用户编号写到 `scope["state"]`，让内层从 `Request.state` 读出来。这样仍可用 `Depends` 注入身份，鉴权的时间点由中间件决定。服务层拿到用户编号后还要判断会话的归属，登录成功和拥有某条会话是两次不同的检查。
+
+### def 和 async def 把处理函数放到不同位置
+
+如果请求 A 在 `async def` 里执行同步设备读取，此时即使 B 只问健康状态，事件循环也可能等 A 的同步函数回来才执行 B。复用 [3.9 对阻塞调用的判断](../3-9-asyncio/)：先看函数返回前是否会阻住当前线程。
+
+普通 `def` 路由会由 FastAPI 放到线程池执行。本节 `/api/probe` 调用的设备函数只有同步接口，用普通 `def` 处理函数即可。会话接口要 `await` 仓储操作，用 `async def`。框架只替它自己调用的同步处理函数和同步依赖安排线程。若你在 `async def` 中直接调用同步辅助函数，Python 会在当前线程执行；需要保留异步处理函数时，可以按 3.9 的写法把那一段交给 `asyncio.to_thread`。 [FastAPI 的异步执行细节](https://fastapi.tiangolo.com/async/#technical-details)
+
+### 无端口也能测 HTTP，启动和关闭要显式触发
+
+示例用 `httpx.ASGITransport` 在进程内直接调用 FastAPI 的 ASGI 应用，请求仍经过中间件、路由与校验。传输层不会发送 ASGI 启停事件。用 `app.router.lifespan_context(app)` 进入本课应用的生命周期，再创建客户端。代码里没有启停事件协议的测试目标，因此这种方式就够了。要验证实际 ASGI 启停协商或网络行为，可以另用真实服务器。
+
+测试 500 时要设 `raise_app_exceptions=False`。Starlette 写完 500 响应后仍会抛出原异常，方便服务器或测试工具记录它。HTTPX 默认把这个异常带回测试代码，关闭该选项才能取到响应并核对错误体。 [HTTPX 的 ASGI transport](https://www.python-httpx.org/advanced/transports/#asgi-transport)
+
+## 动手写
+
+在仓库根目录启动练习。编辑 `workspace/3.10` 下看到的文件，运行 `pnpm lesson test 3.10` 仍从仓库根目录开始。
+
+```bash
+pnpm lesson start 3.10
+pnpm lesson test 3.10
+```
+
+起始代码的 `/healthz` 已可用，创建会话还是 501，判题满足 0 条。`domain.py`、`cursor.py`、`session_repository.py` 和 `session_service.py` 已实现领域行为，按 [2.7 的分层](../../stage-2/2-7-layering-di/) 保留。你要写的是把这几层接进 FastAPI 的代码。
+
+### 第一步：把仓储接到应用和会话路由
+
+先改 `app.py`。替换顶部的导入和整个 `create_app`，保留文件底部供本机演示的 `app = create_app(...)`。原先的仓储在构造应用时直接创建，这里改成由调用方提供一个能获取和释放资源的异步上下文管理器。默认获取内存仓储，测试可以传其他实现。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step1/app.py" region="factory-imports"
+
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step1/app.py" region="factory"
+
+```
+
+`get_repository` 和 `get_service` 已在 `web/deps.py` 中。前者通过请求定位应用，再取出当前实例的仓储。后者用这个仓储、时钟和编号生成器组装服务。两个应用可以同时运行，每个应用管理自己的资源。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/deps.py" region="repository"
+
+```
+
+把 `web/models.py` 的内容替换成下面两个代码块，给请求、响应和页大小声明模型。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/models.py" region="models-imports"
+
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/models.py" region="models"
+
+```
+
+接着替换 `web/routes.py` 从导入到 `def blocking_status` **之前**的内容，保留后面的 `blocking_status` 和 `probe`。创建时用 201，查询和修改成功时用默认的 200。创建和改名都用 `TitleBody` 拒绝额外字段。改名只刷新 `updated_at`，`created_at` 仍是最初的创建时间。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step1/web/routes.py" region="route-imports"
+
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step1/web/routes.py" region="session-data"
+
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step1/web/routes.py" region="other-routes"
+
+```
+
+列表由服务多取一条，再决定是否生成游标。举例说，`limit=2` 时查到三条，就只返回前两条，以第二条的时间和编号生成游标。下一页按时间和编号的组合做严格小于比较，既不会重复第二条，也不会丢掉时间相同、编号更小的会话。游标按毫秒精度编码，写入仓储的时间也截到毫秒。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/session_service.py" region="page"
+
+```
+
+用 `pnpm lesson demo 3.10 --mine` 看创建和查询的结果。这一步所有请求使用同一个临时身份，所以即便用不同密钥也能读到会话。判题应满足 **2/9** 条。
+
+```text title="运行输出（节选）"
+创建 201
+标题 第一份资料，字段 created_at、id、title、updated_at
+自己查询 200，别人查询 200
+```
+
+### 第二步：先赋请求编号，再核对密钥
+
+新建 `web/middleware.py`，顺序放入下面三个代码块。两个中间件都是可调用对象，`__call__` 让框架把它们当成 ASGI 应用调用。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/middleware.py" region="middleware-imports"
+
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/middleware.py" region="auth"
+
+```
+
+`root_path` 是服务被挂到一个外层路径时用的前缀，去掉它之后再判断实际路由。保护范围包括 `/api` 和 `/api/` 开头的路由，`/healthz` 与接口文档在范围外。密钥表由调用方注入，练习里的密钥只用来演示。认证方案名不区分大小写，密钥本身按原样匹配。
+
+客户端可以在 `X-Request-ID` 里提供编号。只有恰好一个头、值由 1～128 个 ASCII 字母、数字、点、下划线或短横线组成时才沿用。缺少、格式不符或重复发送时，服务生成新的 UUID。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/middleware.py" region="request-id"
+
+```
+
+在 `web/deps.py` 中，用下一段替换 `get_owner` 和紧接着的 `Owner` 声明。路由接收的用户编号来自中间件验证过的密钥。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/deps.py" region="owner"
+
+```
+
+再改 `app.py`。用下面两段替换顶部导入和 `create_app`，保留底部的演示应用。用 `add_middleware` 后加的中间件在外层，所以请求编号在鉴权之前设置，鉴权失败时也有编号。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step2/app.py" region="factory-imports"
+
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step2/app.py" region="factory"
+
+```
+
+再运行 `pnpm lesson demo 3.10 --mine`。判题应满足 **5/9** 条。框架原生的 422 和 405 还保留着，下一步一起处理。
+
+```text title="运行输出（节选）"
+健康检查 200，缺密钥的坏 JSON 401
+自己查询 200，别人查询 404
+参数错误 422，请求编号 demo-request
+方法未注册 405
+```
+
+### 第三步：统一错误响应，让阻塞读取去线程池
+
+在 `web/errors.py` 替换顶部的导入，保留 `ApiErrorCode` 到 `handle_api_error` 的已有定义。在文件末尾按顺序追加下面两个处理器代码块。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/errors.py" region="errors-imports"
+
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/errors.py" region="input"
+
+```
+
+FastAPI 的请求校验错误带定位路径，例如 `("query", "limit")`。取出字段名，坏 JSON 和整个请求体的类型错误统一写 `body`。服务层主动抛出的 `ApiError` 仍按它携带的信息输出。请求方法未注册时，Starlette 会产生 405。本服务沿用 2.8 的对外契约，把它和不存在的路径统一映射为 404。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/errors.py" region="internal"
+
+```
+
+通用的 500 处理器由 Starlette 最外层的错误中间件调用。它生成的响应不会经过我们用 `add_middleware` 注册的发送包装器，所以要从请求状态取出编号并写回响应头。服务端把请求编号和原始异常的调用栈写入同一条错误日志，客户端得到固定的错误文案。 [FastAPI 的异常处理](https://fastapi.tiangolo.com/tutorial/handling-errors/)
+
+更新 `app.py` 的导入和 `create_app`，改用 `register_errors` 一次注册所有处理器。保留文件底部的演示应用。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/app.py" region="factory-imports"
+
+```
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/app.py" region="factory"
+
+```
+
+这时 `web/routes.py` 的探测路由仍在事件循环里执行同步读取。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step2/web/routes.py" region="probe"
+
+```
+
+在 `web/routes.py` 中替换 `@router.get("/probe")` 和 `probe`，保留上方的 `blocking_status`。改成 `def` 之后，等待设备时仍能运行另一条健康检查请求。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/routes.py" region="probe"
+
+```
+
+判题应满足 **9/9** 条。再运行 `pnpm lesson demo 3.10 --mine`，下面这两行应与参考答案一致。
+
+```text title="运行输出（节选）"
+参数错误 400，请求编号 demo-request
+方法未注册 404
+```
+
+## 常见错误
+
+### 缺密钥的坏 JSON 得到了 400
+
+把验证密钥放进路由的 `Depends`，FastAPI 会先解析请求体。用中间件先鉴权，依赖只读已经认证的身份。用一条缺密钥且 JSON 残缺的 POST 请求检查顺序。
+
+### 改名后还能看到别人的会话
+
+只按 ID 找会话就返回或改名，忽略了当前用户。用 `SessionService.get` 统一检查归属，并让改名先经过这次检查。两种不存在对调用方要有同样的 404 响应。
+
+### 创建成功但响应里有 owner_id
+
+把带内部字段的字典直接包进 `JSONResponse` 后，FastAPI 不再按声明的响应模型筛选。成功路由直接返回数据，由 `response_model` 决定输出字段。
+
+### 500 的响应里没有请求编号
+
+正常响应的编号由中间件补上。通用异常处理器生成的 500 位于该中间件外层。处理未知异常时，从 `request.state` 读出编号并显式写回响应头。
+
+### 设备还没读完，健康检查也没响应
+
+用 `async def` 包住同步设备调用，阻塞仍发生在事件循环线程。设备路由改用 `def` 后，FastAPI 会交给线程池处理，健康检查可以并发返回。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="服务要求缺密钥时始终先返回 401，哪一处能让坏 JSON 和未知 API 路径也先经过鉴权？"
+  options={[
+    '会话处理函数开头，在调用服务之前验证请求头',
+    '路由外的 ASGI 中间件，收到请求头时就验证',
+    'Pydantic 响应模型，在生成响应前验证密钥',
+    '应用启动函数，在创建仓储后验证每个请求',
+  ]}
+  answer={2}
+  explanation="中间件在路由处理之前运行，手里已有请求头。路由函数和路由依赖都可能因为坏 JSON 或路径不匹配而根本没执行。"
+/>
+
+<Quiz
+  type="single"
+  question="请求想让两处逻辑共用一次借出的资源，下一条请求再借一份。哪个放置方式符合这个范围？"
+  options={[
+    '每个使用位置都手动创建一次，完成后局部释放',
+    '模块导入时创建，后续请求全部直接复用它',
+    '应用 lifespan 借一次，关停应用时才归还',
+    '同一条请求使用同一个默认缓存的 yield 依赖',
+  ]}
+  answer={4}
+  explanation="Depends 默认在同一次请求中缓存依赖结果，yield 依赖还能在请求处理完后归还。lifespan 的结果会活过多个请求，借出的范围更大。"
+/>
+
+<Quiz
+  type="single"
+  question="路由声明了 response_model，处理函数把含 owner_id 的数据交给 JSONResponse 后直接返回。会怎样？"
+  options={[
+    'JSONResponse 已经构造了响应，字段会照样发出',
+    'FastAPI 会照常用响应模型删掉 owner_id',
+    'Pydantic 会把 owner_id 自动转成 null',
+    'FastAPI 会拒绝发送所有直接构造的响应',
+  ]}
+  answer={1}
+  explanation="框架只会对普通返回数据执行响应模型的校验与筛选。显式返回 JSONResponse 意味着应用已决定要发送哪些数据。"
+/>
+
+<Quiz
+  type="single"
+  question="路由里只调用一个会等待设备的同步函数，然后返回结果。下面哪种写法能让事件循环同时处理健康检查？"
+  options={[
+    '保持 async def，只在设备读取之前执行一次 await',
+    '给同步设备读取函数补上返回类型标注',
+    '使用普通 def 路由，由框架调度到线程池',
+    '直接把同步调用的结果写成 await 的参数',
+  ]}
+  answer={3}
+  explanation="框架会把同步路由放到线程池。先 await 一次只能让出那一刻，后续同步等待仍会占住事件循环线程。"
+/>
+
+<Quiz
+  type="single"
+  question="测试用 HTTPX 的 ASGITransport 直接调应用，访问需要仓储的路由时发现 app.state 没有仓储。第一步查哪里？"
+  options={[
+    '请求是否设置了 Connection: keep-alive',
+    '客户端外层有没有显式进入应用 lifespan',
+    '仓储类型是否出现在 OpenAPI 文档里',
+    'HTTPX 的 base_url 是否用了真实端口',
+  ]}
+  answer={2}
+  explanation="进程内 ASGITransport 只发请求，不触发应用的启动与关闭。真实端口和请求头都不能让这个传输层代你进入 lifespan。"
+/>
+
+<Quiz
+  type="single"
+  question="列表实际查到三条，客户端请求 limit=2。下一页游标应该取哪条数据？"
+  options={[
+    '取第 1 条，这样下一页能从第 2 条开始读',
+    '取第 3 条，因为这条数据还没返回给客户端',
+    '不返回游标，这三条都已经被服务端读过',
+    '取第 2 条，下一页从它之后读取未返回的数据',
+  ]}
+  answer={4}
+  explanation="多取的第 3 条只说明还有下一页。游标如果指向第 3 条，应用按严格排序边界查询时会把它跳过。"
+/>
+
+## 练习
+
+在 `workspace/3.10` 按三步完成带鉴权的会话服务。判题检查以下 9 条要求。
+
+- 应用在启动时打开注入的仓储，关闭时释放，各实例互不影响
+- 会话可创建、查询、改名和按游标翻页，响应只含公开字段
+- 受保护接口先校验 Bearer 密钥，失败返回 401 和认证响应头
+- 列表只含自己的会话，查询或修改他人会话返回相同的 404
+- 每个响应回传合法的请求编号或生成新编号
+- 请求体或查询参数不合法时返回 400 及错误字段
+- 路径不存在或请求方法未注册时返回统一的 404
+- 未预期的错误返回无内部细节的 500，并把请求编号和异常栈写入日志
+- 阻塞的同步读取不会挡住同时到达的健康检查
+
+<Command step={1} title="开始练习" command="pnpm lesson start 3.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 3.10" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.10" />
+
+也可以在本机打开自动生成的交互文档。从仓库根目录执行下面的命令，再在浏览器打开 [本机文档](http://127.0.0.1:8310/docs)。本例用 Uvicorn 监听回环地址。中间件处理的认证没有声明在 OpenAPI 中，受保护的路由可以在交互文档里查看，通过终端发送带密钥的请求可以实际调用。文档的 422 是 FastAPI 按校验规则生成的默认描述，异常处理器改变了实际响应，OpenAPI 描述需要另行声明才能展示对应的 400。演示完成后按 Ctrl+C 停止服务。
+
+```bash
+cd workspace/3.10
+uv run --project ../../lessons/stage-3/3-10-fastapi uvicorn app:app --host 127.0.0.1 --port 8310
+```
+
+服务运行时，在另一个终端发请求。刚启动的内存仓储没有会话，这条请求返回 `{"sessions":[],"next_cursor":null}`。
+
+```bash
+curl -H 'Authorization: Bearer demo' http://127.0.0.1:8310/api/sessions
+```
+
+## 小结
+
+- Uvicorn 把网络请求转成 ASGI 事件。Starlette 提供 HTTP 基础，FastAPI 根据声明完成参数校验、依赖注入和响应处理。
+- 中间件在路由前校验密钥，服务层再检查会话归属。响应模型负责筛选公开字段。
+- `lifespan` 管应用级资源。请求依赖缓存单次请求内的结果，带 `yield` 时也能管理请求级资源。
+- 带同步阻塞调用的处理函数用 `def` 交给线程池。能异步等待的仓储路由继续使用 `async def`。
+
+## 延伸阅读
+
+- [FastAPI：依赖图与一次请求内的缓存](https://fastapi.tiangolo.com/tutorial/dependencies/sub-dependencies/)
+- [FastAPI：校验和过滤响应](https://fastapi.tiangolo.com/tutorial/response-model/)
+- [Starlette：纯 ASGI 中间件与响应事件](https://starlette.dev/middleware/#pure-asgi-middleware)

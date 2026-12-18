@@ -39,22 +39,38 @@ describe('第 7 步 续传：游标', () => {
     expect(await readUntilClosed(stream)).toEqual(events.slice(4));
   });
 
-  it.each([
-    ['after 为负数', { after: '-1' }],
-    ['after 不是数字', { after: 'abc' }],
-    ['after 是小数', { after: '1.5' }],
-    ['after 大于 last_seq', { after: '999' }],
-    ['Last-Event-ID 不是数字', { lastEventId: 'x' }],
-    ['Last-Event-ID 大于 last_seq（即使 after 合法）', { lastEventId: '999', after: '0' }],
-    ['游标位数很多、超出整数范围', { after: '9'.repeat(40) }],
-  ])('游标不合法（%s）返回 400 invalid_cursor', async (_, cursor) => {
+  it.each<[string, { after?: string; lastEventId?: string; hint?: string }[]]>([
+    ['after 为负数', [{ after: '-1' }]],
+    ['after 不是数字', [{ after: 'abc' }, { after: '１', hint: 'after 为全角数字' }]],
+    ['after 是小数', [{ after: '1.5' }]],
+    ['after 大于 last_seq', [{ after: '999' }]],
+    [
+      'Last-Event-ID 不是数字',
+      [
+        { lastEventId: 'x' },
+        { lastEventId: '', after: '1', hint: '空 Last-Event-ID 仍优先于 after' },
+      ],
+    ],
+    ['Last-Event-ID 大于 last_seq（即使 after 合法）', [{ lastEventId: '999', after: '0' }]],
+    [
+      '游标位数很多、超出整数范围',
+      [{ after: '9'.repeat(40) }, { after: '9'.repeat(5000), hint: 'after 为 5000 位非零数字' }],
+    ],
+  ])('游标不合法（%s）返回 400 invalid_cursor', async (_, cursors) => {
     const api = fixture().api;
     const { run } = await runToEnd(api, scenario('default'));
-    const stream = await api.openEvents(run.id, cursor);
-    await expectResponseStatus(stream.response, 400);
-    expect(((await stream.response.json()) as { error: { code: string } }).error.code).toBe(
-      'invalid_cursor',
-    );
+    for (const { hint, ...cursor } of cursors) {
+      const stream = await api.openEvents(run.id, cursor);
+      try {
+        await expectResponseStatus(stream.response, 400, hint);
+        expect(
+          ((await stream.response.json()) as { error: { code: string } }).error.code,
+          hint,
+        ).toBe('invalid_cursor');
+      } finally {
+        stream.close();
+      }
+    }
   });
 
   it('任务已结束且游标等于 last_seq 时返回 204，客户端据此停止重连', async () => {

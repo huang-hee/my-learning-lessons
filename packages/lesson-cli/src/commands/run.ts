@@ -1,4 +1,6 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { CliContext } from '../context.ts';
 import { CliError, ExitCode, type ExitCodeValue } from '../exit-codes.ts';
 import { judge, judgeExitCode, printJudgeOutcome } from '../judge.ts';
@@ -7,6 +9,7 @@ import { startMockLlm, type MockLlmHandle } from '../mock-llm.ts';
 import { fillPlaceholders } from '../placeholders.ts';
 import { findFreePortAfter, isPortInUse, portInUseMessage } from '../ports.ts';
 import { isInterrupted, spawnManaged } from '../process.ts';
+import { isolatedPythonBytecode } from '../python-bytecode.ts';
 import {
   displayPath,
   ensureDirectory,
@@ -134,7 +137,11 @@ export async function demo(
     for (const note of mock.notes) out.log(note);
   }
 
+  let bytecodeDir: string | undefined;
   try {
+    if (location.meta.language === 'python') {
+      bytecodeDir = mkdtempSync(join(tmpdir(), 'lesson-demo-'));
+    }
     const values = {
       lesson: location.lessonDir,
       target: targetDir,
@@ -155,6 +162,7 @@ export async function demo(
       env: {
         ...ctx.env,
         ...mock?.env,
+        ...(bytecodeDir === undefined ? {} : isolatedPythonBytecode(bytecodeDir)),
         LESSON_TARGET: targetDir,
         ...(port === undefined ? {} : { PORT: String(port) }),
       },
@@ -175,6 +183,10 @@ export async function demo(
     out.log(out.paint('failure', `示例异常退出（退出码 ${exit.code ?? exit.signal}）。`));
     return ExitCode.failed;
   } finally {
-    await mock?.stop();
+    try {
+      await mock?.stop();
+    } finally {
+      if (bytecodeDir !== undefined) rmSync(bytecodeDir, { recursive: true, force: true });
+    }
   }
 }

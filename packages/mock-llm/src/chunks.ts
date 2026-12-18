@@ -96,7 +96,7 @@ export function buildCompletion(
   };
 }
 
-/** 第一片带 id、type、name 和空参数，之后每片只带 index 和一段参数。 */
+/** 第一片带 id、type、工具名（如果有）和空参数，之后每片只带 index 和一段参数。 */
 function toolCallDeltas(request: ParsedRequest, call: PlannedToolCall, index: number): Chunk[] {
   const head = {
     index,
@@ -153,7 +153,7 @@ function baseChunk(request: ParsedRequest, choices: unknown[]): Chunk {
 function usageOf(request: ParsedRequest, reply: TextOrToolReply): Chunk {
   const completion =
     reply.type === 'tool_calls'
-      ? reply.calls.reduce((sum, call) => sum + call.name.length + call.arguments.length, 0)
+      ? reply.calls.reduce((sum, call) => sum + (call.name?.length ?? 0) + call.arguments.length, 0)
       : Array.from(reply.text).length;
   return {
     prompt_tokens: request.promptCharacters,
