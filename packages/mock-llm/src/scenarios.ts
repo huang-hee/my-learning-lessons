@@ -113,6 +113,35 @@ function describeResult(result: ToolResult | undefined): string {
   return typeof value === 'number' ? `结果是 ${value}` : '工具已执行';
 }
 
+const WEATHER: PlannedToolCall = {
+  name: 'get_weather',
+  arguments: JSON.stringify({ city: '上海' }),
+};
+const BILL: PlannedToolCall = {
+  name: 'calculate_bill',
+  arguments: JSON.stringify({ unit_price: '0.10', quantity: 3 }),
+};
+
+function weatherOf(result: ToolResult | undefined) {
+  if (!result || result.isError || !result.value) return;
+  const { city, condition, temperature_c: temperature } = result.value;
+  if (
+    city === '上海' &&
+    typeof condition === 'string' &&
+    condition.trim() &&
+    typeof temperature === 'number' &&
+    Number.isFinite(temperature)
+  ) {
+    return { city, condition, temperature };
+  }
+}
+
+function billOf(result: ToolResult | undefined) {
+  if (!result || result.isError || !result.value) return;
+  const { total, currency } = result.value;
+  if (currency === 'CNY' && typeof total === 'string' && /^\d+\.\d{2}$/.test(total)) return total;
+}
+
 const scenarioList: Scenario[] = [
   {
     name: 'default',
@@ -136,6 +165,36 @@ const scenarioList: Scenario[] = [
       step === 1
         ? toolCalls(calculator('1+2'))
         : text(`1+2 的计算${describeResult(toolResults[0])}。`),
+  },
+  {
+    name: 'weather-and-bill',
+    description: '一次请求查上海天气和算账，下一步按调用 id 配对两份结果',
+    reply: ({ step, toolResults }) => {
+      if (step === 1) return toolCalls(WEATHER, BILL);
+      const weather = weatherOf(resultOf(toolResults, 1, 0));
+      const total = billOf(resultOf(toolResults, 1, 1));
+      if (!weather) return text('没能取得上海天气。');
+      if (!total) return text('没能取得账单金额。');
+      return text(
+        `${weather.city}${weather.condition}，${weather.temperature}°C。合计 ${total} CNY。`,
+      );
+    },
+  },
+  {
+    name: 'weather-budget',
+    description: '先查上海天气，只有多云时才继续算账，最后按账单结果回复',
+    reply: ({ step, toolResults }) => {
+      if (step === 1) return toolCalls(WEATHER);
+      if (step === 2) {
+        const weather = weatherOf(resultOf(toolResults, 1, 0));
+        if (!weather) return text('没能取得上海天气。');
+        return weather.condition === '多云'
+          ? toolCalls(BILL)
+          : text(`上海${weather.condition}，不需要算账。`);
+      }
+      const total = billOf(resultOf(toolResults, 2, 0));
+      return text(total ? `上海多云，三件商品合计 ${total} 元。` : '没能取得账单金额。');
+    },
   },
   {
     name: 'tool-approval',

@@ -1,0 +1,85 @@
+"""一批 Chat Completions 函数调用的工具定义、执行和结果消息。"""
+
+type JsonObject = dict[str, object]
+
+# region price-rule
+PRICE_PATTERN = r"^[0-9]{1,7}(\.[0-9]{1,2})?$"
+MAX_QUANTITY = 9_999
+# endregion price-rule
+
+
+# region definitions
+def tool_definitions() -> list[JsonObject]:
+    return []
+
+
+# endregion definitions
+
+
+def tool_error(code: str, message: str) -> JsonObject:
+    return {"error": {"code": code, "message": message}}
+
+
+# region weather
+def get_weather(arguments: JsonObject) -> JsonObject:
+    return tool_error("not_implemented", "请先实现查天气。")
+
+
+# endregion weather
+
+
+# region bill
+def calculate_bill(arguments: JsonObject) -> JsonObject:
+    return tool_error("not_implemented", "请先实现算账。")
+
+
+# endregion bill
+
+
+# region dispatch
+def execute_tool(name: str, raw_arguments: str) -> JsonObject:
+    return tool_error("not_implemented", "请先实现工具参数解析和分派。")
+
+
+# endregion dispatch
+
+
+# region read-calls
+def read_tool_calls(assistant: JsonObject) -> list[tuple[str, str, str]]:
+    """先读完整批调用，再让执行端决定怎样处理。"""
+    if assistant.get("role") != "assistant":
+        raise ValueError("工具调用需要来自 assistant 消息。")
+    calls = assistant.get("tool_calls")
+    if calls is None:
+        return []
+    if not isinstance(calls, list):
+        raise ValueError("tool_calls 必须是一个数组。")
+
+    parsed: list[tuple[str, str, str]] = []
+    ids: set[str] = set()
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            raise ValueError("示例只接收 function 类型的工具调用。")
+        call_id = call.get("id")
+        function = call.get("function")
+        if not isinstance(call_id, str) or not call_id.strip() or call_id in ids:
+            raise ValueError("每次工具调用需要一个非空且不重复的 id。")
+        if not isinstance(function, dict):
+            raise ValueError("工具调用缺少 function 对象。")
+        name, arguments = function.get("name"), function.get("arguments")
+        if not isinstance(name, str) or not isinstance(arguments, str):
+            raise ValueError("工具名称和原始参数都需要是字符串。")
+        ids.add(call_id)
+        parsed.append((call_id, name, arguments))
+    return parsed
+
+
+# endregion read-calls
+
+
+# region followup
+def build_followup(history: list[JsonObject], assistant: JsonObject) -> list[JsonObject]:
+    return [*history, assistant]
+
+
+# endregion followup

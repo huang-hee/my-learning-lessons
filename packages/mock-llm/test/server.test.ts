@@ -434,6 +434,53 @@ describe('各场景', () => {
     ]);
   });
 
+  it('weather-and-bill：一次给出两个调用，按 id 读取乱序回传的天气和金额', async () => {
+    const request = user('[[scenario:weather-and-bill]]');
+    const calls = toolCallsOf((await stream([request])).chunks);
+    expect(calls.filter((c) => c.id).map((c) => [c.id, c.function.name])).toEqual([
+      ['call_mock_1_0', 'get_weather'],
+      ['call_mock_1_1', 'calculate_bill'],
+    ]);
+    const args = (i: number) =>
+      calls
+        .filter((c) => c.index === i)
+        .map((c) => c.function.arguments)
+        .join('');
+    expect(args(0)).toBe('{"city":"上海"}');
+    expect(args(1)).toBe('{"unit_price":"0.10","quantity":3}');
+    const weather = tool({ city: '上海', condition: '小雨', temperature_c: 16 });
+    const bill = tool({ total: '0.45', currency: 'CNY' }, 'call_mock_1_1');
+    const second = await stream([request, assistant, bill, weather]);
+    expect(contentOf(second.chunks)).toBe('上海小雨，16°C。合计 0.45 CNY。');
+    expect(finishReasonOf(second.chunks)).toBe('stop');
+    expect(contentOf((await stream([request, assistant, weather])).chunks)).toBe(
+      '没能取得账单金额。',
+    );
+  });
+
+  it('weather-budget：由天气决定是否进入下一轮，只接收对应调用的金额', async () => {
+    const request = user('[[scenario:weather-budget]]');
+    expect(argumentsOf((await stream([request])).chunks)).toBe('{"city":"上海"}');
+    const history = (condition: string) => [
+      request,
+      assistant,
+      tool({ city: '上海', temperature_c: 22, condition }),
+    ];
+    expect(contentOf((await stream(history('晴'))).chunks)).toBe('上海晴，不需要算账。');
+    const second = await stream(history('多云'));
+    expect(toolCallsOf(second.chunks)[0]).toMatchObject({
+      id: 'call_mock_2_0',
+      function: { name: 'calculate_bill' },
+    });
+    const last = [...history('多云'), assistant];
+    const amount = { total: '0.30', currency: 'CNY' };
+    const done = await stream([...last, tool(amount, 'call_mock_2_0')]);
+    expect(contentOf(done.chunks)).toBe('上海多云，三件商品合计 0.30 元。');
+    expect(contentOf((await stream([...last, tool(amount)])).chunks)).toBe('没能取得账单金额。');
+    const failed = await stream([request, assistant, tool({ error: { code: 'unavailable' } })]);
+    expect(contentOf(failed.chunks)).toBe('没能取得上海天气。');
+  });
+
   it('每个场景都有说明', () => {
     expect(scenarioNames).toContain('vendor-quirks');
     expect(scenarioNames).toContain('parallel-tools');

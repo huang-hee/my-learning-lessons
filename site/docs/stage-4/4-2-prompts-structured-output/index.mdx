@@ -1,0 +1,240 @@
+---
+lesson: '4.2'
+language: python
+goals:
+  - 说清提示词、JSON Schema 和本地业务校验各自约束什么
+  - 写出带分类规则、示例和严格 Schema 的工单分类请求
+  - 写出校验失败后带原因修复一次的分类函数
+  - 判断哪些回复可以路由、哪些需要交给人工处理
+prerequisites:
+  - '3.6'
+  - '4.1'
+---
+
+## 为什么需要
+
+客服收到「更换了手机号，验证码收不到，无法登录」。页面要根据分类把工单放进对应队列。回复「这是登录问题」对人够用了，后端却得再猜「登录问题」究竟对应哪个分类值。下次模型可能改用「账号异常」，或者在 JSON 外面再加一段解释。
+
+可以给模型一份返回格式。HTTP 200 表示服务端报告请求成功。应用还要读完响应，检查模型的完成状态和输出。看仓库里的模拟模型怎样回应一份带 Schema 的请求。从仓库根目录运行：
+
+```bash
+pnpm lesson demo 4.2
+```
+
+```text title="运行输出（第一幕）"
+① 仓库模拟模型 · HTTP 200 和 Schema 合规是两件事
+  HTTP 200，response_format.type = json_schema
+  回复文本：你好，我是模拟模型。
+```
+
+这个模拟模型按固定场景回复，接受请求时不会用 Schema 限制生成。本节其余几幕由脚本按顺序返回指定文本，可以稳定复现模型输出错误。实际要写的是 `classify`，它拿到原始回复后决定返回分类、带着错误修复一次，还是报告失败。后面的 [4.14 引用与拒答](../4-14-citations-refusal/) 还会用到「先在本地核对引文」的做法。
+
+## 原理
+
+### 用指令说清分类标准，用示例展示取舍
+
+提示词由发送给模型的消息组成。这里的第一条 `system` 消息交代任务和三个类别：
+
+- `billing` 表示付款、扣款或退款。
+- `access` 表示登录或权限。
+- `other` 接收其余工单。
+
+再发两组 `user`、`assistant` 消息，模拟一问一答。「账单上出现了两笔扣款。」归 `billing`，只摘能说明分类的「两笔扣款」。「重置密码后仍然无法登录。」归 `access`，可以摘「无法登录」。同样是 `user` 消息，最后一条才放原样的当前工单。这样可以改分类说明或换示例，同时保持工单文本独立。
+
+示例展示字段的含义和期望行为。例如 `evidence` 填「无法登录」，读者和程序都能回到工单查到这几个字。分类规则给方向，示例仍可能被模型理解错。用标注过的工单判断分类准确程度，需要比较实际类别和预期类别。
+
+### 把能写成结构的约束交给 Schema
+
+JSON Schema 是描述 JSON 形状的声明。它像你在前端用的 Zod 对象描述，只是这一份声明能随请求发给服务端。它对这两个字段的约束是：
+
+| 字段 | 约束 |
+| --- | --- |
+| `category` | 必填字符串，只能是 `billing`、`access`、`other` |
+| `evidence` | 必填字符串 |
+| 其余字段 | 禁止出现 |
+
+以 OpenAI Chat Completions 为例，`response_format.type` 用 `json_schema`，把 `name`、`strict` 和实际 `schema` 放进 `json_schema` 对象。支持这项功能的模型会把正常完成且没有拒绝的回复约束到所支持的 Schema。真实调用读回复时先检查拒绝和完成原因，再把完整文本交给本地校验。JSON mode 使用 `json_object`，提供 JSON 格式约束，仍需检查字段和处理回复不完整等边界。服务端、模型和接口是否支持严格模式，要查各自文档。 [OpenAI Structured Outputs：Chat Completions](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=chat)
+
+### 到应用里再检查两件事
+
+先解析文本并检查字段，再用业务输入检查证据。第二幕给同一张工单喂五份回复。
+
+```text title="运行输出（第二幕）"
+② 脚本样本 · 从 JSON 文本到可用的路由对象
+  {"category":"access", → JSON 格式：第 1 行第 22 列无法解析
+  {"category":"password","evidence":"验证码收不到"} → 字段校验：category 应为 billing、access 或 other
+  {"category":"access","evidence":"密码已过期"} → 工单证据：evidence 应为非空白的工单原文片段
+  {"category":"access","evidence":"验证码收不到"} → 通过，分类 access
+  {"category":"billing","evidence":"无法登录"} → 通过，分类 billing
+```
+
+第三条的形状是对的，但「密码已过期」没在这张工单出现。最后一条连原文检查也通过了，工单仍被分到了扣款队列。这里的业务检查只证明证据是原文片段。证据能否支持该类别，仍要用有预期分类的样本来判断。
+
+本节用 Python 的 `json.loads` 把字符串解码成运行时对象，再手写这两个字段的检查。像 `JSON.parse` 一样，解析成功可能得到数组、数字或 `null`，所以还要确认顶层是字典。Python 默认接受 `NaN` 等非标准常量，本节用 `parse_constant` 回调拒绝它们。对象里有同名字段时，解码器默认保留最后一个值。本节检查的是解码后的对象。 [Python JSON 解码器](https://docs.python.org/3/library/json.html#standard-compliance-and-interoperability)
+
+### 只修复一次，而且要说清哪里错
+
+假设错误是 `category` 填了 `password`。只再发一次原工单，模型看不到刚才错在哪里。保留第一轮消息，在后面追加两条：
+
+1. `assistant` 消息放刚收到的原始回复。
+2. `user` 消息放程序生成的错误原因和修复要求，例如指出 `category` 的三个可选值。
+
+第二次请求仍带同一份 Schema。新回复再次经过全部本地校验。两次都过不了，就抛出 `ClassificationFailed` 并保留最后一次失败原因，调用方可以转人工。模型调用超时等异常由调用方接收，之后 [4.5](../4-5-stop-budget-recovery/) 会处理这类恢复和预算问题。
+
+<Figure
+  name="stage-4/4-2-prompts-structured-output/ticket-repair"
+  alt="请求模型时发送消息历史和 Schema。应用校验 JSON、字段和原文证据，通过便返回 TicketRoute。失败后若还有机会，追加坏回复和本地错误，再向模型请求一次。两次请求都失败则报告最后一次校验错误。"
+  caption="本地校验决定回复能否交给下游，两次请求共用一份输出契约"
+/>
+
+```text title="运行输出（第三幕）"
+③ 脚本替身 · 一次反馈后通过
+  请求 1 的末尾消息：更换了手机号，验证码收不到，无法登录。
+  脚本回复：{"category":"password","evidence":"验证码收不到"}
+  请求 2 的末尾消息：字段校验：category 应为 billing、access 或 other。请修复并只返回完整的 JSON 对象。
+  脚本回复：{"category":"access","evidence":"验证码收不到"}
+  路由到 access，证据「验证码收不到」
+  共请求 2 次
+```
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 4.2`。三步都编辑 `workspace/4.2/ticket_router.py`。起始代码已定义消息类型、返回值和两个异常，判题工具会用脚本替身当模型，你只需要实现请求和校验。
+
+### 第 1 步 写出分开的指令、示例和当前工单
+
+替换 `build_messages`。第一条消息定义分类和证据。练习沿用上面给定的两张示例工单，判题会核对每张的分类。两组示例的顺序和系统指令的措辞可以调整，答案里的证据要摘自对应的原文。末尾原样传入当前工单。
+
+```python file="../../../../lessons/stage-4/4-2-prompts-structured-output/examples/steps/step1/ticket_router.py" region="messages"
+```
+
+替换 `build_response_format`。`properties` 说明字段长什么样，`required` 是必填字段的数组，`category` 的 `enum` 是允许的分类值数组。`additionalProperties` 决定多传字段时如何处理。`CATEGORIES` 已在起始代码里定义。格式的 `name` 可用英文字母、数字、下划线和连字符，最多 64 个字符。 [Chat Completions 接口参考](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
+```python file="../../../../lessons/stage-4/4-2-prompts-structured-output/examples/steps/step1/ticket_router.py" region="response-format"
+```
+
+运行 `pnpm lesson test 4.2`，满足 2/8 条。
+
+### 第 2 步 逐层校验模型输出
+
+在文件开头加上下面的导入，再用两个函数替换原有的 `parse_route`。先拦截 JSON 解码错误，再检查顶层对象、字段及其值，最后查证据是否为工单原文。错误说明分别带上「JSON 格式」「字段校验」或「工单证据」，使下一次请求能交代错在哪。
+
+```python file="../../../../lessons/stage-4/4-2-prompts-structured-output/examples/steps/step2/ticket_router.py" lines="1"
+```
+
+```python file="../../../../lessons/stage-4/4-2-prompts-structured-output/examples/steps/step2/ticket_router.py" region="parse"
+```
+
+这里用 `evidence.strip()` 判断片段是否全是空白，检查归属和返回时仍使用原字符串。这样不会把末尾多出来的空格伪装成原文。运行 `pnpm lesson test 4.2`，满足 6/8 条。起始代码里 `classify` 已经能发一次请求，因此首轮成功也能通过判题。
+
+### 第 3 步 在校验失败时带原因修复
+
+替换 `classify`。`send` 是一个由外部传进来的函数，输入包含消息与 Schema，输出是模型回复的文本。把 `send` 放在 `try` 外面，`try` 只包住对回复的校验。首轮通过就返回，否则追加消息，构造下一轮。用完 `MAX_ATTEMPTS` 就抛出异常。这里的 `from error` 保留了底层校验异常，和 [3.7 的异常链](../../stage-3/3-7-exceptions-logging/) 一样。
+
+```python file="../../../../lessons/stage-4/4-2-prompts-structured-output/solution/ticket_router.py" region="classify"
+```
+
+运行 `pnpm lesson test 4.2`，满足 8/8 条。用 `pnpm lesson demo 4.2 --mine` 看自己的代码怎样修复错误并在两次请求后停下。
+
+## 常见错误
+
+### 最后一条消息成了示例，当前工单的位置不清楚
+
+当前工单还在消息历史里，但最后一条成了示例，模型更难判断这次该处理哪张。保留每组示例的问答配对，再把当前工单放在最后。判题会换一张工单检查这一点。
+
+### JSON 解析通过了，却找不到分类字段
+
+`json.loads` 成功返回数组或 `null` 时，程序没法按工单对象读取字段。先判断顶层是字典，再检查两个必填字段、枚举值和字段类型。第二幕的 `password` 就是 JSON 合法但分类值不合规的例子。
+
+### 工单证据是空字符串，却通过了原文检查
+
+Python 里空字符串属于任何字符串，直接用 `evidence in ticket` 会通过。先拒绝空白，再查原文。证据字段看起来像一句完整的话，也要检查工单里是否真有这句话。
+
+### 第二次请求的内容和第一次一样
+
+如果重试只重新调用 `send`，模型收不到失败上下文。检查第二次请求末尾是否包含第一份原始回复和校验原因，前面的工单和示例是否还在。
+
+### 路由结果一直没回来
+
+循环一直等校验通过时，连续错误的回复会耗掉调用预算。第一次请求也计入次数。第二次还失败，抛出 `ClassificationFailed`，由调用方决定后续处理。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="客服希望模型把扣款问题归到 billing。哪一部分最适合说明 billing 对应哪些工单？"
+  options={['系统分类指令和带答案的示例', 'HTTP 响应里的完成原因', 'evidence 字段的字符串类型', '业务校验失败时的异常类名']}
+  answer={1}
+  explanation="系统指令定义含义，带答案的示例展示实际分类。字符串类型能约束值是什么形状，无法说明一段工单描述属于哪类。"
+/>
+
+<Quiz
+  type="single"
+  question="模拟接口返回 HTTP 200，回复正文却是「你好，我是模拟模型。」。这能说明什么？"
+  options={['请求失败，服务端没有收到 Schema', '模型已生成符合 Schema 的结果', '接口成功返回，回复仍需本地校验', '本地应直接从问候语中提取类别']}
+  answer={3}
+  explanation="HTTP 200 表示服务端报告请求成功，仓库模拟模型按固定场景返回文本。即使请求里包含 Schema，也不能把状态码当作 Schema 的校验结果。"
+/>
+
+<Quiz
+  type="single"
+  question="工单只有「无法登录」，模型返回 category 为 access、evidence 为「验证码过期」。首先在哪一层拒绝？"
+  options={['JSON 解析层，因为 evidence 使用中文', '工单证据校验，因为原文没有这段话', '字段类型校验，因为 evidence 要填分类枚举', '完成状态检查，因为 JSON 无法表示原文']}
+  answer={2}
+  explanation="两个字段及其类型都符合约定，拒绝来自 evidence 与工单原文的关系。evidence 是字符串，只有 category 使用枚举。"
+/>
+
+<Quiz
+  type="single"
+  question="第一次把 category 填成了 password。怎样构造第二次请求，才能让模型基于上一次的错误修复？"
+  options={['清空第一轮历史，把三种分类的名称重新发送一遍', '去掉 Schema，沿用工单文本再次请求一次', '保留原始工单和 Schema，只改请求的模型名称', '保留原历史，追加坏回复和具体校验错误']}
+  answer={4}
+  explanation="追加原回复让模型看到改哪份结果，校验错误告诉它哪些值可用。只调整调用参数无法把出错字段及原因传给模型。"
+/>
+
+<Quiz
+  type="single"
+  question="工单是「无法登录」，回复把它归到 billing，证据填「无法登录」。本节程序会怎样处理？"
+  options={['通过本地校验，归类正确与否另行评估', '字段校验失败，因为 billing 不在分类枚举里', '证据检查失败，因为原文没有提及账单和扣款', '走修复路径，因为模型没有区分工单和示例']}
+  answer={1}
+  explanation="billing 是允许的枚举值，「无法登录」确实在原文。本节证据检查只核实摘录有出处，判断该摘录能不能支持分类还需要看有预期归类的样本。"
+/>
+
+<Quiz
+  type="single"
+  question="第一次 send 就抛出超时异常，分类函数该怎样处理？"
+  options={['按格式错误修复一次，再把超时消息发给模型', '把 category 设为 other，按正常分类返回给调用方', '原样抛出超时，由调用方决定如何恢复', '当作模型回复为空，把工单文本存入 evidence']}
+  answer={3}
+  explanation="超时发生在读取模型回复之前，分类函数应原样抛出。输出修复需要一份实际收到的文本和按该文本得出的校验原因。"
+/>
+
+## 练习
+
+实现 `workspace/4.2/ticket_router.py`，判题检查 8 条要求。
+
+- 提示词区分分类指令、带答案的示例与当前工单
+- Schema 限定两个必填字段并拒绝多余字段
+- 通过本地校验的分类保留类别和原文证据
+- 本地校验区分非法 JSON 和字段不合规
+- 形状合规时仍拒绝空白或编造的工单证据
+- 第一次输出合规时只调用一次并返回分类
+- 输出校验失败后带原回复和错误原因重试一次
+- 两次输出仍不合规则报告失败，调用异常原样传出
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.2" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.2" />
+
+## 小结
+
+- 指令定义分类，示例展示怎样从工单选类别和摘证据。
+- 严格 Schema 约束支持的模型输出形状。应用检查解码结果、数据结构和工单原文。
+- 修复请求保留原工单、Schema、失败回复和具体原因。次数用尽时将失败交给调用方。
+
+## 延伸阅读
+
+- [OpenAI Structured Outputs：JSON mode 和严格 Schema 的区别](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=chat#json-mode)
+- [OpenAI Structured Outputs：拒绝的处理](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=chat#refusals)
+- [Python JSON 解码器](https://docs.python.org/3/library/json.html#json.JSONDecoder)

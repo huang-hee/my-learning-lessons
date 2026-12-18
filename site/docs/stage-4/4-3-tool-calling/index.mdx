@@ -1,0 +1,230 @@
+---
+lesson: '4.3'
+language: python
+goals:
+  - 说清模型提出调用与应用执行工具各自负责什么
+  - 写出查天气和算账的工具描述及本地校验
+  - 写出按调用 ID 组装一轮工具结果的代码
+  - 判断坏参数、未知工具与业务数据缺失各该回传什么
+prerequisites:
+  - '3.6'
+  - '4.2'
+---
+
+## 为什么需要
+
+用户发来一句「上海是什么天气？单价 0.10 元，买 3 件多少钱？」模型可以根据这句话提出两个调用。天气需要查数据，金额要按结算规则算。服务端收到的是两条待执行的请求，真正的数据和金额由应用取得。
+
+先从仓库根目录运行参考答案。课程命令会起本地模拟模型，结束后自动关闭。若终端已设置 `LLM_BASE_URL`，先用 `unset LLM_BASE_URL` 清掉它。
+
+```bash
+pnpm lesson demo 4.3
+```
+
+```text title="运行输出（节选）"
+第 1 幕　发清单，收调用
+请求公开的工具数：2
+模型请求 call_mock_1_0 get_weather {"city":"上海"}
+模型请求 call_mock_1_1 calculate_bill {"unit_price":"0.10","quantity":3}
+第 2 幕　应用执行并准备回传
+tool call_mock_1_0 {"city": "上海", "temperature_c": 22, "condition": "多云"}
+tool call_mock_1_1 {"total": "0.30", "currency": "CNY"}
+本轮结束，已准备对话历史；模型请求共 1 次。
+```
+
+`[[scenario:weather-and-bill]]` 让仓库的模拟模型返回固定调用。天气来自程序里的虚构查找表，金额来自实际计算。下一节 4.4 会用同样的消息结构，把工具结果送回模型继续请求。
+
+## 原理
+
+### 模型看到工具描述，应用持有函数
+
+在 Chat Completions 接口里，`tools` 是模型能选用的工具清单。每项的 `function` 带工具名、用途说明和参数 Schema。你可以把它想成给模型看的 API 文档。真正会查表或算钱的 Python 函数留在应用进程。模型的一条回复可能提出零条、一条或多条工具调用。[OpenAI 的 Chat Completions 工具调用示例](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat)
+
+<Figure
+  name="stage-4/4-3-tool-calling/tool-call-round"
+  alt="时序图分三列，依次是本地模拟模型、Python 应用和本地工具。应用先发消息和工具清单，模型回复一条含两个调用及其 ID 的 assistant 消息。应用依次校验并执行天气和算账工具，获得上海 22 摄氏度多云和人民币 0.30 元。应用保留原 assistant 消息，再按各自的调用 ID 附上两条 tool 消息，留给下一次模型请求。"
+  caption="图 1　一条模型回复提出两笔调用，应用分别执行并准备结果消息"
+/>
+
+示例里的 `request_assistant` 发送一次非流式 HTTP 请求，直接读取 `choices[0].message`。`tool_calls` 里每项的 `function.arguments` 是 JSON 字符串，解析后才得到参数对象。第一幕的 `{"city":"上海"}` 是模型给的参数。第二幕的 `22` 和「多云」来自工具。[Chat Completions 请求与回复字段](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
+```python file="../../../../lessons/stage-4/4-3-tool-calling/demo.py" region="round"
+```
+
+### 参数经过三层检查
+
+先根据调用名查固定登记表，再把参数字符串解码成对象，最后检查字段、类型以及取值范围。比如 `{"city":42}` 能解码成对象，但城市字段格式错了。`{"city":"杭州"}` 的字段格式正确，查找时才发现演示表没有这座城市。
+
+这一点和前端的表单约束相似。页面上的校验帮助用户填对，后端入口还会复查。模型拿到的 `parameters` 也起提示约束的作用，Python 入口依旧检查实际收到的参数。[参数字段与校验说明](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+
+运行同一演示可以看到第三幕。这里把失败输入直接送给本地分派函数，便于复现。
+
+```python file="../../../../lessons/stage-4/4-3-tool-calling/demo.py" region="failures"
+```
+
+```text title="运行输出（节选）"
+损坏的 JSON：{"error": {"code": "invalid_json", "message": "工具参数需要完整的 JSON 文本。"}}
+未知城市：{"error": {"code": "weather_unavailable", "message": "演示天气表里没有杭州。"}}
+```
+
+错误结果和成功结果一样会装入 `role: "tool"` 消息。外层 `tool_call_id` 说明哪条调用结束了，内层 `error.code` 和 `error.message` 说明失败原因。错误对象的格式是本课应用约定。
+
+### 金额先用整数分计算
+
+Python 的 `float` 和 JavaScript 的 `Number` 都会遇到二进制浮点近似。直接把 `0.10 * 3` 的结果变成字符串，会把近似值写进结果。把单价先转成整数分，乘法仍在整数里做，最后才补齐小数位。
+
+```bash
+python3 lessons/stage-4/4-3-tool-calling/examples/price_math.py
+```
+
+```python file="../../../../lessons/stage-4/4-3-tool-calling/examples/price_math.py" region="compare"
+```
+
+```text title="运行输出"
+直接用浮点数：0.30000000000000004
+先用整数分：30 分，格式化为 0.30 元
+```
+
+参数用 `"0.10"` 这样的字符串。整数部分写一到七位，数字用 ASCII 的 `0` 到 `9`。小数部分可以省略，写了小数点就要跟一到两位数字，所以 `".5"` 和 `"1."` 都无效。收到 `"1.7"` 时，小数部分右补一个 `0` 得到 70 分。没写小数部分时按 `00` 分算。
+
+公开的 JSON Schema 使用 JavaScript 正则语法描述 `pattern`，所以判题用 Node.js 检查这条声明。应用执行工具时由 Python 校验实际收到的金额。本课的参考写法用了两种引擎都支持的语法，因此两处可以共用同一个格式表达式。[JSON Schema 正则语法](https://json-schema.org/understanding-json-schema/reference/regular_expressions)
+
+数量是 1 到 9999 的 Python 整数。JSON Schema 的 `integer` 也接受 `1.0` 这样的整值，但 Python 解码后会得到 `float`。本课用 `type(quantity) is int` 拒绝该值和由 `true` 解码得到的 `True`。Python 的 `isinstance(True, int)` 会通过，所以这里要检查具体类型。[JSON Schema 整数](https://json-schema.org/understanding-json-schema/reference/numeric#integer) · [Python 布尔类型](https://docs.python.org/3/builtins/stdtypes.html#boolean-type-bool)
+
+### 用调用 ID 对上结果
+
+同一条 assistant 消息可以提出两次 `calculate_bill`，例如分别给苹果和梨算钱。工具名在这两笔里一样，每一笔的 ID 却不同。组装待发送的历史时，先留住原有消息与这条 assistant 消息，再为每个调用加一条 `tool` 消息。它的 `tool_call_id` 照抄该次调用的 `id`，`content` 用 `json.dumps` 序列化成本课约定的 JSON 字符串。[Chat Completions 的工具结果消息](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat)
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 4.3`。三步都在 `workspace/4.3/round_tools.py` 里完成。初始状态通过 1/9 条，普通文本回复会直接保留为一条 assistant 消息。每一步改完，在仓库根目录运行 `pnpm lesson test 4.3` 看通过数。
+
+### 第 1 步：实现工具与参数描述
+
+在文件开头添加 `import re`，放在 `type JsonObject` 之前。已有的 `PRICE_PATTERN` 和 `MAX_QUANTITY` 分别记录单价格式和数量上限，描述与校验会共用它们。用下面的实现替换 `tool_definitions`。
+
+```python file="../../../../lessons/stage-4/4-3-tool-calling/examples/steps/step1/round_tools.py" region="definitions"
+```
+
+在 `get_weather` 前加上 `WEATHER`，同时替换 `get_weather`。这样查找不到城市时能返回 `weather_unavailable`，缺字段、字段类型错或城市为空时则返回 `invalid_arguments`。`tool_error` 已在起始代码中。
+
+```python file="../../../../lessons/stage-4/4-3-tool-calling/examples/steps/step1/round_tools.py" region="weather"
+```
+
+替换 `calculate_bill`。`partition(".")` 将文本拆成整数部分、分隔符和小数部分，`divmod` 返回商和余数。`02d` 将余数写成至少两位的十进制数。
+
+```python file="../../../../lessons/stage-4/4-3-tool-calling/examples/steps/step1/round_tools.py" region="bill"
+```
+
+判题应通过 **4/9 条**。
+
+### 第 2 步：从调用名和原始参数分派
+
+在文件开头的 `import re` 前加 `import json`。在 `execute_tool` 前加上 `TOOLS`，并替换 `execute_tool`。先查登记表，再用 `json.loads` 读取原始文本。Python 默认接受 JSON 规范之外的 `NaN` 和 `Infinity`，这里传入 `parse_constant` 拒绝它们。只有对象能进入工具自己的字段检查。`ValueError` 包括 JSON 解码失败，`RecursionError` 让层数太深的参数也能收束成一条错误。
+
+```python file="../../../../lessons/stage-4/4-3-tool-calling/examples/steps/step2/round_tools.py" region="dispatch"
+```
+
+判题应通过 **7/9 条**。
+
+### 第 3 步：把结果组装为下一次的消息
+
+替换 `build_followup`。已有的 `read_tool_calls` 会把完整的一批调用读成 `(id, name, arguments)` 三元组。它先检查每条调用的外层形状和 ID。缺少 ID 或 ID 重复时，整批会抛出 `ValueError`，此时还没有执行任何一条。没有 `tool_calls` 时，它给出空列表，循环体也不会运行。
+
+```python file="../../../../lessons/stage-4/4-3-tool-calling/solution/round_tools.py" region="followup"
+```
+
+每条调用的结果都追加到新的 `followup` 列表，包括 `execute_tool` 返回的错误。模型给的 assistant 消息和原历史保留原样。判题应通过 **9/9 条**。
+
+## 常见错误
+
+- **单价 0.10 元买 3 件，结果打印了很多小数。** 用浮点数相乘后直接转字符串暴露了近似值。把单价文本转成整数分，乘完再补齐两位小数。
+- **数量传 `true`，账单仍按一件计算。** `isinstance(True, int)` 会通过。按本课的参数契约检查类型就是 `int`，再校验数量范围。被解析为 `float` 的 `1.0` 也会被拒绝。
+- **第一笔参数残缺，第二笔合法的账也没算。** 解码失败的异常一路冒出了循环。把可预期的参数错误转成对应调用的结果，随后照常处理下一笔。
+- **同名的两笔算账只收到一条结果。** 按工具名做键会相互覆盖，按顺序生成 ID 也可能失配。每条结果的 `tool_call_id` 应来自该笔调用。
+- **回传消息能序列化，模型接口却拿不到工具结果。** 把结果对象直接赋给 `content`，会让这个字段变成对象。先在该字段写入 JSON 字符串，再一起发送消息数组。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question='收到 `get_weather` 调用和参数 `{"city":"北京"}`。到此为止，能确定哪件事？'
+  options={['应用已查到北京天气', '模型请求应用按给定参数查询', '工具已经返回数据给模型', '用户已经收到天气回复']}
+  answer={2}
+  explanation="调用消息只说明模型请求应用查北京。应用还要校验参数并查表，看到工具结果消息才能知道取得了什么。"
+/>
+
+<Quiz
+  type="single"
+  question='工具表里有 `get_weather`。模型传入 `{"city":"杭州"}`，本地表只收录上海、北京和成都。应产生哪种结果？'
+  options={['标记模型没有选择工具', '返回 invalid_json 参数解析错误', '返回 unknown_tool 工具名错误', '返回 weather_unavailable']}
+  answer={4}
+  explanation="工具名、JSON 形状和城市字段都符合约定，查表才发现数据缺失。unknown_tool 表示登记表没有这个函数。"
+/>
+
+<Quiz
+  type="single"
+  question='模型为算账发来 `unit_price` 是 `"0.10"`、`quantity` 是 `true` 的参数。应用应该怎么处理？'
+  options={['把它当无效参数', '把 true 当成数量 1', '认为外层 JSON 解析失败', '把它当成缺失数量并补默认值']}
+  answer={1}
+  explanation="解码后数量变成 Python 的 True。它在数值场景可以表现为 1，本课的数量契约只接受类型为 int 的值。"
+/>
+
+<Quiz
+  type="single"
+  question="同一轮有两次 `calculate_bill`，调用 ID 分别是 `bill-7` 和 `bill-4`。怎样写回两次结果？"
+  options={['将工具名作为 ID，让模型按参数匹配', '用消息数组的序号 0、1 填结果 ID', '给每条结果填入对应的调用 ID', '合成一条结果，使用第一笔的 ID']}
+  answer={3}
+  explanation="工具名只说明调用了哪个函数。两条消息分别带回 bill-7 与 bill-4，接收方才能区分两笔请求。"
+/>
+
+<Quiz
+  type="single"
+  question="第一笔天气调用的 `arguments` 缺少闭括号，第二笔账单调用合法。已经收到两条不同的调用 ID。如何继续？"
+  options={['丢掉天气调用，只附上账单结果', '为天气记错误，继续算账并记录金额', '将两条调用都标成 JSON 解析失败', '给两条调用共用一条错误消息']}
+  answer={2}
+  explanation="参数损坏属于单笔失败，仍需用该 ID 记录结果。第二笔能独立执行，成功也要用它自己的 ID 回传。"
+/>
+
+<Quiz
+  type="single"
+  question="当前历史里只有用户消息，模型刚回复一条含 `tool_calls` 的 assistant 消息。应用构造下一次请求的 `messages` 时，结果应放在哪里？"
+  options={['把结果对象覆盖到用户消息里', '先写两条工具结果，再追加模型的调用消息', '跳过模型原消息，直接追加结果数组', '保留用户和 assistant 消息，再追加工具结果']}
+  answer={4}
+  explanation="接收方先读到原调用，才有 ID 可以和随后到来的 tool_call_id 配对。跳过 assistant 会丢掉所引用的调用记录。"
+/>
+
+## 练习
+
+实现 `workspace/4.3/round_tools.py`，让本地模拟模型提出的天气和账单请求都能执行并装入一轮对话历史。判题会检查 9 条要求。
+
+- 声明查天气和算账的参数约束
+- 按城市查演示天气，查不到时返回可区分的错误
+- 精确计算人民币总额并保留两位小数
+- 区分损坏的 JSON 和有效 JSON 中的非对象参数
+- 拒绝缺失、多余、类型错误和超出范围的参数
+- 按登记的工具名分派，未知名称返回错误
+- 保留对话历史和调用消息，按原 ID 回传每笔结果
+- 单个调用失败仍回传该条错误，且继续处理其余调用
+- 助手只返回普通文本时不生成工具消息
+
+```bash
+pnpm lesson start 4.3
+pnpm lesson test 4.3
+pnpm lesson demo 4.3 --mine
+```
+
+选做题：试着用 `Decimal` 从文本构造金额，在相同的参数范围内跑过既有判题。[Python Decimal](https://docs.python.org/3/library/decimal.html#decimal.Decimal)
+
+## 小结
+
+- 模型通过函数名和参数请求工具，应用根据登记表找到函数，并校验收到的实际参数。
+- 固定两位小数的人民币金额可以用整数分计算，输出时再格式化为金额字符串。
+- 一条调用对应一条 `tool` 消息。保留模型原先给出的 assistant 消息，用 `tool_call_id` 匹配每笔成功或失败结果。
+
+## 延伸阅读
+
+- [OpenAI Function calling 的 Chat Completions 示例](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat)
+- [Python JSON 编码和解码](https://docs.python.org/3/library/json.html#module-json)
+- [Python 浮点近似与显示精度](https://docs.python.org/3/tutorial/floatingpoint.html)
+

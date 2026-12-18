@@ -1,0 +1,261 @@
+---
+lesson: '4.13'
+language: python
+goals:
+  - 说清关键词和向量各在哪类查询上容易漏召回
+  - 写出按名次融合并按片段 ID 去重的检索逻辑
+  - 判断一段证据是在候选阶段丢失，还是在重排后跌出了前几名
+  - 写出 Recall@k 并用同一组标注比较四种检索结果
+prerequisites:
+  - '4.12'
+---
+
+## 为什么需要
+
+员工问「TR-09 规定了什么？」向量检索最先给出高铁和租车条款。真正含有 `TR-09` 的网约车条款在第三位。如果只给模型前两条，模型就看不到依据。换个问题「住宾馆付完钱要留下什么证明？」关键词又一条都找不到。文件写的是「住宿」「发票」「入住明细」，提问的人用的是另一套说法。
+
+在仓库根目录运行演示。差旅制度、问题、片段向量都是本地固定样本。
+
+```bash
+pnpm lesson demo 4.13
+```
+
+```text title="运行输出（节选）"
+编号｜TR-09 规定了什么？｜标注 taxi
+  重排输入 taxi, rail, car-rental
+  关键词 taxi｜R@1=1.00 R@2=1.00
+  向量 rail, car-rental, taxi｜R@1=0.00 R@2=0.00
+  融合 taxi, rail, car-rental｜R@1=1.00 R@2=1.00
+  重排 taxi, rail, car-rental｜R@1=1.00 R@2=1.00
+改写｜住宾馆付完钱要留下什么证明？｜标注 hotel-receipt
+  重排输入 hotel-receipt, hotel-booking, advance
+  关键词 （空）｜R@1=0.00 R@2=0.00
+  向量 hotel-receipt, hotel-booking, advance｜R@1=1.00 R@2=1.00
+  融合 hotel-receipt, hotel-booking, advance｜R@1=1.00 R@2=1.00
+  重排 hotel-receipt, hotel-booking, advance｜R@1=1.00 R@2=1.00
+```
+
+这节课把两路结果合在一起，再给入选片段排一次序。输出是带顺序的片段 ID，便于定位召回问题。4.14 会讲怎样用检索到的证据生成可核实的引用，以及证据不足时如何拒答。
+
+## 原理
+
+### 两路候选各看一种信号
+
+候选是暂时留下、供下一步筛选的片段。关键词检索数问题和片段有几个相同的词。以英文编号为例，`tr-09` 和 `TR-09` 折叠大小写后相同。查询包含 `TR-09` 时，这个词能把网约车条款从一堆交通材料中挑出来。按相同词计分时，「住宾馆」和「住酒店」依然是两个词。
+
+这里的 `Chunk` 和 `Query` 预先写好了关键词 `terms` 和向量 `vector`，可以直接检查每一步用到的输入。正式系统可以先分词、统一词的写法，再用倒排索引按词找到包含它的片段。向量检索用嵌入模型把文字变成向量。本课用词交集和手写三维向量，把注意力留给候选与排名。三个向量分量粗略表示住宿、交通和办理流程三个方向。它们包括会把问题送错方向的样本，光凭这组向量无法估计真实嵌入模型的效果。
+
+```python file="../../../../lessons/stage-4/4-13-hybrid-search-rerank/solution/policies.py" region="types"
+```
+
+```python file="../../../../lessons/stage-4/4-13-hybrid-search-rerank/solution/policies.py" region="queries"
+```
+
+余弦相似度比较两个向量的方向。沿用 4.12 的做法，用点积除以两边向量长度的乘积。练习直接给出 `_cosine` 和 `_rank`。零向量没有可比较的方向，这里的教学规则把它的相似度记为 0。对于正式索引，需要在入库和查询时决定是否拒绝这种输入。
+
+```python file="../../../../lessons/stage-4/4-13-hybrid-search-rerank/starter/retrieval.py" region="shared"
+```
+
+### 融合时看名次
+
+关键词交集可能得 3 分，余弦相似度可能是 0.9。分数所用的尺度不同。直接做加法，会让数值范围更大的一路通常更有分量，还要额外处理某个候选只在一路出现的情况。
+
+倒数排名融合（Reciprocal Rank Fusion，RRF）让每张榜都按名次贡献分数。一条候选在某榜排第 `rank` 名，就加 `1 / (rank_constant + rank)` 分。名次从 1 开始，`rank_constant` 用来缓和头部相邻名次的分差，本课默认 60。某榜没有某条候选，那一榜的贡献是 0。
+
+拿「排序」这题算一遍。两路都把高铁 `rail` 排在第 1，网约车 `taxi` 分别排第 2 和第 3。
+
+| 片段 | 关键词名次 | 向量名次 | RRF 分数 |
+| --- | --- | --- | --- |
+| `rail` | 1 | 1 | `1/61 + 1/61` |
+| `taxi` | 2 | 3 | `1/62 + 1/63` |
+| `car-rental` | 未入榜 | 2 | `1/62` |
+
+同一片段在两张榜上各贡献一次，输出时仍只有一个 ID。单张榜出现重复 ID 时，先保留第一次出现的位置关系、去重，再从 1 开始重新编号，重复项才不会挤掉后面的名次。
+
+### 重排只给入选片段再打一次分
+
+<Figure
+  name="stage-4/4-13-hybrid-search-rerank/hybrid-pipeline"
+  alt="同一个查询分别走关键词和向量。关键词得到 rail、taxi、deadline，向量得到 rail、car-rental、taxi。RRF 合并后的整榜是 rail、taxi、car-rental、deadline。只把前三条交给重排，taxi 的正文同时有发票和行程单，重排后升至第一。"
+  caption="两路召回、RRF 融合、对融合后的前 3 条重排"
+/>
+
+RRF 已经知道哪些片段排得靠前，但不知道员工问的是不是「发票和行程单都要交」。重排把问题和候选原文放到一起看。本课逐条检查问题和正文是否同时包含「入住明细」「行程单」「发票」，每个共同短语记 1 分。交通问题下，高铁条款得 1 分，网约车条款得 2 分，靠原文把 `taxi` 提到第一位。得分相同时沿用融合顺序。
+
+工程里可以换成逐对读取查询和正文的模型，例如 cross-encoder。逐对判断比检索阶段只比较已经算好的向量多做了一次计算，所以通常只对较小的候选池执行。课内的短语规则既会帮忙，也会出错。「不问发票」仍会触发「发票」，让高铁条款排到期限条款前面。
+
+这里有三个独立的数。本次实验前两个都设为 3，最后一个分别取 1 和 2。
+
+| 参数 | 控制什么 |
+| --- | --- |
+| `ROUTE_DEPTH` | 关键词和向量榜各保留最多多少候选 |
+| `RERANK_DEPTH` | 融合后有多少片段交给重排 |
+| `k` | 用每张榜的前几条算指标 |
+
+将 `RERANK_DEPTH` 从 3 缩到 1，融合整榜仍把 `taxi` 排在第 2。只取第 1 条建立重排池后，重排只收到 `rail`。这时换重排模型也找不回被截掉的条款。
+
+```text title="运行输出（节选）"
+第 3 幕　缩小候选池，重排看不见证据
+融合 rail, taxi, car-rental, deadline
+重排输入 rail｜重排输出 rail｜标注 taxi
+```
+
+### 用同一组标注算 Recall@k
+
+Recall@k（前 k 条召回率）回答「需要的证据有多少进了前 k 条」。先取排序结果的前 k 条，按片段 ID 去重，再数其中有多少在人工标注集合里。除数是全部相关片段数。比如标注有两条，前两条都重复了其中一条，Recall@2 只有 `1/2`。本课标注要求每题至少有一段相关证据。无标注的题没有这个分母，4.15 会专门讲应拒答样本怎么评测。
+
+标注关心片段能不能提供题目所需的证据。例如「改写」问住宿报销需要什么凭证，`hotel-receipt` 列出了材料。`hotel-booking` 也谈酒店，但只说明预订凭证。
+
+演示用同一组问题和标注比较关键词、向量、融合和重排四张榜。先给每题算各榜的 Recall@1 和 Recall@2，再对五道题取平均。「融合」用完整的 RRF 榜，「重排」用候选池排出的榜。要单看重排改变了什么，可以给逐题输出中的「重排输入」也算一次 Recall@k，再和重排输出比较。
+
+```text title="运行输出（节选）"
+第 2 幕　对每题的召回率取平均
+  关键词｜R@1=0.40 R@2=0.60
+  向量｜R@1=0.40 R@2=0.40
+  融合｜R@1=0.60 R@2=0.80
+  重排｜R@1=0.60 R@2=0.80
+```
+
+融合保住了两路各自擅长的条款，Recall@2 达到 0.80。融合与重排的平均分一样，逐题排序却变了。「排序」的正确片段从第 2 名升到第 1 名，「退化」从第 1 名跌到第 2 名。「漏召回」要找的预支条款 `advance` 两路都没带进来，融合和重排都没有命中。这个数据只描述眼前的五道题，完整评测还会查回答能否忠于检索证据，见 4.15。
+
+## 动手写
+
+从仓库根目录执行 `pnpm lesson start 4.13`，编辑 `workspace/4.13/retrieval.py`。起始代码自带数据、演示、排序和余弦计算。课程用同一批函数跑判题和报告，`limit`、`rank_constant` 和 `k` 都用非负整数。每步改完回到仓库根目录执行 `pnpm lesson test 4.13`。
+
+### 第 1 步：各取一份候选
+
+在 `retrieval.py` 替换 `keyword_search` 和 `vector_search`。关键词用集合交集避免重复计数，`casefold()` 在比较前统一大小写。向量用现成的 `_cosine` 打分。`_rank` 按分数降序排列，分数值相等时按片段 ID 升序，再切到指定条数。余弦和后面融合使用的都是程序算出的浮点分数，哪怕只差一点也按分数排序。
+
+```python file="../../../../lessons/stage-4/4-13-hybrid-search-rerank/examples/steps/step1/retrieval.py" region="keyword"
+```
+
+```python file="../../../../lessons/stage-4/4-13-hybrid-search-rerank/examples/steps/step1/retrieval.py" region="vector"
+```
+
+改完应满足 2 条。用 `pnpm lesson demo 4.13 --mine` 能观察两份候选榜，下一步再补融合榜。
+
+### 第 2 步：按名次合成一张榜
+
+把文件顶部的 `from math import sqrt` 改为 `from math import fsum, sqrt`。替换 `fuse`，用 `dict.fromkeys(ranking)` 依次保留首次出现的 ID，就像 JavaScript 用 `new Set(ranking)` 后按插入顺序遍历。每个 ID 的贡献都攒进一个列表，交给 `fsum` 加起来。融合输出整张榜，演示脚本在调用它之后才切出用于重排的部分。
+
+```python file="../../../../lessons/stage-4/4-13-hybrid-search-rerank/examples/steps/step2/retrieval.py" region="fuse"
+```
+
+改完应满足 5 条。演示里的融合榜有结果，同一个片段只保留一次。
+
+### 第 3 步：给候选重排，计算召回率
+
+替换 `rerank`。先选出问题包含的短语，再对每条候选的正文计分。Python 的 `sorted` 是稳定排序，哪怕按降序排，相同分数也保持原来的先后。用这一点保住同分候选原有的融合顺序。
+
+```python file="../../../../lessons/stage-4/4-13-hybrid-search-rerank/examples/steps/step3/retrieval.py" region="rerank"
+```
+
+替换 `recall_at`。先截取前 k 条，再去重、取交集。遇到没有标注的题抛出 `ValueError`，调用方据此知道这道题需要另一种计分方式。
+
+```python file="../../../../lessons/stage-4/4-13-hybrid-search-rerank/examples/steps/step3/retrieval.py" region="recall"
+```
+
+改完应满足全部 8 条。再运行 `pnpm lesson demo 4.13 --mine`，核对四路逐题结果和汇总。
+
+## 常见错误
+
+### 短榜用零命中补齐
+
+直接给所有片段打分再切前几条，会让关键词漏召回的问题也输出一堆零分片段。「改写」本来就没有命中词，关键词榜应该为空。检查 `keyword_search` 是否只把正分片段放进榜单。
+
+### 同一条款在融合结果里出现两次
+
+用拼接把两张榜串起来，`rail` 会占两个位置，另一个片段可能被截掉。融合用 ID 建表，同一路先去重再编号，来自不同路的贡献累加到同一个 ID 上。
+
+### 两份榜上都出现的候选仍排在末尾
+
+把分数相加写成覆盖，只能保留最后一路的名次。试一张榜的第 2 名在另一张榜也排第 2、两张榜的第 1 名却互不相同的例子，默认参数下，第 2 名应该上升到融合榜第一。
+
+### 重排后出现未入池的条款
+
+如果重排遍历全部片段，第三幕只给 `rail` 时也可能冒出 `taxi`。这样会绕过系统给重排设的计算量上限，报告也看不出哪一环漏了。重排的循环应只遍历调用方给的 `candidates`。
+
+### 前两条有重复片段，召回率仍接近满分
+
+逐项加命中会把同一条证据算两次。先截前 k 条再按 ID 去重。先去重再截断会把排在第 k 条以外的证据提前算进来。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="查 TR-09 时，关键词榜有 taxi，向量榜前两名都是其他交通条款。怎样让两种信号都有机会进入候选池？"
+  options={['两路各取候选，按同一片段 ID 融合', '只用向量榜前两名，再请重排器猜编号', '检索前统一删除 TR-09 这类编号', '只取同时出现在两路结果中的片段']}
+  answer={1}
+  explanation="两路先各取一份候选，再按 ID 合并，关键词命中的 taxi 有机会进入候选池。按交集筛掉只在关键词榜出现的片段，会丢掉这路带来的新证据。"
+/>
+
+<Quiz
+  type="single"
+  question="两榜是 [a, b] 和 [c, b]，默认参数下合并后哪条排第一？"
+  options={['a，因为它最早被写入融合分数表', 'c，因为最后一张榜对最终排序优先', 'b，因为它在两张榜里都有名次贡献', '三条并列，每条在各自榜单都出现过']}
+  answer={3}
+  explanation="b 得到两份 1/62，比 a 或 c 的单份 1/61 大。a 在数组里先出现只影响遍历顺序，最终排序由融合分数决定。"
+/>
+
+<Quiz
+  type="single"
+  question="融合整榜是 [rail, taxi, car-rental, deadline]，只把 rail 交给重排。哪项改动能让重排有机会把 taxi 提到首位？"
+  options={['只调大评价时使用的 k，再跑同一批标注', '增大融合后交给重排的条数', '保持候选不变，把同分规则改成按 ID 排序', '把重排器里的发票命中权重翻倍']}
+  answer={2}
+  explanation="把融合后的保留数至少调到 2，重排才能看见 taxi。把 k 调大只扩大对最终结果的计分窗口，无法把缺失的候选补进去。"
+/>
+
+<Quiz
+  type="single"
+  question="标注为 {b, c}，返回 [b, b, a, c]。Recall@2 是多少？"
+  options={['1，因为前两条结果都是相关片段', '0.25，因为返回列表有四条记录', '0，因为前两条结果没有同时命中 b 和 c', '0.5，因为前两条只覆盖一个标注 ID']}
+  answer={4}
+  explanation="先截出前两条，再将两个 b 合并成一个，命中 1 个标注。分母是两个标注片段，得 1/2。按结果条数累计会高估召回。"
+/>
+
+<Quiz
+  type="single"
+  question="重排前后两道题的 Recall@1 都平均为 0.50。哪份报告还能告诉你重排是否让其中一题退步？"
+  options={['每道题重排前后的第一名和标注 ID', '四种方案的候选上限与总运行次数', '这两题把 k 设为 2 后的平均召回率', '重排只跑一次时消耗的总时间']}
+  answer={1}
+  explanation="逐题核对第一名与标注，才能看出哪道题的第一名由命中变成了未命中。两题一进一退时均值相同。k=2 的均值也无法说明谁从第一名跌到第二名。"
+/>
+
+<Quiz
+  type="single"
+  question="演示的「漏召回」里，关键词榜为空，向量榜也没有唯一相关的 advance。把 RRF 平滑常数从 60 调到 10，会看到什么？"
+  options={['advance 会因为分数差放大进入候选', '两路榜单将按新的常数重新生成候选', '融合分差会变，advance 仍缺席', '向量榜靠后的片段会被移出融合整榜']}
+  answer={3}
+  explanation="RRF 只对已经入榜的片段计分。这题只有向量榜有候选，调常数会改变每个名次的分数和分差，融合整榜仍保留向量榜的成员和顺序。"
+/>
+
+## 练习
+
+在 `workspace/4.13/retrieval.py` 完成以下行为。
+
+- 关键词候选按不重复的命中词数排序，排除零命中的片段
+- 向量候选按余弦相似度排序，只取指定条数
+- 融合时同一片段只输出一次，并累加它在不同榜单的贡献
+- 融合按从 1 开始的名次计算分数，并使用给定的平滑常数
+- 单个榜单有重复片段时，先按首次出现去重再计算名次
+- 重排按查询与候选正文共同出现的指定短语数降序排列
+- 只重排传入的候选，短语得分相同就保留原顺序
+- Recall@k 用前 k 条命中的不同标注片段数除以全部标注片段数
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.13" />
+<Command step={2} title="判题" command="pnpm lesson test 4.13" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.13" />
+
+选做。在自己的 `demo.py` 把 `RERANK_DEPTH` 从 3 改成 2。先预测「退化」和「排序」的重排前两名分别怎么变，再用 `pnpm lesson demo 4.13 --mine` 检查。对照融合整榜和重排输入，找出哪些片段失去了参与重排的机会。
+
+## 小结
+
+- 关键词提供术语和编号的精确命中，向量提供同义改写的候选。RRF 把两路名次转成可相加的分数。
+- 重排根据查询和正文重新打分，候选深度决定它能看到哪些片段。
+- 用同一组标注和同一个 k 比较召回率。保留逐题结果才能定位个别问题的退步。
+
+## 延伸阅读
+
+- PostgreSQL 文档描述了分词、词形规范化和索引如何配合。[全文检索简介](https://www.postgresql.org/docs/18/textsearch-intro.html) · [倒排索引举例](https://www.postgresql.org/docs/18/textsearch-indexes.html)
+- RRF 原论文给出了按名次计算分数的公式和常数的作用。[Reciprocal Rank Fusion](https://cormack.uwaterloo.ca/cormack/cormacksigir09-rrf.pdf#page=1)
+- Sentence Transformers 文档展示检索器筛候选、cross-encoder 逐对计算相关度的两阶段做法。[Retrieve & Re-Rank](https://www.sbert.net/examples/sentence_transformer/applications/retrieve_rerank/README.html#re-ranker-cross-encoder)

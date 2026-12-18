@@ -1,0 +1,357 @@
+---
+lesson: '4.20'
+language: python
+goals:
+  - 说清知识库授权、文档版本和原文偏移怎样共同确定一条引用
+  - 写出支持版本提交、混合检索、原文摘录和拒答的 Python 服务
+  - 判断提问、检索和引用打开各在哪一步检查知识库权限
+  - 写出能分别找出召回失败、摘录错误、伪造引用和错误拒答的评测
+prerequisites:
+  - '3.18'
+  - '4.11'
+  - '4.13'
+  - '4.14'
+  - '4.15'
+  - '4.18'
+---
+
+## 为什么需要
+
+出差同事问「过夜能报多少？」工作台显示 500 元，他按这个数订了酒店。财务说当前标准已经改成 650 元。同事点开回答里的「差旅与报销」，看到的又是刚更新的制度，找不到回答中的 500 元。这里出了两件事。提问用了旧版，引用也没记住当时使用的是哪一版。
+
+这节把文档处理、检索、摘录、评测和 HTTP 服务串起来。工作台在第 5 阶段会用它列出可访问的知识库、提交问题和打开出处。先在仓库根目录跑参考实现。脚本用临时 SQLite 文件和真实本机 HTTP 请求，结束后清理临时文件。
+
+```bash
+pnpm lesson demo 4.20
+```
+
+```text title="运行输出"
+第 1 幕　同义问法拿到当前制度
+HTTP 200：住宿每晚最高报销 650 元。
+出处：expense-policy v2 / 住宿标准（TRAVEL-07）
+第 2 幕　当前知识库找不到财务条款
+HTTP 200：no_evidence
+第 3 幕　换路径也读不到另一个知识库
+HTTP 404：not_found
+```
+
+第 2 幕里提问已经被处理，用户得到一次业务拒答。第 3 幕的请求不在身份权限内，服务端在读取原文前就拒绝访问。前端可以把两种结果分别显示为「这个知识库没有依据」和「资源不可见」。
+
+## 规格
+
+工作台契约使用 JSON。所有示例身份都是固定的本地教学标签。运行服务时绑定在 `127.0.0.1`。工作台可用同源开发代理转发请求与 `Authorization` 请求头。接入真实身份、配置 HTTPS 和部署是后续工作。Python 的 `ThreadingHTTPServer` 仅用于本地示例。 [Python HTTP 服务文档](https://docs.python.org/3/library/http.server.html#http.server.ThreadingHTTPServer)
+
+| 身份标签 | 知识库 | 权限 |
+| --- | --- | --- |
+| `demo-travel-editor` | `travel` | 读写 |
+| `demo-travel-reader` | `travel` | 只读 |
+| `demo-finance-editor` | `finance` | 读写 |
+
+先用 `GET /health` 检查服务是否就绪，成功时返回 `200` 和 `{"status":"ok"}`。知识库的四个接口都以 `/v1/knowledge-bases` 开头，请求需带 `Authorization: Bearer <教学身份>`。提问和上传的 JSON 请求体使用 `Content-Type: application/json`。
+
+1. **列出可访问的知识库**。用 `GET /v1/knowledge-bases`，成功时返回 `200`。`knowledge_bases` 数组中的每项包含 `id`、`title` 和 `can_write`。
+2. **提问**。向 `POST /v1/knowledge-bases/{kb_id}/ask` 传 `question`，成功时返回 `200`，响应含 `status`、`answer`、`reason` 和 `citations`。
+3. **上传新版本**。向 `PUT /v1/knowledge-bases/{kb_id}/documents/{doc_id}` 传 `title`、`version` 和 `markdown`，成功时返回 `201`、`doc_id` 和 `version`。
+4. **查看引用原文**。用 `GET /v1/knowledge-bases/{kb_id}/documents/{doc_id}/{version}` 取指定版本。成功时返回 `200`，响应含 `doc_id`、`title`、`version` 和 `markdown`。
+
+工作台应先区分业务拒答和请求错误，再决定显示答案还是提示。
+
+- 有答案时，`status` 为 `answered`，`reason` 为 `null`。每条引用包含 `doc_id`、`title`、`version`、`section`、`start`、`end`、`quote`。
+- 业务拒答时，`status` 为 `refused`，`reason` 为 `no_evidence` 或 `ambiguous`，`answer` 为 `null`，`citations` 为空数组。
+- 请求错误返回 `{"error":"错误码"}`。无身份用 `401 unauthorized`，只读身份上传用 `403 forbidden`。访问其他库的资源和访问不存在的资源统一用 `404 not_found`。字段无效用 `400 invalid_body`，请求体超过 256 KiB 用 `413 body_too_large`，版本重复或落后用 `409 version_conflict`。
+- 文档 ID 使用小写字母、ASCII 数字或连字符，1～64 个字符，首位为字母或数字。上传的标题、正文和问题分别限制为 120、20,000、240 个码点。版本范围为 1 到 `2^53 - 1`，工作台可以用 JavaScript 的 `number` 精确读写。JSON 布尔值不属于版本。
+
+## 契约测试说明
+
+判题走真实的本机 HTTP 路由，使用独立临时库和由系统分配的端口。评测走同一套切分、排名、摘录逻辑，把正例的预期文档 ID、版本和章节作为标注。每个正例只有一条预期证据，所以本课的 Recall@k 是「有多少题的前 k 段找回了标注」，除以有标注的题数。摘录逐字比对，引用另行核对偏移等字段。故意伪造偏移的判题会把召回记为成功、引用记为失败。 [4.15 的 RAG 评测](/stage-4/4-15-rag-evaluation/)
+
+## 原理
+
+### 先确定用哪个库的哪一版
+
+SQLite 将制度保存在一个本地数据文件里。Node 里用 JSON 文件也能跨重启保存内容。这里还要保证两个请求同时更新时，检查旧版本和写入新版本是一次提交。SQLite 事务提供了这个边界。上传时在写事务内读取最高版本，只有新版号更大才插入。查当前制度时只读每篇文档的最高版本，旧版保留给已发出的引用。语料都是虚构的。 [SQLite 事务](https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions)
+
+| 知识库 | 文档与版本 | 制度内容 |
+| --- | --- | --- |
+| 差旅 | `expense-policy` v1、v2 | 住宿上限从 500 元升至 650 元，报销期限仍为出差后 15 个自然日 |
+| 差旅 | `transport-policy` v1 | 高铁只可报销二等座 |
+| 财务 | `expense-policy` v1 | 单笔超过 3000 元须财务主管审批 |
+
+同名文档在不同知识库可以独立存在，所以存储的主键是 `(kb_id, doc_id, version)`。主键是数据库中用来唯一标识一行的字段组合。问答从已授权的知识库取文档，再做切分和排名。这样另一个库的资料连候选都进不来。试着对照前面演示的第 2、3 幕，分别看提问和查原文这两条读取路径。 [SQLite 主键](https://www.sqlite.org/lang_createtable.html#the_primary_key)
+
+<Figure
+  name="stage-4/4-20-knowledge-base-agent/knowledge-flow"
+  alt="问答流程从上到下。验证调用者后，只取有权限的知识库的当前文档版本。切分时记录章节和原文偏移，然后合并字面与主题两路排名。证据唯一时返回摘录及其版本、章节、偏移，无依据或有歧义时从右侧分支返回拒答。"
+  caption="图 1　检索只处理有权限的当前制度，引用仍能定位指定历史版"
+/>
+
+### 混合检索只负责找候选
+
+字面检索把中文相邻两个字当作词项，完整保留 `TRANSPORT-02` 一类编号。主题检索把每个主题写成一组已知表达。例如「过夜能报多少」和「住宿标准」会在表示住宿的同一个向量维度上置 1。计算余弦相似度时，这两种表达即使字面没有交集，仍能在主题这一路命中。参考答案的维度和值都是写在课内的规则，离线可重跑。 [4.13 的混合检索与重排](/stage-4/4-13-hybrid-search-rerank/)
+
+两路分数的单位不同。字面分数是共有词项的个数，主题分数是向量相似度。本课用倒数排名融合（RRF）处理。先各自降序排，再给某路的第 `r` 名加 `1 / (60 + r)`。同一段的两路贡献相加，缺席一路就只拿另一路的分。用「高铁席别 H-103 H-104 H-105 H-106 H-107 H-108」提问时，「其他」段落凭六个编号拿到字面第一。「高铁席别」段落在字面榜排第二，在主题榜排第一，因此融合后排第一。直接相加原始分数会让「其他」段落排第一。
+
+### 回答和引用要能对上原文
+
+这节做的是抽取式回答。命中明确问法且只有一个对应章节的候选段落时，直接摘录段落原文。问题不在约定问法中，或只找到不对应该主题的候选，就返回 `no_evidence`。一个问题同时识别出两个主题，或者同一主题有多个不同证据段，返回 `ambiguous`。因此检索分最高的段落也可能得不到回答。 [4.14 的引用与拒答](/stage-4/4-14-citations-refusal/)
+
+```python file="../../../../lessons/stage-4/4-20-knowledge-base-agent/solution/policy_docs.py" lines="10-28"
+```
+
+`start` 包含起点，`end` 不包含终点。偏移数的是 Python 字符串的 Unicode 码点。保存原文时保留换行和空格，切分只在记录偏移时去掉段落边缘空白。工作台打开一条引文时，从回答的知识库和引用的版本去取原文。在 JavaScript 中可以用 `Array.from(markdown).slice(start, end).join('')` 把偏移还原成字符串。直接用 `markdown.slice(start, end)` 按 UTF-16 代码单元数位置，原文中的 🧳 会占两个单位。 [MDN 的字符串迭代器](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/Symbol.iterator)
+
+引用能帮用户核对「系统读到了哪个版本中的哪段话」。这套规则只会识别约定的制度章节和问法。同一主题存在分地区、报销人或时间的规则时，本课保守地拒答，扩展场景要先读清楚条件。输出没有调用模型生成文字，评测结果也没有覆盖模型对开放问法的表现。
+
+## 动手写
+
+代码复制到 `workspace/4.20/`。起始代码已给出虚构知识库成员、数据类、表结构、主题表、HTTP 收发处理和演示脚本。还没完成的业务路由返回 `501 unfinished`。仓库根目录运行以下命令。
+
+```bash
+pnpm lesson start 4.20
+pnpm lesson test 4.20
+```
+
+中间参考快照在 `lessons/stage-4/4-20-knowledge-base-agent/examples/steps/`。最后可对照同一课程目录下的 `solution/`。每步结束后用 `pnpm lesson test 4.20 --verbose` 看满足数和失败说明。
+
+| 完成到哪里 | 累计满足 |
+| --- | ---: |
+| 起始代码 | 2 |
+| 第 1 步　解析 | 4 |
+| 第 2 步　存储 | 7 |
+| 第 3 步　检索 | 10 |
+| 第 4 步　回答 | 12 |
+| 第 5 步　HTTP | 18 |
+| 第 6 步　评测 | 20 |
+
+### 第 1 步　拆成能定位的段落
+
+改 `policy_docs.py` 的 `split_markdown`。已有的 `HEADING` 匹配一、二级标题，`FENCE` 匹配反引号或波浪号围栏。用 `splitlines(keepends=True)` 逐行扫描，累计原始行的长度。去掉行尾的 CR、LF 后再识别标题或围栏。
+
+- 默认章节名为「正文」。遇到标题先结束上一个段落。一级标题只跳过，二级标题用剥掉边缘空白的标题文字更新章节。
+- 用空行、标题、围栏开头或文档末尾结束段落。记录首行偏移和结束偏移。去掉段落边缘空白时相应移动两个偏移，段落内换行保留。
+- 记录开启围栏的字符和长度。只有同一种字符、数量不少于打开时且后面没有说明文字，才关闭围栏。围栏里的标题和示例正文都跳过。
+
+判题用 CRLF、缩进、emoji 和嵌套短围栏核对原文切片。这里支持 H1、H2、空行和围栏这部分 Markdown。表格会原样进入段落。第 1 步累计应满足 4 条。
+
+### 第 2 步　写入新版本，保留旧版本
+
+改 `policy_store.py` 里的 `Store.put`、`Store.current` 和 `Store.get`。起始代码已经准备好 `connect`、`closing` 和建表的 SQL。每次打开自己的连接，用完退出 `closing`。变量值使用 SQL 的 `?` 占位符绑定。把 SQLite 最终返回的五列按 `kb_id, doc_id, title, version, markdown` 传给 `Document`。 [Python sqlite3 参数绑定](https://docs.python.org/3/library/sqlite3.html#how-to-use-placeholders-to-bind-values-in-sql-queries)
+
+- `put` 先用 `db.execute("BEGIN IMMEDIATE")` 取得写事务，再按同一 `kb_id` 和 `doc_id` 查 `MAX(version)`。旧版或重复版本用 `db.execute("ROLLBACK")` 回滚并返回 `False`。其余插入，用 `db.execute("COMMIT")` 提交后返回 `True`。
+- `current` 查询只限所给的知识库。可以在主查询的 `WHERE` 里用相关子查询：每行的 `version` 等于与该行同库、同文档 ID 下的最大版本。按文档 ID 排序。
+- `get` 用知识库 ID、文档 ID、指定版本查一行。查不到返回 `None`。供工作台打开旧引用。
+
+起始代码的 `connect` 设置了 `autocommit=True`。在这个模式下，连接的 `commit()` 和 `rollback()` 方法对手动开启的事务没有作用。用上面的 SQL 语句结束事务，否则退出 `closing` 时会丢弃未提交的写入。 [Python sqlite3 的 autocommit 属性](https://docs.python.org/3/library/sqlite3.html#sqlite3.Connection.autocommit)
+
+判题用两个库的同名文档、并发写同版以及重开同一个数据文件检查。第 2 步累计应满足 7 条。
+
+### 第 3 步　合并两路候选
+
+改 `policy_retrieval.py` 的 `rank`。复用 `lexical_terms`、`topic_vector`、`cosine`、`chunk_key` 和 `RRF_OFFSET`。先按 `chunk_key` 去重。每段的排名文本是章节名、换行和原文摘录。
+
+- 字面得分用问题与排名文本共享的词项个数。主题得分用两端向量的余弦相似度。分数为零的候选不进那一路排名。
+- 每路分别按分数降序排。同分按 `chunk_key` 升序排。传给 `enumerate` 的 `start=1` 表示从第 1 名开始。两路用 `RRF_OFFSET + 名次` 取倒数再相加。
+- 候选按融合分降序、`chunk_key` 升序取至多 `limit` 条。零或负数的上限返回空列表。
+
+判题分别用同义问法、陌生编号以及同时命中两路的段落观察结果，并用同一组候选检查正数、零和负数的上限。第 3 步累计应满足 10 条。
+
+### 第 4 步　让回答以引用为依据
+
+改 `policy_answer.py` 的 `answer_question`。需要从 `policy_retrieval` 导入 `chunk_key`、`question_topics` 和 `topic_vector`。已有的 `refuse` 和 `cite` 分别构造拒答和带原文偏移的引用。
+
+- 用 `question_topics` 取问题中已识别的主题下标。它支持问法表中的完整问法和连接词分隔的主题，遇到不认识的分句返回空集合。空集合返回 `no_evidence`，多个主题返回 `ambiguous`。
+- 只有一个主题时，把候选段落的章节名交给 `topic_vector`。留下该维为 1 且摘录非空的段落。按 `chunk_key` 去重。
+- 没有段落时拒答，以 `no_evidence` 说明。只剩一条时用这个段落的 `quote` 作答，`reason` 为 `None`，附上 `cite(chunk)`。多于一条时返回 `ambiguous`。
+
+判题会问含相同词但实际没覆盖的问题，也会提供两条不同的住宿段落。第 4 步累计应满足 12 条。
+
+### 第 5 步　接入带权限的 HTTP
+
+改 `knowledge_server.py` 的 `require_member`、`route`、`upload`、`ask` 和 `original`。模块中已有路由的正则、消息大小和版本上限、`require_text`、`HTTPProblem`。用于上传和提问的 `Document`、`split_markdown` 从 `policy_docs` 导入，`rank` 从 `policy_retrieval` 导入。再从 `policy_answer` 导入 `answer_question`。
+
+- `require_member` 查成员字典是否有该库。没有则抛 `HTTPProblem(404, "not_found")`。写请求且权限位为假时抛 403。成员字典里的 `False` 表示可以读。
+- `route` 保留公开健康路由。匹配知识库前缀就调用 `caller`，它从请求头取得该身份的成员字典，再分发。列表只遍历这个字典。上传、提问、打开原文的路由从正则捕获 ID，每条都先验权限再交给处理函数。找不到匹配返回 404。
+- `upload` 用 `body` 读取 JSON。用 `require_text` 校验 `title` 和 `markdown`。严格检查 `version` 为正整数、非布尔值且不超过 `MAX_VERSION`。文档至少切出一个正文段。再交给 `store.put`，返回假时抛 409，成功时返回 `(201, 数据)`。
+- `ask` 校验 `question`，只切分当前库的当前版本。用 `rank` 找候选。这个小库可以把 `limit` 设为段落数，完整检查有分候选，避免只取第一条时丢掉第二条独立证据。交给 `answer_question`，统一返回 200。
+- `original` 先检查版本上限再交给 `store.get`。查不到抛 404，查到则按规格返回文档字段。
+
+判题会往库里上传同一主题的两条制度段落，再提问检查是否拒答。恰好 256 KiB 的 JSON 走本机 HTTP，超限 1 字节的 JSON 通过内存流交给同一个 HTTP 处理器。服务可以按请求头提前拒绝，内存流能稳定读到 `413` 响应。写完后可从仓库根目录执行 `pnpm lesson demo 4.20 --mine`，将真实 HTTP 的三幕输出与参考实现对照。第 5 步累计应满足 18 条。
+
+### 第 6 步　让报告区分哪里做错了
+
+改 `evaluation.py` 的 `evaluate`。已有的 `Case` 带人工标注，`Result` 是可序列化的逐题数据，`source_key` 用于证据对比，`ratio` 只统计非 `None` 项。从 `dataclasses` 补充导入 `asdict`，从 `policy_answer` 导入 `cite`。
+
+- 对每个用例取排名前 `max(0, k)` 段，将证据的三个字段保存在 `retrieved`，送候选给 `generate`，把回答和召回分别比较。
+- 正例计算 `recall`、`quote_match`、`citation_valid`。摘录要是 `answered`、没有拒答原因并逐字等于标注。引用必须非空，每条的原文要等于返回的摘录，还要能在实际送进回答的候选中找到完整一致的引用字段。
+- 应拒答案例只统计 `correct_refusal`。要求状态、原因与标注一致，回答及引用都为空。正例的拒答项和应拒答案例的前三项填 `None`。
+- 逐题用 `asdict` 转成字典。报告保留 `k` 和 `rows`，按四个字段各用 `ratio` 计算命中数、分母和比例。零分母的比例是 `None`。
+
+对照 4.15 看分母。那里只检查实际作答的题有没有合格引用。这里把所有应该作答的题都算进去，误拒答也算一次引用失败。这里的 `quote_match` 检查摘录是否逐字命中标注，4.15 的忠实度则要逐条判断回答中的主张有没有证据支持。
+
+第 6 步累计应满足 20 条。整节课完成后，在自己的工作目录跑固定样本报告。
+
+```bash
+cd workspace/4.20
+uv run --no-project python evaluation.py
+```
+
+```text title="运行输出（节选）"
+  "recall": {
+    "hits": 4,
+    "total": 4,
+    "rate": 1.0
+  },
+  "quote_match": {
+    "hits": 4,
+    "total": 4,
+    "rate": 1.0
+  },
+  "citation_valid": {
+    "hits": 4,
+    "total": 4,
+    "rate": 1.0
+  },
+  "correct_refusal": {
+    "hits": 3,
+    "total": 3,
+    "rate": 1.0
+  }
+```
+
+## 设计取舍
+
+- 原文和历史版本在 SQLite 持久化，查询时才切分小库的当前版。更新文档后下一次查询直接使用新版，无需等索引任务。资料规模上去后，解析和全量扫描会成为每次请求的成本，届时可按版本构建索引，再切换当前版本。
+- 主题向量来自手写问法表，服务摘录完整制度段落。这样一条回答可直接复查，也能离线复验。同义词表之外的开放问题和跨条款推理需要额外的能力和评测。题面和章节包含同一个词，也不能证明这条制度适用所有人的报销情形。
+
+## 常见错误
+
+### 点击出处时高亮了下一句话
+
+在解析时先把 CRLF 替换成 LF，或把 Markdown 转成纯文本再算偏移，位置就错了。按原始文本每行的长度累计偏移，渲染高亮时也用指定历史版的原文。带 CRLF 和 emoji 的切分判题可以复现。
+
+### 刚发布的新制度被一次旧请求盖回去
+
+只检查主键便会允许不同版号的旧政策后到。把版本检查和新行插入放到同一个写事务中。判题让同一版本并发上传，然后提交一个更低的版本检查结果。
+
+### 问「过夜能报多少」总是找不到住宿标准
+
+仅计算字面重复词项，两边可能没有共同词项。同时跑主题排名，并把命中两路的段落融合成一个候选。判题的同义问法和陌生条款编号会分别验证两路。
+
+### 财务库原文能从差旅账号打开
+
+只在列表或提问路由里验证权限，原文路由仍能被单独请求。各条读写路由都在访问存储前核对对应库的成员权。判题拿同一个差旅身份请求财务库的问答、上传和原文路径。
+
+### 找对了文档，报告却把答错的题标成全对
+
+Recall@k 只看前 k 条里有没有预期证据。仍要核对返回的原文和引用位置。判题保留同一个检索结果，分别验证错误回答和偏移错误。只改引用偏移时，召回和摘录通过，引用失败。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="住宿上限从 500 元改为 650 元。旧回答的引用记录了 expense-policy v1。用户打开它时，工作台应该请求什么？"
+  options={['按文档 ID 请求当前最新制度，使用旧偏移', '用旧问题重新提问，打开此次返回的版本', '按原知识库、文档 ID 和 v1 取原文', '搜索所有可见制度，定位第一条 500 元']}
+  answer={3}
+  explanation="旧引用的偏移只对应当时的原文版本。重新提问会使用现行版，不能用来恢复旧答案的来源。"
+/>
+
+<Quiz
+  type="single"
+  question="同一篇制度从 v1 直接升到 v3。随后处理的上传可能是另一个 v3，也可能是晚到的 v2。怎样保证后处理的请求看到 v3，两种情况都返回 409？"
+  options={['每次插入后再查是否有两个 v3', '把查版本和插入放在同一次写事务里', '先分别查完版本号，再排队插入新版本', '允许两次插入，然后让前端删掉其中一个']}
+  answer={2}
+  explanation="先取得写事务，再读现行版本。后进入的请求会读到已提交的 v3，发现版号相等或更低就回滚。先读再排队可能读到旧值。主键能拦住重复的 v3，但单靠主键无法判断一个未写过的更低版号是否已经落后。"
+/>
+
+<Quiz
+  type="single"
+  question="关键词榜单没有命中「过夜能报多少」，主题榜单却把住宿段落排在第一。融合后它会怎样？"
+  options={['从主题榜单拿到一份名次分', '字面分为零，融合规则会清除该段落', '把字面分和相似度直接相乘得到零', '只出现在评测报告里，回答收不到这段']}
+  answer={1}
+  explanation="每路只给该路中出现的候选加分。没有字面名次时，主题名次仍会产生正的融合分。"
+/>
+
+<Quiz
+  type="single"
+  question="差旅只读身份用坏 JSON 上传财务库里的文档。应该先看到什么？"
+  options={['HTTP 400，提示把 JSON 修好以后重试', 'HTTP 403，说明该用户在财务库只读', 'HTTP 409，说明这个库中已存在同一版本', 'HTTP 404，和该库不存在时一致']}
+  answer={4}
+  explanation="身份有效，但不是财务库成员，成员检查早于读取正文。403 会暴露这个库的访问关系，适用于目标库已知且成员只有读权限的情形。"
+/>
+
+<Quiz
+  type="single"
+  question="前 3 条候选包含预期的现行版章节，返回的原文也正确，但引用偏移从一处空格开始，和实际段落的起点不一致。逐题结果如何？"
+  options={['三项都通过，引用包含完整章节标题', '召回与摘录通过，引用失败', '只有引用通过，召回要等用户点击链接才知道', '召回与引用通过，摘录按引用意见重算']}
+  answer={2}
+  explanation="召回按文档、版本和章节核对，摘录另与预期文字对比。引用还要定位准确的原文片段，三个指标分别计分。"
+/>
+
+<Quiz
+  type="single"
+  question="住宿章节有城区和郊县两条制度段落，用户只问「住宿上限」。小库当前的回答器会返回什么？"
+  options={['上一条历史回答中用过的住宿政策', '两个城市里报销上限更高的那条段落', '融合排序靠前的一段和它的引用', '业务拒答，原因是有歧义']}
+  answer={4}
+  explanation="这道题缺少地区条件，本课遇到同主题多个独立段落时会拒答。排名顺序只能给出候选的相关程度，无法替用户选定地区。"
+/>
+
+## 练习
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.20" />
+<Command step={2} title="判题" command="pnpm lesson test 4.20" />
+<Command step={3} title="看参考实现的效果" command="pnpm lesson demo 4.20" />
+
+以下是全部判题要求。
+
+- 服务启动后健康路由可在本机访问
+- 按章节和段落切分，保留原文中的定位偏移
+- 围栏代码中的标题和文本不会进入制度证据
+- 重新打开数据库能查询当前版，也能取回指定的历史版
+- 同名文档按知识库分开存取
+- 同版本并发上传只接受一次，旧版本不会覆盖当前版
+- 没有共同字面的已知同义问题仍能搜到目标章节
+- 主题表没有收录的条款编号依然能靠字面检索召回
+- 两路命中的同一段只出现一次，并排在只命中一路的并列候选之前
+- 回答原文并同时给出可按知识库文档版本核对的引用
+- 问题未覆盖或候选不提供该主题时明确拒答
+- 多主题问题或同主题有多个不同证据段时拒绝替用户猜测
+- 列表只返回当前身份所属的知识库和权限
+- 没有有效身份时先返回 401，权限不足时不读取请求正文
+- 越权提问、上传和读取原文统一表现为资源不可见
+- 空问题、布尔版本、超大版本和没有正文的 Markdown 都被拒绝
+- 上传新版本后重启服务，提问使用新版且历史引用仍可打开
+- 只在当前知识库检索，并返回业务回答或可解释的拒答
+- 评测逐题记录文档、版本和章节并分别汇总摘录、引用和拒答
+- 召回正确时仍能单独判出错误回答和伪造偏移，空分母留空
+
+要把服务留在本机供工作台调用，从练习目录启动它。每次启动使用同一数据库路径就能保留写入，`--seed` 只导入比当前版新的演示版本。
+
+```bash
+cd workspace/4.20
+uv run --no-project python knowledge_server.py --db ./local-policy.sqlite3 --port 4120 --seed
+```
+
+另开一个终端，用差旅只读身份提问，再用同一身份打开引用原文。下面第二条命令用的是新建演示库里的 `expense-policy` 第 2 版。如果复用了旧库，先看第一条命令返回的引用，把第二条 URL 末尾两段换成引用里的 `doc_id` 和 `version`。
+
+```bash
+curl -fsS http://127.0.0.1:4120/v1/knowledge-bases/travel/ask \
+  -H 'Authorization: Bearer demo-travel-reader' \
+  -H 'Content-Type: application/json' \
+  --data '{"question":"过夜能报多少？"}'
+curl -fsS http://127.0.0.1:4120/v1/knowledge-bases/travel/documents/expense-policy/2 \
+  -H 'Authorization: Bearer demo-travel-reader'
+```
+
+选做。给城区和郊县添加两个可明确区分的问法，让 `evaluate` 同时保留缺地区时的拒答案例，检查细化主题是否影响原来的用例。
+
+## 小结
+
+- 先在已授权的库内取现行文档，再切分和排名。
+- 历史原文按知识库、文档和版本定位，引用用码点偏移指回原文段落。
+- 报告分别计量召回、逐字摘录、引用定位和应拒答。单项通过只说明对应一层表现符合标注。
+
+## 延伸阅读
+
+- [Python sqlite3 的事务控制](https://docs.python.org/3/library/sqlite3.html#transaction-control)
+- [SQLite 的显式事务](https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions)
+- [Python 文档中的 ThreadingHTTPServer](https://docs.python.org/3/library/http.server.html#http.server.ThreadingHTTPServer)

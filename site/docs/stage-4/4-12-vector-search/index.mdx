@@ -1,0 +1,294 @@
+---
+lesson: '4.12'
+language: python
+goals:
+  - 说清嵌入向量为何要在同一个坐标空间内比较
+  - 写出带输入检查的余弦相似度和精确 Top K 检索
+  - 写出按余弦距离排序、按余弦相似度展示的 pgvector 查询
+  - 判断近似索引可能怎样改变返回的结果
+prerequisites:
+  - '3.1'
+  - '3.12'
+  - '4.11'
+---
+
+## 为什么需要
+
+同事问「动车能报哪种座位？」制度里写的是「高铁只可报销二等座」。直接按原问句查找，两个句子连关键词都可能对不上。上节把制度切成了能定位原文的片段。这节先从这些片段中挑出最可能有用的几条，供下游读取原文。
+
+嵌入（embedding）是模型把一段文本转换成的一组数字。同一套嵌入模型通常会把意思接近的文本放到相近的位置。检索程序用这些数字做排序。接近程度受模型和输入影响，查到的片段还需要检查能否回答问题。练习直接给出二维向量，沿用虚构的差旅制度，方便手算并在离线环境里重跑。
+
+<Command title="看给定向量的检索结果" command="pnpm lesson demo 4.12" />
+
+```text title="运行输出（节选）"
+第 2 幕 · 按相似度取前 3 条，同分时看 ID
+c-train 高铁席别 1.000
+d-rail 火车票席别 1.000
+b-hotel 住宿标准 0.800
+```
+
+结果里出现了住宿。我们要求拿前 3 条，排序器就挑出当前最靠前的 3 条。4.13 会在这个候选检索过程里加上关键词与重排，4.14 会检查回答是否有引用依据。
+
+## 原理
+
+### 坐标的位置参与计算
+
+```python file="../../../../lessons/stage-4/4-12-vector-search/examples/demo.py" region="sample"
+```
+
+把二维向量想成从原点出发的箭头。每一项数字在固定的位置上，`(3, 4)` 是横向走 3、纵向走 4。坐标互换成 `(4, 3)`，箭头就换了方向。在真实系统里，每个坐标通常很难单独解释。查询和片段要用同一个嵌入空间，模型变了，即使维度一样也要重新生成片段的嵌入。
+
+来比较横向的查询 `(1, 0)` 和片段 `(3, 4)`。把相同位置的坐标相乘并相加，得到点积 `1 × 3 + 0 × 4 = 3`。两个向量的长度分别是 `1` 和 `5`。用点积除以两个长度得到 `3 / (1 × 5) = 0.6`，这就是余弦相似度。当片段变成 `(4, 3)`，长度仍为 5，点积变成 4，分数升到 0.8。
+
+```text title="运行输出（节选）"
+第 1 幕 · 调换坐标位置，方向和分数都变了
+机票报销 (3.0, 4.0) → 0.600
+住宿标准 (4.0, 3.0) → 0.800
+```
+
+余弦相似度只比较方向。两个向量同向时为 1，垂直时为 0，反向时为 -1。把一个向量的所有坐标乘同一个正数，方向保持不变。`(1, 0)` 和 `(2, 0)` 与查询的分数因此相同。零向量长度为 0，除法没有定义，这节课让它明确报错。
+
+分数衡量的是这对向量的方向关系。换成欧氏距离时，`(1, 0)` 和 `(2, 0)` 到查询 `(1, 0)` 的距离分别是 0 和 1，结果会变成前者更近。选择距离时，要和嵌入模型的用法、索引的度量保持一致。
+
+### 对每条片段打分，再排序截取
+
+<Figure
+  name="stage-4/4-12-vector-search/exact-search"
+  alt="精确检索同时读取查询向量和全部五条片段，计算五个余弦相似度，按分数降序和 ID 升序排序，再返回 c-train、d-rail、b-hotel。"
+  caption="图 1　精确向量检索先逐条打分，再排序并取前 3 条"
+/>
+
+精确检索会逐条比较输入的全部片段。遍历 `N` 条、每条 `D` 维的向量，单是打分就做约 `N × D` 份坐标运算。这个练习再对全部分数排序。返回 3 条只能减少返回量，前面的打分仍要做完。
+
+分数相同时用片段 ID 决定先后。若只指定按分数排，Python 排序会保留输入中的先后，同一个库换一种载入顺序，前几条就可能换人。SQL 也要明确指定第二排序键，才能保证这次精确对照有相同的并列顺序。
+
+### 在 PostgreSQL 里用距离做同一件事
+
+pgvector 给 PostgreSQL 添加向量列、距离运算和向量索引。下面的 SQL 把相同片段写入临时表。`vector(2)` 要求列里每个向量都有两个坐标。`vector_norm` 返回长度，表上的检查约束拦截零向量。应用应在把查询向量传给 SQL 之前做类似的检查。直接在 pgvector 里拿零向量算余弦距离会得到 `NaN`，余弦索引也不会收录零向量。 [pgvector 距离与索引说明](https://github.com/pgvector/pgvector/tree/v0.8.2#querying)
+
+```sql file="../../../../lessons/stage-4/4-12-vector-search/examples/pgvector.sql" region="setup"
+```
+
+`<=>` 计算的是余弦距离。用 `1 - 距离` 得到余弦相似度。两者给出同一排名，只是查询按距离从小到大排，返回给调用方的分数按相似度理解。这里转换成 `numeric` 再保留三位小数只为展示，排序时仍用原始距离。
+
+```sql file="../../../../lessons/stage-4/4-12-vector-search/examples/pgvector.sql" region="exact"
+```
+
+```text title="运行输出（节选）"
+ passage_id | distance | similarity
+------------+----------+------------
+ c-train    |    0.000 |      1.000
+ d-rail     |    0.000 |      1.000
+ b-hotel    |    0.200 |      0.800
+(3 rows)
+```
+
+同一组教学向量，Python 和 PostgreSQL 得到了同样的 ID 顺序和展示分数。pgvector 的 `vector` 每个坐标用单精度浮点数储存，实际数据上的分数可能和 Python 浮点运算略有差异。非常接近的分数也可能因此调换顺序。 [pgvector 的 vector 类型](https://github.com/pgvector/pgvector/tree/v0.8.2#vector-type)
+
+### 索引少看一些候选
+
+HNSW 是一种近似最近邻索引，它提前把向量连成多层邻居图。检索沿着图找近邻，通常能减少搜索工作量。图需要额外存储和构建，插入向量还要更新图。查询可能漏掉精确扫描能找到的片段。候选预算越大，通常找到的近邻越全，也要做更多搜索工作。 [pgvector 的 HNSW 索引与查询选项](https://github.com/pgvector/pgvector/tree/v0.8.2#hnsw)
+
+索引上的 `vector_cosine_ops` 对应余弦距离。要观察这条索引路径，用原始距离运算升序排序并加 `LIMIT`。把 `ORDER BY` 改成分数表达式 `1 - 距离` 再降序，数学排序等价，查询形状却无法按这个表达式直接使用向量索引。下面去掉 ID 排序，专门观察按距离的索引扫描。它只约束距离顺序，同距离片段的先后由执行过程决定。 [pgvector 的索引查询形状](https://github.com/pgvector/pgvector/tree/v0.8.2#why-isnt-a-query-using-an-index)
+
+照「运行 pgvector 对照」一节执行完整脚本。脚本里的 `BEGIN` 和 `ROLLBACK` 提供了下面片段需要的事务边界。`SET LOCAL` 如果在事务块外单独执行，只会发出警告，设置不会生效。 [PostgreSQL 的 SET LOCAL](https://www.postgresql.org/docs/18/sql-set.html)
+
+```sql file="../../../../lessons/stage-4/4-12-vector-search/examples/pgvector.sql" region="index"
+```
+
+`EXPLAIN` 显示执行计划。`SET LOCAL enable_seqscan = off` 只在本次事务中降低顺序扫描优先级，让五行小表也容易展示索引路径。看到 `Index Scan` 只能确认走了索引，这个实验没有测速度。
+
+```text title="运行输出（节选）"
+ Limit
+   ->  Index Scan using lesson_passages_hnsw on lesson_passages
+         Order By: (embedding <=> '[1,0]'::vector)
+```
+
+把搜索的候选列表大小 `hnsw.ef_search` 降到 1，再请求 3 条。
+
+```sql file="../../../../lessons/stage-4/4-12-vector-search/examples/pgvector.sql" region="budget"
+```
+
+```text title="运行输出（节选）"
+ returned
+----------
+        1
+(1 row)
+```
+
+`LIMIT 3` 表示最多收 3 条。示例中候选预算太小，索引只交出了 1 条。真实语料要用精确检索结果作对照，检查改用近似索引后漏掉了多少、延迟又减少了多少。4.13 会用 Recall@k 量化前 k 条覆盖了多少相关证据。
+
+### 运行 pgvector 对照
+
+有 Docker 时，可以在临时容器中运行 SQL。容器用独立网络和自己的数据目录。首次运行需要下载镜像，之后数据库实验在容器内完成。先从仓库根启动容器，然后等 `pg_isready` 显示 `accepting connections`。
+
+```bash
+docker run --rm --detach --network none --name mll-pgvector-412 \
+  --env POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:0.8.2-pg18
+docker exec mll-pgvector-412 pg_isready -h 127.0.0.1 -U postgres
+```
+
+`trust` 让容器里的客户端免密码连接。这里容器没有对外网络，也没有发布端口。`-X` 让 `psql` 跳过用户启动配置，`ON_ERROR_STOP=1` 使脚本遇到 SQL 错误就退出。脚本在事务中建表、查询，结尾回滚。运行完可以停止容器，`--rm` 会在容器退出时清理它。 [PostgreSQL 官方镜像设置](https://hub.docker.com/_/postgres) · [Docker 的 none 网络](https://docs.docker.com/engine/network/drivers/none/)
+
+```bash
+docker exec -i mll-pgvector-412 psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  < lessons/stage-4/4-12-vector-search/examples/pgvector.sql
+docker stop mll-pgvector-412
+```
+
+## 动手写
+
+从仓库根创建练习目录。
+
+<Command title="复制起始代码" command="pnpm lesson start 4.12" />
+
+两步都改 `workspace/4.12/vector_search.py`。类型已经写好。`Vector` 是一串数，列表和元组都能传入。`Passage` 是「片段 ID、向量」的二元组。`Hit` 是「片段 ID、余弦相似度」的二元组。
+
+### 第 1 步　计算两条向量的余弦相似度
+
+把文件顶部的导入改成下面两行。
+
+```python file="../../../../lessons/stage-4/4-12-vector-search/examples/steps/step1/vector_search.py" lines="1-2"
+```
+
+用下面两段函数整体替换现有的 `cosine_similarity` 函数。先检查两边有相同的坐标数。`_unit` 把每个向量变成同方向、长度为 1 的单位向量。先除以最大绝对坐标，把大小差很多的数据缩到更容易计算的范围，再用 `hypot(*scaled)` 算长度。`*scaled` 将元组内的数展开成参数。把每个坐标再除以长度，就得到了单位向量。
+
+两个单位向量的长度都是 1，余弦相似度就是点积。用 `zip` 按相同位置配对，计算各对的乘积之和。最后将计算结果限制在 `[-1, 1]`，避免浮点误差让分数略微越界。
+
+```python file="../../../../lessons/stage-4/4-12-vector-search/examples/steps/step1/vector_search.py" region="similarity"
+```
+
+```bash
+pnpm lesson test 4.12
+```
+
+现在应满足 4 条，分别是余弦计算、维度检查、空或零向量检查和有限数检查。检索还是起始实现。
+
+### 第 2 步　全量打分，按分数和 ID 取前 k 条
+
+用下方代码替换 `top_k`。每条片段都要比较，即使 `k` 为零也要把非法输入报告出来。没有片段时循环一次也不会执行，所以要单独检查查询。这里的片段 ID 由调用方保证唯一，`k` 是非负整数。`k` 大于片段数时返回全部有效结果。
+
+Python 按元组排序会逐项比较，第一个键 `-hit[1]` 让高分排前面。它相当于 JavaScript 排序时先比较 `b.score - a.score`。只有分数相同，才比较第二个键 `hit[0]`。排完切前 `k` 条。用原分数排序，打印的时候再舍入。
+
+```python file="../../../../lessons/stage-4/4-12-vector-search/examples/steps/step2/vector_search.py" region="search"
+```
+
+```bash
+pnpm lesson test 4.12
+pnpm lesson demo 4.12 --mine
+```
+
+现在应满足 8 条。示例第 1 幕展示坐标互换时的分数，第 2 幕展示并列排序，第 3 幕显示两次被拒绝的输入。
+
+```text title="运行输出（节选）"
+第 3 幕 · 输入的向量失效时，说明原因
+(0.0, 0.0) → 零向量没有方向
+(1.0,) → 两个向量的维度必须一致
+```
+
+## 常见错误
+
+### 交换两个坐标，分数却完全相同
+
+如果先把坐标排序，再相乘，就失去了位置。对 `(1, 0)` 来说，`(3, 4)` 和 `(4, 3)` 应分别得到 0.6 和 0.8。按向量的原始位置配对。
+
+### 只有两个坐标的片段混进了三维向量库
+
+普通 `zip` 会在较短的序列结束时停下，可能悄悄截去多余坐标。先检查两边长度，并用 `strict=True` 声明配对双方应一起结束。
+
+### 零向量的结果被当成普通低分
+
+用 0 兜底会把无方向的向量混进正常结果。真正垂直的两个非零向量就会得到 0，甚至可能排在负分之前。明确抛出 `ValueError`，由调用方定位坏数据。
+
+### 最相似的片段排在文件末尾，永远没有入选
+
+如果先取 `passages[:k]` 再算分数，靠后的片段根本没参加比较。精确检索先对全部片段打分，然后排序，最后截取。
+
+### 只差一点的两个分数，排序时变成了并列
+
+先把分数保留三位小数，0.99998 和 1.0 可能都会成为 1.000。第二排序键就会提前生效，原本较低分的片段可能排到前面。保留原分数到查询和排序完成，最后只改变展示格式。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="查询为 (1, 0)，片段 A 是 (2, 0)，片段 B 是 (4, 3)。哪条片段的余弦相似度更高？"
+  options={['B，点积为 4，比 A 的点积大', 'A，与查询同向，余弦相似度为 1', '两条并列，只要横坐标是正数就同向', 'B，纵坐标为正，可以补足横向长度']}
+  answer={2}
+  explanation="A 与查询同向，得分为 1。B 的点积为 4，但还要除以两个长度的乘积，所以得 0.8。"
+/>
+
+<Quiz
+  type="single"
+  question="查询向量有 3 维，片段向量只有 2 维。直接对两个向量使用默认的 zip 会怎样？"
+  options={['只得到前两组坐标，第三组被截去', '第三组自动和数字 0 配对', '第一次取配对就抛出 ValueError', '配对会从最后一维开始，再补上前两维']}
+  answer={1}
+  explanation="默认的 zip 一遇到最短序列被取尽就结束。显式比较维度或用 strict=True 才会报告不一致。"
+/>
+
+<Quiz
+  type="single"
+  question="在精确 SQL 查询中，片段 A 的余弦距离为 0.2，B 为 0.7。哪条更靠前，返回的相似度是多少？"
+  options={['B 在前，相似度为 0.7', 'B 在前，相似度为 0.3', 'A 在前，相似度为 0.2', 'A 在前，相似度为 0.8']}
+  answer={4}
+  explanation="距离越小越靠前，展示的余弦相似度是 1 减距离。A 排第一，0.2 是距离，转换后为 0.8。"
+/>
+
+<Quiz
+  type="single"
+  question="片段 z 和 a 的余弦相似度都等于 1，输入顺序是 z 在前。按本节的精确检索约定，k=1 会返回什么？"
+  options={['返回 z，因为 z 离查询更近', '两条都返回，分数相同会放宽 k', '返回 a，因为并列时按 ID 升序', '返回 z，因为稳定排序保留输入顺序']}
+  answer={3}
+  explanation="同分时使用第二个排序键，a 排在 z 前，然后切出 1 条。如果只按分数排序，稳定排序才会保留 z 在前的输入顺序。"
+/>
+
+<Quiz
+  type="single"
+  question="某次 HNSW 检索要求 LIMIT 3，但实际只返回 1 行。哪个解释与本节实验一致？"
+  options={['距离越小，数据库替调用方降低 k', '候选列表预算小，索引只找到了 1 条', '排序之后 SELECT 把同分的行自动合并', '精确扫描里也会先按候选预算截取行']}
+  answer={2}
+  explanation="LIMIT 约束最多返回几条。HNSW 的候选预算过小时，即使表有 5 行，数据库也可能拿不到 3 条。精确扫描没有这个近似索引预算。"
+/>
+
+<Quiz
+  type="single"
+  question="两批向量都是 768 维，分别来自模型 A 和模型 B。应用想用模型 B 的查询直接检索旧片段，怎样处理？"
+  options={['让片段也用模型 B 重新生成嵌入', '用模型 B 查，维度一样即可直接比较', '将两边各自归一化后直接比较', '将片段向量的坐标升序排序后再配对']}
+  answer={1}
+  explanation="每个模型决定了它的坐标空间。同为 768 维只说明坐标数量相同。归一化会调整长度，无法把 A 的坐标转换成 B 的坐标。"
+/>
+
+## 练习
+
+实现 `workspace/4.12/vector_search.py` 中的 `cosine_similarity` 和 `top_k`。判题使用 Python 教学向量，包含 8 条要求。
+
+- 按坐标位置计算余弦相似度，区分同向、垂直和反向
+- 两边向量的维度不同时抛出 ValueError
+- 遇到空向量或零向量时抛出 ValueError
+- 任一坐标为 NaN 或无穷大时抛出 ValueError
+- 先按原始相似度从高到低排序，再取前 k 个并保留分数
+- 相似度相同时按片段 ID 升序排列
+- k 为零或没有片段时返回空列表，k 为负数时抛出 ValueError
+- 查询或任一片段向量无效时抛出 ValueError
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.12" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.12" />
+
+选做题。把 SQL 第 3 幕的 `hnsw.ef_search` 改成 10，再比较返回条数。想核对是否找齐了精确结果，可以把第 3 幕的候选 ID 打印出来，与第 1 幕逐条对照。预算变大后，这组小数据的表现只代表这一次检索。
+
+## 小结
+
+- 查询和片段的向量要用同一个嵌入空间。余弦相似度衡量方向，零向量没有可比较的方向。
+- 精确检索先算全体候选的分数，再按分数和并列规则取前 k 条。
+- pgvector 用 `<=>` 算余弦距离，`1 - 距离` 是相似度。
+- HNSW 用索引减轻搜索工作，候选预算可能影响返回条数和命中的片段。
+
+## 延伸阅读
+
+- [pgvector 的距离运算与相似度示例](https://github.com/pgvector/pgvector/tree/v0.8.2#distances)
+- [pgvector 的 HNSW 索引与查询选项](https://github.com/pgvector/pgvector/tree/v0.8.2#hnsw)
+- [PostgreSQL 的 EXPLAIN 和执行计划](https://www.postgresql.org/docs/18/using-explain.html)
+- [Python 的 hypot 长度计算](https://docs.python.org/3/library/math.html#math.hypot) 与 [zip 坐标配对](https://docs.python.org/3/builtins/functions.html#zip)

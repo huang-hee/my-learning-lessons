@@ -1,0 +1,279 @@
+---
+lesson: '4.14'
+language: python
+goals:
+  - 说清工作台怎样根据文档版本和原文区间打开引用
+  - 写出逐条核对草稿和本次检索证据的函数
+  - 判断何时能回答，何时缺少证据，何时要先确认适用条件
+  - 说清逐字校验可以保证哪些事，以及哪些判断需要额外依据
+prerequisites:
+  - '3.6'
+  - '4.11'
+  - '4.13'
+---
+
+## 为什么需要
+
+员工问「住宿上限是多少，多久之内要提交报销？」知识库回答「每晚 850 元，15 个自然日内」，并挂了一个《差旅报销制度》的引用。点开后，制度确实写了 15 个自然日，住宿上限却写的是 650 元。引用是真的，第一条回答仍然答错了。
+
+一个问题可以要求同时回答几件事。**主张**是回答里可单独核对的一条陈述，比如「住宿每晚最高报销 650 元」。这节课给每条主张核对一段原文。查不到、草稿写错，或条件未明而候选说法不同，就返回可供页面处理的拒答原因。4.20 会把带引用的回答接进知识库的 HTTP 接口，供工作台展示。
+
+从仓库根目录运行演示。制度和问题是虚构的，草稿写在本地脚本里，用来模拟模型返回的结构化数据。
+
+```bash
+pnpm lesson demo 4.14
+```
+
+```text title="运行输出（节选）"
+第 1 幕　住宿和报销期限，各有出处
+状态 answered 原因 None
+[1] 住宿每晚最高报销 650 元。｜差旅报销制度 v2 / 住宿标准 [15, 30)
+[2] 出差结束后 15 个自然日内提交报销。｜差旅报销制度 v2 / 报销期限 [39, 58)
+第 2 幕　资料缺少出租车规定
+状态 refused 原因 no_evidence
+第 3 幕　草稿篡改了金额
+状态 refused 原因 no_evidence
+第 4 幕　两版都进入候选，尚未确认适用版本
+状态 refused 原因 ambiguous
+```
+
+## 原理
+
+### 从检索段取回原文
+
+4.11 把文档切成可定位的段，4.13 给候选段排序。现在要判断哪些段能给回答当依据。练习沿用文档 ID、版本、章节和原文偏移，把每个候选裁成一条完整的制度原句，并给出主题 `key`。例如 `lodging` 代表住宿标准，`deadline` 代表报销期限。
+
+- `documents` 由服务端提供，以 `(doc_id, version)` 为键。同一 ID 可以有多版，点开引用时要加载匹配版本的原文。制度更新时分配新版本号。只要还保留 v1 原文，历史引用就能按原坐标打开。是否使用 v1 回答当前问题由上游按适用条件筛选。
+- `hits` 是本次请求的候选段，以段编号为键。校验函数按本次候选表查编号，章节和坐标都从服务端的索引来。只有进入本次候选的版本才参与后面的歧义判断。
+- `keys` 是服务端已经识别出的待回答主题，按问题的顺序传入，每个主题只出现一次。练习直接给出主题，也直接提供按请求范围筛过的文档。权限、适用日期和主题识别都在这一步之前处理。
+
+下面的示例用 `index` 找已知且只出现一次的住宿原句。已有切分或检索坐标时直接沿用它们。相同句子出现两次时，重新全文搜索可能跳到另一节。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/demo.py" region="source"
+```
+
+### 坐标从零开始，终点不包含在内
+
+`[start, end)` 表示从 `start` 取到 `end` 前一位。每一位按 Python `str` 中的 Unicode 码点计数。码点是 Unicode 给文本元素分配的编号。换行、空格和原文里的 emoji 都参与计数。浏览器字符串的索引使用 UTF-16 码元，`🚆` 在这里占两个位置。
+
+两个程序对同一段文本从偏移 2 开始切。对 `JSON.stringify` 的输出看得见换行是否仍在开头。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/examples/offsets.py" region="code"
+```
+
+```js file="../../../../lessons/stage-4/4-14-citations-refusal/examples/offsets.mjs" region="code"
+```
+
+从仓库根目录执行。
+
+```bash
+cd lessons/stage-4/4-14-citations-refusal
+uv run --locked python examples/offsets.py
+node examples/offsets.mjs
+```
+
+```text title="运行输出"
+Python 2 高铁只可报销二等座。
+JS 直接用 Python 的 2 "\n高铁只可报销二等座。"
+JS 转成码点数组后 "高铁只可报销二等座。"
+```
+
+工作台可以直接展示服务端回传的 `quote`。要高亮整篇文档中的位置，就在同一版、未经改写的原文上按码点取区间，再映射到页面位置。比如把这段原文转成数组再切片。屏幕上的一个字形也可能由多个码点组成，坐标仍按码点算。
+
+### 核对每条主张，再确定是否回答
+
+草稿的每个 `Claim` 只声明主题 `key`、段编号 `hit_id` 和原句 `text`。服务端在本次 `hits` 里找编号，核对主题，再从原文切出 `quote` 作逐字比较。本次候选表里没有的编号、别的主题下的真原句，或在原句后追加一句「无需发票」，都过不了这层。传来的草稿必须覆盖全部待答主题，每个主题正好一条。
+
+如果两次请求都使用了 `p1`，而草稿的主题和原句也与当前 `p1` 一致，函数会按本次候选返回出处。需要验证草稿和检索属于同一次请求时，由上游给编号绑定检索批次。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/demo.py" region="draft"
+```
+
+<Figure
+  name="stage-4/4-14-citations-refusal/citation-check"
+  alt="服务端先按文档编号和版本还原本次候选原文，再核对草稿是否逐条引用同主题的完整原句。缺少证据或草稿不符时返回 no_evidence。核对通过后，检查同一主题在所有有效候选中的原句，有不同说法时返回 ambiguous，否则按问题顺序返回原句和引用。"
+  caption="图 1　先逐条核对草稿，再检查同一主题的其他有效候选"
+/>
+
+| 结果 | 工作台收到的数据 |
+| --- | --- |
+| 可以回答 | `answered`，文字和对应引用，`reason` 为 `None` |
+| 证据缺失或草稿不符 | `refused` 和 `no_evidence` |
+| 有证据但无法确定一条说法 | `refused` 和 `ambiguous` |
+
+拒答时 `answer` 为 `None`，`citations` 为空。工作台可以按原因提示「本次资料未能支持回答」或「请确认出差日期或适用的制度版本」。两个主题一起问，只要有一个无法给出合格引用，练习就整份拒答。这样页面收到的成功结果总是完整的。
+
+### 字符串比较的适用范围
+
+逐字比较能证明 **指定版本的指定位置确实写了这句话**。这依赖可信的文档、主题标签和区间。它无法独立判断这句话是不是现行制度、适不适用于这次出差，或检索有没有漏掉另一条带例外条件的规定。
+
+例如「高铁只可报销二等座」和「只报销高铁二等座」可能表达同一条规定，逐字比较仍会看见两个不同的字符串。本课只回答完整原句。同一主题有两个不同原句时保守拒答，段落原句相同则可以回答。实际回答允许转述时，还要有证据支持每条主张及其适用条件。4.15 会用评测集把「有没有找到证据」和「回答是否有证据支持」分别检查。
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 4.14`。接下来只改 `workspace/4.14/citation_policy.py`。起始文件的 `Document`、`Passage` 和 `Claim` 已经可用。定义字段时，Python 用 `dataclass` 生成构造方法。这里的 `frozen=True` 阻止创建后再给字段赋值，方便保留上游交给这次请求的坐标。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/starter/citation_policy.py" region="inputs"
+```
+
+返回值的字段用 `TypedDict` 标注，类似 TypeScript 为对象声明结构。它在这里供类型检查用。运行时仍返回字典，判题会比较实际字段。拒答结构由起始文件中的 `refuse` 统一生成。起始版判题应满足 3 条。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/starter/citation_policy.py" region="result"
+```
+
+### 第 1 步：按版本和区间还原引用
+
+用下面的实现替换 `read_citation`。版本找不到就返回 `None`。Python 切片遇到越界会截到字符串边界，遇到负数还可能从末尾数，所以先校验 `0 <= start < end <= len(doc.text)`。仅用 `strip()` 判断这段是否全是空白，返回时保留原句和原坐标。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/examples/steps/step1/citation_policy.py" region="read-citation"
+```
+
+运行 `pnpm lesson test 4.14`。应满足 **4 条**。已经可以还原引用，回答入口仍统一拒答。
+
+### 第 2 步：逐条核对草稿和引用
+
+在 `answer_question` 上方加入 `verified_citations` 和 `select_citations`。第一个函数逐段调用 `read_citation`，用段编号保存有效引用。第二个先核对主题集合与条数，避免做成字典时重复主题被悄悄覆盖，再按 `keys` 规定的顺序核对并返回引用。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/examples/steps/step2/citation_policy.py" region="verified-citations"
+```
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/examples/steps/step2/citation_policy.py" region="select-citations"
+```
+
+替换 `answer_question`。有一条证据对不上时，整份回答按 `no_evidence` 拒答。校验成功后按问题顺序把原句用换行连接，和同顺序的 `citations` 一起交给前端。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/examples/steps/step2/citation_policy.py" region="answer-question"
+```
+
+运行 `pnpm lesson test 4.14`。应满足 **7 条**。这时只有候选里同时出现两种有效说法的检查还没过。
+
+### 第 3 步：检查同主题的其他有效候选
+
+在 `answer_question` 上方加入 `has_ambiguity`。每个待答主题的原句各用一个集合去重。做完确认后，如果其中一个集合有多条原句，说明这个主题在候选中有多种说法。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/solution/citation_policy.py" region="has-ambiguity"
+```
+
+替换 `answer_question`。草稿校验先确定是否缺证据，再查看所有有效候选是否有歧义。比如草稿引用 v2 的 650 元，v1 的 500 元没有被草稿选中，但只要 v1 也在本次有效候选里且适用版本未确定，就返回 `ambiguous`。
+
+```python file="../../../../lessons/stage-4/4-14-citations-refusal/solution/citation_policy.py" region="answer-question"
+```
+
+运行 `pnpm lesson test 4.14`。应满足 **8 条**。运行 `pnpm lesson demo 4.14 --mine` 可以看自己的实现怎么处理四幕。
+
+## 常见错误
+
+### 点进引用，页面跳到前一处相同的句子
+
+拿整篇文章做 `index(quote)` 会找到第一个相同的句子。判题原文重复了同一条住宿原句，检索段明确指向第二处。读取指定版本，再用原来的坐标切片和回传。
+
+### 请求区间越界，程序依旧给出了引用
+
+`text[start:end]` 会对范围做截断，可能产出一个看起来没问题的短句。先判断区间是否在原文内、是否非空，再检查原句是否只有空白。
+
+### 草稿写「住宿 850 元」，旁边却放了 650 元的出处
+
+只判断段编号存在，连错数字的草稿也会通过。先核对主题，再逐字比较草稿和对应的完整原句。演示第 3 幕就是这条路径。
+
+### 问了住宿和报销期限，页面却只收到一条答案
+
+循环里跳过缺失的主题再返回成功，会把不完整的结果标成成功。先确认主题集合、草稿数量和去重后的数量一一对应。任何一条校验失败都返回拒答。
+
+### 同时找到 500 和 650 元，页面只显示排第一的一条
+
+只看草稿选了哪个候选，会遗漏其他有效候选携带的不同说法。演示第 4 幕把两版一起交给校验器。逐主题收集候选原句，同一个主题有多于一种文本时返回 `ambiguous`，由上层补足适用条件。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="v1 和 v2 都有「住宿标准」。检索只返回 v1 的段，字典里也能读到 v2。点开 v1 的引用时应当怎么定位？"
+  options={['用 v2 原文，再搜索一遍住宿标准', '用 v1 原文及检索给出的区间', '用两份原文中最新入库的区间', '先拼接两份原文，再沿用 v1 的区间']}
+  answer={2}
+  explanation="偏移属于检索时使用的文档版本。在 v2 搜索可能找到字面相同的内容，但章节位置和上下文可能已经变了。"
+/>
+
+<Quiz
+  type="single"
+  question="原文依次是 🚆、一个换行和「高铁🚄特等座」。Python 的区间 [2,6) 取到「高铁🚄特」。工作台要从相同原文取出这一段，哪个做法能对齐？"
+  options={['直接用 JavaScript 字符串的 slice', '给所有起点和终点各加一个单位', '把原文编码成 UTF-8，再用这两个数切字节', '把原文转成码点数组，再按给出的区间切片']}
+  answer={4}
+  explanation="JavaScript 字符串位置按 UTF-16 码元数，🚆 和 🚄 各占两个。固定加一得到 slice(3, 7)，只切出「高铁🚄」，漏掉「特」。转成码点数组后直接取 [2,6)，得到「高铁🚄特」。"
+/>
+
+<Quiz
+  type="single"
+  question="住宿草稿的编号有效，但它引用的是同次检索里的「出差后 15 个自然日内提交」这条原句。应怎么处理？"
+  options={['按 no_evidence 拒答', '连同原句一起发出回答', '按 ambiguous 拒答并要求选部门', '换成排名第一的任意候选段']}
+  answer={1}
+  explanation="编号和原句都真实，主题标签仍须匹配。报销期限原句无法填上住宿主张所需的证据。"
+/>
+
+<Quiz
+  type="single"
+  question="两份文档针对同一主题都写「住宿每晚最高报销 650 元」。草稿引用其中一份，全文和区间都核对通过。按本课规则会怎样？"
+  options={['有两个段编号，必须按 ambiguous 拒答', '有两份文件，必须引用两份才可以回答', '有一种原句，可以带着选定出处回答', '两份资料同时命中，以排序先后决定是否有歧义']}
+  answer={3}
+  explanation="集合按原句内容去重，两个编号可以指向同一种说法。只有同一待答主题出现不同有效原句才触发 ambiguous。"
+/>
+
+<Quiz
+  type="single"
+  question="某公司说「可报销的住宿费要有发票」，另一条说「住宿费报销须凭发票」。两句都有效且属于同一主题，草稿已通过核对。本课会返回什么？"
+  options={['用较短的一句回答，因为信息相同', '返回 ambiguous，请调用方先确认', '返回 no_evidence，因为没有有效来源', '用较早入库的一句回答，并隐藏另一份引用']}
+  answer={2}
+  explanation="本课比较的是完整原句。不同措辞可能语义一致，但练习仍保守地按 ambiguous 处理。选更短的一句也不能决定实际适用性。"
+/>
+
+<Quiz
+  type="multi"
+  question="当前请求已找到了住宿和期限，且两条都符合原文。对这个成功结果，哪些判断可以成立？"
+  options={['每条返回原句能在对应版本的指定区间复现', '这次检索已覆盖所有相关制度', '原句和出处按服务端给的待答主题顺序排列', '制度肯定对这趟差旅生效']}
+  answer={[1, 3]}
+  explanation="服务端切原文、逐条核对并按主题排序，所以能复现原句，也知道出处的展示顺序。制度是否适用取决于业务条件，检索有无遗漏要另行评测。"
+/>
+
+## 练习
+
+在 `workspace/4.14/citation_policy.py` 实现原文引用校验和整份回答的判断。判题检查 8 条要求。
+
+- 引用按指定版本和原文区间给出标题、章节和原句
+- 编号不存在或版本找不到时取不到引用
+- 拒绝空白或越界的原文区间
+- 逐条按问题指定顺序返回原句和对应引用
+- 逐条拒绝伪造的检索编号或张冠李戴的引用
+- 主张缺失、重复或额外出现时拒答且不返回部分内容
+- 原句被改数字、截短或追加内容时拒答
+- 同一主题有不同有效原句时拒答，相同原句可回答
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.14" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.14" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.14" />
+
+## 小结
+
+- 用文档编号、版本和原文区间定位引用。偏移以 Python 码点计数，区间左闭右开。
+- 每条主张都要对应本次检索里同主题的完整原句，调用方才能得到完整回答和可定位的出处。
+- 缺证据或草稿不符返回 `no_evidence`。证据能定位，但同一主题仍有不同原句时返回 `ambiguous`。
+- 逐字匹配能验证原句来源。判断文档是否适用、检索是否漏查，需要额外的业务依据和评测。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    {
+      title: 'Python 文档：序列操作和切片区间',
+      href: 'https://docs.python.org/3/builtins/stdtypes.html#common-sequence-operations',
+    },
+    {
+      title: 'Python 文档：字符串与 Unicode 码点',
+      href: 'https://docs.python.org/3/builtins/stdtypes.html#text-sequence-type-str',
+    },
+    {
+      title: 'ECMAScript 规范：字符串和 UTF-16 码元',
+      href: 'https://tc39.es/ecma262/multipage/ecmascript-data-types-and-values.html#sec-ecmascript-language-types-string-type',
+    },
+  ]}
+/>

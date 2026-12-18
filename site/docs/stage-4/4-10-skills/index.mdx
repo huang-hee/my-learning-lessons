@@ -1,0 +1,277 @@
+---
+lesson: '4.10'
+language: python
+goals:
+  - 说清发现候选、激活 Skill 和读取资料分别会加载什么
+  - 写出含触发场景、操作步骤和参考资料的可复用 Skill
+  - 写出只在选中后加载正文、按文件名读取资料的教学加载器
+  - 判断查询政策、缺少条件和提交报销单三种请求该怎么处理
+prerequisites:
+  - '3.2'
+---
+
+## 为什么需要
+
+同样一句「报销」，可以是查餐补上限、汇总费用，也可以是提交单据。假设把这几套流程和整本差旅制度都塞进每轮请求，Agent 每次都要在一堆无关内容里找该做的事。更麻烦的是，「处理差旅相关事项」听起来什么都能接，用户要求提交单据时，答疑流程也容易被当成候选。
+
+这节课写一个 `travel-helpdesk` Skill。它接到差旅政策问题时先核对条件，条件够了才查条款，回答时附出处。4.20 会在知识库服务里用到类似的「找证据、给出处、证据不足时拒答」流程。
+
+从仓库根目录运行示例，观察三次请求各加载了什么。
+
+<Command step={1} title="观察三层加载" command="pnpm lesson demo 4.10" />
+
+```text title="运行输出（节选）"
+① 提交报销单不属于候选 Skill 的工作
+问题：帮我提交差旅报销单
+…
+没有选中候选，结束加载
+
+② 先按操作说明向用户确认条件
+…
+加载说明：# 差旅知识库答疑
+还需确认餐费是否已由主办方承担，本次未请求参考资料
+
+③ 确认条件后，按需读取政策
+…
+加载资料：references/travel-policy.md
+```
+
+第一幕只给出候选。第二幕取到了操作说明，发现少一个条件。第三幕的问题已包含这个条件，才加载政策。脚本用预设选择模拟这三条路线，演示实际读取的文件。真实客户端如何选 Skill，要在对应运行时观察。
+
+## 原理
+
+### Skill 把线索、步骤和资料放在一起
+
+Skill 是一个目录，最少包含一个 `SKILL.md`。按 [Agent Skills 公开规范](https://agentskills.io/specification#skill-md-format)，文件开头的两条 `---` 之间写 YAML 元数据，这一段叫 frontmatter。结束分隔线之后写 Markdown 操作说明。
+
+`name` 是候选标识，也是目录名，限 1 到 64 个字符。连字符不能连写，也不能放在开头或结尾。本课加载器只接受 ASCII 子集，即小写英文字母、数字和连字符。公开规范的参考校验器支持 Unicode 字母和数字。[名称规范](https://agentskills.io/specification#name-field) · [参考校验器](https://github.com/agentskills/agentskills/blob/main/skills-ref/src/skills_ref/validator.py#L23-L62)
+
+必填的 `description` 最多有 1024 个字符，要说清能处理的任务和适用场景。
+
+两份 Skill 各占一个目录。
+
+```text
+skills/
+├── travel-helpdesk/
+│   ├── SKILL.md
+│   └── references/
+│       └── travel-policy.md
+└── expense-summary/
+    └── SKILL.md
+```
+
+`references/` 是资料目录。还可以在 `scripts/` 放脚本、在 `assets/` 放模板。引用资料时用相对 Skill 根目录的路径，例如 `references/travel-policy.md`，这样移动整个目录仍能定位文件。具体的发现路径和可调用工具由客户端决定。
+
+### description 要能区分相近的请求
+
+「处理差旅相关事项」给了一个领域，大部分报销请求都能对上。把句子的重点放回用户的意图，就能区分三类请求。
+
+| 用户说的话 | 可供选择的 Skill |
+| --- | --- |
+| 「在海州出差餐补一天多少？」 | 查政策，选 `travel-helpdesk` |
+| 「把这些报销明细按部门求和」 | 汇总数据，选 `expense-summary` |
+| 「帮我提交差旅报销单」 | 需要提交单据，这两个都不适用 |
+
+只试「请调用 travel-helpdesk」看不出描述有没有帮上忙，因为用户已经指定了名字。真实客户端可以拿表里的句子反复测试，观察会不会选中预期的 Skill。在本课离线脚本中，对照表充当预设选择的依据。[描述优化指南](https://agentskills.io/skill-creation/optimizing-descriptions#designing-trigger-eval-queries)
+
+### 逐层装入当前要用的信息
+
+Agent 眼前可用的输入叫上下文。渐进加载就是安排三次交付，第一层给少量线索，后两层只给当前任务用到的内容。可以类比 React 的路由代码分包。导航菜单先知道入口，进入页面时再加载页面代码，页内操作可能触发下一次资源加载。这里延迟加入上下文的是给 Agent 的文字和资料。
+
+<Figure
+  name="stage-4/4-10-skills/progressive-loading"
+  alt="从上向下分三层。首先列出全部候选的名称和描述，选中差旅答疑后加载该 Skill 的正文。正文要求先核对条件，需要查条款时才读取 references/travel-policy.md。未选中时停在第一层。"
+  caption="图 1　渐进加载将候选、操作说明和资料依次送入上下文"
+/>
+
+- **发现候选**。扫描指定目录，各取 `name` 和 `description`。读到结束分隔线就返回卡片。
+- **激活 Skill**。凭选中的名称取得操作说明。这时才会看到需要先问什么、适合读哪份资料。
+- **读取资料**。确认要查餐补规则后，再读 `references/travel-policy.md`。示例只读一份 Markdown，实际客户端可支持更多资源类型。
+
+Skill 中写的「保持只读」是给 Agent 的指令。程序还要在打开文件前检查解析后的实际路径。符号链接类似文件的快捷方式，路径写在 `references/` 里，目标可能在别处。运行时应依据自身权限开放工具，教学加载器只演示对稳定目录树的读取范围检查。
+
+## 动手写
+
+从仓库根目录执行以下命令，把起始代码复制到 `workspace/4.10` 并判题。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.10" />
+
+起始满足 2 条。`activate` 暂时返回 `None`，`read_reference` 拒绝所有请求。先打开 `skill_loader.py`，找到候选类型和读取 YAML 头部的函数。
+
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="skill-card"
+```
+
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="read-frontmatter"
+```
+
+`@dataclass` 生成创建属性所需的构造函数，`frozen=True` 防止卡片生成后被修改。打开文件后得到的 `stream` 会记住读到的位置。`read_frontmatter` 把两条分隔线之间的文字交给 PyYAML 的 `safe_load`，用 YAML 解析器处理引号和换行。函数返回时，后续读取从正文开头继续。
+
+### 第 1 步：写清候选描述并列出候选
+
+用下列内容替换 `workspace/4.10/skills/travel-helpdesk/SKILL.md` 整个文件。随起始代码提供的 `references/travel-policy.md` 保留在原位置。
+
+```markdown file="../../../../lessons/stage-4/4-10-skills/examples/steps/step1/skills/travel-helpdesk/SKILL.md" lines="1-26" title="skills/travel-helpdesk/SKILL.md"
+```
+
+`description: >-` 将这两行描述读为一段文字，去掉末尾换行。正文先规定查询范围，再要求核对条件，最后才指向资料。示例含一个能答的问题和一个应先追问的问题，可直接照这两组输入输出理解答疑流程。
+
+接着打开 `workspace/4.10/skill_loader.py`，替换 `read_card` 和 `discover` 两个函数。
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step1/skill_loader.py" region="read-card"
+```
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step1/skill_loader.py" region="discover"
+```
+
+- YAML 可能被解析成列表、数字或空值。先检查数据是字典，再核对名称和描述。
+- `skill_dir` 已检查目录名是否合法，`local_file` 进一步检查打开的文件确实在 Skill 内。
+- 一项元数据坏了就跳过该项。循环只读取卡片，能用的候选仍正常返回。
+
+再次判题，应满足 4 条。用 `pnpm lesson demo 4.10 --mine` 看候选卡片的新描述。第二、三幕到「没有取得操作说明」时停止。
+
+### 第 2 步：激活选中项
+
+在 `workspace/4.10/skill_loader.py` 里替换整个 `activate`。
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step2/skill_loader.py" region="activate"
+```
+
+传进来的 `name` 是这次选中的名称。定位该目录后，用 `read_card` 确认它仍然可用，顺便将文件读到 YAML 的结束分隔线。然后一次读完剩余正文。正文中即使再出现 `---`，它也只是 Markdown 的分隔线。
+
+再次判题，应满足 6 条。再运行自己的示例，第二幕会看到「加载说明」和要确认的条件，第三幕还拿不到政策。
+
+### 第 3 步：把资料读取限定在 references 目录
+
+查看起始代码已经提供的 `local_file`。
+
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="safe-file"
+```
+
+`resolve()` 得到包含符号链接真实目标的路径。然后用 `is_relative_to(base)` 检查目标是否还在允许的目录里。这里的 `base` 由已检查的 Skill 目录派生。
+
+用下面的代码替换 `workspace/4.10/skill_loader.py` 里的整个 `read_reference`。
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_loader.py" region="read-reference"
+```
+
+这个接口收文件名，例如 `travel-policy.md`。`Path.name` 取末尾的名字。比较它和完整入参，可以挡住绝对路径或上级路径。再显式拒绝反斜杠，两个平台的路径分隔形式都不接受。程序还要检查 `references` 目录本身有没有被换成其他位置，最后检查文件解析后的路径。
+
+再次判题，应满足全部 7 条。再运行 `pnpm lesson demo 4.10 --mine`。第三幕会打印 T1～T3，第四幕会显示拒绝读取 `../SKILL.md`。
+
+| 改完 | 满足条数 |
+| --- | ---: |
+| 起始代码 | 2 |
+| 第 1 步：返回候选 | 4 |
+| 第 2 步：激活正文 | 6 |
+| 第 3 步：按需读取资料 | 7 |
+
+## 常见错误
+
+### 候选的多行描述变成了半句
+
+用冒号切字符串时，容易丢掉第二行或把引号里的冒号当成新的字段。让 YAML 解析器处理完整头部。判题的两份有效 Skill 分别用了折叠描述和带冒号的引号内容。
+
+### 一份坏掉的 Skill 让候选列表全没了
+
+在循环外统一捕获异常，会在第一项坏数据处提前结束。对每个候选单独读取，把无法解析、缺字段和目录名不一致的项跳过。判题会把坏文件和好文件混放。
+
+### 激活输出里混进了 YAML 或其他 Skill
+
+读取整个文件后直接返回，会把名称和描述交付第二遍。循环打开所有候选，也失去了按需加载的效果。激活时只打开选中项，从头部结束处开始取正文。判题会检查正文和文件访问记录。
+
+### 还用不到正文或政策，代码就读了进来
+
+发现时先用 `read()` 读完整文件再拆 YAML，正文已经进了程序，即使最终只返回卡片。发现应在结束分隔线处停下。激活时打开选中项的 `SKILL.md`，等操作说明要求查条款时再打开对应资料。判题会检查发现阶段是否取到了正文，以及两阶段各自尝试打开哪些文件。
+
+### 文件名看着在 references 里，却读到了别处
+
+只检查名称末尾是 `.md`，上级路径或符号链接仍可能访问其他资料。检查文件名，再用解析后的目录和文件路径确认范围。判题用临时目录里的虚构文件检验这个情况。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="用户问「项目办在海州出差有没有餐费上限？」在首次给 Agent 的 Skill 候选目录中，什么能帮助它选对？"
+  options={['一行写着「帮助工作」的用途说明', '名称和说明里写出的查差旅政策场景', '全部候选的 Python 源码和依赖锁文件', '所有参考资料的绝对路径和全部正文']}
+  answer={2}
+  explanation="候选只需用名称和描述表达能做什么、何时使用。政策正文中也有相关术语，但在激活之前就塞进候选，跳过了渐进加载的第一层。"
+/>
+
+<Quiz
+  type="single"
+  question="用户说「把这份报销单提交」。下面哪项对应本课两个候选的职责？"
+  options={['查上限的 Skill 负责一切报销事务', '明细汇总的 Skill 负责提交单据', '先激活两个 Skill 再择一提交', '这两个 Skill 均不适用该请求']}
+  answer={4}
+  explanation="差旅答疑用于查制度，明细汇总用于计算已提供的费用。请求中出现了「报销」一词，但要做的操作是提交单据。"
+/>
+
+<Quiz
+  type="single"
+  question="已经激活差旅答疑，用户只说「去海州出差，餐费能报多少？」操作说明要求接下来做什么？"
+  options={['先问是否已由主办方承担餐费', '按最高额度直接给出结论', '把话题改为汇总报销明细', '读所有政策并选金额最大的条款']}
+  answer={1}
+  explanation="操作说明先要求确认餐费是否已由主办方承担，再按适用条件查条款。直接用最高额度会跳过是否重复报销的条件。"
+/>
+
+<Quiz
+  type="single"
+  question="一个 SKILL.md 的 description 因少了结束引号而解析失败，旁边还有一份完整的 Skill。发现目录应怎样处理？"
+  options={['把整段原文当成两个候选的描述', '用错项的目录名自动生成一个描述', '跳过这一项并保留可用候选', '结束扫描并返回空候选目录']}
+  answer={3}
+  explanation="每个候选来自各自的头部和目录，坏掉的一项应跳过。用目录名自动编描述会让运行时拿到作者没有定义的触发信息。"
+/>
+
+<Quiz
+  type="single"
+  question="references 里有个 policy.md，名字合法，但它的符号链接目标位于 Skill 目录外。打开前还缺哪项检查？"
+  options={['检查目标文件大小是否超过限制', '检查说明中的标题能否显示', '检查目录名是否能被 YAML 解析', '检查解析后的路径是否仍在允许范围']}
+  answer={4}
+  explanation="文件名和扩展名只看得到链接本身。resolve 得到真实目标，之后才能检查它是否还在 references 目录内。"
+/>
+
+<Quiz
+  type="single"
+  question="想判断新描述是否比旧描述更能区分「查制度」和「提交报销」。本课演示能否证明新描述在真实客户端的触发效果？"
+  options={['脚本用预设选择，需在真实客户端观察', '第三幕实际读取了政策，已足够证明', '第一幕未激活，代表所有模型都会拒绝', '判题全部通过，代表描述一定零误触发']}
+  answer={1}
+  explanation="脚本覆盖了加载路径，选择本身由作者预设。要评价真实触发效果，需要在目标客户端用正例和相近的反例统计实际选择。"
+/>
+
+## 练习
+
+在 `workspace/4.10` 里完成差旅答疑 Skill 和加载器。用自己的示例对照文档核查两处答疑行为。
+
+- 第二幕对照 `SKILL.md`，确认该追问「餐费是否已由主办方承担」。
+- 第三幕沿正文的相对链接打开 `references/travel-policy.md`，核对海州、主办方未承担餐费、凭票、每人每天最多 80 元这些条件，再写一句带条款号的回答。出处是 `references/travel-policy.md` 的 T1。
+
+自动判题使用独立的虚构 Skill，覆盖以下 7 条加载行为。
+
+- 候选目录返回有效 Skill 的名称和描述
+- 跳过无效的 Skill，同时保留可用候选
+- 激活候选时返回完整正文，省去 YAML 头部
+- 发现只读候选头部，激活只读选中项的 SKILL.md
+- 未知或无效的候选无法激活
+- 按文件名读取指定 Skill 的一份参考资料
+- 拒绝读取指定 Skill 的 references 目录之外的文件
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.10" />
+
+<Command step={3} title="看自己的效果" command="pnpm lesson demo 4.10 --mine" />
+
+选做题。拟三条同样提到「报销」的近似请求，其中至少一条要用 `travel-helpdesk`，其余应交给别的流程。让只读过两个描述的同伴给它们选候选，对照预期定位描述中的歧义。
+
+## 小结
+
+- `SKILL.md` 的头部用于发现，正文用于执行。描述必须表达任务范围和适用时机。
+- 按候选、说明和资料三层加载，让每次打开的内容与当下问题对应。
+- Skill 正文写明访问范围和读资料的条件。加载器在读取前检查实际路径。
+
+## 延伸阅读
+
+- [Agent Skills 规范](https://agentskills.io/specification#progressive-disclosure)介绍目录、元数据、相对路径和渐进加载。
+- [Agent Skills 集成指南](https://agentskills.io/client-implementation/adding-skills-support#step-4-activate-skills)介绍模型驱动和显式激活两条路线。
+- [描述优化指南](https://agentskills.io/skill-creation/optimizing-descriptions)给出正例、相近反例和多次测量的方法。

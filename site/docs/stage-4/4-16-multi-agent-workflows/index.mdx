@@ -1,0 +1,248 @@
+---
+lesson: '4.16'
+language: python
+goals:
+  - 说清哪些工作能同时进行，哪些必须等证据齐了再做
+  - 写出按请求类型选择调研来源的工作流，把请求和证据一起交给写作角色
+  - 判断写作结果是否保留了调研中的来源和原文
+  - 写出调研失败或调用方取消时会收尾的工作流
+prerequisites:
+  - '3.9'
+  - '4.4'
+  - '4.14'
+---
+
+## 为什么需要
+
+同事问「差旅报销需要哪些票据？」调研 Agent 最先读完手册，写作 Agent 随即给出稿件。等问答库的资料回来，才发现稿件漏掉了「电子行程单可上传原件」。如果问答库读取失败，写作也可能基于半份材料交付。
+
+问题出在依赖。查手册和查问答库可以同时进行。写作需要等所需的资料都回来。调用方取消时，正在查资料或写稿件的任务还需要收尾。
+
+这节写一个调研与写作的工作流。4.17 会用框架实现这类依赖和分支，对比框架和手写调度的差别。
+
+## 原理
+
+### 先决定查什么，再决定等什么
+
+这次把任务分成两个角色。调研 Agent 从允许的资料源找证据，写作 Agent 从收到的证据里挑选原文、安排条目顺序。调用这两个角色的程序就是**工作流**。它决定查哪些来源、何时交接、失败时怎样结束。前面 4.4 的 Agent 循环把下一步交给模型选择。本节由 Python 控制外层顺序，每个角色内部仍可以用模型和工具完成自己的工作。
+
+**路由**就是根据输入选执行路线。这里用 `mode` 做决定，`brief`（速览）查手册，`compare`（对照）查手册和问答。这个字段可以来自 React 表单，由用户选定。若改成由模型分类，仍需先验证它返回的是允许的路线，再启动任务。
+
+<Figure
+  name="stage-4/4-16-multi-agent-workflows/handoff"
+  alt="从上往下读。请求按 mode 分流：brief 调研手册；compare 同时调研手册和问答，两路都结束后按手册、问答合并。两条路线都把原请求与完整证据交给写作角色，返回前核对每条稿件的原文和来源。"
+  caption="图 1　速览只查手册，对照等两路调研都结束后再交接"
+/>
+
+两项调研都只依赖用户的主题，可以并发。写作依赖调研的输出，得排在后面。像前端可以并发请求详情和评论，但要拿到详情里的用户 ID 才能去查用户资料。并发允许两项任务的等待重叠。同一个 Python 事件循环仍是在不同协程之间切换，参见 [3.9 的事件循环](../../stage-3/3-9-asyncio/)。
+
+<Command title="运行离线示例" command="pnpm lesson demo 4.16" />
+
+```text title="运行输出（第 2 幕节选）"
+调研开始：handbook
+调研开始：faq
+调研完成：faq
+调研完成：handbook
+写作收到：handbook、handbook、faq
+```
+
+两个「开始」都出现在第一个「完成」之前。例子用 `asyncio.Event` 发信号，每项调研先发出自己的开始信号，再等对方发信号。串行写法会卡在第一次等待。这样就能用事件顺序验证并发，无需比较耗时。先完成的是哪路可以变，交接顺序固定为手册在前、问答在后。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/demo.py" region="signals"
+```
+
+### 把带来源的证据传给写作
+
+如果调研只传过去一句「十日内报销」，写作加上「工作日」之后就很难核对。这里把原请求和 `Evidence(source, text)` 元组一起传给写作角色。**交接**就是上一步把下一步所需的数据按明确的结构交过去。`source` 是来源，`text` 是原文。用元组和冻结的数据类保存证据，写作可以选择条目，原有条目仍能用于核对。
+
+两个角色都由离线函数代演。调研按主题和来源从虚构语料取文本，写作按模式选条目。它们可以换成返回同样结构的模型适配器。本课的查询和选择在本机执行。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/agents.py" region="offline-agents"
+```
+
+第 3 幕的写作知道来源叫 `handbook`，却写了一条该来源没有的「三十日内可补交」。工作流核对的是来源和原文这一对。两者一起出现在本次调研中，才可以交付。
+
+```text title="运行输出（第 3 幕）"
+第 3 幕｜有来源名称也可能伪造证据
+拒绝交付：写作结果必须使用本次调研中的原文和来源
+```
+
+这种直接选择原文的做法叫抽取式写作。精确匹配能查出伪造来源或改动原文字句。判断原文是否过期、有没有漏掉重要规定、两条证据是否矛盾，还需要进一步核查。开放式写作还要评估改写是否忠于证据，见 4.14 的引用与拒答和 4.15 的评测。
+
+### 失败和取消都要等清理完成
+
+对照稿需要两路资料。任一路读取失败就停止写作，并取消同组仍在运行的调研。若两路正常结束但有一路没查到证据，也跳过写作并报出缺失。普通的 `asyncio.gather` 会把异常交给调用方，但其他调研会继续运行。改用 `TaskGroup` 后，组内普通异常会触发其他任务取消，等清理结束，再通过 `ExceptionGroup` 报告失败。回顾 [3.9 的结构化并发](../../stage-3/3-9-asyncio/)。
+
+```text title="运行输出（第 4 幕）"
+第 4 幕｜问答调研失败，工作流取消手册调研
+问答失败
+手册调研已清理
+调用方收到调研错误：问答资料暂不可读
+```
+
+调研期间取消会传到任务组，写作期间取消会传到正在等待的写作协程。角色要在 `finally` 里关闭自己打开的资源，并让 `CancelledError` 继续向外传播。本课用 Python 任务取消模拟调用方。接入 HTTP 后，还需要让请求断开事件触发工作流取消。
+
+```text title="运行输出（第 5 幕）"
+第 5 幕｜调用方在写作时取消整个工作流
+写作开始，等待结果
+调用方请求取消
+写作已清理
+调用方收到取消
+```
+
+## 动手写
+
+在仓库根目录启动练习。起始文件 `workspace/4.16/workflow.py` 有类型和两个占位函数，初始判题满足 0 条。
+
+<Command title="复制起始代码" command="pnpm lesson start 4.16" />
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/starter/workflow.py" region="contracts"
+```
+
+`Researcher` 和 `Writer` 描述工作流接收的两个异步函数。调研接收主题和来源，写作接收完整请求和证据。给工作流传函数，判题、演示和真实调用就可以各给一套实现。
+
+### 第 1 步　跑通速览调研与写作
+
+在 `workflow.py` 替换 `collect_evidence` 和 `run_workflow`。先让 `brief` 根据主题查一次手册，再把原请求和返回的证据交给写作角色，返回写作选择的条目。对照分支暂时给空证据，下一步再接上。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step1/workflow.py" region="brief"
+```
+
+运行 `pnpm lesson test 4.16`，8 条中应满足 2 条。速览路线和它的写作交接已经跑通。
+
+### 第 2 步　同时查手册和问答
+
+在 `workflow.py` 文件顶部、`from collections.abc import Callable, Coroutine` 之前加上这一行。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step2/workflow.py" lines="4"
+```
+
+替换 `collect_evidence`。对照路线里的两个协程都交给 `asyncio.gather`，一起等待。它按参数顺序返回结果，因此 `handbook + faq` 和实际完成顺序无关。`run_workflow` 本来就要等到 `collect_evidence` 返回才开始写作。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step2/workflow.py" region="parallel"
+```
+
+运行 `pnpm lesson test 4.16`，应满足 6 条。成功路径和调用方主动取消已经可测。此时任一路读资料失败，另一项调研仍会继续，写作结果也尚未核对。
+
+### 第 3 步　收掉失败的任务，核对交付内容
+
+继续替换 `collect_evidence`，把对照路线放进 `asyncio.TaskGroup`。先启动两个任务，再在退出任务组时等它们结束。组内任务抛出普通异常时，工作流在退出任务组时抛出错误，后续的 `.result()` 和写作都不会执行。取得两路结果后，先确保每一路都有证据，再合并。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="fail-together"
+```
+
+替换 `run_workflow`。速览没找到证据时也抛出 `ValueError`，跳过写作。有稿件之后，要求至少一条，且每条都能在本次证据中找到相同的来源和原文。交付时使用写作返回的顺序。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="grounded-handoff"
+```
+
+运行 `pnpm lesson test 4.16`，应满足 8 条。再运行 `pnpm lesson demo 4.16 --mine`，观察开始、结束、拒绝伪造稿件和取消的输出。
+
+## 常见错误
+
+<Callout type="warning" title="第二个来源迟迟没有开始">
+  先等待手册完成再启动问答，会让第一个任务挡住第二个。把两个任务都安排好，再等它们结束。
+</Callout>
+
+<Callout type="warning" title="问答先完成时，稿件只拿到问答">
+  写作过早开始，或者调研只拿了先完成的结果。对照路线需要两路证据，先等两个调研都返回，再合并交接。
+</Callout>
+
+<Callout type="warning" title="写作捏造了三十日的时限，稿件仍被放行">
+  校验只查了来源名。按条目核对来源和原文是否一起出现在本次调研结果中。
+</Callout>
+
+<Callout type="warning" title="调用方已收到调研错误，另一个来源还在查">
+  `gather` 抛出错误时不会主动取消其余任务。需要整组成功才能交付时，用 `TaskGroup` 等待取消和清理。
+</Callout>
+
+<Callout type="warning" title="点了停止，调用方却收到空稿件">
+  角色或工作流捕获取消后返回了默认值。把清理放进 `finally`，捕获了 `CancelledError` 就在清理后继续抛出。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="对照请求查手册和问答。两项调研都只需要请求中的主题，写作要看两份结果。怎样调度？"
+  options={['先等手册，再等问答，然后写作', '一起启动调研，两路都返回后写作', '一起启动调研，哪路先返回就先写作', '先重写主题，再交给两项调研']}
+  answer={2}
+  explanation="两项调研都只依赖主题，可以同时等待。写作需要两路资料，先返回的一路不能单独触发写作。"
+/>
+
+<Quiz
+  type="single"
+  question="对照时问答先返回，手册后返回。按这节课的约定，写作收到的证据怎样排序？"
+  options={['按事件循环唤醒各任务的顺序', '让先完成的问答证据始终排在手册前', '按证据原文的长度从短到长排', '按手册在前、问答在后的约定排']}
+  answer={4}
+  explanation="工作流按资料源合并证据，交接顺序由程序决定。问答先完成只影响运行事件的先后。"
+/>
+
+<Quiz
+  type="single"
+  question="本次调研只有手册的「十日内提交」。稿件写的是同一来源下的「十个工作日内提交」。精确核对会怎样？"
+  options={['拒绝稿件，原文不同', '放行稿件，因为来源有效', '放行稿件，因为两句话都包含十', '暂停调研，等待写作确认日期单位']}
+  answer={1}
+  explanation="校验的是来源和原文这一对。来源名相同仍不能说明原文相同，增加「工作」会改变时限。"
+/>
+
+<Quiz
+  type="single"
+  question="对照任务组中，问答调研抛出 OSError，手册调研仍在等待。调用方会看到什么？"
+  options={['先收到手册证据，等手册自然结束后开始写作', '立刻收到问答错误，此时手册可在后台继续运行', '手册被取消且清理完成，随后收到含问答错误的异常组', '整个工作流返回空稿件，错误只保留在问答任务里']}
+  answer={3}
+  explanation="TaskGroup 取消同组仍在运行的任务，并在清理结束后报告异常。普通 gather 提早向外抛错，其他任务可能继续跑。"
+/>
+
+<Quiz
+  type="single"
+  question="对照调研完成后，调用方在写作等待时调用 task.cancel() 并继续 await。写作在 finally 中清理并让取消传播。调用方收到什么？"
+  options={['已取消，写作清理已结束', '空稿件，可继续展示', '含两份证据的稿件，因为调研已完成', '异常组，因为同组两个调研已经返回']}
+  answer={1}
+  explanation="取消沿当前的 await 传给写作协程，finally 先清理，然后调用方收到 CancelledError。调研完成不等于稿件已生成。"
+/>
+
+<Quiz
+  type="single"
+  question="一个条目的来源和原文都与本次调研匹配，原文来自一份旧手册。这道检查能确定什么？"
+  options={['旧手册里这条规定目前仍然有效', '稿件已覆盖手册与问答的全部信息', '要以问答库的条目为准，因为它可能更新', '稿件保留了本次调研给出的那条证据']}
+  answer={4}
+  explanation="精确匹配只核对稿件与本次调研的对应关系。判断规定现在是否有效，还需要核对版本和适用时间。"
+/>
+
+## 练习
+
+在 `workspace/4.16/workflow.py` 实现双 Agent 工作流。判题检查 8 条要求。
+
+- 速览只查指定主题的手册。
+- 速览把原请求和调研证据交给写作角色，采用它选出的条目。
+- 对照同时推进手册和问答两项调研。
+- 对照等两路调研都完成后，按手册再问答的顺序交接。
+- 缺少证据或出现空稿、伪造来源与篡改原文时拒绝交付。
+- 调研失败时取消另一项调研，等清理完成后报告原因，跳过写作。
+- 取消调研中的工作流会清理两项调研并继续向外传播取消。
+- 取消写作中的工作流会清理写作任务并继续向外传播取消。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.16" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.16" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.16" />
+
+选做题不判题。想让问答库读取失败时仍能交付手册速览，先给调用方能识别的「降级稿件」标记，再决定哪些错误允许降级。调用方主动取消时仍要传播取消。
+
+## 小结
+
+- 根据请求类型选数据源。彼此独立的查询可以同时进行，写作等所需证据到齐。
+- 交接时传原请求和带来源的证据。抽取式稿件可以逐条核对来源和原文。
+- 需要整组成功时，用 `TaskGroup` 管理调研任务。失败或取消时先收尾，再通知调用方。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Python 文档：任务组怎样等待子任务与传播失败', href: 'https://docs.python.org/3/library/asyncio-task.html#task-groups' },
+    { title: 'Python 文档：任务取消与 finally 清理', href: 'https://docs.python.org/3/library/asyncio-task.html#task-cancellation' },
+    { title: 'Python 文档：Event 的 set 和 wait', href: 'https://docs.python.org/3/library/asyncio-sync.html#event' },
+  ]}
+/>

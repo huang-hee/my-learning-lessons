@@ -1,0 +1,275 @@
+---
+lesson: '4.5'
+language: python
+goals:
+  - 说清一次运行的次数、金额和总时间分别限制什么
+  - 写出能区分已上报、零用量和缺报的逐次调用账本
+  - 判断暂时失败后哪些调用可重试，哪些要先核对结果
+  - 写出超时或外部取消时能完成清理的异步调度器
+prerequisites:
+  - '4.1'
+  - '4.4'
+  - '3.9'
+---
+
+## 为什么需要
+
+模型让 Agent 新建一条差旅草稿。服务端已经保存，回包时连接断开。Agent 以为写入没成功，又调用一次，用户看到两条一样的草稿。把循环改成「最多跑五步」仍会发生这件事。反过来，一次模型请求一直挂着，连第二步都到不了。
+
+接着 4.4 的 Agent 循环，本节给调度器增加三件事。发起前检查限额，逐次记账，失败后按错误类型决定是否重试。练习用本地脚本给模型和工具注入固定用量和故障，每次运行都能复现。
+
+<Command title="运行参考答案" command="pnpm lesson demo 4.5" />
+
+```text title="运行输出（节选）"
+③ 写入后连接断开：检查是否多建了草稿
+  停止原因 uncertain_write｜草稿数 1
+  1. 新建草稿 uncertain_write｜无模型用量｜占用 0 微元
+  总占用 0 微元
+```
+
+`uncertain_write` 表示写入结果还需核对。调用方可以按业务操作标识查找草稿，再决定是否需要写入。4.19 会把这类逐次记录用在可复现的评测里。
+
+## 原理
+
+### 发起前先看三条线
+
+一次尝试指实际发起一次模型请求或执行一次工具。重试同一个动作也是一次新的尝试。
+
+| 限额 | 检查 |
+| --- | --- |
+| 次数 | 已发起的次数是否达到上限，每次重试也占一步 |
+| 金额 | 已占用金额加上本次预留，是否超过总预算 |
+| 总时间 | 到达截止点就停止发起，等待也受剩余时间限制 |
+
+预留是发起之前为调用留在预算里的钱。第 ② 幕的预算是 24 微元。第一笔预留 16 微元，最终上报用量折算为 12 微元。余额还剩 12 微元，下一笔要预留 16 微元，所以调度器停在发起前。
+
+<Figure
+  name="stage-4/4-5-stop-budget-recovery/call-budget"
+  alt="流程依次经过检查预算、发起一次调用、记账和选择下一步。检查次数、预留金额和剩余时间，有一项不够就拒绝发起。继续或重试都返回检查预算，结束时保留已有账本。"
+  caption="图 1　每次调用前先检查，重试也从这个入口走"
+/>
+
+### 一次尝试一笔账
+
+沿用 4.1 的教学费率，输入每百万 token 2 元，输出每百万 token 8 元。1 元等于 100 万微元，所以每个输入 token 是 2 微元，每个输出 token 是 8 微元。全程用整数，最后展示时再换单位。
+
+```text title="运行输出（节选）"
+① 预算 100 微元：模型出错一次，重试后成功
+  停止原因 completed
+  1. 草拟说明 transient｜输入 7 / 输出 1｜占用 22 微元
+  2. 草拟说明 ok｜未上报｜占用 30 微元
+  3. 复核措辞 ok｜输入 0 / 输出 0｜占用 0 微元
+  总占用 52 微元
+```
+
+- 第一笔失败也有用量，算 `7 × 2 + 1 × 8 = 22` 微元。
+- 第二笔成功，但没有收到用量。账本记 `None`，预算继续占用预留的 30 微元。
+- 第三笔明确上报两个零，占用 0 微元。
+
+三笔合计占用 52 微元，其中能按用量确定的金额为 22 微元。只读和写入工具在本节没有模型费用，预留为 0。
+
+如果实际用量比预留高，先记下真实值，再检查总预算是否已经超额。此时可以拦住后续调用，当前费用已经发生。接入真实模型时，可用输入的已知上界和模型的输出上限来做预留，并按实际账单核对缺报项。
+
+### 暂时失败要先判断操作效果
+
+调用器负责把已知的调用失败转成 `CallFailed`。其中 `transient=True` 表示故障可能随时间消失。模型请求和只读工具可以在剩余限额内再试。重试成功也要保留第一笔失败，两次请求都可能产生成本。遇到无效参数等明确失败，重送相同输入通常只会得到相同的错误，本节直接返回 `failed`。
+
+写入的回包断了，服务端仍可能已经保存。示例里的 `drafts.append` 已发生，异常只说明调用方没收到正常响应。这里返回 `uncertain_write`。实际服务可先查询核对，也可以参考 [3.18](/stage-3/3-18-agent-core-python/) 的幂等请求。幂等表示用同一操作身份重复提交时，业务效果仍只发生一次。服务端也要识别并记住这个身份。
+
+本节的替身立刻返回错误。接真实服务时，重试前的等候也计入运行的总时间。
+
+### 超时和外部取消走不同路径
+
+[3.9](/stage-3/3-9-asyncio/) 用 `asyncio.timeout` 限制一段异步等待。它会在等待过久时取消内部工作，在离开超时块时抛出 `TimeoutError`。这里用 `monotonic()` 算一次截止点。单调时钟用来计算经过时间，不受电脑系统时间手动调整的影响。每次调用使用剩余时间，结束后也再读一次时钟。判题可注入假时钟，一步推进到截止时间。
+
+调用方执行 `task.cancel()` 时，取消沿 `await` 传进调用器。调用器的 `finally` 先收尾，调度器接着记 `cancelled`，继续抛出 `CancelledError`。调用器负责关闭自己开的流或连接，等待自己负责的子任务。
+
+写入发出后，遇到回包断开、等待超时或外部取消，服务端都可能已经保存了草稿。调用方可以从账本中找出 `row.call.kind` 为 `write` 的记录，先核对业务结果，再决定是否重新写入。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/demo.py" region="waiting"
+```
+
+```text title="运行输出（节选）"
+④ 等待中的模型调用耗尽总时间
+  调用器已清理
+  停止原因 timeout
+  1. 等模型 timeout｜未上报｜占用 17 微元
+  总占用 17 微元
+⑤ 调用方发出取消
+  调用器已清理
+  调用方收到 CancelledError
+  1. 等模型 cancelled｜未上报｜占用 17 微元
+  总占用 17 微元
+```
+
+## 动手写
+
+<Command step={1} title="复制起始代码" command="pnpm lesson start 4.5" />
+
+改 `workspace/4.5/scheduler.py`，示例的 `demo.py` 已经给好。每次运行都由调用方传一个新的空 `ledger`、非负的限额和两个函数。`plan` 根据账本返回下一条 `Call`，返回 `None` 时结束。`invoke` 接到 `Call`，返回 `Reply` 或抛出约定的 `CallFailed`。调用器传进来的 token 数和预留金额均为非负整数。`plan` 只做快速的本地决策，需要等待的 I/O 都放进 `invoke`。
+
+### 第 1 步　用次数和金额阻止下一次发起
+
+找到 `scheduler.py` 的 `run`，把整个函数换成下面的实现。`ledger` 每多一行，就代表发起了一次。累计占用加本次预留等于封顶值时，可以发起这一笔。成功后再根据返回值决定下一步。最后一次正好用完次数也可以正常结束。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step1/scheduler.py" region="run"
+```
+
+这一步先沿用起始代码的 `perform`、`charged` 和 `retry_allowed`。它们暂时只记成功、把缺报计为零，并关闭重试。下一步补齐这三处。
+
+### 第 2 步　记下失败与缺报，按条件重试
+
+替换 `charged` 和 `retry_allowed`。`row.usage is None` 只匹配没有上报，`Usage(0, 0)` 会走下面的计算。`used` 是当前动作已经用掉的重试次数，初次调用前为 0。重试仍然从 `run` 的循环头走起。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/scheduler.py" region="charge"
+```
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/scheduler.py" region="retry"
+```
+
+把 `perform` 整个替换为下面的版本。已知失败也要入账。暂时写入错误单独标为 `uncertain_write`，这一行里的调用信息可以用于后续核对。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/scheduler.py" region="perform"
+```
+
+### 第 3 步　只给剩余时间，清理后传出取消
+
+在 `scheduler.py` 顶部添加 `import asyncio`。再替换 `perform`。`timer.expired()` 用于区分调度器的超时和调用器自己抛出的普通 `TimeoutError`。调用器可以按前面的约定把已知网络错误包装为 `CallFailed`。取消分支写下这一行后，用裸 `raise` 把同一个异常传回等待任务的调用方。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/scheduler.py" region="perform"
+```
+
+再替换 `run`。`deadline` 只在进入时算一次。`perform` 得到的是剩余秒数，等待完成后再次判断截止。同一个动作的重试也共享这一期限。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/scheduler.py" region="run"
+```
+
+每步改完，在仓库根目录执行以下命令。
+
+```bash
+pnpm lesson test 4.5
+```
+
+| 进度 | 满足要求 |
+| --- | --- |
+| 起始代码 | 0 / 9 |
+| 第 1 步 | 3 / 9 |
+| 第 2 步 | 7 / 9 |
+| 第 3 步 | 9 / 9 |
+
+<Command step={2} title="查看自己的运行效果" command="pnpm lesson demo 4.5 --mine" />
+
+## 常见错误
+
+<Callout type="warning" title="提示预算不足，但第二笔已经发出">
+  把预留检查放在 `await invoke` 之后，只能发现这笔已经花了。每次发起前先比较「账上占用 + 本次预留」和上限，结算后再检查实际超额。第 ② 幕应只有一条调用记录。
+</Callout>
+
+<Callout type="warning" title="重试成功，前一次的费用从账上消失了">
+  只给成功写账，或让重试覆盖旧记录，都会丢失失败的用量。每次实际发起都追加一行。第 ① 幕两笔「草拟说明」要同时存在。
+</Callout>
+
+<Callout type="warning" title="账本把缺报和服务端报零都记成 0">
+  缺报直接折算为零时，下一次调用就能花掉为上一笔留的预算。判断 `usage is None`，算占用时用预留，账本仍保留 `None`。第 ① 幕应占用 52 微元。
+</Callout>
+
+<Callout type="warning" title="只丢了一次回包，却出现两条草稿">
+  写入失败也按只读请求重试。服务端可能已经写成功，先用 `uncertain_write` 停下核对。第 ③ 幕的内存草稿列表应只有一条。
+</Callout>
+
+<Callout type="warning" title="设了总时限，挂起的请求还是不结束">
+  只在下一轮开头读时钟，当前尝试卡住时就进不了下一轮。把 `asyncio.timeout(remaining)` 放在本次 `await` 外面。第 ④ 幕应该先清理，再返回 `timeout`。
+</Callout>
+
+<Callout type="warning" title="用户点停止，调用方却收到了普通的失败结果">
+  `except BaseException` 或裸 `except:` 可能吞掉 `CancelledError`，上层误以为任务正常返回。用 `finally` 清理资源，调度器记录取消后再抛出。第 ⑤ 幕调用方应收到 `CancelledError`。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="预算 40 微元，账上已占用 28 微元。下一笔预留 12 微元，次数和时间都足够。该怎么办？"
+  options={['允许发起，按这次上报的用量结算', '拒绝发起，预留金额刚好等于余额', '先把历史占用全部清零，再开始这次调用', '先发两笔同样的调用，再一起结算']}
+  answer={1}
+  explanation="占用加预留刚好等于上限，可以发起。只有超过上限才拒绝，等于上限并不会让预算变成负数。"
+/>
+
+<Quiz
+  type="single"
+  question="模型返回成功文本，预留 30 微元，但没有收到用量。账本和余额怎么处理？"
+  options={['把两个 token 数都补成 0，释放全部预留', '只记这次成功，暂时把用量字段删除', '用量记为未知，继续占用 30 微元', '按文本字符数补写服务端的实际用量']}
+  answer={3}
+  explanation="缺报说明实际用量未知。保留预留可以防止下一次把这笔钱也用掉。两个零只在服务端明确上报零时成立。"
+/>
+
+<Quiz
+  type="single"
+  question="任务允许 2 次调用。一次只读失败，已经重试一次又失败。每个动作最多重试 3 次，钱和时间都够。能再发起吗？"
+  options={['能，还有 2 次，初次请求不属于重试', '能，还有 1 次，重试不计入实际调用次数', '能继续重试，因为金额和时间上限还没到', '不能，初次与重试已经占满 2 步']}
+  answer={4}
+  explanation="次数限制计算实际发起的尝试。初次和重试各占一步，重试次数还有余额也无法再发起。"
+/>
+
+<Quiz
+  type="single"
+  question="写工具创建草稿后没回包，还剩两次重试机会。服务端没有按操作标识去重。现在怎么处理？"
+  options={['带同一个调用名再来一次，等待第二次的结果', '返回结果不明，让调用方先查询现有草稿', '把刚才记成明确失败，继续处理后续写入', '改成更长的等待时间并直接发起新的写入']}
+  answer={2}
+  explanation="服务端可能已写成功，没回包无法判定写入结果。查询可帮助核对；延长等待后直接再次写入，仍可能多建一条。"
+/>
+
+<Quiz
+  type="single"
+  question="某次运行总时限 4 秒，第一次调用用了 3 秒。第二次还可等待多久？假设没有其他耗时。"
+  options={['仍是 4 秒，每条调用开始时都重设超时', '还有 3 秒，沿用第一次的实际耗时', '只有 1 秒，所有调用共享同一截止点', '没有时间，因为一次调用已经结束']}
+  answer={3}
+  explanation="同一运行只设一次截止点。第二次只能用还剩的 1 秒。重新给 4 秒会把总时限变成每次调用的时限。"
+/>
+
+<Quiz
+  type="single"
+  question="调用方对正在等待模型的任务执行 cancel()。调用器的 finally 已经完成，调度器接下来做什么？"
+  options={['写一行取消记录，再抛出取消异常', '返回 completed，调用器已清理表示任务成功', '返回 timeout，把所有的主动取消都统一算成超时', '只抛异常，把这次已发起的尝试从账里删除']}
+  answer={1}
+  explanation="取消记录保留一次已经发起的尝试，异常把取消传回调用方。完成清理只表示资源已收回。"
+/>
+
+## 练习
+
+在 `workspace/4.5/scheduler.py` 实现调度器。判题检查以下 9 条要求。
+
+- 按上一条结果决定下一步，任务完成后停止
+- 达到调用次数上限时，不再发起下一次调用
+- 每次发起前检查金额预算，剩余金额刚好够时可以发起
+- 账本逐次记下成功、失败、零用量和缺报用量
+- 只重试暂时失败的模型或只读调用，重试受次数上限约束
+- 写入结果不明时停下核对，避免重放写入
+- 缺报时保留预留，实际结算超额时保留原账并停止
+- 总截止时间限制正在等待的调用，也限制下一次调用
+- 外部取消后完成清理并把取消传回，不再发起调用
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.5" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.5" />
+
+选做：把 `demo.py` 第 ① 幕预算从 100 微元改成 86 微元。先算第三次发起前账上占用多少、还需预留多少。再用 `pnpm lesson demo 4.5 --mine` 验证第三次是否发出。
+
+## 小结
+
+- 发起和重试都要检查次数、金额和时间，实际发起一次就占一步。
+- 金额按上报的原值结算。缺报保留预留，明确报零按零处理。
+- 写入结果不明需要核对。模型和只读调用也只能在剩余预算内重试。
+- 异步调用用剩余时间限时。主动取消清理后继续抛出，账本仍留痕。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Python 文档：asyncio 超时上下文', href: 'https://docs.python.org/3/library/asyncio-task.html#timeouts' },
+    { title: 'Python 文档：time.monotonic', href: 'https://docs.python.org/3/library/time.html#time.monotonic' },
+    { title: 'HTTP 语义：幂等方法与自动重试', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2' },
+  ]}
+/>

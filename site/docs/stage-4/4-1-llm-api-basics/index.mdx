@@ -1,0 +1,268 @@
+---
+lesson: '4.1'
+language: python
+goals:
+  - 说清 token、上下文窗口和输出上限各自量的是什么
+  - 判断一组消息加上预留的输出，能不能放进给定的窗口
+  - 说清 temperature 和 top_p 怎样影响下一个 token 的选择
+  - 写出从流式响应读取整次用量并按教学单价计算费用的程序
+prerequisites:
+  - '3.11'
+---
+
+## 为什么需要
+
+你给差旅助手发了「你好🙂」。前端马上收到文字，工作台却记了一笔 0 元的费用。排查时发现，页面在收到最后一段文字时就停读，末尾的用量片没进账。另一个页面拿字符串长度补上了输入数字，两处便各记了一份不同的用量。
+
+在仓库根目录运行同一组消息的两次本地请求。示例会自己启动仓库的模拟模型。
+
+```bash
+pnpm lesson demo 4.1
+```
+
+```text title="运行输出（节选）"
+第 2 幕　同样的文字，有无上报用量
+  列：输入 | 输出 | 合计（token）| 教学费用
+temperature=0.2，include_usage=True：你好，我是模拟模型。
+  用量表：11 | 10 | 21 | 0.000102 元
+  用量片的 choices：[]
+temperature=0.2，include_usage=False：你好，我是模拟模型。
+  用量表：未上报 | 未上报 | 未上报 | 未知
+```
+
+两次请求都拿到了相同的文字。只有第一次的响应提供了计算费用所需的数据。这节课写的用量表会保留这个区别。4.5 会用到「服务端已上报」和「用量未知」两种状态，决定下一次模型请求还能不能发。
+
+## 原理
+
+### 发请求前，用估算检查上下文窗口
+
+模型先把文本切成一串编号再处理。每个编号对应的单位叫 **token**。词、词的一部分、标点，甚至一个字符所占的部分字节都可以进入切分。模型采用的词表和编码决定怎么切。所以 JS 的 `text.length`、Python 的 `len(text)`、文件的字节长度，各自量的是一种文字长度，用它们无法精确重算模型 token。具体编码的差异可对照 [OpenAI 的 token 计数说明](https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens)。
+
+**上下文窗口**是模型每次调用能一起处理的 token 总容量。写过聊天页面后容易只盯住输入框，但模型看到的是发到服务端的一组消息，里面可能还有系统指令、先前内容和工具描述。回复也需占窗口。发请求前可以用下面的不等式检查剩余空间。
+
+```text
+输入估算 + 输出预留 ≤ 窗口上限
+```
+
+这节的估算器只处理文本消息，每个 Python 码点记作一个教学单位。码点是 Unicode 给字符或字符成分分配的编号。比如「你好🙂」在 Python 里长 3，在 JavaScript 里 `.length` 为 4，因为这个表情在 UTF-16 中占两个编码单元。再加上 7 个码点的系统消息「用一句话回答。」，本地估算得到 10。演示中模拟服务按 JS 的 `.length` 给输入数，因此报告 11。第一幕的输出用于发请求前的窗口判断。
+
+```text title="运行输出（节选）"
+第 1 幕　发请求前预留输出位置
+用户消息：你好🙂
+输入估算 10 + 输出预留 8，窗口 16：超出
+输入估算 10 + 输出预留 8，窗口 32：放行
+```
+
+接真实模型时，要用对应的分词器或服务的输入计数功能，算上消息封装等开销，并给估算误差留余量。输出上限可以小于窗口，也可能受该模型单独的最大输出限制。超过窗口时，先调整预留或减少请求内容。4.6 会用多轮工具历史练习怎么删减。
+
+<Figure
+  name="stage-4/4-1-llm-api-basics/usage-timeline"
+  alt="先确认输入估算加输出预留不超过窗口，再打开 include_usage 发送请求并读取文字。收到 choices 为空的整次用量片后，用最新快照写一条用量和费用。缺报时两项都记为未知。"
+  caption="一次流式请求从预算检查到记录用量"
+/>
+
+### 请求里设采样，响应里读用量
+
+**采样**是模型在一组可能的下一个 token 中作选择。每选一个，就把它放回上下文，再预测下一个。
+
+- `temperature` 调整候选概率的集中程度。较低的正温度会让高分候选更占优势。输出是否完全可重复，还取决于模型和服务的实现。
+- `top_p` 从最可能的 token 开始保留，直到累积概率达到给定阈值，再在保留的候选里采样。阈值是概率总和。例如 `top_p=0.8` 的候选数量会随这一步的概率分布变化。实接 OpenAI Chat Completions 时，调试通常先只改其中一个参数。不同接口支持的参数由模型和服务文档决定。见 [Chat Completions 参数文档](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)。
+
+下面的小脚本把「报销」「出差」「审批」当作三个假设的候选 token。指数归一化把候选分数转成加起来等于 1 的概率。例子固定分数，直接观察保留名单，不运行模型。
+
+```python file="../../../../lessons/stage-4/4-1-llm-api-basics/examples/sampling.py" region="probabilities"
+```
+
+从仓库根目录进入课程目录，运行采样示例。
+
+```bash
+cd lessons/stage-4/4-1-llm-api-basics
+uv run --locked python examples/sampling.py
+```
+
+```text title="运行输出"
+temperature=1.0：报销 66.5%，出差 24.5%，审批 9.0%
+  top_p=0.8 的候选：报销、出差
+temperature=0.5：报销 86.7%，出差 11.7%，审批 1.6%
+  top_p=0.8 的候选：报销
+```
+
+第一组最可能的一项只有 66.5%，还要加上「出差」才跨过 80%。第二组一项就够了。两组概率来自同一组分数，变化来自温度。保留名单的长度取决于这一轮的候选分布。
+
+回到网络接口。起始项目的 `client.py` 已经把聊天消息、流式开关、输出预留、温度和用量开关装进请求体。
+
+```python file="../../../../lessons/stage-4/4-1-llm-api-basics/starter/client.py" region="request"
+```
+
+在 OpenAI Chat Completions 中，`max_completion_tokens` 设置可生成的 token 上限，支持推理 token 的模型会把它们算进去。这个值在发送前便已确定。`usage.completion_tokens` 是响应报告的实际输出量，属于调用后的信息。仓库模拟模型按脚本返回，既不采样也不执行输出上限，所以第三幕把温度从 0.2 改到 1.0，仍是固定回复，输出还会报告 10，高于预留的 8。
+
+```text title="运行输出（节选）"
+第 3 幕　模拟服务固定回复，调整采样参数
+temperature=1.0，include_usage=True：你好，我是模拟模型。
+  用量表：11 | 10 | 21 | 0.000102 元
+  用量片的 choices：[]
+```
+
+### 一次流记一份用量
+
+这里用 [3.11 的 SSE 流式响应](../../stage-3/3-11-streaming-disconnect/) 送回一片片 JSON。文字从 `choices` 中的 `delta` 取得。收到文字的结束标记 `finish_reason` 后，还要继续读协议传输的后续消息。打开 `stream_options.include_usage` 时，OpenAI Chat Completions 会在 `[DONE]` 前发送用量片，`choices` 是空列表，`usage` 描述**整次请求**。其他片的 `usage` 可能是 `null`，中途断开时也可能收不到末尾那片。仓库的默认 mock 在普通片省略 `usage`，本课兼容省略和显式 `null`。另见 [Chat Completions 流式选项](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)。
+
+| `usage` 字段 | 要记的量 |
+| --- | --- |
+| `prompt_tokens` | 这次请求的输入 token |
+| `completion_tokens` | 这次请求的输出 token |
+| `total_tokens` | 这次请求报告的总 token |
+
+用量和文字分开读。一次调用最多记一行。如果向调用方交付同一流的数据时重复交付了整次用量，就保留最后一份有效快照。正常读完后仍未收到用量，用 `None` 表示未知。明确报来的三个 0 则是一份已知报告。如果连接在 `[DONE]` 前结束，本节客户端会抛出 `ConnectionError`，调用方走失败流程。另外发起的模型请求各记一行。4.5 会处理失败和重试。
+
+### 费用要将费率拆到输入和输出
+
+这节把输入费率定为 **2 元 / 百万 token**，输出费率定为 **8 元 / 百万 token**。这是固定教学单价。先给两边分别乘费率，再除以 1,000,000。演示收到输入 11、输出 10，所以费用是 `(11 × 2 + 10 × 8) ÷ 1_000_000 = 0.000102` 元。单看合计 21，无法知道要按两种费率各算几个。
+
+Python 的 `Decimal` 用十进制表示金额。这节用整数算出分子，再转成 Decimal 做除法，金额的六位小数只在演示时格式化。真实服务的费用还可能按缓存用量等类别区分。要对账时，应结合服务商的计价规则和费用数据。见 [OpenAI 用量与费用说明](https://help.openai.com/en/articles/10478918-reviewing-api-usage-and-costs)。
+
+## 动手写
+
+先在仓库根目录运行 `pnpm lesson start 4.1`。只修改 `workspace/4.1/usage.py` 中的四个函数。该文件已经导入 `Iterable`、`Sequence`、`Decimal` 和接口类型。给定的 `client.py` 已负责读取模拟服务的流并解码 JSON，`demo.py` 负责发请求和显示用量。每步改完都从仓库根目录运行 `pnpm lesson test 4.1`。起始代码会满足 2/8 条，已经能把缺失的用量和费用记为未知。
+
+### 第 1 步　估算输入并预留输出位置
+
+在 `usage.py` 替换 `estimate_input`、`fits_context`。对每条 `message` 取 `content` 的长度，再把所有长度加起来。`Sequence[Message]` 表示可以按顺序读取的一组消息，演示传入的是列表。比较窗口时把输入估算与输出预留一起算进去，等于上限时也能放下。
+
+```python file="../../../../lessons/stage-4/4-1-llm-api-basics/examples/steps/step1/usage.py" region="budget"
+```
+
+这一步之后应满足 **4/8** 条。用 `pnpm lesson demo 4.1 --mine` 可看到第一幕中窗口 16 超出、窗口 32 放行。
+
+### 第 2 步　沿流找到整次用量
+
+在 `usage.py` 替换 `collect_usage`。这里收的是一组已解码的消息。`Iterable[Chunk]` 可以是列表，也可以是 HTTP 客户端逐个产出 JSON 的迭代器。用普通 `for` 读完即可，只要记住一个 `latest`。在 Python 中，字典的 `.get("usage")` 在字段缺失时返回 `None`，JSON 的 `null` 解码后也是 `None`。遇到这两种情况就跳过。
+
+```python file="../../../../lessons/stage-4/4-1-llm-api-basics/examples/steps/step2/usage.py" region="stream"
+```
+
+这一步之后应满足 **7/8** 条。自己的演示在第二幕会显示输入 11、输出 10、合计 21，暂时还算不出费用。
+
+### 第 3 步　已知用量才计算教学费用
+
+在 `usage.py` 替换 `teaching_cost`。如果没有报告，直接返回 `None`。报告存在时，用分开的两个字段计算，再把结果交给已有的用量表。金额为 0 也会显示。
+
+```python file="../../../../lessons/stage-4/4-1-llm-api-basics/solution/usage.py" region="cost"
+```
+
+这一步之后应满足 **8/8** 条。自己的演示会把首次请求的教学费用显示成 `0.000102 元`，第二次仍显示未知。
+
+## 常见错误
+
+### 含表情的输入突然多算了几个单位
+
+`len(text.encode("utf-8"))` 量的是字节。一个表情可能占四字节，和练习约定的 Python 码点数不同。对每条消息正文直接用 `len(text)`。估算包括系统消息和历史消息。
+
+### 输入还没塞满，预留的输出却放不下
+
+只比较 `estimated_input <= context_window` 会放过 `600 + 401 > 1000` 的请求。把输出预留加进判断，还要保留刚好等于窗口上限的情况。
+
+### 页面收到全部文字，用量表仍显示未知
+
+用 `if not chunk.get("choices"): continue` 会跳过空 `choices` 的用量片。先独立从每片读取 `usage`，只有拼文字时才看 `choices`。
+
+### 没收到用量，账上出现了 0 元
+
+在一开始就创建全零报告，会把缺报和明确上报零合并。用 `None` 开始，只有收到实际报告时才替换。计费函数也要保留 `None`。
+
+### 用量片出现两次，费用翻了一倍
+
+把整次用量当成这一片的新增量，会重复累加。整次报告可以覆盖旧的快照。后面遇到 `null` 时，保留手上的快照。
+
+### 一次小请求算出过高的教学费用
+
+如果写成除以 `1000`，或者把两种费率都乘 `total_tokens`，金额会偏高。按输入和输出分别计价，然后除以 `1_000_000`。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="模拟服务对「你好🙂」给出的输入 token 数和 Python 的 len 不同。改用真实模型时，应该用什么估算请求能否放进窗口？"
+  options={['用 Python 码点数，再乘一个固定比例', '用模型对应的计数方法估算完整请求', '取 JS 长度与 Python 长度中的较大值', '只数用户最后一条消息的 UTF-8 字节']}
+  answer={2}
+  explanation="真实模型按自己的编码和实际请求计数，系统指令等内容也会占窗口。取两种字符串长度的最大值，仍无法估算消息封装和模型的切分结果。"
+/>
+
+<Quiz
+  type="single"
+  question="窗口上限 1000。输入估算 710，想预留 300 给回复。用本课的预算规则，会得到什么结果？"
+  options={['可以发出，输入未到 1000', '可以发出，只要采样温度较低', '可以发出，超出的部分会自动裁剪', '拒绝本次预算，因为合计为 1010']}
+  answer={4}
+  explanation="输入和预留输出一起占窗口，710 加 300 已经超过 1000。只看输入会漏掉为回复保留的容量。"
+/>
+
+<Quiz
+  type="single"
+  question="候选概率依次是 0.60、0.30、0.10，top_p 设为 0.8。这个阈值会保留哪几项？"
+  options={['第一项和第二项', '三项全部保留并降低温度', '只有第一项，它的概率最高', '只有末两项，它们的概率较低']}
+  answer={1}
+  explanation="从最高概率开始累加，0.60 低于 0.8，再加上 0.30 才达到阈值。若只保留概率最高的一项，就没有覆盖到设定的概率总量。"
+/>
+
+<Quiz
+  type="single"
+  question="流里依次出现文字、usage 为空的结束片、choices 为空的用量片和 [DONE]。何时已经拿到费用所需的数据？"
+  options={['拿到第一片文字时即可按字符数计算', '看到结束片时读取其中的空 usage', '读到 choices 为空的用量片时', '等到 [DONE] 再从这个标记里取数']}
+  answer={3}
+  explanation="文字的 finish_reason 可以先到，整次用量在另一片里才出现。[DONE] 标明数据流结束，它没有计费用的数字。"
+/>
+
+<Quiz
+  type="single"
+  question="一次请求收到完整用量两次，两份都报输入 20、输出 10。按本课费率，应记多少元？"
+  options={['0.000240 元，把两次上报相加', '0.000120 元，按最后一份快照', '0.000060 元，按 30 个输入算', '0.000080 元，只计算输出部分']}
+  answer={2}
+  explanation="每份报告已经覆盖整次请求，用一份就够了。输入 20 × 2 加输出 10 × 8，再除以 1,000,000，得到 0.000120 元。"
+/>
+
+<Quiz
+  type="multi"
+  question="服务端有可能漏发用量。下列哪些处理保留了费用数据的含义？"
+  options={['用量缺报时，费用也记作未知', '收到零用量时继续按费率计算', '收到重复用量片时每片单独计费', '只要收到完整回复就估算为 0 元']}
+  answer={[1, 2]}
+  explanation="缺报时费用未知。明确上报 0 时才能算出零费用。完整回复与完整用量是两类信息，有回复不能推出收费为零。"
+/>
+
+## 练习
+
+完成三个步骤后，判题会检查 8 条要求。
+
+- 按 Python 码点计算所有消息正文的输入估算
+- 将输入估算和输出预留一起与窗口上限比较
+- 从模拟模型的流里读出 choices 为空时上报的整次用量
+- 没有用量报告时返回 None
+- 服务端上报为零时保留完整用量
+- 同一次流只取最后一份非空用量快照
+- 按输入和输出各自的每百万 token 单价计算元金额
+- 用量未知时保留未知费用
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.1" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.1" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.1" />
+
+## 小结
+
+- 发请求前，用输入估算加输出预留衡量窗口。费用使用服务端上报的用量。
+- 温度调整概率的集中程度，top_p 决定保留多少累积概率的候选。仓库模拟模型按预设脚本回复。
+- 文字和用量分别读取。同一请求只记一份用量，明确的零单独保留，缺报继续记为未知。
+- 按输入、输出各自的单价计费，看准所用的货币和 token 单位。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'OpenAI：理解和统计 token', href: 'https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens' },
+    {
+      title: 'OpenAI：Chat Completions 请求参数、流式选项和 usage',
+      href: 'https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create',
+    },
+    { title: 'Python：十进制算术 Decimal', href: 'https://docs.python.org/3/library/decimal.html' },
+  ]}
+/>

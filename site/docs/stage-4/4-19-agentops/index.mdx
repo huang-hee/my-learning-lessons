@@ -1,0 +1,259 @@
+---
+lesson: '4.19'
+language: python
+goals:
+  - 说清怎样从反馈找到那次请求和当时用的提示词版本
+  - 写出只保留排查所需字段的追踪记录
+  - 写出逐题对比两个提示词版本的回归报告
+  - 判断总通过数变好但关键题退步时能否放行
+prerequisites:
+  - '4.2'
+  - '4.5'
+  - '4.15'
+---
+
+## 为什么需要
+
+差旅助手更新了提示词。住宿题答对了，报销期限却从「15 个自然日」变成了「15 个工作日」。如果只看通过数从 3 道涨到 4 道，很容易漏掉这次退步。
+
+线上又收到两条「没帮助」的反馈。一条来自检索报错，模型压根没跑。另一条来自走完了检索和模型调用的请求，需要核对当时返回了什么。两条反馈看起来一样，值得查的地方不同。
+
+AgentOps 是让 Agent 的运行问题能定位、改动效果能验证的一组做法。这节写一个小型闭环，把反馈连回请求记录，再把发现的问题改写成固定的评测题。4.20 会把检索、回答和评测串进同一个知识库服务。
+
+先从仓库根目录看参考答案。示例里的请求、反馈、回答、耗时和 token 用量都是虚构的固定记录。回放程序读取这些记录并重新评分，无需发起模型请求。
+
+<Command title="看追踪、反馈和回归报告" command="pnpm lesson demo 4.19" />
+
+```text title="运行输出（节选）"
+第三幕：冻结回放 prompt-v1 → prompt-v2
+hotel: improved · 80 tokens → 110 tokens
+deadline: regressed · 80 tokens → 95 tokens
+meal: improved · 70 tokens → 110 tokens
+receipt: stable_pass · 68 tokens → 89 tokens
+wifi: stable_pass · 45 tokens → 85 tokens
+通过：3/5 → 4/5
+总用量：343 tokens → 489 tokens
+单题超过 100 tokens：0 → 2 道
+用量缺报：0 → 0 道
+```
+
+## 原理
+
+### 一条追踪把同一次请求的步骤连起来
+
+前端可以给一次提交打个请求 ID，把点击、网络错误和最终结果串起来。服务端的 **trace（追踪）** 同样给一次操作一个 ID，还用 **span（步骤记录）** 标出各子操作发生了什么。每个 span 有自己的 ID。请求是根步骤，`parent_id` 为 `None`。检索和模型调用的 `parent_id` 都指向根步骤。生产系统若把请求分发到多个进程，还需要在调用时把追踪上下文传过去。这个练习在单进程组装记录，使用本地的短步骤 ID。
+
+<Figure
+  name="stage-4/4-19-agentops/feedback-trace"
+  alt="反馈以 trace_id=run-42 匹配到 prompt-v2 的请求。agent 是根步骤，检索和模型是它的两个子步骤，parent_id 都是 agent。检索耗时 12 毫秒并报错，模型步骤被跳过。"
+  caption="图 1　用 trace_id 找到请求，再用 parent_id 找到请求里的步骤"
+/>
+
+```text title="运行输出（节选）"
+第一幕：导出 trace
+run-42 · prompt-v2 · agent=error / retrieval=error / model=skipped
+run-43 · prompt-v1 · agent=ok / retrieval=ok / model=ok
+```
+
+`run-42` 的 `model=skipped` 表示本次没有调用模型。它和「调用过模型，但模型失败」是两个现象。练习里检索出错会在模型调用之前结束，所以模型步骤的状态可为 `skipped`。`run-43` 的三个步骤都正常执行，状态 `ok` 只说明程序跑完了，答案是否符合制度还要另查。
+
+追踪要留多少数据？把追踪记录当成发给另一个系统的一份数据，先列需要带走的字段。练习中的 `Trace` 只保存服务端给出的标识、版本和步骤记录。直接序列化整个 `Run` 会带走问题、模型回答和异常详情。生成反馈归因结果时，`Feedback.comment` 的自由文本也留在原记录里。真实系统还需要限制谁能查追踪、能查多久，并保证标识与版本字段来自受控值。
+
+### 反馈先找请求，再分流排查
+
+用户在稍后点击「没帮助」时，线上可能已经换成新提示词。给反馈带上该回答链接的 `trace_id`，就能找到那次请求保存的版本。只按时间或当前版本关联，会把旧回答的反馈算给新版本。
+
+```text title="运行输出（节选）"
+第二幕：用 trace_id 找反馈对应的请求
+run-42 · prompt-v2 · retrieval_error
+run-43 · prompt-v1 · unconfirmed
+run-missing · 无匹配版本 · unmatched
+```
+
+`retrieval_error` 和 `model_error` 把人工排查引向观察到报错的步骤。`unconfirmed` 表示已经匹配到请求，但当前记录里缺少可直接归类的步骤错误。`unmatched` 表示找不到唯一的追踪，例如记录已过保留期或导入了重复记录。即使用户猜「新提示词写坏了」，手上的反馈也只能说明用户遇到了现象。用户是否愿意点反馈、流量来自哪里、同期有没有换资料，都会影响线上反馈比例。
+
+在课内案例里，人工核对了 `run-43` 的旧金额，就能用虚构的「当前住宿上限是多少」重建一题，固定新版制度的答案和出处。变成评测题前，先判断这类问题值不值得长期守住。重建题目时只需要保留业务条件，用户原话、账号和异常原文都无需复制进评测集。
+
+### 回放固定条件，按同一题算进退
+
+`prompt-v1`／`prompt-v2` 是两版提示词，`travel-v2` 是对照使用的同一份现行制度。旧制度住宿上限是每晚 500 元，现行制度是 650 元。基准版回了旧金额，还给出旧出处，这是这道评测题要发现的错误。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/recordings.py" region="prompts"
+```
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/recordings.py" region="example-cases"
+```
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/recordings.py" region="example-results"
+```
+
+先固定评测集、模型、模型设置和制度版本，再用 `case_id` 给两版结果配对。候选结果故意换了顺序。若靠列表位置配对，基准版的住宿题会对上候选版的发票题。少一题也要中止报告，否则通过数的分母可能悄悄变化。
+
+4.15 讲的是怎么评估单批回答，这里用一条便于复算的规则演示版本对照。答案和出处都与 `Case.expected` 相等才算通过，应拒答题的标准答案是 `Answer(None, None)`。这条简单规则适用于课内固定答案。真实自然语言中，「一天以内」和「24 小时内」可能是同一个意思，字面相同的回答也可能引错章节，仍要选择合适的评审方式。
+
+报告用 `improved`、`regressed`、`stable_pass`、`stable_fail` 表示每一题通过状态的四种变化。用量同时保留逐题和汇总，`98 + 12 = 110`，超过课内每题 100 token 的上线门槛。恰好 100 在预算内。有任一部分缺报，该题标为 `unknown`，这一版的汇总用量也保留未知。预算比较用的是记录中的 token 数，不把 token 换算成金额，也不会因为超限回头修改答题分数。
+
+如果上线门槛规定「期限题不可退步，且每题用量不得超过 100」，候选版就该暂停。固定回放能复核这样的判定。真实上线效果还受流量分布和模型变化影响，要在可比较的线上样本中继续观察。
+
+## 动手写
+
+<Command title="复制起始代码" command="pnpm lesson start 4.19" />
+
+在 `workspace/4.19/ops.py` 改三步。文件已声明数据结构，`recordings.py` 放虚构记录，`demo.py` 运行它们。每步都从仓库根目录跑 `pnpm lesson test 4.19`，起始是 0 条，按步骤完成后分别是 2、4、8 条。
+
+### 第 1 步：写追踪记录
+
+替换 `ops.py` 里的整个 `build_trace` 函数。用 `run` 的版本和三段耗时分别组装根步骤、检索和模型。根步骤的 `parent_id` 是 `None`，两个子步骤的 `parent_id` 都是根步骤的 ID。两个子步骤靠名称区分，记录顺序可以调整。用受控值生成步骤 ID，把问题、回答和异常详情留在 `Run` 上。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step1/ops.py" region="build-trace"
+```
+
+此时应满足 **2 / 8** 条。
+
+### 第 2 步：把反馈关联到唯一的请求
+
+替换 `ops.py` 里的整个 `attribute_feedback` 函数。用 `feedback.trace_id` 匹配，找到唯一记录后才采用它的 `prompt_version`。按步骤名称找状态，检索已有报错时优先标记检索，随后才看模型。成功执行的步骤只说明运行状况，所以没有对应报错时返回 `unconfirmed`。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step2/ops.py" region="attribute-feedback"
+```
+
+此时应满足 **4 / 8** 条。
+
+### 第 3 步：按题对比并累加结果
+
+在 `ops.py` 文件顶部、`from collections.abc import Sequence` 上方增加下面的导入，供 `summarize` 统计各预算状态出现的次数。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" lines="1"
+```
+
+在原有 `compare_versions` 定义上方依次添加下面四个函数。先写 `comparable_results`，检查可对照的条件，再建两个以用例 ID 为键的字典。字典会覆盖重复键，因此必须用原始条数和字典大小比较，单靠检查键集还不够。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="compare-inputs"
+```
+
+`measure` 给单题单版本打分并计算预算。再添 `compare_case`，用两次打分的通过状态得到变化方向。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="measure"
+```
+
+接着加 `summarize`。即使有一题缺报，已知的超限数和未知数仍然有用。只有每题用量都已知时，才加总用量。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="summarize"
+```
+
+最后用下面的实现替换整个 `compare_versions` 函数。按评测集的顺序取出各题两版的记录，最后根据这些行分别加总每一版。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="compare"
+```
+
+此时应满足 **8 / 8** 条。从仓库根目录用 `pnpm lesson demo 4.19 --mine` 看自己生成的报告。也可以在课程目录生成机器可读的参考报告：
+
+```bash
+cd lessons/stage-4/4-19-agentops
+uv run python solution/demo.py --json
+```
+
+## 常见错误
+
+### 导出的记录里出现用户原话
+
+把整个 `Run` 转字典后输出，问题、回答、异常详情都会随对象一起序列化。先用 `build_trace` 投影成只含排查字段的 `Trace`，再序列化。
+
+### 换了版本后，旧反馈都挂到了新版
+
+用当前配置填版本时，无法知道用户真正看到哪个版本。用 `trace_id` 找唯一匹配。如果步骤都执行成功，仍应保留 `unconfirmed`，把回答内容交给业务评审。
+
+### 少跑了一题，通过数依旧被拿来比较
+
+取键的交集会静默丢掉只在一侧出现的题。先核对两版都覆盖同一套用例，每题恰好一次。再按 `case_id` 配对，两个结果列表顺序可以不同。
+
+### 文案看着对，错误的出处也得了分
+
+只比较答案文字会漏掉旧制度或错误章节。评测应同时检查回答和出处，应拒答题还要保证没有附上一个误导性的引用。
+
+### 缺报越多，报表上的用量反而越低
+
+`input_tokens or 0` 会把缺报当成真实的零。分别检查输入和输出是否为 `None`，缺报的题标为未知，整批完整用量也标未知。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="用户在新版上线后给昨天的一条旧回答点了没帮助。怎样确定旧回答用的提示词？"
+  options={['用 trace_id 查原请求', '读反馈提交时当前的提示词配置', '按用户最后一次打开页面的时间查找版本', '用同一个问题跑最新版，看结果像哪一版']}
+  answer={1}
+  explanation="同一条 trace 保存了回答生成时的版本。反馈提交时的线上配置可能已经更新，读到的是后来切换的版本。"
+/>
+
+<Quiz
+  type="single"
+  question="两条没帮助的反馈都已匹配到唯一的追踪。第一条检索成功后模型报错，第二条检索和模型均成功执行。归因字段应如何写？"
+  options={['两条都记为 retrieval_error，优先检查知识库', '两条都记为 model_error，优先检查服务稳定性', '第一条是 model_error，第二条是 unconfirmed', '第一条是 model_error，第二条没关联到追踪，标 unmatched']}
+  answer={3}
+  explanation="第一条有观察到的模型步骤错误。第二条已经匹配到 trace，只是没有记录到执行错误，所以是 unconfirmed。unmatched 指找不到唯一 trace。"
+/>
+
+<Quiz
+  type="single"
+  question="两版回放顺序不同，且候选版漏了一题。应怎样跑对照？"
+  options={['按列表下标配对，缺的直接给零分', '先补齐，再按用例 ID 对齐', '只比较两边都有的题并继续用原分母', '分别按各自的题数算出通过率再对比']}
+  answer={2}
+  explanation="要判断同一题的进退，须先保证两版每题各有一条结果。各自算比例会把漏跑题目从候选版的分母中移走。"
+/>
+
+<Quiz
+  type="single"
+  question="单题预算 100 token。这题输入报了 98，输出没有上报；另一题合计刚好 100。预算状态是什么？"
+  options={['两题都记 within，已报数量没有超过上限', '两题都记 exceeded，留足误差余量', '第一题 within，第二题 exceeded', '第一题 unknown，第二题 within']}
+  answer={4}
+  explanation="只有输入和输出都存在才知道总量。第二题等于上限，规则是严格大于上限才 exceeded。"
+/>
+
+<Quiz
+  type="single"
+  question="候选版总通过数提升，但报销期限答错了，且两题超过预算。约定是期限不能退步、每题不能超预算。怎么处理？"
+  options={['暂停放行，逐题核对期限和超预算原因', '放行并继续观察，整体通过率已经增加', '先去掉期限题，避免单题影响整体分数', '把用量按总预算平摊，再决定是否放行']}
+  answer={1}
+  explanation="期限题退步、超单题预算都触发了预先约定的门槛。总通过数只看通过题目的数量，能同时掩盖关键题退步和用量变化。"
+/>
+
+<Quiz
+  type="multi"
+  question="准备把一次线上用户反馈纳入评测集。哪些信息适合写进这份课内回放数据？"
+  options={['用户写在反馈里的联系电话', '复现问题所需的虚构业务条件', '原始异常的完整调试文字', '固定制度版本与核对过的预期答案']}
+  answer={[2, 4]}
+  explanation="固定业务条件、制度版本和答案就能在课内重建这道题。联系方式和异常原文与评分无关，收进长期使用的评测集会增加数据暴露。"
+/>
+
+## 练习
+
+完成 `workspace/4.19/ops.py`，判题检查以下 8 条要求。
+
+- 在同一条 trace 中记录请求和两个子步骤的状态与耗时
+- 导出追踪只保留允许的字段，丢弃原文和异常详情
+- 反馈按 trace_id 找到唯一请求和对应的提示词版本
+- 只按追踪里观察到的错误做初筛，缺少故障证据时保留未确认
+- 只比较提示词不同且回放条件一致的两批结果
+- 回放与非空评测集按用例 ID 对齐，拒绝漏题、额外题和重复题
+- 回归报告逐题核对答案和出处，并汇总每版的通过数
+- 用量按输入加输出计算，缺报保留未知，等于上限仍在预算内
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.19" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.19" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.19" />
+
+选做。在 `workspace/4.19/recordings.py` 中，把候选版住宿题的输出用量改为 `None`。先预测该版的总用量、超限题数、缺报题数和通过数，再用 `pnpm lesson demo 4.19 --mine` 验证。
+
+## 小结
+
+- Trace 用一个请求 ID 串起版本和步骤，并只导出排查所需字段。
+- 反馈关联到原请求后，按观察到的故障初筛。业务错误仍需核对回答和出处。
+- 固定用例和回放条件，逐题查看进退、预算和未知用量，再应用发布门槛。
+
+## 延伸阅读
+
+- [OpenTelemetry：Traces](https://opentelemetry.io/docs/concepts/signals/traces/)，看一次追踪、其中的步骤和上下文传播各自负责什么。
+- [OpenTelemetry：处理敏感数据](https://opentelemetry.io/docs/security/handling-sensitive-data/)，看如何减少采集并限制导出的字段。
+- [Python：`dataclasses.asdict`](https://docs.python.org/3/library/dataclasses.html#dataclasses.asdict)，序列化会遍历数据类的字段和内嵌容器。

@@ -1,0 +1,260 @@
+---
+lesson: '4.8'
+language: python
+goals:
+  - 写出能通过 stdio 公布并调用工具的 Python MCP Server
+  - 写出同时限定编号和归属的 SQLite 只读查询
+  - 判断工具输入、宿主配置和 HTTP 身份凭证分别在哪一层生效
+  - 说清参数不合法、查无可见记录和数据库故障怎样返回给客户端
+prerequisites:
+  - '3.12'
+  - '4.7'
+---
+
+## 为什么需要
+
+小林在报销助手里问「帮我查 BX-07 审到哪了」。小余也有一张 BX-07，两张单的状态和金额不同。如果工具只按编号查，就有可能把小余的单子交给小林。即使界面藏起多余字段，工具返回给模型的数据已经出去了。
+
+这节课给助手接一个真正的本地 MCP Server。它只允许按编号读取报销单状态和金额。先在仓库根目录跑一遍参考答案：
+
+```bash
+pnpm lesson demo 4.8
+```
+
+```text title="运行输出（节选）"
+① 连接本地 MCP Server
+协议版本：2025-11-25
+工具：get_report
+② 普通编号和带引号的编号
+BX-07 → {"report_id": "BX-07", "status": "待审核", "total_cents": 23500}
+BX'08 → {"report_id": "BX'08", "status": "已通过", "total_cents": 8500}
+③ 只查启动时绑定的归属
+BX-09 → 工具错误：Error executing tool get_report: 未找到报销单
+BX-00 → 工具错误：Error executing tool get_report: 未找到报销单
+④ 数据库故障
+BX-07 → 工具错误：Error executing tool get_report: 报销单暂时无法查询
+```
+
+示例客户端起了真实子进程，并通过 MCP 调用了工具。报销单是临时 SQLite 文件里的虚构数据，示例结束时会清理。第一次需要安装锁定的依赖，此后运行不需要模型、网络服务或密钥。第 4.9 节会把同一套发现和调用流程用在多个 MCP Server 上。
+
+## 原理
+
+### Python 函数怎样变成 MCP 工具
+
+[4.7 MCP 协议](../4-7-mcp-protocol/)里客户端先初始化，再通过 `tools/list` 发现工具。这次用 Python SDK 的 `FastMCP` 在服务端注册函数。SDK 负责 stdio 消息、初始化和参数校验。普通 Python 类型标注主要供类型检查器使用，这里 SDK 还会读取标注，生成工具的输入 Schema，即对参数形状的描述。
+
+输入只有 `report_id`。工具文档字符串给客户端描述用途，`ReportId` 用 `Annotated` 把 Pydantic 的校验条件附在字符串类型上。严格模式要求传字符串，长度在 1 到 64。用 TypeScript 类比，`TypedDict` 像描述对象字段的类型，但 SDK 会读取这个 Python 返回类型，生成结构化输出。客户端可从 `structuredContent` 取结构化结果，省去从说明文字里提取金额。这里的 `total_cents` 以整数分为单位，示例里的 23500 代表 235 元。
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/starter/reports_server.py" region="report"
+```
+
+### 编号可以来自模型，归属由启动配置绑定
+
+发起查询的编号和确定可访问的报销单归属，是两件事。这里运行 MCP 客户端的宿主负责启动服务，并用 `--owner xiaolin` 绑定本次服务进程的归属。模型只能提出「查询这个编号」，宿主将它装进工具请求。收到请求后，工具从 `create_server` 的外层作用域读到已经绑定的归属。
+
+<Figure
+  name="stage-4/4-8-mcp-server-python/report-access"
+  alt="两条输入汇入 get_report。工具请求带报销单编号，可信宿主在启动时指定归属。SQLite 使用只读连接，同时按归属和编号查询。"
+  caption="图 1　归属从宿主启动配置进入查询"
+/>
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/client.py" region="connect"
+```
+
+这里的 `connect` 先启动子进程，再进入 MCP 会话并调用 `initialize()`。离开 `async with` 时客户端会关闭会话并清理子进程。示例中的 `owner` 由客户端脚本指定，工具参数里加一个 `owner` 不会改写它。
+
+这套安排依赖可信的本地启动者。`--owner` 是练习中的身份绑定，知道文件路径、能以同一系统账户运行程序的人仍可以直接读练习库或重启进程。远程、多用户的 Streamable HTTP 服务需要先验证请求凭证，从可信身份与应用权限数据中确定账户归属，再把归属用于同一条数据库查询。受保护的 HTTP MCP 服务还需验证访问令牌，确认令牌由受信任的授权服务器签发，且明确面向本 MCP 服务。MCP 规范为 HTTP 定义了授权流程，stdio 则由宿主配置运行时凭证。可回看 [3.10 的 HTTP 鉴权](../../stage-3/3-10-fastapi/) 和 [MCP 令牌处理规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#token-handling)。
+
+### 三个限制各管一层
+
+SQLite 把数据库保存在文件里，标准库的 `sqlite3` 能直接打开。示例数据里，`(owner, report_id)` 一起确定一行，两位使用者可以有同一个编号。打开数据库时限定连接只读，执行这次固定查询时限定行和列。
+
+| 限制 | 解决的问题 |
+| --- | --- |
+| 只读连接 | SQLite 拒绝通过这条连接修改打开的数据库文件，缺少文件时也不会创建 |
+| 固定 SQL 与参数绑定 | `BX'08` 是编号里的普通文本，引号不会被当作 SQL 的一部分 |
+| 明确行和列 | 只返回当前归属的这张单，以及允许展示的三个字段 |
+
+`readOnlyHint` 是 MCP 工具声明里的提示，客户端可用它描述操作。实际只读由 SQLite 连接和应用的固定查询落实。只读连接仍能读取文件里的其他记录，所以 `WHERE` 必须明确限定归属，`SELECT` 也必须列出可见字段。
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/sample_data.py" region="seed"
+```
+
+### 错误信息应该告诉客户端下一步能做什么
+
+看示例的第三幕。BX-09 属于小余，BX-00 在练习库里没有记录。小林对两次查询都看到「未找到报销单」，这样响应内容不会透露其他归属是否有这张单。
+
+| 场景 | 客户端看到什么 |
+| --- | --- |
+| 报销单编号长达 65 个字符 | 参数校验的工具错误，可以改编号 |
+| 查不到当前归属的记录 | 工具错误「未找到报销单」 |
+| 缺库或缺表 | 工具错误「报销单暂时无法查询」 |
+
+这些响应是工具结果，SDK 把异常转换成 `isError: true`。4.7 里看到的 JSON-RPC `error` 是协议层的消息，比如方法不存在。服务端遇到数据库故障时，只给工具调用者一个稳定提示，并在标准错误记录故障。stdio 的标准输出要留给 MCP 消息。[MCP 工具错误](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling) · [stdio 消息规则](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
+
+## 动手写
+
+在仓库根目录运行 `pnpm lesson start 4.8`，三步都修改 `workspace/4.8/reports_server.py`。每步改完仍在根目录执行 `pnpm lesson test 4.8`。起始代码能接收初始化请求，工具列表为空，判题满足 0/7 条。
+
+### 第一步，注册工具和参数契约
+
+在文件顶部的 `FastMCP` 导入后面加上 `ToolError` 和 `ToolAnnotations` 两条导入。
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step1/reports_server.py" lines="7-8"
+```
+
+替换 `create_server`。用 `@server.tool` 注册内部函数 `get_report`。装饰器在创建函数时把它登记到实例上，函数仍可照常执行。先让一个有效的查询返回「尚未接通」，看看参数错误是不是会在函数执行之前就被拦住。
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step1/reports_server.py" region="tool"
+```
+
+现在 `pnpm lesson demo 4.8 --mine` 能发现 `get_report`，能通过工具错误看见「报销单查询尚未接通」。判题应满足 2/7 条。
+
+### 第二步，打开只读连接并查询归属下的报销单
+
+在文件开头的标准库导入区加上下面这一行：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step2/reports_server.py" lines="3"
+```
+
+替换 `open_reports_db` 和 `lookup_report`。打开连接时先把文件路径转换成 URI，空格和井号会被编码，再用 `mode=ro` 限制为只读。查询时 SQL 写成固定模板，两个 `?` 的位置按顺序绑定 `(owner, report_id)`。编号按原样匹配，首尾空格也是编号的一部分，归属区分大小写。`fetchone()` 取第一条结果，找不到时返回 `None`。这里的联合主键保证两者组合最多一行。
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step2/reports_server.py" region="database"
+```
+
+`closing` 帮忙在离开 `with` 时调用 `close()`，即使查询抛了异常也会关闭连接。SQLite 连接自带的 `with conn` 管理的是事务的提交和回滚，连接的关闭仍要显式安排。
+
+接着替换 `create_server`，把请求编号和外层绑定的归属一起交给 `lookup_report`，查不到就通过 `ToolError` 返回同一条提示。
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step2/reports_server.py" region="tool"
+```
+
+再跑 `pnpm lesson demo 4.8 --mine`，前 3 幕已经与参考答案一致。第 4 幕还能看到 SDK 包装后的 SQLite 原始错误。判题应满足 6/7 条。
+
+### 第三步，把数据库异常转成稳定的工具错误
+
+把 `logging` 增加到文件开头的标准库导入区，再在导入段后、`Report` 定义前创建日志对象。
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" lines="2"
+```
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" lines="13"
+```
+
+替换 `create_server`，只在调用数据库查询的地方捕获 `sqlite3.Error`。先记故障，再抛 `ToolError` 给 SDK 转成工具结果。`from None` 抑制这条异常链的自动显示，给客户端的消息由 `ToolError` 的文字决定。`lookup_report` 返回 `None` 的情况继续给出「未找到报销单」。
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" region="tool"
+```
+
+现在再跑 `pnpm lesson test 4.8`，应满足 7/7 条。运行 `pnpm lesson demo 4.8 --mine`，第 4 幕会显示「报销单暂时无法查询」。
+
+## 常见错误
+
+<Callout type="warning" title="工具列表里没有 get_report">
+  定义函数后漏了注册。给函数加上 `@server.tool`，再看客户端拿到的工具列表。
+</Callout>
+
+<Callout type="warning" title="编号多了一个引号，查询立刻报错">
+  代码把编号拼进了 SQL 模板。让 SQL 保持原样，把编号放在 `execute` 的第二个参数里。用示例里的 `BX'08` 复查。
+</Callout>
+
+<Callout type="warning" title="同一个编号查出了另一位使用者的金额">
+  查询只按编号筛选，或把调用参数里的归属当成已可信的身份。使用启动时绑定的归属，连同编号一起放到 `WHERE` 里。
+</Callout>
+
+<Callout type="warning" title="缺库后磁盘上多出一个空文件">
+  用默认连接打开文件时，SQLite 可以创建数据库。把路径转换成 URI，再带上 `mode=ro` 和 `uri=True`。判题也会尝试在打开的数据库文件里建表，确认 SQLite 拒绝修改文件。
+</Callout>
+
+<Callout type="warning" title="数据库缺表时界面显示 no such table">
+  SQLite 异常直接传给了 SDK，SDK 把底层信息放入了工具错误。捕获数据库异常，把故障记到标准错误，再对客户端返回简短固定的工具错误。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="小林的服务由宿主用 --owner xiaolin 启动。工具调用里多传 owner=xiaoyu，还指定了一张只属于小余的单。在本节实现里会怎样？"
+  options={['归属随这次调用切换到小余', '仍在小林的归属下查，结果未找到', 'SQLite 自动验证 owner 是否等于系统账户', '客户端刷新工具 Schema 后便会切换归属']}
+  answer={2}
+  explanation="get_report 只使用外层启动时绑定的归属。参数里的 owner 并没有参与查询。SQLite 不知道正在处理哪个人的应用请求，归属条件由程序填写。"
+/>
+
+<Quiz
+  type="single"
+  question="客户端送来的 JSON-RPC 消息格式正确，但 report_id 是空字符串。客户端应先检查哪里？"
+  options={['工具结果的 isError 和参数提示', '服务进程退出码与标准错误日志', 'JSON-RPC 请求 id 是否重复使用', '数据库里是否存在空字符串编号的记录']}
+  answer={1}
+  explanation="消息能被 MCP 解析，问题出在工具字段的约束。SDK 把参数校验失败放在工具结果里，数据库查询尚未执行。"
+/>
+
+<Quiz
+  type="single"
+  question="一位同事给工具加了 readOnlyHint，但连接仍按 SQLite 默认方式打开。用这条连接执行 CREATE TABLE 时，什么决定这次操作能否写入？"
+  options={['MCP 客户端对工具描述的显示方式', '模型怎样解读工具的只读提示', '客户端先发送了哪一个工具请求', 'SQLite 的连接模式和文件权限']}
+  answer={4}
+  explanation="readOnlyHint 是给客户端的提示。实际写入由 SQLite 检查连接、文件和数据库状态，数据库不会读取 MCP 的工具声明。"
+/>
+
+<Quiz
+  type="single"
+  question="因报销部门合并，两个归属都保留了编号 BX-07。程序查库时只做 WHERE report_id = ?，再 fetchone()。哪个环节应补上归属？"
+  options={['显示金额的组件给记录加当前账户名', '工具文档字符串里写明当前归属的名字', 'SQL 查询同时按归属和编号筛选', '从结果里删去 owner 字段和内部备注']}
+  answer={3}
+  explanation="过滤应该发生在选出记录之前。查错行之后再删除字段，留下的状态和金额仍可能来自另一张单。"
+/>
+
+<Quiz
+  type="single"
+  question="工具收到编号 BX'08。固定 SQL 中写 report_id = ?，把编号作为执行参数传入。这个引号会怎样？"
+  options={['它和其他字符一起参与编号匹配', '它会让占位符后面的 SQL 变成字符串', 'SDK 会先删除引号再送给 SQLite', 'SQLite 会按 SQL 字符串的结束标记处理它']}
+  answer={1}
+  explanation="参数绑定把编号当成完整的值。直接把文本拼到 SQL 里才需要处理引号造成的语法和安全问题。"
+/>
+
+<Quiz
+  type="single"
+  question="现在要把同样的工具放到远程 HTTP 服务，为多个已登录账号提供查询。查询使用的 owner 应从哪里来？"
+  options={['调用方填写的工具参数和它的 JSON Schema', '验证访问凭证后，服务端查出的账户归属', '请求里报销单编号对应的第一条记录', '连接建立时由模型发送的一条身份提示']}
+  answer={2}
+  explanation="认证先确定来访身份，再根据服务端的授权数据确定归属。Schema 说明一个字段是什么形状，无法证明谁有资格看某一条记录。"
+/>
+
+## 练习
+
+判题会实际起本地 MCP Server、初始化并调用工具，也会单独检查只读连接。
+
+- 通过 MCP 只公布按编号查询的只读工具
+- 用工具错误拒绝缺失、类型错误和长度不合规的编号
+- 查到报销单时只返回编号、状态和金额
+- 带引号或首尾空格的编号也能按原样查到
+- 按启动时的归属查询，其他归属与不存在给同样答复
+- 可读数据库文件、不可修改该文件，缺库时不建新文件
+- 数据库故障只给客户端稳定提示，并在标准错误记录故障
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.8" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.8" />
+
+写完后用 `pnpm lesson demo 4.8 --mine` 观察自己的工具结果。想再验证一次归属，可以阅读 `examples/demo.py` 里的启动代码，给同一份虚构库分别用 `xiaolin` 和 `xiaoyu` 启动会话，对比两次查 `BX-07` 的结果。
+
+## 小结
+
+- 在 stdio 上，宿主启动服务并绑定归属，MCP 工具参数只负责选择编号。
+- 固定 SQL 和参数绑定保护查询结构。归属过滤保护可见行，字段选择保护可见列，只读连接保护打开的数据库文件。
+- 参数校验、查不到可见记录和数据库故障各有自己的工具错误。客户端拿到稳定提示，日志写到标准错误。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'MCP 规范：工具结果与错误', href: 'https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling' },
+    { title: 'MCP 规范：stdio 消息和日志', href: 'https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio' },
+    { title: 'MCP 规范：HTTP 和 stdio 的授权要求', href: 'https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#protocol-requirements' },
+    { title: 'MCP Python SDK：FastMCP 工具', href: 'https://github.com/modelcontextprotocol/python-sdk/tree/v1.26.0#tools' },
+    { title: 'Python 文档：SQLite 查询参数绑定', href: 'https://docs.python.org/3/library/sqlite3.html#how-to-use-placeholders-to-bind-values-in-sql-queries' },
+    { title: 'Python 文档：SQLite 文件 URI', href: 'https://docs.python.org/3/library/sqlite3.html#how-to-work-with-sqlite-uris' },
+  ]}
+/>

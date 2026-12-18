@@ -1,0 +1,270 @@
+---
+lesson: '4.7'
+language: python
+goals:
+  - 说清 MCP 客户端怎样协商版本、发现服务能力和结束会话
+  - 写出能通过 stdio 列出并调用工具、读取资源、获取提示词的 Python 服务
+  - 判断一条消息是请求、通知还是应答，定位协议错误和工具执行失败
+  - 说清 stdio 与 Streamable HTTP 的消息边界和连接方式
+prerequisites:
+  - '3.8'
+  - '4.3'
+---
+
+## 为什么需要
+
+你在差旅助手里加了一个工具，查杭州每天能报多少餐费。换到另一个助手，它却连工具的名字都看不到。工具函数还能用，缺的是一套双方都能读懂的消息，让助手发现工具、发送参数并拿到结果。
+
+MCP（Model Context Protocol）约定了应用如何连接这类服务。4.3 的工具调用回答「模型想调用什么」。这节把下一段接起来，观察应用里的 MCP 客户端怎样找到服务、列出工具并调用。4.8 会把相同接口接到 SQLite。4.9 会让同一个应用连接两个服务。
+
+先在仓库根目录运行参考答案。本课只用虚构差旅数据。调试脚本启动一个实际 Python 子进程，通过管道收发 JSON。收发过程不依赖网络或模型账号。
+
+```bash
+pnpm lesson demo 4.7
+```
+
+```text title="运行输出（节选）"
+第 2 幕　发现工具并调用
+→ {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "daily_allowance", "arguments": {"city": "杭州"}}}
+← {"jsonrpc": "2.0", "id": 4, "result": {"content": [{"type": "text", "text": "杭州的差旅日补贴是 150 元"}]}}
+```
+
+`→` 是探针写进服务端 stdin 的一行，`←` 是探针从服务端 stdout 读回的一行。遇到对不上号的结果，先找箭头两边的 `id`，再看返回的是 `result` 还是 `error`。
+
+## 原理
+
+### 一次会话从 `initialize` 开始
+
+stdio 是标准输入输出。客户端把服务端当成子进程启动，两端之间接两根管道。客户端写服务端的 `stdin`，服务端写自己的 `stdout`，客户端从另一端读回。可以把它和 Node 的 `spawn()` 对照。这里的 `stdin` 和 `stdout` 由程序持有，课程探针负责在终端把流量另印一份。
+
+<Figure
+  name="stage-4/4-7-mcp-protocol/stdio-session"
+  alt="MCP 客户端先发 initialize，服务端用同一 id 应答。客户端发无 id 的 initialized 通知后才列出工具。最后客户端关闭 stdin，服务进程退出。"
+  caption="图 1　一次 stdio 会话里的握手、调用与关闭"
+/>
+
+观察演示第 1 幕和第 5 幕，顺序如下。
+
+1. 客户端发 `initialize`，带上支持的协议版本、客户端能力和客户端信息。服务端用相同 `id` 回应，给出选定版本、自己提供的能力和身份。
+2. 客户端核对选定版本，随后发 `notifications/initialized`。它没有 `id`，服务端收到后把会话切到就绪，不发送应答。
+3. 会话就绪以后，客户端才开始使用服务端声明的能力。`ping` 用来探测对端是否有响应，可在握手期间使用。
+4. 客户端关闭服务端的输入端。服务端读到 EOF，即输入结束，退出读循环。客户端等待它退出，必要时终止，再不退出就强制结束。关闭靠传输层完成。协议没有专门的 `shutdown` 请求。见 [MCP 生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle#lifecycle-phases)。
+
+`jsonrpc: "2.0"` 表示外层消息格式，`protocolVersion: "2025-11-25"` 表示双方使用的 MCP 规范版本。服务端若支持客户端提议的版本，就回这个版本。否则按规范回另一个自己支持的版本。客户端若不支持服务端选定的版本，规范建议断开连接。本课服务只支持 `2025-11-25`，因此只会选这个版本。`serverInfo.version` 是服务自身的版本，和前两个版本各有用途。见 [版本协商](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle#version-negotiation)。
+
+### 一条消息怎样读完
+
+JSON-RPC 是调用方和被调用方之间的消息格式。请求带 `method` 和 `id`，任选 `params`。通知也有 `method`，没有 `id`，不会收到应答。应答带回请求的 `id`，并包含 `result` 或 `error`。见 [基础消息格式](https://modelcontextprotocol.io/specification/2025-11-25/basic#messages)。
+
+这节课的 stdio 格式用 UTF-8。一条消息占一行，实际换行用于分隔消息。第 3 幕的资源正文里有换行，在传输的 JSON 中写成 `\n` 两个字符，接收端解码后才恢复成换行。服务端写完一行立刻刷新输出缓冲，客户端才能在管道另一端及时读到。服务端的运行日志写 `stderr`，避免混进协议响应。见 [stdio 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)。
+
+起始代码已经实现读写循环。读到可识别的请求后，`serve` 把方法和参数交给 `Session.handle`，负责封装应答。练习只改 `server.py`。为了聚焦会话和三种服务能力，起点只收本课使用的请求、通知和对象参数，收到无法识别的输入行时记日志后继续读。分页、变更通知和取消请求交给后续的 SDK 或业务实现。
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/starter/transport.py" region="wire"
+```
+
+Streamable HTTP 是同一版本里的另一种标准传输。服务进程独立运行，客户端把单条 JSON-RPC 消息作为一次 HTTP POST 的请求体发送，并在 `Accept` 头同时列出 `application/json` 和 `text/event-stream`。对请求的应答可以是 JSON，也可以通过 SSE（服务端事件流）传输，SSE 以事件划分消息边界。若服务端接受 `notifications/initialized` 这样的通知，该次 POST 会收到 HTTP 202，响应体为空。
+
+服务端可提供 GET 上的 SSE 流，也可以对 GET 返回 405。HTTP 初始化之后的请求通过 `MCP-Protocol-Version` 头携带协商后的版本。如果初始化返回 `MCP-Session-Id`，后续请求要带回它。本课调试器使用 stdio。HTTP 传输约定见 [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http)。
+
+### 工具、资源和提示词有不同入口
+
+| 能力 | 查列表 | 拿到什么 |
+| --- | --- | --- |
+| 工具 `tools` | `tools/list` | `tools/call` 接收工具名和参数，执行查询并返回结果 |
+| 资源 `resources` | `resources/list` | `resources/read` 按 URI 读出既有政策原文 |
+| 提示词 `prompts` | `prompts/list` | `prompts/get` 接收模板名和参数，组装可交给模型的消息 |
+
+工具一般供模型提出调用。资源由应用决定何时读、是否放进模型上下文。URI 是客户端用来指明要读哪份内容的标识，例如 `policy://travel/domestic` 指向本课的国内差旅政策。提示词适合放到用户可点选的模板菜单里。MCP 规定数据怎么拿，应用决定怎么展示和使用。例如 `prompts/get` 返回「请按国内差旅政策审核上海的报销材料」，到此还没有请求模型，也还没有审核任何材料。见 [工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#user-interaction-model)、[资源](https://modelcontextprotocol.io/specification/2025-11-25/server/resources#user-interaction-model)和[提示词](https://modelcontextprotocol.io/specification/2025-11-25/server/prompts#user-interaction-model)。
+
+### `result.isError` 和顶层 `error` 怎么辨认
+
+看演示的第 4 幕。两个调用都拿不到补贴，出错的位置不同。
+
+```text title="运行输出（节选）"
+← {"jsonrpc": "2.0", "id": 9, "result": {"isError": true, "content": [{"type": "text", "text": "演示政策没有收录苏州"}]}}
+← {"jsonrpc": "2.0", "id": 10, "error": {"code": -32602, "message": "没有这个工具"}}
+```
+
+第一次有这个工具，`city` 也是合法字符串，但数据里没有苏州。工具已经接到任务，用 `result.isError: true` 报告失败。调用方可以根据反馈更换城市。第二次请求未知的工具，服务端无从调用，以顶层 `error` 报告。这里的 `-32602` 是参数无效。未知的 JSON-RPC 方法用 `-32601`。类似地，调用请求里的 `arguments` 应是对象，传一个裸字符串是请求结构错误。`arguments` 是对象而 `city` 值不符合工具输入要求时，由已选中的工具在结果里报告。见 [工具错误处理](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling)。
+
+## 动手写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.7" />
+
+只改 `workspace/4.7/server.py`。`policy.py` 提供三种能力的描述和内容，`transport.py` 封装 JSON-RPC 和管道收发，`demo.py` 负责逐行打印。起始代码能回应 `ping`，先满足 1/7 条。所有 `pnpm lesson` 命令都从仓库根目录执行。
+
+### 第 1 步　握手后再处理业务请求
+
+在 `Session` 里替换从 `__init__` 到 `handle` 的三个方法，保留下面的 `handle_operation`。当服务端发完初始化结果，状态是 `awaiting_ready`。只有随后收到 `notifications/initialized`，状态才变为 `ready`。提前到达的通知不会跳过初始化。练习约定握手期间的普通请求和重复初始化以 `-32600` 拒绝。
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/examples/steps/step-1/server.py" region="handshake"
+```
+
+运行 `pnpm lesson test 4.7`，应满足 **3/7** 条。运行 `pnpm lesson demo 4.7 --mine`，现在能看到第一幕的握手和 `ping` 应答，后面的能力还未实现。探针发送完通知就继续发 `ping`，只给请求等待应答。
+
+### 第 2 步　列出工具并查询补贴
+
+把文件顶部的导入替换成下面两行。随后让 `capabilities()` 返回 `{"tools": {}}`。空对象表示有工具能力，本课的列表是固定的，不声明变更通知。
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/examples/steps/step-2/server.py" region="tool_imports"
+```
+
+替换 `handle_operation`，增加 `tools/list` 和 `tools/call` 分支。工具列表里的 `inputSchema` 约定 `city` 是唯一必填的非空字符串，且不接受其他参数。服务端仍要在调用时检验参数。`object_params` 确认 `arguments` 是对象，`call_tool` 再判断它是否符合具体工具的输入要求。参数不合规时，在工具结果里用 `isError` 和文字说明一起反馈。
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/examples/steps/step-2/server.py" region="tool_routes"
+```
+
+紧接着在 `Session` 里添加 `call_tool`。先认出要调哪个工具，再检查参数，然后查 `ALLOWANCE`。工具结果的 `content` 是一个列表，这里只装一个文本块。
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/examples/steps/step-2/server.py" region="call_tool"
+```
+
+运行 `pnpm lesson test 4.7`，应满足 **5/7** 条。重跑 `pnpm lesson demo 4.7 --mine`，第 2 幕应出现杭州 150 元。第 4 幕能看到「没有收录苏州」和「没有这个工具」各走一条错误路径。
+
+### 第 3 步　读取资源并展开提示词
+
+替换文件开头的导入。让 `capabilities()` 返回 `{"tools": {}, "resources": {}, "prompts": {}}`，保留 `call_tool` 原样。
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/examples/steps/step-3/server.py" region="imports"
+```
+
+替换 `handle_operation`，添加四条分支。两个 `list` 返回已提供的元数据，`read` 和 `get` 才真正读取或组装内容。
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/examples/steps/step-3/server.py" region="routes"
+```
+
+在 `Session` 的 `call_tool` 后面添加 `read_resource` 和 `get_prompt`。前者只识别 `policy.py` 声明的 URI，并把这个标识、媒体类型和原文作为同一项返回。后者把实际传入的城市代入消息，返回 `role` 和文本块。城市须是非空字符串，即使没出现在补贴表里也可以生成提示词。
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/examples/steps/step-3/server.py" region="read_resource"
+```
+
+```python file="../../../../lessons/stage-4/4-7-mcp-protocol/examples/steps/step-3/server.py" region="get_prompt"
+```
+
+运行 `pnpm lesson test 4.7`，应满足 **7/7** 条。重跑 `pnpm lesson demo 4.7 --mine`，第 3 幕有含原文的 `contents`、含「上海」的 `messages`。第 5 幕报告子进程退出码为 0。
+
+### 用另一个客户端复核
+
+还可以用官方 MCP Inspector CLI 单独验证参考服务。下面用新版 Inspector 的 `legacy` 模式连接支持 `initialize` 握手的会话，把 Inspector 的本地存储指向临时目录。安装 Inspector 首次要连接 npm。下面的 Inspector 命令需要 Node 24.22.1 或更新的 24.x。从仓库根执行。
+
+```bash
+cd lessons/stage-4/4-7-mcp-protocol
+mcp_lab=$(mktemp -d)
+mcp_python=$(uv run --locked python -c 'import sys; print(sys.executable)')
+MCP_STORAGE_DIR="$mcp_lab" MCP_CLIENT_CONFIG_PATH="$mcp_lab/client.json" \
+  npx -y @modelcontextprotocol/inspector@2.19.0 --cli --protocol-era legacy \
+  --method tools/call --tool-name daily_allowance --tool-arg city=成都 \
+  -- "$mcp_python" solution/server.py
+```
+
+```text title="运行输出"
+{
+  "content": [
+    {
+      "type": "text",
+      "text": "成都的差旅日补贴是 130 元"
+    }
+  ]
+}
+```
+
+Inspector 替应用做握手，再调用服务并显示调用结果。诊断每一行协议消息时，用本课的探针看完整交互。和参考答案对照时，先用 `pnpm lesson demo 4.7`，再用 `pnpm lesson demo 4.7 --mine`。
+
+## 常见错误
+
+<Callout type="warning" title="收到「服务已启动」，随后初始化解析失败">
+  在 `server.py` 的入口加一句 `print('服务已启动', flush=True)`，再跑 `pnpm lesson demo 4.7 --mine`，就能看到探针将这一行当成应答。将诊断日志写到 `sys.stderr`。协议行继续走 `stdout`。
+</Callout>
+
+<Callout type="warning" title="初始化应答到了，随后普通请求仍返回 -32600">
+  省去 `Session.handle` 里收到通知后设为 `ready` 的代码，判题会看到握手没有完成。服务端发出 `initialize` 应答后进入等待阶段。只有收到 `notifications/initialized` 才进入 `ready`。
+</Callout>
+
+<Callout type="warning" title="客户端误把苏州的失败当成查询成功">
+  将未收录城市的结果漏掉 `isError`，第 4 幕只剩一段普通文本。工具需要在结果里明确标记 `isError: true`。调用方要先看顶层 `error`，再看工具结果的 `isError`。
+</Callout>
+
+<Callout type="warning" title="读了一个不存在的 URI，服务仍返回政策原文">
+  `read_resource` 如果给任何 URI 返回同一段原文，调用方会把错误地址当成有效资源。先判断请求里的 URI，再读取对应资源。判题会请求一个不存在的 URI，期望 `-32002`。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="`initialize` 的应答已经收到，版本也兼容。客户端还要做什么才能正常列出工具？"
+  options={['再以相同的 id 发一次 initialize', '发送一条没有 id 的 notifications/initialized', '发送 tools/list，等待服务端发 initialized', '先用 ping 的应答替代 initialized 通知']}
+  answer={2}
+  explanation="成功的初始化应答选定版本并交换能力，客户端的通知表示自己可以继续。ping 只能探测对端是否有响应，不能完成握手。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端把启动日志写到了 stdout。探针发出第一个请求时，为什么就可能出现解析错误？"
+  options={['子进程会把日志自动附到 JSON 的 result 中', '客户端必须等 stderr 上的日志流关闭，才能开始读 stdout', 'MCP 要求先收到两条日志才读第一条响应', '客户端把 stdout 的每条消息行当作 JSON 来解析']}
+  answer={4}
+  explanation="stdout 是服务端发协议消息的管道，普通文本读到后便无法当作 JSON。诊断日志有独立的 stderr 流。"
+/>
+
+<Quiz
+  type="single"
+  question="客户端传了合法的城市字符串，工具已找到，但政策表里没有记录。按本课的规则，服务怎么回？"
+  options={['用 result.isError 标记失败并附一段说明', '用顶层 error 报告未知工具，并让调用方换一个工具名', '返回空的 result，视为零元补贴', '发一个没有 id 的通知来替代应答']}
+  answer={1}
+  explanation="请求可以正确分发，只是工具没查到业务数据。用顶层的未知工具错误会让调用方以为工具名不对，失去下一步判断所需的信息。"
+/>
+
+<Quiz
+  type="single"
+  question="员工想让助手按政策审核成都的报销材料。哪一条消息只生成可提交给模型的模板文本？"
+  options={['resources/list 查询本次会话有哪些政策', 'tools/call 调用 daily_allowance 查日补贴', 'prompts/get 为 check_claim 填入成都', 'resources/read 按政策 URI 读取原文']}
+  answer={3}
+  explanation="prompts/get 将参数填进模板，返回可用的消息。resources/read 给的是资源原文，是否把原文送入模型由应用决定。"
+/>
+
+<Quiz
+  type="single"
+  question="stdio 客户端准备结束一次正常会话。先做什么？"
+  options={['主动关闭自己的 stdout，等服务端发送最后一条通知', '关闭写给服务端的 stdin，等待这个子进程退出', '给服务端发 shutdown RPC，并且一直等到返回', '先清空服务端日志，再结束客户端进程']}
+  answer={2}
+  explanation="服务端读到 stdin 的 EOF 就能结束读循环。MCP 没有为这一步定义 shutdown 请求。"
+/>
+
+<Quiz
+  type="multi"
+  question="将这个客户端迁到 2025-11-25 的 Streamable HTTP 时，哪些说法成立？"
+  options={['客户端请求使用 HTTP POST，将一条消息放入请求体', '依然由客户端为每次 HTTP 连接启动一个服务子进程', '一次请求的响应可以走 JSON，也可以走 SSE', 'JSON-RPC 的 id 改用 MCP-Session-Id 取代']}
+  answer={[1, 3]}
+  explanation="传输换成 HTTP 后，服务进程独立运行。POST 和响应类型决定传输方式。MCP-Session-Id 关联会话，JSON-RPC 的 id 继续关联请求和应答。"
+/>
+
+## 练习
+
+判题启动本地服务，走它的真实输入和输出，检查下面 7 条要求。
+
+- 标准输出逐行返回协议消息，输入关闭后退出
+- 初始化返回服务端支持的版本、能力和身份
+- 握手完成前拒绝普通请求，initialized 通知没有响应
+- 声明工具能力并列出补贴工具及 city 输入结构
+- 工具按城市计算补贴，区分协议错误和工具执行失败
+- 声明资源能力，通过 URI 读取差旅规则原文
+- 声明提示词能力，用传入的城市生成用户消息
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.7" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.7" />
+
+## 小结
+
+- stdio 用换行分隔 UTF-8 JSON 消息。请求和应答靠 `id` 配对，通知不需要应答。
+- `initialize` 协商版本并交换能力，`notifications/initialized` 表明客户端已就绪。会话结束时关闭子进程的 stdin 并回收进程。
+- 工具执行操作，资源提供可读内容，提示词生成消息。解析应答时分清顶层 `error` 与 `result.isError`。
+
+## 延伸阅读
+
+- [MCP 2025-11-25 生命周期及关闭规则](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+- [Streamable HTTP 的请求、回应与会话规则](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http)
+- [MCP Inspector CLI](https://modelcontextprotocol.io/docs/tools/inspector)
