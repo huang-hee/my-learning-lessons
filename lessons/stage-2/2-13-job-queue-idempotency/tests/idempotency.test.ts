@@ -78,6 +78,8 @@ test('同一个幂等键同时投递 5 次：只扣一次额度，5 次处理都
           settled[i] = true;
         }),
       );
+      // 投递后立即接住拒绝。数据库释放锁时，处理函数可能比 commit 的回执更早返回。
+      const deliveries = Promise.allSettled(runs);
       const ready = await waitUntil(async () => {
         const waiting = Number(
           (
@@ -90,7 +92,7 @@ test('同一个幂等键同时投递 5 次：只扣一次额度，5 次处理都
       }, 10_000);
       check(ready, '5 次投递同时开始，10 秒内应各自返回或者卡在锁上', '都返回或在等锁', '还没有');
       await holder.query('commit');
-      const outcomes = await within(Promise.allSettled(runs), 10_000);
+      const outcomes = await within(deliveries, 10_000);
       check(!outcomes.hung, '放开锁之后，5 次处理应在 10 秒内结束', '都结束', '还有没结束的');
       const rejected = outcomes.value!.filter((r) => r.status === 'rejected');
       const state = await quotaAndTitle(db.pool);
