@@ -1,0 +1,56 @@
+mod fixture;
+
+use policy_fetcher::{fetch_all, fetch_policy};
+use reqwest::Client;
+use std::time::Duration;
+use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听本机");
+    let base = format!("http://{}", listener.local_addr().expect("获取本地地址"));
+    let client = Client::builder().no_proxy().build().expect("创建客户端");
+
+    timeout(Duration::from_secs(10), async {
+        single(&listener, &base, &client).await;
+        batch(&listener, &base, &client).await;
+    })
+    .await
+    .expect("本机演示未完成，请检查任务是否在等待对方先继续");
+}
+
+async fn single(listener: &TcpListener, base: &str, client: &Client) {
+    println!("第 1 幕 · 创建 Future，随后才开始驱动");
+    let url = format!("{base}/travel/expense-policy/v1");
+    let request = fetch_policy(client, &url);
+    println!("已拿到 Future；开始等待请求结果");
+
+    let (result, ()) = tokio::join!(request, async {
+        let (socket, path) = fixture::receive(listener).await;
+        println!("服务端收到 {path}");
+        fixture::respond(socket, &path).await;
+    });
+    println!("抓取结果 {result:?}");
+}
+
+async fn batch(listener: &TcpListener, base: &str, client: &Client) {
+    println!("第 2 幕 · 等两份请求都到达，服务端才回复");
+    let urls = ["/travel/expense-policy/v2", "/finance/expense-policy/v1"]
+        .map(|path| format!("{base}{path}"))
+        .to_vec();
+    let (_keep_open, stop) = oneshot::channel();
+    let serving = async {
+        let first = fixture::receive(listener).await;
+        let second = fixture::receive(listener).await;
+        println!("服务端收齐 2 份请求，开始回复");
+        for (socket, path) in [first, second] {
+            fixture::respond(socket, &path).await;
+        }
+    };
+    let (results, ()) = tokio::join!(fetch_all(client.clone(), urls, stop), serving);
+    let mut results = results.expect("批次正常完成");
+    results.sort_by(|a, b| a.url.cmp(&b.url));
+    for item in results {
+        println!("{} → {:?}", item.url.trim_start_matches(base), item.result);
+    }
+}

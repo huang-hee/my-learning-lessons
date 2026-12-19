@@ -82,22 +82,33 @@ describe('第 6 步 取消', () => {
 
   it('取消后立即中止正在进行的模型请求，不再继续读取模型的流', async () => {
     const api = fixture().api;
-    const marker = randomUUID();
-    const mockUrl = inject('mockLlmBaseUrl').replace(/\/v1$/, '');
-    const activeRequests = async () =>
-      (
-        (await (await fetch(`${mockUrl}/_mock/active?contains=${marker}`)).json()) as {
-          active: number;
-        }
-      ).active;
+    // slow 检查已经输出的流。hang 不再发片，能发现只在下一片到来时才退出的实现。
+    for (const mode of ['slow', 'hang'] as const) {
+      const marker = randomUUID();
+      const mockUrl = inject('mockLlmBaseUrl').replace(/\/v1$/, '');
+      const activeRequests = async () =>
+        (
+          (await (await fetch(`${mockUrl}/_mock/active?contains=${marker}`)).json()) as {
+            active: number;
+          }
+        ).active;
 
-    const { run, stream } = await runUntil(api, scenario('slow', marker), 'message.delta');
-    stream.close();
-    expect(await activeRequests(), '取消前模型请求应在进行中').toBe(1);
-    await api.cancel(run.id);
-    const deadline = Date.now() + 2000;
-    while ((await activeRequests()) > 0 && Date.now() < deadline) await sleep(20);
-    expect(await activeRequests(), '取消后 2 秒内应断开模型请求').toBe(0);
+      const { run, stream } = await runUntil(
+        api,
+        scenario(mode, marker),
+        mode === 'slow' ? 'message.delta' : 'run.started',
+      );
+      stream.close();
+      if (mode === 'hang') {
+        const startedDeadline = Date.now() + 5000;
+        while ((await activeRequests()) === 0 && Date.now() < startedDeadline) await sleep(20);
+      }
+      expect(await activeRequests(), '取消前模型请求应在进行中').toBe(1);
+      await api.cancel(run.id);
+      const deadline = Date.now() + 2000;
+      while ((await activeRequests()) > 0 && Date.now() < deadline) await sleep(20);
+      expect(await activeRequests(), '取消后 2 秒内应断开模型请求').toBe(0);
+    }
   });
 
   it('重复取消返回 200，状态不变，不产生新事件', async () => {

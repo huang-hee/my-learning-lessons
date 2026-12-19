@@ -48,7 +48,7 @@
 
 ## 判题结果
 
-`test.reporter` 选择适配器，把测试工具的报告转成统一结构（用例名、是否通过、说明、期望值、实际值、堆栈），再由同一段代码输出。目前只有 `junit`（Vitest、pytest）。
+`test.reporter` 选择适配器，把测试工具的报告转成统一结构（用例名、是否通过、说明、期望值、实际值、堆栈），再由同一段代码输出。支持 `junit`（Vitest、pytest、Maven）和 `cargo`（Rust）。
 
 - 用例名就是要求描述。pytest 的函数名写不下带标点的中文，判题测试把要求写在 docstring 第一行，由 conftest 记成 `requirement` 属性，适配器优先取它。
 - 失败说明按「说明、`期望：…`、`实际：…`」三段写，适配器会拆开显示；Vitest 的差异块和 pytest 的 `assert 实际 == 期望` 也能识别。
@@ -58,3 +58,21 @@
 - 用例名以「第 N 步」开头的课程按步显示：先列每一步的满足条数，再展开第一个没完成的步骤；`--verbose` 显示全部。末行「X 条要求中 Y 条满足，Z 条没满足」的格式固定，CI 依赖它。
 - 多行的期望值和实际值（如格式化的 JSON）另起一行整体右移，各行之间的相对缩进不变。
 - 测试文件整个没能加载（语法错误、导入失败）时，用例名显示为「判题测试没能运行（文件名）」，退出码 1。
+
+### Rust 课程
+
+起始代码、参考答案和每个分步快照都是带 `Cargo.toml` 和 `Cargo.lock` 的独立 crate。测试目录放 `grade.rs`、`cases.json` 和测试所需的辅助文件。Cargo 使用原生集成测试入口 `tests/grade.rs`。
+
+```json
+{
+  "test": {
+    "command": ["node", "{lesson}/../../../packages/lesson-cli/src/cargo.ts", "{target}", "{tests}", "{report}"],
+    "reporter": "cargo"
+  }
+}
+```
+
+- `cases.json` 将 `grade.rs` 中的顶层 `#[test]` 函数名映射为中文要求，例如 `{"counts_lines": "第 1 步 统计行数：空文件返回 0"}`。按映射的顺序展示判题结果。每个函数名和中文要求都唯一，每条都必须实际执行。
+- 测试不满足时使用 `panic!("统计行数有误\n期望：0\n实际：{count}")`。学习者代码编译失败时显示源文件、行列号和编译器的错误信息。测试入口或用例清单有问题时按判题环境错误处理。
+- 判题在练习的临时副本里运行 `cargo test --locked --test grade --color never --message-format json -- --test-threads=1`。测试进程的工作目录和 `LESSON_TARGET` 都指向副本；副本跳过 `target`、`node_modules`、`.git`，其余练习和测试文件使用普通文件和目录。
+- 依赖构建产物缓存在课程目录的 `target/lesson-judge`，由 Cargo 管理。同一节课已有判题使用缓存时，其他判题用各自的临时构建目录。Rust 1.89 以下使用临时构建目录。每次判题重新编译本地 crate，编译和测试共用 `test.timeoutMs`。

@@ -1,0 +1,278 @@
+---
+lesson: '8.8'
+language: rust
+goals:
+  - 说清 Box 怎样让规则链里的节点可以拥有下一个节点
+  - 判断共享额度缓存需要 Rc 和 RefCell，还是 Arc 和 Mutex
+  - 写出按完整制度身份缓存额度、命中时跳过加载的查询方法
+  - 判断何时释放借用或锁，以及怎样避免并发重复加载
+prerequisites:
+  - '8.7'
+---
+
+## 为什么需要
+
+差旅表单和侧栏都查同一份制度。每次渲染都读取规则，申请人改一个输入框就可能反复读到同一条额度。直接用「文档名」作缓存键也会出错。差旅库的 `expense-policy` v1 每晚 500 元，v2 每晚 650 元，财务库还有同名文档。这份缓存要用「库、文档、版本」三个字段才找得到正确条目。
+
+在仓库根目录运行示例。第一幕查询规则链，后两幕分别在同一线程与两个工作线程复用缓存。加载函数用本地额度模拟一次规则读取。
+
+```bash
+pnpm lesson demo 8.8
+```
+
+```text title="运行输出"
+第一幕：查找规则源
+travel v1：Some(500)
+travel v2：Some(650)
+第二幕：在同一线程核对两次
+读取 travel v2
+每晚 650 元
+每晚 650 元
+第三幕：在两个线程核对
+读取 travel v1
+每晚 500 元
+每晚 500 元
+```
+
+后两幕各得到两次结果，但每幕的「读取」只出现一次。本节实现这种共享状态。8.10 会继续拆解怎样启动多条工作线程以及怎样等待它们结束。
+
+## 原理
+
+### Box 让每个节点拥有后续规则
+
+想象把短规则链作为查询的起点。先看首条规则是否匹配，找不到就交给后续节点。Rust 要知道枚举值占多少空间。如果 `Entry` 直接包含另一个完整的 `PolicySource`，编译器就得为一个可以无限套下去的值算大小。用 `Box<PolicySource>` 后，当前节点只放一个大小固定的指针，下一节点另存在堆上。这里每个节点有一个所有者，就是持有它的前一节点或链头变量。编译器跟踪所有权，移动 `Box` 会转移这份所有权。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/starter/src/lib.rs" lines="18-41"
+```
+
+`prepend` 消费原来的链，把它装进 `Box` 成为新链头的备用节点。这里的「智能指针」就是像指针一样间接访问数据，同时负责数据所有权和释放的类型。JS 会把对象属性里的嵌套对象作为引用处理，Rust 要在这个递归字段上显式写出间接访问的类型。堆分配适合这里的链式结构，普通小值有一个清楚的所有者时，直接用值就够了。
+
+### Rc 管谁还拥有数据，RefCell 管此刻谁能改
+
+先看同线程的两个视图。它们都需要保存一个自己的缓存句柄，而且表单销毁以后，侧栏仍可以用缓存。两个句柄必须在后台指向同一张表，否则各写各的，重复读取还会发生。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/starter/src/main.rs" lines="18-29"
+```
+
+`Rc<T>` 用强引用计数记录有几个所有者。克隆 `Rc` 会增加计数并返回指向同一分配的句柄。最后一个强句柄销毁时，里面的值才会销毁。这个计数更新用于单线程。JS 给同一个对象另起一个变量名也能共享对象，Rust 的 `Rc::clone` 在类型和调用上把这个决定写了出来。JS 引擎的垃圾回收另有机制，Rust 的强引用若互相形成环，仅凭这个计数无法让双方归零。
+
+缓存查询希望调用者只持有 `&self`，未命中时方法内部却要改表。这叫内部可变性。把表放进 `RefCell<T>` 后，`borrow` 和 `borrow_mut` 在运行时检查借用。多个读借用可以共存，写借用必须独占。如果尝试重叠的读写借用，`borrow_mut` 会 panic，`try_borrow_mut` 则返回错误。返回的 `Ref` 或 `RefMut` 是借用守卫。守卫离开作用域或被显式 `drop` 时，这次运行时借用才结束。
+
+<Figure
+  name="stage-8/8-8-smart-pointers/shared-cache"
+  caption="图 1　选择共享所有权与可变访问的方式"
+  alt="同一线程中，表单与侧栏克隆 Rc 句柄，共享由 RefCell 做运行时借用检查的映射。跨线程时，两个工作线程克隆 Arc 句柄，共享由 Mutex 控制独占访问的映射。"
+/>
+
+### Arc 管跨线程计数，Mutex 保护表内读写
+
+把同一查询放到两个线程后，线程可能恰好同时克隆或销毁句柄。`Arc<T>` 用原子操作更新引用计数，允许符合线程安全条件的值被多个线程共享。原子操作让这次计数更新成为不可分割的一步。`Arc` 保护的是计数，表内的修改仍需要自己的访问规则。只把外层 `Rc` 换成 `Arc`，内部的 `RefCell` 仍无法被多线程共享。
+
+`Mutex<T>` 像一把一次只交给一个线程的钥匙。线程调用 `lock()` 等待独占访问，成功后拿到 `MutexGuard`，守卫销毁时释放锁。另一个线程必须等到锁可用才能进入。若一个线程在持锁时 panic，标准库通常会将锁标为中毒，后续的 `lock()` 会返回错误。本课用 `expect` 停掉这次调用，避免继续信任可能更新到一半的状态。
+
+本例把「看缓存、必要时加载、写回」放在一个持锁区间。第一个线程填好缓存才放锁，第二个进来时看见结果。这样也会把不同键的加载串行化。练习只在锁内做短小的本地加载，加载函数不可回头向同一个缓存查询，实际的长耗时 I/O 会让其他线程一起等待。Node 的同一个事件循环里虽然也可能在异步挂起前后重复发请求，这里的锁解决的是两个原生线程同时接触同一张表的问题。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/starter/src/main.rs" lines="31-46"
+```
+
+演示入口已经写好。每个 `move` 闭包把一个缓存句柄交给新线程，`join` 等到它交回结果。两个线程的执行先后可以变化，打印额度时按主线程遍历的句柄顺序。
+
+## 动手写
+
+从仓库根目录开始。起始代码可运行，判题满足 1 条。它每次都执行加载函数；两个互不影响的线程缓存暂时也各自加载，因此起始版本满足实例隔离。
+
+```bash
+pnpm lesson start 8.8
+pnpm lesson test 8.8
+```
+
+所有修改都在 `workspace/8.8/src/lib.rs`，演示入口 `src/main.rs` 保持预置写法。之后每改完一步，在仓库根运行 `pnpm lesson test 8.8`，用 `pnpm lesson demo 8.8 --mine` 观察当前练习代码。
+
+### 第一步 用完整身份遍历规则链
+
+在 `impl PolicySource` 里替换 `find` 方法。匹配 `&self` 时，拿到的是节点字段的借用。`id` 与当前节点的身份相同就立即返回额度，`*rate` 取出可复制的 `u32`。链上有重复身份时，靠近链头的那条优先。落在其他 `Entry` 上时，通过 `Box` 访问下一节点。走到 `End` 就没有命中。预置的 `PolicyId` 已按全部三个字段派生比较和哈希实现。分别保留每个字段，像 `("a/b", "c", "d")` 和 `("a", "b/c", "d")` 这样的身份才能区分。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/steps/step1/src/lib.rs" region="find"
+```
+
+此时满足 3 条。演示首幕能看到 `Some(500)` 和 `Some(650)`。
+
+### 第二步 让两个单线程句柄共用缓存
+
+在 `src/lib.rs` 顶部加入这三个导入。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/steps/step2/src/lib.rs" lines="1-3"
+```
+
+把原来的 `LocalCache` 声明和整段 `impl LocalCache` 替换成下面的实现。派生的 `Clone` 会克隆字段里的 `Rc` 句柄。派生的 `Default` 则新建一个装着空 `HashMap` 的缓存。使用过 JS `Map` 的话，可以把 `entry(id)` 看作先定位一条记录，再按「已有」或「空缺」处理。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/steps/step2/src/lib.rs" region="local"
+```
+
+`or_insert_with(load)` 传的是函数，只有空缺时才实际调用。已有记录即使命中额度为 0，也直接返回。签名里的 `FnOnce` 表示这里最多调用传进来的闭包一次。返回前把映射内的 `u32` 复制出来，借用守卫随方法结束释放，调用者可以接着发下一次查询。加载函数运行时仍持有写守卫，即使想查别的键，也要等它返回后再查询同一个缓存。
+
+此时满足 6 条，第二幕只会打印一次「读取 travel v2」。
+
+### 第三步 让两个线程共用同一张表
+
+在其他 `use` 后面新增这条导入。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/steps/step3/src/lib.rs" lines="4-4"
+```
+
+替换 `ThreadCache` 声明和整段 `impl ThreadCache`。此处保留第二步的缓存逻辑，把运行时独占借用换成互斥锁。守卫覆盖从定位条目到插入结果的整个过程，函数结束便释放锁。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/steps/step3/src/lib.rs" region="thread"
+```
+
+此时满足全部 8 条，第三幕只会打印一次「读取 travel v1」。
+
+## 常见错误
+
+以下命令从仓库根目录运行。运行二进制的命令适用于 macOS 和 Linux。Windows PowerShell 编译时在 `-o` 的输出文件名末尾加上 `.exe`。运行时用 `.\workspace\8.8\eager-loader.exe` 这样的路径。
+
+### 去掉 Box 后，递归枚举报 E0072
+
+`fallback` 直接存 `PolicySource` 会让枚举大小无限递归。在字段类型和创建节点的位置都保留间接访问。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/errors/direct-recursion.rs" lines="1-8"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-8-smart-pointers/examples/errors/direct-recursion.rs -o workspace/8.8/direct-recursion
+```
+
+### 命中现有额度时，仍然调用加载函数
+
+`or_insert(load())` 会在调用方法之前先求出实参，记录存在时也会加载。运行下面这个片段，会同时看到「不必要的加载」和「命中额度：650」。把调用换成 `or_insert_with(load)`，将执行时机交给空缺分支。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/errors/eager-loader.rs" lines="1-11"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-8-smart-pointers/examples/errors/eager-loader.rs -o workspace/8.8/eager-loader
+./workspace/8.8/eager-loader
+```
+
+### 有读借用时，申请写借用失败
+
+先用 `borrow` 取缓存命中结果，把守卫留在当前作用域，再调用 `borrow_mut` 插入，两个借用会重叠。下面用可返回错误的 `try_borrow_mut` 展示同一个冲突，输出 `true` 后才将额度更新为 650。可以先结束读借用再写，或像本课一样只拿一个写借用。判题提示借用冲突时，可以用 `pnpm lesson test 8.8 --verbose` 查看触发 panic 的位置。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/errors/reborrow.rs" lines="1-10"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-8-smart-pointers/examples/errors/reborrow.rs -o workspace/8.8/reborrow
+./workspace/8.8/reborrow
+```
+
+### 把 Rc 或 Arc 包着的 RefCell 送进线程，报 E0277
+
+第一段报错中的 `Send` 表示值可以安全地移交给另一个线程。第二段会提到 `RefCell` 缺少 `Sync`，即它无法通过共享引用安全地供多线程访问。把缓存的共享所有权与互斥访问一起换成 `Arc<Mutex<_>>`。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/errors/rc-thread.rs" lines="1-8"
+```
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/errors/arc-refcell-thread.rs" lines="1-9"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-8-smart-pointers/examples/errors/rc-thread.rs -o workspace/8.8/rc-thread
+rustc --edition 2024 lessons/stage-8/8-8-smart-pointers/examples/errors/arc-refcell-thread.rs -o workspace/8.8/arc-refcell-thread
+```
+
+### 最终额度正确，两个线程却都读了制度
+
+拆成「拿锁查，放锁加载，再拿锁写」时，两个线程可以先后看到空缓存。下面用 `Barrier` 等到两个线程都看见空值，再让它们各自完成读取。即使最终只有一个数，输出仍会出现两次「读取 travel v1」。让同一个互斥区间同时覆盖检查与插入。
+
+```rust file="../../../../lessons/stage-8/8-8-smart-pointers/examples/errors/split-lock.rs" lines="1-22"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-8-smart-pointers/examples/errors/split-lock.rs -o workspace/8.8/split-lock
+./workspace/8.8/split-lock
+```
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="把规则链原来的头放入新节点的 Box 字段后，谁拥有原来的头？"
+  options={['新节点的 Box', '每个查询规则的调用者都拥有它', '新节点和旧的局部变量共同拥有它', '程序改为直接将节点存在栈帧中']}
+  answer={1}
+  explanation="Box 持有堆上节点的唯一所有权。原来的链被移动进新节点，查询者只做借用。直接把递归字段内嵌会让节点大小无法确定。"
+/>
+
+<Quiz
+  type="single"
+  question="同线程中表单用自己的缓存句柄写入 650 元，随后销毁句柄。侧栏事先克隆了句柄。会发生什么？"
+  options={['侧栏的克隆拥有一张空表，需要重新加载额度', '侧栏仍能读到 650 元', '表单退出会清空数据，侧栏只能读到默认额度', '必须立即将侧栏的句柄升级为 Arc 才能访问']}
+  answer={2}
+  explanation="克隆 Rc 会共享同一分配。只要侧栏的强句柄还在，表单句柄销毁就只会减少计数。这个场景仍在同一线程。"
+/>
+
+<Quiz
+  type="single"
+  question="一个 RefCell 的读守卫仍在使用中。此时调用 try_borrow_mut 会怎样？"
+  options={['等待读守卫释放再返回写守卫', '把旧读守卫替换成新写守卫', '返回借用冲突错误', '成功写入但旧守卫只看到修改前的数据']}
+  answer={3}
+  explanation="RefCell 在运行时检查独占规则，try_borrow_mut 发现冲突就返回错误。等待锁是互斥锁的行为，RefCell 也不会制造快照。"
+/>
+
+<Quiz
+  type="single"
+  question="两个工作线程都需修改同一份缓存。哪个类型同时提供共享所有权和互斥访问？"
+  options={['Box<HashMap<PolicyId, u32>>', 'Rc<Mutex<HashMap<PolicyId, u32>>>', 'Arc<RefCell<HashMap<PolicyId, u32>>>', 'Arc<Mutex<HashMap<PolicyId, u32>>>']}
+  answer={4}
+  explanation="Arc 在跨线程共享所有权时维护计数，Mutex 让线程轮流访问表。只套 Mutex 不能让 Rc 的计数变得线程安全，只套 Arc 也不会改变 RefCell 的线程边界。"
+/>
+
+<Quiz
+  type="single"
+  question="缓存已存 travel v2 的 650 元。再查询同一条，传入的加载函数会打印日志。使用 or_insert_with 之后能看到什么？"
+  options={['得到 650 元，且无加载日志', '先输出加载日志，再得到缓存里的 650 元', '输出加载日志，并覆盖原来缓存的 650 元', '返回空结果，由调用方重新读取规则']}
+  answer={1}
+  explanation="记录存在时，or_insert_with 直接交还已存值。若写成 or_insert(load())，加载函数会先求值，出现第二个选项的现象。"
+/>
+
+<Quiz
+  type="single"
+  question="两个线程分别短暂拿锁查同一个键，先后查到未命中，然后放锁去加载。最终表里只有一条正确记录。怎样判断加载实际发生了几次？"
+  options={['数表中的记录，一条就证明只加载了一次', '在加载函数内计数，可能有两次', '看两个线程的返回值，两者相同就说明只加载一次', '读 Mutex 的当前状态，已经释放就说明只加载一次']}
+  answer={2}
+  explanation="两个线程能在第一次写入前分别查空。结果相同或最后仅有一条记录，都无法说明过程只加载一次。直接观察加载发生次数才能发现重复工作。"
+/>
+
+## 练习
+
+在仓库根目录开始、判题、查看自己的演示。
+
+```bash
+pnpm lesson start 8.8
+pnpm lesson test 8.8
+pnpm lesson demo 8.8 --mine
+```
+
+- 规则源按库、文档和版本查找每晚额度
+- 规则源返回沿链最先匹配的额度，遍历结束仍找不到时返回空结果
+- 单线程缓存命中时返回已存额度，不再调用加载函数
+- 单线程缓存的克隆共享条目，原句柄离开后仍可读取，独立创建的缓存互不影响
+- 单线程缓存区分库、文档和版本不同的制度
+- 两个线程并发查询同一未缓存的制度时，只调用一次加载函数
+- 不同线程缓存的不同制度结果，汇合后可按完整身份读取
+- 独立创建的线程缓存互不共享条目
+
+## 小结
+
+- `Box` 让一个值独占堆上数据，递归类型可以用它保存下一节点。
+- `Rc<RefCell<T>>` 让同线程的多个所有者共享一份可改数据，借用规则在运行时检查。
+- `Arc<Mutex<T>>` 让跨线程的多个所有者共享数据，锁守卫限定每次独占访问的范围。
+- 规则缓存按库、文档与版本区分制度。把查、短加载和写入一起保护，才能避免同键的并发重复加载。
+
+## 延伸阅读
+
+- [Rust Book：使用 Box 保存堆数据和定义递归类型](https://doc.rust-lang.org/book/ch15-01-box.html#enabling-recursive-types-with-boxes)
+- [Rust Book：Rc 与多个所有者](https://doc.rust-lang.org/book/ch15-04-rc.html)
+- [Rust Book：RefCell 和运行时借用检查](https://doc.rust-lang.org/book/ch15-05-interior-mutability.html)
+- [Rust Book：在多个线程间共享受互斥锁保护的值](https://doc.rust-lang.org/book/ch16-03-shared-state.html#sharing-a-mutext-between-multiple-threads)
+- [标准库：Mutex 的锁与中毒](https://doc.rust-lang.org/std/sync/struct.Mutex.html#poisoning)

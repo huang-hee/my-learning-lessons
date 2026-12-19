@@ -1,0 +1,263 @@
+---
+lesson: '8.7'
+language: rust
+goals:
+  - 说清创建迭代器、取一项和消费迭代器时分别会执行什么
+  - 判断闭包何时借用或持有外部数据，以及调用是否会交出捕获的值
+  - 写出先筛选后截断的日志统计，让读取停在最后一条所需的匹配上
+prerequisites:
+  - '8.2'
+  - '8.3'
+  - '8.4'
+  - '8.5'
+  - '8.6'
+---
+
+## 为什么需要
+
+差旅核对服务留下了一串日志。现在你要查差旅库《报销制度》第 2 版的前两条住宿金额告警，并把金额加起来。旧版上限是每晚 500 元，新版是 650 元，财务库又有一份同名制度。日志已记录核对结果，这节课统计既有告警，不重新计算住宿上限。这里用 `travel/expense-policy@2` 表示「库、文档、版本」组成的身份。
+
+先到仓库根目录运行参考答案。
+
+<Command title="看日志统计" command="pnpm lesson demo 8.7" />
+
+```text title="运行输出（节选）"
+管道已建好，开始统计
+读第 1 行：INFO travel/expense-policy@2 600
+读第 2 行：WARN travel/expense-policy@1 550
+读第 3 行：WARN finance/expense-policy@2 900
+读第 4 行：WARN travel/expense-policy@2 680
+读第 5 行：WARN travel/expense-policy@2 unknown
+读第 6 行：WARN travel/expense-policy@2 720
+匹配 2 条，共 1400 元
+共读 6 行
+```
+
+两条匹配藏在六行里，第七行本来也是告警，程序没有读到它。想想用 JavaScript 数组写 `filter(...).map(...).slice(0, 2)` 会怎样。数组的 `filter` 会先处理整份数组，`slice` 再截取结果。日志源如果一直在产出数据，等全部读完才截取就可能一直拿不到结果。Rust 这条管道由下游按需取值。8.17 的 Agent 服务会把类似的筛选、截断思路用到资料处理上。
+
+## 原理
+
+### 创建管道后，转换还没有开始
+
+下面的例子给每次转换加了打印。先预测「已建管道」和第一次「转换」谁先出现。两个小示例都从仓库根目录运行。
+
+```text
+cd lessons/stage-8/8-7-iterators-closures/solution
+cargo run --locked --quiet --example pull
+```
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/solution/examples/pull.rs" lines="1-11"
+```
+
+```text title="运行输出"
+已建管道
+转换 680
+第一次：Some(30)
+转换 720
+剩下最多取一项：[70]
+```
+
+`Iterator` 是一个能逐项给出数据的 trait。这里的 `Item` 表示每项的类型。调用 `next(&mut self)` 会推进当前位置，拿到 `Some(值)`，当前没有可取项时返回 `None`。数组的 `into_iter()` 交出数组的元素。叫 `map` 的**适配器**会包住一个迭代器和一段转换逻辑，并返回新迭代器。创建时只包装。第一声「转换」要等 `next()` 请求第一项才出现。
+
+`take(1)` 从当前位置起最多让一项通过，`collect` 才开始持续取值，并把这次拿到的项装进 `Vec`。因此 810 没触发转换。这里 `collect` 接管了传给它的迭代器。要留着原迭代器继续取后面的项，可以先调用 `by_ref()` 借出它，再在借出的迭代器上做 `take` 和 `collect`。这与 JavaScript generator 的按需推进相似，Rust 这里用 `Option` 表达取到了什么。
+
+### 筛选的位置决定什么时候停
+
+<Figure
+  name="stage-8/8-7-iterators-closures/pull-log-lines"
+  caption="取到第六行的第二条有效匹配后，统计就结束了。"
+  alt="创建管道时读取零行。请求第一笔金额时读取到第四行，得到 680 元。再请求一笔，跳过第五行的无效金额，从第六行得到 720 元。take(2) 到达上限，第七行保持未读取。"
+/>
+
+页首示例有三段工作。输入先交给 `filter_map`，每行可以变成 `Some(金额)`，也可以用 `None` 丢掉这一行。为了产出一笔金额，它可能连续读取几行。接着 `take(2)` 数的是筛选后产出的金额，取满即停止向上游要数据，这叫**短路**。最下游的 `fold` 把每笔金额合进累计值。少于两条匹配时，有限日志读完即返回实际结果；上限为零时，`take(0)` 不会向上游要第一项。
+
+如果改成先 `take(2)` 再筛，看到的只是原始日志的前两行，两条都不符合本次查询。上限限制的是需要交付的结果数。稀疏匹配时，拿到这几条结果需要扫描多少原始行，取决于它们的位置。
+
+### 闭包怎样带着状态一起走
+
+闭包是可以捕获外部变量的匿名函数，例如 `|candidate| candidate == scope`。熟悉 React 的话，可以把它想成组件传给子组件的回调。Rust 编译器会继续追踪回调对外部值的借用或所有权。
+
+从上面进入的 `solution` 目录继续运行下面的示例。
+
+```text
+cargo run --locked --quiet --example capture
+```
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/solution/examples/capture.rs" lines="1-24"
+```
+
+```text title="运行输出"
+借用匹配：true
+外面仍可读：travel/expense-policy@2
+累计：1、2
+捕获所有权：true、false
+取走：差旅告警回执
+```
+
+`borrows_scope` 比较时只需读 `scope`，编译器选择共享借用，闭包调用完还能在外面打印原字符串。`record` 改动 `seen`，它需要可变借用，所以变量 `record` 自己也得声明成 `mut`。只要之后还会调用它，就需要把那段借用算进去，不能在中间随意访问 `seen`。
+
+`owns_scope` 前的 `move` 让闭包把捕获的 `String` 带在身上。函数返回这类闭包时，闭包还能用自己的字符串。捕获的是一个已经借来的引用时，`move` 带走的是引用本身，原数据仍受生命周期限制。对于实现了 `Copy` 的捕获值，按值捕获时可以复制那份值。
+
+调用能力由闭包体的动作决定。三种 trait 可以这样读。
+
+- `Fn` 通过共享借用调用，可反复读捕获值。`owns_scope` 虽然用了 `move`，做比较时只读，所以可以调用两次。
+- `FnMut` 通过可变借用调用，允许像 `record` 那样改捕获状态。
+- `FnOnce` 按值接收闭包，允许把捕获值交出去。`into_receipt` 把自己的 `String` 交给调用者，只能用这份闭包调用一次。能够通过共享借用调用的闭包也能满足 `FnMut` 和 `FnOnce` 的要求。
+
+`filter_map` 接收可反复调用的 `FnMut`。这让它既能使用只读的比较规则，也能接受需要更新状态的回调。
+
+## 动手写
+
+回到仓库根目录。
+
+```text
+pnpm lesson start 8.7
+pnpm lesson test 8.7
+```
+
+改动全在 `workspace/8.7/src/lib.rs`。起始代码能运行，当前满足 1 条，空实现恰好跳过了无效行。每一步都在仓库根目录用 `pnpm lesson test 8.7` 判题，用 `pnpm lesson demo 8.7 --mine` 看自己代码的输出。
+
+### 第 1 步　拆出有效告警
+
+起始代码已经定义了 `Warning` 和 `Stats`。替换 `parse_warning`，其他函数先保留。
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/steps/step1/src/lib.rs" lines="13-26"
+```
+
+一行有三个按 ASCII 空白分隔的字段。第一项要是 `WARN`，第二项原样借作制度身份，第三项按 `u32` 解析金额。`0` 和带正号的 `+680` 都是有效金额。字段不足、金额无法解析或多出第四个字段，都舍弃整行。`fields.next()?` 在没有字段时提前返回 `None`，金额解析返回的 `Result` 则先用 `.ok()` 转成 `Option`。`Warning<'_>` 中的字符串切片仍指向传入的 `line`，无需为身份另外分配字符串。
+
+这时「第一幕」读出 `travel/expense-policy@2，680 元`，判题应满足 **2 条**。
+
+### 第 2 步　用拥有制度身份的闭包筛选
+
+把 `scope_matcher` 和 `matching_amounts` 一起替换掉。
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/steps/step2/src/lib.rs" lines="28-42"
+```
+
+第一个 `move` 把目标 `String` 交给匹配器，所以工厂函数返回后仍能调用。完整字符串相等才算匹配。这可以区分两个库里的同名制度，也能区分 `@2` 和 `@20`。第二个 `move` 把匹配器交给迭代器里的回调，供以后取值时使用。
+
+参数里的 `impl Iterator<Item = &'a str>` 允许调用方传入不同类型的迭代器，只要元素类型符合要求。返回位置的 `impl Iterator<Item = u32>` 表示函数实现选定了一种具体类型，签名只需承诺它是产出 `u32` 的迭代器。这里的返回值是 `filter_map` 适配器，它的类型包含上游迭代器的类型。给定上游类型后，各条返回路径的具体类型必须一致。
+
+`'a` 把输入里的借用和返回管道的使用范围关联起来，因此管道可以保留上游，但还得遵守上游所借数据的寿命。
+
+一次下游请求可以跳过多条日志。`parse_warning(line)?` 为无效行返回 `None`，`.then_some(warning.amount)` 则只在身份相等时返回 `Some(金额)`。这时判题应满足 **5 条**。示例第二幕暂时还是零，因为下一步才开始取金额。
+
+### 第 3 步　取到上限后停止并汇总
+
+替换 `summarize`，保留其余实现。
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/steps/step3/src/lib.rs" lines="44-52"
+```
+
+`Stats::default()` 让条数和总和从零开始。`fold` 每次拿到上一份统计和一笔金额，再把修改后的统计交给下一次调用。金额本身是 `u32`，先转成 `u64` 再加，因为多笔合法金额相加可能超过一笔的取值范围。
+
+判题应满足 **7 条**。再次运行自己的示例，第二幕在第六行停下，输出两笔共 1400 元。
+
+## 常见错误
+
+### 出现一条坏金额后，程序直接退出
+
+把 `parse::<u32>().ok()?` 改成 `parse::<u32>().unwrap()`，示例读到 `unknown` 会 panic。日志格式异常时，这一步的约定是跳过。用 `.ok()?` 把这行的解析失败变成 `None`。
+
+### 财务库的 900 元也被加了进来
+
+如果只比较 `@2` 后缀，示例第 3 行会先于差旅库告警计入。核对的是整个制度身份，应比较完整字符串。
+
+### 「开始统计」打印前，七行已经全读完
+
+在 `matching_amounts` 中先 `collect::<Vec<_>>()` 再 `into_iter()`，即使结果金额正确，也已经丢掉惰性。直接把筛选适配器还给调用者，判题会看每次取值前后的读取次数。
+
+### 输入里明明有告警，结果却是零条
+
+把 `take(2)` 移到示例的原始日志上，同时让统计读取这份已截断的输入。前两行分别是普通日志和旧版本告警，筛完只剩空结果。在筛选后的金额上设上限。
+
+### 返回匹配器时报 `E0373`
+
+把 `scope_matcher` 的 `move` 删掉，闭包尝试借用该函数里的局部 `scope`，返回时借用会越过局部变量的寿命。用 `move` 让闭包持有这份 `String`。同理，筛选管道也要拥有内部的 `matches_scope`。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="只创建了 amounts.map(...) 并存到变量，转换回调会运行几次？"
+  options={['零次，等消费端请求数据', '一次，用于推断返回的元素类型', '每个元素一次，结果留在迭代器里', '有第一项时执行一次，其余项之后再做']}
+  answer={1}
+  explanation="map 先把回调保存到适配器里。元素类型由编译器推断，所以无需先取第一项试运行。"
+/>
+
+<Quiz
+  type="single"
+  question="输入四行依次是普通日志、目标告警、另一个库的告警、目标告警。筛选后 take(1) 并汇总，要读几行？"
+  options={['一行，只尝试一次读取', '两行，读到第一条目标告警即结束', '三行，要提前查看下一行的制度身份', '四行，所有筛选完成后才能累计']}
+  answer={2}
+  explanation="take(1) 限制筛选之后的输出。普通日志不占这个名额，第二行产出第一笔金额后便已达到上限。"
+/>
+
+<Quiz
+  type="single"
+  question="scope 是 String。用 move |candidate: &str| candidate == scope 得到 matcher 后可以怎样使用？"
+  options={['只能调用一次，因为 move 会消耗闭包自身', '只要外面没改 scope，就还可以在外面使用 scope', '可以反复调用 matcher，比较时只是读取字符串', '必须用 let mut matcher，比较会改变捕获的值']}
+  answer={3}
+  explanation="move 让闭包在创建时拿走 scope。调用时只做比较，所以闭包仍能反复运行。原变量不再持有那份 String。"
+/>
+
+<Quiz
+  type="single"
+  question="对一份原样的日志先 take(2) 再 filter_map，最多能查看几条原始日志？"
+  options={['读到两条有效金额为止', '读到第一个无法解析的金额为止', '只要存在两条匹配，就要读完整个来源', '最多两行']}
+  answer={4}
+  explanation="此时 take 的上游是原始日志，每行都占用一个名额。筛选发生在其后，因此最后可能产出零条。"
+/>
+
+<Quiz
+  type="single"
+  question="统计上限是 8，但有限输入只有两笔金额 680 和 720。函数返回什么？"
+  options={['2 条，共 1400 元', '8 条，共 1400 元，空位也计数', '2 条，共 720 元，保留最后一笔', '0 条，共 0 元，上限必须刚好凑齐']}
+  answer={1}
+  explanation="take 的意思是最多取这么多项。输入提早结束时，fold 返回已累计的实际条数和总和。"
+/>
+
+<Quiz
+  type="single"
+  question="每行经 filter_map 解析，坏金额用 ? 提前返回 None。坏行后面还有有效告警，会怎样？"
+  options={['整个迭代器立刻结束，因为 None 就代表读完了', '跳过坏行，有需要时继续查找下一条有效告警', '把坏行记成金额 0，再处理后面的日志', '即使还没达到上限，坏行也会让统计中止']}
+  answer={2}
+  explanation="回调返回的 None 只表示这一个输入没有输出。filter_map 会继续向上游请求数据，直到找到 Some 或上游结束。"
+/>
+
+## 练习
+
+实现 `workspace/8.7/src/lib.rs` 中的解析、闭包、筛选和统计。判题检查以下行为。
+
+- 从有效 WARN 行读出制度身份与金额
+- 跳过非 WARN、字段数不符或金额无效的行
+- 每个闭包记住自己的完整制度身份，可反复匹配
+- 按原顺序产出目标制度的有效告警金额
+- 创建管道时不读行，每次取值只读到下一条匹配
+- 返回实际告警条数和金额总和，空输入为零
+- 达到上限立即停读，上限为零时完全不读
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test 8.7" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 8.7" />
+
+## 小结
+
+- `map` 和 `filter_map` 返回按需取值的迭代器。`next` 请求下一项，`fold` 负责消耗输入并收拢结果。
+- 筛选后用 `take` 可以对匹配数设置上限。读取行数由匹配在输入中的位置决定。
+- 闭包可以借用外部数据，也可以用 `move` 持有捕获值。闭包体决定它怎样被调用，以及调用时会不会交出捕获值。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Rust Book · 迭代器、适配器和消费者', href: 'https://doc.rust-lang.org/book/ch13-02-iterators.html' },
+    { title: '标准库 · filter_map 跳过没有输出的项', href: 'https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.filter_map' },
+    { title: '标准库 · take 的上限与零值行为', href: 'https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.take' },
+    { title: 'Rust Book · 闭包捕获借用和所有权', href: 'https://doc.rust-lang.org/book/ch13-01-closures.html#capturing-references-or-moving-ownership' },
+    { title: 'Rust Reference · 闭包的调用 trait', href: 'https://doc.rust-lang.org/reference/types/closure.html#call-traits-and-coercions' },
+  ]}
+/>

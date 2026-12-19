@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import type { Curriculum } from '@mll/curriculum';
 import { readLessonJson } from '@mll/lesson-cli/lesson-json';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createLesson, NewLessonError } from '../src/create.ts';
+import { createLesson, NewLessonError, TEMPLATES } from '../src/create.ts';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -50,7 +50,7 @@ const curriculum: Curriculum = {
 };
 
 describe('createLesson', () => {
-  it.each(['node-ts', 'react', 'python'] as const)(
+  it.each(TEMPLATES)(
     '%s 模板：按总表的编号、标题、目录名生成，lesson.json 合法',
     async (template) => {
       const root = tempRoot();
@@ -76,6 +76,48 @@ describe('createLesson', () => {
       }
     },
   );
+
+  it('rust 模板：生成独立 Cargo 包，示例与外部判题使用约定的命令', async () => {
+    const root = tempRoot();
+    const created = await createLesson({ repoRoot: root, curriculum, id: '1.9', template: 'rust' });
+    const dir = join(root, created.dir);
+    const meta = readLessonJson(join(dir, 'lesson.json'));
+    expect(meta.ok ? meta.lesson : meta.issues).toMatchObject({
+      language: 'rust',
+      toolchain: ['rust', 'node'],
+      demo: { command: ['cargo', 'run', '--locked', '--quiet'], cwd: '{target}' },
+      test: {
+        command: [
+          'node',
+          '{lesson}/../../../packages/lesson-cli/src/cargo.ts',
+          '{target}',
+          '{tests}',
+          '{report}',
+        ],
+        reporter: 'cargo',
+      },
+    });
+
+    for (const target of ['starter', 'solution']) {
+      const manifest = readFileSync(join(dir, target, 'Cargo.toml'), 'utf8');
+      const lock = readFileSync(join(dir, target, 'Cargo.lock'), 'utf8');
+      expect(manifest).toContain('edition = "2024"');
+      expect(manifest).toContain('name = "lesson-1-9-run-state-machine"');
+      expect(lock).toContain('name = "lesson-1-9-run-state-machine"');
+      expect(existsSync(join(dir, target, 'src/lib.rs'))).toBe(true);
+      expect(existsSync(join(dir, target, 'src/main.rs'))).toBe(true);
+      expect(existsSync(join(dir, target, 'tests'))).toBe(false);
+    }
+    const cases = JSON.parse(readFileSync(join(dir, 'tests/cases.json'), 'utf8')) as Record<
+      string,
+      string
+    >;
+    const grade = readFileSync(join(dir, 'tests/grade.rs'), 'utf8');
+    expect(grade).toContain('use lesson_1_9_run_state_machine::greet;');
+    expect(Object.keys(cases)).toEqual(
+      [...grade.matchAll(/^#\[test\]\r?\nfn (\w+)\(/gm)].map((match) => match[1]),
+    );
+  });
 
   it.each(['1.9', 'r.1'])(
     'python 模板（%s）：lesson-kit 的路径依赖从课程目录指向仓库的 packages/lesson-kit-py',

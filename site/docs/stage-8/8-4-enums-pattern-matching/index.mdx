@@ -1,0 +1,266 @@
+---
+lesson: '8.4'
+language: rust
+goals:
+  - 写出能携带不同数据的任务状态枚举
+  - 说清穷尽匹配能检查什么，哪些业务规则仍需测试
+  - 写出同时匹配当前状态和事件的迁移函数
+  - 判断解构时该移动还是借用枚举里的数据
+prerequisites:
+  - '8.2'
+---
+
+## 为什么需要
+
+审核按钮的请求先于草稿到达。如果处理函数只把任务的 `status` 改成 `approved`，任务就能显示为已批准，却查不到批准的是哪版制度。先在仓库根目录运行这个漏写检查的 JavaScript 示例。
+
+```bash
+node lessons/stage-8/8-4-enums-pattern-matching/examples/loose-state.mjs
+```
+
+```js file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/loose-state.mjs" lines="1-9"
+```
+
+```text title="运行输出"
+核对中的任务被改成 approved
+批准的制度版本：undefined
+```
+
+如果你用过 React 的 reducer，可以把问题拆成两层。状态的形状像 TypeScript 的可辨识联合，`approved` 分支要求带草稿。迁移函数像 reducer，根据旧状态和 action 决定新状态。只约束了形状，代码依然可能拿着一份草稿从错误的状态跳过去。用 Rust 的 `enum` 表达形状，再用 `match` 写清允许的迁移。
+
+本课写的是差旅制度草稿的本地审核流程。演示制度 `travel/expense-policy` 第 1 版的住宿上限是 500 元/晚，第 2 版是 650 元/晚。`finance` 库也有一份叫 `expense-policy` 的文档，所以一份草稿的来源要带知识库、文档名和版本。到了 8.17，实现 Agent 服务时会再用状态与事件来表达运行进度。
+
+## 原理
+
+### 枚举值可以带数据
+
+先运行完成版，看同一个「批准」在哪一行被拒绝、在哪一行生效。
+
+```bash
+pnpm lesson demo 8.4
+```
+
+```text title="运行输出（节选）"
+第 1 幕 · 过早批准，正确时机再批准
+待开始 + 开始 → 核对中（已处理）
+核对中 + 批准 → 核对中（时机不合法）
+核对中 + 提交草稿 → 待审核（已处理）
+待审核 + 批准 → 已批准（已处理）
+  travel/expense-policy v2：650 元/晚
+```
+
+开始核对时还没有草稿。提交后草稿随状态一起保存，批准时沿用这份待审草稿。用枚举建模后，每个值恰好属于一个变体，变体决定需要哪些数据。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/starter/src/lib.rs" lines="1-21"
+```
+
+`Queued`、`Running` 没有附带数据。用 `TaskState::AwaitingReview(draft)` 构造待审状态时，调用方必须给一个 `Draft`。`Rejected` 有两个具名字段，构造时要给出原草稿和审核人填写的原因。类似 TypeScript 把字段放进各自的联合成员，Rust 把变体名和这些数据放在同一个枚举值里。Rust 仍然允许代码直接构造一个带草稿的 `Approved`，所以本课约定任务从 `Queued` 开始，调用方统一用迁移函数推进。
+
+### `match` 同时判断形状和取出数据
+
+状态机是一组规则，描述一个任务收到事件后可以转到哪里。图里有四条业务迁移，箭头上的事件只在它的起始状态生效。最下面两个状态叫终态，任务到达后，后续事件都无法再改变它。
+
+<Figure
+  name="stage-8/8-4-enums-pattern-matching/task-states"
+  alt="差旅制度核对任务起初待开始，收到开始事件后进入核对中，提交草稿后进入待审核。只有待审核时可以批准或驳回。已批准保留草稿，已驳回保留草稿和原因。没有对应箭头时，拒绝事件并原样返回状态。"
+  caption="图 1　只有待审核的任务有批准和驳回两条出路"
+/>
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step3/src/lib.rs" lines="49-61"
+```
+
+`match (state, event)` 一次看两个值，按顺序选中第一个匹配分支。比如 `(Running, Submit(draft))` 既检查任务在核对中，也检查事件是提交，还把事件里带来的草稿绑定到局部变量 `draft`。这种按形状取出内部数据的写法叫解构。代码里没有 `break`，选中的分支会产出 `match` 的值，这里是二元组「下一状态、事件结果」。
+
+最后一个分支里的小写 `state` 是一个新绑定，可以接住任意当前状态。事件侧用 `|` 写出任意一种已知事件，`Submit(_)` 和 `Reject(_)` 只检查事件名，忽略事件携带的数据。编译器检查分支是否覆盖所有输入，称为穷尽匹配。增加新事件时，必须为它补匹配。增加新状态时，这个末尾分支已经能接住它，但下面的 `label` 会要求为新状态补名称。即使所有分支都能编译，通过哪个分支仍然取决于你写的业务规则。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step1/src/lib.rs" lines="37-47"
+```
+
+这里用 `match self` 借用状态读出标签。模式里的 `_` 忽略一个位置上的数据，`{ .. }` 忽略具名字段。所有变体都被逐一列出，返回的值都是字符串字面量，因此可以返回 `&'static str`。这个类型表示字符串切片在整个程序运行期间都有效，调用方在移动状态后还能用它打印原来的标签。
+
+### 更新用所有权，展示用借用
+
+`transition` 按值接收状态和事件，实际使用的草稿和理由直接随新状态返回。没有合法迁移时，末尾分支把原状态的所有权原样交还。调用方每次保存返回的新状态，跟 React reducer 持续把新 state 喂回去的用法相近。这里没有要求拷贝原草稿。
+
+只展示时，借用 `&state`。`if let` 用于只关心一个模式的场合，匹配成功才执行里面的代码。这里是完成版演示的第二幕。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/solution/src/main.rs" lines="50-58"
+```
+
+```text title="运行输出（节选）"
+待审核 + 驳回 → 已驳回（已处理）
+已驳回 + 批准 → 已驳回（时机不合法）
+  travel/expense-policy v1：500 元/晚
+  驳回原因：请复核最新版本
+```
+
+由于 `if let` 匹配的是引用，`draft` 和 `reason` 也借自状态，展示结束后仍可使用整个状态。这里的「已驳回」是任务进入了审核驳回的终态，「时机不合法」是本次事件没有改变任务。枚举 `EventOutcome` 让调用方直接区分一次请求的处理结果，8.5 会用 `Result` 进一步表达失败细节。
+
+## 动手写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.4" />
+
+起始代码已经定义三种枚举、草稿结构和命令行演示。在仓库根目录运行命令进行判题。起始代码应通过 1 条，共 7 条。它会原样返回所有状态，所以已经满足终态拒绝后续事件的要求。只改 `workspace/8.4/src/lib.rs`。
+
+<Command step={2} title="判题" command="pnpm lesson test 8.4" />
+
+### 第 1 步　显示全部状态，允许开始核对
+
+用下面的代码替换文件中的 `impl TaskState`。接着完整替换底部的 `transition` 函数，包括函数体开头的导入。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step1/src/lib.rs" lines="37-47"
+```
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step1/src/lib.rs" lines="49-58"
+```
+
+现在只有「待开始 + 开始」会进入「核对中」。函数末尾把其余组合原样返回并报告时机不合法。运行 `pnpm lesson test 8.4`，应通过 3 条。用 `pnpm lesson demo 8.4 --mine` 能看到「开始」成功，第一幕剩余事件均未改变核对中的状态。
+
+### 第 2 步　提交草稿，批准待审版本
+
+完整替换 `transition`，保留第 1 步的 `label`。加上提交和批准分支。提交时的 `draft` 来自事件，批准时的 `draft` 来自旧状态。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step2/src/lib.rs" lines="49-60"
+```
+
+运行 `pnpm lesson test 8.4`，应通过 5 条。再运行 `pnpm lesson demo 8.4 --mine`，第一幕结束时应显示第 2 版、650 元/晚。第二幕提交草稿后进入待审核。此时驳回分支还没实现，任务会继续待审核，随后收到批准才进入已批准。第 3 步补上驳回分支后，任务会根据待审核时先收到的审核决定进入已批准或已驳回。
+
+### 第 3 步　驳回时同时保留草稿和原因
+
+完整替换 `transition`。新分支解构 `AwaitingReview` 和 `Reject`，把取出的草稿与原因都放入 `Rejected`。已批准和已驳回都只能走末尾分支，原样返回状态并报告时机不合法。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step3/src/lib.rs" lines="49-61"
+```
+
+运行 `pnpm lesson test 8.4`，应通过 7 条。运行 `pnpm lesson demo 8.4 --mine`，第二幕最后一次「批准」应显示「时机不合法」，并接着打印第 1 版草稿和驳回原因。
+
+## 常见错误
+
+### 新增待审状态后，标签函数报 E0004
+
+这段小程序遗漏了 `AwaitingReview`，编译器能指出缺哪个分支。从仓库根目录运行下面的编译命令。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/non-exhaustive.rs" lines="1-14"
+```
+
+```bash
+rustc --edition 2024 -o /tmp/lesson-8-4-missing \
+  lessons/stage-8/8-4-enums-pattern-matching/examples/non-exhaustive.rs
+```
+
+```text title="运行输出（节选）"
+error[E0004]: non-exhaustive patterns: `State::AwaitingReview` not covered
+```
+
+给 `State::AwaitingReview` 加一个返回「待审核」的分支。用 `_` 兜底虽然也能编译，但以后添加新变体，编译器不会提醒给它起名字。
+
+### 打印过驳回原因，再借用原状态时报 E0382
+
+第一次解构按值取走了里面的 `String`。这时单独打印原因是合法的，接下来的 `&state` 却需要完整的状态，编译器因此报错。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/moved-reason.rs" lines="1-13"
+```
+
+```bash
+rustc --edition 2024 -o /tmp/lesson-8-4-move \
+  lessons/stage-8/8-4-enums-pattern-matching/examples/moved-reason.rs
+```
+
+```text title="运行输出（节选）"
+error[E0382]: borrow of partially moved value: `state`
+```
+
+把第一次解构右边改成 `&state`，两次绑定到的都将是借来的 `&String`。
+
+### 还在核对中就批准成功
+
+写一个只匹配 `Approve` 的成功分支，再给没有草稿的状态塞一个默认草稿，这段程序可以编译。第一幕提前批准会改变状态，「只有待审核的任务能批准，且批准后保留原草稿」判题会失败。将批准分支限定在 `(AwaitingReview(draft), Approve)`。
+
+### 明明审核第 1 版，批准结果却显示第 2 版
+
+批准时如果重建一份固定 650 元的草稿，恰好能通过第一幕的演示。判题另给第 1 版、第 2 版和来自不同库的输入，重建会覆盖原本的来源或金额。批准分支应直接把从 `AwaitingReview` 取出的草稿交给 `Approved`。
+
+### 已驳回的任务又回到核对中
+
+如果开始分支写成 `(_, Start)`，已驳回的任务也会变回 `Running`，丢掉草稿和原因。「终态拒绝后续事件，并完整保留终态中的数据」会失败。让 `Start` 只从 `Queued` 生效，终态便会原样返回。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="把任务状态从对象改成 TaskState::Approved(Draft) 后，编译器能直接阻止哪种写法？"
+  options={['构造 Approved 时省掉草稿', '先构造一份有效草稿，接着从 Running 构造 Approved', '收到 Approve 时直接原样返回状态', '把第 1 版草稿放入待审核状态']}
+  answer={1}
+  explanation="Approved 变体要求一个 Draft，构造时不能省略。带着一份草稿从 Running 构造 Approved 仍然可以通过类型检查，必须靠迁移规则拒绝。"
+/>
+
+<Quiz
+  type="single"
+  question="当前值是 AwaitingReview(v1)，收到 Submit(v2)。按本课规则应返回什么？"
+  options={['变为 AwaitingReview(v2)，结果为 Applied', '变为 Approved(v1)，结果为 Applied', '保留 AwaitingReview(v1)，结果为 InvalidTransition', '退回 Running，结果为 InvalidTransition']}
+  answer={3}
+  explanation="只有 Running 接受 Submit。待审核时重发 Submit 不会用 v2 替换正在审核的 v1，也不会退回核对阶段。"
+/>
+
+<Quiz
+  type="single"
+  question="假如把 label 里的已驳回分支改成通配分支，返回「其他」，再加一个 Cancelled 变体，label 会发生什么？"
+  options={['这里会报 E0004，必须明确写出 Cancelled', '这里能编译，Cancelled 返回「其他」', '需要修改返回类型，给 Cancelled 返回另一种值', '需要给 Cancelled 加草稿，才能匹配最后一个分支']}
+  answer={2}
+  explanation="整个状态上的通配分支会接住前面没有匹配的所有变体。只有像本课这样逐个列出变体，新增 Cancelled 时才会因缺分支报 E0004。"
+/>
+
+<Quiz
+  type="single"
+  question="运行 if let TaskState::Rejected { draft, reason } = &amp;state 命中分支后，为什么还能把 state 交给下一个处理函数？"
+  options={['if let 会自动把原因和草稿复制给局部变量', '借用枚举时，Rust 会替两个字段生成空值', '字符串被移动，离开分支时又自动放回原处', 'draft 和 reason 借自 state，字段仍由 state 持有']}
+  answer={4}
+  explanation="模式匹配的是 &amp;state。两个局部绑定借用其中的字段，没有自动复制字符串，借用结束后可以把完整的状态交给下一个函数。"
+/>
+
+<Quiz
+  type="single"
+  question="当前值是 AwaitingReview(v2)，审核人发出 Reject(请补充依据)。下一状态和本次结果是什么？"
+  options={['已驳回，带 v2 和原因，本次结果是 Applied', '仍然待审核，本次结果是 InvalidTransition', '已驳回，只带原因，本次结果是 InvalidTransition', '变为核对中，稍后重新读取原稿，本次结果是 Applied']}
+  answer={1}
+  explanation="审核人驳回是此时允许发生的事件，所以结果为 Applied。任务进入 Rejected，原稿和原因都保留。InvalidTransition 描述的是事件发生时机不合法。"
+/>
+
+<Quiz
+  type="single"
+  question="在 TaskEvent 里新增 Cancel，其余代码保持本课完成版。transition 为什么会报告缺少分支？"
+  options={['Cancel 只有一个名字，必须先给它补一个理由字段', '匹配元组时要求状态侧和事件侧的变体数量一样', '最后一个分支只列出现有四种事件，Cancel 没有被覆盖', '加了 Cancel 后，原有 Submit 分支就不能再携带草稿']}
+  answer={3}
+  explanation="最后一个分支虽然接住任意状态，但事件侧仍然只匹配四种已知事件。变体数量不影响元组匹配，新增 Cancel 后可以明确决定哪些状态允许取消，或明确拒绝。"
+/>
+
+## 练习
+
+完成 `workspace/8.4/src/lib.rs` 里的 `label` 和 `transition`。判题会检查 7 条要求。
+
+- 五种任务状态分别显示对应的中文名称
+- 只有待开始的任务能进入核对中
+- 只有核对中的任务能提交草稿，待审核状态保留整份草稿
+- 只有待审核的任务能批准，且批准后保留原草稿
+- 只有待审核的任务能驳回，且驳回后保留原草稿和原因
+- 终态拒绝后续事件，并完整保留终态中的数据
+- 交错处理同名制度的不同库和版本时，各任务保留自己的来源和内容
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test 8.4" />
+
+<Command step={3} title="查看参考答案的效果" command="pnpm lesson demo 8.4" />
+
+## 小结
+
+- 枚举让草稿和驳回原因跟着各自的状态走。
+- `match` 选中匹配分支并解构数据，穷尽检查覆盖输入，判题核对每一种允许或拒绝的行为。
+- 迁移时用所有权把原草稿交给新状态，展示时借用。同一条非法事件返回旧状态和 `InvalidTransition`。
+
+## 延伸阅读
+
+- 变体的定义、变体携带的数据和构造语法。[《Rust 程序设计语言》定义枚举](https://doc.rust-lang.org/book/ch06-01-defining-an-enum.html)
+- 匹配分支、绑定变体内部的值以及穷尽检查。[《Rust 程序设计语言》match 控制流](https://doc.rust-lang.org/book/ch06-02-match.html)
+- 只处理一种形状时如何使用 `if let`。[《Rust 程序设计语言》使用 if let 简洁控制流](https://doc.rust-lang.org/book/ch06-03-if-let.html)
+- 解构、绑定和忽略字段的精确定义。[Rust Reference · Patterns](https://doc.rust-lang.org/reference/patterns.html)

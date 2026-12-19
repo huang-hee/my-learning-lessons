@@ -1,23 +1,26 @@
 import { Link } from '@rspress/core/theme';
+import { useState } from 'react';
 import { HomeCTA } from '../components/pages/HomeCTA.tsx';
 import { LessonList } from '../components/pages/LessonRow.tsx';
 import { Milestone } from '../components/pages/Milestone.tsx';
 import {
   currentLessonId,
+  currentStageId,
   lessonStatus,
   milestoneLabel,
+  publishedLessonGroups,
   roadmapEntries,
 } from '../components/pages/page-logic.ts';
 import { SiteFooter } from '../components/pages/SiteFooter.tsx';
 import { StageMini, StageMiniBranch } from '../components/pages/StageMini.tsx';
 import { Icon } from '../icons/Icon.tsx';
-import { homeAction, siteProgress } from '../lib/curriculum.ts';
+import { homeAction, siteProgress, type CompletedMap, type HomeAction } from '../lib/curriculum.ts';
 import { curriculum, ROADMAP_HREF } from '../lib/data.ts';
 import { useProgress } from '../progress/useProgress.ts';
 import './home.css';
 
 const MAIN_STAGE_COUNT = curriculum.stages.filter((stage) => !stage.optional).length;
-const PUBLISHED_LESSONS = curriculum.lessons.filter((lesson) => lesson.status === 'published');
+const PUBLISHED_LESSON_GROUPS = publishedLessonGroups(curriculum);
 
 const DIRECTIONS = [
   {
@@ -99,10 +102,29 @@ function CourseTrace() {
   );
 }
 
-function PublishedLessons() {
-  const { completed, lastVisited } = useProgress();
+interface PublishedLessonsProps {
+  action: HomeAction;
+  completed: CompletedMap;
+  lastVisited: string | undefined;
+}
+
+function PublishedLessons({ action, completed, lastVisited }: PublishedLessonsProps) {
+  const [opened, setOpened] = useState<ReadonlySet<string>>();
+  const defaultStage =
+    action.kind === 'start' || action.kind === 'continue' ? action.lesson.stage : undefined;
   const current = currentLessonId(curriculum, completed, lastVisited);
-  const statuses = PUBLISHED_LESSONS.map((lesson) => lessonStatus(lesson, completed, current));
+  const currentStage = currentStageId(action);
+
+  function setStageOpen(id: string, isOpen: boolean) {
+    setOpened((previous) => {
+      // 第一次手动开合时记下当前展开组，本次访问后续都按手动选择显示。
+      const next = new Set(previous ?? (defaultStage === undefined ? [] : [defaultStage]));
+      if (isOpen) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
+
   return (
     <section className="mll-home-lessons" aria-labelledby="mll-home-lessons-title">
       <div className="mll-home-lessons__inner">
@@ -111,12 +133,61 @@ function PublishedLessons() {
             已上线的课程
           </h2>
           <p className="mll-home-lessons__desc">
-            其余课程按阶段陆续上线，在学习路线里标为「编写中」。
+            按阶段展开课程。还在编写的课程可在学习路线里查看。
           </p>
         </div>
-        <div className="mll-home-lessons__card">
-          {PUBLISHED_LESSONS.length > 0 ? (
-            <LessonList lessons={PUBLISHED_LESSONS} statuses={statuses} />
+        <div className="mll-home-lessons__groups">
+          {PUBLISHED_LESSON_GROUPS.length > 0 ? (
+            PUBLISHED_LESSON_GROUPS.map(({ stage, lessons, total }) => {
+              const statuses = lessons.map((lesson) => lessonStatus(lesson, completed, current));
+              const done = statuses.filter((status) => status === 'done').length;
+              const count = `${done} / ${total}`;
+              const isOpen = opened?.has(stage.id) ?? stage.id === defaultStage;
+              const isCurrent = stage.id === currentStage;
+              return (
+                <details
+                  key={stage.id}
+                  className="mll-home-lessons__group"
+                  open={isOpen}
+                  suppressHydrationWarning
+                  ref={(details) => {
+                    // 浏览器可在 React 接管前开合，保留已经变更的 open 状态。
+                    if (details && details.open !== isOpen) setStageOpen(stage.id, details.open);
+                  }}
+                  onToggle={(event) => {
+                    const { open } = event.currentTarget;
+                    // React 同步默认展开组时也会有 toggle 事件。
+                    if (open !== isOpen) setStageOpen(stage.id, open);
+                  }}
+                >
+                  <summary
+                    className="mll-home-lessons__summary"
+                    aria-current={isCurrent ? 'step' : undefined}
+                  >
+                    <span className="mll-home-lessons__stage">
+                      {stage.optional ? `${stage.id} 组` : `阶段 ${stage.id}`}
+                    </span>
+                    <span className="mll-home-lessons__heading">
+                      <span className="mll-home-lessons__name">{stage.title}</span>
+                      {isCurrent && <span className="mll-home-lessons__current">当前</span>}
+                    </span>
+                    <span className="mll-home-lessons__count">
+                      <span className="mll-only-desktop">已完成 {count}</span>
+                      <span className="mll-only-mobile">
+                        <span className="mll-visually-hidden">已完成 </span>
+                        {count}
+                      </span>
+                    </span>
+                    <Icon className="mll-home-lessons__chevron" name="chevron-right" />
+                  </summary>
+                  <LessonList
+                    className="mll-home-lessons__list"
+                    lessons={lessons}
+                    statuses={statuses}
+                  />
+                </details>
+              );
+            })
           ) : (
             <p className="mll-home-lessons__empty">课程正在编写中，上线后会出现在这里。</p>
           )}
@@ -197,7 +268,7 @@ export default function HomePage() {
             <CourseTrace />
           </div>
         </div>
-        <PublishedLessons />
+        <PublishedLessons action={action} completed={completed} lastVisited={lastVisited} />
       </main>
       <SiteFooter />
     </div>

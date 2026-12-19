@@ -1,0 +1,245 @@
+---
+lesson: '8.15'
+language: rust
+goals:
+  - 说清 Serde 和 SQLite 各自在会话存储里处理什么
+  - 写出核对结果的 JSON 往返转换，并保留解码错误
+  - 写出 SQLite 的增量迁移和按会话读写的 SQLx 存储层
+  - 判断一批写入何时回滚，以及另一条连接何时能读到它
+prerequisites:
+  - '8.5'
+  - '8.11'
+  - '8.12'
+---
+
+## 为什么需要
+
+昨天核对差旅报销时，系统用的是 `travel/expense-policy` v1，每晚 500 元。今天制度换成 v2，每晚 650 元。服务重开后再看昨天的会话，历史结果仍应显示 500 元。财务库 `finance` 里也有一份叫 `expense-policy` 的文档，只存文档名会把两份制度混在一起。
+
+运行 `pnpm lesson demo 8.15`，第 2 幕关闭连接池、打开同一个 SQLite 文件，仍能读回当时的库、文档、版本和金额。出差 B 是另一份会话，它的记录数保持为 0。
+
+```text title="运行输出（节选）"
+第 2 幕 · 关掉连接池，再打开同一个文件
+travel/expense-policy v1：每晚 500 元
+travel/expense-policy v2：每晚 650 元
+出差 B 的核对记录：0 条
+```
+
+本课做一个会话存储层。调用者传入会话 ID 和核对记录，存储层负责转换、查询和提交。8.17 实战也用 SQLite 保存数据，数据库客户端选用同步的 `rusqlite`，把查询和事务放到 `spawn_blocking` 里执行。本课用 SQLx 的异步接口来展示相同的持久化和事务边界。
+
+## 原理
+
+<Figure
+  name="stage-8/8-15-serde-database/check-storage"
+  caption="图 1　从 Rust 值到数据库记录"
+  alt="PolicyCheck 经过 Serde 编码得到 JSON 文本，SQLx 把文本绑定到 SQL 并写入 SQLite 文件。表中的会话 ID 和序号定位一条结果。"
+/>
+
+### JSON 解码要检查结构
+
+序列化是把内存里的值转成能保存或传输的表示。本课用 JSON。Serde 根据 `derive` 生成类型的读写能力，`serde_json` 负责把这些值写成 JSON 文本、再从 JSON 文本读回来。这个分工像 TypeScript 类型配上运行时校验器及 JSON 编解码。在 JS 里，`JSON.parse` 能读出缺字段的 `{}`。Rust 里，`serde_json::from_str` 已经知道目标是 `PolicyCheck`，缺了必填字段就返回 `Err`。
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/solution/src/main.rs" lines="52-62"
+```
+
+```text title="运行输出（节选）"
+{"library":"travel","document":"expense-policy","version":"v1","nightly_limit":500}
+还原成原值：true
+拒绝缺字段的 JSON：true
+```
+
+`encode_check` 借用结构体，生成一份调用者拥有的 `String`。解码只借用输入 `&str`，返回的结构体拥有自己的 `String` 字段。输入的 JSON 字符串被释放后，调用者依然能用已经解码的值。这里检查字段形式和类型，例如上限必须能存进 `u32`，制度真实生效日期仍由业务逻辑判断。
+
+### SQLite 文件要按版本升级
+
+SQLite 在进程里打开数据库文件，连接池负责借出和复用多个连接。关闭连接池会释放连接，文件里已经提交的数据还能重新读。示例给每次运行新建临时目录，程序完成后清理掉；实际应用会把文件放在长期保存的路径。
+
+迁移是一组带编号的数据库结构变更。第 1 版先创建 `sessions`，保存会话 ID 和标题。第 2 版再创建 `session_checks`，给旧会话增加保存核对记录的地方。SQLx 把执行成功的迁移版本和校验和写入 `_sqlx_migrations`。空文件要按顺序应用两份，已完成第 1 版的文件只补第 2 版，旧标题继续保留。
+
+```sql file="../../../../lessons/stage-8/8-15-serde-database/solution/migrations/0001_sessions.sql" lines="1-4"
+```
+
+会话 ID 和序号作为独立的列，给查询、顺序和唯一性提供依据。详细核对结果放进 `payload`，保留该次回答依据的完整快照。类似 React 列表中的 `key`，序号在同一份会话里唯一。SQLite 的联合主键把这项范围限制变成数据库能执行的规则。两个会话都能用序号 1。
+
+### 一批写入有同一个提交点
+
+把第 3 幕想成一次保存里追加两行。逐条执行并让 SQLite 自动提交时，第一行成功就已经持久化。第二行撞上已有序号并返回错误，第一行仍会留在文件里。事务把整批写入放到一个提交边界内，后面的写入失败时，可以把这一批已经做的修改一起撤销。
+
+第 4 幕单独打开两条连接。写连接在事务里追加一行，读连接在提交前后各查询一次。这里使用默认隔离行为，两条连接各自使用独立缓存，读连接每次发出单次查询，能看出可见性的变化。会话之间按 ID 筛选，事务可见性则由数据库控制，两者解决的是不同的问题。
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/solution/src/main.rs" lines="20-48"
+```
+
+```text title="运行输出（节选）"
+提交前，另一连接看到 0 条
+提交后，另一连接看到 1 条
+```
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 8.15`，得到 `workspace/8.15/`。起始代码配好了依赖、连库、建会话和读取会话标题的函数。它能运行，判题通过 0 条。每步改完回到仓库根目录运行 `pnpm lesson test 8.15` 判题，再用 `pnpm lesson demo 8.15 --mine` 看本步的输出。
+
+首次编译需要 Cargo 能获取锁文件里的依赖，也需要可用的 C 编译工具链，因为 SQLite 源码随依赖一起编译。依赖缓存好后可以离线构建。运行和判题由 SQLite 创建临时数据库文件，全程只用本机文件，无需安装数据库服务、`sqlx-cli` 或配置 `DATABASE_URL`。
+
+### 第 1 步 · 接通 JSON 往返
+
+打开 `src/lib.rs`，在文件顶部两组现有 `use` 之间加上 Serde 的导入。
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step1/src/lib.rs" lines="1-4"
+```
+
+用下面的代码替换 `PolicyCheck`（连同 `derive`）和紧随其后的 `encode_check`、`decode_check`。把 `serde_json::Result` 原样传回，让调用者能处理语法或字段类型错误。返回类型给了 `from_str` 推断目标类型的依据。
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step1/src/lib.rs" lines="8-22"
+```
+
+判题应通过 **2/7**。示例第 1 幕能打印出核对字段和两个 `true`，第 2 幕还读不到核对记录。
+
+### 第 2 步 · 升级表结构并读写 SQLite
+
+在 `migrations/0001_sessions.sql` 旁新增 `migrations/0002_session_checks.sql`。保留原来的第 1 版文件。外键是「这条记录属于已存在的会话」的数据库约束，起始代码在 SQLx 的连接选项里已经开启了检查。
+
+```sql file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/migrations/0002_session_checks.sql" lines="1-6"
+```
+
+`SessionStore::open` 在返回连接池前执行 `sqlx::migrate!().run(&pool)`。宏编译时读取 `migrations/` 并把迁移放进程序，`run` 打开数据库后才执行待应用的 SQL。项目根的 `build.rs` 已经告诉 Cargo 在迁移目录变化时重新构建。
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="34-43"
+```
+
+在同一个 `impl SessionStore` 中，替换 `checks` 和 `append` 两个函数。`checks` 把每行的两列读成 `(i64, String)`，按序号排列，再解码成 `ReviewEntry`。`fetch_all` 返回的行由调用者拥有，`into_iter` 取出每行的序号和字符串。在 `map` 里返回 `Result`，末尾的 `collect` 会在任何一条解码失败时交回错误。
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="62-77"
+```
+
+`append` 只借用传进来的记录切片。`bind` 把值交给 SQL 的 `?` 占位符，顺序与列一致。会话 ID 里的引号会按原样保存。`query(...)` 是运行时查询，表名或列名写错时在执行时返回错误。`query!(...)` 是 SQLx 的另一套编译期查询检查接口，本课专注于运行时查询和嵌入迁移。
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="79-89"
+```
+
+判题应通过 **6/7**。第 2 幕读回两条历史结果。第 3 幕先写入新的财务库记录，再碰到重复序号。`拒绝重复序号` 是 `true`，出差 A 却剩下了 3 条。
+
+### 第 3 步 · 让整批一起提交
+
+再替换 `src/lib.rs` 里的 `append`。在循环外开启事务，在末尾提交，循环里的每条语句都使用这次事务所持有的连接。`&mut *tx` 先通过事务取到里面的连接，再为这条查询借用该连接。执行第二条语句出错时，`?` 让函数提前返回。此时事务没有提交，SQLx 在事务离开作用域时启动回滚。
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/solution/src/lib.rs" lines="79-91"
+```
+
+判题应通过 **7/7**。第 3 幕仍然报告冲突，这次原有两条继续保留，批次里的新记录也被撤销。
+
+```text title="运行输出（节选）"
+第 3 幕 · 第二条冲突后的批次结果
+拒绝重复序号：true
+出差 A 剩下 2 条
+```
+
+## 常见错误
+
+### 明明少了制度版本，解码却成功了
+
+用 `#[serde(default)]` 给 `version` 填空字符串，会让缺字段的 JSON 通过。保留必填的 `String`，把解码错误传给调用者。判题会逐个省略四个必填字段，也会传入类型错误和语法错误的输入。
+
+### 旧会话升级后没有核对记录表
+
+只保留第 1 版 SQL 时，读取旧标题仍然成功。判题会准备一份已经执行迁移 1 的数据库，检查升级结果和新表。把第 2 版放在同一目录，保留第 1 版的内容，重开时让 SQLx 补齐版本。
+
+### 出差 B 查到了出差 A 的结果
+
+去掉查询里的会话过滤就会混读。保留 `WHERE session_id = ?`，再绑定本次查询的会话 ID。判题给不同会话写入相同序号，也会检查只差大小写的两个 ID（如 `Trip` 和 `trip`）能否各自读回自己的结果。
+
+### 没有会话也能写入核对记录
+
+通过 `foreign_keys(false)` 关闭检查后，表里的外键约束无法挡住孤立行。对存储连接启用检查。判题先确认合法会话可写，再尝试给不存在的会话写入。
+
+### 写入返回错误，刷新后仍多出一条
+
+第 2 步就能看到这个现象。每条插入单独提交，第二条失败时第一条已经生效。把两条插入放进同一个事务并统一提交。判题用另一条连接核对错误返回后的状态。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="老记录缺少必填字段 version。给 serde_json::from_str 的目标类型标为 PolicyCheck 后，解析会怎样？"
+  options={['返回错误', '把版本变成空字符串', '根据当前制度填成 v2', '变成没有版本的 PolicyCheck']}
+  answer={1}
+  explanation="目标结构要求 version。没有显式设置默认值时，缺少必填字段会返回 Err。编解码库也不知道当前生效的是哪份制度。"
+/>
+
+<Quiz
+  type="single"
+  question="一个 SQLite 文件已经完成迁移 1，里边有一条旧会话。新增迁移 2 后用 SQLx 重开，会发生什么？"
+  options={['从头创建数据库文件', '保留旧行，应用迁移 2', '重新执行两个版本的 SQL', '只读取已有表，跳过新版本']}
+  answer={2}
+  explanation="SQLx 根据已成功执行的版本补做迁移 2，旧会话仍在 sessions。重复执行迁移 1 会尝试创建一个已存在的表。"
+/>
+
+<Quiz
+  type="single"
+  question="甲、乙两个会话各有一条序号 1 的核对记录。用 (session_id, seq) 做主键会怎样？"
+  options={['第二条会因为序号 1 已经存在而失败', '第二条会覆盖原有的序号 1', '两条都能保存', '要把序号改成唯一的会话标题']}
+  answer={3}
+  explanation="唯一性约束作用于整对值。只有会话 ID 和序号同时相同才冲突，两个会话可以各自从 1 开始。"
+/>
+
+<Quiz
+  type="single"
+  question="写连接插入一条记录后还没提交。默认设置下，另一条连接开始一次新的查询，会看到什么？"
+  options={['只有尚未提交的新行', '已提交的行加上事务的新行', '同一进程意味着可以读到所有行', '看不到新行']}
+  answer={4}
+  explanation="提交前，这条新行对另一条连接不可见。两条连接处在同一个进程也不会因此共享未提交的数据。"
+/>
+
+<Quiz
+  type="single"
+  question="先执行第一条 INSERT，然后第二条因主键重复而失败。哪种做法能使这次保存的两条数据都不落库？"
+  options={['用同一个事务写完再提交', '每条执行后立即提交，末尾统一返回错误', '等待两条插入任务都结束再返回', '在出错时重试第二条语句']}
+  answer={1}
+  explanation="两条语句在同一个尚未提交的事务中时，回滚能撤销第一条。等待任务或者统一返回错误都无法撤销已经提交的写入。"
+/>
+
+<Quiz
+  type="single"
+  question="会话 ID 的值是 “杭州'一”。怎样让 SQL 按原样查找它？"
+  options={['先去掉单引号再查询', '把它作为值绑定到 ? 上', '在业务端给 ID 两头再加引号', '把 ID 写进迁移文件再构建']}
+  answer={2}
+  explanation="SQLx 将参数值与 SQL 语法分开处理。删除原来的引号会改变 ID，查找的是另一条记录。"
+/>
+
+## 练习
+
+判题会检查以下 7 条要求。
+
+- 把制度核对结果序列化为 JSON，再还原制度库、文档、版本和每晚上限
+- 拒绝语法错误、缺少必填字段或字段类型错误的 JSON
+- 在已迁移到第 1 版的数据库上应用第 2 版迁移，保留会话标题
+- 关闭并重开同一 SQLite 文件后，按序号读回核对记录，遇到损坏的记录时返回错误
+- 按会话隔离核对记录，允许不同会话使用相同序号
+- 给不存在的会话追加核对记录时返回错误
+- 一批中的第二条记录发生主键冲突时回滚整批，保留此前提交的记录
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.15" />
+
+<Command step={2} title="判题" command="pnpm lesson test 8.15" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 8.15" />
+
+## 小结
+
+- Serde 按 Rust 的字段定义编解码，错误由 `Result` 表达。核对快照保存库、文档、版本和当时金额。
+- SQLx 在打开 SQLite 文件后补跑新迁移。查询绑定值、按会话 ID 筛选、按序号排序。
+- 一批写入共用一个事务，全部成功才提交。另一条连接看不到中间写入。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'Serde：用 derive 生成序列化和反序列化实现', href: 'https://serde.rs/derive.html' },
+    { title: 'serde_json：from_str 的返回和错误', href: 'https://docs.rs/serde_json/latest/serde_json/fn.from_str.html#errors' },
+    { title: 'SQLx：migrate!、迁移目录和重新编译', href: 'https://docs.rs/sqlx/latest/sqlx/macro.migrate.html' },
+    { title: 'SQLx：query 与参数绑定', href: 'https://docs.rs/sqlx/latest/sqlx/fn.query.html' },
+    { title: 'SQLx：事务的提交、回滚和 Drop', href: 'https://docs.rs/sqlx/latest/sqlx/struct.Transaction.html' },
+    { title: 'SQLite：不同连接之间的隔离', href: 'https://sqlite.org/isolation.html' },
+    { title: 'SQLite：开启外键检查', href: 'https://sqlite.org/foreignkeys.html#fk_enable' }
+  ]}
+/>

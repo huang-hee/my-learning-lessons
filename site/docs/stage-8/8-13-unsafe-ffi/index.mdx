@@ -1,0 +1,254 @@
+---
+lesson: '8.13'
+language: rust
+goals:
+  - 说清为什么 Node 加载 Rust 原生模块要经过 FFI
+  - 判断把外部指针变成 Rust 切片需要满足哪些条件
+  - 写出只在一次调用内借用外部字节的查询入口
+  - 判断传入的字节应返回金额还是 JavaScript 错误
+prerequisites:
+  - '8.2'
+  - '8.5'
+  - '8.9'
+  - '8.10'
+---
+
+## 为什么需要
+
+差旅核对工具要同时读旧版和新版住宿标准。应用已经用 Node 写好了，制度查询逻辑在 Rust 里。怎样让 Node 直接调用这份 Rust 代码？
+
+<Command step={1} title="运行 Node 原生模块示例" command="pnpm lesson demo 8.13" />
+
+```text title="运行输出"
+① 精确匹配资料库、文档与版本
+travel/expense-policy@v1 => 500 元/晚
+travel/expense-policy@v2 => 650 元/晚
+finance/expense-policy@v2 => 900 元/晚
+② 验证原始字节
+坏 UTF-8 => ERR_POLICY_UTF8
+65 字节 => ERR_POLICY_TOO_LONG
+未知版本 => ERR_POLICY_UNKNOWN
+③ 使用视图并继续调用
+只读中间这段 => 650 元/晚
+共享缓冲区 => ERR_POLICY_ARGUMENT
+```
+
+制度键由「库名 / 文档名 @ 版本」组成。财务库的 900 元是本课单独准备的模拟记录，用来观察同名、同版本的文档在不同库里能查到不同结果。差旅库 v1 和 v2 分别是每晚 500 元和 650 元。后面 [8.18](../8-18-tauri-commands/) 会让前端通过 Tauri 命令访问 Rust 的本地能力，两节课都要约定跨语言边界的输入、输出和所有权。
+
+加载脚本调用 Cargo 生成动态库，再把它复制为 Node 可加载的 `.node` 文件。ES 模块用 `createRequire()` 得到支持加载原生扩展的函数，再从 `.node` 取出 `lookupLimit`，查询随后在同一个 Node 进程里执行。安装好课程要求的 Node 和 Rust 工具链后，用系统提供给 Rust 的链接器即可构建。脚本无需额外安装 npm 包、Rust crate 或全局构建工具。
+
+<Note>本课的原生构建脚本支持 macOS 和 Linux。请用和 Node 进程同架构的 Rust 工具链。可以在仓库根目录运行课程命令，也可以在 `workspace/8.13` 里运行 `node demo.mjs`，脚本会先构建再加载模块。</Note>
+
+## 原理
+
+### JavaScript 怎么找到 Rust 函数
+
+```js file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/demo.mjs" lines="1-5"
+```
+
+用过 React 项目的 npm 包时，`require()` 通常加载另一个 JavaScript 模块。这里加载的是平台编译出来的动态库。Node 加载 `.node` 时要能找到固定名称的注册函数。这个注册函数给导出对象挂上 `lookupLimit`，调用它才进入 Rust 回调。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" region="node-register"
+```
+
+FFI（外部函数接口）让不同语言编译出来的程序可以互相调用。它们需要共用一套 ABI（二进制调用约定），比如参数怎么传、函数怎么返回。Node-API 是 Node 提供的 C 接口。Rust 用 `extern "C"` 声明和实现采用这种约定的函数，用 `#[unsafe(no_mangle)]` 保留 Node 要找的入口名称。Rust 编译器按声明生成调用代码，声明里的参数和返回值需要与 Node-API 一致。
+
+`Env`、`Value` 这些指针在这里用作句柄。句柄像一张号码牌，Rust 把它传回 Node-API，由 Node 找到对应的 JS 环境或 JS 值。要读某个字节，就把视图的句柄和下标交给 Node-API。
+
+查询金额这件事可以全用安全 Rust。注册与调用的声明、借用外部内存的代码要履行编译器无法验证的约定。
+
+### 为什么传字节，还要先检查视图
+
+Node 的 `Buffer` 是一种 `Uint8Array`。它可能只覆盖一个更大缓冲区的中间一段。上面的「只读中间这段」正是这种情况。
+
+```js file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/demo.mjs" lines="29-32"
+```
+
+`napi_get_typedarray_info` 成功时能给出元素类型、元素数量、底层缓冲区等信息。本课只取元数据，确认元素类型为 `Uint8Array` 后，元素数就是字节数。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" region="node-view"
+```
+
+先拒绝 `SharedArrayBuffer`。它可能被其他线程同时改动，分开读几个字节时，就可能拼出一份从未完整存在过的制度键。普通 `ArrayBuffer` 不会被其他 JS 线程共享写入。
+
+即使缓冲区没有被共享，Node 里也可以用 `Buffer.allocUnsafe()` 获得未填充的内存。要用 Rust 的 `&[u8]` 直接借用，还需要证实每个字节都已初始化，本课的 Node 入口没有这个保证。所以检查长度后，用 Node-API 按视图下标读元素，再把得到的数字填入 Rust 自己的数组。最多读 64 个字节。视图下标从 0 开始，不需要手动计算底层缓冲区的偏移。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" region="node-copy"
+```
+
+本课把填好的数组的地址和长度交给 `lookup_raw`，用它演练怎样把一段满足条件的原始内存封装成安全的查询。其他原生接口可以复用这个入口，只要调用方能保证相同的内存条件。
+
+<Figure
+  name="stage-8/8-13-unsafe-ffi/native-boundary"
+  alt="从上到下三层。Node 持有 Uint8Array。FFI 边界检查元素类型、缓冲区和长度，将视图内的字节复制到 Rust 自有数组，再临时借用它。安全 Rust 验证 UTF-8 和制度键。原生调用向 Node 返回金额或抛出异常。"
+  caption="图 1　Node 持有输入，Rust 查询读取自己的字节副本"
+/>
+
+### 从原始地址到切片，再到字符串
+
+在 [8.2](../8-2-ownership-borrowing/) 里，借用 Rust 拥有的数据时，编译器已经知道它从哪儿来、至少活到什么时候。外部接口如果只给 Rust 一个地址和一个数字，编译器没法从这两个值推断接下来有这么多字节能读。
+
+`unsafe` 标出由代码负责满足的安全条件。用 `from_raw_parts` 造切片时，地址要非空且对齐，读取范围要连续、已初始化、处于同一次分配中，借用时始终有效、不会被改写。本课读取的是 `u8`，对齐要求为 1。长度限制为 64 字节之后，也能满足切片最大尺寸的要求。
+
+空输入单独传安全的 `&[]`。Rust 的 `from_raw_parts` 即使长度为 0 也要求地址非空且对齐，外部接口可能用空地址表示没有字节。非零长度但地址为空时直接报错。非空地址是否真的可读，仍要由提供地址的调用方保证。这里调用方握有已经填好的 Rust 数组，由它保证字节有效。
+
+`&[u8]` 可以包含任意字节，`&str` 要求合法 UTF-8。JS 的 `Buffer.toString('utf8')` 遇到坏字节会产生替换字符。这里传原始字节，由安全函数 `std::str::from_utf8` 检查并报告失败。成功时它给出借用的 `&str`，不用复制制度键。
+
+### 谁管理字节，谁把失败交回 Node
+
+Node 管理输入，Rust 管理副本。借用期间只查制度，返回独立的 `u32` 或错误枚举。退出 `lookup_raw` 时，切片和从它借出的字符串都用完了。`query_view` 把结果交回 Node 回调时，局部数组的作用域已经结束。回调再把金额创建为 JS 数字，或者把错误翻译成带 `code` 的 JS 异常。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" region="node-callback"
+```
+
+可预期失败用 [8.5](../8-5-error-handling/) 的 `Result`。原生回调还在边界内用 `catch_unwind` 捕获会展开的 Rust panic。让这种 panic 从 `extern "C"` 回调穿出去可能终止进程。捕获展开式 panic 后，回调抛出 `ERR_POLICY_NATIVE`。`catch_unwind` 无法捕获配置为直接终止进程的 panic，也无法修复无效指针造成的未定义行为。
+
+## 动手写
+
+<Command step={2} title="开始练习" command="pnpm lesson start 8.13" />
+
+<Command step={3} title="判题" command="pnpm lesson test 8.13" />
+
+在仓库根目录启动练习后，修改 `workspace/8.13/src/lib.rs`。起始代码能编译和加载到 Node，查询统一返回找不到制度，8 条中只满足「未知或不完整的制度键返回找不到制度」。`src/node.rs` 的注册、取参数和 JS 错误转换已经写好。三步都只需要替换 `src/lib.rs` 中指定的函数。
+
+### 第 1 步：按完整制度键查金额
+
+把占位的 `lookup_limit` 整个替换成下面的函数。它先把能解码的字节借成 `&str`，再精确匹配完整的键。比如在 `travel/expense-policy@v2` 末尾多加一个空格，或把库名改成 `Travel`，都返回 `UnknownPolicy`。这一步先接通有效制度，坏字节暂时也走未知制度的分支。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step1/src/lib.rs" region="lookup-limit"
+```
+
+在 `workspace/8.13` 运行 `cargo run --locked --quiet`，用安全的 Rust 入口验证已经写好的查询。
+
+```text title="运行输出"
+travel/expense-policy@v1 => 500 元/晚
+travel/expense-policy@v2 => 650 元/晚
+finance/expense-policy@v2 => 900 元/晚
+```
+
+回仓库根目录判题，满足 **3 / 8**。现在能区分差旅版本、区分财务库，也能拒绝未知的库、文档或版本。
+
+### 第 2 步：分别报告长度和编码错误
+
+再替换整个 `lookup_limit`。用文件开头给出的 `MAX_KEY_BYTES` 判断长度，先拒绝超过 64 字节的输入。然后用 `map_err` 把 UTF-8 错误变成 `PolicyError::InvalidUtf8`，把合法的字符串交给原来的匹配。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step2/src/lib.rs" region="lookup-limit"
+```
+
+22 个「差」占 66 字节，会得到长度错误。输入同时超长且包含坏字节时，也先返回 `TooLong`。判题满足 **5 / 8**，新增字节长度和 UTF-8 两条。此时 Node 还没接上这份查询，下一步补齐。
+
+### 第 3 步：把 Node 视图接到安全的查询函数
+
+把 `lookup_raw` 的文档注释和函数一起替换。保留 `# Safety` 段落，以后增加调用方时就能知道使用这个函数需要保证哪些事。代码先处理长输入、空输入或空地址，再把有效的地址和长度包成一个局部切片。Node 回调会经由这个入口调用前两步的 `lookup_limit`。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/lib.rs" region="lookup-raw"
+```
+
+`unsafe fn` 让调用方承担这个安全义务。函数内部用一个 `unsafe { ... }` 标明发生外部内存借用的那一行，紧贴的注释说明它为什么满足条件。
+
+回仓库根目录判题，满足 **8 / 8**。新增原始字节入口和两个 Node 原生调用的检查。下面的命令应看到与开头相同的三幕。直接运行 `cargo run --locked --quiet` 仍会调用同一个安全查询函数。
+
+<Command step={4} title="运行自己的 Node 原生模块" command="pnpm lesson demo 8.13 --mine" />
+
+## 常见错误
+
+<Callout type="warning" title="差旅 v1 和 v2 都返回 650">
+  只拿库名和文档名查询时，经常会取到当前版本。把版本也放进匹配条件，分别查 v1 和 v2 时，两个金额都要对。
+</Callout>
+
+<Callout type="warning" title="查询财务库也返回差旅库的上限">
+  键里遗漏库名时，同名同版本的文档会撞在一起。财务库和差旅库各自有一条 v2，用完整键分别匹配。
+</Callout>
+
+<Callout type="warning" title="坏字节只报找不到制度">
+  先宽容解码会把坏字节换成替换字符，后续查表只能返回未知制度。把 `Buffer.from([0xff])` 原样传入，Rust 才能返回 `ERR_POLICY_UTF8`。
+</Callout>
+
+<Callout type="warning" title="22 个中文字没有触发长度限制">
+  按字符数计数会漏掉多字节输入。查询的限制是 64 字节，`bytes.len()` 在解码前就能判断，超过时返回 `TooLong`。
+</Callout>
+
+<Callout type="warning" title="独立的 Buffer 查得到，截出来的视图却查不到">
+  把整个底层缓冲区传给查询，会把视图前后的字节也算进去。示例的输入两端有 `!` 和 `?`，只有中间的视图才是制度键。按视图的下标读即可。
+</Callout>
+
+<Callout type="warning" title="普通字节视图能用，共享视图也被放进了查询">
+  另一条线程可能修改共享字节。原生入口拿到视图后还要确认底层是普通的 `ArrayBuffer`。判题传入同样内容的共享视图时，应收到 `ERR_POLICY_ARGUMENT`。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="把 Cargo 产出的动态库复制成 .node 后，Node 通过什么找到原生模块的初始化入口？"
+  options={['通过 Cargo.toml 的 package.name 生成 JavaScript 属性', '在动态库里查找规定名称的注册函数', '把每个 Rust pub 函数自动加入 exports', '从 Node 调用方的文件名推断初始化函数名']}
+  answer={2}
+  explanation="Node 查找原生模块的注册入口，注册函数才把 lookupLimit 挂到 exports。Rust 的 pub 只控制 Rust 代码中的可见性，无法替代原生模块的注册。"
+/>
+
+<Quiz
+  type="single"
+  question="Buffer 中有两端带 ! 和 ? 的制度键，传入 buffer.subarray(1, -1)。查询要读哪一段？"
+  options={['从底层分配的首地址开始的完整内存', '从 Buffer 的首地址开始，读取视图的长度', '先对视图下标加上底层缓冲区的偏移', '从视图下标 0 开始，读到视图末尾']}
+  answer={4}
+  explanation="视图下标 0 指向第一个可见字节，Uint8Array 的元素数就是字节数。再加一次偏移会跳过制度键开头的一段。"
+/>
+
+<Quiz
+  type="single"
+  question="外部 API 传入空指针和 0 长度，Rust 查询入口怎么处理这个空输入？"
+  options={['直接传安全的 &[] 给查询函数', '用空指针和 0 长度调用 from_raw_parts', '把空指针当作结尾字节并继续解码', '返回一个带静态生命周期的外部切片']}
+  answer={1}
+  explanation="零长度也不能拿空指针创建 Rust 切片。安全的 &[] 已经能表达没有字节，可以直接用来查询。"
+/>
+
+<Quiz
+  type="single"
+  question="把 Buffer.from([0xff]) 原样传入本课的原生函数，会得到什么？"
+  options={['丢弃坏字节后按空制度键查找', '把 255 当作制度的住宿上限返回', '带 ERR_POLICY_UTF8 的异常', '自动补上替换字符并查出默认制度']}
+  answer={3}
+  explanation="输入长度合法，Rust 接着严格验证 UTF-8。只有先在 JS 里进行宽容解码，才会把坏字节替换成可用的字符。"
+/>
+
+<Quiz
+  type="single"
+  question="用 Node worker 共享了一个 SharedArrayBuffer，Rust 入口为什么拒绝它的 Uint8Array 视图？"
+  options={['读取字节期间，另一个线程可能改动制度键', 'SharedArrayBuffer 的视图每个元素占两个字节', 'Node 收到这种视图会立刻把它从原缓冲区分离', '只读 Rust 切片需要把整个底层缓冲区复制成字符串']}
+  answer={1}
+  explanation="读几个字节的过程中，别的 worker 可能改写同一段内存，查询就可能拼出半新半旧的一串字节。"
+/>
+
+<Quiz
+  type="single"
+  question="正常的查询可能遇到未知版本，可以直接在原生回调里 unwrap() 查找结果吗？"
+  options={['可以，JavaScript 的 try/catch 会自然接住 Rust panic', '可以，只要所有 Node-API 函数都返回成功状态', '可以，声明 extern C 的函数会自动转发所有错误', '应处理 Result，再把未知版本转成 JS 异常']}
+  answer={4}
+  explanation="未知版本是可预期的查找结果，应用应该让 JavaScript 收到可识别的错误码。Rust 的 panic 和 JS 异常跨边界时需要显式处理。"
+/>
+
+## 练习
+
+在 `workspace/8.13/src/lib.rs` 实现 `lookup_limit` 和 `lookup_raw`。判题会检查 8 条要求。
+
+- 用库名、文档名和版本查到差旅制度的两个住宿上限
+- 同名文档和同版本在财务库里返回财务库的上限
+- 未知或不完整的制度键返回找不到制度
+- 无效 UTF-8 返回编码错误，合法多字节内容仍能参与查询
+- 制度键允许 64 字节，超过 64 字节返回长度错误
+- 原始字节入口处理空输入、空指针和超长输入，并且只借用给定长度的字节
+- Node 能加载原生模块并查询两个版本、同名文档及偏移字节视图
+- Node 能区分无效参数、编码错误、超长和未知制度，出错后还能继续调用
+
+## 小结
+
+- FFI 让 Node 和 Rust 按同一套二进制约定互相调用。固定名称的入口负责注册能从 JavaScript 调用的函数。
+- 把指针变成切片前，先检查类型、长度和空值，逐条确认调用方提供的内存保证。借用结束后，原生回调只返回金额或异常。
+- 安全 Rust 函数负责 UTF-8 验证和制度查找。命令行和 Node 共用同一份实现。
+
+## 延伸阅读
+
+- [Node-API：导出模块和函数](https://nodejs.org/api/n-api.html#module-registration)
+- [Node-API：读取 TypedArray 视图](https://nodejs.org/api/n-api.html#napi_get_typedarray_info)
+- [Rust 标准库：from_raw_parts 的安全要求](https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html#safety)
+- [Rust 标准库：catch_unwind](https://doc.rust-lang.org/std/panic/fn.catch_unwind.html)
+- [Rust Edition Guide：unsafe 属性](https://doc.rust-lang.org/edition-guide/rust-2024/unsafe-attributes.html)

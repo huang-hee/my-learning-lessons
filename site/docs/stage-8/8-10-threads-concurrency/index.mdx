@@ -1,0 +1,273 @@
+---
+lesson: '8.10'
+language: rust
+goals:
+  - 说清工作线程何时执行，以及接收方如何知道一批消息已经收完
+  - 判断一个值能否移到另一个线程，或者借给多个线程使用
+  - 写出按输入位置返回结果的双线程批量处理器
+  - 说清单条核对失败与工作线程 panic 对批次结果的影响
+prerequisites:
+  - '8.5'
+  - '8.7'
+  - '8.8'
+---
+
+## 为什么需要
+
+一批差旅申请共用同一套制度。每条申请可以单独核对。假设第 1 条申请查得慢，第 2 条先核对完，调用方仍需要把核对结果放回表格对应的那一行。第 1 条超额时，第 2 条也要继续核对。
+
+先在仓库根目录运行参考程序。
+
+```bash
+pnpm lesson demo 8.10
+```
+
+```text title="运行输出"
+第 1 幕 · 单条核对
+差旅 v1：Err(OverLimit { claimed: 540, limit: 500 })
+差旅 v2：Ok(650)
+第 2 幕 · 批量核对
+第 1 条：Err(OverLimit { claimed: 540, limit: 500 })
+第 2 条：Ok(650)
+第 3 条：Ok(450)
+```
+
+同样是 540 元，差旅库的 v1 查到每晚 500 元限额，v2 查到 650 元。第 3 条用财务库的同名制度，本课为它设定每晚 450 元的示例限额。整批输出保持输入顺序，单条失败留在原位。判题还会安排两条核对互相等对方到达，验证它们可以重叠进行。
+
+本节把批量核对分给两条线程。下一节 8.11 会处理并发网络请求，那时再看等待 I/O 的任务怎样让出执行机会。
+
+## 原理
+
+### 启动、传递、收尾
+
+线程是操作系统可以独立调度的一条执行路径。创建两条线程后，操作系统可以交替运行它们，也可以在多核上同时运行。像前端把计算搬到两个 Web Worker 一样，调用方发出工作后可以独立接收结果。把两个同步函数放进 `Promise.all` 则仍在调用它们的 JavaScript 线程上执行。Rust 的 scoped 线程还能安全地借用这批申请和核对函数，借用受 `thread::scope` 的边界约束。
+
+给每条申请保留原位置，然后按位置轮流分给工作线程 A 和 B。每条线程拿到一个 `Sender`，向同一个接收端发 `(位置, 结果)`。主线程先收完消息，再用 `join` 等每条线程结束，最后按位置排序。这个练习用固定分工，单条工作量差异大时，两边可能一边先空闲。
+
+<Figure
+  name="stage-8/8-10-threads-concurrency/thread-results"
+  caption="图 1　批量核对的分工、消息接收与线程回收"
+  alt="输入申请和核对函数借给两条工作线程。线程 A 核对位置零、二、四，线程 B 核对位置一、三、五。两条线程各自发送位置和结果到同一个通道。协调线程收完消息，再等待两条线程结束，按位置归位或返回批次错误。"
+/>
+
+### 通道空了和通道关了有何区别
+
+先复现一个看起来已经结束的通道。工作用的发送端已经释放，原始发送端仍在。示例用 `try_recv()` 观察状态，这样程序会立即打印结果。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/channel_close.rs" lines="1-13"
+```
+
+```bash
+rustc --edition=2024 lessons/stage-8/8-10-threads-concurrency/examples/channel_close.rs -o /tmp/mll-channel-close
+/tmp/mll-channel-close
+```
+
+```text title="运行输出"
+Ok("核对完成")
+原始发送端仍在：Err(Empty)
+发送端都已释放：Err(Disconnected)
+```
+
+`Empty` 表示现在没消息，手上还有发送端的人以后仍能发送。此时 `recv()` 会阻塞等待。所有发送端都释放后，已经入队的消息仍能读。消息读完后，接收迭代器才结束。处理器创建发送端副本后立刻 `drop(sender)`，让最后一条工作线程释放自己的副本时，接收端可以走到结尾。这里用的是不设队列容量上限的 `mpsc::channel`，两条工作线程共用一个接收端。
+
+### `Send` 与 `Sync` 检查什么
+
+用下面的命令编译两段示例。它们都会在工作线程这一侧报 `E0277`。
+
+```bash
+rustc --edition=2024 lessons/stage-8/8-10-threads-concurrency/examples/rc_send.rs
+rustc --edition=2024 lessons/stage-8/8-10-threads-concurrency/examples/refcell_sync.rs
+```
+
+第一段想把 `Rc` 的所有权送进另一个线程。克隆出来的 `Rc` 仍然一起维护同一个引用计数，计数本身无法安全地由多个线程更新，所以 Rust 拒绝交接。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/rc_send.rs" lines="1-7"
+```
+
+第二段的闭包只捕获了 `&RefCell<i32>`，连整个值都没有移动，仍然无法发送。如果允许多个线程持有这种引用，它们就可能同时更改同一份借用计数。`RefCell` 的运行时借用检查是为单线程设计的。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/refcell_sync.rs" lines="1-8"
+```
+
+- `T: Send` 表示可以把一个 `T` 的所有权跨线程交接。发送端和结果都要安全跨线程。
+- `T: Sync` 表示可以把 `&T` 跨线程发送，也就是 `&T: Send`。本课的每条线程只拿到核对函数的共享引用，所以对 `F` 加 `Sync` 即可。一个闭包捕获的值也会影响这个约束。
+
+单独把 `RefCell<u32>` 移到工作线程可以通过，因为移动后调用方失去所有权。多个线程都要持有并访问可变化的数据时，可以配合第 8.8 节的 `Arc` 和 `Mutex`。前者共享所有权，后者控制每次由谁访问内部数据。示例中，工作线程持锁把限额从 500 改为 650，协调线程等待它结束后再持锁读出 650。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/safe_sharing.rs" lines="1-19"
+```
+
+```bash
+rustc --edition=2024 lessons/stage-8/8-10-threads-concurrency/examples/safe_sharing.rs -o /tmp/mll-safe-sharing
+/tmp/mll-safe-sharing
+```
+
+```text title="运行输出"
+移动所有权：500
+线程间共享：650
+```
+
+### 两层错误对应两种处理
+
+`Vec<CheckResult>` 中的 `Err` 是单条核对结果。它和 `Ok` 一样携带位置，其他申请继续处理。最外层的 `Err(BatchError::WorkerPanicked)` 来自线程异常终止，这条线程尚未处理的申请可能缺失，所以批次无法给出完整结果。
+
+在 panic 采用展开栈的情况下，协调线程调用 `join()` 时，如果工作线程发生了 panic，`join()` 会返回带有 panic 载荷的 `Err`。载荷是 panic 携带的值，例如一段错误消息。默认的 panic 提示仍可能写到标准错误。若为进程配置 `panic = "abort"`，进程会在 panic 时直接结束。编译器约束能防止数据竞争等内存安全问题，收不到消息、互相等待或顺序错位仍要靠设计与判题发现。
+
+## 动手写
+
+从仓库根目录生成练习目录。
+
+```bash
+pnpm lesson start 8.10
+pnpm lesson test 8.10
+```
+
+起始代码可运行，只通过 **1/7** 条。每步在 `workspace/8.10/src/lib.rs` 修改代码，回到仓库根目录用 `pnpm lesson test 8.10` 重跑。演示自己的代码用 `pnpm lesson demo 8.10 --mine`。
+
+### 第 1 步 · 实现单条核对
+
+替换 `check_claim` 函数。按库、文档、版本三项匹配限额。申请低于或等于限额可以通过，超额时返回申请金额和制度限额。未知库、文档或版本返回 `UnknownPolicy`。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-1/src/lib.rs" lines="22-38"
+```
+
+改完通过 **4/7** 条。运行演示时第 1 幕已正确，第 2 幕还只显示第 1 条。
+
+### 第 2 步 · 并行处理并收集带位置的结果
+
+在 `src/lib.rs` 最上面加入两个标准库导入。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="1"
+```
+
+用接下来两段连续代码替换 `process` 函数。第一段创建通道并启动线程。只有一条申请时启动一条，空批次无须启动。先 `enumerate` 记住原位置，再用 `skip(worker).step_by(2)` 轮流取申请。每个 `move` 闭包得到一份发送端、自己的起始位置和两份共享引用。若接收端已经丢弃，`send` 会失败，工作线程可以停止发送。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="42-60"
+```
+
+紧接着释放主线程手上的发送端，读取直到关闭。保存到 `Vec` 再按原位置排序。每个输入位置只调用一次核对函数，内容相同的两条申请也各核对一次。暂时用 `expect` 处理 `join()`，让线程异常可见。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="61-71"
+```
+
+改完通过 **6/7** 条。两幕演示都正常，判题里的模拟 panic 仍会从 `process` 向调用方传播。
+
+### 第 3 步 · 等所有线程结束再返回批次错误
+
+把 `process` 中调用 `worker.join().expect(...)` 的整个循环换成下面这一段。遇到 panic 时用布尔值记下来，循环继续等待其他线程。全部 `join` 之后再判断，有异常就返回 `WorkerPanicked`，否则仍按位置整理结果。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/solution/src/lib.rs" lines="64-72"
+```
+
+不要在第一个 `join()` 返回 `Err` 时就用 `?` 提前离开。离开时 `thread::scope` 会自动等待还没手动 `join()` 的工作线程。如果自动等待的线程也发生了 panic，`scope` 自己会 panic，调用方就收不到批次错误。
+
+改完通过 **7/7** 条。判题分别让一条工作线程 panic 和两条工作线程都发生 panic。前一种情况下，另一条核对完成后才返回批次错误。后一种情况下，调用方也应收到批次错误。
+
+## 常见错误
+
+### 批量输出一直不回来
+
+删除 `drop(sender)` 后跑判题可以复现。主线程手里还留着一个发送端，即使工作线程退出，接收迭代器仍等后续消息。在启动完线程后把主线程的发送端释放掉。上面的通道示例用 `Empty` 复现了这时的通道状态。
+
+### 这一条没等到另一条开始
+
+把 `join` 放进启动线程的循环可以复现，此时一条线程退出后才启动下一条。判题安排两条核对在回调里会合。先被启动的线程只能等到判题的等待上限。先收集线程句柄，再统一等待结束。
+
+### 排在后面的申请用了前面那一行的结果
+
+删除 `sort_by_key` 后跑判题可以看到错位。判题安排排在前面的申请晚一些完成，检查结果是否仍按输入顺序返回。两条工作线程向同一通道发送时，携带原始位置，收到后按位置整理。
+
+### 单个线程 panic 后，整次调用也 panic
+
+用第 2 步的 `join().expect(...)` 跑判题可以复现。它把工作线程的异常升级成了协调线程的 panic。两条工作线程都 panic 时，在第一个 `join()` 失败后用 `?` 提前返回，也会让 panic 传到调用方。逐条检查 `join` 的结果，并在循环后用批次错误告诉调用方核对未完整结束。
+
+### 借一下也被拒绝，编译器报 `E0277`
+
+编译前面的 `rc_send.rs` 和 `refcell_sync.rs` 可以复现。跨线程移动检查该值的 `Send`，跨线程共享引用检查被借用类型的 `Sync`。可以只借用线程安全的内容，或者把需要多线程访问的可变值放入合适的同步结构。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="两条工作线程都已结束，协调线程还持有原始 Sender。队列已经空了，接收迭代器接下来会怎样？"
+  options={['继续等待通道关闭或新消息', '马上返回 None，因为线程数归零', '再执行一次核对补一条消息', '抛出 panic，因为通道空了']}
+  answer={1}
+  explanation="接收迭代器只根据通道里的消息和发送端的存活状态决定是否退出。协调线程持有 Sender，所以还有发送消息的可能。工作线程都结束本身不会关闭通道。"
+/>
+
+<Quiz
+  type="single"
+  question="两条线程都捕获同一个核对闭包的共享引用。为什么闭包类型 F 要满足 Sync？"
+  options={['F 必须克隆为两个独立的闭包', 'F 必须能在两个线程间来回移动', '两个线程拿到的 &F 必须可以跨线程传递', '编译器会在每次执行闭包前自动加锁']}
+  answer={3}
+  explanation="这里跨线程的是 &F，Sync 表示 &F 可以安全跨线程传递。F 本身仍由 process 持有，克隆闭包无法解释共享引用的安全性。"
+/>
+
+<Quiz
+  type="single"
+  question="位置 1 总是比位置 0 先发送结果，调用方仍要按输入逐行填回表格。该怎么收集？"
+  options={['把消息按收到的顺序追加进结果列表', '每条消息带输入位置，按位置放回', '用到达时间为结果重新分配连续位置', '让接收端每次先消费上一条线程的结果']}
+  answer={2}
+  explanation="位置由输入决定。通道只承载两条线程发来的消息，追加得到的是收到消息的顺序，会把位置 1 的结果放到第一行。"
+/>
+
+<Quiz
+  type="single"
+  question="已经 join 的第一条工作线程返回 Err，第二条尚未 join。协调线程要如何处理？"
+  options={['立即返回已收到的所有部分结果', '再运行一次第一条线程重试它的申请', '对 Err 调用 expect，让主线程同样 panic', '保留异常记录，等待剩余线程后返回批次错误']}
+  answer={4}
+  explanation="join 的 Err 表示工作线程 panic。协调线程需要保留异常记录，等第二条工作线程也结束。返回部分结果会让调用方误以为没有返回的申请不存在。"
+/>
+
+<Quiz
+  type="single"
+  question="把一个只由当前函数持有的 RefCell<u32> 移入新线程，能通过编译吗？"
+  options={['能，新线程取得该值的所有权', '不能，RefCell 的值永远绑定创建它的线程', '能，move 会为 RefCell 自动加上互斥锁', '不能，只有把值复制成 Arc 才能跨线程']}
+  answer={1}
+  explanation="这里转移的是值本身，RefCell<u32> 可以跨线程移动。要多个线程共享同一个 RefCell 的引用才会触发 Sync 的问题，move 也不会替值加锁。"
+/>
+
+<Quiz
+  type="single"
+  question="一条申请超出制度限额，核对函数返回 Err(OverLimit)。另一条申请仍在处理中，整批最后怎样返回？"
+  options={['工作线程会自动退出并关闭所有发送端', '直接返回 WorkerPanicked，放弃余下申请', '继续完成批次，把 Err 留在原来的申请位置', '协调线程略过错误，只返回核对成功的申请']}
+  answer={3}
+  explanation="OverLimit 是一次完整的业务核对结果，通过通道和其他结果一起返回。它并没有使工作线程 panic，也不会使整批核对停止。"
+/>
+
+## 练习
+
+在 `workspace/8.10/src/lib.rs` 完成并行处理器。公开类型和函数签名已给出。输入带库、文档、版本和每晚申请金额，成功返回制度限额。本课示例规则使用差旅库 v1 的 500 元、v2 的 650 元和财务库 v1 的 450 元。批量核对使用至多两条工作线程，返回保持原顺序。
+
+在仓库根目录执行。
+
+```bash
+pnpm lesson start 8.10
+pnpm lesson test 8.10
+pnpm lesson demo 8.10 --mine
+```
+
+判题检查以下七条要求。
+
+- 差旅库 v1 每晚限额 500 元，v2 每晚限额 650 元，金额不超过限额时通过
+- 核对制度时同时区分库名、文档名和版本
+- 超额时返回申请金额和对应制度限额
+- 每条输入恰好核对一次，批量结果按输入顺序保留重复申请和单条核对错误
+- 批量核对至多使用两条工作线程，两条核对可以重叠进行
+- 工作线程 panic 时，等待所有工作线程结束后返回批次错误
+- 空批次直接返回空结果，且不调用核对函数
+
+## 小结
+
+- scoped 线程可以借用输入，`join` 等待工作线程结束并报告 panic。
+- 通道需要所有发送端都关闭且消息全部读完才结束接收。
+- `Send` 管跨线程的所有权交接，`Sync` 管共享引用能否安全跨线程。
+- 并行结果带上输入位置。单条错误留在批次的结果中，工作线程异常由批次统一报告。
+
+## 延伸阅读
+
+- [Rust 程序设计语言 · 使用线程同时运行代码](https://doc.rust-lang.org/book/ch16-01-threads.html)
+- [Rust 程序设计语言 · Send 与 Sync](https://doc.rust-lang.org/book/ch16-04-extensible-concurrency-sync-and-send.html)
+- [标准库 · thread::scope](https://doc.rust-lang.org/std/thread/fn.scope.html)
+- [标准库 · ScopedJoinHandle::join](https://doc.rust-lang.org/std/thread/struct.ScopedJoinHandle.html#method.join)
+- [标准库 · Receiver::recv](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv)

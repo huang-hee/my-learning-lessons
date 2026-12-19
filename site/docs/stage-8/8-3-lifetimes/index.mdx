@@ -1,0 +1,303 @@
+---
+lesson: '8.3'
+language: rust
+goals:
+  - 说清函数和结构体里的生命周期标注约束了哪些引用
+  - 写出从原始制度标识借用三个字段的零拷贝解析器
+  - 判断多个引用参数中，哪些输入需要活到结果最后一次使用
+  - 写出能处理中文、字段空白和非法分隔符的切片代码
+prerequisites:
+  - '8.2'
+---
+
+## 为什么需要
+
+差旅库的 `travel/expense-policy@v1` 规定住宿每晚最多 500 元，`v2` 提高到 650 元。财务库也有名为 `expense-policy` 的文档。回答「这晚住宿能报多少」之前，要先确认拿到了哪个库、哪篇文档、哪个版本。
+
+运行参考答案。留意最后一幕，筛选用的短字符串已经释放，选中的版本仍然能读。
+
+<Command title="查看参考答案" command="pnpm lesson demo 8.3" />
+
+```text title="运行输出"
+第 1 幕 · 解析制度身份
+travel/expense-policy/v1
+travel/expense-policy/v2
+finance/expense-policy/v2
+第 2 幕 · 空白和中文
+差旅/住宿标准/版本二
+拒绝空版本：true
+第 3 幕 · 短命的库名筛选
+筛选字符串已释放，所选版本：v2
+同名财务制度被筛掉：true
+```
+
+三个字段可以直接借用原字符串中的三个片段。这里的「零拷贝」是指解析字段时复用这些字节，组装返回值只需要保存切片。借用的代价是原数据必须活到这些片段用完。到 8.14 写 HTTP 服务时，读请求里的数据也要想清楚这件事。跨出原数据的有效范围还要继续用的内容，需要有所有者。
+
+## 原理
+
+### 一个输入，结果借用同一份数据
+
+8.2 里把字符串的一段借出来得到 `&str`。可以把它理解成「从哪个字节开始、总共看多少字节」。把这样的借用存到结构体里，要告诉编译器字段能有效多久。这个有效范围就叫生命周期。
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/starter/src/lib.rs" lines="1-6"
+```
+
+`<'a>` 声明一个生命周期参数，`&'a str` 表示每个字段都得在 `'a` 这段时间内有效。三个字段用了同一个名字，所以任何一次使用这个结果时，三份借用都能覆盖那次使用。标注是编译期约束，原字符串什么时候释放仍由所有权和代码的作用域决定。
+
+再看一个只返回文档名的函数：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/signatures.rs" lines="1-5"
+```
+
+这个函数只有 `record` 一个引用参数。Rust 的省略规则会把输出的 `&str` 关联到它。返回结构体时，`PolicyRef<'_>` 的 `'_` 也可以用同一规则推导。如果 `split_once` 找到分隔符，就返回原字符串两侧的切片。这里的 `?` 表示拿到 `Some` 就取出里面的值，拿到 `None` 就从当前函数返回 `None`。8.5 会用它传递带有原因的错误。
+
+在 JS 里，函数回传一个对象引用后，调用者只要还持有它，垃圾回收器就可以沿着引用找到那个对象。Rust 的这三个 `&str` 依赖原 `String` 的所有者留在有效范围内，编译器会检查后续使用是否越过这个范围。
+
+### 两个输入，先问结果可能借自谁
+
+`record_if_library` 同时接收制度标识和筛选库名。它比较库名，命中时把完整标识借回去。
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/signatures.rs" lines="7-14"
+```
+
+把 `record` 和输出都标成 `'a`，调用方即可在筛选值离开内部代码块后继续读标识。`filter: &str` 有自己的生命周期，只要在调用中足够长。课里的 `select_policy` 用同样的签名关系返回三个片段。
+
+<Figure name="stage-8/8-3-lifetimes/borrowing-from-record" alt="制度标识 record 供 PolicyRef 的三个字段直接借用。筛选值 filter 只参与库名比较，返回后可以先释放；结果最后一次读取之前，制度标识必须有效。" />
+
+如果函数可能返回两个输入中的任何一个，签名就要把两者都纳入约束。下面的 `choose_record` 先尝试主标识，主标识为空时返回备用标识：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/signatures.rs" lines="16-22"
+```
+
+这里的 `'a` 要同时落在两份借用都有效的范围里。两个字符串可以在不同的花括号里创建。编译器根据签名检查调用方，在同一次调用中选择两份输入都能覆盖的范围。
+
+从仓库根目录编译并运行示例，临时目录也供后面的错误示例使用：
+
+```bash
+lifetimes_demo="$(mktemp -d)"
+rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/signatures.rs -o "$lifetimes_demo/signatures"
+"$lifetimes_demo/signatures"
+```
+
+```text title="运行输出"
+筛选字符串释放之后：travel/expense-policy@v2
+取回备用标识：finance/expense-policy@v2
+标识中的文档名：expense-policy
+```
+
+### UTF-8 的切片位置以字节为单位
+
+`&str` 引用一段 UTF-8 字节。`差` 占前三个字节，`record[1..]` 从中间切开这个字，会触发 panic。后面的错误示例没有处理这个 panic，所以程序会退出。`get(1..)` 检查边界和范围，遇到这种情况返回 `None`。按 `/` 查找分隔符能直接得到有效的切片边界。
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/utf8_boundary.rs" lines="1-8"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/utf8_boundary.rs -o "$lifetimes_demo/utf8"
+"$lifetimes_demo/utf8"
+```
+
+```text title="运行输出"
+第一个字节后的片段：None
+按分隔符切：差旅 | 住宿标准@修订二
+```
+
+## 动手写
+
+从仓库根目录运行 `pnpm lesson start 8.3`。这节课只改 `workspace/8.3/src/lib.rs`。起始代码把整行当成每个字段，共通过 0 条。保留现成的 `PolicyRef` 和 `src/main.rs`，每一步都从仓库根目录运行 `pnpm lesson test 8.3`。
+
+### 第 1 步：沿两个分隔符借出字段
+
+完整替换 `parse_policy`。先按第一个斜杠拆成库和剩余部分，再在剩余部分里按第一个 `@` 拆成文档和版本。任意一次找不到分隔符就返回 `None`。把三个切片放进 `PolicyRef`，它们还指向原来的字节。
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/steps/step1/src/lib.rs" lines="8-17"
+```
+
+判题应通过 **3 / 8**。可以用 `pnpm lesson demo 8.3 --mine` 查看第 1 幕，三个标识应被拆成三个字段。
+
+### 第 2 步：去掉两端空白并拒绝非法格式
+
+再次完整替换 `parse_policy`。按 `库名/文档名@版本` 的顺序，各有一个 `/` 和一个 `@`。拆开后对每个字段用 `trim()`，得到去掉两端空白后的切片。字段内部的空格保留。去掉空白后为空，或者字段内还出现 `/` 或 `@`，都返回 `None`。把版本当作普通文本标识，所以 `v2` 和 `修订二` 都可以。
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/steps/step2/src/lib.rs" lines="8-27"
+```
+
+判题应通过 **6 / 8**。第 2 幕应打印出 `差旅/住宿标准/版本二`，并显示空版本已被拒绝。
+
+### 第 3 步：只返回库名匹配的制度
+
+完整替换 `select_policy`。先用 `parse_policy` 解析，`?` 会拒绝格式无效的标识。用解析后的库名和筛选值做精确比较，命中时直接返回解析结果。筛选值按传入文本比较，保留大小写和空白的差异。签名中只有 `record` 和输出共享 `'a`。
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/steps/step3/src/lib.rs" lines="29-37"
+```
+
+判题应通过 **8 / 8**。第 3 幕的内部代码块释放筛选值后，仍会打印 `v2`。生命周期标注只约束引用能用多久，返回一个一直有效的固定字符串也可能通过编译。判题会比较每个返回切片与原输入对应片段的起始地址和长度，即使两个字段恰好拼写一样，也能检查各自借自哪里。
+
+## 常见错误
+
+以下命令在仓库根目录运行。若换了终端，先执行 `lifetimes_demo="$(mktemp -d)"`。
+
+### 1. 函数多一个引用参数，突然报 E0106
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/ambiguous.rs" lines="1-8"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/ambiguous.rs -o "$lifetimes_demo/ambiguous"
+```
+
+```text title="运行输出（节选）"
+error[E0106]: missing lifetime specifier
+```
+
+签名里有两个各自独立的输入生命周期，省略规则无法确定输出关联哪一个。即使函数体只返回来自 `record` 的借用，省略规则也只看签名。按上面的 `record_if_library` 给 `record` 和返回切片标同一个 `'a`，调用者也能从接口读出这个关系。
+
+### 2. 两个库名的文字一样，返回筛选值时却报 E0621
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/borrowed_filter.rs" lines="1-8"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/borrowed_filter.rs -o "$lifetimes_demo/filter"
+```
+
+```text title="运行输出（节选）"
+error[E0621]: explicit lifetime required in the type of `filter`
+```
+
+`library == filter` 只说明两段文字的内容相等。返回 `Some(filter)` 会借用筛选值，签名却只保证标识有效。把命中分支改成返回 `Some(library)`，调用方就能先释放筛选值。
+
+### 3. 先复制字符串再借用，返回时却报 E0515
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/temporary_copy.rs" lines="1-6"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/temporary_copy.rs -o "$lifetimes_demo/copy"
+```
+
+```text title="运行输出（节选）"
+error[E0515]: cannot return value referencing local variable `owned`
+```
+
+`to_owned()` 创建了自己的字符串，`as_str()` 借到的是它的字节。函数结束就会释放局部字符串 `owned`。直接返回 `record.trim()`，借到的是调用方传进来的字符串。确实需要保留新分配的数据时，可以返回拥有它的 `String`。
+
+### 4. 内层解析成功，出块打印结果却报 E0597
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/owner_dropped.rs" lines="1-12"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/owner_dropped.rs -o "$lifetimes_demo/dropped"
+```
+
+```text title="运行输出（节选）"
+error[E0597]: `record` does not live long enough
+```
+
+内部代码块结束会释放 `record`，打印 `view` 还需要它的数据。把 `let record` 移到外层，像完整演示里的 `current` 一样活到输出结束。也可以在块内使用完借来的数据。
+
+### 5. 英文切片能跑，中文标识一输入就崩溃
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/utf8_boundary.rs" lines="1-4"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/utf8_boundary.rs -o "$lifetimes_demo/bad-utf8"
+"$lifetimes_demo/bad-utf8"
+```
+
+```text title="运行输出（节选）"
+start byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of string)
+```
+
+固定索引 `1` 落进了第一个字符的 UTF-8 编码。解析制度标识时用 `split_once` 找分隔符。如果索引来自调用方，可以用 `get` 把无效范围当作解析失败处理。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="函数签名是 `fn document(record: &str) -> Option<&str>`，里面返回从 record 找出的文档名。输出的借用和谁关联？"
+  options={['和 Option 临时值关联，返回后立即失效', '和输入 record 的借用关联', '和函数内部变量的作用域关联', '和整个程序的运行时长关联']}
+  answer={2}
+  explanation="只有一个输入引用时，省略规则会把输出关联到它。Option 只负责表达有值或无值，函数内部变量的作用域也无法为返回切片提供有效期。切片能用多久取决于调用方可以借用 record 多久。"
+/>
+
+<Quiz
+  type="single"
+  question="参数 record 在外层创建，筛选值 filter 在内层创建。哪个签名允许 filter 离开内层后继续使用解析结果？"
+  options={['record 和输出同用生命周期，filter 独立', '两个参数和输出都必须使用同一个生命周期', 'filter 和输出同用生命周期，record 独立', '两个引用参数及输出的生命周期都省略']}
+  answer={1}
+  explanation="结果借自 record，filter 只比较内容。输出和 filter 共用生命周期时，即使把 record 独立出来，结果也得在 filter 释放前用完。两个引用参数的生命周期都省略时，省略规则无法确定输出关联哪一个。"
+/>
+
+<Quiz
+  type="single"
+  question="对字符串 `差旅/住宿标准@修订二` 调用 `get(1..)`，结果是什么？"
+  options={['返回 Some，内容从「旅」开始', '程序退出并打印一个切片边界错误', '返回 Some，内容从第一个字符中间开始', '返回 None']}
+  answer={4}
+  explanation="索引按字节算，「旅」从字节 3 开始，索引 1 处于「差」内部。get 会拒绝无效的起点并返回 None。用方括号按同一个位置切片会触发 panic。"
+/>
+
+<Quiz
+  type="single"
+  question="有两个独立创建的 String，内容都是 travel。用 == 比较两个 &str 得到 true。这个结果足以证明什么？"
+  options={['两份切片从同一个地址开始', '两份切片借自同一份输入字符串', '两份切片的文本内容相同', '两份切片的字节都存在同一个 String 里']}
+  answer={3}
+  explanation="字符串的 == 比较文本内容。两份独立的 String 可以各自在不同地址保存同一串字节，因此内容相等无法证明切片有同一个起始地址、同一个输入或同一个所有者。"
+/>
+
+<Quiz
+  type="single"
+  question="函数签名是 `fn choose_record<'a>(a: &'a str, b: &'a str) -> &'a str`。调用后要继续用返回值，两份输入应满足什么条件？"
+  options={['只需保证第一个参数有效，因为它写在前面', '两份输入的借用都要覆盖结果的使用', '两份输入必须在同一个代码块内创建', '签名会把两份输入都延长到程序退出']}
+  answer={2}
+  explanation="签名允许函数返回任何一个输入，参数顺序没有影响。两份借用都要覆盖结果还会被读取的时段。它们可以在不同代码块创建，生命周期标注也不会延长任何值的存在时间。"
+/>
+
+<Quiz
+  type="single"
+  question="输入 ` travel / expense-policy @ v2/备份 ` 交给本节的解析器，期望结果是什么？"
+  options={['返回 None，因为版本字段又出现斜杠', '接受，并只截取第一个 v2 作为版本', '接受，并把整个 v2/备份 当成版本', '接受，并使用「备份」替换文档名']}
+  answer={1}
+  explanation="解析器约定只有一个斜杠和一个 @。拆分后，多出的斜杠仍在版本字段中。trim 只去掉两端空白，格式检查会拒绝整条标识，既不会接受整个版本，也不会截断版本或改写文档名。"
+/>
+
+## 练习
+
+在 `workspace/8.3/src/lib.rs` 里补齐 `parse_policy` 和 `select_policy`。判题检查 8 条要求：
+
+- 解析库名、文档名和版本，区分不同库的同名文档与同一制度的不同版本
+- 三个返回字段都直接借用原输入里对应的片段
+- 缺少斜杠或版本分隔符时返回 None
+- 去掉各字段两端的空白，保留完整的 UTF-8 文本和字段中间的空格
+- 库名、文档名或版本去掉空白后为空时返回 None
+- 分隔符重复或顺序颠倒时返回 None
+- 只返回库名匹配且格式有效的制度身份
+- 筛选参数离开作用域后仍可使用结果，返回字段都借自制度标识
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 8.3" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 8.3" />
+
+选做：在 `workspace/8.3/src/main.rs` 的 `let selected = {` 下一行加入 `let current = String::from("travel/expense-policy@v2");`。保留外层的 `current` 给第 1 幕使用，第 3 幕在块内借用刚创建的同名字符串。保留块外打印，先预测哪个值活得不够久，再用 `pnpm lesson demo 8.3 --mine` 验证是否报 `E0597`。验证完删掉新增的那一行。
+
+## 小结
+
+- 生命周期标注给编译器描述借用关系。一个引用输入可按规则省略，多个输入要明确结果可能借自谁。
+- 零拷贝解析用 `&str` 引用原字节。要继续使用结果，必须保证实际提供这些字节的输入有效。
+- 用分隔符确定 UTF-8 切片边界。格式检查约束标识的内容，生命周期检查约束引用能在哪里使用。
+
+## 延伸阅读
+
+<ReadingList
+  links={[
+    { title: 'The Rust Programming Language · 生命周期语法、结构体和省略规则', href: 'https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html' },
+    { title: 'Rust Reference · 函数签名的生命周期省略', href: 'https://doc.rust-lang.org/reference/lifetime-elision.html#lifetime-elision-in-functions' },
+    { title: 'Rust 标准库 · str::split_once', href: 'https://doc.rust-lang.org/std/primitive.str.html#method.split_once' },
+    { title: 'Rust 标准库 · str::get 和字符串切片边界', href: 'https://doc.rust-lang.org/std/primitive.str.html#method.get' },
+    { title: 'Rust 标准库 · ptr::eq 比较切片位置和长度', href: 'https://doc.rust-lang.org/std/ptr/fn.eq.html' },
+  ]}
+/>

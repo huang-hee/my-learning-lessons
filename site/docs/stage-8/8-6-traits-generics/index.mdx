@@ -1,0 +1,221 @@
+---
+lesson: '8.6'
+language: rust
+goals:
+  - 写出供内存和文件后端共同实现的存储 trait
+  - 说清泛型约束和 trait 对象分别在什么时候选中实现
+  - 写出根据运行时选项切换后端的读取入口
+  - 判断制度缺失、空正文和文件读取失败各自应返回什么
+prerequisites:
+  - '8.2'
+  - '8.4'
+  - '8.5'
+---
+
+## 为什么需要
+
+差旅制度工具先从文件读取制度正文。写核对规则的测试时，只想给它几条自备制度。如果业务函数自己打开文件，每个测试都得先创建一套目录。直接改用内存又会丢掉从文件读制度的能力。
+
+把「按身份取正文」约定成一个接口，业务可以用同一套调用方式。测试传内存实现，命令行可以选文件实现。8.15 会把数据落进 SQLite，继续练习把怎么保存数据留给存储层。
+
+在仓库根目录运行示例。第 1 幕从两种后端读取同一份旧制度。第 2 幕按运行时选项分别选中两种后端。两次都查询 `travel/expense-policy@v2`，文件里的正文多了一条审批要求。还会查询另一个库的同名同版本制度和一个缺失的版本。
+
+```bash
+pnpm lesson demo 8.6
+```
+
+```text title="运行输出"
+第 1 幕：静态分发，调用时已知两种后端的类型
+内存：每晚 500 元
+文件：每晚 500 元
+第 2 幕：动态分发，按运行时选项读取
+memory 读取 travel/expense-policy@v2：每晚 650 元
+memory 读取 finance/expense-policy@v2：财务库：由财务复核
+memory 读取 travel/expense-policy@v9：制度不存在
+file 读取 travel/expense-policy@v2：每晚 650 元，需事前审批
+file 读取 finance/expense-policy@v2：财务库：由财务复核
+file 读取 travel/expense-policy@v9：制度不存在
+```
+
+## 原理
+
+### 两个后端共用一份约定
+
+Trait 是一组类型承诺提供的行为。可以先把它类比成 TypeScript 的接口。Rust 中哪怕一个类型碰巧也有同签名的 `get`，也需要显式的 `impl PolicyStore for 类型` 才能满足这个 trait。类型检查通过后，两种后端各自的 `get` 会执行自己实现的逻辑。参见 [Rust 官方教程的 trait 定义](https://doc.rust-lang.org/book/ch10-02-traits.html#defining-a-trait)。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/starter/src/lib.rs" region="contract"
+```
+
+`get` 借用后端和制度身份。成功时交出拥有自己内容的 `String`，所以调用方可以在放下后端之后继续用这份正文。内存实现需要复制命中的字符串，文件实现则交出读文件得到的字符串。
+
+8.5 用过 `Result` 传递错误。这里外层 `Result` 表示能否完成读取，内层 `Option` 表示有没有这份制度。读到空正文时返回 `Ok(Some(String::new()))`。找不到指定身份的制度时返回 `Ok(None)`。文件后端只把 `NotFound` 转成这个结果。路径指向目录、文件内容无法解码为 UTF-8 等读取失败会返回保留路径和原始错误的 `Err(StoreError::Read { … })`。调用方可以据此决定提示补齐制度，还是报告文件读取失败。参见 [Rust 标准库的 read_to_string](https://doc.rust-lang.org/std/fs/fn.read_to_string.html#errors)。
+
+### 泛型入口在编译时选实现
+
+`read_static<S: PolicyStore>` 的 `S` 是类型参数，`S: PolicyStore` 是对它的要求。调用时传 `&MemoryStore`，编译器把 `S` 定为 `MemoryStore`。传 `&FileStore`，`S` 就是 `FileStore`。这两次调用分别能在编译时确定 `get` 的实现。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/solution/src/main.rs" region="static_demo"
+```
+
+这个过程叫**单态化**，也就是把用到的泛型代码按具体类型实例化。像 TypeScript 泛型一样，它能复用源码。Rust 在编译时能利用具体类型选择调用目标，因而和 JavaScript 运行时取对象方法的过程不同。示例中的函数体只写一次，分别用于两种具体类型。参见 [Rust 官方教程的泛型性能](https://doc.rust-lang.org/book/ch10-01-syntax.html#performance-of-code-using-generics)。
+
+### Trait 对象在运行时选实现
+
+假设程序刚拿到用户输入的 `memory` 或 `file`。一个普通 `match` 的各个分支要能统一成同一结果类型，直接返回两个不同的结构体时类型对不上。将两种值都装进 `Box<dyn PolicyStore>`，各分支就有了共同的类型。`Box` 持有堆上的值，8.8 会继续解释它和其他智能指针的区别。
+
+`&dyn PolicyStore` 借用一个提供 `PolicyStore` 行为的值。这个借用带着两份信息，一份找到具体数据，另一份找到该类型的方法表。执行 `store.get(id)` 时，调用方法表中对应的实现，这叫**动态分发**。`Box` 用在这里是为了持有运行时选出的值。已有后端时，也可以直接用 `&后端值` 转成 `&dyn PolicyStore`，借用本身无需在堆上新建一个后端。参见 [Rust 官方教程的 trait 对象与动态分发](https://doc.rust-lang.org/book/ch18-02-trait-objects.html#trait-objects-perform-dynamic-dispatch)。
+
+<Figure
+  name="stage-8/8-6-traits-generics/store-dispatch"
+  alt="静态入口针对编译时已知的 MemoryStore 或 FileStore 实例化代码，调用对应 get。动态入口从借用携带的方法表找到并调用 get。两条路径都按库、文档和版本读取制度。"
+  caption="图 1　两种入口使用不同的方式找到后端的 get"
+/>
+
+从仓库根目录运行下面的命令。两次都调用同一个 `show_selected`，只有选用文件后端时，`travel/expense-policy@v2` 的正文才会显示审批要求。`as_ref()` 借用盒里的后端，下一次循环仍然可以再借。
+
+```bash
+cd lessons/stage-8/8-6-traits-generics/solution
+cargo run --locked --quiet -- memory
+cargo run --locked --quiet -- file
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/solution/src/main.rs" region="dynamic_demo"
+```
+
+这里两份后端都实现同一个签名，业务读取入口无需知道它们怎么存数据。编译期固定的后端可以用泛型。需要在运行中把多种后端交给同一个入口时，可以借用 trait 对象。
+
+## 动手写
+
+在仓库根目录运行 `pnpm lesson start 8.6`。练习放在 `workspace/8.6`，修改集中在 `src/lib.rs`。起始代码能运行，但后端和读取入口都是占位实现，满足 **0/8** 条。
+
+模板已提供 `PolicyId`。它的三个字段一起确定制度身份。`new` 要求库名和文档名是非空的小写 ASCII 字母、数字或连字符序列，版本是正整数。文件实现能用这样的名字作为路径中的单独一层。本课文件来自可信的练习目录。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/starter/src/lib.rs" region="identity"
+```
+
+### 第 1 步：实现内存中的制度查询
+
+在 `src/lib.rs` 替换 `MemoryStore` 结构体、构造函数和整个 `impl PolicyStore for MemoryStore`。构造函数接收多份制度，`get` 依次对比完整身份。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step1/src/lib.rs" region="memory"
+```
+
+`PolicyId` 上的 `derive(PartialEq, Eq)` 让 `==` 可以比较这三个字段。循环借用 `rows`，匹配后用 `clone()` 交出正文副本。同名同版本的 `finance` 记录不会被 `travel` 查询读到。若库和文档相同但缺指定版本，也返回 `Ok(None)`。
+
+根目录运行 `pnpm lesson test 8.6`，应满足 **2/8** 条。内存后端已经能被判题直接调用。示例通过后面的读取入口来调用后端，要到第 3 步才会显示正文。
+
+### 第 2 步：按身份读取文件并处理错误
+
+在 `src/lib.rs` 替换 `FileStore` 结构体、构造函数和整个 `impl PolicyStore for FileStore`。模板已经导入 `io` 和 `PathBuf`，练习里的 `fixtures/` 也已备好。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step2/src/lib.rs" region="file"
+```
+
+例如 `travel/expense-policy@v2` 对应根目录下的 `travel/expense-policy/v2.txt`。先用三层路径找到文件，再读出完整正文。只在系统报告 `NotFound` 时返回 `Ok(None)`。文件存在但读不了时，把已经计算的路径和错误交还给调用方。
+
+根目录运行 `pnpm lesson test 8.6`，应满足 **5/8** 条。新增判题会用临时文件检查不同库和版本。遇到无效 UTF-8 时，判题会检查错误是否保留了解码失败的原因。路径指向目录时，判题会检查是否保留了系统报告的读取错误。
+
+### 第 3 步：补上两条读取路径和运行时选择
+
+在 `src/lib.rs` 替换 `read_static` 和 `read_dynamic`。两者都把传入的制度身份交给后端，再直接返回后端的结果。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step3/src/lib.rs" region="dispatch"
+```
+
+把同文件的 `select_store` 整体换成下面的实现。`memory` 和 `file` 两个名字各自对应一种后端。函数返回拥有这个后端的盒子。未知名字交给调用方按失败处理。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step3/src/lib.rs" region="select"
+```
+
+根目录运行 `pnpm lesson test 8.6`，应满足 **8/8** 条。运行 `pnpm lesson demo 8.6 --mine`，输出应与开头的两幕一致。
+
+## 常见错误
+
+1. **查财务库得到差旅库正文。** 内存比较或文件路径只用了文档名和版本。判题会让同名同版本的制度出现在两个库，完整身份需要三个字段。
+2. **查 v1 也得到 v2 正文。** 文件路径把版本写成固定值。用传入的版本构造文件名，判题对两个版本分别读取。
+3. **空文件显示为制度不存在。** 读取成功后按字符串长度判断是否有制度。判题会写一个零字节文件，这次读取应返回包含空字符串的 `Some`。
+4. **文件乱码时只看到制度不存在。** 对 `read_to_string` 直接调用 `.ok()` 会把所有错误变成 `None`。判题会写入无效 UTF-8，只对 `NotFound` 返回缺失。
+5. **选 file 还是得到内存里的正文。** 运行时选择函数固定装入内存后端。判题提供两份不同正文，按选项分别读出来。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="一个类型已经有同签名的 get。要把它传给 read_static，下一步需要做什么？"
+  options={['在类型声明里加入名为 PolicyStore 的字段', '为该类型写 impl PolicyStore', '先读取一次，让编译器推断 trait', '把 get 的返回值改成单个 String']}
+  answer={2}
+  explanation="泛型约束检查的是这个类型是否实现了 PolicyStore。即使已有同名方法，也不能凭名称自动满足 trait。"
+/>
+
+<Quiz
+  type="single"
+  question="静态入口先收到 &MemoryStore，又收到 &FileStore。两次 get 怎样找到各自的实现？"
+  options={['编译器按各次调用中的具体类型确定实现', '每次先读命令参数，再根据字符串匹配实现', '两次统一走内存实现，文件值只传作路径', '读取前先把两个对象都装进相同的盒子']}
+  answer={1}
+  explanation="S 的具体类型在每个调用点已经确定。运行时输入用于选择动态示例的后端，静态入口这两次调用无需查看它。"
+/>
+
+<Quiz
+  type="single"
+  question="已有 FileStore 实例，现在函数只想临时读取一份制度，参数类型是 &dyn PolicyStore。怎么传参？"
+  options={['先把实例变成文本，函数内重新解析', '再创建一份 FileStore，然后移动它', '先取出正文，再把正文的引用传进去', '直接传入文件后端的借用']}
+  answer={4}
+  explanation="借用可以转换为 &dyn PolicyStore，由引用携带找到实现所需的信息。只有需要拥有选出的值时，本课的 select_store 才把值装进 Box。"
+/>
+
+<Quiz
+  type="single"
+  question="文件后端找到了 v2.txt，但文件不是有效的 UTF-8。调用方会拿到什么？"
+  options={['Ok(None)，调用方可以补一份新的制度', 'Ok(Some)，正文是读到的部分字节', '带路径和原始错误的 Err', 'Ok(Some)，正文是一个空字符串']}
+  answer={3}
+  explanation="文件在，但读取文字失败。Err 保留故障信息，Ok(None) 用于系统报告找不到目标文件的场景。"
+/>
+
+<Quiz
+  type="single"
+  question="已有 travel/expense-policy@v2，另加入 finance/expense-policy@v2。如何保证各自可以读出来？"
+  options={['查询、比较与建路径时都保留库名', '只按版本查询，结果里附上库名', '把第二条记录保存成 v3 再查询', '把库名加进正文，查询后再判断']}
+  answer={1}
+  explanation="库名参与制度身份，同名同版本依然是两份制度。读取之后再补库名，已经无法修复取错正文的问题。"
+/>
+
+<Quiz
+  type="single"
+  question="程序只有启动后才能知道用户选了 memory 还是 file。哪个做法能把选出的后端传给同一个动态读取入口？"
+  options={['让调用者给泛型 S 传入字符串值', '各分支直接返回结构体，接收方再猜类型', '先把文件数据拷进内存，再固定选内存', '使用装有 trait 对象的 Box 统一分支类型']}
+  answer={4}
+  explanation="两个实现都能装进同一种 trait 对象容器，读取时借用盒中的后端。泛型的类型参数需要在编译时确定，启动后才出现的字符串无法给它指定类型。"
+/>
+
+## 练习
+
+在仓库根目录运行开始、判题和看效果命令。
+
+```bash
+pnpm lesson start 8.6
+pnpm lesson test 8.6
+pnpm lesson demo 8.6 --mine
+```
+
+- 内存后端按库、文档和版本读取对应的制度正文
+- 内存后端区分正文为空和制度缺失
+- 文件后端按库、文档和版本读取对应文件的当前正文
+- 文件后端区分空文件和文件缺失
+- 文件后端遇到除找不到文件之外的读取错误时，返回路径和原始错误
+- 静态读取入口通过传入的存储实现读取，并保留后端的返回结果
+- 动态读取入口通过传入的存储实现读取，并保留后端的返回结果
+- 运行时能按选项使用内存或文件后端，未知选项不选后端
+
+## 小结
+
+- Trait 约定共享行为，每种后端用自己的 `impl` 提供具体实现。
+- 泛型入口在编译时确定调用目标，trait 对象在运行时通过方法表找到具体实现。
+- 以库、文档和版本区分制度。用 `Result<Option<String>, StoreError>` 分开空正文、制度缺失和读取失败。
+
+## 延伸阅读
+
+- [Rust 官方教程 · 定义共享行为](https://doc.rust-lang.org/book/ch10-02-traits.html)，看 trait 的声明、实现和泛型约束。
+- [Rust 官方教程 · 泛型数据类型](https://doc.rust-lang.org/book/ch10-01-syntax.html#performance-of-code-using-generics)，看泛型如何按具体类型生成代码。
+- [Rust 官方教程 · Trait 对象](https://doc.rust-lang.org/book/ch18-02-trait-objects.html)，看不同具体类型如何共享一个调用接口。
+- [Rust 语言参考 · dyn 兼容性](https://doc.rust-lang.org/reference/items/traits.html#dyn-compatibility)，看 trait 用作对象时方法需满足的条件。
+- [Rust 标准库 · read_to_string](https://doc.rust-lang.org/std/fs/fn.read_to_string.html)，看文件读取和无效 UTF-8 的错误行为。

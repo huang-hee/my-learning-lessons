@@ -205,6 +205,7 @@ describe('快照文件', () => {
     // 运行时生成的文件不进仓库，不参与比较
     write('examples/steps/step1/src/__pycache__/given.cpython-315.pyc', '生成的');
     write('examples/steps/step1/src/given.pyc', '生成的');
+    write('examples/steps/step1/target/debug/deps/lesson.d', 'Cargo 生成的依赖清单');
     const location = {
       lessonDir,
       solutionDir: join(lessonDir, 'solution'),
@@ -218,7 +219,7 @@ describe('快照文件', () => {
     const verdict = compareSnapshotFiles(location, ['examples/steps/step1'], referenced);
     expect(verdict.ok ? [] : [...verdict.details].sort()).toEqual(expected);
     // 在 git 仓库里时按 .gitignore 判断哪些是生成文件
-    writeFileSync(join(lessonDir, '.gitignore'), '__pycache__/\n*.py[cod]\n');
+    writeFileSync(join(lessonDir, '.gitignore'), '__pycache__/\n*.py[cod]\ntarget/\n');
     spawnSync('git', ['init', '-q'], { cwd: lessonDir });
     const inGit = compareSnapshotFiles(location, ['examples/steps/step1'], referenced);
     expect(inGit.ok ? [] : [...inGit.details].sort()).toEqual(expected);

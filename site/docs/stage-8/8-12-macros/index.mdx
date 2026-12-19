@@ -1,0 +1,310 @@
+---
+lesson: '8.12'
+language: rust
+goals:
+  - 判断哪些重复适合交给函数，哪些适合交给宏
+  - 写出支持空清单、重复列表和尾逗号的声明宏
+  - 说清宏的作用域、展开时机和传入表达式的求值次数
+  - 用派生宏生成结构体的比较和调试实现
+prerequisites:
+  - '8.6'
+  - '8.9'
+---
+
+## 为什么需要
+
+差旅库有两版住宿制度，v1 每晚 500 元，v2 每晚 650 元。财务库也有一份叫 `expense-policy` 的 v1，示例里正好也是 500 元。把它们交给同事核对时，有两类重复容易出错：
+
+- 清单每多一项，就要多写一次 `Policy::new(...)`。我们想让清单像数据表，只露出每行不同的库、版本和限额。
+- 两份同名制度恰好限额一样，手写的比较漏了库与版本，把它们判成了相等。调试输出又只显示金额，查不出漏比了什么。
+
+在仓库根目录跑参考示例：
+
+```bash
+pnpm lesson demo 8.12
+```
+
+```text title="运行输出"
+第 1 幕：生成制度清单
+清单有 3 条
+travel/expense-policy@v1：每晚 500 元
+travel/expense-policy@v2：每晚 650 元
+finance/expense-policy@v1：每晚 500 元
+第 2 幕：比较制度并排查字段
+两条规则相等：false
+Policy { library: "travel", document: "expense-policy", version: "v1", nightly_limit: 500 }
+```
+
+本课用 `policy_rows!` 生成清单的构造代码，再用 `#[derive(...)]` 补齐规则值的比较和调试输出。以后写 [8.15](/stage-8/8-15-serde-database/) 的会话存储时，会碰到同样写在类型上方的派生形式，用它生成序列化和反序列化所需的 trait 实现。
+
+## 原理
+
+### 宏先生成代码，程序再执行生成的代码
+
+下面把同一份清单写两次。第一份用宏，第二份把每一行对应的构造调用写出来。第二份展示的是等效写法，再往下编译时 `vec!` 自己也会展开。
+
+```rust file="../../../../lessons/stage-8/8-12-macros/examples/expanded.rs" lines="1-18"
+```
+
+在仓库根目录开始练习并编译这个示例。后面的命令也都在仓库根目录执行。示例开头的 `#[path]` 让单文件编译复用课程的参考库。Windows PowerShell 运行示例程序时，将最后一行换成 `.\workspace\8.12\expanded.exe`。
+
+```bash
+pnpm lesson start 8.12
+rustc --edition 2024 lessons/stage-8/8-12-macros/examples/expanded.rs --out-dir workspace/8.12
+./workspace/8.12/expanded
+```
+
+```text title="运行输出"
+宏调用与显式构造得到相同的 3 条规则
+```
+
+<Figure
+  name="stage-8/8-12-macros/expansion"
+  caption="图 1　制度清单从宏调用展开为构造代码"
+  alt="编译期读取 policy_rows 宏调用，匹配库、版本和限额表达式，生成 Policy::new 调用并检查其参数类型。生成的代码到程序运行时才求值并构造制度清单。"
+/>
+
+Rust 声明宏 `macro_rules!` 用一组输入模式描述允许的写法，用每条规则右侧的模板生成 Rust 代码。把一次宏调用替换成它生成的代码，叫**展开**。上例每条清单输入展开为一次 `Policy::new`，编译器继续检查这次调用，程序运行时才算出每一项并装进向量。
+
+从 React 的经验看，宏展开更接近 Babel 把 JSX 转成 JavaScript 调用。JS 的 `buildPolicies(...rows)` 和 Rust 的普通函数都接收已经求值的参数。Rust 完全可以用函数接收切片或迭代器来批量构造规则。只有想保留 `(库, 版本) => 限额` 这样的清单语法时，才需要本课的宏。运行时读取配置得到的列表，直接走函数更清楚。
+
+### 匹配时看输入形状，类型由展开后的调用检查
+
+一条规则左侧捕获 `$library:expr` 这样的片段。它读成「捕获一段表达式，存到宏变量 `$library`」。字符串字面量、普通变量和函数调用都能写在这里。`650` 和 `"650"` 都能匹配 `$limit:expr`。展开后，限额表达式要符合 `Policy::new` 的 `u32` 参数类型。这里的整数字面量 `650` 根据参数类型推断为 `u32`，字符串字面量 `"650"` 的类型是 `&str`，会报类型不匹配。
+
+模式的固定符号由宏作者定义，例子里的 `=>` 就必须照着写。多条规则按书写顺序尝试，选中第一条匹配的规则后，即使展开出来的代码有错，也不会拿下一条规则重试。
+
+### 调用者传进来的是表达式，求值次数由展开决定
+
+练习要允许调用者用一个块算限额，比如先更新计数器，再返回 650。宏模板如果把这个块插两次，运行时就会更新两次。普通函数的参数求值发生在调用前，函数体重复读取参数值不会再跑一遍调用者表达式。
+
+在本课写法里，模板对每行的库、版本和限额各插一次，并把它们作为同一次构造调用的三个参数。Rust 按从左到右的顺序求值这些参数。稍后的「常见错误」有一个把表达式插两次的例子，可以看到计数从 1 变成 2。
+
+### 跨 crate 使用时分别解决宏的路径和展开代码的路径
+
+在同一个模块直接按名字调用普通 `macro_rules!` 宏，最直观的写法是先定义再调用。练习的 `src/lib.rs` 和 `src/main.rs` 是同一包里的两个 crate，沿用 [8.9](/stage-8/8-9-modules-crates-workspaces/) 的导入方式。库用 `#[macro_export]` 把宏放到库 crate 根的公开路径，二进制就能用 `use policy_macros::policy_rows;` 导入宏。
+
+宏能导入还只解决了一半问题。宏展开后也要能找到构造函数。本课模板写 `$crate::Policy::new`，其中 `$crate` 指**定义宏的 crate**。即使使用宏的文件没导入 `Policy`，这个路径仍指向库里的 `Policy`。`$crate` 也遵守可见性规则，要跨 crate 用到的类型和构造函数需要公开。练习有一条测试特意在只导入宏的模块里调用它。
+
+### 派生宏读取类型声明，生成 trait 实现
+
+声明宏处理 `policy_rows![...]` 里的输入并生成表达式。派生宏写在结构体或枚举上，读取类型声明，为它加上实现。练习用三种标准库自带的派生：
+
+- `Debug` 为 `{:?}` 生成人能读懂的字段输出。调试字符串适合排错，格式可能随 Rust 版本变化，持久化数据需要明确的格式。
+- `PartialEq` 让 `==` 逐字段比较。这里比较的是完整的规则值。库、文档和版本组成制度身份，限额是这条规则的内容。
+- `Eq` 表示这种相等关系还满足自反性，也就是任意值都和自己相等。它依赖 `PartialEq`，本例的字符串和整数都支持这两个 trait。
+
+派生宏没有填入 500 或 650，也没有构造向量。它把手写 trait 实现常做的事交给编译器生成。字段如果加上去，默认派生会把新字段纳入相应操作。假如产品规则要求「只按库、文档、版本认同一份制度」，可以单独比较这三个字段，避免用完整值相等代替身份判断。
+
+## 动手写
+
+如果已经跟着上面的示例执行过 `pnpm lesson start 8.12`，直接打开 `workspace/8.12/src/lib.rs`。起始代码把所有清单输入都转成空向量，所以初次判题只通过 1 条。下面每一步都改这个文件，`src/main.rs` 里的调用已经写好。
+
+### 第 1 步：分别处理空清单和单条规则
+
+把 `src/lib.rs` 底部的 `#[macro_export]` 和其后的整个 `macro_rules! policy_rows` 替换为下面的版本。保留起始文件里的结构体和构造函数。
+
+```rust file="../../../../lessons/stage-8/8-12-macros/examples/steps/step1/src/lib.rs" lines="35-46"
+```
+
+- 空输入返回有明确元素类型的空向量。没有元素也能确定这是一份 `Vec<Policy>`。
+- 单条输入匹配括号里的库与版本，以及箭头后的限额。展开时用三段捕获值构造一条规则。
+- 末尾的临时规则用 `tt` 接住其余输入。一个 `tt` 是单个标记或一组带界符的标记，`$($pending:tt)*` 能接住任意多个。这里留着它，好让预置的多条输入在本步还能编译。下一步会删掉这条规则。
+
+```bash
+pnpm lesson test 8.12
+pnpm lesson demo 8.12 --mine
+```
+
+本步通过 2 条。演示中的多条输入仍会走临时规则，显示 `清单有 0 条`。
+
+### 第 2 步：允许重复行和尾逗号
+
+继续在 `src/lib.rs` 中替换整个 `#[macro_export]` 宏定义。保留空规则，用下面的列表规则覆盖一个或多个输入，移除临时兜底规则。
+
+```rust file="../../../../lessons/stage-8/8-12-macros/examples/steps/step2/src/lib.rs" lines="35-43"
+```
+
+`$( ... ),+` 表示括号中的模式至少出现一次，条目之间用逗号隔开。`$(,)?` 只允许清单末尾额外有一个逗号。模板右侧对匹配到的每一行生成一次 `Policy::new(...)`，用逗号把它们组成 `vec!` 的参数。空清单仍由第一条规则负责。
+
+```bash
+pnpm lesson test 8.12
+pnpm lesson demo 8.12 --mine
+```
+
+本步通过 5 条，演示打印三条制度。两个不同库的规则此时仍被判为相等，留到下一步修正。
+
+### 第 3 步：派生比较和调试输出
+
+先从 `src/lib.rs` 删除三个手写块 `impl PartialEq for Policy`、`impl Eq for Policy` 和 `impl std::fmt::Debug for Policy`。再在文件开头用下方代码替换整个 `pub struct Policy` 定义。保留 `impl Policy` 中的构造函数和第 2 步的宏。
+
+```rust file="../../../../lessons/stage-8/8-12-macros/solution/src/lib.rs" lines="1-7"
+```
+
+```bash
+pnpm lesson test 8.12
+pnpm lesson demo 8.12 --mine
+```
+
+现在通过 8 条。演示中的两个库比较为 `false`，调试输出可以看到四个字段。
+
+## 常见错误
+
+下面四个编译错误各有独立文件。把这条命令中的 `scope.rs` 依次替换为后三个小节标注的 `grammar.rs`、`type.rs` 和 `conflict.rs`，可以逐个看到诊断。错误输出只节选关键行。
+
+```bash
+rustc --edition 2024 --emit metadata lessons/stage-8/8-12-macros/examples/errors/scope.rs --out-dir workspace/8.12
+```
+
+### 在文件里写了宏，调用处还是说找不到
+
+```rust file="../../../../lessons/stage-8/8-12-macros/examples/errors/scope.rs" lines="1-9"
+```
+
+```text title="运行输出（节选）"
+error: cannot find macro `nightly_limit` in this scope
+```
+
+本例按名字调用一个局部宏，调用位置在定义之前。把宏定义移到调用之前即可。对练习中的跨 crate 情况，用 `#[macro_export]` 加正确的导入路径。
+
+### 少写一个符号，模板就没法匹配
+
+`grammar.rs` 用 `=` 隔开身份与限额。
+
+```rust file="../../../../lessons/stage-8/8-12-macros/examples/errors/grammar.rs" lines="1-7"
+```
+
+```text title="运行输出（节选）"
+error: no rules expected `=`
+```
+
+把 `=` 改成模式要求的 `=>`。宏在选择规则时就报错了，还没有生成构造代码。
+
+### 宏已经匹配成功，编译器仍报告类型不对
+
+`type.rs` 把每晚的限额写成了字符串。
+
+```rust file="../../../../lessons/stage-8/8-12-macros/examples/errors/type.rs" lines="1-7"
+```
+
+```text title="运行输出（节选）"
+error[E0308]: mismatched types
+```
+
+`"650"` 可以被宏捕获为表达式。展开后这个值传给 `Policy::new`，构造函数检查第三个参数时发现它是 `&str`。改成整数 `650`。
+
+### 加上派生属性后提示同一个 trait 实现冲突
+
+`conflict.rs` 同时保留手写 `impl PartialEq` 和派生。
+
+```rust file="../../../../lessons/stage-8/8-12-macros/examples/errors/conflict.rs" lines="1-12"
+```
+
+```text title="运行输出（节选）"
+error[E0119]: conflicting implementations of trait `PartialEq` for type `Policy`
+```
+
+派生会为同一个类型再生成一个实现。使用逐字段比较就删手写块，需要特殊的相等规则就只保留手写块。
+
+### 限额正确，副作用触发了两次
+
+```rust file="../../../../lessons/stage-8/8-12-macros/examples/errors/repeated.rs" lines="1-15"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-12-macros/examples/errors/repeated.rs --out-dir workspace/8.12
+./workspace/8.12/repeated
+```
+
+Windows PowerShell 将最后一行换成 `.\workspace\8.12\repeated.exe`。
+
+```text title="运行输出"
+将生成每晚 650 元的规则
+限额：650，求值次数：2
+```
+
+在模板中写两次 `$amount`，等于把调用者的块复制到两个执行位置。若要打印和返回同一个限额，先在模板内把 `$amount` 赋给一个局部变量，后面两处都用变量。练习中的求值次数用例能抓到把限额表达式额外插入日志的写法。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="运行时从文件读出规则数组，每项已经有库、版本和限额。批量构造 Policy，应该优先用哪种写法？"
+  options={['用函数或迭代器遍历读出的数组', '用重复模式匹配运行中的数组元素', '给 Policy 加 Debug，自动从文件生成规则', '把数组变量传给宏，要求每个元素在编译时展开']}
+  answer={1}
+  explanation="数组是运行时的数据，函数和迭代器能直接处理它。宏重复模式匹配的是宏调用中写出的输入片段，无法把运行中读出的数组变成编译时输入。"
+/>
+
+<Quiz
+  type="single"
+  question="给 policy_rows 写了一项，箭头后是字符串字面量 &quot;650&quot;。现有宏会在什么阶段产生错误？"
+  options={['运行时比较金额的时候', '匹配模式时，字符串无法作为 expr', '展开后检查 Policy::new 的参数类型时', '编译可通过，数字字符串会转成整数']}
+  answer={3}
+  explanation="字符串字面量本身是表达式，可以匹配 expr。宏生成构造调用后，类型检查发现第三个参数应该是 u32。把 expr 当作数字过滤器，就会误判错误的阶段。"
+/>
+
+<Quiz
+  type="single"
+  question="宏模板分别在打印和返回的位置插入同一个 $amount。传入的块每运行一次就让计数器加一，两处都执行时，计数器增加多少？"
+  options={['一次，宏参数进入模板之前统一求值', '两次，展开结果在两处执行同一个块', '零次，展开完成后宏参数不再运行', '不固定，取决于编译器是否内联函数']}
+  answer={2}
+  explanation="模板会把这段表达式插进两个位置，运行时分别求值。普通函数参数会先求值一次，直接搬用这个心智模型会低估宏造成的副作用。"
+/>
+
+<Quiz
+  type="single"
+  question="另一个 crate 导入 policy_rows，但没有导入 Policy。模板内的 $crate::Policy::new 会去哪里找 Policy？"
+  options={['调用宏的 crate 根模块', '标准库里同名的公开类型', '读取传入的库名再动态找模块', '定义宏的 crate 的根模块']}
+  answer={4}
+  explanation="$crate 指定义宏的 crate。使用者只需导入宏，展开路径仍可指向定义端的公开 Policy。把它理解成调用方的 crate，宏跨 crate 使用时就会找错路径。"
+/>
+
+<Quiz
+  type="single"
+  question="两条 Policy 都是每晚 500 元，文档名和版本也一样，只是所属库不同。使用派生的 PartialEq 比较会怎样？"
+  options={['相等，派生比较只关心参与计算的数值', '不相等，派生比较也会检查所属库', '相等，库名是否参与比较由 Debug 决定', '编译错误，派生实现不能比较字符串字段']}
+  answer={2}
+  explanation="结构体的派生 PartialEq 会比较全部字段。所属库不同就不相等。手写比较可以选字段，默认派生不会自动猜出业务上哪些字段更重要。"
+/>
+
+<Quiz
+  type="single"
+  question="输入只写一项，最后还留了一个逗号。列表规则中哪部分负责接住这个逗号？"
+  options={['尾部的 $(,)?，接住零个或一个逗号', '重复分隔符 ,+，它允许逗号后没有下一项', '最后一个 expr，它会把逗号也捕获进限额', '空输入分支，它会在最后一项之后补匹配']}
+  answer={1}
+  explanation=",+ 管的是相邻条目之间的分隔，单条输入不需要分隔符。最后的可选逗号由 $(,)? 接住。空规则只处理完全没有输入的调用。"
+/>
+
+## 练习
+
+在 `workspace/8.12/src/lib.rs` 中完成 `policy_rows!` 和 `Policy` 的派生。本节判题有 8 条：
+
+- 空清单生成空的 Vec&lt;Policy&gt;，无需提供类型标注。
+- 单条输入生成一条制度，保留库、文档、版本和每晚限额。
+- 单条或多条清单带尾逗号时，仍按原顺序生成全部制度。
+- 多条输入全部按原顺序进入清单，包括不同库的同名制度。
+- 库、版本和限额表达式按输入顺序各求值一次。
+- Policy 支持 Eq，同值相等，只改变库或文档时不相等。
+- 其他字段相同时，只改变版本或每晚限额也会使规则不相等。
+- 调试输出能看到制度的库、文档、版本和每晚限额。
+
+如果空清单报类型不匹配或无法推断类型，检查宏的空分支能否直接确定结果是 `Vec<Policy>`。如果第 6 条提示没有实现 `Eq`，检查第 3 步给 `Policy` 添加的派生列表。
+
+```bash
+pnpm lesson start 8.12
+pnpm lesson test 8.12
+pnpm lesson demo 8.12 --mine
+```
+
+## 小结
+
+- 声明宏按输入模式生成 Rust 代码，展开后的函数调用仍要经过类型检查。
+- 模板保留几份表达式、把它们放在哪里，决定了运行时的求值次数和顺序。跨 crate 的辅助路径可以从 `$crate` 开始。
+- 派生宏依据类型声明生成 trait 实现。本课用它让 `==` 比较完整规则值，让 `{:?}` 展示全部字段。
+
+## 延伸阅读
+
+- [Rust Reference：声明宏的匹配、重复、作用域与卫生](https://doc.rust-lang.org/reference/macros-by-example.html)
+- [Rust Reference：派生宏如何读取类型声明并生成条目](https://doc.rust-lang.org/reference/procedural-macros.html#derive-macros)
+- [The Rust Programming Language：常用可派生的 trait](https://doc.rust-lang.org/book/appendix-03-derivable-traits.html)
+- [Rust Reference：表达式的操作数求值顺序](https://doc.rust-lang.org/reference/expressions.html#evaluation-order-of-operands)

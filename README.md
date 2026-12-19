@@ -17,6 +17,7 @@
 | pnpm | 见 `package.json` 的 `packageManager`（目前为 `pnpm@12.29.0`） | 安装依赖、运行命令 |
 | Python | 见各 Python 课程 `pyproject.toml` 的 `requires-python`（目前为 `>=3.12`） | 只有 Python 课程需要 |
 | uv | 当前稳定版 | 只有 Python 课程需要，用来管理课程的虚拟环境 |
+| Rust 与 Cargo | 当前稳定版（课程使用 Rust Edition 2024），用 [rustup](https://www.rust-lang.org/tools/install) 安装 | 第 8 阶段 Rust 与 Tauri、Rust 版 Agent 服务 |
 | PostgreSQL | 16 或更高 | 只有用到数据库的课程需要（第 2 阶段 2.9 起），三种来源任选其一，见下 |
 | Redis | 7.2 或更高 | 只有用到 Redis 的课程需要（第 2 阶段 2.12 起），三种来源任选其一，见下 |
 
@@ -51,6 +52,7 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 - 想从头再来：`pnpm lesson reset 1.7`，原来的代码会先备份到 `workspace/.backup`。
 - TypeScript 课在 `workspace/<编号>` 里不用安装依赖，也不要运行 `npm install`、`pnpm install`，依赖已经从课程目录链接过来；运行脚本和工具用 `npm run …`、`npx …`，不用 `pnpm …`（它会先重装一遍，弄乱课程的依赖）。不小心装了，`pnpm lesson doctor <编号>` 会告诉你怎么恢复。
 - 编辑器里直接打开 `workspace/<编号>` 即可。TypeScript 课已经链接好依赖和 tsconfig。Python 课通常选课程目录的 `.venv`，具体解释器路径见 `start` 的提示。3.2 和 3.18 的练习本身是独立项目，编辑器用 `workspace/<编号>/.venv` 里的解释器。按课文在练习目录同步依赖后，这个环境才会生成。`start` 会保留已有的自选配置，需要切换时可按提示手动选择。3.2 的判题和示例使用课程环境。3.18 的契约测试会启动被测项目，参考服务与练习服务各用自己的环境。
+- Rust 练习保留自己的 `Cargo.toml` 和 `Cargo.lock`。在仓库根运行 `pnpm lesson test <编号>` 判题，或进入练习项目按课文用 `cargo run --locked` 运行程序。首次运行可能需要下载并编译依赖。8.18～8.20 的判题在命令行验证 Rust 核心逻辑，启动 Tauri 窗口和打包按课文安装[本机依赖](https://v2.tauri.app/start/prerequisites/)。
 
 ## 课程命令
 
@@ -92,7 +94,7 @@ pnpm mock-llm                 # 默认端口 4010；换端口：pnpm mock-llm --
 
 | 命令 | 作用 |
 | --- | --- |
-| `pnpm new:lesson <编号> --template <node-ts\|react\|python>` | 按课程总表生成新课的骨架：`lesson.json`、`package.json`、配置，以及最小的起始代码、参考答案和判题测试；课程目录已存在时不覆盖。生成后运行 `pnpm install` |
+| `pnpm new:lesson <编号> --template <node-ts\|react\|python\|rust>` | 按总表生成 `lesson.json`、配置、起始代码、参考答案和判题测试。已有课程目录会保留。选用 TypeScript 或 React 模板后，在仓库根目录运行 `pnpm install`。 |
 | `pnpm dev` | 生成图片后启动本地站点 |
 | `pnpm build` | 生成图片并构建站点到 `site/doc_build`。生成图片只转换内容变了的 PNG（按内容哈希判断，同时转换 4 张），删掉的图对应的输出一并清掉 |
 | `pnpm preview` | 按线上路径前缀 `/my-learning-lessons/` 在本地预览构建结果 |
@@ -112,6 +114,14 @@ pnpm mock-llm                 # 默认端口 4010；换端口：pnpm mock-llm --
 
 推送到 `main` 和拉取请求会触发持续集成（`.github/workflows/ci.yml`）：代码检查、单测、内容检查、判题检查、契约测试、站点构建和体积检查；推送到 `main` 且全部通过后发布站点。
 
+Rust 版 Agent 服务首次构建需要本机 C 编译器来编译随依赖提供的 SQLite。本地验证时先编译服务，再跑 Rust 单测和共用的 HTTP 契约测试。
+
+```bash
+cargo build --locked --manifest-path projects/agent-core/rust/Cargo.toml
+cargo test --locked --manifest-path projects/agent-core/rust/Cargo.toml
+pnpm contract --target projects/agent-core/rust
+```
+
 ## 目录说明
 
 ```
@@ -124,7 +134,7 @@ packages/lesson-cli/         课程命令（pnpm lesson）
 packages/mock-llm/           模拟模型服务
 packages/lesson-kit/         课程判题和示例共用的工具：判类型、假的 Agent 服务、示例页后端、临时的 PostgreSQL 和 Redis
 packages/lesson-kit-py/      Python 课程判题共用的工具：pytest 插件、三段式说明与断言、临时服务、子进程
-projects/agent-core/         Agent 服务规格、契约测试、Node 参考实现
+projects/agent-core/         Agent 服务规格、契约测试、Node、Python 和 Rust 参考实现
 scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
 docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范
 ```

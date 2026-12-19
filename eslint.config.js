@@ -33,9 +33,18 @@ export default defineConfig(
   },
   {
     files: ['**/*.{js,mjs,cjs}'],
+    ignores: ['lessons/stage-8/**/web/*.js'],
     extends: [tseslint.configs.disableTypeChecked],
     languageOptions: {
       globals: globals.node,
+    },
+  },
+  // Tauri 的页面脚本在 WebView 中运行，打包和启动脚本仍使用 Node 环境。
+  {
+    files: ['lessons/stage-8/**/web/*.js'],
+    extends: [tseslint.configs.disableTypeChecked],
+    languageOptions: {
+      globals: globals.browser,
     },
   },
 );

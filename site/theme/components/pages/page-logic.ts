@@ -43,6 +43,15 @@ export function lessonStatus(
   return lesson.id === currentId ? 'current' : 'todo';
 }
 
+/** 首页只列已上线课程，阶段总节数仍计入编写中的课程。 */
+export function publishedLessonGroups(curriculum: Curriculum) {
+  return curriculum.stages.flatMap((stage) => {
+    const all = stageLessons(curriculum, stage.id);
+    const lessons = all.filter(isPublished);
+    return lessons.length > 0 ? [{ stage, lessons, total: all.length }] : [];
+  });
+}
+
 /** 首页「继续学习」指向的阶段即当前阶段；没有进度时没有当前阶段 */
 export function currentStageId(action: HomeAction): string | undefined {
   return action.kind === 'continue' ? action.lesson.stage : undefined;

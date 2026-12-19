@@ -5,7 +5,7 @@ import { z } from 'zod';
 
 export const LANGUAGES = ['typescript', 'python', 'rust', 'java', 'go'] as const;
 export const TOOLS = ['node', 'pnpm', 'python', 'uv', 'java', 'maven', 'rust', 'go'] as const;
-export const REPORTERS = ['junit'] as const;
+export const REPORTERS = ['junit', 'cargo'] as const;
 /** 判题和示例要用的服务，由 @mll/lesson-kit/services 提供（环境变量、本机程序或 Docker） */
 export const SERVICES = ['postgres', 'redis'] as const;
 
@@ -131,14 +131,12 @@ export const LessonJsonSchema = z
         });
       }
     });
-    if (
-      lesson.test.reporter === 'junit' &&
-      !lesson.test.command.some((arg) => arg.includes('{report}'))
-    ) {
+    if (!lesson.test.command.some((arg) => arg.includes('{report}'))) {
+      const format = lesson.test.reporter === 'junit' ? 'JUnit XML' : 'Cargo 报告';
       ctx.addIssue({
         code: 'custom',
         path: ['test', 'command'],
-        message: 'reporter 为 junit 时，判题命令要把 JUnit XML 写到 {report}',
+        message: `reporter 为 ${lesson.test.reporter} 时，判题命令要把 ${format} 写到 {report}`,
       });
     }
   });

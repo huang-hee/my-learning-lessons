@@ -9,6 +9,7 @@ import {
   lessonStatus,
   milestoneLabel,
   milestoneReached,
+  publishedLessonGroups,
   roadmapEntries,
   roadmapItems,
   siteProgressLabel,
@@ -84,6 +85,21 @@ describe('lessonStatus / currentLessonId', () => {
     expect(lessonStatus(l11!, { '1.1': T }, '1.1')).toBe('done');
     expect(lessonStatus(l11!, {}, '1.1')).toBe('current');
     expect(lessonStatus(l11!, {}, '1.2')).toBe('todo');
+  });
+});
+
+describe('publishedLessonGroups', () => {
+  it('只列含已上线课的阶段和已上线课，部分发布的阶段总节数仍计入编写中的课', () => {
+    expect(
+      publishedLessonGroups(sample).map(({ stage, lessons, total }) => [
+        stage.id,
+        lessons.map(({ id }) => id),
+        total,
+      ]),
+    ).toEqual([
+      ['1', ['1.1', '1.2'], 3],
+      ['2', ['2.1', '2.2'], 2],
+    ]);
   });
 });
 

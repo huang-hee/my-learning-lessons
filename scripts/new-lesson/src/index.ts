@@ -3,9 +3,8 @@ import { parseArgs } from 'node:util';
 import { loadCurriculum } from '@mll/curriculum/node';
 import { createLesson, NewLessonError, TEMPLATES, type TemplateName } from './create.ts';
 
-/** pnpm new:lesson <编号> --template <node-ts|react|python> */
 const USAGE = `用法：pnpm new:lesson <编号> --template <${TEMPLATES.join('|')}>
-  按课程总表生成 lessons/<阶段>/<课程>/：lesson.json、package.json、配置，以及最小的起始代码、参考答案和判题测试。
+  按课程总表生成 lessons/<阶段>/<课程>/：lesson.json、配置，以及最小的起始代码、参考答案和判题测试。
   课程目录已存在时不覆盖。`;
 
 const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
@@ -35,7 +34,7 @@ try {
   for (const file of created.files) console.log(`  ${file}`);
   console.log('');
   console.log('接下来：');
-  if (template === 'python') {
+  if (template === 'python' || template === 'rust') {
     console.log(
       '  1. 按课文改写起始代码、参考答案和判题测试，判题：pnpm lesson test <编号> --solution',
     );

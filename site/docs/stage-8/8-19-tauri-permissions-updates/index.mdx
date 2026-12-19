@@ -1,0 +1,211 @@
+---
+lesson: '8.19'
+language: rust
+goals:
+  - 说清应用注册的插件怎样通过能力配置对本地窗口开放命令
+  - 写出只接受本机更新源、只提示更高稳定版的 Rust 规则
+  - 判断更新清单、包签名和 macOS 安装映像各自解决什么问题
+  - 判断回退应用时哪些本地数据需要单独处理
+prerequisites:
+  - '8.18'
+---
+
+## 为什么需要
+
+差旅制度 8.18 已经能从桌面窗口读取。到了交付环节，另一台 Mac 需要一个能打开的安装映像。同事还希望点一下就能看到系统提示，应用新版来了也能知道。窗口如果只要弹提示，应用就只给它弹提示的权限。更新如果只要预检，应用就只读清单、下载和验签。
+
+本课的实验有两个应用版本。应用 `1.0.0` 显示差旅制度 `travel/expense-policy` v1，每晚 500 元；应用 `1.1.0` 显示该文档 v2，每晚 650 元。**应用版本描述可执行包，制度版本描述知识文档**。这里只用两份固定值观察应用间的变化，无需加载真实公司文档。
+
+先在项目根目录执行 `pnpm lesson demo 8.19`。终端演示无需桌面依赖：
+
+```text title="Rust 演示"
+第一幕 · 更新源
+127.0.0.1:44391 -> http://127.0.0.1:44391
+0.0.0.0:44391 -> 拒绝
+第二幕 · 稳定通道
+1.0.0 -> 1.1.0: 提供更新
+1.0.0 -> 1.1.0-rc.1: 保持当前版本
+1.0.0 -> 0.9.0: 保持当前版本
+```
+
+后面 8.20 会把多种本地工作台操作接进 Tauri。同样可以从每个窗口真正要做的事推导它的权限。
+
+## 原理
+
+### 插件注册之后，谁可以用哪条命令？
+
+8.18 的 `invoke` 会把 WebView 请求发给 Rust 进程。加入 Dialog 插件后，Rust 多了消息框和文件选择框等命令。**注册插件提供命令，能力配置决定本地页面能调用哪些命令**。可以把它类比成服务端注册路由再加权限校验：只从 React 里隐藏一个按钮，服务端路由依然存在。
+
+<Figure
+  name="stage-8/8-19-tauri-permissions-updates/dialog-capability"
+  caption="同一个 Dialog 插件，分别授权不同命令"
+  alt="本地 main 窗口的调用先匹配 Tauri 能力配置。显示消息有 dialog:allow-message，调用进入系统消息框；文件选择缺少权限，调用被拒绝。"
+/>
+
+`main.json` 中的 `windows` 匹配窗口标签，`permissions` 列出允许的命令。本课的页面可以读应用内固定制度摘要、发起本地验证、弹系统消息框。文件选择、保存和 updater 的前端命令没有授权。多个能力配置如果同时匹配同一窗口，窗口会获得它们合在一起的访问权限。这里在 `tauri.conf.json` 的 `app.security.capabilities` 显式只引用 `main`。命令注册和 Rust 自身的业务检查仍要各自做好。参见 [Tauri 能力配置](https://v2.tauri.app/security/capabilities/)。
+
+两个应用命令由 `build.rs` 的 `AppManifest` 生成权限标识符，再用 `invoke_handler` 接入 IPC。Dialog 已提供自己的权限。前端沿用无打包器页面，直接走和 Dialog JavaScript 包同样的 IPC 调用；业务项目可以用该包导出的 `message()`。
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src-tauri/build.rs" lines="1-5"
+```
+
+```js file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/web/app.js" lines="20-27"
+```
+
+### 更新先问版本，再验下载内容
+
+**更新清单**类似一个发布 API 的响应。客户端用其中的 `version` 比较正在运行的应用版本，用 `url` 找到待下载的包，用 `signature` 验证包。实验切换不同的应答，应用始终访问同一个回环地址上的两个固定路径。
+
+```python file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/release_lab.py" region="manifest"
+```
+
+**包签名**由发布侧用私钥生成，客户端用预先配置的公钥验证。它验证下载内容来自持有对应私钥的一方并保持完整。这里还开启 `requireSignedVersion`，要求签名绑定的应用版本与清单一致。拿到清单、比较出版本更高、下载完成，分别只是进度，验签成功才表示验证完成。包签名和 Apple 的应用代码签名、公证是各自独立的检查。
+
+```python file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/release_lab.py" region="overlay"
+```
+
+普通启动只注册 Dialog。打包脚本把 `plugins.updater` 写入本次构建的配置，应用读取到这段配置才注册 Updater。实验更新的 HTTP 请求限制在 `127.0.0.1`。脚本用端口 0 让系统分配一个实际监听端口，然后才将分配好的端口交给客户端。客户端拒绝其他地址，只收同源固定路径的包，并禁用网络代理和重定向。实际分发应按平台要求完成代码签名与公证，并用 HTTPS 更新源。本课两把实验用钥匙随临时目录清理，留存的 DMG 内只有验签用公钥。参见 [Tauri Updater](https://v2.tauri.app/plugin/updater/) 和 [macOS DMG](https://v2.tauri.app/distribute/dmg/)。
+
+### 保持当前版本和回退是两件事
+
+`1.0.0` 下载失败时仍运行 **原来的**应用，这个现象叫保持当前版本。假如团队已装了 `1.1.0`，制度摘要显示每晚 650 元，再把清单指回 `1.0.0`，本课的稳定版规则会直接跳过。生产中可发布一个经过验证的更高修复版本，例如 `1.1.1`，让它恢复旧的业务行为。
+
+旧应用也可能读不懂新应用已写入的数据。比如新版把住宿上限存成了「地点 → 金额」映射，旧版只接受一个数字。恢复旧二进制之前要验证数据兼容或恢复经过验证的备份，再决定是否回退。本课的制度摘要来自固定值，更新实验只到 `download()`，应用包和用户数据在验证链中均未被替换。
+
+## 动手写
+
+先在项目根目录执行 `pnpm lesson start 8.19`。下面文件路径都相对 `workspace/8.19`。在项目根运行 `pnpm lesson test 8.19` 查看进度，起始 **2 / 7**。终端判题只编译根目录的 Rust crate，和桌面的 `src-tauri/Cargo.toml` 是两个入口。
+
+### 第 1 步：约束更新源并只开放消息框
+
+在 `src/lib.rs` 顶部，把 `SocketAddr` 的导入改为 `use std::net::{Ipv4Addr, SocketAddr};`。替换 `release_base` 函数。对 `SocketAddr` 匹配时，`V4` 分支还能用守卫判断地址和端口。这里端口 0 对监听者有意义，客户端需要服务最终拿到的非零端口。
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/steps/step1/src/lib.rs" region="source"
+```
+
+用下列内容替换 `src-tauri/capabilities/main.json`。源码里的 `tauri_plugin_dialog::init()` 已注册插件，只修改允许调用的权限。
+
+```json file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/steps/step1/src-tauri/capabilities/main.json" lines="1-6"
+```
+
+在仓库根运行 `pnpm lesson test 8.19`，此时 **4 / 7**。本机具备 Tauri 桌面编译环境时，可从仓库根执行 `cargo run --locked --manifest-path workspace/8.19/src-tauri/Cargo.toml`。打开窗口后点「显示系统提示」会调用系统消息框。点「检查文件选择权限」，状态显示权限拒绝。更新预检由第 2 步的打包脚本启用。关掉窗口后再改下一步。
+
+### 第 2 步：只提示较新的稳定版并生成 DMG
+
+在 `src/lib.rs` 替换 `offer_release`；`semver::Version` 已导入。用 `pre.is_empty()` 判断候选版是不是稳定版，`cmp_precedence()` 比较语义版本优先级，忽略 `+` 后的构建元数据。两个条件都满足才提供更新。
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/lib.rs" region="offer"
+```
+
+再次替换 `src-tauri/capabilities/main.json`，增加 `allow-verify-update`。Rust 的 `verify_update` 命令从启动状态拿实验地址。前端只能发起验证，无需提供源地址。
+
+```json file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src-tauri/capabilities/main.json" lines="1-6"
+```
+
+`src-tauri/src/main.rs` 已接好原生验证流程。它调用本课刚写完的两个函数。先 `check()` 验证是否有可提示的候选版，再用 `download()` 读取并校验包。检查和下载错误分别从对应的步骤返回给调用者。
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src-tauri/src/main.rs" region="verify"
+```
+
+在项目根再次运行 `pnpm lesson test 8.19`，此时 **7 / 7**。然后用装有 Xcode 命令行工具、Rust、Node.js、npm 和 Python 3 的 Mac 执行：
+
+```bash
+python3 lessons/stage-8/8-19-tauri-permissions-updates/examples/release_lab.py workspace/8.19
+```
+
+脚本调用 Tauri CLI 构建两份本机架构的 `.app`。它将 `1.1.0` 打成待验证的应用归档，用 macOS 磁盘映像工具将 `1.0.0` 放进用于首次安装的 DMG。第一次执行可能需要下载依赖。脚本检查磁盘映像，并打印留在临时目录中的 DMG 路径；加 `--interactive` 可接着从临时应用包打开实验窗口，点「验证本地更新包」，看到当前制度依然为 v1。实验签名材料、更新归档、默认构建产物和 DMG 都写入临时目录。构建时也可能在工程的 `src-tauri/gen/schemas/` 和 `src-tauri/permissions/autogenerated/` 下生成 Git 忽略的文件。
+
+默认流程中的三次原生探针结果如下：
+
+```text title="macOS 更新预检"
+较新稳定版 → 1.1.0 已通过签名验证，当前应用未替换
+包内容与签名不匹配 → 更新拒绝：The signature verification failed
+已经运行相同版本 → 没有更高的稳定版本
+```
+
+## 常见错误
+
+- **注册 Dialog 就直接调用，却忘了加权限。** 第 1 步前调用「显示系统提示」会收到拒绝。第 1 步只加 `dialog:allow-message` 即可让它成功；文件选择仍应拒绝。
+- **把监听端口 0 当连接端口。** 完成第 1 步后，把 `workspace/8.19/src/main.rs` 地址列表里的 `127.0.0.1:44391` 改为 `127.0.0.1:0`，从项目根运行 `pnpm lesson demo 8.19 --mine`。第一幕会打印「拒绝」。监听者采用端口 0 后，应读取系统分配的端口。
+- **把地址当作任意字符串。** 起始代码会接受 `0.0.0.0:44391`，把本该限定给实验进程的设置变成可连接目标。匹配明确的地址和端口，让实验边界在 Rust 入口成立。
+- **用字符串比较应用版本。** 用当前 `1.9.0`、候选 `1.10.0` 试，直接比较字符串会漏报新版。按整数段和预发布标识的语义比较才能得到本课要的顺序。
+- **有更新就把下载结果当安装结果。** 运行打包脚本会看到正常包通过验签、损坏包被拒绝。同意更新和替换应用还要做额外步骤，本课只执行验证。
+- **用清单回指旧版执行回退。** 演示里的 `0.9.0` 会保持当前版本。稳定通道按版本向前更新；回退需要单独安排应用与本地数据的兼容检查。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="Rust 已注册 Dialog，main 窗口只有 dialog:allow-message。点击文件选择按钮会怎样？"
+  options={['选择框正常打开，插件已经有文件选择命令', '调用被 Tauri 拒绝', '先弹消息框，请用户追加文件访问权限', '更换前端按钮的 id 后可以打开选择框']}
+  answer={2}
+  explanation="权限按窗口和命令匹配。注册插件提供命令实现，调用文件选择需要自己的权限；消息框的权限只覆盖消息命令。"
+/>
+
+<Quiz
+  type="single"
+  question="本机服务监听 127.0.0.1:0 后得到端口 49182。给课程客户端哪个地址？"
+  options={['127.0.0.1:49182', '127.0.0.1:0，由客户端询问内核后自动追踪', '0.0.0.0:49182，连接时交给系统选择网卡', '[::1]:49182，所有回环地址都应通过本课规则']}
+  answer={1}
+  explanation="本课只认 127.0.0.1 和服务实际取得的非零端口。端口 0 供监听进程向系统动态申请端口，客户端需要具体端口。"
+/>
+
+<Quiz
+  type="single"
+  question="已经运行 1.0.0，哪个候选版会进入本课的稳定通道验证？"
+  options={['0.9.0，使用较小号码代表修复', '1.0.0+build.8，构建编号更大', '1.1.0-rc.1，更高版本的候选发布', '1.1.0，较高的稳定版']}
+  answer={4}
+  explanation="候选必须是稳定版，且语义版本优先级更高。构建元数据不参与优先级，rc 表示预发布。"
+/>
+
+<Quiz
+  type="single"
+  question="清单检测出 1.1.0，文件下载完成但没通过签名验证。终端探针应该报告什么？"
+  options={['切换到新版并显示每晚 650 元', '记录更新完成，启动时再验证应用', '拒绝更新，当前应用包保持原状', '改用安装盘重新开始，并静默替换原来的应用']}
+  answer={3}
+  explanation="检查清单和下载完成都是中间阶段，验签失败时实验返回错误。完成安装需要明确的安装操作，下载流程不会执行它。"
+/>
+
+<Quiz
+  type="single"
+  question="刚生成一份经过 updater 实验签名的应用归档。它对 macOS 发布有什么含义？"
+  options={['公钥已经代替 Apple 开发者身份，应用可以直接面向客户分发', '归档可由 updater 验签，Apple 签名和公证另办', '把归档改名为 dmg 就具备 Apple 公证', '系统只看文件名中的版本，需要把名字改成高版本']}
+  answer={2}
+  explanation="Updater 的签名针对更新包字节与绑定的版本。Apple 的代码签名和公证有独立的平台流程，改文件名无法完成任一类检查。"
+/>
+
+<Quiz
+  type="single"
+  question="新版已经写入旧版读不了的配置。原应用需要恢复旧的业务行为，应同时确认什么？"
+  options={['确认数据可被恢复后的应用读取', '确认旧版二进制文件名与新版完全相同', '确认两个版本的磁盘占用量差距足够小', '确认清单还能返回相同的文档库显示名称']}
+  answer={1}
+  explanation="应用代码和本地数据各有版本演进。恢复旧行为时要检查数据兼容性、迁移或备份；二进制同名也可能读不了新结构。"
+/>
+
+## 练习
+
+在 `workspace/8.19/src/lib.rs` 实现 `release_base` 与 `offer_release`，完成两步中的窗口权限配置。终端判题会检查这七条：
+
+- 接受 IPv4 地址 127.0.0.1 的非零端口，返回保留端口的 HTTP 基地址
+- 拒绝所有其他地址，包括未指定地址、其他 IPv4 地址与 IPv6 地址
+- 拒绝把端口 0 当作可连接的更新源
+- 按语义版本优先级提供更高的稳定版
+- 跳过优先级低于当前应用版本的候选版
+- 稳定通道跳过预发布候选版
+- 跳过同优先级的候选版，忽略构建元数据差异
+
+在 Mac 上另外执行打包脚本，通过桌面按钮和终端输出来检查三件事：消息框能打开、文件选择被拒绝、验证更新包后仍停留在旧版。Linux 可以完成全部终端判题；macOS DMG 由 macOS 生成。
+
+## 小结
+
+- 权限是一笔从具体窗口发出的、针对具体命令的授权。Dialog 的 `allow-message` 只满足弹消息框的需求。
+- 稳定版规则决定尝试验证哪个版本。下载校验结合公钥和版本绑定检查更新包，验证成功之后仍由应用决定何时安装。
+- DMG 用于首次获得应用，应用更新归档用来更新已有应用。恢复旧行为时，要同时处理版本策略和本地数据兼容。
+
+## 延伸阅读
+
+- [Tauri 能力配置与窗口匹配](https://v2.tauri.app/security/capabilities/)
+- [Dialog 插件的权限表](https://v2.tauri.app/plugin/dialog/#permission-table)
+- [Tauri Updater 配置与发布清单](https://v2.tauri.app/plugin/updater/)
+- [Tauri 的 macOS DMG 分发](https://v2.tauri.app/distribute/dmg/)
+- [语义版本优先级](https://semver.org/lang/zh-CN/#spec-item-11)

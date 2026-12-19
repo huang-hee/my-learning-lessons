@@ -1,0 +1,63 @@
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct PolicyId {
+    library: String,
+    document: String,
+    version: String,
+}
+
+impl PolicyId {
+    pub fn new(library: &str, document: &str, version: &str) -> Self {
+        Self {
+            library: library.to_owned(),
+            document: document.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+}
+
+pub enum PolicySource {
+    End,
+    Entry {
+        id: PolicyId,
+        rate: u32,
+        fallback: Box<PolicySource>,
+    },
+}
+
+impl PolicySource {
+    pub fn prepend(self, id: PolicyId, rate: u32) -> Self {
+        Self::Entry {
+            id,
+            rate,
+            fallback: Box::new(self),
+        }
+    }
+
+    // #region find
+    pub fn find(&self, _id: &PolicyId) -> Option<u32> {
+        None
+    }
+    // #endregion find
+}
+
+#[derive(Clone, Default)]
+pub struct LocalCache {
+    _placeholder: (),
+}
+
+impl LocalCache {
+    pub fn get_or_load(&self, _id: PolicyId, load: impl FnOnce() -> u32) -> u32 {
+        load()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ThreadCache {
+    _placeholder: (),
+}
+
+impl ThreadCache {
+    pub fn get_or_load(&self, _id: PolicyId, load: impl FnOnce() -> u32) -> u32 {
+        load()
+    }
+}

@@ -1,0 +1,319 @@
+---
+lesson: '8.9'
+language: rust
+goals:
+  - 说清模块、crate、包和工作区各自的边界
+  - 写出能复用制度查询逻辑的 Cargo 多包工作区
+  - 判断一个函数能否通过指定路径被另一个 crate 调用
+  - 写出由命令行包转发给依赖包的编译期开关
+prerequisites:
+  - '8.1'
+  - '8.4'
+  - '5.2'
+---
+
+## 为什么需要
+
+命令行工具把差旅住宿限额写死成了 500 元。用它核对新版报销单时，650 元的限额也被报成了 500 元。财务库还有一份同名制度，单凭文件名也分不清。
+
+从仓库根目录运行起始示例，看看三条查询现在会得到什么。
+
+```bash
+cargo run --locked --quiet --manifest-path \
+  lessons/stage-8/8-9-modules-crates-workspaces/starter/Cargo.toml
+```
+
+```text title="运行输出"
+travel/expense-policy v1：500 元/晚
+travel/expense-policy v2：500 元/晚
+finance/expense-policy v1：500 元/晚
+```
+
+正确的差旅限额是 v1 每晚 500 元、v2 每晚 650 元。这节课给财务库的同名制度准备了一条每晚 420 元的样本，便于检验是否查对了库。一份确切的制度由库、文档和版本三项一起标识。
+
+先把查询从打印逻辑里拆出来，再把它做成独立库。以后命令行和 [8.18 的桌面命令](/stage-8/8-18-tauri-commands/) 都可以复用这种独立业务库的做法。给核对人员的构建可以多带一条制度依据，日常构建默认只有三条限额。
+
+## 原理
+
+### 模块组织名字，crate 划分编译边界
+
+先看完成后的工程。
+
+```text
+Cargo.toml                 工作区清单兼根包清单
+Cargo.lock                 工作区共享锁文件
+src/
+  main.rs                  根包的二进制 crate 入口
+  lib.rs                   根包的库 crate 入口
+crates/policy-core/
+  Cargo.toml               制度查询包的清单
+  src/
+    lib.rs                 制度库 crate 入口
+    policy.rs              查询模块
+    fixtures.rs            样本数据模块
+```
+
+Rust 编译器从 crate 根文件开始。例如 Cargo 默认把 `src/lib.rs` 当作库 crate 的根，把 `src/main.rs` 当作二进制 crate 的根。两个文件同时存在时，同一个包里就有两个独立的 crate。这也是 `main.rs` 能用 `expense_cli::nightly_limit` 调用同包库入口的原因。
+
+模块是 crate 内用来组织名字和控制访问的单位。把函数移到文件里后，还要在模块树里声明它。本例在 `lib.rs` 里写 `mod policy;`，编译器才会把同级的 `policy.rs` 接到树上。模块也可以直接写在同一个文件里。
+
+包是 Cargo 用 `Cargo.toml` 管理的单位。一个包至少有一个 crate，最多只有一个库 crate，可以有多个二进制 crate。可以类比 [5.2 的 pnpm 工作区](/stage-5/5-2-monorepo-boundaries/) 中用 `package.json` 管理的包。Rust 的模块树由 `mod` 声明决定，不能只从文件位置推断调用路径。
+
+<Figure
+  name="stage-8/8-9-modules-crates-workspaces/workspace-boundaries"
+  caption="图 1　命令行包通过公开接口使用规则库"
+  alt="Cargo 工作区有 expense-cli 和 policy-core 两个包。命令行 crate 经本包的库入口调用 policy-core 的公共入口。policy 和 fixtures 放在 policy-core 库里。"
+/>
+
+### 调用方能走通整条路径才有权限
+
+根包的库 crate 通过 `policy_core::nightly_limit` 调用制度库。把调用路径改成 `policy_core::policy::nightly_limit`，`cargo check --locked` 就会报错。
+
+```text title="运行输出（节选）"
+error[E0603]: module `policy` is private
+```
+
+`nightly_limit` 上有 `pub`，但沿这条路径从 crate 根往下走时，`policy` 模块本身是私有的。`pub use policy::nightly_limit;` 在 crate 根提供一条可公开使用的短路径。它像在 JS 包入口写 `export { nightlyLimit } from './policy'`。Rust 还会检查路径上每一级模块的可见性。
+
+在制度库内部，`policy.rs` 还能通过 `crate::fixtures` 调用同一库的 `lookup`。用 `pub(crate)` 把这个函数限制在当前 crate，两个兄弟模块可以共享实现。这里的 `crate::` 指当前正在编译的 crate 根。例如 `main.rs` 和 `lib.rs` 属于不同 crate，即使它们在同一个包里。
+
+### 同一个工作区也要声明包依赖
+
+根 `Cargo.toml` 同时有 `[package]` 和 `[workspace]`。前者定义要运行的根包 `expense-cli`，后者告诉 Cargo 这一组包可以一起检查，共用根目录的 `Cargo.lock` 和默认的 `target/`。
+
+`members` 把 `crates/policy-core` 列成成员。还要在 `[dependencies]` 下声明路径依赖，Rust 才能在根包里解析 `policy_core`。Cargo 也会自动把工作区目录内的路径依赖加入成员，除非用 `exclude` 等配置排除它。显式写出 `members` 可以在清单上直接看到成员。
+
+从完成后的工程根目录运行以下命令。`--workspace` 选择整个工作区，`-p` 用包名来选一个包，`--lib` 只检查它的库目标。
+
+```bash
+cargo check --locked --workspace
+cargo check --locked -p policy-core --lib
+```
+
+Cargo 清单里的包名是 `policy-core`。这个库沿用 Cargo 的默认库名字，Rust 代码里就写 `policy_core`。
+
+### Feature 在编译时决定有哪些代码
+
+从工程根目录分别运行两次。第二次用同样的输入，输出多出一条依据。
+
+```bash
+cargo run --locked --quiet
+cargo run --locked --quiet --features details
+```
+
+```text title="运行输出（开启 details）"
+travel/expense-policy v1：500 元/晚
+travel/expense-policy v2：650 元/晚
+finance/expense-policy v1：420 元/晚
+核对依据：travel/expense-policy v2，住宿上限 650 元/晚
+```
+
+`--features details` 打开根包 `expense-cli` 的开关。它声明 `details = ["policy-core/details"]`，因此 Cargo 也开启依赖包的同名开关。两包里的名字恰好一样。转发关系来自清单里的这一条配置。
+
+编译器看到 `#[cfg(feature = "details")]` 时，只在这个包启用了 `details` 的构建中保留标注的项或语句。默认构建中，制度库不包含 `explain_limit`，根包也不编译调用它的语句。对比 JS 在运行时读环境变量再进 `if`，Cargo feature 像是给打包阶段选择要包含的实现。一次构建中多条普通依赖同时请求同一个包时，它通常会启用这些请求的特性并集，所以把特性设计成增加能力更容易组合。本课增加的是详情，基础限额查询的结果不变。
+
+## 动手写
+
+先在仓库根目录运行 `pnpm lesson start 8.9`。下面修改 `workspace/8.9` 里的文件。Cargo 命令在练习目录运行，验证进度的 `pnpm lesson test 8.9` 在仓库根目录运行。
+
+### 第 1 步　在库 crate 内拆查询和样本
+
+先让三段制度身份都参与查询。库名和文档名用 `&str` 借用文字，版本号用 `u32`。能找到时返回 `Some`，任何一项对不上都返回 `None`。
+
+新建 `src/fixtures.rs`，让 `lookup` 在当前 crate 内可见。
+
+```rust title="src/fixtures.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step1/src/fixtures.rs" lines="1-8"
+```
+
+新建 `src/policy.rs`。它从同一 crate 里导入 `fixtures`，提供 `nightly_limit` 作为调用入口。
+
+```rust title="src/policy.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step1/src/policy.rs" lines="1-5"
+```
+
+换掉 `src/lib.rs` 的旧函数。声明两个模块，再把 `nightly_limit` 转出到库入口。`src/main.rs` 已经从 `expense_cli` 库 crate 使用这个入口。
+
+```rust title="src/lib.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step1/src/lib.rs" lines="1-4"
+```
+
+```bash
+cargo run --locked --quiet
+```
+
+```text title="运行输出"
+travel/expense-policy v1：500 元/晚
+travel/expense-policy v2：650 元/晚
+finance/expense-policy v1：420 元/晚
+```
+
+判题通过 **3 / 7**。三个用例验证差旅版本、财务库同名文档和未找到时的返回值。
+
+### 第 2 步　把制度查询移进独立成员包
+
+新建 `crates/policy-core/src/`。把第 1 步的 `src/fixtures.rs`、`src/policy.rs` 和 `src/lib.rs` 移到这个目录下，文件名和内容都照旧。`policy.rs` 里的 `crate::fixtures` 现在从 `policy-core` 的 crate 根找模块。
+
+移动后的库入口仍声明两个内部模块，并在根路径转出查询。
+
+```rust title="crates/policy-core/src/lib.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step2/crates/policy-core/src/lib.rs" lines="1-4"
+```
+
+在 `crates/policy-core/Cargo.toml` 写出库包的清单。
+
+```toml title="crates/policy-core/Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step2/crates/policy-core/Cargo.toml" lines="1-4"
+```
+
+把根 `Cargo.toml` 替换为以下内容，同时声明工作区和根包对成员的依赖。
+
+```toml title="Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step2/Cargo.toml" lines="1-10"
+```
+
+在原来的 `src/lib.rs` 写入下面的转出。`main.rs` 仍从 `expense_cli` 调用，独立的调用方也可以直接用 `policy_core`。
+
+```rust title="src/lib.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step2/src/lib.rs" lines="1"
+```
+
+工作区新增了一个包，先从练习目录更新根锁文件，再按锁文件检查和运行。
+
+```bash
+cargo generate-lockfile --offline
+cargo check --locked --workspace
+cargo run --locked --quiet
+```
+
+三条限额与第 1 步相同。判题通过 **6 / 7**。制度库现在能单独检查，私有路径也已经关上。默认构建没有详情函数，最后一项需要实际打开特性才会通过。
+
+### 第 3 步　让根包的特性开关传到制度库
+
+先在 `crates/policy-core/Cargo.toml` 末尾添加下面两行，注册成员包的 `details` 特性。空列表表示打开它时无需再打开其他特性。
+
+```toml title="crates/policy-core/Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step3/crates/policy-core/Cargo.toml" lines="6-7"
+```
+
+在 `crates/policy-core/src/lib.rs` 的 `pub use` 之后追加 `explain_limit`。它复用查询函数，并在有制度时生成一行依据。
+
+```rust title="crates/policy-core/src/lib.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step3/crates/policy-core/src/lib.rs" lines="6-10"
+```
+
+在根 `Cargo.toml` 末尾添加一段 `[features]`。把命令行选中的 `details` 转发到依赖。
+
+```toml title="Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step3/Cargo.toml" lines="12-13"
+```
+
+替换 `src/main.rs` 中从 `use` 到 `main` 结束的部分。保留后面的 `print_limit` 函数。打开开关时，在三条输出后追加差旅 v2 的依据。
+
+```rust title="src/main.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step3/src/main.rs" lines="1-12"
+```
+
+```bash
+cargo run --locked --quiet
+cargo run --locked --quiet --features details
+```
+
+第一次还是三条限额，第二次多一条依据。判题通过 **7 / 7**。
+
+## 常见错误
+
+以下改动可以在做完练习后逐项试跑。每试完一项，恢复该项原来的代码，再试下一项。
+
+### 财务库的 v1 显示成了 500 元
+
+在 `crates/policy-core/src/fixtures.rs` 只按 `(document, version)` 匹配，把 v1 都返回 500 元。默认运行就能看到第三行错了，判题也会指出财务库 v1 的期望值。用库、文档和版本三项查询，才能定位财务库自己的制度。
+
+### 调用公开函数仍然报 E0603
+
+把根 `src/lib.rs` 改为从 `policy_core::policy::nightly_limit` 转出。运行 `cargo check --locked`，编译器会指出模块是私有的。应通过 `policy_core::nightly_limit` 访问库根转出的入口。把 `mod policy;` 改成 `pub mod policy;` 虽然能编译，却会让外部调用方走进内部路径，判题会捕捉到。
+
+### 两个包都在工作区，根包仍找不到制度库
+
+保留 `members`，从根 `Cargo.toml` 去掉 `[dependencies]` 中的 `policy-core` 声明。先去掉根 `details` 到依赖的转发，避免 Cargo 在读取清单时就停止。运行 `cargo check --offline`，会看到 `policy_core` 无法解析。成员关系让 Cargo 一起管理两个包，依赖关系才让根包拿到制度库。恢复清单后，运行 `cargo generate-lockfile --offline` 把路径依赖补回锁文件。
+
+### 打开根包特性，编译器却找不到详情函数
+
+把根 `Cargo.toml` 的 `details` 设成空列表，运行 `cargo run --locked --quiet --features details`。调用处参与编译，制度库的详情函数仍被条件编译排除，编译器会指出找不到它。补回 `"policy-core/details"`，让两边同时打开。
+
+### 命令行默认看不出变化，外部却能调用详情
+
+移掉 `crates/policy-core/src/lib.rs` 里 `explain_limit` 上方的 `#[cfg]`。默认命令行仍只打印三条，因为调用点还有编译条件。判题会单独用默认配置编译一个外部调用方并发现详情函数已公开。把条件补回函数定义，才能让默认构建真的不提供它。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="根包同时有 `src/lib.rs` 和 `src/main.rs`。按本课的清单，Cargo 会编译什么？"
+  options={['一个库 crate 和一个二进制 crate', '两个包，每个包都有自己的 Cargo.toml', '一个 crate，main.rs 和 lib.rs 都是它的根', '只有一个二进制 crate，lib.rs 和普通模块文件一样']}
+  answer={1}
+  explanation="根包只由一份 Cargo.toml 描述，但两个入口提供两个不同的 crate。普通模块文件由 mod 接进已有 crate 的模块树。"
+/>
+
+<Quiz
+  type="single"
+  question="`policy` 是私有模块，`nightly_limit` 是 pub，库根写了 `pub use policy::nightly_limit;`。外部能用哪条路径？"
+  options={['只能用 policy_core::policy::nightly_limit', '只能用 policy_core::nightly_limit', '两条路径都能用，函数上写 pub 就够了', '两条路径都不能用，私有模块里的函数无法转出']}
+  answer={2}
+  explanation="重导出给函数提供了一条公开的短路径。包含私有模块名的原路径仍然过不了 Rust 的可见性检查。"
+/>
+
+<Quiz
+  type="single"
+  question="根清单列出了 `crates/policy-core` 成员，却没有声明依赖。为什么根包找不到 `policy_core`？"
+  options={['库名里有连字符，必须把 Cargo 包名改成下划线', '该成员没有 main 函数，Cargo 无法编译它', '成员关系只负责共同管理，根包还需要声明依赖', '一个有根包的 Cargo.toml 不能再声明工作区']}
+  answer={3}
+  explanation="工作区成员共用锁文件和构建目录，依赖关系还要由调用方声明。默认库名中的下划线已经符合 Rust 的导入写法。"
+/>
+
+<Quiz
+  type="single"
+  question="只给根包写 `details = []`，仍按本课写法用 `#[cfg]` 守住两边的代码。开启根包的 details 会怎样？"
+  options={['两个包的同名特性会一起打开，正常输出依据', '只打开库包的特性，根包直接跳过受控的调用', '根包能调用详情，因为 pub 可以绕过编译条件', '根包编译调用，但库里没有这个函数']}
+  answer={4}
+  explanation="每个包单独声明自己的特性。同名不代表自动转发，根包需要显式请求 policy-core/details。pub 只影响已参与编译的项。"
+/>
+
+<Quiz
+  type="single"
+  question="差旅库有 expense-policy v1、expense-policy v2、meal-policy v1，财务库也有 expense-policy v1。调用方可以指定其中任意一份制度。查询键最少要带哪些字段？"
+  options={['库、文档和版本', '只带文档和版本，再挑第一个匹配的库', '只带库和文档，一律使用查到的最新版本', '只带库和版本，按文档名的排序选第一项']}
+  answer={1}
+  explanation="库区分两库的 expense-policy v1，文档区分差旅库里的 expense-policy v1 和 meal-policy v1，版本区分差旅库里的 expense-policy v1 和 v2。省去任意一项，至少有两份制度共用同一个键。"
+/>
+
+<Quiz
+  type="single"
+  question="`policy.rs` 需要调用 `fixtures.rs` 里的 `lookup`，但调用方包不需要直接用它。给 lookup 写哪一种可见性合适？"
+  options={['省略修饰符，兄弟模块天然能访问彼此的函数', 'pub(crate)，允许当前 crate 的模块共享该函数', 'pub(super)，把函数公开给根包的二进制 crate', 'pub，只有另一个文件里的函数才需要受限']}
+  answer={2}
+  explanation="pub(crate) 足够让同一个库里的兄弟模块调用。默认私有的函数只对声明它的模块及其后代可见。pub(super) 在这里也可让共同父模块及其后代使用，但不会跨到另一个 crate。"
+/>
+
+## 练习
+
+在仓库根目录运行以下命令。已有练习目录可以直接接着写。
+
+```bash
+pnpm lesson start 8.9
+pnpm lesson test 8.9
+pnpm lesson demo 8.9 --mine
+```
+
+判题检查下面七项。
+
+- 同一差旅制度的 v1 每晚限额是 500 元，v2 是 650 元。
+- 财务库的同名制度 v1 每晚限额是 420 元。
+- 库、文档或版本任一项找不到时，返回 None。
+- 在工作区根目录能单独检查 policy-core 的库目标。
+- 外部调用方能从 policy_core 根路径导入限额查询，不能通过 policy 模块路径导入它。
+- 默认运行只显示三条限额，外部调用方无法导入详情函数。
+- 开启根包的 details 特性后，库提供制度依据，命令行额外显示差旅库 v2 的依据。
+
+## 小结
+
+- 用 `mod` 把实现接入 crate 的模块树，用 `pub use` 公开稳定路径。用 `pub(crate)` 在同一个 crate 内共享实现。
+- `Cargo.toml` 定义包，Cargo 从各目标的根文件出发编译各自的 crate。工作区管理一组包，调用方在依赖表里声明要用的库。
+- Cargo feature 是编译期开关。要让根包的开关添加依赖库的能力，在根包的特性列表里写出转发关系。
+- 制度查询同时依赖库、文档、版本。命令行和其他调用方可以复用同一个入口。
+
+## 延伸阅读
+
+- 包、crate 和默认入口文件。[The Rust Book · Packages and Crates](https://doc.rust-lang.org/book/ch07-01-packages-and-crates.html)
+- 模块可见性、调用路径和重导出。[The Rust Reference · Visibility and Privacy](https://doc.rust-lang.org/reference/visibility-and-privacy.html)
+- 根包、成员和工作区命令。[The Cargo Book · Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html)
+- 声明特性以及怎样打开依赖的特性。[The Cargo Book · Features](https://doc.rust-lang.org/cargo/reference/features.html#dependency-features)

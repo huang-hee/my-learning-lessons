@@ -1,0 +1,266 @@
+---
+lesson: '8.2'
+language: rust
+goals:
+  - 判断赋值和参数传递什么时候移动 String，什么时候复制值
+  - 说清 JavaScript 对象别名与 Rust 引用各自允许的操作
+  - 写出共享借用和可变借用，按使用顺序解决冲突
+  - 写出 UTF-8 边界正确的字符串切片，并判断它从哪里借来
+prerequisites:
+  - '8.1'
+---
+
+## 为什么需要
+
+差旅库里的 `expense-policy` 从 v1 的每晚 500 元改为 v2 的 650 元。财务库也有同名文档。核对制度时要保留库名、文档名和版本，例如 `travel/expense-policy/v2`。生成预览只需要读身份，制作新版本则要保留已发布的版本。
+
+先试试 JavaScript。两个绑定指向同一个对象时，通过 `alias` 修改金额，`original` 也会读到新值。
+
+```js file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/js-alias.mjs" lines="1-4"
+```
+
+```text title="运行输出"
+650
+```
+
+现在看 Rust 练习里的 `let reader = input;`。这里的 `input` 是拥有文本的 `String`。下一行读 `reader` 没问题，再读 `input` 时编译器就报错：
+
+```text title="运行输出（节选）"
+error[E0382]: borrow of moved value: `input`
+```
+
+从仓库根目录运行 `pnpm lesson test 8.2 --starter` 可复现。这节课会修好八个类似的程序。下一节 8.3 会继续讲如何在函数签名里表达引用之间的关系，用它写一个直接借用输入文本的解析器。
+
+## 原理
+
+### 移动交出所有权
+
+所有权规则决定一个值由谁持有，以及何时清理它。以 `String` 为例，文本字节存在一块可以增长的堆内存里，`String` 记录这块内存的位置、长度和容量。当前的所有者离开作用域时，Rust 会清理这个值并释放它拥有的内存。
+
+`let owner = original;` 转移原来那个 `String` 的所有权，这叫**移动**。移动完成后，`owner` 接手清理，`original` 不能再读，原来的文本字节也没有再复制一份。把 `String` 按值传给函数时同样会移动。需要新旧两份都能独立改时，可以显式用 `clone()` 复制文本。
+
+像 `u32` 这样的类型实现了 `Copy`，赋值时把值复制一份，原绑定仍可使用。下面两次都读得到 `500`。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/copy.rs" lines="1-5"
+```
+
+```text title="运行输出"
+原值：500，复制结果：500
+```
+
+JavaScript 对象可以被多个变量引用，运行时根据可达性做垃圾回收。它允许两个别名先后写入同一个对象。React 的不可变更新是开发者遵守的约定，不能当成 Rust 编译器检查借用的规则。
+
+### 借用只拿到一段时间的访问权
+
+`&identity` 创建**共享引用**，用来读取 `identity`。`&mut identity` 创建**可变引用**，用于独占地读写它。创建这两种引用都保留原来的所有权。
+
+<Figure
+  name="stage-8/8-2-ownership-borrowing/ownership"
+  caption="图 1　移动、共享借用和可变借用分别允许谁访问数据"
+  alt="三种操作都从 identity 拥有 String 开始。移动后 owner 接手所有权，原绑定不能再读。共享借用的 view 可以和其他读者并存。可变借用的 editor 在借用期间独占访问。两种借用都保留原所有者。"
+/>
+同一段数据可以同时被多个共享引用读取。可变引用使用期间，不能同时通过其他活跃引用访问它。在下面这段代码里，`view` 最后一次用于打印，随后就能用 `editor` 修改同一个字符串。两次借用都写在 `main` 的同一个花括号内。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/solution/src/main.rs" lines="9-15"
+```
+
+```text title="运行输出（节选）"
+更新前：travel/expense-policy
+更新后：travel/expense-policy/v2
+```
+
+如果把打印 `view` 的那行移到修改后面，编译器会用 `E0502` 拦住。对照 React 常见的闭包问题，JavaScript 别名可能在你没留意的地方继续被读取，Rust 在编译时就检查这次读是否和修改重叠。
+
+### 切片表示原数据的一段
+
+`&str` 是对一段 UTF-8 文本的引用，叫**字符串切片**。它记录从哪里读和读多少字节。函数参数写成 `&str` 可以接收字符串字面量、从 `&String` 转来的引用，也可以直接接收切出来的一段。数组也能切出连续元素，例如 `&limits[..2]` 表示前两个元素，索引按元素算。
+
+字符串的范围则按**字节**算。对 `&other[..slash]`，上界 `slash` 不包含在结果里。用 `find('/')` 找到分隔符的字节位置，斜杠在 UTF-8 里占一个字节，所以 `slash + 1` 正好是下一段的起点。这里的 `expect` 是练习输入约定，找不到斜杠会停止程序并显示提示。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/solution/src/main.rs" lines="18-22"
+```
+
+```text title="运行输出（节选）"
+库名：finance，文档：expense-policy
+```
+
+从 `String` 切出的文本依赖原来的字节。原值被释放后引用就不能继续用，编译器会拒绝返回指向函数内临时字符串的切片。如果需要把结果带走，可以借用仍由调用方持有的输入，或返回拥有文本的 `String`。
+
+## 动手写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 8.2" />
+
+在 `workspace/8.2/exercises/` 修改八个文件。每个文件里的 `std::env::args().nth(1).expect(...)` 读取命令行传入的第一个参数，给 `main` 一个可用的 `String`。保留命令行输入和输出标签。判题会分别编译每个文件，并用英文、中文等输入运行编译通过的程序。起始是 **0/8**。练习文件放在 `exercises/`，演示程序放在 `src/`，未修的题不会挡住 Cargo 演示。
+
+可以从仓库根目录用 `pnpm lesson test 8.2` 逐题核对。若只想复现一个编译错误，可进入 `workspace/8.2`，例如运行：
+
+```bash
+rustc --edition=2024 --emit=metadata --out-dir "$(mktemp -d)" exercises/01_reuse.rs
+```
+
+### 第 1 步：让读者只借用文本
+
+在 `01_reuse.rs` 的 `main` 中把 `reader` 指向 `&input`，这样两行输出都有值可读。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step1/exercises/01_reuse.rs" lines="1-6"
+```
+
+在 `02_length.rs` 把 `byte_count` 的参数改成 `&str`，并在 `main` 里传入 `&input`。字符串的 `len()` 给出字节数，例如「差」在 UTF-8 中占三个字节。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step1/exercises/02_length.rs" lines="1-10"
+```
+
+重新判题应通过 **2/8**。
+
+### 第 2 步：决定修改谁的字符串
+
+在 `03_edit.rs` 的 `main` 里把传参改成 `&mut input`。原绑定已经写了 `let mut`，函数的参数也已经是 `&mut String`，现在 `push_str` 会更新调用方持有的文本。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step2/exercises/03_edit.rs" lines="1-9"
+```
+
+在 `04_draft.rs` 的 `main` 里用 `published.clone()` 初始化 `draft`。这里需要保留不受草稿修改影响的已发布身份，因此复制一份有用。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step2/exercises/04_draft.rs" lines="1-7"
+```
+
+重新判题应通过 **4/8**。
+
+### 第 3 步：错开读写和写写借用
+
+在 `05_sequence.rs` 的 `main` 里让 `version_editor` 先追加版本，再创建 `review_editor` 追加复核标记。第二次借用发生时，第一次借用已经用完。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step3/exercises/05_sequence.rs" lines="1-8"
+```
+
+在 `06_preview.rs` 的 `main` 里把打印 `preview` 的一行移到 `push_str` 前。预览输出的是追加之前的身份。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step3/exercises/06_preview.rs" lines="1-7"
+```
+
+重新判题应通过 **6/8**。
+
+### 第 4 步：从还活着的输入借切片
+
+在 `07_document.rs` 的 `main` 里把 `document` 改成 `&input[slash + 1..]`。`slash` 是当前输入里第一个斜杠的字节位置。库名变长时，这个位置也会变。切片从斜杠后一直读到末尾，例如从 `finance/expense-policy` 得到 `expense-policy`，从 `差旅/住宿/补充` 得到 `住宿/补充`。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step4/exercises/07_document.rs" lines="1-6"
+```
+
+在 `08_trim.rs` 的 `clean_identity` 中直接返回 `identity.trim()`。它得到的是去掉首尾空白后的切片，仍然借用调用方传进来的文本。例如，清理两端有空白的 `差旅/住宿 补充` 时，中间的空格仍会留在结果里。保留 `main` 里的两次打印，这样可以核对原文和清理结果。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step4/exercises/08_trim.rs" lines="1-10"
+```
+
+重新判题应通过 **8/8**。
+
+## 常见错误
+
+以下编译错误都可用 `pnpm lesson test 8.2 --starter` 复现，每题会显示文件和诊断。
+
+1. **原绑定再读一次就报 `E0382`。** `01_reuse.rs` 把 `String` 赋给了新绑定。只想读时借用 `&input`。删除第二次打印虽然能编译，仍然缺少一次读取。
+2. **传 `&input` 报 `E0308`。** `03_edit.rs` 的函数要求可变引用。传 `&mut input` 才能改到原值。将可变引用指向临时的副本，只会改到副本。
+3. **创建第二个编辑者就报 `E0499`。** `05_sequence.rs` 创建第二个可变引用时，第一个还要用。先完成第一项修改，再开始借用。交换两次修改会得到不同的标记顺序。
+4. **预览还没打印，修改就报 `E0502`。** `06_preview.rs` 修改时仍有共享引用等待使用。先打印预览。直接在修改后借用虽然能编译，拿到的已经是新值。
+5. **函数内切片能读，一返回就报 `E0515`。** `08_trim.rs` 的局部副本会随函数结束被清理。借用调用方传进的文本，或返回拥有文本的值。只清理开头空白时，结尾空白仍会留在结果里。
+6. **切片编译过了，遇到中文却在运行时停止。** `07_document.rs` 若只取斜杠后的第一个字节，可能从汉字中间切断。下面的例子用 `[..1]` 切「差」可以复现。用已知分隔符获得合法边界，或用 `get(范围)` 检查范围是否可用。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/bad_utf8.rs" lines="1-5"
+```
+
+在本课课程目录 `lessons/stage-8/8-2-ownership-borrowing/` 内，编译并运行这个例子：
+
+```bash
+demo_dir=$(mktemp -d)
+rustc --edition=2024 examples/bad_utf8.rs -o "$demo_dir/bad_utf8"
+"$demo_dir/bad_utf8"
+```
+
+```text title="运行输出（节选）"
+end byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of string)
+```
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="a 是 String。执行 `let b = a;` 后，如果 b 已经正常打印，接着再打印 a 会怎样？"
+  options={['a 和 b 会输出同样的文本', '编译失败，String 已移动到 b', 'a 会输出空字符串', 'a 会在运行时访问已清理的字节']}
+  answer={2}
+  explanation="按值赋值把所有权交给 b，编译器拒绝再次读 a。打印 b 不会把所有权转回去。JavaScript 的对象别名可以保留两条访问路径，这里的 String 赋值遵循移动规则。"
+/>
+
+<Quiz
+  type="single"
+  question="想把当前身份中的版本换为 v2，已发布的身份仍须保留 v1。两段不同的文本都要交给后续流程。该怎么做？"
+  options={['把已发布身份移动给草稿，再继续用原绑定读已发布身份', '先共享借用已发布身份，然后通过共享引用修改文本', '在已发布身份上直接追加 v2，两个流程共用它', '给草稿创建独立的 String，各自保留自己的文本']}
+  answer={4}
+  explanation="两个流程需要各自拥有不同的文本，可以复制文本后修改草稿。上面的共享借用只能读，按值移动则会把原来的所有权交出去。"
+/>
+
+<Quiz
+  type="single"
+  question="先创建 `let preview = &input;`，打印 preview，接着调用 `input.push_str(...)`。input 已用 let mut 声明，之后没有再使用 preview。编译器会怎样？"
+  options={['允许修改，preview 的借用已用完', '拒绝修改，preview 必须离开当前花括号', '允许修改，原因是 push_str 会先复制整段数据', '拒绝修改，因为一个 String 只能借用一次']}
+  answer={1}
+  explanation="打印之后没有再使用 preview，共享借用可以结束。变量还在花括号内不代表借用仍然活跃。push_str 在调用方的原值上工作。"
+/>
+
+<Quiz
+  type="single"
+  question="输入是「差旅/住宿」。slash 是 find('/') 得到的字节位置。为什么 `&input[slash + 1..]` 能切出「住宿」？"
+  options={['Rust 会自动把任意字节索引移到最近的汉字开头', 'find 返回的是按汉字数计算的索引', '斜杠占一字节，跳过它正好到达下一段开头', '范围把 UTF-8 转成 UTF-16 后再切分']}
+  answer={3}
+  explanation="find 给的是字节位置，斜杠只有一个字节，从其后一字节开始就是合法边界。手填字节偏移时 Rust 不会替你移动边界。"
+/>
+
+<Quiz
+  type="single"
+  question="clean_identity 接收调用方的 &str，只需去首尾空白。调用方继续持有原文。若希望直接返回一个 &str，可以怎么写？"
+  options={['先在函数内创建局部 String，再返回它的切片', '直接返回 identity.trim()', '让函数先把调用方传进的原文释放掉', '用 clone 创建局部副本，引用就能永久有效']}
+  answer={2}
+  explanation="trim 从传进来的文本借出清理结果，字节仍由调用方持有。函数内的 String 副本会随函数结束被清理，返回指向它的引用会报错。"
+/>
+
+<Quiz
+  type="single"
+  question="a 是 u32，值为 500。执行 `let b = a;` 后，打印 a 和 b 会得到什么？"
+  options={['a 和 b 都是 500', 'a 已移动，只能看到 b 的 500', 'a 被设置为 0，b 仍是 500', 'a 和 b 必须借用同一块可写内存']}
+  answer={1}
+  explanation="u32 实现了 Copy，赋值复制这个数字，原来的 a 仍可用。String 按值赋给另一个绑定时会移动，刚才的所有权直觉要结合类型判断。"
+/>
+
+## 练习
+
+在 `workspace/8.2/exercises/` 中修复八个编译错误，同时保留下面的行为：
+
+- 同一份制度身份可以读两次，原绑定仍可使用
+- 计算制度身份的 UTF-8 字节数后仍可打印原文
+- 在调用方的身份末尾直接追加版本
+- 修改草稿后，已发布身份保持原样
+- 顺次追加版本和复核标记，保留两次修改
+- 先输出未修改的预览，再输出带版本的身份
+- 取出第一个斜杠后的完整文档名，保留中文
+- 清理首尾空白后，调用方仍能读清理结果与原文
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 8.2" />
+
+<Command step={3} title="看示例效果" command="pnpm lesson demo 8.2" />
+
+## 小结
+
+- `String` 按值赋给新绑定或传入函数会移动，`u32` 赋值时会复制。
+- `&` 共享读取，`&mut` 独占读写。先结束冲突的借用，再继续访问原值。
+- `&str` 借用一段 UTF-8 文本。范围要落在字符边界上，结果所借的字节要在使用期间有效。
+
+## 延伸阅读
+
+- [The Rust Programming Language · 所有权](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html)
+- [The Rust Programming Language · 引用与借用](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html)
+- [The Rust Programming Language · 切片类型](https://doc.rust-lang.org/book/ch04-03-slices.html)
+- [Rust 标准库 · str::get](https://doc.rust-lang.org/std/primitive.str.html#method.get)
+- [MDN · JavaScript 内存管理与可达性](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Memory_management)

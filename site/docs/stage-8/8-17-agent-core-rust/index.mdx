@@ -1,0 +1,479 @@
+---
+lesson: '8.17'
+language: rust
+goals:
+  - 写出使用 axum 和 SQLite 的 Agent 服务，通过共用的 142 条 HTTP 契约
+  - 说清 Rust 后台任务、事件流和数据库写操作各自的生命周期
+  - 写出断线后按序号补发、每个任务只写一次终态的流程
+  - 判断取消请求、模型超时和进程退出分别该怎样处理
+prerequisites:
+  - '2.19'
+  - '8.11'
+  - '8.14'
+  - '8.15'
+  - '8.16'
+---
+
+## 为什么需要
+
+客户端读到模型回复的第一个片段后断网了。它重连时应当从上次读到的位置继续。用户主动点「取消」时，另一个动作才发生：服务结束后台的模型请求，并给任务写下结局。
+
+[2.19 的 Node 版](/stage-2/2-19-agent-core-node/)和 [3.18 的 Python 版](/stage-3/3-18-agent-core-python/)已经实现同一套 HTTP 规格。现在用 axum、Tokio 与 SQLite 做第三份实现。原来的调用方仍能发起任务、续传或取消，同一套测试也能直接启动 Rust 版。
+
+在仓库根目录启动本地示例。每次演示都用独立的临时 SQLite 文件，结束时清理，终端里已有的 `DB_PATH` 可以保留。默认由课程命令启动模拟模型。如果终端设过其他模型地址，先执行 `unset LLM_BASE_URL`。
+
+```bash
+pnpm lesson demo 8.17
+```
+
+等服务开始监听，再在另一个终端从仓库根目录运行脚本。若前一条命令用了 `--port`，把同一个端口传给脚本。
+
+```bash
+node lessons/stage-8/8-17-agent-core-rust/examples/demo.mjs
+```
+
+```text title="运行输出"
+第 1 幕　服务就绪
+GET /healthz：HTTP 200
+第 2 幕　从已读位置继续
+创建快照：queued；读到序号 2 后断开
+续传序号：3, 4, 5, 6, 7, 8
+最后事件：run.completed
+游标已到末尾：HTTP 204
+第 3 幕　取消等待中的任务
+取消后的状态：cancelled
+取消后补发的事件：run.cancelled
+```
+
+第 2 幕退出读取循环，关掉这次 HTTP 连接，然后带着 `Last-Event-ID` 重连。客户端按空行拆分事件，支持 LF、CRLF 和单独的 CR。CRLF 刚好跨网络块时，两个字符仍合起来算一次换行。第 3 幕主动取消一个等待确认的任务，即使客户端先断开，仍能从新连接读到取消事件。
+
+```js file="../../../../lessons/stage-8/8-17-agent-core-rust/examples/demo.mjs" region="断开后补发"
+```
+
+## 规格
+
+`projects/agent-core/spec/README.md` 描述状态与约束，`openapi.yaml` 给出 HTTP 端点，`schemas/` 规定响应和事件的结构。实现时可以从下列可见行为核对。
+
+| 请求 | 结果 |
+| --- | --- |
+| `GET /healthz` | 数据库可用后返回 200 |
+| `POST /v1/runs` | 新建时返回 201，幂等重放返回 200 |
+| `GET /v1/runs/{run_id}` | 返回任务状态、末尾序号和输出或错误 |
+| `GET /v1/runs/{run_id}/events` | 补发指定位置之后的事件，再等待新事件 |
+| `POST …/approvals/{call_id}` | 确认或拒绝指定工具调用 |
+| `POST …/cancel` | 取消任务，重复调用返回已保存的状态 |
+| `GET /v1/sessions/{session_id}/messages` | 按顺序返回会话消息 |
+
+新建接口返回的是刚入库那一刻的 `queued` 快照，后台任务可能已经开始执行。幂等重放返回数据库中的当前快照。同一个会话只能有一个未结束的任务，不同会话至少能同时容纳 4 个执行中或等待确认的任务。每个任务的序号从 1 连续递增，每个任务只有一条终态事件。启动时把上次留下的未结束任务写成 `server_restarted` 失败。
+
+`/v1/` 下先鉴权再检查路由，浏览器的预检请求可以直接执行。任务、会话和工具调用都按调用方隔离，别人的对象与不存在的对象都返回同样的 404。
+
+## 契约测试说明
+
+契约运行器读取被测目录的 `agent-core.json`，启动独立服务实例、模拟模型、随机端口和临时 SQLite 文件。它用 HTTP 请求检查响应、事件和消息，用进程启动与信号检查锁和重启，再输出课程命令读取的 JUnit 报告。Rust 和 Node、Python 运行同样的测试文件。
+
+`pnpm lesson test 8.17` 每次执行全套 142 条，默认先展开契约里第一个没做完的分组。加 `--verbose` 可展开所有用例。契约分组沿用 2.19 的编号，本课按 Rust 模块分成四步，所以第四步的实现也会让 `05-tools`、`06-cancel` 等组通过。下文的通过数按全套用例累计。
+
+全套判题会启动多个进程，有的用例需要等真实心跳、任务状态或进程退出。执行器未完成时，后面的用例也会等到超时。定位问题可以从仓库根目录只跑当前关心的文件。
+
+```bash
+pnpm contract --target workspace/8.17 -- tests/01-storage.test.ts tests/02-create-run.test.ts
+pnpm contract --target workspace/8.17 -- tests/03-event-stream.test.ts tests/07-resume.test.ts
+```
+
+课程命令先用 `cargo build --locked` 编译，再让契约运行器直接启动编好的程序。第一次可能需要下载和编译依赖，后续测试可以使用本地缓存。从 Cargo 1.91 起，固定快照共用依赖的中间构建产物，各有自己的最终程序。学习者目录只复用自身的编译结果。直接运行 `pnpm contract` 时，启动命令会按当前 Cargo 配置自行构建。
+
+## 原理
+
+### 把一条回复拆成三个生命周期
+
+创建请求在 SQLite 提交任务和用户消息，调度后台任务后即可返回。后台任务持有模型请求和工具执行。axum 的 SSE 响应消费另一个流，它每次只负责把已提交的事件发给自己的连接。断开时，响应结束这次事件读取；后台任务的生命周期由应用控制。
+
+<Figure
+  name="stage-8/8-17-agent-core-rust/run-timeline"
+  alt="时序图显示后台任务先在 SQLite 提交事件 2，旧连接读到后断开。后台任务继续提交事件 3 和终态 4；新连接从序号 2 之后查询，收到 3 和 4，发送终态后关闭。"
+  caption="图 1　同一个任务跨连接延续，客户端用序号补回漏看的事件"
+/>
+
+在 Tokio 中，丢掉 `JoinHandle` 会让后台任务脱离等待者继续执行。应用需要显式持有取消信号，用它结束尚未完成的网络读取、工具定时器或等待确认。若只在循环开头检查一次状态，线程已经进入长时间等待时就收不到取消。
+
+### 守住事务和等待的边界
+
+SQLite 的查询与提交在这里通过同步驱动执行。一次同步调用可能等磁盘，Tokio 的 `spawn_blocking` 把它交给运行时的阻塞线程池。数据库封装在池里的闭包中锁住连接，读写完成后才释放。闭包里没有网络 `.await`，所以模型服务变慢时，其他请求仍能查询和取消任务。
+
+事件、序号和相应的业务状态一起提交。订阅先登记，再按 `seq > cursor` 分批读 SQLite；没有记录时才等 `watch` 唤醒。一次唤醒可能合并多次提交，因为 `watch` 只保留最近值。这里它传递的是「再读一批」。实际读哪些事件由数据库里的序号决定。提交和通知都放在写入闭包内，即使 HTTP 请求在等闭包结果时断开，已经开始的同步工作仍有机会提交并唤醒订阅。
+
+单个连接让事务互斥，缩小了同时修改同一任务的范围。代价是慢查询会排在写入前面。按序号做短查询、每批取有限条数，连接就能在批次之间让给其他请求。这里使用 `rusqlite` 把 SQLite 事务和线程界限摆到代码里。[8.15](/stage-8/8-15-serde-database/)的 SQLx 异步接口也能组织同样的业务事务；换驱动时，原子提交、序号和通知顺序仍要维护。
+
+### 让数据库决定谁写下终态
+
+完成与取消可能同时到达。若双方各自先从库外读一次状态，再各写一条终态，两边都可能读到 `running`。把旧状态判断和终态更新放进同一个写事务，由先更新成功的一方写入自己的终态事件。后到的一方读回已保存的结果。
+
+主动取消先提交 `run.cancelled`，再结束当前等待。模型超时写失败事件。退出进程则关闭订阅并终止内存中的工作，留给下次启动处理仍未结束的行。这样强制结束进程也可以恢复，前提是任务和事件已经写入 SQLite。旧的网络连接、工具等待和确认上下文无法随数据库复原。启动时，独立的 SQLite 锁文件先获取排他事务，避免两个实例同时恢复同一个数据文件；进程退出时锁随连接释放。
+
+## 动手写
+
+在仓库根目录创建练习并判题。源码位于 `workspace/8.17/src/`。首次构建 SQLite 的内置源码需要系统 C 编译器。
+
+```bash
+pnpm lesson start 8.17
+pnpm lesson test 8.17
+```
+
+起始代码已经能启动服务，提供 `agent-core.json`、配置、表迁移、HTTP 路由、鉴权和输入格式检查。路由用现成的 `IdPath` 读取参数。如果路径里的编码解不出 UTF-8 字符串，`IdPath` 会返回统一的 JSON 404 `not_found`。数据库、事件流和后台执行仍留了占位。返回 501 时，根据错误说明定位到还要补的函数。图里的事件只能在实现执行器之后观察到。
+
+先对照 `src/schema.sql` 中的表和索引。已有的 `Run`、`Status`、`Event`、`Message` 和 `Problem` 位于 `src/domain.rs`。各快照的 `Cargo.toml` 和 `Cargo.lock` 采用不同包名，让 Cargo 复用依赖中间产物时仍能区分每个练习目标。写练习时继续使用起始代码里的包名。卡住时，可按文件名查阅 `lessons/stage-8/8-17-agent-core-rust/examples/steps/` 或 `projects/agent-core/rust/src/` 中的参考实现。
+
+| 完成到哪里 | 累计满足 | 优先核对 |
+| --- | ---: | --- |
+| 起始代码 | 29 | `00-basics` |
+| 第 1 步 创建与查询 | 55 | `01-storage`、`02-create-run`、`08-idempotency` |
+| 第 2 步 事件流与续传 | 57 | `03-event-stream`、`07-resume` |
+| 第 3 步 执行与恢复 | 98 | `04-executor`、`04-restart` |
+| 第 4 步 工具、确认与取消 | 142 | `05-tools`、`05-approvals`、`06-cancel` |
+
+### 第 1 步 创建与查询
+
+这一阶段主要改 `src/db.rs`。路由已经把带归属的参数组装成 `CreateRun`。使用 SQLite 绑定参数，在驱动里将 SQL 和字符串值分开。实现如下几处。
+
+- `Database::write` 可沿用 `Database::read` 的线程安排。克隆连接和 `changes`，在 `spawn_blocking` 闭包里锁住连接并开启 `TransactionBehavior::Immediate` 事务。把事务引用交给 `op`，成功后提交，再用 `send_replace(())` 通知订阅。导入 `rusqlite::TransactionBehavior`。闭包报错时让事务随作用域回滚，外面的等待错误用 `Problem::internal` 转换。
+- `create_run` 先按 owner 和幂等键检查已有任务。对 `input` 和 `session_id` 组成的元组做 JSON 序列化，用 `domain::sha256` 得到同一份请求指纹。指纹相同返回当前快照和 `false`，内容不同返回 `idempotency_conflict`。幂等检查通过后再判断会话。
+- 已有会话先跑 `require_session`，然后查它是否有 `queued`、`running` 或 `waiting_approval` 的行。有则返回 `session_busy`。没有传会话 id 时，用 `domain::id("ses")` 创建会话及归属。插入 `queued` 任务，用 `now` 写入开始时的时间字段，查回快照，用现成的 `add_message` 写首条用户消息，返回快照和 `true`。这是同一次 `write`。
+- `require_session` 和 `owned_run` 都在 SQL 中同时匹配 id 和 owner。缺记录统一返回 `Problem::not_found`。以已有的 `get_run` 为模板绑定参数，用 `OptionalExtension::optional` 将缺少行转成 `None`，复用 `RUN_FIELDS`、`run_row` 构造任务。`messages` 检查归属后按 `position` 查询并构造 `Message`，工具字段空值保留为 `None`。
+
+检查时看新建结果是不是 201 的 `queued` 快照，查询是否能读到用户消息，再试同一幂等键请求两次。返回同一 id 的 200 表示重放路径可用。任务此时尚未执行，需要任务先结束的用例到第 3 步再看。
+
+### 第 2 步 事件流与续传
+
+改 `src/http.rs` 的 `events`、`cursor`、`event_stream` 和 `src/db.rs` 的 `events_after`。游标表示客户端已经读到的位置。
+
+- `cursor` 先取 `Last-Event-ID`；请求头存在时不再解析查询值。否则用 `serde_urlencoded` 解析 `after`，省略时从 0 开始。只接受十进制 ASCII 数字，允许前导零，拒绝溢出和大于 `last_seq` 的值，错误用 `Problem::new("invalid_cursor", …)`。
+- `events` 保留已有的归属查询，调用 `cursor`。已终结且游标在末尾时返回 204。其余情况通过 axum 的 `Body::from_stream` 输出 `event_stream`，设置 `Content-Type: text/event-stream` 和 `Cache-Control: no-cache`。在 `axum::body` 导入里加入 `Body`。
+- `events_after` 查给定 run id 和 `seq > after`，按 seq 升序并限制批大小（参考实现每批 128）。选择 `seq, run_id, kind, at, data`，复用 `json_column` 解码 `data`，构造 `Event`。
+- 用 `async_stream::stream!` 编写 `event_stream`。先调用 `app.db.subscribe`，发一帧 `retry: 1000`，再读库。每条历史事件序列化为 JSON，放在 `data:`；`id:` 是序号，`event:` 是事件类型。每帧以空行结尾。推进游标，遇到 `event.is_terminal()` 就结束流。
+- 补发完后用 `tokio::select!` 等待 `changes.changed()`、心跳时限或 `app.shutdown.cancelled()`。有通知就重新读库；到时发注释帧 `: ping` 并重置时限；服务退出或数据库通道关闭则结束。用 `tokio::time::Instant` 和 `sleep_until` 维护心跳时刻，每次发出业务事件也刷新时限。
+
+此时仍能看到事件流响应的 200、retry 和心跳，并能发现非法游标。成功的续传要等下一步生成可补发的历史。用不到的占位函数或导入可随完成对应步骤移除。
+
+### 第 3 步 执行与恢复
+
+把一轮模型调用和一个 HTTP 连接分开。在 `src/runner.rs` 完成 `create_run`、`spawn_run`、`execute` 和 `read_reply`。已有 `App::new` 配好了模型客户端、工具定义和取消信号。模型网络协议由 `src/model.rs` 的 `reply` 处理，它输出 `Part::Text` 或 `Part::Done`。
+
+模型流解析已在起始代码中提供。按规格 §5.5，遇到无法解析的响应，任务以 `llm_error` 结束。Rust 版也会把带非数组 `choices` 的帧按此处理，Node 版和 Python 版会跳过这类帧。带 `choices: []` 的用量分片可以跳过，未知字段也可以忽略。
+
+上游每帧的 JSON 字符串都应能独立解码成 Unicode。一个 emoji 的 UTF-8 字节可以跨网络块，SSE 解析器会先拼出完整帧再解码。如果上游把一个 emoji 的两个 UTF-16 代理项分别放进两条独立的 JSON 帧，Rust 版会以 `llm_error` 结束，Node 版和 Python 版能拼接这类输入。 [RFC 8259 的 Unicode 互操作说明](https://www.rfc-editor.org/rfc/rfc8259.html#section-8.2)
+
+- `create_run` 将创建和调度一起交给 `tokio::spawn`，等待它给出 HTTP 结果。只有 `created` 为 `true` 才用任务 id 调 `spawn_run`，重放复用前一次任务。即使创建请求断开，也要让已开始的写入与调度完成。
+- `spawn_run` 从 `shutdown` 创建每个任务自己的子取消信号，登记在 `active`。在新 Tokio 任务中用 `select!` 等取消或 `execute`，取消分支放在前面；执行报错时用 `finish` 写失败。跳过已经失去运行资格的 `run_inactive` 和已经收到取消信号的情形。结束后从 `active` 移除该任务。在等待期间只保留信号和 id，先释放登记表的互斥锁。
+- `read_reply` 用 `futures_util::pin_mut!` 固定模型流，用 `StreamExt::next` 读流。每条文字都带同一个本轮消息 id，加入本轮文本并调用 `record_delta`；遇到 `Part::Done` 返回累积文本和工具调用列表。模型流未完成就中断时，返回 `llm_stream_interrupted`。
+- `execute` 先用 `start_run` 记下启动，得到传给模型的会话消息。每轮调用前用 `next_step` 增加步数，再调用 `read_reply`。将完整读取包在 `tokio::time::timeout`，超时转换为 `llm_timeout`。用一个写事务保存本轮回复，再判断是否还有工具调用。没有调用就同事务执行 `finish` 完成任务。有调用时把 assistant 消息与 `ModelCall::for_model` 生成的工具清单加入上下文，依次调用 `handle_tool`，加入对应的 tool 消息再继续下一轮。这个步骤的工具调用仍会落到占位函数，第 4 步完成它。
+
+同时修改 `src/db.rs` 的执行与恢复函数。用现有 `require_status`、`set_status`、`append_event` 和 `add_message`，让状态和事件一同提交。
+
+- `start_run` 只接受 `queued`，更新为 `running` 并附加 `run.started`，从 `history` 加载当前会话的 user、assistant 消息。`next_step` 只接受 `running`，在增加步数之前拦下第 9 次请求。
+- `record_delta` 确认任务仍在运行，再附加 `message.delta`，带消息 id 和本次文字。`record_reply` 保存助手的完整消息及 `message.completed`，二者复用同一 id。纯工具回复若无文字，不写空的助手消息。
+- `finish` 接收在同一事务中读出的 `Run` 和 `Outcome`。已有终态就原样返回。按完成、失败或取消更新状态、输出、错误、结束时间，把仍未结束的工具调用标成 `abandoned`，追加对应终态事件，再返回查到的任务快照。`recover` 找出所有非终态任务，复用 `finish` 写入 `server_restarted`。在 `src/main.rs` 打开数据库后、开始处理 HTTP 请求前执行 `db.write(db::recover)`，启动错误带上 `Problem` 的说明。
+
+完成后用普通回复验证：创建时返回 `queued`，然后 SSE 读到 `run.started`、文字、完整消息及 `run.completed`。关闭读端并重连，还能查到未读的事件。检查 `04-restart` 是否能用同一个库重新启动。
+
+### 第 4 步 工具、确认与取消
+
+`src/tools.rs` 已提供工具查找、参数验证和执行。把执行结果、审批和取消接回持久状态。
+
+- 在 `src/runner.rs` 的 `handle_tool` 中生成本服务自己的 call id，解析模型传来的参数。用 `db::request_tool` 先登记和写 `tool.requested`。合法对象作为参数，解析失败或结果不是对象时写空参数并保留原文。再用 `tool_output` 查找 `Tool::named` 并验证参数；按 `requires_approval` 等待确认，最后把实际执行放进工具超时。调用 `db::settle_tool` 保存结果，把返回的 JSON 文本交给模型。普通工具错误保存错误结果并继续下一轮，超时还让整个任务失败。任务已取消或内部写入失败时，沿任务错误路径退出。
+- `wait_for_approval` 先订阅数据库通知，再用 `db::await_approval` 原子写入工具及任务的等待状态。每次唤醒后用 `db::get_call` 查询调用。批准后取数据库里的最终参数，拒绝后返回 `tool_rejected`，工具调用已被放弃则返回 `run_inactive`。等待期间不要锁住数据库。
+- 在 `src/db.rs` 的 `apply_decision` 中再次检查任务归属和调用 id。先处理重复决定，再要求任务和调用都在等待确认。允许用通过验证的参数覆盖原参数。参数验证失败时，HTTP 返回 422 `invalid_tool_arguments`，用 `details.fields` 列出出错的字段。此时任务仍在等待确认，也不写事件。接受决定之后，在同一次写入把任务还原为 `running`、记录决定及最终参数、写 `tool.approval_resolved`。
+- `settle_tool` 只在任务仍然运行时更新工具调用、存消息和加事件。保存笔记时把笔记记录放在同一事务；工具结果用 `tool.completed`，错误用 `tool.failed`，会话消息带工具名和调用 id。工具失败时，事件的 `data.error` 和交给模型的 tool 消息内容里的 `error` 都只包含 `code` 和 `message`。工具超时时同事务调用 `finish` 写任务失败。 [工具错误与 HTTP 错误的 Schema](https://github.com/huang-hee/my-learning-lessons/blob/main/projects/agent-core/spec/schemas/common.schema.json)
+- `App::cancel` 按归属读取任务，再用之前的 `finish` 尝试写 `Outcome::Cancelled`。让「写取消终态再发送取消信号」一起在独立 Tokio 任务中完成。成功提交后从 `active` 读取对应信号并调用 `cancel()`。如果任务已经完成或失败，原样返回现有快照。可以移除只为占位使用的 `Problem::unfinished`、501 分支和 `main.rs` 文件顶部的死代码抑制。
+
+用 `05-tools` 观察模型收到工具结果后继续工作。用 `05-approvals` 检查错误的覆盖参数和重复决定。最后用 `06-cancel` 验证模型正在发片或停在等待时，服务都能主动断开上游请求。取消和完成走同一个事务边界，即使时序变化也应只有一条终态事件。
+
+## 常见错误
+
+### 不同请求让同一个会话出现两个任务
+
+如果在事务外先查询是否有未完成的任务，两个并发请求能一起通过检查。将会话检查、写任务和写第一条用户消息放进同一个事务，并用数据库约束守住同会话的唯一活动任务。用 `04-executor` 的并发用例复现。
+
+### 重连接上以后少了一条事件
+
+如果先查完历史、再注册监听，恰在两步之间提交的事件可能没有通知到新订阅。先注册，再从游标读出所有已提交的事件。游标只在发出事件时推进。用 `07-resume` 的断线续传用例复现。
+
+### 旧连接关闭后任务一直没有结局
+
+SSE 响应的读取循环随客户端连接结束。若模型循环借用该响应的生命周期，页面刷新会顺带停掉模型。让后台任务独立运行，SSE 订阅只读取事件；主动取消走自己的接口。用 `04-executor` 中的断开用例复现。
+
+### 取消后又收到一个完成事件
+
+取消和完成若分别写入，都可能看到同一个旧状态。把状态检查和终态事件写入同一事务，后到一方按已存在的终态返回。用 `06-cancel` 的完成与取消竞态用例复现。
+
+### 等模型第一片段没超时，后面却一直读不完
+
+如果给每次读取单独重置超时，慢流可以一直占住任务。为整个上游请求设置时限，从发出请求算到收到完整回复；上游断开前未收到 `[DONE]` 时，按流中断处理。用 `04-executor` 的整流超时用例复现。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="创建接口已经返回 201。页面关闭了事件流连接，另一个页面过一秒重新订阅。哪个行为能通过断线契约？"
+  options={['继续执行后台任务，重新查库补发已提交事件', '重开模型请求，并让新旧输出一起回放', '标记任务为 cancelled，等待用户重发请求', '保留旧的 HTTP 连接，在新页面继续发送']}
+  answer={1}
+  explanation="后台任务由应用持有，关闭连接只结束这次读取。重新请求模型会重复执行，已经提交的事件可以直接补发。"
+/>
+
+<Quiz
+  type="single"
+  question="两个写事务连续提交了序号 8、9，SSE 只被 watch 唤醒一次。当前游标是 7，接下来怎么办？"
+  options={['只发最后一次对应的序号 9，然后等下一次变化', '查出大于 7 的记录，依次发送 8、9', '先发一条心跳，等第二次通知后补发 8 和 9', '把当前游标改到 9，再按游标查询剩余记录']}
+  answer={2}
+  explanation="通知只说明数据库可能有新记录。查询从 7 之后开始，两次提交的数据都在。直接跳到 9 会漏掉客户端还没收到的事件。"
+/>
+
+<Quiz
+  type="single"
+  question="写事务交给 spawn_blocking 后已经开始。等待它完成的 HTTP 请求断开了。哪项判断正确？"
+  options={['丢弃 HTTP 响应会让事务自动回滚，原写入消失', '请求断开会等待 SQLite 写完，再让事务提交', '阻塞闭包仍可能提交，应该由它在提交后发通知', '阻塞闭包只负责通知，提交可以延迟到下一次请求']}
+  answer={3}
+  explanation="中止等待者不会随意中断已经执行的同步闭包。若通知放在等待者收到返回值之后，请求断开可能只丢掉通知。"
+/>
+
+<Quiz
+  type="single"
+  question="取消和完成同时尝试结束同一个任务。取消先拿到写事务并提交。完成处理此时应该怎么做？"
+  options={['再写 run.completed，但继续保留 cancelled 状态', '先删除 run.cancelled，再把任务改回 running', '用一个最后到达的时间戳覆盖已有终态事件', '看到任务已终结，保留现有状态和事件']}
+  answer={4}
+  explanation="状态和终态事件在同一事务中决定。后来者不能追加另一个结局，即使它已经收到模型的最后片段。"
+/>
+
+<Quiz
+  type="single"
+  question="任务进入 waiting_approval 后服务被强制终止。同一个库重新启动，断线客户端接下来看到什么？"
+  options={['旧事件可补发，随后看到 server_restarted 失败', '旧事件仍在，但最后必须等用户补交确认', '进程重开后旧事件清空，游标从 0 重新开始', '任务从启动后的第一步自动重试，并再次等待确认']}
+  answer={1}
+  explanation="确认等待与模型请求存在于旧进程中。启动时从持久状态补写失败终态，历史事件继续留在库里。"
+/>
+
+<Quiz
+  type="single"
+  question="同一调用方用相同幂等键重放请求，原任务还在同一个会话运行。服务应当返回什么？"
+  options={['409 session_busy，由客户端等待原任务结束', '200 和已有任务当前快照，保持原任务不变', '201 和另一个会话中的新任务快照', '409 idempotency_conflict，直到原任务结束']}
+  answer={2}
+  explanation="幂等重放必须先于会话忙检查。相同键和输入表示查询前一次创建的结果，只有内容或会话发生变化才冲突。"
+/>
+
+## 练习
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.17" />
+<Command step={2} title="判题" command="pnpm lesson test 8.17" />
+<Command step={3} title="看参考实现的效果" command="pnpm lesson demo 8.17" />
+
+演示运行自己的服务时加 `--mine`。要看一次完整过程，再从第二个终端运行「为什么需要」里的脚本。以下是判题界面中的全部要求，按步骤折叠。
+
+<details>
+<summary>起始代码已提供（7 条）</summary>
+
+- GET /healthz 不需要密钥，返回 200
+- 不存在的接口返回 404 not_found
+- /v1 以外不存在的路径不需要密钥，返回 404 not_found
+- 已有路径的其他方法返回 404 not_found
+- HEARTBEAT_MS 为 0 时启动失败（退出码非 0），而不是带着错误配置运行
+- TOOL_TIMEOUT_MS 为 0 时启动失败（退出码非 0），而不是带着错误配置运行
+- LLM_TIMEOUT_MS 为 0 时启动失败（退出码非 0），而不是带着错误配置运行
+
+</details>
+
+<details>
+<summary>第 1 步 存储（3 条）</summary>
+
+- 查询不存在的任务返回 404 not_found
+- 格式不对的 id 按不存在处理，返回 404 not_found
+- 查询不存在的会话的消息返回 404 not_found
+
+</details>
+
+<details>
+<summary>第 2 步 发起任务（17 条）</summary>
+
+- 发起任务返回 201 和创建那一刻的快照：状态 queued，steps 和 last_seq 为 0，input 原样保存
+- 查询任务返回与创建时相同的 id、会话和输入
+- 不传 session_id 时每个任务新建一个会话
+- session_id 为 null 时等同于不传，新建会话
+- 发起任务时把 input 作为第一条 user 消息写入会话
+- input 恰好 8000 个字符时可以发起任务
+- input 长度按 Unicode 码点计算：8000 个表情可以发起，8001 个返回 400
+- 请求不合法（请求体不是 JSON）返回 400 invalid_request，details.fields 指出字段
+- 请求不合法（请求体是数组）返回 400 invalid_request，details.fields 指出字段
+- 请求不合法（缺少 input）返回 400 invalid_request，details.fields 指出字段
+- 请求不合法（input 不是字符串）返回 400 invalid_request，details.fields 指出字段
+- 请求不合法（input 为空字符串）返回 400 invalid_request，details.fields 指出字段
+- 请求不合法（input 超过 8000 个字符）返回 400 invalid_request，details.fields 指出字段
+- 请求不合法（session_id 不是字符串）返回 400 invalid_request，details.fields 指出字段
+- session_id 格式不对也按不存在处理，返回 404 not_found
+- 传入不存在的 session_id 返回 404 not_found
+- 会话里已有未结束的任务时，再发起返回 409 session_busy
+
+</details>
+
+<details>
+<summary>第 3 步 事件流（3 条）</summary>
+
+- 事件流返回 200 和 text/event-stream，连接后先发 retry: 1000
+- 连接空闲时按 HEARTBEAT_MS 发送注释行心跳
+- 不存在的任务的事件流返回 404 not_found
+
+</details>
+
+<details>
+<summary>第 4 步 执行器（24 条）</summary>
+
+- 事件依次为 run.started、若干 message.delta、message.completed、run.completed，序号从 1 连续
+- message.delta 按顺序拼起来等于 message.completed 的内容，也等于任务的 output
+- 请求模型时按规格组织请求：stream 为 true，并带 stream_options.include_usage: true 和三个内置工具
+- 收到 run.started 时查询任务，状态已经离开 queued（状态和事件在同一次持久化里完成）
+- 完成后任务为 completed：steps 为 1，ended_at 已填写，last_seq 等于最后一个事件的序号
+- 模型的回复写入会话消息，id 与 message.completed 的 message_id 相同
+- 终态事件发出后，服务端关闭事件流连接
+- 前一个任务结束后，可以用同一个 session_id 发起新任务，会话消息按顺序累积
+- 收到的每个事件都已持久化：查询任务得到的 last_seq 不小于收到的序号
+- 同一任务的多个订阅者各自收到完整、有序的事件
+- 客户端断开事件流后任务继续执行直到完成
+- 前一个任务结束后，同一会话同时发起多个任务：只有一个返回 201，其余返回 409 session_busy
+- 模型返回 429：任务 failed，错误码 llm_rate_limited，details.retry_after 为 1
+- 连不上模型服务：任务 failed，错误码 llm_error
+- 模型返回 500：任务 failed，错误码 llm_error
+- 模型的流在 \[DONE\] 之前断开：任务 failed，错误码 llm_stream_interrupted，已收到的文字照常推送
+- 模型超过 LLM_TIMEOUT_MS 没有响应：任务 failed，错误码 llm_timeout
+- LLM_TIMEOUT_MS 覆盖读取整个流：流式回复总时长超过它也算超时
+- 收到 SIGTERM 后关闭事件流连接并退出进程（Windows 没有这个信号，跳过）
+- 收到 SIGINT 后退出进程（Windows 没有这个信号，跳过）
+- 重启后，未结束的任务变为 failed（server_restarted），并补写 run.failed 事件
+- 重启后，已结束任务的事件和会话消息仍可读取，内容不变
+- 进程被强制结束后可以立即重启：不会被残留的锁挡住，未结束的任务变为 server_restarted
+- 同一个数据文件已有实例在运行时，第二个实例退出（退出码非 0），不改动第一个实例的任务
+
+</details>
+
+<details>
+<summary>第 5 步 工具（30 条）</summary>
+
+- 需要确认的工具：先发 tool.requested，再发 tool.approval_required，任务进入 waiting_approval
+- approve 后：tool.approval_resolved 带最终参数，执行工具，任务完成并回复「已保存」
+- approve 时带修改后的参数：按新参数执行，tool.approval_resolved 带新参数
+- reject 后：tool.approval_resolved（reject）和 tool.failed（tool_rejected），任务继续并回复「已取消保存」
+- 重复提交相同的决定返回 200，不产生新事件
+- 对已有决定的调用提交不同的决定返回 409 approval_conflict
+- approve 带的参数不符合工具的参数 Schema 返回 422 invalid_tool_arguments，调用仍在等待确认
+- 请求体不合法（decision 不合法）返回 400 invalid_request，调用仍在等待确认
+- 请求体不合法（缺少 decision）返回 400 invalid_request，调用仍在等待确认
+- 请求体不合法（reject 时带 arguments）返回 400 invalid_request，调用仍在等待确认
+- 请求体不合法（arguments 不是对象）返回 400 invalid_request，调用仍在等待确认
+- 任务存在但 call_id 不存在时返回 404 not_found，即使请求体不是合法 JSON 也先判断存在性
+- 已有 3 个任务在等待确认时，其他会话发起的第 4 个任务仍能正常执行完成（规格要求至少 4 个任务能同时处于执行中）
+- 会话里有任务在等待确认时，再发起任务返回 409 session_busy
+- 不存在的 call_id 或任务返回 404 not_found
+- 对不需要确认、已经执行完的调用提交决定返回 409 run_not_waiting_approval
+- 一次返回多个调用时，还没轮到的调用不能提前确认（409 run_not_waiting_approval）
+- 等待确认的任务在服务重启后变为 failed（server_restarted）
+- 自动执行的工具依次产生 tool.requested、tool.completed，任务在下一步完成
+- 工具结果写入 tool 消息：tool_call_id、tool_name 与事件一致，content 是结果的 JSON
+- 多步工具调用：每步一次模型请求，steps 为 3
+- 超过 8 步仍在调用工具：第 9 次请求前任务 failed（max_steps_exceeded），steps 为 8
+- 模型按 index 分片返回参数且带未知字段：服务按 index 拼出完整参数并忽略未知字段
+- 参数不是合法 JSON：tool.requested 的 arguments 为 null 并带 raw_arguments，随后 tool.failed（invalid_tool_arguments）
+- 参数是合法 JSON 但不符合工具的参数 Schema：tool.failed（invalid_tool_arguments）
+- 调用不存在的工具或模型没给工具名：tool.failed（unknown_tool）
+- 工具执行出错（除以零）：tool.failed（tool_error）
+- 失败的工具结果以 \{"error": …\} 写入 tool 消息，错误码与 tool.failed 一致
+- 工具执行超过 TOOL_TIMEOUT_MS：tool.failed（tool_timeout）后任务 failed（tool_timeout）
+- 按 index 逐个处理：前一个有结果后才处理下一个，需要确认的在轮到它时才请求确认
+
+</details>
+
+<details>
+<summary>第 6 步 取消（11 条）</summary>
+
+- 取消正在输出的任务：返回 cancelled，写入 run.cancelled，之后不再有任何事件
+- 发起后立即取消也能生效
+- 等待确认时取消：任务变为 cancelled，之后再确认返回 409 run_not_waiting_approval
+- 取消正在执行的耗时工具：立即结束，不等工具执行完
+- 取消后立即中止正在进行的模型请求，不再继续读取模型的流
+- 重复取消返回 200，状态不变，不产生新事件
+- 取消已完成的任务返回 200 和原来的状态，不产生事件
+- 取消后可以在同一个会话里发起新任务
+- 多个连接同时观察取消：每个连接都以同一个 run.cancelled 结束
+- 取消与完成几乎同时发生：每个任务只有一个终态事件，任务状态与它一致
+- 取消不存在的任务返回 404 not_found
+
+</details>
+
+<details>
+<summary>第 7 步 续传（15 条）</summary>
+
+- 带 after 时只补发序号大于它的事件
+- 游标按十进制数值处理，前导零不影响：after=03 等同于 after=3
+- 带 Last-Event-ID 时从它之后续传，并且优先于 after
+- Last-Event-ID 合法时忽略不合法的 after
+- 游标不合法（after 为负数）返回 400 invalid_cursor
+- 游标不合法（after 不是数字）返回 400 invalid_cursor
+- 游标不合法（after 是小数）返回 400 invalid_cursor
+- 游标不合法（after 大于 last_seq）返回 400 invalid_cursor
+- 游标不合法（Last-Event-ID 不是数字）返回 400 invalid_cursor
+- 游标不合法（Last-Event-ID 大于 last_seq（即使 after 合法））返回 400 invalid_cursor
+- 游标不合法（游标位数很多、超出整数范围）返回 400 invalid_cursor
+- 任务已结束且游标等于 last_seq 时返回 204，客户端据此停止重连
+- 任务未结束、游标等于 last_seq 时返回 200 并等待新事件
+- 断线后带 Last-Event-ID 重连：事件不重复、不遗漏、顺序正确
+- 任务进行中从任意序号接入：补发与实时事件衔接处不重不漏
+
+</details>
+
+<details>
+<summary>第 8 步 鉴权、跨域和幂等（32 条）</summary>
+
+- POST /v1/runs 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- GET /v1/runs/run_x 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- GET /v1/runs/run_x/events 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- POST /v1/runs/run_x/cancel 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- POST /v1/runs/run_x/approvals/call_x 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- GET /v1/sessions/ses_x/messages 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- GET /v1/unknown 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- Authorization 不合法（密钥不在 API_KEYS 里）返回 401 unauthorized
+- Authorization 不合法（不是 Bearer 方案）返回 401 unauthorized
+- Authorization 不合法（只有方案名、没有密钥）返回 401 unauthorized
+- 认证方案名不区分大小写：bearer 小写也能通过，密钥本身仍要正确
+- API_KEYS 各项去掉首尾空白、忽略空项：列出的密钥都能用，没列出的仍被拒绝
+- API_KEYS 里的每个密钥都能访问，各自是独立的调用方
+- 其他密钥的任务：查询、事件流、取消都返回 404 not_found，任务不受影响
+- 其他密钥不能确认工具调用（404 not_found），调用仍在等待确认
+- 其他密钥的会话：查询消息、用它发起任务都返回 404 not_found
+- 不存在和属于其他密钥的响应完全相同（错误码和说明文字都一样，不暴露是否存在）
+- 白名单内的来源：响应带 Access-Control-Allow-Origin（该来源）和 Vary: Origin
+- 白名单内的来源：鉴权失败的响应也带放行头，浏览器才能读到 401
+- 白名单内的来源的预检请求不需要密钥，返回 204 和允许的方法、请求头
+- 白名单外的来源：普通请求和预检请求都不返回任何放行头
+- CORS_ORIGINS 为空时不放行任何来源
+- 同一个 Idempotency-Key、同样的内容重复请求：返回 200 和同一个任务，不新建任务
+- 同一个 Idempotency-Key、同样内容的请求同时到达：只创建一个任务，一个 201、其余 200，没有 500
+- 幂等重放返回任务的当前状态
+- 幂等重放不受 session_busy 限制
+- 同一个 Idempotency-Key、不同的内容返回 409 idempotency_conflict
+- 同一个 Idempotency-Key、input 相同但 session_id 不同，也算不同的内容，返回 409 idempotency_conflict
+- 不同的密钥可以使用相同的 Idempotency-Key，各自创建任务
+- Idempotency-Key 恰好 255 个字符时可以使用：发起任务，重放得到同一个任务
+- Idempotency-Key 不合法（为空）返回 400 invalid_request，details.fields 指出 Idempotency-Key
+- Idempotency-Key 不合法（超过 255 个字符）返回 400 invalid_request，details.fields 指出 Idempotency-Key
+
+</details>
+
+## 小结
+
+- 创建请求交付初始快照，后台任务执行模型与工具，SSE 订阅读取已提交的事件。
+- 每次写入后只通知有变化，按每条连接自己的游标从 SQLite 补发。
+- 状态和终态事件同事务落库，主动取消、模型失败和进程重启各有明确结果。
+- 三种服务使用同一份规格和 142 条 HTTP 契约，调用方可以保持原来的请求方式。
+
+## 延伸阅读
+
+- 任务句柄、脱离和中止的区别。 [Tokio 的 JoinHandle](https://docs.rs/tokio/latest/tokio/task/struct.JoinHandle.html)
+- 把 Rust 的事件流写入 HTTP 响应。 [axum 的 SSE 响应](https://docs.rs/axum/latest/axum/response/sse/)
+- SQLite 事务的提交与回滚。 [rusqlite 的 Transaction](https://docs.rs/rusqlite/0.37.0/rusqlite/struct.Transaction.html)
+- 中间文件与最终程序的缓存目录。 [Cargo 构建缓存](https://doc.rust-lang.org/cargo/reference/build-cache.html)

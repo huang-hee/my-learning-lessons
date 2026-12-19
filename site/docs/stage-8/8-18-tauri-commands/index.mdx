@@ -1,0 +1,260 @@
+---
+lesson: '8.18'
+language: rust
+goals:
+  - 说清 Electron 的主进程与 preload 在迁到 Tauri 时分别对应哪部分职责
+  - 写出按知识库、文档和版本限制的本地文件读取器
+  - 判断一次 invoke 失败发生在参数解析、窗口授权还是文件读取
+  - 写出能显示 Tauri 命令成功结果与拒绝提示的页面调用
+prerequisites:
+  - '5.16'
+  - '8.11'
+  - '8.15'
+---
+
+## 为什么需要
+
+差旅工作台断网后，仍然要能核对「住宿每晚最高能报销多少」。从仓库根目录运行 `pnpm lesson demo 8.18`。在原生窗口中按以下顺序点击按钮，看看界面怎样变化：
+
+1. 「差旅库 v1」显示「住宿每晚最高报销 500 元。」
+2. 「差旅库 v2」显示「住宿每晚最高报销 650 元。」
+3. 「财务库 v2」显示「拒绝读取：该文档不在允许范围内。」，上一次的原文随即消失。
+4. 再点「差旅库 v2」，原文重新显示。
+
+两个库都有 `expense-policy`。因此页面给出的是「哪个库的哪份文档、哪个版本」，路径由 Rust 决定。本课样本随课程提供，启动器复制到本次专用临时目录，关窗会清理该目录。
+
+桌面演示首次构建需要下载 Rust 依赖，并使用本机的系统开发工具和 WebView。macOS 需要 Xcode Command Line Tools，其他平台参见 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/)。判题和后面的命令行示例只需要课程环境中的 Node 和 Rust。下一节 8.19 会在这个通信模型上加入插件、权限与分发。
+
+## 原理
+
+### 同一份前端代码换了宿主和调用桥
+
+[5.16 的 Electron 差旅制度](/stage-5/5-16-electron-ipc/) 使用自带的 Chromium 渲染页面，由 preload 的 `contextBridge` 暴露受限接口，再用 `ipcRenderer.invoke` 交给 Node 主进程的 `ipcMain.handle`。如果将它迁到本课的 Tauri 2 应用，React 的组件、状态和样式可以继续用。迁移的是宿主与桥接契约。参见 [Electron 进程模型](https://www.electronjs.org/docs/latest/tutorial/process-model) 和 [Tauri 进程模型](https://v2.tauri.app/concept/process-model/)。
+
+| 职责 | Electron 例子 | Tauri 例子 |
+| --- | --- | --- |
+| 渲染页面 | Electron 自带的 Chromium | 系统 WebView |
+| 发起请求 | preload 暴露的 `readPolicy` | Tauri 的 `core.invoke` |
+| 执行本地操作 | Node 主进程中的处理器 | Rust 核心进程中的命令 |
+
+WebView 是用来显示网页的原生控件。Tauri 在 macOS 使用 WKWebView，在 Windows 使用 WebView2，在 Linux 使用 WebKitGTK。应用不用再打入一份 Chromium，渲染行为则依赖各平台 WebView，仍需按目标平台验证。下面的页面只用 HTML 和 JavaScript，便于单看通信代码。在 React 里，`requestPolicy` 可以直接在点击处理器中调用。参见 [Tauri 架构](https://v2.tauri.app/concept/architecture/) 和 [前置依赖](https://v2.tauri.app/start/prerequisites/)。
+
+<Figure
+  name="stage-8/8-18-tauri-commands/tauri-policy"
+  alt="系统 WebView 中的页面用 invoke 提交知识库、文档和版本。窗口能力配置只让 main 调用 read_policy。Rust 命令核对请求和文件边界，只读取已登记的临时样本。原文或错误码经同一调用回到页面。"
+  caption="图 1　窗口授权和文件检查发生在不同层"
+/>
+
+### 一次调用有清楚的入口和返回值
+
+IPC 是跨进程传消息。这里 `invoke` 的第一个参数是命令名，第二个参数是能跨边界传输的普通对象。Tauri 把同名字段转成 Rust 参数，响应则被还原成 JavaScript 的数据。普通网页缺少这个桌面桥，页面与宿主之间也无需起一个 HTTP 服务。示例通过 `app.withGlobalTauri` 使用全局对象。已经接了前端打包工具的 React 项目可以从 `@tauri-apps/api/core` 导入 `invoke`。参见 [前端如何调用 Rust](https://v2.tauri.app/develop/calling-rust/)。
+
+```js file="../../../../lessons/stage-8/8-18-tauri-commands/examples/desktop/web/app.js" lines="5-8"
+```
+
+`#[tauri::command]` 为 Rust 函数生成 IPC 接入代码，`generate_handler!` 把这一个命令加入应用处理器，`manage` 则保存由启动器交给进程的样本目录。Tauri 给 `State<'_, SampleDirectory>` 注入这个状态，因此页面只要传业务字段。这里的 `root` 是启动时的本地参数，页面没有可控制它的 IPC 字段。
+
+```rust file="../../../../lessons/stage-8/8-18-tauri-commands/examples/desktop/src-tauri/src/main.rs" lines="42-52"
+```
+
+`String` 参数拥有自己的数据。这里先复制目录的 `PathBuf`，再用 `move` 将它和参数交给工作线程。只把函数标成 `async`，不会让普通文件 I/O 变成非阻塞。这里用 `spawn_blocking` 把同步读取放到处理阻塞任务的线程，异步命令再等待结果。返回结构由 Serde 转成对象，`Ok` 结算 Promise，`Err` 让 Promise 拒绝。参数解析失败同样会拒绝，且进不了函数体。
+
+```rust file="../../../../lessons/stage-8/8-18-tauri-commands/examples/desktop/src-tauri/src/main.rs" lines="9-40"
+```
+
+页面用 `catch` 处理应用给出的两个错误码。窗口授权、参数解析、桌面桥缺失等其他异常走固定的通信失败提示，避免把底层消息显示给最终用户。用 `textContent` 展示原文，可以使文档里的 HTML 标记按普通文字显示。每次开始都清空上一次的原文。
+
+```js file="../../../../lessons/stage-8/8-18-tauri-commands/examples/desktop/web/app.js" lines="10-34"
+```
+
+### 先限制谁能调，再检查请求能读什么
+
+Tauri 的 capability（能力配置）把一组权限授给指定窗口或 WebView。本课在 `build.rs` 将自定义命令纳入权限管理，由 Tauri 生成 `allow-read-policy` 权限。只用 `invoke_handler` 注册自定义命令且未启用应用自己的命令权限清单时，加载应用本地资源的窗口和 WebView 默认可以调用这些命令。远端网页需要配置对应的 `remote` 来源授权。参见 [给应用命令加权限](https://docs.rs/tauri-build/2.8.1/tauri_build/struct.AppManifest.html#method.commands)。
+
+```rust file="../../../../lessons/stage-8/8-18-tauri-commands/examples/desktop/src-tauri/build.rs" lines="1-5"
+```
+
+配置只加载 `main-policy`，它允许 `main` 窗口里由应用打包的本地页面调用这个命令。远端页面即使出现在同一个窗口里，也需要针对其来源单独配置远端授权。应用的内容安全策略限制可加载的脚本、样式和通信地址，并禁用 iframe。本课的授权表里没有文件系统插件、通用读文件命令或 Shell。参见 [能力配置](https://v2.tauri.app/security/capabilities/) 和 [内容安全策略](https://v2.tauri.app/security/csp/)。
+
+```json file="../../../../lessons/stage-8/8-18-tauri-commands/examples/desktop/src-tauri/capabilities/main-policy.json" lines="1-5"
+```
+
+能力配置允许 `main` 调用命令。Rust 里的文件操作仍沿用进程的系统权限，必须在命令内限制业务身份和路径。即使请求来自 `main`，财务库的同名文档也会被业务白名单拒绝。两处同时收紧，页面才只有读取两个教学样本的能力。
+
+下面用参考 crate 直接重放同一份读取逻辑，省去原生窗口构建。先输入 `cd lessons/stage-8/8-18-tauri-commands`，然后运行：
+
+```bash
+cargo run --locked --quiet --manifest-path solution/Cargo.toml -- examples/samples
+```
+
+```text title="运行输出"
+travel v1｜住宿每晚最高报销 500 元。
+travel v2｜住宿每晚最高报销 650 元。
+finance v2｜Denied
+```
+
+这里看到的是 Rust 枚举 `Denied`。桌面命令将它映射成 IPC 字符串 `DENIED`，再由页面转成中文提示。
+
+### 用同一命令定位三种调用失败
+
+一次调用依次经过**调用权限 → 参数解析 → 命令体**。Tauri 先看请求来自哪里、哪个窗口或 WebView，再把请求字段转成 Rust 参数。两关都通过后，命令体才会核对制度身份和读取文件。
+
+从仓库根目录运行诊断模式。它给临时应用增加一个未授权窗口，也省去临时样本里的差旅 v1 文件。原来的 `main` 窗口权限照常生效。
+
+```bash
+node lessons/stage-8/8-18-tauri-commands/examples/launch.mjs lessons/stage-8/8-18-tauri-commands/solution --diagnose
+```
+
+分别在两个窗口里打开 WebView 检查器，切到 Console 并运行下面的代码。可在页面上右键选择「检查元素」，或使用系统对应的快捷键。参见 [Tauri WebView Console](https://v2.tauri.app/develop/debug/#webview-console)。
+
+```js file="../../../../lessons/stage-8/8-18-tauri-commands/examples/diagnose.js" lines="1-11"
+```
+
+在「差旅制度核对」窗口发出的第一条请求已获调用权限，Tauri 拒绝把字符串 `"2"` 转成 `u32`。第二条传入数字 `1`，通过参数解析，命令体发现已登记的 v1 文件缺失，返回 `READ_FAILED`。第三条数字 `2` 成功读到 v2 原文。
+
+```text title="运行输出"
+"2" invalid args `version` for command `read_policy`: invalid type: string "2", expected u32
+1 READ_FAILED
+2 住宿每晚最高报销 650 元。
+```
+
+在标题带「未授权窗口」的窗口，连数字 `2` 的有效请求也会收到窗口权限错误。第一条请求同时有类型错误，但返回的仍是权限错误。
+
+```text title="运行输出（节选）"
+2 read_policy not allowed on window "diagnostic", webview "diagnostic", URL: local
+```
+
+平时页面用固定中文提示处理通信和读取失败。排查时直接看 `invoke` 的拒绝原因，就能区分窗口权限拒绝、参数解析错误和命令体返回的 `READ_FAILED`。命令体返回的 `DENIED` 则表示知识库、文档或版本未登记。
+
+## 动手写
+
+回到仓库根目录启动练习。下面三步修改的是 `workspace/8.18/src/lib.rs`。原生壳、权限配置和调用页在课程的 `examples/desktop/`；启动器在 `--mine` 模式下将壳与这份工作区 crate 放在一起构建。同一份实现会先走命令行判题，再被 Tauri 作为路径依赖调用。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.18" />
+
+起始函数统一返回 `ReadFailed`，满足 **3 条**读取失败要求。遇到有效文件也读不到，遇到未授权请求也无法报告明确拒绝。
+
+### 第一步　用完整身份选择固定文件
+
+将 `read_policy` 函数体替换为下段代码，保留签名及外层花括号。把三个字段放进元组一起匹配，能同时核对库、文档和版本。只有已登记身份能选出文件名，剩下的直接返回 `Denied`。最后两行暂时占位。
+
+```rust file="../../../../lessons/stage-8/8-18-tauri-commands/examples/steps/step1/src/lib.rs" lines="23-29"
+```
+
+执行 `pnpm lesson test 8.18`，应满足 **4 条**。财务库、拼错的文档和未登记版本都能得到拒绝。
+
+### 第二步　从磁盘读取有版本的原文
+
+在文件顶部添加 `use std::fs;`。在 `read_policy` 上面添加 `const MAX_POLICY_BYTES: usize = 8 * 1024;`。用下段代码替换函数体末尾的 `let _ = (root, filename);` 与 `Err(PolicyError::ReadFailed)`。
+
+```rust file="../../../../lessons/stage-8/8-18-tauri-commands/examples/steps/step2/src/lib.rs" lines="31-40"
+```
+
+`root.join(filename)` 拼的是 Rust 选出来的文件名。每次调用重新读取，对同一个版本再次请求也能拿到刚保存的文本。`read_to_string` 校验 UTF-8。这里先读完再量长度，能判断内容是否超限，但读取本身还没有上限。执行 `pnpm lesson test 8.18`，应满足 **7 条**。符号链接的两条要求还会失败。
+
+### 第三步　检查文件类型，再限制读取量
+
+符号链接是一个指向其他路径的目录项。第二步即便选对了文件名，读取函数仍可能沿链接读到另一份文件。这里同时检查样本目录本身和下面的文件名，要求目录是真实目录、文件是普通文件，遇到任何符号链接就拒绝。`symlink_metadata` 查看链接本身，常用的 `metadata` 则跟随链接。参见 [Rust 标准库的 symlink_metadata](https://doc.rust-lang.org/std/fs/fn.symlink_metadata.html)。
+
+在顶部再导入 `use std::io::Read;`，把常量改成 `const MAX_POLICY_BYTES: u64 = 8 * 1024;`。在 `read_policy` 的函数体内，将 `let text = fs::read_to_string(...)` 和紧随其后的长度检查替换成 `let text = read_sample(root, &root.join(filename))?;`。然后在 `read_policy` 后加入完整的辅助函数：
+
+```rust file="../../../../lessons/stage-8/8-18-tauri-commands/examples/steps/step3/src/lib.rs" lines="41-67"
+```
+
+`take(MAX_POLICY_BYTES + 1)` 最多读 8193 字节。超过上限的那一个字节只用于判定超限，然后丢弃整个结果。字节数和字符数不同，一个汉字在 UTF-8 里可以占多个字节。通过长度检查后，`String::from_utf8` 再把字节转为文本。参见 [Rust 的 Read::take](https://doc.rust-lang.org/std/io/trait.Read.html#method.take)。
+
+这里的检查针对启动器创建、由应用控制的临时目录。检查路径和打开文件是两次系统调用。如果产品允许其他程序并发改写目录项，文件边界要改用基于已打开目录句柄的安全打开方式，不能把这两次调用当作一个不可分割的动作。
+
+执行 `pnpm lesson test 8.18`，应满足 **9 条**。再执行 `pnpm lesson demo 8.18 --mine`，按 v1 → v2 → 财务库 v2 → v2 的顺序点一遍。原生命令此时调用的是你刚写好的 crate。
+
+## 常见错误
+
+- **财务库 v2 也打开了差旅原文。** 只检查了 `document` 和 `version`。判题同时放入同名样本，要求按库、文档、版本一起授权。
+- **修改文件后，页面一直显示旧原文。** 实现写死文字或缓存了第一次结果。`read_latest_file_contents` 在同一次运行中改写文件，下一次调用要重新读取。
+- **固定文件名下可以读到其他文件。** `read_to_string` 会跟随路径上的链接。可用第二步快照复现，两个链接用例分别检查样本目录与文件名。
+- **把 8192 字节的样本也报成超限。** 用了 `>=`，或只读到 8192 就猜还有内容。判题会读恰好 8192 字节和多一字节的样本，要求区分两者。
+- **把损坏的 UTF-8 文本作为成功结果。** `from_utf8_lossy` 会把无效字节替换成字符，掩盖读取失败。本课要求对无效文本返回 `ReadFailed`。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="5.16 的 React 页面迁入 Tauri 后，原来的 preload 调用最适合换成什么？"
+  options={['以 Rust 命令名和参数调用 invoke', '直接在组件里引入 Node 的 fs', '在页面启动时把整份文件系统挂到全局', '把临时目录作为 URL 参数传给组件']}
+  answer={1}
+  explanation="invoke 是本课的桌面通信桥。系统 WebView 里运行的 React 没有 Electron preload 提供的 Node 桥。"
+/>
+
+<Quiz
+  type="single"
+  question="main 窗口已允许调用 read_policy，收到 finance / expense-policy / v2 时会怎样？"
+  options={['根据窗口权限直接读取财务库文本', '因文档与版本相同而回退到差旅库', '通过窗口权限校验，在业务层拒绝', '在 JavaScript 的类型检查阶段被拦截']}
+  answer={3}
+  explanation="能力配置只判断 main 能否调命令。Rust 还要核对库、文档和版本，财务库没有登记。"
+/>
+
+<Quiz
+  type="single"
+  question="Rust 还是用同一个路径打开文件，但该路径上的原文件被换成符号链接。为什么还要拒绝？"
+  options={['链接和普通文件的权限完全相同', '打开时会继续跟随链接目标', 'UTF-8 转换会自动清除链接', '只有通过 React 发出的调用才会失败']}
+  answer={2}
+  explanation="路径字符串固定，打开时仍会跟随链接。symlink_metadata 让读取器在打开之前识别并拒绝链接。"
+/>
+
+<Quiz
+  type="single"
+  question="本地 main 窗口已获准调用 read_policy。页面传入 version: '2'，Rust 对应参数为 u32。请求在哪一层失败？"
+  options={['文件读取时找不到版本 2 的样本', '窗口授权时发现 capability 不存在', 'Rust 读取成功后，Serde 转换响应时失败', 'Tauri 把调用参数转为 Rust 值时失败']}
+  answer={4}
+  explanation="授权通过后 Tauri 才解析参数。字符串不能当作 JSON 数字传给 u32，因此 Promise 会以参数错误拒绝，命令体还没有开始运行。"
+/>
+
+<Quiz
+  type="single"
+  question="为什么读取上限是 MAX_POLICY_BYTES + 1，而不是 MAX_POLICY_BYTES？"
+  options={['需要读到额外一字节才知道确实超限', '最后一个字节用来存放 Rust 错误码', '所有 UTF-8 文件末尾有一个额外空字节', 'Tauri 会给文件自动追加一个版本字节']}
+  answer={1}
+  explanation="刚好读到上限时无法仅凭已读数据判断是否还有内容。读到第 8193 字节才证明超限。"
+/>
+
+<Quiz
+  type="single"
+  question="先成功打开 v2，再点击财务库按钮。页面怎样处理上一次的原文最符合契约？"
+  options={['保留 v2 原文并只修改状态提示', '把 v2 原文复制到财务库结果区域', '请求开始时清空原文，成功才展示', '拒绝发生时把 Rust 的原始错误对象渲染到正文']}
+  answer={3}
+  explanation="状态和原文都应对应本次请求。只修改状态会让旧差旅原文看起来像被拒绝的财务库结果。"
+/>
+
+## 练习
+
+<Command step={1} title="开始练习" command="pnpm lesson start 8.18" />
+<Command step={2} title="运行判题" command="pnpm lesson test 8.18" />
+<Command step={3} title="运行自己的桌面版" command="pnpm lesson demo 8.18 --mine" />
+
+完成后满足以下要求：
+
+- 分别返回差旅制度 v1 和 v2 的文件文字及完整引用身份
+- 再次读取同一版本时返回样本文件的新文字
+- 拒绝未登记的知识库、文档和版本组合
+- 登记的文件缺失时返回读取失败
+- 拒绝将制度文件替换为符号链接
+- 拒绝将样本目录替换为符号链接
+- 制度文件的位置是目录时返回读取失败
+- 制度文件含非 UTF-8 字节时返回读取失败
+- 可读取恰好 8 KiB 的制度文件，超过上限时返回读取失败
+
+两个符号链接用例会在临时目录真实创建文件链接和目录链接。在 Windows 上，临时目录所在的文件系统要支持符号链接，当前环境也要允许创建链接，例如已启用开发人员模式。环境不满足时，判题会提示无法创建测试链接。参见 [Rust 的 Windows 符号链接说明](https://doc.rust-lang.org/std/os/windows/fs/fn.symlink_file.html#limitations)。
+
+想在无图形环境里查看自己的输出，可进入 `workspace/8.18`，运行 `cargo run --locked --quiet -- ../../lessons/stage-8/8-18-tauri-commands/examples/samples`。
+
+## 小结
+
+- 系统 WebView 显示页面，Rust 核心进程管理窗口和本地能力。
+- `invoke` 传递可序列化参数，Rust 的 `Result` 决定 Promise 成功或拒绝。
+- 窗口能力限制调用者，Rust 命令按库、文档、版本选定文件并限制读取。
+
+## 延伸阅读
+
+- Tauri 命令的注册、参数和错误返回。[Calling Rust from the Frontend](https://v2.tauri.app/develop/calling-rust/)
+- 窗口与 WebView 的能力配置。[Capabilities](https://v2.tauri.app/security/capabilities/)
+- 系统 WebView 与 Rust 核心进程的职责。[Tauri Process Model](https://v2.tauri.app/concept/process-model/)

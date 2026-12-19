@@ -1,0 +1,357 @@
+---
+lesson: '8.1'
+language: rust
+goals:
+  - 说清 rustup、rustc 和 Cargo 的分工，并构建、运行第一个 Rust 程序
+  - 判断常见 Rust 值的类型，并区分不可变绑定和可变绑定
+  - 写出用块和 if 表达式计算额度与报销结果的函数
+  - 写出接收命令行参数、区分标准输出与标准错误并返回退出码的工具
+prerequisites:
+  - '0.2'
+---
+
+## 为什么需要
+
+同样住两晚、申请报销 1100 元，按差旅制度 v1 超出上限，按 v2 却可以报销。要让同事在终端复核这笔申请，工具至少得吃进正确的制度身份和晚数、吐出计算结果，还得告诉调用它的脚本自己有没有正常完成核对。
+
+工具链装好后，在仓库根目录运行参考工具，分别传入 v1 和 v2。课程只核对整数元的住宿金额，`expense-policy` 是固定的文档名，两种可用的制度都来自 `travel` 库。另一个 `finance` 库也有同名文档，所以输出用「库/文档@版本」标明规则来自哪里。
+
+```bash
+cd lessons/stage-8/8-1-rust-toolchain-syntax/solution
+cargo run --locked --quiet -- travel v1 2 1100
+cargo run --locked --quiet -- travel v2 2 1100
+```
+
+```text title="运行输出"
+制度=travel/expense-policy@v1
+每晚=500 晚数=2 上限=1000 申请=1100
+结果=超出上限
+制度=travel/expense-policy@v2
+每晚=650 晚数=2 上限=1300 申请=1100
+结果=可报销
+```
+
+v2 的两晚上限是 1300 元，1100 元在限额内。到 8.5 会把这种「核对有效输入」和「报告输入错误」的分工写成可组合的错误类型。
+
+## 原理
+
+### 先让 Cargo 构建并运行一次
+
+首次用 Rust，按 [Rust 官方安装页](https://rust-lang.org/tools/install/) 用 rustup 安装 stable 工具链。这个练习用 Rust 2024 edition，需要 Rust 1.85 或更新版本（见 [Rust Edition Guide](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)）。重新打开终端后，先跑三个检查命令。
+
+```bash
+rustup show active-toolchain
+rustc --version
+cargo --version
+```
+
+三个命令应分别显示当前生效的工具链、编译器版本和 Cargo 版本。安装提示若要求补系统链接器，按平台补齐。链接器会把编译结果和系统所需部分拼成可执行文件。macOS 可用命令 `xcode-select --install` 安装命令行开发工具，Windows 的 MSVC 工具链按官方指引装 Visual Studio C++ Build Tools，Linux 按发行版安装 C 构建工具。
+
+- `rustup` 管理 Rust 工具链和工具链版本。可以把它和用 nvm 切换 Node 版本的职责类比。
+- `rustc` 编译 Rust 源码，检查类型并为当前目标平台生成机器代码。日常由 Cargo 调它。
+- `cargo` 按项目配置编排检查、构建和运行，也管依赖。它覆盖了在前端常交给包管理器和构建脚本的工作。
+
+<Figure
+  name="stage-8/8-1-rust-toolchain-syntax/cargo-run"
+  caption="图 1　从 Rust 源码到运行中的核对工具"
+  alt="Cargo 读取项目，构建时由 rustc 检查和编译源码并生成 expense-check。cargo build 到这里结束，cargo run 继续启动程序并传入双横线后的参数。"
+/>
+
+新建独立项目可以用 `cargo new expense-check`。这节从预置的包开始，先在仓库根目录复制练习并做首次构建：
+
+```bash
+pnpm lesson start 8.1
+cd workspace/8.1
+cargo check --locked
+cargo build --locked
+```
+
+`cargo check` 能尽早发现类型之类的错误，省去生成最终机器代码的步骤。用 `cargo build` 才得到可直接启动的文件。默认在 macOS/Linux 是 `target/debug/expense-check`，Windows PowerShell 用 `.\target\debug\expense-check.exe`。以下两条命令任选一条，第一条可直接跨平台运行：
+
+```bash
+cargo run --locked --quiet -- travel v1 2 1100
+./target/debug/expense-check travel v1 2 1100
+```
+
+```text title="运行输出"
+收到：travel v1 2 1100
+```
+
+起始代码只回显输入。Cargo 会按需构建再运行。双横线前是给 Cargo 的选项，后面四项交给工具；直接启动二进制时省略这层分隔。这里的 `--quiet` 减少 Cargo 的日志，程序的输出仍然会显示。
+
+预置目录可以从下面三个文件读起：
+
+```toml file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/starter/Cargo.toml" lines="1-4"
+```
+
+- `Cargo.toml` 像 `package.json`，声明包名和 Rust edition。edition 是项目选用的一套语言规则。预置的 `Cargo.lock` 记录依赖解析结果，`--locked` 要求本次命令保持锁文件不变。
+- `src/main.rs` 的 `main` 是可执行程序的入口。这个练习的二进制名是包名 `expense-check`。
+- `src/lib.rs` 是同一个包的库入口。本课把可独立计算的两条规则放进去，之后在二进制里通过 `expense_check` 导入。这里先记住库名里的连字符变为下划线，模块和包的组织放到 8.9 展开。
+
+### 类型在运行前就确定
+
+回到仓库根目录，直接让编译器编译这一个小文件，把可执行文件放进上一步构建产生的目录。最后一条适用于 macOS/Linux，Windows 在输出路径后加 `.exe`，用 PowerShell 执行 `.\workspace\8.1\target\expressions.exe`。
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/examples/expressions.rs" lines="1-15"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-1-rust-toolchain-syntax/examples/expressions.rs -o workspace/8.1/target/expressions
+./workspace/8.1/target/expressions
+```
+
+```text title="运行输出"
+差旅 甲 false 0.75 2 2
+```
+
+`let nights: u32 = 2` 把 `2` 绑定到 `nights`，`u32` 是 32 位无符号整数，可表示 0 到 4,294,967,295。晚数和金额用整数能准确乘加。Rust 的 `5 / nights` 两边都是整数，结果也是整数，输出 `2`，与 JS 的 `5 / 2` 得 `2.5` 有区别。对可能有负值的整数可用 `i32` 等有符号类型。小数可以用 `f64`，例如比例 `0.75`。
+
+`bool` 只取 `true` 和 `false`。JS 的 `if (nights)` 会把数字转成真假值，Rust 要写出明确的布尔条件 `nights > 0`。`char` 是一个 Unicode 标量值，例如单引号中的 `'甲'`。双引号写文本，字符串字面量如 `"差旅"` 的类型是 `&str`，本节把它读作「一段文本的视图」。预置的命令行文本用 `String` 保存，调用 `.as_str()` 取得视图，背后的借用规则留到 8.2。
+
+Rust 能从右边和使用位置推断不少类型，像上面的 `count` 可以省掉类型注解。和 JS 的命名习惯相反，Rust 的 `let` 默认禁止给同一绑定重新赋值，要改就声明 `let mut`。可以把默认绑定的用法类比成 JS 的 `const` 绑定，`let mut` 才像 JS 的 `let`。
+
+### 表达式能交出值
+
+上面 `share` 右侧的花括号是一个块。先执行块里给 `total` 的绑定，最后用 `total / nights` 的值作为整个块的值。末尾写上分号，就把结果当成一条独立语句处理，块交出的值变成 `()`，读作 unit。
+
+下面这个函数会在第 1 步用到。参数上的类型是 `u32`，箭头后是返回类型。函数体本身也是块，最后一行乘法不加分号即可返回积。JS 里的普通函数体需要写 `return`，Rust 也支持显式 `return`，最适合中途提前结束。
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/examples/steps/step1/src/lib.rs" lines="5-7"
+```
+
+`if` 也能产生值，类似于 JS 的三元表达式。赋给一个变量时，两条分支要交出能统一为同一个类型的值。第 2 步里两个分支都交出文本，外面的分号结束整个 `let` 语句。
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/examples/steps/step2/src/main.rs" lines="19-24"
+```
+
+### 读懂已有参数和退出码样板
+
+实际传进来的 `2` 是文本，编译器不能靠它在命令里的长相就当成整数。样板把参数放进 `Vec<String>`，可以先把它理解成一组有顺序的字符串。像 Node 的 `process.argv` 一样，会先看到启动相关的条目。这里 `std::env::args()` 的首项通常是程序名，`skip(1)` 跳过它。为空时工具展示一组演示参数。其余情况 `main` 先查参数个数，再按位置取值，避免漏参数时索引越界。
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/starter/src/main.rs" lines="1-13"
+```
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/starter/src/main.rs" lines="19-30"
+```
+
+`read_number` 尝试把文本完整解析成十进制 `u32`。失败时暂用 `u32::MAX` 标记，取这个值的依据是它大于本课允许的最多 365 晚和最高 1000000 元。第 3 步会在计算前执行这些范围检查，标记才真正生效。一般程序会显式区分解析成功和失败，8.5 再展开。
+
+进程有两条文本通道和一个退出码。可以类比 Node 的 `console.log`、`console.error` 和 `process.exitCode`：
+
+- `println!` 写标准输出（stdout），适合把核对结果交给调用方。这里用 `字段=值` 标出可读取的字段。
+- `eprintln!` 写标准错误（stderr），调用方单独保存 stdout 时也能看到提示。感叹号表示调用的是宏，本节只使用它们，8.12 会讲怎样定义宏。
+- `main` 返回 `ExitCode::SUCCESS` 表示正常结束，退出码为 `0`。工具约定参数无效时用 `ExitCode::from(2)` 返回 `2`。金额超限仍得到一个正常的业务结论，调用方可以继续读取结果。
+
+## 动手写
+
+修改 `workspace/8.1/src/` 里的文件。下面的 Cargo 命令在 `workspace/8.1` 执行，判题命令 `pnpm lesson test 8.1` 每次从仓库根目录执行。未修改时应满足 **0/7** 条要求。
+
+### 第 1 步　按制度版本计算住宿上限
+
+将 `src/lib.rs` 的占位注释替换为两个函数。第一个用 `if` 取对应版本的每晚额度。现在先用已知的 `v1`、`v2` 试算，第 3 步在调用前拦截未知版本。第二个用两数相乘计算上限。
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/examples/steps/step1/src/lib.rs" lines="1-7"
+```
+
+在 `src/main.rs` 的 `use std::process::ExitCode;` 前面添加：
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/examples/steps/step1/src/main.rs" lines="1-1"
+```
+
+把 `main` 里打印「收到」的一行换成下面四行。保留前面的参数处理和后面的 `ExitCode::SUCCESS`。
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/examples/steps/step1/src/main.rs" lines="16-19"
+```
+
+```bash
+cargo run --locked --quiet -- travel v1 2 1100
+```
+
+```text title="运行输出"
+制度=travel/expense-policy@v1
+每晚=500 晚数=2 上限=1000 申请=1100
+```
+
+判题应满足 **2/7** 条，两版额度都已正确。
+
+### 第 2 步　把报销结果写入标准输出
+
+在 `main` 的 `let limit` 与返回 `ExitCode::SUCCESS` 之间，替换原来的两条输出，并加入布尔判断。金额等于上限时也在允许范围内。
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/examples/steps/step2/src/main.rs" lines="19-28"
+```
+
+```bash
+cargo run --locked --quiet -- travel v2 2 1300
+```
+
+```text title="运行输出"
+制度=travel/expense-policy@v2
+每晚=650 晚数=2 上限=1300 申请=1300
+结果=可报销
+```
+
+判题应满足 **4/7** 条。低于、等于和超过上限的金额现在都有业务结论。
+
+### 第 3 步　拒绝未知制度与无效数值
+
+在 `main` 里，紧接 `let amount` 并在 `let per_night` 前加三个检查。每次遇到第一个无效值就提示并提前返回，这样非法数字不会进入乘法。最大合法总额是 `650 × 365 = 237250` 元，放进 `u32` 有充足空间。
+
+```rust file="../../../../lessons/stage-8/8-1-rust-toolchain-syntax/examples/steps/step3/src/main.rs" lines="16-27"
+```
+
+用错误的库名试试看。这里直接运行构建产物，再读取它的退出码。PowerShell 对应的命令是 `.\target\debug\expense-check.exe finance v2 2 1100`，紧接着运行 `$LASTEXITCODE`。
+
+```bash
+cargo build --locked
+./target/debug/expense-check finance v2 2 1100
+echo $?
+```
+
+```text title="运行输出"
+未知制度：finance/expense-policy@v2
+2
+```
+
+现在判题应满足 **7/7** 条。
+
+## 常见错误
+
+### 末尾加了分号，编译器说返回了 `()`
+
+从仓库根目录运行下面的故障示例，输出中的提示会指向乘法末尾的分号。
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-1-rust-toolchain-syntax/examples/errors/semicolon.rs
+```
+
+```text title="运行输出（节选）"
+expected `u32`, found `()`
+```
+
+函数签名要求交出一个整数。删掉尾部乘法的分号，让它成为块的返回值。
+
+### 把晚数塞入 if，编译器说需要 bool
+
+从仓库根目录运行：
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-1-rust-toolchain-syntax/examples/errors/truthiness.rs
+```
+
+```text title="运行输出（节选）"
+expected `bool`, found `u32`
+```
+
+Rust 不会按 JS 的真假值规则转换条件。用 `nights > 0` 明写什么情况成立。
+
+### 把引号里的数字直接赋给整数
+
+从仓库根目录运行：
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-1-rust-toolchain-syntax/examples/errors/wrong_type.rs
+```
+
+```text title="运行输出（节选）"
+expected `u32`, found `&str`
+```
+
+`"2"` 在 Rust 里仍是文本。如果值在源码里，就写整数 `2`。如果值来自终端，就像样板中的 `read_number` 那样先解析，再检查允许的范围。
+
+### 刚好报满额度却被判超限
+
+第 2 步把 `<=` 改成 `<`，再输入 `travel v2 2 1300`，结果会变为 `超出上限`。等于上限仍可报销，比较时要包含等号。
+
+### 换成 finance 库还能算出 1300
+
+删掉第 3 步的库名校验，再输入 `finance v2 2 1100`，程序会把它当成可核对的输入并套用 650 元的每晚额度。版本号只有在对应的库和文档范围内才有意义。把库名和版本一起检查，通过时打印完整身份。
+
+### 金额带「元」却被当成 0 元
+
+把预置的 `unwrap_or(u32::MAX)` 改成 `unwrap_or(0)`，输入 `travel v2 2 1200元` 就会被当成 0 元。用户确实可以申报 0 元，所以解析失败要保留成合法范围以外的标记；在本课范围检查后，它会走标准错误和退出码 2。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="已经构建了旧版本，现在刚修改 src/main.rs。哪个命令可以确保按需更新并运行新版，还把 travel 传给小工具？"
+  options={['cargo check --locked', 'cargo run --locked -- travel v2 2 1100', './target/debug/expense-check travel v2 2 1100', 'cargo build --locked']}
+  answer={2}
+  explanation="cargo run 按需构建再运行，双横线后的 token 才是程序参数。直接运行旧二进制不会读取源码，build 只构建，check 不生成最终可执行文件。"
+/>
+
+<Quiz
+  type="single"
+  question="额度函数的签名写了 → u32，函数体只有 nights * 650;。编译器会怎样处理？"
+  options={['推断出 650 是整数，仍返回积', '忽略分号，返回值由箭头自动补上', '把乘积打印，但返回 0', '报告函数实际返回了 ()']}
+  answer={4}
+  explanation="分号把乘法变成语句，函数体没有尾表达式的值，交出的是 ()。签名用于核对返回类型，不能把语句的值自动取回来。"
+/>
+
+<Quiz
+  type="single"
+  question="有 let nights: u32 = 2;。下面哪项能作为 if 的条件？"
+  options={['nights > 0', 'nights', 'nights + 1', 'nights.to_string()']}
+  answer={1}
+  explanation="比较式产生 bool。nights 和 nights + 1 都是整数，to_string 的结果是文本，Rust 不会从这些类型隐式转换出条件真假。"
+/>
+
+<Quiz
+  type="single"
+  question="两个版本号都是 v2，库名一个是 travel，一个是 finance。这两个输入在本工具里的处理应该是？"
+  options={['都用 650 元每晚，v2 已足以确定每晚的额度', '都拒绝，看到同名文档就无法核算金额', 'travel 可核算，finance 报未知制度', '先用 travel 的规则计算，再把库名写进输出']}
+  answer={3}
+  explanation="只有 travel/expense-policy@v2 是工具支持的制度身份。同名文档的版本标签仍属于各自的库，先套额度再打印库名会给出错误的业务结果。"
+/>
+
+<Quiz
+  type="single"
+  question="脚本传入 travel v1 2 1100。两个晚上的额度是 1000 元。脚本会怎样得知这次核对结果？"
+  options={['读标准错误得到超限说明，进程退出码为 2', '读标准输出得到超出上限，进程退出码为 0', '读标准输出得到可报销，进程退出码为 0', '进程退出码为 2，通过退出码计算超出多少钱']}
+  answer={2}
+  explanation="申请金额虽超限，四个参数都是有效输入，核对顺利完成，应在标准输出交出业务结论。退出码 2 约定用于错误输入。"
+/>
+
+<Quiz
+  type="single"
+  question="将样板改成解析失败时给 0，然后把实际的金额字段传给范围校验。下列哪组输入会丢掉本应报告的错误？"
+  options={['申请金额填 0', '申请金额填 1000001', '晚数填两晚，申请金额填 0', '申请金额填 1200元']}
+  answer={4}
+  explanation="1200元 解析为整数失败，回退的 0 正好是合法金额，范围检查便无法发现原来的错误。晚数回退为 0 仍然违反至少 1 晚的条件。"
+/>
+
+## 练习
+
+把三个步骤完整做一遍。在仓库根目录运行开始、判题和看效果命令，已有练习目录时从当前代码继续。最后一条会用你写的代码演示 `travel v2 2 1200`。
+
+```bash
+pnpm lesson start 8.1
+pnpm lesson test 8.1
+pnpm lesson demo 8.1 --mine
+```
+
+判题会启动构建出的命令行程序，检查以下七条要求。四个参数均有效时，保持标准错误为空，用 `制度`、`每晚`、`晚数`、`上限`、`申请`、`结果` 作为标准输出中 `字段=值` 的字段名，各字段用空白分隔。带参数的调用遇到输入错误时，保持标准输出为空，分别在标准错误中提及「制度」「晚数」「金额」或「用法」。只有不带参数进入演示时，才在标准错误中显示演示参数。
+
+- 按 travel 库的 v1 制度，以每晚 500 元计算总上限并显示完整制度身份
+- 按 travel 库的 v2 制度，以每晚 650 元计算总上限并显示完整制度身份
+- 申请金额小于或等于总上限时，在标准输出标记可报销，进程正常退出
+- 申请金额超过上限时，在标准输出标记超出上限，进程正常退出
+- 拒绝未知的制度库或版本，标准错误提示制度有误，退出码为 2
+- 接受 1 到 365 的整晚数，超出范围或非整数时在标准错误提示晚数有误，退出码为 2
+- 接受 0 到 1000000 元的整数金额，金额或参数个数无效时在标准错误提示问题，退出码为 2
+
+## 小结
+
+- Cargo 读取项目和锁文件，按需调用 rustc 构建。用 `cargo run -- …` 可以把参数传给构建出的程序。
+- Rust 在编译期确定类型。命令行输入的文本要明确解析，`if` 条件要是布尔值。
+- 块或函数的尾表达式能交出值，末尾分号会改变块的返回结果。
+- 有效核对的业务结论放在标准输出，无效输入写到标准错误并用退出码表明失败。
+
+## 延伸阅读
+
+- [Rust 官方教程 · 初识 Cargo](https://doc.rust-lang.org/book/ch01-03-hello-cargo.html)，从空目录创建和构建项目。
+- [Rust 官方教程 · 数据类型](https://doc.rust-lang.org/book/ch03-02-data-types.html)，整数、浮点数、布尔值和字符。
+- [Rust 官方教程 · 函数](https://doc.rust-lang.org/book/ch03-03-how-functions-work.html#functions-with-return-values)，语句、表达式和返回值的关系。
+- [Cargo 手册 · cargo run](https://doc.rust-lang.org/cargo/commands/cargo-run.html)，参数分隔和运行工作目录。
+- [Rust 标准库 · ExitCode](https://doc.rust-lang.org/std/process/struct.ExitCode.html)，用 `main` 的返回值给父进程报告退出状态。

@@ -1,0 +1,107 @@
+use std::io;
+use std::path::PathBuf;
+
+// #region identity
+#[derive(Debug, PartialEq, Eq)]
+pub struct PolicyId {
+    library: String,
+    document: String,
+    version: u32,
+}
+
+impl PolicyId {
+    pub fn new(library: &str, document: &str, version: u32) -> Option<Self> {
+        if !valid_segment(library) || !valid_segment(document) || version == 0 {
+            return None;
+        }
+
+        Some(Self {
+            library: library.to_owned(),
+            document: document.to_owned(),
+            version,
+        })
+    }
+}
+
+fn valid_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+// #endregion identity
+
+// #region contract
+#[derive(Debug)]
+pub enum StoreError {
+    Read { path: PathBuf, source: io::Error },
+}
+
+pub type Lookup = Result<Option<String>, StoreError>;
+
+pub trait PolicyStore {
+    fn get(&self, id: &PolicyId) -> Lookup;
+}
+// #endregion contract
+
+// #region memory
+pub struct MemoryStore {
+    rows: Vec<(PolicyId, String)>,
+}
+
+impl MemoryStore {
+    pub fn new(rows: Vec<(PolicyId, String)>) -> Self {
+        Self { rows }
+    }
+}
+
+impl PolicyStore for MemoryStore {
+    fn get(&self, id: &PolicyId) -> Lookup {
+        for (stored_id, text) in &self.rows {
+            if stored_id == id {
+                return Ok(Some(text.clone()));
+            }
+        }
+
+        Ok(None)
+    }
+}
+// #endregion memory
+
+// #region file
+pub struct FileStore {
+    _root: PathBuf,
+}
+
+impl FileStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { _root: root }
+    }
+}
+
+impl PolicyStore for FileStore {
+    fn get(&self, _id: &PolicyId) -> Lookup {
+        Ok(None)
+    }
+}
+// #endregion file
+
+// #region dispatch
+pub fn read_static<S: PolicyStore>(_store: &S, _id: &PolicyId) -> Lookup {
+    Ok(None)
+}
+
+pub fn read_dynamic(_store: &dyn PolicyStore, _id: &PolicyId) -> Lookup {
+    Ok(None)
+}
+// #endregion dispatch
+
+// #region select
+pub fn select_store(
+    _mode: &str,
+    _memory: MemoryStore,
+    _files: FileStore,
+) -> Option<Box<dyn PolicyStore>> {
+    None
+}
+// #endregion select

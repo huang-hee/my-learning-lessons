@@ -1,0 +1,284 @@
+---
+lesson: '8.11'
+language: rust
+goals:
+  - 说清调用 async 函数、轮询 Future 和启动任务各发生在什么时候
+  - 写出能同时等待多份 HTTP 响应的抓取批次
+  - 写出用 select! 等待任务结果或停止信号的循环
+  - 判断停止等待和取消任务分别会释放哪些资源
+prerequisites:
+  - '8.10'
+---
+
+## 为什么需要
+
+核对一条差旅答复时，需要一起查差旅库和财务库。两个库都可以有名为 `expense-policy` 的文档，差旅库第 1 版每晚 500 元，第 2 版每晚 650 元。调用方传入包含库、文档、版本的完整地址。抓取器应把每份结果跟地址配好。用户点停止时，还在等响应的请求也要停下来。
+
+在仓库根目录运行以下命令。
+
+```bash
+pnpm lesson demo 8.11
+```
+
+```text title="运行输出（节选）"
+第 2 幕 · 等两份请求都到达，服务端才回复
+服务端收齐 2 份请求，开始回复
+/finance/expense-policy/v1 → Ok("依财务审批")
+/travel/expense-policy/v2 → Ok("每晚 650 元")
+第 3 幕 · 收到请求后发出停止信号
+服务端已收到请求，暂不回复
+批次结果 Err(Cancelled)
+服务端观察到客户端断开
+```
+
+第 2 幕的服务端会扣住第一份响应，直到收到两份请求。如果每次都等上一次抓完才开始下一次，客户端和服务端会互相等。第 3 幕由「服务端收到请求」触发停止，服务端随后读到连接结束。这两个实验看的是事件的先后，超时只负责在写错时结束等待。
+
+<Note>
+  实验用合成制度和本机 HTTP 端口。首次安装锁定依赖可能需要访问 Cargo 的软件包仓库。抓取的是一小组已知地址，本课给每个输入启动一件任务。第 8.14 节会把类似的异步等待用在 Rust HTTP 服务上。
+</Note>
+
+## 原理
+
+### 调用 async 函数只创建 Future
+
+先在仓库根目录运行一段独立示例。它用一次性通道让主任务确定后台函数体已执行。
+
+```bash
+cd lessons/stage-8/8-11-async-tokio/solution
+cargo run --locked --quiet --example future
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/solution/examples/future.rs" lines="1-23"
+```
+
+```text title="运行输出"
+已创建 Future
+进入函数体：直接等待
+拿到 直接等待
+进入函数体：后台任务
+还没 await 任务句柄，函数体已经执行
+拿到 后台任务
+```
+
+JS 的 `async function` 在调用时就执行函数体，直到遇到需要暂停的 `await` 或直接返回。Rust 的 `async fn` 在调用时返回一个 Future。Future 保存计算需要的状态，函数体要等到有人驱动这个 Future 才开始执行。只写 `let future = label("直接等待")`，函数体里的打印还没发生。
+
+驱动 Future 的核心是 `poll`（轮询）。它尝试把计算往前推进。能取到结果时返回 `Ready(值)`。需要等网络时返回 `Pending`，并安排在可以继续时用唤醒器（Waker）通知任务。Tokio 收到通知后，有机会再轮询任务。日常使用 `.await` 让这一过程发生，普通调用不用自己写 `poll`。立即有结果的 `.await` 可以直接继续。[Rust 的 Future 文档](https://doc.rust-lang.org/std/future/trait.Future.html#runtime-characteristics)
+
+### 任务让多份请求都进入等待
+
+上面的 `tokio::spawn` 把 Future 交给 Tokio 调度，返回一个任务句柄。句柄的 `.await` 负责等待任务结果。示例靠 `seen.await` 先确认后台确实已经运行，所以即使还没等待句柄，后台也能打出日志。
+
+本课的演示使用 `#[tokio::main(flavor = "current_thread")]`，在当前线程上运行 Tokio。第一份请求等 socket 时让出控制权，Tokio 就能去推进另一份请求。这个现象和 Node 在同一 JS 线程上等待多份 HTTP 请求相似。线程数和能同时等待的 I/O 数是两件事。若在这个 Tokio 线程上直接调用 `std::thread::sleep`，线程睡着时其他任务也推进不了。此处等待网络用异步 I/O。[Tokio 的任务调度教程](https://tokio.rs/tokio/tutorial/spawning)
+
+### select! 等到一个分支就绪
+
+批次同时等两件事。某份请求完成就收下结果，有停止信号就取消剩余任务。每轮 `tokio::select!` 在当前任务里轮询两个分支，其中一个就绪后就执行它的分支体，并丢掉本轮另一条分支的等待。两个分支都就绪时，本课沿用默认规则，先检查哪个分支由 Tokio 决定。若最后一份结果已被收下，空任务集合会直接结束循环。
+
+<Figure
+  name="stage-8/8-11-async-tokio/batch-stop"
+  caption="图 1　批次如何在完成和停止之间选择并回收任务"
+  alt="批次在 select! 同时等待任务完成和停止信号。得到结果就记录后再等，收到停止信号或发送端关闭就取消剩余任务，等待清理后返回取消。"
+/>
+`join_next()` 等的是任务集合的一份完成结果。停止分支先就绪时，本轮等待会被丢弃，集合中的任务仍要清理。`shutdown().await` 向集合中的任务发出取消并等待它们退出。这个等待结束后，批次以 `Err(Cancelled)` 返回，本批尚未交付的结果一起丢弃。本地演示的 HTTP 请求仍在等响应，客户端取消后，服务端能读到 EOF（连接这一端已结束）。已经发出的请求仍可能让远端执行过操作。关闭连接无法撤销这些操作。
+
+循环要让未获选的分支可以安全地重建等待。`JoinSet::join_next()` 的保证是，被取消的这次等待不会取走一条结果。`&mut stop` 借用同一个接收端，下轮还能继续等。JavaScript 的 `Promise.race` 由最先敲定的 Promise 决定结果，其余操作还会继续。要停止它们，可以用 `AbortController` 发出中止信号，由支持该 `signal` 的操作响应。[Tokio 的分支与取消教程](https://tokio.rs/tokio/tutorial/select#cancellation)
+
+## 动手写
+
+在仓库根目录执行 `pnpm lesson start 8.11`。得到 `workspace/8.11` 后，在里面改代码。每步从仓库根目录执行 `pnpm lesson test 8.11`，用 `pnpm lesson demo 8.11 --mine` 看效果。起始代码能运行。它只返回空正文和空批次，通过 **1 / 8** 条。
+
+### 第一步：读到真实正文
+
+用下面这段替换 `src/lib.rs` 的 `fetch_policy`。起始代码已导入 `reqwest::Client`，错误类型也已给出。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step1/src/lib.rs" lines="22-34"
+```
+
+`send().await` 成功时，拿到的是传入的客户端最终交回的 HTTP 响应。reqwest 默认会跟随可跳转的重定向。比如服务端返回没有 `Location` 的 302，客户端会把这个 302 交回，和 404、503 一样要报告原状态码。只有 2xx 才继续用 `text().await` 读完整正文。服务端中途断开时会走传输错误分支。函数借用客户端和 URL，读完交回自有的 `String`。
+
+现在演示第 1 幕能读到差旅 v1。样例的 `tokio::join!` 同时驱动客户端的请求和本机服务端，并等两边都结束。此时应通过 **4 / 8** 条。
+
+```text title="运行输出（节选）"
+服务端收到 /travel/expense-policy/v1
+抓取结果 Ok("每晚 500 元")
+```
+
+### 第二步：先启动一批，再收集结果
+
+在 `src/lib.rs` 顶部的 `use tokio::sync::oneshot;` 后加入下列导入。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/lib.rs" lines="3"
+```
+
+用下面的代码完整替换 `fetch_all`。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/lib.rs" lines="37-63"
+```
+
+`JoinSet` 管理这一批任务。每次迭代把本项的 URL 和客户端句柄用 `async move` 移进任务。任务可能晚于循环这一轮结束，持有自有值后就能独立运行。`Client::clone()` 得到共享底层连接池的句柄。`for` 循环结束后才开始 `join_next().await`，这样所有地址都有机会在任何结果返回前开始。
+
+这里有两层结果。外层是调度层返回的任务结果，例如任务 panic 会使这层返回错误。内层是抓取产生的 `Result<String, FetchError>`，它跟地址装在 `PolicyResult` 里。一份抓取收到 404 时，任务已经正常返回，批次仍应继续。按任务完成顺序收集即可。调用者如果需要固定展示顺序，可以在拿到结果后排序。
+
+要在示例中看见两份请求同时在途，先把 `src/main.rs` 顶部的导入替换成下列内容，保留上一行 `mod fixture;`。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="3-6"
+```
+
+把下面一行放进 `main` 的 `timeout` 里，紧接在 `single(...).await;` 后。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="16"
+```
+
+在同一文件末尾，`single` 函数之后，添加 `batch`。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="36-56"
+```
+
+服务端收齐两份后才回复。此时应通过 **6 / 8** 条。
+
+### 第三步：让停止信号参与等待
+
+`oneshot::channel()` 返回发送端和接收端。发送端只能发一次消息。本课约定 `send(())` 代表停止，发送端关闭也代表控制方离开，批次需要停止。只借用接收端来等待，这样收走一份正常结果后还能在下一轮继续监听。
+
+用下面这段完整替换 `src/lib.rs` 中的 `fetch_all`，保留第二步的导入。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/lib.rs" lines="37-70"
+```
+
+接下来加演示。用下面这行替换 `src/main.rs` 里的 `use tokio::{...};`。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="6"
+```
+
+把下面一行放进 `main` 的 `timeout` 里，紧接在 `batch(...).await;` 后。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="17"
+```
+
+然后在 `src/main.rs` 末尾添加 `stop_batch`。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="59-74"
+```
+
+此时应通过 **8 / 8** 条。最后一幕中，服务端收到请求后发信号并保持响应未返回。服务端读到 0 字节表示连接结束，批次报告 `Err(Cancelled)`。取消和正常完成的区别能从返回值观察到，后台是否清理可以另外从连接观察到。
+
+## 常见错误
+
+### 创建了 Future，函数体一直没有输出
+
+重新运行 `cargo run --locked --quiet --example future`。看「已创建 Future」和「进入函数体」的顺序。只创建后丢掉 Future 时，不会出现第二行。需要结果就 `.await`，需要先给运行时调度就交给 `spawn`。
+
+### 返回了 404 页面正文，调用方看成了一份有效制度
+
+判题服务会返回 404、503，以及没有跳转地址的最终 302。只等待 `send()` 就去读正文，会把这些响应当成有效制度。`error_for_status()` 只把 4xx 和 5xx 当成错误。本课用 `status().is_success()` 判断最终状态是否为 2xx，并为其他状态保留原状态码。
+
+### 第二份请求迟迟不到，第一份也拿不到响应
+
+试着在循环里直接 `fetch_policy(&client, &url).await`，等本项结束再处理下一个地址。用两份请求的门槛实验或判题运行，会卡在第一份响应。先提交整批任务，再开始等完成结果。
+
+### 停止分支返回了，后台还能执行到结尾
+
+下面的反例把任务句柄直接交给 `select!`。停止分支胜出后，未获选的句柄被丢弃，后台仍能被放行。
+
+```bash
+cd lessons/stage-8/8-11-async-tokio/solution
+cargo run --locked --quiet --example detach
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/solution/examples/detach.rs" lines="1-20"
+```
+
+```text title="运行输出"
+停止分支胜出，任务句柄已被丢弃
+后台任务仍然执行到了结尾
+```
+
+单个 `JoinHandle` 被丢弃时，任务脱离句柄继续运行。批量抓取持有 `JoinSet`，走停止分支时调用 `shutdown().await` 后再返回。[Tokio 的任务句柄文档](https://docs.rs/tokio/latest/tokio/task/struct.JoinHandle.html)
+
+### 控制方离开了，抓取批次还在等
+
+把停止分支写成 `Ok(()) = &mut stop`，接收端关闭时得到的 `Err` 就匹配不上。在判题中，服务端不会继续发响应，因此批次会一直等。按本课契约，发送消息和发送端关闭都走清理分支。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="写了 `let future = fetch_policy(&client, &url);`，下一行直接 `drop(future)`。本机服务端能看到什么？"
+  options={['收到 HTTP 请求和随后到来的断开', '暂时看不到请求，释放客户端前会补发', '没有来自这次调用的请求', '收到请求头，正文等下一次轮询才发送']}
+  answer={3}
+  explanation="调用 async fn 只创建 Future，没有驱动就没有执行函数体。它也没有交给运行时另起一个任务，因此释放时无需再补发。"
+/>
+
+<Quiz
+  type="single"
+  question="在单线程 Tokio 中，两个已启动的任务分别在等两个 HTTP 响应。先来的响应会遇到什么情况？"
+  options={['仍需等较早启动的任务完成', '它可以唤醒对应任务并继续执行', '调度器需要再开一个工作线程才能处理', '当前线程要阻塞到两个响应全部返回']}
+  answer={2}
+  explanation="异步 I/O 未就绪时用 Pending 让任务暂停。对应的响应有进展时可以唤醒自己的任务。启动顺序没有决定两个任务恢复的顺序。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端要求先收到两个 GET 才回任何响应。哪条记录足以验证客户端确实同时发起了两次抓取？"
+  options={['服务端已收齐两个 GET，接着才写出第一份响应', '总耗时低于上一次抓取两个地址时的耗时', '两份响应都显示了 HTTP 200，且实现用了两个 await', '第一个请求与第二个请求完成时打印了同一秒的时间']}
+  answer={1}
+  explanation="第二次请求已到达时，第一次仍没有拿到响应，两份请求都在进行。耗时或日志时间相近也可能发生在串行实现里。"
+/>
+
+<Quiz
+  type="single"
+  question="一份响应返回 404，另一份还在读取。批次应该怎么做？"
+  options={['中止其余任务，把 404 变成整个批次的取消状态', '先等待所有任务结束，最后舍弃所有出错的地址', '把错误正文当成成功结果，确保批次有两份正文', '记录该地址的 HTTP 错误，继续收另一份结果']}
+  answer={4}
+  explanation="404 在单次抓取结果里表达。负责抓取的 Tokio 任务正常返回了，仍可以从集合里取走它的结果，也继续等待其他任务。"
+/>
+
+<Quiz
+  type="single"
+  question="调用方收到 `Err(Cancelled)` 后，希望本地没有剩余抓取任务。停止分支该等待什么？"
+  options={['等待 JoinSet 发出取消并收完剩余任务', '等待被取消的 HTTP 请求拿到正常的响应正文', '直接丢弃单个任务句柄，后台就会退出', '先处理所有响应，再把正常结果改成 Cancelled']}
+  answer={1}
+  explanation="shutdown().await 发出取消并等待任务退出。单个任务句柄被丢弃只会脱离任务，后台还能继续跑。"
+/>
+
+<Quiz
+  type="single"
+  question="先有一份结果被 join_next 取走，另外一份仍在等响应。这时能继续监听原来的停止通道吗？"
+  options={['不能，select! 每轮都会消耗接收端的所有权', '不能，收到任意任务结果就会关闭整个通道', '能，每轮等待都借用同一个接收端', '能，但下一轮必须换一个发送端来恢复接收']}
+  answer={3}
+  explanation="停止分支用 &mut stop 等待。另一分支胜出时，只释放本轮借用，接收端还在原来的变量里。若把接收端移动进分支，它会随未获选的等待被释放。"
+/>
+
+## 练习
+
+从起始代码完成抓取器，以下命令都在仓库根目录运行。
+
+```bash
+pnpm lesson start 8.11
+pnpm lesson test 8.11
+pnpm lesson demo 8.11 --mine
+```
+
+判题检查以下八项行为。
+
+- 从传入的制度地址发起 GET 并返回服务端正文，保留资料库、文档与版本的区别
+- 客户端最终收到非 2xx 的 HTTP 响应时返回对应的状态码
+- 服务端提前断开且正文未读完时返回传输错误
+- 在任意响应返回前启动两份抓取，并把结果与各自的地址配对
+- 在同一批次收集成功和失败结果，保留重复地址对应的每一项
+- 输入为空时直接返回空结果
+- 只要还有抓取在进行，收到停止信号就取消并等它们退出，再返回取消结果
+- 停止信号的发送端关闭时返回取消结果，并关闭全部正在等响应的本地连接
+
+## 小结
+
+- Rust 的 `async fn` 调用创建 Future。Tokio 运行任务时才驱动它执行，并在能继续时唤醒任务。
+- 一批抓取先提交任务，再按完成情况收集。每份 HTTP 结果带上对应地址。
+- `select!` 选择某次就绪事件。批次用 `shutdown().await` 清理取消后的剩余任务。
+
+## 延伸阅读
+
+- [Rust Future 的运行时行为](https://doc.rust-lang.org/std/future/trait.Future.html#runtime-characteristics)，对照 Pending 和唤醒流程。
+- [Tokio 的任务所有权](https://tokio.rs/tokio/tutorial/spawning#static-bound)，对照 `async move` 和任务持有的地址。
+- [Tokio 的 JoinSet 关闭方法](https://docs.rs/tokio/latest/tokio/task/struct.JoinSet.html#method.shutdown)，对照等待任务退出的语义。
+- [Tokio 的 select! 和取消](https://tokio.rs/tokio/tutorial/select#cancellation)，对照分支等待里谁拥有正在进行的工作。

@@ -371,6 +371,7 @@ function listFiles(dir: string): string[] {
 
 const GENERATED_DIRS = new Set([
   'node_modules',
+  'target',
   '__pycache__',
   '.pytest_cache',
   '.ruff_cache',

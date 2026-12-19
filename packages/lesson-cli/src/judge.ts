@@ -51,7 +51,7 @@ export async function judge(
 ): Promise<JudgeOutcome> {
   const { meta, lessonDir, testsDir } = location;
   const reportDir = mkdtempSync(join(tmpdir(), 'lesson-report-'));
-  const reportPath = join(reportDir, 'report.xml');
+  const reportPath = join(reportDir, meta.test.reporter === 'cargo' ? 'report.json' : 'report.xml');
   const command = fillPlaceholders(meta.test.command, {
     lesson: lessonDir,
     target: options.targetDir,

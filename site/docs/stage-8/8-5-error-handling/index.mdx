@@ -1,0 +1,269 @@
+---
+lesson: '8.5'
+language: rust
+goals:
+  - 判断 Result 中哪些值是正常业务结论，哪些值表示核对无法完成
+  - 写出用 map_err 补充上下文、用问号向调用方传递错误的函数
+  - 写出保留底层原因的分层错误，并让命令行区分申请输入与制度故障
+prerequisites:
+  - '8.1'
+  - '8.4'
+---
+
+## 为什么需要
+
+差旅申请填了「两晚」，申请人能把晚数改成 `2`。晚数已经填成 `2`，工具却找不到制度文件，继续改晚数也解决不了问题。还有第三种情况：按 v1 核对后发现 1100 元超限。核对已经完成，脚本仍需收到这条业务结论。
+
+在仓库根目录运行演示。三幕依次给出两个版本的核对结果、一次输入错误和一次制度文件故障。
+
+```bash
+pnpm lesson demo 8.5
+```
+
+```text title="运行输出（节选）"
+制度=travel/expense-policy@v1 上限=1000 结果=超出上限
+制度=travel/expense-policy@v2 上限=1300 结果=可报销
+输入错误：晚数必须是整数
+系统错误：无法读取制度文件 policies/not-installed/travel/expense-policy/v2.txt
+```
+
+8.1 用过退出码和两条输出通道。这节把「哪层遇到问题」「谁可以处理」写进错误值。到 8.14，HTTP 服务也要根据失败的原因决定给调用方怎样的响应。
+
+## 原理
+
+### Result 把失败写进函数签名
+
+`"2".parse::<u32>()` 得到 `Ok(2)`，`"两晚".parse::<u32>()` 得到 `Err`。用 8.4 的枚举思路读 `Result<T, E>`：`Ok(T)` 带成功值，`Err(E)` 带错误值。尖括号里的两个位置分别填成功和错误的类型。在这里是 `u32` 和标准库的 `ParseIntError`。调用方拿到的是一个可继续传递、也可用 `match` 拆开的值。
+
+前端也能用带判别字段的联合类型写这种接口，例如通过 `ok` 分支读取 `value` 或 `error`。JS 的 `throw` 则把控制流交给最近能接住异常的 `catch`，函数的 TypeScript 返回类型本身不列出可能抛出的异常类型。Rust 里的这类预期失败通过函数声明里的 `Result` 交给上一级。
+
+下面两种写法在本例中交出相同的结果。问号遇到 `Ok` 就取出其中的值，遇到 `Err` 就从当前函数提前返回。在仓库根目录运行小例子：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/result.rs" lines="1-21"
+```
+
+```bash
+rustc --edition 2024 lessons/stage-8/8-5-error-handling/examples/result.rs -o result-8-5
+./result-8-5
+```
+
+PowerShell 可把输出文件名写成 `result-8-5.exe`，再运行 `.\result-8-5.exe`。
+
+```text title="运行输出"
+match "2" -> Ok(2)
+?     "2" -> Ok(2)
+match "两晚" -> Err(ParseIntError { kind: InvalidDigit })
+?     "两晚" -> Err(ParseIntError { kind: InvalidDigit })
+```
+
+### 每层补上自己知道的信息
+
+同一种整数解析错误会出现在三个地方：晚数、申请金额、制度额度。第一层用 `map_err` 给 `Err` 的内容加上字段或业务含义，`Ok` 原样通过。比如 `map_err(InputError::NightsNumber)` 把 `ParseIntError` 放进 `NightsNumber`。这里把枚举变体当函数使用，效果等同于接收错误后把它包进去。已成功解析但超出范围的晚数由本层直接返回 `NightsRange`，它没有更底层的错误。
+
+核对层同时调用输入检查和制度读取。它返回的 `Result` 只有一个错误类型位置，所以定义 `CheckError`，用一个枚举装下两类错误。对于返回 `Result` 的函数，当 `?` 遇到 `Err(error)`，提前返回的效果是 `return Err(From::from(error))`。如果错误类型不同，需要有相应的 `From` 转换。核对层用它把 `InputError` 变成 `CheckError::Input`，把 `PolicyError` 变成 `CheckError::Policy`。
+
+<Figure
+  name="stage-8/8-5-error-handling/error-layers"
+  caption="图 1　同样是错误，两条路径抵达命令行"
+  alt="从上往下看。晚数解析失败经 map_err 成为 InputError，问号把它包装成 CheckError::Input，命令行提示修改晚数并退出 2。制度文件不存在时，读取错误成为带路径的 PolicyError，问号把它包装成 CheckError::Policy，命令行提示检查制度文件并退出 1。排查时可用 source 逐层追溯原因。"
+/>
+
+### 错误说明和错误来源各有用途
+
+起始代码的 `src/errors.rs` 已声明三类枚举和显示方式。`Display` 是 Rust 用 `{}` 格式化时遵循的约定。范围错误显示一条能照着改的提示，读文件错误则显示需要检查的路径。`Debug` 是调试输出的约定，`{:?}` 可以看出变体及其中的值。`#[derive(Debug)]` 让编译器生成调试格式，8.12 会展开这类写法。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/starter/src/errors.rs" lines="40-65"
+```
+
+`Error` 是标准库为错误类型定义的接口，它要求错误能用 `Debug` 和 `Display` 表示，还提供 `source()` 查询下一层原因。这里返回 `Some(source)` 表示借出原来的错误，返回 `None` 表示已经到头。`&(dyn Error + 'static)` 先读作「借用一个实现了 Error 的值」。这里不同分支可以借出不同类型的原因，具体用法在 8.6 继续讲。`'static` 约束的是原因类型可以不借用短生命周期的数据，调用者拿到的引用仍随 `&self`，不能比原错误活得更久。
+
+有了这些信息，命令行才能选择提示重填输入，或显示制度文件路径和底层故障。内部错误的处理人不同，保留路径与原始原因能帮助维护者定位问题。
+
+## 动手写
+
+在仓库根目录执行 `pnpm lesson start 8.5`，修改 `workspace/8.5/src/`。以下 Cargo 命令在 `workspace/8.5` 执行，`pnpm lesson test 8.5` 每次回到仓库根目录执行。起始代码应满足 **0/9** 条。
+
+制度目录 `policies/` 已预置两份纯文本，各保存一个整数额度。文件路径由调用方提供的制度目录及程序选定的文件名组成。默认目录为运行目录下的 `policies`。这个练习只接受 `travel/expense-policy@v1` 和 `travel/expense-policy@v2` 两个完整身份；`finance` 库的同名文档使用独立身份。
+
+### 第 1 步　分开报告格式错误和范围错误
+
+在 `src/lib.rs` 里替换 `parse_nights` 和 `parse_amount` 两个占位函数。晚数需在 1 到 365 之间，金额允许从 0 到 1000000 元。两处问号前的 `map_err` 各选一个变体，这样调用方能知道哪个字段需要修改。负数、小数、带「元」的字符串和超出 `u32` 表示范围的数字会在解析时失败；像 `366` 这样的晚数由范围条件拒绝。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step1/src/lib.rs" lines="12-26"
+```
+
+这一阶段运行 `cargo run --locked --quiet` 仍会看到起始桩返回的上限 0。核对函数下一步才会调用这两个解析函数。回到根目录判题，应满足 **2/9** 条。
+
+### 第 2 步　把制度读取和输入校验接进核对流程
+
+在 `src/errors.rs` 文件末尾，把空的 `impl Error for CheckError {}` 替换为下面三段实现。两个 `From` 各定义一种从内层到外层的转换，`source()` 可以沿包装追到内层。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step2/src/errors.rs" lines="82-101"
+```
+
+在 `src/lib.rs` 中，将 `use std::path::Path;` 替换为以下两条导入。这里 `PathBuf` 是拥有路径的值，适合让错误离开读文件函数后仍带着路径。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step2/src/lib.rs" lines="4-5"
+```
+
+将同文件的 `check` 占位函数替换成下面的版本。先匹配完整身份，再校验晚数和金额，最后读取固定文件名。这样输入填错时能立即提示修改。按规定的晚数和额度上限相乘，最高是 36500000，能放进 `u32`。申请金额等于上限时允许报销。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step2/src/lib.rs" lines="29-49"
+```
+
+在 `check` 下方追加 `read_rate`。借用 `path` 读文件，失败时把路径连同 `io::Error` 放进 `PolicyError::Read`。读到文本后先去除文件末尾的换行等两侧空白，再解析整数。额度限定为 1 到 100000 元。文件不存在、文件内容不是有效 UTF-8、额度非法，这些都属于制度故障。用户不能通过重填金额修好制度文件。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step2/src/lib.rs" lines="51-61"
+```
+
+运行 `cargo run --locked --quiet`。临时的调试输出能看到核对层把两类失败包成了不同变体。系统错误中的文字随操作系统变化。
+
+```text title="运行输出（节选）"
+travel/expense-policy@v1 → Ok(CheckOutcome { limit: 1000, eligible: false })
+travel/expense-policy@v2 → Ok(CheckOutcome { limit: 1300, eligible: true })
+travel/expense-policy@v2 → Err(Input(NightsNumber(ParseIntError { kind: InvalidDigit })))
+```
+
+回到仓库根目录判题，应满足 **6/9** 条。
+
+### 第 3 步　在命令行边界决定用户能做什么
+
+在 `src/main.rs` 顶部用以下两条导入替换 `use lesson_8_5_error_handling::check;`，保留 `Path` 和 `ExitCode` 的原有导入。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step3/src/main.rs" lines="1-2"
+```
+
+把同文件的 `report` 函数整体替换。对 `Ok` 里的两种结论都输出业务结果，对 `Err` 则按枚举变体写标准错误并返回相应退出码。这里对系统错误额外显示 `source()` 提供的底层原因。这是供维护者使用的本地终端工具；到 Web 服务边界再决定哪些诊断只留在服务端。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step3/src/main.rs" lines="40-63"
+```
+
+运行以下单笔核对。每次 Cargo 命令后都立即读退出码。PowerShell 把 `echo $?` 换为 `echo $LASTEXITCODE`。
+
+```bash
+cargo run --locked --quiet -- travel/expense-policy@v1 2 1100
+echo $?
+cargo run --locked --quiet -- travel/expense-policy@v2 两晚 1100
+echo $?
+cargo run --locked --quiet -- travel/expense-policy@v2 2 1100 policies/not-installed
+echo $?
+```
+
+```text title="运行输出"
+制度=travel/expense-policy@v1 上限=1000 结果=超出上限
+0
+输入错误：晚数必须是整数
+2
+系统错误：无法读取制度文件 policies/not-installed/travel/expense-policy/v2.txt
+原因：No such file or directory (os error 2)
+1
+```
+
+最后一个参数选了演示中一个未装制度文件的目录。操作系统给的原因文本可能不同。直接运行无参数演示时，演示会依次显示三个场景，最后返回 0。判断某一笔申请是否完成，请使用上面这样的单笔命令。回到根目录判题，应满足 **9/9** 条。
+
+## 常见错误
+
+### 用问号时编译器提示无法转换错误
+
+在 `parse_nights` 中去掉 `.map_err(InputError::NightsNumber)`，直接写 `text.parse::<u32>()?`，`cargo check --locked` 会报告 `E0277`。此时问号左边的错误为 `ParseIntError`，函数签名的错误为 `InputError`。核对层的两个 `From` 管的是另一层。恢复 `map_err`，在这里指定「晚数格式」这个字段。
+
+### 输入「两晚」时程序直接 panic
+
+把 `parse_nights` 中 `parse` 后面的 `map_err` 和问号换成 `.unwrap()`，再运行第三步的第二条核对命令。解析失败会触发 panic，命令行的 `match` 收不到 `InputError`，因此来不及显示重填建议。「晚数接受 1 到 365 的整数，分别报告格式错误和范围错误」这条判题能复现。
+
+### 输入「1100元」却得到「可报销」
+
+把 `parse_amount` 里的 `map_err` 和问号换成 `.unwrap_or(0)`。可用 v2、2 晚、金额 `1100元` 复现。解析失败回退到 0，恰好通过金额范围检查，还会得到可报销的结论。让失败保持 `AmountNumber`，调用方才能提示改填整数元。
+
+### 缺文件仍按 650 元每晚核对
+
+把 `read_rate` 中读取文件的逻辑换成 `fs::read_to_string(&path).unwrap_or_else(|_| String::from("650"))`，然后用第三步的最后一条核对命令。此时会凭默认额度给出业务结果，即使文件里可能是别的额度。恢复包含路径与原始 `io::Error` 的 `Read`，让命令行报告系统故障。
+
+### 找不到制度文件时却提示申请人改输入
+
+把 `report` 里 `CheckError::Policy` 分支的「系统错误」前缀和退出码改成「输入错误」和 2，最后一条核对命令就会把故障交给申请人。用 `CheckError` 的两个分支分别报告并退出，脚本也能根据退出码采取不同动作。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="2 晚申请 1100 元，v1 文件可读且每晚额度为 500 元。check 应该交出什么？"
+  options={['PolicyError，因为申请超过文件里的数值', 'Ok，limit 为 1000，eligible 为 false', 'InputError，提示重填一个较低的金额', 'Ok，limit 为 1100，eligible 为 true']}
+  answer={2}
+  explanation="有效制度和有效申请已完成比较，超出限额记在正常结果的 eligible 字段里。金额超过输入上限才属于输入范围错误。"
+/>
+
+<Quiz
+  type="single"
+  question="parse_nights 把 parse 的结果交给 map_err(InputError::NightsNumber)。什么情况下会构造 NightsNumber？"
+  options={['输入解析成功，但是数字大于 365', '每次解析都构造，然后检查是否需要使用', '输入已经变成 u32 后，晚数范围检查失败', '整数解析返回 Err 时，包装其中的错误']}
+  answer={4}
+  explanation="map_err 只转换 Err 里的值。366 已经能解析成整数，之后在范围检查阶段才产生 NightsRange。"
+/>
+
+<Quiz
+  type="single"
+  question="check 返回 Result<CheckOutcome, CheckError>，parse_nights(nights)? 遇到 Err(NightsRange)。接下来发生什么？"
+  options={['check 返回 Err(CheckError::Input(NightsRange))', 'check 抛出 panic，进程来不及报告输入问题', 'check 先读完版本文件，再报告晚数输入有误', 'check 按零晚计算，再把晚数错误当成业务结论']}
+  answer={1}
+  explanation="问号通过 From 把 InputError 转成 CheckError 并提前返回。读文件位于这个表达式后面，本次不会执行。"
+/>
+
+<Quiz
+  type="single"
+  question="用户提交了 finance/expense-policy@v2，本地只有 travel 的 v2。哪种处理符合本课身份约定？"
+  options={['按 v2 标签找到 travel 的文件并继续核对', '以系统错误报告文件缺失，提示管理员安装 finance', '以输入错误拒绝，提示改用支持的完整身份', '先用 travel 的额度核对，再在输出中写 finance']}
+  answer={3}
+  explanation="本课只接受两个完整的 travel 身份，finance 在身份校验时就应被拒绝。同名文档和版本标签不能替代库名。"
+/>
+
+<Quiz
+  type="single"
+  question="v2 文件存在，但里面写着「约 650」。谁能处理，命令行应怎样退出？"
+  options={['申请人重填金额后继续，命令行用退出码 2', '维护者检查制度额度，命令行用退出码 1', '调用方当作 650 继续核对，命令行正常退出', '工具回退到 v1 的额度，报告结果后正常退出']}
+  answer={2}
+  explanation="输入已经通过校验，解析失败来自制度文件。命令行要报告系统错误，不能靠重填申请或套用其他版本修复文件。"
+/>
+
+<Quiz
+  type="single"
+  question="交给上层的 CheckError 只保存一段显示用的字符串，底层 io::Error 仅写到了日志里。调用方能用 source() 取得原始 io::Error 吗？"
+  options={['能，source() 会从 Error 的显示文本重建底层错误', '能，只要原始错误写进日志，source() 就能查到它', '不能，因为 source() 只能找到整数解析错误', '不能，显示用的字符串没有保留原始错误对象']}
+  answer={4}
+  explanation="source() 沿错误对象保存的引用查找原因。它可以返回 io::Error 这样的原因，但不会从显示文本或日志里重建错误对象。"
+/>
+
+## 练习
+
+按三个步骤完成工具。以下命令都从仓库根目录运行。已有练习目录时从当前代码继续。
+
+```bash
+pnpm lesson start 8.5
+pnpm lesson test 8.5
+pnpm lesson demo 8.5 --mine
+```
+
+单笔核对完成时，用空白分隔输出 `制度=…`、`上限=…` 和 `结果=…`，结果为「可报销」或「超出上限」。单笔核对出错时，标准输出为空。输入提示包含「输入错误」及对应字段；系统提示包含「系统错误」，读取失败时报告路径与「原因：」后的底层诊断。
+
+- 晚数接受 1 到 365 的整数，分别报告格式错误和范围错误
+- 金额接受 0 到 1000000 的整数，分别报告格式错误和范围错误
+- 从选中的制度文件读取每晚额度，计算上限与报销结论
+- 先验证完整制度身份、晚数和金额，再读制度文件
+- 制度文件读不到时保留出错路径与原始读取错误
+- 制度文件里的额度格式或范围无效时返回制度错误
+- 完成核对时在标准输出报告制度、上限与结论，正常退出
+- 申请输入无效时在标准错误提示如何修改，退出码为 2
+- 制度文件故障时在标准错误报告系统问题和可用原因，退出码为 1
+
+## 小结
+
+- `Result` 把预期失败放进返回类型。超限申请可以是一次正常完成的核对。
+- `map_err` 补充当前层的含义，`?` 取出成功值或通过 `From` 提前返回错误。
+- 上层用错误变体选择处理方法，用 `source()` 追溯底层原因。
+
+## 延伸阅读
+
+- [Rust 官方教程 · 用 Result 处理可恢复错误](https://doc.rust-lang.org/book/ch09-02-recoverable-errors-with-result.html)
+- [Rust 语言参考 · 问号的传播规则](https://doc.rust-lang.org/reference/expressions/operator-expr.html#the-try-propagation-expression)
+- [Rust 标准库 · Error::source](https://doc.rust-lang.org/std/error/trait.Error.html#method.source)
+- [Rust 标准库 · read_to_string](https://doc.rust-lang.org/std/fs/fn.read_to_string.html)
