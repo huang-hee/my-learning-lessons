@@ -166,6 +166,47 @@ describe('课文目录与课程目录一一对应', () => {
     });
   });
 
+  it.each([
+    ['没有 frontmatter', '# 正文', '缺少 lesson'],
+    ['误用 id', '---\nid: 1.7\n---\n', '缺少 lesson'],
+    ['写成数字', '---\nlesson: 1.7\n---\n', 'lesson 必须是字符串'],
+    ['指向另一节课', "---\nlesson: '1.8'\n---\n", 'lesson「1.8」与本课编号不一致'],
+    ['YAML 语法错误', '---\nlesson: [\n---\n', 'frontmatter YAML 无法解析'],
+  ])('课文 %s 时报出正确编号', async (_caseName, source, message) => {
+    const root = makeRoot();
+    const file = 'site/docs/stage-1/1-7-minimal-chat/index.mdx';
+    write(root, file, source);
+    write(root, 'lessons/stage-1/1-7-minimal-chat/lesson.json', '{}');
+    const issues = await issuesOf(
+      lessonTextCheck.run({ repoRoot: root, curriculum: curriculumWithOnly17() }),
+    );
+    expect(issues.map((issue) => issue.location)).toEqual([file]);
+    expect(issues[0]?.message).toContain(message);
+    expect(issues[0]?.message).toContain("lesson: '1.7'");
+  });
+
+  it('按 YAML 解析多行课号和其他元数据，忽略正文里的 lesson 字样', async () => {
+    const root = makeRoot();
+    const source = [
+      '---',
+      'description: |',
+      '  第一行',
+      '  ---',
+      '  lesson: 9.9',
+      'lesson: >-',
+      '  1.7',
+      "prerequisites: ['1.6']",
+      '---',
+      '',
+      'lesson: 9.9',
+    ].join('\r\n');
+    write(root, 'site/docs/stage-1/1-7-minimal-chat/index.md', source);
+    write(root, 'lessons/stage-1/1-7-minimal-chat/lesson.json', '{}');
+    expect(
+      await issuesOf(lessonTextCheck.run({ repoRoot: root, curriculum: curriculumWithOnly17() })),
+    ).toEqual([]);
+  });
+
   it('报出编写中课程有课文、课文没有课程目录、已上线课程没有课文', async () => {
     const root = makeRoot();
     write(root, 'site/docs/stage-1/1-8-incremental-markdown/index.mdx', '# 1.8');

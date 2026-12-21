@@ -35,18 +35,28 @@ PostgreSQL 和 Redis 不用自己建库、不用启动服务，判题和示例�
 
 ## 开始学第一节课
 
-以 1.7「最小流式对话页」为例，其他课程把编号换掉即可。
+从 0.1「这套课程怎么用」走一遍学习流程。在终端进入仓库并安装依赖。
 
 ```bash
 git clone https://github.com/huang-hee/my-learning-lessons.git
 cd my-learning-lessons
 pnpm install
-
-pnpm dev                 # 在本地打开教程站点阅读课文，地址见命令输出
-pnpm lesson start 1.7    # 把起始代码复制到 workspace/1.7
-pnpm lesson demo 1.7     # 先看参考答案运行起来的效果，按 Ctrl+C 结束
-pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 ```
+
+运行 `pnpm dev` 后，根据终端显示的地址打开站点，点击「开始学习」。保留原终端运行站点，另开一个终端，在仓库根目录完成练习。
+
+```bash
+pnpm lesson start 0.1
+pnpm lesson demo 0.1
+```
+
+按课文修改 `workspace/0.1` 里的代码，再判题。
+
+```bash
+pnpm lesson test 0.1
+```
+
+想体验有页面的示例，可以运行 `pnpm lesson demo 1.7` 查看「最小流式对话页」。打开命令输出的地址，在原终端按 Ctrl+C 结束示例。
 
 - 你的代码在 `workspace/<编号>`，这个目录不进版本库，更新课程不会和你的代码冲突。
 - 判题没通过时，先列出没满足的要求，再给出期望值与实际值；代码一运行就报错时先给出错误和位置；分步完成的课程（如 2.19）先给各步进度，只展开第一个没完成的步骤。加 `--verbose` 能看到全部要求和堆栈。

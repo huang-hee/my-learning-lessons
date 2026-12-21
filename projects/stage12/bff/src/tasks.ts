@@ -290,7 +290,7 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
     if (!record.authorized) return;
 
     const ref = jobRef(record);
-    if (taskOf(record).jobId === null) {
+    if (taskOf(record).jobId === null && record.command?.kind !== 'cancel') {
       const alreadyDispatched = record.dispatchStarted;
       record.dispatchStarted = true;
       store.save(record);
@@ -324,24 +324,27 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
       return;
     }
 
+    const cancelDispatch = command.kind === 'cancel' && taskOf(record).jobId === null;
     let updated;
     try {
       updated =
-        command.kind === 'cancel'
-          ? await api.cancel(ref)
-          : await api.retry(ref, command.executionId, command.key);
+        command.kind === 'retry'
+          ? await api.retry(ref, command.executionId, command.key)
+          : cancelDispatch
+            ? await api.cancelDispatch(ref)
+            : await api.cancel(ref);
     } catch (error) {
       if (error instanceof BffError && error.status < 500 && !error.retryable) {
-        record.command = null;
-        store.save(record);
-        if (error.status === 409) {
-          acceptJob(record, await api.get(ref));
+        if (error.status === 409) acceptJob(record, await api.get(ref));
+        if (!cancelDispatch || error.status === 409) {
+          record.command = null;
           store.save(record);
         }
       }
       throw error;
     }
-    acceptJob(record, updated);
+    if (updated === null) addEvent(record, 'cancelled', '工单计划已取消');
+    else acceptJob(record, updated);
     if (command.kind === 'retry') {
       record.retries.push({ key: command.key, executionId: command.executionId });
     }

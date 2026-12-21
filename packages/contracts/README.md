@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | `runs:read` | `GET /v1/workspaces` | `200 { workspaces }`，当前身份的工作区，默认名为「运营中心」 |
 | `runs:read` | `GET /v1/sessions?workspaceId=…` | `200 { sessions }`，按创建顺序 |
-| `runs:write` | `POST /v1/sessions` | 发送 `{ workspaceId, title }`，得到 `201 { session }` |
+| `runs:write` | `POST /v1/sessions` | 发送 `{ workspaceId, title }`，得到 `201 { session }`。可选的 `Idempotency-Key` 支持同工作区同标题重试，重放得到 `200 { session }`，同键改标题返回 `409` |
 | `runs:read` | `GET /v1/runs?sessionId=…` 和 `GET /v1/runs/{runId}` | `200 { runs }` 或 `200 { run }` |
 | `runs:write`，知识运行和重放还需 `runs:read` | `POST /v1/runs` | 带 `Idempotency-Key` 发送 `{ sessionId, input }` 或 `{ sessionId, knowledge: { answerId, title } }`，新建为 `201 { run }`，重放为 `200 { run }` |
 | `runs:read` | `GET /v1/runs/{runId}/events?after=0` | `200 { events }`，一页 JSON 历史 |

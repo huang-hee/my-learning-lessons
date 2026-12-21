@@ -15,10 +15,12 @@ export function TaskActionFailure({
   failure,
   retry,
   changeToken,
+  retryDisabled,
 }: {
   failure: TaskActionError;
   retry: () => void;
   changeToken: () => void;
+  retryDisabled?: boolean;
 }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -32,7 +34,11 @@ export function TaskActionFailure({
   return (
     <div className="task-notice" data-tone="warning" role="alert">
       <strong>{failure.command.kind === 'create' ? '暂时无法提交计划' : '操作未完成'}</strong>
-      <p>{taskErrorMessage(failure.error)}</p>
+      <p>
+        {failure.command.kind === 'create' && apiError?.code === 'idempotency_conflict'
+          ? '填写内容与原计划不一致，请核对标题、说明和演示模式。'
+          : taskErrorMessage(failure.error)}
+      </p>
       {apiError?.requestId && <small>请求编号 {apiError.requestId}</small>}
       {seconds > 0 && <p>请等待 {seconds} 秒后重试。</p>}
       <div className="actions">
@@ -42,7 +48,7 @@ export function TaskActionFailure({
           </button>
         )}
         {failure.retryable && (
-          <button type="button" onClick={retry} disabled={seconds > 0}>
+          <button type="button" onClick={retry} disabled={seconds > 0 || retryDisabled}>
             {failure.command.kind === 'create' ? '重试提交' : '重试操作'}
           </button>
         )}
@@ -55,6 +61,7 @@ export function TaskForm({
   workspaceId,
   canWrite,
   busy,
+  continuing,
   failure,
   submit,
   retry,
@@ -65,6 +72,7 @@ export function TaskForm({
   workspaceId: string;
   canWrite: boolean;
   busy: boolean;
+  continuing: boolean;
   failure?: TaskActionError;
   submit: (body: Stage12TaskCreateRequest) => void;
   retry: () => void;
@@ -73,9 +81,9 @@ export function TaskForm({
   changeToken: () => void;
 }) {
   const submitted = failure?.command.kind === 'create' ? failure.command.body : undefined;
-  const [title, setTitle] = useState(submitted?.title ?? '上海住宿超标复核');
+  const [title, setTitle] = useState(submitted?.title ?? (continuing ? '' : '上海住宿超标复核'));
   const [description, setDescription] = useState(
-    submitted?.description ?? '每晚 680 元，超过上限 30 元，请补充说明。',
+    submitted?.description ?? (continuing ? '' : '每晚 680 元，超过上限 30 元，请补充说明。'),
   );
   const [scenario, setScenario] = useState<Stage12TaskScenario>(submitted?.scenario ?? 'normal');
   const [fieldError, setFieldError] = useState('');
@@ -87,9 +95,13 @@ export function TaskForm({
     <div className="task-form">
       <div>
         <h2 id="task-form-heading" tabIndex={-1}>
-          新建工单计划
+          {continuing ? '继续提交工单计划' : '新建工单计划'}
         </h2>
-        <p className="muted">计划批准后创建本地模拟工单。</p>
+        <p className="muted">
+          {continuing && !failure?.retryable
+            ? '请重填原计划的标题、说明和演示模式，再用原请求继续提交。'
+            : '计划批准后创建本地模拟工单。'}
+        </p>
       </div>
       <form
         className="entry-form"
@@ -154,15 +166,22 @@ export function TaskForm({
           </div>
         </fieldset>
         {fieldError && <p role="alert">{fieldError}</p>}
-        {failure && <TaskActionFailure failure={failure} retry={retry} changeToken={changeToken} />}
+        {failure && (
+          <TaskActionFailure
+            failure={failure}
+            retry={retry}
+            changeToken={changeToken}
+            retryDisabled={!canWrite || busy}
+          />
+        )}
         <div className="actions">
           {!failure?.retryable && (
             <button className="primary" type="submit" disabled={!canWrite || locked}>
-              {busy ? '正在生成计划…' : '生成工单计划'}
+              {busy ? '正在生成计划…' : continuing ? '继续提交原计划' : '生成工单计划'}
             </button>
           )}
           <button type="button" className="task-quiet" disabled={busy} onClick={back}>
-            {failure?.retryable ? '返回任务列表' : '取消'}
+            {continuing ? '返回任务列表' : '取消'}
           </button>
         </div>
       </form>

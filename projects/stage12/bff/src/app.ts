@@ -231,7 +231,13 @@ export function createBffApp(options: BffOptions) {
         const workspaceId = idValue(body.workspaceId, 'workspaceId');
         if (!store.ownsWorkspace(context, workspaceId)) throw notFound();
         const title = stringValue(body.title, 'title', 200).trim();
-        sendJson(response, 201, { session: store.createSession(workspaceId, title) });
+        const key =
+          request.headersDistinct['idempotency-key'] !== undefined ||
+          context.idempotencyKey !== undefined
+            ? readIdempotencyKey(request, context)
+            : undefined;
+        const { session, created } = store.createSession(workspaceId, title, key);
+        sendJson(response, created ? 201 : 200, { session });
         return;
       }
 

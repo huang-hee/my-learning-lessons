@@ -79,13 +79,13 @@ func TestQueueLimitsReleaseWhenAJobIsCancelled(t *testing.T) {
 			t.Fatalf("总队列满应拒绝 %v，实际 %v", owner, err)
 		}
 	}
-	if _, err := s.cancel(full, "run-0"); err != nil {
+	if _, err := s.cancel(full, "run-0", false); err != nil {
 		t.Fatal(err)
 	}
 	mustCreate(t, s, other, "run-next", testPlan)
 	secondFull := testOwner
 	secondFull.WorkspaceID = "workspace-1"
-	if _, err := s.cancel(other, "run-next"); err != nil {
+	if _, err := s.cancel(other, "run-next", false); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := s.create(secondFull, "run-scope-full", testPlan); !errors.Is(err, errQueueFull) {
@@ -192,6 +192,48 @@ func TestRestartRecoversLeaseAndPersistsSingleTicket(t *testing.T) {
 			t.Fatalf("第 %d 条事件未保留历史关联: %+v", i, e)
 		}
 	}
+}
+
+func TestDispatchCancellationSurvivesRestartWithAndWithoutJob(t *testing.T) {
+	s := newTestStore(t)
+	initial := mustCreate(t, s, testOwner, "run-accepted", testPlan)
+	lease := mustClaim(t, s)
+	missing, err := s.cancel(testOwner, "run-delayed", true)
+	if err != nil || missing.ID != "" {
+		t.Fatalf("应阻止派发且不创建任务，实际 %+v，错误 %v", missing, err)
+	}
+	cancelled, err := s.cancel(testOwner, "run-accepted", true)
+	if err != nil || cancelled.ID != initial.ID || cancelled.Status != statusCancelled {
+		t.Fatalf("应取消原任务，实际 %+v，错误 %v", cancelled, err)
+	}
+	if err := s.finish(lease, success); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openStore(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.close() })
+	if _, _, err := reopened.create(testOwner, "run-delayed", testPlan); !errors.Is(err, errDispatchClosed) {
+		t.Fatalf("重启后仍应拒绝迟到的派发，实际 %v", err)
+	}
+	if j, err := reopened.cancel(testOwner, "run-delayed", true); err != nil || j.ID != "" {
+		t.Fatalf("重放取消应确认无任务，实际 %+v，错误 %v", j, err)
+	}
+	if j, _, err := reopened.create(testOwner, "run-accepted", testPlan); err != nil ||
+		j.ID != initial.ID || j.Status != statusCancelled || j.TicketID != nil ||
+		len(j.Executions) != 1 || j.Executions[0].Attempts[0].Status != attemptCancelled {
+		t.Fatalf("应保留原已取消的尝试且无工单，实际 %+v，错误 %v", j, err)
+	}
+	if claim, err := reopened.claim(context.Background()); err != nil || claim != nil {
+		t.Fatalf("取消后不应有任务可领取，实际 %+v，错误 %v", claim, err)
+	}
+	other := testOwner
+	other.SubjectID = "operator-2"
+	mustCreate(t, reopened, other, "run-delayed", testPlan)
 }
 
 func TestRetryPreservesOldExecutionAndDeduplicatesReplay(t *testing.T) {

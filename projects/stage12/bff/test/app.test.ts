@@ -209,6 +209,45 @@ describe('Stage 12 BFF HTTP 入口', () => {
     }
   });
 
+  it('创建会话在重启后用原键读回，同名新提交和无键调用仍可新建', async () => {
+    const { agent } = fixtures();
+    const path = await databasePath();
+    const first = await start(agent, path);
+    const workspaceId = await workspace(first);
+    const title = '运营会话';
+    const key = 'session-submit';
+    const submit = (bff: Bff, requestKey?: string, requestTitle = title) =>
+      bff.request('/v1/sessions', {
+        method: 'POST',
+        body: { workspaceId, title: requestTitle },
+        key: requestKey,
+      });
+
+    const response = await submit(first, key);
+    expect(response.status).toBe(201);
+    const original = (await response.json()) as { session: Session };
+    await first.close();
+
+    const resumed = await start(agent, path);
+    const retried = await submit(resumed, key, `  ${title}  `);
+    expect(retried.status).toBe(200);
+    expect(await retried.json()).toEqual(original);
+
+    const conflict = await submit(resumed, key, '另一份会话');
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ error: { code: 'idempotency_conflict' } });
+    expect((await submit(resumed, '')).status).toBe(400);
+
+    const sameTitle = await Promise.all([submit(resumed, 'fresh'), submit(resumed, 'fresh')]);
+    expect(sameTitle.map(({ status }) => status).sort()).toEqual([200, 201]);
+    expect((await submit(resumed)).status).toBe(201);
+    expect((await submit(resumed)).status).toBe(201);
+
+    const list = await resumed.request(`/v1/sessions?workspaceId=${workspaceId}`);
+    const { sessions } = (await list.json()) as { sessions: Session[] };
+    expect(sessions.map((item) => item.title)).toEqual(Array<string>(4).fill(title));
+  });
+
   it('按租户与主体验证工作区、会话、运行和写操作的归属', async () => {
     const { agent } = fixtures();
     const bff = await start(agent);

@@ -316,6 +316,22 @@ class ServiceTest(unittest.TestCase):
             expected=400,
         )
 
+    def test_superseded_or_discussion_only_policy_cannot_produce_a_plan(self) -> None:
+        for notice in ("该标准已被新办法替代。", "以上金额仅供讨论，正式标准另行通知。"):
+            with self.subTest(notice=notice):
+                self.publish(f"上海住宿每晚上限为 650 元。\n\n{notice}")
+                answer = self.search()
+                self.assertEqual(
+                    (answer["status"], answer["citations"], answer["answerId"]),
+                    ("refused", [], None),
+                )
+                self.request(
+                    "POST",
+                    PLANS,
+                    {"workspaceId": WORKSPACE, "answerId": answer["answerId"], "title": "核对"},
+                    expected=400,
+                )
+
     def test_plan_validates_exact_tool_arguments_and_agent_input_budget(self) -> None:
         document = self.publish(title="🙂" * 80)
         answer = self.search()

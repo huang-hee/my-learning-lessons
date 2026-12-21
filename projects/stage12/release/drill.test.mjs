@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { junitResult, readFaultEvidence, readWorkbenchEvidence } from './evidence.mjs';
+import { readFaultEvidence, readWorkbenchEvidence } from './evidence.mjs';
 import { costExample, estimateUnitCost, summarizeSample } from './metrics.mjs';
 
 test('超时进入可用性分母，P95 只按成功样本的最近秩计算', () => {
@@ -46,21 +46,45 @@ test('成本把失败和重试留在总支出里，预算按原精度判断', ()
   );
 });
 
-test('JUnit 的通过、失败、跳过和缺失按唯一用例名读取', () => {
-  const xml = `
-    <testsuites tests="4" failures="1">
-      <testcase classname="suite" name="读取 &amp; 写入"></testcase>
-      <testcase name="失败"><failure>未收到业务响应</failure></testcase>
-      <testcase name="跳过"><skipped/></testcase>
-      <testcase name="自闭合"/>
-    </testsuites>`;
-  assert.equal(junitResult(xml, '读取 & 写入'), 'passed');
-  assert.equal(junitResult(xml, '失败'), 'failed');
-  assert.equal(junitResult(xml, '跳过'), 'skipped');
-  assert.equal(junitResult(xml, '自闭合'), 'passed');
-  assert.equal(junitResult(xml, '未登记'), 'missing');
-  assert.equal(junitResult(xml, '读取'), 'missing');
-  assert.equal(junitResult(xml + xml, '读取 & 写入'), 'missing');
+test('标准 JUnit 按唯一用例名读取，重复回执必须有通过的独立证据', async (context) => {
+  const directory = await mkdtemp(join(tmpdir(), 'stage12-release-test-'));
+  context.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'workbench.xml');
+  const name = '企&#x4E1A;回调校验原始字节、时间戳和原包重放，按事件去重且保留唯一消费审计';
+  const passed = `<testcase name="${name}"/>`;
+  const xml = (testcases) => `<?xml version="1.0"?><testsuites><testsuite>
+    <testcase name="创建工作区会话并对并发请求去重，拒绝同键异参"></testcase>
+    ${testcases}
+  </testsuite></testsuites>`;
+  const cases = [
+    ['通过', xml(passed), 'passed'],
+    ['缺少用例', xml(''), 'missing'],
+    ['跳过', xml(`<testcase name="${name}"><skipped/></testcase>`), 'skipped'],
+    [
+      '断言失败',
+      xml(`<testcase name="${name}"><failure>断言未满足</failure></testcase>`),
+      'failed',
+    ],
+    ['执行错误', xml(`<testcase name="${name}"><error>异常终止</error></testcase>`), 'failed'],
+    ['重名', xml(passed + passed), 'missing'],
+    ['截断', xml(passed).replace('</testsuite></testsuites>', ''), 'invalid'],
+    ['多个根元素', xml(passed) + '<testsuite/>', 'invalid'],
+    ['错误根元素', `<report><testsuite>${passed}</testsuite></report>`, 'invalid'],
+    ['注释中的用例', xml(`<!--${passed}-->`), 'missing'],
+    ['日志中的用例', xml(`<system-out><![CDATA[${passed}]]></system-out>`), 'missing'],
+  ];
+  for (const [label, report, expected] of cases) {
+    await context.test(label, async () => {
+      await writeFile(path, report);
+      const results = await readFaultEvidence({ WORKBENCH_JUNIT_PATH: path });
+      assert.equal(
+        results.find(({ scenario }) => scenario === 'duplicateWebhook').status,
+        expected,
+      );
+      const duplicate = results.find(({ scenario }) => scenario === 'duplicate');
+      assert.equal(duplicate.status, expected === 'invalid' ? 'invalid' : 'passed');
+    });
+  }
 });
 
 test('未指定证据和指定但无法读到证据是不同结果', async () => {

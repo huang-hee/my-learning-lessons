@@ -9,7 +9,7 @@ import { StageBranchRow, StageRow } from '../components/pages/StageRow.tsx';
 import { MilestoneDiamond } from '../components/pages/Trace.tsx';
 import { ProgressMeter } from '../components/ui/ProgressMeter.tsx';
 import { siteProgress } from '../lib/curriculum.ts';
-import { curriculum } from '../lib/data.ts';
+import { curriculum, mainStageRange } from '../lib/data.ts';
 import { useProgress } from '../progress/useProgress.ts';
 import './roadmap.css';
 
@@ -74,8 +74,8 @@ export default function RoadmapPage() {
         <header className="mll-roadmap__header">
           <h1 className="mll-page-title">学习路线</h1>
           <p className="mll-page-lead">
-            主线按 0 → 11 的顺序学，每个阶段结束都能做出一样东西。R 组是按需补课的旁支：第 0 阶段的
-            TypeScript、React 自测有错题时，按错题补对应章节，补完回到主线。
+            主线按 {mainStageRange} 的顺序学，每个阶段结束都能做出一样东西。R 组是按需补课的旁支：第
+            0 阶段的 TypeScript、React 自测有错题时，按错题补对应章节，补完回到主线。
           </p>
           <ProgressMeter
             className="mll-roadmap__meter"

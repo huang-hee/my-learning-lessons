@@ -110,6 +110,24 @@ afterEach(() => {
   vi.mocked(invokeDesktop).mockReset();
 });
 
+it('核对备注时用来源区分同名同号的示例与任务中心回执', async () => {
+  const user = userEvent.setup();
+  const api = stub();
+  api.getEnterprise.mockResolvedValue({
+    connector: null,
+    canWrite: true,
+    canReplay: true,
+    receipts: [
+      receipt,
+      { ...receipt, eventId: second.eventId, externalId: second.externalId, runId: 'run-1' },
+    ],
+  });
+  mount(api);
+  expect(await screen.findByRole('button', { name: /INC-123.*WO-1001.*示例工单/ })).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: /INC-124.*WO-1001.*任务中心工单/ }));
+  expect(screen.getByText('INC-124 / WO-1001 · 任务中心工单')).toBeTruthy();
+});
+
 it('只列当前工作区已同步的审批回执，离线保存的备注在刷新及切换回执后仍保留', async () => {
   const user = userEvent.setup();
   const api = stub();
@@ -268,6 +286,35 @@ it('只读可查看备注审计，禁止编辑、保存或同步', async () => {
   expect(screen.queryByRole('button', { name: '同步到云端' })).toBeNull();
   await user.click(screen.getByRole('button', { name: '查看审计' }));
   expect(screen.getByText('first-write')).toBeTruthy();
+});
+
+it('另一标签同步备注后拉取对应审计，失败可以重试', async () => {
+  const user = userEvent.setup();
+  const api = stub();
+  mount(api);
+  await selectAndPull(user);
+  await screen.findByRole('textbox', { name: '核对备注内容' });
+  await act(async () => {
+    const queued = await updateDraft(scope, { kind: 'save', text: cloud.text }, false);
+    await updateDraft(
+      scope,
+      { kind: 'ack', key: queued.pending!.key, version: cloud.version, text: cloud.text },
+      false,
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: draftKey(scope) }));
+  });
+  await screen.findByText('已同步');
+  api.getDesktopNote
+    .mockRejectedValueOnce(error(503, 'upstream_unavailable'))
+    .mockResolvedValueOnce(cloud);
+
+  await user.click(screen.getByRole('button', { name: '查看审计' }));
+  const audit = within(screen.getByRole('region', { name: '备注审计' }));
+  expect(audit.queryByText('暂无备注审计。')).toBeNull();
+  expect((await audit.findByRole('alert')).textContent).toContain('无法拉取备注审计');
+  await user.click(audit.getByRole('button', { name: '重试拉取审计' }));
+  await audit.findByText('first-write');
+  expect(audit.queryByRole('alert')).toBeNull();
 });
 
 it('浏览器独占锁只接纳一次排队，冲突出现后，同键迟到 ACK 不清草稿', async () => {

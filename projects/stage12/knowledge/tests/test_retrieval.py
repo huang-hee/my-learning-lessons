@@ -131,6 +131,9 @@ class RetrievalTests(unittest.TestCase):
             "上海住宿每晚上限为 650 元；本条已废止。",
             "上海住宿每晚上限为 650 元。该标准已过期。",
             "上海住宿每晚上限为 650 元。已于 2025 年 1 月废止。",
+            "上海住宿每晚上限为 650 元。该标准已被新办法替代。",
+            "上海住宿每晚上限为 650 元。以上金额仅供讨论，正式标准另行通知。",
+            "上海住宿每晚上限为 650 元，仅供讨论。",
             "上海住宿每晚上限 650 元，但实际并不采用。",
         ):
             with self.subTest(text=text):
@@ -141,6 +144,9 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(retrieve("上海住宿每晚上限是多少？", [chunk(text)])["answer"], text)
 
         text = "上海住宿每晚上限调整为 700 元，比原标准高出 50 元。"
+        self.assertEqual(retrieve("上海住宿每晚上限是多少？", [chunk(text)])["answer"], text)
+
+        text = "上海住宿每晚上限调整为 700 元，旧标准已被本办法替代。"
         self.assertEqual(retrieve("上海住宿每晚上限是多少？", [chunk(text)])["answer"], text)
 
     def test_title_status_blocks_a_body_that_looks_current(self) -> None:
@@ -164,9 +170,10 @@ class RetrievalTests(unittest.TestCase):
     def test_adjacent_paragraph_can_invalidate_the_preceding_clause(self) -> None:
         question = "上海住宿每晚上限是多少？"
         previous = chunk("上海住宿每晚上限为 700 元。")
-        notice = chunk("该条尚未生效。", start=previous.end + 2)
-
-        self.assert_refused(question, [notice, previous])
+        for text in ("该条尚未生效。", "上述标准已被新办法替代。", "该金额仅供讨论。"):
+            with self.subTest(text=text):
+                notice = chunk(text, start=previous.end + 2)
+                self.assert_refused(question, [notice, previous])
 
     def test_adjacent_notice_is_limited_to_its_own_source_version_and_clause(self) -> None:
         question = "上海住宿每晚上限是多少？"
@@ -177,6 +184,7 @@ class RetrievalTests(unittest.TestCase):
             chunk("该条尚未生效。", start=start, version=2),
             chunk("第 4.3 条 本条尚未生效。", start=start),
             chunk("北京住宿新标准尚未生效。", start=start),
+            chunk("北京住宿拟调金额仅供讨论。", start=start),
             chunk("已废止旧差旅审批流程。", start=start),
         )
         for notice in notices:

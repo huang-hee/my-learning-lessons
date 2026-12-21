@@ -29,7 +29,15 @@ function sendCommand(api: TaskApi, command: TaskCommand, signal: AbortSignal) {
   }
 }
 
-export function useTaskAction(api: TaskApi) {
+export function useTaskAction(api: TaskApi, workspaceId: string) {
+  const storageKey = `stage12:task:create:${workspaceId}`;
+  const [createKey, setCreateKey] = useState<string | undefined>(() => {
+    try {
+      return window.sessionStorage.getItem(storageKey) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  });
   const [busy, setBusy] = useState(false);
   const [failures, setFailures] = useState<Record<string, TaskActionError>>({});
   const request = useRef<AbortController | null>(null);
@@ -44,6 +52,22 @@ export function useTaskAction(api: TaskApi) {
     });
   }
 
+  function rememberCreate(key?: string) {
+    setCreateKey(key);
+    try {
+      if (key) window.sessionStorage.setItem(storageKey, key);
+      else window.sessionStorage.removeItem(storageKey);
+    } catch {
+      // 存储不可用时，当前页面仍可重试。
+    }
+  }
+
+  function finishCreateRecovery() {
+    if (request.current) return;
+    rememberCreate();
+    clear('');
+  }
+
   async function perform(command: TaskCommand, apply?: (task: Stage12Task) => void) {
     if (request.current) return;
     const controller = new AbortController();
@@ -51,10 +75,12 @@ export function useTaskAction(api: TaskApi) {
     request.current = controller;
     setBusy(true);
     clear(target);
+    if (command.kind === 'create') rememberCreate(command.key);
     try {
       const task = await sendCommand(api, command, controller.signal);
       if (controller.signal.aborted) return;
       apply?.(task);
+      if (command.kind === 'create') rememberCreate();
     } catch (error) {
       if (controller.signal.aborted) return;
       const retryAt =
@@ -73,5 +99,5 @@ export function useTaskAction(api: TaskApi) {
     }
   }
 
-  return { busy, failures, perform, clear };
+  return { busy, failures, createKey, perform, clear, finishCreateRecovery };
 }

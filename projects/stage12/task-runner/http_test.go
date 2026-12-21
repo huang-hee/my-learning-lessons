@@ -44,6 +44,10 @@ func TestJobHTTPGuardsAndStatusCodes(t *testing.T) {
 		{name: "read-only-cannot-cancel", method: "POST", path: "/v1/jobs/run-1/cancel", body: `{"workspaceId":"workspace-1"}`, token: "internal-test", context: read, want: 403, code: "forbidden"},
 		{name: "cancel", method: "POST", path: "/v1/jobs/run-1/cancel", body: `{"workspaceId":"workspace-1"}`, token: "internal-test", context: write, want: 200},
 		{name: "replay-cancel", method: "POST", path: "/v1/jobs/run-1/cancel", body: `{"workspaceId":"workspace-1"}`, token: "internal-test", context: write, want: 200},
+		{name: "read-only-cannot-cancel-dispatch", method: "POST", path: "/v1/jobs/run-missing/cancel-dispatch", body: `{"workspaceId":"workspace-1"}`, token: "internal-test", context: read, want: 403, code: "forbidden"},
+		{name: "cancel-missing-job", method: "POST", path: "/v1/jobs/run-missing/cancel", body: `{"workspaceId":"workspace-1"}`, token: "internal-test", context: write, want: 404, code: "not_found"},
+		{name: "cancel-before-arrival", method: "POST", path: "/v1/jobs/run-missing/cancel-dispatch", body: `{"workspaceId":"workspace-1"}`, token: "internal-test", context: write, want: 204},
+		{name: "late-create", method: "POST", path: "/v1/jobs", body: strings.Replace(createBody, "run-1", "run-missing", 1), token: "internal-test", context: write, want: 409, code: "invalid_request"},
 	}
 	var first job
 	for _, tt := range tests {
@@ -62,6 +66,9 @@ func TestJobHTTPGuardsAndStatusCodes(t *testing.T) {
 			handler.ServeHTTP(out, req)
 			if out.Code != tt.want {
 				t.Fatalf("预期 HTTP %d，实际 %d，响应 %s", tt.want, out.Code, out.Body.String())
+			}
+			if tt.want == 204 && out.Body.Len() != 0 {
+				t.Fatalf("未接单时取消响应不应包含任务: %s", out.Body.String())
 			}
 			if tt.code != "" {
 				var envelope struct{ Error apiError }

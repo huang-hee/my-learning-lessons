@@ -11,6 +11,11 @@ type Fault = {
   recover: () => Verification;
 };
 
+type RollbackConfig = {
+  readable: number[];
+  writeSchema: number | null;
+};
+
 function resumeAfter(cursor: number, history: number[]) {
   return [...new Set(history.filter((seq) => seq > cursor))].sort((a, b) => a - b);
 }
@@ -155,25 +160,36 @@ export const drills = [
   },
   {
     name: '回滚',
-    action: '保留兼容的前一配置，回滚后用既有记录做冒烟和审计检查。',
+    action: '保留兼容的前一配置，回滚后读回原会话，再创建并读回新会话。',
     timings: { fault: 210, recover: 170 },
-    run(): Fault {
-      const storedSchema = 1;
-      const revisions = {
-        previous: { readable: [1], name: 'v1' },
-        current: { readable: [2], name: 'v2' },
-      };
-      const canRead = (revision: { readable: number[] }) =>
-        revision.readable.includes(storedSchema);
+    run(previous: RollbackConfig = { readable: [1], writeSchema: 1 }): Fault {
+      const original = { id: 'session-1', title: '原会话', schema: 1 };
+      const candidate = { name: 'v2', readable: [2] };
       return {
-        detected: !canRead(revisions.current),
-        evidence: `新配置 ${revisions.current.name} 无法读取已持久化的 v${storedSchema} 记录，冒烟失败。`,
+        detected: !candidate.readable.includes(original.schema),
+        evidence: `新配置 ${candidate.name} 无法读取已持久化的 v${original.schema} 记录，冒烟失败。`,
         recover() {
-          const active = revisions.previous;
-          const passed = canRead(active);
+          const records = new Map([[original.id, original]]);
+          function readSession(id: string) {
+            const record = records.get(id);
+            return record && previous.readable.includes(record.schema) ? record : undefined;
+          }
+
+          if (readSession(original.id)?.title !== original.title) {
+            return { passed: false, evidence: '切回 v1 后，仍无法读回原会话。' };
+          }
+          if (previous.writeSchema === null) {
+            return { passed: false, evidence: '切回 v1 后，已读回原会话，但无法创建新会话。' };
+          }
+
+          const created = { id: 'session-2', title: '回滚后新会话', schema: previous.writeSchema };
+          records.set(created.id, created);
+          const passed = readSession(created.id)?.title === created.title;
           return {
             passed,
-            evidence: `切回 ${active.name} 后，冒烟${passed ? '读回' : '仍无法读取'}原有 v${storedSchema} 记录。`,
+            evidence: passed
+              ? '切回 v1 后，已读回原会话，并成功创建和读回新会话。'
+              : '切回 v1 后，已读回原会话并创建新会话，但无法读回新会话。',
           };
         },
       };

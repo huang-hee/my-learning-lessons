@@ -226,6 +226,28 @@ it.each(drills.map((drill) => ({ drill, name: drill.name })))(
   },
 );
 
+it.each([
+  {
+    config: { readable: [], writeSchema: 1 },
+    evidence: '切回 v1 后，仍无法读回原会话。',
+  },
+  {
+    config: { readable: [1], writeSchema: null },
+    evidence: '切回 v1 后，已读回原会话，但无法创建新会话。',
+  },
+  {
+    config: { readable: [1], writeSchema: 2 },
+    evidence: '切回 v1 后，已读回原会话并创建新会话，但无法读回新会话。',
+  },
+])('回滚恢复失败时记录检查结果，$evidence', ({ config, evidence }) => {
+  const drill = drills.find(({ name }) => name === '回滚');
+  if (!drill) throw new Error('缺少回滚演练。');
+  const { verification, report } = checkRecovery({ drill, fault: drill.run(config) });
+  expect(verification).toEqual({ passed: false, evidence });
+  expect(report.metrics.correct).toBe(18);
+  expect(report.completions).toBe(18);
+});
+
 it('从回滚走到复盘，复盘返回恢复焦点且保留本次本地报告', async () => {
   const user = userEvent.setup();
   const api = apiStub();
@@ -238,9 +260,11 @@ it('从回滚走到复盘，复盘返回恢复焦点且保留本次本地报告'
   await user.click(screen.getByRole('button', { name: '确认开始' }));
   await screen.findByText(/新配置 v2.*冒烟失败/);
   await user.click(screen.getByRole('button', { name: '检查恢复' }));
-  await screen.findByText(/切回 v1.*读回/);
+  const recoveryEvidence = '切回 v1 后，已读回原会话，并成功创建和读回新会话。';
+  await screen.findByText(recoveryEvidence);
   await user.click(screen.getByRole('button', { name: '查看复盘' }));
   const report = screen.getByRole('region', { name: '演练复盘' });
+  expect(within(report).getByText(recoveryEvidence)).toBeTruthy();
   expect(within(report).getByText(/样本 20 个请求/)).toBeTruthy();
   expect(within(report).getByText(/完成 19 条/)).toBeTruthy();
   await user.click(within(report).getByRole('button', { name: '返回运行检查' }));

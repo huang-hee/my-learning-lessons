@@ -81,7 +81,7 @@ func TestRunWorkersKeepsCancelledSlotUntilWorkerReturns(t *testing.T) {
 		t.Fatalf("want run-cancel first, got %q", got)
 	}
 	createSchedulerTestJob(t, s, "run-next")
-	cancelled, err := s.cancel(schedulerTestOwner, "run-cancel")
+	cancelled, err := s.cancel(schedulerTestOwner, "run-cancel", false)
 	if err != nil || cancelled.Status != statusCancelled {
 		t.Fatalf("cancel running job: got status %q, error %v", cancelled.Status, err)
 	}

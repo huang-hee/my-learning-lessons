@@ -15,11 +15,10 @@ import { SiteFooter } from '../components/pages/SiteFooter.tsx';
 import { StageMini, StageMiniBranch } from '../components/pages/StageMini.tsx';
 import { Icon } from '../icons/Icon.tsx';
 import { homeAction, siteProgress, type CompletedMap, type HomeAction } from '../lib/curriculum.ts';
-import { curriculum, ROADMAP_HREF } from '../lib/data.ts';
+import { curriculum, mainStageRange, mainStages, ROADMAP_HREF } from '../lib/data.ts';
 import { useProgress } from '../progress/useProgress.ts';
 import './home.css';
 
-const MAIN_STAGE_COUNT = curriculum.stages.filter((stage) => !stage.optional).length;
 const PUBLISHED_LESSON_GROUPS = publishedLessonGroups(curriculum);
 
 const DIRECTIONS = [
@@ -49,7 +48,7 @@ function CourseTrace() {
         <h2 id="mll-home-trace-title" className="mll-home-trace__title">
           课程轨迹
         </h2>
-        <p className="mll-home-trace__hint">主线 0 → 11，R 为补课旁支</p>
+        <p className="mll-home-trace__hint">主线 {mainStageRange}，R 为补课旁支</p>
       </div>
       <ol className="mll-home-trace__list">
         {entries.map((entry, index) => {
@@ -207,7 +206,8 @@ export default function HomePage() {
         <div className="mll-home-hero">
           <div className="mll-home-hero__intro">
             <p className="mll-home-hero__eyebrow">
-              中文图文课程 · {MAIN_STAGE_COUNT} 个阶段和按需补课 · 共 {curriculum.lessons.length} 节
+              中文图文课程 · {mainStages.length} 个阶段和按需补课 · 共 {curriculum.lessons.length}{' '}
+              节
             </p>
             <h1 className="mll-home-hero__title">
               从流式界面到上线交付，学会做一个完整的 Agent 产品
@@ -240,7 +240,7 @@ export default function HomePage() {
               </ul>
               <p className="mll-home-block__note">
                 学完第 0～7 阶段，两个方向的核心能力全部覆盖；第 8～11 阶段完成 Rust、Java、Go
-                与工作台总装。
+                与工作台总装；第 12 阶段交付企业智能运营工作台。
               </p>
             </section>
             <section

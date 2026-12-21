@@ -26,24 +26,25 @@ var (
 	errNotFound       = errors.New("任务不存在")
 	errKeyConflict    = errors.New("幂等键已用于不同参数")
 	errStateConflict  = errors.New("当前任务状态或执行编号不允许此操作")
+	errDispatchClosed = errors.New("此工单派发已取消")
 	errQueueFull      = errors.New("待处理任务已达上限")
 	errHistoryFull    = errors.New("任务库已达记录上限")
 	errExecutionLimit = errors.New("此任务已达执行次数上限")
 )
 
 type jobKey struct {
-	owner scope
-	runID string
+	Owner scope  `json:"owner"`
+	RunID string `json:"runId"`
 }
 
 type store struct {
-	mu      sync.Mutex
-	path    string
-	lock    *os.File
-	records map[jobKey]*record
-	active  map[string]context.CancelFunc
-	now     func() time.Time
-	closed  bool
+	mu   sync.Mutex
+	path string
+	lock *os.File
+	storedJobs
+	active map[string]context.CancelFunc
+	now    func() time.Time
+	closed bool
 }
 
 func openStore(path string) (*store, error) {
@@ -51,13 +52,13 @@ func openStore(path string) (*store, error) {
 	if err != nil {
 		return nil, err
 	}
-	records, err := readSnapshot(path)
+	state, err := readSnapshot(path)
 	if err != nil {
 		_ = lock.Close()
 		return nil, err
 	}
 	s := &store{
-		path: path, lock: lock, records: records, active: make(map[string]context.CancelFunc),
+		path: path, lock: lock, storedJobs: state, active: make(map[string]context.CancelFunc),
 		now: func() time.Time { return time.Now().UTC() },
 	}
 	if err := s.recoverLeases(s.now(), true); err != nil {
@@ -78,10 +79,14 @@ func (s *store) save(key jobKey, next *record) error {
 	if s.closed {
 		return os.ErrClosed
 	}
-	if err := writeSnapshot(s.path, s.records, key, next); err != nil {
+	if err := writeSnapshot(s.path, s.storedJobs, key, next); err != nil {
 		return err
 	}
-	s.records[key] = next
+	if next == nil {
+		s.cancelledDispatches[key] = struct{}{}
+	} else {
+		s.records[key] = next
+	}
 	return nil
 }
 
@@ -91,7 +96,7 @@ func (s *store) checkQueue(owner scope) error {
 		switch r.Job.Status {
 		case statusQueued, statusRunning, statusRetryWait:
 			total++
-			if key.owner == owner {
+			if key.Owner == owner {
 				owned++
 			}
 		}
@@ -118,6 +123,9 @@ func (s *store) create(owner scope, runID string, request plan) (job, bool, erro
 	defer s.mu.Unlock()
 
 	key := jobKey{owner, runID}
+	if _, cancelled := s.cancelledDispatches[key]; cancelled {
+		return job{}, false, errDispatchClosed
+	}
 	if existing := s.records[key]; existing != nil {
 		if existing.Plan != request {
 			return job{}, false, errKeyConflict
@@ -151,14 +159,21 @@ func (s *store) create(owner scope, runID string, request plan) (job, bool, erro
 	return next.Job, true, nil
 }
 
-func (s *store) cancel(owner scope, runID string) (job, error) {
+func (s *store) cancel(owner scope, runID string, cancelDispatch bool) (job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	key := jobKey{owner, runID}
 	r := s.records[key]
 	if r == nil {
-		return job{}, errNotFound
+		if !cancelDispatch {
+			return job{}, errNotFound
+		}
+		if _, cancelled := s.cancelledDispatches[key]; cancelled {
+			return job{}, nil
+		}
+		// 和创建使用同一把锁，阻止仍在传输中的原请求随后入队。
+		return job{}, s.save(key, nil)
 	}
 	switch r.Job.Status {
 	case statusCancelled:

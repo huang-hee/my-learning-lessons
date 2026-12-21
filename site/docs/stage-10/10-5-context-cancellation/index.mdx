@@ -1,64 +1,87 @@
 ---
-id: 10.5
-title: context 与取消
-description: 用 context 把超时和取消信号传到每一层 Go 工作函数
-prerequisites:
-  - 10.4
-objectives:
+lesson: '10.5'
+language: go
+goals:
   - 说清 context 为什么要沿调用链传递
-  - 写出能响应 deadline 和取消信号的 Go 函数
+  - 写出能响应截止时间和取消信号的 Go 函数
   - 判断取消后 goroutine 和结果通道是否能正常收尾
+prerequisites:
+  - '10.4'
 ---
-
-# context 与取消
-
-上一节的并发任务会启动多个 goroutine。调用者如果已经超时，任务仍然继续运行，就会占着连接、内存和结果通道。Go 用 `context.Context` 传递截止时间和取消信号。它不是一个全局开关，函数要主动监听 `ctx.Done()` 才会停止。
 
 ## 为什么需要
 
-HTTP 请求、队列消费和后台任务都可能在结果返回前被取消。把取消信号作为函数的第一个参数，调用链上的每一层都能在等待期间退出。
+上一节用 goroutine 并发抓取多个资源。如果 HTTP 客户端已经断开，下游任务还在等网络或尝试发送结果，连接和 goroutine 就会继续占用资源。Go 用 `context.Context` 把截止时间和取消信号传到每一层。下一节 [10.6 HTTP 服务](../10-6-http-server/) 会把这个思路用到请求生命周期里。
+
+如果你用过 `AbortSignal`，可以把 `ctx.Done()` 理解成类似的停止通知。Go 用关闭通道来发出通知，工作函数在等待时把这个通道放进 `select`，收到通知后自行返回。
 
 ## 原理
 
-`WithTimeout` 在 deadline 到达时关闭 `Done` 通道，并让 `Err` 返回 `context.DeadlineExceeded`。调用方主动执行 `cancel` 时，`Err` 返回 `context.Canceled`。
+### 传下去的是同一个取消信号
+
+截止时间（deadline）是任务该停止的时刻。`context.WithTimeout` 从父 context 派生出一个有超时限制的 context。父 context 取消时，派生的 context 也会收到通知。把 `ctx` 作为函数的第一个参数，就能从入口一路传给实际等待的函数。
 
 ```text
-调用者 ctx
-  └─ doWork(ctx)
-       ├─ 等待计时器
-       └─ 监听 ctx.Done()
+main 创建带超时的 ctx
+  └─ runTasks(ctx, tasks) 等待所有结果或取消
+       └─ doWork(ctx, task) 等待计时器或取消
 ```
 
-函数返回后要释放自己创建的资源。goroutine 发送结果时使用有缓冲通道，或同时监听 `ctx.Done()`，避免接收方已经退出后永久阻塞。
+<Figure
+  name="stage-10/10-5-context-cancellation/context-cancellation"
+  caption="图 1　取消信号沿任务编排传到每个工作函数"
+  alt="父 context 把截止时间和取消信号传给 runTasks，runTasks 把同一个 context 交给各个 doWork。每个工作函数等待计时器或 Done，结束时释放自己的资源。"
+/>
 
-![父 context 把取消信号传给任务编排，再由每个工作选择完成或取消路径。](./assets/context-cancellation.png)
+### 每一层都要响应自己的等待
+
+当 `ctx.Done()` 关闭时，用 `ctx.Err()` 取原因。由截止时间触发时返回 `context.DeadlineExceeded`，提前调用 `cancel()` 时返回 `context.Canceled`。本课的 `main` 用 `defer cancel()`，让提前完成的任务也及时释放 context 的资源。
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/solution/main.go" lines="57-66"
+```
+
+`runTasks` 收到取消信号就可以结束收集，每个 `doWork` 也要自己停止等待。收集结束后，晚到的工作仍可能尝试发送一条消息。确定每个工作最多发一条时，可以给通道留足容量。也可以在发送时加上 `ctx.Done()` 分支，允许取消后退出发送。
 
 ## 动手写
 
-### 第 1 步：让单个工作响应取消
+在仓库根目录运行以下命令。接下来的修改都在 `workspace/10.5/main.go`，每一步改完都回仓库根目录运行判题。
 
-打开 `main.go` 的 `doWork`。计时器和 `ctx.Done()` 放进同一个 `select`。先运行判题，应该满足 6 条要求。
-
-```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step1/main.go" lines="1-28"
+```bash
+pnpm lesson start 10.5
+pnpm lesson test 10.5
 ```
 
-### 第 2 步：把取消传给任务编排
+起始代码通过 **4 / 6** 条。`doWork` 只等计时器，即使 `runTasks` 已经收到取消并返回，它仍会等计时器到期。
 
-打开 `runTasks`。每个任务都使用同一个 `ctx`，收到取消错误后让编排函数返回。不要创建无法关闭的结果发送路径。
+### 第 1 步　让单个工作响应取消
 
-```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step2/main.go" lines="1-58"
+修改 `doWork`，用一个 `select` 等待计时器和 `ctx.Done()`。计时器分支返回处理结果，取消分支返回 `ctx.Err()`。`defer timer.Stop()` 在这两条路径上都会执行。
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step1/main.go" lines="15-24"
 ```
 
-完成后累计通过 **6 / 6** 条。
+改完通过 **6 / 6** 条。起始代码的 `runTasks` 已经传递 `ctx` 并监听取消，也为结果和错误留足了通道容量。接下来两步用同样的判题对照两种收集写法。
 
-### 第 3 步：检查资源收尾
+### 第 2 步　用一个通道收集带位置的结果
 
-运行带 deadline 的测试，确认取消后没有遗留工作 goroutine。真实服务里还要在 `defer` 中关闭文件、响应体和数据库游标。
+替换 `runTasks`。每个 goroutine 仍调用 `doWork(ctx, task)`，再把输入下标、结果和错误一起发到 `completed`。通道容量等于任务数，每个任务只发一次，所以收集方提前返回也能容纳剩余消息。收集方按下标写入结果，收到工作错误或取消通知就返回。
 
-```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step3/main.go" lines="1-58"
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step2/main.go" lines="26-56"
 ```
 
-参考实现通过 **6 / 6** 条。
+仍通过 **6 / 6** 条。按输入顺序返回是这个快照额外演示的行为。
+
+### 第 3 步　给发送操作加上取消分支
+
+用下面两段连起来替换 `runTasks`。这个快照改回结果和错误各用一个通道，收集到结果就追加到切片。在两个发送位置都监听 `ctx.Done()`，让工作在发送遇到阻塞时也能响应取消。
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step3/main.go" lines="26-44"
+```
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step3/main.go" lines="45-61"
+```
+
+仍通过 **6 / 6** 条。第 1 步和参考答案的收集写法相同，依靠足够大的通道容量完成收尾。第 3 步额外演示了发送时如何响应取消。
 
 ## 常见错误
 
@@ -68,7 +91,7 @@ HTTP 请求、队列消费和后台任务都可能在结果返回前被取消。
 
 ### 只检查 `ctx.Err()` 一次
 
-工作函数在检查之后仍可能等待很久。等待计时器、通道或网络响应时，要把 `ctx.Done()` 放进同一个 `select`。
+工作函数在检查之后仍可能等待很久。等待计时器或通道时，把 `ctx.Done()` 放进同一个 `select`。等待网络响应时，把 context 传给支持它的请求 API。
 
 ### 取消后继续向无接收者的通道发送
 
@@ -88,19 +111,12 @@ HTTP 请求、队列消费和后台任务都可能在结果返回前被取消。
 
 ## 练习
 
-起始代码故意没有让单个工作响应 context。请完成 `doWork` 和 `runTasks`，让判题中的 6 条要求全部通过。
+让 `doWork` 和 `runTasks` 在取消后及时结束。从仓库根目录运行以下命令，依次开始练习、判题和查看自己的运行效果。
 
-```text title="开始"
-cd workspace/10.5
-go run .
-```
-
-```text title="判题"
+```bash
+pnpm lesson start 10.5
 pnpm lesson test 10.5
-```
-
-```text title="看效果"
-go run .
+pnpm lesson demo 10.5 --mine
 ```
 
 判题要求如下。
@@ -111,6 +127,12 @@ go run .
 - 并发任务全部完成时返回所有结果
 - 取消后任务编排及时停止
 - 取消后不会遗留工作 goroutine
+
+在示例的 `main` 中，把两个任务的 `Delay` 都改成 `200 * time.Millisecond`，再运行 `pnpm lesson demo 10.5 --mine`。任务的等待时间超过了 context 的 100 毫秒限时。
+
+```text title="运行输出"
+cancelled: context deadline exceeded
+```
 
 ## 小结
 

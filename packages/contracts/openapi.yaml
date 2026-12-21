@@ -153,6 +153,11 @@ paths:
       operationId: createSession
       summary: 在工作区创建会话
       description: 需要 runs:write 权限。标题保存时去掉首尾空白。
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: 调用方生成的可选键，只出现一次。同一工作区以原键和原会话标题重试，返回已有会话。
+          schema: { type: string, minLength: 1, maxLength: 255, pattern: '^[ -~]*[!-~][ -~]*$' }
       requestBody:
         required: true
         content:
@@ -164,10 +169,10 @@ paths:
                 workspaceId: { $ref: '#/components/schemas/ResourceId' }
                 title: { type: string, minLength: 1, maxLength: 200, pattern: '\S' }
       responses:
-        '201':
-          description: 新建的会话
+        '200':
+          description: 幂等重放，返回已有会话
           headers: *businessHeaders
-          content:
+          content: &sessionContent
             application/json:
               schema:
                 type: object
@@ -175,11 +180,21 @@ paths:
                 properties:
                   session: { $ref: '#/components/schemas/Session' }
                 additionalProperties: false
+        '201':
+          description: 新建的会话
+          headers: *businessHeaders
+          content: *sessionContent
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409':
+          description: 同一工作区内复用键但更改了标题，返回 idempotency_conflict。
+          headers: *correlationHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/error-response.schema.json' }
         '413': { $ref: '#/components/responses/ContentTooLarge' }
         '429': { $ref: '#/components/responses/PolicyRateLimited' }
         '500': { $ref: '#/components/responses/InternalError' }

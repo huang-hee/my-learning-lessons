@@ -6,6 +6,7 @@ import {
   EnterpriseAudit,
   EnterpriseBadge,
   enterpriseDeliveryStatus,
+  enterpriseReceiptSource,
   EnterpriseReceiptView,
   EnterpriseReplay,
 } from './EnterpriseReceipt';
@@ -49,7 +50,7 @@ function History({
               className="enterprise-history-row"
             >
               <span>
-                {receipt.externalId}{' '}
+                {receipt.externalId} · {enterpriseReceiptSource(receipt)}{' '}
                 <time dateTime={receipt.createdAt}>{formatTime(receipt.createdAt)}</time>
               </span>
               {receipt.eventId === selected ? (

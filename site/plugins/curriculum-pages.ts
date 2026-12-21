@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { Curriculum } from '@mll/curriculum';
 import type { PageIndexInfo, RspressPlugin } from '@rspress/core';
+import { addLessonCodeToSearch } from './lesson-search-content.ts';
 
 interface CurriculumPagesOptions {
   curriculum: Curriculum;
@@ -102,19 +103,27 @@ export function curriculumPages({
     },
     // 搜索只覆盖已上线的课文：其余页面（含 .tsx 页面里 frontmatter 读不到的情况）一律不进索引。
     // 课文只在 frontmatter 写课程编号，搜索结果的标题从总表补上（这个钩子在生成索引之前运行）
-    modifySearchIndexData(pages: PageIndexInfo[]) {
-      for (const page of pages) {
-        const lessonId = page.frontmatter['lesson'];
-        const lesson = curriculum.lessons.find((item) => item.id === lessonId);
-        if (typeof lessonId === 'string' && !lesson) {
-          throw new Error(`课文 ${page._relativePath} 的 lesson「${lessonId}」不在课程总表里`);
-        }
-        if (lesson?.status !== 'published') {
-          page.frontmatter.search = false;
-          continue;
-        }
-        page.title = `${lesson.id} ${lesson.title}`;
-      }
+    async modifySearchIndexData(pages: PageIndexInfo[]) {
+      await Promise.all(
+        pages.map(async (page) => {
+          const lessonId = page.frontmatter['lesson'];
+          const lesson = curriculum.lessons.find((item) => item.id === lessonId);
+          if (typeof lessonId === 'string' && !lesson) {
+            throw new Error(`课文 ${page._relativePath} 的 lesson「${lessonId}」不在课程总表里`);
+          }
+          if (lesson?.status !== 'published') {
+            page.frontmatter.search = false;
+            return;
+          }
+          page.title = `${lesson.id} ${lesson.title}`;
+          if (page.frontmatter.search !== false) {
+            await addLessonCodeToSearch(page, {
+              repoRoot: path.resolve(docDirectory, '../..'),
+              docDirectory,
+            });
+          }
+        }),
+      );
     },
   };
 }

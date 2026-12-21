@@ -76,6 +76,12 @@ const schema = `
     upstreamSessionId TEXT UNIQUE
   );
   CREATE INDEX IF NOT EXISTS sessions_by_workspace ON sessions(workspaceId);
+  CREATE TABLE IF NOT EXISTS session_requests (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+    idempotency_key TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    PRIMARY KEY (workspace_id, idempotency_key)
+  );
   CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
     sessionId TEXT NOT NULL REFERENCES sessions(id),
@@ -189,12 +195,41 @@ export class Store {
       .all(workspaceId) as unknown as Session[];
   }
 
-  createSession(workspaceId: string, title: string): Session {
-    const session = { id: randomUUID(), workspaceId, title, createdAt: new Date().toISOString() };
-    this.#db
-      .prepare('INSERT INTO sessions (id, workspaceId, title, createdAt) VALUES (?, ?, ?, ?)')
-      .run(session.id, workspaceId, title, session.createdAt);
-    return session;
+  createSession(
+    workspaceId: string,
+    title: string,
+    key?: string,
+  ): { session: Session; created: boolean } {
+    return this.#transaction(() => {
+      if (key !== undefined) {
+        const existing = this.#db
+          .prepare(
+            `SELECT s.id, s.workspaceId, s.title, s.createdAt
+             FROM session_requests AS r JOIN sessions AS s ON s.id = r.session_id
+             WHERE r.workspace_id = ? AND r.idempotency_key = ?`,
+          )
+          .get(workspaceId, key) as unknown as Session | undefined;
+        if (existing) {
+          if (existing.title !== title) {
+            throw new BffError(409, 'idempotency_conflict', '幂等键已用于另一条会话请求');
+          }
+          return { session: existing, created: false };
+        }
+      }
+
+      const session = { id: randomUUID(), workspaceId, title, createdAt: new Date().toISOString() };
+      this.#db
+        .prepare('INSERT INTO sessions (id, workspaceId, title, createdAt) VALUES (?, ?, ?, ?)')
+        .run(session.id, workspaceId, title, session.createdAt);
+      if (key !== undefined) {
+        this.#db
+          .prepare(
+            'INSERT INTO session_requests (workspace_id, idempotency_key, session_id) VALUES (?, ?, ?)',
+          )
+          .run(workspaceId, key, session.id);
+      }
+      return { session, created: true };
+    });
   }
 
   findSession(context: Stage12RequestContext, id: string): SessionRecord | undefined {

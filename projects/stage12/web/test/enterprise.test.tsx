@@ -223,6 +223,31 @@ it('连接后选用真实已完成工单并显示企业驳回与工作台待同�
   expect(screen.getByText('已驳回')).toBeTruthy();
 });
 
+it('同名同号的示例工单和任务中心工单在历史、详情与审计中可区分', async () => {
+  const user = userEvent.setup();
+  const taskReceipt = {
+    ...first,
+    eventId: 'task-event',
+    externalId: 'INC-124',
+    runId: completed.runId,
+  };
+  mount(stub({ ...overview, receipts: [first, taskReceipt] }));
+
+  const history = await screen.findByRole('region', { name: '历史回执' });
+  expect(within(history).getByRole('button', { name: /INC-123.*示例工单/ })).toBeTruthy();
+  const detail = screen.getByRole('region', { name: first.title });
+  expect(within(detail).getByText('示例工单')).toBeTruthy();
+  expect(within(detail).getByText(first.ticketId)).toBeTruthy();
+
+  await user.click(within(history).getByRole('button', { name: /INC-124.*任务中心工单/ }));
+  expect(within(detail).getByText('任务中心工单')).toBeTruthy();
+  expect(within(detail).getByText(first.ticketId)).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: '审计与追踪' }));
+  const audit = screen.getByRole('dialog', { name: '审计与追踪' });
+  expect(within(audit).getByText('任务中心工单')).toBeTruthy();
+  expect(within(audit).getByText(taskReceipt.runId)).toBeTruthy();
+});
+
 it('重新挂载后用未确认提交的同一个键和原表单内容手动恢复', async () => {
   const user = userEvent.setup();
   const api = stub();

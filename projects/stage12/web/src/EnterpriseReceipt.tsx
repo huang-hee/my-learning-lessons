@@ -5,6 +5,10 @@ import { formatTime } from './RunView';
 import { EnterpriseError } from './EnterpriseForm';
 import type { EnterpriseFailure } from './useEnterprise';
 
+export function enterpriseReceiptSource({ runId }: Pick<Stage12EnterpriseReceipt, 'runId'>) {
+  return runId ? '任务中心工单' : '示例工单';
+}
+
 export function enterpriseDeliveryStatus(receipt: Stage12EnterpriseReceipt) {
   switch (receipt.deliveries.at(-1)?.status) {
     case 'dead_letter':
@@ -135,7 +139,11 @@ export function EnterpriseReceiptView({
           {receipt.title}
         </h2>
         <dl className="enterprise-orders">
-          <Order label="工作台工单" number={receipt.ticketId} status={receipt.localStatus} />
+          <Order
+            label={enterpriseReceiptSource(receipt)}
+            number={receipt.ticketId}
+            status={receipt.localStatus}
+          />
           <Order
             label="企业工单"
             number={receipt.externalId}
@@ -333,6 +341,10 @@ export function EnterpriseAudit({
       >
         <p className="muted">回执 {receipt.externalId}</p>
         <dl className="enterprise-audit">
+          <div>
+            <dt>工单来源</dt>
+            <dd>{enterpriseReceiptSource(receipt)}</dd>
+          </div>
           <div>
             <dt>事件 ID</dt>
             <dd>

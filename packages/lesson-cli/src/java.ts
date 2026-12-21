@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process';
 import {
   cpSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -11,9 +11,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { spawn } from 'cross-spawn';
 
 const OMIT = new Set(['.git', 'target', 'node_modules']);
 const OUTPUT_LIMIT = 8 * 1024 * 1024;
+const FLAT_TEST_CLASS = 'com.example.GradeTest';
 
 function copy(source: string, destination: string): void {
   cpSync(source, destination, {
@@ -31,7 +33,8 @@ function copy(source: string, destination: string): void {
 
 async function runMaven(
   project: string,
-  repo: string,
+  repo: string | undefined,
+  phase: 'test' | 'package',
 ): Promise<{ code: number | null; output: string }> {
   const args = [
     '-B',
@@ -39,10 +42,11 @@ async function runMaven(
     '-f',
     join(project, 'pom.xml'),
     `-DtargetDir=${project}`,
-    // package 同时执行测试，并为多模块课生成下游测试会检查的模块 JAR。
-    'package',
+    // 多模块课用 package 同时执行测试，并生成下游测试会检查的模块 JAR。
+    phase,
   ];
-  args.unshift(`-Dmaven.repo.local=${repo}`);
+  if (repo !== undefined) args.unshift(`-Dmaven.repo.local=${repo}`);
+  if (phase === 'test') args.push('-DskipTests=false');
   const child = spawn('mvn', args, {
     cwd: project,
     env: { ...process.env, MAVEN_OPTS: `${process.env.MAVEN_OPTS ?? ''} -Dstyle.color=never` },
@@ -55,8 +59,8 @@ async function runMaven(
     size += chunk.length;
     if (size <= OUTPUT_LIMIT) chunks.push(chunk);
   };
-  child.stdout.on('data', collect);
-  child.stderr.on('data', collect);
+  child.stdout?.on('data', collect);
+  child.stderr?.on('data', collect);
   const code = await new Promise<number | null>((resolveCode, reject) => {
     child.once('error', reject);
     child.once('close', resolveCode);
@@ -84,8 +88,7 @@ function reportFiles(dir: string): string[] {
   });
 }
 
-function reportFrom(project: string, reportPath: string, output: string): void {
-  const files = reportFiles(project);
+function writeReport(files: string[], reportPath: string, output: string): void {
   if (files.length > 0) {
     const reports = files
       .map((path) => requireFile(path).replace(/^\s*<\?xml[^>]*\?>\s*/i, ''))
@@ -140,30 +143,59 @@ function requireFile(path: string): string {
 async function main(): Promise<number> {
   const [targetArg, testsArg, reportArg] = process.argv.slice(2);
   if (!targetArg || !testsArg || !reportArg) {
-    throw new Error('Maven 判题需要 {target}、{tests} 和 {report} 三个路径');
+    throw new Error('Maven 判题需要 {target}、{tests}（或 --project-tests）和 {report}');
   }
   const target = realpathSync(targetArg);
-  const tests = realpathSync(testsArg);
+  const tests = testsArg === '--project-tests' ? undefined : realpathSync(testsArg);
   const reportPath = resolve(reportArg);
-  for (const file of [join(target, 'pom.xml'), join(tests, 'pom.xml')]) {
+  // 有独立判题 POM 的课程维持原来的组装方式。只有一份 GradeTest.java 时，沿用被测项目的 POM。
+  const flatGrade =
+    tests !== undefined && !statSync(join(tests, 'pom.xml'), { throwIfNoEntry: false })?.isFile()
+      ? join(tests, 'GradeTest.java')
+      : undefined;
+  const phase = tests === undefined || flatGrade !== undefined ? 'test' : 'package';
+  const required = [join(target, 'pom.xml')];
+  if (flatGrade !== undefined) required.push(flatGrade);
+  for (const file of required) {
     if (!statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error(`缺少文件：${file}`);
   }
   const runDir = realpathSync(mkdtempSync(join(dirname(reportPath), 'maven-')));
   const project = join(runDir, 'project');
   try {
     copy(target, project);
-    const testProject = join(runDir, 'tests');
-    copy(tests, testProject);
-    // 单模块测试 POM 可以直接作为项目 POM，多模块项目则把测试源码放入业务模块，保留 reactor。
-    copyTestsIntoProject(testProject, project);
     const configuredRepo = process.env.MLL_MAVEN_REPO?.trim();
+    if (flatGrade !== undefined) {
+      const testFile =
+        join(project, 'src', 'test', 'java', ...FLAT_TEST_CLASS.split('.')) + '.java';
+      mkdirSync(dirname(testFile), { recursive: true });
+      copy(flatGrade, testFile);
+    } else if (tests !== undefined) {
+      const testProject = join(runDir, 'tests');
+      copy(tests, testProject);
+      // 单模块测试 POM 可以直接作为项目 POM，多模块项目则把测试源码放入业务模块，保留 reactor。
+      copyTestsIntoProject(testProject, project);
+    }
+
     const repo =
-      configuredRepo === undefined || configuredRepo === ''
-        ? join(runDir, 'maven-repo')
-        : configuredRepo;
-    const result = await runMaven(project, repo);
-    reportFrom(project, reportPath, result.output);
-    if (result.output !== '') process.stdout.write(result.output);
+      phase === 'package'
+        ? configuredRepo || join(runDir, 'maven-repo')
+        : configuredRepo && resolve(tests === undefined ? process.cwd() : target, configuredRepo);
+    const result = await runMaven(project, repo || undefined, phase);
+    const files = reportFiles(project);
+    // Maven 的编译错误带绝对路径。练习课应提示原文件的位置，临时副本很快就会清理。
+    const output =
+      phase === 'test' ? result.output.replaceAll(project, () => target) : result.output;
+    writeReport(
+      flatGrade === undefined
+        ? files
+        : files.filter(
+            (file) =>
+              file === join(project, 'target', 'surefire-reports', `TEST-${FLAT_TEST_CLASS}.xml`),
+          ),
+      reportPath,
+      output,
+    );
+    if (output !== '') process.stdout.write(output);
     return result.code === 0 ? 0 : 1;
   } finally {
     rmSync(runDir, { recursive: true, force: true });

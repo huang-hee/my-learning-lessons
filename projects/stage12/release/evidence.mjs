@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
+import { SaxesParser } from 'saxes';
 import { isId } from '../bff/src/request.ts';
 
 const enterpriseReplayTest = '企业回执死信重放后进入 Rust 离线队列，重试与版本冲突保留原审计';
@@ -16,6 +17,12 @@ const scenarios = [
     'WORKBENCH_JUNIT_PATH',
     '创建工作区会话并对并发请求去重，拒绝同键异参',
     '同键并发请求只创建一次运行，同键异参返回 409。',
+  ],
+  [
+    'duplicateWebhook',
+    'WORKBENCH_JUNIT_PATH',
+    '企业回调校验原始字节、时间戳和原包重放，按事件去重且保留唯一消费审计',
+    '合法重复回执按事件去重，业务结果和消费审计只保留一次。',
   ],
   [
     'policyTimeout',
@@ -73,29 +80,42 @@ const scenarios = [
   ],
 ];
 
-const entities = {
-  '&amp;': '&',
-  '&apos;': "'",
-  '&lt;': '<',
-  '&gt;': '>',
-  '&quot;': '"',
-};
-
-export function junitResult(xml, name) {
-  // 工作台及 Vitest 的 JUnit 都用 testcase 保存结果，统计不能替代逐案证据。
-  const matches = [];
-  for (const [, attributes, body] of xml.matchAll(
-    /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g,
-  )) {
-    const attribute = /\bname=(["'])(.*?)\1/.exec(attributes)?.[2];
-    if (attribute?.replace(/&(amp|apos|lt|gt|quot);/g, (entity) => entities[entity]) === name) {
-      matches.push(body ?? '');
+function parseJunit(xml) {
+  const parser = new SaxesParser();
+  const path = [];
+  const cases = new Map();
+  let active;
+  parser.on('opentag', ({ name, attributes }) => {
+    if (!path.length && name !== 'testsuites' && name !== 'testsuite') {
+      throw new Error('JUnit 根元素无效');
     }
+    const parent = path.at(-1);
+    if (
+      name === 'testcase' &&
+      parent === 'testsuite' &&
+      path.every((tag) => tag === 'testsuite' || tag === 'testsuites')
+    ) {
+      active = { name: attributes.name, depth: path.length + 1, status: 'passed' };
+    } else if (active?.depth === path.length) {
+      if (name === 'failure' || name === 'error') active.status = 'failed';
+      if (name === 'skipped' && active.status === 'passed') active.status = 'skipped';
+    }
+    path.push(name);
+  });
+  parser.on('closetag', () => {
+    if (active?.depth === path.length) {
+      // 重名用例无法唯一对应到要求的证据。
+      cases.set(active.name, cases.has(active.name) ? 'missing' : active.status);
+      active = undefined;
+    }
+    path.pop();
+  });
+  try {
+    parser.write(xml).close();
+    return cases;
+  } catch {
+    return undefined;
   }
-  if (matches.length !== 1) return 'missing';
-  if (/<(?:failure|error)\b/.test(matches[0])) return 'failed';
-  if (/<skipped\b/.test(matches[0])) return 'skipped';
-  return 'passed';
 }
 
 export async function readFaultEvidence(env) {
@@ -108,14 +128,17 @@ export async function readFaultEvidence(env) {
       continue;
     }
     if (!files.has(path)) {
-      files.set(path, await readFile(path, 'utf8').catch(() => null));
+      const xml = await readFile(path, 'utf8').catch(() => null);
+      const cases = xml === null ? undefined : parseJunit(xml);
+      const status = xml === null ? 'unreadable' : cases ? 'missing' : 'invalid';
+      files.set(path, { cases, status });
     }
-    const xml = files.get(path);
+    const { cases, status } = files.get(path);
     results.push({
       scenario,
       test,
       scope,
-      status: xml === null ? 'unreadable' : junitResult(xml, test),
+      status: cases?.get(test) ?? status,
       artifact: basename(path),
     });
   }

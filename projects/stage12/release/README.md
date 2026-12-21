@@ -30,30 +30,31 @@ STAGE12_REPORT_PATH=/tmp/stage12-release.json node projects/stage12/release/dril
 
 ## 同一次验证归档故障证据
 
-准备[联调环境](../workbench-tests.md)，在仓库根目录运行已有检查。用同一个 Cargo 构建目录复用 Rust 产物。
+准备[联调环境](../workbench-tests.md)，在仓库根目录为本轮创建一个临时报告目录。每项检查成功后再执行下一项。用同一个 Cargo 构建目录复用 Rust 产物。
 
 ```bash
-export EDGE_JUNIT_PATH=/tmp/stage12-edge.xml
-export WORKBENCH_JUNIT_PATH=/tmp/stage12-workbench.xml
-export WORKBENCH_EVIDENCE_PATH=/tmp/stage12-workbench.json
-export STAGE12_SLOW_CLIENT_JUNIT_PATH=/tmp/stage12-slow-client.xml
-export STAGE12_REPORT_PATH=/tmp/stage12-release.json
+report_dir=$(mktemp -d)
+export EDGE_JUNIT_PATH="$report_dir/stage12-edge.xml"
+export WORKBENCH_JUNIT_PATH="$report_dir/stage12-workbench.xml"
+export WORKBENCH_EVIDENCE_PATH="$report_dir/stage12-workbench.json"
+export STAGE12_SLOW_CLIENT_JUNIT_PATH="$report_dir/stage12-slow-client.xml"
+export STAGE12_REPORT_PATH="$report_dir/stage12-release.json"
 
-node projects/stage12/check-edge.mjs
-node projects/stage12/check-workbench.mjs
-node projects/realtime-gateway/contract-tests/src/cli.ts \
-  --target projects/realtime-gateway/node --junit "$STAGE12_SLOW_CLIENT_JUNIT_PATH" -- 06-slow-client
-STAGE12_REQUIRE_EVIDENCE=1 node projects/stage12/release/drill.mjs
+node projects/stage12/check-edge.mjs &&
+  node projects/stage12/check-workbench.mjs &&
+  node projects/realtime-gateway/contract-tests/src/cli.ts \
+    --target projects/realtime-gateway/node --junit "$STAGE12_SLOW_CLIENT_JUNIT_PATH" -- 06-slow-client &&
+  STAGE12_REQUIRE_EVIDENCE=1 node projects/stage12/release/drill.mjs
 ```
 
 | 证据 | 可复查的现象 |
 | --- | --- |
 | Edge HTTP | 策略中转不返回应答，真实 Edge 超时并返回 504 |
 | 实时网关慢客户端 | 客户端实际暂停读取套接字。真实网关要求落后的订阅重新同步，按游标补齐，积压不退时以 4008 关闭，关闭握手超时后清理连接。快客户端照常接收。上游事件由测试夹具发送 |
-| 工作台 JUnit | 双实例断线后按游标续传、并发请求去重、Go 首次超时后重试、Agent Core 重启，以及 Java 和 BFF 重启后重放同一回执并进入 Rust 离线队列 |
+| 工作台 JUnit | 双实例断线后按游标续传、并发请求和重复 Webhook 去重、Go 首次超时后重试、Agent Core 重启，以及 Java 和 BFF 重启后重放同一回执并进入 Rust 离线队列 |
 | 工作台 JSON | 可定位知识检索、工单执行、企业回执和桌面同步的请求与业务编号 |
 
-CI 可归档同一次执行生成的 JSON 和 JUnit。独立演练只提供自己的采样和回滚记录，外部报告路径留空时对应证据显示 `not-run`，`evidenceCoverage` 为 `partial`。设置 `STAGE12_REQUIRE_EVIDENCE=1` 后，完整证据是通过条件。提供的报告无法读取、缺少指定用例、用例失败或跳过时，演练写出失败报告并返回退出码 1。本机业务检查失败同样返回 1。模拟成本预算的超出结果保存在成本字段。
+CI 可归档同一次执行生成的 JSON 和 JUnit。独立演练只提供自己的采样和回滚记录，外部报告路径留空时对应证据显示 `not-run`，`evidenceCoverage` 为 `partial`。设置 `STAGE12_REQUIRE_EVIDENCE=1` 后，完整证据是通过条件。报告无法读取、JUnit 格式无效、指定用例缺失、重名、失败或跳过时，演练写出失败报告并返回退出码 1。本机业务检查失败同样返回 1。模拟成本预算的超出结果保存在成本字段。
 
 ## 复盘时回答三个问题
 

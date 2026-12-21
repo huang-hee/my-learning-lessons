@@ -1,12 +1,13 @@
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 const [target] = process.argv.slice(2);
 const report = join(mkdtempSync(join(tmpdir(), 'mll-demo-')), 'report.xml');
 const result = spawnSync(
   'node',
-  [new URL('../tests/grade.mjs', import.meta.url).pathname, target, report],
+  [fileURLToPath(new URL('../tests/grade.mjs', import.meta.url)), target, report],
   { encoding: 'utf8' },
 );
 const xml = readFileSync(report, 'utf8');

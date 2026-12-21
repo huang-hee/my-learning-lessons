@@ -23,7 +23,8 @@ function topLayer(): Layer | undefined {
 
 function focusablesIn(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-    (element) => !element.closest('[inert]') && element.offsetParent !== null,
+    (element) =>
+      element.tabIndex >= 0 && !element.closest('[inert]') && element.offsetParent !== null,
   );
 }
 

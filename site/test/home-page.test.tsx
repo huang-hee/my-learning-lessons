@@ -6,6 +6,7 @@ import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { curriculum } from '../theme/lib/data.ts';
 import HomePage from '../theme/pages/HomePage.tsx';
+import RoadmapPage from '../theme/pages/RoadmapPage.tsx';
 import { PROGRESS_KEY } from '../theme/progress/store.ts';
 import { getProgressStore } from '../theme/progress/useProgress.ts';
 
@@ -81,6 +82,14 @@ afterEach(async () => {
 });
 
 describe('首页已上线课程', () => {
+  it('首页和学习路线都把第 12 阶段列入主线范围', () => {
+    container.innerHTML = renderToString(<HomePage />);
+    expect(container.querySelector('.mll-home-trace__hint')?.textContent).toContain('主线 0 → 12');
+
+    container.innerHTML = renderToString(<RoadmapPage />);
+    expect(container.querySelector('.mll-page-lead')?.textContent).toContain('主线按 0 → 12');
+  });
+
   it('静态页面按总表显示含已上线课的独立阶段，默认只打开开始学习所在阶段', () => {
     container.innerHTML = renderToString(<HomePage />);
 

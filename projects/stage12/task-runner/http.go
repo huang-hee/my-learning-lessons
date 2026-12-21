@@ -63,7 +63,7 @@ func storeError(err error) *apiError {
 		return notFound()
 	case errors.Is(err, errKeyConflict):
 		return &apiError{status: 409, Code: "idempotency_conflict", Message: err.Error()}
-	case errors.Is(err, errStateConflict), errors.Is(err, errExecutionLimit):
+	case errors.Is(err, errStateConflict), errors.Is(err, errExecutionLimit), errors.Is(err, errDispatchClosed):
 		return &apiError{status: 409, Code: "invalid_request", Message: err.Error()}
 	case errors.Is(err, errQueueFull):
 		return &apiError{status: 429, Code: "rate_limited", Message: err.Error(), Retryable: true}
@@ -266,7 +266,7 @@ func dispatch(s *store, identity edgeContext, w http.ResponseWriter, r *http.Req
 		}
 		return 200, result, nil
 	}
-	if r.Method != http.MethodPost || (action != "cancel" && action != "retry") {
+	if r.Method != http.MethodPost || (action != "cancel" && action != "cancel-dispatch" && action != "retry") {
 		return 0, job{}, notFound()
 	}
 	if r.URL.RawQuery != "" {
@@ -288,8 +288,8 @@ func dispatch(s *store, identity edgeContext, w http.ResponseWriter, r *http.Req
 	owner.WorkspaceID = fields["workspaceId"]
 	var result job
 	var storeErr error
-	if action == "cancel" {
-		result, storeErr = s.cancel(owner, runID)
+	if action == "cancel" || action == "cancel-dispatch" {
+		result, storeErr = s.cancel(owner, runID, action == "cancel-dispatch")
 	} else {
 		keys := r.Header.Values("Idempotency-Key")
 		if len(keys) != 1 || !keyPattern.MatchString(keys[0]) || strings.TrimSpace(keys[0]) == "" {
@@ -299,6 +299,9 @@ func dispatch(s *store, identity edgeContext, w http.ResponseWriter, r *http.Req
 	}
 	if storeErr != nil {
 		return 0, job{}, storeError(storeErr)
+	}
+	if result.ID == "" {
+		return http.StatusNoContent, job{}, nil
 	}
 	return 200, result, nil
 }
@@ -327,6 +330,11 @@ func newHandler(s *store, token string) http.Handler {
 		if err != nil {
 			err.RequestID = identity.RequestID
 			writeJSON(w, err.status, map[string]*apiError{"error": err})
+			return
+		}
+		if status == http.StatusNoContent {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(status)
 			return
 		}
 		writeJSON(w, status, map[string]job{"job": result})

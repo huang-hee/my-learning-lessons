@@ -1,22 +1,25 @@
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const [target, report] = process.argv.slice(2);
 if (!target || !report) process.exit(2);
-const runDir = mkdtempSync(join(process.env.TMPDIR || '/tmp', 'go-grade-'));
+const source = realpathSync(target);
+const runDir = mkdtempSync(join(tmpdir(), 'go-grade-'));
 try {
-  cpSync(target, join(runDir, 'lesson'), { recursive: true });
-  cpSync(
-    join(new URL('.', import.meta.url).pathname, 'grade_test.go'),
-    join(runDir, 'lesson', 'grade_test.go'),
-  );
+  const previousTest = join(source, 'grade_test.go');
+  cpSync(source, join(runDir, 'lesson'), {
+    recursive: true,
+    filter: (path) => path !== previousTest,
+  });
+  cpSync(new URL('./grade_test.go', import.meta.url), join(runDir, 'lesson', 'grade_test.go'));
   const result = spawnSync('go', ['test', '-json', './...'], {
     cwd: join(runDir, 'lesson'),
     encoding: 'utf8',
   });
   const cases = new Map();
-  for (const line of result.stdout.split('\n')) {
+  for (const line of (result.stdout ?? '').split('\n')) {
     if (!line.trim()) continue;
     let event;
     try {
@@ -42,9 +45,9 @@ try {
     })
     .join('');
   writeFileSync(report, `<testsuites>${suites}</testsuites>`);
-  process.stdout.write(result.stdout);
-  process.stderr.write(result.stderr);
-  process.exit(result.status ?? 1);
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  process.exitCode = result.status ?? 1;
 } finally {
   rmSync(runDir, { recursive: true, force: true });
 }

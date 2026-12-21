@@ -280,7 +280,7 @@ function SessionList({
           type="button"
           className="primary"
           disabled={app.busy || !app.workspaceId}
-          onClick={() => app.setPage('new')}
+          onClick={app.openNewSession}
         >
           新建会话
         </button>
@@ -622,8 +622,10 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
                   compose={(edit) => app.setPage(edit ? 'edit' : 'compose')}
                   knowledge={{ api: app.api, workspaceId: app.workspaceId, back: openKnowledge }}
                 />
-              ) : app.runsLoaded ? (
+              ) : app.runsStatus === 'loaded' ? (
                 <Compose key={session.id} app={app} />
+              ) : app.runsStatus === 'failed' ? (
+                <p className="muted">无法加载运行记录。</p>
               ) : (
                 <p role="status">正在加载运行…</p>
               )}

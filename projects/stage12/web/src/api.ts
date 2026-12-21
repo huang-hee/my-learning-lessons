@@ -71,7 +71,12 @@ interface Ticket {
 export interface WorkbenchApi {
   listWorkspaces(signal?: AbortSignal): Promise<Workspace[]>;
   listSessions(workspaceId: string, signal?: AbortSignal): Promise<Session[]>;
-  createSession(workspaceId: string, title: string, signal?: AbortSignal): Promise<Session>;
+  createSession(
+    workspaceId: string,
+    title: string,
+    signal?: AbortSignal,
+    idempotencyKey?: string,
+  ): Promise<Session>;
   listRuns(sessionId: string, signal?: AbortSignal): Promise<Run[]>;
   getRun(runId: string, signal?: AbortSignal): Promise<Run>;
   createRun(
@@ -309,9 +314,12 @@ export function createApi(
       const query = new URLSearchParams({ workspaceId });
       return (await request<{ sessions: Session[] }>(`/v1/sessions?${query}`, signal)).sessions;
     },
-    async createSession(workspaceId, title, signal) {
-      return (await post<{ session: Session }>('/v1/sessions', { workspaceId, title }, signal))
-        .session;
+    async createSession(workspaceId, title, signal, idempotencyKey) {
+      const headers =
+        idempotencyKey === undefined ? undefined : { 'Idempotency-Key': idempotencyKey };
+      return (
+        await post<{ session: Session }>('/v1/sessions', { workspaceId, title }, signal, headers)
+      ).session;
     },
     async listRuns(sessionId, signal) {
       const query = new URLSearchParams({ sessionId });

@@ -5,6 +5,9 @@ import { lessonPath, stagePath } from './curriculum.ts';
 
 export const curriculum = data as unknown as Curriculum;
 
+export const mainStages = curriculum.stages.filter((stage) => !stage.optional);
+export const mainStageRange = `${mainStages[0]?.id} → ${mainStages.at(-1)?.id}`;
+
 const stageById = new Map(curriculum.stages.map((stage) => [stage.id, stage]));
 const lessonById = new Map(curriculum.lessons.map((lesson) => [lesson.id, lesson]));
 

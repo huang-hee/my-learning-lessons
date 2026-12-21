@@ -110,7 +110,7 @@ function LessonItem({
             className={`mll-trace__line mll-trace__line--top${status === 'done' || status === 'current' ? ' is-done' : ''}`}
           />
         )}
-        <TraceNode status={status} />
+        <TraceNode status={status === 'current' && done ? 'done' : status} />
         {!last && (
           <span
             className={`mll-trace__line mll-trace__line--bottom${lineDone ? ' is-done' : ''}`}

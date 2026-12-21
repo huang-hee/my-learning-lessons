@@ -61,9 +61,21 @@ func TestCancellationDoesNotLeakWorkers(t *testing.T) {
 	before := runtime.NumGoroutine()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _ = runTasks(ctx, []Task{{Name: "one", Delay: time.Second}, {Name: "two", Delay: time.Second}})
-	time.Sleep(10 * time.Millisecond)
-	if runtime.NumGoroutine() > before+2 {
-		t.Fatalf("期望：取消后工作 goroutine 退出\n实际：取消前 %d，取消后 %d", before, runtime.NumGoroutine())
+	tasks := []Task{{Name: "one"}, {Name: "two"}}
+	// 重复取消，避免少量发送泄漏被运行时计数的容差掩盖。
+	for range 8 {
+		_, _ = runTasks(ctx, tasks)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		after := runtime.NumGoroutine()
+		if after <= before+2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("取消一组任务后仍有 goroutine 留在后台\n期望：被取消的工作 goroutine 退出\n实际：取消前 %d 个，等待结束后 %d 个", before, after)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

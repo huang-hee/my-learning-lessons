@@ -37,6 +37,7 @@ export interface RunnerApi {
   create(ref: JobRef, plan: Stage12TaskPlan): Promise<RunnerJob>;
   get(ref: JobRef): Promise<RunnerJob>;
   cancel(ref: JobRef): Promise<RunnerJob>;
+  cancelDispatch(ref: JobRef): Promise<RunnerJob | null>;
   retry(ref: JobRef, executionId: string, key: string): Promise<RunnerJob>;
 }
 
@@ -195,12 +196,13 @@ export function createRunnerApi({
     throw new Error('工单执行服务需要本机 HTTP 地址和内部凭据');
   }
 
-  async function request(
+  async function request<T>(
     ref: JobRef,
     path: string,
+    decode: (data: unknown, ref: JobRef, status: number) => T,
     body?: Record<string, unknown>,
     key?: string,
-  ): Promise<RunnerJob> {
+  ): Promise<T> {
     const endpoint = new URL(path, base);
     const headers = new Headers({
       accept: 'application/json',
@@ -232,11 +234,14 @@ export function createRunnerApi({
       if (response.status === 503 || response.status === 504) {
         throw runnerError(response.status, undefined);
       }
+      if (response.status === 204 && path.endsWith('/cancel-dispatch')) {
+        return decode(null, ref, response.status);
+      }
       const data = await readJson(response);
       if (response.status !== 200 && !(path === '/v1/jobs' && response.status === 201)) {
         throw runnerError(response.status, data);
       }
-      return decodeJob(data, ref);
+      return decode(data, ref, response.status);
     } catch (error) {
       if (controller.signal.aborted) {
         throw new BffError(504, 'timeout', '工单执行服务响应超时', true);
@@ -255,20 +260,29 @@ export function createRunnerApi({
       return request(
         ref,
         '/v1/jobs',
+        decodeJob,
         { runId: ref.runId, traceId: ref.traceId, title, description, scenario },
         ref.runId,
       );
     },
     get(ref) {
-      return request(ref, jobPath(ref));
+      return request(ref, jobPath(ref), decodeJob);
     },
     cancel(ref) {
-      return request(ref, `${jobPath(ref)}/cancel`, {});
+      return request(ref, `${jobPath(ref)}/cancel`, decodeJob, {});
+    },
+    cancelDispatch(ref) {
+      return request(
+        ref,
+        `${jobPath(ref)}/cancel-dispatch`,
+        (data, jobRef, status) => (status === 204 ? null : decodeJob(data, jobRef)),
+        {},
+      );
     },
     retry(ref, executionId, key) {
       // Go 接受的请求键更短。按一次重放的原始键派生固定长度的内部键。
       const internalKey = createHash('sha256').update(key).digest('hex');
-      return request(ref, `${jobPath(ref)}/retry`, { executionId }, internalKey);
+      return request(ref, `${jobPath(ref)}/retry`, decodeJob, { executionId }, internalKey);
     },
   };
 }

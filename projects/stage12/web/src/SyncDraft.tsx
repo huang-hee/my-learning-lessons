@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { Stage12DesktopNote, Stage12EnterpriseReceipt } from '@mll/contracts';
 import { ApiError } from './api';
 import type { SyncApi } from './api';
-import { EnterpriseAudit, EnterpriseBadge } from './EnterpriseReceipt';
+import { EnterpriseAudit, EnterpriseBadge, enterpriseReceiptSource } from './EnterpriseReceipt';
 import { formatTime } from './RunView';
 import { noteLength, validNoteText } from './syncDraftStorage';
 import { useSyncDraft } from './useSyncDraft';
@@ -89,6 +89,9 @@ function ReceiptEditor({
   const conflict = local?.conflict ?? null;
   const canWrite = remote?.canWrite && !access && !!local;
   const historical = !access && view === 'audit' && remote;
+  const auditOutdated = !!remote && remote.version < (conflict?.version ?? local?.version ?? 0);
+  const auditFailed = failure?.kind === 'audit';
+  const auditLoading = busy === 'audit' || busy === 'pull';
   const phase = historical
     ? 'audit'
     : conflict && !access
@@ -161,7 +164,7 @@ function ReceiptEditor({
         </div>
         <h2 id={titleId}>{receipt.title}</h2>
         <p className="sync-draft-ids">
-          {receipt.externalId} / {receipt.ticketId}
+          {receipt.externalId} / {receipt.ticketId} · {enterpriseReceiptSource(receipt)}
         </p>
         <DeliverySummary receipt={receipt} />
       </section>
@@ -193,8 +196,26 @@ function ReceiptEditor({
             备注审计
           </h2>
           <p className="muted">同一回执的备注版本与写入来源，按版本由旧到新排列。</p>
-          <AuditList note={historical} deviceId={local?.deviceId} />
+          {auditLoading ? (
+            <p role="status">正在拉取备注审计…</p>
+          ) : auditFailed ? (
+            <p className="sync-draft-notice" data-tone="error" role="alert">
+              无法拉取备注审计，请重试。
+            </p>
+          ) : auditOutdated ? (
+            <p role="status">备注版本已更新。请联网拉取对应的审计记录。</p>
+          ) : (
+            <AuditList note={historical} deviceId={local?.deviceId} />
+          )}
           <div className="sync-draft-actions">
+            {!auditLoading && (auditOutdated || auditFailed) && (
+              <button
+                type="button"
+                onClick={() => (offline ? setOffline(false) : void pull('audit'))}
+              >
+                {offline ? '恢复联网' : auditFailed ? '重试拉取审计' : '拉取最新审计'}
+              </button>
+            )}
             <button type="button" onClick={() => setView('note')}>
               返回备注
             </button>
@@ -463,11 +484,11 @@ function ReceiptEditor({
                   type="button"
                   className={phase === 'pull' ? 'primary' : undefined}
                   disabled={actionsLocked}
-                  onClick={() => void pull()}
+                  onClick={() => void pull(view === 'audit' ? 'audit' : 'pull')}
                 >
-                  {busy === 'pull'
+                  {auditLoading
                     ? '正在拉取…'
-                    : failure?.kind === 'pull'
+                    : failure?.kind === 'pull' || auditFailed
                       ? '重试拉取'
                       : '在线拉取'}
                 </button>
@@ -482,7 +503,10 @@ function ReceiptEditor({
                 ref={auditButton}
                 type="button"
                 disabled={actionsLocked || editingMerge}
-                onClick={() => setView('audit')}
+                onClick={() => {
+                  setView('audit');
+                  if (auditOutdated || auditFailed) void pull('audit');
+                }}
               >
                 查看审计
               </button>
@@ -524,6 +548,8 @@ function failureTitle(kind: string) {
   switch (kind) {
     case 'pull':
       return '无法拉取核对备注';
+    case 'audit':
+      return '无法拉取备注审计';
     case 'sync':
       return '这次同步未确认';
     case 'resolve':
@@ -540,6 +566,7 @@ function failureTitle(kind: string) {
 function failureMessage(kind: string, native: boolean) {
   switch (kind) {
     case 'pull':
+    case 'audit':
       return native ? '检查工作台服务后重试拉取。' : '连接恢复后重试拉取。';
     case 'sync':
       return '草稿保留在本机。重试会继续提交同一次本地记录。';
@@ -677,7 +704,7 @@ function DraftWorkspace({ api, workspaceId, native, openEnterprise, changeToken 
                     >
                       <strong>{entry.title}</strong>
                       <span>
-                        {entry.externalId} / {entry.ticketId} ·{' '}
+                        {entry.externalId} / {entry.ticketId} · {enterpriseReceiptSource(entry)} ·{' '}
                         {entry.localStatus === 'approved' ? '已批准' : '已驳回'}
                       </span>
                     </button>

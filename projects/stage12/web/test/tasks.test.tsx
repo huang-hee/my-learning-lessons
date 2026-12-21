@@ -122,7 +122,10 @@ const unavailable = new ApiError(0, {
   retryable: true,
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  sessionStorage.clear();
+});
 
 it('创建响应中断时保留原始计划和请求键，批准后单独等待 Go 派发', async () => {
   const user = userEvent.setup();
@@ -147,6 +150,67 @@ it('创建响应中断时保留原始计划和请求键，批准后单独等待 
   expect(await screen.findByText('已批准，等待派发')).toBeTruthy();
   expect(screen.queryByRole('button', { name: '批准并派发' })).toBeNull();
   expect(screen.queryByText('工单已创建')).toBeNull();
+});
+
+it('创建请求已到达、结果未返回时重新进入，重填原内容续提交，确认后允许同参新建', async () => {
+  const user = userEvent.setup();
+  const { api, create, update } = taskStub();
+  const saved = { ...waiting, title: '内部工单标题', description: '内部工单说明' };
+  const response = Promise.withResolvers<Stage12Task>();
+  create
+    .mockImplementationOnce(() => {
+      update(saved);
+      return response.promise;
+    })
+    .mockRejectedValueOnce(
+      new ApiError(409, {
+        code: 'idempotency_conflict',
+        message: '幂等键已用于另一项工单计划',
+        retryable: false,
+      }),
+    )
+    .mockResolvedValueOnce(saved);
+  const before = showTasks(api);
+  await user.click(await screen.findByRole('button', { name: '新建工单计划' }));
+  const fillPlan = () => {
+    fireEvent.change(screen.getByLabelText('工单标题'), { target: { value: saved.title } });
+    fireEvent.change(screen.getByLabelText('工单说明'), { target: { value: saved.description } });
+  };
+  fillPlan();
+  await user.click(screen.getByRole('button', { name: '生成工单计划' }));
+  const original = create.mock.calls[0];
+  expect(sessionStorage.getItem(`stage12:task:create:${workspaceId}`)).toBe(original?.[1]);
+  before.unmount();
+  response.resolve(saved);
+
+  const other = render(<TaskCenter active api={api} workspaceId="another" changeToken={vi.fn()} />);
+  expect(await screen.findByRole('button', { name: '新建工单计划' })).toBeTruthy();
+  other.unmount();
+
+  const restored = showTasks(api);
+  await user.click(await screen.findByRole('button', { name: '继续提交工单计划' }));
+  expect(screen.getByLabelText<HTMLInputElement>('工单标题').value).toBe('');
+  expect(screen.getByLabelText<HTMLTextAreaElement>('工单说明').value).toBe('');
+  fillPlan();
+  await user.click(screen.getByRole('radio', { name: '首次超时' }));
+  await user.click(screen.getByRole('button', { name: '继续提交原计划' }));
+  expect(
+    await screen.findByText('填写内容与原计划不一致，请核对标题、说明和演示模式。'),
+  ).toBeTruthy();
+  expect(create.mock.calls[1]?.[1]).toBe(original?.[1]);
+  await user.click(screen.getByRole('radio', { name: '正常' }));
+  await user.click(screen.getByRole('button', { name: '继续提交原计划' }));
+  expect(await screen.findByRole('heading', { name: saved.title })).toBeTruthy();
+  expect(create.mock.calls[2]?.slice(0, 2)).toEqual(original?.slice(0, 2));
+  expect(sessionStorage.getItem(`stage12:task:create:${workspaceId}`)).toBeNull();
+  restored.unmount();
+
+  showTasks(api);
+  await user.click(await screen.findByRole('button', { name: '新建工单计划' }));
+  fillPlan();
+  await user.click(screen.getByRole('button', { name: '生成工单计划' }));
+  expect(create.mock.calls[3]?.[0]).toEqual(original?.[0]);
+  expect(create.mock.calls[3]?.[1]).not.toBe(original?.[1]);
 });
 
 it('死信补救复用失败执行号和请求键，并保留旧执行记录', async () => {

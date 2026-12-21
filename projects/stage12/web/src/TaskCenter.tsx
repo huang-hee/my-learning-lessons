@@ -79,7 +79,7 @@ export function TaskCenter({
   const [selected, setSelected] = useState('');
   const [initial, setInitial] = useState<Stage12Task>();
   const [creating, setCreating] = useState(false);
-  const action = useTaskAction(api);
+  const action = useTaskAction(api, workspaceId);
   const { listing, error, refresh, upsert } = useTaskListing(
     api,
     workspaceId,
@@ -90,6 +90,8 @@ export function TaskCenter({
   const canApprove = listing?.canApprove ?? false;
   const empty = listing?.tasks.length === 0 && !selected && !creating;
   const screen = creating ? 'form' : selected ? 'detail' : 'list';
+  const continuing = Boolean(action.createKey);
+  const createLabel = continuing ? '继续提交工单计划' : '新建工单计划';
 
   function transition(runId = '', seed?: Stage12Task) {
     setCreating(false);
@@ -140,7 +142,7 @@ export function TaskCenter({
               disabled={!canWrite || action.busy || creating}
               onClick={begin}
             >
-              {failure?.retryable ? '继续提交工单计划' : '新建工单计划'}
+              {createLabel}
             </button>
             {!canWrite && !canApprove && <span className="badge task-readonly">只读工作区</span>}
           </>
@@ -164,6 +166,15 @@ export function TaskCenter({
       {listing && error !== undefined && !creating && !selected && (
         <TaskReadFailure error={error} title="暂时无法刷新任务列表" refresh={refresh} />
       )}
+      {screen === 'list' && continuing && canWrite && (
+        <section className="task-notice" data-tone="warning">
+          <strong>上次提交尚未确认</strong>
+          <p>请先核对任务列表。已找到原计划时可以结束恢复，以后可再新建计划。</p>
+          <button type="button" disabled={action.busy} onClick={action.finishCreateRecovery}>
+            结束恢复
+          </button>
+        </section>
+      )}
       {empty && (
         <section className="panel task-placeholder task-empty">
           <h2>暂无任务</h2>
@@ -172,7 +183,7 @@ export function TaskCenter({
               <p className="muted">提交计划 → 人工审批 → 查看执行记录</p>
               <p className="muted">示例工单「上海住宿超标复核」</p>
               <button type="button" className="primary" onClick={begin}>
-                {failure?.retryable ? '继续提交工单计划' : '新建工单计划'}
+                {createLabel}
               </button>
             </>
           ) : (
@@ -208,11 +219,15 @@ export function TaskCenter({
                 workspaceId={workspaceId}
                 canWrite={canWrite}
                 busy={action.busy}
+                continuing={continuing}
                 failure={failure}
                 submit={(body) =>
-                  void action.perform({ kind: 'create', body, key: crypto.randomUUID() }, created)
+                  void action.perform(
+                    { kind: 'create', body, key: action.createKey ?? crypto.randomUUID() },
+                    created,
+                  )
                 }
-                retry={() => failure && void action.perform(failure.command, created)}
+                retry={() => canWrite && failure && void action.perform(failure.command, created)}
                 clearError={() => action.clear('')}
                 back={() => transition(selected)}
                 changeToken={changeToken}

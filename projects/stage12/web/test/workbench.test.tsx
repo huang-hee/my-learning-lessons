@@ -68,6 +68,9 @@ function simulatedGateway() {
   let createAttempts = 0;
   let rateLimit = false;
   let deny = false;
+  let sessionExists = false;
+  let loseSessionResponse = false;
+  let failHistoryRead = false;
   vi.stubGlobal('WebSocket', SocketStub);
   vi.stubGlobal(
     'fetch',
@@ -86,14 +89,24 @@ function simulatedGateway() {
         if (deny) return Response.json({}, { status: 401 });
         return Response.json({ workspaces: [{ id: 'workspace', name: '运营中心' }] });
       }
-      if (path === '/v1/sessions')
-        return method === 'POST'
-          ? Response.json({ session }, { status: 201 })
-          : Response.json({ sessions: [] });
+      if (path === '/v1/sessions') {
+        if (method !== 'POST') return Response.json({ sessions: sessionExists ? [session] : [] });
+        sessionExists = true;
+        if (loseSessionResponse) {
+          loseSessionResponse = false;
+          throw new Error('回包丢失');
+        }
+        return Response.json({ session }, { status: 201 });
+      }
       if (path === '/v1/tickets')
         return Response.json({ ticket: 'ticket', expires_at: createdAt }, { status: 201 });
-      if (path === '/v1/runs' && method === 'GET')
+      if (path === '/v1/runs' && method === 'GET') {
+        if (failHistoryRead) {
+          failHistoryRead = false;
+          return Response.json({}, { status: 503 });
+        }
         return Response.json({ runs: [run, second].filter(Boolean) });
+      }
       if (path === '/v1/runs' && method === 'POST') {
         if (++createAttempts === 1 && rateLimit)
           return Response.json({}, { status: 429, headers: { 'Retry-After': '0' } });
@@ -174,6 +187,21 @@ function simulatedGateway() {
     },
     deny: () => {
       deny = true;
+    },
+    loseSessionResponse: () => {
+      loseSessionResponse = true;
+    },
+    failReadOfExistingRun: () => {
+      sessionExists = true;
+      run = {
+        id: 'r1',
+        sessionId: 's1',
+        input: title,
+        status: 'waiting_approval',
+        lastSeq: 3,
+        createdAt,
+      };
+      failHistoryRead = true;
     },
   };
 }
@@ -263,6 +291,54 @@ it('一键差旅遇到 429 时保留会话和同一个运行幂等键', async ()
   expect(screen.getByRole('option', { name: /已完成.*请核对上海差旅/ })).toBeTruthy();
   expect(screen.getByRole('heading', { name: '任务内容' })).toBeTruthy();
   expect(screen.queryByRole('heading', { name: '已取消' })).toBeNull();
+});
+
+it('新建会话回包丢失后沿用原键，新建另一条同名会话时换键', async () => {
+  const gateway = simulatedGateway();
+  gateway.loseSessionResponse();
+  const user = userEvent.setup();
+  render(<App initialToken="test-key" />);
+
+  await user.click(await screen.findByRole('button', { name: '新建会话' }));
+  await user.click(screen.getByRole('button', { name: '创建会话' }));
+  await user.click(await screen.findByRole('button', { name: '重试' }));
+  await screen.findByRole('button', { name: '发起运行' });
+
+  gateway.loseSessionResponse();
+  await user.click(screen.getByRole('button', { name: '会话与运行' }));
+  await user.click(screen.getByRole('button', { name: '新建会话' }));
+  await user.click(screen.getByRole('button', { name: '创建会话' }));
+  await screen.findByRole('button', { name: '重试' });
+
+  await user.click(screen.getByRole('button', { name: '会话与运行' }));
+  await user.click(screen.getByRole('button', { name: '新建会话' }));
+  await user.click(screen.getByRole('button', { name: '创建会话' }));
+  await screen.findByRole('button', { name: '发起运行' });
+
+  const requests = gateway.requests.filter(
+    ({ path, method }) => path === '/v1/sessions' && method === 'POST',
+  );
+  expect(requests).toHaveLength(4);
+  expect(requests[0]?.key).toBeTruthy();
+  expect(requests[1]?.key).toBe(requests[0]?.key);
+  expect(requests[2]?.key).not.toBe(requests[0]?.key);
+  expect(requests[3]?.key).not.toBe(requests[2]?.key);
+});
+
+it('会话历史读取失败时不出现空白发起表单，重试后展示原运行', async () => {
+  const gateway = simulatedGateway();
+  gateway.failReadOfExistingRun();
+  const user = userEvent.setup();
+  render(<App initialToken="test-key" />);
+
+  await user.click(await screen.findByRole('button', { name: /打开会话/ }));
+  expect(await screen.findByText('无法加载运行记录。')).toBeTruthy();
+  expect(screen.queryByRole('textbox', { name: '任务内容' })).toBeNull();
+  const recent = screen.getByRole('navigation', { name: '最近会话' });
+  await user.click(within(recent).getByRole('button', { name: /上海差旅费用核对/ }));
+  await user.click(screen.getByRole('button', { name: '重试' }));
+  expect(await screen.findByRole('button', { name: '批准保存笔记' })).toBeTruthy();
+  expect(screen.queryByText('无法加载运行记录。')).toBeNull();
 });
 
 it('手工凭据无效时可返回重新连接表单', async () => {

@@ -10,6 +10,7 @@ export const travelTitle = '上海差旅费用核对';
 export const travelInput = '请核对上海差旅住宿费，并保存核对笔记。';
 
 type Failure = { error: unknown; retry: () => void; retryAt: number };
+type RunsStatus = { status: 'loading' | 'loaded' } | { status: 'failed'; failure: Failure };
 type Page =
   | 'list'
   | 'new'
@@ -32,6 +33,12 @@ function mergeRuns(previous: Run[], incoming: Run[]) {
   );
 }
 
+function recoverableFailure(error: unknown, retry: () => void): Failure {
+  const seconds =
+    error instanceof ApiError && error.status === 429 ? (error.retryAfterSeconds ?? 1) : 0;
+  return { error, retry, retryAt: Date.now() + seconds * 1000 };
+}
+
 export function useWorkbench(token: string) {
   const api = useMemo(() => createApi(token), [token]);
   const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null);
@@ -42,7 +49,7 @@ export function useWorkbench(token: string) {
   const [sessionId, setSessionId] = useState('');
   const [runId, setRunId] = useState('');
   const [page, setPage] = useState<Page>('list');
-  const [runsLoaded, setRunsLoaded] = useState(false);
+  const [runsStatus, setRunsStatus] = useState<RunsStatus>({ status: 'loading' });
   const [gettingWorkspaces, setGettingWorkspaces] = useState(true);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -52,12 +59,11 @@ export function useWorkbench(token: string) {
   });
   const clientRef = useRef<WorkbenchConnection | null>(null);
   const locked = useRef(false);
+  const sessionKeys = useRef(new Map<string, { title: string; idempotencyKey: string }>());
   const keys = useRef(new Map<string, string>());
 
   const report = useCallback((error: unknown, retry: () => void) => {
-    const seconds =
-      error instanceof ApiError && error.status === 429 ? (error.retryAfterSeconds ?? 1) : 0;
-    setFailure({ error, retry, retryAt: Date.now() + seconds * 1000 });
+    setFailure(recoverableFailure(error, retry));
   }, []);
 
   useEffect(() => {
@@ -108,18 +114,20 @@ export function useWorkbench(token: string) {
     if (!sessionId) return;
     const controller = new AbortController();
     async function load() {
+      setRunsStatus({ status: 'loading' });
       try {
         const list = await api.listRuns(sessionId, controller.signal);
-        if (!controller.signal.aborted) setRuns((previous) => mergeRuns(previous, list));
+        if (controller.signal.aborted) return;
+        setRuns((previous) => mergeRuns(previous, list));
+        setRunsStatus({ status: 'loaded' });
       } catch (error) {
-        if (!controller.signal.aborted) report(error, () => void load());
-      } finally {
-        if (!controller.signal.aborted) setRunsLoaded(true);
+        if (controller.signal.aborted) return;
+        setRunsStatus({ status: 'failed', failure: recoverableFailure(error, () => void load()) });
       }
     }
     void load();
     return () => controller.abort();
-  }, [api, report, sessionId]);
+  }, [api, sessionId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -186,7 +194,7 @@ export function useWorkbench(token: string) {
   }, [api, sessionId, watchedIds]);
 
   function selectSession(id: string, next: Page = 'run') {
-    if (id !== sessionId) setRunsLoaded(false);
+    if (id !== sessionId) setRunsStatus({ status: 'loading' });
     setSessionId(id);
     setRunId('');
     setPage(next);
@@ -208,8 +216,14 @@ export function useWorkbench(token: string) {
     }
   }
 
-  async function addSession(title: string, select = true) {
-    const created = await api.createSession(workspaceId, title);
+  async function addSession(title: string, purpose: string, select = true) {
+    const key = JSON.stringify([workspaceId, purpose]);
+    const previous = sessionKeys.current.get(key);
+    const idempotencyKey =
+      previous?.title === title ? previous.idempotencyKey : crypto.randomUUID();
+    sessionKeys.current.set(key, { title, idempotencyKey });
+    const created = await api.createSession(workspaceId, title, undefined, idempotencyKey);
+    sessionKeys.current.delete(key);
     setLoadedSessions((current) => ({
       ...current,
       [workspaceId]: [
@@ -244,16 +258,19 @@ export function useWorkbench(token: string) {
     }
   }
 
+  const incident =
+    failure ?? (page === 'run' && runsStatus.status === 'failed' ? runsStatus.failure : null);
+
   function retry() {
-    if (!failure || Date.now() < failure.retryAt) return;
-    setFailure(null);
-    failure.retry();
+    if (!incident || Date.now() < incident.retryAt) return;
+    if (failure) setFailure(null);
+    incident.retry();
   }
 
   function startTravel() {
     let id = sessionId;
     void perform(async () => {
-      if (!id) id = (await addSession(travelTitle)).id;
+      if (!id) id = (await addSession(travelTitle, 'travel')).id;
       await send(id, withTravelScenario(travelInput));
     });
   }
@@ -265,11 +282,11 @@ export function useWorkbench(token: string) {
     void perform(async () => {
       let id = knowledgeSessions.current.get(key);
       if (!id) {
-        id = (await addSession(input.title, false)).id;
+        id = (await addSession(input.title, `knowledge:${input.answerId}`, false)).id;
         knowledgeSessions.current.set(key, id);
       }
       await send(id, input);
-      setRunsLoaded(false);
+      setRunsStatus({ status: 'loading' });
       setSessionId(id);
       knowledgeSessions.current.delete(key);
     });
@@ -285,17 +302,21 @@ export function useWorkbench(token: string) {
     run,
     page,
     busy,
-    failure,
+    failure: incident,
     connection,
     gettingWorkspaces,
     sessionsLoading,
-    runsLoaded,
+    runsStatus: runsStatus.status,
     events: run ? (eventsByRun[run.id] ?? []) : [],
     clearFailure: () => setFailure(null),
     reconnect: () => clientRef.current?.reconnect(),
     retry,
     setPage,
     selectSession,
+    openNewSession: () => {
+      sessionKeys.current.delete(JSON.stringify([workspaceId, 'manual']));
+      selectSession('', 'new');
+    },
     selectWorkspace(id: string) {
       setWorkspaceId(id);
       selectSession('', 'list');
@@ -307,7 +328,7 @@ export function useWorkbench(token: string) {
     },
     createSession: (title: string) =>
       void perform(async () => {
-        await addSession(title);
+        await addSession(title, 'manual');
       }),
     startTravel,
     startKnowledgeRun,

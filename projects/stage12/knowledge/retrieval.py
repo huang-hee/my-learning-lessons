@@ -86,10 +86,18 @@ _DOCUMENT_STATUS = re.compile(
     rf"[(\[]\s*(?:{_STATUS_LABELS})\s*(?:[,;:][^)\]]*)?[)\]]|"
     rf"(?:{_STATUS_LABELS})\s*$|^(?:{_STATUS_LABELS})\s*:"
 )
+_PRIOR_RULE = (
+    r"(?:(?:上述|以上|上面的)(?:条款|规定|标准|上限|限额|调整|金额)?|"
+    r"前款|本(?:条款|条)|该(?:条款|条|规定|标准|上限|限额|调整|金额))"
+)
+_SUPERSEDED_OR_DRAFT = r"(?:(?:已经|已)被[^。，,；;]+(?:替代|取代)|仅供(?:讨论|征求意见))"
 _BACKWARD_NOTICE = re.compile(
-    r"^\s*(?:(?:上述|以上)(?:条款|规定|标准|上限|限额|调整)?|"
-    r"前款|本(?:条款|条)|该(?:条款|条|规定|标准|上限|限额|调整))?\s*"
-    rf"(?:{_INACTIVE})\s*(?:[,，;；。.!！]|$)"
+    rf"^\s*{_PRIOR_RULE}?\s*(?:{_INACTIVE}|{_SUPERSEDED_OR_DRAFT})"
+    r"\s*(?:[,，;；。.!！]|$)"
+)
+_AMOUNT_NOTICE = re.compile(
+    rf"{_AMOUNT.pattern}\s*[,，;；]?\s*{_PRIOR_RULE}?\s*{_SUPERSEDED_OR_DRAFT}"
+    r"\s*(?:[,，;；。.!！]|$)"
 )
 _CAP_GLUE = re.compile(
     r"\s*(?:金额|标准)?\s*(?:维持为|调整为|规定为|设为|定为|限制为|为|是|按|仍为)?\s*[:：]?\s*"
@@ -245,6 +253,7 @@ def _find_evidence(query: _Question, chunk: Chunk, next_sentence: str) -> list[_
             or _UNRESOLVED.search(body)
             or _NON_CURRENT.search(body)
             or _HISTORICAL.search(body)
+            or _AMOUNT_NOTICE.search(body)
         ):
             continue
         following = next_sentence

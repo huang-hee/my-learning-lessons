@@ -54,6 +54,7 @@ function fixture() {
     failNextCreate: false,
     failNextDecision: false,
     failNextDispatch: false,
+    rejectDispatchCancellation: false,
     deferAuthorization: false,
     invalidPlan: false,
     failNextRetry: false,
@@ -185,6 +186,14 @@ function fixture() {
     }),
     get: vi.fn<RunnerApi['get']>(() => Promise.resolve(structuredClone(activeJob()))),
     cancel: vi.fn<RunnerApi['cancel']>(() => {
+      setJobStatus('cancelled');
+      return Promise.resolve(structuredClone(activeJob()));
+    }),
+    cancelDispatch: vi.fn<RunnerApi['cancelDispatch']>(() => {
+      if (approvals.rejectDispatchCancellation)
+        throw new BffError(503, 'upstream_unavailable', 'Go 暂时不可用', true);
+      if (!job) return Promise.resolve(null);
+      if (job.status === 'succeeded') throw new BffError(409, 'invalid_request', '工单已创建');
       setJobStatus('cancelled');
       return Promise.resolve(structuredClone(activeJob()));
     }),
@@ -435,22 +444,28 @@ it('只重试当前死信执行，丢响应后沿用原键，保留旧执行并�
   expect((await app.current()).status).toBe('cancelled');
 });
 
-it('Go HTTP 客户端转发可信上下文和固定幂等键，并保留拒绝原因', async () => {
+it('Go HTTP 客户端转发可信上下文，保留重试拒绝和取消结果', async () => {
   const server = createServer((request, response) => {
     void reply().catch((error: unknown) => {
       response.writeHead(500).end(String(error));
     });
 
     async function reply() {
-      expect(request.url).toBe('/v1/jobs/run-ticket/retry');
       expect(request.headers['x-task-token']).toBe(token);
-      expect(request.headers['idempotency-key']).toMatch(/^[a-f0-9]{64}$/);
       expect(
         JSON.parse(Buffer.from(String(request.headers['x-edge-context']), 'base64url').toString()),
       ).toMatchObject({ ...identity, runId: 'run-ticket' });
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk as Buffer);
-      expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({
+      const body: unknown = JSON.parse(Buffer.concat(chunks).toString());
+      if (request.url === '/v1/jobs/run-ticket/cancel-dispatch') {
+        expect(body).toEqual({ workspaceId: 'ws' });
+        response.writeHead(204).end();
+        return;
+      }
+      expect(request.url).toBe('/v1/jobs/run-ticket/retry');
+      expect(request.headers['idempotency-key']).toMatch(/^[a-f0-9]{64}$/);
+      expect(body).toEqual({
         executionId: 'execution-1',
         workspaceId: 'ws',
       });
@@ -466,13 +481,20 @@ it('Go HTTP 客户端转发可信上下文和固定幂等键，并保留拒绝�
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Go 测试服务未绑定端口');
   const runner = createRunnerApi({ url: `http://127.0.0.1:${address.port}`, internalToken: token });
+  const ref = {
+    context: identity,
+    workspaceId: 'ws',
+    runId: 'run-ticket',
+    traceId: '1'.repeat(32),
+  };
   await expect(
-    runner.retry(
-      { context: identity, workspaceId: 'ws', runId: 'run-ticket', traceId: '1'.repeat(32) },
-      'execution-1',
-      `${'a'.repeat(127)} ${'b'.repeat(127)}`,
-    ),
-  ).rejects.toMatchObject({ status: 429, code: 'rate_limited', retryable: false });
+    runner.retry(ref, 'execution-1', `${'a'.repeat(127)} ${'b'.repeat(127)}`),
+  ).rejects.toMatchObject({
+    status: 429,
+    code: 'rate_limited',
+    retryable: false,
+  });
+  await expect(runner.cancelDispatch(ref)).resolves.toBeNull();
 });
 
 it('临时队列满时退避，审批已经确认，可在 Go 接单之前取消', async () => {
@@ -492,6 +514,57 @@ it('临时队列满时退避，审批已经确认，可在 Go 接单之前取消
   expect((await app.request(`${app.taskUrl}/cancel`, {})).status).toBe(200);
   expect((await app.current()).status).toBe('cancelled');
   expect(fakes.runner.cancel).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('派发结果未知时恢复取消，Go 已接单=%s', async (created) => {
+  const fakes = fixture();
+  const unavailable = new BffError(503, 'upstream_unavailable', 'Go 暂时不可用', true);
+  if (created) fakes.approvals.failNextDispatch = true;
+  else fakes.approvals.rejectDispatch = unavailable;
+  fakes.approvals.rejectDispatchCancellation = true;
+
+  const temp = await mkdtemp(join(tmpdir(), 'stage12-cancel-dispatch-'));
+  cleanups.push(() => rm(temp, { recursive: true, force: true }));
+  const path = join(temp, 'bff.sqlite');
+  const app = await start(fakes, path);
+  expect((await app.create()).status).toBe(201);
+  await waitStatus(app, 'waiting_approval');
+  expect((await app.request(`${app.taskUrl}/decision`, { decision: 'approve' })).status).toBe(200);
+  expect(await app.current()).toMatchObject({ status: 'planning', jobId: null });
+
+  fakes.approvals.rejectDispatch = unavailable;
+  expect((await app.request(`${app.taskUrl}/cancel`, {})).status).toBe(503);
+  await app.close();
+  expect(fakes.runner.create).toHaveBeenCalledTimes(1);
+
+  fakes.approvals.rejectDispatch = null;
+  fakes.approvals.rejectDispatchCancellation = false;
+  const reopened = await start(fakes, path);
+  await waitStatus(reopened, 'cancelled');
+  expect(await reopened.current()).toMatchObject({
+    jobId: created ? 'job-1' : null,
+    ticketId: null,
+    executions: created ? [{ executionId: 'execution-1', status: 'cancelled' }] : [],
+  });
+  expect((await reopened.request(`${reopened.taskUrl}/cancel`, {})).status).toBe(200);
+  expect(fakes.runner.create).toHaveBeenCalledTimes(1);
+  expect(fakes.runner.cancel).not.toHaveBeenCalled();
+  expect(fakes.runner.cancelDispatch).toHaveBeenCalledTimes(2);
+});
+
+it('派发响应丢失而 Go 已完成时，取消返回冲突并读回原工单', async () => {
+  const fakes = fixture();
+  fakes.approvals.failNextDispatch = true;
+  const app = await start(fakes);
+  expect((await app.create()).status).toBe(201);
+  await waitStatus(app, 'waiting_approval');
+  expect((await app.request(`${app.taskUrl}/decision`, { decision: 'approve' })).status).toBe(200);
+  fakes.setJobStatus('succeeded');
+
+  expect((await app.request(`${app.taskUrl}/cancel`, {})).status).toBe(409);
+  expect(await app.current()).toMatchObject({ status: 'succeeded', ticketId: 'ticket-local' });
+  expect(fakes.runner.create).toHaveBeenCalledTimes(1);
+  expect(fakes.runner.get).toHaveBeenCalledTimes(1);
 });
 
 it('Go 确认历史容量已满后结束派发，永久重试错误允许换键重试', async () => {

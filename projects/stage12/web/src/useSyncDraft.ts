@@ -5,7 +5,7 @@ import type { SyncApi } from './api';
 import { DraftChangedError, draftKey, updateDraft } from './syncDraftStorage';
 import type { DraftScope, LocalDraft } from './syncDraftStorage';
 
-type Operation = 'pull' | 'save' | 'sync' | 'conflict' | 'resolve' | 'export';
+type Operation = 'pull' | 'audit' | 'save' | 'sync' | 'conflict' | 'resolve' | 'export';
 type DraftFailure = { kind: Operation | 'storage'; access?: number; changed?: boolean };
 type Outcome = 'saved' | 'synced' | 'accepted' | 'merged' | 'exported';
 
@@ -107,9 +107,9 @@ export function useSyncDraft(api: SyncApi, scope: DraftScope, native: boolean, o
     return result;
   }
 
-  function pull() {
+  function pull(kind: 'pull' | 'audit' = 'pull') {
     if (offline) return;
-    return run('pull', async (signal) => {
+    return run(kind, async (signal) => {
       const note = await getNote(signal);
       setRemote((current) => (!current || note.version >= current.version ? note : current));
       try {

@@ -1,6 +1,8 @@
 package com.mll.enterprise;
 
 import static org.junit.jupiter.api.Assertions.*;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -17,7 +19,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 class EnterpriseContractTest {
-  private static final int PORT = 4030;
   private static final HttpClient CLIENT = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
   private static Process server;
   private static String base;
@@ -26,17 +27,25 @@ class EnterpriseContractTest {
   static void startServer() throws Exception {
     String classes = System.getProperty("solutionClasses");
     assertNotNull(classes, "判题必须先编译 solution 并传入 solutionClasses");
+    int port;
+    try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      port = socket.getLocalPort();
+    }
     ProcessBuilder builder = new ProcessBuilder("java", "-cp", classes, "com.mll.enterprise.Main");
     builder.redirectErrorStream(true);
     builder.environment().put("HOST", "127.0.0.1");
-    builder.environment().put("PORT", Integer.toString(PORT));
+    builder.environment().put("PORT", Integer.toString(port));
     server = builder.start();
-    base = "http://127.0.0.1:" + PORT;
-    for (int i = 0; i < 40; i++) {
-      try { if (request("GET", "/healthz", null).statusCode() == 200) return; }
-      catch (Exception ignored) { Thread.sleep(50); }
+    base = "http://127.0.0.1:" + port;
+    for (int i = 0; i < 40 && server.isAlive(); i++) {
+      try {
+        if (request("GET", "/healthz", null).statusCode() == 200 && server.isAlive()) return;
+      } catch (java.io.IOException ignored) {
+        // 服务可能还在启动。
+      }
+      Thread.sleep(50);
     }
-    org.junit.jupiter.api.Assumptions.assumeTrue(false, "企业集成服务未能启动");
+    fail("企业集成服务未能启动");
   }
 
   @AfterAll
