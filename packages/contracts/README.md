@@ -1,11 +1,11 @@
 # Stage 12 公共契约
 
-工作台通过 Rust Edge 访问工作区、会话、运行、审批和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
+工作台通过 Rust Edge 访问工作区、会话、知识库、运行、审批和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
 
 | 文件 | 用途 |
 | --- | --- |
 | [`openapi.yaml`](./openapi.yaml) | 对外 HTTP 路径、权限、状态码、响应头、响应体和 WebSocket 握手 |
-| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封和公共幂等记录 |
+| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录、知识文档和运行计划 |
 | [`src/index.ts`](./src/index.ts) | `@mll/contracts` 对应的 TypeScript 静态类型 |
 | [实时网关帧 Schema](../../projects/realtime-gateway/spec/schemas/) | WebSocket 的客户端和服务端消息，以及复用的换票响应 |
 
@@ -19,10 +19,10 @@
 | `runs:read` | `GET /v1/sessions?workspaceId=…` | `200 { sessions }`，按创建顺序 |
 | `runs:write` | `POST /v1/sessions` | 发送 `{ workspaceId, title }`，得到 `201 { session }` |
 | `runs:read` | `GET /v1/runs?sessionId=…` 和 `GET /v1/runs/{runId}` | `200 { runs }` 或 `200 { run }` |
-| `runs:write` | `POST /v1/runs` | 带 `Idempotency-Key` 发送 `{ sessionId, input }`，新建为 `201 { run }`，重放为 `200 { run }` |
+| `runs:write`，知识运行和重放还需 `runs:read` | `POST /v1/runs` | 带 `Idempotency-Key` 发送 `{ sessionId, input }` 或 `{ sessionId, knowledge: { answerId, title } }`，新建为 `201 { run }`，重放为 `200 { run }` |
 | `runs:read` | `GET /v1/runs/{runId}/events?after=0` | `200 { events }`，一页 JSON 历史 |
-| `runs:write` | `POST /v1/runs/{runId}/cancel` | 可发送 `{}`，得到 `200 { run }` |
-| `approvals:write` | `POST /v1/runs/{runId}/approvals/{callId}` | 发送 `{"decision":"approve"}` 或 `{"decision":"reject"}`，得到 `200 { run }` |
+| `runs:write`，知识运行还需 `runs:read` | `POST /v1/runs/{runId}/cancel` | 可发送 `{}`，得到 `200 { run }` |
+| `approvals:write`，知识运行还需 `runs:read` | `POST /v1/runs/{runId}/approvals/{callId}` | 发送 `{"decision":"approve"}` 或 `{"decision":"reject"}`，得到 `200 { run }` |
 | `runs:read` | `POST /v1/tickets` | 可发送 `{}`，得到 `201 { ticket, expires_at }` |
 | 一次性票据 | `GET /v1/ws?ticket=…` | HTTP `101`，升级后交换 JSON 文本帧 |
 
@@ -38,9 +38,30 @@ Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjec
 
 每次创建请求携带一条 `Idempotency-Key`。键长为 1～255 个字符，只能使用空格和 ASCII 可见字符（32–126），且至少包含一个可见字符。
 
-当创建运行的响应丢失时，用原来的 `Idempotency-Key`、`sessionId` 和 `input` 重试。同一租户内，每个主体有独立的键空间。同一主体使用同一个键改动会话或输入会收到 `409 idempotency_conflict`。会话里有另一笔结果待确认的创建时，返回 `409 invalid_request`，`details.reason` 为 `run_creation_pending`。用那一笔原请求的键和内容恢复。
+当创建运行的响应丢失时，用原来的 `Idempotency-Key`、`sessionId` 和请求内容重试。同一租户内，每个主体有独立的键空间。同一主体使用同一个键改动会话或输入会收到 `409 idempotency_conflict`。会话里有另一笔结果待确认的创建时，返回 `409 invalid_request`，`details.reason` 为 `run_creation_pending`。用那一笔原请求的键和内容恢复。
 
-公共的 [幂等记录 Schema](./src/schemas/idempotency.schema.json) 描述以 `(tenantId, idempotencyKey)` 为复合键、以 `requestHash` 判断请求是否相同的模型。G2 工作台的创建请求通过 HTTP 头传键，BFF 按租户、主体和键定位记录，再比较会话和输入。
+公共的 [幂等记录 Schema](./src/schemas/idempotency.schema.json) 描述以 `(tenantId, idempotencyKey)` 为复合键、以 `requestHash` 判断请求是否相同的模型。工作台的创建请求通过 HTTP 头传键，BFF 按租户、主体和键定位记录，再比较会话和输入。
+
+## 知识库与运行计划
+
+| 权限 | 端点 | 请求及成功响应 |
+| --- | --- | --- |
+| `runs:read` | `GET /v1/knowledge/documents?workspaceId=…` | `200 { documents, canWrite }`。`canWrite` 表示当前身份是否具备 `runs:write` |
+| `runs:write` | `POST /v1/knowledge/documents` | 提交 `{ workspaceId, title, text }`，得到 `201 { document }` |
+| `runs:read` | `GET /v1/knowledge/documents/{sourceId}?workspaceId=…&version=…` | `200 { sourceId, title, version, text }`，读取指定版本的完整原文 |
+| `runs:write` | `POST /v1/knowledge/documents/{sourceId}/rollback` | 提交 `{ workspaceId, version }`，得到 `200 { document }`，将该版本设为当前版本 |
+| `runs:read` | `POST /v1/knowledge/search` | 提交 `{ workspaceId, question }`，得到 `200 { answerId, question, status, answer, citations }` |
+| `runs:read` | `POST /v1/knowledge/plans` | 提交 `{ workspaceId, answerId, title }`，得到 `200 { plan }`，预览期间没有工具副作用 |
+
+文档归属于当前身份的工作区。同标题的新原文生成新版本。提交当前版本相同的原文可安全重试，仍返回 `201`。标题和问题分别去掉首尾空白后最多 80 和 300 个 Unicode 码点。JSON 请求体最多 64 KiB，其中非空白的原文按 UTF-8 计最多 32000 字节。服务保留原文空白和换行，按纯文本或 Markdown 存储。回滚保留全部历史版本。读取、回滚或预览时，未知资源和越权资源均返回 `404 not_found`。未配置知识服务时，知识接口返回 `503 upstream_unavailable`。
+
+工作区的文档版本目录达到 8 MiB 响应容量上限时，再导入会使目录超限的新版本返回 `422 invalid_request`，`details.field` 为 `workspaceId`。已有版本及当前版本保持原样。
+
+检索使用工作区内的当前版本。`status: "answered"` 带 `answerId` 和至少一条引用，`status: "refused"` 的 `answerId` 为 `null`，`citations` 为空。每条引用包含 `sourceId`、`title`、`version`、`chunkId`、`start`、`end` 和 `quote`。按 `sourceId` 和 `version` 读回原文后，使用 `Array.from(text).slice(start, end).join('')` 得到 `quote`。例如含 `🧳` 的原文中，该字符占一个码点，直接对 JavaScript 字符串使用 `.slice(start, end)` 会按 UTF-16 单元切分。
+
+计划中的 `tool` 为 `save_note`。服务端根据 `answerId` 对应的回答快照生成 `arguments.content` 和 `citations`，客户端可编辑 `arguments.title`。回滚后，已保存的回答仍引用检索时的版本。用 `POST /v1/runs` 提交 `knowledge: { answerId, title }` 时，BFF 根据会话所属的工作区重新生成计划。审批通过后才写笔记。创建和查询返回的 `run.input` 是可读问题，`run.knowledgePlan` 保留生成的计划。历史和实时订阅沿用原事件格式。
+
+[知识 Schema](./src/schemas/knowledge.schema.json) 的 `$defs` 可独立用于验证，例如 `knowledge.schema.json#/$defs/SearchResult`。应用层另行验证 UTF-8 字节数、资源归属、版本和引用切片。
 
 ## 历史与实时订阅
 
@@ -63,4 +84,5 @@ HTTP 历史使用 `Stage12EventEnvelope`，投影上游的 `type`、`seq`、`at`
 - TypeScript 客户端可从 `@mll/contracts` 导入公共类型。用 OpenAPI 中的接口 Schema 对照字段，接收外部 JSON 时另外做运行时校验。
 - Rust、Node、Python、Go 和 Java 都从同一份 OpenAPI 3.1 读取 HTTP 定义。按响应状态和媒体类型取 Schema，用支持 Draft 2020-12 的校验器检查实际 JSON。把 `seq`、`lastSeq` 和 `after` 作为整数处理，最大值为 `9007199254740991`。
 - 从 `openapi.yaml` 的文件位置解析相对 `$ref`。单独分发规格时，可保留 `packages/contracts/` 与 `projects/realtime-gateway/spec/schemas/` 的相对目录，或先用 OpenAPI 3.1 工具打包引用。单独加载 JSON Schema 时可以按 `$id` 注册本地文件。
+- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 的知识接口示例、引用区间以及运行请求的字段约束。
 - 可用 [工作台联调脚本](../../projects/stage12/check-workbench.mjs) 观察实际 HTTP 响应、票据和订阅帧。

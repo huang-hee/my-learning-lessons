@@ -1,5 +1,6 @@
 import { createAgentClient } from './agent.ts';
 import { createBffApp } from './app.ts';
+import { createKnowledgeApi } from './knowledge.ts';
 
 const host = process.env.HOST ?? '127.0.0.1';
 const port = Number(process.env.PORT ?? '4072');
@@ -9,6 +10,12 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 
 const agentUrl = process.env.AGENT_URL ?? 'http://127.0.0.1:4020';
 const realtimeUrl = process.env.REALTIME_URL ?? 'http://127.0.0.1:4030';
+const knowledgeUrl = process.env.KNOWLEDGE_URL;
+const knowledgeToken = process.env.KNOWLEDGE_INTERNAL_TOKEN;
+const knowledge =
+  knowledgeUrl && knowledgeToken
+    ? createKnowledgeApi({ url: knowledgeUrl, internalToken: knowledgeToken })
+    : undefined;
 const apiKey = required('UPSTREAM_API_KEY');
 const allowedOrigins = (
   process.env.ALLOWED_ORIGINS ?? 'http://localhost:5178,http://127.0.0.1:5178'
@@ -21,6 +28,7 @@ const app = createBffApp({
   databasePath: process.env.DB_PATH ?? 'data/stage12-bff.db',
   internalToken: required('BFF_INTERNAL_TOKEN'),
   agent: createAgentClient({ agentUrl, realtimeUrl, apiKey }),
+  knowledge,
   realtimeUrl,
   apiKey,
   allowedOrigins,

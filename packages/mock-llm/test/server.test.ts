@@ -313,6 +313,149 @@ describe('各场景', () => {
     });
   });
 
+  describe('knowledge-note', () => {
+    const marker = '[[scenario:knowledge-note]] ';
+    const quote = '🕒 周末支持时间为 9 至 18 点。';
+    const start = 5;
+    const end = start + Array.from(quote).length;
+    const citation = {
+      sourceId: 'src_1',
+      title: '值班手册',
+      version: 2,
+      chunkId: 'c-2',
+      start,
+      end,
+      quote,
+    };
+    const plan = {
+      answerId: 'ans_1',
+      question: '周末几点能联系到支持？',
+      tool: 'save_note',
+      arguments: {
+        title: '编辑后的值班标题🕒',
+        content: `${quote}\n\n来源\n- 值班手册（第 2 版，src_1，字符 ${start}–${end}）`,
+      },
+      citations: [citation],
+    };
+    const encode = (value: unknown) =>
+      Buffer.from(JSON.stringify(value), 'utf8').toString('base64url');
+    const requestText = marker + encode(plan);
+    const request = user(requestText);
+
+    it('按计划的最终标题和带出处的正文发出一次 save_note，旧一轮的工具结果不影响新请求', async () => {
+      const history = [
+        user(marker + encode({ ...plan, arguments: { ...plan.arguments, title: '旧标题' } })),
+        assistant,
+        tool({ note_id: 'note_previous' }),
+        { role: 'assistant', content: '知识笔记已保存。' },
+      ];
+      const first = await stream([...history, request]);
+      expect(toolCallsOf(first.chunks).filter((call) => call.id)).toEqual([
+        {
+          index: 0,
+          id: 'call_mock_1_0',
+          type: 'function',
+          function: { name: 'save_note', arguments: '' },
+        },
+      ]);
+      expect(JSON.parse(argumentsOf(first.chunks))).toEqual(plan.arguments);
+      expect(contentOf(first.chunks)).toBe('');
+      expect(finishReasonOf(first.chunks)).toBe('tool_calls');
+
+      const next = await stream([...history, user('下一轮普通输入')]);
+      expect(toolCallsOf(next.chunks)).toEqual([]);
+      expect(contentOf(next.chunks)).toBe(DEFAULT_REPLY);
+    });
+
+    it.each([
+      [tool({ note_id: 'note_1' }), '知识笔记已保存。'],
+      [tool({ error: { code: 'tool_rejected' } }), '审批已拒绝，未保存知识笔记。'],
+      [tool({ error: { code: 'tool_error' } }), '未能确认知识笔记已保存。'],
+      [tool({ note_id: '' }), '未能确认知识笔记已保存。'],
+      [tool({ note_id: 'note_1' }, 'call_mock_1_1'), '未能确认知识笔记已保存。'],
+    ])('根据当前调用的结果给出简短状态回复（%j）', async (result, expected) => {
+      const { chunks } = await stream([request, assistant, result]);
+      expect(contentOf(chunks)).toBe(expected);
+      expect(finishReasonOf(chunks)).toBe('stop');
+      expect(toolCallsOf(chunks)).toEqual([]);
+    });
+
+    it.each([
+      ['标记后缺少计划', marker.trimEnd()],
+      ['混合场景', '[[scenario:tool-approval]] ' + requestText],
+      ['标记前有空格', ' ' + requestText],
+      ['编码有填充', requestText + '='],
+      ['编码含换行', requestText + '\n'],
+      ['编码过长', marker + 'a'.repeat(8000)],
+      ['无效 UTF-8', marker + Buffer.from([0xff]).toString('base64url')],
+      ['无效 JSON', marker + Buffer.from('{').toString('base64url')],
+      [
+        '重复字段',
+        marker +
+          Buffer.from(`{"tool":"calculator",${JSON.stringify(plan).slice(1)}`).toString(
+            'base64url',
+          ),
+      ],
+      ['额外字段', marker + encode({ ...plan, tool_calls: [] })],
+      ['不支持的工具', marker + encode({ ...plan, tool: 'calculator' })],
+      ['无效的回答 ID', marker + encode({ ...plan, answerId: 'bad/id' })],
+      ['空问题', marker + encode({ ...plan, question: '  ' })],
+      ['无效参数对象', marker + encode({ ...plan, arguments: [] })],
+      [
+        '标题过长',
+        marker + encode({ ...plan, arguments: { ...plan.arguments, title: '🕒'.repeat(81) } }),
+      ],
+      [
+        '正文过长',
+        marker + encode({ ...plan, arguments: { ...plan.arguments, content: 'x'.repeat(1000) } }),
+      ],
+      [
+        '标题出现单独代理码位',
+        marker + encode({ ...plan, arguments: { ...plan.arguments, title: '\uD800' } }),
+      ],
+      ['缺少引用', marker + encode({ ...plan, citations: [] })],
+      ['无效的引用版本', marker + encode({ ...plan, citations: [{ ...citation, version: 0 }] })],
+      [
+        '引用区间超过原文上限',
+        marker +
+          encode({
+            ...plan,
+            citations: [{ ...citation, start: 32_000, end: 32_000 + end - start }],
+          }),
+      ],
+      [
+        '引用长度用 UTF-16 单元计数',
+        marker + encode({ ...plan, citations: [{ ...citation, end: start + quote.length }] }),
+      ],
+    ])('拒绝%s，且不返回工具调用', async (_, content) => {
+      const response = await post({ messages: [user(content)], stream: true });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: {
+          message: '知识笔记计划格式不合法',
+          type: 'invalid_request_error',
+          param: null,
+          code: 'invalid_request',
+        },
+      });
+    });
+
+    it('不接受拼接分段内容得到的内部计划', async () => {
+      const response = await post({
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: marker },
+              { type: 'text', text: encode(plan) },
+            ],
+          },
+        ],
+      });
+      expect(response.status).toBe(400);
+    });
+  });
+
   it('multi-tool：第 1、2 步各调用一次 calculator，第 3 步回复', async () => {
     const base = [user('[[scenario:multi-tool]]')];
     expect(argumentsOf((await stream(base)).chunks)).toBe('{"expression":"1+2"}');

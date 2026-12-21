@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { freePort, startStack } from './stack.mjs';
 
@@ -65,21 +66,26 @@ function post(path, body, token, headers) {
   return request(path, { method: 'POST', token, body, headers });
 }
 
-async function createSession(token) {
+async function workspaceIdFor(token) {
   const { workspaces } = await get('/workspaces', token);
   assert.ok(workspaces[0]?.id);
+  return workspaces[0].id;
+}
+
+async function createSession(token) {
+  const workspaceId = await workspaceIdFor(token);
   const { session } = expectStatus(
     await post(
       '/sessions',
       {
-        workspaceId: workspaces[0].id,
+        workspaceId,
         title: '工作台联调',
       },
       token,
     ),
     201,
   );
-  assert.equal(session.workspaceId, workspaces[0].id);
+  assert.equal(session.workspaceId, workspaceId);
   return session;
 }
 
@@ -393,6 +399,305 @@ async function matrix() {
   });
 }
 
+const knowledgeDocuments = '/knowledge/documents';
+const knowledgeTitle = '差旅费用工作台联调资料';
+const knowledgeQuestion = '上海住宿每晚上限是多少？';
+const knowledgeScope = 'runs:read runs:write approvals:write';
+const withWorkspace = (path, workspaceId) => `${path}?workspaceId=${workspaceId}`;
+const sourcePath = (sourceId) => `${knowledgeDocuments}/${sourceId}`;
+const sourceText = (amount) =>
+  `📎 内部资料备忘。\n\n第 4.2 条 上海住宿每晚上限 ${amount} 元。超出部分须补充说明。\n`;
+
+async function knowledgeIdentity() {
+  const claims = { sub: randomUUID(), tenant_id: 'knowledge-workbench' };
+  const token = stack.token({ ...claims, scope: knowledgeScope });
+  return { claims, token, workspaceId: await workspaceIdFor(token) };
+}
+
+async function importKnowledge({ workspaceId, token }, text) {
+  return expectStatus(
+    await post(knowledgeDocuments, { workspaceId, title: knowledgeTitle, text }, token),
+    201,
+  ).document;
+}
+
+async function searchKnowledge({ workspaceId, token }, question = knowledgeQuestion) {
+  return expectStatus(await post('/knowledge/search', { workspaceId, question }, token), 200);
+}
+
+async function previewKnowledge({ workspaceId, token }, answerId, title) {
+  return expectStatus(await post('/knowledge/plans', { workspaceId, answerId, title }, token), 200)
+    .plan;
+}
+
+function createKnowledgeRun(session, token, answerId, title, key = randomUUID()) {
+  return post('/runs', { sessionId: session.id, knowledge: { answerId, title } }, token, {
+    'idempotency-key': key,
+  });
+}
+
+function assertGrounded(answer, document, amount) {
+  assert.equal(answer.status, 'answered');
+  assert.ok(answer.answerId);
+  assert.equal(answer.question, knowledgeQuestion);
+  assert.ok(answer.answer.includes(String(amount)));
+  assert.ok(answer.citations.some(({ quote }) => quote.includes(`${amount} 元`)));
+  const text = sourceText(amount);
+  const characters = Array.from(text);
+  for (const citation of answer.citations) {
+    assert.equal(citation.sourceId, document.sourceId);
+    assert.equal(citation.title, document.title);
+    assert.equal(citation.version, document.activeVersion);
+    assert.ok(citation.chunkId);
+    assert.ok(Number.isInteger(citation.start) && citation.start >= 0);
+    assert.ok(Number.isInteger(citation.end) && citation.end > citation.start);
+    assert.ok(citation.end <= characters.length);
+    assert.equal(characters.slice(citation.start, citation.end).join(''), citation.quote);
+  }
+}
+
+function notesForRun(run) {
+  const db = new DatabaseSync(stack.agentDbPath, { readOnly: true });
+  try {
+    return db.prepare('SELECT id, title, content FROM notes WHERE run_id = ?').all(run.id);
+  } finally {
+    db.close();
+  }
+}
+
+async function knowledgeMatrix() {
+  await check('知识库导入自定义原文可重试，检索引用能按 Unicode 范围回读', async () => {
+    const account = await knowledgeIdentity();
+    const text = sourceText(731);
+    const document = await importKnowledge(account, text);
+    assert.equal(document.activeVersion, 1);
+    assert.equal(document.title, knowledgeTitle);
+    assert.equal(document.versions.length, 1);
+    assert.deepEqual(await importKnowledge(account, text), document);
+    const { token, workspaceId } = account;
+    expectStatus(
+      await post(knowledgeDocuments, { workspaceId, title: knowledgeTitle, text: '' }, token),
+      400,
+    );
+    const listed = await get(withWorkspace(knowledgeDocuments, workspaceId), token);
+    assert.deepEqual(listed, { documents: [document], canWrite: true });
+    const reference = withWorkspace(sourcePath(document.sourceId), workspaceId);
+    assert.deepEqual(await get(reference + '&version=1', token), {
+      sourceId: document.sourceId,
+      title: knowledgeTitle,
+      version: 1,
+      text,
+    });
+    expectStatus(await request(reference, { token }), 400);
+    const answer = await searchKnowledge(account);
+    assertGrounded(answer, document, 731);
+    const citation = answer.citations.find(({ quote }) => quote.includes('731 元'));
+    assert.ok(citation.start > 0);
+    assert.notEqual(text.slice(citation.start, citation.end), citation.quote);
+  });
+
+  await check('知识库拒答无证据问题，计划只能使用服务端保存的回答', async () => {
+    const account = await knowledgeIdentity();
+    await importKnowledge(account, sourceText(731));
+    const question = '深圳租车每天限额是多少？';
+    const refusal = await searchKnowledge(account, question);
+    assert.equal(refusal.status, 'refused');
+    assert.equal(refusal.question, question);
+    assert.equal(refusal.answerId, null);
+    assert.deepEqual(refusal.citations, []);
+    const { token, workspaceId } = account;
+    const title = '生成笔记';
+    const planPath = '/knowledge/plans';
+    expectStatus(
+      await post(planPath, { workspaceId, answerId: refusal.answerId, title }, token),
+      400,
+    );
+    const missingAnswerId = randomUUID();
+    expectStatus(
+      await post(planPath, { workspaceId, answerId: missingAnswerId, title }, token),
+      404,
+    );
+    const answer = await searchKnowledge(account);
+    const plan = { workspaceId, answerId: answer.answerId, title };
+    expectStatus(await post(planPath, { ...plan, citations: [] }, token), 400);
+    expectStatus(await post(planPath, { ...plan, content: '自行填写的笔记正文' }, token), 400);
+
+    const session = await createSession(token);
+    expectStatus(await createKnowledgeRun(session, token, missingAnswerId, title), 404);
+    expectStatus(await create(session, '[[scenario:knowledge-note]]', randomUUID(), token), 400);
+    assert.deepEqual((await get(`/runs?sessionId=${session.id}`, token)).runs, []);
+  });
+
+  await check('知识库按权限、租户、主体和工作区隔离文档与计划', async () => {
+    const account = await knowledgeIdentity();
+    const { claims, workspaceId } = account;
+    const { sourceId } = await importKnowledge(account, sourceText(731));
+    const { answerId } = await searchKnowledge(account);
+    assert.ok(answerId);
+    const docs = withWorkspace(knowledgeDocuments, workspaceId);
+    const document = withWorkspace(sourcePath(sourceId), workspaceId) + '&version=1';
+    const rollback = sourcePath(sourceId) + '/rollback';
+    const readOnly = stack.token({ ...claims, scope: 'runs:read' });
+    const writeOnly = stack.token({ ...claims, scope: 'runs:write' });
+    const title = '核对权限';
+    const plan = { workspaceId, answerId, title };
+    assert.equal((await get(docs, readOnly)).canWrite, false);
+    assert.equal((await get(document, readOnly)).sourceId, sourceId);
+    expectStatus(await post('/knowledge/plans', plan, readOnly), 200);
+    expectStatus(
+      await post(knowledgeDocuments, { workspaceId, title, text: '其他内容' }, readOnly),
+      403,
+    );
+    expectStatus(await post(rollback, { workspaceId, version: 1 }, readOnly), 403);
+    const session = await createSession(account.token);
+    expectStatus(await createKnowledgeRun(session, readOnly, answerId, title), 403);
+    expectStatus(await createKnowledgeRun(session, writeOnly, answerId, title), 403);
+
+    for (const identity of [
+      { ...claims, sub: randomUUID() },
+      { ...claims, tenant_id: randomUUID() },
+    ]) {
+      const token = stack.token({ ...identity, scope: knowledgeScope });
+      const foreignWorkspace = await workspaceIdFor(token);
+      expectStatus(await request(docs, { token }), 404);
+      expectStatus(await request(document, { token }), 404);
+      expectStatus(await post(rollback, { workspaceId, version: 1 }, token), 404);
+      expectStatus(await post('/knowledge/plans', plan, token), 404);
+      expectStatus(
+        await post('/knowledge/plans', { ...plan, workspaceId: foreignWorkspace }, token),
+        404,
+      );
+      assert.equal(
+        (await searchKnowledge({ token, workspaceId: foreignWorkspace })).status,
+        'refused',
+      );
+    }
+  });
+
+  await check('知识库更新和回滚切换生效版本，历史计划继续使用原版引用', async () => {
+    const account = await knowledgeIdentity();
+    const original = await importKnowledge(account, sourceText(731));
+    const firstAnswer = await searchKnowledge(account);
+    assertGrounded(firstAnswer, original, 731);
+    const title = '核对历史政策';
+    const firstPlan = await previewKnowledge(account, firstAnswer.answerId, title);
+    const updated = await importKnowledge(account, sourceText(849));
+    assert.equal(updated.sourceId, original.sourceId);
+    assert.equal(updated.activeVersion, 2);
+    assert.deepEqual(updated.versions.map(({ version }) => version).sort(), [1, 2]);
+    const secondAnswer = await searchKnowledge(account);
+    assertGrounded(secondAnswer, updated, 849);
+    const secondPlan = await previewKnowledge(account, secondAnswer.answerId, title);
+
+    const { token, workspaceId } = account;
+    const source = sourcePath(updated.sourceId);
+    const reference = withWorkspace(source, workspaceId);
+    assert.equal((await get(reference + '&version=1', token)).text, sourceText(731));
+    const { document: restored } = expectStatus(
+      await post(`${source}/rollback`, { workspaceId, version: 1 }, token),
+      200,
+    );
+    assert.equal(restored.activeVersion, 1);
+    assert.deepEqual(restored.versions, updated.versions);
+    assertGrounded(await searchKnowledge(account), restored, 731);
+    assert.equal((await get(reference + '&version=2', token)).text, sourceText(849));
+    assert.deepEqual(await previewKnowledge(account, firstAnswer.answerId, title), firstPlan);
+    assert.deepEqual(await previewKnowledge(account, secondAnswer.answerId, title), secondPlan);
+  });
+
+  for (const decision of ['approve', 'reject']) {
+    const name = decision === 'approve' ? '批准后只入库一次' : '拒绝后没有笔记入库';
+    await check(`知识计划编辑标题后提交真实审批，${name}，运行历史保留引用`, async () => {
+      const session = await createSession();
+      const token = stack.demoKey;
+      const account = { workspaceId: session.workspaceId, token };
+      const original = await importKnowledge(account, sourceText(731));
+      const amount = decision === 'approve' ? 849 : 731;
+      const document =
+        amount === 731 ? original : await importKnowledge(account, sourceText(amount));
+      const answer = await searchKnowledge(account);
+      assertGrounded(answer, document, amount);
+      const { answerId } = answer;
+      const preview = await previewKnowledge(account, answerId, '原始标题');
+      assert.equal(preview.answerId, answerId);
+      assert.equal(preview.tool, 'save_note');
+      assert.equal(preview.arguments.title, '原始标题');
+      assert.ok(preview.arguments.content.includes(answer.answer));
+      assert.deepEqual(preview.citations, answer.citations);
+
+      const title = '编辑后的上海住宿笔记';
+      const expectedPlan = { ...preview, arguments: { ...preview.arguments, title } };
+      const key = randomUUID();
+      const responses = await Promise.all([
+        createKnowledgeRun(session, token, answerId, title, key),
+        createKnowledgeRun(session, token, answerId, title, key),
+      ]);
+      assert.deepEqual(responses.map(({ status }) => status).sort(), [200, 201]);
+      const [{ body: first }, { body: second }] = responses;
+      const { run } = first;
+      assert.equal(run.id, second.run.id);
+      assert.equal(run.input, knowledgeQuestion);
+      assert.deepEqual(run.knowledgePlan, expectedPlan);
+      expectStatus(await createKnowledgeRun(session, token, answerId, '改用其他标题', key), 409);
+
+      const live = await connect(await ticket());
+      live.subscribe('knowledge-run', `run:${run.id}`);
+      const approval = await live.frame(
+        'knowledge-run',
+        (frame) => frame.event === 'tool.approval_required',
+      );
+      await waitStatus(run, 'waiting_approval');
+      const { call_id: callId } = approval.data;
+      assert.ok(callId);
+      assert.equal(approval.data.name, 'save_note');
+      assert.deepEqual(approval.data.arguments, expectedPlan.arguments);
+      assert.deepEqual(notesForRun(run), []);
+
+      if (decision === 'approve') {
+        expectStatus(
+          await post(`${sourcePath(document.sourceId)}/rollback`, {
+            workspaceId: session.workspaceId,
+            version: original.activeVersion,
+          }),
+          200,
+        );
+      }
+      expectStatus(await post(`/runs/${run.id}/approvals/${callId}`, { decision }), 200);
+      await live.frame('knowledge-run', (frame) => frame.event === 'run.completed');
+      const finalRun = await waitStatus(run, 'completed');
+      const events = await history(run);
+      assertReplay(events, finalRun);
+      assert.deepEqual(finalRun.knowledgePlan, expectedPlan);
+      assert.deepEqual(events.find((event) => event.seq === approval.seq)?.data, approval.data);
+      const resolved = events.find((event) => event.eventType === 'tool.approval_resolved');
+      assert.equal(resolved?.data.call_id, callId);
+      assert.equal(resolved?.data.decision, decision);
+      const saved = events.find((event) => event.eventType === 'tool.completed');
+      if (decision === 'approve') {
+        assert.equal(saved?.data.call_id, callId);
+        assert.ok(saved.data.result.note_id);
+        assert.deepEqual(
+          notesForRun(run).map((note) => ({ ...note })),
+          [{ id: saved.data.result.note_id, ...expectedPlan.arguments }],
+        );
+        const [citation] = finalRun.knowledgePlan.citations;
+        const reference = withWorkspace(sourcePath(citation.sourceId), session.workspaceId);
+        assert.equal(
+          (await get(reference + `&version=${citation.version}`)).text,
+          sourceText(amount),
+        );
+      } else {
+        assert.equal(saved, undefined);
+        assert.deepEqual(notesForRun(run), []);
+        const rejected = events.find((event) => event.eventType === 'tool.failed');
+        assert.equal(rejected?.data.call_id, callId);
+      }
+      const { runs } = await get(`/runs?sessionId=${session.id}`);
+      assert.deepEqual(runs, [finalRun]);
+    });
+  }
+}
+
 function escapeXml(value) {
   return String(value)
     .replace(/\p{Cc}/gu, (char) => ('\t\n\r'.includes(char) ? char : ''))
@@ -431,11 +736,13 @@ async function writeReport() {
 
 try {
   if (
-    await check('启动实际工作台服务和两个 Redis 实时网关实例', async () => {
+    await check('启动工作台、Python 知识服务和两个 Redis 实时网关实例', async () => {
       stack = await startStack(signal, { origin, distributed: true });
     })
-  )
+  ) {
     await matrix();
+    await knowledgeMatrix();
+  }
 } finally {
   try {
     await stack?.close();

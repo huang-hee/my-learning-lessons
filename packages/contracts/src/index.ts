@@ -1,3 +1,19 @@
+export type {
+  Stage12CreateRunRequest,
+  Stage12KnowledgeCitation,
+  Stage12KnowledgeDocument,
+  Stage12KnowledgeDocumentList,
+  Stage12KnowledgeDocumentVersion,
+  Stage12KnowledgeImportRequest,
+  Stage12KnowledgePlan,
+  Stage12KnowledgePlanRequest,
+  Stage12KnowledgePlanSelection,
+  Stage12KnowledgeRollbackRequest,
+  Stage12KnowledgeSearchRequest,
+  Stage12KnowledgeSearchResult,
+  Stage12KnowledgeVersion,
+} from './knowledge.ts';
+
 export type Stage12RunStatus =
   'queued' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled';
 

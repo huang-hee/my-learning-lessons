@@ -1,0 +1,280 @@
+---
+lesson: '12.12'
+language: python
+goals:
+  - 写出保留原文的 UTF-8 上传解析和段落切分
+  - 写出可按词项定位段落的倒排索引
+  - 说清构建新版索引失败时为什么仍能读到旧版
+  - 判断事务发布、同版重试和回滚分别应该修改哪些数据
+prerequisites:
+  - '12.11'
+---
+
+## 为什么需要
+
+运营人员把《差旅管理办法》的上海住宿上限从 650 元改成 700 元。文件刚传上来，后台构建索引时发生故障。如果这时把活动版本切到新版，工作台可能连旧的 650 元条款也查不到。用户还可能打开一条旧回答的引用。即使新版已经发布，这条引用也要定位到它当时使用的旧原文。
+
+摄取就是把收到的资料处理成可查找的资料。今天用 Python 把原文、段落、索引和活动版本串起来。12.13 会在这套数据上讲检索、引用和拒答。先在仓库根目录看示例。
+
+<Command title="运行文档摄取示例" command="pnpm lesson demo 12.12" />
+
+```text title="运行输出（节选）"
+第 2 幕　新草稿未发布，索引失败后仍读首版
+活动版本 v1 [12, 45) 第 4.2 条 上海住宿每晚上限 650 元。超出部分须补充说明。
+v2 索引未发布
+活动版本 v1 [12, 45) 第 4.2 条 上海住宿每晚上限 650 元。超出部分须补充说明。
+第 3 幕　重试同一草稿，发布后回滚
+活动版本 v2 [12, 45) 第 4.2 条 上海住宿每晚上限 700 元。超出部分须补充说明。
+活动版本 v1 [12, 45) 第 4.2 条 上海住宿每晚上限 650 元。超出部分须补充说明。
+```
+
+## 原理
+
+### 上传和发布是两件事
+
+4.20 写入后直接按最高版本取文档，并在提问时切段。这节把切分和索引提前到发布前。上传只产生草稿，所以它成功之后还需要一次发布。先从固定的原文构建索引，再提交新版段落和索引，最后查询才能命中新版。对照示例第 2 幕，刚上传和构建失败都能读到 v1。 [4.20 知识库 Agent 实战](/stage-4/4-20-knowledge-base-agent/)
+
+<Figure
+  name="stage-12/12-12-document-ingestion/overview"
+  alt="上传解析后保存 v2 草稿。按 Python 字符区间切分并建索引，成功后事务发布 v2，住宿上限改为 700 元。索引失败时能重试相同草稿，活动版保留在上限 650 元的 v1。回滚将活动版本切回 v1。"
+  caption="图 1　索引就绪后切换活动版本"
+/>
+
+### 原文决定段落的坐标
+
+上传给 Python 的是 `bytes`，可以类比浏览器读文件得到的字节数组。服务先按字节数设上限，再按 UTF-8 解码成 `str`。用 `strip()` 判断正文是否只有空白，保存时返回解码后的原文。这样空格和 CRLF 换行都仍在原地。演示原文的首段有 🧳，第二段从字符位置 12 开始，到 45 之前结束。
+
+本课按空白行切段，保留段内换行。两个相邻段里出现同一句时，两处各有自己的位置。每条引用带 `sourceId`、`version`、`chunkId`、`start`、`end`、`quote` 和 `title`。其中 `start` 到 `end` 是左闭右开的 Python 字符区间，满足 `original[start:end] == quote`。在工作台用 `Array.from(text).slice(start, end).join('')` 还原。JS 的 `text.slice(start, end)` 数的是 UTF-16 代码单元，前面的 🧳 会多占一格。 [Python 字符串类型](https://docs.python.org/3/library/stdtypes.html#text-sequence-type-str) · [MDN 字符串迭代器](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/String/Symbol.iterator)
+
+### 先查词项，再定位段落
+
+把段落里的相邻两个字母或数字组成一个词项，汉字也算字母。倒排索引是一张从词项反查段落的表。比如「住宿住宿」会给「住宿」登记这个段落一次，给「宿住」也登记一次。索引对大小写做归一化，原文和偏移按原样保存。这样查询 `74` 时，数据库可以直接按文档、版本和词项找到包含「740」的段落。第 3 幕显示这个切换，12.13 再解决一句问题该用哪些词项、怎样排序和何时拒答。
+
+`lookup` 用一条 SQL 查询活动版本对应的词项、段落范围和原文。SQL 中的 `JOIN … USING (source_id, version)` 要求两张表在这两个字段上都相同。只按 `source_id` 关联会让同篇文档的两个版本混在一起。已有旧引用可以按明确的文档和版本取原文。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/starter/knowledge_store.py" region="lookup"
+```
+
+### 事务让索引和活动版本一起生效
+
+想像 React 页面把章节列表和选中的版本在同一次渲染里替换。数据库的事务还要处理多个请求同时访问和程序中途失败。SQLite 把决定是否发布、写段落索引和更新活动版本放在一次事务中。这里用 `BEGIN IMMEDIATE` 开写事务，成功后执行 SQL 的 `COMMIT`，连接关闭时尚未提交的写入由 SQLite 撤销。构建索引在开启写事务前完成，其他摄取任务可以先完成自己的构建并发布。发布前在事务里再比较版号，避免后来完成的旧草稿把更新的制度盖掉。 [SQLite 写事务](https://www.sqlite.org/lang_transaction.html) · [Python sqlite3 事务控制](https://docs.python.org/3/library/sqlite3.html#transaction-control-via-the-autocommit-attribute)
+
+回滚只需要更新活动版本指针。v2 的原文和索引继续保留，已经发出的 v2 引用仍可打开。新草稿照历史最大版号加一，所以把活动版本切回 v1 后再上传，仍分配 v3。
+
+## 动手写
+
+在仓库根目录开始。代码复制到 `workspace/12.12/`。已有的表结构、引用字段、`original`、`current_version`、`lookup` 和 `set_active` 可以直接用。示例和判题使用临时 SQLite 文件。除了课程 CLI 所需的 Node 和 pnpm，还需要 Python 和 uv。
+
+<Command title="开始练习" command="pnpm lesson start 12.12" />
+
+### 第 1 步　保存原文并切分段落
+
+替换 `documents.py` 的 `parse_upload` 和 `split_text`。`parse_upload` 用已有的 `MAX_UPLOAD_BYTES` 检查 32000 字节的上限。解码失败或正文为空时，抛出 `ValueError`。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/examples/steps/step1/documents.py" region="parse-upload"
+```
+
+`split_text` 用 `position` 数扫描过的原文字符，用 `start` 记本段起点。`splitlines(keepends=True)` 保留换行，扫描结束时补一个空行，最后一段就能和中间的段落一样结束。去掉段落开头的空白会右移起点，切片终点是新起点加摘录长度。按段落顺序给出 `chunk-1`、`chunk-2` 等 ID。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/examples/steps/step1/documents.py" region="split-text"
+```
+
+在 `knowledge_store.py` 原有的 `from documents import …` 加上 `parse_upload`，替换 `Store.upload`。原文验证通过后，写事务内先查这篇文档的最大历史版号再加 1，然后插入原文。`COALESCE` 在还没有版本时用 0 代替 `NULL`。省略 `published` 列，表结构会用 0 表示草稿。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/examples/steps/step1/knowledge_store.py" region="upload"
+```
+
+<Command title="检查上传和切分" command="pnpm lesson test 12.12" />
+
+累计应满足 **2/8 条**。运行 `pnpm lesson demo 12.12 --mine`，首幕应显示「暂无可查活动版本」。
+
+### 第 2 步　让索引和活动版本一起发布
+
+替换 `documents.py` 的 `build_index`。对每个段落单独做小写归一化和相邻字符切片。只接受两字符都是字母或数字的词项。先放进集合去重，再登记当前段落 ID。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/examples/steps/step2/documents.py" region="build-index"
+```
+
+在 `knowledge_store.py` 原有的 `from documents import …` 加上 `split_text`。替换 `Store.publish`，按指定版号读出原文，再切段和构建索引。`builder` 是传进来的构建函数，示例和判题用它演示索引暂时不可用或较新的任务先完成。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/examples/steps/step2/knowledge_store.py" region="publish"
+```
+
+替换 `Store.commit_publication`。打开事务后先查是否已有同版或更高版发布。有就直接返回。没有才写入段落和词项，将文档标为已发布，调用已有的 `set_active` 再提交。`executemany` 会用提供的每组参数执行同一条 SQL。`*key` 在元组中展开为 `source_id` 和 `version`，每组参数按表字段顺序绑定。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/examples/steps/step2/knowledge_store.py" region="commit-publication"
+```
+
+<Command title="检查索引和原子发布" command="pnpm lesson test 12.12" />
+
+判题会让 SQLite 在写入活动版本时真实报错，再从另一个连接确认旧版可查、新版段落和词项都已撤销。移除故障后应能发布同一个草稿。累计应满足 **5/8 条**。再运行 `pnpm lesson demo 12.12 --mine`。首幕能查到 v1，第二幕会出现「索引异常还没转换为失败结果」。
+
+### 第 3 步　同版重试和历史回滚
+
+重新替换 `knowledge_store.py` 的 `Store.publish`。只对 `builder` 抛出的 `IndexBuildError` 返回失败。此时还没写段落，没有切换活动版本。调用者可以留着草稿版号，再调用 `publish` 重试。其他异常会继续向调用者报告。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/solution/knowledge_store.py" region="publish"
+```
+
+替换 `Store.rollback`。在写事务里按文档和版号读取 `published`。找不到或值为 0 时返回失败。曾发布过的版本已有完整索引，调用已有的 `set_active` 修改指针，再提交事务。
+
+```python file="../../../../lessons/stage-12/12-12-document-ingestion/solution/knowledge_store.py" region="rollback"
+```
+
+<Command title="检查同版重试和回滚" command="pnpm lesson test 12.12" />
+
+累计应满足 **8/8 条**。运行 `pnpm lesson demo 12.12 --mine`，第三幕可以先看到 v2 的 700 元，再看到 v1 的 650 元。
+
+## 常见错误
+
+### 点击原文时高亮挪了一个字
+
+先替换原文中的 CRLF，或者通过 UTF-8 字节数累计偏移，会让界面拿错文字。偏移始终基于原文中的 Python 字符位置。段落判题同时包含 CRLF、🧳 和重复词，能看出三种位置差异。
+
+### 一个段落在索引里重复出现
+
+每看到一次「住宿」就登记一次，结果会让同一段落在候选里重复出现。先在段落内合并词项，再给索引添加段落 ID。倒排索引判题含有重复词。
+
+### 上传后暂时查不到任何住宿条款
+
+如果上传时先更新活动版本，查询可能在新版索引就绪前切走。把活动版本放在发布事务里更新。发布判题会在构建过程中从另一个连接查询 v1。
+
+### 发布报错后，同一个草稿无法重试
+
+如果先提交段落，再另开事务写词项和活动版本，后一次事务失败时，已经提交的段落仍在。再次写同一段落 ID 可能报重复。发布判题会让活动版本的写入失败，检查段落和词项有没有一起撤销，再重试同一个草稿。
+
+### 新条款刚发布又变回旧草稿
+
+旧草稿可能比新草稿耗时长。只在索引构建前检查版号，就错过了中间完成的新版。用写事务在提交前比较已发布版号。判题会安排较新版先发布。
+
+### 回滚到草稿后查不到任何证据
+
+草稿只有原文，可能还没有索引。回滚时必须确认目标版本已经发布。判题分别尝试回滚到草稿和不存在的版本。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="当前可查 v1。v2 上传成功，索引构建时抛出 IndexBuildError。此刻哪组结果符合本课设计？"
+  options={[
+    '查到 v1，v2 草稿留待重试',
+    '查到 v2，等下一次查询补建索引',
+    '查不到版本，等 v2 索引完成再恢复',
+    '查到 v1，下次上传才可以重新尝试',
+  ]}
+  answer={1}
+  explanation="活动版本只在发布事务里切换。失败发生在构建阶段，v1 继续提供查询，重试直接复用 v2 草稿。"
+/>
+
+<Quiz
+  type="single"
+  question="原文是「🧳上海」。Python 为「上海」记录 [1, 3)，在 JavaScript 如何取回这两个字？"
+  options={[
+    "text.slice(1, 3)",
+    "text.normalize().slice(1, 3)",
+    "Array.from(text).slice(1, 3).join('')",
+    "用原文的 UTF-8 字节按 [1, 3) 截取后解码",
+  ]}
+  answer={3}
+  explanation="字符串迭代器逐个取 Unicode 码点，与 Python 的这组位置一致。直接用 JS 的 slice 会把 🧳 算成两个代码单元。"
+/>
+
+<Quiz
+  type="single"
+  question="chunk-1 的正文是「住宿住宿」，chunk-2 是「上海住宿」。词项「住宿」应该映射到哪些 ID？"
+  options={[
+    '只映射到出现较多的 chunk-1',
+    '按出现次数得到 chunk-1、chunk-1、chunk-2',
+    '只映射到最后登记的 chunk-2',
+    '每段登记一次，得到 chunk-1、chunk-2',
+  ]}
+  answer={4}
+  explanation="倒排索引先用词项找候选段落，每段只出现一次。词频可以另外用于排序，重复加入 ID 会得到重复候选。"
+/>
+
+<Quiz
+  type="single"
+  question="两份草稿分别是 v2 和 v3。v3 先发布，v2 后构建完。v2 应该在哪一步检查已经发布的版本？"
+  options={[
+    '开始上传时检查，完成后沿用当时结果',
+    '构建结束后，在发布的写事务内检查',
+    '开始构建时检查，完成后按构建顺序发布',
+    '索引和指针提交以后，用一次查询检查',
+  ]}
+  answer={2}
+  explanation="构建过程可以和别的任务重叠。检查和切换需要同属写事务。只在构建前检查，v3 仍可能在中间完成发布。"
+/>
+
+<Quiz
+  type="single"
+  question="v2 发布后回滚至 v1。用户从运行回放中打开一条记录了 v2 的引用，应该读取哪份原文？"
+  options={[
+    '按引用里的 sourceId 和 v2 读取原文',
+    '读取活动版 v1，用 v2 的坐标高亮',
+    '用回放里的问题重新检索，把结果当作旧引用',
+    '按文本标题找到最近一次上传的草稿原文',
+  ]}
+  answer={1}
+  explanation="回滚只切换当前查询使用的版本。引用的位置与当时的原文绑定，读活动版本可能定位到另一段或另一个金额。"
+/>
+
+<Quiz
+  type="single"
+  question="一篇文档曾发布 v1、v2，活动版本已回滚到 v1。随后上传第三份正文，系统该分配哪个版号？"
+  options={[
+    '重用 v1，让当前回答自动更新',
+    '重用 v2，把它当作当前活动版的下一版',
+    '等到再次切换活动版本时才分配版号',
+    '分配 v3，继续保留 v1 和 v2',
+  ]}
+  answer={4}
+  explanation="版号按已经保存的历史递增。活动版本只控制新查询该使用哪份内容。复用 v2 会让仍然引用 v2 的旧回答指到别的原文。"
+/>
+
+## 练习
+
+判题的 8 条要求如下。
+
+1. 上传只接受非空且未超限的 UTF-8 文本，并保留原文
+2. 段落的位置按原文的 Python 字符区间记录
+3. 倒排索引将相邻词项映射到去重后的段落 ID
+4. 新版段落、索引和活动版本一次提交，写入失败后可重试
+5. 晚完成的旧草稿不能盖掉已经发布的新版
+6. 可重试的索引失败保留活动版本，并允许重试同一草稿
+7. 回滚后查询使用指定的历史版本，两版原文仍可打开
+8. 回滚拒绝草稿和不存在的版本，保留当前活动版本
+
+```bash
+pnpm lesson start 12.12
+pnpm lesson test 12.12
+pnpm lesson demo 12.12 --mine
+```
+
+### 接到工作台看发布结果
+
+项目知识服务在 `projects/stage12/knowledge/`。课内用脚本把上传、构建和发布分开，便于停在失败现场。工作台的导入请求会在 Python 服务里校验文本，并把原文、段落和活动版本一次提交。相同身份和工作区内，同标题归到同一份文档。重复导入活动版的相同正文时复用结果。课内用倒排索引演示词项查找，项目服务暂按当前版段落计算检索分数。用户从浏览器经 Rust Edge 和 Node BFF 访问知识服务。 [12.8 的业务入口](/stage-12/12-8-node-bff/)
+
+先安装仓库依赖。完整工作台使用 Node、Python 3.12 或更高版本和带 Cargo 的 Rust 工具链。默认启动单个实时网关，无需 Redis。在仓库根目录运行。
+
+```bash
+node projects/stage12/dev.mjs
+```
+
+1. 打开终端给出的工作台地址，选择可写的工作区，进入「知识库」的「资料与版本」。点「导入资料」，用标题「差旅管理办法」导入正文「第 4.2 条 上海住宿每晚上限 650 元。超出部分须补充说明。」
+2. 在资料列表点这份制度的「导入新版本」，再次输入完整正文，把 650 改为 700。导入成功后，确认当前版本为 v2。
+3. 切到「问资料」，检索「上海住宿每晚上限是多少？」。答案应为 700 元。点引用旁的「查看原文」，核对版本为 v2，引用原文中的金额也是 700 元。
+4. 回到「资料与版本」，点这份制度的「查看版本」，选择「回滚到 v1」并确认。再次到「问资料」检索同一个问题。答案应改为 650 元，打开新引用时应看到 v1 原文及 650 元。
+
+如何为这个问题选证据，见 12.13。演示使用本地虚构制度，退出时按 Ctrl+C。
+
+## 小结
+
+- 摄取按字节限制上传，按 Python 字符位置标记原文范围。
+- 草稿可以重试。段落、索引和活动版本通过一次事务发布。
+- 旧引用保留文档和版本，回滚只切换新查询读到的版本。
+
+## 延伸阅读
+
+- 查看 `splitlines(keepends=True)` 保留哪些换行符。 [Python 字符串的 splitlines](https://docs.python.org/3/library/stdtypes.html#str.splitlines)
+- 对照延迟事务和立即写事务的行为。 [SQLite 事务](https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions)
+- 查看 SQL 参数如何绑定，避免拼接文档 ID。 [Python sqlite3 参数绑定](https://docs.python.org/3/library/sqlite3.html#how-to-use-placeholders-to-bind-values-in-sql-queries)

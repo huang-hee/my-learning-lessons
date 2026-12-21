@@ -70,9 +70,14 @@ Edge 仅在策略允许且审计上下文与请求一致时返回成功。`POLIC
 | `POST /v1/runs/{runId}/approvals/{callId}` | `approvals.decide` | `approvals:write` |
 | `POST /v1/tickets` | `runs.read` | `runs:read` |
 | `GET /v1/ws?ticket=…` | BFF 校验单次短票与 Origin | 换票时校验 `runs:read` |
+| `GET /v1/knowledge/documents`、`GET /v1/knowledge/documents/{sourceId}` | `runs.read` | `runs:read` |
+| `POST /v1/knowledge/search`、`POST /v1/knowledge/plans` | `runs.read` | `runs:read` |
+| `POST /v1/knowledge/documents`、`POST /v1/knowledge/documents/{sourceId}/rollback` | `runs.create` | `runs:write` |
 
-HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Key`、`Origin`。Edge 从已验证身份构建 `Stage12RequestContext`，用无填充的 base64url 写入 `x-edge-context`，并以 `x-edge-token` 携带内部凭据。创建运行时必须提供一个 `Idempotency-Key`，最长 255 个字符，只允许空格和 ASCII 可见字符，且至少包含一个可见字符。Edge 在编码上下文前校验收到的键，BFF 处理幂等。
+HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Key`、`Origin`。Edge 从已验证身份构建 `Stage12RequestContext`，用无填充的 base64url 写入 `x-edge-context`，并以 `x-edge-token` 携带内部凭据。客户端提供的身份头和内部凭据头均不参与转发。创建运行时必须提供一个 `Idempotency-Key`，最长 255 个字符，只允许空格和 ASCII 可见字符，且至少包含一个可见字符。Edge 在编码上下文前校验收到的键，BFF 处理幂等。
 
-Edge 限制实际 HTTP 请求体为 1 MiB，含分块上传，读取时限 5 秒。转发到 BFF 的 HTTP 请求与 WS 握手时限为 15 秒，HTTP 响应体上限 8 MiB。策略限流沿用预览接口的 429 和 `Retry-After`。
+知识库路由通过同一个 BFF 转发，`workspaceId` 归属由 BFF 检查。查询和计划预览使用读权限，批准执行沿用运行和审批路由。`sourceId` 路径段最多 128 个 ASCII 字符，只允许字母、数字、连字符和下划线，编码后的路径段会在转发前拒绝。
+
+Edge 限制知识库路由的实际请求体为 64 KiB，其余业务 HTTP 路由为 1 MiB，含分块上传，读取时限 5 秒。转发到 BFF 的 HTTP 请求与 WS 握手时限为 15 秒，HTTP 响应体上限 8 MiB。策略限流沿用预览接口的 429 和 `Retry-After`。
 
 WS 客户端先用 Bearer 凭据换短票，再发送带票据查询和 Origin 的 HTTP/1.1 升级请求。Edge 重建内部凭据，BFF 检查票据、Origin 与订阅权限。BFF 接受升级后，Edge 双向透传实时连接。

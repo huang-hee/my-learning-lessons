@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ApiError } from './api';
+import { KnowledgeView } from './KnowledgeView';
 import { formatTime, RunView, statusLabel } from './RunView';
 import { displayInput } from './timeline';
 import backIcon from './assets/back.svg';
@@ -21,9 +22,13 @@ const connections = {
 function Header({
   workspace = '运营工作区',
   connection,
+  back,
+  busy = false,
 }: {
   workspace?: string;
   connection?: Workbench['connection'];
+  back?: () => void;
+  busy?: boolean;
 }) {
   return (
     <header className="topbar">
@@ -36,7 +41,18 @@ function Header({
         <strong>Agent 工作台</strong>
         <span className="brand-description">企业运营</span>
       </div>
-      <span className="mobile-workspace">{workspace}</span>
+      {back ? (
+        <button
+          type="button"
+          className="mobile-only knowledge-quiet"
+          disabled={busy}
+          onClick={back}
+        >
+          返回工作台
+        </button>
+      ) : (
+        <span className="mobile-workspace">{workspace}</span>
+      )}
       {connection ? (
         <span className="connection-pill" data-status={connection.status} role="status">
           <span aria-hidden="true" />
@@ -293,6 +309,14 @@ function SessionList({ app, workspace }: { app: Workbench; workspace: string }) 
       <button
         className="mobile-only"
         type="button"
+        disabled={app.busy || !app.workspaceId}
+        onClick={() => app.selectSession('', 'knowledge')}
+      >
+        知识库
+      </button>
+      <button
+        className="mobile-only"
+        type="button"
         disabled={app.busy}
         onClick={() => app.setPage('permissions')}
       >
@@ -330,9 +354,16 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
   const scope = workspace === '运营中心' ? '运营工作区' : workspace;
   const back = () => app.selectSession('', 'list');
   const { session, page, run } = app;
+  const openKnowledge = () => app.selectSession('', 'knowledge');
+  const knowledge = page === 'knowledge' || (page === 'run' && Boolean(run?.knowledgePlan));
   return (
-    <div className="shell">
-      <Header workspace={scope} connection={session ? app.connection : undefined} />
+    <div className={`shell${knowledge ? ' knowledge-shell' : ''}`}>
+      <Header
+        workspace={scope}
+        connection={session ? app.connection : undefined}
+        back={knowledge ? back : undefined}
+        busy={app.busy}
+      />
       <div className="workspace-layout">
         <aside className="sidebar" aria-label="工作区">
           <h2>{scope}</h2>
@@ -340,11 +371,19 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
           <nav aria-label="工作区导航">
             <button
               type="button"
-              aria-current={page === 'permissions' ? undefined : 'page'}
+              aria-current={page === 'permissions' || knowledge ? undefined : 'page'}
               disabled={app.busy}
               onClick={back}
             >
               <img alt="" src={sessionsIcon} /> 会话与运行
+            </button>
+            <button
+              type="button"
+              aria-current={knowledge ? 'page' : undefined}
+              disabled={app.busy || !app.workspaceId}
+              onClick={openKnowledge}
+            >
+              知识库
             </button>
             <button
               type="button"
@@ -355,7 +394,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
               <img alt="" src={permissionsIcon} /> 平台与权限
             </button>
           </nav>
-          {app.sessions.length > 0 && (
+          {!knowledge && app.sessions.length > 0 && (
             <nav className="sidebar-sessions" aria-label="最近会话">
               <p className="muted">最近会话</p>
               {[...app.sessions]
@@ -385,7 +424,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
           )}
         </aside>
         <main className="main">
-          {page !== 'list' && (
+          {page !== 'list' && !knowledge && (
             <button type="button" className="mobile-only back" disabled={app.busy} onClick={back}>
               <img alt="" src={backIcon} /> 返回会话
             </button>
@@ -415,6 +454,15 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
           {app.gettingWorkspaces && <p role="status">正在加载工作区…</p>}
           {page === 'list' && !app.gettingWorkspaces && app.workspaces && (
             <SessionList app={app} workspace={scope} />
+          )}
+          {page === 'knowledge' && app.workspaceId && (
+            <KnowledgeView
+              key={app.workspaceId}
+              api={app.api}
+              workspaceId={app.workspaceId}
+              submitting={app.busy}
+              submitRun={app.startKnowledgeRun}
+            />
           )}
           {page === 'permissions' && (
             <div className="view">
@@ -449,7 +497,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
               {run ? (
                 <RunView
                   key={run.id}
-                  title={session.title}
+                  title={run.knowledgePlan ? '保存核对笔记' : session.title}
                   run={run}
                   events={app.events}
                   busy={app.busy}
@@ -457,6 +505,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
                   cancel={() => app.cancel()}
                   retry={() => app.retryRun()}
                   compose={(edit) => app.setPage(edit ? 'edit' : 'compose')}
+                  knowledge={{ api: app.api, workspaceId: app.workspaceId, back: openKnowledge }}
                 />
               ) : app.runsLoaded ? (
                 <Compose key={session.id} app={app} />

@@ -33,6 +33,11 @@ interface RealtimeOptions {
     context: Stage12RequestContext,
     topic: RealtimeTopic,
   ): RealtimeTopic | null | 'unmapped';
+  resolveSessionRun(
+    context: Stage12RequestContext,
+    sessionId: string,
+    runId: string,
+  ): { question?: string } | null;
   ticketTtlMs?: number;
   maxBufferedBytes?: number;
   slowClientTimeoutMs?: number;
@@ -645,16 +650,19 @@ class BridgePeer {
       const entry = subscription.waiting[0]!;
       // 上游先发通知，BFF 随后才收到创建响应并保存归属。先等提交，再允许客户端订阅运行。
       const runId = entry.frame.data?.run_id;
-      let authorized = false;
+      let run: { question?: string } | null = null;
       try {
-        authorized =
-          entry.frame.event === 'run.created' &&
-          typeof runId === 'string' &&
-          this.#options.resolveTopic(this.#context, `run:${runId}`) === `run:${runId}`;
+        if (entry.frame.event === 'run.created' && typeof runId === 'string') {
+          run = this.#options.resolveSessionRun(
+            this.#context,
+            subscription.message.topic.id,
+            runId,
+          );
+        }
       } catch {
         // 存储暂时不可读，沿用等待提交的处理方式。
       }
-      if (!authorized) {
+      if (!run) {
         subscription.waitTimer ??= setTimeout(() => {
           const { id } = subscription.message;
           this.#forget(subscription);
@@ -675,7 +683,12 @@ class BridgePeer {
       subscription.delivered = entry.frame.seq;
       subscription.lastDeliveredRunId = String(runId);
       if (subscription.repair?.runId === runId) this.#clearRepair(subscription);
-      this.#send(entry.frame);
+      const { question } = run;
+      this.#send(
+        question === undefined
+          ? entry.frame
+          : { ...entry.frame, data: { ...entry.frame.data, input: question } },
+      );
     }
   }
 

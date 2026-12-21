@@ -1,3 +1,8 @@
+import {
+  KNOWLEDGE_NOTE_MARKER,
+  KNOWLEDGE_NOTE_SCENARIO,
+  parseKnowledgeNoteArguments,
+} from './knowledge-note.ts';
 import { scenarios, type Scenario, type ScenarioContext, type ToolResult } from './scenarios.ts';
 
 const SCENARIO_MARKER = /\[\[scenario:([a-z0-9-]+)\]\]/;
@@ -43,9 +48,19 @@ export function parseChatRequest(body: unknown): ParsedRequest {
   const lastUserIndex = messages.findLastIndex((message) => message.role === 'user');
   if (lastUserIndex === -1) throw new RequestError('invalid_request', 'messages 里没有 user 消息');
 
-  const lastUserText = textOf(messages[lastUserIndex]?.content);
-  const marker = SCENARIO_MARKER.exec(lastUserText);
-  const scenarioName = marker?.[1] ?? 'default';
+  const lastUserContent = messages[lastUserIndex]?.content;
+  const lastUserText = textOf(lastUserContent);
+  const isKnowledgeNote = lastUserText.includes(KNOWLEDGE_NOTE_MARKER);
+  const knowledgeNoteArguments = isKnowledgeNote
+    ? parseKnowledgeNoteArguments(lastUserContent)
+    : undefined;
+  if (isKnowledgeNote && knowledgeNoteArguments === undefined) {
+    throw new RequestError('invalid_request', '知识笔记计划格式不合法');
+  }
+
+  const scenarioName = isKnowledgeNote
+    ? KNOWLEDGE_NOTE_SCENARIO
+    : (SCENARIO_MARKER.exec(lastUserText)?.[1] ?? 'default');
   const scenario = scenarios.get(scenarioName);
   if (scenario === undefined) {
     throw new RequestError('unknown_scenario', `未知的场景：${scenarioName}`);
@@ -63,7 +78,7 @@ export function parseChatRequest(body: unknown): ParsedRequest {
   const streamOptions = isRecord(body.stream_options) ? body.stream_options : {};
   return {
     scenario,
-    context: { step, toolResults },
+    context: { step, toolResults, knowledgeNoteArguments },
     model: typeof body.model === 'string' && body.model !== '' ? body.model : 'mock',
     stream: body.stream === true,
     includeUsage: streamOptions.include_usage === true,

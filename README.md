@@ -1,6 +1,6 @@
 # 全栈 Agent 工程师教程
 
-一套由浅入深的中文图文课程：13 个阶段加 1 组按需补课，共 188 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和企业智能运营工作台。
+一套由浅入深的中文图文课程：13 个阶段加 1 组按需补课，共 192 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和企业智能运营工作台。
 
 每节课都有课文和一份可以在本地运行的代码：你在自己的电脑上改起始代码，用一条命令判题，判题会逐条告诉你哪条要求还没满足。示例默认连接仓库自带的模拟模型，不需要任何密钥。
 
@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | Node.js | 见 `package.json` 的 `engines.node`（目前为 `>=24.15`）；课程都在 `.nvmrc` 写的大版本上测过，用 nvm 的运行 `nvm use` | 所有课程、课程命令、本地站点 |
 | pnpm | 见 `package.json` 的 `packageManager`（目前为 `pnpm@12.29.0`） | 安装依赖、运行命令 |
-| Python | 见各 Python 课程 `pyproject.toml` 的 `requires-python`（目前为 `>=3.12`） | 只有 Python 课程需要 |
+| Python | 见各 Python 课程 `pyproject.toml` 的 `requires-python`（目前为 `>=3.12`） | Python 课程及第 12 阶段工作台的知识服务 |
 | uv | 当前稳定版 | 只有 Python 课程需要，用来管理课程的虚拟环境 |
 | Rust 与 Cargo | 当前稳定版（课程使用 Rust Edition 2024），用 [rustup](https://www.rust-lang.org/tools/install) 安装 | 第 8 阶段 Rust 与 Tauri、Rust 版 Agent 服务、第 12 阶段网关和策略边车 |
 | PostgreSQL | 16 或更高 | 只有用到数据库的课程需要（第 2 阶段 2.9 起），三种来源任选其一，见下 |
@@ -86,7 +86,7 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 node projects/stage12/dev.mjs
 ```
 
-打开终端显示的工作台链接，试着审批一条差旅核对笔记，再回放这次运行。工作台使用本地模拟模型，本次启动的凭据和数据库仅供本地演练。详见[工作台运行说明](projects/stage12/README.md)。
+打开终端显示的工作台链接，从「知识库」导入一份差旅制度，询问上海住宿上限，查看引用原文。给笔记改个标题，再提交审批、回放结果。工作台使用本地模拟模型，本次启动的凭据和数据库仅供本地演练。详见[工作台运行说明](projects/stage12/README.md)。
 
 ## 模拟模型与真实模型
 
@@ -117,7 +117,7 @@ pnpm mock-llm                 # 默认端口 4010；换端口：pnpm mock-llm --
 | `pnpm check:content` | 内容检查：课程总表结构与大纲一致；`lesson.json` 与总表一致；课文与课程目录一一对应；课文里没有未引用源文件的代码块；课文小节顺序；已上线课程的课文里没有 TODO、待补充之类的占位标记；自测题选项（单选题里正确项是唯一最长一项的超过一半、正确答案集中在同一位置超过六成、answer 超出选项范围、选项重复、缺解释，都判失败；少于 4 道单选题不判长度、少于 5 道不判位置）；课程先后（正文、自测题、提示框标题、图的 alt 和图注里写成「X.Y 讲过 / 学过 / 演示过」等的课，必须编号在本节前面或列进前置课程；R 组按需补课，主线课要列进前置课程才能这样写；「后面 X.Y 会讲」不算）。总表里有已上线的课程时，缺课文、缺课程目录都判为失败 |
 | `pnpm check:size` | 发布体积：单课图片不超过 2 MB、构建产物不超过 800 MB。要在 `pnpm build` 之后运行，产物不存在时判为失败 |
 | `pnpm check:links` | 站内链接：构建产物里每个站内链接、图片和脚本地址都能找到对应文件，锚点在目标页存在；按 GitHub Pages 的规则判断（`/x/` 找 `x/index.html`，`/x` 找 `x`、`x.html` 或 `x/index.html`）。要在 `pnpm build` 之后运行，产物不存在时判为失败 |
-| `pnpm check:lessons` | 对所有已上线课程判题：起始代码必须有要求没满足、参考答案必须通过且进程按时退出，用例名一致且不重名；`lesson.json` 写了 `steps` 的课程，再核对课文每一步满足的要求条数，快照里课文没引用的文件必须与参考答案或起始代码逐字节相同；实战课（总表里 `kind` 为 `project`，课文不给完整代码）再放宽到文件名在课文正文的行内代码里提到过也可以，其余照样报错。加 `--jobs <数>` 调整并行的课程数，默认 2；加 `--shard <第几片>/<总片数>`（如 `--shard 2/3`）只检查其中一片，已上线的课程按总表顺序轮流分片，各片合起来恰好是全部课程，CI 分 3 片并行。输出末尾列出耗时最长的 5 节，用来判断要不要加片 |
+| `pnpm check:lessons` | 对所有已上线课程判题：起始代码必须有要求没满足、参考答案必须通过且进程按时退出，用例名一致且不重名；`lesson.json` 写了 `steps` 的课程，再核对课文每一步满足的要求条数，快照里课文没引用的文件必须与参考答案或起始代码逐字节相同；实战课（总表里 `kind` 为 `project`，课文不给完整代码）再放宽到文件名在课文正文的行内代码里提到过也可以，其余照样报错。加 `--jobs <数>` 调整并行的课程数，默认 2；加 `--shard <第几片>/<总片数>`（如 `--shard 2/3`）只检查其中一片，已上线的课程按总表顺序轮流分片，各片合起来恰好是全部课程，CI 分 4 片并行。输出末尾列出耗时最长的 5 节，用来判断要不要加片 |
 | `pnpm secrets:scan` | 扫描会被提交的文件和全部提交记录里的密钥；确实是故意写的假值时，在同一行加注释 `secrets-scan: allow`；提交记录里已作废或误报的，按输出给出的条目写进 `.secrets-scan-allowlist`，每条写明原因 |
 | `pnpm mock-llm` | 启动模拟模型服务 |
 | `pnpm contract --target <目录>` | 按被测目录里的 `agent-core.json` 启动 Agent 服务，跑契约测试，如 `pnpm contract --target projects/agent-core/node`；加 `--junit <文件>` 输出 JUnit 报告 |
@@ -148,7 +148,7 @@ projects/agent-core/         Agent 服务规格、契约测试、Node、Python �
 projects/realtime-gateway/   实时网关规格、契约测试和 Node 参考实现
 projects/edge-gateway/rust/  面向工作台的 Rust 网关
 projects/edge-policy-rust/   策略边车与 Webhook 校验
-projects/stage12/            企业智能运营工作台的 React 主应用、BFF 和联调脚本
+projects/stage12/            企业智能运营工作台的 React 主应用、Node BFF、Python 知识服务和联调脚本
 packages/contracts/          第 12 阶段共享的 API、事件与错误契约
 scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
 docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范

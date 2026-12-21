@@ -204,6 +204,8 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
   const readKey = key();
   const upstreamKey = key();
   const internalToken = key();
+  const knowledgeToken = key();
+  const agentDbPath = join(dataDir, 'agent.sqlite');
   let closing;
 
   function manage(child) {
@@ -249,7 +251,7 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
           ...configured,
           PORT: String(agentPort),
           API_KEYS: upstreamKey,
-          DB_PATH: join(dataDir, 'agent.sqlite'),
+          DB_PATH: agentDbPath,
           LLM_BASE_URL: llm.baseUrl,
           LLM_API_KEY: '',
           LLM_MODEL: 'mock',
@@ -312,6 +314,23 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       await startGateway(secondGatewayPort);
       realtimeUrl = manage(await splitGateway(gatewayUrl, address(secondGatewayPort))).address;
     }
+    const knowledgePort = await freePort();
+    const knowledgeUrl = address(knowledgePort);
+    const knowledge = manage(
+      startChild(
+        'Python Knowledge Service',
+        'python3',
+        ['-B', 'server.py'],
+        {
+          ...configured,
+          PORT: String(knowledgePort),
+          DB_PATH: join(dataDir, 'knowledge.sqlite'),
+          KNOWLEDGE_INTERNAL_TOKEN: knowledgeToken,
+        },
+        join(stage, 'knowledge'),
+      ),
+    );
+    await readyHttp(knowledge, knowledgeUrl, signal);
     const bffPort = await freePort();
     const bffUrl = address(bffPort);
     const bff = manage(
@@ -323,6 +342,8 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
         AGENT_URL: agentBase,
         REALTIME_URL: realtimeUrl,
         UPSTREAM_API_KEY: upstreamKey,
+        KNOWLEDGE_URL: knowledgeUrl,
+        KNOWLEDGE_INTERNAL_TOKEN: knowledgeToken,
         ALLOWED_ORIGINS: origin,
       }),
     );
@@ -361,6 +382,7 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
 
     return {
       address: edgeUrl,
+      agentDbPath,
       demoKey,
       readKey,
       token: oidc.token,

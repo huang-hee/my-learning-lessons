@@ -3,11 +3,19 @@ import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { AgentError, MAX_EVENT_BATCH_SIZE, type AgentClient } from './agent.ts';
 import { BffError, invalid, notFound, sendError, sendJson } from './errors.ts';
-import { createInternalVerifier, readContext, readSingleHeader, requireScope } from './identity.ts';
+import {
+  createInternalVerifier,
+  readEdgeContext,
+  readSingleHeader,
+  requireScope,
+} from './identity.ts';
+import { decodeStoredPlan, encodePlan, KNOWLEDGE_MARKER, MAX_RUN_INPUT } from './knowledge-plan.ts';
+import { knowledgeSelection, routeKnowledge } from './knowledge-routes.ts';
+import { knowledgeUnavailable, type KnowledgeApi } from './knowledge.ts';
 import { createRealtimeBridge, RealtimeError } from './realtime.ts';
+import { hasFields, idValue, queryId, readBody, stringValue } from './request.ts';
 import { Store, terminal, type Run, type RunRecord, type SessionRecord } from './store.ts';
 
-const MAX_BODY_BYTES = 64 * 1024;
 const RUN_PATH =
   /^\/v1\/runs\/([A-Za-z0-9_-]+)(?:(\/events|\/cancel)|\/approvals\/([A-Za-z0-9_-]+))?$/;
 
@@ -15,6 +23,7 @@ interface BffOptions {
   databasePath: string;
   internalToken: string;
   agent: AgentClient;
+  knowledge?: KnowledgeApi;
   realtimeUrl: string;
   apiKey: string;
   allowedOrigins: string[];
@@ -23,7 +32,7 @@ interface BffOptions {
 export function createBffApp(options: BffOptions) {
   const verifyInternal = createInternalVerifier(options.internalToken);
   const store = new Store(options.databasePath);
-  const { agent } = options;
+  const { agent, knowledge } = options;
   const creations = new Map<string, Promise<void>>();
   const realtime = createRealtimeBridge({
     realtimeUrl: options.realtimeUrl,
@@ -41,6 +50,12 @@ export function createBffApp(options: BffOptions) {
       return session.upstreamSessionId === null
         ? 'unmapped'
         : `session:${session.upstreamSessionId}`;
+    },
+    resolveSessionRun(context, sessionId, runId) {
+      if (!context.scopes.includes('runs:read')) return null;
+      const run = store.findRun(context, runId);
+      if (!run || run.sessionId !== sessionId) return null;
+      return run.knowledgeNote ? { question: decodeStoredPlan(run.input).question } : {};
     },
   });
 
@@ -67,12 +82,17 @@ export function createBffApp(options: BffOptions) {
   async function createRun(
     context: Stage12RequestContext,
     sessionId: string,
-    input: string,
+    submission: { input: string } | { knowledgeKey: string; resolveInput: () => Promise<string> },
     key: string,
   ): Promise<{ run: Run; status: 200 | 201 }> {
     const previous = creations.get(sessionId) ?? Promise.resolve();
     const operation = previous.then(async () => {
-      const reservation = store.reserveRun(context, sessionId, key, input);
+      // 先查原请求，重放时复用已落库的计划，即使知识服务暂时不可用。
+      let reservation = store.checkRunReservation(context, sessionId, key, submission);
+      if (!reservation) {
+        const input = 'input' in submission ? submission.input : await submission.resolveInput();
+        reservation = store.reserveRun(context, sessionId, key, submission, input);
+      }
       if (reservation.runId !== null) {
         const existing = store.findRun(context, reservation.runId);
         if (!existing) throw new Error('幂等记录对应的运行不存在');
@@ -82,7 +102,7 @@ export function createBffApp(options: BffOptions) {
       let created;
       try {
         created = await agent.createRun({
-          input,
+          input: reservation.input,
           idempotencyKey: key,
           context: { ...context, requestId: reservation.requestId },
           ...(reservation.upstreamSessionId === null
@@ -153,7 +173,7 @@ export function createBffApp(options: BffOptions) {
       }
 
       if (!verifyInternal(request)) throw new BffError(401, 'unauthorized', '缺少有效的 Edge 凭据');
-      const context = readContext(request);
+      const { context, encoded: edgeContext } = readEdgeContext(request);
       requestId = context.requestId;
 
       if (method === 'GET' && path === '/v1/workspaces') {
@@ -180,6 +200,19 @@ export function createBffApp(options: BffOptions) {
         return;
       }
 
+      if (path.startsWith('/v1/knowledge/')) {
+        await routeKnowledge({
+          url,
+          request,
+          response,
+          context,
+          edgeContext,
+          knowledge,
+          ownsWorkspace: (workspaceId) => store.ownsWorkspace(context, workspaceId),
+        });
+        return;
+      }
+
       if (method === 'GET' && path === '/v1/runs') {
         requireScope(context, 'runs:read');
         const session = ownedSession(context, queryId(url, 'sessionId'));
@@ -199,9 +232,35 @@ export function createBffApp(options: BffOptions) {
           throw invalid('Idempotency-Key');
         }
         const body = await readBody(request);
+        const isKnowledgeRun = Object.hasOwn(body, 'knowledge');
+        if (isKnowledgeRun) requireScope(context, 'runs:read');
         const session = ownedSession(context, idValue(body.sessionId, 'sessionId'));
-        const input = stringValue(body.input, 'input', 8000);
-        const result = await createRun(context, session.id, input, key);
+        let result;
+        if (isKnowledgeRun) {
+          if (!hasFields(body, 'sessionId', 'knowledge')) throw invalid('body');
+          const { answerId, title } = knowledgeSelection(body.knowledge);
+          result = await createRun(
+            context,
+            session.id,
+            {
+              knowledgeKey: JSON.stringify([answerId, title]),
+              async resolveInput() {
+                if (!knowledge) throw knowledgeUnavailable();
+                const plan = await knowledge.plan(
+                  { workspaceId: session.workspaceId, edgeContext },
+                  answerId,
+                  title,
+                );
+                return encodePlan(plan);
+              },
+            },
+            key,
+          );
+        } else {
+          const input = stringValue(body.input, 'input', MAX_RUN_INPUT);
+          if (input.includes(KNOWLEDGE_MARKER)) throw invalid('input');
+          result = await createRun(context, session.id, { input }, key);
+        }
         sendJson(response, result.status, { run: result.run });
         return;
       }
@@ -228,6 +287,7 @@ export function createBffApp(options: BffOptions) {
       requireScope(context, readable ? 'runs:read' : cancelling ? 'runs:write' : 'approvals:write');
       const run = store.findRun(context, runId);
       if (!run) throw notFound();
+      if (run.knowledgeNote && !readable) requireScope(context, 'runs:read');
 
       if (readable && suffix === '/events') {
         sendJson(response, 200, { events: await history(run, parseAfter(url), context) });
@@ -242,7 +302,9 @@ export function createBffApp(options: BffOptions) {
       }
 
       if (deciding) {
-        const { decision } = await readBody(request);
+        const body = await readBody(request);
+        if (run.knowledgeNote && !hasFields(body, 'decision')) throw invalid('body');
+        const { decision } = body;
         if (decision !== 'approve' && decision !== 'reject') throw invalid('decision');
         const decided = store.updateRun(run, await agent.decideApproval(runId, callId, decision));
         sendJson(response, 200, { run: publicRun(decided) });
@@ -294,6 +356,18 @@ export function createBffApp(options: BffOptions) {
 
 function publicRun(run: RunRecord): Run {
   const { id, sessionId, input, status, createdAt, lastSeq } = run;
+  if (run.knowledgeNote) {
+    const knowledgePlan = decodeStoredPlan(input);
+    return {
+      id,
+      sessionId,
+      input: knowledgePlan.question,
+      status,
+      createdAt,
+      lastSeq,
+      knowledgePlan,
+    };
+  }
   return { id, sessionId, input, status, createdAt, lastSeq };
 }
 
@@ -305,47 +379,4 @@ function parseAfter(url: URL): number {
     throw invalid('after');
   }
   return number;
-}
-
-function queryId(url: URL, name: string): string {
-  const values = url.searchParams.getAll(name);
-  if (values.length !== 1) throw invalid(name);
-  return idValue(values[0], name);
-}
-
-function idValue(value: unknown, name: string): string {
-  const id = stringValue(value, name, 128);
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw invalid(name);
-  return id;
-}
-
-function stringValue(value: unknown, name: string, maxLength: number): string {
-  if (typeof value !== 'string' || value.trim() === '' || Array.from(value).length > maxLength) {
-    throw invalid(name);
-  }
-  return value;
-}
-
-async function readBody(
-  request: IncomingMessage,
-  allowEmpty = false,
-): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  // 超限后先退出迭代，保留连接用于发送 413。
-  for await (const part of request.iterator({ destroyOnReturn: false })) {
-    const chunk = part as Buffer;
-    size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw new BffError(413, 'invalid_request', '请求体超过大小限制');
-    chunks.push(chunk);
-  }
-  if (size === 0 && allowEmpty) return {};
-  let value: unknown;
-  try {
-    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
-  } catch {
-    throw invalid('body');
-  }
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw invalid('body');
-  return value as Record<string, unknown>;
 }

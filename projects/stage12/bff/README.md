@@ -30,6 +30,8 @@ node projects/stage12/bff/src/main.ts
 | `REALTIME_URL` | `http://127.0.0.1:4030` | Realtime Gateway HTTP 和 WebSocket |
 | `UPSTREAM_API_KEY` | 必填 | BFF 调用 Agent Core 和 Realtime Gateway 的服务凭据 |
 | `ALLOWED_ORIGINS` | `http://localhost:5178,http://127.0.0.1:5178` | 允许的浏览器来源，逗号分隔 |
+| `KNOWLEDGE_URL` | 未配置 | Python 知识服务的本机 HTTP 根地址 |
+| `KNOWLEDGE_INTERNAL_TOKEN` | 未配置 | BFF 调用 Python 知识服务的内部凭据 |
 
 部署时由一个 BFF 进程负责该 SQLite 文件和短票。工作台通过 Rust Edge 访问 HTTP 和 WebSocket。BFF 的 `/healthz` 用于本机就绪探针。
 
@@ -42,3 +44,19 @@ node projects/stage12/bff/src/main.ts
 创建运行时通过 `Idempotency-Key` 标识当前提交。在同一租户和主体下，使用同一会话、输入和键重试，会返回已有运行的当前状态。上游请求超时后，继续使用原键和原输入来确认本次是否已创建。BFF 会把首次提交参数和上游会话映射保存到 SQLite，供进程重启后恢复。
 
 `GET /v1/runs/:runId/events?after=0` 每次返回最多 200 条事件，按上游 `seq` 排序。取下一页时，把最后一条事件的 `seq` 放入 `after`。回读过的事件保存到 SQLite，方便下次补读。
+
+## 知识服务
+
+同时设置 `KNOWLEDGE_URL` 和 `KNOWLEDGE_INTERNAL_TOKEN` 即可启用。未设置时，知识路由和新知识运行返回 `503 upstream_unavailable`，已落库的运行可继续回放，普通运行可照常创建。完整工作台启动脚本负责启动 Python 和配置凭据。
+
+| 入口 | 权限 |
+| --- | --- |
+| `GET /v1/knowledge/documents`、`GET /v1/knowledge/documents/:sourceId` | `runs:read` |
+| `POST /v1/knowledge/search`、`POST /v1/knowledge/plans` | `runs:read` |
+| `POST /v1/knowledge/documents`、`POST /v1/knowledge/documents/:sourceId/rollback` | `runs:write` |
+
+BFF 校验 Edge 请求上下文、权限与工作区归属，再向 Python 发送原可信上下文与知识服务内部凭据。请求体上限为 64 KiB，内部响应上限为 8 MiB。文档原文按原 UTF-8 字符保存，引用用 Unicode 码点计下标。知识服务在写入时检查完整目录能否在响应上限内返回。目录达到容量时，导入返回 `422 invalid_request`，事务会回滚。
+
+知识运行通过相同的 `POST /v1/runs` 创建，提交 `{ "sessionId": "...", "knowledge": { "answerId": "...", "title": "..." } }` 和 `Idempotency-Key`，须同时有 `runs:read` 和 `runs:write`。BFF 从会话定位工作区，用回答编号和标题向 Python 申请计划，然后交由原审批流程执行。计划超过 Agent Core 的 8000 字符输入上限时返回 `400 invalid_request`，同一幂等键可用于修正后的提交。首次提交保存原计划和上游请求参数，超时重试及成功重放都复用这份计划。运行响应里的 `input` 和会话实时通知显示问题，`knowledgePlan` 保留完整计划和版本引用。
+
+知识运行的取消与审批也要求 `runs:read`，以及各自原有的操作权限。审批请求只提交 `decision`，工具参数由创建时的计划确定。

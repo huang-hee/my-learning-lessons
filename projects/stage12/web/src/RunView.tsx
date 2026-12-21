@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import type { Stage12RunStatus } from '@mll/contracts';
-import type { ApprovalDecision, Run } from './api';
+import type { ApprovalDecision, Citation, Run, createApi } from './api';
+import { citationKey, PlanCitations, PlanContent } from './KnowledgePlanView';
+import { KnowledgeSource } from './KnowledgeSource';
 import type { RunEvent, TimelineApproval, TimelineReference } from './timeline';
 import { displayInput, projectRun } from './timeline';
 import fileIcon from './assets/file.svg';
@@ -309,6 +311,7 @@ export function RunView({
   cancel,
   retry,
   compose,
+  knowledge,
 }: {
   run: Run;
   title: string;
@@ -318,10 +321,12 @@ export function RunView({
   cancel: () => void;
   retry: () => void;
   compose: (edit?: boolean) => void;
+  knowledge?: { api: ReturnType<typeof createApi>; workspaceId: string; back: () => void };
 }) {
   const [page, setPage] = useState<'live' | 'replay' | 'approval' | 'references'>('live');
   const [returnTo, setReturnTo] = useState<'live' | 'replay'>('live');
   const [replaySeq, setReplaySeq] = useState<number>();
+  const [knowledgeCitation, setKnowledgeCitation] = useState<Citation>();
   const live = projectRun(run, events);
   const timeline =
     replaySeq === undefined
@@ -345,6 +350,41 @@ export function RunView({
     setPage('references');
   }
 
+  const plan = run.knowledgePlan;
+  if (knowledgeCitation && knowledge) {
+    return (
+      <div className="view knowledge-view">
+        <div>
+          <small className="muted">{title}</small>
+          <h1>引用原文</h1>
+          <p className="muted">核对这条笔记所引用的原文版本。</p>
+        </div>
+        <button
+          className="knowledge-back"
+          type="button"
+          onClick={() => setKnowledgeCitation(undefined)}
+        >
+          {page === 'replay'
+            ? '返回运行回放'
+            : page === 'approval'
+              ? '返回审批记录'
+              : live.status === 'waiting_approval'
+                ? '返回审批'
+                : '返回运行'}
+        </button>
+        <KnowledgeSource
+          key={citationKey(knowledgeCitation)}
+          api={knowledge.api}
+          workspaceId={knowledge.workspaceId}
+          sourceId={knowledgeCitation.sourceId}
+          version={knowledgeCitation.version}
+          title={knowledgeCitation.title}
+          citation={knowledgeCitation}
+        />
+      </div>
+    );
+  }
+
   if (page === 'references') return <Sources references={trust} back={() => setPage(returnTo)} />;
 
   if (page === 'approval' && historicalApproval) {
@@ -362,6 +402,9 @@ export function RunView({
             </p>
           )}
           <Note approval={historicalApproval} quoted={false} />
+          {plan && knowledge && (
+            <PlanCitations citations={plan.citations} open={setKnowledgeCitation} />
+          )}
         </section>
         <div className="actions full-mobile">
           <button type="button" onClick={() => setPage('replay')}>
@@ -380,6 +423,9 @@ export function RunView({
           <span className="badge">只读历史</span>
         </div>
         <p className="muted">选择事件可查看当时的运行状态与审批内容。</p>
+        {plan && knowledge && (
+          <PlanCitations citations={plan.citations} open={setKnowledgeCitation} />
+        )}
         {historicalApproval && (
           <>
             <p>审批结果：{approvalLabel[historicalApproval.status]}</p>
@@ -447,6 +493,120 @@ export function RunView({
   const showEvidence = amounts.length > 0 || reference !== undefined;
   const pending = approval?.status === 'pending' && live.status === 'waiting_approval';
   const active = ['queued', 'running', 'waiting_approval'].includes(live.status);
+  if (plan && knowledge) {
+    const note = approval ? approvalText(approval) : plan.arguments;
+    const [firstCitation] = plan.citations;
+    const rejected = approval?.status === 'rejected';
+    const saved =
+      approval?.status === 'approved' &&
+      live.events.some(
+        (event) =>
+          event.eventType === 'tool.completed' && eventField(event, 'call_id') === approval.callId,
+      );
+    const cancelled = live.status === 'cancelled';
+    return (
+      <div className="view knowledge-view">
+        <button
+          type="button"
+          className="mobile-only knowledge-back"
+          disabled={busy}
+          onClick={knowledge.back}
+        >
+          返回知识库
+        </button>
+        <div className="heading">
+          <h1>{title}</h1>
+          <span className="badge" data-state={live.status} role="status">
+            {rejected ? '已拒绝' : statusLabel[live.status]}
+          </span>
+        </div>
+        {pending && <p className="muted">核对笔记参数，再决定是否保存。</p>}
+        <section className="panel knowledge-plan" aria-label="笔记参数">
+          <small>笔记标题</small>
+          <h2>{note.title}</h2>
+          <PlanContent content={note.content} />
+          <PlanCitations
+            citations={plan.citations}
+            open={plan.citations.length > 1 ? setKnowledgeCitation : undefined}
+          />
+          {plan.citations.length === 1 && firstCitation && (
+            <button
+              type="button"
+              className="knowledge-tinted"
+              onClick={() => setKnowledgeCitation(firstCitation)}
+            >
+              查看引用原文
+            </button>
+          )}
+          {active && !saved && (
+            <div className="actions knowledge-run-actions" role="group" aria-label="运行操作">
+              {pending && (
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => decide(approval.callId, 'approve')}
+                  >
+                    批准保存笔记
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => decide(approval.callId, 'reject')}
+                  >
+                    拒绝保存
+                  </button>
+                </div>
+              )}
+              <button type="button" className="knowledge-quiet" disabled={busy} onClick={cancel}>
+                取消运行
+              </button>
+            </div>
+          )}
+        </section>
+        {saved && (
+          <p className="knowledge-feedback" data-tone="success" role="status">
+            已保存笔记「{note.title}」。
+          </p>
+        )}
+        {rejected && (
+          <p className="knowledge-feedback" data-tone="warning" role="status">
+            审批已拒绝，笔记未写入。
+          </p>
+        )}
+        {cancelled && !saved && (
+          <p className="muted">
+            {approval?.status === 'approved'
+              ? '运行已取消，尚未确认保存结果。'
+              : '运行已取消，笔记未写入。'}
+          </p>
+        )}
+        {live.status === 'failed' && <p role="alert">{live.error ?? '运行未完成，请重试。'}</p>}
+        <Timeline groups={groups} approvals={live.approvals} pending={pending} />
+        <div className="actions">
+          <button
+            type="button"
+            className="knowledge-quiet desktop-only"
+            disabled={busy}
+            onClick={knowledge.back}
+          >
+            返回知识库
+          </button>
+          {!active && live.events.length > 0 && (
+            <button type="button" onClick={() => setPage('replay')}>
+              回放运行
+            </button>
+          )}
+          {live.status === 'failed' && (
+            <button type="button" disabled={busy} onClick={retry}>
+              重试运行
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
   const approved = live.status === 'completed' && approval?.status === 'approved';
   const rejected = live.status === 'completed' && approval?.status === 'rejected';
   const savedNote = approved ? approvalText(approval) : undefined;

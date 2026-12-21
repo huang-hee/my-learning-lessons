@@ -4,7 +4,7 @@ info:
   version: '1'
   description: |
     工作台通过 Rust Edge 调用 HTTP 接口和建立 WebSocket 连接。
-    配置 BFF 后，Edge 才注册工作区、会话、运行、换票和 WebSocket 路由。
+    配置 BFF 后，Edge 才注册工作区、会话、运行、知识库、换票和 WebSocket 路由。
     未注册的路径返回 404，已注册的路径使用不支持的方法时返回 405。受保护的路径先鉴权。
     Edge 接受可选的 X-Request-Id 和 traceparent。未提供有效的 X-Request-Id 时由 Edge 生成。
     业务请求体上限为 Edge 的 1 MiB 和 BFF 解析 JSON 时的 64 KiB。
@@ -185,6 +185,242 @@ paths:
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
+  /v1/knowledge/documents:
+    get:
+      operationId: listKnowledgeDocuments
+      summary: 列出工作区的知识文档及版本
+      description: 需要 runs:read 权限。canWrite 表示当前身份是否具备 runs:write 权限。文档内的版本按版本号升序返回。
+      parameters:
+        - $ref: '#/components/parameters/KnowledgeWorkspaceId'
+      responses:
+        '200':
+          description: 工作区的文档及当前身份的写入权限
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/DocumentList' }
+              example:
+                documents:
+                  - &travelDocument
+                    sourceId: doc_travel
+                    title: 差旅管理办法
+                    activeVersion: 1
+                    versions: [{ version: 1, chunkCount: 2, createdAt: '2026-01-01T00:00:00.000Z' }]
+                canWrite: true
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+    post:
+      operationId: importKnowledgeDocument
+      summary: 发布知识文档版本
+      description: |
+        需要 runs:write 权限。标题去掉首尾空白，同一工作区内同标题归入同一文档。
+        提交当前版本的相同原文时返回现有文档和 201。新原文创建递增版本并设为当前版本。
+        原文按纯文本或 Markdown 存储，保留空白和换行。导入失败时保留已发布版本。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/ImportDocumentRequest' }
+            example:
+              workspaceId: ws_demo
+              title: 差旅管理办法
+              text: &travelText "差旅管理办法\n\n第 4.2 条 上海住宿每晚上限 650 元。超出部分须补充说明。"
+      responses:
+        '201':
+          description: 发布后的文档和版本列表
+          headers: *businessHeaders
+          content: &knowledgeDocumentContent
+            application/json:
+              schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/DocumentResponse' }
+              example: { document: *travelDocument }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '422':
+          description: 发布会使工作区的文档版本目录超过 8 MiB（invalid_request，details.field 为 workspaceId）。已有版本及当前版本保持不变。
+          headers: *correlationHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/error-response.schema.json' }
+              example:
+                error:
+                  code: invalid_request
+                  message: 工作区文档版本目录已达响应容量上限
+                  requestId: import_demo
+                  retryable: false
+                  details: { field: workspaceId }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/knowledge/documents/{sourceId}:
+    parameters:
+      - $ref: '#/components/parameters/KnowledgeSourceId'
+    get:
+      operationId: getKnowledgeDocumentVersion
+      summary: 读取指定版本的完整原文
+      description: 需要 runs:read 权限。任意已发布版本均可按版本号读取。
+      parameters:
+        - $ref: '#/components/parameters/KnowledgeWorkspaceId'
+        - name: version
+          in: query
+          required: true
+          description: 已发布的版本号，使用不带前导零的十进制数字且只出现一次。
+          schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/VersionNumber' }
+      responses:
+        '200':
+          description: 被请求版本的完整原文
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/DocumentVersion' }
+              example: { sourceId: doc_travel, title: 差旅管理办法, version: 1, text: *travelText }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/knowledge/documents/{sourceId}/rollback:
+    parameters:
+      - $ref: '#/components/parameters/KnowledgeSourceId'
+    post:
+      operationId: rollbackKnowledgeDocument
+      summary: 将指定版本设为当前版本
+      description: 需要 runs:write 权限。保留全部历史版本和引用原文。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/RollbackRequest' }
+            example: { workspaceId: ws_demo, version: 1 }
+      responses:
+        '200':
+          description: 切换当前版本后的文档和版本列表
+          headers: *businessHeaders
+          content: *knowledgeDocumentContent
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/knowledge/search:
+    post:
+      operationId: searchKnowledge
+      summary: 查询当前版本并返回带引用的回答或拒答
+      description: |
+        需要 runs:read 权限。每个引用的范围按指定版本原文的 Unicode 码点计数，左闭右开。
+        证据不足时返回 status=refused、answerId=null 和空引用列表，HTTP 状态仍为 200。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/SearchRequest' }
+            example: { workspaceId: ws_demo, question: &travelQuestion '上海住宿每晚上限是多少？' }
+      responses:
+        '200':
+          description: 检索回答或拒答
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/SearchResult' }
+              examples:
+                answered:
+                  value:
+                    answerId: ans_travel
+                    question: *travelQuestion
+                    status: answered
+                    answer: 上海住宿每晚上限 650 元。
+                    citations: &travelCitations
+                      - sourceId: doc_travel
+                        title: 差旅管理办法
+                        version: 1
+                        chunkId: chunk_travel
+                        start: 8
+                        end: 31
+                        quote: 第 4.2 条 上海住宿每晚上限 650 元。
+                refused:
+                  value:
+                    answerId: null
+                    question: 深圳租车每天限额是多少？
+                    status: refused
+                    answer: 当前知识库没有足够的依据回答这个问题。
+                    citations: []
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/knowledge/plans:
+    post:
+      operationId: previewKnowledgePlan
+      summary: 从已回答的检索结果预览笔记计划
+      description: |
+        需要 runs:read 权限。客户端可编辑标题。服务端按回答快照生成正文和引用，预览没有工具副作用。
+        回答仍引用检索时的版本，包括已切换为历史版本的文档。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/PlanRequest' }
+            example: { workspaceId: ws_demo, answerId: ans_travel, title: 上海差旅笔记 }
+      responses:
+        '200':
+          description: 已校验的笔记计划
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/knowledge.schema.json#/$defs/PlanResponse' }
+              example:
+                plan:
+                  answerId: ans_travel
+                  question: *travelQuestion
+                  tool: save_note
+                  arguments:
+                    title: 上海差旅笔记
+                    content: '上海住宿每晚上限 650 元。来源：差旅管理办法 v1。'
+                  citations: *travelCitations
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
   /v1/runs:
     get:
       operationId: listRuns
@@ -225,8 +461,11 @@ paths:
       operationId: createRun
       summary: 发起运行或重放已确认的创建请求
       description: |
-        需要 runs:write 权限。键在租户和主体内独立使用。
-        用同一个键、同一个 sessionId 和完全相同的 input 重试。已创建的运行通过 200 返回。
+        普通运行需要 runs:write。知识运行及其重放同时需要 runs:read 和 runs:write。
+        创建知识运行时只提交 answerId 和标题，服务端从会话所属的工作区重新生成计划。
+        笔记仍通过运行的工具审批写入。返回的 input 为原问题，knowledgePlan 为实际提交的计划。
+        普通输入保留原有文本格式，禁止使用预留标记 [[scenario:knowledge-note]]。
+        键在租户和主体内独立使用。使用相同的键、sessionId 和请求内容重试，已创建的运行通过 200 返回。
       parameters:
         - name: Idempotency-Key
           in: header
@@ -237,12 +476,13 @@ paths:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [sessionId, input]
-              properties:
-                sessionId: { $ref: '#/components/schemas/ResourceId' }
-                input: { type: string, minLength: 1, maxLength: 8000, pattern: '\S' }
+            schema: { $ref: '#/components/schemas/CreateRunRequest' }
+            examples:
+              text:
+                value: { sessionId: session_demo, input: 查看这次差旅的审批状态 }
+              knowledge:
+                value:
+                  { sessionId: session_demo, knowledge: { answerId: ans_travel, title: 上海笔记 } }
       responses:
         '200':
           description: 幂等重放，返回已有运行
@@ -347,7 +587,7 @@ paths:
     post:
       operationId: cancelRun
       summary: 取消运行
-      description: 需要 runs:write 权限。已经结束的运行返回当前记录。
+      description: 需要 runs:write 权限。取消知识运行还需 runs:read。已经结束的运行返回当前记录。
       requestBody: { $ref: '#/components/requestBodies/OptionalObject' }
       responses:
         '200':
@@ -376,7 +616,9 @@ paths:
     post:
       operationId: decideApproval
       summary: 批准或拒绝工具调用
-      description: 需要 approvals:write 权限。重复提交相同决定返回当前运行。
+      description: |
+        需要 approvals:write 权限。对知识运行提交决定还需 runs:read，请求体仅包含 decision 字段。
+        重复提交相同决定返回当前运行。
       requestBody:
         required: true
         content:
@@ -510,6 +752,18 @@ components:
       required: true
       description: 创建运行时返回的 run.id。
       schema: { $ref: '#/components/schemas/ResourceId' }
+    KnowledgeWorkspaceId:
+      name: workspaceId
+      in: query
+      required: true
+      description: 当前主体的工作区 ID，只出现一次。
+      schema: { $ref: '#/components/schemas/ResourceId' }
+    KnowledgeSourceId:
+      name: sourceId
+      in: path
+      required: true
+      description: 导入响应返回的文档 ID。
+      schema: { $ref: '#/components/schemas/ResourceId' }
     Origin:
       name: Origin
       in: header
@@ -586,15 +840,15 @@ components:
       headers: *correlationHeaders
       content: *errorContent
     BadUpstream:
-      description: BFF 无法读取任务服务的有效响应（upstream_unavailable）
+      description: BFF 无法读取任务或知识服务的有效响应（upstream_unavailable）
       headers: *correlationHeaders
       content: *errorContent
     Unavailable:
-      description: 策略服务或 BFF 暂不可用，或 BFF 响应超过 Edge 的 8 MiB 转发上限（upstream_unavailable）
+      description: 策略服务、BFF 或知识服务暂不可用，或 BFF 响应超过 Edge 的 8 MiB 转发上限（upstream_unavailable）
       headers: *correlationHeaders
       content: *errorContent
     Timeout:
-      description: 等待策略服务、BFF 或任务服务超过时限（timeout）
+      description: 等待策略服务、BFF、任务或知识服务超过时限（timeout）
       headers: *correlationHeaders
       content: *errorContent
   schemas:
@@ -621,6 +875,25 @@ components:
         title: { type: string, minLength: 1, maxLength: 200 }
         createdAt: { type: string, format: date-time }
       additionalProperties: false
+    CreateRunRequest:
+      oneOf:
+        - type: object
+          required: [sessionId, input]
+          properties:
+            sessionId: { $ref: '#/components/schemas/ResourceId' }
+            input:
+              type: string
+              minLength: 1
+              maxLength: 8000
+              pattern: '\S'
+              not: { pattern: '\[\[scenario:knowledge-note\]\]' }
+          not: { required: [knowledge] }
+        - type: object
+          required: [sessionId, knowledge]
+          properties:
+            sessionId: { $ref: '#/components/schemas/ResourceId' }
+            knowledge: { $ref: './src/schemas/knowledge.schema.json#/$defs/PlanSelection' }
+          additionalProperties: false
     Run:
       type: object
       required: [id, sessionId, input, status, createdAt, lastSeq]
@@ -633,6 +906,7 @@ components:
           enum: [queued, running, waiting_approval, completed, failed, cancelled]
         createdAt: { type: string, format: date-time }
         lastSeq: { $ref: '#/components/schemas/NonnegativeSequence' }
+        knowledgePlan: { $ref: './src/schemas/knowledge.schema.json#/$defs/Plan' }
       additionalProperties: false
     RunResponse:
       type: object

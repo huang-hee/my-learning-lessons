@@ -2,6 +2,14 @@ import type {
   Stage12ErrorCode,
   Stage12ErrorResponse,
   Stage12EventEnvelope,
+  Stage12KnowledgeCitation as Citation,
+  Stage12KnowledgeDocument as KnowledgeDocument,
+  Stage12KnowledgeDocumentList,
+  Stage12KnowledgeDocumentVersion as SourceDocument,
+  Stage12KnowledgePlan as KnowledgePlan,
+  Stage12KnowledgePlanSelection as KnowledgePlanRequest,
+  Stage12KnowledgeSearchResult as KnowledgeAnswer,
+  Stage12KnowledgeVersion as KnowledgeVersion,
   Stage12RunStatus,
 } from '@mll/contracts';
 
@@ -24,7 +32,18 @@ export interface Run {
   status: Stage12RunStatus;
   createdAt: string;
   lastSeq: number;
+  knowledgePlan?: KnowledgePlan;
 }
+
+export type {
+  Citation,
+  KnowledgeAnswer,
+  KnowledgeDocument,
+  KnowledgePlan,
+  KnowledgePlanRequest,
+  KnowledgeVersion,
+  SourceDocument,
+};
 
 export type ApprovalDecision = 'approve' | 'reject';
 
@@ -41,7 +60,7 @@ export interface WorkbenchApi {
   getRun(runId: string, signal?: AbortSignal): Promise<Run>;
   createRun(
     sessionId: string,
-    input: string,
+    input: string | KnowledgePlanRequest,
     idempotencyKey: string,
     signal?: AbortSignal,
   ): Promise<Run>;
@@ -54,6 +73,38 @@ export interface WorkbenchApi {
   ): Promise<Run>;
   listEvents(runId: string, after: number, signal?: AbortSignal): Promise<Stage12EventEnvelope[]>;
   createTicket(signal?: AbortSignal): Promise<Ticket>;
+}
+
+interface KnowledgeApi {
+  listDocuments(workspaceId: string, signal?: AbortSignal): Promise<Stage12KnowledgeDocumentList>;
+  importDocument(
+    workspaceId: string,
+    title: string,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeDocument>;
+  readDocument(
+    workspaceId: string,
+    sourceId: string,
+    version: number,
+    signal?: AbortSignal,
+  ): Promise<SourceDocument>;
+  rollbackDocument(
+    workspaceId: string,
+    sourceId: string,
+    version: number,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeDocument>;
+  searchKnowledge(
+    workspaceId: string,
+    question: string,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeAnswer>;
+  createKnowledgePlan(
+    workspaceId: string,
+    knowledge: KnowledgePlanRequest,
+    signal?: AbortSignal,
+  ): Promise<KnowledgePlan>;
 }
 
 export class ApiError extends Error {
@@ -109,7 +160,16 @@ function runPath(runId: string): string {
   return `/v1/runs/${encodeURIComponent(runId)}`;
 }
 
-export function createApi(token: string, fetcher: typeof fetch = fetch): WorkbenchApi {
+const knowledgePath = '/v1/knowledge';
+
+function documentPath(sourceId: string): string {
+  return `${knowledgePath}/documents/${encodeURIComponent(sourceId)}`;
+}
+
+export function createApi(
+  token: string,
+  fetcher: typeof fetch = fetch,
+): WorkbenchApi & KnowledgeApi {
   async function request<T>(
     path: string,
     signal?: AbortSignal,
@@ -182,8 +242,10 @@ export function createApi(token: string, fetcher: typeof fetch = fetch): Workben
       return (await request<{ run: Run }>(runPath(runId), signal)).run;
     },
     async createRun(sessionId, input, idempotencyKey, signal) {
+      const body =
+        typeof input === 'string' ? { sessionId, input } : { sessionId, knowledge: input };
       const send = () =>
-        post<{ run: Run }>('/v1/runs', { sessionId, input }, signal, {
+        post<{ run: Run }>('/v1/runs', body, signal, {
           'Idempotency-Key': idempotencyKey,
         });
       try {
@@ -212,5 +274,40 @@ export function createApi(token: string, fetcher: typeof fetch = fetch): Workben
       ).events;
     },
     createTicket: (signal) => post<Ticket>('/v1/tickets', {}, signal),
+    listDocuments(workspaceId, signal) {
+      const query = new URLSearchParams({ workspaceId });
+      return request(`${knowledgePath}/documents?${query}`, signal);
+    },
+    async importDocument(workspaceId, title, text, signal) {
+      const { document } = await post<{ document: KnowledgeDocument }>(
+        `${knowledgePath}/documents`,
+        { workspaceId, title, text },
+        signal,
+      );
+      return document;
+    },
+    readDocument(workspaceId, sourceId, version, signal) {
+      const query = new URLSearchParams({ workspaceId, version: String(version) });
+      return request(`${documentPath(sourceId)}?${query}`, signal);
+    },
+    async rollbackDocument(workspaceId, sourceId, version, signal) {
+      const { document } = await post<{ document: KnowledgeDocument }>(
+        `${documentPath(sourceId)}/rollback`,
+        { workspaceId, version },
+        signal,
+      );
+      return document;
+    },
+    searchKnowledge(workspaceId, question, signal) {
+      return post(`${knowledgePath}/search`, { workspaceId, question }, signal);
+    },
+    async createKnowledgePlan(workspaceId, knowledge, signal) {
+      const { plan } = await post<{ plan: KnowledgePlan }>(
+        `${knowledgePath}/plans`,
+        { workspaceId, ...knowledge },
+        signal,
+      );
+      return plan;
+    },
   };
 }

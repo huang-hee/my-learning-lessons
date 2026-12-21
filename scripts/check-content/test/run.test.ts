@@ -84,7 +84,7 @@ describe('runContentChecks', () => {
       },
     };
     const results = await runContentChecks(repoRoot, [check]);
-    expect(seen).toEqual([188]);
+    expect(seen).toEqual([192]);
     expect(results[1]).toEqual({ name: '示例检查', issues: [{ location: 'x', message: 'y' }] });
   });
 });

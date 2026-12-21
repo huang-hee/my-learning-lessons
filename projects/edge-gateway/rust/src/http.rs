@@ -21,6 +21,8 @@ use crate::{
     policy::{EdgeContext, PolicyClient, PolicyError, PolicyTarget},
 };
 
+const MAX_KNOWLEDGE_REQUEST_BYTES: usize = 64 * 1024;
+
 pub struct AppState {
     authenticator: Authenticator,
     policy: PolicyClient,
@@ -58,6 +60,14 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route("/v1/runs/{run_id}/cancel", any(business))
             .route("/v1/runs/{run_id}/approvals/{call_id}", any(business))
             .route("/v1/tickets", any(business))
+            .route("/v1/knowledge/documents", any(business))
+            .route("/v1/knowledge/documents/{source_id}", any(business))
+            .route(
+                "/v1/knowledge/documents/{source_id}/rollback",
+                any(business),
+            )
+            .route("/v1/knowledge/search", any(business))
+            .route("/v1/knowledge/plans", any(business))
             .route("/v1/ws", any(websocket));
     }
     router
@@ -145,6 +155,17 @@ fn business_target<'a>(
             ("approvals.decide", "approvals", *call_id, Some(*run_id))
         }
         (&Method::POST, ["tickets"]) => ("runs.read", "tickets", "issue", None),
+        (&Method::GET, ["knowledge", "documents"]) => ("runs.read", "knowledge", "list", None),
+        (&Method::POST, ["knowledge", "documents"]) => ("runs.create", "knowledge", "create", None),
+        (&Method::GET, ["knowledge", "documents", source_id]) => {
+            ("runs.read", "knowledge", *source_id, None)
+        }
+        (&Method::POST, ["knowledge", "documents", source_id, "rollback"]) => {
+            ("runs.create", "knowledge", *source_id, None)
+        }
+        (&Method::POST, ["knowledge", operation @ ("search" | "plans")]) => {
+            ("runs.read", "knowledge", *operation, None)
+        }
         _ => return None,
     };
     Some((
@@ -179,6 +200,11 @@ async fn business(
     if !valid_path_id(target.resource_id) || run_id.is_some_and(|id| !valid_path_id(id)) {
         return bff_error_response(BffError::InvalidRequest, request_id);
     }
+    let max_request_bytes = if parts.uri.path().starts_with("/v1/knowledge/") {
+        MAX_KNOWLEDGE_REQUEST_BYTES
+    } else {
+        MAX_REQUEST_BYTES
+    };
     let idempotency_key = match idempotency_key(&parts.headers) {
         Ok(key) => key.map(str::to_owned),
         Err(error) => return bff_error_response(error, request_id),
@@ -205,7 +231,7 @@ async fn business(
     {
         return policy_error_response(error, request_id);
     }
-    let body = match timeout(REQUEST_BODY_TIMEOUT, to_bytes(body, MAX_REQUEST_BYTES)).await {
+    let body = match timeout(REQUEST_BODY_TIMEOUT, to_bytes(body, max_request_bytes)).await {
         Ok(Ok(body)) => body,
         Ok(Err(error))
             if error
@@ -442,6 +468,9 @@ fn error_response(
 }
 
 #[cfg(test)]
+mod knowledge_tests;
+
+#[cfg(test)]
 mod tests {
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
@@ -449,8 +478,8 @@ mod tests {
 
     use super::*;
 
-    fn app(bff: Option<crate::config::BffConfig>) -> Router {
-        let config = Config {
+    pub(super) fn test_config(bff: Option<crate::config::BffConfig>) -> Config {
+        Config {
             host: "127.0.0.1".into(),
             port: 4070,
             api_key_hashes: [crate::config::sha256("demo-key")].into_iter().collect(),
@@ -462,8 +491,11 @@ mod tests {
             policy_timeout: crate::config::DEFAULT_POLICY_TIMEOUT,
             policy_max_in_flight: crate::config::DEFAULT_POLICY_MAX_IN_FLIGHT,
             bff,
-        };
-        router(Arc::new(AppState::new(config)))
+        }
+    }
+
+    fn app(bff: Option<crate::config::BffConfig>) -> Router {
+        router(Arc::new(AppState::new(test_config(bff))))
     }
 
     #[tokio::test]

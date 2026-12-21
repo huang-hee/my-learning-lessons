@@ -11,6 +11,7 @@ import { loadConfig } from '../../../realtime-gateway/node/src/config.ts';
 import { createGateway } from '../../../realtime-gateway/node/src/gateway.ts';
 import { createLogger } from '../../../realtime-gateway/node/src/logger.ts';
 import type { ServerMessage } from '../../../realtime-gateway/node/src/protocol.ts';
+import { KNOWLEDGE_MARKER } from '../src/knowledge-plan.ts';
 import { createRealtimeBridge } from '../src/realtime.ts';
 
 const ORIGIN = 'http://workbench.test';
@@ -42,16 +43,22 @@ type ResolvedTopic = Exclude<ReturnType<NonNullable<TestOptions['resolveTopic']>
 async function fixture(options: TestOptions = {}) {
   const owned = new Map<string, ResolvedTopic>();
   const checkedTopics = new Set<string>();
+  const knowledgeQuestions = new Map<string, string>();
+  const resolveTopic: NonNullable<TestOptions['resolveTopic']> = (identity, topic) => {
+    checkedTopics.add(topic);
+    return identity.tenantId === context.tenantId && identity.subjectId === context.subjectId
+      ? (owned.get(topic) ?? null)
+      : null;
+  };
   const bridge = createRealtimeBridge({
     realtimeUrl: 'http://127.0.0.1:1',
     apiKey: KEY,
     allowedOrigins: [ORIGIN, SECOND_ORIGIN],
     verifyInternal: (request) => request.headers['x-edge-token'] === EDGE_TOKEN,
-    resolveTopic(identity, topic) {
-      checkedTopics.add(topic);
-      return identity.tenantId === context.tenantId && identity.subjectId === context.subjectId
-        ? (owned.get(topic) ?? null)
-        : null;
+    resolveTopic,
+    resolveSessionRun(identity, _sessionId, runId) {
+      if (resolveTopic(identity, `run:${runId}`) === null) return null;
+      return { question: knowledgeQuestions.get(runId) };
     },
     ...options,
   });
@@ -62,7 +69,7 @@ async function fixture(options: TestOptions = {}) {
     bridge.close();
     await closeServer(server);
   });
-  return { bridge, url, owned, checkedTopics };
+  return { bridge, url, owned, checkedTopics, knowledgeQuestions };
 }
 
 async function realGateway() {
@@ -460,3 +467,35 @@ test('真实 WS 慢客户端达到积压限制后清理，其他连接仍可收�
   await fast.wait({ type: 'pong' });
   slow.ws.resume();
 }, 10_000);
+
+test('知识会话 run.created 实时和重新订阅都返回问题文本', async () => {
+  const { url, agent } = await realGateway();
+  const f = await fixture({ realtimeUrl: url });
+  const peer = await browser(f);
+  f.owned.set('session:local-session', 'unmapped');
+  peer.send({ type: 'subscribe', id: 'live', topic: 'session:local-session' });
+  await peer.wait({ type: 'subscribed', id: 'live' });
+
+  const run = agent.createRun(`${KNOWLEDGE_MARKER} dGVzdA`);
+  const question = '今晚住宿每晚多少？';
+  f.owned.set('session:local-session', `session:${run.sessionId}`);
+  f.owned.set(`run:${run.id}`, `run:${run.id}`);
+  f.knowledgeQuestions.set(run.id, question);
+  f.bridge.notifySessionMapped('local-session', run.id);
+
+  const event = {
+    type: 'event' as const,
+    event: 'run.created',
+    seq: 1,
+    data: { run_id: run.id, input: question },
+  };
+  await peer.wait({ ...event, id: 'live' });
+  const recovered = await browser(f);
+  recovered.send({
+    type: 'subscribe',
+    id: 'recovered',
+    topic: 'session:local-session',
+    last_seq: 0,
+  });
+  await recovered.wait({ ...event, id: 'recovered' });
+});

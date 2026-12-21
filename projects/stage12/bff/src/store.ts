@@ -1,4 +1,9 @@
-import type { Stage12EventEnvelope, Stage12RequestContext, Stage12RunStatus } from '@mll/contracts';
+import type {
+  Stage12EventEnvelope,
+  Stage12KnowledgePlan,
+  Stage12RequestContext,
+  Stage12RunStatus,
+} from '@mll/contracts';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -29,11 +34,15 @@ export interface Run {
   status: Stage12RunStatus;
   createdAt: string;
   lastSeq: number;
+  knowledgePlan?: Stage12KnowledgePlan;
 }
 
-export interface RunRecord extends Run {
+export interface RunRecord extends Omit<Run, 'knowledgePlan'> {
   requestId: string;
+  knowledgeNote: 0 | 1;
 }
+
+export type RunSubmission = { input: string } | { knowledgeKey: string };
 
 interface Reservation {
   sessionId: string;
@@ -41,6 +50,7 @@ interface Reservation {
   requestId: string;
   upstreamSessionId: string | null;
   runId: string | null;
+  knowledgeKey: string | null;
 }
 
 export function terminal(status: Stage12RunStatus): boolean {
@@ -70,7 +80,8 @@ const schema = `
     status TEXT NOT NULL,
     createdAt TEXT NOT NULL,
     lastSeq INTEGER NOT NULL,
-    requestId TEXT NOT NULL
+    requestId TEXT NOT NULL,
+    knowledgeNote INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS runs_by_session ON runs(sessionId);
   CREATE TABLE IF NOT EXISTS run_requests (
@@ -82,6 +93,7 @@ const schema = `
     requestId TEXT NOT NULL,
     upstreamSessionId TEXT,
     runId TEXT REFERENCES runs(id),
+    knowledgeKey TEXT,
     PRIMARY KEY (tenant_id, subject_id, key)
   );
   CREATE UNIQUE INDEX IF NOT EXISTS pending_request_by_session
@@ -102,7 +114,26 @@ export class Store {
     this.#db = new DatabaseSync(path, { timeout: 5000, enableForeignKeyConstraints: true });
     try {
       this.#db.exec('PRAGMA journal_mode = WAL');
-      this.#db.exec(schema);
+      this.#transaction(() => {
+        this.#db.exec(schema);
+        // 保留 G2 的既有运行与待确认请求。
+        if (
+          !this.#db
+            .prepare('PRAGMA table_info(runs)')
+            .all()
+            .some(({ name }) => name === 'knowledgeNote')
+        ) {
+          this.#db.exec('ALTER TABLE runs ADD COLUMN knowledgeNote INTEGER NOT NULL DEFAULT 0');
+        }
+        if (
+          !this.#db
+            .prepare('PRAGMA table_info(run_requests)')
+            .all()
+            .some(({ name }) => name === 'knowledgeKey')
+        ) {
+          this.#db.exec('ALTER TABLE run_requests ADD COLUMN knowledgeKey TEXT');
+        }
+      });
     } catch (error) {
       this.#db.close();
       throw error;
@@ -179,50 +210,73 @@ export class Store {
       .get(id, context.tenantId, context.subjectId) as unknown as RunRecord | undefined;
   }
 
+  checkRunReservation(
+    context: Stage12RequestContext,
+    sessionId: string,
+    key: string,
+    submission: RunSubmission,
+  ): Reservation | undefined {
+    const existing = this.#db
+      .prepare('SELECT * FROM run_requests WHERE tenant_id = ? AND subject_id = ? AND key = ?')
+      .get(context.tenantId, context.subjectId, key) as unknown as Reservation | undefined;
+    if (existing) {
+      const sameInput =
+        'input' in submission
+          ? existing.knowledgeKey === null && existing.input === submission.input
+          : existing.knowledgeKey === submission.knowledgeKey;
+      if (existing.sessionId !== sessionId || !sameInput) {
+        throw new BffError(409, 'idempotency_conflict', '幂等键已用于另一条请求');
+      }
+      return existing;
+    }
+    if (
+      this.#db
+        .prepare('SELECT 1 FROM run_requests WHERE sessionId = ? AND runId IS NULL')
+        .get(sessionId)
+    ) {
+      throw new BffError(
+        409,
+        'invalid_request',
+        '会话有一笔结果待确认的创建请求，请用原幂等键重试',
+        true,
+        { reason: 'run_creation_pending' },
+      );
+    }
+    return undefined;
+  }
+
   reserveRun(
     context: Stage12RequestContext,
     sessionId: string,
     key: string,
+    submission: RunSubmission,
     input: string,
   ): Reservation {
     const { tenantId, subjectId, requestId } = context;
     return this.#transaction(() => {
-      const existing = this.#db
-        .prepare('SELECT * FROM run_requests WHERE tenant_id = ? AND subject_id = ? AND key = ?')
-        .get(tenantId, subjectId, key) as unknown as Reservation | undefined;
-      if (existing) {
-        if (existing.sessionId !== sessionId || existing.input !== input) {
-          throw new BffError(409, 'idempotency_conflict', '幂等键已用于另一条请求');
-        }
-        return existing;
-      }
-
-      if (
-        this.#db
-          .prepare('SELECT 1 FROM run_requests WHERE sessionId = ? AND runId IS NULL')
-          .get(sessionId)
-      ) {
-        throw new BffError(
-          409,
-          'invalid_request',
-          '会话有一笔结果待确认的创建请求，请用原幂等键重试',
-          true,
-          {
-            reason: 'run_creation_pending',
-          },
-        );
-      }
+      const existing = this.checkRunReservation(context, sessionId, key, submission);
+      if (existing) return existing;
 
       const session = this.findSession(context, sessionId);
       if (!session) throw new Error('创建运行前必须确认会话归属');
       const upstreamSessionId = session.upstreamSessionId;
+      const knowledgeKey = 'knowledgeKey' in submission ? submission.knowledgeKey : null;
       this.#db
         .prepare(
-          `INSERT INTO run_requests (tenant_id, subject_id, key, sessionId, input, requestId, upstreamSessionId)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO run_requests (tenant_id, subject_id, key, sessionId, input, requestId, upstreamSessionId, knowledgeKey)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(tenantId, subjectId, key, sessionId, input, requestId, upstreamSessionId);
-      return { sessionId, input, requestId, upstreamSessionId, runId: null };
+        .run(
+          tenantId,
+          subjectId,
+          key,
+          sessionId,
+          input,
+          requestId,
+          upstreamSessionId,
+          knowledgeKey,
+        );
+      return { sessionId, input, requestId, upstreamSessionId, runId: null, knowledgeKey };
     });
   }
 
@@ -250,9 +304,12 @@ export class Store {
         throw new Error('上游运行与会话的映射不一致');
       }
       const existingRun = this.findRun(context, agent.id);
+      const knowledgeNote = reservation.knowledgeKey === null ? 0 : 1;
       if (
         existingRun &&
-        (existingRun.sessionId !== session.id || existingRun.input !== reservation.input)
+        (existingRun.sessionId !== session.id ||
+          existingRun.input !== reservation.input ||
+          existingRun.knowledgeNote !== knowledgeNote)
       ) {
         throw new Error('上游运行与本地记录不一致');
       }
@@ -262,8 +319,8 @@ export class Store {
         .run(agent.upstreamSessionId, session.id);
       this.#db
         .prepare(
-          `INSERT INTO runs (id, sessionId, input, status, createdAt, lastSeq, requestId)
-           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+          `INSERT INTO runs (id, sessionId, input, status, createdAt, lastSeq, requestId, knowledgeNote)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
         )
         .run(
           agent.id,
@@ -273,6 +330,7 @@ export class Store {
           agent.createdAt,
           agent.lastSeq,
           reservation.requestId,
+          knowledgeNote,
         );
       this.#db
         .prepare(

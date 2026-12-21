@@ -1,10 +1,18 @@
-import type { Stage12EventEnvelope, Stage12RequestContext } from '@mll/contracts';
+import type {
+  Stage12EventEnvelope,
+  Stage12KnowledgePlan,
+  Stage12RequestContext,
+} from '@mll/contracts';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AgentError, MAX_EVENT_BATCH_SIZE, type AgentClient, type AgentRun } from '../src/agent.ts';
 import { createBffApp } from '../src/app.ts';
+import { BffError, notFound } from '../src/errors.ts';
+import { KNOWLEDGE_MARKER } from '../src/knowledge-plan.ts';
+import type { KnowledgeApi } from '../src/knowledge.ts';
 import type { Run, Session } from '../src/store.ts';
 
 const identity: Stage12RequestContext = {
@@ -59,11 +67,12 @@ function fixtures() {
   return { agent };
 }
 
-async function start(client: AgentClient, path = ':memory:') {
+async function start(client: AgentClient, path = ':memory:', knowledge?: KnowledgeApi) {
   const app = createBffApp({
     databasePath: path,
     internalToken: authToken,
     agent: client,
+    knowledge,
     realtimeUrl: 'http://127.0.0.1:1',
     apiKey: 'unit-test-upstream-key',
     allowedOrigins: ['http://localhost:5178'],
@@ -463,5 +472,368 @@ describe('Stage 12 BFF HTTP 入口', () => {
     expect(await (await resumed.request(`${url}?after=201`)).json()).toEqual({ events: [] });
     expect((await bodyRun(await resumed.request(`/v1/runs/${run.id}`))).status).toBe('completed');
     expect(agent.readEvents).toHaveBeenCalledTimes(2);
+  });
+});
+
+const question = '上海住宿每晚上限是多少？';
+const quote = '🏨 上海住宿每晚上限 650 元。';
+const citation = {
+  sourceId: 'travel',
+  title: '差旅办法',
+  version: 1,
+  chunkId: 'travel-1',
+  start: 3,
+  end: 3 + Array.from(quote).length,
+  quote,
+};
+
+function mockKnowledge() {
+  const document = {
+    sourceId: citation.sourceId,
+    title: citation.title,
+    activeVersion: 1,
+    versions: [{ version: 1, chunkCount: 1, createdAt: '2026-01-01T00:00:00Z' }],
+  };
+  const plan: Stage12KnowledgePlan = {
+    answerId: 'answer-1',
+    question,
+    tool: 'save_note',
+    arguments: { title: '报销笔记', content: '每晚 650 元。来源「差旅办法」版本 1。' },
+    citations: [citation],
+  };
+  const knowledge = {
+    list: vi.fn<KnowledgeApi['list']>(() => Promise.resolve([document])),
+    importDocument: vi.fn<KnowledgeApi['importDocument']>(() => Promise.resolve(document)),
+    readVersion: vi.fn<KnowledgeApi['readVersion']>(() =>
+      Promise.resolve({
+        sourceId: document.sourceId,
+        title: document.title,
+        version: 1,
+        text: `📚\n\n${quote}`,
+      }),
+    ),
+    rollback: vi.fn<KnowledgeApi['rollback']>(() => Promise.resolve(document)),
+    search: vi.fn<KnowledgeApi['search']>(() =>
+      Promise.resolve({
+        answerId: plan.answerId,
+        question,
+        status: 'answered',
+        answer: '650 元。',
+        citations: [citation],
+      }),
+    ),
+    plan: vi.fn<KnowledgeApi['plan']>((_workspace, answerId, title) => {
+      if (answerId !== plan.answerId) return Promise.reject(notFound());
+      return Promise.resolve({ ...plan, arguments: { ...plan.arguments, title } });
+    }),
+  };
+  return { knowledge, document, plan };
+}
+
+describe('Stage 12 BFF 知识入口', () => {
+  it('逐条映射知识端点，只转发已验证的工作区和原 Edge 上下文', async () => {
+    const { agent } = fixtures();
+    const { knowledge, document, plan } = mockKnowledge();
+    const bff = await start(agent, ':memory:', knowledge);
+    const workspaceId = await workspace(bff);
+    const read = { ...identity, scopes: ['runs:read'] };
+    const workspaceFor = (context: Stage12RequestContext) => ({
+      workspaceId,
+      edgeContext: Buffer.from(JSON.stringify(context)).toString('base64url'),
+    });
+    const text = `📚\n\n${quote}`;
+    const list = await bff.request(`/v1/knowledge/documents?workspaceId=${workspaceId}`, {
+      context: read,
+    });
+    expect(await list.json()).toEqual({ documents: [document], canWrite: false });
+    expect(knowledge.list).toHaveBeenCalledWith(workspaceFor(read));
+
+    const imported = await bff.request('/v1/knowledge/documents', {
+      method: 'POST',
+      headers: { 'x-knowledge-token': 'client-guess' },
+      body: { workspaceId, title: ' 差旅办法 ', text },
+    });
+    expect(imported.status).toBe(201);
+    expect(await imported.json()).toEqual({ document });
+    expect(knowledge.importDocument).toHaveBeenCalledWith(workspaceFor(identity), '差旅办法', text);
+
+    const original = await bff.request(
+      `/v1/knowledge/documents/travel?workspaceId=${workspaceId}&version=1`,
+    );
+    expect(original.status).toBe(200);
+    expect(await original.json()).toMatchObject({ text });
+    expect(knowledge.readVersion).toHaveBeenCalledWith(workspaceFor(identity), 'travel', 1);
+
+    const rollback = await bff.request('/v1/knowledge/documents/travel/rollback', {
+      method: 'POST',
+      body: { workspaceId, version: 1 },
+    });
+    expect(await rollback.json()).toEqual({ document });
+    expect(knowledge.rollback).toHaveBeenCalledWith(workspaceFor(identity), 'travel', 1);
+
+    const search = await bff.request('/v1/knowledge/search', {
+      method: 'POST',
+      context: read,
+      body: { workspaceId, question: ` ${question} ` },
+    });
+    expect(await search.json()).toMatchObject({ status: 'answered', citations: [citation] });
+    expect(knowledge.search).toHaveBeenCalledWith(workspaceFor(read), question);
+
+    const preview = await bff.request('/v1/knowledge/plans', {
+      method: 'POST',
+      context: read,
+      body: { workspaceId, answerId: plan.answerId, title: plan.arguments.title },
+    });
+    expect(await preview.json()).toEqual({ plan });
+    expect(knowledge.plan).toHaveBeenCalledWith(
+      workspaceFor(read),
+      plan.answerId,
+      plan.arguments.title,
+    );
+    expect(agent.createRun).not.toHaveBeenCalled();
+  });
+
+  it('在调用知识服务之前拒绝越权、无效请求和不存在的路由', async () => {
+    const { agent } = fixtures();
+    const { knowledge } = mockKnowledge();
+    const bff = await start(agent, ':memory:', knowledge);
+    const workspaceId = await workspace(bff);
+    const scoped = { ...identity, scopes: ['runs:read'] };
+    const listUrl = `/v1/knowledge/documents?workspaceId=${workspaceId}`;
+    for (const context of [
+      { ...identity, subjectId: 'other' },
+      { ...identity, tenantId: 'other' },
+    ]) {
+      expect((await bff.request(listUrl, { context })).status).toBe(404);
+    }
+    expect(
+      (await bff.request(listUrl, { context: { ...identity, scopes: ['runs:write'] } })).status,
+    ).toBe(403);
+    expect(
+      (
+        await bff.request('/v1/knowledge/documents', {
+          method: 'POST',
+          context: scoped,
+          body: { workspaceId, title: citation.title, text: quote },
+        })
+      ).status,
+    ).toBe(403);
+    expect((await bff.request(`${listUrl}&workspaceId=${workspaceId}`)).status).toBe(400);
+    expect(
+      (await bff.request(`/v1/knowledge/documents/travel?workspaceId=${workspaceId}&version=1.5`))
+        .status,
+    ).toBe(400);
+    expect(
+      (
+        await bff.request('/v1/knowledge/documents', {
+          method: 'POST',
+          body: { workspaceId, title: citation.title, text: '🏨'.repeat(8001) },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (
+        await bff.request('/v1/knowledge/plans', {
+          method: 'POST',
+          body: { workspaceId, answerId: 'answer-1', title: '笔记', citations: [citation] },
+        })
+      ).status,
+    ).toBe(400);
+    expect((await bff.request('/v1/knowledge/unknown')).status).toBe(404);
+    for (const operation of Object.values(knowledge)) expect(operation).not.toHaveBeenCalled();
+  });
+
+  it('知识服务未配置时 G2 照常运行', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    const unavailable = await bff.request(`/v1/knowledge/documents?workspaceId=${own.workspaceId}`);
+    expect(unavailable.status).toBe(503);
+    expect(await unavailable.json()).toMatchObject({
+      error: { code: 'upstream_unavailable', retryable: true },
+    });
+    expect((await requestRun(bff, own.id, '普通任务', 'normal')).status).toBe(201);
+  });
+
+  it('升级旧数据库时保留普通运行及幂等记录的原输入', async () => {
+    const { agent } = fixtures();
+    const path = await databasePath();
+    const bff = await start(agent, path);
+    const own = await session(bff);
+    const created = await requestRun(bff, own.id, '原有普通运行', 'legacy-key');
+    const run = await bodyRun(created);
+    await bff.close();
+    const db = new DatabaseSync(path);
+    try {
+      db.exec(
+        'ALTER TABLE runs DROP COLUMN knowledgeNote; ALTER TABLE run_requests DROP COLUMN knowledgeKey',
+      );
+    } finally {
+      db.close();
+    }
+    const restarted = await start(agent, path, mockKnowledge().knowledge);
+    const replay = await requestRun(restarted, own.id, '原有普通运行', 'legacy-key');
+    expect(replay.status).toBe(200);
+    expect(await bodyRun(replay)).toMatchObject({ id: run.id, input: '原有普通运行' });
+    expect(agent.createRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('使用会话工作区重建计划，生成专用输入，保持审批与回放同一版本', async () => {
+    const { agent } = fixtures();
+    const { knowledge, plan } = mockKnowledge();
+    const path = await databasePath();
+    const bff = await start(agent, path, knowledge);
+    const own = await session(bff);
+    const selected = { answerId: plan.answerId, title: ' 新笔记标题 ' };
+    const expected = { ...plan, arguments: { ...plan.arguments, title: selected.title.trim() } };
+    const submit = {
+      method: 'POST',
+      body: { sessionId: own.id, knowledge: selected },
+      key: 'plan-submit',
+    };
+    const response = await bff.request('/v1/runs', submit);
+    expect(response.status).toBe(201);
+    const created = await bodyRun(response);
+    expect(created).toMatchObject({ input: question, knowledgePlan: expected });
+    expect(knowledge.plan).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: own.workspaceId }),
+      plan.answerId,
+      expected.arguments.title,
+    );
+    expect(agent.createRun.mock.lastCall?.[0].input).toBe(
+      `${KNOWLEDGE_MARKER} ${Buffer.from(JSON.stringify(expected)).toString('base64url')}`,
+    );
+    const approvalUrl = `/v1/runs/${created.id}/approvals/save-note`;
+    expect(
+      (
+        await bff.request(approvalUrl, {
+          context: { ...identity, scopes: ['approvals:write'] },
+          method: 'POST',
+          body: { decision: 'approve' },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await bff.request(`/v1/runs/${created.id}/cancel`, {
+          context: { ...identity, scopes: ['runs:write'] },
+          method: 'POST',
+        })
+      ).status,
+    ).toBe(403);
+    expect(agent.cancelRun).not.toHaveBeenCalled();
+    expect(
+      (
+        await bff.request(approvalUrl, {
+          method: 'POST',
+          body: { decision: 'approve', arguments: { content: '替换正文' } },
+        })
+      ).status,
+    ).toBe(400);
+    expect(agent.decideApproval).not.toHaveBeenCalled();
+    expect(
+      (
+        await bff.request(approvalUrl, {
+          method: 'POST',
+          body: { decision: 'approve' },
+        })
+      ).status,
+    ).toBe(200);
+    expect(agent.decideApproval).toHaveBeenCalledWith(created.id, 'save-note', 'approve');
+    await bff.close();
+
+    const restarted = await start(agent, path);
+    const replayed = await restarted.request('/v1/runs', submit);
+    expect(replayed.status).toBe(200);
+    expect(await bodyRun(replayed)).toMatchObject({
+      id: created.id,
+      input: question,
+      knowledgePlan: expected,
+    });
+    const history = await restarted.request(`/v1/runs?sessionId=${own.id}`);
+    expect(await history.json()).toMatchObject({
+      runs: [{ id: created.id, knowledgePlan: expected }],
+    });
+    const conflict = await restarted.request('/v1/runs', {
+      ...submit,
+      body: { sessionId: own.id, knowledge: { ...selected, title: '不同标题' } },
+    });
+    expect(conflict.status).toBe(409);
+    expect(agent.createRun).toHaveBeenCalledTimes(1);
+    expect(knowledge.plan).toHaveBeenCalledTimes(1);
+  });
+
+  it('知识请求的超时重试保留原计划，拒绝伪造及缺少读取权限的重试', async () => {
+    const { agent } = fixtures();
+    const { knowledge, plan } = mockKnowledge();
+    const path = await databasePath();
+    const bff = await start(agent, path, knowledge);
+    const own = await session(bff);
+    const selected = { answerId: plan.answerId, title: '一条笔记' };
+    const submit = {
+      method: 'POST',
+      body: { sessionId: own.id, knowledge: selected },
+      key: 'plan-submit',
+    };
+    const writeOnly = { ...identity, scopes: ['runs:write'] };
+    expect((await bff.request('/v1/runs', { ...submit, context: writeOnly })).status).toBe(403);
+    expect(
+      (await bff.request('/v1/runs', { ...submit, body: { ...submit.body, input: '普通请求' } }))
+        .status,
+    ).toBe(400);
+    expect(
+      (
+        await bff.request('/v1/runs', {
+          ...submit,
+          body: { ...submit.body, knowledge: { ...selected, tool: 'save_note' } },
+        })
+      ).status,
+    ).toBe(400);
+    expect(
+      (await requestRun(bff, own.id, `用户文本 ${KNOWLEDGE_MARKER} dGVzdA`, 'marker')).status,
+    ).toBe(400);
+    expect(knowledge.plan).not.toHaveBeenCalled();
+    expect(agent.createRun).not.toHaveBeenCalled();
+
+    agent.createRun.mockRejectedValueOnce(new AgentError(504, 'timeout', '任务服务响应超时', true));
+    expect((await bff.request('/v1/runs', submit)).status).toBe(504);
+    const first = agent.createRun.mock.lastCall?.[0];
+    await bff.close();
+
+    const restarted = await start(agent, path);
+    expect((await restarted.request('/v1/runs', { ...submit, context: writeOnly })).status).toBe(
+      403,
+    );
+    const retryContext = { ...identity, requestId: 'retry-id' };
+    const retry = await restarted.request('/v1/runs', { ...submit, context: retryContext });
+    expect(retry.status).toBe(201);
+    expect(agent.createRun.mock.lastCall?.[0]).toEqual(first);
+    expect(knowledge.plan).toHaveBeenCalledTimes(1);
+  });
+
+  it('计划超出 8000 字符时完整拒绝，允许使用同一个键修正后提交', async () => {
+    const { agent } = fixtures();
+    const { knowledge, plan } = mockKnowledge();
+    const bff = await start(agent, ':memory:', knowledge);
+    const own = await session(bff);
+    const title = '笔记';
+    const submit = {
+      method: 'POST',
+      body: { sessionId: own.id, knowledge: { answerId: plan.answerId, title } },
+      key: 'too-long',
+    };
+    knowledge.plan.mockResolvedValueOnce({
+      ...plan,
+      arguments: { title, content: '🏨'.repeat(999) },
+      citations: Array.from({ length: 50 }, () => citation),
+    });
+    const rejected = await bff.request('/v1/runs', submit);
+    expect(rejected.status).toBe(400);
+    expect(agent.createRun).not.toHaveBeenCalled();
+    knowledge.plan.mockRejectedValueOnce(
+      new BffError(503, 'upstream_unavailable', '知识服务暂不可用', true),
+    );
+    expect((await bff.request('/v1/runs', submit)).status).toBe(503);
+    expect((await bff.request('/v1/runs', submit)).status).toBe(201);
   });
 });

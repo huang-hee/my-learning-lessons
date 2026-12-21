@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, createApi } from './api';
-import type { ApprovalDecision, Run, Session, Workspace } from './api';
+import type { ApprovalDecision, KnowledgePlanRequest, Run, Session, Workspace } from './api';
 import { WorkbenchConnection } from './connection';
 import type { ConnectionStatus } from './connection';
 import { projectRun, withTravelScenario } from './timeline';
@@ -10,7 +10,7 @@ export const travelTitle = '上海差旅费用核对';
 export const travelInput = '请核对上海差旅住宿费，并保存核对笔记。';
 
 type Failure = { error: unknown; retry: () => void; retryAt: number };
-type Page = 'list' | 'new' | 'compose' | 'edit' | 'run' | 'permissions';
+type Page = 'list' | 'new' | 'compose' | 'edit' | 'run' | 'knowledge' | 'permissions';
 
 function mergeRuns(previous: Run[], incoming: Run[]) {
   const runs = new Map(previous.map((run) => [run.id, run]));
@@ -198,7 +198,7 @@ export function useWorkbench(token: string) {
     }
   }
 
-  async function addSession(title: string) {
+  async function addSession(title: string, select = true) {
     const created = await api.createSession(workspaceId, title);
     setLoadedSessions((current) => ({
       ...current,
@@ -207,11 +207,11 @@ export function useWorkbench(token: string) {
         created,
       ],
     }));
-    selectSession(created.id, 'compose');
+    if (select) selectSession(created.id, 'compose');
     return created;
   }
 
-  async function send(id: string, input: string) {
+  async function send(id: string, input: string | KnowledgePlanRequest) {
     const key = JSON.stringify([id, input]);
     const idempotencyKey = keys.current.get(key) ?? crypto.randomUUID();
     keys.current.set(key, idempotencyKey);
@@ -248,7 +248,25 @@ export function useWorkbench(token: string) {
     });
   }
 
+  const knowledgeSessions = useRef(new Map<string, string>());
+
+  function startKnowledgeRun(input: KnowledgePlanRequest) {
+    const key = JSON.stringify([workspaceId, input.answerId]);
+    void perform(async () => {
+      let id = knowledgeSessions.current.get(key);
+      if (!id) {
+        id = (await addSession(input.title, false)).id;
+        knowledgeSessions.current.set(key, id);
+      }
+      await send(id, input);
+      setRunsLoaded(false);
+      setSessionId(id);
+      knowledgeSessions.current.delete(key);
+    });
+  }
+
   return {
+    api,
     workspaces,
     workspaceId,
     sessions,
@@ -282,8 +300,18 @@ export function useWorkbench(token: string) {
         await addSession(title);
       }),
     startTravel,
+    startKnowledgeRun,
     startRun: (input: string) => void perform(() => send(sessionId, withTravelScenario(input))),
-    retryRun: () => run && void perform(() => send(run.sessionId, run.input)),
+    retryRun: () => {
+      if (!run) return;
+      const plan = run.knowledgePlan;
+      void perform(() =>
+        send(
+          run.sessionId,
+          plan ? { answerId: plan.answerId, title: plan.arguments.title } : run.input,
+        ),
+      );
+    },
     decide(callId: string, decision: ApprovalDecision) {
       if (run)
         void perform(async () => {

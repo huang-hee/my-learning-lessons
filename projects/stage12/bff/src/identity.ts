@@ -23,13 +23,20 @@ export function createInternalVerifier(token: string): (request: IncomingMessage
 }
 
 export function readContext(request: IncomingMessage): Stage12RequestContext {
+  return readEdgeContext(request).context;
+}
+
+export function readEdgeContext(request: IncomingMessage): {
+  context: Stage12RequestContext;
+  encoded: string;
+} {
   const encoded = readSingleHeader(request, 'x-edge-context');
   if (encoded !== undefined && /^[A-Za-z0-9_-]+$/.test(encoded)) {
     try {
       const decoded = Buffer.from(encoded, 'base64url');
       if (decoded.toString('base64url') === encoded) {
         const context: unknown = JSON.parse(utf8.decode(decoded));
-        if (isRequestContext(context)) return context;
+        if (isRequestContext(context)) return { context, encoded };
       }
     } catch {
       // 解码与结构错误共享同一个响应。

@@ -2,6 +2,7 @@
  * 场景脚本：根据「当前是第几步」和「上一步的工具结果」决定这一步怎么回复。
  * 回复内容、切片大小、间隔都是固定的，同样的请求总是得到同样的结果。
  */
+import { KNOWLEDGE_NOTE_SCENARIO } from './knowledge-note.ts';
 
 export interface ToolResult {
   toolCallId: string;
@@ -17,6 +18,8 @@ export interface ScenarioContext {
   step: number;
   /** 最后一条 assistant 消息之后的工具结果，按出现顺序。 */
   toolResults: readonly ToolResult[];
+  /** BFF 内部场景携带的知识笔记工具参数。 */
+  knowledgeNoteArguments?: string;
 }
 
 export interface PlannedToolCall {
@@ -232,6 +235,27 @@ const scenarioList: Scenario[] = [
           return text(`审批已拒绝，未保存「${TRAVEL_NOTE_TITLE}」。`);
       }
       return text(`未能确认「${TRAVEL_NOTE_TITLE}」已保存。`);
+    },
+  },
+  {
+    name: KNOWLEDGE_NOTE_SCENARIO,
+    description: '内部场景，使用 BFF 传入的计划申请保存知识笔记',
+    reply: ({ step, toolResults, knowledgeNoteArguments }) => {
+      if (step === 1 && knowledgeNoteArguments !== undefined) {
+        return toolCalls({ name: 'save_note', arguments: knowledgeNoteArguments });
+      }
+
+      const result = step === 2 ? resultOf(toolResults, 1, 0) : undefined;
+      const noteId = result?.value?.note_id;
+      if (result?.isError === false && typeof noteId === 'string' && noteId.trim()) {
+        return text('知识笔记已保存。');
+      }
+
+      const error = result?.value?.error;
+      if (typeof error === 'object' && error !== null && 'code' in error) {
+        if (error.code === 'tool_rejected') return text('审批已拒绝，未保存知识笔记。');
+      }
+      return text('未能确认知识笔记已保存。');
     },
   },
   {

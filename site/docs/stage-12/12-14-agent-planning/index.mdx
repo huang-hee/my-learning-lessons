@@ -1,0 +1,237 @@
+---
+lesson: '12.14'
+language: python
+goals:
+  - 写出用带引用的回答和编辑后的标题生成的保存计划
+  - 写出工具参数的运行时校验和待审批参数快照
+  - 判断批准重试、拒绝和取消分别能否产生写入
+  - 说清 Python、BFF 和 Agent Core 怎样配合保存一条笔记
+prerequisites:
+  - '12.9'
+  - '12.13'
+---
+
+## 为什么需要
+
+工作台查到上海住宿每晚上限 650 元。你想留下核对记录，把笔记标题改成「上海住宿上限核对」。此时页面应预览改过的标题，笔记库还应是空的。要是点了一次批准，网络却把请求重发了一遍，最后也只能多出一条笔记。
+
+[12.13 检索、引用与拒答](/stage-12/12-13-grounded-retrieval/)负责判断回答有没有依据。本节从这份回答出发，决定可以提议什么、什么时候才真的写入。[12.15 RAG 评测与回归门禁](/stage-12/12-15-rag-evaluation/)会用固定题集检查回答、引用和拒答有没有随改动退化。
+
+在仓库根目录运行参考示例。它使用两份固定回答和内存笔记列表，只需本机 Python 与 uv。
+
+<Command title="运行参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.14" />
+
+```text title="运行输出（节选）"
+回答：上海住宿每晚上限 650 元。
+引用：差旅管理办法 v1，原文 [10, 43)
+深圳租车问题：no_evidence，计划：None
+第 2 幕　提交只产生待审批记录
+状态：waiting_approval，写入数：0
+缺少正文的计划无法提交
+第 3 幕　核对同一份参数，批准重复送达
+改过标题的请求不能批准旧计划，写入数：0
+首次：saved，重放：saved，写入数：1
+已保存：上海住宿上限核对
+第 4 幕　拒绝和取消各自留下终态
+拒绝：rejected，写入数：0
+取消：cancelled，写入数：0
+取消后的批准未执行
+```
+
+## 原理
+
+### 回答有依据，才提议保存
+
+计划是工具名和将要提交的参数。示例中的 `build_plan` 读取 12.13 风格的回答。问题「上海住宿每晚上限是多少？」有原文证据，可以用编辑后的标题和回答正文拼成 `save_note` 计划。「深圳租车每天限额是多少？」没有证据，返回 `None`。生成计划只构造数据。
+
+下方示例先展示引用，再把编辑后的标题交给计划函数。引用的七个字段仍留在回答里。打开引用时，用 `sourceId` 和 `version` 取回原文，再按左闭右开的 `[start, end)` 定位这段文字。即使制度更新，旧引用也能定位到当时的版本。
+
+```python file="../../../../lessons/stage-12/12-14-agent-planning/solution/demo.py" region="编辑再计划"
+```
+
+<Figure
+  name="stage-12/12-14-agent-planning/overview"
+  caption="图 1　从带引用的回答到一次受控写入"
+  alt="先取得带引用回答，再编辑标题并校验计划。送审时冻结本次参数，批准后只写入一次，拒绝或取消时写入零次。送审后要换标题需用新计划重新审批。"
+/>
+
+### 工具 schema 约束提交进去的数据
+
+Schema 是一份数据规格。Agent Core 的 `save_note` 接受 `title` 和 `content` 两个必填字符串，长度分别为 1 到 100、1 到 2000 个字符，禁止额外字段。课内用 Python 直接检查这份规格。第 2 幕的反例少传了 `content`，提交在生成调用编号前失败。JSON Schema 中分别用 `required` 和 `additionalProperties: false` 表示必填项和拒绝额外字段。 [JSON Schema 对象规格](https://json-schema.org/understanding-json-schema/reference/object#additional-properties)
+
+`TypedDict` 让编辑器知道计划有哪些键，和 TypeScript 对象类型的作用相似。运行时收到的 JSON 仍可能含布尔值、多余字段或未知工具名，所以提交入口先接收 `object` 再逐项检查。调用工具会改变业务数据，比如多写一条笔记。这种对外部状态的改变称为副作用。字段合规只能让计划进入待审批。
+
+### 审批绑定看过的那一份
+
+假设你打开的是「上海住宿上限核对」，另一页签把草稿改成「整月住宿汇总」。如果后台把待审批任务指向仍可修改的草稿，你看到一个标题，最后却保存了另一个标题。课堂用 `NoteArguments` 保存送审时的两个字符串。两个字段都不能重新赋值，草稿字典之后怎么改也改不到它。 [Python dataclasses 的冻结实例](https://docs.python.org/3/library/dataclasses.html#frozen-instances)
+
+```python file="../../../../lessons/stage-12/12-14-agent-planning/solution/planning.py" region="参数快照"
+```
+
+`decide` 用 `call_id` 找回参数，同时核对审批者所见的两个字段。已送审后要改标题，先取消旧调用，再提交一份新计划。批准时读取送审记录，写入的正文和标题就是那份记录中的值。审批不同意时为 `rejected`，取消时为 `cancelled`。这两种状态都挡住迟到的批准。
+
+### 批准重试返回第一次的结果
+
+两次批准重叠时，都可能看到任务还在等待。这里用一把锁把读状态、写入笔记和更新状态放到一个临界区。临界区里同一时间只有一个线程能操作。第一个请求写完后，第二个请求读到 `saved`，直接拿回原结果。同一进程的锁保护课堂列表。实际服务要保护持久化状态和写入，按 [12.9 Agent Core 与工具审批](/stage-12/12-9-agent-approval/)的方式跟踪任务与调用。
+
+### 在真实工作台里走一遍
+
+实战项目的 Python 服务在 `projects/stage12/knowledge/`。安装仓库依赖后，从仓库根目录启动整套应用，需要 Node、Python 3.12 及以上版本和 Rust/Cargo。终端会给出工作台地址，结束时用 Ctrl+C 关闭临时服务。
+
+<Command title="启动工作台" command="node projects/stage12/dev.mjs" />
+
+1. 打开知识库，导入名为「差旅管理办法」的文档。正文填入「第 4.2 条 上海住宿每晚上限 650 元。超出部分须补充说明。」
+2. 提问「上海住宿每晚上限是多少？」。打开引用，核对制度版本及引用范围。再问「深圳租车每天限额是多少？」观察拒答，这条回答不会生成计划。
+3. 再次查询上海住宿上限，点「生成笔记计划」。点「编辑标题」，改为「上海住宿上限核对」，再点「预览计划」和「提交审批」。
+4. 在待审批区核对标题与正文，点「批准保存笔记」。在结果里核对已保存的标题。另起一次运行，可分别观察拒绝保存、取消运行和对应的运行记录。
+
+知识库页面的请求先经过 Edge，到 [12.8 的 Node BFF](/stage-12/12-8-node-bff/) 检查工作区归属。Python 的 `POST /v1/knowledge/plans` 根据已保存的 `answerId` 和新标题重建计划，正文包含答案和带版本的来源，标题最多 80 字。提交运行时浏览器只送会话、`answerId` 和标题，BFF 通过会话找到工作区，再向 Python 请求一次计划。因此改页面上那份预览 JSON 不会改写真实送审参数。
+
+BFF 沿用 `POST /v1/runs` 的幂等键创建运行。模拟模型按这次计划请求 `save_note`。真实 Agent Core 发出待审批事件，按运行和调用编号处理决定，批准后才写进它自己的 SQLite。课堂用 `shown` 参数显式演示对照审批快照，工作台审批沿用 Core 的接口，按原调用提交决定。拒绝一次工具可以让模型继续收尾，取消结束整个运行。Python 只保存知识资料和回答快照，两个服务的数据库各自负责自己的数据。
+
+## 动手写
+
+从仓库根目录用「练习」里的开始命令生成 `workspace/12.14/`。四步只改 `planning.py`，用同一个 `demo.py` 看效果。起始代码通过 **1/8 条**，因为它对任何回答都返回 `None`。
+
+### 第 1 步：从带引用的回答生成草稿
+
+替换 `build_plan`。先读回答正文。若状态为拒答、引用数组为空或正文为空，返回 `None`。其余情况返回含 `tool` 和 `arguments` 的计划，用用户编辑后的标题组装一份新的字典。
+
+```python file="../../../../lessons/stage-12/12-14-agent-planning/examples/steps/01/planning.py" region="生成计划"
+```
+
+应累计通过 **2/8 条**。第一幕能打印使用「上海住宿上限核对」的计划，深圳问题的计划仍为 `None`。
+
+### 第 2 步：校验后再创建待审批记录
+
+替换 `validate_plan`。先检查最外层键和工具名，再检查参数键、两个字符串的类型和字符数。最后把字段交给骨架里已有的 `NoteArguments`。用两份独立数据表示页面草稿和待审批参数。
+
+```python file="../../../../lessons/stage-12/12-14-agent-planning/examples/steps/02/planning.py" region="校验计划"
+```
+
+替换 `ApprovalBook.submit`。校验完成以后，在锁内生成新编号、保存待审批记录并返回它。此时 `saved_notes()` 仍为空。
+
+```python file="../../../../lessons/stage-12/12-14-agent-planning/examples/steps/02/planning.py" region="提交审批"
+```
+
+应累计通过 **4/8 条**。第二幕显示 `waiting_approval`，参数缺正文的提交被拒绝。
+
+### 第 3 步：校对参数，再记录一次决定
+
+在文件开头把 `from dataclasses import dataclass` 改成同时导入 `dataclass` 和 `replace`。后者从旧记录构造一个新实例，并替换指定字段。然后替换 `ApprovalBook.decide`。
+
+先检查决定的取值。进锁后按调用编号查记录，比较审批页所见参数与保存的参数。重复相同决定就返回已有记录，随后再拦截其他终态。只有首次批准追加一条笔记，追加用的是刚查到的参数。把新状态写回同一个调用编号。
+
+```python file="../../../../lessons/stage-12/12-14-agent-planning/examples/steps/03/planning.py" region="决定审批"
+```
+
+应累计通过 **7/8 条**。第三幕拒绝改过标题的批准，重放正确的批准仍只写入一条。判题会让第一次批准暂停在标题比较处，此时送来第二次批准，两次结束后仍应只有一条笔记。第四幕已经能显示拒绝写入零条。
+
+### 第 4 步：取消只作用于待审批调用
+
+替换 `ApprovalBook.cancel`。在同一把锁内读调用状态。待审批才换成 `cancelled` 并保存，其他状态返回已有记录。取消后交给第 3 步的终态检查处理迟到的批准。
+
+```python file="../../../../lessons/stage-12/12-14-agent-planning/solution/planning.py" region="取消调用"
+```
+
+应通过 **8/8 条**。第四幕显示取消写入零条，取消后的批准未执行。
+
+## 常见错误
+
+### 深圳租车没有证据，却出现保存计划
+
+一收到回答就构造笔记。先检查回答状态、引用和正文，再开放写入流程。
+
+### 缺正文的计划也进入了待审批
+
+只定义了 `TypedDict`，跳过了运行时检查。提交时检查两层对象、字段和长度，检验通过再分配调用编号。
+
+### 待审批卡片里的标题随草稿变化
+
+保存了参数字典的引用。构造一份包含两个字符串的冻结记录，审批页和执行器都读取这份记录。
+
+### 已经保存的笔记在重试后出现第二条
+
+每次批准都调用写入，或者并发的两个请求都在写入前读到了等待状态。先查本次调用是否已有相同决定，在同一个临界区中检查状态、写入和更新状态。
+
+### 已取消的调用收到批准后还是写入
+
+用调用编号找到记录后直接执行。只有 `waiting_approval` 可以登记第一次决定。已拒绝或已取消都应挡住迟到的批准。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="用户问深圳租车每日限额，检索返回 refused、无引用和一段提示语。点击生成笔记计划时应得到什么？"
+  options={['以提示语作为笔记正文送审', '没有可提交的计划', '使用最近成功回答的引用送审', '先保存空笔记，等待用户补正文']}
+  answer={2}
+  explanation="拒答不能生成计划。提示语是给用户解释为什么无法回答，拿它提交会绕过证据前提。"
+/>
+
+<Quiz
+  type="single"
+  question="模型给出 title、content 和额外的 owner 字段。提交入口应该怎么处理？"
+  options={['接受整个对象，并按 owner 选择笔记归属', '保留 owner，只在展示时隐藏该字段', '先创建待审批记录，再删掉多余参数', '校验时拒绝，跳过创建待审批记录']}
+  answer={4}
+  explanation="工具规格只允许 title 和 content。先创建再删字段会让不合规的输入进入审批记录。"
+/>
+
+<Quiz
+  type="single"
+  question="一条等待批准的草稿原题为「住宿核对」。操作者在提交后想改成「差旅汇总」，应怎样做？"
+  options={['取消旧调用，提交新标题重新审批', '改页面标题，再使用旧调用编号批准', '覆盖旧调用里的参数并保留批准结果', '审批旧标题，执行时再读取新标题']}
+  answer={1}
+  explanation="送审时记录参数快照，新标题需要一条新调用。执行时再读草稿会保存审批者没有看到的标题。"
+/>
+
+<Quiz
+  type="single"
+  question="首次批准已保存成功，响应在路上丢了。操作者重发同一调用和相同参数，应观察到什么？"
+  options={['提示待审批，并把状态回退到等待', '返回冲突，并要求重新输入标题', '返回已保存的结果，写入数仍为一', '执行一次新的写入，返回新的结果']}
+  answer={3}
+  explanation="相同批准重放时返回现有结果。等待状态的检查需要让已记录的相同决定先通过，否则正常重试会得到冲突。"
+/>
+
+<Quiz
+  type="single"
+  question="取消先拿到锁并改成 cancelled，旧审批页随后发来匹配的批准。笔记会怎样？"
+  options={['允许批准，因为审批参数与快照相同', '保持零条，取消已经结束等待', '创建笔记，再把运行记为已取消', '继续等待，直到审批页自行刷新']}
+  answer={2}
+  explanation="参数一致只是批准条件之一，第一次决定还需要等待状态。取消之后这次调用已进入终态。"
+/>
+
+<Quiz
+  type="single"
+  question="真实工作台的操作员批准保存后，哪一层实际写入笔记？"
+  options={['知识库 Python 服务写入文档版本库', 'Node BFF 将正文写入会话映射表', 'React 保存在浏览器的持久化缓存', 'Agent Core 在工具执行时写入']}
+  answer={4}
+  explanation="Python 产出带来源的计划，Node BFF 做归属检查并创建运行，Core 处理工具审批和写入。生成计划时没有笔记记录。"
+/>
+
+## 练习
+
+在 `workspace/12.14/planning.py` 完成 8 条要求。三条命令都在仓库根目录运行。
+
+- 拒答和没有引用的回答都不生成笔记计划
+- 有引用的回答用编辑后的标题生成保存计划
+- 提交时拒绝未知工具以及缺失、多余或非法的参数
+- 提交只建立待审批记录并冻结本次参数
+- 审批只接受对应调用和审批时看到的同一份参数
+- 批准用送审参数写入笔记，同一批准重放只写一次
+- 拒绝后不写入笔记，迟到的批准不能翻转决定
+- 取消只结束等待中的调用，之后批准不能写入
+
+<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.14" />
+<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.14" />
+<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.14 --mine" />
+
+## 小结
+
+带引用的回答可以用来生成笔记计划，送审前检查工具名和参数规格。批准使用送审时的参数快照，同一批准重放沿用已有执行结果。拒绝和取消阻止迟到的批准。实战中 Python 编排计划，BFF 将它提交给真实 Agent Core，后者执行审批与笔记写入。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: 'JSON Schema：对象、必填字段与额外字段', href: 'https://json-schema.org/understanding-json-schema/reference/object' },
+  { title: 'Python：冻结的数据类实例', href: 'https://docs.python.org/3/library/dataclasses.html#frozen-instances' },
+]} />
