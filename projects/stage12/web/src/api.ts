@@ -1,4 +1,7 @@
 import type {
+  Stage12AgentConfig,
+  Stage12AgentProject,
+  Stage12AgentSnapshot,
   Stage12DesktopNote,
   Stage12DesktopSaveRequest,
   Stage12EnterpriseConnectResponse,
@@ -27,6 +30,7 @@ import type {
   Stage12TaskEventsResponse,
   Stage12TaskListResponse,
   Stage12TaskResponse,
+  Stage12Tenant,
 } from '@mll/contracts';
 
 export interface Workspace {
@@ -49,6 +53,7 @@ export interface Run {
   createdAt: string;
   lastSeq: number;
   knowledgePlan?: KnowledgePlan;
+  agentSnapshot?: Stage12AgentSnapshot;
 }
 
 export type {
@@ -84,6 +89,7 @@ export interface WorkbenchApi {
     input: string | KnowledgePlanRequest,
     idempotencyKey: string,
     signal?: AbortSignal,
+    projectId?: string,
   ): Promise<Run>;
   cancelRun(runId: string, signal?: AbortSignal): Promise<Run>;
   decideApproval(
@@ -94,6 +100,38 @@ export interface WorkbenchApi {
   ): Promise<Run>;
   listEvents(runId: string, after: number, signal?: AbortSignal): Promise<Stage12EventEnvelope[]>;
   createTicket(signal?: AbortSignal): Promise<Ticket>;
+}
+
+export interface G7Api {
+  listTenants(signal?: AbortSignal): Promise<{ tenants: Stage12Tenant[]; defaultTenantId: string }>;
+  createWorkspace(name: string, signal?: AbortSignal): Promise<Workspace>;
+  listProjects(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<{ projects: Stage12AgentProject[]; canWrite: boolean }>;
+  createProject(
+    workspaceId: string,
+    name: string,
+    config: Stage12AgentConfig,
+    signal?: AbortSignal,
+  ): Promise<Stage12AgentProject>;
+  saveDraft(
+    projectId: string,
+    revision: number,
+    config: Stage12AgentConfig,
+    signal?: AbortSignal,
+  ): Promise<Stage12AgentProject>;
+  publishProject(
+    projectId: string,
+    revision: number,
+    signal?: AbortSignal,
+  ): Promise<Stage12AgentProject>;
+  rollbackProject(
+    projectId: string,
+    revision: number,
+    version: number,
+    signal?: AbortSignal,
+  ): Promise<Stage12AgentProject>;
 }
 
 interface KnowledgeApi {
@@ -253,7 +291,8 @@ function documentPath(sourceId: string): string {
 export function createApi(
   token: string,
   fetcher: typeof fetch = fetch,
-): WorkbenchApi & KnowledgeApi & TaskApi & EnterpriseApi & SyncApi {
+  tenantId?: string,
+): WorkbenchApi & KnowledgeApi & TaskApi & EnterpriseApi & SyncApi & G7Api {
   async function request<T>(
     path: string,
     signal?: AbortSignal,
@@ -261,6 +300,7 @@ export function createApi(
   ): Promise<T> {
     const headers = new Headers(init.headers);
     if (token.trim()) headers.set('Authorization', `Bearer ${token.trim()}`);
+    if (tenantId) headers.set('X-Stage12-Tenant', tenantId);
     headers.set('Accept', 'application/json');
     if (init.body !== undefined) headers.set('Content-Type', 'application/json');
 
@@ -307,8 +347,52 @@ export function createApi(
   }
 
   return {
+    listTenants: (signal) => request('/v1/tenants', signal),
     async listWorkspaces(signal) {
       return (await request<{ workspaces: Workspace[] }>('/v1/workspaces', signal)).workspaces;
+    },
+    async createWorkspace(name, signal) {
+      return (await post<{ workspace: Workspace }>('/v1/workspaces', { name }, signal)).workspace;
+    },
+    listProjects(workspaceId, signal) {
+      const query = new URLSearchParams({ workspaceId });
+      return request(`/v1/agent-projects?${query}`, signal);
+    },
+    async createProject(workspaceId, name, { instructions, tools }, signal) {
+      return (
+        await post<{ project: Stage12AgentProject }>(
+          '/v1/agent-projects',
+          { workspaceId, name, instructions, tools },
+          signal,
+        )
+      ).project;
+    },
+    async saveDraft(projectId, revision, { instructions, tools }, signal) {
+      return (
+        await post<{ project: Stage12AgentProject }>(
+          `/v1/agent-projects/${encodeURIComponent(projectId)}/draft`,
+          { revision, instructions, tools },
+          signal,
+        )
+      ).project;
+    },
+    async publishProject(projectId, revision, signal) {
+      return (
+        await post<{ project: Stage12AgentProject }>(
+          `/v1/agent-projects/${encodeURIComponent(projectId)}/publish`,
+          { revision },
+          signal,
+        )
+      ).project;
+    },
+    async rollbackProject(projectId, revision, version, signal) {
+      return (
+        await post<{ project: Stage12AgentProject }>(
+          `/v1/agent-projects/${encodeURIComponent(projectId)}/rollback`,
+          { revision, version },
+          signal,
+        )
+      ).project;
     },
     async listSessions(workspaceId, signal) {
       const query = new URLSearchParams({ workspaceId });
@@ -328,9 +412,11 @@ export function createApi(
     async getRun(runId, signal) {
       return (await request<{ run: Run }>(runPath(runId), signal)).run;
     },
-    async createRun(sessionId, input, idempotencyKey, signal) {
+    async createRun(sessionId, input, idempotencyKey, signal, projectId) {
       const body =
-        typeof input === 'string' ? { sessionId, input } : { sessionId, knowledge: input };
+        typeof input === 'string'
+          ? { sessionId, input, ...(projectId && { projectId }) }
+          : { sessionId, knowledge: input };
       const send = () =>
         post<{ run: Run }>('/v1/runs', body, signal, {
           'Idempotency-Key': idempotencyKey,

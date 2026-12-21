@@ -1,3 +1,5 @@
+import type { Stage12AgentSnapshot } from '../../../../../packages/contracts/src/agent-project.ts';
+import { parseAgentSnapshot } from '../agent-snapshot.ts';
 import type { Database } from '../db/database.ts';
 import { integer, nullableText, text, type Row } from '../db/rows.ts';
 
@@ -18,6 +20,7 @@ export interface Run {
   sessionId: string;
   status: RunStatus;
   input: string;
+  agentSnapshot: Stage12AgentSnapshot | null;
   output: string | null;
   error: RunError | null;
   lastSeq: number;
@@ -34,6 +37,7 @@ export interface NewRun {
   owner: string;
   sessionId: string;
   input: string;
+  agentSnapshot: Stage12AgentSnapshot | null;
   idempotencyKey: string | null;
   requestHash: string | null;
   createdAt: string;
@@ -50,13 +54,14 @@ const TERMINAL_SQL = "('completed','failed','cancelled')";
 // region 任务的读写
 export function insertRun(db: Database, run: NewRun): void {
   db.prepare(
-    `INSERT INTO runs (id, owner, session_id, status, input, idempotency_key, request_hash, created_at, updated_at)
-     VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)`,
+    `INSERT INTO runs (id, owner, session_id, status, input, agent_snapshot, idempotency_key, request_hash, created_at, updated_at)
+     VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)`,
   ).run(
     run.id,
     run.owner,
     run.sessionId,
     run.input,
+    run.agentSnapshot === null ? null : JSON.stringify(run.agentSnapshot),
     run.idempotencyKey,
     run.requestHash,
     run.createdAt,
@@ -162,12 +167,16 @@ export function finishRun(db: Database, id: string, outcome: RunOutcome, endedAt
 function toRun(row: Row): Run {
   const errorCode = nullableText(row, 'error_code');
   const details = nullableText(row, 'error_details');
+  const rawSnapshot = nullableText(row, 'agent_snapshot');
+  const agentSnapshot = rawSnapshot === null ? null : parseAgentSnapshot(JSON.parse(rawSnapshot));
+  if (agentSnapshot === undefined) throw new TypeError('任务的 Agent 快照无效');
   return {
     id: text(row, 'id'),
     owner: text(row, 'owner'),
     sessionId: text(row, 'session_id'),
     status: text(row, 'status') as RunStatus,
     input: text(row, 'input'),
+    agentSnapshot,
     output: nullableText(row, 'output'),
     error:
       errorCode === null

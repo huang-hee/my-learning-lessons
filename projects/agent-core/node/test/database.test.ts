@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { transaction } from '../src/db/database.ts';
 import { acquireInstanceLock, InstanceLockError } from '../src/db/instance-lock.ts';
+import { migrate } from '../src/db/migrations.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'agent-core-node-test-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -35,6 +36,31 @@ describe('事务', () => {
     ).toThrow('中途失败');
     expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()).toEqual({ n: 0 });
   });
+});
+
+it('迁移在拿到写锁之后读取现有版本，并只添加一次快照列', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    migrate(db);
+    db.exec('ALTER TABLE runs DROP COLUMN agent_snapshot; PRAGMA user_version = 1');
+    const prepare = db.prepare.bind(db);
+    const versionReads: boolean[] = [];
+    vi.spyOn(db, 'prepare').mockImplementation((sql) => {
+      if (sql === 'PRAGMA user_version') versionReads.push(db.isTransaction);
+      return prepare(sql);
+    });
+    migrate(db);
+    migrate(db);
+    expect(versionReads).toEqual([true, true]);
+    expect(prepare('PRAGMA user_version').get()?.user_version).toBe(2);
+    expect(
+      prepare('PRAGMA table_info(runs)')
+        .all()
+        .filter(({ name }) => name === 'agent_snapshot'),
+    ).toHaveLength(1);
+  } finally {
+    db.close();
+  }
 });
 
 describe('独占数据文件', () => {

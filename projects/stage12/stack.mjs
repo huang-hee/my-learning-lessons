@@ -158,17 +158,26 @@ function startNode(label, entry, env, args = [], cwd = stage) {
 // 让 HTTP 请求由实例 A 处理，WebSocket 升级由实例 B 处理。
 async function splitGateway(httpBase, websocketBase) {
   const sockets = new Set();
+  let nextRunResponse;
   function track(socket) {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
   }
 
   const server = createServer((incoming, outgoing) => {
+    const dropped = incoming.method === 'POST' && incoming.url === '/v1/runs' && nextRunResponse;
+    if (dropped) nextRunResponse = undefined;
     const remote = request(httpBase + incoming.url, {
       method: incoming.method,
       headers: incoming.headers,
     });
     remote.on('response', (response) => {
+      if (dropped) {
+        dropped.status = response.statusCode;
+        response.resume();
+        outgoing.destroy();
+        return;
+      }
       outgoing.writeHead(response.statusCode, response.headers);
       response.pipe(outgoing);
     });
@@ -214,6 +223,11 @@ async function splitGateway(httpBase, websocketBase) {
   const port = await listen(server);
   return {
     address: address(port),
+    dropNextRunCreationResponse() {
+      if (nextRunResponse) throw new Error('已安排中断下一次创建运行响应');
+      nextRunResponse = { status: undefined };
+      return nextRunResponse;
+    },
     async stop() {
       const closed = closeServer(server);
       for (const socket of sockets) socket.destroy();
@@ -406,10 +420,12 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
     }
     await startGateway(gatewayPort);
     let realtimeUrl = gatewayUrl;
+    let gatewayRelay;
     if (distributed) {
       const secondGatewayPort = await claimPort('secondGateway');
       await startGateway(secondGatewayPort);
-      realtimeUrl = manage(await splitGateway(gatewayUrl, address(secondGatewayPort))).address;
+      gatewayRelay = manage(await splitGateway(gatewayUrl, address(secondGatewayPort)));
+      realtimeUrl = gatewayRelay.address;
     }
     const knowledgePort = await claimPort('knowledge');
     const knowledgeUrl = address(knowledgePort);
@@ -533,6 +549,8 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
     return {
       address: edgeUrl,
       agentDbPath,
+      mockLlmBaseUrl: llm.baseUrl,
+      dropNextRunCreationResponse: gatewayRelay?.dropNextRunCreationResponse,
       demoKey,
       readKey,
       token: oidc.token,

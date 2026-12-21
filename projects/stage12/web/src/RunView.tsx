@@ -3,6 +3,7 @@ import type { Stage12RunStatus } from '@mll/contracts';
 import type { ApprovalDecision, Citation, Run, createApi } from './api';
 import { citationKey, PlanCitations, PlanContent } from './KnowledgePlanView';
 import { KnowledgeSource } from './KnowledgeSource';
+import { RunSnapshot } from './RunSnapshot';
 import type { RunEvent, TimelineApproval, TimelineReference } from './timeline';
 import { displayInput, projectRun } from './timeline';
 import fileIcon from './assets/file.svg';
@@ -311,6 +312,7 @@ export function RunView({
   cancel,
   retry,
   compose,
+  viewProject,
   knowledge,
 }: {
   run: Run;
@@ -321,6 +323,7 @@ export function RunView({
   cancel: () => void;
   retry: () => void;
   compose: (edit?: boolean) => void;
+  viewProject?: (projectId: string) => void;
   knowledge?: { api: ReturnType<typeof createApi>; workspaceId: string; back: () => void };
 }) {
   const [page, setPage] = useState<'live' | 'replay' | 'approval' | 'references'>('live');
@@ -351,6 +354,12 @@ export function RunView({
   }
 
   const plan = run.knowledgePlan;
+  const agentSnapshot = run.agentSnapshot;
+  const projectLink = agentSnapshot && viewProject && (
+    <button type="button" disabled={busy} onClick={() => viewProject(agentSnapshot.projectId)}>
+      查看当前项目
+    </button>
+  );
   if (knowledgeCitation && knowledge) {
     return (
       <div className="view knowledge-view">
@@ -423,6 +432,7 @@ export function RunView({
           <span className="badge">只读历史</span>
         </div>
         <p className="muted">选择事件可查看当时的运行状态与审批内容。</p>
+        <RunSnapshot snapshot={agentSnapshot} />
         {plan && knowledge && (
           <PlanCitations citations={plan.citations} open={setKnowledgeCitation} />
         )}
@@ -480,6 +490,12 @@ export function RunView({
           </button>
           {timeline.references.length > 0 && (
             <CitationButton show={() => showReferences('replay')} />
+          )}
+          {projectLink}
+          {agentSnapshot && (
+            <button type="button" disabled={busy} onClick={() => compose()}>
+              发起新运行
+            </button>
           )}
         </div>
       </div>
@@ -660,6 +676,7 @@ export function RunView({
           {statusLabel[live.status]}
         </span>
       </div>
+      <RunSnapshot snapshot={agentSnapshot} />
       {pending && <p className="muted">请核对将要写入的笔记内容，再决定是否保存。</p>}
       <div className={showEvidence ? 'run-grid' : 'run-grid single'}>
         <div className="run-note">
@@ -704,6 +721,9 @@ export function RunView({
               {live.status === 'failed' && (
                 <>
                   <p role="alert">已保留收到的回复和运行事件。你可以重试这次运行。</p>
+                  {agentSnapshot && (
+                    <p className="muted">重试会用这个项目当前发布的版本发起一次新运行。</p>
+                  )}
                   {scenario && (
                     <p>
                       当前使用模拟场景 <code>{scenario}</code>。编辑任务时可移除场景标记。
@@ -766,11 +786,10 @@ export function RunView({
             </button>
           </>
         )}
-        {!active && (
-          <button type="button" className="primary" onClick={() => compose()}>
-            继续会话
-          </button>
-        )}
+        {projectLink}
+        <button type="button" className="primary" disabled={busy} onClick={() => compose()}>
+          {active ? '发起新运行' : '继续会话'}
+        </button>
       </div>
     </div>
   );

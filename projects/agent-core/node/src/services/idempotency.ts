@@ -17,8 +17,15 @@ export function readIdempotencyKey(request: IncomingMessage): string | undefined
 }
 
 /** 请求内容的指纹：同一个幂等键，用它判断两次请求是不是「同样的请求」。 */
-export function requestHashOf(input: string, sessionId: string | null): string {
-  return sha256(JSON.stringify([input, sessionId]));
+export function requestHashOf(
+  input: string,
+  sessionId: string | null,
+  snapshot: Run['agentSnapshot'],
+): string {
+  // 旧任务沿用原指纹，升级后仍可以用相同幂等键重试。
+  return sha256(
+    JSON.stringify(snapshot === null ? [input, sessionId] : [input, sessionId, snapshot]),
+  );
 }
 
 /**

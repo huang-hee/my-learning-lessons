@@ -25,6 +25,7 @@ use crate::{
 const DENIED_ROUTE: &str = "桌面窗口无权调用此接口。";
 const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const DESKTOP_AUTH_ENV: &str = "STAGE12_DESKTOP_TOKEN";
+const TENANT_HEADER: &str = "X-Stage12-Tenant";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -48,11 +49,12 @@ impl SaveRequest {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesktopRequest {
     path: String,
     body: Option<SaveRequest>,
     key: Option<String>,
+    tenant_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +81,14 @@ fn validate_query(query: &str, fields: &[&str]) -> bool {
         }
         _ => false,
     }
+}
+
+fn valid_tenant_selector(tenant: &str) -> bool {
+    !tenant.is_empty()
+        && tenant.len() <= 128
+        && tenant
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b',')
 }
 
 pub struct Edge {
@@ -133,13 +143,24 @@ impl Edge {
     }
 
     fn request(&self, request: DesktopRequest) -> Result<DesktopResponse, &'static str> {
-        let DesktopRequest { path, body, key } = request;
+        let DesktopRequest {
+            path,
+            body,
+            key,
+            tenant_id,
+        } = request;
+        if tenant_id
+            .as_deref()
+            .is_some_and(|tenant| !valid_tenant_selector(tenant))
+        {
+            return Err("租户编号无效。");
+        }
         let mut url = self.base.clone();
         let builder = match (body, key) {
             (None, None) => {
                 let (route, query) = path.split_once('?').unwrap_or((&path, ""));
                 let allowed = match route {
-                    "/v1/workspaces" => path == route,
+                    "/v1/workspaces" | "/v1/tenants" => path == route,
                     "/v1/enterprise" => validate_query(query, &["workspaceId"]),
                     "/v1/desktop/notes" => validate_query(query, &["workspaceId", "eventId"]),
                     _ => false,
@@ -163,6 +184,11 @@ impl Edge {
                     .json(&body)
             }
             _ => return Err(DENIED_ROUTE),
+        };
+        let builder = if let Some(tenant) = tenant_id {
+            builder.header(TENANT_HEADER, tenant)
+        } else {
+            builder
         };
         let response = builder
             .header(ACCEPT, "application/json")
@@ -326,21 +352,25 @@ mod tests {
 
     #[test]
     fn desktop_request_forwards_exact_methods_credentials_and_json() {
-        for path in [
-            "/v1/workspaces",
-            "/v1/enterprise?workspaceId=ws-1",
-            "/v1/desktop/notes?eventId=evt_1&workspaceId=ws-1",
+        for (path, tenant) in [
+            ("/v1/tenants", None),
+            ("/v1/workspaces", Some("g7-demo")),
+            ("/v1/enterprise?workspaceId=ws-1", Some("g7-demo")),
+            (
+                "/v1/desktop/notes?eventId=evt_1&workspaceId=ws-1",
+                Some("g7-demo"),
+            ),
         ] {
             let (url, server) = serve_once("200 OK", r#"{"items":[]}"#, "");
             let edge = Edge::new(&url, "test-demo-token").unwrap();
-            let response = edge.request(request(json!({"path": path}))).unwrap();
+            let response = edge
+                .request(request(json!({"path": path, "tenantId": tenant})))
+                .unwrap();
             let received = server.join().unwrap();
             assert!(received.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
-            assert!(
-                received
-                    .to_ascii_lowercase()
-                    .contains("\r\nauthorization: bearer test-demo-token\r\n")
-            );
+            let headers = received.to_ascii_lowercase();
+            assert!(headers.contains("\r\nauthorization: bearer test-demo-token\r\n"));
+            assert!(headers.contains("\r\nx-stage12-tenant: g7-demo\r\n") == tenant.is_some());
             assert_eq!(
                 json!({"status": 200, "body": {"items": []}}),
                 serde_json::to_value(response).unwrap()
@@ -359,16 +389,14 @@ mod tests {
         });
         let response = edge
             .request(request(json!({
-                "path": "/v1/desktop/notes", "body": body, "key": "original-key",
+                "path": "/v1/desktop/notes", "body": body, "key": "original-key", "tenantId": "g7-demo",
             })))
             .unwrap();
         let received = server.join().unwrap();
         assert!(received.starts_with("POST /v1/desktop/notes HTTP/1.1\r\n"));
-        assert!(
-            received
-                .to_ascii_lowercase()
-                .contains("\r\nidempotency-key: original-key\r\n")
-        );
+        let headers = received.to_ascii_lowercase();
+        assert!(headers.contains("\r\nidempotency-key: original-key\r\n"));
+        assert!(headers.contains("\r\nx-stage12-tenant: g7-demo\r\n"));
         let (_, payload) = received.split_once("\r\n\r\n").unwrap();
         assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), body);
         assert_eq!(response.status, 409);
@@ -397,6 +425,8 @@ mod tests {
             "//127.0.0.1/v1/workspaces",
             "http://127.0.0.1/v1/workspaces",
             "/v1/workspaces?",
+            "/v1/tenants?",
+            "/v1/tenants?tenantId=g7-demo",
             "/v1/enterprise?workspaceId=ws&workspaceId=other",
             "/v1/desktop/notes?eventId=evt%2F1&workspaceId=ws",
             "/v1/desktop/notes?eventId=evt&workspaceId=ws&admin=1",
@@ -407,6 +437,20 @@ mod tests {
             assert_eq!(
                 edge.request(request(json!({"path": path}))).err(),
                 Some(DENIED_ROUTE)
+            );
+        }
+        for field in ["headers", "authorization", "method"] {
+            let mut payload = json!({"path": "/v1/tenants"});
+            payload[field] = json!("unexpected");
+            assert!(serde_json::from_value::<DesktopRequest>(payload).is_err());
+        }
+        for tenant in ["", "g2-demo,g7-demo", "g7 demo", &"x".repeat(129)] {
+            assert_eq!(
+                edge.request(request(
+                    json!({"path": "/v1/workspaces", "tenantId": tenant})
+                ))
+                .err(),
+                Some("租户编号无效。")
             );
         }
         assert_eq!(

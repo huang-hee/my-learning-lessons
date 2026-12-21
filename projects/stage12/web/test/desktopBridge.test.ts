@@ -61,3 +61,41 @@ it('已取消的读取不再进入桌面命令', async () => {
   });
   expect(invoke).not.toHaveBeenCalled();
 });
+
+it('桌面读取授权租户，仅向 Rust 传选定租户并保留网关拒绝', async () => {
+  const directory = {
+    defaultTenantId: 'g2-demo',
+    tenants: [{ id: 'g2-demo', name: '晴川商旅', canWrite: true }],
+  };
+  const invoke = vi
+    .fn()
+    .mockResolvedValueOnce({ status: 200, body: directory })
+    .mockResolvedValueOnce({
+      status: 403,
+      body: { error: { code: 'forbidden', message: '无法访问', retryable: false } },
+    });
+  vi.stubGlobal('__TAURI__', { core: { invoke } });
+
+  expect(await desktopApi().listTenants()).toEqual(directory);
+  const scoped = desktopApi('other');
+  await expect(scoped.listWorkspaces()).rejects.toMatchObject({ status: 403 });
+  expect(scoped).not.toHaveProperty('createWorkspace');
+  expect(scoped).not.toHaveProperty('createProject');
+  expect(invoke.mock.calls).toEqual([
+    ['desktop_request', { request: { path: '/v1/tenants' } }],
+    ['desktop_request', { request: { path: '/v1/workspaces', tenantId: 'other' } }],
+  ]);
+});
+
+it('读取期间取消时丢弃迟到的桌面响应', async () => {
+  const pending = Promise.withResolvers<unknown>();
+  const invoke = vi.fn(() => pending.promise);
+  vi.stubGlobal('__TAURI__', { core: { invoke } });
+  const controller = new AbortController();
+
+  const workspaces = desktopApi().listWorkspaces(controller.signal);
+  expect(invoke).toHaveBeenCalledTimes(1);
+  controller.abort();
+  pending.resolve({ status: 200, body: { workspaces: [] } });
+  await expect(workspaces).rejects.toMatchObject({ name: 'AbortError' });
+});

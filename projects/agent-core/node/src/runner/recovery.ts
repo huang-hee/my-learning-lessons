@@ -14,7 +14,7 @@ export function recoverUnfinishedRuns(app: App): number {
   let interrupted = 0;
   for (const id of ids) {
     const run = getRun(app.db, id);
-    if (taskTicketPlanOf(run.input) !== undefined) {
+    if (run.agentSnapshot === null && taskTicketPlanOf(run.input) !== undefined) {
       app.executor.recoverTaskTicket(id);
       continue;
     }

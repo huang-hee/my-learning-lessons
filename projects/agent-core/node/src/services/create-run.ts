@@ -1,4 +1,6 @@
 import type { IncomingMessage } from 'node:http';
+import type { Stage12AgentSnapshot } from '../../../../../packages/contracts/src/agent-project.ts';
+import { parseAgentSnapshot } from '../agent-snapshot.ts';
 import type { App } from '../app.ts';
 import { now } from '../clock.ts';
 import { transaction } from '../db/database.ts';
@@ -12,6 +14,7 @@ import { TASK_TICKET_MARKER, taskTicketPlanOf } from '../tools/request-ticket.ts
 import { findIdempotentReplay, readIdempotencyKey, requestHashOf } from './idempotency.ts';
 
 const MAX_INPUT_LENGTH = 8000;
+const KNOWLEDGE_NOTE_MARKER = '[[scenario:knowledge-note]]';
 
 export interface CreateRunResult {
   run: Run;
@@ -34,8 +37,8 @@ export function createRun(
 ): CreateRunResult {
   const { db } = app;
   const idempotencyKey = readIdempotencyKey(request);
-  const { input, sessionId } = parseBody(body);
-  const requestHash = requestHashOf(input, sessionId);
+  const { input, sessionId, agentSnapshot } = parseBody(body);
+  const requestHash = requestHashOf(input, sessionId, agentSnapshot);
 
   const result = transaction(db, (): CreateRunResult => {
     const replay = findIdempotentReplay(db, owner, idempotencyKey, requestHash);
@@ -57,6 +60,7 @@ export function createRun(
       owner,
       sessionId: session,
       input,
+      agentSnapshot,
       idempotencyKey: idempotencyKey ?? null,
       requestHash,
       createdAt,
@@ -79,20 +83,53 @@ export function createRun(
 }
 // endregion 发起任务
 
-function parseBody(body: Record<string, unknown>): { input: string; sessionId: string | null } {
-  const { input, session_id: sessionId } = body;
+function parseBody(body: Record<string, unknown>): {
+  input: string;
+  sessionId: string | null;
+  agentSnapshot: Stage12AgentSnapshot | null;
+} {
+  if (Object.hasOwn(body, 'agent_snapshot')) throw invalidRequest(['agent_snapshot']);
+  const versioned = Object.hasOwn(body, 'project_run');
+  const submission = versioned ? readProjectRun(body) : body;
+  const { input } = submission;
+  const { session_id: sessionId } = body;
+  const agentSnapshot = versioned ? parseAgentSnapshot(submission.agent_snapshot) : null;
   const invalid: string[] = [];
   if (
     typeof input !== 'string' ||
     characterCount(input) < 1 ||
     characterCount(input) > MAX_INPUT_LENGTH ||
-    (input.includes(TASK_TICKET_MARKER) && taskTicketPlanOf(input) === undefined)
+    (input.includes(TASK_TICKET_MARKER) && (versioned || taskTicketPlanOf(input) === undefined)) ||
+    (versioned && input.includes(KNOWLEDGE_NOTE_MARKER))
   ) {
-    invalid.push('input');
+    invalid.push(versioned ? 'project_run.input' : 'input');
   }
   if (sessionId !== undefined && sessionId !== null && typeof sessionId !== 'string') {
     invalid.push('session_id');
   }
+  if (agentSnapshot === undefined) invalid.push('project_run.agent_snapshot');
   if (invalid.length > 0) throw invalidRequest(invalid);
-  return { input: input as string, sessionId: (sessionId as string | null | undefined) ?? null };
+  return {
+    input: input as string,
+    sessionId: (sessionId as string | null | undefined) ?? null,
+    agentSnapshot: agentSnapshot ?? null,
+  };
+}
+
+function readProjectRun(body: Record<string, unknown>): Record<string, unknown> {
+  // 旧版 Core 只读顶层 input。版本化请求始终省略它，旧版收到时会在创建任务前拒绝。
+  if (Object.hasOwn(body, 'input')) throw invalidRequest(['input']);
+  if (Object.keys(body).some((field) => field !== 'project_run' && field !== 'session_id')) {
+    throw invalidRequest(['body']);
+  }
+  const { project_run: run } = body;
+  if (
+    typeof run !== 'object' ||
+    run === null ||
+    Array.isArray(run) ||
+    Object.keys(run).some((field) => field !== 'input' && field !== 'agent_snapshot')
+  ) {
+    throw invalidRequest(['project_run']);
+  }
+  return run as Record<string, unknown>;
 }

@@ -17,6 +17,7 @@ type Page =
   | 'compose'
   | 'edit'
   | 'run'
+  | 'projects'
   | 'knowledge'
   | 'tasks'
   | 'enterprise'
@@ -39,18 +40,35 @@ function recoverableFailure(error: unknown, retry: () => void): Failure {
   return { error, retry, retryAt: Date.now() + seconds * 1000 };
 }
 
-export function useWorkbench(token: string) {
-  const api = useMemo(() => createApi(token), [token]);
-  const [workspaces, setWorkspaces] = useState<Workspace[] | null>(null);
-  const [workspaceId, setWorkspaceId] = useState('');
-  const [loadedSessions, setLoadedSessions] = useState<Record<string, Session[]>>({});
+export type WorkbenchScope = {
+  tenantId: string;
+  tenantName: string;
+  selectionHeader?: string;
+  workspace?: Workspace;
+  sessions?: Session[];
+};
+
+export function useWorkbench(
+  token: string,
+  scope: WorkbenchScope | undefined,
+  tenantReady: boolean,
+) {
+  const tenantId = scope?.selectionHeader;
+  const api = useMemo(() => createApi(token, undefined, tenantId), [token, tenantId]);
+  const [workspaces, setWorkspaces] = useState<Workspace[] | null>(() =>
+    scope?.workspace ? [scope.workspace] : null,
+  );
+  const [workspaceId, setWorkspaceId] = useState(scope?.workspace?.id ?? '');
+  const [loadedSessions, setLoadedSessions] = useState<Record<string, Session[]>>(() =>
+    scope?.workspace && scope.sessions ? { [scope.workspace.id]: scope.sessions } : {},
+  );
   const [runs, setRuns] = useState<Run[]>([]);
   const [eventsByRun, setEventsByRun] = useState<Record<string, RunEvent[]>>({});
   const [sessionId, setSessionId] = useState('');
   const [runId, setRunId] = useState('');
   const [page, setPage] = useState<Page>('list');
   const [runsStatus, setRunsStatus] = useState<RunsStatus>({ status: 'loading' });
-  const [gettingWorkspaces, setGettingWorkspaces] = useState(true);
+  const [gettingWorkspaces, setGettingWorkspaces] = useState(!scope?.workspace);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
@@ -58,15 +76,17 @@ export function useWorkbench(token: string) {
     status: 'connecting',
   });
   const clientRef = useRef<WorkbenchConnection | null>(null);
-  const locked = useRef(false);
+  const mutation = useRef<AbortController | null>(null);
   const sessionKeys = useRef(new Map<string, { title: string; idempotencyKey: string }>());
   const keys = useRef(new Map<string, string>());
+  useEffect(() => () => mutation.current?.abort(), []);
 
   const report = useCallback((error: unknown, retry: () => void) => {
     setFailure(recoverableFailure(error, retry));
   }, []);
 
   useEffect(() => {
+    if (!tenantReady || scope?.workspace) return;
     const controller = new AbortController();
     async function load() {
       setGettingWorkspaces(true);
@@ -83,10 +103,10 @@ export function useWorkbench(token: string) {
     }
     void load();
     return () => controller.abort();
-  }, [api, report]);
+  }, [api, report, scope, tenantReady]);
 
   useEffect(() => {
-    if (!workspaceId) return;
+    if (!workspaceId || scope?.sessions) return;
     const controller = new AbortController();
     async function load() {
       setSessionsLoading(true);
@@ -108,7 +128,7 @@ export function useWorkbench(token: string) {
     }
     void load();
     return () => controller.abort();
-  }, [api, report, workspaceId]);
+  }, [api, report, scope, workspaceId]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -201,28 +221,30 @@ export function useWorkbench(token: string) {
     setFailure(null);
   }
 
-  async function perform(action: () => Promise<void>) {
-    if (locked.current) return;
-    locked.current = true;
+  async function perform(action: (signal: AbortSignal) => Promise<void>) {
+    if (mutation.current) return;
+    const controller = new AbortController();
+    mutation.current = controller;
     setBusy(true);
     setFailure(null);
     try {
-      await action();
+      await action(controller.signal);
     } catch (error) {
-      report(error, () => void perform(action));
+      if (!controller.signal.aborted) report(error, () => void perform(action));
     } finally {
-      locked.current = false;
-      setBusy(false);
+      mutation.current = null;
+      if (!controller.signal.aborted) setBusy(false);
     }
   }
 
-  async function addSession(title: string, purpose: string, select = true) {
+  async function addSession(title: string, purpose: string, signal: AbortSignal, select = true) {
     const key = JSON.stringify([workspaceId, purpose]);
     const previous = sessionKeys.current.get(key);
     const idempotencyKey =
       previous?.title === title ? previous.idempotencyKey : crypto.randomUUID();
     sessionKeys.current.set(key, { title, idempotencyKey });
-    const created = await api.createSession(workspaceId, title, undefined, idempotencyKey);
+    const created = await api.createSession(workspaceId, title, signal, idempotencyKey);
+    signal.throwIfAborted();
     sessionKeys.current.delete(key);
     setLoadedSessions((current) => ({
       ...current,
@@ -235,12 +257,18 @@ export function useWorkbench(token: string) {
     return created;
   }
 
-  async function send(id: string, input: string | KnowledgePlanRequest) {
-    const key = JSON.stringify([id, input]);
+  async function send(
+    id: string,
+    input: string | KnowledgePlanRequest,
+    signal: AbortSignal,
+    projectId?: string,
+  ) {
+    const key = JSON.stringify([id, input, projectId ?? null]);
     const idempotencyKey = keys.current.get(key) ?? crypto.randomUUID();
     keys.current.set(key, idempotencyKey);
     try {
-      const created = await api.createRun(id, input, idempotencyKey);
+      const created = await api.createRun(id, input, idempotencyKey, signal, projectId);
+      signal.throwIfAborted();
       keys.current.delete(key);
       setRuns((current) => mergeRuns(current, [created]));
       setRunId(created.id);
@@ -269,9 +297,9 @@ export function useWorkbench(token: string) {
 
   function startTravel() {
     let id = sessionId;
-    void perform(async () => {
-      if (!id) id = (await addSession(travelTitle, 'travel')).id;
-      await send(id, withTravelScenario(travelInput));
+    void perform(async (signal) => {
+      if (!id) id = (await addSession(travelTitle, 'travel', signal)).id;
+      await send(id, withTravelScenario(travelInput), signal);
     });
   }
 
@@ -279,13 +307,13 @@ export function useWorkbench(token: string) {
 
   function startKnowledgeRun(input: KnowledgePlanRequest) {
     const key = JSON.stringify([workspaceId, input.answerId]);
-    void perform(async () => {
+    void perform(async (signal) => {
       let id = knowledgeSessions.current.get(key);
       if (!id) {
-        id = (await addSession(input.title, `knowledge:${input.answerId}`, false)).id;
+        id = (await addSession(input.title, `knowledge:${input.answerId}`, signal, false)).id;
         knowledgeSessions.current.set(key, id);
       }
-      await send(id, input);
+      await send(id, input, signal);
       setRunsStatus({ status: 'loading' });
       setSessionId(id);
       knowledgeSessions.current.delete(key);
@@ -317,43 +345,47 @@ export function useWorkbench(token: string) {
       sessionKeys.current.delete(JSON.stringify([workspaceId, 'manual']));
       selectSession('', 'new');
     },
-    selectWorkspace(id: string) {
-      setWorkspaceId(id);
-      selectSession('', 'list');
-    },
     selectRun(id: string) {
       setRunId(id);
       setFailure(null);
       setPage('run');
     },
     createSession: (title: string) =>
-      void perform(async () => {
-        await addSession(title, 'manual');
+      void perform(async (signal) => {
+        await addSession(title, 'manual', signal);
       }),
     startTravel,
     startKnowledgeRun,
-    startRun: (input: string) => void perform(() => send(sessionId, withTravelScenario(input))),
+    startRun: (input: string, projectId: string | undefined, onStarted: () => void) =>
+      void perform(async (signal) => {
+        await send(sessionId, withTravelScenario(input), signal, projectId);
+        onStarted();
+      }),
     retryRun: () => {
       if (!run) return;
       const plan = run.knowledgePlan;
-      void perform(() =>
+      void perform((signal) =>
         send(
           run.sessionId,
           plan ? { answerId: plan.answerId, title: plan.arguments.title } : run.input,
+          signal,
+          run.agentSnapshot?.projectId,
         ),
       );
     },
     decide(callId: string, decision: ApprovalDecision) {
       if (run)
-        void perform(async () => {
-          const updated = await api.decideApproval(run.id, callId, decision);
+        void perform(async (signal) => {
+          const updated = await api.decideApproval(run.id, callId, decision, signal);
+          signal.throwIfAborted();
           setRuns((current) => mergeRuns(current, [updated]));
         });
     },
     cancel() {
       if (run)
-        void perform(async () => {
-          const updated = await api.cancelRun(run.id);
+        void perform(async (signal) => {
+          const updated = await api.cancelRun(run.id, signal);
+          signal.throwIfAborted();
           setRuns((current) => mergeRuns(current, [updated]));
         });
     },

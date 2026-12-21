@@ -1,5 +1,5 @@
 import { createApi } from './api';
-import type { SyncApi, WorkbenchApi } from './api';
+import type { G7Api, SyncApi, WorkbenchApi } from './api';
 
 interface TauriWindow extends Window {
   __TAURI__?: {
@@ -24,11 +24,17 @@ export async function invokeDesktop<T>(
   return core.invoke<T>(command, payload);
 }
 
-// 仅传相对路径、原操作和幂等键。Rust 检查允许的路径，并在请求 Edge 时附上凭据。
-export function desktopApi(): SyncApi & Pick<WorkbenchApi, 'listWorkspaces'> {
-  return createApi('', async (path, init) => {
+// Rust 只接收核对操作和选定的租户编号，由 Rust 附上请求 Edge 的凭据。
+export function desktopApi(
+  tenantId?: string,
+): SyncApi & Pick<WorkbenchApi, 'listWorkspaces'> & Pick<G7Api, 'listTenants'> {
+  const api = createApi('', async (path, init) => {
     init?.signal?.throwIfAborted();
-    const request: { path: RequestInfo | URL; body?: unknown; key?: string | null } = { path };
+    if (typeof path !== 'string') throw new TypeError('桌面请求必须使用相对地址。');
+    const request: { path: string; tenantId?: string; body?: unknown; key?: string | null } = {
+      path,
+      ...(tenantId === undefined ? {} : { tenantId }),
+    };
     if (init?.method === 'POST') {
       if (typeof init.body !== 'string')
         throw new TypeError('桌面 POST 请求体必须是 JSON 字符串。');
@@ -38,6 +44,15 @@ export function desktopApi(): SyncApi & Pick<WorkbenchApi, 'listWorkspaces'> {
     const result = await invokeDesktop<{ status: number; body: unknown }>('desktop_request', {
       request,
     });
+    init?.signal?.throwIfAborted();
     return Response.json(result.body, { status: result.status });
   });
+  return {
+    listTenants: (signal) => api.listTenants(signal),
+    listWorkspaces: (signal) => api.listWorkspaces(signal),
+    getEnterprise: (workspaceId, signal) => api.getEnterprise(workspaceId, signal),
+    getDesktopNote: (workspaceId, eventId, signal) =>
+      api.getDesktopNote(workspaceId, eventId, signal),
+    saveDesktopNote: (body, key, signal) => api.saveDesktopNote(body, key, signal),
+  };
 }

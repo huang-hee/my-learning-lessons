@@ -4,9 +4,10 @@ info:
   version: '1'
   description: |
     工作台通过 Rust Edge 调用 HTTP 接口和建立 WebSocket 连接。
-    配置 BFF 后，Edge 才注册工作区、会话、运行、知识库、工单任务、企业集成、桌面核对备注、换票和 WebSocket 路由。
+    配置 BFF 后，Edge 才注册工作区、会话、运行、Agent 项目、知识库、工单任务、企业集成、桌面核对备注、换票和 WebSocket 路由。
     未注册的路径返回 404，已注册的路径使用不支持的方法时返回 405。受保护的路径先鉴权。
     Edge 接受可选的 X-Request-Id 和 traceparent。未提供有效的 X-Request-Id 时由 Edge 生成。
+    需要 Bearer 凭据的接口可用 X-Stage12-Tenant 选择已获授权的租户，省略时使用默认租户。
     业务请求体上限为 Edge 的 1 MiB 和 BFF 解析 JSON 时的 64 KiB。企业集成接口（含 Webhook）的请求体上限为 16 KiB。
 servers:
   - url: http://127.0.0.1:4070
@@ -33,6 +34,8 @@ paths:
                   status: { const: ok }
                 additionalProperties: false
   /v1/edge-context:
+    parameters: &tenantSelection
+      - $ref: '#/components/parameters/TenantSelection'
     get:
       operationId: getEdgeContext
       summary: 查看 Bearer 凭据对应的 Edge 身份
@@ -54,8 +57,11 @@ paths:
                   request_id: { type: string }
                   traceparent: { type: string }
                 additionalProperties: false
+        '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /v1/runs/preview:
+    parameters: *tenantSelection
     get:
       operationId: getRunPreview
       summary: 返回通过鉴权和策略检查的请求上下文
@@ -81,14 +87,18 @@ paths:
         '429': { $ref: '#/components/responses/PolicyRateLimited' }
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
-  /v1/workspaces:
+  /v1/tenants:
+    parameters: *tenantSelection
     get:
-      operationId: listWorkspaces
-      summary: 查看当前身份的工作区
-      description: 需要 runs:read 权限。每个租户内的每个主体有一个工作区，默认名称为「运营中心」。
+      operationId: listTenants
+      summary: 查看当前身份已授权的租户
+      description: |
+        返回凭据授予 runs:read 的租户。默认租户可读时排在首位，defaultTenantId 始终为凭据的默认租户 ID。
+        显式选择时按所选租户检查读权限。省略选择头时，使用首个可读租户执行策略检查；没有可读租户则返回 403。
+        每项的 canWrite 表示该租户是否授予 runs:write。
       responses:
         '200':
-          description: 当前主体的工作区
+          description: 可读的租户与凭据的默认租户 ID
           headers: &businessHeaders
             X-Request-Id: { $ref: '#/components/headers/RequestId' }
             traceparent: { $ref: '#/components/headers/Traceparent' }
@@ -97,14 +107,36 @@ paths:
               schema: { type: string, const: no-store }
           content:
             application/json:
-              schema:
-                type: object
-                required: [workspaces]
-                properties:
-                  workspaces:
-                    type: array
-                    items: { $ref: '#/components/schemas/Workspace' }
-                additionalProperties: false
+              schema: { $ref: './src/schemas/workspace.schema.json#/$defs/TenantListResponse' }
+              example:
+                tenants:
+                  - { id: g2-demo, name: 晴川商旅, canWrite: true }
+                  - { id: g7-demo, name: 海岬商贸, canWrite: true }
+                defaultTenantId: g2-demo
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/workspaces:
+    parameters: *tenantSelection
+    get:
+      operationId: listWorkspaces
+      summary: 查看当前租户内当前主体的工作区
+      description: 需要 runs:read 权限。每个租户下的每个主体都有默认「运营中心」，也可创建个人工作区。
+      responses:
+        '200':
+          description: 当前主体的工作区
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/workspace.schema.json#/$defs/WorkspaceListResponse' }
+              example:
+                workspaces:
+                  - { id: workspace_demo, name: 运营中心 }
+                  - { id: a2006e08-37b2-41ee-a1d3-28a26ea8c978, name: 差旅复核 }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -114,7 +146,235 @@ paths:
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
+    post:
+      operationId: createWorkspace
+      summary: 在当前租户创建个人工作区
+      description: 需要 runs:write 权限。名称去掉首尾空白后保存，当前租户下该主体的工作区名称不能重复。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/workspace.schema.json#/$defs/WorkspaceCreateRequest' }
+            example: { name: 华东报销 }
+      responses:
+        '201':
+          description: 新建的工作区
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/workspace.schema.json#/$defs/WorkspaceResponse' }
+              example:
+                workspace: { id: 72922179-8611-4a56-aaca-aae1a6f33443, name: 华东报销 }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409': { $ref: '#/components/responses/WorkspaceConflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/agent-projects:
+    parameters: *tenantSelection
+    get:
+      operationId: listAgentProjects
+      summary: 列出工作区的 Agent 项目
+      description: 需要 runs:read 权限。返回项目草稿、版本与发布记录，以及当前租户是否授予 runs:write。
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          description: 当前主体的工作区 ID，只出现一次。
+          schema: { $ref: '#/components/schemas/ResourceId' }
+      responses:
+        '200':
+          description: 工作区的 Agent 项目
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectListResponse' }
+              example:
+                projects:
+                  - &releasedProject
+                    id: 2b77ded7-5375-4a5c-830d-221b71635d6a
+                    workspaceId: workspace_demo
+                    name: 差旅核对助手
+                    draft:
+                      instructions: 核算差旅金额并在批准后保存笔记。
+                      tools: [calculator, save_note]
+                    revision: 5
+                    activeVersion: 1
+                    versions:
+                      - version: 1
+                        createdAt: '2026-06-01T10:01:00Z'
+                        instructions: 核算差旅金额。
+                        tools: [calculator]
+                      - version: 2
+                        createdAt: '2026-06-01T10:03:00Z'
+                        instructions: 核算差旅金额并在批准后保存笔记。
+                        tools: [calculator, save_note]
+                    releases:
+                      - { action: publish, version: 1, createdAt: '2026-06-01T10:01:00Z' }
+                      - { action: publish, version: 2, createdAt: '2026-06-01T10:03:00Z' }
+                      - { action: rollback, version: 1, createdAt: '2026-06-01T10:04:00Z' }
+                    createdAt: '2026-06-01T10:00:00Z'
+                    updatedAt: '2026-06-01T10:04:00Z'
+                canWrite: true
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+    post:
+      operationId: createAgentProject
+      summary: 在工作区新建 Agent 项目
+      description: 需要 runs:write 权限。名称、指令去掉首尾空白后保存。工作区内项目重名返回 409。项目从草稿开始，revision 为 1，activeVersion 为 null。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/CreateRequest' }
+            example:
+              workspaceId: workspace_demo
+              name: 差旅核对助手
+              instructions: 核算差旅金额。
+              tools: [calculator]
+      responses:
+        '201':
+          description: 新建的 Agent 项目
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectResponse' }
+              example:
+                project:
+                  id: 2b77ded7-5375-4a5c-830d-221b71635d6a
+                  workspaceId: workspace_demo
+                  name: 差旅核对助手
+                  draft: { instructions: 核算差旅金额。, tools: [calculator] }
+                  revision: 1
+                  activeVersion: null
+                  versions: []
+                  releases: []
+                  createdAt: '2026-06-01T10:00:00Z'
+                  updatedAt: '2026-06-01T10:00:00Z'
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409': { $ref: '#/components/responses/AgentProjectNameConflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/agent-projects/{projectId}/draft:
+    parameters: &agentProjectParameters
+      - $ref: '#/components/parameters/TenantSelection'
+      - $ref: '#/components/parameters/AgentProjectId'
+    post:
+      operationId: saveAgentProjectDraft
+      summary: 保存 Agent 项目的草稿
+      description: 需要 runs:write 权限。revision 与当前值一致时才保存，成功后 revision 加一。已发布版本保持原内容。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/DraftRequest' }
+            example:
+              {
+                revision: 2,
+                instructions: 核算差旅金额并在批准后保存笔记。,
+                tools: [calculator, save_note],
+              }
+      responses:
+        '200':
+          description: 草稿已保存
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectResponse' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409': { $ref: '#/components/responses/AgentProjectRevisionConflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/agent-projects/{projectId}/publish:
+    parameters: *agentProjectParameters
+    post:
+      operationId: publishAgentProject
+      summary: 将当前草稿发布为新版本并激活
+      description: 需要 runs:write 权限。revision 与当前值一致且草稿内容有变更时才发布。成功后 revision 加一，写入发布记录，从 1 起分配递增版本号。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/PublishRequest' }
+            example: { revision: 3 }
+      responses:
+        '200':
+          description: 新版本已发布并激活
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectResponse' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409': { $ref: '#/components/responses/AgentProjectActiveConflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/agent-projects/{projectId}/rollback:
+    parameters: *agentProjectParameters
+    post:
+      operationId: rollbackAgentProject
+      summary: 将激活指针切换到历史版本
+      description: 需要 runs:write 权限。revision 与当前值一致且目标版本存在时可回到历史版本。成功后 revision 加一并写入回退记录，历史版本与草稿保留原样。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/RollbackRequest' }
+            example: { revision: 4, version: 1 }
+      responses:
+        '200':
+          description: 已切换激活版本
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectResponse' }
+              example: { project: *releasedProject }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409': { $ref: '#/components/responses/AgentProjectActiveConflict' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
   /v1/sessions:
+    parameters: *tenantSelection
     get:
       operationId: listSessions
       summary: 列出工作区内的会话
@@ -201,6 +461,7 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/knowledge/documents:
+    parameters: *tenantSelection
     get:
       operationId: listKnowledgeDocuments
       summary: 列出工作区的知识文档及版本
@@ -283,6 +544,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/knowledge/documents/{sourceId}:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/KnowledgeSourceId'
     get:
       operationId: getKnowledgeDocumentVersion
@@ -316,6 +578,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/knowledge/documents/{sourceId}/rollback:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/KnowledgeSourceId'
     post:
       operationId: rollbackKnowledgeDocument
@@ -344,6 +607,7 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/knowledge/search:
+    parameters: *tenantSelection
     post:
       operationId: searchKnowledge
       summary: 查询当前版本并返回带引用的回答或拒答
@@ -397,6 +661,7 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/knowledge/plans:
+    parameters: *tenantSelection
     post:
       operationId: previewKnowledgePlan
       summary: 从已回答的检索结果预览笔记计划
@@ -437,6 +702,7 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/runs:
+    parameters: *tenantSelection
     get:
       operationId: listRuns
       summary: 列出会话中的运行
@@ -479,8 +745,10 @@ paths:
         普通运行需要 runs:write。知识运行及其重放同时需要 runs:read 和 runs:write。
         创建知识运行时只提交 answerId 和标题，服务端从会话所属的工作区重新生成计划。
         笔记仍通过运行的工具审批写入。返回的 input 为原问题，knowledgePlan 为实际提交的计划。
+        普通运行可选同一工作区中已发布的 projectId。BFF 在受理时固定当前版本，响应的 agentSnapshot 包含项目名称、版本、指令和工具。
+        客户端只提交 projectId。使用同一键恢复时沿用原快照，发布和回退仅影响之后的新运行。
         普通输入保留原有文本格式，禁止使用预留标记 [[scenario:knowledge-note]] 和 [[scenario:task-ticket]]。
-        键在租户和主体内独立使用。使用相同的键、sessionId 和请求内容重试，已创建的运行通过 200 返回。
+        键在租户和主体内独立使用。使用相同的键、sessionId 和请求内容（包括 projectId）重试，已创建的运行通过 200 返回。
       parameters:
         - name: Idempotency-Key
           in: header
@@ -495,6 +763,11 @@ paths:
             examples:
               text:
                 value: { sessionId: session_demo, input: 查看这次差旅的审批状态 }
+              project:
+                value:
+                  sessionId: session_demo
+                  input: 核算酒店每晚 680 元、共 3 晚的金额。
+                  projectId: 2b77ded7-5375-4a5c-830d-221b71635d6a
               knowledge:
                 value:
                   { sessionId: session_demo, knowledge: { answerId: ans_travel, title: 上海笔记 } }
@@ -505,6 +778,20 @@ paths:
           content: &runContent
             application/json:
               schema: { $ref: '#/components/schemas/RunResponse' }
+              example:
+                run:
+                  id: run_demo
+                  sessionId: session_demo
+                  input: 核算酒店每晚 680 元、共 3 晚的金额。
+                  status: queued
+                  createdAt: '2026-06-01T10:05:00Z'
+                  lastSeq: 0
+                  agentSnapshot:
+                    projectId: 2b77ded7-5375-4a5c-830d-221b71635d6a
+                    projectName: 差旅核对助手
+                    version: 1
+                    instructions: 核算差旅金额。
+                    tools: [calculator]
         '201':
           description: 新建的运行
           headers: *businessHeaders
@@ -516,9 +803,10 @@ paths:
         '408': { $ref: '#/components/responses/RequestTimeout' }
         '409':
           description: |
-            同一主体复用键但改了会话或输入时返回 idempotency_conflict。
+            同一主体复用键但改了会话、输入或项目时返回 idempotency_conflict。
             同一会话仍有结果待确认的创建请求时返回 invalid_request，
             details.reason 为 run_creation_pending，使用原请求的键重试。
+            项目尚未发布时返回 invalid_request，details.reason 为 project_not_published。
             上游会话已有未结束的运行时返回 invalid_request，details.upstreamCode 为 session_busy。
           headers: *correlationHeaders
           content: &errorContent
@@ -532,6 +820,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/runs/{runId}:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/RunId'
     get:
       operationId: getRun
@@ -555,6 +844,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/runs/{runId}/events:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/RunId'
     get:
       operationId: listRunEvents
@@ -598,6 +888,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/runs/{runId}/cancel:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/RunId'
     post:
       operationId: cancelRun
@@ -622,6 +913,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/runs/{runId}/approvals/{callId}:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/RunId'
       - name: callId
         in: path
@@ -666,6 +958,7 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/tasks:
+    parameters: *tenantSelection
     get:
       operationId: listTasks
       summary: 列出工作区的工单任务
@@ -770,6 +1063,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/tasks/{runId}:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/TaskRunId'
     get:
       operationId: getTask
@@ -822,6 +1116,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/tasks/{runId}/decision:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/TaskRunId'
     post:
       operationId: decideTask
@@ -884,6 +1179,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/tasks/{runId}/cancel:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/TaskRunId'
     post:
       operationId: cancelTask
@@ -937,6 +1233,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/tasks/{runId}/retry:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/TaskRunId'
     post:
       operationId: retryTask
@@ -1016,6 +1313,7 @@ paths:
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/tasks/{runId}/events:
     parameters:
+      - $ref: '#/components/parameters/TenantSelection'
       - $ref: '#/components/parameters/TaskRunId'
     get:
       operationId: listTaskEvents
@@ -1070,6 +1368,7 @@ paths:
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/enterprise:
+    parameters: *tenantSelection
     get:
       operationId: getEnterpriseOverview
       summary: 查询连接器和工作区内的企业回执
@@ -1102,6 +1401,7 @@ paths:
         '503': { $ref: '#/components/responses/EnterpriseUnavailable' }
         '504': { $ref: '#/components/responses/EnterpriseTimeout' }
   /v1/enterprise/connect:
+    parameters: *tenantSelection
     post:
       operationId: connectEnterprise
       summary: 连接华东审批中心
@@ -1143,6 +1443,7 @@ paths:
         '503': { $ref: '#/components/responses/EnterpriseUnavailable' }
         '504': { $ref: '#/components/responses/EnterpriseTimeout' }
   /v1/enterprise/receipts:
+    parameters: *tenantSelection
     post:
       operationId: createEnterpriseReceipt
       summary: 模拟企业审批并创建回执与首轮投递
@@ -1211,6 +1512,7 @@ paths:
         '503': { $ref: '#/components/responses/EnterpriseUnavailable' }
         '504': { $ref: '#/components/responses/EnterpriseTimeout' }
   /v1/enterprise/receipts/{eventId}/replay:
+    parameters: *tenantSelection
     post:
       operationId: replayEnterpriseReceipt
       summary: 重放企业回执的当前死信轮次
@@ -1302,6 +1604,7 @@ paths:
         '503': { $ref: '#/components/responses/EnterpriseUnavailable' }
         '504': { $ref: '#/components/responses/EnterpriseTimeout' }
   /v1/desktop/notes:
+    parameters: *tenantSelection
     get:
       operationId: getDesktopNote
       summary: 查询企业回执的核对备注
@@ -1473,10 +1776,11 @@ paths:
           content: *errorContent
         '504': { $ref: '#/components/responses/Timeout' }
   /v1/tickets:
+    parameters: *tenantSelection
     post:
       operationId: issueTicket
       summary: 为当前身份换取一次性 WebSocket 票据
-      description: 需要 runs:read 权限。默认有效期为 30 秒，以响应中的 expires_at 为准。
+      description: 需要所选租户的 runs:read 权限。票据固定本次请求的租户和主体，默认有效期为 30 秒，以响应中的 expires_at 为准。
       parameters:
         - $ref: '#/components/parameters/Origin'
       requestBody: { $ref: '#/components/requestBodies/OptionalObject' }
@@ -1508,6 +1812,7 @@ paths:
         使用带 ticket 查询参数的 HTTP/1.1 WebSocket 握手。客户端发送 Upgrade、Connection、
         Sec-WebSocket-Version（13）和 Sec-WebSocket-Key，且不发送请求体。浏览器的 WebSocket 对象自动设置握手头。
         Origin 必须与换票时一致。握手成功后票据即用完，重连需要重新换票。
+        使用票据签发时固定的租户和主体。
         升级后发送 JSON 文本帧。订阅 run:<runId> 或 session:<sessionId>，用 last_seq 恢复订阅。
         服务端 event 帧携带 event、seq、at、data。每次订阅都会检查身份权限及资源归属。
         订阅已授权的空会话时使用 last_seq=0，BFF 立即返回 subscribed。非零游标返回 error 帧，
@@ -1573,6 +1878,17 @@ components:
       name: ticket
       description: 通过 POST /v1/tickets 获取的一次性票据。
   parameters:
+    TenantSelection:
+      name: X-Stage12-Tenant
+      in: header
+      description: 只出现一次。省略时使用默认租户；未获授权时返回 403。租户权限逐请求检查。
+      schema: { type: string, pattern: '^[!-+\x2D-~]{1,128}$' }
+    AgentProjectId:
+      name: projectId
+      in: path
+      required: true
+      description: 创建项目返回的 project.id。
+      schema: { $ref: '#/components/schemas/ResourceId' }
     RunId:
       name: runId
       in: path
@@ -1643,7 +1959,23 @@ components:
       headers: *unauthorizedHeaders
       content: *errorContent
     Forbidden:
-      description: 策略拒绝（policy_denied），或者 BFF 拒绝权限或来源（forbidden）
+      description: 租户未获授权或策略拒绝（policy_denied），或者 BFF 拒绝权限或来源（forbidden）
+      headers: *correlationHeaders
+      content: *errorContent
+    WorkspaceConflict:
+      description: 当前租户下该主体已有同名工作区（invalid_request）
+      headers: *correlationHeaders
+      content: *errorContent
+    AgentProjectNameConflict:
+      description: 工作区里已有同名项目（invalid_request，details.reason 为 project_name_conflict）
+      headers: *correlationHeaders
+      content: *errorContent
+    AgentProjectRevisionConflict:
+      description: 项目已有更新（invalid_request，details.reason 为 revision_conflict，details.revision 为当前值）
+      headers: *correlationHeaders
+      content: *errorContent
+    AgentProjectActiveConflict:
+      description: 项目已有更新，或操作指定的配置已生效（invalid_request，details.reason 为 revision_conflict 或 already_active）
       headers: *correlationHeaders
       content: *errorContent
     NotFound:
@@ -1679,7 +2011,7 @@ components:
       headers: *correlationHeaders
       content: *errorContent
     BadUpstream:
-      description: BFF 无法读取任务或知识服务的有效响应（upstream_unavailable）
+      description: BFF 无法读取 Agent Core、任务或知识服务的有效响应（upstream_unavailable）
       headers: *correlationHeaders
       content: *errorContent
     BadEnterpriseUpstream:
@@ -1711,12 +2043,7 @@ components:
       minimum: 0
       maximum: 9007199254740991
     Workspace:
-      type: object
-      required: [id, name]
-      properties:
-        id: { $ref: '#/components/schemas/ResourceId' }
-        name: { type: string }
-      additionalProperties: false
+      $ref: './src/schemas/workspace.schema.json#/$defs/Workspace'
     Session:
       type: object
       required: [id, workspaceId, title, createdAt]
@@ -1738,7 +2065,8 @@ components:
               maxLength: 8000
               pattern: '\S'
               not: { pattern: '\[\[scenario:(knowledge-note|task-ticket)\]\]' }
-          not: { required: [knowledge] }
+            projectId: { $ref: '#/components/schemas/ResourceId' }
+          additionalProperties: false
         - type: object
           required: [sessionId, knowledge]
           properties:
@@ -1758,6 +2086,8 @@ components:
         createdAt: { type: string, format: date-time }
         lastSeq: { $ref: '#/components/schemas/NonnegativeSequence' }
         knowledgePlan: { $ref: './src/schemas/knowledge.schema.json#/$defs/Plan' }
+        agentSnapshot: { $ref: './src/schemas/agent-project.schema.json#/$defs/Snapshot' }
+      not: { required: [knowledgePlan, agentSnapshot] }
       additionalProperties: false
     RunResponse:
       type: object

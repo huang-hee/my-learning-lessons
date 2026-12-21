@@ -34,11 +34,14 @@ OIDC_ISSUER=http://127.0.0.1:4080 OIDC_AUDIENCE=workbench cargo run
 
 - `GET /healthz` 不需要鉴权，返回 `{"status":"ok"}`。
 - `GET /v1/edge-context` 需要 `Authorization: Bearer <API key 或 JWT>`，返回标准化的 `subject`、`tenant_id`、`scopes` 和 `method`。
+- `GET /v1/tenants` 需要 Bearer 凭据和 `runs:read` 策略授权，返回 `{ tenants, defaultTenantId }`。`tenants` 只包含可读租户，每项包含 `id`、`name` 与 `canWrite`。默认租户可读时排首位。省略选择头且默认租户不可读时，目录使用首个可读租户做策略检查，`defaultTenantId` 仍返回凭据的默认 ID。业务请求省略选择头时仍使用默认租户。
 - `GET /v1/runs/preview` 需要 Bearer 凭据和 `runs:read` 策略授权。成功返回 `requestId`、`tenantId`、`subjectId`、`scopes`，请求带有有效长度的 `traceparent` 时也会返回该字段。
 
-配置的 API Key 在启动时计算 SHA-256，运行时通过摘要匹配。`API_KEYS` 使用固定租户 `api-key` 和只读权限 `runs:read`。可为本地课程显式设置 `G2_DEMO_KEY`，该身份属于 `g2-demo` 租户，具有 `runs:read`、`runs:write` 和 `approvals:write`。同一凭据出现在两个配置中时按 `API_KEYS` 识别。
+配置的 API Key 在启动时计算 SHA-256，运行时通过摘要匹配。`API_KEYS` 使用固定租户 `api-key` 和只读权限 `runs:read`。可为本地课程显式设置 `G2_DEMO_KEY`，该身份的默认租户是 `g2-demo`，在已授权租户中具有 `runs:read`、`runs:write` 和 `approvals:write`。同一凭据出现在两个配置中时按 `API_KEYS` 识别。
 
 JWT 仅接受 RS256，按 `kid` 从 JWKS 选择公钥，校验签名、`iss`、`aud`、`exp`、可选的 `nbf`，并要求非空的 `sub` 和 `tenant_id`。JWKS 缓存有效期为 5 分钟，遇到陌生的 `kid` 会刷新。Provider 轮换时使用新 `kid`，仍在缓存有效期内的旧公钥可验证尚未过期且满足其他条件的旧 token。业务请求按签名令牌中的 Scope 校验。
+
+签发方可在 JWT 的 `tenant_memberships` 中用 `{ tenant_id, name, scopes }` 列出额外租户。每个租户 ID 仅出现一次，权限单独配置。发送 `X-Stage12-Tenant` 选择已授权的租户，省略时使用凭据的默认租户。选择头仅接受一个值，长度为 1～128 个可见 ASCII 字符，不接受逗号。选择未经授权租户时返回 `403`，该请求不会继续交给策略边车或 BFF。实时连接沿用 `/v1/tickets` 签发时的租户。演示 Key 授权晴川商旅和海岬商贸，普通 Key 仅授权其默认租户。
 
 ## 预览策略
 
@@ -64,6 +67,9 @@ Edge 仅在策略允许且审计上下文与请求一致时返回成功。`POLIC
 | 方法与路径 | 策略操作 | 所需 Scope |
 | --- | --- | --- |
 | `GET /v1/workspaces`、`GET /v1/sessions`、`GET /v1/runs` | `runs.read` | `runs:read` |
+| `POST /v1/workspaces` | `runs.create` | `runs:write` |
+| `GET /v1/agent-projects` | `runs.read` | `runs:read` |
+| `POST /v1/agent-projects`、`POST /v1/agent-projects/{projectId}/draft`、`POST /v1/agent-projects/{projectId}/publish`、`POST /v1/agent-projects/{projectId}/rollback` | `runs.create` | `runs:write` |
 | `GET /v1/runs/{runId}`、`GET /v1/runs/{runId}/events` | `runs.read` | `runs:read` |
 | `POST /v1/sessions`、`POST /v1/runs` | `runs.create` | `runs:write` |
 | `POST /v1/runs/{runId}/cancel` | `runs.cancel` | `runs:write` |

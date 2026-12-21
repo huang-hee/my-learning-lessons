@@ -18,6 +18,8 @@ for (const name of [
   'task',
   'enterprise',
   'desktop',
+  'workspace',
+  'agent-project',
 ]) {
   const url = new URL(`../src/schemas/${name}.schema.json`, import.meta.url);
   ajv.addSchema(JSON.parse(readFileSync(url, 'utf8')), url.href);

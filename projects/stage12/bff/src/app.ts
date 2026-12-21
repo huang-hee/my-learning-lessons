@@ -2,6 +2,7 @@ import type { Stage12EventEnvelope, Stage12RequestContext } from '@mll/contracts
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { AgentError, MAX_EVENT_BATCH_SIZE, type AgentClient } from './agent.ts';
+import { routeProjects } from './agent-project-routes.ts';
 import { routeDesktopNotes } from './desktop-routes.ts';
 import { enterpriseWebhookPath } from './enterprise-protocol.ts';
 import { receiveEnterpriseWebhook, routeEnterprise } from './enterprise-routes.ts';
@@ -26,7 +27,14 @@ import {
   readIdempotencyKey,
   stringValue,
 } from './request.ts';
-import { Store, terminal, type Run, type RunRecord, type SessionRecord } from './store.ts';
+import {
+  parseAgentSnapshot,
+  Store,
+  terminal,
+  type Run,
+  type RunRecord,
+  type SessionRecord,
+} from './store.ts';
 import { TASK_MARKER } from './task-protocol.ts';
 import { routeTasks } from './task-routes.ts';
 import type { RunnerApi } from './task-runner.ts';
@@ -107,7 +115,9 @@ export function createBffApp(options: BffOptions) {
   async function createRun(
     context: Stage12RequestContext,
     sessionId: string,
-    submission: { input: string } | { knowledgeKey: string; resolveInput: () => Promise<string> },
+    submission:
+      | { input: string; projectId?: string }
+      | { knowledgeKey: string; resolveInput: () => Promise<string> },
     key: string,
   ): Promise<{ run: Run; status: 200 | 201 }> {
     const previous = creations.get(sessionId) ?? Promise.resolve();
@@ -130,6 +140,7 @@ export function createBffApp(options: BffOptions) {
           input: reservation.input,
           idempotencyKey: key,
           context: { ...context, requestId: reservation.requestId },
+          agentSnapshot: parseAgentSnapshot(reservation.agentSnapshot),
           ...(reservation.upstreamSessionId === null
             ? {}
             : { upstreamSessionId: reservation.upstreamSessionId }),
@@ -213,7 +224,22 @@ export function createBffApp(options: BffOptions) {
 
       if (method === 'GET' && path === '/v1/workspaces') {
         requireScope(context, 'runs:read');
-        sendJson(response, 200, { workspaces: [store.workspace(context)] });
+        sendJson(response, 200, { workspaces: store.listWorkspaces(context) });
+        return;
+      }
+
+      if (method === 'POST' && path === '/v1/workspaces') {
+        requireScope(context, 'runs:write');
+        const body = await readBody(request);
+        if (!hasFields(body, 'name')) throw invalid('body');
+        if (typeof body.name !== 'string' || !body.name.isWellFormed()) throw invalid('name');
+        const name = stringValue(body.name.trim(), 'name', 48);
+        sendJson(response, 201, { workspace: store.createWorkspace(context, name) });
+        return;
+      }
+
+      if (path === '/v1/agent-projects' || path.startsWith('/v1/agent-projects/')) {
+        await routeProjects({ request, response, url, context, store });
         return;
       }
 
@@ -322,11 +348,20 @@ export function createBffApp(options: BffOptions) {
             key,
           );
         } else {
+          const withProject = Object.hasOwn(body, 'projectId');
+          if (
+            withProject
+              ? !hasFields(body, 'sessionId', 'input', 'projectId')
+              : !hasFields(body, 'sessionId', 'input')
+          ) {
+            throw invalid('body');
+          }
           const input = stringValue(body.input, 'input', MAX_RUN_INPUT);
           if (input.includes(KNOWLEDGE_MARKER) || input.includes(TASK_MARKER)) {
             throw invalid('input');
           }
-          result = await createRun(context, session.id, { input }, key);
+          const projectId = withProject ? idValue(body.projectId, 'projectId') : undefined;
+          result = await createRun(context, session.id, { input, projectId }, key);
         }
         sendJson(response, result.status, { run: result.run });
         return;
@@ -436,7 +471,16 @@ function publicRun(run: RunRecord): Run {
       knowledgePlan,
     };
   }
-  return { id, sessionId, input, status, createdAt, lastSeq };
+  const agentSnapshot = parseAgentSnapshot(run.agentSnapshot);
+  return {
+    id,
+    sessionId,
+    input,
+    status,
+    createdAt,
+    lastSeq,
+    ...(agentSnapshot && { agentSnapshot }),
+  };
 }
 
 function parseAfter(url: URL): number {

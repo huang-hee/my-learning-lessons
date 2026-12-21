@@ -15,13 +15,14 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthContext, Authenticator},
+    auth::{AuthContext, Authenticator, Identity, valid_tenant_selector},
     bff::{BffClient, BffError, MAX_REQUEST_BYTES, REQUEST_BODY_TIMEOUT, idempotency_key},
     config::Config,
     policy::{EdgeContext, PolicyClient, PolicyError, PolicyTarget},
 };
 
 const MAX_KNOWLEDGE_REQUEST_BYTES: usize = 64 * 1024;
+const TENANT_HEADER: &str = "x-stage12-tenant";
 
 mod enterprise;
 
@@ -51,10 +52,15 @@ pub fn router(state: Arc<AppState>) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/edge-context", get(edge_context))
+        .route("/v1/tenants", get(tenants))
         .route("/v1/runs/preview", get(runs_preview));
     if state.bff.is_some() {
         router = router
             .route("/v1/workspaces", any(business))
+            .route("/v1/agent-projects", any(business))
+            .route("/v1/agent-projects/{project_id}/draft", any(business))
+            .route("/v1/agent-projects/{project_id}/publish", any(business))
+            .route("/v1/agent-projects/{project_id}/rollback", any(business))
             .route("/v1/sessions", any(business))
             .route("/v1/runs", any(business))
             .route("/v1/runs/{run_id}", any(business))
@@ -111,6 +117,51 @@ async fn edge_context(
     Json(response)
 }
 
+async fn tenants(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(identity): Extension<Identity>,
+    Extension(request_context): Extension<RequestContext>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let auth = if method == Method::GET && !headers.contains_key(TENANT_HEADER) {
+        identity.first_readable_context().unwrap_or(auth)
+    } else {
+        auth
+    };
+    let context = EdgeContext {
+        request_id: request_context.request_id,
+        traceparent: request_context.traceparent,
+        subject_id: auth.subject,
+        tenant_id: auth.tenant_id,
+        scopes: auth.scopes,
+        run_id: None,
+        idempotency_key: None,
+    };
+    let target = PolicyTarget {
+        operation: "runs.read",
+        resource_type: "tenants",
+        resource_id: "list",
+    };
+    match state
+        .policy
+        .check(&context, target, method, uri.path(), &headers)
+        .await
+    {
+        Ok(()) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "tenants": identity.tenants().collect::<Vec<_>>(),
+                "defaultTenantId": identity.default.tenant_id,
+            })),
+        )
+            .into_response(),
+        Err(error) => policy_error_response(error, &context.request_id),
+    }
+}
+
 async fn runs_preview(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
@@ -155,6 +206,12 @@ fn business_target<'a>(
     let segments: Vec<_> = path.split('/').skip(2).collect();
     let (operation, resource_type, resource_id, run_id) = match (method, segments.as_slice()) {
         (&Method::GET, ["workspaces"]) => ("runs.read", "workspaces", "list", None),
+        (&Method::POST, ["workspaces"]) => ("runs.create", "workspaces", "create", None),
+        (&Method::GET, ["agent-projects"]) => ("runs.read", "agent-projects", "list", None),
+        (&Method::POST, ["agent-projects"]) => ("runs.create", "agent-projects", "create", None),
+        (&Method::POST, ["agent-projects", id, "draft" | "publish" | "rollback"]) => {
+            ("runs.create", "agent-projects", *id, None)
+        }
         (&Method::GET, ["sessions"]) => ("runs.read", "sessions", "list", None),
         (&Method::POST, ["sessions"]) => ("runs.create", "sessions", "create", None),
         (&Method::GET, ["runs"]) => ("runs.read", "runs", "list", None),
@@ -410,10 +467,16 @@ async fn authenticate(
         next.run(request).await
     } else {
         match state.authenticator.authenticate(request.headers()).await {
-            Ok(context) => {
-                request.extensions_mut().insert(context);
-                next.run(request).await
-            }
+            Ok(identity) => match select_tenant(&identity, request.headers(), &request_id) {
+                Ok(context) => {
+                    request.extensions_mut().insert(context);
+                    if request.uri().path() == "/v1/tenants" {
+                        request.extensions_mut().insert(identity);
+                    }
+                    next.run(request).await
+                }
+                Err(response) => *response,
+            },
             Err(_) => error_response(
                 StatusCode::UNAUTHORIZED,
                 "unauthorized",
@@ -446,6 +509,33 @@ async fn authenticate(
         );
     }
     response
+}
+
+fn select_tenant(
+    identity: &Identity,
+    headers: &HeaderMap,
+    request_id: &str,
+) -> Result<AuthContext, Box<Response>> {
+    let mut values = headers.get_all(TENANT_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(identity.default.clone());
+    };
+    let selected = value
+        .to_str()
+        .ok()
+        .filter(|value| valid_tenant_selector(value));
+    let Some(tenant) = selected.filter(|_| values.next().is_none()) else {
+        return Err(Box::new(bff_error_response(
+            BffError::InvalidRequest,
+            request_id,
+        )));
+    };
+    identity.context_for(Some(tenant)).ok_or_else(|| {
+        Box::new(policy_error_response(
+            PolicyError::Denied("tenant_not_allowed".into()),
+            request_id,
+        ))
+    })
 }
 
 fn bff_error_response(error: BffError, request_id: &str) -> Response {

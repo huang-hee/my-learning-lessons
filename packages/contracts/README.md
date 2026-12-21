@@ -1,11 +1,11 @@
 # Stage 12 公共契约
 
-工作台通过 Rust Edge 访问工作区、会话、知识库、运行、审批、工单任务、企业集成、桌面核对备注和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
+工作台通过 Rust Edge 访问租户、工作区、Agent 项目、会话、知识库、运行、审批、工单任务、企业集成、桌面核对备注和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
 
 | 文件 | 用途 |
 | --- | --- |
 | [`openapi.yaml`](./openapi.yaml) | 对外 HTTP 路径、权限、状态码、响应头、响应体和 WebSocket 握手 |
-| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录、知识文档、运行计划、工单任务、企业集成和桌面核对备注 |
+| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录以及工作台业务数据 |
 | [`src/index.ts`](./src/index.ts) | `@mll/contracts` 对应的 TypeScript 静态类型 |
 | [实时网关帧 Schema](../../projects/realtime-gateway/spec/schemas/) | WebSocket 的客户端和服务端消息，以及复用的换票响应 |
 
@@ -15,18 +15,28 @@
 
 | 权限 | 端点 | 成功响应 |
 | --- | --- | --- |
-| `runs:read` | `GET /v1/workspaces` | `200 { workspaces }`，当前身份的工作区，默认名为「运营中心」 |
+| `runs:read` | `GET /v1/tenants` | `200 { tenants, defaultTenantId }`，列出可读租户 |
+| `runs:read` | `GET /v1/workspaces` | `200 { workspaces }`，所选租户中当前主体的工作区 |
+| `runs:write` | `POST /v1/workspaces` | 发送 `{ name }`，得到 `201 { workspace }` |
 | `runs:read` | `GET /v1/sessions?workspaceId=…` | `200 { sessions }`，按创建顺序 |
 | `runs:write` | `POST /v1/sessions` | 发送 `{ workspaceId, title }`，得到 `201 { session }`。可选的 `Idempotency-Key` 支持同工作区同标题重试，重放得到 `200 { session }`，同键改标题返回 `409` |
 | `runs:read` | `GET /v1/runs?sessionId=…` 和 `GET /v1/runs/{runId}` | `200 { runs }` 或 `200 { run }` |
-| `runs:write`，知识运行和重放还需 `runs:read` | `POST /v1/runs` | 带 `Idempotency-Key` 发送 `{ sessionId, input }` 或 `{ sessionId, knowledge: { answerId, title } }`，新建为 `201 { run }`，重放为 `200 { run }` |
+| `runs:write`，知识运行和重放还需 `runs:read` | `POST /v1/runs` | 带 `Idempotency-Key` 发送 `{ sessionId, input, projectId? }` 或 `{ sessionId, knowledge: { answerId, title } }`，新建为 `201 { run }`，重放为 `200 { run }` |
 | `runs:read` | `GET /v1/runs/{runId}/events?after=0` | `200 { events }`，一页 JSON 历史 |
 | `runs:write`，知识运行还需 `runs:read` | `POST /v1/runs/{runId}/cancel` | 可发送 `{}`，得到 `200 { run }` |
 | `approvals:write`，知识运行还需 `runs:read` | `POST /v1/runs/{runId}/approvals/{callId}` | 发送 `{"decision":"approve"}` 或 `{"decision":"reject"}`，得到 `200 { run }` |
 | `runs:read` | `POST /v1/tickets` | 可发送 `{}`，得到 `201 { ticket, expires_at }` |
 | 一次性票据 | `GET /v1/ws?ticket=…` | HTTP `101`，升级后交换 JSON 文本帧 |
 
-`run` 包含 `id`、`sessionId`、`input`、`status`、`createdAt`、`lastSeq`。从历史事件或实时帧取得 `tool.approval_required` 的 `data.call_id`，用作审批路径的 `callId`。读取其他主体的资源与读取不存在的资源都会得到 `404 not_found`。
+`run` 包含 `id`、`sessionId`、`input`、`status`、`createdAt`、`lastSeq`。绑定 Agent 项目的运行还返回 `agentSnapshot`。从历史事件或实时帧取得 `tool.approval_required` 的 `data.call_id`，用作审批路径的 `callId`。越权资源和不存在的资源都会返回 `404 not_found`。
+
+### 租户和工作区
+
+先调用 `GET /v1/tenants` 获取凭据授予 `runs:read` 的租户。默认租户可读时排在首位，`defaultTenantId` 始终保留凭据的默认租户 ID。每项的 `canWrite` 来源于该租户的 `runs:write` 权限。省略选择头时，该列表接口使用首个可读租户执行策略检查。演示身份可访问晴川商旅（`g2-demo`）和海岬商贸（`g7-demo`），两边均可写入。普通课程 API Key 的租户和权限以凭据原有身份为准。OIDC 的默认租户和权限取自已验证 JWT 的 `tenant_id` 与 `scope`、`scopes`。已签名的 `tenant_memberships` 可包含其他授权项，每项为 `{ tenant_id, name, scopes }`。Edge 使用所选租户对应的权限。
+
+每次 Bearer 业务请求可带单个 `X-Stage12-Tenant`，省略时使用身份的默认租户。选择值为 1～128 个可见 ASCII 字符，逗号和重复的头字段返回 `400 invalid_request`。指定未获授权的租户返回 `403 policy_denied`，`details.policyCode` 为 `tenant_not_allowed`。WebSocket 在换票时确定租户和主体。
+
+每个租户下每个主体有一个默认「运营中心」。用 `POST /v1/workspaces` 新建同租户内的个人工作区。名称去掉首尾空白后为 1～48 个 Unicode 码点，当前租户和主体范围内重名返回 `409 invalid_request`。创建请求可直接提交名称。响应丢失时，读取所选租户的工作区列表确认是否已创建。会话、运行、企业回执和桌面核对备注继续沿其工作区归属读取。
 
 ### 请求 ID 和错误
 
@@ -38,9 +48,27 @@ Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjec
 
 每次创建请求携带一条 `Idempotency-Key`。键长为 1～255 个字符，只能使用空格和 ASCII 可见字符（32–126），且至少包含一个可见字符。
 
-当创建运行的响应丢失时，用原来的 `Idempotency-Key`、`sessionId` 和请求内容重试。同一租户内，每个主体有独立的键空间。同一主体使用同一个键改动会话或输入会收到 `409 idempotency_conflict`。会话里有另一笔结果待确认的创建时，返回 `409 invalid_request`，`details.reason` 为 `run_creation_pending`。用那一笔原请求的键和内容恢复。
+当创建运行的响应丢失时，用原来的 `Idempotency-Key`、`sessionId` 和请求内容重试。同一租户内，每个主体有独立的键空间。同一主体使用同一个键改动会话、输入或项目会收到 `409 idempotency_conflict`。会话里有另一笔结果待确认的创建时，返回 `409 invalid_request`，`details.reason` 为 `run_creation_pending`。用那一笔原请求的键和内容恢复。
 
-公共的 [幂等记录 Schema](./src/schemas/idempotency.schema.json) 描述以 `(tenantId, idempotencyKey)` 为复合键、以 `requestHash` 判断请求是否相同的模型。工作台的创建请求通过 HTTP 头传键，BFF 按租户、主体和键定位记录，再比较会话和输入。
+公共的 [幂等记录 Schema](./src/schemas/idempotency.schema.json) 描述以 `(tenantId, idempotencyKey)` 为复合键、以 `requestHash` 判断请求是否相同的模型。工作台的创建请求通过 HTTP 头传键，BFF 按租户、主体和键定位记录，再比较会话、输入及项目选择。
+
+## Agent 项目与版本
+
+| 权限 | 端点 | 请求及成功响应 |
+| --- | --- | --- |
+| `runs:read` | `GET /v1/agent-projects?workspaceId=…` | `200 { projects, canWrite }`，列表带项目草稿、版本及发布记录 |
+| `runs:write` | `POST /v1/agent-projects` | 发送 `{ workspaceId, name, instructions, tools }`，得到 `201 { project }` |
+| `runs:write` | `POST /v1/agent-projects/{projectId}/draft` | 发送 `{ revision, instructions, tools }`，得到 `200 { project }` |
+| `runs:write` | `POST /v1/agent-projects/{projectId}/publish` | 发送 `{ revision }`，得到 `200 { project }` |
+| `runs:write` | `POST /v1/agent-projects/{projectId}/rollback` | 发送 `{ revision, version }`，得到 `200 { project }` |
+
+- 项目按租户、主体和工作区归属访问。项目 ID 为 UUID。在同一工作区创建同名项目时返回 `409 invalid_request`。名称与指令去掉首尾空白后分别为 1～48 和 1～2000 个 Unicode 码点。工具数组可以为空，可用工具为 `calculator`、`save_note`、`slow_task`，每种工具最多出现一次。
+- `revision` 从 1 开始。保存草稿、发布或回退使用当前 `revision`，成功后加一。版本号从 1 开始，每次发布生成不可变的版本。回退只移动 `activeVersion` 并追加 `rollback` 记录，保留草稿和历史版本。版本与发布记录按时间从旧到新返回。
+- 项目已被其他请求更新时返回 `409 invalid_request`，`details.reason` 为 `revision_conflict`，`details.revision` 为当前值。草稿与生效版本相同、回退目标已生效时同样返回 `409`，原因是 `already_active`。回退目标不存在时返回 `404`。项目写入由工作区内重名约束和 `revision` 控制，响应丢失时可重新读取工作区的项目列表确认结果。
+- 普通运行可以提交 `projectId` 选择会话所在工作区的项目。项目必须先发布，未发布返回 `409 invalid_request`。BFF 在受理事务中保存激活版本的快照，包含项目 ID、名称、版本号、指令及工具。客户端只提交项目 ID。对同一幂等键的恢复继续使用原快照，发布和回退以后受理的运行使用当时的激活版本。读取历史或正在进行的运行仍可取得其原快照。通用运行、知识计划和工单运行沿用原入口。
+- BFF 调用 Node Agent Core 时传内部字段 `agent_snapshot`。Core 以快照指令构建系统提示，并限制模型可选和实际可执行的工具。快照中的 `save_note` 仍需要人工审批。
+
+运行时可使用 [租户与工作区 Schema](./src/schemas/workspace.schema.json) 和 [Agent 项目 Schema](./src/schemas/agent-project.schema.json)，单独加载时同时注册其相对引用。
 
 ## 知识库与运行计划
 
@@ -136,7 +164,7 @@ Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjec
 ## 历史与实时订阅
 
 1. 调用历史接口，省略 `after` 时从 0 开始。每页最多返回 200 条事件，只返回 `seq > after` 的记录。把已处理的最后一条 `seq` 用在下一次请求里。空数组表示当前没有更多事件。
-2. 用同一交互中的身份向 Edge 换票。浏览器会在换票和握手中携带 `Origin`，两次来源须一致且在允许列表中。无 `Origin` 的客户端在两次请求里都省略该头。根据 `expires_at` 判断票据有效期，握手成功即消耗票据。每次重连重新换票。
+2. 用同一交互中的身份和租户向 Edge 换票。浏览器会在换票和握手中携带 `Origin`，两次来源须一致且在允许列表中。无 `Origin` 的客户端在两次请求里都省略该头。根据 `expires_at` 判断票据有效期，握手成功即消耗票据。每次重连重新换票。
 3. 握手成功后订阅 `run:<runId>` 或 `session:<sessionId>`，用 `last_seq` 传入对应主题的游标。运行的 WebSocket `seq` 与该运行的 HTTP 历史 `seq` 同源。同一会话的实时通知有自己的序号，按会话主题独立记录。收到运行主题的 `resync_required` 时，可以从已应用的运行序号拉取历史，补齐后用新的 `last_seq` 订阅。
 
 订阅已授权的空会话时传 `last_seq: 0`，BFF 立即发送 `subscribed` 确认。传入非零游标会收到 `invalid_cursor` 错误帧。首个运行建立上游会话映射后，客户端继续通过同一订阅接收 `run.created`，整次订阅只会收到一次 `subscribed`。
@@ -154,5 +182,5 @@ HTTP 历史使用 `Stage12EventEnvelope`，投影上游的 `type`、`seq`、`at`
 - TypeScript 客户端可从 `@mll/contracts` 导入公共类型。用 OpenAPI 中的接口 Schema 对照字段，接收外部 JSON 时另外做运行时校验。
 - Rust、Node、Python、Go 和 Java 都从同一份 OpenAPI 3.1 读取 HTTP 定义。按响应状态和媒体类型取 Schema，用支持 Draft 2020-12 的校验器检查实际 JSON。把 `seq`、`lastSeq` 和 `after` 作为整数处理，最大值为 `9007199254740991`。
 - 从 `openapi.yaml` 的文件位置解析相对 `$ref`。单独分发规格时，可保留 `packages/contracts/` 与 `projects/realtime-gateway/spec/schemas/` 的相对目录，或先用 OpenAPI 3.1 工具打包引用。单独加载 JSON Schema 时可以按 `$id` 注册本地文件。
-- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 的知识、任务、企业和桌面备注接口示例，以及请求和响应的字段约束。
+- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 示例，以及请求和响应的字段约束。
 - 可用 [工作台联调脚本](../../projects/stage12/check-workbench.mjs) 观察实际 HTTP 响应、票据和订阅帧。

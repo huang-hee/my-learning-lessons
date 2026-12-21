@@ -1,23 +1,21 @@
 import type {
+  Stage12AgentSnapshot,
   Stage12EventEnvelope,
   Stage12KnowledgePlan,
   Stage12RequestContext,
   Stage12RunStatus,
+  Stage12Workspace,
 } from '@mll/contracts';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { ProjectStore } from './agent-project-store.ts';
 import type { AgentRun } from './agent.ts';
 import { DesktopStore } from './desktop-store.ts';
 import { EnterpriseStore } from './enterprise-store.ts';
 import { BffError } from './errors.ts';
 import { TaskStore } from './task-store.ts';
-
-interface Workspace {
-  id: string;
-  name: string;
-}
 
 export interface Session {
   id: string;
@@ -38,14 +36,16 @@ export interface Run {
   createdAt: string;
   lastSeq: number;
   knowledgePlan?: Stage12KnowledgePlan;
+  agentSnapshot?: Stage12AgentSnapshot;
 }
 
-export interface RunRecord extends Omit<Run, 'knowledgePlan'> {
+export interface RunRecord extends Omit<Run, 'knowledgePlan' | 'agentSnapshot'> {
   requestId: string;
   knowledgeNote: 0 | 1;
+  agentSnapshot: string | null;
 }
 
-export type RunSubmission = { input: string } | { knowledgeKey: string };
+export type RunSubmission = { input: string; projectId?: string } | { knowledgeKey: string };
 
 interface Reservation {
   sessionId: string;
@@ -54,20 +54,25 @@ interface Reservation {
   upstreamSessionId: string | null;
   runId: string | null;
   knowledgeKey: string | null;
+  agentSnapshot: string | null;
 }
 
 export function terminal(status: Stage12RunStatus): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
 }
 
-const schema = `
-  CREATE TABLE IF NOT EXISTS workspaces (
+const DEFAULT_WORKSPACE = '运营中心';
+
+const workspaceColumns = `
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
     subject_id TEXT NOT NULL,
-    UNIQUE (tenant_id, subject_id)
-  );
+    UNIQUE (tenant_id, subject_id, name)
+`;
+
+const schema = `
+  CREATE TABLE IF NOT EXISTS workspaces (${workspaceColumns});
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     workspaceId TEXT NOT NULL REFERENCES workspaces(id),
@@ -90,7 +95,8 @@ const schema = `
     createdAt TEXT NOT NULL,
     lastSeq INTEGER NOT NULL,
     requestId TEXT NOT NULL,
-    knowledgeNote INTEGER NOT NULL DEFAULT 0
+    knowledgeNote INTEGER NOT NULL DEFAULT 0,
+    agentSnapshot TEXT
   );
   CREATE INDEX IF NOT EXISTS runs_by_session ON runs(sessionId);
   CREATE TABLE IF NOT EXISTS run_requests (
@@ -103,6 +109,7 @@ const schema = `
     upstreamSessionId TEXT,
     runId TEXT REFERENCES runs(id),
     knowledgeKey TEXT,
+    agentSnapshot TEXT,
     PRIMARY KEY (tenant_id, subject_id, key)
   );
   CREATE UNIQUE INDEX IF NOT EXISTS pending_request_by_session
@@ -120,35 +127,18 @@ export class Store {
   readonly tasks: TaskStore;
   readonly enterprise: EnterpriseStore;
   readonly desktop: DesktopStore;
+  readonly projects: ProjectStore;
 
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.#db = new DatabaseSync(path, { timeout: 5000, enableForeignKeyConstraints: true });
     try {
       this.#db.exec('PRAGMA journal_mode = WAL');
-      this.#transaction(() => {
-        this.#db.exec(schema);
-        // 保留 G2 的既有运行与待确认请求。
-        if (
-          !this.#db
-            .prepare('PRAGMA table_info(runs)')
-            .all()
-            .some(({ name }) => name === 'knowledgeNote')
-        ) {
-          this.#db.exec('ALTER TABLE runs ADD COLUMN knowledgeNote INTEGER NOT NULL DEFAULT 0');
-        }
-        if (
-          !this.#db
-            .prepare('PRAGMA table_info(run_requests)')
-            .all()
-            .some(({ name }) => name === 'knowledgeKey')
-        ) {
-          this.#db.exec('ALTER TABLE run_requests ADD COLUMN knowledgeKey TEXT');
-        }
-      });
+      this.#migrate();
       this.tasks = new TaskStore(this.#db);
       this.enterprise = new EnterpriseStore(this.#db);
       this.desktop = new DesktopStore(this.#db);
+      this.projects = new ProjectStore(this.#db);
     } catch (error) {
       this.#db.close();
       throw error;
@@ -159,21 +149,88 @@ export class Store {
     this.#db.close();
   }
 
-  workspace(context: Stage12RequestContext): Workspace {
+  #migrate(): void {
+    // 先替换父表，再检查子表引用。旧工作区 ID 保持原值。
+    this.#db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      this.#transaction(() => {
+        const firstMigration = this.#db.prepare('PRAGMA user_version').get()?.user_version === 0;
+        const oldWorkspaces = this.#db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workspaces'")
+          .get();
+        this.#db.exec(schema);
+        if (firstMigration && oldWorkspaces) {
+          this.#db.exec(`
+            CREATE TABLE workspaces_new (${workspaceColumns});
+            INSERT INTO workspaces_new (id, name, tenant_id, subject_id)
+              SELECT id, name, tenant_id, subject_id FROM workspaces ORDER BY rowid;
+            DROP TABLE workspaces;
+            ALTER TABLE workspaces_new RENAME TO workspaces;
+          `);
+          if (this.#db.prepare('PRAGMA foreign_key_check').get()) {
+            throw new Error('工作区迁移后的外键检查失败');
+          }
+        }
+        if (firstMigration) this.#db.exec('PRAGMA user_version = 1');
+
+        const runColumns = this.#db.prepare('PRAGMA table_info(runs)').all();
+        const requestColumns = this.#db.prepare('PRAGMA table_info(run_requests)').all();
+        if (!runColumns.some(({ name }) => name === 'knowledgeNote')) {
+          this.#db.exec('ALTER TABLE runs ADD COLUMN knowledgeNote INTEGER NOT NULL DEFAULT 0');
+        }
+        if (!runColumns.some(({ name }) => name === 'agentSnapshot')) {
+          this.#db.exec('ALTER TABLE runs ADD COLUMN agentSnapshot TEXT');
+        }
+        if (!requestColumns.some(({ name }) => name === 'knowledgeKey')) {
+          this.#db.exec('ALTER TABLE run_requests ADD COLUMN knowledgeKey TEXT');
+        }
+        if (!requestColumns.some(({ name }) => name === 'agentSnapshot')) {
+          this.#db.exec('ALTER TABLE run_requests ADD COLUMN agentSnapshot TEXT');
+        }
+      });
+    } finally {
+      this.#db.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  workspace(context: Stage12RequestContext): Stage12Workspace {
     const { tenantId, subjectId } = context;
     const select = this.#db.prepare(
-      'SELECT id, name FROM workspaces WHERE tenant_id = ? AND subject_id = ?',
+      'SELECT id, name FROM workspaces WHERE tenant_id = ? AND subject_id = ? AND name = ?',
     );
-    const existing = select.get(tenantId, subjectId);
-    if (existing) return existing as unknown as Workspace;
+    const existing = select.get(tenantId, subjectId, DEFAULT_WORKSPACE);
+    if (existing) return existing as unknown as Stage12Workspace;
 
     this.#db
       .prepare(
         `INSERT INTO workspaces (id, name, tenant_id, subject_id)
-         VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, subject_id) DO NOTHING`,
+         VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, subject_id, name) DO NOTHING`,
       )
-      .run(randomUUID(), '运营中心', tenantId, subjectId);
-    return select.get(tenantId, subjectId) as unknown as Workspace;
+      .run(randomUUID(), DEFAULT_WORKSPACE, tenantId, subjectId);
+    return select.get(tenantId, subjectId, DEFAULT_WORKSPACE) as unknown as Stage12Workspace;
+  }
+
+  listWorkspaces(context: Stage12RequestContext): Stage12Workspace[] {
+    this.workspace(context);
+    return this.#db
+      .prepare(
+        `SELECT id, name FROM workspaces WHERE tenant_id = ? AND subject_id = ?
+         ORDER BY (name = ?) DESC, rowid`,
+      )
+      .all(context.tenantId, context.subjectId, DEFAULT_WORKSPACE) as unknown as Stage12Workspace[];
+  }
+
+  createWorkspace(context: Stage12RequestContext, name: string): Stage12Workspace {
+    this.workspace(context);
+    const workspace = this.#db
+      .prepare(
+        `INSERT INTO workspaces (id, name, tenant_id, subject_id)
+         VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, subject_id, name) DO NOTHING
+         RETURNING id, name`,
+      )
+      .get(randomUUID(), name, context.tenantId, context.subjectId);
+    if (!workspace) throw new BffError(409, 'invalid_request', '工作区名称已存在');
+    return workspace as unknown as Stage12Workspace;
   }
 
   ownsWorkspace(
@@ -269,7 +326,9 @@ export class Store {
     if (existing) {
       const sameInput =
         'input' in submission
-          ? existing.knowledgeKey === null && existing.input === submission.input
+          ? existing.knowledgeKey === null &&
+            existing.input === submission.input &&
+            parseAgentSnapshot(existing.agentSnapshot)?.projectId === submission.projectId
           : existing.knowledgeKey === submission.knowledgeKey;
       if (existing.sessionId !== sessionId || !sameInput) {
         throw new BffError(409, 'idempotency_conflict', '幂等键已用于另一条请求');
@@ -308,10 +367,14 @@ export class Store {
       if (!session) throw new Error('创建运行前必须确认会话归属');
       const upstreamSessionId = session.upstreamSessionId;
       const knowledgeKey = 'knowledgeKey' in submission ? submission.knowledgeKey : null;
+      const agentSnapshot =
+        'input' in submission && submission.projectId !== undefined
+          ? JSON.stringify(this.projects.snapshot(session.workspaceId, submission.projectId))
+          : null;
       this.#db
         .prepare(
-          `INSERT INTO run_requests (tenant_id, subject_id, key, sessionId, input, requestId, upstreamSessionId, knowledgeKey)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO run_requests (tenant_id, subject_id, key, sessionId, input, requestId, upstreamSessionId, knowledgeKey, agentSnapshot)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           tenantId,
@@ -322,8 +385,17 @@ export class Store {
           requestId,
           upstreamSessionId,
           knowledgeKey,
+          agentSnapshot,
         );
-      return { sessionId, input, requestId, upstreamSessionId, runId: null, knowledgeKey };
+      return {
+        sessionId,
+        input,
+        requestId,
+        upstreamSessionId,
+        runId: null,
+        knowledgeKey,
+        agentSnapshot,
+      };
     });
   }
 
@@ -356,7 +428,8 @@ export class Store {
         existingRun &&
         (existingRun.sessionId !== session.id ||
           existingRun.input !== reservation.input ||
-          existingRun.knowledgeNote !== knowledgeNote)
+          existingRun.knowledgeNote !== knowledgeNote ||
+          existingRun.agentSnapshot !== reservation.agentSnapshot)
       ) {
         throw new Error('上游运行与本地记录不一致');
       }
@@ -366,8 +439,8 @@ export class Store {
         .run(agent.upstreamSessionId, session.id);
       this.#db
         .prepare(
-          `INSERT INTO runs (id, sessionId, input, status, createdAt, lastSeq, requestId, knowledgeNote)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+          `INSERT INTO runs (id, sessionId, input, status, createdAt, lastSeq, requestId, knowledgeNote, agentSnapshot)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
         )
         .run(
           agent.id,
@@ -378,6 +451,7 @@ export class Store {
           agent.lastSeq,
           reservation.requestId,
           knowledgeNote,
+          reservation.agentSnapshot,
         );
       this.#db
         .prepare(
@@ -449,4 +523,8 @@ export class Store {
       throw error;
     }
   }
+}
+
+export function parseAgentSnapshot(snapshot: string | null): Stage12AgentSnapshot | undefined {
+  return snapshot === null ? undefined : (JSON.parse(snapshot) as Stage12AgentSnapshot);
 }

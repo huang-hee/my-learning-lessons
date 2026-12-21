@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { enterpriseMatrix } from './check-enterprise-workbench.mjs';
+import { projectWorkbenchMatrix } from './check-project-workbench.mjs';
 import { taskMatrix } from './check-task-workbench.mjs';
 import { freePort, startStack } from './stack.mjs';
 
@@ -175,8 +176,11 @@ async function waitStatus(run, status) {
   );
 }
 
-async function ticket(token) {
-  const { ticket: value, expires_at } = expectStatus(await post('/tickets', {}, token), 201);
+async function ticket(token, headers) {
+  const { ticket: value, expires_at } = expectStatus(
+    await post('/tickets', {}, token, headers),
+    201,
+  );
   assert.ok(value);
   assert.ok(Date.parse(expires_at) > Date.now());
   return value;
@@ -841,6 +845,17 @@ try {
       origin,
       signal,
       recordEvidence,
+    });
+    await projectWorkbenchMatrix({
+      check,
+      request,
+      expectStatus,
+      waitFor,
+      stack,
+      ticket,
+      connect,
+      notesForRun,
+      signal,
     });
   }
 } finally {

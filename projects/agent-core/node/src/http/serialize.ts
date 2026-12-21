@@ -9,6 +9,7 @@ export function toRunJson(run: Run): Record<string, unknown> {
     session_id: run.sessionId,
     status: run.status,
     input: run.input,
+    ...(run.agentSnapshot === null ? {} : { agent_snapshot: run.agentSnapshot }),
     output: run.output,
     error: run.error,
     last_seq: run.lastSeq,

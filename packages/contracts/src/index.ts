@@ -1,3 +1,21 @@
+import type { Stage12AgentSnapshot } from './agent-project.ts';
+import type { Stage12KnowledgePlan } from './knowledge.ts';
+
+export { STAGE12_AGENT_TOOLS } from './agent-project.ts';
+export type {
+  Stage12AgentConfig,
+  Stage12AgentProject,
+  Stage12AgentProjectCreateRequest,
+  Stage12AgentProjectDraftRequest,
+  Stage12AgentProjectListResponse,
+  Stage12AgentProjectPublishRequest,
+  Stage12AgentProjectResponse,
+  Stage12AgentProjectRollbackRequest,
+  Stage12AgentRelease,
+  Stage12AgentSnapshot,
+  Stage12AgentTool,
+  Stage12AgentVersion,
+} from './agent-project.ts';
 export type {
   Stage12DesktopAudit,
   Stage12DesktopNote,
@@ -54,9 +72,28 @@ export type {
   Stage12TaskStatus,
   Stage12TaskSummary,
 } from './task.ts';
+export type {
+  Stage12Tenant,
+  Stage12TenantListResponse,
+  Stage12Workspace,
+  Stage12WorkspaceCreateRequest,
+  Stage12WorkspaceListResponse,
+  Stage12WorkspaceResponse,
+} from './workspace.ts';
 
 export type Stage12RunStatus =
   'queued' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled';
+
+export interface Stage12Run {
+  id: string;
+  sessionId: string;
+  input: string;
+  status: Stage12RunStatus;
+  createdAt: string;
+  lastSeq: number;
+  knowledgePlan?: Stage12KnowledgePlan;
+  agentSnapshot?: Stage12AgentSnapshot;
+}
 
 export type Stage12ErrorCode =
   | 'invalid_request'

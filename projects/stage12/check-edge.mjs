@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createProcessFixture, startMockServices, testAudience } from './edge-test-fixtures.mjs';
@@ -24,11 +26,14 @@ process.once('SIGINT', onInterrupt);
 process.once('SIGTERM', onInterrupt);
 
 let mocks;
+let bff;
 let sidecar;
 let edge;
 let edgeBinary;
 let edgeEnv;
 const apiKey = randomBytes(24).toString('hex');
+const demoKey = randomBytes(24).toString('hex');
+const bffToken = randomBytes(24).toString('hex');
 const webhookSecret = randomBytes(24).toString('hex');
 
 function fetchLocal(base, path, options) {
@@ -118,10 +123,39 @@ async function start() {
     POLICY_WEBHOOK_SECRET: webhookSecret,
   });
   mocks = await startMockServices(sidecar.address);
+  bff = createServer((incoming, response) => {
+    incoming.resume();
+    response.setHeader('content-type', 'application/json');
+    const encodedContext = incoming.headers['x-edge-context'];
+    if (incoming.headers['x-edge-token'] !== bffToken || typeof encodedContext !== 'string') {
+      response.writeHead(401).end('{}');
+      return;
+    }
+    const context = Buffer.from(encodedContext, 'base64url').toString();
+    response.end(
+      JSON.stringify({
+        context: JSON.parse(context),
+        method: incoming.method,
+        path: incoming.url,
+        passedClientIdentity: [
+          'authorization',
+          'x-tenant-id',
+          'x-stage12-tenant',
+          'x-subject-id',
+        ].some((name) => Object.hasOwn(incoming.headers, name)),
+      }),
+    );
+  });
+  const bffListening = once(bff, 'listening');
+  bff.listen(0, '127.0.0.1');
+  await bffListening;
   edgeEnv = {
     HOST: '127.0.0.1',
     PORT: '0',
     API_KEYS: apiKey,
+    G2_DEMO_KEY: demoKey,
+    BFF_URL: `http://127.0.0.1:${bff.address().port}`,
+    BFF_INTERNAL_TOKEN: bffToken,
     OIDC_ISSUER: mocks.issuer,
     OIDC_AUDIENCE: testAudience,
     OIDC_JWKS_URL: mocks.jwksUrl,
@@ -253,6 +287,192 @@ async function matrix() {
     assert.equal(error.details.policyCode, 'origin_denied');
   });
 
+  await check('演示身份可发现和切换两租户，普通 API Key 及陌生租户受限', async () => {
+    const discovered = await preview(demoKey, undefined, '/v1/tenants');
+    assert.equal(discovered.status, 200);
+    assert.equal(discovered.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(discovered.body, {
+      tenants: [
+        { id: 'g2-demo', name: '晴川商旅', canWrite: true },
+        { id: 'g7-demo', name: '海岬商贸', canWrite: true },
+      ],
+      defaultTenantId: 'g2-demo',
+    });
+    const selected = await preview(demoKey, { 'X-Stage12-Tenant': 'g7-demo' });
+    assert.equal(selected.status, 200);
+    assert.equal(selected.body.tenantId, 'g7-demo');
+    assert.equal((await preview(demoKey, undefined, '/v1/edge-context')).body.tenant_id, 'g2-demo');
+    assert.equal(mocks.state.policyRequests.at(-1).response.body.audit.tenantId, 'g7-demo');
+    for (const [token, tenant] of [
+      [apiKey, 'g7-demo'],
+      [demoKey, 'outside-tenant'],
+    ]) {
+      const denied = await preview(token, { 'X-Stage12-Tenant': tenant });
+      assert.equal(
+        expectError(denied, 403, 'policy_denied', false).details.policyCode,
+        'tenant_not_allowed',
+      );
+    }
+    expectError(
+      await preview(demoKey, { 'X-Stage12-Tenant': 'g2-demo,g7-demo' }),
+      400,
+      'invalid_request',
+      false,
+    );
+  });
+
+  await check('OIDC 签名的额外租户使用独立权限，重复或伪造授权不生效', async () => {
+    const tenant_memberships = [
+      { tenant_id: 'signed-reader', name: '只读团队', scopes: ['runs:read'] },
+    ];
+    const token = mocks.token(
+      { tenant_id: 'signed-writer', scope: 'runs:read runs:write', tenant_memberships },
+      'key-2',
+    );
+    const discovered = await preview(token, undefined, '/v1/tenants');
+    assert.equal(discovered.status, 200);
+    assert.deepEqual(discovered.body, {
+      tenants: [
+        { id: 'signed-writer', name: 'signed-writer', canWrite: true },
+        { id: 'signed-reader', name: '只读团队', canWrite: false },
+      ],
+      defaultTenantId: 'signed-writer',
+    });
+    const reader = await preview(token, { 'X-Stage12-Tenant': 'signed-reader' }, '/v1/workspaces');
+    assert.equal(reader.status, 200);
+    assert.deepEqual(reader.body.context.scopes, ['runs:read']);
+    const denied = await request(edge.address, '/v1/workspaces', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Stage12-Tenant': 'signed-reader',
+        'x-scopes': 'runs:write',
+      },
+    });
+    assert.equal(
+      expectError(denied, 403, 'policy_denied', false).details.policyCode,
+      'insufficient_scope',
+    );
+
+    const single = mocks.token({ tenant_id: 'signed-writer' }, 'key-2');
+    const forgedHeaders = {
+      'X-Stage12-Tenant': 'signed-reader',
+      'x-tenant-memberships': JSON.stringify([{ ...tenant_memberships[0], name: 'reader' }]),
+    };
+    assert.equal(
+      expectError(await preview(single, forgedHeaders), 403, 'policy_denied', false).details
+        .policyCode,
+      'tenant_not_allowed',
+    );
+    const duplicate = mocks.token({ tenant_id: 'signed-reader', tenant_memberships }, 'key-2');
+    expectError(await preview(duplicate), 401, 'unauthorized', false);
+  });
+
+  await check('默认租户不可读时目录仍能发现可读租户，业务请求保持凭据默认身份', async () => {
+    const token = mocks.token(
+      {
+        tenant_id: 'directory-default',
+        scope: 'runs:write',
+        tenant_memberships: [
+          { tenant_id: 'directory-write-only', name: '不可读', scopes: ['runs:write'] },
+          { tenant_id: 'directory-reader', name: '可读', scopes: ['runs:read'] },
+          { tenant_id: 'directory-writer', name: '可读写', scopes: ['runs:read', 'runs:write'] },
+        ],
+      },
+      'key-2',
+    );
+    const discovered = await preview(token, undefined, '/v1/tenants');
+    assert.equal(discovered.status, 200);
+    assert.deepEqual(discovered.body, {
+      tenants: [
+        { id: 'directory-reader', name: '可读', canWrite: false },
+        { id: 'directory-writer', name: '可读写', canWrite: true },
+      ],
+      defaultTenantId: 'directory-default',
+    });
+    assert.equal(mocks.state.policyRequests.at(-1).body.context.tenantId, 'directory-reader');
+
+    const defaultBusiness = await preview(token, undefined, '/v1/workspaces');
+    assert.equal(
+      expectError(defaultBusiness, 403, 'policy_denied', false).details.policyCode,
+      'insufficient_scope',
+    );
+    assert.equal(mocks.state.policyRequests.at(-1).body.context.tenantId, 'directory-default');
+
+    const selectedBusiness = await preview(
+      token,
+      { 'X-Stage12-Tenant': 'directory-reader' },
+      '/v1/workspaces',
+    );
+    assert.equal(selectedBusiness.status, 200);
+    assert.equal(selectedBusiness.body.context.tenantId, 'directory-reader');
+
+    const explicitUnreadable = await preview(
+      token,
+      { 'X-Stage12-Tenant': 'directory-write-only' },
+      '/v1/tenants',
+    );
+    assert.equal(
+      expectError(explicitUnreadable, 403, 'policy_denied', false).details.policyCode,
+      'insufficient_scope',
+    );
+    const allUnreadable = mocks.token(
+      { tenant_id: 'directory-all-unreadable', scope: 'runs:write' },
+      'key-2',
+    );
+    const denied = await preview(allUnreadable, undefined, '/v1/tenants');
+    assert.equal(
+      expectError(denied, 403, 'policy_denied', false).details.policyCode,
+      'insufficient_scope',
+    );
+  });
+
+  await check('工作区、Agent 项目和实时票据路由转发受信租户上下文', async () => {
+    const routes = [
+      ['POST', '/v1/workspaces', 'workspaces', 'runs.create'],
+      ['GET', '/v1/agent-projects?workspaceId=workspace-demo', 'agent-projects', 'runs.read'],
+      ['POST', '/v1/agent-projects', 'agent-projects', 'runs.create'],
+      ['POST', '/v1/agent-projects/project-demo/draft', 'agent-projects', 'runs.create'],
+      ['POST', '/v1/agent-projects/project-demo/publish', 'agent-projects', 'runs.create'],
+      ['POST', '/v1/agent-projects/project-demo/rollback', 'agent-projects', 'runs.create'],
+      ['POST', '/v1/tickets', 'tickets', 'runs.read'],
+    ];
+    for (const [index, [method, path, type, operation]] of routes.entries()) {
+      const tenant = `selected-route-${index}`;
+      const token = mocks.token(
+        {
+          tenant_memberships: [
+            { tenant_id: tenant, name: tenant, scopes: ['runs:read', 'runs:write'] },
+          ],
+        },
+        'key-2',
+      );
+      const response = await request(edge.address, path, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-Stage12-Tenant': tenant,
+          'x-tenant-id': 'forged',
+          'x-subject-id': 'forged',
+          'x-edge-token': 'forged',
+          'x-edge-context': Buffer.from(JSON.stringify({ tenantId: 'forged' })).toString(
+            'base64url',
+          ),
+        },
+      });
+      assert.equal(response.status, 200, `${method} ${path}`);
+      assert.equal(response.body.method, method);
+      assert.equal(response.body.path, path);
+      assert.equal(response.body.context.tenantId, tenant);
+      assert.equal(response.body.context.subjectId, 'user-demo');
+      assert.equal(response.body.passedClientIdentity, false);
+      const policy = mocks.state.policyRequests.at(-1);
+      assert.equal(policy.body.operation, operation);
+      assert.equal(policy.body.resource.type, type);
+      assert.equal(policy.body.resource.tenantId, tenant);
+    }
+  });
+
   await check('真实边车限流返回 429，Edge 透传 Retry-After', async () => {
     const token = mocks.token({ tenant_id: 'tenant-rate' }, 'key-2');
     // 固定窗口可能在前三次请求之间翻转，因此给新的窗口留下两次通过额度。
@@ -347,7 +567,15 @@ console.log('构建 Edge Gateway 与 Policy Sidecar（cargo build --locked）');
 try {
   if (await check('构建并启动本机服务', start)) await matrix();
 } finally {
-  const cleanup = await Promise.allSettled([processes.close(), mocks?.close()]);
+  const cleanup = await Promise.allSettled([
+    processes.close(),
+    mocks?.close(),
+    bff &&
+      new Promise((done, reject) => {
+        bff.close((error) => (error ? reject(error) : done()));
+        bff.closeAllConnections();
+      }),
+  ]);
   for (const result of cleanup) {
     if (result.status === 'rejected') {
       results.push({ name: '清理本机服务', seconds: 0, failure: String(result.reason) });

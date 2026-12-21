@@ -4,7 +4,7 @@ import { readSseData } from './sse.ts';
 
 /** 发给模型的消息，格式与 OpenAI Chat Completions 一致。 */
 export type ChatMessage =
-  | { role: 'user'; content: string }
+  | { role: 'system' | 'user'; content: string }
   | {
       role: 'assistant';
       content: string | null;

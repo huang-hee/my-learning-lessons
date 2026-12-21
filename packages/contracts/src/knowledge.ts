@@ -75,5 +75,6 @@ export interface Stage12KnowledgePlan {
 }
 
 export type Stage12CreateRunRequest = { sessionId: string } & (
-  { input: string; knowledge?: never } | { input?: never; knowledge: Stage12KnowledgePlanSelection }
+  | { input: string; projectId?: string; knowledge?: never }
+  | { input?: never; projectId?: never; knowledge: Stage12KnowledgePlanSelection }
 );

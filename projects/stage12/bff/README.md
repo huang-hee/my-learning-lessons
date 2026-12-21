@@ -47,6 +47,26 @@ node projects/stage12/bff/src/main.ts
 
 `GET /v1/runs/:runId/events?after=0` 每次返回最多 200 条事件，按上游 `seq` 排序。取下一页时，把最后一条事件的 `seq` 放入 `after`。回读过的事件保存到 SQLite，方便下次补读。
 
+## 个人工作区与 Agent 项目
+
+工作台右上角的「切换空间」先向 [Rust Edge](../../edge-gateway/rust/README.md) 请求 `GET /v1/tenants`。前端按租户分别携带 `X-Stage12-Tenant` 读取 `GET /v1/workspaces`。默认租户不可读时，前端显式指定目录里第一个可读租户。BFF 只使用 Edge 校验后的租户与主体，两个账号即使选中同名工作区，也读不到对方的数据。
+
+在当前租户中提交 `POST /v1/workspaces` 和 `{ "name": "差旅复核" }` 创建个人工作区。同一租户、同一账号下重名返回 `409`。初次打开旧库时，BFF 在事务中替换原有的工作区唯一约束，保留工作区编号和名称，再校验外键。会话和已有运行仍指向原工作区。升级前应备份 SQLite 文件。
+
+| 入口 | 请求参数 | 结果 |
+| --- | --- | --- |
+| `GET /v1/agent-projects` | 查询参数 `workspaceId` | 该区项目的草稿、版本、发布历史与写权限 |
+| `POST /v1/agent-projects` | `workspaceId`、`name`、`instructions`、`tools` | 创建未发布项目 |
+| `POST /v1/agent-projects/:id/draft` | `revision`、`instructions`、`tools` | 替换草稿，保留已发布版本 |
+| `POST /v1/agent-projects/:id/publish` | `revision` | 冻结草稿并启用新版本 |
+| `POST /v1/agent-projects/:id/rollback` | `revision`、`version` | 启用该项目已有的版本，保留草稿 |
+
+每次成功修改项目都会推进修订号 `revision`。例如两页都读到修订号 3，一页保存后修订号变成 4，另一页再用 3 发布就会得到 `409`。此时需要重新读取，核对差异再决定是否提交。版本号只在发布时递增。回退 v1 后再次发布，已有的 v2 仍可查阅。
+
+普通会话创建运行时可附带 `projectId`。BFF 根据会话和项目核对工作区，在记录请求的同一事务中保存当时生效的版本、指令和可用工具。浏览器不能指定快照。重试必须使用原项目、输入和幂等键。历史与进行中的运行从各自的 `agentSnapshot` 读取设置，未绑定项目的旧记录省略此字段。
+
+部署时先升级 [Node Agent Core](../../agent-core/node/README.md)，再升级 BFF、Edge 和客户端。绑定项目的内部请求把输入与快照一起放在 `project_run` 中。只识别顶层 `input` 的旧 Core 会在执行前拒绝它。BFF 会保留原请求，待服务恢复后可使用原键重试。未绑定项目的运行仍使用顶层输入。
+
 ## 知识服务
 
 同时设置 `KNOWLEDGE_URL` 和 `KNOWLEDGE_INTERNAL_TOKEN` 即可启用。未设置时，知识路由和新知识运行返回 `503 upstream_unavailable`，已落库的运行可继续回放，普通运行可照常创建。完整工作台启动脚本负责启动 Python 和配置凭据。

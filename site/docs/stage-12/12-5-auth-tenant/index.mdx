@@ -45,12 +45,14 @@ GET /v1/me → 200 {"subject":"bob","tenant":"beta","scopes":["runs:read","runs:
 
 ### 项目网关的两条验证路径
 
-`projects/edge-gateway/rust` 和本练习使用相同分工。项目的 `src/http.rs` 将已验证的上下文放进 Axum 请求，再由 `GET /v1/edge-context` 返回诊断字段 `subject`、`tenant_id`、`scopes` 和 `method`。练习的诊断路由是 `GET /v1/me`，其中 `tenant` 对应项目的 `tenant_id`。请求 extensions 只在当前进程内存在。日后 Edge 转发到 Node 时，身份字段要由可信的 Edge 通过服务间调用传入。
+`projects/edge-gateway/rust` 和本练习使用相同分工。项目的 `src/http.rs` 将已验证的上下文放进 Axum 请求，再由 `GET /v1/edge-context` 返回诊断字段 `subject`、`tenant_id`、`scopes` 和 `method`。练习的诊断路由是 `GET /v1/me`，其中 `tenant` 对应项目的 `tenant_id`。请求 extensions 只在当前进程内存在。Edge 转发到 Node 时，通过服务间调用传入已经校验的身份上下文。
 
-- **API Key** 是发给应用或服务的随机秘密。项目把两种凭据都放在 Bearer 授权头里。它先查询配置中允许的 API Key 摘要，命中后生成服务身份。项目当前为这条路径使用固定的 `api-key` 租户和 `*` scope。这是项目现有的服务凭据约定。
+- **API Key** 是发给应用或服务的随机秘密。项目把两种凭据都放在 Bearer 授权头里。它先查询配置中允许的 API Key 摘要，命中后生成服务身份。通用配置的服务凭据使用默认的 `api-key` 租户和 `*` scope，工作台演示凭据另有自己的租户授权配置。
 - **JWT** 是承载声明的格式。OIDC 是基于 OAuth 2.0 的身份协议，由身份提供商负责登录。客户端用 ID Token 确认登录身份，调用 Edge 的 API 时传 API 所接受的 Access Token。项目对配置好的 JWT 验证路径调用签名库并检查 `iss`（谁签发）、`aud`（发给哪个 API）、`exp`（到何时有效）和存在时的 `nbf`（从何时开始生效）。通过这条路径才读取 `sub`、租户和 scope。见 [OIDC Core 第 2 节](https://openid.net/specs/openid-connect-core-1_0.html#IDToken)和 [RFC 8725 第 3 节](https://www.rfc-editor.org/rfc/rfc8725#section-3)。
 
 JWT 验证路径还需要一把公钥。JWKS 是身份提供商发布的公钥集合，`kid` 是让验证器从集合中选出对应公钥的标识。想象请求连续携带两枚由同一把密钥签发的令牌。第二次可以复用缓存的公钥，仍需验证第二枚令牌本身。项目的 `get_jwk` 在缓存过期或找不到该 `kid` 时向配置好的地址请求新集合。如果刷新后仍拿不到对应公钥，就无法建立身份。这样身份服务轮换公钥时，Edge 有机会取到新公钥。12.7 会回到轮换、缓存和故障行为。公钥集合的格式见 [RFC 7517 第 5 节](https://www.rfc-editor.org/rfc/rfc7517#section-5)。
+
+练习只为一份凭据配置一个租户。工作台允许同一身份在授权名单中切换。浏览器先从 `GET /v1/tenants` 读取名单，随后可以通过 `X-Stage12-Tenant` 指定目标。该头只表达选择。Edge 用当前凭据的租户授权核对请求，未指定时用默认租户，目标未获授权时返回 403。原示例里的 `x-tenant-id` 仍然无效。[12.25](/stage-12/12-25-tenant-workspaces/) 会接着演示同一身份切换租户并访问个人工作区。
 
 ## 动手写
 

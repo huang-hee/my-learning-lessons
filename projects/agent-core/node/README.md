@@ -1,6 +1,6 @@
 # Agent 服务核心：Node 参考实现
 
-按 `../spec/README.md` 实现，零运行时依赖：HTTP 用 `node:http`，存储用 `node:sqlite`，模型请求用内置 `fetch`。
+按 `../spec/README.md` 实现。HTTP 用 `node:http`，存储用 `node:sqlite`，模型请求用内置 `fetch`，无需第三方运行时依赖。
 
 ```bash
 pnpm mock-llm                                    # 另开一个终端启动模拟模型
@@ -34,5 +34,15 @@ pnpm --filter @mll/agent-core-node test          # 内部逻辑的单测
 BFF 用原有 `POST /v1/runs` 发起工单计划。内部输入由 `[[scenario:task-ticket]] ` 和无填充 Base64URL UTF-8 JSON 拼成。载荷为 `{ title, description, scenario }`。模型只能按原计划调用 `request_ticket`，人工批准后该工具返回 `{ approved: true }`，由 BFF 根据授权结果安排 Go 执行。
 
 `tool.approval_required` 的 `data` 包含 `call_id`、`name` 和 `arguments`。审批复用 `POST /v1/runs/:runId/approvals/:callId`，只提交 `decision`。BFF 用相同 `call_id` 匹配 `tool.completed`，并核对结果。审批记录与事件存入 SQLite，服务重启后从原调用继续等待或补齐授权结果。
+
+## 绑定已发布的 Agent 版本
+
+工作台 BFF 用 `POST /v1/runs` 的 `{ session_id?, project_run: { input, agent_snapshot } }` 提交绑定版本的运行。BFF 从选定工作区内取出已发布配置，快照包含 `{ projectId, projectName, version, instructions, tools }`。旧版 Core 需要顶层 `input`，会在创建任务前拒绝这个请求。普通请求仍使用 `{ input, session_id? }`。两种请求体不能混用。
+
+Node Core 校验并持久化快照，创建和读取运行时返回同一份 `agent_snapshot`。使用同一幂等键时，输入、会话和快照都必须一致。普通请求继续使用原幂等指纹和工具列表。
+
+每一步给模型的第一条 `system` 消息使用快照中的指令，工具声明只包含本版本启用的工具。模型仍可能提出其他调用，执行器会记录 `tool.failed`，错误码为 `tool_not_allowed`。这样的调用不会等待审批或执行工具。已启用的 `save_note` 仍须人工批准，空工具列表可以发起纯文本运行。内部工单和知识笔记计划沿用原入口。
+
+同一会话的新运行可以带另一版本。原运行保留自己的快照，普通运行在服务重启时按原规则标记失败，历史仍可读回受理时的版本。
 
 关键代码用 `// region 名字` … `// endregion 名字` 标出，课文按区域名引用。

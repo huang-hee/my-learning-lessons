@@ -1,17 +1,24 @@
-import { useEffect, useRef, useState } from 'react';
-import { ApiError } from './api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { ApiError, createApi } from './api';
+import { AgentProjects } from './AgentProjects';
 import { EnterpriseConnector } from './EnterpriseConnector';
 import { KnowledgeView } from './KnowledgeView';
+import { ProjectPicker } from './ProjectPicker';
 import { formatTime, RunView, statusLabel } from './RunView';
 import { SyncCenter } from './SyncCenter';
 import { TaskCenter } from './TaskCenter';
+import { SpaceSwitcher } from './SpaceSwitcher';
+import type { WorkspaceSelection } from './SpaceSwitcher';
 import { displayInput } from './timeline';
 import backIcon from './assets/back.svg';
 import sidebarFileIcon from './assets/sidebar-file.svg';
 import sessionsIcon from './assets/sessions.svg';
 import permissionsIcon from './assets/permissions.svg';
 import { travelInput, travelTitle, useWorkbench } from './useWorkbench';
+import type { WorkbenchScope } from './useWorkbench';
 import './styles.css';
+import './workspace-shell.css';
 
 type Workbench = ReturnType<typeof useWorkbench>;
 
@@ -23,18 +30,18 @@ const connections = {
 };
 
 export function Header({
-  workspace = '运营工作区',
+  spaceControl,
   connection,
-  back,
-  busy = false,
 }: {
-  workspace?: string;
+  spaceControl?: ReactNode;
   connection?: Workbench['connection'];
-  back?: () => void;
-  busy?: boolean;
 }) {
   return (
-    <header className="topbar">
+    <header
+      className="topbar"
+      aria-label="工作台顶栏"
+      data-space-control={spaceControl ? '' : undefined}
+    >
       <div className="brand">
         <span className="brand-mark" aria-hidden="true">
           <i />
@@ -44,18 +51,7 @@ export function Header({
         <strong>Agent 工作台</strong>
         <span className="brand-description">企业运营</span>
       </div>
-      {back ? (
-        <button
-          type="button"
-          className="mobile-only knowledge-quiet"
-          disabled={busy}
-          onClick={back}
-        >
-          返回工作台
-        </button>
-      ) : (
-        <span className="mobile-workspace">{workspace}</span>
-      )}
+      {!spaceControl && <span className="mobile-workspace">运营工作区</span>}
       {connection ? (
         <span className="connection-pill" data-status={connection.status} role="status">
           <span aria-hidden="true" />
@@ -67,6 +63,7 @@ export function Header({
           本地演示
         </span>
       )}
+      {spaceControl}
     </header>
   );
 }
@@ -166,12 +163,15 @@ function CreateSession({
   create,
   back,
   busy,
+  onDirtyChange,
 }: {
   create: (title: string) => void;
   back: () => void;
   busy: boolean;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   const [title, setTitle] = useState(travelTitle);
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
   return (
     <div className="view">
       <h1>新建会话</h1>
@@ -187,7 +187,10 @@ function CreateSession({
         <input
           id="session-title"
           value={title}
-          onChange={(event) => setTitle(event.currentTarget.value)}
+          onChange={(event) => {
+            setTitle(event.currentTarget.value);
+            onDirtyChange(event.currentTarget.value !== travelTitle);
+          }}
           required
           maxLength={120}
         />
@@ -204,10 +207,30 @@ function CreateSession({
   );
 }
 
-function Compose({ app, initialInput }: { app: Workbench; initialInput?: string }) {
-  const [draft, setDraft] = useState(
-    initialInput ?? (app.session?.title === travelTitle ? travelInput : ''),
-  );
+function Compose({
+  app,
+  initialInput,
+  initialProjectId = '',
+  onDirtyChange,
+  onStarted,
+}: {
+  app: Workbench;
+  initialInput?: string;
+  initialProjectId?: string;
+  onDirtyChange: (dirty: boolean) => void;
+  onStarted: () => void;
+}) {
+  const initial = initialInput ?? (app.session?.title === travelTitle ? travelInput : '');
+  const [draft, setDraft] = useState(initial);
+  const [projectId, setProjectId] = useState(initialProjectId);
+  const [validProject, setValidProject] = useState(!initialProjectId);
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
+
+  function editDraft(value: string) {
+    setDraft(value);
+    onDirtyChange(value !== initial || projectId !== initialProjectId);
+  }
+
   return (
     <div className="view">
       <h1>{app.session?.title}</h1>
@@ -215,24 +238,41 @@ function Compose({ app, initialInput }: { app: Workbench; initialInput?: string 
         className="entry-form compose-form"
         onSubmit={(event) => {
           event.preventDefault();
-          if (draft.trim()) app.startRun(draft.trim());
+          if (validProject && draft.trim()) {
+            app.startRun(draft.trim(), projectId || undefined, onStarted);
+          }
         }}
       >
+        <ProjectPicker
+          api={app.api}
+          workspaceId={app.workspaceId}
+          value={projectId}
+          disabled={app.busy}
+          onSelectionValidityChange={setValidProject}
+          onChange={(value) => {
+            setProjectId(value);
+            onDirtyChange(draft !== initial || value !== initialProjectId);
+          }}
+        />
         <label htmlFor="run-input">任务内容</label>
         <textarea
           id="run-input"
           rows={4}
           value={draft}
-          onChange={(event) => setDraft(event.currentTarget.value)}
+          onChange={(event) => editDraft(event.currentTarget.value)}
           placeholder="输入要核对的问题或要执行的任务"
           required
         />
         <div className="actions full-mobile">
-          <button type="submit" className="primary" disabled={app.busy || !draft.trim()}>
+          <button
+            type="submit"
+            className="primary"
+            disabled={app.busy || !validProject || !draft.trim()}
+          >
             发起运行
           </button>
           {draft !== travelInput && (
-            <button type="button" disabled={app.busy} onClick={() => setDraft(travelInput)}>
+            <button type="button" disabled={app.busy} onClick={() => editDraft(travelInput)}>
               填入差旅示例
             </button>
           )}
@@ -245,12 +285,18 @@ function Compose({ app, initialInput }: { app: Workbench; initialInput?: string 
 function SessionList({
   app,
   workspace,
+  hasProject,
+  openProjects,
+  openSession,
   openTasks,
   openEnterprise,
   openSync,
 }: {
   app: Workbench;
   workspace: string;
+  hasProject: boolean;
+  openProjects: () => void;
+  openSession: (sessionId: string) => void;
   openTasks: () => void;
   openEnterprise: () => void;
   openSync: () => void;
@@ -258,23 +304,11 @@ function SessionList({
   return (
     <div className="view list-view">
       <h1>{workspace}</h1>
-      <p className="muted">从会话发起任务，查看审批和运行进度。</p>
-      {app.workspaces && app.workspaces.length > 1 && (
-        <label className="workspace-select">
-          工作区
-          <select
-            value={app.workspaceId}
-            disabled={app.busy}
-            onChange={(event) => app.selectWorkspace(event.currentTarget.value)}
-          >
-            {app.workspaces.map(({ id, name }) => (
-              <option key={id} value={id}>
-                {name}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
+      <p className="muted">
+        {hasProject
+          ? '已选 Agent 项目。打开或新建会话后即可发起运行。'
+          : '从会话发起任务，查看审批和运行进度。'}
+      </p>
       <div className="actions list-actions">
         <button
           type="button"
@@ -286,6 +320,14 @@ function SessionList({
         </button>
         <button type="button" disabled={app.busy || !app.workspaceId} onClick={app.startTravel}>
           {app.busy ? '正在发起演示…' : '演示差旅审批'}
+        </button>
+        <button
+          className="mobile-only"
+          type="button"
+          disabled={app.busy || !app.workspaceId}
+          onClick={openProjects}
+        >
+          Agent 项目
         </button>
         <button
           className="mobile-only"
@@ -333,11 +375,7 @@ function SessionList({
                   <h3>{session.title}</h3>
                   <p className="muted">创建时间 {formatTime(session.createdAt)}</p>
                 </div>
-                <button
-                  type="button"
-                  disabled={app.busy}
-                  onClick={() => app.selectSession(session.id)}
-                >
+                <button type="button" disabled={app.busy} onClick={() => openSession(session.id)}>
                   打开会话<span className="sr-only"> {session.title}</span>
                 </button>
               </li>
@@ -387,47 +425,195 @@ function RunHistory({ app }: { app: Workbench }) {
   );
 }
 
-function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: () => void }) {
-  const app = useWorkbench(token);
+function LeaveDraft({ stay, leave }: { stay: () => void; leave: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+  return (
+    <dialog
+      ref={dialog}
+      className="enterprise-dialog"
+      aria-labelledby="leave-draft-heading"
+      onCancel={(event) => {
+        event.preventDefault();
+        stay();
+      }}
+    >
+      <h2 id="leave-draft-heading">离开编辑？</h2>
+      <p>草稿还有未保存的修改。</p>
+      <div className="actions">
+        <button type="button" autoFocus onClick={stay}>
+          继续编辑
+        </button>
+        <button type="button" onClick={leave}>
+          放弃修改并离开
+        </button>
+      </div>
+    </dialog>
+  );
+}
+
+type SelectedSpace = WorkbenchScope & { focusSwitcher?: boolean };
+
+function WorkbenchScreen({
+  token,
+  selection,
+  setSelection,
+  resetToken,
+}: {
+  token: string;
+  selection?: SelectedSpace;
+  setSelection: (scope: SelectedSpace) => void;
+  resetToken: () => void;
+}) {
+  const [tenantAccess, setTenantAccess] = useState<'loading' | 'ready' | 'empty'>(
+    selection ? 'ready' : 'loading',
+  );
+  const app = useWorkbench(token, selection, tenantAccess === 'ready');
+  const createApiForTenant = useCallback(
+    (tenantId?: string) => createApi(token, undefined, tenantId),
+    [token],
+  );
   const taskCenter = useRef<{ returnToList: () => void }>(null);
-  const workspace = app.workspaces?.find(({ id }) => id === app.workspaceId)?.name ?? '运营工作区';
-  const scope = workspace === '运营中心' ? '运营工作区' : workspace;
-  const back = () => app.selectSession('', 'list');
+  const activeWorkspace = app.workspaces?.find(({ id }) => id === app.workspaceId);
+  const workspace = activeWorkspace?.name ?? '运营工作区';
   const { session, page, run } = app;
-  const openKnowledge = () => app.selectSession('', 'knowledge');
-  const openEnterprise = () => app.selectSession('', 'enterprise');
-  const openTasks = () => {
-    taskCenter.current?.returnToList();
-    if (page !== 'tasks') app.selectSession('', 'tasks');
-  };
+  const [projectDirty, setProjectDirty] = useState(false);
+  const [composeDirty, setComposeDirty] = useState(false);
+  const [noteDirty, setNoteDirty] = useState(false);
+  const [navigation, setNavigation] = useState<() => void>();
+  const [nextProject, setNextProject] = useState('');
+  const [focusedProject, setFocusedProject] = useState('');
+  const [defaultTenant, setDefaultTenant] = useState<{ id: string; name: string }>();
+  const projects = page === 'projects';
   const knowledge = page === 'knowledge' || (page === 'run' && Boolean(run?.knowledgePlan));
   const tasks = page === 'tasks';
   const enterprise = page === 'enterprise';
   const sync = page === 'sync';
-  const openSync = () => app.selectSession('', 'sync');
   const operations = tasks || enterprise || sync;
+  const hasUnsaved = (projects && projectDirty) || composeDirty || (sync && noteDirty);
+  const tenantId = selection?.tenantId ?? defaultTenant?.id;
+  const tenantName = selection?.tenantName ?? defaultTenant?.name;
+
+  useEffect(() => {
+    if (selection) return;
+    const controller = new AbortController();
+    void createApiForTenant()
+      .listTenants(controller.signal)
+      .then(({ tenants, defaultTenantId }) => {
+        if (controller.signal.aborted) return;
+        const preferred = tenants.find(({ id }) => id === defaultTenantId);
+        if (preferred) {
+          setDefaultTenant(preferred);
+          setTenantAccess('ready');
+        } else if (tenants[0]) {
+          const { id, name } = tenants[0];
+          setSelection({ tenantId: id, tenantName: name, selectionHeader: id });
+        } else {
+          setTenantAccess('empty');
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setTenantAccess('ready');
+      });
+    return () => controller.abort();
+  }, [createApiForTenant, selection, setSelection]);
+
+  useEffect(() => {
+    if (!hasUnsaved) return;
+    function warnOnClose(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener('beforeunload', warnOnClose);
+    return () => window.removeEventListener('beforeunload', warnOnClose);
+  }, [hasUnsaved]);
+
+  function navigate(next: () => void) {
+    if (hasUnsaved) setNavigation(() => next);
+    else next();
+  }
+
+  function goTo(next: Workbench['page']) {
+    if (page === next && !session) return;
+    navigate(() => {
+      if (next !== 'list') setNextProject('');
+      if (next === 'projects') setFocusedProject('');
+      app.selectSession('', next);
+    });
+  }
+
+  function openSession(id: string) {
+    navigate(() => app.selectSession(id, nextProject ? 'compose' : 'run'));
+  }
+
+  const back = () => goTo('list');
+  const changeToken = () => navigate(resetToken);
+  const openKnowledge = () => goTo('knowledge');
+  const openEnterprise = () => goTo('enterprise');
+  const openSync = () => goTo('sync');
+  const openProjects = () => goTo('projects');
+  const openTasks = () => {
+    taskCenter.current?.returnToList();
+    goTo('tasks');
+  };
+
+  async function switchSpace(next: WorkspaceSelection, signal: AbortSignal) {
+    const selectionHeader = next.tenantId === next.defaultTenantId ? undefined : next.tenantId;
+    const sessions = await createApiForTenant(selectionHeader).listSessions(
+      next.workspace.id,
+      signal,
+    );
+    signal.throwIfAborted();
+    setSelection({
+      tenantId: next.tenantId,
+      tenantName: next.tenantName,
+      selectionHeader,
+      workspace: next.workspace,
+      sessions,
+      focusSwitcher: true,
+    });
+  }
+
+  const switcherProps = {
+    createApiForTenant,
+    workspace: activeWorkspace,
+    tenantId,
+    tenantName,
+    onSwitch: switchSpace,
+    hasUnsaved,
+    disabled: app.busy || (app.gettingWorkspaces && tenantAccess !== 'empty'),
+  };
+
   return (
     <div
       className={`shell${knowledge ? ' knowledge-shell' : ''}${operations ? ' task-shell' : ''}`}
     >
       <Header
-        workspace={scope}
         connection={session ? app.connection : undefined}
-        back={knowledge || operations ? back : undefined}
-        busy={app.busy}
+        spaceControl={<SpaceSwitcher {...switcherProps} autoFocus={selection?.focusSwitcher} />}
       />
       <div className="workspace-layout">
         <aside className="sidebar" aria-label="工作区">
-          <h2>{scope}</h2>
-          <p className="muted">差旅费用核对</p>
           <nav aria-label="工作区导航">
             <button
               type="button"
-              aria-current={page === 'permissions' || knowledge || operations ? undefined : 'page'}
+              aria-current={
+                page === 'permissions' || knowledge || operations || projects ? undefined : 'page'
+              }
               disabled={app.busy}
               onClick={back}
             >
               {!operations && <img alt="" src={sessionsIcon} />} 会话与运行
+            </button>
+            <button
+              type="button"
+              aria-current={projects ? 'page' : undefined}
+              disabled={app.busy || !app.workspaceId}
+              onClick={openProjects}
+            >
+              Agent 项目
             </button>
             <button
               type="button"
@@ -465,7 +651,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
               type="button"
               aria-current={page === 'permissions' ? 'page' : undefined}
               disabled={app.busy}
-              onClick={() => app.setPage('permissions')}
+              onClick={() => goTo('permissions')}
             >
               {!operations && <img alt="" src={permissionsIcon} />} 平台与权限
             </button>
@@ -483,7 +669,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
                     aria-current={item.id === session?.id ? 'page' : undefined}
                     key={item.id}
                     disabled={app.busy}
-                    onClick={() => app.selectSession(item.id)}
+                    onClick={() => openSession(item.id)}
                   >
                     <span className="sidebar-title">
                       <img alt="" src={sidebarFileIcon} />
@@ -500,6 +686,21 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
           )}
         </aside>
         <main className="main">
+          {tenantName && !projects && (
+            <p className="workbench-location workbench-location-mobile muted">
+              {page === 'list' ? tenantName : `${tenantName} / ${workspace}`}
+            </p>
+          )}
+          {(knowledge || operations) && (
+            <button
+              type="button"
+              className="mobile-only knowledge-quiet back"
+              disabled={app.busy}
+              onClick={back}
+            >
+              返回工作台
+            </button>
+          )}
           {page !== 'list' && !knowledge && !operations && (
             <button type="button" className="mobile-only back" disabled={app.busy} onClick={back}>
               <img alt="" src={backIcon} /> 返回会话
@@ -527,14 +728,43 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
                 </button>
               </div>
             )}
-          {app.gettingWorkspaces && <p role="status">正在加载工作区…</p>}
+          {tenantAccess === 'empty' && page === 'list' && (
+            <section className="panel view">
+              <h1>暂无可访问的租户</h1>
+              <p className="muted">可以更换演示凭据，或从切换入口重新查看可用空间。</p>
+              <button type="button" onClick={changeToken}>
+                更换演示凭据
+              </button>
+            </section>
+          )}
+          {tenantAccess !== 'empty' && app.gettingWorkspaces && (
+            <p role="status">正在加载工作区…</p>
+          )}
           {page === 'list' && !app.gettingWorkspaces && app.workspaces && (
             <SessionList
               app={app}
-              workspace={scope}
+              workspace={workspace}
+              hasProject={Boolean(nextProject)}
+              openProjects={openProjects}
+              openSession={openSession}
               openTasks={openTasks}
               openEnterprise={openEnterprise}
               openSync={openSync}
+            />
+          )}
+          {projects && app.workspaceId && (
+            <AgentProjects
+              api={app.api}
+              workspaceId={app.workspaceId}
+              scopeLabel={tenantName ? `${tenantName} / ${workspace}` : workspace}
+              initialProjectId={focusedProject}
+              onDirtyChange={setProjectDirty}
+              onUseProject={(projectId) =>
+                navigate(() => {
+                  setNextProject(projectId);
+                  app.selectSession('', 'list');
+                })
+              }
             />
           )}
           {page === 'knowledge' && app.workspaceId && (
@@ -577,6 +807,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
               workspaceId={app.workspaceId}
               openEnterprise={openEnterprise}
               changeToken={changeToken}
+              onUnsavedChange={setNoteDirty}
             />
           )}
           {page === 'permissions' && (
@@ -585,7 +816,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
               <section className="panel">
                 <h2>当前连接</h2>
                 <p>
-                  {scope} · {session ? connections[app.connection.status] : '未订阅会话'}
+                  {workspace} · {session ? connections[app.connection.status] : '未订阅会话'}
                 </p>
                 <p className="muted">使用启动脚本生成的演示凭据发起任务和审批。</p>
               </section>
@@ -597,13 +828,21 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
             </div>
           )}
           {page === 'new' && (
-            <CreateSession create={app.createSession} back={back} busy={app.busy} />
+            <CreateSession
+              create={app.createSession}
+              back={back}
+              busy={app.busy}
+              onDirtyChange={setComposeDirty}
+            />
           )}
           {(page === 'compose' || page === 'edit') && session && (
             <Compose
-              key={session.id}
+              key={`${session.id}:${page}`}
               app={app}
               initialInput={page === 'edit' ? run?.input : undefined}
+              initialProjectId={page === 'edit' ? run?.agentSnapshot?.projectId : nextProject}
+              onDirtyChange={setComposeDirty}
+              onStarted={() => setNextProject('')}
             />
           )}
           {page === 'run' && session && (
@@ -619,11 +858,25 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
                   decide={(id, decision) => app.decide(id, decision)}
                   cancel={() => app.cancel()}
                   retry={() => app.retryRun()}
-                  compose={(edit) => app.setPage(edit ? 'edit' : 'compose')}
+                  compose={(edit) => {
+                    setNextProject('');
+                    app.setPage(edit ? 'edit' : 'compose');
+                  }}
+                  viewProject={(projectId) => {
+                    setNextProject('');
+                    setFocusedProject(projectId);
+                    app.selectSession('', 'projects');
+                  }}
                   knowledge={{ api: app.api, workspaceId: app.workspaceId, back: openKnowledge }}
                 />
               ) : app.runsStatus === 'loaded' ? (
-                <Compose key={session.id} app={app} />
+                <Compose
+                  key={session.id}
+                  app={app}
+                  initialProjectId={nextProject}
+                  onDirtyChange={setComposeDirty}
+                  onStarted={() => setNextProject('')}
+                />
               ) : app.runsStatus === 'failed' ? (
                 <p className="muted">无法加载运行记录。</p>
               ) : (
@@ -633,14 +886,33 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
           )}
         </main>
       </div>
+      {navigation && (
+        <LeaveDraft
+          stay={() => setNavigation(undefined)}
+          leave={() => {
+            setNavigation(undefined);
+            navigation();
+          }}
+        />
+      )}
     </div>
   );
 }
 
 export function App({ initialToken = '' }: { initialToken?: string }) {
   const [token, setToken] = useState(initialToken);
+  const [selection, setSelection] = useState<SelectedSpace>();
   return token ? (
-    <WorkbenchScreen key={token} token={token} changeToken={() => setToken('')} />
+    <WorkbenchScreen
+      key={JSON.stringify([selection?.tenantId, selection?.workspace?.id])}
+      token={token}
+      selection={selection}
+      setSelection={setSelection}
+      resetToken={() => {
+        setSelection(undefined);
+        setToken('');
+      }}
+    />
   ) : (
     <Connect submit={setToken} />
   );

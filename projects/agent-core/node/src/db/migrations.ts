@@ -79,18 +79,18 @@ const MIGRATIONS: readonly string[] = [
     created_at  TEXT NOT NULL
   );
   `,
+  'ALTER TABLE runs ADD COLUMN agent_snapshot TEXT;',
 ];
 
 export function migrate(db: Database): void {
-  const row = db.prepare('PRAGMA user_version').get();
-  const current = Number(row?.user_version ?? 0);
-
-  MIGRATIONS.slice(current).forEach((sql, offset) => {
-    const version = current + offset + 1;
-    // 建表和更新版本号在同一个事务里：要么都完成，要么都没发生
-    transaction(db, () => {
+  transaction(db, () => {
+    // 等拿到写锁再取版本号，另一个实例可能已经执行了迁移。
+    const row = db.prepare('PRAGMA user_version').get();
+    const current = Number(row?.user_version ?? 0);
+    MIGRATIONS.slice(current).forEach((sql, offset) => {
+      const version = current + offset + 1;
       db.exec(sql);
-      // PRAGMA 不支持参数绑定，version 是本文件里算出的整数，可以直接拼接
+      // PRAGMA 不支持参数绑定，version 来自当前迁移序号。
       db.exec(`PRAGMA user_version = ${version}`);
     });
   });

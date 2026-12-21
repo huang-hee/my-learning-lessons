@@ -1,3 +1,4 @@
+import { allowsTool } from '../agent-snapshot.ts';
 import { now } from '../clock.ts';
 import { newId } from '../ids.ts';
 import type { ModelToolCall } from '../llm/accumulator.ts';
@@ -18,7 +19,12 @@ import type { ExecutorDeps } from './executor.ts';
 export type ToolCallOutcome = { kind: 'continue'; content: string } | { kind: 'stop' };
 
 type ToolErrorCode =
-  'invalid_tool_arguments' | 'unknown_tool' | 'tool_rejected' | 'tool_timeout' | 'tool_error';
+  | 'invalid_tool_arguments'
+  | 'unknown_tool'
+  | 'tool_not_allowed'
+  | 'tool_rejected'
+  | 'tool_timeout'
+  | 'tool_error';
 
 // region 处理一个工具调用
 /**
@@ -60,6 +66,9 @@ export async function processToolCall(
   const fail = (code: ToolErrorCode, message: string) =>
     recordFailure(deps, run, call.name, callId, code, message);
 
+  if (!allowsTool(run.agentSnapshot, call.name)) {
+    return fail('tool_not_allowed', `当前 Agent 版本未启用工具 ${call.name}`);
+  }
   if (args === undefined) return fail('invalid_tool_arguments', '参数不是合法的 JSON 对象');
   if (tool === undefined) return fail('unknown_tool', `没有名为 ${call.name} 的工具`);
   const invalid = tool.validate(args);

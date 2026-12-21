@@ -11,11 +11,13 @@ export function SyncCenter({
   workspaceId,
   openEnterprise,
   changeToken,
+  onUnsavedChange,
 }: {
   api: ReturnType<typeof createApi>;
   workspaceId: string;
   openEnterprise: () => void;
   changeToken: () => void;
+  onUnsavedChange?: (value: boolean) => void;
 }) {
   const [section, setSection] = useState<Section>('draft');
   return (
@@ -44,6 +46,7 @@ export function SyncCenter({
           native={false}
           openEnterprise={openEnterprise}
           changeToken={changeToken}
+          onUnsavedChange={onUnsavedChange}
         />
       </div>
       {section === 'checks' && <OperationsPanel api={api} workspaceId={workspaceId} />}

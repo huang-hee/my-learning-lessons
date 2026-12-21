@@ -1,14 +1,33 @@
 import type {
+  Stage12AgentProject,
   Stage12EventEnvelope,
   Stage12KnowledgePlan,
   Stage12RequestContext,
+  Stage12WorkspaceResponse,
 } from '@mll/contracts';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AgentError, MAX_EVENT_BATCH_SIZE, type AgentClient, type AgentRun } from '../src/agent.ts';
+import { startMockLlm } from '../../../../packages/mock-llm/src/index.ts';
+import { createApp as createCore } from '../../../agent-core/node/src/app.ts';
+import { loadConfig as loadCoreConfig } from '../../../agent-core/node/src/config.ts';
+import { createHttpServer } from '../../../agent-core/node/src/http/server.ts';
+import { loadConfig as loadRealtimeConfig } from '../../../realtime-gateway/node/src/config.ts';
+import { createGateway } from '../../../realtime-gateway/node/src/gateway.ts';
+import { createLogger } from '../../../realtime-gateway/node/src/logger.ts';
+import {
+  AgentError,
+  createAgentClient,
+  MAX_EVENT_BATCH_SIZE,
+  type AgentClient,
+  type AgentRun,
+} from '../src/agent.ts';
 import { createBffApp } from '../src/app.ts';
 import { BffError, notFound } from '../src/errors.ts';
 import { KNOWLEDGE_MARKER } from '../src/knowledge-plan.ts';
@@ -153,6 +172,319 @@ async function databasePath(): Promise<string> {
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
   return join(directory, 'bff.db');
 }
+
+function restoreLegacyWorkspaceSchema(path: string): void {
+  const database = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+  try {
+    database.exec(`
+      CREATE TABLE legacy_workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        tenant_id TEXT NOT NULL,
+        subject_id TEXT NOT NULL,
+        UNIQUE (tenant_id, subject_id)
+      );
+      INSERT INTO legacy_workspaces SELECT * FROM workspaces;
+      DROP TABLE workspaces;
+      ALTER TABLE legacy_workspaces RENAME TO workspaces;
+      ALTER TABLE runs DROP COLUMN agentSnapshot;
+      ALTER TABLE run_requests DROP COLUMN agentSnapshot;
+      PRAGMA user_version = 0;
+    `);
+  } finally {
+    database.close();
+  }
+}
+
+async function projectRequest(
+  bff: Bff,
+  path: string,
+  body: unknown,
+  expectedStatus = 200,
+): Promise<Stage12AgentProject> {
+  const response = await bff.request(`/v1/agent-projects${path}`, { method: 'POST', body });
+  expect(response.status).toBe(expectedStatus);
+  return ((await response.json()) as { project: Stage12AgentProject }).project;
+}
+
+async function listeningUrl(server: Server): Promise<string> {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+describe('Stage 12 BFF 工作区与运行快照', () => {
+  it('并发创建的同名工作区按租户和主体隔离，默认工作区排在首位', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const send = (name: string, context = identity) =>
+      bff.request('/v1/workspaces', { method: 'POST', body: { name }, context });
+    const responses = await Promise.all([send(' 差旅复核 '), send('差旅复核')]);
+    expect(responses.map(({ status }) => status).sort()).toEqual([201, 409]);
+    const created = (await responses
+      .find(({ status }) => status === 201)!
+      .json()) as Stage12WorkspaceResponse;
+    expect(created).toMatchObject({ workspace: { name: '差旅复核' } });
+    expect((await send('运营中心')).status).toBe(409);
+    expect((await send(' ')).status).toBe(400);
+    expect((await send('旅'.repeat(49))).status).toBe(400);
+    expect((await send('华东报销', { ...identity, scopes: ['runs:read'] })).status).toBe(403);
+
+    const list = await bff.request('/v1/workspaces');
+    expect(await list.json()).toMatchObject({
+      workspaces: [{ name: '运营中心' }, created.workspace],
+    });
+    for (const context of [
+      { ...identity, tenantId: 'tenant-2' },
+      { ...identity, subjectId: 'subject-2' },
+    ]) {
+      const response = await send('差旅复核', context);
+      expect(response.status).toBe(201);
+      const { workspace: isolated } = (await response.json()) as Stage12WorkspaceResponse;
+      expect(isolated.id).not.toBe(created.workspace.id);
+      expect(
+        (await bff.request(`/v1/sessions?workspaceId=${created.workspace.id}`, { context })).status,
+      ).toBe(404);
+    }
+  });
+
+  it('迁移保留原工作区、会话、运行、待确认请求和桌面备注引用', async () => {
+    const { agent } = fixtures();
+    const path = await databasePath();
+    const bff = await start(agent, path);
+    const own = await session(bff);
+    const existing = await bodyRun(await requestRun(bff, own.id, '旧运行', 'old-run'));
+    agent.createRun.mockRejectedValueOnce(new AgentError(504, 'timeout', '超时', true));
+    expect((await requestRun(bff, own.id, '待确认运行', 'pending')).status).toBe(504);
+    await bff.close();
+
+    const database = new DatabaseSync(path);
+    try {
+      database
+        .prepare('INSERT INTO enterprise_events VALUES (?, ?, ?, ?)')
+        .run('legacy-event', own.workspaceId, 'legacy-identity', 'approved');
+      database
+        .prepare('INSERT INTO desktop_note_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(
+          own.workspaceId,
+          'legacy-event',
+          1,
+          '原有离线备注',
+          'device',
+          'request',
+          '2030-01-01T00:00:00Z',
+          'note',
+        );
+    } finally {
+      database.close();
+    }
+    restoreLegacyWorkspaceSchema(path);
+
+    const resumed = await start(agent, path);
+    expect(await workspace(resumed)).toBe(own.workspaceId);
+    const second = await resumed.request('/v1/workspaces', {
+      method: 'POST',
+      body: { name: '华东报销' },
+    });
+    expect(second.status).toBe(201);
+    const response = await resumed.request(`/v1/runs?sessionId=${own.id}`);
+    expect(await response.json()).toEqual({ runs: [existing] });
+    expect((await requestRun(resumed, own.id, '旧运行', 'old-run')).status).toBe(200);
+    expect((await requestRun(resumed, own.id, '待确认运行', 'other')).status).toBe(409);
+    const retry = await requestRun(resumed, own.id, '待确认运行', 'pending');
+    expect(retry.status).toBe(201);
+    expect(await bodyRun(retry)).not.toHaveProperty('agentSnapshot');
+    const note = await resumed.request(
+      `/v1/desktop/notes?workspaceId=${own.workspaceId}&eventId=legacy-event`,
+    );
+    expect(await note.json()).toMatchObject({ version: 1, text: '原有离线备注' });
+  });
+
+  it('外键损坏时迁移回撤，修复旧数据后可以再迁移', async () => {
+    const { agent } = fixtures();
+    const path = await databasePath();
+    const bff = await start(agent, path);
+    const own = await session(bff);
+    await bff.close();
+    restoreLegacyWorkspaceSchema(path);
+
+    const database = new DatabaseSync(path, { enableForeignKeyConstraints: false });
+    try {
+      database.prepare('UPDATE sessions SET workspaceId = ?').run('missing-workspace');
+      await expect(start(agent, path)).rejects.toThrow('工作区迁移后的外键检查失败');
+      expect(database.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 0 });
+      expect(database.prepare('SELECT id FROM workspaces').get()).toMatchObject({
+        id: own.workspaceId,
+      });
+      expect(database.prepare('PRAGMA table_info(runs)').all()).not.toContainEqual(
+        expect.objectContaining({ name: 'agentSnapshot' }),
+      );
+      database.prepare('UPDATE sessions SET workspaceId = ?').run(own.workspaceId);
+    } finally {
+      database.close();
+    }
+
+    const resumed = await start(agent, path);
+    const response = await resumed.request(`/v1/sessions?workspaceId=${own.workspaceId}`);
+    expect(await response.json()).toEqual({ sessions: [own] });
+  });
+
+  it('仅接受本工作区发布项目，网络重试和回放使用受理时快照', async () => {
+    const { agent } = fixtures();
+    const path = await databasePath();
+    const bff = await start(agent, path);
+    const own = await session(bff);
+    const first = await projectRequest(
+      bff,
+      '',
+      {
+        workspaceId: own.workspaceId,
+        name: '差旅核对助手',
+        instructions: '计算差旅费用',
+        tools: ['calculator'],
+      },
+      201,
+    );
+    const createRun = (app: Bff, fields: Record<string, unknown>, key: string) =>
+      app.request('/v1/runs', {
+        method: 'POST',
+        body: { sessionId: own.id, input: '核对住宿费', ...fields },
+        key,
+      });
+    expect((await createRun(bff, { projectId: first.id }, 'same')).status).toBe(409);
+    const v1 = await projectRequest(bff, `/${first.id}/publish`, { revision: first.revision });
+    const otherWorkspace = await bff.request('/v1/workspaces', {
+      method: 'POST',
+      body: { name: '差旅复核' },
+    });
+    const { workspace: other } = (await otherWorkspace.json()) as Stage12WorkspaceResponse;
+    const otherProject = await projectRequest(
+      bff,
+      '',
+      {
+        workspaceId: other.id,
+        name: '外区项目',
+        instructions: '外区指令',
+        tools: [],
+      },
+      201,
+    );
+    expect((await createRun(bff, { projectId: otherProject.id }, 'same')).status).toBe(404);
+    expect((await createRun(bff, { projectId: first.id, agentSnapshot: {} }, 'same')).status).toBe(
+      400,
+    );
+    expect(
+      (
+        await createRun(
+          bff,
+          { projectId: first.id, knowledge: { answerId: 'answer', title: '标题' } },
+          'same',
+        )
+      ).status,
+    ).toBe(400);
+    expect(agent.createRun).not.toHaveBeenCalled();
+
+    const snapshot = {
+      projectId: first.id,
+      projectName: first.name,
+      version: 1,
+      ...first.draft,
+    };
+    agent.createRun.mockRejectedValueOnce(new AgentError(504, 'timeout', '超时', true));
+    expect((await createRun(bff, { projectId: first.id }, 'same')).status).toBe(504);
+    expect(agent.createRun.mock.lastCall?.[0].agentSnapshot).toEqual(snapshot);
+    const draft = await projectRequest(bff, `/${first.id}/draft`, {
+      revision: v1.revision,
+      instructions: '计算并保存核对结果',
+      tools: ['calculator', 'save_note'],
+    });
+    await projectRequest(bff, `/${first.id}/publish`, { revision: draft.revision });
+    await bff.close();
+
+    const resumed = await start(agent, path);
+    expect((await createRun(resumed, {}, 'same')).status).toBe(409);
+    expect((await createRun(resumed, { projectId: otherProject.id }, 'same')).status).toBe(409);
+    expect((await createRun(resumed, { projectId: first.id }, 'another')).status).toBe(409);
+    const replay = await createRun(resumed, { projectId: first.id }, 'same');
+    expect(replay.status).toBe(201);
+    const oldRun = await bodyRun(replay);
+    expect(oldRun.agentSnapshot).toEqual(snapshot);
+    expect(agent.createRun.mock.lastCall?.[0].agentSnapshot).toEqual(snapshot);
+    const confirmed = await createRun(resumed, { projectId: first.id }, 'same');
+    expect(confirmed.status).toBe(200);
+    expect(await bodyRun(confirmed)).toEqual(oldRun);
+    const next = await createRun(resumed, { projectId: first.id }, 'next');
+    expect(next.status).toBe(201);
+    expect((await bodyRun(next)).agentSnapshot).toMatchObject({ version: 2, ...draft.draft });
+    const detail = await resumed.request(`/v1/runs/${oldRun.id}`);
+    expect(await bodyRun(detail)).toEqual(oldRun);
+    const listing = await resumed.request(`/v1/runs?sessionId=${own.id}`);
+    expect(await listing.json()).toMatchObject({
+      runs: [{ agentSnapshot: snapshot }, { agentSnapshot: { version: 2 } }],
+    });
+  });
+
+  it('经真实 Realtime 将版本快照传到 Core 和模型请求', async () => {
+    const mock = await startMockLlm();
+    cleanup.push(() => mock.close());
+    const apiKey = randomUUID();
+    const core = createCore(
+      loadCoreConfig({ API_KEYS: apiKey, DB_PATH: ':memory:', LLM_BASE_URL: mock.baseUrl }),
+    );
+    const coreServer = createHttpServer(core);
+    const agentUrl = await listeningUrl(coreServer);
+    cleanup.push(async () => {
+      coreServer.closeAllConnections();
+      await new Promise<void>((resolve) => coreServer.close(() => resolve()));
+      core.db.close();
+    });
+    const logger = createLogger();
+    logger.level = 'silent';
+    const gateway = createGateway(
+      loadRealtimeConfig({ API_KEYS: apiKey, UPSTREAM_URL: agentUrl }),
+      logger,
+    );
+    const realtimeUrl = await listeningUrl(gateway.server);
+    cleanup.push(() => gateway.close());
+    const bff = await start(createAgentClient({ agentUrl, realtimeUrl, apiKey }));
+    const own = await session(bff);
+    const project = await projectRequest(
+      bff,
+      '',
+      {
+        workspaceId: own.workspaceId,
+        name: '差旅核对助手',
+        instructions: '核对差旅金额并给出明细',
+        tools: ['calculator'],
+      },
+      201,
+    );
+    await projectRequest(bff, `/${project.id}/publish`, { revision: project.revision });
+
+    const response = await bff.request('/v1/runs', {
+      method: 'POST',
+      body: { sessionId: own.id, input: '[[scenario:tool-auto]]', projectId: project.id },
+      key: 'run-1',
+    });
+    expect(response.status).toBe(201);
+    const run = await bodyRun(response);
+    expect(run.agentSnapshot).toMatchObject({ version: 1, ...project.draft });
+    await vi.waitFor(async () => {
+      const result = await bff.request(`/v1/runs/${run.id}`);
+      expect((await bodyRun(result)).status).toBe('completed');
+    });
+    const requests = await fetch(`${mock.url}/_mock/requests`);
+    const { requests: recorded } = (await requests.json()) as { requests: unknown[] };
+    expect(recorded[0]).toMatchObject({
+      messages: [{ role: 'system', content: project.draft.instructions }, { role: 'user' }],
+      tools: [{ function: { name: 'calculator' } }],
+    });
+    const history = await bff.request(`/v1/runs/${run.id}/events`);
+    const { events } = (await history.json()) as { events: Stage12EventEnvelope[] };
+    const completedTool = events.find(({ eventType }) => eventType === 'tool.completed');
+    expect(completedTool?.data).toMatchObject({ result: { value: 3 } });
+  });
+});
 
 describe('Stage 12 BFF HTTP 入口', () => {
   it('先检查 Edge 凭据和 scope，再定位资源', async () => {

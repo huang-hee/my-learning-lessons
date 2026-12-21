@@ -15,6 +15,7 @@ type Props = {
   native: boolean;
   openEnterprise?: () => void;
   changeToken?: () => void;
+  onUnsavedChange?: (value: boolean) => void;
 };
 
 type ReceiptList = { api: SyncApi; receipts: Stage12EnterpriseReceipt[]; attempt: number };
@@ -60,7 +61,8 @@ function ReceiptEditor({
   setOffline,
   changeReceipt,
   changeToken,
-}: Pick<Props, 'api' | 'native' | 'changeToken'> & {
+  onUnsavedChange,
+}: Pick<Props, 'api' | 'native' | 'changeToken' | 'onUnsavedChange'> & {
   receipt: Stage12EnterpriseReceipt;
   offline: boolean;
   setOffline: (value: boolean) => void;
@@ -106,6 +108,12 @@ function ReceiptEditor({
   const hasUnsaved = merge !== undefined || (input !== undefined && input.value !== local?.text);
   const conflictAudit = remote?.version === conflict?.version ? remote?.audit.at(-1) : undefined;
   const focusedView = useRef(phase);
+
+  useLayoutEffect(() => {
+    onUnsavedChange?.(hasUnsaved);
+  }, [hasUnsaved, onUnsavedChange]);
+
+  useLayoutEffect(() => () => onUnsavedChange?.(false), [onUnsavedChange]);
 
   useLayoutEffect(() => {
     heading.current?.focus();
@@ -607,7 +615,14 @@ function AuditList({ note, deviceId }: { note: Stage12DesktopNote; deviceId?: st
   );
 }
 
-function DraftWorkspace({ api, workspaceId, native, openEnterprise, changeToken }: Props) {
+function DraftWorkspace({
+  api,
+  workspaceId,
+  native,
+  openEnterprise,
+  changeToken,
+  onUnsavedChange,
+}: Props) {
   const [list, setList] = useState<ReceiptList>();
   const [failure, setFailure] = useState<ListFailure>();
   const [attempt, setAttempt] = useState(0);
@@ -668,6 +683,7 @@ function DraftWorkspace({ api, workspaceId, native, openEnterprise, changeToken 
             setSelected('');
           }}
           changeToken={changeToken}
+          onUnsavedChange={onUnsavedChange}
         />
       ) : (
         <section className="sync-draft-panel sync-draft-picker" aria-labelledby={pickerTitle}>

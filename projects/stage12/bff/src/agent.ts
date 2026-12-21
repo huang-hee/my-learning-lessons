@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
+  Stage12AgentSnapshot,
   Stage12ErrorCode,
   Stage12EventEnvelope,
   Stage12RequestContext,
@@ -18,6 +19,7 @@ export interface AgentRun {
 export interface CreateAgentRun {
   input: string;
   upstreamSessionId?: string;
+  agentSnapshot?: Stage12AgentSnapshot;
   idempotencyKey: string;
   context: Stage12RequestContext;
 }
@@ -112,13 +114,30 @@ function decodeRun(body: unknown): AgentRun {
   };
 }
 
+function confirmsSnapshot(body: unknown, expected: Stage12AgentSnapshot): boolean {
+  if (!isObject(body) || !isObject(body.run) || !isObject(body.run.agent_snapshot)) return false;
+  const { projectId, projectName, version, instructions, tools } = body.run.agent_snapshot;
+  return (
+    projectId === expected.projectId &&
+    projectName === expected.projectName &&
+    version === expected.version &&
+    instructions === expected.instructions &&
+    Array.isArray(tools) &&
+    tools.length === expected.tools.length &&
+    tools.every((tool, index) => tool === expected.tools[index])
+  );
+}
+
 async function readRun(response: Response, runId: string): Promise<AgentRun> {
   const run = decodeRun(await response.json());
   if (run.id !== runId) throw invalidResponse('任务服务返回了其他运行的记录');
   return run;
 }
 
-async function readUpstreamError(response: Response): Promise<AgentError> {
+async function readUpstreamError(
+  response: Response,
+  expectsProjectRun: boolean,
+): Promise<AgentError> {
   const { status } = response;
   if (status === 504) {
     return new AgentError(504, 'timeout', '任务服务响应超时', true);
@@ -135,7 +154,19 @@ async function readUpstreamError(response: Response): Promise<AgentError> {
   if (typeof error.code !== 'string' || typeof error.message !== 'string') {
     return invalidResponse('任务服务返回了无效的错误响应');
   }
-  const details = { ...(isObject(error.details) ? error.details : {}), upstreamCode: error.code };
+  const upstreamDetails = isObject(error.details) ? error.details : {};
+  const fields = upstreamDetails.fields;
+  if (
+    expectsProjectRun &&
+    status === 400 &&
+    error.code === 'invalid_request' &&
+    Array.isArray(fields) &&
+    fields.length === 1 &&
+    fields[0] === 'input'
+  ) {
+    return invalidResponse('任务服务暂不支持 Agent 版本');
+  }
+  const details = { ...upstreamDetails, upstreamCode: error.code };
   if (status === 404) return new AgentError(404, 'not_found', error.message, false, details);
   if (status === 409 && error.code === 'idempotency_conflict') {
     return new AgentError(409, 'idempotency_conflict', error.message, false, details);
@@ -191,6 +222,7 @@ export function createAgentClient({
     url: string,
     init: RequestInit,
     consume: (response: Response) => Promise<T>,
+    expectsProjectRun = false,
   ): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -205,7 +237,7 @@ export function createAgentClient({
         signal: controller.signal,
         redirect: 'error',
       });
-      if (!response.ok) throw await readUpstreamError(response);
+      if (!response.ok) throw await readUpstreamError(response, expectsProjectRun);
       return await consume(response);
     } catch (error) {
       if (controller.signal.aborted) {
@@ -232,27 +264,41 @@ export function createAgentClient({
   return {
     getRun,
 
-    async createRun({ input, upstreamSessionId, idempotencyKey, context }) {
+    async createRun({ input, upstreamSessionId, agentSnapshot, idempotencyKey, context }) {
       // Core 只有一个内部服务账号，幂等键须包含外部租户与主体的边界。
       const scopedKey = createHash('sha256')
         .update(JSON.stringify([context.tenantId, context.subjectId, idempotencyKey]))
         .digest('hex');
+      // 旧 Core 会在缺少顶层 input 时拒绝创建，避免用默认配置执行版本化运行。
+      const submission =
+        agentSnapshot === undefined
+          ? { input }
+          : { project_run: { input, agent_snapshot: agentSnapshot } };
       const init = {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'idempotency-key': scopedKey },
-        body: JSON.stringify({ input, session_id: upstreamSessionId }),
+        body: JSON.stringify({ ...submission, session_id: upstreamSessionId }),
       };
       // 经 Realtime 创建运行，让其向会话订阅者发布 run.created。
-      return request(createRunUrl, init, async (response) => {
-        if (response.status !== 200 && response.status !== 201) {
-          throw invalidResponse('任务服务返回了无效的创建状态');
-        }
-        const run = decodeRun(await response.json());
-        if (upstreamSessionId !== undefined && run.upstreamSessionId !== upstreamSessionId) {
-          throw invalidResponse('任务服务返回了其他会话的运行');
-        }
-        return { ...run, created: response.status === 201 };
-      });
+      return request(
+        createRunUrl,
+        init,
+        async (response) => {
+          if (response.status !== 200 && response.status !== 201) {
+            throw invalidResponse('任务服务返回了无效的创建状态');
+          }
+          const body: unknown = await response.json();
+          const run = decodeRun(body);
+          if (upstreamSessionId !== undefined && run.upstreamSessionId !== upstreamSessionId) {
+            throw invalidResponse('任务服务返回了其他会话的运行');
+          }
+          if (agentSnapshot !== undefined && !confirmsSnapshot(body, agentSnapshot)) {
+            throw invalidResponse('任务服务未确认运行使用的 Agent 版本');
+          }
+          return { ...run, created: response.status === 201 };
+        },
+        agentSnapshot !== undefined,
+      );
     },
 
     cancelRun(runId) {

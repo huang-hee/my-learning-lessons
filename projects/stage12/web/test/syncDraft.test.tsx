@@ -317,6 +317,26 @@ it('另一标签同步备注后拉取对应审计，失败可以重试', async (
   expect(audit.queryByRole('alert')).toBeNull();
 });
 
+it('向工作区切换入口报告未保存输入，保存到本机后解除保护', async () => {
+  const user = userEvent.setup();
+  const onUnsavedChange = vi.fn();
+  render(
+    <SyncDraft
+      api={stub()}
+      workspaceId={scope.workspaceId}
+      native={false}
+      onUnsavedChange={onUnsavedChange}
+    />,
+  );
+  await selectAndPull(user);
+  const input = await screen.findByRole('textbox', { name: '核对备注内容' });
+  fireEvent.change(input, { target: { value: '尚未保存' } });
+  expect(onUnsavedChange).toHaveBeenLastCalledWith(true);
+  await user.click(screen.getByRole('button', { name: '保存到本机' }));
+  await screen.findByText('草稿已保存到本机。');
+  expect(onUnsavedChange).toHaveBeenLastCalledWith(false);
+});
+
 it('浏览器独占锁只接纳一次排队，冲突出现后，同键迟到 ACK 不清草稿', async () => {
   const starting = await updateDraft(scope, { kind: 'read' }, false);
   const tries = await Promise.allSettled([

@@ -1,3 +1,4 @@
+import type { Stage12AgentSnapshot } from '@mll/contracts';
 import { createServer, type RequestListener, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -16,6 +17,13 @@ const run = {
   status: 'waiting_approval',
   created_at: at,
   last_seq: 3,
+};
+const snapshot: Stage12AgentSnapshot = {
+  projectId: '7e24432c-5b73-45a3-a448-47fbed1ad67d',
+  projectName: '差旅核对助手',
+  version: 2,
+  instructions: '核对差旅金额',
+  tools: ['calculator'],
 };
 
 const closeServers: Array<() => Promise<void>> = [];
@@ -117,6 +125,62 @@ describe('Agent Core 适配器', () => {
     });
     expect(requests[2]?.body).toEqual({ input: '创建运行', session_id: 'ses_1' });
   });
+
+  it('版本化运行通过项目载荷发送，校验 Core 回显的快照', async () => {
+    const requests: unknown[] = [];
+    const realtimeUrl = await listen((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk: string) => (body += chunk));
+      req.on('end', () => {
+        requests.push(JSON.parse(body));
+        json(res, 201, { run: requests.length === 1 ? { ...run, agent_snapshot: snapshot } : run });
+      });
+    });
+    const agent = createAgentClient({ agentUrl: realtimeUrl, realtimeUrl, apiKey: 'service' });
+    const creation = {
+      input: '核对差旅费用',
+      upstreamSessionId: run.session_id,
+      idempotencyKey: 'same',
+      agentSnapshot: snapshot,
+      context,
+    };
+
+    await expect(agent.createRun(creation)).resolves.toMatchObject({ id: run.id, created: true });
+    expect(requests[0]).toEqual({
+      session_id: run.session_id,
+      project_run: { input: creation.input, agent_snapshot: snapshot },
+    });
+    await expect(agent.createRun(creation)).rejects.toMatchObject({ status: 502, retryable: true });
+  });
+
+  it.each([
+    { fields: ['input'], status: 502, retryable: true },
+    { fields: ['project_run.input'], status: 400, retryable: false },
+  ])(
+    '区分旧 Core 对版本运行的拒绝和本身不合法的请求 $fields',
+    async ({ fields, status, retryable }) => {
+      const realtimeUrl = await listen((req, res) => {
+        req.resume();
+        json(res, 400, {
+          error: { code: 'invalid_request', message: '请求无效', details: { fields } },
+        });
+      });
+      const agent = createAgentClient({ agentUrl: realtimeUrl, realtimeUrl, apiKey: 'service' });
+      const creation = { input: '核对差旅费用', idempotencyKey: 'same', context };
+
+      await expect(agent.createRun({ ...creation, agentSnapshot: snapshot })).rejects.toMatchObject(
+        {
+          status,
+          retryable,
+        },
+      );
+      await expect(agent.createRun(creation)).rejects.toMatchObject({
+        status: 400,
+        retryable: false,
+      });
+    },
+  );
 
   it('状态、审批与取消直接请求 Core，冲突保留业务原因', async () => {
     const requests: Array<{ method: string | undefined; url: string | undefined; body: string }> =

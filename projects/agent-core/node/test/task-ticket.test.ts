@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { Stage12AgentSnapshot } from '../../../../packages/contracts/src/agent-project.ts';
 import { startMockLlm, type MockLlmServer } from '../../../../packages/mock-llm/src/index.ts';
 import { createApp, type App } from '../src/app.ts';
 import { loadConfig } from '../src/config.ts';
@@ -21,9 +22,18 @@ const plan = {
 const taskInput = encodePlan('task-ticket', plan);
 const headers = { Authorization: 'Bearer agent-test', 'Content-Type': 'application/json' };
 
-type Run = { id: string; status: string; output: string | null };
+type Run = {
+  id: string;
+  session_id: string;
+  status: string;
+  output: string | null;
+  agent_snapshot?: Stage12AgentSnapshot;
+};
 type Event = { seq: number; type: string; run_id: string; data: Record<string, unknown> };
-type RecordedRequest = { tools: { function: { name: string } }[] };
+type RecordedRequest = {
+  messages: { role: string; content: unknown }[];
+  tools: { function: { name: string } }[];
+};
 
 let mock: MockLlmServer;
 let app: App;
@@ -79,12 +89,28 @@ async function readRun(response: Response, status: number): Promise<Run> {
   return ((await response.json()) as { run: Run }).run;
 }
 
-function create(input: string, idempotencyKey?: string): Promise<Response> {
+function postRun(body: object, idempotencyKey?: string): Promise<Response> {
   return fetch(`${url}/v1/runs`, {
     method: 'POST',
     headers: { ...headers, ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}) },
-    body: JSON.stringify({ input }),
+    body: JSON.stringify(body),
   });
+}
+
+function create(input: string, idempotencyKey?: string): Promise<Response> {
+  return postRun({ input }, idempotencyKey);
+}
+
+function createProject(
+  input: string,
+  snapshot: unknown,
+  idempotencyKey?: string,
+  sessionId?: string,
+): Promise<Response> {
+  return postRun(
+    { session_id: sessionId, project_run: { input, agent_snapshot: snapshot } },
+    idempotencyKey,
+  );
 }
 
 function decide(
@@ -119,10 +145,16 @@ async function replay(runId: string, after = 0): Promise<Event[]> {
   return events;
 }
 
-async function requestedToolNames(input: string): Promise<string[][]> {
+async function modelRequests(input: string): Promise<RecordedRequest[]> {
   const response = await fetch(`${mock.url}/_mock/requests?contains=${encodeURIComponent(input)}`);
   const body = (await response.json()) as { requests: RecordedRequest[] };
-  return body.requests.map((request) => request.tools.map((tool) => tool.function.name));
+  return body.requests;
+}
+
+async function requestedToolNames(input: string): Promise<string[][]> {
+  return (await modelRequests(input)).map((request) =>
+    request.tools.map((tool) => tool.function.name),
+  );
 }
 
 function waitingCall(runId: string): string {
@@ -276,5 +308,184 @@ describe('工单计划', () => {
       ['calculator', 'save_note', 'slow_task'],
     ]);
     expect(app.db.prepare('SELECT title, content FROM notes').get()).toEqual(args);
+  });
+});
+
+describe('Agent 版本快照', () => {
+  const snapshot: Stage12AgentSnapshot = {
+    projectId: 'c4fb1b28-f19c-4565-8f38-b19e53193190',
+    projectName: '差旅核对助手',
+    version: 1,
+    instructions: '按制度解释结论。',
+    tools: ['calculator'],
+  };
+
+  it('以 system 消息和受限工具声明请求模型，模型越过声明也不能触发审批或写笔记', async () => {
+    const input = '核对旅费并保存 [[scenario:parallel-tools]]';
+    const run = await readRun(await createProject(input, snapshot, 'snapshot-1'), 201);
+    expect(run.agent_snapshot).toEqual(snapshot);
+    expect((await waitFor(run.id, 'completed')).output).toContain('结果是 3，笔记没有保存');
+    const model = await modelRequests(input);
+    expect(model).toHaveLength(2);
+    for (const step of model) {
+      expect(step.messages[0]).toEqual({ role: 'system', content: snapshot.instructions });
+      expect(step.tools.map(({ function: tool }) => tool.name)).toEqual(['calculator']);
+    }
+    const tools = (await replay(run.id)).filter(({ type }) => type.startsWith('tool.'));
+    expect(tools.map(({ type }) => type)).toEqual([
+      'tool.requested',
+      'tool.completed',
+      'tool.requested',
+      'tool.failed',
+    ]);
+    expect(tools[1]?.data.result).toEqual({ value: 3 });
+    expect(tools[2]?.data.name).toBe('save_note');
+    expect(tools[3]?.data).toMatchObject({ error: { code: 'tool_not_allowed' } });
+    expect((await decide(run.id, tools[2]!.data.call_id as string, 'approve')).status).toBe(409);
+    expect(app.db.prepare('SELECT COUNT(*) AS count FROM notes').get()?.count).toBe(0);
+  });
+
+  it('零工具仍能返回文本并拦住模型主动发起的工具调用', async () => {
+    const input = '按纯文本回答 [[scenario:tool-auto]]';
+    const run = await readRun(await createProject(input, { ...snapshot, tools: [] }), 201);
+    await waitFor(run.id, 'completed');
+    expect(await requestedToolNames(input)).toEqual([[], []]);
+    const events = await replay(run.id);
+    expect(events.find(({ type }) => type === 'tool.failed')?.data).toMatchObject({
+      error: { code: 'tool_not_allowed' },
+    });
+    expect(events.some(({ type }) => type === 'tool.completed')).toBe(false);
+  });
+
+  it('允许的保存工具仍先审批，同一会话后续运行可带另一版配置', async () => {
+    const session = await readRun(await createProject('旧版会话对话', snapshot), 201);
+    await waitFor(session.id, 'completed');
+    const input = '复核后保存 [[scenario:tool-approval]]';
+    const published = {
+      ...snapshot,
+      version: 2,
+      instructions: '经审批后保存笔记。',
+      tools: ['calculator', 'save_note'],
+    };
+    const run = await readRun(
+      await createProject(input, published, undefined, session.session_id),
+      201,
+    );
+    expect(run.agent_snapshot).toEqual(published);
+    await waitFor(run.id, 'waiting_approval');
+    expect(app.db.prepare('SELECT COUNT(*) AS count FROM notes').get()?.count).toBe(0);
+    const required = listEventsAfter(app.db, run.id, 0).at(-1);
+    expect(required).toMatchObject({ type: 'tool.approval_required', data: { name: 'save_note' } });
+    await readRun(await decide(run.id, required!.data.call_id as string, 'approve'), 200);
+    expect((await waitFor(run.id, 'completed')).output).toBe('已保存');
+    expect(app.db.prepare('SELECT COUNT(*) AS count FROM notes').get()?.count).toBe(1);
+    const model = await modelRequests(input);
+    expect(model).toHaveLength(2);
+    for (const { messages, tools } of model) {
+      expect(messages.filter(({ role }) => role === 'system')).toEqual([
+        { role: 'system', content: published.instructions },
+      ]);
+      expect(tools.map(({ function: tool }) => tool.name)).toEqual(published.tools);
+    }
+    expect(
+      (await readRun(await fetch(`${url}/v1/runs/${session.id}`, { headers }), 200)).agent_snapshot,
+    ).toEqual(snapshot);
+  });
+
+  it('重启后保留原快照与幂等映射，变更工具、指令或版本返回冲突', async () => {
+    const input = '重启时保持当前版本 [[scenario:tool-approval]]';
+    const frozen: Stage12AgentSnapshot = { ...snapshot, tools: ['save_note'] };
+    const run = await readRun(await createProject(input, frozen, 'frozen'), 201);
+    await waitFor(run.id, 'waiting_approval');
+    await stop();
+    await start();
+    const same = await readRun(await createProject(input, frozen, 'frozen'), 200);
+    expect(same).toMatchObject({
+      id: run.id,
+      status: 'failed',
+      agent_snapshot: frozen,
+      error: { code: 'server_restarted' },
+    });
+    for (const changed of [
+      { ...frozen, tools: ['calculator'] },
+      { ...frozen, instructions: '新指令。' },
+      { ...frozen, version: 2 },
+      undefined,
+    ]) {
+      const response =
+        changed === undefined
+          ? await create(input, 'frozen')
+          : await createProject(input, changed, 'frozen');
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ error: { code: 'idempotency_conflict' } });
+    }
+    expect(app.db.prepare('SELECT COUNT(*) AS count FROM notes').get()?.count).toBe(0);
+    expect(await modelRequests(input)).toHaveLength(1);
+  });
+
+  it('校验快照全部字段，拒绝用快照触发内部计划', async () => {
+    const input = '格式校验请求';
+    for (const invalid of [
+      undefined,
+      null,
+      { ...snapshot, projectId: 'unknown' },
+      { ...snapshot, projectName: '用'.repeat(49) },
+      { ...snapshot, instructions: undefined },
+      { ...snapshot, instructions: ' 多余空白 ' },
+      { ...snapshot, instructions: '指'.repeat(2001) },
+      { ...snapshot, version: 0 },
+      { ...snapshot, tools: ['calculator', 'calculator'] },
+      { ...snapshot, tools: ['request_ticket'] },
+      { ...snapshot, allowApproval: false },
+    ]) {
+      const response = await createProject(input, invalid);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        error: { details: { fields: ['project_run.agent_snapshot'] } },
+      });
+    }
+    const ticketInput = encodePlan('task-ticket', { ...plan, title: '用快照发起工单' });
+    for (const internalInput of [ticketInput, '[[scenario:knowledge-note]] e30']) {
+      const response = await createProject(internalInput, snapshot);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        error: { details: { fields: ['project_run.input'] } },
+      });
+      expect(await modelRequests(internalInput)).toEqual([]);
+    }
+    expect(await modelRequests(input)).toEqual([]);
+    expect(app.db.prepare('SELECT COUNT(*) AS count FROM runs').get()?.count).toBe(0);
+  });
+
+  it('版本化请求混入普通字段时拒绝，且不会创建普通运行', async () => {
+    const input = '混用请求体时不能执行 [[scenario:tool-auto]]';
+    const projectRun = { input, agent_snapshot: snapshot };
+    for (const [body, field] of [
+      [{ input, project_run: projectRun }, 'input'],
+      [{ input, agent_snapshot: snapshot }, 'agent_snapshot'],
+      [{ project_run: projectRun, agent_snapshot: snapshot }, 'agent_snapshot'],
+      [{ project_run: null }, 'project_run'],
+      [{ project_run: { agent_snapshot: snapshot } }, 'project_run.input'],
+    ] as const) {
+      const response = await postRun(body, 'project-envelope');
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: { details: { fields: [field] } } });
+    }
+    expect(await modelRequests(input)).toEqual([]);
+    expect(app.db.prepare('SELECT COUNT(*) AS count FROM runs').get()?.count).toBe(0);
+  });
+
+  it('升级已有数据库后，旧运行省略快照且原幂等键仍可重试', async () => {
+    const input = '旧版运行原请求';
+    const legacy = await readRun(await create(input, 'legacy'), 201);
+    await waitFor(legacy.id, 'completed');
+    app.db.exec('ALTER TABLE runs DROP COLUMN agent_snapshot; PRAGMA user_version = 1');
+    await stop();
+    await start();
+    const replay = await readRun(await create(input, 'legacy'), 200);
+    expect(replay).toMatchObject({ id: legacy.id, status: 'completed' });
+    expect(replay).not.toHaveProperty('agent_snapshot');
+    const next = await readRun(await createProject('升级后新运行', snapshot), 201);
+    expect((await waitFor(next.id, 'completed')).agent_snapshot).toEqual(snapshot);
   });
 });

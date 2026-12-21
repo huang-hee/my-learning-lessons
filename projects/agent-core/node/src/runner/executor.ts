@@ -1,3 +1,4 @@
+import { allowsTool } from '../agent-snapshot.ts';
 import { now } from '../clock.ts';
 import type { Config } from '../config.ts';
 import type { Database } from '../db/database.ts';
@@ -71,7 +72,7 @@ export class Executor {
         return;
       }
 
-      const ticketPlan = taskTicketPlanOf(run.input);
+      const ticketPlan = run.agentSnapshot === null ? taskTicketPlanOf(run.input) : undefined;
       if (ticketPlan === undefined) {
         await this.runSteps(run, this.conversationOf(run), signal);
       } else {
@@ -91,6 +92,9 @@ export class Executor {
   /** 请求模型 → 执行工具 → 再请求模型，直到模型给出不含工具调用的回复。 */
   private async runSteps(run: Run, messages: ChatMessage[], signal: AbortSignal): Promise<void> {
     const { db, events } = this.deps;
+    const tools = toolDefinitions().filter(({ function: tool }) =>
+      allowsTool(run.agentSnapshot, tool.name),
+    );
     for (;;) {
       if (getRun(db, run.id).steps >= MAX_STEPS) {
         events.finish(run.id, {
@@ -101,7 +105,7 @@ export class Executor {
       }
       incrementSteps(db, run.id, now());
 
-      const reply = await this.requestModel(run, messages, signal);
+      const reply = await this.requestModel(run, messages, signal, tools);
       if (reply.toolCalls.length === 0) {
         events.finish(run.id, { status: 'completed', output: reply.content });
         return;
@@ -205,7 +209,7 @@ export class Executor {
     run: Run,
     messages: ChatMessage[],
     signal: AbortSignal,
-    tools: ToolDefinition[] = toolDefinitions(),
+    tools: ToolDefinition[],
   ): Promise<ModelReply> {
     const { config, db, events } = this.deps;
     const messageId = newId('msg');
@@ -219,7 +223,7 @@ export class Executor {
       },
     });
 
-    if (tools.length === 0 && reply.toolCalls.length > 0) {
+    if (run.agentSnapshot === null && tools.length === 0 && reply.toolCalls.length > 0) {
       throw new ModelError('llm_error', '模型重复申请工单');
     }
     if (reply.content !== '') {
@@ -247,11 +251,15 @@ export class Executor {
    * 以前任务的工具调用细节不再带上，模型只需要知道最终说了什么。
    */
   private conversationOf(run: Run): ChatMessage[] {
-    return listMessages(this.deps.db, run.sessionId).flatMap((message): ChatMessage[] => {
+    const messages = listMessages(this.deps.db, run.sessionId).flatMap((message): ChatMessage[] => {
       if (message.role === 'user') return [{ role: 'user', content: message.content }];
       if (message.role === 'assistant') return [{ role: 'assistant', content: message.content }];
       return [];
     });
+    if (run.agentSnapshot !== null) {
+      messages.unshift({ role: 'system', content: run.agentSnapshot.instructions });
+    }
+    return messages;
   }
 }
 
