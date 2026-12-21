@@ -1,0 +1,249 @@
+---
+lesson: '12.20'
+language: java
+goals:
+  - 说清为什么审批结果和 outbox 要在同一个数据库事务里提交
+  - 写出独立投递与保留事件编号的重试
+  - 写出对原始请求体的 Webhook 签名和验签
+  - 判断何时应去重、退避或转入死信
+prerequisites:
+  - '9.20'
+  - '12.17'
+---
+
+## 为什么需要
+
+上海住宿超标复核已获批准。企业系统把工单 `INC-123` 标记为 `APPROVED`，准备通知工作台更新对应的本地工单 `WO-1001`。数据库刚提交，发送通知的进程就退出了。重新启动后，企业端看起来一切正常，本地工单却永远等不到批准结果。
+
+这节把「要发送什么」和审批一起落库，再由独立的投递器通过 Webhook 送到本地。Webhook 是发件方主动向接收方的 HTTP 地址提交事件。这里用两个本机 SQLite 文件和真实 HTTP 请求观察提交、重投与死信。示例对第一次成功处理返回模拟的 503，表示投递器没有拿到成功确认。
+
+<Command title="运行 Java 参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.20" />
+
+```text title="运行输出"
+第 1 幕　企业审批与待投递事件一并提交
+WO-1001 → INC-123，企业决定=APPROVED，outbox=pending
+第 2 幕　观察同一事件的两次投递
+首次投递后本地写入=1，outbox=pending
+再次投递后本地写入=1，outbox=sent
+第 3 幕　本地持续不可用
+outbox=dead_letter，尝试=3，最后错误=HTTP 503
+```
+
+## 原理
+
+### 事务把两次写入变成一个决定
+
+事务是一组一起提交或一起撤销的数据库操作。React 的状态更新可以批量渲染，但这里要解决的是进程崩溃后磁盘上剩下什么。用 `Promise.all` 同时发起两个写请求，其中一个失败，另一个已经写入的操作不会随之撤销。
+
+outbox 是企业数据库里待发事件的表。审批成功时，一份事件和业务决定通过同一个 JDBC 连接提交。JDBC 是 Java 连接关系数据库的一套接口。连接默认逐条自动提交。调用 `setAutoCommit(false)` 后，代码用 `commit()` 提交两条 SQL，遇到写入异常就用 `rollback()` 撤销。测试会复用已有事件号，让第二条 INSERT 真的触发主键冲突，再检查第一条审批有没有一起撤销。真实项目的 Java Agent Core 也用同一种边界，在设置运行结果的事务里追加运行事件。
+
+<Figure
+  name="stage-12/12-20-outbox-webhook/outbox-webhook"
+  caption="图 1　企业审批的事务、投递与本地消费"
+  alt="企业审批和 outbox 在事务 A 中一起提交。独立投递器只读取到期事件，签名后向本地发送 Webhook。接收端验签，在事务 B 中一起写入事件号和本地审批结果。投递器收到 2xx 标记 sent；第一次失败等 5 秒，第二次等 10 秒，第三次进入死信。"
+/>
+
+数据库提交之后才开始 HTTP 投递。若在提交之后、发送之前退出，下一次轮询还可以从原数据库文件找回待发记录。若把 HTTP 请求放进事务里，接收方可能已经写入，本地回滚无法撤销那次远端写入。
+
+### 先按原始字节验签，再解析事件
+
+课堂请求沿用 [9.20](/stage-9/9-20-enterprise-integration/) 的时间戳和签名头。发送方把 `X-Webhook-Timestamp` 的原值和一个点拼成前缀，再接上原始请求体字节。双方用同一个密钥通过 Java 的 `Mac` 计算 HMAC-SHA256，发送方用 `X-Webhook-Signature` 传递 `sha256=` 加十六进制摘要。看到 Node 的 `createHmac('sha256', key)` 时，可以把 Java 的 `Mac.getInstance("HmacSHA256")` 当成对应入口。
+
+课堂载荷包含 `eventId`、本地工单号 `ticketId`、企业工单号 `externalId` 和 `decision`。示例中 `ticketId=WO-1001`，`externalId=INC-123`。用于去重的事件编号放在签名覆盖的正文里。这个载荷服务于局部实验，工作台的公共事件另有信封字段。接收方先对原始字节算签名，验证时间戳和摘要后才解析 JSON。缩进、换行和中文的 UTF-8 字节都参与计算。时间窗允许请求时间与接收时间相差最多 300 秒。HMAC 用来核对消息来源和完整性，传输保密还要用 HTTPS。
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Demo.java" region="发送原始字节" title="先签名，再发送同一份字节"
+```
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Demo.java" region="读取原始字节" title="读取请求体后交给接收端验签"
+```
+
+### 重投沿用原编号，局部失败交给退避
+
+如果本地审批已写入，返回的响应却没送到发送方，发送方只能继续重投。把事件号放入接收端的 `inbox` 表，并给它主键约束。接收端在一个事务里同时登记事件号和写入本地结果。如果业务写入失败，登记也随事务回滚，之后还能重新处理。原样重投返回 200 并保留原记录，同一个编号配不同正文返回 409。由于发送端每次重投重算时间戳与签名，时间窗口检查和事件去重各管一件事。
+
+| 投递结果 | outbox 记录 |
+| --- | --- |
+| 收到任一 2xx | 记 `sent`，停止自动发送 |
+| 第 1 次失败 | 保持 `pending`，5 秒后可再次发送 |
+| 第 2 次失败 | 保持 `pending`，10 秒后可再次发送 |
+| 第 3 次失败 | 转成 `dead_letter`，保留原正文和最后错误 |
+
+退避就是失败后等一段时间再试，避免调用方每次轮询都立即重发。课程一共最多尝试三次，后两次是自动重试。这里用一台串行投递器，把非 2xx 和网络异常统一作为失败。用假时钟推进秒数，运行示例无需真的等 15 秒。部署多台投递器时，需要先在数据库里原子领走待投递记录，或用租约协调各实例。死信后的人工重放与审计留到 [12.21](/stage-12/12-21-approval-replay/)。
+
+### 哪一步能一起回滚
+
+在仓库的 `projects/stage12/enterprise/src/main/java/mll/enterprise/` 里，对照下面三处实现。假设企业端已经创建了工单 `INC-123`，连接器却在写入待投递记录时退出。
+
+| 位置 | 已经保存了什么 | 恢复时做什么 |
+| --- | --- | --- |
+| `EnterpriseStore.reserve` | 在调用企业前保存原请求键、请求内容的指纹和事件编号 | 使用原键和原参数续办。企业端也用稳定的操作编号找回之前的审批 |
+| `EnterpriseStore.finish` | 企业编号和第一轮待投递记录在同一笔本地事务里提交 | 插入投递记录失败时，这笔事务里的编号更新也回滚。先前预留的事件编号仍在 |
+| `WebhookDispatcher.poll` | 已提交的待投递记录可以由投递器读取 | 按到期时间发送，收到回应后记下尝试结果。若回应丢失，接收端还要按事件编号去重 |
+
+本地事务只能撤销本地写入。即使两套系统都使用 SQLite，也不能靠连接器的 `rollback()` 撤销企业端的审批。
+
+## 动手写
+
+从仓库根目录开始。起始代码通过 **0/8 条**。Java 文件都在 `workspace/12.20/src/main/java/com/mll/outbox/`。Maven 负责加载 SQLite 驱动和 JSON 库，工具链用 Java 21。
+
+<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.20" />
+
+### 第 1 步：一起提交，在下一次轮询发送
+
+在 `Enterprise.java` 替换 `approve`。`Sqlite.write` 用 `?` 绑定参数并执行 SQL；两次调用都传同一个 `db`。在退出连接前提交，数据库异常时回滚并抛给调用者。
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step1/src/main/java/com/mll/outbox/Enterprise.java" region="同一事务入箱" title="替换 approve"
+```
+
+替换 `deliverNext`，在 `Pending` 记录定义前补上 `nextReady`。读到待投递行后先关闭数据库查询，再去发 HTTP。骨架里的 `recordAttempt` 已会把收到 2xx 的记录标为 `sent`，失败暂时保留 `pending`。
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step1/src/main/java/com/mll/outbox/Enterprise.java" region="独立投递" title="替换 deliverNext"
+```
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step1/src/main/java/com/mll/outbox/Enterprise.java" region="查找待投递" title="加入 nextReady"
+```
+
+<Command title="检查事务与独立投递" command="node packages/lesson-cli/bin/lesson.mjs test 12.20" />
+
+应通过 **3/8 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.20 --mine`，第一幕会显示企业决定与 `pending`，第二幕的本地写入仍是 0。判题使用返回 204 的假接收端，确认到期记录可成功投递。
+
+### 第 2 步：验签后写入，重投只确认一次
+
+在 `Webhook.java` 替换 `sign`，紧接着加入 `mac`。然后替换 `verify`。不要把 Java 读出来的 JSON 对象重新序列化后传给 `mac`。十六进制文本先解码成摘要字节，再通过 `MessageDigest.isEqual` 比较。
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Webhook.java" region="签名" title="替换 sign 并加入 mac"
+```
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Webhook.java" region="验签" title="替换 verify"
+```
+
+在 `Receiver.java` 替换 `receive`，在 `appliedCount` 上方补上 `applyOnce` 和 `sameBody`。用 `ON CONFLICT(event_id) DO NOTHING` 只忽略事件号唯一键冲突。插入行数是 1 才写业务表。是 0 就核对存下的原始正文，并用 200 或 409 回应。
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Receiver.java" region="接收入口" title="替换 receive"
+```
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Receiver.java" region="幂等消费" title="加入 applyOnce"
+```
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Receiver.java" region="核对重投内容" title="加入 sameBody"
+```
+
+<Command title="检查签名、拒绝无效请求和去重" command="node packages/lesson-cli/bin/lesson.mjs test 12.20" />
+
+应通过 **6/8 条**。再次用 `--mine` 运行，第二幕会显示两次投递后的本地写入次数都是 1，第二次投递收到确认后记为 `sent`。第三幕仍停在 `pending`。本步沿用下面的尝试记录逻辑，收到成功确认才更新 outbox。
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Enterprise.java" region="记录尝试" title="本步沿用的成功记录逻辑"
+```
+
+### 第 3 步：把尝试结果、下次时间与死信持久化
+
+在 `Enterprise.java` 替换 `recordAttempt`。传入的 `pending.attempts()` 是之前记录的次数，所以先加 1。退避从本次轮询的 `now` 起算。网络异常记为「网络请求失败」，保留 HTTP 失败码，例如 `HTTP 503`。成功或死信的记录不再安排下次投递。
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step3/src/main/java/com/mll/outbox/Enterprise.java" region="记录尝试" title="替换 recordAttempt"
+```
+
+<Command title="检查退避和死信" command="node packages/lesson-cli/bin/lesson.mjs test 12.20" />
+
+应通过 **8/8 条**。再次用 `--mine` 运行，第三幕显示 `dead_letter`、3 次尝试与最后的 HTTP 错误。
+
+## 常见错误
+
+### 审批已经批准，却再也找不到对应事件
+
+业务行先自动提交了，随后 outbox 插入触发冲突。关闭自动提交，把两次插入放在同一连接和事务里。判题会故意让第二次写入失败，再查审批表。
+
+### 原样请求能通过，正文改一处也能通过
+
+验签只比较了请求头，或者签名只包含时间戳。签名必须覆盖时间戳、点和收到的全部字节。判题会改变带签请求中的本地工单号，验证它没有写入本地结果。
+
+### 接收端重启后，同一个事件又写了一条审批
+
+用进程内的集合去重，重启时集合丢失。把事件号与本地结果一并持久化。判题会重开数据库，并用原编号、原正文和新签名继续发送。
+
+### 本地写入失败之后，下一次投递也写不进去了
+
+去重记录已提前提交，下一次投递误以为事件处理过。接收端要把去重记录和本地结果放进同一事务。判题先触发一次本地写入失败，再去掉故障重投。
+
+### 刚失败就重发，或三次尝试后还在打接收端
+
+轮询只检查了 `pending`，忽略了到期时间；或第三次失败后没改变状态。筛选时同时检查状态和时间。判题会在两次到期前及进入死信后再次轮询。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="审批和 outbox 使用同一事务。写完审批后，outbox 插入触发冲突。此时应该怎么处理？"
+  options={['回滚事务，保留提交前的数据库状态', '提交审批行，再异步排查事件冲突', '先发 HTTP，成功后补记 outbox', '把审批提交，然后等待本地上报状态']}
+  answer={1}
+  explanation="业务决定和待发事件要一起生效。先提交审批会留下没有投递记录的批准结果。"
+/>
+
+<Quiz
+  type="single"
+  question="企业库已提交，发送进程却在发 HTTP 之前退出了。重启后从哪找待发送的消息？"
+  options={['从接收端的本地审批表补读', '从企业库的 outbox 按到期时间找', '用最近一次 HTTP 返回码查日志', '从发件进程启动前的临时变量恢复']}
+  answer={2}
+  explanation="审批和 outbox 已经一起提交，所以记录在企业库里。接收端此时还没有收到事件。"
+/>
+
+<Quiz
+  type="single"
+  question="相同 JSON 里的缩进被修改了。想按发送时的协议计算签名，接收端应使用哪份数据？"
+  options={['解析后排序重新生成的正文', '解析后只保留工单编号的正文', 'HTTP 实际传来的原始字节', '按课程示例拼出的固定正文']}
+  answer={3}
+  explanation="本节的签名覆盖原始字节，缩进也参与计算。解析后再序列化可能把不同的字节变成同一个对象。"
+/>
+
+<Quiz
+  type="single"
+  question="本地审批已写入，但投递器没收到成功确认。过几秒之后再发应怎么处理？"
+  options={['换一个事件号，并沿用原时间戳', '保留事件号，跳过接收端验签', '换一个时间戳，并改成新的事件正文', '保留编号和正文，重算这次签名']}
+  answer={4}
+  explanation="重投仍代表同一个事件。新时间戳与新签名用于当前请求，接收端用已有编号和正文确认已经处理。"
+/>
+
+<Quiz
+  type="single"
+  question="第一次失败发生在第 20 秒，第二次在第 25 秒失败。第三次最早何时发送？"
+  options={['第 35 秒，从第二次失败等 10 秒', '第 30 秒，从第二次失败等 5 秒', '第 25 秒，到了第一次的重试时间', '第 40 秒，从首次失败等两轮各 10 秒']}
+  answer={1}
+  explanation="每次失败都从本次尝试重新起算。第一次等 5 秒，第二次等 10 秒，所以第三次最早在第 35 秒。"
+/>
+
+<Quiz
+  type="single"
+  question="第三次投递仍返回 503。企业审批已提交，接下来 outbox 应怎么更新？"
+  options={['保留 pending 并等待下一轮自动发送', '记录 dead_letter，保存最后失败原因', '标记 sent，等待本地自行同步审批', '撤销审批，再删除相关投递记录']}
+  answer={2}
+  explanation="三次失败后停止自动投递并保留现场，审批本身仍有效。撤销审批是另一项业务操作，与投递失败的处理分开。"
+/>
+
+## 练习
+
+修改 `Enterprise.java`、`Webhook.java` 和 `Receiver.java`。保留骨架给出的类型与公开方法签名。判题使用自己的工单号、事件号和临时数据库。
+
+- 提交审批时同时保存业务结果和待投递事件
+- outbox 写入失败时回滚同一次审批
+- 独立投递器只发送到期事件并在收到 2xx 后记为已发送
+- 用共享密钥为时间戳和原始请求体生成 HMAC 签名
+- 验签拒绝篡改、错误密钥和过期请求
+- 有效事件原样重投只写一次，同号异文返回冲突
+- 前两次失败按 5 秒和 10 秒退避，重试沿用原事件
+- 第三次失败进入死信并停止自动投递
+
+<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.20" />
+<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.20" />
+<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.20 --mine" />
+
+## 小结
+
+企业审批和待发事件一起提交，本地业务结果和接收记录一起提交。两笔事务之间由签名的 Webhook 连接。同一个事件可以投递多次，接收端只写入一次。多次投递失败时，outbox 保存重试进度和最后错误，第三次失败后进入死信。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: 'Java JDBC：Connection 的提交和回滚', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Connection.html' },
+  { title: 'Java：Mac 与 HmacSHA256', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/javax/crypto/Mac.html' },
+  { title: 'SQLite：UPSERT 与 ON CONFLICT', href: 'https://sqlite.org/lang_upsert.html' },
+  { title: 'Transactional outbox 模式', href: 'https://microservices.io/patterns/data/transactional-outbox.html' },
+]} />

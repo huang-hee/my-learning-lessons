@@ -1,0 +1,223 @@
+---
+lesson: '12.19'
+language: java
+goals:
+  - 说清工作台用户和 Java 连接器各用什么身份
+  - 写出按租户、主体和工作区检查权限的连接器
+  - 写出工单和 CRM 联系人的内外编号映射
+  - 判断何时复用已有映射，何时报告幂等冲突
+prerequisites:
+  - '9.20'
+  - '12.3'
+  - '12.8'
+  - '12.18'
+---
+
+## 为什么需要
+
+[12.18](/stage-12/12-18-task-observability/) 的任务中心已经能处理「上海住宿超标复核」，本地得到工单 `WO-1001`。公司还有自己的工单系统，给这张单分了 `INC-123`。如果重试后变成 `INC-124`，运营人员就得在两张单上分别解释那 30 元的差额。另一个同事在工作台点同一个操作时，也要重新检查他是否有权推送。
+
+这节用 Java 写一个连接器。它把工作台已准许的操作发给企业应用，再记下两个系统的编号关系。课堂模拟令牌服务、企业工单和 CRM，映射放在内存。在仓库根目录运行示例可以看到，每次调用的结果由实际的权限和映射代码决定。
+
+<Command title="运行 Java 连接器参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.19" />
+
+```text title="运行输出"
+第 1 幕　同事尝试推送工单
+结果=DENIED，企业调用=0
+第 2 幕　推送后从映射查企业编号
+WO-1001 → INC-123，结果=CREATED
+同事可见=false
+第 3 幕　同键重发与改动内容
+原请求=REPLAYED，改内容=CONFLICT，企业调用总数=1
+第 4 幕　同一连接器推送 CRM 联系人
+CONTACT-7 → CRM-124
+```
+
+## 原理
+
+### 工作台查小林的权限，企业接口识别连接器应用
+
+小林从工作台发起「上海住宿超标复核」。工作台沿用 [12.8](/stage-12/12-8-node-bff/) 的做法，从已验证的身份和业务记录取出租户、主体、工作区。连接器用这三项检查小林能否在这个工作区操作指定连接器和资源类型。当同租户的同事小王尝试推送，即使他知道工单编号，第一幕的调用次数仍是 0。课堂把可信上下文和已批准内容直接交给 Java 方法。接上 HTTP 时，用户输入只作业务参数，对应的可信身份由内部调用方提供并验证。
+
+企业工单系统还要知道是谁在调用它。[9.20](/stage-9/9-20-enterprise-integration/) 的授权码流程有用户参与。这里采用 OAuth 2.0 的客户端凭据许可。Java 服务端是能保护凭据的机密客户端，拿自己的注册凭据向授权服务器请求应用访问令牌，再凭令牌调用企业接口。应用令牌表明连接器获准做哪些事，小林的批准和操作资格由工作台与连接器单独判断。 [RFC 6749 §4.4](https://www.rfc-editor.org/rfc/rfc6749.html#section-4.4) · [RFC 9700 §4.15](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.15)
+
+<Figure
+  name="stage-12/12-19-enterprise-identity/enterprise-identity"
+  caption="图 1　从工作台归属到企业工单编号"
+  alt="Java 连接器先核对工作台用户的租户、主体、工作区和操作权限。已有映射且内容相同时复用，改动内容则报告冲突。需要首次写入时，Java 用当前租户登记的应用凭据获取访问令牌，调用企业工单系统，记录 WO-1001 与 INC-123 的对应关系。"
+/>
+
+### 应用凭据留在 Java，按当前租户和用途选取
+
+同一个连接器可以给不同公司安装。Java 使用 `(tenantId, connectorId)` 找本次安装的应用配置。缺配置就返回 `NOT_CONFIGURED`。给甲公司登记的应用身份，只用在甲公司的请求上。
+
+真实 OAuth 流程中，Java 向授权服务器的令牌端点发 POST 请求，认证客户端，并提交 `grant_type=client_credentials`。企业端配置允许的权限，课堂用 `issues:write` 和 `contacts:write` 模拟两种 scope。企业接口使用 Bearer 令牌时，Java 把它放进 `Authorization` 请求头，经 HTTPS 发送。scope 是授权服务器和企业 API 约定的操作范围。课内的 Java 类型 `Scope` 表示工作台归属，包含租户、主体和工作区。 [RFC 6749 §4.4.2](https://www.rfc-editor.org/rfc/rfc6749.html#section-4.4.2) · [RFC 6750 §2.1](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1)
+
+`Registration` 只保存应用 ID 和凭据引用。可以把凭据引用想成取钥匙的柜门编号。正式接入时，由服务端令牌客户端从密钥管理系统读取实际凭据，浏览器只接收业务结果，日志里也只记调用结果及关联编号。这个示例用 `TokenProvider` 和 `EnterpriseGateway` 注入模拟实现，可以用判题替身观察每次调用收到的应用配置、权限和参数。
+
+```java file="../../../../lessons/stage-12/12-19-enterprise-identity/solution/src/main/java/com/mll/lesson/App.java" region="应用凭据接口" title="令牌客户端和企业接口的课堂边界"
+```
+
+### 内外两个编号各有自己的归属
+
+`WO-1001` 属于本地任务系统，`INC-123` 属于企业工单系统。CRM 里的 `CRM-124` 又属于联系人资源。不能靠前缀拼出企业编号，因为它由企业接口返回。课堂按 `(Scope, connectorId, kind, localId)` 存映射。即使两个租户、本租户的两个工作区或两个连接器恰好用了相同本地编号，也有各自的记录。资源类型一起入键，工单和联系人也能各自用同一个短号。
+
+```java file="../../../../lessons/stage-12/12-19-enterprise-identity/solution/src/main/java/com/mll/lesson/App.java" region="归属与资源键" title="用记录类型保留键的每个字段"
+```
+
+Java 的 `record` 用来装这些字段，会自动生成按字段比较的 `equals` 和 `hashCode`。这里的字段是字符串、枚举或另一条记录，值相同就能查到同一个 `HashMap` 项。React 代码里如果把对象直接当 JavaScript `Map` 的键，即使字段相同，新对象和旧对象仍是不同的键。课堂查询先比较可信归属和当前授权，再查映射。无权读或记录缺失都返回空，由第三方调用者提交的完整映射键无法替它决定归属。
+
+### 同一个键绑定一份已批准内容
+
+沿用 [12.3](/stage-12/12-3-contracts-skeleton/) 的规则。先用键找记录，再核对内容。第一次推送创建外部工单并保存映射。原请求重放用原映射。标题或说明有改动时返回 `CONFLICT`，保留原记录，同时跳过取令牌和外部写入。需要修改已同步工单时，走企业系统的更新操作，单独定义更新的授权和幂等规则。
+
+课内用 Java 的 `synchronized` 保护同一个连接器实例。一个线程进入受保护的方法，第二个线程要等它释放锁。这样查旧记录和保存本次映射之间，不会再插进另一次建单。示例把模拟调用也覆盖在锁里。进程若在企业接口成功、保存本地映射前退出，或外部已成功却丢失响应，这把锁不能恢复记录。生产接入要结合企业 API 的幂等能力和持久化对账。12.20 会用事务和 outbox 持久化本地待发送记录，12.21 再处理外部审批状态、回放与审计。
+
+### 在工作台里追一次授权
+
+打开仓库的 `projects/stage12/enterprise/src/main/java/mll/enterprise/ExternalEnterpriseClient.java`，从 `connect` 跟到 `tokenFor` 和 `exchangeToken`。点击「连接演示企业」时，浏览器只向工作台提交工作区编号。Java 负责向本机模拟企业申请令牌。租户、主体和工作区是这家模拟企业约定的扩展字段，由服务端从已验证的身份中取得。
+
+再看 `create`。如果企业端明确告知令牌失效，连接器会重新取令牌，用同一份请求体再提交一次。这里有两个容易混淆的量。令牌证明这次调用有没有权限，允许过期和更换。请求体中的 `operationId` 帮企业端认出上一次操作，重试时要保持不变。
+
+## 动手写
+
+从仓库根目录运行命令。起始代码能运行，判题通过 **0/8 条**。三个步骤只改 `workspace/12.19/src/main/java/com/mll/lesson/App.java` 内的 `ConnectorService`。企业接口由示例和测试注入，不需要企业账号或额外进程。
+
+<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.19" />
+
+### 第 1 步：先查用户权限，再换应用令牌
+
+替换 `ConnectorService.link`。先用可信 `scope` 和请求中的连接器、资源类型构造 `Grant`。没有这一项就拒绝。通过后，再找同租户的连接器配置。用该配置和资源类型对应的 OAuth 权限取令牌，把返回的令牌和原内容交给企业接口。这一步把本地和企业编号放进返回结果，下一步再保存。
+
+```java file="../../../../lessons/stage-12/12-19-enterprise-identity/examples/steps/step1/src/main/java/com/mll/lesson/App.java" region="推送资源" title="替换 link，先授权再调用企业接口"
+```
+
+<Command title="检查授权、应用配置和令牌调用" command="node packages/lesson-cli/bin/lesson.mjs test 12.19" />
+
+应通过 **3/8 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.19 --mine`，第一幕显示 `DENIED` 和调用次数 0。第二幕已能返回 `CREATED`，查询仍显示「暂无映射」。
+
+### 第 2 步：保存映射，查询也检查归属
+
+先把 `link` 方法签名改成 `synchronized SyncResult link(Scope scope, Command command)`。找到构造 `Mapping mapping` 的一行，在紧接着的 `return` 前加入下面这句。先把返回的映射存起来，再把结果交给调用者。
+
+```java file="../../../../lessons/stage-12/12-19-enterprise-identity/examples/steps/step2/src/main/java/com/mll/lesson/App.java" region="保存映射" title="将映射存入 mappings"
+```
+
+再替换 `find`。用同一把对象锁读映射。先比较请求者与键的归属，再验连接器、资源类型的权限。两项都通过时才查表。Java 的 `Optional` 显式区分有值和空值，避免让调用者猜 `null` 的含义。
+
+```java file="../../../../lessons/stage-12/12-19-enterprise-identity/examples/steps/step2/src/main/java/com/mll/lesson/App.java" region="查询映射" title="替换 find，按可信归属读映射"
+```
+
+<Command title="检查映射写入和读取隔离" command="node packages/lesson-cli/bin/lesson.mjs test 12.19" />
+
+应通过 **6/8 条**。`--mine` 的第二幕能查到 `INC-123`，同事仍然读不到。第三幕会再写两次企业工单。最后一步处理重复写入。
+
+### 第 3 步：有映射就先核对已批准内容
+
+再次替换 `link`。把查旧映射和比较内容放在授权与配置检查之后、请求令牌之前。记录存在时只返回重放或冲突。没有记录时才继续走原先的写入路径。查旧、写外部和存映射都在第 2 步保护的临界区里，也就是同一时间只有一个线程能执行的代码段。
+
+```java file="../../../../lessons/stage-12/12-19-enterprise-identity/examples/steps/step3/src/main/java/com/mll/lesson/App.java" region="推送资源" title="替换 link，同键同内容重放，同键异内容拒绝"
+```
+
+<Command title="检查并发重放和幂等冲突" command="node packages/lesson-cli/bin/lesson.mjs test 12.19" />
+
+应通过 **8/8 条**。`--mine` 的第三幕显示 `REPLAYED` 和 `CONFLICT`，此时企业调用总数仍为 1。第四幕用单独的资源类型和本地编号得到自己的 CRM 映射。
+
+## 常见错误
+
+### 同事推送时企业接口也收到请求
+
+把应用配置可用当成同事有权限，或先请求令牌再检查归属。将用户授权检查放在外部调用前。判题分别改变租户、主体和工作区，也会切换连接器及资源类型，确认两种外部调用的次数都为 0。
+
+### 给另一个租户选中了同名连接器的应用配置
+
+只用连接器编号查配置，两个租户会共用同一个入口。用可信租户和连接器编号组成配置键。判题让已授权但还没安装该连接器的租户发起推送，核对结果是 `NOT_CONFIGURED`。
+
+### CRM 联系人的查询结果成了工单编号
+
+两类资源使用了同一个本地编号，只以本地编号查表就会串记录。读写统一使用完整键。判题让工单、联系人和另一个连接器使用相同本地编号，再分别读出三条映射。
+
+### 重发同一张工单又取一次令牌
+
+把重复判断放到了企业调用之后，或者查旧到建单之间允许另一个线程插入。先查已授权的映射，再决定是否需要外部写入。判题同时发出两个内容相同的请求，并数取令牌和企业调用的次数。
+
+### 改了说明，接口却返回原工单和成功
+
+只比较键时看不出请求内容已经改动。找到键后比较保存的标题和说明，有差异就报告冲突。判题分别替换标题和说明，核对原映射和调用次数。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="小王在工作台点了推送。Java 能拿到企业应用令牌，但小王没有这次操作的授权。该怎么做？"
+  options={['使用应用令牌推送，再给审批人发通知', '拒绝推送，保留零企业调用', '用小王的工作台会话请求企业系统', '等企业接口报错，再把操作标成已拒绝']}
+  answer={2}
+  explanation="应用令牌代表企业应用的访问权限。小王是否获准推送要由工作台归属和连接器权限判断。先推送再通知时，企业系统已经产生副作用。"
+/>
+
+<Quiz
+  type="single"
+  question="甲、乙两家公司都安装了 incidents 连接器。乙发起推送时，Java 应从哪里选择应用配置？"
+  options={['沿用甲上一次推送时使用的配置', '让浏览器选择并上传应用凭据', '从工单说明里解析企业应用编号', '按可信租户和连接器查配置']}
+  answer={4}
+  explanation="一条安装记录绑定租户和连接器。两个租户同名时，只用连接器编号会不小心选到另一个租户的配置。"
+/>
+
+<Quiz
+  type="single"
+  question="同一租户下，小林在上海工作区建了一张工单。北京工作区也有本地编号 WO-1001，应如何查映射？"
+  options={['用各自完整归属键查不同记录', '先查本地短号，再沿用第一个结果', '只按小林的主体编号查询最近记录', '用浏览器的请求时间选较新的映射']}
+  answer={1}
+  explanation="工作区是归属键的一项。本地编号相同也会查两个位置，只按主体编号仍会把小林的两个工作区混在一起。"
+/>
+
+<Quiz
+  type="single"
+  question="已保存 WO-1001 → INC-123。以相同归属和内容重发，请求应得到什么？"
+  options={['再次调用企业接口并等待它返回新编号', '读取原记录后重新获取一个应用令牌', '复用 INC-123 的映射', '让上游换一个工作区编号后重新发起']}
+  answer={3}
+  explanation="键与内容都相同，重放直接复用映射。取令牌只服务于外部访问，读取本地已保存的映射用不到它。"
+/>
+
+<Quiz
+  type="single"
+  question="WO-1001 已经映射到 INC-123，同一个键又带来一份改过的说明。连接器应如何响应？"
+  options={['报告冲突并保留原映射', '覆盖本地说明并返回原企业编号', '提交新的工单后覆盖原来的映射', '复用原映射并把这次请求记为成功']}
+  answer={1}
+  explanation="同一创建键绑定原来批准的内容。内容变化说明它是一份不同的请求。若直接返回成功，调用方会误以为外部工单也更新了。"
+/>
+
+<Quiz
+  type="single"
+  question="企业接口建单成功后，Java 进程在保存本地映射前退出。重启后靠什么才能查清这次写入？"
+  options={['原进程的对象锁会恢复旧映射', '让浏览器用相同的批准参数重新发起请求', '先换个工单编号，再向企业系统写入', '用持久化记录和企业端幂等或对账']}
+  answer={4}
+  explanation="内存映射和锁随进程退出而丢失。把发送意图落到持久化记录，再依靠企业端的幂等或查单能力，才能确认有无外部副作用。"
+/>
+
+## 练习
+
+- 用当前租户的连接器凭据获取令牌再调用企业系统
+- 用户没有该连接器的操作权限时不取令牌也不调企业系统
+- 已获授权但当前租户没配置连接器时停止推送
+- 成功推送后按本地工单找回企业工单编号
+- 本地编号相同的不同资源类型和连接器各自保留映射
+- 查询映射时隔离租户主体和工作区
+- 同键同内容重复推送只调用一次企业系统
+- 同键改动内容时返回冲突并保留原映射
+
+<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.19" />
+<Command title="运行判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.19" />
+<Command title="运行你的示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.19 --mine" />
+
+## 小结
+
+- 工作台以租户、主体、工作区和操作权限决定谁可以推送。Java 以当前租户登记的应用凭据获得企业 API 的访问权限。
+- 用完整归属、连接器、资源类型和本地编号保存映射，外部编号来自企业接口。
+- 同键同内容重放保存结果。同键异内容报告冲突。跨进程恢复需要持久化记录和企业端配合。
+
+## 延伸阅读
+
+- [RFC 6749 §4.4：OAuth 2.0 客户端凭据许可](https://www.rfc-editor.org/rfc/rfc6749.html#section-4.4)
+- [RFC 9700 §2.3：限制访问令牌权限](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.3)
+- [RFC 6750 §2.1：使用 Bearer 请求头](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1)

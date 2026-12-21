@@ -1,4 +1,7 @@
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::{
+    body::Bytes,
+    http::{HeaderMap, Method, StatusCode, header},
+};
 use reqwest::{Client, Url, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -77,6 +80,13 @@ pub enum PolicyError {
     RateLimited(u64),
     Unavailable,
     Timeout,
+}
+
+pub enum WebhookVerificationError {
+    InvalidSignature,
+    Replay,
+    BodyTooLarge,
+    Policy(PolicyError),
 }
 
 impl PolicyClient {
@@ -169,6 +179,54 @@ impl PolicyClient {
                 PolicyError::RateLimited(result.retry_after_seconds.unwrap_or(1)),
             ),
             _ => Err(PolicyError::Unavailable),
+        }
+    }
+
+    pub async fn verify_webhook(
+        &self,
+        request_id: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+    ) -> Result<(), WebhookVerificationError> {
+        use WebhookVerificationError as Error;
+
+        let verify_url = self
+            .url
+            .as_ref()
+            .ok_or(Error::Policy(PolicyError::Unavailable))?;
+        let mut verify_url = verify_url.clone();
+        verify_url.set_path("/internal/webhook/verify");
+        verify_url.set_query(None);
+        verify_url.set_fragment(None);
+
+        let mut request = self
+            .client
+            .post(verify_url)
+            .header("x-request-id", request_id)
+            .body(body);
+        for name in ["x-webhook-timestamp", "x-webhook-signature"] {
+            let value = header_value(headers, header::HeaderName::from_static(name))
+                .map_err(|_| Error::InvalidSignature)?
+                .ok_or(Error::InvalidSignature)?;
+            request = request.header(name, value);
+        }
+        let _permit = self
+            .in_flight
+            .try_acquire()
+            .map_err(|_| Error::Policy(PolicyError::Unavailable))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| Error::Policy(map_transport_error(error)))?;
+        match response.status() {
+            StatusCode::OK => Ok(()),
+            StatusCode::UNAUTHORIZED => Err(Error::InvalidSignature),
+            StatusCode::CONFLICT => Err(Error::Replay),
+            StatusCode::PAYLOAD_TOO_LARGE => Err(Error::BodyTooLarge),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
+                Err(Error::Policy(PolicyError::Timeout))
+            }
+            _ => Err(Error::Policy(PolicyError::Unavailable)),
         }
     }
 }

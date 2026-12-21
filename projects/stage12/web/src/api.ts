@@ -1,4 +1,11 @@
 import type {
+  Stage12EnterpriseConnectResponse,
+  Stage12EnterpriseConnector,
+  Stage12EnterpriseCreateRequest,
+  Stage12EnterpriseOverview,
+  Stage12EnterpriseReceipt,
+  Stage12EnterpriseReplayRequest,
+  Stage12EnterpriseResponse,
   Stage12ErrorCode,
   Stage12ErrorResponse,
   Stage12EventEnvelope,
@@ -137,6 +144,26 @@ export interface TaskApi {
   listTaskEvents(runId: string, after: number, signal?: AbortSignal): Promise<Stage12TaskEvent[]>;
 }
 
+export interface EnterpriseApi {
+  getEnterprise(workspaceId: string, signal?: AbortSignal): Promise<Stage12EnterpriseOverview>;
+  connectEnterprise(
+    workspaceId: string,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<Stage12EnterpriseConnector>;
+  createEnterpriseReceipt(
+    body: Stage12EnterpriseCreateRequest,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<Stage12EnterpriseReceipt>;
+  replayEnterpriseReceipt(
+    eventId: string,
+    body: Stage12EnterpriseReplayRequest,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<Stage12EnterpriseReceipt>;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: Stage12ErrorCode;
@@ -192,6 +219,7 @@ function runPath(runId: string): string {
 
 const knowledgePath = '/v1/knowledge';
 const tasksPath = '/v1/tasks';
+const enterprisePath = '/v1/enterprise';
 
 function taskPath(runId: string): string {
   return `${tasksPath}/${encodeURIComponent(runId)}`;
@@ -204,7 +232,7 @@ function documentPath(sourceId: string): string {
 export function createApi(
   token: string,
   fetcher: typeof fetch = fetch,
-): WorkbenchApi & KnowledgeApi & TaskApi {
+): WorkbenchApi & KnowledgeApi & TaskApi & EnterpriseApi {
   async function request<T>(
     path: string,
     signal?: AbortSignal,
@@ -377,6 +405,37 @@ export function createApi(
       return (
         await request<Stage12TaskEventsResponse>(`${taskPath(runId)}/events?${query}`, signal)
       ).events;
+    },
+    getEnterprise(workspaceId, signal) {
+      const query = new URLSearchParams({ workspaceId });
+      return request(`${enterprisePath}?${query}`, signal);
+    },
+    async connectEnterprise(workspaceId, key, signal) {
+      return (
+        await post<Stage12EnterpriseConnectResponse>(
+          `${enterprisePath}/connect`,
+          { workspaceId },
+          signal,
+          { 'Idempotency-Key': key },
+        )
+      ).connector;
+    },
+    async createEnterpriseReceipt(body, key, signal) {
+      return (
+        await post<Stage12EnterpriseResponse>(`${enterprisePath}/receipts`, body, signal, {
+          'Idempotency-Key': key,
+        })
+      ).receipt;
+    },
+    async replayEnterpriseReceipt(eventId, body, key, signal) {
+      return (
+        await post<Stage12EnterpriseResponse>(
+          `${enterprisePath}/receipts/${encodeURIComponent(eventId)}/replay`,
+          body,
+          signal,
+          { 'Idempotency-Key': key },
+        )
+      ).receipt;
     },
   };
 }

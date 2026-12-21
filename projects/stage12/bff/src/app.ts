@@ -2,6 +2,9 @@ import type { Stage12EventEnvelope, Stage12RequestContext } from '@mll/contracts
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { AgentError, MAX_EVENT_BATCH_SIZE, type AgentClient } from './agent.ts';
+import { enterpriseWebhookPath } from './enterprise-protocol.ts';
+import { receiveEnterpriseWebhook, routeEnterprise } from './enterprise-routes.ts';
+import type { EnterpriseApi } from './enterprise.ts';
 import { BffError, invalid, notFound, sendError, sendJson } from './errors.ts';
 import {
   createInternalVerifier,
@@ -13,7 +16,15 @@ import { decodeStoredPlan, encodePlan, KNOWLEDGE_MARKER, MAX_RUN_INPUT } from '.
 import { knowledgeSelection, routeKnowledge } from './knowledge-routes.ts';
 import { knowledgeUnavailable, type KnowledgeApi } from './knowledge.ts';
 import { createRealtimeBridge, RealtimeError } from './realtime.ts';
-import { hasFields, idValue, queryId, readBody, stringValue } from './request.ts';
+import {
+  hasFields,
+  idValue,
+  isId,
+  queryId,
+  readBody,
+  readIdempotencyKey,
+  stringValue,
+} from './request.ts';
 import { Store, terminal, type Run, type RunRecord, type SessionRecord } from './store.ts';
 import { TASK_MARKER } from './task-protocol.ts';
 import { routeTasks } from './task-routes.ts';
@@ -29,6 +40,7 @@ interface BffOptions {
   agent: AgentClient;
   knowledge?: KnowledgeApi;
   runner?: RunnerApi;
+  enterprise?: EnterpriseApi;
   realtimeUrl: string;
   apiKey: string;
   allowedOrigins: string[];
@@ -185,6 +197,16 @@ export function createBffApp(options: BffOptions) {
       }
 
       if (!verifyInternal(request)) throw new BffError(401, 'unauthorized', '缺少有效的 Edge 凭据');
+      if (method === 'POST' && path === enterpriseWebhookPath) {
+        const edgeRequestId = readSingleHeader(request, 'x-request-id');
+        if (readSingleHeader(request, 'x-enterprise-verified') !== '1' || !isId(edgeRequestId)) {
+          throw new BffError(401, 'unauthorized', '缺少有效的 Edge 回执验证上下文');
+        }
+        requestId = edgeRequestId;
+        await receiveEnterpriseWebhook(request, response, store, requestId);
+        return;
+      }
+
       const { context, encoded: edgeContext } = readEdgeContext(request);
       requestId = context.requestId;
 
@@ -224,6 +246,19 @@ export function createBffApp(options: BffOptions) {
         return;
       }
 
+      if (path === '/v1/enterprise' || path.startsWith('/v1/enterprise/')) {
+        await routeEnterprise({
+          request,
+          response,
+          url,
+          context,
+          edgeContext,
+          store,
+          enterprise: options.enterprise,
+        });
+        return;
+      }
+
       if (path.startsWith('/v1/knowledge/')) {
         await routeKnowledge({
           url,
@@ -248,13 +283,7 @@ export function createBffApp(options: BffOptions) {
 
       if (method === 'POST' && path === '/v1/runs') {
         requireScope(context, 'runs:write');
-        const key = readSingleHeader(request, 'idempotency-key');
-        if (key === undefined || !/^[\x20-\x7e]{1,255}$/.test(key) || key.trim() === '') {
-          throw invalid('Idempotency-Key');
-        }
-        if (context.idempotencyKey !== undefined && context.idempotencyKey !== key) {
-          throw invalid('Idempotency-Key');
-        }
+        const key = readIdempotencyKey(request, context);
         const body = await readBody(request);
         const isKnowledgeRun = Object.hasOwn(body, 'knowledge');
         if (isKnowledgeRun) requireScope(context, 'runs:read');

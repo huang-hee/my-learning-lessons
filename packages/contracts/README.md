@@ -1,17 +1,17 @@
 # Stage 12 公共契约
 
-工作台通过 Rust Edge 访问工作区、会话、知识库、运行、审批、工单任务和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
+工作台通过 Rust Edge 访问工作区、会话、知识库、运行、审批、工单任务、企业集成和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
 
 | 文件 | 用途 |
 | --- | --- |
 | [`openapi.yaml`](./openapi.yaml) | 对外 HTTP 路径、权限、状态码、响应头、响应体和 WebSocket 握手 |
-| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录、知识文档、运行计划和工单任务 |
+| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录、知识文档、运行计划、工单任务和企业集成 |
 | [`src/index.ts`](./src/index.ts) | `@mll/contracts` 对应的 TypeScript 静态类型 |
 | [实时网关帧 Schema](../../projects/realtime-gateway/spec/schemas/) | WebSocket 的客户端和服务端消息，以及复用的换票响应 |
 
 ## HTTP 接口
 
-业务接口在 Edge 配置 BFF 后可用。带 Bearer 凭据调用 HTTP 接口，凭据可为 API Key 或 JWT。普通课程 API Key 具备只读权限。课程启动脚本生成有写权限的演示凭据，JWT 根据其 scopes 校验。WebSocket 握手使用换取的短票。
+业务接口在 Edge 配置 BFF 后可用。带 Bearer 凭据调用工作台业务接口，凭据可为 API Key 或 JWT。普通课程 API Key 具备只读权限。课程启动脚本生成有写权限的演示凭据，JWT 根据其 scopes 校验。WebSocket 握手使用换取的短票。企业连接器使用专用签名 Webhook。
 
 | 权限 | 端点 | 成功响应 |
 | --- | --- | --- |
@@ -96,6 +96,30 @@ Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjec
 
 任务接口的 JSON 示例见 [OpenAPI](./openapi.yaml)，运行时校验可使用 [任务 Schema](./src/schemas/task.schema.json) 的 `CreateRequest`、`TaskResponse`、`ListResponse` 和 `EventsResponse` 等定义。任务的归属、状态转换、排序和连续序号由服务端保证。
 
+## 企业连接器与审批回执
+
+业务接口均需要 `runs:read`，写接口还需要 `runs:write` 和合法的 `Idempotency-Key`。回执归属于当前租户、主体和工作区。读取不存在的资源和越权资源均返回 `404 not_found`。企业集成接口的请求体上限为 16 KiB。
+
+| 端点 | 请求及成功响应 |
+| --- | --- |
+| `GET /v1/enterprise?workspaceId=…` | `200 { connector, receipts, canWrite, canReplay }`，未连接时 `connector` 为 `null`，回执按创建时间从新到旧 |
+| `POST /v1/enterprise/connect` | 发送 `{ workspaceId }`，得到 `200 { connector }`。已连接时返回原连接 |
+| `POST /v1/enterprise/receipts` | 发送 `{ workspaceId, runId, decision, scenario }`，新建为 `201 { receipt }`，同键同参重试为 `200 { receipt }` |
+| `POST /v1/enterprise/receipts/{eventId}/replay` | 还需要 `approvals:write`。发送 `{ workspaceId, deliveryId }`，得到 `200 { receipt }` |
+| `POST /v1/webhooks/enterprise` | 连接器签名投递审批事件，得到 `200 { duplicate }` |
+
+- 连接「华东审批中心」后，连接器在 Java 服务内使用模拟企业授权。工作台可传 `runId: null` 使用示例工单 `WO-1001`，或指定本工作区已成功并拥有 `ticketId` 的任务。BFF 根据任务记录填入工单 ID 和标题。同一个真实工单只能创建一个企业回执。
+- 回执的 `decision` 为企业系统的 `APPROVED` 或 `REJECTED`，`localStatus` 为工作台的 `pending`、`approved` 或 `rejected`。投递状态为 `pending`、`retry_wait`、`delivered` 或 `dead_letter`。轮次从 1 开始，每轮内的尝试也从 1 开始。断线等未收到 HTTP 响应的尝试记为 `httpStatus: 0`。
+- `scenario` 可取 `normal`、`fail_once` 或 `always_fail`。后两种分别模拟首轮首次接收失败和首轮持续接收失败。模拟失败返回 `503 upstream_unavailable`，中文消息为「工作台暂时无法接收回执」。首轮持续失败在三次尝试后进入死信。用当前死信的 `deliveryId` 重放时沿用 `eventId` 并生成新的 `deliveryId`，旧轮次及其尝试保留。
+- 用原幂等键和参数恢复写请求。已用键的参数发生变化时返回 `409 idempotency_conflict`。未连接、工单尚未写成、工单已有回执、重放过期轮次或当前轮次未进入死信时返回 `409 invalid_request`。
+- `traceId` 关联同一回执的整条链路。每轮的 `requestId` 关联触发该轮的业务请求，每条审计的 `requestId` 关联该次传入的 Webhook。轮次、尝试、审计各自按时间从旧到新排序。
+
+连接器发送 `Content-Type: application/json`。将无前导零的十进制 Unix 秒写入 `X-Webhook-Timestamp`，以 UTF-8 文本密钥对「时间戳文本 + 一个 ASCII 点号 + 原始请求体字节」计算 HMAC-SHA256，再将 64 位十六进制摘要以 `sha256=` 为前缀写入 `X-Webhook-Signature`。Edge 通过策略边车校验原始字节、签名和 300 秒时间窗口，分配本次入站请求号并转发。每次投递生成新 `nonce`，使自动重试和重放使用新签名。
+
+重复发送原签名得到 `409 invalid_request`，签名无效或超过时间窗口得到 `401 unauthorized`。事件已成功消费时，重新签名并发送相同业务事件会得到 `200 { "duplicate": true }`。首次成功消费会原子写入本地结果、消费记录与审计，并返回 `200 { "duplicate": false }`。相同 `eventId` 的业务字段发生变化时返回 `409 invalid_request`。
+
+[企业 Schema](./src/schemas/enterprise.schema.json) 提供业务表单、回执和 Webhook 的字段约束。单独加载时一并注册 [任务 Schema](./src/schemas/task.schema.json)，其中定义了共用的安全标识、UTC 时间和追踪 ID。
+
 ## 历史与实时订阅
 
 1. 调用历史接口，省略 `after` 时从 0 开始。每页最多返回 200 条事件，只返回 `seq > after` 的记录。把已处理的最后一条 `seq` 用在下一次请求里。空数组表示当前没有更多事件。
@@ -117,5 +141,5 @@ HTTP 历史使用 `Stage12EventEnvelope`，投影上游的 `type`、`seq`、`at`
 - TypeScript 客户端可从 `@mll/contracts` 导入公共类型。用 OpenAPI 中的接口 Schema 对照字段，接收外部 JSON 时另外做运行时校验。
 - Rust、Node、Python、Go 和 Java 都从同一份 OpenAPI 3.1 读取 HTTP 定义。按响应状态和媒体类型取 Schema，用支持 Draft 2020-12 的校验器检查实际 JSON。把 `seq`、`lastSeq` 和 `after` 作为整数处理，最大值为 `9007199254740991`。
 - 从 `openapi.yaml` 的文件位置解析相对 `$ref`。单独分发规格时，可保留 `packages/contracts/` 与 `projects/realtime-gateway/spec/schemas/` 的相对目录，或先用 OpenAPI 3.1 工具打包引用。单独加载 JSON Schema 时可以按 `$id` 注册本地文件。
-- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 的知识和任务接口示例、引用区间以及请求和响应的字段约束。
+- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 的知识、任务和企业接口示例，以及请求和响应的字段约束。
 - 可用 [工作台联调脚本](../../projects/stage12/check-workbench.mjs) 观察实际 HTTP 响应、票据和订阅帧。

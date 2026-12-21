@@ -77,6 +77,9 @@ Edge 仅在策略允许且审计上下文与请求一致时返回成功。`POLIC
 | `POST /v1/tasks`、`POST /v1/tasks/{runId}/retry` | `runs.create` | `runs:read`、`runs:write` |
 | `POST /v1/tasks/{runId}/cancel` | `runs.cancel` | `runs:read`、`runs:write` |
 | `POST /v1/tasks/{runId}/decision` | `approvals.decide` | `runs:read`、`approvals:write` |
+| `GET /v1/enterprise?workspaceId=…` | `runs.read` | `runs:read` |
+| `POST /v1/enterprise/connect`、`POST /v1/enterprise/receipts` | `runs.create` | `runs:read`、`runs:write` |
+| `POST /v1/enterprise/receipts/{eventId}/replay` | `approvals.decide` | `runs:read`、`runs:write`、`approvals:write` |
 
 HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Key`、`Origin`、`traceparent`。Edge 从已验证身份构建 `Stage12RequestContext`，用无填充的 base64url 写入 `x-edge-context`，并以 `x-edge-token` 携带内部凭据。客户端提供的身份头和内部凭据头均不参与转发。创建运行、创建任务和重新执行任务时必须提供一个 `Idempotency-Key`，最长 255 个字符，只允许空格和 ASCII 可见字符，且至少包含一个可见字符。Edge 在编码上下文前校验收到的键，创建运行的必填校验与幂等处理由 BFF 执行。
 
@@ -84,6 +87,14 @@ HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Ke
 
 Edge 将任务请求转发给 BFF，由 BFF 检查工作区及任务归属、处理审批与调度 Go 执行器。Edge 将详情、事件及操作路径中的 `runId` 写入可信上下文。`runId` 使用与 `sourceId` 相同的路径字符规则。任务的 `traceId` 由 BFF 从有效的 `traceparent` 提取，无有效值时生成。BFF 的任务错误按原 HTTP 状态与工作台错误信封返回，Edge 自身的鉴权、方法校验、策略或转发错误使用同一错误信封。
 
-Edge 限制知识库路由的实际请求体为 64 KiB，其余业务 HTTP 路由为 1 MiB，含分块上传，读取时限 5 秒。转发到 BFF 的 HTTP 请求与 WS 握手时限为 15 秒，HTTP 响应体上限 8 MiB。策略限流沿用预览接口的 429 和 `Retry-After`。
+企业业务写入要求 `Idempotency-Key`。重放路径的 `eventId` 使用与 `sourceId` 相同的路径字符规则。工作区和企业回执的归属由 BFF 核对。
+
+Edge 限制知识库路由的实际请求体为 64 KiB、企业业务与企业 Webhook 为 16 KiB、其余业务 HTTP 路由为 1 MiB。限制覆盖分块上传，读取时限为 5 秒。转发到 BFF 的 HTTP 请求与 WS 握手时限为 15 秒，HTTP 响应体上限 8 MiB。策略限流沿用预览接口的 429 和 `Retry-After`。
 
 WS 客户端先用 Bearer 凭据换短票，再发送带票据查询和 Origin 的 HTTP/1.1 升级请求。Edge 重建内部凭据，BFF 检查票据、Origin 与订阅权限。BFF 接受升级后，Edge 双向透传实时连接。
+
+## 企业 Webhook
+
+企业服务使用 `POST /v1/webhooks/enterprise`，以 `application/json` 发送原始请求体。该入口使用 `x-webhook-timestamp` 和 `x-webhook-signature` 鉴权，验签请求发往 `POLICY_URL` 同一服务的 `/internal/webhook/verify`。时间窗口、签名和签名重放规则见 [Policy Sidecar](../../edge-policy-rust/README.md#webhook-验签)。
+
+验签通过后，Edge 只向配置的 BFF 同一路径转发原始请求体，随请求生成新的 `x-request-id`，附上内部 `x-edge-token` 和 `x-enterprise-verified: 1`。这两个头由 Edge 设置，企业入口拒绝客户端传入。BFF 校验可信凭据并处理具体的回执及事件幂等。无效签名返回 401，已使用的签名返回 409，策略服务不可用返回 503。

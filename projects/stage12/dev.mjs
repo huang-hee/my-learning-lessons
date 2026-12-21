@@ -16,7 +16,7 @@ try {
   }
   const port = configuredPort || (await freePort());
 
-  console.log('正在构建 Rust 网关、策略边车和 Go 执行器，启动工作台及本机服务');
+  console.log('正在构建 Rust 网关、策略边车、Go 执行器和 Java 企业连接器，启动工作台');
   stack = await startStack(signal, { origin: `http://127.0.0.1:${port}` });
   web = await startWeb(stack.address, port, signal);
   signal.throwIfAborted();

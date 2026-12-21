@@ -9,6 +9,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AgentRun } from './agent.ts';
+import { EnterpriseStore } from './enterprise-store.ts';
 import { BffError } from './errors.ts';
 import { TaskStore } from './task-store.ts';
 
@@ -110,6 +111,7 @@ const schema = `
 export class Store {
   readonly #db: DatabaseSync;
   readonly tasks: TaskStore;
+  readonly enterprise: EnterpriseStore;
 
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -137,6 +139,7 @@ export class Store {
         }
       });
       this.tasks = new TaskStore(this.#db);
+      this.enterprise = new EnterpriseStore(this.#db);
     } catch (error) {
       this.#db.close();
       throw error;
@@ -164,7 +167,10 @@ export class Store {
     return select.get(tenantId, subjectId) as unknown as Workspace;
   }
 
-  ownsWorkspace(context: Stage12RequestContext, id: string): boolean {
+  ownsWorkspace(
+    context: Pick<Stage12RequestContext, 'tenantId' | 'subjectId'>,
+    id: string,
+  ): boolean {
     return (
       this.#db
         .prepare('SELECT 1 FROM workspaces WHERE id = ? AND tenant_id = ? AND subject_id = ?')

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { enterpriseMatrix } from './check-enterprise-workbench.mjs';
 import { taskMatrix } from './check-task-workbench.mjs';
 import { freePort, startStack } from './stack.mjs';
 
@@ -737,13 +738,17 @@ async function writeReport() {
 
 try {
   if (
-    await check('启动工作台、Python 知识服务、Go 执行器和两个 Redis 实时网关实例', async () => {
-      stack = await startStack(signal, { origin, distributed: true });
-    })
+    await check(
+      '启动工作台、Python 知识服务、Go 执行器、Java 企业连接器和两个 Redis 实时网关实例',
+      async () => {
+        stack = await startStack(signal, { origin, distributed: true });
+      },
+    )
   ) {
     await matrix();
     await knowledgeMatrix();
     await taskMatrix({ check, request, waitFor, workspaceIdFor, createSession, stack, signal });
+    await enterpriseMatrix({ check, request, waitFor, workspaceIdFor, stack, signal });
   }
 } finally {
   try {

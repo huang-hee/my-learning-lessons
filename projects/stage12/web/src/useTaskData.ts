@@ -55,7 +55,7 @@ function currentTasks(tasks: Map<string, TaskSnapshot>) {
     .sort((a, b) => timestampKey(b.createdAt).localeCompare(timestampKey(a.createdAt)));
 }
 
-function retryDelay(error: unknown) {
+export function retryDelay(error: unknown) {
   if (!(error instanceof ApiError)) return 5000;
   if (error.status === 429) return Math.max(1000, (error.retryAfterSeconds ?? 1) * 1000);
   return error.retryable ? 5000 : undefined;
@@ -84,7 +84,10 @@ export function taskEventCursor(events: Stage12TaskEvent[]) {
   return cursor;
 }
 
-function usePolling(load: (signal: AbortSignal) => Promise<number | undefined>, enabled: boolean) {
+export function usePolling(
+  load: (signal: AbortSignal) => Promise<number | undefined>,
+  enabled: boolean,
+) {
   const [generation, setGeneration] = useState(0);
   const refresh = useCallback(() => setGeneration((current) => current + 1), []);
 

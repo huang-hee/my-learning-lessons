@@ -13,6 +13,7 @@ use reqwest::{Client, RequestBuilder, Url, redirect};
 use crate::{config::BffConfig, policy::EdgeContext};
 
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+pub const ENTERPRISE_WEBHOOK_PATH: &str = "/v1/webhooks/enterprise";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
@@ -89,6 +90,23 @@ impl BffClient {
             }
         }
         let response = request.send().await.map_err(map_transport_error)?;
+        forward_response(response).await
+    }
+
+    pub async fn forward_enterprise_webhook(
+        &self,
+        request_id: &str,
+        body: Bytes,
+    ) -> Result<Response, BffError> {
+        let uri = Uri::from_static(ENTERPRISE_WEBHOOK_PATH);
+        let response = self
+            .request(Method::POST, &uri, request_id)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-enterprise-verified", "1")
+            .body(body)
+            .send()
+            .await
+            .map_err(map_transport_error)?;
         forward_response(response).await
     }
 

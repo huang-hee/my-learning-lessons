@@ -141,7 +141,10 @@ export class TaskStore {
     return row && decode(row);
   }
 
-  find(context: Stage12RequestContext, runId: string): TaskRecord | undefined {
+  find(
+    context: Pick<Stage12RequestContext, 'tenantId' | 'subjectId'>,
+    runId: string,
+  ): TaskRecord | undefined {
     const row = this.#db
       .prepare(
         `SELECT r.state FROM task_requests r JOIN workspaces w ON w.id = r.workspace_id

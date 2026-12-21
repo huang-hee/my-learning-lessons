@@ -32,6 +32,8 @@ node projects/stage12/bff/src/main.ts
 | `ALLOWED_ORIGINS` | `http://localhost:5178,http://127.0.0.1:5178` | 允许的浏览器来源，逗号分隔 |
 | `KNOWLEDGE_URL` | 未配置 | Python 知识服务的本机 HTTP 根地址 |
 | `KNOWLEDGE_INTERNAL_TOKEN` | 未配置 | BFF 调用 Python 知识服务的内部凭据 |
+| `ENTERPRISE_URL` | 未配置 | Java 企业连接服务的本机 HTTP 根地址 |
+| `ENTERPRISE_INTERNAL_TOKEN` | 未配置 | BFF 调用 Java 企业连接服务的内部凭据 |
 
 部署时由一个 BFF 进程负责该 SQLite 文件和短票。工作台通过 Rust Edge 访问 HTTP 和 WebSocket。BFF 的 `/healthz` 用于本机就绪探针。
 
@@ -76,3 +78,17 @@ BFF 校验 Edge 请求上下文、权限与工作区归属，再向 Python 发�
 BFF 后台同步计划和执行状态，续办已保存的审批、派发、取消和重新执行请求。Go 管理执行、尝试和示例工单。只有死信的当前执行可以重新执行，调用时携带其 `executionId` 和新的 `Idempotency-Key`，历史执行继续保留。
 
 任务详情提供当前状态及各轮执行。事件接口使用独立游标增量读取，BFF 计划与审批事件排在 Go 执行历史之前。最初请求的有效 `traceparent` 中的 trace ID 会一直保留，供 Agent 运行、Go 任务、每轮执行和事件串联。
+
+## 企业集成
+
+同时配置 `ENTERPRISE_URL` 和 `ENTERPRISE_INTERNAL_TOKEN` 启用工作台的企业入口。BFF 校验身份和工作区归属后，通过固定的本机地址把可信 Edge 上下文转发给 Java。OAuth 客户端密钥及访问令牌由 Java 管理。
+
+| 入口 | 在 `runs:read` 基础上还需要 |
+| --- | --- |
+| `GET /v1/enterprise?workspaceId=…` | — |
+| `POST /v1/enterprise/connect`、`POST /v1/enterprise/receipts` | `runs:write` |
+| `POST /v1/enterprise/receipts/:eventId/replay` | `runs:write`、`approvals:write` |
+
+写操作均带 `Idempotency-Key`。新建投递传 `runId: null` 时使用示例工单，否则由 BFF 从同工作区已成功的任务读取工单编号和标题。死信重放提交当前死信轮次的 `deliveryId`。Java 保存企业回执和投递记录，BFF 将本地审批状态与入站审计合并到查询结果中。
+
+`POST /v1/webhooks/enterprise` 接收 Edge 验证后的企业事件。BFF 验证内部凭据和验签标记，按事件里的租户、主体和工作区确认归属。演示故障在初始轮次返回 503 并写入尝试审计。首次成功的回调在一个 SQLite 事务内更新投影和审计并记录去重状态。相同事件已消费时返回 `duplicate: true`，该行为在 BFF 重启后继续生效。

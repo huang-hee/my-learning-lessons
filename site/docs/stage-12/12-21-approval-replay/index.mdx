@@ -1,0 +1,263 @@
+---
+lesson: '12.21'
+language: java
+goals:
+  - 说清企业审批结果、工作台同步状态和投递状态各自表示什么
+  - 写出保留原事件和旧回执的死信重放
+  - 写出按归属限制重放并按事件防重的接收逻辑
+  - 判断该从哪个编号查找审批、失败原因和人工恢复记录
+prerequisites:
+  - '12.11'
+  - '12.18'
+  - '12.19'
+  - '12.20'
+---
+
+## 为什么需要
+
+「上海住宿超标复核」已经生成工单 `WO-1001`。企业审批中心批准了对应的 `INC-123`，但回执发了三次，工作台都收不了。运营同事刷新页面，只能看到「待同步」。再发起一次企业审批会把恢复动作变成一笔新的业务。把这条回执直接标为已处理，又会让工作台显示一个没有收到的结果。
+
+这节把 [12.19 的企业工单映射](/stage-12/12-19-enterprise-identity/)和 [12.20 的可靠投递](/stage-12/12-20-outbox-webhook/)接在一起。保留企业已批准的决定，重发原事件，等接收方成功应用后再更新工作台。先从仓库根目录运行本节 Java 示例。
+
+<Command title="运行审批回执的恢复示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.21" />
+
+```text title="运行输出"
+第 1 幕　企业审批决定与本地同步分别记录
+WO-1001 → INC-123，企业=APPROVED，工作台=approved，同步=pending
+第 2 幕　下游连续三次失败
+delivery-1 #1 投递失败
+delivery-1 #2 投递失败
+delivery-1 #3 投递失败
+投递=dead_letter，工作台=approved，同步=pending
+第 3 幕　模拟下游恢复，重放原事件
+delivery-1 → delivery-2 #1：事件=evt-1，投递成功
+重复消费写入=false，写入次数=1，旧失败回执=3，同步=synced
+审计：操作人=operator-1，请求=req-replay，Trace=22222222222222222222222222222222
+```
+
+## 原理
+
+### 一笔审批有三种状态
+
+企业审批中心记录自己的决定。连接器拿到 `APPROVED`，映射成工作台领域值 `approved`。企业驳回对应 `REJECTED` → `rejected`。工作台要等收到并应用这份事件，才把本地状态从 `pending` 更新成对应的决定。通信失败只影响工作台何时能应用结果。此时企业侧可能早已处理完毕。
+
+<Figure
+  name="stage-12/12-21-approval-replay/approval-replay"
+  caption="图 1　投递失败后，保留原事件并开启新一轮投递"
+  alt="企业批准 INC-123 后会生成固定的事件编号。投递一连败三次进入死信，工作台仍待同步。人工重放沿用原事件号，创建投递二，保留三条失败回执并记录新旧投递编号。送达后工作台仅应用一次。"
+/>
+
+| 看哪一处 | 回答的问题 |
+| --- | --- |
+| 企业审批 `decision` | 审批中心同意还是驳回？ |
+| 工作台 `localStatus` | 本地仍在等待，还是已应用批准或驳回？ |
+| 每轮投递 `status` | 这轮在排队、等重试、已送达还是进了死信？ |
+
+课堂的 `Approval.status` 表示已经换成工作台词汇的**企业决定**。另一个字段 `syncStatus` 才表示本地是否完成同步。示例里的 `status=approved` 和 `syncStatus=pending` 同时出现。真实工作台把待同步和已应用的决定都放在 `localStatus`，所以这时企业审批显示「已批准」，工作台显示「待同步」。两种表示都保留决定和同步进度。
+
+### 重放同一个事件，开新一轮投递
+
+事件是业务事实，例如 `evt-1` 记录「企业批准了 INC-123」。事件里的 `ticketId` 是工作台工单编号，`externalId` 是企业工单编号，沿用 12.20 的命名。`deliveryId` 标识发送这份事实的一轮投递。`attempt` 是这一轮的第几次尝试。在本节 Java 示例里，第一轮在第 0、5、15 秒分别尝试，三次失败后进入 `dead_letter`。推进示例时钟就能观察这些状态，不必真的等待。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/solution/src/main/java/com/mll/replay/ApprovalReplay.java" region="故障演示" title="推动示例时钟，让同一轮投递失败三次"
+```
+
+自动重试增加 `attempt`，继续使用原 `deliveryId`。人工重放要指定已经死信的当前投递。它生成新投递编号，尝试次数从 0 起，第一次发送记为 1。事件编号和业务字段原样保留。旧回执按原来的时间和编号留在历史里，即使新一轮发送成功，也可以查出为什么首次投递进了死信。
+
+下一段用 `reachable=true` 模拟下游恢复。假设这次接收已经成功，发送方却因为通信中断没读到响应。再收到同一事件时，接收方应该确认已处理，应用次数仍为 1。发送轮次或请求号变了，也要认出同一个业务事件。课堂在一个对象里检查和应用，真实工作台在 BFF 的同一条 SQLite 事务里检查重复、更新本地结果和追加有效消费审计。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/solution/src/main/java/com/mll/replay/ApprovalReplay.java" region="恢复演示" title="新一轮发送成功后模拟再次到达"
+```
+
+[12.11 的运行回放](/stage-12/12-11-workbench-timeline/)用已存的历史恢复界面。这里的「重放回执」是一次写操作，会再次把业务事件发送到下游。排查失败时先浏览历史和审计，确认当前投递已经死信，再发起重放。
+
+### 审计让恢复可以追查
+
+先用 `eventId` 找整份回执。三次失败都属于旧 `deliveryId`，同一份事件在重放后还有一个新的 `deliveryId`。`requestId` 找一次请求，人工重放请求和 Webhook 到达 BFF 的请求各有自己的编号。`traceId` 用于把这份回执涉及的跨服务记录串起来。两者都用于定位，去重仍依据可信归属和事件编号。
+
+课堂的 `Audit` 保存归属、事件、动作、新旧投递编号、请求上下文和发生时间。实际工作台把事件的 Trace ID、触发某轮投递的请求号、每次 Webhook 到达的审计号保存在各自的记录里。查看它们可以回答「哪轮失败」「哪次请求发起了恢复」「恢复后哪次请求应用了结果」。生产读取和操作还要用服务端确认的租户、用户、工作区检查归属，重放另查权限。浏览器即使已经隐藏按钮，直接调用操作接口仍要经过同样的校验。
+
+沿着同一份回执看两道检查。先到 `projects/edge-gateway/rust/src/http/enterprise.rs` 看入口如何把原始字节交给策略边车。再到 `projects/stage12/bff/src/enterprise-store.ts` 看 `consume` 如何在同一笔事务里应用审批结果并写审计。把原始签名包再发一遍，第一道检查就会拒绝。用新签名补发同一事件，第一道可以通过，第二道检查决定是否已经应用过这份结果。
+
+### 在企业连接器复现三次失败和人工恢复
+
+从仓库根目录启动工作台，打开终端打印的地址。Java、Rust Edge 和 Node BFF 在本机运行，Java 通过本机模拟的企业审批服务拿到批准或驳回结果。
+
+<Command title="启动实际工作台" command="node projects/stage12/dev.mjs" />
+
+1. 进入有写入和重放权限的工作区，打开「企业连接器」，点击「连接演示企业」。
+2. 点击「新建投递」，选「示例工单」。核对「上海住宿超标复核」和工作台工单 `WO-1001`。在刚启动的环境里，第一张企业工单是 `INC-123`，继续演示时以页面上的编号为准。也可以在 [12.18 的任务中心](/stage-12/12-18-task-observability/)先完成一张 G4 工单，再选那张已完成的工单。
+3. 选「已批准」和「持续失败」，点「模拟企业回调」。查看企业「已批准」和工作台「待同步」。实际演示第一次失败后约 1 秒再试，第二次失败后约 2 秒再试。第三次失败后，查看「工作台暂时无法接收回执」及三条失败历史。
+4. 记下事件编号和原投递编号。点「重放回执」，再点「确认重放」。演示会模拟工作台的接收端恢复。核对事件编号没变，新投递有一条成功记录，原三条失败仍可读，工作台显示已同步的批准结果。
+5. 从「审计与追踪」查看关联记录。也可在浏览器网络面板查看工作台读取的 `GET /v1/enterprise?workspaceId=…`。在对应回执的 `deliveries` 中核对新旧轮次，在 `audit` 中核对各次请求，在 `localStatus` 中确认本地已应用。刷新页面，确认恢复结果和失败回执仍可读。
+6. 再用示例工单选「已驳回」和「首次失败」。第二次投递成功后，工作台显示「已驳回」。投递结果是送达，审批结果仍是驳回。
+
+真实工作台由 Java 保存并发送回执，Rust Edge 和策略边车校验签名，BFF 应用审批结果。边车拦截完全相同的入站签名包。合法重试使用新的投递请求，BFF 仍然要对同一业务事件去重。课堂从已经取得审批事件开始，用一个进程内的 Java 类和模拟时间演练状态转换。重启会清空课堂记录。下一组会从工作台的持久记录出发，继续做桌面离线恢复。
+
+## 动手写
+
+起始代码通过 **0/8 条**。只改 `workspace/12.21/src/main/java/com/mll/replay/ApprovalReplay.java`。现有类型、字段和导入已准备好。判题直接调用你写的方法。
+
+<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.21" />
+
+### 第 1 步：保存审批决定和同步进度
+
+在 `ApprovalReplay.java` 里替换 `register` 和 `find`。Java 的 `record` 会生成按字段比较的 `equals`，所以用事件全字段判断重来的登记是否与原事件一致。相同的返回原快照，冲突则抛出 `IllegalArgumentException`。当审批首次登记时，只映射企业决定，沿用 `Entry` 里默认的 `syncStatus=pending`。这一小步先用骨架的事件键，第三步补齐归属。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step1/src/main/java/com/mll/replay/ApprovalReplay.java" region="记录审批" title="替换 register 和 find"
+```
+
+<Command title="检查两种审批结果和重复登记" command="node packages/lesson-cli/bin/lesson.mjs test 12.21" />
+
+应通过 **3/8 条**。在仓库根目录运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.21 --mine`，首幕出现 `工作台=approved，同步=pending`。还没有投递回执。
+
+### 第 2 步：为自动重试和人工重放留记录
+
+替换 `currentDelivery` 和 `receipts`。此时读接口可以返回当前投递，以及完整的回执历史。用 `List.copyOf` 返回不可修改的列表副本。后续追加回执，调用者之前拿到的列表仍是原来那份。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/ApprovalReplay.java" region="读取投递" title="替换 currentDelivery 和 receipts"
+```
+
+替换 `deliver`。先确认要发送的是当前这轮，轮次尚未终止，且已经到了允许尝试的时间。在 Java 中，`Instant` 表示时间轴上的一个时刻，`isBefore` 比较先后，`plusSeconds` 返回新的时刻。每次真正尝试时，先追加一条回执，再按投递结果更新状态。第三次失败停在死信，成功后调用 `receive` 并把同步标记改为 `synced`。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/ApprovalReplay.java" region="尝试投递" title="替换 deliver"
+```
+
+接着替换 `replay`。只有指定的死信仍是当前一轮，才把当前投递换成一条新记录。保留 `Entry.event` 和之前所有回执。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/ApprovalReplay.java" region="重放死信" title="替换 replay"
+```
+
+最后替换 `receive` 和 `applied`。`applied` 保存已在下游应用的决定，用于演示一次写入。这里用 `synchronized` 让同一个对象上的检查和写入在一把锁里执行。如果两个调用同时收到事件，后进锁的调用会看到前一个已写入，直接返回 `false`。这个返回值表示没有第二次写入。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/ApprovalReplay.java" region="消费事件" title="替换 receive 和 applied"
+```
+
+<Command title="检查失败回执、死信重放和重复消费" command="node packages/lesson-cli/bin/lesson.mjs test 12.21" />
+
+应通过 **6/8 条**。`--mine` 能看到原投递三次失败，重放后同一事件仅应用一次。此时还没有审计行。
+
+### 第 3 步：把归属和操作上下文写入审计
+
+替换 `key`，用 `Scope` 和事件编号组成键。骨架里的 `Scope` 是一个包含租户、用户和工作区的 `record`。不同工作区可以有相同事件编号，一个工作区的操作不能打开另一个的记录。这里传入的 `Scope` 模拟服务端已经验证过的身份和工作区。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step3/src/main/java/com/mll/replay/ApprovalReplay.java" region="归属键" title="替换 key"
+```
+
+在 `deliver` 里，完成投递状态更新后、返回回执前，追加这次尝试的审计。在 `replay` 里，设置新 `entry.delivery` 后、返回它之前，追加人工重放的审计。把 `previousDeliveryId` 设为请求指定的旧死信编号。没有真正开始的操作不会追加这些记录。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step3/src/main/java/com/mll/replay/ApprovalReplay.java" region="审计投递" title="在 deliver 里记录发送结果"
+```
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step3/src/main/java/com/mll/replay/ApprovalReplay.java" region="审计重放" title="在 replay 里关联新旧投递"
+```
+
+再替换 `audit`。和读取回执一样，通过归属键找到记录，返回当前审计列表的副本。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step3/src/main/java/com/mll/replay/ApprovalReplay.java" region="读取审计" title="替换 audit"
+```
+
+<Command title="检查审计和归属隔离" command="node packages/lesson-cli/bin/lesson.mjs test 12.21" />
+
+应通过 **8/8 条**。`--mine` 的第三幕会补上人工重放的操作人、请求号和 Trace ID。
+
+## 常见错误
+
+### 三次失败后，企业决定也变成了驳回
+
+把通信结果存进审批决定字段，导致投递失败改写了企业结果。判题检查死信后的原决定仍为批准，本地仍待同步。
+
+### 重放成功后，原来三条失败消失了
+
+创建新投递时把旧回执一起清空了。保留事件和旧回执，只替换当前投递。判题会在重放前后分别读取历史，还会让旧投递的结果迟到一次。
+
+### 响应没到达，补发之后应用了两份结果
+
+把投递编号当成业务去重键。一次重放会改变投递编号，事件编号和归属继续沿用。判题会在成功后再次消费同一个事件，检查下游只应用了一次。
+
+### 手动重放记录找不到原死信
+
+审计只存了新编号，无法跟旧回执连在一起。人工重放时保存事件、旧投递、新投递和操作上下文。判题会分别读取旧失败、人工操作和新成功的审计。
+
+### 切换到另一个工作区还能重放原回执
+
+只在按钮上判权限，或者后端只按 `eventId` 找记录。判题会逐个替换归属里的租户、用户和工作区，检查查询、发送、重放和消费入口。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="企业显示已批准，三次 Webhook 都返回 503。工作台应显示什么？"
+  options={['企业已批准，工作台待同步，本轮死信', '企业已驳回，工作台待同步，本轮死信', '企业已批准，工作台已批准，本轮死信', '企业待审批，工作台待同步，继续自动投递']}
+  answer={1}
+  explanation="企业已经决定批准，本地还没收到可应用的结果。三次失败只让投递进入死信。如果本地也直接显示已批准，就会把未同步的结果当成已落地。"
+/>
+
+<Quiz
+  type="single"
+  question="delivery-1 进入死信。人工重放后，下游恢复并收到第一条请求，哪些编号应怎样变化？"
+  options={['保留旧事件号和旧投递号，从第 4 次开始', '换事件号，复用旧投递号，从第 1 次开始', '保留旧事件号，新建投递号，从第 1 次开始', '事件号和投递号都更换，续用第 3 次记录']}
+  answer={3}
+  explanation="重放发送同一份业务事实，事件编号沿用。新一轮投递有自己的编号和尝试次数，沿用旧投递号会让人工重放混进原来的自动重试历史。"
+/>
+
+<Quiz
+  type="single"
+  question="接收方已成功写入审批，HTTP 响应在途中断开。下次合法请求送达同一事件，应怎么处理？"
+  options={['再次写入批准，保留两次独立的审批变更', '确认已经处理，保持原结果和一次应用', '一直返回错误，等发送方停止自动重试', '改用这次请求号，覆盖原业务事件编号']}
+  answer={2}
+  explanation="接收方按事件和归属认出已经应用的决定，可以确认重复到达，原业务结果保持不变。响应丢失只让发送方不知道结果，无法证明接收方没写入。"
+/>
+
+<Quiz
+  type="single"
+  question="已有重放成功记录，想知道它接续了哪轮失败。应核对哪组字段？"
+  options={['工单标题和当前回执列表的页码', '旧工单说明和重放后的工作台状态', '自动退避间隔和创建工单时的 Trace ID', '事件号和重放审计里的新旧投递号']}
+  answer={4}
+  explanation="事件号找整份回执，新旧投递号把人工恢复与原死信关联起来。Trace ID 有助于跨服务定位，单靠它不能判断某次操作接续了哪轮失败。"
+/>
+
+<Quiz
+  type="single"
+  question="用户能猜到另一个工作区的 eventId，当前页面没有重放按钮。后端收到重放请求应怎么做？"
+  options={['按已验证的归属和权限校验后再操作', '按事件号直接查找，信任按钮状态', '比对请求 Trace ID 后就执行重放', '只查租户是否一致，工作区沿用请求体']}
+  answer={1}
+  explanation="按钮状态只影响浏览器界面。后端仍需核对租户、用户、工作区和操作权限，只查同一租户会把其他用户或工作区的记录暴露出来。"
+/>
+
+<Quiz
+  type="single"
+  question="本节课堂已把 REJECTED 映射为 rejected，尚无成功回执。真实工作台的 localStatus 应是多少？"
+  options={['rejected，因为已能翻译企业决定', 'dead_letter，因为拒绝属于失败结果', 'pending，等本地真正应用企业决定', 'synced，因为企业已有最终审批结果']}
+  answer={3}
+  explanation="真实工作台的 localStatus 表示已应用的本地结果，收到并落库前保持 pending。课堂把映射后的决定和同步状态分成两个字段，所以能先看到 rejected。"
+/>
+
+## 练习
+
+修改 `workspace/12.21/src/main/java/com/mll/replay/ApprovalReplay.java`。保留骨架里的方法签名。判题会用自己的事件、归属、投递时刻和请求上下文调用这些方法。
+
+- 企业批准映射为已批准且本地待同步
+- 企业驳回映射为已驳回且本地待同步
+- 同一事件可以重复登记但内容冲突时保留原决定
+- 三次投递失败后进入死信并保留各次失败回执
+- 人工重放沿用事件编号开启新投递并保留旧回执
+- 同一事件重复到达只应用一次审批结果
+- 审计保留操作人请求追踪与新旧投递编号
+- 按租户用户和工作区隔离审批回执审计与重放
+
+<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.21" />
+<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.21" />
+<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.21 --mine" />
+
+## 小结
+
+企业审批决定在回执送达前就可能确定，工作台等本地应用成功才更新自己的结果。死信重放沿用事件号、开启新投递、保留历史。接收端按归属和事件去重，审计串起失败、人工重放和恢复。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: 'Java 标准库：Instant 的时间比较与计算', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/time/Instant.html' },
+  { title: 'Java 标准库：List.copyOf', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/List.html#copyOf(java.util.Collection)' },
+  { title: 'W3C Trace Context：traceparent 字段', href: 'https://www.w3.org/TR/trace-context/#traceparent-header-field-values' },
+]} />

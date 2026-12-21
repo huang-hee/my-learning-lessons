@@ -1,5 +1,7 @@
+import type { Stage12RequestContext } from '@mll/contracts';
 import type { IncomingMessage } from 'node:http';
 import { BffError, invalid } from './errors.ts';
+import { readSingleHeader } from './identity.ts';
 
 export const MAX_JSON_BYTES = 64 * 1024;
 
@@ -39,9 +41,26 @@ export function queryId(url: URL, name: string): string {
   return idValue(values[0], name);
 }
 
+export function readIdempotencyKey(
+  request: IncomingMessage,
+  context: Stage12RequestContext,
+): string {
+  const key = readSingleHeader(request, 'idempotency-key');
+  if (
+    key === undefined ||
+    !/^[\x20-\x7e]{1,255}$/.test(key) ||
+    key.trim() === '' ||
+    (context.idempotencyKey !== undefined && context.idempotencyKey !== key)
+  ) {
+    throw invalid('Idempotency-Key');
+  }
+  return key;
+}
+
 export async function readBody(
   request: IncomingMessage,
   allowEmpty = false,
+  maxBytes = MAX_JSON_BYTES,
 ): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let size = 0;
@@ -49,7 +68,7 @@ export async function readBody(
   for await (const part of request.iterator({ destroyOnReturn: false })) {
     const chunk = part as Buffer;
     size += chunk.length;
-    if (size > MAX_JSON_BYTES) throw new BffError(413, 'invalid_request', '请求体超过大小限制');
+    if (size > maxBytes) throw new BffError(413, 'invalid_request', '请求体超过大小限制');
     chunks.push(chunk);
   }
   if (size === 0 && allowEmpty) return {};

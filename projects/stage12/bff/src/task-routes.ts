@@ -1,25 +1,12 @@
 import type { Stage12RequestContext } from '@mll/contracts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { invalid, notFound, sendJson } from './errors.ts';
-import { readSingleHeader, requireScope } from './identity.ts';
-import { hasFields, idValue, queryId, readBody } from './request.ts';
+import { requireScope } from './identity.ts';
+import { hasFields, idValue, queryId, readBody, readIdempotencyKey } from './request.ts';
 import { isTaskScenario, summarizeTask, taskText } from './task-protocol.ts';
 import type { Tasks } from './tasks.ts';
 
 const taskPath = /^\/v1\/tasks\/([A-Za-z0-9_-]+)(?:\/(events|decision|cancel|retry))?$/;
-
-function readKey(request: IncomingMessage, context: Stage12RequestContext): string {
-  const key = readSingleHeader(request, 'idempotency-key');
-  if (
-    key === undefined ||
-    !/^[\x20-\x7e]{1,255}$/.test(key) ||
-    key.trim() === '' ||
-    (context.idempotencyKey !== undefined && context.idempotencyKey !== key)
-  ) {
-    throw invalid('Idempotency-Key');
-  }
-  return key;
-}
 
 export async function routeTasks({
   tasks,
@@ -51,7 +38,7 @@ export async function routeTasks({
     }
     if (method !== 'POST') throw notFound();
     requireScope(context, 'runs:write');
-    const key = readKey(request, context);
+    const key = readIdempotencyKey(request, context);
     const body = await readBody(request);
     if (!hasFields(body, 'workspaceId', 'title', 'description', 'scenario')) throw invalid('body');
     const workspaceId = idValue(body.workspaceId, 'workspaceId');
@@ -102,7 +89,7 @@ export async function routeTasks({
   }
   if (subpath === 'retry') {
     requireScope(context, 'runs:write');
-    const key = readKey(request, context);
+    const key = readIdempotencyKey(request, context);
     const body = await readBody(request);
     if (!hasFields(body, 'executionId')) throw invalid('body');
     const executionId = idValue(body.executionId, 'executionId');

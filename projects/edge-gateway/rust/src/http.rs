@@ -2,12 +2,12 @@ use std::{error::Error, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
-    body::to_bytes,
+    body::{Body, Bytes, to_bytes},
     extract::{Request, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{any, get},
+    routing::{any, get, post},
 };
 use http_body_util::LengthLimitError;
 use serde_json::json;
@@ -22,6 +22,8 @@ use crate::{
 };
 
 const MAX_KNOWLEDGE_REQUEST_BYTES: usize = 64 * 1024;
+
+mod enterprise;
 
 pub struct AppState {
     authenticator: Authenticator,
@@ -74,6 +76,11 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route("/v1/tasks/{run_id}/decision", any(business))
             .route("/v1/tasks/{run_id}/cancel", any(business))
             .route("/v1/tasks/{run_id}/retry", any(business))
+            .route("/v1/enterprise", any(business))
+            .route("/v1/enterprise/connect", any(business))
+            .route("/v1/enterprise/receipts", any(business))
+            .route("/v1/enterprise/receipts/{event_id}/replay", any(business))
+            .route(enterprise::WEBHOOK_PATH, post(enterprise::webhook))
             .route("/v1/ws", any(websocket));
     }
     router
@@ -186,6 +193,16 @@ fn business_target<'a>(
         (&Method::POST, ["tasks", run_id, "retry"]) => {
             ("runs.create", "tasks", *run_id, Some(*run_id))
         }
+        (&Method::GET, ["enterprise"]) => ("runs.read", "enterprise", "overview", None),
+        (&Method::POST, ["enterprise", "connect"]) => {
+            ("runs.create", "enterprise", "connect", None)
+        }
+        (&Method::POST, ["enterprise", "receipts"]) => {
+            ("runs.create", "enterprise", "receipts", None)
+        }
+        (&Method::POST, ["enterprise", "receipts", event_id, "replay"]) => {
+            ("approvals.decide", "enterprise", *event_id, None)
+        }
         _ => return None,
     };
     Some((
@@ -220,8 +237,11 @@ async fn business(
     if !valid_path_id(target.resource_id) || run_id.is_some_and(|id| !valid_path_id(id)) {
         return bff_error_response(BffError::InvalidRequest, request_id);
     }
+    let is_enterprise = target.resource_type == "enterprise";
     let max_request_bytes = if parts.uri.path().starts_with("/v1/knowledge/") {
         MAX_KNOWLEDGE_REQUEST_BYTES
+    } else if is_enterprise {
+        enterprise::MAX_REQUEST_BYTES
     } else {
         MAX_REQUEST_BYTES
     };
@@ -229,14 +249,22 @@ async fn business(
         Ok(key) => key.map(str::to_owned),
         Err(error) => return bff_error_response(error, request_id),
     };
-    if target.resource_type == "tasks" {
+    if is_enterprise
+        && (enterprise::has_internal_headers(&parts.headers)
+            || (parts.method == Method::POST && parts.uri.query().is_some()))
+    {
+        return bff_error_response(BffError::InvalidRequest, request_id);
+    }
+    if is_enterprise || target.resource_type == "tasks" {
         if !auth.scopes.iter().any(|scope| scope == "runs:read") {
             return policy_error_response(
                 PolicyError::Denied("insufficient_scope".into()),
                 request_id,
             );
         }
-        if target.operation == "runs.create" && idempotency_key.is_none() {
+        let needs_key =
+            target.operation == "runs.create" || (is_enterprise && parts.method == Method::POST);
+        if needs_key && idempotency_key.is_none() {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -246,6 +274,12 @@ async fn business(
                 None,
             );
         }
+    }
+    if is_enterprise
+        && target.operation == "approvals.decide"
+        && !auth.scopes.iter().any(|scope| scope == "runs:write")
+    {
+        return policy_error_response(PolicyError::Denied("insufficient_scope".into()), request_id);
     }
     let context = EdgeContext {
         request_id: request_context.request_id.clone(),
@@ -269,33 +303,9 @@ async fn business(
     {
         return policy_error_response(error, request_id);
     }
-    let body = match timeout(REQUEST_BODY_TIMEOUT, to_bytes(body, max_request_bytes)).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(error))
-            if error
-                .source()
-                .is_some_and(|error| error.is::<LengthLimitError>()) =>
-        {
-            return error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "invalid_request",
-                "请求体超过大小限制",
-                request_id,
-                false,
-                None,
-            );
-        }
-        Ok(Err(_)) => return bff_error_response(BffError::InvalidRequest, request_id),
-        Err(_) => {
-            return error_response(
-                StatusCode::REQUEST_TIMEOUT,
-                "timeout",
-                "读取请求体超时",
-                request_id,
-                true,
-                None,
-            );
-        }
+    let body = match read_request_body(body, max_request_bytes, request_id).await {
+        Ok(body) => body,
+        Err(response) => return response,
     };
     let bff = state.bff.as_ref().expect("BFF 已配置时才注册业务路由");
     match bff
@@ -305,6 +315,39 @@ async fn business(
         Ok(response) => response,
         Err(error) => bff_error_response(error, request_id),
     }
+}
+
+async fn read_request_body(body: Body, limit: usize, request_id: &str) -> Result<Bytes, Response> {
+    match timeout(REQUEST_BODY_TIMEOUT, to_bytes(body, limit)).await {
+        Ok(Ok(body)) => Ok(body),
+        Ok(Err(error))
+            if error
+                .source()
+                .is_some_and(|error| error.is::<LengthLimitError>()) =>
+        {
+            Err(payload_too_large(request_id))
+        }
+        Ok(Err(_)) => Err(bff_error_response(BffError::InvalidRequest, request_id)),
+        Err(_) => Err(error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout",
+            "读取请求体超时",
+            request_id,
+            true,
+            None,
+        )),
+    }
+}
+
+fn payload_too_large(request_id: &str) -> Response {
+    error_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "invalid_request",
+        "请求体超过大小限制",
+        request_id,
+        false,
+        None,
+    )
 }
 
 async fn websocket(
@@ -327,19 +370,31 @@ async fn authenticate(
     mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    let request_id = request
+    let is_webhook = state.bff.is_some()
+        && request.method() == Method::POST
+        && request.uri().path() == enterprise::WEBHOOK_PATH;
+    let incoming_request_id = request
         .headers()
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.trim().is_empty() && value.len() <= 128)
-        .map(str::to_owned)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let traceparent = request
+        .map(str::to_owned);
+    let request_id = if is_webhook {
+        Uuid::new_v4().to_string()
+    } else {
+        incoming_request_id.unwrap_or_else(|| Uuid::new_v4().to_string())
+    };
+    let incoming_traceparent = request
         .headers()
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.trim().is_empty() && value.len() <= 512)
         .map(str::to_owned);
+    let traceparent = if is_webhook {
+        None
+    } else {
+        incoming_traceparent
+    };
     request.extensions_mut().insert(RequestContext {
         request_id: request_id.clone(),
         traceparent: traceparent.clone(),
@@ -347,7 +402,7 @@ async fn authenticate(
 
     let is_ticket_handshake =
         state.bff.is_some() && request.method() == Method::GET && request.uri().path() == "/v1/ws";
-    let mut response = if request.uri().path() == "/healthz" || is_ticket_handshake {
+    let mut response = if request.uri().path() == "/healthz" || is_ticket_handshake || is_webhook {
         next.run(request).await
     } else {
         match state.authenticator.authenticate(request.headers()).await {
@@ -380,7 +435,7 @@ async fn authenticate(
                 .expect("traceparent must be a valid header"),
         );
     }
-    if response.status() == StatusCode::UNAUTHORIZED {
+    if !is_webhook && response.status() == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
             "Bearer".parse().expect("合法响应头"),

@@ -20,6 +20,7 @@ const stage = import.meta.dirname;
 const projects = dirname(stage);
 const host = '127.0.0.1';
 const edgeTarget = resolve(process.env.CARGO_TARGET_DIR || join(stage, 'target', 'edge-http'));
+const enterpriseDir = join(stage, 'enterprise');
 
 const key = () => randomBytes(24).toString('hex');
 const address = (port) => `http://${host}:${port}`;
@@ -60,6 +61,9 @@ function startChild(label, command, args, env, cwd) {
   child.stdout.setEncoding('utf8').on('data', capture);
   child.stderr.setEncoding('utf8').on('data', capture);
   const finished = once(child, 'close').catch((error) => [null, error.message]);
+  const secrets = Object.entries(env ?? {})
+    .filter(([name, value]) => value && /(?:TOKEN|SECRET|(?:API|DEMO)_KEYS?|REDIS_URL)$/.test(name))
+    .map(([, value]) => value);
 
   function kill(signal) {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -74,7 +78,13 @@ function startChild(label, command, args, env, cwd) {
   return {
     label,
     finished,
-    error: (summary) => new Error(`${label}${summary}\n${logs.trim()}`),
+    error: (summary) => {
+      const message = secrets.reduce(
+        (output, secret) => output.replaceAll(secret, '[已隐藏]'),
+        logs.trim(),
+      );
+      return new Error(`${label}${summary}\n${message}`);
+    },
     async stop() {
       kill('SIGTERM');
       const timer = setTimeout(() => kill('SIGKILL'), 1500);
@@ -119,17 +129,10 @@ async function readyHttp(child, base, signal, path = '/healthz', matches = () =>
   });
 }
 
-async function buildTaskRunner(dataDir, signal) {
+async function buildService(label, command, args, env, cwd, signal, timeout = 120_000) {
   signal.throwIfAborted();
-  const binary = join(dataDir, process.platform === 'win32' ? 'task-runner.exe' : 'task-runner');
-  const build = startChild(
-    'Go Task Runner（构建）',
-    'go',
-    ['build', '-o', binary, '.'],
-    { GOTOOLCHAIN: 'local' },
-    join(stage, 'task-runner'),
-  );
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  const build = startChild(`${label}（构建）`, command, args, env, cwd);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
   const waiting = new AbortController();
   try {
     const result = await Promise.race([
@@ -146,7 +149,6 @@ async function buildTaskRunner(dataDir, signal) {
   } finally {
     waiting.abort();
   }
-  return binary;
 }
 
 function startNode(label, entry, env, args = [], cwd = stage) {
@@ -225,6 +227,9 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
   const rust = createProcessFixture(AbortSignal.any([signal, AbortSignal.timeout(300_000)]));
   const cleanups = [() => rm(dataDir, { recursive: true, force: true }), () => rust.close()];
   const children = new Set();
+  const childFailure = Promise.withResolvers();
+  const reservations = new Map();
+  cleanups.push(() => Promise.all([...reservations.values()].map(closeServer)));
   const configured = {
     HOST: host,
     NO_PROXY: '127.0.0.1,localhost',
@@ -236,6 +241,8 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
   const internalToken = key();
   const knowledgeToken = key();
   const taskToken = key();
+  const enterpriseToken = key();
+  const webhookSecret = key();
   const taskDbPath = join(dataDir, 'tasks.json');
   const agentDbPath = join(dataDir, 'agent.sqlite');
   let closing;
@@ -243,7 +250,26 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
   function manage(child) {
     children.add(child);
     cleanups.push(child.stop);
+    void child.finished?.then(([code, reason]) => {
+      if (!closing && children.has(child)) {
+        childFailure.resolve(child.error(`已退出（${reason ?? code}）`));
+      }
+    });
     return child;
+  }
+
+  async function claimPort(name) {
+    const server = reservations.get(name);
+    const port = server.address().port;
+    await closeServer(server);
+    reservations.delete(name);
+    return port;
+  }
+
+  async function reservePort(name, port) {
+    const server = createSocketServer((socket) => socket.destroy());
+    await listen(server, port);
+    reservations.set(name, server);
   }
 
   function close() {
@@ -272,10 +298,50 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       'edge-gateway-rust',
       edgeTarget,
     );
-    const taskBinary = await buildTaskRunner(dataDir, signal);
+    const taskBinary = join(
+      dataDir,
+      process.platform === 'win32' ? 'task-runner.exe' : 'task-runner',
+    );
+    await buildService(
+      'Go Task Runner',
+      'go',
+      ['build', '-o', taskBinary, '.'],
+      { GOTOOLCHAIN: 'local' },
+      join(stage, 'task-runner'),
+      signal,
+    );
+    const enterpriseBuildDir = join(dataDir, 'enterprise');
+    await buildService(
+      'Java Enterprise',
+      'mvn',
+      ['-B', '-q', '-DskipTests', `-Denterprise.build.directory=${enterpriseBuildDir}`, 'package'],
+      {},
+      enterpriseDir,
+      signal,
+      180_000,
+    );
+
+    let redisUrl = distributed ? process.env.REDIS_URL?.trim() || '' : '';
+    const ports = ['agent', 'gateway', 'knowledge', 'task', 'bff', 'policy', 'edge', 'enterprise'];
+    if (distributed) ports.push('secondGateway');
+    if (distributed && !redisUrl) ports.push('redis');
+    const originUrl = origin && new URL(origin);
+    if (originUrl?.hostname === host && originUrl.port) {
+      try {
+        await reservePort('origin', Number(originUrl.port));
+      } catch (error) {
+        if (error.code !== 'EADDRINUSE') throw error;
+      }
+    }
+    for (const name of ports) {
+      signal.throwIfAborted();
+      await reservePort(name);
+    }
+    const edgeUrl = address(reservations.get('edge').address().port);
+    const enterpriseUrl = address(reservations.get('enterprise').address().port);
     const llm = await startMockLlm();
     cleanups.push(() => llm.close());
-    const agentPort = await freePort();
+    const agentPort = await claimPort('agent');
     const agentBase = address(agentPort);
     async function startAgent() {
       const child = manage(
@@ -294,10 +360,9 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       return child;
     }
     let agent = await startAgent();
-    let redisUrl = distributed ? process.env.REDIS_URL?.trim() || '' : '';
     const redisPrefix = `mll-stage12:${key()}:`;
     if (distributed && !redisUrl) {
-      const port = await freePort();
+      const port = await claimPort('redis');
       redisUrl = `redis://${host}:${port}`;
       manage(
         startChild('Redis', 'redis-server', [
@@ -316,7 +381,7 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
         ]),
       );
     }
-    const gatewayPort = await freePort();
+    const gatewayPort = await claimPort('gateway');
     const gatewayUrl = address(gatewayPort);
     async function startGateway(port) {
       const child = manage(
@@ -342,11 +407,11 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
     await startGateway(gatewayPort);
     let realtimeUrl = gatewayUrl;
     if (distributed) {
-      const secondGatewayPort = await freePort();
+      const secondGatewayPort = await claimPort('secondGateway');
       await startGateway(secondGatewayPort);
       realtimeUrl = manage(await splitGateway(gatewayUrl, address(secondGatewayPort))).address;
     }
-    const knowledgePort = await freePort();
+    const knowledgePort = await claimPort('knowledge');
     const knowledgeUrl = address(knowledgePort);
     const knowledge = manage(
       startChild(
@@ -363,7 +428,7 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       ),
     );
     await readyHttp(knowledge, knowledgeUrl, signal);
-    const taskPort = await freePort();
+    const taskPort = await claimPort('task');
     const taskUrl = address(taskPort);
     const tasks = manage(
       startChild('Go Task Runner', taskBinary, [], {
@@ -374,7 +439,7 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       }),
     );
     await readyHttp(tasks, taskUrl, signal, '/healthz', (body) => JSON.parse(body).ok === true);
-    const bffPort = await freePort();
+    const bffPort = await claimPort('bff');
     const bffUrl = address(bffPort);
     async function startBff() {
       const child = manage(
@@ -390,6 +455,8 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
           KNOWLEDGE_INTERNAL_TOKEN: knowledgeToken,
           TASK_URL: taskUrl,
           TASK_INTERNAL_TOKEN: taskToken,
+          ENTERPRISE_URL: enterpriseUrl,
+          ENTERPRISE_INTERNAL_TOKEN: enterpriseToken,
           ALLOWED_ORIGINS: origin,
         }),
       );
@@ -397,7 +464,7 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       return child;
     }
     let bff = await startBff();
-    const sidecarPort = await freePort();
+    const sidecarPort = await claimPort('policy');
     const sidecarUrl = address(sidecarPort);
     const sidecar = manage(
       startChild('Policy Sidecar', sidecarBinary, [], {
@@ -405,14 +472,13 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
         POLICY_PORT: String(sidecarPort),
         ALLOWED_ORIGINS: origin,
         POLICY_RATE_LIMIT: '1000',
-        POLICY_WEBHOOK_SECRET: key(),
+        POLICY_WEBHOOK_SECRET: webhookSecret,
       }),
     );
     await readyHttp(sidecar, sidecarUrl, signal);
     const oidc = await startMockServices(sidecarUrl);
     cleanups.push(() => oidc.close());
-    const edgePort = await freePort();
-    const edgeUrl = address(edgePort);
+    const edgePort = await claimPort('edge');
     const edge = manage(
       startChild('Rust Edge', edgeBinary, [], {
         ...configured,
@@ -429,6 +495,41 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
     );
     await readyHttp(edge, edgeUrl, signal);
 
+    const enterprisePort = await claimPort('enterprise');
+    const javaExecutable = process.platform === 'win32' ? 'java.exe' : 'java';
+    const java = process.env.JAVA_HOME
+      ? join(process.env.JAVA_HOME, 'bin', javaExecutable)
+      : javaExecutable;
+    async function startEnterprise() {
+      const child = manage(
+        startChild('Java Enterprise', java, ['-jar', join(enterpriseBuildDir, 'enterprise.jar')], {
+          ...configured,
+          PORT: String(enterprisePort),
+          DB_PATH: join(dataDir, 'enterprise.sqlite'),
+          ENTERPRISE_INTERNAL_TOKEN: enterpriseToken,
+          ENTERPRISE_WEBHOOK_URL: `${edgeUrl}/v1/webhooks/enterprise`,
+          ENTERPRISE_WEBHOOK_SECRET: webhookSecret,
+        }),
+      );
+      try {
+        await readyHttp(
+          child,
+          enterpriseUrl,
+          signal,
+          '/healthz',
+          (body) => JSON.parse(body).ok === true,
+        );
+        return child;
+      } catch (error) {
+        children.delete(child);
+        await child.stop();
+        throw error;
+      }
+    }
+    let enterprise = await startEnterprise();
+    let enterpriseRestart;
+    if (reservations.has('origin')) await claimPort('origin');
+
     return {
       address: edgeUrl,
       agentDbPath,
@@ -436,26 +537,34 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       readKey,
       token: oidc.token,
       taskRunner: { address: taskUrl, token: taskToken, dbPath: taskDbPath },
+      enterprise: { address: enterpriseUrl, token: enterpriseToken, webhookSecret },
       close,
       async restartAgent() {
-        await agent.stop();
         children.delete(agent);
+        await agent.stop();
         agent = await startAgent();
       },
       async restartBff() {
-        await bff.stop();
         children.delete(bff);
+        await bff.stop();
         bff = await startBff();
       },
+      async restartEnterprise() {
+        if (closing) throw new Error('工作台正在关闭');
+        signal.throwIfAborted();
+        enterpriseRestart ??= (async () => {
+          children.delete(enterprise);
+          await enterprise.stop();
+          if (closing) throw new Error('工作台正在关闭');
+          signal.throwIfAborted();
+          enterprise = await startEnterprise();
+        })().finally(() => {
+          enterpriseRestart = undefined;
+        });
+        await enterpriseRestart;
+      },
       async waitForExit() {
-        const entries = [...children].filter((child) => child.finished);
-        await Promise.race(
-          entries.map((child) =>
-            child.finished.then(([code, reason]) => {
-              throw child.error(`已退出（${reason ?? code}）`);
-            }),
-          ),
-        );
+        throw await childFailure.promise;
       },
     };
   } catch (error) {

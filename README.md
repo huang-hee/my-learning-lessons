@@ -1,6 +1,6 @@
 # 全栈 Agent 工程师教程
 
-一套由浅入深的中文图文课程：13 个阶段加 1 组按需补课，共 195 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和企业智能运营工作台。
+一套由浅入深的中文图文课程：13 个阶段加 1 组按需补课，共 198 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和企业智能运营工作台。
 
 每节课都有课文和一份可以在本地运行的代码：你在自己的电脑上改起始代码，用一条命令判题，判题会逐条告诉你哪条要求还没满足。示例默认连接仓库自带的模拟模型，不需要任何密钥。
 
@@ -19,6 +19,7 @@
 | uv | 当前稳定版 | 只有 Python 课程需要，用来管理课程的虚拟环境 |
 | Rust 与 Cargo | 当前稳定版（课程使用 Rust Edition 2024），用 [rustup](https://www.rust-lang.org/tools/install) 安装 | 第 8 阶段 Rust 与 Tauri、Rust 版 Agent 服务、第 12 阶段网关和策略边车 |
 | Go | 1.23 或更高 | 第 10 阶段 Go 课程、第 12 阶段工作台和任务执行器练习 |
+| JDK 与 Maven | JDK 21 或更高，使用 mvn 构建 | 第 9 阶段 Java 课程和第 12 阶段企业连接器 |
 | PostgreSQL | 16 或更高 | 只有用到数据库的课程需要（第 2 阶段 2.9 起），三种来源任选其一，见下 |
 | Redis | 7.2 或更高 | 只有用到 Redis 的课程需要（第 2 阶段 2.12 起），三种来源任选其一，见下 |
 
@@ -81,13 +82,13 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 
 ## 运行第 12 阶段的企业智能运营工作台
 
-在仓库根目录安装依赖后，运行下面的命令。首次启动需要用 Cargo 编译网关与策略边车，用 Go 构建任务执行器。
+在仓库根目录安装依赖后，运行下面的命令。首次启动需要用 Cargo 编译网关与策略边车，用 Go 构建任务执行器，用 Maven 打包 Java 企业连接器。
 
 ```bash
 node projects/stage12/dev.mjs
 ```
 
-打开终端显示的工作台链接，从「知识库」导入一份差旅制度，询问上海住宿上限，查看引用原文。给笔记改个标题，再提交审批、回放结果。也可以从「任务中心」提交工单计划，批准后查看每次执行，核对重试有没有重复创建工单。模型和工单系统均为本地模拟，本次启动的凭据和数据仅供练习。详见[工作台运行说明](projects/stage12/README.md)。
+打开终端显示的工作台链接，从「知识库」导入一份差旅制度，询问上海住宿上限，查看引用原文。给笔记改个标题，再提交审批、回放结果。也可以从「任务中心」提交工单计划，批准后查看每次执行，核对重试有没有重复创建工单。从「企业连接器」选择已完成的工单，模拟企业审批回调。把投递模式设为「持续失败」，对照企业和工作台两边的状态，再重放回执。模型、工单系统和企业审批系统均为本地模拟，本次启动的凭据和数据仅供练习。详见[工作台运行说明](projects/stage12/README.md)。
 
 ## 模拟模型与真实模型
 
@@ -149,7 +150,7 @@ projects/agent-core/         Agent 服务规格、契约测试、Node、Python �
 projects/realtime-gateway/   实时网关规格、契约测试和 Node 参考实现
 projects/edge-gateway/rust/  面向工作台的 Rust 网关
 projects/edge-policy-rust/   策略边车与 Webhook 校验
-projects/stage12/            企业智能运营工作台的 React 主应用、Node BFF、Python 知识服务和联调脚本
+projects/stage12/            企业智能运营工作台的 React 主应用、Node BFF、Python 知识服务、Go 执行器、Java 企业连接器和联调脚本
 packages/contracts/          第 12 阶段共享的 API、事件与错误契约
 scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
 docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范
