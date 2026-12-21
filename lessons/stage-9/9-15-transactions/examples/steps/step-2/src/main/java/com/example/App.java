@@ -55,6 +55,7 @@ public class App {
 
     interface Service {
         void transfer(boolean fail);
+        void outerWithRequiredTransfer(boolean fail);
         void outerWithIndependentAudit(boolean auditFails, boolean outerFails, boolean throughProxy);
     }
 
@@ -71,6 +72,12 @@ public class App {
             add("debit");
             if (fail) throw new IllegalStateException("transfer failed");
             add("credit");
+        }
+
+        @Override
+        public void outerWithRequiredTransfer(boolean fail) {
+            add("order");
+            gateway.transfer(fail);
         }
 
         @Override
@@ -111,6 +118,11 @@ public class App {
         @Override
         public void transfer(boolean fail) {
             transactions.execute(Propagation.REQUIRED, () -> target.transfer(fail));
+        }
+
+        @Override
+        public void outerWithRequiredTransfer(boolean fail) {
+            transactions.execute(Propagation.REQUIRED, () -> target.outerWithRequiredTransfer(fail));
         }
 
         @Override

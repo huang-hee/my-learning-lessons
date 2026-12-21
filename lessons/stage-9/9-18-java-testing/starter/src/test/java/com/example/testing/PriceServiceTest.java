@@ -1,3 +1,58 @@
 package com.example.testing;
-import org.junit.jupiter.api.*; import static org.junit.jupiter.api.Assertions.*; import static org.mockito.Mockito.*;
-class PriceServiceTest { @Test @DisplayName("服务使用仓储价格并打九折") void price(){var repo=mock(PriceService.PriceRepository.class);when(repo.find("A")).thenReturn(100);var s=new PriceService(repo);assertEquals(90,s.finalPrice("A"));verify(repo).find("A");} @Test @DisplayName("构造器保存仓储依赖") void dependency(){var repo=new PriceService.PriceRepository(){public int find(String sku){return 50;}};assertEquals(45,new PriceService(repo).finalPrice("B"));} @Test @DisplayName("不同商品可独立查询") void sku(){var repo=new PriceService.PriceRepository(){public int find(String sku){return sku.equals("A")?100:200;}};var service=new PriceService(repo);assertEquals(180,service.finalPrice("B"));} @Test @DisplayName("传入的端口用于连接串") void port(){assertTrue(new ContainerizedDependency("postgres:16",5544).jdbcUrl().contains("5544"));} @Test @DisplayName("容器依赖生成正确连接串") void jdbc(){assertEquals("jdbc:postgresql://localhost:5432/lesson",new ContainerizedDependency("postgres:16",5432).jdbcUrl());} }
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.junit.jupiter.api.Test;
+
+class PriceServiceTest {
+  @Test
+  void serviceUsesRepositoryAndDiscounts() {
+    var service = new PriceService(sku -> 100);
+    assertEquals(90, service.finalPrice("A"));
+  }
+
+  @Test
+  void constructorStoresRepository() {
+    var service = new PriceService(sku -> 50);
+    assertEquals(45, service.finalPrice("B"));
+  }
+
+  @Test
+  void repeatableResult() {
+    var service = new PriceService(sku -> 100);
+    assertEquals(90, service.finalPrice("A"));
+  }
+
+  @Test
+  void independentSku() {
+    var service = new PriceService(sku -> sku.equals("A") ? 100 : 200);
+    assertEquals(180, service.finalPrice("B"));
+  }
+
+  @Test
+  void dynamicPort() {
+    assertTrue(new ContainerizedDependency("postgres:16", 5544).jdbcUrl().contains("5544"));
+  }
+
+  @Test
+  void rejectsInvalidPort() {
+    assertThrows(
+        IllegalArgumentException.class, () -> new ContainerizedDependency("postgres:16", 0));
+    assertThrows(
+        IllegalArgumentException.class, () -> new ContainerizedDependency("postgres:16", 65536));
+  }
+
+  @Test
+  void rejectsBlankImage() {
+    assertThrows(IllegalArgumentException.class, () -> new ContainerizedDependency("", 5432));
+  }
+
+  @Test
+  void jdbcUrl() {
+    assertEquals(
+        "jdbc:postgresql://localhost:5432/lesson",
+        new ContainerizedDependency("postgres:16", 5432).jdbcUrl());
+  }
+}

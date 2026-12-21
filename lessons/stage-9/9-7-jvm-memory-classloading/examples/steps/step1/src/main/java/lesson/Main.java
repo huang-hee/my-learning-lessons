@@ -15,7 +15,14 @@ public final class Main {
   }
 
   static void boundedAllocation() {
-    System.out.println("allocation=not-started");
+    List<byte[]> blocks = new ArrayList<>();
+    try {
+      for (int i = 0; i < 64; i++) blocks.add(new byte[1024 * 1024]);
+      System.out.println("allocation=completed blocks=" + blocks.size());
+    } catch (OutOfMemoryError error) {
+      blocks.clear();
+      System.out.println("allocation=limited");
+    }
   }
 
   public static void main(String[] args) {

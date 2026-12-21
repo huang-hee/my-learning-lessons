@@ -8,6 +8,7 @@ public final class SecurityPolicy {
   public static boolean isTrustedIssuer(String issuer) {
     return "https://fake-idp.local".equals(issuer);
   }
+  public static boolean isPublicPath(String path) { return false; }
   public static String redirectAfterLogin(String requested) {
     if (requested == null || requested.isBlank()) return "/";
     return requested.startsWith("/") && !requested.startsWith("//") ? requested : "/";

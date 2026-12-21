@@ -12,6 +12,6 @@ public final class FakeIssuerClient {
   public static boolean discover(URI metadataUri, HttpClient client) throws IOException, InterruptedException {
     HttpRequest request = HttpRequest.newBuilder(metadataUri).GET().build();
     HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-    return response.statusCode() == 200 && response.body().contains("\"issuer\":\"https://fake-idp.local\"");
+    return false;
   }
 }
