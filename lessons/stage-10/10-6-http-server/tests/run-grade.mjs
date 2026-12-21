@@ -14,7 +14,7 @@ try {
     encoding: 'utf8',
     env: {
       ...process.env,
-      GOCACHE: process.env.GOCACHE ?? '/private/tmp/mll-go-build-cache',
+      GOCACHE: process.env.GOCACHE ?? join(runDir, 'go-cache'),
     },
   });
   const events = result.stdout

@@ -2,8 +2,13 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parseGoCases, parseGoReport, type GoReport } from '../src/reporters/go.ts';
+
+const goAvailable = spawnSync('go', ['version']).status === 0;
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const lessonCliRoot = join(repoRoot, 'packages/lesson-cli');
 
 function report(stdout: string, code = 0): GoReport {
   return {
@@ -68,7 +73,7 @@ describe('Go 判题报告', () => {
     expect(() => parseGoCases(json)).toThrow('tests/cases.json');
   });
 
-  it('把同包判题测试复制到模块根目录后运行并写出报告', () => {
+  it.skipIf(!goAvailable)('把同包判题测试复制到模块根目录后运行并写出报告', () => {
     const runDir = mkdtempSync(join(tmpdir(), 'mll-go-runner-'));
     const target = join(runDir, 'target');
     const tests = join(runDir, 'tests');
@@ -89,9 +94,9 @@ describe('Go 判题报告', () => {
 
       const result = spawnSync(
         process.execPath,
-        [resolve('packages/lesson-cli/src/go.ts'), target, tests, reportPath],
+        [join(lessonCliRoot, 'src/go.ts'), target, tests, reportPath],
         {
-          cwd: dirname(resolve('packages/lesson-cli/package.json')),
+          cwd: lessonCliRoot,
           encoding: 'utf8',
         },
       );
