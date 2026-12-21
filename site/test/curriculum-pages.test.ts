@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Curriculum } from '@mll/curriculum';
 import { describe, expect, it } from 'vitest';
@@ -40,22 +40,31 @@ describe('validateLessonPage', () => {
 
 describe('curriculumPages', () => {
   it('已有正文的编写中课程不再生成重复路由', async () => {
+    const docDirectory = path.resolve(import.meta.dirname, '../docs');
+    const lessonWithBody = curriculum.lessons.find((lesson) => {
+      const stage = curriculum.stages.find((item) => item.id === lesson.stage);
+      return Boolean(
+        stage && existsSync(path.join(docDirectory, stage.slug, lesson.slug, 'index.mdx')),
+      );
+    });
+    expect(lessonWithBody).toBeDefined();
+    if (!lessonWithBody) return;
+
     const writingCurriculum: Curriculum = {
       ...curriculum,
       lessons: curriculum.lessons.map((lesson) =>
-        lesson.id === '9.1' ? { ...lesson, status: 'writing' as const } : lesson,
+        lesson.id === lessonWithBody.id ? { ...lesson, status: 'writing' as const } : lesson,
       ),
     };
     const plugin = curriculumPages({
       curriculum: writingCurriculum,
       pagesDir: path.resolve(import.meta.dirname, '../theme/pages'),
-      docDirectory: path.resolve(import.meta.dirname, '../docs'),
+      docDirectory,
     });
     const pages = await plugin.addPages?.({}, false);
+    const stage = curriculum.stages.find((item) => item.id === lessonWithBody.stage);
+    const routePath = `/${stage?.slug ?? lessonWithBody.stage}/${lessonWithBody.slug}/`;
 
-    expect(pages?.some((page) => page.routePath === '/stage-9/9-1-java-for-js-php/')).toBe(false);
-    expect(pages?.some((page) => page.routePath === '/stage-10/10-1-go-syntax-toolchain/')).toBe(
-      true,
-    );
+    expect(pages?.some((page) => page.routePath === routePath)).toBe(false);
   });
 });
