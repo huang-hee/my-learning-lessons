@@ -19,6 +19,24 @@ const origin = `http://127.0.0.1:${await freePort()}`;
 const terminal = new Set(['run.completed', 'run.failed', 'run.cancelled']);
 const sockets = new Set();
 const results = [];
+const evidencePath = process.env.WORKBENCH_EVIDENCE_PATH;
+const flows = {};
+const publicRequests = [];
+const sampleCounts = new Map();
+const recordEvidence = evidencePath ? (flow, evidence) => (flows[flow] = evidence) : undefined;
+const publicRoutes = [
+  [/^\/knowledge\/documents$/, '/v1/knowledge/documents'],
+  [/^\/knowledge\/documents\/[^/]+$/, '/v1/knowledge/documents/{sourceId}'],
+  [/^\/knowledge\/search$/, '/v1/knowledge/search'],
+  [/^\/tasks$/, '/v1/tasks'],
+  [/^\/tasks\/[^/]+\/decision$/, '/v1/tasks/{runId}/decision'],
+  [/^\/tasks\/[^/]+\/retry$/, '/v1/tasks/{runId}/retry'],
+  [/^\/tasks\/[^/]+\/events$/, '/v1/tasks/{runId}/events'],
+  [/^\/enterprise$/, '/v1/enterprise'],
+  [/^\/enterprise\/receipts$/, '/v1/enterprise/receipts'],
+  [/^\/enterprise\/receipts\/[^/]+\/replay$/, '/v1/enterprise/receipts/{eventId}/replay'],
+  [/^\/desktop\/notes$/, '/v1/desktop/notes'],
+];
 let stack;
 
 async function check(name, action) {
@@ -40,6 +58,7 @@ async function check(name, action) {
 }
 
 async function request(path, { method = 'GET', token = stack.demoKey, body, headers } = {}) {
+  const started = performance.now();
   const response = await fetch(stack.address + '/v1' + path, {
     method,
     signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
@@ -52,7 +71,25 @@ async function request(path, { method = 'GET', token = stack.demoKey, body, head
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  return { status: response.status, body: await response.json() };
+  const result = { status: response.status, body: await response.json() };
+  if (evidencePath) {
+    const route = publicRoutes.find(([pattern]) => pattern.test(path.split('?')[0]))?.[1];
+    if (route) {
+      const bucket = `${method} ${route} ${response.ok ? 'ok' : 'error'}`;
+      const count = sampleCounts.get(bucket) ?? 0;
+      if (count < 2) {
+        sampleCounts.set(bucket, count + 1);
+        publicRequests.push({
+          method,
+          route,
+          status: response.status,
+          elapsedMs: Math.round((performance.now() - started) * 1000) / 1000,
+          requestId: response.headers.get('x-request-id'),
+        });
+      }
+    }
+  }
+  return result;
 }
 
 function expectStatus(response, status) {
@@ -468,7 +505,7 @@ function notesForRun(run) {
 }
 
 async function knowledgeMatrix() {
-  await check('知识库导入自定义原文可重试，检索引用能按 Unicode 范围回读', async () => {
+  await check('知识库导入后按 Unicode 范围回读引用，无证据时拒答', async () => {
     const account = await knowledgeIdentity();
     const text = sourceText(731);
     const document = await importKnowledge(account, text);
@@ -496,6 +533,29 @@ async function knowledgeMatrix() {
     const citation = answer.citations.find(({ quote }) => quote.includes('731 元'));
     assert.ok(citation.start > 0);
     assert.notEqual(text.slice(citation.start, citation.end), citation.quote);
+    const refusal = await searchKnowledge(account, '深圳租车每天限额是多少？');
+    assert.equal(refusal.status, 'refused');
+    assert.equal(refusal.answerId, null);
+    assert.deepEqual(refusal.citations, []);
+    recordEvidence?.('knowledge', {
+      workspaceId,
+      sourceId: document.sourceId,
+      version: document.activeVersion,
+      answerId: answer.answerId,
+      status: answer.status,
+      citations: answer.citations.map(({ chunkId, sourceId, version, start, end }) => ({
+        chunkId,
+        sourceId,
+        version,
+        start,
+        end,
+      })),
+      refusal: {
+        status: refusal.status,
+        answerId: refusal.answerId,
+        citationCount: refusal.citations.length,
+      },
+    });
   });
 
   await check('知识库拒答无证据问题，计划只能使用服务端保存的回答', async () => {
@@ -736,6 +796,21 @@ async function writeReport() {
   process.exitCode = failures === 0 && !signal.aborted ? 0 : 1;
 }
 
+async function writeEvidence() {
+  const path = resolve(evidencePath);
+  const failed = results.filter(({ failure }) => failure !== undefined).length;
+  const evidence = {
+    schemaVersion: 1,
+    result: failed === 0 && !signal.aborted ? 'passed' : 'failed',
+    checks: { passed: results.length - failed, failed },
+    flows,
+    publicRequests,
+  };
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, JSON.stringify(evidence, null, 2) + '\n');
+  console.log(`工作台证据 ${path}`);
+}
+
 try {
   if (
     await check(
@@ -747,8 +822,26 @@ try {
   ) {
     await matrix();
     await knowledgeMatrix();
-    await taskMatrix({ check, request, waitFor, workspaceIdFor, createSession, stack, signal });
-    await enterpriseMatrix({ check, request, waitFor, workspaceIdFor, stack, signal });
+    await taskMatrix({
+      check,
+      request,
+      waitFor,
+      workspaceIdFor,
+      createSession,
+      stack,
+      signal,
+      recordEvidence,
+    });
+    await enterpriseMatrix({
+      check,
+      request,
+      waitFor,
+      workspaceIdFor,
+      stack,
+      origin,
+      signal,
+      recordEvidence,
+    });
   }
 } finally {
   try {
@@ -759,4 +852,5 @@ try {
   process.removeListener('SIGINT', stop);
   process.removeListener('SIGTERM', stop);
   await writeReport();
+  if (evidencePath) await writeEvidence();
 }

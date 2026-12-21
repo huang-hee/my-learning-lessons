@@ -3,6 +3,7 @@ import { ApiError } from './api';
 import { EnterpriseConnector } from './EnterpriseConnector';
 import { KnowledgeView } from './KnowledgeView';
 import { formatTime, RunView, statusLabel } from './RunView';
+import { SyncCenter } from './SyncCenter';
 import { TaskCenter } from './TaskCenter';
 import { displayInput } from './timeline';
 import backIcon from './assets/back.svg';
@@ -21,7 +22,7 @@ const connections = {
   disconnected: '连接已中断',
 };
 
-function Header({
+export function Header({
   workspace = '运营工作区',
   connection,
   back,
@@ -246,11 +247,13 @@ function SessionList({
   workspace,
   openTasks,
   openEnterprise,
+  openSync,
 }: {
   app: Workbench;
   workspace: string;
   openTasks: () => void;
   openEnterprise: () => void;
+  openSync: () => void;
 }) {
   return (
     <div className="view list-view">
@@ -299,6 +302,14 @@ function SessionList({
           onClick={openEnterprise}
         >
           企业连接器
+        </button>
+        <button
+          className="mobile-only"
+          type="button"
+          disabled={app.busy || !app.workspaceId}
+          onClick={openSync}
+        >
+          同步与演练
         </button>
       </div>
       <section className="session-list" aria-labelledby="sessions">
@@ -392,7 +403,9 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
   const knowledge = page === 'knowledge' || (page === 'run' && Boolean(run?.knowledgePlan));
   const tasks = page === 'tasks';
   const enterprise = page === 'enterprise';
-  const operations = tasks || enterprise;
+  const sync = page === 'sync';
+  const openSync = () => app.selectSession('', 'sync');
+  const operations = tasks || enterprise || sync;
   return (
     <div
       className={`shell${knowledge ? ' knowledge-shell' : ''}${operations ? ' task-shell' : ''}`}
@@ -439,6 +452,14 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
               onClick={openEnterprise}
             >
               企业连接器
+            </button>
+            <button
+              type="button"
+              aria-current={sync ? 'page' : undefined}
+              disabled={app.busy || !app.workspaceId}
+              onClick={openSync}
+            >
+              同步与演练
             </button>
             <button
               type="button"
@@ -513,6 +534,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
               workspace={scope}
               openTasks={openTasks}
               openEnterprise={openEnterprise}
+              openSync={openSync}
             />
           )}
           {page === 'knowledge' && app.workspaceId && (
@@ -547,6 +569,15 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
                 changeToken={changeToken}
               />
             </div>
+          )}
+          {sync && app.workspaceId && (
+            <SyncCenter
+              key={app.workspaceId}
+              api={app.api}
+              workspaceId={app.workspaceId}
+              openEnterprise={openEnterprise}
+              changeToken={changeToken}
+            />
           )}
           {page === 'permissions' && (
             <div className="view">

@@ -80,6 +80,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route("/v1/enterprise/connect", any(business))
             .route("/v1/enterprise/receipts", any(business))
             .route("/v1/enterprise/receipts/{event_id}/replay", any(business))
+            .route("/v1/desktop/notes", any(business))
             .route(enterprise::WEBHOOK_PATH, post(enterprise::webhook))
             .route("/v1/ws", any(websocket));
     }
@@ -203,6 +204,8 @@ fn business_target<'a>(
         (&Method::POST, ["enterprise", "receipts", event_id, "replay"]) => {
             ("approvals.decide", "enterprise", *event_id, None)
         }
+        (&Method::GET, ["desktop", "notes"]) => ("runs.read", "desktop", "notes", None),
+        (&Method::POST, ["desktop", "notes"]) => ("runs.create", "desktop", "notes", None),
         _ => return None,
     };
     Some((
@@ -238,6 +241,7 @@ async fn business(
         return bff_error_response(BffError::InvalidRequest, request_id);
     }
     let is_enterprise = target.resource_type == "enterprise";
+    let is_desktop = target.resource_type == "desktop";
     let max_request_bytes = if parts.uri.path().starts_with("/v1/knowledge/") {
         MAX_KNOWLEDGE_REQUEST_BYTES
     } else if is_enterprise {
@@ -255,7 +259,7 @@ async fn business(
     {
         return bff_error_response(BffError::InvalidRequest, request_id);
     }
-    if is_enterprise || target.resource_type == "tasks" {
+    if is_enterprise || is_desktop || target.resource_type == "tasks" {
         if !auth.scopes.iter().any(|scope| scope == "runs:read") {
             return policy_error_response(
                 PolicyError::Denied("insufficient_scope".into()),
@@ -275,8 +279,8 @@ async fn business(
             );
         }
     }
-    if is_enterprise
-        && target.operation == "approvals.decide"
+    if ((is_enterprise && target.operation == "approvals.decide")
+        || (is_desktop && parts.method == Method::POST))
         && !auth.scopes.iter().any(|scope| scope == "runs:write")
     {
         return policy_error_response(PolicyError::Denied("insufficient_scope".into()), request_id);
@@ -559,6 +563,9 @@ fn error_response(
     }
     (status, Json(json!({"error": error}))).into_response()
 }
+
+#[cfg(test)]
+mod desktop_tests;
 
 #[cfg(test)]
 mod knowledge_tests;

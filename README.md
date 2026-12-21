@@ -1,6 +1,6 @@
 # 全栈 Agent 工程师教程
 
-一套由浅入深的中文图文课程：13 个阶段加 1 组按需补课，共 198 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和企业智能运营工作台。
+一套由浅入深的中文图文课程：13 个阶段加 1 组按需补课，共 201 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和企业智能运营工作台。
 
 每节课都有课文和一份可以在本地运行的代码：你在自己的电脑上改起始代码，用一条命令判题，判题会逐条告诉你哪条要求还没满足。示例默认连接仓库自带的模拟模型，不需要任何密钥。
 
@@ -17,7 +17,7 @@
 | pnpm | 见 `package.json` 的 `packageManager`（目前为 `pnpm@12.29.0`） | 安装依赖、运行命令 |
 | Python | 见各 Python 课程 `pyproject.toml` 的 `requires-python`（目前为 `>=3.12`） | Python 课程及第 12 阶段工作台的知识服务 |
 | uv | 当前稳定版 | 只有 Python 课程需要，用来管理课程的虚拟环境 |
-| Rust 与 Cargo | 当前稳定版（课程使用 Rust Edition 2024），用 [rustup](https://www.rust-lang.org/tools/install) 安装 | 第 8 阶段 Rust 与 Tauri、Rust 版 Agent 服务、第 12 阶段网关和策略边车 |
+| Rust 与 Cargo | 当前稳定版（课程使用 Rust Edition 2024），用 [rustup](https://www.rust-lang.org/tools/install) 安装 | 第 8 阶段 Rust 与 Tauri、Rust 版 Agent 服务、第 12 阶段网关、策略边车和桌面核对窗口 |
 | Go | 1.23 或更高 | 第 10 阶段 Go 课程、第 12 阶段工作台和任务执行器练习 |
 | JDK 与 Maven | JDK 21 或更高，使用 mvn 构建 | 第 9 阶段 Java 课程和第 12 阶段企业连接器 |
 | PostgreSQL | 16 或更高 | 只有用到数据库的课程需要（第 2 阶段 2.9 起），三种来源任选其一，见下 |
@@ -54,7 +54,7 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 - 想从头再来：`pnpm lesson reset 1.7`，原来的代码会先备份到 `workspace/.backup`。
 - TypeScript 课在 `workspace/<编号>` 里不用安装依赖，也不要运行 `npm install`、`pnpm install`，依赖已经从课程目录链接过来；运行脚本和工具用 `npm run …`、`npx …`，不用 `pnpm …`（它会先重装一遍，弄乱课程的依赖）。不小心装了，`pnpm lesson doctor <编号>` 会告诉你怎么恢复。
 - 编辑器里直接打开 `workspace/<编号>` 即可。TypeScript 课已经链接好依赖和 tsconfig。Python 课通常选课程目录的 `.venv`，具体解释器路径见 `start` 的提示。3.2 和 3.18 的练习本身是独立项目，编辑器用 `workspace/<编号>/.venv` 里的解释器。按课文在练习目录同步依赖后，这个环境才会生成。`start` 会保留已有的自选配置，需要切换时可按提示手动选择。3.2 的判题和示例使用课程环境。3.18 的契约测试会启动被测项目，参考服务与练习服务各用自己的环境。
-- Rust 练习保留自己的 `Cargo.toml` 和 `Cargo.lock`。在仓库根运行 `pnpm lesson test <编号>` 判题，或进入练习项目按课文用 `cargo run --locked` 运行程序。首次运行可能需要下载并编译依赖。8.18～8.20 的判题在命令行验证 Rust 核心逻辑，启动 Tauri 窗口和打包按课文安装[本机依赖](https://v2.tauri.app/start/prerequisites/)。
+- Rust 练习保留自己的 `Cargo.toml` 和 `Cargo.lock`。在仓库根运行 `pnpm lesson test <编号>` 判题，或进入练习项目按课文用 `cargo run --locked` 运行程序。首次运行可能需要下载并编译依赖。8.18～8.20 和 12.22 的判题在命令行验证 Rust 核心逻辑，启动 Tauri 窗口和打包按课文安装[本机依赖](https://v2.tauri.app/start/prerequisites/)。
 
 ## 课程命令
 
@@ -88,7 +88,9 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 node projects/stage12/dev.mjs
 ```
 
-打开终端显示的工作台链接，从「知识库」导入一份差旅制度，询问上海住宿上限，查看引用原文。给笔记改个标题，再提交审批、回放结果。也可以从「任务中心」提交工单计划，批准后查看每次执行，核对重试有没有重复创建工单。从「企业连接器」选择已完成的工单，模拟企业审批回调。把投递模式设为「持续失败」，对照企业和工作台两边的状态，再重放回执。模型、工单系统和企业审批系统均为本地模拟，本次启动的凭据和数据仅供练习。详见[工作台运行说明](projects/stage12/README.md)。
+打开终端显示的工作台链接，从「知识库」导入一份差旅制度，询问上海住宿上限，查看引用原文。给笔记改个标题，再提交审批、回放结果。也可以从「任务中心」提交工单计划，批准后查看每次执行，核对重试有没有重复创建工单。从「企业连接器」选择已完成的工单，模拟企业审批回调。把投递模式设为「持续失败」，对照企业和工作台两边的状态，再重放回执。模型、工单系统和企业审批系统均为本地模拟，本次启动的凭据和数据仅供练习。
+
+进入「同步与演练」，拉取已送达的审批回执，模拟断网写一份核对备注，恢复联网后再同步。要在浏览器与桌面之间复现版本冲突，从一开始就用 `node projects/stage12/dev.mjs --desktop` 启动。详见[工作台运行说明](projects/stage12/README.md)。
 
 ## 模拟模型与真实模型
 
@@ -150,7 +152,7 @@ projects/agent-core/         Agent 服务规格、契约测试、Node、Python �
 projects/realtime-gateway/   实时网关规格、契约测试和 Node 参考实现
 projects/edge-gateway/rust/  面向工作台的 Rust 网关
 projects/edge-policy-rust/   策略边车与 Webhook 校验
-projects/stage12/            企业智能运营工作台的 React 主应用、Node BFF、Python 知识服务、Go 执行器、Java 企业连接器和联调脚本
+projects/stage12/            企业智能运营工作台的 React 主应用、Node BFF、Python 知识服务、Go 执行器、Java 企业连接器、Tauri 桌面端与发布演练
 packages/contracts/          第 12 阶段共享的 API、事件与错误契约
 scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
 docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范

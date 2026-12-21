@@ -11,7 +11,14 @@ export const openapi = load(readFileSync(specificationUrl, 'utf8'));
 const ajv = addFormats(new Ajv2020({ allErrors: true }));
 ajv.addKeyword('components');
 ajv.addSchema({ components: { schemas: openapi.components.schemas } }, specificationUrl.href);
-for (const name of ['knowledge', 'error-response', 'event-envelope', 'task', 'enterprise']) {
+for (const name of [
+  'knowledge',
+  'error-response',
+  'event-envelope',
+  'task',
+  'enterprise',
+  'desktop',
+]) {
   const url = new URL(`../src/schemas/${name}.schema.json`, import.meta.url);
   ajv.addSchema(JSON.parse(readFileSync(url, 'utf8')), url.href);
 }

@@ -1,11 +1,11 @@
 # Stage 12 公共契约
 
-工作台通过 Rust Edge 访问工作区、会话、知识库、运行、审批、工单任务、企业集成和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
+工作台通过 Rust Edge 访问工作区、会话、知识库、运行、审批、工单任务、企业集成、桌面核对备注和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
 
 | 文件 | 用途 |
 | --- | --- |
 | [`openapi.yaml`](./openapi.yaml) | 对外 HTTP 路径、权限、状态码、响应头、响应体和 WebSocket 握手 |
-| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录、知识文档、运行计划、工单任务和企业集成 |
+| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录、知识文档、运行计划、工单任务、企业集成和桌面核对备注 |
 | [`src/index.ts`](./src/index.ts) | `@mll/contracts` 对应的 TypeScript 静态类型 |
 | [实时网关帧 Schema](../../projects/realtime-gateway/spec/schemas/) | WebSocket 的客户端和服务端消息，以及复用的换票响应 |
 
@@ -120,6 +120,19 @@ Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjec
 
 [企业 Schema](./src/schemas/enterprise.schema.json) 提供业务表单、回执和 Webhook 的字段约束。单独加载时一并注册 [任务 Schema](./src/schemas/task.schema.json)，其中定义了共用的安全标识、UTC 时间和追踪 ID。
 
+## 桌面核对备注
+
+| 端点 | 权限 | 请求及成功响应 |
+| --- | --- | --- |
+| `GET /v1/desktop/notes?workspaceId=…&eventId=…` | `runs:read` | `200 Stage12DesktopNote`，首次读取的版本为 `0`，正文和审计为空 |
+| `POST /v1/desktop/notes` | `runs:read`、`runs:write` | 带 `Idempotency-Key` 发送 `{ workspaceId, eventId, deviceId, baseVersion, text }`，得到 `200 Stage12DesktopNote` |
+
+备注绑定当前身份工作区内已成功消费的企业回执。待消费、越权或未知的资源统一返回 `404 not_found`。企业审批和原审计继续从 `GET /v1/enterprise` 读取。备注的独立审计记录版本、设备标签、请求 ID 和 UTC 时间，响应带截至该版本的最新 20 条，按版本升序排列。
+
+保存时按原文校验 1～500 个 Unicode 码点，须包含至少一个非空白字符。`baseVersion` 与当前版本一致才保存，成功后版本加一。同一主体在同一工作区用原键和原参数重试会返回原保存版本。同键异参得到 `409 idempotency_conflict`。使用新键提交过期的 `baseVersion` 得到 `409 invalid_request`，客户端重新读取后由用户处理版本冲突。
+
+[备注 Schema](./src/schemas/desktop.schema.json) 提供 `SaveRequest`、`Note` 和 `Audit` 定义。单独加载时一并注册 [任务 Schema](./src/schemas/task.schema.json)。
+
 ## 历史与实时订阅
 
 1. 调用历史接口，省略 `after` 时从 0 开始。每页最多返回 200 条事件，只返回 `seq > after` 的记录。把已处理的最后一条 `seq` 用在下一次请求里。空数组表示当前没有更多事件。
@@ -141,5 +154,5 @@ HTTP 历史使用 `Stage12EventEnvelope`，投影上游的 `type`、`seq`、`at`
 - TypeScript 客户端可从 `@mll/contracts` 导入公共类型。用 OpenAPI 中的接口 Schema 对照字段，接收外部 JSON 时另外做运行时校验。
 - Rust、Node、Python、Go 和 Java 都从同一份 OpenAPI 3.1 读取 HTTP 定义。按响应状态和媒体类型取 Schema，用支持 Draft 2020-12 的校验器检查实际 JSON。把 `seq`、`lastSeq` 和 `after` 作为整数处理，最大值为 `9007199254740991`。
 - 从 `openapi.yaml` 的文件位置解析相对 `$ref`。单独分发规格时，可保留 `packages/contracts/` 与 `projects/realtime-gateway/spec/schemas/` 的相对目录，或先用 OpenAPI 3.1 工具打包引用。单独加载 JSON Schema 时可以按 `$id` 注册本地文件。
-- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 的知识、任务和企业接口示例，以及请求和响应的字段约束。
+- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 的知识、任务、企业和桌面备注接口示例，以及请求和响应的字段约束。
 - 可用 [工作台联调脚本](../../projects/stage12/check-workbench.mjs) 观察实际 HTTP 响应、票据和订阅帧。

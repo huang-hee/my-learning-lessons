@@ -80,6 +80,8 @@ Edge 仅在策略允许且审计上下文与请求一致时返回成功。`POLIC
 | `GET /v1/enterprise?workspaceId=…` | `runs.read` | `runs:read` |
 | `POST /v1/enterprise/connect`、`POST /v1/enterprise/receipts` | `runs.create` | `runs:read`、`runs:write` |
 | `POST /v1/enterprise/receipts/{eventId}/replay` | `approvals.decide` | `runs:read`、`runs:write`、`approvals:write` |
+| `GET /v1/desktop/notes?workspaceId=…&eventId=…` | `runs.read` | `runs:read` |
+| `POST /v1/desktop/notes` | `runs.create` | `runs:read`、`runs:write` |
 
 HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Key`、`Origin`、`traceparent`。Edge 从已验证身份构建 `Stage12RequestContext`，用无填充的 base64url 写入 `x-edge-context`，并以 `x-edge-token` 携带内部凭据。客户端提供的身份头和内部凭据头均不参与转发。创建运行、创建任务和重新执行任务时必须提供一个 `Idempotency-Key`，最长 255 个字符，只允许空格和 ASCII 可见字符，且至少包含一个可见字符。Edge 在编码上下文前校验收到的键，创建运行的必填校验与幂等处理由 BFF 执行。
 
@@ -88,6 +90,8 @@ HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Ke
 Edge 将任务请求转发给 BFF，由 BFF 检查工作区及任务归属、处理审批与调度 Go 执行器。Edge 将详情、事件及操作路径中的 `runId` 写入可信上下文。`runId` 使用与 `sourceId` 相同的路径字符规则。任务的 `traceId` 由 BFF 从有效的 `traceparent` 提取，无有效值时生成。BFF 的任务错误按原 HTTP 状态与工作台错误信封返回，Edge 自身的鉴权、方法校验、策略或转发错误使用同一错误信封。
 
 企业业务写入要求 `Idempotency-Key`。重放路径的 `eventId` 使用与 `sourceId` 相同的路径字符规则。工作区和企业回执的归属由 BFF 核对。
+
+保存桌面核对备注时，Edge 要求 `Idempotency-Key`。两种备注操作都检查权限后转发给 BFF。工作区归属、回执消费状态、版本和幂等结果由 BFF 核对。
 
 Edge 限制知识库路由的实际请求体为 64 KiB、企业业务与企业 Webhook 为 16 KiB、其余业务 HTTP 路由为 1 MiB。限制覆盖分块上传，读取时限为 5 秒。转发到 BFF 的 HTTP 请求与 WS 握手时限为 15 秒，HTTP 响应体上限 8 MiB。策略限流沿用预览接口的 429 和 `Retry-After`。
 

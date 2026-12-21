@@ -45,6 +45,8 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 
 企业集成场景通过公开 API 验证数据与审计。Java 连接器调用本机企业模拟器，再将签名 Webhook 送到 Rust Edge。策略边车校验后，Node BFF 消费回执。联调通过重启连接器和 BFF 观察各自的持久化结果，并用 OpenAPI 校验业务请求与主要响应。
 
+桌面检查把同一个死信重放后已消费的事件交给 Rust 的 `desktop-probe`。探针每次由独立进程打开临时 SQLite，先离线保存，再从重开的进程取出队列。测试只在回环地址加一层转发，在 Edge 已应答后断开客户端连接。重新打开探针后，测试使用原键重试，通过备注版本和独立审计确认服务端只写入一次。无头探针覆盖桌面本地核心，Tauri 窗口交互需现场验证。
+
 | 场景 | 检查 |
 | --- | --- |
 | 业务入口与幂等 | 创建并回读会话，同键同输入只新建一次，同键异输入返回 409 |
@@ -69,9 +71,28 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 | 企业回调与消费去重 | 校验签名、原始字节、过期时间戳和请求体大小。拒绝原包重放及变更业务字段的签名事件，已消费事件的新合法签名只返回去重结果 |
 | 企业权限与归属 | 校验读写、重放权限、租户、主体和工作区归属。签名通过的回执也须匹配工作区归属 |
 | 任务中心工单与企业审计 | 通过已批准并执行成功的 Go 工单回读标题和编号，绑定唯一回执。按 Trace ID 和各轮请求编号核对投递状态，核对原工单与时间线 |
+| 桌面离线恢复和重试 | 拒绝给待消费回执写备注。同一回执重放成功后，离线保存、重开 SQLite，丢失响应后重试只写入一个版本，同键异参返回 409 |
+| 桌面并发和显式合并 | 两个设备从同一版并发提交，一个成功、一个版本冲突。保留冲突中的本机队列，显式合并后用新键提交，版本和审计按顺序增加 |
+| 桌面权限与持久化 | 只读可查、写入被拒绝。不同租户、不同主体无法访问同一回执，原回执审计保留。重启 BFF 后备注版本、幂等和审计继续可读 |
 
 报告默认写入系统临时目录，路径显示在终端。任一检查失败时，脚本返回退出码 1。CI 可指定 JUnit 报告路径。
 
 ```bash
 WORKBENCH_JUNIT_PATH=artifacts/stage12-workbench.xml node projects/stage12/check-workbench.mjs
 ```
+
+设置 `WORKBENCH_EVIDENCE_PATH` 可同时保留三条本地服务链路的 JSON 证据。
+
+```bash
+WORKBENCH_JUNIT_PATH=/tmp/workbench.xml \
+WORKBENCH_EVIDENCE_PATH=/tmp/workbench-evidence.json \
+  node projects/stage12/check-workbench.mjs
+```
+
+- `result` 和 `checks` 记录本次检查结果与通过、失败项数。流程完成后才写入对应的 `flows` 项。
+- `flows.knowledge` 把本次导入的文档版本、回答和引用范围与同工作区的无证据拒答关联起来。
+- `flows.task` 把同一运行的审批、工单、失败尝试、新一轮执行及游标回放关联起来。
+- `flows.enterpriseDesktop` 把同一个回执事件的死信、重放、原审计与桌面版本审计关联起来。
+- `publicRequests` 采样公开 Edge 路由的本地 HTTP 耗时，按方法、路由模板和成功或失败每类最多记录两条。这里包含特意构造的失败请求，适合定位本次实测，不能推导生产 SLO。
+
+JSON 只保存路由模板、状态、耗时、合成业务编号和用于关联的追踪字段。正文、查询值、凭据和幂等键不进入报告。

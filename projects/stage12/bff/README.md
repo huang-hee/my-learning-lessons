@@ -92,3 +92,9 @@ BFF 后台同步计划和执行状态，续办已保存的审批、派发、取�
 写操作均带 `Idempotency-Key`。新建投递传 `runId: null` 时使用示例工单，否则由 BFF 从同工作区已成功的任务读取工单编号和标题。死信重放提交当前死信轮次的 `deliveryId`。Java 保存企业回执和投递记录，BFF 将本地审批状态与入站审计合并到查询结果中。
 
 `POST /v1/webhooks/enterprise` 接收 Edge 验证后的企业事件。BFF 验证内部凭据和验签标记，按事件里的租户、主体和工作区确认归属。演示故障在初始轮次返回 503 并写入尝试审计。首次成功的回调在一个 SQLite 事务内更新投影和审计并记录去重状态。相同事件已消费时返回 `duplicate: true`，该行为在 BFF 重启后继续生效。
+
+## 桌面核对备注
+
+`GET /v1/desktop/notes?workspaceId=…&eventId=…` 要求 `runs:read`，`POST /v1/desktop/notes` 还需要 `runs:write` 和 `Idempotency-Key`。两者只访问当前身份工作区中已消费成功的企业回执。备注从空文本和版本 0 开始。写入提交 `workspaceId`、`eventId`、`deviceId`、`baseVersion` 和 `text`。设备编号仅用于备注审计，访问权限来自 Edge 提供的可信租户和主体。正文按 Unicode 码点计数，保留首尾空白，最多 500 个码点，须包含非空白字符。
+
+SQLite 在同一个事务内比较基线版本并追加版本、幂等键和备注审计。同工作区用原键和原参数重试时，返回首次保存的版本及当时的最近 20 条审计。相同键配不同参数返回 `409 idempotency_conflict`。使用新键提交旧基线返回 `409 invalid_request`，客户端应重新读取最新版本并让用户决定如何处理冲突。企业回执及原审批审计仍由企业入口返回。

@@ -573,10 +573,47 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
   }
 }
 
-export async function startWeb(edgeUrl, port, signal) {
+function webEntry() {
   const web = join(stage, 'web');
   const require = createRequire(join(web, 'package.json'));
   const vite = join(dirname(require.resolve('vite/package.json')), 'bin', 'vite.js');
+  return { web, vite };
+}
+
+export async function buildDesktop(signal) {
+  const { web, vite } = webEntry();
+  await buildService('离线核对页面', process.execPath, [vite, 'build'], {}, web, signal);
+  const target = resolve(process.env.CARGO_TARGET_DIR || join(stage, 'target', 'desktop'));
+  const desktop = join(stage, 'desktop');
+  await buildService(
+    'Tauri 桌面端',
+    'cargo',
+    ['build', '--locked', '--features', 'native', '--bin', 'stage12-desktop'],
+    { CARGO_TARGET_DIR: target },
+    desktop,
+    signal,
+    1_200_000,
+  );
+  const binary = join(
+    target,
+    'debug',
+    process.platform === 'win32' ? 'stage12-desktop.exe' : 'stage12-desktop',
+  );
+  return (stack) =>
+    startChild(
+      '桌面核对窗口',
+      binary,
+      [],
+      {
+        STAGE12_EDGE_URL: stack.address,
+        STAGE12_DESKTOP_TOKEN: stack.demoKey,
+      },
+      desktop,
+    );
+}
+
+export async function startWeb(edgeUrl, port, signal) {
+  const { web, vite } = webEntry();
   const origin = address(port);
   const viteChild = startNode(
     'Vite',

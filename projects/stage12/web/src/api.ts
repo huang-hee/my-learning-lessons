@@ -1,4 +1,6 @@
 import type {
+  Stage12DesktopNote,
+  Stage12DesktopSaveRequest,
   Stage12EnterpriseConnectResponse,
   Stage12EnterpriseConnector,
   Stage12EnterpriseCreateRequest,
@@ -164,6 +166,19 @@ export interface EnterpriseApi {
   ): Promise<Stage12EnterpriseReceipt>;
 }
 
+export interface SyncApi extends Pick<EnterpriseApi, 'getEnterprise'> {
+  getDesktopNote(
+    workspaceId: string,
+    eventId: string,
+    signal?: AbortSignal,
+  ): Promise<Stage12DesktopNote>;
+  saveDesktopNote(
+    body: Stage12DesktopSaveRequest,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<Stage12DesktopNote>;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: Stage12ErrorCode;
@@ -220,6 +235,7 @@ function runPath(runId: string): string {
 const knowledgePath = '/v1/knowledge';
 const tasksPath = '/v1/tasks';
 const enterprisePath = '/v1/enterprise';
+const notesPath = '/v1/desktop/notes';
 
 function taskPath(runId: string): string {
   return `${tasksPath}/${encodeURIComponent(runId)}`;
@@ -232,14 +248,14 @@ function documentPath(sourceId: string): string {
 export function createApi(
   token: string,
   fetcher: typeof fetch = fetch,
-): WorkbenchApi & KnowledgeApi & TaskApi & EnterpriseApi {
+): WorkbenchApi & KnowledgeApi & TaskApi & EnterpriseApi & SyncApi {
   async function request<T>(
     path: string,
     signal?: AbortSignal,
     init: RequestInit = {},
   ): Promise<T> {
     const headers = new Headers(init.headers);
-    headers.set('Authorization', `Bearer ${token.trim()}`);
+    if (token.trim()) headers.set('Authorization', `Bearer ${token.trim()}`);
     headers.set('Accept', 'application/json');
     if (init.body !== undefined) headers.set('Content-Type', 'application/json');
 
@@ -409,6 +425,13 @@ export function createApi(
     getEnterprise(workspaceId, signal) {
       const query = new URLSearchParams({ workspaceId });
       return request(`${enterprisePath}?${query}`, signal);
+    },
+    getDesktopNote(workspaceId, eventId, signal) {
+      const query = new URLSearchParams({ workspaceId, eventId });
+      return request(`${notesPath}?${query}`, signal);
+    },
+    saveDesktopNote(body, key, signal) {
+      return post(notesPath, body, signal, { 'Idempotency-Key': key });
     },
     async connectEnterprise(workspaceId, key, signal) {
       return (

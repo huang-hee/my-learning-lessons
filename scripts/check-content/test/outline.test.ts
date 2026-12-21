@@ -35,12 +35,12 @@ const outline = [
 ];
 
 describe('parseOutlineLessons', () => {
-  it('从真实大纲中取出 198 节，保持文中顺序', () => {
+  it('从真实大纲中取出 201 节，保持文中顺序', () => {
     const lessons = parseOutlineLessons(readFileSync(`${repoRoot}/${OUTLINE_PATH}`, 'utf8'));
-    expect(lessons).toHaveLength(198);
+    expect(lessons).toHaveLength(201);
     expect(lessons[0]).toEqual({ id: '0.1', title: '这套课程怎么用' });
     expect(lessons[5]).toEqual({ id: 'R.1', title: '类型收窄与泛型' });
-    expect(lessons.at(-1)).toEqual({ id: '12.21', title: '审批、重放与审计' });
+    expect(lessons.at(-1)).toEqual({ id: '12.24', title: '故障演练、部署与复盘' });
   });
 
   it('只读「课程清单」一节，跳过表头和分隔行', () => {

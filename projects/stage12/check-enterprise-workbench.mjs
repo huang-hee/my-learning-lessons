@@ -5,6 +5,7 @@ import {
   responseMedia,
   validateJson,
 } from '../../packages/contracts/test/openapi-support.mjs';
+import { checkDesktopSync, desktopNoteUrl } from './check-desktop-workbench.mjs';
 
 const overviewPath = '/enterprise';
 const connectPath = '/enterprise/connect';
@@ -57,7 +58,16 @@ function assertDelivery(delivery, status, httpStatuses) {
   }
 }
 
-export async function enterpriseMatrix({ check, request, waitFor, workspaceIdFor, stack, signal }) {
+export async function enterpriseMatrix({
+  check,
+  request,
+  waitFor,
+  workspaceIdFor,
+  stack,
+  origin,
+  signal,
+  recordEvidence,
+}) {
   async function account() {
     const claims = { tenant_id: 'enterprise-workbench', sub: randomUUID() };
     const token = stack.token({ ...claims, scope: fullScope });
@@ -267,7 +277,7 @@ export async function enterpriseMatrix({ check, request, waitFor, workspaceIdFor
     auditIds(done, 2);
   });
 
-  await check('企业投递三次失败进入死信，Java 与 BFF 重启后并发重放只发起一轮', async () => {
+  await check('企业回执死信重放后进入 Rust 离线队列，重试与版本冲突保留原审计', async () => {
     const owner = await account();
     await connect(owner);
     const first = await create(owner, { scenario: 'always_fail' });
@@ -281,6 +291,22 @@ export async function enterpriseMatrix({ check, request, waitFor, workspaceIdFor
     assert.deepEqual(
       failed.audit.map(({ message }) => message),
       Array(3).fill(failureMessage),
+    );
+    const notes = desktopNoteUrl({ workspaceId: owner.workspaceId, eventId: failed.eventId });
+    expectStatus(await request(notes, { token: owner.token }), 404);
+    expectStatus(
+      await write(
+        '/desktop/notes',
+        {
+          workspaceId: owner.workspaceId,
+          eventId: failed.eventId,
+          deviceId: randomUUID(),
+          baseVersion: 0,
+          text: '回执尚未同步',
+        },
+        owner.token,
+      ),
+      404,
     );
 
     await stack.restartEnterprise();
@@ -338,6 +364,37 @@ export async function enterpriseMatrix({ check, request, waitFor, workspaceIdFor
     ).receipt;
     assert.equal(repeated.deliveries[1].deliveryId, latest.deliveryId);
     assert.deepEqual((await readOverview(owner)).receipts, [done]);
+    const desktop = await checkDesktopSync({
+      owner,
+      receipt: done,
+      request,
+      workspaceIdFor,
+      stack,
+      origin,
+      signal,
+    });
+    assert.deepEqual((await readOverview(owner)).receipts, [done]);
+    recordEvidence?.('enterpriseDesktop', {
+      workspaceId: done.workspaceId,
+      eventId: done.eventId,
+      traceId: done.traceId,
+      ticketId: done.ticketId,
+      externalId: done.externalId,
+      localStatus: done.localStatus,
+      deliveries: done.deliveries.map(({ deliveryId, round, requestId, status, attempts }) => ({
+        deliveryId,
+        round,
+        requestId,
+        status,
+        attempts: attempts.map(({ attempt, httpStatus, occurredAt }) => ({
+          attempt,
+          httpStatus,
+          occurredAt,
+        })),
+      })),
+      enterpriseAudit: done.audit.map(({ requestId, occurredAt }) => ({ requestId, occurredAt })),
+      desktop,
+    });
   });
 
   await check('企业回调校验原始字节、时间戳和原包重放，按事件去重且保留唯一消费审计', async () => {

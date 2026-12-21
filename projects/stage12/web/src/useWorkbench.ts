@@ -19,6 +19,7 @@ type Page =
   | 'knowledge'
   | 'tasks'
   | 'enterprise'
+  | 'sync'
   | 'permissions';
 
 function mergeRuns(previous: Run[], incoming: Run[]) {

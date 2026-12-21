@@ -2,6 +2,7 @@ import type { Stage12EventEnvelope, Stage12RequestContext } from '@mll/contracts
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { AgentError, MAX_EVENT_BATCH_SIZE, type AgentClient } from './agent.ts';
+import { routeDesktopNotes } from './desktop-routes.ts';
 import { enterpriseWebhookPath } from './enterprise-protocol.ts';
 import { receiveEnterpriseWebhook, routeEnterprise } from './enterprise-routes.ts';
 import type { EnterpriseApi } from './enterprise.ts';
@@ -256,6 +257,11 @@ export function createBffApp(options: BffOptions) {
           store,
           enterprise: options.enterprise,
         });
+        return;
+      }
+
+      if (path === '/v1/desktop/notes') {
+        await routeDesktopNotes(request, response, url, context, store.desktop);
         return;
       }
 

@@ -1,4 +1,9 @@
 export type {
+  Stage12DesktopAudit,
+  Stage12DesktopNote,
+  Stage12DesktopSaveRequest,
+} from './desktop.ts';
+export type {
   Stage12EnterpriseAttempt,
   Stage12EnterpriseAudit,
   Stage12EnterpriseConnector,

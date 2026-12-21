@@ -4,7 +4,7 @@ info:
   version: '1'
   description: |
     工作台通过 Rust Edge 调用 HTTP 接口和建立 WebSocket 连接。
-    配置 BFF 后，Edge 才注册工作区、会话、运行、知识库、工单任务、企业集成、换票和 WebSocket 路由。
+    配置 BFF 后，Edge 才注册工作区、会话、运行、知识库、工单任务、企业集成、桌面核对备注、换票和 WebSocket 路由。
     未注册的路径返回 404，已注册的路径使用不支持的方法时返回 405。受保护的路径先鉴权。
     Edge 接受可选的 X-Request-Id 和 traceparent。未提供有效的 X-Request-Id 时由 Edge 生成。
     业务请求体上限为 Edge 的 1 MiB 和 BFF 解析 JSON 时的 64 KiB。企业集成接口（含 Webhook）的请求体上限为 16 KiB。
@@ -1286,6 +1286,101 @@ paths:
         '502': { $ref: '#/components/responses/BadEnterpriseUpstream' }
         '503': { $ref: '#/components/responses/EnterpriseUnavailable' }
         '504': { $ref: '#/components/responses/EnterpriseTimeout' }
+  /v1/desktop/notes:
+    get:
+      operationId: getDesktopNote
+      summary: 查询企业回执的核对备注
+      description: |
+        需要 runs:read。回执须属于当前主体的工作区且已成功消费，企业回执可从 GET /v1/enterprise 取得。
+        还未保存备注时返回版本 0、空字符串和空审计列表。canWrite 表示当前身份还具备 runs:write。
+        只接受 workspaceId 和 eventId 查询参数，两者各出现一次。
+      parameters:
+        - $ref: '#/components/parameters/KnowledgeWorkspaceId'
+        - name: eventId
+          in: query
+          required: true
+          description: 企业回执的 eventId。
+          schema: { $ref: '#/components/schemas/ResourceId' }
+      responses:
+        '200':
+          description: 当前备注及截至该版本的最新 20 条审计，按版本升序排列
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/desktop.schema.json#/$defs/Note' }
+              example:
+                workspaceId: workspace_demo
+                eventId: event_demo
+                version: 0
+                text: ''
+                canWrite: true
+                audit: []
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': &desktopReceiptNotFound
+          description: 工作区或回执不存在、不属于当前身份，或回执尚未成功消费（not_found）
+          headers: *correlationHeaders
+          content: *errorContent
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+    post:
+      operationId: saveDesktopNote
+      summary: 保存企业回执的核对备注
+      description: |
+        需要 runs:read、runs:write 和 Idempotency-Key。deviceId 用作审计标签，身份与工作区归属以可信请求上下文为准。
+        baseVersion 必须等于云端当前版本。成功后版本加一并保留备注原文。查询参数必须省略。
+        用原键和原参数重试会返回原保存版本。同一主体在同一工作区内用同一键提交不同参数时返回 409 idempotency_conflict。
+        新键提交了旧版本时返回 409 invalid_request，客户端先读取云端新版本，再由用户决定如何处理。
+      parameters:
+        - $ref: '#/components/parameters/TaskIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/desktop.schema.json#/$defs/SaveRequest' }
+            example:
+              workspaceId: workspace_demo
+              eventId: event_demo
+              deviceId: device_demo
+              baseVersion: 0
+              text: ' 已核对住宿凭证 🧳 '
+      responses:
+        '200':
+          description: 本次保存的备注版本及截至该版本的最新 20 条审计，按版本升序排列
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/desktop.schema.json#/$defs/Note' }
+              example:
+                workspaceId: workspace_demo
+                eventId: event_demo
+                version: 1
+                text: ' 已核对住宿凭证 🧳 '
+                canWrite: true
+                audit:
+                  - version: 1
+                    deviceId: device_demo
+                    requestId: req_desktop_save
+                    occurredAt: '2026-05-06T09:00:00Z'
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': *desktopReceiptNotFound
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409':
+          description: 幂等键已用于其他参数（idempotency_conflict），或 baseVersion 与当前版本不一致（invalid_request）
+          headers: *correlationHeaders
+          content: *errorContent
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
   /v1/webhooks/enterprise:
     post:
       operationId: receiveEnterpriseWebhook

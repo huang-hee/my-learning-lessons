@@ -222,12 +222,19 @@ jobs:
           cargo test --locked --manifest-path projects/edge-policy-rust/Cargo.toml
           cargo test --locked --manifest-path projects/edge-gateway/rust/Cargo.toml
           node projects/stage12/check-edge.mjs
+      - name: 桌面本地核心与慢客户端演练
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/edge-target
+        run: |
+          cargo test --locked --manifest-path projects/stage12/desktop/Cargo.toml
+          node projects/realtime-gateway/contract-tests/src/cli.ts --target projects/realtime-gateway/node --junit "${{ runner.temp }}/slow-client.xml" -- 06-slow-client
       - name: 第十二阶段数据服务健康检查与双实例工作台联调
         env:
           COMPOSE_FILE: projects/stage12/compose.yaml
           REDIS_URL: redis://127.0.0.1:56379
           CARGO_TARGET_DIR: ${{ runner.temp }}/edge-target
           WORKBENCH_JUNIT_PATH: ${{ runner.temp }}/workbench-junit.xml
+          WORKBENCH_EVIDENCE_PATH: ${{ runner.temp }}/stage12-workbench.json
         run: |
           docker compose config --quiet
           trap 'docker compose down --volumes' EXIT
@@ -235,6 +242,29 @@ jobs:
           docker compose up --wait --wait-timeout 90
           docker compose ps
           node projects/stage12/check-workbench.mjs
+      - name: 入口采样、配置回滚与恢复验证
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/edge-target
+          WORKBENCH_JUNIT_PATH: ${{ runner.temp }}/workbench-junit.xml
+          WORKBENCH_EVIDENCE_PATH: ${{ runner.temp }}/stage12-workbench.json
+          STAGE12_SLOW_CLIENT_JUNIT_PATH: ${{ runner.temp }}/slow-client.xml
+          STAGE12_REPORT_PATH: ${{ runner.temp }}/stage12-release.json
+          EDGE_JUNIT_PATH: ${{ runner.temp }}/edge-junit.xml
+          STAGE12_REQUIRE_EVIDENCE: '1'
+        run: |
+          node --test projects/stage12/release/drill.test.mjs
+          node projects/stage12/release/drill.mjs
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: stage12-evidence
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/stage12-workbench.json
+            ${{ runner.temp }}/stage12-release.json
+            ${{ runner.temp }}/workbench-junit.xml
+            ${{ runner.temp }}/slow-client.xml
+            ${{ runner.temp }}/edge-junit.xml
 
   build:
     needs: [lint, typecheck, unit, content]

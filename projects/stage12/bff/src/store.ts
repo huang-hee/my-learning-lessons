@@ -9,6 +9,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AgentRun } from './agent.ts';
+import { DesktopStore } from './desktop-store.ts';
 import { EnterpriseStore } from './enterprise-store.ts';
 import { BffError } from './errors.ts';
 import { TaskStore } from './task-store.ts';
@@ -112,6 +113,7 @@ export class Store {
   readonly #db: DatabaseSync;
   readonly tasks: TaskStore;
   readonly enterprise: EnterpriseStore;
+  readonly desktop: DesktopStore;
 
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -140,6 +142,7 @@ export class Store {
       });
       this.tasks = new TaskStore(this.#db);
       this.enterprise = new EnterpriseStore(this.#db);
+      this.desktop = new DesktopStore(this.#db);
     } catch (error) {
       this.#db.close();
       throw error;

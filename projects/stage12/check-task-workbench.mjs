@@ -56,6 +56,7 @@ export async function taskMatrix({
   createSession,
   stack,
   signal,
+  recordEvidence,
 }) {
   async function accountForTasks() {
     const claims = { sub: randomUUID(), tenant_id: 'task-workbench' };
@@ -337,6 +338,11 @@ export async function taskMatrix({
   await check('Go 三次失败进入死信，手动重试可去重并保留旧执行及历史', async () => {
     const account = await accountForTasks();
     const waiting = await awaitingApproval(account, 'always_fail');
+    const approval = agentEvents(stack.agentDbPath, waiting.runId).find(
+      ({ type }) => type === 'tool.approval_required',
+    );
+    assert.equal(approval?.data.name, 'request_ticket');
+    assert.deepEqual(approval.data.arguments, { ...taskPlan, scenario: 'always_fail' });
     await decide(account, waiting, 'approve');
     const failed = await waitStatus(account, waiting, 'dead_letter');
     assert.ok(failed.jobId);
@@ -378,6 +384,11 @@ export async function taskMatrix({
     assert.equal(done.jobId, failed.jobId);
     assert.equal(done.traceId, failed.traceId);
     assert.match(done.ticketId, /^WO-\d+$/);
+    const authorized = agentEvents(stack.agentDbPath, done.runId).find(
+      ({ type }) => type === 'tool.completed',
+    );
+    assert.equal(authorized?.data.call_id, approval.data.call_id);
+    assert.deepEqual(authorized.data.result, { approved: true });
     assert.deepEqual(done.executions[0], original);
     assert.deepEqual(
       done.executions[1].attempts.map(({ attempt, status }) => [attempt, status]),
@@ -386,6 +397,31 @@ export async function taskMatrix({
     const events = await eventsFor(account, done);
     assertJobHistory(done, events);
     assert.deepEqual(events.slice(0, previous.length), previous);
+    const replayedEvents = await eventsFor(account, done, previous.at(-1).seq);
+    assert.deepEqual(replayedEvents, events.slice(previous.length));
+    recordEvidence?.('task', {
+      workspaceId: account.workspaceId,
+      runId: done.runId,
+      jobId: done.jobId,
+      traceId: done.traceId,
+      requestId: done.requestId,
+      ticketId: done.ticketId,
+      status: done.status,
+      approval: { callId: approval.data.call_id, approved: authorized.data.result.approved },
+      executions: done.executions.map(({ executionId, status, attempts }) => ({
+        executionId,
+        status,
+        attempts: attempts.map(({ attempt, status }) => ({ attempt, status })),
+      })),
+      events: events.map(({ seq, status, executionId, attempt }) => ({
+        seq,
+        status,
+        executionId,
+        attempt,
+      })),
+      replayAfter: previous.at(-1).seq,
+      replayCount: replayedEvents.length,
+    });
   });
 
   await check('任务列表、详情及写操作校验权限、工作区、租户和主体', async () => {
