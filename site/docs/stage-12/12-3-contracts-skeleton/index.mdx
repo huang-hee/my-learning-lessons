@@ -1,0 +1,67 @@
+---
+lesson: '12.3'
+language: typescript
+goals:
+  - 写出带租户和幂等键的任务请求契约
+  - 写出带版本、序号和关联 ID 的事件信封
+  - 用统一错误信封表达可重试性
+prerequisites:
+  - '12.2'
+---
+
+## 为什么需要
+
+G1 的 Rust Edge、G2 的 Node BFF 和后面的 Python、Go、Java 服务会由不同进程实现。没有公共契约，各服务会对错误、事件序号和幂等行为做出不同解释。本节先固定最小公共模型。
+
+## 原理
+
+任务请求至少携带租户、幂等键和用户输入。事件需要版本、类型、序号、runId 和 requestId。错误信封明确是否可重试，让调用方能区分业务失败和暂时不可用。
+
+<Figure name="stage-12/12-3-contracts-skeleton/event-envelope" caption="图 1　请求、事件和错误共用关联字段" alt="任务请求携带 tenantId 和 idempotencyKey，事件携带 version、seq、runId、requestId，错误信封携带 error、message、requestId 和 retryable。" />
+
+## 动手写
+
+<Command step={1} title="创建公共契约练习" command="pnpm lesson start 12.3" />
+
+打开 `workspace/12.3/src/index.ts`，先补齐租户和幂等键组成的任务键，并保留事件关联 ID。
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts"
+```
+
+<Command step={2} title="验证请求和事件基础字段" command="pnpm lesson test 12.3" />
+
+继续固定事件版本、序号起点和错误信封。序号从 1 开始，0 不能进入事件流。
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/solution/src/index.ts"
+```
+
+<Command step={3} title="验证完整公共契约" command="pnpm lesson test 12.3" />
+
+## 常见错误
+
+<Callout type="warning" title="只使用 idempotencyKey，不带 tenantId">不同租户可能使用相同的键。任务键需要包含租户上下文。</Callout>
+<Callout type="warning" title="事件序号从 0 开始">断线续传需要稳定的游标，事件序号应从 1 开始连续递增。</Callout>
+<Callout type="warning" title="错误信封没有 retryable">调用方无法区分暂时不可用和不可重试的业务错误。</Callout>
+
+## 自测题
+
+<Quiz type="single" question="幂等任务键至少应组合哪两个字段？" options={['prompt 和时间戳', 'tenantId 和 idempotencyKey', 'runId 和 worker 数量', '错误消息、HTTP 方法和调用方的完整运行环境信息']} answer={2} explanation="租户和幂等键共同确定调用方范围内的任务身份。" />
+<Quiz type="single" question="事件序号的第一个有效值是什么？" options={['0', '-1', '1', '由客户端随机生成']} answer={3} explanation="从 1 开始的连续序号能用于断线续传和补发。" />
+<Quiz type="single" question="事件为什么同时带 runId 和 requestId？" options={['runId 关联业务运行，requestId 关联一次请求链路', '两个字段用于显示不同颜色、排序结果以及改变页面布局样式', '其中一个字段可以随意删除', '为了替代租户 ID']} answer={1} explanation="两者的关联范围不同，组合后能追踪一次请求触发的运行。" />
+<Quiz type="single" question="retryable=true 表示什么？" options={['任务已经成功完成并且无需任何后续动作', '请求一定不会失败', '调用方可以在约定条件下重试', '服务可以忽略错误']} answer={3} explanation="retryable 只表达错误是否允许重试，实际重试仍要遵守幂等契约。" />
+<Quiz type="single" question="公共契约的版本字段解决什么问题？" options={['让每个服务使用不同的字段含义', '跳过兼容性测试', '把业务数据写进 Redis', '让消费者知道如何解释事件结构']} answer={4} explanation="版本字段支持结构演进和兼容性判断。" />
+
+## 练习
+
+判题要求包括租户幂等键、版本为 1 的事件、连续序号和关联 ID，以及带 retryable 字段的错误信封。
+
+<Command step={4} title="重新运行判题" command="pnpm lesson test 12.3" />
+
+## 小结
+
+公共契约先固定身份范围、幂等键、事件游标和错误可重试性，后续实现才能替换而不改变调用方语义。
+
+## 延伸阅读
+
+- [RFC 9110 HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+- [CloudEvents Specification](https://github.com/cloudevents/spec)

@@ -1,0 +1,100 @@
+---
+lesson: '12.6'
+language: rust
+goals:
+  - 写出按方法、路径、角色和请求体大小判断的策略
+  - 实现确定性的速率限制和拒绝原因
+  - 把 Webhook 签名与 Trace 上下文纳入策略结果
+prerequisites:
+  - '12.5'
+---
+
+## 为什么需要
+
+身份校验通过后，过量请求仍可能拖垮下游。12.6 把资源保护和敏感操作判断集中到 PolicySidecar，下游只消费明确的 Allow 或 Deny。
+
+<Command title="运行示例" command="pnpm lesson demo 12.6" />
+
+## 原理
+
+### 策略结果必须可判定
+
+方法、路径、角色、请求体大小和速率计数共同决定结果。策略拒绝要包含机器可读 code 和用户可读 reason。
+
+### 限流应尽早拒绝
+
+限流越靠近入口，越少占用数据库、队列和 worker。
+
+### 签名示例的范围
+
+示例中的 mock 签名只用于演示边界。生产实现需要接入经过查证的 HMAC 方案，并保留签名失败的拒绝结果。
+
+<Figure name="stage-12/12-6-policy-limits/overview" caption="图 1　限流与策略边车的请求边界" alt="客户端请求先到 Rust Edge，经过本节边界检查后再进入业务服务。" />
+
+## 动手写
+
+### 第 1 步：补齐核心类型和入口
+
+从 starter/src/lib.rs 开始，先完成最小可运行入口。
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/solution/src/lib.rs" lines="1-17"
+```
+
+### 第 2 步：接入边界行为
+
+把成功路径和失败路径都写成可观察结果。
+
+### 第 3 步：用契约测试锁住行为
+
+判题只检查公开行为，不检查具体写法。
+
+## 常见错误
+
+### 只按角色判断权限，忽略方法和路径。
+
+先看见外部现象，再回到入口边界修复。
+
+### 拒绝请求仍调用下游，放大入口故障。
+
+先看见外部现象，再回到入口边界修复。
+
+### 签名失败仍接受 Webhook，导致外部事件可伪造。
+
+先看见外部现象，再回到入口边界修复。
+
+## 自测题
+
+<Quiz type="single" question="策略边车的输出应该是什么？" options={['只返回一个没有字段、无法分类的字符串', 'Allow 或带 code/reason 的 Deny', '直接返回完整数据库行和内部字段', '把浏览器脚本作为策略结果返回']} answer={2} explanation="下游需要稳定、可判定的策略结果。" />
+
+<Quiz type="single" question="请求体超过限制时应怎样处理？" options={['继续读取完整正文并交给 Go worker 处理', '返回 body_too_large 并停止调用链', '把正文截断后继续执行原来的动作', '把原请求悄悄改成 GET 再继续处理']} answer={2} explanation="入口限制能防止大请求消耗下游资源。" />
+
+<Quiz type="single" question="为什么拒绝原因要有 code？" options={['让错误响应看起来更长一些', '让客户端能按类型展示、统计和重试', '用错误码替代 requestId 进行链路追踪', '让 token 可以绕过入口验证']} answer={2} explanation="机器可读 code 能支持稳定的 UI 和监控分类。" />
+
+<Quiz type="single" question="Trace 上下文至少关联哪两个值？" options={['页面颜色和字号等视觉信息', 'requestId 和 runId 两个关联字段', '用户名和密码等敏感身份字段', '端口和进程号等运行环境字段']} answer={2} explanation="两个 ID 能串起请求和业务运行。" />
+
+## 练习
+
+在 `workspace/12.6/src` 完成本节代码。判题会检查 6 条要求。
+
+- 核心公开入口可启动并返回本节规定的结果
+- 成功请求保留统一上下文
+- 失败请求返回固定状态和可读原因
+- 未通过检查的请求不会继续执行后续处理
+- 故障路径具备确定性，重复运行结果一致
+- 契约测试覆盖成功和失败状态
+
+<Command step={1} title="开始练习" command="pnpm lesson start 12.6" />
+<Command step={2} title="判题" command="pnpm lesson test 12.6" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 12.6" />
+
+## 小结
+
+限流与策略边车把平台边界的关键职责变成可运行、可判题的契约。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: 'axum Router', href: 'https://docs.rs/axum/latest/axum/struct.Router.html' },
+  { title: 'Tower Layer', href: 'https://docs.rs/tower/latest/tower/trait.Layer.html' },
+  { title: 'HTTP Bearer Authentication', href: 'https://www.rfc-editor.org/rfc/rfc6750' },
+]} />

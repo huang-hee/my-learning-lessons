@@ -1,0 +1,101 @@
+---
+lesson: '12.7'
+language: rust
+goals:
+  - 区分策略健康、失败关闭和显式降级
+  - 写出确定性的退避和审计上下文解析
+  - 用契约测试锁住故障状态的外部行为
+prerequisites:
+  - '12.6'
+---
+
+## 为什么需要
+
+平台层的难点出现在故障中。12.7 把策略不可用、失败关闭、显式降级、重试退避和审计字段写成可重复契约，服务才能在局部故障时保持可解释。
+
+<Command title="运行示例" command="pnpm lesson demo 12.7" />
+
+## 原理
+
+### 策略故障默认失败关闭
+
+默认策略不可用时拒绝请求。只有配置明确允许降级时才返回 policy_degraded，并把状态记录下来。
+
+### 重试需要确定性退避
+
+立即重试会让故障服务承受更大压力。按尝试次数增加等待时间，并设置上限。
+
+### 审计上下文来自 Edge
+
+requestId、tenantId 和 subjectId 是审计上下文的最小字段，缺少任何一个都不能生成完整记录。
+这些字段只能由已经完成鉴权的 Edge 注入，不能把客户端直接提交的同名请求头当作身份凭据。
+
+<Figure name="stage-12/12-7-edge-contracts/overview" caption="图 1　Edge 契约与故障测试的请求边界" alt="客户端请求先到 Rust Edge，经过本节边界检查后再进入业务服务。" />
+
+## 动手写
+
+### 第 1 步：补齐核心类型和入口
+
+从 starter/src/lib.rs 开始，先完成最小可运行入口。
+
+```rust file="../../../../lessons/stage-12/12-7-edge-contracts/solution/src/lib.rs" lines="1-13"
+```
+
+### 第 2 步：接入边界行为
+
+把成功路径和失败路径都写成可观察结果。
+
+### 第 3 步：用契约测试锁住行为
+
+判题只检查公开行为，不检查具体写法。
+
+## 常见错误
+
+### 策略不可用时默认放行，造成权限扩大。
+
+先看见外部现象，再回到入口边界修复。
+
+### 退避时间使用随机 sleep，导致测试不稳定。
+
+先看见外部现象，再回到入口边界修复。
+
+### 审计字段缺失仍写日志，无法关联责任主体。
+
+先看见外部现象，再回到入口边界修复。
+
+## 自测题
+
+<Quiz type="single" question="失败关闭的结果是什么？" options={['策略不可用时仍然放行全部请求', '返回 PolicyUnavailable 错误并停止调用', '删除当前请求关联的租户记录', '把当前调用者自动提升为管理员']} answer={2} explanation="失败关闭把无法判断的请求拒绝掉。" />
+
+<Quiz type="single" question="为什么重试需要退避？" options={['让 JSON 响应的字节数变得更短一些', '避免立即重复打满已经故障的依赖服务', '让用户在故障期间无需再次登录', '让故障请求可以跳过审计记录']} answer={2} explanation="退避给故障依赖恢复时间，并减小重试风暴。" />
+
+<Quiz type="single" question="审计上下文缺少 tenantId 时怎么办？" options={['使用一个预先写死的默认租户继续处理', '继续写入日志并忽略缺少的租户字段', '拒绝构造完整审计上下文并返回缺失字段错误', '把 tenantId 的位置改写成密码字段']} answer={3} explanation="缺少租户会让跨租户排查和授权失去依据。" />
+
+<Quiz type="single" question="契约测试最应关注什么？" options={['变量名称是否漂亮以及格式是否统一', '公开状态、错误和重试行为是否符合约定', '编辑器主题和本地配色是否一致', '依赖缓存目录是否位于预期路径']} answer={2} explanation="契约保护调用方真正能观察到的行为。" />
+
+## 练习
+
+在 `workspace/12.7/src` 完成本节代码。判题会检查 6 条要求。
+
+- 核心公开入口可启动并返回本节规定的结果
+- 成功请求保留统一上下文
+- 失败请求返回固定状态和可读原因
+- 未通过检查的请求不会继续执行后续处理
+- 故障路径具备确定性，重复运行结果一致
+- 契约测试覆盖成功和失败状态
+
+<Command step={1} title="开始练习" command="pnpm lesson start 12.7" />
+<Command step={2} title="判题" command="pnpm lesson test 12.7" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 12.7" />
+
+## 小结
+
+Edge 契约与故障测试把平台边界的关键职责变成可运行、可判题的契约。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: 'axum Router', href: 'https://docs.rs/axum/latest/axum/struct.Router.html' },
+  { title: 'Tower Layer', href: 'https://docs.rs/tower/latest/tower/trait.Layer.html' },
+  { title: 'HTTP Bearer Authentication', href: 'https://www.rfc-editor.org/rfc/rfc6750' },
+]} />

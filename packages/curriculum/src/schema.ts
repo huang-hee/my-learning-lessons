@@ -5,7 +5,7 @@ export const LESSON_ID_PATTERN = /^(?:0|[1-9]\d*|R)\.[1-9]\d*$/;
 export const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const MILESTONE_ID_PATTERN = /^m[1-9]\d*$/;
 
-/** 补课组的阶段 id：不在主线学习顺序里，按需学习；它的课计入全站 177 节总数，在路线图上单独显示自己的进度。 */
+/** 补课组的阶段 id：不在主线学习顺序里，按需学习；它的课计入全站课程总数，在路线图上单独显示自己的进度。 */
 export const REMEDIAL_STAGE_ID = 'R';
 
 const text = (description: string) =>

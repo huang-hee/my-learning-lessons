@@ -1,0 +1,274 @@
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::http::{HeaderMap, header};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::config::{Config, sha256};
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AuthContext {
+    pub subject: String,
+    pub tenant_id: String,
+    pub scopes: Vec<String>,
+    pub method: &'static str,
+}
+
+#[derive(Clone)]
+pub struct Authenticator {
+    config: Arc<Config>,
+    client: reqwest::Client,
+    cache: Arc<RwLock<Option<CachedJwks>>>,
+}
+
+#[derive(Clone)]
+struct CachedJwks {
+    keys: HashMap<String, Jwk>,
+    expires_at: SystemTime,
+}
+
+#[derive(Clone, Deserialize)]
+struct Jwks {
+    keys: Vec<Jwk>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Jwk {
+    kid: String,
+    kty: String,
+    n: String,
+    e: String,
+    alg: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Claims {
+    sub: String,
+    iss: String,
+    aud: Audience,
+    exp: usize,
+    #[serde(default)]
+    nbf: Option<usize>,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audience {
+    fn contains(&self, expected: &str) -> bool {
+        match self {
+            Self::One(value) => value == expected,
+            Self::Many(values) => values.iter().any(|value| value == expected),
+        }
+    }
+}
+
+impl Authenticator {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config: Arc::new(config),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("固定的 JWKS 客户端配置必须有效"),
+            cache: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub async fn authenticate(&self, headers: &HeaderMap) -> Result<AuthContext, &'static str> {
+        let token = bearer(headers).ok_or("unauthorized")?;
+        if self.config.api_key_hashes.contains(&sha256(token)) {
+            return Ok(AuthContext {
+                subject: format!("api-key:{}", &sha256(token)[..12]),
+                tenant_id: "api-key".into(),
+                scopes: vec!["*".into()],
+                method: "api_key",
+            });
+        }
+        if self.config.jwks_url.is_some() {
+            return self.authenticate_jwt(token).await;
+        }
+        Err("unauthorized")
+    }
+
+    async fn authenticate_jwt(&self, token: &str) -> Result<AuthContext, &'static str> {
+        let header = decode_header(token).map_err(|_| "unauthorized")?;
+        if header.alg != Algorithm::RS256 {
+            return Err("unauthorized");
+        }
+        let kid = header.kid.ok_or("unauthorized")?;
+        let jwk = self.get_jwk(&kid).await.ok_or("unauthorized")?;
+        if jwk.kty != "RSA"
+            || jwk
+                .alg
+                .as_deref()
+                .is_some_and(|algorithm| algorithm != "RS256")
+        {
+            return Err("unauthorized");
+        }
+        let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e).map_err(|_| "unauthorized")?;
+        let issuer = self.config.issuer.as_deref().ok_or("unauthorized")?;
+        let audience = self.config.audience.as_deref().ok_or("unauthorized")?;
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[issuer]);
+        validation.set_audience(&[audience]);
+        let token_data = decode::<Claims>(token, &key, &validation).map_err(|_| "unauthorized")?;
+        let claims = token_data.claims;
+        if claims.iss != issuer || !claims.aud.contains(audience) || claims.exp <= now() {
+            return Err("unauthorized");
+        }
+        if claims.nbf.is_some_and(|not_before| not_before > now()) {
+            return Err("unauthorized");
+        }
+        let tenant_id = claims.tenant_id.ok_or("unauthorized")?;
+        let mut scopes = claims.scopes;
+        if let Some(scope) = claims.scope {
+            scopes.extend(scope.split_whitespace().map(str::to_owned));
+        }
+        scopes.sort();
+        scopes.dedup();
+        Ok(AuthContext {
+            subject: claims.sub,
+            tenant_id,
+            scopes,
+            method: "oidc",
+        })
+    }
+
+    async fn get_jwk(&self, kid: &str) -> Option<Jwk> {
+        if let Some(cached) = self
+            .cache
+            .read()
+            .await
+            .as_ref()
+            .filter(|cache| cache.expires_at > SystemTime::now())
+        {
+            if let Some(key) = cached.keys.get(kid) {
+                return Some(key.clone());
+            }
+        }
+        let url = self.config.jwks_url.as_deref()?;
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let jwks = response.json::<Jwks>().await.ok()?;
+        let keys = jwks
+            .keys
+            .into_iter()
+            .map(|key| (key.kid.clone(), key))
+            .collect();
+        let cache = CachedJwks {
+            keys,
+            expires_at: SystemTime::now() + Duration::from_secs(300),
+        };
+        let result = cache.keys.get(kid).cloned();
+        *self.cache.write().await = Some(cache);
+        result
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim_start_matches(' ');
+    (scheme.eq_ignore_ascii_case("Bearer")
+        && !token.is_empty()
+        && !token.chars().any(char::is_whitespace))
+    .then_some(token)
+}
+
+fn now() -> usize {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            host: "127.0.0.1".into(),
+            port: 4070,
+            api_key_hashes: [sha256("demo-key")].into_iter().collect(),
+            jwks_url: None,
+            issuer: None,
+            audience: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_api_key_and_builds_context() {
+        let authenticator = Authenticator::new(config());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer demo-key"),
+        );
+
+        let context = authenticator
+            .authenticate(&headers)
+            .await
+            .expect("API Key 应通过");
+
+        assert_eq!(context.tenant_id, "api-key");
+        assert_eq!(context.method, "api_key");
+        assert_eq!(context.scopes, ["*"]);
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_or_malformed_bearer_credentials() {
+        let authenticator = Authenticator::new(config());
+        for value in ["Bearer wrong", "Basic demo-key", "Bearer demo-key extra"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static(value));
+            assert_eq!(
+                authenticator.authenticate(&headers).await,
+                Err("unauthorized")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepts_multiple_spaces_between_scheme_and_credential() {
+        let authenticator = Authenticator::new(config());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer   demo-key"),
+        );
+
+        assert!(authenticator.authenticate(&headers).await.is_ok());
+    }
+
+    #[test]
+    fn audience_accepts_single_or_multiple_values() {
+        assert!(Audience::One("workbench".into()).contains("workbench"));
+        assert!(Audience::Many(vec!["other".into(), "workbench".into()]).contains("workbench"));
+        assert!(!Audience::One("other".into()).contains("workbench"));
+    }
+}

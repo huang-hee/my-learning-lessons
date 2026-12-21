@@ -245,9 +245,9 @@ describe('roadmapItems / roadmapEntries', () => {
     ).toEqual(['stage:0', 'branch:R', 'stage:1', 'M:m1', 'stage:2', 'M:m2']);
   });
 
-  it('真实总表：13 个阶段（含补课组）和 5 个里程碑都出现，补课组排在阶段 0 之后', () => {
+  it('真实总表：14 个阶段（含补课组）和 5 个里程碑都出现，补课组排在阶段 0 之后', () => {
     const items = roadmapItems(real);
-    expect(items.filter((item) => item.type === 'stage')).toHaveLength(12);
+    expect(items.filter((item) => item.type === 'stage')).toHaveLength(13);
     expect(items.filter((item) => item.type === 'branch')).toHaveLength(1);
     expect(items.filter((item) => item.type === 'milestone')).toHaveLength(5);
     expect(items[1]).toMatchObject({ type: 'branch', stage: { id: 'R' } });
