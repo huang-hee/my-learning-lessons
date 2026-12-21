@@ -47,7 +47,10 @@ export function LessonHeader({ context }: { context: LessonContext }) {
           </li>
         </ol>
       </nav>
-      <h1 className="mll-lesson-header__title">
+      <h1
+        className="mll-lesson-header__title"
+        data-has-enumeration={lesson.title.includes('、') || undefined}
+      >
         {lesson.id} {lesson.title}
       </h1>
       <ul className="mll-lesson-meta" aria-label="课程信息">
