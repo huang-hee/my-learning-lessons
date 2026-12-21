@@ -2,68 +2,121 @@
 lesson: '12.1'
 language: typescript
 goals:
-  - 说清企业智能运营工作台的三类角色和三条业务流
-  - 写出包含触发条件、结果状态和服务目标的产品 brief
-  - 判断可用性、延迟和成本指标如何影响后续实现
+  - 说清三类角色各自要完成的业务旅程
+  - 写出包含触发条件、结果和状态的产品 brief
+  - 判断可用性、入口延迟和单位成本是否达标
 prerequisites:
   - '11.2'
 ---
 
 ## 为什么需要
 
-单个服务能运行，不代表产品边界已经明确。第十二批会把 Web、Rust Edge、Node、Python、Go、Java 和桌面端接成一个工作台。先固定用户、业务流和非功能目标，后面的契约才有验收依据。
+业务执行人员提交「给客户创建工单」的计划。接口返回了成功，工作台就显示「已完成」，但审批人还没点同意，客户系统里也没有工单。接口收到了计划，用户要做的事却还没完成。
 
-本节使用三条贯穿业务流。知识问答需要返回引用，受控执行需要等待审批，企业事件需要保留失败状态和审计线索。
+产品 brief 是一份简短的约定，写清谁来用、触发了什么、系统要给出什么结果。12.2 会用这三条旅程划分服务边界，12.3 会把 API 和事件里使用的字段定成公共契约。
 
 ## 原理
 
-产品 brief 记录角色、触发条件、预期结果和服务目标。状态描述流程阶段，不把 `needs_approval` 误写成成功，也不把没有证据的回答伪装成完成。
+### 先写用户能验收的结果
 
-<Figure name="stage-12/12-1-product-brief/product-journeys" caption="图 1　三条业务流共享产品目标，但返回状态不同" alt="知识问答返回带引用的完成状态，受控执行进入 needs_approval，企业事件可能进入 failed，三条流程共用可用性和延迟目标。" />
+<Figure name="stage-12/12-1-product-brief/product-journeys" caption="图 1　三条旅程的触发条件、结果和示例状态" alt="知识运营人员问答得到带 sourceId 的引用，示例状态为 completed。业务执行人员提交会产生副作用的计划，进入 needs_approval。系统管理员能跟踪企业事件，投递失败时看到 failed。" />
+
+| 角色与旅程 | 用什么场景验收 |
+| --- | --- |
+| 知识运营人员 · 知识问答 | 导入报销制度后问「发票丢了怎么办」，回答要带可回查的 `sourceId`。换成资料没覆盖的问题，页面展示拒答。 |
+| 业务执行人员 · 受控执行 | 提交创建工单的计划，批准前工作台显示等待审批，外部工单数仍为 0。批准后才创建执行任务，工作台能查到最终结果。 |
+| 系统管理员 · 企业事件 | 企业系统推送工单变更，工作台显示结果并保留审计。模拟下游故障后能看到失败和重试记录，并可用 `requestId` 关联本次请求的审计。 |
+
+`status` 是一次旅程的示例状态，`outcome` 描述这条旅程要交付的结果。受控执行例子停在等待审批，所以它的产品状态是 `needs_approval`。12.3 的公共运行状态把同一阶段叫作 `waiting_approval`。工作台把公共状态映射成产品展示时，`waiting_approval` 对应 brief 里的 `needs_approval`。用户看到的文案可以写成「等待审批」。
+
+从仓库根目录运行 `pnpm lesson demo 12.1`，第 2 幕会打印三条旅程各自的示例状态。
+
+```text title="运行输出（节选）"
+第 2 幕　触发条件和结果
+knowledge-answer [completed] 知识运营人员导入文档后发起问答 → 返回带 sourceId 的引用，证据不足时拒答
+approved-task [needs_approval] 业务执行人员提交会修改外部状态的计划 → 批准后才创建执行任务，工作台显示最终结果
+enterprise-webhook [failed] 企业系统通过 Webhook 推送事件 → 写入审计并通知工作台，失败时保留重试记录
+```
+
+### 给目标加上统计口径
+
+SLO（服务等级目标）约定某项服务指标要达到什么水平。先定采样范围、计时点和窗口，才能判断目标达没达到。本课用下面两个入口目标，窗口均为最近 30 天。
+
+| 目标 | 口径 |
+| --- | --- |
+| 可用性 ≥ 99.9% | 在公开 API 客户端统计三条旅程的合格请求，应答符合接口约定的请求数 ÷ 合格请求总数。无效输入和预期鉴权拒绝不进入分母，服务异常及超时保留在分母。流程正确返回「等待审批」时，入口应答合格。 |
+| P95 延迟 ≤ 800ms | 在同一客户端，从发出请求计到收到合约规定的入口应答。流式接口计到首个有效业务事件，异步接口计到接收回执。给成功样本的耗时排序，取第 `ceil(样本数 × 0.95)` 项。审批和后台任务的耗时单独记账。 |
+
+例如，10,000 次合格请求里有 11 次超时，可用性是 99.89%，低于目标。如果成功应答的 P95 是 720ms，延迟目标仍然达标。两项要分别检查。练习只检验 brief 里的两个目标值，最终采样和故障演练在 12.23、12.24。
+
+### 算出每条旅程的成本
+
+按同一个 30 天窗口，用「旅程总成本 ÷ 成功完成数」比较单位成本。用 `runId` 归并一条旅程的模型调用、检索和任务重试，把失败和重试的支出留在分子里。固定基础设施费用按统一的用量规则分摊到各旅程。
+
+例如一批问答样本的模型费用为 ¥36，检索和分摊费用为 ¥12，成功完成 800 次，平均 ¥0.06/次。如果样本预算是 ¥0.05/次，这组数据超出预算。先拆开看模型调用、检索和重复执行各花了多少，再对照引用和拒答验收，判断减少哪部分开销。
 
 ## 动手写
 
-<Command step={1} title="创建产品 brief 练习" command="pnpm lesson start 12.1" />
+先从仓库根目录运行 `pnpm lesson start 12.1`。接下来只改 `workspace/12.1/src/index.ts` 的 `buildProductBrief()`。每步都从仓库根目录运行 `pnpm lesson test 12.1`。
 
-打开 `workspace/12.1/src/index.ts`，先补齐产品角色，并保留产品名称。
+### 第一步：固定产品和角色
 
-```ts file="../../../../lessons/stage-12/12-1-product-brief/examples/steps/step1/src/index.ts"
+保留返回对象的 `name`，按知识运营人员、业务执行人员、系统管理员的顺序填入 `actors`。这三类角色会在下一步触发各自的旅程。本步通过 **1/5**，通过的是名称和角色要求。
+
+```ts file="../../../../lessons/stage-12/12-1-product-brief/examples/steps/step1/src/index.ts" lines="13-20"
 ```
 
-<Command step={2} title="验证角色和产品名称" command="pnpm lesson test 12.1" />
+### 第二步：写三条旅程
 
-继续补齐三条业务流和服务目标。受控执行在用户确认前保持 `needs_approval`。
+替换 `journeys`，按知识问答、受控执行、企业事件排列。用 `trigger` 记录用户动作或外部事件，用 `outcome` 约定结果，`status` 留下要验收的示例状态。本步通过 **4/5**，剩下入口服务目标。
 
-```ts file="../../../../lessons/stage-12/12-1-product-brief/solution/src/index.ts"
+```ts file="../../../../lessons/stage-12/12-1-product-brief/examples/steps/step2/src/index.ts" lines="17-36"
 ```
 
-<Command step={3} title="验证完整产品 brief" command="pnpm lesson test 12.1" />
+### 第三步：写下入口服务目标
+
+替换 `slo`。可用性用百分数 `99.9`，延迟用毫秒 `800`。本步通过 **5/5**。
+
+```ts file="../../../../lessons/stage-12/12-1-product-brief/solution/src/index.ts" lines="37-37"
+```
 
 ## 常见错误
 
-<Callout type="warning" title="把审批流程直接标成 completed">创建执行计划只代表进入审批阶段。用户确认前应保留 `needs_approval`。</Callout>
-<Callout type="warning" title="只写功能列表，不写结果状态">没有状态就无法判断失败、等待审批和完成是否被正确展示。</Callout>
-<Callout type="warning" title="把延迟目标写成一句形容词">后续压测需要数字。brief 应包含可用性和延迟目标。</Callout>
+- **产品只有管理员一个角色。** 补上知识运营人员和业务执行人员，按判题约定的顺序写入 `actors`。
+- **示例只有知识问答和受控执行。** 加回 `enterprise-webhook`，让企业事件也能沿同一份 brief 验收。
+- **打印出一条只有状态的旅程。** 为该旅程写明触发动作与用户能检查的结果。空字符串和全空格都会被判题拦下。
+- **提交计划后直接出现 `completed`。** 将 `approved-task` 的示例状态改为 `needs_approval`，它停在等待用户批准的阶段。
+- **示例打印 `0.999%` 或 `0.8ms`。** 这两个字段分别按百分数和毫秒存储，填入 `99.9` 和 `800`。
 
 ## 自测题
 
-<Quiz type="single" question="受控执行在用户确认前应处于什么状态？" options={['completed：任务已经执行完成并返回最终结果', 'needs_approval：等待确认', 'failed：流程已经失败', 'draft：计划尚未提交']} answer={2} explanation="创建计划和完成执行是两个阶段，确认前保留 needs_approval。" />
-<Quiz type="single" question="产品 brief 为什么要写三条业务流？" options={['为了让所有服务共用一张业务表并跳过边界', '为了跳过权限和失败状态', '为了给契约和端到端验收提供主线', '为了让所有语言改成同一种实现']} answer={3} explanation="业务流提供契约、联调和最终验收的共同场景。" />
-<Quiz type="single" question="哪一项属于可检查的服务目标？" options={['99.9% 可用、P95 延迟 800ms', '系统应该很好用并且稳定', '页面看起来专业、清晰，并且让用户觉得系统稳定', '所有请求都应该尽快完成']} answer={1} explanation="数字化目标才能在测试和运行中检查。" />
-<Quiz type="single" question="知识问答完成时最重要的业务证据是什么？" options={['随机生成的回答编号', '任务执行器的 worker 数量', '桌面窗口标题和状态', '带 sourceId 的引用']} answer={4} explanation="回答需要能追溯到知识来源。" />
-<Quiz type="single" question="企业事件失败时产品应保留什么？" options={['把失败改成 completed', '失败状态和可关联的审计线索', '删除失败事件和返回正文', '让浏览器猜测是否需要重试']} answer={2} explanation="失败状态和审计信息支持后续重试与排查。" />
+<Quiz type="single" question="创建工单的计划已经收下，审批人还没同意。这条旅程的示例状态是什么？" options={['completed，接口已经应答', 'needs_approval，等待批准', 'failed，暂时找不到工单', 'cancelled，计划已经取消']} answer={2} explanation="收到计划只进入等待审批。工单是否建立需要看批准后的执行结果，接口应答成功不能推出 completed。" />
+<Quiz type="single" question="运行接口返回 waiting_approval，工作台需要对照本节 brief。应该对应哪个状态？" options={['completed，接口调用结束', 'failed，工单还未建立', 'running，系统正在执行任务', 'needs_approval，等待用户批准']} answer={4} explanation="两个名字描述同一阶段。running 表示正在执行，批准前还没到这一步。" />
+<Quiz type="single" question="30 天内有 10,000 次合格请求，其中 11 次超时。可用性是否达到 99.9%？" options={['未达到，实际为 99.89%', '达到，显示两位有效数字就足够', '达到，超时请求无需进入统计', '无法判断，还需要审批耗时']} answer={1} explanation="超时保留在分母，9,989 ÷ 10,000 = 99.89%。四舍五入成 99.9% 会掩盖这次超标。" />
+<Quiz type="single" question="流式问答在 500ms 返回首个有效业务事件，3 秒返回完整答案。入口延迟统计取哪个值？" options={['0ms，流连接建立就算完成', '3 秒，答案全部生成的时间', '500ms，首个有效业务事件', '2.5 秒，扣除开始阶段之后的生成时间']} answer={3} explanation="此 SLO 观察用户何时收到首个有效业务事件。完整答案耗时要用另一项指标衡量。" />
+<Quiz type="single" question="检索不到能支撑回答的材料。哪种结果符合知识问答的验收？" options={['编一个 sourceId 让界面能点开', '向用户明确说明证据不足并拒答', '返回背景知识并标为有引用的答案', '把查询改成修改企业工单的任务']} answer={2} explanation="拒答是为证据不足设计的结果。带引用的回答需要用 sourceId 指向可追溯的资料。" />
+<Quiz type="single" question="800 次问答成功，模型支出 ¥36，检索和分摊支出 ¥12。预算为 ¥0.05/次，怎么算？" options={['¥0.045/次，只算模型费用', '¥0.015/次，只算检索和分摊', '¥0.05/次，用预算代替账单', '¥0.06/次，用总支出除以成功数']} answer={4} explanation="¥48 ÷ 800 = ¥0.06，超出样本预算。只算模型会漏掉这条旅程消耗的其他资源。" />
 
 ## 练习
 
-判题要求包括保留产品名称、列出三类角色、覆盖三条业务流、保留 `needs_approval` 状态，以及声明可检查的可用性和延迟目标。
+判题逐项检查下面五条要求。
 
-<Command step={4} title="重新运行判题" command="pnpm lesson test 12.1" />
+1. 定义产品名称和三类角色
+2. 覆盖知识问答、受控执行和企业事件三条业务流
+3. 为每条业务流写清触发条件和结果
+4. 把需要人工确认的执行流标成 needs_approval
+5. 声明可检查的可用性和延迟目标
+
+<Command step={1} title="创建产品 brief 练习" command="pnpm lesson start 12.1" />
+
+<Command step={2} title="运行判题" command="pnpm lesson test 12.1" />
+
+<Command step={3} title="查看自己写出的产品 brief" command="pnpm lesson demo 12.1 --mine" />
 
 ## 小结
 
-产品 brief 固定用户、业务流、状态和服务目标，为后续边界与契约提供验收依据。
+三条业务旅程分别用可追溯的引用、审批前后的执行记录、失败与重试审计来验收。给服务目标写清统计口径，成本按完整旅程归集。
 
 ## 延伸阅读
 
-- [OpenTelemetry Trace Context](https://www.w3.org/TR/trace-context/)
-- [SRE Workbook](https://sre.google/workbook/)
+- [Google SRE Workbook · Implementing SLOs](https://sre.google/workbook/implementing-slos/)

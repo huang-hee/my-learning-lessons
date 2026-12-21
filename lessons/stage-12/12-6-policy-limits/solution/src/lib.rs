@@ -1,17 +1,105 @@
-use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
-#[derive(Clone, Debug, PartialEq)] pub enum Decision { Allow, Deny { code: &'static str, reason: &'static str } }
-#[derive(Clone)] pub struct PolicySidecar { budget: Arc<AtomicUsize>, limit: usize }
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use tokio::sync::Semaphore;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny {
+        code: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl Decision {
+    pub fn deny(code: &'static str, reason: &'static str) -> Self {
+        Self::Deny { code, reason }
+    }
+}
+
+#[derive(Clone)]
+pub struct PolicySidecar {
+    used: Arc<AtomicUsize>,
+    limit: usize,
+}
+
 impl PolicySidecar {
-    pub fn new(limit: usize) -> Self { Self { budget: Arc::new(AtomicUsize::new(0)), limit } }
+    pub fn new(limit: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
     pub fn check(&self, method: &str, path: &str, role: &str, body_bytes: usize) -> Decision {
-        if method != "POST" || path != "/v1/actions" { return Decision::Deny { code:"method_not_allowed", reason:"动作只接受 POST /v1/actions" }; }
-        if role != "operator" && role != "admin" { return Decision::Deny { code:"insufficient_scope", reason:"当前身份没有执行动作的权限" }; }
-        if body_bytes > 1024 { return Decision::Deny { code:"body_too_large", reason:"请求体超过 1 KiB" }; }
-        let used = self.budget.fetch_add(1, Ordering::SeqCst) + 1;
-        if used > self.limit { return Decision::Deny { code:"rate_limited", reason:"短时间内的动作数量超过限额" }; }
+        if method != "POST" || path != "/v1/actions" {
+            return Decision::deny("method_not_allowed", "动作只接受 POST /v1/actions");
+        }
+        if role != "operator" && role != "admin" {
+            return Decision::deny("insufficient_scope", "当前身份没有执行动作的权限");
+        }
+        if body_bytes > 1024 {
+            return Decision::deny("body_too_large", "请求体超过 1 KiB");
+        }
+        let counted = self
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used < self.limit).then(|| used + 1)
+            });
+        if counted.is_err() {
+            return Decision::deny("rate_limited", "当前窗口的动作数量已达上限");
+        }
         Decision::Allow
     }
-    pub fn reset(&self) { self.budget.store(0, Ordering::SeqCst); }
+
+    pub fn reset(&self) {
+        self.used.store(0, Ordering::Relaxed);
+    }
 }
-pub fn verify_webhook_signature(signature: &str, body: &str) -> bool { signature == format!("mock-sha256:{}", body.len()) }
-pub fn trace_context(request_id: &str, run_id: &str) -> String { format!("requestId={request_id};runId={run_id}") }
+
+pub fn check_origin(origin: Option<&str>, allowed_origins: &[&str]) -> Decision {
+    match origin {
+        None => Decision::Allow,
+        Some(value) if allowed_origins.contains(&value) => Decision::Allow,
+        Some(_) => Decision::deny("origin_denied", "来源不在白名单内"),
+    }
+}
+
+pub struct ConcurrencyLimiter {
+    permits: Semaphore,
+}
+
+impl ConcurrencyLimiter {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            permits: Semaphore::new(limit),
+        }
+    }
+
+    pub fn run<T>(&self, operation: impl FnOnce() -> T) -> Result<T, Decision> {
+        let _permit = self
+            .permits
+            .try_acquire()
+            .map_err(|_| Decision::deny("concurrency_limited", "没有空闲执行名额"))?;
+        Ok(operation())
+    }
+}
+
+pub fn check_webhook(
+    signature: &str,
+    body: &[u8],
+    verify: impl FnOnce(&str, &[u8]) -> bool,
+) -> Decision {
+    if verify(signature, body) {
+        Decision::Allow
+    } else {
+        Decision::deny("signature_invalid", "Webhook 签名校验失败")
+    }
+}
+
+pub fn trace_context(request_id: &str, run_id: &str) -> String {
+    format!("requestId={request_id};runId={run_id}")
+}

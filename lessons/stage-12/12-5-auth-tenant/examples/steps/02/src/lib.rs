@@ -1,28 +1,117 @@
-use axum::{extract::State, http::{HeaderMap, StatusCode}, response::IntoResponse, routing::get, Json, Router};
+use axum::{
+    Extension, Json, Router,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
 use serde::Serialize;
-use std::sync::Arc;
+use serde_json::json;
 
-#[derive(Clone)] pub struct AppState { verifier: Arc<Verifier> }
-impl AppState { pub fn new() -> Self { Self { verifier: Arc::new(Verifier::demo()) } } }
-#[derive(Clone)] pub struct Verifier { tokens: Vec<(String, Claims)> }
-#[derive(Clone, Debug, PartialEq)] pub struct Claims { pub subject: String, pub tenant: String, pub scopes: Vec<String> }
-impl Verifier { pub fn demo() -> Self { Self { tokens: vec![
-    ("demo-alice".into(), Claims { subject:"alice".into(), tenant:"acme".into(), scopes:vec!["runs:read".into()] }),
-    ("demo-admin".into(), Claims { subject:"admin".into(), tenant:"acme".into(), scopes:vec!["runs:read".into(),"runs:write".into()] }),
-] } } }
-#[derive(Serialize)] struct Identity { subject: String, tenant: String, scopes: Vec<String> }
-
-pub fn authenticate(headers: &HeaderMap, verifier: &Verifier) -> Result<Claims, StatusCode> {
-    let raw = headers.get("authorization").and_then(|v| v.to_str().ok()).ok_or(StatusCode::UNAUTHORIZED)?;
-    let mut parts = raw.split_whitespace();
-    let scheme = parts.next().ok_or(StatusCode::UNAUTHORIZED)?;
-    if !scheme.eq_ignore_ascii_case("bearer") { return Err(StatusCode::UNAUTHORIZED); }
-    let token = parts.next().ok_or(StatusCode::UNAUTHORIZED)?;
-    if parts.next().is_some() { return Err(StatusCode::UNAUTHORIZED); }
-    verifier.tokens.iter().find(|(candidate, _)| candidate == token).map(|(_, claims)| claims.clone()).ok_or(StatusCode::UNAUTHORIZED)
+#[derive(Clone)]
+pub struct AppState {
+    verifier: Verifier,
 }
-pub fn app(state: AppState) -> Router { Router::new().route("/healthz", get(|| async { "ok" })).route("/v1/me", get(me)).with_state(state) }
-async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<impl IntoResponse, StatusCode> {
-    let claims = authenticate(&headers, &state.verifier)?;
-    Ok(Json(Identity { subject: claims.subject, tenant: claims.tenant, scopes: claims.scopes }))
+
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            verifier: Verifier::demo(),
+        }
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone)]
+pub struct Verifier;
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AuthContext {
+    pub subject: String,
+    pub tenant: String,
+    pub scopes: Vec<String>,
+}
+
+impl Verifier {
+    pub fn demo() -> Self {
+        Self
+    }
+
+    // 固定身份资料由课程提供，模拟凭据验证成功后的资料。
+    pub fn verify(&self, credential: &str) -> Option<AuthContext> {
+        let (subject, tenant, scopes): (_, _, &[_]) = match credential {
+            "demo-alice" => ("alice", "acme", &["runs:read"]),
+            "demo-admin" => ("admin", "acme", &["runs:read", "runs:write"]),
+            "demo-bob" => ("bob", "beta", &["runs:read", "runs:write:preview"]),
+            _ => return None,
+        };
+        Some(AuthContext {
+            subject: subject.into(),
+            tenant: tenant.into(),
+            scopes: scopes.iter().map(|scope| (*scope).into()).collect(),
+        })
+    }
+}
+
+pub fn authenticate(headers: &HeaderMap, verifier: &Verifier) -> Result<AuthContext, StatusCode> {
+    let values = headers.get_all(header::AUTHORIZATION);
+    let mut values = values.iter();
+    let value = values.next().ok_or(StatusCode::UNAUTHORIZED)?;
+    let raw = value.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let (scheme, credential) = raw.split_once(' ').ok_or(StatusCode::UNAUTHORIZED)?;
+    let credential = credential.trim_start_matches(' ');
+
+    if values.next().is_some()
+        || !scheme.eq_ignore_ascii_case("Bearer")
+        || credential.is_empty()
+        || credential.chars().any(char::is_whitespace)
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    verifier.verify(credential).ok_or(StatusCode::UNAUTHORIZED)
+}
+
+pub fn app(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/v1/me", get(me))
+        .route("/v1/runs", post(start_run))
+        .route_layer(middleware::from_fn_with_state(state, require_identity));
+
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(protected)
+}
+
+async fn require_identity(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    match authenticate(request.headers(), &state.verifier) {
+        Ok(context) => {
+            request.extensions_mut().insert(context);
+            next.run(request).await
+        }
+        Err(status) => (
+            status,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            Json(json!({"error": {"code": "unauthorized", "message": "缺少或错误的 Bearer 凭据"}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn me(Extension(context): Extension<AuthContext>) -> Json<AuthContext> {
+    Json(context)
+}
+
+async fn start_run() -> StatusCode {
+    StatusCode::NOT_IMPLEMENTED
 }

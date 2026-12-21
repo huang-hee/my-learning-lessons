@@ -1,40 +1,44 @@
-"""SSE 时序图。将 diagram-kit 的 scripts 目录加入 PYTHONPATH 后运行。"""
+"""Axum 入口请求流程。将 diagram-kit 的 scripts 目录加入 PYTHONPATH 后运行。"""
 
 from pathlib import Path
 
 from drawio_kit import TOKENS, Diagram
 
-TOKENS.update(node_size=18, sub_size=15)
+TOKENS.update(title_size=26, subtitle_size=15, node_size=17, sub_size=14)
 name = Path(__file__).with_suffix("")
-diagram = Diagram("一条响应逐段送达", "客户端用空行识别完整事件", scheme="macaron")
-sequence = diagram.seq(
-    [
-        ("client", "HTTP 客户端", "保持连接并持续读取", "lav"),
-        ("service", "axum", "Sse 持有接收端", "key"),
-        ("source", "模拟来源", "逐段发送制度文本", "mint"),
-    ],
-    x0=36,
-    y0=124,
-    gap=230,
-    head_w=192,
+diagram = Diagram(
+    "Axum Edge Gateway 的请求边界",
+    "请求 ID 中间件给一次请求分配一个 ID，让成功和错误响应都能关联回这次请求。",
+    scheme="macaron",
 )
-sequence.msg("client", "service", "GET 事件地址")
-sequence.msg("service", "client", "200 与 run.started", kind="ret")
-sequence.msg("source", "service", "第一段文字")
-sequence.msg("service", "client", "message.delta", kind="ret")
-sequence.msg("source", "service", "第二段文字")
-sequence.msg("service", "client", "message.delta", kind="ret")
-sequence.msg("source", "service", "发送端关闭")
-sequence.msg("service", "client", "message.completed", kind="ret")
-sequence.msg("service", "client", "run.completed 后结束", kind="ret")
-bottom = sequence.finish()
 
-diagram.legend(
-    36,
-    bottom + 24,
-    [("edge", "请求或投递文字"), ("edge-dashed", "同一条 HTTP 响应")],
+diagram.band(40, 120, 820, 110, "入口", "Rust Edge")
+diagram.band(40, 310, 820, 110, "路由处理", "按方法和路径")
+diagram.band(40, 480, 820, 100, "统一响应头")
+
+router = diagram.box(190, 140, 210, 70, "Axum Router", "接收 HTTP 请求", shape="pill")
+middleware = diagram.box(430, 140, 220, 70, "请求 ID 中间件", "生成 ID 并写入请求扩展", role="key")
+
+health = diagram.box(190, 330, 180, 70, "GET /healthz", "公开探针 · 200", role="mint")
+echo = diagram.box(450, 330, 180, 70, "POST /v1/echo", "200 · JSON 含 requestId", role="mint")
+fallback = diagram.box(660, 330, 180, 70, "未知路径", "404 · JSON 含 requestId", role="bad")
+response = diagram.box(430, 495, 220, 70, "HTTP 响应", "x-request-id 沿用同一个 ID", role="mint", shape="pill")
+
+diagram.edge(router, middleware, src="R", dst="L")
+diagram.edge(middleware, health, src="BL", dst="T", points=[(485, 255), (280, 255)])
+diagram.edge(middleware, echo, src="B", dst="T")
+diagram.edge(middleware, fallback, src="BR", dst="T", points=[(595, 255), (750, 255)])
+diagram.edge(health, response, src="B", dst="TL", points=[(280, 455), (485, 455)])
+diagram.edge(echo, response, src="B", dst="T")
+diagram.edge(fallback, response, src="B", dst="TR", points=[(750, 455), (595, 455)])
+
+bottom = diagram.panel(
+    40, 610, 820, "健康检查",
+    ["健康检查的 JSON 只返回状态，请求 ID 由响应头携带。"],
 )
-diagram.footer(36, bottom + 60, "读图方向从上到下。后续文字仍在生成时，客户端已经能读到第一段。")
+diagram.legend(40, bottom + 18, [("lav", "入口"), ("key", "分配 ID"), ("mint", "响应"), ("bad", "错误响应")])
+diagram.footer(40, bottom + 50, "读图：先经过中间件，再按路由分支，最后统一写入响应头。")
+
 diagram.save(str(name.with_suffix(".drawio")))
 diagram.export(
     str(name.with_suffix(".drawio")),

@@ -1,36 +1,100 @@
-export type ErrorEnvelope = {
-  error: string;
-  message: string;
+// #region context-types
+export interface RequestContext {
   requestId: string;
-  retryable: boolean;
-};
-export type EventEnvelope<T> = {
-  version: 1;
-  type: string;
-  seq: number;
-  runId: string;
-  requestId: string;
-  data: T;
-};
-export type CreateRunRequest = { prompt: string; idempotencyKey: string; tenantId: string };
-export function createRunKey(input: CreateRunRequest): string {
-  return `${input.tenantId}:${input.idempotencyKey}`;
+  tenantId: string;
+  subjectId: string;
+  scopes: string[];
+  traceparent?: string;
+  runId?: string;
+  idempotencyKey?: string;
 }
-export function makeEvent<T>(
-  runId: string,
-  requestId: string,
-  type: string,
-  seq: number,
-  data: T,
-): EventEnvelope<T> {
-  if (seq < 1) throw new Error('事件序号必须从 1 开始');
-  return { version: 1, type, seq, runId, requestId, data };
+
+export function makeRequestContext(input: RequestContext): RequestContext {
+  const { requestId, tenantId, subjectId, scopes, traceparent, runId, idempotencyKey } = input;
+  return {
+    requestId,
+    tenantId,
+    subjectId,
+    scopes,
+    ...(traceparent === undefined ? {} : { traceparent }),
+    ...(runId === undefined ? {} : { runId }),
+    ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+  };
 }
+// #endregion context-types
+
+// #region error-envelope
+export type ErrorCode =
+  | 'invalid_request'
+  | 'unauthorized'
+  | 'forbidden'
+  | 'not_found'
+  | 'rate_limited'
+  | 'policy_denied'
+  | 'idempotency_conflict'
+  | 'upstream_unavailable'
+  | 'timeout'
+  | 'internal_error';
+
+export interface ErrorEnvelope {
+  error: {
+    code: ErrorCode;
+    message: string;
+    requestId: string;
+    retryable: boolean;
+    details?: Record<string, unknown>;
+  };
+}
+
 export function makeError(
-  error: string,
+  code: ErrorCode,
   message: string,
   requestId: string,
   retryable = false,
+  details?: Record<string, unknown>,
 ): ErrorEnvelope {
-  return { error, message, requestId, retryable };
+  return {
+    error: { code, message, requestId, retryable, ...(details === undefined ? {} : { details }) },
+  };
 }
+// #endregion error-envelope
+
+// #region idempotency
+export interface CreateRunRequest {
+  tenantId: string;
+  idempotencyKey: string;
+  requestHash: string;
+}
+
+export function createRunKey(input: CreateRunRequest): string {
+  return JSON.stringify([input.tenantId, input.idempotencyKey]);
+}
+
+export function checkReplay(
+  savedRequestHash: string,
+  input: CreateRunRequest,
+): 'replay' | 'conflict' {
+  return savedRequestHash === input.requestHash ? 'replay' : 'conflict';
+}
+// #endregion idempotency
+
+// #region event-envelope
+export interface EventInput<T> {
+  eventId: string;
+  eventType: string;
+  seq: number;
+  occurredAt: string;
+  requestId: string;
+  runId: string;
+  tenantId: string;
+  data: T;
+}
+
+export interface EventEnvelope<T> extends EventInput<T> {
+  version: number;
+}
+
+export function makeEvent<T>(input: EventInput<T>): EventEnvelope<T> {
+  return { ...input, version: 0, eventType: '' };
+}
+// #endregion event-envelope

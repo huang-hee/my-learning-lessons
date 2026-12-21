@@ -5,6 +5,7 @@ export type Stage12ErrorCode =
   | 'invalid_request'
   | 'unauthorized'
   | 'forbidden'
+  | 'not_found'
   | 'rate_limited'
   | 'policy_denied'
   | 'idempotency_conflict'
@@ -16,6 +17,7 @@ export interface Stage12RequestContext {
   requestId: string;
   tenantId: string;
   subjectId: string;
+  scopes: string[];
   traceparent?: string;
   runId?: string;
   idempotencyKey?: string;
@@ -24,7 +26,8 @@ export interface Stage12RequestContext {
 export interface Stage12Error {
   code: Stage12ErrorCode;
   message: string;
-  requestId?: string;
+  requestId: string;
+  retryable: boolean;
   details?: Record<string, unknown>;
 }
 
@@ -33,6 +36,7 @@ export interface Stage12ErrorResponse {
 }
 
 export interface Stage12EventEnvelope<TData = unknown> {
+  version: 1;
   eventId: string;
   eventType: string;
   seq: number;
@@ -44,6 +48,7 @@ export interface Stage12EventEnvelope<TData = unknown> {
 }
 
 export interface Stage12IdempotencyRequest {
+  tenantId: string;
   idempotencyKey: string;
   requestHash: string;
 }

@@ -16,9 +16,10 @@ test('覆盖知识问答、受控执行和企业事件三条业务流', () => {
   ]);
 });
 test('为每条业务流写清触发条件和结果', () => {
-  expect(learner.buildProductBrief().journeys.every((item) => item.trigger && item.outcome)).toBe(
-    true,
-  );
+  const { journeys } = learner.buildProductBrief();
+  expect(journeys.length, '没有业务流可供检查，至少先填一条业务流。').toBeGreaterThan(0);
+  const incomplete = journeys.filter((item) => !item.trigger?.trim() || !item.outcome?.trim());
+  expect(incomplete, '下列业务流缺少触发条件或结果，期望两项都有内容。').toEqual([]);
 });
 test('把需要人工确认的执行流标成 needs_approval', () => {
   expect(

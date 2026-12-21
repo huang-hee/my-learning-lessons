@@ -14,7 +14,17 @@ test('列出六个有边界的上下文', () => {
   ]);
 });
 test('每个上下文只有一个主要语言所有者', () => {
-  expect(learner.buildContextMap().every((item) => item.owner)).toBe(true);
+  const owners: Record<string, string> = {
+    edge: 'Rust',
+    bff: 'Node',
+    knowledge: 'Python',
+    task: 'Go',
+    enterprise: 'Java',
+    desktop: 'Rust',
+  };
+  for (const { id, owner } of learner.buildContextMap()) {
+    expect(owner, `${id} 的主要语言所有者不符合归属表。`).toBe(owners[id]);
+  }
 });
 test('BFF 拥有运行和审计事实', () => {
   const bff = learner.buildContextMap().find((item) => item.id === 'bff')!;
@@ -30,10 +40,15 @@ test('知识、任务、企业和桌面服务不写 BFF 的业务表', () => {
   ).toBe(true);
 });
 test('内部服务沿 Edge 到 BFF 的方向依赖', () => {
-  const map = learner.buildContextMap();
-  expect(
-    map
-      .filter((item) => item.id !== 'edge')
-      .every((item) => item.dependsOn.includes(item.id === 'bff' ? 'edge' : 'bff')),
-  ).toBe(true);
+  const dependencies = Object.fromEntries(
+    learner.buildContextMap().map((item) => [item.id, item.dependsOn]),
+  );
+  expect(dependencies, '接入前置关系不完整或出现多余的边，检查各行的 dependsOn。').toEqual({
+    edge: [],
+    bff: ['edge'],
+    knowledge: ['bff'],
+    task: ['bff'],
+    enterprise: ['bff'],
+    desktop: ['bff'],
+  });
 });

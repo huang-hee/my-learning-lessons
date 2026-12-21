@@ -2,66 +2,137 @@
 lesson: '12.2'
 language: typescript
 goals:
-  - 画出 Edge、BFF、知识、任务、企业和桌面上下文
-  - 为每个上下文指定唯一的数据拥有者
-  - 判断跨服务依赖是否遵循单向 API 和事件边界
+  - 说清工作台、Edge、BFF 和各领域上下文的边界
+  - 写出六个上下文的数据归属表和接入依赖矩阵
+  - 判断一条跨服务更新应该由谁落库
 prerequisites:
   - '12.1'
 ---
 
 ## 为什么需要
 
-微应用最危险的耦合来自共享数据库表。一个服务直接修改另一个服务的表，重试、审计和迁移都会失去边界。本节把产品拆成六个上下文，并为每个上下文指定写入范围。
+Go 任务执行器第 1 次创建工单超时，第 2 次成功。如果 Go 和 Node 都能更新同一条运行记录，晚到的一次超时就可能把工作台上的「已完成」改回「失败」。把同一次运行中的「执行尝试」和「工作台运行状态」交给各自的上下文保存，才能判断哪条记录应该由谁更新。
+
+上下文是一块有明确职责和数据范围的业务边界。本节给六个上下文分配写入责任。12.3 会定义它们跨边界交换的 API 和事件，12.18 会用 `runId` 关联运行与任务。
 
 ## 原理
 
-Edge 保护外部请求，BFF 拥有工作区、运行和审计事实，Python 拥有知识资产，Go 拥有执行状态，Java 拥有企业映射，桌面 Rust 只拥有本地设备和离线队列。
+### 一条数据有一个负责写入的上下文
 
-<Figure name="stage-12/12-2-context-ownership/context-map" caption="图 1　服务通过单向边界协作，每个上下文拥有自己的写入范围" alt="外部客户端先到 Rust Edge，再到 Node BFF，BFF 分别调用 Python 知识、Go 任务、Java 企业和 Rust 桌面上下文，每个上下文有独立写入范围。" />
+<Figure name="stage-12/12-2-context-ownership/context-map" caption="图 1　工作台的协作方向和六个上下文的写入范围" alt="外部客户端经 Rust Edge 进入 Node BFF，BFF 协调 Python 知识、Go 任务、Java 企业和 Rust 桌面上下文。知识服务交回检索结果，BFF 写入自己的运行记录。" />
+
+React 主应用负责页面、导航和交互，公开 API 统一经过 Edge。它没有服务端业务表的写入权，也不算进练习的六条记录。BFF（为前端提供业务接口的后端）把多个领域服务的结果组织成工作台的会话、运行和审计数据。
+
+| 上下文 | 主要技术 | 写入范围 |
+| --- | --- | --- |
+| `edge` 入口 | Rust | 短期票据、策略缓存。练习用 `policy_cache` 表示这类入口状态。 |
+| `bff` 工作台后端 | Node / TypeScript | 工作区、会话、消息、运行、事件、审批、审计 |
+| `knowledge` 知识服务 | Python | 文档、集合、分块、检索索引、引用 |
+| `task` 任务执行器 | Go | 执行、执行尝试、worker 租约、执行日志 |
+| `enterprise` 企业连接器 | Java | 连接器、外部资源映射、同步游标、投递重试 |
+| `desktop` 桌面端 | Rust / Tauri | 设备、本地缓存、离线队列 |
+
+持有数据副本只说明可读取或展示。桌面端可缓存 `run_42` 供离线查看。再次联网时，桌面客户端通过 Edge 提交队列操作，BFF 校验并更新工作台的运行记录。即便本地用一个 PostgreSQL 实例承载多个 schema（数据库里组织表的命名空间），业务表也由所属服务写入。Redis 在本项目保存队列、计数和短期状态。
+
+### 用三个具体记录判断谁写
+
+- **证据引用。** Python 生成报销制度的引用 `sourceId=doc_7` 和引用范围，BFF 收到引用后更新 `run_41` 的运行结果。Python 管引用，BFF 管工作台上的该次运行。
+- **任务重试。** Go 给 `exec_9` 记录第 1 次超时和第 2 次成功，携带 `run_42` 回报结果。BFF 按业务规则更新 `run_42` 和运行事件。两次执行尝试可以保留在 Go 的日志里，工作台仍然只有一条对应的运行。
+- **外部工单映射。** Java 记录本地资源和外部工单 `INC-123` 的映射，以及第几次投递需要重试。BFF 保存工作台上的审批状态和审计记录。两个服务通过事件或 API 传递结果，写入各自负责的数据。
+
+### 单独记录接入前置
+
+本节 `dependsOn` 回答「接入这个上下文前，要先稳定哪一段工作台契约」。图里的协作箭头表达组件怎么协作。一次 HTTP 请求由谁发起要看具体旅程。例如查询知识时，是 BFF 向 Python 发请求，而知识上下文在练习中仍填 `dependsOn: ['bff']`，表示接入工作台前先有 BFF 的知识接口契约。桌面客户端发公网请求仍然经过 Edge。
+
+| 上下文 | 接入前置 |
+| --- | --- |
+| Edge | 六个上下文之内没有前置 |
+| BFF | Edge |
+| 知识、任务、企业、桌面 | BFF |
+
+从仓库根目录运行 `pnpm lesson demo 12.2`。第 1 幕列出写入范围，第 2 幕单独列接入前置。
+
+```text title="运行输出（节选）"
+第 1 幕　数据写入范围
+edge (Rust) 写入 policy_cache
+bff (Node) 写入 workspace、session、message、run、event、approval、audit
+knowledge (Python) 写入 document、collection、chunk、retrieval_index、citation
+task (Go) 写入 execution、attempt、worker_lease、execution_log
+```
+
+```text title="运行输出（节选）"
+第 2 幕　接入前置
+edge 的接入前置：无
+bff 的接入前置：edge
+knowledge 的接入前置：bff
+task 的接入前置：bff
+enterprise 的接入前置：bff
+desktop 的接入前置：bff
+```
 
 ## 动手写
 
-<Command step={1} title="创建上下文图练习" command="pnpm lesson start 12.2" />
+先从仓库根目录运行 `pnpm lesson start 12.2`。接下来只改 `workspace/12.2/src/index.ts` 的 `buildContextMap()`。每步都从仓库根目录运行 `pnpm lesson test 12.2`。
 
-打开 `workspace/12.2/src/index.ts`，先声明 Edge 和 BFF 的上下文，确认 BFF 拥有运行、事件、审批和审计。
+### 第一步：填好 Edge 和 BFF
 
-```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/steps/step1/src/index.ts"
+保留 `edge` 这一行。把 `bff` 的 `owner` 设为 `Node`，补齐其 `writes`。这样入口负责策略缓存，BFF 负责工作台的运行和审计。本步通过 **3/5**，覆盖已有上下文的所有者、BFF 写入范围和写入防重叠。
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/steps/step1/src/index.ts" lines="2-12"
 ```
 
-<Command step={2} title="验证初始边界" command="pnpm lesson test 12.2" />
+### 第二步：补齐四个领域上下文
 
-继续补齐 Python、Go、Java 和桌面 Rust 的上下文，不能复用 BFF 的业务写入范围。
+在 `bff` 对象后按知识、任务、企业、桌面的顺序追加四条记录。先填 `id`、`owner`、`writes`，并把新行的 `dependsOn` 暂留为空数组。各行的 `writes` 来自各自职责，例如只有任务执行器会记录 `attempt`。本步通过 **4/5**，只差接入前置。
 
-```ts file="../../../../lessons/stage-12/12-2-context-ownership/solution/src/index.ts"
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/steps/step2/src/index.ts" lines="11-34"
 ```
 
-<Command step={3} title="验证完整上下文图" command="pnpm lesson test 12.2" />
+### 第三步：填完接入前置
+
+保留 `edge.dependsOn` 为空和 BFF 对 `edge` 的前置关系，将后四行的 `dependsOn` 都改成只包含 `bff`。本步通过 **5/5**。
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/solution/src/index.ts" lines="11-34"
+```
 
 ## 常见错误
 
-<Callout type="warning" title="知识服务直接写 BFF 的 run 表">知识服务通过 API 或事件返回结果，运行事实仍由 BFF 拥有。</Callout>
-<Callout type="warning" title="用 Redis 代替业务事实库">Redis 适合队列和短期状态，业务事实需要由拥有该上下文的服务持久化。</Callout>
-<Callout type="warning" title="让服务之间互相调用形成环">依赖方向应从 Edge 到 BFF，再到领域服务，避免服务互相读表和循环依赖。</Callout>
+- **输出出现第七行 `web`。** React 是调用公开 API 的主应用。把练习表保留为六个服务及本地上下文。
+- **BFF 行或任务行显示「未指定」。** 把对应技术写入 `owner`，例如 BFF 用 `Node`，任务用 `Go`。
+- **工作台审计只列在企业连接器名下。** 把 `audit` 放回 BFF 的写入范围。Java 保存自己的投递重试和外部资源映射。
+- **知识服务和 BFF 都列出了 `run`。** 从知识服务的 `writes` 中移除 `run`。知识服务把检索结果交给 BFF，再由 BFF 更新运行记录。
+- **知识服务的前置为空，或 BFF 额外依赖知识服务。** 检查 `dependsOn` 按接入前置填写。BFF 一行只填 `edge`，四个领域上下文各自只填 `bff`。
 
 ## 自测题
 
-<Quiz type="single" question="哪个上下文拥有 execution 和 worker lease？" options={['Go 任务执行器', 'Node BFF', 'Python 知识服务', 'Rust Edge']} answer={1} explanation="执行状态和 worker lease 属于 Go 任务执行上下文。" />
-<Quiz type="single" question="Edge Gateway 的数据范围应是什么？" options={['所有业务表的写权限', '短期票据和策略缓存', '知识文档和引用', '企业工单映射']} answer={2} explanation="Edge 承担入口保护，业务事实由领域服务拥有。" />
-<Quiz type="single" question="跨服务协作应使用什么方式？" options={['直接修改对方数据库表', '读取对方数据库文件', 'API、事件和明确的 JSON Schema', 'API、事件和 JSON Schema，并用版本字段管理兼容性']} answer={3} explanation="API 和事件能保留边界、版本和可测试的契约。" />
-<Quiz type="single" question="桌面 Rust 服务端应拥有哪类数据？" options={['所有租户的运行状态、审批结果、企业连接器事实以及知识库索引', '企业系统的审批事实', 'Python 的检索索引', '设备、local cache 和 offline queue']} answer={4} explanation="桌面端只负责本地状态和离线同步。" />
-<Quiz type="single" question="为什么每个上下文只设置一个主要写入者？" options={['避免多个服务同时改变同一业务事实', '减少服务数量、部署成本和跨团队沟通', '让所有服务使用同一种语言', '跳过事件版本管理和迁移检查']} answer={1} explanation="唯一写入者能明确迁移、审计和并发更新的责任。" />
+<Quiz type="single" question="创建工单的第 1 次执行超时，第 2 次成功。哪种分工能保留两次尝试和工作台最终状态？" options={['Go 写两次尝试，BFF 写运行状态', 'BFF 写两次尝试，Go 写运行状态', 'Go 和 BFF 轮流更新同一条 run', '桌面队列同时保存全部执行结果']} answer={1} explanation="执行尝试归 Go，工作台运行归 BFF。让两端同时改 run 会让晚到的超时覆盖成功结果。" />
+<Quiz type="single" question="BFF 调用 Python 检索知识时，knowledge.dependsOn 应该怎么填？" options={['填 edge，因为浏览器先经过入口', '留空，因为 Python 是被调用方', '填 bff，因为接入前要有 BFF 契约', '填 desktop，因为桌面也能发起检索']} answer={3} explanation="dependsOn 是接入前置。本次请求由 BFF 发出，仍然是知识上下文依赖先约定好的 BFF 接入契约。" />
+<Quiz type="single" question="React 页面要加载运行时间线，公开请求应该先发给谁？" options={['Python 知识服务，顺便加载引用', 'Rust Edge，再由入口交给 BFF', 'Go 执行器，直接读取执行日志', '共享数据库，从多个表拼结果']} answer={2} explanation="Edge 是公开入口，BFF 提供运行和时间线的数据。执行日志只是其中一部分。" />
+<Quiz type="single" question="桌面端断网时有一份 run_42 缓存。恢复连接后它如何提交新的操作？" options={['用 SQLite 缓存覆盖服务端运行数据', '让桌面和 BFF 同时更新业务表', '直接写入云端 Redis 覆盖运行状态', '把队列操作经 Edge 送到 BFF']} answer={4} explanation="桌面负责本地队列，BFF 负责运行状态。重新联网后提交操作，由 BFF 验证和写入。" />
+<Quiz type="single" question="外部工单 INC-123 映射到本地资源，投递失败需要重试。哪个上下文写这两类记录？" options={['Edge，统一把请求和状态存进缓存', 'Go，把映射和重试记成执行尝试', 'Java 企业连接器，维护其外部数据', 'BFF，把连接器的映射都写进审计']} answer={3} explanation="外部映射与投递重试归 Java。BFF 可以保存审计线索，但无需接管连接器的数据。" />
+<Quiz type="single" question="本地只开了一个 PostgreSQL 实例，BFF 和企业连接器怎样写各自的数据？" options={['各自写自己拥有的 schema', '都写同一套表，靠不同 ID 避免冲突', '谁先收到事件就更新两边的业务表', '改用 Redis 存所有业务状态以统一写入']} answer={1} explanation="一个实例可以承载多个 schema。混写同一套表会混淆谁负责变更和迁移，ID 不同解决不了权限问题。" />
 
 ## 练习
 
-判题要求包括六个上下文、唯一语言所有者、BFF 的运行事实、领域服务的独立写入范围，以及从 Edge 到 BFF 的依赖方向。
+判题逐项检查下面五条要求。
 
-<Command step={4} title="重新运行判题" command="pnpm lesson test 12.2" />
+1. 列出六个有边界的上下文
+2. 每个上下文只有一个主要语言所有者
+3. BFF 拥有运行和审计事实
+4. 知识、任务、企业和桌面服务不写 BFF 的业务表
+5. 内部服务沿 Edge 到 BFF 的方向依赖
+
+<Command step={1} title="创建上下文图练习" command="pnpm lesson start 12.2" />
+
+<Command step={2} title="运行判题" command="pnpm lesson test 12.2" />
+
+<Command step={3} title="查看自己写出的上下文图" command="pnpm lesson demo 12.2 --mine" />
 
 ## 小结
 
-上下文边界通过数据拥有权和单向依赖固定。跨服务只交换契约，不共享业务表。
+写入范围决定谁负责落库，接入矩阵决定先约定哪一段契约。跨边界时通过 API 或事件交换数据，各上下文维护自己拥有的业务事实。
 
 ## 延伸阅读
 
-- [Domain-Driven Design Reference](https://www.domainlanguage.com/ddd/reference/)
-- [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457)
+- [Martin Fowler · Bounded Context](https://martinfowler.com/bliki/BoundedContext.html)
+- [Microservices.io · Database per Service](https://microservices.io/patterns/data/database-per-service.html)

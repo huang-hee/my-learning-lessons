@@ -2,66 +2,159 @@
 lesson: '12.3'
 language: typescript
 goals:
-  - 写出带租户和幂等键的任务请求契约
+  - 说清 OpenAPI、JSON Schema 和 TypeScript 类型各自约定什么
+  - 写出携带已鉴权身份与权限的请求上下文和公共错误响应
+  - 判断一个重复请求该复用原结果还是返回冲突
   - 写出带版本、序号和关联 ID 的事件信封
-  - 用统一错误信封表达可重试性
 prerequisites:
   - '12.2'
 ---
 
 ## 为什么需要
 
-G1 的 Rust Edge、G2 的 Node BFF 和后面的 Python、Go、Java 服务会由不同进程实现。没有公共契约，各服务会对错误、事件序号和幂等行为做出不同解释。本节先固定最小公共模型。
+用户在工作台点了「开始运行」，请求到 BFF 后创建了任务，浏览器却在收到响应前断线。用户重试时，服务要找到原任务。另一个租户恰好选了相同的幂等键，它仍然应该创建自己的任务。
+
+12.4～12.7 会在 Rust Edge 实现 HTTP 边界，12.8～12.9 会从 Node BFF 触发运行。先约定它们交换哪些字段，以及响应丢失时如何安全地重复请求。
 
 ## 原理
 
-任务请求至少携带租户、幂等键和用户输入。事件需要版本、类型、序号、runId 和 requestId。错误信封明确是否可重试，让调用方能区分业务失败和暂时不可用。
+### 一份 HTTP 规格，多种语言共用
 
-<Figure name="stage-12/12-3-contracts-skeleton/event-envelope" caption="图 1　请求、事件和错误共用关联字段" alt="任务请求携带 tenantId 和 idempotencyKey，事件携带 version、seq、runId、requestId，错误信封携带 error、message、requestId 和 retryable。" />
+`packages/contracts/openapi.yaml` 列出公开路径、鉴权、状态码和响应体格式。响应体通过 `$ref` 引用 `packages/contracts/src/schemas/` 的 JSON Schema。JSON Schema 可以检查实际收到的 JSON，例如 `scopes` 是否是字符串数组。`packages/contracts/src/index.ts` 让 TypeScript 在写代码时检查同样的字段，接收外部数据时仍要做运行时校验。
+
+| 路径与结果 | 响应 |
+| --- | --- |
+| `GET /healthz` → 200 | 无需凭据，返回 `{"status":"ok"}` |
+| `GET /v1/runs/preview` → 200 | Bearer 鉴权及权限、策略检查通过后，返回请求上下文 |
+| 400 | `Origin` 或 `Content-Length` 请求头无效 |
+| 401、403、413 | 分别表示凭据无效或缺失、权限或策略拒绝、请求体过大 |
+| 429、503、504 | 分别表示频率超限、上游不可用、等待上游超时 |
+
+上下文里的 `tenantId`、`subjectId` 和 `scopes` 来自 Edge 已验证的身份。空权限用 `[]` 表示。`requestId` 用来串起同一次 HTTP 请求沿途的日志，有追踪头时还可以传递 `traceparent`。
+
+### 先找幂等记录，再对请求指纹
+
+业务创建请求携带 `tenantId`、`idempotencyKey` 和 `requestHash`。幂等意味着同一业务请求重发时，服务复用原有结果，副作用只发生一次。`requestHash` 是服务端按约定计算的请求内容指纹，本节直接传入示例值。
+
+1. 先用 `(tenantId, idempotencyKey)` 查记录。另一租户使用相同的键时，会查到自己的记录位置。
+2. 找到记录后再比较指纹。相同就重放已保存结果，不同就返回 `409` 和 `idempotency_conflict`。
+3. 持久化实现用复合唯一键保住第 1 步的约定，处理两个请求同时到达的情况。12.16 会把这套规则接到任务执行器。
+
+<Figure name="stage-12/12-3-contracts-skeleton/event-envelope" caption="图 1　幂等查找、事件和错误" alt="按租户和幂等键查记录。指纹相同则重放，指纹不同则返回 409。事件和错误共用 requestId 关联触发请求，每次运行用 seq 表示事件顺序。" />
+
+### 一次请求的错误与一次运行的事件
+
+接口失败时，统一返回 `{ error: { code, message, requestId, retryable, details? } }`。调用方用 `code` 决定分支，把 `requestId` 交给排障的人。收到 `429` 时，按 `Retry-After` 的秒数等待。允许重试的创建请求沿用原幂等键和请求内容。
+
+事件信封是业务数据 `data` 外的一层固定字段。`eventType` 告诉前端发生了什么，`version` 告诉前端按哪个版本解析。`eventId` 标识单条事件，`runId` 标识这次运行，`requestId` 关联事件的触发请求。事件还携带所属租户和发生时间。
+
+同一运行内，生产者从 1 起分配连续的 `seq`。断线前收到了第 7 条，恢复时可用该运行的序号 7 作为补发游标。这里的构造函数只拿到一条事件，负责检查当前序号是否为正安全整数。负责分配序号的生产者保证连续。
+
+### 在仓库里找到工程骨架
+
+- `projects/stage12/compose.yaml` 定义开发用 PostgreSQL 和 Redis，默认绑定本机的 55432、56379 端口。Compose 用 `pg_isready`、`redis-cli ping` 检查依赖是否就绪。后续服务可以用 `depends_on` 的 `service_healthy` 等待依赖。
+- `projects/edge-gateway/rust/` 是 Edge 服务骨架。公开的 `/healthz` 检查 Edge 进程是否能响应 HTTP。Compose 的两项健康检查分别检查数据库和缓存。
+- 本节在 `workspace/12.3/src/index.ts` 练习组装公共对象。TypeScript 单元判题直接调用函数，只需要 Node 环境。
+
+在仓库根目录可以先检查 Compose 文件，再按需启动本地依赖。
+
+```bash
+docker compose -f projects/stage12/compose.yaml config --quiet
+docker compose -f projects/stage12/compose.yaml up --wait
+```
 
 ## 动手写
 
-<Command step={1} title="创建公共契约练习" command="pnpm lesson start 12.3" />
+<Command step={1} title="创建契约练习" command="pnpm lesson start 12.3" />
 
-打开 `workspace/12.3/src/index.ts`，先补齐租户和幂等键组成的任务键，并保留事件关联 ID。
+### 1. 组装上下文与错误响应
 
-```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts"
+打开 `workspace/12.3/src/index.ts`。替换 `RequestContext` 和 `makeRequestContext` 所在的代码段，把已鉴权的字段装进上下文。保留权限数组，并在可选字段存在时才把它放进对象。
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts" region="context-types"
 ```
 
-<Command step={2} title="验证请求和事件基础字段" command="pnpm lesson test 12.3" />
+再替换 `ErrorCode`、`ErrorEnvelope` 和 `makeError`。调用端统一从 `error` 读取业务错误。调用者省略重试标记时，响应仍然明确写出 `false`。
 
-继续固定事件版本、序号起点和错误信封。序号从 1 开始，0 不能进入事件流。
-
-```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/solution/src/index.ts"
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts" region="error-envelope"
 ```
 
-<Command step={3} title="验证完整公共契约" command="pnpm lesson test 12.3" />
+在仓库根目录运行 `pnpm lesson test 12.3`，应通过 3 条。
+
+### 2. 分开生成任务键和比较指纹
+
+在同一个文件替换 `CreateRunRequest`、`createRunKey` 和 `checkReplay`。把租户和幂等键序列化成 JSON 数组，字段里的冒号和引号仍然属于各自的字符串。用任务键找到已有记录后，把保存的指纹和本次指纹交给 `checkReplay` 比较。
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step2/src/index.ts" region="idempotency"
+```
+
+运行 `pnpm lesson test 12.3`，应通过 5 条。
+
+### 3. 构造版本为 1 的事件信封
+
+替换 `EventInput`、`EventEnvelope` 和 `makeEvent`。把 `version` 固定为数值 `1`，先校验序号，再把输入字段写入版本 1 的信封。
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step3/src/index.ts" region="event-envelope"
+```
+
+运行 `pnpm lesson test 12.3`，应通过 8 条。运行 `pnpm lesson demo 12.3 --mine`，第二幕应出现以下结果。
+
+```text title="运行输出（节选）"
+② 任务键是否不同 true
+   原请求重试 replay
+   改了输入又用原键 conflict
+```
 
 ## 常见错误
 
-<Callout type="warning" title="只使用 idempotencyKey，不带 tenantId">不同租户可能使用相同的键。任务键需要包含租户上下文。</Callout>
-<Callout type="warning" title="事件序号从 0 开始">断线续传需要稳定的游标，事件序号应从 1 开始连续递增。</Callout>
-<Callout type="warning" title="错误信封没有 retryable">调用方无法区分暂时不可用和不可重试的业务错误。</Callout>
+<Callout type="warning" title="两个租户查到了同一条任务记录">
+  只用 idempotencyKey 时，同名的键会共用记录位置。用 tenantId 和 idempotencyKey 组成任务键。
+</Callout>
+<Callout type="warning" title="两个不同组合生成了同一个任务键">
+  acme 搭配 north:42 和 acme:north 搭配 42，用冒号直接连接会得到同一个字符串。对两个字符串做可逆编码。
+</Callout>
+<Callout type="warning" title="修改请求内容后，旧幂等键仍然返回成功">
+  命中记录后还要比较 requestHash。把指纹放进任务键会查不到旧记录，应把它保存在记录里供比较。
+</Callout>
+<Callout type="warning" title="前端取不到 error.retryable">
+  字段应放在 error 对象内，且每次都返回布尔值。默认不可重试时也要写出 false。
+</Callout>
+<Callout type="warning" title="事件流里出现了第 1.5 条">
+  只判断 seq 小于 1 会放行 1.5。再检查它是否是 JavaScript 可以精确表示的整数。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="幂等任务键至少应组合哪两个字段？" options={['prompt 和时间戳', 'tenantId 和 idempotencyKey', 'runId 和 worker 数量', '错误消息、HTTP 方法和调用方的完整运行环境信息']} answer={2} explanation="租户和幂等键共同确定调用方范围内的任务身份。" />
-<Quiz type="single" question="事件序号的第一个有效值是什么？" options={['0', '-1', '1', '由客户端随机生成']} answer={3} explanation="从 1 开始的连续序号能用于断线续传和补发。" />
-<Quiz type="single" question="事件为什么同时带 runId 和 requestId？" options={['runId 关联业务运行，requestId 关联一次请求链路', '两个字段用于显示不同颜色、排序结果以及改变页面布局样式', '其中一个字段可以随意删除', '为了替代租户 ID']} answer={1} explanation="两者的关联范围不同，组合后能追踪一次请求触发的运行。" />
-<Quiz type="single" question="retryable=true 表示什么？" options={['任务已经成功完成并且无需任何后续动作', '请求一定不会失败', '调用方可以在约定条件下重试', '服务可以忽略错误']} answer={3} explanation="retryable 只表达错误是否允许重试，实际重试仍要遵守幂等契约。" />
-<Quiz type="single" question="公共契约的版本字段解决什么问题？" options={['让每个服务使用不同的字段含义', '跳过兼容性测试', '把业务数据写进 Redis', '让消费者知道如何解释事件结构']} answer={4} explanation="版本字段支持结构演进和兼容性判断。" />
+<Quiz type="single" question="Rust 服务返回的 JSON 把 scopes 写成字符串，应该用什么验证这次响应？" options={['TypeScript 的接口声明', '公共的 JSON Schema', 'Compose 的健康检查', '用 HTTP 状态码判断']} answer={2} explanation="JSON Schema 检查实际收到的 JSON。TypeScript 的声明只在编译和编辑时检查类型。" />
+<Quiz type="single" question="找到同一租户下相同的幂等键，但记录里的请求指纹不同，服务该怎么做？" options={['返回以前保存的结果', '覆盖记录后执行新任务', '为新任务重新分配租户', '返回幂等冲突错误']} answer={4} explanation="相同键对应一份请求。如果指纹改变，直接重放会把以前任务的结果交给这次不同的请求。" />
+<Quiz type="single" question="acme + north:42 和 acme:north + 42 为什么适合编码成 JSON 数组？" options={['编码保留两个字符串的边界', '编码会忽略字符串里的冒号', '编码给每次调用生成新 ID', '编码自动计算请求内容指纹']} answer={1} explanation="JSON 数组保留两个值的边界。把冒号转成其他固定分隔符仍有同类碰撞，只要该分隔符能出现在字段里。" />
+<Quiz type="single" question="收到 retryable 为 true 的 429 响应后，要重试一次创建请求，哪种做法符合契约？" options={['收到错误立即无限重试', '等一秒后改用新的幂等键', '按 Retry-After 等待并沿用原键', '复用上一次成功的 HTTP 响应']} answer={3} explanation="按响应给出的秒数等待，再提交同样的请求。新的幂等键会指向另一个记录位置，可能再次创建任务。" />
+<Quiz type="single" question="构造函数收到 seq 为 8，它能检查什么？" options={['第 7 条事件是否已被确认', '8 是否是正安全整数', '这个运行是否实际已发布 7 条', '订阅者是否已经成功重连']} answer={2} explanation="构造函数只有当前事件的字段，能检查序号的范围和类型。连续性要由能看到运行历史的生产者负责。" />
+<Quiz type="single" question="一次请求创建了运行，运行生成多条事件。排障时怎样把事件关联到那次 HTTP 请求？" options={['用每条事件的 eventType', '用事件发生的 occurredAt', '从 seq 沿途倒数找请求', '用事件和请求共有的 requestId']} answer={4} explanation="requestId 关联同一次 HTTP 请求。runId 聚合一次运行中的事件，它和 requestId 的范围不同。" />
 
 ## 练习
 
-判题要求包括租户幂等键、版本为 1 的事件、连续序号和关联 ID，以及带 retryable 字段的错误信封。
+判题要求如下。
 
-<Command step={4} title="重新运行判题" command="pnpm lesson test 12.3" />
+1. 上下文保留租户、主体、权限和请求 ID，并按需附上追踪字段
+2. 错误字段放在 error 对象中，并保留请求 ID 和明确的重试标记
+3. 支持 not_found，默认不可重试，可附上错误详情
+4. 任务键绑定租户和幂等键，两个字段包含冒号时也不冲突
+5. 同一个任务键下，请求指纹相同则重放，指纹不同则冲突
+6. 事件版本固定为 1
+7. 事件保留类型、序号、关联 ID、时间和业务数据
+8. 事件序号只接受正安全整数
+
+<Command step={1} title="开始练习" command="pnpm lesson start 12.3" />
+<Command step={2} title="运行判题" command="pnpm lesson test 12.3" />
+<Command step={3} title="看自己的运行结果" command="pnpm lesson demo 12.3 --mine" />
 
 ## 小结
 
-公共契约先固定身份范围、幂等键、事件游标和错误可重试性，后续实现才能替换而不改变调用方语义。
+OpenAPI 约定 HTTP 接口，JSON Schema 约定交换的数据。租户和幂等键定位记录，请求指纹决定重放还是冲突。事件用运行内序号支持补发，事件与错误用 `requestId` 关联请求。
 
 ## 延伸阅读
 
+- [OpenAPI 3.1 规范](https://spec.openapis.org/oas/v3.1.0)
+- [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12)
 - [RFC 9110 HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
-- [CloudEvents Specification](https://github.com/cloudevents/spec)

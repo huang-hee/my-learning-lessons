@@ -1,13 +1,70 @@
 use std::time::Duration;
-#[derive(Clone, Debug, PartialEq)] pub struct EdgeConfig { pub fail_open: bool, pub timeout: Duration }
-#[derive(Clone, Debug, PartialEq)] pub enum EdgeError { Unauthorized, RateLimited(u64), PolicyUnavailable }
-#[derive(Clone, Debug, PartialEq)] pub struct AuditContext { pub request_id: String, pub tenant_id: String, pub subject_id: String }
-pub fn handle_policy_result(config: &EdgeConfig, available: bool) -> Result<&'static str, EdgeError> {
-    if available { return Ok("policy_checked"); }
-    if config.fail_open { Ok("policy_degraded") } else { Err(EdgeError::PolicyUnavailable) }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeConfig {
+    pub fail_open: bool,
+    pub timeout: Duration,
 }
-pub fn retry_after(attempt: u32) -> Duration { Duration::from_millis(100 * 2_u64.pow(attempt.min(5))) }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyResponse {
+    Allowed(Duration),
+    Denied(Duration),
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EdgeError {
+    PolicyDenied,
+    PolicyUnavailable,
+    InvalidAuditContext,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditContext {
+    pub request_id: String,
+    pub tenant_id: String,
+    pub subject_id: String,
+}
+
+// #region 策略结果
+pub fn handle_policy_result(
+    config: &EdgeConfig,
+    response: PolicyResponse,
+) -> Result<&'static str, EdgeError> {
+    match response {
+        PolicyResponse::Allowed(elapsed) if elapsed < config.timeout => Ok("policy_checked"),
+        PolicyResponse::Denied(elapsed) if elapsed < config.timeout => Err(EdgeError::PolicyDenied),
+        _ if config.fail_open => Ok("policy_degraded"),
+        _ => Err(EdgeError::PolicyUnavailable),
+    }
+}
+// #endregion 策略结果
+
+// #region 退避间隔
+pub fn retry_after(attempt: u32) -> Duration {
+    let exponent = attempt.min(5);
+    Duration::from_millis(100 * 2_u64.pow(exponent))
+}
+// #endregion 退避间隔
+
+// #region 审计上下文
+/// 从 Edge 已鉴权的内部元数据构造审计上下文。
 pub fn parse_audit(headers: &[(&str, &str)]) -> Result<AuditContext, EdgeError> {
-    let get = |name: &str| headers.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_string());
-    Ok(AuditContext { request_id:get("x-request-id").ok_or(EdgeError::Unauthorized)?, tenant_id:get("x-tenant-id").ok_or(EdgeError::Unauthorized)?, subject_id:get("x-subject-id").ok_or(EdgeError::Unauthorized)? })
+    let read_id = |name: &str| {
+        let mut values = headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        match (values.next(), values.next()) {
+            (Some((_, value)), None) if !value.trim().is_empty() => Ok((*value).to_owned()),
+            _ => Err(EdgeError::InvalidAuditContext),
+        }
+    };
+
+    Ok(AuditContext {
+        request_id: read_id("x-request-id")?,
+        tenant_id: read_id("x-tenant-id")?,
+        subject_id: read_id("x-subject-id")?,
+    })
 }
+// #endregion 审计上下文

@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -14,22 +14,24 @@ use uuid::Uuid;
 use crate::{
     auth::{AuthContext, Authenticator},
     config::Config,
+    policy::{PolicyClient, PolicyError, RunPreview},
 };
 
-#[derive(Clone)]
 pub struct AppState {
-    pub authenticator: Authenticator,
+    authenticator: Authenticator,
+    policy: PolicyClient,
 }
 
 #[derive(Clone, Debug)]
-pub struct RequestContext {
-    pub request_id: String,
-    pub traceparent: Option<String>,
+struct RequestContext {
+    request_id: String,
+    traceparent: Option<String>,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
         Self {
+            policy: PolicyClient::new(&config),
             authenticator: Authenticator::new(config),
         }
     }
@@ -39,7 +41,9 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/edge-context", get(edge_context))
+        .route("/v1/runs/preview", get(runs_preview))
         .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state)
 }
@@ -49,11 +53,10 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn edge_context(
-    State(_state): State<Arc<AppState>>,
-    auth: axum::Extension<AuthContext>,
-    request_context: axum::Extension<RequestContext>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(request_context): Extension<RequestContext>,
 ) -> Json<serde_json::Value> {
-    let mut response = serde_json::to_value(auth.0).expect("AuthContext 可序列化");
+    let mut response = serde_json::to_value(auth).expect("AuthContext 可序列化");
     let object = response.as_object_mut().expect("AuthContext 是对象");
     object.insert(
         "request_id".into(),
@@ -65,6 +68,31 @@ async fn edge_context(
     Json(response)
 }
 
+async fn runs_preview(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(request_context): Extension<RequestContext>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let preview = RunPreview {
+        request_id: request_context.request_id,
+        traceparent: request_context.traceparent,
+        subject_id: auth.subject,
+        tenant_id: auth.tenant_id,
+        scopes: auth.scopes,
+    };
+    match state
+        .policy
+        .check(&preview, method, uri.path(), &headers)
+        .await
+    {
+        Ok(()) => Json(preview).into_response(),
+        Err(error) => policy_error_response(error, &preview.request_id),
+    }
+}
+
 async fn authenticate(
     State(state): State<Arc<AppState>>,
     mut request: axum::extract::Request,
@@ -74,13 +102,14 @@ async fn authenticate(
         .headers()
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.trim().is_empty() && value.len() <= 128)
         .map(str::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let traceparent = request
         .headers()
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512)
         .map(str::to_owned);
     request.extensions_mut().insert(RequestContext {
         request_id: request_id.clone(),
@@ -95,16 +124,14 @@ async fn authenticate(
                 request.extensions_mut().insert(context);
                 next.run(request).await
             }
-            Err(_) => (
+            Err(_) => error_response(
                 StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "error": {
-                        "code": "unauthorized",
-                        "message": "缺少或错误的 Bearer 凭据"
-                    }
-                })),
-            )
-                .into_response(),
+                "unauthorized",
+                "缺少或错误的 Bearer 凭据",
+                &request_id,
+                false,
+                None,
+            ),
         }
     };
 
@@ -131,11 +158,101 @@ async fn authenticate(
     response
 }
 
-async fn not_found() -> impl IntoResponse {
-    (
+async fn not_found(Extension(context): Extension<RequestContext>) -> Response {
+    error_response(
         StatusCode::NOT_FOUND,
-        Json(json!({"error": {"code": "not_found", "message": "资源不存在"}})),
+        "not_found",
+        "资源不存在",
+        &context.request_id,
+        false,
+        None,
     )
+}
+
+async fn method_not_allowed(Extension(context): Extension<RequestContext>) -> Response {
+    error_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "invalid_request",
+        "资源不支持此 HTTP 方法",
+        &context.request_id,
+        false,
+        None,
+    )
+}
+
+fn policy_error_response(error: PolicyError, request_id: &str) -> Response {
+    let (status, code, message, retryable, policy_code) = match &error {
+        PolicyError::InvalidMetadata => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Origin 或 Content-Length 请求头无效",
+            false,
+            None,
+        ),
+        PolicyError::Denied(code) => (
+            StatusCode::FORBIDDEN,
+            "policy_denied",
+            "策略拒绝请求",
+            false,
+            Some(code.as_str()),
+        ),
+        PolicyError::BodyTooLarge(code) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request",
+            "请求体超过大小限制",
+            false,
+            Some(code.as_str()),
+        ),
+        PolicyError::RateLimited(_) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "请求超过限流上限",
+            true,
+            None,
+        ),
+        PolicyError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream_unavailable",
+            "策略服务暂不可用",
+            true,
+            None,
+        ),
+        PolicyError::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout",
+            "策略服务响应超时",
+            true,
+            None,
+        ),
+    };
+    let mut response = error_response(status, code, message, request_id, retryable, policy_code);
+    if let PolicyError::RateLimited(seconds) = error {
+        response.headers_mut().insert(
+            header::RETRY_AFTER,
+            seconds.to_string().parse().expect("合法的秒数响应头"),
+        );
+    }
+    response
+}
+
+fn error_response(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    request_id: &str,
+    retryable: bool,
+    policy_code: Option<&str>,
+) -> Response {
+    let mut error = json!({
+        "code": code,
+        "message": message,
+        "requestId": request_id,
+        "retryable": retryable,
+    });
+    if let Some(policy_code) = policy_code {
+        error["details"] = json!({"policyCode": policy_code});
+    }
+    (status, Json(json!({"error": error}))).into_response()
 }
 
 #[cfg(test)]
@@ -154,6 +271,9 @@ mod tests {
             jwks_url: None,
             issuer: None,
             audience: None,
+            policy_url: None,
+            policy_timeout: crate::config::DEFAULT_POLICY_TIMEOUT,
+            policy_max_in_flight: crate::config::DEFAULT_POLICY_MAX_IN_FLIGHT,
         };
         router(Arc::new(AppState::new(config)))
     }

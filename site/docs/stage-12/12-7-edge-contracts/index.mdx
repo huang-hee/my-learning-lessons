@@ -2,100 +2,241 @@
 lesson: '12.7'
 language: rust
 goals:
-  - 区分策略健康、失败关闭和显式降级
-  - 写出确定性的退避和审计上下文解析
-  - 用契约测试锁住故障状态的外部行为
+  - 说清策略边车明确拒绝、不可用和超时时 Edge 应该怎样处理
+  - 写出可离线验证的超时判断、退避和审计上下文检查
+  - 判断密钥轮换、请求重放和 Trace 传递适合在哪一层验证
 prerequisites:
   - '12.6'
 ---
 
 ## 为什么需要
 
-平台层的难点出现在故障中。12.7 把策略不可用、失败关闭、显式降级、重试退避和审计字段写成可重复契约，服务才能在局部故障时保持可解释。
+一名运营人员提交「取消任务」，策略边车卡住了。此时页面等着结果，Edge 却还不知道这名用户有没有取消权限。如果直接放行，边车一出故障就可能扩大权限。相反，如果连明确允许降级的只读状态页也一起关掉，值班人员就少了一个确认故障的入口。
 
-<Command title="运行示例" command="pnpm lesson demo 12.7" />
+[12.6](/stage-12/12-6-policy-limits/)用边车判断操作是否允许。边车是由 Edge 问询的独立策略组件。现在把 Edge 收不到及时答复时的行为写成契约，后面的任务 API 接入时就能用同一组边界检查。
+
+在仓库根目录运行课程示例，观察写入路径和只读路径怎样处理策略故障。
+
+<Command title="运行参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.7" />
+
+```text title="运行输出"
+第 1 幕　策略结果
+按时允许 Ok("policy_checked")
+按时拒绝 Err(PolicyDenied)
+写入时不可用 Err(PolicyUnavailable)
+只读时达到时限 Ok("policy_degraded")
+第 2 幕　退避间隔
+第 0 次等待 100 ms
+第 2 次等待 400 ms
+第 5 次等待 3200 ms
+第 6 次等待 3200 ms
+第 3 幕　审计上下文
+元数据完整 Ok(AuditContext { request_id: "req-42", tenant_id: "ops", subject_id: "operator-7" })
+缺少主体 Err(InvalidAuditContext)
+```
 
 ## 原理
 
-### 策略故障默认失败关闭
+### 先写出故障矩阵
 
-默认策略不可用时拒绝请求。只有配置明确允许降级时才返回 policy_degraded，并把状态记录下来。
+故障矩阵把输入状态和预期结果一一对应。写入路径采用失败关闭，意思是策略结果无法获得时停止请求。只读路径也默认关闭。只有经过身份校验、且端点配置明确允许降级，才走降级分支。降级只处理这一项策略依赖故障，身份和租户检查仍然有效。
 
-### 重试需要确定性退避
+<Figure
+  name="stage-12/12-7-edge-contracts/overview"
+  caption="图 1　Edge 执行及时的策略决定，依赖故障时按端点配置处理"
+  alt="已鉴权的 Edge 注入审计所需的请求、租户和主体 ID，并向策略边车请求决定。按时允许则继续，按时拒绝则阻止请求，边车不可用或超时则按端点配置停止请求或标记降级。"
+/>
 
-立即重试会让故障服务承受更大压力。按尝试次数增加等待时间，并设置上限。
+| 边车结果 | 默认关闭 | 端点允许降级 |
+| --- | --- | --- |
+| 时限内允许 | `policy_checked` | `policy_checked` |
+| 时限内拒绝 | `PolicyDenied` | `PolicyDenied` |
+| 不可用或达到时限 | `PolicyUnavailable` | `policy_degraded` |
 
-### 审计上下文来自 Edge
+例如预算是 75 ms，74 ms 得到的拒绝仍是明确拒绝。达到 75 ms 时 Edge 已按超时处理，后来到达的答复不再决定这次请求。课内直接给函数传入耗时，既可精确卡在边界，也不用等待真实定时器。真实网关还要在调用边车时设置时限，否则边车不返回，结果判断函数就可能始终得不到输入。
 
-requestId、tenantId 和 subjectId 是审计上下文的最小字段，缺少任何一个都不能生成完整记录。
-这些字段只能由已经完成鉴权的 Edge 注入，不能把客户端直接提交的同名请求头当作身份凭据。
+下面是判题里的时限用例。它把时限设成 75 ms，验证实现确实读取配置。`expect` 比较预期和实际结果，失败时先说明用例里的故障场景，再打印两者。开始练习时会拿到起始代码，这段测试已经写好。
 
-<Figure name="stage-12/12-7-edge-contracts/overview" caption="图 1　Edge 契约与故障测试的请求边界" alt="客户端请求先到 Rust Edge，经过本节边界检查后再进入业务服务。" />
+```rust file="../../../../lessons/stage-12/12-7-edge-contracts/tests/grade.rs" region="超时用例"
+```
+
+### 重试会再次发请求
+
+退避是在下一次尝试前等一段时间。这里让等待从 100 ms 开始，每次翻倍，到 3200 ms 停住。比如请求状态页失败，第一次失败后等 100 ms 再试。达到上限后，再增加尝试次数也不会增长等待时间。
+
+如果提交取消任务后连接断了，Edge 只知道自己没收到响应，业务层可能已经完成了写入。再次发送同一个动作叫重放。需要支持重试的写入可以由业务层用幂等键去重。同一租户、同一操作、同一个键且请求内容相同，复用已记录的结果，写入次数保持为一次。同一个键却换了内容时，应该拒绝复用。契约测试要同时观察响应和实际写入次数。
+
+### 追踪请求和审计身份各有来源
+
+请求 ID 像一张回执号，用来在日志里定位这一次请求。Trace 上下文让多个服务能把各自的处理片段串在一起，例如在 HTTP 中传递 `traceparent`。审计还需要回答「谁代表哪个租户做了什么」。课内检查三项最小关联字段，即请求、租户和主体 ID。主体是被认证的调用者。
+
+`parse_audit` 的输入是 Edge 构造的内部元数据。租户和主体必须来自已验证的身份，客户端提交的同名请求头不得用来填这两项。审计记录还要保留动作与结果，例如记录这次策略是正常检查还是显式降级。
+
+### 从 HTTP 验证组件之间的接缝
+
+在 [12.5](/stage-12/12-5-auth-tenant/)的身份链路里，Edge 从身份服务取 JWKS，也就是一组用于验证令牌签名的公钥，`kid` 标识其中一把钥匙。轮换时，可以用替身身份服务先发布旧公钥，再同时发布旧、新两把公钥。Edge 缓存里只知道旧 `kid` 时，收到新 `kid` 要刷新公钥集合，再照常验证令牌。旧公钥撤下且网关缓存刷新后，旧令牌应被拒绝。这样可以检查缓存失效会不会影响正常切换。
+
+课内判题调用 Rust 函数，检查传入不同值时策略、退避和审计的结果。项目里的黑盒测试启动真实 Edge 和边车，用替身身份服务控制公钥发布，用测试代理控制边车响应。下面是它会核对的几条 HTTP 契约。
+
+| 故障或请求 | 实际检查 |
+| --- | --- |
+| 新令牌使用新 `kid` | Edge 刷新公钥，新令牌返回 200，旧公钥移除后旧令牌返回 401 |
+| `GET /v1/runs/preview` 等待边车超时 | HTTP 504，错误码 `timeout` |
+| 边车进程退出后访问预览 | HTTP 503，错误码 `upstream_unavailable`，Edge 健康端点仍然可用 |
+| 再次提交已处理的 Webhook | 首次返回 200，重复递送返回 409 |
+| 客户端附带租户头与 Trace | 审计沿用已验证的租户和主体，Edge 与边车共用请求 ID 和 Trace |
+
+课程示例用只读路径演示允许降级。当前项目的 `GET /v1/runs/preview` 在边车超时和不可用时都采用失败关闭。Webhook 重放检查的是边车对重复递送的拒绝，任务写入后的结果复用由业务 API 实现。
+
+在仓库根目录运行 Edge 黑盒检查。脚本结束时会打印 JUnit 报告的位置，默认在独立的临时目录里。CI 可以读取这份 XML，显示具体哪条 HTTP 契约失败。
+
+```bash
+node projects/stage12/check-edge.mjs
+```
+
+定位黑盒失败时，先核对 HTTP 状态和错误体。出现 401 时，再看替身身份服务的公钥集合、令牌的 `kid` 和网关缓存的刷新状态。请求已经成功却串不起日志时，检查响应和日志是否关联到同一个请求 ID。
 
 ## 动手写
 
-### 第 1 步：补齐核心类型和入口
+在仓库根目录开始练习。起始代码通过 **2/8 条**。它会拒绝策略不可用和无效审计上下文，但对健康策略和完整审计元数据也一律拒绝。
 
-从 starter/src/lib.rs 开始，先完成最小可运行入口。
+<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.7" />
 
-```rust file="../../../../lessons/stage-12/12-7-edge-contracts/solution/src/lib.rs" lines="1-13"
+### 第 1 步：保留边车明确下达的决定
+
+打开 `workspace/12.7/src/lib.rs`，替换已有的 `handle_policy_result`。先区分三种响应。允许就记录 `policy_checked`，拒绝返回 `PolicyDenied`，不可用保持 `PolicyUnavailable`。这一阶段用 `_` 忽略枚举中附带的耗时，下一步再判断它。
+
+```rust file="../../../../lessons/stage-12/12-7-edge-contracts/examples/steps/01/src/lib.rs" region="策略结果"
 ```
 
-### 第 2 步：接入边界行为
+<Command title="检查策略决定" command="node packages/lesson-cli/bin/lesson.mjs test 12.7" />
 
-把成功路径和失败路径都写成可观察结果。
+应通过 **4/8 条**。用 `node packages/lesson-cli/bin/lesson.mjs demo 12.7 --mine` 看第 1 幕，按时允许应显示 `Ok("policy_checked")`，按时拒绝应显示 `Err(PolicyDenied)`。如果拒绝场景仍显示 `Err(PolicyUnavailable)`，检查 `Denied` 分支是否返回了专门的错误值。
 
-### 第 3 步：用契约测试锁住行为
+### 第 2 步：设置时限、按端点降级并计算退避
 
-判题只检查公开行为，不检查具体写法。
+继续改同一文件的 `handle_policy_result`。用匹配守卫 `if elapsed < config.timeout` 同时限制允许和拒绝两个分支。晚到或不可用的响应落到后两个分支，再根据 `fail_open` 决定是否标记降级。守卫是 `match` 在匹配到枚举变体后附加检查的条件。
+
+```rust file="../../../../lessons/stage-12/12-7-edge-contracts/examples/steps/02/src/lib.rs" region="策略结果"
+```
+
+替换 `retry_after`。序号从 0 开始，先把指数限制在 5，再计算幂。即使输入很大的尝试次数，计算结果也不会溢出。
+
+```rust file="../../../../lessons/stage-12/12-7-edge-contracts/examples/steps/02/src/lib.rs" region="退避间隔"
+```
+
+<Command title="检查超时与退避" command="node packages/lesson-cli/bin/lesson.mjs test 12.7" />
+
+应通过 **7/8 条**。`--mine` 的第 1 幕应显示只读超时为 `Ok("policy_degraded")`，第 2 幕第 5 次和第 6 次都是 3200 ms。如果恰好达到时限仍显示 `policy_checked`，检查匹配条件是否写成了 `<=`。如果第 6 次的间隔继续上升，检查是否先限制指数。
+
+### 第 3 步：检查审计关联字段
+
+替换同一文件的 `parse_audit`。对每个字段按不区分大小写的名字查找。一次读取迭代器的头两项，只接受恰好一项且值不全是空白的情况。这里的 `?` 会在任一字段错误时立即从外层函数返回 `Err`。
+
+```rust file="../../../../lessons/stage-12/12-7-edge-contracts/solution/src/lib.rs" region="审计上下文"
+```
+
+<Command title="检查全部要求" command="node packages/lesson-cli/bin/lesson.mjs test 12.7" />
+
+应通过 **8/8 条**。`--mine` 的第 3 幕应同时展示完整上下文和缺少主体时的错误。如果完整元数据也报错，检查是否按传入顺序取值，或者漏掉了大小写不同的字段名。
 
 ## 常见错误
 
-### 策略不可用时默认放行，造成权限扩大。
+### 策略明确拒绝，请求却走降级分支
 
-先看见外部现象，再回到入口边界修复。
+判题把允许降级的端点传入明确拒绝的响应。这里仍应返回 `PolicyDenied`。先处理时限内的明确决定，再把降级判断留给策略不可用和超时。
 
-### 退避时间使用随机 sleep，导致测试不稳定。
+### 到达时限时仍显示策略正常
 
-先看见外部现象，再回到入口边界修复。
+例子中 75 ms 到达时限，判题用 74、75 和 76 ms 区分边界。保留小于时限的比较条件，并同时用于允许和拒绝结果。
 
-### 审计字段缺失仍写日志，无法关联责任主体。
+### 尝试次数很大时程序崩溃
 
-先看见外部现象，再回到入口边界修复。
+如果先做幂运算再限制结果，运算可能在限幅前溢出。判题会传入 `u32::MAX`，它应得到与第 5 次相同的 3200 ms。
+
+### 审计日志出现空白租户
+
+判题单独把每个 ID 换成只含空格的值。调用 `trim()` 之后再检查是否为空，任意一项空白都应返回 `InvalidAuditContext`。
+
+### 审计记录在两个主体里取了第一个
+
+只使用迭代器的第一个匹配值会漏掉重复元数据。判题增加一个大小写不同的同名字段，期望整个上下文构造失败。
 
 ## 自测题
 
-<Quiz type="single" question="失败关闭的结果是什么？" options={['策略不可用时仍然放行全部请求', '返回 PolicyUnavailable 错误并停止调用', '删除当前请求关联的租户记录', '把当前调用者自动提升为管理员']} answer={2} explanation="失败关闭把无法判断的请求拒绝掉。" />
+<Quiz
+  type="single"
+  question="只读端点允许降级，边车在 20 ms 内明确拒绝访问。Edge 此时该怎么处理？"
+  options={['标记降级并继续读取缓存', '保留策略拒绝的结果', '丢掉这次拒绝并重新询问边车', '根据请求 ID 决定是否放行']}
+  answer={2}
+  explanation="明确拒绝是按时收到的有效决定。只读端点的降级配置处理的是策略故障。"
+/>
 
-<Quiz type="single" question="为什么重试需要退避？" options={['让 JSON 响应的字节数变得更短一些', '避免立即重复打满已经故障的依赖服务', '让用户在故障期间无需再次登录', '让故障请求可以跳过审计记录']} answer={2} explanation="退避给故障依赖恢复时间，并减小重试风暴。" />
+<Quiz
+  type="single"
+  question="边车耗时刚好等于 75 ms 时限。课内判题应该怎么构造这个场景？"
+  options={['启动边车并休眠 75 ms 后再检查日志', '在本地找一个通常耗时 75 ms 的请求', '向函数传入 75 ms 并检查故障分支', '把超时时限调成 100 ms 再发一次请求']}
+  answer={3}
+  explanation="直接传入持续时间可精确覆盖等于时限的边界。用休眠模拟容易受到调度延迟影响。"
+/>
 
-<Quiz type="single" question="审计上下文缺少 tenantId 时怎么办？" options={['使用一个预先写死的默认租户继续处理', '继续写入日志并忽略缺少的租户字段', '拒绝构造完整审计上下文并返回缺失字段错误', '把 tenantId 的位置改写成密码字段']} answer={3} explanation="缺少租户会让跨租户排查和授权失去依据。" />
+<Quiz
+  type="single"
+  question="同一租户用同一个幂等键重试提交，请求内容也相同。哪项证据能说明没有写入第二次？"
+  options={['读回原处理结果并核对写入次数', '观察第二次响应耗时更短', '看到两次响应使用同一个错误码', '确认两次请求都有 Trace 上下文']}
+  answer={1}
+  explanation="重复请求应复用原处理结果，实际写入次数仍为一次。响应耗时和 Trace 只能辅助排查。"
+/>
 
-<Quiz type="single" question="契约测试最应关注什么？" options={['变量名称是否漂亮以及格式是否统一', '公开状态、错误和重试行为是否符合约定', '编辑器主题和本地配色是否一致', '依赖缓存目录是否位于预期路径']} answer={2} explanation="契约保护调用方真正能观察到的行为。" />
+<Quiz
+  type="single"
+  question="客户端请求带 tenant-a，已验证的调用者属于 tenant-b。审计租户字段应取什么？"
+  options={['取请求中自带的 tenant-a', '取更早进入网关的那个值', '把两个租户拼成一个字符串', '取已验证身份中的 tenant-b']}
+  answer={4}
+  explanation="审计租户来自已验证的身份上下文。直接使用客户端给出的字段会错误归属这次请求。"
+/>
+
+<Quiz
+  type="single"
+  question="身份服务已发布新公钥，Edge 第一次看到新 kid。测试应观察哪条主链路？"
+  options={['跳过令牌验证，以免轮换时出现拒绝', '刷新公钥集合，用新公钥验证令牌', '继续用旧公钥，只把审计记录里的 kid 换掉', '让调用者把新公钥填进请求的 Trace 字段']}
+  answer={2}
+  explanation="新 kid 标识新公钥。刷新后仍要验证令牌，只改日志或直接接收都会漏掉验证。"
+/>
+
+<Quiz
+  type="single"
+  question="parse_audit 的判题全部通过，还想验证网关真的把 Trace 回写到了响应。怎么检查？"
+  options={['再给 parse_audit 加一组空白的租户字段', '把判题输出转成 JUnit 格式并数用例', '向运行中的 Edge 发 HTTP 请求并检查响应头', '读取路由函数的名字并确认它包含 trace']}
+  answer={3}
+  explanation="真实响应头要通过 HTTP 调用观测。审计解析通过只能说明传给函数的可信元数据满足约定。"
+/>
 
 ## 练习
 
-在 `workspace/12.7/src` 完成本节代码。判题会检查 6 条要求。
+在 `workspace/12.7/src/lib.rs` 完成以下 8 条要求。三个命令都在仓库根目录运行。
 
-- 核心公开入口可启动并返回本节规定的结果
-- 成功请求保留统一上下文
-- 失败请求返回固定状态和可读原因
-- 未通过检查的请求不会继续执行后续处理
-- 故障路径具备确定性，重复运行结果一致
-- 契约测试覆盖成功和失败状态
+- 策略按时允许时标记 policy_checked
+- 策略按时拒绝时保持拒绝
+- 策略不可用且未配置降级时停止请求
+- 策略不可用且允许降级时标记 policy_degraded
+- 达到策略时限时按故障处理
+- 退避从 100 ms 翻倍并在 3200 ms 封顶
+- 从可信元数据提取请求、租户和主体 ID
+- 审计 ID 缺失、空白或重复时拒绝构造上下文
 
-<Command step={1} title="开始练习" command="pnpm lesson start 12.7" />
-<Command step={2} title="判题" command="pnpm lesson test 12.7" />
-<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 12.7" />
+<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.7" />
+<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.7" />
+<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.7 --mine" />
 
 ## 小结
 
-Edge 契约与故障测试把平台边界的关键职责变成可运行、可判题的契约。
+策略按时响应时，Edge 执行返回的明确决定。策略不可用或超时时，降级行为由端点配置决定。退避控制再次尝试的间隔，写入去重由业务层的幂等契约负责。审计用请求 ID 关联处理记录，用验证后的租户和主体标识责任。纯函数验证分支与边界，HTTP 黑盒验证组件接通后的外部行为。
 
 ## 延伸阅读
 
 <ReadingList links={[
-  { title: 'axum Router', href: 'https://docs.rs/axum/latest/axum/struct.Router.html' },
-  { title: 'Tower Layer', href: 'https://docs.rs/tower/latest/tower/trait.Layer.html' },
-  { title: 'HTTP Bearer Authentication', href: 'https://www.rfc-editor.org/rfc/rfc6750' },
+  { title: 'RFC 7517：JWK Set 与密钥标识 kid', href: 'https://www.rfc-editor.org/rfc/rfc7517#section-4.5' },
+  { title: 'RFC 9110：HTTP 幂等语义', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#name-idempotent-methods' },
+  { title: 'W3C Trace Context：traceparent 格式', href: 'https://www.w3.org/TR/trace-context/#traceparent-header' },
 ]} />

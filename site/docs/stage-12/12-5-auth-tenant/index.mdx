@@ -2,86 +2,146 @@
 lesson: '12.5'
 language: rust
 goals:
-  - 解释身份校验和业务授权的边界
-  - 写出 Bearer 凭据到 AuthContext 的转换
-  - 让 subject、tenant 和 scope 贯穿后续请求
+  - 写出从 Bearer 凭据建立 AuthContext 的流程
+  - 判断何时返回 401 和 403，以及租户字段该信谁
+  - 说清 API Key 与 JWT 的验证方式和 JWKS 缓存的用途
 prerequisites:
   - '12.4'
 ---
 
 ## 为什么需要
 
-Edge 已经能接收请求，但它还不知道调用者是谁。12.5 用可替换的 Verifier 把凭据转换成 AuthContext，为业务权限和审计提供输入。示例使用固定 Mock Token，练习结果保持确定。
+Bob 登录的是 `beta` 租户，也就是一个独立的企业数据空间。他给请求加上 `x-tenant-id: acme`。如果 Edge 直接使用这个请求头，后面的服务就可能把 Bob 当作 `acme` 的成员。先运行示例，观察同一条身份路由如何处理没带凭据的请求，以及 Bob 带着另一个租户 ID 的请求。
 
-<Command title="运行示例" command="pnpm lesson demo 12.5" />
+<Command title="运行参考示例" command="pnpm lesson demo 12.5" />
+
+```text title="运行输出（节选）"
+GET /v1/me → 401 {"error":{"code":"unauthorized","message":"缺少或错误的 Bearer 凭据"}}
+第 2 幕 · 按凭据建立租户上下文
+GET /v1/me → 200 {"subject":"alice","tenant":"acme","scopes":["runs:read"]}
+GET /v1/me → 200 {"subject":"bob","tenant":"beta","scopes":["runs:read","runs:write:preview"]}
+```
+
+本节给 12.4 的入口加上鉴权中间件，把身份绑定到这一次请求。12.6 可以基于已验证的租户做限额和策略判断。到了 12.8，Node BFF 再用业务数据判断这个主体是否有权访问具体工作区。
 
 ## 原理
 
-### Edge 只建立可信身份
+<Figure name="stage-12/12-5-auth-tenant/overview" caption="图 1　Edge 验证凭据后才建立身份上下文" alt="Edge 从 Authorization 读取 Bearer 凭据。校验失败返回 401，校验成功建立包含主体、租户和权限范围的 AuthContext。后续服务依据业务数据判断具体资源的访问权限。" />
 
-Rust Edge 判断令牌是否可信并提取 subject、tenant、scope。用户能否修改某个 Agent 项目，需要 Node BFF 结合业务数据判断。
+### Bearer 告诉入口从哪里取凭据
 
-### Verifier 可替换
+`Authorization: Bearer …` 表示持有凭据即可向资源服务器出示它。方案名 `Bearer` 忽略大小写，方案名与凭据之间允许一个或多个空格。通过 HTTPS 传递真实凭据，并避免把凭据放进响应和日志。本课还规定每个请求只接收一条 Authorization 授权头，避免有两条时歧义。见 [RFC 6750 第 2.1 节](https://www.rfc-editor.org/rfc/rfc6750#section-2.1)和 [RFC 9110 第 11.1 节](https://www.rfc-editor.org/rfc/rfc9110#section-11.1)。
 
-Verifier 是可替换边界。固定 Mock Verifier 可替换为真实 OIDC/JWKS 适配器，路由和领域代码不需要改。
+示例凭据由代码里的 `Verifier` 提供。它在进程内模拟身份服务已知的凭据和身份资料，固定记录能让每次练习得到相同结果。以下是起始代码已经提供的三条记录。
 
-### 未知凭据统一拒绝
+```rust file="../../../../lessons/stage-12/12-5-auth-tenant/starter/src/lib.rs" lines="38-57"
+```
 
-缺少 Authorization、方案名错误和未知令牌都返回 401，令牌内容不能回显。
+### 鉴权成功后还要检查权限
 
-<Figure name="stage-12/12-5-auth-tenant/overview" caption="图 1　鉴权与租户上下文的请求边界" alt="客户端请求先到 Rust Edge，经过本节边界检查后再进入业务服务。" />
+`AuthContext` 有三个字段。`subject` 是「谁在调用」，例如 Alice 或某个服务账号。`tenant` 是「以哪个企业的身份调用」。`scopes` 是凭据授予的权限范围，例如查看运行的 `runs:read`。作用类似在服务端为每个请求创建一份只在这次请求内使用的对象。Axum 把它放在请求的 extensions 里，后面的处理函数用 `Extension<AuthContext>` 取出。
+
+`GET /v1/me` 用于观察已验证的身份。`POST /v1/runs` 再检查精确的 `runs:write`。没有可信身份时，入口返回 `401`，并用 `WWW-Authenticate: Bearer` 提示客户端应该带哪种凭据。身份有效但权限不足时，示例返回 `403`。示例中的 `204` 只表示通过这道入口检查。真正创建运行之前，BFF 还要查询工作区的归属、用户成员关系和操作权限。
+
+### 项目网关的两条验证路径
+
+`projects/edge-gateway/rust` 和本练习使用相同分工。项目的 `src/http.rs` 将已验证的上下文放进 Axum 请求，再由 `GET /v1/edge-context` 返回诊断字段 `subject`、`tenant_id`、`scopes` 和 `method`。练习的诊断路由是 `GET /v1/me`，其中 `tenant` 对应项目的 `tenant_id`。请求 extensions 只在当前进程内存在。日后 Edge 转发到 Node 时，身份字段要由可信的 Edge 通过服务间调用传入。
+
+- **API Key** 是发给应用或服务的随机秘密。项目把两种凭据都放在 Bearer 授权头里。它先查询配置中允许的 API Key 摘要，命中后生成服务身份。项目当前为这条路径使用固定的 `api-key` 租户和 `*` scope。这是项目现有的服务凭据约定。
+- **JWT** 是承载声明的格式。OIDC 是基于 OAuth 2.0 的身份协议，由身份提供商负责登录。客户端用 ID Token 确认登录身份，调用 Edge 的 API 时传 API 所接受的 Access Token。项目对配置好的 JWT 验证路径调用签名库并检查 `iss`（谁签发）、`aud`（发给哪个 API）、`exp`（到何时有效）和存在时的 `nbf`（从何时开始生效）。通过这条路径才读取 `sub`、租户和 scope。见 [OIDC Core 第 2 节](https://openid.net/specs/openid-connect-core-1_0.html#IDToken)和 [RFC 8725 第 3 节](https://www.rfc-editor.org/rfc/rfc8725#section-3)。
+
+JWT 验证路径还需要一把公钥。JWKS 是身份提供商发布的公钥集合，`kid` 是让验证器从集合中选出对应公钥的标识。想象请求连续携带两枚由同一把密钥签发的令牌。第二次可以复用缓存的公钥，仍需验证第二枚令牌本身。项目的 `get_jwk` 在缓存过期或找不到该 `kid` 时向配置好的地址请求新集合。如果刷新后仍拿不到对应公钥，就无法建立身份。这样身份服务轮换公钥时，Edge 有机会取到新公钥。12.7 会回到轮换、缓存和故障行为。公钥集合的格式见 [RFC 7517 第 5 节](https://www.rfc-editor.org/rfc/rfc7517#section-5)。
 
 ## 动手写
 
-### 第 1 步：补齐核心类型和入口
+在仓库根目录运行 `pnpm lesson start 12.5`。三步都改 `workspace/12.5/src/lib.rs`。每步从仓库根目录运行 `pnpm lesson test 12.5` 看判题，再运行 `pnpm lesson demo 12.5 --mine` 看自己的路由返回值。起始代码通过 **3/9**。
 
-从 starter/src/lib.rs 开始，先完成最小可运行入口。
+### 第 1 步：从授权头查出身份
 
-```rust file="../../../../lessons/stage-12/12-5-auth-tenant/solution/src/lib.rs" lines="1-24"
+先将文件顶部的导入替换成下面这组，其中 `header::AUTHORIZATION` 是授权头的标准名称。
+
+```rust file="../../../../lessons/stage-12/12-5-auth-tenant/examples/steps/01/src/lib.rs" lines="1-7"
 ```
 
-### 第 2 步：接入边界行为
+再替换 `authenticate`。用 `get_all` 检查授权头是否恰好有一条，把方案名与凭据分开，再用起始代码已有的 `Verifier::verify` 查询凭据。Rust 的 `?` 会在这里提前返回错误。如果查不到凭据，`ok_or` 把空结果转成 `401`。
 
-把成功路径和失败路径都写成可观察结果。
+```rust file="../../../../lessons/stage-12/12-5-auth-tenant/examples/steps/01/src/lib.rs" lines="59-76"
+```
 
-### 第 3 步：用契约测试锁住行为
+判题应通过 **6/9**。示例第 2 幕的两个合法身份请求现在到达 `me` 的占位响应，返回 `501`。如果仍返回 `401`，先在判题中看是凭据查找失败，还是方案名和空格解析失败。
 
-判题只检查公开行为，不检查具体写法。
+### 第 2 步：把验证结果交给受保护路由
+
+把顶部导入换成下面这组。这里的 `Request` 是 Axum 中间件收到的请求，`Next` 表示后续的中间件和路由处理函数。
+
+```rust file="../../../../lessons/stage-12/12-5-auth-tenant/examples/steps/02/src/lib.rs" lines="1-10"
+```
+
+用下面的代码替换 `app` 和 `me`，并在它们之间加入 `require_identity`。保留文件结尾的 `start_run` 占位函数。受保护路由共用同一个鉴权门槛，成功才写入 extensions 并调用 `next.run`。把 `/healthz` 和受保护路由分开注册，探针就能在没有凭据时检查服务是否可用。
+
+```rust file="../../../../lessons/stage-12/12-5-auth-tenant/examples/steps/02/src/lib.rs" lines="81-113"
+```
+
+判题应通过 **8/9**。示例第 2 幕现在返回两个 `200`，其中 Bob 的租户仍为 `beta`。第 3 幕仍返回 `501`。如果合法凭据得到 `500`，先检查保护层是否覆盖 `/v1/me`，以及成功分支是否在调用 `next.run` 前插入了 `AuthContext`。
+
+### 第 3 步：检查精确的 scope
+
+替换 `start_run`。它和 `me` 一样，直接接收中间件写入的上下文。用集合中某一项的完整字符串比较权限，`runs:write:preview` 用于预览操作，不能通过创建运行的权限门槛。
+
+```rust file="../../../../lessons/stage-12/12-5-auth-tenant/solution/src/lib.rs" lines="115-121"
+```
+
+判题应通过 **9/9**。如果只读和管理员凭据都得到同一个状态，检查 `start_run` 是否使用了 `AuthContext.scopes`，以及是否分别返回了 `403` 和 `204`。
+
+```text title="运行输出（节选）"
+第 3 幕 · 创建运行前检查写入权限
+POST /v1/runs → 403
+POST /v1/runs → 204
+```
 
 ## 常见错误
 
-### 把 tenant 写死在路由里，造成多租户请求串到同一租户。
+### 用多个空格分隔后，已登记凭据返回 401
 
-先看见外部现象，再回到入口边界修复。
+把第一个空格后面的内容原样送进 `Verifier`，会把多余的空格一起拿去查。去掉凭据前面的分隔空格，再拒绝空凭据或中途还有空白的值。用 `bEaReR   demo-alice` 的判题复现。
 
-### 鉴权通过后丢掉 scope，下游无法判断调用者能力。
+### Bob 的身份响应显示 acme
 
-先看见外部现象，再回到入口边界修复。
+`/v1/me` 使用了客户端提交的 `x-tenant-id`。把租户来源改回 `Verifier` 返回的上下文。示例第 2 幕和租户判题都用不同的请求头值验证这件事。
 
-### 让业务函数各自解析 Authorization，形成多套易错逻辑。
+### 受保护路由返回 401，却没有 Bearer 质询
 
-先看见外部现象，再回到入口边界修复。
+直接返回 `StatusCode::UNAUTHORIZED` 时，响应体和响应头要另外构造。在 `require_identity` 的失败分支添加 `WWW-Authenticate: Bearer`，并确保响应中没有原凭据。质询判题覆盖两个受保护路由。
+
+### 预览权限也能通过创建运行
+
+`starts_with("runs:write")` 也会匹配预览 scope。使用完整项的等值比较。权限判题分别用写入、只读和预览凭据请求相同路由。
 
 ## 自测题
 
-<Quiz type="single" question="Edge 的鉴权结果应该输出什么？" options={['完整密码', 'subject、tenant 和 scope 上下文', '数据库全部记录', '浏览器 DOM']} answer={2} explanation="后续服务需要身份上下文来执行领域授权和审计。" />
+<Quiz type="single" question="Bob 的凭据对应 beta，但他发来 x-tenant-id: acme。身份路由应显示哪个租户？" options={['显示 acme，由请求头决定', '显示 beta，由已验证的身份决定', '按两个租户分别返回两份结果', '用服务器默认租户替代 beta']} answer={2} explanation="可信租户来自凭据对应的身份记录。请求头表达的是客户端的输入，不能改变已验证的身份。" />
 
-<Quiz type="single" question="未知 Bearer Token 的状态是什么？" options={['200', '201', '401', '429']} answer={3} explanation="未知凭据无法建立可信身份。" />
+<Quiz type="single" question="Edge 已收到有效的 runs:read 凭据。它访问本课的 POST /v1/runs 时应收到什么？" options={['204，合法身份可以执行所有操作', '401，重新出示同一份凭据即可', '403，身份已确定但权限不够', '501，客户端需要换发送方法']} answer={3} explanation="身份验证成功，接下来才判断 scope。401 用在没能建立可信身份的情况。" />
 
-<Quiz type="single" question="谁判断用户能否修改具体项目？" options={['Rust Edge 只看 token 字符串', 'Node BFF 结合领域数据判断', '浏览器自己判断', 'Redis 随机返回']} answer={2} explanation="资源归属是业务权限，不能只靠入口 token 的存在判断。" />
+<Quiz type="single" question="Edge 准备接收发给工作台 API 的 JWT。签名有效，但 aud 只列出了企业工单 API，怎么办？" options={['拒绝，令牌的接收方不匹配', '接受，有效签名表明所有 API 都能使用', '接受，继续检查工作台 ID 后就可使用', '刷新 JWKS，再用同一份令牌访问']} answer={1} explanation="aud 指定谁能接收这枚令牌。更新公钥可以帮助验证签名，无法改变受众声明。" />
 
-<Quiz type="single" question="为什么使用 Verifier 边界？" options={['让 token 更长', '让 Mock 身份和真实 OIDC 实现可以替换', '绕过所有鉴权', '把租户写进 URL']} answer={2} explanation="可替换验证器能保持课程确定性，同时保留生产扩展点。" />
+<Quiz type="single" question="两枚令牌使用同一个 kid，第二次请求命中未过期的 JWKS 缓存。Edge 可以省下哪一步？" options={['校验第二枚令牌是否过期', '检查第二枚令牌的接收方', '验证第二枚令牌的签名', '重新向身份提供商取公钥']} answer={4} explanation="缓存复用的是公钥。每一枚令牌的签名与声明仍需验证。" />
+
+<Quiz type="single" question="Alice 有 runs:write，她要在一个别人的工作区创建运行。哪个组件负责判断这次操作是否允许？" options={['React，根据页面上的租户选择器判断', 'Node BFF，查询目标工作区和成员权限', 'Edge，只凭 scope 就批准创建运行', '身份提供商，查询工作台的运行记录']} answer={2} explanation="Edge 可以检查通用写入权限。目标工作区的归属与成员权限是业务数据，由 Node BFF 判断。" />
 
 ## 练习
 
-在 `workspace/12.5/src` 完成本节代码。判题会检查 6 条要求。
+在 `workspace/12.5/src/lib.rs` 完成三个步骤。判题检查 9 条要求。
 
-- 核心公开入口可启动并返回本节规定的结果
-- 成功请求保留统一上下文
-- 失败请求返回固定状态和可读原因
-- 未通过检查的请求不会继续执行后续处理
-- 故障路径具备确定性，重复运行结果一致
-- 缺少凭据和未知令牌均返回 401
+- 健康检查不要求凭据并返回 200
+- 已登记的 Bearer 凭据返回对应主体
+- Bearer 方案名忽略大小写并允许凭据前有多个空格
+- 身份上下文完整保留凭据登记的权限范围
+- 缺少授权头时身份校验返回 401
+- 未知凭据或授权头格式错误时身份校验返回 401
+- 身份路由返回凭据所属租户并忽略客户端租户头
+- 受保护路由在鉴权失败时返回 401 和 Bearer 质询
+- 创建运行要求精确的 runs:write 权限
 
 <Command step={1} title="开始练习" command="pnpm lesson start 12.5" />
 <Command step={2} title="判题" command="pnpm lesson test 12.5" />
@@ -89,12 +149,15 @@ Verifier 是可替换边界。固定 Mock Verifier 可替换为真实 OIDC/JWKS 
 
 ## 小结
 
-鉴权与租户上下文把平台边界的关键职责变成可运行、可判题的契约。
+- Edge 验证凭据，建立请求级 `AuthContext`，再检查入口需要的 scope。
+- 缺少可信身份返回 `401`，可信身份权限不足时可返回 `403`。
+- JWKS 缓存公钥，BFF 根据业务数据判断主体能否操作具体资源。
 
 ## 延伸阅读
 
 <ReadingList links={[
-  { title: 'axum Router', href: 'https://docs.rs/axum/latest/axum/struct.Router.html' },
-  { title: 'Tower Layer', href: 'https://docs.rs/tower/latest/tower/trait.Layer.html' },
-  { title: 'HTTP Bearer Authentication', href: 'https://www.rfc-editor.org/rfc/rfc6750' },
+  { title: 'RFC 6750：Bearer 凭据与响应', href: 'https://www.rfc-editor.org/rfc/rfc6750' },
+  { title: 'OpenID Connect Core：ID Token', href: 'https://openid.net/specs/openid-connect-core-1_0.html#IDToken' },
+  { title: 'RFC 7517：JSON Web Key Set', href: 'https://www.rfc-editor.org/rfc/rfc7517#section-5' },
+  { title: 'RFC 8725：JWT 验证实践', href: 'https://www.rfc-editor.org/rfc/rfc8725#section-3' },
 ]} />

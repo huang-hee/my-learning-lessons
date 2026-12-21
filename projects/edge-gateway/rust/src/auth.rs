@@ -92,11 +92,12 @@ impl Authenticator {
 
     pub async fn authenticate(&self, headers: &HeaderMap) -> Result<AuthContext, &'static str> {
         let token = bearer(headers).ok_or("unauthorized")?;
-        if self.config.api_key_hashes.contains(&sha256(token)) {
+        let token_hash = sha256(token);
+        if self.config.api_key_hashes.contains(&token_hash) {
             return Ok(AuthContext {
-                subject: format!("api-key:{}", &sha256(token)[..12]),
+                subject: format!("api-key:{}", &token_hash[..12]),
                 tenant_id: "api-key".into(),
-                scopes: vec!["*".into()],
+                scopes: vec!["runs:read".into()],
                 method: "api_key",
             });
         }
@@ -129,13 +130,19 @@ impl Authenticator {
         validation.set_audience(&[audience]);
         let token_data = decode::<Claims>(token, &key, &validation).map_err(|_| "unauthorized")?;
         let claims = token_data.claims;
-        if claims.iss != issuer || !claims.aud.contains(audience) || claims.exp <= now() {
+        let now = now();
+        if claims.iss != issuer
+            || !claims.aud.contains(audience)
+            || claims.exp <= now
+            || claims.nbf.is_some_and(|not_before| not_before > now)
+            || !valid_identity(&claims.sub)
+        {
             return Err("unauthorized");
         }
-        if claims.nbf.is_some_and(|not_before| not_before > now()) {
-            return Err("unauthorized");
-        }
-        let tenant_id = claims.tenant_id.ok_or("unauthorized")?;
+        let tenant_id = claims
+            .tenant_id
+            .filter(|tenant_id| valid_identity(tenant_id))
+            .ok_or("unauthorized")?;
         let mut scopes = claims.scopes;
         if let Some(scope) = claims.scope {
             scopes.extend(scope.split_whitespace().map(str::to_owned));
@@ -151,16 +158,15 @@ impl Authenticator {
     }
 
     async fn get_jwk(&self, kid: &str) -> Option<Jwk> {
-        if let Some(cached) = self
+        if let Some(key) = self
             .cache
             .read()
             .await
             .as_ref()
             .filter(|cache| cache.expires_at > SystemTime::now())
+            .and_then(|cache| cache.keys.get(kid))
         {
-            if let Some(key) = cached.keys.get(kid) {
-                return Some(key.clone());
-            }
+            return Some(key.clone());
         }
         let url = self.config.jwks_url.as_deref()?;
         let response = self
@@ -197,6 +203,10 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     .then_some(token)
 }
 
+fn valid_identity(value: &str) -> bool {
+    !value.trim().is_empty() && value.chars().count() <= 128
+}
+
 fn now() -> usize {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -218,6 +228,9 @@ mod tests {
             jwks_url: None,
             issuer: None,
             audience: None,
+            policy_url: None,
+            policy_timeout: crate::config::DEFAULT_POLICY_TIMEOUT,
+            policy_max_in_flight: crate::config::DEFAULT_POLICY_MAX_IN_FLIGHT,
         }
     }
 
@@ -237,7 +250,7 @@ mod tests {
 
         assert_eq!(context.tenant_id, "api-key");
         assert_eq!(context.method, "api_key");
-        assert_eq!(context.scopes, ["*"]);
+        assert_eq!(context.scopes, ["runs:read"]);
     }
 
     #[tokio::test]

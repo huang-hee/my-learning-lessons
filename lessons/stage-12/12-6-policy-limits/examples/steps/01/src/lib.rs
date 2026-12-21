@@ -1,17 +1,66 @@
-use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
-#[derive(Clone, Debug, PartialEq)] pub enum Decision { Allow, Deny { code: &'static str, reason: &'static str } }
-#[derive(Clone)] pub struct PolicySidecar { budget: Arc<AtomicUsize>, limit: usize }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny {
+        code: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl Decision {
+    pub fn deny(code: &'static str, reason: &'static str) -> Self {
+        Self::Deny { code, reason }
+    }
+}
+
+#[derive(Clone)]
+pub struct PolicySidecar;
+
 impl PolicySidecar {
-    pub fn new(limit: usize) -> Self { Self { budget: Arc::new(AtomicUsize::new(0)), limit } }
+    pub fn new(_limit: usize) -> Self {
+        Self
+    }
+
     pub fn check(&self, method: &str, path: &str, role: &str, body_bytes: usize) -> Decision {
-        if method != "POST" || path != "/v1/actions" { return Decision::Deny { code:"method_not_allowed", reason:"动作只接受 POST /v1/actions" }; }
-        if role != "operator" && role != "admin" { return Decision::Deny { code:"insufficient_scope", reason:"当前身份没有执行动作的权限" }; }
-        if body_bytes > 1024 { return Decision::Deny { code:"body_too_large", reason:"请求体超过 1 KiB" }; }
-        let used = self.budget.fetch_add(1, Ordering::SeqCst) + 1;
-        if used > self.limit { return Decision::Deny { code:"rate_limited", reason:"短时间内的动作数量超过限额" }; }
+        if method != "POST" || path != "/v1/actions" {
+            return Decision::deny("method_not_allowed", "动作只接受 POST /v1/actions");
+        }
+        if role != "operator" && role != "admin" {
+            return Decision::deny("insufficient_scope", "当前身份没有执行动作的权限");
+        }
+        if body_bytes > 1024 {
+            return Decision::deny("body_too_large", "请求体超过 1 KiB");
+        }
         Decision::Allow
     }
-    pub fn reset(&self) { self.budget.store(0, Ordering::SeqCst); }
+
+    pub fn reset(&self) {}
 }
-pub fn verify_webhook_signature(signature: &str, body: &str) -> bool { signature == format!("mock-sha256:{}", body.len()) }
-pub fn trace_context(request_id: &str, run_id: &str) -> String { format!("requestId={request_id};runId={run_id}") }
+
+pub fn check_origin(_origin: Option<&str>, _allowed_origins: &[&str]) -> Decision {
+    Decision::deny("policy_missing", "来源策略尚未接入")
+}
+
+pub struct ConcurrencyLimiter;
+
+impl ConcurrencyLimiter {
+    pub fn new(_limit: usize) -> Self {
+        Self
+    }
+
+    pub fn run<T>(&self, _operation: impl FnOnce() -> T) -> Result<T, Decision> {
+        Err(Decision::deny("policy_missing", "并发策略尚未接入"))
+    }
+}
+
+pub fn check_webhook(
+    _signature: &str,
+    _body: &[u8],
+    _verify: impl FnOnce(&str, &[u8]) -> bool,
+) -> Decision {
+    Decision::deny("policy_missing", "Webhook 验签策略尚未接入")
+}
+
+pub fn trace_context(_request_id: &str, _run_id: &str) -> String {
+    String::new()
+}

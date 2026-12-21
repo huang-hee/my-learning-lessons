@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -140,12 +140,14 @@ pub struct RateLimitDecision {
 #[derive(Debug, Clone, Copy)]
 struct Window {
     started_at: u64,
+    duration_seconds: u64,
     count: u32,
 }
 
 #[derive(Debug, Default)]
 pub struct FixedWindowLimiter {
     windows: HashMap<String, Window>,
+    last_cleanup_at: Option<u64>,
 }
 
 impl FixedWindowLimiter {
@@ -157,6 +159,11 @@ impl FixedWindowLimiter {
         window: Duration,
     ) -> RateLimitDecision {
         let window_seconds = window.as_secs().max(1);
+        if self.last_cleanup_at != Some(now) {
+            self.windows
+                .retain(|_, entry| now.saturating_sub(entry.started_at) < entry.duration_seconds);
+            self.last_cleanup_at = Some(now);
+        }
         if limit == 0 {
             return RateLimitDecision {
                 allowed: false,
@@ -164,20 +171,23 @@ impl FixedWindowLimiter {
                 retry_after_seconds: Some(window_seconds),
             };
         }
-        let start = now - (now % window_seconds);
+        let elapsed_seconds = now % window_seconds;
+        let start = now - elapsed_seconds;
         let entry = self.windows.entry(key.to_owned()).or_insert(Window {
             started_at: start,
+            duration_seconds: window_seconds,
             count: 0,
         });
         if entry.started_at != start {
             entry.started_at = start;
             entry.count = 0;
         }
+        entry.duration_seconds = window_seconds;
         if entry.count >= limit {
             return RateLimitDecision {
                 allowed: false,
                 remaining: 0,
-                retry_after_seconds: Some(start + window_seconds - now),
+                retry_after_seconds: Some(window_seconds - elapsed_seconds),
             };
         }
         entry.count += 1;
@@ -208,30 +218,113 @@ pub fn verify_webhook_signature(
     now: u64,
     tolerance: Duration,
 ) -> PolicyResult {
+    verified_webhook_signature(secret, timestamp, body, header_value, now, tolerance)
+        .map_or_else(|result| result, |_| PolicyResult::allow())
+}
+
+#[derive(Debug)]
+pub struct WebhookReplayGuard {
+    tolerance: Duration,
+    capacity: usize,
+    latest_now: u64,
+    accepted: BTreeSet<(u64, [u8; 32])>,
+}
+
+impl WebhookReplayGuard {
+    pub fn new(tolerance: Duration, capacity: usize) -> Self {
+        Self {
+            tolerance,
+            capacity,
+            latest_now: 0,
+            accepted: BTreeSet::new(),
+        }
+    }
+
+    pub fn verify(
+        &mut self,
+        secret: &[u8],
+        timestamp: u64,
+        body: &[u8],
+        header_value: &str,
+        now: u64,
+    ) -> PolicyResult {
+        let signature = match verified_webhook_signature(
+            secret,
+            timestamp,
+            body,
+            header_value,
+            now,
+            self.tolerance,
+        ) {
+            Ok(signature) => signature,
+            Err(result) => return result,
+        };
+        if now < self.latest_now {
+            return PolicyResult::deny("signature_clock_invalid", "Webhook 验签时钟回退");
+        }
+        self.latest_now = now;
+
+        while self.accepted.first().is_some_and(|entry| entry.0 < now) {
+            self.accepted.pop_first();
+        }
+        let expires_at = timestamp.saturating_add(self.tolerance.as_secs());
+        let entry = (expires_at, signature);
+        if self.accepted.contains(&entry) {
+            return PolicyResult::deny("signature_replayed", "Webhook 请求已通过验签");
+        }
+        if self.accepted.len() == self.capacity {
+            return PolicyResult::deny("signature_cache_full", "Webhook 重放缓存已满");
+        }
+        self.accepted.insert(entry);
+        PolicyResult::allow()
+    }
+}
+
+fn verified_webhook_signature(
+    secret: &[u8],
+    timestamp: u64,
+    body: &[u8],
+    header_value: &str,
+    now: u64,
+    tolerance: Duration,
+) -> Result<[u8; 32], PolicyResult> {
     if secret.is_empty() {
-        return PolicyResult::deny("signature_config_invalid", "Webhook secret 不能为空");
+        return Err(PolicyResult::deny(
+            "signature_config_invalid",
+            "Webhook secret 不能为空",
+        ));
     }
     let age = now.abs_diff(timestamp);
     if age > tolerance.as_secs() {
-        return PolicyResult::deny("signature_expired", "Webhook 签名已超出时间窗口");
+        return Err(PolicyResult::deny(
+            "signature_expired",
+            "Webhook 签名已超出时间窗口",
+        ));
     }
     let Some(hex_signature) = header_value.strip_prefix("sha256=") else {
-        return PolicyResult::deny("signature_invalid", "Webhook 签名格式不正确");
+        return Err(PolicyResult::deny(
+            "signature_invalid",
+            "Webhook 签名格式不正确",
+        ));
     };
     let Ok(expected) = hex::decode(hex_signature) else {
-        return PolicyResult::deny("signature_invalid", "Webhook 签名不是有效十六进制");
+        return Err(PolicyResult::deny(
+            "signature_invalid",
+            "Webhook 签名不是有效十六进制",
+        ));
     };
     let Ok(mut mac) = HmacSha256::new_from_slice(secret) else {
-        return PolicyResult::deny("signature_config_invalid", "Webhook secret 无效");
+        return Err(PolicyResult::deny(
+            "signature_config_invalid",
+            "Webhook secret 无效",
+        ));
     };
     mac.update(timestamp.to_string().as_bytes());
     mac.update(b".");
     mac.update(body);
-    if mac.verify_slice(&expected).is_ok() {
-        PolicyResult::allow()
-    } else {
-        PolicyResult::deny("signature_invalid", "Webhook 签名校验失败")
-    }
+    mac.verify_slice(&expected)
+        .map_err(|_| PolicyResult::deny("signature_invalid", "Webhook 签名校验失败"))?;
+    Ok(expected)
 }
 
 pub fn sign_webhook(secret: &[u8], timestamp: u64, body: &[u8]) -> Result<String, &'static str> {
@@ -265,16 +358,16 @@ mod hex {
             .collect()
     }
 
-    pub fn decode(value: &str) -> Result<Vec<u8>, ()> {
-        if !value.len().is_multiple_of(2) {
+    pub fn decode(value: &str) -> Result<[u8; 32], ()> {
+        let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
+        let mut decoded = [0; 32];
+        if pairs.len() != decoded.len() || !remainder.is_empty() {
             return Err(());
         }
-        let bytes = value.as_bytes();
-        let mut decoded = Vec::with_capacity(bytes.len() / 2);
-        for index in (0..bytes.len()).step_by(2) {
-            let high = digit(bytes[index])?;
-            let low = digit(bytes[index + 1])?;
-            decoded.push((high << 4) | low);
+        for (byte, &[high, low]) in decoded.iter_mut().zip(pairs) {
+            let high = digit(high)?;
+            let low = digit(low)?;
+            *byte = (high << 4) | low;
         }
         Ok(decoded)
     }
@@ -345,6 +438,36 @@ mod tests {
             limiter
                 .check("tenant_1", 180, 2, Duration::from_secs(60))
                 .allowed
+        );
+    }
+
+    #[test]
+    fn fixed_window_limiter_expires_inactive_keys_and_keeps_current_counts() {
+        let mut limiter = FixedWindowLimiter::default();
+        let short = Duration::from_secs(30);
+        let long = Duration::from_secs(60);
+        limiter.check("expired", 120, 1, short);
+        limiter.check("active", 120, 1, long);
+
+        assert!(limiter.check("new", 150, 1, short).allowed);
+        assert!(!limiter.windows.contains_key("expired"));
+        assert_eq!(
+            limiter.check("active", 150, 1, long).retry_after_seconds,
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn fixed_window_limiter_calculates_retry_without_overflow() {
+        let mut limiter = FixedWindowLimiter::default();
+        let window = Duration::from_secs(60);
+
+        assert!(limiter.check("tenant", u64::MAX, 1, window).allowed);
+        assert_eq!(
+            limiter
+                .check("tenant", u64::MAX, 1, window)
+                .retry_after_seconds,
+            Some(45)
         );
     }
 

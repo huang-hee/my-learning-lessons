@@ -7,16 +7,20 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::State,
-    http::StatusCode,
+    body::Bytes,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use edge_policy_rust::{
-    FixedWindowLimiter, PolicyDecision, RequestContext, RequestLimits, check_content_length,
-    check_origin, require_same_tenant, require_scope, unix_seconds,
+    FixedWindowLimiter, PolicyDecision, RequestContext, RequestLimits, WebhookReplayGuard,
+    check_content_length, check_origin, require_same_tenant, require_scope, unix_seconds,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+const WEBHOOK_TOLERANCE: Duration = Duration::from_secs(300);
+const WEBHOOK_CACHE_CAPACITY: usize = 10_000;
 
 #[derive(Clone)]
 struct AppState {
@@ -25,6 +29,8 @@ struct AppState {
     limiter: Arc<Mutex<FixedWindowLimiter>>,
     rate_limit: u32,
     rate_window: Duration,
+    webhook_secret: Arc<[u8]>,
+    webhook_replay_guard: Arc<Mutex<WebhookReplayGuard>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,26 +93,86 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rate_window = env::var("POLICY_RATE_WINDOW_SECONDS")
         .unwrap_or_else(|_| "60".into())
         .parse::<u64>()?;
+    let limits = RequestLimits::default();
     let state = AppState {
         allowed_origins,
-        limits: RequestLimits::default(),
+        limits,
         limiter: Arc::new(Mutex::new(FixedWindowLimiter::default())),
         rate_limit,
         rate_window: Duration::from_secs(rate_window.max(1)),
+        webhook_secret: env::var("POLICY_WEBHOOK_SECRET")
+            .unwrap_or_default()
+            .into_bytes()
+            .into(),
+        webhook_replay_guard: Arc::new(Mutex::new(WebhookReplayGuard::new(
+            WEBHOOK_TOLERANCE,
+            WEBHOOK_CACHE_CAPACITY,
+        ))),
     };
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/internal/policy/check", post(check))
+        .route(
+            "/internal/webhook/verify",
+            post(verify_webhook).layer(DefaultBodyLimit::max(limits.max_body_bytes)),
+        )
         .with_state(state);
     let address: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
-    eprintln!("Policy sidecar listening on http://{address}");
+    eprintln!(
+        "Policy sidecar listening on http://{}",
+        listener.local_addr()?
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
 
 async fn healthz() -> Json<Value> {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+async fn verify_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let Some(timestamp) = single_header(&headers, "x-webhook-timestamp") else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let Ok(timestamp_seconds) = timestamp.parse::<u64>() else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if timestamp != timestamp_seconds.to_string() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Some(signature) = single_header(&headers, "x-webhook-signature") else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    let Ok(mut replay_guard) = state.webhook_replay_guard.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let result = replay_guard.verify(
+        &state.webhook_secret,
+        timestamp_seconds,
+        &body,
+        signature,
+        unix_seconds(),
+    );
+    match result.decision {
+        PolicyDecision::Allow => StatusCode::OK,
+        PolicyDecision::Deny if result.code == "signature_replayed" => StatusCode::CONFLICT,
+        PolicyDecision::Deny if result.code == "signature_cache_full" => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        PolicyDecision::Deny => StatusCode::UNAUTHORIZED,
+    }
+}
+
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 async fn check(

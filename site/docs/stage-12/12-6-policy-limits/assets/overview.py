@@ -1,40 +1,40 @@
-"""SSE 时序图。将 diagram-kit 的 scripts 目录加入 PYTHONPATH 后运行。"""
+"""入口策略和业务授权流程。将 diagram-kit 的 scripts 目录加入 PYTHONPATH 后运行。"""
 
 from pathlib import Path
 
 from drawio_kit import TOKENS, Diagram
 
-TOKENS.update(node_size=18, sub_size=15)
+TOKENS.update(title_size=26, subtitle_size=15, node_size=17, sub_size=14)
 name = Path(__file__).with_suffix("")
-diagram = Diagram("一条响应逐段送达", "客户端用空行识别完整事件", scheme="macaron")
-sequence = diagram.seq(
-    [
-        ("client", "HTTP 客户端", "保持连接并持续读取", "lav"),
-        ("service", "axum", "Sse 持有接收端", "key"),
-        ("source", "模拟来源", "逐段发送制度文本", "mint"),
-    ],
-    x0=36,
-    y0=124,
-    gap=230,
-    head_w=192,
+diagram = Diagram(
+    "限流与策略边车",
+    "可信请求先通过入口策略，获准后再进入 Node BFF 检查业务权限。",
+    scheme="macaron",
 )
-sequence.msg("client", "service", "GET 事件地址")
-sequence.msg("service", "client", "200 与 run.started", kind="ret")
-sequence.msg("source", "service", "第一段文字")
-sequence.msg("service", "client", "message.delta", kind="ret")
-sequence.msg("source", "service", "第二段文字")
-sequence.msg("service", "client", "message.delta", kind="ret")
-sequence.msg("source", "service", "发送端关闭")
-sequence.msg("service", "client", "message.completed", kind="ret")
-sequence.msg("service", "client", "run.completed 后结束", kind="ret")
-bottom = sequence.finish()
 
-diagram.legend(
-    36,
-    bottom + 24,
-    [("edge", "请求或投递文字"), ("edge-dashed", "同一条 HTTP 响应")],
+diagram.band(40, 120, 920, 110, "入口", "Rust Edge")
+diagram.band(40, 290, 920, 110, "入口策略", "PolicySidecar")
+diagram.band(40, 470, 920, 110, "业务授权", "Node BFF")
+
+edge = diagram.box(380, 140, 220, 70, "传入可信上下文", "来自已鉴权的 Edge", role="lav")
+policy = diagram.box(380, 310, 220, 70, "判断入口策略", "方法、路径、角色、大小及限额", role="key")
+deny = diagram.box(720, 310, 220, 70, "拒绝并停止转发", "权限不足 403 · 速率超限 429", role="bad", shape="pill")
+bff = diagram.box(380, 490, 220, 70, "检查业务权限", "审批状态与资源归属", role="lav")
+
+diagram.edge(edge, policy, src="B", dst="T")
+diagram.edge(policy, deny, "Deny", src="R", dst="L")
+diagram.edge(policy, bff, "Allow", src="B", dst="T")
+
+bottom = diagram.panel(
+    40, 610, 920, "拒绝结果",
+    [
+        "课程边车以 code / reason 描述拒绝。图中 HTTP 状态是 Edge 的映射示例。",
+        "Webhook 路径可加签名校验，Trace 上下文关联 requestId 与 runId。",
+    ],
 )
-diagram.footer(36, bottom + 60, "读图方向从上到下。后续文字仍在生成时，客户端已经能读到第一段。")
+diagram.legend(40, bottom + 18, [("lav", "请求处理"), ("key", "入口策略"), ("bad", "拒绝")])
+diagram.footer(40, bottom + 50, "读图：策略通过后进入 BFF，策略拒绝则在入口结束。")
+
 diagram.save(str(name.with_suffix(".drawio")))
 diagram.export(
     str(name.with_suffix(".drawio")),

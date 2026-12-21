@@ -1,0 +1,117 @@
+openapi: 3.1.0
+info:
+  title: Stage 12 Edge API
+  version: '1'
+servers:
+  - url: http://127.0.0.1:4070
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: 检查 Edge 进程能否处理 HTTP 请求
+      security: []
+      responses:
+        '200':
+          description: Edge 进程可响应
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { const: ok }
+                additionalProperties: false
+  /v1/runs/preview:
+    get:
+      operationId: getRunPreview
+      summary: 返回通过鉴权和策略检查的请求上下文
+      description: 需要 runs:read 权限。预览只返回上下文。
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: X-Request-Id
+          in: header
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: traceparent
+          in: header
+          schema: { type: string, minLength: 1, maxLength: 512 }
+      responses:
+        '200':
+          description: 已鉴权的请求上下文
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/RequestId' }
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/request-context.schema.json' }
+        '400':
+          $ref: '#/components/responses/InvalidMetadata'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/ContentTooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+        '504':
+          $ref: '#/components/responses/Timeout'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Authorization 请求头可携带 API Key 或 JWT。
+  headers:
+    RequestId:
+      description: 此次请求的关联 ID，与响应体中的 requestId 一致（如响应体有此字段）。
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128 }
+  responses:
+    InvalidMetadata:
+      description: Origin 或 Content-Length 请求头无效（invalid_request）
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+      content: &errorContent
+        application/json:
+          schema: { $ref: './src/schemas/error-response.schema.json' }
+    Unauthorized:
+      description: 缺少或无效的 Bearer 凭据（unauthorized）
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+        WWW-Authenticate:
+          required: true
+          schema: { type: string, example: Bearer }
+      content: *errorContent
+    Forbidden:
+      description: 策略拒绝，例如缺少权限或请求来源不在白名单内（policy_denied）
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+      content: *errorContent
+    ContentTooLarge:
+      description: 声明的请求体长度超过限制（invalid_request）
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+      content: *errorContent
+    RateLimited:
+      description: 请求频率超限（rate_limited）
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+        Retry-After:
+          description: 距离可重试的等待秒数
+          required: true
+          schema: { type: integer, minimum: 0 }
+      content: *errorContent
+    Unavailable:
+      description: 策略服务或上游暂不可用（upstream_unavailable）
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+      content: *errorContent
+    Timeout:
+      description: 等待上游超过时限（timeout）
+      headers:
+        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+      content: *errorContent

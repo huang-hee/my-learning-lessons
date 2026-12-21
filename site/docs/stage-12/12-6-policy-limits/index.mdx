@@ -2,99 +2,196 @@
 lesson: '12.6'
 language: rust
 goals:
-  - 写出按方法、路径、角色和请求体大小判断的策略
-  - 实现确定性的速率限制和拒绝原因
-  - 把 Webhook 签名与 Trace 上下文纳入策略结果
+  - 说清速率限制与并发限制各自保护的资源
+  - 写出检查动作权限、请求体大小和来源的策略
+  - 写出根据验签结果放行或拒绝 Webhook 的入口
+  - 判断一次拒绝应保留哪些错误和关联字段
 prerequisites:
   - '12.5'
 ---
 
 ## 为什么需要
 
-身份校验通过后，过量请求仍可能拖垮下游。12.6 把资源保护和敏感操作判断集中到 PolicySidecar，下游只消费明确的 Allow 或 Deny。
+运营人员在工作台连点两次「创建运行」，两次请求都拿着有效身份。若入口只验身份，两条任务都可能占用队列和执行名额。另一个入口接收企业系统推送的 Webhook，也得先确认这条消息来自约定的发送方，再让事件进入业务流程。
+
+这一节为入口加上请求约束和资源上限。12.7 会在 HTTP 边界验证拒绝结果、重放处理以及审计字段。
 
 <Command title="运行示例" command="pnpm lesson demo 12.6" />
 
 ## 原理
 
-### 策略结果必须可判定
+### 身份已确认，仍要判断当前动作
 
-方法、路径、角色、请求体大小和速率计数共同决定结果。策略拒绝要包含机器可读 code 和用户可读 reason。
+12.5 得到经验证的身份。现在把操作和这份身份一起交给策略。课内的 `POST /v1/actions` 只允许 `operator` 和 `admin` 继续。`reader` 提交动作时，策略给出 `insufficient_scope`。Edge 收到拒绝就结束这次转发。获准的请求到达 BFF 后，BFF 再检查工作区归属和动作是否需要审批。
 
-### 限流应尽早拒绝
+<Figure name="stage-12/12-6-policy-limits/overview" caption="图 1　Edge 根据边界策略决定是否转发" alt="Edge 把已验证的身份和请求信息交给边车。策略拒绝时 Edge 停止转发，策略允许时 BFF 继续检查资源归属和审批。" />
 
-限流越靠近入口，越少占用数据库、队列和 worker。
+参考项目 `projects/edge-policy-rust` 把策略做成独立 HTTP 服务。`POST /internal/policy/check` 按操作名找所需 scope，例如 `runs.create` 需要 `runs:write`，`approvals.decide` 需要 `approvals:write`。响应的 `code` 用于程序分类，`reason` 用于解释，`audit` 字段让拒绝也能关联到原始请求。课内 `Decision` 只保留最小的策略结果。
 
-### 签名示例的范围
+```json file="../../../../projects/edge-policy-rust/contracts/policy-response.deny.json" lines="1-12"
+```
 
-示例中的 mock 签名只用于演示边界。生产实现需要接入经过查证的 HMAC 方案，并保留签名失败的拒绝结果。
+### 限制请求数量和正在执行的数量
 
-<Figure name="stage-12/12-6-policy-limits/overview" caption="图 1　限流与策略边车的请求边界" alt="客户端请求先到 Rust Edge，经过本节边界检查后再进入业务服务。" />
+设每分钟有 2 次提交预算，同时只允许 1 个动作执行。第一个动作仍在执行时，即使还有提交预算，也可能因为执行名额已满被拒绝。反过来，若两个动作都很快完成，执行名额已经归还，本分钟的第三次提交仍会超出预算。
+
+| 限制 | 计数对象 | 何时恢复容量 |
+| --- | --- | --- |
+| 速率 | 一个时间窗口内计入预算的请求 | 进入新窗口 |
+| 并发 | 当前已经占用执行名额的操作 | 每个操作结束后 |
+
+课内用 `reset()` 手动模拟换窗。参考边车按租户计数，以实际时间划分固定窗口，超限时返回 HTTP `429` 和 `retryAfterSeconds`。并发名额跟着执行操作走，课内用同步闭包观察名额的借出与归还。
+
+### 按字节限制正文，按来源和验签结果判断请求
+
+设置正文上限能防止过大的上传消耗入口内存。课内 `body_bytes` 代表已测得的字节数，所以恰好 1024 字节会通过。参考边车的 `check_content_length` 能按 `Content-Length` 提前拒绝，返回 `413`。HTTP 接入层还应限制实际读取的字节数，这样长度未知时上限也能生效。
+
+白名单按完整 Origin 匹配，协议、主机或端口改变都会影响判断。课内规则允许缺省 Origin，以兼容服务间调用。这条来源规则只判断 Origin，身份仍由独立的鉴权流程验证。
+
+Webhook 的 HMAC-SHA256 校验使用发送方与接收方共享的密钥来验证消息。`projects/edge-policy-rust/src/lib.rs` 的 `verify_webhook_signature` 检查时间戳，再把 `timestamp + "." + 原始正文` 交给 HMAC 库验证。时间戳窗口限制能被接受的时间范围，同一事件的重复投递还要独立去重。
+
+课内 `check_webhook` 接收一个由调用方提供的验签器。示例里的闭包模拟验签成功和失败，生产接入时由服务端绑定真实验签器，并传入原始字节。保留原始字节很重要，解析 JSON 再序列化可能改变发送方参与验签的空格或字段顺序。
 
 ## 动手写
 
-### 第 1 步：补齐核心类型和入口
+按下方「练习」的开始命令创建 `workspace/12.6`。三步都修改其中的 `src/lib.rs`，`src/main.rs` 已经准备好演示调用。每步都从仓库根目录运行示例和判题。
 
-从 starter/src/lib.rs 开始，先完成最小可运行入口。
+### 第 1 步　认出敏感动作并给出拒绝原因
 
-```rust file="../../../../lessons/stage-12/12-6-policy-limits/solution/src/lib.rs" lines="1-17"
+在现有 `impl PolicySidecar` 中替换 `check` 方法。先检查方法和路径，再读可信的角色和正文大小。角色、方法、路径或正文不满足时，提前返回对应的代码和原因。
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/01/src/lib.rs" lines="24-35"
 ```
 
-### 第 2 步：接入边界行为
+<Command title="运行第 1 幕" command="pnpm lesson demo 12.6 --mine" />
+<Command title="检查第 1 步" command="pnpm lesson test 12.6" />
 
-把成功路径和失败路径都写成可观察结果。
+第 1 幕显示 `reader` 得到 `insufficient_scope`，`operator` 得到 `Allow`。判题通过 **3/8** 条。若 1024 字节被拒，检查正文分支是否用了 `>`。
 
-### 第 3 步：用契约测试锁住行为
+### 第 2 步　给窗口预算和并发名额各建一个计数器
 
-判题只检查公开行为，不检查具体写法。
+先在文件开头加下面这些导入。`Arc` 让两个 `PolicySidecar` 克隆实例指向同一份计数。`AtomicUsize` 负责原子更新，也就是让一次额度判断和增加不被另一个计数操作插入。
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="1-6"
+```
+
+从 `#[derive(Clone)]` 开始替换 `PolicySidecar` 的结构体和 `impl`。以下两段接起来是完整定义。`fetch_update` 在低于上限时加一，到上限就返回错误。角色、方法和正文的检查仍在计数之前。
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="23-35"
+```
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="37-61"
+```
+
+接着替换 `ConcurrencyLimiter` 的结构体和 `impl`。`Semaphore` 管理一组可借出的名额。`try_acquire` 有空位就返回一个名额，满了立即报错。把借到的名额存在 `_permit` 中，等 `operation()` 执行结束、`run` 离开作用域时，Tokio 会归还名额。
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="67-85"
+```
+
+<Command title="观察第 2 幕" command="pnpm lesson demo 12.6 --mine" />
+<Command title="检查第 2 步" command="pnpm lesson test 12.6" />
+
+```text title="运行输出（第 2 幕节选）"
+同一窗口再次提交: Deny { code: "rate_limited", reason: "当前窗口的动作数量已达上限" }
+新窗口首次提交: Allow
+前一个动作尚未完成: Ok(Err(Deny { code: "concurrency_limited", reason: "没有空闲执行名额" }))
+名额已归还: Ok("执行动作")
+```
+
+判题通过 **5/8** 条。若第一个操作运行时第二个也成功，查看 `_permit` 是否在操作开始前就被释放。如果换窗后仍被限流，检查 `reset` 是否清零了 `check` 使用的同一个计数。
+
+### 第 3 步　补上 Origin、Webhook 和关联字段
+
+替换 `check_origin`。请求带有 Origin 时做完整匹配，缺省时按本课的接入规则允许。
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/solution/src/lib.rs" lines="63-69"
+```
+
+最后替换 `check_webhook` 和 `trace_context`。验签器需要收到原始正文和签名头字段的值。`requestId` 跟踪一次请求，`runId` 关联业务运行。课内把两者放进一行演示输出，项目的结构化审计字段还保留租户和 `traceparent`。
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/solution/src/lib.rs" lines="91-105"
+```
+
+<Command title="观察第 3 幕" command="pnpm lesson demo 12.6 --mine" />
+<Command title="检查第 3 步" command="pnpm lesson test 12.6" />
+
+```text title="运行输出（第 3 幕节选）"
+来源检查: Allow
+验签通过: Allow
+验签失败: Deny { code: "signature_invalid", reason: "Webhook 签名校验失败" }
+requestId=req-1;runId=run-2
+```
+
+判题通过 **8/8** 条。若验签正反用例得出相同结果，检查是否真的调用了 `verify` 并按它的返回值分支。
 
 ## 常见错误
 
-### 只按角色判断权限，忽略方法和路径。
+### `admin` 用错方法也能进入动作
 
-先看见外部现象，再回到入口边界修复。
+只判断角色会漏掉方法和路径。先检查入口是否为 `POST /v1/actions`，再看角色。
 
-### 拒绝请求仍调用下游，放大入口故障。
+### 恰好 1024 字节也被拒绝
 
-先看见外部现象，再回到入口边界修复。
+上限包括 1024。`>=` 会误拒边界请求，用 `>` 判断超限。
 
-### 签名失败仍接受 Webhook，导致外部事件可伪造。
+### 新窗口的第一个请求仍超限
 
-先看见外部现象，再回到入口边界修复。
+旧窗口的计数没有清零，或者各实例各自维护了一份计数。克隆实例要共用计数，`reset()` 重置这一份。
+
+### 前一个动作没结束，第二个动作却已经执行
+
+Rust 中 `let _ = ...` 不绑定取到的值，名额会在该语句结束时归还。用 `_permit` 保存名额，让它覆盖整个 `operation()`。
+
+### 同一主机换了端口，来源检查仍通过
+
+只比较了主机名。Origin 包含协议、主机和端口，白名单检查要比较完整值。
+
+### 验签明确失败，Webhook 却返回 `Allow`
+
+直接放行或只看签名头是否存在都漏掉了验签结果。调用 `verify(signature, body)`，只在它返回 `true` 时允许。
 
 ## 自测题
 
-<Quiz type="single" question="策略边车的输出应该是什么？" options={['只返回一个没有字段、无法分类的字符串', 'Allow 或带 code/reason 的 Deny', '直接返回完整数据库行和内部字段', '把浏览器脚本作为策略结果返回']} answer={2} explanation="下游需要稳定、可判定的策略结果。" />
+<Quiz type="single" question="operator 已通过 Edge 的动作策略，准备在某个工作区创建运行。谁来确认他能访问该工作区？" options={['前端路由按当前导航判断归属', 'Edge 根据请求体字节数判断', 'BFF 查询身份能访问的工作区', '队列用当前的并发数判断']} answer={3} explanation="BFF 掌握资源归属。前端可以隐藏入口，真正的访问请求仍由服务端判断。" />
 
-<Quiz type="single" question="请求体超过限制时应怎样处理？" options={['继续读取完整正文并交给 Go worker 处理', '返回 body_too_large 并停止调用链', '把正文截断后继续执行原来的动作', '把原请求悄悄改成 GET 再继续处理']} answer={2} explanation="入口限制能防止大请求消耗下游资源。" />
+<Quiz type="single" question="每分钟允许 2 次提交，两个操作都已经执行完。同一分钟的第三次提交会遇到什么？" options={['速率预算已用完', '并发名额仍被占用', '提交自动进入下一分钟', '第一个动作的权限过期']} answer={1} explanation="操作结束会归还并发名额，已经用掉的提交预算要等换窗才恢复。" />
 
-<Quiz type="single" question="为什么拒绝原因要有 code？" options={['让错误响应看起来更长一些', '让客户端能按类型展示、统计和重试', '用错误码替代 requestId 进行链路追踪', '让 token 可以绕过入口验证']} answer={2} explanation="机器可读 code 能支持稳定的 UI 和监控分类。" />
+<Quiz type="single" question="只允许 1 个操作并发执行，第一个操作正在等待上游响应。第二个操作还在速率预算内，应如何处理？" options={['直接同时执行两个操作', '清零速率计数并继续执行', '先归还第一个操作的名额', '拒绝第二个操作，保留第一个名额']} answer={4} explanation="名额要覆盖第一个操作的整个执行过程。速率预算充足时也要满足并发限制。" />
 
-<Quiz type="single" question="Trace 上下文至少关联哪两个值？" options={['页面颜色和字号等视觉信息', 'requestId 和 runId 两个关联字段', '用户名和密码等敏感身份字段', '端口和进程号等运行环境字段']} answer={2} explanation="两个 ID 能串起请求和业务运行。" />
+<Quiz type="single" question="白名单只有 https://app.example，现在收到 https://app.example:444。课内规则会怎样？" options={['主机相同就允许', '端口不同，返回 origin_denied', '同为 HTTPS 就允许', '把这个来源当成缺省值']} answer={2} explanation="协议、主机和端口共同决定 Origin。只比主机会把不同端口也归进白名单。" />
+
+<Quiz type="single" question="验签前把收到的 JSON 解析再格式化，可以把格式化后的字符串交给验签器吗？" options={['先按字母顺序排列字段再交给验签器', '只用解析后的 event 字段就行', '把收到的原始字节交给验签器', '二者只要字节数相同就行']} answer={3} explanation="验签使用发送方签过的字节。JSON 的值相同也可能有不同的字节表示。" />
+
+<Quiz type="single" question="客户端要统计正文超限的次数，排查时还要找出原始请求。分别看什么？" options={['用 code 分类，用 requestId 查找请求', '用 reason 分类，用响应状态查找请求', '用请求路径分类，用租户标识查找请求', '用 runId 分类，用错误文案查找请求']} answer={1} explanation="稳定的 code 适合分类。多个请求可能得到同样的错误，requestId 才能定位某一次。" />
 
 ## 练习
 
-在 `workspace/12.6/src` 完成本节代码。判题会检查 6 条要求。
+在 `workspace/12.6/src/lib.rs` 完成本课的策略。判题检查 8 条要求。
 
-- 核心公开入口可启动并返回本节规定的结果
-- 成功请求保留统一上下文
-- 失败请求返回固定状态和可读原因
-- 未通过检查的请求不会继续执行后续处理
-- 故障路径具备确定性，重复运行结果一致
-- 契约测试覆盖成功和失败状态
+- 允许 operator 和 admin 提交 POST /v1/actions
+- 拒绝无动作权限的角色和不匹配的方法或路径
+- 允许恰好 1 KiB 的请求体并拒绝超限请求
+- 同一窗口用完预算时拒绝，新窗口恢复预算
+- 并发名额用完时不执行动作，归还后可继续执行
+- 允许白名单中的 Origin 和缺省 Origin，拒绝其他来源
+- 把原始正文和签名交给验签器，仅在验签成功时允许
+- 保留 requestId 和 runId 两个关联字段
 
 <Command step={1} title="开始练习" command="pnpm lesson start 12.6" />
 <Command step={2} title="判题" command="pnpm lesson test 12.6" />
-<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 12.6" />
+<Command step={3} title="查看练习代码的效果" command="pnpm lesson demo 12.6 --mine" />
 
 ## 小结
 
-限流与策略边车把平台边界的关键职责变成可运行、可判题的契约。
+- Edge 执行入口策略，获准请求继续交给 BFF 判断资源归属和审批。
+- 速率按窗口扣预算，并发按操作占用名额，二者各自恢复容量。
+- Webhook 用受信任验签器验证原始正文，拒绝结果提供稳定的 `code` 和可读的 `reason`。
 
 ## 延伸阅读
 
 <ReadingList links={[
-  { title: 'axum Router', href: 'https://docs.rs/axum/latest/axum/struct.Router.html' },
-  { title: 'Tower Layer', href: 'https://docs.rs/tower/latest/tower/trait.Layer.html' },
-  { title: 'HTTP Bearer Authentication', href: 'https://www.rfc-editor.org/rfc/rfc6750' },
+  { title: 'HTTP 429：请求过多', href: 'https://www.rfc-editor.org/rfc/rfc6585.html#section-4' },
+  { title: 'HTTP 413：请求内容过大', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#name-413-content-too-large' },
+  { title: 'Tokio Semaphore：获取和归还并发名额', href: 'https://docs.rs/tokio/latest/tokio/sync/struct.Semaphore.html#method.try_acquire' },
+  { title: 'RFC 2104：HMAC 消息认证', href: 'https://www.rfc-editor.org/rfc/rfc2104.html' },
 ]} />

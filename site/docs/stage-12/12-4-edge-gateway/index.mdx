@@ -2,85 +2,191 @@
 lesson: '12.4'
 language: rust
 goals:
-  - 说清 Edge Gateway 为什么位于业务服务之前
-  - 写出可启动的 Axum 路由和公开健康检查
-  - 让成功请求携带 requestId 并返回统一 JSON
+  - 说清挂好路由和开始监听端口的区别
+  - 写出无需凭据的健康检查和能读取请求体的回显路由
+  - 写出为每次请求生成请求 ID 的中间件
+  - 判断 400、404、405 分别产生在哪一层，并返回统一错误 JSON
 prerequisites:
   - '12.3'
 ---
 
 ## 为什么需要
 
-企业工作台的请求需要先经过一个稳定的入口。12.4 先把 Axum 服务骨架做成可运行边界，12.5 再在这条边界上加入身份校验。
+工作台的一次请求先到 Edge，再由后端处理。联调时，前端报「无法处理响应」，可能是地址打错、方法用错，也可能是请求体无法解码。若三种失败只返回一段难以解析的文字，页面得为每种响应单写分支，排障时还缺少能拿来查同一次请求的编号。
 
-<Command title="运行示例" command="pnpm lesson demo 12.4" />
+本节先把入口跑起来，用健康检查和一条回显请求观察从 HTTP 到 Axum 的完整路径。12.5 会在这一入口加入身份和租户上下文。
+
+<Command title="观察参考网关的 HTTP 响应" command="pnpm lesson demo 12.4" />
+
+示例会监听一个临时本地端口，发出五次真实的 HTTP 请求后退出。
+
+```text title="运行输出（节选）"
+GET /healthz → 200，x-request-id: req-1
+{"status":"ok"}
+POST /v1/echo → 200，x-request-id: req-2
+{"requestId":"req-2","body":"审批演练"}
+GET /missing → 404，x-request-id: req-3
+{"error":{"code":"invalid_request","message":"路径不存在","requestId":"req-3"}}
+```
 
 ## 原理
 
-### 入口路由与请求上下文
+### 从监听端口到处理函数
 
-路由描述方法与路径，State 放共享的请求序号。处理函数拿到状态后生成 requestId，再把它写进响应头和 JSON。
+访问 `GET /healthz` 时，操作系统把连接交给监听本地端口的进程。Axum 读取 HTTP 请求后，`Router` 再按路径和 HTTP 方法选中处理函数。可以把 `Router` 想成 React Router 的匹配表，区别在于 Axum 还按 HTTP 方法分派。同一个 `/v1/echo`，用 POST 可以回显，用 GET 则会收到 405 和 `Allow: POST`。
 
-### 健康检查保持无副作用
+健康检查是探针发出的定期请求。本节的 `/healthz` 只返回固定的 `status: "ok"`，表示网关能接收请求。它无需凭据，也不查询下游，因此它返回 200 时，下游仍可能不可用。
 
-健康检查用于容器和部署探针，不读取业务数据，也不要求凭据。
+回显处理函数的 `String` 参数是一个**提取器**。Axum 根据参数类型决定怎样从请求里取值，此处会读取请求体并把字节解码成 UTF-8。可以类比服务端 JavaScript 的 `await request.text()`，区别是 Axum 会在调用处理函数时做提取。用裸 `String` 时，解码失败会提前返回框架自己的错误。
 
-### 错误响应保持统一
+### 共享状态和单次请求是两回事
 
-错误响应至少包含稳定的错误码、可读消息和 requestId，服务端日志用 requestId 串起链路。
+成功响应中，`x-request-id` 和 `requestId` 应相等。这个值用来关联一次请求产生的记录。一段审批操作可能连续发好几个 HTTP 请求，每个请求都应有自己的 ID。
 
-<Figure name="stage-12/12-4-edge-gateway/overview" caption="图 1　Axum Edge Gateway的请求边界" alt="客户端请求先到 Rust Edge，经过本节边界检查后再进入业务服务。" />
+中间件是包在处理函数外的一层逻辑。Axum 的 `Router::layer` 接收 Tower 的层，把中间件装到已注册的路由和回退处理上。中间件先从共享计数器领一个号，再把 ID 放进当前请求的扩展区。处理函数用 `Extension<RequestId>` 读这个本地值。处理结束后，中间件从 `next.run(request).await` 拿到响应，用刚才的值补上响应头。
+
+<Figure name="stage-12/12-4-edge-gateway/overview" caption="图 1　网关为处理结果附上同一次请求的 ID" alt="请求 ID 中间件先把 ID 写进请求扩展。健康检查、回显和未知路径响应都通过 x-request-id 响应头带回同一个 ID。" />
+
+### 状态码表达 HTTP 结果，错误 JSON 提供细节
+
+延续 12.3 的公共错误结构，本节把三个分支的错误都放在 `error` 对象里，包含 `code`、`message` 和 `requestId`。这里三种错误同属 `invalid_request`。客户端先按 HTTP 状态区分情况，再从 `error.message` 取展示文案，排障时带上 `error.requestId`。
+
+| 客户端请求 | HTTP 结果 | 产生位置 |
+| --- | --- | --- |
+| `GET /missing` | 404 | 路径没匹配到，进入 `fallback` |
+| `GET /v1/echo` | 405，`Allow: POST` | 路径已匹配，进入方法回退 |
+| `POST /v1/echo`，请求体只有字节 `0xff` | 400 | `String` 提取器无法解码 |
 
 ## 动手写
 
-### 第 1 步：补齐核心类型和入口
+<Command title="创建网关练习" command="pnpm lesson start 12.4" />
 
-从 starter/src/lib.rs 开始，先完成最小可运行入口。
+在 `workspace/12.4/` 运行 `cargo run --locked --quiet`。起始代码已经能收发 HTTP，但因为还没有注册路由，五个请求都返回 404。看一下 `src/main.rs`，这份启动代码三步都共用。
 
-```rust file="../../../../lessons/stage-12/12-4-edge-gateway/solution/src/lib.rs" lines="1-24"
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/starter/src/main.rs" lines="1-28"
 ```
 
-### 第 2 步：接入边界行为
+`TcpListener::bind` 让进程占用一个本地地址，`axum::serve` 开始接收连接并交给路由。演示模式传端口 0，让操作系统分配端口。手动调试时，在练习目录执行 `cargo run --locked --quiet -- serve`，保持第一个终端运行，再在另一个终端用下面的 `curl` 命令。调试结束按 Ctrl+C。
 
-把成功路径和失败路径都写成可观察结果。
+### 第 1 步：让两个成功请求走通
 
-### 第 3 步：用契约测试锁住行为
+在练习目录把 `src/lib.rs` 替换成下面这段。把方法和路径注册到同一个 `Router`，再定义两种响应的字段。`#[derive(Serialize)]` 让结构体可以转成 JSON，外层的 `Json(...)` 负责把它写成 HTTP 响应。
 
-判题只检查公开行为，不检查具体写法。
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/examples/steps/01/src/lib.rs" lines="1-38"
+```
+
+```bash
+curl -i http://127.0.0.1:3034/healthz
+curl -i --data-binary '审批演练' http://127.0.0.1:3034/v1/echo
+```
+
+两个请求都应是 200，分别返回 `{"status":"ok"}` 和 `{"body":"审批演练"}`。这一步两个响应都还没有 `x-request-id`。改完在仓库根目录运行判题，应通过 **2/6** 条。
+
+<Command title="检查健康和回显路由" command="pnpm lesson test 12.4" />
+
+### 第 2 步：用同一层中间件生成并传递 ID
+
+在 `src/lib.rs` 替换文件开头到 `Echo` 定义结束的部分。共享计数器放进 `AppState`。复制 `Arc` 得到的是同一个计数器的另一个引用。两个请求同时取号时，`AtomicU64::fetch_add` 把「读取旧值、加一」作为一次原子操作，避免它们拿到相同的旧值。这里只用计数器发号，可以用 `Ordering::Relaxed`。这个序号的作用域是当前运行的网关实例，重启后从头计数。
+
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/examples/steps/02/src/lib.rs" lines="1-40"
+```
+
+替换 `app`，在它下方添加 `with_request_id`。给每个请求分配一个 ID，再等待具体处理结果。这样进入同一个路由的成功和错误响应都能带上响应头。
+
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/examples/steps/02/src/lib.rs" lines="42-64"
+```
+
+保留 `healthz`，只替换 `echo`。把 `Extension` 放在 `String` 前，先读请求扩展，再消费请求体。`#[serde(rename_all = "camelCase")]` 会把 Rust 的 `request_id` 写成 JSON 的 `requestId`。
+
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/examples/steps/02/src/lib.rs" lines="70-72"
+```
+
+重新启动服务，连续请求两次回显。每次响应头和响应体的 ID 应相同，两次请求的 ID 应不同。也可以在练习目录执行 `cargo run --locked --quiet`，对照第三幕里的 404 已带上响应头，错误内容还没统一。改完应通过 **3/6** 条。
+
+<Command title="检查请求 ID" command="pnpm lesson test 12.4" />
+
+### 第 3 步：为错误保留状态码和请求 ID
+
+新增 `src/error.rs`。先写错误类型，再写构造函数和 `IntoResponse` 实现。Axum 能调用这个实现，把 `GatewayError` 转成带指定 HTTP 状态和 JSON 的响应。
+
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/solution/src/error.rs" lines="1-26"
+```
+
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/solution/src/error.rs" lines="28-51"
+```
+
+在 `src/lib.rs` 替换文件顶部的导入，并声明 `error` 模块。把 `app` 换成下面的版本。两种回退都要在 `layer` 之前登记，这样它们也能读到当前请求的 ID。
+
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/solution/src/lib.rs" lines="1-17"
+```
+
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/solution/src/lib.rs" lines="45-52"
+```
+
+替换 `echo`，然后在文件末尾添加两个回退处理函数。参数用 `Result<String, StringRejection>` 时，提取失败会作为 `Err` 交给 `echo`。用 `map_err` 给错误套上公共结构，保留提取失败原本的状态码。这里的 `?` 会让函数提前返回错误，因此失败的请求不会执行后面的回显。
+
+```rust file="../../../../lessons/stage-12/12-4-edge-gateway/solution/src/lib.rs" lines="75-102"
+```
+
+在练习目录再运行一次 `cargo run --locked --quiet`。第三幕应分别显示 404、405 和 400，每个响应都有自己的 ID，且响应体现在都可以按 `error` 解析。
+
+```text title="运行输出（节选）"
+GET /v1/echo → 405，x-request-id: req-4
+{"error":{"code":"invalid_request","message":"此路径不支持该 HTTP 方法","requestId":"req-4"}}
+POST /v1/echo（非法 UTF-8） → 400，x-request-id: req-5
+{"error":{"code":"invalid_request","message":"请求体必须是可读取的 UTF-8 文本","requestId":"req-5"}}
+```
+
+改完应通过 **6/6** 条。判题会在本地临时端口启动路由，分别检查方法、响应状态、响应头和 JSON 字段。
+
+<Command title="检查完整网关契约" command="pnpm lesson test 12.4" />
 
 ## 常见错误
 
-### 把业务路由写进健康检查，导致探针触发副作用。
+### 终端能运行程序，但 curl 提示连接被拒绝
 
-先看见外部现象，再回到入口边界修复。
+`cargo run --locked --quiet` 跑完内置示例就会退出，临时端口也会关闭。手动发请求时加 `-- serve`，等终端打印 `监听 http://127.0.0.1:3034` 后再用另一个终端运行 `curl`。
 
-### 把共享计数器放进每个请求函数，导致每次请求都得到新状态。
+### POST 回显成功，但每次响应都是 req-1
 
-先看见外部现象，再回到入口边界修复。
+计数器可能写在 `with_request_id` 函数内部，每次调用都重新从零计数。在创建路由前构造一次 `AppState`，让中间件通过 `State<AppState>` 共享同一个计数器。
 
-### 不同分支返回不同 JSON 字段，客户端无法稳定解析。
+### 回显有请求 ID，未知路径却没有
 
-先看见外部现象，再回到入口边界修复。
+检查是否把 `layer` 换成了 `route_layer`，或在 `layer` 之后才设置 `fallback`。把路由和回退都注册好，再调用 `layer`，使未知路径也经过中间件。
+
+### 路径打错有错误 JSON，方法用错时响应体仍为空
+
+`fallback` 只接住未知路径。对已注册的 `/v1/echo` 发 GET 会走方法回退。用 `method_not_allowed_fallback` 注册 405 的处理函数，Axum 的方法路由会附上 `Allow`。
+
+### 非法 UTF-8 返回 400，页面却无法读取 error.message
+
+如果 `echo` 仍接收裸 `String`，Axum 会提前返回自己的文本错误。改成 `Result<String, StringRejection>`，把提取错误转换成 `GatewayError`。示例的第三幕最后一条请求会复现它。
 
 ## 自测题
 
-<Quiz type="single" question="Edge Gateway 应先做哪件事？" options={['直接查询报告内容', '建立请求上下文并执行入口检查', '调用 Java 连接器', '把请求写入桌面 SQLite']} answer={2} explanation="入口先建立上下文，后续服务才能共享追踪信息。" />
+<Quiz type="single" question="创建了 Router 并注册 GET /healthz，浏览器仍提示连接被拒绝。应先检查哪项？" options={['是否已绑定端口并运行 axum::serve', '健康响应的 status 字段是否等于 ok', '请求头是否带上 Authorization', '处理函数是否声明了 JSON 返回类型']} answer={1} explanation="连接被拒绝发生在路由和处理函数运行之前。即使响应字段写错，已经监听的服务也能建立 TCP 连接。" />
 
-<Quiz type="single" question="为什么 /healthz 不读取业务数据库？" options={['数据库不支持 Rust', '探针只需要判断进程是否就绪', '业务数据库永远不可靠', '健康检查必须返回 404']} answer={2} explanation="健康检查要快速、无副作用，并用于判断服务是否可接流量。" />
+<Quiz type="single" question="从网关得到 GET /healthz 的 200 响应，当前能确认什么？" options={['任意租户都能调用回显路由', '网关能处理当前健康请求', '数据库和所有下游服务可用', '下一次请求也会返回相同的请求 ID']} answer={2} explanation="这个探针只验证本进程的 HTTP 入口能应答。健康处理函数没有访问数据库，所以 200 不代表下游也正常。" />
 
-<Quiz type="single" question="requestId 最适合放在哪里？" options={['只放在 Rust 源码注释里', '只放在浏览器 localStorage', '响应头、响应体和结构化日志', '只放在数据库主键里']} answer={3} explanation="调用方和服务端都需要看到同一个关联值。" />
+<Quiz type="single" question="健康、回显和 404 要在响应头里带请求 ID。应把发号逻辑放在哪里？" options={['在 echo 函数里生成，由健康和回退处理函数自己补齐', '每次响应序列化完成后重新计算 JSON 的 ID', '包住路由和回退处理的中间件', '由前端根据收到的响应状态分配 ID']} answer={3} explanation="中间件能在调用处理函数前生成 ID，也能在拿到响应后补头。放在 echo 只会覆盖回显路由。" />
 
-<Quiz type="single" question="路由不存在时应返回什么？" options={['200 并返回空对象', '404 和统一错误', '401 并重试', '500 并泄露堆栈']} answer={2} explanation="不存在的路径属于可识别的客户端请求错误。" />
+<Quiz type="single" question="同一个路由收到 GET /v1/echo 和 GET /missing，前者为什么是 405？" options={['它的请求体无法解码成 UTF-8', '这个请求没有通过身份校验', '它匹配到另一个 GET 处理函数', '路径匹配成功，但该路径只支持 POST']} answer={4} explanation="先匹配路径，再检查方法。存在的路径用错方法返回 405，配合 Allow 能知道要改用 POST。404 是路径没匹配到。" />
+
+<Quiz type="single" question="回显参数从 String 改为 Result<String, StringRejection> 后，发送非法 UTF-8 时发生什么？" options={['处理函数收到 Err，可以把它转换成统一错误', '提取器会用空字符串代替无法解码的请求体', '调用方收到 200，但 JSON 省略 body 字段', 'Axum 跳过提取过程，把原始字节传给处理函数']} answer={1} explanation="Result 把提取结果交给处理函数，Err 分支仍代表读取或解码失败。要接收原始字节需要另选提取器。" />
+
+<Quiz type="single" question="两个并发的回显请求都得到 req-1，最该检查哪里？" options={['错误 JSON 是否用了 camelCase 字段', '是否在每次请求中新建了计数器', '回显路由是否注册在同一个路径', '两个客户端是否使用同一条 TCP 连接']} answer={2} explanation="请求发号应共享计数器。在每个请求里重新构造计数器，会让它们各自从零开始。TCP 连接可以传多条 HTTP 请求，每条仍应单独分配 ID。" />
 
 ## 练习
 
-在 `workspace/12.4/src` 完成本节代码。判题会检查 5 条要求。
+完成 `workspace/12.4/src`。判题会检查下面 6 条要求。
 
-- 核心公开入口可启动并返回本节规定的结果
-- 成功请求保留统一上下文
-- 失败请求返回固定状态和可读原因
-- 未通过检查的请求不会继续执行后续处理
-- 未知路由返回 404，健康检查保持公开
+- 无需凭据即可从 GET /healthz 取得 200 和 status 为 ok 的 JSON
+- POST /v1/echo 返回 200，并在 JSON 中原样回显 UTF-8 请求体
+- 为不同请求生成不同的请求 ID，且回显响应头和 JSON 的 ID 一致
+- 未知路径返回 404，并返回带请求 ID 的统一错误 JSON
+- 对回显路径使用 GET 时返回 405、Allow 响应头和统一错误 JSON
+- 回显收到无效 UTF-8 时返回 400 和统一错误 JSON
 
 <Command step={1} title="开始练习" command="pnpm lesson start 12.4" />
 <Command step={2} title="判题" command="pnpm lesson test 12.4" />
@@ -88,12 +194,14 @@ prerequisites:
 
 ## 小结
 
-Axum Edge Gateway把平台边界的关键职责变成可运行、可判题的契约。
+- TCP 监听让网关能接收连接。Axum 路由用路径与方法选择处理函数，提取器从请求中读取处理函数需要的值。
+- 共享状态负责分配请求 ID。请求扩展把 ID 传给处理函数，中间件负责把同一个值写进响应头。
+- 路径、方法和提取失败保留各自的 HTTP 状态，客户端能用同一套 `error` 字段解析失败响应。
 
 ## 延伸阅读
 
 <ReadingList links={[
-  { title: 'axum Router', href: 'https://docs.rs/axum/latest/axum/struct.Router.html' },
-  { title: 'Tower Layer', href: 'https://docs.rs/tower/latest/tower/trait.Layer.html' },
-  { title: 'HTTP Bearer Authentication', href: 'https://www.rfc-editor.org/rfc/rfc6750' },
+  { title: 'Axum Router 的路由、回退和中间件', href: 'https://docs.rs/axum/latest/axum/struct.Router.html' },
+  { title: '带状态的 Axum 中间件 from_fn_with_state', href: 'https://docs.rs/axum/latest/axum/middleware/fn.from_fn_with_state.html' },
+  { title: 'Axum 提取器的执行顺序和错误处理', href: 'https://docs.rs/axum/latest/axum/extract/index.html' },
 ]} />

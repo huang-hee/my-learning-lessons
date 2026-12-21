@@ -12,25 +12,25 @@ export function buildContextMap(): Context[] {
       id: 'knowledge',
       owner: 'Python',
       writes: ['document', 'collection', 'chunk', 'retrieval_index', 'citation'],
-      dependsOn: ['bff'],
+      dependsOn: [],
     },
     {
       id: 'task',
       owner: 'Go',
       writes: ['execution', 'attempt', 'worker_lease', 'execution_log'],
-      dependsOn: ['bff'],
+      dependsOn: [],
     },
     {
       id: 'enterprise',
       owner: 'Java',
       writes: ['connector', 'external_resource', 'sync_cursor', 'delivery_retry'],
-      dependsOn: ['bff'],
+      dependsOn: [],
     },
     {
       id: 'desktop',
       owner: 'Rust',
       writes: ['device', 'local_cache', 'offline_queue'],
-      dependsOn: ['bff'],
+      dependsOn: [],
     },
   ];
 }
