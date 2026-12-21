@@ -7,7 +7,8 @@ if (target === undefined || report === undefined) process.exit(2);
 
 const tests = new URL('.', import.meta.url).pathname;
 const buildArgs = ['-q', '-f', join(target, 'pom.xml'), 'package', '-DskipTests'];
-if (process.env.MLL_MAVEN_REPO !== undefined) buildArgs.unshift(`-Dmaven.repo.local=${process.env.MLL_MAVEN_REPO}`);
+if (process.env.MLL_MAVEN_REPO !== undefined)
+  buildArgs.unshift(`-Dmaven.repo.local=${process.env.MLL_MAVEN_REPO}`);
 const build = spawnSync('mvn', buildArgs, { encoding: 'utf8' });
 if (build.status !== 0) {
   if (build.stdout !== null) process.stdout.write(build.stdout);

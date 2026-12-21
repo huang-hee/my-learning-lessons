@@ -22,8 +22,7 @@ public final class Main {
 
   static String run(boolean fail) {
     try {
-      readFirstLine(new StringReader(fail ? "" : "ready\nnext"));
-      return fail ? "unexpected" : "wrong";
+      return readFirstLine(new StringReader(fail ? "" : "ready\nnext"));
     } catch (TaskException error) {
       return error.getMessage();
     }

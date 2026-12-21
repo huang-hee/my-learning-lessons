@@ -8,11 +8,10 @@ if (target === undefined || report === undefined) process.exit(2);
 
 const repo = process.env.MLL_MAVEN_REPO ?? join(tmpdir(), 'mll-919-m2');
 const repoRoot = fileURLToPath(new URL('../../../..', import.meta.url));
-const build = spawnSync(
-  'mvn',
-  ['-q', `-Dmaven.repo.local=${repo}`, 'package'],
-  { cwd: target, stdio: 'inherit' },
-);
+const build = spawnSync('mvn', ['-q', `-Dmaven.repo.local=${repo}`, 'package'], {
+  cwd: target,
+  stdio: 'inherit',
+});
 if (build.status !== 0) process.exit(build.status ?? 1);
 
 const contract = spawnSync(

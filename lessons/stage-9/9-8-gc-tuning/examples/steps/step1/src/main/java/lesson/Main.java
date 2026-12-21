@@ -13,7 +13,11 @@ public final class Main {
   }
 
   static void allocateAndRelease() {
-    throw new IllegalStateException("第 2 步尚未实现");
+    List<byte[]> batch = new ArrayList<>();
+    for (int i = 0; i < 32; i++) batch.add(new byte[256 * 1024]);
+    batch.clear();
+    System.gc();
+    System.out.println("gc.requested=false");
   }
 
   static void printPools() {

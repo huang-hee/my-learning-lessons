@@ -1,10 +1,5 @@
 import { spawn } from 'node:child_process';
-import {
-  existsSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -18,28 +13,47 @@ if (targetArg === undefined || reportArg === undefined) {
 } else {
   const target = resolve(targetArg);
   const report = resolve(reportArg);
-  const temporaryRepo = process.env.MLL_MAVEN_REPO === undefined ? mkdtempSync(join(tmpdir(), 'agent-core-maven-')) : undefined;
+  const temporaryRepo =
+    process.env.MLL_MAVEN_REPO === undefined
+      ? mkdtempSync(join(tmpdir(), 'agent-core-maven-'))
+      : undefined;
   const mavenRepo = process.env.MLL_MAVEN_REPO ?? join(temporaryRepo, 'repo');
   const environment = { ...process.env, MLL_MAVEN_REPO: mavenRepo };
 
   try {
-    const build = await run('mvn', ['-q', `-Dmaven.repo.local=${mavenRepo}`, '-f', join(target, 'pom.xml'), 'package'], {
-      cwd: target,
-      env: environment,
-    });
+    const build = await run(
+      'mvn',
+      ['-q', `-Dmaven.repo.local=${mavenRepo}`, '-f', join(target, 'pom.xml'), 'package'],
+      {
+        cwd: target,
+        env: environment,
+      },
+    );
     if (build.output !== '') process.stdout.write(build.output);
     if (build.code !== 0) {
-      writeFailureReport(report, `Maven package 失败（退出码 ${build.code ?? 'unknown'}）\n${build.output}`);
+      writeFailureReport(
+        report,
+        `Maven package 失败（退出码 ${build.code ?? 'unknown'}）\n${build.output}`,
+      );
       process.exitCode = build.code ?? 1;
     } else {
       const contract = await run(
         process.execPath,
-        [join(dirname(new URL(import.meta.url).pathname), 'src/cli.ts'), '--target', target, '--junit', report],
+        [
+          join(dirname(new URL(import.meta.url).pathname), 'src/cli.ts'),
+          '--target',
+          target,
+          '--junit',
+          report,
+        ],
         { cwd: process.cwd(), env: environment },
       );
       if (contract.output !== '') process.stdout.write(contract.output);
       if (!existsSync(report)) {
-        writeFailureReport(report, `契约测试未生成 JUnit 报告（退出码 ${contract.code ?? 'unknown'}）\n${contract.output}`);
+        writeFailureReport(
+          report,
+          `契约测试未生成 JUnit 报告（退出码 ${contract.code ?? 'unknown'}）\n${contract.output}`,
+        );
       }
       process.exitCode = contract.code ?? 1;
     }
@@ -70,7 +84,9 @@ function run(file, commandArgs, options) {
     child.stdout.on('data', (chunk) => chunks.push(chunk));
     child.stderr.on('data', (chunk) => chunks.push(chunk));
     child.once('error', reject);
-    child.once('close', (code) => resolveResult({ code, output: Buffer.concat(chunks).toString('utf8') }));
+    child.once('close', (code) =>
+      resolveResult({ code, output: Buffer.concat(chunks).toString('utf8') }),
+    );
   });
 }
 
