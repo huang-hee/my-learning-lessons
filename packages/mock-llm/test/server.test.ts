@@ -271,6 +271,48 @@ describe('各场景', () => {
     expect(contentOf(rejected.chunks)).toBe('已取消保存');
   });
 
+  describe('travel-note', () => {
+    const request = user('[[scenario:travel-note]] 请核对上海差旅住宿费，并保存核对笔记。');
+    const title = '上海差旅费用核对';
+    const content =
+      '上海住宿 680 元/晚，上限 650 元/晚，超出 30 元，需补充超标说明。\n' +
+      '依据：《差旅管理办法》第 4.2 条（示例资料）。';
+
+    it('请求保存带示例依据的核对笔记，收到保存结果后返回正文', async () => {
+      const first = await stream([request]);
+      expect(toolCallsOf(first.chunks)[0]).toMatchObject({
+        id: 'call_mock_1_0',
+        function: { name: 'save_note' },
+      });
+      expect(JSON.parse(argumentsOf(first.chunks))).toEqual({ title, content });
+      expect(finishReasonOf(first.chunks)).toBe('tool_calls');
+      const saved = await stream([request, assistant, tool({ note_id: 'note_1' })]);
+      expect(contentOf(saved.chunks)).toBe(`已保存笔记「${title}」。\n\n${content}`);
+      expect(finishReasonOf(saved.chunks)).toBe('stop');
+    });
+
+    it('拒绝审批后提示未保存，并结束回复', async () => {
+      const rejected = await stream([
+        request,
+        assistant,
+        tool({ error: { code: 'tool_rejected', message: '用户拒绝执行这个工具调用' } }),
+      ]);
+      expect(contentOf(rejected.chunks)).toBe(`审批已拒绝，未保存「${title}」。`);
+      expect(finishReasonOf(rejected.chunks)).toBe('stop');
+    });
+
+    it('结果缺少有效笔记 ID 时不确认保存，也不读取其他调用的结果', async () => {
+      const unconfirmed = await stream([
+        request,
+        assistant,
+        tool({ note_id: 'note_1' }, 'call_mock_1_1'),
+        tool({ note_id: '' }),
+      ]);
+      expect(contentOf(unconfirmed.chunks)).toBe(`未能确认「${title}」已保存。`);
+      expect(finishReasonOf(unconfirmed.chunks)).toBe('stop');
+    });
+  });
+
   it('multi-tool：第 1、2 步各调用一次 calculator，第 3 步回复', async () => {
     const base = [user('[[scenario:multi-tool]]')];
     expect(argumentsOf((await stream(base)).chunks)).toBe('{"expression":"1+2"}');

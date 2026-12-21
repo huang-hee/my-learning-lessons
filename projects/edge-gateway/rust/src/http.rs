@@ -1,25 +1,30 @@
-use std::sync::Arc;
+use std::{error::Error, sync::Arc};
 
 use axum::{
     Extension, Json, Router,
-    extract::State,
+    body::to_bytes,
+    extract::{Request, State},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
+use http_body_util::LengthLimitError;
 use serde_json::json;
+use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
     auth::{AuthContext, Authenticator},
+    bff::{BffClient, BffError, MAX_REQUEST_BYTES, REQUEST_BODY_TIMEOUT, idempotency_key},
     config::Config,
-    policy::{PolicyClient, PolicyError, RunPreview},
+    policy::{EdgeContext, PolicyClient, PolicyError, PolicyTarget},
 };
 
 pub struct AppState {
     authenticator: Authenticator,
     policy: PolicyClient,
+    bff: Option<BffClient>,
 }
 
 #[derive(Clone, Debug)]
@@ -32,16 +37,30 @@ impl AppState {
     pub fn new(config: Config) -> Self {
         Self {
             policy: PolicyClient::new(&config),
+            bff: config.bff.clone().map(BffClient::new),
             authenticator: Authenticator::new(config),
         }
     }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/edge-context", get(edge_context))
-        .route("/v1/runs/preview", get(runs_preview))
+        .route("/v1/runs/preview", get(runs_preview));
+    if state.bff.is_some() {
+        router = router
+            .route("/v1/workspaces", any(business))
+            .route("/v1/sessions", any(business))
+            .route("/v1/runs", any(business))
+            .route("/v1/runs/{run_id}", any(business))
+            .route("/v1/runs/{run_id}/events", any(business))
+            .route("/v1/runs/{run_id}/cancel", any(business))
+            .route("/v1/runs/{run_id}/approvals/{call_id}", any(business))
+            .route("/v1/tickets", any(business))
+            .route("/v1/ws", any(websocket));
+    }
+    router
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
@@ -76,20 +95,166 @@ async fn runs_preview(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let preview = RunPreview {
+    let preview = EdgeContext {
         request_id: request_context.request_id,
         traceparent: request_context.traceparent,
         subject_id: auth.subject,
         tenant_id: auth.tenant_id,
         scopes: auth.scopes,
+        run_id: None,
+        idempotency_key: None,
     };
     match state
         .policy
-        .check(&preview, method, uri.path(), &headers)
+        .check(
+            &preview,
+            PolicyTarget {
+                operation: "runs.read",
+                resource_type: "runs",
+                resource_id: "preview",
+            },
+            method,
+            uri.path(),
+            &headers,
+        )
         .await
     {
         Ok(()) => Json(preview).into_response(),
         Err(error) => policy_error_response(error, &preview.request_id),
+    }
+}
+
+fn business_target<'a>(
+    method: &Method,
+    path: &'a str,
+) -> Option<(PolicyTarget<'a>, Option<&'a str>)> {
+    let segments: Vec<_> = path.split('/').skip(2).collect();
+    let (operation, resource_type, resource_id, run_id) = match (method, segments.as_slice()) {
+        (&Method::GET, ["workspaces"]) => ("runs.read", "workspaces", "list", None),
+        (&Method::GET, ["sessions"]) => ("runs.read", "sessions", "list", None),
+        (&Method::POST, ["sessions"]) => ("runs.create", "sessions", "create", None),
+        (&Method::GET, ["runs"]) => ("runs.read", "runs", "list", None),
+        (&Method::POST, ["runs"]) => ("runs.create", "runs", "create", None),
+        (&Method::GET, ["runs", run_id] | ["runs", run_id, "events"]) => {
+            ("runs.read", "runs", *run_id, Some(*run_id))
+        }
+        (&Method::POST, ["runs", run_id, "cancel"]) => {
+            ("runs.cancel", "runs", *run_id, Some(*run_id))
+        }
+        (&Method::POST, ["runs", run_id, "approvals", call_id]) => {
+            ("approvals.decide", "approvals", *call_id, Some(*run_id))
+        }
+        (&Method::POST, ["tickets"]) => ("runs.read", "tickets", "issue", None),
+        _ => return None,
+    };
+    Some((
+        PolicyTarget {
+            operation,
+            resource_type,
+            resource_id,
+        },
+        run_id,
+    ))
+}
+
+fn valid_path_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+async fn business(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(request_context): Extension<RequestContext>,
+    request: Request,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let Some((target, run_id)) = business_target(&parts.method, parts.uri.path()) else {
+        return method_not_allowed(Extension(request_context)).await;
+    };
+    let request_id = &request_context.request_id;
+    if !valid_path_id(target.resource_id) || run_id.is_some_and(|id| !valid_path_id(id)) {
+        return bff_error_response(BffError::InvalidRequest, request_id);
+    }
+    let idempotency_key = match idempotency_key(&parts.headers) {
+        Ok(key) => key.map(str::to_owned),
+        Err(error) => return bff_error_response(error, request_id),
+    };
+    let context = EdgeContext {
+        request_id: request_context.request_id.clone(),
+        traceparent: request_context.traceparent,
+        subject_id: auth.subject,
+        tenant_id: auth.tenant_id,
+        scopes: auth.scopes,
+        run_id: run_id.map(str::to_owned),
+        idempotency_key,
+    };
+    if let Err(error) = state
+        .policy
+        .check(
+            &context,
+            target,
+            parts.method.clone(),
+            parts.uri.path(),
+            &parts.headers,
+        )
+        .await
+    {
+        return policy_error_response(error, request_id);
+    }
+    let body = match timeout(REQUEST_BODY_TIMEOUT, to_bytes(body, MAX_REQUEST_BYTES)).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(error))
+            if error
+                .source()
+                .is_some_and(|error| error.is::<LengthLimitError>()) =>
+        {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request",
+                "请求体超过大小限制",
+                request_id,
+                false,
+                None,
+            );
+        }
+        Ok(Err(_)) => return bff_error_response(BffError::InvalidRequest, request_id),
+        Err(_) => {
+            return error_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "timeout",
+                "读取请求体超时",
+                request_id,
+                true,
+                None,
+            );
+        }
+    };
+    let bff = state.bff.as_ref().expect("BFF 已配置时才注册业务路由");
+    match bff
+        .forward(parts.method, &parts.uri, &parts.headers, &context, body)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => bff_error_response(error, request_id),
+    }
+}
+
+async fn websocket(
+    State(state): State<Arc<AppState>>,
+    Extension(context): Extension<RequestContext>,
+    request: Request,
+) -> Response {
+    if request.method() != Method::GET {
+        return method_not_allowed(Extension(context)).await;
+    }
+    let bff = state.bff.as_ref().expect("BFF 已配置时才注册 WS 路由");
+    match bff.upgrade(request, &context.request_id).await {
+        Ok(response) => response,
+        Err(error) => bff_error_response(error, &context.request_id),
     }
 }
 
@@ -116,7 +281,9 @@ async fn authenticate(
         traceparent: traceparent.clone(),
     });
 
-    let mut response = if request.uri().path() == "/healthz" {
+    let is_ticket_handshake =
+        state.bff.is_some() && request.method() == Method::GET && request.uri().path() == "/v1/ws";
+    let mut response = if request.uri().path() == "/healthz" || is_ticket_handshake {
         next.run(request).await
     } else {
         match state.authenticator.authenticate(request.headers()).await {
@@ -156,6 +323,25 @@ async fn authenticate(
         );
     }
     response
+}
+
+fn bff_error_response(error: BffError, request_id: &str) -> Response {
+    let (status, code, message, retryable) = match error {
+        BffError::InvalidRequest => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "请求路径、请求头或请求体无效",
+            false,
+        ),
+        BffError::Timeout => (StatusCode::GATEWAY_TIMEOUT, "timeout", "BFF 响应超时", true),
+        BffError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream_unavailable",
+            "BFF 暂不可用",
+            true,
+        ),
+    };
+    error_response(status, code, message, request_id, retryable, None)
 }
 
 async fn not_found(Extension(context): Extension<RequestContext>) -> Response {
@@ -263,24 +449,26 @@ mod tests {
 
     use super::*;
 
-    fn app() -> Router {
+    fn app(bff: Option<crate::config::BffConfig>) -> Router {
         let config = Config {
             host: "127.0.0.1".into(),
             port: 4070,
             api_key_hashes: [crate::config::sha256("demo-key")].into_iter().collect(),
+            demo_key_hash: None,
             jwks_url: None,
             issuer: None,
             audience: None,
             policy_url: None,
             policy_timeout: crate::config::DEFAULT_POLICY_TIMEOUT,
             policy_max_in_flight: crate::config::DEFAULT_POLICY_MAX_IN_FLIGHT,
+            bff,
         };
         router(Arc::new(AppState::new(config)))
     }
 
     #[tokio::test]
     async fn healthz_is_public() {
-        let response = app()
+        let response = app(None)
             .oneshot(
                 Request::builder()
                     .uri("/healthz")
@@ -296,7 +484,7 @@ mod tests {
 
     #[tokio::test]
     async fn protected_route_returns_request_id_and_www_authenticate() {
-        let response = app()
+        let response = app(None)
             .oneshot(
                 Request::builder()
                     .uri("/v1/edge-context")
@@ -318,5 +506,53 @@ mod tests {
                 .unwrap()
                 .contains("unauthorized")
         );
+    }
+
+    async fn create_run_with_keys(keys: &[&[u8]]) -> Response {
+        let app = app(Some(crate::config::BffConfig {
+            url: "http://127.0.0.1:4072".parse().unwrap(),
+            token: "test-internal-key".parse().unwrap(),
+        }));
+        let mut request = Request::post("/v1/runs")
+            .header(header::AUTHORIZATION, "Bearer demo-key")
+            .header("x-request-id", "req-idempotency")
+            .body(Body::empty())
+            .unwrap();
+        for key in keys {
+            request.headers_mut().append(
+                "idempotency-key",
+                axum::http::HeaderValue::from_bytes(key).unwrap(),
+            );
+        }
+        app.oneshot(request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn invalid_idempotency_keys_return_bad_request_before_policy() {
+        let over_limit = [b'a'; 256];
+        for keys in [
+            [&over_limit[..]].as_slice(),
+            [b"".as_slice()].as_slice(),
+            [b" \t ".as_slice()].as_slice(),
+            [b"first\tsecond".as_slice()].as_slice(),
+            [b"\xff".as_slice()].as_slice(),
+            [b"first".as_slice(), b"second".as_slice()].as_slice(),
+        ] {
+            let response = create_run_with_keys(keys).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()["x-request-id"], "req-idempotency");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], "invalid_request");
+            assert_eq!(body["error"]["requestId"], "req-idempotency");
+        }
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_at_limit_proceeds_to_policy() {
+        let at_limit = [b'a'; 255];
+        let response = create_run_with_keys(&[&at_limit]).await;
+        // 测试路由未配置策略服务，校验通过后才会返回 503。
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

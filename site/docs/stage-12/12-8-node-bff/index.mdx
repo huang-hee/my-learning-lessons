@@ -1,0 +1,222 @@
+---
+lesson: '12.8'
+language: typescript
+goals:
+  - 说清通过 Edge 策略的请求为什么还要查业务数据归属
+  - 写出从可信请求上下文读取租户和主体的 Node HTTP 路由
+  - 写出工作区、会话、运行和审批 API 的归属检查
+  - 判断创建运行或工具审批应该交给 BFF 还是 Agent Core
+prerequisites:
+  - '12.7'
+---
+
+## 为什么需要
+
+一名运营人员在工作台提交采购复核。Edge 已经确认他能创建运行，但请求里的 `sessionId` 指向另一位同事的会话。只有保存会话归属的服务能判断这次操作是否可做。相同的主体 ID 也可以出现在不同租户里，只按主体 ID 查会拿错数据。
+
+BFF（Backend for Frontend）是为前端组织业务 API 的后端。这节课用 Node 实现工作台的四类业务入口。工作台通过这些入口读取可见的工作区和会话、创建运行，再把审批决定交给 Agent Core。12.9 会接上真实的运行适配器，12.11 会把这些入口用到 React 工作台里。
+
+在仓库根目录运行参考示例。第三幕先创建等待审批的运行，再看到上游把运行状态切回执行中。
+
+<Command title="运行参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.8" />
+
+```text title="运行输出（节选）"
+第 1 幕　工作区按租户和主体过滤
+200 {"workspaces":[{"id":"ws-ops","name":"运营中心"}]}
+第 3 幕　运行创建与工具审批
+201 {"run":{"id":"run-1","sessionId":"session-1","input":"复核采购","status":"waiting_approval","createdAt":"2030-01-02T03:04:05.000Z","lastSeq":1}}
+200 {"run":{"id":"run-1","sessionId":"session-1","input":"复核采购","status":"running","createdAt":"2030-01-02T03:04:05.000Z","lastSeq":2}}
+```
+
+## 原理
+
+### Edge 给出身份，BFF 查清数据归属
+
+[12.7](/stage-12/12-7-edge-contracts/)把 Edge 对策略决定、故障和请求上下文的处理固定成了契约。工作台请求里有两类数据。HTTP 路径、查询和请求体指定「想访问什么」。Edge 构造的内部上下文说明「谁代表哪个租户发起请求，有哪些权限」。
+
+在项目里，Edge 重建 `x-edge-context` 放入内部身份，再加上内部凭据 `x-edge-token`。BFF 先验证内部凭据，再读取上下文。Base64URL 把 JSON 字节编码成便于放进请求头的文本。上下文的可信性来自凭据校验和受限的内部入口。BFF 也检查 JSON 的字段，缺项就拒绝。请求 ID 用来关联日志和错误。一条已通过校验的请求，即使业务报错也保留这个 ID。
+
+<Figure
+  name="stage-12/12-8-node-bff/overview"
+  caption="图 1　BFF 如何沿资源归属鉴权"
+  alt="提交工具审批时，BFF 校验 Edge 的可信上下文和审批 scope，再按 runId 回查会话及工作区。只有 tenantId 和 subjectId 均匹配工作区所有者，才调用上游处理审批。资源缺失或归属不符时按未找到处理。"
+/>
+
+### 权限和归属回答两个问题
+
+例如，租户甲的运营人员小林持有 `runs:write`。这个权限允许他发起创建运行的请求。BFF 接着按 `sessionId` 找到会话，再用 `workspaceId` 回到工作区。只有工作区的租户和主体都与上下文匹配，才可以创建运行。审批还要多走一步，先根据 `runId` 找到它所在的会话。
+
+课内和项目都用租户和主体这一对字段判定归属。缺少操作权限返回 403。有操作权限但资源不存在或对调用者不可见时，两者都返回 404。调用者从状态码看不出受保护资源是否存在。
+
+| 课内路由 | 用途与权限 |
+| --- | --- |
+| `GET /v1/workspaces` | 列出自己的工作区 · `runs:read` |
+| `GET /v1/sessions?workspaceId=…` | 列出工作区会话 · `runs:read` |
+| `POST /v1/sessions` | 创建工作区内的会话 · `runs:write` |
+| `GET /v1/runs?sessionId=…` | 列出会话运行 · `runs:read` |
+| `POST /v1/runs` | 在会话里创建运行 · `runs:write` |
+| `POST /v1/runs/:runId/approvals/:callId` | 回传工具审批决定 · `approvals:write` |
+
+### 上游决定运行状态
+
+审批请求通过归属检查以后，BFF 才把 `runId`、`callId`、`decision` 和可信上下文传给运行适配器。适配器把结果带回来。BFF 用上游返回的状态更新运行视图，页面看到的是上游当时确认的运行状态。
+
+这节课的处理函数直接接收 Node 的 `Request` 并返回 `Response`，判题能检查 HTTP 方法、头、JSON 和状态码。存储用 `Map`，运行由注入的模拟 Agent 返回。项目 BFF 使用 SQLite 保存归属与运行映射，并通过适配器调用 Agent Core 和 Realtime Gateway。项目创建运行时还要求带 `Idempotency-Key`，以便在同一租户和主体下按键复用已处理的结果。12.9 会用到运行状态与幂等，12.10 会接上实时通道。
+
+本节练习和判题只需要 Node 课程环境。检查真实 Edge、BFF 和 Agent Core 的链路时，还需要 Rust 工具链（含 Cargo）和 Redis。在仓库根目录任选一条命令运行。第一条使用本机的 `redis-server` 启动独立实例，第二条连接已启动的课程 Compose 所提供的 Redis。
+
+```bash
+node projects/stage12/check-workbench.mjs
+REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
+```
+
+浏览器到 Edge 使用自己的 Bearer 凭据。课程示例直接调用 BFF 处理函数，因此由脚本构造一份模拟内部请求，凭据只作用于本地这次练习。
+
+## 动手写
+
+在仓库根目录开始练习。起始代码通过 **0/8 条**。HTTP 路由、内部凭据比较、权限检查和响应工具已给出。三个步骤都只改 `workspace/12.8/src/index.ts`。
+
+<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.8" />
+
+### 第 1 步：读取可信上下文并列出工作区
+
+替换 `readContext`。通过骨架的 `sameToken` 验证内部凭据，再检查上下文头的字符、解码 JSON、读取四个必填字段。任一字段缺失或类型不符时，返回 `undefined`，让外层处理函数统一返回 401。
+
+```ts file="../../../../lessons/stage-12/12-8-node-bff/examples/steps/step1/src/index.ts" region="read-context"
+```
+
+用下面的代码替换已有的 `ownsWorkspace` 和 `listWorkspaces`。新函数 `owns` 放在它们前面，集中比较租户和主体。列表筛选后只返回 `id` 和 `name`。
+
+```ts file="../../../../lessons/stage-12/12-8-node-bff/examples/steps/step1/src/index.ts" region="workspaces"
+```
+
+<Command title="检查可信上下文和工作区" command="node packages/lesson-cli/bin/lesson.mjs test 12.8" />
+
+应通过 **2/8 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.8 --mine`，第一幕应显示 200 和「运营中心」。如果还能看到「审计中心」，检查筛选条件是否同时比较了租户和主体。
+
+### 第 2 步：让会话继承工作区的归属
+
+替换 `listSessions` 和 `createSession`。用骨架的 `readBody` 读取 JSON，`text` 清理字符串首尾空白并拒绝空字符串。先检查必填字段，再检查工作区归属。创建会话用工作区 ID 表达归属，列表也按工作区 ID 查回之前写入的会话。
+
+```ts file="../../../../lessons/stage-12/12-8-node-bff/examples/steps/step2/src/index.ts" region="sessions"
+```
+
+<Command title="检查会话创建和归属" command="node packages/lesson-cli/bin/lesson.mjs test 12.8" />
+
+应通过 **5/8 条**。`--mine` 的第二幕依次显示创建返回 201、本人读回返回 200、同租户其他主体读取返回 404。若能创建但列表为空，检查写入的 `workspaceId` 和列表过滤用的工作区是否一致。
+
+### 第 3 步：创建运行并把审批决定交给上游
+
+用下面的代码替换 `ownsSession`、`listRuns` 和 `createRun`。`ownsSession` 继续沿用第二步的工作区归属检查。创建运行时先检查所选会话，再等待上游返回，成功后才保存运行。上游抛出异常会交给骨架中的路由错误处理。
+
+```ts file="../../../../lessons/stage-12/12-8-node-bff/solution/src/index.ts" region="runs"
+```
+
+替换 `decideApproval`。沿运行查回会话，再由会话确认工作区归属。校验决定后把 `callId` 交给上游匹配，收到更新结果后写回。骨架的 `withScope` 在路由层先查 `approvals:write`，所以缺权限的请求进不了这个函数。
+
+```ts file="../../../../lessons/stage-12/12-8-node-bff/solution/src/index.ts" region="approvals"
+```
+
+<Command title="检查运行和审批" command="node packages/lesson-cli/bin/lesson.mjs test 12.8" />
+
+应通过 **8/8 条**。`--mine` 的第三幕显示创建运行的 201 和审批成功的 200。运行 ID 保持不变，状态从 `waiting_approval` 变为 `running`，序号从 1 增到 2。如果审批后列表还是等待状态，检查是否把上游返回值写回了运行表。
+
+## 常见错误
+
+### 工作区列表里出现别的租户
+
+主体 ID 可以在两个租户重复。判题让两个租户使用同一个主体标识。筛选同时比较上下文中的 `tenantId` 和 `subjectId`。
+
+### 错误响应打印了客户端自带的请求 ID
+
+内部上下文验证通过后，业务错误沿用其中的请求 ID。判题同时传入内部请求 ID 和不同的普通请求 ID，检查错误响应使用的是前者。
+
+### 会话在创建后读不回来
+
+创建和查询要使用同一张会话表，列表按写入时的工作区 ID 查。判题先创建一条会话，再请求该工作区的列表，核对两个响应的数据一致。
+
+### 同租户的同事也能触发上游审批
+
+操作权限允许请求进入审批路由。BFF 还得沿运行、会话、工作区检查归属。判题让其他主体携带审批权限访问同一运行，并核对上游调用次数为零。
+
+### 页面收到成功响应，上游却没识别工具调用
+
+一个运行里可以发生多次工具调用，每次有自己的 `callId`。判题会提交一个未知调用 ID。把路径中的调用 ID 传给上游，并把上游返回的未找到转成 HTTP 404。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="同一个 subjectId 同时出现在甲、乙两家公司。甲公司的用户访问工作区列表时，应采用哪组筛选条件？"
+  options={['只按工作区 ID 匹配', '按租户和主体一起匹配', '只按主体 ID 匹配', '按请求 ID 和工作区名字匹配']}
+  answer={2}
+  explanation="主体的归属需要和租户一起判断。只按主体查询会把两家公司的工作区混在一起。"
+/>
+
+<Quiz
+  type="single"
+  question="一条写入请求通过了 Edge 策略，可信上下文含有 runs:write。请求体指定的会话归另一位同事，BFF 应该怎么做？"
+  options={['把请求交给 Agent Core', '返回 403 并告知对方的主体 ID', '返回 404 并停止处理', '为请求者新建一个会话后继续']}
+  answer={3}
+  explanation="路由权限已通过，但目标会话不可见。返回 404 让不可见和不存在具有相同响应，也避免调用上游。"
+/>
+
+<Quiz
+  type="single"
+  question="已验证且有创建权限的请求带了 x-request-id=client-1，内部上下文中 requestId=edge-7。如果标题空白，返回的错误应关联哪个值？"
+  options={['edge-7', 'client-1', '目标工作区的 ID', '两个请求 ID 的拼接']}
+  answer={1}
+  explanation="业务错误沿用已验证的内部上下文，链路可以通过 edge-7 关联。普通请求头可由客户端自行填写。"
+/>
+
+<Quiz
+  type="single"
+  question="处理工具审批时，BFF 拿到了 runId 和 callId。调用上游前查归属应该沿哪条路径？"
+  options={['callId → 租户 → 主体', '工作区 → 所有工具调用', 'runId → 请求 ID → 租户', 'runId → 会话 → 工作区']}
+  answer={4}
+  explanation="运行指向会话，会话指向工作区，工作区保存真正用于比较的租户和主体。callId 是上游用来定位具体工具调用的 ID。"
+/>
+
+<Quiz
+  type="single"
+  question="上游返回 waiting_approval。收到用户同意后，BFF 怎样决定回应给工作台的新状态？"
+  options={['提交决定并采用上游结果', '收到同意就直接标记为完成', '用旧状态先确认审批成功', '把状态交给 React 根据按钮推算']}
+  answer={1}
+  explanation="上游负责推进运行，适配器带回它确认的状态。直接标记完成会跳过上游实际执行的阶段。"
+/>
+
+<Quiz
+  type="single"
+  question="练习的 Request/Response 判题全部通过，还想验证 Edge 确实提供了可信头。下一项检查应覆盖什么？"
+  options={['重新统计通过的课程用例数', '让判题更换一个模拟会话 ID', '通过实际 Edge 请求 BFF 路由', '在浏览器里直接附加内部凭据']}
+  answer={3}
+  explanation="练习已验证收到内部请求后的处理。把实际请求发给 Edge，才能观察 Edge 构造内部头并由 BFF 接受的完整链路。"
+/>
+
+## 练习
+
+在 `workspace/12.8/src/index.ts` 完成以下 8 条要求。保留 `createHandler` 的导出入参，让判题和示例能注入工作区、时钟和 Agent。命令都在仓库根目录执行。
+
+- 只从通过内部校验的头读取请求上下文
+- 工作区列表只返回当前租户和当前主体的工作区
+- 创建会话后能在所属工作区读回该会话
+- 缺少工作区、标题空白或会话请求体损坏时返回 400
+- 外租户、同租户其他主体和不存在的工作区统一返回 404
+- 运行只能从自己的会话创建和读回
+- 只有能看见运行且拥有审批权限的主体才能调用上游审批
+- 非法审批决定返回 400，未知工具调用返回 404
+
+<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.8" />
+<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.8" />
+<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.8 --mine" />
+
+## 小结
+
+BFF 从 Edge 的可信上下文取得租户、主体、权限和请求 ID。权限决定可以尝试哪些操作，归属决定当前操作能碰哪些数据。会话继承工作区归属，运行继承会话归属。BFF 验证业务请求后委托 Agent Core 推进运行，并把上游确认的状态返回给工作台。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: 'Node.js 文档：Buffer 与 Base64URL 编码', href: 'https://nodejs.org/docs/latest-v24.x/api/buffer.html#buffers-and-character-encodings' },
+  { title: 'RFC 9110：403 与对不可见资源使用 404', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.4' },
+]} />

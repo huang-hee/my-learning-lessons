@@ -1,0 +1,268 @@
+---
+lesson: '12.10'
+language: typescript
+goals:
+  - 说清一条 WebSocket 怎样服务多个订阅，以及任务 SSE 怎样接入网关
+  - 写出按序号去重、补洞和续传的事件分发器
+  - 写出慢连接暂停、恢复和要求重订阅的逻辑
+  - 判断 Redis 断线后该回哪个服务补会话通知
+prerequisites:
+  - '12.9'
+---
+
+## 为什么需要
+
+两个同事在看同一次报表运行。甲的页面顺序收到事件 1、2、3、4，乙在断网前只处理到 2。乙重连后如果直接显示 4，就可能看不到 3 里的审批请求。若把 1 到 4 全部重播，已处理过的 1、2 又可能重复显示。
+
+[12.9](/stage-12/12-9-agent-approval/)接入 Agent Core 的任务事件和审批。本节把这条事件流接到 Realtime Gateway，给每个订阅明确的进度。下一节的 React 工作台会使用这些消息恢复运行时间线。
+
+在仓库根目录运行示例。观察同一条连接怎样同时收到任务进度和会话通知，以及两种断线怎样补回事件。
+
+<Command title="运行参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.10" />
+
+```text title="运行输出（节选）"
+第 1 幕　同一连接同时收任务和会话
+快连接 timeline ← run.progress #1
+慢连接 timeline ← run.progress #1
+快连接 runs ← run.created #1
+第 2 幕　收到 4 之前漏了 3
+快连接 timeline ← run.progress #2
+慢连接 timeline ← run.progress #2
+读取 run:report，游标 2
+快连接 timeline ← run.progress #3
+慢连接 timeline ← run.progress #3
+快连接 timeline ← run.progress #4
+慢连接 timeline ← run.progress #4
+```
+
+## 原理
+
+### 一条连接，多条订阅
+
+会话列表想知道「刚创建了哪个任务」，运行面板想知道「这个任务进行到哪一步」。实时网关把可订阅的事件来源叫作主题。浏览器可以在一条 WebSocket 上用 `session:north` 订阅新任务通知，用 `run:report` 订阅某个任务的事件。订阅编号 `id` 由客户端在本连接内选定。服务端用它标记回发的 `event` 帧，即使两条订阅的事件交错到达，客户端也能分发到正确的处理器。
+
+浏览器经 Rust Edge 向 Node BFF 换一次性票据，再用该票据发起 WebSocket 握手。BFF 的票据默认有效 30 秒，保存在签发它的 BFF 实例内。浏览器的 WebSocket 构造函数接收地址和子协议，普通 HTTP 请求里常用的自定义 `Authorization` 头在这里没有对应参数。BFF 的 WS 桥核对握手来源与票据，处理订阅时再核对会话和任务归属。它用内部身份连现有 Realtime Gateway，也负责把工作台会话 ID 映射为 Agent Core 会话 ID。发起任务时 BFF 经 Gateway 转给 Agent Core，Gateway 才能在成功创建后及时发送会话通知。[WebSockets 标准](https://websockets.spec.whatwg.org/#dom-websocket-websocket)
+
+### 两层断线续传
+
+<Figure
+  name="stage-12/12-10-realtime-assembly/overview"
+  caption="图 1　两层断线续传"
+  alt="上游 SSE 在 seq=2 后收到 seq=4，Gateway 用 Last-Event-ID 为 2 从 Agent Core 补回 3 和 4。浏览器断线后用新票重连并订阅，提交 last_seq 为 2。任务还可用有限 JSON 历史补洞，按 seq 去重后接回实时帧。"
+/>
+
+SSE 是服务端在一条 HTTP 响应上持续推送事件的机制。一个运行在 Agent Core 中只产生一条持久的任务事件序列。Gateway 使用 SSE 读它，每个实例内，同一密钥对同一任务的订阅可以共享上游流。各订阅保存自己的游标，也就是已经发送的最后序号。Gateway 还为上游流保存另一个游标，表示已经收到的最后连续序号。两者可能不同，例如快客户端收到了 4，慢客户端还停在 2。[SSE 标准](https://html.spec.whatwg.org/multipage/server-sent-events.html#the-last-event-id-header)
+
+- **Gateway 到 Agent Core 的 SSE 中断。** 上游游标为 2 时，收到重复的 2 就丢弃。直接读到 4 则表示缺少 3。实际 Gateway 丢掉这次跳号帧，带 `Last-Event-ID: 2` 重新请求，补回 3、4。异常断流也从最后连续收到的位置续传，服务端按退避策略再次尝试。浏览器这条 WebSocket 此时可以一直开着。
+- **浏览器的 WS 中断。** 浏览器记住该主题最后确认处理的序号。处理到 2 就用新票重连并在订阅帧中带 `last_seq: 2`。如果 BFF 与 Gateway 的 WS 先断开，桥会关闭浏览器这侧的连接，让浏览器走同一重连路径。Gateway 优先从缓存补发，再视情况回上游补历史。工作台还能经 Edge 请求 `GET /v1/runs/:runId/events?after=2`，拿到一批 JSON 任务事件，合并时仍按序号去重和补洞。
+
+### 给慢连接留一个可恢复的出口
+
+WebSocket 的写入先进入发送缓冲区。服务端往里填得比客户端消费得快，缓冲就会积压。背压是发送方看到积压之后暂停写入的机制。真实 Gateway 用 `bufferedAmount` 检查积压，每个订阅用自己的游标从共享缓存取下一条事件。此时快连接仍能前进。
+
+假设缓存只留最近两条，慢连接送出 4 后卡住。等上游到了 7，缓存只剩 6、7，慢连接想取的 5 已被淘汰。Gateway 发出 `resync_required`，带 `last_seq: 4` 并结束该订阅。浏览器可以在原连接重订，由 Gateway 从权威历史补 5，再接上 6、7。补发也会受背压控制。真实连接积压长时间无法写出时，Gateway 会以 `4008` 尝试关闭连接。
+
+```text title="运行输出（节选）"
+第 3 幕　积压超过缓存后从历史接回
+快连接 timeline ← run.progress #5
+快连接 timeline ← run.progress #6
+快连接 timeline ← run.progress #7
+慢连接 timeline ← resync_required @4
+读取 run:report，游标 4
+慢连接 timeline ← run.progress #5
+慢连接 timeline ← run.progress #6
+慢连接 timeline ← run.progress #7
+```
+
+### Redis 传会话通知，上游数据能补回通知
+
+Gateway A 收到创建任务的请求，B 上也有人订阅这个会话。A 用 Redis Pub/Sub 将 `run.created` 发布给其他实例。Pub/Sub 负责把通知推给此刻在线的订阅方。B 如果在发布时掉线，恢复后要主动回 Agent Core 看会话消息。否则漏掉的是最后一条通知时，永远等不到下一个序号来提示缺口。[Redis Pub/Sub 投递语义](https://redis.io/docs/latest/develop/pubsub/#delivery-semantics)
+
+实际 Gateway 按会话内用户消息的写入次序算会话通知序号，任何实例补查都能算出同一个序号。它在首次订阅时先开始接收实时通知，再查上游并合并两边的数据。收到跳号通知或者 Redis 重连时，都会去补查。任务流仍由各 Gateway 实例直接读 Agent Core 的 SSE。多实例部署的 Gateway 也在 Redis 中共享它自己的短期票据，票据和 Pub/Sub 通知有各自的用途。工作台浏览器换取的外层票据仍由各 Stage 12 BFF 实例独立管理。[Gateway 规格](https://github.com/huang-hee/my-learning-lessons/blob/main/projects/realtime-gateway/spec/README.md)
+
+```text title="运行输出（节选）"
+第 4 幕　Redis 重连时发现漏掉的会话通知
+读取 session:north，游标 1
+快连接 runs ← run.created #2
+```
+
+### 用真实服务分开验证
+
+下面的课内代码在内存中接收已经解析、授权的事件，用 `readAfter(topic, after)` 模拟按序读取权威历史，用同步的 `writable()` 模拟连接是否可以再发送。课内只实现这套分发和恢复逻辑。真实服务还负责请求超时、共享 SSE 的生命周期、票据、租户归属和 Redis 通信。
+
+在仓库根目录运行现成契约测试。被测 Gateway 和模拟 Agent 都由 Node 启动，工具链只需 Node。多实例用例需要 Redis 7.2 或更新版本。测试依次尝试 `TEST_REDIS_URL`、本机的 `redis-server` 和已经运行的 Docker，检查握手、并发订阅、续传、慢连接与多实例。
+
+<Command title="验证真实 Realtime Gateway" command="node projects/realtime-gateway/contract-tests/src/cli.ts --target projects/realtime-gateway/node" />
+
+定位代码时先按断开的链路找入口。SSE 读取在 `projects/realtime-gateway/node/src/upstream.ts`，上游重连和缓存衔接在同目录的 `run-feed.ts`，慢订阅从共享缓存取事件的逻辑在 `subscription.ts`，Redis 恢复后补查会话的逻辑在 `session-hub.ts`。
+
+检查 Stage 12 工作台的整条链路时，需要 Rust 工具链（含 Cargo）来构建 Edge 和策略边车，还需要 Redis 7.2 或更新版本。在仓库根目录运行下方命令，脚本会用 PATH 上的 `redis-server` 启动独立实例。也可以设置 `REDIS_URL` 连接已经运行的 Redis，命令示例见 [12.8](/stage-12/12-8-node-bff/)。
+
+<Command title="验证 Stage 12 工作台链路" command="node projects/stage12/check-workbench.mjs" />
+
+## 动手写
+
+四步都改 `workspace/12.10/src/index.ts`。每一步完成后，在仓库根目录运行判题命令。起始代码已提供类型、连接登记、主题缓存初始化和 `deliver()`，它会发事件帧，再更新该订阅的游标。输入里的每个主题从序号 1 开始，历史读取返回同一主题中序号大于指定游标的有序事件。模型里的 `unsubscribe()` 只报告是否移除成功，保留真实协议的确认帧和恢复帧用来观察顺序。
+
+<Command title="检查当前步骤" command="node packages/lesson-cli/bin/lesson.mjs test 12.10" />
+
+### 第 1 步　按连接和订阅编号分发
+
+替换 `subscribe()` 和 `unsubscribe()`。每条连接维护自己的订阅表。相同编号出现在另一条连接上时可用。同一连接上重复申请编号时保留原订阅。确认帧先于该订阅的事件帧。
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/01/src/index.ts" region="subscribe"
+```
+
+替换 `pump()`，从订阅游标之后逐条发事件。再替换 `append()`，先记下事件和主题游标，然后只唤醒订阅该主题的连接。主题游标记录已接收的进度，订阅游标由 `deliver()` 在送出时推进。
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/01/src/index.ts" region="pump"
+```
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/01/src/index.ts" region="append"
+```
+
+最后替换 `receive()` 和 `reconnectRun()`。这一步只接收等于主题游标加一的输入，`reconnectRun()` 暂留空实现。
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/01/src/index.ts" region="receive"
+```
+
+判题应通过 **3/8** 条。重新打开连接并带不同游标时，同一主题的两个订阅可从不同位置继续。
+
+### 第 2 步　从最后连续收到的序号补洞
+
+加入 `catchUp()` 并替换 `receive()` 和 `reconnectRun()`。例如已收 2 后收到 4，先以 2 查历史。补查可能已返回 4，所以处理原来的输入前要再看一次最新游标。如果历史暂时也缺 3，停在已有的连续序号，等后续读取。课内读取用同步数组模拟一次成功的上游恢复。
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/02/src/index.ts" region="receive"
+```
+
+判题应通过 **5/8** 条。收到重复的 2 不新增帧，断流后到达的 3 由 `reconnectRun()` 接回。
+
+### 第 3 步　暂停慢连接并处理缓存淘汰
+
+替换 `append()`。任务缓存超出 `runBufferSize` 时移掉最早一条。会话通知在这个模型中保留在内存里。替换 `subscribe()`，判断新订阅是否需要从缓存之前的历史位置开始追赶。
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/03/src/index.ts" region="append"
+```
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/03/src/index.ts" region="subscribe"
+```
+
+替换 `pump()`。若下一条已被淘汰，实时订阅应结束并报告最后已发游标。刚从旧游标订阅的则从历史逐条追赶。发送前检查连接可写，恢复后 `drain()` 只唤醒当前连接的订阅。
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/03/src/index.ts" region="pump"
+```
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/examples/steps/03/src/index.ts" region="drain"
+```
+
+判题应通过 **7/8** 条。缓存刚好接得上的连接原地恢复。缓存已经接不上的连接收到恢复指令，重订后从历史继续。
+
+### 第 4 步　Redis 重连后主动补查会话
+
+替换 `reconnectSessions()`。模拟两个实例时，迟到的会话通知同样走 `receive()`，跳号由第 2 步补齐。Redis 恢复时，即使没有新通知，每个仍被本实例订阅的会话也要主动补查一次。
+
+```ts file="../../../../lessons/stage-12/12-10-realtime-assembly/solution/src/index.ts" region="redis"
+```
+
+判题应通过 **8/8** 条。两个订阅即使盯同一个会话，恢复时也共用一次上游读取。
+
+## 常见错误
+
+### 第二条浏览器连接订阅失败
+
+把订阅号放进进程级的唯一集合，两条连接都叫 `timeline` 时第二条就登记失败。连接各自维护订阅表，退订时用连接 ID 和订阅 ID 一起定位。
+
+### 页面收到 4 后再也收不到 3
+
+先把主题游标写成 4，去重逻辑就会把后来补到的 3 判成过期。发现跳号时保留当前连续游标，用它查历史，再尝试接收当前帧。
+
+### 上游重连后历史重复拉取
+
+重连时直接用浏览器提交的 `last_seq`，新订阅停在 0 时网关会从头读取。上游重连走主题游标，浏览器重订才走该订阅的游标。
+
+### 慢连接一停，同任务的快连接也漏事件
+
+在任务级的广播循环发现一条连接不可写就退出了。每次 `pump()` 只处理一个订阅。慢订阅这次停下，分发循环继续唤醒其他订阅。等慢连接可写后，再从它的游标续发。
+
+### Redis 重连后漏掉最后一个任务
+
+只在收到跳号通知时补查。断线漏掉的那条如果正好是最后一条，就没有新事件能暴露缺口。用 Redis 恢复信号对当前订阅的会话主动补查。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="同一条 WebSocket 上，订阅 timeline 收到 seq=12，订阅 runs 收到 seq=3。随后 runs 收到 seq=4，该怎样处理？"
+  options={['按 runs 的游标接收 4', '因为 4 小于 12，按重复事件丢弃', '先等待 timeline 也收到序号 4', '关闭连接并改用两个 WebSocket']}
+  answer={1}
+  explanation="两条订阅各有自己的游标。用连接全局的最大序号 12 会错过会话更新。"
+/>
+
+<Quiz
+  type="single"
+  question="Gateway 已连续接收到任务事件 2，SSE 又送来任务事件 4。Gateway 应该用哪个游标请求补发？"
+  options={['用 4，表示已经收到了这条帧', '用 3，表示知道 3 正是缺失的位置', '用 2，从已连续收到的位置之后取', '用最慢客户端最后发出的游标']}
+  answer={3}
+  explanation="游标为 2 时上游会补发大于 2 的事件。游标为 3 会跳过要恢复的事件。"
+/>
+
+<Quiz
+  type="single"
+  question="浏览器最后处理到 2，Gateway 已接到 4。浏览器断网后准备重新订阅。订阅帧应带哪个 last_seq？"
+  options={['用网关缓存头的序号', '用浏览器已处理的序号 2', '用其他订阅里最大的序号', '用 Gateway 当前游标 4']}
+  answer={2}
+  explanation="浏览器要接回 3 和 4。网关虽已收到它们，客户端仍需要收到和处理这两条。"
+/>
+
+<Quiz
+  type="single"
+  question="慢订阅已发到 4，下一条事件 5 被任务缓存淘汰，其他连接仍正常。应给慢订阅发什么？"
+  options={['发送缓存首条 6，让客户端直接接着显示', '停止同一任务的全部订阅，等待慢连接恢复', '把所有订阅的游标退回 4，再广播历史', '发送 resync_required，last_seq 带 4']}
+  answer={4}
+  explanation="恢复指令保留最后已发序号，重订从 5 补起。直接发送 6 会留下缺口。"
+/>
+
+<Quiz
+  type="single"
+  question="实例 B 与 Redis 失去连接时漏掉会话的最后一条通知。Redis 恢复，但没人再创建任务。怎样恢复 B 的订阅？"
+  options={['用 Redis 重连信号触发上游会话补查', '等下一条通知的序号暴露缺口', '重启所有任务 SSE 来寻找会话序号', '重新订阅原频道，等待它重播历史']}
+  answer={1}
+  explanation="Redis Pub/Sub 只向当时在线的订阅者推送，恢复后要从 Agent Core 的会话数据重算并补发。"
+/>
+
+<Quiz
+  type="single"
+  question="课内分发器 8 条全部通过，还想验证真实网关能在两个实例间消费同一份票据。该在哪里测试？"
+  options={['再给课内 readAfter 增加一份历史数据', '在两个内存对象之间直接调用 receive', '启动网关和临时 Redis，运行多实例契约测试', '只运行工作台的 React 组件快照测试']}
+  answer={3}
+  explanation="真实换票和握手要经过 HTTP、WebSocket、Redis。课内内存模型只验证分发和恢复。"
+/>
+
+## 练习
+
+完成 `workspace/12.10/src/index.ts` 的 8 条要求。三个命令都在仓库根目录执行。
+
+- 一条连接的多个订阅只收到各自主题的事件
+- 订阅编号只在同一连接上唯一，退订只移除指定订阅
+- 重新连接按每个订阅给出的游标补发
+- 上游重复事件不转发，跳号时从连续游标补齐
+- 上游断流后从网关收到的最后序号继续读取
+- 慢连接恢复后续发，其他连接持续收到实时事件
+- 慢订阅落出缓存后带最后已发序号要求重订，重订时能从历史补发
+- 另一实例漏收会话通知后，从上游补齐且不重读任务主题
+
+<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.10" />
+<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.10" />
+<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.10 --mine" />
+
+## 小结
+
+一条 WebSocket 可以服务多个订阅。任务 SSE 从网关最后连续收到的位置重连，浏览器从自己最后处理的位置重订。单条连接出现背压时，其他连接照常接收。任务缓存接不上时，用最后已发游标重新订阅。Redis 断线造成的会话通知缺失由 Agent Core 补齐。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: 'Realtime Gateway 规格：订阅、续传与多实例', href: 'https://github.com/huang-hee/my-learning-lessons/blob/main/projects/realtime-gateway/spec/README.md' },
+  { title: 'HTML 标准：SSE 和 Last-Event-ID', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#the-last-event-id-header' },
+  { title: 'Redis 官方文档：Pub/Sub 投递语义', href: 'https://redis.io/docs/latest/develop/pubsub/#delivery-semantics' },
+]} />

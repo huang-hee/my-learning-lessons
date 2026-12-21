@@ -101,6 +101,17 @@ impl Authenticator {
                 method: "api_key",
             });
         }
+        if self.config.demo_key_hash.as_ref() == Some(&token_hash) {
+            return Ok(AuthContext {
+                subject: format!("g2-demo:{}", &token_hash[..12]),
+                tenant_id: "g2-demo".into(),
+                scopes: ["runs:read", "runs:write", "approvals:write"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                method: "api_key",
+            });
+        }
         if self.config.jwks_url.is_some() {
             return self.authenticate_jwt(token).await;
         }
@@ -225,12 +236,14 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 4070,
             api_key_hashes: [sha256("demo-key")].into_iter().collect(),
+            demo_key_hash: None,
             jwks_url: None,
             issuer: None,
             audience: None,
             policy_url: None,
             policy_timeout: crate::config::DEFAULT_POLICY_TIMEOUT,
             policy_max_in_flight: crate::config::DEFAULT_POLICY_MAX_IN_FLIGHT,
+            bff: None,
         }
     }
 
@@ -251,6 +264,33 @@ mod tests {
         assert_eq!(context.tenant_id, "api-key");
         assert_eq!(context.method, "api_key");
         assert_eq!(context.scopes, ["runs:read"]);
+    }
+
+    #[tokio::test]
+    async fn explicit_demo_key_has_write_scopes_without_upgrading_ordinary_api_keys() {
+        let mut config = config();
+        config.demo_key_hash = Some(sha256("g2-key"));
+        config.api_key_hashes.insert(sha256("shared-key"));
+        let authenticator = Authenticator::new(config.clone());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer g2-key"),
+        );
+        let demo = authenticator.authenticate(&headers).await.unwrap();
+        assert_eq!(demo.tenant_id, "g2-demo");
+        assert_eq!(demo.scopes, ["runs:read", "runs:write", "approvals:write"]);
+
+        config.demo_key_hash = Some(sha256("shared-key"));
+        let authenticator = Authenticator::new(config);
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer shared-key"),
+        );
+        let ordinary = authenticator.authenticate(&headers).await.unwrap();
+        assert_eq!(ordinary.tenant_id, "api-key");
+        assert_eq!(ordinary.scopes, ["runs:read"]);
     }
 
     #[tokio::test]

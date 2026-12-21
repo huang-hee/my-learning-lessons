@@ -1,5 +1,6 @@
 use std::{collections::HashSet, env, time::Duration};
 
+use axum::http::HeaderValue;
 use reqwest::Url;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -12,12 +13,20 @@ pub struct Config {
     pub host: String,
     pub port: u16,
     pub api_key_hashes: HashSet<String>,
+    pub demo_key_hash: Option<String>,
     pub jwks_url: Option<String>,
     pub issuer: Option<String>,
     pub audience: Option<String>,
     pub policy_url: Option<Url>,
     pub policy_timeout: Duration,
     pub policy_max_in_flight: usize,
+    pub bff: Option<BffConfig>,
+}
+
+#[derive(Clone)]
+pub struct BffConfig {
+    pub url: Url,
+    pub token: HeaderValue,
 }
 
 impl Config {
@@ -26,14 +35,22 @@ impl Config {
             .into_iter()
             .map(|key| sha256(&key))
             .collect::<HashSet<_>>();
+        let demo_key_hash = optional("G2_DEMO_KEY")
+            .map(|key| {
+                if key.chars().any(char::is_whitespace) {
+                    return Err("G2_DEMO_KEY 不得包含空白字符");
+                }
+                Ok(sha256(&key))
+            })
+            .transpose()?;
         let jwks_url = optional("OIDC_JWKS_URL");
         let issuer = optional("OIDC_ISSUER");
         let audience = optional("OIDC_AUDIENCE");
         if jwks_url.is_some() && (issuer.is_none() || audience.is_none()) {
             return Err("配置 OIDC_JWKS_URL 时必须同时配置 OIDC_ISSUER 和 OIDC_AUDIENCE".into());
         }
-        if api_key_hashes.is_empty() && jwks_url.is_none() {
-            return Err("缺少 API_KEYS 或 OIDC_JWKS_URL：至少配置一种鉴权方式".into());
+        if api_key_hashes.is_empty() && demo_key_hash.is_none() && jwks_url.is_none() {
+            return Err("缺少鉴权配置：请配置 API_KEYS、G2_DEMO_KEY 或 OIDC_JWKS_URL".into());
         }
         let policy_url = optional("POLICY_URL")
             .map(|url| parse_policy_url(&url))
@@ -61,13 +78,42 @@ impl Config {
                 .parse()
                 .map_err(|_| "PORT 必须是 0～65535 之间的整数".to_owned())?,
             api_key_hashes,
+            demo_key_hash,
             jwks_url,
             issuer,
             audience,
             policy_url,
             policy_timeout,
             policy_max_in_flight,
+            bff: BffConfig::from_env()?,
         })
+    }
+}
+
+impl BffConfig {
+    fn from_env() -> Result<Option<Self>, String> {
+        match (optional("BFF_URL"), optional("BFF_INTERNAL_TOKEN")) {
+            (None, None) => Ok(None),
+            (Some(raw), Some(token)) => {
+                let url = Url::parse(&raw)
+                    .ok()
+                    .filter(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.host().is_some()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.path() == "/"
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                    })
+                    .ok_or("BFF_URL 必须是 HTTP(S) 服务地址")?;
+                let mut token = HeaderValue::from_str(&token)
+                    .map_err(|_| "BFF_INTERNAL_TOKEN 必须是合法的请求头值")?;
+                token.set_sensitive(true);
+                Ok(Some(Self { url, token }))
+            }
+            _ => Err("BFF_URL 和 BFF_INTERNAL_TOKEN 必须同时配置".into()),
+        }
     }
 }
 

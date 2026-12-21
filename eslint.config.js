@@ -18,9 +18,9 @@ export default defineConfig(
       },
     },
   },
-  // 站点和课程里的 React 代码：Hooks 规则与浏览器全局变量。自定义 Hook 常写在 .ts 文件里，也要覆盖
+  // 站点、主应用和课程里的 React 代码都检查 Hooks，包括写在 .ts 文件里的自定义 Hook
   {
-    files: ['site/**/*.{ts,tsx}', 'lessons/**/*.{ts,tsx}'],
+    files: ['site/**/*.{ts,tsx}', 'projects/stage12/web/**/*.{ts,tsx}', 'lessons/**/*.{ts,tsx}'],
     extends: [reactHooks.configs.flat['recommended-latest']],
     languageOptions: {
       globals: globals.browser,

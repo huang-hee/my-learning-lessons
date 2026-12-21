@@ -1,0 +1,247 @@
+---
+lesson: '12.9'
+language: typescript
+goals:
+  - 写出任务创建的幂等重试，区分首次创建、重放和冲突
+  - 写出工具审批与取消，判断迟到的决定能否执行
+  - 写出按序号回放的 SSE 响应，判断何时结束重连
+  - 说清服务重启后怎样保留历史、收尾未完成任务
+prerequisites:
+  - '12.8'
+---
+
+## 为什么需要
+
+值班同事提交「记录值班交接」，服务器已创建任务，响应却在返回途中丢了。页面重试时应当续用原任务，否则同一个动作可能出现两张审批卡。批准保存笔记也是一次写入：如果同事两次点「批准」，工具仍只该执行一次。如果他先取消，再到达的批准也得有明确结果。
+
+[12.8](/stage-12/12-8-node-bff/)让 BFF 确认调用者能操作哪个会话。这一课跟进会话里的任务，从提交一直走到笔记落库、取消或服务重启。接下来的 [12.10](/stage-12/12-10-realtime-assembly/) 会把任务事件送给订阅工作台的浏览器。
+
+先在仓库根目录运行参考示例。它会创建一个临时 SQLite 文件，最后关闭并重开同一个文件。
+
+<Command title="运行参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.9" />
+
+```text title="运行输出（节选）"
+第 1 幕　响应丢失后重试
+创建 201，重试 200，同一任务：是
+第 2 幕　工具请求人工批准
+审批前：waiting_approval，已写笔记：无
+批准 200，已写笔记：报警已经核对
+游标 3 之后：tool.approval_resolved → tool.completed → run.completed
+拒绝 200，已写笔记：无
+第 3 幕　取消等待中的任务
+任务状态：cancelled，迟到的批准：409
+第 4 幕　重开同一个数据库
+任务状态：failed
+游标 3 之后：run.failed
+```
+
+## 原理
+
+### 先区分任务状态和工具结果
+
+一次输入对应一个任务（run）。模型提出一次工具调用时，Core 为它分配 `call_id`。需要人工确认的 `save_note` 会留下工具名称和拟执行的参数。操作者用 `run_id` 和 `call_id` 提交决定。Core 核对归属和已记录的决定，再判断任务是否正等这次调用。待审批的任务取消之后，迟到的首次决定会得到 `409 run_not_waiting_approval`。
+
+<Figure
+  name="stage-12/12-9-agent-approval/overview"
+  caption="图 1　工具审批如何影响运行状态"
+  alt="任务从 queued 进入 running，遇到需确认的工具后转入 waiting_approval。批准后执行工具，拒绝则返回 tool_rejected，两条分支都恢复运行。未结束的任务可以取消。"
+/>
+
+拒绝某个工具时，Core 发出 `tool.failed`，并把 `tool_rejected` 作为工具结果交给模型。模型可以据此给出最终回复，所以任务仍可能 `completed`。取消改变整个任务，写入 `run.cancelled`，已终止的任务再次取消仍返回 200 且保留原终态。真实 Node Core 还会中止进行中的模型请求、工具执行和审批等待。
+
+课内用固定的模拟执行器提出一次保存笔记的请求。保存的正文与状态、事件一起写入任务的 SQLite 行。批准和拒绝都立即走完剩余步骤，真实 Core 会继续异步调用模型。真实工具审批还接受批准时的参数修改，工作台本阶段只传决定。
+
+### 先提交数据库，再让客户端看到进展
+
+幂等键是客户端为一次操作生成的识别值。响应丢失时，用原键和原请求内容重发。相同主体与键下，内容相同返回 200 和当前任务，内容变化返回 409。首次创建返回 201。只比较输入会误合并两次有意发送的同一段话，只比较键又会把其他主体的结果串进来。
+
+检查已有请求和创建任务需要同一个事务。事务像一个提交按钮，事务里的写入要么一起提交，要么一起撤回。起始代码提供的 SQLite `BEGIN IMMEDIATE` 在查键前开始写事务，查到空位才插入，数据库也用唯一约束限制「主体 + 请求键」只关联一个任务。课内使用一个进程中的同步连接。真实 Core 还在任务创建事务里检查会话是否已有未结束任务，并写入用户消息。[SQLite 事务](https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions)
+
+保存状态和对应事件也需要一次提交。否则客户端可能先看到 `tool.approval_required`，再查状态时却还不能审批。这里把状态和有序事件数组存在同一行，更新一行即可一起落库。真实 Core 用 SQLite 事务更新任务、工具调用和事件，提交之后再向事件总线发布。
+
+### 游标表示最后处理到哪一条
+
+Core 的 SSE（Server-Sent Events）是服务端向客户端持续发送事件的 HTTP 响应。每条 Core 事件有 `id`、`event` 和一行 JSON `data`，空行表示这一帧结束。帧的 `id` 等于任务内的 `seq`。客户端处理完第 3 条才记住游标 3，重连时应从第 4 条开始。真正的 Core 优先读 `Last-Event-ID`，没有这个头时才读查询参数 `after`。游标越界返回 400，任务已终止且客户端已追平时返回 204。[HTML 标准中的 SSE 格式](https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream)
+
+课内的 `events` 直接接收数值游标，生成有限的 SSE 历史响应，所以示例用 `Response.text()` 就能读完。真实 Core 在补齐历史后继续推送实时事件。若换成异步读库，查完历史才订阅会漏掉间隙中的事件。真实路由先订阅并暂存实时事件，再补历史，最后按已发序号去重。
+
+### 恢复任务记录与恢复执行是两件事
+
+假设服务宕机前已保存 `tool.approval_required`。重启后数据库仍能拿回当时的参数，但原执行器和确认等待已消失。Core 启动时保留历史，把 `queued`、`running`、`waiting_approval` 一起收尾为 `failed`，写入带 `server_restarted` 的 `run.failed`。再次启动时它们已经是终态，原事件不会重复。真实 Core 在启动恢复前还会先取得数据文件的实例独占锁。
+
+### 工作台用哪套接口
+
+课程函数直接接收可信的 `owner`。实际工作台由 Edge 验证身份，BFF 检查任务归属，再用内部服务账号访问 Core。Core 的 `POST /v1/runs` 接收 `input` 和可选的 `session_id`，允许省略 `Idempotency-Key`。工作台对外创建接口接收 `sessionId` 和 `input`，要求提供幂等键。BFF 将租户、主体和客户端键绑定成上游键，经 Realtime Gateway 创建任务，让会话订阅者收到新任务通知。
+
+| 操作 | 工作台与 Core 的连接 |
+| --- | --- |
+| 创建 | BFF 经 Realtime Gateway 向 Core 发起 `POST /v1/runs` |
+| 审批与取消 | BFF 调用 Core 的 `/v1/runs/:runId/approvals/:callId` 和 `/v1/runs/:runId/cancel` |
+| 历史补齐 | BFF 从 Core SSE 读取一段已落库的事件，对外返回有限 JSON |
+| 实时通知 | Realtime Gateway 读取 Core SSE，工作台通过同源 WebSocket 订阅 |
+
+真实协议见仓库内 `projects/agent-core/spec/README.md` 和同目录的 `openapi.yaml`。可以在仓库根目录对现成 Node Core 跑其 HTTP 契约测试。该命令会启动本地模拟模型并使用临时数据库。下一课会用 `node projects/stage12/check-workbench.mjs` 验证 Edge、BFF 和实时网关一起运行时的整条链路。
+
+<Command title="验证真实 Node Core 的 HTTP 契约" command="node projects/agent-core/contract-tests/src/cli.ts --target projects/agent-core/node" />
+
+## 动手写
+
+先用「练习」里的开始命令生成 `workspace/12.9/`。只改其中的 `src/index.ts`。已有 `insert`、`load`、`save`、`transaction` 处理 SQLite，`append` 分配下一个序号，`requestNote` 模拟执行器产生审批请求。用判题确认每一步的结果。
+
+### 第 1 步：用事务查键或创建任务
+
+替换 `Core.create`。把查找和插入放入同一个 `transaction` 回调。查到已有任务时按原输入判断是重放还是冲突。查不到才调用 `insert`，同时传入本次请求键。
+
+```typescript file="../../../../lessons/stage-12/12-9-agent-approval/examples/steps/01/src/index.ts" region="重试提交"
+```
+
+<Command title="验证创建与重放" command="node packages/lesson-cli/bin/lesson.mjs test 12.9" />
+
+应通过 **2/8 条**。第一幕应从两个 201 变成 201、200，并确认任务 ID 相同。
+
+### 第 2 步：记录审批决定，再完成工具
+
+替换 `Core.decide`。同一次调用已经有决定时，应先处理重复提交，再检查任务是否还在等待。例如一条批准已执行成功，浏览器重发原决定时，任务虽然已完成，仍应收到 200。
+
+```typescript file="../../../../lessons/stage-12/12-9-agent-approval/examples/steps/02/src/index.ts" region="审批决策"
+```
+
+把 `finishNote` 函数放在 `Core` 类的结束大括号后。它模拟批准时保存笔记、拒绝时给模型返回工具失败。课内固定让模型给出一句结束语，`decide` 在返回前用一次 `save` 提交这段变化。
+
+```typescript file="../../../../lessons/stage-12/12-9-agent-approval/examples/steps/02/src/index.ts" region="模拟工具执行"
+```
+
+<Command title="验证批准与拒绝" command="node packages/lesson-cli/bin/lesson.mjs test 12.9" />
+
+应通过 **4/8 条**。第二幕的批准和拒绝都应返回 200。只有批准能读回「报警已经核对」。
+
+### 第 3 步：处理取消和历史回放
+
+替换 `Core.cancel`。只对非终态任务设置 `cancelled` 并追加事件。此后 `decide` 会用第 2 步的等待状态检查拦住迟到的决定。
+
+```typescript file="../../../../lessons/stage-12/12-9-agent-approval/examples/steps/03/src/index.ts" region="取消任务"
+```
+
+替换 `Core.events`。先查归属和游标。事件序号从 1 开始，数组从 0 开始，所以 `slice(3)` 的首项正是第 4 条。将每个信封写成一帧，用两个换行符结束。
+
+```typescript file="../../../../lessons/stage-12/12-9-agent-approval/examples/steps/03/src/index.ts" region="SSE 历史"
+```
+
+<Command title="验证取消与 SSE 回放" command="node packages/lesson-cli/bin/lesson.mjs test 12.9" />
+
+应通过 **7/8 条**。第三幕应显示 `cancelled` 和迟到的批准返回 409。第二幕的游标 3 之后应显示三条事件，第一条是 `tool.approval_resolved`。
+
+### 第 4 步：在重启时结清未完成任务
+
+替换 `Core.recover`。构造函数已经在打开数据库时调用它。逐条跳过终态，给其余任务接上一条失败事件并保存。更新在同一个事务内提交。
+
+```typescript file="../../../../lessons/stage-12/12-9-agent-approval/solution/src/index.ts" region="重启恢复"
+```
+
+<Command title="验证重启恢复" command="node packages/lesson-cli/bin/lesson.mjs test 12.9" />
+
+应通过 **8/8 条**。第四幕重开数据库后，原本等待审批的任务应是 `failed`，用原游标能读到 `run.failed`。
+
+## 常见错误
+
+### 用原键重试，却收到另一个任务 ID
+
+每次请求都插入新记录。在同一个事务里先用主体和请求键查旧任务，命中后返回它的当前状态。
+
+### 两个主体使用同一个键时得到同一条任务
+
+仅按客户端给出的键查数据库会串数据。查询和唯一约束都要包含可信主体。
+
+### 拒绝后仍然读得到笔记
+
+把工具写入放在审批结果分支之外会让两种决定都产生副作用。模拟工具应只在 `approve` 分支保存笔记，拒绝分支留下 `tool.failed`。
+
+### 取消已成功，迟到的批准仍把任务变成完成
+
+按 `call_id` 查到旧审批记录以后，还要确认任务此时仍是 `waiting_approval`，才能记录首次决定。
+
+### 从游标 3 续传时又收到了第 3 条
+
+把游标当成下一条待发送的序号了。用它表明最后一条已处理事件，只补序号严格大于它的事件。
+
+### 重启后原来完成的任务也变成失败
+
+恢复之前漏了终态判断。只收尾未完成的任务，保留此前的完成结果和最后序号。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="创建已返回 201，但页面没收到响应。用原键和原输入重试时，任务已经进入待审批。页面应该看到什么？"
+  options={['201 和一个新的待审批任务', '200 和原任务的待审批状态', '409 并提示必须换一个请求键', '200 和创建时固定为 queued 的快照']}
+  answer={2}
+  explanation="同一请求键和相同内容命中原任务时，返回的是当前状态。重放首次响应的静态快照会让页面误以为任务还没启动。"
+/>
+
+<Quiz
+  type="single"
+  question="用户拒绝保存笔记，模拟执行器接下来应该产出什么结果？"
+  options={['run.cancelled，并结束所有执行', 'tool.completed，并保存空白笔记', 'run.failed，并标记服务内部错误', 'tool.failed，并让模型继续处理']}
+  answer={4}
+  explanation="拒绝是一次工具调用的结果。模型拿到 tool_rejected 后仍可回复，取消事件才结束整个任务。"
+/>
+
+<Quiz
+  type="single"
+  question="任务有六条事件，面板确认已处理前三条。续传应收到哪些序号？"
+  options={['4、5、6', '3、4、5、6', '1、2、3', '只收到第 6 条']}
+  answer={1}
+  explanation="游标是最后处理过的序号。把它包含进回放会重复应用第 3 条。"
+/>
+
+<Quiz
+  type="single"
+  question="提交工具批准时任务已完成，而且这次调用此前就已记录 approve。Core 应怎样回应？"
+  options={['重新执行工具以验证结果是否一致', '返回 409，因为任务不再等待审批', '返回 200，保留已有决定与事件', '返回 404，让客户端刷新当前会话']}
+  answer={3}
+  explanation="幂等重放的检查在等待状态检查前。同决定重试沿用已有结果，所以已经完成也能返回 200。"
+/>
+
+<Quiz
+  type="single"
+  question="客户端刚拿到 tool.approval_required，随即查询任务。服务需要先做什么才能保证查询能看到待审批状态？"
+  options={['先向所有订阅者发送事件，再更新任务', '一起提交待审批状态与事件，再推送', '只保存事件，等查询时再转换状态', '给每个订阅者各分配一个事件序号']}
+  answer={2}
+  explanation="先提交状态和事件可以保证查询看到这次变化。先推送后写库会让收到事件的客户端读到旧状态。"
+/>
+
+<Quiz
+  type="single"
+  question="服务重启时数据库里有一个已完成任务和一个待审批任务。它们应该怎样显示？"
+  options={['全部变成 failed 并补事件', '全部变回 queued，依次交给执行器', '保留已完成，继续等旧审批', '保留已完成，待审批转为 failed']}
+  answer={4}
+  explanation="Core 恢复的是持久化记录。已有终态保留，未结束的等待会写入带 server_restarted 的失败事件。"
+/>
+
+## 练习
+
+在 `workspace/12.9/src/index.ts` 完成以下 8 条要求。三个命令都在仓库根目录运行。
+
+- 同主体以原键重试返回原任务的最新状态
+- 原键换输入返回冲突，其他主体可用同名键
+- 只有匹配的审批才保存笔记，重复批准不会追加事件
+- 拒绝留下工具失败结果且不保存笔记
+- 取消后只留一个取消终态，迟到的批准不会执行
+- SSE 只回放游标之后的事件，帧序号与信封一致
+- 游标越界返回 400，只有终态已追平时返回 204
+- 重启为未完成任务补一次失败事件并保留已完成记录和请求键
+
+<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.9" />
+<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.9" />
+<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.9 --mine" />
+
+## 小结
+
+任务创建按主体和请求键去重，重放返回原任务的当前状态。工具决定以调用 ID 为准，拒绝保留工具失败，取消结束任务。状态和事件先一起提交，SSE 按最后已处理序号回放。Core 重启时保留原历史，并为未完成任务补上一条终态事件。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: 'SQLite：事务与写入锁', href: 'https://www.sqlite.org/lang_transaction.html' },
+  { title: 'WHATWG HTML：SSE 格式与重连续传', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#server-sent-events' },
+]} />

@@ -1,6 +1,6 @@
 # 全栈 Agent 工程师教程
 
-一套由浅入深的中文图文课程：12 个阶段加 1 组按需补课，共 177 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和总装。
+一套由浅入深的中文图文课程：13 个阶段加 1 组按需补课，共 188 节，从流式 Agent 界面、Node.js、Python、Agent 与 RAG，到部署交付、Rust、Java、Go 和企业智能运营工作台。
 
 每节课都有课文和一份可以在本地运行的代码：你在自己的电脑上改起始代码，用一条命令判题，判题会逐条告诉你哪条要求还没满足。示例默认连接仓库自带的模拟模型，不需要任何密钥。
 
@@ -17,7 +17,7 @@
 | pnpm | 见 `package.json` 的 `packageManager`（目前为 `pnpm@12.29.0`） | 安装依赖、运行命令 |
 | Python | 见各 Python 课程 `pyproject.toml` 的 `requires-python`（目前为 `>=3.12`） | 只有 Python 课程需要 |
 | uv | 当前稳定版 | 只有 Python 课程需要，用来管理课程的虚拟环境 |
-| Rust 与 Cargo | 当前稳定版（课程使用 Rust Edition 2024），用 [rustup](https://www.rust-lang.org/tools/install) 安装 | 第 8 阶段 Rust 与 Tauri、Rust 版 Agent 服务 |
+| Rust 与 Cargo | 当前稳定版（课程使用 Rust Edition 2024），用 [rustup](https://www.rust-lang.org/tools/install) 安装 | 第 8 阶段 Rust 与 Tauri、Rust 版 Agent 服务、第 12 阶段网关和策略边车 |
 | PostgreSQL | 16 或更高 | 只有用到数据库的课程需要（第 2 阶段 2.9 起），三种来源任选其一，见下 |
 | Redis | 7.2 或更高 | 只有用到 Redis 的课程需要（第 2 阶段 2.12 起），三种来源任选其一，见下 |
 
@@ -78,6 +78,16 @@ pnpm lesson test 1.7     # 改完 workspace/1.7 里的代码后判题
 
 完整说明见 [packages/lesson-cli/README.md](packages/lesson-cli/README.md)。
 
+## 运行第 12 阶段的企业智能运营工作台
+
+在仓库根目录安装依赖后，运行下面的命令。首次启动需要用 Cargo 编译网关与策略边车。
+
+```bash
+node projects/stage12/dev.mjs
+```
+
+打开终端显示的工作台链接，试着审批一条差旅核对笔记，再回放这次运行。工作台使用本地模拟模型，本次启动的凭据和数据库仅供本地演练。详见[工作台运行说明](projects/stage12/README.md)。
+
 ## 模拟模型与真实模型
 
 需要模型的示例（如 1.7）由 `pnpm lesson demo` 自动启动模拟模型，结束时自动关闭。也可以单独启动：
@@ -135,6 +145,11 @@ packages/mock-llm/           模拟模型服务
 packages/lesson-kit/         课程判题和示例共用的工具：判类型、假的 Agent 服务、示例页后端、临时的 PostgreSQL 和 Redis
 packages/lesson-kit-py/      Python 课程判题共用的工具：pytest 插件、三段式说明与断言、临时服务、子进程
 projects/agent-core/         Agent 服务规格、契约测试、Node、Python 和 Rust 参考实现
+projects/realtime-gateway/   实时网关规格、契约测试和 Node 参考实现
+projects/edge-gateway/rust/  面向工作台的 Rust 网关
+projects/edge-policy-rust/   策略边车与 Webhook 校验
+projects/stage12/            企业智能运营工作台的 React 主应用、BFF 和联调脚本
+packages/contracts/          第 12 阶段共享的 API、事件与错误契约
 scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
 docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范
 ```

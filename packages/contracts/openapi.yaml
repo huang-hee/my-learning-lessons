@@ -2,8 +2,16 @@ openapi: 3.1.0
 info:
   title: Stage 12 Edge API
   version: '1'
+  description: |
+    工作台通过 Rust Edge 调用 HTTP 接口和建立 WebSocket 连接。
+    配置 BFF 后，Edge 才注册工作区、会话、运行、换票和 WebSocket 路由。
+    未注册的路径返回 404，已注册的路径使用不支持的方法时返回 405。受保护的路径先鉴权。
+    Edge 接受可选的 X-Request-Id 和 traceparent。未提供有效的 X-Request-Id 时由 Edge 生成。
+    业务请求体上限为 Edge 的 1 MiB 和 BFF 解析 JSON 时的 64 KiB。
 servers:
   - url: http://127.0.0.1:4070
+security:
+  - bearerAuth: []
 paths:
   /healthz:
     get:
@@ -13,8 +21,9 @@ paths:
       responses:
         '200':
           description: Edge 进程可响应
-          headers:
+          headers: &correlationHeaders
             X-Request-Id: { $ref: '#/components/headers/RequestId' }
+            traceparent: { $ref: '#/components/headers/Traceparent' }
           content:
             application/json:
               schema:
@@ -23,13 +32,34 @@ paths:
                 properties:
                   status: { const: ok }
                 additionalProperties: false
+  /v1/edge-context:
+    get:
+      operationId: getEdgeContext
+      summary: 查看 Bearer 凭据对应的 Edge 身份
+      description: 返回 Edge 自检接口的身份字段。工作台所用的公共请求上下文可通过运行预览接口查看。
+      responses:
+        '200':
+          description: Edge 身份
+          headers: *correlationHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subject, tenant_id, scopes, method, request_id]
+                properties:
+                  subject: { type: string }
+                  tenant_id: { type: string }
+                  scopes: { type: array, items: { type: string } }
+                  method: { type: string, enum: [api_key, oidc] }
+                  request_id: { type: string }
+                  traceparent: { type: string }
+                additionalProperties: false
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/runs/preview:
     get:
       operationId: getRunPreview
       summary: 返回通过鉴权和策略检查的请求上下文
       description: 需要 runs:read 权限。预览只返回上下文。
-      security:
-        - bearerAuth: []
       parameters:
         - name: X-Request-Id
           in: header
@@ -40,78 +70,573 @@ paths:
       responses:
         '200':
           description: 已鉴权的请求上下文
-          headers:
-            X-Request-Id: { $ref: '#/components/headers/RequestId' }
+          headers: *correlationHeaders
           content:
             application/json:
               schema: { $ref: './src/schemas/request-context.schema.json' }
-        '400':
-          $ref: '#/components/responses/InvalidMetadata'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '413':
-          $ref: '#/components/responses/ContentTooLarge'
-        '429':
-          $ref: '#/components/responses/RateLimited'
+        '400': { $ref: '#/components/responses/InvalidMetadata' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/workspaces:
+    get:
+      operationId: listWorkspaces
+      summary: 查看当前身份的工作区
+      description: 需要 runs:read 权限。每个租户内的每个主体有一个工作区，默认名称为「运营中心」。
+      responses:
+        '200':
+          description: 当前主体的工作区
+          headers: &businessHeaders
+            X-Request-Id: { $ref: '#/components/headers/RequestId' }
+            traceparent: { $ref: '#/components/headers/Traceparent' }
+            Cache-Control:
+              required: true
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [workspaces]
+                properties:
+                  workspaces:
+                    type: array
+                    items: { $ref: '#/components/schemas/Workspace' }
+                additionalProperties: false
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/sessions:
+    get:
+      operationId: listSessions
+      summary: 列出工作区内的会话
+      description: 需要 runs:read 权限。会话按创建顺序返回。
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          description: 当前主体的工作区 ID，只出现一次。
+          schema: { $ref: '#/components/schemas/ResourceId' }
+      responses:
+        '200':
+          description: 工作区的会话
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items: { $ref: '#/components/schemas/Session' }
+                additionalProperties: false
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+    post:
+      operationId: createSession
+      summary: 在工作区创建会话
+      description: 需要 runs:write 权限。标题保存时去掉首尾空白。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspaceId, title]
+              properties:
+                workspaceId: { $ref: '#/components/schemas/ResourceId' }
+                title: { type: string, minLength: 1, maxLength: 200, pattern: '\S' }
+      responses:
+        '201':
+          description: 新建的会话
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session]
+                properties:
+                  session: { $ref: '#/components/schemas/Session' }
+                additionalProperties: false
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/runs:
+    get:
+      operationId: listRuns
+      summary: 列出会话中的运行
+      description: 需要 runs:read 权限。运行按创建顺序返回。
+      parameters:
+        - name: sessionId
+          in: query
+          required: true
+          description: 当前主体的会话 ID，只出现一次。
+          schema: { $ref: '#/components/schemas/ResourceId' }
+      responses:
+        '200':
+          description: 会话的运行列表
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runs]
+                properties:
+                  runs:
+                    type: array
+                    items: { $ref: '#/components/schemas/Run' }
+                additionalProperties: false
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+    post:
+      operationId: createRun
+      summary: 发起运行或重放已确认的创建请求
+      description: |
+        需要 runs:write 权限。键在租户和主体内独立使用。
+        用同一个键、同一个 sessionId 和完全相同的 input 重试。已创建的运行通过 200 返回。
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: 调用方生成的键，只出现一次。只能使用 ASCII 32–126 的字符，至少有一个可见字符。
+          schema: { type: string, minLength: 1, maxLength: 255, pattern: '^[ -~]*[!-~][ -~]*$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sessionId, input]
+              properties:
+                sessionId: { $ref: '#/components/schemas/ResourceId' }
+                input: { type: string, minLength: 1, maxLength: 8000, pattern: '\S' }
+      responses:
+        '200':
+          description: 幂等重放，返回已有运行
+          headers: *businessHeaders
+          content: &runContent
+            application/json:
+              schema: { $ref: '#/components/schemas/RunResponse' }
+        '201':
+          description: 新建的运行
+          headers: *businessHeaders
+          content: *runContent
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409':
+          description: |
+            同一主体复用键但改了会话或输入时返回 idempotency_conflict。
+            同一会话仍有结果待确认的创建请求时返回 invalid_request，
+            details.reason 为 run_creation_pending，使用原请求的键重试。
+            上游会话已有未结束的运行时返回 invalid_request，details.upstreamCode 为 session_busy。
+          headers: *correlationHeaders
+          content: &errorContent
+            application/json:
+              schema: { $ref: './src/schemas/error-response.schema.json' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/runs/{runId}:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    get:
+      operationId: getRun
+      summary: 读取运行详情
+      description: 需要 runs:read 权限。
+      responses:
+        '200':
+          description: 运行记录
+          headers: *businessHeaders
+          content: *runContent
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/runs/{runId}/events:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    get:
+      operationId: listRunEvents
+      summary: 读取一页已记录的运行事件
+      description: |
+        需要 runs:read 权限。只返回 seq 大于 after 的事件，按 seq 升序，每次最多 200 条。
+        用实际收到的最后一条 seq 读取下一页。当前没有更新时返回空数组，运行仍可能产生新事件。
+        该接口返回有限的 JSON 响应。
+      parameters:
+        - name: after
+          in: query
+          description: 已处理的最后一条事件序号。查询参数使用十进制数字，只出现一次。省略时从 0 开始。
+          schema:
+            $ref: '#/components/schemas/NonnegativeSequence'
+            default: 0
+      responses:
+        '200':
+          description: 一页运行事件
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    maxItems: 200
+                    items: { $ref: './src/schemas/event-envelope.schema.json' }
+                additionalProperties: false
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/runs/{runId}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    post:
+      operationId: cancelRun
+      summary: 取消运行
+      description: 需要 runs:write 权限。已经结束的运行返回当前记录。
+      requestBody: { $ref: '#/components/requestBodies/OptionalObject' }
+      responses:
+        '200':
+          description: 取消后的运行或已经结束的运行
+          headers: *businessHeaders
+          content: *runContent
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/runs/{runId}/approvals/{callId}:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+      - name: callId
+        in: path
+        required: true
+        description: 待审批事件 data.call_id 的值。
+        schema: { $ref: '#/components/schemas/ResourceId' }
+    post:
+      operationId: decideApproval
+      summary: 批准或拒绝工具调用
+      description: 需要 approvals:write 权限。重复提交相同决定返回当前运行。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [approve, reject] }
+      responses:
+        '200':
+          description: 提交决定后的运行
+          headers: *businessHeaders
+          content: *runContent
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409':
+          description: |
+            返回 invalid_request。当工具调用已有不同决定时，
+            details.upstreamCode 为 approval_conflict。运行没有在等待该调用时为 run_not_waiting_approval。
+          headers: *correlationHeaders
+          content: *errorContent
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/tickets:
+    post:
+      operationId: issueTicket
+      summary: 为当前身份换取一次性 WebSocket 票据
+      description: 需要 runs:read 权限。默认有效期为 30 秒，以响应中的 expires_at 为准。
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      requestBody: { $ref: '#/components/requestBodies/OptionalObject' }
+      responses:
+        '201':
+          description: 一次性票据
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema:
+                { $ref: '../../projects/realtime-gateway/spec/schemas/ticket-response.schema.json' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/PolicyRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
         '503':
-          $ref: '#/components/responses/Unavailable'
-        '504':
-          $ref: '#/components/responses/Timeout'
+          description: Edge 的策略服务、BFF 不可用或票据服务容量已满（upstream_unavailable）
+          headers: *correlationHeaders
+          content: *errorContent
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/ws:
+    get:
+      operationId: connectRealtime
+      summary: 通过票据升级为 WebSocket
+      description: |
+        使用带 ticket 查询参数的 HTTP/1.1 WebSocket 握手。客户端发送 Upgrade、Connection、
+        Sec-WebSocket-Version（13）和 Sec-WebSocket-Key，且不发送请求体。浏览器的 WebSocket 对象自动设置握手头。
+        Origin 必须与换票时一致。握手成功后票据即用完，重连需要重新换票。
+        升级后发送 JSON 文本帧。订阅 run:<runId> 或 session:<sessionId>，用 last_seq 恢复订阅。
+        服务端 event 帧携带 event、seq、at、data。每次订阅都会检查身份权限及资源归属。
+        订阅已授权的空会话时使用 last_seq=0，BFF 立即返回 subscribed。非零游标返回 error 帧，
+        code 为 invalid_cursor。空会话建立上游映射后继续使用原订阅，subscribed 只发送一次。
+        帧字段见 Realtime Gateway 的 client-message.schema.json 和 server-message.schema.json。
+      security:
+        - websocketTicket: []
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      responses:
+        '101':
+          description: 已升级为 WebSocket
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/RequestId' }
+            traceparent: { $ref: '#/components/headers/Traceparent' }
+            Upgrade:
+              required: true
+              schema: { type: string, example: websocket }
+            Connection:
+              required: true
+              schema: { type: string, example: Upgrade }
+            Sec-WebSocket-Accept:
+              required: true
+              schema: { type: string }
+            Sec-WebSocket-Protocol:
+              schema: { type: string }
+            Sec-WebSocket-Extensions:
+              schema: { type: string }
+        '400':
+          description: WebSocket 握手头、请求体或 Origin 无效（invalid_request）
+          headers: *correlationHeaders
+          content: *errorContent
+        '401':
+          description: 票据缺失、无效、过期或已经使用，或 Edge 与 BFF 的内部凭据配置不一致（unauthorized）
+          headers: &unauthorizedHeaders
+            X-Request-Id: { $ref: '#/components/headers/RequestId' }
+            traceparent: { $ref: '#/components/headers/Traceparent' }
+            WWW-Authenticate: { $ref: '#/components/headers/BearerChallenge' }
+          content: *errorContent
+        '403':
+          description: Origin 不在允许列表内，或与换票时不同（forbidden）
+          headers: *correlationHeaders
+          content: *errorContent
+        '503':
+          description: BFF 不可用、正在停止或连接数已满（upstream_unavailable）
+          headers: *correlationHeaders
+          content: *errorContent
+        '504': { $ref: '#/components/responses/Timeout' }
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       description: Authorization 请求头可携带 API Key 或 JWT。
+    websocketTicket:
+      type: apiKey
+      in: query
+      name: ticket
+      description: 通过 POST /v1/tickets 获取的一次性票据。
+  parameters:
+    RunId:
+      name: runId
+      in: path
+      required: true
+      description: 创建运行时返回的 run.id。
+      schema: { $ref: '#/components/schemas/ResourceId' }
+    Origin:
+      name: Origin
+      in: header
+      description: 浏览器发送的来源。非浏览器客户端可在换票和握手时同时省略。
+      schema: { type: string }
+  requestBodies:
+    OptionalObject:
+      description: 可发送空的 JSON 对象或省略请求体。对象中的额外字段会被忽略。
+      content:
+        application/json:
+          schema: { type: object }
+          example: {}
   headers:
     RequestId:
-      description: 此次请求的关联 ID，与响应体中的 requestId 一致（如响应体有此字段）。
+      description: Edge 为本次请求分配或透传的关联 ID。
       required: true
       schema: { type: string, minLength: 1, maxLength: 128 }
+    Traceparent:
+      description: 请求携带有效的 traceparent 时由 Edge 透传。
+      schema: { type: string, minLength: 1, maxLength: 512 }
+    RetryAfter:
+      description: 距离可重试的等待秒数。策略限流时返回。
+      schema: { type: integer, minimum: 0 }
+    BearerChallenge:
+      required: true
+      schema: { type: string, const: Bearer }
   responses:
     InvalidMetadata:
       description: Origin 或 Content-Length 请求头无效（invalid_request）
-      headers:
-        X-Request-Id: { $ref: '#/components/headers/RequestId' }
-      content: &errorContent
-        application/json:
-          schema: { $ref: './src/schemas/error-response.schema.json' }
+      headers: *correlationHeaders
+      content: *errorContent
+    InvalidRequest:
+      description: 路径、请求头、查询参数或请求体无效（invalid_request）。BFF 字段校验失败时，details.field 指出字段。
+      headers: *correlationHeaders
+      content: *errorContent
     Unauthorized:
-      description: 缺少或无效的 Bearer 凭据（unauthorized）
-      headers:
-        X-Request-Id: { $ref: '#/components/headers/RequestId' }
-        WWW-Authenticate:
-          required: true
-          schema: { type: string, example: Bearer }
+      description: 缺少或无效的 Bearer 凭据，或 Edge 与 BFF 的内部鉴权失败（unauthorized）
+      headers: *unauthorizedHeaders
       content: *errorContent
     Forbidden:
-      description: 策略拒绝，例如缺少权限或请求来源不在白名单内（policy_denied）
-      headers:
-        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+      description: 策略拒绝（policy_denied），或者 BFF 拒绝权限或来源（forbidden）
+      headers: *correlationHeaders
+      content: *errorContent
+    NotFound:
+      description: 资源不存在或不属于当前身份（not_found）
+      headers: *correlationHeaders
+      content: *errorContent
+    RequestTimeout:
+      description: Edge 读取请求体超过 5 秒（timeout）
+      headers: *correlationHeaders
       content: *errorContent
     ContentTooLarge:
-      description: 声明的请求体长度超过限制（invalid_request）
-      headers:
-        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+      description: 声明的请求体长度超出策略限制，或实际请求体超出服务限制（invalid_request）
+      headers: *correlationHeaders
       content: *errorContent
-    RateLimited:
-      description: 请求频率超限（rate_limited）
+    PolicyRateLimited:
+      description: 超出 Edge 的策略配额（rate_limited）
       headers:
         X-Request-Id: { $ref: '#/components/headers/RequestId' }
+        traceparent: { $ref: '#/components/headers/Traceparent' }
         Retry-After:
-          description: 距离可重试的等待秒数
           required: true
           schema: { type: integer, minimum: 0 }
       content: *errorContent
-    Unavailable:
-      description: 策略服务或上游暂不可用（upstream_unavailable）
+    RunRateLimited:
+      description: 超出 Edge 的策略配额，或上游任务接口返回限流（rate_limited）。后者没有 Retry-After。
       headers:
         X-Request-Id: { $ref: '#/components/headers/RequestId' }
+        traceparent: { $ref: '#/components/headers/Traceparent' }
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content: *errorContent
+    InternalError:
+      description: BFF 内部处理失败（internal_error）
+      headers: *correlationHeaders
+      content: *errorContent
+    BadUpstream:
+      description: BFF 无法读取任务服务的有效响应（upstream_unavailable）
+      headers: *correlationHeaders
+      content: *errorContent
+    Unavailable:
+      description: 策略服务或 BFF 暂不可用，或 BFF 响应超过 Edge 的 8 MiB 转发上限（upstream_unavailable）
+      headers: *correlationHeaders
       content: *errorContent
     Timeout:
-      description: 等待上游超过时限（timeout）
-      headers:
-        X-Request-Id: { $ref: '#/components/headers/RequestId' }
+      description: 等待策略服务、BFF 或任务服务超过时限（timeout）
+      headers: *correlationHeaders
       content: *errorContent
+  schemas:
+    ResourceId:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,128}$'
+    NonnegativeSequence:
+      type: integer
+      minimum: 0
+      maximum: 9007199254740991
+    Workspace:
+      type: object
+      required: [id, name]
+      properties:
+        id: { $ref: '#/components/schemas/ResourceId' }
+        name: { type: string }
+      additionalProperties: false
+    Session:
+      type: object
+      required: [id, workspaceId, title, createdAt]
+      properties:
+        id: { $ref: '#/components/schemas/ResourceId' }
+        workspaceId: { $ref: '#/components/schemas/ResourceId' }
+        title: { type: string, minLength: 1, maxLength: 200 }
+        createdAt: { type: string, format: date-time }
+      additionalProperties: false
+    Run:
+      type: object
+      required: [id, sessionId, input, status, createdAt, lastSeq]
+      properties:
+        id: { $ref: '#/components/schemas/ResourceId' }
+        sessionId: { $ref: '#/components/schemas/ResourceId' }
+        input: { type: string, minLength: 1, maxLength: 8000 }
+        status:
+          type: string
+          enum: [queued, running, waiting_approval, completed, failed, cancelled]
+        createdAt: { type: string, format: date-time }
+        lastSeq: { $ref: '#/components/schemas/NonnegativeSequence' }
+      additionalProperties: false
+    RunResponse:
+      type: object
+      required: [run]
+      properties:
+        run: { $ref: '#/components/schemas/Run' }
+      additionalProperties: false

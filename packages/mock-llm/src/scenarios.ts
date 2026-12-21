@@ -106,6 +106,11 @@ const SAVE_NOTE: PlannedToolCall = {
   arguments: JSON.stringify({ title: '购物清单', content: '牛奶、鸡蛋、面包' }),
 };
 
+const TRAVEL_NOTE_TITLE = '上海差旅费用核对';
+const TRAVEL_NOTE_CONTENT =
+  '上海住宿 680 元/晚，上限 650 元/晚，超出 30 元，需补充超标说明。\n' +
+  '依据：《差旅管理办法》第 4.2 条（示例资料）。';
+
 function describeResult(result: ToolResult | undefined): string {
   if (result === undefined) return '没有收到工具结果';
   if (result.isError) return '工具执行失败';
@@ -202,6 +207,31 @@ const scenarioList: Scenario[] = [
     reply: ({ step, toolResults }) => {
       if (step === 1) return toolCalls(SAVE_NOTE);
       return text(toolResults[0]?.isError === false ? '已保存' : '已取消保存');
+    },
+  },
+  {
+    name: 'travel-note',
+    description: '请求保存上海差旅核对笔记，收到工具结果后回复保存状态',
+    reply: ({ step, toolResults }) => {
+      if (step === 1) {
+        return toolCalls({
+          name: 'save_note',
+          arguments: JSON.stringify({ title: TRAVEL_NOTE_TITLE, content: TRAVEL_NOTE_CONTENT }),
+        });
+      }
+
+      const result = resultOf(toolResults, 1, 0);
+      const noteId = result?.value?.note_id;
+      if (result?.isError === false && typeof noteId === 'string' && noteId.trim()) {
+        return text(`已保存笔记「${TRAVEL_NOTE_TITLE}」。\n\n${TRAVEL_NOTE_CONTENT}`);
+      }
+
+      const error = result?.value?.error;
+      if (typeof error === 'object' && error !== null && 'code' in error) {
+        if (error.code === 'tool_rejected')
+          return text(`审批已拒绝，未保存「${TRAVEL_NOTE_TITLE}」。`);
+      }
+      return text(`未能确认「${TRAVEL_NOTE_TITLE}」已保存。`);
     },
   },
   {

@@ -1,0 +1,467 @@
+import type { Stage12EventEnvelope, Stage12RequestContext } from '@mll/contracts';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AgentError, MAX_EVENT_BATCH_SIZE, type AgentClient, type AgentRun } from '../src/agent.ts';
+import { createBffApp } from '../src/app.ts';
+import type { Run, Session } from '../src/store.ts';
+
+const identity: Stage12RequestContext = {
+  requestId: 'request-1',
+  tenantId: 'tenant-1',
+  subjectId: 'subject-1',
+  scopes: ['runs:read', 'runs:write', 'approvals:write'],
+};
+const cleanup: Array<() => Promise<void>> = [];
+const authToken = 'unit-test-internal-credential';
+
+afterEach(async () => {
+  for (const finish of cleanup.splice(0).reverse()) await finish();
+});
+
+function fixtures() {
+  let next = 0;
+  const runs = new Map<string, AgentRun>();
+  function getRun(id: string): AgentRun {
+    const run = runs.get(id);
+    if (!run) throw new Error('运行不存在于上游测试替身');
+    return run;
+  }
+
+  const agent = {
+    createRun: vi.fn<AgentClient['createRun']>(({ upstreamSessionId }) => {
+      const id = ++next;
+      const run = {
+        id: `run-${id}`,
+        upstreamSessionId: upstreamSessionId ?? `session-${id}`,
+        status: 'queued' as const,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastSeq: 0,
+        created: true,
+      };
+      runs.set(run.id, run);
+      return Promise.resolve(run);
+    }),
+    getRun: vi.fn<AgentClient['getRun']>((id) => Promise.resolve(getRun(id))),
+    cancelRun: vi.fn<AgentClient['cancelRun']>((id) => {
+      const run = { ...getRun(id), status: 'cancelled' as const, lastSeq: 2 };
+      runs.set(id, run);
+      return Promise.resolve(run);
+    }),
+    decideApproval: vi.fn<AgentClient['decideApproval']>((id) => {
+      const run = { ...getRun(id), status: 'running' as const, lastSeq: 2 };
+      runs.set(run.id, run);
+      return Promise.resolve(run);
+    }),
+    readEvents: vi.fn<AgentClient['readEvents']>(() => Promise.resolve([])),
+  };
+  return { agent };
+}
+
+async function start(client: AgentClient, path = ':memory:') {
+  const app = createBffApp({
+    databasePath: path,
+    internalToken: authToken,
+    agent: client,
+    realtimeUrl: 'http://127.0.0.1:1',
+    apiKey: 'unit-test-upstream-key',
+    allowedOrigins: ['http://localhost:5178'],
+  });
+  const { server } = app;
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('测试服务未绑定端口');
+  let stopped = false;
+  const close = async () => {
+    if (stopped) return;
+    stopped = true;
+    await app.close();
+  };
+  cleanup.push(close);
+  const base = `http://127.0.0.1:${address.port}`;
+  return {
+    close,
+    request(
+      url: string,
+      options: {
+        context?: Stage12RequestContext;
+        method?: string;
+        body?: unknown;
+        key?: string;
+        headers?: Record<string, string>;
+      } = {},
+    ) {
+      const context = options.context ?? identity;
+      return fetch(`${base}${url}`, {
+        method: options.method,
+        headers: {
+          'x-edge-context': Buffer.from(JSON.stringify(context)).toString('base64url'),
+          'x-edge-token': authToken,
+          ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(options.key === undefined ? {} : { 'idempotency-key': options.key }),
+          ...options.headers,
+        },
+        ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+      });
+    },
+  };
+}
+
+type Bff = Awaited<ReturnType<typeof start>>;
+
+async function workspace(bff: Bff, context = identity): Promise<string> {
+  const response = await bff.request('/v1/workspaces', { context });
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as { workspaces: Array<{ id: string; name: string }> };
+  expect(body.workspaces).toHaveLength(1);
+  expect(body.workspaces[0]?.name).toBe('运营中心');
+  expect(body.workspaces[0]?.id).toBeTypeOf('string');
+  return body.workspaces[0]!.id;
+}
+
+async function session(bff: Bff, context = identity): Promise<Session> {
+  const workspaceId = await workspace(bff, context);
+  const response = await bff.request('/v1/sessions', {
+    context,
+    method: 'POST',
+    body: { workspaceId, title: '运营会话' },
+  });
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { session: Session }).session;
+}
+
+function requestRun(bff: Bff, sessionId: string, input: string, key: string, context = identity) {
+  return bff.request('/v1/runs', { context, method: 'POST', body: { sessionId, input }, key });
+}
+
+async function bodyRun(response: Response): Promise<Run> {
+  return ((await response.json()) as { run: Run }).run;
+}
+
+async function databasePath(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), 'stage12-bff-'));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  return join(directory, 'bff.db');
+}
+
+describe('Stage 12 BFF HTTP 入口', () => {
+  it('先检查 Edge 凭据和 scope，再定位资源', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    const missingToken = await bff.request('/v1/workspaces', {
+      headers: { 'x-edge-token': '' },
+    });
+    expect(missingToken.status).toBe(401);
+    expect(await missingToken.json()).toMatchObject({
+      error: { code: 'unauthorized', retryable: false },
+    });
+    const malformedContext = await bff.request('/v1/workspaces', {
+      headers: { 'x-edge-context': '!!!' },
+    });
+    expect(malformedContext.status).toBe(401);
+
+    const readOnly = { ...identity, scopes: ['runs:read'] };
+    const denied = await requestRun(bff, own.id, '汇总', 'read-only', readOnly);
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({
+      error: { code: 'forbidden', requestId: identity.requestId },
+    });
+    const missingKey = await bff.request('/v1/runs', {
+      method: 'POST',
+      body: { sessionId: own.id, input: '汇总' },
+    });
+    expect(missingKey.status).toBe(400);
+    expect(agent.createRun).not.toHaveBeenCalled();
+  });
+
+  it('创建运行的幂等键支持带空格的可见 ASCII，长度为 1 至 255', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+
+    for (const key of ['', '   ', 'a\tb', 'café', 'x'.repeat(256)]) {
+      const rejected = await requestRun(bff, own.id, '汇总', key);
+      expect(rejected.status, JSON.stringify(key)).toBe(400);
+      expect(await rejected.json()).toMatchObject({
+        error: { code: 'invalid_request', details: { field: 'Idempotency-Key' } },
+      });
+    }
+    expect(agent.createRun).not.toHaveBeenCalled();
+
+    for (const key of ['x', `! ${'x'.repeat(252)}~`]) {
+      const created = await requestRun(bff, own.id, '汇总', key, {
+        ...identity,
+        idempotencyKey: key,
+      });
+      expect(created.status).toBe(201);
+      expect(agent.createRun.mock.lastCall?.[0].idempotencyKey).toBe(key);
+    }
+  });
+
+  it('按租户与主体验证工作区、会话、运行和写操作的归属', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    const created = await bodyRun(await requestRun(bff, own.id, '任务一', 'shared-key'));
+
+    for (const context of [
+      { ...identity, tenantId: 'tenant-2' },
+      { ...identity, subjectId: 'subject-2' },
+    ]) {
+      const other = await session(bff, context);
+      expect(other.workspaceId).not.toBe(own.workspaceId);
+      for (const url of [
+        `/v1/sessions?workspaceId=${own.workspaceId}`,
+        `/v1/runs?sessionId=${own.id}`,
+        `/v1/runs/${created.id}`,
+        `/v1/runs/${created.id}/events`,
+      ]) {
+        expect((await bff.request(url, { context })).status).toBe(404);
+      }
+      for (const [suffix, body] of [
+        ['cancel', {}],
+        ['approvals/call-1', { decision: 'approve' }],
+      ] as const) {
+        expect(
+          (
+            await bff.request(`/v1/runs/${created.id}/${suffix}`, {
+              context,
+              method: 'POST',
+              body,
+            })
+          ).status,
+        ).toBe(404);
+      }
+      const crossCreate = await requestRun(bff, own.id, '任务一', 'shared-key', context);
+      expect(crossCreate.status).toBe(404);
+      const theirRun = await requestRun(bff, other.id, '任务一', 'shared-key', context);
+      expect(theirRun.status).toBe(201);
+      expect((await bodyRun(theirRun)).id).not.toBe(created.id);
+    }
+    expect(agent.createRun).toHaveBeenCalledTimes(3);
+    expect(agent.getRun).not.toHaveBeenCalled();
+    expect(agent.cancelRun).not.toHaveBeenCalled();
+    expect(agent.decideApproval).not.toHaveBeenCalled();
+  });
+
+  it('并发提交相同键只向上游发一次，后续任务复用已绑定的上游会话', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    const responses = await Promise.all(
+      Array.from({ length: 6 }, () => requestRun(bff, own.id, '任务一', 'retry')),
+    );
+    expect(responses.map(({ status }) => status).sort()).toEqual([200, 200, 200, 200, 200, 201]);
+    const runs = await Promise.all(responses.map(bodyRun));
+    expect(new Set(runs.map(({ id }) => id))).toEqual(new Set(['run-1']));
+    expect(runs[0]).toEqual({
+      id: 'run-1',
+      sessionId: own.id,
+      input: '任务一',
+      status: 'queued',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      lastSeq: 0,
+    });
+    expect(agent.createRun).toHaveBeenCalledTimes(1);
+    const changed = await requestRun(bff, own.id, '任务二', 'retry');
+    expect(changed.status).toBe(409);
+    expect(await changed.json()).toMatchObject({ error: { code: 'idempotency_conflict' } });
+
+    const other = await session(bff);
+    expect((await requestRun(bff, other.id, '任务一', 'retry')).status).toBe(409);
+
+    expect((await requestRun(bff, own.id, '任务二', 'next')).status).toBe(201);
+    expect(agent.createRun).toHaveBeenLastCalledWith(
+      expect.objectContaining({ upstreamSessionId: 'session-1' }),
+    );
+    const listing = await bff.request(`/v1/runs?sessionId=${own.id}`);
+    expect(await listing.json()).toMatchObject({ runs: [{ id: 'run-1' }, { id: 'run-2' }] });
+  });
+
+  it('上游响应丢失后保留创建意向，重启可用原键恢复并继续已有会话', async () => {
+    const { agent } = fixtures();
+    const path = await databasePath();
+    const bff = await start(agent, path);
+    const own = await session(bff);
+    agent.createRun.mockRejectedValueOnce(new AgentError(504, 'timeout', '任务服务响应超时', true));
+
+    const timedOut = await requestRun(bff, own.id, '待确认任务', 'original');
+    expect(timedOut.status).toBe(504);
+    expect(await timedOut.json()).toMatchObject({ error: { code: 'timeout', retryable: true } });
+    await bff.close();
+
+    const resumed = await start(agent, path);
+    expect(await workspace(resumed)).toBe(own.workspaceId);
+    const list = await resumed.request(`/v1/sessions?workspaceId=${own.workspaceId}`);
+    expect(await list.json()).toEqual({ sessions: [own] });
+    const anotherKey = await requestRun(resumed, own.id, '新任务', 'next');
+    expect(anotherKey.status).toBe(409);
+    expect(agent.createRun).toHaveBeenCalledTimes(1);
+    agent.createRun.mockResolvedValueOnce({
+      id: 'run-previous',
+      upstreamSessionId: 'session-previous',
+      status: 'completed',
+      createdAt: new Date().toISOString(),
+      lastSeq: 1,
+      created: false,
+    });
+    const replay = await requestRun(resumed, own.id, '待确认任务', 'original', {
+      ...identity,
+      requestId: 'retry',
+    });
+    expect(replay.status).toBe(200);
+    expect((await bodyRun(replay)).id).toBe('run-previous');
+    expect(agent.createRun.mock.lastCall?.[0]).toMatchObject({
+      context: { requestId: identity.requestId },
+      idempotencyKey: 'original',
+    });
+    expect((await requestRun(resumed, own.id, '新任务', 'next')).status).toBe(201);
+    expect(agent.createRun).toHaveBeenLastCalledWith(
+      expect.objectContaining({ upstreamSessionId: 'session-previous' }),
+    );
+  });
+
+  it('同键重放返回当前运行状态，并保存已取得的终态', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    const initial = await requestRun(bff, own.id, '门店销售汇总', 'same-key');
+    expect(initial.status).toBe(201);
+    const run = await bodyRun(initial);
+    expect(run.status).toBe('queued');
+    expect(agent.getRun).not.toHaveBeenCalled();
+    agent.getRun.mockResolvedValueOnce({
+      id: run.id,
+      upstreamSessionId: 'session-1',
+      status: 'completed',
+      createdAt: run.createdAt,
+      lastSeq: 8,
+    });
+
+    const replay = await requestRun(bff, own.id, run.input, 'same-key');
+    expect(replay.status).toBe(200);
+    expect(await bodyRun(replay)).toEqual({ ...run, status: 'completed', lastSeq: 8 });
+    expect(agent.getRun).toHaveBeenCalledExactlyOnceWith(run.id);
+    expect(agent.createRun).toHaveBeenCalledTimes(1);
+
+    const again = await requestRun(bff, own.id, run.input, 'same-key');
+    expect(again.status).toBe(200);
+    expect(await bodyRun(again)).toEqual({ ...run, status: 'completed', lastSeq: 8 });
+    expect(agent.getRun).toHaveBeenCalledTimes(1);
+  });
+
+  it('允许审批人提交决定，映射上游冲突，并保护取消后的状态', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    const created = await bodyRun(await requestRun(bff, own.id, '任务', 'new'));
+    const approvals = `/v1/runs/${created.id}/approvals/call-1`;
+    const readOnly = { ...identity, scopes: ['runs:read'] };
+    const approver = { ...identity, scopes: ['approvals:write'] };
+    const writeOnly = { ...identity, scopes: ['runs:write'] };
+
+    expect(
+      (
+        await bff.request(approvals, {
+          context: readOnly,
+          method: 'POST',
+          body: { decision: 'approve' },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await bff.request(approvals, {
+          context: approver,
+          method: 'POST',
+          body: { decision: 'wrong' },
+        })
+      ).status,
+    ).toBe(400);
+    const approved = await bff.request(approvals, {
+      context: approver,
+      method: 'POST',
+      body: { decision: 'approve' },
+    });
+    expect((await bodyRun(approved)).status).toBe('running');
+    expect(agent.decideApproval).toHaveBeenCalledExactlyOnceWith(created.id, 'call-1', 'approve');
+
+    agent.decideApproval.mockRejectedValueOnce(
+      new AgentError(409, 'invalid_request', '工具调用已经确认', false, {
+        upstreamCode: 'approval_conflict',
+      }),
+    );
+    const conflict = await bff.request(approvals, {
+      context: approver,
+      method: 'POST',
+      body: { decision: 'reject' },
+    });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({
+      error: {
+        code: 'invalid_request',
+        requestId: identity.requestId,
+        details: { upstreamCode: 'approval_conflict' },
+      },
+    });
+
+    const cancelPath = `/v1/runs/${created.id}/cancel`;
+    expect((await bff.request(cancelPath, { context: readOnly, method: 'POST' })).status).toBe(403);
+    expect(
+      (
+        await bodyRun(
+          await bff.request(cancelPath, { context: writeOnly, method: 'POST', body: {} }),
+        )
+      ).status,
+    ).toBe('cancelled');
+    expect((await bodyRun(await bff.request(`/v1/runs/${created.id}`))).status).toBe('cancelled');
+  });
+
+  it('分页归档事件，同一运行的事件保存创建请求 ID 并可在重启后补读', async () => {
+    const { agent } = fixtures();
+    const path = await databasePath();
+    const bff = await start(agent, path);
+    const own = await session(bff);
+    const run = await bodyRun(await requestRun(bff, own.id, '归档任务', 'event-key'));
+    const count = MAX_EVENT_BATCH_SIZE + 1;
+    const source = Array.from({ length: count }, (_, index): Stage12EventEnvelope => ({
+      version: 1,
+      eventId: `${run.id}:${index + 1}`,
+      eventType: index === count - 1 ? 'run.completed' : 'assistant.delta',
+      seq: index + 1,
+      occurredAt: '2026-01-01T00:00:00.000Z',
+      requestId: identity.requestId,
+      runId: run.id,
+      tenantId: identity.tenantId,
+      data: { content: String(index) },
+    }));
+    agent.readEvents.mockImplementation((_, after) =>
+      Promise.resolve(source.slice(after, after + MAX_EVENT_BATCH_SIZE)),
+    );
+    const url = `/v1/runs/${run.id}/events`;
+    const reader = { ...identity, requestId: 'request-2' };
+    expect(await (await bff.request(`${url}?after=200`, { context: reader })).json()).toEqual({
+      events: source.slice(200),
+    });
+    expect(await (await bff.request(url, { context: reader })).json()).toEqual({
+      events: source.slice(0, 200),
+    });
+    expect(agent.readEvents).toHaveBeenLastCalledWith(
+      run.id,
+      0,
+      expect.objectContaining({ requestId: identity.requestId }),
+    );
+    expect((await bff.request(`${url}?after=1&after=0`)).status).toBe(400);
+    await bff.close();
+
+    const resumed = await start(agent, path);
+    expect(await (await resumed.request(`${url}?after=199`)).json()).toEqual({
+      events: source.slice(199),
+    });
+    expect(await (await resumed.request(`${url}?after=201`)).json()).toEqual({ events: [] });
+    expect((await bodyRun(await resumed.request(`/v1/runs/${run.id}`))).status).toBe('completed');
+    expect(agent.readEvents).toHaveBeenCalledTimes(2);
+  });
+});

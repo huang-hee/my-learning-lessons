@@ -190,14 +190,6 @@ jobs:
       - name: Rust 参考实现通过契约测试
         if: ${{ !cancelled() && steps.rust-build.outcome == 'success' }}
         run: pnpm contract --target projects/agent-core/rust
-      - name: 第十二阶段 PostgreSQL 和 Redis 通过健康检查
-        working-directory: projects/stage12
-        run: |
-          docker compose config --quiet
-          trap 'docker compose down --volumes' EXIT
-          for wait in 15 30 0; do docker compose pull && break; [ "$wait" -eq 0 ] && exit 1; sleep "$wait"; done
-          docker compose up --wait --wait-timeout 90
-          docker compose ps
       - name: Rust Edge 与策略边车单测和 HTTP 故障契约
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         env:
@@ -207,6 +199,19 @@ jobs:
           cargo test --locked --manifest-path projects/edge-policy-rust/Cargo.toml
           cargo test --locked --manifest-path projects/edge-gateway/rust/Cargo.toml
           node projects/stage12/check-edge.mjs
+      - name: 第十二阶段数据服务健康检查与双实例工作台联调
+        env:
+          COMPOSE_FILE: projects/stage12/compose.yaml
+          REDIS_URL: redis://127.0.0.1:56379
+          CARGO_TARGET_DIR: ${{ runner.temp }}/edge-target
+          WORKBENCH_JUNIT_PATH: ${{ runner.temp }}/workbench-junit.xml
+        run: |
+          docker compose config --quiet
+          trap 'docker compose down --volumes' EXIT
+          for wait in 15 30 0; do docker compose pull && break; [ "$wait" -eq 0 ] && exit 1; sleep "$wait"; done
+          docker compose up --wait --wait-timeout 90
+          docker compose ps
+          node projects/stage12/check-workbench.mjs
 
   build:
     needs: [lint, typecheck, unit, content]
@@ -231,6 +236,8 @@ jobs:
           key: site-images-${{ runner.os }}-${{ hashFiles('site/scripts/build-images.ts') }}-${{ hashFiles('site/docs/**/assets/*.png') }}
           restore-keys: site-images-${{ runner.os }}-${{ hashFiles('site/scripts/build-images.ts') }}-
       - run: pnpm build
+      - name: 构建第十二阶段 React 工作台
+        run: pnpm --filter @mll/stage12-web build
       # 构建后才有生成的图片和产物：单课图片不超过 2 MB、产物不超过 800 MB，产物不存在时失败
       - run: pnpm check:size
       - run: pnpm check:links

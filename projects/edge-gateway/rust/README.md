@@ -1,6 +1,6 @@
 # Rust Edge Gateway
 
-第十二批 12.4～12.7 的 Rust 平台边界服务，负责入口鉴权、可信请求上下文和基础策略检查。运行列表预览用于演示 Edge 与 Policy Sidecar 的 HTTP 调用，实际运行数据、资源归属和业务权限由 Node BFF 负责。
+第十二批工作台的 Rust 入口服务，负责鉴权、策略检查和白名单转发。运行数据与资源归属由 Node BFF 管理。
 
 ## 启动
 
@@ -36,7 +36,9 @@ OIDC_ISSUER=http://127.0.0.1:4080 OIDC_AUDIENCE=workbench cargo run
 - `GET /v1/edge-context` 需要 `Authorization: Bearer <API key 或 JWT>`，返回标准化的 `subject`、`tenant_id`、`scopes` 和 `method`。
 - `GET /v1/runs/preview` 需要 Bearer 凭据和 `runs:read` 策略授权。成功返回 `requestId`、`tenantId`、`subjectId`、`scopes`，请求带有有效长度的 `traceparent` 时也会返回该字段。
 
-配置的 API Key 在启动时计算 SHA-256，运行时通过摘要匹配。演示 API Key 使用固定租户 `api-key` 和 `runs:read`。JWT 仅接受 RS256，按 `kid` 从 JWKS 选择公钥，校验签名、`iss`、`aud`、`exp`、可选的 `nbf`，并要求非空的 `sub` 和 `tenant_id`。JWKS 缓存有效期为 5 分钟，遇到陌生的 `kid` 会刷新。Provider 轮换时使用新 `kid`，仍在缓存有效期内的旧公钥可验证尚未过期且满足其他条件的旧 token。
+配置的 API Key 在启动时计算 SHA-256，运行时通过摘要匹配。`API_KEYS` 使用固定租户 `api-key` 和只读权限 `runs:read`。可为本地课程显式设置 `G2_DEMO_KEY`，该身份属于 `g2-demo` 租户，具有 `runs:read`、`runs:write` 和 `approvals:write`。同一凭据出现在两个配置中时按 `API_KEYS` 识别。
+
+JWT 仅接受 RS256，按 `kid` 从 JWKS 选择公钥，校验签名、`iss`、`aud`、`exp`、可选的 `nbf`，并要求非空的 `sub` 和 `tenant_id`。JWKS 缓存有效期为 5 分钟，遇到陌生的 `kid` 会刷新。Provider 轮换时使用新 `kid`，仍在缓存有效期内的旧公钥可验证尚未过期且满足其他条件的旧 token。业务请求按签名令牌中的 Scope 校验。
 
 ## 预览策略
 
@@ -54,3 +56,23 @@ Edge 仅在策略允许且审计上下文与请求一致时返回成功。`POLIC
 | 504 | `timeout` | 策略调用超时 |
 
 错误响应包含 `error.code`、`error.message`、`error.requestId` 和 `error.retryable`。明确的策略拒绝还带有 `error.details.policyCode`。
+
+## 工作台业务入口
+
+从仓库根目录运行 `node projects/stage12/dev.mjs` 可启动完整工作台。单独启动 Edge 时，通过 `BFF_URL` 配置 BFF 服务地址，例如 `http://127.0.0.1:4072`，并在 Edge 和 BFF 设置相同的 `BFF_INTERNAL_TOKEN`。业务 HTTP 路由通过 `POLICY_URL` 检查权限、来源和租户配额，工作台的浏览器来源需同时配置在 Sidecar 和 BFF 的 `ALLOWED_ORIGINS`。
+
+| 方法与路径 | 策略操作 | 所需 Scope |
+| --- | --- | --- |
+| `GET /v1/workspaces`、`GET /v1/sessions`、`GET /v1/runs` | `runs.read` | `runs:read` |
+| `GET /v1/runs/{runId}`、`GET /v1/runs/{runId}/events` | `runs.read` | `runs:read` |
+| `POST /v1/sessions`、`POST /v1/runs` | `runs.create` | `runs:write` |
+| `POST /v1/runs/{runId}/cancel` | `runs.cancel` | `runs:write` |
+| `POST /v1/runs/{runId}/approvals/{callId}` | `approvals.decide` | `approvals:write` |
+| `POST /v1/tickets` | `runs.read` | `runs:read` |
+| `GET /v1/ws?ticket=…` | BFF 校验单次短票与 Origin | 换票时校验 `runs:read` |
+
+HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Key`、`Origin`。Edge 从已验证身份构建 `Stage12RequestContext`，用无填充的 base64url 写入 `x-edge-context`，并以 `x-edge-token` 携带内部凭据。创建运行时必须提供一个 `Idempotency-Key`，最长 255 个字符，只允许空格和 ASCII 可见字符，且至少包含一个可见字符。Edge 在编码上下文前校验收到的键，BFF 处理幂等。
+
+Edge 限制实际 HTTP 请求体为 1 MiB，含分块上传，读取时限 5 秒。转发到 BFF 的 HTTP 请求与 WS 握手时限为 15 秒，HTTP 响应体上限 8 MiB。策略限流沿用预览接口的 429 和 `Retry-After`。
+
+WS 客户端先用 Bearer 凭据换短票，再发送带票据查询和 Origin 的 HTTP/1.1 升级请求。Edge 重建内部凭据，BFF 检查票据、Origin 与订阅权限。BFF 接受升级后，Edge 双向透传实时连接。

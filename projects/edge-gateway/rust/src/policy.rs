@@ -16,13 +16,23 @@ pub struct PolicyClient {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RunPreview {
+pub struct EdgeContext {
     pub request_id: String,
     pub tenant_id: String,
     pub subject_id: String,
     pub scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traceparent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+pub struct PolicyTarget<'a> {
+    pub operation: &'static str,
+    pub resource_type: &'static str,
+    pub resource_id: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +62,7 @@ struct Audit {
 }
 
 impl Audit {
-    fn matches(&self, context: &RunPreview) -> bool {
+    fn matches(&self, context: &EdgeContext) -> bool {
         self.request_id == context.request_id
             && self.tenant_id == context.tenant_id
             && self.subject_id == context.subject_id
@@ -84,7 +94,8 @@ impl PolicyClient {
 
     pub async fn check(
         &self,
-        context: &RunPreview,
+        context: &EdgeContext,
+        target: PolicyTarget<'_>,
         method: Method,
         path: &str,
         headers: &HeaderMap,
@@ -104,10 +115,10 @@ impl PolicyClient {
             .post(url.clone())
             .header("x-request-id", &context.request_id)
             .json(&json!({
-                "operation": "runs.read",
+                "operation": target.operation,
                 "resource": {
-                    "type": "runs",
-                    "id": "preview",
+                    "type": target.resource_type,
+                    "id": target.resource_id,
                     "tenantId": context.tenant_id,
                 },
                 "context": context,
