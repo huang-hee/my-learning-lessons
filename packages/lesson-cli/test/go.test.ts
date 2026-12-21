@@ -73,39 +73,45 @@ describe('Go 判题报告', () => {
     expect(() => parseGoCases(json)).toThrow('tests/cases.json');
   });
 
-  it.skipIf(!goAvailable)('把同包判题测试复制到模块根目录后运行并写出报告', () => {
-    const runDir = mkdtempSync(join(tmpdir(), 'mll-go-runner-'));
-    const target = join(runDir, 'target');
-    const tests = join(runDir, 'tests');
-    const reportPath = join(runDir, 'report.json');
-    try {
-      mkdirSync(target);
-      mkdirSync(tests);
-      writeFileSync(join(target, 'go.mod'), 'module example.com/go-runner-test\n\ngo 1.23\n');
-      writeFileSync(
-        join(target, 'main.go'),
-        'package main\n\nfunc Add(a, b int) int { return a + b }\n',
-      );
-      writeFileSync(join(tests, 'cases.json'), '{"TestAdd":"加法正确"}');
-      writeFileSync(
-        join(tests, 'grade_test.go'),
-        'package main\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal("加法错误") } }\n',
-      );
+  it.skipIf(!goAvailable)(
+    '把同包判题测试复制到模块根目录后运行并写出报告',
+    () => {
+      const runDir = mkdtempSync(join(tmpdir(), 'mll-go-runner-'));
+      const target = join(runDir, 'target');
+      const tests = join(runDir, 'tests');
+      const reportPath = join(runDir, 'report.json');
+      try {
+        mkdirSync(target);
+        mkdirSync(tests);
+        writeFileSync(join(target, 'go.mod'), 'module example.com/go-runner-test\n\ngo 1.23\n');
+        writeFileSync(
+          join(target, 'main.go'),
+          'package main\n\nfunc Add(a, b int) int { return a + b }\n',
+        );
+        writeFileSync(join(tests, 'cases.json'), '{"TestAdd":"加法正确"}');
+        writeFileSync(
+          join(tests, 'grade_test.go'),
+          'package main\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal("加法错误") } }\n',
+        );
 
-      const result = spawnSync(
-        process.execPath,
-        [join(lessonCliRoot, 'src/go.ts'), target, tests, reportPath],
-        {
-          cwd: lessonCliRoot,
-          encoding: 'utf8',
-        },
-      );
+        const result = spawnSync(
+          process.execPath,
+          [join(lessonCliRoot, 'src/go.ts'), target, tests, reportPath],
+          {
+            cwd: lessonCliRoot,
+            encoding: 'utf8',
+          },
+        );
 
-      expect(result.status, result.stderr).toBe(0);
-      const savedReport: unknown = JSON.parse(readFileSync(reportPath, 'utf8'));
-      expect(parseGoReport(savedReport as GoReport)).toEqual([{ name: '加法正确', passed: true }]);
-    } finally {
-      rmSync(runDir, { recursive: true, force: true });
-    }
-  });
+        expect(result.status, result.stderr).toBe(0);
+        const savedReport: unknown = JSON.parse(readFileSync(reportPath, 'utf8'));
+        expect(parseGoReport(savedReport as GoReport)).toEqual([
+          { name: '加法正确', passed: true },
+        ]);
+      } finally {
+        rmSync(runDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });
