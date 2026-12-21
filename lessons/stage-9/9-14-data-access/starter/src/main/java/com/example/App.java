@@ -1,0 +1,3 @@
+package com.example;
+import java.util.*;
+public class App { record Session(String id,String text){} interface SessionStore { Optional<Session> find(String id); void save(Session s); } static final class MemoryStore implements SessionStore { final Map<String,Session> data=new HashMap<>(); public Optional<Session> find(String id){return Optional.empty();} public void save(Session s){} } static final class SessionService { final SessionStore store; SessionService(SessionStore store){this.store=store;} Session require(String id){return store.find(id).orElseThrow(()->new NoSuchElementException(id));} } public static void main(String[]a){System.out.println("store");}}

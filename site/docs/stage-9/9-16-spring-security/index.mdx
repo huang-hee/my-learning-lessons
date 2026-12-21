@@ -1,0 +1,115 @@
+---
+lesson: '9.16'
+language: java
+goals:
+  - 说清过滤器链、OAuth/OIDC 与方法权限的边界
+  - 写出可运行的 fake issuer 发现与安全跳转
+  - 判断 URL 规则和方法规则的不同失败原因
+prerequisites:
+  - '9.12'
+---
+
+# Spring Security：过滤器链与 OAuth/OIDC 边界
+
+## 为什么需要
+
+一个请求可能通过 URL 规则，却在服务方法里读到别人的报告。登录回调也可能把用户跳到外站。本节用本地 fake issuer、OAuth client registration 和方法权限把这三个边界串起来，后面的 9.20 会复用 fake IdP 的做法。
+
+## 原理
+
+<Figure name="stage-9/9-16-spring-security/security-boundary" caption="图 1　请求先经过过滤器链，再进入方法权限与业务对象检查" alt="请求经过 SecurityFilterChain 建立认证上下文，fake issuer 通过元数据发现后进入 ReportService.read 的方法权限，最后按角色和资源所有者允许或拒绝。" />
+
+`SecurityFilterChain` 处理 HTTP 请求，`@PreAuthorize` 处理方法调用。OAuth client registration 描述授权端点和回调地址，OIDC issuer 是身份声明的完整签发者地址。登录成功处理器只接受单个斜杠开头的站内路径。
+
+## 动手写
+
+### 第 1 步：锁定资源权限
+
+在 `SecurityPolicy` 中实现管理员和资源所有者规则。先运行测试，观察起始代码已经满足这一步，但后面的端点测试会失败。
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/SecurityPolicy.java" lines="1-20"
+```
+
+### 第 2 步：接入 fake issuer 和 OAuth client
+
+测试启动一个本地 HTTP fake issuer，读取 `/.well-known/openid-configuration`，再由 `FakeIssuerClient` 校验返回的完整 issuer。`SecurityConfig` 同时注册 `fake` client，避免只写静态字符串。
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/FakeIssuerClient.java" lines="1-28"
+```
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/SecurityConfig.java" lines="1-37"
+```
+
+### 第 3 步：运行方法权限和安全跳转
+
+`ReportService.read` 的 `@PreAuthorize` 会在代理调用时检查角色和 owner。登录成功处理器读取 `continue` 参数并复用安全跳转函数。
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/ReportService.java" lines="1-12"
+```
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/SecurityConfig.java" lines="1-37"
+```
+
+## 常见错误
+
+### 未认证请求仍进入受保护端点
+
+过滤器链的 `anyRequest().authenticated()` 是默认门槛。只返回常量会让匿名请求绕过门槛，测试会在 `authenticatedEndpoint(false)` 处失败。
+
+### issuer 只比较域名
+
+同一域名下的不同路径仍可能是不同签发者。按完整 URI 比较，fake issuer 测试会实际请求本地 HTTP 服务。
+
+### 只有 URL 规则没有方法权限
+
+服务方法可能被其他入口调用。`@EnableMethodSecurity` 配合 `@PreAuthorize`，运行级测试会拒绝普通用户读取他人的报告。
+
+### 登录后直接使用 query 参数跳转
+
+`https://evil.example` 和 `//evil.example` 都会离开当前站点。成功处理器统一调用 `redirectAfterLogin`。
+
+## 自测题
+
+<Quiz type="single" question="匿名请求访问 /reports 时，哪一层首先拒绝它？" options={['SecurityFilterChain 认证规则','前端按钮显示状态','报告 owner 字段检查','OAuth scope 的默认值']} answer={1} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="fake issuer 返回 https://fake-idp.local/other 时结果应是什么？" options={['只比较域名后接受','拒绝这个完整 issuer','截掉路径后接受','跳过元数据请求']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="普通 USER 读取 owner=bob 的报告，哪项会拒绝？" options={['ReportService 方法权限','请求方法是否为 GET','报告对象的前端按钮','公开缓存的读取策略']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="哪个 continue 参数可安全重定向？" options={['https://evil.example','//evil.example','javascript:alert(1)','/reports']} answer={4} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="OAuth client registration 至少描述哪组信息？" options={['前端按钮和缓存键','授权端点和回调地址','报告 owner 和日志级别','随机端口和线程名称']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="为什么还要做方法权限运行测试？" options={['服务方法可能有多个入口','前端路由已经完成授权','过滤器规则不含资源 owner','issuer 会替代业务角色']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+## 练习
+
+- 管理员可以读取任意报告
+- 普通用户只能读取自己的报告
+- fake issuer 元数据通过真实本地 HTTP 请求校验
+- OAuth client registration 提供 fake 授权、令牌和回调端点
+- 未认证请求不能进入受保护端点
+- 方法权限运行时拒绝普通用户读取他人报告
+- 拒绝外部登录后跳转
+
+```text title="开始"
+mvn -q test
+```
+
+```text title="判题"
+mvn -q -DskipTests=false test
+```
+
+```text title="看效果"
+mvn -q -DtrimStackTrace=false test
+```
+
+## 小结
+
+过滤器链建立认证门槛，OAuth client registration 描述授权流程，issuer 校验身份来源，方法权限保护资源所有者关系，成功处理器限制登录后跳转。
+
+## 延伸阅读
+
+- [Spring Security OAuth2 Login](https://docs.spring.io/spring-security/reference/servlet/oauth2/login/core.html)
+- [Spring Security method security](https://docs.spring.io/spring-security/reference/servlet/authorization/method-security.html)
+- [OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0.html)

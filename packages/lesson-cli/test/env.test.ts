@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -127,6 +128,21 @@ describe('编辑器环境（TypeScript）', () => {
     const { notes } = prepareEditorEnv(real17(workspace), realRepoRoot);
     expect(notes.join('\n')).toContain('保留了 workspace 里已有的 tsconfig.json');
     expect(readFileSync(file, 'utf8')).toBe(edited);
+  });
+});
+
+describe('Java 工具链', () => {
+  it('doctor 同时检查 java 和 javac，不能把只有运行时的环境当成 JDK', () => {
+    const bin = tempDir('java-bin-');
+    writeFileSync(join(bin, 'java'), '#!/bin/sh\necho \'openjdk version "21.0.1"\' >&2\n');
+    chmodSync(join(bin, 'java'), 0o755);
+    const env = { ...process.env, PATH: bin };
+    expect(checkTool('java', { env }).ok).toBe(false);
+    expect(checkTool('java', { env }).problem).toContain('javac');
+
+    writeFileSync(join(bin, 'javac'), '#!/bin/sh\necho "javac 21.0.1"\n');
+    chmodSync(join(bin, 'javac'), 0o755);
+    expect(checkTool('java', { env })).toMatchObject({ ok: true, version: '21.0.1' });
   });
 });
 

@@ -1,0 +1,105 @@
+---
+lesson: '9.11'
+language: java
+goals:
+  - 说清本节并发机制解决的具体问题
+  - 写出可重复运行的 Java 21 实现
+  - 判断虚拟线程选择、平台线程资源和失败传播是否满足约束
+prerequisites:
+  - '9.10'
+---
+
+## 为什么需要
+
+虚拟线程由 JVM 调度，阻塞等待时可以让出承载它的平台线程。它适合大量短任务和 I/O 等待，CPU 密集任务仍受核心数限制。本节用同一组 `Callable` 对比两种执行器，平台线程池限制最大并行线程数，执行器在方法结束时关闭。判题只判断结果、线程类型、失败原因和资源边界，不用真实压测数字。
+
+```text
+pnpm lesson start 9.11
+pnpm lesson demo 9.11 --mine
+```
+
+## 原理
+
+<Figure
+  name="stage-9/9-11-virtual-threads/overview"
+  caption="图 1　虚拟线程的执行路径"
+  alt="调用方把任务交给虚拟线程或有上限的平台线程池，执行器完成任务后按顺序返回并关闭。"
+/>
+
+### 先观察可见结果
+
+起始代码可以编译，但会违反「虚拟线程模式执行全部任务」这一条要求。判题使用受控的快慢任务和中断场景，验证执行器选择、输入顺序和中断标志，失败时会给出期望和实际。
+
+## 动手写
+
+### 第 1 步：读懂起始实现
+
+在 `src/main/java/VirtualTasks.java` 中找到公开方法。先运行下面命令，确认起始代码能编译。
+
+```text
+mvn -q package
+```
+
+### 第 2 步：补上并发契约
+
+按方法签名补齐实现。根据参数选择 `Executors.newVirtualThreadPerTaskExecutor()` 或有上限的固定线程池，并用 try-with-resources 关闭执行器。读取 `Future` 时保留原始异常原因，同时恢复被中断线程的中断标记。
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/main/java/VirtualTasks.java"
+```
+
+### 第 3 步：运行判题
+
+```text
+pnpm lesson test 9.11
+```
+
+判题要求如下。
+
+- 虚拟线程模式执行全部任务
+- 结果与输入顺序一致
+- 空输入能结束
+- 失败通过结果或异常传递
+- 平台线程数有明确上限
+- 方法结束时执行器被关闭
+- `invokeAll` 被中断时恢复当前线程的中断标志
+- 运行不依赖真实压测阈值
+
+## 常见错误
+
+### 虚拟线程被当成更快的 CPU
+
+虚拟线程适合阻塞等待，不会改变 CPU 的物理上限。平台线程池的上限是资源保护边界，不代表任务一定更快。
+
+### 失败原因被吞掉
+
+`Future.get()` 抛出 `ExecutionException` 时，应把它的 cause 传播给调用方。不要只返回空列表或固定错误字符串。
+
+### 执行器没有关闭
+
+把执行器放在 try-with-resources 中，`invokeAll` 返回或抛出异常后都能执行关闭。
+
+## 自测题
+
+1. 哪种任务最适合虚拟线程？
+2. 为什么平台线程池要设置并行度上限？
+3. `Future.get()` 抛出的 `ExecutionException` 应如何处理？
+4. `ExecutorService` 为什么要显式关闭？
+5. 判题为什么不使用「每秒完成多少任务」作为标准？
+
+## 练习
+
+```text
+pnpm lesson start 9.11
+pnpm lesson test 9.11
+pnpm lesson demo 9.11 --mine
+```
+
+## 小结
+
+虚拟线程适合大量阻塞等待，但不会改变 CPU 的物理上限。平台线程模式应限制线程资源，所有模式都要按输入顺序返回并传播失败原因，执行器由方法负责关闭。
+
+## 延伸阅读
+
+- [Java 21 Executors API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Executors.html)
+- [Java 21 CompletableFuture API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html)
+- [Java Language Specification 17.4 Memory Model](https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html)

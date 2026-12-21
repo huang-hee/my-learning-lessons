@@ -40,6 +40,7 @@ export const TOOL_SPECS: Record<Tool, ToolSpec> = {
     label: 'Java（JDK）',
     candidates: [['java', '-version']],
     installUrl: 'https://jdk.java.net/',
+    minVersion: '21.0',
   },
   maven: {
     label: 'Maven',
@@ -169,6 +170,7 @@ function checkPython(options: CheckToolOptions): ToolCheck {
 export function checkTool(tool: Tool, options: CheckToolOptions = {}): ToolCheck {
   if (tool === 'python' && options.pythonProject !== undefined) return checkPython(options);
   if (tool === 'node') return checkRunningNode(options.minVersions?.node);
+  if (tool === 'java') return checkJava(options);
   const spec = TOOL_SPECS[tool];
   const minVersion = options.minVersions?.[tool] ?? spec.minVersion;
   const base = { tool, label: spec.label, installUrl: spec.installUrl };
@@ -208,6 +210,58 @@ function checkRunningNode(minVersion: string | undefined): ToolCheck {
     return { ...base, ok: false, problem: `版本 ${version} 太低，需要 ${minVersion} 或更高` };
   }
   return { ...base, ok: true };
+}
+
+/** Java 课程需要完整 JDK：java 能启动不代表 javac 已安装。 */
+function checkJava(options: CheckToolOptions): ToolCheck {
+  const spec = TOOL_SPECS.java;
+  const base = { tool: 'java' as const, label: spec.label, installUrl: spec.installUrl };
+  const java = spawnSync('java', ['-version'], {
+    env: options.env,
+    encoding: 'utf8',
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  if (java.error !== undefined || java.status !== 0) {
+    return { ...base, ok: false, problem: '没有找到 java' };
+  }
+  const minVersion = options.minVersions?.java ?? spec.minVersion;
+  const javaVersion = extractVersion(`${java.stdout}\n${java.stderr}`);
+  if (
+    minVersion !== undefined &&
+    javaVersion !== undefined &&
+    compareVersions(javaVersion, minVersion) < 0
+  ) {
+    return {
+      ...base,
+      ok: false,
+      version: javaVersion,
+      problem: `版本 ${javaVersion} 太低，需要 ${minVersion} 或更高`,
+    };
+  }
+  const javac = spawnSync('javac', ['--version'], {
+    env: options.env,
+    encoding: 'utf8',
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  if (javac.error !== undefined || javac.status !== 0) {
+    return { ...base, ok: false, version: javaVersion, problem: '没有找到 javac，需要安装 JDK' };
+  }
+  const javacVersion = extractVersion(`${javac.stdout}\n${javac.stderr}`);
+  if (
+    minVersion !== undefined &&
+    javacVersion !== undefined &&
+    compareVersions(javacVersion, minVersion) < 0
+  ) {
+    return {
+      ...base,
+      ok: false,
+      version: javacVersion,
+      problem: `javac 版本 ${javacVersion} 太低，需要 ${minVersion} 或更高`,
+    };
+  }
+  return { ...base, ok: true, version: javaVersion };
 }
 
 /** 把检查结果写成给学习者看的几行；缺的工具附官方安装链接。 */

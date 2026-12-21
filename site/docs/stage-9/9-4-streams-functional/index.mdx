@@ -1,0 +1,88 @@
+---
+lesson: '9.4'
+language: java
+goals:
+  - 区分 Stream 的惰性管道和已经物化的集合
+  - 组合 filter、map、groupingBy 完成日志统计
+  - 用 Optional 表达可能缺失的首条错误日志
+  - 判断副作用、重复消费和并行流带来的风险
+prerequisites:
+  - '9.3'
+---
+
+## 为什么需要
+
+日志统计经常要筛选、映射、去重和分组。Stream 只描述管道，终端操作才会执行。`Optional` 让“没有错误日志”成为显式结果。
+
+## 原理
+
+`LogStats` 用 `groupingBy` 统计级别，用 `filter` 和 `distinct` 找慢路径，用 `findFirst` 返回首条错误。一个 Stream 不能重复消费，输入列表也不应被排序或修改。`parallelStream()` 会改变任务调度和遇到顺序，只有操作无共享可变状态、数据量和拆分成本都合适时才值得考虑。日志统计需要稳定的首次顺序，因此本课使用顺序 `stream()`。
+
+<Figure name="stage-9/9-4-streams-functional/9-4-streams-functional" caption="图 1　日志 Stream 管道" alt="日志依次经过筛选、映射、去重和分组统计，Optional 表示可能缺失的错误。" />
+
+## 动手写
+
+修改 `workspace/9.4/src/main/java/com/example/logs/LogStats.java`，数据类型在同目录的 `LogEntry.java`。每一步完成后在 `workspace/9.4/` 执行 `mvn -q test`，并运行 `pnpm lesson test 9.4`。
+
+### 第 1 步　实现筛选和计数
+
+在 `countByLevel` 使用 `groupingBy(LogEntry::level, counting())`。在 `slowPaths` 过滤 `latencyMs() > threshold`，映射路径并用 `distinct()` 去重。完成后应通过 2 / 7 条。
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step1/src/main/java/com/example/logs/LogStats.java" lines="1-10"
+```
+
+### 第 2 步　表达可能缺失的错误
+
+在 `firstError` 过滤级别为 `ERROR` 后调用 `findFirst()`，不要返回 `null`。没有错误时返回空 Optional。完成后应通过 4 / 7 条。
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step2/src/main/java/com/example/logs/LogStats.java" lines="1-9"
+```
+
+### 第 3 步　完成分组平均值
+
+在 `averageLatency` 用 `Collectors.averagingLong(LogEntry::latencyMs)` 按路径分组，运行全部判题并确认输入顺序没有改变。完成后应通过 7 / 7 条。
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step3/src/main/java/com/example/logs/LogStats.java" lines="1-8"
+```
+
+## 常见错误
+
+- 终端操作前不会执行 filter 和 map，管道本身不是集合。
+- 返回 `null` 会让调用方重新承担空值分支，应返回 `Optional.empty()`。
+- 在统计前对输入列表排序会产生副作用，统计函数应保持输入顺序。
+- 一个 Stream 经过终端操作后再次使用会抛出非法状态异常，应创建新管道。
+- 直接改用 `parallelStream()` 后依赖遇到顺序或写共享列表，结果可能不稳定。
+
+## 自测题
+
+<Quiz type="single" question="Stream 什么时候执行中间操作？" options={['遇到终端操作时','创建 Stream 的瞬间','编译 Java 源文件时','调用 parallelStream 之前']} answer={1} explanation="终端操作触发整个惰性管道。" />
+<Quiz type="single" question="没有错误日志时 firstError 应返回什么？" options={['返回一个表示空值的 null 字符串','Optional.empty()','随机返回一条 INFO 日志对象','直接抛出所有收集阶段的异常']} answer={2} explanation="Optional.empty 明确表示缺失而不引入空指针。" />
+<Quiz type="single" question="为什么 slowPaths 使用 distinct？" options={['让 Stream 变成并行','把 long 转为 String','同一路径多条慢日志只输出一次','保证输入列表被修改']} answer={3} explanation="distinct 去除重复路径并保留首次出现顺序。" />
+<Quiz type="single" question="什么时候不该直接使用 parallelStream？" options={['数据完全独立且计算量足够大','终端操作只读取不可变值','每个元素都能独立计算','存在共享可变状态或顺序依赖']} answer={4} explanation="共享状态和顺序依赖会让并行结果不稳定，先保持顺序流更安全。" />
+<Quiz type="single" question="averageLatency 的分组键是什么？" options={['每条日志的对象地址作为分组键','LogEntry.path() 返回的路径','日志级别和路径拼接后的复合键','Stream 创建时使用的线程名称']} answer={2} explanation="Collectors.groupingBy 按路径聚合，再对每组调用 averagingLong。" />
+
+## 练习
+
+- 按级别计数
+- 筛出慢路径并去重
+- 首条错误是 Optional
+- 没有错误时返回空 Optional
+- 按路径平均延迟
+- 统计不改动输入顺序
+- 阈值使用严格大于
+
+```bash
+pnpm lesson start 9.4
+cd workspace/9.4 && mvn -q test
+cd workspace/9.4 && node ../../lessons/stage-9/9-4-streams-functional/examples/demo.mjs .
+```
+
+## 小结
+
+把每个统计目标写成独立 Stream 管道，用 Optional 表达缺失，并避免对输入集合产生副作用。
+
+## 延伸阅读
+
+- [Stream API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Stream.html)
+- [Collectors.groupingBy API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Collectors.html#groupingBy(java.util.function.Function))
+- [Java 并行流教程](https://docs.oracle.com/javase/tutorial/collections/streams/parallelism.html)

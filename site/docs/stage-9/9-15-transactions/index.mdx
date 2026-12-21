@@ -1,0 +1,102 @@
+---
+lesson: '9.15'
+language: java
+goals:
+  - 说清 REQUIRED 如何加入外层事务并共享回滚结果
+  - 说清 REQUIRES_NEW 如何挂起外层事务并独立提交或回滚
+  - 用代理调用和类内自调用对比声明式事务的失效边界
+  - 写出暂存写入、成功提交、异常回滚的实现
+prerequisites:
+  - '9.12'
+  - '9.14'
+---
+
+事务把一组写入绑定成一个结果。本课先用显式内存事务建立暂存、提交和回滚，再用一个可离线运行的最小代理模型演示 `REQUIRED`、`REQUIRES_NEW` 和 self-invocation。
+
+## 为什么需要
+
+转账先扣款再入账时，第二步失败不能留下半笔状态。事务把写入放进暂存区，成功才提交。订单写入和审计写入又可能需要不同边界，审计失败不应拖回订单，或者审计成功要在订单失败时保留下来。
+
+## 原理
+
+![事务先暂存写入，成功提交，异常则回滚。](./assets/flow.png)
+
+`TransactionManager` 用栈保存当前上下文。代理入口为方法创建边界，`REQUIRED` 在有外层上下文时加入它，`REQUIRES_NEW` 创建新上下文。新上下文提交时直接写入账本，外层上下文仍可继续。异常会丢弃当前上下文，加入外层的 `REQUIRED` 调用会把外层标记为 rollback-only。
+
+`ServiceImpl` 内部直接调用 `auditNewBody` 时没有经过代理，因此不会创建 `REQUIRES_NEW`。这个类内自调用会继续使用外层上下文，正是 Spring 声明式事务里常见的失效边界。示例没有引入 Spring 或数据库，代理和内存账本只用于隔离展示传播规则，不能替代 Spring 集成测试。
+
+## 动手写
+
+### 第一步，建立暂存区
+
+`Tx.add` 只写入 pending，不直接修改账本。提交前账本应为空。运行示例可以看到提交后的 `[debit, credit]`。
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/steps/step-1/src/main/java/com/example/App.java"
+```
+
+### 第二步，用代理区分传播和自调用
+
+先查看 `TransactionManager.execute`。外部代理调用 `transfer` 使用 `REQUIRED`，外部调用 `auditNew` 使用 `REQUIRES_NEW`。再比较 `throughProxy=true` 和 `throughProxy=false`。
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/steps/step-2/src/main/java/com/example/App.java"
+```
+
+- 通过代理的独立审计失败时，审计上下文回滚，外层订单仍可提交。
+- 通过代理的独立审计成功后，外层订单失败，账本仍保留 `audit`。
+- 类内自调用绕过代理，审计和订单共用外层上下文，任一回滚会丢弃全部 pending。
+
+参考答案位于 `solution/src/main/java/com/example/App.java`。
+
+## 常见错误
+
+### 把 REQUIRED 当成总是新建事务
+
+有外层事务时，`REQUIRED` 会加入外层。内层失败即使被外层捕获，外层提交仍会因为 rollback-only 而丢弃 pending。
+
+### 以为 REQUIRES_NEW 只换一个列表
+
+它需要挂起外层上下文。内层成功提交后，外层再失败，内层结果仍然存在。
+
+### 以为类内调用会触发代理
+
+`this.auditNewBody()` 只是普通 Java 调用，不会经过代理入口，也不会应用 `REQUIRES_NEW`。
+
+### 复用失败事务的 pending
+
+失败边界必须丢弃，重试应通过代理创建新的上下文。
+
+## 自测题
+
+<Quiz question="REQUIRED 在已有外层事务时做什么？" options={['加入外层并共享回滚结果','永远创建独立事务','跳过所有写入','把外层立即提交']} answer={1} explanation="已有上下文时 REQUIRED 加入外层，内层失败会令外层 rollback-only。" />
+<Quiz question="REQUIRES_NEW 的独立性体现在哪里？" options={['只把异常改成 checked 异常','挂起外层并单独提交或回滚','让所有写入立即可见','关闭外层事务后不再恢复']} answer={2} explanation="内层先完成自己的边界，再恢复外层上下文。" />
+<Quiz question="为什么 throughProxy=false 会失去 REQUIRES_NEW？" options={['账本不支持字符串','REQUIRED 总是优先','类内调用绕过代理入口','异常会自动改写方法']} answer={3} explanation="只有经过代理的方法入口才会创建传播边界。" />
+<Quiz question="独立审计失败但被捕获时，外层为什么还能提交？" options={['所有异常都会提交','审计写入没有事务','捕获异常会提交全部 pending','失败发生在独立上下文，外层没有被标记 rollback-only']} answer={4} explanation="REQUIRES_NEW 丢弃自己的 pending，不污染外层上下文。" />
+<Quiz question="外层失败时，为什么代理创建的成功审计仍保留？" options={['外层回滚会复制审计事件','审计上下文已经独立提交','审计事件写在 pending 中','类内自调用自动提交']} answer={2} explanation="独立上下文提交直接写入账本，随后外层回滚不会撤销它。" />
+<Quiz question="失败后重试应怎么做？" options={['继续追加旧 pending','手动删除账本最后一条','通过代理创建新的事务上下文','把异常吞掉后复用上下文']} answer={3} explanation="失败边界已经结束，重试必须使用新上下文。" />
+
+## 练习
+
+- 验证 REQUIRED 成功转账提交 debit 和 credit。
+- 验证 REQUIRED 失败不留下任何 pending 写入。
+- 验证代理调用的 REQUIRES_NEW 失败不会污染外层订单。
+- 验证代理调用的 REQUIRES_NEW 成功在外层失败后仍保留。
+- 验证类内自调用绕过 REQUIRES_NEW，内外写入一起回滚。
+- 验证失败后重试使用干净事务并成功提交。
+
+```text title="开始"
+pnpm lesson start 9.15
+```
+```text title="判题"
+pnpm lesson test 9.15
+```
+```text title="看效果"
+pnpm lesson demo 9.15
+```
+
+## 小结
+
+代理入口决定传播边界。`REQUIRED` 加入外层并共享 rollback-only，`REQUIRES_NEW` 挂起外层并独立完成。类内自调用绕过代理，所以不会触发声明式事务的传播配置。
+
+## 延伸阅读
+
+- [Spring Framework Transaction Management](https://docs.spring.io/spring-framework/reference/data-access/transaction.html)

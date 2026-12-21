@@ -1,0 +1,105 @@
+---
+lesson: '9.18'
+language: java
+goals:
+  - 说清单元测试、Mockito 与容器依赖的边界
+  - 写出隔离仓储且可重复运行的 JUnit 测试
+  - 判断动态端口和非法配置的失败原因
+prerequisites:
+  - '9.12'
+---
+
+# Java 测试：JUnit、Mockito 与容器化依赖
+
+## 为什么需要
+
+服务代码通常依赖数据库、HTTP 客户端和消息发布器。单元测试要隔离这些依赖，集成测试再接入可复现的容器。这样失败时能区分业务逻辑和环境问题。本节保留离线容器元数据测试，不要求本机启动 Docker。
+
+## 原理
+
+<Figure name="stage-9/9-18-java-testing/testing-layers" caption="图 1　单元测试隔离依赖，集成测试使用动态端口" alt="JUnit 调用服务，Mockito 或 fake 提供仓储，容器依赖通过传入的宿主端口组成连接串，非法镜像和端口在边界处被拒绝。" />
+
+JUnit 负责发现和报告测试，Mockito 用 stub 返回受控数据。容器运行时可能把容器端口映射到随机宿主端口，因此连接串必须使用传入端口。`ContainerizedDependency` 只验证配置并生成连接串，真实容器生命周期应放进单独的 Testcontainers 集成测试。
+
+## 动手写
+
+### 第 1 步：给服务注入仓储
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/main/java/com/example/testing/PriceService.java" lines="1-8"
+```
+
+### 第 2 步：用 JUnit 和 Mockito 锁定业务结果
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/example/testing/PriceServiceTest.java" lines="1-5"
+```
+
+### 第 3 步：校验离线容器元数据
+
+构造时拒绝空镜像和超出 TCP 端口范围的值，连接串读取传入端口。
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/main/java/com/example/testing/ContainerizedDependency.java" lines="1-12"
+```
+
+## 常见错误
+
+### 单测连接真实数据库
+
+网络和数据状态会让同一测试得到不同结果。单测注入 fake 或 Mockito，集成测试再单独启动容器。
+
+### 把容器端口写死
+
+并行测试常映射到随机宿主端口。使用构造器收到的端口，不能固定 5432。
+
+### 只断言没有异常
+
+业务返回值错误时测试仍会通过。断言九折结果，并验证仓储调用。
+
+### 接受空镜像或非法端口
+
+错误配置会延迟到连接阶段才暴露。边界构造测试应直接抛出 `IllegalArgumentException`。
+
+## 自测题
+
+<Quiz type="single" question="单元测试隔离仓储的主要目的是什么？" options={['结果只由业务输入决定','保证外部网络一直在线','替代所有集成测试','隐藏数据库 schema 细节']} answer={1} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="为什么容器测试不能固定使用 5432？" options={['JUnit 不支持数字端口','宿主端口可能动态映射','PostgreSQL 不使用 TCP','Mockito 会改写端口值']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="哪个断言最能锁定九折规则？" options={['测试方法没有抛异常','仓储对象不是 null','输入 100 结果等于 90','编译器没有出现警告']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="传入端口为 0 时应在哪里失败？" options={['第一次 HTTP 请求之后','JUnit 报告上传之后','前端渲染连接串时','构造依赖时立即失败']} answer={4} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="Mockito stub 的职责是什么？" options={['替代所有领域对象实现','提供受控的仓储返回值','启动真实 PostgreSQL 容器','修改生产环境端口']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="重复运行相同输入的测试应满足什么？" options={['每次必须换随机价格','编译通过就算成功','得到相同业务结果','必须连接固定宿主端口']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+## 练习
+
+- 服务通过构造器接收仓储
+- 100 元输入返回 90 元
+- 测试使用 fake 或 Mockito 隔离仓储
+- 容器连接串使用传入的动态端口
+- 空镜像和非法端口在构造时被拒绝
+- 测试报告生成 JUnit XML
+- 同一输入重复运行得到相同结果
+
+```text title="开始"
+mvn -q test
+```
+
+```text title="判题"
+mvn -q -DskipTests=false test
+```
+
+```text title="看效果"
+mvn -q -DtrimStackTrace=false test
+```
+
+## 小结
+
+JUnit 固定行为，Mockito 隔离仓储边界，容器连接串读取动态端口，非法配置在构造时失败。默认测试保持离线，真实容器放在独立集成测试。
+
+## 延伸阅读
+
+- [JUnit 5 User Guide](https://junit.org/junit5/docs/current/user-guide/)
+- [Mockito documentation](https://javadoc.io/doc/org.mockito/mockito-core/latest/org/mockito/Mockito.html)
+- [Testcontainers Java](https://java.testcontainers.org/)

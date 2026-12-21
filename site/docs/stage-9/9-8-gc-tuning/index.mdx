@@ -1,0 +1,91 @@
+---
+lesson: '9.8'
+language: java
+goals:
+  - 列出当前 JVM 的垃圾收集器
+  - 读取内存池名称
+  - 用 GC 日志观察一次回收请求
+  - 解释参数实验为什么不能用耗时作唯一结论
+prerequisites:
+  - '9.1'
+  - '9.2'
+---
+
+## 为什么需要
+
+GC 调优需要可观察证据。课程程序列出收集器和内存池，分配并释放一批对象，再请求回收。真实日志由 JVM 的统一日志参数写入文件。
+
+## 原理
+
+`getGarbageCollectorMXBeans()` 返回当前收集器及其计数，`getMemoryPoolMXBeans()` 返回内存池。`System.gc()` 只是请求，不保证同步回收，因此判题使用 `-Xlog:gc:file=...` 检查 JVM 是否产生日志文件，而不假设固定次数或耗时。
+
+<Figure name="stage-9/9-8-gc-tuning/overview" alt="程序列出收集器和内存池，分配后请求 GC，JVM 通过 Xlog gc 写出事件日志。" caption="图 1　GC 观察链路" />
+
+## 动手写
+
+修改 `workspace/9.8/src/main/java/lesson/Main.java`。
+
+### 第 1 步　列出收集器和内存池
+
+用 `ManagementFactory.getGarbageCollectorMXBeans()` 生成 `collectors=` 行，遍历 `getMemoryPoolMXBeans()` 输出每个 `pool=` 名称。运行后应通过 **3 条**第 1 步判题。
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/steps/step1/src/main/java/lesson/Main.java"
+```
+
+### 第 2 步　制造可观察分配并发出请求
+
+在 `allocateAndRelease` 创建 32 个 256 KiB 数组，清空列表后调用 `System.gc()`，再输出 `gc.requested=true`。不要把返回值或次数当作同步确认。运行后应累计通过 **6 条**判题。
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/steps/step2/src/main/java/lesson/Main.java"
+```
+
+### 第 3 步　打开 GC 日志并核对文件
+
+执行 `mvn -q package` 后运行 `java -Xlog:gc:file=/tmp/mll-gc.log -cp target/classes lesson.Main`。确认日志文件非空，同时保存 stdout 的 `collectors`、`pool` 和 `gc.requested` 行。运行后应累计通过 **6 条**判题。
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/steps/step3/src/main/java/lesson/Main.java"
+```
+
+## 常见错误
+
+- 把 `System.gc()` 当成同步 API，假设调用返回就完成回收。
+- 只打印收集器计数，没有打印收集器名称，无法识别当前配置。
+- 用固定 GC 次数或耗时判定成功，结果会随 JVM 参数和负载变化。
+- 忘记给 `-Xlog:gc:file` 指定可写路径，日志文件无法复核。
+
+## 自测题
+
+<Quiz type="single" question="GC 日志最可靠的观察方式是什么？" options={['用 -Xlog:gc:file 写日志','等待固定 10 毫秒','把 System.gc 返回值当次数','只看程序耗时']} answer={1} explanation="统一日志参数输出 JVM 实际事件，文件内容可复核。" />
+<Quiz type="single" question="MemoryPoolMXBean 提供什么信息？" options={['HTTP 路由权限','内存池名和状态','Maven 依赖树','线程源代码行']} answer={2} explanation="它描述 JVM 管理的内存池。" />
+<Quiz type="single" question="为什么不能只比较 GC 耗时？" options={['耗时永远是零','日志文件不支持数字','收集器、堆参数和负载都会改变耗时','System.gc 会关闭 JVM']} answer={3} explanation="耗时必须和参数、负载及日志一起解释。" />
+<Quiz type="single" question="System.gc() 的语义是什么？" options={['强制立即完成所有回收','返回已回收对象数量','关闭当前收集器','向 JVM 请求回收']} answer={4} explanation="它是建议性请求，JVM 可以延后或忽略。" />
+<Quiz type="single" question="为什么日志路径应显式指定？" options={['让 GC 次数固定','便于检查日志文件','禁用所有内存池','让程序不再分配对象']} answer={2} explanation="显式文件路径让日志成为可读取、可复核的证据。" />
+
+## 练习
+
+在 `workspace/9.8/src/main/java/lesson/Main.java` 完成以下真实判题要求：
+
+- `collectors()` 返回非空的收集器名称和计数行。
+- `printPools()` 输出至少一个非空 `pool=` 名称。
+- `allocateAndRelease()` 分配并释放 32 个 256 KiB 数组，调用 `System.gc()` 并输出 `gc.requested=true`。
+- 使用 `-Xlog:gc:file=/tmp/mll-gc.log` 启动时进程以 0 退出，日志文件非空，stdout 含 `collectors`、`pool` 和 `gc.requested=true`。
+
+```bash
+cd workspace/9.8
+mvn -q package
+rm -f /tmp/mll-gc.log
+java -Xlog:gc:file=/tmp/mll-gc.log -cp target/classes lesson.Main
+ test -s /tmp/mll-gc.log
+cd ../..
+pnpm lesson start 9.8
+pnpm lesson test 9.8
+pnpm lesson demo 9.8 --mine
+```
+## 小结
+
+MXBean 负责结构化观察，`System.gc()` 只表达请求，统一日志参数提供 JVM 实际事件证据。调优比较要同时记录参数、负载和日志，不把单次耗时当唯一结论。
+
+## 延伸阅读
+
+- [Java SE 21 GarbageCollectorMXBean](https://docs.oracle.com/en/java/javase/21/docs/api/java.management/java/lang/management/GarbageCollectorMXBean.html)
+- [JVM unified logging](https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html)

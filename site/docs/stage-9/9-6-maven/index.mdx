@@ -1,0 +1,99 @@
+---
+lesson: '9.6'
+language: java
+goals:
+  - 说清 POM、生命周期和插件的关系
+  - 把共享代码放进独立模块
+  - 声明模块间依赖并让 reactor 按顺序构建
+  - 用 Maven 命令复现一次完整构建
+prerequisites:
+  - '9.1'
+  - '9.2'
+---
+
+## 为什么需要
+
+多模块工程把共享代码和应用边界写进 POM。`core` 提供 Formatter，`app` 依赖它并提供 Main。Maven reactor 先构建依赖模块，再构建应用模块。
+
+## 原理
+
+根 `pom.xml` 使用 `packaging=pom` 并声明 `core`、`app` 两个 module。`app/pom.xml` 在 dependencies 中声明 `core`，插件只负责执行生命周期阶段。依赖关系属于使用方模块，不应塞进根 POM 的业务代码。
+
+<Figure name="stage-9/9-6-maven/overview" alt="根 POM 声明 core 和 app，reactor 先构建 core 再构建 app，app 调用 Formatter 输出结果。" caption="图 1　Maven 多模块 reactor" />
+
+## 动手写
+
+在 `workspace/9.6` 中修改根 POM、`core/pom.xml`、`core/src/main/java/lesson/Formatter.java`、`app/pom.xml` 和 `app/src/main/java/lesson/Main.java`。
+
+### 第 1 步　声明模块和共享类
+
+根 POM 保留 `core`、`app` 两个 module，在 `Formatter.message` 中返回 `hello, ` 加去掉两端空白的名字。运行后应通过 **3 条**第 1 步判题。
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/steps/step1/pom.xml"
+```
+
+```java file="../../../../lessons/stage-9/9-6-maven/examples/steps/step1/core/src/main/java/lesson/Formatter.java"
+```
+
+### 第 2 步　写 app 到 core 的依赖
+
+在 `app/pom.xml` 的 dependencies 中填写 `com.mll.lesson:core`。在 `Main.main` 调用 `Formatter.message`，用参数或默认值 `maven` 输出结果。运行后应累计通过 **4 条**判题。
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/steps/step2/app/pom.xml"
+```
+
+```java file="../../../../lessons/stage-9/9-6-maven/examples/steps/step2/app/src/main/java/lesson/Main.java"
+```
+
+### 第 3 步　从干净 Maven 仓库复现构建
+
+执行 `mvn -Dmaven.repo.local=/tmp/mll-maven-repo -pl app -am clean package`，确认 reactor 先产出 core JAR，再构建 app。随后运行 exec 插件并检查输出。运行后应累计通过 **6 条**判题。
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/steps/step3/pom.xml"
+```
+
+```java file="../../../../lessons/stage-9/9-6-maven/examples/steps/step3/app/src/main/java/lesson/Main.java"
+```
+
+## 常见错误
+
+- 只在根 POM 写依赖，`app` 的编译类路径仍然找不到 `Formatter`。
+- 忘记把模块放进 `<modules>`，reactor 不会构建它。
+- 只执行 `-pl app`，没有 `-am` 时干净仓库缺少 core 构件。
+- 依赖版本与 parent 版本不一致，reactor 会出现版本解析错误。
+
+## 自测题
+
+<Quiz type="single" question="根 POM 的 modules 表达什么？" options={['reactor 要构建的模块','生产环境端口','JUnit 断言列表','JVM 堆大小']} answer={1} explanation="modules 定义多模块工程的构建边界。" />
+<Quiz type="single" question="app 为什么声明 core 依赖？" options={['让 core 自动成为 HTTP 服务','编译运行都要解析 Formatter','替代 Java 入口类','把所有模块打成一个源文件']} answer={2} explanation="使用方 POM 明确编译类路径和 reactor 关系。" />
+<Quiz type="single" question="`-pl app -am` 的含义是什么？" options={['只运行 app 的单元测试','删除本地仓库','构建 app 及其依赖','启用并行线程']} answer={3} explanation="-am 会同时构建所需的上游模块。" />
+<Quiz type="single" question="packaging=pom 的根项目主要负责什么？" options={['直接生成可执行字节码','替代 app 的 Main','保存运行时用户数据','聚合模块和共享构建配置']} answer={4} explanation="pom 打包类型用于聚合和配置，不直接产出应用 JAR。" />
+<Quiz type="single" question="为什么用独立 maven.repo.local？" options={['强制启用 Gradle','隔离依赖并验证构建','关闭 reactor','跳过编译器']} answer={2} explanation="独立仓库避免已有本地构件掩盖依赖声明问题。" />
+
+## 练习
+
+在 `workspace/9.6` 完成以下真实判题要求：
+
+- 根 POM 声明 `core`、`app` 两个 module，两个模块版本一致。
+- `core` 的 Formatter 去掉名字两端空白并返回 `hello, <name>`。
+- `app` 声明 `com.mll.lesson:core` 依赖，Main 使用 Formatter，缺少参数时使用 `maven`。
+- 使用 `-pl app -am` 的 reactor 构建能生成 core JAR，app 可执行入口存在。
+
+```bash
+cd workspace/9.6
+rm -rf /tmp/mll-maven-repo
+mvn -Dmaven.repo.local=/tmp/mll-maven-repo -pl app -am clean package
+mvn -q -pl app package exec:java -Dexec.mainClass=lesson.Main -Dexec.args=demo
+cd ../..
+pnpm lesson start 9.6
+pnpm lesson test 9.6
+pnpm lesson demo 9.6 --mine
+```
+## 小结
+
+根 POM 定义 reactor 边界，模块 POM 定义自身依赖，生命周期由插件执行。`-pl app -am` 明确选择应用并补齐它的上游模块。
+
+## 延伸阅读
+
+- [Maven POM reference](https://maven.apache.org/pom.html)
+- [Maven reactor guide](https://maven.apache.org/guides/mini/guide-multiple-modules.html)

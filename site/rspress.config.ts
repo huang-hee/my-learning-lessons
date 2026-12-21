@@ -70,7 +70,13 @@ export default defineConfig({
   },
   // 配图放大由 Figure 组件自己实现
   mediumZoom: false,
-  plugins: [curriculumPages({ curriculum, pagesDir: path.join(siteDir, 'theme/pages') })],
+  plugins: [
+    curriculumPages({
+      curriculum,
+      pagesDir: path.join(siteDir, 'theme/pages'),
+      docDirectory,
+    }),
+  ],
   builderConfig: {
     html: {
       // 禁用本地存储时框架的主题初始化脚本会抛错：构建时改写为容错版本，框架升级后对不上就报错

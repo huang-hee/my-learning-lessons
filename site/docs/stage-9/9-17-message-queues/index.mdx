@@ -1,0 +1,99 @@
+---
+lesson: '9.17'
+language: java
+goals:
+  - 说清至少一次投递下的确认、重试与幂等边界
+  - 写出保持 FIFO 且可并发发布的内存队列
+  - 判断失败、重复和异常处理器的结果
+prerequisites:
+  - '9.12'
+---
+
+# 消息队列：投递语义与重复消费
+
+## 为什么需要
+
+HTTP 请求不应一直等待下游通知。队列拆开接收和处理，但重试会造成重复投递。消费者必须在成功后记录幂等键，失败时把消息保留给下一次尝试。
+
+## 原理
+
+<Figure name="stage-9/9-17-message-queues/queue-semantics" caption="图 1　生产者追加消息，消费者成功后记录幂等键" alt="消息按追加顺序进入内存队列，消费者每次取一条，成功后记录 id，失败或异常时消息回到队头，重复 id 被跳过。" />
+
+`publish` 追加到尾部，`poll` 从头部取出。`beginProcessing` 防止同一个 id 同时被处理，`completeProcessing` 只在业务成功后写入完成集合。`drain` 的名字容易让人误解，本实现明确为每次调用最多处理一条消息，失败消息在下一次调用重试。
+
+## 动手写
+
+### 第 1 步：保持 FIFO 和线程安全
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/example/queue/InMemoryQueue.java" lines="1-21"
+```
+
+### 第 2 步：实现幂等状态
+
+### 第 3 步：处理成功、失败和异常
+
+传入 handler 前先校验非空。返回 `null` 等同失败，`RuntimeException` 和 `Error` 都会先清除 in-flight 状态并把消息放回队头，再把异常继续抛给调用方。
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/example/queue/NotificationConsumer.java" lines="1-44"
+```
+
+## 常见错误
+
+### 直接 ack 再处理
+
+处理前崩溃会丢消息。成功完成后才写入 `seen`。
+
+### handler 抛 Error 后消息消失
+
+只捕获 `RuntimeException` 会遗留 in-flight 状态。失败路径要清理状态、重新入队，再继续抛出 `Error`。
+
+### 同 id 正在处理时丢弃消息
+
+并发消费者可能先取出同 id。发现它还在 in-flight 时要放回队列，已完成的重复 id 才能直接丢弃。
+
+### 把至少一次说成恰好一次
+
+故障恢复仍可能重复投递。幂等键只能保证业务副作用只成功一次，不能消除网络重试。
+
+## 自测题
+
+<Quiz type="single" question="失败处理器返回 false 后，消息在哪里？" options={['队头等待再次重试','完成集合永久保存','随机插入队尾','交给前端缓存']} answer={1} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="为什么同 id 正在处理时不能直接丢弃？" options={['FIFO 要求删除重复正文','前一个处理可能失败','seen 集合会恢复消息','Error 一定表示成功']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="handler 返回 null 应按什么处理？" options={['当作成功写入 seen','跳过 beginProcessing','当作失败重新入队','当成新的正文消息']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="处理器抛出 Error 时先做什么？" options={['标记成功并吞掉异常','删除其他待处理消息','把 Error 转成正文','清理状态后重新入队']} answer={4} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+<Quiz type="single" question="FIFO 由哪组操作表达？" options={['按正文排序再取出','尾部追加、头部取出','按线程排序再追加','随机选择一条消息']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+
+## 练习
+
+- 消息按发布顺序取出
+- 空队列安全返回空
+- 同一 id 只被标记一次
+- 消费者对重复 id 不产生第二次通知
+- 失败消息回到队头并可重试
+- null 或 Error 处理器不会遗留 in-flight 状态
+- 队列操作可并发调用而不破坏顺序
+
+```text title="开始"
+mvn -q test
+```
+
+```text title="判题"
+mvn -q -DskipTests=false test
+```
+
+```text title="看效果"
+mvn -q -DtrimStackTrace=false test
+```
+
+## 小结
+
+队列表达顺序，in-flight 表达处理中，幂等表表达已完成 id。每次 `drain` 只处理一条，成功后确认，失败或异常先恢复队列状态再交给调用方。
+
+## 延伸阅读
+
+- [Spring for Apache Kafka exactly-once semantics](https://docs.spring.io/spring-kafka/reference/kafka/exactly-once.html)
+- [Messaging patterns](https://microservices.io/patterns/communication-style/messaging.html)

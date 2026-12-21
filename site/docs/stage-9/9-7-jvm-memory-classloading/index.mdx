@@ -1,0 +1,90 @@
+---
+lesson: '9.7'
+language: java
+goals:
+  - 说清堆、线程栈和元空间各自放什么
+  - 读取堆使用量与上限
+  - 通过 ClassLoader 观察类加载上下文
+  - 用有界实验捕获 OutOfMemoryError 并解释边界
+prerequisites:
+  - '9.1'
+  - '9.2'
+---
+
+## 为什么需要
+
+内存故障要先有可重复的边界。`Main` 读取 MemoryMXBean，报告应用 ClassLoader，并在固定 64 MiB 分配实验中捕获 `OutOfMemoryError`。
+
+## 原理
+
+堆保存对象，线程栈保存调用帧，类元数据位于元空间。`getHeapMemoryUsage` 给出 used 和 max，`Main.class.getClassLoader()` 展示加载上下文。OOME 实验的边界由 `-Xmx` 控制，不能用一次机器默认值推断所有环境。
+
+<Figure name="stage-9/9-7-jvm-memory-classloading/overview" alt="JVM 的堆、线程栈和元空间分工，应用通过 MemoryMXBean 和 ClassLoader 输出观察值。" caption="图 1　JVM 内存区域和类加载器" />
+
+## 动手写
+
+修改 `workspace/9.7/src/main/java/lesson/Main.java`。
+
+### 第 1 步　输出堆上限和类加载器
+
+让 `memorySummary` 输出 `heap.used` 与 `heap.max`，让 `loadCount` 返回 `getDefinedPackages().length`。主程序打印 ClassLoader 名称和包数量。运行后应通过 **5 条**第 1 步判题。
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step1/src/main/java/lesson/Main.java"
+```
+
+### 第 2 步　做可重复的 OOME 实验
+
+在 `boundedAllocation` 循环申请 64 个 1 MiB 数组并捕获 `OutOfMemoryError`，输出 `allocation=limited` 和已申请块数。用 `java -Xmx32m -cp target/classes lesson.Main` 复现受限结果。运行后应累计通过 **6 条**判题。
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step2/src/main/java/lesson/Main.java"
+```
+
+### 第 3 步　比较边界而非耗时
+
+去掉小堆参数运行同一程序，观察它可能输出 `allocation=completed`。记录 `heap.max` 和 allocation 结果，不把机器耗时当成判定标准。运行后应累计通过 **6 条**判题。
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step3/src/main/java/lesson/Main.java"
+```
+
+## 常见错误
+
+- 把 `heap.max` 当成当前已用内存，读错指标含义。
+- 只捕获 `Exception`，`OutOfMemoryError` 不会被处理。
+- 让分配循环无限增长，实验可能拖垮判题 JVM。
+- 把不同 `-Xmx` 的耗时直接比较，忽略机器和收集器差异。
+
+## 自测题
+
+<Quiz type="single" question="MemoryMXBean 的 heap.max 表示什么？" options={['JVM 堆上限','线程数量','类路径长度','GC 日志行数']} answer={1} explanation="堆使用量对象同时提供已用和上限信息。" />
+<Quiz type="single" question="为什么 OOME 实验必须固定 -Xmx？" options={['让 JVM 跳过字节码验证','让边界在不同机器上可复现','让 ClassLoader 变成 null','让 GC 永远不运行']} answer={2} explanation="堆上限由参数固定后，实验现象才可比较。" />
+<Quiz type="single" question="getDefinedPackages 观察的是什么？" options={['堆中对象数量','线程栈深度','已定义的包集合','Maven 模块顺序']} answer={3} explanation="它返回加载器上下文中的已定义包。" />
+<Quiz type="single" question="为什么分配循环必须有上限？" options={['让元空间自动清空','保证耗时恒定为零','关闭所有 GC','避免失控并保持可重复']} answer={4} explanation="固定块数限制资源消耗，才能安全比较边界。" />
+<Quiz type="single" question="线程栈主要保存什么？" options={['所有堆对象的副本','调用帧和局部变量','Maven 依赖图','GC 日志文件']} answer={2} explanation="每个线程的栈随调用压入和弹出栈帧。" />
+
+## 练习
+
+在 `workspace/9.7/src/main/java/lesson/Main.java` 完成以下真实判题要求：
+
+- `memorySummary` 输出非负的 `heap.used` 和正数 `heap.max`。
+- `loadCount` 返回当前 ClassLoader 定义的包数量，主程序输出 loader 类名和 packages。
+- 固定 `-Xmx32m` 启动时，64 个 1 MiB 分配捕获 OOME 并输出 `allocation=limited`，进程正常退出。
+- 默认堆启动时，输出 `allocation=completed blocks=64`，并且 heap.max 为正数。
+
+```bash
+cd workspace/9.7
+mvn -q package
+java -Xmx32m -cp target/classes lesson.Main
+java -cp target/classes lesson.Main
+cd ../..
+pnpm lesson start 9.7
+pnpm lesson test 9.7
+pnpm lesson demo 9.7 --mine
+```
+## 小结
+
+MemoryMXBean 提供结构化的堆观察值，ClassLoader 提供加载上下文，有界分配把 OOME 变成可复现的实验结果。`-Xmx32m` 只是本实验边界，不能代表所有部署上限。
+
+## 延伸阅读
+
+- [Java SE 21 MemoryMXBean](https://docs.oracle.com/en/java/javase/21/docs/api/java.management/java/lang/management/MemoryMXBean.html)
+- [Java SE 21 ClassLoader](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ClassLoader.html)

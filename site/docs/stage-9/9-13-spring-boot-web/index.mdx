@@ -1,0 +1,92 @@
+---
+lesson: '9.13'
+language: java
+goals:
+  - 说清 starter 依赖和自动配置解决的启动工作
+  - 写出带校验的请求对象和响应控制器
+  - 写出保持 Unicode 码点顺序的 SSE 流式响应
+  - 判断 HTTP、校验和流式响应的可观察行为
+prerequisites:
+  - '9.12'
+---
+
+Spring Boot 3.5.0 的 Web starter 提供 MVC、JSON 和嵌入式服务器的默认组合。本课把依赖固定在 Maven parent，应用可以启动真实 HTTP 端点。控制器、校验和流式切分也可以离线测试。
+
+## 为什么需要
+
+如果每个接口都手写 JSON 解析、参数检查和连接管理，业务代码会被协议细节包围。控制器接收已校验的请求，服务只处理业务结果。
+
+## 原理
+
+![Web 请求经过校验、控制器处理，再按顺序产生流式响应。](./assets/flow.png)
+
+`@RestController` 把返回值写入响应体。`@Valid` 触发 Bean Validation，`@NotBlank` 拒绝空白 prompt。`/stream` 返回 `SseEmitter`，以 `text/event-stream` 逐项发送 token，客户端可以在响应结束前读取增量。
+
+## 动手写
+
+### 第一步，声明请求约束
+
+在 `ChatRequest.prompt` 上保留 `@NotBlank`，并让控制器映射 `/chat`。这一步满足启动、校验和 HTTP 方法映射三条要求。
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step-1/src/main/java/com/example/App.java"
+```
+
+### 第二步，生成回显和顺序流
+
+`reply` 返回 `echo: ` 加 prompt，`stream` 通过 `SseEmitter` 发送按 Unicode 码点切分的 token。运行 `mvn -q spring-boot:run` 后，可用 POST `/chat` 和 GET `/stream?prompt=...` 访问端点。参考答案位于 `solution/src/main/java/com/example/App.java`。
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step-2/src/main/java/com/example/App.java"
+```
+
+## 常见错误
+
+### 空白请求进入业务层
+
+约束放在请求字段，并让入口触发验证。
+
+### 先把流收集成一个大字符串
+
+收集会丢掉增量边界，客户端只能等到末尾。
+
+### 按 UTF-16 下标切 emoji
+
+`codePoints()` 可以按码点遍历，避免代理对被拆开。
+
+### 把控制器当作业务服务
+
+控制器负责协议适配，生成逻辑应留在服务 Bean。
+
+## 自测题
+
+<Quiz question="`@NotBlank` 的作用是什么？" options={['拒绝空白文本','把字符串自动翻译成 JSON','让响应变成 SSE','创建一个数据库事务']} answer={1} explanation="它是 Bean Validation 约束。" />
+<Quiz question="为什么流式输出要保留顺序？" options={['顺序无关，网络会自动排序','按服务端顺序拼接增量','先排序能减少校验次数','控制器只能返回一个字符串']} answer={2} explanation="顺序是增量语义的一部分。" />
+<Quiz question="空白 prompt 的 HTTP 结果应是什么？" options={['返回 200 并把空白原样回显','自动替换成默认 prompt','入口校验失败，不进入业务','改成 SSE 后再校验']} answer={3} explanation="校验在控制器入口拒绝无效请求。" />
+<Quiz question="为什么使用 codePoints？" options={['把所有字符转成 ASCII','让网络自动恢复顺序','把响应合并成一个字符串','按 Unicode 码点切分 emoji']} answer={4} explanation="Java 的 char 可能只表示代理对的一半。" />
+<Quiz question="SSE 响应应声明哪个媒体类型？" options={['application/octet-stream','text/event-stream','text/plain; charset=ascii','application/x-www-form-urlencoded']} answer={2} explanation="客户端据此按事件流读取增量。" />
+
+## 练习
+
+- 请求字段带 `@NotBlank` 校验约束。
+- 控制器回显 prompt 并带有 `echo: ` 前缀。
+- 空白 prompt 能被 Validator 拒绝。
+- 流式结果保持输入码点顺序。
+- 流式结果按项返回，不改变项数。
+
+```text title="开始"
+pnpm lesson start 9.13
+```
+```text title="判题"
+pnpm lesson test 9.13
+```
+```text title="看效果"
+pnpm lesson demo 9.13
+```
+
+## 小结
+
+starter 依赖集中管理版本，控制器负责 HTTP 边界，校验在入口完成，流式结果保持顺序。
+
+## 延伸阅读
+
+- [Spring Boot 3.5 Reference](https://docs.spring.io/spring-boot/3.5/reference/)
+- [Spring MVC Validation](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html)

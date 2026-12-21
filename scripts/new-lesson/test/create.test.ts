@@ -119,6 +119,33 @@ describe('createLesson', () => {
     );
   });
 
+  it('java 模板：生成 Java 21 Maven 项目和 JUnit 判题骨架', async () => {
+    const root = tempRoot();
+    const created = await createLesson({ repoRoot: root, curriculum, id: '1.9', template: 'java' });
+    const dir = join(root, created.dir);
+    const meta = readLessonJson(join(dir, 'lesson.json'));
+    expect(meta.ok ? meta.lesson : meta.issues).toMatchObject({
+      language: 'java',
+      toolchain: ['java', 'maven'],
+      test: {
+        reporter: 'junit',
+        command: [
+          'node',
+          '{lesson}/../../../packages/lesson-cli/src/java.ts',
+          '{target}',
+          '{tests}',
+          '{report}',
+        ],
+      },
+    });
+    expect(readFileSync(join(dir, 'pom.xml'), 'utf8')).toContain(
+      '<maven.compiler.release>21</maven.compiler.release>',
+    );
+    const testsPom = readFileSync(join(dir, 'tests/pom.xml'), 'utf8');
+    expect(testsPom).toContain('junit-jupiter');
+    expect(testsPom).toContain('maven-surefire-plugin');
+  });
+
   it.each(['1.9', 'r.1'])(
     'python 模板（%s）：lesson-kit 的路径依赖从课程目录指向仓库的 packages/lesson-kit-py',
     async (id) => {

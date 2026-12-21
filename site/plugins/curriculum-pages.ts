@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type { Curriculum } from '@mll/curriculum';
 import type { PageIndexInfo, RspressPlugin } from '@rspress/core';
@@ -6,6 +7,8 @@ interface CurriculumPagesOptions {
   curriculum: Curriculum;
   /** 页面组件所在目录（绝对路径），虚拟页面用绝对路径引入组件 */
   pagesDir: string;
+  /** 课文目录（绝对路径），用于跳过已经有正文的编写中课程 */
+  docDirectory: string;
 }
 
 /**
@@ -52,8 +55,18 @@ const mdxPage = (frontmatter: Record<string, string | boolean>, body: string) =>
  * 按课程总表生成阶段页和编写中页面：数量随总表变化，生成比手写文件更不容易与总表脱节。
  * 这些页面都不进搜索索引（search: false），搜索只覆盖已上线的课文。
  */
-export function curriculumPages({ curriculum, pagesDir }: CurriculumPagesOptions): RspressPlugin {
+export function curriculumPages({
+  curriculum,
+  pagesDir,
+  docDirectory,
+}: CurriculumPagesOptions): RspressPlugin {
   const component = (name: string) => JSON.stringify(path.join(pagesDir, `${name}.tsx`));
+  const hasLessonPage = (lesson: Curriculum['lessons'][number]) => {
+    const stage = curriculum.stages.find((item) => item.id === lesson.stage);
+    return Boolean(
+      stage && existsSync(path.join(docDirectory, stage.slug, lesson.slug, 'index.mdx')),
+    );
+  };
   return {
     name: 'mll-curriculum-pages',
     addPages() {
@@ -65,7 +78,7 @@ export function curriculumPages({ curriculum, pagesDir }: CurriculumPagesOptions
         ),
       }));
       const writingPages = curriculum.lessons
-        .filter((lesson) => lesson.status === 'writing')
+        .filter((lesson) => lesson.status === 'writing' && !hasLessonPage(lesson))
         .map((lesson) => {
           const stage = curriculum.stages.find((item) => item.id === lesson.stage);
           return {

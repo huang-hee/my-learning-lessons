@@ -1,0 +1,87 @@
+---
+lesson: '9.5'
+language: java
+goals:
+  - 说清受检异常如何把失败交给调用方
+  - 写出带 cause 的领域异常
+  - 用 try-with-resources 关闭 Reader
+  - 判断空结果、缺失和读取失败的差别
+prerequisites:
+  - '9.1'
+  - '9.2'
+---
+
+## 为什么需要
+
+文件、网络和队列读取都可能失败。方法需要把原始原因带给上层，同时保证异常路径关闭资源。本节在 `lesson.Main` 中用 Reader 演示这两个契约。
+
+## 原理
+
+`TaskException` 是受检异常，构造器同时接收上下文消息和 cause。`readFirstLine` 用 `try (Reader reader = source)`，因此正常返回和 `IOException` 路径都会关闭 Reader。空输入是合法结果，读取失败才包装成异常。
+
+<Figure name="stage-9/9-5-exceptions-resources/overview" alt="Reader 在成功和失败路径都经过 try-with-resources 关闭，IOException 被包装为带 cause 的 TaskException。" caption="图 1　异常包装和资源关闭" />
+
+## 动手写
+
+修改 `workspace/9.5/src/main/java/lesson/Main.java`。
+
+### 第 1 步　读取第一行并关闭成功路径资源
+
+在 `readFirstLine` 中声明 `throws TaskException`，用 `try (Reader reader = source)` 逐字符读取到换行或 EOF。异常分支先抛出 `TaskException`，暂时不要求保留 cause。运行后应通过 **2 条**第 1 步判题。
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step1/src/main/java/lesson/Main.java"
+```
+
+### 第 2 步　包装 IOException 并保留 cause
+
+在 catch 中执行 `throw new TaskException("读取任务失败", error)`。不要返回一个没有类型的错误字符串。判题会注入会抛 IOException 的 Reader，并检查它已关闭以及 cause 类型。运行后应累计通过 **4 条**判题。
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step2/src/main/java/lesson/Main.java"
+```
+
+### 第 3 步　区分空输入和成功输出
+
+让 `run(true)` 返回空字符串，`run(false)` 返回 `ready`，并在主程序中打印两种结果。运行后应累计通过 **6 条**判题。
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step3/src/main/java/lesson/Main.java"
+```
+
+## 常见错误
+
+- 在 catch 中返回错误文本，调用方无法按异常类型处理失败。
+- 只在成功分支调用 `close`，导致读取异常时泄漏资源。
+- 把 EOF 当成 IOException，空输入就无法表达为合法结果。
+- 创建领域异常时丢掉 `cause`，日志只能看到外层消息。
+
+## 自测题
+
+<Quiz type="single" question="try-with-resources 在 IOException 路径的行为是什么？" options={['先关闭 Reader，再交给 catch','跳过 close 直接退出 JVM','把 Reader 变成 null','只关闭没有异常的资源']} answer={1} explanation="资源声明在 try 头部时，离开代码块会自动关闭。" />
+<Quiz type="single" question="领域异常为什么保留 cause？" options={['为了让异常变成 unchecked','上层可看到原始 IOException','为了跳过日志记录','为了延长 Reader 生命周期']} answer={2} explanation="cause 保留底层失败上下文，便于定位和恢复。" />
+<Quiz type="single" question="空输入和读取失败的区别是什么？" options={['二者都返回 null','二者都应重试十次','空输入为空结果，失败抛异常','空输入必须抛 IOException']} answer={3} explanation="EOF 是正常数据边界，IOException 是失败。" />
+<Quiz type="single" question="受检异常的调用方需要做什么？" options={['忽略所有编译错误','把 Reader 强制转换成 String','关闭 JVM','捕获或继续声明该异常']} answer={4} explanation="Java 编译器要求调用方捕获受检异常或在方法签名继续声明。" />
+<Quiz type="single" question="资源关闭失败时，try-with-resources 如何保留信息？" options={['静默吞掉所有异常','关闭异常可作为 suppressed 保留','覆盖原始 IOException 且不留记录','自动重试到成功']} answer={2} explanation="关闭阶段异常会附加到主异常的 suppressed 列表。" />
+
+## 练习
+
+在 `workspace/9.5/src/main/java/lesson/Main.java` 完成以下真实判题要求：
+
+- `readFirstLine` 从 Reader 读取首行并在成功返回后关闭 Reader。
+- 读取抛出 IOException 时关闭 Reader，抛出消息为 `读取任务失败` 的 TaskException，并保留 IOException 为 cause。
+- `run(true)` 返回空字符串，`run(false)` 返回 `ready`。
+
+```bash
+cd workspace/9.5
+mvn -q test
+cd ../..
+pnpm lesson start 9.5
+pnpm lesson test 9.5
+pnpm lesson demo 9.5 --mine
+```
+## 小结
+
+try-with-resources 覆盖正常和异常退出路径。受检异常把处理责任交给调用方，`cause` 保留底层诊断信息，EOF 空结果与读取失败保持不同语义。
+
+## 延伸阅读
+
+- [Java SE 21 AutoCloseable](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/AutoCloseable.html)
+- [Java SE 21 Throwable cause](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Throwable.html)

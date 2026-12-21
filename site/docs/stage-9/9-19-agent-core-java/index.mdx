@@ -1,0 +1,102 @@
+---
+lesson: '9.19'
+language: java
+goals:
+  - 说清 Java Agent Core 的 HTTP、状态和持久化边界
+  - 写出按契约推进任务、事件和工具审批的服务
+  - 判断 SSE 续传、幂等键和归属隔离的失败原因
+prerequisites:
+  - '9.1'
+  - '9.5'
+  - '9.18'
+---
+
+# 实战：Agent 服务核心（Java 版）
+
+## 为什么需要
+
+工作台只依赖 HTTP 契约。服务换成 Java 后，任务状态、事件顺序和错误语义仍要保持一致。本节把前面的 Java、并发、SQLite 和 JUnit 收束成可运行的 Agent Core。
+
+## 原理
+
+<Figure name="stage-9/9-19-agent-core-java/agent-core-java" caption="图 1　请求经过处理器和状态机，事件先写入 SQLite 再由 SSE 发送" alt="HTTP 请求经过 HttpServer 处理器进入任务状态机，状态机把 runs、events、messages 写入 SQLite，SSE 从持久化事件续传。" />
+
+处理器校验 API Key、请求体和幂等键，再把任务交给执行器。执行器推进 `queued`、`running`、`waiting_approval`、`completed`、`failed` 和 `cancelled`。事件先持久化，SSE 才发送，这样 `Last-Event-ID` 能从 SQLite 补发。`save_note` 在 `waiting_approval` 状态停住，批准时再校验最终参数。
+
+```java file="../../../../projects/agent-core/java/src/main/java/agent/Main.java" lines="52-55"
+```
+
+## 动手写
+
+### 第 1 步：先让服务启动
+
+在 `Main.App` 中读取环境变量、建立 SQLite 表和数据库文件锁。运行下面的命令，确认 `/healthz` 返回 200。
+
+```text
+mvn -f projects/agent-core/java/pom.xml package
+java -jar projects/agent-core/java/target/agent-core-java-1.jar
+```
+
+### 第 2 步：实现任务和事件状态机
+
+实现 `create`、`execute`、`runEvent` 和 `ownerRun`。创建任务时保存用户消息，执行时先写 `run.started`，终态只写一次。不同 API Key 只能读取自己的任务。
+
+```java file="../../../../projects/agent-core/java/src/main/java/agent/Main.java" lines="56-80"
+```
+
+### 第 3 步：补 SSE 续传与审批
+
+在 `sse` 中读取 `Last-Event-ID` 后补发持久化事件，在 `approve` 中只允许当前等待中的调用接受决定。`arguments` 通过同一工具 Schema 校验，错误响应的 `details.fields` 列出全部出错字段。
+
+```java file="../../../../projects/agent-core/java/src/main/java/agent/Main.java" lines="88-94"
+```
+
+## 常见错误
+
+### 只检查 `/healthz` 就认为服务完成
+
+契约还会检查事件顺序、取消、重启恢复和归属隔离。用契约测试验证整条链路。
+
+### 先推送事件再写数据库
+
+断线发生在写库之前时，客户端无法用 `Last-Event-ID` 补回事件。先提交 SQLite 事务，再发送到 SSE 队列。
+
+### 把会话串行做成全局串行
+
+同一会话只能有一个未结束任务，不同会话仍应并行。按 `session_id` 检查占用。
+
+### `save_note` 使用固定 owner
+
+笔记必须保存实际 API Key 的 hash。固定字符串会让不同调用者共享数据。
+
+## 自测题
+
+<Quiz type="single" question="SSE 断线重连时应以什么为依据补发？" options={['客户端的内存数组','Last-Event-ID 对应的持久化事件序号','当前时间戳','服务端线程名']} answer={2} explanation="持久化序号能让补发与实时事件衔接且不重不漏。" />
+<Quiz type="single" question="为什么同一会话要限制一个未结束任务？" options={['避免会话消息和状态互相覆盖','让所有会话都只能用一个线程','减少 JSON 字段数量','让数据库不必建立索引']} answer={1} explanation="会话串行是任务状态和消息顺序的边界。" />
+
+## 练习
+
+- API Key 只能读取自己创建的任务和消息
+- 同一会话存在未结束任务时返回 `session_busy`
+- 幂等键重复同一请求返回原任务，参数变化返回 `idempotency_conflict`
+- 事件先持久化，再按 `Last-Event-ID` 补发 SSE
+- `save_note` 必须等待审批，批准后的参数按工具 Schema 校验
+- 审批参数有多个错误时，`details.fields` 列出全部字段
+- 模型返回 429 时仅在响应头存在整数 `Retry-After` 时写入 `details.retry_after`
+- 笔记使用实际 owner hash 保存
+
+```text
+mvn -f projects/agent-core/java/pom.xml package
+pnpm contract --target projects/agent-core/java
+curl -H 'Authorization: Bearer demo-key' http://127.0.0.1:4020/healthz
+```
+
+## 小结
+
+Java Agent Core 的边界由 HTTP 校验、任务状态机、SQLite 事件持久化和 SSE 续传共同组成。契约测试固定了跨语言实现必须保持的行为。
+
+## 延伸阅读
+
+- [Agent Core 统一规格](https://github.com/huang-hee/my-learning-lessons/blob/main/projects/agent-core/spec/README.md)
+- [Agent Core OpenAPI](https://github.com/huang-hee/my-learning-lessons/blob/main/projects/agent-core/spec/openapi.yaml)
+- [Java 21 HttpServer 文档](https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpServer.html)

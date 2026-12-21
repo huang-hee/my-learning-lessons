@@ -1,0 +1,104 @@
+---
+lesson: '9.20'
+language: java
+goals:
+  - 说清授权码、审批和 Webhook 的边界契约
+  - 写出带 TTL、幂等和签名校验的集成服务
+  - 判断重放、状态冲突和开放重定向的失败原因
+prerequisites:
+  - '9.14'
+  - '9.16'
+  - '9.19'
+---
+
+# 实战：企业系统对接服务
+
+## 为什么需要
+
+企业工作台同时接入身份提供方、人工审批系统和回调通知。每个外部边界都有重试和失败恢复，混在一个控制器里就无法判断请求是否可重放。本节用本地 fake IdP 和内存状态演示可重复的集成骨架。
+
+## 原理
+
+<Figure name="stage-9/9-20-enterprise-integration/enterprise-boundaries" caption="图 1　凭证、审批和 Webhook 各自校验输入与重复请求" alt="fake IdP 生成带 PKCE 的短期授权码，服务边界校验 TTL 并一次性消费，审批状态从 pending 到 approved，Webhook 用 HMAC、时间戳和事件 ID 防重放。" />
+
+授权码绑定客户端和回调地址，默认 60 秒过期，成功交换后立即删除。审批创建用 `Idempotency-Key` 和请求体 hash 绑定资源，同一键的不同请求返回冲突。审批只允许 `pending → approved`。Webhook 要求 `X-Webhook-Timestamp` 和 `X-Webhook-Signature`，签名是 `HMAC-SHA256(timestamp + '.' + body)`，时间戳偏差超过 5 分钟或签名不匹配就拒绝。请求体限制为 64 KiB。
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/enterprise/Main.java" lines="72-104"
+```
+
+## 动手写
+
+### 第 1 步：实现授权码登录
+
+在 `authorize` 中只接受登记的 `lesson-web` 和回调地址，保存 code challenge 与签发时间。在 `token` 中校验客户端、回调、PKCE 和 TTL，通过后原子删除授权码。
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/enterprise/Main.java" lines="53-95"
+```
+
+### 第 2 步：实现审批幂等和状态转移
+
+在 `approval` 中先比较幂等键对应的请求体 hash，再创建 `pending` 资源。相同请求重放返回原资源，不同请求返回 `idempotency_conflict`。批准只接受 `pending`，重复批准返回 `approval_state_conflict`。
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/enterprise/Main.java" lines="97-143"
+```
+
+### 第 3 步：验证 Webhook 签名和重放
+
+读取并限制请求体，再校验时间戳和 HMAC。事件 ID 首次出现时返回 `duplicate:false`，相同事件和相同正文重放返回 `duplicate:true`，同一事件 ID 配不同正文返回 `event_id_conflict`。
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/enterprise/Main.java" lines="145-190"
+```
+
+## 常见错误
+
+### 授权码交换成功后仍能再次使用
+
+授权码是一次性凭证。交换成功必须在同一临界区删除。
+
+### 只用请求正文去重 Webhook
+
+重试请求正文可能变化，稳定的事件 ID才是去重键。正文变化时应报告冲突。
+
+### 先执行业务动作再写幂等记录
+
+重试会产生第二次副作用。先记录幂等键和请求 hash，再推进资源状态。
+
+### 直接拼接外部回调地址
+
+只接受登记的完整回调地址，避免开放重定向。
+
+### 只检查签名不检查时间戳
+
+旧请求可能被重新发送。签名和时间戳必须一起校验。
+
+## 自测题
+
+<Quiz type="single" question="授权码交换成功后应如何处理原授权码？" options={['立即删除并拒绝再次交换','保留到服务重启','复制成两个新授权码','只写入访问日志']} answer={1} explanation="授权码是一次性凭证，成功交换后不能再次使用。" />
+<Quiz type="single" question="相同幂等键带不同正文时应返回什么？" options={['返回第一次资源并忽略差异','返回 idempotency_conflict','创建第二个审批资源','把正文拼接后继续执行']} answer={2} explanation="幂等键绑定请求语义，正文变化说明调用者复用了错误的键。" />
+
+## 练习
+
+- 未登记的回调地址返回 4xx，且不生成重定向
+- 授权码校验 PKCE、TTL，并在成功交换后拒绝二次使用
+- 相同 `Idempotency-Key` 和正文返回同一审批资源
+- 同一幂等键的不同正文返回 `idempotency_conflict`
+- 审批只允许 `pending → approved`，重复批准返回状态冲突
+- Webhook 校验 HMAC 签名和 5 分钟时间戳窗口
+- 相同事件 ID 的重放只产生一次副作用，不同正文返回事件冲突
+- 超过 64 KiB 的请求体返回 `request_too_large`
+
+```text
+mvn -f lessons/stage-9/9-20-enterprise-integration/solution/pom.xml package
+node lessons/stage-9/9-20-enterprise-integration/tests/run-grade.mjs lessons/stage-9/9-20-enterprise-integration/solution /tmp/9-20-junit.xml
+curl -i 'http://127.0.0.1:4030/healthz'
+```
+
+## 小结
+
+企业集成的可靠性来自短期一次性凭证、可核对的幂等键、单向状态转移和带时间窗口的签名验证。示例使用本地 fake 服务和进程内 Map，未覆盖真实 IdP、消息队列和持久化审计。
+
+## 延伸阅读
+
+- [OAuth 2.0 授权码许可](https://www.rfc-editor.org/rfc/rfc6749#section-4.1)
+- [OAuth 2.0 PKCE](https://www.rfc-editor.org/rfc/rfc7636)
+- [Webhook 签名校验](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)

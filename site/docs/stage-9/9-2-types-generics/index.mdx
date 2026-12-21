@@ -1,0 +1,92 @@
+---
+lesson: '9.2'
+language: java
+goals:
+  - 写出用接口表达能力、用记录表达数据的事件模型
+  - 用 sealed interface 限定事件变体并在 switch 中穷尽处理
+  - 用泛型保证事件载荷和读取方的类型一致
+  - 判断类型擦除对运行时 instanceof 和重载的影响
+prerequisites:
+  - '9.1'
+---
+
+## 为什么需要
+
+事件模型需要同时表达固定字段和有限变体。`record` 适合不可变数据，`sealed interface` 把变体列在类型声明中，泛型信封让读取方保留具体事件类型。
+
+## 原理
+
+`Event` 只声明 `id()`，并通过 `permits` 限定 `UserSignedUp` 和 `FileUploaded`。`EventEnvelope<T extends Event>` 把事件和发生时间绑在一起。Java 泛型主要在编译期检查，运行时不能写 `instanceof EventEnvelope<UserSignedUp>` 这样的参数化判断。类型擦除也意味着不能只靠泛型参数重载两个方法，例如 `use(List<String>)` 和 `use(List<Integer>)` 会产生同样的擦除签名。
+
+`sealed` 是编译契约，普通 `interface` 允许任意新实现，穷举 `switch` 也失去边界。记录组件通过访问器暴露数据，不能照搬 JavaScript 对象随时添加字段的习惯。
+
+<Figure name="stage-9/9-2-types-generics/9-2-types-generics" caption="图 1　事件接口、记录和泛型信封" alt="事件变体实现 sealed interface，由泛型信封携带具体事件并在 switch 中处理。" />
+
+## 动手写
+
+修改 `workspace/9.2/src/main/java/com/example/events/` 下的四个文件。每一步完成后在 `workspace/9.2/` 执行 `mvn -q test`，并运行 `pnpm lesson test 9.2` 检查进度。
+
+### 第 1 步　先完成记录和 sealed 接口
+
+确认两个记录实现 `Event` 并暴露 `id()`，保留 `permits` 列表，不要把事件字段改成可变 setter。完成后应通过 3 / 7 条。
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step1/src/main/java/com/example/events/Event.java" lines="1-2"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step1/src/main/java/com/example/events/UserSignedUp.java" lines="1-2"
+```
+
+### 第 2 步　实现泛型信封边界
+
+在 `EventEnvelope` 构造器拒绝 `null` 事件和负的 `occurredAt`。保持 `T extends Event`，这样 `event()` 仍返回具体类型。完成后应通过 5 / 7 条。
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step2/src/main/java/com/example/events/EventEnvelope.java" lines="1-6"
+```
+
+### 第 3 步　用穷举 switch 生成描述
+
+在 `describe()` 对 `UserSignedUp` 返回 `signup:<email>`，对 `FileUploaded` 返回 `file:<path>:<bytes>`。完成后应通过 7 / 7 条。
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step3/src/main/java/com/example/events/EventEnvelope.java" lines="1-6"
+```
+
+## 常见错误
+
+- 用普通 `interface` 代替 sealed 接口。新增实现不会再被编译器限制，事件边界会失效。
+- 写 `instanceof EventEnvelope<UserSignedUp>`。类型擦除后运行时没有这个参数化类型。
+- 只用 `Event` 强转具体事件。强转绕过泛型检查，错误会推迟到运行时。
+- 负时间戳被信封接受。构造器应立即拒绝负值，避免无效事件进入后续管道。
+
+## 自测题
+
+<Quiz type="single" question="record 最适合表达什么？" options={['字段固定的不可变数据载体','全局可变缓存','线程池调度器','HTTP 连接池']} answer={1} explanation="record 自动提供组件访问和基于字段的值语义。" />
+<Quiz type="single" question="sealed interface 的直接作用是什么？" options={['让所有对象自动序列化','列出允许的实现类型','禁止构造器参数','把泛型变成运行时类型']} answer={2} explanation="允许的实现由 permits 明确列出。" />
+<Quiz type="single" question="为什么 `instanceof EventEnvelope<UserSignedUp>` 不可用？" options={['record 不能被判断','sealed 接口禁止 instanceof','泛型参数在运行时擦除','UserSignedUp 没有 id']} answer={3} explanation="擦除后 JVM 看不到参数化类型参数。" />
+<Quiz type="single" question="事件信封为何声明 `T extends Event`？" options={['让所有事件自动变成字符串','允许任意对象跳过校验','把 occurredAt 改成泛型字段','限制载荷并保留具体事件访问器']} answer={4} explanation="上界保证载荷至少具备 Event 的契约，同时让读取方保留 T。" />
+<Quiz type="single" question="下面哪种重载会因类型擦除冲突？" options={['两个方法分别接收 String 和 int','两个方法只在 List 的泛型参数上不同','两个方法名称不同但参数相同','两个构造器参数个数不同']} answer={2} explanation="List<String> 和 List<Integer> 擦除后都是 List，不能作为同一类中的重载区分。" />
+
+## 练习
+
+- 记录按组件访问
+- 密封事件统一 id
+- Event 保持密封变体边界
+- 泛型信封保留事件
+- 记录校验发生时间
+- switch 覆盖注册事件
+- switch 覆盖文件事件
+
+```bash
+pnpm lesson start 9.2
+cd workspace/9.2 && mvn -q test
+cd workspace/9.2 && node ../../lessons/stage-9/9-2-types-generics/examples/demo.mjs .
+```
+
+## 小结
+
+record 表达数据，sealed interface 表达有限变体，泛型信封把具体事件类型带到读取方。
+
+## 延伸阅读
+
+- [Java 21 record 规范](https://docs.oracle.com/javase/specs/jls/se21/html/jls-8.html#jls-8.10)
+- [Java 21 sealed classes 规范](https://docs.oracle.com/javase/specs/jls/se21/html/jls-8.html#jls-8.1.6)
+- [Java 泛型擦除教程](https://docs.oracle.com/javase/tutorial/java/generics/erasure.html)

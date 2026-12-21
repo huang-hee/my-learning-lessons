@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CaseResult } from './reporters/index.ts';
 
@@ -138,8 +138,25 @@ function findLocation(
 }
 
 function realOrSelf(path: string): string {
+  if (existsSync(path)) {
+    try {
+      return realpathSync(path);
+    } catch {
+      return path;
+    }
+  }
+  // macOS 的临时目录常通过 /var -> /private/var 符号链接访问。错误位置对应的
+  // 文件通常还不存在，先解析已有父目录，再把不存在的后缀接回去，避免相对路径出现一串 ../。
+  const suffix: string[] = [];
+  let current = path;
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) return path;
+    suffix.unshift(basename(current));
+    current = parent;
+  }
   try {
-    return existsSync(path) ? realpathSync(path) : path;
+    return join(realpathSync(current), ...suffix);
   } catch {
     return path;
   }
