@@ -1,0 +1,122 @@
+---
+id: 10.5
+title: context 与取消
+description: 用 context 把超时和取消信号传到每一层 Go 工作函数
+prerequisites:
+  - 10.4
+objectives:
+  - 说清 context 为什么要沿调用链传递
+  - 写出能响应 deadline 和取消信号的 Go 函数
+  - 判断取消后 goroutine 和结果通道是否能正常收尾
+---
+
+# context 与取消
+
+上一节的并发任务会启动多个 goroutine。调用者如果已经超时，任务仍然继续运行，就会占着连接、内存和结果通道。Go 用 `context.Context` 传递截止时间和取消信号。它不是一个全局开关，函数要主动监听 `ctx.Done()` 才会停止。
+
+## 为什么需要
+
+HTTP 请求、队列消费和后台任务都可能在结果返回前被取消。把取消信号作为函数的第一个参数，调用链上的每一层都能在等待期间退出。
+
+## 原理
+
+`WithTimeout` 在 deadline 到达时关闭 `Done` 通道，并让 `Err` 返回 `context.DeadlineExceeded`。调用方主动执行 `cancel` 时，`Err` 返回 `context.Canceled`。
+
+```text
+调用者 ctx
+  └─ doWork(ctx)
+       ├─ 等待计时器
+       └─ 监听 ctx.Done()
+```
+
+函数返回后要释放自己创建的资源。goroutine 发送结果时使用有缓冲通道，或同时监听 `ctx.Done()`，避免接收方已经退出后永久阻塞。
+
+![父 context 把取消信号传给任务编排，再由每个工作选择完成或取消路径。](./assets/context-cancellation.png)
+
+## 动手写
+
+### 第 1 步：让单个工作响应取消
+
+打开 `main.go` 的 `doWork`。计时器和 `ctx.Done()` 放进同一个 `select`。先运行判题，应该满足 6 条要求。
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step1/main.go" lines="1-28"
+```
+
+### 第 2 步：把取消传给任务编排
+
+打开 `runTasks`。每个任务都使用同一个 `ctx`，收到取消错误后让编排函数返回。不要创建无法关闭的结果发送路径。
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step2/main.go" lines="1-58"
+```
+
+完成后累计通过 **6 / 6** 条。
+
+### 第 3 步：检查资源收尾
+
+运行带 deadline 的测试，确认取消后没有遗留工作 goroutine。真实服务里还要在 `defer` 中关闭文件、响应体和数据库游标。
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step3/main.go" lines="1-58"
+```
+
+参考实现通过 **6 / 6** 条。
+
+## 常见错误
+
+### 把 context 存进结构体
+
+请求级 context 应该作为参数传递。存进长生命周期结构体会把一次请求的 deadline 带到下一次请求。
+
+### 只检查 `ctx.Err()` 一次
+
+工作函数在检查之后仍可能等待很久。等待计时器、通道或网络响应时，要把 `ctx.Done()` 放进同一个 `select`。
+
+### 取消后继续向无接收者的通道发送
+
+接收方可能已经返回。发送结果时使用带容量的通道，或同时监听 `ctx.Done()`。
+
+### 把 `context.Background()` 传进每一层
+
+这样会切断上游的取消信号。只有程序入口或测试根节点才创建 Background，业务函数接收并传递已有 context。
+
+## 自测题
+
+<Quiz type="single" question="函数正在等待计时器，想在 deadline 到达后返回，应该怎么写？" options={['把 ctx 存进全局变量并让所有请求共享它', '只在函数开头调用一次 ctx.Err()', '在 select 中同时等待计时器和 ctx.Done()', '收到取消后继续等待并忽略错误']} answer={3} explanation="等待期间要同时监听 ctx.Done()。只检查一次 Err 不能打断已经开始的等待。" />
+<Quiz type="single" question="调用 context.WithTimeout 后通常应该做什么？" options={['把 ctx 保存到全局变量', '在当前函数返回前调用 cancel', '把 deadline 转成字符串再传给下游', '永远不调用 cancel']} answer={2} explanation="cancel 负责释放计时器等资源。即使 deadline 会到达，也应在函数结束时调用它。" />
+<Quiz type="single" question="取消后的 goroutine 为什么可能泄漏？" options={['goroutine 不能使用 channel，也不支持任何取消信号', '结果发送没有接收者，也没有监听 ctx.Done()', 'context 只能用于 HTTP', '取消会自动关闭所有 channel']} answer={2} explanation="接收方返回后，发送方如果一直等待无缓冲 channel，就无法退出。取消路径必须能结束发送。" />
+<Quiz type="single" question="下游函数应该如何获得请求取消信号？" options={['重新创建 context.Background()', '从全局变量读取一个布尔值', '接收上游传入的 context 并继续传递', '只接收一个 deadline 字符串']} answer={3} explanation="传递同一个 context 才能保留取消、deadline 和 values。重新创建 Background 会切断信号。" />
+<Quiz type="single" question="收到 context.Canceled 时，业务函数通常应该怎么处理？" options={['把它当成成功结果', '继续重试直到进程退出', '结束当前工作并把取消错误交给调用者', 'panic 并让整个服务退出']} answer={3} explanation="取消表示调用者不再等待结果。结束当前工作并返回错误可以让上层决定记录、重试或忽略。" />
+
+## 练习
+
+起始代码故意没有让单个工作响应 context。请完成 `doWork` 和 `runTasks`，让判题中的 6 条要求全部通过。
+
+```text title="开始"
+cd workspace/10.5
+go run .
+```
+
+```text title="判题"
+pnpm lesson test 10.5
+```
+
+```text title="看效果"
+go run .
+```
+
+判题要求如下。
+
+- 截止时间会停止正在执行的工作
+- 取消会沿调用链传播
+- 未取消时返回处理结果
+- 并发任务全部完成时返回所有结果
+- 取消后任务编排及时停止
+- 取消后不会遗留工作 goroutine
+
+## 小结
+
+把 context 作为函数参数传递，在每个可能等待的地方监听 `Done`。取消路径和成功路径一样需要释放资源。
+
+## 延伸阅读
+
+- [Go `context` 包](https://pkg.go.dev/context)
+- [Go blog：用 context 管理请求范围的数据、取消和 deadline](https://go.dev/blog/context)

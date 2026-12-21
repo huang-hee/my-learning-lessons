@@ -1,0 +1,96 @@
+---
+lesson: '10.3'
+language: go
+goals:
+  - 说清错误包装如何保留底层原因
+  - 写出能被 errors.Is 和 errors.As 识别的错误
+  - 判断何时应该恢复 panic，何时应该继续返回错误
+  - 写出带上下文但不丢失原因的分层错误
+prerequisites:
+  - '10.1'
+  - '10.2'
+---
+
+## 为什么需要
+
+服务端需要把错误交给不同层处理。存储层知道找不到用户，HTTP 层决定返回什么状态，日志层需要保留具体原因。直接拼接字符串会丢掉错误的身份，调用方也无法用 `errors.Is` 或 `errors.As` 做判断。
+
+## 原理
+
+Go 的 `%w` 包装会把底层错误放进错误链。`errors.Is` 沿链查找同一个 sentinel，`errors.As` 沿链提取指定类型。错误消息负责给人读，错误身份负责给程序判断。
+
+<Figure name="stage-10/10-3-error-handling/error-flow" caption="图 1　错误从底层原因经过包装，最后由调用方作出决策" alt="底层错误经过 fmt.Errorf 包装，再由 errors.Is 或 errors.As 识别，最后交给调用方决定处理方式。" />
+
+`panic` 用来表示程序无法继续维持约定的状态。业务输入错误应该返回 `error`。边界层可以用 `recover` 把已知回调 panic 转成错误，但不要在每个函数里无条件吞掉 panic。
+
+## 动手写
+
+修改 `workspace/10.3/errors.go`。每一步完成后运行 `go test -json ./...`，再运行 `pnpm lesson test 10.3`。
+
+### 第 1 步　保留 sentinel 和上下文
+
+`FindUser` 找不到用户时返回 `ErrNotFound`，空 id 返回 `ErrInvalid`。用 `%w` 加上用户 id 上下文，调用方才能继续使用 `errors.Is`。
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step1/errors.go" lines="1-43"
+```
+
+完成后应通过 3 / 6 条。
+
+### 第 2 步　定义可提取的验证错误
+
+`ValidationError` 保存字段名和底层原因。实现 `Error` 和 `Unwrap`，让 `errors.As` 能取出字段，让 `errors.Is` 仍然能识别 `ErrInvalid`。
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step2/errors.go" lines="1-43"
+```
+
+完成后应通过 5 / 6 条。
+
+### 第 3 步　只在边界恢复 panic
+
+`SafeCall` 用具名返回值配合 `defer` 和 `recover`，把回调 panic 转成 `ErrPanic`。普通错误直接返回，不能把它替换成新的错误。
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step3/errors.go" lines="1-47"
+```
+
+完成后应通过 6 / 6 条。
+
+## 常见错误
+
+- 用 `fmt.Errorf("找不到：%v", err)` 拼接错误。这样会丢失错误链，`errors.Is` 无法识别原因。
+- 只比较错误文本。文本是给人看的，错误身份才是程序契约。
+- `ValidationError.Unwrap` 返回 `nil`。调用方拿不到底层 sentinel。
+- 在每个函数里 `recover`。这会掩盖真正的程序错误，调试时只剩一个空错误。
+- `recover` 后返回 `nil`。调用方会误以为操作成功。
+
+## 自测题
+
+<Quiz type="single" question="为什么找不到用户时要用 %w 包装 ErrNotFound？" options={['让 errors.Is 仍能识别底层原因','让错误自动重试并自动记录重试次数','让 panic 变成 nil','让 Go 编译器忽略错误']} answer={1} explanation="%w 会保留错误链，errors.Is 才能识别 ErrNotFound。" />
+<Quiz type="single" question="errors.As 最适合完成哪项工作？" options={['按错误文本排序','提取链中的指定错误类型','把错误转换成字符串','恢复任意 goroutine']} answer={2} explanation="errors.As 用于沿错误链提取指定类型，例如 ValidationError。" />
+<Quiz type="single" question="业务输入无效时通常应该怎样处理？" options={['返回 error','立刻 os.Exit','无条件 panic','吞掉错误继续执行']} answer={1} explanation="业务输入是可预期失败，应该返回 error 让上层决定响应。" />
+<Quiz type="single" question="recover 应放在哪里？" options={['每个小函数开头和所有调用入口','所有 getter 里','明确的边界层或回调适配层','每个循环内部']} answer={3} explanation="边界层知道如何把 panic 转成错误，普通业务函数应保留失败信息。" />
+<Quiz type="single" question="ValidationError 实现 Unwrap 的作用是什么？" options={['让错误自动打印完整堆栈并上传日志','让结构体变成接口','让 panic 可以重复触发','让 errors.Is 继续看到 ErrInvalid']} answer={4} explanation="Unwrap 返回 Cause 后，错误链仍保留底层 ErrInvalid。" />
+
+## 练习
+
+- 找不到用户保留 ErrNotFound
+- 错误消息包含用户 id 上下文
+- errors.As 提取 ValidationError
+- 无效 limit 保留 ErrInvalid
+- SafeCall 把 panic 转成 ErrPanic
+- SafeCall 返回普通错误
+
+```bash
+pnpm lesson start 10.3
+cd workspace/10.3 && go test -json ./...
+pnpm lesson test 10.3
+```
+
+## 小结
+
+错误消息用于解释，错误链用于判断。用 `%w` 保留原因，用 `errors.Is` 判断 sentinel，用 `errors.As` 提取结构化错误。只在明确的边界恢复 panic，并把它转成调用方能处理的错误。
+
+## 延伸阅读
+
+- [Go errors 包](https://pkg.go.dev/errors)
+- [Go fmt.Errorf 文档](https://pkg.go.dev/fmt#Errorf)
+- [Go blog：错误处理与 Go](https://go.dev/blog/go1.13-errors)

@@ -1,0 +1,165 @@
+---
+lesson: '10.4'
+language: go
+goals:
+  - 说清 goroutine、channel 和 WaitGroup 各自负责什么
+  - 写出能保持输入顺序的并发任务收集器
+  - 判断 channel 关闭和 context 取消的边界
+  - 修复 goroutine 泄漏和未等待工作的问题
+prerequisites:
+  - '10.1'
+---
+
+## 为什么需要
+
+一个命令行工具要同时查询多个独立资源。顺序执行会让总等待时间接近每个任务耗时之和。Go 用 goroutine 启动轻量执行单元，用 channel 传递结果，用 `WaitGroup` 等待所有工作结束。
+
+本节把一组任务交给并发抓取器。每个任务仍要回到自己的输入位置，某一个任务出错时，调用方要收到明确的批次错误。下一节 10.5 会在这套抓取器上补全链路取消。
+
+从仓库根目录运行参考答案的测试演示。
+
+```bash
+pnpm lesson demo 10.4
+```
+
+## 原理
+
+### goroutine 只是并发执行单元
+
+`go function()` 会把函数放入新的 goroutine。调用方继续向下执行，函数的返回值不会自动回到调用方。需要等待时，使用 `sync.WaitGroup` 记录工作数量，在每个 goroutine 结束时调用 `Done`。
+
+### channel 传递结果
+
+channel 是 goroutine 之间传递值的队列。发送端负责写入，接收端负责读取。所有发送端都关闭后，接收端的 `range` 才会结束。只关闭 channel 的一方应该拥有发送权，接收方不应关闭它。
+
+### 收集结果时保留位置
+
+并发任务完成顺序无法预测。把输入下标和结果一起发送，接收端按下标写回结果切片，调用方就不会把后完成的任务放到错误的行。
+
+<Figure name="stage-10/10-4-goroutines-channels/overview" caption="图 1　并发抓取器的任务、结果和取消路径" alt="调度器按输入下标启动多个 goroutine，worker 把结果写入 channel，收集器按下标写回，context.Done 同时通知调度器和 worker 退出。" />
+
+## 动手写
+
+从仓库根目录生成练习目录。
+
+```bash
+pnpm lesson start 10.4
+pnpm lesson test 10.4
+```
+
+起始代码只通过 **1/7** 条要求。每一步在 `workspace/10.4/fetcher.go` 修改，回到仓库根目录重跑判题。
+
+### 第 1 步 · 先写出可运行的顺序版本
+
+遍历输入任务，调用 worker，把每个结果按输入顺序放入切片。这个版本先保证空输入和返回前完成全部任务，下一步再把工作移进 goroutine。
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step1/fetcher.go" lines="1-28"
+```
+
+改完通过 **3 / 7** 条。
+
+### 第 2 步 · 用 goroutine 和 channel 并发执行
+
+为每个任务启动 goroutine，把结果发送到带缓冲的 channel。另一个 goroutine 等待 `WaitGroup`，再关闭结果 channel。接收端用 `range` 读完所有结果。
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step2/fetcher.go" lines="1-52"
+```
+
+这一步按输入下标写回结果，保留输入顺序。错误还没有升级为批次错误。改完通过 **4 / 7** 条。该阶段对应 lesson.json 中的第二个分步快照。
+
+### 第 3 步 · 按位置收集并处理取消
+
+参考答案使用任务下标和结果一起发送。worker 出错后取消内部上下文，调度方停止继续投递，所有 goroutine 退出后再返回第一个错误。外部上下文取消时，返回 `context.Canceled` 或 `context.DeadlineExceeded`。
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/solution/fetcher.go" lines="1-95"
+```
+
+参考实现通过 **7 / 7** 条。该段展示最终完整行为，lesson.json 的分步快照仍只记录前两个练习目录。
+
+## 常见错误
+
+### 函数返回了但 goroutine 还在发送
+
+没有接收方时，向无缓冲 channel 发送会一直阻塞。用等待 goroutine 关闭 channel，并确保接收端持续消费，避免发送方永远停在 channel 操作上。
+
+### 结果顺序随完成顺序变化
+
+直接 `append` 接收结果会把快任务放在前面。发送结果时带上输入下标，接收端按下标写入固定位置。
+
+### 接收方提前返回导致发送方泄漏
+
+调用方取消后，发送方若只等待 channel，就可能永久阻塞。发送和接收都要监听 context，取消后停止调度并让 worker 返回。
+
+### 关闭 channel 的职责混乱
+
+多个 worker 同时 `close` 会 panic。由一个等待所有 worker 的协调 goroutine 负责关闭结果 channel，worker 只发送结果。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="多个 goroutine 都向同一个结果 channel 发送，谁应该负责关闭它？"
+  options={['每个发送者都关闭一次并在结束时再次确认', '接收者读到最后一条后关闭', '等待所有发送者结束的协调方关闭', '由 Go 运行时自动关闭']}
+  answer={3}
+  explanation="关闭 channel 需要唯一职责方。协调方等待所有发送者结束后关闭，接收者才能安全地 range 到结尾。"
+/>
+
+<Quiz
+  type="single"
+  question="任务 B 比任务 A 先完成，调用方仍要按输入顺序显示结果，应该怎么做？"
+  options={['收到一个结果就 append 到切片末尾并按完成时间展示', '让任务 B 等任务 A 完成', '把输入下标和结果一起发送并按下标写回', '按完成时间给结果重新编号']}
+  answer={3}
+  explanation="完成顺序不可预测。输入下标是稳定的位置信息，按下标写回才能保持调用方看到的顺序。"
+/>
+
+<Quiz
+  type="single"
+  question="外部 context 已经取消，worker 仍在等待 channel，正确的做法是什么？"
+  options={['继续等待，直到 channel 自然关闭', '监听 ctx.Done 并尽快返回', '关闭所有不属于自己的 channel', '启动新的 goroutine 重试']}
+  answer={2}
+  explanation="取消是调用方发出的停止信号。发送、接收和调度循环都应监听 ctx.Done，避免 goroutine 留在阻塞操作里。"
+/>
+
+<Quiz
+  type="single"
+  question="WaitGroup 的计数应该在哪里减一？"
+  options={['调用 Add 的函数返回时', '每个 goroutine 用 defer 调用 Done', '接收方读到结果时', '关闭 channel 时']}
+  answer={2}
+  explanation="每个 goroutine 都要保证结束时执行 Done，defer 能覆盖正常返回和提前返回两条路径。"
+/>
+
+<Quiz
+  type="single"
+  question="为什么结果 channel 通常由等待所有 worker 的协调方关闭？"
+  options={['避免多个发送者重复 close 导致 panic', '让接收者可以写入新结果', '让 Go 自动重启 worker', '把结果按完成时间排序']}
+  answer={1}
+  explanation="只有唯一职责方在确认所有发送者结束后关闭 channel，接收端才能安全地读到结尾。"
+/>
+
+## 练习
+
+判题要求如下。
+
+- 空输入立即返回空结果
+- 结果按输入顺序返回
+- 多个任务并发执行
+- 工作错误作为批次错误返回
+- 取消上下文后停止调度
+- 返回前等待全部任务结束
+- 工作失败会取消批次
+
+```bash
+pnpm lesson start 10.4
+pnpm lesson test 10.4
+pnpm lesson demo 10.4 --mine
+```
+
+## 小结
+
+goroutine 负责并发执行，channel 负责传递结果，WaitGroup 负责等待工作结束。结果携带输入位置，取消信号沿 context 传递，协调方统一关闭 channel 并返回批次错误。
+
+## 延伸阅读
+
+- [Go Concurrency Patterns: Pipelines and cancellation](https://go.dev/blog/pipelines)
+- [Package sync](https://pkg.go.dev/sync)
+- [Package context](https://pkg.go.dev/context)

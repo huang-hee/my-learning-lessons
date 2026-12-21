@@ -1,0 +1,18 @@
+package runner
+
+import (
+	"context"
+	"time"
+)
+
+type Task func(context.Context) error
+
+type Runner struct {
+	Limit   int
+	Timeout time.Duration
+	Logf    func(string)
+}
+
+func (r Runner) Run(ctx context.Context, tasks []Task) []error {
+	return make([]error, len(tasks))
+}

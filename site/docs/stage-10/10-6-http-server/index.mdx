@@ -1,0 +1,118 @@
+---
+lesson: '10.6'
+language: go
+goals:
+  - 说清 net/http 的 Handler、Server 和请求生命周期
+  - 写出带请求 ID 的 HTTP 中间件
+  - 判断普通 JSON 响应和 SSE 流的差异
+  - 为服务配置超时并在取消时释放资源
+prerequisites:
+  - '10.4'
+  - '10.5'
+---
+
+## 为什么需要
+
+Go 的标准库已经提供了 HTTP 服务需要的路由、请求和响应类型。把它们组合起来时，最容易漏掉的是请求头、响应刷新和服务关闭。漏掉这些边界，服务能在本机返回一次结果，却会在真实连接中积累请求或让客户端一直等待。
+
+## 原理
+
+`http.Handler` 只负责处理一次请求，`http.Server` 负责监听连接和服务生命周期。中间件接收一个 Handler，再返回一个增加行为的 Handler。SSE 仍然是 HTTP 响应，只是保持连接并在每个事件后调用 `Flush`。
+
+![HTTP 请求经过请求 ID 中间件和路由，JSON Handler 结束响应，SSE Handler 保持连接并刷新事件。](./assets/http-server-lifecycle.png)
+
+## 动手写
+
+在 `workspace/10.6` 中完成 `main.go`。每一步都运行判题，下一步保留前一步已经通过的要求。
+
+### 第 1 步　先让健康检查可用
+
+保留 `/healthz` 的 JSON 响应，并让 `NewServer` 返回带 Handler 的服务。运行后应通过 **2 条**判题。
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step1/main.go" lines="1-29"
+```
+
+### 第 2 步　增加请求 ID 中间件
+
+中间件读取 `X-Request-ID`。请求没有带这个头时生成一个值，并把值写回响应头。运行后应累计通过 **5 条**判题。
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/main.go" lines="1-35"
+```
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/main.go" lines="36-52"
+```
+
+这一步累计通过 **5 / 6** 条。
+
+### 第 3 步　处理 JSON 请求
+
+`POST /echo` 只接受带有非空 `message` 的 JSON。解析失败和空字符串都返回 400。运行后应累计通过 **5 条**判题。
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/main.go" lines="1-40"
+```
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/main.go" lines="41-52"
+```
+
+这一步累计通过 **5 / 6** 条。
+
+### 第 4 步　发送 SSE 事件并设置超时
+
+SSE 响应使用 `text/event-stream`，每条事件以空行结束，再调用 `http.Flusher.Flush` 把数据送到客户端。服务器还要设置请求头超时和空闲连接超时。运行后应累计通过 **6 条**判题。
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step4/main.go" lines="1-78"
+```
+
+```go file="../../../../lessons/stage-10/10-6-http-server/solution/main.go" lines="1-40"
+```
+
+```go file="../../../../lessons/stage-10/10-6-http-server/solution/main.go" lines="41-93"
+```
+
+## 常见错误
+
+- 响应没有 `text/event-stream`，客户端会把流当成普通文本等待结束。
+- 写完 SSE 数据没有调用 `Flush`，数据留在缓冲区里，客户端看不到第一帧。
+- JSON 解析失败仍返回 200，调用方无法区分请求错误和业务结果。
+- 只在路由里读取请求 ID，其他路由的日志没有统一关联字段。
+- `http.Server` 没有设置超时，慢连接可以长期占用资源。
+
+## 自测题
+
+<Quiz type="single" question="SSE 响应发送一帧后还要做什么？" options={['调用 Flush 把缓冲数据发给客户端','关闭整个 HTTP 服务','把 Content-Type 改成 application/json','重新创建一个 ServeMux']} answer={1} explanation="SSE 保持连接，Flush 让已经写入的事件及时离开缓冲区。" />
+<Quiz type="single" question="中间件为什么接收并返回 http.Handler？" options={['为了替代 go.mod','为了包住下一个 Handler 并增加统一行为','为了把所有响应写进数据库','为了让客户端自动重试']} answer={2} explanation="中间件通过包装 Handler 统一处理请求头、日志或鉴权。" />
+<Quiz type="single" question="POST /echo 收到无效 JSON 时适合返回什么？" options={['200，继续返回空对象','301，跳转到健康检查','400，表示请求内容无法解析','500，把客户端错误当成服务故障']} answer={3} explanation="无效 JSON 是客户端请求错误，服务应返回 400 并说明修复方向。" />
+<Quiz type="single" question="ReadHeaderTimeout 主要限制哪一段时间？" options={['SSE 事件之间的业务间隔','编译 Go 程序的时间','客户端解析 JSON 的时间','读取请求头的最长时间']} answer={4} explanation="它限制服务器读取请求头的时间，能减少慢速连接长期占用资源。" />
+<Quiz type="single" question="为什么 SSE 事件通常以两个换行结束？" options={['两个换行会自动关闭 TCP','空行表示一条事件的边界','浏览器只接受两个 JSON 对象','它能替代 Flush 调用']} answer={2} explanation="SSE 使用空行分隔事件，客户端据此判断一帧已经完成。" />
+
+## 练习
+
+在 `workspace/10.6` 完成以下判题要求：
+
+- `/healthz` 返回 200 和 `{"status":"ok"}`。
+- `NewServer` 配置正数的请求头超时。
+- 请求 ID 中间件回显客户端提供的 `X-Request-ID`。
+- `POST /echo` 返回 JSON 请求体。
+- 无效 JSON 返回 400。
+- `/events` 返回 SSE 类型并发送 `data: connected` 事件。
+
+```bash
+cd workspace/10.6
+go run .
+curl http://127.0.0.1:8080/healthz
+curl -N http://127.0.0.1:8080/events
+cd ../..
+pnpm lesson start 10.6
+pnpm lesson test 10.6
+pnpm lesson demo 10.6 --mine
+```
+
+## 小结
+
+Handler 处理请求，Server 管理连接和生命周期。中间件负责统一行为，SSE 用 Flush 及时发送事件，超时设置保护服务资源。
+
+## 延伸阅读
+
+- [Go net/http package](https://pkg.go.dev/net/http)
+- [Go Concurrency Patterns: Context](https://go.dev/blog/context)
+- [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)

@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+import os
+import sys
+sys.path.insert(0, '/Users/huanghe/.agents/skills/diagram-kit/scripts')
+from drawio_kit import Diagram
+HERE = os.path.dirname(os.path.abspath(__file__))
+MIN_SIDE = int(os.environ.get('DIAGRAM_MIN_SIDE', 4000))
+d = Diagram('工作台三条业务流程', '网关生成 requestId，编排器把结果交给对应模块')
+gateway = d.box(120, 300, 220, 80, '网关', '认证 · requestId', role='peach')
+agent = d.box(470, 110, 240, 80, 'Agent 核心', '聊天 runId', role='lav')
+knowledge = d.box(470, 280, 240, 80, '知识库', '版本化引用', role='mint')
+enterprise = d.box(470, 450, 240, 80, '企业系统', '审批 · Webhook', role='apricot')
+desktop = d.box(830, 450, 220, 80, '桌面核心', '审批通知', role='peach')
+d.panel(830, 110, 250, '结构化结果', ['completed', 'failed / no_evidence', 'needs_approval'], kind='soft')
+d.edge(gateway, agent, 'chat · requestId', src='R', dst='L', key=True)
+d.edge(gateway, knowledge, 'knowledge · requestId', src='R', dst='L', key=True)
+d.edge(gateway, enterprise, 'enterprise · requestId', src='R', dst='L', key=True)
+d.edge(agent, desktop, 'completed', src='R', dst='L')
+d.edge(knowledge, desktop, 'completed / failed', src='R', dst='L')
+d.edge(enterprise, desktop, 'needs_approval', src='R', dst='L')
+d.legend(120, 650, [('peach', '入口或通知'), ('lav', 'Agent'), ('mint', '知识'), ('apricot', '企业审批'), ('edge-key', 'requestId 链路')])
+d.footer(120, 710, '读图：三条流程共享 requestId，审批流程保留 needs_approval，不能把创建审批当成已完成。')
+name = os.path.join(HERE, 'workbench-flow')
+d.save(name + '.drawio')
+d.export(name + '.drawio', name + '.png', scale=d.scale_for(MIN_SIDE))

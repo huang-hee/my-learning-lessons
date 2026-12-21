@@ -1,0 +1,122 @@
+---
+lesson: '11.2'
+language: typescript
+goals:
+  - 把 Agent 核心、知识库、桌面核心和企业系统放进同一条可追踪的编排链
+  - 为聊天、知识核对和企业审批三条流程保留统一 requestId
+  - 用本地 stub 验证引用、审批、Webhook 和失败状态
+  - 说清契约模型与真实外部系统之间的边界
+prerequisites:
+  - '5.18'
+  - '8.20'
+  - '9.20'
+  - '10.8'
+  - '11.1'
+---
+
+## 为什么需要
+
+前面的课程分别实现了工作台、Agent 核心、企业对接和 Go 任务执行器。总装时最容易出现的问题是每个模块单独通过，连起来以后却丢失请求身份、引用或审批状态。本节把三条业务流程放进一个小型编排器，用本地 stub 代替真实网络服务，先把边界和可观测链路固定下来。
+
+本节的三条流程如下。
+
+| 流程 | 参与模块 | 返回状态 |
+| --- | --- | --- |
+| 聊天 | 网关 → Agent 核心 | `completed` |
+| 知识核对 | 网关 → 知识库 | `completed` 或 `failed` |
+| 企业审批 | 网关 → 企业系统 → 桌面通知 | `needs_approval` |
+
+每个结果都携带同一个 `requestId`。本节的企业系统和知识库是本地 stub，它们只模拟结构化返回，不代表真实 OAuth、Webhook 或模型调用已经接通。
+
+<Figure name="stage-11/11-2-workbench-assembly/workbench-flow" caption="图 1　三条工作台流程共享 requestId 并返回结构化状态" alt="网关生成 requestId 后分别调用 Agent 核心、知识库或企业系统，结果进入结构化报告，企业审批继续发送桌面通知并保持 needs_approval。" />
+
+## 动手写
+
+从仓库根目录创建练习。
+
+<Command step={1} title="创建工作台总装练习" command="pnpm lesson start 11.2" />
+
+打开 `workspace/11.2/src/index.ts`。先实现聊天流程，让网关把输入交给 Agent 核心，并把 `runId` 写入追踪事件。
+
+```ts file="../../../../lessons/stage-11/11-2-workbench-assembly/examples/steps/step1/src/index.ts"
+```
+
+<Command step={2} title="验证聊天流程，应满足 3 / 8" command="pnpm lesson test 11.2" />
+
+继续实现知识核对流程。没有命中时返回 `no_evidence`，不要把空结果伪装成成功响应。命中时保留知识库标题和引用原文。
+
+```ts file="../../../../lessons/stage-11/11-2-workbench-assembly/examples/steps/step2/src/index.ts"
+```
+
+<Command step={3} title="验证聊天与知识流程，应满足 6 / 8" command="pnpm lesson test 11.2" />
+
+最后实现企业审批流程。创建审批后发送 Webhook，并向桌面核心记录通知。结果状态是 `needs_approval`，这表示用户需要在企业系统完成确认。
+
+```ts file="../../../../lessons/stage-11/11-2-workbench-assembly/solution/src/index.ts"
+```
+
+<Command step={4} title="验证三条流程，应满足 8 / 8" command="pnpm lesson test 11.2" />
+
+## 设计取舍
+
+- 网关负责认证、租户和 `requestId`，下游模块不从用户输入猜身份。
+- 知识库返回带版本的引用，编排器只传递结构化证据，不把搜索分数当作事实。
+- 企业审批使用幂等键，Webhook 失败时进入可重试的待办，不能重复创建审批。
+- 桌面通知只显示用户有权查看的内容，审批详情仍由企业系统返回。
+- 本地 stub 只验证模块契约。真实系统还要做权限、超时、重试、签名和审计验证。
+
+## 常见错误
+
+<Callout type="warning" title="每个模块生成自己的 requestId">
+这样会让一次用户操作在日志里变成三条无法关联的请求。requestId 应由网关生成并贯穿所有事件。
+</Callout>
+
+<Callout type="warning" title="知识库没有命中却返回空草稿">
+空结果应返回结构化失败，让上层决定补问或转人工。空字符串会让调用方误以为流程成功。
+</Callout>
+
+<Callout type="warning" title="审批创建成功后直接显示已完成">
+审批创建只代表进入企业系统，用户还没有完成确认。返回 `needs_approval`，并记录桌面通知和 Webhook 事件。
+</Callout>
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="三条流程共用哪一个字段来关联网关、Agent 核心、知识库和企业审批日志？"
+  options={['每个模块自己的内部序号', 'requestId', '知识库搜索分数', '桌面窗口标题']}
+  answer={2}
+  explanation="网关生成的 requestId 贯穿三条流程，日志才能关联同一次用户操作。"
+/>
+
+<Quiz
+  type="single"
+  question="企业系统创建审批后，工作台应返回什么状态？"
+  options={['completed，代表审批已经通过', 'failed，隐藏审批编号', 'needs_approval，等待用户在企业系统确认', '空字符串，交给桌面端猜测']}
+  answer={3}
+  explanation="创建审批只表示进入待确认状态，用户完成企业系统确认前应保留 needs_approval。"
+/>
+
+<Quiz
+  type="single"
+  question="知识库没有命中证据时，编排器应该返回什么？"
+  options={['空字符串让调用方自行猜测', 'no_evidence 等结构化失败状态', 'completed 并伪造一条引用', '直接跳过网关调用数据库']}
+  answer={2}
+  explanation="没有证据时返回结构化失败，调用方才能决定补问或转人工。"
+/>
+
+<Quiz
+  type="single"
+  question="本节的本地 stub 能证明哪件事？"
+  options={['真实 OAuth 已经接通', '生产 Webhook 一定不会超时', '模块之间的结构化契约可以联通', '真实模型延迟满足目标']}
+  answer={3}
+  explanation="stub 只验证受控输入下的模块契约，真实权限、网络和模型仍需单独验证。"
+/>
+
+<Quiz
+  type="single"
+  question="为什么审批流程要同时记录 Webhook 和桌面通知事件？"
+  options={['让审批自动变成 completed', '保留跨系统的可追踪证据', '避免生成 requestId', '把企业系统替换成本地 stub']}
+  answer={2}
+  explanation="两类事件共同记录发送链路，便于回读审批状态和通知是否发出。"
+/>

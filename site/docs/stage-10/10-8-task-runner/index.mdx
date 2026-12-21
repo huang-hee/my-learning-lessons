@@ -1,0 +1,107 @@
+---
+lesson: '10.8'
+language: go
+goals:
+  - 说清任务执行器如何同时控制并发数和单任务超时
+  - 写出保留任务顺序、错误和取消信号的执行器
+  - 判断日志、超时和父 context 取消之间的边界
+prerequisites:
+  - '10.4'
+  - '10.5'
+  - '10.6'
+  - '10.7'
+---
+
+# 实战：任务执行器
+
+## 为什么需要
+
+工作台调用多个小任务时，直接为每个任务启动 goroutine 会让并发数失控。任务执行器把并发上限、超时、取消和日志集中在一个入口，后面的工作台总装可以直接复用它。
+
+## 原理
+
+`Runner.Run` 为每个任务保留输入顺序，把任务函数收到的 `context.Context` 继续向下传递。信号量限制同时运行的任务数，派生 context 负责单任务超时，父 context 负责整批取消。错误写回与任务相同的下标，调用方不需要根据完成顺序重新排序。
+
+![任务执行器用父 context 控制整批任务，用信号量限制并发，并把完成、超时或取消结果写回调用方。](./assets/task-runner-flow.png)
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/solution/runner.go" lines="1-35"
+```
+
+## 动手写
+
+### 第 1 步：先把任务跑完并保留错误
+
+完成后应通过 **3 / 6** 条判题。
+
+起始代码的 `Run` 只返回空错误切片。先按输入顺序调用任务，把每个返回值写回对应下标。这样单个任务失败不会丢失，也不会改变其他任务的结果。
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/examples/steps/step1/runner.go" lines="1-23"
+```
+
+### 第 2 步：加入并发上限
+
+完成后累计通过 **4 / 6** 条判题。
+
+用带缓冲的 channel 作为信号量。启动任务前取得一个令牌，结束后释放。取得令牌也要监听父 context，批量取消后排队任务不能继续等待。
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/examples/steps/step2/runner.go" lines="1-41"
+```
+
+### 第 3 步：补上超时和结构化日志
+
+完成后累计通过 **6 / 6** 条判题。
+
+为每个任务派生带超时的 context。任务结束后记录完成或失败，日志回调由调用者决定写到终端、结构化日志或测试缓冲区。
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/examples/steps/step3/runner.go" lines="1-55"
+```
+
+## 常见错误
+
+### 并发上限只写在配置里
+
+配置字段不会自动限制 goroutine。必须让任务在取得信号量后才开始执行，并在所有返回路径释放令牌。
+
+### 超时后仍等待任务函数返回
+
+超时只能取消 context。任务函数必须监听 `ctx.Done()`，网络请求、数据库查询和 channel 等待都要把 context 传进去。
+
+### 用完成顺序覆盖结果切片
+
+并发任务完成顺序不稳定。用任务的输入下标写结果，调用方才能把结果和原任务对应起来。
+
+### 日志直接写死到标准输出
+
+库代码写死 stdout 会让服务难以接入结构化日志。通过 `Logf` 回调交给调用方决定输出方式。
+
+## 自测题
+
+<Quiz type="single" question="为什么结果要按任务输入下标保存？" options={['并发任务完成顺序不稳定，输入下标能保持调用方看到的顺序','Go 只能用整数下标保存错误','这样可以让所有任务串行执行','下标会自动限制 goroutine 数量']} answer={1} explanation="任务可能按任意顺序结束，按下标写回才能保持输入和结果的对应关系。" />
+<Quiz type="single" question="任务执行器超时后，任务函数应该依赖什么停止？" options={['等待另一个 goroutine 强制杀死它','派生 context 的 Done 信号','读取 Runner 的私有字段','继续运行到函数自然返回']} answer={2} explanation="超时通过 context 传递，任务函数应监听 Done 并释放自己的资源。" />
+<Quiz type="single" question="信号量应该在什么时候释放？" options={['启动所有 goroutine 之前一次性释放','只有任务成功时释放','任务结束后的 defer 路径，包含成功、失败和取消','日志写完之前释放']} answer={3} explanation="所有结束路径都必须释放令牌，否则后续任务会永久排队。" />
+<Quiz type="single" question="父 context 已经取消时，排队中的任务应该怎样处理？" options={['忽略取消，等到有空闲令牌再启动','为每个任务重新创建 Background context','把任务放进无限重试队列','取得信号量时同时监听 Done，直接返回取消错误']} answer={4} explanation="排队阶段也属于执行器的一部分，不能绕过父 context 继续启动任务。" />
+<Quiz type="single" question="为什么日志使用回调？" options={['Go 的 fmt 包不能在 goroutine 中调用','让调用方选择终端、结构化日志或测试缓冲区','回调会自动限制并发数','只有回调才能返回 error']} answer={2} explanation="日志输出目标属于调用方的运行环境，执行器只提供事件信息。" />
+
+## 练习
+
+- 执行器运行全部任务并返回与输入顺序对应的结果
+- 单个任务失败时保留原始错误，不影响其他任务的结果
+- 同时运行的任务数不超过配置的并发上限
+- 单任务超时后收到 `context.DeadlineExceeded`
+- 父 context 取消后，排队任务不会启动并返回取消错误
+- 日志回调能收到任务开始和完成或失败事件
+
+```text title="开始、判题、看效果"
+go run ./cmd/demo
+go test ./...
+go run ./cmd/demo
+```
+
+## 小结
+
+任务执行器用信号量控制并发，用派生 context 控制单任务超时，用父 context 传播整批取消，并按输入下标保存结果。日志通过回调接入具体运行环境。
+
+## 延伸阅读
+
+- [Go Concurrency Patterns: Pipelines](https://go.dev/blog/pipelines)
+- [Go blog: Context](https://go.dev/blog/context)

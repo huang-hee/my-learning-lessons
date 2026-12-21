@@ -1,0 +1,43 @@
+package lesson
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+)
+
+var ErrNotFound = errors.New("user not found")
+var ErrInvalid = errors.New("invalid input")
+var ErrPanic = errors.New("panic recovered")
+
+type ValidationError struct {
+	Field string
+	Cause error
+}
+
+func (e *ValidationError) Error() string { return e.Field }
+func (e *ValidationError) Unwrap() error { return nil }
+
+func FindUser(users map[string]string, id string) (string, error) {
+	if id == "" {
+		return "", errors.New("empty id")
+	}
+	name, ok := users[id]
+	if !ok {
+		return "", errors.New("missing user")
+	}
+	return name, nil
+}
+
+func ParseLimit(raw string) (int, error) {
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return 0, fmt.Errorf("bad limit: %s", raw)
+	}
+	return value, nil
+}
+
+func SafeCall(fn func() error) (err error) {
+	defer func() { _ = recover() }()
+	return fn()
+}

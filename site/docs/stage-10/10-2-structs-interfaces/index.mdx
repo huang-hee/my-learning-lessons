@@ -1,0 +1,85 @@
+---
+lesson: '10.2'
+language: go
+goals:
+  - 说清 Go 结构体、方法和接口之间的关系
+  - 写出一个可替换的 Store 实现
+  - 判断嵌入字段和继承之间的差异
+  - 用组合扩展已有存储行为
+prerequisites:
+  - '10.1'
+---
+
+## 为什么需要
+
+Go 没有 class 继承层次。服务代码通常用结构体保存状态，用方法表达行为，再用接口把调用方和具体实现隔开。这样可以先用内存存储开发，后面替换成数据库时不必改业务代码。
+
+本节写一个 `Store` 接口。`MemoryStore` 保存数据，`AuditStore` 通过组合包装它并记录写入日志。
+
+## 原理
+
+结构体只描述数据。方法把行为绑定到接收者，接口只列出调用者需要的行为。一个类型只要拥有接口里的方法，就自动满足接口，不需要显式声明。
+
+<Figure name="stage-10/10-2-structs-interfaces/10-2-structs-interfaces" caption="图 1　调用方依赖 Store 接口，MemoryStore 和 AuditStore 提供具体实现" alt="业务调用方指向 Store 接口，接口下方有 MemoryStore 和 AuditStore 两个实现，AuditStore 再组合一个 Store。" />
+
+组合把一个值放进另一个结构体。嵌入字段可以提升方法调用，但它不会创建继承关系。`AuditStore` 仍然可以显式重写 `Put`，在委托底层实现后追加审计逻辑。
+
+## 动手写
+
+先在仓库根目录运行 `pnpm lesson start 10.2`，然后在 `workspace/10.2/` 里按步骤修改 `storage.go`。每一步完成后运行 `go test ./...`，再从仓库根目录运行 `pnpm lesson test 10.2`。
+
+### 第 1 步　定义数据和接口
+
+保留 `Item` 的两个字段，声明 `Store` 的 `Put` 和 `Get` 方法。完成后应通过 2 / 7 条。
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step1/storage.go" lines="1-28"
+```
+
+### 第 2 步　实现内存存储
+
+给 `MemoryStore` 增加 map 和读写锁。`Put` 写入 Item，`Get` 找不到数据时返回 `ErrNotFound`，两个方法都要先响应已取消的 context。完成后应通过 6 / 7 条。
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step2/storage.go" lines="1-50"
+```
+
+### 第 3 步　用组合增加审计
+
+在 `AuditStore.Put` 中委托底层 Store，成功后记录 Item 的 ID，并提供 `Logs` 返回日志副本。完成后应通过 7 / 7 条。
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step3/storage.go" lines="1-80"
+```
+
+## 常见错误
+
+- 把接口写成具体的 `*MemoryStore` 参数。调用方会失去替换实现的能力。
+- 用 nil map 直接赋值。必须在构造器里初始化 map。
+- 读写 map 时不加锁。并发请求会触发数据竞争或运行时崩溃。
+- `AuditStore` 直接复制一份数据。包装器应该委托底层 Store，避免两份状态不一致。
+- 返回内部日志切片。调用方修改返回值会破坏审计记录，应返回副本。
+
+## 自测题
+
+<Quiz type="single" question="Go 类型如何满足接口？" options={['只要拥有接口列出的全部方法','在类型声明后写 implements Store','把接口嵌入结构体就自动继承全部业务行为','运行时向接口注册类型']} answer={1} explanation="Go 用方法集合判断接口满足关系，不需要 implements 关键字。" />
+<Quiz type="single" question="为什么 MemoryStore 要使用读写锁？" options={['让 map 自动排序','保护并发读写同一个 map 的操作','让编译器生成 getter','把结构体变成可替换的接口类型']} answer={2} explanation="普通 map 不能并发读写，锁保护共享状态。" />
+<Quiz type="single" question="AuditStore 的正确职责是什么？" options={['复制一份数据并让两份状态分别更新且分别写入','把 Store 接口改成数据库连接','调用底层 Store 成功后记录审计信息','隐藏所有错误并返回零值']} answer={3} explanation="组合包装器应该委托底层行为，再增加自己的横切逻辑。" />
+<Quiz type="single" question="嵌入字段和继承的差别是什么？" options={['嵌入会创建父子类型关系并自动继承行为','嵌入只能用于基本类型','嵌入只能出现在接口中','嵌入提升方法调用，但不会创建继承层次']} answer={4} explanation="嵌入是组合，方法可以被提升调用，但类型之间没有继承关系。" />
+<Quiz type="single" question="为什么 Logs 要返回副本？" options={['防止调用方通过返回值修改内部切片','副本能让日志自动持久化到独立存储','切片只有复制后才能遍历','Go 不允许返回切片']} answer={1} explanation="返回内部切片会暴露可变状态，副本保留 AuditStore 的封装边界。" />
+
+## 练习
+
+- Item 保存 ID 和 Value 字段
+- Store 接口可以接受替代实现
+- MemoryStore 能写入并读回 Item
+- 缺失键返回 ErrNotFound
+- 已取消的 context 会让 Put 立即返回
+- AuditStore 委托底层 Store 并记录日志
+- 并发写入和读取不会丢失数据
+
+## 小结
+
+结构体保存状态，方法提供行为，接口描述调用方需要的最小契约。组合可以在保留原行为的同时增加审计、缓存或指标。
+
+## 延伸阅读
+
+- [Go 官方文档：结构体](https://go.dev/tour/moretypes/2)
+- [Go 官方文档：接口](https://go.dev/tour/methods/9)

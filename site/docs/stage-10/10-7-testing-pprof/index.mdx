@@ -1,0 +1,113 @@
+---
+lesson: '10.7'
+language: go
+goals:
+  - 写出稳定的表驱动测试并运行 benchmark
+  - 用可重复的汇总结果定位热点
+  - 生成并校验 pprof CPU profile
+prerequisites:
+  - '10.1'
+  - '10.4'
+---
+
+# Go 测试与性能分析
+
+## 为什么需要
+
+功能测试告诉你结果是否正确，benchmark 和 profile 帮你判断时间花在哪里。性能分析要先有稳定的输入和可重复的指标，再用 profile 找候选热点，不能凭一次墙上时钟猜结论。
+
+## 原理
+
+Go 的表驱动测试把输入、期望值和边界放在同一张表里。`BenchmarkXxx` 由 `go test -bench` 控制重复次数，测试代码不要把某台机器的绝对耗时写成断言。`runtime/pprof` 生成的 CPU profile 是 gzip 数据，保存后可以用 `go tool pprof` 读取。
+
+![Go 测试与性能分析从行为测试开始，经过 benchmark 和结果汇总，最后生成 profile 交给 pprof 分析。](./assets/testing-pprof-loop.png)
+
+## 动手写
+
+### 第 1 步：写热点和延迟分类的表驱动测试
+
+完成后应通过 **2 / 6** 条判题。
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step1/profiler.go" lines="1-37"
+```
+
+### 第 2 步：测量结果并汇总样本
+
+完成后累计通过 **4 / 6** 条判题。
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step2/profiler.go" lines="1-57"
+```
+
+### 第 3 步：采集 CPU profile
+
+完成后累计通过 **6 / 6** 条判题。
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step3/profiler.go" lines="1-69"
+```
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step3/cmd/profile/main.go" lines="1-24"
+```
+
+## 常见错误
+
+### 用固定耗时判断性能
+
+不同机器、负载和 Go 版本都会影响耗时。断言结果、profile 是否生成和汇总逻辑，benchmark 只用于观察趋势。
+
+### 只看总耗时，不看调用次数
+
+一个调用很慢但只执行一次，可能不如每次很快却调用很多次的函数消耗总时间。热点应该按单次耗时乘调用次数排序。
+
+### profile 采集后忘记停止
+
+`StartCPUProfile` 必须和 `StopCPUProfile` 成对出现。用 `defer` 保证函数提前返回时也能停止采集。
+
+### 把 profile 当成文本日志
+
+CPU profile 是二进制 gzip 数据。保存到文件后交给 `go tool pprof`，不要按行解析它。
+
+## 自测题
+
+<Quiz type="single" question="表驱动测试最适合把什么放在一张表里？" options={['输入、期望结果和边界样例','固定机器的 CPU 型号','每次运行的随机时间','生产数据库连接串']} answer={1} explanation="测试表描述行为，机器信息不属于业务断言。" />
+
+<Quiz type="single" question="为什么热点要结合调用次数计算？" options={['调用次数会改变 Go 类型','调用次数决定总成本','pprof 只能记录一次调用','benchmark 不允许循环']} answer={2} explanation="总成本应同时考虑单次耗时和调用次数。" />
+
+<Quiz type="single" question="benchmark 中不应写哪类断言？" options={['结果正确','输入为空时的边界行为','重复运行结果一致','必须低于某个固定毫秒数']} answer={4} explanation="固定耗时会随机器和负载变化，不能作为稳定验收条件。" />
+
+<Quiz type="single" question="CPU profile 通常由哪个工具读取？" options={['go fmt','go env','go tool pprof','go list']} answer={3} explanation="pprof 读取 runtime/pprof 生成的 profile。" />
+
+<Quiz type="single" question="StartCPUProfile 后怎样保证结束？" options={['defer StopCPUProfile','再次调用 StartCPUProfile','关闭 stdout','调用 go fmt']} answer={1} explanation="defer 能覆盖正常返回和提前返回路径。" />
+
+<Quiz type="single" question="profile 文件为空时首先应检查什么？" options={['是否把函数命名为 main','是否使用了 Map','是否真的执行并停止了采样','是否打开了 benchmark']} answer={3} explanation="采样必须启动、执行一段工作并停止后才会产生数据。" />
+
+## 练习
+
+- 用表驱动测试覆盖延迟分类边界
+- 用 `Hotspot` 按加权成本找出热点
+- 用 `Measure` 返回结果和测量时长
+- 用 `Analyze` 汇总样本总时长、数量和热点
+- 用 `CaptureCPU` 生成 gzip 格式的 CPU profile
+- 添加 benchmark 观察汇总函数的趋势
+
+```bash title="开始"
+go run ./cmd/profile
+```
+
+```bash title="运行 benchmark"
+go test -bench=. -benchmem
+```
+
+```bash title="查看 profile"
+go run ./cmd/profile
+go tool pprof ./cpu.prof
+```
+
+## 小结
+
+稳定的表驱动测试锁定行为，benchmark 观察趋势，pprof profile 帮你定位热点。先保证结果正确，再用可重复的汇总和 profile 指导优化。
+
+## 延伸阅读
+
+- [Go testing package](https://pkg.go.dev/testing)
+- [Go diagnostics guide](https://go.dev/doc/diagnostics)
+- [runtime/pprof package](https://pkg.go.dev/runtime/pprof)

@@ -5,7 +5,7 @@ import { z } from 'zod';
 
 export const LANGUAGES = ['typescript', 'python', 'rust', 'java', 'go'] as const;
 export const TOOLS = ['node', 'pnpm', 'python', 'uv', 'java', 'maven', 'rust', 'go'] as const;
-export const REPORTERS = ['junit', 'cargo'] as const;
+export const REPORTERS = ['junit', 'cargo', 'go'] as const;
 /** 判题和示例要用的服务，由 @mll/lesson-kit/services 提供（环境变量、本机程序或 Docker） */
 export const SERVICES = ['postgres', 'redis'] as const;
 
@@ -132,7 +132,12 @@ export const LessonJsonSchema = z
       }
     });
     if (!lesson.test.command.some((arg) => arg.includes('{report}'))) {
-      const format = lesson.test.reporter === 'junit' ? 'JUnit XML' : 'Cargo 报告';
+      const format =
+        lesson.test.reporter === 'junit'
+          ? 'JUnit XML'
+          : lesson.test.reporter === 'cargo'
+            ? 'Cargo 报告'
+            : 'Go 判题报告';
       ctx.addIssue({
         code: 'custom',
         path: ['test', 'command'],
