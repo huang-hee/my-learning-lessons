@@ -590,8 +590,14 @@ function DraftWorkspace({ api, workspaceId, native, openEnterprise, changeToken 
   const returnToPicker = useRef('');
   const pickerTitle = useId();
 
+  const listError = failure?.api === api && failure.attempt === attempt ? failure : undefined;
+  const loaded = list?.api === api && list.attempt === attempt && !listError;
+  const receipts = loaded ? list.receipts : [];
+  const receipt = receipts.find(({ eventId }) => eventId === selected);
+
   useEffect(() => {
-    if (offline) return;
+    // 编辑中的回执使用备注接口检查权限，列表只在选择回执时刷新。
+    if (offline || receipt) return;
     const controller = new AbortController();
     const { signal } = controller;
     void api.getEnterprise(workspaceId, signal).then(
@@ -611,12 +617,7 @@ function DraftWorkspace({ api, workspaceId, native, openEnterprise, changeToken 
       },
     );
     return () => controller.abort();
-  }, [api, attempt, offline, workspaceId]);
-
-  const listError = failure?.api === api && failure.attempt === attempt ? failure : undefined;
-  const loaded = list?.api === api && list.attempt === attempt && !listError;
-  const receipts = loaded ? list.receipts : [];
-  const receipt = receipts.find(({ eventId }) => eventId === selected);
+  }, [api, attempt, offline, receipt, workspaceId]);
 
   useLayoutEffect(() => {
     if (!receipt && returnToPicker.current) {

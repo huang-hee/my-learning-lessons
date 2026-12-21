@@ -40,7 +40,9 @@ try {
         desktop = undefined;
         if (signal.aborted) return;
         if (code !== 0) console.error(child.error(`已退出（${reason ?? code}）`).message);
-        console.log('桌面窗口已关闭。输入 d 再回车，可在同一工作区重新打开。');
+        console.log(
+          terminal ? '桌面窗口已关闭。输入 d 再回车，可在同一工作区重新打开。' : '桌面窗口已关闭。',
+        );
       });
     };
     if (process.stdin.isTTY) {
@@ -48,6 +50,9 @@ try {
       terminal.on('SIGINT', stop);
       terminal.on('line', (line) => {
         if (line.trim() === 'd') open();
+      });
+      terminal.once('close', () => {
+        terminal = undefined;
       });
     }
     open();

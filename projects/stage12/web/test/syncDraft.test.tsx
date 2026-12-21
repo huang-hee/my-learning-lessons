@@ -135,6 +135,43 @@ it('只列当前工作区已同步的审批回执，离线保存的备注在刷�
   );
 });
 
+it('原生窗口恢复联网时保留未保存输入，返回列表后再刷新回执', async () => {
+  const user = userEvent.setup();
+  const api = stub();
+  vi.mocked(invokeDesktop).mockResolvedValue({
+    ...scope,
+    text: '',
+    version: 0,
+    pending: null,
+    conflict: null,
+    deviceId: 'native-device',
+  });
+  mount(api, true);
+  await selectAndPull(user);
+  await user.click(await screen.findByRole('button', { name: '模拟断网' }));
+  const input = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '核对备注内容' });
+  fireEvent.change(input, { target: { value: '尚未保存的输入' } });
+  api.getEnterprise.mockRejectedValueOnce(error(503, 'upstream_unavailable'));
+
+  await user.click(screen.getByRole('button', { name: '恢复联网' }));
+  expect(screen.getByRole('textbox', { name: '核对备注内容' })).toBe(input);
+  expect(input.value).toBe('尚未保存的输入');
+  expect(api.getEnterprise).toHaveBeenCalledTimes(1);
+
+  await user.click(screen.getByRole('button', { name: '更换回执' }));
+  await user.click(screen.getByRole('button', { name: '丢弃输入并更换' }));
+  await screen.findByText('无法加载审批回执');
+  api.getEnterprise.mockResolvedValueOnce({
+    canWrite: true,
+    canReplay: true,
+    connector: null,
+    receipts: [second],
+  });
+  await user.click(screen.getByRole('button', { name: '重新加载' }));
+  await screen.findByRole('button', { name: /深圳住宿核对/ });
+  expect(screen.queryByRole('button', { name: /上海住宿超标复核/ })).toBeNull();
+});
+
 it('请求结果未知时重用原键，旧幂等回执不会覆盖已读取的新云端版本', async () => {
   const user = userEvent.setup();
   const api = stub();
