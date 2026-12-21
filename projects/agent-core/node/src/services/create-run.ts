@@ -8,6 +8,7 @@ import { insertMessage } from '../store/messages.ts';
 import { getRun, hasUnfinishedRun, insertRun, type Run } from '../store/runs.ts';
 import { findSession, insertSession } from '../store/sessions.ts';
 import { characterCount } from '../text.ts';
+import { TASK_TICKET_MARKER, taskTicketPlanOf } from '../tools/request-ticket.ts';
 import { findIdempotentReplay, readIdempotencyKey, requestHashOf } from './idempotency.ts';
 
 const MAX_INPUT_LENGTH = 8000;
@@ -84,7 +85,8 @@ function parseBody(body: Record<string, unknown>): { input: string; sessionId: s
   if (
     typeof input !== 'string' ||
     characterCount(input) < 1 ||
-    characterCount(input) > MAX_INPUT_LENGTH
+    characterCount(input) > MAX_INPUT_LENGTH ||
+    (input.includes(TASK_TICKET_MARKER) && taskTicketPlanOf(input) === undefined)
   ) {
     invalid.push('input');
   }

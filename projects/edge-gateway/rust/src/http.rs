@@ -68,6 +68,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             )
             .route("/v1/knowledge/search", any(business))
             .route("/v1/knowledge/plans", any(business))
+            .route("/v1/tasks", any(business))
+            .route("/v1/tasks/{run_id}", any(business))
+            .route("/v1/tasks/{run_id}/events", any(business))
+            .route("/v1/tasks/{run_id}/decision", any(business))
+            .route("/v1/tasks/{run_id}/cancel", any(business))
+            .route("/v1/tasks/{run_id}/retry", any(business))
             .route("/v1/ws", any(websocket));
     }
     router
@@ -166,6 +172,20 @@ fn business_target<'a>(
         (&Method::POST, ["knowledge", operation @ ("search" | "plans")]) => {
             ("runs.read", "knowledge", *operation, None)
         }
+        (&Method::GET, ["tasks"]) => ("runs.read", "tasks", "list", None),
+        (&Method::POST, ["tasks"]) => ("runs.create", "tasks", "create", None),
+        (&Method::GET, ["tasks", run_id] | ["tasks", run_id, "events"]) => {
+            ("runs.read", "tasks", *run_id, Some(*run_id))
+        }
+        (&Method::POST, ["tasks", run_id, "decision"]) => {
+            ("approvals.decide", "tasks", *run_id, Some(*run_id))
+        }
+        (&Method::POST, ["tasks", run_id, "cancel"]) => {
+            ("runs.cancel", "tasks", *run_id, Some(*run_id))
+        }
+        (&Method::POST, ["tasks", run_id, "retry"]) => {
+            ("runs.create", "tasks", *run_id, Some(*run_id))
+        }
         _ => return None,
     };
     Some((
@@ -209,6 +229,24 @@ async fn business(
         Ok(key) => key.map(str::to_owned),
         Err(error) => return bff_error_response(error, request_id),
     };
+    if target.resource_type == "tasks" {
+        if !auth.scopes.iter().any(|scope| scope == "runs:read") {
+            return policy_error_response(
+                PolicyError::Denied("insufficient_scope".into()),
+                request_id,
+            );
+        }
+        if target.operation == "runs.create" && idempotency_key.is_none() {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "必须提供 Idempotency-Key 请求头",
+                request_id,
+                false,
+                None,
+            );
+        }
+    }
     let context = EdgeContext {
         request_id: request_context.request_id.clone(),
         traceparent: request_context.traceparent,
@@ -469,6 +507,9 @@ fn error_response(
 
 #[cfg(test)]
 mod knowledge_tests;
+
+#[cfg(test)]
+mod task_tests;
 
 #[cfg(test)]
 mod tests {

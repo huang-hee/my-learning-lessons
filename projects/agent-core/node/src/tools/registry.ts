@@ -11,8 +11,8 @@ export function findTool(name: string): Tool | undefined {
 }
 
 /** 请求模型时附带的工具说明。 */
-export function toolDefinitions(): ToolDefinition[] {
-  return TOOLS.map((tool) => ({
+export function toolDefinitions(tools: readonly Tool[] = TOOLS): ToolDefinition[] {
+  return tools.map((tool) => ({
     type: 'function',
     function: { name: tool.name, description: tool.description, parameters: tool.parameters },
   }));

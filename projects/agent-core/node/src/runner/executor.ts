@@ -3,13 +3,20 @@ import type { Config } from '../config.ts';
 import type { Database } from '../db/database.ts';
 import type { RunEvents } from '../events/run-events.ts';
 import { newId } from '../ids.ts';
-import type { ModelReply } from '../llm/accumulator.ts';
-import { ModelError, streamChat, type ChatMessage } from '../llm/chat-client.ts';
+import type { ModelReply, ModelToolCall } from '../llm/accumulator.ts';
+import {
+  ModelError,
+  streamChat,
+  type ChatMessage,
+  type ToolDefinition,
+} from '../llm/chat-client.ts';
 import { insertMessage, listMessages } from '../store/messages.ts';
-import { getRun, incrementSteps, type Run, type RunError } from '../store/runs.ts';
+import { getRun, incrementSteps, isTerminal, type Run, type RunError } from '../store/runs.ts';
+import { findToolCallByName } from '../store/tool-calls.ts';
 import { toolDefinitions } from '../tools/registry.ts';
+import { matchesTicketPlan, requestTicket, taskTicketPlanOf } from '../tools/request-ticket.ts';
 import type { ActiveRuns } from './active-runs.ts';
-import { processToolCall } from './tool-call.ts';
+import { processToolCall, resumeToolCall } from './tool-call.ts';
 
 /** 一次模型请求算一步，单个任务最多 8 步，防止模型反复调用工具停不下来。 */
 export const MAX_STEPS = 8;
@@ -37,21 +44,39 @@ export class Executor {
    * 下面 markStarted 返回 false 处理的就是这种情况。
    */
   start(runId: string): void {
-    setImmediate(() => {
-      this.execute(runId).catch((error: unknown) => {
-        console.error(`任务 ${runId} 执行出错：`, error);
-      });
+    setImmediate(() => this.launch(runId, false));
+  }
+
+  /** 启动期间同步登记审批等待，随后才能接收审批请求。 */
+  recoverTaskTicket(runId: string): void {
+    this.launch(runId, true);
+  }
+
+  private launch(runId: string, recovering: boolean): void {
+    this.execute(runId, recovering).catch((error: unknown) => {
+      console.error(`任务 ${runId} 执行出错：`, error);
     });
   }
 
-  private async execute(runId: string): Promise<void> {
-    const { events, activeRuns } = this.deps;
+  private async execute(runId: string, recovering: boolean): Promise<void> {
+    const { db, events, activeRuns } = this.deps;
     const signal = activeRuns.start(runId);
     try {
-      // 排队期间已被取消时，这里返回 false，任务不再执行
-      if (!events.markStarted(runId)) return;
-      const run = getRun(this.deps.db, runId);
-      await this.runSteps(run, this.conversationOf(run), signal);
+      let run = recovering ? getRun(db, runId) : undefined;
+      if (run === undefined || run.status === 'queued') {
+        // 排队期间已被取消时，任务不再执行
+        if (!events.markStarted(runId)) return;
+        run = getRun(db, runId);
+      } else if (isTerminal(run.status)) {
+        return;
+      }
+
+      const ticketPlan = taskTicketPlanOf(run.input);
+      if (ticketPlan === undefined) {
+        await this.runSteps(run, this.conversationOf(run), signal);
+      } else {
+        await this.runTaskTicket(run, ticketPlan, signal);
+      }
     } catch (error) {
       // 被取消时取消接口已经写好了终态，这里安静地停下
       if (signal.aborted) return;
@@ -101,25 +126,102 @@ export class Executor {
   }
   // endregion 执行循环
 
+  /** 工单计划只提交一个工具调用，工具结果只表示授权。 */
+  private async runTaskTicket(
+    run: Run,
+    plan: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { db, events } = this.deps;
+    const messages: ChatMessage[] = [{ role: 'user', content: run.input }];
+    const savedCall = findToolCallByName(db, run.id, requestTicket.name);
+    let call: ModelToolCall;
+    let result: string;
+    if (savedCall === undefined) {
+      incrementSteps(db, run.id, now());
+      const reply = await this.requestModel(
+        run,
+        messages,
+        signal,
+        toolDefinitions([requestTicket]),
+      );
+      const [requested] = reply.toolCalls;
+      if (
+        reply.toolCalls.length !== 1 ||
+        requested?.name !== requestTicket.name ||
+        !matchesTicketPlan(requested.arguments, plan)
+      ) {
+        throw new ModelError('llm_error', '模型未按原计划申请工单');
+      }
+      const outcome = await processToolCall(this.deps, run, requested, signal, requestTicket);
+      if (outcome.kind === 'stop') return;
+      call = requested;
+      result = outcome.content;
+    } else {
+      call = savedCall;
+      const savedMessages = listMessages(db, run.sessionId).filter(
+        (message) => message.runId === run.id,
+      );
+      const toolIndex = savedMessages.findIndex((message) => message.toolCallId === savedCall.id);
+      const toolMessage = savedMessages[toolIndex];
+      const finalReply = savedMessages
+        .slice(toolIndex + 1)
+        .find((message) => message.role === 'assistant');
+      if (toolMessage !== undefined && finalReply !== undefined) {
+        events.finish(run.id, { status: 'completed', output: finalReply.content });
+        return;
+      }
+      if (toolMessage !== undefined) {
+        result = toolMessage.content;
+      } else {
+        const outcome = await resumeToolCall(this.deps, run, savedCall, requestTicket, signal);
+        if (outcome.kind === 'stop') return;
+        result = outcome.content;
+      }
+    }
+
+    messages.push(
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: call.arguments },
+          },
+        ],
+      },
+      { role: 'tool', tool_call_id: call.id, content: result },
+    );
+    incrementSteps(db, run.id, now());
+    const reply = await this.requestModel(run, messages, signal, []);
+    events.finish(run.id, { status: 'completed', output: reply.content });
+  }
+
   // region 请求模型
   /** 文字边到达边写入 message.delta；结束后把整段文字存为一条 assistant 消息。 */
   private async requestModel(
     run: Run,
     messages: ChatMessage[],
     signal: AbortSignal,
+    tools: ToolDefinition[] = toolDefinitions(),
   ): Promise<ModelReply> {
     const { config, db, events } = this.deps;
     const messageId = newId('msg');
 
     const reply = await streamChat(config.llm, {
       messages,
-      tools: toolDefinitions(),
+      tools,
       signal,
       onTextDelta: (delta) => {
         events.append(run.id, 'message.delta', { message_id: messageId, delta });
       },
     });
 
+    if (tools.length === 0 && reply.toolCalls.length > 0) {
+      throw new ModelError('llm_error', '模型重复申请工单');
+    }
     if (reply.content !== '') {
       events.append(
         run.id,

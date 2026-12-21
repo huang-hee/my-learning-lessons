@@ -16,9 +16,10 @@ try {
   }
   const port = configuredPort || (await freePort());
 
-  console.log('正在构建 Rust 网关与策略边车，启动工作台和 Python 知识服务');
+  console.log('正在构建 Rust 网关、策略边车和 Go 执行器，启动工作台及本机服务');
   stack = await startStack(signal, { origin: `http://127.0.0.1:${port}` });
   web = await startWeb(stack.address, port, signal);
+  signal.throwIfAborted();
   console.log(`打开工作台 ${web.origin}/#token=${stack.demoKey}`);
   console.log(`手动输入凭据 ${web.origin}/`);
   console.log(`本次启动的演示凭据 ${stack.demoKey}`);

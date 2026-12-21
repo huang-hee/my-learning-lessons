@@ -73,7 +73,7 @@ server.listen(config.port, config.host, () => {
 // region 退出
 /**
  * 收到 SIGTERM / SIGINT：停止接收新请求，断开所有连接（包括事件流），然后退出。
- * 未结束的任务不在这里改状态：执行中的状态只在内存里，下次启动时统一按 server_restarted 处理。
+ * 未结束的任务由下次启动处理：恢复工单审批，其他未完成的运行标记为 server_restarted。
  */
 function shutdown(signal: string) {
   console.log(`收到 ${signal}，正在退出`);

@@ -10,7 +10,7 @@ export const travelTitle = '上海差旅费用核对';
 export const travelInput = '请核对上海差旅住宿费，并保存核对笔记。';
 
 type Failure = { error: unknown; retry: () => void; retryAt: number };
-type Page = 'list' | 'new' | 'compose' | 'edit' | 'run' | 'knowledge' | 'permissions';
+type Page = 'list' | 'new' | 'compose' | 'edit' | 'run' | 'knowledge' | 'tasks' | 'permissions';
 
 function mergeRuns(previous: Run[], incoming: Run[]) {
   const runs = new Map(previous.map((run) => [run.id, run]));

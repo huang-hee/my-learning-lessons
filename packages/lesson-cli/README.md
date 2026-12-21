@@ -48,7 +48,7 @@
 
 ## 判题结果
 
-`test.reporter` 选择适配器，把测试工具的报告转成统一结构（用例名、是否通过、说明、期望值、实际值、堆栈），再由同一段代码输出。支持 `junit`（Vitest、pytest、Maven）和 `cargo`（Rust）。
+`test.reporter` 选择适配器，把测试工具的报告转成统一结构（用例名、是否通过、说明、期望值、实际值、堆栈），再由同一段代码输出。支持 `junit`（Vitest、pytest、Maven）、`cargo`（Rust）和 `go`。
 
 - 用例名就是要求描述。pytest 的函数名写不下带标点的中文，判题测试把要求写在 docstring 第一行，由 conftest 记成 `requirement` 属性，适配器优先取它。
 - 失败说明按「说明、`期望：…`、`实际：…`」三段写，适配器会拆开显示；Vitest 的差异块和 pytest 的 `assert 实际 == 期望` 也能识别。
@@ -76,3 +76,19 @@
 - 测试不满足时使用 `panic!("统计行数有误\n期望：0\n实际：{count}")`。学习者代码编译失败时显示源文件、行列号和编译器的错误信息。测试入口或用例清单有问题时按判题环境错误处理。
 - 判题在练习的临时副本里运行 `cargo test --locked --test grade --color never --message-format json -- --test-threads=1`。测试进程的工作目录和 `LESSON_TARGET` 都指向副本；副本跳过 `target`、`node_modules`、`.git`，其余练习和测试文件使用普通文件和目录。
 - 依赖构建产物缓存在课程目录的 `target/lesson-judge`，由 Cargo 管理。同一节课已有判题使用缓存时，其他判题用各自的临时构建目录。Rust 1.89 以下使用临时构建目录。每次判题重新编译本地 crate，编译和测试共用 `test.timeoutMs`。
+
+### Go 课程
+
+起始代码、参考答案和每个分步快照都是带 `go.mod` 的独立模块。测试目录的 `grade_test.go` 使用与练习根目录相同的包名。`cases.json` 将其中的顶层测试函数名映射为中文要求，判题按映射顺序展示。
+
+```json
+{
+  "test": {
+    "command": ["node", "{lesson}/../../../packages/lesson-cli/src/go.ts", "{target}", "{tests}", "{report}"],
+    "reporter": "go"
+  }
+}
+```
+
+- 练习和 `grade_test.go` 复制到临时模块中，通过 `go test -count=1 -json ./...` 判题。Go 在默认编译缓存或调用者指定的 `GOCACHE` 中复用编译产物，每次重新执行测试。
+- 测试不满足时可用 `t.Fatalf("出队顺序有误\n期望：先处理 A\n实际：先处理 B")` 输出说明。普通模式拆开三段，`--verbose` 可见该测试的原始输出。

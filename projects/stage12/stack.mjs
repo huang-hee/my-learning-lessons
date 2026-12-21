@@ -119,6 +119,36 @@ async function readyHttp(child, base, signal, path = '/healthz', matches = () =>
   });
 }
 
+async function buildTaskRunner(dataDir, signal) {
+  signal.throwIfAborted();
+  const binary = join(dataDir, process.platform === 'win32' ? 'task-runner.exe' : 'task-runner');
+  const build = startChild(
+    'Go Task Runner（构建）',
+    'go',
+    ['build', '-o', binary, '.'],
+    { GOTOOLCHAIN: 'local' },
+    join(stage, 'task-runner'),
+  );
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+  const waiting = new AbortController();
+  try {
+    const result = await Promise.race([
+      build.finished,
+      once(deadline, 'abort', { signal: waiting.signal }),
+    ]);
+    if (deadline.aborted) {
+      await build.stop();
+      signal.throwIfAborted();
+      throw build.error('未在时限内构建完成');
+    }
+    const [code, reason] = result;
+    if (code !== 0) throw build.error(`构建失败（${reason ?? code}）`);
+  } finally {
+    waiting.abort();
+  }
+  return binary;
+}
+
 function startNode(label, entry, env, args = [], cwd = stage) {
   return startChild(label, process.execPath, [entry, ...args], env, cwd);
 }
@@ -192,7 +222,7 @@ async function splitGateway(httpBase, websocketBase) {
 
 export async function startStack(signal, { origin, distributed = false } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'mll-stage12-'));
-  const rust = createProcessFixture(signal);
+  const rust = createProcessFixture(AbortSignal.any([signal, AbortSignal.timeout(300_000)]));
   const cleanups = [() => rm(dataDir, { recursive: true, force: true }), () => rust.close()];
   const children = new Set();
   const configured = {
@@ -205,6 +235,8 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
   const upstreamKey = key();
   const internalToken = key();
   const knowledgeToken = key();
+  const taskToken = key();
+  const taskDbPath = join(dataDir, 'tasks.json');
   const agentDbPath = join(dataDir, 'agent.sqlite');
   let closing;
 
@@ -240,7 +272,7 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       'edge-gateway-rust',
       edgeTarget,
     );
-    signal.throwIfAborted();
+    const taskBinary = await buildTaskRunner(dataDir, signal);
     const llm = await startMockLlm();
     cleanups.push(() => llm.close());
     const agentPort = await freePort();
@@ -331,23 +363,40 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       ),
     );
     await readyHttp(knowledge, knowledgeUrl, signal);
-    const bffPort = await freePort();
-    const bffUrl = address(bffPort);
-    const bff = manage(
-      startNode('Node BFF', join(stage, 'bff/src/main.ts'), {
+    const taskPort = await freePort();
+    const taskUrl = address(taskPort);
+    const tasks = manage(
+      startChild('Go Task Runner', taskBinary, [], {
         ...configured,
-        PORT: String(bffPort),
-        DB_PATH: join(dataDir, 'bff.sqlite'),
-        BFF_INTERNAL_TOKEN: internalToken,
-        AGENT_URL: agentBase,
-        REALTIME_URL: realtimeUrl,
-        UPSTREAM_API_KEY: upstreamKey,
-        KNOWLEDGE_URL: knowledgeUrl,
-        KNOWLEDGE_INTERNAL_TOKEN: knowledgeToken,
-        ALLOWED_ORIGINS: origin,
+        PORT: String(taskPort),
+        DB_PATH: taskDbPath,
+        TASK_INTERNAL_TOKEN: taskToken,
       }),
     );
-    await readyHttp(bff, bffUrl, signal);
+    await readyHttp(tasks, taskUrl, signal, '/healthz', (body) => JSON.parse(body).ok === true);
+    const bffPort = await freePort();
+    const bffUrl = address(bffPort);
+    async function startBff() {
+      const child = manage(
+        startNode('Node BFF', join(stage, 'bff/src/main.ts'), {
+          ...configured,
+          PORT: String(bffPort),
+          DB_PATH: join(dataDir, 'bff.sqlite'),
+          BFF_INTERNAL_TOKEN: internalToken,
+          AGENT_URL: agentBase,
+          REALTIME_URL: realtimeUrl,
+          UPSTREAM_API_KEY: upstreamKey,
+          KNOWLEDGE_URL: knowledgeUrl,
+          KNOWLEDGE_INTERNAL_TOKEN: knowledgeToken,
+          TASK_URL: taskUrl,
+          TASK_INTERNAL_TOKEN: taskToken,
+          ALLOWED_ORIGINS: origin,
+        }),
+      );
+      await readyHttp(child, bffUrl, signal);
+      return child;
+    }
+    let bff = await startBff();
     const sidecarPort = await freePort();
     const sidecarUrl = address(sidecarPort);
     const sidecar = manage(
@@ -386,10 +435,17 @@ export async function startStack(signal, { origin, distributed = false } = {}) {
       demoKey,
       readKey,
       token: oidc.token,
+      taskRunner: { address: taskUrl, token: taskToken, dbPath: taskDbPath },
       close,
       async restartAgent() {
         await agent.stop();
+        children.delete(agent);
         agent = await startAgent();
+      },
+      async restartBff() {
+        await bff.stop();
+        children.delete(bff);
+        bff = await startBff();
       },
       async waitForExit() {
         const entries = [...children].filter((child) => child.finished);

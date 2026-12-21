@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
+import { describeLabelledFailure } from './labelled-failure.ts';
 import type { CaseResult, ReporterAdapter } from './types.ts';
 
 const Cases = z
@@ -167,16 +168,14 @@ function failedCase(name: string, block: string): CaseResult {
       .trim(),
   );
   const labelled = (reasons.length === 0 ? [block] : reasons)
-    .map((reason) => /^([\s\S]+?)\n期望[：:] ?([\s\S]*?)\n实际[：:] ?([\s\S]*)$/.exec(reason))
-    .findLast((parts) => parts !== null);
+    .map(describeLabelledFailure)
+    .findLast((parts) => parts !== undefined);
   return {
     name,
     passed: false,
-    message: labelled?.[1]?.trim() ?? '运行这条要求时发生错误，请检查最先出错的位置。',
-    expected: labelled?.[2]?.trimEnd().replace(/^\n/, '') ?? name,
-    actual:
-      labelled?.[3]?.trimEnd().replace(/^\n/, '') ??
-      (panics[0] ? `${panics[0][1]}\n${reasons[0]}` : '测试没有正常完成'),
+    message: labelled?.message ?? '运行这条要求时发生错误，请检查最先出错的位置。',
+    expected: labelled?.expected ?? name,
+    actual: labelled?.actual ?? (panics[0] ? `${panics[0][1]}\n${reasons[0]}` : '测试没有正常完成'),
     ...(block === '' ? {} : { stack: block }),
   };
 }

@@ -1,0 +1,247 @@
+---
+lesson: '12.16'
+language: go
+goals:
+  - 说清工作台里的 run、job、execution、attempt 和 lease 各代表什么
+  - 写出按租户、用户和工作区隔离的幂等入队
+  - 写出同时限制未完成任务和在执行任务的队列
+  - 判断 worker 交回的结果是否仍持有有效租约
+prerequisites:
+  - '10.8'
+  - '12.3'
+  - '12.8'
+---
+
+## 为什么需要
+
+在工作台发起「上海住宿超标复核」。服务器已接收，浏览器却在收到响应前断线。经办人重发一次，同一份请求应该只出现一条审批记录。批准后，Node BFF 也可能因为丢了响应而向 Go 服务重发。如果 Go 服务再创建一个任务，队列里就可能有两个 worker 去创建同一张复核工单。
+
+[10.8](/stage-10/10-8-task-runner/) 的执行器接到一批函数就开始跑。本节在执行之前加一道入口，先记录任务，再让有空位的 worker 领取。worker 是负责执行任务的代码。写完后，即使提交被重发，或者旧 worker 在租约到期后才回来，队列也能判断该复用哪条记录、接受哪次结果。[12.17](/stage-12/12-17-worker-recovery/) 会接着给领取后的工作加取消、超时和重试。
+
+<Command title="观察重放、限额和租约过期" command="node packages/lesson-cli/bin/lesson.mjs demo 12.16" />
+
+```text title="运行输出"
+第 1 幕　请求重发
+同键同参返回同一个 Job：true
+同键异参发生冲突：true
+第 2 幕　两个限额
+第 3 个未完成任务被拒绝：true
+第 1、2 个领取请求成功：true、false
+第 3 幕　旧 worker 迟到
+重新领取同一 Job 1，尝试 1 → 2
+旧 worker 的结果被拒绝：true
+新 worker 的结果被接受：true
+```
+
+## 原理
+
+### 把审批、任务和执行次数分开
+
+沿着 [12.3](/stage-12/12-3-contracts-skeleton/) 的契约和 [12.8](/stage-12/12-8-node-bff/) 的入口看一次提交。React 工作台发起请求，Rust Edge 将允许的请求转给 Node BFF，BFF 发起 Agent run 生成待审计划。计划通过审批后，BFF 向 Go 的 `POST /v1/jobs` 提交任务。此时工作台先看到排队状态。Go 成功保存执行结果时才创建本地示例工单。
+
+从仓库根目录运行 `node projects/stage12/dev.mjs`。在「任务中心」新建本页开头的复核计划，选择「首次超时」。先看待审批的计划，再批准并打开执行记录。第一次尝试超时，第二次成功。两次尝试保留在同一轮执行里，成功后才显示工单。
+
+| 记录 | 在这次复核里的含义 |
+| --- | --- |
+| run | 从生成计划到人作出审批决定的 Agent 运行，以 `runId` 关联后续任务 |
+| job | Go 接到的复核任务，以 `jobId` 标识。等待审批时还没有 job |
+| execution | 对这个 job 的一轮执行，以 `executionId` 标识。死信后手动重新执行会新开一轮 |
+| attempt | 本轮里实际领到任务的一次尝试，同一轮内从 1 递增 |
+| lease | 带截止时间的领取凭据，决定 worker 此时能不能交回结果 |
+
+如果第一轮的第 1 次尝试超时，自动重试会开始这一轮的第 2 次尝试。多次失败耗尽预算后，任务进入死信状态，表示需要人工查看的失败。操作者手动重新执行时，同一个 job 新开一轮，尝试号可再次从 1 开始。
+
+课内练习把一个 job 固定为一轮执行。用 `Job.ID` 和 `Attempt` 配对识别领取者，再用 `LeaseUntil` 判断凭据是否有效。真实服务用独立的租约 ID 校验结果，保存 execution 和 attempt 历史。
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/starter/queue.go" region="model" title="练习使用的身份范围、输入和任务"
+```
+
+### 先查幂等，再消耗容量
+
+幂等是指重复提交同一份业务请求时，系统只创建一份结果。客户端在第一次发起操作时保存一个 `Idempotency-Key`，因为丢了响应而重试时复用它。BFF 用租户、用户、工作区限定键的范围。真实 Go 服务以同样的身份范围加 `runId` 去重。课内直接让 Go 的 `Submit` 接收一个普通键，免去 HTTP 入口。预期输入已经过校验，三段身份、键和请求都由调用方提供。
+
+第一次提交为这个范围和键创建任务。场景、标题、说明都相同，再次提交就返回同一个任务及其当前状态。有任意字段不同，就返回冲突。工作台接口把这种冲突表示为 HTTP 409。另一个工作区使用相同的键，可以创建自己的任务。练习用 Go 的结构体作为 map 键。各字段都是可比较的字符串，Go 按字段比较。对应到 JavaScript，`Map` 的对象键用对象身份比较。每次新建一个对象作键，字段相同也查不到旧记录。
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/solution/cmd/demo/main.go" region="replay" title="用同一个键重放正常请求，再切换场景"
+```
+
+### 用两个限额保护两处资源
+
+假设服务允许保留 2 个未完成任务，同时只允许 1 个 worker 持有效租约。两个提交都能排队。第一个开始执行后，未完成任务还是 2 个，第三个新任务要等成功释放容量才能接收。此时发第二个领取请求，虽然还有排队任务，也得等执行槽位。未完成任务上限限制积压，执行上限限制同时占用的资源。
+
+排队和运行都占用练习的 `maxActive`。真实服务也把等待自动重试算作未完成，并同时限制全局积压和单一身份范围的积压，还有独立的历史容量。练习只用全局上限，并在进程里保留已完成任务的幂等记录。已经存在的请求先查重，即使队列满也能重放。
+
+Go 服务可以同时处理多个请求。如果两个请求分别算出「还剩一个位置」，然后都写入，容量就超了。用互斥锁 `sync.Mutex` 把检查和写入包在一起，一次只让一个 goroutine 进入。goroutine 是 Go 调度的并发执行单元。用 `defer` 登记解锁，这样无论命中重放、遇到冲突还是成功入队，函数返回时都会释放锁。锁里只改队列状态。实际工单工作在锁外执行，队列可以继续接收请求。
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/solution/cmd/demo/main.go" region="limits" title="两个未完成名额，一个执行槽位"
+```
+
+### 到期就收回交结果的权限
+
+假设 A 在 10:00 领取任务，租约到 10:01。到达 10:01，A 仍未交结果。练习下一次领取扫描到它，就把任务改回待领，B 可以领取同一任务，用更大的尝试号开启新的租约。此时 A 带旧尝试号交回结果，队列拒绝。即使 B 还没来领，A 到期后交结果也应被拒绝。判断时间用 `now.Before(LeaseUntil)`，相等时返回 `false`。
+
+<Figure
+  name="stage-12/12-16-task-queue/overview"
+  caption="图 1　同一个任务换了租约，只有当前持有者能提交结果"
+  alt="相同键和参数复用任务 A。worker A 领取任务，开启第 1 次尝试。租约到期后，worker B 领取同一任务，开启第 2 次尝试。A 带第 1 次尝试号提交结果会被拒绝，B 持有效租约可以完成。"
+/>
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/solution/cmd/demo/main.go" region="lease" title="在租约截止时重新领取，比较两个结果"
+```
+
+租约到期会让旧结果失效。仍在运行的代码要等下一节的取消信号去协作退出。练习传入固定时间，方便直接跳到到期点。工作台的 Go 服务会按自己的时钟回收租约，给失败的尝试记下原因，再根据剩余次数安排退避或进入死信。退避是指等待一小段时间后再试。Go 进程持久化这些记录，校验租约后，把工单和成功状态一次保存。课内只练进程内的状态变更。若真实工单要写到另一个系统，接收方也要支持去重，单靠队列检查无法收回已经发出的副作用。
+
+## 动手写
+
+在仓库根目录开始。骨架能运行，初始通过 **0/8 条**。本节只改 `workspace/12.16/queue.go`，保留函数签名。调用方使用正数限额和正数租约时长，按时间向前提交领取和完成操作。
+
+<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.16" />
+
+### 第 1 步：给入队请求建幂等索引
+
+替换 `Submit`。在一个锁里先查 `submissions`。已有记录要么重放，要么比较请求后返回 `ErrConflict`。没有记录时，递增从零开始的 `nextID`，把新记录同时放进索引和 `active`。两边都用同一个 `*Job`，以后改状态只改一处。返回值是 `Job`，用 `*job` 取出来复制一份，此后调用方读自己的返回值。
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/examples/steps/step1/queue.go" region="submit" title="替换 Submit"
+```
+
+此时删除文件开头定义的 `errNotImplemented`。标准库的 `errors` 仍用于三个公开错误值，保留导入。
+
+<Command title="检查重发、冲突和范围" command="node packages/lesson-cli/bin/lesson.mjs test 12.16" />
+
+应通过 **3/8 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.16 --mine`，第一幕两行都是 `true`。
+
+### 第 2 步：控制接收和领取
+
+替换 `Submit`，在已有记录的判断之后、创建任务之前加上 `maxActive` 检查。队列顺序取决于 `active` 的追加顺序。
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/examples/steps/step2/queue.go" region="submit" title="替换 Submit，加入未完成任务上限"
+```
+
+从 `Claim` 的定义起一起替换 `Claim` 和紧跟其后的 `runningCount`。持锁检查执行槽位，顺序找第一条 `Queued` 记录。领取后把尝试号加 1，使用 `now.Add(q.leaseFor)` 写入截止时间。
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/examples/steps/step2/queue.go" region="claim" title="替换 Claim"
+```
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/examples/steps/step2/queue.go" region="reclaim" title="替换 runningCount"
+```
+
+<Command title="检查入队顺序和两个限额" command="node packages/lesson-cli/bin/lesson.mjs test 12.16" />
+
+应通过 **6/8 条**。第二幕应显示第三个任务被拒绝，两次领取的结果是 `true、false`。此时租约到期后仍未重新领取。
+
+### 第 3 步：收回旧租约，完成后释放容量
+
+替换 `runningCount`，扫描运行中的记录时，先检查截止时间。已到期就恢复为 `Queued`，清掉旧的截止时间，让原位置上的任务重新可领。
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/examples/steps/step3/queue.go" region="reclaim" title="替换 runningCount，回收已过期租约"
+```
+
+在文件开头的 `import` 区加入标准库 `"slices"`，再替换 `Complete`。按任务编号查找记录。只有状态仍是 `Running`、尝试号匹配、当前时间早于截止时间时，才接受结果。用 `slices.Delete` 从 `active` 移走已完成的记录，保留索引中的任务，让客户端重放时仍能读到成功状态。
+
+```go file="../../../../lessons/stage-12/12-16-task-queue/examples/steps/step3/queue.go" region="complete" title="替换 Complete"
+```
+
+<Command title="检查过期、迟到结果和容量释放" command="node packages/lesson-cli/bin/lesson.mjs test 12.16" />
+
+应通过 **8/8 条**。第三幕应显示同一任务的尝试号从 1 变成 2，旧结果被拒绝，新结果被接受。
+
+## 常见错误
+
+### 切到另一个工作区，却拿到旧工作区的任务编号
+
+全局只用键字符串查重，会误把两个工作区的提交当成一次请求。用完整身份范围加键建立索引。判题分别改动租户、用户和工作区，要求得到不同任务编号。
+
+### 换了场景仍用同一个键，结果仍显示旧场景
+
+只检查键是否存在，会把请求参数变化掩盖成成功重放。比较保存的完整输入，同键异参明确返回 `ErrConflict`。判题分别改标题、说明和场景，再确认原任务仍可重放。
+
+### 队列满时，客户端重试也被拒绝
+
+先查容量会挡住已有任务的重放。把幂等检查放在容量判断之前，只有新建才占名额。判题填满队列后再重放已有请求。
+
+### 任务刚领走，提交端马上又能塞进一条
+
+如果只数 `Queued`，运行中的任务就从积压里消失了。练习的 `maxActive` 同时包括排队和运行。判题先填满，再领取一条，并用另一个用户的新键尝试提交。
+
+### 到期后旧 worker 还能把任务改成成功
+
+只核对任务编号会接受过期结果。提交结果时还要查尝试号和有效期。判题在刚到期、再次领取前后分别拿旧凭据尝试完成。
+
+## 自测题
+
+<Quiz
+  type="single"
+  question="浏览器已提交工单计划，但没收到响应。用户未改动计划，点击重试应该怎么发？"
+  options={['复用原来的键和请求参数', '每次点击都生成不同的新键', '复用键并把场景改成慢任务', '改为请求 Go 的领取操作']}
+  answer={1}
+  explanation="复用原键才能找到第一次提交，参数一致才能安全重放。生成新键会让服务器把它当作另一份操作。"
+/>
+
+<Quiz
+  type="single"
+  question="同一租户和用户在两个工作区分别用 ticket-1 发起请求，两次参数完全一致。队列应怎样处理？"
+  options={['合并，并保留第一次的范围', '返回两个独立任务的编号', '用第二个工作区覆盖记录', '返回冲突，要求改第二个键']}
+  answer={2}
+  explanation="工作区属于幂等范围，两个工作区的键互不干扰。合并会把一边的业务结果错误地交给另一边。"
+/>
+
+<Quiz
+  type="single"
+  question="未完成上限为 2，执行上限为 1。现在一条在跑、一条排队。此时收到一个全新的提交，应怎么处理？"
+  options={['成功，因为排队区还只有一条', '成功，随后直接开启第二个 worker', '拒绝，因为两条任务都未完成', '先让当前 worker 回到排队状态']}
+  answer={3}
+  explanation="排队和运行都算未完成。只数排队任务会在 worker 每次领取后错误地腾出一个提交名额。"
+/>
+
+<Quiz
+  type="single"
+  question="到 10:01 时，A 的租约刚好截止，B 尚未来领。A 交回结果，队列应如何处理？"
+  options={['接受，因为还没有新的尝试号', '接受，因为 A 的任务编号相同', '等 B 领取后再选择一个结果', '拒绝，因为截止时刻已经到达']}
+  answer={4}
+  explanation="有效期要求当前时间严格早于截止时间。无需等别人取得租约，旧 worker 已经没有提交权限。"
+/>
+
+<Quiz
+  type="single"
+  question="一条任务用尽自动重试后进入死信，操作者对同一任务点击重新执行。工作台哪组标识会出现？"
+  options={['原 jobId，新 executionId', '新 jobId，原 executionId', '原 jobId，原 executionId', '原 executionId，原 attempt']}
+  answer={1}
+  explanation="手动重新执行新开一轮，旧 execution 继续留在同一 job 的历史里。自动重试才沿用当前 executionId。"
+/>
+
+<Quiz
+  type="single"
+  question="执行上限是 1，两次领取同时到达。哪种写法能守住上限？"
+  options={['每次先计算运行数，再分别加锁领取', '把检查槽位和设置运行状态放在同一把锁内', '只给创建任务的提交入口加锁', '给每个领取请求各建一把局部锁']}
+  answer={2}
+  explanation="持同一把锁完成检查和更新，后一个请求才能看到前一个已占用槽位。先算再加锁会让两个请求都认为还有余量。"
+/>
+
+## 练习
+
+修改 `workspace/12.16/queue.go`。保留 `NewQueue`、`Submit`、`Claim` 和 `Complete` 的签名。命令都在仓库根目录执行。
+
+- 同一身份范围和参数的重复提交只创建一个任务
+- 同一身份范围内，同键换参数会返回冲突并保留原任务
+- 租户、用户、工作区任一不同，同一个键可创建独立任务
+- 领取时按入队顺序选择最早的排队任务
+- 未完成任务达到上限时拒绝新任务，已有提交仍可重放
+- 并发领取不会重复分配任务或超过正在执行的上限
+- 租约到期后可以重新领取同一任务，尝试号递增
+- 只接受当前有效租约的成功结果，完成后释放容量
+
+<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.16" />
+<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.16" />
+<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.16 --mine" />
+
+## 小结
+
+把审批运行、任务、执行轮次和尝试分别记录。提交先按身份范围和键查重，再判断未完成容量。领取只把最早可领的任务交给空闲槽位。完成时重新校验尝试号和截止时间。下一节会让领取后的 worker 响应取消和超时，并把每次失败写进历史。
+
+## 延伸阅读
+
+<ReadingList links={[
+  { title: '10.8 实战：任务执行器', href: '/stage-10/10-8-task-runner/' },
+  { title: 'Go 标准库：sync.Mutex 互斥锁', href: 'https://pkg.go.dev/sync#Mutex' },
+  { title: 'Go 标准库：time.Time.Before 时间比较', href: 'https://pkg.go.dev/time#Time.Before' },
+]} />

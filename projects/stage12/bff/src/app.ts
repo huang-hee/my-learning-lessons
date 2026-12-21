@@ -15,6 +15,10 @@ import { knowledgeUnavailable, type KnowledgeApi } from './knowledge.ts';
 import { createRealtimeBridge, RealtimeError } from './realtime.ts';
 import { hasFields, idValue, queryId, readBody, stringValue } from './request.ts';
 import { Store, terminal, type Run, type RunRecord, type SessionRecord } from './store.ts';
+import { TASK_MARKER } from './task-protocol.ts';
+import { routeTasks } from './task-routes.ts';
+import type { RunnerApi } from './task-runner.ts';
+import { createTasks } from './tasks.ts';
 
 const RUN_PATH =
   /^\/v1\/runs\/([A-Za-z0-9_-]+)(?:(\/events|\/cancel)|\/approvals\/([A-Za-z0-9_-]+))?$/;
@@ -24,6 +28,7 @@ interface BffOptions {
   internalToken: string;
   agent: AgentClient;
   knowledge?: KnowledgeApi;
+  runner?: RunnerApi;
   realtimeUrl: string;
   apiKey: string;
   allowedOrigins: string[];
@@ -33,6 +38,7 @@ export function createBffApp(options: BffOptions) {
   const verifyInternal = createInternalVerifier(options.internalToken);
   const store = new Store(options.databasePath);
   const { agent, knowledge } = options;
+  const tasks = createTasks(store.tasks, agent, options.runner);
   const creations = new Map<string, Promise<void>>();
   const realtime = createRealtimeBridge({
     realtimeUrl: options.realtimeUrl,
@@ -63,9 +69,15 @@ export function createBffApp(options: BffOptions) {
     void handle(request, response);
   });
   server.on('upgrade', (request, socket, head) => realtime.handleUpgrade(request, socket, head));
+  let stopping: Promise<void> | undefined;
+  function stopTasks(): Promise<void> {
+    stopping ??= tasks.close();
+    return stopping;
+  }
+  server.on('listening', () => tasks.start());
   server.on('close', () => {
     realtime.close();
-    store.close();
+    void stopTasks().then(() => store.close());
   });
 
   function ownedSession(context: Stage12RequestContext, id: string): SessionRecord {
@@ -200,6 +212,18 @@ export function createBffApp(options: BffOptions) {
         return;
       }
 
+      if (path === '/v1/tasks' || path.startsWith('/v1/tasks/')) {
+        await routeTasks({
+          tasks,
+          url,
+          request,
+          response,
+          context,
+          ownsWorkspace: (workspaceId) => store.ownsWorkspace(context, workspaceId),
+        });
+        return;
+      }
+
       if (path.startsWith('/v1/knowledge/')) {
         await routeKnowledge({
           url,
@@ -258,7 +282,9 @@ export function createBffApp(options: BffOptions) {
           );
         } else {
           const input = stringValue(body.input, 'input', MAX_RUN_INPUT);
-          if (input.includes(KNOWLEDGE_MARKER)) throw invalid('input');
+          if (input.includes(KNOWLEDGE_MARKER) || input.includes(TASK_MARKER)) {
+            throw invalid('input');
+          }
           result = await createRun(context, session.id, { input }, key);
         }
         sendJson(response, result.status, { run: result.run });
@@ -344,10 +370,11 @@ export function createBffApp(options: BffOptions) {
     server,
     close() {
       realtime.close();
+      void stopTasks();
       return new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) reject(error);
-          else resolve();
+          else void stopTasks().then(resolve, reject);
         });
       });
     },

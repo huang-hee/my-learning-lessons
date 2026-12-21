@@ -313,6 +313,48 @@ describe('各场景', () => {
     });
   });
 
+  describe('task-ticket', () => {
+    const plan = { title: '上海住宿超标复核🧾', description: '请补充说明。', scenario: 'slow' };
+    const marker = '[[scenario:task-ticket]] ';
+    const encode = (body: unknown) =>
+      marker + Buffer.from(JSON.stringify(body)).toString('base64url');
+    const input = encode(plan);
+
+    it('从内部计划发起一次工单审批，批准后只回复提交授权', async () => {
+      const first = await stream([user(input)]);
+      expect(toolCallsOf(first.chunks).filter((call) => call.id)).toHaveLength(1);
+      expect(toolCallsOf(first.chunks)[0]?.function.name).toBe('request_ticket');
+      expect(JSON.parse(argumentsOf(first.chunks))).toEqual(plan);
+
+      const next = await stream([user(input), assistant, tool({ approved: true })]);
+      expect(toolCallsOf(next.chunks)).toEqual([]);
+      expect(contentOf(next.chunks)).toBe('工单申请已获准提交，处理状态请查看任务中心。');
+    });
+
+    it.each([
+      ['没有审批结果', { approved: false }],
+      ['工具拒绝', { error: { code: 'tool_rejected' } }],
+    ])('%s时回复未获批准', async (_case, result) => {
+      const reply = await stream([user(input), assistant, tool(result)]);
+      expect(contentOf(reply.chunks)).toBe('工单申请未获批准。');
+    });
+
+    it.each([
+      ['缺少计划', marker.trimEnd()],
+      ['混合普通输入', '示例 ' + input],
+      ['编码带填充', input + '='],
+      ['额外字段', encode({ ...plan, approved: true })],
+      ['标题未清理', encode({ ...plan, title: ' ' + plan.title })],
+      ['标题过长', encode({ ...plan, title: '🧾'.repeat(81) })],
+      ['说明过长', encode({ ...plan, description: '长'.repeat(501) })],
+      ['场景未知', encode({ ...plan, scenario: 'fake' })],
+    ])('拒绝无效内部计划（%s）', async (_case, invalidInput) => {
+      const response = await post({ messages: [user(invalidInput)] });
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as ErrorBody).error.code).toBe('invalid_request');
+    });
+  });
+
   describe('knowledge-note', () => {
     const marker = '[[scenario:knowledge-note]] ';
     const quote = '🕒 周末支持时间为 9 至 18 点。';

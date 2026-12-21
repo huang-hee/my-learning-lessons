@@ -6,7 +6,7 @@ import { loadCurriculum } from '../src/node.ts';
 describe('仓库里的课程总表', () => {
   const curriculum = loadCurriculum();
 
-  it('14 个阶段（含补课组）、192 节、5 个里程碑', () => {
+  it('14 个阶段（含补课组）、195 节、5 个里程碑', () => {
     expect(curriculum.stages.map((stage) => stage.id)).toEqual([
       '0',
       'R',
@@ -23,7 +23,7 @@ describe('仓库里的课程总表', () => {
       '11',
       '12',
     ]);
-    expect(curriculum.lessons).toHaveLength(192);
+    expect(curriculum.lessons).toHaveLength(195);
     expect(curriculum.milestones.map((milestone) => milestone.afterStage)).toEqual([
       '1',
       '4',

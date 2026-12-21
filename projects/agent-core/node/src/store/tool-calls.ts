@@ -32,6 +32,15 @@ export function findToolCall(db: Database, runId: string, id: string): ToolCall 
   return row === undefined ? undefined : toToolCall(row);
 }
 
+export function findToolCallByName(
+  db: Database,
+  runId: string,
+  name: string,
+): ToolCall | undefined {
+  const row = db.prepare('SELECT * FROM tool_calls WHERE run_id = ? AND name = ?').get(runId, name);
+  return row === undefined ? undefined : toToolCall(row);
+}
+
 export function setToolCallStatus(
   db: Database,
   id: string,

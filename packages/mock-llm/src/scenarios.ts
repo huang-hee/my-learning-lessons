@@ -3,6 +3,7 @@
  * 回复内容、切片大小、间隔都是固定的，同样的请求总是得到同样的结果。
  */
 import { KNOWLEDGE_NOTE_SCENARIO } from './knowledge-note.ts';
+import { TASK_TICKET_SCENARIO } from './task-ticket.ts';
 
 export interface ToolResult {
   toolCallId: string;
@@ -20,6 +21,8 @@ export interface ScenarioContext {
   toolResults: readonly ToolResult[];
   /** BFF 内部场景携带的知识笔记工具参数。 */
   knowledgeNoteArguments?: string;
+  /** BFF 内部的工单计划参数。 */
+  taskTicketArguments?: string;
 }
 
 export interface PlannedToolCall {
@@ -210,6 +213,21 @@ const scenarioList: Scenario[] = [
     reply: ({ step, toolResults }) => {
       if (step === 1) return toolCalls(SAVE_NOTE);
       return text(toolResults[0]?.isError === false ? '已保存' : '已取消保存');
+    },
+  },
+  {
+    name: TASK_TICKET_SCENARIO,
+    description: '按原计划申请工单，并根据人工决策回复授权状态',
+    reply: ({ step, toolResults, taskTicketArguments }) => {
+      if (step === 1 && taskTicketArguments !== undefined) {
+        return toolCalls({ name: 'request_ticket', arguments: taskTicketArguments });
+      }
+      const [result] = toolResults;
+      return text(
+        result?.value?.approved === true && !result.isError
+          ? '工单申请已获准提交，处理状态请查看任务中心。'
+          : '工单申请未获批准。',
+      );
     },
   },
   {

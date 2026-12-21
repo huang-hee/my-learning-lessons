@@ -60,3 +60,19 @@ BFF 校验 Edge 请求上下文、权限与工作区归属，再向 Python 发�
 知识运行通过相同的 `POST /v1/runs` 创建，提交 `{ "sessionId": "...", "knowledge": { "answerId": "...", "title": "..." } }` 和 `Idempotency-Key`，须同时有 `runs:read` 和 `runs:write`。BFF 从会话定位工作区，用回答编号和标题向 Python 申请计划，然后交由原审批流程执行。计划超过 Agent Core 的 8000 字符输入上限时返回 `400 invalid_request`，同一幂等键可用于修正后的提交。首次提交保存原计划和上游请求参数，超时重试及成功重放都复用这份计划。运行响应里的 `input` 和会话实时通知显示问题，`knowledgePlan` 保留完整计划和版本引用。
 
 知识运行的取消与审批也要求 `runs:read`，以及各自原有的操作权限。审批请求只提交 `decision`，工具参数由创建时的计划确定。
+
+## 工单任务
+
+同时配置 `TASK_URL` 和 `TASK_INTERNAL_TOKEN` 启用 Go 工单执行。工作台脚本会启动 Go 服务并配置凭据。单独启动时，`TASK_URL` 指向本机 Go HTTP 根地址，`TASK_INTERNAL_TOKEN` 与 Go 服务的值一致。未配齐时，新建、审批、取消与重新执行返回 `503 upstream_unavailable`，已保存的任务与事件仍可读取。
+
+| 入口 | 在 `runs:read` 基础上还需要 |
+| --- | --- |
+| `GET /v1/tasks?workspaceId=…`、`GET /v1/tasks/:runId`、`GET /v1/tasks/:runId/events?after=0` | — |
+| `POST /v1/tasks`、`POST /v1/tasks/:runId/cancel`、`POST /v1/tasks/:runId/retry` | `runs:write` |
+| `POST /v1/tasks/:runId/decision` | `approvals:write` |
+
+创建请求提交归属工作区、标题、说明、场景和 `Idempotency-Key`。SQLite 先保存创建意向，重复提交或重启时复用同一个 Agent 内部幂等键。Agent 实际运行产生的 `runId` 是工单任务的查询入口。审批只提交决定，BFF 验证待审工具及授权结果与原工单计划一致，之后由后台按 `runId` 幂等创建 Go 任务。
+
+BFF 后台同步计划和执行状态，续办已保存的审批、派发、取消和重新执行请求。Go 管理执行、尝试和示例工单。只有死信的当前执行可以重新执行，调用时携带其 `executionId` 和新的 `Idempotency-Key`，历史执行继续保留。
+
+任务详情提供当前状态及各轮执行。事件接口使用独立游标增量读取，BFF 计划与审批事件排在 Go 执行历史之前。最初请求的有效 `traceparent` 中的 trace ID 会一直保留，供 Agent 运行、Go 任务、每轮执行和事件串联。

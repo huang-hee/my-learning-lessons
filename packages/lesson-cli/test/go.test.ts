@@ -48,6 +48,69 @@ describe('Go 判题报告', () => {
     ]);
   });
 
+  it('普通输出拆开中文说明和多行期望、实际，详细模式保留原始事件文本', () => {
+    const output = [
+      '=== RUN   TestRejects',
+      '    grade_test.go:11: 开始检查',
+      '    grade_test.go:12: 任务被重复领取',
+      '        期望：',
+      '          第一次领取',
+      '          后续拒绝',
+      '        实际：',
+      '          两次都领取成功',
+      '    grade_test.go:13: 清理测试数据',
+      '--- FAIL: TestRejects (0.00s)',
+    ];
+    const stdout = [
+      { Action: 'pass', Test: 'TestAdd' },
+      ...output.map((line) => ({ Action: 'output', Test: 'TestRejects', Output: `${line}\n` })),
+      { Action: 'fail', Test: 'TestRejects' },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n');
+    expect(parseGoReport(report(stdout, 1))[1]).toEqual({
+      name: '拒绝非法输入',
+      passed: false,
+      message: '任务被重复领取',
+      expected: '  第一次领取\n  后续拒绝',
+      actual: '  两次都领取成功',
+      stack: output.join('\n'),
+    });
+  });
+
+  it('没有三段式标签时，仅用简短失败说明作实际结果', () => {
+    const output =
+      '=== RUN   TestRejects\n    grade_test.go:12: 出队顺序有误\n--- FAIL: TestRejects (0.00s)';
+    const stdout = [
+      { Action: 'pass', Test: 'TestAdd' },
+      { Action: 'output', Test: 'TestRejects', Output: output },
+      { Action: 'fail', Test: 'TestRejects' },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n');
+    expect(parseGoReport(report(stdout, 1))[1]).toMatchObject({
+      passed: false,
+      actual: '出队顺序有误',
+      stack: output,
+    });
+  });
+
+  it('只收到用例输出时视为未完成，收到 skip 时标记为跳过', () => {
+    const stdout = [
+      { Action: 'pass', Test: 'TestAdd' },
+      { Action: 'output', Test: 'TestRejects', Output: '=== RUN   TestRejects\n' },
+    ]
+      .map((event) => JSON.stringify(event))
+      .join('\n');
+    expect(() => parseGoReport(report(stdout))).toThrow('没有完整执行');
+    const skip = JSON.stringify({ Action: 'skip', Test: 'TestRejects' });
+    expect(parseGoReport(report(`${stdout}\n${skip}`))[1]).toEqual({
+      name: '拒绝非法输入',
+      passed: false,
+      skipped: true,
+    });
+  });
+
   it.each(['{}', '{"bad":"要求"}', '{"TestAdd":"重复","TestRejects":"重复"}'])(
     '%s 无效',
     (json) => {
@@ -74,12 +137,14 @@ describe('Go 判题报告', () => {
   });
 
   it.skipIf(!goAvailable)(
-    '把同包判题测试复制到模块根目录后运行并写出报告',
+    '复用指定编译缓存，每次在临时副本中运行同包判题并写出报告',
     () => {
       const runDir = mkdtempSync(join(tmpdir(), 'mll-go-runner-'));
       const target = join(runDir, 'target');
       const tests = join(runDir, 'tests');
       const reportPath = join(runDir, 'report.json');
+      const marker = join(runDir, 'runs');
+      const cache = process.env.GOCACHE ?? join(runDir, 'cache');
       try {
         mkdirSync(target);
         mkdirSync(tests);
@@ -91,23 +156,40 @@ describe('Go 判题报告', () => {
         writeFileSync(join(tests, 'cases.json'), '{"TestAdd":"加法正确"}');
         writeFileSync(
           join(tests, 'grade_test.go'),
-          'package main\n\nimport "testing"\n\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal("加法错误") } }\n',
+          `package main
+
+import (
+	"os"
+	"testing"
+)
+
+func TestAdd(t *testing.T) {
+	if Add(1, 2) != 3 { t.Fatal("加法错误") }
+	if err := os.WriteFile("scratch", nil, 0600); err != nil { t.Fatal(err) }
+	f, err := os.OpenFile(os.Getenv("TEST_RUN_MARKER"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil { t.Fatal(err) }
+	defer f.Close()
+	if _, err := f.WriteString(os.Getenv("GOCACHE") + "\\n"); err != nil { t.Fatal(err) }
+}
+`,
         );
 
-        const result = spawnSync(
-          process.execPath,
-          [join(lessonCliRoot, 'src/go.ts'), target, tests, reportPath],
-          {
-            cwd: lessonCliRoot,
-            encoding: 'utf8',
-          },
-        );
-
-        expect(result.status, result.stderr).toBe(0);
-        const savedReport: unknown = JSON.parse(readFileSync(reportPath, 'utf8'));
-        expect(parseGoReport(savedReport as GoReport)).toEqual([
-          { name: '加法正确', passed: true },
-        ]);
+        for (let run = 0; run < 2; run += 1) {
+          const result = spawnSync(
+            process.execPath,
+            [join(lessonCliRoot, 'src/go.ts'), target, tests, reportPath],
+            {
+              cwd: lessonCliRoot,
+              env: { ...process.env, GOCACHE: cache, TEST_RUN_MARKER: marker },
+              encoding: 'utf8',
+            },
+          );
+          const savedReport = JSON.parse(readFileSync(reportPath, 'utf8')) as GoReport;
+          expect(result.status, savedReport.stdout).toBe(0);
+          expect(parseGoReport(savedReport)).toEqual([{ name: '加法正确', passed: true }]);
+        }
+        expect(readFileSync(marker, 'utf8')).toBe(`${cache}\n${cache}\n`);
+        expect(() => readFileSync(join(target, 'scratch'))).toThrow('ENOENT');
       } finally {
         rmSync(runDir, { recursive: true, force: true });
       }

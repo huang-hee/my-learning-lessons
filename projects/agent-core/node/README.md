@@ -29,4 +29,10 @@ pnpm --filter @mll/agent-core-node test          # 内部逻辑的单测
 - 默认只监听 `127.0.0.1`；在容器里运行时设置 `HOST=0.0.0.0`。
 - 同一个数据文件同时只能有一个实例。再开一个实例时，换端口并指定另一个数据文件，如 `PORT=4021 DB_PATH=./data/agent-core-4021.db`。
 
+## 任务中心的工单审批
+
+BFF 用原有 `POST /v1/runs` 发起工单计划。内部输入由 `[[scenario:task-ticket]] ` 和无填充 Base64URL UTF-8 JSON 拼成。载荷为 `{ title, description, scenario }`。模型只能按原计划调用 `request_ticket`，人工批准后该工具返回 `{ approved: true }`，由 BFF 根据授权结果安排 Go 执行。
+
+`tool.approval_required` 的 `data` 包含 `call_id`、`name` 和 `arguments`。审批复用 `POST /v1/runs/:runId/approvals/:callId`，只提交 `decision`。BFF 用相同 `call_id` 匹配 `tool.completed`，并核对结果。审批记录与事件存入 SQLite，服务重启后从原调用继续等待或补齐授权结果。
+
 关键代码用 `// region 名字` … `// endregion 名字` 标出，课文按区域名引用。

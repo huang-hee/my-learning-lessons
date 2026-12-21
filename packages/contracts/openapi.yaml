@@ -4,7 +4,7 @@ info:
   version: '1'
   description: |
     工作台通过 Rust Edge 调用 HTTP 接口和建立 WebSocket 连接。
-    配置 BFF 后，Edge 才注册工作区、会话、运行、知识库、换票和 WebSocket 路由。
+    配置 BFF 后，Edge 才注册工作区、会话、运行、知识库、工单任务、换票和 WebSocket 路由。
     未注册的路径返回 404，已注册的路径使用不支持的方法时返回 405。受保护的路径先鉴权。
     Edge 接受可选的 X-Request-Id 和 traceparent。未提供有效的 X-Request-Id 时由 Edge 生成。
     业务请求体上限为 Edge 的 1 MiB 和 BFF 解析 JSON 时的 64 KiB。
@@ -464,7 +464,7 @@ paths:
         普通运行需要 runs:write。知识运行及其重放同时需要 runs:read 和 runs:write。
         创建知识运行时只提交 answerId 和标题，服务端从会话所属的工作区重新生成计划。
         笔记仍通过运行的工具审批写入。返回的 input 为原问题，knowledgePlan 为实际提交的计划。
-        普通输入保留原有文本格式，禁止使用预留标记 [[scenario:knowledge-note]]。
+        普通输入保留原有文本格式，禁止使用预留标记 [[scenario:knowledge-note]] 和 [[scenario:task-ticket]]。
         键在租户和主体内独立使用。使用相同的键、sessionId 和请求内容重试，已创建的运行通过 200 返回。
       parameters:
         - name: Idempotency-Key
@@ -650,6 +650,410 @@ paths:
         '502': { $ref: '#/components/responses/BadUpstream' }
         '503': { $ref: '#/components/responses/Unavailable' }
         '504': { $ref: '#/components/responses/Timeout' }
+  /v1/tasks:
+    get:
+      operationId: listTasks
+      summary: 列出工作区的工单任务
+      description: |
+        需要 runs:read。按创建时间从新到旧返回。
+        canWrite 和 canApprove 分别反映当前调用方是否拥有 runs:write 和 approvals:write。
+      parameters:
+        - $ref: '#/components/parameters/KnowledgeWorkspaceId'
+      responses:
+        '200':
+          description: 当前租户、主体及工作区的任务摘要和操作权限
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/task.schema.json#/$defs/ListResponse' }
+              example:
+                tasks:
+                  - runId: run_ticket_demo
+                    workspaceId: workspace_demo
+                    title: 上海住宿超标复核
+                    scenario: normal
+                    status: waiting_approval
+                    createdAt: '2026-05-06T09:00:00Z'
+                    updatedAt: '2026-05-06T09:00:01Z'
+                    jobId: null
+                    ticketId: null
+                canWrite: true
+                canApprove: true
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+    post:
+      operationId: createTask
+      summary: 发起工单计划或重放创建请求
+      description: |
+        需要 runs:read 和 runs:write。标题和说明会去掉首尾空白。
+        此操作发起 Agent 计划并返回其 runId。审批确认后才分配 Go Job。
+        用原键和原请求重试时返回同一任务的当前状态。同键异参返回 409 idempotency_conflict。
+        BFF 从有效的 traceparent 取 trace-id，未收到有效值时生成。traceId 和首次创建的 requestId
+        随任务保存，供后续调用和历史查询关联。
+      parameters:
+        - $ref: '#/components/parameters/TaskIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/task.schema.json#/$defs/CreateRequest' }
+            example:
+              workspaceId: workspace_demo
+              title: 上海住宿超标复核
+              description: 每晚 680 元，超过上限 30 元，请补充说明。
+              scenario: normal
+      responses:
+        '200':
+          description: 使用同一键和相同参数返回已有任务
+          headers: *businessHeaders
+          content: &createdTaskContent
+            application/json:
+              schema: { $ref: './src/schemas/task.schema.json#/$defs/TaskResponse' }
+              example:
+                task:
+                  runId: run_ticket_demo
+                  workspaceId: workspace_demo
+                  title: 上海住宿超标复核
+                  description: 每晚 680 元，超过上限 30 元，请补充说明。
+                  scenario: normal
+                  status: waiting_approval
+                  createdAt: '2026-05-06T09:00:00Z'
+                  updatedAt: '2026-05-06T09:00:01Z'
+                  jobId: null
+                  ticketId: null
+                  traceId: '4bf92f3577b34da6a3ce929d0e0e4736'
+                  requestId: request_ticket_demo
+                  executions: []
+                  message: 等待人工审批
+        '201':
+          description: 计划已发起，任务进入规划或等待审批状态
+          headers: *businessHeaders
+          content: *createdTaskContent
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409':
+          description: 同一租户、主体和工作区使用已存在的创建键但参数不同（idempotency_conflict）。
+          headers: *correlationHeaders
+          content: *errorContent
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/tasks/{runId}:
+    parameters:
+      - $ref: '#/components/parameters/TaskRunId'
+    get:
+      operationId: getTask
+      summary: 读取工单任务及其执行历史
+      description: |
+        需要 runs:read。executions 保留每次执行和各自的 attempts。
+        任务事件通过 GET /v1/tasks/{runId}/events 获取。
+      responses:
+        '200':
+          description: 任务状态、执行及尝试
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/task.schema.json#/$defs/TaskResponse' }
+              example:
+                task:
+                  runId: run_ticket_demo
+                  workspaceId: workspace_demo
+                  title: 上海住宿超标复核
+                  description: 每晚 680 元，超过上限 30 元，请补充说明。
+                  scenario: normal
+                  status: succeeded
+                  createdAt: '2026-05-06T09:00:00Z'
+                  updatedAt: '2026-05-06T09:00:04Z'
+                  jobId: job_ticket_demo
+                  ticketId: ticket_demo
+                  traceId: '4bf92f3577b34da6a3ce929d0e0e4736'
+                  requestId: request_ticket_demo
+                  executions:
+                    - executionId: execution_demo_1
+                      status: succeeded
+                      createdAt: '2026-05-06T09:00:02Z'
+                      attempts:
+                        - attempt: 1
+                          status: succeeded
+                          startedAt: '2026-05-06T09:00:02.416Z'
+                          finishedAt: '2026-05-06T09:00:04Z'
+                          message: 工单已创建
+                  message: 工单已创建
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/tasks/{runId}/decision:
+    parameters:
+      - $ref: '#/components/parameters/TaskRunId'
+    post:
+      operationId: decideTask
+      summary: 批准或拒绝工单计划
+      description: |
+        需要 runs:read 和 approvals:write。批准授权后台创建 Go Job。
+        已确认授权但仍等待 Go 接单时，任务状态为 planning，可查看 message 获取等待原因。
+        工单是否写入由任务执行结果决定。拒绝时记录审批结果。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/task.schema.json#/$defs/DecisionRequest' }
+            examples:
+              approve:
+                value: { decision: approve }
+              reject:
+                value: { decision: reject }
+      responses:
+        '200':
+          description: 审批后的当前任务状态
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/task.schema.json#/$defs/TaskResponse' }
+              example:
+                task:
+                  runId: run_ticket_demo
+                  workspaceId: workspace_demo
+                  title: 上海住宿超标复核
+                  description: 每晚 680 元，超过上限 30 元，请补充说明。
+                  scenario: normal
+                  status: queued
+                  createdAt: '2026-05-06T09:00:00Z'
+                  updatedAt: '2026-05-06T09:00:02Z'
+                  jobId: job_ticket_demo
+                  ticketId: null
+                  traceId: '4bf92f3577b34da6a3ce929d0e0e4736'
+                  requestId: request_ticket_demo
+                  executions:
+                    - executionId: execution_demo_1
+                      status: queued
+                      createdAt: '2026-05-06T09:00:02Z'
+                      attempts: []
+                  message: 工单任务已排队
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409':
+          description: 当前任务状态与提交的审批决策冲突（invalid_request）。
+          headers: *correlationHeaders
+          content: *errorContent
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/tasks/{runId}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/TaskRunId'
+    post:
+      operationId: cancelTask
+      summary: 取消未结束的任务
+      description: |
+        需要 runs:read 和 runs:write。规划、等待审批、排队、执行中和等待自动重试时可取消。
+        执行器停止进行中的尝试并记录结果，供回放查询。
+      requestBody:
+        description: 可发送空的 JSON 对象或省略请求体。
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/task.schema.json#/$defs/CancelRequest' }
+            example: {}
+      responses:
+        '200':
+          description: 已取消的任务
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/task.schema.json#/$defs/TaskResponse' }
+              example:
+                task:
+                  runId: run_ticket_cancelled
+                  workspaceId: workspace_demo
+                  title: 上海住宿超标复核
+                  description: 每晚 680 元，超过上限 30 元，请补充说明。
+                  scenario: slow
+                  status: cancelled
+                  createdAt: '2026-05-06T09:01:00Z'
+                  updatedAt: '2026-05-06T09:01:03Z'
+                  jobId: null
+                  ticketId: null
+                  traceId: '15cfc5d8d8c64180ab7b60a420539a0f'
+                  requestId: request_ticket_cancelled
+                  executions: []
+                  message: 审批前取消
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409':
+          description: 当前状态不允许取消（invalid_request）。
+          headers: *correlationHeaders
+          content: *errorContent
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/tasks/{runId}/retry:
+    parameters:
+      - $ref: '#/components/parameters/TaskRunId'
+    post:
+      operationId: retryTask
+      summary: 对死信任务发起新的执行
+      description: |
+        需要 runs:read 和 runs:write。executionId 必须是当前处于 dead_letter 的执行 ID。
+        新执行沿用已审批参数，保留原有 jobId 和全部执行历史。
+        用原键和原请求重试时只返回任务当前状态。
+      parameters:
+        - $ref: '#/components/parameters/TaskIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: './src/schemas/task.schema.json#/$defs/RetryRequest' }
+            example: { executionId: execution_demo_failed }
+      responses:
+        '200':
+          description: 包含新执行及旧执行历史的任务
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/task.schema.json#/$defs/TaskResponse' }
+              example:
+                task:
+                  runId: run_ticket_retried
+                  workspaceId: workspace_demo
+                  title: 上海住宿超标复核
+                  description: 每晚 680 元，超过上限 30 元，请补充说明。
+                  scenario: always_fail
+                  status: queued
+                  createdAt: '2026-05-06T09:02:00Z'
+                  updatedAt: '2026-05-06T09:03:00Z'
+                  jobId: job_ticket_retried
+                  ticketId: null
+                  traceId: '680d6b0f91544ba39863820801c473d2'
+                  requestId: request_ticket_retried
+                  executions:
+                    - executionId: execution_demo_failed
+                      status: dead_letter
+                      createdAt: '2026-05-06T09:02:10Z'
+                      attempts:
+                        - attempt: 1
+                          status: failed
+                          startedAt: '2026-05-06T09:02:10Z'
+                          finishedAt: '2026-05-06T09:02:11Z'
+                          message: 模拟下游故障
+                        - attempt: 2
+                          status: failed
+                          startedAt: '2026-05-06T09:02:12Z'
+                          finishedAt: '2026-05-06T09:02:13Z'
+                          message: 模拟下游故障
+                        - attempt: 3
+                          status: failed
+                          startedAt: '2026-05-06T09:02:15Z'
+                          finishedAt: '2026-05-06T09:02:16Z'
+                          message: 模拟下游故障
+                    - executionId: execution_demo_restarted
+                      status: queued
+                      createdAt: '2026-05-06T09:03:00Z'
+                      attempts: []
+                  message: 新执行已排队
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '409':
+          description: 执行 ID 或状态冲突（invalid_request），或重试键已用于不同请求（idempotency_conflict）。
+          headers: *correlationHeaders
+          content: *errorContent
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
+  /v1/tasks/{runId}/events:
+    parameters:
+      - $ref: '#/components/parameters/TaskRunId'
+    get:
+      operationId: listTaskEvents
+      summary: 按游标读取工单任务事件
+      description: |
+        需要 runs:read。序号从 1 开始，同一 runId 的计划、审批和 Go 执行事件使用连续序号。
+        返回 seq 大于 after 的全部已记录事件，按 seq 升序。
+        可用最后收到的 seq 继续拉取增量，当前没有更新时返回空数组。
+      parameters:
+        - name: after
+          in: query
+          description: 已处理的最后一条任务事件序号。只出现一次，使用非负十进制整数。
+          schema:
+            $ref: '#/components/schemas/NonnegativeSequence'
+            default: 0
+      responses:
+        '200':
+          description: 游标之后的已记录事件
+          headers: *businessHeaders
+          content:
+            application/json:
+              schema: { $ref: './src/schemas/task.schema.json#/$defs/EventsResponse' }
+              example:
+                events:
+                  - seq: 1
+                    occurredAt: '2026-05-06T09:00:00Z'
+                    status: planning
+                    message: 工单计划已发起
+                    runId: run_ticket_demo
+                    jobId: null
+                    executionId: null
+                    attempt: null
+                    traceId: '4bf92f3577b34da6a3ce929d0e0e4736'
+                  - seq: 2
+                    occurredAt: '2026-05-06T09:00:01Z'
+                    status: waiting_approval
+                    message: 等待人工审批
+                    runId: run_ticket_demo
+                    jobId: null
+                    executionId: null
+                    attempt: null
+                    traceId: '4bf92f3577b34da6a3ce929d0e0e4736'
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '408': { $ref: '#/components/responses/RequestTimeout' }
+        '413': { $ref: '#/components/responses/ContentTooLarge' }
+        '429': { $ref: '#/components/responses/RunRateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadUpstream' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+        '504': { $ref: '#/components/responses/Timeout' }
   /v1/tickets:
     post:
       operationId: issueTicket
@@ -752,6 +1156,18 @@ components:
       required: true
       description: 创建运行时返回的 run.id。
       schema: { $ref: '#/components/schemas/ResourceId' }
+    TaskRunId:
+      name: runId
+      in: path
+      required: true
+      description: 创建任务返回的 task.runId。
+      schema: { $ref: '#/components/schemas/ResourceId' }
+    TaskIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 调用方生成的键，只出现一次。只能使用 ASCII 32–126 的字符，至少有一个可见字符。
+      schema: { type: string, minLength: 1, maxLength: 255, pattern: '^[ -~]*[!-~][ -~]*$' }
     KnowledgeWorkspaceId:
       name: workspaceId
       in: query
@@ -844,7 +1260,7 @@ components:
       headers: *correlationHeaders
       content: *errorContent
     Unavailable:
-      description: 策略服务、BFF 或知识服务暂不可用，或 BFF 响应超过 Edge 的 8 MiB 转发上限（upstream_unavailable）
+      description: 策略服务、BFF、任务或知识服务暂不可用，或 BFF 响应超过 Edge 的 8 MiB 转发上限（upstream_unavailable）
       headers: *correlationHeaders
       content: *errorContent
     Timeout:
@@ -886,7 +1302,7 @@ components:
               minLength: 1
               maxLength: 8000
               pattern: '\S'
-              not: { pattern: '\[\[scenario:knowledge-note\]\]' }
+              not: { pattern: '\[\[scenario:(knowledge-note|task-ticket)\]\]' }
           not: { required: [knowledge] }
         - type: object
           required: [sessionId, knowledge]

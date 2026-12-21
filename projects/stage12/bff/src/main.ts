@@ -1,6 +1,7 @@
 import { createAgentClient } from './agent.ts';
 import { createBffApp } from './app.ts';
 import { createKnowledgeApi } from './knowledge.ts';
+import { createRunnerApi } from './task-runner.ts';
 
 const host = process.env.HOST ?? '127.0.0.1';
 const port = Number(process.env.PORT ?? '4072');
@@ -16,6 +17,10 @@ const knowledge =
   knowledgeUrl && knowledgeToken
     ? createKnowledgeApi({ url: knowledgeUrl, internalToken: knowledgeToken })
     : undefined;
+const taskUrl = process.env.TASK_URL;
+const taskToken = process.env.TASK_INTERNAL_TOKEN;
+const runner =
+  taskUrl && taskToken ? createRunnerApi({ url: taskUrl, internalToken: taskToken }) : undefined;
 const apiKey = required('UPSTREAM_API_KEY');
 const allowedOrigins = (
   process.env.ALLOWED_ORIGINS ?? 'http://localhost:5178,http://127.0.0.1:5178'
@@ -29,6 +34,7 @@ const app = createBffApp({
   internalToken: required('BFF_INTERNAL_TOKEN'),
   agent: createAgentClient({ agentUrl, realtimeUrl, apiKey }),
   knowledge,
+  runner,
   realtimeUrl,
   apiKey,
   allowedOrigins,

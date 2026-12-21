@@ -73,10 +73,16 @@ Edge 仅在策略允许且审计上下文与请求一致时返回成功。`POLIC
 | `GET /v1/knowledge/documents`、`GET /v1/knowledge/documents/{sourceId}` | `runs.read` | `runs:read` |
 | `POST /v1/knowledge/search`、`POST /v1/knowledge/plans` | `runs.read` | `runs:read` |
 | `POST /v1/knowledge/documents`、`POST /v1/knowledge/documents/{sourceId}/rollback` | `runs.create` | `runs:write` |
+| `GET /v1/tasks`、`GET /v1/tasks/{runId}`、`GET /v1/tasks/{runId}/events` | `runs.read` | `runs:read` |
+| `POST /v1/tasks`、`POST /v1/tasks/{runId}/retry` | `runs.create` | `runs:read`、`runs:write` |
+| `POST /v1/tasks/{runId}/cancel` | `runs.cancel` | `runs:read`、`runs:write` |
+| `POST /v1/tasks/{runId}/decision` | `approvals.decide` | `runs:read`、`approvals:write` |
 
-HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Key`、`Origin`。Edge 从已验证身份构建 `Stage12RequestContext`，用无填充的 base64url 写入 `x-edge-context`，并以 `x-edge-token` 携带内部凭据。客户端提供的身份头和内部凭据头均不参与转发。创建运行时必须提供一个 `Idempotency-Key`，最长 255 个字符，只允许空格和 ASCII 可见字符，且至少包含一个可见字符。Edge 在编码上下文前校验收到的键，BFF 处理幂等。
+HTTP 转发保留路径、查询、请求体和 `Content-Type`、`Idempotency-Key`、`Origin`、`traceparent`。Edge 从已验证身份构建 `Stage12RequestContext`，用无填充的 base64url 写入 `x-edge-context`，并以 `x-edge-token` 携带内部凭据。客户端提供的身份头和内部凭据头均不参与转发。创建运行、创建任务和重新执行任务时必须提供一个 `Idempotency-Key`，最长 255 个字符，只允许空格和 ASCII 可见字符，且至少包含一个可见字符。Edge 在编码上下文前校验收到的键，创建运行的必填校验与幂等处理由 BFF 执行。
 
 知识库路由通过同一个 BFF 转发，`workspaceId` 归属由 BFF 检查。查询和计划预览使用读权限，批准执行沿用运行和审批路由。`sourceId` 路径段最多 128 个 ASCII 字符，只允许字母、数字、连字符和下划线，编码后的路径段会在转发前拒绝。
+
+Edge 将任务请求转发给 BFF，由 BFF 检查工作区及任务归属、处理审批与调度 Go 执行器。Edge 将详情、事件及操作路径中的 `runId` 写入可信上下文。`runId` 使用与 `sourceId` 相同的路径字符规则。任务的 `traceId` 由 BFF 从有效的 `traceparent` 提取，无有效值时生成。BFF 的任务错误按原 HTTP 状态与工作台错误信封返回，Edge 自身的鉴权、方法校验、策略或转发错误使用同一错误信封。
 
 Edge 限制知识库路由的实际请求体为 64 KiB，其余业务 HTTP 路由为 1 MiB，含分块上传，读取时限 5 秒。转发到 BFF 的 HTTP 请求与 WS 握手时限为 15 秒，HTTP 响应体上限 8 MiB。策略限流沿用预览接口的 429 和 `Retry-After`。
 

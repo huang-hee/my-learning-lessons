@@ -10,6 +10,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { AgentRun } from './agent.ts';
 import { BffError } from './errors.ts';
+import { TaskStore } from './task-store.ts';
 
 interface Workspace {
   id: string;
@@ -108,6 +109,7 @@ const schema = `
 
 export class Store {
   readonly #db: DatabaseSync;
+  readonly tasks: TaskStore;
 
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -134,6 +136,7 @@ export class Store {
           this.#db.exec('ALTER TABLE run_requests ADD COLUMN knowledgeKey TEXT');
         }
       });
+      this.tasks = new TaskStore(this.#db);
     } catch (error) {
       this.#db.close();
       throw error;

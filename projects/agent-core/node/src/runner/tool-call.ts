@@ -3,7 +3,12 @@ import { newId } from '../ids.ts';
 import type { ModelToolCall } from '../llm/accumulator.ts';
 import { insertMessage } from '../store/messages.ts';
 import { changeStatus, type Run } from '../store/runs.ts';
-import { insertToolCall, recordToolResult, setToolCallStatus } from '../store/tool-calls.ts';
+import {
+  insertToolCall,
+  recordToolResult,
+  setToolCallStatus,
+  type ToolCall,
+} from '../store/tool-calls.ts';
 import { findTool } from '../tools/registry.ts';
 import { ToolError, type Tool } from '../tools/types.ts';
 import type { ApprovalDecision } from './active-runs.ts';
@@ -25,6 +30,7 @@ export async function processToolCall(
   run: Run,
   call: ModelToolCall,
   signal: AbortSignal,
+  tool = findTool(call.name),
 ): Promise<ToolCallOutcome> {
   const { db, events } = deps;
   // call_id 由服务生成：模型给的 id 不保证全局唯一，只在回传给模型时使用
@@ -55,23 +61,34 @@ export async function processToolCall(
     recordFailure(deps, run, call.name, callId, code, message);
 
   if (args === undefined) return fail('invalid_tool_arguments', '参数不是合法的 JSON 对象');
-  const tool = findTool(call.name);
   if (tool === undefined) return fail('unknown_tool', `没有名为 ${call.name} 的工具`);
   const invalid = tool.validate(args);
   if (invalid.length > 0)
     return fail('invalid_tool_arguments', `参数不合法：${invalid.join('、')}`);
 
-  let finalArgs = args;
-  if (tool.needsApproval) {
-    const decision = await waitForDecision(deps, run, call.name, callId, args, signal);
-    if (decision === undefined) return { kind: 'stop' };
-    if (decision.decision === 'reject') return fail('tool_rejected', '用户拒绝执行这个工具调用');
-    finalArgs = decision.arguments;
-  }
-
-  return executeTool(deps, run, tool, callId, finalArgs, signal);
+  if (!tool.needsApproval) return executeTool(deps, run, tool, callId, args, signal);
+  const decision = await waitForDecision(deps, run, call.name, callId, args, signal);
+  return executeAfterDecision(deps, run, tool, callId, decision, signal);
 }
 // endregion 处理一个工具调用
+
+/** 工单授权可以从持久化调用继续，保留 call_id 和已经写入的审批事件。 */
+export async function resumeToolCall(
+  deps: ExecutorDeps,
+  run: Run,
+  call: ToolCall,
+  tool: Tool,
+  signal: AbortSignal,
+): Promise<ToolCallOutcome> {
+  const args = JSON.parse(call.arguments) as Record<string, unknown>;
+  const decision =
+    call.decision !== null
+      ? { decision: call.decision, arguments: args }
+      : call.status === 'waiting_approval'
+        ? await deps.activeRuns.waitForApproval(run.id, call.id, signal)
+        : await waitForDecision(deps, run, call.name, call.id, args, signal);
+  return executeAfterDecision(deps, run, tool, call.id, decision, signal);
+}
 
 // region 等待确认
 /**
@@ -105,6 +122,21 @@ async function waitForDecision(
 // endregion 等待确认
 
 // region 执行工具
+async function executeAfterDecision(
+  deps: ExecutorDeps,
+  run: Run,
+  tool: Tool,
+  callId: string,
+  decision: ApprovalDecision | undefined,
+  signal: AbortSignal,
+): Promise<ToolCallOutcome> {
+  if (decision === undefined) return { kind: 'stop' };
+  if (decision.decision === 'reject') {
+    return recordFailure(deps, run, tool.name, callId, 'tool_rejected', '用户拒绝执行这个工具调用');
+  }
+  return executeTool(deps, run, tool, callId, decision.arguments, signal);
+}
+
 async function executeTool(
   deps: ExecutorDeps,
   run: Run,

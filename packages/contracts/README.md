@@ -1,11 +1,11 @@
 # Stage 12 公共契约
 
-工作台通过 Rust Edge 访问工作区、会话、知识库、运行、审批和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
+工作台通过 Rust Edge 访问工作区、会话、知识库、运行、审批、工单任务和实时订阅。工作台、桌面端或外部客户端可以用同一份契约调用 Edge。
 
 | 文件 | 用途 |
 | --- | --- |
 | [`openapi.yaml`](./openapi.yaml) | 对外 HTTP 路径、权限、状态码、响应头、响应体和 WebSocket 握手 |
-| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录、知识文档和运行计划 |
+| [`src/schemas/`](./src/schemas/) | Draft 2020-12 JSON Schema，描述请求上下文、错误、事件信封、公共幂等记录、知识文档、运行计划和工单任务 |
 | [`src/index.ts`](./src/index.ts) | `@mll/contracts` 对应的 TypeScript 静态类型 |
 | [实时网关帧 Schema](../../projects/realtime-gateway/spec/schemas/) | WebSocket 的客户端和服务端消息，以及复用的换票响应 |
 
@@ -63,6 +63,39 @@ Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjec
 
 [知识 Schema](./src/schemas/knowledge.schema.json) 的 `$defs` 可独立用于验证，例如 `knowledge.schema.json#/$defs/SearchResult`。应用层另行验证 UTF-8 字节数、资源归属、版本和引用切片。
 
+## 工单任务
+
+工单任务按租户、主体和工作区隔离。全部任务接口需要 `runs:read`，并按操作检查额外权限。读取越权任务和不存在的任务均返回 `404 not_found`。
+
+| 端点 | 额外权限 | 请求及成功响应 |
+| --- | --- | --- |
+| `GET /v1/tasks?workspaceId=…` | | `200 { tasks, canWrite, canApprove }`，摘要按创建时间从新到旧排列 |
+| `POST /v1/tasks` | `runs:write` | 带 `Idempotency-Key` 发送 `{ workspaceId, title, description, scenario }`，新建为 `201 { task }`，同键重放为 `200 { task }` |
+| `GET /v1/tasks/{runId}` | | `200 { task }`，明细含执行和尝试 |
+| `POST /v1/tasks/{runId}/decision` | `approvals:write` | 发送 `{ "decision": "approve" }` 或 `{ "decision": "reject" }`，得到 `200 { task }` |
+| `POST /v1/tasks/{runId}/cancel` | `runs:write` | 发送 `{}` 或省略请求体，得到 `200 { task }` |
+| `POST /v1/tasks/{runId}/retry` | `runs:write` | 带 `Idempotency-Key` 发送 `{ executionId }`，得到 `200 { task }` |
+| `GET /v1/tasks/{runId}/events?after=0` | | `200 { events }`，按 `seq` 升序排列 |
+
+`scenario` 可取 `normal`（正常）、`timeout_once`（首次超时）、`always_fail`（自动尝试持续失败）、`slow`（慢任务）。标题和说明会先去掉首尾空白，再分别检查 1～80 和 1～500 个 Unicode 码点。下例创建一个等待人工审批的工单计划。
+
+```json
+{
+  "workspaceId": "workspace_demo",
+  "title": "上海住宿超标复核",
+  "description": "每晚 680 元，超过上限 30 元，请补充说明。",
+  "scenario": "normal"
+}
+```
+
+- `runId` 是 Agent Core 的运行 ID。任务发起后进入 `planning`，等待决策时是 `waiting_approval`。批准后由 BFF 把已授权的计划交给 Go。等待 Go 接单时，状态为 `planning`，`message` 显示等待原因。工单写入完成后状态为 `succeeded`，`ticketId` 有值。
+- `jobId` 在 Go 接单后取得。每次执行有独立的 `executionId`，内部尝试以 `attempt` 从 1 开始计数。自动重试沿用 `executionId`，死信后的手动重试新增一个 `executionId` 并保留旧记录。
+- 任务可在规划、等待审批、排队、运行和等待自动重试时取消。手动重试需要任务处于 `dead_letter`，且提交当前的 `executionId`。响应丢失时，用同一个键和参数重试。状态或执行号冲突是 `409 invalid_request`，同键异参是 `409 idempotency_conflict`。
+- `traceId` 是固定的 32 位小写十六进制 ID。BFF 从有效的 `traceparent` 提取，或在没有有效值时生成，写入任务和事件。任务的 `requestId` 记录首次创建请求，HTTP 响应头 `X-Request-Id` 关联本次调用。
+- 事件从 `seq: 1` 开始，包含计划、审批和执行阶段。将最后处理的 `seq` 作为下一次的 `after`，可获得 `seq > after` 的所有已记录事件。空数组表示当前没有更新。
+
+任务接口的 JSON 示例见 [OpenAPI](./openapi.yaml)，运行时校验可使用 [任务 Schema](./src/schemas/task.schema.json) 的 `CreateRequest`、`TaskResponse`、`ListResponse` 和 `EventsResponse` 等定义。任务的归属、状态转换、排序和连续序号由服务端保证。
+
 ## 历史与实时订阅
 
 1. 调用历史接口，省略 `after` 时从 0 开始。每页最多返回 200 条事件，只返回 `seq > after` 的记录。把已处理的最后一条 `seq` 用在下一次请求里。空数组表示当前没有更多事件。
@@ -84,5 +117,5 @@ HTTP 历史使用 `Stage12EventEnvelope`，投影上游的 `type`、`seq`、`at`
 - TypeScript 客户端可从 `@mll/contracts` 导入公共类型。用 OpenAPI 中的接口 Schema 对照字段，接收外部 JSON 时另外做运行时校验。
 - Rust、Node、Python、Go 和 Java 都从同一份 OpenAPI 3.1 读取 HTTP 定义。按响应状态和媒体类型取 Schema，用支持 Draft 2020-12 的校验器检查实际 JSON。把 `seq`、`lastSeq` 和 `after` 作为整数处理，最大值为 `9007199254740991`。
 - 从 `openapi.yaml` 的文件位置解析相对 `$ref`。单独分发规格时，可保留 `packages/contracts/` 与 `projects/realtime-gateway/spec/schemas/` 的相对目录，或先用 OpenAPI 3.1 工具打包引用。单独加载 JSON Schema 时可以按 `$id` 注册本地文件。
-- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 的知识接口示例、引用区间以及运行请求的字段约束。
+- 在仓库根目录运行 `pnpm --filter @mll/contracts test`，检查公开 OpenAPI 的知识和任务接口示例、引用区间以及请求和响应的字段约束。
 - 可用 [工作台联调脚本](../../projects/stage12/check-workbench.mjs) 观察实际 HTTP 响应、票据和订阅帧。

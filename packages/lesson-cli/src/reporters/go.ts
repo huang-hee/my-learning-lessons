@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
+import { describeLabelledFailure } from './labelled-failure.ts';
 import type { CaseResult, ReporterAdapter } from './types.ts';
 
 const Cases = z
@@ -82,39 +83,41 @@ function decodeEvents(stdout: string): GoEvent[] {
 }
 
 function failure(name: string, output: string): CaseResult {
-  const detail = output.trim();
+  // testing 给首行加上文件和行号，后续行再多缩进四格。
+  const logs = [...output.matchAll(/^( +)\S.*?\.go:\d+: (.*)((?:\n\1 {4}.*)*)/gm)].map(
+    ([, indent, head, rest]) => head! + rest!.replaceAll(`\n${indent}    `, '\n'),
+  );
+  const labelled = logs.map(describeLabelledFailure).findLast((parts) => parts !== undefined);
+  const actual = /^panic: .*$/m.exec(output)?.[0] ?? logs.at(-1)?.split('\n')[0];
+  const stack = output.trim();
   return {
     name,
     passed: false,
-    message: 'Go 测试没有通过，请先修复这条要求。',
-    expected: name,
-    actual: detail === '' ? '测试没有输出失败原因' : detail,
-    ...(detail === '' ? {} : { stack: detail }),
+    message: labelled?.message ?? 'Go 测试没有通过，请先修复这条要求。',
+    expected: labelled?.expected ?? name,
+    actual: labelled?.actual ?? actual ?? '测试没有输出失败原因',
+    ...(stack === '' ? {} : { stack }),
   };
 }
 
 export function parseGoReport(report: GoReport): CaseResult[] {
   const events = decodeEvents(report.stdout);
-  const statuses = new Map<string, { action: string; output: string }>();
+  const statuses = new Map<string, 'pass' | 'fail' | 'skip'>();
+  const outputs = new Map<string, string>();
   for (const event of events) {
     if (event.Test === undefined || !Object.hasOwn(report.cases, event.Test)) continue;
     if (event.Action === 'output') {
-      const current = statuses.get(event.Test);
-      statuses.set(event.Test, {
-        action: current?.action ?? 'output',
-        output: `${current?.output ?? ''}${event.Output ?? ''}`,
-      });
+      outputs.set(event.Test, `${outputs.get(event.Test) ?? ''}${event.Output ?? ''}`);
     } else if (event.Action === 'pass' || event.Action === 'fail' || event.Action === 'skip') {
-      if (statuses.has(event.Test) && statuses.get(event.Test)!.action !== 'output') {
+      if (statuses.has(event.Test)) {
         throw new Error(`Go 判题测试与 cases.json 不一致（重复用例 ${event.Test}）`);
       }
-      const current = statuses.get(event.Test);
-      statuses.set(event.Test, { action: event.Action, output: current?.output ?? '' });
+      statuses.set(event.Test, event.Action);
     }
   }
 
   const names = Object.keys(report.cases);
-  if (statuses.size !== names.length || names.some((name) => !statuses.has(name))) {
+  if (statuses.size !== names.length) {
     if (report.code !== 0) {
       return [
         {
@@ -131,11 +134,11 @@ export function parseGoReport(report: GoReport): CaseResult[] {
   }
 
   return names.map((testName) => {
-    const result = statuses.get(testName)!;
+    const action = statuses.get(testName);
     const name = report.cases[testName]!;
-    if (result.action === 'pass') return { name, passed: true };
-    if (result.action === 'skip') return { name, passed: false, skipped: true };
-    return failure(name, result.output);
+    if (action === 'pass') return { name, passed: true };
+    if (action === 'skip') return { name, passed: false, skipped: true };
+    return failure(name, outputs.get(testName) ?? '');
   });
 }
 

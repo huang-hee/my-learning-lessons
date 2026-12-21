@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { taskMatrix } from './check-task-workbench.mjs';
 import { freePort, startStack } from './stack.mjs';
 
 const controller = new AbortController();
@@ -101,8 +102,8 @@ async function startRun(session, input) {
   return run;
 }
 
-async function waitFor(label, poll, failureState = () => '') {
-  const deadline = Date.now() + 8000;
+async function waitFor(label, poll, failureState = () => '', timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     signal.throwIfAborted();
     const value = await poll();
@@ -736,12 +737,13 @@ async function writeReport() {
 
 try {
   if (
-    await check('启动工作台、Python 知识服务和两个 Redis 实时网关实例', async () => {
+    await check('启动工作台、Python 知识服务、Go 执行器和两个 Redis 实时网关实例', async () => {
       stack = await startStack(signal, { origin, distributed: true });
     })
   ) {
     await matrix();
     await knowledgeMatrix();
+    await taskMatrix({ check, request, waitFor, workspaceIdFor, createSession, stack, signal });
   }
 } finally {
   try {

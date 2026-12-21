@@ -4,6 +4,7 @@ import { ApiError, invalidRequest, notFound } from '../http/errors.ts';
 import { changeStatus, findRun, getRun, type Run } from '../store/runs.ts';
 import { findToolCall, recordDecision, type Decision } from '../store/tool-calls.ts';
 import { findTool } from '../tools/registry.ts';
+import { requestTicket } from '../tools/request-ticket.ts';
 
 // region 确认工具调用
 /** 按规格的顺序检查：是否存在 → 请求格式 → 是否已有决定 → 是否正在等它 → 参数 → 记录决定。 */
@@ -20,6 +21,9 @@ export function approveToolCall(
   if (run === undefined || call === undefined) throw notFound('工具调用');
 
   const { decision, replacement } = parseBody(body);
+  if (replacement !== undefined && call.name === requestTicket.name) {
+    throw invalidRequest(['arguments'], '工单计划的审批不能改写参数');
+  }
 
   // 客户端超时重试会重复提交，同样的决定直接返回成功
   if (call.decision !== null) {

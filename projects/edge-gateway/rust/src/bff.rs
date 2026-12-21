@@ -80,6 +80,9 @@ impl BffClient {
         if let Some(key) = &context.idempotency_key {
             request = request.header(IDEMPOTENCY_KEY, key);
         }
+        if let Some(traceparent) = &context.traceparent {
+            request = request.header("traceparent", traceparent);
+        }
         for name in [header::ORIGIN, header::CONTENT_TYPE] {
             if let Some(value) = single_header(headers, &name)? {
                 request = request.header(name, value);

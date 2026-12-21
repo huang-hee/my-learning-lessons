@@ -13,6 +13,23 @@ export type {
   Stage12KnowledgeSearchResult,
   Stage12KnowledgeVersion,
 } from './knowledge.ts';
+export type {
+  Stage12Task,
+  Stage12TaskAttempt,
+  Stage12TaskCreateRequest,
+  Stage12TaskDecisionRequest,
+  Stage12TaskEvent,
+  Stage12TaskEventsResponse,
+  Stage12TaskExecution,
+  Stage12TaskJobStatus,
+  Stage12TaskListResponse,
+  Stage12TaskPlan,
+  Stage12TaskResponse,
+  Stage12TaskRetryRequest,
+  Stage12TaskScenario,
+  Stage12TaskStatus,
+  Stage12TaskSummary,
+} from './task.ts';
 
 export type Stage12RunStatus =
   'queued' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled';

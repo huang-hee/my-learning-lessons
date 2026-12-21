@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiError } from './api';
 import { KnowledgeView } from './KnowledgeView';
 import { formatTime, RunView, statusLabel } from './RunView';
+import { TaskCenter } from './TaskCenter';
 import { displayInput } from './timeline';
 import backIcon from './assets/back.svg';
 import sidebarFileIcon from './assets/sidebar-file.svg';
@@ -239,7 +240,15 @@ function Compose({ app, initialInput }: { app: Workbench; initialInput?: string 
   );
 }
 
-function SessionList({ app, workspace }: { app: Workbench; workspace: string }) {
+function SessionList({
+  app,
+  workspace,
+  openTasks,
+}: {
+  app: Workbench;
+  workspace: string;
+  openTasks: () => void;
+}) {
   return (
     <div className="view list-view">
       <h1>{workspace}</h1>
@@ -271,6 +280,14 @@ function SessionList({ app, workspace }: { app: Workbench; workspace: string }) 
         </button>
         <button type="button" disabled={app.busy || !app.workspaceId} onClick={app.startTravel}>
           {app.busy ? '正在发起演示…' : '演示差旅审批'}
+        </button>
+        <button
+          className="mobile-only"
+          type="button"
+          disabled={app.busy || !app.workspaceId}
+          onClick={openTasks}
+        >
+          任务中心
         </button>
       </div>
       <section className="session-list" aria-labelledby="sessions">
@@ -350,18 +367,24 @@ function RunHistory({ app }: { app: Workbench }) {
 
 function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: () => void }) {
   const app = useWorkbench(token);
+  const taskCenter = useRef<{ returnToList: () => void }>(null);
   const workspace = app.workspaces?.find(({ id }) => id === app.workspaceId)?.name ?? '运营工作区';
   const scope = workspace === '运营中心' ? '运营工作区' : workspace;
   const back = () => app.selectSession('', 'list');
   const { session, page, run } = app;
   const openKnowledge = () => app.selectSession('', 'knowledge');
+  const openTasks = () => {
+    taskCenter.current?.returnToList();
+    if (page !== 'tasks') app.selectSession('', 'tasks');
+  };
   const knowledge = page === 'knowledge' || (page === 'run' && Boolean(run?.knowledgePlan));
+  const tasks = page === 'tasks';
   return (
-    <div className={`shell${knowledge ? ' knowledge-shell' : ''}`}>
+    <div className={`shell${knowledge ? ' knowledge-shell' : ''}${tasks ? ' task-shell' : ''}`}>
       <Header
         workspace={scope}
         connection={session ? app.connection : undefined}
-        back={knowledge ? back : undefined}
+        back={knowledge || tasks ? back : undefined}
         busy={app.busy}
       />
       <div className="workspace-layout">
@@ -371,11 +394,11 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
           <nav aria-label="工作区导航">
             <button
               type="button"
-              aria-current={page === 'permissions' || knowledge ? undefined : 'page'}
+              aria-current={page === 'permissions' || knowledge || tasks ? undefined : 'page'}
               disabled={app.busy}
               onClick={back}
             >
-              <img alt="" src={sessionsIcon} /> 会话与运行
+              {!tasks && <img alt="" src={sessionsIcon} />} 会话与运行
             </button>
             <button
               type="button"
@@ -387,14 +410,22 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
             </button>
             <button
               type="button"
+              aria-current={tasks ? 'page' : undefined}
+              disabled={app.busy || !app.workspaceId}
+              onClick={openTasks}
+            >
+              任务中心
+            </button>
+            <button
+              type="button"
               aria-current={page === 'permissions' ? 'page' : undefined}
               disabled={app.busy}
               onClick={() => app.setPage('permissions')}
             >
-              <img alt="" src={permissionsIcon} /> 平台与权限
+              {!tasks && <img alt="" src={permissionsIcon} />} 平台与权限
             </button>
           </nav>
-          {!knowledge && app.sessions.length > 0 && (
+          {!knowledge && !tasks && app.sessions.length > 0 && (
             <nav className="sidebar-sessions" aria-label="最近会话">
               <p className="muted">最近会话</p>
               {[...app.sessions]
@@ -424,7 +455,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
           )}
         </aside>
         <main className="main">
-          {page !== 'list' && !knowledge && (
+          {page !== 'list' && !knowledge && !tasks && (
             <button type="button" className="mobile-only back" disabled={app.busy} onClick={back}>
               <img alt="" src={backIcon} /> 返回会话
             </button>
@@ -453,7 +484,7 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
             )}
           {app.gettingWorkspaces && <p role="status">正在加载工作区…</p>}
           {page === 'list' && !app.gettingWorkspaces && app.workspaces && (
-            <SessionList app={app} workspace={scope} />
+            <SessionList app={app} workspace={scope} openTasks={openTasks} />
           )}
           {page === 'knowledge' && app.workspaceId && (
             <KnowledgeView
@@ -463,6 +494,18 @@ function WorkbenchScreen({ token, changeToken }: { token: string; changeToken: (
               submitting={app.busy}
               submitRun={app.startKnowledgeRun}
             />
+          )}
+          {app.workspaceId && (
+            <div hidden={!tasks}>
+              <TaskCenter
+                key={app.workspaceId}
+                ref={taskCenter}
+                api={app.api}
+                workspaceId={app.workspaceId}
+                active={tasks}
+                changeToken={changeToken}
+              />
+            </div>
           )}
           {page === 'permissions' && (
             <div className="view">

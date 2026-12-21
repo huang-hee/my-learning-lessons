@@ -18,7 +18,7 @@ interface ActiveRun {
 // region 正在执行的任务
 /**
  * 记录本进程里正在执行的任务：用 AbortController 通知取消，用 Promise 等待用户确认。
- * 这些只存在内存里；进程重启后，启动时会把没结束的任务统一标记为 server_restarted。
+ * 这些只存在内存里；工单计划重启后根据已落库的审批记录重新登记。
  */
 export class ActiveRuns {
   private readonly runs = new Map<string, ActiveRun>();

@@ -25,11 +25,11 @@ function copy(source: string, destination: string): void {
   });
 }
 
-function runGo(stage: string, cacheDir: string): { code: number | null; stdout: string } {
-  const result = spawnSync('go', ['test', '-json', './...'], {
+function runGo(stage: string): { code: number | null; stdout: string } {
+  const result = spawnSync('go', ['test', '-count=1', '-json', './...'], {
     cwd: stage,
     encoding: 'utf8',
-    env: { ...process.env, GO111MODULE: 'on', GOCACHE: cacheDir },
+    env: { ...process.env, GO111MODULE: 'on' },
   });
   return { code: result.status, stdout: `${result.stdout ?? ''}${result.stderr ?? ''}` };
 }
@@ -56,7 +56,7 @@ function main(): number {
     // Go 的同包测试必须和被测源码位于同一个目录。放进 target/tests 会
     // 变成另一个导入路径，package main 等测试就无法访问根包的实现。
     copy(grade, join(stage, 'grade_test.go'));
-    const result = runGo(stage, join(runDir, 'cache'));
+    const result = runGo(stage);
     writeFileSync(
       reportPath,
       JSON.stringify({ cases, code: result.code, stdout: result.stdout, target }),

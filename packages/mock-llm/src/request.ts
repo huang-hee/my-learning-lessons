@@ -4,6 +4,11 @@ import {
   parseKnowledgeNoteArguments,
 } from './knowledge-note.ts';
 import { scenarios, type Scenario, type ScenarioContext, type ToolResult } from './scenarios.ts';
+import {
+  TASK_TICKET_MARKER,
+  TASK_TICKET_SCENARIO,
+  parseTaskTicketArguments,
+} from './task-ticket.ts';
 
 const SCENARIO_MARKER = /\[\[scenario:([a-z0-9-]+)\]\]/;
 
@@ -58,9 +63,16 @@ export function parseChatRequest(body: unknown): ParsedRequest {
     throw new RequestError('invalid_request', '知识笔记计划格式不合法');
   }
 
+  const isTaskTicket = lastUserText.includes(TASK_TICKET_MARKER);
+  const taskTicketArguments = isTaskTicket ? parseTaskTicketArguments(lastUserContent) : undefined;
+  if (isTaskTicket && taskTicketArguments === undefined) {
+    throw new RequestError('invalid_request', '工单计划格式不合法');
+  }
   const scenarioName = isKnowledgeNote
     ? KNOWLEDGE_NOTE_SCENARIO
-    : (SCENARIO_MARKER.exec(lastUserText)?.[1] ?? 'default');
+    : isTaskTicket
+      ? TASK_TICKET_SCENARIO
+      : (SCENARIO_MARKER.exec(lastUserText)?.[1] ?? 'default');
   const scenario = scenarios.get(scenarioName);
   if (scenario === undefined) {
     throw new RequestError('unknown_scenario', `未知的场景：${scenarioName}`);
@@ -78,7 +90,7 @@ export function parseChatRequest(body: unknown): ParsedRequest {
   const streamOptions = isRecord(body.stream_options) ? body.stream_options : {};
   return {
     scenario,
-    context: { step, toolResults, knowledgeNoteArguments },
+    context: { step, toolResults, knowledgeNoteArguments, taskTicketArguments },
     model: typeof body.model === 'string' && body.model !== '' ? body.model : 'mock',
     stream: body.stream === true,
     includeUsage: streamOptions.include_usage === true,

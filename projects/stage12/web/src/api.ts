@@ -11,6 +11,13 @@ import type {
   Stage12KnowledgeSearchResult as KnowledgeAnswer,
   Stage12KnowledgeVersion as KnowledgeVersion,
   Stage12RunStatus,
+  Stage12Task,
+  Stage12TaskCreateRequest,
+  Stage12TaskDecisionRequest,
+  Stage12TaskEvent,
+  Stage12TaskEventsResponse,
+  Stage12TaskListResponse,
+  Stage12TaskResponse,
 } from '@mll/contracts';
 
 export interface Workspace {
@@ -107,6 +114,29 @@ interface KnowledgeApi {
   ): Promise<KnowledgePlan>;
 }
 
+export interface TaskApi {
+  listTasks(workspaceId: string, signal?: AbortSignal): Promise<Stage12TaskListResponse>;
+  getTask(runId: string, signal?: AbortSignal): Promise<Stage12Task>;
+  createTask(
+    body: Stage12TaskCreateRequest,
+    idempotencyKey: string,
+    signal?: AbortSignal,
+  ): Promise<Stage12Task>;
+  decideTask(
+    runId: string,
+    decision: Stage12TaskDecisionRequest['decision'],
+    signal?: AbortSignal,
+  ): Promise<Stage12Task>;
+  cancelTask(runId: string, signal?: AbortSignal): Promise<Stage12Task>;
+  retryTask(
+    runId: string,
+    executionId: string,
+    idempotencyKey: string,
+    signal?: AbortSignal,
+  ): Promise<Stage12Task>;
+  listTaskEvents(runId: string, after: number, signal?: AbortSignal): Promise<Stage12TaskEvent[]>;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: Stage12ErrorCode;
@@ -161,6 +191,11 @@ function runPath(runId: string): string {
 }
 
 const knowledgePath = '/v1/knowledge';
+const tasksPath = '/v1/tasks';
+
+function taskPath(runId: string): string {
+  return `${tasksPath}/${encodeURIComponent(runId)}`;
+}
 
 function documentPath(sourceId: string): string {
   return `${knowledgePath}/documents/${encodeURIComponent(sourceId)}`;
@@ -169,7 +204,7 @@ function documentPath(sourceId: string): string {
 export function createApi(
   token: string,
   fetcher: typeof fetch = fetch,
-): WorkbenchApi & KnowledgeApi {
+): WorkbenchApi & KnowledgeApi & TaskApi {
   async function request<T>(
     path: string,
     signal?: AbortSignal,
@@ -215,7 +250,7 @@ export function createApi(
 
   function post<T>(
     path: string,
-    body: Record<string, unknown>,
+    body: object,
     signal?: AbortSignal,
     headers?: HeadersInit,
   ): Promise<T> {
@@ -308,6 +343,40 @@ export function createApi(
         signal,
       );
       return plan;
+    },
+    listTasks(workspaceId, signal) {
+      const query = new URLSearchParams({ workspaceId });
+      return request(`${tasksPath}?${query}`, signal);
+    },
+    async getTask(runId, signal) {
+      return (await request<Stage12TaskResponse>(taskPath(runId), signal)).task;
+    },
+    async createTask(body, idempotencyKey, signal) {
+      return (
+        await post<Stage12TaskResponse>(tasksPath, body, signal, {
+          'Idempotency-Key': idempotencyKey,
+        })
+      ).task;
+    },
+    async decideTask(runId, decision, signal) {
+      return (await post<Stage12TaskResponse>(`${taskPath(runId)}/decision`, { decision }, signal))
+        .task;
+    },
+    async cancelTask(runId, signal) {
+      return (await post<Stage12TaskResponse>(`${taskPath(runId)}/cancel`, {}, signal)).task;
+    },
+    async retryTask(runId, executionId, idempotencyKey, signal) {
+      return (
+        await post<Stage12TaskResponse>(`${taskPath(runId)}/retry`, { executionId }, signal, {
+          'Idempotency-Key': idempotencyKey,
+        })
+      ).task;
+    },
+    async listTaskEvents(runId, after, signal) {
+      const query = new URLSearchParams({ after: String(after) });
+      return (
+        await request<Stage12TaskEventsResponse>(`${taskPath(runId)}/events?${query}`, signal)
+      ).events;
     },
   };
 }
