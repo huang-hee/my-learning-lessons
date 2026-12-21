@@ -265,6 +265,8 @@ export function extractTarball(tarball: string, destination: string): void {
 }
 // endregion extract
 
+const CONSUMER_SCRIPT = join(LESSON_DIR, 'dev', 'consumer-script.mjs');
+
 /** 准备好使用方：一个 type 为 module 的空项目，node_modules 里只有解开的这个包 */
 export function installTarball(workspace: Workspace, tarball: string): void {
   mkdirSync(workspace.installedDir, { recursive: true });
@@ -273,6 +275,8 @@ export function installTarball(workspace: Workspace, tarball: string): void {
     JSON.stringify({ name: 'consumer', private: true, type: 'module' }),
   );
   extractTarball(tarball, workspace.installedDir);
+  // 启动两种 Node 探针前只复制一次，避免一个进程读取时另一个调用重写脚本。
+  cpSync(CONSUMER_SCRIPT, join(workspace.consumerDir, 'consumer.mjs'));
 }
 
 /** 使用方运行时的检查结果，见 consumer-script.mjs */
@@ -307,8 +311,6 @@ export interface ConsumerReport {
   internals: { specifier: string; how: 'import' | 'require'; result: Attempt<string> }[];
 }
 
-const CONSUMER_SCRIPT = join(LESSON_DIR, 'dev', 'consumer-script.mjs');
-
 /**
  * 在使用方的目录里起一个真的 Node 子进程，用 import 和 require 各加载一次这个包。
  * requireModule 为 false 时加上 --no-require-module：关掉 require(esm)，相当于 20.19、22.12 之前的 Node。
@@ -318,7 +320,6 @@ export async function runConsumer(
   requireModule: boolean,
 ): Promise<ConsumerReport | { failed: string }> {
   const script = join(workspace.consumerDir, 'consumer.mjs');
-  cpSync(CONSUMER_SCRIPT, script);
   const args = [...(requireModule ? [] : ['--no-require-module']), script];
   const result = await run(process.execPath, args, workspace.consumerDir, 20_000);
   const line = result.stdout.trim().split('\n').at(-1) ?? '';
