@@ -108,7 +108,10 @@ jobs:
         with:
           go-version: '1.24.x'
           cache: false
-      - uses: ./.github/actions/setup-java-maven
+      - id: java
+        uses: ./.github/actions/setup-java-maven
+        with:
+          cache-scope: unit
       # lesson-cli 的测试会真的调用 cargo 核对编译器诊断的原文：用和判题相同的固定版本，不用运行器自带的
       - uses: ./.github/actions/setup-rust
       # lesson-kit 的 services 单测要真的起 PostgreSQL 和 Redis，来源说明见 .github/actions/setup-lessons
@@ -130,6 +133,13 @@ jobs:
         run: |
           python3 -m unittest discover -s tests
           python3 evaluate.py
+      # 前面有没过的也存：下载到的依赖是好的，不存下次还要重下
+      - name: 保存 Maven 依赖
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/setup-java-maven/save
+        with:
+          key-prefix: ${{ steps.java.outputs.maven-cache-prefix }}
+          restored: ${{ steps.java.outputs.maven-cache-restored }}
 
   content:
     runs-on: ubuntu-latest
@@ -169,12 +179,23 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-lessons
+      # Maven 依赖每片各存一份：这一片的 Java 课要用的都在里面，lessons-strength 的两片也取它
+      - id: setup
+        uses: ./.github/actions/setup-lessons
+        with:
+          maven-cache-scope: lessons-${{ matrix.shard }}
       # 这一片的已上线课程：起始代码必须不通过，参考答案必须通过，分步快照与声明一致，空实现必须判不过；末尾列出最慢的 5 节
       - name: 判题检查（基本档）
         run: |
           set -o pipefail
           pnpm check:lessons --level base --shard ${{ matrix.shard }}/${{ strategy.job-total }} 2>&1 | tee "$RUNNER_TEMP/check-lessons.log"
+      # 判题没过也存：下载到的依赖是好的，不存下次还要重下
+      - name: 保存 Maven 依赖
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/setup-java-maven/save
+        with:
+          key-prefix: ${{ steps.setup.outputs.maven-cache-prefix }}
+          restored: ${{ steps.setup.outputs.maven-cache-restored }}
       # 偶发失败重跑后日志会被盖掉，单独存一份
       - uses: actions/upload-artifact@v7
         if: ${{ failure() }}
@@ -205,7 +226,13 @@ jobs:
           # 豁免清单只减不增：要拿改动前的版本来比
           fetch-depth: 0
           persist-credentials: false
+      # 课是按总表顺序轮流分片的（scripts/check-lessons 的 shardLessons），这里 12 片、lessons 6 片：
+      # 第 s 片的课都在 lessons 的第 (s - 1) % 6 + 1 片里，Maven 依赖取那一片存的，自己不存。改片数时这里的 6 跟着改
+      - id: base
+        run: echo "shard=$(( (${{ matrix.shard }} - 1) % 6 + 1 ))" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-lessons
+        with:
+          maven-cache-scope: lessons-${{ steps.base.outputs.shard }}
       # 这一片的已上线课程：错误实现必须判不过，其他正确写法必须通过，声明了 smoke 的课演示和自检要跑得起来
       - name: 判题检查（强度档）
         run: |
@@ -235,6 +262,8 @@ jobs:
           cache: false
       - id: java
         uses: ./.github/actions/setup-java-maven
+        with:
+          cache-scope: contract
       - name: Java 企业连接器单测与打包
         run: mvn -B -q -f projects/stage12/enterprise/pom.xml verify
       - name: Go 任务执行器单测与数据竞争检查
@@ -358,6 +387,13 @@ jobs:
             ${{ runner.temp }}/workbench-junit.xml
             ${{ runner.temp }}/slow-client.xml
             ${{ runner.temp }}/edge-junit.xml
+      # 前面有没过的也存：下载到的依赖是好的，不存下次还要重下
+      - name: 保存 Maven 依赖
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/setup-java-maven/save
+        with:
+          key-prefix: ${{ steps.java.outputs.maven-cache-prefix }}
+          restored: ${{ steps.java.outputs.maven-cache-restored }}
 
   build:
     needs: [lint, typecheck, unit, content]
