@@ -1132,24 +1132,17 @@ class GradeTest {
         for (int i = 0; i < 3; i++) ids.add(approved());
         Grade.equal("一切正常时 /healthz 里的 enterprise", "ok", enterpriseHealth());
         ENTERPRISE.mode = Mode.LOCKED;
-        for (int i = 0; i < 120; i++) {
-            dispatchAll();
-            CLOCK.advance(Duration.ofSeconds(5));
-        }
-        Grade.check(ENTERPRISE.calls.size() <= 8, "企业系统返回 401，每 5 秒看一次，10 分钟里一共调用了几次",
-                "最多 8 次：0、10、30、70、150、310 秒各一次，前后差一点不要紧", ENTERPRISE.calls.size() + " 次");
+        int calls = watch(120, Duration.ofSeconds(5), 8);
+        Grade.check(calls <= 8, "企业系统返回 401，每 5 秒看一次，10 分钟里一共调用了几次",
+                "最多 8 次：0、10、30、70、150、310 秒各一次，前后差一点不要紧", counted(calls, 8));
         Grade.equal("返回 401 时 /healthz 里的 enterprise", "key_rejected", enterpriseHealth());
 
         CLOCK.advance(Duration.ofMinutes(10));
         ENTERPRISE.calls.clear();
         ENTERPRISE.mode = Mode.FORBIDDEN;
-        for (int i = 0; i < 240; i++) {
-            dispatchAll();
-            CLOCK.advance(Duration.ofSeconds(30));
-        }
-        int calls = ENTERPRISE.calls.size();
+        calls = watch(240, Duration.ofSeconds(30), 14);
         Grade.check(calls >= 8 && calls <= 14, "接着返回 403，又过了 2 小时，间隔应当停在 10 分钟，不再加长。调用了几次",
-                "8～14 次", calls + " 次");
+                "8～14 次", counted(calls, 14));
         for (String id : ids) Grade.equal("密钥的问题不能算在单子头上。syncStatus", "pending", syncStatus(id));
         Grade.equal("审计里 sync.key_rejected 有几条。刚开始不认的时候记一条，不是每次都记", "1",
                 read("select count(*) from audit where action = 'sync.key_rejected'"));
@@ -1163,6 +1156,22 @@ class GradeTest {
 
     private String enterpriseHealth() {
         return json(browser().get("/healthz")).path("enterprise").asText();
+    }
+
+    /**
+     * 每隔 step 发一轮，最多 looks 轮，返回企业系统一共被调用了几次。
+     * 次数超过 limit 就停下：结论已经有了，接着发下去只是多出几千次请求。
+     */
+    private int watch(int looks, Duration step, int limit) {
+        for (int i = 0; i < looks && ENTERPRISE.calls.size() <= limit; i++) {
+            dispatchAll();
+            CLOCK.advance(step);
+        }
+        return ENTERPRISE.calls.size();
+    }
+
+    private static String counted(int calls, int limit) {
+        return calls > limit ? "已经 " + calls + " 次，超过 " + limit + " 次就没有再往下数" : calls + " 次";
     }
 
     @Test
@@ -1272,15 +1281,12 @@ class GradeTest {
             ENTERPRISE.mode = trouble;
             // 返回 500 的时间最长：探测失败也计次数的话，每张单都够进死信了
             int looks = trouble == Mode.ERROR ? 28 : trouble == Mode.DOWN ? 5 : 4;
-            for (int i = 0; i < looks; i++) {
-                dispatchAll();
-                CLOCK.advance(Duration.ofSeconds(30));
-            }
+            if (watch(looks, Duration.ofSeconds(30), 3 + 40) > 3 + 40) break;
             Grade.equal("停机时企业系统" + told(trouble) + "，过了 " + looks * 30 + " 秒，进死信的有几张", "0",
                     read("select count(*) from outbox where status = 'dead_letter'"));
         }
         Grade.check(ENTERPRISE.calls.size() <= 3 + 40, "停机 20 分钟，每 30 秒看一次，断开以后每次最多探测一张",
-                "最多 43 次调用", ENTERPRISE.calls.size() + " 次");
+                "最多 43 次调用", counted(ENTERPRISE.calls.size(), 3 + 40));
 
         ENTERPRISE.calls.clear();
         ENTERPRISE.mode = Mode.OK;
