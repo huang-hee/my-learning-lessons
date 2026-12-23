@@ -72,6 +72,23 @@ const listItems = (judge: JudgePage, label: string) =>
     label,
   );
 const say = (items: string[]) => (items.length ? items.join('；') : '一条也没有');
+
+/** 草稿同步以后再点「保存」。「参数改动」列表在按钮上方，多一行少一行都会让按钮移位，不等它更新完，鼠标会点空 */
+async function saveSynced(
+  judge: JudgePage,
+  did: string,
+  expected: string,
+  accept: (items: string[]) => boolean,
+) {
+  await judge.expect(
+    { did, expected, look: judge.where(session, 'model.onDidChangeContent(') },
+    () => listItems(judge, '参数改动'),
+    accept,
+    say,
+  );
+  await judge.click('保存');
+}
+
 const noticeText = (judge: JudgePage) =>
   judge.page.run(() => document.querySelector('.actions p')?.textContent ?? '');
 const savedText = (judge: JudgePage) =>
@@ -812,7 +829,7 @@ requirement('一键填入的内容按一次撤销就回到填入之前', async (
 
   const { promise, resolve } = Promise.withResolvers<void>();
   holds.set(judge, promise);
-  await judge.click('保存');
+  await saveSynced(judge, '撤回 nights 以后停下来', '改动列表变空', (items) => items.length === 0);
   await judge.expect(
     {
       did: '点「保存」，服务端还没有回答',
@@ -850,7 +867,9 @@ requirement('服务端返回的字段错误标在对应的行，跟着文字移�
   await page.goto(judge.url);
   await openEditor(judge);
   await retype(judge, '"nights": 2', '"nights": 8');
-  await judge.click('保存');
+  await saveSynced(judge, '晚数改成 8 以后停下来', '改动列表里有 nights', (items) =>
+    items.some((item) => item.includes('nights')),
+  );
   const expectLines = (did: string, expected: string, hints: RegExp[]) =>
     judge.expect(
       { did, expected, look },
