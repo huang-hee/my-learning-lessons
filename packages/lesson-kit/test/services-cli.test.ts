@@ -175,8 +175,9 @@ describe.skipIf(localPostgres === undefined)(`命令行入口 cli.ts${NO_POSTGRE
       expect(error?.message).toContain('服务已经结束');
       // 看护进程被单独 kill -9 时来不及收尾，由下一次启动收回
       await reclaimLeftovers();
-      expect(isAlive(postmaster)).toBe(false);
-      expect(existsSync(dir)).toBe(false);
+      // 别的测试文件里的看护进程可能同时在收回这个目录：停 PostgreSQL 和删目录的不一定是这一次调用，等它做完
+      await until(() => !isAlive(postmaster), 'PostgreSQL 退出');
+      await until(() => !existsSync(dir), '临时目录被收回');
     },
     120_000,
   );
