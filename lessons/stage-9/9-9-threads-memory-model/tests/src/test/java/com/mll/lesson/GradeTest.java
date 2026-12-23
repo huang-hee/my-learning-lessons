@@ -238,7 +238,13 @@ class GradeTest {
         gradeTogether("8 个线程同时从同一批会话调用 transfer", index -> {
             for (int i = 0; i < accounts && crowd.going(); i++) {
                 // 一个会话最多扣成 2 次，第 3 次还成功就已经多扣了，不用再试
-                for (int n = 0; n < 3 && book.transfer("a" + i, "sink", 1); n++) succeeded.incrementAndGet();
+                int taken = 0;
+                while (taken < 3 && book.transfer("a" + i, "sink", 1)) taken++;
+                succeeded.addAndGet(taken);
+                if (taken == 3) continue;
+                // 这些会话只出不进：返回 false 时额度已经不够，之后也不会再够
+                long rest = book.balance("a" + i);
+                Grade.check(rest < 1, "会话里还有额度，转 1 却返回了 false", "额度不够才返回 false", "还剩 " + rest);
             }
         });
         long left = 0;
