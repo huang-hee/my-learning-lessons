@@ -47,6 +47,12 @@ public final class JudgeIdp implements AutoCloseable {
     /** 授权码背后记着的东西，用一次就删。 */
     private record Grant(String user, Map<String, String> request) {}
 
+    static {
+        // JDK 自带的 HttpServer 分两次写响应头和响应体，Linux 上第二次要等对方确认第一次，带内容的回答都慢约 40 毫秒；
+        // 打开 nodelay 就不等。JDK 只在第一次用到 HttpServer 时读这个设置，所以要写在建服务之前
+        System.setProperty("sun.net.httpserver.nodelay", "true");
+    }
+
     private final HttpServer server;
     private final String clientSecret;
     private final List<Key> keys = new CopyOnWriteArrayList<>();

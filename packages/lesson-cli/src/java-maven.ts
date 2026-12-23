@@ -186,6 +186,8 @@ function describePom(output: string, source: JavaSource): string[] {
     const project = /^The project .*\((.+)\) has \d+ errors?$/.exec(text)?.[1];
     if (project !== undefined) owner = project;
     else if (text === '') owner = undefined;
+    // 父工程是没下载下来才找不到的（断网、被限流）：pom.xml 没有写错，留给下载失败的说明
+    else if (/^Non-resolvable \w+ POM .*Could not transfer /.test(text)) continue;
     else if (owner !== undefined && /^\[ERROR\]\s{2,}/.test(raw)) found.push(describe(text, owner));
   }
   if (found.length === 0) {

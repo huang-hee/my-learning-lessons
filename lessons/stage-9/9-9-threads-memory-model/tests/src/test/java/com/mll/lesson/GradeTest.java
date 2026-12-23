@@ -13,6 +13,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import mll.lessonkit.Grade;
 import mll.lessonkit.GradeFailure;
 import org.junit.jupiter.api.DisplayName;
@@ -24,7 +25,9 @@ class GradeTest {
     @Test
     @DisplayName("add 在多个线程里同时调用，次数和 token 数一笔都不丢")
     void addKeepsEveryCall() throws Exception {
-        for (int round = 0; round < 5; round++) {
+        Crowd crowd = new Crowd(300);
+        crowd.going(); // 从第一轮开始算时间：跑得慢的写法一轮就超过 300 毫秒，不用再跑第二轮
+        do {
             UsageMeter meter = new UsageMeter();
             // 一半的调用挤在同一个会话上，另一半每次都是新会话
             gradeTogether("8 个线程同时调用 add", index -> {
@@ -39,7 +42,7 @@ class GradeTest {
                     new Usage(40_000, 400_000, 120_000),
                     all.get("shared"));
             Grade.equal("8 个线程还各记了 500 个不同的会话，会话的数量不对", 4001, all.size());
-        }
+        } while (crowd.going());
     }
 
     @Test
@@ -69,9 +72,11 @@ class GradeTest {
         Thread thread = new Thread(reader);
         thread.setDaemon(true);
         thread.start();
+        Crowd crowd = new Crowd(300);
         try {
-            gradeTogether("一边调用 add，一边反复调用 snapshot", index -> {
-                for (int i = 0; i < 40_000; i++) meter.add(i % 2 == 0 ? "s1" : "s2", 10, 3);
+            gradeTogether("一边调用 add，一边反复调用 snapshot", crowd, index -> {
+                // 已经拿到更新了一半的用量，就不用再加了
+                for (int i = 0; crowd.going() && !reader.isDone(); i++) meter.add(i % 2 == 0 ? "s1" : "s2", 10, 3);
             });
         } finally {
             writing.set(false);
@@ -83,7 +88,9 @@ class GradeTest {
                 "每次都是 add(会话, 10, 3)，snapshot 却拿到了只更新了一半的用量",
                 "inputTokens 是 calls 的 10 倍，outputTokens 是 3 倍",
                 torn);
-        gradeSnapshotWhileGrowing();
+        Crowd growing = new Crowd(300);
+        growing.going(); // 从第一轮开始算时间，至少跑一轮
+        do gradeSnapshotWhileGrowing(); while (growing.going());
     }
 
     /** 会话很多，复制一份要花些时间；趁着复制，另一个线程一直加入新的会话。 */
@@ -184,8 +191,9 @@ class GradeTest {
     void transfersInEveryDirection() throws Exception {
         List<String> ids = List.of("s1", "s2", "s3");
         QuotaBook book = new QuotaBook(Map.of("s1", 1000L, "s2", 1000L, "s3", 1000L));
-        gradeTogether("8 个线程在三个会话之间来回调用 transfer", index -> {
-            for (int i = 0; i < 20_000; i++) {
+        Crowd around = new Crowd(300);
+        gradeTogether("8 个线程在三个会话之间来回调用 transfer", around, index -> {
+            for (int i = 0; around.going(); i++) {
                 String from = ids.get((index + i) % 3);
                 String to = ids.get((index + i + 1 + index % 2) % 3);
                 book.transfer(from, to, 1);
@@ -193,12 +201,13 @@ class GradeTest {
         });
         long total = 0;
         for (String id : ids) total += book.balance(id);
-        Grade.equal("三个会话的额度一开始共 3000，来回转 160000 次之后总额不对", 3000L, total);
+        Grade.equal("三个会话的额度一开始共 3000，8 个线程来回转了一阵之后总额不对", 3000L, total);
 
         // Aa 和 BB 的 hashCode 相同，按 hashCode 排先后的写法，两个方向拿锁的顺序会相反
         QuotaBook twins = new QuotaBook(Map.of("Aa", 1000L, "BB", 1000L));
-        gradeTogether("8 个线程在会话 Aa 和 BB（hashCode 相同）之间来回调用 transfer", index -> {
-            for (int i = 0; i < 20_000; i++) {
+        Crowd between = new Crowd(300);
+        gradeTogether("8 个线程在会话 Aa 和 BB（hashCode 相同）之间来回调用 transfer", between, index -> {
+            while (between.going()) {
                 if (index % 2 == 0) twins.transfer("Aa", "BB", 1);
                 else twins.transfer("BB", "Aa", 1);
             }
@@ -223,23 +232,50 @@ class GradeTest {
         Grade.equal("s1 有 5，正好转 5 的返回值不对", true, small.transfer("s1", "s2", 5));
         Grade.equal("转完之后 s2 的额度不对", 6L, small.balance("s2"));
 
-        // 每个会话只有 1，八个线程按同样的顺序都来扣，每个会话只有一个线程能扣成功
-        int accounts = 20_000;
+        // 会话的名字先拼好：线程的时间花在 transfer 上，撞上的机会才多。
+        // 每个线程各拼一份：真实的请求带来的名字，内容相同也是不同的对象；共用一份的话，拿名字当锁的写法也锁得住
+        String[][] names = new String[THREADS][10_000];
+        for (String[] own : names) {
+            for (int i = 0; i < own.length; i++) own[i] = "a" + i;
+        }
+        Crowd crowd = new Crowd(1000);
+        do gradeDraining(names, crowd); while (crowd.going());
+    }
+
+    /**
+     * 每个会话只有 2，八个线程都从第一个会话扣起，一次扣 1，扣不动了才换下一个：
+     * 来晚的线程在扣空的会话上一下就过去，很快追上前面的，所以大家总挤在同一个会话上。
+     * 这一批扣光只要几十毫秒，时间没到就由调用的地方换一批新的接着抢。
+     */
+    private static void gradeDraining(String[][] names, Crowd crowd) throws Exception {
         Map<String, Long> initial = new HashMap<>();
-        for (int i = 0; i < accounts; i++) initial.put("a" + i, 1L);
+        for (String name : names[0]) initial.put(name, 2L);
         initial.put("sink", 0L);
         QuotaBook book = new QuotaBook(initial);
         AtomicInteger succeeded = new AtomicInteger();
-        gradeTogether("8 个线程同时从同一批会话调用 transfer", index -> {
-            for (int i = 0; i < accounts; i++) {
-                if (book.transfer("a" + i, "sink", 1)) succeeded.incrementAndGet();
+        gradeTogether("8 个线程同时从同一批会话调用 transfer", crowd, index -> {
+            String[] own = names[index];
+            String sink = new String("sink"); // 收款会话的名字也各用各的，直接写 "sink" 是同一个对象
+            for (int i = 0; i < own.length && crowd.going(); i++) {
+                // 一个会话最多扣成 2 次，第 3 次还成功就已经多扣了，不用再试
+                int taken = 0;
+                while (taken < 3 && book.transfer(own[i], sink, 1)) taken++;
+                succeeded.addAndGet(taken);
+                if (taken == 3) continue;
+                // 这些会话只出不进：返回 false 时额度已经不够，之后也不会再够
+                long rest = book.balance(own[i]);
+                if (rest >= 1) throw Grade.failure("会话里还有额度，转 1 却返回了 false", "额度不够才返回 false", "还剩 " + rest);
             }
         });
-        for (int i = 0; i < accounts; i++) {
-            Grade.equal("会话只有 1，8 个线程同时来转走 1，剩下的额度不对", 0L, book.balance("a" + i));
+        long left = 0;
+        for (String name : names[0]) {
+            long balance = book.balance(name);
+            Grade.check(balance >= 0, "会话只有 2，8 个线程同时来转，每次转走 1，剩下的额度不对", "0 到 2 之间", balance);
+            left += balance;
         }
-        Grade.equal("20000 个会话各有 1，返回 true 的次数不对", accounts, succeeded.get());
-        Grade.equal("收款会话最后的额度不对", (long) accounts, book.balance("sink"));
+        long received = book.balance("sink");
+        Grade.equal("返回 true 多少次，收款会话就该收到多少。收款会话的额度不对", (long) succeeded.get(), received);
+        Grade.equal("各个会话剩下的，加上收款会话收到的，应当等于一开始的总额度", 2L * names[0].length, left + received);
     }
 
     @Test
@@ -320,8 +356,47 @@ class GradeTest {
         void run(int index) throws Exception;
     }
 
-    /** 八个线程一起开始，全部结束才返回；4 秒内没有结束就说明停在哪里。 */
+    /**
+     * 几个线程抢同一份数据的一段，跑满 ms 毫秒，从第一次调用 going 算起。
+     * 按时间，不按次数：几万次调用一两毫秒就做完，核少或者电脑正忙时，后面的线程还没轮到，
+     * 前面的已经跑完了，谁也没撞上谁，没加锁的写法也能过。
+     * 数据会用完的（会话扣光了），用完就换一批新的，到时间为止，不能提前结束。
+     */
+    private static final class Crowd {
+        /** 到时间以后，各个线程只剩手上的一次调用，再等 2 秒足够；还没结束，就是互相等着。 */
+        private static final Duration GRACE = Duration.ofSeconds(2);
+
+        private final long nanos;
+        private final AtomicLong until = new AtomicLong();
+
+        Crowd(long ms) {
+            nanos = Duration.ofMillis(ms).toNanos();
+        }
+
+        boolean going() {
+            // 起算只要一次。每次都 compareAndSet 的话，八个线程会在这里排队，抢数据的时候反而碰不上
+            if (until.get() == 0) until.compareAndSet(0, System.nanoTime() + nanos);
+            return System.nanoTime() < until.get();
+        }
+
+        /** 最多等多久：剩下的时间，加上 GRACE。一条用例里两段都等满，也不到用例的限时 5 秒。 */
+        Duration limit() {
+            long left = until.get() == 0 ? nanos : Math.max(0, until.get() - System.nanoTime());
+            return GRACE.plusMillis(Math.ceilDiv(left, 100_000_000L) * 100); // 说明里要写出来，凑成整的 0.1 秒
+        }
+    }
+
+    /** 次数固定的一段：八个线程一起开始，全部结束才返回；4 秒内没有结束就说明停在哪里。 */
     private static void gradeTogether(String what, GradeStep step) throws Exception {
+        gradeTogether(what, Duration.ofSeconds(4), step);
+    }
+
+    /** 跑满一段时间的：step 自己看 crowd.going()，到时间就停。 */
+    private static void gradeTogether(String what, Crowd crowd, GradeStep step) throws Exception {
+        gradeTogether(what, crowd.limit(), step);
+    }
+
+    private static void gradeTogether(String what, Duration limit, GradeStep step) throws Exception {
         CountDownLatch start = new CountDownLatch(1);
         List<FutureTask<Void>> tasks = new ArrayList<>();
         for (int i = 0; i < THREADS; i++) {
@@ -338,7 +413,7 @@ class GradeTest {
             tasks.add(task);
         }
         start.countDown();
-        Grade.within(Duration.ofSeconds(4), what + "，一直没有结束", () -> {
+        Grade.within(limit, what + "，一直没有结束", () -> {
             for (FutureTask<Void> task : tasks) {
                 try {
                     task.get();

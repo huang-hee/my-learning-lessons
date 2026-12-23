@@ -14,6 +14,7 @@ import {
   type JavaCase,
   type JavaEvent,
 } from './java-output.ts';
+import { canRelaunch, judgeBudgetMs, relaunchTimeoutMs } from './java-relaunch.ts';
 import { hasArgLineProperty, limitArgLine, MAVEN_LIMITS, testLimits } from './jvm-limits.ts';
 import {
   copyTree,
@@ -46,8 +47,6 @@ const LESSON_KIT = fileURLToPath(new URL('../../lesson-kit-java/src', import.met
 const KIT_PACKAGE = 'mll/lessonkit';
 const EXTENSION_SERVICE = 'META-INF/services/org.junit.jupiter.api.extension.Extension';
 const CASE_TIMEOUT_MS = 5000;
-/** 用例让测试进程退出后，再起一个进程跑剩下的；总时间到了就不再重来，剩下的标成没验证 */
-const RETRY_BUDGET_MS = 20_000;
 const NOT_COPIED = new Set(['README.md', 'grade.mjs', 'run-grade.mjs']);
 
 const DEPENDENCY_NOTICE = '正在下载 Maven 依赖，只有第一次需要，不计入判题限时……';
@@ -162,6 +161,7 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
   const progress = takeProgressPath();
   const { target, tests, reportPath } = args;
   const started = performance.now();
+  const budgetMs = judgeBudgetMs(process.env);
   const caseTimeoutMs = secondsOption(args, '--case-timeout', CASE_TIMEOUT_MS);
   const testJvm = testLimits(args.options.get('--heap'));
   const display = displayPrefix(target);
@@ -225,7 +225,11 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
     const repo = process.env.MLL_MAVEN_REPO?.trim();
     const packaging =
       args.options.has('--package') || (tests !== undefined && existsSync(join(tests, 'pom.xml')));
-    const maven = (extra: string[], env: NodeJS.ProcessEnv = {}): Promise<CommandResult> =>
+    const maven = (
+      extra: string[],
+      env: NodeJS.ProcessEnv = {},
+      timeoutMs?: number,
+    ): Promise<CommandResult> =>
       runCommand(
         [
           'mvn',
@@ -264,6 +268,7 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
             SERVER_ADDRESS: '127.0.0.1',
             ...env,
           },
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
         },
       );
 
@@ -282,8 +287,11 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
       !MISSING_ARTIFACT.test(result.output) &&
       /依赖|插件|下载|offline|resolved/.test(readText(eventsFile)) &&
       MISSING_ARTIFACT.test((await prepare('-o')).output);
+    let downloadMs = 0;
     if (result.code !== 0 && (lacksInside || MISSING_ARTIFACT.test(result.output))) {
+      const downloadStarted = performance.now();
       const download = await preparing(DEPENDENCY_NOTICE, () => prepare('-U'));
+      downloadMs = performance.now() - downloadStarted;
       if (download.code === 0) {
         writeFileSync(eventsFile, '');
         result = await maven(['-o']);
@@ -321,22 +329,26 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
     }
 
     // 有用例让测试进程退出（System.exit、停不下来的死循环）：再起进程跑还没有结果的
-    let outOfTime = false;
+    let outOfTime: boolean;
     while (true) {
       const all = events();
       const { results, unfinished } = collectResults(all);
+      // 再起的进程到时间被这里结束了：正在跑的那条不是它让进程退出的，和后面的一样算没验证
+      outOfTime = result.killed;
+      if (outOfTime) break;
       if (unfinished !== undefined) record(eventsFile, crashed(unfinished, result.output));
       const left = cases.filter((item) => !results.has(item.key) && item.key !== unfinished);
       const classFailed = all.some((event) => event.type === 'class');
       if (left.length === 0 || result.code === 0 || classFailed) break;
-      outOfTime = performance.now() - started > RETRY_BUDGET_MS;
+      const spentMs = performance.now() - started - downloadMs;
+      outOfTime = !canRelaunch(spentMs, budgetMs, caseTimeoutMs);
       if (outOfTime) break;
       const finished = [...results.keys(), ...(unfinished === undefined ? [] : [unfinished])];
       for (const key of finished) record(eventsFile, { type: 'done', key });
       const before = finished.length;
-      result = await maven(['-o']);
+      result = await maven(['-o'], {}, relaunchTimeoutMs(spentMs, budgetMs));
       logs += result.output;
-      if (collectResults(events()).results.size <= before) break;
+      if (!result.killed && collectResults(events()).results.size <= before) break;
     }
     process.stdout.write(logs);
     stopRecording();

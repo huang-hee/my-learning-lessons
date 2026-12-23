@@ -13,6 +13,8 @@ import {
   parseJavaCases,
   topLevelTypes,
 } from '../src/java-output.ts';
+import { canRelaunch, judgeBudgetMs, relaunchTimeoutMs } from '../src/java-relaunch.ts';
+import { looksLikeNetworkFailure } from '../src/judge-tools.ts';
 import { checkTool } from '../src/toolchain.ts';
 import { runJudgeScript } from './judge-fixture.ts';
 
@@ -1157,6 +1159,15 @@ describe('javac 错误的中文说明', () => {
       expect(failure?.message).toContain('仓库中不存在的依赖或插件：com.mll:corx:jar:1.0.0');
     });
 
+    it('父工程是没下载下来才找不到的，不当成 pom.xml 写错', () => {
+      const output = problem(
+        'pom.xml',
+        "Non-resolvable parent POM for com.mll.lessons:lesson-9-12-spring-container-solution:0.0.0: The following artifacts could not be resolved: org.springframework.boot:spring-boot-starter-parent:pom:3.5.0 (absent): Could not transfer artifact org.springframework.boot:spring-boot-starter-parent:pom:3.5.0 from/to central (https://repo.maven.apache.org/maven2): status code: 429, reason phrase: Too Many Requests (429) and 'parent.relativePath' points at no local POM @ line 5, column 13",
+      );
+      expect(describeBuildFailure(output, source())).toBeUndefined();
+      expect(looksLikeNetworkFailure(output)).toBe(true);
+    });
+
     it('JDK 太低时不当成 pom.xml 写错', () => {
       const output = goal('Fatal error compiling: error: release version 21 not supported');
       expect(describeBuildFailure(output, source())).toBeUndefined();
@@ -1312,6 +1323,7 @@ function judgeJava(
   options: string[] = [],
   more: Record<string, string> = {},
   grade = GRADE,
+  env: NodeJS.ProcessEnv = {},
 ) {
   return runJudgeScript(
     'java.ts',
@@ -1324,6 +1336,7 @@ function judgeJava(
     },
     { 'src/test/java/lesson/GradeTest.java': grade },
     options,
+    env,
   );
 }
 
@@ -1349,7 +1362,11 @@ describe.skipIf(process.platform === 'win32')('测试进程中途没有了', () 
       `printf '%s\\n' '${output}'`,
       'exit 1',
     ]);
-  const judgeWithScript = (script: string[]) => {
+  const judgeWithScript = (
+    script: string[],
+    options: string[] = [],
+    env: NodeJS.ProcessEnv = {},
+  ) => {
     const bin = mkdtempSync(join(tmpdir(), '假的 mvn-'));
     try {
       const lines = [
@@ -1363,8 +1380,8 @@ describe.skipIf(process.platform === 'win32')('测试进程中途没有了', () 
         'java.ts',
         { 'pom.xml': POM, 'src/main/java/lesson/App.java': 'package lesson;\nclass App {}\n' },
         { 'src/test/java/lesson/GradeTest.java': GRADE },
-        [],
-        { PATH: path },
+        options,
+        { PATH: path, ...env },
       ).report;
     } finally {
       rmSync(bin, { recursive: true, force: true });
@@ -1431,6 +1448,22 @@ describe.skipIf(process.platform === 'win32')('测试进程中途没有了', () 
         'Maven 的退出码是 1，测试进程的退出码是 134\nThe forked VM terminated without properly saying goodbye',
     });
   });
+
+  it('再起的进程到总限时还没跑完：结束它，没有结论的写明还没有验证', () => {
+    const { results } = judgeWithScript(
+      [
+        // 第一次给第一条留下结果就退出；再起的那一次开始了第二条，一直不结束
+        `if [ ! -s "$MLL_JUDGE_EVENTS" ]; then echo '{"type":"pass","key":"GradeTest#add"}' >> "$MLL_JUDGE_EVENTS"; exit 1; fi`,
+        `echo '{"type":"start","key":"GradeTest#greet"}' >> "$MLL_JUDGE_EVENTS"`,
+        'exec sleep 60',
+      ],
+      ['--case-timeout', '1'],
+      { LESSON_TIMEOUT_MS: '11500' },
+    );
+    expect(results[0]).toEqual({ name: 'add 返回两数之和', passed: true });
+    expect(results[1]).toMatchObject({ passed: false, skipped: true });
+    expect(results[1]?.message).toContain('判题的时间用完了');
+  }, 30_000);
 });
 
 const mavenJava = spawnSync('mvn', ['-v'], {
@@ -1911,5 +1944,38 @@ class OwnTest {
     expect(first?.message).toContain(message);
     expect(first?.actual).toContain(actual);
     expect(second?.passed).toBe(true);
+  });
+
+  it('总限时快用完时不再换进程，剩下的写明还没有验证', () => {
+    const [first, second] = judgeJava('while (true) { a++; }', ['--case-timeout', '1'], {}, GRADE, {
+      LESSON_TIMEOUT_MS: '1000',
+    }).report.results;
+    expect(first?.message).toContain('还没结束');
+    expect(second).toMatchObject({ passed: false, skipped: true });
+    expect(second?.message).toContain('判题的时间用完了');
+  });
+});
+
+describe('再起一个测试进程跑剩下的用例', () => {
+  it('总限时由判题命令传进来，没有传时和判题的默认值一样', () => {
+    expect(judgeBudgetMs({ LESSON_TIMEOUT_MS: '180000' })).toBe(180_000);
+    expect(judgeBudgetMs({})).toBe(120_000);
+  });
+
+  it('和总限时比：编译加上两条卡住的用例用掉 25 秒，后面的照样再起进程', () => {
+    expect(canRelaunch(25_000, 120_000, 5000)).toBe(true);
+    // 单条限时 30 秒的课，一条卡住就超过 30 秒
+    expect(canRelaunch(45_000, 180_000, 30_000)).toBe(true);
+  });
+
+  it('剩下的时间不够启动进程再跑满一条用例时不再起', () => {
+    expect(canRelaunch(105_000, 120_000, 5000)).toBe(true);
+    expect(canRelaunch(105_001, 120_000, 5000)).toBe(false);
+    expect(canRelaunch(150_000, 180_000, 30_000)).toBe(false);
+  });
+
+  it('再起的进程在总限时之前留出收尾的时间就结束', () => {
+    expect(relaunchTimeoutMs(25_000, 120_000)).toBe(92_000);
+    expect(relaunchTimeoutMs(119_000, 120_000)).toBe(0);
   });
 });

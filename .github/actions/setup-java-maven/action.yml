@@ -1,14 +1,43 @@
 name: 准备 Java 21 与 Maven
-description: 安装 Java 21，并缓存 Maven 本地仓库
+description: 安装 Java 21，并取回这个任务上次存下的 Maven 本地仓库；任务最后用 setup-java-maven/save 把新下载的存回去
+
+inputs:
+  cache-scope:
+    description: 缓存按它分开存。用到的依赖不一样的任务各写各的，如 unit、contract、lessons-3
+    required: true
+
+outputs:
+  maven-cache-prefix:
+    description: 保存时缓存键的前半段，交给 setup-java-maven/save
+    value: ${{ steps.maven-cache.outputs.cache-primary-key }}
+  maven-cache-restored:
+    description: 取回以后本地仓库的指纹，交给 setup-java-maven/save
+    value: ${{ steps.restored.outputs.fingerprint }}
 
 runs:
   using: composite
   steps:
+    # 不用 setup-java 自带的 cache: maven：它只按 pom.xml 的哈希存一份，所有任务共用，谁先跑完存谁的，任务没过就不存。
+    # 别的任务每次都要现下缺的那部分，改过任何一个 pom.xml 就全部重下；十几个任务一起下载，中央仓库会限流（429）
     - uses: actions/setup-java@v6
       with:
         distribution: temurin
         java-version: '21'
-        cache: maven
+    # 存的时候键的最后一段是仓库的指纹，所以这里的 key 不会完全对上，按前缀取最近存的一份：
+    # 先找 pom.xml 没变过的，没有就取这个任务以前存的，只补下缺的
+    - id: maven-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.m2/repository
+        key: maven-${{ runner.os }}-${{ inputs.cache-scope }}-${{ hashFiles('**/pom.xml') }}-
+        restore-keys: |
+          maven-${{ runner.os }}-${{ inputs.cache-scope }}-${{ hashFiles('**/pom.xml') }}-
+          maven-${{ runner.os }}-${{ inputs.cache-scope }}-
+    - id: restored
+      shell: bash
+      run: |
+        fingerprint=$(bash "$GITHUB_WORKSPACE/.github/actions/setup-java-maven/fingerprint.sh")
+        echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
     - name: 检查 Java 与 Maven
       shell: bash
       run: |
