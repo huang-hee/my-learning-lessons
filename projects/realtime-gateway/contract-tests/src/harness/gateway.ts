@@ -1,8 +1,7 @@
 // 启动被测网关：改自 projects/agent-core/contract-tests/src/harness/target.ts。
 // 按 realtime-gateway.json 启动，进程放进独立的进程组，随机端口，只传判题给的环境变量。
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { expect, onTestFinished } from 'vitest';
@@ -12,8 +11,11 @@ import {
   type ExitInfo,
 } from '../../../../../packages/lesson-kit/src/crash/index.ts';
 import {
+  confirmOwner,
   diagnosePort,
   environmentProblem,
+  freePort,
+  PortTakenError,
   wrongPortNote,
 } from '../../../../../packages/lesson-kit/src/ports/index.ts';
 import { schemas, violation } from './spec.ts';
@@ -40,6 +42,8 @@ export type { ExitInfo };
 export interface Gateway {
   readonly url: string;
   readonly wsUrl: string;
+  /** 没启动起来时没有 */
+  readonly pid: number | undefined;
   readonly exited: Promise<ExitInfo>;
   signal(signal: NodeJS.Signals): void;
   stop(): Promise<void>;
@@ -100,7 +104,11 @@ export interface StartOptions {
   autoStop?: boolean;
 }
 
-/** 启动一个网关并等它就绪 */
+/**
+ * 启动一个网关并等它就绪。
+ * 端口是先选好再交给网关的，几个测试文件同时启动网关时，偶尔会选到同一个：没抢到端口的那个还没退出，
+ * 就绪检查已经从抢到的那个得到 200，两条用例就会用同一个网关。所以就绪后要确认端口是自己启动的进程在监听
+ */
 export async function startGateway(options: StartOptions): Promise<Gateway> {
   const config = readGatewayJson();
   for (let attempt = 1; ; attempt += 1) {
@@ -112,11 +120,14 @@ export async function startGateway(options: StartOptions): Promise<Gateway> {
     });
     try {
       await waitUntilReady(gateway, config);
+      // 没启动起来的在上一步已经报错，到这里一定有进程号
+      confirmGateway(port, gateway.pid!);
       if (options.autoStop !== false) onTestFinished(() => gateway.stop());
       return gateway;
     } catch (error) {
       await gateway.stop();
-      const verdict = await diagnosePort(port, gateway.logs());
+      const verdict =
+        error instanceof PortTakenError ? 'taken' : await diagnosePort(port, gateway.logs());
       // 停下来以后再看，占着端口的程序可能刚好退出了：网关说的就是这个端口时也换一个再试
       const retry =
         verdict === 'taken' ||
@@ -222,6 +233,7 @@ function createHandle(
   return {
     url: `http://127.0.0.1:${port}`,
     wsUrl: `ws://127.0.0.1:${port}`,
+    pid: child.pid,
     exited,
     signal,
     logs,
@@ -249,17 +261,20 @@ async function waitUntilReady(gateway: Gateway, config: GatewayJson): Promise<vo
   const deadline = Date.now() + timeoutMs;
   let last = '';
   while (Date.now() < deadline) {
-    if (exitInfo !== undefined) {
-      throw new Error(`进程在就绪前退出（${describeExit(exitInfo)}）`);
-    }
+    let ready = false;
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(1000) });
       const text = await response.text();
-      if (response.status === 200) return;
+      ready = response.status === 200;
       last = `，最后一次返回 ${response.status}：${text.slice(0, 200)}`;
     } catch {
       // 还没开始监听
     }
+    // 得到 200 也要看：自己的进程已经退出时，回答的可能是占着这个端口的别的程序
+    if (exitInfo !== undefined) {
+      throw new Error(`进程在就绪前退出（${describeExit(exitInfo)}）`);
+    }
+    if (ready) return;
     await sleep(50);
   }
   throw new Error(
@@ -270,16 +285,37 @@ async function waitUntilReady(gateway: Gateway, config: GatewayJson): Promise<vo
   );
 }
 
-function freePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port = typeof address === 'object' && address !== null ? address.port : 0;
-      server.close(() => resolvePort(port));
-    });
-  });
+/**
+ * 确认端口由这次启动的网关监听，不是就抛出 PortTakenError。
+ * confirmOwner 按父子关系找，包装命令先退出时，监听的进程成了孤儿，父子关系断了，但还在这次启动的进程组里。
+ * 这也是自己的网关：启动方式不合规格由后面的要求指出，说成「端口被别的程序占着」学习者就找不到原因了
+ */
+function confirmGateway(port: number, pid: number): void {
+  try {
+    confirmOwner(port, pid);
+  } catch (error) {
+    if (!(error instanceof PortTakenError) || !groupListens(port, pid)) throw error;
+  }
+}
+
+/** 连 127.0.0.1 的这个端口，会不会连到进程组 pgid 里的进程（launch 让进程组号等于进程号）；查不了时返回 false */
+function groupListens(port: number, pgid: number): boolean {
+  const query = ['-nP', '-a', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fgn'];
+  const { stdout } = spawnSync('lsof', query, { encoding: 'utf8' });
+  const listeners: { group: number; address: string }[] = [];
+  let group = 0;
+  // 每个进程以一行 p 开头，接着一行 g 是进程组号，后面每个监听的地址各有一行 n。
+  // g 可能缺，所以遇到 p 先归零，不沿用上一个进程的组号。没有装 lsof 时 stdout 是 null
+  for (const line of (stdout ?? '').split('\n')) {
+    if (line.startsWith('p')) group = 0;
+    if (line.startsWith('g')) group = Number(line.slice(1));
+    if (line.startsWith('n'))
+      listeners.push({ group, address: line.slice(1, line.lastIndexOf(':')) });
+  }
+  // 写明 127.0.0.1 的优先于监听所有地址的
+  const exact = listeners.filter(({ address }) => address === '127.0.0.1');
+  const receivers = exact.length > 0 ? exact : listeners.filter(({ address }) => address === '*');
+  return receivers.some((listener) => listener.group === pgid);
 }
 
 function pidDir(): string | undefined {

@@ -1,7 +1,9 @@
 // 上游：用 @mll/lesson-kit 的假 Agent 服务，由测试逐个放出事件、制造断线和缺口。
+import { randomInt } from 'node:crypto';
 import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { startFakeAgent, type FakeAgent, type FakeRun } from '@mll/lesson-kit/fake-agent';
+import { isPortListening } from '@mll/lesson-kit/ports';
 import { onTestFinished } from 'vitest';
 import { KEY_A, KEY_B } from './gateway.ts';
 
@@ -88,14 +90,16 @@ export async function startStubUpstream(
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
-/** 一个没有程序监听的地址：连上游时立即被拒绝 */
+/**
+ * 一个没有程序监听的地址：连上游时立即被拒绝。
+ * 不能让系统分配一个端口再放掉：别的用例这时启动服务，系统可能又分配到它，「连不上」就成了连上别人的服务。
+ * 系统自动分配的端口默认从 32768 起（Linux）或 49152 起（macOS、Windows），所以从更小的里面挑
+ */
 export async function closedUrl(): Promise<string> {
-  const server = createServer();
-  server.listen(0, '127.0.0.1');
-  await new Promise((resolveListening) => server.once('listening', resolveListening));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((resolveClosed) => server.close(resolveClosed));
-  return `http://127.0.0.1:${port}`;
+  for (;;) {
+    const port = randomInt(20_000, 30_000);
+    if (!(await isPortListening(port))) return `http://127.0.0.1:${port}`;
+  }
 }
 
 export { KEY_B };
