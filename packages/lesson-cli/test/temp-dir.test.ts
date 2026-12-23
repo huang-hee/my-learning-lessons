@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { removeStaleTempDirs } from '../src/temp-dir.ts';
+import { pidNamespace, removeStaleTempDirs } from '../src/temp-dir.ts';
 
 const MODULE = fileURLToPath(new URL('../src/temp-dir.ts', import.meta.url));
 
@@ -68,7 +68,8 @@ describe('临时目录', () => {
 
   it('只删登记的进程已经不在的，别的目录和文件都不动', () => {
     const tool = 'my-learning-lessons';
-    const namespace = '';
+    // Linux 上登记的是进程号空间，对不上的目录不处理
+    const namespace = pidNamespace();
     const gone = makeDir(
       'lesson-report-aaaaaa',
       JSON.stringify({ tool, pid: deadPid(), namespace }),

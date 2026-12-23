@@ -29,7 +29,7 @@ const active = new Set<string>();
 let prepared = false;
 
 /** Linux 的进程号空间：几个容器共用一个临时目录时，别的容器里的进程号对不上，不处理 */
-function pidNamespace(): string {
+export function pidNamespace(): string {
   try {
     return process.platform === 'linux' ? readlinkSync('/proc/self/ns/pid') : '';
   } catch {
