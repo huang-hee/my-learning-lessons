@@ -13,6 +13,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import mll.lessonkit.Grade;
 import mll.lessonkit.GradeFailure;
 import org.junit.jupiter.api.DisplayName;
@@ -184,8 +185,9 @@ class GradeTest {
     void transfersInEveryDirection() throws Exception {
         List<String> ids = List.of("s1", "s2", "s3");
         QuotaBook book = new QuotaBook(Map.of("s1", 1000L, "s2", 1000L, "s3", 1000L));
+        Crowd around = new Crowd();
         gradeTogether("8 个线程在三个会话之间来回调用 transfer", index -> {
-            for (int i = 0; i < 20_000; i++) {
+            for (int i = 0; around.going(); i++) {
                 String from = ids.get((index + i) % 3);
                 String to = ids.get((index + i + 1 + index % 2) % 3);
                 book.transfer(from, to, 1);
@@ -193,12 +195,13 @@ class GradeTest {
         });
         long total = 0;
         for (String id : ids) total += book.balance(id);
-        Grade.equal("三个会话的额度一开始共 3000，来回转 160000 次之后总额不对", 3000L, total);
+        Grade.equal("三个会话的额度一开始共 3000，8 个线程来回转了一阵之后总额不对", 3000L, total);
 
         // Aa 和 BB 的 hashCode 相同，按 hashCode 排先后的写法，两个方向拿锁的顺序会相反
         QuotaBook twins = new QuotaBook(Map.of("Aa", 1000L, "BB", 1000L));
+        Crowd between = new Crowd();
         gradeTogether("8 个线程在会话 Aa 和 BB（hashCode 相同）之间来回调用 transfer", index -> {
-            for (int i = 0; i < 20_000; i++) {
+            while (between.going()) {
                 if (index % 2 == 0) twins.transfer("Aa", "BB", 1);
                 else twins.transfer("BB", "Aa", 1);
             }
@@ -223,23 +226,30 @@ class GradeTest {
         Grade.equal("s1 有 5，正好转 5 的返回值不对", true, small.transfer("s1", "s2", 5));
         Grade.equal("转完之后 s2 的额度不对", 6L, small.balance("s2"));
 
-        // 每个会话只有 1，八个线程按同样的顺序都来扣，每个会话只有一个线程能扣成功
-        int accounts = 20_000;
+        // 每个会话只有 2，八个线程都从第一个会话扣起，一次扣 1，扣不动了才换下一个：
+        // 来晚的线程在扣空的会话上一下就过去，很快追上前面的，所以大家总挤在同一个会话上
+        int accounts = 100_000;
         Map<String, Long> initial = new HashMap<>();
-        for (int i = 0; i < accounts; i++) initial.put("a" + i, 1L);
+        for (int i = 0; i < accounts; i++) initial.put("a" + i, 2L);
         initial.put("sink", 0L);
         QuotaBook book = new QuotaBook(initial);
         AtomicInteger succeeded = new AtomicInteger();
+        Crowd crowd = new Crowd();
         gradeTogether("8 个线程同时从同一批会话调用 transfer", index -> {
-            for (int i = 0; i < accounts; i++) {
-                if (book.transfer("a" + i, "sink", 1)) succeeded.incrementAndGet();
+            for (int i = 0; i < accounts && crowd.going(); i++) {
+                // 一个会话最多扣成 2 次，第 3 次还成功就已经多扣了，不用再试
+                for (int n = 0; n < 3 && book.transfer("a" + i, "sink", 1); n++) succeeded.incrementAndGet();
             }
         });
+        long left = 0;
         for (int i = 0; i < accounts; i++) {
-            Grade.equal("会话只有 1，8 个线程同时来转走 1，剩下的额度不对", 0L, book.balance("a" + i));
+            long balance = book.balance("a" + i);
+            Grade.check(balance >= 0, "会话只有 2，8 个线程同时来转，每次转走 1，剩下的额度不对", "0 到 2 之间", balance);
+            left += balance;
         }
-        Grade.equal("20000 个会话各有 1，返回 true 的次数不对", accounts, succeeded.get());
-        Grade.equal("收款会话最后的额度不对", (long) accounts, book.balance("sink"));
+        long received = book.balance("sink");
+        Grade.equal("返回 true 多少次，收款会话就该收到多少。收款会话的额度不对", (long) succeeded.get(), received);
+        Grade.equal("各个会话剩下的，加上收款会话收到的，应当等于一开始的总额度", 2L * accounts, left + received);
     }
 
     @Test
@@ -318,6 +328,20 @@ class GradeTest {
 
     private interface GradeStep {
         void run(int index) throws Exception;
+    }
+
+    /**
+     * 几个线程抢同一份数据的那几段跑多久：从第一个线程开始跑算起 300 毫秒。
+     * 按时间，不按次数：几万次调用一两毫秒就做完，核少或者电脑正忙时，后面的线程还没轮到，
+     * 前面的已经跑完了，谁也没撞上谁，没加锁的写法也能过。
+     */
+    private static final class Crowd {
+        private final AtomicLong until = new AtomicLong();
+
+        boolean going() {
+            until.compareAndSet(0, System.nanoTime() + Duration.ofMillis(300).toNanos());
+            return System.nanoTime() < until.get();
+        }
     }
 
     /** 八个线程一起开始，全部结束才返回；4 秒内没有结束就说明停在哪里。 */
