@@ -1,13 +1,16 @@
 import asyncio
 import os
 import sqlite3
-from collections.abc import Coroutine
-from contextlib import closing
+from collections.abc import Coroutine, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryFile
+from traceback import walk_tb
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+from anyio import BrokenResourceError
 from lesson_kit import (
     assert_equal,
     assert_raises,
@@ -17,6 +20,7 @@ from lesson_kit import (
     import_target,
 )
 from lesson_kit import target_dir as get_target_dir
+from mcp import ClientSession, McpError
 from mcp.types import CallToolResult, TextContent
 
 from examples.client import connect
@@ -47,15 +51,78 @@ def db_path(tmp_path: Path) -> Path:
     return path
 
 
+@contextmanager
+def record_timeouts() -> Iterator[list[str]]:
+    """记下等回应超过 examples/client.py 设的 3 秒的请求。
+
+    要在超时错误刚抛出时记：会话随后关闭，服务迟到的回应会让 SDK 再抛出 BrokenResourceError，
+    顶掉原来的错误，在会话外面只看得到后一个。
+    """
+    timed_out: list[str] = []
+
+    class RecordingSession(ClientSession):
+        async def send_request(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return await super().send_request(request, *args, **kwargs)
+            except McpError as error:
+                # 等回应超时的错误由 TimeoutError 转来。服务自己答复的错误不是，错误码是 408 也不算
+                if isinstance(error.__context__, TimeoutError):
+                    timed_out.append(request.root.method)
+                raise
+
+    with patch("examples.client.ClientSession", RecordingSession):
+        yield timed_out
+
+
+def output_after_close(error: BaseException) -> str | None:
+    """会话关闭后服务写到标准输出的那一行，太长时截断；错误不是这样来的、取不到这一行，返回 None。
+
+    服务关掉标准输入、请求写不进去时，SDK 抛出的也是 BrokenResourceError，所以要看是不是读标准输出的
+    stdout_reader 抛出的：它只在会话关闭、没有人接收时才会抛出。
+    """
+    if not isinstance(error, BrokenResourceError):
+        return None
+    for frame, _ in walk_tb(error.__traceback__):
+        if frame.f_code.co_name == "stdout_reader":
+            line = frame.f_locals.get("line")
+            if line is None:
+                return None
+            shown = repr(line)
+            # pytest 会折叠太长的说明，学习者就看不到「期望」「实际」
+            return shown if len(shown) <= 200 else f"{shown[:200]}…（后面省略）"
+    return None
+
+
 def run_check(check: Coroutine[Any, Any, None]) -> None:
-    try:
-        asyncio.run(await_within(check, seconds=7, note="等待本地 MCP 会话完成"))
-    except ExceptionGroup as group:
-        # 客户端和会话各有一个任务组，取出其中唯一的原始判题失败。
-        error: BaseException = group
-        while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
-            error = error.exceptions[0]
-        raise error from None
+    with record_timeouts() as timed_out:
+        try:
+            asyncio.run(await_within(check, seconds=7, note="等待本地 MCP 会话完成"))
+        except ExceptionGroup as group:
+            # 客户端和会话各有一个任务组，取出其中唯一的原始判题失败。
+            error: BaseException = group
+            while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
+                error = error.exceptions[0]
+            if timed_out:
+                raise AssertionError(
+                    explain(
+                        f"判题等了 3 秒没有收到 {timed_out[0]} 请求的回应，"
+                        "检查服务启动和处理请求时有没有卡住的地方，"
+                        "或者有没有往标准输出写 MCP 消息以外的内容",
+                        expected="3 秒内收到回应",
+                        actual="超过 3 秒没有收到回应",
+                    )
+                ) from None
+            line = output_after_close(error)
+            if line is not None:
+                raise AssertionError(
+                    explain(
+                        "会话关闭后，服务还在往标准输出写内容。去掉多余的 print"
+                        "（调试信息写到标准错误），后台任务要在返回结果前结束",
+                        expected="会话关闭后标准输出没有新内容",
+                        actual=f"又收到一行 {line}",
+                    )
+                ) from None
+            raise error from None
 
 
 def result_text(result: CallToolResult) -> str:
