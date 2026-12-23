@@ -25,6 +25,12 @@ final class JudgeEnterprise implements AutoCloseable {
 
     private static final ObjectMapper JSON = new ObjectMapper();
 
+    static {
+        // JDK 自带的 HttpServer 分两次写响应头和响应体，Linux 上第二次要等对方确认第一次，带内容的回答都慢约 40 毫秒；
+        // 打开 nodelay 就不等。JDK 只在第一次用到 HttpServer 时读这个设置，所以要写在建服务之前
+        System.setProperty("sun.net.httpserver.nodelay", "true");
+    }
+
     private final HttpServer server;
     private final Map<String, String> numbers = new ConcurrentHashMap<>();
     /** 挂起的请求等在这里，换用例时放走。 */
