@@ -2,13 +2,15 @@
 lesson: '8.16'
 language: rust
 goals:
-  - 写出带有明确期望值的 Rust 单元测试
-  - 写出生成多组输入并返回可重放反例的属性检查
-  - 说清键比较次数怎样帮助定位查找瓶颈
-  - 判断同一组基准数据在什么条件下支持建立索引
+  - 写出单元测试、集成测试和文档测试，说清它们各能访问什么
+  - 写出生成多组输入的属性检查，失败时给出一个尽量小、能重放的反例
+  - 写出一次采样，从结果里找到最费时的函数，优化后再抓一次对比
+  - 判断一组耗时数据可不可信，什么条件下支持建立索引
 prerequisites:
   - '8.3'
   - '8.7'
+  - '8.9'
+  - '8.11'
 ---
 
 ## 为什么需要
@@ -17,7 +19,7 @@ prerequisites:
 
 在仓库根目录运行这两条命令。第二条运行练习代码里的演示。
 
-```text
+```bash
 pnpm lesson start 8.16
 pnpm lesson demo 8.16 --mine
 ```
@@ -34,11 +36,15 @@ v2 每晚 Some(500) 元
 
 ## 原理
 
+改快一段代码要做三件事：先保证改动不改变结果，再找到时间花在哪里，最后证明真的快了。
+
 <Figure
   name="stage-8/8-16-testing-benchmarks/measure-lookup"
   caption="图 1　测试、基准与性能分析"
-  alt="从上到下先用键比较次数定位瓶颈，再用单测和属性检查锁住金额。建立索引后重新比对金额，结果不同就重放反例并修正，结果相同才用同一批输入重跑基准。"
+  alt="从上到下先用单测和属性检查锁住金额，再用采样和键比较次数定位瓶颈。建立索引后重新比对金额，结果不同就重放反例并修正，结果相同才用同一批输入重跑基准。"
 />
+
+本节有两个示例目录。讲测试的用 `testing`，讲性能的用它的上一级 `examples`，每小节开头会说在哪里运行。
 
 ### 用固定金额证明规则
 
@@ -48,6 +54,144 @@ v2 每晚 Some(500) 元
 
 ```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/starter/src/lib.rs" region="fixtures"
 ```
+
+### 测试放在哪里，决定它能碰到什么
+
+写在 `mod tests` 里的叫单元测试。Rust 还有另外两种。先运行一遍，看输出分成几组：
+
+```bash
+cd lessons/stage-8/8-16-testing-benchmarks/examples/testing
+cargo test
+```
+
+```text title="运行输出（节选）"
+     Running unittests src/lib.rs (target/debug/deps/testing_tour-5e792da603242751)
+running 5 tests
+test tests::asks_the_real_service ... ignored, 要连真实的审批服务，手工运行
+test tests::parses_then_multiplies ... ok
+test tests::strips_the_unit ... ok
+test tests::rejects_zero_nights - should panic ... ok
+test tests::waits_for_approval ... ok
+     Running tests/public_api.rs (target/debug/deps/public_api-ddcbc0bab6af0e74)
+running 1 test
+test quotes_a_trip ... ok
+   Doc-tests testing_tour
+running 2 tests
+test src/lib.rs - total_limit (line 5) ... ok
+test src/lib.rs - total_limit (line 11) - should panic ... ok
+```
+
+<Figure
+  name="stage-8/8-16-testing-benchmarks/test-places"
+  caption="图 2　三种测试各在哪里，能碰到什么"
+  alt="左边是 src/lib.rs 编译成的库，里面有公开函数 total_limit、parse_nights，私有函数 strip_unit，还有 mod tests。单元测试在库里面，公开和私有的函数都能调用。右边是文档测试和 tests 目录下的集成测试，它们在库外面，只能调用公开函数。"
+/>
+
+**单元测试**和被测代码在同一个文件，是它的子模块，所以私有函数也能直接测。
+
+**集成测试**放在包根目录的 `tests/` 下，每个文件编译成一个单独的程序，像别人一样引用你的库：
+
+```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/testing/tests/public_api.rs" lines="2-8"
+```
+
+它碰不到私有函数：
+
+```bash
+cargo check -q --features broken --test bad_private
+```
+
+```text title="运行输出（节选）"
+error[E0603]: function `strip_unit` is private
+  --> tests/bad_private.rs:3:30
+   |
+ 3 |     assert_eq!(testing_tour::strip_unit("3晚"), "3");
+   |                              ^^^^^^^^^^ private function
+```
+
+这不是缺点。公开的部分就是你对外的承诺，改了内部实现，集成测试一个字不改还能通过，调用者的代码也就不用改。
+
+**文档测试**是注释里的示例。`///` 后面是给调用者看的说明，里面的代码块会被编译和运行，所以文档里的例子不会过时：
+
+```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/testing/src/lib.rs" lines="3-17"
+```
+
+只有库才有文档测试，`src/main.rs` 里的不会运行。集成测试也引用不到 `main.rs`。所以命令行程序的习惯是：逻辑放 `lib.rs`，`main.rs` 只管读参数、调用、打印，本课程的练习都是这样分的。
+
+### 四种不一样的测试函数
+
+上一小节列出的五个单元测试里，有四个和普通的 `assert_eq!` 不同：
+
+```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/testing/src/lib.rs" lines="49-71"
+```
+
+- **`#[should_panic]`** 要求函数停下来。一定要写 `expected`，它检查停下来时说的话里有没有这一段。不写的话，数组越界这种不相干的 panic 也会让测试通过。
+- **返回 `Result`** 的测试里可以用 `?`，返回 `Err` 就算失败。本课的属性检查用的就是它。
+- **`#[tokio::test]`** 给测试套上一个 [8.11](/stage-8/8-11-async-tokio/) 的运行时，默认是单线程的。`start_paused = true` 让 Tokio 的时钟暂停：所有任务都在等时，时间直接跳到下一个到点的时刻。`wait_for_approval` 要睡两次、每次一秒，测试却一瞬间就跑完，断言里的 2 秒仍然准确。它相当于 Vitest 的 `vi.useFakeTimers()`，要打开 `test-util` 特性。
+- **`#[ignore]`** 平时跳过，用 `cargo test -- --ignored` 单独运行。
+
+测试专用的依赖写在 `[dev-dependencies]`，编译正式程序时不会带上。
+
+### 挑着跑、看打印、排队跑
+
+`cargo test` 后面跟一段文字，只运行名字里含有它的测试。`--` 后面的参数交给测试程序。`println!` 的内容平时被收起来，失败了才显示，要一直看就加 `--nocapture`：
+
+```bash
+cargo test -q --lib strips -- --nocapture
+```
+
+```text title="运行输出"
+running 1 test
+去掉单位后是 "3"
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+```
+
+测试默认同时跑几条线程。两个测试用了同一个文件，就会互相踩到：
+
+```rust title="两个测试都写这个文件名" file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/testing/tests/shared_file.rs" lines="4-10"
+```
+
+```bash
+cargo test -q --features broken --test shared_file
+```
+
+```text title="运行输出（节选）"
+running 2 tests
+saves_the_travel_report --- FAILED
+.
+failures:
+
+---- saves_the_travel_report stdout ----
+
+thread 'saves_the_travel_report' (50920207) panicked at tests/shared_file.rs:9:5:
+assertion `left == right` failed
+  left: "财务报告"
+ right: "差旅报告"
+```
+
+单独跑哪个都通过，一起跑就失败。加上 `--test-threads=1` 让它们排队：
+
+```bash
+cargo test -q --features broken --test shared_file -- --test-threads=1
+```
+
+```text title="运行输出"
+running 2 tests
+..
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+```
+
+这能证明问题出在共用的东西上，但不要停在这里。真正的改法是每个测试用自己的临时目录，8.15 的判题就是这样做的。
+
+| 要做的事 | Rust | Vitest | pytest（[3.14](/stage-3/3-14-pytest/)） |
+| --- | --- | --- | --- |
+| 按名字挑 | `cargo test 名称` | `vitest -t 名称` | `pytest -k 名称` |
+| 看打印 | `-- --nocapture` | 默认就显示 | `-s` |
+| 应当出错 | `#[should_panic]`，或断言 `Err` | `toThrow` | `pytest.raises` |
+| 准备和收尾 | 普通函数，加 `Drop` | `beforeEach` | 夹具 |
+| 一条测试多组输入 | `for` 循环 | `it.each` | `parametrize` |
+
+Rust 没有自带夹具。准备数据就写一个函数，收尾靠 `Drop`，`tempfile` 的临时目录就是离开作用域时自己删掉的。
 
 ### 用很多组输入检查同一条属性
 
@@ -60,31 +204,292 @@ v2 每晚 Some(500) 元
 
 这一批输入能找到错拿重复项、空目录返回金额等问题。还有许多输入未覆盖，例如更长的目录、陌生的文档名、不同长度的字符串。由判题和你自己的业务用例继续补具体样本。
 
-### 先找费时的工作，再计时
+### 反例越小越好查
 
-线性查找从头逐条看。对倒序排列的大目录，查到尾部和查无结果都要比较很多次。给这段查找加一个工作量计数，就能知道某次查询究竟做了多少次完整键比较。它回答的问题和浏览器性能面板里的一次总耗时不同。总耗时看得见快慢，计数把目光落在这段循环上。代码如下。
+上面的目录最多 3 条，是一个一个列出来的。目录要是长到几十条，就只能随机生成，这时失败的样本往往很长。下面让「取最后一条」的错误查找遇到随机目录，再把样本缩小。从 `testing` 回到上一级 `examples`，后面几节都在这里运行：
+
+```bash
+cd ..
+```
+
+```rust title="一次去掉一条，还能复现就保留" file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/src/bin/shrink.rs" lines="37-51"
+```
+
+```bash
+cargo run -q --bin shrink
+```
+
+```text title="运行输出"
+第 1 组输入失败，查的是 v1
+原始反例（10 条）v1=600 v4=500 v1=550 v4=600 v3=550 v4=500 v2=500 v1=500 v3=550 v3=550
+缩小以后（2 条）v1=550 v1=500
+```
+
+10 条看不出问题在哪，2 条一眼就看出来了：同一个键有两条，金额不同，它没有用第一条。
+
+自动生成加自动缩小，是属性测试工具的主要价值。Rust 里常用的是 `proptest`，前端对应的是 `fast-check`，Python 对应 `hypothesis`。上面那件事用它写是这样：
+
+```text title="proptest 的写法（没有列入本课依赖，这段没有实际运行）"
+use proptest::prelude::*;
+
+const LIBRARIES: [&str; 2] = ["travel", "finance"];
+
+fn any_key() -> impl Strategy<Value = Key<'static>> {
+    (0usize..2, 0u16..5).prop_map(|(library, version)| Key {
+        library: LIBRARIES[library],
+        version,
+        ..TRAVEL_V1
+    })
+}
+
+fn any_rule() -> impl Strategy<Value = Rule<'static>> {
+    (any_key(), 500u32..900).prop_map(|(key, limit)| Rule { key, limit })
+}
+
+proptest! {
+    #[test]
+    fn catalog_agrees(rules in prop::collection::vec(any_rule(), 0..12), key in any_key()) {
+        prop_assert_eq!(Catalog::new(&rules).find(key).limit, find_linear(&rules, key).limit);
+    }
+}
+```
+
+`Strategy` 描述怎样生成一种值，工具同时就知道怎样缩小它。资料库和版本都要变：只变版本的话，忘了比资料库的查找，跑多少遍都发现不了。失败时打印 `minimal failing input`，并把这次的种子存进 `proptest-regressions` 目录，提交这个目录，以后每次都会先重跑它。
+
+| | 本课手写的检查 | `proptest` |
+| --- | --- | --- |
+| 输入 | 340 组，每次都一样 | 每次随机，默认 256 组 |
+| 没列到的情况 | 永远碰不到 | 跑得多了可能碰到 |
+| 失败的样本 | 本来就短 | 自动缩小 |
+| 依赖 | 没有 | 多一个包，编译更久 |
+
+输入的种类少、能列全，就像本课这样列出来。种类多到列不完，用工具。
+
+### 性能结论只看优化构建
+
+[8.1](/stage-8/8-1-rust-toolchain-syntax/) 说过测性能要加 `--release`。不加会怎样？不只是慢，还可能得出相反的结论。下面两个函数算的是同一个和，一个用下标，一个用迭代器。仍在 `examples` 目录：
+
+```bash
+cargo run -q --bin build_modes
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+debug_assertions：true
+下标循环 13.9 毫秒
+迭代器   51.2 毫秒
+
+thread 'main' panicked at src/bin/build_modes.rs:29:5:
+已订 5 晚，超过了上限 3
+```
+
+```bash
+cargo run -q --release --bin build_modes
+```
+
+```text title="运行输出（数字取决于机器）"
+debug_assertions：false
+下标循环 0.6 毫秒
+迭代器   0.6 毫秒
+还能订 4294967294 晚
+```
+
+看默认构建的数字，你会把迭代器全改成下标循环，白忙一场。优化以后两者一样快，因为闭包和 `next()` 这些小函数都被内联，没有了调用的开销。这是 8.7 说的「零成本」，成立的前提是打开优化。
+
+两种构建的行为也不同：
+
+```rust title="只在默认构建里检查" file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/src/bin/build_modes.rs" lines="28-31"
+```
+
+| | 默认构建 | `--release`、`cargo bench` |
+| --- | --- | --- |
+| 优化 | 不做 | 全开 |
+| 整数溢出 | 停下来 | 绕回到另一头 |
+| `debug_assert!` | 检查 | 整行去掉 |
+| `assert!` | 检查 | 检查 |
+
+「绕回」指越过最大值就接着从最小值算，反过来也一样。`u32` 的 3 减 5 得到 4294967294，`i32` 的最大值加 1 变成负数。
+
+`cargo test` 用的是默认构建，所以溢出在测试里会暴露。`debug_assert!` 适合检查起来很费时、而且只有自己的代码写错才会不成立的条件。来自外面的数据，用 `assert!` 或者返回 `Err`。
+
+任何性能结论都用优化构建，报告数字时写明用的是哪一种。
+
+### 先数次数，再看时间
+
+线性查找从头逐条看。对倒序排列的大目录，查到尾部和查无结果都要比较很多次。给这段查找加一个计数，就知道某次查询究竟做了多少次完整键比较：
 
 ```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/steps/step1/src/lib.rs" region="linear"
 ```
 
-索引把相同的完整键排在相邻位置。`Key` 派生出的排序依次比较 `library`、`document`、`version`。用 `sort_by_key` 稳定排序后，键相同的记录保持原顺序。随后用 `partition_point` 找到第一条「键不小于目标」的记录。这个位置也可能正好落在末尾，或者指向一个更大的键，所以还要用 `get` 和一次相等比较确认。这样，同一键有多条记录时能找到输入里的第一条。
+索引把相同的完整键排在相邻位置。`Key` 派生出的排序依次比较 `library`、`document`、`version`。`sort_by_key` 是稳定排序，键相同的记录保持原来的先后。随后用 `partition_point` 找到第一条「键不小于目标」的记录。这个位置可能正好在末尾，也可能指向一个更大的键，所以还要用 `get` 取出来，再做一次相等比较。
 
-在仓库根目录运行 `pnpm lesson demo 8.16`。第 1 幕用课堂制度，第 2 幕用另外生成的 4096 条数据，其中 v1 的合成金额是 501 元。
+在仓库根目录运行 `pnpm lesson demo 8.16`。第 2 幕用另外生成的 4096 条数据，其中 v1 的合成金额是 501 元。
 
-```text title="运行输出"
-第 1 幕 · 查找 travel/expense-policy
-v1 每晚 Some(500) 元
-v2 每晚 Some(650) 元
+```text title="运行输出（节选）"
 第 2 幕 · 对照查询结果
 v1 每晚 Some(501) 元
 键比较次数：4096 → 14
 ```
 
-这里每次调用完整键的比较算一次，单个比较内部可能还要读多个字符。比如索引建好时记下了版本范围，查询版本在范围外就能直接返回 `None`，完整键比较次数为 0。次数帮你定位反复扫描，真实耗时还受建索引成本、数据分布和硬件影响。
+次数不受机器影响，适合写进测试。它也有两个限制：只数得到你想到的那种工作，还要代码如实上报。所以判题除了看次数，还会在同一个进程里比较两种查找的耗时，存在的键和不存在的键都量。
+
+### 用采样找到最费时的函数
+
+真实的程序有几百个函数，不可能每个都加计数。换一个办法：每隔 1 毫秒看一眼程序正在执行哪个函数，看几千次。出现得越多，花的时间越多。这叫**采样**，浏览器性能面板里的 JS 火焰图也是这样来的，[3.15](/stage-3/3-15-profiling/) 的 `py-spy` 用的也是这个办法。
+
+`hotspot` 模拟每晚的核对：读一行报销单，查限额，写一行结果。先猜猜哪一步最费时：
+
+```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/src/bin/hotspot.rs" lines="39-47"
+```
+
+采样要用优化构建，还要能看到行号。发布构建默认不带调试信息，在清单里加一种专门用来分析的配置：
+
+```toml file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/Cargo.toml" lines="9-11"
+```
+
+`inherits` 表示其他设置都和发布构建一样。`"line-tables-only"` 只保留文件名和行号，够用，体积也小。
+
+开两个终端，都进入 `examples` 目录。第一个终端启动程序，跑 20 秒，它会先打印自己的进程号：
+
+```bash
+cargo run -q --profile profiling --bin hotspot -- linear 20
+```
+
+第二个终端趁它还在跑，用 macOS 自带的 `sample` 抓 3 秒，把 `35664` 换成刚打印的进程号：
+
+```bash
+sample 35664 3 -file linear.txt
+```
+
+先看文件末尾的汇总，它统计每次看到的最里层函数：
+
+```bash
+sed -n '/Sort by top/,$p' linear.txt | head -7
+```
+
+```text title="运行输出（数字取决于机器）"
+Sort by top of stack, same collapsed (when >= 5):
+        _RNvCsdnEllxkXHrg_13policy_lookup11find_linear  (in hotspot)        2332
+        _platform_memmove  (in libsystem_platform.dylib)        35
+        _RNvNtNtCs8Mbv00yxnRz_4core5slice6memchr14memchr_aligned  (in hotspot)        19
+        _RNvXsZ_NtCshxvaOLs88l5_5alloc6stringNtB5_6StringNtNtCs8Mbv00yxnRz_4core3fmt5Write9write_str  (in hotspot)        15
+        _RNvNtCs8Mbv00yxnRz_4core3fmt5write  (in hotspot)        13
+        _RNvCsd9x5SvCuwr5_7hotspot11parse_claim  (in hotspot)        11
+```
+
+函数名是编译器改写过的，每一段前面的数字是这一段的长度：`13policy_lookup11find_linear` 就是 `policy_lookup::find_linear`。一共 2495 份样本，它占 2332 份。
+
+再看前面的调用树。缩进表示谁调用谁，数字是样本数，行尾是源码位置：
+
+```text title="linear.txt 里的调用树（节选，去掉了方括号里的地址）"
+2355 _RNvCsd9x5SvCuwr5_7hotspot4main  (in hotspot) + 1552  hotspot.rs:64
++ 2345 _RNvCsd9x5SvCuwr5_7hotspot7look_up  (in hotspot) + 96  hotspot.rs:25
++ ! 2331 _RNvCsdnEllxkXHrg_13policy_lookup11find_linear  (in hotspot) + 80,96,...
+104 _RNvCsd9x5SvCuwr5_7hotspot4main  (in hotspot) + 1572  hotspot.rs:64
++ 100 _RNvCsd9x5SvCuwr5_7hotspot10write_line  (in hotspot) + 156  hotspot.rs:36
+```
+
+树里没有 `review`。优化时它被并进了 `main`，所以要靠行号找回原来的位置，第 64 行正是调用 `review` 的地方。另外三个函数加了 `#[inline(never)]`，名字才留得下来。自己分析时，发现热点并进了一个大函数、分不清是哪一段，也可以临时加上它。
+
+现在知道该改哪里了。换成索引再抓一次：
+
+```bash
+cargo run -q --profile profiling --bin hotspot -- indexed 20
+```
+
+同样抓 3 秒，存成 `indexed.txt`，看它的汇总：
+
+```text title="运行输出（节选，数字取决于机器）"
+Sort by top of stack, same collapsed (when >= 5):
+        _platform_memcmp  (in libsystem_platform.dylib)        976
+        _RNvMCsdnEllxkXHrg_13policy_lookupNtB2_7Catalog4find  (in hotspot)        366
+        _platform_memmove  (in libsystem_platform.dylib)        205
+```
+
+这次一共 2332 份样本，和上次 `find_linear` 的 2332 份只是碰巧相同。把两棵调用树画出来：
+
+<Figure
+  name="stage-8/8-16-testing-benchmarks/sample-flame"
+  caption="图 3　两次采样的调用树，按样本数重画"
+  alt="按 sample 输出的样本数重画的图，不是工具截图。两组横条，宽度是样本占比，main 在最上面，被调用的函数在下面。线性查找每批 760 微秒：main 百分之百，look_up 94%，它下面的 find_linear 也是 94%，写结果和读报销单合起来不到 6%。换成索引后每批 107 微秒：look_up 62%，write_line 26%，其余是读报销单等，look_up 下面的 Catalog find 占 61%。"
+/>
+
+把调用树画成横条，就是**火焰图**：一层是一级调用，宽度是样本数，左右的先后不代表时间先后。图 3 是按上面两份输出里的样本数重画的，不是工具截图。
+
+看图先找到 `main`，它在哪一头，决定了往哪边找：
+
+| 图 | `main` 在哪 | 热点是哪一块 |
+| --- | --- | --- |
+| `sample` 的调用树、图 3 | 最上面，往下是被调用的函数 | 很宽，而且**下面**没有同样宽的块 |
+| `cargo flamegraph` 生成的图 | 靠近最底下，被调用的函数叠在上面 | 很宽，而且**上面**没有同样宽的块 |
+
+第一种画法也叫冰柱图。记一条就够：从 `main` 出发，沿着调用一直走，走到最后那个宽块。按图 3 的办法去读第二种，找到的会是 `main` 自己。
+
+第二次的结果有两处要留意：
+
+- **占比不是时间。**`Catalog::find` 还占 61%，看着仍是大头，但每批从 760 微秒降到了 107 微秒。比较优化前后，要看总时间。
+- **热点会换。**现在最里层出现最多的是 `_platform_memcmp`，也就是比较字符串。二分查找每一步都要先比库名和文档名。还想更快，就从这里改；已经够快，就停手。
+
+没有热点也是一种结果。每一块都差不多窄，说明没有哪个函数值得单独改，要省时间得少做整件事，例如缓存结果或减少请求。
+
+`sample` 只有 macOS 有，只能看自己启动的进程。别的办法要自己安装，本课不要求：
+
+- **`samply`** 支持 macOS、Linux 和 Windows。`samply record ./target/profiling/hotspot linear 5`，跑完在浏览器里打开可以缩放的火焰图。这张图的方向本课没有实际看过，未确认，打开后先找 `main`。
+- **`cargo flamegraph`** 直接生成一张 SVG，Linux 上底层用的是 `perf`。加 `--inverted` 可以把图倒过来。
+
+### 基准的数字怎样才可信
+
+采样告诉你改哪里，基准告诉你改完快了多少。基准最容易犯的错，是量到了别的东西。
+
+**量到了空气。**结果没人用，优化器就把整段计算删掉：
+
+```rust title="同一个计算，差别是结果有没有人用" file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/src/bin/black_box.rs" lines="14-27"
+```
+
+```bash
+cargo run -q --release --bin black_box
+```
+
+```text title="运行输出（数字取决于机器）"
+结果没人用         0.0 毫秒
+black_box 接住结果 18.0 毫秒
+```
+
+`black_box` 原样交还它收到的值，同时让编译器当作「这个值可能被用在任何地方」。输入也包一层，免得编译器看出它是常数，提前算好。标准库的说明是尽力而为，所以跑出来接近 0，先怀疑没量到东西。
+
+**量到了第一次。**第一次运行时，数据还没进 CPU 缓存，内存也要现分配。先空跑几轮再计时，叫预热。
+
+**量到了别的程序。**电脑同时在做别的事，每一轮都不一样。所以要跑多轮，报告范围。最小值受干扰最少，适合比较两种实现。中位数更接近平时的样子。只跑一次的数字说明不了什么。
+
+本课的基准自己写，几十行就够，能看清每一步在做什么。长期维护的库多用 `criterion`，配置和本课一样是 `harness = false`，每条基准写成这样：
+
+```text title="criterion 的写法（没有列入本课依赖，这段没有实际运行）"
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
+
+fn lookup(c: &mut Criterion) {
+    let rules = workload(4096);
+    let catalog = Catalog::new(&rules);
+    c.bench_function("索引查找", |b| b.iter(|| catalog.find(black_box(TRAVEL_V1))));
+}
+
+criterion_group!(benches, lookup);
+criterion_main!(benches);
+```
+
+它自动预热、决定跑多少次，输出 `time: [a b c]`：中间是最好的估计，两边是置信区间的下限和上限。它还会存下这次的结果，下次告诉你变化了百分之几，这个变化像不像碰巧。
+
+| | 本课手写的 | `criterion` |
+| --- | --- | --- |
+| 看到的波动 | 最小、中位、最大 | 置信区间，标出异常值 |
+| 和上次比 | 自己抄下来比 | 自动 |
+| 用时 | 不到 1 秒 | 每条几秒 |
+| 依赖 | 没有 | 多一批包 |
+
+区间重叠，就不能说哪个更快。两种工具都一样：同一台电脑、同一种构建、同一批输入，数字才能放在一起比。
 
 ## 动手写
 
-从仓库根开始练习，接下来的 Cargo 命令在 `workspace/8.16/` 内运行。`pnpm lesson test 8.16` 始终在仓库根运行。
+起始代码能运行，满足 0 条。从仓库根开始练习，接下来的 Cargo 命令在 `workspace/8.16/` 内运行。`pnpm lesson test 8.16` 始终在仓库根运行。
 
 ### 第 1 步：复现版本错查，再修线性查找
 
@@ -93,11 +498,13 @@ v1 每晚 Some(501) 元
 ```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/steps/step1/src/lib.rs" region="unit"
 ```
 
-把 `find_linear` 换成原理里「先找费时的工作，再计时」的完整函数。按完整键匹配，命中时立刻返回。再执行一次 `cargo test --locked --lib`，测试通过。回到仓库根判题，应满足 **4 条**。
+把 `find_linear` 换成原理里「先数次数，再看时间」的完整函数。按完整键匹配，命中时立刻返回。再执行一次 `cargo test --locked --lib`，测试通过。回到仓库根判题，应满足 **4 条**。
 
 ### 第 2 步：让查找遇到重复项和缺失项
 
 在 `src/lib.rs` 整体替换 `check_lookup`。现成的 `Mismatch` 足够保存反例。外层按目录长度遍历。内层用 `code % choices.len()` 取出当前记录，再除以选项数，和把一个数拆成几位的做法一样。不同的数字对应不同的记录排列。
+
+判题会把几种错误的查找传给你的检查函数，每种只在一种形状的输入上出错：目录是空的、只有一条、有 3 条以上、漏看第一条或最后一条、两条同键记录取错、同名文档不分资料库。只写一个固定的目录发现不了它们。至少要试 20 个不同的目录，像下面这样逐个列出来，或者随机生成都可以：
 
 ```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/steps/step2/src/lib.rs" region="property"
 ```
@@ -107,7 +514,7 @@ v1 每晚 Some(501) 元
 ```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/steps/step2/src/lib.rs" region="property_test"
 ```
 
-运行 `cargo test --locked --lib`，现在两个测试都通过。回到仓库根判题，应满足 **6 条**。这时 `Catalog` 仍用线性查找。
+运行 `cargo test --locked --lib`，现在两个测试都通过。回到仓库根判题，应满足 **7 条**。这时 `Catalog` 仍用线性查找。
 
 ### 第 3 步：建立索引，再比较真实耗时
 
@@ -116,7 +523,7 @@ v1 每晚 Some(501) 元
 ```rust file="../../../../lessons/stage-8/8-16-testing-benchmarks/examples/steps/step3/src/lib.rs" region="catalog"
 ```
 
-运行 `cargo test --locked --lib` 确认优化前后的金额相同，回到仓库根判题，应满足 **7 条**。
+运行 `cargo test --locked --lib` 确认优化前后的金额相同，回到仓库根判题，应满足 **9 条**。
 
 **让 Cargo 运行自定义基准。** 在 `Cargo.toml` 末尾追加这段配置。`harness = false` 让这个目标执行自己写的 `main`，所以使用稳定版 Cargo 就能运行。
 
@@ -161,19 +568,27 @@ cargo bench --locked --bench policy_lookup
 
 ### 查 v2 仍返回 500 元
 
-起始代码只比文档名，第一个同名项就会命中。保留完整键比较，先让版本固定测试通过，再看跨库、异名和缺失项。
+起始代码只比文档名，第一个同名项就会命中。保留完整键比较，先让固定金额的测试通过，再看跨库、异名和缺失项。
 
 ### 属性检查通过，但最后一条覆盖第一条
 
-只生成键不重复的目录时，错误的「取最后一条」总会碰巧返回相同金额。保留同键不同金额的两个生成选项，以及重复选取这些选项的排列。判题会把「逆序查找」传给你的检查函数。
+只生成键不重复的目录时，错误的「取最后一条」总会碰巧返回相同金额。保留同键不同金额的两个生成选项，以及重复选取它们的排列。判题会把「逆序查找」传给你的检查函数。只写一个固定的目录也不够，空目录、只有一条的目录都可能单独出错。
 
 ### 索引有一条记录，却查成下一条的金额
 
-`partition_point` 可能停在一条键更大的记录上。把 `then_some` 的相等条件去掉，查询缺失的 v0 就会拿到 v1。边界位置读到元素后仍须确认完整键相等。
+`partition_point` 可能停在一条键更大的记录上。把 `then_some` 的相等条件去掉，查询缺失的 v0 就会拿到 v1。取出元素后仍须确认完整键相等。
 
-### 金额始终正确，但索引做了几百次比较
+### 金额始终正确，索引却一点没变快
 
-让 `Catalog::find` 继续调用 `find_linear` 就能复现。属性检查仍会通过，因为金额没变。逐条扫描且如实计数时，返回的比较次数会超出判题上限。创建时建索引，查询时从已有的有序切片定位。
+让 `Catalog::find` 继续调用 `find_linear` 就能复现。属性检查仍会通过，因为金额没变。创建时建好索引，查询时只用已有的有序切片。只把返回的次数改小、耗时没变也不行，判题会在同一个进程里量两种查找的耗时。先排除不可能的键、剩下的照旧逐条看，同样过不了，因为存在的键也要量。
+
+### 开发时一运行就停，上线后却得到 4294967294
+
+条件写在 `debug_assert!` 里，发布构建把它去掉了，程序带着错的数继续跑。用 `build_modes` 示例能复现。来自外面的数据用 `assert!`，或者返回 `Err`；减法可能不够减时用 `checked_sub`。
+
+### 基准跑出 0 纳秒，看起来快得惊人
+
+结果没有交给 `black_box`，整段计算被删掉了，`black_box` 示例能复现。看到接近 0 的数字，先确认输入和结果都包了一层，再把数据量加倍，看时间是不是也跟着变。
 
 ## 自测题
 
@@ -225,36 +640,66 @@ cargo bench --locked --bench policy_lookup
   explanation="相同输入和编译配置控制了条件，金额相同确保比较的是同一行为。单次耗时容易受预热和机器负载影响。"
 />
 
+<Quiz
+  type="single"
+  question="tests/lookup.rs 里想直接测库的私有函数 strip_unit，编译报 E0603。合适的做法是？"
+  options={['在文件里加上 use super::*', '把 strip_unit 改成 pub 再测', '把这条测试挪到 src/lib.rs 的 mod tests 里', '运行时加上 --test-threads=1']}
+  answer={3}
+  explanation="tests 目录下的文件是单独的程序，只能用公开的部分，也没有 super 可以引用。为了测试而公开它，等于多了一份对外的承诺。私有函数由同一个文件里的单元测试来测。"
+/>
+
+<Quiz
+  type="single"
+  question="优化前采样，find 占 94%，每批 760 微秒。优化后 find 占 61%，每批 107 微秒。怎样描述这次优化？"
+  options={['find 的耗时降到了原来的三分之二', 'find 仍占大头，优化没有效果', '还要再抓一次，占比降到 50% 才算完成', '每批快了约 7 倍，占比不能直接相比']}
+  answer={4}
+  explanation="占比的分母变了。优化前 find 约 715 微秒，优化后约 65 微秒，差了十倍左右。要不要继续改，看总时间够不够快，不看占比。"
+/>
+
 ## 练习
 
-在 `workspace/8.16/` 写出正确的查找、属性检查和可复用的索引。判题检查 7 条要求。
+在 `workspace/8.16/` 写出正确的查找、属性检查和可复用的索引。判题检查 9 条要求。
 
 - 按资料库、文档和版本查出对应的住宿限额
 - 空目录或完整键不存在时返回无结果
 - 完整键重复时按输入顺序采用第一条
 - 属性检查接受等价查找并返回可复现的缺失结果反例
 - 属性检查发现错误使用最后一条重复记录的查找
+- 属性检查试过至少 20 个不同的目录，只在空目录、单条、3 条以上、首尾位置或同名不同库时出错的查找都能发现
 - 线性查找如实报告命中和查无结果时的键比较次数
 - 索引对多次查询保持相同结果并减少大目录的键比较次数
+- 在 65535 条制度里查存在和不存在的键，索引都比逐条扫描至少快 20 倍
 
 <Command step={1} title="开始练习" command="pnpm lesson start 8.16" />
 <Command step={2} title="判题" command="pnpm lesson test 8.16" />
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 8.16" />
 
-判题读取实现返回的 `Lookup.comparisons`。逐条扫描时漏掉累加，返回 0 也可能通过。自己核对时，在每处完整键比较前临时打印一行，只跑一次查询，再把打印的行数与返回的次数对照。参考索引中，二分回调的 `<` 和候选项的 `==` 每执行一次都要计数。核对后移除打印，再测耗时。
+最后一条比的是同一个进程里两种查找的倍数，各量几组、取最快的一组，和电脑快慢无关。判题用的是没有优化的默认构建，前面却说性能结论只看优化构建，这里为什么可以？因为 65535 条里一个要逐条看，一个只看十几条，实测差距在一百倍到几百倍，开不开优化都不会颠倒。几倍以内的差别就不能这样比，像前面的下标循环和迭代器，默认构建给的就是反的。
 
-判题通过后，在练习目录运行 `cargo bench --locked --bench policy_lookup`。记下两种目录规模下查询的最小值、中位数、最大值，另外抄下建索引耗时。用你机器上的数字说明在哪组输入、查多少次的条件下有这样的结果。耗时用于分析优化效果。
+`Lookup.comparisons` 由你的代码自己上报，判题只看这个数大不大，不核对它是不是真的。想核对它准不准，在每处完整键比较前临时打印一行，只跑一次查询，再数打印了几行。参考索引里，二分回调的 `<` 和最后的 `==` 每执行一次都要算。核对完移除打印，再测耗时。
+
+判题通过以后，再做两件不判题的事：
+
+- 在练习目录运行 `cargo bench --locked --bench policy_lookup`，记下两种规模的最小值、中位数、最大值和建索引的耗时，说明查多少次以上建索引才划算。
+- 用 macOS 的话，照「用采样找到最费时的函数」抓两次 `hotspot`，算出你机器上 `Catalog::find` 每批用多少微秒。
 
 ## 小结
 
-- 单元测试把业务期望写成明确的金额。属性检查用一条关系核对许多输入，并留下可重放的反例。
-- 键比较次数能定位重复扫描。建立索引时先验证金额和重复键规则，再比较时间。
-- 用同一组输入、同一编译配置、多轮测量报告耗时。查询速度和构建成本都影响索引的收益。
+- 单元测试能碰私有函数，集成测试和文档测试只能用公开的部分。一起跑才失败的测试，多半共用了文件或全局状态。
+- 属性检查用一条关系核对很多输入。反例要能重放，而且越小越好。
+- 性能结论只看优化构建。默认构建的数字会误导，溢出和 `debug_assert!` 的行为也不同。
+- 先采样找到最宽的函数，再优化，再抓一次。比较前后看总时间，不看占比。
+- 基准要接住结果、预热、跑多轮、报告范围。查询速度和构建成本都影响索引的收益。
 
 ## 延伸阅读
 
 - [Rust Book：编写测试、断言和返回 Result 的测试](https://doc.rust-lang.org/book/ch11-01-writing-tests.html)
-- [Rust 标准库：切片的稳定排序](https://doc.rust-lang.org/std/primitive.slice.html#method.sort_by_key)
+- [Rust Book：测试的组织](https://doc.rust-lang.org/book/ch11-03-test-organization.html)
+- [rustdoc：文档测试的写法和属性](https://doc.rust-lang.org/rustdoc/write-documentation/documentation-tests.html)
+- [Tokio：start_paused 与暂停的时钟](https://docs.rs/tokio/latest/tokio/attr.test.html)
+- [Cargo Book：编译配置和自定义 profile](https://doc.rust-lang.org/cargo/reference/profiles.html)
 - [Rust 标准库：切片的分界位置](https://doc.rust-lang.org/std/primitive.slice.html#method.partition_point)
-- [Cargo Book：cargo bench 与自定义运行入口](https://doc.rust-lang.org/cargo/commands/cargo-bench.html)
 - [Rust 标准库：black_box 在基准中的用法](https://doc.rust-lang.org/std/hint/fn.black_box.html)
+- [proptest：怎样写策略和读失败输出](https://proptest-rs.github.io/proptest/proptest/getting-started.html)
+- [criterion：输出里每个数字的含义](https://criterion-rs.github.io/book/user_guide/command_line_output.html)
+- [samply：安装和使用](https://github.com/mstange/samply)

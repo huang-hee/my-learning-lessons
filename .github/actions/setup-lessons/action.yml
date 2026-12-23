@@ -1,0 +1,37 @@
+name: 准备判题环境
+description: 装好全部课程判题要用的语言工具链、系统依赖，并确认 PostgreSQL 和 Redis 起得来；要在 Ubuntu 26.04 运行器上用
+
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/setup-node-pnpm
+    - uses: ./.github/actions/setup-python-uv
+    - uses: ./.github/actions/setup-rust
+    # 课程和任务执行器共用 Go 工具链。示例只用标准库，没有 go.sum。
+    - uses: actions/setup-go@v6
+      with:
+        go-version: '1.24.x'
+        cache: false
+    # Java 课程固定使用 Temurin 21，并让 Maven 依赖走 Actions 缓存
+    - uses: ./.github/actions/setup-java-maven
+    # 8.18～8.20 的判题不开窗口，但 tauri 在 Linux 上总要链接 GTK 和 WebKitGTK。
+    # 包名见 https://v2.tauri.app/start/prerequisites/ ，它会带上 libgtk-3-dev、libsoup-3.0-dev；清单里其余的包判题用不到
+    - name: 安装 Tauri 的系统依赖
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev
+    # 判题用的 PostgreSQL 和 Redis 不用 services 容器加 TEST_DATABASE_URL / TEST_REDIS_URL，
+    # 而是让 @mll/lesson-kit/services 像在学习者机器上一样自己找：那样 CI 只测到「外部地址」一种来源，
+    # 学习者最常走的「本机程序」和「Docker」两条路径就没人测了。
+    # 运行器镜像（actions/runner-images 的 Ubuntu 清单）自带 PostgreSQL，服务默认不启动，
+    # 程序在 /usr/lib/postgresql/<版本>/bin、不在 PATH 上，正好覆盖这个查找位置；没有 Redis，但有正在运行的 Docker。
+    # 所以 PostgreSQL 走本机程序、Redis 走 Docker：每个判题文件起自己的实例，各片、各课互不影响。
+    # 这里先拉好镜像，并各起一次确认来源可用，免得判题时才发现、或把下载时间算进判题时长
+    - name: 准备 PostgreSQL 和 Redis
+      shell: bash
+      run: |
+        # 拉镜像偶尔因网络或限流失败：隔 15、30 秒重试，最多 3 次
+        for wait in 15 30 0; do docker pull redis:8-alpine && break; [ "$wait" -eq 0 ] && exit 1; sleep "$wait"; done
+        node packages/lesson-kit/src/services/cli.ts postgres --sources local < /dev/null
+        node packages/lesson-kit/src/services/cli.ts redis --sources docker < /dev/null

@@ -1,3 +1,3 @@
-module example.com/storage
+module lesson/10-2-structs-interfaces
 
-go 1.22
+go 1.23

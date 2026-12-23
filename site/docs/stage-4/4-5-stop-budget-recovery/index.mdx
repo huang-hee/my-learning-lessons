@@ -2,10 +2,10 @@
 lesson: '4.5'
 language: python
 goals:
-  - 说清一次运行的次数、金额和总时间分别限制什么
-  - 写出能区分已上报、零用量和缺报的逐次调用账本
-  - 判断暂时失败后哪些调用可重试，哪些要先核对结果
-  - 写出超时或外部取消时能完成清理的异步调度器
+  - 列出一次 Agent 运行的全部停止条件，说清每一种停下之后能不能接着跑
+  - 写出能对得上账的预算：请求之前预留，请求之后按实际用量结算
+  - 判断一次失败该重试、该告诉模型，还是该放弃整个任务
+  - 处理结果不明的写入、等待确认的调用、超时和用户取消
 prerequisites:
   - '4.1'
   - '4.4'
@@ -14,240 +14,659 @@ prerequisites:
 
 ## 为什么需要
 
-模型让 Agent 新建一条差旅草稿。服务端已经保存，回包时连接断开。Agent 以为写入没成功，又调用一次，用户看到两条一样的草稿。把循环改成「最多跑五步」仍会发生这件事。反过来，一次模型请求一直挂着，连第二步都到不了。
+4.4 的循环有步数上限，看起来不会失控了。再想想这几种情况：
 
-接着 4.4 的 Agent 循环，本节给调度器增加三件事。发起前检查限额，逐次记账，失败后按错误类型决定是否重试。练习用本地脚本给模型和工具注入固定用量和故障，每次运行都能复现。
+- 模型每次都要求同一个计算。步数上限设成 50，就真的请求 50 次。
+- 模型服务收下请求，一直不回复。第 1 步都没走完，步数上限用不上。
+- 发邮件的工具把信发出去了，回应丢在路上。程序以为失败，又发了一封。
+- 用户点了「停止」，页面不动了，服务端还在花钱。
 
-<Command title="运行参考答案" command="pnpm lesson demo 4.5" />
+从仓库根目录运行参考答案。如果终端里设置过 `LLM_BASE_URL`，先清掉它：macOS、Linux 用 `unset LLM_BASE_URL`，PowerShell 用 `Remove-Item Env:LLM_BASE_URL`。
 
-```text title="运行输出（节选）"
-③ 写入后连接断开：检查是否多建了草稿
-  停止原因 uncertain_write｜草稿数 1
-  1. 新建草稿 uncertain_write｜无模型用量｜占用 0 微元
-  总占用 0 微元
+```bash
+pnpm lesson demo 4.5
 ```
 
-`uncertain_write` 表示写入结果还需核对。调用方可以按业务操作标识查找草稿，再决定是否需要写入。4.19 会把这类逐次记录用在可复现的评测里。
+```text title="运行输出（demo.py）"
+第 1 幕　模型一直要求同样的计算
+  1. 请求模型 ok（输入 117 输出 30，占用 474 微元）
+  2. calculator ok
+  3. 请求模型 ok（输入 129 输出 30，占用 498 微元）
+  4. calculator ok
+  5. 请求模型 ok（输入 141 输出 30，占用 522 微元）
+  6. calculator ok
+  停下的原因：repeated
+
+第 2 幕　被限流，服务端要求等 1 秒
+  1. 请求模型 transient（没有上报用量，占用 11202 微元）
+  2. 请求模型 failed（没有上报用量，占用 11202 微元）
+  停下的原因：failed，错误码 llm_rate_limited
+
+第 3 幕　模型一直不回复，总时限 0.5 秒
+  1. 请求模型 started（没有上报用量，占用 11190 微元）
+  停下的原因：timeout
+
+第 4 幕　服务端报错，重试之后还是报错
+  1. 请求模型 transient（没有上报用量，占用 11206 微元）
+  2. 请求模型 failed（没有上报用量，占用 11206 微元）
+  停下的原因：failed，错误码 llm_error
+```
+
+每一幕都停了，并且说清了原因。上面的每一行是一次实际发出的请求或工具执行，叫**账本**。费用的单位是微元，1 元等于 100 万微元。
+
+这节课把 4.4 的循环改成异步，给它加上预算、重试、确认、超时和取消。停下来不等于作废：大多数情况下，处理好原因，可以从停下的地方接着跑。
+
+<Note>后面的示例都在课程目录 `lessons/stage-4/4-5-stop-budget-recovery` 下运行，命令是 `uv run python examples/<文件名>.py`。它们只请求本机的模拟模型，或者完全不联网。</Note>
 
 ## 原理
 
-### 发起前先看三条线
+### 状态放在循环外面
 
-一次尝试指实际发起一次模型请求或执行一次工具。重试同一个动作也是一次新的尝试。
+4.4 的 `run_agent` 结束时返回历史。如果它没能正常结束呢？用户取消时，协程被中途打断，没有返回值，局部变量里的历史、花掉的钱、发出去的邮件都没了记录。
 
-| 限额 | 检查 |
-| --- | --- |
-| 次数 | 已发起的次数是否达到上限，每次重试也占一步 |
-| 金额 | 已占用金额加上本次预留，是否超过总预算 |
-| 总时间 | 到达截止点就停止发起，等待也受剩余时间限制 |
+所以这节课把状态放在一个 `Run` 对象里，由调用方拿着，循环只负责更新它：
 
-预留是发起之前为调用留在预算里的钱。第 ② 幕的预算是 24 微元。第一笔预留 16 微元，最终上报用量折算为 12 微元。余额还剩 12 微元，下一笔要预留 16 微元，所以调度器停在发起前。
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/state.py" region="run"
+```
+
+用 React 来类比：4.4 是局部变量，组件卸载就没了；这里是提升到外面的 state，谁打断都不影响。`run_agent(run, model, desk, limits)` 从 `run` 现在的样子往下跑。停下之后再调用一次，就是**续跑**，不需要另一个函数。
+
+`start_run(prompt)` 新建一个 `Run`。用户在同一个对话里提下一个问题时，把上次的历史带上：`start_run(prompt, history=run.messages)`。这是一次新任务，步数和费用从零开始算。
+
+同一个 `Run` 同时只能有一个 `run_agent` 在跑。用户连点两下「继续」，就会有两个循环改同一份状态，请求和费用都变成两份。正式项目在开始之前先用一条带条件的更新把这条记录改成 `running`，改到 0 行说明别人正在跑，就不要再跑。这就是 [2.10](/stage-2/2-10-transactions-indexes/) 的乐观锁。
+
+正式项目里，`Run` 要存进数据库，进程重启之后才能接着跑。存的内容和存的时机，这里已经分好了。[3.18](/stage-3/3-18-agent-core-python/) 存的是任务、步骤和事件，思路相同。
+
+### 十三种状态，每一种都能触发
+
+| `status` | 停下的原因 | 接着跑之前要做什么 |
+| --- | --- | --- |
+| `completed` | 模型说完了 | 不用接着跑 |
+| `refused` | 模型拒绝，或被过滤 | 换个问法，开始新任务。拒绝的原文在 `run.dropped` 里 |
+| `incomplete` | 回复没写完 | 调高输出上限 |
+| `step_limit` | 请求次数用完 | 放宽步数，或者收尾 |
+| `budget` | 剩下的钱不够下一次请求 | 加预算，或者收尾 |
+| `timeout` | 总时间到了 | 直接接着跑 |
+| `cancelled` | 用户取消 | 用户想继续时接着跑 |
+| `failed` | 请求失败，不该重试或重试用完 | 看错误码，修好原因 |
+| `repeated` | 连续几轮的调用和结果都一样 | 往历史末尾追加一条用户消息，换个说法或补充信息 |
+| `tool_failures` | 连续几轮工具全部失败 | 先看工具出了什么问题 |
+| `waiting_approval` | 有调用在等用户确认 | 用 `decide` 记下用户的决定 |
+| `uncertain_write` | 写入发出去了，没有回应 | 人工核对，用 `settle` 补上结果。认幂等键的可以直接接着跑 |
+
+第十三个是 `running`，正在跑。`completed`、`refused`、`incomplete`、`step_limit` 和 `failed` 是 4.4 已有的，名字没变。`stops` 把每一种都触发一次，再放宽限制接着跑：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/stops.py" region="cases"
+```
+
+```text title="运行输出（examples/stops.py）"
+模型说完了：completed，历史合法，放宽后再跑：completed
+模型拒绝回答：refused，历史合法，放宽后再跑：refused
+回复被截断：incomplete，历史合法，放宽后再跑：completed
+步数用完：step_limit，历史合法，放宽后再跑：completed
+预算用完：budget，历史合法，放宽后再跑：completed
+总时限到了：timeout，历史合法，放宽后再跑：completed
+连续同样的调用：repeated，历史合法，放宽后再跑：completed
+工具连续失败：tool_failures，历史合法，放宽后再跑：completed
+模型服务报错：failed，历史合法，放宽后再跑：failed
+要用户确认：waiting_approval，历史合法，放宽后再跑：completed
+写入没有回应：uncertain_write，历史合法，放宽后再跑：completed
+用户取消：cancelled，历史合法，再跑：completed
+```
+
+有两行接着跑还是停在原处：拒绝和服务报错。放宽限制没有用，因为原因还在。
+
+「连续同样的调用」能走完，是因为示例在接着跑之前追加了一条用户消息：「不用再算了，直接说结果」。直接接着跑，模型看到的历史没有变，多半还会提出同样的调用，再次停在 `repeated`。追加之前先看 `run.pending` 是不是 `None`，有调用还没收齐结果时不能往历史里加东西。
+
+不论停在哪里，历史都是合法的。4.4 的第一条规矩在这里更难守，因为一批工具可能执行到一半就停下。办法是**没收齐结果的回复先不写进历史**，放在 `pending` 里：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/state.py" region="pending"
+```
+
+三个调用完成了两个，这两个的结果记在 `results`。接着跑时只做剩下的一个，三个都齐了，才把回复和三条结果一起追加进 `messages`。
 
 <Figure
-  name="stage-4/4-5-stop-budget-recovery/call-budget"
-  alt="流程依次经过检查预算、发起一次调用、记账和选择下一步。检查次数、预留金额和剩余时间，有一项不够就拒绝发起。继续或重试都返回检查预算，结束时保留已有账本。"
-  caption="图 1　每次调用前先检查，重试也从这个入口走"
+  name="stage-4/4-5-stop-budget-recovery/stop-checks"
+  alt="一圈循环分五步，右边是从这一步停下时的状态。请求之前检查 step_limit 和 budget。请求模型可能 failed。判断回复得到 completed、refused 或 incomplete。执行工具时可能 waiting_approval 或 uncertain_write，结果先放在 pending。整批写进历史后检查 repeated 和 tool_failures，再回到请求之前。timeout 和 cancelled 在任何一步都可能发生。"
+  caption="图 1　每个停止条件在循环里的位置"
 />
 
-### 一次尝试一笔账
+存进数据库、给别的系统看时，不需要这么细。[1.9](/stage-1/1-9-run-state-machine/) 和 3.18 的任务状态只有六种，可以这样对应：
 
-沿用 4.1 的教学费率，输入每百万 token 2 元，输出每百万 token 8 元。1 元等于 100 万微元，所以每个输入 token 是 2 微元，每个输出 token 是 8 微元。全程用整数，最后展示时再换单位。
+| 1.9、3.18 的状态 | 这节课的 `status` |
+| --- | --- |
+| `running` | `running` |
+| `waiting_approval` | `waiting_approval`、`uncertain_write`，都在等人 |
+| `completed` | `completed` |
+| `cancelled` | `cancelled` |
+| `failed`，再带一个错误码 | 其他几种。`step_limit` 对应 `max_steps_exceeded` |
 
-```text title="运行输出（节选）"
-① 预算 100 微元：模型出错一次，重试后成功
-  停止原因 completed
-  1. 草拟说明 transient｜输入 7 / 输出 1｜占用 22 微元
-  2. 草拟说明 ok｜未上报｜占用 30 微元
-  3. 复核措辞 ok｜输入 0 / 输出 0｜占用 0 微元
-  总占用 52 微元
+`queued` 是排队等着开始，这节课没有队列。
+
+### 预算：先预留，再结算
+
+每次请求的费用要等回复来了才知道，等知道了钱已经花了。所以请求之前先按最坏情况**预留**：输入估一个数，输出按上限算。剩下的钱不够预留，就不发。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/state.py" region="reserve"
 ```
 
-- 第一笔失败也有用量，算 `7 × 2 + 1 × 8 = 22` 微元。
-- 第二笔成功，但没有收到用量。账本记 `None`，预算继续占用预留的 30 微元。
-- 第三笔明确上报两个零，占用 0 微元。
+费率沿用 [4.1](/stage-4/4-1-llm-api-basics/) 的教学数字：输入每百万 token 2 元，输出 8 元，也就是每个 token 2 微元和 8 微元。回复来了，再按 `usage` 里的实际数字结算，多预留的退回去：
 
-三笔合计占用 52 微元，其中能按用量确定的金额为 22 微元。只读和写入工具在本节没有模型费用，预留为 0。
-
-如果实际用量比预留高，先记下真实值，再检查总预算是否已经超额。此时可以拦住后续调用，当前费用已经发生。接入真实模型时，可用输入的已知上界和模型的输出上限来做预留，并按实际账单核对缺报项。
-
-### 暂时失败要先判断操作效果
-
-调用器负责把已知的调用失败转成 `CallFailed`。其中 `transient=True` 表示故障可能随时间消失。模型请求和只读工具可以在剩余限额内再试。重试成功也要保留第一笔失败，两次请求都可能产生成本。遇到无效参数等明确失败，重送相同输入通常只会得到相同的错误，本节直接返回 `failed`。
-
-写入的回包断了，服务端仍可能已经保存。示例里的 `drafts.append` 已发生，异常只说明调用方没收到正常响应。这里返回 `uncertain_write`。实际服务可先查询核对，也可以参考 [3.18](/stage-3/3-18-agent-core-python/) 的幂等请求。幂等表示用同一操作身份重复提交时，业务效果仍只发生一次。服务端也要识别并记住这个身份。
-
-本节的替身立刻返回错误。接真实服务时，重试前的等候也计入运行的总时间。
-
-### 超时和外部取消走不同路径
-
-[3.9](/stage-3/3-9-asyncio/) 用 `asyncio.timeout` 限制一段异步等待。它会在等待过久时取消内部工作，在离开超时块时抛出 `TimeoutError`。这里用 `monotonic()` 算一次截止点。单调时钟用来计算经过时间，不受电脑系统时间手动调整的影响。每次调用使用剩余时间，结束后也再读一次时钟。判题可注入假时钟，一步推进到截止时间。
-
-调用方执行 `task.cancel()` 时，取消沿 `await` 传进调用器。调用器的 `finally` 先收尾，调度器接着记 `cancelled`，继续抛出 `CancelledError`。调用器负责关闭自己开的流或连接，等待自己负责的子任务。
-
-写入发出后，遇到回包断开、等待超时或外部取消，服务端都可能已经保存了草稿。调用方可以从账本中找出 `row.call.kind` 为 `write` 的记录，先核对业务结果，再决定是否重新写入。
-
-```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/demo.py" region="waiting"
+```text title="运行输出（examples/costs.py）"
+请求模型：预留 11318 微元；输入 166，输出 24，实际 524 微元
+get_weather：没有模型费用
+请求模型：预留 11916 微元；输入 202，输出 2，实际 420 微元
+合计 0.000944 元
 ```
 
-```text title="运行输出（节选）"
-④ 等待中的模型调用耗尽总时间
-  调用器已清理
-  停止原因 timeout
-  1. 等模型 timeout｜未上报｜占用 17 微元
-  总占用 17 微元
-⑤ 调用方发出取消
-  调用器已清理
-  调用方收到 CancelledError
-  1. 等模型 cancelled｜未上报｜占用 17 微元
-  总占用 17 微元
+预留是实际的二十多倍，大头是输出上限 1000 个 token 对应的 8000 微元。所以输出上限不要随手写成很大的数，它决定了预算快用完时能不能再请求一次。
+
+关于这两个数，有几点要知道：
+
+- 输入按字符数估，通常比真实的 token 数多，但不保证。发送之前就想知道准数，可以用服务商的计数接口，[4.6](/stage-4/4-6-context-engineering/) 会讲。
+- 工具定义也算输入，所以 `reserve` 把它们算进去了。
+- 推理模型思考用掉的 token 算在输出里，也受输出上限约束，见 [Chat Completions 参考](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)里 `max_completion_tokens` 的说明。
+
+请求失败时通常没有 `usage`。没有上报和上报了 0 是两回事：前者不知道花了多少，就继续占着预留的钱。失败的请求会不会收费，**未确认**：[OpenAI](https://developers.openai.com/api/docs/guides/error-codes) 和 [Anthropic](https://platform.claude.com/docs/en/api/errors) 的错误说明都没有写。占着是保守的做法，事后以账单为准。
+
+账本每一行在发起之前就写好，状态是 `started`，有了结果再改：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/state.py" region="attempt"
 ```
+
+先写再做，被打断时那一行还在。第 3 幕的 `started` 就是这样来的：请求发出去了，没有等到下文。
+
+预算只在发起之前检查。最后一次请求花超了，但答复已经收到，结果仍然是 `completed`。钱退不回来，再把答复扔掉没有意义。
+
+这里管的是一次任务。一个用户一天能花多少、整个产品一天能花多少，是另外两层。它们要跨任务累加，通常记在数据库里，在开始任务之前检查。
+
+### 出错之后有三条路
+
+| 办法 | 什么时候用 | 例子 |
+| --- | --- | --- |
+| 重试这一步 | 原因会自己消失，重复一次没有害处 | 连接断开，限流，服务端 5xx |
+| 告诉模型，让它换个办法 | 工具明确说了不行，换个参数或工具可能就行 | 城市名写错，文件不存在 |
+| 整个任务放弃 | 再试也一样，模型也帮不上忙 | 密钥不对，额度用完，请求格式错 |
+
+`recoveries` 把三条路各走一次：
+
+```text title="运行输出（examples/recoveries.py）"
+重试这一步：天气服务断了一次
+  [2] assistant 调用 get_weather {"city":"上海"} (call_1)
+  [3] tool      call_1 → {"city": "上海", "weather": "22 度，多云"}
+  [4] assistant 上海 22 度，多云。
+  1. 请求模型 ok 没有上报用量，占用 11154 微元
+  2. get_weather transient
+  3. get_weather ok
+  4. 请求模型 ok 没有上报用量，占用 11690 微元
+  停下的原因：completed，一共占用 22844 微元
+  历史：合法
+告诉模型：城市名写错了
+  [2] assistant 调用 get_weather {"city":"上海市"} (call_1)
+  [3] tool      call_1 → {"error": {"code": "weather_unavailable", "message": "没有上海市的…（共 66 字）
+  [4] assistant 调用 get_weather {"city":"上海"} (call_1)
+  [5] tool      call_1 → {"city": "上海", "weather": "22 度，多云"}
+  [6] assistant 上海 22 度，多云。
+  1. 请求模型 ok 没有上报用量，占用 11154 微元
+  2. get_weather failed
+  3. 请求模型 ok 没有上报用量，占用 11756 微元
+  4. get_weather ok
+  5. 请求模型 ok 没有上报用量，占用 12292 微元
+  停下的原因：completed，一共占用 35202 微元
+  历史：合法
+整个任务放弃：密钥不对
+  1. 请求模型 failed 没有上报用量，占用 11154 微元
+  停下的原因：failed，错误码 llm_error，一共占用 11154 微元
+  历史：合法
+```
+
+第一种，模型不知道中间断过一次，历史里只有成功的结果。第二种，错误成了一条结果，模型读到「没有上海市的天气」，把参数改成了「上海」。第三种只请求了一次。
+
+走错路的代价很具体。该告诉模型的拿去重试，同样的错误参数再查三遍，还是失败。该放弃的拿去重试，用户多等几十秒，看到同一个报错。
+
+<Figure
+  name="stage-4/4-5-stop-budget-recovery/recover-decision"
+  alt="决策图。模型请求失败时，先问是不是临时错误，不是就放弃整个任务，状态为 failed；是的话再问还等不等得起，等不起也放弃，等得起就重试这一步。工具失败时，先问有没有收到结果，明确失败就告诉模型；没有回应再问重复执行有没有害，无害就重试这一步，有害就停下核对，状态为 uncertain_write。重试用完还是不行：模型请求就放弃整个任务，只读的工具告诉模型查不到，认幂等键的写入停下核对。"
+  caption="图 2　工具失败要多问一句：重复一次有没有害"
+/>
+
+### 哪些错误值得重试，等多久
+
+只重试明确列出来的临时错误，其他一律不重试。反过来写，「除了 401 都重试」，总会漏掉几种，每漏一种都是白等。
+
+| 情况 | 重试吗 | 原因 |
+| --- | --- | --- |
+| 400、422 | 不 | 请求本身有问题，再发还是一样 |
+| 400，提示超过上下文长度 | 不能原样重试 | 先裁剪历史，见 4.6 |
+| 401、403 | 不 | 密钥或权限不对 |
+| 404 | 不 | 模型名或地址写错了 |
+| 429，请求太快 | 重试 | 等一会儿就好 |
+| 429，额度或余额用完 | 不 | 要去充值或调整额度 |
+| 408、500、503、529 | 重试 | 服务端暂时有问题 |
+| 连不上、断开、超时 | 重试 | 没有收到任何回应 |
+
+**同样是 429，有两种意思。** OpenAI 的[错误码说明](https://developers.openai.com/api/docs/guides/error-codes)写明，余额和额度类的错误重试也恢复不了。Anthropic 达到月度上限时也返回 429，[没有 `retry-after`，重试会一直失败](https://platform.claude.com/docs/en/api/rate-limits#reaching-your-spend-cap)。只看状态码分不出来，要看响应体，而且两家写的位置不一样：
+
+| 服务 | 额度用完时，响应体里的标志 |
+| --- | --- |
+| OpenAI | `error.code` 或 `error.type`，例如 `insufficient_quota` |
+| Anthropic | `error.type` 仍是 `rate_limit_error`，和请求太快时一样。要看 `error.details.error_code`，值是 `enforced_spend_limit_reached` |
+
+Anthropic 还有一种：你在后台自己设的消费上限，用完时[返回的是 400](https://platform.claude.com/docs/en/api/rate-limits#setting-your-own-spend-limit)。400 本来就不重试，不用另外处理。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/chat.py" region="translate"
+```
+
+`QUOTA_CODES` 列的是这两家文档里的名字，以后可能增加。用别的服务，要查它自己的文档再补。漏掉一个的后果是多重试两次，不会一直试下去。
+
+**等多久。** 服务端用 `Retry-After` 说了多久，就等多久，这是最准的。没说的话用指数退避：0.5 秒、1 秒、2 秒，每次翻倍。再加上随机抖动，否则一千个客户端同时被限流，会在同一刻一起回来，再次被限流。[1.5](/stage-1/1-5-websocket-reconnect/) 的断线重连用的是同样的办法。
+
+**等不等得起。** 服务端说等 60 秒，任务只剩 10 秒，就不要等了，马上告诉用户。等到第 10 秒再报超时，用户白等了 10 秒，还看不到真正的原因。步数或预算不够再请求一次时也一样，马上停。
+
+停下时 `status` 是 `step_limit`，真正的原因是限流。所以每次请求失败，都把错误留在 `run.error` 里，请求成功才清掉。给用户的说明先看它，再看 `status`。
+
+```text title="运行输出（examples/retry_waits.py）"
+请求写错了（400，llm_error）：不重试、不重试、不重试、不重试
+密钥不对（401，llm_error）：不重试、不重试、不重试、不重试
+限流（429，llm_rate_limited）：0.28 秒、0.92 秒、1.76 秒、不重试
+限流，说了等 4 秒（429，llm_rate_limited）：4.00 秒、4.00 秒、4.00 秒、不重试
+额度用完（429，llm_quota_exhausted）：不重试、不重试、不重试、不重试
+月度上限到了（429，llm_quota_exhausted）：不重试、不重试、不重试、不重试
+服务端出错（503，llm_error）：0.31 秒、0.75 秒、1.45 秒、不重试
+```
+
+每行四个数，是第 1 到第 4 次失败之后的决定，重试上限是 3。
+
+### 只留一层重试
+
+官方 SDK 自己会重试。OpenAI 和 Anthropic 的 Python SDK 默认都是最多两次，包括连接错误、超时、408、409、429 和 5xx，见 [OpenAI 的说明](https://github.com/openai/openai-python#retries)和 [Anthropic 的说明](https://platform.claude.com/docs/en/api/errors#retries)。循环外面再重试两次，就成了三乘三：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/sdk_retries.py" region="multiply"
+```
+
+```text title="运行输出（examples/sdk_retries.py）"
+循环重试 2 次，SDK 重试 2 次：账本 3 行，实际发出 9 次请求
+循环重试 2 次，SDK 重试 0 次：账本 3 行，实际发出 3 次请求
+```
+
+账本只看到 3 次，实际发出 9 次。预算、步数、等待时间全都不准了。两层里关掉一层：
+
+- 循环要记账、要控制总时间，就由循环重试。创建 SDK 客户端时写 `max_retries=0`。
+- 只是偶尔请求一次，没有循环，就用 SDK 自带的，不要自己写。
+
+自己重试时，还可以看响应头 `x-should-retry`。两家的文档都写了，它是 `false` 就不要重试。练习里没有加，正式项目可以放进 `is_transient`。
+
+### 写入没收到回应，不能当作失败
+
+查天气断线，再查一次没有坏处。发邮件断线，情况不一样。连接断在哪一刻，你看不出来：
+
+| 断在什么时候 | 你看到的 | 邮件 |
+| --- | --- | --- |
+| 请求还没送到 | 连接断开 | 没发 |
+| 对方发完了，回应还在路上 | 连接断开 | 已经发了 |
+
+两种现象完全一样。所以没收到回应的写入，结果是「不知道」，不是「失败」。工具的接口也要把这两种分开：明确的失败，返回带 `error` 的结果；没收到回应，抛 `ToolInterrupted`。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/desk.py" region="tool"
+```
+
+不知道的时候怎么办，看对方认不认**幂等键**。[2.13](/stage-2/2-13-job-queue-idempotency/) 讲过它：每次操作带一个唯一的键，对方见过这个键，就不再执行第二遍，直接返回上次的结果。有了它，重复就没有害处，可以重试。
+
+- 键必须在重试时保持不变。每次重试都生成一个新的，等于没有。
+- 键不能只用调用 ID。有的服务每次任务都从 `call_1` 开始编号，第二个任务的草稿会被当成重复的，悄悄丢掉。这里用任务 ID、历史的长度和调用 ID 拼起来，同一次任务里重复的编号也不会撞上。
+- 键管用的前提是对方支持。发邮件、发短信的接口很多不支持，要查文档。
+
+`lost_reply` 让两个工具都「执行了，回应丢了」：
+
+```text title="运行输出（examples/lost_reply.py）"
+save_draft，对方认幂等键
+  1. 请求模型 ok 没有上报用量，占用 11150 微元
+  2. save_draft uncertain_write
+  3. save_draft ok
+  4. 请求模型 ok 没有上报用量，占用 11634 微元
+  停下的原因：completed，一共占用 22784 微元
+  历史：合法
+  实际有 1 份草稿，0 封邮件
+send_email，没有幂等键
+  1. 请求模型 ok 没有上报用量，占用 11150 微元
+  2. send_email uncertain_write
+  停下的原因：uncertain_write，一共占用 11150 微元
+  历史：合法
+  实际有 0 份草稿，1 封邮件
+  没核对就接着跑：uncertain_write，仍是 1 封邮件
+  核对之后接着跑：completed，仍是 1 封邮件
+```
+
+草稿自动重试，只有一份。邮件停在 `uncertain_write`，等人去发件箱看一眼，用 `settle` 补上查到的结果。没有核对就接着跑，仍然停在这里，不会再发。
+
+核对的结论有两种。发出去了，补 `{"sent": True}`。没有发出去，补一条错误：`settle(run, call_id, tool_error("not_sent", "这封邮件没有发出去"))`。模型读到它，可以再发一次，这回是一个新的调用。不要为了重发而去改 `pending.unsure`。
+
+认幂等键的写入，重试用完还是没有回应，也停在 `uncertain_write`。它不用人工核对，稍后直接再跑一次，会用同一个键接着试。
+
+连接断开不是唯一的情况。超时和用户取消打断的写入，结果也是不知道。所以要**在发出之前**就把调用 ID 记进 `pending.unsure`，收到结果再拿掉。如果等出错时再记，就得保证每一条出错的路都记了。
+
+### 要用户确认的调用，先停下来
+
+有的动作不管技术上能不能重试，都要用户先点头。`Tool` 上的两个属性，回答的是两个问题：
+
+| 属性 | 它管什么 | 它不管什么 |
+| --- | --- | --- |
+| `needs_approval` | 执行之前要不要用户同意。同意之前一律不执行 | 没收到回应时能不能重试 |
+| `kind`、`idempotent` | 没收到回应时能不能重试。别的调用在等确认时，能不能先做 | 要不要用户同意 |
+
+**只读不等于不用确认。**查同事的工资什么也没有改，但结果一旦进了历史，模型就看到了，还可能写进答复。用户拒绝时再把结果藏起来已经晚了，请求也已经发出去了。所以 `get_salary` 是 `Tool("read", needs_approval=True)`，它和发公告一样要等。
+
+模型一次提出四个调用，中间两个要确认：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/approval.py" region="approval"
+```
+
+```text title="运行输出（examples/approval.py）"
+waiting_approval：在等 2 个调用，执行过的工具：get_weather
+  历史还是 2 条，公告 0 条
+completed：公告 1 条，执行过的工具：get_weather、publish_notice、save_draft
+  [3] tool      call_mock_1_0 → {"city": "上海", "weather": "22 度，多云"}
+  [4] tool      call_mock_1_1 → {"error": {"code": "tool_rejected", "message": "用户没有同意，这一步没有…（共 66 字）
+  [5] tool      call_mock_1_2 → {"published": true}
+  [6] tool      call_mock_1_3 → {"saved": true}
+  [7] assistant 完成
+```
+
+- 等待时，协程已经结束，没有东西挂在那里。用户可能明天才点，不能让一个连接等一天。
+- 不用确认的只读调用先做掉，结果留在 `pending` 里。确认之后不重做。
+- 要确认的调用都没有执行，查工资也一样。
+- 不用确认的写入也先不执行。它可能和要确认的那个有关：草稿写着「公告已发」，公告却可能被拒绝。
+- 用户拒绝，也要给模型一条结果：「用户没有同意，这一步没有执行」。否则历史不合法，模型也不知道发生了什么。
+- `run.messages` 在等待期间没有变，这时打开历史页面，看到的是上一轮的样子。
+
+确认卡片上该显示什么，怎样防止确认的内容被偷换，见 [4.18](/stage-4/4-18-agent-security/)。
+
+### 原地打转
+
+每轮把所有调用和结果拼成一个字符串，当作这一轮的指纹。最近三轮的指纹都一样，就停下来，状态是 `repeated`。
+
+要连结果一起比。查询一个导出任务的进度，调用每次都一样，结果从 10% 变到 90%，这是有进展的。只比调用，会把它误停。结果也一直不变的轮询，比如三次都是「排队中」，会被停下，这类工具应该自己等到有变化再返回，不要让模型一遍遍问。
+
+另一种是参数每次都换，但全部失败，例如猜了三个不存在的文件名。指纹不同，要另外数：连续三轮所有调用都失败，状态是 `tool_failures`。中间成功过一次就重新数。
+
+两个数都不要设成 1。模型写错一次参数，看到错误再改对，是正常的过程。
+
+### 总时限和取消
+
+单次请求有时限，不等于整个任务有时限。每次请求 30 秒，每次执行工具也是 30 秒，走十步就是十分钟，每一次都没有超时。所以要在最外面设一个**总时限**，请求、重试前的等待、执行工具，都算在里面。单次请求的时限仍然要有，它让一次卡住的请求早点失败，留出时间重试。`chat_model` 的 `request_seconds` 就是它。
+
+等用户确认的时间不算，因为那时循环已经停了。接着跑时重新计时。步数和费用不同，它们从账本里数，接着跑也继续累加。
+
+[3.9](/stage-3/3-9-asyncio/) 讲过，`asyncio.timeout` 到点时，会在里面正在等的地方抛出 `CancelledError`，再在边界上换成 `TimeoutError`。用户取消也是抛 `CancelledError`。两者在里面看是一样的，要在边界上区分：
+
+- 到了边界是 `TimeoutError`，而且 `timer.expired()` 为真，是自己的时限到了，记 `timeout`，正常返回。
+- `TimeoutError` 但没有到点，是里面别的代码抛出来的，说明漏了一处转换，照常抛出去。
+- `CancelledError`，是外面要求停止。记 `cancelled`，然后**必须再抛出去**。
+
+不再抛出去，外面等着的人会以为任务正常结束了。`TaskGroup`、Web 框架的断开处理，都靠这个异常判断。
+
+`except Exception` 接不住 `CancelledError`，它继承自 `BaseException`。这是故意的，不要用 `except BaseException` 或者光秃秃的 `except:` 把它接住又不抛。
+
+### 换一套工具，或者少发几条消息
+
+执行工具的代码已经是参数了：`desk` 可以是任何有 `tools` 和 `call` 的对象。另外两个可选参数，不传时行为不变：
+
+| 参数 | 什么时候用 |
+| --- | --- |
+| `definitions`，返回工具定义列表的函数 | 这次任务用的不是默认的六个工具。`chat_model(…, definitions=…)` 决定发出去什么，`run_agent(…, definitions=…)` 决定预留怎么算，两处传同一个 |
+| `prepare`，收下 `run`、返回要发的消息 | 请求之前要压缩历史，或者临时加一段状态。预留按它返回的消息算，`run.messages` 不变 |
+
+`prepare` 在每次请求模型之前调用一次，这时上一批工具的结果已经收齐。4.6 用它接上压缩。
 
 ## 动手写
 
-<Command step={1} title="复制起始代码" command="pnpm lesson start 4.5" />
+从仓库根目录运行 `pnpm lesson start 4.5`。四步都只改 `workspace/4.5/agent.py`。其他文件是写好的：
 
-改 `workspace/4.5/scheduler.py`，示例的 `demo.py` 已经给好。每次运行都由调用方传一个新的空 `ledger`、非负的限额和两个函数。`plan` 根据账本返回下一条 `Call`，返回 `None` 时结束。`invoke` 接到 `Call`，返回 `Reply` 或抛出约定的 `CallFailed`。调用器传进来的 token 数和预留金额均为非负整数。`plan` 只做快速的本地决策，需要等待的 I/O 都放进 `invoke`。
-
-### 第 1 步　用次数和金额阻止下一次发起
-
-找到 `scheduler.py` 的 `run`，把整个函数换成下面的实现。`ledger` 每多一行，就代表发起了一次。累计占用加本次预留等于封顶值时，可以发起这一笔。成功后再根据返回值决定下一步。最后一次正好用完次数也可以正常结束。
-
-```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step1/scheduler.py" region="run"
-```
-
-这一步先沿用起始代码的 `perform`、`charged` 和 `retry_allowed`。它们暂时只记成功、把缺报计为零，并关闭重试。下一步补齐这三处。
-
-### 第 2 步　记下失败与缺报，按条件重试
-
-替换 `charged` 和 `retry_allowed`。`row.usage is None` 只匹配没有上报，`Usage(0, 0)` 会走下面的计算。`used` 是当前动作已经用掉的重试次数，初次调用前为 0。重试仍然从 `run` 的循环头走起。
-
-```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/scheduler.py" region="charge"
-```
-
-```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/scheduler.py" region="retry"
-```
-
-把 `perform` 整个替换为下面的版本。已知失败也要入账。暂时写入错误单独标为 `uncertain_write`，这一行里的调用信息可以用于后续核对。
-
-```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/scheduler.py" region="perform"
-```
-
-### 第 3 步　只给剩余时间，清理后传出取消
-
-在 `scheduler.py` 顶部添加 `import asyncio`。再替换 `perform`。`timer.expired()` 用于区分调度器的超时和调用器自己抛出的普通 `TimeoutError`。调用器可以按前面的约定把已知网络错误包装为 `CallFailed`。取消分支写下这一行后，用裸 `raise` 把同一个异常传回等待任务的调用方。
-
-```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/scheduler.py" region="perform"
-```
-
-再替换 `run`。`deadline` 只在进入时算一次。`perform` 得到的是剩余秒数，等待完成后再次判断截止。同一个动作的重试也共享这一期限。
-
-```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/scheduler.py" region="run"
-```
-
-每步改完，在仓库根目录执行以下命令。
-
-```bash
-pnpm lesson test 4.5
-```
-
-| 进度 | 满足要求 |
+| 文件 | 里面有什么 |
 | --- | --- |
-| 起始代码 | 0 / 9 |
-| 第 1 步 | 3 / 9 |
-| 第 2 步 | 7 / 9 |
-| 第 3 步 | 9 / 9 |
+| `chat.py` | 异步的模型客户端，`ModelError`，4.4 写过的 `judge_reply` |
+| `desk.py` | 六个工具和它们背后的假服务，能指定哪一次出故障 |
+| `state.py` | `Limits`、`Attempt`、`Pending`、`Run`，还有 `reserve`、`decide`、`settle` |
+| `history.py` | 4.4 的 `print_history` 和 `find_problem` |
 
-<Command step={2} title="查看自己的运行效果" command="pnpm lesson demo 4.5 --mine" />
+先读一遍 `state.py`，尤其是 `Limits`：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/state.py" region="limits"
+```
+
+### 第 1 步：算钱，判断要不要重试
+
+先把文件开头 `region imports` 里的导入换成最终的样子，后面几步就不用再动它。没用到的名字先放着：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/agent.py" region="imports"
+```
+
+然后写三个不需要等待的小函数。替换 `charged`，没有上报和上报了 0 要分开，所以判断的是 `is None`：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step1/agent.py" region="charged"
+```
+
+替换 `is_transient`。`status` 为 `None` 表示连响应都没收到：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step1/agent.py" region="transient"
+```
+
+替换 `backoff` 和 `retry_delay`。`used` 是已经重试过几次，第一次失败时是 0：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step1/agent.py" region="delay"
+```
+
+运行 `pnpm lesson test 4.5`，满足 1/12 条。判题不会真的等，它把事件循环的时钟拨快。
+
+### 第 2 步：请求模型，记账
+
+`call_model` 是「请求一次」加上所有检查。先自己写，顺序是：
+
+1. 算预留，检查步数和预算。不够就返回停下的原因。
+2. 先记一行账，再请求。
+3. 成功：把状态和用量填进那一行，返回回复。
+4. 抛出 `ModelError`：把错误留在 `run.error`，问 `retry_delay` 要不要等。不要就返回 `"failed"`，要就等完回到第 1 步。
+
+重试要回到第 1 步，不能只重复第 2 步。每次重试都要花钱、占步数。
+
+第 1 步的检查单独写成 `check_limits`。步数数的是账本里的模型请求，预算是已经占用的加上这次预留，正好等于上限可以发：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/agent.py" region="check-limits"
+```
+
+等待之前也问它一次。已经没有下一次了，就不用等，下一圈开头会返回原因：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/agent.py" region="call-model"
+```
+
+用的是参数 `messages`，不是 `run.messages`。发出去什么，就按什么算预留。
+
+返回值有两种：一条回复，或者一个停下的原因。原因是字符串，回复是字典，调用方用 `isinstance` 区分，和 TypeScript 的联合类型收窄一样。
+
+再写 `advance`，它就是 4.4 的循环主体。区别是带调用的回复先放进 `run.pending`，下一圈开头再处理。这样接着跑时，也是从处理 `pending` 开始，不用写两份代码：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step2/agent.py" region="advance"
+```
+
+现在 `finish_tools` 还没有写，遇到调用会返回 `"failed"`。运行 `pnpm lesson test 4.5`，满足 4/12 条。
+
+### 第 3 步：执行工具，发现没有进展
+
+`call_tool` 执行一个调用。返回 `True` 表示有结果了，`False` 表示写入的结果不明：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step3/agent.py" region="call-tool"
+```
+
+- `repeatable` 是整个函数的关键：未知的工具、只读的、认幂等键的，才可以重复。其他只有一次机会。
+- 只读工具重试用完，仍然是一条结果，告诉模型工具不可用。写入重试用完，不能这样写，因为不知道到底做了没有。
+- 这里不接其他异常。没预料到的错误带着堆栈抛出去，账本那一行停在 `started`，`unsure` 里也还留着，接着跑不会重发。
+
+`finish_tools` 收齐一批调用。它要应付第一次执行和接着跑两种情况，所以先算出还有谁在等确认，再逐个看：
+
+1. 已经有结果的、在等确认的，跳过。后一种不看是读还是写。
+2. 用户拒绝的，补一条「没有同意」的结果。
+3. 还有别的调用在等确认时，写入跳过。
+4. 剩下的执行。结果不明就立刻停下。
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step3/agent.py" region="finish-tools"
+```
+
+写到这里先判一次，满足 7/12 条，第 3 步的四条只差原地打转那一条。`check_rounds` 补上它：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/steps/step3/agent.py" region="check-rounds"
+```
+
+调用一个个执行，没有并行，这样每一步停在哪里都容易看清。只读的调用想同时执行，用 `TaskGroup` 包住它们，写入仍然逐个来，`correct/parallel-reads` 里有一份。
+
+运行 `pnpm lesson test 4.5`，满足 8/12 条。
+
+### 第 4 步：总时限、取消和续跑
+
+替换 `run_agent`：
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/solution/agent.py" region="run"
+```
+
+- `deadline` 只算一次，`timeout_at` 和 `retry_delay` 用的是同一个时刻。
+- 已经完成的任务直接返回，不会因为手滑多调用一次就再花一遍钱。
+- 开头把上次的 `error`、`dropped` 清掉，`ledger`、`pending`、`rounds` 要留着。
+- `TimeoutError` 是 `Exception` 的子类，要写在它前面，否则到点了会被记成 `failed`。
+
+运行 `pnpm lesson test 4.5`，满足 12/12 条。用 `pnpm lesson demo 4.5 --mine` 看自己的代码，再把 `examples/stops.py` 的输出和那张状态表对照一遍。
+
+### 停下之后，给用户一个交代
+
+「任务失败」四个字没有用。`Run` 里已经有足够的信息，告诉用户三件事：
+
+| 要说的 | 从哪里来 |
+| --- | --- |
+| 做完了什么 | 账本里状态是 `ok` 的工具 |
+| 什么要他核对 | `pending.unsure` 里的写入，说清是哪封邮件 |
+| 为什么停，能不能继续 | 先看 `run.error`，再看 `status` |
+
+```python file="../../../../lessons/stage-4/4-5-stop-budget-recovery/examples/explain.py" region="explain"
+```
+
+```text title="运行输出（examples/explain.py）"
+邮件发出去了，没有回应（uncertain_write）
+  已经做完：get_weather。
+  请核对有没有做成：send_email {"to":"小林","text":"周五休息"}
+  核对之后可以继续。
+只许请求一次（step_limit）
+  已经做完：get_weather、send_email。
+  还没做完，可以继续。
+一直被限流（step_limit）
+  已经做完：还没有。
+  模型服务繁忙，请稍后再试。
+  还没做完，可以继续。
+```
+
+第三段的 `status` 是 `step_limit`，用户真正要知道的是模型服务繁忙。正式项目里，工具名要换成用户看得懂的说法，比如「查天气」。
+
+步数、预算或时间用完时，如果还想给一个总结，用 4.4 的收尾办法：设 `tool_choice` 为 `none`，再请求一次。这次的钱要提前留出来，不然预算用完时就没有钱收尾了。
 
 ## 常见错误
 
-<Callout type="warning" title="提示预算不足，但第二笔已经发出">
-  把预留检查放在 `await invoke` 之后，只能发现这笔已经花了。每次发起前先比较「账上占用 + 本次预留」和上限，结算后再检查实际超额。第 ② 幕应只有一条调用记录。
-</Callout>
+### 没收到回应就重试，同事收到两封一样的邮件
 
-<Callout type="warning" title="重试成功，前一次的费用从账上消失了">
-  只给成功写账，或让重试覆盖旧记录，都会丢失失败的用量。每次实际发起都追加一行。第 ① 幕两笔「草拟说明」要同时存在。
-</Callout>
+把「没收到回应」当成了「失败」。写入可能已经执行。对方认幂等键才能重试，不认就停在 `uncertain_write`，核对之后再继续。
 
-<Callout type="warning" title="账本把缺报和服务端报零都记成 0">
-  缺报直接折算为零时，下一次调用就能花掉为上一笔留的预算。判断 `usage is None`，算占用时用预留，账本仍保留 `None`。第 ① 幕应占用 52 微元。
-</Callout>
+### 密钥填错了，任务还在一遍遍重试
 
-<Callout type="warning" title="只丢了一次回包，却出现两条草稿">
-  写入失败也按只读请求重试。服务端可能已经写成功，先用 `uncertain_write` 停下核对。第 ③ 幕的内存草稿列表应只有一条。
-</Callout>
+重试的条件写成了「只要报错」。401、403、400 再发多少次都一样。只列出临时错误，其他一律不重试。
 
-<Callout type="warning" title="设了总时限，挂起的请求还是不结束">
-  只在下一轮开头读时钟，当前尝试卡住时就进不了下一轮。把 `asyncio.timeout(remaining)` 放在本次 `await` 外面。第 ④ 幕应该先清理，再返回 `timeout`。
-</Callout>
+### 重试了两次，账上只有最后一次
 
-<Callout type="warning" title="用户点停止，调用方却收到了普通的失败结果">
-  `except BaseException` 或裸 `except:` 可能吞掉 `CancelledError`，上层误以为任务正常返回。用 `finally` 清理资源，调度器记录取消后再抛出。第 ⑤ 幕调用方应收到 `CancelledError`。
-</Callout>
+成功之后才记账，失败的请求没有留下记录，预算和步数都少算了。请求之前就写好那一行，有了结果再改状态。
+
+### 每次请求都没超时，整个任务却跑了十分钟
+
+时限只包住了单次请求。重试前的等待、工具、后面的每一步都没有算进去。在最外面设总时限。
+
+### 用户点了停止，上层却以为任务正常结束
+
+接住了 `CancelledError`，记完状态就返回了。记完要再 `raise`。
+
+### 用户还没点头，工资已经查出来了
+
+等确认时只拦住了写入，以为只读的没有危险。用户拒绝之后，模型收到的仍是真实的工资。要不要确认只看 `needs_approval`，和读写无关。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="预算 40 微元，账上已占用 28 微元。下一笔预留 12 微元，次数和时间都足够。该怎么办？"
-  options={['允许发起，按这次上报的用量结算', '拒绝发起，预留金额刚好等于余额', '先把历史占用全部清零，再开始这次调用', '先发两笔同样的调用，再一起结算']}
-  answer={1}
-  explanation="占用加预留刚好等于上限，可以发起。只有超过上限才拒绝，等于上限并不会让预算变成负数。"
-/>
-
-<Quiz
-  type="single"
-  question="模型返回成功文本，预留 30 微元，但没有收到用量。账本和余额怎么处理？"
-  options={['把两个 token 数都补成 0，释放全部预留', '只记这次成功，暂时把用量字段删除', '用量记为未知，继续占用 30 微元', '按文本字符数补写服务端的实际用量']}
-  answer={3}
-  explanation="缺报说明实际用量未知。保留预留可以防止下一次把这笔钱也用掉。两个零只在服务端明确上报零时成立。"
-/>
-
-<Quiz
-  type="single"
-  question="任务允许 2 次调用。一次只读失败，已经重试一次又失败。每个动作最多重试 3 次，钱和时间都够。能再发起吗？"
-  options={['能，还有 2 次，初次请求不属于重试', '能，还有 1 次，重试不计入实际调用次数', '能继续重试，因为金额和时间上限还没到', '不能，初次与重试已经占满 2 步']}
-  answer={4}
-  explanation="次数限制计算实际发起的尝试。初次和重试各占一步，重试次数还有余额也无法再发起。"
-/>
-
-<Quiz
-  type="single"
-  question="写工具创建草稿后没回包，还剩两次重试机会。服务端没有按操作标识去重。现在怎么处理？"
-  options={['带同一个调用名再来一次，等待第二次的结果', '返回结果不明，让调用方先查询现有草稿', '把刚才记成明确失败，继续处理后续写入', '改成更长的等待时间并直接发起新的写入']}
+  question="预算 40 微元，已经占用 28。下一次请求要预留 12。该不该发？"
+  options={['不该发，发了就一分不剩', '该发，正好够', '先发出去，回来再看够不够，不够就把答复扔掉', '该发，预留的数不用算进预算']}
   answer={2}
-  explanation="服务端可能已写成功，没回包无法判定写入结果。查询可帮助核对；延长等待后直接再次写入，仍可能多建一条。"
+  explanation="占用加预留等于上限，没有超过，可以发。预留就是为了在请求之前保证最坏情况也付得起。"
 />
 
 <Quiz
   type="single"
-  question="某次运行总时限 4 秒，第一次调用用了 3 秒。第二次还可等待多久？假设没有其他耗时。"
-  options={['仍是 4 秒，每条调用开始时都重设超时', '还有 3 秒，沿用第一次的实际耗时', '只有 1 秒，所有调用共享同一截止点', '没有时间，因为一次调用已经结束']}
+  question="付款接口没有幂等键。请求发出去之后连接断开，还剩两次重试机会。怎么办？"
+  options={['重试一次，付款成功的概率更大', '告诉模型付款失败了，让它换一种方式付', '停下来，先查这笔付款到底成功没有', '把超时改长，再发一次']}
   answer={3}
-  explanation="同一运行只设一次截止点。第二次只能用还剩的 1 秒。重新给 4 秒会把总时限变成每次调用的时限。"
+  explanation="连接断开时，对方可能已经扣款。告诉模型「失败」也是错的，它会换个方式再付一遍。结果不明就停下核对。"
 />
 
 <Quiz
   type="single"
-  question="调用方对正在等待模型的任务执行 cancel()。调用器的 finally 已经完成，调度器接下来做什么？"
-  options={['写一行取消记录，再抛出取消异常', '返回 completed，调用器已清理表示任务成功', '返回 timeout，把所有的主动取消都统一算成超时', '只抛异常，把这次已发起的尝试从账里删除']}
+  question="模型服务返回 429，响应体里的错误类型是 `insufficient_quota`。循环该怎么做？"
+  options={['直接失败，提示检查额度', '按 0.5 秒、1 秒、2 秒退避，重试三次', '等 60 秒再试，限流一般一分钟就恢复', '把错误作为工具结果告诉模型']}
   answer={1}
-  explanation="取消记录保留一次已经发起的尝试，异常把取消传回调用方。完成清理只表示资源已收回。"
+  explanation="这是额度用完，不是请求太快，等多久都不会好。模型请求失败时根本没有模型在听，也没法告诉它。"
+/>
+
+<Quiz
+  type="multi"
+  question="一批有四个调用：查天气、查工资（只读，要确认）、发公告（写入，要确认）、存草稿（写入）。用户还没决定。这时哪些说法对？（多选）"
+  options={['查天气可以先执行，结果留在 pending 里', '查工资可以先执行，反正它只读', '存草稿可以先执行，反正它认幂等键', '带着四个调用的回复还没有写进 run.messages']}
+  answer={[1, 4]}
+  explanation="要确认的调用，同意之前一律不执行，和读写无关。有调用在等确认时，不用确认的写入也先不做，它们可能有关系。能不能重复执行是另一个问题。"
+/>
+
+<Quiz
+  type="single"
+  question="官方 SDK 默认重试 2 次，你的循环也设了重试 2 次。服务一直 503，一共会发出多少次请求？"
+  options={['4 次', '5 次', '6 次', '9 次']}
+  answer={4}
+  explanation="循环发起 3 次，每次 SDK 内部又发 3 次。账本上只看得到 3 行。两层里关掉一层。"
+/>
+
+<Quiz
+  type="single"
+  question="工具每次都用同样的参数查询导出进度，三次结果是 10%、40%、80%。原地打转的检查应该怎么判断？"
+  options={['停下，三次调用完全一样', '不停，结果在变，说明有进展', '停下，查询进度应该由程序做', '不停，因为没有失败']}
+  answer={2}
+  explanation="指纹要把结果一起算进去。只比调用会误停有进展的任务。没有失败不是理由，三次都是同样的成功结果也应该停。"
+/>
+
+<Quiz
+  type="single"
+  question="总时限 10 秒。第一次请求用了 6 秒，工具已经执行了 3 秒，还没有结束。一秒之后会怎样？"
+  options={['工具被打断，status 是 timeout', '工具继续执行，它有自己的 10 秒', '工具被打断，run_agent 抛出 TimeoutError', '等工具执行完，再在下一圈开头停下']}
+  answer={1}
+  explanation="所有步骤共用同一个截止时刻。自己设的时限到了，是预料之中的停止，记下 timeout 并正常返回，不抛异常。"
 />
 
 ## 练习
 
-在 `workspace/4.5/scheduler.py` 实现调度器。判题检查以下 9 条要求。
+实现 `workspace/4.5/agent.py`，让 Agent 在每种失控的情形下都能停下，说清原因，并能接着跑。判题检查 12 条要求。
 
-- 按上一条结果决定下一步，任务完成后停止
-- 达到调用次数上限时，不再发起下一次调用
-- 每次发起前检查金额预算，剩余金额刚好够时可以发起
-- 账本逐次记下成功、失败、零用量和缺报用量
-- 只重试暂时失败的模型或只读调用，重试受次数上限约束
-- 写入结果不明时停下核对，避免重放写入
-- 缺报时保留预留，实际结算超额时保留原账并停止
-- 总截止时间限制正在等待的调用，也限制下一次调用
-- 外部取消后完成清理并把取消传回，不再发起调用
+- 只重试明确的临时错误，先听服务端说等多久，等不起就不等
+- 每次请求记一行账，失败和重试也算，没有上报用量时按预留计费
+- 剩下的钱不够下一次请求的预留时，不再发起请求
+- 重试也占一步，用完步数就停；重试用完还失败，留下错误码
+- 只读工具和认幂等键的写入可以重试，每次重试用同一个键
+- 没有幂等键的写入没收到回应时停下来核对，接着跑也不会重发
+- 要确认的调用同意之前不执行，只读的也一样；已完成的不重做，拒绝也给模型一个结果
+- 连续几轮调用和结果都一样，或者工具全部失败，就停下来
+- 总时限管住请求、重试前的等待和工具，到点就停
+- 用户取消时记下 cancelled 并把取消传出去，发出去的写入不会被忘掉
+- 没写完或被拒绝的回复不写进历史也不执行，没预料到的异常照常抛出
+- 每种停止之后放宽限制再跑一次，能接着做完，模型接口照常接受
+
+保留 `charged`、`retry_delay`、`run_agent` 这三个函数的名字和参数，包括两个可选参数，判题会直接调用它们。其他函数可以自己安排。判题用自己的模型和工具台，账本的列名和取值以 `state.py` 为准。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 4.5" />
 
@@ -255,21 +674,25 @@ pnpm lesson test 4.5
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.5" />
 
-选做：把 `demo.py` 第 ① 幕预算从 100 微元改成 86 微元。先算第三次发起前账上占用多少、还需预留多少。再用 `pnpm lesson demo 4.5 --mine` 验证第三次是否发出。
+选做：`examples/stops.py` 的「总时限到了」用的是只读工具。改成 `save_draft` 和 `slow`，先想一想接着跑之后有几份草稿，再运行验证。
 
 ## 小结
 
-- 发起和重试都要检查次数、金额和时间，实际发起一次就占一步。
-- 金额按上报的原值结算。缺报保留预留，明确报零按零处理。
-- 写入结果不明需要核对。模型和只读调用也只能在剩余预算内重试。
-- 异步调用用剩余时间限时。主动取消清理后继续抛出，账本仍留痕。
+- 状态放在循环外面。停下、取消、报错之后，历史、账本和没做完的调用都还在。
+- 发起之前检查步数和预留，先记账再发出。没有上报的用量，继续占着预留的钱。
+- 三条路：临时错误重试这一步，明确的工具失败告诉模型，其他的放弃整个任务。
+- 没收到回应的写入，结果是不知道。认幂等键才能重试，不认就停下核对。
+- 要不要确认，和是读是写无关。同意之前一律不执行。
+- 总时限包住所有等待。取消记下来之后要再抛出去。
 
 ## 延伸阅读
 
 <ReadingList
   links={[
-    { title: 'Python 文档：asyncio 超时上下文', href: 'https://docs.python.org/3/library/asyncio-task.html#timeouts' },
-    { title: 'Python 文档：time.monotonic', href: 'https://docs.python.org/3/library/time.html#time.monotonic' },
-    { title: 'HTTP 语义：幂等方法与自动重试', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2' },
+    { title: 'OpenAI：错误码', href: 'https://developers.openai.com/api/docs/guides/error-codes' },
+    { title: 'OpenAI：限流和退避', href: 'https://developers.openai.com/api/docs/guides/rate-limits' },
+    { title: 'Anthropic：错误和重试', href: 'https://platform.claude.com/docs/en/api/errors' },
+    { title: 'Python：asyncio 的超时', href: 'https://docs.python.org/zh-cn/3/library/asyncio-task.html#timeouts' },
+    { title: 'RFC 9110：幂等的请求方法', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2' },
   ]}
 />

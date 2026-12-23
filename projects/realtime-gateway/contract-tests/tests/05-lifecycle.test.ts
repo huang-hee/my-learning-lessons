@@ -94,6 +94,26 @@ describe('第 5 步 心跳与连接清理', () => {
     await waitMetric(gateway, 'gateway_upstream_streams', 0, '没有订阅后上游事件流都断开了');
   });
 
+  test('CLOSE_TIMEOUT_MS 比 5 秒长时，退出也等满它：不回应关闭帧的连接到时间才断开，退出码仍为 0', async () => {
+    const gateway = await startGateway({
+      upstreamUrl: 'http://127.0.0.1:1',
+      env: { CLOSE_TIMEOUT_MS: '5500' },
+    });
+    const stalled = await Client.connect(gateway);
+    stalled.ws.pause();
+    const startedAt = Date.now();
+    gateway.signal('SIGTERM');
+    const exit = await Promise.race([gateway.exited, sleep(15_000).then(() => null)]);
+    const elapsed = Date.now() - startedAt;
+    if (exit === null) fail('到时间后进程要自己退出', '退出码 0', '15 秒后进程还在');
+    if (exit.code !== 0 || elapsed < 5400)
+      fail(
+        '退出的兜底时间不能比关闭握手的时限短，否则配置的 CLOSE_TIMEOUT_MS 不起作用',
+        '约 5500 毫秒后以 0 退出',
+        `${elapsed} 毫秒后退出，退出码 ${exit.code ?? '无'}`,
+      );
+  });
+
   test('收到 SIGTERM：每个客户端收到关闭码 1001，退出期间的握手返回 503 service_unavailable，进程自己退出，退出码为 0', async () => {
     const agent = await startUpstream();
     const gateway = await startGateway({ upstreamUrl: agent.url });

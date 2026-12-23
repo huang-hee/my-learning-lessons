@@ -62,4 +62,8 @@ class Executor:
 
 
 def to_run_error(error: Exception) -> RunError:
+    """任务为什么失败。ModelError 带着自己的错误码；其余都是没料到的异常，换成 internal_error。
+
+    客户端只看得到「服务内部错误」，所以没料到的异常要连同调用栈写进日志，否则没人知道哪里出了错。
+    """
     raise unfinished(4, "runner/executor.py 的 to_run_error")

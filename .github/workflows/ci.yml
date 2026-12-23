@@ -5,11 +5,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 每周把整套检查重跑一遍：代码没动，外部环境（运行器镜像、依赖源）变了也会让课跑不起来。
+  # 时间是 UTC，避开整点的排队高峰。只检查，不发布：deploy 只认推送
+  schedule:
+    - cron: '23 3 * * 1'
 
-# 同一并发组同时只运行一轮。main 保留正在运行的一轮，新排队的一轮替换原等待项。
-# 拉取请求的新运行也会取消正在运行的旧检查。
+# 拉取请求按分支分组：新运行取消正在运行的旧检查。
+# 推送按提交分组，每次推送各跑各的：lessons-strength 可能跑一两个小时，同组时后面的推送要等它跑完才开始，发布就被拖住了。
+# 发布的先后由 latest 和 deploy 两个任务保证。定时检查单独一组，不影响推送
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # 默认只给读权限：拉取请求可能来自复刻仓库，令牌不能带写权限；需要更多权限的任务单独声明
@@ -40,6 +45,37 @@ jobs:
         run: pnpm lint:py
       - if: ${{ !cancelled() && steps.node.outcome == 'success' }}
         run: pnpm secrets:scan
+      # 课程和项目里的 Go、Rust 代码按各自工具链的默认格式排版
+      - uses: actions/setup-go@v6
+        id: go
+        if: ${{ !cancelled() }}
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - name: Go 格式检查
+        if: ${{ !cancelled() && steps.go.outcome == 'success' }}
+        run: |
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          if [ -n "$unformatted" ]; then
+            echo "::error::下面的文件没有按 gofmt 排版，运行 gofmt -w <文件>"
+            echo "$unformatted"
+            exit 1
+          fi
+      - uses: ./.github/actions/setup-rust
+        id: rust
+        if: ${{ !cancelled() }}
+        with:
+          components: rustfmt
+          cache: 'false'
+      # 只查格式，不跑 clippy：每个课程是独立的 crate，clippy 要把一百多个都编译一遍，桌面项目还要装系统图形库
+      - name: Rust 格式检查
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: |
+          failed=0
+          while IFS= read -r manifest; do
+            cargo fmt --check --manifest-path "$manifest" || failed=1
+          done < <(git ls-files '*Cargo.toml')
+          exit "$failed"
 
   # 类型检查与 lint 分开跑：两者都随课程数增长，放在一个任务里会逼近时限。
   # 站点的类型检查只需要尺寸清单存在，不转换图片（见 site/package.json 的 typecheck）
@@ -57,6 +93,9 @@ jobs:
     # 用到运行器自带的 PostgreSQL 和 Docker：固定镜像版本，免得 ubuntu-latest 换版本时 PostgreSQL 的大版本、位置跟着变
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    env:
+      # 真实判题和临时服务的单测在缺工具、版本不够时会跳过；设了它，缺 Go、Java、Maven、Python、PostgreSQL 直接失败
+      CI_REQUIRE_TOOLS: '1'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -64,7 +103,15 @@ jobs:
       - uses: ./.github/actions/setup-node-pnpm
       - id: python
         uses: ./.github/actions/setup-python-uv
-      # lesson-kit 的 services 单测要真的起 PostgreSQL 和 Redis，来源说明见 lessons 任务
+      # 版本与 setup-lessons 一致
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - uses: ./.github/actions/setup-java-maven
+      # lesson-cli 的测试会真的调用 cargo 核对编译器诊断的原文：用和判题相同的固定版本，不用运行器自带的
+      - uses: ./.github/actions/setup-rust
+      # lesson-kit 的 services 单测要真的起 PostgreSQL 和 Redis，来源说明见 .github/actions/setup-lessons
       - name: 准备 PostgreSQL 和 Redis
         run: |
           # 拉镜像偶尔因网络或限流失败：隔 15、30 秒重试，最多 3 次
@@ -87,60 +134,89 @@ jobs:
   content:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # 和改动前的豁免清单比：拉取请求比目标分支，推送比上一次推送到的提交
+      EXEMPTIONS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@v7
         with:
+          # 豁免清单只减不增：要拿改动前的版本来比
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-node-pnpm
       - run: pnpm check:content
 
+  # 判题检查分两档，各查什么见 docs/05-课程编写规范.md「两档检查」。
+  # 这一档确认课能用：起始代码、参考答案、每一步快照都对得上。发布要等它
   lessons:
     # 按总表顺序轮流分片，任务名称和判题命令共用矩阵的总片数
     name: lessons (${{ matrix.shard }}/${{ strategy.job-total }})
     # 同 unit：判题用运行器自带的 PostgreSQL（Ubuntu 26.04 镜像带 18.x）和 Docker，固定镜像版本
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # 基本档在本机按同样的分片跑，最慢的一片约 11 分钟（9.19 一节占 7 分钟）；运行器约慢 3 倍，再加首次构建
+    timeout-minutes: 60
     strategy:
       # 一片失败不取消其他片，一次看到所有没过的课
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       # Python 课的 uv.lock 必须与 pyproject.toml 一致，不允许判题时临时改锁文件
       UV_LOCKED: '1'
+      # check:lessons 默认让 uv 离线。运行器是全新的，判题时第一次安装依赖，要允许下载
+      UV_OFFLINE: '0'
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-node-pnpm
-      - uses: ./.github/actions/setup-python-uv
-      - uses: ./.github/actions/setup-rust
-      # 课程和任务执行器共用 Go 工具链。示例只用标准库，没有 go.sum。
-      - uses: actions/setup-go@v6
-        with:
-          go-version: '1.24.x'
-          cache: false
-      # Java 课程固定使用 Temurin 21，并让 Maven 依赖走 Actions 缓存
-      - uses: ./.github/actions/setup-java-maven
-      # 判题用的 PostgreSQL 和 Redis 不用 services 容器加 TEST_DATABASE_URL / TEST_REDIS_URL，
-      # 而是让 @mll/lesson-kit/services 像在学习者机器上一样自己找：那样 CI 只测到「外部地址」一种来源，
-      # 学习者最常走的「本机程序」和「Docker」两条路径就没人测了。
-      # 运行器镜像（actions/runner-images 的 Ubuntu 清单）自带 PostgreSQL，服务默认不启动，
-      # 程序在 /usr/lib/postgresql/<版本>/bin、不在 PATH 上，正好覆盖这个查找位置；没有 Redis，但有正在运行的 Docker。
-      # 所以 PostgreSQL 走本机程序、Redis 走 Docker：每个判题文件起自己的实例，各片、各课互不影响。
-      # 这里先拉好镜像，并各起一次确认来源可用，免得判题时才发现、或把下载时间算进判题时长
-      - name: 准备 PostgreSQL 和 Redis
+      - uses: ./.github/actions/setup-lessons
+      # 这一片的已上线课程：起始代码必须不通过，参考答案必须通过，分步快照与声明一致，空实现必须判不过；末尾列出最慢的 5 节
+      - name: 判题检查（基本档）
         run: |
-          # 拉镜像偶尔因网络或限流失败：隔 15、30 秒重试，最多 3 次
-          for wait in 15 30 0; do docker pull redis:8-alpine && break; [ "$wait" -eq 0 ] && exit 1; sleep "$wait"; done
-          node packages/lesson-kit/src/services/cli.ts postgres --sources local < /dev/null
-          node packages/lesson-kit/src/services/cli.ts redis --sources docker < /dev/null
-      # 这一片的已上线课程：起始代码必须不通过，参考答案必须通过；末尾列出最慢的 5 节
-      - run: pnpm check:lessons --shard ${{ matrix.shard }}/${{ strategy.job-total }}
-      # 3.9 判题的自检：取消用例不误判正确写法，也能发现吞掉取消的写法。只在第 1 片跑一次
-      - name: 3.9 判题自检
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: uv run --project lessons/stage-3/3-9-asyncio pytest -c lessons/stage-3/3-9-asyncio/pyproject.toml lessons/stage-3/3-9-asyncio/judge_checks
+          set -o pipefail
+          pnpm check:lessons --level base --shard ${{ matrix.shard }}/${{ strategy.job-total }} 2>&1 | tee "$RUNNER_TEMP/check-lessons.log"
+      # 偶发失败重跑后日志会被盖掉，单独存一份
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() }}
+        with:
+          name: check-lessons-base-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/check-lessons.log
+          if-no-files-found: ignore
+
+  # 这一档确认判题分得出对错：每节课的错误实现、其他正确写法逐份判题，再跑演示和自检。
+  # 一节课要判十几到几十次，总时长是上一档的好几倍，所以不进 latest、deploy 的 needs：没过时这次运行显示失败，但不挡发布
+  lessons-strength:
+    name: lessons-strength (${{ matrix.shard }}/${{ strategy.job-total }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    env:
+      # 两项 uv 设置同 lessons
+      UV_LOCKED: '1'
+      UV_OFFLINE: '0'
+      # 和改动前的豁免清单比：拉取请求比目标分支，推送比上一次推送到的提交；定时运行时为空，不比较增减
+      EXEMPTIONS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 豁免清单只减不增：要拿改动前的版本来比
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-lessons
+      # 这一片的已上线课程：错误实现必须判不过，其他正确写法必须通过，声明了 smoke 的课演示和自检要跑得起来
+      - name: 判题检查（强度档）
+        run: |
+          set -o pipefail
+          pnpm check:lessons --level strength --shard ${{ matrix.shard }}/${{ strategy.job-total }} 2>&1 | tee "$RUNNER_TEMP/check-lessons.log"
+      - uses: actions/upload-artifact@v7
+        if: ${{ failure() }}
+        with:
+          name: check-lessons-strength-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/check-lessons.log
+          if-no-files-found: ignore
 
   contract:
     runs-on: ubuntu-latest
@@ -157,7 +233,8 @@ jobs:
         with:
           go-version: '1.24.x'
           cache: false
-      - uses: ./.github/actions/setup-java-maven
+      - id: java
+        uses: ./.github/actions/setup-java-maven
       - name: Java 企业连接器单测与打包
         run: mvn -B -q -f projects/stage12/enterprise/pom.xml verify
       - name: Go 任务执行器单测与数据竞争检查
@@ -171,7 +248,9 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
       - name: Node 参考实现通过契约测试
-        run: pnpm contract --target projects/agent-core/node
+        run: |
+          pnpm contract --target projects/agent-core/node
+          pnpm contract --target projects/agent-core/node --extended
       # 先装好依赖：服务由 uv run 启动，不然下载依赖的时间会算进第一次启动的时限
       - name: 安装 Python 参考实现的依赖
         if: ${{ !cancelled() && steps.python.outcome == 'success' }}
@@ -182,7 +261,9 @@ jobs:
         run: uv run --locked --project projects/agent-core/python pytest -c projects/agent-core/python/pyproject.toml projects/agent-core/python/tests
       - name: Python 参考实现通过契约测试
         if: ${{ !cancelled() && steps.python-deps.outcome == 'success' }}
-        run: pnpm contract --target projects/agent-core/python
+        run: |
+          pnpm contract --target projects/agent-core/python
+          pnpm contract --target projects/agent-core/python --extended
       # 必须是「判题跑完、有要求没满足」。契约测试命令的退出码分不清这种情况和跑崩了，
       # 所以通过课程命令判题：跑崩、没写出报告是 3，超时是 4，都算 CI 失败；
       # 退出码 1 也可能是「要求全满足、只是测试命令非 0 退出」，所以还要看到有要求没满足
@@ -212,7 +293,19 @@ jobs:
         run: cargo test --locked
       - name: Rust 参考实现通过契约测试
         if: ${{ !cancelled() && steps.rust-build.outcome == 'success' }}
-        run: pnpm contract --target projects/agent-core/rust
+        run: |
+          pnpm contract --target projects/agent-core/rust
+          pnpm contract --target projects/agent-core/rust --extended
+      # 契约测试启动的是打好的 JAR；verify 先跑单元测试和集成测试，再打包
+      - name: Java 参考实现单测与打包
+        if: ${{ !cancelled() && steps.java.outcome == 'success' }}
+        id: java-build
+        run: mvn -B -q -f projects/agent-core/java/pom.xml verify
+      - name: Java 参考实现通过契约测试
+        if: ${{ !cancelled() && steps.java-build.outcome == 'success' }}
+        run: |
+          pnpm contract --target projects/agent-core/java
+          pnpm contract --target projects/agent-core/java --extended
       - name: Rust Edge 与策略边车单测和 HTTP 故障契约
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         env:
@@ -299,9 +392,33 @@ jobs:
         with:
           path: site/doc_build
 
-  deploy:
+  # 发布前的检查都通过后，看这次的提交还是不是 main 的最新提交。几次推送同时在跑，旧的可能比新的晚跑完，
+  # 不是最新就不发布，免得把站点盖回旧版；由最新的那次推送发布。
+  # 单独一个任务，不写成 deploy 里的一步：旧的一旦进了 pages 并发组，会把等待中的新部署替换掉，自己又跳过，结果谁都没发布
+  latest:
+    # 不等 lessons-strength，原因见那个任务的说明
     needs: [lint, typecheck, unit, content, lessons, contract, build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      is-latest: ${{ steps.compare.outputs.is-latest }}
+    steps:
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$head" = "$GITHUB_SHA" ]; then
+            echo "is-latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is-latest=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::main 已经更新到 $head，这次不发布，由最新的推送发布"
+          fi
+
+  deploy:
+    needs: latest
+    if: needs.latest.outputs.is-latest == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # 部署只需要这两项，其余权限一律为 none

@@ -39,13 +39,15 @@ export const TOOL_SPECS: Record<Tool, ToolSpec> = {
   java: {
     label: 'Java（JDK）',
     candidates: [['java', '-version']],
-    installUrl: 'https://jdk.java.net/',
+    installUrl: 'https://adoptium.net/temurin/releases/?version=21',
     minVersion: '21.0',
   },
   maven: {
     label: 'Maven',
     candidates: [['mvn', '-v']],
     installUrl: 'https://maven.apache.org/install.html',
+    // 课程用的编译和测试插件要求的最低版本
+    minVersion: '3.6.3',
   },
   rust: {
     label: 'Rust（cargo）',
@@ -56,6 +58,7 @@ export const TOOL_SPECS: Record<Tool, ToolSpec> = {
     label: 'Go',
     candidates: [['go', 'version']],
     installUrl: 'https://go.dev/doc/install',
+    minVersion: '1.23',
   },
 };
 

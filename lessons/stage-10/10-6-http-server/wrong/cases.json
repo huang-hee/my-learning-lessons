@@ -1,0 +1,393 @@
+{
+  "cases": [
+    {
+      "mistake": "本来是流式的，加了日志中间件之后变成一次全部出来",
+      "edits": [
+        {
+          "file": "middleware.go",
+          "find": "func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["回复一片一片发出：模型给一片，客户端就收到一个 delta，换行不走样，最后是 done"]
+    },
+    {
+      "mistake": "用户关了页面，模型的账单还在涨",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": "a.cfg.Model.Stream(ctx, messages)",
+          "replace": "a.cfg.Model.Stream(context.Background(), messages)"
+        }
+      ],
+      "fails": ["客户端断开，或者连着却一直不收内容，模型都会收到取消，处理函数退出"]
+    },
+    {
+      "mistake": "回复稍微长一点就断，客户端报 unexpected EOF",
+      "edits": [
+        {
+          "file": "server.go",
+          "find": "\t\tIdleTimeout:       time.Minute,",
+          "replace": [
+            "\t\tIdleTimeout:       time.Minute,",
+            "\t\tWriteTimeout:      10 * time.Second,"
+          ]
+        },
+        {
+          "file": "stream.go",
+          "find": [
+            "\tdeadline := time.Now().Add(e.timeout)",
+            "\tif err := e.rc.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {",
+            "\t\treturn err",
+            "\t}",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "客户端断开，或者连着却一直不收内容，模型都会收到取消，处理函数退出",
+        "流可以一直开着：没有新内容时每隔 Heartbeat 发一次心跳，持续得比写期限久也不会断"
+      ]
+    },
+    {
+      "mistake": "写了 Shutdown，重启时请求还是断了",
+      "edits": [
+        {
+          "file": "server.go",
+          "find": [
+            "\tserved := make(chan error, 1)",
+            "\tgo func() { served <- server.Serve(ln) }()",
+            "\tselect {",
+            "\tcase err := <-served: // 还没让它停就返回了，说明出了问题",
+            "\t\treturn err",
+            "\tcase <-ctx.Done():",
+            "\t}",
+            "",
+            "\tstopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)",
+            "\tdefer cancel()",
+            "\tif err := server.Shutdown(stopCtx); err != nil {",
+            "\t\t_ = server.Close() // 断开剩下的连接，处理函数会收到取消",
+            "\t\treturn fmt.Errorf(\"%v 内没有全部结束：%w\", grace, err)",
+            "\t}",
+            "\treturn nil"
+          ],
+          "replace": [
+            "\tgo func() {",
+            "\t\t<-ctx.Done()",
+            "\t\tstopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)",
+            "\t\tdefer cancel()",
+            "\t\tif err := server.Shutdown(stopCtx); err != nil {",
+            "\t\t\tfmt.Println(err)",
+            "\t\t}",
+            "\t}()",
+            "\tif err := server.Serve(ln); err != http.ErrServerClosed {",
+            "\t\treturn err",
+            "\t}",
+            "\treturn nil"
+          ]
+        }
+      ],
+      "fails": [
+        "Run 停止时不再接新连接，等进行中的请求完成，通知正在进行的流，超过 grace 就断开并返回错误"
+      ]
+    },
+    {
+      "mistake": "日志里有 superfluous response.WriteHeader call",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": ["\t\twriteError(w, bad.Status, bad.Code, bad.Message)", "\t\treturn"],
+          "replace": "\t\twriteError(w, bad.Status, bad.Code, bad.Message)"
+        }
+      ],
+      "fails": [
+        "请求体不合格时返回 400，超过 MaxBody 时返回 413，用自己的话说明错在哪里，错误原文只进日志"
+      ]
+    },
+    {
+      "mistake": "没有多少流量，连接数却一直涨，重启还总是超时",
+      "edits": [
+        {
+          "file": "server.go",
+          "find": "\t\tReadTimeout:       cfg.ReadTimeout,\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["请求头或请求体收得太慢时断开连接，请求体超时先回 408，正在进行的流不受影响"]
+    },
+    {
+      "shortcut": "停止时不通知正在进行的流",
+      "edits": [
+        {
+          "file": "server.go",
+          "find": "\tserver.RegisterOnShutdown(func() { close(a.stopping) })\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "Run 停止时不再接新连接，等进行中的请求完成，通知正在进行的流，超过 grace 就断开并返回错误"
+      ]
+    },
+    {
+      "shortcut": "请求里有不认识的字段也照收",
+      "edits": [
+        {
+          "file": "request.go",
+          "find": "\tdecoder.DisallowUnknownFields()\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "请求体不合格时返回 400，超过 MaxBody 时返回 413，用自己的话说明错在哪里，错误原文只进日志"
+      ]
+    },
+    {
+      "shortcut": "写完事件不 Flush",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": "\treturn e.rc.Flush()",
+          "replace": "\treturn nil"
+        }
+      ],
+      "fails": ["回复一片一片发出：模型给一片，客户端就收到一个 delta，换行不走样，最后是 done"]
+    },
+    {
+      "shortcut": "把模型的回复收齐了再一次发出",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": [
+            "\tfor ok {",
+            "\t\tif err := events.send(\"delta\", map[string]string{\"text\": piece.Text}); err != nil {",
+            "\t\t\treturn",
+            "\t\t}",
+            ""
+          ],
+          "replace": [
+            "\tall := \"\"",
+            "\tdefer func() { _ = events.send(\"delta\", map[string]string{\"text\": all}) }()",
+            "\tfor ok {",
+            "\t\tall += piece.Text",
+            ""
+          ]
+        }
+      ],
+      "fails": ["回复一片一片发出：模型给一片，客户端就收到一个 delta，换行不走样，最后是 done"]
+    },
+    {
+      "shortcut": "所有请求用同一个写死的 ID",
+      "edits": [
+        {
+          "file": "middleware.go",
+          "find": "\treturn hex.EncodeToString(raw[:])",
+          "replace": "\treturn hex.EncodeToString(raw[:0]) + \"generated\""
+        }
+      ],
+      "fails": [
+        "每个响应都带 X-Request-ID：合格的沿用客户端的，否则新生成，处理函数和日志里是同一个"
+      ]
+    },
+    {
+      "shortcut": "客户端给什么 ID 就照抄什么",
+      "edits": [
+        {
+          "file": "middleware.go",
+          "find": "`^[A-Za-z0-9._-]{1,64}$`",
+          "replace": "`.`"
+        }
+      ],
+      "fails": [
+        "每个响应都带 X-Request-ID：合格的沿用客户端的，否则新生成，处理函数和日志里是同一个"
+      ]
+    },
+    {
+      "shortcut": "panic 之后照常结束响应，客户端以为收完了",
+      "edits": [
+        {
+          "file": "middleware.go",
+          "find": "\t\t\t\tpanic(http.ErrAbortHandler) // 已经发出一半，只能断开连接\n",
+          "replace": "\t\t\t\tlog.Warn(\"响应不完整\")\n"
+        }
+      ],
+      "fails": ["处理函数 panic 时返回 500 并记日志，发到一半才 panic 就断开连接，之后的请求照常"]
+    },
+    {
+      "shortcut": "把模型的错误原文发给客户端",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": "errorDetail{\"internal_error\", \"生成回复时出错\"}",
+          "replace": "errorDetail{\"internal_error\", err.Error()}"
+        }
+      ],
+      "fails": ["模型出错：还没发出内容时返回 500，发出过就发 error 事件再结束，都不带内部原文"]
+    },
+    {
+      "shortcut": "模型中途出错也当成说完了",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": [
+            "\t\t\t_, detail := a.describe(r, err)",
+            "\t\t\t_ = events.send(\"error\", errorBody{detail}) // 之后就结束，发不出去也没有别的办法",
+            "\t\t\treturn"
+          ],
+          "replace": ["\t\t\ta.describe(r, err)", "\t\t\tbreak"]
+        }
+      ],
+      "fails": ["模型出错：还没发出内容时返回 500，发出过就发 error 事件再结束，都不带内部原文"]
+    },
+    {
+      "shortcut": "不发心跳",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": [
+            "\t\t\tif err := idle(); err != nil {",
+            "\t\t\t\treturn Piece{}, false, err",
+            "\t\t\t}",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["流可以一直开着：没有新内容时每隔 Heartbeat 发一次心跳，持续得比写期限久也不会断"]
+    },
+    {
+      "shortcut": "不限制请求体大小",
+      "edits": [
+        {
+          "file": "request.go",
+          "find": "http.MaxBytesReader(w, r.Body, limit)",
+          "replace": "r.Body"
+        }
+      ],
+      "fails": [
+        "请求体不合格时返回 400，超过 MaxBody 时返回 413，用自己的话说明错在哪里，错误原文只进日志"
+      ]
+    },
+    {
+      "shortcut": "不设置收请求头的超时",
+      "edits": [
+        {
+          "file": "server.go",
+          "find": "\t\tReadHeaderTimeout: cfg.HeaderTimeout,\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["请求头或请求体收得太慢时断开连接，请求体超时先回 408，正在进行的流不受影响"]
+    },
+    {
+      "shortcut": "超过 grace 也一直等下去",
+      "edits": [
+        {
+          "file": "server.go",
+          "find": "context.WithTimeout(context.WithoutCancel(ctx), grace)",
+          "replace": "context.WithCancel(context.WithoutCancel(ctx))"
+        }
+      ],
+      "fails": [
+        "Run 停止时不再接新连接，等进行中的请求完成，通知正在进行的流，超过 grace 就断开并返回错误"
+      ]
+    },
+    {
+      "shortcut": "不设写期限，客户端不收内容就一直等",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": [
+            "\tdeadline := time.Now().Add(e.timeout)",
+            "\tif err := e.rc.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {",
+            "\t\treturn err",
+            "\t}",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["客户端断开，或者连着却一直不收内容，模型都会收到取消，处理函数退出"]
+    },
+    {
+      "shortcut": "写期限只在开始时定一次",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": [
+            "\tdeadline := time.Now().Add(e.timeout)",
+            "\tif err := e.rc.SetWriteDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {",
+            "\t\treturn err",
+            "\t}",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "stream.go",
+          "find": "\treturn &eventWriter{w: w, rc: http.NewResponseController(w), timeout: timeout}",
+          "replace": [
+            "\t_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout))",
+            "\treturn &eventWriter{w: w, rc: http.NewResponseController(w), timeout: timeout}"
+          ]
+        }
+      ],
+      "fails": ["流可以一直开着：没有新内容时每隔 Heartbeat 发一次心跳，持续得比写期限久也不会断"]
+    },
+    {
+      "shortcut": "日志中间件包在请求 ID 外面，日志里没有 ID",
+      "edits": [
+        {
+          "file": "server.go",
+          "find": "withRequestID(logAndRecover(cfg.Logger, mux))",
+          "replace": "logAndRecover(cfg.Logger, withRequestID(mux))"
+        }
+      ],
+      "fails": [
+        "每个响应都带 X-Request-ID：合格的沿用客户端的，否则新生成，处理函数和日志里是同一个"
+      ]
+    },
+    {
+      "shortcut": "请求体超时和格式不对一样处理，都回 400",
+      "edits": [
+        {
+          "file": "request.go",
+          "find": "\tcase errors.Is(err, os.ErrDeadlineExceeded): // 超过了 ReadTimeout\n\t\treturn &badRequest{http.StatusRequestTimeout, \"request_timeout\", \"请求体发得太慢\", err}\n",
+          "replace": ""
+        },
+        {
+          "file": "request.go",
+          "find": "\t\"net/http\"\n\t\"os\"\n",
+          "replace": "\t\"net/http\"\n"
+        }
+      ],
+      "fails": ["请求头或请求体收得太慢时断开连接，请求体超时先回 408，正在进行的流不受影响"]
+    },
+    {
+      "shortcut": "把解码器的错误原文接在说明后面发给客户端",
+      "edits": [
+        {
+          "file": "request.go",
+          "find": "\treturn &badRequest{http.StatusBadRequest, \"invalid_request\", message, err}\n",
+          "replace": "\treturn &badRequest{http.StatusBadRequest, \"invalid_request\", fmt.Sprint(message, \"：\", err), err}\n"
+        }
+      ],
+      "fails": [
+        "请求体不合格时返回 400，超过 MaxBody 时返回 413，用自己的话说明错在哪里，错误原文只进日志"
+      ]
+    },
+    {
+      "shortcut": "请求体不合格时不把原因写进日志",
+      "edits": [
+        {
+          "file": "stream.go",
+          "find": "\t\ta.cfg.Logger.Warn(\"请求体不合格\", \"request_id\", RequestID(r.Context()), \"reason\", bad)\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "请求体不合格时返回 400，超过 MaxBody 时返回 413，用自己的话说明错在哪里，错误原文只进日志"
+      ]
+    }
+  ]
+}

@@ -2,13 +2,24 @@ import json
 import re
 from functools import partial
 from types import ModuleType
+from typing import Any
+from uuid import uuid4
 
 from lesson_kit import assert_equal, assert_raises, call_within, explain
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
 def parse(tool_models: ModuleType, name: str, raw: str) -> object:
-    return call_within(lambda: tool_models.parse_tool_call(name, raw), seconds=2)
+    result: object = call_within(lambda: tool_models.parse_tool_call(name, raw), seconds=2)
+    if result is None:
+        raise AssertionError(
+            explain(
+                f"parse_tool_call({name!r}, {raw[:100]!r}) 没有返回值，是不是有分支忘了 return",
+                expected="参数对象，或一段错误说明",
+                actual="None",
+            )
+        )
+    return result
 
 
 def error_text(result: object, note: str) -> str:
@@ -56,19 +67,8 @@ def test_valid_arguments(tool_models: ModuleType) -> None:
             )
 
 
-def test_unknown_tool(tool_models: ModuleType) -> None:
-    """工具名未注册时返回未知工具的说明"""
-    result = parse(tool_models, "missing_tool", "{}")
-    error = error_text(result, "未注册的工具名不能交给任何一个参数模型")
-    assert_equal(
-        "错误说明要让模型知道工具名本身无效",
-        expected=True,
-        actual="工具" in error and "missing_tool" in error,
-    )
-
-
-def test_strict_types(tool_models: ModuleType) -> None:
-    """字段类型错误时拒绝输入，数字字符串和布尔值不能代替整数"""
+def test_rejects(tool_models: ModuleType) -> None:
+    """拒绝类型不符和超出范围的参数，数字字符串和布尔值不能代替整数"""
     for name, raw in [
         ("slow_task", '{"seconds":"12"}'),
         ("slow_task", '{"seconds":true}'),
@@ -79,9 +79,6 @@ def test_strict_types(tool_models: ModuleType) -> None:
     ]:
         error_text(parse(tool_models, name, raw), f"{name} 收到 {raw}，字段类型不符，应该返回错误")
 
-
-def test_constraints(tool_models: ModuleType) -> None:
-    """拒绝不合规的运算表达式、笔记长度和等待秒数"""
     samples: list[tuple[str, str, str | int | float, str]] = [
         ("slow_task", "seconds", 0, "等待秒数须为 1～60"),
         ("slow_task", "seconds", 61.0, "等待秒数须为 1～60"),
@@ -128,8 +125,18 @@ def test_immutable_arguments(tool_models: ModuleType) -> None:
         assert_equal(f"失败的赋值不能改变 {field}", expected=before, actual=getattr(result, field))
 
 
-def test_json_object(tool_models: ModuleType) -> None:
-    """非法 JSON 或顶层不是对象时返回 JSON 对象错误"""
+def test_bad_calls(tool_models: ModuleType) -> None:
+    """工具名未注册、JSON 有误或顶层不是对象时，说明各自的原因"""
+    missing = f"missing_{uuid4().hex[:6]}"
+    error = error_text(parse(tool_models, missing, "{}"), "未注册的工具名不能交给任何一个参数模型")
+    if "工具" not in error or missing not in error:
+        raise AssertionError(
+            explain(
+                f"调用没有登记的 {missing} 时，模型要看得出是工具名写错了",
+                expected=f"说明里有「工具」两个字和 {missing}",
+                actual=error,
+            )
+        )
     samples = [
         ("slow_task", '{"seconds":'),
         ("slow_task", "[]"),
@@ -171,41 +178,167 @@ def test_error_fields(tool_models: ModuleType) -> None:
         ),
     )
     # 逐个检查字段和反馈内容。不同字段可以共用同一句修复建议。
-    examples = [
-        ("save_note", '{"title":42,"content":"正文"}', "title", "标题须为字符串"),
-        ("save_note", '{"title":"标题"}', "content", "须补齐正文"),
-        ("save_note", '{"title":"标题","content":"正文","debug":true}', "debug", "须删除多余字段"),
-        ("slow_task", '{"seconds":0}', "seconds", "等待秒数须为 1～60"),
-        ("calculator", '{"expression":"1@2"}', "expression", "须使用允许的表达式字符"),
+    # 最后一列是没有问题、也就不该提到的字段。多余字段的说明可以顺便列出允许的字段，不限制。
+    extra = f"extra_{uuid4().hex[:4]}"
+    examples: list[tuple[str, str, str, str, set[str]]] = [
+        ("save_note", '{"title":42,"content":"正文"}', "title", "须为字符串", {"content", "debug"}),
+        ("save_note", '{"title":"标题"}', "content", "须补齐正文", {"debug"}),
+        ("save_note", f'{{"title":"a","content":"b","{extra}":1}}', extra, "须删除", {"debug"}),
+        ("slow_task", '{"seconds":0}', "seconds", "须为 1～60", {"title", "debug"}),
+        ("calculator", '{"expression":"1@2"}', "expression", "有不允许的字符", {"title", "debug"}),
     ]
-    for name, raw, field, rule in examples:
+    for name, raw, field, rule, clean in examples:
         note = f"{name} 收到 {raw}，应提示 {field} 的问题"
         error = error_text(parse(tool_models, name, raw), note)
-        marker = re.compile(rf"(?<![a-zA-Z0-9_]){field}(?![a-zA-Z0-9_])")
-        if not marker.search(error) or not any(char.isalnum() for char in marker.sub("", error)):
+        reason = marker(field).sub("", error)
+        if reason == error or not any(char.isalnum() for char in reason):
             raise AssertionError(
-                explain(note, expected=f"{field} 的修复提示，例如「{rule}」", actual=error)
+                explain(note, expected=f"{field} 的修复提示，例如「{field}：{rule}」", actual=error)
+            )
+        if mentioned := sorted(other for other in clean if marker(other).search(error)):
+            raise AssertionError(
+                explain(
+                    f"{note}。{'、'.join(mentioned)} 没有问题，不要提到，否则模型会去改对的字段",
+                    expected=f"只说 {field}",
+                    actual=error,
+                )
+            )
+
+    # 同一个字段错法不同，原因也要不同，模型才知道怎么改
+    for field, limit in [("title", 100), ("content", 2000)]:
+        good = {"title": "标题", "content": "正文"}
+        without = {name: value for name, value in good.items() if name != field}
+        reasons = {
+            case: error_text(
+                parse(tool_models, "save_note", json.dumps(arguments, ensure_ascii=False)),
+                f"save_note 的 {field} {case}",
+            )
+            for case, arguments in {
+                "没有传": without,
+                "是数字": {**good, field: 42},
+                f"有 {limit + 1} 个字": {**good, field: "笔" * (limit + 1)},
+            }.items()
+        }
+        if len(set(reasons.values())) < len(reasons):
+            raise AssertionError(
+                explain(
+                    f"save_note 的 {field} 分别是没有传、类型不对、太长，说明要写出各自的原因",
+                    expected="三段不同的说明",
+                    actual="；".join(f"{case} → {text!r:.80}" for case, text in reasons.items()),
+                )
             )
 
 
-def test_tool_definitions(tool_models: ModuleType) -> None:
-    """三个工具的 Schema 包含字段说明、实际约束，并禁止多余字段"""
+def marker(field: str) -> re.Pattern[str]:
+    """整个字段名，不匹配更长的名字里的一段。"""
+    return re.compile(rf"(?<![a-zA-Z0-9_]){field}(?![a-zA-Z0-9_])")
+
+
+class LookupArguments(BaseModel):
+    """判题临时登记的工具参数，学习者的代码没见过它。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    city: str = Field(min_length=2, max_length=17, description="要查询的城市")
+
+
+def definitions_by_name(tool_models: ModuleType) -> dict[str, dict[str, Any]]:
     definitions = call_within(tool_models.tool_definitions, seconds=2)
+    try:
+        items = json.loads(json.dumps(definitions, allow_nan=False))
+        return {item["function"]["name"]: item["function"] for item in items}
+    except (TypeError, ValueError, KeyError) as error:
+        raise AssertionError(
+            explain(
+                "tool_definitions() 的结果要能转成 JSON 发给模型",
+                expected='列表，每一项形如 {"type": "function", "function": {"name": …}}',
+                actual=f"{definitions!r:.300}（{type(error).__name__}：{error}）",
+            )
+        ) from None
+
+
+def check_generated(tool_models: ModuleType) -> None:
+    """往登记表里临时加一个工具，说明里要跟着多出它的参数。"""
+    name = f"lookup_{uuid4().hex[:6]}"
+    note = "判题往 TOOL_MODELS 里临时登记了一个新工具（一段说明加一个参数模型）"
+    table = getattr(tool_models, "TOOL_MODELS", None)
+    entry = table.get("slow_task") if isinstance(table, dict) else None
+    if not isinstance(table, dict) or not isinstance(entry, tuple) or len(entry) != 2:
+        raise AssertionError(
+            explain(
+                "判题要用登记表 TOOL_MODELS 临时加一个工具",
+                expected="保留起始代码里的写法：工具名对应（说明，参数模型）",
+                actual=f"{table!r:.200}",
+            )
+        )
+    before = dict(table)
+    table[name] = ("查询城市的天气", LookupArguments)
+    try:
+        definition = definitions_by_name(tool_models).get(name)
+        accepted = parse(tool_models, name, '{"city":"杭州"}')
+        # 已有的工具换一个同名的模型，说明也要跟着换：识破按工具名、按类名手写的 Schema
+        for old, (_, model) in before.items():
+            same_name = getattr(model, "__name__", "LookupArguments")
+            table[old] = ("查询城市的天气", type(same_name, (LookupArguments,), {}))
+        replaced = {old: definitions_by_name(tool_models).get(old, {}) for old in before}
+    finally:
+        table.clear()
+        table.update(before)
+    if definition is None:
+        raise AssertionError(
+            explain(
+                f"{note}，工具说明要跟着多出一项",
+                expected=f"说明里有 {name}",
+                actual="说明里没有它。可能是说明单独手写了一份，没有从登记表里的模型生成",
+            )
+        )
     assert_equal(
-        "模型请求的工具定义应当能序列化成 JSON",
-        expected=True,
-        actual=isinstance(definitions, list),
+        f"{note}，它的说明文字也来自登记表",
+        expected="查询城市的天气",
+        actual=definition.get("description"),
     )
+    parameters = definition.get("parameters", {})
+    prop = parameters.get("properties", {}).get("city", {})
+    assert_equal(
+        f"{note}，参数的约束要来自它的模型",
+        expected={"type": "string", "minLength": 2, "maxLength": 17},
+        actual={key: prop.get(key) for key in ("type", "minLength", "maxLength")},
+    )
+    assert_equal(
+        f"{note}，按登记表也应能解析它的参数",
+        expected="杭州",
+        actual=getattr(accepted, "city", accepted),
+    )
+    for old, item in replaced.items():
+        assert_equal(
+            f"判题把 TOOL_MODELS 里的 {old} 临时换成另一个参数模型，它的参数说明也要跟着换。"
+            "没有换，可能是这个工具的 Schema 单独手写了一份",
+            expected=["city"],
+            actual=sorted(item.get("parameters", {}).get("properties", {})),
+        )
+
+
+def test_tool_definitions(tool_models: ModuleType) -> None:
+    """工具说明由登记表里的参数模型生成，约束和运行时校验一致"""
+    definitions = call_within(tool_models.tool_definitions, seconds=2)
+    if not isinstance(definitions, list):
+        raise AssertionError(
+            explain(
+                "tool_definitions() 要返回列表" + ("，是不是忘了 return" * (definitions is None)),
+                expected="每个工具一项的列表",
+                actual=f"{definitions!r:.200}",
+            )
+        )
     encoded = call_within(lambda: json.dumps(definitions, allow_nan=False), seconds=2)
     names = ("calculator", "save_note", "slow_task")
     items = json.loads(encoded)
+    by_name = {item["function"]["name"]: item["function"] for item in items if "function" in item}
+    assert_equal("模型需要三个已注册的工具", expected=sorted(names), actual=sorted(by_name))
     assert_equal(
         "每个定义的 type 都应是 function",
         expected=["function"] * 3,
         actual=[item.get("type") for item in items],
     )
-    by_name = {item.get("function", {}).get("name"): item["function"] for item in items}
-    assert_equal("模型需要三个已注册的工具", expected=set(names), actual=set(by_name))
     expected = {
         "calculator": {"expression": {"type": "string", "minLength": 1, "maxLength": 200}},
         "save_note": {
@@ -269,6 +402,8 @@ def test_tool_definitions(tool_models: ModuleType) -> None:
                     expected=(accepted, accepted),
                     actual=(re.search(pattern, sample) is not None, not isinstance(result, str)),
                 )
+
+    check_generated(tool_models)
 
 
 def test_error_lists(tool_models: ModuleType) -> None:

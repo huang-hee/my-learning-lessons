@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Literal, TypedDict
 
 
-# #region state
+# region state
 class State(TypedDict):
     request: str
     max_rounds: int
@@ -18,10 +18,10 @@ class State(TypedDict):
     trace: tuple[str, ...]
 
 
-# #endregion state
+# endregion state
 
 
-# #region interfaces
+# region interfaces
 @dataclass(frozen=True)
 class Lookup:
     code: str
@@ -40,7 +40,7 @@ class ToolUnavailable(RuntimeError):
     """查询工具暂时无法读取制度。"""
 
 
-# #endregion interfaces
+# endregion interfaces
 
 
 def initial_state(request: str, max_rounds: int) -> State:
@@ -59,17 +59,17 @@ def initial_state(request: str, max_rounds: int) -> State:
     }
 
 
-# #region guard
+# region guard
 def guard(state: State) -> State:
     if state["rounds"] < state["max_rounds"]:
         return state
     return {**state, "status": "budget", "trace": (*state["trace"], "budget:stop")}
 
 
-# #endregion guard
+# endregion guard
 
 
-# #region call_model
+# region call_model
 def call_model(state: State, model: Model) -> State:
     reply = model(state["request"], state["observation"])
     rounds = state["rounds"] + 1
@@ -90,10 +90,10 @@ def call_model(state: State, model: Model) -> State:
     }
 
 
-# #endregion call_model
+# endregion call_model
 
 
-# #region call_tool
+# region call_tool
 def call_tool(state: State, lookup: Tool) -> State:
     code = state["code"]
     if code is None:
@@ -115,4 +115,4 @@ def call_tool(state: State, lookup: Tool) -> State:
     }
 
 
-# #endregion call_tool
+# endregion call_tool

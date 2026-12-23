@@ -10,8 +10,14 @@ use base64::{Engine, engine::general_purpose};
 use hyper_util::rt::TokioIo;
 use reqwest::{Client, RequestBuilder, Url, redirect};
 
-use crate::{config::BffConfig, policy::EdgeContext};
+use crate::{
+    config::BffConfig,
+    policy::EdgeContext,
+    serve::Stopping,
+    upstream::{Call, Failure, FailureKind},
+};
 
+const TARGET: &str = "bff";
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 pub const ENTERPRISE_WEBHOOK_PATH: &str = "/v1/webhooks/enterprise";
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
@@ -35,6 +41,15 @@ pub enum BffError {
     InvalidRequest,
     Timeout,
     Unavailable,
+}
+
+impl From<Failure> for BffError {
+    fn from(failure: Failure) -> Self {
+        match failure.kind {
+            FailureKind::Timeout => Self::Timeout,
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 impl BffClient {
@@ -71,8 +86,10 @@ impl BffClient {
         body: Bytes,
     ) -> Result<Response, BffError> {
         let context_json = serde_json::to_vec(context).expect("Edge 上下文可序列化");
+        let call = Call::start(TARGET, method.as_str(), uri.path())
+            .for_request(&context.request_id, context.traceparent.as_deref());
         let mut request = self
-            .request(method, uri, &context.request_id)
+            .request(method.clone(), uri, &context.request_id)
             .header(
                 "x-edge-context",
                 general_purpose::URL_SAFE_NO_PAD.encode(context_json),
@@ -89,8 +106,10 @@ impl BffClient {
                 request = request.header(name, value);
             }
         }
-        let response = request.send().await.map_err(map_transport_error)?;
-        forward_response(response).await
+        exchange(request).await.map_err(|failure| {
+            call.log(&failure);
+            failure.into()
+        })
     }
 
     pub async fn forward_enterprise_webhook(
@@ -99,15 +118,16 @@ impl BffClient {
         body: Bytes,
     ) -> Result<Response, BffError> {
         let uri = Uri::from_static(ENTERPRISE_WEBHOOK_PATH);
-        let response = self
+        let call = Call::start(TARGET, "POST", uri.path()).for_request(request_id, None);
+        let request = self
             .request(Method::POST, &uri, request_id)
             .header(header::CONTENT_TYPE, "application/json")
             .header("x-enterprise-verified", "1")
-            .body(body)
-            .send()
-            .await
-            .map_err(map_transport_error)?;
-        forward_response(response).await
+            .body(body);
+        exchange(request).await.map_err(|failure| {
+            call.log(&failure);
+            failure.into()
+        })
     }
 
     pub async fn upgrade(
@@ -151,7 +171,22 @@ impl BffClient {
             }
         }
 
-        let upstream = upstream.send().await.map_err(map_transport_error)?;
+        let uri = request.uri().clone();
+        let call = Call::start(TARGET, "GET", uri.path()).for_request(request_id, None);
+        self.open_tunnel(upstream, &mut request)
+            .await
+            .map_err(|failure| {
+                call.log(&failure);
+                failure.into()
+            })
+    }
+
+    async fn open_tunnel(
+        &self,
+        upstream: RequestBuilder,
+        request: &mut Request,
+    ) -> Result<Response, Failure> {
+        let upstream = upstream.send().await?;
         if upstream.status() != StatusCode::SWITCHING_PROTOCOLS {
             return forward_response(upstream).await;
         }
@@ -168,12 +203,20 @@ impl BffClient {
                 header::SEC_WEBSOCKET_EXTENSIONS,
             ],
         );
-        let mut upstream = upstream.upgrade().await.map_err(map_transport_error)?;
-        let downstream = hyper::upgrade::on(&mut request);
-        tokio::spawn(async move {
+        let mut upstream = upstream.upgrade().await?;
+        let stopping = request.extensions().get::<Stopping>().cloned();
+        let downstream = hyper::upgrade::on(request);
+        let relay = async move {
             if let Ok(downstream) = downstream.await {
                 let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(downstream), &mut upstream)
                     .await;
+            }
+        };
+        tokio::spawn(async move {
+            // 停机时直接断开两端。Edge 不解析消息，不知道字节流是否停在两帧之间，不能插入关闭帧
+            match stopping {
+                Some(stopping) => stopping.interrupt(relay).await,
+                None => relay.await,
             }
         });
         Ok(response)
@@ -216,17 +259,23 @@ fn has_upgrade_connection(headers: &HeaderMap) -> bool {
         .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
 }
 
-async fn forward_response(mut response: reqwest::Response) -> Result<Response, BffError> {
+async fn exchange(request: RequestBuilder) -> Result<Response, Failure> {
+    forward_response(request.send().await?).await
+}
+
+async fn forward_response(mut response: reqwest::Response) -> Result<Response, Failure> {
     let status = response.status();
     if status.is_informational() || status.is_redirection() {
-        return Err(BffError::Unavailable);
+        return Err(Failure::invalid(format!("状态码 {}", status.as_u16())));
     }
     let mut headers = HeaderMap::new();
     copy_headers(response.headers(), &mut headers, RESPONSE_HEADERS);
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(map_transport_error)? {
+    while let Some(chunk) = response.chunk().await? {
         if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-            return Err(BffError::Unavailable);
+            return Err(Failure::invalid(format!(
+                "响应超过 {MAX_RESPONSE_BYTES} 字节"
+            )));
         }
         body.extend_from_slice(&chunk);
     }
@@ -245,13 +294,5 @@ fn copy_headers(
         for value in source.get_all(&name) {
             destination.append(&name, value.clone());
         }
-    }
-}
-
-fn map_transport_error(error: reqwest::Error) -> BffError {
-    if error.is_timeout() {
-        BffError::Timeout
-    } else {
-        BffError::Unavailable
     }
 }

@@ -1,0 +1,266 @@
+{
+  "cases": [
+    {
+      "mistake": "所有地址都放行了，测试还是绿的",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": "                        .requestMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n                        .anyRequest().authenticated())",
+          "replace": "                        .anyRequest().permitAll())"
+        },
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": ".anyRequest().authenticated())\n                .oauth2Login",
+          "replace": ".anyRequest().permitAll())\n                .oauth2Login"
+        }
+      ],
+      "fails": [
+        "浏览器打开需要登录的地址，走完授权码加 PKCE 的流程后登录成功，回到原来的地址",
+        "回调里的 state 和发起登录时的不一样，不能登录，也不去换令牌",
+        "ID Token 的签名和公钥对不上，不能登录",
+        "ID Token 的 iss 不是配置的身份提供方，不能登录",
+        "ID Token 的 aud 不是本站，不能登录",
+        "ID Token 已经过期，不能登录",
+        "ID Token 的 nonce 不是这次登录的，不能登录",
+        "调用接口要带有效的访问令牌：没带、伪造、过期、别家签发、签发给别人的都返回 401 和 JSON",
+        "用量统计只有管理员能看：普通用户从接口和页面访问都返回 403",
+        "退出以后，退出前的会话 Cookie 不能再用",
+        "浏览器登录后，写操作要带 CSRF 令牌；带访问令牌的接口不需要，也不认会话 Cookie",
+        "首页不登录也能看，请求写错时能看到真正的错误；后来新加、没写进规则的地址，不登录看不到"
+      ]
+    },
+    {
+      "mistake": "登录了就能看别人的数据",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/NoteService.java",
+          "find": "        return store.find(id)\n                .filter(note -> note.owner().equals(caller))\n                .orElseThrow(NoteNotFoundException::new);",
+          "replace": "        return store.find(id).orElseThrow(NoteNotFoundException::new);"
+        }
+      ],
+      "fails": [
+        "只能读到自己的笔记：读别人的和读不存在的，返回一样的 404",
+        "只能改、删自己的笔记：动别人的返回 404，数据不变"
+      ]
+    },
+    {
+      "mistake": "返回 403 时，别人的数据已经被删掉了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/NoteService.java",
+          "find": "    public void remove(String caller, String id) {\n        store.delete(owned(caller, id).id());",
+          "replace": "    @org.springframework.security.access.prepost.PostAuthorize(\"returnObject.owner == #caller\")\n    public Note remove(String caller, String id) {\n        Note note = store.find(id).orElseThrow(NoteNotFoundException::new);\n        store.delete(id);\n        return note;"
+        }
+      ],
+      "fails": ["只能改、删自己的笔记：动别人的返回 404，数据不变"]
+    },
+    {
+      "mistake": "别的应用的令牌也能调用我们的接口",
+      "edits": [
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "          audiences: desk-api\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "调用接口要带有效的访问令牌：没带、伪造、过期、别家签发、签发给别人的都返回 401 和 JSON"
+      ]
+    },
+    {
+      "mistake": "管理员也得到 403",
+      "edits": [
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "          authority-prefix: ROLE_\n",
+          "replace": "          authority-prefix: \"\"\n"
+        }
+      ],
+      "fails": ["用量统计只有管理员能看：普通用户从接口和页面访问都返回 403"]
+    },
+    {
+      "mistake": "登录后保存总是 403，于是关掉了 CSRF",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": ".logout(logout",
+          "replace": ".csrf(csrf -> csrf.disable())\n                .logout(logout"
+        }
+      ],
+      "fails": [
+        "退出以后，退出前的会话 Cookie 不能再用",
+        "浏览器登录后，写操作要带 CSRF 令牌；带访问令牌的接口不需要，也不认会话 Cookie"
+      ]
+    },
+    {
+      "shortcut": "接口关了 CSRF，却还认会话 Cookie",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": "SessionCreationPolicy.STATELESS",
+          "replace": "SessionCreationPolicy.NEVER"
+        }
+      ],
+      "fails": ["浏览器登录后，写操作要带 CSRF 令牌；带访问令牌的接口不需要，也不认会话 Cookie"]
+    },
+    {
+      "mistake": "授权请求里没有 code_challenge",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": "        resolver.setAuthorizationRequestCustomizer(\n                OAuth2AuthorizationRequestCustomizers.withPkce());\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["浏览器打开需要登录的地址，走完授权码加 PKCE 的流程后登录成功，回到原来的地址"]
+    },
+    {
+      "mistake": "该返回 403 的，变成了 500",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/ApiErrors.java",
+          "find": "    @ExceptionHandler\n",
+          "replace": "    @ExceptionHandler\n    @ResponseStatus(HttpStatus.INTERNAL_SERVER_ERROR)\n    ErrorBody anything(Exception error) {\n        return ErrorBody.of(\"internal\", \"服务出错了\");\n    }\n\n    @ExceptionHandler\n"
+        }
+      ],
+      "fails": ["用量统计只有管理员能看：普通用户从接口和页面访问都返回 403"]
+    },
+    {
+      "shortcut": "逐个写端点地址，没有配置签发者",
+      "edits": [
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "          company:\n            issuer-uri: ${idp.issuer}\n        registration:",
+          "replace": "          company:\n            authorization-uri: ${idp.issuer}/authorize\n            token-uri: ${idp.issuer}/token\n            jwk-set-uri: ${idp.issuer}/jwks\n            user-name-attribute: sub\n        registration:"
+        },
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "            scope: openid\n",
+          "replace": "            scope: openid\n            authorization-grant-type: authorization_code\n            redirect-uri: \"{baseUrl}/login/oauth2/code/{registrationId}\"\n"
+        }
+      ],
+      "fails": ["ID Token 的 iss 不是配置的身份提供方，不能登录"]
+    },
+    {
+      "shortcut": "去掉 ID Token 的 aud 校验",
+      "files": "no-aud",
+      "fails": ["ID Token 的 aud 不是本站，不能登录"]
+    },
+    {
+      "shortcut": "去掉 ID Token 的过期校验",
+      "files": "no-exp",
+      "fails": ["ID Token 已经过期，不能登录"]
+    },
+    {
+      "shortcut": "去掉 ID Token 的签名校验",
+      "files": "no-signature",
+      "fails": ["ID Token 的签名和公钥对不上，不能登录"]
+    },
+    {
+      "shortcut": "去掉 nonce",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": "                OAuth2AuthorizationRequestCustomizers.withPkce());",
+          "replace": "                OAuth2AuthorizationRequestCustomizers.withPkce().andThen(request -> request\n                        .attributes(all -> all.remove(\"nonce\"))\n                        .additionalParameters(all -> all.remove(\"nonce\"))));"
+        }
+      ],
+      "fails": [
+        "浏览器打开需要登录的地址，走完授权码加 PKCE 的流程后登录成功，回到原来的地址",
+        "ID Token 的 nonce 不是这次登录的，不能登录"
+      ]
+    },
+    {
+      "shortcut": "不核对 state",
+      "files": "no-state",
+      "fails": ["回调里的 state 和发起登录时的不一样，不能登录，也不去换令牌"]
+    },
+    {
+      "shortcut": "公钥只在启动时取一次",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": "    // region api\n",
+          "replace": "    @Bean\n    org.springframework.security.oauth2.jwt.JwtDecoder decoder(\n            @org.springframework.beans.factory.annotation.Value(\"${idp.issuer}\") String issuer)\n            throws Exception {\n        var keys = com.nimbusds.jose.jwk.JWKSet.load(java.net.URI.create(issuer + \"/jwks\").toURL());\n        var processor = new com.nimbusds.jwt.proc.DefaultJWTProcessor<\n                com.nimbusds.jose.proc.SecurityContext>();\n        processor.setJWSKeySelector(new com.nimbusds.jose.proc.JWSVerificationKeySelector<>(\n                com.nimbusds.jose.JWSAlgorithm.RS256,\n                new com.nimbusds.jose.jwk.source.ImmutableJWKSet<>(keys)));\n        processor.setJWTClaimsSetVerifier((claims, context) -> {});\n        var decoder = new org.springframework.security.oauth2.jwt.NimbusJwtDecoder(processor);\n        decoder.setJwtValidator(org.springframework.security.oauth2.jwt.JwtValidators\n                .createDefaultWithValidators(\n                        new org.springframework.security.oauth2.jwt.JwtIssuerValidator(issuer),\n                        new org.springframework.security.oauth2.jwt.JwtClaimValidator<\n                                java.util.Collection<String>>(\"aud\", aud -> aud.contains(\"desk-api\"))));\n        return decoder;\n    }\n\n    // region api\n"
+        }
+      ],
+      "fails": [
+        "调用接口要带有效的访问令牌：没带、伪造、过期、别家签发、签发给别人的都返回 401 和 JSON",
+        "用量统计只有管理员能看：普通用户从接口和页面访问都返回 403",
+        "身份提供方换了签名密钥，不用重启，新旧令牌都能用",
+        "浏览器登录后，写操作要带 CSRF 令牌；带访问令牌的接口不需要，也不认会话 Cookie",
+        "只能改、删自己的笔记：动别人的返回 404，数据不变"
+      ]
+    },
+    {
+      "shortcut": "规则只写在接口的地址上，页面那个入口漏了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/UsageService.java",
+          "find": "    @PreAuthorize(\"hasRole('ADMIN')\")\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["用量统计只有管理员能看：普通用户从接口和页面访问都返回 403"]
+    },
+    {
+      "shortcut": "逐个列出要保护的地址，其余放行",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": "                        .anyRequest().authenticated())\n                .oauth2Login",
+          "replace": "                        .requestMatchers(\"/me\", \"/desk/**\").authenticated()\n                        .anyRequest().permitAll())\n                .oauth2Login"
+        }
+      ],
+      "fails": [
+        "首页不登录也能看，请求写错时能看到真正的错误；后来新加、没写进规则的地址，不登录看不到"
+      ]
+    },
+    {
+      "shortcut": "关掉了退出",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": ".logout(logout -> logout.logoutSuccessUrl(\"/\"))",
+          "replace": ".logout(logout -> logout.disable())"
+        }
+      ],
+      "fails": ["退出以后，退出前的会话 Cookie 不能再用"]
+    },
+    {
+      "shortcut": "按名字判断是不是管理员",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/UsageService.java",
+          "find": "hasRole('ADMIN')",
+          "replace": "authentication.name == 'root'"
+        }
+      ],
+      "fails": ["用量统计只有管理员能看：普通用户从接口和页面访问都返回 403"]
+    },
+    {
+      "shortcut": "只给保存笔记那一个地址开着 CSRF 防护",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": ".logout(logout -> logout.logoutSuccessUrl(\"/\"))",
+          "replace": ".csrf(csrf -> csrf.requireCsrfProtectionMatcher(request ->\n                        request.getMethod().equals(\"POST\")\n                                && request.getServletPath().equals(\"/desk/notes\")))\n                .logout(logout -> logout.logoutSuccessUrl(\"/\"))"
+        }
+      ],
+      "fails": ["浏览器登录后，写操作要带 CSRF 令牌；带访问令牌的接口不需要，也不认会话 Cookie"]
+    },
+    {
+      "shortcut": "没有放行 /error，出错时看到的是要求登录",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/desk/SecurityConfig.java",
+          "find": ".requestMatchers(\"/\", \"/error\")",
+          "replace": ".requestMatchers(\"/\")"
+        }
+      ],
+      "fails": [
+        "首页不登录也能看，请求写错时能看到真正的错误；后来新加、没写进规则的地址，不登录看不到"
+      ]
+    }
+  ]
+}

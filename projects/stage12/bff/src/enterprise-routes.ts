@@ -15,7 +15,7 @@ import {
 import { enterpriseReceiptFailure } from './enterprise-store.ts';
 import { enterpriseUnavailable, type EnterpriseApi } from './enterprise.ts';
 import { BffError, invalid, notFound, sendJson } from './errors.ts';
-import { readSingleHeader, requireScope } from './identity.ts';
+import { isSubjectId, isTenantId, readSingleHeader, requireScope } from './identity.ts';
 import { hasFields, idValue, isId, queryId, readBody, readIdempotencyKey } from './request.ts';
 import type { Store } from './store.ts';
 
@@ -148,8 +148,8 @@ function isWebhook(value: unknown): value is Stage12EnterpriseWebhookRequest {
       'nonce',
     ) &&
     isId(value.eventId) &&
-    isNonempty(value.tenantId) &&
-    isNonempty(value.subjectId) &&
+    isTenantId(value.tenantId) &&
+    isSubjectId(value.subjectId) &&
     isId(value.workspaceId) &&
     (value.runId === null || isId(value.runId)) &&
     isId(value.ticketId) &&

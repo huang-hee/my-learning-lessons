@@ -79,8 +79,8 @@ export interface CrashInfo {
   location?: string;
 }
 
-// 断言失败是「要求没满足」，不是代码出错
-const NOT_A_CRASH = new Set(['AssertionError']);
+// 断言失败是「要求没满足」，不是代码出错；等待超时没有出错的位置，说明里写了在等什么
+const NOT_A_CRASH = new Set(['AssertionError', 'TimeoutError']);
 
 /** 从说明和堆栈里认出抛出的错误类型和那一行。 */
 export function findCrash(

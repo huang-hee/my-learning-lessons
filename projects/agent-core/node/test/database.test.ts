@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -38,11 +38,13 @@ describe('事务', () => {
   });
 });
 
-it('迁移在拿到写锁之后读取现有版本，并只添加一次快照列', () => {
+it('迁移在拿到写锁之后读取现有版本，每个版本只执行一次', () => {
   const db = new DatabaseSync(':memory:');
   try {
     migrate(db);
-    db.exec('ALTER TABLE runs DROP COLUMN agent_snapshot; PRAGMA user_version = 1');
+    db.exec(
+      'ALTER TABLE runs DROP COLUMN agent_snapshot; DROP INDEX notes_owner; PRAGMA user_version = 1',
+    );
     const prepare = db.prepare.bind(db);
     const versionReads: boolean[] = [];
     vi.spyOn(db, 'prepare').mockImplementation((sql) => {
@@ -52,7 +54,7 @@ it('迁移在拿到写锁之后读取现有版本，并只添加一次快照列'
     migrate(db);
     migrate(db);
     expect(versionReads).toEqual([true, true]);
-    expect(prepare('PRAGMA user_version').get()?.user_version).toBe(2);
+    expect(prepare('PRAGMA user_version').get()?.user_version).toBe(3);
     expect(
       prepare('PRAGMA table_info(runs)')
         .all()
@@ -70,6 +72,21 @@ describe('独占数据文件', () => {
     expect(() => acquireInstanceLock(dbPath)).toThrow(InstanceLockError);
     first.release();
     acquireInstanceLock(dbPath).release();
+  });
+
+  // Windows 建符号链接需要额外权限
+  it.skipIf(process.platform === 'win32')('符号链接和它指向的文件用同一把锁', () => {
+    const dbPath = join(dir, 'real.db');
+    writeFileSync(dbPath, '');
+    symlinkSync(dbPath, join(dir, 'link.db'));
+    const lock = acquireInstanceLock(dbPath);
+    expect(() => acquireInstanceLock(join(dir, 'link.db'))).toThrow(/正被另一个实例使用/);
+    lock.release();
+  });
+
+  it.skipIf(process.platform === 'win32')('符号链接指向的文件不存在时报错', () => {
+    symlinkSync(join(dir, 'missing.db'), join(dir, 'dangling.db'));
+    expect(() => acquireInstanceLock(join(dir, 'dangling.db'))).toThrow(/符号链接/);
   });
 
   it('不同的数据文件互不影响', () => {

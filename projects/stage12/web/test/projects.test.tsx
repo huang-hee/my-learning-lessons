@@ -2,7 +2,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Stage12AgentConfig, Stage12AgentProject } from '@mll/contracts';
+import type {
+  Stage12AgentConfig,
+  Stage12AgentProject,
+  Stage12AgentProjectSummary,
+} from '@mll/contracts';
 import { AgentProjects } from '../src/AgentProjects';
 import { ApiError } from '../src/api';
 import { ProjectPicker } from '../src/ProjectPicker';
@@ -39,6 +43,12 @@ const firstProject: Stage12AgentProject = {
   releases: [{ action: 'publish', version: 1, createdAt }],
 };
 
+function summary(project: Stage12AgentProject): Stage12AgentProjectSummary {
+  const { id, workspaceId, name, draft, activeVersion, revision, createdAt, updatedAt } = project;
+  const active = project.versions.find(({ version }) => version === activeVersion) ?? null;
+  return { id, workspaceId, name, draft, activeVersion, revision, createdAt, updatedAt, active };
+}
+
 function projectApi(initial?: Stage12AgentProject, canWrite = true) {
   let project = initial;
   function current() {
@@ -46,7 +56,10 @@ function projectApi(initial?: Stage12AgentProject, canWrite = true) {
     return project;
   }
   return {
-    listProjects: vi.fn(() => Promise.resolve({ projects: project ? [project] : [], canWrite })),
+    listProjects: vi.fn(() =>
+      Promise.resolve({ projects: project ? [summary(project)] : [], canWrite }),
+    ),
+    getProject: vi.fn(() => Promise.resolve(current())),
     createProject: vi.fn((workspaceId: string, title: string, draft: Stage12AgentConfig) => {
       project = { ...draftProject, workspaceId, name: title, draft };
       return Promise.resolve(project);
@@ -157,8 +170,9 @@ it('乐观锁冲突后保留输入，核对服务端草稿并确认退出后才�
     revision: 3,
     draft: { ...original, instructions: '另一页的草稿。' },
   };
-  api.listProjects.mockResolvedValueOnce({ projects: [firstProject], canWrite: true });
-  api.listProjects.mockResolvedValue({ projects: [newer], canWrite: true });
+  api.listProjects.mockResolvedValueOnce({ projects: [summary(firstProject)], canWrite: true });
+  api.listProjects.mockResolvedValue({ projects: [summary(newer)], canWrite: true });
+  api.getProject.mockResolvedValueOnce(firstProject).mockResolvedValueOnce(newer);
   api.saveDraft.mockRejectedValueOnce(
     new ApiError(409, {
       code: 'invalid_request',
@@ -217,7 +231,7 @@ it('加载失败可重试，只读项目可以查看历史但没有写入操作'
   expect(await screen.findByText('当前仅可查看')).toBeDefined();
   expect(screen.queryByRole('button', { name: '新建项目' })).toBeNull();
   expect(screen.queryByRole('button', { name: '编辑草稿' })).toBeNull();
-  await user.click(screen.getByRole('button', { name: '查看 v1' }));
+  await user.click(await screen.findByRole('button', { name: '查看 v1' }));
   expect(screen.getByRole('region', { name: '版本详情' })).toBeDefined();
   expect(screen.queryByRole('button', { name: '回退到 v1' })).toBeNull();
 });
@@ -228,7 +242,10 @@ it('运行表单只列生效项目，切换工作区后移除旧空间选项和�
   const onChange = vi.fn();
   const onSelectionValidityChange = vi.fn();
   api.listProjects.mockResolvedValueOnce({
-    projects: [firstProject, { ...draftProject, id: 'pending', name: '只有草稿的项目' }],
+    projects: [
+      summary(firstProject),
+      summary({ ...draftProject, id: 'pending', name: '只有草稿的项目' }),
+    ],
     canWrite: true,
   });
   const props = { api, onChange, onSelectionValidityChange };
@@ -280,11 +297,13 @@ it('按服务端的字符口径校验项目名称和运行指令', async () => {
 });
 
 it('已切换的运行表单忽略旧工作区迟到的项目列表', async () => {
-  let resolveOld!: (value: { projects: Stage12AgentProject[]; canWrite: boolean }) => void;
+  let resolveOld!: (value: { projects: Stage12AgentProjectSummary[]; canWrite: boolean }) => void;
   const api = projectApi();
-  const old = new Promise<{ projects: Stage12AgentProject[]; canWrite: boolean }>((resolve) => {
-    resolveOld = resolve;
-  });
+  const old = new Promise<{ projects: Stage12AgentProjectSummary[]; canWrite: boolean }>(
+    (resolve) => {
+      resolveOld = resolve;
+    },
+  );
   api.listProjects.mockReturnValueOnce(old);
   const props = { api, onChange: vi.fn() };
   const view = render(<ProjectPicker {...props} workspaceId="old" />);
@@ -292,8 +311,51 @@ it('已切换的运行表单忽略旧工作区迟到的项目列表', async () =
   expect(await screen.findByText('当前工作区暂无已发布的 Agent 项目。')).toBeDefined();
 
   await act(async () => {
-    resolveOld({ projects: [firstProject], canWrite: true });
+    resolveOld({ projects: [summary(firstProject)], canWrite: true });
     await old;
   });
   expect(screen.queryByRole('option', { name: `${name} v1` })).toBeNull();
+});
+
+it('列表只带生效版本，选中项目后单独读取版本记录，失败可以重试', async () => {
+  const api = projectApi(firstProject);
+  const other = { ...draftProject, id: 'other', name: '合同核对助手' };
+  api.listProjects.mockResolvedValue({
+    projects: [summary(firstProject), summary(other)],
+    canWrite: true,
+  });
+  api.getProject.mockRejectedValueOnce(new Error('offline'));
+  const user = userEvent.setup();
+  render(<AgentProjects api={api} workspaceId="scope" />);
+
+  expect(await screen.findByText('无法读取版本记录。')).toBeDefined();
+  expect(screen.getByText(original.instructions)).toBeDefined();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: '编辑草稿' }).disabled).toBe(false);
+  await user.click(screen.getByRole('button', { name: '重试读取版本' }));
+  expect(await screen.findByRole('button', { name: '查看 v1' })).toBeDefined();
+  expect(api.getProject).toHaveBeenLastCalledWith('scope', 'travel', expect.any(AbortSignal));
+
+  await user.click(screen.getByRole('button', { name: /合同核对助手/ }));
+  expect(screen.queryByRole('region', { name: '版本记录' })).toBeNull();
+  expect(api.getProject).toHaveBeenCalledTimes(2);
+});
+
+it('项目数量已满时说明上限，不当成同名或版本冲突', async () => {
+  const api = projectApi();
+  api.createProject.mockRejectedValueOnce(
+    new ApiError(409, {
+      code: 'invalid_request',
+      message: '每个工作区最多创建 50 个 Agent 项目',
+      retryable: false,
+      details: { reason: 'quota_exceeded', resource: 'projects', limit: 50 },
+    }),
+  );
+  const user = userEvent.setup();
+  render(<AgentProjects api={api} workspaceId="scope" />);
+  await user.click(await screen.findByRole('button', { name: '新建项目' }));
+  await user.type(screen.getByRole('textbox', { name: '项目名称' }), name);
+  await user.type(screen.getByRole('textbox', { name: '运行指令' }), original.instructions);
+  await user.click(screen.getByRole('button', { name: '创建项目' }));
+  expect(await screen.findByText('每个工作区最多创建 50 个 Agent 项目。')).toBeDefined();
+  expect(screen.queryByText(/同名项目/)).toBeNull();
 });

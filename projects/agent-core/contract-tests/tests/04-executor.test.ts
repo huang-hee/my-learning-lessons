@@ -25,13 +25,19 @@ const shortTimeout = useTarget({ env: { LLM_TIMEOUT_MS: '800' } });
 const unreachableLlm = useTarget({ env: { LLM_BASE_URL: 'http://127.0.0.1:1/v1' } });
 
 async function expectFailure(api: Api, scenarioName: string, code: string) {
-  const { run, events, receivedAt } = await runToEnd(api, scenario(scenarioName));
+  const input = scenario(scenarioName);
+  const { run, events, receivedAt } = await runToEnd(api, input);
   expect(run.status).toBe('failed');
   expect(run.error?.code).toBe(code);
   expect(run.output).toBeNull();
   const terminal = expectSingleTerminalAtEnd(events);
   expect(terminal.type).toBe('run.failed');
   expect(terminal.data.error, 'run.failed 的错误应与任务的 error 一致').toEqual(run.error);
+  const messages = await api.messages(run.session_id);
+  expect(
+    messages.map(({ role, content }) => ({ role, content })),
+    '没有输出完的回复不应写入会话消息',
+  ).toEqual([{ role: 'user', content: input }]);
   return { run, events, receivedAt };
 }
 

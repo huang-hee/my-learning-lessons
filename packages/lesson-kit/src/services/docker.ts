@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
+import { isGone } from './ipc.ts';
+import { claimTempDir, removeDir } from './leftovers.ts';
 import type { ServiceSpec } from './shared.ts';
 
 /**
@@ -15,6 +17,8 @@ import type { ServiceSpec } from './shared.ts';
 export const CONTAINER_LABEL = 'mll-lesson-kit';
 /** 记着是哪个看护进程起的，收尾时按它把自己的容器一个不落地删掉 */
 const OWNER_LABEL = `${CONTAINER_LABEL}.owner-pid`;
+/** 看护进程在哪台机器（或哪个容器）上：几台机器共用一个 Docker 时，只有同一台上的进程号才能拿来判断 */
+const HOST_LABEL = `${CONTAINER_LABEL}.owner-host`;
 
 export interface CommandResult {
   code: number | null;
@@ -213,7 +217,7 @@ export interface Container {
 
 export async function runContainer(options: RunContainerOptions): Promise<Container> {
   const name = `mll-${options.image.split(':')[0]}-${randomBytes(5).toString('hex')}`;
-  const envDir = mkdtempSync(join(tmpdir(), 'mll-docker-env-'));
+  const { root: envDir } = claimTempDir('docker');
   const envFile = join(envDir, 'env');
   writeFileSync(
     envFile,
@@ -232,6 +236,8 @@ export async function runContainer(options: RunContainerOptions): Promise<Contai
     CONTAINER_LABEL,
     '--label',
     `${OWNER_LABEL}=${process.pid}`,
+    '--label',
+    `${HOST_LABEL}=${hostname()}`,
     // 只映射到本机回环地址的随机端口，局域网里的其他机器连不上
     '--publish',
     `127.0.0.1::${options.containerPort}`,
@@ -247,7 +253,7 @@ export async function runContainer(options: RunContainerOptions): Promise<Contai
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
   } finally {
-    rmSync(envDir, { recursive: true, force: true });
+    removeDir(envDir);
   }
   if (run.error !== undefined || run.code !== 0) {
     // docker 命令超时或被中止时，Docker 可能稍后才把容器建出来：按标签反复清理一阵
@@ -275,6 +281,29 @@ export async function removeOwnedContainers(env: NodeJS.ProcessEnv): Promise<num
     15_000,
   );
   const ids = list.stdout.split(/\s+/).filter((id) => id !== '');
+  if (ids.length > 0) await runDocker(['rm', '--force', ...ids], env, 30_000);
+  return ids.length;
+}
+
+/** 删掉本机上看护进程已经不在的容器：看护进程被 SIGKILL 时来不及删，容器会一直运行 */
+export async function removeAbandonedContainers(env: NodeJS.ProcessEnv): Promise<number> {
+  const list = await runDocker(
+    [
+      'ps',
+      '--all',
+      '--filter',
+      `label=${HOST_LABEL}=${hostname()}`,
+      '--format',
+      `{{.ID}} {{.Label "${OWNER_LABEL}"}}`,
+    ],
+    env,
+    15_000,
+  );
+  const ids = list.stdout
+    .split('\n')
+    .map((line) => line.trim().split(' '))
+    .filter(([, pid]) => Number(pid) > 0 && isGone(Number(pid)))
+    .map(([id = '']) => id);
   if (ids.length > 0) await runDocker(['rm', '--force', ...ids], env, 30_000);
   return ids.length;
 }

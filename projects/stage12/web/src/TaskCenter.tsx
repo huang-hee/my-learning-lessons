@@ -68,12 +68,14 @@ export function TaskCenter({
   workspaceId,
   active,
   changeToken,
+  onDirtyChange,
   ref,
 }: {
   api: TaskApi;
   workspaceId: string;
   active: boolean;
   changeToken: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
   ref?: Ref<{ returnToList: () => void }>;
 }) {
   const [selected, setSelected] = useState('');
@@ -231,6 +233,7 @@ export function TaskCenter({
                 clearError={() => action.clear('')}
                 back={() => transition(selected)}
                 changeToken={changeToken}
+                onDirtyChange={onDirtyChange}
               />
             </div>
           ) : selected ? (

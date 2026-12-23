@@ -2,32 +2,59 @@
 lesson: '8.15'
 language: rust
 goals:
-  - 说清 Serde 和 SQLite 各自在会话存储里处理什么
-  - 写出核对结果的 JSON 往返转换，并保留解码错误
+  - 说清 Serde 怎样决定 JSON 的样子，为枚举和可能缺失的字段选对写法
   - 写出 SQLite 的增量迁移和按会话读写的 SQLx 存储层
-  - 判断一批写入何时回滚，以及另一条连接何时能读到它
+  - 写出分得清原因的存储层错误，让上层知道该回答 404、409 还是 500
+  - 判断一批写入何时回滚，几处同时写入时谁等谁、谁会报错
 prerequisites:
   - '8.5'
   - '8.11'
   - '8.12'
+  - '8.14'
 ---
 
 ## 为什么需要
 
 昨天核对差旅报销时，系统用的是 `travel/expense-policy` v1，每晚 500 元。今天制度换成 v2，每晚 650 元。服务重开后再看昨天的会话，历史结果仍应显示 500 元。财务库 `finance` 里也有一份叫 `expense-policy` 的文档，只存文档名会把两份制度混在一起。
 
-运行 `pnpm lesson demo 8.15`，第 2 幕关闭连接池、打开同一个 SQLite 文件，仍能读回当时的库、文档、版本和金额。出差 B 是另一份会话，它的记录数保持为 0。
+运行示例，看存储层要处理的几件事。
+
+<Command step={1} title="运行示例" command="pnpm lesson demo 8.15" />
 
 ```text title="运行输出（节选）"
 第 2 幕 · 关掉连接池，再打开同一个文件
-travel/expense-policy v1：每晚 500 元
-travel/expense-policy v2：每晚 650 元
+travel/expense-policy v1：每晚 500 元，OverLimit { exceeded: 100 }
+travel/expense-policy v2：每晚 650 元，WithinLimit
 出差 B 的核对记录：0 条
+第 3 幕 · 第二条冲突后的批次结果
+出差 A：序号 1 冲突，HTTP 接口回答 409
+出差 A 剩下 2 条
+出差 C：会话不存在，HTTP 接口回答 404
+第 4 幕 · 同一数据库的两条连接
+提交前，另一连接看到 0 条
+提交后，另一连接看到 1 条
+等对方提交后写入成功，分到序号 5
 ```
 
-本课做一个会话存储层。调用者传入会话 ID 和核对记录，存储层负责转换、查询和提交。8.17 实战也用 SQLite 保存数据，数据库客户端选用同步的 `rusqlite`，把查询和事务放到 `spawn_blocking` 里执行。本课用 SQLx 的异步接口来展示相同的持久化和事务边界。
+关掉再打开，记录还在。一批里有一条写不进去，整批都不留。失败时说得出原因，上层能选对状态码。别人正在写的时候，等一等再写。
+
+本课做的就是这样一个会话存储层。8.17 实战也用 SQLite，数据库客户端换成同步的 `rusqlite`，查询和事务放到 `spawn_blocking` 里执行。迁移、事务、写锁这些规则两边相同。
 
 ## 原理
+
+本节的小示例在同一个目录下运行。依赖的写法见 8.9。首次编译会把 SQLite 的 C 源码一起编译，需要本机有 C 编译器，时间也长一些。
+
+```bash
+cd lessons/stage-8/8-15-serde-database/examples
+```
+
+### derive 生成的是读写代码
+
+序列化是把内存里的值转成能保存或传输的样子，反序列化是反过来。分工是这样的：
+
+- `serde` 定义两个 trait：`Serialize` 和 `Deserialize`，说的是「这个类型由哪些部分组成」。
+- `#[derive(Serialize, Deserialize)]` 是 [8.12](/stage-8/8-12-macros/) 讲过的派生宏，编译时读你的结构体，生成这两个 trait 的实现。
+- `serde_json` 负责 JSON 这种格式。换成 TOML、MessagePack，类型不用改，换一个格式的包就行。
 
 <Figure
   name="stage-8/8-15-serde-database/check-storage"
@@ -35,39 +62,281 @@ travel/expense-policy v2：每晚 650 元
   alt="PolicyCheck 经过 Serde 编码得到 JSON 文本，SQLx 把文本绑定到 SQL 并写入 SQLite 文件。表中的会话 ID 和序号定位一条结果。"
 />
 
-### JSON 解码要检查结构
+和 JS 的差别在读的那一半。`JSON.parse` 读出什么算什么，类型靠你另外断言。`serde_json::from_str` 已经知道目标是 `PolicyCheck`，字段缺了、类型错了都返回 `Err`。它相当于 `JSON.parse` 加上 zod 的 `parse`，也相当于 [3.6](/stage-3/3-6-data-modeling/) 里 Pydantic 的 `model_validate_json`。
 
-序列化是把内存里的值转成能保存或传输的表示。本课用 JSON。Serde 根据 `derive` 生成类型的读写能力，`serde_json` 负责把这些值写成 JSON 文本、再从 JSON 文本读回来。这个分工像 TypeScript 类型配上运行时校验器及 JSON 编解码。在 JS 里，`JSON.parse` 能读出缺字段的 `{}`。Rust 里，`serde_json::from_str` 已经知道目标是 `PolicyCheck`，缺了必填字段就返回 `Err`。
+它检查的是形状。`nightly_limit` 必须是能放进 `u32` 的整数，这一条它管。这份制度今天是不是还有效，它不管。
 
-```rust file="../../../../lessons/stage-8/8-15-serde-database/solution/src/main.rs" lines="52-62"
+派生是一层一层来的，里面的类型也得派生：
+
+```rust title="只给外层写了 derive" file="../../../../lessons/stage-8/8-15-serde-database/examples/src/bin/bad_no_serialize.rs" lines="3-11"
+```
+
+```bash
+cargo check -q --bin bad_no_serialize
 ```
 
 ```text title="运行输出（节选）"
-{"library":"travel","document":"expense-policy","version":"v1","nightly_limit":500}
-还原成原值：true
-拒绝缺字段的 JSON：true
+error[E0277]: the trait bound `Verdict: serde::Serialize` is not satisfied
+    --> src/bin/bad_no_serialize.rs:7:10
+     |
+   7 | #[derive(Serialize)]
+     |          ^^^^^^^^^ unsatisfied trait bound
+...
+  10 |     verdict: Verdict,
+     |     ------- required by a bound introduced by this call
+     |
+help: the trait `Serialize` is not implemented for `Verdict`
+    --> src/bin/bad_no_serialize.rs:3:1
+     |
+   3 | struct Verdict {
+     | ^^^^^^^^^^^^^^
+     = note: for local types consider adding `#[derive(serde::Serialize)]` to your `Verdict` type
+     = note: for types from other crates check whether the crate offers a `serde` feature flag
 ```
 
-`encode_check` 借用结构体，生成一份调用者拥有的 `String`。解码只借用输入 `&str`，返回的结构体拥有自己的 `String` 字段。输入的 JSON 字符串被释放后，调用者依然能用已经解码的值。这里检查字段形式和类型，例如上限必须能存进 `u32`，制度真实生效日期仍由业务逻辑判断。
+报错指着外层的 `derive(Serialize)`，因为出错的代码是它生成的。真正要改的地方看 `help` 那行：`Verdict` 没有实现 `Serialize`。下面的 `note` 给了改法：自己的类型就加上派生；别人包里的类型，看它有没有 `serde` 特性可开，这是 8.9 讲过的可选依赖。
+
+### 枚举在 JSON 里的四种样子
+
+JSON 没有枚举，得约定怎么写。同一个枚举，Serde 给了四种表示，换一行属性就行：
+
+```rust title="四个枚举只差一行属性" file="../../../../lessons/stage-8/8-15-serde-database/examples/src/bin/enum_shapes.rs" lines="5-34"
+```
+
+```bash
+cargo run -q --bin enum_shapes
+```
+
+```text title="运行输出"
+默认
+  {"Asked":"住宿能报多少"}
+  {"Checked":{"limit":650}}
+  "Closed"
+tag
+  写不出来：cannot serialize tagged newtype variant Tagged::Asked containing a string
+  {"type":"Checked","limit":650}
+  {"type":"Closed"}
+tag + content
+  {"type":"Asked","data":"住宿能报多少"}
+  {"type":"Checked","data":{"limit":650}}
+  {"type":"Closed"}
+untagged
+  "住宿能报多少"
+  {"limit":650}
+  null
+limit 写成了字符串，两种错误信息
+  tag：invalid type: string "650", expected u32
+  untagged：data did not match any variant of untagged enum Untagged
+```
+
+<Figure
+  name="stage-8/8-15-serde-database/enum-tagging"
+  caption="图 2　四种表示各靠什么认出变体"
+  alt="同一个值 Checked limit 650 的四种 JSON。默认表示把变体名当外层唯一的键。tag 表示加一个 type 字段，数据字段和它平铺。tag 加 content 表示用 type 记变体名、data 装数据。untagged 只有数据，没有标记，读的时候按声明顺序逐个试。"
+/>
+
+怎样选：
+
+- **给前端用，选 `tag`。**它就是 TypeScript 的可辨识联合，`switch (event.type)` 能直接收窄。Pydantic 里对应 `Field(discriminator="type")`。
+- **变体里包着一个字符串或数组，`tag` 写不出来**：输出第 6 行说的就是这件事，编译时不报错，运行到那里才失败。这时用 `tag` 加 `content`。
+- **对方的格式本来就没有标记，才用 `untagged`。**它按声明顺序逐个试，第一个对得上的就算数。看最后两行：同样是 `limit` 写成了字符串，`tag` 说得出哪里不对，`untagged` 只会说「哪个都不像」。
+
+变体名默认照抄 Rust 的写法，如 `OverLimit`。`rename_all = "snake_case"` 把它们统一改成 `over_limit`，`camelCase` 改成 `overLimit`。写在枚举上，它改的是变体名，变体里面的字段要用 `rename_all_fields`。写在结构体上，它改的是字段名。
+
+到这里就能读懂 8.20 桌面端的回答类型了：`#[serde(tag = "status", rename_all = "snake_case")]` 写在 `enum Answer` 上，前端收到的是 `{"status":"answered", …}` 或 `{"status":"refused", …}`。
+
+### 字段缺了、空了、多了
+
+数据库里的 JSON 会比程序活得久。今天写的代码要读去年的记录，去年没有的字段怎么办？
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/src/bin/fields.rs" lines="3-35"
+```
+
+```bash
+cargo run -q --bin fields
+```
+
+```text title="运行输出"
+宽松：缺的补默认值，多的忽略
+{"docId":"expense-policy","kbId":"travel"}
+  Loose { doc_id: "expense-policy", library: "travel", note: None, tags: [], nights: 1 }
+{"docId":"expense-policy","kbId":"travel","note":null,"pinned":true}
+  Loose { doc_id: "expense-policy", library: "travel", note: None, tags: [], nights: 1 }
+{"docId":"expense-policy","kbId":"travel","tags":null}
+  错误：invalid type: null, expected a sequence at line 1 column 53
+严格：多一个字段就拒绝
+{"docId":"expense-policy","ntoe":"写错了字段名"}
+  错误：unknown field `ntoe`, expected `docId` or `note` at line 1 column 32
+同样的错字，宽松时没有任何提示
+{"docId":"expense-policy","kbId":"travel","ntoe":"写错了字段名"}
+  Loose { doc_id: "expense-policy", library: "travel", note: None, tags: [], nights: 1 }
+写出：两个 None，写法不同
+{"limit":650,"note":null}
+```
+
+| 情况 | Serde | 对照 |
+| --- | --- | --- |
+| 缺必填字段 | 报错 | zod、Pydantic 一样 |
+| `Option<T>`，字段缺失 | `None` | Pydantic 的 `T \| None` 不写默认值时仍是必填 |
+| `Option<T>`，值是 `null` | `None` | 和缺失分不出来 |
+| `#[serde(default)]`，字段缺失 | 用类型的默认值 | zod 的 `.default()` |
+| `#[serde(default)]`，值是 `null` | 报错 | 有 `default` 不等于允许 `null` |
+| 多出来的字段 | 忽略 | Pydantic 默认也忽略 |
+| `"650"` 给 `u32` | 报错 | Pydantic 默认会转成数字 |
+
+写出的时候，值是 `None` 的字段不会消失，会写成 `null`。想让它不出现，就加上 `skip_serializing_if`，后面是一个返回 `bool` 的函数，返回 `true` 就不写。前端的 `JSON.stringify` 遇到 `undefined` 也会这样省掉。8.17 会用到它。
+
+「多出来的字段」要不要拒绝，看数据从哪里来：
+
+- **存下来的记录、别的服务发来的事件，忽略。**先升级的那台写进了新字段，还没升级的那台也得读得出来。这叫向前兼容。
+- **人手写的配置，拒绝。**`note` 错写成 `ntoe`，忽略的话没有任何提示，设置悄悄不生效。`deny_unknown_fields` 会把错字指出来，还列出认识的字段。
+
+所以存储层的规矩是：**新字段一律带默认值，旧字段不改名、不改类型。**必填的字段照旧必填。给 `version` 加 `default`，缺了它也能读，得到一条不知道按哪版核对的记录，比报错更糟。
 
 ### SQLite 文件要按版本升级
 
-SQLite 在进程里打开数据库文件，连接池负责借出和复用多个连接。关闭连接池会释放连接，文件里已经提交的数据还能重新读。示例给每次运行新建临时目录，程序完成后清理掉；实际应用会把文件放在长期保存的路径。
+SQLite 不是一个服务，是一个库，它在你的进程里直接读写一个文件。连接池负责借出和复用几条连接。关掉连接池，已经提交的数据还在文件里。
 
-迁移是一组带编号的数据库结构变更。第 1 版先创建 `sessions`，保存会话 ID 和标题。第 2 版再创建 `session_checks`，给旧会话增加保存核对记录的地方。SQLx 把执行成功的迁移版本和校验和写入 `_sqlx_migrations`。空文件要按顺序应用两份，已完成第 1 版的文件只补第 2 版，旧标题继续保留。
+**迁移**是一组带编号的结构变更，和 [2.11](/stage-2/2-11-orm-migrations/)、[3.12](/stage-3/3-12-database-migrations/) 讲过的是同一回事。第 1 版创建 `sessions`，保存会话 ID 和标题。第 2 版再创建 `session_checks`，存放核对记录。空文件按顺序执行两份，已经到第 1 版的文件只补第 2 版，旧标题都还在。
 
 ```sql file="../../../../lessons/stage-8/8-15-serde-database/solution/migrations/0001_sessions.sql" lines="1-4"
 ```
 
-会话 ID 和序号作为独立的列，给查询、顺序和唯一性提供依据。详细核对结果放进 `payload`，保留该次回答依据的完整快照。类似 React 列表中的 `key`，序号在同一份会话里唯一。SQLite 的联合主键把这项范围限制变成数据库能执行的规则。两个会话都能用序号 1。
+SQLx 怎么知道执行到哪了？它在库里建了一张 `_sqlx_migrations` 表，每执行一份就记下编号和内容的校验和。启动时先核对账本，再执行没做过的。所以执行过的文件不能再动，加一行注释也不行：
+
+```rust title="每次启动都是 Migrator::run" file="../../../../lessons/stage-8/8-15-serde-database/examples/src/bin/tampered.rs" lines="23-39"
+```
+
+```bash
+cargo run -q --bin tampered
+```
+
+```text title="运行输出"
+第一次启动：成功
+只加了一行注释：migration 1 was previously applied but has been modified
+删掉执行过的文件：migration 1 was previously applied but is missing in the resolved migrations
+还原第 1 版，新增第 2 版：成功
+账本 _sqlx_migrations
+  1 sessions 0EF37D64427E…
+  2 owner E22292102377…
+```
+
+它拦住的是一种很难查的情况：你的电脑上是改过的表，线上是没改过的表，两边的编号都写着 1。规矩只有一条：**已经合并的迁移只读，要改表就追加一份新的。**本机刚写、还没给别人用过的，删掉开发库重来就行。
+
+Windows 上要多留意一件事：Git 自动把换行改成 CRLF，文件内容就变了，校验和也跟着变。在 `.gitattributes` 里写 `*.sql text eol=lf`，两边的内容才一样。
+
+表里的会话 ID 和序号单独成列，查询、排序、判断重复都靠它们。详细结果放进 `payload` 一列，存当时的完整快照。序号像 React 列表的 `key`，在同一个会话里唯一就行。联合主键把这条规则交给数据库执行，两个会话都可以有序号 1。
+
+### 值只能绑定，不能拼进 SQL
+
+运行时查询有两个入口，区别在读出来的是什么：
+
+```rust title="从一行一行地取，到直接读成结构体" file="../../../../lessons/stage-8/8-15-serde-database/examples/src/bin/queries.rs" lines="20-32"
+```
+
+`FromRow` 也是派生宏，按列名把一行填进结构体，和列的先后无关。元组按位置填，列少的时候方便。
+
+`?` 是占位符，`bind` 按顺序给它们填值。值不经过 SQL 的语法分析，里面有引号也只是字符。换成拼接，用户输入就成了 SQL 的一部分：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/src/bin/queries.rs" lines="35-45"
+```
+
+```bash
+cargo run -q --bin queries
+```
+
+```text title="运行输出"
+query：东京出差
+query_as 读成元组：A 东京出差
+query_as 读成结构体：[Session { id: "A", title: "东京出差" }, Session { id: "B", title: "薪酬讨论" }]
+绑定：查到 0 条
+拼接：查到 2 条，[Session { id: "A", title: "东京出差" }, Session { id: "B", title: "薪酬讨论" }]
+```
+
+拼接的那次，别人的「薪酬讨论」也查了出来。这就是 SQL 注入。写出这段代码要特地套一层 `AssertSqlSafe`，意思是「我检查过了，出事算我的」。直接传拼好的字符串，编译不过：
+
+```bash
+cargo check -q --bin bad_concat
+```
+
+```text title="运行输出（节选）"
+error[E0277]: dynamic SQL strings should be audited for possible injections
+   --> src/bin/bad_concat.rs:8:17
+    |
+  8 |     sqlx::query(&sql).execute(&mut conn).await?;
+    |     ----------- ^^^^ dynamic SQL string
+    |     |
+    |     required by a bound introduced by this call
+    |
+    = help: the trait `SqlSafeStr` is not implemented for `&String`
+    = note: prefer literal SQL strings with bind parameters or `QueryBuilder` to add dynamic data to a query.
+            
+            To bypass this error, manually audit for potential injection vulnerabilities and wrap with `AssertSqlSafe()`.
+            For details, see the docs for `SqlSafeStr`.
+            
+    = note: this trait is only implemented for `&'static str`, not all `&str` like the compiler error may suggest
+```
+
+`query` 只收 `&'static str`，也就是写死在代码里的字符串。最后一行 `note` 提醒得很准：编译器会接着建议你改成 `&*sql`，照做还是不行，因为那是一个普通的 `&str`。要的是绑定，不是换一种引用。自己把 `'` 换成 `''` 再拼也不要：漏掉一处就是注入，换一种数据库，转义规则也可能不同。条件的个数不固定时，用 `QueryBuilder` 一段一段加，值仍然绑定。
+
+第三个入口是宏 `query!`。它在**编译时**连上数据库，检查表名、列名和类型：
+
+```bash
+cargo check -q --bin bad_query_macro
+```
+
+```text title="运行输出（节选）"
+error: set `DATABASE_URL` to use query macros online, or run `cargo sqlx prepare` to update the query cache
+ --> src/bin/bad_query_macro.rs:6:19
+  |
+6 |     let session = sqlx::query!("SELECT id, titel FROM sessions WHERE id = ?", "A")
+  |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `$crate::sqlx_macros::expand_query` which comes from the expansion of the macro `sqlx::query` (in Nightly builds, run with -Z macro-backtrace for more info)
+```
+
+没有数据库可连，就编译不过。先建一个示例库，再告诉它位置，写错的列名在编译时就露出来了：
+
+```bash
+cargo run -q --bin make_db
+DATABASE_URL=sqlite:target/tour.db cargo check -q --bin bad_query_macro
+```
+
+```text title="运行输出（节选）"
+error: error returned from database: (code: 1) no such column: titel
+ --> src/bin/bad_query_macro.rs:6:19
+```
+
+PowerShell 分两行写：先 `$env:DATABASE_URL = "sqlite:target/tour.db"`，再运行 `cargo check`。
+
+| 入口 | 什么时候发现写错 | 代价 |
+| --- | --- | --- |
+| `query` | 执行时 | 自己按列名取值 |
+| `query_as` 加 `FromRow` | 执行时 | 结构体的字段要和列对得上 |
+| `query!`、`query_as!` | 编译时 | 编译要能连上数据库，或者用 `cargo sqlx prepare` 把检查结果存进 `.sqlx` 目录并提交 |
+
+本课用前两种，不用装别的工具就能编译。写错列名要靠测试发现，所以存储层的每个查询都至少要有一条测试走到。
 
 ### 一批写入有同一个提交点
 
-把第 3 幕想成一次保存里追加两行。逐条执行并让 SQLite 自动提交时，第一行成功就已经持久化。第二行撞上已有序号并返回错误，第一行仍会留在文件里。事务把整批写入放到一个提交边界内，后面的写入失败时，可以把这一批已经做的修改一起撤销。
+一次保存两条记录，一条一条地执行，SQLite 默认每条自动提交。第一条成功的那一刻就已经生效，第二条失败也拉不回它。
 
-第 4 幕单独打开两条连接。写连接在事务里追加一行，读连接在提交前后各查询一次。这里使用默认隔离行为，两条连接各自使用独立缓存，读连接每次发出单次查询，能看出可见性的变化。会话之间按 ID 筛选，事务可见性则由数据库控制，两者解决的是不同的问题。
+<Figure
+  name="stage-8/8-15-serde-database/batch-rollback"
+  caption="图 3　第二条失败后，文件里剩下什么"
+  alt="会话原有序号 1 和 2，这一批写 3 和已经存在的 1。逐条自动提交时，写入 3 立即生效，写入 1 冲突后返回错误，文件里留下 1、2、3。放进一个事务时，写入 3 尚未提交，写入 1 冲突，事务离开作用域自动回滚，文件里仍是 1、2。"
+/>
 
-```rust file="../../../../lessons/stage-8/8-15-serde-database/solution/src/main.rs" lines="20-48"
+事务把整批放进一个提交点。`pool.begin()` 借出一条连接并开始事务，得到的 `Transaction` 是一个守卫，和 8.8 的锁守卫是一类东西。调用 `commit()` 才生效。没提交就离开作用域，`Drop` 会启动回滚，所以中途用 `?` 返回不用写清理代码。
+
+有两种写法看起来也对，其实不行：
+
+- **先查有没有重复，再逐条插入。**它只防住了「序号重复」这一种失败。磁盘写满、触发器拒绝、进程被杀，都会停在一半。
+- **不开事务，出错后把已经插入的删掉。**删除之前，别的连接已经读到了那条记录。删除本身也可能失败，进程这时退出就没人删了。
+
+没提交的数据别人看不到，可以用两条连接验证。写连接在事务里追加一行，读连接在提交前后各查一次：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/solution/src/main.rs" lines="30-56"
 ```
 
 ```text title="运行输出（节选）"
@@ -75,86 +344,260 @@ SQLite 在进程里打开数据库文件，连接池负责借出和复用多个�
 提交后，另一连接看到 1 条
 ```
 
+### 错误要让调用者分得清
+
+[8.14](/stage-8/8-14-axum/) 里，处理函数把失败变成 `ApiError`，由 `IntoResponse` 决定状态码。存储层如果只返回一个 `Box<dyn Error>`，上面那层就只剩翻文字这一条路。先看数据库都告诉了我们什么：
+
+```bash
+cargo run -q --bin constraint_errors
+```
+
+```text title="运行输出"
+INSERT INTO session_checks VALUES ('A', 1)
+  kind    UniqueViolation
+  code    1555
+  message UNIQUE constraint failed: session_checks.session_id, session_checks.seq
+INSERT INTO session_checks VALUES ('C', 1)
+  kind    ForeignKeyViolation
+  code    787
+  message FOREIGN KEY constraint failed
+INSERT INTO session_checks VALUES ('A', NULL)
+  kind    NotNullViolation
+  code    1299
+  message NOT NULL constraint failed: session_checks.seq
+INSERT INTO session_cheks VALUES ('A', 2)
+  kind    Other
+  code    1
+  message no such table: session_cheks
+```
+
+`message` 是给人看的，换个数据库就不一样。`code` 是各家自己的编号。`kind()` 是 SQLx 归好的类，主键冲突和唯一约束冲突都是 `UniqueViolation`，换数据库也不用改。按它来分：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/solution/src/error.rs" lines="7-17"
+```
+
+这是 8.5 分层错误的用法：每一种对应一个不同的处理办法，而不是对应一种底层原因。
+
+| 存储层的错误 | 谁来处理 | HTTP 接口的回答 |
+| --- | --- | --- |
+| `SessionNotFound` | 客户端换一个会话 | 404 |
+| `DuplicateSeq(seq)` | 客户端重新取序号再试 | 409 |
+| `Corrupt { seq, .. }` | 维护者去查这条记录 | 500，原因只进日志 |
+| `Database(..)` | 维护者看磁盘、文件、迁移 | 500，原因只进日志 |
+
+后两种都带着原始错误，`source()` 能追下去。对外只说「服务内部出错了」，SQL 和文件路径不能出现在响应里。
+
+`Corrupt` 要报错，不能跳过那条接着读。跳过以后页面上少一条记录，没有任何提示，用户会以为那次核对没有做过。
+
+### 两处同时写：谁等谁
+
+SQLite 同一时刻只允许一个写事务，锁的是整个文件。另一个要写，就得等。等多久由 `busy_timeout` 决定，SQLx 默认 5 秒，超过了就报 `database is locked`。
+
+但是等待并不总是起作用。下面三次试验里，另一条连接都占着写锁 300 毫秒，我的事务都是先读末尾序号，再写下一条：
+
+```rust title="begin 参数决定怎样开始事务" file="../../../../lessons/stage-8/8-15-serde-database/examples/src/bin/locked.rs" lines="18-25"
+```
+
+```bash
+cargo run -q --bin locked
+```
+
+```text title="运行输出"
+不等待，BEGIN IMMEDIATE
+  error returned from database: (code: 5) database is locked
+最多等 5 秒，BEGIN IMMEDIATE
+  等到对方提交：true，读到 3，写入 4
+最多等 5 秒，BEGIN
+  error returned from database: (code: 5) database is locked
+```
+
+第三次也设了 5 秒，却马上失败。
+
+<Figure
+  name="stage-8/8-15-serde-database/write-lock"
+  caption="图 4　先读后写，要一开始就拿写锁"
+  alt="左列用 BEGIN：开始时不拿锁，SELECT 拿到读锁并读到旧末尾 1，INSERT 要升级成写锁而对方占着，立即报 database is locked，等待时间不起作用。右列用 BEGIN IMMEDIATE：一开始就要写锁，对方占着就等待，对方写入 2 并提交后，SELECT 读到新末尾 2，再写入 3 并提交成功。"
+/>
+
+`BEGIN` 的意思是「用到什么锁再拿什么锁」。先 `SELECT` 就拿了读锁，等要写的时候再升级。这时两边互相等：对方提交要等我放开读锁，我升级要等对方放开写锁。SQLite 看出等下去没有结果，就不等了。`BEGIN IMMEDIATE` 一开始就拿写锁，拿不到就在那里等，等到以后读的一定是最新的。
+
+记住一条就够了：**事务里先读后写，用 `begin_with("BEGIN IMMEDIATE")`。**只有插入、没有读的事务，第一条语句就要写锁，用 `begin()` 也会好好等。
+
+读和写之间又怎样？默认的日志方式下，一个没结束的读会挡住写入的提交。换成 WAL（预写日志），新内容先写进旁边的 `-wal` 文件，读的照旧读原来的内容：
+
+```bash
+cargo run -q --bin wal
+```
+
+```text title="运行输出"
+默认的回滚日志
+  写入失败：error returned from database: (code: 5) database is locked
+  报表两次都读到 0、0 条，结束后读到 0 条
+WAL
+  写入成功
+  报表两次都读到 0、0 条，结束后读到 1 条
+```
+
+读的时间长、写的又不能停，就打开它：`.journal_mode(SqliteJournalMode::Wal)`。设置记在文件里，以后的连接都生效。代价有三个：旁边会多出 `-wal` 和 `-shm` 两个文件，复制数据库不能只拷主文件；不能放在网络盘上；读事务一直不结束，`-wal` 会越来越大。同一时刻仍然只有一个写事务。
+
+最后是连接池的上限。读可以并行，多几条连接有用。写只能排队，连接再多也不会更快。40 个请求一起写，等待时间设成 100 毫秒：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/src/bin/pool_limit.rs" lines="9-22"
+```
+
+```bash
+cargo run -q --bin pool_limit
+```
+
+```text title="运行输出，失败的个数，数字取决于机器"
+上限 40：40 个请求失败 33 个
+上限 1：40 个请求失败 0 个
+上限 1，事务里又向池子要连接
+  pool timed out while waiting for an open connection
+```
+
+上限 40 时，40 条连接一起在 SQLite 门口抢，抢不到的等到超时。上限 1 时，大家在池子里按先后排队，一个都没失败。写得多的服务常常开两个池：写池上限 1，读池多几条。
+
+输出最后一行是上限 1 的陷阱：手里拿着事务，又去 `&pool` 要第二条连接，自己等自己。**事务里的每条语句都要用 `&mut *tx`。**
+
+上限是 10 时，把写入交给 `&pool`，结果要看事务手里有没有写锁：
+
+- 用 `BEGIN` 开始，还没写过东西：那条写入马上成功，但是跑到了事务外面。事务回滚了，它还留着。
+- 用 `BEGIN IMMEDIATE` 开始，或者已经写过：第二条连接等满 `busy_timeout`，再报 `database is locked`。挡住它的是你自己的事务。
+
+### 换成 PostgreSQL 要改什么
+
+SQLite 适合一台机器上的一个服务，或者桌面应用。几台服务器要共用数据，就要换成 [2.9](/stage-2/2-9-sql-postgresql/) 的 PostgreSQL。存储层的函数签名不用动，里面要改这些：
+
+| 位置 | SQLite | PostgreSQL |
+| --- | --- | --- |
+| 依赖特性 | `sqlite-bundled` | `postgres`，需要加密连接时再选一个 `tls-…` |
+| 连接池 | `SqlitePool`，文件路径 | `PgPool`，连接地址 |
+| 占位符 | `?` | `$1`、`$2` |
+| 迁移 | `INTEGER`、`TEXT` | `BIGINT`、`TEXT`、`JSONB`，另写一套文件 |
+| 外键 | SQLx 帮你打开，别的客户端要自己开 | 一直检查 |
+| 先读后写 | `BEGIN IMMEDIATE` 锁整个文件 | `SELECT … FOR UPDATE` 锁会话那一行，见 [2.10](/stage-2/2-10-transactions-indexes/) |
+| 事务里一条失败 | 其余语句还能继续 | 整个事务作废，只能回滚 |
+
+占位符、迁移、`BEGIN IMMEDIATE` 忘了改，一运行就报错。要小心的是把它换成普通的 `BEGIN`、却忘了 `FOR UPDATE`：不报错，只在两处同时写时撞上同一个序号。`kind()` 的分类两边相同，这部分代码不用动。
+
 ## 动手写
 
-从仓库根目录运行 `pnpm lesson start 8.15`，得到 `workspace/8.15/`。起始代码配好了依赖、连库、建会话和读取会话标题的函数。它能运行，判题通过 0 条。每步改完回到仓库根目录运行 `pnpm lesson test 8.15` 判题，再用 `pnpm lesson demo 8.15 --mine` 看本步的输出。
+从仓库根目录运行 `pnpm lesson start 8.15`，得到 `workspace/8.15/`。起始代码配好了依赖、连接、建会话和读取标题的函数，`src/error.rs` 里写好了 `StoreError`。它能运行，判题通过 0 条。每步改完回到仓库根目录运行 `pnpm lesson test 8.15` 判题，再用 `pnpm lesson demo 8.15 --mine` 看这一步的输出。
 
-首次编译需要 Cargo 能获取锁文件里的依赖，也需要可用的 C 编译工具链，因为 SQLite 源码随依赖一起编译。依赖缓存好后可以离线构建。运行和判题由 SQLite 创建临时数据库文件，全程只用本机文件，无需安装数据库服务、`sqlx-cli` 或配置 `DATABASE_URL`。
+首次编译需要 Cargo 能获取锁文件里的依赖。下载好以后可以离线构建。运行和判题都用临时的数据库文件，不用安装数据库服务，也不用配置 `DATABASE_URL`。
 
 ### 第 1 步 · 接通 JSON 往返
 
-打开 `src/lib.rs`，在文件顶部两组现有 `use` 之间加上 Serde 的导入。
+打开 `src/lib.rs`，在 `use sqlx::` 那一行上面加上 Serde 的导入：
 
-```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step1/src/lib.rs" lines="1-4"
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step1/src/lib.rs" lines="7-7"
 ```
 
-用下面的代码替换 `PolicyCheck`（连同 `derive`）和紧随其后的 `encode_check`、`decode_check`。把 `serde_json::Result` 原样传回，让调用者能处理语法或字段类型错误。返回类型给了 `from_str` 推断目标类型的依据。
+替换 `Verdict` 和 `PolicyCheck` 两个类型，连同它们上面的 `derive`。结论用 `tag`，JSON 里就有一个 `status` 字段。`verdict` 是后来加的字段，要带默认值，旧记录才读得出来。`Verdict` 的默认值由 `#[default]` 标在 `Pending` 上：
 
-```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step1/src/lib.rs" lines="8-22"
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step1/src/lib.rs" lines="10-29"
 ```
 
-判题应通过 **2/7**。示例第 1 幕能打印出核对字段和两个 `true`，第 2 幕还读不到核对记录。
+再替换紧跟着的 `encode_check` 和 `decode_check`。返回类型告诉了 `from_str` 要读成什么，不用另外标：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step1/src/lib.rs" lines="31-37"
+```
+
+判题除了调用这两个函数，还会把 `Verdict` 和 `PolicyCheck` 直接交给 `serde_json`。用 `derive`，或者自己写 `impl Serialize`、`impl Deserialize` 都可以。只在两个函数里手工拼拆 `Value` 不行：HTTP 接口用 `Json<PolicyCheck>` 回答时，靠的是类型自己会写。
+
+判题应通过 **3/9**。示例第 1 幕能打印出带 `status` 的 JSON，旧记录读成 `Pending`。
 
 ### 第 2 步 · 升级表结构并读写 SQLite
 
-在 `migrations/0001_sessions.sql` 旁新增 `migrations/0002_session_checks.sql`。保留原来的第 1 版文件。外键是「这条记录属于已存在的会话」的数据库约束，起始代码在 SQLx 的连接选项里已经开启了检查。
+在 `migrations/0001_sessions.sql` 旁新建 `migrations/0002_session_checks.sql`，第 1 版的文件不要动：
 
 ```sql file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/migrations/0002_session_checks.sql" lines="1-6"
 ```
 
-`SessionStore::open` 在返回连接池前执行 `sqlx::migrate!().run(&pool)`。宏编译时读取 `migrations/` 并把迁移放进程序，`run` 打开数据库后才执行待应用的 SQL。项目根的 `build.rs` 已经告诉 Cargo 在迁移目录变化时重新构建。
+`SessionStore::open` 已经写了 `sqlx::migrate!().run(&pool)`。宏在编译时读 `migrations/`，把 SQL 放进程序里，所以部署时不用另外带上这些文件。`build.rs` 告诉 Cargo：目录变了就重新编译。
 
-```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="34-43"
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="50-58"
 ```
 
-在同一个 `impl SessionStore` 中，替换 `checks` 和 `append` 两个函数。`checks` 把每行的两列读成 `(i64, String)`，按序号排列，再解码成 `ReviewEntry`。`fetch_all` 返回的行由调用者拥有，`into_iter` 取出每行的序号和字符串。在 `map` 里返回 `Result`，末尾的 `collect` 会在任何一条解码失败时交回错误。
+然后替换 `checks` 和 `append`。`checks` 把每行读成 `(i64, String)`，按序号排好，再解码。解码失败时把序号一起交出去。末尾的 `collect` 遇到第一个 `Err` 就停下来返回它，这是 8.7 讲过的：
 
-```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="62-77"
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="77-90"
 ```
 
-`append` 只借用传进来的记录切片。`bind` 把值交给 SQL 的 `?` 占位符，顺序与列一致。会话 ID 里的引号会按原样保存。`query(...)` 是运行时查询，表名或列名写错时在执行时返回错误。`query!(...)` 是 SQLx 的另一套编译期查询检查接口，本课专注于运行时查询和嵌入迁移。
+`append` 先写成最直接的样子，一条一条地插入：
 
-```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="79-89"
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step2/src/lib.rs" lines="93-107"
 ```
 
-判题应通过 **6/7**。第 2 幕读回两条历史结果。第 3 幕先写入新的财务库记录，再碰到重复序号。`拒绝重复序号` 是 `true`，出差 A 却剩下了 3 条。
-
-### 第 3 步 · 让整批一起提交
-
-再替换 `src/lib.rs` 里的 `append`。在循环外开启事务，在末尾提交，循环里的每条语句都使用这次事务所持有的连接。`&mut *tx` 先通过事务取到里面的连接，再为这条查询借用该连接。执行第二条语句出错时，`?` 让函数提前返回。此时事务没有提交，SQLx 在事务离开作用域时启动回滚。
-
-```rust file="../../../../lessons/stage-8/8-15-serde-database/solution/src/lib.rs" lines="79-91"
-```
-
-判题应通过 **7/7**。第 3 幕仍然报告冲突，这次原有两条继续保留，批次里的新记录也被撤销。
+判题应通过 **6/9**。看第 3 幕：
 
 ```text title="运行输出（节选）"
 第 3 幕 · 第二条冲突后的批次结果
-拒绝重复序号：true
-出差 A 剩下 2 条
+出差 A：数据库操作失败，HTTP 接口回答 500
+出差 A 剩下 3 条
+出差 C：数据库操作失败，HTTP 接口回答 500
 ```
+
+两个问题都在这里：原因分不出来，还多留下了一条。
+
+### 第 3 步 · 整批一起提交，失败说清原因
+
+先把 `use sqlx::` 那一行换成下面这行：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step3/src/lib.rs" lines="8-8"
+```
+
+在 `src/lib.rs` 末尾加上 `insert`。它只管插入一条，并把约束错误翻译成 `StoreError`。参数是一条连接，所以放进哪个事务由调用者决定：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step3/src/lib.rs" lines="112-134"
+```
+
+认不出的错误一定要原样交出去。写成「失败就当作序号冲突」，磁盘写满时客户端会不停地换序号重试。
+
+再替换 `append`。`&mut tx` 能当作 `&mut SqliteConnection` 传进去，因为 `Transaction` 实现了 `DerefMut`：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step3/src/lib.rs" lines="93-100"
+```
+
+判题应通过 **8/9**。第 3 幕变成了 409 和 404，出差 A 剩下 2 条。
+
+### 第 4 步 · 由存储层分配序号
+
+两个窗口同时核对，都自己算「下一个序号」，就会撞在一起。替换 `append_next`，让存储层来分。先读末尾、再写下一条，正是要一开始就拿写锁的情况：
+
+```rust file="../../../../lessons/stage-8/8-15-serde-database/examples/steps/step4/src/lib.rs" lines="103-114"
+```
+
+`COALESCE(MAX(seq), 0)` 处理空会话，`MAX` 在没有记录时得到 `NULL`。
+
+判题应通过 **9/9**。第 4 幕最后一行说明它等到了对方提交，再接着编号。
 
 ## 常见错误
 
+### 旧记录升级后全部读不出来
+
+给 `PolicyCheck` 加了 `verdict`，忘了写 `#[serde(default)]`。库里的旧记录没有这个字段，读取时报 ``missing field `verdict` ``，这一条坏了，整个会话都打不开。加字段时同时加上默认值，并拿一条真实的旧记录写进测试。
+
 ### 明明少了制度版本，解码却成功了
 
-用 `#[serde(default)]` 给 `version` 填空字符串，会让缺字段的 JSON 通过。保留必填的 `String`，把解码错误传给调用者。判题会逐个省略四个必填字段，也会传入类型错误和语法错误的输入。
+反过来，给 `version` 也加上 `#[serde(default)]`，缺字段的 JSON 就会读成空字符串。默认值只给「缺了也说得通」的字段。判题会逐个省略四个必填字段，也会传入类型错误和不认识的结论。
 
-### 旧会话升级后没有核对记录表
+### 启动时报 migration 1 was previously applied but has been modified
 
-只保留第 1 版 SQL 时，读取旧标题仍然成功。判题会准备一份已经执行迁移 1 的数据库，检查升级结果和新表。把第 2 版放在同一目录，保留第 1 版的内容，重开时让 SQLx 补齐版本。
+改了已经执行过的迁移文件，哪怕只多一列、一个空格。判题的说明里，这个错误叫 `VersionMismatch(1)`，括号里是迁移的编号。还原那个文件，把改动写成新的一份。别去改 `_sqlx_migrations` 里的校验和，那样只是让程序不再提醒你，表还是旧的。
 
 ### 出差 B 查到了出差 A 的结果
 
-去掉查询里的会话过滤就会混读。保留 `WHERE session_id = ?`，再绑定本次查询的会话 ID。判题给不同会话写入相同序号，也会检查只差大小写的两个 ID（如 `Trip` 和 `trip`）能否各自读回自己的结果。
-
-### 没有会话也能写入核对记录
-
-通过 `foreign_keys(false)` 关闭检查后，表里的外键约束无法挡住孤立行。对存储连接启用检查。判题先确认合法会话可写，再尝试给不存在的会话写入。
+去掉查询里的会话过滤就会混读。保留 `WHERE session_id = ?`，再绑定本次的会话 ID。判题给不同会话写入相同序号，也会检查只差大小写的两个 ID（如 `Trip` 和 `trip`）能否各自读回自己的结果。
 
 ### 写入返回错误，刷新后仍多出一条
 
-第 2 步就能看到这个现象。每条插入单独提交，第二条失败时第一条已经生效。把两条插入放进同一个事务并统一提交。判题用另一条连接核对错误返回后的状态。
+第 2 步就能看到这个现象。每条插入单独提交，第二条失败时第一条已经生效。每条各开一个事务也一样。整批放进同一个事务，最后提交一次。开了事务，循环里却一直用 `&self.pool`，每条插入仍然各自提交。
+
+### 开了事务，一有别人写入就报 database is locked
+
+`append_next` 用了 `begin()`。平时一个人测不出来，两处同时写就报错，调大 `busy_timeout` 也没用。先读后写的事务换成 `begin_with("BEGIN IMMEDIATE")`。
 
 ## 自测题
 
@@ -168,18 +611,18 @@ SQLite 在进程里打开数据库文件，连接池负责借出和复用多个�
 
 <Quiz
   type="single"
-  question="一个 SQLite 文件已经完成迁移 1，里边有一条旧会话。新增迁移 2 后用 SQLx 重开，会发生什么？"
-  options={['从头创建数据库文件', '保留旧行，应用迁移 2', '重新执行两个版本的 SQL', '只读取已有表，跳过新版本']}
-  answer={2}
-  explanation="SQLx 根据已成功执行的版本补做迁移 2，旧会话仍在 sessions。重复执行迁移 1 会尝试创建一个已存在的表。"
+  question="前端想写 switch (event.type) 并得到类型收窄，后端的 Rust 枚举该加哪个属性？变体都带命名字段。"
+  options={['不加，用默认表示', '#[serde(untagged)]', '#[serde(tag = "type")]', '#[serde(deny_unknown_fields)]']}
+  answer={3}
+  explanation="tag 把变体名写进 type 字段，和其他字段平铺，正好是 TypeScript 的可辨识联合。默认表示把变体名当成外层的键，前端得先看有哪个键。untagged 根本没有标记。"
 />
 
 <Quiz
   type="single"
-  question="甲、乙两个会话各有一条序号 1 的核对记录。用 (session_id, seq) 做主键会怎样？"
-  options={['第二条会因为序号 1 已经存在而失败', '第二条会覆盖原有的序号 1', '两条都能保存', '要把序号改成唯一的会话标题']}
-  answer={3}
-  explanation="唯一性约束作用于整对值。只有会话 ID 和序号同时相同才冲突，两个会话可以各自从 1 开始。"
+  question="上线后发现 0001 少建了一列。库里已经有数据，该怎么改？"
+  options={['改 0001，加上这一列', '新增一份迁移，用 ALTER TABLE 加列', '改 0001，再删掉账本里的那一行', '改 0001，再更新账本里的校验和']}
+  answer={2}
+  explanation="改动执行过的文件，启动时校验和对不上。删掉账本那一行，会重新执行建表语句，表已经存在就报错。改校验和只是让程序不再提醒，线上的表仍然没有这一列。"
 />
 
 <Quiz
@@ -192,31 +635,49 @@ SQLite 在进程里打开数据库文件，连接池负责借出和复用多个�
 
 <Quiz
   type="single"
-  question="先执行第一条 INSERT，然后第二条因主键重复而失败。哪种做法能使这次保存的两条数据都不落库？"
-  options={['用同一个事务写完再提交', '每条执行后立即提交，末尾统一返回错误', '等待两条插入任务都结束再返回', '在出错时重试第二条语句']}
+  question="一批要写三条。有人先查过没有重复序号，再不开事务逐条插入。什么情况下仍会只写进去一部分？"
+  options={['第三条插入时磁盘写满', '三条的序号不是从小到大', '第一条的序号和别的会话相同', '查询和插入用了同一个连接池']}
   answer={1}
-  explanation="两条语句在同一个尚未提交的事务中时，回滚能撤销第一条。等待任务或者统一返回错误都无法撤销已经提交的写入。"
+  explanation="事先检查只能排除想得到的失败。磁盘写满、触发器拒绝、进程退出都发生在插入的时候，前两条已经提交，撤不回来。不同会话可以有相同序号，序号的先后也不影响插入。"
+/>
+
+<Quiz
+  type="single"
+  question="事务用 begin() 开始，先 SELECT 再 INSERT，busy_timeout 是 5 秒。INSERT 时另一条连接正占着写锁，会怎样？"
+  options={['等对方提交，最多 5 秒', '两条连接各写各的，都成功', '立刻报 database is locked', '自动重新执行 SELECT 再写入']}
+  answer={3}
+  explanation="SELECT 之后它手里有读锁，对方提交要等它放手，它又在等对方。SQLite 判断等待没有结果，直接返回错误。用 BEGIN IMMEDIATE 开始，才会在拿写锁那一步等待。"
+/>
+
+<Quiz
+  type="single"
+  question="连接池上限是 10。append 开了事务 tx，循环里却写成了 .execute(&self.pool)。会发生什么？"
+  options={['编译不过，必须传 tx', '语句在事务里执行，和写 &mut *tx 一样', '第一次执行就报 PoolTimedOut', '它用了另一条连接，不受这个事务管']}
+  answer={4}
+  explanation="池子里还有空闲连接，它借了另一条，写入和回滚都与 tx 无关。如果 tx 已经写过东西，或者用 BEGIN IMMEDIATE 开始，这条语句会等满 busy_timeout，再报 database is locked。上限是 1 时才会等不到连接而超时。"
 />
 
 <Quiz
   type="single"
   question="会话 ID 的值是 “杭州'一”。怎样让 SQL 按原样查找它？"
-  options={['先去掉单引号再查询', '把它作为值绑定到 ? 上', '在业务端给 ID 两头再加引号', '把 ID 写进迁移文件再构建']}
+  options={['先去掉单引号再查询', '把它作为值绑定到 ? 上', '用 format! 拼好，再套上 AssertSqlSafe', '在业务端给 ID 两头再加引号']}
   answer={2}
-  explanation="SQLx 将参数值与 SQL 语法分开处理。删除原来的引号会改变 ID，查找的是另一条记录。"
+  explanation="绑定的值不参与 SQL 的语法分析，引号只是一个普通字符。去掉引号查的是另一个会话。AssertSqlSafe 不做任何检查，拼进去的单引号会让语句出错，换成恶意输入就是注入。"
 />
 
 ## 练习
 
-判题会检查以下 7 条要求。
+判题会检查以下 9 条要求。`Verdict` 和 `PolicyCheck` 要能直接交给 `serde_json`，不能只靠那两个函数转换。
 
-- 把制度核对结果序列化为 JSON，再还原制度库、文档、版本和每晚上限
-- 拒绝语法错误、缺少必填字段或字段类型错误的 JSON
+- Verdict 和 PolicyCheck 能直接交给 serde_json 写出再读回，结论写成带 status 字段的对象
+- 拒绝语法错误、缺少必填字段、字段类型错误或结论不认识的 JSON
+- 没有结论的旧记录按待核对读回，多出来的字段不影响读取
 - 在已迁移到第 1 版的数据库上应用第 2 版迁移，保留会话标题
-- 关闭并重开同一 SQLite 文件后，按序号读回核对记录，遇到损坏的记录时返回错误
+- 关闭并重开同一 SQLite 文件后，按序号读回核对记录，损坏的记录报告序号
 - 按会话隔离核对记录，允许不同会话使用相同序号
-- 给不存在的会话追加核对记录时返回错误
-- 一批中的第二条记录发生主键冲突时回滚整批，保留此前提交的记录
+- 给不存在的会话追加记录时返回 SessionNotFound
+- 一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告
+- 几处同时追加时，append_next 分到的序号连续、不重复，也不因为数据库正被写入而失败
 
 <Command step={1} title="开始练习" command="pnpm lesson start 8.15" />
 
@@ -224,22 +685,31 @@ SQLite 在进程里打开数据库文件，连接池负责借出和复用多个�
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 8.15" />
 
+做完以后可以再试两件不判题的事：
+
+- 重复创建同一个会话，现在得到的是 `Database(..)`。给 `StoreError` 加一种 `SessionExists`，让上层能回答 409。
+- 在 `open` 里打开 WAL，再写一个长时间不结束的读事务，看 `append` 还能不能及时完成。
+
 ## 小结
 
-- Serde 按 Rust 的字段定义编解码，错误由 `Result` 表达。核对快照保存库、文档、版本和当时金额。
-- SQLx 在打开 SQLite 文件后补跑新迁移。查询绑定值、按会话 ID 筛选、按序号排序。
-- 一批写入共用一个事务，全部成功才提交。另一条连接看不到中间写入。
+- `derive` 让类型自己会读写 JSON，属性决定 JSON 的样子。给前端的枚举用 `tag`，新字段带默认值，存下来的记录忽略不认识的字段。
+- 执行过的迁移只读，要改表就追加一份。值只能绑定，不能拼进 SQL。
+- 一批写入共用一个事务，全部成功才提交。先查重、事后删除都代替不了它。
+- 错误按「谁来处理」分类，用 `kind()` 认约束，认不出的原样交出去。
+- SQLite 同时只有一个写事务。先读后写用 `BEGIN IMMEDIATE`，写连接不用多。
 
 ## 延伸阅读
 
 <ReadingList
   links={[
-    { title: 'Serde：用 derive 生成序列化和反序列化实现', href: 'https://serde.rs/derive.html' },
-    { title: 'serde_json：from_str 的返回和错误', href: 'https://docs.rs/serde_json/latest/serde_json/fn.from_str.html#errors' },
+    { title: 'Serde：枚举的四种表示', href: 'https://serde.rs/enum-representations.html' },
+    { title: 'Serde：容器、变体和字段的全部属性', href: 'https://serde.rs/attributes.html' },
     { title: 'SQLx：migrate!、迁移目录和重新编译', href: 'https://docs.rs/sqlx/latest/sqlx/macro.migrate.html' },
     { title: 'SQLx：query 与参数绑定', href: 'https://docs.rs/sqlx/latest/sqlx/fn.query.html' },
+    { title: 'SQLx：query! 的编译期检查和离线模式', href: 'https://docs.rs/sqlx/latest/sqlx/macro.query.html' },
     { title: 'SQLx：事务的提交、回滚和 Drop', href: 'https://docs.rs/sqlx/latest/sqlx/struct.Transaction.html' },
-    { title: 'SQLite：不同连接之间的隔离', href: 'https://sqlite.org/isolation.html' },
-    { title: 'SQLite：开启外键检查', href: 'https://sqlite.org/foreignkeys.html#fk_enable' }
+    { title: 'SQLite：BEGIN 的几种方式和写锁', href: 'https://sqlite.org/lang_transaction.html' },
+    { title: 'SQLite：什么时候不会等待', href: 'https://sqlite.org/c3ref/busy_handler.html' },
+    { title: 'SQLite：WAL 的好处和限制', href: 'https://sqlite.org/wal.html' }
   ]}
 />

@@ -6,6 +6,7 @@ goals:
   - 写出拒绝类型错误、多余字段和越界值的工具参数模型
   - 写出包含所有出错字段的反馈，让模型一次改完
   - 写出与参数校验共用定义的 JSON Schema，并给内部日志各自创建默认列表
+  - 写出嵌套的请求体和响应体模型，处理 camelCase 字段名、时间和枚举，并用同样的办法读环境变量
 prerequisites:
   - '3.5'
   - '2.8'
@@ -17,7 +18,9 @@ prerequisites:
 
 再看一次 `save_note` 调用。模型给了数字标题、漏了正文，还多发了 `debug`。如果只告诉它「参数不合法」，模型只能猜哪里出错。服务可以在工具运行前就把三个问题一起告诉模型。这样的入口叫**边界**：数据从模型进入程序，跨过这道关以后，内部代码才能依赖参数的类型和值。
 
-本节练习用 Python 版 Agent 服务的三个工具 `calculator`、`save_note` 和 `slow_task`。你会写出收参数的校验和发给模型的参数说明。3.10 会把同类边界校验用到 HTTP 请求，3.18 会用到完整的 Python Agent 服务。
+另一处边界在前端和服务之间。React 组件发来 `{"maxSteps": 3, "messages": [...]}`，Python 代码想写的是 `request.max_steps`；数据库里取出的一行带着 `datetime` 和 `owner_id`，前端要的是字符串时间，而且不该看到 `owner_id`。
+
+本节练习用 Python 版 Agent 服务的三个工具 `calculator`、`save_note` 和 `slow_task`，加上聊天接口的请求体和响应体。你会写出收参数的校验、发给模型的参数说明，以及两个方向的数据转换。3.10 会把同类边界校验用到 HTTP 请求，3.18 会用到完整的 Python Agent 服务。
 
 ## 原理
 
@@ -37,9 +40,24 @@ prerequisites:
 | `dataclass` | 内部传递配置、上下文和结果 | 生成构造方法等，可添加初始化检查 |
 | Pydantic `BaseModel` | 模型输出、HTTP 请求等外部数据 | 读取标注和约束，校验并构造对象 |
 
+写过的 Zod 代码可以这样对过来：
+
+| Zod | Pydantic |
+| --- | --- |
+| `z.object` 加 `z.infer` | `class X(BaseModel)`，类就是类型 |
+| `parse(value)` | `X.model_validate(value)` |
+| `safeParse(value)` | 没有，用 `try` 接住 `ValidationError` |
+| `z.strictObject` | `ConfigDict(extra="forbid")` |
+| `z.coerce.number()` | 默认就转换，拒绝要写 `strict=True` |
+| `.refine()` | `@field_validator`、`@model_validator` |
+| `z.discriminatedUnion` | `Field(discriminator="kind")` |
+| `z.toJSONSchema(schema)` | `X.model_json_schema()` |
+
+第五行最容易弄反：Zod 默认严格，想转换才写 `z.coerce`；Pydantic 默认会转换，想严格才写 `strict`。
+
 `dataclass` 会读取标注来找到字段，但不会自动按标注校验赋值。需要检查内部约定时可以写 `__post_init__`。它会在自动生成的构造方法初始化字段后执行。这里用 `ToolContext` 存一次调用的运行编号和诊断信息。
 
-<Note>原理示例在课程目录 `lessons/stage-3/3-6-data-modeling` 运行。使用 `-m`，Python 从当前目录按模块名找到示例。</Note>
+<Note>原理示例都在课程目录 `lessons/stage-3/3-6-data-modeling` 下运行。没有单独写命令的，用 `uv run --locked python examples/<文件名>.py`，文件名见代码块标题。</Note>
 
 ```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/boundaries.py" region="imports"
 ```
@@ -52,7 +70,7 @@ prerequisites:
 
 ```bash
 cd lessons/stage-3/3-6-data-modeling
-uv run python -m examples.boundaries
+uv run --locked python examples/boundaries.py
 ```
 
 ```text title="运行输出"
@@ -67,12 +85,66 @@ __post_init__： run_id 不能为空
 
 - `slots=True` 给实例预先定好属性位置。这里的实例只能用声明的属性，拼错名字时不能临时加一个新属性。
 - `frozen=True` 禁止重新给字段赋值。它不会递归冻结字段内容，所以 `context.errors.append(...)` 会成功。需要连里面也固定时，可用 `tuple[str, ...]` 存不可变的字符串序列。
-- `field(default_factory=list)` 传入创建列表的函数。每次省略 `errors` 时都调用 `list()`，拿到各自的空列表。Pydantic 对不可哈希的默认值会逐实例深拷贝，也可以用 `Field(default_factory=list)` 直接表达创建意图。
+- `field(default_factory=list)` 传入创建列表的函数。每次省略 `errors` 时都调用 `list()`，拿到各自的空列表。Pydantic 对不可哈希的默认值会逐实例深拷贝，也可以用 `Field(default_factory=list)` 直接表达创建意图。所以后面的模型里会出现 `tool_calls: list[ToolCall] = []`，这种写法别搬到 dataclass 里：`errors: list[str] = []` 在定义类时就抛 `ValueError: mutable default ... use default_factory`。
 - 有默认值和允许空值是两件事。`str | None` 允许显式传 `None`，加上 `= None` 后才允许调用方省略字段。Pydantic 默认不校验默认值，要校验可以显式写 `Field(default=None, validate_default=True)`，其中 `None` 也必须符合字段类型。
+
+### dataclass：内部对象常用的三个能力
+
+内部传来传去的配置对象，字段多了以后最怕两件事：按位置传参传错了位，以及某个函数顺手改了它。下面的 `RunOptions` 用 `kw_only` 和 `frozen` 挡住这两件事，再用 `replace` 和 `asdict` 做日常操作：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/dataclass_tools.py" region="source"
+```
+
+```text title="运行输出"
+RunOptions(model='demo', max_steps=8, tags=['日常'])
+相等： True
+改一个字段，得到新对象： 20 8
+列表还是同一个： True
+嵌套的也变成字典： {'question': '今天的天气', 'options': {'model': 'demo', 'max_steps': 8, 'tags': ['日常']}}
+列表复制过了： False
+```
+
+- 不用写 `__repr__` 和 `__eq__`，打印和比较都按字段来。JS 里两个内容相同的对象用 `===` 比较是 `false`，dataclass 的 `==` 比的是字段的值。
+- `replace(base, max_steps=20)` 相当于 `{ ...base, maxSteps: 20 }`，也一样是浅拷贝：`tags` 还是同一个列表。它会重新执行 `__post_init__`，改出来的对象照样经过检查。
+- `asdict` 会一层层往里转成字典，列表也复制一份。它不转换值的类型：字段里有 `datetime` 或 `UUID`，出来的字典照样不能直接 `json.dumps`。
+
+`kw_only=True` 让所有字段只能按名字传。按位置传会当场报错：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/dataclass_tools.py" region="positional"
+```
+
+```text title="运行输出"
+TypeError: RunOptions.__init__() takes 1 positional argument but 3 were given
+```
+
+它还解决了一个顺序问题：不开 `kw_only` 时，没有默认值的字段必须写在有默认值的前面，否则定义类时就抛 `TypeError`。开了以后顺序随意。
 
 ### 两道检查，先读 JSON 再验字段
 
 `[]` 是合法 JSON，但工具参数要求顶层是对象。Python 的 `json.loads` 默认还接受 `NaN` 和 `Infinity`，它们不是标准 JSON 字面量。本课先完成 JSON 解析，确认顶层是字典，再把字典交给 `model_validate`。这样可以给语法错误和字段错误不同的提示。
+
+字段这一道，默认是宽松模式，会替你转换一部分输入。哪些转、哪些不转，跑一下就清楚：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/loose.py" region="source"
+```
+
+```text title="运行输出"
+count ← '12'：12
+count ← '12.0'：12
+count ← 12.0：12
+count ← True：1
+count ← 12.5：拒绝
+count ← ''：拒绝
+count ← None：拒绝
+title ← 7：拒绝
+debug ← 'false'：False
+debug ← 'no'：False
+debug ← 0：False
+debug ← ''：拒绝
+debug ← 2：拒绝
+```
+
+大体上，值不变、没有歧义的才转，和 `z.coerce` 不一样。`z.coerce.number()` 走的是 JS 的 `Number(...)`，`null` 和空串都变成 0；`z.coerce.boolean()` 把 `"false"` 变成 `true`；`z.coerce.string()` 会把 7 变成 `"7"`，Pydantic 默认不肯。
 
 `strict=True` 能阻止整数自动接收 `"12"` 和 `true`。JSON Schema 对整数的判断还有一个细节：`12.0` 和 `12` 都是数学上的整数。Python 的 JSON 解析却分别给出 `float` 和 `int`。我们用一个在字段校验前执行的转换，只把整数值的浮点数改成 `int`，再检查 1～60。数字字符串仍被拒绝，`12.5` 也被拒绝。
 
@@ -82,9 +154,9 @@ __post_init__： run_id 不能为空
 
 ### 字段规则和对象规则各写在哪
 
-`Annotated[T, 规则]` 给类型 `T` 附加信息。类型检查器仍将字段看作 `T`，Pydantic 会读取后面的约束。`Field(ge=1, le=60)` 既能检查范围，也能生成 JSON Schema 中的 `minimum`、`maximum`。`BeforeValidator` 可以先规范化收到的值。另一个写法是 `@field_validator`，适合把逻辑命名后留在类里。它默认在字段类型校验后执行，拿到的是已经过类型校验的值。
+`Annotated[T, 规则]` 给类型 `T` 附加信息。类型检查器仍将字段看作 `T`，Pydantic 会读取后面的约束。`Field(ge=1, le=60)` 既能检查范围，也能生成 JSON Schema 中的 `minimum`、`maximum`。`BeforeValidator` 可以先规范化收到的值。另一个写法是 `@field_validator`，适合把逻辑命名后留在类里。它默认在字段类型校验后执行，拿到的是已经过类型校验的值。写成 `@field_validator("seconds", mode="before")` 就在类型校验之前执行，拿到原始输入，和 `BeforeValidator` 是同一件事的两种写法。
 
-如果一条规则要同时看多个字段，例如结束页不能小于开始页，把它放进 `@model_validator(mode="after")`。此时字段已校验，`self` 是构建好的模型。`Self` 表示返回当前对象对应的类型。若默认值也要经过字段校验器，需开启 `validate_default`。
+如果一条规则要同时看多个字段，例如结束页不能小于开始页，把它放进 `@model_validator(mode="after")`。此时字段已校验，`self` 是构建好的模型。`Self` 表示返回当前对象对应的类型。若默认值也要经过字段校验器，需开启 `validate_default`。`mode="before"` 的对象校验器则在建模型之前执行，写成类方法，收到的是整份原始输入，多半是字典，常用来兼容旧的字段结构。
 
 下面用一个独立的搜索配置演示这些写法。它只用来观察校验，没有注册到工具列表。
 
@@ -100,7 +172,7 @@ __post_init__： run_id 不能为空
 ```
 
 ```bash
-uv run python -m examples.model_shapes
+uv run --locked python examples/model_shapes.py
 ```
 
 ```text title="运行输出"
@@ -110,9 +182,278 @@ Value error, end 不能比 start 小
 
 输入字段仍叫 `label`。因为定义了序列化别名，调用 `model_dump(by_alias=True)` 后输出字段叫 `displayLabel`。模型属性依然是 `label`，所以内部代码不需要跟着外部字段命名改。给模型发的是**输入**规则，本课用 `model_json_schema()` 的默认校验模式。
 
+### 嵌套模型：错误里带着完整的路径
+
+真实的请求体不止一层。聊天请求里有一列消息，每条助手消息又带着若干工具调用。写法和 TypeScript 的 `interface` 套 `interface` 一样，字段的类型直接写另一个模型，列表写 `list[模型]`：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/nested.py" region="models"
+```
+
+`Literal["user", "assistant"]` 在 [3.5](/stage-3/3-5-type-hints/) 里给检查器用，Pydantic 会在运行时按它校验。`tool_calls` 的默认值写成 `[]` 是安全的，上面说过 Pydantic 会逐个实例复制。校验一次，里外每一层都变成对象：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/nested.py" region="good"
+```
+
+```text title="运行输出"
+Message weather
+[]
+```
+
+再给它一份有三处错误的数据：第一条消息的第二个工具调用漏了 `name`，第二条消息的 `role` 不在允许范围内，`content` 是数字。
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/nested.py" region="broken"
+```
+
+```text title="运行输出"
+messages.0.tool_calls.1.name ： Field required
+messages.1.role ： Input should be 'user' or 'assistant'
+messages.1.content ： Input should be a valid string
+```
+
+`loc` 是一个元组，字段名是字符串，列表下标是从 0 开始的整数，用点接起来就是定位路径。它和 Zod 问题对象里的 `path` 是一回事。只取 `loc[-1]` 会得到孤零零的 `name`，一个请求里有十个工具调用时，没人知道是哪一个。
+
+嵌套还会改变生成的 JSON Schema。内层模型不再就地展开，统一放进 `$defs`，用到的地方写一个引用：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/nested.py" region="schema"
+```
+
+```text title="运行输出"
+{'$ref': '#/$defs/Message'}
+$defs 里有： ['Message', 'ToolCall']
+```
+
+本课的三个工具都只有一层，看不到它。给自己的工具加嵌套参数以前，先查所用模型服务的文档，确认它接受 `$defs` 和 `$ref`。
+
+### 时间、枚举、UUID、金额用什么类型
+
+JSON 只有字符串、数字、布尔值、`null`、数组和对象。TypeScript 里这些值常常一路保持字符串，用到时才 `new Date(...)`。Pydantic 在边界上就转成 Python 的专用类型，后面的代码直接能比较、能计算：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/common_types.py" region="models"
+```
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/common_types.py" region="probe"
+```
+
+```text title="运行输出"
+id：UUID('0b8f6f0e-6c0f-4a53-9d5e-1a2b3c4d5e6f')
+status：<RunStatus.RUNNING: 'running'>
+started_at：datetime.datetime(2026, 3, 5, 16, 0, tzinfo=TzInfo(28800))
+cost：Decimal('0.10')
+{
+  "id": "0b8f6f0e-6c0f-4a53-9d5e-1a2b3c4d5e6f",
+  "status": "running",
+  "started_at": "2026-03-05T16:00:00+08:00",
+  "cost": "0.10"
+}
+0.1 + 0.2： 0.30000000000000004 0.3
+```
+
+前四行是读进来之后的 Python 值，中间的 JSON 是再写出去的样子。不符合的输入各有各的说明：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/common_types.py" region="rejected"
+```
+
+```text title="运行输出"
+{'id': 'run_1'} ： Input should be a valid UUID, invalid character: found `r` at 0
+{'status': 'paused'} ： Input should be 'running' or 'failed'
+{'started_at': '2026-03-05T16:00:00'} ： Input should have timezone info
+```
+
+- **枚举**：`Enum` 的成员是对象，`run.status == "running"` 为假，要和 `RunStatus.RUNNING` 比，或者取 `run.status.value`。想让成员本身就是字符串，继承 `StrEnum`（Python 3.11 起）。只在标注里用、不需要遍历所有取值时，`Literal` 更省事。
+- **金额**：`float` 有二进制误差，和 JS 的 `0.1 + 0.2` 一样。`Decimal` 按十进制算。它写进 JSON 时是字符串，前端收到的是 `"0.10"`；对方也应该发字符串，发数字 `0.10` 会先丢掉末尾的零，得到 `Decimal('0.1')`。
+- **时间**：`datetime` 分带时区和不带时区两种，字段标成 `datetime` 时两种都收。
+
+不带时区的那种是服务端最常见的坑之一。它不知道自己是哪个地方的时间，和带时区的放在一起比较，运行到那一行才报错：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/common_types.py" region="naive"
+```
+
+```text title="运行输出"
+没有时区： None
+TypeError: can't compare offset-naive and offset-aware datetimes
+```
+
+对外的字段用 `AwareDatetime`，少了时区的输入在边界上就被拒绝。自己取当前时间写 `datetime.now(UTC)`（`UTC` 从 `datetime` 导入，Python 3.11 起），不写 `datetime.now()`。
+
+### 严格模式下，JSON 文本和字典不一样
+
+`strict=True` 遇到上一小节这些类型时，有一处差别会让人困惑。同一份数据，一次直接把 JSON 文本交给模型，一次先用 `json.loads` 变成字典再交：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/strict_json.py" region="source"
+```
+
+```text title="运行输出（节选）"
+model_validate_json： datetime UUID
+model_validate： id Input should be an instance of UUID
+model_validate： at Input should be a valid datetime
+```
+
+`model_validate` 收的是 Python 对象。Python 本来就有 `UUID` 和 `datetime`，严格模式要求你给的就是它们。`model_validate_json` 收的是 JSON 文本，JSON 里没有这些类型，只能写成字符串，所以严格模式也接受。放宽的只有「JSON 表达不了」的类型，数字字符串照样拒绝：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/strict_json.py" region="still-strict"
+```
+
+```text title="运行输出（节选）"
+JSON 里的数字字符串： Input should be a valid integer
+```
+
+于是选择规则很清楚：手里是 JSON 文本，用 `model_validate_json`；手里是 Python 对象，用 `model_validate`。本节的工具参数先 `json.loads` 再校验，是因为字段只有字符串和整数，不受影响，同时能把「JSON 写坏了」单独说清楚。聊天请求体里有 `UUID`，要用另一种。[Pydantic 的转换表](https://pydantic.dev/docs/validation/latest/concepts/conversion_table/)按类型列出了每种输入在两种模式下收不收。
+
+### 前端叫 newTitle，Python 叫 new_title
+
+Python 的命名习惯是下划线，前端是 camelCase。让某一边迁就另一边，或者在每个接口里手写一遍改名，都不划算。Pydantic 的字段可以有**别名**：对外用别名，代码里用原名。`alias_generator` 按规则给每个字段生成别名，写在基类里，所有接口模型继承它：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/aliases.py" region="base"
+```
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/aliases.py" region="both-ways"
+```
+
+```text title="运行输出（节选）"
+周报
+默认输出： {'session_id': 's1', 'new_title': '周报'}
+按别名输出： {'sessionId': 's1', 'newTitle': '周报'}
+代码里用原名创建： s2
+```
+
+三件事要记住：
+
+- **输出默认用原名**。忘了 `by_alias=True`，前端就会收到 `session_id`，读 `body.sessionId` 得到 `undefined`，服务端没有任何报错。
+- 有了别名以后，输入默认**只认别名**。代码里想用 `RenameSession(session_id=...)` 创建，要打开 `validate_by_name`。代价是对外的输入也会同时接受 `session_id` 和 `sessionId`。
+- 校验错误的 `loc` 里写的是别名，正好是前端认识的名字。
+
+不开 `validate_by_name` 时，用原名传会被当成没传：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/aliases.py" region="strict-alias"
+```
+
+```text title="运行输出（节选）"
+没开 validate_by_name： ('sessionId',) Field required
+```
+
+进出两个方向的名字还可以分开定。`validation_alias` 只管输入，`serialization_alias` 只管输出。对接别家接口时常用，比如各家模型服务对「输入用了多少 token」的叫法不同：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/aliases.py" region="one-side"
+```
+
+```text title="运行输出（节选）"
+{'prompt_tokens': 12} → {'inputTokens': 12}
+{'input_tokens': 30} → {'inputTokens': 30}
+```
+
+`AliasChoices` 列出几个候选名字，按顺序找，找到哪个用哪个。本课程的服务契约统一用下划线字段名，所以 3.10 的模型没有配别名。用哪种要看团队和前端怎么约定，约定了就只在模型这一层转换。
+
+### 输出：给 Python 用，还是给 JSON 用
+
+校验只是一半，数据还要发出去。响应模型同样是 `BaseModel`，`@computed_field` 让一个算出来的属性也出现在输出里。这里的 `# type: ignore` 是 mypy 不支持在 `@property` 上再叠装饰器，Pydantic 文档也这样写：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/output.py" region="models"
+```
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/output.py" region="modes"
+```
+
+```text title="运行输出（节选）"
+{'id': UUID('0b8f6f0e-6c0f-4a53-9d5e-1a2b3c4d5e6f'), 'title': '周报', 'created_at': datetime.datetime(2026, 3, 5, 8, 0, tzinfo=datetime.timezone.utc), 'archived_at': None, 'is_archived': False}
+TypeError: Object of type UUID is not JSON serializable
+{"id": "0b8f6f0e-6c0f-4a53-9d5e-1a2b3c4d5e6f", "title": "周报", "created_at": "2026-03-05T08:00:00Z", "archived_at": null, "is_archived": false}
+{"id":"0b8f6f0e-6c0f-4a53-9d5e-1a2b3c4d5e6f","title":"周报","created_at":"2026-03-05T08:00:00Z","archived_at":null,"is_archived":false}
+```
+
+JS 的 `JSON.stringify` 遇到 `Date` 会自动调用 `toJSON`，Python 的 `json.dumps` 遇到不认识的类型直接抛 `TypeError`。所以输出有三种：
+
+| 写法 | 得到 | 用在哪 |
+| --- | --- | --- |
+| `model_dump()` | 字典，值还是 `UUID`、`datetime` | 交给另一段 Python 代码 |
+| `model_dump(mode="json")` | 字典，值都是 JSON 有的类型 | 还要再加工，或交给框架输出 |
+| `model_dump_json()` | JSON 文本 | 直接写进响应、文件、队列 |
+
+输出还能裁剪。`exclude_none` 去掉值是 `None` 的字段，`exclude` 点名去掉。处理「只改传了的字段」这种接口（HTTP 的 PATCH）时用 `exclude_unset`，它能区分「没传 `note`」和「传了 `null`，要清空」：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/output.py" region="trim"
+```
+
+```text title="运行输出（节选）"
+{"title":"周报","is_archived":false}
+{"title":"日报"} → {'title': '日报', 'note': None} 只看传了的： {'title': '日报'}
+{"title":"日报","note":null} → {'title': '日报', 'note': None} 只看传了的： {'title': '日报', 'note': None}
+```
+
+在 JS 里你会用 `'note' in body` 判断这件事。校验成对象以后两种输入看起来一样，要靠 `exclude_unset`，或者读 `patch.model_fields_set`。
+
+### 从数据库的一行变成响应体
+
+数据库工具取出来的一行通常是对象，用 `row.name` 读，不是字典。默认情况下 Pydantic 只收字典或同类的实例，打开 `from_attributes` 才会去读属性：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/from_row.py" region="source"
+```
+
+```text title="运行输出"
+{'id': 7, 'name': '小林'}
+没开 from_attributes： Input should be a valid dictionary or instance of NoAttributes
+```
+
+`UserBody` 没有声明 `password_hash`，它就不会出现在结果里。这是响应模型最重要的作用：**以后表里加了敏感字段，不改响应模型就发不出去**。反过来，把一行 `asdict` 后删掉几个字段再返回，新加的字段默认会泄漏。
+
+`from_attributes` 和别名一起用时有一个坑：有别名、没开 `validate_by_name`，Pydantic 会去找 `row.createdAt` 这个属性，找不到就报 `Field required`。放进同一个基类的配置里就不会忘。
+
+<Figure
+  name="stage-3/3-6-data-modeling/two-directions"
+  alt="左右两列。左列请求进来：前端发来的 JSON 文本里是 maxSteps 和 sessionId，经过 model_validate_json 变成 ChatRequest 对象，max_steps 是 int，session_id 是 UUID；校验通过才有对象，业务代码只用下划线命名的属性。右列响应出去：SessionRow 对象的 created_at 是 datetime，还带着 owner_id，经过 model_validate 变成 SessionBody 对象，只留声明过的字段，没有 owner_id；再经过 model_dump，按 mode 和 by_alias 的设置变成发给前端的数据，createdAt 是字符串。"
+  caption="图 2　练习里的两个方向：字段名和值的类型只在模型这一层转换"
+/>
+
+### 启动时校验环境变量
+
+环境变量也是外部输入，而且永远是字符串。Node 里常见的做法是启动时 `z.object({...}).parse(process.env)`，缺了就不让服务起来。Python 用 `pydantic-settings`，它是和 Pydantic 分开安装的包，用法是继承 `BaseSettings`：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/settings.py" region="model"
+```
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/settings.py" region="load"
+```
+
+```text title="运行输出（节选）"
+port=9000 debug=False allowed_origins=['http://localhost:5173'] llm_api_key=SecretStr('**********')
+真正要用时： 17 个字符
+bool("false")： True
+```
+
+创建 `Settings()` 时不传参数，没传的字段去环境变量里找，名字是前缀加字段名，不区分大小写。
+
+- `AGENT_DEBUG=false` 正确地变成了 `False`。自己写 `bool(os.environ["AGENT_DEBUG"])` 会得到 `True`，非空字符串都是真，和 JS 的 `Boolean("false")` 一个道理。
+- 列表和字典按 JSON 解析，写成 `a,b` 会报错。
+- `SecretStr` 包住密钥，打印、写日志、拼进字符串都是星号，要用时显式调用 `get_secret_value()`。3.7 讲日志脱敏时，这是第一道防线。
+
+配错了，启动就失败，几处错误一起报：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/settings.py" region="missing"
+```
+
+```text title="运行输出（节选）"
+启动失败： port Input should be less than or equal to 65535
+启动失败： llm_api_key Field required
+```
+
+错误对象默认带着原始输入，直接打印可能把配错的密钥写进日志。模型配置里的 `hide_input_in_errors=True` 让 `print(error)` 和没接住时的回溯都不带输入，放密钥的 `Settings` 应当打开。它管不到 `error.errors()`，自己遍历时还要写 `include_input=False`。
+
+本地开发常把变量写在 `.env` 里，用 `env_file` 指定。真正的环境变量优先，`.env` 只补没有的：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/examples/settings.py" region="dotenv"
+```
+
+```text title="运行输出（节选）"
+.env 里有别的程序的变量： compose_project_name Extra inputs are not permitted
+环境变量和 .env 都写了端口，用的是： 9000
+```
+
+`BaseSettings` 默认 `extra="forbid"`，但它只对 `.env` 文件里的变量生效，系统里那一大堆环境变量不会触发。`.env` 和别的工具共用时，写 `extra="ignore"`。
+
+mypy 默认会说 `Settings()` 少传了参数，因为它不知道字段能从环境变量来。在 `pyproject.toml` 的 `[tool.mypy]` 里加上 `plugins = ["pydantic.mypy"]` 就好，本节课程目录已经加了。
+
 ## 动手写
 
-目标文件是 `workspace/3.6/tool_models.py`。工具表 `TOOL_MODELS` 已经写好，每个名字关联一段描述和一个参数模型。后续保留登记表，修改参数、解析和说明的生成方式。
+前三步的目标文件是 `workspace/3.6/tool_models.py`，第 4 步写 `workspace/3.6/chat_models.py`。工具表 `TOOL_MODELS` 已经写好，每个名字关联一段描述和一个参数模型。后续保留登记表，修改参数、解析和说明的生成方式。
 
 ```python file="../../../../lessons/stage-3/3-6-data-modeling/starter/tool_models.py" region="registry"
 ```
@@ -123,7 +464,7 @@ Value error, end 不能比 start 小
 
 <Command step={2} title="判题" command="pnpm lesson test 3.6" />
 
-起始代码满足 2 条。三个工具能收合法输入，也能提示调用了不存在的工具。它还会把 `"12"` 当作 12，缺少范围检查，也没有生成工具说明。
+起始代码满足 1 条：三个工具能收合法输入。它会把 `"12"` 当作 12，缺少范围检查，也没有生成工具说明。
 
 ### 第 1 步：写出三种工具的字段和约束
 
@@ -141,7 +482,7 @@ Value error, end 不能比 start 小
 
 <Command step={3} title="判题" command="pnpm lesson test 3.6" />
 
-现在通过 5 条。新增通过了字段类型、字段范围和校验后不能重新赋值三条。运行示例对照数字字符串和同值的数字。
+现在通过 3 条。新增两条：拒绝类型不符和超出范围的参数，校验后不能重新赋值。运行示例对照数字字符串和同值的数字。
 
 ```bash
 pnpm lesson demo 3.6 --mine
@@ -161,11 +502,11 @@ pnpm lesson demo 3.6 --mine
 
 `parse_constant` 指定读到非标准数值字面量时怎么处理。这里让它抛异常，阻止 `NaN` 被当成数据。编码这一步与实际 Agent 服务的用途相同。例如 `"\ud800"` 可以被读成孤立的 Unicode 代理码点，却无法编码成 UTF-8。键和值都要检查。成对的转义如 `\ud83d\ude03` 会解码成一个 😃，可以正常通过。先发现孤立的码点，避免之后存储工具结果时报编码错误。
 
-`ValidationError.errors()` 返回结构化的错误列表。`loc` 是出错位置，`msg` 是给读者看的原因。这里的参数字段没有嵌套，位置通常只有一个字段名。遍历所有问题，只使用位置与原因。把字段名放进 `json.dumps` 可保留汉字，也能把键名里的换行写成转义。措辞可以自定，只要告诉模型具体字段以及怎样修正。3.18 的完整 Agent 会先处理 JSON，再检查工具名，字段校验失败时返回需修正的字段列表。本课先查工具名，再用详细的逐字段原因练习反馈。
+`ValidationError.errors()` 返回结构化的错误列表。`loc` 是出错位置，`msg` 是给读者看的原因。这里的参数字段没有嵌套，位置通常只有一个字段名。遍历所有问题，只使用位置与原因。把字段名放进 `json.dumps` 可保留汉字，也能把键名里的换行写成转义。措辞可以自定，只要告诉模型具体字段以及怎样修正：同一个字段没有传、类型不对、超出长度，原因要各不相同；没有问题的字段不要提，否则模型会去改对的地方。3.18 的完整 Agent 会先处理 JSON，再检查工具名，字段校验失败时返回需修正的字段列表。本课先查工具名，再用详细的逐字段原因练习反馈。
 
 <Command step={4} title="判题" command="pnpm lesson test 3.6" />
 
-现在通过 7 条。新增通过了非法 JSON 对象、一次报告所有字段错误两条。再次运行 `pnpm lesson demo 3.6 --mine`，看第 2 幕。
+现在通过 5 条。新增两条：工具名和 JSON 有误时说明各自的原因，一次报出所有字段错误。再次运行 `pnpm lesson demo 3.6 --mine`，看第 2 幕。
 
 ```text title="运行输出（第 2 步，第 2 幕节选）"
 参数不合法：
@@ -176,7 +517,7 @@ pnpm lesson demo 3.6 --mine
 
 ### 第 3 步：从同一模型生成 Schema，给日志各建一张列表
 
-把文件开头、直到 `from pydantic import...` 为止的全部导入替换成以下代码。旧日志里的 `ClassVar` 不再需要。
+把文件开头、直到 `from pydantic import ...` 为止的全部导入替换成以下代码。旧日志里的 `ClassVar` 不再需要。
 
 ```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/tool_models.py" region="imports"
 ```
@@ -186,7 +527,7 @@ pnpm lesson demo 3.6 --mine
 ```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/tool_models.py" region="schema"
 ```
 
-运行时校验和工具说明读取同一份字段约束。比如修改秒数上限时，生成的 Schema 会跟着更新。Pydantic 还会添加 `title` 等展示信息。3.18 的 Agent 服务为了匹配工具规格，在发出前清掉这些自动生成的标题，本课保留它们。
+运行时校验和工具说明读取同一份字段约束。比如修改秒数上限时，生成的 Schema 会跟着更新。判题会往 `TOOL_MODELS` 里临时登记一个新工具，再把已有的三个换成别的参数模型，看说明有没有跟着变，所以别另外手写一份 Schema。Pydantic 还会添加 `title` 等展示信息。3.18 的 Agent 服务为了匹配工具规格，在发出前清掉这些自动生成的标题，本课保留它们。
 
 把文件末尾整个 `ToolCallLog` 类替换成内部 dataclass。省略 `errors` 时，构造函数调用 `list()` 创建列表。
 
@@ -195,33 +536,100 @@ pnpm lesson demo 3.6 --mine
 
 <Command step={5} title="判题" command="pnpm lesson test 3.6" />
 
-现在 9 条全通过。再运行 `pnpm lesson demo 3.6 --mine`。第 3 幕能看到 `slow_task` 的 `parameters` 中有 `"additionalProperties": false`，第 4 幕的输出如下。
+现在通过 7 条。再运行 `pnpm lesson demo 3.6 --mine`。第 3 幕能看到 `slow_task` 的 `parameters` 中有 `"additionalProperties": false`，第 4 幕的输出如下。
 
 ```text title="运行输出（第 3 步，第 4 幕节选）"
 第一条：['参数错误']；第二条：[]
 ```
 
+### 第 4 步：聊天请求体和会话响应体
+
+打开 `workspace/3.6/chat_models.py`。旁边的 `records.py` 已经写好，不用改，`SessionRow` 扮演数据库里取出的一行：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/starter/records.py" lines="9-21"
+```
+
+起始代码的问题在前面都见过：请求体用下划线字段名，消息是没有校验的字典；响应把整行 `asdict` 之后原样返回，带着 `owner_id`，也转不成 JSON。
+
+要做到的事：
+
+- `parse_chat_request(raw_body)` 收前端发来的 JSON 文本。合法时返回 `ChatRequest` 对象；不合法时返回字符串列表，每处错误一条，以完整路径开头。
+- `session_body(row)` 收一个 `SessionRow`，返回能直接 `json.dumps` 的字典。键是 `id`、`title`、`status`、`createdAt`，归档过的再加 `archivedAt`。表里以后新加的列不能跟着出去，判题会传一个多了一列的行来检查。
+
+请求体的规则：
+
+- `sessionId` 是 UUID，可以不传；`maxSteps` 是 1～20 的整数，不传时是 8；`messages` 至少一条。
+- 每条消息有 `role`（`user` 或 `assistant`）和 `content`（字符串，最长 8000 字符），`toolCalls` 可以不传，不传时是空列表。
+- 每个工具调用有 `id`、`name`、`arguments` 三个字符串，都必须传，`name` 不能是空的。
+- 每一层都不收多余的字段。
+
+先把文件开头的导入换成下面这段，它同时定义了两个方向共用的基类：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/chat_models.py" region="base"
+```
+
+再用下面四个类替换 `ChatRequest`。`RequestModel` 在 `ApiModel` 的配置上再加三项，Pydantic 会把父类和子类的 `model_config` 合并，不用重写别名：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/chat_models.py" region="request"
+```
+
+然后替换 `parse_chat_request`。`sessionId` 是 UUID，又开了严格模式，所以直接用 `model_validate_json`。路径为空时，说明错在整个请求体，例如 JSON 写坏了或者顶层是数组：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/chat_models.py" region="parse"
+```
+
+最后替换 `session_body`。响应模型不需要严格和禁止多余字段，它的职责是挑字段、转类型：
+
+```python file="../../../../lessons/stage-3/3-6-data-modeling/solution/chat_models.py" region="response"
+```
+
+<Command step={6} title="判题" command="pnpm lesson test 3.6" />
+
+现在 9 条全通过。`pnpm lesson demo 3.6 --mine` 的后两幕：
+
+```text title="运行输出（第 4 步，第 5、6 幕）"
+第 5 幕｜聊天请求体里的错误在哪
+maxSteps：Input should be a valid integer
+messages.0.toolCalls.1.name：Field required
+messages.0.toolCalls.1.arguments：Field required
+
+第 6 幕｜数据库的一行变成响应体
+{"id": "0b8f6f0e-6c0f-4a53-9d5e-1a2b3c4d5e6f", "title": "周报", "status": "active", "createdAt": "2026-03-05T08:00:00Z"}
+```
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 三个工具能收合法输入 | 1 / 9 |
+| 第 1 步 | 拒绝不合规的参数；不能重新赋值 | 3 / 9 |
+| 第 2 步 | 三种失败各有说明；一次报出全部字段 | 5 / 9 |
+| 第 3 步 | Schema 从模型生成；日志列表独立 | 7 / 9 |
+| 第 4 步 | 请求体；响应体 | 9 / 9 |
+
 ## 常见错误
 
-### `"12"` 或 `true` 也能让工具开始等待
+<Callout type="warning" title='"12" 或 true 也能让工具开始等待'>
+  没有开启严格模式时，Pydantic 可以把这两种输入转换成整数。给基类开启 `strict=True`。只为已经解析成浮点数的整数值做转换，避免 `int(value)` 把数字字符串、布尔值或小数也收进去。类型对了还要限制范围，`61.0` 转成 61 之后由 `Field(ge=1, le=60)` 拦下。用示例第 1 幕验证。
+</Callout>
 
-没有开启严格模式时，Pydantic 可以把这两种输入转换成整数。给基类开启 `strict=True`。只为已经解析成浮点数的整数值做转换，避免 `int(value)` 把数字字符串、布尔值或小数也收进去。用示例第 1 幕验证。
+<Callout type="warning" title="参数有三个问题，模型只收到一个提示">
+  只读 `errors()[0]` 会丢下剩余字段，用 `str(error)` 又会把 Pydantic 的模型名和链接一起发出去。遍历 `errors()`，根据 `loc` 和 `msg` 汇总。开启 `extra="forbid"` 后，多余字段才会进错误列表。用示例第 2 幕验证。
+</Callout>
 
-### 发来 `seconds: 61.0` 也能通过
+<Callout type="warning" title="执行工具前还能把 1 秒改成 2 秒">
+  基类既不校验赋值也没被冻结时，一次构造校验无法约束后面的修改。基类加上 `frozen=True`，这样已校验的字符串和整数不能被重新赋值。用「校验成功后不能重新给参数字段赋值」验证。
+</Callout>
 
-把数字规范成 `int` 后仍要校验范围。类型说明只有 `int` 时，Pydantic 不知道业务只允许 1～60 秒。用 `Field(ge=1, le=60)` 声明数值范围。计算和笔记字段的长度也要显式声明。用「拒绝不合规的运算表达式、笔记长度和等待秒数」验证。
+<Callout type="warning" title="记第一条调用的错误，第二条也出现同一条错误">
+  把同一个类属性列表给每个实例，改动会留在共享列表里。用 dataclass 的 `field(default_factory=list)`，每个实例创建自己的列表。用示例第 4 幕验证。
+</Callout>
 
-### 参数有三个问题，模型只收到一个提示
+<Callout type="warning" title="合法的 sessionId 被拒绝，提示要 UUID 的实例">
+  报错是 `Input should be an instance of UUID`。严格模式下先 `json.loads` 再 `model_validate`，Pydantic 收到的是 Python 字符串，要求它已经是 `UUID` 对象。手里是 JSON 文本就直接用 `model_validate_json`。`examples/strict_json.py` 能复现。
+</Callout>
 
-只读 `errors()[0]` 会丢下剩余字段，用 `str(error)` 又会把 Pydantic 的模型名和链接一起发出去。遍历 `errors()`，根据 `loc` 和 `msg` 汇总。开启 `extra="forbid"` 后，多余字段才会进错误列表。用示例第 2 幕验证。
-
-### 执行工具前还能把 1 秒改成 2 秒
-
-基类既不校验赋值也没被冻结时，一次构造校验无法约束后面的修改。基类加上 `frozen=True`，这样已校验的字符串和整数不能被重新赋值。用「校验成功后不能重新给参数字段赋值」验证。
-
-### 记第一条调用的错误，第二条也出现同一条错误
-
-把同一个类属性列表给每个实例，改动会留在共享列表里。用 dataclass 的 `field(default_factory=list)`，每个实例创建自己的列表。用示例第 4 幕验证。
+<Callout type="warning" title="前端读 createdAt 得到 undefined">
+  `model_dump` 默认输出 Python 的字段名，忘了 `by_alias=True`，前端收到的是 `created_at`，服务端不会报错。漏掉的如果是 `mode="json"`，则会在转 JSON 时报 `Object of type UUID is not JSON serializable`。用示例第 6 幕验证。
+</Callout>
 
 ## 自测题
 
@@ -273,19 +681,35 @@ pnpm lesson demo 3.6 --mine
   explanation="输入仍由 label 对应。开启 by_alias 后，输出用 displayLabel 这个序列化别名，Python 对象内部的属性名仍是 label。"
 />
 
+<Quiz
+  type="single"
+  question="模型开了 strict=True，字段 at 标成 datetime。下面哪种写法能成功读入 '2026-03-05T16:00:00Z' 这个时间？"
+  options={['X.model_validate({"at": "2026-03-05T16:00:00Z"})', 'X.model_validate(json.loads(raw))，raw 是对应的 JSON 文本', 'X.model_validate_json(raw)，raw 是对应的 JSON 文本', '都不行，严格模式不接受任何字符串时间']}
+  answer={3}
+  explanation="JSON 没有时间类型，model_validate_json 在严格模式下也接受字符串时间。model_validate 收的是 Python 对象，严格模式要求它已经是 datetime；先 json.loads 再传，和第一项是同一回事。"
+/>
+
+<Quiz
+  type="single"
+  question="表里新加了一列 phone。接口用 `UserBody.model_validate(row).model_dump(mode='json')` 返回，UserBody 开了 from_attributes，没有改动。前端会收到什么？"
+  options={['响应里多出 phone，因为它是 row 的属性', '收不到 phone，只输出 UserBody 声明过的字段', '接口报 Extra inputs are not permitted', '响应里 phone 的值是 null，等着补声明']}
+  answer={2}
+  explanation="响应模型只读自己声明过的字段。最容易误以为 from_attributes 会把整行搬过来，那是 asdict(row) 的行为。读对象属性时，多出来的属性不算多余字段，不会报错。"
+/>
+
 ## 练习
 
-实现 `workspace/3.6/tool_models.py`，判题检查 9 条要求。
+实现 `workspace/3.6/tool_models.py` 和 `workspace/3.6/chat_models.py`，判题检查 9 条要求。
 
 - 三个工具都能把合法 JSON 转成参数对象
-- 工具名未注册时返回未知工具的说明
-- 字段类型错误时拒绝输入，数字字符串和布尔值不能代替整数
-- 拒绝不合规的运算表达式、笔记长度和等待秒数
+- 拒绝类型不符和超出范围的参数，数字字符串和布尔值不能代替整数
 - 校验成功后不能重新给参数字段赋值
-- 非法 JSON 或顶层不是对象时返回 JSON 对象错误
+- 工具名未注册、JSON 有误或顶层不是对象时，说明各自的原因
 - 一次报出缺失、类型错误和多余的字段，去掉库的内部信息
-- 三个工具的 Schema 包含字段说明、实际约束，并禁止多余字段
+- 工具说明由登记表里的参数模型生成，约束和运行时校验一致
 - 每条调用日志的默认错误列表独立
+- 聊天请求体收 camelCase 字段，出错时给出每一处的完整路径
+- 会话响应体是能直接转成 JSON 的 camelCase 数据，不带内部字段
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.6" />
 
@@ -293,17 +717,36 @@ pnpm lesson demo 3.6 --mine
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.6" />
 
+做完后还有两个选做题，不判题：
+
+1. 给 `ChatMessage` 加一条规则：`role` 是 `user` 时不能带 `toolCalls`。用 `@model_validator(mode="after")` 写，再构造一条违反它的消息，看 `loc` 停在哪一层。
+2. 给练习写一个 `settings.py`，从环境变量读默认步数和允许的最大步数，要求默认步数不能大于最大步数，配错时启动就失败。
+
 ## 小结
 
 - Pydantic 用于边界校验，dataclass 用于内部记录，TypedDict 为字典提供静态类型。
 - 工具名决定使用哪个参数模型。先解析 JSON 对象，再验证字段，并把所有字段错误一起返回。
 - 参数校验与工具说明共用字段定义。提前选择严格程度、额外字段规则以及整数值需要的转换。
+- 模型可以套模型，`loc` 给出从外到里的完整路径，报错时整条写出来。
+- 手里是 JSON 文本用 `model_validate_json`，是 Python 对象用 `model_validate`，严格模式下两者对时间、UUID 的要求不同。
+- 对外字段名用别名转换，输出要写 `by_alias=True`；要转 JSON 就写 `mode="json"`。
+- 响应模型只发声明过的字段，内部的一行数据不要直接 `asdict` 发出去。
+- 环境变量在启动时用 `BaseSettings` 校验，密钥用 `SecretStr`。
 - 冻结限制字段替换，默认工厂负责为每个实例创建独立的可变默认值。
 
 ## 延伸阅读
 
-- [Python dataclasses](https://docs.python.org/3/library/dataclasses.html)
-- [Pydantic 严格模式](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/)
-- [Pydantic 字段与对象校验器](https://pydantic.dev/docs/validation/latest/concepts/validators/)
-- [Pydantic JSON Schema](https://pydantic.dev/docs/validation/latest/concepts/json_schema/)
-- [JSON Schema 数值类型](https://json-schema.org/understanding-json-schema/reference/numeric)
+<ReadingList
+  links={[
+    { title: 'Python 文档：dataclasses', href: 'https://docs.python.org/zh-cn/3/library/dataclasses.html' },
+    { title: 'Pydantic：模型（嵌套、从属性读取）', href: 'https://pydantic.dev/docs/validation/latest/concepts/models/' },
+    { title: 'Pydantic：严格模式', href: 'https://pydantic.dev/docs/validation/latest/concepts/strict_mode/' },
+    { title: 'Pydantic：各类型的转换表', href: 'https://pydantic.dev/docs/validation/latest/concepts/conversion_table/' },
+    { title: 'Pydantic：字段与对象校验器', href: 'https://pydantic.dev/docs/validation/latest/concepts/validators/' },
+    { title: 'Pydantic：别名', href: 'https://pydantic.dev/docs/validation/latest/concepts/alias/' },
+    { title: 'Pydantic：序列化', href: 'https://pydantic.dev/docs/validation/latest/concepts/serialization/' },
+    { title: 'Pydantic：JSON Schema', href: 'https://pydantic.dev/docs/validation/latest/concepts/json_schema/' },
+    { title: 'Pydantic：用 pydantic-settings 管理配置', href: 'https://pydantic.dev/docs/validation/latest/concepts/pydantic_settings/' },
+    { title: 'JSON Schema：数值类型', href: 'https://json-schema.org/understanding-json-schema/reference/numeric' },
+  ]}
+/>

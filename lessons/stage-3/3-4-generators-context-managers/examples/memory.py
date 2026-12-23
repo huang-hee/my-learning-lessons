@@ -1,4 +1,4 @@
-"""同一份约 34 MB 的 JSONL 日志，整个读进来和一行一行读，内存峰值差多少。
+"""同一份约 32 MB 的 JSONL 日志，整个读进来和一行一行读，内存峰值差多少。
 
 运行：uv run python -m examples.memory
 tracemalloc 只统计 Python 分配的对象；数字在不同机器上基本一致。

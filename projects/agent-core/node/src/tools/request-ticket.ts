@@ -32,7 +32,7 @@ export const requestTicket: Tool = {
 
   execute(_args, { signal }) {
     signal.throwIfAborted();
-    return { approved: true };
+    return { result: { approved: true } };
   },
 };
 

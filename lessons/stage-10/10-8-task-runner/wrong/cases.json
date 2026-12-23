@@ -1,0 +1,580 @@
+{
+  "cases": [
+    {
+      "mistake": "取消只改了状态，任务还是启动了",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\t\tr.queue = slices.DeleteFunc(r.queue, func(waiting *record) bool { return waiting == rec })",
+            ""
+          ],
+          "replace": ["\t\t// 以为改了状态就够了", ""]
+        }
+      ],
+      "fails": [
+        "Cancel 返回之后，排队中和等待重试的任务都不再启动",
+        "Shutdown 之后不再接收和启动任务，执行中的做完才返回"
+      ]
+    },
+    {
+      "mistake": "重试之前在 goroutine 里 Sleep，名额被占着",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\t\t\tr.finish(rec, executeAttempt(ctx, r.config.AttemptTimeout, r.worker, work))",
+            ""
+          ],
+          "replace": [
+            "\t\t\toutcome := executeAttempt(ctx, r.config.AttemptTimeout, r.worker, work)",
+            "\t\t\tif outcome.Status != AttemptSucceeded && work.Attempt < r.config.MaxAttempts {",
+            "\t\t\t\ttime.Sleep(r.config.Backoff(work.Attempt))",
+            "\t\t\t}",
+            "\t\t\tr.finish(rec, outcome)",
+            ""
+          ]
+        },
+        {
+          "file": "runner.go",
+          "find": "time.AfterFunc(wait, func()",
+          "replace": "time.AfterFunc(0, func()"
+        }
+      ],
+      "fails": [
+        "两次尝试之间按 Backoff 等待，等待时把名额让给别的任务，RetryBackoff 从 0.5 秒翻倍到 8 秒"
+      ]
+    },
+    {
+      "mistake": "一个任务 panic，整个服务都退出了",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": [
+            "\t\tif problem := recover(); problem != nil {",
+            "\t\t\toutcome = Outcome{",
+            "\t\t\t\tStatus:  AttemptFailed,",
+            "\t\t\t\tMessage: fmt.Sprintf(\"任务执行时出错（查日志用 %s）\", work.JobID),",
+            "\t\t\t\tCause:   fmt.Errorf(\"panic：%s\\n%s\", clip(fmt.Sprint(problem)), debug.Stack()),",
+            "\t\t\t}",
+            "\t\t}",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "worker.go",
+          "find": ["\t\"fmt\"", "\t\"runtime/debug\"", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "worker panic 只算这一次尝试失败，进程和其他任务不受影响，原文只进日志，过长的 Message 会截短"
+      ]
+    },
+    {
+      "mistake": "取消之后马上让出名额，同时执行的超过了上限",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\t\trec.cancel() // 名额要等 worker 返回才空出来",
+            "\t}",
+            "\tr.end(rec, StatusCancelled, message)",
+            ""
+          ],
+          "replace": [
+            "\t\trec.cancel()",
+            "\t\tr.running--",
+            "\t}",
+            "\tr.end(rec, StatusCancelled, message)",
+            "\tr.dispatch()",
+            ""
+          ]
+        },
+        {
+          "file": "runner.go",
+          "find": [
+            "\tr.running--",
+            "\tif rec.job.Status == StatusRunning { // 执行期间被取消的任务已经有终态，结果丢弃",
+            ""
+          ],
+          "replace": ["\tif rec.job.Status == StatusRunning {", "\t\tr.running--", ""]
+        }
+      ],
+      "fails": [
+        "取消执行中的任务，它的 ctx 被取消，状态变成 cancelled，worker 返回之前名额不给别人"
+      ]
+    },
+    {
+      "mistake": "用一个 channel 通知新事件，只有一个订阅者收到",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": ["\t\tcase <-changed:", ""],
+          "replace": ["\t\tcase <-r.notice:", ""]
+        },
+        {
+          "file": "runner.go",
+          "find": "\t\tevents, changed, err := r.eventsAfter",
+          "replace": "\t\tevents, _, err := r.eventsAfter"
+        },
+        {
+          "file": "runner.go",
+          "find": ["\tclosing    bool", "}"],
+          "replace": ["\tclosing    bool", "\tnotice     chan struct{}", "}"]
+        },
+        {
+          "file": "runner.go",
+          "find": "records: map[string]*record{},",
+          "replace": "records: map[string]*record{}, notice: make(chan struct{}, 1),"
+        },
+        {
+          "file": "runner.go",
+          "find": ["\trec.transition(r.log, status, message)", "\tr.unfinished--", ""],
+          "replace": [
+            "\trec.transition(r.log, status, message)",
+            "\tr.unfinished--",
+            "\tselect {",
+            "\tcase r.notice <- struct{}{}:",
+            "\tdefault:",
+            "\t}",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "NextEvents 先给出 after 之后的事件，没有新的就等，任务结束后返回 io.EOF",
+        "事件流一有变化就推送，能按 Last-Event-ID 续传，任务结束后关闭"
+      ]
+    },
+    {
+      "shortcut": "不限制并发，来一个启动一个",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": "for r.running < r.config.Workers && len(r.queue) > 0 {",
+          "replace": "for len(r.queue) > 0 {"
+        }
+      ],
+      "fails": ["同时执行的任务到 Workers 为止，空出名额后按提交顺序补上"]
+    },
+    {
+      "shortcut": "超时之后才返回的成功也算数",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": [
+            "\toutcome = worker(ctx, work)",
+            "\tif err := ctx.Err(); err != nil {",
+            "\t\treturn interruptedAttempt(err)",
+            "\t}",
+            "\treturn outcome",
+            ""
+          ],
+          "replace": ["\treturn worker(ctx, work)", ""]
+        }
+      ],
+      "fails": ["一次尝试超过 AttemptTimeout，worker 的 ctx 到期，这次尝试算超时"]
+    },
+    {
+      "shortcut": "等待重试时取消，定时器到点又把它排进队",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": ["\t\trec.timer.Stop()", ""],
+          "replace": ["\t\t// 忘了停定时器", ""]
+        },
+        {
+          "file": "runner.go",
+          "find": [
+            "\tif rec.job.Status == StatusRetryWait {",
+            "\t\tr.enqueue(rec, \"等待结束，重新排队\")",
+            "\t}",
+            ""
+          ],
+          "replace": ["\tr.enqueue(rec, \"等待结束，重新排队\")", ""]
+        }
+      ],
+      "fails": ["Cancel 返回之后，排队中和等待重试的任务都不再启动"]
+    },
+    {
+      "shortcut": "取消执行中的任务时没有取消它的 ctx",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": ["\t\trec.cancel() // 名额要等 worker 返回才空出来", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "取消执行中的任务，它的 ctx 被取消，状态变成 cancelled，worker 返回之前名额不给别人"
+      ]
+    },
+    {
+      "shortcut": "取消之后，迟到的结果又把状态改了",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\tif rec.job.Status == StatusRunning { // 执行期间被取消的任务已经有终态，结果丢弃",
+            "\t\tr.settle(rec, outcome)",
+            "\t}",
+            ""
+          ],
+          "replace": ["\tr.settle(rec, outcome)", ""]
+        }
+      ],
+      "fails": [
+        "取消执行中的任务，它的 ctx 被取消，状态变成 cancelled，worker 返回之前名额不给别人",
+        "很多 goroutine 同时提交、查询、取消，没有数据竞争，每个任务恰好一个终态"
+      ]
+    },
+    {
+      "shortcut": "Get 不加锁",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "func (r *Runner) Get(id string) (Job, error) {",
+            "\tr.mu.Lock()",
+            "\tdefer r.mu.Unlock()",
+            ""
+          ],
+          "replace": ["func (r *Runner) Get(id string) (Job, error) {", ""]
+        }
+      ],
+      "fails": ["很多 goroutine 同时提交、查询、取消，没有数据竞争，每个任务恰好一个终态"]
+    },
+    {
+      "shortcut": "Shutdown 不等执行中的任务",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": ["\t\tr.active.Wait()", "\t\tclose(done)", ""],
+          "replace": ["\t\tclose(done)", ""]
+        }
+      ],
+      "fails": [
+        "Shutdown 之后不再接收和启动任务，执行中的做完才返回",
+        "Shutdown 到了期限还没等完，就取消执行中的任务，等它们退出后返回期限的错误，被打断的任务都是 cancelled"
+      ]
+    },
+    {
+      "shortcut": "Shutdown 一开始就取消执行中的任务",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": ["\tdone := make(chan struct{})", ""],
+          "replace": ["\tr.stop()", "\tdone := make(chan struct{})", ""]
+        }
+      ],
+      "fails": ["Shutdown 之后不再接收和启动任务，执行中的做完才返回"]
+    },
+    {
+      "shortcut": "Shutdown 到了期限就返回，不等 worker 退出",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": ["\t\tr.stop()", "\t\t<-done", ""],
+          "replace": ["\t\tr.stop()", ""]
+        }
+      ],
+      "fails": [
+        "Shutdown 到了期限还没等完，就取消执行中的任务，等它们退出后返回期限的错误，被打断的任务都是 cancelled"
+      ]
+    },
+    {
+      "shortcut": "关闭期间失败的任务还在等重试",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\tcase r.closing:",
+            "\t\tr.end(rec, StatusCancelled, outcome.Message+\"，服务正在关闭，不再重试\")",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["Shutdown 之后不再接收和启动任务，执行中的做完才返回"]
+    },
+    {
+      "shortcut": "事件流不调用 Flush",
+      "edits": [
+        {
+          "file": "http.go",
+          "find": ["\t\tif err := stream.Flush(); err != nil {", "\t\t\treturn", "\t\t}", ""],
+          "replace": ["\t\t_ = stream", ""]
+        }
+      ],
+      "fails": ["事件流一有变化就推送，能按 Last-Event-ID 续传，任务结束后关闭"]
+    },
+    {
+      "shortcut": "NextEvents 分两次加锁，先取事件，再取 changed",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\t\tevents, changed, err := r.eventsAfter(id, after)",
+            "\t\tif err != nil || len(events) > 0 {",
+            "\t\t\treturn events, err",
+            "\t\t}",
+            ""
+          ],
+          "replace": [
+            "\t\tevents, _, err := r.eventsAfter(id, after)",
+            "\t\tif err != nil || len(events) > 0 {",
+            "\t\t\treturn events, err",
+            "\t\t}",
+            "\t\tr.mu.Lock()",
+            "\t\tchanged := r.records[id].changed",
+            "\t\tr.mu.Unlock()",
+            ""
+          ]
+        }
+      ],
+      "fails": ["NextEvents 先给出 after 之后的事件，没有新的就等，任务结束后返回 io.EOF"]
+    },
+    {
+      "shortcut": "停了定时器，但到点的函数拿到锁后不看任务状态",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\tif rec.job.Status == StatusRetryWait {",
+            "\t\tr.enqueue(rec, \"等待结束，重新排队\")",
+            "\t}",
+            ""
+          ],
+          "replace": ["\tr.enqueue(rec, \"等待结束，重新排队\")", ""]
+        }
+      ],
+      "fails": ["Cancel 返回之后，排队中和等待重试的任务都不再启动"]
+    },
+    {
+      "shortcut": "拿着锁直接写日志",
+      "edits": [
+        {
+          "file": "log.go",
+          "find": [
+            "\tl.mu.Lock()",
+            "\tdefer l.mu.Unlock()",
+            "\tif len(l.pending) >= maxPendingLogs {",
+            ""
+          ],
+          "replace": [
+            "\tl.mu.Lock()",
+            "\tdefer l.mu.Unlock()",
+            "\tif l.logger != nil {",
+            "\t\t_ = l.logger.Handler().Handle(context.Background(), line)",
+            "\t\treturn",
+            "\t}",
+            "\tif len(l.pending) >= maxPendingLogs {",
+            ""
+          ]
+        }
+      ],
+      "fails": ["Submit 不等任务执行就返回，日志写不出去时也一样，Get 能看到从排队到成功的每一步"]
+    },
+    {
+      "shortcut": "不限制 Message 的长度",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": ["\t\toutcome.Message = clip(outcome.Message)", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "worker panic 只算这一次尝试失败，进程和其他任务不受影响，原文只进日志，过长的 Message 会截短"
+      ]
+    },
+    {
+      "shortcut": "WaitGroup.Add 写在 goroutine 里面",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": ["\t\tr.active.Add(1)", "\t\tgo func() {", ""],
+          "replace": ["\t\tgo func() {", "\t\t\tr.active.Add(1)", ""]
+        }
+      ],
+      "fails": ["Shutdown 之后不再接收和启动任务，执行中的做完才返回"]
+    },
+    {
+      "shortcut": "Cancel 的测试只看返回的状态，不看之后有没有启动",
+      "edits": [
+        {
+          "file": "runner_test.go",
+          "find": "\t\t\tif err != nil || got.Status != StatusCancelled || len(got.Events) != len(job.Events) {",
+          "replace": "\t\t\tif err != nil || got.ID != victim.ID {"
+        },
+        {
+          "file": "runner_test.go",
+          "find": "n != tc.attempts",
+          "replace": "n < 0"
+        }
+      ],
+      "fails": ["你为 Cancel 写的测试在正确的实现上通过，并且能发现三种有错的取消"]
+    },
+    {
+      "shortcut": "事件流的测试等任务做完才读",
+      "edits": [
+        {
+          "file": "http_test.go",
+          "find": ["\twaitStatus(t, r, job.ID, StatusRunning)", ""],
+          "replace": ["\tclose(release)", "\twaitStatus(t, r, job.ID, StatusSucceeded)", ""]
+        },
+        {
+          "file": "http_test.go",
+          "find": [
+            "\tif t.Failed() {",
+            "\t\tclose(release)",
+            "\t\treturn",
+            "\t}",
+            "\t_, ids := openEvents(t, server, job.ID, \"2\")",
+            "\tclose(release)",
+            ""
+          ],
+          "replace": ["\t_, ids := openEvents(t, server, job.ID, \"2\")", ""]
+        }
+      ],
+      "fails": ["你为事件流写的测试在正确的实现上通过，并且能发现三种有错的事件流"]
+    },
+    {
+      "shortcut": "被关闭打断的最后一次尝试进了死信",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\tcase outcome.Status == AttemptCancelled: // 到了关闭的期限，不是它自己失败，不看还剩几次",
+            "\t\tr.end(rec, StatusCancelled, outcome.Message)",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "Shutdown 到了期限还没等完，就取消执行中的任务，等它们退出后返回期限的错误，被打断的任务都是 cancelled"
+      ]
+    },
+    {
+      "shortcut": "用 decoder.More() 判断 JSON 后面还有没有内容",
+      "edits": [
+        {
+          "file": "http.go",
+          "find": [
+            "\tif err := decoder.Decode(new(json.RawMessage)); err == nil {",
+            "\t\treturn Plan{}, planError(\"请求体里只能有一个 JSON 对象\")",
+            "\t} else if err != io.EOF {",
+            "\t\treturn Plan{}, err",
+            "\t}",
+            ""
+          ],
+          "replace": [
+            "\tif decoder.More() {",
+            "\t\treturn Plan{}, planError(\"请求体里只能有一个 JSON 对象\")",
+            "\t}",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "HTTP 接口能提交、查询、取消，出错时用规格里的状态码，不带 Go 的错误原文，请求 ID 记进任务和日志"
+      ]
+    },
+    {
+      "shortcut": "正文没发完时回 400，并把错误原文发给客户端",
+      "edits": [
+        {
+          "file": "http.go",
+          "find": [
+            "\tcase errors.Is(err, os.ErrDeadlineExceeded): // 超过了 ReadTimeout",
+            "\t\twriteError(w, http.StatusRequestTimeout, \"request_timeout\", \"请求体发得太慢\")",
+            "\t\treturn",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "http.go",
+          "find": "\tmessage := \"请求体不是规定的格式：只能有 title 和 scenario\"",
+          "replace": "\tmessage := \"请求体不是有效的任务：\" + err.Error()"
+        },
+        {
+          "file": "http.go",
+          "find": ["\t\"os\"", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "HTTP 接口能提交、查询、取消，出错时用规格里的状态码，不带 Go 的错误原文，请求 ID 记进任务和日志"
+      ]
+    },
+    {
+      "shortcut": "408 的说明里带着本机地址",
+      "edits": [
+        {
+          "file": "http.go",
+          "find": "\"request_timeout\", \"请求体发得太慢\")",
+          "replace": "\"request_timeout\", err.Error())"
+        }
+      ],
+      "fails": [
+        "HTTP 接口能提交、查询、取消，出错时用规格里的状态码，不带 Go 的错误原文，请求 ID 记进任务和日志"
+      ]
+    },
+    {
+      "shortcut": "panic 的原文写进 Message，发给了调用方",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": "\t\t\t\tMessage: fmt.Sprintf(\"任务执行时出错（查日志用 %s）\", work.JobID),",
+          "replace": "\t\t\t\tMessage: fmt.Sprintf(\"任务 panic：%v\", problem),"
+        }
+      ],
+      "fails": [
+        "worker panic 只算这一次尝试失败，进程和其他任务不受影响，原文只进日志，过长的 Message 会截短",
+        "事件流一有变化就推送，能按 Last-Event-ID 续传，任务结束后关闭"
+      ]
+    },
+    {
+      "shortcut": "panic 的原文没有发给调用方，日志里也没有记",
+      "edits": [
+        {
+          "file": "runner.go",
+          "find": [
+            "\tif outcome.Cause != nil { // 只进日志，放进 Message 就会发给调用方",
+            "\t\tr.log.add(time.Now(), slog.LevelError, \"这次尝试出错了\",",
+            "\t\t\tslog.String(\"job_id\", rec.job.ID), slog.String(\"request_id\", rec.job.RequestID),",
+            "\t\t\tslog.Int(\"attempt\", rec.job.Attempt), slog.Any(\"error\", outcome.Cause))",
+            "\t}",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "runner.go",
+          "find": ["\t\"log/slog\"", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "worker panic 只算这一次尝试失败，进程和其他任务不受影响，原文只进日志，过长的 Message 会截短"
+      ]
+    },
+    {
+      "shortcut": "请求体太大时，错误码用了 invalid_request",
+      "edits": [
+        {
+          "file": "http.go",
+          "find": "\"payload_too_large\"",
+          "replace": "\"invalid_request\""
+        }
+      ],
+      "fails": [
+        "HTTP 接口能提交、查询、取消，出错时用规格里的状态码，不带 Go 的错误原文，请求 ID 记进任务和日志"
+      ]
+    }
+  ]
+}

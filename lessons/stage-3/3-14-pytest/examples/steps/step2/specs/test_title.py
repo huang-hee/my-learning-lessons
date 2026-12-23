@@ -16,7 +16,11 @@ def test_clean_title_accepts_valid_title(raw: str, expected: str) -> None:
     assert clean_title(raw) == expected
 
 
-@pytest.mark.parametrize("raw", [" \t\n ", "中" * 61], ids=["empty", "too-long"])
+@pytest.mark.parametrize(
+    "raw",
+    [" \t\n ", "中" * 61, "复盘\ud800"],
+    ids=["empty", "too-long", "broken-char"],
+)
 def test_clean_title_rejects_invalid_title(raw: str) -> None:
     with pytest.raises(ApiError) as caught:
         clean_title(raw)

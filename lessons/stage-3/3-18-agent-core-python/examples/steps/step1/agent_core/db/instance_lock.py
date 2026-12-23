@@ -27,13 +27,13 @@ def hold_instance_lock(db_path: str) -> Iterator[None]:
     写成上下文管理器，是为了让锁的生命周期一眼可见：连接对象没人引用时，
     CPython 会立刻回收它、关闭连接、释放锁，所以不能只调用一下就不管。
     """
-    lock_path = f"{db_path}.lock"
     try:
-        Path(lock_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         raise InstanceLockError(
-            f"无法创建数据目录 {Path(lock_path).parent}：{error}。请检查 DB_PATH 和目录权限。"
+            f"无法创建数据目录 {Path(db_path).parent}：{error}。请检查 DB_PATH 和目录权限。"
         ) from error
+    lock_path = f"{real_path_of(db_path)}.lock"
 
     try:
         # 等锁最多 0.5 秒：两个实例同时启动时，彼此的加锁过程会短暂冲突，不等的话可能两个都失败；
@@ -62,6 +62,19 @@ def hold_instance_lock(db_path: str) -> Iterator[None]:
 
 
 # endregion 独占数据文件
+
+
+def real_path_of(db_path: str) -> Path:
+    """数据文件的真实路径。锁文件名由它得来：按传入的路径拼的话，
+    通过符号链接指到同一个数据文件的两个实例会各锁各的。
+    """
+    path = Path(db_path)
+    if path.is_symlink() and not path.exists():
+        raise InstanceLockError(
+            f"DB_PATH {db_path} 是符号链接，但它指向的文件不存在。请改成真实的文件路径。"
+        )
+    # 第一次启动时数据文件还没创建，resolve() 照样能解析它所在的目录
+    return path.resolve()
 
 
 def explain(error: sqlite3.Error, db_path: str, lock_path: str) -> InstanceLockError:

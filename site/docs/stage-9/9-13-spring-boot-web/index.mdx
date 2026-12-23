@@ -2,91 +2,897 @@
 lesson: '9.13'
 language: java
 goals:
-  - 说清 starter 依赖和自动配置解决的启动工作
-  - 写出带校验的请求对象和响应控制器
-  - 写出保持 Unicode 码点顺序的 SSE 流式响应
-  - 判断 HTTP、校验和流式响应的可观察行为
+  - 说清一个请求从 Tomcat 线程到控制器、再到响应经过哪些地方，自己的代码该插在哪里
+  - 用条件报告解释某个 Bean 为什么存在，并用自己的 Bean 换掉默认的
+  - 写出校验、统一错误响应和请求编号，并说清哪些错误统一不了格式
+  - 用 SseEmitter 写出真正逐片到达的流式接口，处理好出错、断开、心跳、总时限和停住不收的客户端
+  - 判断一个流式接口占用的是哪种线程，什么时候会排队
 prerequisites:
   - '9.12'
 ---
 
-Spring Boot 3.5.0 的 Web starter 提供 MVC、JSON 和嵌入式服务器的默认组合。本课把依赖固定在 Maven parent，应用可以启动真实 HTTP 端点。控制器、校验和流式切分也可以离线测试。
-
 ## 为什么需要
 
-如果每个接口都手写 JSON 解析、参数检查和连接管理，业务代码会被协议细节包围。控制器接收已校验的请求，服务只处理业务结果。
+同事用 Spring Boot 写了一个流式对话接口，代码看着没问题：返回类型是 `SseEmitter`，响应头是 `text/event-stream`，每生成一片就 `send` 一次。前端接上以后，字却不是一个一个出来的，而是等了两秒，一下子全部出现。
+
+把同样的回复用两种写法各发一次，记下每一行到达客户端的时间：
+
+```text title="demo.stream.FirstToken 的输出（节选，数字取决于机器）"
+① 先发完，再返回 emitter
+   2087 毫秒  响应头 200
+   2088 毫秒  data:流式
+   2089 毫秒  data:回复
+   2089 毫秒  data:是
+   2089 毫秒  data:一片片
+   2089 毫秒  data:来的
+   2089 毫秒  data:[DONE]
+② 先返回 emitter，在另一个线程里发
+    409 毫秒  响应头 200
+    409 毫秒  data:流式
+    814 毫秒  data:回复
+   1215 毫秒  data:是
+   1622 毫秒  data:一片片
+   2029 毫秒  data:来的
+   2029 毫秒  data:[DONE]
+```
+
+两种写法只差一行。总时间一样，第一片却差了 1.7 秒。编译器、日志、状态码都不会提醒你写错了，只有真的去看到达时间才知道。
+
+要看懂这一行为什么这么要紧，得先知道 Spring Boot 替你做了什么：谁接住了请求，在哪个线程里调用你的方法，返回值又是谁写出去的。这一节从这里讲起，最后写出一个完整的流式对话接口。9.19 的 Java 版 Agent 服务用的是同一套东西。
+
+和你写过的服务对照：
+
+| 要做的事 | Spring Boot | Fastify（2.6） | FastAPI（第 3 阶段） | axum（8.14） |
+| --- | --- | --- | --- | --- |
+| 声明接口 | `@PostMapping` | `app.post(...)` | `@app.post(...)` | `route(…, post(…))` |
+| 校验请求体 | `@Valid` 加注解 | JSON Schema | Pydantic | `Json` 提取器，再手写检查 |
+| 包住每个请求 | 过滤器 | hook | 中间件 | `Layer` |
+| 统一错误响应 | `@RestControllerAdvice` | `setErrorHandler` | `exception_handler` | 错误类型实现 `IntoResponse` |
+| 一个请求占用 | **一个线程** | 事件循环里的回调 | 协程或线程 | 一个 tokio 任务 |
+
+用过 NestJS（2.7）的话：`@Post()`、`ValidationPipe`、拦截器、`@Catch()` 异常过滤器和前四行一一对应，底下仍是 Node 的事件循环。
+
+最后一行是差别最大的地方。Node 里等模型的时候，线程去处理别的请求了；Spring MVC 里，默认是一个线程陪着这个请求等到底。
 
 ## 原理
 
-![Web 请求经过校验、控制器处理，再按顺序产生流式响应。](./assets/flow.png)
+### 一个请求经过哪些地方
 
-`@RestController` 把返回值写入响应体。`@Valid` 触发 Bean Validation，`@NotBlank` 拒绝空白 prompt。`/stream` 返回 `SseEmitter`，以 `text/event-stream` 逐项发送 token，客户端可以在响应结束前读取增量。
+Spring Boot 的网页服务里有两个角色。**Tomcat** 是 HTTP 服务器：监听端口、解析请求、分配线程，它就在你的程序里面，不用另外安装。**Spring MVC** 是框架：根据地址找到你写的方法，准备参数，再把返回值变成响应。
+
+`examples/web` 里的 `RequestPath` 在每一处都打印一行，方括号里是线程名：
+
+```bash
+cd lessons/stage-9/9-13-spring-boot-web/examples/web
+mvn -q compile exec:java "-Dexec.mainClass=demo.path.RequestPath"
+```
+
+```text title="demo.path.RequestPath 的输出"
+① 正常的请求
+   [http-nio-127.0.0.1-auto-1-exec-1] 过滤器　进入 /sessions/7/messages
+   [http-nio-127.0.0.1-auto-1-exec-1] 拦截器　要调用的方法是 latest
+   [http-nio-127.0.0.1-auto-1-exec-1] 控制器　sessionId=7，limit=2，user=null
+   [http-nio-127.0.0.1-auto-1-exec-1] 消息转换　MappingJackson2HttpMessageConverter，写成 application/json
+   [http-nio-127.0.0.1-auto-1-exec-1] 拦截器　处理完了
+   [http-nio-127.0.0.1-auto-1-exec-1] 过滤器　离开，状态码 200
+   响应体：{"role":"user","content":"你好"}
+② 地址不存在
+   [http-nio-127.0.0.1-auto-1-exec-3] 过滤器　进入 /nope
+   [http-nio-127.0.0.1-auto-1-exec-3] 拦截器　handler 是 ResourceHttpRequestHandler
+   [http-nio-127.0.0.1-auto-1-exec-3] 拦截器　处理完了
+   [http-nio-127.0.0.1-auto-1-exec-3] 过滤器　离开，状态码 404
+   [http-nio-127.0.0.1-auto-1-exec-3] 拦截器　要调用的方法是 error
+   [http-nio-127.0.0.1-auto-1-exec-3] 消息转换　MappingJackson2HttpMessageConverter，写成 application/json
+   [http-nio-127.0.0.1-auto-1-exec-3] 拦截器　处理完了
+   状态码：404
+③ 地址对，方法不对：DELETE
+   [http-nio-127.0.0.1-auto-1-exec-2] 过滤器　进入 /sessions/7/messages
+   [http-nio-127.0.0.1-auto-1-exec-2] 过滤器　离开，状态码 405
+   [http-nio-127.0.0.1-auto-1-exec-2] 拦截器　要调用的方法是 error
+   [http-nio-127.0.0.1-auto-1-exec-2] 消息转换　MappingJackson2HttpMessageConverter，写成 application/json
+   [http-nio-127.0.0.1-auto-1-exec-2] 拦截器　处理完了
+   状态码：405
+```
+
+每个请求从头到尾是同一个线程。控制器长这样：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/path/RequestPath.java" region="controller"
+```
+
+- **`@RestController`** 有两层意思：这是一个 Bean，由容器创建（9.12）；方法的返回值直接写进响应体，不是一个页面模板的名字。
+- **`@PathVariable`、`@RequestParam`、`@RequestHeader`** 分别从地址、查询参数、请求头取值，并转成参数的类型。`sessionId` 写成 `long`，请求 `/sessions/abc/messages` 就会得到 400，方法根本不会被调用。
+- **消息转换器**负责对象和请求体、响应体之间的转换。返回一个 record，Jackson 把它写成 JSON。
+
+<Figure
+  name="stage-9/9-13-spring-boot-web/request-path"
+  alt="POST /api/chat 的处理路径。请求线程里从上到下依次是过滤器链、DispatcherServlet、拦截器 preHandle、参数解析、ChatController.chat、处理返回值。参数解析和控制器抛出的异常进入 ApiExceptionHandler，再由消息转换器写成 JSON；过滤器自己抛出的异常由容器转发到 /error，交给 FallbackErrorController，再由同一个消息转换器写成 JSON。Tomcat 自己拒绝的请求在过滤器之前就得到一段 HTML。返回普通对象时由消息转换器写成 JSON，返回 SseEmitter 时请求线程先还回去，由发送线程写事件。"
+  caption="图 1　请求线程里依次发生的事"
+/>
+
+过滤器和拦截器都能「在控制器前后做点事」，区别在位置：
+
+| | 过滤器 | 拦截器 |
+| --- | --- | --- |
+| 归谁管 | Servlet 规范，在 Spring MVC 外面 | Spring MVC |
+| 经过哪些请求 | 全部 | 找到了处理者的，处理者不一定是控制器 |
+| 知道要调用哪个方法 | 不知道 | 知道，在 `handler` 参数里 |
+| 适合 | 请求编号、鉴权、跨域 | 按方法上的注解做事，如记审计日志 |
+
+拦截器经过哪些请求，看上面的 ② 和 ③：
+
+- ② 里地址不存在，拦截器照样执行了。没有控制器认领的地址，Spring MVC 会当作静态文件去找，处理者是 `ResourceHttpRequestHandler`，它找不到文件才变成 404。
+- ③ 里地址对、方法不对，找处理者这一步就失败了，这个请求不经过拦截器。
+- 两次都多出一段：响应体由内部转发到 `/error` 以后写出来，这次转发又经过一遍拦截器，过滤器没有再执行。
+
+所以在拦截器里不能把 `handler` 直接强转成 `HandlerMethod`，要先用 `instanceof` 判断。请求编号写在拦截器里也不行，③ 这样的请求会漏掉。
+
+过滤器的写法是「前面做一段，放行，后面再做一段」，和 Koa 的 `await next()` 一样：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/path/RequestPath.java" region="filter"
+```
+
+写成 Bean 就会自动加进过滤器链。继承 `OncePerRequestFilter`，保证一个请求只执行一次，内部转发时不会再来一遍。不调用 `chain.doFilter`，请求就停在这里，鉴权失败时正是这样做。
+
+### 自动配置：按条件创建的 Bean
+
+`pom.xml` 里加了 `spring-boot-starter-web`，写一个空的主类，就有了 Tomcat、JSON 转换和错误页。没有代码生成，也没有魔法，只是框架里预先写好了很多 `@Configuration` 类，每个都带着条件。
+
+主类上的 `@SpringBootApplication` 是三个注解合在一起：
+
+- `@SpringBootConfiguration`：这个类本身是一个配置类，里面可以写 `@Bean`。
+- `@ComponentScan`：扫描**主类所在的包和它下面的包**。类放到了别的包里，就不会被发现。
+- `@EnableAutoConfiguration`：读取类路径上每个 jar 里的 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`，里面一行一个配置类，逐个看条件满不满足。
+
+下面这个示例分别启动两个应用，第二个自己声明了一个 `ObjectMapper`：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/auto/AutoConfig.java" region="apps"
+```
+
+```bash
+mvn -q compile exec:java "-Dexec.mainClass=demo.auto.AutoConfig"
+```
+
+```text title="demo.auto.AutoConfig 的输出（节选）"
+① 类路径上登记的自动配置类：156 个
+② 只写了 @EnableAutoConfiguration，容器里有 160 个 Bean
+   JacksonAutoConfiguration$JacksonObjectMapperConfiguration#jacksonObjectMapper
+     ✓ @ConditionalOnMissingBean (types: com.fasterxml.jackson.databind.ObjectMapper; SearchStrategy: all) did not find any beans
+   ServletWebServerFactoryConfiguration$EmbeddedJetty
+     ✗ @ConditionalOnClass did not find required classes 'org.eclipse.jetty.server.Server', 'org.eclipse.jetty.util.Loader', 'org.eclipse.jetty.ee10.webapp.WebAppContext'
+   ServletWebServerFactoryConfiguration$EmbeddedTomcat
+     ✓ @ConditionalOnClass found required classes 'jakarta.servlet.Servlet', 'org.apache.catalina.startup.Tomcat', 'org.apache.coyote.UpgradeProtocol'
+     ✓ @ConditionalOnMissingBean (types: org.springframework.boot.web.servlet.server.ServletWebServerFactory; SearchStrategy: current) did not find any beans
+   ObjectMapper 的 Bean：[jacksonObjectMapper]
+③ 自己声明了一个 ObjectMapper
+   JacksonAutoConfiguration$JacksonObjectMapperConfiguration#jacksonObjectMapper
+     ✗ @ConditionalOnMissingBean (types: com.fasterxml.jackson.databind.ObjectMapper; SearchStrategy: all) found beans of type 'com.fasterxml.jackson.databind.ObjectMapper' myMapper
+   ObjectMapper 的 Bean：[myMapper]
+```
+
+两种条件最常见：
+
+- **`@ConditionalOnClass`**：类路径上有这个类才生效。为什么有 Tomcat？因为 starter 把 `tomcat-embed-core` 带进来了。换成 Jetty，就是在 `pom.xml` 里排除一个、加上另一个，代码一行不改。
+- **`@ConditionalOnMissingBean`**：你没有自己声明才生效。③ 里默认的 `ObjectMapper` 让位了。这也是调整默认行为的办法：声明一个同类型的 Bean。
+
+换掉整个 Bean 有代价：默认的 `ObjectMapper` 上那些设置（比如日期写成字符串）也一起没了。只想改一两项时，先找有没有对应的配置项，如 `spring.jackson.*`。
+
+不用写代码也能看这份报告。任何一个打好的 Spring Boot 应用，启动时加上 `--debug`：
+
+```text title="java -jar chat.jar --debug 的输出（节选）"
+Negative matches:
+-----------------
+
+   ServletWebServerFactoryConfiguration.EmbeddedJetty:
+      Did not match:
+         - @ConditionalOnClass did not find required classes 'org.eclipse.jetty.server.Server', 'org.eclipse.jetty.util.Loader', 'org.eclipse.jetty.ee10.webapp.WebAppContext' (OnClassCondition)
+```
+
+「我配了，为什么没有生效」，就到这里找那个类，看是哪个条件没满足。
+
+### 配置从哪里来
+
+不同环境要用不同的值，这些值写在 `src/main/resources/application.yml`，或者从外面传进来。同一个配置项写了几处，按这个顺序取第一个（只列常用的，完整顺序见 [Spring Boot 文档](https://docs.spring.io/spring-boot/reference/features/external-config.html)）：
+
+1. 命令行参数：`--chat.heartbeat=3s`
+2. 环境变量：`CHAT_HEARTBEAT=3s`，点换成下划线，全部大写
+3. jar 旁边的 `application.yml`
+4. jar 里面的 `application.yml`
+
+所以 jar 里写开发用的默认值，部署时用环境变量覆盖，同一个 jar 可以用在所有环境。密钥只从环境变量来，不写进仓库里的 `application.yml`。
+
+读配置用 `@ConfigurationProperties`，把一组配置绑到一个 record 上，连类型带校验：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ChatProperties.java"
+```
+
+`15s`、`5m` 会转成 `Duration`。要让这种 record 成为 Bean，主类上再加一个 `@ConfigurationPropertiesScan`。值不对时应用起不来，报错写得很清楚：
+
+```text title="java -jar chat.jar --chat.heartbeat=0s 的输出（节选）"
+Binding to target com.mll.chat.ChatProperties failed:
+
+    Property: chat.heartbeat
+    Value: "PT0S"
+    Origin: "chat.heartbeat" from property source "commandLineArgs"
+    Reason: must be longer than or equal to 10 millis
+```
+
+连「这个值是从命令行来的」都告诉你了。漏配密钥也一样，在部署的时候就失败，好过等第一个用户来发现。另一种写法 `@Value("${chat.heartbeat}")` 只取一个值，散落在各个类里，没有统一的地方校验，只适合临时用。
+
+### 校验和错误响应
+
+参数前面写 `@Valid`，框架在调用方法之前就按注解检查：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/errors/ErrorBodies.java" region="controller"
+```
+
+检查没通过会抛出异常，默认的响应对前端没什么用。`ErrorBodies` 用同一个空标题请求了几次：
+
+```bash
+mvn -q compile exec:java "-Dexec.mainClass=demo.errors.ErrorBodies"
+```
+
+```text title="demo.errors.ErrorBodies 的输出"
+① 什么都不配
+   400 application/json
+   {"timestamp":"2026-01-02T03:04:05.678+00:00","status":400,"error":"Bad Request","path":"/notes"}
+② 打开 spring.mvc.problemdetails.enabled
+   400 application/problem+json
+   {"type":"about:blank","title":"Bad Request","status":400,"detail":"Invalid request content.","instance":"/notes"}
+③ 自己的 @RestControllerAdvice
+   400 application/json
+   {"error":{"code":"invalid_request","details":{"fields":["title"]}}}
+④ 同样的请求，只是带上 Accept: text/event-stream
+   400 没有 Content-Type
+   （响应体是空的）
+⑤ JSON 不完整，也带上 Accept: text/event-stream
+   400 application/json
+   {"error":{"code":"invalid_json"}}
+⑥ 异常从过滤器里抛出来
+   500 application/json
+   {"timestamp":"2026-01-02T03:04:05.678+00:00","status":500,"error":"Internal Server Error","path":"/notes"}
+```
+
+- ① 看不出哪个字段错了。
+- ② 是 [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457.html) 定的标准格式，Spring 里叫 `ProblemDetail`，可以往里加自己的字段。新项目没有历史包袱时，用它很合适。
+- ③ 是自己定的格式。这套教程从 2.8 开始一直用 `{"error":{"code","message","details"}}`，几种语言的服务前端只写一份处理，所以这里也沿用它。示例为了短，省略了 `message`。
+
+`@RestControllerAdvice` 是一个特殊的 Bean，里面的 `@ExceptionHandler` 方法按参数类型接异常。它和 9.5 的 `ErrorResponses` 是同一个想法：业务代码只管抛，翻译成响应只在一个地方做。
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/errors/ErrorBodies.java" region="advice"
+```
+
+④ 是一个容易踩的坑。处理方法确实执行了，状态码也对，响应体却是空的。原因是**内容协商**：Spring 按请求的 `Accept` 决定把对象写成什么格式。前端调用流式接口时常带 `Accept: text/event-stream`，而错误对象没法写成事件流，于是什么都没写。⑤ 多了一行 `.contentType(MediaType.APPLICATION_JSON)`，明确说了格式，就不再协商。
+
+⑥ 说明了边界：上面明明有处理 `ResponseStatusException` 的方法，过滤器抛出它时却没有用上。过滤器在 Spring MVC 外面，`@RestControllerAdvice` 接不到。
+
+过滤器抛出异常以后，容器把请求转发到 `/error`，Spring Boot 在那里准备了一个默认的控制器，① 和 ⑥ 的格式就是它写的。它也带着 `@ConditionalOnMissingBean`，自己声明一个 `ErrorController` 就能换掉。这样还差两种情况。放在一起看：
+
+| 错误出在哪里 | 默认由谁写响应 | 怎样统一格式 |
+| --- | --- | --- |
+| 参数解析、控制器 | `/error` | `@ExceptionHandler` |
+| 地址不存在、方法不对 | `/error` | 继承 `ResponseEntityExceptionHandler`，第 1 步会写 |
+| 过滤器 | `/error` | 自己的 `ErrorController`，第 1 步会写 |
+| 请求本身不合法，如地址里有没转义的 `\|` | Tomcat，一段 HTML | 统一不了，请求没有到应用 |
+| 响应已经开始以后 | 没有人，状态码已经发走 | 流式接口发一条 `error` 事件；普通响应只能断开 |
+
+所以前端除了认这一种 JSON，还要能处理「状态码不对，响应体却不是 JSON」：按状态码给一句通用的提示。
+
+### 流式响应：谁在等，谁在写
+
+回到开头的问题。输出来自 `FirstToken`：
+
+```bash
+mvn -q compile exec:java "-Dexec.mainClass=demo.stream.FirstToken"
+```
+
+两种写法的差别是这样的：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/stream/FirstToken.java" region="wrong"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/stream/FirstToken.java" region="right"
+```
+
+`SseEmitter` 是一个「以后再写」的把手。Spring MVC 要等你的方法**返回**它，才知道这是一个流式响应，才会把它和真正的连接接上。在那之前调用 `send`，内容只能先存在 emitter 里。第一种写法在返回之前就把所有内容发完了，等于攒了一个大字符串。
+
+所以规矩是：先返回 emitter，发送放到另一个线程。
+
+<Figure
+  name="stage-9/9-13-spring-boot-web/sse-threads"
+  alt="时序图。客户端发起 POST /api/chat；请求线程打开模型的流，连不上就返回 502；请求线程登记要做的任务，返回 emitter，接上连接，响应保持打开，再启动发送线程，自己去接别的请求。发送线程循环：调用 next 等一片文字，收到后 send 给客户端。客户端关掉页面后，下一次 send 抛出 IOException，发送线程调用 close 停止生成。"
+  caption="图 2　请求线程和发送线程各做什么"
+/>
+
+另一个线程从哪里来？Spring Boot 准备好了一个任务执行器，叫 `applicationTaskExecutor`，直接注入 `AsyncTaskExecutor` 就能拿到。但它的默认配置有个陷阱：核心线程 8 个，队列没有上限。按 9.10 讲的规则，队列不满就不会加线程，所以永远只有 8 个。
+
+Tomcat 自己最多有 200 个线程，为了看清楚，`WhoWaits` 把它限制成 4 个，让 24 个请求同时来，每条回复要生成 1 秒：
+
+```bash
+mvn -q compile exec:java "-Dexec.mainClass=demo.threads.WhoWaits"
+```
+
+```text title="demo.threads.WhoWaits 的输出（数字取决于机器）"
+① 平台线程：Tomcat 最多 4 个线程，任务执行器用默认配置
+   /direct   24 个请求共用 6186 毫秒，发送线程：http-nio-127.0.0.1-auto-1-exec-2
+   /body     24 个请求共用 3090 毫秒，发送线程：task-7
+   /emitter  24 个请求共用 3079 毫秒，发送线程：data:task-3
+② 打开 spring.threads.virtual.enabled
+   /direct   24 个请求共用 1036 毫秒，发送线程：tomcat-handler-17（虚拟）
+   /body     24 个请求共用 1030 毫秒，发送线程：task-2（虚拟）
+   /emitter  24 个请求共用 1028 毫秒，发送线程：data:task-26（虚拟）
+```
+
+三条路是三种写法：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/threads/WhoWaits.java" region="direct"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/threads/WhoWaits.java" region="body"
+```
+
+- `/direct` 直接往响应里写，请求线程一直陪着。4 个线程，24 个请求要排 6 轮。
+- `/body` 返回 `StreamingResponseBody`，Spring 换到任务执行器的线程里去写，拿到的是原始的输出流，SSE 的格式要自己拼。
+- `/emitter` 用 `SseEmitter`，线程自己安排，格式由它负责。
+
+后两种把请求线程还了回去，却卡在了执行器的 8 个线程上，排 3 轮。这种问题平时测不出来：一个人用，永远是好的；第 9 个人进来，看到的是一直转圈。
+
+打开虚拟线程（9.11）以后，请求线程和任务执行器都变成「每个任务一个虚拟线程」，三种写法都不用排队。配置只有一项：
+
+```yaml file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step3/src/main/resources/application.yml" lines="1-5"
+```
+
+第四种选择是 **WebFlux**，Spring 的另一套网页框架，建在事件循环上，和 Node 是同一种模型。方法返回 `Flux`，也就是一串将来才到的值：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/webflux/src/main/java/demo/FluxApp.java" region="flux"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/webflux/src/main/java/demo/FluxApp.java" region="blocking"
+```
+
+`webflux` 示例只留了 1 个事件循环线程。第二个接口里混进了一句会阻塞的 `sleep`：
+
+```bash
+cd ../webflux
+mvn -q compile exec:java "-Dexec.mainClass=demo.FluxApp"
+```
+
+```text title="demo.FluxApp 的输出（数字取决于机器）"
+/flux     24 个请求共用  1204 毫秒，发送线程：parallel-3
+/blocking 24 个请求共用 24506 毫秒，发送线程：reactor-http-nio-1
+```
+
+阻塞一次，所有人一起等，和 2.2 里卡住事件循环是同一回事。JDBC、多数老的 Java 库都是阻塞的，混进来就会这样。怎么选：
+
+| 写法 | 适合 |
+| --- | --- |
+| `SseEmitter` 加虚拟线程 | 这一节用它。代码是普通的顺序写法，能用所有阻塞的库，SSE 的格式由它负责。要处理好下一小节讲的停住不收的客户端 |
+| 请求线程直接写，加虚拟线程 | 也很好，没有第二个线程和回调，格式要自己拼。9.19 用这种 |
+| `StreamingResponseBody` | 下载大文件、导出，不是一条条事件 |
+| WebFlux | 整条链路都是非阻塞的，团队也熟悉响应式写法 |
+
+### 停住不收的客户端
+
+手机切到后台，或者网络断了一半，客户端还连着，却不再收数据。操作系统会替每个连接存一小段没发出去的内容，存满以后，服务端再写就停下来等。写的是虚拟线程，照理说等的时候会让出载体线程，不影响别人。
+
+`StalledClients` 把载体线程限制成 4 个，每毫秒给每个客户端一片二十万字的内容。3 个客户端连上以后停住，再请求一个什么都不做的 `/ping`：
+
+```bash
+cd ../web
+mvn -q compile exec:java "-Dexec.mainClass=demo.threads.StalledClients"
+```
+
+```text title="demo.threads.StalledClients 的输出（数字取决于机器）"
+没有人停住时，/ping 用了 114 毫秒
+3 个客户端请求 /right-away 以后停住，/ping 等了 3 秒，没有响应
+3 个客户端请求 /after-return 以后停住，/ping 用了 1 毫秒
+```
+
+`/right-away` 是最常见的写法：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/web/src/main/java/demo/threads/StalledClients.java" region="right-away"
+```
+
+`doSomethingElse` 代表返回之前的一点别的事，示例里是 20 毫秒。`execute` 之后发送线程就开始写了，这时方法还没有返回。写的内容先存在 emitter 里，等它接上连接，由**请求线程**一次写出去，写的时候拿着 emitter 的 `synchronized` 锁。对方不收，请求线程就拿着锁停在那里；发送线程要写下一片，排在锁外面。
+
+9.11 讲过，在 JDK 21 里，排队等 `synchronized` 的虚拟线程会占住载体线程。请求线程是在 `Object.wait()` 里等，JVM 还可能补一个载体；排队的那个不会补。几个客户端就能占满全部载体，健康检查也没有响应，平台会以为服务死了。
+
+平时测不出来，因为模型的第一片要等几百毫秒，方法早就返回了。回复来自缓存，或者一片就很大时，才会碰上。对策有三条：
+
+**接上连接以后再开始发**。Spring MVC 有一个回调正好在这时执行。练习里给了一个 `AfterReturn`，它是一个拦截器，用法和执行器一样，也叫 `execute`：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/AfterReturn.java" region="after-return"
+```
+
+`/after-return` 只是把 `executor.execute` 换成了 `afterReturn.execute`。
+
+**一个 emitter 只让一个线程写**。`send` 里有锁，两个线程同时写，内容不会混在一起，但一个写不出去，另一个也跟着停住，心跳和总时限就都不准了。别的线程要发什么，放进队列，由这一个线程取出来写。队列要有上限，否则客户端收得慢，内容就在内存里越攒越多。
+
+**写也要有时限**。Tomcat 往客户端写一次，最多等 `server.tomcat.connection-timeout`，默认 60 秒，还写不出去就断开，`send` 抛出 `IOException`。练习里改成 10 秒。这一项同时管着接收请求的时限，空闲连接保留多久默认也跟着它，所以把 `keep-alive-timeout` 单独写出来。
+
+停住的客户端在断开之前，仍然各占着一个线程。对外的服务还要限制同时进行的对话数，做法和 9.11 限制工具的并发一样。
+
+### 断开、出错、超时、心跳
+
+流式响应比普通响应多出四件事，每一件不处理都会出问题。
+
+**断开**。用户关掉页面，服务端收不到通知，要等下一次往连接里写的时候才发现，`send` 抛出 `IOException`。随后 Tomcat 结束这个请求，触发 emitter 上登记的回调：
+
+| 回调 | 什么时候 | 能不能再 `send` |
+| --- | --- | --- |
+| `onTimeout` | 超过了 emitter 的时限 | 不能，emitter 已经标成结束 |
+| `onError` | 写的时候连接出错 | 不能 |
+| `onCompletion` | 不管怎样结束，最后都会调用 | 不能 |
+
+清理工作可以放在 `onCompletion` 里，正常结束、出错、断开都会走到。只有一个线程在写时更简单：不管怎样结束，这个线程都会离开循环，在它的 `finally` 里清理就行，练习用的是这种。对流式对话，最重要的清理是停止模型：没有人看了还在生成，花的是真钱。
+
+`send` 发现断开的方式有两种：第一次是 `IOException`；如果回调已经先执行过，再 `send` 就是 `IllegalStateException`。两种都要接。
+
+**出错**。第一片发出去以后，状态码已经是 200，改不了了。所以分两段处理，和 3.11 一样：连模型这一步放在返回 emitter 之前，连不上就抛异常，走普通的错误响应；开始发送以后再出错，发一条 `error` 事件。另外，后台线程里的异常没有人接，`@RestControllerAdvice` 也管不到，不自己处理，响应就永远不会结束。要接的不只是模型客户端会抛的那一种异常：解析到一段没见过的格式、数组越界，都可能在这里发生。
+
+**超时**。`new SseEmitter()` 不写时限，用的是 Tomcat 的默认值 **30 秒**。`FirstToken` 的第三段把它改成了 1 秒，方便看：
+
+```text title="demo.stream.FirstToken 的输出（第 ③ 段）"
+③ new SseEmitter() 不写时限，这里把默认值改成了 1 秒
+    406 毫秒  响应头 200
+    407 毫秒  data:流式
+    812 毫秒  data:回复
+   1217 毫秒  data:是
+   1619 毫秒  data:一片片
+   1760 毫秒  响应结束
+             服务端发不出去了：ResponseBodyEmitter has already completed
+```
+
+回复没说完，连接就正常关闭了，客户端看不到任何错误，只是少了 `[DONE]`。Tomcat 每隔 1 秒左右检查一次，所以是 1.7 秒才断。`onTimeout` 里又不能再发东西，没法告诉客户端原因。因此这一节把容器的计时关掉（传 `0L`），自己计总时限，到时间先发 `error` 事件，再结束。计时要放在发送线程里，不能靠取内容的线程：它可能正卡在模型那边，怎么叫都不醒。
+
+**心跳**。模型在思考或调用工具时，可能几十秒没有内容，中间的代理会把安静的连接断开（2.5 讲过）。定时发一行注释 `:ping`，客户端会忽略它。心跳还有第二个作用：断开要靠写才能发现，没有新内容可写时，心跳就是那次写。
+
+响应头照旧：`Cache-Control: no-cache`，`X-Accel-Buffering: no`。`Content-Type` 不用写，`SseEmitter` 会设好。它写出来的是 `event:delta`，冒号后面没有空格，这也符合规范，1.4 写的解析器能读。
+
+### 停机时，说了一半的回复怎么办
+
+部署新版本时，旧进程会收到 SIGTERM。`GracefulStop` 在回复发到一半时关掉应用，看客户端收到什么：
+
+```bash
+mvn -q compile exec:java "-Dexec.mainClass=demo.shutdown.GracefulStop"
+```
+
+```text title="demo.shutdown.GracefulStop 的输出（节选，数字取决于机器）"
+① server.shutdown=immediate
+     90 毫秒  data:第 1 片
+    473 毫秒  data:第 2 片
+    712 毫秒  连接断了：closed
+   停机用了 15 毫秒
+② 默认的 graceful
+     14 毫秒  data:第 1 片
+    414 毫秒  data:第 2 片
+   3652 毫秒  data:第 10 片
+   4055 毫秒  data:[DONE]
+   停机用了 3381 毫秒
+③ graceful，但最多只等 500 毫秒
+    406 毫秒  data:第 2 片
+    810 毫秒  data:第 3 片
+   1207 毫秒  连接断了：closed
+   停机用了 2544 毫秒
+```
+
+优雅停机从 Spring Boot 3.4 开始是默认的：不再接新请求，等在途的做完。最多等多久由 `spring.lifecycle.timeout-per-shutdown-phase` 决定，默认 30 秒。③ 说明到时间以后还是会断，而且应用又过了两秒才退出，部署平台的等待时间要留得更长一些。
+
+① 里连接断了，客户端会得到一个错误。但不能指望每次都有错误：上一小节的超时，连接就是正常关闭的，内容却不全。所以 `[DONE]` 或 `done` 事件必须有，没收到它就是没说完。
+
+部署平台还需要知道服务什么时候能接请求。加上 `spring-boot-starter-actuator`，就有了 `GET /actuator/health`，返回 `{"status":"UP"}`。actuator 还能看配置、Bean 和内存，但默认只开放健康检查，其余的不要对外网打开。
 
 ## 动手写
 
-### 第一步，声明请求约束
+回到仓库根目录，把起始代码复制到 `workspace/9.13`：
 
-在 `ChatRequest.prompt` 上保留 `@NotBlank`，并让控制器映射 `/chat`。这一步满足启动、校验和 HTTP 方法映射三条要求。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.13" />
 
-```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step-1/src/main/java/com/example/App.java"
+代码都在 `src/main/java/com/mll/chat/` 下：
+
+| 文件 | 内容 | 要改吗 |
+| --- | --- | --- |
+| `ChatApplication` | 主类 | 不改 |
+| `ChatModel`、`TokenStream`、`ModelException` | 模型的接口 | 不改 |
+| `DemoModel` | 演示用的模型，每 300 毫秒一片 | 不改 |
+| `ApiError` | 错误响应体 | 不改 |
+| `AfterReturn` | emitter 接上连接以后，再开始执行任务 | 不改 |
+| `RequestIdFilter`、`ChatRequest`、`ApiExceptionHandler` | 只有空壳 | 第 1、3 步 |
+| `ChatController` | 现在等全部生成完，一次返回 | 第 1、2 步 |
+| `FallbackErrorController`、`ReplyStreamer`、`ChatProperties` | 还没有 | 第 1、2、4 步新建 |
+
+模型是一个接口，判题时换成由测试控制的假模型：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/TokenStream.java" region="interface"
 ```
 
-### 第二步，生成回显和顺序流
+`next` 是阻塞的：没有新内容就一直等。它对应 2.5 里的异步生成器，`close` 对应那边的 `signal`。
 
-`reply` 返回 `echo: ` 加 prompt，`stream` 通过 `SseEmitter` 发送按 Unicode 码点切分的 token。运行 `mvn -q spring-boot:run` 后，可用 POST `/chat` 和 GET `/stream?prompt=...` 访问端点。参考答案位于 `solution/src/main/java/com/example/App.java`。
+先把它运行起来。命令在 `workspace/9.13` 里执行，第一次会下载依赖：
 
-```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step-2/src/main/java/com/example/App.java"
+```bash
+cd workspace/9.13
+mvn spring-boot:run
 ```
+
+另开一个终端，发一个请求。等 3 秒，得到一整段 JSON：
+
+```bash
+curl -N -X POST localhost:8080/api/chat -H "Content-Type: application/json" -d '{"question":"你好"}'
+```
+
+<Note>
+  Windows 的 PowerShell 里写成 `curl.exe`。旧版本 PowerShell 传参时会去掉双引号，先把 `{"question":"你好"}` 存成 UTF-8 编码的 `body.json`，再用 `-d "@body.json"`。8080 端口被占用时，用 `mvn spring-boot:run "-Dspring-boot.run.arguments=--server.port=8090"` 换一个。Spring Boot 默认监听全部网卡，同一个局域网里的人也能访问。只给自己用时，参数写成 `"--server.port=8090 --server.address=127.0.0.1"`。
+</Note>
+
+改了代码要按 Ctrl+C 停掉，再重新运行。
+
+### 第 1 步：请求编号、校验、统一的错误
+
+`RequestIdFilter` 在 `java.io.IOException` 下面加上 `import java.util.UUID;` 和 `import org.slf4j.MDC;`，类里面的内容换成：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/RequestIdFilter.java" region="filter"
+```
+
+- `MDC` 是日志框架的一个小抽屉，放进去的值，同一个线程后面打的每行日志都能带上。`application.yml` 里的 `logging.pattern.correlation` 已经写好了要显示它。用户报障时给一个编号，就能找出这次请求的全部日志。
+- 用完一定要 `remove`。线程会被下一个请求接着用，不清掉，编号就串了。这和 9.9 讲的线程间共享是反过来的问题：同一个线程，先后两个请求。
+- 编号来自外部时要检查格式。它会写进每一行日志，不能让别人塞几万个字符进来。
+
+`ChatRequest` 整个换成：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ChatRequest.java"
+```
+
+`ChatController` 加上 `import jakarta.validation.Valid;`，`chat` 的参数前面加上 `@Valid`。不加，`ChatRequest` 上的注解就只是摆设，没有任何提示：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step1/src/main/java/com/mll/chat/ChatController.java" lines="17-18"
+```
+
+然后是 `ApiExceptionHandler`，导入换成：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step1/src/main/java/com/mll/chat/ApiExceptionHandler.java" region="imports"
+```
+
+类的开头加一个日志字段：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ApiExceptionHandler.java" lines="25"
+```
+
+下面写四段。先是两种 400，字段的值不对，和请求体根本读不出来，用不同的错误码：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ApiExceptionHandler.java" region="invalid"
+```
+
+不要把 `e.getMessage()` 发给客户端，里面有类名和解析器的内部信息。
+
+有两件事这里没有管，上线前要想好：
+
+- 请求体的大小。2.8 对太大的请求体返回 413，8.14 限制在 16 KiB。Tomcat 不限制 JSON 请求体，发来 5 MB 的问题，服务会全部读进内存，再回一个 400。可以在前面的 Nginx 用 `client_max_body_size` 拦下，或者在过滤器里检查 `Content-Length`。
+- 类型的宽松程度。`{"question":123}` 会通过，Jackson 把数字转成了字符串 `"123"`；多出来的字段直接忽略，字段名拼错了也没有提示。把 `spring.jackson.deserialization.fail-on-unknown-properties` 设成 `true`，多出来的字段就会得到 400。
+
+再把 Spring MVC 自己抛出的其余异常也统一格式：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ApiExceptionHandler.java" region="others"
+```
+
+剩下的都是没想到的异常，比如空指针。原文写进日志，客户端只看到一句说明。`isCommitted` 为真，表示响应已经开始发送，这时改不了状态码，也没法换成 JSON：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ApiExceptionHandler.java" region="unexpected"
+```
+
+最后是大家都用的小方法：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step2/src/main/java/com/mll/chat/ApiExceptionHandler.java" region="json"
+```
+
+父类 `ResponseEntityExceptionHandler` 认识 Spring MVC 自己的全部异常，知道地址不存在是 404、方法不对是 405，我们只换响应体。不继承它，只写一个接 `Exception` 的方法，会把这些全变成 500。两个都有时，Spring 选类型更具体的那个，不会冲突。
+
+还差过滤器里出的错。新建 `FallbackErrorController.java`，它会换掉 Spring Boot 默认的那个：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/FallbackErrorController.java"
+```
+
+回到仓库根目录判题，现在满足 3 条：
+
+<Command step={2} title="判题" command="pnpm lesson test 9.13" />
+
+判题要启动应用，前几步没满足的要求会等到超时，大约半分钟；全部满足后十几秒。
+
+### 第 2 步：先返回，再逐片发送
+
+新建 `ReplyStreamer.java`，第一行写 `package com.mll.chat;`，然后是：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step2/src/main/java/com/mll/chat/ReplyStreamer.java" region="head"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step2/src/main/java/com/mll/chat/ReplyStreamer.java" region="stream"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step2/src/main/java/com/mll/chat/ReplyStreamer.java" region="pump"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step2/src/main/java/com/mll/chat/ReplyStreamer.java" region="send"
+```
+
+最后补上类的右花括号。几处要点：
+
+- `stream` 做的事只有两件：把 `pump` 交给 `AfterReturn`，返回 emitter。它不等任何东西。`pump` 在 emitter 接上连接以后才开始，在另一个线程里运行。
+- `data` 传对象并写明 JSON，换行会变成 `\n` 两个字符，事件不会被切断。直接传字符串时，`SseEmitter` 会把每一行拆成一个 `data:`，也合法，但带不了别的字段。
+- 发送的逻辑放在 `@Service` 里，控制器只管 HTTP。以后加一个「重新生成」接口，可以直接用。
+
+`ChatController` 整个换成：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ChatController.java"
+```
+
+返回类型用 `ResponseEntity` 包一层，是为了加响应头。
+
+最后打开虚拟线程，顺便定下停机时最多等多久。`application.yml` 最前面加上：
+
+```yaml file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step2/src/main/resources/application.yml" lines="1-8"
+```
+
+重新运行，再发一次刚才的请求，字一片一片出来了。判题，满足 7 条。
+
+### 第 3 步：出错和断开
+
+连模型的代码在控制器里，抛出的 `ModelException` 会进 `ApiExceptionHandler`。现在它落到「没想到的异常」里，返回 500。模型连不上是能预料到的，应当是 502。在 `json` 方法前面加上：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ApiExceptionHandler.java" region="model-failed"
+```
+
+异常原文写进日志，客户端只看到一句说明。原文里常有内网地址，甚至密钥。
+
+`ReplyStreamer` 同样导入 `Logger`、`LoggerFactory`，类的开头加上 `private static final Logger log = LoggerFactory.getLogger(ReplyStreamer.class);`。`pump` 换成下面这样，再加上 `fail` 和 `describe`：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step3/src/main/java/com/mll/chat/ReplyStreamer.java" region="pump"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/examples/steps/step3/src/main/java/com/mll/chat/ReplyStreamer.java" region="fail"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ReplyStreamer.java" region="describe"
+```
+
+- `try (tokens)` 是 9.5 的写法：不管从哪里离开，都会 `close`，模型就停下了。
+- `catch (RuntimeException | Error e)` 接住所有没想到的异常。只接 `ModelException`，别的异常一来，响应照样结束，客户端却收不到 `done`，也收不到 `error`，不知道出了什么事。`Error` 平时不用接，比如少了一个依赖时的 `NoClassDefFoundError`；但这里是后台线程的最外层，后面没有别人了。
+- `emitter.complete()` 放在 `finally` 里，响应一定会结束。客户端已经断开时也要调用，否则这个请求可能一直算作没有结束，停机时要白等到时限。
+
+运行起来试三种情况：问题写「连不上」，得到 502；写「中途出错」，最后一条是 `error` 事件；写「你好」，出来两三片后按 Ctrl+C，服务端的日志里有：
+
+```text title="服务端日志（节选）"
+com.mll.chat.DemoModel      : 停止生成，共生成 4 片
+com.mll.chat.ReplyStreamer  : 客户端断开：ServletOutputStream failed to flush: java.io.IOException: Broken pipe
+```
+
+判题，满足 9 条。
+
+### 第 4 步：心跳和总时限
+
+`pump` 现在一个人做两件事：等模型，写响应。等模型的时候它停在 `next` 里，没法发心跳，也没法看时间。所以把它拆成两半：`read` 从模型取，放进队列；`write` 从队列取，发给客户端，心跳和总时限也归它管。
+
+新建 `ChatProperties.java`，内容就是「配置从哪里来」那一节里的 record。`application.yml` 末尾加上它的值：
+
+```yaml file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/resources/application.yml" lines="22-26"
+```
+
+再在 `logging` 前面加上写的时限，几段之间都空一行：
+
+```yaml file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/resources/application.yml" lines="10-15"
+```
+
+`ReplyStreamer` 的导入、字段和构造方法换成：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ReplyStreamer.java" region="head"
+```
+
+`stream` 换成：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ReplyStreamer.java" region="stream"
+```
+
+删掉 `pump` 和 `fail`，换成这两个方法：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ReplyStreamer.java" region="read"
+```
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/main/java/com/mll/chat/ReplyStreamer.java" region="write"
+```
+
+- `queue.poll` 最多等一个心跳间隔。等到了内容就发内容，等不到就发心跳。所以只在安静的时候才有心跳，正常出字时一次也没有。
+- 总时限只看 `write` 自己的时钟，模型卡住不动，到时间也会发出 `error` 事件并结束。
+- `read` 接住 `RuntimeException` 和 `Error`，马上放一条 `error` 进队列，并记下日志。少了这一步，抛出的异常只留在 `reader` 这个 `Future` 里：客户端要等满 5 分钟，收到的还是「生成时间太长」，日志里一行也没有。
+- 队列装满 64 条以后，`queue.put` 停下来等，`read` 就不再向模型要新内容。这叫**背压**：收得慢，就生成得慢。
+- `reader.cancel(true)` 会中断还在等的 `read`（9.10），`tokens.close()` 通知模型停止。中断在前，`queue.put` 会直接抛出 `InterruptedException`，日志里就不会多出一行「生成中断」。
+- 每个对话占两个虚拟线程。换成平台线程，默认的执行器同时只够 4 个对话。
+
+判题，13 条全部满足。
+
+### 打成 jar 运行
+
+`pom.xml` 里的 `spring-boot-maven-plugin` 会在 `package` 时把依赖都装进一个 jar（9.6）。用环境变量改配置，在 `workspace/9.13` 里：
+
+```bash
+mvn -q package
+CHAT_HEARTBEAT=1s java -jar target/chat.jar
+```
+
+<Note>PowerShell 里分成两句：`$env:CHAT_HEARTBEAT="1s"`，再 `java -jar target/chat.jar`。</Note>
+
+问一句「想很久」，两片以后每秒一次 `:ping`。
+
+配置写错或漏写，在这里才会暴露：判题时 `chat` 的两项被换成了很短的值。最后一条要求专门检查这件事，它不换任何配置，直接启动一次。
 
 ## 常见错误
 
-### 空白请求进入业务层
+<Callout type="warning" title="回复全部生成完，页面才一次显示出来">
+  在返回 `SseEmitter` 之前就把内容发完了，或者 `pump` 直接调用，没有交给别的线程。返回类型和响应头都是对的，看不出来。用 `curl -N` 看一眼第一片什么时候到。如果直连正常、经过 Nginx 才这样，检查 `X-Accel-Buffering`。
+</Callout>
 
-约束放在请求字段，并让入口触发验证。
+<Callout type="warning" title="同时对话的人一多，新来的一直没有字">
+  没有打开虚拟线程，任务都在默认的执行器里排队，它只有 8 个线程。流式任务一占就是几十秒，不能放进为短任务准备的线程池。打开 `spring.threads.virtual.enabled`。
+</Callout>
 
-### 先把流收集成一个大字符串
+<Callout type="warning" title="几个客户端停住不收，整个服务都没有响应">
+  CPU 是空的，健康检查也超时，过一阵又自己好了。用 `jcmd <进程号> Thread.print` 能看到很多虚拟线程停在 `ResponseBodyEmitter` 的方法外面等锁。原因是方法返回之前，发送线程就开始写了。等 emitter 接上连接再开始，并把写的时限调短。
+</Callout>
 
-收集会丢掉增量边界，客户端只能等到末尾。
+<Callout type="warning" title="页面关掉了，模型还在继续生成">
+  `send` 的异常被捕获以后，循环接着往下走，或者离开循环以后没有关闭模型的流。日志里会看到很多次发送失败。断开以后要做的只有一件事：关掉流，离开循环。
+</Callout>
 
-### 按 UTF-16 下标切 emoji
+<Callout type="warning" title="接口返回了错误，前端拿到的响应体却是空的">
+  请求带了 `Accept: text/event-stream`，错误对象没法写成这种格式。在 `ResponseEntity` 上写明 `.contentType(MediaType.APPLICATION_JSON)`。用 curl 不带 `Accept` 测试时一切正常，所以常常到联调才发现。
+</Callout>
 
-`codePoints()` 可以按码点遍历，避免代理对被拆开。
+<Callout type="warning" title="模型说到一半出错，页面一直转圈">
+  异常发生在后台线程里，没有人接，emitter 既没有 `complete`，也没有发 `error`。常见的是只接了模型客户端自己的异常，来的却是解析时的 `IllegalArgumentException`。后台任务的最外层要接住所有异常，包括 `Error`，响应的总时限也不能依赖这个线程。
+</Callout>
 
-### 把控制器当作业务服务
-
-控制器负责协议适配，生成逻辑应留在服务 Bean。
+<Callout type="warning" title="回复没说完就断了，后台也没有报错">
+  碰到了 emitter 的时限。不写时限时是 Tomcat 默认的 30 秒，到时间直接结束，客户端没有收到 `done`，也没有收到 `error`。传 `0L` 关掉它，自己计时，超过时先发一条 `error` 事件。
+</Callout>
 
 ## 自测题
 
-<Quiz question="`@NotBlank` 的作用是什么？" options={['拒绝空白文本','把字符串自动翻译成 JSON','让响应变成 SSE','创建一个数据库事务']} answer={1} explanation="它是 Bean Validation 约束。" />
-<Quiz question="为什么流式输出要保留顺序？" options={['顺序无关，网络会自动排序','按服务端顺序拼接增量','先排序能减少校验次数','控制器只能返回一个字符串']} answer={2} explanation="顺序是增量语义的一部分。" />
-<Quiz question="空白 prompt 的 HTTP 结果应是什么？" options={['返回 200 并把空白原样回显','自动替换成默认 prompt','入口校验失败，不进入业务','改成 SSE 后再校验']} answer={3} explanation="校验在控制器入口拒绝无效请求。" />
-<Quiz question="为什么使用 codePoints？" options={['把所有字符转成 ASCII','让网络自动恢复顺序','把响应合并成一个字符串','按 Unicode 码点切分 emoji']} answer={4} explanation="Java 的 char 可能只表示代理对的一半。" />
-<Quiz question="SSE 响应应声明哪个媒体类型？" options={['application/octet-stream','text/event-stream','text/plain; charset=ascii','application/x-www-form-urlencoded']} answer={2} explanation="客户端据此按事件流读取增量。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="控制器方法里先循环 `emitter.send(token)` 发了 100 片，每片间隔 50 毫秒，然后 `return emitter`。客户端看到什么？"
+  options={['每 50 毫秒收到一片', '大约 5 秒后，100 片几乎同时到达', '一片也收不到，send 抛出 IllegalStateException', '只收到最后一片']}
+  answer={2}
+  explanation="方法返回之前，emitter 还没有和连接接上，send 的内容先存在它里面，不会报错。返回以后才一次写出去。最容易选的是第一项，因为代码看起来就是逐片发送的。"
+/>
+
+<Quiz
+  type="single"
+  question="工程里引入了 starter-web，你又自己声明了一个 `ObjectMapper` 的 Bean。容器里会有几个 ObjectMapper？"
+  options={['两个，注入时报错说不知道选哪个', '两个，自己的优先', '零个，互相冲突都不创建', '一个，是自己声明的']}
+  answer={4}
+  explanation="自动配置里的那个带着 @ConditionalOnMissingBean，看到已经有了就不创建。如果两个都是你自己声明的，注入时才会报错，要用 @Primary 或 @Qualifier 区分。"
+/>
+
+<Quiz
+  type="single"
+  question="想让每个响应（包括 404）都带上一个响应头，应该写在哪里？"
+  options={['过滤器', '拦截器的 postHandle', '每个控制器方法', '@RestControllerAdvice']}
+  answer={1}
+  explanation="过滤器在 Spring MVC 外面，所有请求都经过。@RestControllerAdvice 只处理异常。控制器方法对 404 不会执行。拦截器会漏掉方法不对（405）的请求；postHandle 更晚，@RestController 的响应体这时已经写出去，再加响应头不起作用，出了异常也不会执行。响应头还要在放行之前写，等 doFilter 返回时响应可能已经发出去了。"
+/>
+
+<Quiz
+  type="single"
+  question="用户关掉了页面，而模型正在思考，两分钟内没有新内容。没有心跳时，服务端什么时候会发现？"
+  options={['马上，Tomcat 会回调 onError', '30 秒后，Tomcat 会检查空闲连接', '下一次往连接里写的时候，也就是两分钟后', '永远不会，这个连接一直占着']}
+  answer={3}
+  explanation="断开要靠写才能发现。没有内容可写，就一直不知道，这两分钟里模型照样在生成。心跳定时去写一次，把发现的时间缩短到一个心跳间隔。"
+/>
+
+<Quiz
+  type="multi"
+  question="第一片已经发给了客户端，这时模型出错。下面哪些做法可行？（多选）"
+  options={['发一条 error 事件，再调用 complete', '抛出异常，让 @RestControllerAdvice 返回 502', '记下日志，直接断开，客户端靠没收到 done 判断不完整', '把状态码改成 500，再发 error 事件']}
+  answer={[1, 3]}
+  explanation="状态码和响应头在第一片之前就发走了，改不了。后台线程里抛出的异常也到不了 @RestControllerAdvice。直接断开虽然少了原因，但有 done 事件的约定，客户端至少知道没说完；发 error 事件更好。"
+/>
+
+<Quiz
+  type="single"
+  question="线上设了环境变量 `CHAT_TIMEOUT=2m`，jar 里的 application.yml 写的是 `5m`，启动命令带了 `--chat.timeout=30s`。生效的是哪个？"
+  options={['5m，配置文件最明确', '2m，环境变量总是优先', '启动失败，三处不一致', '30s']}
+  answer={4}
+  explanation="命令行参数优先于环境变量，环境变量优先于 jar 里的配置文件。这样同一个 jar 可以带着默认值，再由部署环境覆盖，临时排查时还能用命令行再盖一层。"
+/>
+
+<Quiz
+  type="single"
+  question="一个 WebFlux 服务里，有人在返回 Flux 的方法里调用了一次 JDBC 查询，要 300 毫秒。压测时整个服务都变慢了，为什么？"
+  options={['Flux 只能返回一个值', '数据库连接不够用', '查询占住了事件循环线程，它负责的其他请求都在等', 'WebFlux 会为每个请求新建一个线程，线程太多']}
+  answer={3}
+  explanation="WebFlux 只有很少几个事件循环线程，和 Node 一样，阻塞一次，同一个线程上的所有请求都停下。同样的代码放在 Spring MVC 里只占住这一个请求的线程。"
+/>
 
 ## 练习
 
-- 请求字段带 `@NotBlank` 校验约束。
-- 控制器回显 prompt 并带有 `echo: ` 前缀。
-- 空白 prompt 能被 Validator 拒绝。
-- 流式结果保持输入码点顺序。
-- 流式结果按项返回，不改变项数。
+在 `workspace/9.13` 里按「动手写」完成流式对话接口 `POST /api/chat`。请求体是 `{"question":"…"}`，响应是 SSE，三种事件：
 
-```text title="开始"
-pnpm lesson start 9.13
+| 事件 | data |
+| --- | --- |
+| `delta` | `{"text":"…"}` |
+| `done` | `{}` |
+| `error` | `{"error":{"code":"…","message":"…"}}` |
+
+错误码有五个：
+
+- `invalid_request` 和 `invalid_json`：状态码 400。
+- `upstream_error`：模型抛出 `ModelException`，状态码 502。
+- `internal_error`：其他没想到的异常，状态码 500。
+- `timeout`：到了总时限，只出现在 `error` 事件里。
+
+开始发送以后，`upstream_error` 和 `internal_error` 也写成 `error` 事件。404、405 的错误码自己定，判题只看状态码和格式。
+
+判题用随机端口启动整个应用，把模型换成由测试控制的假模型，发真实的 HTTP 请求，共 13 条要求：
+
+- 每个响应都带 X-Request-Id，出错的响应也带；请求自己带了合法的编号就沿用
+- 问题没填、超过 2000 字，或请求体不是合法的 JSON：返回 400 和统一格式的错误，不调用模型
+- 地址或方法不对，或者代码、过滤器里出了没想到的异常：状态码正确，格式统一，不带内部信息
+- 回复逐片发出：模型给出一片，客户端就收到一片
+- 响应是 SSE：换行和空行原样还原，最后一条是 done，并告诉代理不要缓冲
+- 20 个对话同时进行，每个都能马上收到自己的第一片
+- 一批客户端连上以后停住不读，别的请求照常响应
+- 客户端停住不读：内容不会都堆在内存里，写的时限到了就断开，并停止生成
+- 模型一开始就连不上，返回 502；说到一半出错，不管是哪种异常，都发一条 error 事件再结束
+- 客户端断开后停止生成，关闭模型的流
+- 模型迟迟没有新内容时按 chat.heartbeat 发心跳；这时客户端断开，也会停止等待模型
+- 生成超过 chat.timeout 时，发一条 error 事件再结束，并停止生成；模型卡死、关不掉时也一样
+- 只用 application.yml 里的配置，应用能启动；chat.heartbeat 和 chat.timeout 都写了
+
+第一条「停住不读」，每个客户端的模型都一下子给出 40 片、每片两万字。第二条只有一个客户端，模型一口气给出 5000 片：先看你设的写时限，要大于 0、不超过 30 秒，再临时改成半秒来试，不会真的等那么久。
+
+下面的命令都在仓库根目录执行：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.13" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.13" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.13 --mine" />
+
+<Note>
+  第一次判题如果还缺依赖，会先联网下载，这段时间不算进判题限时。示例会把你的代码打成 jar 启动，像前端那样发请求，每一行前面是到达的时间。去掉 `--mine` 看到的是参考答案的效果。
+</Note>
+
+想自己写测试，加在 `src/test/java/com/mll/chat/ChatApplicationTest.java` 里，在 `workspace/9.13` 里用 `mvn test` 运行：
+
+```java file="../../../../lessons/stage-9/9-13-spring-boot-web/solution/src/test/java/com/mll/chat/ChatApplicationTest.java" lines="11-27"
 ```
-```text title="判题"
-pnpm lesson test 9.13
-```
-```text title="看效果"
-pnpm lesson demo 9.13
-```
+
+`RANDOM_PORT` 每次换一个空闲的端口。前面说过，Spring Boot 默认监听全部网卡。这时别的程序就算已经占着 `127.0.0.1` 上的同一个端口，应用在有的系统上也能启动，测试连过去，回答的却是那个程序。写明 `server.address=127.0.0.1`，系统挑端口时就会避开它；地址也写 `127.0.0.1`，不写 `localhost`，监听的和连接的就是同一个。
+
+做完后还有三个选做题，不判题：
+
+1. `ReplyStreamer` 里打的日志，方括号里没有请求编号，因为换了线程，`MDC` 不会跟着走。声明一个 `TaskDecorator` 的 Bean：`decorate` 里先用 `MDC.getCopyOfContextMap()` 记下当前的值，返回一个新的 `Runnable`，执行前 `setContextMap`，执行后 `clear`。Spring Boot 发现它，就会用到默认的执行器上。
+2. 用 1.7 的对话页连这个服务。2.5 的选做题写了怎样改代理和事件名，把目标地址换成 `http://127.0.0.1:8080`，请求体换成 `{"question":"…"}`。
+3. 限制同时进行的对话数，比如 100 个，超过时返回 503 和 `Retry-After`。用 9.11 的 `Semaphore`，想清楚在哪里归还：不管回复怎样结束，都要还，而且只还一次。
 
 ## 小结
 
-starter 依赖集中管理版本，控制器负责 HTTP 边界，校验在入口完成，流式结果保持顺序。
+- 一个请求默认由一个线程从头处理到尾：过滤器、DispatcherServlet、拦截器、参数解析、控制器、消息转换。过滤器在最外面，对所有请求生效。
+- 自动配置是一批带条件的配置类。类路径上有这个库、你又没有自己声明，它才生效；用 `--debug` 看每个条件的结果。
+- 配置写在 `application.yml`，用环境变量覆盖，用带校验的 `@ConfigurationProperties` 读取，值不对就启动失败。
+- 异常只在 `@RestControllerAdvice` 里翻译成响应，并写明 `Content-Type`；它管不到过滤器和后台线程，过滤器里的错误由自己的 `ErrorController` 统一。
+- 流式接口先返回 `SseEmitter`，再由另一个线程发送。流式任务占线程的时间长，要用虚拟线程。等 emitter 接上连接再开始写，只让一个线程写，写要有时限，停住的客户端才不会拖住整个服务。
+- 开始发送以后，出错和超时都只能写成事件；断开要靠写才能发现，所以要有心跳；不管怎样结束，都要关掉模型的流。
 
 ## 延伸阅读
 
-- [Spring Boot 3.5 Reference](https://docs.spring.io/spring-boot/3.5/reference/)
-- [Spring MVC Validation](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html)
+<ReadingList
+  links={[
+    { title: 'Spring Boot 文档：Servlet Web 应用', href: 'https://docs.spring.io/spring-boot/reference/web/servlet.html' },
+    { title: 'Spring Boot 文档：外部化配置', href: 'https://docs.spring.io/spring-boot/reference/features/external-config.html' },
+    { title: 'Spring Boot 文档：编写自己的自动配置', href: 'https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html' },
+    { title: 'Spring Boot 文档：优雅停机', href: 'https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html' },
+    { title: 'Spring Framework 文档：异步请求与流式响应', href: 'https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html' },
+    { title: 'Spring Framework 文档：错误响应与 ProblemDetail', href: 'https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-rest-exceptions.html' },
+    { title: 'HTML 标准：Server-sent events', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html' },
+  ]}
+/>

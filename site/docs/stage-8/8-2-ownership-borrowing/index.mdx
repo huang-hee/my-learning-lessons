@@ -2,89 +2,871 @@
 lesson: '8.2'
 language: rust
 goals:
-  - 判断赋值和参数传递什么时候移动 String，什么时候复制值
-  - 说清 JavaScript 对象别名与 Rust 引用各自允许的操作
-  - 写出共享借用和可变借用，按使用顺序解决冲突
+  - 判断赋值、传参、返回各在什么时候移动一个值，什么时候复制它，画出移动前后栈和堆的样子
+  - 说清借用规则在防什么问题，用悬垂指针和边遍历边修改的例子解释
+  - 看懂 `E0382`、`E0499`、`E0502`、`E0507` 的主次标注，按使用顺序改掉冲突
   - 写出 UTF-8 边界正确的字符串切片，并判断它从哪里借来
+  - 判断函数参数该写 `T`、`&T` 还是 `&mut T`，以及什么时候复制一份是合理的
 prerequisites:
   - '8.1'
 ---
 
 ## 为什么需要
 
-差旅库里的 `expense-policy` 从 v1 的每晚 500 元改为 v2 的 650 元。财务库也有同名文档。核对制度时要保留库名、文档名和版本，例如 `travel/expense-policy/v2`。生成预览只需要读身份，制作新版本则要保留已发布的版本。
+差旅库里的 `expense-policy` 从 v1 的每晚 500 元改为 v2 的 650 元。先看 JavaScript 里一个常见的意外：两个变量指向同一个对象，通过 `alias` 改了金额，`original` 也跟着变。
 
-先试试 JavaScript。两个绑定指向同一个对象时，通过 `alias` 修改金额，`original` 也会读到新值。
-
-```js file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/js-alias.mjs" lines="1-4"
+```js file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/other/js-alias.mjs" lines="1-4"
 ```
 
 ```text title="运行输出"
 650
 ```
 
-现在看 Rust 练习里的 `let reader = input;`。这里的 `input` 是拥有文本的 `String`。下一行读 `reader` 没问题，再读 `input` 时编译器就报错：
+写 React 时靠约定避开它：不直接改 state，每次造一个新对象。约定要靠人遵守，忘一次就是一个难查的 bug。
+
+Rust 把这件事变成了编译规则。练习里的第一个文件只有五行：一个 `String` 赋给另一个变量，然后两个都打印。它编译不过：
 
 ```text title="运行输出（节选）"
 error[E0382]: borrow of moved value: `input`
 ```
 
-从仓库根目录运行 `pnpm lesson test 8.2 --starter` 可复现。这节课会修好八个类似的程序。下一节 8.3 会继续讲如何在函数签名里表达引用之间的关系，用它写一个直接借用输入文本的解析器。
+这个错在别的语言里根本不存在，也是学 Rust 最容易放弃的地方。它背后只有三条规则：
+
+1. 每个值有且只有一个**所有者**，所有者离开作用域时值被清理。
+2. 可以把值**借**给别人看：任意多个只读的借用，或者唯一一个能写的借用，两者不能同时有。
+3. 借用不能比所有者活得更久。
+
+这节课把每条规则按「写出来 → 编译器说什么 → 为什么 → 怎么改」过一遍，再修好八个小程序。第 3 条怎么写进函数签名，是下一节 8.3 的内容。后面所有的 Rust 课都建立在这一节上。
 
 ## 原理
 
-### 移动交出所有权
+下面的命令都在示例目录执行。从仓库根目录进入：
 
-所有权规则决定一个值由谁持有，以及何时清理它。以 `String` 为例，文本字节存在一块可以增长的堆内存里，`String` 记录这块内存的位置、长度和容量。当前的所有者离开作用域时，Rust 会清理这个值并释放它拥有的内存。
+```bash
+cd lessons/stage-8/8-2-ownership-borrowing/examples
+```
 
-`let owner = original;` 转移原来那个 `String` 的所有权，这叫**移动**。移动完成后，`owner` 接手清理，`original` 不能再读，原来的文本字节也没有再复制一份。把 `String` 按值传给函数时同样会移动。需要新旧两份都能独立改时，可以显式用 `clone()` 复制文本。
+和 8.1 一样，`bad_` 开头的示例故意编译不过。
 
-像 `u32` 这样的类型实现了 `Copy`，赋值时把值复制一份，原绑定仍可使用。下面两次都读得到 `500`。
+### 栈、堆，谁来归还内存
 
-```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/copy.rs" lines="1-5"
+8.1 说过，`String` 在栈上只有一个 24 字节的头，文本内容在堆上。栈上的空间随着函数返回自动收回，堆上的内存要有人归还。几种语言的做法不同：
+
+| 语言 | 谁来归还 | 代价 |
+| --- | --- | --- |
+| JavaScript、Go、Java | 运行时的垃圾回收，发现没人用了再收 | 占额外的内存和 CPU，什么时候收不确定 |
+| Python | 每个对象记着有几处在引用它，归零就当场归还，循环引用留给垃圾回收 | 每次赋值都要改计数 |
+| C | 程序员自己调用 `free` | 忘了就泄漏，早了或重复了就出错 |
+| Rust | 编译器在所有者离开作用域的地方插入归还的代码 | 写代码时要满足上面三条规则 |
+
+所以 Rust 要求每个值只有一个所有者：只有这样，编译器才知道该由谁、在哪一行归还，而且只归还一次。
+
+### 移动：把头交给别人
+
+把 `String` 赋给另一个变量，会发生什么？`as_ptr()` 取出文本在堆上的地址，前后比一比就知道内容搬没搬：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/memory.rs" lines="1-12"
+```
+
+```bash
+cargo run -q --bin memory
 ```
 
 ```text title="运行输出"
-原值：500，复制结果：500
+头 24 字节
+长 6 容量 6
+移动后内容还在原处：true
+clone 后内容在原处：false
 ```
 
-JavaScript 对象可以被多个变量引用，运行时根据可达性做垃圾回收。它允许两个别名先后写入同一个对象。React 的不可变更新是开发者遵守的约定，不能当成 Rust 编译器检查借用的规则。
+`let owner = original;` 只把栈上那 24 字节的头搬给了 `owner`，堆上的文本没动。如果 `original` 还能用，就有两个头指着同一块内存，离开作用域时会归还两次。所以 Rust 规定：搬走之后，原来的变量作废。这叫**移动**。
 
-### 借用只拿到一段时间的访问权
-
-`&identity` 创建**共享引用**，用来读取 `identity`。`&mut identity` 创建**可变引用**，用于独占地读写它。创建这两种引用都保留原来的所有权。
+想要两份独立的文本，要明确写 `clone()`，它在堆上另申请一块再复制内容。
 
 <Figure
-  name="stage-8/8-2-ownership-borrowing/ownership"
-  caption="图 1　移动、共享借用和可变借用分别允许谁访问数据"
-  alt="三种操作都从 identity 拥有 String 开始。移动后 owner 接手所有权，原绑定不能再读。共享借用的 view 可以和其他读者并存。可变借用的 editor 在借用期间独占访问。两种借用都保留原所有者。"
+  name="stage-8/8-2-ownership-borrowing/string-move"
+  caption="图 1　赋值只搬栈上的头，clone 才复制堆上的内容"
+  alt="第一步，original 的头有指针、长度 6、容量 6，指向堆上的 travel。第二步执行 let owner = original，original 的头变成虚线不能再读，owner 的头指向同一份 travel，堆上没有变化。第三步执行 owner.clone，copy 的头指向堆上新申请的另一份 travel。"
 />
-同一段数据可以同时被多个共享引用读取。可变引用使用期间，不能同时通过其他活跃引用访问它。在下面这段代码里，`view` 最后一次用于打印，随后就能用 `editor` 修改同一个字符串。两次借用都写在 `main` 的同一个花括号内。
 
-```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/solution/src/main.rs" lines="9-15"
+JS 的 `const alias = original` 复制的是引用，两个变量都能用，由垃圾回收兜底。Rust 的赋值写法一样，意思是交接。
+
+### 读懂 E0382
+
+移动之后再读原来的变量：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_move.rs" lines="1-6"
+```
+
+```bash
+cargo check -q --bin bad_move
 ```
 
 ```text title="运行输出（节选）"
-更新前：travel/expense-policy
-更新后：travel/expense-policy/v2
+error[E0382]: borrow of moved value: `identity`
+ --> src/bin/bad_move.rs:5:16
+  |
+2 |     let identity = String::from("travel/expense-policy");
+  |         -------- move occurs because `identity` has type `String`, which does not implement the `Copy` trait
+3 |     let owner = identity;
+  |                 -------- value moved here
+4 |     println!("{owner}");
+5 |     println!("{identity}");
+  |                ^^^^^^^^ value borrowed here after move
+  |
+help: consider cloning the value if the performance cost is acceptable
+  |
+3 |     let owner = identity.clone();
+  |                         ++++++++
 ```
 
-如果把打印 `view` 的那行移到修改后面，编译器会用 `E0502` 拦住。对照 React 常见的闭包问题，JavaScript 别名可能在你没留意的地方继续被读取，Rust 在编译时就检查这次读是否和修改重叠。
+三处标注正好是这个值的经历：
 
-### 切片表示原数据的一段
+1. 第 2 行，`identity` 是 `String`，这种类型不会自动复制，所以会发生移动。
+2. 第 3 行，值在这里交给了 `owner`。
+3. 第 5 行，主标注：交出去之后又来读。`println!` 只是借用它看一眼，所以说 borrowed。
 
-`&str` 是对一段 UTF-8 文本的引用，叫**字符串切片**。它记录从哪里读和读多少字节。函数参数写成 `&str` 可以接收字符串字面量、从 `&String` 转来的引用，也可以直接接收切出来的一段。数组也能切出连续元素，例如 `&limits[..2]` 表示前两个元素，索引按元素算。
+读这类错误，先找 `value moved here`，再决定改哪一处。`help` 建议加 `clone()`，加上确实能编译，但它的前提写在后面：「如果能接受这个开销」。这里 `owner` 只是拿来打印，写 `let owner = &identity;` 借用一下就够了，不必复制整份文本。**照着 `help` 到处加 `clone()` 是学 Rust 最常见的弯路**，这节课的判题会数你多申请了几次大块内存。
 
-字符串的范围则按**字节**算。对 `&other[..slash]`，上界 `slash` 不包含在结果里。用 `find('/')` 找到分隔符的字节位置，斜杠在 UTF-8 里占一个字节，所以 `slash + 1` 正好是下一段的起点。这里的 `expect` 是练习输入约定，找不到斜杠会停止程序并显示提示。
+### 传参和返回也是移动
 
-```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/solution/src/main.rs" lines="18-22"
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/moves.rs" lines="1-21"
+```
+
+```bash
+cargo run -q --bin moves
+```
+
+```text title="运行输出"
+改好了：travel/draft/v2
+归档 travel/draft/v2
+```
+
+- `draft()` 返回时，头从函数里搬给调用方，堆上的内容不用复制，函数返回大对象也很便宜。
+- `add_version(identity)` 把值交进去，改完再交回来，用同名的新变量接住。
+- `archive(identity)` 交进去就没再还回来，函数结束时由它清理。
+
+<Figure
+  name="stage-8/8-2-ownership-borrowing/call-move"
+  caption="图 2　把 String 传给函数，清理的责任也一起交了出去"
+  alt="第一步调用之前，main 的栈帧里 identity 的头指向堆上的 travel/v2。第二步 archive 执行中，main 里的头变成虚线已移走，archive 栈帧里的参数拿着头指向同一份内容。第三步 archive 返回，参数离开作用域，堆上的内容被归还，main 再读就会读到已归还的内存，所以编译器不让读。"
+/>
+
+归档之后再读一次，编译器不但指出错在哪，还给了两条路：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_move_call.rs" lines="1-9"
+```
+
+```bash
+cargo check -q --bin bad_move_call
 ```
 
 ```text title="运行输出（节选）"
-库名：finance，文档：expense-policy
+note: consider changing this parameter type in function `archive` to borrow instead if owning the value isn't necessary
+ --> src/bin/bad_move_call.rs:1:22
+  |
+1 | fn archive(identity: String) {
+  |    -------           ^^^^^^ this parameter takes ownership of the value
+  |    |
+  |    in this function
+help: consider cloning the value if the performance cost is acceptable
 ```
 
-从 `String` 切出的文本依赖原来的字节。原值被释放后引用就不能继续用，编译器会拒绝返回指向函数内临时字符串的切片。如果需要把结果带走，可以借用仍由调用方持有的输入，或返回拥有文本的 `String`。
+`note` 说：如果 `archive` 不需要拥有它，把参数改成借用。它只打印，所以该改的是函数签名，不是在调用处复制。
+
+### 什么时候清理，亲眼看一次
+
+给类型加上 `Drop`，就能在它被清理时执行一段代码。`impl Drop for Ticket` 读作「给 `Ticket` 规定清理时做什么」，这种写法 8.6 细讲。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/drops.rs" lines="1-35"
+```
+
+```bash
+cargo run -q --bin drops
+```
+
+```text title="运行输出"
+1 离开作用域，后声明的先清理
+  清理 2 号
+  清理 1 号
+2 移动进函数，函数结束就清理
+  函数收到 3 号
+  清理 3 号
+3 用 drop 提前清理
+  清理 4 号
+4 重新赋值，旧值立刻清理
+  原来是 5 号
+  清理 5 号
+  现在是 6 号
+  清理 6 号
+```
+
+- 同一个作用域里后声明的先清理，因为后面的值可能借用了前面的。
+- 移走的值不在原来的作用域清理，跟着新所有者走。3 号在 `consume` 结束时就没了，不等 `main` 结束。
+- `drop(early)` 不是特殊语法，只是一个拿走参数、什么也不做的函数。
+
+清理时机是确定的，这一点不只管内存。文件、数据库连接、锁都靠它在离开作用域时关闭或释放，不用写 `try…finally`。8.8 的锁、8.15 的数据库连接都会用到。
+
+### Copy：赋值时顺手复制的类型
+
+8.1 里的整数赋值之后，原来的变量照样能用：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/copies.rs" lines="1-25"
+```
+
+```bash
+cargo run -q --bin copies
+```
+
+```text title="运行输出"
+500 500
+Limit { nightly: 650, nights: 2 }
+Limit { nightly: 650, nights: 3 } 合计 1950
+travel travel
+```
+
+整数全部内容都在栈上，复制 4 个字节就得到完整的一份，没有「归还两次」的问题。这样的类型标着 `Copy`，赋值和传参时复制，原变量继续可用。
+
+| 类型 | 是不是 `Copy` |
+| --- | --- |
+| 整数、小数、`bool`、`char` | 是 |
+| 共享引用 `&T`、`&str` | 是，复制的是地址，不是它指向的内容 |
+| 元素都是 `Copy` 的元组、数组 | 是 |
+| 自己的结构体 | 字段都是 `Copy`，并且写了 `#[derive(Clone, Copy)]` 才是 |
+| `String`、`Vec`、可变引用 `&mut T` | 不是 |
+
+给带 `String` 的结构体加 `Copy`，编译器会拒绝：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_copy.rs" lines="1-5"
+```
+
+```bash
+cargo check -q --bin bad_copy
+```
+
+```text title="运行输出（节选）"
+error[E0204]: the trait `Copy` cannot be implemented for this type
+ --> src/bin/bad_copy.rs:2:8
+  |
+1 | #[derive(Clone, Copy)]
+  |                 ---- in this derive macro expansion
+2 | struct Policy {
+  |        ^^^^^^
+3 |     library: String,
+  |     --------------- this field does not implement `Copy`
+```
+
+`Copy` 和 `Clone` 的区别在于看不看得见、贵不贵。`Copy` 是赋值时自动发生的，只允许逐字节复制就完整的类型。`Clone` 要写出 `.clone()`，可以很贵：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/clone_cost.rs" lines="1-15"
+```
+
+```bash
+cargo run -q --bin clone_cost
+```
+
+```text title="运行输出（数字取决于机器）"
+文本有 120 MB
+clone 用了 10.443583ms
+移动用了 42ns
+true
+```
+
+移动的开销和文本多长无关，`clone` 要把内容全部抄一遍。看到 `.clone()` 就知道这里可能有开销，这正是 Rust 让你写出来的原因。
+
+### 借用：给别人看，自己留着
+
+每次都交出去再要回来太麻烦。大多数函数只是看一眼，用**借用**就行：`&identity` 得到一个**共享引用**，`&mut identity` 得到一个**可变引用**。引用只是一个地址，用完了不负责清理，所有权没变。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/borrows.rs" lines="1-11"
+```
+
+```bash
+cargo run -q --bin borrows
+```
+
+```text title="运行输出"
+travel/expense-policy travel/expense-policy
+travel/expense-policy/v2
+```
+
+规则只有一句话：**同一时间，要么有任意多个共享引用，要么只有一个可变引用。**
+
+可以把它记成「只读可以共享，要写就得独占」。Redux 不让你直接改 state 也是想保证读的人不被打扰，Rust 用编译器来保证，而且不要求数据永远不可变：没有别人在看的时候，尽管原地改。
+
+### 规则在防什么：读到一半，数据搬走了
+
+刚接触时很容易觉得这条规则是编译器在挑刺。看一个它拦下来的程序：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_push.rs" lines="1-6"
+```
+
+```bash
+cargo check -q --bin bad_push
+```
+
+```text title="运行输出（节选）"
+error[E0502]: cannot borrow `versions` as mutable because it is also borrowed as immutable
+ --> src/bin/bad_push.rs:4:5
+  |
+3 |     let first = &versions[0];
+  |                  -------- immutable borrow occurs here
+4 |     versions.push(String::from("v2"));
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+5 |     println!("{first}");
+  |                ----- immutable borrow later used here
+```
+
+三处标注又是一段经历：第 3 行借出去，第 4 行要改，第 5 行还要用借出去的那个。往后面追加一个元素，跟第一个元素有什么关系？关系在内存里。`Vec` 装满了会换一块更大的内存，把内容搬过去，归还旧的：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/grow.rs" lines="1-12"
+```
+
+```bash
+cargo run -q --bin grow
+```
+
+```text title="运行输出"
+放进 v2：容量 4，换了地方 true
+放进 v3：容量 4，换了地方 false
+放进 v4：容量 4，换了地方 false
+放进 v5：容量 8，换了地方 true
+```
+
+<Figure
+  name="stage-8/8-2-ownership-borrowing/vec-grow"
+  caption="图 3　push 换了一块内存，之前借出的引用就指向了已归还的地方"
+  alt="第一步 versions 的长度和容量都是 1，它的指针和 first 都指向堆上的 v1。第二步 push v2 时容量不够，内容搬到一块能放 4 个元素的新内存，versions 的指针跟着更新，first 仍然指着旧内存，而旧内存已经归还，成为悬垂指针。"
+/>
+
+C++ 没有这条规则，同样的代码能编译，也能运行：
+
+```cpp file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/other/dangling.cpp" lines="5-10"
+```
+
+普通方式编译没有任何提示，运行时读到什么没有保证。要用专门的内存检查工具才看得到问题（不用自己运行）：
+
+```text title="加上 -fsanitize=address 编译后的运行输出（节选）"
+ERROR: AddressSanitizer: heap-use-after-free on address 0x603000000fb7
+```
+
+这种指着已归还内存的引用叫**悬垂指针**。它有时能读到旧值，看起来一切正常，换一台机器或加一行代码就崩溃，还是安全漏洞的一大来源。Rust 在编译时就排除了它。
+
+### 规则还防什么：一边遍历一边改
+
+有垃圾回收的语言不会有悬垂指针，但同样会被「一边读一边改」坑到。删掉数组里的草稿版本：
+
+```js file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/other/js-iterate.mjs" lines="1-7"
+```
+
+```bash
+node other/js-iterate.mjs
+```
+
+```text title="运行输出"
+[ 'v1', 'draft', 'v2' ]
+```
+
+漏删了一个，没有报错：删掉一个元素后，后面的往前挪，循环却照常往下走一格。Python 的列表也会漏，边遍历边改字典则在运行时抛异常。Rust 里这么写编译不过：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_remove.rs" lines="1-9"
+```
+
+```bash
+cargo check -q --bin bad_remove
+```
+
+```text title="运行输出（节选）"
+error[E0502]: cannot borrow `versions` as mutable because it is also borrowed as immutable
+ --> src/bin/bad_remove.rs:5:13
+  |
+3 |     for (index, version) in versions.iter().enumerate() {
+  |                             ---------------------------
+  |                             |
+  |                             immutable borrow occurs here
+  |                             immutable borrow later used here
+4 |         if *version == "draft" {
+5 |             versions.remove(index);
+  |             ^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+```
+
+整个循环期间 `versions` 都借给了迭代器，所以不能改。用专门干这件事的 `retain`，它只留下满足条件的元素：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/retain.rs" lines="1-5"
+```
+
+```bash
+cargo run -q --bin retain
+```
+
+```text title="运行输出"
+["v1", "v2"]
+```
+
+竖线中间是参数，写法像箭头函数，8.7 细讲。`version` 是引用，`*version` 顺着引用取出里面的值再比较。
+
+两个可变引用同时存在也不行，原因相同：一个正在改，另一个手里的信息随时会过期。
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_two_editors.rs" lines="1-7"
+```
+
+```bash
+cargo check -q --bin bad_two_editors
+```
+
+```text title="运行输出（节选）"
+error[E0499]: cannot borrow `identity` as mutable more than once at a time
+ --> src/bin/bad_two_editors.rs:4:18
+  |
+3 |     let first = &mut identity;
+  |                 ------------- first mutable borrow occurs here
+4 |     let second = &mut identity;
+  |                  ^^^^^^^^^^^^^ second mutable borrow occurs here
+5 |     first.push_str("/v2");
+  |     ----- first borrow later used here
+```
+
+到了多线程（8.10），这条规则还顺带排除了两个线程同时写一份数据。
+
+### 借用到最后一次使用为止
+
+借用不是到花括号结束才还，而是到**最后一次使用**就结束。这段能编译：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/last_use.rs" lines="1-7"
+```
+
+```bash
+cargo run -q --bin last_use
+```
+
+```text title="运行输出"
+修改前 travel
+修改后 travel/v2
+```
+
+`view` 在第 4 行用完，第 5 行就能改。只把最后一行打印的变量换成 `view`，别的一字不动：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_last_use.rs" lines="1-7"
+```
+
+```bash
+cargo check -q --bin bad_last_use
+```
+
+```text title="运行输出（节选）"
+error[E0502]: cannot borrow `identity` as mutable because it is also borrowed as immutable
+ --> src/bin/bad_last_use.rs:5:5
+  |
+3 |     let view = &identity;
+  |                --------- immutable borrow occurs here
+4 |     println!("修改前 {view}");
+5 |     identity.push_str("/v2");
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+6 |     println!("修改后 {view}");
+  |                       ---- immutable borrow later used here
+```
+
+出错的主标注在第 5 行，第 5 行却一个字都没改过，真正的原因是第 6 行的 `later used here`。所以遇到 `E0499`、`E0502`，先看 `later used here` 指着谁，问自己：这次使用能不能挪到修改前面？
+
+资料里把这条规则叫「非词法生命周期」（NLL），意思是借用的范围看使用，不看花括号。
+
+有一种情况例外：手里拿着引用的值自己实现了 `Drop`。清理时要执行代码，代码里可能用到那个引用，所以**清理也算一次使用**。下面的 `Editing` 存着一个可变引用，`<'a>` 是 8.3 的内容，先不管它：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_guard.rs" lines="1-18"
+```
+
+```bash
+cargo check -q --bin bad_guard
+```
+
+```text title="运行输出（节选）"
+error[E0499]: cannot borrow `identity` as mutable more than once at a time
+  --> src/bin/bad_guard.rs:17:5
+   |
+14 |         text: &mut identity,
+   |               ------------- first mutable borrow occurs here
+...
+17 |     identity.push_str("/draft");
+   |     ^^^^^^^^ second mutable borrow occurs here
+18 | }
+   | - first borrow might be used here, when `editing` is dropped and runs the `Drop` code for type `Editing`
+```
+
+第 16 行之后再没写过 `editing`，标注却说借用一直用到它被清理，也就是 `main` 结束。在第 17 行前面加一句 `drop(editing);`，提前清理，借用就到此为止。8.8 的锁也是这样：拿到的守卫不清理，锁就一直不放。
+
+### 可变引用再借一次
+
+`&mut` 不是 `Copy`，那把它传给函数之后，为什么还能接着用？
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/reborrow.rs" lines="1-15"
+```
+
+```bash
+cargo run -q --bin reborrow
+```
+
+```text title="运行输出"
+travel/expense-policy/v2/复核!
+```
+
+`add(editor, …)` 并没有把 `editor` 交出去。编译器看到参数类型是 `&mut String`，会自动写成 `&mut *editor`：从 `editor` 再借一次，函数返回就还回来。这叫**重借用**。期间 `editor` 暂时不能用，还回来后照常使用，任何时刻仍然只有一个能写。`inner` 是手动写出来的同一件事。
+
+赋给一个没写类型的新变量则是移动，不会自动重借用：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_reborrow.rs" lines="5-11"
+```
+
+```bash
+cargo check -q --bin bad_reborrow
+```
+
+```text title="运行输出（节选）"
+error[E0382]: borrow of moved value: `editor`
+  --> src/bin/bad_reborrow.rs:10:9
+   |
+ 7 |     let editor = &mut identity;
+   |         ------ move occurs because `editor` has type `&mut String`, which does not implement the `Copy` trait
+ 8 |     let other = editor;
+   |                 ------ value moved here
+ 9 |     add(other, "/v2");
+10 |     add(editor, "/复核");
+   |         ^^^^^^ value borrowed here after move
+```
+
+写成 `let other = &mut *editor;` 就能编译。写明类型也行，`let other: &mut String = editor;` 和传参一样，编译器知道要的是可变引用，会自动重借用。
+
+### 点号会自动借用
+
+调用方法时没写过 `&`，编译器会按方法的第一个参数自动补上：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/receivers.rs" lines="1-17"
+```
+
+```bash
+cargo run -q --bin receivers
+```
+
+```text title="运行输出"
+2
+["v1", "v2"]
+2
+看一眼 v1
+看一眼 v2
+看一眼 v3
+拿走 v1
+拿走 v2
+拿走 v3
+```
+
+`versions.len()` 就是 `Vec::len(&versions)`，`versions.push(…)` 就是 `Vec::push(&mut versions, …)`。所以看方法签名就知道调用之后变量还能不能用：
+
+| 方法的第一个参数 | 点号自动补成 | 例子 | 之后还能用吗 |
+| --- | --- | --- | --- |
+| `&self` | `&versions` | `len`、`iter`、`contains` | 能 |
+| `&mut self` | `&mut versions` | `push`、`sort`、`clear` | 能，内容可能变了 |
+| `self` | `versions`，移动 | `into_iter`、`into_bytes` | 不能 |
+
+名字里带 `into_` 的多半会拿走。最容易忽略的是 `for`，它直接接一个变量时悄悄调用了 `into_iter`：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_into_iter.rs" lines="1-7"
+```
+
+```bash
+cargo check -q --bin bad_into_iter
+```
+
+```text title="运行输出（节选）"
+error[E0382]: borrow of moved value: `versions`
+ --> src/bin/bad_into_iter.rs:6:25
+  |
+2 |     let versions = vec![String::from("v1"), String::from("v2")];
+  |         -------- move occurs because `versions` has type `Vec<String>`, which does not implement the `Copy` trait
+3 |     for version in versions {
+  |                    -------- `versions` moved due to this implicit call to `.into_iter()`
+...
+6 |     println!("一共 {} 个", versions.len());
+  |                            ^^^^^^^^ value borrowed here after move
+```
+
+`help` 建议写 `for version in &versions`，这里正是该用的改法。
+
+### 切片是借用原数据的一段
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/slices.rs" lines="1-24"
+```
+
+```bash
+cargo run -q --bin slices
+```
+
+```text title="运行输出"
+斜杠在第 6 个字节，文档名 expense-policy
+文档名从第 7 个字节开始，长 14
+差旅
+finance
+expense-policy
+[650, 700]
+```
+
+`&identity[slash + 1..]` 得到一个 `&str`，没有复制文字，只是记下「从哪里开始、多长」。`as usize` 把地址转成整数，相减就看得出切片从原文的第几个字节开始。它是借用，所以上面的规则全部适用：切片还在用时，不能改原来的 `String`。
+
+<Figure
+  name="stage-8/8-2-ownership-borrowing/slice-pointers"
+  caption="图 4　&String 指向栈上的头，&str 直接指向文本中的一段"
+  alt="identity 是 24 字节的 String，头里的指针指向堆上 21 个字节的文本。&identity 是 8 字节的引用，指向 identity 的头。&identity[..6] 和 &identity[7..] 各 16 字节，带着自己的长度，直接指向同一份文本的第 0 个和第 7 个字节。差、旅各占 3 个字节，斜杠占 1 个。"
+/>
+
+三种类型这样分工：
+
+| 类型 | 是什么 | 用在哪 |
+| --- | --- | --- |
+| `String` | 拥有文本，能改 | 要保存、要修改、要交给别人 |
+| `&str` | 借来的一段文本，只读 | 函数参数的首选 |
+| `&String` | 借来的一个 `String` 头 | 几乎不用，`&str` 更通用 |
+
+`library(&identity)` 传的是 `&String`，参数要的是 `&str`，编译器会自动转换。参数写成 `&str`，`String`、字面量、切片都能传进来；写成 `&String`，后两种就传不了。数组和 `Vec` 同理，参数写 `&[T]`，不写 `&Vec<T>`。
+
+字符串的范围按**字节**算。想用数字取一个字符，编译就通不过：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_index_char.rs" lines="1-4"
+```
+
+```bash
+cargo check -q --bin bad_index_char
+```
+
+```text title="运行输出（节选）"
+error[E0277]: the type `str` cannot be indexed by `{integer}`
+ --> src/bin/bad_index_char.rs:3:29
+  |
+3 |     println!("{}", identity[0]);
+  |                             ^ string indices are ranges of `usize`
+```
+
+UTF-8 里一个字符占 1 到 4 个字节，`[0]` 指第一个字节还是第一个字符说不清楚，所以干脆不提供。JS 的 `s[0]` 取的是 UTF-16 码元，遇到 emoji 会取到半个字符，也不报错。Rust 只允许按范围切，而且两端要落在字符边界上：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/panic_utf8.rs" lines="1-6"
+```
+
+```bash
+cargo run -q --bin panic_utf8
+```
+
+```text title="运行输出（节选）"
+None
+Some("差")
+
+end byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of string)
+```
+
+用 `find` 找到的位置一定是边界，可以放心切。位置来自别处、不确定时用 `get`，切不出来得到 `None`，不会停止程序。
+
+### 借来的东西不能搬走
+
+从 `Vec` 里取一个元素，看起来和 JS 一样，却报错：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_move_out.rs" lines="1-5"
+```
+
+```bash
+cargo check -q --bin bad_move_out
+```
+
+```text title="运行输出（节选）"
+error[E0507]: cannot move out of index of `Vec<String>`
+ --> src/bin/bad_move_out.rs:3:17
+  |
+3 |     let first = versions[0];
+  |                 ^^^^^^^^^^^ move occurs because value has type `String`, which does not implement the `Copy` trait
+  |
+help: consider borrowing here
+  |
+3 |     let first = &versions[0];
+  |                 +
+```
+
+如果搬走第 0 个，`versions` 里就留下一个空洞，等它清理时会再归还一次。元素是整数就没事，因为是复制。按需要选一种取法：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/take_out.rs" lines="1-28"
+```
+
+```bash
+cargo run -q --bin take_out
+```
+
+```text title="运行输出"
+借用：v1
+复制：v1
+取走：v1，剩下 ["v2"]
+提交 "住宿标准"，编辑框 ""
+```
+
+| 取法 | 什么时候用 |
+| --- | --- |
+| `&versions[0]` | 只看一眼，首选 |
+| `versions[0].clone()` | 原来的要留着，自己也要一份长期用 |
+| `versions.remove(0)` | 不要原来的了，后面的元素会往前挪 |
+| `std::mem::take(&mut self.text)` | 只有 `&mut` 时把值取走，原处换成空值 |
+
+最后一种在真实代码里很常见：`submit` 只借到了 `&mut self`，没有权力把字段搬空，用一个空字符串换出来就行。
+
+### 只移走结构体的一个字段
+
+自己拥有的结构体可以拆开，移走一个字段，其余字段照常能读：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/partial_move.rs" lines="7-16"
+```
+
+```bash
+cargo run -q --bin partial_move
+```
+
+```text title="运行输出"
+拿走了 travel
+还能读 expense-policy v2
+```
+
+但整个 `policy` 不完整了，不能再当成一个整体使用：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_partial.rs" lines="7-15"
+```
+
+```bash
+cargo check -q --bin bad_partial
+```
+
+```text title="运行输出（节选）"
+error[E0382]: borrow of partially moved value: `policy`
+  --> src/bin/bad_partial.rs:14:16
+   |
+12 |     let library = policy.library;
+   |                   -------------- value partially moved here
+13 |     println!("{library} v{}", policy.version);
+14 |     println!("{policy:?}");
+   |                ^^^^^^ value borrowed here after partial move
+```
+
+只想读字段就写 `&policy.library`。
+
+### 函数签名怎么选
+
+规则都有了，写函数时先问一句：这个函数要对参数做什么？
+
+| 要做什么 | 参数写法 | 调用方写什么 | 之后调用方 |
+| --- | --- | --- | --- |
+| 只读 | `&str`、`&[T]`、`&T` | `f(&x)` | 照常用 |
+| 改调用方的那一份 | `&mut T` | `f(&mut x)` | 照常用，内容变了 |
+| 要保存下来，或者就此用掉 | `String`、`T` | `f(x)` | 不能再用 |
+| 小的 `Copy` 类型，如整数 | `u32` | `f(x)` | 照常用 |
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/signatures.rs" lines="1-28"
+```
+
+```bash
+cargo run -q --bin signatures
+```
+
+```text title="运行输出"
+已有：false
+Archive { saved: ["travel/expense-policy"] }
+```
+
+`save` 要把文本放进自己的 `Vec`，所以直接要 `String`。写成 `&str` 再在里面 `to_string()` 也能用，但调用方手里本来就有一个不要了的 `String` 时，会白白多复制一次。让签名说实话：要拥有就写拥有，由调用方决定是交出去还是复制一份。
+
+### 和借用检查器打架时的四条出路
+
+规则都懂了，仍会遇到明明没问题却编译不过的代码。常见的出路有四条。
+
+**第一条，缩短借用。** 把使用挪到修改之前，或者先把需要的结果算出来存进一个整数、`bool`，引用就不用留着了。前面的 `last_use.rs` 就是这样。
+
+**第二条，把结构体拆开借。** 遍历规则，每条写一行日志：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_whole_borrow.rs" lines="1-16"
+```
+
+```bash
+cargo check -q --bin bad_whole_borrow
+```
+
+```text title="运行输出（节选）"
+error[E0502]: cannot borrow `*self` as mutable because it is also borrowed as immutable
+  --> src/bin/bad_whole_borrow.rs:13:13
+   |
+12 |         for rule in &self.rules {
+   |                     -----------
+   |                     |
+   |                     immutable borrow occurs here
+   |                     immutable borrow later used here
+13 |             self.record(rule);
+   |             ^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+```
+
+`record` 只碰 `log`，`rules` 没人动，为什么不行？编译器检查 `run` 时只看 `record` 的签名，签名写着 `&mut self`，就是要整个 `self`。它不会去看函数体，不然改一下函数体，别处的代码就可能编译不过。
+
+直接访问字段时，编译器知道两个字段互不相干。所以把日志收成一个小结构体，方法放到它上面：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/split_borrow.rs" lines="1-22"
+```
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/split_borrow.rs" lines="24-36"
+```
+
+```bash
+cargo run -q --bin split_borrow
+```
+
+```text title="运行输出"
+["每晚 650"]
+[1150, 650, 700]
+```
+
+`self.log.record(…)` 只借 `self.log`，和 `&self.rules` 不冲突。数组没有字段可拆，`split_at_mut` 把它切成不重叠的两段，各给一个可变引用。
+
+**第三条，记位置，不记引用。** 先找到一个元素，中间要改集合，之后还要用它：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/bad_hold_reference.rs" lines="1-11"
+```
+
+```bash
+cargo check -q --bin bad_hold_reference
+```
+
+```text title="运行输出（节选）"
+error[E0502]: cannot borrow `versions` as mutable because it is also borrowed as immutable
+ --> src/bin/bad_hold_reference.rs:8:9
+  |
+7 |     if let Some(found) = find(&versions, "v1") {
+  |                               --------- immutable borrow occurs here
+8 |         versions.push(String::from("v3"));
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here
+9 |         println!("{found} 有 {} 个字节", found.len());
+  |                                          ----- immutable borrow later used here
+```
+
+原因在 `find` 的返回类型：它交出来的 `&String` 借自 `versions`，`found` 还在用，`versions` 就不能改。签名里的 `'a` 下一节讲。
+
+让查找函数返回下标。下标只是一个整数，不算借用：
+
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/src/bin/return_index.rs" lines="1-12"
+```
+
+```bash
+cargo run -q --bin return_index
+```
+
+```text title="运行输出"
+["v1-旧版", "v2", "v3"]
+```
+
+代价是编译器不再帮你盯着：中间如果删过元素，下标就指错了。往末尾追加没有这个问题。
+
+**第四条，该复制就复制。** `clone()` 不是坏事，下面几种情况直接用：
+
+- 两份数据以后要各改各的，例如从已发布的制度复制出草稿。
+- 要把数据放进另一个线程，或存得比原来的所有者更久。
+- 文本很短，又不在频繁执行的循环里，复制一次能省掉一大段绕来绕去的代码。
+
+不该用的情况只有一种：不知道为什么报错，加上就好了。先看懂标注，再决定。还有一种需求是同一份数据真的要有几个主人，用 8.8 的 `Rc` 和 `Arc`。
 
 ## 动手写
 
@@ -92,17 +874,27 @@ JavaScript 对象可以被多个变量引用，运行时根据可达性做垃圾
 
 <Command step={2} title="判题" command="pnpm lesson test 8.2" />
 
-在 `workspace/8.2/exercises/` 修改八个文件。每个文件里的 `std::env::args().nth(1).expect(...)` 读取命令行传入的第一个参数，给 `main` 一个可用的 `String`。保留命令行输入和输出标签。判题会分别编译每个文件，并用英文、中文等输入运行编译通过的程序。起始是 **0/8**。练习文件放在 `exercises/`，演示程序放在 `src/`，未修的题不会挡住 Cargo 演示。
+在 `workspace/8.2/exercises/` 修改八个文件。每个文件里的 `std::env::args().nth(1).expect(...)` 读取命令行传入的第一个参数，给 `main` 一个可用的 `String`，这一行、输出的文字和标签都不用改。第 2～8 题各有一个函数，保留它的名字，也保留 `main` 对它的调用，要改的是参数怎么借、语句怎么排。起始是 **0/8**。练习文件放在 `exercises/`，演示程序放在 `src/`，没修好的题不会挡住 `cargo run`。
 
-可以从仓库根目录用 `pnpm lesson test 8.2` 逐题核对。若只想复现一个编译错误，可进入 `workspace/8.2`，例如运行：
+判题会做三件事：
+
+- 分别编译每个文件，用英文、中文等输入运行，核对输出。
+- 直接调用题目里的函数，核对返回值和调用方的文本。所以把结果写进打印语句、函数留着不用，不会通过。第 7、8 题还会核对返回的切片是不是原文里的那一段。
+- 除了第 4 题，再传进一份 6 万字节的长文本，数程序申请了几次能装下它的内存。到处加 `clone()` 能让输出正确，但会被指出另存了几份。
+
+这一节练的是移动和借用，`unsafe`、`Rc`、`RefCell`、`Box::leak` 都能让报错消失，却跳过了要练的东西，判题会指出来。
+
+判题命令 `pnpm lesson test 8.2` 在仓库根目录执行。只想看一道题的编译错误，进入 `workspace/8.2` 单独编译它：
 
 ```bash
-rustc --edition=2024 --emit=metadata --out-dir "$(mktemp -d)" exercises/01_reuse.rs
+rustc --edition=2024 --emit=metadata --out-dir target exercises/01_reuse.rs
 ```
+
+`--emit=metadata` 表示只检查、不生成可执行文件，和 `cargo check` 做的事一样。少写一个右引号时，后面的代码会被当成字符串，报错可能从下一行的字符串开始，往上一行找。
 
 ### 第 1 步：让读者只借用文本
 
-在 `01_reuse.rs` 的 `main` 中把 `reader` 指向 `&input`，这样两行输出都有值可读。
+先编译 `01_reuse.rs`，报的正是前面读过的 `E0382`。`reader` 只用来打印，所以在 `main` 中让它借用 `&input`，两行输出就都有值可读。编译器的 `help` 建议 `input.clone()`，那样会多复制一份，判题不会通过。
 
 ```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step1/exercises/01_reuse.rs" lines="1-6"
 ```
@@ -116,40 +908,40 @@ rustc --edition=2024 --emit=metadata --out-dir "$(mktemp -d)" exercises/01_reuse
 
 ### 第 2 步：决定修改谁的字符串
 
-在 `03_edit.rs` 的 `main` 里把传参改成 `&mut input`。原绑定已经写了 `let mut`，函数的参数也已经是 `&mut String`，现在 `push_str` 会更新调用方持有的文本。
+`03_edit.rs` 报 `E0308`：函数要 `&mut String`，给的是 `&String`。在 `main` 里把传参改成 `&mut input`。原绑定已经写了 `let mut`，函数的参数也已经是 `&mut String`，现在 `push_str` 会更新调用方持有的文本。
 
 ```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step2/exercises/03_edit.rs" lines="1-9"
 ```
 
-在 `04_draft.rs` 的 `main` 里用 `published.clone()` 初始化 `draft`。这里需要保留不受草稿修改影响的已发布身份，因此复制一份有用。
+`04_draft.rs` 的 `make_draft` 要拿走一个 `String`，改完当草稿返回。`main` 之后还要打印 `published`，所以传 `published.clone()`。草稿和已发布的身份以后内容不同，确实需要两份文本。八道题里只有这一道该复制。把参数改成 `&str`，在函数里 `to_string()` 也对，复制的次数一样。
 
-```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step2/exercises/04_draft.rs" lines="1-7"
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step2/exercises/04_draft.rs" lines="1-12"
 ```
 
 重新判题应通过 **4/8**。
 
 ### 第 3 步：错开读写和写写借用
 
-在 `05_sequence.rs` 的 `main` 里让 `version_editor` 先追加版本，再创建 `review_editor` 追加复核标记。第二次借用发生时，第一次借用已经用完。
+`05_sequence.rs` 的 `add_marks` 从 `identity` 重借用出两个编辑者。让 `version_editor` 先追加版本，再创建 `review_editor` 追加复核标记。第二次借用发生时，第一次借用已经用完，`E0499` 就消失了。
 
-```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step3/exercises/05_sequence.rs" lines="1-8"
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step3/exercises/05_sequence.rs" lines="1-12"
 ```
 
-在 `06_preview.rs` 的 `main` 里把打印 `preview` 的一行移到 `push_str` 前。预览输出的是追加之前的身份。
+`06_preview.rs` 报 `E0502`，`later used here` 指着打印 `preview` 的那一行。把这一行移到 `push_str` 前。预览输出的是追加之前的身份。
 
-```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step3/exercises/06_preview.rs" lines="1-7"
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step3/exercises/06_preview.rs" lines="1-11"
 ```
 
 重新判题应通过 **6/8**。
 
 ### 第 4 步：从还活着的输入借切片
 
-在 `07_document.rs` 的 `main` 里把 `document` 改成 `&input[slash + 1..]`。`slash` 是当前输入里第一个斜杠的字节位置。库名变长时，这个位置也会变。切片从斜杠后一直读到末尾，例如从 `finance/expense-policy` 得到 `expense-policy`，从 `差旅/住宿/补充` 得到 `住宿/补充`。
+`07_document.rs` 少写了两个点，变成用数字取一个字符，报 `E0277`。把 `document` 的最后一行改成 `&identity[slash + 1..]`。`slash` 是当前输入里第一个斜杠的字节位置。库名变长时，这个位置也会变。切片从斜杠后一直读到末尾，例如从 `finance/expense-policy` 得到 `expense-policy`，从 `差旅/住宿/补充` 得到 `住宿/补充`。
 
-```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step4/exercises/07_document.rs" lines="1-6"
+```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step4/exercises/07_document.rs" lines="1-9"
 ```
 
-在 `08_trim.rs` 的 `clean_identity` 中直接返回 `identity.trim()`。它得到的是去掉首尾空白后的切片，仍然借用调用方传进来的文本。例如，清理两端有空白的 `差旅/住宿 补充` 时，中间的空格仍会留在结果里。保留 `main` 里的两次打印，这样可以核对原文和清理结果。
+`08_trim.rs` 报 `E0515`：`copy` 是函数自己的变量，函数结束就清理，返回它的切片会成为悬垂引用。在 `clean_identity` 中直接返回 `identity.trim()`。它得到的是去掉首尾空白后的切片，仍然借用调用方传进来的文本。例如，清理两端有空白的 `差旅/住宿 补充` 时，中间的空格仍会留在结果里。保留 `main` 里的两次打印，这样可以核对原文和清理结果。
 
 ```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/steps/step4/exercises/08_trim.rs" lines="1-10"
 ```
@@ -158,29 +950,31 @@ rustc --edition=2024 --emit=metadata --out-dir "$(mktemp -d)" exercises/01_reuse
 
 ## 常见错误
 
-以下编译错误都可用 `pnpm lesson test 8.2 --starter` 复现，每题会显示文件和诊断。
+前五条的报错用 `pnpm lesson test 8.2 --starter` 都能看到，每题会给出文件和诊断。
 
-1. **原绑定再读一次就报 `E0382`。** `01_reuse.rs` 把 `String` 赋给了新绑定。只想读时借用 `&input`。删除第二次打印虽然能编译，仍然缺少一次读取。
-2. **传 `&input` 报 `E0308`。** `03_edit.rs` 的函数要求可变引用。传 `&mut input` 才能改到原值。将可变引用指向临时的副本，只会改到副本。
-3. **创建第二个编辑者就报 `E0499`。** `05_sequence.rs` 创建第二个可变引用时，第一个还要用。先完成第一项修改，再开始借用。交换两次修改会得到不同的标记顺序。
-4. **预览还没打印，修改就报 `E0502`。** `06_preview.rs` 修改时仍有共享引用等待使用。先打印预览。直接在修改后借用虽然能编译，拿到的已经是新值。
-5. **函数内切片能读，一返回就报 `E0515`。** `08_trim.rs` 的局部副本会随函数结束被清理。借用调用方传进的文本，或返回拥有文本的值。只清理开头空白时，结尾空白仍会留在结果里。
-6. **切片编译过了，遇到中文却在运行时停止。** `07_document.rs` 若只取斜杠后的第一个字节，可能从汉字中间切断。下面的例子用 `[..1]` 切「差」可以复现。用已知分隔符获得合法边界，或用 `get(范围)` 检查范围是否可用。
+### 赋值之后原来的变量不能用了，报 E0382
 
-```rust file="../../../../lessons/stage-8/8-2-ownership-borrowing/examples/bad_utf8.rs" lines="1-5"
-```
+`01_reuse.rs` 把 `String` 赋给了新变量，所有权跟着走了。只想读就借用 `&input`。删掉第二次打印也能编译，但少了一次读取，等于没解决问题。
 
-在本课课程目录 `lessons/stage-8/8-2-ownership-borrowing/` 内，编译并运行这个例子：
+### 传 &input 给要改它的函数，报 E0308
 
-```bash
-demo_dir=$(mktemp -d)
-rustc --edition=2024 examples/bad_utf8.rs -o "$demo_dir/bad_utf8"
-"$demo_dir/bad_utf8"
-```
+`03_edit.rs` 的函数要可变引用，`&input` 只能读。传 `&mut input`，变量本身也要声明成 `let mut`。写成 `&mut input.clone()` 能编译，改到的却是一份马上就扔掉的副本，原值没变。
 
-```text title="运行输出（节选）"
-end byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of string)
-```
+### 创建第二个编辑者就报 E0499
+
+`05_sequence.rs` 创建第二个可变引用时，第一个后面还要用。先完成第一项修改，再开始第二次借用。交换两次修改的先后也能编译，但会得到不同的标记顺序。
+
+### 预览还没打印，修改就报 E0502
+
+`06_preview.rs` 修改时，共享引用还等着使用。先打印预览再修改。把借用挪到修改后面也能编译，但预览里看到的已经是新值。
+
+### 函数里切得好好的，一返回就报 E0515
+
+`08_trim.rs` 的局部副本会随函数结束被清理。这一题要返回借来的切片，所以直接借用调用方传进来的文本。换成别的函数，结果是新拼出来的、原文里没有现成的一段时，就返回一个 `String`，把所有权交出去。
+
+### 照着 help 加 clone()，输出对了，判题却说多复制了一份
+
+`help` 给的是能编译的改法，不是最好的改法。把 `01_reuse.rs` 改成 `let reader = input.clone();`，判题会说「输出正确，但另存了整份文本」。`format!`、`collect` 也会另存一份，要打印就把引用直接交给 `println!`。先想这里需要几份文本：只读的地方借用，真要两份独立内容时才复制。
 
 ## 自测题
 
@@ -210,6 +1004,22 @@ end byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of strin
 
 <Quiz
   type="single"
+  question="遍历 self.rules 时调用 self.record(rule)，record 的签名是 fn record(&mut self, line: &str)，函数体里只改 self.log。为什么报 E0502？"
+  options={['record 的函数体里可能还有别的修改，编译器检查后发现了冲突', '循环里任何修改都不允许，和改哪个字段无关', '编译器只看签名，&mut self 表示要独占整个 self', 'rule 是字符串，传给方法时被移动走了']}
+  answer={3}
+  explanation="检查调用处时只看被调函数的签名，不看函数体。&mut self 要求独占整个结构体，而循环正借着 self.rules。把日志收成单独的结构体，写成 self.log.record(rule)，编译器就知道两个字段互不相干。循环里改别的字段是允许的。"
+/>
+
+<Quiz
+  type="single"
+  question="给归档模块写一个函数，把传入的制度身份存进自己的 Vec<String> 里长期保留。参数类型怎么选最合适？"
+  options={['&str，函数里再 to_string 一份', 'String，由调用方决定交出去还是复制', '&mut String，这样能把内容取走', '&String，避免移动调用方的变量']}
+  answer={2}
+  explanation="函数要长期拥有这份文本，签名就直接写 String。调用方不再需要时交出去，一次复制都没有；还需要时自己写 clone。写成 &str 虽然能用，但不管调用方要不要原值，都会多复制一次。"
+/>
+
+<Quiz
+  type="single"
   question="输入是「差旅/住宿」。slash 是 find('/') 得到的字节位置。为什么 `&input[slash + 1..]` 能切出「住宿」？"
   options={['Rust 会自动把任意字节索引移到最近的汉字开头', 'find 返回的是按汉字数计算的索引', '斜杠占一字节，跳过它正好到达下一段开头', '范围把 UTF-8 转成 UTF-16 后再切分']}
   answer={3}
@@ -234,16 +1044,16 @@ end byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of strin
 
 ## 练习
 
-在 `workspace/8.2/exercises/` 中修复八个编译错误，同时保留下面的行为：
+在 `workspace/8.2/exercises/` 中修复八个编译错误，同时保留题目里的函数和下面的行为。只用所有权和借用完成，不用 `unsafe`、`Rc`、`RefCell`、`Box::leak`。「不复制整份文本」指除了读入参数，不再申请能装下整份文本的内存；第 3、5、6 题在末尾追加时允许原来的 `String` 扩容一次。
 
-- 同一份制度身份可以读两次，原绑定仍可使用
-- 计算制度身份的 UTF-8 字节数后仍可打印原文
-- 在调用方的身份末尾直接追加版本
+- 同一份制度身份可以读两次，原绑定仍可使用，不复制整份文本
+- 计算制度身份的 UTF-8 字节数后仍可打印原文，不复制整份文本
+- 在调用方的身份末尾直接追加版本，不复制整份文本
 - 修改草稿后，已发布身份保持原样
-- 顺次追加版本和复核标记，保留两次修改
-- 先输出未修改的预览，再输出带版本的身份
-- 取出第一个斜杠后的完整文档名，保留中文
-- 清理首尾空白后，调用方仍能读清理结果与原文
+- 顺次追加版本和复核标记，保留两次修改，不复制整份文本
+- 先输出未修改的预览，再输出带版本的身份，不复制整份文本
+- 取出第一个斜杠后的完整文档名，保留中文，不复制整份文本
+- 清理首尾空白后，调用方仍能读清理结果与原文，不复制整份文本
 
 <Command step={1} title="开始练习" command="pnpm lesson start 8.2" />
 
@@ -251,16 +1061,25 @@ end byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of strin
 
 <Command step={3} title="看示例效果" command="pnpm lesson demo 8.2" />
 
+选做：
+
+1. 在示例目录里把 `bad_hold_reference.rs` 用「缩短借用」的办法改对：先把 `found.len()` 存进变量，打印挪到 `push` 前面。和返回下标的写法比一比，哪种更适合「追加之后还要改它」。
+2. 给 `take_out.rs` 的 `Editor` 加一个 `fn text(&self) -> &str`，在 `main` 里先 `let shown = editor.text();`，再 `submit()`，最后打印 `shown`。先预测报哪个错误码、三处标注各指哪一行，再编译验证。
+
 ## 小结
 
-- `String` 按值赋给新绑定或传入函数会移动，`u32` 赋值时会复制。
-- `&` 共享读取，`&mut` 独占读写。先结束冲突的借用，再继续访问原值。
-- `&str` 借用一段 UTF-8 文本。范围要落在字符边界上，结果所借的字节要在使用期间有效。
+- 每个值只有一个所有者，离开作用域时清理。`String`、`Vec` 赋值、传参、返回都是移动，只搬栈上的头，堆上的内容不动。
+- 整数、共享引用这类 `Copy` 类型赋值时复制，原变量还能用。`clone()` 要写出来，因为它可能很贵。
+- 任意多个只读，或者唯一一个可写。它防的是数据搬走了引用还在、一边遍历一边改这两类问题。
+- 借用到最后一次使用为止，值有清理动作时，清理也算一次使用。报 `E0499`、`E0502` 时先看 `later used here`。
+- `&str` 是借来的一段文本，按字节切，两端要在字符边界上。
+- 参数只读写 `&T`，要改写 `&mut T`，要留下写 `T`。
+- 编译不过时先缩短借用，再考虑拆开借、记下标；确实需要两份数据才 `clone`。
 
 ## 延伸阅读
 
-- [The Rust Programming Language · 所有权](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html)
-- [The Rust Programming Language · 引用与借用](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html)
+- [The Rust Programming Language · 所有权](https://doc.rust-lang.org/book/ch04-01-what-is-ownership.html)，栈和堆、移动、`Copy`。
+- [The Rust Programming Language · 引用与借用](https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html)，借用规则和悬垂引用。
 - [The Rust Programming Language · 切片类型](https://doc.rust-lang.org/book/ch04-03-slices.html)
-- [Rust 标准库 · str::get](https://doc.rust-lang.org/std/primitive.str.html#method.get)
-- [MDN · JavaScript 内存管理与可达性](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Memory_management)
+- [Rust 标准库 · Copy](https://doc.rust-lang.org/std/marker/trait.Copy.html)，哪些类型可以是 `Copy`，和 `Clone` 的区别。
+- [Rust 标准库 · mem::take](https://doc.rust-lang.org/std/mem/fn.take.html)，从可变引用里取走值。

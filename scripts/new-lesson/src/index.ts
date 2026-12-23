@@ -34,7 +34,7 @@ try {
   for (const file of created.files) console.log(`  ${file}`);
   console.log('');
   console.log('接下来：');
-  if (template === 'python' || template === 'rust') {
+  if (['python', 'rust', 'java', 'go'].includes(template)) {
     console.log(
       '  1. 按课文改写起始代码、参考答案和判题测试，判题：pnpm lesson test <编号> --solution',
     );

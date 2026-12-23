@@ -176,13 +176,15 @@ if (command === 'version') {
   );
   process.stdout.write(`fake${child.pid}\n`);
 } else if (command === 'ps') {
-  // docker ps --all --quiet --filter label=<键>=<值>
+  // docker ps --all --quiet --filter label=<键>=<值>，或用 --format 取某个标签
   const filter = rest[rest.indexOf('--filter') + 1]?.replace(/^label=/, '');
   for (const file of readdirSync(containersDir)) {
     const container = JSON.parse(readFileSync(join(containersDir, file), 'utf8'));
-    if (filter === undefined || container.labels.includes(filter)) {
-      process.stdout.write(`${container.name}\n`);
-    }
+    if (filter !== undefined && !container.labels.includes(filter)) continue;
+    // --format '{{.ID}} {{.Label "<键>"}}'：编号后面跟这个标签的值
+    const label = /\{\{\.Label "([^"]+)"\}\}/.exec(rest[rest.indexOf('--format') + 1] ?? '')?.[1];
+    const value = container.labels.find((item) => item.startsWith(`${label}=`))?.split('=')[1];
+    process.stdout.write(`${container.name}${label === undefined ? '' : ` ${value ?? ''}`}\n`);
   }
 } else if (command === 'kill') {
   // docker kill --signal <信号> <名字>

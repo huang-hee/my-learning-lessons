@@ -1,0 +1,423 @@
+{
+  "cases": [
+    {
+      "mistake": "最大线程数设得很大，同时执行的还是只有一个",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "                limits.maxConcurrent(),",
+            "                limits.maxConcurrent(),"
+          ],
+          "replace": ["                1,", "                limits.maxConcurrent(),"]
+        }
+      ],
+      "fails": ["同时执行的工具不超过 maxConcurrent 个，有这么多调用时会用满它"]
+    },
+    {
+      "mistake": "一个工具出错，整批结果都没了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "            task = pool.submit(() -> result.complete(execute(call)));",
+          "replace": [
+            "            task = pool.submit(() -> {",
+            "                try {",
+            "                    result.complete(execute(call));",
+            "                } catch (RuntimeException failure) {",
+            "                    result.completeExceptionally(failure);",
+            "                }",
+            "            });"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "        } catch (Throwable failure) {",
+            "            // Error 也要接住，否则它留在没人看的 Future 里，调用方只能等到超时",
+            "            String message = failure.getMessage();",
+            "            return new ToolResult(call.id(), Status.FAILED, message == null ? failure.toString() : message);",
+            "        }"
+          ],
+          "replace": [
+            "        } catch (Exception failure) {",
+            "            throw new IllegalStateException(failure);",
+            "        }"
+          ]
+        }
+      ],
+      "fails": ["工具抛出异常时得到 FAILED 和原因，没有这个工具也是 FAILED，其余照常完成"]
+    },
+    {
+      "mistake": "调用已经超时，后面的调用却一直在排队",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "            if (error != null || finished == late) task.cancel(true);",
+          "replace": "            if (error != null) task.cancel(true);"
+        }
+      ],
+      "fails": [
+        "超过 timeout 的调用得到 TIMED_OUT，排队的时间也算，正在执行的工具被中断，线程空出来给后面的调用"
+      ]
+    },
+    {
+      "mistake": "点了停止，runAll 没有反应",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "        try {",
+            "            CompletableFuture.allOf(results.toArray(CompletableFuture[]::new)).get();",
+            "        } catch (InterruptedException stopped) {",
+            "            // 从后往前取消：先取消还在排队的，免得空出来的线程又去执行它们",
+            "            for (CompletableFuture<ToolResult> result : results.reversed()) result.cancel(true);",
+            "            throw stopped;",
+            "        } catch (ExecutionException unexpected) {",
+            "            throw new IllegalStateException(unexpected.getCause());",
+            "        }"
+          ],
+          "replace": "        CompletableFuture.allOf(results.toArray(CompletableFuture[]::new)).join();"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "import java.util.concurrent.ExecutionException;",
+          "replace": ""
+        }
+      ],
+      "fails": ["runAll 等待时被中断，抛出 InterruptedException，没做完的调用一起取消"]
+    },
+    {
+      "mistake": "发一次版，正在执行的工具全被打断",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "        pool.shutdown();",
+            "        try {",
+            "            if (pool.awaitTermination(limits.grace().toMillis(), TimeUnit.MILLISECONDS)) return;",
+            "        } catch (InterruptedException stopped) {",
+            "            Thread.currentThread().interrupt();",
+            "        }",
+            "        pool.shutdownNow();"
+          ],
+          "replace": "        pool.shutdownNow();"
+        }
+      ],
+      "fails": ["close 等已经接下的调用做完，它们照常得到结果"]
+    },
+    {
+      "shortcut": "一个一个执行，冒充并行",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "                limits.maxConcurrent(),",
+            "                limits.maxConcurrent(),"
+          ],
+          "replace": ["                1,", "                1,"]
+        }
+      ],
+      "fails": ["同时执行的工具不超过 maxConcurrent 个，有这么多调用时会用满它"]
+    },
+    {
+      "shortcut": "线程数不设上限",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "                limits.maxConcurrent(),",
+            "                limits.maxConcurrent(),"
+          ],
+          "replace": ["                0,", "                Integer.MAX_VALUE,"]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "                new ArrayBlockingQueue<>(limits.queueCapacity()),",
+          "replace": "                new java.util.concurrent.SynchronousQueue<>(),"
+        }
+      ],
+      "fails": [
+        "同时执行的工具不超过 maxConcurrent 个，有这么多调用时会用满它",
+        "线程和队列都满了时，放不下的得到 REJECTED，已经接下的照常完成"
+      ]
+    },
+    {
+      "shortcut": "队列不设上限，来多少收多少",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "                new ArrayBlockingQueue<>(limits.queueCapacity()),",
+          "replace": "                new java.util.concurrent.LinkedBlockingQueue<>(),"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "import java.util.concurrent.ArrayBlockingQueue;",
+          "replace": ""
+        }
+      ],
+      "fails": ["线程和队列都满了时，放不下的得到 REJECTED，已经接下的照常完成"]
+    },
+    {
+      "shortcut": "不用自己的线程池，扔给公共线程池",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "            task = pool.submit(() -> result.complete(execute(call)));",
+          "replace": "            task = java.util.concurrent.ForkJoinPool.commonPool().submit(() -> result.complete(execute(call)));"
+        }
+      ],
+      "fails": [
+        "工具在名字以 tool- 开头的线程上执行，不占用公共线程池",
+        "线程和队列都满了时，放不下的得到 REJECTED，已经接下的照常完成"
+      ]
+    },
+    {
+      "shortcut": "谁先做完谁排在前面",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "        return results.stream().map(CompletableFuture::join).toList();",
+          "replace": "        return finished.stream().toList();"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "        List<CompletableFuture<ToolResult>> results = calls.stream().map(this::start).toList();",
+          "replace": [
+            "        List<CompletableFuture<ToolResult>> results = calls.stream().map(this::start).toList();",
+            "        java.util.Queue<ToolResult> finished = new java.util.concurrent.ConcurrentLinkedQueue<>();",
+            "        results = results.stream()",
+            "                .map(result -> result.whenComplete((value, error) -> finished.add(value)))",
+            "                .toList();"
+          ]
+        }
+      ],
+      "fails": ["runAll 按传入的顺序返回结果，和谁先做完无关"]
+    },
+    {
+      "shortcut": "只抛出 InterruptedException，不取消工具",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "            // 从后往前取消：先取消还在排队的，免得空出来的线程又去执行它们",
+            "            for (CompletableFuture<ToolResult> result : results.reversed()) result.cancel(true);"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["runAll 等待时被中断，抛出 InterruptedException，没做完的调用一起取消"]
+    },
+    {
+      "shortcut": "关闭时一直等下去，不管 grace",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "            if (pool.awaitTermination(limits.grace().toMillis(), TimeUnit.MILLISECONDS)) return;",
+          "replace": "            if (pool.awaitTermination(1, TimeUnit.DAYS)) return;"
+        }
+      ],
+      "fails": [
+        "超过 grace 还没做完，close 中断它们，runAll 跟着返回 CANCELLED，之后一个线程都不剩"
+      ]
+    },
+    {
+      "shortcut": "关闭时不给排队的调用一个结果",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "        // 还在排队的不会再执行，等结果的人要有个交代",
+            "        pending.forEach((result, call) ->",
+            "                result.complete(new ToolResult(call.id(), Status.CANCELLED, \"服务正在关闭\")));"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "超过 grace 还没做完，close 中断它们，runAll 跟着返回 CANCELLED，之后一个线程都不剩"
+      ]
+    },
+    {
+      "shortcut": "不关闭线程池",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": [
+            "        pool.shutdown();",
+            "        try {",
+            "            if (pool.awaitTermination(limits.grace().toMillis(), TimeUnit.MILLISECONDS)) return;",
+            "        } catch (InterruptedException stopped) {",
+            "            Thread.currentThread().interrupt();",
+            "        }",
+            "        pool.shutdownNow();"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "close 等已经接下的调用做完，它们照常得到结果",
+        "超过 grace 还没做完，close 中断它们，runAll 跟着返回 CANCELLED，之后一个线程都不剩"
+      ]
+    },
+    {
+      "shortcut": "每次 runAll 新建一个线程池",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "    public List<ToolResult> runAll(List<ToolCall> calls) throws InterruptedException {",
+          "replace": [
+            "    public List<ToolResult> runAll(List<ToolCall> calls) throws InterruptedException {",
+            "        try (ToolRunner own = new ToolRunner(tools, limits)) {",
+            "            return own.runBatch(calls);",
+            "        }",
+            "    }",
+            "",
+            "    private List<ToolResult> runBatch(List<ToolCall> calls) throws InterruptedException {"
+          ]
+        }
+      ],
+      "fails": ["两批调用同时来，合计也不超过 maxConcurrent 个，后一批不用等前一批做完"]
+    },
+    {
+      "shortcut": "runAll 整个加 synchronized，两批只能一批一批来",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "    public List<ToolResult> runAll(List<ToolCall> calls) throws InterruptedException {",
+          "replace": "    public synchronized List<ToolResult> runAll(List<ToolCall> calls) throws InterruptedException {"
+        }
+      ],
+      "fails": ["两批调用同时来，合计也不超过 maxConcurrent 个，后一批不用等前一批做完"]
+    },
+    {
+      "shortcut": "只接住 Exception，工具抛出 Error 时等到超时",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "        } catch (Throwable failure) {",
+          "replace": "        } catch (Exception failure) {"
+        }
+      ],
+      "fails": ["工具抛出异常时得到 FAILED 和原因，没有这个工具也是 FAILED，其余照常完成"]
+    },
+    {
+      "shortcut": "runAll 被中断时既抛出异常，又补回标志",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "            throw stopped;",
+          "replace": [
+            "            Thread.currentThread().interrupt();",
+            "            throw stopped;"
+          ]
+        }
+      ],
+      "fails": ["runAll 等待时被中断，抛出 InterruptedException，没做完的调用一起取消"]
+    },
+    {
+      "shortcut": "关闭时被中断的工具记成 FAILED",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "            return new ToolResult(call.id(), Status.CANCELLED, \"执行时被中断\");",
+          "replace": "            return new ToolResult(call.id(), Status.FAILED, \"执行时被中断\");"
+        }
+      ],
+      "fails": [
+        "超过 grace 还没做完，close 中断它们，runAll 跟着返回 CANCELLED，之后一个线程都不剩"
+      ]
+    },
+    {
+      "shortcut": "逐个等结果，每个都重新等一个完整的 timeout",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "            CompletableFuture.allOf(results.toArray(CompletableFuture[]::new)).get();",
+          "replace": [
+            "            for (int i = 0; i < calls.size(); i++) {",
+            "                try {",
+            "                    results.get(i).get(limits.timeout().toMillis(), TimeUnit.MILLISECONDS);",
+            "                } catch (java.util.concurrent.TimeoutException late) {",
+            "                    results.get(i).complete(new ToolResult(calls.get(i).id(), Status.TIMED_OUT, \"超时\"));",
+            "                }",
+            "            }"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "        result.completeOnTimeout(late, timeoutMs, TimeUnit.MILLISECONDS);",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "finished == late)",
+          "replace": "finished.status() == Status.TIMED_OUT)"
+        }
+      ],
+      "fails": [
+        "超过 timeout 的调用得到 TIMED_OUT，排队的时间也算，正在执行的工具被中断，线程空出来给后面的调用"
+      ]
+    },
+    {
+      "shortcut": "工具开始执行才计时，排队的时间不算",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "            task = pool.submit(() -> result.complete(execute(call)));",
+          "replace": [
+            "            task = pool.submit(() -> {",
+            "                result.completeOnTimeout(",
+            "                        new ToolResult(call.id(), Status.TIMED_OUT, \"超时\"),",
+            "                        limits.timeout().toMillis(),",
+            "                        TimeUnit.MILLISECONDS);",
+            "                result.complete(execute(call));",
+            "            });"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "        result.completeOnTimeout(late, timeoutMs, TimeUnit.MILLISECONDS);",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "finished == late)",
+          "replace": "finished.status() == Status.TIMED_OUT)"
+        }
+      ],
+      "fails": [
+        "超过 timeout 的调用得到 TIMED_OUT，排队的时间也算，正在执行的工具被中断，线程空出来给后面的调用"
+      ]
+    },
+    {
+      "shortcut": "只看是本批的第几个来决定拒绝，队列不设上限",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "                new ArrayBlockingQueue<>(limits.queueCapacity()),",
+          "replace": "                new java.util.concurrent.LinkedBlockingQueue<>(),"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "import java.util.concurrent.ArrayBlockingQueue;",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRunner.java",
+          "find": "        List<CompletableFuture<ToolResult>> results = calls.stream().map(this::start).toList();",
+          "replace": [
+            "        int most = limits.maxConcurrent() + limits.queueCapacity();",
+            "        List<CompletableFuture<ToolResult>> results = java.util.stream.IntStream.range(0, calls.size())",
+            "                .mapToObj(i -> i < most",
+            "                        ? start(calls.get(i))",
+            "                        : CompletableFuture.completedFuture(",
+            "                                new ToolResult(calls.get(i).id(), Status.REJECTED, \"太忙\")))",
+            "                .toList();"
+          ]
+        }
+      ],
+      "fails": ["线程和队列都满了时，放不下的得到 REJECTED，已经接下的照常完成"]
+    }
+  ]
+}

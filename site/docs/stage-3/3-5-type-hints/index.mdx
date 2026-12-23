@@ -5,7 +5,8 @@ goals:
   - 判断类型错误该由检查器发现，还是该在运行时校验
   - 写出接收兼容工具的 Protocol，并给按名字调用的入口加上类型
   - 写出保留原函数参数和返回值类型的泛型装饰器
-  - 判断 mypy 是否在预期的调用行拦住了错误参数
+  - 写出漏掉一种情况时检查器会报错的分支，说清容器和回调换了类型参数之后谁能当谁用
+  - 读懂 mypy 的报错，写出按模块放宽的配置，把检查器接进已有项目
 prerequisites:
   - '3.3'
 ---
@@ -34,9 +35,13 @@ examples/runtime.py:10: error: Argument 1 to "triple" has incompatible type "str
 
 mypy 是静态类型检查器。它读代码，推断 `"2"` 是 `str`，再与 `int` 对照。开发时已知的错误可以在这里拦住。模型发来的真实数据要等程序运行时才拿得到，3.6 会用 Pydantic 校验工具参数。3.10 的 FastAPI 路由也会用到请求数据的标注。
 
-本节给一个工具注册表加类型。它已经能按名字调用工具、缓存结果，也能用装饰器注册工具。给它补好类型后，合法的 Python 调用照常执行，错参调用会被 mypy 标在对应的行上。
+本节给一个工具注册表加类型。它已经能按名字调用工具、缓存结果，也能用装饰器注册工具。给它补好类型后，合法的 Python 调用照常执行，错参调用会被 mypy 标在对应的行上。以后新增一种调用结果却忘了处理，也由 mypy 指出来。
+
+你写过 TypeScript，大部分概念在这里都有对应物，容易错的是对应不上的地方：普通类不按结构匹配，列表不能放宽元素类型，标注在运行时还读得到却没人检查。下面每一节都先给 TS 的写法，再讲差别。
 
 ## 原理
+
+<Note>本节的示例都在课程目录 `lessons/stage-3/3-5-type-hints` 下运行。没有单独写命令的，看运行结果用 `uv run --locked python examples/<文件名>.py`，看检查结果用 `uv run --locked mypy examples/<文件名>.py`。</Note>
 
 ### 一份标注有几个使用者
 
@@ -50,14 +55,95 @@ mypy 是静态类型检查器。它读代码，推断 `"2"` 是 `str`，再与 `
 
 Pydantic 的模型和 FastAPI 的参数解析会主动利用类型信息。Pydantic 对整数标注可以把 `"2"` 转换成整数，开启严格校验后这个字符串会被拒绝。[Pydantic 严格模式](https://pydantic.dev/docs/validation/latest/concepts/strict_mode/) · [FastAPI 请求体](https://fastapi.tiangolo.com/tutorial/body/)
 
-### Protocol 约束工具长什么样
+还有一个差别：TS 项目通常编译这一步就把类型检查了，Python 没有编译这一步。不主动运行 mypy，写错的类型不会有任何提示。
+
+### 用 reveal_type 看检查器推断出了什么
+
+在编辑器里把鼠标停在变量上能看到类型。命令行里的对应做法是 `reveal_type(表达式)`，mypy 会把它推断的结果打印成一条 note：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/reveal.py" region="source"
+```
+
+```bash
+uv run --locked mypy examples/reveal.py
+```
+
+```text title="mypy 输出"
+examples/reveal.py:10: note: Revealed type is "list[str]"
+examples/reveal.py:11: note: Revealed type is "dict[str, int]"
+examples/reveal.py:12: note: Revealed type is "str | None"
+Success: no issues found in 1 source file
+```
+
+三个变量都没写标注，类型是从右边推断的，和 TS 的 `const`、`let` 一样不用处处标注。通常只标函数的参数、返回值，以及空容器这类推断不出来的变量。
+
+遇到「为什么这里报错」时，先在报错的上一行加一个 `reveal_type`，看检查器眼里它是什么类型。`typing.reveal_type` 从 Python 3.11 起可以导入，运行时会把对象的实际类型打印到标准错误，查完就删掉。
+
+### Protocol：按长相匹配的接口
+
+从这里开始，例子里会出现类。`__init__`、`self`、`super()` 和 `@property` 对应 TS 的什么写法，见 [3.3 的对照表](/stage-3/3-3-functions-decorators/#类的写法先对上这五处)。
 
 注册表里的工具都得接受一个位置传入的字符串，返回一个字符串。`Protocol` 把这个最低要求写成一种类型。`__call__` 描述 `tool(text)` 怎么调用。还记得 3.3 的 `/` 吗？它允许工具自己的参数叫别的名字，只要能按位置传入。
 
 ```python file="../../../../lessons/stage-3/3-5-type-hints/examples/shapes.py" region="protocol"
 ```
 
-`Upper()` 能传给 `invoke`，因为它满足 `TextTool` 描述的调用方式。这和 TS 的结构化接口相似。Python 的普通类采用名义类型关系。若把 `invoke` 的参数换成普通基类，类型检查器会检查继承关系。
+`Upper` 没有声明自己实现了 `TextTool`，也能传给 `invoke`，因为它满足 `TextTool` 描述的调用方式。这叫**结构化类型**：长得对就行。
+
+TS 里的 `interface` 按结构比较，`class` 只要没有 `private` 或 `protected` 成员，也按结构比较。Python 的普通类不是，它是**名义类型**：检查器看有没有继承关系，不看长相。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/nominal.py" region="source"
+```
+
+```text title="mypy 输出"
+examples/nominal.py:20: error: Argument 1 to "rename" has incompatible type "Draft"; expected "Session"  [arg-type]
+Found 1 error in 1 file (checked 1 source file)
+```
+
+`Draft` 和 `Session` 的成员一模一样，运行也成功，mypy 照样拒绝。同样的两个类放进 TS，`rename(new Draft('旧标题'), '新标题')` 能通过。所以想要 TS 那种「有这些成员就行」的效果，参数要标成 `Protocol`。
+
+`Protocol` 里可以有方法，也可以有属性。下面是会话存储的接口，`MemoryStore` 没有继承它：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/session_store.py" region="protocol"
+```
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/session_store.py" region="good"
+```
+
+再看两个有问题的实现，一个少了方法，一个参数类型不对：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/session_store.py" region="broken"
+```
+
+```text title="mypy 输出"
+examples/session_store.py:60: error: Argument 1 to "record" has incompatible type "ReadOnlyStore"; expected "SessionStore"  [arg-type]
+examples/session_store.py:60: note: "ReadOnlyStore" is missing following "SessionStore" protocol member:
+examples/session_store.py:60: note:     append
+examples/session_store.py:61: error: Argument 1 to "record" has incompatible type "NumberStore"; expected "SessionStore"  [arg-type]
+examples/session_store.py:61: note: Following member(s) of "NumberStore" have conflicts:
+examples/session_store.py:61: note:     Expected:
+examples/session_store.py:61: note:         def append(self, session_id: str, text: str) -> None
+examples/session_store.py:61: note:     Got:
+examples/session_store.py:61: note:         def append(self, session_id: str, text: int) -> None
+Found 2 errors in 1 file (checked 1 source file)
+```
+
+每条 error 下面的 note 说明了原因：`missing following … protocol member` 后面列缺了哪个成员；`Expected` 和 `Got` 并排给出两份签名，逐个参数对照就能找到不同的那个。
+
+`name` 在接口里写成只读的 `@property`。写成 `name: str` 表示调用方还可以给它赋值，只提供只读属性的类就不符合了，mypy 会提示 `expected settable variable, got read-only attribute`。只读不写的成员用 `@property`，能接受的实现更多。
+
+默认情况下 `Protocol` 只给检查器用。加上 `@runtime_checkable` 后可以用 `isinstance` 判断，但它只看成员在不在，不看签名：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/runtime_protocol.py" region="source"
+```
+
+```text title="运行输出"
+字符串： False
+列表： True
+TypeError: list.append() takes exactly one argument (2 given)
+```
+
+列表恰好也有 `append`，`isinstance` 就返回真，mypy 也跟着把 `target` 收窄成 `Appendable`，真正调用时才出错。它适合区分「有没有这个能力」，不能用来校验对象。
 
 `registry.call("upper", text)` 里的名字可能来自运行时数据。类型检查保证注册表能用同一套调用方式使用所有工具。`"upper"` 有没有注册，要在读取字典时确定。
 
@@ -68,7 +154,66 @@ Pydantic 的模型和 FastAPI 的参数解析会主动利用类型信息。Pydan
 ```python file="../../../../lessons/stage-3/3-5-type-hints/examples/shapes.py" region="payload"
 ```
 
-### 泛型保留关系，联合类型要求分支
+`DEFAULT_TOOL` 如果不写 `Final`，mypy 会推断它是 `str`，不能放进只收两个固定值的 `name`。和 TS 对照：`Final` 相当于 `const`，不写相当于 `let`。
+
+可以省略的键有两种写法。个别键可省略时标 `NotRequired`，相当于 TS 的 `timeout?: number`；全部可省略时在类名后面写 `total=False`，相当于 `Partial<…>`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/tool_calls.py" region="optional"
+```
+
+读可省略的键要小心。TS 开了 strict 时，`request.timeout` 的类型是 `number | undefined`，不处理就报错。mypy 对 `plain["timeout"]` 不报错，运行时却是 `KeyError`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/tool_calls.py" region="key-error"
+```
+
+```text title="运行输出"
+search 最多等 5 秒
+search 最多等 30 秒
+KeyError: 'timeout'
+```
+
+用 `.get("timeout")`，类型就是 `float | None`，漏处理空值时检查器能发现。
+
+mypy 检查字典字面量时，少写键、多写键都会报错：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/tool_calls.py" region="broken"
+```
+
+```text title="mypy 输出"
+examples/tool_calls.py:40: error: Missing key "text" for TypedDict "ToolRequest"  [typeddict-item]
+examples/tool_calls.py:41: error: Extra key "timeOut" for TypedDict "ToolRequest"  [typeddict-unknown-key]
+examples/tool_calls.py:43: error: Argument 1 to "describe" has incompatible type "dict[str, str]"; expected "ToolRequest"  [arg-type]
+Found 3 errors in 1 file (checked 1 source file)
+```
+
+最后一条是和 TS 不同的地方：先存进普通变量的 `loose` 是 `dict[str, str]`，检查器不再记得它有哪些键，不能当成 `ToolRequest`。给 `loose` 标上 `ToolRequest` 就行。
+
+`TypedDict` 创建出来的就是普通 `dict`，也不能用在 `isinstance` 里。它描述程序内部已经确定的形状，外部传进来的 JSON 仍要校验。
+
+元组想给每个位置起名字，用 `typing.NamedTuple`：写法像类，每个字段一行标注，读取时 `usage.tokens` 和 `usage[1]` 都行，检查器知道各自的类型。
+
+### NewType：同样是 str，也不能混用
+
+用户编号和会话编号都是字符串，传反了不会报错，只会查不到数据，或者改了别人的数据。TS 里常用 `string & { __brand: 'UserId' }` 这种带标记的类型来区分，Python 用 `NewType`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/ids.py" region="source"
+```
+
+```text title="运行输出"
+u1 删除了 s9
+<class 'str'> True
+```
+
+```text title="mypy 输出"
+examples/ids.py:19: error: Argument 1 to "delete_session" has incompatible type "SessionId"; expected "UserId"  [arg-type]
+examples/ids.py:19: error: Argument 2 to "delete_session" has incompatible type "UserId"; expected "SessionId"  [arg-type]
+examples/ids.py:20: error: Argument 1 to "delete_session" has incompatible type "str"; expected "UserId"  [arg-type]
+Found 3 errors in 1 file (checked 1 source file)
+```
+
+`UserId("u1")` 运行时原样返回这个字符串，没有新的对象。`UserId` 是 `str` 的子类型，能用在需要 `str` 的地方；反过来，普通字符串要先经过 `UserId(...)` 才能传进去。把这一步集中在读请求、读数据库的地方，后面的函数就不会混用。
+
+### 泛型保留输入和输出的关系
 
 `def first[T]` 从 Python 3.12 开始可用，类似 TS 的 `function first<T>(...)`。方括号声明了类型参数。传 `Sequence[str]`，`T` 就是 `str`。序列可能为空，所以返回的仍是 `str | None`。分支先处理 `None`，之后检查器能确定 `item` 是字符串。把多种可能缩到当前分支确知的类型，叫**类型收窄**。
 
@@ -87,6 +232,53 @@ SEED
 LEAF
 ```
 
+类也可以有类型参数。`History[str]()` 相当于 TS 的 `new History<string>()`，创建之后它的方法都按 `str` 检查：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/boxes.py" region="stack"
+```
+
+函数里要用到 `T` 的某个成员时，给它加**上界**。`T: Named` 相当于 TS 的 `T extends Named`。返回值写 `T`，不写 `Named`，调用方拿到的才是原来的 `Tool`，还能读 `timeout`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/boxes.py" region="bound"
+```
+
+传错时，两种约束各报各的：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/boxes.py" region="broken"
+```
+
+```text title="mypy 输出"
+examples/boxes.py:50: error: Argument 1 to "push" of "History" has incompatible type "int"; expected "str"  [arg-type]
+examples/boxes.py:51: error: Value of type variable "T" of "pick" cannot be "int"  [type-var]
+Found 2 errors in 1 file (checked 1 source file)
+```
+
+`[arg-type]` 是说这个位置的参数类型不对，`[type-var]` 是说推断出来的 `T` 不满足上界。
+
+很多库和项目要支持 3.12 之前的版本，用的是旧写法。类型参数先用 `TypeVar`、`ParamSpec` 创建成变量，再放进签名：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/old_typevar.py" region="source"
+```
+
+| 新写法 | 旧写法 |
+| --- | --- |
+| `def first[T](…)` | `T = TypeVar("T")`，签名里直接写 `T` |
+| `class History[T]` | `class History(Generic[T])` |
+| `[T: Named]` | `TypeVar("T", bound=Named)` |
+| `[**P]` | `P = ParamSpec("P")` |
+| `type Name = …` | `Name: TypeAlias = …` |
+| `str \| None` | `Optional[str]` |
+| `int \| str` | `Union[int, str]` |
+| `list[str]`、`dict[str, int]` | `List[str]`、`Dict[str, int]` |
+
+前五行的新写法要 Python 3.12，`|` 要 3.10，`list[str]` 要 3.9。旧写法里的名字都从 `typing` 导入，现在仍然能用。
+
+`Optional[str]` 容易看错。它只说明值可以是 `None`，不表示参数可以不传：`def f(title: Optional[str])` 调用时不传 `title`，照样报 `TypeError`。TS 的 `title?: string` 要写成 `title: str | None = None`，能不传是因为有默认值。
+
+读旧代码时要多看一步：`T` 是模块级变量，可以被许多函数共用，但每个函数里的 `T` 各算各的，互相没有关系。`TypeVar` 的第一个参数必须和变量名相同。写新代码用新写法，同一个函数里不要混用两种。
+
+### object、Any 和收窄
+
 `object` 类似 TS 的 `unknown`。它能接住任意普通对象，读取字符串专用方法前得先收窄。`Any` 类似 TS 的 `any`，会让检查器放行很多原本无法证明安全的操作，结果也容易继续传播为 `Any`。本节的起始代码故意用它留出迁移前后的差异。
 
 ```python file="../../../../lessons/stage-3/3-5-type-hints/examples/narrow.py" region="object"
@@ -100,6 +292,8 @@ uv run --locked python examples/narrow.py
 note
 （不是文本）
 ```
+
+`isinstance` 对应 TS 里的 `typeof` 和 `instanceof`。判断 `is None`、比较字面量也能收窄。注意 `bool` 是 `int` 的子类，`isinstance(True, int)` 为真；要排除布尔值，先判断 `bool`。
 
 检查被提取到一个返回 `bool` 的辅助函数时，调用方只知道它返回真或假。Python 3.13 起，`typing.TypeIs` 可以把这个判断承诺给检查器。例子中返回真时是 `str`，返回假时就只剩 `int`。被断言的类型必须与输入类型相容，函数也必须真的做对判断，否则两个分支的推断都可能失真。下面两条命令让 uv 为这个示例选择 Python 3.13 或更高版本。如果当前只有 Python 3.12，且环境无法安装新版本，可以跳过该示例，练习主体可在 3.12 上运行。
 
@@ -115,7 +309,65 @@ uv run --locked --python '>=3.13' mypy --python-version 3.13 examples/type_is.py
 CAT 8
 ```
 
-### 只读取元素时用 Sequence
+`TypeIs` 相当于 TS 的 `value is string`，两个分支都会收窄。更早的 `TypeGuard`（Python 3.10 起）只收窄返回真的分支，返回假时类型不变：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/guards.py" region="source"
+```
+
+```bash
+uv run --locked mypy --python-version 3.13 examples/guards.py
+```
+
+```text title="mypy 输出"
+examples/guards.py:17: note: Revealed type is "str"
+examples/guards.py:19: note: Revealed type is "int"
+examples/guards.py:21: note: Revealed type is "list[str]"
+examples/guards.py:23: note: Revealed type is "list[object]"
+Success: no issues found in 1 source file
+```
+
+`list[str]` 不是 `list[object]` 的子类型（原因在「型变」一小节），用不了 `TypeIs`，这里只能用 `TypeGuard`。其他情况优先用 `TypeIs`。
+
+`cast(类型, 值)` 相当于 TS 的 `as`：检查器从此相信这个类型，运行时什么都不做。能用真实的判断收窄时，不要用它。
+
+### 穷尽检查：漏掉一种情况时由检查器指出
+
+流式回复会产生几种事件，每种事件用一个固定的 `type` 区分。这就是 TS 里的可辨识联合，写法几乎一样：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/exhaustive.py" region="events"
+```
+
+比较 `event["type"]` 之后，mypy 能确定 `event` 是哪一种，也知道剩下哪几种没处理。全部处理完，剩下的类型是 `Never`，意思是「不可能有值」。`assert_never` 的参数类型就是 `Never`（两者都从 Python 3.11 起可用），相当于 TS 里常写的 `const rest: never = event`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/exhaustive.py" region="render"
+```
+
+<Figure
+  name="stage-3/3-5-type-hints/exhaustive-narrowing"
+  alt="左右两列对照。左列 render 处理了三种事件：进入函数时类型是 TextDelta | ToolStart | Finished，处理 text 后剩 ToolStart | Finished，处理 tool 后剩 Finished，处理 finish 后剩 Never，assert_never(event) 收到 Never，检查通过。右列 render_forgot 漏了 finish：处理 text 和 tool 之后还剩 Finished，assert_never(event) 收到 Finished，mypy 在这一行报错。"
+  caption="图 2　每处理一种事件，剩下的类型就少一个；assert_never 检查最后有没有剩"
+/>
+
+漏掉一种会怎样？下面用 `match` 写，它类似 `switch`，匹配到一个 `case` 就结束，不会接着执行下一个；`case _` 相当于 `default`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/exhaustive.py" region="forgot"
+```
+
+```text title="mypy 输出"
+examples/exhaustive.py:51: error: Argument 1 to "assert_never" has incompatible type "Finished"; expected "Never"  [arg-type]
+Found 1 error in 1 file (checked 1 source file)
+```
+
+报错里的 `"Finished"` 就是漏掉的那一种。不写 `assert_never`、直接用最后的 `return` 兜底，检查器就不会提醒：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/exhaustive.py" region="fallback"
+```
+
+它把结束事件显示成了 `[调用工具]`，mypy 对这个函数一条错误都没报。以后有人往 `StreamEvent` 里加第四种事件，用了 `assert_never` 的地方会全部标出来，用兜底的地方要靠人去找。
+
+运行时真的走到 `assert_never`（比如数据来自外部、没有校验），它会抛出 `AssertionError`。
+
+### 型变：外面包一层之后，谁能当谁用
 
 `str` 属于 `object`，但检查器不会把 `list[str]` 当成 `list[object]`。这叫**不变型**。要是允许代换，对方就能往你的字符串列表追加整数。下面故意写了这一行，Python 执行成功了，mypy 会报错。
 
@@ -132,19 +384,253 @@ cat
 ['cat', 42]
 ```
 
+```text title="mypy 输出"
+examples/variance.py:15: error: Argument 1 to "append_number" has incompatible type "list[str]"; expected "list[object]"  [arg-type]
+examples/variance.py:15: note: "list" is invariant -- see https://mypy.readthedocs.io/en/stable/common_issues.html#variance
+examples/variance.py:15: note: Consider using "Sequence" instead, which is covariant
+Found 1 error in 1 file (checked 1 source file)
+```
+
+TS 在这里放得更宽：`const mixed: (string | number)[] = texts` 能通过，之后 `mixed.push(42)` 照样把数字塞进字符串数组。带着 TS 的习惯写 Python，最常遇到的就是这条报错。
+
 `format_all` 只需要读元素，`Sequence[object]` 就够用。`Sequence[str]` 可以交给它，`list[str]` 和元组也都能按对应的序列接口来读。这叫**协变**。它只约束函数能通过这个类型做什么。同一个列表依然可以被其他持有引用的代码修改。
+
+函数参数的方向正好相反，叫**逆变**。`ToolEvent` 是 `Event` 的子类，看哪个回调能传给哪个入口：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/callbacks.py" region="source"
+```
+
+```text title="运行输出（节选）"
+会话 s1
+AttributeError: 'Event' object has no attribute 'tool'
+```
+
+```text title="mypy 输出"
+examples/callbacks.py:35: error: Argument 1 to "on_event" has incompatible type "Callable[[ToolEvent], None]"; expected "Callable[[Event], None]"  [arg-type]
+Found 1 error in 1 file (checked 1 source file)
+```
+
+- `on_tool_event(log_session)` 没问题：`log_session` 什么事件都会处理，拿到 `ToolEvent` 当然也会。
+- `on_event(log_tool)` 不行：`on_event` 会传来普通的 `Event`，`log_tool` 却要读 `tool`。
+
+<Figure
+  name="stage-3/3-5-type-hints/variance-directions"
+  alt="四行对照，箭头从 A 指向 B 表示需要 B 的地方可以传 A。第一行 ToolEvent 指向 Event，子类可以当父类用。第二行 Sequence[ToolEvent] 指向 Sequence[Event]，只能读，方向不变，叫协变。第三行 list[ToolEvent] 和 list[Event] 之间是虚线，能读也能写，两个方向都不行，叫不变。第四行箭头反过来，从 Callable[[Event], None] 指向 Callable[[ToolEvent], None]，什么事件都会处理的回调可以当只处理 ToolEvent 的用，叫逆变。"
+  caption="图 3　同一对父子类，放进只读容器、可写容器和回调参数之后，可以代替的方向"
+/>
+
+记住一句话就够判断：只往外拿的可以放宽，只往里收的可以收窄，又拿又收的不能换。TS 开了 `strictFunctionTypes` 时，用箭头函数类型写的回调也按这个规则检查；用方法简写声明的（`handle(e: Event): void`）仍然两个方向都放行。
+
+用新写法声明的 `class Box[T]` 不用自己标型变，检查器看 `T` 出现在返回值还是参数里就能推断。旧写法的 `TypeVar` 默认不变，要手写 `covariant=True` 或 `contravariant=True`，在库的源码里看到时就是这个意思。
+
+### overload 和 Self：返回类型跟着调用变
+
+同一个函数，返回类型由某个参数决定时，用 `@overload` 列出每种调用。写法和 TS 的函数重载一样，前面几条只有签名，最后一条是真正的实现：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/overloads.py" region="overload"
+```
+
+```text title="mypy 输出"
+examples/overloads.py:15: note: Revealed type is "str"
+examples/overloads.py:16: note: Revealed type is "list[str]"
+Success: no issues found in 1 source file
+```
+
+不写重载，两次调用得到的都是 `str | list[str]`，调用方每次都要自己收窄。实现的那条签名对外不可见：传一个普通的 `bool` 变量，两条重载都对不上，会报 `[call-overload]`。需要支持时，再加一条参数为 `bool`、返回 `str | list[str]` 的重载。返回类型不随参数变化时，直接写联合类型更清楚。
+
+另一种「跟着调用变」是方法返回 `self`。返回类型写 `Self`（Python 3.11 起），相当于 TS 的 `this` 类型：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/overloads.py" region="self"
+```
+
+`where` 定义在 `Query` 上，由 `PagedQuery` 调用时返回的就是 `PagedQuery`，后面还能接 `.limit(20)`。写成 `-> Query` 时，运行结果不变，mypy 会说 `Query` 没有 `limit`。
+
+### ParamSpec：装饰器包一层，签名不丢
+
+[3.3 的装饰器](../3-3-functions-decorators/)用 `@wraps` 保留了名字和运行时能读到的签名。检查器不看 `__wrapped__`，它只看装饰器自己的标注。把两种标注放在一起比较：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/typed_decorator.py" region="decorators"
+```
+
+`loose` 是 3.3 的写法，`timed` 是带参数的版本，返回类型 `Callable[[Callable[P, R]], Callable[P, R]]` 读作「接收一个函数，返回签名相同的函数」。分别装饰同一个函数：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/typed_decorator.py" region="usage"
+```
+
+```text title="mypy 输出"
+examples/typed_decorator.py:49: note: Revealed type is "def (*Any, **Any) -> Any"
+examples/typed_decorator.py:50: note: Revealed type is "def (text: str, *, scale: int =) -> int"
+Success: no issues found in 1 source file
+```
+
+被 `loose` 装饰之后，`count_loose` 成了「收什么都行、返回什么都行」，传错参数没人管。TS 不会这样：方法装饰器返回的函数必须能赋给原方法的类型，否则报 `TS1270`，类的成员始终保持原来的类型。Python 的装饰器返回什么类型，名字就变成什么类型，所以装饰器的标注写松了，所有被它装饰的函数一起失去检查。
+
+`**P` 代表一整份参数（个数、名字、是否只能按关键字传、有没有默认值），相当于 TS 里的 `A extends unknown[]` 加上 `(...args: A)`，还多了关键字参数。`P.args`、`P.kwargs` 必须成对出现在 `*args`、`**kwargs` 上。练习的第 3 步会写一个更小的 `traced`。
+
+包装函数要替原函数多填一个参数时，用 `Concatenate[str, P]` 表示「第一个参数是 `str`，后面跟着 `P`」，用法见[官方文档](https://docs.python.org/zh-cn/3/library/typing.html#typing.Concatenate)。
+
+### 只在检查时导入：循环导入和延迟求值
+
+两个模块互相用到对方的类型时，直接互相导入会失败：`ImportError: cannot import name 'Hub' from 'hub'`。TS 里写 `import type` 就能避开，Python 的做法是把这一行放进 `if TYPE_CHECKING:`。这个常量运行时是 `False`，检查器把它当成 `True`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/cycle/plugins.py" lines="3-14"
+```
+
+`hub.py` 照常 `from plugins import Plugin`，所以运行时只剩一个方向的导入。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/cycle/main.py" region="source"
+```
+
+```text title="运行输出"
+['搜索']
+读取标注失败： name 'Hub' is not defined
+```
+
+`"Hub"` 加了引号，叫**前向引用**。Python 3.13 及更早的版本在执行 `def` 时就计算标注，名字不存在会立刻报 `NameError`，引号让它只保存一段文本。从 Python 3.14 起，标注默认等到有人读取时才计算（[PEP 649](https://peps.python.org/pep-0649/)），不加引号也能定义。支持的最低版本是 3.12 的项目仍要加引号。
+
+许多项目在文件开头写 `from __future__ import annotations`。它让整个文件的标注都只存成文本，等于给每个标注加了引号，`Hub` 就不用单独加了。运行时读标注的库拿到的也是文本，要自己把名字找回来，所以下面说的代价一样存在。
+
+输出的第二行是代价：运行时并没有导入 `Hub`，读取标注的代码找不到它。FastAPI、Pydantic 都要在运行时读标注，给路由函数和模型字段用的类型不要放进 `if TYPE_CHECKING:`，延迟求值也救不了，读的时候名字还是不存在。
+
+### 第三方库没有类型时
+
+TS 项目里，库自带 `.d.ts`，或者另装 `@types/xxx`。Python 对应的是：
+
+| 情况 | TS | Python |
+| --- | --- | --- |
+| 库自带类型 | `package.json` 里的 `types` | 源码带标注，包里有一个空文件 `py.typed` |
+| 社区补的类型 | `@types/yaml` | `types-PyYAML` |
+| 自己补 | `.d.ts` | `.pyi`，叫存根 |
+
+`py.typed` 是库作者的声明：我的标注可以信。没有它，即使源码里写了标注，mypy 也不会用。三种报错对应三种处理：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/stubs/libs.py" region="source"
+```
+
+```text title="mypy 输出"
+examples/stubs/libs.py:5: error: Cannot find implementation or library stub for module named "no_such_lib"  [import-not-found]
+examples/stubs/libs.py:5: note: See https://mypy.readthedocs.io/en/stable/running_mypy.html#missing-imports
+examples/stubs/libs.py:6: error: Skipping analyzing "pytest_timeout": module is installed, but missing library stubs or py.typed marker  [import-untyped]
+examples/stubs/libs.py:7: error: Library stubs not installed for "yaml"  [import-untyped]
+examples/stubs/libs.py:7: note: Hint: "python3 -m pip install types-PyYAML"
+examples/stubs/libs.py:7: note: (or run "mypy --install-types" to install all missing stub packages)
+Found 3 errors in 1 file (checked 1 source file)
+```
+
+- `import-not-found`：没装这个库，或者名字写错了。
+- `Library stubs not installed`：社区有现成的存根，按提示的名字加成开发依赖，如 `uv add --dev types-PyYAML`。
+- `missing library stubs or py.typed marker`：没有现成的，自己写 `.pyi`，或者只对这个库放行（下一小节的配置里写 `ignore_missing_imports = true`）。
+
+存根只写签名，和源文件同名，放在它旁边。`pricing.py` 和 `billing.py` 的代码完全一样，都没有标注，区别是后者有一份存根：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/stubs/billing.pyi" title="examples/stubs/billing.pyi"
+```
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/stubs/use.py" region="source"
+```
+
+```text title="mypy 输出"
+examples/stubs/pricing.py:4: error: Function is missing a type annotation  [no-untyped-def]
+examples/stubs/use.py:9: error: Call to untyped function "price" in typed context  [no-untyped-call]
+examples/stubs/use.py:9: note: Revealed type is "Any"
+examples/stubs/use.py:10: note: Revealed type is "float"
+examples/stubs/use.py:11: error: Argument 1 to "price" has incompatible type "str"; expected "int"  [arg-type]
+Found 3 errors in 2 files (checked 1 source file)
+```
+
+没有存根的那个返回 `Any`，用到它的地方都不再检查；有存根的恢复了检查。存根和源码不会互相核对，源码改了签名，要记得改存根。
 
 ### 把检查器接进已有项目
 
-先选一个常改的模块，给对外签名补标注，然后在开发和 CI 里逐个模块扩大检查范围。有运行时输入的入口先用 `object` 接住，再收窄或校验。mypy 的 `--strict` 会启用一组选项，其中包括要求函数有标注。比如函数标成返回 `str`，直接返回一个 `Any` 值会得到 `[no-any-return]` 诊断。它仍接受显式写下来的 `Any`。本节判题还会检查这个缺口。可以在文件顶部用 `# mypy: warn_unreachable` 加上不可达代码的告警。
+先选一个常改的模块，给对外签名补标注，然后在开发和 CI 里逐个模块扩大检查范围。有运行时输入的入口先用 `object` 接住，再收窄或校验。
+
+`examples/adopt/` 是一个缩小的旧项目：`old_report.py` 一个标注都没有，`new_quota.py` 是新写的，用到了旧模块里的函数。
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/adopt/old_report.py"
+```
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/adopt/new_quota.py"
+```
+
+直接对全部代码打开 strict：
+
+```bash
+uv run --locked mypy --config-file examples/adopt/strict.toml examples/adopt
+```
+
+```text title="mypy 输出"
+examples/adopt/old_report.py:4: error: Function is missing a type annotation  [no-untyped-def]
+examples/adopt/old_report.py:8: error: Function is missing a type annotation  [no-untyped-def]
+examples/adopt/old_report.py:9: error: Unsupported operand types for + ("str" and "int")  [operator]
+examples/adopt/new_quota.py:7: error: Call to untyped function "total" in typed context  [no-untyped-call]
+examples/adopt/new_quota.py:11: error: Function is missing a type annotation  [no-untyped-def]
+Found 5 errors in 2 files (checked 2 source files)
+```
+
+别用默认配置来判断旧项目有没有问题。mypy 默认跳过没有标注的函数，里面的代码不检查。`default.toml` 里什么选项都没开：
+
+```bash
+uv run --locked mypy --config-file examples/adopt/default.toml examples/adopt
+uv run --locked mypy --config-file examples/adopt/default.toml --check-untyped-defs examples/adopt
+```
+
+```text title="mypy 输出"
+Success: no issues found in 2 source files
+examples/adopt/old_report.py:9: error: Unsupported operand types for + ("str" and "int")  [operator]
+Found 1 error in 1 file (checked 2 source files)
+```
+
+第一条命令说没有问题，第 9 行的错误其实还在。加上 `--check-untyped-defs`，没有标注的函数也会检查；`strict` 包含了这个选项。
+
+真实项目里打开 strict 会得到成百上千条，多数是「缺标注」。先让旧模块不必有标注，其他检查照旧，新模块仍按 strict。`[[tool.mypy.overrides]]` 就是按模块写的配置，可以写多段，`module` 支持 `"legacy.*"` 这样的通配。真实项目把它写进 `pyproject.toml`：
+
+```toml file="../../../../lessons/stage-3/3-5-type-hints/examples/adopt/gradual.toml"
+```
+
+```bash
+uv run --locked mypy --config-file examples/adopt/gradual.toml examples/adopt
+```
+
+```text title="mypy 输出"
+examples/adopt/old_report.py:9: error: Unsupported operand types for + ("str" and "int")  [operator]
+examples/adopt/new_quota.py:11: error: Function is missing a type annotation  [no-untyped-def]
+Found 2 errors in 2 files (checked 2 source files)
+```
+
+剩下的两条都该修。第一条是旧代码里真正的错误：字符串加整数，一调用就抛 `TypeError`。第二条是新模块漏了标注。配置里有三处容易写错：
+
+- 对旧模块写 `ignore_errors = true` 也能消掉报错，但第一条真正的错误会一起消失。优先只关「缺标注」这类选项。
+- `no-untyped-call` 报在**调用方**（`new_quota.py` 第 7 行），只放宽 `old_report` 消不掉它，要用 `untyped_calls_exclude` 写明哪些模块允许没有标注。
+- `strict` 只能写在 `[tool.mypy]` 里。在某一段 overrides 里写 `strict = true`，会对全部模块打开；写 `strict = false` 没有作用。两种都不报错。
+
+旧模块补完标注，就从 `module` 列表里删掉它。列表只减不增，就是迁移的进度。
+
+mypy 的 `--strict` 会启用一组选项，其中包括要求函数有标注。比如函数标成返回 `str`，直接返回一个 `Any` 值会得到 `[no-any-return]` 诊断。它仍接受显式写下来的 `Any`。本节判题还会检查这个缺口。可以在文件顶部用 `# mypy: warn_unreachable` 加上不可达代码的告警。
 
 - **mypy** 是本项目在 CI 用的检查器。已有代码可按模块逐步开启更严格的规则。[mypy 迁移指南](https://mypy.readthedocs.io/en/stable/existing_code.html)
 - **Pyright** 是微软的静态检查器，也用于编辑器里的类型反馈。已有 Pyright 配置的团队可以沿用它，并让 CI 使用同样的规则。[Pyright 官方仓库](https://github.com/microsoft/pyright)
 - **ty** 是 Astral 的静态检查器，也提供语言服务器。评估切换时，可以用同一批有意写错的调用比较诊断，再决定 CI 是否一起切换。[ty 官方文档](https://docs.astral.sh/ty/)
 
+### TS 里会的，在 Python 怎么写
+
+| TS | Python | 差别 |
+| --- | --- | --- |
+| `interface`、对象类型 | `Protocol`、`TypedDict` | 普通类按继承匹配 |
+| `'a' \| 'b'` | `Literal["a", "b"]` | |
+| `unknown`、`any` | `object`、`Any` | |
+| `never` | `Never`、`assert_never` | |
+| `value is string` | `TypeIs[str]` | 3.13 起 |
+| `T extends Named` | `[T: Named]` | 3.12 起 |
+| `T[]` | `list[T]` | 不变，只读用 `Sequence[T]` |
+| `as` | `cast` | 运行时都不检查 |
+| `this` 类型 | `Self` | 3.11 起 |
+| `import type` | `if TYPE_CHECKING:` | 运行时名字不存在 |
+
+TS 的条件类型、映射类型在 Python 里没有对应的写法，需要按输入算出新类型时，通常改用 `overload`，或者重新设计接口。
+
 ## 动手写
 
-在仓库根目录执行这两条命令，拿到 `workspace/3.5/registry.py` 并确认起始结果。
+在仓库根目录执行这两条命令，拿到 `workspace/3.5/registry.py` 和 `workspace/3.5/outcomes.py`，并确认起始结果。`outcomes.py` 已经写好，只在第 4 步临时改一下看效果。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.5" />
 
@@ -196,12 +682,68 @@ uv run --locked --project lessons/stage-3/3-5-type-hints mypy --config-file less
 
 回到 [3.3 的装饰器](../3-3-functions-decorators/)：`@wraps` 保留名字等运行时信息，`Callable[..., Any]` 却把检查器要用的签名放宽了。这里用 `**P` 声明参数规格（`ParamSpec`），用 `R` 表示返回类型。一个类型参数记下位置参数、关键字参数及省略规则，另一个记下结果。
 
-用下面的代码替换 `traced`，并从 `typing` 的导入中去掉 `Any`，保留 `Protocol`。前面已有 `Callable` 和 `wraps` 的导入。里层的 `P.args` 和 `P.kwargs` 配对出现，用来把两类参数继续转发。`@wraps(func)` 保留函数名和文档字符串，也让 `inspect.signature` 能读到原函数的签名。
+用下面的代码替换 `traced`。前面已有 `Callable` 和 `wraps` 的导入。里层的 `P.args` 和 `P.kwargs` 配对出现，用来把两类参数继续转发。`@wraps(func)` 保留函数名和文档字符串，也让 `inspect.signature` 能读到原函数的签名。
 
-```python file="../../../../lessons/stage-3/3-5-type-hints/solution/registry.py" region="traced"
+```python file="../../../../lessons/stage-3/3-5-type-hints/examples/steps/step3/registry.py" region="traced"
 ```
 
-再判一次题，应满足 **8 条**。新增的两条分别检查 mypy 能否在包装后识别原函数的参数和返回类型，以及整个注册表是否通过严格检查。运行时的函数名、文档字符串和签名由已有的包装行为用例检查。
+再判一次题，应满足 **7 条**。新增的一条检查 mypy 能否在包装后识别原函数的参数和返回类型。运行时的函数名、文档字符串和签名由已有的包装行为用例检查。
+
+### 第 4 步：标出每种结果，漏掉一种就报错
+
+`call` 找不到工具时抛 `KeyError`。`attempt` 换了一种做法：把结果放进返回值，由 `describe` 变成一句话。结果有哪几种，写在 `outcomes.py` 里：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/solution/outcomes.py"
+```
+
+起始代码的 `describe` 只判断了 `"done"`，剩下的都当成 `"missing"`，参数又是 `Any`，以后多出一种结果，没有人会提醒你。
+
+先改 `registry.py` 开头的导入。去掉 `Any`，加上 `assert_never` 和 `Outcome`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/solution/registry.py" lines="3-7"
+```
+
+用下面的代码替换 `describe`：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/solution/registry.py" region="describe"
+```
+
+再替换 `ToolRegistry.attempt`，缩进四个空格放在类里。函数体没有变，只换了签名。返回类型是 `Outcome`，两个 `return` 后面的字典会逐个键检查：
+
+```python file="../../../../lessons/stage-3/3-5-type-hints/solution/registry.py" region="attempt"
+```
+
+再判一次题，应满足 **9 条**。新增的两条分别检查结果有没有处理全，以及整个注册表是否通过严格检查。判题检查前一条时，会往 `Outcome` 里临时加第三种结果，看 mypy 会不会指出来。
+
+自己也试一次。在 `workspace/3.5/outcomes.py` 里加一个 `Timeout`，并写进 `Outcome`：
+
+```text title="outcomes.py（临时改动）"
+class Timeout(TypedDict):
+    status: Literal["timeout"]
+    seconds: float
+
+
+type Outcome = Done | Missing | Timeout
+```
+
+再运行上面那条单独检查注册表的命令：
+
+```text title="mypy 输出"
+workspace/3.5/registry.py:45: error: Argument 1 to "assert_never" has incompatible type "Timeout"; expected "Never"  [arg-type]
+Found 1 error in 1 file (checked 1 source file)
+```
+
+mypy 指出的就是要补分支的地方，行号取决于你的代码。看完把 `outcomes.py` 改回去。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 四条运行行为 | 4 / 9 |
+| 第 1 步 | 注册和调用的类型 | 5 / 9 |
+| 第 2 步 | 注册装饰器保留签名 | 6 / 9 |
+| 第 3 步 | `traced` 保留签名 | 7 / 9 |
+| 第 4 步 | 结果处理全；整个文件通过 strict | 9 / 9 |
+
+### 看自己代码的运行效果
 
 <Command step={3} title="运行自己的代码" command="pnpm lesson demo 3.5 --mine" />
 
@@ -220,31 +762,39 @@ uv run --locked --project lessons/stage-3/3-5-type-hints mypy --config-file less
 ③ mypy 检查 traced 的合法调用与错参调用
 static_calls.py:6: error: Argument "scale" has incompatible type "str"; expected "int"  [arg-type]
 Found 1 error in 1 file (checked 1 source file)
+
+④ attempt 把结果放进返回值，describe 变成一句话
+    {'status': 'done', 'text': '[cat]'} -> [cat]
+    {'status': 'missing', 'name': 'nope'} -> 没有名为 nope 的工具
 ```
 
 前两幕执行真实调用。第一幕最后一行来自直接调用 `surround`，它可以接收 `left`。第三幕把一对调用交给 mypy。第 5 行传 `scale=2` 正常，第 6 行传 `scale='2'` 才会被标记。起始代码的第三幕会显示 `Success: no issues found in 1 source file`，正是这节要解决的漏报。
 
 ## 常见错误
 
-### 调用者把文本传给只接收整数的工具，mypy 没提示
+<Callout type="warning" title="调用者把文本传给只接收整数的工具，mypy 没提示">
+  `register` 的工具参数是 `Any`，检查器失去了约束。用 `Tool` 描述注册表会用到的签名。这里只传一个位置字符串，所以工具额外要求另一项必填参数也不行。
+</Callout>
 
-`register` 的工具参数是 `Any`，检查器失去了约束。用 `Tool` 描述注册表会用到的签名。这里只传一个位置字符串，所以工具额外要求另一项必填参数也不行。
+<Callout type="warning" title="合法的关键字参数在注册后变成了「多余参数」">
+  把 `registered` 的结果标成 `Callable[[Tool], Tool]` 会抹掉工具自己的签名。保留 `T` 这层关系，让装饰器接受哪个兼容工具，就返回哪个类型。
+</Callout>
 
-### 合法的关键字参数在注册后变成了「多余参数」
+<Callout type="warning" title="包装后写错关键字或接错返回类型，mypy 不报错">
+  `Callable[..., Any]` 会放宽参数和返回值的约束。即使用了 `@wraps`，检查器也需要看到 `Callable[P, R]` 在包装前后成对出现。
+</Callout>
 
-把 `registered` 的结果标成 `Callable[[Tool], Tool]` 会抹掉工具自己的签名。保留 `T` 这层关系，让装饰器接受哪个兼容工具，就返回哪个类型。
+<Callout type="warning" title="新增了一种结果，程序把它当成原来的某一种，mypy 没提示">
+  `describe` 最后用 `return` 或 `else` 兜底，新增的结果也落进了这里。逐种判断 `status`，最后写 `assert_never(outcome)`，剩下没处理的类型会让这一行报错。
+</Callout>
 
-### 包装后写错关键字或接错返回类型，mypy 不报错
+<Callout type="warning" title="类型都写上了，判题还是指出有忽略指令">
+  `cast`、`# type: ignore`、`@no_type_check` 和 `.pyi` 存根能让检查器不再报错，实际数据仍然是原来的对象。修签名中的关系，或者先用真实的运行时检查收窄。判题会检查这些绕过手段。
+</Callout>
 
-`Callable[..., Any]` 会放宽参数和返回值的约束。即使用了 `@wraps`，检查器也需要看到 `Callable[P, R]` 在包装前后成对出现。
-
-### 类型都写上了，判题还是指出有忽略指令
-
-`cast` 和 `# type: ignore` 能让检查器相信某个结论，实际数据仍然是原来的对象。修签名中的关系，或者先用真实的运行时检查收窄。判题会检查这些绕过手段。
-
-### 接收字符串列表时报「需要 list[object]」
-
-`list[object]` 允许调用者写入任意对象，`list[str]` 承受不了这个写入承诺。跑 `examples/variance.py` 就能看到整数进入了字符串列表。如果调用者只读，用 `Sequence[object]` 描述它需要的接口。
+<Callout type="warning" title="接收字符串列表时报「需要 list[object]」">
+  `list[object]` 允许调用者写入任意对象，`list[str]` 承受不了这个写入承诺。跑 `examples/variance.py` 就能看到整数进入了字符串列表。如果调用者只读，用 `Sequence[object]` 描述它需要的接口。
+</Callout>
 
 ## 自测题
 
@@ -289,6 +839,22 @@ Found 1 error in 1 file (checked 1 source file)
 />
 
 <Quiz
+  type="single"
+  question="`class Draft` 和 `class Session` 都只有一个属性 `title: str`，没有继承关系。`def rename(session: Session) -> None` 收到一个 Draft 实例。运行时和 mypy 各是什么结果？"
+  options={['运行时抛出 TypeError，mypy 也报错', '运行正常，mypy 也通过，因为两个类的成员相同', '运行时抛出 TypeError，mypy 通过', '运行正常，mypy 报错，因为 Draft 没有继承 Session']}
+  answer={4}
+  explanation="Python 的普通类是名义类型，检查器看继承关系；运行时没人检查标注，能读写 title 就能跑。第二项是 TS 的行为：TS 的 class 没有 private、protected 成员时也按结构比较。想在 Python 里按成员匹配，要把参数标成 Protocol。"
+/>
+
+<Quiz
+  type="single"
+  question="`ToolEvent` 是 `Event` 的子类。入口签名是 `def on_event(handler: Callable[[Event], None])`。哪个函数传进去，mypy 会报错？"
+  options={['参数标成 Event 的函数', '参数标成 ToolEvent 的函数，它会读 event.tool', '参数标成 object 的函数，它只打印收到的值', '参数标成 Event | None 的函数']}
+  answer={2}
+  explanation="入口会传来普通的 Event，只会处理 ToolEvent 的函数接不住。参数方向是反的：能接收更宽类型的函数（object、Event | None）都可以用。最容易想错的是觉得子类可以当父类用，所以 ToolEvent 版本更合适。"
+/>
+
+<Quiz
   type="multi"
   question="一个旧模块的调用参数来自外部 JSON。给它逐步引入检查时，哪些做法可以保留对输入的真实验证？"
   options={['用 object 接住值，再用 isinstance 等检查收窄', '只加 TypedDict 标注，直接读取外部字段', '对需要的字段做运行时校验，再传给已标注的工具', '用 cast 告诉 mypy 输入符合要求，立即按该类型使用']}
@@ -298,7 +864,7 @@ Found 1 error in 1 file (checked 1 source file)
 
 ## 练习
 
-在 `workspace/3.5/registry.py` 按「动手写」完成类型标注，保留注册、按名调用、缓存和包装行为。判题检查以下 8 条要求。
+在 `workspace/3.5/registry.py` 按「动手写」完成类型标注，保留注册、按名调用、缓存和包装行为。判题检查以下 9 条要求。
 
 - 按名字调用已注册的工具，找不到名字时抛出 KeyError
 - 结果按工具名和输入分别缓存，同名工具替换后只清除它的旧结果
@@ -307,6 +873,7 @@ Found 1 error in 1 file (checked 1 source file)
 - 类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名
 - 注册装饰器只接受兼容的工具，并保留原函数的完整签名
 - traced 保留原函数的位置参数、关键字参数和返回类型
+- attempt 和 describe 标出每种结果，新增一种却没处理时 mypy 会报错
 - 注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.5" />
@@ -315,16 +882,36 @@ Found 1 error in 1 file (checked 1 source file)
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.5" />
 
+做完后还有三个选做题，不判题：
+
+1. 给 `ToolRegistry` 加一个 `find` 方法。`find("upper")` 返回 `Tool | None`；`find("upper", default)` 找不到时返回 `default`，返回类型是 `Tool`。用 `@overload` 写两条签名，再用 `reveal_type` 看两种调用的结果。
+2. 把缓存提成一个泛型类 `class Memo[K, V]`，有 `get_or_run(key: K, run: Callable[[], V]) -> V` 和按条件删除的方法，注册表用 `Memo[tuple[str, str], str]`。空字符串的结果也要能命中缓存。改完再判一次题。
+3. 从你自己的 Python 代码，或 `examples/adopt/` 里挑一个没有标注的模块：先只放宽「缺标注」跑出真正的错误，修完再补标注，最后把它从 `overrides` 里删掉。
+
 ## 小结
 
 - mypy 在执行前检查调用。外部数据进入程序时，需要实际运行的校验。
-- `Protocol` 给一组实现规定共同的调用方式。泛型可以把输入的具体类型传到返回值。
+- 普通类按继承关系匹配，`Protocol` 按成员匹配，等于 TS 的 `interface`。
+- 泛型把输入的具体类型传到返回值。3.12 起写 `def f[T]`、`class Box[T]`，旧代码里是 `TypeVar` 和 `Generic`。
+- 收窄之后没有剩下的类型就是 `Never`，用 `assert_never` 收尾，新增一种情况时检查器会指出漏掉的地方。
+- `list[str]` 不能当 `list[object]` 用，只读时用 `Sequence`；回调的参数方向相反，能收得更宽的才能代替。
 - `ParamSpec` 保留参数的类型、顺序和传参方式。搭配表示返回类型的类型参数，包装前后能遵守同一份调用规则。
+- 旧模块用 `[[tool.mypy.overrides]]` 只放宽「缺标注」，新代码保持 strict。
 - 判题同时检查合法调用和错参诊断，也执行运行用例确认原有行为。
 
 ## 延伸阅读
 
-- [Python typing：标注、泛型、Protocol、TypedDict 和 TypeIs](https://docs.python.org/3/library/typing.html)
-- [mypy：泛型与装饰器](https://mypy.readthedocs.io/en/stable/generics.html)
-- [mypy：结构化类型与可调用协议](https://mypy.readthedocs.io/en/stable/protocols.html)
-- [mypy：strict 模式的命令行选项](https://mypy.readthedocs.io/en/stable/command_line.html#cmdoption-mypy-strict)
+<ReadingList
+  links={[
+    { title: 'Python 文档：typing', href: 'https://docs.python.org/zh-cn/3/library/typing.html' },
+    { title: 'Python 类型系统规范', href: 'https://typing.python.org/en/latest/spec/' },
+    { title: 'mypy：Protocol 与结构化子类型', href: 'https://mypy.readthedocs.io/en/stable/protocols.html' },
+    { title: 'mypy：泛型、型变与装饰器', href: 'https://mypy.readthedocs.io/en/stable/generics.html' },
+    { title: 'mypy：Literal 与穷尽检查', href: 'https://mypy.readthedocs.io/en/stable/literal_types.html#exhaustiveness-checking' },
+    { title: 'mypy：配置文件与按模块配置', href: 'https://mypy.readthedocs.io/en/stable/config_file.html' },
+    { title: 'mypy：strict 模式的命令行选项', href: 'https://mypy.readthedocs.io/en/stable/command_line.html#cmdoption-mypy-strict' },
+    { title: 'mypy：导入报错和没有类型的库', href: 'https://mypy.readthedocs.io/en/stable/running_mypy.html#missing-imports' },
+    { title: 'PEP 649：标注的延迟求值', href: 'https://peps.python.org/pep-0649/' },
+    { title: 'TypeScript 手册：类型兼容性', href: 'https://www.typescriptlang.org/docs/handbook/type-compatibility.html' },
+  ]}
+/>

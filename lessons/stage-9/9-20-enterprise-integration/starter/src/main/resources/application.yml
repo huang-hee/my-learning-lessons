@@ -1,0 +1,85 @@
+spring:
+  main:
+    banner-mode: off
+  application:
+    name: bridge
+  threads:
+    virtual:
+      # 每个请求一个虚拟线程，等身份提供方、等数据库都不占住别人
+      enabled: true
+  lifecycle:
+    # 停机时最多等正在处理的请求这么久
+    timeout-per-shutdown-phase: 10s
+  jackson:
+    deserialization:
+      # {"a":1} 后面还跟着别的内容，也算格式不对
+      fail-on-trailing-tokens: true
+      # 类型要对得上：枚举不收数字，整数不收小数
+      fail-on-numbers-for-enums: true
+      accept-float-as-int: false
+    mapper:
+      # 整数也不收 "3" 这样的字符串
+      allow-coercion-of-scalars: false
+  # 数据库的地址从环境变量来：
+  # SPRING_DATASOURCE_URL、SPRING_DATASOURCE_USERNAME、SPRING_DATASOURCE_PASSWORD
+  datasource:
+    hikari:
+      maximum-pool-size: 10
+      connection-timeout: 3000
+
+server:
+  # 只收本机来的连接；部署时用环境变量 SERVER_ADDRESS 改
+  address: 127.0.0.1
+  servlet:
+    session:
+      timeout: 30m
+      cookie:
+        # 同一台电脑上不同端口的服务共用 Cookie，起个不会撞的名字
+        name: BRIDGE_SESSION
+        # 从别的网站发来的 POST 不带这个 Cookie
+        same-site: lax
+
+logging:
+  level:
+    root: warn
+    com.mll.bridge: info
+    org.springframework.boot.web.embedded.tomcat: info
+    # 数据库比 Flyway 新时它会提醒，不影响使用
+    org.flywaydb: error
+  pattern:
+    # 日志的每一行都带上请求编号
+    correlation: '[%X{requestId:-}] '
+
+bridge:
+  # 申请提交以后，多久没人处理就过期
+  approval-ttl: 48h
+  # 启动后自动发送、处理回调、清理过期的申请；测试里关掉，自己一步一步调用
+  workers: true
+  # 公司的身份提供方
+  idp:
+    issuer: ${IDP_ISSUER:http://127.0.0.1:9400}
+    client-id: workbench
+    client-secret: ${IDP_CLIENT_SECRET:}
+  # 企业审批系统，我们调用它
+  enterprise:
+    base-url: ${ENTERPRISE_BASE_URL:http://127.0.0.1:9500}
+    api-key: ${ENTERPRISE_API_KEY:}
+    # 一次调用从发出到读完响应，最多等多久
+    timeout: 2s
+    # 对方处理了却没办成，或者发到一半进程退出，一张单满几次就进死信。
+    # 熔断以后的探测不算，所以一直只有这一张单时，等的是 give-up-after
+    max-failures: 4
+    # 对方一直办不了时不计次数，决定以后过了这么久才放弃
+    give-up-after: 24h
+    # 第一次重试前等多久，之后每次加倍，最多加到 breaker-open
+    retry-delay: 1s
+    # 连着失败几次就断开，断开以后隔多久再试一次
+    breaker-failures: 3
+    breaker-open: 10s
+    # 对方不认密钥，或者用 Retry-After 要求等一会儿：一次最多停多久
+    max-pause: 10m
+  # 企业审批系统回调我们
+  webhook:
+    secret: ${WEBHOOK_SECRET:}
+    # 请求头里的时间和现在最多差多久
+    window: 5m

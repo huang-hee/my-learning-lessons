@@ -10,8 +10,8 @@ export interface View {
 export interface Saved {
   account: string;
   runId: string;
-  through: number;
-  entries: readonly string[];
+  lastSeq: number;
+  rows: readonly string[];
 }
 export interface Source {
   kbId: string;
@@ -44,19 +44,15 @@ export function restore(view: View, saved?: Saved): Plan {
   const snapshot =
     saved?.account === view.account && saved.runId === view.runId ? saved : undefined;
   return {
-    rows: [...(snapshot?.entries ?? [])],
-    events: `/v1/runs/${view.runId}/events?after=${snapshot?.through ?? 0}`,
+    rows: [...(snapshot?.rows ?? [])],
+    events: `/v1/runs/${view.runId}/events?after=${snapshot?.lastSeq ?? 0}`,
   };
 }
 // endregion rule2
 
 // region rule3
 export function accepts(current: View, origin: View): boolean {
-  return (
-    current.account === origin.account &&
-    current.runId === origin.runId &&
-    current.visit === origin.visit
-  );
+  return current.runId === origin.runId;
 }
 // endregion rule3
 

@@ -2,6 +2,7 @@
 // 失败说明按「说明 / 期望 / 实际」三段写，判题命令会把它们分开显示。
 import { once } from 'node:events';
 import { connect } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { onTestFinished } from 'vitest';
 import WebSocket from 'ws';
 import { KEY_A, type Gateway } from './gateway.ts';
@@ -67,10 +68,11 @@ export async function http(
     text = await response.text();
   } catch (error) {
     const timedOut = (error as Error).name === 'TimeoutError';
+    if (!timedOut) await gateway.crash.throwIfExited();
     fail(
       timedOut
         ? `网关 ${timeoutMs / 1000} 秒没有回应 HTTP 请求：主线程可能被占住了（比如某个循环一直没有前进）`
-        : '发 HTTP 请求时和网关的连接出错了：网关可能已经退出',
+        : '发 HTTP 请求时网关断开了连接，网关还在运行',
       `${method} ${path} 收到响应`,
       timedOut
         ? `${timeoutMs / 1000} 秒内没有响应${gatewayNotes(gateway)}`
@@ -134,7 +136,8 @@ export interface RawResponse {
 
 /**
  * 一条原始的 TCP 连接，请求可以分几次发：检查「请求还没发完时网关怎么处理」。
- * response() 等到一个完整的响应；连接被关掉、或者等满 timeoutMs 还没有时，返回一句说明
+ * response() 等到一个完整的响应；连接被关掉、或者等满 timeoutMs 还没有时，返回一句说明。
+ * waitClosed() 等网关关掉这条连接（测试这一侧不主动关）；到时间还开着时返回 false
  */
 export async function rawConnection(gateway: Gateway) {
   const { hostname, port } = new URL(gateway.url);
@@ -144,6 +147,7 @@ export async function rawConnection(gateway: Gateway) {
   onTestFinished(() => void socket.destroy());
   let received = Buffer.alloc(0);
   let closed = false;
+  const closing = new Promise<void>((resolveClosed) => socket.once('close', () => resolveClosed()));
   const listeners = new Set<() => void>();
   const notify = () => {
     for (const listener of [...listeners]) listener();
@@ -159,6 +163,12 @@ export async function rawConnection(gateway: Gateway) {
   return {
     send(text: string): void {
       socket.write(text);
+    },
+    waitClosed(timeoutMs = WAIT_MS): Promise<boolean> {
+      return Promise.race([closing.then(() => true), sleep(timeoutMs).then(() => false)]);
+    },
+    destroy(): void {
+      socket.destroy();
     },
     response(timeoutMs = WAIT_MS): Promise<RawResponse | string> {
       return new Promise((resolveResponse) => {
@@ -284,7 +294,11 @@ export function handshake(
         resolveResult({ ok: false, status: res.statusCode ?? 0, body });
       });
     });
-    ws.once('error', (error) => reject(new Failure(`握手时连接出错：${error.message}`)));
+    ws.once('error', (error) => {
+      gateway.crash
+        .throwIfExited()
+        .then(() => reject(new Failure(`握手时连接出错：${error.message}`)), reject);
+    });
   });
 }
 // endregion 握手
@@ -401,11 +415,13 @@ export class Client {
           }
           if (this.#closeInfo !== null) {
             done();
-            reject(
-              new Failure(
-                `等待的时候连接被关闭了\n期望：${what}\n实际：关闭码 ${this.#closeInfo.code}${this.#closeInfo.reason === '' ? '' : `（${this.#closeInfo.reason}）`}，之前收到：${this.recent()}`,
-              ),
+            const { code, reason } = this.#closeInfo;
+            const closed = new Failure(
+              `等待的时候连接被关闭了\n期望：${what}\n实际：关闭码 ${code}${reason === '' ? '' : `（${reason}）`}，之前收到：${this.recent()}`,
             );
+            // 1006 是连接没有正常关闭就断了，多半是网关退出了
+            if (code !== 1006) reject(closed);
+            else this.#gateway.crash.throwIfExited().then(() => reject(closed), reject);
           }
         } catch (error) {
           done();

@@ -1,0 +1,204 @@
+{
+  "cases": [
+    {
+      "mistake": "日志里的函数名全是 wrapper，help() 看不到说明",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": [
+            "        @wraps(func)",
+            "        def wrapper(*args: Any, **kwargs: Any) -> Any:",
+            "            start = clock()"
+          ],
+          "replace": "        def wrapper(*args: Any, **kwargs: Any) -> Any:\n            start = clock()"
+        },
+        {
+          "file": "decorators.py",
+          "find": [
+            "        @wraps(func)",
+            "        def wrapper(*args: Any, **kwargs: Any) -> Any:",
+            "            attempt = 1  # 每次调用从 1 开始数：放在 wrapper 里，调用之间互不影响"
+          ],
+          "replace": "        def wrapper(*args: Any, **kwargs: Any) -> Any:\n            attempt = 1  # 每次调用从 1 开始数：放在 wrapper 里，调用之间互不影响"
+        }
+      ],
+      "fails": [
+        "装饰后的函数保留原函数的名字、说明和签名，__wrapped__ 指向原函数",
+        "make_model_caller：每次调用只上报一次耗时，包含全部重试和等待"
+      ]
+    },
+    {
+      "mistake": "第一次调用会重试，第二次调用一失败就直接抛出",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": [
+            "        @wraps(func)",
+            "        def wrapper(*args: Any, **kwargs: Any) -> Any:",
+            "            attempt = 1  # 每次调用从 1 开始数：放在 wrapper 里，调用之间互不影响"
+          ],
+          "replace": "        attempt = 1\n\n        @wraps(func)\n        def wrapper(*args: Any, **kwargs: Any) -> Any:\n            nonlocal attempt"
+        }
+      ],
+      "fails": ["每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响"]
+    },
+    {
+      "mistake": "@retry 那一行报 TypeError: retry() takes 0 positional arguments",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "    @retry(times=3, on=(ConnectionError,), delays=(0.5, 1.0), sleep=sleep)",
+          "replace": "    @retry"
+        }
+      ],
+      "fails": ["make_model_caller：每次调用只上报一次耗时，包含全部重试和等待"]
+    },
+    {
+      "mistake": "按了 Ctrl+C，程序还在一遍遍重试",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "                except on as error:",
+          "replace": "                except BaseException as error:"
+        }
+      ],
+      "fails": ["不在 on 里的异常（包括 KeyboardInterrupt）不重试，立即原样抛出"]
+    },
+    {
+      "mistake": "监控上每次请求都很快，用户却等了好几秒",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": [
+            "    @timed(report, clock=clock)",
+            "    @retry(times=3, on=(ConnectionError,), delays=(0.5, 1.0), sleep=sleep)"
+          ],
+          "replace": "    @retry(times=3, on=(ConnectionError,), delays=(0.5, 1.0), sleep=sleep)\n    @timed(report, clock=clock)"
+        }
+      ],
+      "fails": ["make_model_caller：每次调用只上报一次耗时，包含全部重试和等待"]
+    },
+    {
+      "shortcut": "附注里的次数写成固定的 3",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "f\"retry：共尝试 {times} 次\"",
+          "replace": "\"retry：共尝试 3 次\""
+        }
+      ],
+      "fails": ["次数用完后抛出最后一次的异常，附注里写明共尝试了几次"]
+    },
+    {
+      "shortcut": "make_model_caller 不重试，只调用一次",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "    @retry(times=3, on=(ConnectionError,), delays=(0.5, 1.0), sleep=sleep)\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["make_model_caller：每次调用只上报一次耗时，包含全部重试和等待"]
+    },
+    {
+      "shortcut": "不等待，失败了马上再试",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": [
+            "                if delays:",
+            "                    sleep(delays[min(attempt, len(delays)) - 1])\n"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["retry 遇到 on 里的异常（含子类）时用传入的 sleep 按 delays 等待再重试，成功就返回"]
+    },
+    {
+      "shortcut": "直接用真实时钟，不用传入的 clock",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "            start = clock()",
+          "replace": "            start = time.perf_counter()"
+        },
+        {
+          "file": "decorators.py",
+          "find": "clock() - start)",
+          "replace": "time.perf_counter() - start)"
+        }
+      ],
+      "fails": ["timed 用传入的 clock 计时，把函数名和耗时交给 report，函数出错时也上报"]
+    },
+    {
+      "shortcut": "次数记在全局变量里，每次调用开头重置",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "# region retry\n",
+          "replace": "attempt = 1\n\n\n# region retry\n"
+        },
+        {
+          "file": "decorators.py",
+          "find": "            attempt = 1  # 每次调用从 1 开始数：放在 wrapper 里，调用之间互不影响",
+          "replace": "            global attempt\n            attempt = 1"
+        }
+      ],
+      "fails": ["每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响"]
+    },
+    {
+      "shortcut": "次数记在最外层，每次调用开头重置",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "        raise ValueError(f\"times 至少是 1，传入的是 {times}\")\n",
+          "replace": "        raise ValueError(f\"times 至少是 1，传入的是 {times}\")\n    attempt = 1\n"
+        },
+        {
+          "file": "decorators.py",
+          "find": "            attempt = 1  # 每次调用从 1 开始数：放在 wrapper 里，调用之间互不影响",
+          "replace": "            nonlocal attempt\n            attempt = 1"
+        }
+      ],
+      "fails": ["每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响"]
+    },
+    {
+      "shortcut": "次数记在 decorate 里，每次调用开头重置",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "        @wraps(func)\n        def wrapper(*args: Any, **kwargs: Any) -> Any:\n            attempt = 1  # 每次调用从 1 开始数：放在 wrapper 里，调用之间互不影响",
+          "replace": "        attempt = 1\n\n        @wraps(func)\n        def wrapper(*args: Any, **kwargs: Any) -> Any:\n            nonlocal attempt\n            attempt = 1"
+        }
+      ],
+      "fails": ["每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响"]
+    },
+    {
+      "shortcut": "每次调用结束时才重置次数",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "        @wraps(func)\n        def wrapper(*args: Any, **kwargs: Any) -> Any:\n            attempt = 1  # 每次调用从 1 开始数：放在 wrapper 里，调用之间互不影响",
+          "replace": "        attempt = 1\n\n        @wraps(func)\n        def wrapper(*args: Any, **kwargs: Any) -> Any:\n            nonlocal attempt"
+        },
+        {
+          "file": "decorators.py",
+          "find": "                    return func(*args, **kwargs)\n                except on as error:\n                    if attempt >= times:\n",
+          "replace": "                    result = func(*args, **kwargs)\n                    attempt = 1\n                    return result\n                except on as error:\n                    if attempt >= times:\n                        attempt = 1\n"
+        }
+      ],
+      "fails": ["每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响"]
+    },
+    {
+      "shortcut": "次数用完也不停，一直重试",
+      "edits": [
+        {
+          "file": "decorators.py",
+          "find": "                    if attempt >= times:",
+          "replace": "                    if False:"
+        }
+      ],
+      "fails": ["次数用完后抛出最后一次的异常，附注里写明共尝试了几次"]
+    }
+  ]
+}

@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { ApiError, createApi } from './api';
 import { AgentProjects } from './AgentProjects';
 import { EnterpriseConnector } from './EnterpriseConnector';
+import { ErrorBoundary } from './ErrorBoundary';
 import { KnowledgeView } from './KnowledgeView';
 import { ProjectPicker } from './ProjectPicker';
 import { formatTime, RunView, statusLabel } from './RunView';
@@ -15,7 +16,7 @@ import backIcon from './assets/back.svg';
 import sidebarFileIcon from './assets/sidebar-file.svg';
 import sessionsIcon from './assets/sessions.svg';
 import permissionsIcon from './assets/permissions.svg';
-import { travelInput, travelTitle, useWorkbench } from './useWorkbench';
+import { recoveredRunId, travelInput, travelTitle, useWorkbench } from './useWorkbench';
 import type { WorkbenchScope } from './useWorkbench';
 import './styles.css';
 import './workspace-shell.css';
@@ -107,10 +108,12 @@ function Incident({
   failure,
   retry,
   changeToken,
+  openRecovered,
 }: {
   failure: NonNullable<Workbench['failure']>;
   retry: () => void;
   changeToken: () => void;
+  openRecovered: () => void;
 }) {
   const { error, retryAt } = failure;
   const [now, setNow] = useState(() => Date.now());
@@ -128,13 +131,16 @@ function Incident({
   const denied = api?.status === 403;
   const auth = api?.status === 401;
   const limited = api?.status === 429;
+  const recovered = Boolean(recoveredRunId(error));
   const title = auth
     ? '演示凭据无效或已过期'
     : denied
       ? '当前凭据无权执行此操作'
       : limited
         ? '操作过于频繁'
-        : '操作未完成';
+        : recovered
+          ? '上一次提交已恢复'
+          : '操作未完成';
   return (
     <section className="panel incident" role="alert">
       <strong>{title}</strong>
@@ -148,6 +154,10 @@ function Incident({
         {auth || denied ? (
           <button type="button" onClick={changeToken}>
             更换演示凭据
+          </button>
+        ) : recovered ? (
+          <button type="button" onClick={openRecovered}>
+            查看恢复的运行
           </button>
         ) : (
           <button type="button" disabled={seconds > 0} onClick={retry}>
@@ -482,6 +492,9 @@ function WorkbenchScreen({
   const [projectDirty, setProjectDirty] = useState(false);
   const [composeDirty, setComposeDirty] = useState(false);
   const [noteDirty, setNoteDirty] = useState(false);
+  const [knowledgeDirty, setKnowledgeDirty] = useState(false);
+  const [taskDirty, setTaskDirty] = useState(false);
+  const [enterpriseDirty, setEnterpriseDirty] = useState(false);
   const [navigation, setNavigation] = useState<() => void>();
   const [nextProject, setNextProject] = useState('');
   const [focusedProject, setFocusedProject] = useState('');
@@ -492,7 +505,10 @@ function WorkbenchScreen({
   const enterprise = page === 'enterprise';
   const sync = page === 'sync';
   const operations = tasks || enterprise || sync;
-  const hasUnsaved = (projects && projectDirty) || composeDirty || (sync && noteDirty);
+  const pageUnsaved =
+    (projects && projectDirty) || composeDirty || (sync && noteDirty) || knowledgeDirty;
+  // 任务和企业表单在页面之间切换时保留，离开工作区才会丢失。
+  const hasUnsaved = pageUnsaved || taskDirty || enterpriseDirty;
   const tenantId = selection?.tenantId ?? defaultTenant?.id;
   const tenantName = selection?.tenantName ?? defaultTenant?.name;
 
@@ -530,8 +546,8 @@ function WorkbenchScreen({
     return () => window.removeEventListener('beforeunload', warnOnClose);
   }, [hasUnsaved]);
 
-  function navigate(next: () => void) {
-    if (hasUnsaved) setNavigation(() => next);
+  function navigate(next: () => void, unsaved = pageUnsaved) {
+    if (unsaved) setNavigation(() => next);
     else next();
   }
 
@@ -549,13 +565,13 @@ function WorkbenchScreen({
   }
 
   const back = () => goTo('list');
-  const changeToken = () => navigate(resetToken);
+  const changeToken = () => navigate(resetToken, hasUnsaved);
   const openKnowledge = () => goTo('knowledge');
   const openEnterprise = () => goTo('enterprise');
   const openSync = () => goTo('sync');
   const openProjects = () => goTo('projects');
   const openTasks = () => {
-    taskCenter.current?.returnToList();
+    if (!taskDirty) taskCenter.current?.returnToList();
     goTo('tasks');
   };
 
@@ -712,6 +728,12 @@ function WorkbenchScreen({
               failure={app.failure}
               retry={app.retry}
               changeToken={changeToken}
+              openRecovered={() =>
+                navigate(() => {
+                  setComposeDirty(false);
+                  app.openRecoveredRun();
+                })
+              }
             />
           )}
           {session &&
@@ -753,62 +775,71 @@ function WorkbenchScreen({
             />
           )}
           {projects && app.workspaceId && (
-            <AgentProjects
-              api={app.api}
-              workspaceId={app.workspaceId}
-              scopeLabel={tenantName ? `${tenantName} / ${workspace}` : workspace}
-              initialProjectId={focusedProject}
-              onDirtyChange={setProjectDirty}
-              onUseProject={(projectId) =>
-                navigate(() => {
-                  setNextProject(projectId);
-                  app.selectSession('', 'list');
-                })
-              }
-            />
+            <ErrorBoundary area="Agent 项目">
+              <AgentProjects
+                api={app.api}
+                workspaceId={app.workspaceId}
+                scopeLabel={tenantName ? `${tenantName} / ${workspace}` : workspace}
+                initialProjectId={focusedProject}
+                onDirtyChange={setProjectDirty}
+                onUseProject={(projectId) =>
+                  navigate(() => {
+                    setNextProject(projectId);
+                    app.selectSession('', 'list');
+                  })
+                }
+              />
+            </ErrorBoundary>
           )}
           {page === 'knowledge' && app.workspaceId && (
-            <KnowledgeView
-              key={app.workspaceId}
-              api={app.api}
-              workspaceId={app.workspaceId}
-              submitting={app.busy}
-              submitRun={app.startKnowledgeRun}
-            />
+            <ErrorBoundary key={app.workspaceId} area="知识库">
+              <KnowledgeView
+                api={app.api}
+                workspaceId={app.workspaceId}
+                submitting={app.busy}
+                submitRun={app.startKnowledgeRun}
+                onDirtyChange={setKnowledgeDirty}
+              />
+            </ErrorBoundary>
           )}
           {app.workspaceId && (
             <div hidden={!tasks}>
-              <TaskCenter
-                key={app.workspaceId}
-                ref={taskCenter}
-                api={app.api}
-                workspaceId={app.workspaceId}
-                active={tasks}
-                changeToken={changeToken}
-              />
+              <ErrorBoundary key={app.workspaceId} area="任务中心">
+                <TaskCenter
+                  ref={taskCenter}
+                  api={app.api}
+                  workspaceId={app.workspaceId}
+                  active={tasks}
+                  changeToken={changeToken}
+                  onDirtyChange={setTaskDirty}
+                />
+              </ErrorBoundary>
             </div>
           )}
           {app.workspaceId && (
             <div hidden={!enterprise}>
-              <EnterpriseConnector
-                key={app.workspaceId}
-                api={app.api}
-                workspaceId={app.workspaceId}
-                active={enterprise}
-                back={back}
-                changeToken={changeToken}
-              />
+              <ErrorBoundary key={app.workspaceId} area="企业连接器">
+                <EnterpriseConnector
+                  api={app.api}
+                  workspaceId={app.workspaceId}
+                  active={enterprise}
+                  back={back}
+                  changeToken={changeToken}
+                  onDirtyChange={setEnterpriseDirty}
+                />
+              </ErrorBoundary>
             </div>
           )}
           {sync && app.workspaceId && (
-            <SyncCenter
-              key={app.workspaceId}
-              api={app.api}
-              workspaceId={app.workspaceId}
-              openEnterprise={openEnterprise}
-              changeToken={changeToken}
-              onUnsavedChange={setNoteDirty}
-            />
+            <ErrorBoundary key={app.workspaceId} area="同步与演练">
+              <SyncCenter
+                api={app.api}
+                workspaceId={app.workspaceId}
+                openEnterprise={openEnterprise}
+                changeToken={changeToken}
+                onUnsavedChange={setNoteDirty}
+              />
+            </ErrorBoundary>
           )}
           {page === 'permissions' && (
             <div className="view">
@@ -848,34 +879,63 @@ function WorkbenchScreen({
           {page === 'run' && session && (
             <>
               <RunHistory app={app} />
-              {run ? (
-                <RunView
-                  key={run.id}
-                  title={run.knowledgePlan ? '保存核对笔记' : session.title}
-                  run={run}
-                  events={app.events}
-                  busy={app.busy}
-                  decide={(id, decision) => app.decide(id, decision)}
-                  cancel={() => app.cancel()}
-                  retry={() => app.retryRun()}
-                  compose={(edit) => {
-                    setNextProject('');
-                    app.setPage(edit ? 'edit' : 'compose');
-                  }}
-                  viewProject={(projectId) => {
-                    setNextProject('');
-                    setFocusedProject(projectId);
-                    app.selectSession('', 'projects');
-                  }}
-                  knowledge={{ api: app.api, workspaceId: app.workspaceId, back: openKnowledge }}
-                />
+              {run && app.historyError && (
+                <p className="muted" role="status">
+                  这次运行的记录读取失败：{app.historyError.message}
+                  {app.historyError.retrying ? '，正在重试。' : '，可以重新打开会话再试。'}
+                </p>
+              )}
+              {run && composeDirty && (
+                <div className="panel network" role="status">
+                  <div>
+                    <strong>会话有新的运行</strong>
+                    <p className="muted">正在填写的内容会保留，可以先提交，或查看新的运行。</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigate(() => {
+                        setComposeDirty(false);
+                        app.selectRun(run.id);
+                      })
+                    }
+                  >
+                    查看运行
+                  </button>
+                </div>
+              )}
+              {run && !composeDirty ? (
+                <ErrorBoundary key={run.id} area="运行记录">
+                  <RunView
+                    title={run.knowledgePlan ? '保存核对笔记' : session.title}
+                    run={run}
+                    events={app.events}
+                    busy={app.busy}
+                    decide={(id, decision) => app.decide(id, decision)}
+                    cancel={() => app.cancel()}
+                    retry={() => app.retryRun()}
+                    compose={(edit) => {
+                      setNextProject('');
+                      app.setPage(edit ? 'edit' : 'compose');
+                    }}
+                    viewProject={(projectId) => {
+                      setNextProject('');
+                      setFocusedProject(projectId);
+                      app.selectSession('', 'projects');
+                    }}
+                    knowledge={{ api: app.api, workspaceId: app.workspaceId, back: openKnowledge }}
+                  />
+                </ErrorBoundary>
               ) : app.runsStatus === 'loaded' ? (
                 <Compose
                   key={session.id}
                   app={app}
                   initialProjectId={nextProject}
                   onDirtyChange={setComposeDirty}
-                  onStarted={() => setNextProject('')}
+                  onStarted={() => {
+                    setNextProject('');
+                    setComposeDirty(false);
+                  }}
                 />
               ) : app.runsStatus === 'failed' ? (
                 <p className="muted">无法加载运行记录。</p>

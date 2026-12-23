@@ -84,6 +84,7 @@ async fn desktop_notes_require_authentication_scopes_and_a_single_save_key() {
                 tenant_id: "tenant-1".into(),
                 scopes: vec!["runs:write".into()],
                 method: "oidc",
+                expires_at: None,
             }),
             Extension(RequestContext {
                 request_id: "req-desktop".into(),

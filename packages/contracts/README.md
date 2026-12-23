@@ -36,27 +36,39 @@
 
 每次 Bearer 业务请求可带单个 `X-Stage12-Tenant`，省略时使用身份的默认租户。选择值为 1～128 个可见 ASCII 字符，逗号和重复的头字段返回 `400 invalid_request`。指定未获授权的租户返回 `403 policy_denied`，`details.policyCode` 为 `tenant_not_allowed`。WebSocket 在换票时确定租户和主体。
 
-每个租户下每个主体有一个默认「运营中心」。用 `POST /v1/workspaces` 新建同租户内的个人工作区。名称去掉首尾空白后为 1～48 个 Unicode 码点，当前租户和主体范围内重名返回 `409 invalid_request`。创建请求可直接提交名称。响应丢失时，读取所选租户的工作区列表确认是否已创建。会话、运行、企业回执和桌面核对备注继续沿其工作区归属读取。
+每个租户下每个主体有一个默认「运营中心」。用 `POST /v1/workspaces` 新建同租户内的个人工作区。名称去掉首尾空白后为 1～48 个 Unicode 码点，含控制字符（换行、制表符等）、零宽字符、行分隔符或文字方向控制符时返回 `400 invalid_request`。当前租户和主体范围内重名返回 `409 invalid_request`，每人在一个租户内最多有 20 个工作区。创建请求可直接提交名称。响应丢失时，读取所选租户的工作区列表确认是否已创建。会话、运行、企业回执和桌面核对备注继续沿其工作区归属读取。
 
 ### 请求 ID 和错误
 
-Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjectId`、`scopes` 和 `requestId`。Edge 接收可选的 `X-Request-Id` 和 `traceparent`，下游按路径可获得 `runId` 或 `idempotencyKey`。可用 `GET /v1/runs/preview` 查看上下文。Edge 同时提供 `GET /healthz` 健康检查与 `GET /v1/edge-context` 身份自检。
+Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjectId`、`scopes` 和 `requestId`。Edge 接收可选的 `X-Request-Id` 和 `traceparent`，下游按路径可获得 `runId` 或 `idempotencyKey`。`tenantId` 为 1～128 个可见 ASCII 字符，不含逗号。`subjectId` 为 1～128 个 Unicode 码点，首尾没有空白，不含控制字符、零宽字符、行分隔符和文字方向控制符。Edge、BFF 和 Schema 使用同一条规则，不合格的编号整份拒绝，不会去掉空白后再接受。可用 `GET /v1/runs/preview` 查看上下文。Edge 同时提供 `GET /healthz` 健康检查与 `GET /v1/edge-context` 身份自检。
 
 失败响应形如 `{ error: { code, message, requestId, retryable, details? } }`。记录响应头 `X-Request-Id` 及错误体里的 `error.requestId` 可以关联日志。根据 `code` 与 `details` 判断原因，根据 `retryable` 判断能否重试。策略层返回 `429` 时，`Retry-After` 给出需等待的秒数。任务服务限流映射的 `429` 可能省略这个头。
+
+可创建的资源都有数量上限。达到上限返回 `409 invalid_request`，`details` 为 `{ reason: "quota_exceeded", resource, limit }`，`message` 写明是哪一项。同一操作还可能因为重名或修订号冲突返回 `409`，靠 `details.reason` 区分。
 
 ### 创建运行的幂等
 
 每次创建请求携带一条 `Idempotency-Key`。键长为 1～255 个字符，只能使用空格和 ASCII 可见字符（32–126），且至少包含一个可见字符。
 
-当创建运行的响应丢失时，用原来的 `Idempotency-Key`、`sessionId` 和请求内容重试。同一租户内，每个主体有独立的键空间。同一主体使用同一个键改动会话、输入或项目会收到 `409 idempotency_conflict`。会话里有另一笔结果待确认的创建时，返回 `409 invalid_request`，`details.reason` 为 `run_creation_pending`。用那一笔原请求的键和内容恢复。
+当创建运行的响应丢失时，用原来的 `Idempotency-Key`、`sessionId` 和请求内容重试。同一租户内，每个主体有独立的键空间。同一主体使用同一个键改动会话、输入或项目会收到 `409 idempotency_conflict`。
 
-公共的 [幂等记录 Schema](./src/schemas/idempotency.schema.json) 描述以 `(tenantId, idempotencyKey)` 为复合键、以 `requestHash` 判断请求是否相同的模型。工作台的创建请求通过 HTTP 头传键，BFF 按租户、主体和键定位记录，再比较会话、输入及项目选择。
+原键已经丢失时（例如用户刷新了页面），BFF 会在后台用保存的原键重放，恢复后的运行出现在 `GET /v1/runs?sessionId=…`。这期间用新键提交，按结果返回：
+
+| `details.reason` | `retryable` | 含义与处理 |
+| --- | --- | --- |
+| `run_recovered` | `false` | 上一次提交已经创建成功，`details.runId` 是它的编号。这一次没有受理，先查看那次运行，需要时再提交 |
+| `run_creation_pending` | `true` | 上一次的结果仍不能确认，稍后重试 |
+
+上一次提交被明确拒绝时，这一次照常受理。
+
+公共的 [幂等记录 Schema](./src/schemas/idempotency.schema.json) 描述以 `(tenantId, subjectId, idempotencyKey)` 为复合键、以 `requestHash` 判断请求是否相同的模型。同一租户的两个主体使用相同的键，得到两条互不影响的记录。工作台的创建请求通过 HTTP 头传键，BFF 按租户、主体和键定位记录，再比较会话、输入及项目选择。
 
 ## Agent 项目与版本
 
 | 权限 | 端点 | 请求及成功响应 |
 | --- | --- | --- |
-| `runs:read` | `GET /v1/agent-projects?workspaceId=…` | `200 { projects, canWrite }`，列表带项目草稿、版本及发布记录 |
+| `runs:read` | `GET /v1/agent-projects?workspaceId=…` | `200 { projects, canWrite }`，每项带草稿和生效版本 `active`，从未发布时为 `null` |
+| `runs:read` | `GET /v1/agent-projects?workspaceId=…&projectId=…` | `200 { project }`，带全部版本和最近 100 条发布记录 |
 | `runs:write` | `POST /v1/agent-projects` | 发送 `{ workspaceId, name, instructions, tools }`，得到 `201 { project }` |
 | `runs:write` | `POST /v1/agent-projects/{projectId}/draft` | 发送 `{ revision, instructions, tools }`，得到 `200 { project }` |
 | `runs:write` | `POST /v1/agent-projects/{projectId}/publish` | 发送 `{ revision }`，得到 `200 { project }` |
@@ -166,6 +178,8 @@ Edge 从通过鉴权的身份构造公共上下文，包含 `tenantId`、`subjec
 1. 调用历史接口，省略 `after` 时从 0 开始。每页最多返回 200 条事件，只返回 `seq > after` 的记录。把已处理的最后一条 `seq` 用在下一次请求里。空数组表示当前没有更多事件。
 2. 用同一交互中的身份和租户向 Edge 换票。浏览器会在换票和握手中携带 `Origin`，两次来源须一致且在允许列表中。无 `Origin` 的客户端在两次请求里都省略该头。根据 `expires_at` 判断票据有效期，握手成功即消耗票据。每次重连重新换票。
 3. 握手成功后订阅 `run:<runId>` 或 `session:<sessionId>`，用 `last_seq` 传入对应主题的游标。运行的 WebSocket `seq` 与该运行的 HTTP 历史 `seq` 同源。同一会话的实时通知有自己的序号，按会话主题独立记录。收到运行主题的 `resync_required` 时，可以从已应用的运行序号拉取历史，补齐后用新的 `last_seq` 订阅。
+
+令牌过期后，BFF 用关闭码 `4401` 断开已建立的连接。凭据没有过期时间时，连接最长保留 15 分钟，到时同样以 `4401` 断开。收到后重新换票。换票返回 `401` 说明凭据已失效，停止重连并更换凭据。每个用户最多 32 条连接，超出时换票或握手返回可重试的 `429`。
 
 订阅已授权的空会话时传 `last_seq: 0`，BFF 立即发送 `subscribed` 确认。传入非零游标会收到 `invalid_cursor` 错误帧。首个运行建立上游会话映射后，客户端继续通过同一订阅接收 `run.created`，整次订阅只会收到一次 `subscribed`。
 

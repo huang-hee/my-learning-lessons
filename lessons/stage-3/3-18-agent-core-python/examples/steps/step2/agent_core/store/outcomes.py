@@ -12,6 +12,8 @@ class RunError:
 @dataclass(frozen=True, slots=True)
 class Completed:
     output: str
+    truncated: bool = False
+    """模型因为长度上限停下，output 不完整。"""
 
 
 @dataclass(frozen=True, slots=True)

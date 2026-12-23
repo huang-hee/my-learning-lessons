@@ -16,8 +16,24 @@ def tool_definitions() -> list[JsonObject]:
 # endregion definitions
 
 
+# region table
+WEATHER = {"上海": (22, "多云"), "北京": (15, "晴"), "成都": (18, "小雨")}
+
+
+def look_up_weather(city: str) -> tuple[int, str] | None:
+    """代替外部天气服务。真实的服务可能超时、断线，也就是会抛出异常。"""
+    return WEATHER.get(city)
+
+
+# endregion table
+
+
+# region tool-error
 def tool_error(code: str, message: str) -> JsonObject:
     return {"error": {"code": code, "message": message}}
+
+
+# endregion tool-error
 
 
 # region weather
@@ -77,8 +93,18 @@ def read_tool_calls(assistant: JsonObject) -> list[tuple[str, str, str]]:
 # endregion read-calls
 
 
+# region incomplete
+class IncompleteReply(RuntimeError):
+    """回复没有正常结束。里面的调用可能缺参数，也可能少了几个，都不能执行。"""
+
+
+# endregion incomplete
+
+
 # region followup
-def build_followup(history: list[JsonObject], assistant: JsonObject) -> list[JsonObject]:
+def build_followup(
+    history: list[JsonObject], assistant: JsonObject, finish_reason: str
+) -> list[JsonObject]:
     return [*history, assistant]
 
 

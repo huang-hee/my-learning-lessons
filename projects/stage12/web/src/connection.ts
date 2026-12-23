@@ -9,7 +9,12 @@ export interface ConnectionOptions {
   onRunEvents(runId: string, events: readonly RunEvent[]): void;
   onRunCreated?(sessionId: string, runId: string): void;
   onStatus?(status: ConnectionStatus, detail?: string): void;
-  onTopicError?(topic: Topic, message: string): void;
+  /** 单个主题读取或订阅失败，其余主题照常。retrying 为真时会自动重试。 */
+  onTopicError?(topic: Topic, message: string, retrying: boolean): void;
+  /** 主题的历史已经补齐，开始订阅。 */
+  onTopicReady?(topic: Topic): void;
+  /** 凭据失效后不再重连，由界面提示更换凭据。 */
+  onUnauthorized?(error: ApiError): void;
   makeSocket?: (url: string) => WebSocket;
   origin?: string;
   retryDelayMs?: number;
@@ -17,6 +22,7 @@ export interface ConnectionOptions {
 
 interface WatchedRun {
   id: string;
+  /** 已经收到的最后序号，从它之后继续读取。 */
   lastSeq?: number;
 }
 
@@ -33,6 +39,10 @@ interface WatchedTopic {
 const HISTORY_PAGE_SIZE = 200;
 const SOCKET_OPEN = 1;
 const HANDSHAKE_TIMEOUT_MS = 10_000;
+const closeReasons: Record<number, string> = {
+  4008: '连接积压，正在补读记录',
+  4401: '访问凭据已到期，正在重新确认',
+};
 
 function parseMessage(data: unknown): ServerMessage | undefined {
   if (typeof data !== 'string') return;
@@ -51,6 +61,20 @@ function socketUrl(origin: string, ticket: string): string {
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('ticket', ticket);
   return url.toString();
+}
+
+/** 等待一段时间，中止时提前结束。 */
+function pause(delayMs: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(done, delayMs);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done);
+  });
 }
 
 export class WorkbenchConnection {
@@ -179,7 +203,7 @@ export class WorkbenchConnection {
       });
       socket.addEventListener('close', (event) => {
         if (this.#socket !== socket) return;
-        this.#retry(event.code === 4008 ? '连接积压，正在补读记录' : '实时连接已断开');
+        this.#retry(closeReasons[event.code] ?? '实时连接已断开');
       });
     } catch (error) {
       if (!attempt.signal.aborted) this.#recover(error);
@@ -192,6 +216,7 @@ export class WorkbenchConnection {
       this.#blocked = true;
       this.#stopConnection();
       this.#options.onStatus?.('disconnected', message);
+      if (error.status === 401) this.#options.onUnauthorized?.(error);
       return;
     }
     const delay = error instanceof ApiError ? error.retryAfterSeconds : undefined;
@@ -205,16 +230,18 @@ export class WorkbenchConnection {
     }
     this.#openedAt = undefined;
     this.#stopConnection();
-    const base = this.#options.retryDelayMs ?? 500;
-    const delay = Math.min(base * 2 ** Math.min(this.#failures++, 5), 10_000);
-    this.#retryTimer = setTimeout(
-      () => {
-        this.#retryTimer = undefined;
-        this.#ensureConnection();
-      },
-      Math.min(Math.max(delay, retryAfterSeconds * 1000), 2_147_483_647),
-    );
+    const delay = this.#backoff(this.#failures++, retryAfterSeconds);
+    this.#retryTimer = setTimeout(() => {
+      this.#retryTimer = undefined;
+      this.#ensureConnection();
+    }, delay);
     this.#options.onStatus?.('reconnecting', detail);
+  }
+
+  #backoff(failures: number, retryAfterSeconds = 0): number {
+    const base = this.#options.retryDelayMs ?? 500;
+    const delay = Math.min(base * 2 ** Math.min(failures, 5), 10_000);
+    return Math.min(Math.max(delay, retryAfterSeconds * 1000), 2_147_483_647);
   }
 
   #sync(): void {
@@ -233,33 +260,52 @@ export class WorkbenchConnection {
   }
 
   async #loadHistory(topic: WatchedTopic, controller: AbortController): Promise<void> {
-    try {
-      let fullPage: boolean;
-      do {
-        const page = await this.#api.listEvents(topic.resourceId, topic.cursor, controller.signal);
-        if (controller.signal.aborted) return;
-        const next = contiguousEvents(topic.resourceId, topic.cursor, page);
-        if (next.length > 0) this.#deliver(topic, next);
-        if (controller.signal.aborted || topic.finished) return;
-        if (page.some((event) => event.seq > topic.cursor)) {
-          throw new Error('运行记录缺少连续事件，正在重试');
+    const { signal } = controller;
+    for (let failures = 0; !signal.aborted; failures++) {
+      try {
+        await this.#readHistory(topic, signal);
+        break;
+      } catch (error) {
+        if (signal.aborted) return;
+        const known = error instanceof ApiError ? error : undefined;
+        // 凭据失效影响所有主题，其余错误只重试或放弃这一个主题。
+        if (known?.status === 401) {
+          this.#recover(error);
+          return;
         }
-        fullPage = page.length === HISTORY_PAGE_SIZE && next.length > 0;
-      } while (fullPage);
-
+        const retrying = known?.retryable ?? true;
+        const message = error instanceof Error ? error.message : '读取运行记录失败';
+        this.#options.onTopicError?.(topic.topic, message, retrying);
+        if (!retrying) {
+          topic.finished = true;
+          topic.loading = undefined;
+          return;
+        }
+        await pause(this.#backoff(failures, known?.retryAfterSeconds), signal);
+      }
+    }
+    if (signal.aborted) return;
+    topic.loading = undefined;
+    if (!topic.finished) {
       topic.ready = true;
       this.#subscribe(topic);
-    } catch (error) {
-      if (controller.signal.aborted) return;
-      if (error instanceof ApiError && error.status === 404) {
-        topic.finished = true;
-        this.#options.onTopicError?.(topic.topic, error.message);
-      } else {
-        this.#recover(error);
-      }
-    } finally {
-      if (topic.loading === controller) topic.loading = undefined;
     }
+    this.#options.onTopicReady?.(topic.topic);
+  }
+
+  async #readHistory(topic: WatchedTopic, signal: AbortSignal): Promise<void> {
+    let fullPage: boolean;
+    do {
+      const page = await this.#api.listEvents(topic.resourceId, topic.cursor, signal);
+      if (signal.aborted) return;
+      const next = contiguousEvents(topic.resourceId, topic.cursor, page);
+      if (next.length > 0) this.#deliver(topic, next);
+      if (signal.aborted || topic.finished) return;
+      if (page.some((event) => event.seq > topic.cursor)) {
+        throw new Error('运行记录缺少连续事件，正在重试');
+      }
+      fullPage = page.length === HISTORY_PAGE_SIZE && next.length > 0;
+    } while (fullPage);
   }
 
   #subscribe(topic: WatchedTopic): void {
@@ -310,7 +356,7 @@ export class WorkbenchConnection {
           this.#retry('订阅暂不可用，正在重连');
         } else {
           topic.finished = true;
-          this.#options.onTopicError?.(topic.topic, message.message);
+          this.#options.onTopicError?.(topic.topic, message.message, false);
         }
         break;
     }

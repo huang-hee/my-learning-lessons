@@ -58,8 +58,8 @@ export async function taskMatrix({
   signal,
   recordEvidence,
 }) {
-  async function accountForTasks() {
-    const claims = { sub: randomUUID(), tenant_id: 'task-workbench' };
+  async function accountForTasks(tenantId = 'task-workbench') {
+    const claims = { sub: randomUUID(), tenant_id: tenantId };
     const token = stack.token({ ...claims, scope: taskScope });
     return { claims, token, workspaceId: await workspaceIdFor(token) };
   }
@@ -424,6 +424,53 @@ export async function taskMatrix({
     });
   });
 
+  await check('一个工作区占满自己的队列时，另一租户的任务照常完成', async () => {
+    const [heavy, other] = [await accountForTasks(), await accountForTasks('task-neighbour')];
+    const queueLimit = 8;
+    const waiting = [];
+    for (let index = 0; index <= queueLimit; index += 1) {
+      waiting.push(await awaitingApproval(heavy, 'slow'));
+    }
+    try {
+      for (const task of waiting) await decide(heavy, task, 'approve');
+      const jobs = () => Promise.all(waiting.map((task) => inspectJob(heavy, task)));
+      await waitFor('前 8 项任务进入 Go 队列', async () => {
+        const accepted = (await jobs()).filter(Boolean);
+        return accepted.length === queueLimit;
+      });
+
+      const small = await awaitingApproval(other, 'normal');
+      await decide(other, small, 'approve');
+      // 要等一个慢任务让出 worker。直接问 Go，长时间轮询不占 Edge 的限流额度。
+      await waitFor(
+        '另一租户的任务完成',
+        async () => (await inspectJob(other, small))?.status === 'succeeded',
+        undefined,
+        30_000,
+      );
+      const done = await waitStatus(other, small, 'succeeded');
+      assert.match(done.ticketId, /^WO-\d+$/);
+      const held = await jobs();
+      assert.equal(held.filter(Boolean).length, queueLimit);
+      const pending = waiting[held.findIndex((job) => !job)];
+      const { task } = expectStatus(
+        await request(`/tasks/${pending.runId}`, { token: heavy.token }),
+        200,
+      );
+      assert.equal(task.status, 'planning');
+      assert.equal(task.message, '当前工作区待处理任务已达上限，等待派发');
+      assert.equal(task.jobId, null);
+    } finally {
+      for (const task of waiting) await action(heavy, task, 'cancel', {});
+    }
+    // 等待期间先执行的慢任务可能已经完成，其余都应取消，不留给后面的用例。
+    await waitFor('占满队列的任务全部结束', async () =>
+      (await Promise.all(waiting.map((task) => inspectJob(heavy, task)))).every(
+        (job) => !job || job.status === 'cancelled' || job.status === 'succeeded',
+      ),
+    );
+  });
+
   await check('任务列表、详情及写操作校验权限、工作区、租户和主体', async () => {
     const account = await accountForTasks();
     const waiting = await awaitingApproval(account, 'normal');
@@ -464,6 +511,13 @@ export async function taskMatrix({
       expectStatus(await request(path, { token }), 404);
       expectStatus(await request(path + '/events?after=0', { token }), 404);
       expectStatus(await post(path + '/decision', { decision: 'approve' }, token), 404);
+      expectStatus(await post(path + '/cancel', {}, token), 404);
+      expectStatus(
+        await post(path + '/retry', { executionId: randomUUID() }, token, {
+          'idempotency-key': randomUUID(),
+        }),
+        404,
+      );
       expectStatus(await createTask({ workspaceId, token }, 'normal'), 404);
       const own = await workspaceIdFor(token);
       const { tasks } = expectStatus(await request(`/tasks?workspaceId=${own}`, { token }), 200);

@@ -2,9 +2,11 @@
 lesson: '5.13'
 language: react
 goals:
-  - 写出只在光标处识别独立查询词的提及和斜杠菜单
-  - 说清可见的引用名称、文档身份和编辑器草稿各自保留哪些数据
-  - 判断回车、方向键和粘贴应由输入法、菜单还是编辑器处理
+  - 说清引用为什么用 token 文字节点，换成普通文字或装饰节点会差在哪里
+  - 写出一套按键分流，让输入法、菜单、提交和编辑器各拿各的键
+  - 写出粘贴分流，让富文本、文件和超长文字各有去处，危险内容进不来
+  - 写出能刷新恢复、能识别失效引用的草稿
+  - 判断异步建议里哪些结果已经过期，不该再显示
 prerequisites:
   - '1.7'
   - '4.20'
@@ -12,209 +14,696 @@ prerequisites:
 
 ## 为什么需要
 
-在差旅工作台输入「按 @差旅制度 v2 核对住宿上限」时，页面要知道你选中了差旅知识库里哪一版制度。把文字交给正则去猜身份，会把手打或粘贴的同名文字也当作引用。到了查证环节，原本输入的草稿还可能指向错误的版本。
+[1.7](/stage-1/1-7-minimal-chat/) 的对话输入是一个文本框。到了 Agent 工作台，同一个输入框要做更多事：
 
-本节把 [1.7 的对话输入](/stage-1/1-7-minimal-chat/)扩展为 Lexical 编辑器。输入 `@` 选择文档版本，输入 `/` 插入提问模板。预览里可以看到正文和引用分别是什么。演示沿用 [4.20 的差旅知识库](/stage-4/4-20-knowledge-base-agent/)样本，差旅制度第 2 版的住宿上限是每晚 650 元。请求预览是本节的教学结构，所有操作都在本页完成。5.18 实战会把提问和依据回读接到工作台里。
+- 输入「请核对@差旅制度 v2」，服务端要收到**哪一份文档的哪一版**，不能靠文字去猜。
+- 输入 `/标准 杭`，去服务端查城市，选中后换成一句带金额的话。
+- 从网页、表格、文件夹里粘贴东西进来，各有各的处理办法。
+- 写到一半刷新页面，草稿和引用都还在。引用的制度后来被删了，发送前要拦下来。
 
-<Command title="打开 Lexical 演示" command="pnpm lesson demo 5.13" />
+`<textarea>` 只有一串字符，放不下「这几个字代表一份文档」。自己用 `contenteditable` 写，光标、输入法、撤销、粘贴都要从头处理。Lexical 把这些收进一个编辑器内核，难点变成了：每个按键该归谁，每种内容该怎么进来。
 
-1. 输入 `/`，按回车选择「核对住宿标准」。在模板前空出一格，键入 `@`，选择「差旅制度 v2」。
-2. 点「预览请求」，引用文档列表显示 `travel / expense-policy / v2`。展开「查看请求 JSON」，在 `text` 里可以看到标签，在 `documents` 里可以看到 `{ "kbId": "travel", "docId": "expense-policy", "version": 2 }`。
-3. 点「保存草稿」→「清空」→「恢复草稿」。引用重新显示为绿色标签，再次预览仍得到同一版本。
-4. 清空编辑器，把同样的标签 `@差旅制度 v2` 作为网页文字粘贴回来。预览仍能看到文字，引用文档变为空。
+文档数据来自 [4.20 的差旅知识库](/stage-4/4-20-knowledge-base-agent/)，城市住宿上限由本节的模拟服务返回。
+
+<Command title="先看参考答案的效果" command="pnpm lesson demo 5.13" />
+
+输入「请核对@差旅」，按回车选中 v2，再按回车发送，右边会显示交给服务端的 `documents`。然后点「删除差旅制度 v1」，引用 v1 再发送，看它怎样被拦下。
 
 ## 原理
 
-### 一份编辑器状态，两种输出
+### 内容是一棵节点树
+
+Lexical 的内容存在 `EditorState` 里，是一棵节点树，外加当前选区。DOM 由它自己更新，React 不参与编辑区的渲染。节点分三类：
+
+| 节点 | 里面是什么 | 适合 |
+| --- | --- | --- |
+| 文字节点 `TextNode` | 一段文字，可以带样式 | 正文、引用标签 |
+| 元素节点 `ElementNode` | 其他节点 | 段落、列表、链接 |
+| 装饰节点 `DecoratorNode` | 一个 React 组件 | 图片、图表、可以展开的卡片 |
+
+引用标签看着像一个小组件，很容易想到装饰节点：
+
+```tsx file="../../../../lessons/stage-5/5-13-lexical-input/examples/labs/pill-node.tsx" region="pill"
+```
+
+把三种写法都放进「按…核对」，光标停在引用后面，按一次退格：
+
+```bash
+node lessons/stage-5/5-13-lexical-input/examples/run-lab.mjs nodes
+```
+
+```text title="运行输出"
+普通文字	全文文字 按@差旅制度 v2核对	退格一次 按@差旅制度 v核对（光标）
+token 文字	全文文字 按@差旅制度 v2核对	退格一次 按核对（光标）
+装饰节点	全文文字 按核对	退格一次 按核对（光标）
+```
+
+- **普通文字**会被改成「@差旅制度 v」。屏幕上少了一个字，背后的编号还指着 v2，两边对不上。
+- **token 文字**是 `TextNode` 加上 `setMode('token')`。删就整个删掉。它仍是文字，发给服务端的正文、复制到别处的纯文本里都有它。
+- **装饰节点**也是整个删掉，但全文里没有它的文字，要自己实现 `getTextContent`。它里面是独立的 React 组件，点击、聚焦、选中的样子都要自己处理。
+
+本节的引用只是一个带颜色的名字，用 token 文字。要在里面放头像、下拉菜单或预览卡片时，再换成装饰节点。
+
+token 文字有一个意外：**光标能走进标签中间**。这时打一个字，不是插进去，也不是没反应，而是整个标签被这个字换掉，引用就没了。所以 `reference-caret.ts` 监听选区变化，光标一进到标签中间，就把它移到一头：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/reference-caret.ts" region="caret"
+```
+
+它只管光标。按住 Shift 选中半个标签再打字，仍然会换掉整个标签，和选中一段文字再打字一样。
+
+文档编号放在**节点状态**（`createState`）里，不放在文字里。它跟着节点走，复制节点、序列化、撤销都会带上。手打的「@差旅制度 v2」只有文字，没有编号，所以永远只是正文。
+
+### 更新会合并，监听分两种
+
+读内容要在 `editor.read` 里，改内容要在 `editor.update` 里。名字以 `$` 开头的函数只能在这两种回调中调用，和 Hook 只能在组件里调用是同一类约定。
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/examples/labs/updates.ts" region="merge"
+```
+
+```bash
+node lessons/stage-5/5-13-lexical-input/examples/run-lab.mjs updates
+```
+
+```text title="运行输出（节选）"
+连着三次 update 之后马上读：「」
+变更监听：created
+更新监听：请核对
+微任务之后再读：「请核对」
+变更监听：updated
+更新监听：请核对。
+discrete 之后马上读：「请核对。」
+```
+
+- **连着的 `update` 合并成一次**，到微任务才提交，和 React 的批处理很像。改完马上要读新值时，用 `discrete: true` 立刻提交。
+- **更新监听**（`registerUpdateListener`）每次提交都触发，光标移动也算。菜单、自动保存用它。
+- **变更监听**（`registerMutationListener`）只盯一种节点，告诉你哪些节点新建、更新、销毁了 DOM。给引用标签标记「已删除」用它。
+
+不要写成受控组件，也就是把整份内容放进 React 状态，再从状态写回编辑器。慢在两处：每按一个键都要把内容完整序列化一遍，还要让引用这份状态的组件全部重新渲染。同一个实验量了序列化这一项（数字取决于机器）：
+
+```text title="运行输出（节选）"
+20 行：打一个字 0.1 ms，序列化整份内容 0.0 ms
+2000 行：打一个字 1.8 ms，序列化整份内容 1.1 ms
+```
+
+几十行的提问几乎感觉不到，几千行时每次按键的工作量就多出一半以上，还没算 React 渲染。更麻烦的是**写回**：`setEditorState` 会换掉整棵树和选区，回来得晚一点，就会盖掉刚打的字，打断正在进行的拼音。本节的 React 只拿它要显示的东西：菜单、附件、提示。正文等到发送时再读。
+
+### 一个按键依次问过四方
 
 <Figure
-  name="stage-5/5-13-lexical-input/editor-boundary"
-  alt="上方是 Lexical EditorState，含普通文字和文档引用节点。左侧保存草稿时调用 toJSON，保留可见文字、节点类型和引用 ID，可通过 parseEditorState 恢复节点。右侧预览请求时读取状态，提取正文以及引用的知识库、文档 ID 和版本。"
-  caption="图 1　编辑器草稿保留可编辑结构，请求只使用业务字段"
+  name="stage-5/5-13-lexical-input/key-order"
+  alt="从上到下的判断流程。按下一个键，先问输入法在不在用，是就交给输入法选候选、上屏。否则问菜单是不是开着，是就由菜单移动、选中或关闭。否则问是不是没按 Shift 的回车，是就核对引用后提交。都不是才由编辑器插入、删除或换行。内容变化后触发更新监听，读光标两边的文字，决定打开、更新还是关闭菜单。"
+  caption="图 1　输入法、菜单、提交、编辑器，按这个次序决定按键归谁"
 />
 
-Lexical 用 `EditorState` 管理节点树与当前选区。React 可以显示建议列表和预览结果，编辑区的内容则由 Lexical 自己同步到 DOM。读取节点与选区放在 `editorState.read` 中，修改节点放在 `editor.update` 或命令回调中。光标、浏览器选区和节点树因此能一起参与编辑。把每次输入拼成一段 HTML 再重新渲染，会让选区和输入法组合态更难维持。
+Lexical 把按键变成**命令**，例如 `KEY_ENTER_COMMAND`。同一个命令可以注册多个处理函数，按优先级从高到低执行。有一个返回 `true`，后面的就不再执行。它只管 Lexical 内部的次序，浏览器的默认动作要另外 `preventDefault()`。
 
-点「保存草稿」时，序列化的是节点树。读取时先用 `parseEditorState` 解析，再用 `setEditorState` 装回编辑器。这个快照保存在页面内存，刷新后清空。它能恢复文字和引用，光标位置需要另行保存。
+所以「选中建议的那次回车把消息也发了出去」，原因往往是两处各自监听了回车。把回车写在**一个**处理函数里，先看菜单开没开，再决定选中还是提交，就不会有两个答案。
 
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/App.tsx" region="draft"
+还有两个细节：
+
+- 按住回车不放，系统会连续发送按键，`event.repeat` 是 `true`。第一次选中了建议，菜单关闭，第二次就会变成发送。重复的回车要吃掉。
+- 建议还在加载时按回车，什么都不做。用户想的是「选第一条」，不是「把 `/标准 杭` 发出去」。
+
+### 输入法用掉的按键
+
+用拼音打「差」，按键先给输入法。下面的脚本用浏览器的调试协议模拟了这个过程，并打印页面收到的事件：
+
+```js file="../../../../lessons/stage-5/5-13-lexical-input/examples/ime.mjs" region="ime"
 ```
 
-`@` 产生的节点里有两样数据。可见文本供人阅读，节点状态里的 `refId` 供程序识别。这里 `expense-policy/2` 是本节差旅样本目录里的选项 ID。预览根据它查到三元组 `kbId`、`docId`、`version`，同一引用出现多次也只产生一组业务字段。换到真实系统后，服务端还要按调用者权限校验这些标识。斜杠选项只插入提问模板。
-
-### 菜单由光标与当前查询决定
-
-在 `ops@team` 的中间移动光标时，菜单保持关闭。输入 `请核对 @差旅` 时，光标前有以空白开始的独立查询词，所以显示两个制度版本。DOM 焦点留在编辑区，编辑区的 `aria-activedescendant` 指向当前高亮选项的 ID。列表项通过 `aria-selected` 标记自己是否被选中。
-
-本节把位置记为节点键加上该节点内的起止偏移。选择建议时，再读一次当前光标重新得到查询。如果用户已经离开原位置，这个旧建议就失效。仍然有效时，先选中查询词，再插入文档节点或普通文本。光标两侧其它文字继续留在原处。
-
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/edit.ts" region="replace"
+```bash
+node lessons/stage-5/5-13-lexical-input/examples/ime.mjs
 ```
 
-### 同一个按键有三种去处
+```text title="运行输出"
+keydown	c keyCode=229	isComposing=false
+compositionstart		isComposing=-
+beforeinput	insertCompositionText chai	isComposing=true
+input	insertCompositionText chai	isComposing=true
+keydown	Enter keyCode=229	isComposing=true
+beforeinput	insertCompositionText 差	isComposing=true
+input	insertCompositionText 差	isComposing=true
+compositionend	差	isComposing=-
+```
 
-拼音输入法有一段组合期，即用户正在把按下的字母转成汉字。这个阶段，方向键可能用于切候选，回车可能用于确认候选。Lexical 在自己的组合期会跳过快捷键分发，本节再用原始键盘事件的 `isComposing` 判断，并兼容上报 `keyCode === 229` 的事件。高优先级处理器返回 `true` 截止 Lexical 后续处理，同时保留浏览器对输入法的默认行为。
+第一行就说明只看 `isComposing` 不够：第一个字母的 `keydown` 早于 `compositionstart`，这时它还是 `false`。
 
-普通回车按下面的顺序处理。菜单打开时只确认高亮选项。菜单关闭时生成本机预览。带 Shift 的回车交给 Lexical 换行。接受菜单选项或预览时阻止普通回车的默认行为，避免多插入一行。
+结尾也有同样的问题。Chrome 里，选定候选的回车在 `compositionend` **之前**。没有更新的 Safari 里反过来，`compositionend` 先到，回车后到，`isComposing` 已经变回 `false`（[WebKit 165004](https://bugs.webkit.org/show_bug.cgi?id=165004)，新版本已经修好）。只看 `isComposing` 的页面，在这些 Safari 里选完拼音就把消息发出去了。
 
-粘贴和逐字键入也走不同路径。粘贴只采用 `text/plain`，按当前选区插入，并把 CRLF、CR 统一成 LF。同名标签或其它剪贴板表示不会带入引用。粘贴标记 `PASTE_TAG` 还让菜单可以暂时忽略这次更新产生的触发词，接下来继续键入就重新匹配。
+两种情况下 `keyCode` 都是 229，它表示这个键已经由输入法处理。这个属性虽然标为弃用，[MDN](https://developer.mozilla.org/en-US/docs/Web/API/Element/keydown_event) 仍建议两个一起判断：`event.isComposing || event.keyCode === 229`。Lexical 自己替桌面 Safari 挡掉了 229，但没有覆盖 iOS 和 Chrome，所以这一行还要自己写。
+
+安卓的虚拟键盘更特别，打普通字母也常常报 229，键名是 `Unidentified`。不要靠按键值识别用户输入了 `@`，应当在内容变化之后读光标左边的文字。本节的菜单就是这样触发的。回车同样不能完全依赖，页面上要一直留着「发送」按钮。
+
+### 菜单什么时候打开
+
+常见的触发规则是「`@` 前面必须是空白」。它来自英文，英文单词之间有空格。中文没有，「请核对@差旅」就永远打不开菜单。
+
+`@` 左边该排除的其实只有一种：它是邮箱的一部分。所以只要左边不是英文字母、数字和邮箱里会用到的符号，就算触发。右边同理：在「@差旅」后面接着是「里的住宿上限」很正常，紧跟着英文字母才说明光标在一个词中间。
+
+`/` 不能照搬这条规则。「650 元/晚」「和/或」「https://」里的斜杠都很常见，放宽以后到处弹菜单。它只在开头或空白后面触发。**放宽多少，取决于这个符号在正文里出现得多不多。**
+
+中文输入法开着时，按 `/` 键打出的是「、」，有的输入法 `@` 打出的是全角「＠」。不管它们的话，用户要先切回英文才能用菜单。「＠」和 `@` 一样处理。「、」在句子中间很常见，在开头或空白后面却几乎不会出现，所以这两个位置的「、」也算命令。
+
+还有三种情况不打开菜单：刚按 Esc 关掉的那个词，粘贴进来的 `@`，以及输入法正在选字的时候。
+
+制度和命令的名单里一条也没匹配上时，菜单直接关掉，例如「@张三」「/tmp」。它们可能就是正文，不能拦着回车不让发。代价是写错的命令，例如 `/切还`，也会当成消息发出去。
+
+菜单打开之后，光标还可能移动。选中建议时重新读一次光标，和打开时记下的位置对不上就放弃，免得把字替换到别处。
+
+### 斜杠命令有三种
+
+| 命令 | 选中之后 | 建议从哪里来 |
+| --- | --- | --- |
+| 核对住宿标准 | 插入一段模板 | 写在代码里 |
+| `/切换 会话名`、`/清空` | 执行动作，不留文字 | 页面已有的数据 |
+| `/标准 城市` | 换成查到的内容 | 服务端 |
+
+带参数的命令分两次选：先选「切换」，文字补全成 `/切换 `，菜单换成参数的建议。这样不需要另做一个弹窗，全程不离开键盘。
+
+服务端的建议多出四件事：
+
+- **防抖**：停下来 200 毫秒才请求。连着打「贵」「阳」，只查一次「贵阳」。
+- **取消**：查询词变了，用 `AbortController` 中止上一次请求。
+- **过期结果**：中止不一定来得及，响应可能已经在路上。显示之前再看一次这次请求还算不算数。
+- **没有结果的几种样子**：正在查、没有匹配、查询失败，要分别写明。都显示成一片空白，用户会以为功能坏了。
+
+### 粘贴要先分流
+
+一次粘贴里往往同时有几种格式。从网页复制会带 `text/html` 和 `text/plain`；从表格软件复制还会附带一张截图；从文件夹复制文件，纯文本里是文件名。按下面的次序取第一个符合的：
+
+| 剪贴板里有 | 处理 |
+| --- | --- |
+| 本编辑器自己的格式 | 还原文字、链接和引用，标签以目录为准 |
+| 只有文件，没有 HTML | 变成附件 |
+| 有结构的 HTML | 按白名单取出标题、列表、链接、代码块 |
+| 其他带文字的 | 用纯文本 |
+| 上面两种的结果超过 2000 字 | 整段变成一个 `.txt` 附件 |
+
+2000 数的是 `length`，也就是 UTF-16 码元：一个汉字算一个，多数表情算两个以上。它只看这一次粘贴，也不管编辑器自己的格式，连着贴两次 1500 字照样进得来。它只为了不把输入框撑满，真正的长度上限由服务端在发送时检查。
+
+**自己的格式。** 只留 `text/plain` 的话，剪切再粘贴之后标签看着一样，编号却没了。所以复制时多写一份自己的格式，记下每个引用的编号和每个链接的地址。但剪贴板谁都能写，别的网页也能造出同样的数据。读的时候只相信编号，还要在当前目录里查得到，名字用目录里的；链接的地址也重新检查一遍协议。这只防住冒充的标签，能不能看这份文档，仍由服务端按账号判断。
+
+**富文本。** 很多人的第一反应是找个 `div`，`innerHTML = 剪贴板的内容`，再读里面的文字，反正没有插进页面。拿一段带事件属性、`javascript:` 链接和坏图片的 HTML 试一下（最后一个链接的文字也做了手脚，后面再说）：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/examples/labs/unsafe.ts" region="compare"
+```
+
+```bash
+node lessons/stage-5/5-13-lexical-input/examples/run-lab.mjs unsafe
+```
+
+```text title="运行输出"
+innerHTML	请求图片 是	执行了 图片出错	javascript: 链接 1 个
+DOMParser	请求图片 否	执行了 没有	javascript: 链接 1 个
+白名单转换的结果：
+## 住宿标准
+
+看这里或[制度](https://example.com/policy)
+
+- 杭州
+- 广州，[点我］(javascript:alert(1)) ［](https://ok.example/)
+
+只看粘贴的片段	link https://evil.example/p.png	[x](https://evil.example/p.png)
+接在打好的字后面	image https://evil.example/p.png	看这里![x](https://evil.example/p.png)
+整条一起写	link https://evil.example/p.png	看这里\![x](https://evil.example/p.png)
+漏了转义	link https://evil.example/login	[官网](https://evil.example/login)
+正常写出	只有文字和排版	\[官网\](`https://evil.example/login`)
+```
+
+`innerHTML` 里的 `<script>` 确实不运行，但图片已经去下载，`onerror` 跟着执行了。粘贴一次就等于让别人的代码在你的页面里跑。`DOMParser` 造出来的是一份没有窗口的文档，脚本、图片、事件都不生效。
+
+它只负责安全地解析，不负责清洗：第二行里 `javascript:` 链接还在。所以要按**白名单**转换：认识的标签按规则取出来，不认识的只留里面的文字，属性一律不看，链接只留 `https:`、`http:`、`mailto:`。
+
+Lexical 自带的富文本粘贴也用 `DOMParser`，只转换注册过的节点，它的链接节点会把 `javascript:` 换成 `about:blank`。但它不知道你的产品要留哪些结构。提问是发给模型读的，所以这里只保住标题、列表、引用、表格、链接、代码块的意思，字体和颜色丢掉。
+
+**结构记在节点上，不混进文字里。** 最省事的写法，是把网页转成一段 Markdown，当普通文字插进输入框。这样一来，编辑器就分不清 `[制度](https://…)` 是粘贴的链接，还是用户打的几个字。本节的规则是：**文字节点里写什么都只是字**，打的、贴的都一样。链接、行首的记号（「## 」「- 」「> 」）、代码块各是一个 token 节点，链接的地址存在节点状态里。
+
+### 发送时写成 Markdown
+
+服务端和模型要的是一段文本，所以发送时把节点写成 Markdown。[1.14](/stage-1/1-14-streaming-chat-client/) 的页面只有助手的回复按 Markdown 显示，用户的消息是纯文本；**本节假设用户的消息也按 Markdown 显示**，粘贴的标题、列表、代码才看得清。你的产品如果按纯文本显示用户的消息，就不要转义，否则用户会看到自己没打过的反斜杠。
+
+按 Markdown 显示，文字就可能变成别的东西。实验输出的后五行说明了为什么不能只检查粘贴进来的那一段：片段 `[x](https://evil.example/p.png)` 只是一个 https 链接，完全合规；用户先打了「看这里!」，接起来就成了图片，消息一显示就去请求别人的服务器。先打「请看：」再粘贴代码也一样，围栏不在行首，代码块就不成立，里面的字全部生效。**危险在交界处，而片段里看不到交界。** 所以整条消息要一起写：
+
+- 相邻的文字先接成一段再转义。`<` 和 `img src=…` 分在两个节点里，单独看都没有问题。
+- `\`、`[`、`]`、`*`、`~`、反引号前面加反斜杠，`<` 写成 `&lt;`。`&` 和 `_` 只在有歧义时才改，`expense_policy` 不动。
+- `-`、`#`、`>`、`1.` 只在行首才有意思，也只在行首转义。段落开头的空白写成实体，不然缩进四格就是代码块。
+- 链接前面的 `!` 加反斜杠。链接的地址用 `new URL()` 解析之后的写法，再把括号、尖括号、反引号这些变成百分号编码：一个 `)` 就能提前结束链接。
+- 链接的文字里，方括号换成全角的，输出里的 `点我］` 就是这样来的。它本来想提前结束链接，再接上一个 `javascript:` 的。反斜杠在这里不够：有的 Markdown 库会先去掉它，再把链接文字解析一遍。
+- 标题、列表、引用、代码块和旁边的文字之间空一行，围栏一定在行首。围栏要比代码里最长的一串反引号还长。
+- 文字里的换行，行尾加一个反斜杠，写成硬换行。普通换行显示出来只是一个空格，两行会并成一行。
+- 文字里的 `www.a.test`、`https://…`、邮箱，加反斜杠不管用：解析器先去掉反斜杠，再找裸链接。写成行内代码，字一个不少，但不能点。要能点的链接，得是链接节点。
+
+**写完再核对。** 上面每一条都在猜「解析器会把什么当成记号」，猜漏一种就失守。所以把写好的整条消息真的解析一遍。先列出语法树里排版和文字以外的节点：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/platform/markdown-check.ts" region="check"
+```
+
+- **要用显示消息的那个解析器。** `react-markdown` 里面就是 `unified` 和 `remark-parse`，再加上同一个 `remark-gfm`。`<img src=https://evil.example/p.png>` 在 `marked` 看来是图片标签，在 `remark-gfm` 看来，里面的网址先变成了链接，标签就不成立。拿别的解析器或自己写的正则来核对，查的就不是用户会看到的东西。
+- **要和自己的内容比，不能只查危险的节点。** 实验里「漏了转义」那一行，`[官网](https://evil.example/login)` 只有一个 https 链接，按协议查没有问题。但输入框里没有这个链接节点，用户以为自己发的是几个字。只有编辑器知道里面该有哪些链接，所以比的是：解析出的链接和链接节点**个数、次序、地址都相同**，图片、HTML、引用式链接、脚注一个也不许有。
+- **对不上就整条降级。** 去掉全部结构，每个标点都加反斜杠再发，并提示用户。加了反斜杠的文字也要再解析一遍：识别裸链接的正则如果漏了一种写法，降级之后它还能点。这时整条放进代码块，里面的字一定不生效。不去修补出问题的那一小段，因为已经说明转义没有想周全。
+
+转义仍然要做好：核对只负责拦住，不负责保留标题和列表。解析器让本节的页面多下载 120 KB（gzip 后 35 KB）。放进有消息列表的工作台里不会增加，那里已经在用它。
+
+这些只管得住从这个输入框发出去的消息。别的客户端可以直接调接口，**显示消息的那一头还要再过滤一次**：链接只认这三种协议，外部图片不自动加载，和 [4.18](/stage-4/4-18-agent-security/) 对模型输出的要求一样。
+
+还有一样挡不住：网页里 `display:none` 的文字、零字号的文字也会一起进来，可能是写给模型看的指令。它们会显示在输入框里，发送之前看得见。
+
+### 引用会失效
+
+文档在引用之后可能改名、被删除、被收回权限。标签上的名字是选中那一刻的，不能当真。
+
+- **改名**：编号没变，标签换成新名字，照常发送。
+- **已删除、没有权限**：标签加删除线，鼠标移上去说明原因，发送时拦下，并说出是哪一份。
+- **什么时候查**：恢复草稿之后查一次，每次发送前再查一次。服务端收到请求时仍要自己检查，页面上的检查只是为了早点告诉用户。
+
+核对要等服务端回答，这段时间里用户还可能继续改。核对的是旧内容，发出的是新内容，新加的引用就没有查过；发完再清空，刚贴进来的附件也跟着没了。所以按下回车之后，编辑器先变成只读，附件也不能动，有了结果再放开。
+
+用户还可能马上切到别的会话。编辑器这时卸载的话，消息照样会发出去，却没有人清掉草稿，切回来再按一次回车就重复发送。`App.tsx` 让正在发送的那个编辑器先藏着，发完再拿掉：
+
+```tsx file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/App.tsx" lines="48-63"
+```
+
+失效状态是**查出来的**，不是用户写的，所以不放进节点。放进去会带来两个麻烦：它会进撤销历史，按撤销先撤掉一个「已删除」标记；它还会存进草稿，下次打开显示的是旧结论。
+
+本节把它写在 DOM 上。但节点的 DOM 会重建：删掉标签再撤销，回来的是新元素，标记就没了。变更监听在每次新建和更新后重新画一遍，正好补上。
+
+### 草稿存什么
+
+草稿属于 [5.1](/stage-5/5-1-workbench-architecture/) 分出的 `draft`：用户还没提交的内容，存在本机。
+
+- **存节点树，不存文字。** `editorState.toJSON()` 带着引用编号，只存文字就回不来。
+- **粘贴的长文字也存。** 它变成了附件，但仍是用户写的内容，刷新之后没了，丢的恰好是最长的那一段。图片和文件放不进 `localStorage`，附件下面写明刷新后要重新添加。
+- **带格式版本。** 早先的草稿是格式 1，没有长文字；现在是格式 2。读的时候先转成现在的样子，后面的代码只认一种格式。遇到没见过的版本，按读不出来处理。
+- **读不出来时留住原文。** 遇到不认识的节点类型，`parseEditorState` 会抛异常。直接当成没有草稿的话，用户打第一个字，自动保存就把原文盖掉了。先把它另存一份，再显示出来让用户自己复制。每一份单独用一个带时间的键，再坏一份也不覆盖上一份。只留最近 3 份，不然每坏一次就多占一份存储。
+- **存储写满时，连挪也挪不动。** 这时不能让异常抛到 React，否则整个页面都没了。原文留在原处，这一次不再自动保存，并告诉用户。
+- **不存光标。** 序列化的结果里没有选区。隔了一天回来，光标在哪里并不重要，反而多一样要兼容的数据。长文档编辑器才值得存。
+
+**键怎么写。** 同一台电脑换了账号，不能看到上一个人的草稿；两个会话、两个模块也不能互相覆盖。整个工作台用同一种键：`workbench:draft:<账号>/<模块>/<对象>`。这里模块是 `chat`，对象是会话编号；[5.7](/stage-5/5-7-human-in-the-loop/) 的审批草稿模块是 `approval`。生成和解析放在平台层，它只管隔开，不知道存的是什么：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/platform/draft-key.ts" region="draft-key"
+```
+
+退出登录时，用 `parseDraftKey` 找出这个账号的全部草稿，一次清掉。它不认早先的键，还没有搬过来的旧草稿要另外按 `workbench:draft:<账号>:` 开头去找。同一个前缀下还可能有别的写法，所以它把拆出来的几段重新写成键，和原来不一样就不认；百分号编码是坏的也不抛异常。
+
+改键就要管旧数据。早先的键是 `workbench:draft:lin:hangzhou`，用冒号分隔，也不编码。直接换成新键，用户升级之后草稿就「丢」了，所以新键里没有时要读旧键。但旧键不一定分得清是谁的：账号 `a:b` 的会话 `c`，和账号 `a` 的会话 `b:c`，写出来都是 `workbench:draft:a:b:c`。读了就可能把别人的草稿搬进这个账号。所以只认恰好分成两段的旧键，其余的不读，也不删：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/draft-slots.ts" region="old-key"
+```
+
+旧键什么时候删也有讲究。新内容**写成功之后**才删，而且只删这次真的读过的。新键里的草稿坏了，就另存一份，再去读旧键：里面可能还有一份好的。内容清空时，例如刚发送完，两个键一起删。只删新键的话，下次打开会读到旧键里那一份，发过的话又冒出来。旧键里如果是一份坏的，用户还没有见过它，先另存再删。
+
+停止输入 300 毫秒后保存。切换会话、关闭页面时不等，立刻存一次，否则最后几个字会丢。
+
+### 撤销怎样合并
+
+`HistoryPlugin` 把连续打字合并成一步：同一个文字节点、同样是逐字输入（或逐字删除）、间隔不到 1 秒。粘贴和剪切各自成一步，拼音选字的中间过程不进历史。
+
+程序插入的内容会不会自成一步，不能靠猜。先打「请核对」，停一会儿，再打「@差」并马上换成引用，然后一直撤销：
+
+```bash
+node lessons/stage-5/5-13-lexical-input/examples/run-lab.mjs history
+```
+
+```text title="运行输出"
+不加标记	「请核对@差旅制度 v2 」 → 「请核对」 → 「」
+HISTORY_PUSH_TAG	「请核对@差旅制度 v2 」 → 「请核对@差」 → 「请核对」 → 「」
+```
+
+不加标记时，撤销一次连「@差」也没了。插入的引用后面跟着一个空格，光标停在这个新的单字节点里，Lexical 就把整次修改当成又打了一个字，和前面合并。停顿超过 1 秒再选，结果又不一样。给这次更新加上 `HISTORY_PUSH_TAG`，它总是单独一步，用户选错了可以退回查询词重选。
+
+反过来，标签改名不是用户做的，用 `HISTORY_MERGE_TAG` 并进当前这一步，撤销时感觉不到它。
+
+### 读屏软件读到什么
+
+焦点一直在编辑区，高亮的建议用 `aria-activedescendant` 告诉读屏软件。容易拿不准的是编辑区的 `role`：[ARIA 的组合框模式](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/)用 `combobox`，看着很像。打印浏览器交给读屏软件的信息：
+
+```bash
+node lessons/stage-5/5-13-lexical-input/examples/aria.mjs
+```
+
+```text title="运行输出（节选）"
+role=textbox
+autocomplete: list
+multiline: true
+activedescendant: _r_0_-suggestions-1
+高亮的建议：差旅制度 v1 差旅知识库，历史版本
+
+role=combobox
+hasPopup: listbox
+expanded: true
+activedescendant: _r_0_-suggestions-1
+高亮的建议：差旅制度 v1 差旅知识库，历史版本
+```
+
+换成 `combobox`，多了「有弹出列表、已展开」，少了「多行」。组合框说的是「从列表里选一个值」，而这里主要是写一段话，偶尔才弹出建议。所以本节用 `textbox`，菜单打开、条数和加载情况由一个 `role="status"` 的区域播报。单行的搜索框、城市选择框应该用 `combobox`。
+
+这些只是浏览器给出的信息。各种读屏软件怎样念，要实际听一遍，步骤见「判题没有查什么」。
 
 ## 动手写
 
-先在仓库根目录运行 `pnpm lesson start 5.13`，再到 `workspace/5.13/src` 修改。起始代码已经包含编辑器、选项数据、菜单控制器和教学界面。每步之后在仓库根目录运行 `pnpm lesson test 5.13`，也可以用 `pnpm lesson demo 5.13 --mine` 操作当前代码。
+<Command step={1} title="开始练习" command="pnpm lesson start 5.13" />
 
-### 第一步：从光标读出查询词
+在 `workspace/5.13/src/` 里改：
 
-修改 `trigger.ts`。保留 `Trigger` 类型和 `sameTrigger`，替换文件顶部的两个 import。
-
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/trigger.ts" lines="1-2"
+```text
+ui/composer/   输入框外壳：触发、按键、菜单、引用、粘贴、写成 Markdown，不知道差旅业务
+session/       会话模块：命令、草稿、核对引用、发送
+platform/      平台层：草稿键的写法、Markdown 的解析，整个工作台共用
 ```
 
-用以下实现替换 `$getTrigger`。先排除范围选择、非文本选区和引用节点，再从光标向左匹配独立词。光标右侧如果仍在词内，菜单就保持关闭。正则允许汉字等 Unicode 字母，本例用显示名称过滤两个菜单。
+菜单的开关、建议列表、光标避开标签、发送流程、草稿的键、链接和代码块的节点、Markdown 的解析和模拟服务已经写好。要改的地方有「第几步」的注释。起始代码满足 **0 条**要求。判题会打开本机的 Chrome，在真实的编辑器里打字、选字、粘贴，全程不联网。
 
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/trigger.ts" region="trigger"
+### 第一步：触发和按键分流
+
+先写 `ui/composer/trigger.ts`，把 `// #region find-term` 和 `// #endregion find-term` 之间换成：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/trigger.ts" region="find-term"
 ```
 
-运行判题应满足 **4 条**。用 `/` 找模板，再输入 `ops@team` 检查词中间不会触发。此时 `@` 菜单能插入可见文字，预览里的引用仍为空。
+`(?<!…)` 是后行断言，要求左边**不是**某种字符。`\p{L}` 匹配任何语言的字母，包括汉字，需要 `u` 标志。
 
-### 第二步：给选中的文档保留身份
+同一个文件的 `$getTrigger` 已经写好。它把光标所在节点的文字从光标处切成两半，交给 `findTerm`。查询词刚好从节点开头算起时，再看一眼前一个节点，免得把 `ops` 和 `@team` 拆开判断：
 
-分三段替换整个 `reference.ts`。先写下列导入。
-
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/reference.ts" lines="1-11"
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/trigger.ts" region="trigger"
 ```
 
-注册 `ReferenceNode`。它是带 `refId` 的文本节点，使用 token 模式，把引用当成一个编辑单元。节点声明的状态会参与 JSON 序列化，起始页面已将 `referenceNodes` 交给 Lexical。
+再写 `ui/composer/keys.ts`。第一行导入换成：
 
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/reference.ts" region="reference-node"
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/keys.ts" lines="1-10"
 ```
 
-接着加上 `$readRequest`。先从引用节点取 ID，再从教学目录读取对应的业务字段。
+`composing` 和 `keys` 两段换成：
 
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/reference.ts" region="request"
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/keys.ts" region="composing"
 ```
 
-运行判题应满足 **6 条**。在页面用 `@` 按方向键选 v1，点保存、清空、恢复，最后预览。引用文档列表应出现 `travel / expense-policy / v1`，请求 JSON 中的 `version` 仍为 `1`。
-
-### 第三步：让输入法先接键盘，只接收纯文本剪贴板数据
-
-分两段替换整个 `inputPolicy.ts`。以下是导入。
-
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/inputPolicy.ts" lines="1-10"
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/keys.ts" region="keys"
 ```
 
-接着实现 `composingKey` 和 `registerInputPolicy`。先在高优先级键盘命令检查组合态，再控制粘贴。纯文本为空时直接结束这次粘贴，编辑区保留原内容。
+- `KEY_DOWN_COMMAND` 是所有按键的入口，在它这里返回 `true`，后面的回车、方向键命令都不会派发。这里不调用 `preventDefault()`，输入法照常工作。
+- 菜单关着时，`whenOpen` 返回 `false`，方向键照常移动光标。
+- Shift 加回车也返回 `false`，由 Lexical 插入换行。
 
-```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/inputPolicy.ts" region="input-policy"
+这些处理函数在组件里只注册一次。`submit` 和建议要用最新的 props，所以用 Effect Event 包一层：
+
+```tsx file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/Composer.tsx" region="wire"
 ```
 
-运行判题应满足 **全部 8 条**。可以切到中文拼音输入法，在编辑区输入拼音后按方向键和回车选字，观察请求预览保持原样，退出候选后再用普通回车预览。自动判题覆盖了组合态按键事件，候选窗和平台输入法行为通过上述操作观察。
+运行 `pnpm lesson test 5.13`，应满足 **3 条**。
 
-```text title="运行输出（节选）"
-  ✓ 中文输入法正在选字时，按键交给输入法
-  ✓ 粘贴以纯文本替换所选内容，保留换行并且不附带引用
-  ✓ 直接粘贴触发词不会弹出建议，随后键入仍可匹配
+### 第二步：引用和草稿
 
-全部 8 条要求都满足了。
+先写 `ui/composer/reference.ts`。文件开头的两行导入换成：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/reference.ts" lines="1-10"
 ```
+
+`node` 和 `read` 两段换成：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/reference.ts" region="node"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/reference.ts" region="read"
+```
+
+`$config` 登记节点类型和要序列化的状态，Lexical 据此生成克隆和 JSON 转换。`parse` 在读草稿时会收到任意数据，类型不对就给一个安全的默认值。
+
+然后写 `ui/composer/reference-states.ts`。从 `lexical` 的导入里加上 `$getNodeByKey`，`paint` 换成：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/reference-states.ts" region="paint"
+```
+
+颜色和删除线在 `style.css` 里，按 `data-state` 区分。发送时怎样锁住编辑器、怎样用这些结果，`session/Composer.tsx` 已经写好：
+
+```tsx file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/Composer.tsx" lines="88-104"
+```
+
+```tsx file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/Composer.tsx" lines="106-139"
+```
+
+`flushSync` 让 React 马上改完 `contentEditable`，下一行才知道焦点还在不在编辑区。
+
+最后写 `session/draft-store.ts`。第一行导入换成：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/draft-store.ts" lines="1-2"
+```
+
+`format` 到 `attach` 六段依次换成下面的内容。先是两种格式，和旧格式的转换：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/draft-store.ts" region="format"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/draft-store.ts" region="restore"
+```
+
+内容清空时怎样删：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/draft-store.ts" region="clear"
+```
+
+保存，以及「停下来才写」：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/draft-store.ts" region="save"
+```
+
+- `flush` 先看有没有待保存的改动。没改过就不写，免得两个标签页互相覆盖。
+
+打开草稿时，新键和旧键依次试。读不出来的另存一份；存储写满时连另存也做不到，就留在原处，这一次不再自动保存：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/draft-store.ts" region="open"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/session/draft-store.ts" region="attach"
+```
+
+应满足 **7 条**。用 `pnpm lesson demo 5.13 --mine` 打开页面，引用福利制度，点「收回福利制度的权限」，再发送。
+
+### 第三步：粘贴和发送
+
+链接、行首的记号、代码块的节点已经在 `ui/composer/structure.ts` 里写好，写法和第二步的引用节点一样。节点和 `Piece` 互相转换，粘贴、复制、发送都只和 `Piece` 打交道：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/structure.ts" region="pieces"
+```
+
+`ui/composer/paste.ts` 整个重写，六段依次接在一起。开头是导入和类型：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/paste.ts" lines="1-32"
+```
+
+复制和剪切时多写一份自己的格式：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/paste.ts" region="copy"
+```
+
+读的时候先检查形状，再到目录里核对编号：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/paste.ts" region="own"
+```
+
+标题、列表、代码块要自己占一行。光标停在一行中间时，先换一行再插入：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/paste.ts" region="separate"
+```
+
+分流表对应的代码，以及三个命令的注册：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/paste.ts" region="paste"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/paste.ts" region="register"
+```
+
+复制命令返回 `false`，后面 Lexical 会写 `text/plain`，剪切时再删掉原文。粘贴命令返回 `true`，因为已经处理完了。
+
+`ui/composer/rich-text.ts` 也整个重写，五段依次接上：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/rich-text.ts" region="convert"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/rich-text.ts" region="tidy"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/rich-text.ts" region="write"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/rich-text.ts" region="careful"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/rich-text.ts" region="rules"
+```
+
+从代码编辑器复制的内容也带 HTML，里面只有颜色和等宽字体，没有 `<pre>`。按 HTML 转换会把缩进压成一个空格，所以认出等宽字体之后，取纯文本那一份，当成代码块。其他没有结构的 HTML 也改用纯文本。从终端复制的没有 HTML，认不出来，只当文字：换行还在，缩进显示不出来。只有 HTML、没有纯文本时，仍然按 HTML 取文字。
+
+最后重写 `ui/composer/markdown.ts`，七段依次接上。先是文字的转义：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/markdown.ts" region="literal"
+```
+
+一行里的文字和链接：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/markdown.ts" region="line"
+```
+
+按换行切成一行行，再决定每一行是标题、列表、引用、代码块还是文字：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/markdown.ts" region="split"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/markdown.ts" region="block"
+```
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/markdown.ts" region="document"
+```
+
+粘贴的长文字和降级，都要一份不带记号的文字：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/markdown.ts" region="plain"
+```
+
+写完之后的核对和降级：
+
+```ts file="../../../../lessons/stage-5/5-13-lexical-input/solution/src/ui/composer/markdown.ts" region="compose"
+```
+
+`$compose` 在 `Composer.tsx` 的 `send` 里调用，`downgraded` 是 `true` 时提示里会说明。
+
+应满足 **11 条**。用 `pnpm lesson demo 5.13 --mine` 打开页面，先打「看这里!」，再从网页复制一个链接贴在后面，发送，看右边的 `text`。
+
+### 第四步：自己完成
+
+这一步只给要求，不给代码。
+
+**`session/commands.ts` 的 `commandNames` 和 `commandArguments`。** 建议的四种样子在 `ui/composer/types.ts` 里：`effect` 可以是插入文字、插入引用或执行动作，返回一个函数就表示去服务端取。要做到：
+
+- 加上「标准」「切换」「清空」三条命令，两个模板保留。选中「切换」和「标准」之后，文字补全成 `/切换 `、`/标准 `，接着出现参数的建议。
+- `/切换 年` 列出名字里有「年」的会话，选中就打开，草稿里不留下这段文字。会话列表和 `switchTo` 在 `context` 里。
+- `/清空` 清空输入框，按一次撤销能回来。
+- `/标准 杭` 用 `gateway.ts` 的 `searchCityLimits` 查询，选中后换成一句带金额的话，例如「杭州的住宿上限是每晚 650 元。」
+
+**`ui/composer/remote.ts` 的 `createRemote`。** 查询词每变一次，菜单就调用一次 `search`；菜单关闭或换成现成的建议时调用 `cancel`。要做到：
+
+- 停下来 200 毫秒左右才请求。
+- 查询词变了或者菜单关了，上一次的结果不再显示，哪怕它晚到。
+- 失败时显示 `failed`，被取消的请求不算失败。「正在查找」由菜单自己显示，这里不用管。
+
+全部满足是 **13 条**。
+
+### 判题没有查什么
+
+判题用调试协议发送按键和剪贴板事件，走的是真实的 Chrome，但不是真实的输入法和系统剪贴板。你在项目里给编辑器写自动化测试时，也可以用这个办法：`examples/ime.mjs` 里的 `Input.imeSetComposition` 和 `keyCode` 229 就够了。下面这些要自己打开页面看，先运行 `pnpm lesson demo 5.13 --mine`：
+
+- **真实输入法**：用拼音输入「请核对@chailv」，选字时按方向键和回车。菜单不应该跟着动，消息不应该发出去。有 Mac 的话，在 Safari 里再试一遍。
+- **手机**：在安卓和 iOS 的浏览器里打 `@`，用手指点选建议，再点「发送」。
+- **真实剪贴板**：从网页、表格软件、文件夹各复制一次，再截一张图，逐个粘贴。
+- **读屏**：Mac 按 Cmd + F5 打开旁白，Windows 可以用 [NVDA](https://www.nvaccess.org/)。走进输入框，听它念不念「差旅问题」和多行；输入 `@`，听有没有播报条数；按方向键，听有没有念出建议的名字；最后听「没有发送」的提示。
+- **两个标签页**：打开同一个会话，两边都改。本节的草稿是后写的覆盖先写的，要合并就得另外设计。
 
 ## 常见错误
 
-**在邮箱地址里也弹出 @ 提及。** 查询从整个文本查找最后一个 `@` 时会匹配邮箱。先判断光标是折叠的文本选区，再限定查询词出现在行首或空白后。
-
-**确认模板时同时生成了预览。** 同一个回车触发了选项和提交两个处理器。先根据菜单是否打开决定由谁消费，并拦下普通回车的默认行为。
-
-**手打标签也带出了文档 ID。** 从文案做字符串匹配会把普通文字升级为实体。只从注册过的引用节点读出 `refId`。
-
-**输入法选字时提前提交。** 只检查键名 `Enter` 会把输入法的确认键当成应用快捷键。先让组合期按键留给输入法，再进入菜单或预览逻辑。
-
-**粘贴带进了剪贴板里的 URI。** 纯文本为空时继续读其它 MIME 类型会改变用户贴进编辑区的内容。本节只读 `text/plain`，保留选区原内容。
+- **在中文句子里输入 @，建议一直不出来。** 触发规则要求左边是空白，这是英文的写法。改成只排除英文字母、数字和邮箱里的符号。
+- **选完拼音的那次回车，把消息发出去了。** 只判断了 `isComposing`。选字结束后到达的那次回车里它已经是 `false`，要再判断 `keyCode === 229`。
+- **剪切再粘贴，标签看着还在，请求里却没有引用。** 剪贴板里只有纯文本，编号丢了。复制和剪切时多写一份自己的格式，粘贴时先读它。
+- **草稿读不出来，新写的字又把它盖掉了。** `catch` 里什么都没做，自动保存接着写同一个键。先把原文挪到另一个键，并显示给用户。
+- **参数已经改了，列表又跳回上一次的结果。** 先发的请求后返回，直接显示了。换查询词时中止上一次，显示之前再核对它是否已经作废。
+- **先打「看这里!」再粘贴链接，发出去变成了一张图片。** 粘贴时检查过片段，发出去的却是接在一起的整条消息。发送时整条一起转义，再解析一遍，和输入框里的链接逐个对。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="用户手打了正确的 @差旅制度 v2 标签，预览中的 documents 应该是什么？"
-  options={['包含 v2，因为标签与选项同名', '空数组，手打文字没有引用节点', '包含 v1，先选列表中的历史版本', '由浏览器从文字样式里推断版本']}
-  answer={2}
-  explanation="正文仍包含手打标签。只有从菜单插入的引用节点携带 refId，同名字符串无法证明用户选中了哪一版。"
-/>
-
-<Quiz
-  type="single"
-  question="菜单显示时，用户按下组合期的 Enter，此时应当发生什么？"
-  options={['保留输入法处理权，由输入法确认候选', '先确认菜单候选，再让输入法提交汉字', '关闭菜单，把当前拼音作为草稿发出', '只插入一个换行，保留菜单高亮']}
-  answer={1}
-  explanation="组合期的回车归输入法。应用若先确认菜单，可能改变选区或插入节点，干扰输入法继续提交文字。"
-/>
-
-<Quiz
-  type="single"
-  question="有一个草稿只存 text 字段。恢复后文字完整，但引用列表为空。草稿应该存什么？"
-  options={['编辑区的全部 CSS 样式和隐藏属性', '预览字符串，再额外采样光标位置', 'Lexical 节点树的 JSON 和引用节点状态', '菜单里最近选中的版本号及高亮序号']}
+  question="产品要求引用标签里显示文档图标，点开有预览卡片，还能在卡片里切换版本。引用该用哪种节点？"
+  options={['普通文字节点，图标用 CSS 背景图', 'token 文字节点，点击时弹出卡片', '装饰节点，并实现 getTextContent', '元素节点，图标和名字各是一个子节点']}
   answer={3}
-  explanation="恢复编辑能力需要节点树。业务请求里的正文属于其他用途，推不出文档节点原来位于哪里。"
+  explanation="里面有可以操作的 React 界面，适合装饰节点。它默认没有文字，不实现 getTextContent 的话，发出的正文和复制的纯文本里都会少掉这份引用。"
 />
 
 <Quiz
   type="single"
-  question="选择建议前光标已经移动到另一段。为什么点击处理器还要重新读取当前选区？"
-  options={['确保菜单顺序每次都从最后一项开始', '重算列表布局以免窄屏滚动', '按当前鼠标位置拼接完整的草稿', '旧建议可能已失效，不能再替换原区间']}
-  answer={4}
-  explanation="菜单渲染后还可能发生选区变化。确认时验证查询范围能避免在另一个位置插入或替换文字。"
-/>
-
-<Quiz
-  type="single"
-  question="剪贴板提供了 HTML 和 URI 表示，text/plain 没有内容。本节的编辑区怎样处理？"
-  options={['取 URI 当作文本插入，减少丢失数据', '原内容保留，等待用户提供纯文本', '导入 HTML，再从 DOM 读真实标签', '优先读取 HTML，只有空选区才读 URI']}
-  answer={2}
-  explanation="本节的边界只接收 text/plain。HTML 与 URI 表示即便存在也不会进入草稿，更不会凭外观变成引用。"
-/>
-
-<Quiz
-  type="single"
-  question="用户选择了 v2，之后服务新增 v3。预览请求中的文档版本应取哪一个？"
-  options={['仍然是 v2，引用记录了选择时的版本', '自动替换成 v3，跟着目录最新版本走', '丢弃版本号，之后由查询接口补全', '同时送 v2 和 v3，让模型决定读哪一版']}
+  question="代码先调用 editor.update 插入一段文字，下一行马上读取全文准备发送，读到的却是旧内容。原因是什么？"
+  options={['更新要到微任务才提交', '读取时没有等 React 渲染完', '插入的文字被历史合并掉了', '更新监听还没有注册']}
   answer={1}
-  explanation="保留选中的版本才能回读当时的依据。失去版本后，即便文档 ID 相同，也可能读到不同的住宿上限。"
+  explanation="连着的 update 会合并，到微任务才一起提交。需要马上读到新值时加 discrete: true。编辑区不由 React 渲染，和组件更新无关。"
+/>
+
+<Quiz
+  type="multi"
+  question="用户按下回车。哪些情况下不应该提交？"
+  options={['菜单开着，建议还在加载', '光标不在正文末尾', '按住回车不放产生的重复按键', 'isComposing 是 false，keyCode 是 229']}
+  answer={[1, 3, 4]}
+  explanation="加载中的回车是想选建议，重复按键往往来自刚才选中建议的那一次，229 说明这个键已经被输入法用掉。光标在哪里不影响提交。"
+/>
+
+<Quiz
+  type="single"
+  question="给触发规则加一个新符号 #，用来引用工单，例如「参考#1024」。左边该怎么限制？"
+  options={['必须是空白，和 / 一样', '不限制，任何位置都触发', '先看正文里 # 常出现在哪些地方，再排除那些情况', '和 @ 用同一条正则，只换符号']}
+  answer={3}
+  explanation="@ 和 / 的规则不同，是因为它们在正文里的常见用法不同。# 会出现在网址的锚点、颜色值和 Markdown 标题里，要按这些情况决定。"
+/>
+
+<Quiz
+  type="single"
+  question="有人把粘贴改成：先用正则删掉 script 标签和 on 开头的属性，再赋给 innerHTML 读取文字。最大的问题是什么？"
+  options={['正则比 DOMParser 慢，粘贴会卡住', 'innerHTML 会丢掉列表的编号', '删掉 on 开头的属性会误伤正文', '仍会请求图片，而且总有正则没想到的写法']}
+  answer={4}
+  explanation="黑名单要求想全所有攻击写法，漏一种就失守。图片地址本身也会泄露「谁在什么时候粘贴了」。先用没有窗口的文档解析，再只取认识的内容。"
+/>
+
+<Quiz
+  type="single"
+  question="把「已删除」存成节点的一个状态，和正文一起进编辑器内容，会先遇到什么麻烦？"
+  options={['节点太大，草稿存不进 localStorage', '按撤销会先撤掉这个标记，重新打开草稿时看到的是旧结论', 'token 模式的节点不允许有第二个状态', '标签的文字会跟着变，正文里出现「已删除」']}
+  answer={2}
+  explanation="内容的每次变化都进撤销历史，也会存进草稿。失效与否由服务端说了算，随时会变，只适合临时画在界面上，需要时再查。"
+/>
+
+<Quiz
+  type="single"
+  question="「/标准 州」的请求已经用 abort 中止，为什么显示结果之前还要检查 signal.aborted？"
+  options={['中止只对 POST 请求有效', '中止之后浏览器会自动重试一次', '响应可能已经读完，回调正排着队等执行', 'AbortController 不能取消定时器']}
+  answer={3}
+  explanation="中止时如果响应已经到达，Promise 仍会正常完成。取数据的函数也可能没有把 signal 传下去。最后一道检查放在显示之前，两种情况都能挡住。"
 />
 
 ## 练习
 
-在 `workspace/5.13/src` 按三步完成编辑器行为。判题会检查以下要求。
-
-- 仅在光标处的独立查询词打开对应建议
-- 可用方向键和点击选择建议，选项确认与请求预览分开
-- Escape 关闭建议并保留文字，Shift 加回车换行
-- 真实引用携带版本标识，手打相同文字仍是正文
-- 保存和恢复草稿后保留正文及引用版本
-- 中文输入法正在选字时，按键交给输入法
-- 粘贴以纯文本替换所选内容，保留换行并且不附带引用
-- 直接粘贴触发词不会弹出建议，随后键入仍可匹配
+- 中文句子里输入 @ 就出现建议，邮箱、网址和「元/晚」里的符号不触发
+- 菜单打开时回车选中建议、Esc 只关菜单，菜单关着时回车发送、Shift 加回车换行
+- 拼音选字时的方向键和回车都归输入法，上屏之后才按新内容匹配
+- 引用带着文档版本发出，手打的同名文字只是正文
+- 引用的文档改名后标签跟着换，被删除或没有权限时标出来并拦下发送
+- 草稿按会话自动保存，刷新和切换后恢复，读不出来的草稿保留原文
+- 核对引用时内容不再变，中途切走会话也能发完，草稿跟着清掉
+- 在编辑器里剪切再粘贴引用还在，别处伪造的引用只当文字
+- 粘贴网页内容只留白名单里的结构，脚本、事件属性和危险链接进不来
+- 打的字和贴的字都只当文字发出，发出的链接和输入框里的一一对应
+- 粘贴的图片、文件和超长文字变成附件，不挤进输入框
+- 带参数的命令先补全参数再执行，执行动作不留下命令文字
+- 从服务端取建议时停下来才请求，过期结果丢弃，加载中回车不误发
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.13" />
 
 <Command step={2} title="判题" command="pnpm lesson test 5.13" />
 
-<Command step={3} title="查看参考答案" command="pnpm lesson demo 5.13" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.13" />
 
-选做题：将草稿保存到浏览器存储，允许刷新后恢复。遇到无法解析的草稿时，保留现在的编辑内容，并在页面提示用户。
+选做，不判题：把引用换成装饰节点，点一下就能在 v1 和 v2 之间切换。做完再跑一遍判题，看哪几条不满足了，为什么。
 
 ## 小结
 
-- Lexical 保存编辑器状态，React 管理建议列表和请求预览。
-- 提及节点同时保存可见标签和业务身份。保存草稿和生成请求需要各自的数据结构。
-- 组合期键盘事件交给输入法，普通按键再根据菜单和修饰键分流。粘贴只接收纯文本。
+- 引用是节点，编号存在节点状态里。token 文字节点删就整个删，正文和纯文本里又都有它。
+- 按键依次问输入法、菜单、提交、编辑器，回车只在一个地方决定。判断输入法要同时看 `isComposing` 和 229。
+- 触发规则跟着语言和符号走，读的是光标两边的文字，不是按键值。
+- 粘贴先分流。HTML 用 `DOMParser` 解析、按白名单取内容。自己的剪贴板格式也要核对编号。
+- 文字节点里写什么都只是字，结构记在节点上。发送时整条一起写成 Markdown，再用显示消息的解析器读一遍，和链接节点逐个对。只验粘贴的片段，看不到交界处。
+- 失效状态查出来画在界面上，不进内容。核对和发送期间内容不能变。
+- 草稿存节点树和格式版本，键按账号、模块、对象隔开。读不出来就留住原文。
 
 ## 延伸阅读
 
-<ReadingList
-  links={[
-    { title: 'Lexical · Editor State', href: 'https://lexical.dev/docs/concepts/editor-state' },
-    { title: 'Lexical · Commands', href: 'https://lexical.dev/docs/concepts/commands' },
-    { title: 'Lexical · NodeState', href: 'https://lexical.dev/docs/concepts/node-state' },
-    { title: 'MDN · KeyboardEvent.isComposing', href: 'https://developer.mozilla.org/en-US/docs/Web/API/KeyboardEvent/isComposing' },
-    { title: 'WAI-ARIA APG · Combobox Pattern', href: 'https://www.w3.org/WAI/ARIA/apg/patterns/combobox/' },
-  ]}
-/>
+- [Lexical：节点](https://lexical.dev/docs/concepts/nodes)
+- [Lexical：编辑器状态与更新](https://lexical.dev/docs/concepts/editor-state)
+- [Lexical：命令](https://lexical.dev/docs/concepts/commands)
+- [Lexical：节点状态](https://lexical.dev/docs/concepts/node-state)
+- [剪贴板规范](https://www.w3.org/TR/clipboard-apis/)
+- [调试协议的 Input 部分](https://chromedevtools.github.io/devtools-protocol/tot/Input/)

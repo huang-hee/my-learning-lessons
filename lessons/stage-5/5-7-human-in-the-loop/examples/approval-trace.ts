@@ -1,21 +1,25 @@
-import { createAgent, evidence, runs } from '../solution/src/localAgent.ts';
+import { waitingRun } from '../solution/src/demo.ts';
+import { readReviews } from '../solution/src/review.ts';
+import { createServer } from '../solution/src/server.ts';
 
-const agent = createAgent(async () => {});
-const key = { run_id: runs[0]!.id, call_id: 'call_save_note' };
-const first = await agent.approve(key, {
-  decision: 'approve',
-  arguments: { title: '核对后的报销提醒', content: evidence.quote },
+const draft = { title: '差旅住宿标准', content: '住宿每晚最高报销 500 元。' };
+const save = { callId: 'call_save_note', name: 'save_note', arguments: draft };
+const { agent } = createServer({
+  events: waitingRun('run_travel', save, Date.now()),
+  now: () => Date.now(),
+  wait: () => Promise.resolve(),
 });
+const key = { run_id: 'run_travel', call_id: 'call_save_note' };
+
+const first = await agent.approve(key, { decision: 'approve', arguments: draft });
 const second = await agent.approve(key, {
   decision: 'approve',
-  arguments: { title: '重复点击后改了标题', content: '这份修改没有生效。' },
+  arguments: { ...draft, content: '住宿每晚最高报销 650 元。' },
 });
 const third = await agent.approve(key, { decision: 'reject' });
+const [review] = readReviews(key.run_id, await agent.readEvents(key.run_id, 0));
 
-console.log('同意 →', first.status);
-console.log('再次同意但传了不同参数 →', second.status);
-const events = agent.getSnapshot().filter((event) => event.run_id === key.run_id);
-const resolutions = events.filter((event) => event.type === 'tool.approval_resolved');
-console.log('决定事件条数 →', resolutions.length);
-console.log('生效标题 →', resolutions[0]?.data.arguments.title);
-console.log('改为拒绝 →', third.status, 'code' in third ? third.code : '');
+console.log('甲同意，参数写 500 元 →', first.status);
+console.log('乙同意，参数写 650 元 →', second.status);
+console.log('丙拒绝 →', third.status, 'code' in third ? third.code : '');
+console.log('执行的参数 →', review?.final?.['content']);

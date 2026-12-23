@@ -1,0 +1,327 @@
+{
+  "cases": [
+    {
+      "mistake": "导入失败几次以后，整个服务都连不上数据库",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "        try (Connection connection = dataSource.getConnection()) {",
+          "replace": ["        Connection connection = dataSource.getConnection();", "        {"]
+        }
+      ],
+      "fails": ["批量导入：几百条一起发给数据库，中途出错时一条也不留，连接还回连接池"]
+    },
+    {
+      "mistake": "部署新版本时应用起不来，提示 checksum mismatch",
+      "edits": [
+        {
+          "file": "src/main/resources/db/migration/V1__create_sessions.sql",
+          "find": ["  updated_at timestamptz not null", ");"],
+          "replace": [
+            "  updated_at timestamptz not null,",
+            "  version    integer not null default 0",
+            ");"
+          ]
+        },
+        {
+          "file": "src/main/resources/db/migration/V2__add_session_version.sql",
+          "find": "alter table sessions add column version integer not null default 0;",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "升级迁移：已有的会话和消息都保留，版本号从 0 开始，消息表有按会话的索引；不改动已经执行过的 V1"
+      ]
+    },
+    {
+      "mistake": "读会话详情时报 LazyInitializationException",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/JpaSessionStore.java",
+          "find": [
+            "    @Transactional(readOnly = true)",
+            "    public SessionDetail detail(String id) {",
+            "        SessionEntity session = sessions.findWithMessagesById(id)"
+          ],
+          "replace": [
+            "    public SessionDetail detail(String id) {",
+            "        SessionEntity session = sessions.findById(id)"
+          ]
+        }
+      ],
+      "fails": [
+        "存进去的内容原样取出，引号、分号、百分号都不会被当成 SQL",
+        "会话详情带全部消息，按时间从早到晚；会话不存在时抛出 SessionNotFoundException",
+        "追加消息会更新最近活跃时间，不改变版本号；消息编号重复时抛出异常，不覆盖原来的"
+      ]
+    },
+    {
+      "mistake": "会话一多，列表接口就变慢",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/JpaSessionStore.java",
+          "find": "        return sessions.list(filter.ownerId(), filter.keyword(), filter.limit());",
+          "replace": [
+            "        return sessions.findAll(org.springframework.data.domain.Sort.by(\"updatedAt\", \"id\").descending()).stream()",
+            "                .filter(s -> filter.ownerId() == null || filter.ownerId().equals(s.getOwnerId()))",
+            "                .filter(s -> filter.keyword() == null || s.getTitle().contains(filter.keyword()))",
+            "                .limit(filter.limit())",
+            "                .map(s -> new SessionSummary(s.getId(), s.getTitle(), s.getVersion(), s.getUpdatedAt(),",
+            "                        s.getMessages().isEmpty() ? null : s.getMessages().getLast().toMessage().content()))",
+            "                .toList();"
+          ]
+        }
+      ],
+      "fails": ["列 20 个会话和列 2 个会话，执行的 SQL 条数一样；只要几个时，不把所有会话都取回来"]
+    },
+    {
+      "mistake": "筛选条件里带一个单引号就报错，甚至查出别人的会话",
+      "edits": [
+        {
+          "file": "src/main/resources/mapper/SessionMapper.xml",
+          "find": "#{ownerId}",
+          "replace": "'${ownerId}'"
+        }
+      ],
+      "fails": ["所有者和关键词都可以不填；填了就只列出符合的，% 和 _ 按普通字符匹配"]
+    },
+    {
+      "mistake": "刚改好的标题，过一会儿又变了回去",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/MyBatisSessionStore.java",
+          "find": "        if (mapper.rename(id, expectedVersion, title) == 1) {",
+          "replace": [
+            "        SessionMapper.Row row = mapper.find(id);",
+            "        if (row != null && row.version() == expectedVersion) {",
+            "            mapper.rename(id, title);"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/SessionMapper.java",
+          "find": "            where id = #{id} and version = #{expectedVersion}",
+          "replace": "            where id = #{id}"
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/SessionMapper.java",
+          "find": "    int rename(String id, int expectedVersion, String title);",
+          "replace": "    int rename(String id, String title);"
+        }
+      ],
+      "fails": ["两个人同时改名，后提交的得到 SessionConflictException，先提交的不被覆盖"]
+    },
+    {
+      "shortcut": "JPA 的冲突只在读出来时检查，实体上没有 @Version",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/SessionEntity.java",
+          "find": "    @Version",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/JpaSessionStore.java",
+          "find": "        session.setTitle(title);",
+          "replace": ["        session.setTitle(title);", "        session.bump();"]
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/SessionEntity.java",
+          "find": "    public Integer getVersion() {",
+          "replace": [
+            "    void bump() {",
+            "        version++;",
+            "    }",
+            "",
+            "    public Integer getVersion() {"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/SessionEntity.java",
+          "find": ["        this.updatedAt = now;", "    }"],
+          "replace": ["        this.updatedAt = now;", "        this.version = 0;", "    }"]
+        }
+      ],
+      "fails": ["两个人同时改名，后提交的得到 SessionConflictException，先提交的不被覆盖"]
+    },
+    {
+      "shortcut": "用脏检查改 updatedAt，追加消息也会让版本号加一",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/SessionEntity.java",
+          "find": "    public Instant getUpdatedAt() {",
+          "replace": [
+            "    public void setUpdatedAt(Instant updatedAt) {",
+            "        this.updatedAt = updatedAt;",
+            "    }",
+            "",
+            "    public Instant getUpdatedAt() {"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/JpaSessionStore.java",
+          "find": [
+            "        if (sessions.touch(sessionId, message.createdAt()) == 0) {",
+            "            throw new SessionNotFoundException(sessionId);",
+            "        }"
+          ],
+          "replace": [
+            "        sessions.findById(sessionId)",
+            "                .orElseThrow(() -> new SessionNotFoundException(sessionId))",
+            "                .setUpdatedAt(message.createdAt());"
+          ]
+        }
+      ],
+      "fails": ["追加消息会更新最近活跃时间，不改变版本号；消息编号重复时抛出异常，不覆盖原来的"]
+    },
+    {
+      "shortcut": "用 merge 存消息，编号重复时悄悄覆盖原来的",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/JpaSessionStore.java",
+          "find": "        entities.persist(new MessageEntity(session, message));",
+          "replace": "        entities.merge(new MessageEntity(session, message));"
+        }
+      ],
+      "fails": ["追加消息会更新最近活跃时间，不改变版本号；消息编号重复时抛出异常，不覆盖原来的"]
+    },
+    {
+      "shortcut": "导入时每条各自提交",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "            connection.setAutoCommit(false);",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "                connection.commit();",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "                connection.rollback();",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "                    insert.addBatch();",
+          "replace": "                    insert.executeUpdate();"
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "                insert.executeBatch();",
+          "replace": ""
+        }
+      ],
+      "fails": ["批量导入：几百条一起发给数据库，中途出错时一条也不留，连接还回连接池"]
+    },
+    {
+      "shortcut": "关键词用 like，没有转义 % 和 _",
+      "edits": [
+        {
+          "file": "src/main/resources/mapper/SessionMapper.xml",
+          "find": "position(#{keyword} in s.title) > 0",
+          "replace": "s.title like '%' || #{keyword} || '%'"
+        }
+      ],
+      "fails": ["所有者和关键词都可以不填；填了就只列出符合的，% 和 _ 按普通字符匹配"]
+    },
+    {
+      "shortcut": "关键词用 ${} 拼进 SQL",
+      "edits": [
+        {
+          "file": "src/main/resources/mapper/SessionMapper.xml",
+          "find": "position(#{keyword} in s.title) > 0",
+          "replace": "position('${keyword}' in s.title) > 0"
+        }
+      ],
+      "fails": ["所有者和关键词都可以不填；填了就只列出符合的，% 和 _ 按普通字符匹配"]
+    },
+    {
+      "shortcut": "导入时把内容拼进 insert 语句",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": [
+            "            try (PreparedStatement insert = connection.prepareStatement(sql)) {"
+          ],
+          "replace": [
+            "            try (java.sql.Statement insert = connection.createStatement()) {"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": [
+            "                    insert.setString(1, message.id());",
+            "                    insert.setString(2, sessionId);",
+            "                    insert.setString(3, message.role());",
+            "                    insert.setString(4, message.content());",
+            "                    insert.setObject(5, message.createdAt().atOffset(UTC));",
+            "                    insert.addBatch();"
+          ],
+          "replace": [
+            "                    insert.addBatch(sql.replace(\"(?, ?, ?, ?, ?)\", \"('%s', '%s', '%s', '%s', '%s')\"",
+            "                            .formatted(message.id(), sessionId, message.role(), message.content(), message.createdAt())));"
+          ]
+        }
+      ],
+      "fails": ["批量导入：几百条一起发给数据库，中途出错时一条也不留，连接还回连接池"]
+    },
+    {
+      "shortcut": "在一个事务里逐条执行 insert，不用批处理",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "                    insert.addBatch();",
+          "replace": "                    insert.executeUpdate();"
+        },
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "                insert.executeBatch();",
+          "replace": ""
+        }
+      ],
+      "fails": ["批量导入：几百条一起发给数据库，中途出错时一条也不留，连接还回连接池"]
+    },
+    {
+      "shortcut": "导入时自己新建连接，不从连接池借",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/MessageImporter.java",
+          "find": "dataSource.getConnection()",
+          "replace": "java.sql.DriverManager.getConnection(\n                System.getProperty(\"spring.datasource.url\", \"\"))"
+        }
+      ],
+      "fails": ["批量导入：几百条一起发给数据库，中途出错时一条也不留，连接还回连接池"]
+    },
+    {
+      "shortcut": "V2 只加版本号，没有建索引",
+      "edits": [
+        {
+          "file": "src/main/resources/db/migration/V2__add_session_version.sql",
+          "find": [
+            "create index messages_session_created_idx",
+            "  on messages (session_id, created_at, id);"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "升级迁移：已有的会话和消息都保留，版本号从 0 开始，消息表有按会话的索引；不改动已经执行过的 V1"
+      ]
+    },
+    {
+      "shortcut": "列表全部取出来，再在 Java 里截断",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/sessions/MyBatisSessionStore.java",
+          "find": "        return mapper.list(filter);",
+          "replace": [
+            "        SessionFilter all = new SessionFilter(filter.ownerId(), filter.keyword(), Integer.MAX_VALUE);",
+            "        return mapper.list(all).stream().limit(filter.limit()).toList();"
+          ]
+        }
+      ],
+      "fails": ["列 20 个会话和列 2 个会话，执行的 SQL 条数一样；只要几个时，不把所有会话都取回来"]
+    }
+  ]
+}

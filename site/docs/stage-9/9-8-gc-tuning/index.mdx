@@ -2,10 +2,11 @@
 lesson: '9.8'
 language: java
 goals:
-  - 列出当前 JVM 的垃圾收集器
-  - 读取内存池名称
-  - 用 GC 日志观察一次回收请求
-  - 解释参数实验为什么不能用耗时作唯一结论
+  - 判断一个对象会不会被回收，说清 GC Roots 有哪些、为什么互相引用不会泄漏
+  - 说清停顿从哪里来，Serial、Parallel、G1、ZGC 各自用什么换什么
+  - 逐行读懂一段 G1 日志，认出 Young、Mixed、Full 和并发标记
+  - 用固定负载做一次前后对比，判断该改代码、改堆大小，还是改回收器
+  - 按步骤排查频繁的 Full GC，并给容器里的 Java 进程定下堆大小
 prerequisites:
   - '9.1'
   - '9.2'
@@ -13,79 +14,725 @@ prerequisites:
 
 ## 为什么需要
 
-GC 调优需要可观察证据。课程程序列出收集器和内存池，分配并释放一批对象，再请求回收。真实日志由 JVM 的统一日志参数写入文件。
+Agent 服务的一个接口平时 5 毫秒就能返回，却总有一批请求同时慢了三四十毫秒。数据库没有慢查询，CPU 也没有满。打开 GC 日志，那一刻写着：
+
+```text title="GC 日志"
+GC(581) Pause Full (Allocation Failure) 92M->72M(92M) 30.491ms
+```
+
+`Pause` 是说：为了回收垃圾，整个进程的业务线程都停了下来。
+
+V8 也有垃圾回收，但前端很少需要管它：一个页面只服务一个人，卡 10 毫秒没人知道。Java 服务一个进程几百个请求同时在跑，停一次就是全部一起停。Java 还给了你几百个参数，网上的「调优大全」随手能抄，抄错了更慢。
+
+这一节先弄清楚三件事：什么算垃圾、为什么要停、几种回收器怎么让它停得少。然后学会读日志，拿同一个负载程序跑九遍，看改代码和改参数各能换来多少。最后修好一个从头到尾都在做 Full GC 的服务。
+
+<Note>先在仓库根目录执行 `cd lessons/stage-9/9-8-gc-tuning`，再执行 `javac -d target/ex examples/*.java`（PowerShell 里写成 `javac -d target/ex (Get-ChildItem examples/*.java)`）。示例都带着不超过 1 GB 的堆上限，单次运行不超过 20 秒。对比参数时一次只跑一个，同时跑几个，数字就没有意义了。</Note>
+
+<Note>带 `*` 的 `-Xlog:gc*` 要加引号，否则 zsh 会把星号当成文件名去匹配，报「no matches found」。PowerShell 里请给所有 `-XX:`、`-Xlog:` 开头的参数加上单引号，行尾表示命令没完的 `\` 换成反引号。</Note>
 
 ## 原理
 
-`getGarbageCollectorMXBeans()` 返回当前收集器及其计数，`getMemoryPoolMXBeans()` 返回内存池。`System.gc()` 只是请求，不保证同步回收，因此判题使用 `-Xlog:gc:file=...` 检查 JVM 是否产生日志文件，而不假设固定次数或耗时。
+### 什么样的对象算垃圾
 
-<Figure name="stage-9/9-8-gc-tuning/overview" alt="程序列出收集器和内存池，分配后请求 GC，JVM 通过 Xlog gc 写出事件日志。" caption="图 1　GC 观察链路" />
+两个对象互相引用，外面再没有人用它们：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/Reach.java" region="node"
+```
+
+`WeakReference` 是弱引用：能通过它拿到对象，但它不阻止回收。拿它看对象还在不在：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/Reach.java" region="check"
+```
+
+```bash
+java -Xmx64m -cp target/ex Reach
+```
+
+```text title="运行输出"
+只互相引用：已回收
+静态字段引用着其中一个：还在
+静态字段置空之后：已回收
+```
+
+一种直觉的做法是给每个对象记一个数，有几处引用它就是几，减到 0 就回收，这叫**引用计数**，PHP 平时就是这么做的。两个对象互相引用时，各自的数都是 1，永远到不了 0，PHP 要另外找一遍这样的环。
+
+Java 和 V8 都不数数，而是从一批「肯定在用」的地方出发，沿着引用一路走。走得到的是活的，走不到的全是垃圾，这叫**可达性分析**。互相引用的两个对象谁也走不到，一起回收。出发的地方叫 **GC Roots**，常见的有：
+
+- 每条线程的栈帧里，当前还会用到的局部变量和参数；
+- 类的静态字段，9.7 找到的好几处泄漏都从这里开始；
+- 正在当锁用的对象，还有 JNI（调用 C 代码）持有的引用；
+- 虚拟机自己留着的，例如系统类加载器。
+
+所以 Java 里的「内存泄漏」和 C 不一样：不是忘了释放，而是**你不再需要它，却还有一条路能走到它**。
+
+除了弱引用，还有两种：`SoftReference` 指向的对象到内存不够时才回收，`PhantomReference` 用来在对象被回收之后得到通知。普通的 `=` 赋值都是强引用，走得到就绝不回收。
+
+<Note>`System.gc()` 是请求虚拟机做一次完整的回收，示例里用它是为了立刻看到结果。业务代码里不要写，它会让所有线程停下来。</Note>
+
+### 停顿从哪里来
+
+沿着引用走的时候，如果业务线程还在改引用，走到一半地图就变了，活的对象可能被漏掉。最省事的办法是让业务线程全部停下，这叫 **Stop The World**，日志里就是 `Pause`。
+
+找出活的对象之后，腾地方有三种办法：
+
+| 办法 | 怎么做 | 代价 |
+| --- | --- | --- |
+| 标记清除 | 垃圾原地标成空闲 | 空闲的地方东一块西一块，放不下大数组 |
+| 标记整理 | 活的对象往一头挪，剩下连成一片 | 要挪动，还要改掉指向它们的引用 |
+| 复制 | 活的对象抄到另一块空地，原来那块整片清空 | 要留出一块空地 |
+
+后两种都要**移动对象**。移动时引用的地址会变，业务线程这时候去读就会读错，这是第二个要停下来的理由。
+
+复制有个特点：花的时间只和**活着的**对象有多少有关，垃圾再多也不碰。如果一块内存里 98% 是垃圾，复制就非常划算。下一节说的正是怎么凑出这样一块内存。
+
+### 分代：大多数对象活不久
+
+一个请求里拼的字符串、装的列表，请求结束就没用了；而缓存、会话、配置一活就是几天。这个规律叫**分代假说**：绝大多数对象很快就死，熬过几次回收的对象往往还会活很久。
+
+所以把堆分成两块。**新生代**放刚分配的，回收得勤，用复制；**老年代**放长期存活的，尽量少碰。新生代里又分一块 Eden 和两块 Survivor。示例 `Ages` 留下 300 KB，再不停地制造垃圾：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/Ages.java" region="ages"
+```
+
+```bash
+java -XX:+UseSerialGC -Xms32m -Xmx32m -XX:MaxTenuringThreshold=3 \
+  -Xlog:gc,gc+age=trace -cp target/ex Ages
+```
+
+```text title="运行输出（节选，去掉了时间，数字取决于机器）"
+GC(0) - age   1:     374976 bytes,     374976 total
+GC(0) Pause Young (Allocation Failure) 9M->1M(30M) 0.264ms
+GC(1) - age   1:       1016 bytes,       1016 total
+GC(1) - age   2:     373960 bytes,     374976 total
+GC(2) - age   1:       1016 bytes,       1016 total
+GC(2) - age   3:     373960 bytes,     374976 total
+GC(3) - age   1:       1016 bytes,       1016 total
+```
+
+盯住 37 万字节的那一份：第一次回收后 `age 1`，然后 2、3，第四次就从年龄表里消失了，它去了老年代，这叫**晋升**。年龄就存在 9.7 看过的对象头里。每次回收前有 9 MB，留下 1 MB，只用了 0.3 毫秒，因为要抄的只有那 300 多 KB。`Allocation Failure` 不是出错，意思是 Eden 满了，放不下新对象，这是最普通的回收原因。
+
+<Figure
+  name="stage-9/9-8-gc-tuning/generations"
+  alt="上半部分是新生代：new byte[1000] 分配到 Eden，没人引用的不复制，整片区域直接清空；还活着的复制到 Survivor，年龄为 1，再复制到另一块 Survivor，年龄为 2，再到年龄 3，之后晋升到下半部分的老年代 Old。太大的数组不经过新生代，直接分配在老年代。"
+  caption="图 1　Young GC 每复制一次，年龄加 1，到了 MaxTenuringThreshold 就晋升"
+/>
+
+`MaxTenuringThreshold` 默认是 15，但不是一定要熬到 15。Survivor 放不下时，年龄小的也会提前过去。本该很快死掉的对象提前进了老年代，要等老年代回收才能清掉，这是老年代涨得快的常见原因。
+
+还差一个问题：Young GC 只看新生代，可是老年代里的对象也可能引用着新生代的对象，难道要把老年代也走一遍？不用。每次给引用字段赋值时，虚拟机都会多执行几条指令，记下「老年代的这个位置改过」，这叫**写屏障**，记下来的那份名单叫**记忆集**。Young GC 只要从 GC Roots 和记忆集出发就够了。
+
+### 四种回收器
+
+「怎么停、停多久」没有唯一的最好答案，所以 HotSpot 带了好几种回收器，启动时选一种：
+
+| 回收器 | 怎么工作 | 适合 |
+| --- | --- | --- |
+| Serial | 停下来，一条线程回收 | 单核、堆一两百 MB 的小进程 |
+| Parallel | 停下来，很多条线程一起回收 | 离线任务，停一两秒无所谓 |
+| G1 | 堆切成小块，每次停顿只收一部分 | 大多数服务 |
+| ZGC | 标记、移动都和应用同时进行 | 堆很大，或停几十毫秒都不行 |
+
+启用它们的参数依次是 `-XX:+UseSerialGC`、`-XX:+UseParallelGC`、`-XX:+UseG1GC`、`-XX:+UseZGC`，只能写一个。
+
+选的时候看两个指标，它们常常互相矛盾：**吞吐**是应用真正干活的时间占多少，**停顿**是一次停多久。Parallel 重吞吐，ZGC 重停顿，G1 居中。
+
+不写参数时用哪一种？问你自己的虚拟机：
+
+```bash
+java -XX:+PrintFlagsFinal -version \
+  | grep -E "MaxHeapSize|UseG1GC|UseSerialGC"
+java -XX:ActiveProcessorCount=1 -XX:+PrintFlagsFinal -version \
+  | grep -E "UseG1GC|UseSerialGC"
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+   size_t MaxHeapSize      = 12884901888    {product} {ergonomic}
+     bool UseG1GC          = true           {product} {ergonomic}
+     bool UseSerialGC      = false          {product} {default}
+
+     bool UseG1GC          = false          {product} {default}
+     bool UseSerialGC      = true           {product} {ergonomic}
+```
+
+`ergonomic` 是说这个值由虚拟机看着机器定的。第二条命令假装只有一个核，默认就变成了 Serial。规则写在 JDK 21 源码 `os.cpp` 的 `is_server_class_machine` 里：至少两个处理器，**并且**内存不低于 1792 MB（2 GB 减去 256 MB 的余量）才用 G1，否则用 Serial。**容器少于两个核，或者内存不到约 1.8 GB，默认就是 Serial**，很多小容器都在这个范围里，和你电脑上的不是同一种，所以线上要把回收器写明。这里演示了处理器那一半，内存那一半是照源码说的。
+
+Serial 和 Parallel 的老年代满了怎么办？停下来，把整个堆标记、整理一遍，这就是 **Full GC**。堆越大、活的对象越多，停得越久。G1 和 ZGC 就是为了避开它。
+
+<Note>有的 JDK 还带着 Shenandoah，思路和 ZGC 接近。老文章里常见的 CMS 从 JDK 14 起已经删掉，照着配 `-XX:+UseConcMarkSweepGC`，进程会启动不了。</Note>
+
+### G1：把堆切成很多小块
+
+G1 不再给新生代、老年代各划一大片连续的地方，而是把堆切成许多同样大的**区域**（region）。区域大小是 1 MB 到 32 MB 之间的 2 的幂，虚拟机按堆的大小选，目标是两千个左右；堆小的时候一格就是最小的 1 MB，64 MB 的堆只有 64 格。每个区域临时当 Eden、Survivor 或者 Old，用完清空，下次可以换个身份。
+
+<Figure
+  name="stage-9/9-8-gc-tuning/g1-regions"
+  alt="左右各 16 个格子。左边是 Pause Young (Mixed) 之前：E、S、O、H 和空闲区域交错分布，其中三个 O 被选中。右边是之后：原来的 E、S 和选中的三个 O 都变空，活的对象复制到了原来空闲的两格里，一格成为 S，一格成为 O；没选中的 O 和占两格的大对象 H 原地不动。"
+  caption="图 2　混合回收：新生代全收，老年代只挑垃圾最多的几个区域"
+/>
+
+这样切有两个好处。新生代要几个区域可以随时调：你用 `-XX:MaxGCPauseMillis` 说希望一次停多久（默认 200 毫秒），G1 根据前几次的实际耗时，决定下次放几个 Eden。老年代也不用一次收完，每次停顿只带上几个区域，这叫**混合回收**，日志里是 `Pause Young (Mixed)`。
+
+要挑出垃圾最多的老年代区域，得先知道每个区域里活着多少。当老年代占到堆的 45%（`InitiatingHeapOccupancyPercent`，之后 G1 会自己调整），就开始一次**并发标记**：
+
+<Figure
+  name="stage-9/9-8-gc-tuning/concurrent-mark"
+  alt="左列是停顿，右列是并发，从上往下是时间顺序：Pause Young (Concurrent Start) 顺带记下 GC Roots 直接引用的对象；Concurrent Mark From Roots 和应用同时运行，沿着引用标记整个堆；Pause Remark 补上标记期间改过的引用，回收全空的区域；Concurrent Rebuild Remembered Sets 记下谁引用着要回收的老年代区域；Pause Cleanup 定下哪些 Old 区域值得收；最后由 Pause Young (Mixed) 分几次真正回收老年代。并发期间应用继续处理请求。"
+  caption="图 3　最费时间的标记和应用同时进行，只有三小段需要停"
+/>
+
+标记时业务线程还在改引用，会不会漏？G1 也靠写屏障：引用被改掉之前，先把旧的那个记下来。`Remark` 停一小下，把记下来的补着走完。宁可把几个已经死了的当成活的，下次再收，也不会漏掉活的。
+
+G1 有两种走不下去的时候，都会退回一次整堆的 `Pause Full`：
+
+- 并发标记还没做完，老年代已经满了；
+- 复制时找不到空区域。日志里会先出现 `(Evacuation Failure)`，意思是有对象抄不走。
+
+#### 大对象
+
+一个对象占到半个区域以上，G1 就把它当成**大对象**（humongous）：不进 Eden，直接占用一个或几个相连的完整区域，剩下的零头谁也不能用。同样分配 600 MB，每块 100 KB 和 600 KB 差别很大：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/Humongous.java" region="allocate"
+```
+
+```bash
+java -Xmx64m -Xlog:gc,gc+heap=info -cp target/ex Humongous 100
+java -Xmx64m -Xlog:gc,gc+heap=info -cp target/ex Humongous 600
+```
+
+```text title="两次运行的统计（区域大小 1 MB，次数取决于机器）"
+每块 100 KB：17 次 Pause Young (Normal) (G1 Evacuation Pause)
+每块 600 KB：40 次 Pause Young (Concurrent Start) (G1 Humongous Allocation)
+```
+
+第二次连每次回收的原因都变了，还几乎每次都想启动一轮并发标记。600 KB 占了 1 MB 的区域，将近一半是浪费。
+
+这也回答了 9.7 留下的问题：`-Xmx16m` 为什么只放得下 7 个 1 MB 的数组？区域是 1 MB，数组加上 16 字节的头刚好超过一格，要占两格。16 格除以 2 是 8，再去掉别的对象占的，就只剩 7 个。遇到大对象，先看能不能不要一次拼出这么大的东西；实在需要，再用 `-XX:G1HeapRegionSize` 把区域调大。
+
+### ZGC：连移动对象也不停
+
+ZGC 把移动对象也放到应用运行时做。难点前面说过：对象搬走了，业务线程手里还是旧地址。它的办法是在引用的 64 位里留几位当标记，业务线程每次从堆里读引用时，先执行几条指令看一眼标记（**读屏障**），发现对象搬走了就换成新地址，顺手把字段也改对。
+
+于是需要停的只剩三个很短的点，和堆多大没有关系：
+
+```bash
+java -Xmx256m -XX:+UseZGC -Xlog:gc,gc+phases:file=target/zgc.log \
+  -cp target/ex Load builder
+```
+
+```text title="target/zgc.log（节选，数字取决于机器）"
+[0.085s][info][gc,phases] GC(0) Pause Mark Start 0.008ms
+[0.105s][info][gc,phases] GC(0) Pause Mark End 0.006ms
+[0.109s][info][gc,phases] GC(0) Pause Relocate Start 0.005ms
+[1.366s][info][gc       ] Allocation Stall (main) 14.956ms
+```
+
+停顿不到百分之一毫秒。但是看最后一行：应用分配得太快，ZGC 来不及腾出空间，`main` 只好原地等了 15 毫秒，这叫**分配停滞**。它不算在停顿里，请求却一样被挡住。日志里偶尔还有 `Relocation Stall`，是搬对象时找不到空地方，线程同样要等。所以 ZGC 要给足够大的堆。它的引用也不能压缩成 4 字节，同样的数据占得更多。
+
+JDK 21 里的 ZGC 默认不分代，每次都要标记整个堆。加上 `-XX:+ZGenerational` 就分代，从 JDK 23 起默认如此。
+
+### 逐行读一段日志
+
+`-Xlog:gc*` 打开所有和 gc 有关的日志，`:file=` 写进文件。用负载程序 `Load` 跑一次，它常驻约 45 MB 会话，处理 20 万个请求：
+
+```bash
+java -Xmx128m '-Xlog:gc*:file=target/full.log' \
+  -cp target/ex Load builder
+```
+
+先看第一次回收：
+
+```text title="target/full.log（节选，数字取决于机器）"
+[0.054s][info][gc,start    ] GC(0) Pause Young (Normal) (G1 Evacuation Pause)
+[0.055s][info][gc,task     ] GC(0) Using 3 workers of 14 for evacuation
+[0.062s][info][gc,phases   ] GC(0)   Pre Evacuate Collection Set: 0.07ms
+[0.062s][info][gc,phases   ] GC(0)   Merge Heap Roots: 2.28ms
+[0.062s][info][gc,phases   ] GC(0)   Evacuate Collection Set: 5.01ms
+[0.062s][info][gc,phases   ] GC(0)   Post Evacuate Collection Set: 0.11ms
+[0.062s][info][gc,heap     ] GC(0) Eden regions: 23->0(14)
+[0.062s][info][gc,heap     ] GC(0) Survivor regions: 0->3(3)
+[0.062s][info][gc,heap     ] GC(0) Old regions: 2->21
+[0.062s][info][gc,heap     ] GC(0) Humongous regions: 0->0
+[0.062s][info][gc          ] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 24M->23M(128M) 7.782ms
+[0.062s][info][gc,cpu      ] GC(0) User=0.01s Sys=0.01s Real=0.01s
+```
+
+| 看到的 | 意思 |
+| --- | --- |
+| `[0.054s]` | 进程启动后的秒数 |
+| `GC(0)` | 第几次回收，同一次的行编号相同 |
+| `gc,start` 行 | 停顿开始。`Normal` 是种类，后面的括号是原因：Eden 满了 |
+| `Using 3 workers of 14` | 用了 3 条回收线程，最多可以用 14 条 |
+| `Merge Heap Roots` | 整理记忆集，看老年代哪里引用着新生代 |
+| `Evacuate Collection Set` | 复制活的对象，停顿的大头通常在这里 |
+| `Eden regions: 23->0(14)` | 收之前 23 个，收之后 0 个，下一轮打算用 14 个 |
+| `Old regions: 2->21` | 晋升了 19 个区域 |
+| `24M->23M(128M) 7.782ms` | 收之前用了 24 MB，收之后 23 MB，堆现在 128 MB，停了 7.782 毫秒 |
+| `User`、`Real` | 所有回收线程一共用的 CPU 时间，和实际过去的时间 |
+
+这一次回收很反常：24 MB 只收掉 1 MB，还直接晋升了 19 个区域。因为程序刚启动，正在装会话，几乎全是活的，Survivor 也放不下。**活的对象多，停顿就长**，这是它停了近 8 毫秒的原因。程序跑起来之后，日志变成这样：
+
+```text title="target/full.log（节选，数字取决于机器）"
+[0.098s][info][gc          ] GC(5) Pause Young (Concurrent Start) (G1 Evacuation Pause) 87M->70M(128M) 2.600ms
+[0.098s][info][gc          ] GC(6) Concurrent Mark Cycle
+[0.104s][info][gc          ] GC(7) Pause Young (Normal) (G1 Evacuation Pause) 93M->76M(128M) 2.310ms
+[0.113s][info][gc,marking  ] GC(6) Concurrent Mark From Roots 13.537ms
+[0.114s][info][gc          ] GC(6) Pause Remark 93M->77M(128M) 0.443ms
+[0.116s][info][gc,marking  ] GC(6) Concurrent Rebuild Remembered Sets and Scrub Regions 2.564ms
+[0.116s][info][gc          ] GC(6) Pause Cleanup 84M->84M(128M) 0.042ms
+[0.116s][info][gc          ] GC(6) Concurrent Mark Cycle 18.050ms
+[0.119s][info][gc          ] GC(9) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 87M->72M(128M) 2.272ms
+[0.124s][info][gc          ] GC(10) Pause Young (Mixed) (G1 Evacuation Pause) 100M->78M(128M) 3.202ms
+```
+
+和图 3 一一对应。整轮标记 18 毫秒，应用真正停下的只有 0.443 加 0.042 毫秒。标记途中，编号 7 的 Young GC 照常插了进来。`Prepare Mixed` 是最后一次普通的 Young，它之后才开始带上老年代区域。
+
+读日志时不用每行都看，先抓三样：有没有 `Pause Full`；**回收之后**的大小是平的还是一直往上走；最长的停顿是哪一次、什么原因。
+
+### 同一个负载，跑九遍
+
+调优最常见的错是一次改好几个参数，然后凭感觉说快了。正确的做法是负载固定、一次只改一样、每次记下同样的几个数。`Load` 每个请求换掉一个会话，再把 100 条消息拼成一段文字，拼法有两种：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/Load.java" region="render"
+```
+
+字符串不可变，循环里的 `+=` 每次都新建一个，把前面的全部重抄一遍；`StringBuilder` 里是一个可以往后写的数组，写满了才换大的。先只比这两种：
+
+```bash
+java -Xmx80m -Xlog:gc:file=target/gc.log -cp target/ex Load concat
+java -Xmx80m -Xlog:gc:file=target/gc.log -cp target/ex Load builder
+```
+
+```text title="运行输出（数字取决于机器）"
+用时 5.90 秒，分配 82402 MB，停顿 6248 次共 2788 毫秒，请求耗时 p50 11、p99 574、p99.9 805、最长 3081 微秒
+用时 2.74 秒，分配 7472 MB，停顿 895 次共 2135 毫秒，请求耗时 p50 2、p99 8、p99.9 1660、最长 21737 微秒
+```
+
+把堆和回收器也换一遍，得到下面这张表。除了第一行，用的都是 `builder`：
+
+| 改了什么 | 用时 | 停顿次数 | 停顿合计 | Full GC | p99.9 | 最长请求 |
+| --- | --- | --- | --- | --- | --- | --- |
+| G1，80 MB，`concat` | 5.90 秒 | 6248 | 2788 毫秒 | 0 | 805 微秒 | 5.6 毫秒 |
+| G1，80 MB | 2.84 秒 | 895 | 2194 毫秒 | 80 | 1719 微秒 | 22 毫秒 |
+| G1，256 MB | 0.87 秒 | 110 | 332 毫秒 | 0 | 25 微秒 | 4.5 毫秒 |
+| G1，256 MB，目标 2 毫秒 | 0.84 秒 | 220 | 323 毫秒 | 0 | 950 微秒 | 2.6 毫秒 |
+| G1，1 GB | 0.58 秒 | 22 | 65 毫秒 | 0 | 15 微秒 | 4.9 毫秒 |
+| Serial，256 MB | 1.77 秒 | 122 | 1278 毫秒 | 13 | 12 微秒 | 35 毫秒 |
+| Parallel，256 MB | 1.18 秒 | 149 | 699 毫秒 | 12 | 18 微秒 | 20 毫秒 |
+| ZGC，256 MB | 1.16 秒 | 120 | 不到 1 毫秒 | 0 | 73 微秒 | 19 毫秒 |
+| ZGC，1 GB | 0.67 秒 | 36 | 不到 1 毫秒 | 0 | 21 微秒 | 12 毫秒 |
+
+这是在一台 18 核、48 GB 内存的 macOS 电脑上各跑三次、每列取中间值的结果，当时机器上还开着别的程序：处理器大半在忙，可用内存约六成，别的程序已经用着交换区。你的数字一定不同，要看的是同一台机器上谁大谁小。相差两成以内不要下结论。从表里能读出五件事：
+
+- **改代码最值**。第一行到第二行只换了拼法，分配量降到十一分之一，用时不到原来的一半。
+- **第二行反而出现了 Full GC**。请求处理得快了，会话换得也快，80 MB 里又没剩多少空地，并发标记赶不上，日志里全是 `(Evacuation Failure)`。堆太小时，回收器再好也没用。
+- **堆给够，停顿次数和合计一起降**。常驻 45 MB，给到 256 MB 就平稳了。经验是堆至少留出常驻数据的三四倍，再按日志调整。
+- **目标停顿是拿次数换的**。要求 2 毫秒，G1 就把 Eden 调小，平均一次从 3 毫秒降到 1.5 毫秒，次数正好翻倍，合计没有变少。被挡住的请求多了一倍，p99.9 从 25 微秒涨到 950 微秒。最长的一次不要看得太重：它只是一个样本，机器一忙就变，再跑几遍可能变长也可能变短。目标也只是目标，做不到不会报错。
+- **ZGC 的停顿几乎是零，最长的请求却有 19 毫秒**，就是分配停滞。256 MB 时日志里有两三百条，给到 1 GB 只剩十来条。
+
+#### 为什么看 p99.9，不看平均
+
+9 行里 p50 都是十几微秒以内，平均值完全看不出差别。2.2 讲过，p99 是 100 个请求里第 99 慢的那个。20 万个请求遇上 895 次停顿，被挡住的占 0.45%，不到 1%，所以 p99 看不见，p99.9 才看得见；而第一行有 6248 次，占 3%，p99 就到了 574 微秒。
+
+同样是 256 MB 的几行里，Serial 的 p99.9 不比别人差，只有 12 微秒，因为 122 次停顿只占 0.06%，连 p99.9 也躲过去了；它最长的一次有 35 毫秒，却是全表最差。所以还要看最长的那次，并且要多跑几遍，看它是不是每遍都这么长。
+
+线上比这更糟。`Load` 只有一条线程，一次停顿只挡住一个请求；真实的服务停 35 毫秒时有 200 个请求正在跑，200 个全都多等 35 毫秒。
+
+### 常用参数
+
+- `-Xmx`、`-Xms`：堆的上限、一开始要多少。总是要设，服务里常设成一样，免得运行中反复向系统要内存。
+- `-XX:MaxRAMPercentage`：堆上限占可用内存的百分之几，默认 25。用在容器里，见下文。
+- `-XX:MaxGCPauseMillis`：G1 的目标停顿，默认 200。停顿确实超出要求时才动，每次小改一点。
+- `-XX:G1HeapRegionSize`：区域大小。日志里反复出现大对象、代码又改不了时，把它调大。
+- `-XX:InitiatingHeapOccupancyPercent`：老年代占到多少开始并发标记，默认 45。标记总是赶不上时调低，一般不用动。
+- `-Xmn`、`-XX:NewRatio`：固定新生代的大小或比例。用 G1 时**不要**设，设了它就没法按目标停顿调整。
+
+每个人都该先加上的不是这些，而是日志。一直开着 `-Xlog:gc` 几乎没有开销，出事之后再加就看不到当时的情况了。线上让它自动换文件：`-Xlog:gc*:file=gc.log:time,uptime,tags:filecount=5,filesize=20m`。
+
+### 频繁 Full GC，按顺序查
+
+第一步，确认是不是它。`jstat` 每秒看一次，看着 `FGC` 涨不涨。下面是本节练习的起始代码：
+
+```bash
+jstat -gcutil 进程号 1000 4
+```
+
+```text title="运行输出（数字取决于机器）"
+  S0     S1     E      O      M     CCS    YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT
+  0.00   0.00  17.78 100.00  70.16  27.89      3     0.023    66     1.824     -         -     1.847
+  0.00   0.00  20.28 100.00  70.16  27.89      3     0.023    98     2.739     -         -     2.762
+  0.00   0.00  18.53 100.00  70.16  27.89      3     0.023   130     3.681     -         -     3.704
+  0.00   0.00  18.45 100.00  70.16  27.89      3     0.023   161     4.585     -         -     4.608
+```
+
+`E`、`O` 是 Eden 和老年代用掉的百分比，`FGC`、`FGCT` 是 Full GC 的次数和总秒数。每秒 32 次，一秒里有 0.9 秒停着，应用只干了一成的活。
+
+第二步，看日志里 **Full GC 之后还剩多少**，这个数就是真正活着的数据：
+
+| Full GC 之后 | 说明 | 做什么 |
+| --- | --- | --- |
+| 一次比一次高 | 内存泄漏 | 用 9.7 的办法做堆转储，找引用链 |
+| 稳定，离上限很近 | 常驻数据就这么多，堆太小 | 加堆，或者少存一些 |
+| 降得很低 | 老年代里是本该早死的东西 | 找谁在大量分配 |
+
+第三步，看括号里的原因。`System.gc()` 是有代码主动调用的；`Metadata GC Threshold` 是元空间到了界线，回到 9.7 查类加载器；`G1 Compaction Pause` 是 G1 没跟上。
+
+第四步，找出谁在分配。JFR（Java Flight Recorder）是 JDK 自带的记录器，开销很小，线上也能用：
+
+```bash
+java -XX:StartFlightRecording=filename=target/run.jfr,settings=profile …
+jfr print --events jdk.ObjectAllocationSample --stack-depth 4 \
+  target/run.jfr
+```
+
+三种工具各有分工：`jstat` 看趋势；`jcmd 进程号 GC.heap_info`、`GC.class_histogram` 看这一刻堆里有什么；JFR 看一段时间里谁分配的、停了多久。练习里会用到它。
+
+#### 什么时候改代码，不调参数
+
+回收的压力来自两个数：**分配速率**，一秒分配多少，决定多久回收一次；**活着的数据量**，决定每次要抄多少、要多大的堆。参数改不了这两个数，只能换一种付账的方式。
+
+- 每秒分配几个 GB，一看是循环里拼字符串、反复把整个响应读成一个大字符串：改代码。
+- 缓存没有上限，对象活得比它该活的久：改代码，设上限、设过期。
+- 对象都是该有的，活着的量也合理，只是堆小或者回收器不合适：调参数。
+
+先查代码还有个好处，代码的改进在每台机器上都有效，参数换一台机器就要重新试。
+
+### 容器里的内存
+
+Linux 上的 JDK 会读容器的限制。容器限 512 MB，它就把 512 MB 当成机器的全部内存，默认只拿四分之一当堆。用 `-XX:MaxRAM` 可以在自己电脑上模拟**堆大小是怎么算的**：
+
+```bash
+java -XX:MaxRAM=512m -XX:+PrintFlagsFinal -version | grep MaxHeapSize
+java -XX:MaxRAM=512m -XX:MaxRAMPercentage=70 \
+  -XX:+PrintFlagsFinal -version | grep MaxHeapSize
+```
+
+```text title="运行输出（节选）"
+   size_t MaxHeapSize      = 134217728      {product} {ergonomic}
+   size_t MaxHeapSize      = 377487360      {product} {ergonomic}
+```
+
+默认只有 128 MB，大半的内存闲着。设成 70，堆是 360 MB。用百分比的好处是改容器大小时不用跟着改启动参数。
+
+`MaxRAM` 能模拟的只有这一件。它不改变处理器个数，也不影响默认选哪种回收器：上面的命令在你电脑上多半仍然选 G1，而真正的 512 MB 容器不到 1.8 GB，会选 Serial。它也不限制进程，用超了没有人来杀。下面讲超出限制的后果，依据是 Linux 的规则，这一节没有在真实容器里演示。
+
+那能不能设成 100？不能。元空间、线程栈、编译后的代码、直接内存、回收器自己的账本都在堆外。9.7 量过一个 `-Xmx64m` 的进程：那一刻申请了 206 MB，其中堆外 142 MB，这是堆外占用的上界；常驻 71 MB，因为堆和堆外都还没用满。堆加上堆外用到的超过容器的限制，Linux 会直接杀掉进程，**没有 `OutOfMemoryError`，没有日志，没有堆转储**，容器的退出码是 137（128 加上 `SIGKILL` 的编号 9）。
+
+所以两种「内存不够」要分清：Java 自己报 `OutOfMemoryError`，是堆或某一块到了上限；进程无声无息地没了、退出码 137，是整个进程超过了容器。前者看堆转储，后者先看常驻内存涨到多少，再用 9.7 的 `VM.native_memory` 看堆外是哪一块大，再把堆调小或把容器调大。容器小于 512 MB 时，堆外的固定开销占比更高，比例要再低一些。
+
+最后，堆内存溢出时最好让进程马上退出，由容器平台拉起新的，参数是 `-XX:+ExitOnOutOfMemoryError`。9.7 见过，`OutOfMemoryError` 只结束那条线程，剩下一个端口还开着、却没人干活的进程，比直接退出更难发现。这个参数只管堆和元空间，直接内存用完、线程建不出来时进程不会退出，那两种要靠健康检查和监控。
 
 ## 动手写
 
-修改 `workspace/9.8/src/main/java/lesson/Main.java`。
+回到仓库根目录，把起始代码复制到 `workspace/9.8`：
 
-### 第 1 步　列出收集器和内存池
+<Command step={1} title="开始练习" command="pnpm lesson start 9.8" />
 
-用 `ManagementFactory.getGarbageCollectorMXBeans()` 生成 `collectors=` 行，遍历 `getMemoryPoolMXBeans()` 输出每个 `pool=` 名称。运行后应通过 **5 条**第 1 步判题。
+这是一个模拟的 Agent 服务，内存里常驻约 60 MB 会话，处理 12000 个请求，每个请求换掉一个会话，再把它导出成文字；偶尔导出一份 1500 条的长记录：
 
-```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/steps/step1/src/main/java/lesson/Main.java"
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/starter/src/main/java/com/mll/lesson/Service.java" region="requests"
 ```
 
-### 第 2 步　制造可观察分配并发出请求
+| 文件 | 内容 |
+| --- | --- |
+| `GcLog.java` | 要写：从 GC 日志里取出停顿，算出汇总 |
+| `TranscriptExporter.java` | 要改：导出对话记录，分配得太多 |
+| `jvm.options` | 要改：启动参数，在练习目录的最外层 |
+| `Service.java` | 模拟的服务，不用改 |
+| `App.java` | 用 `jvm.options` 启动 `Service`，再用你写的 `GcLog` 报告，不用改 |
 
-在 `allocateAndRelease` 创建 32 个 256 KiB 数组并清空列表，先保留可观察的分配和释放逻辑。运行后应累计通过 **5 条**判题。下一步再调用 `System.gc()` 并输出 `gc.requested=true`，不要把返回值或次数当作同步确认。
+`java @jvm.options` 会把文件里的内容当成启动参数，按空格和换行分开，`#` 后面的是注释。习惯上一行写一个，改起来看得清楚。起始的内容是：
 
-```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/steps/step2/src/main/java/lesson/Main.java"
+```text title="jvm.options"
+-Xmx96m
+-XX:+UseSerialGC
 ```
 
-### 第 3 步　打开 GC 日志并核对文件
+### 第 1 步：先能量出来
 
-执行 `mvn -q package` 后运行 `java -Xlog:gc:file=/tmp/mll-gc.log -cp target/classes lesson.Main`。确认日志文件非空，同时保存 stdout 的 `collectors`、`pool` 和 `gc.requested` 行。运行后应累计通过 **6 条**判题。
-
-```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/steps/step3/src/main/java/lesson/Main.java"
-```
-
-## 常见错误
-
-- 把 `System.gc()` 当成同步 API，假设调用返回就完成回收。
-- 只打印收集器计数，没有打印收集器名称，无法识别当前配置。
-- 用固定 GC 次数或耗时判定成功，结果会随 JVM 参数和负载变化。
-- 忘记给 `-Xlog:gc:file` 指定可写路径，日志文件无法复核。
-
-## 自测题
-
-<Quiz type="single" question="GC 日志最可靠的观察方式是什么？" options={['用 -Xlog:gc:file 写日志','等待固定 10 毫秒','把 System.gc 返回值当次数','只看程序耗时']} answer={1} explanation="统一日志参数输出 JVM 实际事件，文件内容可复核。" />
-<Quiz type="single" question="MemoryPoolMXBean 提供什么信息？" options={['HTTP 路由权限','内存池名和状态','Maven 依赖树','线程源代码行']} answer={2} explanation="它描述 JVM 管理的内存池。" />
-<Quiz type="single" question="为什么不能只比较 GC 耗时？" options={['耗时永远是零','日志文件不支持数字','收集器、堆参数和负载都会改变耗时','System.gc 会关闭 JVM']} answer={3} explanation="耗时必须和参数、负载及日志一起解释。" />
-<Quiz type="single" question="System.gc() 的语义是什么？" options={['强制立即完成所有回收','返回已回收对象数量','关闭当前收集器','向 JVM 请求回收']} answer={4} explanation="它是建议性请求，JVM 可以延后或忽略。" />
-<Quiz type="single" question="为什么日志路径应显式指定？" options={['让 GC 次数固定','便于检查日志文件','禁用所有内存池','让程序不再分配对象']} answer={2} explanation="显式文件路径让日志成为可读取、可复核的证据。" />
-
-## 练习
-
-在 `workspace/9.8/src/main/java/lesson/Main.java` 完成以下真实判题要求：
-
-- `collectors()` 返回非空的收集器名称和计数行。
-- `printPools()` 输出至少一个非空 `pool=` 名称。
-- `allocateAndRelease()` 分配并释放 32 个 256 KiB 数组，调用 `System.gc()` 并输出 `gc.requested=true`。
-- 使用 `-Xlog:gc:file=/tmp/mll-gc.log` 启动时进程以 0 退出，日志文件非空，stdout 含 `collectors`、`pool` 和 `gc.requested=true`。
+没有数字就没法说改好了没有。先写读日志的部分。`GcTest.java` 里已经有一条测试，在练习目录里运行会失败：
 
 ```bash
 cd workspace/9.8
-mvn -q package
-rm -f /tmp/mll-gc.log
-java -Xlog:gc:file=/tmp/mll-gc.log -cp target/classes lesson.Main
- test -s /tmp/mll-gc.log
-cd ../..
-pnpm lesson start 9.8
-pnpm lesson test 9.8
-pnpm lesson demo 9.8 --mine
+mvn -q test
 ```
+
+打开 `GcLog.java`，在 `import java.util.List;` 下面加上 `import java.util.regex.MatchResult;` 和 `import java.util.regex.Pattern;`，再替换 `pauses`：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/solution/src/main/java/com/mll/lesson/GcLog.java" region="pauses"
+```
+
+- 只认「`Pause` 开头、有大小、以毫秒结尾」的行。`gc,start` 行没有大小，`Concurrent Mark` 不是停顿，各阶段的行也以 `ms` 结尾，都不该算。
+- `(.+)` 会尽量多吃，直到最后一处「数字 M->」为止，所以原因里带括号也没关系，例如 `Full (System.gc())`。
+- `results()` 给出一行里的所有匹配，没有就是空的 `Stream`，正好交给 9.4 的 `flatMap`。
+
+再替换 `summarize`：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/solution/src/main/java/com/mll/lesson/GcLog.java" region="summarize"
+```
+
+`summaryStatistics` 一次算出个数、总和、最大最小值。一条都没有时，它的最大值是负无穷，所以单独处理成 0。
+
+`mvn -q test` 通过后没有输出。现在看看这个服务有多糟：
+
+```bash
+mvn -q compile exec:java
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+处理完 12000 个请求，用时 7.93 秒
+进程退出码 0
+停顿 227 次，其中 Full GC 224 次，共 7311 毫秒，最长 58.7 毫秒
+Pause[kind=Full (Allocation Failure), beforeMb=92, afterMb=70, heapMb=92, millis=33.27]
+Pause[kind=Full (Allocation Failure), beforeMb=92, afterMb=71, heapMb=92, millis=34.031]
+```
+
+7.93 秒里有 7.3 秒停着。把这一行记下来，后面每一步都和它比。回到仓库根目录运行 `pnpm lesson test 9.8`，8 条要求中应满足 3 条。
+
+### 第 2 步：找到谁在分配
+
+按上面的流程走。Full GC 之后稳定在 70 MB 左右，不是泄漏；但 92 MB 的堆只剩 22 MB 空地，224 次，加起来分配了好几个 GB。是谁分配的？在练习目录里录一份 JFR：
+
+```bash
+java @jvm.options \
+  -XX:StartFlightRecording=filename=target/run.jfr,settings=profile \
+  -cp target/classes com.mll.lesson.Service
+jfr print --events jdk.ObjectAllocationSample --stack-depth 6 \
+  target/run.jfr
+```
+
+```text title="第二条命令的输出（节选，数字取决于机器）"
+  weight = 115.9 MB
+  eventThread = "main" (javaThreadId = 1)
+  stackTrace = [
+    java.lang.StringConcatHelper.newString(byte[], long) line: 402
+    com.mll.lesson.TranscriptExporter.export(List, OutputStream) line: 16
+    com.mll.lesson.Service.serve(List) line: 23
+    com.mll.lesson.Service.main(String[]) line: 42
+  ]
+```
+
+两千条采样里有八成多经过 `TranscriptExporter.export` 的第 16 行，就是循环里的 `+=`。macOS 上多半会提示找不到 `jfr`：系统给 `java`、`jstat` 准备了转发的命令，没有给它准备。运行 `java -XshowSettings:properties -version`，找到 `java.home` 那一行，后面接上 `/bin/jfr` 就是完整路径。
+
+先写测试。分配了多少字节可以直接问虚拟机，和机器快慢无关，9.7 用过同一个办法。导入里加上 `import static org.junit.jupiter.api.Assertions.assertTrue;` 和 `import java.lang.management.ManagementFactory;`，在最后加一条：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/solution/src/test/java/com/mll/lesson/GcTest.java" region="test-allocation"
+```
+
+看到它失败，再替换 `export`：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/examples/steps/step2/src/main/java/com/mll/lesson/TranscriptExporter.java" region="export"
+```
+
+再运行 `mvn -q compile exec:java`：
+
+```text title="运行输出（节选，数字取决于机器）"
+处理完 12000 个请求，用时 1.08 秒
+进程退出码 0
+停顿 20 次，其中 Full GC 17 次，共 680 毫秒，最长 43.8 毫秒
+```
+
+224 次变成 17 次，参数一个没动。判题应满足 4 条。
+
+### 第 3 步：不要一次拼出整份记录
+
+`StringBuilder` 里仍然放着整份文字，`toString()` 抄一份，`getBytes` 再抄一份。那份 1500 条的长记录有 1 MB 上下，在 G1 里是大对象。换成 G1 看一眼（文件里写着 Serial，两种回收器同时写，进程会启动不了，所以这里不用 `@jvm.options`）：
+
+```bash
+java -Xmx96m -XX:+UseG1GC -Xlog:gc,gc+heap=info:file=target/heap.log \
+  -cp target/classes com.mll.lesson.Service
+grep "Humongous regions" target/heap.log | grep -v "0->0"
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+[0.100s][info][gc,heap] GC(5) Humongous regions: 8->0
+[0.233s][info][gc,heap] GC(23) Humongous regions: 8->0
+[0.337s][info][gc,heap] GC(44) Humongous regions: 6->2
+```
+
+导出的目的地本来就是一个输出流，写一条、送走一条就行，内存里不需要有整份。导入里加上 `import java.io.OutputStreamWriter;` 和 `import java.io.Writer;`，再替换 `export`：
+
+```java file="../../../../lessons/stage-9/9-8-gc-tuning/solution/src/main/java/com/mll/lesson/TranscriptExporter.java" region="export"
+```
+
+- `OutputStreamWriter` 把文字按 UTF-8 编码后写进流，自带一块 8 KB 的缓冲区，用不着自己攒。
+- 结束时要 `flush`，把缓冲区里剩下的送出去，少了它，最后一截会丢。但**不要关闭**，流是调用方给的，由调用方用 9.5 的 try-with-resources 关。
+- 编码要写明，不要依赖系统默认。
+
+再执行一次上面两条命令（先 `mvn -q compile`），第二条没有输出，大对象不见了。短记录反而每次多分配十几 KB，因为缓冲区是固定的开销。这是有意的取舍：占用不再跟着记录的长度走。判题应满足 5 条。
+
+### 第 4 步：最后才改参数
+
+代码改完了，Full GC 还有二十次左右：
+
+```text title="target/app-gc.log（节选，数字取决于机器）"
+[info][gc] GC(24) Pause Full (Allocation Failure) 92M->68M(92M) 47.494ms
+```
+
+收完还剩 68 MB，稳定，离上限很近，正是表里的第二种：常驻数据就这么多，堆太小。假设服务跑在 384 MB 的容器里，堆外留出 128 MB，堆给 256 MB。整个 `jvm.options` 换成：
+
+```text file="../../../../lessons/stage-9/9-8-gc-tuning/solution/jvm.options"
+```
+
+- 常驻近 70 MB，256 MB 是它的三倍多，G1 有时间在后台标记。
+- 把 `-XX:+UseG1GC` 写明。384 MB 的容器不到 1.8 GB，不写的话不论几个核都是 Serial。
+- `-Xlog:gc` 一直开着，写进文件。
+- 最后三行管堆和元空间的溢出：立刻退出，并留下堆转储。它们不影响性能，只在出事时有用。
+
+```bash
+mvn -q compile exec:java
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+处理完 12000 个请求，用时 0.48 秒
+进程退出码 0
+停顿 13 次，其中 Full GC 0 次，共 33 毫秒，最长 3.8 毫秒
+Pause[kind=Young (Prepare Mixed) (G1 Evacuation Pause), beforeMb=139, afterMb=95, heapMb=256, millis=2.726]
+Pause[kind=Young (Mixed) (G1 Evacuation Pause), beforeMb=193, afterMb=116, heapMb=256, millis=3.775]
+```
+
+把四步的数字放在一起：
+
+| | 用时 | Full GC | 停顿合计 | 最长 |
+| --- | --- | --- | --- | --- |
+| 起始 | 7.93 秒 | 224 次 | 7311 毫秒 | 58.7 毫秒 |
+| 换成 `StringBuilder` | 1.08 秒 | 17 次 | 680 毫秒 | 43.8 毫秒 |
+| 边写边送 | 1.54 秒 | 22 次 | 963 毫秒 | 60.8 毫秒 |
+| 256 MB 加 G1 | 0.48 秒 | 0 次 | 33 毫秒 | 3.8 毫秒 |
+
+第三行比第二行还慢一点，是那十几 KB 的缓冲区，在快满的堆里更显眼。它换来的是长记录不再需要成片的内存，记录越长越划算。每一步都要量，才会发现这种事。回到仓库根目录判题，8 条全部满足。
+
+## 常见错误
+
+<Callout type="warning" title="停顿次数数出来比实际多">
+  把所有带 `Pause` 或以 `ms` 结尾的行都算上了。`gc,start` 行是同一次停顿的开头，`gc,phases` 是停顿里的一部分，`Concurrent` 开头的根本没有停。只认带「大小->大小」的 `Pause` 行。
+</Callout>
+
+<Callout type="warning" title="导出越长越慢，GC 日志里全是 Young">
+  循环里用 `+=` 拼字符串，长度翻倍，分配量翻四倍。Young GC 很勤而回收后的大小不变，说明分配得太快，找分配的地方，不要先去加大新生代。
+</Callout>
+
+<Callout type="warning" title="日志里反复出现 G1 Humongous Allocation">
+  一次拼出了几百 KB 以上的字符串或数组。换成 `StringBuilder` 少抄了很多遍，最后那份完整的仍然是大对象。能边读边写的就不要攒成一整份。
+</Callout>
+
+<Callout type="warning" title="换成 G1 了，Full GC 还是一次接一次">
+  堆只比常驻数据大一点，并发标记没做完就满了。看 Full GC 之后剩多少，堆要给到它的三倍左右。
+</Callout>
+
+<Callout type="warning" title="堆给到和容器一样大，进程反而被系统杀掉">
+  堆外还有元空间、线程栈、直接内存和回收器自己的数据。进程超过容器的限制就被直接杀掉，退出码 137，Java 来不及写任何日志。堆给容器的六七成。
+</Callout>
+
+<Callout type="warning" title="内存溢出之后进程还在，请求却没人处理">
+  `OutOfMemoryError` 只结束抛出它的那条线程。加上 `-XX:+ExitOnOutOfMemoryError`，堆或元空间溢出时让进程退出，由平台重新拉起。直接内存和线程的溢出它管不了。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`a.next = b; b.next = a;` 之后，方法返回，再没有别的地方引用 a 和 b。它们会怎样？"
+  options={['互相引用着，永远不会被回收，是内存泄漏', '要先把 next 设成 null 才能回收', '从 GC Roots 走不到它们，下次回收时一起清掉', '熬到 15 岁进了老年代才会被清掉']}
+  answer={3}
+  explanation="Java 看的是从 GC Roots 能不能走到，不数有几处引用。认为互相引用会泄漏，是引用计数的结论。手动设成 null 没有必要。"
+/>
+
+<Quiz
+  type="single"
+  question="日志：`GC(41) Pause Young (Normal) (G1 Evacuation Pause) 210M->88M(256M) 6.1ms`。哪种说法对？"
+  options={['回收之后还用着 88 MB，业务线程停了 6.1 毫秒', '这次回收了 88 MB，堆还剩 256 MB 空闲', '老年代从 210 MB 降到了 88 MB', '标记和应用同时进行，业务没有停下来']}
+  answer={1}
+  explanation="箭头前后是整个堆在回收前后用了多少，括号里是堆现在的大小。它不是老年代的数字，老年代看 Old regions 那行。Pause 开头的都会让业务停下来，Concurrent 开头的才不会。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些做法能让 Young GC 的次数明显变少？"
+  options={['把循环里的 `+=` 换成 `StringBuilder`', '把 `MaxGCPauseMillis` 从 200 改成 10', '把 `-Xmx` 从 128 MB 加到 512 MB', '在每个请求结束时调用 `System.gc()`']}
+  answer={[1, 3]}
+  explanation="次数由两件事决定：分配得多快、Eden 有多大。少分配、堆变大都有效。目标停顿调小，G1 会把 Eden 也调小，次数反而更多。System.gc() 是额外加一次完整回收。"
+/>
+
+<Quiz
+  type="single"
+  question="服务每分钟十几次 Full GC，每次收完都剩 1.6 GB 上下，`-Xmx` 是 2 GB。先怎么办？"
+  options={['一定是泄漏，立刻找引用链', '把 `MaxTenuringThreshold` 调成 0', '把目标停顿调小，让每次停得短一些', '常驻数据就有 1.6 GB，加大堆或者减少常驻数据']}
+  answer={4}
+  explanation="收完之后的大小稳定，说明没有一直积累，不像泄漏。活着的数据占了八成，剩下的地方一会儿就满。泄漏的样子是收完之后一次比一次高。"
+/>
+
+<Quiz
+  type="single"
+  question="换成 ZGC 之后，日志里的停顿都不到 0.1 毫秒，个别请求仍然慢了 20 毫秒。最先该看什么？"
+  options={['日志里有没有 `Allocation Stall`', '`MaxGCPauseMillis` 是不是设得太大', '区域大小是不是太小', 'Survivor 是不是放不下']}
+  answer={1}
+  explanation="ZGC 腾地方的速度赶不上分配时，要内存的线程会原地等，不算在停顿里。解决办法是加堆或者少分配。目标停顿是 G1 的参数，对 ZGC 没有作用。"
+/>
+
+<Quiz
+  type="single"
+  question="容器限 1 GB，启动参数是 `-Xmx1g`。进程隔几天就消失一次，日志里没有任何异常，退出码 137。原因最可能是？"
+  options={['堆里有泄漏，堆满之后 Java 自己退出了', '堆加上堆外的内存超过了 1 GB，被系统杀掉', 'Full GC 停得太久，被操作系统当成了死循环', '元空间到了 `MaxMetaspaceSize`']}
+  answer={2}
+  explanation="137 是 128 加 9，进程收到了 SIGKILL，在容器里最常见的原因是内存超限。Java 自己发现内存不够会抛 OutOfMemoryError，日志里有记录。堆外还要一两百 MB，堆不能和容器一样大。"
+/>
+
+<Quiz
+  type="single"
+  question="区域大小是 1 MB，代码每个请求分配一个 700 KB 的 `byte[]`。用 G1 时会发生什么？"
+  options={['和小对象一样，先进 Eden，很快被回收', '拆成小块，分到几个区域里存放', '当成大对象，独占一个区域，剩下的 300 KB 浪费', '直接抛出 OutOfMemoryError']}
+  answer={3}
+  explanation="超过半个区域就是大对象，不进 Eden，独占完整的区域，零头别的对象不能用。Java 的数组在内存里必须连续，不会拆开存放。"
+/>
+
+## 练习
+
+在 `workspace/9.8` 里按「动手写」完成 `GcLog`、`TranscriptExporter` 和 `jvm.options`。判题会检查 8 条要求，下面的命令都在仓库根目录执行：
+
+- pauses 从日志里按顺序取出每次停顿：种类、回收前后的大小、堆大小、毫秒数
+- pauses 只算带耗时的停顿，开始行、停顿里的各阶段和并发标记都不算
+- summarize 给出次数、Full GC 次数、总停顿和最长停顿，没有停顿时都是 0
+- 导出 2000 条消息，写出的内容不变，不关闭传入的流，分配的内存不超过 10 MB
+- 反复导出几 MB 的记录，GC 日志里没有出现大对象
+- 用 jvm.options 启动，常驻 60 MB 会话时没有 Full GC，堆上限不超过 256 MB
+- jvm.options 让 GC 日志写进 target/gc.log
+- 用 jvm.options 启动，一条线程内存溢出时，整个进程立刻退出
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.8" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.8 --mine" />
+
+<Note>判题只看次数和分配量，不看耗时，所以和机器快慢无关。判题时会另起几个 Java 进程，用的就是你的 `jvm.options`，写错一个参数名，进程会启动不了，失败说明里有虚拟机的原话。运行之前会先查这份参数定下的堆上限，漏写 `-Xmx` 或者超过 256 MB 就直接判不通过，不会真的去占满你的内存。去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `jvm.options` 的回收器换成 Serial，堆仍是 256 MB，再把 `Service` 的 `REQUESTS` 改成 60000，看 Full GC 有几次、每次多长。再换成 ZGC 比一比。
+2. 把 `-Xmx` 从 80 MB 开始，每次加 20 MB，记下停顿合计和 Full GC 次数，找出再加也没什么好处的那个点。
+
 ## 小结
 
-MXBean 负责结构化观察，`System.gc()` 只表达请求，统一日志参数提供 JVM 实际事件证据。调优比较要同时记录参数、负载和日志，不把单次耗时当唯一结论。
+- 从 GC Roots 走不到的才是垃圾，互相引用不会泄漏。泄漏是不再需要、却还走得到。
+- 停顿是因为要沿着引用走、要移动对象。复制的耗时只和活着的对象有关，所以新生代回收很快。
+- G1 把堆切成区域，标记和应用同时进行，再分几次收老年代；堆不够时退回 Full GC。超过半个区域的是大对象。
+- ZGC 几乎不停，但来不及腾地方时会让线程原地等，要给更大的堆。
+- 读日志先看有没有 Full，再看回收之后的大小，最后看最长的停顿和原因。
+- 对比时负载固定、一次改一样，看次数、合计、最长和 p99.9。先减少分配，再给够堆，最后才动别的参数。
+- 容器里堆给六七成，其余留给堆外。退出码 137 是整个进程超了，`OutOfMemoryError` 是 Java 自己的某一块满了。
 
 ## 延伸阅读
 
-- [Java SE 21 GarbageCollectorMXBean](https://docs.oracle.com/en/java/javase/21/docs/api/java.management/java/lang/management/GarbageCollectorMXBean.html)
-- [JVM unified logging](https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html)
+<ReadingList
+  links={[
+    { title: 'Oracle GC 调优指南（JDK 21）：怎么选回收器', href: 'https://docs.oracle.com/en/java/javase/21/gctuning/available-collectors.html' },
+    { title: 'Oracle GC 调优指南（JDK 21）：G1 的工作方式', href: 'https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-g1-garbage-collector1.html' },
+    { title: 'Oracle GC 调优指南（JDK 21）：G1 调优', href: 'https://docs.oracle.com/en/java/javase/21/gctuning/garbage-first-garbage-collector-tuning.html' },
+    { title: 'Oracle GC 调优指南（JDK 21）：ZGC', href: 'https://docs.oracle.com/en/java/javase/21/gctuning/z-garbage-collector2.html' },
+    { title: 'JEP 439：分代 ZGC', href: 'https://openjdk.org/jeps/439' },
+    { title: 'JDK 21 java 命令：-Xlog 和全部启动参数', href: 'https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html' },
+    { title: 'JDK 21 工具：jfr', href: 'https://docs.oracle.com/en/java/javase/21/docs/specs/man/jfr.html' },
+  ]}
+/>

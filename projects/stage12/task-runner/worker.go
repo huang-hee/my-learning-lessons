@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"log"
+	"runtime/debug"
 	"time"
 )
 
@@ -16,11 +18,24 @@ func executeAttempt(parent context.Context, worker Worker, work Work) Outcome {
 	}
 
 	// Keep the slot occupied until the worker returns, even if the context ends first.
-	outcome := worker(ctx, work)
+	outcome := runWorker(ctx, worker, work)
 	if err := ctx.Err(); err != nil {
 		return interruptedAttempt(err)
 	}
 	return outcome
+}
+
+// runWorker 把 worker 的 panic 记为这次尝试失败，不影响接口和其他任务。
+// worker 自己另开的 goroutine 发生 panic 时，这里恢复不了。
+func runWorker(ctx context.Context, worker Worker, work Work) (outcome Outcome) {
+	defer func() {
+		if caught := recover(); caught != nil {
+			log.Printf("执行函数异常 runId=%s jobId=%s executionId=%s attempt=%d: %v\n%s",
+				work.RunID, work.JobID, work.ExecutionID, work.Attempt, caught, debug.Stack())
+			outcome = Outcome{Status: attemptFailed, Message: "执行函数异常，本次尝试失败"}
+		}
+	}()
+	return worker(ctx, work)
 }
 
 func AttemptTimeout(work Work) time.Duration {

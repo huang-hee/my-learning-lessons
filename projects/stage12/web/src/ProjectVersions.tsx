@@ -1,4 +1,8 @@
-import type { Stage12AgentConfig, Stage12AgentProject } from '@mll/contracts';
+import type {
+  Stage12AgentConfig,
+  Stage12AgentProject,
+  Stage12AgentProjectSummary,
+} from '@mll/contracts';
 import { agentTools, listAgentTools, sameAgentConfig } from './projectCatalog';
 
 const recordedTime = new Intl.DateTimeFormat('zh-CN', {
@@ -31,20 +35,26 @@ export function ProjectBadge({ version }: { version: number | null }) {
 
 export function ProjectDetails({
   project,
+  detail,
+  detailFailed,
+  reloadDetail,
   canWrite,
   edit,
   compare,
   showVersion,
   useProject,
 }: {
-  project: Stage12AgentProject;
+  project: Stage12AgentProjectSummary;
+  detail?: Stage12AgentProject;
+  detailFailed: boolean;
+  reloadDetail: () => void;
   canWrite: boolean;
   edit: () => void;
   compare: () => void;
   showVersion: (version: number) => void;
   useProject?: () => void;
 }) {
-  const active = project.versions.find((item) => item.version === project.activeVersion);
+  const { active } = project;
   const hasDraft = !active || !sameAgentConfig(active, project.draft);
 
   return (
@@ -72,11 +82,20 @@ export function ProjectDetails({
           </button>
         )}
       </div>
-      {project.versions.length > 0 && (
+      {active && !detail && !detailFailed && <p role="status">正在读取版本记录…</p>}
+      {detailFailed && (
+        <div className="project-notice" data-tone="error" role="alert">
+          <p>无法读取版本记录。</p>
+          <button type="button" onClick={reloadDetail}>
+            重试读取版本
+          </button>
+        </div>
+      )}
+      {detail && detail.versions.length > 0 && (
         <section className="project-records" aria-label="版本记录">
           <h3>版本记录</h3>
           <ul className="project-history">
-            {project.versions.toReversed().map((item) => (
+            {detail.versions.toReversed().map((item) => (
               <li key={item.version} className="project-heading">
                 <div>
                   <strong>v{item.version}</strong>
@@ -95,12 +114,12 @@ export function ProjectDetails({
           </ul>
         </section>
       )}
-      {project.releases.length > 0 && (
+      {detail && detail.releases.length > 0 && (
         <section className="project-records" aria-label="发布历史">
           <h3>发布历史</h3>
           <ol className="project-history">
-            {project.releases.toReversed().map((release, index) => (
-              <li key={project.releases.length - index} className="project-heading">
+            {detail.releases.toReversed().map((release, index) => (
+              <li key={detail.releases.length - index} className="project-heading">
                 <span>
                   {release.action === 'publish' ? '发布' : '回退到'} v{release.version}
                 </span>

@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use crate::Error;
+use crate::error::AppError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Policy {
@@ -67,17 +67,22 @@ pub enum Answer {
     },
 }
 
-// #region identity
-pub fn read_policy(library: &str, document: &str, version: u32) -> Result<Policy, Error> {
+fn unknown_policy() -> AppError {
+    AppError::new("unknown_policy", "没有登记这份制度的这个版本。")
+}
+
+// region identity
+/// 库、文档、版本三样都对上，才是要找的那份制度。
+pub fn read(library: &str, document: &str, version: u32) -> Result<Policy, AppError> {
     POLICIES
         .iter()
         .copied()
         .find(|row| row.library == library && row.doc_id == document && row.version == version)
-        .ok_or(Error::UnknownPolicy)
+        .ok_or_else(unknown_policy)
 }
-// #endregion identity
+// endregion identity
 
-// #region requested-versions
+// region requested-versions
 fn requested_versions(question: &str) -> impl Iterator<Item = &str> {
     let word_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
     question.char_indices().filter_map(move |(offset, ch)| {
@@ -102,15 +107,19 @@ fn requested_versions(question: &str) -> impl Iterator<Item = &str> {
         complete.then(|| digits[..end].trim_start_matches('0'))
     })
 }
-// #endregion requested-versions
+// endregion requested-versions
 
-pub fn ask_policy(library: &str, question: &str) -> Result<Answer, Error> {
+/// 按关键词找到唯一的一条规定。找不到依据、或者对得上好几条时拒答。
+pub fn ask(library: &str, question: &str) -> Result<Answer, AppError> {
     let question = question.trim();
     if !(1..=240).contains(&question.chars().count()) {
-        return Err(Error::InvalidQuestion);
+        return Err(AppError::new(
+            "invalid_question",
+            "提问需要 1 到 240 个字。",
+        ));
     }
     if !matches!(library, "travel" | "finance") {
-        return Err(Error::UnknownPolicy);
+        return Err(unknown_policy());
     }
 
     let question = question.to_ascii_lowercase();
@@ -122,14 +131,14 @@ pub fn ask_policy(library: &str, question: &str) -> Result<Answer, Error> {
         });
     }
     let version = requested
-        .map(|version| version.parse::<u32>().map_err(|_| Error::UnknownPolicy))
+        .map(|version| version.parse::<u32>().map_err(|_| unknown_policy()))
         .transpose()?;
     if let Some(version) = version
         && !POLICIES
             .iter()
             .any(|row| row.library == library && row.version == version)
     {
-        return Err(Error::UnknownPolicy);
+        return Err(unknown_policy());
     }
 
     let matches = |terms: &[&str]| terms.iter().any(|term| question.contains(term));
@@ -140,21 +149,21 @@ pub fn ask_policy(library: &str, question: &str) -> Result<Answer, Error> {
 
     match (lodging, deadline, train) {
         (true, false, false) => {
-            let policy = read_policy(library, "expense-policy", expense_version)?;
+            let policy = read(library, "expense-policy", expense_version)?;
             let quote = match (policy.library, policy.version) {
                 ("travel", 1) => "住宿每晚最高报销 500 元。",
                 ("travel", 2) => "住宿每晚最高报销 650 元。",
                 ("finance", 1) => "住宿每晚最高报销 450 元。",
-                _ => return Err(Error::UnknownPolicy),
+                _ => return Err(unknown_policy()),
             };
             cite(policy, quote)
         }
         (false, true, false) => cite(
-            read_policy(library, "expense-policy", expense_version)?,
+            read(library, "expense-policy", expense_version)?,
             "出差结束后 15 个自然日内提交报销。",
         ),
         (false, false, true) => cite(
-            read_policy(library, "transport-policy", version.unwrap_or(1))?,
+            read(library, "transport-policy", version.unwrap_or(1))?,
             "高铁只可报销二等座。",
         ),
         (false, false, false) => Ok(Answer::Refused {
@@ -166,12 +175,13 @@ pub fn ask_policy(library: &str, question: &str) -> Result<Answer, Error> {
     }
 }
 
-// #region citation
-fn cite(policy: Policy, quote: &'static str) -> Result<Answer, Error> {
+// region citation
+/// 位置按字符数，不按字节：页面用 Array.from 取出来要和原文一致。
+fn cite(policy: Policy, quote: &'static str) -> Result<Answer, AppError> {
     let (prefix, _) = policy
         .markdown
         .split_once(quote)
-        .ok_or(Error::UnknownPolicy)?;
+        .ok_or_else(unknown_policy)?;
     let start = prefix.chars().count();
     Ok(Answer::Answered {
         answer: quote,
@@ -186,4 +196,4 @@ fn cite(policy: Policy, quote: &'static str) -> Result<Answer, Error> {
         }],
     })
 }
-// #endregion citation
+// endregion citation

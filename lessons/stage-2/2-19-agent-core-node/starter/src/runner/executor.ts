@@ -22,7 +22,7 @@ export interface ExecutorDeps {
  * 2. 用会话里的 user、assistant 消息作为上下文，循环：
  *    - 已经 8 步时任务 failed（max_steps_exceeded）；否则 steps 加 1，用 llm/chat-client.ts 的 streamChat 请求模型，
  *      文字到达时写 message.delta；有文字时写 message.completed 并存一条 assistant 消息。
- *    - 没有工具调用：任务 completed，output 为这次的文字。
+ *    - 没有工具调用：任务 completed，output 为这次的文字；回复因为长度上限停下时，truncated 一并交给 events.finish。
  *    - 有工具调用：按顺序交给 runner/tool-call.ts 的 processToolCall（第 5 步），把结果加进上下文，进入下一步。
  * 3. 模型请求出错（llm/chat-client.ts 的 ModelError）时任务 failed，错误码取 error.code；
  *    被取消时（signal.aborted）什么都不写，安静地结束；最后 activeRuns.finish(runId)。

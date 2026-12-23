@@ -4,7 +4,7 @@ language: python
 goals:
   - 说清创建请求、后台任务和 SSE 连接分别由谁持有，谁结束时会取消模型请求
   - 写出在同一个事务里更新任务和事件、提交后再发布的 Python 服务
-  - 写出能等待确认、取消并从游标续传的执行流程，通过全部 142 条契约
+  - 写出能等待确认、取消并从游标续传的执行流程，通过全部 261 条判题要求
   - 判断什么时候需要把 SQLite 操作移出事件循环，以及移出后怎样维持事件顺序
 prerequisites:
   - '2.19'
@@ -60,6 +60,7 @@ GET /healthz：HTTP 200
 | `POST /v1/runs/{run_id}/approvals/{call_id}` | 批准或拒绝工具调用 |
 | `POST /v1/runs/{run_id}/cancel` | 取消任务 |
 | `GET /v1/sessions/{session_id}/messages` | 按会话内顺序返回消息 |
+| `GET /v1/notes`、`GET /v1/notes/{note_id}` | 按写入顺序分页读取笔记、读取一条笔记 |
 
 新建任务返回 201 和创建时的 `queued` 快照。幂等重放返回 200 和任务的当前快照。查询结果的 `last_seq` 是末尾的事件序号，续传时可在请求头或查询参数里给出已读序号。重复取消会返回已持久化的状态。
 
@@ -67,16 +68,58 @@ GET /healthz：HTTP 200
 
 ## 契约测试说明
 
-`projects/agent-core/contract-tests/` 启动被测目录 `agent-core.json` 里的命令，给每个测试文件自己的临时库和随机端口。测试只从 HTTP 验证响应、事件、消息和进程生命周期。启动模型模拟器、停止子进程和清理临时库都由运行器负责。SQLite 文件用临时路径，题目能离线运行，首次同步 Python 依赖可能需要联网。
+判题共 261 条，来自两处。
 
-`pnpm lesson test 3.18` 仍跑全部 142 条，只先展开最早没做完的一步。加 `--verbose` 会展示各条要求和错误说明。第 3 步已经能保持连接，但执行器要到第 4 步才会启动。此时跑全量可能要等半分钟，因为后面的用例还在等任务离开排队状态。调试时可以从仓库根目录只跑当前步骤。下面两条命令分别检查第 3 步和第 4 步。
+- 258 条是四门语言共用的契约测试，在 `projects/agent-core/contract-tests/`。它按被测目录里 `agent-core.json` 写的命令启动服务，给每个测试文件一个临时库和一个随机端口，只从 HTTP 看响应、事件、消息和进程的启动退出。模拟模型也由它启动，题目能离线运行，首次安装 Python 依赖可能需要联网。
+- 3 条在进程内判，都属于第 3 步。补发转成实时的那一瞬间、断开后订阅有没有释放、补发到一半时服务退出，从 HTTP 看不到或者很难碰上，只能在进程里卡住时机再检查。
+
+Windows 上检查 257 条，另外 4 条显示「这个系统上不检查」：它们要用 Unix 信号或符号链接，在「第 4 步 执行器」里，名字末尾写着「Windows …，跳过」。它们不算没满足，判题照样通过。下表是 macOS 和 Linux 上的条数，Windows 上第 4 步起各少 4 条。
+
+要求按课文的八步分组，判题输出里的「第 N 步」就是下文「动手写」的第 N 步。每组在各步之后应满足几条：
+
+| 分组 | 起始 | 第 1 步 | 第 2 步 | 第 3 步 | 第 4 步 | 第 5 步 | 第 6 步 | 第 7 步 | 第 8 步 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 起始代码已提供 | 18 | 18 | 18 | 18 | 18 | 18 | 18 | 18 | 18 |
+| 第 1 步 存储 | 7 | 13 | 13 | 13 | 13 | 13 | 13 | 13 | 13 |
+| 第 2 步 发起任务 | 7 | 7 | 21 | 21 | 21 | 21 | 21 | 21 | 21 |
+| 第 3 步 事件流 | 0 | 1 | 1 | 6 | 6 | 6 | 6 | 6 | 6 |
+| 第 4 步 执行器 | 0 | 0 | 0 | 0 | 47 | 47 | 47 | 47 | 47 |
+| 第 5 步 工具 | 0 | 0 | 0 | 0 | 0 | 84 | 84 | 84 | 84 |
+| 第 6 步 取消 | 0 | 0 | 0 | 0 | 0 | 0 | 14 | 14 | 14 |
+| 第 7 步 续传 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 20 | 20 |
+| 第 8 步 鉴权、归属、跨域、幂等 | 0 | 0 | 0 | 0 | 0 | 2 | 2 | 2 | 38 |
+| 合计 | 32 | 39 | 53 | 58 | 105 | 191 | 205 | 225 | 261 |
+
+`pnpm lesson test 3.18` 分三批跑：第 1～3 步，第 4 步，第 5～8 步。前一批有没满足的，后面的批次就不跑，在输出里记为「没有跑到」。任务还不会执行时，后面两百条都要等到时限才有结果，跑了也没有新的信息。做到第 4 步为止，判一次多数在 20 到 40 秒；第 5 步起三批都要跑，一分钟左右。
+
+没满足的说明里有几句常见的话，先认识一下：
+
+| 说明 | 意思 |
+| --- | --- |
+| `第 N 步还没完成：实现 …` | 走到了还没写的占位函数，按函数名去补 |
+| 任务创建后仍是 queued，没有开始执行 | `start` 没有把 `_execute` 登记到 `ActiveRuns`，或者 `mark_started` 没有改动状态 |
+| 等待事件流超时（15000 毫秒），最后一个是 … | 任务开始了，却没有写下结局：没有走到 `finish`，或者卡在某个等待里。括号后写着停在哪个事件之后 |
+| 前面很多要求等到超时还没有结果，判题提前结束 | 上一种情况发生了 8 次，后面的不再跑。先让一个任务能正常结束，再判一次 |
+| 这条用例运行期间，服务端抛出了异常 | 后面跟着异常的原文和它在练习目录里的位置，先修这一行 |
+| 你的服务没有启动起来 | 一条要求也判不了，先解决它。抛出异常时有类型和位置；有同步代码卡住时，写着停在哪一行；两样都没有，就检查端口是不是写死了、有没有一个 `await` 等不到结果 |
+| 你的服务在判题过程中退出了 | 处理请求或执行任务的代码结束了整个进程。后面有退出码、当时正在判哪一条，和代码里会结束进程的地方。同一批里后面的要求没有判，不用逐条看 |
+| 你的代码卡住了 | 服务能启动，但处理请求或执行任务时有一段同步代码不返回，后面写着停在哪一行 |
+| 判题没能跑完，原因不在你的代码 | 依赖没装上，或者 `uv.lock` 和 `pyproject.toml` 对不上。按说明处理后再判一次 |
+
+处理函数里的异常，调用方只能看到 500 或者 `run.failed`，原因留在服务端的日志里。判题把两边合在一起：
+
+```text title="把 reply.content 写成了 reply.text"
+说明：这条用例运行期间，服务端抛出了异常：
+        AttributeError: 'ModelReply' object has no attribute 'text'
+          位置：workspace/3.18/agent_core/runner/executor.py 第 121 行（_request_model）
+```
+
+加 `--verbose` 会列出全部要求，以及服务的完整输出。调试时也可以从仓库根目录只跑当前步骤的契约测试，它不附服务端的异常，也不会提前结束。下面两条命令分别检查第 3 步和第 4 步。
 
 ```bash
 pnpm contract --target workspace/3.18 -- tests/03-event-stream.test.ts
-pnpm contract --target workspace/3.18 -- tests/04-executor.test.ts tests/04-restart.test.ts
+pnpm contract --target workspace/3.18 -- tests/04-executor.test.ts tests/04-model-request.test.ts tests/04-model-stream.test.ts tests/04-restart.test.ts
 ```
-
-测试按 `00-basics`、`01-storage` 到 `08-*` 编号。每一步都可能顺带让某些后续用例通过，例如有了存储以后，订阅一个不存在的任务已经能返回 404。下文的通过数是所有用例的累计值。
 
 ## 原理
 
@@ -139,11 +182,55 @@ uv run --locked python examples/replay_cost.py
 每批 100 条：相邻两次探针的最大间隔，三轮中位数 21 ms
 ```
 
-这个脚本没有 HTTP 发送，测的是读库、解码和调度造成的间隔。把批次从 500 改成 100 在繁忙机器上未必每轮都更快，仍需观察实际负载。在服务参考实现的实测中，WAL 模式下每次写一个事件（读序号、插入、更新、提交）的中位数约 0.035 毫秒，把写操作转交给一个线程时约 0.75 毫秒；模拟慢盘时，线程能降低事件循环的尾部延迟。写入短、补发可能很长，所以这里保持同步写入，补发每批 100 条，再用 `await asyncio.sleep(0)` 显式让出一次。网络发送很快时，生成器的 `yield` 不保证让出事件循环。
+这个脚本没有 HTTP 发送，测的是读库、解码和调度造成的间隔。把批次从 500 改成 100 在繁忙机器上未必每轮都更快，仍需观察实际负载。
 
-先订阅再查库，写入发生在批次之间时，通知会在订阅队列里等。补发完成后只转发比最后发送序号大的通知，重叠记录就不会收到两次。慢连接一旦把队列填满，就退出本轮订阅，在同一条 HTTP 连接上重新订阅，并从最后发送的序号查库补发。内存中的通知可以舍弃，已经提交的事件仍然能取回。
+写入要不要也挪走，再看一个例子。它在本机磁盘的临时库上按服务的步骤写事件：读序号、插入、更新、提交，先在事件循环里直接写，再交给一个单独的线程写，各写 2000 次，两次写入之间停 1 毫秒。
 
-把写入放进线程时，多出来的 `await` 还会引入一个窗口：应用任务在提交后、发布前被取消，已提交事件便可能漏推给在线连接。那时需要让负责写入的一方接着发布，或让发布方从持久记录读出提交顺序。
+```bash
+uv run --locked python examples/write_cost.py
+```
+
+```text title="运行输出（数字取决于机器）"
+各写 2000 个事件，每个事件一次提交
+在事件循环里直接写：中位数 0.128 ms，99% 的写入在 0.361 ms 以内
+交给单独的线程写：中位数 0.316 ms，99% 的写入在 3.224 ms 以内
+```
+
+直接写的单次耗时远小于 1 毫秒，换到线程里，切换线程的开销比写入本身还大。写入短、补发可能很长，所以这里保持同步写入，补发每批 100 条，再用 `await asyncio.sleep(0)` 显式让出一次。网络发送很快时，生成器的 `yield` 不保证让出事件循环。数据文件放在网络磁盘上时，每次提交都会变慢，要重新测一遍再决定。
+
+### 先订阅，再补发
+
+一条连接要的事件有两个来源：已经落库的从数据库查，之后产生的由总线通知。从前者换到后者的那一刻最容易漏。假设先补发、再订阅：查到没有更多了，这时后台任务写入事件 4 并发布，总线上还没有这条连接，然后连接才订阅。事件 4 已经在库里，但这条连接不会再查库，总线也不会补发旧通知。
+
+断线重连能不能补回来，要看漏掉之后有没有再收到新事件。没有时，客户端最后的序号还是 3，带着 3 重连能补到 4。只要又收到了 5，客户端记下的就是 5，带着 5 重连，服务端从 6 开始发，事件 4 永远丢了。模型正在逐段输出时，下一段几十毫秒后就到，几乎总是后一种。
+
+<Figure
+  name="stage-3/3-18-agent-core-python/replay-window"
+  alt="时序图分三列：事件流连接、SQLite、后台任务。上半部分是先补发再订阅：连接查到没有更多事件，后台任务写入事件 4 并发布，此时没有订阅者，连接随后才订阅，一直等不到事件 4。下半部分是先订阅再补发：连接先订阅，再查库，后台任务写入事件 4 并发布到这条连接的队列，连接取出并发送。"
+  caption="图 2　写入落在查库和订阅之间时，先补发再订阅会丢掉事件 4"
+/>
+
+先订阅再查库，两个来源就有了重叠：写入发生在查库期间时，通知在订阅队列里等着。补发完成后只转发比最后发送序号大的通知，重叠的记录不会收到两次。重复的可以按序号丢掉，漏掉的重连也未必补得回来，所以要让两段重叠，不能留空当。
+
+单线程的 asyncio 里还有一种等价的写法：查到空结果后，中间没有任何 `await` 和 `yield`，紧接着订阅。协程只在这些地方让出，执行器插不进来，查库和订阅就成了一个整体。它的正确性系在「中间没有让出」上，以后有人加一行日志上报、把查库挪进线程，窗口就回来了。Go、Java、Rust 的服务是多线程的，没有这个前提，只能先订阅，或者让查库和订阅与发布用同一把锁。参考实现选先订阅。
+
+### 发出去的序号必须连续
+
+客户端只报「最后收到的序号」，这等于向服务端保证：它和它之前的我都有了。所以跳过一条再往下发，这条就再也要不回来。少发不要紧，剩下的重连时会补。这条规则对每一种情形都一样，写成一句话：**发给客户端的每一个序号，都紧接着上一个。**
+
+漏的机会不止「补发和订阅之间」这一处。补发到一半时：
+
+- 服务收到退出信号，总线关闭，补发停在第 100 条。队列里已经排着第 1511 条，这时把队列发完再结束，客户端记下的是 1511，中间 1410 条就丢了。
+- 慢连接的队列溢出，后面的通知没有放进来，队列里剩下的和之后收到的接不上。
+
+逐个情形去堵，总会漏掉一个。参考实现把两个来源的事件都送到同一处发出，在那里核对序号。`events` 是这一批要发的事件：`replaying` 为真时是从库里查到的，否则是总线通知的那一条。
+
+```python file="../../../../projects/agent-core/python/agent_core/routes/events.py" region="核对序号"
+```
+
+已经发过的丢掉，紧接着的发出。中间缺了的不发，回到补发阶段从库里取；库里也查不到时说明数据坏了，抛出异常比悄悄跳过好。总线因为任何原因漏了通知，下一条到来时都会先补齐。要退出时，`accepting_events` 变成 `False`，补发阶段不再查库，直接结束响应，客户端重连后从最后的序号继续。溢出也走这条路，差别只是 `needs_replay` 为真，会在同一条 HTTP 连接上重新订阅、接着补发。内存里的通知可以随时舍弃，已提交的事件都能从库里取回。
+
+把写入放进线程时，多出来的 `await` 还会引入一个窗口：应用任务在提交后、发布前被取消，已提交的事件就没有通知在线连接，要等下一条到来才会一起补上。那时需要让负责写入的一方接着发布，或让发布方从持久记录读出提交顺序。
 
 ### 退出顺序由资源依赖决定
 
@@ -152,10 +239,10 @@ uv run --locked python examples/replay_cost.py
 <Figure
   name="stage-3/3-18-agent-core-python/shutdown-order"
   alt="流程图从上到下为停止接入，结束 SSE 订阅并等待请求收尾，取消后台任务并限时等待，关闭模型 HTTP 客户端与监听套接字，关闭数据库并释放实例锁。未结束任务保留状态，下次启动写入 server_restarted。"
-  caption="图 2　退出时依次结束请求、任务和任务依赖的资源"
+  caption="图 3　退出时依次结束请求、任务和任务依赖的资源"
 />
 
-信号回调只设置退出标志，把真正的收尾排进事件循环。事件总线关闭后会唤醒等待中的订阅，Uvicorn 再限时等连接收尾。随后退出 `open_core`，先取消后台任务并等待，最后关闭模型连接池。外层上下文接着关闭监听套接字、数据库并释放锁。这样任务通常有机会在资源仍然可用时完成自己的清理。
+信号回调只设置退出标志，把真正的收尾排进事件循环。事件总线关闭后会唤醒等待中的订阅，正在补发的连接发完手上这一批就结束，Uvicorn 再限时等连接收尾。随后退出 `open_core`，先取消后台任务并等待，最后关闭模型连接池。外层上下文接着关闭监听套接字、数据库并释放锁。这样任务通常有机会在资源仍然可用时完成自己的清理。
 
 [3.13](/stage-3/3-13-background-jobs/) 用数据库租约和逐篇提交保留可恢复的工作进度。这里保存了外部可见的消息和事件，模型流和等待确认的 `Future` 仍只在内存中。所以下次启动把未结束的任务统一标为失败，从已知序号补发到这个终态。这条规则也适用于强制终止。重启前没有机会执行清理时，恢复路径依然可用。
 
@@ -177,15 +264,15 @@ pnpm lesson test 3.18
 
 | 完成到哪里 | 累计满足 | 优先看的测试文件 |
 | --- | ---: | --- |
-| 起始代码 | 13 | `00-basics` |
-| 第 1 步 存储 | 19 | `01-storage` |
-| 第 2 步 发起任务 | 31 | `02-create-run` |
-| 第 3 步 事件流 | 33 | `03-event-stream` |
-| 第 4 步 执行器 | 56 | `04-executor`、`04-restart` |
-| 第 5 步 工具 | 86 | `05-tools`、`05-approvals` |
-| 第 6 步 取消 | 97 | `06-cancel` |
-| 第 7 步 续传 | 112 | `07-resume` |
-| 第 8 步 鉴权、跨域和幂等 | 142 | `08-auth`、`08-cors`、`08-idempotency` |
+| 起始代码 | 32 | `00-basics` |
+| 第 1 步 存储 | 39 | `01-storage` |
+| 第 2 步 发起任务 | 53 | `02-create-run` |
+| 第 3 步 事件流 | 58 | `03-event-stream` 和练习目录的 `tests/` |
+| 第 4 步 执行器 | 105 | `04-executor`、`04-model-request`、`04-model-stream`、`04-restart` |
+| 第 5 步 工具 | 191 | `05-tools`、`05-approvals`、`05-calculator`、`05-notes`、`05-concurrency` |
+| 第 6 步 取消 | 205 | `06-cancel` |
+| 第 7 步 续传 | 225 | `07-resume` |
+| 第 8 步 鉴权、跨域和幂等 | 261 | `08-auth`、`08-cors`、`08-idempotency` |
 
 ### 第 1 步 存储
 
@@ -194,9 +281,9 @@ pnpm lesson test 3.18
 - `sessions.py` 的 `insert_session` 写入会话，`find_session` 按 id 和 owner 查找，`to_session` 做行转换。`runs.py` 的 `insert_run` 写 `queued`，`find_run` 也按 id 和 owner；执行器内部的 `get_run` 只按 id 找，缺失时抛异常。为后续步骤提供按 owner、key 查幂等记录，以及检查会话有没有未结束任务、列出所有未结束任务 id。
 - `runs.py` 的 `change_status` 只在旧状态匹配时改状态，`finish_run` 只改非终态行，保留输出或错误字段并设置结束时间；返回是否写到一行。内部转换函数 `to_run` 将状态文本映射成 `RunStatus`，按列重建 `RunError`。`increment_steps` 用 SQL 自增。
 - `messages.py` 的 `insert_message` 分配从 1 开始的会话内位置，读消息按该位置升序。会话、任务与工具字段沿用起始数据类。`events.py` 的 `insert_event` 分配 `last_seq + 1`，写入事件并更新任务的 `last_seq`；两条写操作由调用方放进同一个事务。`list_events_after` 按 `seq > after_seq`、升序、限制条数读，行转换时解码 JSON 载荷。
-- `tool_calls.py` 负责登记调用、查询、变更状态、记录决定与结果。查询同时匹配任务和调用 id。收尾只更新仍未结束的调用，已经拒绝、成功或失败的记录保留。`notes.py` 的 `insert_note` 由现成的保存工具使用，写入笔记、owner 与 run id。
+- `tool_calls.py` 负责登记调用、查询、变更状态、记录决定与结果。查询同时匹配任务和调用 id。收尾只更新仍未结束的调用，已经拒绝、成功或失败的记录保留。`notes.py` 的 `insert_note` 由现成的保存工具使用，写入笔记、owner 与 run id；`list_notes` 按写入顺序分页，同一毫秒写入的几条 `created_at` 相同，可以用 SQLite 随插入递增的 `rowid` 排序。`find_note` 按 id 和 owner 一起查，别人的笔记和不存在的笔记都返回 `None`；`to_note` 把一行转成 `Note`，和 `to_session` 一样逐列取。`limit` 和 `after` 是否合法、要不要多取一条判断还有没有下一页，`routes/notes.py` 都做完了：它用 `find_note` 确认 `after` 指向的笔记存在，存储层只管按给的条件查。
 
-判题此时只直接验证三个 404。后续步骤会用创建、事件、恢复、并发用例继续检验这些存储操作。看不清一列怎么用时，先读仓储数据类和建表 SQL，再对照同名转换函数。
+判题此时只直接验证查询不存在的数据，以及没有笔记时的列表。后续步骤会用创建、事件、恢复、并发用例继续检验这些存储操作。看不清一列怎么用时，先读仓储数据类和建表 SQL，再对照同名转换函数。
 
 ### 第 2 步 发起任务
 
@@ -204,27 +291,44 @@ pnpm lesson test 3.18
 
 在 `transaction(core.db)` 里先检查会话归属、再检查会话空闲。无 id 时建会话，有 id 但查不到时返回 404，有未结束任务时返回 409 `session_busy`。用已给的 `new_id`、`now` 生成 id 和时间，插入任务及对应的 `user` 消息。请求结果从事务里取创建时的快照，事务结束后再调 `core.executor.start`。这一步的幂等辅助函数是占位，直接保留它们的调用位置，比较请求内容和重放的行为留到第 8 步。
 
-检查 `02-create-run` 的 17 条。此时首次创建已返回 201，执行器还没有把 `queued` 改成 `running`，用返回的会话 id 再发一次应得到 `session_busy`。
+检查 `02-create-run` 的 21 条。此时首次创建已返回 201，执行器还没有把 `queued` 改成 `running`，用返回的会话 id 再发一次应得到 `session_busy`。
 
 ### 第 3 步 事件流
 
 改 `events/event_bus.py`、`events/run_events.py`、`routes/events.py`。
 
-- `Subscription` 用有界 `asyncio.Queue` 给一条连接保存实时事件。队列满时标记溢出，停止往这份队列追加，`accepting_events` 随之变为 `False`。用 `needs_replay` 区分「队列溢出，尚可继续」和「服务正在退出」。`next` 在溢出时返回 `None`，让连接从库补发；关服时先发完未溢出的队列，再用 `None` 结束。总线按任务组织订阅，`subscribe` 用上下文管理器在退出时移除订阅，`close` 用哨兵唤醒正在等待的订阅。
-- `RunEvents.append`、`mark_started`、`finish` 分别负责普通事件、抢到执行权和提交终态。用 `transaction` 包住 SQL 并拒绝嵌在外层写事务里，必要时执行传入的 `also_write`。只有提交成功才调用总线发布。终态事件由 `terminal_event` 依照 `Completed`、`Failed`、`Cancelled` 转为名称与载荷。
-- `stream_events` 中已有查任务和解析游标的入口。查不到先返回 404；可进入流时，把第 3 步的 501 占位换成 `web/sse.py` 已提供的 `EventStreamResponse`，传入 `event_stream(core, run.id, cursor)`。这个响应类负责设置 SSE 头和关闭生成器。`event_stream` 只在连接开始时发一次 `RETRY_LINE`，把 `last_sent` 保存在外层循环。每轮先订阅；还可接收事件时就分批查库。实时阶段按 `last_sent` 去重，等下一条超时便发 `HEARTBEAT_LINE`。每次发出一个事件后推进序号，遇到终态即结束。若 `next` 返回 `None`，先区分关服和溢出；关服就退出，溢出就离开旧订阅、进入下一轮，从 `last_sent` 补齐。事件用已有的 `format_event` 编码。
+- `Subscription` 用有界 `asyncio.Queue` 给一条连接保存实时事件。队列满时标记溢出，停止往这份队列追加，`accepting_events` 随之变为 `False`。用 `needs_replay` 区分「队列溢出，尚可继续」和「服务正在退出」。`next` 在溢出时返回 `None`，让连接从库补发；关服时先交出队列里还没溢出的通知，再用 `None` 结束。总线按任务组织订阅，`subscribe` 用上下文管理器在退出时移除订阅，`close` 往每份队列里放一个哨兵，也就是一个事先约定的特殊值，取到它就知道不会再有通知了，正在等待的订阅由此醒来。
+- `RunEvents.append`、`mark_started`、`finish` 分别负责普通事件、抢到执行权和提交终态。用 `transaction` 包住 SQL 并拒绝嵌在外层写事务里，必要时执行传入的 `also_write`。只有提交成功才调用总线发布。各事件的名称和载荷字段见规格 `projects/agent-core/spec/README.md` 的 6.1 节，字段多了少了都会被契约测试按 Schema 拒绝。终态事件由 `terminal_event` 依照 `Completed`、`Failed`、`Cancelled` 转为名称与载荷。
+- `stream_events` 中已有查任务和解析游标的入口。查不到先返回 404；可进入流时，把第 3 步的 501 占位换成 `web/sse.py` 已提供的 `EventStreamResponse`，传入 `event_stream(core, run.id, cursor)`。这个响应类负责设置 SSE 头和关闭生成器。`event_stream` 只在连接开始时发一次 `RETRY_LINE`，把 `last_sent` 保存在外层循环。每轮先订阅、再分批查库，顺序不能反，原因见「先订阅，再补发」；溢出或关服后停止查库。查到的和总线通知的事件都从同一处发出，发之前核对它紧接着 `last_sent`：发过的丢掉，中间缺了的不发，回去查库，原因见「发出去的序号必须连续」。每发出一个就推进 `last_sent`，遇到终态即结束。实时阶段等下一条超时便发 `HEARTBEAT_LINE`。若 `next` 返回 `None`，先区分关服和溢出：关服就结束响应，补发没做完也不要紧；溢出就离开旧订阅、进入下一轮，从 `last_sent` 补齐。事件用已有的 `format_event` 编码。
 
-`03-event-stream` 会检查响应头、重试时间、心跳和 404。执行器尚未产生事件，可以通过空闲时的心跳观察流连接已经可读。参考实现的 `tests/test_service.py` 另有定向测试，覆盖等待和发送期间的断开，以及一次队列积压导致的同连接补发。
+契约测试 `03-event-stream` 会检查响应头、重试时间、心跳和 404。执行器尚未产生事件，可以通过空闲时的心跳观察流连接已经可读。
+
+丢事件要到第 7 步才有契约测试检查，而且窗口越窄越难碰上；订阅不释放、溢出后断流、退出时跳号，从 HTTP 上看不出来或者难以复现。起始代码带了 `tests/test_event_stream.py`，它不启动端口，直接在进程里调用服务，把写入和断开卡在固定的时机：
+
+- `test_events_written_while_switching_to_live_are_delivered`：一个事件在最后一条历史刚发出时写入，一个在补发刚查到没有更多时写入，都要送到。
+- `test_disconnect_releases_subscription`：在等下一条事件时断开，在发送途中断开，订阅数都要回到 0。
+- `test_shutdown_during_replay_leaves_no_gap`：补发到一半时又写入一个事件，紧接着服务退出，发出的序号要连续；用同一个数据文件重新启动，带着最后的序号重连，两次加起来一条不缺。
+- `test_missed_notification_is_filled_from_the_database`：总线漏了一次通知，下一条到来时先补上漏掉的。
+- `test_overflow_is_replayed_on_the_same_connection`：队列满了以后，在同一条连接上接着补齐。
+
+前三个计入判题，后两个留给自己跑。第二个直接查看事件总线，用 `subscriber_count` 数这个任务有几条连接登记在上面。所以这一步**必须用事件总线**，每条连接都用 `EventBus.subscribe` 登记。隔一会儿查一次库的轮询写法，规格允许，契约测试也能全过，但总线上没有这条连接，判题会停在这一步。改完这一步，在练习目录运行：
+
+```bash
+cd workspace/3.18
+uv run --locked pytest
+```
+
+五个都通过，再回到仓库根目录判题。
 
 ### 第 4 步 执行器和启动恢复
 
 改 `runner/executor.py`、`runner/recovery.py`。`runner/deps.py` 的 `ExecutorDeps` 里已有数据库、配置、事件入口、活动任务和模型客户端。让 `start` 把协程登记到 `ActiveRuns`，`_execute` 先通过 `mark_started` 把 `queued` 变成 `running`；改动未成功就返回。
 
-- `_conversation_of` 取会话中已保存的用户消息与模型回复，忽略往次运行中的工具明细。`_run_steps` 每次请求模型前增加步数，达到 8 次后还要请求时，以 `max_steps_exceeded` 结束。没有工具调用时写成功终态。有调用时，把模型的调用信息补到上下文，依次调用下一步实现的 `process_tool_call` 并放入每个结果，再请求模型。工具结果的 `content is None` 表示执行应停下。
-- `_request_model` 调用已有的 `ChatClient.stream`，传入工具定义。用 `asyncio.timeout` 覆盖整条读取循环，用 `aclosing` 管理模型流。每个 `TextDelta` 写一个增量，收齐的 `ModelReply` 交给 `_save_reply` 保存。存模型消息和发 `message.completed` 用 `events.append` 的事务回调一起提交。模型错误保留其业务码和附加字段，意外异常转为 `internal_error`。只把自己的计时器到期映射到 `llm_timeout`，取消继续传播。
+- `_conversation_of` 取会话中已保存的用户消息与模型回复，忽略往次运行中的工具明细。`_run_steps` 每次请求模型前增加步数，达到 8 次后还要请求时，以 `max_steps_exceeded` 结束。没有工具调用时写成功终态：`Completed` 除了文字，还要带上 `reply.truncated`，模型因为长度上限停下时，页面靠它提示「回复不完整」。上下文只在开头从库里取一次，库里只有收齐的回复，上一个任务失败时没说完的半句话自然不会带给模型。有调用时，把模型的调用信息补到上下文，依次调用下一步实现的 `process_tool_call` 并放入每个结果，再请求模型。工具结果的 `content is None` 表示执行应停下。
+- `_request_model` 调用已有的 `ChatClient.stream`，传入工具定义。用 `asyncio.timeout` 覆盖整条读取循环，用 `aclosing` 管理模型流。每个 `TextDelta` 写一个增量，`ModelReply` 是流的最后一项，表示这次回复收齐了，收到它才用 `_save_reply` 保存，中途出错时已经推送的片段不存成消息。它的 `content` 为空字符串时（模型只调用了工具，或者什么都没说）跳过保存，既不写 `message.completed`，也不留 assistant 消息。流正常结束却没有给出 `ModelReply`，说明客户端的约定被破坏了，抛异常，不能当成空回复。存模型消息和发 `message.completed` 用 `events.append` 的事务回调一起提交。模型错误保留其业务码和附加字段，意外异常在 `to_run_error` 里转为 `internal_error`。客户端只看得到「服务内部错误」，所以转换之前先用 `logger.error(..., exc_info=error)` 把异常连同调用栈写进日志，否则线上出了错没有任何线索。这是 [3.7](/stage-3/3-7-exceptions-logging/) 的约定：在请求或任务的边界记一次，栈和原因只留在服务端。只把自己的计时器到期映射到 `llm_timeout`，取消继续传播。
 - `recover_unfinished_runs` 遍历未结束任务，通过 `RunEvents.finish` 写 `Failed(RESTARTED)`，同时收尾未结束工具调用。返回处理的条数，以便启动日志报告。启动时机已在 `main.py` 的 `serve` 安排好：有数据库和实例锁，且还没开始处理请求。
 
-对照 `04-executor` 的事件顺序、已持久化的序号和模型错误，以及 `04-restart` 的退出与锁。要看 HTTPX 连接何时关闭，对照 `llm/chat_client.py` 的 `stream` 和执行器消费它的循环。
+对照 `04-executor` 的事件顺序和已持久化的序号，`04-model-request`、`04-model-stream` 的模型请求与解析，以及 `04-restart` 的退出与锁。要看 HTTPX 连接何时关闭，对照 `llm/chat_client.py` 的 `stream` 和执行器消费它的循环。
 
 ### 第 5 步 工具和人工确认
 
@@ -232,13 +336,13 @@ pnpm lesson test 3.18
 
 - `process_tool_call` 用服务端生成的调用 id 登记 `tool.requested`，无效参数随事件附原始文本。用 `parse_arguments` 识别合法的 JSON 对象，再查工具，最后按该工具的规则校验参数。模型没给工具名时，事件的 `name` 和工具消息的 `tool_name` 都写空字符串；参数是合法对象时，这次调用以 `unknown_tool` 失败。未知工具、坏参数、拒绝和工具执行错误各记录可供模型读取的工具错误结果。依次等前一个调用结束后再处理后一个。
 - `wait_for_decision` 把任务和调用改成等待确认并写事件，然后立即登记 `Future`，一直执行到第一次挂起。`approve_tool_call` 先验证存在和归属，检查请求形状及已有决定，再验证当前确实等这个调用。区分省略参数和显式的空对象。替换参数不符合工具要求时返回 422，等待继续。同样的决定重试返回当前任务，不同决定返回 409。
-- 确认时把决定、回到 `running` 和 `tool.approval_resolved` 放在同一个事务，再唤醒 `Future`。`execute_tool` 用已有的 `wait_at_most` 限时，保存结果的事务同时写工具行、工具消息和事件。工具超时先写 `tool.failed`，再写任务失败并返回 `STOP`；普通工具错误记入工具消息后仍交给模型。`record_failure` 和 `insert_tool_message` 可集中处理共用字段。
+- 确认时把决定、回到 `running` 和 `tool.approval_resolved` 放在同一个事务，再唤醒 `Future`。`execute_tool` 用已有的 `wait_at_most` 限时，保存结果的事务同时写工具行、工具消息和事件。工具自己不写库，返回 `ToolOutput(result, persist)`；把 `persist` 也放进这个事务。先写笔记、再写事件的话，取消恰好落在中间，会留下「笔记已保存、任务里却没有记录」。工具超时先写 `tool.failed`，再写任务失败并返回 `STOP`；普通工具错误记入工具消息后仍交给模型。`record_failure` 和 `insert_tool_message` 可集中处理共用字段。
 
 对照 `05-tools` 的参数、顺序、步数与超时，以及 `05-approvals` 的修改、拒绝、重试、并发和重启。特别试一下同时有三个会话等待确认时，第四个会话还能获得普通回复。
 
 ### 第 6 步 取消
 
-改 `services/cancel_run.py` 的 `cancel_run`。找当前调用方的任务，不存在返回 404，已有终态直接返回。对未结束的任务，用 `events.finish(run_id, Cancelled(), ...)` 原子写入终态、事件及工具调用收尾。回调可以用 `functools.partial` 绑定 `close_unfinished_tool_calls` 的参数。提交后调用 `core.active_runs.cancel`，最后返回数据库里的新快照。
+改 `services/cancel_run.py` 的 `cancel_run`。找当前调用方的任务，不存在返回 404，已有终态直接返回。对未结束的任务，用 `events.finish(run_id, Cancelled(), ...)` 原子写入终态、事件及工具调用收尾。回调可以用 `functools.partial` 绑定 `close_unfinished_tool_calls` 的参数，`error_code` 传 `run_cancelled`；第 4 步的启动恢复传的是 `server_restarted`。提交后调用 `core.active_runs.cancel`，最后返回数据库里的新快照。
 
 核对 `06-cancel`。等待确认、执行工具、读取模型这些地方都能收到取消。完成和取消几乎同时发生时，`finish_run` 的条件更新只让一方写到一行。这比两边先读一次状态再各自写终态更稳妥。命令成功后重查事件，应当只看到一个终态。
 
@@ -246,7 +350,7 @@ pnpm lesson test 3.18
 
 改 `web/cursor.py` 的 `resolve_cursor`。优先取 `Last-Event-ID`，缺少才取 `after`，都缺少时用 0。用 `is not None` 区分缺少和空串；空串需要报错。先用正则完整匹配 ASCII 十进制数字，去掉前导零后比位数，再转整数并比较 `run.last_seq`。这样长度巨大的输入不会在 `int` 内部转换时抛出 500。
 
-任务已结束且游标等于最后序号时返回 `None`，路由据此返回 204。任务还在运行时，等于最后序号表示连接可以继续等下一条消息。其他合法游标原样交给第 3 步的补发逻辑。运行 `07-resume`，核对非法游标、重连不重不漏与 204。用例会检查有效查询参数与空请求头同时到达的情况，拒绝非 ASCII 数字和超长非零游标，并检查 `after=03` 与 `after=3` 得到的事件是否相同。想看到混合补发和实时事件，可在普通回复的第一条文字到达后关闭和重开连接。
+任务已结束且游标等于最后序号时返回 `None`，路由据此返回 204。任务还在运行时，等于最后序号表示连接可以继续等下一条消息。其他合法游标原样交给第 3 步的补发逻辑。运行 `07-resume`，核对非法游标、重连不重不漏、补发途中任务继续写事件与 204。用例会检查有效查询参数与空请求头同时到达的情况，拒绝非 ASCII 数字和超长非零游标，并检查 `after=03` 与 `after=3` 得到的事件是否相同。想看到混合补发和实时事件，可在普通回复的第一条文字到达后关闭和重开连接。
 
 ### 第 8 步 鉴权、跨域和幂等
 
@@ -254,9 +358,9 @@ pnpm lesson test 3.18
 
 - `owner_of` 解析 Bearer 认证方案并核对密钥哈希，方案名忽略大小写，密钥本身区分大小写。`AuthMiddleware` 在读请求体前拒绝未认证的 `/v1/` 请求，返回 401 并带 `WWW-Authenticate: Bearer`。通过后把哈希放进 `scope["state"]["owner"]`，已有的 `Owner` 依赖会取出它。归属过滤仍在仓储查询上，其他人的记录和不存在的记录用相同的 404。
 - `CorsMiddleware` 处理 OPTIONS，预检返回 204。白名单内的来源回写该来源、允许的方法和头，普通响应也要有放行头与 `Vary: Origin`。白名单外的来源不加放行头。包装 ASGI 的 `send` 时，只在 `http.response.start` 扩展头部，响应体照常逐片发出。
-- `IdempotencyKey` 用 `Header` 读取请求头并限制长度。练习用 ASCII 键（最多 255 字节）。`request_hash_of` 把原输入和会话 id 一起做指纹；`find_idempotent_replay` 在当前 owner 下查询同键，内容一致返回既有任务，内容不同返回 409。它的调用必须位于会话是否忙的检查之前。用同一笔事务做查找和创建；已有唯一索引同时保护 `(owner, idempotency_key)`。
+- `IdempotencyKey` 用 `Header` 读取请求头并限制长度。键只允许 1～255 个可见 ASCII 字符，不符合时返回 400。`request_hash_of` 把原输入和会话 id 一起做指纹；`find_idempotent_replay` 在当前 owner 下查询同键，内容一致返回既有任务，内容不同返回 409。它的调用必须位于会话是否忙的检查之前。用同一笔事务做查找和创建；已有唯一索引同时保护 `(owner, idempotency_key)`。
 
-跑 `08-auth`、`08-cors`、`08-idempotency` 后，再跑 `pnpm lesson test 3.18`。到这一步所有 142 条行为都应满足。
+跑 `08-auth`、`08-cors`、`08-idempotency` 后，再跑 `pnpm lesson test 3.18`。到这一步 261 条都应满足。
 
 ## 设计取舍
 
@@ -266,7 +370,7 @@ pnpm lesson test 3.18
 | 持有任务 | 控制器和确认用的 Promise | Task 和 Future |
 | 确认工具 | 服务层唤醒 Promise | 完成 Future，退出时清理 |
 | 原子写入 | `node:sqlite` 同步事务 | `sqlite3` 同步事务 |
-| SSE 补发 | 同步查库后接通知流 | 先订阅，分批读，批间让出 |
+| SSE 补发 | 先订阅，分批读，补发期间的通知先存着 | 先订阅，分批读，通知在订阅的队列里等 |
 | 关闭资源 | 信号处理和显式 close | 信号安排回调，逆序释放 |
 
 两版都由 `ActiveRuns` 持有执行中的工作。Python 版在结束回调里读取异常并清理引用。取消会沿当前尚未完成的等待向下传播。共享的 SQLite 连接只在创建它的线程上使用。
@@ -274,6 +378,14 @@ pnpm lesson test 3.18
 一个进程的事件总线只能通知这个进程的连接。运行多个实例前，要重新决定谁拥有任务、谁有权写终态，以及其他进程如何得知已经提交的事件。将在线通知与数据库分开后，还要验证崩溃恰好发生在两者之间时，在线订阅和重连能否补齐。
 
 ## 常见错误
+
+### 回答停在半路，刷新一下又接着往下走
+
+现象：页面停在某一步，比如该弹出确认框却没有动静，刷新后才出现。`event_stream` 先把历史补发完，再订阅总线，写入恰好落在两者之间时，补发没查到它，总线发布时也没有这条连接。发送处核对了序号，就要等下一个事件到来才会一起补上；没有核对的话，之后的事件照发不误，漏掉的那条重连也要不回来。改成先订阅再查库，按序号去掉重复。`test_events_written_while_switching_to_live_are_delivered` 把写入卡在这个时机，每次都能复现。
+
+### 补发途中服务重启，中间一大段再也收不到
+
+现象：发布新版本之后，有的用户看到的回答从中间断开，前后两段接不上，断线重连几次也补不回来，刷新整页从头读才看得全。补发停在半路时服务要退出，连接接着把队列里的实时事件发了出去，客户端记下了那个很靠后的序号，重连只会从它之后开始。发送之前核对序号紧接着上一个，接不上就不发。`test_shutdown_during_replay_leaves_no_gap` 会让服务在补发到一半时退出，检查发出的序号，再重新启动检查续传。
 
 ### 收到 started 后查询，任务还显示 queued
 
@@ -283,13 +395,25 @@ pnpm lesson test 3.18
 
 只限制向模型建立连接的时间，读到第一段以后就没了总时限。把 `asyncio.timeout` 放在消费模型流的循环外面，连流式读取一起计时。`04-executor` 会让总时长超过限制，即使模型中途已经发了数据。
 
+### 模型什么都没说，会话里却多了一条空回复
+
+现象：模型直接调用工具时，聊天记录里多出一个空气泡。`_request_model` 收齐后不看 `content` 就保存，写出了内容为空的 `message.completed`，它也不符合事件的 Schema。`content` 为空时跳过 `_save_reply`。`04-model-stream` 用一次没有文字的回复检查。
+
+### 回复写到一半被截断，页面却当成完整的
+
+现象：长回答停在半句话，任务显示已完成，页面没有任何提示。模型到了长度上限会停下，`ModelReply.truncated` 是 `True`，写终态时只传了文字，这个标记就丢了。写成 `Completed(reply.content, reply.truncated)`，`run.completed` 才会带 `truncated: true`。
+
+### 开着系统代理时，每个任务都以 llm_error 结束
+
+现象：换一台机器，或者打开代理软件后，发给 `127.0.0.1` 上模拟模型的请求全部失败，关掉代理又好了。HTTPX 默认读取 `HTTP_PROXY`、`ALL_PROXY` 等环境变量，在 macOS 和 Windows 上还会读系统代理设置，本机的请求也交给了代理。创建客户端时写 `trust_env=False`，起始代码的 `app.py` 和 `examples/demo.py` 都这样写。模型在公网、必须走代理时，用 `proxy=` 参数明确指定，不要依赖环境。`04-model-request` 会带着代理变量启动服务，检查没有请求进到代理。
+
 ### 页面取消了任务，模型连接还开着
 
 单独改数据库状态时，执行任务仍在等待模型输出。先持久化取消终态，再把取消传给 `ActiveRuns` 持有的任务，流本身用上下文管理器关闭。`06-cancel` 会观察模拟模型是否及时收到断开。
 
 ### 刷新页面后，旧连接还占着一个订阅
 
-发数据时断开，生成器可能还停在上一次 `yield`。使用已提供的 `EventStreamResponse` 在响应结束时显式关闭生成器，让订阅上下文有机会退出。参考实现的 `test_disconnect_during_event_send_releases_subscription` 会把发送暂停在写事件的位置，模拟此时断开。
+现象：页面反复刷新，服务的内存缓慢上涨，每个事件都要发给一批早就断开的连接。发数据时断开，生成器停在上一次 `yield`，要靠 `EventStreamResponse` 在响应结束时显式关闭它；`EventBus.subscribe` 里取消订阅的代码要写在 `finally` 里，生成器被关闭时，`yield` 之后的普通语句不会执行。契约测试看不到服务里还有几个订阅，用练习目录的 `test_disconnect_releases_subscription` 检查。
 
 ### 传了最新的序号，还收到已经处理过的事件
 
@@ -320,9 +444,9 @@ pnpm lesson test 3.18
 <Quiz
   type="single"
   question="补发程序分批查库，在每批之间 sleep(0)。它打算先全量补发，之后才订阅。补发最后一批后、订阅前恰好生成一个事件时，连接会怎样？"
-  options={['可能漏掉该事件，下一次按游标重连仍能向数据库补取', '总线一定保留这条消息，连接订阅时会把它补齐', '数据库会等连接完成订阅，然后自动推给这个客户端', '事务会因没有订阅者而回滚，序号可以下次再使用']}
+  options={['这条连接会漏掉它；如果又收到了更新的事件，按游标重连也补不回来', '总线一定保留这条消息，连接订阅时会把它补齐', '数据库会等连接完成订阅，然后自动推给这个客户端', '事务会因没有订阅者而回滚，序号可以下次再使用']}
   answer={1}
-  explanation="总线只通知已注册的订阅者。这个事件既没有出现在补发查询里，也没有进入实时队列。先订阅再读库，然后按序号去重，就能覆盖两者之间的空当。"
+  explanation="总线只通知已注册的订阅者。这个事件既没有出现在补发查询里，也没有进入实时队列。客户端重连时只报最后收到的序号，收到过更新的事件，服务端就从那之后开始发。先订阅再读库，然后按序号去重，就能覆盖两者之间的空当。"
 />
 
 <Quiz
@@ -344,9 +468,9 @@ pnpm lesson test 3.18
 <Quiz
   type="multi"
   question="写事件被交给另一个线程，协程在等待线程结果时遭到取消。线程已经提交事务，还没通知在线订阅。哪些说法成立？"
-  options={['提交结果会随等待方的取消自动回滚', '断开后用上一个已收到的序号重连，数据库可以补发这个事件', '阻止漏推的一种做法是让写入方在提交后按序通知', '只要订阅队列加大，取消造成的通知缺口就会消失']}
+  options={['提交结果会随等待方的取消自动回滚', '还没收到之后的事件就断开，用最后收到的序号重连，数据库可以补发它', '阻止漏推的一种做法是让写入方在提交后按序通知', '只要订阅队列加大，取消造成的通知缺口就会消失']}
   answer={[2, 3]}
-  explanation="取消等待不会撤销线程已完成的提交。落库的序号仍可补发；在线通知要由能跨过取消窗口的一方接着处理。加大队列只解决缓存容量问题。"
+  explanation="取消等待不会撤销线程已完成的提交。只要客户端记下的序号还在它前面，落库的事件就能补发；在线通知要由能跨过取消窗口的一方接着处理。加大队列只解决缓存容量问题。"
 />
 
 ## 练习
@@ -355,32 +479,53 @@ pnpm lesson test 3.18
 <Command step={2} title="判题" command="pnpm lesson test 3.18" />
 <Command step={3} title="看参考实现的效果" command="pnpm lesson demo 3.18" />
 
-演示运行自己的服务时加 `--mine`。要看一次完整过程，再从第二个终端运行「为什么需要」里的脚本。以下是判题界面中的全部要求，按步骤折叠。
+演示运行自己的服务时加 `--mine`。要看一次完整过程，再从第二个终端运行「为什么需要」里的脚本。以下是判题输出里的全部 261 条要求，按步骤折叠。
 
 <details>
-<summary>起始代码已提供（7 条）</summary>
+<summary>起始代码已提供（18 条）</summary>
 
 - GET /healthz 不需要密钥，返回 200
 - 不存在的接口返回 404 not_found
 - /v1 以外不存在的路径不需要密钥，返回 404 not_found
 - 已有路径的其他方法返回 404 not_found
-- HEARTBEAT_MS 为 0 时启动失败（退出码非 0），而不是带着错误配置运行
-- TOOL_TIMEOUT_MS 为 0 时启动失败（退出码非 0），而不是带着错误配置运行
-- LLM_TIMEOUT_MS 为 0 时启动失败（退出码非 0），而不是带着错误配置运行
+- 路径逐字匹配：末尾或中间多一个斜杠都返回 404，不重定向，也不当成原来的接口
+- 不能当成地址解析的请求目标（GET //）返回 404，之后服务仍能响应
+- HEARTBEAT_MS 为 "0" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- TOOL_TIMEOUT_MS 为 "0" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- LLM_TIMEOUT_MS 为 "0" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- HEARTBEAT_MS 为 "-1" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- TOOL_TIMEOUT_MS 为 "abc" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- LLM_TIMEOUT_MS 为 "1.5" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- PORT 为 "+4020" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- PORT 为 "70000" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- API_KEYS 为 "" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- API_KEYS 为 " , " 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- LLM_BASE_URL 为 "not a url" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
+- LLM_BASE_URL 为 "ftp://127.0.0.1/v1" 时启动失败（退出码非 0）并指出变量名，而不是带着错误配置运行
 
 </details>
 
 <details>
-<summary>第 1 步 存储（3 条）</summary>
+<summary>第 1 步 存储（13 条）</summary>
 
 - 查询不存在的任务返回 404 not_found
 - 格式不对的 id 按不存在处理，返回 404 not_found
 - 查询不存在的会话的消息返回 404 not_found
+- 读取不存在的笔记返回 404 not_found，格式不对的 id 也一样
+- 还没有笔记时，列表返回空数组，next_after 为 null
+- 笔记列表的 limit 为 "0" 时返回 400 invalid_request，details.fields 指出 limit
+- 笔记列表的 limit 为 "101" 时返回 400 invalid_request，details.fields 指出 limit
+- 笔记列表的 limit 为 "-1" 时返回 400 invalid_request，details.fields 指出 limit
+- 笔记列表的 limit 为 "+5" 时返回 400 invalid_request，details.fields 指出 limit
+- 笔记列表的 limit 为 "1.5" 时返回 400 invalid_request，details.fields 指出 limit
+- 笔记列表的 limit 为 "abc" 时返回 400 invalid_request，details.fields 指出 limit
+- 笔记列表的 limit 为 "" 时返回 400 invalid_request，details.fields 指出 limit
+- 笔记列表的 after 指向不存在的笔记时返回 400 invalid_cursor，不当成从头开始
 
 </details>
 
 <details>
-<summary>第 2 步 发起任务（17 条）</summary>
+<summary>第 2 步 发起任务（21 条）</summary>
 
 - 发起任务返回 201 和创建那一刻的快照：状态 queued，steps 和 last_seq 为 0，input 原样保存
 - 查询任务返回与创建时相同的 id、会话和输入
@@ -396,6 +541,10 @@ pnpm lesson test 3.18
 - 请求不合法（input 为空字符串）返回 400 invalid_request，details.fields 指出字段
 - 请求不合法（input 超过 8000 个字符）返回 400 invalid_request，details.fields 指出字段
 - 请求不合法（session_id 不是字符串）返回 400 invalid_request，details.fields 指出字段
+- 不看 Content-Type：以 text/plain 发送的 JSON 请求体照常处理
+- 请求体超过 1 MiB 返回 400 invalid_request；没有超过时，多余的字段再长也只是忽略
+- 字符串里有落单的代理项转义（在 input 里）返回 400 invalid_request
+- 字符串里有落单的代理项转义（在会被忽略的字段里）返回 400 invalid_request
 - session_id 格式不对也按不存在处理，返回 404 not_found
 - 传入不存在的 session_id 返回 404 not_found
 - 会话里已有未结束的任务时，再发起返回 409 session_busy
@@ -403,16 +552,19 @@ pnpm lesson test 3.18
 </details>
 
 <details>
-<summary>第 3 步 事件流（3 条）</summary>
+<summary>第 3 步 事件流（6 条）</summary>
 
 - 事件流返回 200 和 text/event-stream，连接后先发 retry: 1000
 - 连接空闲时按 HEARTBEAT_MS 发送注释行心跳
 - 不存在的任务的事件流返回 404 not_found
+- 补发转成实时的那一刻写入的事件不丢、不重
+- 客户端断开后，这条连接的订阅随之释放
+- 补发途中服务退出，发出的序号仍连续，重连后补齐
 
 </details>
 
 <details>
-<summary>第 4 步 执行器（24 条）</summary>
+<summary>第 4 步 执行器（47 条）</summary>
 
 - 事件依次为 run.started、若干 message.delta、message.completed、run.completed，序号从 1 连续
 - message.delta 按顺序拼起来等于 message.completed 的内容，也等于任务的 output
@@ -429,21 +581,47 @@ pnpm lesson test 3.18
 - 模型返回 429：任务 failed，错误码 llm_rate_limited，details.retry_after 为 1
 - 连不上模型服务：任务 failed，错误码 llm_error
 - 模型返回 500：任务 failed，错误码 llm_error
-- 模型的流在 \[DONE\] 之前断开：任务 failed，错误码 llm_stream_interrupted，已收到的文字照常推送
+- 模型的流在 [DONE] 之前断开：任务 failed，错误码 llm_stream_interrupted，已收到的文字照常推送
 - 模型超过 LLM_TIMEOUT_MS 没有响应：任务 failed，错误码 llm_timeout
 - LLM_TIMEOUT_MS 覆盖读取整个流：流式回复总时长超过它也算超时
-- 收到 SIGTERM 后关闭事件流连接并退出进程（Windows 没有这个信号，跳过）
-- 收到 SIGINT 后退出进程（Windows 没有这个信号，跳过）
+- 模型名取 LLM_MODEL；LLM_API_KEY 非空时带 Authorization: Bearer，为空时不带
+- 工具的参数 Schema 和规格逐字段相等，并带有说明
+- 同一会话的下一个任务带上此前每个任务的 user、assistant 消息，再加本次输入
+- 上一个任务失败后，它没有输出完的回复不写入会话，也不会带给模型
+- 同一会话连续 5 个任务：会话消息一条不少，顺序和归属都对
+- 环境里有代理变量时，模型请求仍然直接发往 LLM_BASE_URL
+- 输出到一半收到 error 分片：任务 failed（llm_error），不把截断的文字当成完整回复
+- 状态码是 200、Content-Type 是 text/html：任务 failed（llm_error）
+- 状态码是 200、Content-Type 是 application/json：任务 failed（llm_error）
+- 分片无法解析（不是 JSON）：任务 failed（llm_error）
+- 分片无法解析（不是对象）：任务 failed（llm_error）
+- 分片无法解析（choices 不是数组）：任务 failed（llm_error）
+- 单个事件超过 1 MiB：任务 failed（llm_error）；没有超过时正常完成
+- 一次回复的文字合计超过 4 MiB：任务 failed（llm_error）
+- 跳过 choices 缺失、为 null、为空数组的分片和不认识的字段
+- 行结束符是 LF，数据逐字节到达：汉字和表情不会被切坏
+- 行结束符是 CRLF，数据逐字节到达：汉字和表情不会被切坏
+- 行结束符是 CR，数据逐字节到达：汉字和表情不会被切坏
+- 因为长度上限停下时任务仍算完成，run.completed 带 truncated: true；正常停下时不带
+- 模型没有给出任何文字：任务完成，output 为空字符串，没有 message 事件和 assistant 消息
+- 一个表情的两半落在两个分片里：任务照常完成，后面的文字不丢
+- 收到 SIGTERM 后关闭事件流连接并以退出码 0 结束；重启后任务变为 server_restarted（Windows 没有这个信号，跳过）
+- 收到 SIGINT 后以退出码 0 结束（Windows 没有这个信号，跳过）
 - 重启后，未结束的任务变为 failed（server_restarted），并补写 run.failed 事件
 - 重启后，已结束任务的事件和会话消息仍可读取，内容不变
+- 通过符号链接指到同一个数据文件，也不能启动第二个实例（Windows 建链接要额外权限，跳过）
+- DB_PATH 是目标不存在的符号链接时启动失败（Windows 建链接要额外权限，跳过）
 - 进程被强制结束后可以立即重启：不会被残留的锁挡住，未结束的任务变为 server_restarted
 - 同一个数据文件已有实例在运行时，第二个实例退出（退出码非 0），不改动第一个实例的任务
 
 </details>
 
 <details>
-<summary>第 5 步 工具（30 条）</summary>
+<summary>第 5 步 工具（84 条）</summary>
 
+- 下一步的请求带上本次回复的 tool_calls 和对应的工具结果，内容与会话消息相同
+- 此前任务的工具调用和工具结果不带给模型
+- 超过步数上限时，模型一共只收到 8 次请求
 - 需要确认的工具：先发 tool.requested，再发 tool.approval_required，任务进入 waiting_approval
 - approve 后：tool.approval_resolved 带最终参数，执行工具，任务完成并回复「已保存」
 - approve 时带修改后的参数：按新参数执行，tool.approval_resolved 带新参数
@@ -455,6 +633,7 @@ pnpm lesson test 3.18
 - 请求体不合法（缺少 decision）返回 400 invalid_request，调用仍在等待确认
 - 请求体不合法（reject 时带 arguments）返回 400 invalid_request，调用仍在等待确认
 - 请求体不合法（arguments 不是对象）返回 400 invalid_request，调用仍在等待确认
+- 批准的参数里有落单的代理项转义返回 400 invalid_request，调用仍在等待确认
 - 任务存在但 call_id 不存在时返回 404 not_found，即使请求体不是合法 JSON 也先判断存在性
 - 已有 3 个任务在等待确认时，其他会话发起的第 4 个任务仍能正常执行完成（规格要求至少 4 个任务能同时处于执行中）
 - 会话里有任务在等待确认时，再发起任务返回 409 session_busy
@@ -462,27 +641,79 @@ pnpm lesson test 3.18
 - 对不需要确认、已经执行完的调用提交决定返回 409 run_not_waiting_approval
 - 一次返回多个调用时，还没轮到的调用不能提前确认（409 run_not_waiting_approval）
 - 等待确认的任务在服务重启后变为 failed（server_restarted）
+- 计算 "1 + 2" 得到 3
+- 计算 " 1+2 " 得到 3
+- 计算 "( 1 + 2 ) \* 3" 得到 9
+- 计算 "2+3\*4" 得到 14
+- 计算 "10-3-2" 得到 5
+- 计算 "8/4/2" 得到 1
+- 计算 "2\*(3+4)-6/3" 得到 12
+- 计算 "0.1+0.2" 得到 0.3
+- 计算 ".5" 得到 0.5
+- 计算 "7/2" 得到 3.5
+- 计算 "-3+5" 得到 2
+- 计算 "2\*-3" 得到 -6
+- 计算 "-(1+2)" 得到 -3
+- 计算 "12345678\*1000" 得到 12345678000
+- 计算 "99 层括号" 得到 1
+- 计算 "100 个 1 相加（200 个字符）" 得到 100
+- "1 2" 无法得到有限数值：tool.failed（tool_error）
+- "(1" 无法得到有限数值：tool.failed（tool_error）
+- "1)" 无法得到有限数值：tool.failed（tool_error）
+- "()" 无法得到有限数值：tool.failed（tool_error）
+- "1..2" 无法得到有限数值：tool.failed（tool_error）
+- "2\*\*3" 无法得到有限数值：tool.failed（tool_error）
+- "1+" 无法得到有限数值：tool.failed（tool_error）
+- "\*1" 无法得到有限数值：tool.failed（tool_error）
+- "1/0" 无法得到有限数值：tool.failed（tool_error）
+- "1/(1-1)" 无法得到有限数值：tool.failed（tool_error）
+- "0/0" 无法得到有限数值：tool.failed（tool_error）
+- " " 无法得到有限数值：tool.failed（tool_error）
+- 表达式不符合参数 Schema（201 个字符）：tool.failed（invalid_tool_arguments）
+- 表达式不符合参数 Schema（空字符串）：tool.failed（invalid_tool_arguments）
+- 表达式不符合参数 Schema（含字母）：tool.failed（invalid_tool_arguments）
+- 表达式不符合参数 Schema（含换行）：tool.failed（invalid_tool_arguments）
+- 1+2 的结果写成整数 3：事件和工具消息里都不带小数部分
+- 0\*-1 的结果写成整数 0：事件和工具消息里都不带小数部分
+- 50 个会话同时执行带工具的任务：每个任务的事件和消息都完整、只属于自己，重启后仍然如此
+- 批准后按 note_id 读到笔记，标题和内容是模型给的参数，列表里也有它
+- 批准时改了参数：保存的是改过的内容，不是模型给的
+- 等待确认、参数校验失败（422）、拒绝之后都没有笔记
+- 12 个相同的批准同时到达：都返回 200，工具只执行一次，只有一条笔记
+- 参数长度在边界上（标题 100 个字符、内容 2000 个字符）时可以保存，内容一个字符不少
+- 参数长度在边界上（标题和内容各 1 个字符）时可以保存，内容一个字符不少
+- 模型给的参数不符合 Schema（标题超过 100 个字符）：不请求确认，直接 tool.failed
+- 模型给的参数不符合 Schema（内容超过 2000 个字符）：不请求确认，直接 tool.failed
+- 模型给的参数不符合 Schema（缺少内容）：不请求确认，直接 tool.failed
+- 模型给的参数不符合 Schema（多出字段）：不请求确认，直接 tool.failed
+- 重启后笔记仍可读取，内容不变
+- 按写入顺序排列；next_after 是本页最后一条，最后一页为 null；翻页途中写入新笔记不重不漏
+- 不带 limit 时一页最多 50 条
 - 自动执行的工具依次产生 tool.requested、tool.completed，任务在下一步完成
 - 工具结果写入 tool 消息：tool_call_id、tool_name 与事件一致，content 是结果的 JSON
 - 多步工具调用：每步一次模型请求，steps 为 3
 - 超过 8 步仍在调用工具：第 9 次请求前任务 failed（max_steps_exceeded），steps 为 8
 - 模型按 index 分片返回参数且带未知字段：服务按 index 拼出完整参数并忽略未知字段
+- 参数的字符串里有落单的代理项转义：和不是合法 JSON 一样处理，不会存进乱码
 - 参数不是合法 JSON：tool.requested 的 arguments 为 null 并带 raw_arguments，随后 tool.failed（invalid_tool_arguments）
 - 参数是合法 JSON 但不符合工具的参数 Schema：tool.failed（invalid_tool_arguments）
 - 调用不存在的工具或模型没给工具名：tool.failed（unknown_tool）
 - 工具执行出错（除以零）：tool.failed（tool_error）
 - 失败的工具结果以 \{"error": …\} 写入 tool 消息，错误码与 tool.failed 一致
 - 工具执行超过 TOOL_TIMEOUT_MS：tool.failed（tool_timeout）后任务 failed（tool_timeout）
+- 同一次回复既有文字又有两个调用、参数分片交错：文字照常成为消息，参数各自拼完整
 - 按 index 逐个处理：前一个有结果后才处理下一个，需要确认的在轮到它时才请求确认
 
 </details>
 
 <details>
-<summary>第 6 步 取消（11 条）</summary>
+<summary>第 6 步 取消（14 条）</summary>
 
 - 取消正在输出的任务：返回 cancelled，写入 run.cancelled，之后不再有任何事件
 - 发起后立即取消也能生效
 - 等待确认时取消：任务变为 cancelled，之后再确认返回 409 run_not_waiting_approval
+- 等待确认时取消：没有保存笔记；同一会话的下一个任务正常完成，不带没有结果的工具调用
+- 批准和取消几乎同时到达，重复 80 次：有笔记当且仅当有 tool.completed 和对应的 tool 消息
 - 取消正在执行的耗时工具：立即结束，不等工具执行完
 - 取消后立即中止正在进行的模型请求，不再继续读取模型的流
 - 重复取消返回 200，状态不变，不产生新事件
@@ -490,12 +721,13 @@ pnpm lesson test 3.18
 - 取消后可以在同一个会话里发起新任务
 - 多个连接同时观察取消：每个连接都以同一个 run.cancelled 结束
 - 取消与完成几乎同时发生：每个任务只有一个终态事件，任务状态与它一致
+- 重启后，等待确认和已取消的任务的会话消息仍可读取，内容不变
 - 取消不存在的任务返回 404 not_found
 
 </details>
 
 <details>
-<summary>第 7 步 续传（15 条）</summary>
+<summary>第 7 步 续传（20 条）</summary>
 
 - 带 after 时只补发序号大于它的事件
 - 游标按十进制数值处理，前导零不影响：after=03 等同于 after=3
@@ -512,11 +744,16 @@ pnpm lesson test 3.18
 - 任务未结束、游标等于 last_seq 时返回 200 并等待新事件
 - 断线后带 Last-Event-ID 重连：事件不重复、不遗漏、顺序正确
 - 任务进行中从任意序号接入：补发与实时事件衔接处不重不漏
+- 一次补发几千个事件：从头、从中间补发都连续完整；不读取的连接不影响任务和其他连接
+- 第一次连接：补发期间写入的事件，和补发完之后的实时事件，都不丢、不重、不乱序
+- 带 Last-Event-ID 续接：补发期间写入的事件，和补发完之后的实时事件，都不丢、不重、不乱序
+- 历史要分很多批查：补发期间写入的事件，和补发完之后的实时事件，都不丢、不重、不乱序
+- 任务在补发途中结束：剩下的事件和终态都收到，之后连接关闭
 
 </details>
 
 <details>
-<summary>第 8 步 鉴权、跨域和幂等（32 条）</summary>
+<summary>第 8 步 鉴权、跨域和幂等（38 条）</summary>
 
 - POST /v1/runs 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
 - GET /v1/runs/run_x 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
@@ -524,6 +761,8 @@ pnpm lesson test 3.18
 - POST /v1/runs/run_x/cancel 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
 - POST /v1/runs/run_x/approvals/call_x 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
 - GET /v1/sessions/ses_x/messages 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- GET /v1/notes 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
+- GET /v1/notes/note_x 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
 - GET /v1/unknown 缺少密钥时返回 401 unauthorized，并带 WWW-Authenticate: Bearer
 - Authorization 不合法（密钥不在 API_KEYS 里）返回 401 unauthorized
 - Authorization 不合法（不是 Bearer 方案）返回 401 unauthorized
@@ -534,6 +773,7 @@ pnpm lesson test 3.18
 - 其他密钥的任务：查询、事件流、取消都返回 404 not_found，任务不受影响
 - 其他密钥不能确认工具调用（404 not_found），调用仍在等待确认
 - 其他密钥的会话：查询消息、用它发起任务都返回 404 not_found
+- 其他密钥的笔记：读取返回 404，不出现在自己的列表里，也不能当作 after 使用
 - 不存在和属于其他密钥的响应完全相同（错误码和说明文字都一样，不暴露是否存在）
 - 白名单内的来源：响应带 Access-Control-Allow-Origin（该来源）和 Vary: Origin
 - 白名单内的来源：鉴权失败的响应也带放行头，浏览器才能读到 401
@@ -550,6 +790,9 @@ pnpm lesson test 3.18
 - Idempotency-Key 恰好 255 个字符时可以使用：发起任务，重放得到同一个任务
 - Idempotency-Key 不合法（为空）返回 400 invalid_request，details.fields 指出 Idempotency-Key
 - Idempotency-Key 不合法（超过 255 个字符）返回 400 invalid_request，details.fields 指出 Idempotency-Key
+- Idempotency-Key 不合法（含空格）返回 400 invalid_request，details.fields 指出 Idempotency-Key
+- Idempotency-Key 不合法（含制表符）返回 400 invalid_request，details.fields 指出 Idempotency-Key
+- Idempotency-Key 不合法（含非 ASCII 字符）返回 400 invalid_request，details.fields 指出 Idempotency-Key
 
 </details>
 
@@ -557,12 +800,14 @@ pnpm lesson test 3.18
 
 - 创建请求、后台执行和 SSE 订阅拥有各自的生命周期。关订阅释放读方；主动取消先持久化终态，再终止写方。
 - 短小的 SQLite 写事务在事件循环线程内完成，历史分批读并显式让出；事件落库之后才发布。
+- 事件流先订阅、再补发，让两段重叠，按序号去重；反过来会在两者之间留下空当。
+- 发给客户端的序号必须连续，只在发送的那一处核对。接不上就不发，从库里补或者留给重连；跳过的序号重连也要不回来。
 - 结束任务靠有条件的事务更新。正常完成、主动取消和重启恢复共享同一个终态写入入口。
-- 两份服务用 142 条相同的 HTTP 契约衡量可见行为，内部可以采用各自的并发和资源管理方式。
+- 两份服务用 258 条相同的 HTTP 契约衡量可见行为，内部可以采用各自的并发和资源管理方式。
 
 ## 延伸阅读
 
-- Python 的任务引用、取消、任务组与超时。 [asyncio 协程与任务](https://docs.python.org/3.12/library/asyncio-task.html)
-- 异步生成器提前退出时的清理。 [contextlib.aclosing](https://docs.python.org/3.12/library/contextlib.html#contextlib.aclosing)
-- SQLite 的提交、回滚和 autocommit。 [sqlite3 事务控制](https://docs.python.org/3.12/library/sqlite3.html#transaction-control)
+- Python 的任务引用、取消、任务组与超时。 [asyncio 协程与任务](https://docs.python.org/3/library/asyncio-task.html)
+- 异步生成器提前退出时的清理。 [contextlib.aclosing](https://docs.python.org/3/library/contextlib.html#contextlib.aclosing)
+- SQLite 的提交、回滚和 autocommit。 [sqlite3 事务控制](https://docs.python.org/3/library/sqlite3.html#transaction-control)
 - 客户端如何读取并关闭响应流。 [HTTPX 流式响应](https://www.python-httpx.org/async/#streaming-responses)

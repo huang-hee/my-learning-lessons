@@ -4,7 +4,7 @@ use axum::{
     Extension, Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get, post},
@@ -15,9 +15,10 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
-    auth::{AuthContext, Authenticator, Identity, valid_tenant_selector},
+    auth::{AuthContext, AuthError, Authenticator, Identity, valid_tenant},
     bff::{BffClient, BffError, MAX_REQUEST_BYTES, REQUEST_BODY_TIMEOUT, idempotency_key},
     config::Config,
+    jwks,
     policy::{EdgeContext, PolicyClient, PolicyError, PolicyTarget},
 };
 
@@ -139,6 +140,7 @@ async fn tenants(
         scopes: auth.scopes,
         run_id: None,
         idempotency_key: None,
+        credential_expires_at: None,
     };
     let target = PolicyTarget {
         operation: "runs.read",
@@ -178,6 +180,7 @@ async fn runs_preview(
         scopes: auth.scopes,
         run_id: None,
         idempotency_key: None,
+        credential_expires_at: None,
     };
     match state
         .policy
@@ -350,6 +353,7 @@ async fn business(
         scopes: auth.scopes,
         run_id: run_id.map(str::to_owned),
         idempotency_key,
+        credential_expires_at: auth.expires_at,
     };
     if let Err(error) = state
         .policy
@@ -477,14 +481,7 @@ async fn authenticate(
                 }
                 Err(response) => *response,
             },
-            Err(_) => error_response(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                "缺少或错误的 Bearer 凭据",
-                &request_id,
-                false,
-                None,
-            ),
+            Err(error) => auth_error_response(error, &request_id),
         }
     };
 
@@ -520,10 +517,7 @@ fn select_tenant(
     let Some(value) = values.next() else {
         return Ok(identity.default.clone());
     };
-    let selected = value
-        .to_str()
-        .ok()
-        .filter(|value| valid_tenant_selector(value));
+    let selected = value.to_str().ok().filter(|value| valid_tenant(value));
     let Some(tenant) = selected.filter(|_| values.next().is_none()) else {
         return Err(Box::new(bff_error_response(
             BffError::InvalidRequest,
@@ -536,6 +530,34 @@ fn select_tenant(
             request_id,
         ))
     })
+}
+
+fn auth_error_response(error: AuthError, request_id: &str) -> Response {
+    match error {
+        AuthError::Unauthorized => error_response(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "缺少或错误的 Bearer 凭据",
+            request_id,
+            false,
+            None,
+        ),
+        AuthError::IdentityUnavailable => {
+            let mut response = error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream_unavailable",
+                "身份服务暂不可用，无法核对凭据",
+                request_id,
+                true,
+                None,
+            );
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(jwks::FAILURE_BACKOFF.as_secs()),
+            );
+            response
+        }
+    }
 }
 
 fn bff_error_response(error: BffError, request_id: &str) -> Response {
@@ -677,9 +699,8 @@ mod tests {
             port: 4070,
             api_key_hashes: [crate::config::sha256("demo-key")].into_iter().collect(),
             demo_key_hash: None,
-            jwks_url: None,
-            issuer: None,
-            audience: None,
+            serve_limits: crate::config::DEFAULT_SERVE_LIMITS,
+            oidc: None,
             policy_url: None,
             policy_timeout: crate::config::DEFAULT_POLICY_TIMEOUT,
             policy_max_in_flight: crate::config::DEFAULT_POLICY_MAX_IN_FLIGHT,

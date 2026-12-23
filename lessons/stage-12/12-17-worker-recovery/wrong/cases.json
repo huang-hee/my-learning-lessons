@@ -1,0 +1,55 @@
+{
+  "cases": [
+    {
+      "mistake": "点击取消后，排队项还在创建工单",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": [
+            "\tselect {",
+            "\tcase slots <- struct{}{}:",
+            "\tcase <-ctx.Done():",
+            "\t\treturn Attempt{}",
+            "\t}",
+            "\tdefer func() { <-slots }()",
+            "\tif ctx.Err() != nil {",
+            "\t\treturn Attempt{}",
+            "\t}"
+          ],
+          "replace": ["\tslots <- struct{}{}", "\tdefer func() { <-slots }()"]
+        }
+      ],
+      "fails": ["取消会通知正在执行的尝试，并阻止排队任务开始"]
+    },
+    {
+      "shortcut": "结果收进共用的 map，写入时不加锁",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": "\tresults := make([]Result, len(executions))",
+          "replace": [
+            "\tcollected := make(map[int]Result)",
+            "\tresults := make([]Result, len(executions))"
+          ]
+        },
+        {
+          "file": "worker.go",
+          "find": "\t\t\tresults[i] = r.runExecution(ctx, slots, execution, work)",
+          "replace": "\t\t\tcollected[i] = r.runExecution(ctx, slots, execution, work)"
+        },
+        {
+          "file": "worker.go",
+          "find": ["\tgroup.Wait()", "\treturn results"],
+          "replace": [
+            "\tgroup.Wait()",
+            "\tfor i := range results {",
+            "\t\tresults[i] = collected[i]",
+            "\t}",
+            "\treturn results"
+          ]
+        }
+      ],
+      "fails": ["并行处理多项执行，尝试中的数量不超过并发名额"]
+    }
+  ]
+}

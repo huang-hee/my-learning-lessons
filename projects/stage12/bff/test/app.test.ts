@@ -8,7 +8,7 @@ import type {
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
-import type { Server } from 'node:http';
+import { request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +32,13 @@ import { createBffApp } from '../src/app.ts';
 import { BffError, notFound } from '../src/errors.ts';
 import { KNOWLEDGE_MARKER } from '../src/knowledge-plan.ts';
 import type { KnowledgeApi } from '../src/knowledge.ts';
-import type { Run, Session } from '../src/store.ts';
+import {
+  MAX_SESSION_RUNS,
+  MAX_WORKSPACE_SESSIONS,
+  MAX_WORKSPACES,
+  type Run,
+  type Session,
+} from '../src/store.ts';
 
 const identity: Stage12RequestContext = {
   requestId: 'request-1',
@@ -86,8 +92,14 @@ function fixtures() {
   return { agent };
 }
 
-async function start(client: AgentClient, path = ':memory:', knowledge?: KnowledgeApi) {
+async function start(
+  client: AgentClient,
+  path = ':memory:',
+  knowledge?: KnowledgeApi,
+  runRecoveryMs?: number,
+) {
   const app = createBffApp({
+    runRecoveryMs,
     databasePath: path,
     internalToken: authToken,
     agent: client,
@@ -109,6 +121,7 @@ async function start(client: AgentClient, path = ':memory:', knowledge?: Knowled
   cleanup.push(close);
   const base = `http://127.0.0.1:${address.port}`;
   return {
+    base,
     close,
     request(
       url: string,
@@ -248,6 +261,42 @@ describe('Stage 12 BFF 工作区与运行快照', () => {
     }
   });
 
+  it.each([
+    ['换行', '差旅\n复核'],
+    ['制表符', '差旅\t复核'],
+    ['删除符', '差旅\u007f复核'],
+    ['C1 控制字符', '差旅\u0085复核'],
+    ['行分隔符', '差旅\u2028复核'],
+    ['从右向左覆盖', '差旅\u202e复核'],
+    ['方向隔离', '差旅\u2066复核'],
+    ['阿拉伯文字方向标记', '差旅\u061c复核'],
+    ['零宽空格', '差旅\u200b复核'],
+    ['软连字符', '差旅\u00ad复核'],
+  ])('工作区名含有%s时返回 400，不新建工作区', async (_, name) => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const response = await bff.request('/v1/workspaces', { method: 'POST', body: { name } });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: { code: 'invalid_request' } });
+    const list = (await (await bff.request('/v1/workspaces')).json()) as {
+      workspaces: unknown[];
+    };
+    expect(list.workspaces).toHaveLength(1);
+  });
+
+  it('工作区名首尾的换行照常去掉，空格、重音字母和表情可以使用', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    for (const [name, saved] of [
+      ['\n差旅 复核\r\n', '差旅 复核'],
+      ['Café 报销 🧾', 'Café 报销 🧾'],
+    ]) {
+      const response = await bff.request('/v1/workspaces', { method: 'POST', body: { name } });
+      expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({ workspace: { name: saved } });
+    }
+  });
+
   it('迁移保留原工作区、会话、运行、待确认请求和桌面备注引用', async () => {
     const { agent } = fixtures();
     const path = await databasePath();
@@ -292,7 +341,7 @@ describe('Stage 12 BFF 工作区与运行快照', () => {
     expect((await requestRun(resumed, own.id, '旧运行', 'old-run')).status).toBe(200);
     expect((await requestRun(resumed, own.id, '待确认运行', 'other')).status).toBe(409);
     const retry = await requestRun(resumed, own.id, '待确认运行', 'pending');
-    expect(retry.status).toBe(201);
+    expect(retry.status).toBe(200);
     expect(await bodyRun(retry)).not.toHaveProperty('agentSnapshot');
     const note = await resumed.request(
       `/v1/desktop/notes?workspaceId=${own.workspaceId}&eventId=legacy-event`,
@@ -406,7 +455,7 @@ describe('Stage 12 BFF 工作区与运行快照', () => {
     expect((await createRun(resumed, { projectId: otherProject.id }, 'same')).status).toBe(409);
     expect((await createRun(resumed, { projectId: first.id }, 'another')).status).toBe(409);
     const replay = await createRun(resumed, { projectId: first.id }, 'same');
-    expect(replay.status).toBe(201);
+    expect(replay.status).toBe(200);
     const oldRun = await bodyRun(replay);
     expect(oldRun.agentSnapshot).toEqual(snapshot);
     expect(agent.createRun.mock.lastCall?.[0].agentSnapshot).toEqual(snapshot);
@@ -487,6 +536,71 @@ describe('Stage 12 BFF 工作区与运行快照', () => {
 });
 
 describe('Stage 12 BFF HTTP 入口', () => {
+  it.each([
+    ['1 个字符', 'a', 200],
+    ['127 个字符', 'a'.repeat(127), 200],
+    ['128 个字符', 'a'.repeat(128), 200],
+    ['128 个表情', '🧳'.repeat(128), 200],
+    ['带组合字符的 128 个码点', 'e\u0301'.repeat(64), 200],
+    ['中间有空格', '张三 (运营)', 200],
+    ['空字符串', '', 401],
+    ['129 个字符', 'a'.repeat(129), 401],
+    ['129 个表情', '🧳'.repeat(129), 401],
+    ['带组合字符的 130 个码点', 'e\u0301'.repeat(65), 401],
+    ['一个空格', ' ', 401],
+    ['全是空白', '\u3000\t\n', 401],
+    ['开头有空格', ' user', 401],
+    ['结尾有空格', 'user ', 401],
+    ['结尾有换行', 'user\n', 401],
+    ['开头有不换行空格', '\u00a0user', 401],
+    ['中间有换行', 'us\ner', 401],
+    ['C1 控制字符', 'us\u0085er', 401],
+    ['软连字符', 'us\u00ader', 401],
+    ['阿拉伯文字方向标记', 'us\u061cer', 401],
+    ['零宽空格', 'us\u200ber', 401],
+    ['行分隔符', 'us\u2028er', 401],
+    ['从右向左覆盖', 'us\u202eer', 401],
+    ['方向隔离', 'us\u2066er', 401],
+    ['字节顺序标记', '\ufeffuser', 401],
+    ['落单的代理项', 'us\ud800er', 401],
+  ])('主体编号是%s时返回约定的状态码', async (_, subjectId, status) => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const response = await bff.request('/v1/workspaces', { context: { ...identity, subjectId } });
+    expect(response.status).toBe(status);
+    if (status === 401) {
+      expect(await response.json()).toMatchObject({ error: { code: 'unauthorized' } });
+    }
+  });
+
+  it.each([
+    ['1 个字符', 'a', 200],
+    ['带斜杠', 'legacy/default', 200],
+    ['127 个字符', 'a'.repeat(127), 200],
+    ['128 个字符', 'a'.repeat(128), 200],
+    ['空字符串', '', 401],
+    ['129 个字符', 'a'.repeat(129), 401],
+    ['一个空格', ' ', 401],
+    ['中间有空格', 'legacy default', 401],
+    ['结尾有空格', 'acme ', 401],
+    ['逗号', 'acme,beta', 401],
+    ['中文', '租户', 401],
+    ['全角字母', 'ａcme', 401],
+    ['组合字符', 'e\u0301', 401],
+    ['制表符', 'ac\tme', 401],
+    ['结尾有换行', 'acme\n', 401],
+    ['删除符', 'ac\u007fme', 401],
+    ['零宽空格', 'ac\u200bme', 401],
+  ])('租户编号是%s时返回约定的状态码', async (_, tenantId, status) => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const response = await bff.request('/v1/workspaces', { context: { ...identity, tenantId } });
+    expect(response.status).toBe(status);
+    if (status === 401) {
+      expect(await response.json()).toMatchObject({ error: { code: 'unauthorized' } });
+    }
+  });
+
   it('先检查 Edge 凭据和 scope，再定位资源', async () => {
     const { agent } = fixtures();
     const bff = await start(agent);
@@ -676,9 +790,6 @@ describe('Stage 12 BFF HTTP 入口', () => {
     expect(await workspace(resumed)).toBe(own.workspaceId);
     const list = await resumed.request(`/v1/sessions?workspaceId=${own.workspaceId}`);
     expect(await list.json()).toEqual({ sessions: [own] });
-    const anotherKey = await requestRun(resumed, own.id, '新任务', 'next');
-    expect(anotherKey.status).toBe(409);
-    expect(agent.createRun).toHaveBeenCalledTimes(1);
     agent.createRun.mockResolvedValueOnce({
       id: 'run-previous',
       upstreamSessionId: 'session-previous',
@@ -701,6 +812,133 @@ describe('Stage 12 BFF HTTP 入口', () => {
     expect(agent.createRun).toHaveBeenLastCalledWith(
       expect.objectContaining({ upstreamSessionId: 'session-previous' }),
     );
+  });
+
+  it('响应丢失且原键也丢失时，换键提交先找回原运行，不重复创建', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    const lost = new AgentError(504, 'timeout', '任务服务响应超时', true);
+    agent.createRun.mockRejectedValueOnce(lost);
+    expect((await requestRun(bff, own.id, '原任务', 'lost-key')).status).toBe(504);
+
+    agent.createRun.mockRejectedValueOnce(lost);
+    const pending = await requestRun(bff, own.id, '下一个任务', 'next-1');
+    expect(pending.status).toBe(409);
+    expect(await pending.json()).toMatchObject({
+      error: { retryable: true, details: { reason: 'run_creation_pending' } },
+    });
+
+    const recovered = await requestRun(bff, own.id, '下一个任务', 'next-2');
+    expect(recovered.status).toBe(409);
+    expect(await recovered.json()).toMatchObject({
+      error: { retryable: false, details: { reason: 'run_recovered', runId: 'run-1' } },
+    });
+    for (const [request] of agent.createRun.mock.calls) {
+      expect(request).toMatchObject({ input: '原任务', idempotencyKey: 'lost-key' });
+    }
+    const listed = await bff.request(`/v1/runs?sessionId=${own.id}`);
+    expect(await listed.json()).toMatchObject({ runs: [{ id: 'run-1', input: '原任务' }] });
+    expect((await requestRun(bff, own.id, '下一个任务', 'next-3')).status).toBe(201);
+  });
+
+  it('待确认的创建被上游明确拒绝后，换键提交可以直接继续', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    agent.createRun.mockRejectedValueOnce(new AgentError(504, 'timeout', '任务服务响应超时', true));
+    expect((await requestRun(bff, own.id, '原任务', 'lost-key')).status).toBe(504);
+    agent.createRun.mockRejectedValueOnce(
+      new AgentError(400, 'invalid_request', '上游拒绝了原任务', false),
+    );
+    const next = await requestRun(bff, own.id, '新任务', 'next');
+    expect(next.status).toBe(201);
+    expect((await bodyRun(next)).input).toBe('新任务');
+  });
+
+  it('待确认的创建在后台找回，重启后不需要原键', async () => {
+    const { agent } = fixtures();
+    const path = await databasePath();
+    const bff = await start(agent, path);
+    const own = await session(bff);
+    agent.createRun.mockRejectedValueOnce(new AgentError(504, 'timeout', '任务服务响应超时', true));
+    expect((await requestRun(bff, own.id, '原任务', 'lost-key')).status).toBe(504);
+    await bff.close();
+
+    agent.createRun.mockRejectedValueOnce(
+      new AgentError(502, 'upstream_unavailable', '任务服务暂时不可用', true),
+    );
+    const restarted = await start(agent, path, undefined, 10);
+    await vi.waitFor(async () => {
+      const listed = await restarted.request(`/v1/runs?sessionId=${own.id}`);
+      expect(await listed.json()).toMatchObject({ runs: [{ id: 'run-1', input: '原任务' }] });
+    });
+    expect(agent.createRun).toHaveBeenCalledTimes(3);
+    expect((await requestRun(restarted, own.id, '新任务', 'next')).status).toBe(201);
+  });
+
+  it('无法解析的请求路径返回 404，不算服务故障', async () => {
+    const bff = await start(fixtures().agent);
+    const { hostname, port } = new URL(bff.base);
+    for (const path of ['//', '///v1/workspaces', '//a:b:c/', '/%']) {
+      const status = await new Promise((resolve, reject) => {
+        httpRequest(
+          { hostname, port, path, headers: { 'x-edge-token': authToken } },
+          (response) => {
+            response.resume();
+            resolve(response.statusCode);
+          },
+        )
+          .once('error', reject)
+          .end();
+      });
+      expect([path, status]).toEqual([path, expect.toBeOneOf([401, 404])]);
+    }
+  });
+
+  it('工作区、会话和运行的数量有上限，超出时说明原因', async () => {
+    const { agent } = fixtures();
+    const bff = await start(agent);
+    const own = await session(bff);
+    const create = (path: string, body: unknown) => bff.request(path, { method: 'POST', body });
+    for (let index = 1; index < MAX_WORKSPACES; index++) {
+      expect((await create('/v1/workspaces', { name: `工作区 ${index}` })).status).toBe(201);
+    }
+    const workspaces = await create('/v1/workspaces', { name: '再来一个' });
+    expect(workspaces.status).toBe(409);
+    expect(await workspaces.json()).toMatchObject({
+      error: {
+        details: { reason: 'quota_exceeded', resource: 'workspaces', limit: MAX_WORKSPACES },
+      },
+    });
+    const colleague = { ...identity, subjectId: 'colleague' };
+    await workspace(bff, colleague);
+    const theirs = await bff.request('/v1/workspaces', {
+      method: 'POST',
+      body: { name: '同事的工作区' },
+      context: colleague,
+    });
+    expect(theirs.status).toBe(201);
+
+    for (let index = 0; index < MAX_SESSION_RUNS; index++) {
+      expect((await requestRun(bff, own.id, '任务', `run-key-${index}`)).status).toBe(201);
+    }
+    const runs = await requestRun(bff, own.id, '任务', 'one-more');
+    expect(runs.status).toBe(409);
+    expect(await runs.json()).toMatchObject({
+      error: { details: { reason: 'quota_exceeded', resource: 'runs' } },
+    });
+    expect((await requestRun(bff, own.id, '任务', 'run-key-0')).status).toBe(200);
+
+    for (let index = 1; index < MAX_WORKSPACE_SESSIONS; index++) {
+      const body = { workspaceId: own.workspaceId, title: '会话' };
+      expect((await create('/v1/sessions', body)).status).toBe(201);
+    }
+    const sessions = await create('/v1/sessions', { workspaceId: own.workspaceId, title: '会话' });
+    expect(sessions.status).toBe(409);
+    expect(await sessions.json()).toMatchObject({
+      error: { details: { reason: 'quota_exceeded', resource: 'sessions' } },
+    });
   });
 
   it('同键重放返回当前运行状态，并保存已取得的终态', async () => {

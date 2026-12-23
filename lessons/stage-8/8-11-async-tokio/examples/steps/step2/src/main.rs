@@ -2,6 +2,7 @@ mod fixture;
 
 use policy_fetcher::{fetch_all, fetch_policy};
 use reqwest::Client;
+use std::num::NonZeroUsize;
 use std::time::Duration;
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 
@@ -17,6 +18,10 @@ async fn main() {
     })
     .await
     .expect("本机演示未完成，请检查任务是否在等待对方先继续");
+}
+
+fn at_most(count: usize) -> NonZeroUsize {
+    NonZeroUsize::new(count).expect("上限至少是 1")
 }
 
 async fn single(listener: &TcpListener, base: &str, client: &Client) {
@@ -47,7 +52,7 @@ async fn batch(listener: &TcpListener, base: &str, client: &Client) {
             fixture::respond(socket, &path).await;
         }
     };
-    let (results, ()) = tokio::join!(fetch_all(client.clone(), urls, stop), serving);
+    let (results, ()) = tokio::join!(fetch_all(client.clone(), urls, at_most(8), stop), serving);
     let mut results = results.expect("批次正常完成");
     results.sort_by(|a, b| a.url.cmp(&b.url));
     for item in results {

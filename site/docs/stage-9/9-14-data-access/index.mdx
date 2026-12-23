@@ -2,87 +2,788 @@
 lesson: '9.14'
 language: java
 goals:
-  - 说清业务接口为什么要隔离存储实现
-  - 写出可替换的会话存储接口和内存实现
-  - 判断 JPA 与 MyBatis 的边界差异
+  - 说清连接池借和还的规则，看到「借不到连接」时知道去找谁没有还
+  - 解释 JPA 为什么没有调用 save 也会更新数据库，什么时候改了却没有写进去
+  - 数出一个接口执行了几条 SQL，发现并修复 N+1 查询和懒加载异常
+  - 用版本号让两个人同时修改时，后提交的得到冲突，而不是悄悄覆盖
+  - 用 JPA 和 MyBatis 各实现一遍会话的存取，按项目情况选择其中一种
 prerequisites:
   - '9.13'
 ---
 
-数据访问的核心是边界。业务服务只依赖 `SessionStore`，今天可以接内存，之后再接 JPA 或 MyBatis。
-
 ## 为什么需要
 
-把 SQL、实体映射和业务规则揉进同一个类，会让迁移数据库和测试都变得昂贵。
+2.9 和 2.10 在 Node 里直接写 SQL，2.11 换成了 Drizzle。Java 这边有两条主流路线：**JPA**，国外项目里最常见，你操作对象，SQL 由框架生成；**MyBatis**，国内项目里最常见，SQL 自己写，框架负责传参数和把结果变成对象。
+
+接手一个 Java 项目，多半会遇到其中一种，或者两种都有。它们出问题的样子也很有特点：
+
+- 一个方法里只有 `session.setTitle(...)`，没有任何保存的代码，数据库却改了。
+- 列表接口在开发环境很快，上线后要 3 秒，代码里只有一次查询。
+- 服务正常跑了几个小时，突然所有接口都报「连接超时」，而数据库一点也不忙。
+
+这一节先弄清楚这些现象，再把 2.9 的会话存储用两种方式各写一遍，跑同一套判题。SQL 本身、索引和事务在 2.9、2.10 讲过，这里不重复。
+
+| 这一节 | Node（2.9、2.11） | Python（3.12） | Rust（8.15） |
+| --- | --- | --- | --- |
+| HikariCP | `pg` 的 `Pool` | SQLAlchemy 引擎的池 | `PgPool` |
+| `JdbcClient` | `pool.query(sql, params)` | SQLAlchemy Core | `sqlx::query` |
+| JPA（Hibernate 实现） | 没有，Drizzle 不跟踪对象 | SQLAlchemy ORM | 没有 |
+| MyBatis | 手写 SQL，自己拼条件 | 同左 | 同左 |
+| Flyway | Drizzle Kit 的迁移 | Alembic | `sqlx migrate` |
 
 ## 原理
 
-![业务层通过接口隔离内存实现，未来可替换 JPA 或 MyBatis。](./assets/flow.png)
+### 连接池：借了要还
 
-JPA 以实体和持久化上下文为中心，适合对象关系映射。MyBatis 让 SQL 更显式，适合复杂查询。两者都可以实现同一个仓储接口，业务层不应依赖具体 API。
+Java 访问数据库的底层标准叫 **JDBC**，JPA 和 MyBatis 都建立在它上面。`DataSource` 给出连接 `Connection`，连接上创建语句 `PreparedStatement`，执行后得到 `ResultSet`。Spring Boot 默认的 `DataSource` 是一个连接池，**HikariCP**。
+
+`examples/data` 里是这一节的示例，`run.mjs` 会起一个临时的 PostgreSQL，结束后删掉：
+
+```bash
+cd lessons/stage-9/9-14-data-access/examples/data
+node run.mjs demo.pool.LeakedConnections
+```
+
+它先调用 4 次下面这个方法，连接池最多 3 个连接：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/pool/LeakedConnections.java" region="leaky"
+```
+
+```text title="demo.pool.LeakedConnections 的输出（节选，数字取决于机器）"
+① 用完不关，连接池最多 3 个连接
+   第 1 次  借出 1，空闲 0
+   第 2 次  借出 2，空闲 0
+   第 3 次  借出 3，空闲 0
+Connection leak detection triggered for org.postgresql.jdbc.PgConnection@369d2867 on thread demo.pool.LeakedConnections.main(), stack trace follows
+java.lang.Exception: Apparent connection leak detected
+	at com.zaxxer.hikari.HikariDataSource.getConnection(HikariDataSource.java:127)
+	at demo.pool.LeakedConnections.leaky(LeakedConnections.java:19)
+   第 4 次  HikariPool-1 - Connection is not available, request timed out after 3005ms (total=3, active=3, idle=0, waiting=0)
+② 用 try-with-resources
+   第 100 次  借出 0，空闲 1
+③ 查询 100 次，从连接池借：14 毫秒
+   查询 100 次，每次新建连接：392 毫秒
+```
+
+前三次一切正常，结果也对。第四次等了 3 秒，失败了，而它自己什么也没做错。这就是「跑了几个小时突然全部超时」的样子：每次出错漏掉一个，漏满为止。
+
+<Figure
+  name="stage-9/9-14-data-access/pool-lifecycle"
+  alt="时序图，连接池最多 1 个连接。请求 A 借出连接，执行 SQL，调用 close 还回去，连接没有断开。请求 B 借到同一个连接，用完没有 close。请求 C 再来借时没有空闲的，只能等，超时后抛出异常。"
+  caption="图 1　出错的是请求 C，有问题的是请求 B"
+/>
+
+对连接池里的连接来说，`close` 的意思是「还回去」，物理连接还开着，下一个人接着用。③ 是连接池省下的时间：新建一次连接要好几次网络往返和一次密码校验。
+
+归还的办法是 9.5 的 try-with-resources，三样东西都会关掉，顺序相反：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/pool/LeakedConnections.java" region="safe"
+```
+
+常用的几个参数，写在 `spring.datasource.hikari` 下面，单位是毫秒：
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `maximum-pool-size` | 10 | 最多几个连接。所有实例加起来，不能超过数据库允许的连接数 |
+| `connection-timeout` | 30000 | 借不到时最多等多久。30 秒通常太长，用户早就走了 |
+| `max-lifetime` | 1800000 | 一个连接最多用多久，要比数据库和中间设备主动断开的时间短 |
+| `leak-detection-threshold` | 0，关闭 | 借出超过这么久还没还，就打印借它的位置。最小 2000 |
+
+上面输出里那段栈轨迹就是最后一个参数打印的，直接指到了 `LeakedConnections.java:19`。排查时打开它。
+
+打开虚拟线程（9.13）以后更要留意：同时处理的请求不再受 200 个线程的限制，可是连接还是只有 10 个。**等模型的时候，手里不要拿着数据库连接。** 查完就还，等模型回答完了再借。
+
+### JdbcClient：参数化查询，不用管连接
+
+直接写 JDBC 太啰嗦。Spring 的 `JdbcClient` 替你借还连接、关语句，只留下 SQL、参数和「一行怎么变成对象」：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/client/SessionTable.java" region="insert"
+```
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/client/SessionTable.java" region="read"
+```
+
+```bash
+node run.mjs demo.client.SessionTable
+```
+
+```text title="demo.client.SessionTable 的输出"
+find(s1)     Session[id=s1, ownerId=ada, title='); drop table sessions; --, updatedAt=2026-01-02T03:04:05Z]
+find(s9)     Optional.empty
+byOwner(ada) 2 个
+再插入 s1    DuplicateKeyException
+             ERROR: duplicate key value violates unique constraint "sessions_pkey"
+```
+
+- `:id` 是命名参数，值和 SQL 分开发给数据库（2.9），所以标题里的 `drop table` 只是一段文字。
+- `toSession` 这种「拿到一行，返回一个对象」的函数叫 **RowMapper**。列名和 record 的参数能对上时，写 `.query(Session.class)` 也行。
+- JDBC 只有一种要求处理的异常 `SQLException`，原因藏在错误码里。Spring 把它翻译成一组不用声明的异常，如 `DuplicateKeyException`，换一种数据库也不用改。
+- PostgreSQL 的 `timestamptz` 用 `OffsetDateTime` 存取，再和 `Instant` 互转，驱动不直接接受 `Instant`。
+
+查询不多，或者 SQL 比较特别时，用它就够了，不必引入 JPA 或 MyBatis。9.19 的服务就是这样做的。
+
+### JPA：你改的是对象
+
+JPA 是一套标准接口，**Hibernate** 是最常用的实现。先用注解说明类和表的对应关系：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/states/Session.java"
+```
+
+这样的类叫**实体**。它不能是 record：Hibernate 要先用无参构造方法造一个空对象，再逐个填字段，之后还要改它。
+
+操作实体用 `EntityManager`。下面打开 `spring.jpa.show-sql`，看每一步执行了什么：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/states/EntityStates.java" region="persist"
+```
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/states/EntityStates.java" region="dirty"
+```
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/states/EntityStates.java" region="detached"
+```
+
+`tx.executeWithoutResult` 表示大括号里是一个事务，正常结束就提交。
+
+```bash
+node run.mjs demo.states.EntityStates
+```
+
+```text title="demo.states.EntityStates 的输出（节选）"
+① 新建对象，受管：false
+   persist 之后，受管：true，准备提交
+Hibernate: insert into sessions (title,id) values (?,?)
+② 查出来，只调用 setTitle
+Hibernate: select s1_0.id,s1_0.title from sessions s1_0 where s1_0.id=?
+   再查一次，是同一个对象：true，准备提交
+Hibernate: update sessions set title=? where id=?
+③ 事务结束以后再改
+Hibernate: select s1_0.id,s1_0.title from sessions s1_0 where s1_0.id=?
+   改完了，没有任何 SQL。用 merge 合并回去：
+Hibernate: select s1_0.id,s1_0.title from sessions s1_0 where s1_0.id=?
+Hibernate: update sessions set title=? where id=?
+```
+
+② 里没有任何保存的代码，却有一条 `update`。Hibernate 为每个事务准备了一个**持久化上下文**，相当于一个以 id 为键的 `Map`。查出来的对象都登记在里面，同时留了一份当时的副本。提交前逐个比较，有变化就生成 `update`，这叫**脏检查**。
+
+登记在里面的对象是「受管」的，一共有四种状态：
+
+<Figure
+  name="stage-9/9-14-data-access/entity-states"
+  alt="实体的四种状态。新建的对象经过 persist 变成受管；从数据库 find 或查询得到的也是受管；事务结束后变成游离；游离的对象经过 merge 回到受管；受管的对象经过 remove 变成已删除，提交时执行 delete。受管的对象在提交时有变化就 update 到数据库。"
+  caption="图 2　只有受管的对象，修改才会自动写进数据库"
+/>
+
+和 React 对照：你改的是内存里的对象，框架在提交时算出差异，再去改真正的东西。由此得到几条规则：
+
+- 在事务里改受管对象，不用调用 `save`。反过来，只想临时改一下用来计算，也会被写进数据库，要先转成别的对象。
+- 事务结束以后再改，不会有任何效果，也没有提示。③ 就是这样。
+- SQL 不是在你调用的那一行执行的，多半推迟到提交。违反唯一约束这类错误，也要到提交时才抛出来。
+- 同一个事务里按 id 查两次，只有一条 SQL，得到同一个对象。
+
+**Spring Data JPA** 又包了一层：声明一个继承 `JpaRepository` 的接口，常用的 `findById`、`save`、`delete` 就有了，实现在启动时生成。
+
+`save` 有个陷阱。它要判断该 `persist` 还是 `merge`，看的是有没有 id。id 由数据库生成时没有问题；id 是自己给的，新对象也带着 id，它就当成已有的，走 `merge`：先查一次，查到了就用新的内容覆盖。本来应该报「编号重复」，变成了悄悄改掉别人的数据。自己给 id 时，新增用 `EntityManager.persist`，或者像后面那样在实体上放一个 `@Version`，`save` 会改看它是不是 null。
+
+### N+1：循环里看不见的 SQL
+
+会话和消息是一对多：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/nplusone/Session.java" region="messages"
+```
+
+`mappedBy = "session"` 的意思是：外键在消息那边，由 `Message.session` 决定。集合默认是**懒加载**的，查会话时不查消息，第一次用到才去查。下面是同一段读取的代码，换了三种查询：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/nplusone/CountQueries.java" region="show"
+```
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/nplusone/Sessions.java" region="queries"
+```
+
+`@Query` 里写的是 **JPQL**：和 SQL 很像，只是写类名和字段名，不写表名和列名。
+
+```bash
+node run.mjs demo.nplusone.CountQueries
+```
+
+```text title="demo.nplusone.CountQueries 的输出"
+什么都不做：21 条 SQL，读了 1000 条消息
+join fetch：1 条 SQL，读了 1000 条消息
+@EntityGraph：1 条 SQL，读了 1000 条消息
+```
+
+1 条查会话，每个会话再 1 条查消息，所以叫 N+1。代码里只是一个 `getMessages()`，看不出来：
+
+<Figure
+  name="stage-9/9-14-data-access/n-plus-one"
+  alt="时序图。你的代码向 Hibernate 查询所有会话，Hibernate 执行一条 select，返回 20 个会话，消息还没有查。然后循环 20 次，每次 getMessages 都触发一条 select messages，一共 21 条。改成 join fetch 后，只执行一条带 left join 的 select，消息已经在里面。"
+  caption="图 3　循环里的 SQL 是 getMessages 触发的"
+/>
+
+2.9 开头在 JavaScript 里逐个查最后一条消息，是同一个问题，只是那时候自己写了 101 次查询，看得见。`join fetch` 和 `@EntityGraph` 都是说「这次把关联一起查出来」，前者写在 JPQL 里，后者写在注解里。
+
+不要因此把 `fetch = EAGER` 写在实体上。那是给所有查询定的，只想要标题的地方也会把消息全查出来。用到什么，由每个查询自己说。
+
+再看后半句：不管哪一种，都读了 1000 条消息。如果只是要最后一条，这也是浪费，应该专门写一条查询，这正是练习里要做的。
+
+把集合一起取出来的查询，还不能随便加「只要前几条」：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/nplusone/Sessions.java" region="limit"
+```
+
+```text title="demo.nplusone.CountQueries 的输出（最后一段）"
+HHH90003004: firstResult/maxResults specified with collection fetch; applying in memory
+join fetch 再取前 5 个：1 条 SQL，读了 250 条消息
+   从数据库取出了 1000 条消息
+```
+
+要的是 5 个会话，Hibernate 却把 20 个会话的 1000 条消息全取回来，在内存里只留前 5 个。因为 join 以后一行是一条消息，在 SQL 里写 `limit 5` 只会得到 5 条消息。它只打一行警告，不报错，数据一多内存就满了。要分页时，先只查出这一页的会话编号，再用 `where s.id in (...)` 连同集合一起取。
+
+### 懒加载异常，以及为什么关掉 open-in-view
+
+懒加载要在持久化上下文还在的时候才能查。事务结束以后再用，就是 Java 项目里最出名的异常之一：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/lazy/LazyMessages.java" region="entity"
+```
+
+```bash
+node run.mjs demo.lazy.LazyMessages
+```
+
+```text title="demo.lazy.LazyMessages 的输出"
+① 标题：周报
+   消息：LazyInitializationException
+   failed to lazily initialize a collection of role: demo.nplusone.Session.messages: could not initialize proxy - no Session
+② SessionView[title=周报, messages=[帮我写周报]]
+```
+
+这里的 `Session` 指的是 Hibernate 的会话，不是我们的类。② 的做法是在事务里把要用的取齐，交出去一个 record：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/lazy/LazyMessages.java" region="view"
+```
+
+这样做还有一个好处：接口返回的字段是你列出来的，不会哪天在实体上加了一个字段，就跟着泄露给了前端。
+
+照着写网页接口，你可能遇不到这个异常。因为 Spring Boot 默认打开了 `spring.jpa.open-in-view`：整个请求期间都留着持久化上下文，写 JSON 时也能查。代价要看下面这个接口：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/web/OpenInView.java" region="ask"
+```
+
+连接池给 2 个连接，分别发 1 个和 6 个请求：
+
+```bash
+node run.mjs demo.web.OpenInView
+```
+
+```text title="demo.web.OpenInView 的输出（数字取决于机器）"
+open-in-view=true
+   1 个请求，共 1080 毫秒，等模型时借出 1 个连接
+   6 个请求，共 3016 毫秒
+open-in-view=false
+   1 个请求，共 1006 毫秒，等模型时借出 0 个连接
+   6 个请求，共 1008 毫秒
+```
+
+打开时，连接从第一次查询一直占到请求结束，包括等模型的那一秒，6 个请求要排 3 轮。模型常常要回答几十秒，10 个连接只够 10 个人同时对话。所以 Agent 服务里要在 `spring` 下面写上：
+
+```yaml file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/resources/application.yml" lines="8-9"
+```
+
+关掉以后，原来藏着的懒加载异常会冒出来，正好逐个改成 ② 的写法。
+
+### 乐观锁：两个人同时改
+
+甲和乙都打开了同一个会话。乙先读，还没有改；甲改了标题，提交了；然后乙加了一个标签，也提交：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/version/LostUpdate.java" region="plain"
+```
+
+```bash
+node run.mjs demo.version.LostUpdate
+```
+
+```text title="demo.version.LostUpdate 的输出（节选）"
+① 没有版本号
+Hibernate: update plain set tag=?,title=? where id=?
+Hibernate: update plain set tag=?,title=? where id=?
+   结果：title=旧标题，tag=乙加的标签
+② 有 @Version
+Hibernate: update versioned set tag=?,title=?,version=? where id=? and version=?
+Hibernate: update versioned set tag=?,title=?,version=? where id=? and version=?
+   乙提交时：ObjectOptimisticLockingFailureException
+   结果：title=甲改的标题，tag=null，version=1
+```
+
+① 里两个人改的是**不同的字段**，甲改的标题还是没了。因为 Hibernate 的 `update` 默认写上所有的列，乙手里的旧标题跟着写了回去。
+
+② 只多了一个字段：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/version/Versioned.java" region="version"
+```
+
+每次更新都带上 `where version = 读出来的那个`，并把它加 1。一行也没更新到，就说明有人先改过了，抛出异常。这和 2.10 手写的乐观锁一模一样，只是由框架来做。事务内部的冲突由它发现；用户在页面上停了十分钟才点保存，要把页面打开时的版本号一起传回来比较，练习里的 `expectedVersion` 就是它。
+
+### MyBatis：SQL 自己写
+
+MyBatis 没有实体的状态，也没有脏检查：改了查出来的对象，数据库不会变，要改就调用一个写着 `update` 的方法。你写一个接口，每个方法配一条 SQL：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/mybatis/SessionMapper.java" region="two"
+```
+
+两个方法只差一个符号。传入 `nobody' or '1' = '1`：
+
+```bash
+node run.mjs demo.mybatis.Placeholders
+```
+
+```text title="demo.mybatis.Placeholders 的输出（第 ①② 段）"
+① #{}
+==>  Preparing: select * from sessions where owner_id = ?
+==> Parameters: nobody' or '1' = '1(String)
+<==      Total: 0
+② ${}
+==>  Preparing: select * from sessions where owner_id = 'nobody' or '1' = '1'
+==> Parameters: 
+<==      Total: 2
+   查到了：[Session[id=s1, ownerId=ada, title=周报], Session[id=s2, ownerId=bob, title=工资]]
+```
+
+`#{}` 变成 `?`，值另外传；`${}` 是字符串拼接，等于把 SQL 交给了用户写，查出了别人的会话。**一律用 `#{}`。** 只有列名、排序方向这种不能当参数的地方才会用到 `${}`，而且值只能来自代码里写死的几个选项，不能来自请求。审查 MyBatis 项目的代码时，先全局搜一遍 `${`。
+
+条件可有可无时，用标签拼 SQL，这叫**动态 SQL**：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/data/src/main/java/demo/mybatis/SessionMapper.java" region="search"
+```
+
+```text title="demo.mybatis.Placeholders 的输出（第 ③ 段，节选）"
+==>  Preparing: select * from sessions order by id
+==>  Preparing: select * from sessions WHERE owner_id = ? order by id
+==>  Preparing: select * from sessions WHERE owner_id = ? and position(? in title) > 0 order by id
+```
+
+`<where>` 会在有条件时才加上 `WHERE`，并去掉最前面多余的 `and`。
+
+MyBatis 也不是完全不记东西。同一个事务里，用同样的参数再调一次同一个查询，它直接返回上次的结果，不发 SQL，这叫**一级缓存**：
+
+```text title="demo.mybatis.Placeholders 的输出（第 ④ 段）"
+④ 同一个事务里查两次，中间用别的办法改掉
+==>  Preparing: select * from sessions where owner_id = ?
+==> Parameters: ada(String)
+<==      Total: 1
+   [Session[id=s1, ownerId=ada, title=周报]]
+   [Session[id=s1, ownerId=ada, title=周报]]
+==>  Preparing: select * from sessions where owner_id = ?
+==> Parameters: ada(String)
+<==      Total: 1
+   事务结束以后：[Session[id=s1, ownerId=ada, title=新标题]]
+```
+
+第二次没有 `Preparing`，标题还是旧的。中间那次修改用的是 `JdbcClient`，MyBatis 不知道；如果是通过 MyBatis 的 `@Update` 改的，它会清空缓存。同一个事务里混用几种办法写同一张表，就会碰到。要每次都真的去查，在这个方法上加 `@Options(flushCache = Options.FlushCachePolicy.TRUE)`。没有事务时，每次调用用完就丢，不会有这个问题。
+
+### 迁移：表结构也要有版本
+
+JPA 的 `ddl-auto: update` 能让 Hibernate 照着实体自动改表，看起来很省事。下面把字段 `title` 改名成 `name`，分别用它和 Flyway：
+
+```bash
+node run.mjs demo.ddl.DdlAuto
+```
+
+```text title="demo.ddl.DdlAuto 的输出"
+① ddl-auto=update
+   {id=s1, title=周报}
+   {id=s1, title=周报, name=null}
+② Flyway，ddl-auto=validate
+   {id=s1, title=周报}
+   {id=s1, name=周报}
+   {version=1, description=create sessions, checksum=-1830722579, success=true}
+   {version=2, description=rename title, checksum=-1397787357, success=true}
+③ 改了已经执行过的 V1
+   Validate failed: Migrations have failed validation
+   Migration checksum mismatch for migration version 1
+   -> Applied to database : -1830722579
+   -> Resolved locally    : 14440718
+```
+
+① 里 Hibernate 只看得到「少了一列 `name`」，看不出这是改名，于是加了一个空列。用户看到的是所有标题都没了，而且没有报错。`update` 只会加，不会改名、删除、搬数据；`create` 更危险，每次启动先删表。它们只能用在自己电脑上。
+
+**Flyway** 的做法和 2.11 一样：每次改动写成一个文件，按版本号执行，执行过的记在 `flyway_schema_history` 表里。文件名的格式是固定的，`V2__rename_title.sql`，版本号后面是**两个**下划线。放在 `src/main/resources/db/migration`，应用启动时自动执行。
+
+③ 是它的保护：已经执行过的文件被改了，校验和就对不上，应用拒绝启动。这时要把文件改回去，另写一个 V3。
+
+JPA 这边把 `ddl-auto` 设成 `validate`：不改表，只检查实体和表对不对得上，对不上就启动失败。
+
+### JPA 还是 MyBatis
+
+同一个「会话列表，带最后一条消息」，练习里两种都要写。先放在一起看，JPA 的写法：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/SessionRepository.java" region="list"
+```
+
+MyBatis 的写法：
+
+```xml file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/resources/mapper/SessionMapper.xml" lines="4-19"
+```
+
+一旦查询复杂起来，两边的长短差不多，JPQL 也不再省事：参数可以不填时，要写 `is null or`，还要用 `cast` 告诉数据库这个 null 是字符串，不然 PostgreSQL 会报 `function position(text, bytea) does not exist`。简单的增、改、按 id 查，则是 JPA 明显更短。
+
+| | JPA | MyBatis |
+| --- | --- | --- |
+| 增、改、按 id 查 | 几乎不用写 | 每个都要写 SQL |
+| 复杂查询、报表 | JPQL 表达力有限，常要退回原生 SQL | 就是 SQL，能用数据库的全部功能 |
+| 执行了什么 SQL | 要打开日志看 | 写的就是执行的 |
+| 加一列 | 迁移加实体上一个字段 | 迁移加上每条用到它的 SQL |
+| 乐观锁、关联 | 注解 | 自己写 |
+| 常见的坑 | N+1、懒加载、意外的更新 | `${}` 注入、改列时漏改某条 SQL |
+
+怎么选：
+
+- **接手已有的项目**，跟着它走，不要引入第二种。
+- **新项目，业务规则多、增改为主**，选 JPA，复杂的查询用 `JdbcClient` 补上。
+- **新项目，查询复杂、要精细调 SQL**，或者团队都熟悉 MyBatis，选 MyBatis。
+- **表很少的小服务**，两个都不用，`JdbcClient` 就够了。
+
+它们可以用在同一个工程里，共用一个连接池和一套事务，练习就是这样。
 
 ## 动手写
 
-### 第一步，定义存储接口
+判题需要 PostgreSQL，准备方法见 [2.9](/stage-2/2-9-sql-postgresql/)。回到仓库根目录，把起始代码复制到 `workspace/9.14`：
 
-保留 `SessionStore` 的 `find` 和 `save`，让缺失项返回 `Optional.empty()`。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.14" />
 
-```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step-1/src/main/java/com/example/App.java"
+`SessionStore` 是要实现的接口，JPA 和 MyBatis 各一个实现类：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/SessionStore.java"
 ```
 
-### 第二步，完成内存实现
+| 要改的文件 | 第几步 |
+| --- | --- |
+| `MessageImporter`（批量导入） | 1 |
+| `SessionEntity`、`SessionRepository` | 2、3 |
+| `JpaSessionStore` | 2～4 |
+| `SessionMapper`、`MyBatisSessionStore` | 2～4 |
 
-校验非空 id、保存并覆盖同 id 会话，业务服务用 `orElseThrow` 表达缺失。参考答案位于 `solution/src/main/java/com/example/App.java`。
+其余文件不用改：`V1__create_sessions.sql` 建两张表，**不能改**；`MessageEntity` 是写好的消息实体；`Message`、`SessionDetail`、`SessionSummary`、`SessionFilter` 和两个异常是接口用到的类型；`Tour` 是示例，把两种实现各走一遍；`SessionStoreTest` 留给你写自己的测试。
+
+Java 文件都在 `src/main/java/com/mll/sessions/` 下。
+
+### 第 1 步：迁移和批量导入
+
+改名要靠版本号发现冲突，表里还没有这一列。新建 `src/main/resources/db/migration/V2__add_session_version.sql`：
+
+```sql file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/resources/db/migration/V2__add_session_version.sql"
+```
+
+`not null default 0` 让已有的行也有值。不能直接改 V1，线上的库已经执行过它了。
+
+导入历史消息时，几千条逐个发送太慢，每条都要等一次网络往返。JDBC 的**批处理**先攒着，再一起发出去：
+
+```bash
+node run.mjs demo.pool.BatchInsert
+```
+
+```text title="demo.pool.BatchInsert 的输出（数字取决于机器）"
+逐条执行：5000 行，159 毫秒
+批处理：5000 行，12 毫秒
+```
+
+这里数据库就在本机，往返很快。数据库在另一台机器上，差距会大得多。这条命令和前面的示例一样，在 `lessons/stage-9/9-14-data-access/examples/data` 里执行。
+
+`MessageImporter` 的导入换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/MessageImporter.java" region="imports"
+```
+
+方法换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/MessageImporter.java" region="import"
+```
+
+- 连接默认每条语句自动提交。`setAutoCommit(false)` 以后，才是一个完整的事务。还回去时，HikariCP 会把它恢复成原来的设置。
+- `catch` 里回滚以后，异常要继续抛出去，调用方才知道没有导入成功。
+- 两层 `try`：里层关语句，外层还连接，不管从哪里离开都会执行。
+- 它不改会话的 `updated_at`。导入的是以前的消息，不算这个会话刚刚活跃过，不该跳到列表最前面。
+
+实际项目里这种代码多半写成 `JdbcTemplate.batchUpdate` 加 `@Transactional`，做的是同样的事。这里自己写一次，看清楚框架替你做了什么。
+
+判题，现在满足 2 条：
+
+<Command step={2} title="判题" command="pnpm lesson test 9.14" />
+
+### 第 2 步：新增、追加、详情
+
+先写 JPA。`SessionEntity` 要多两个字段，加上导入：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/SessionEntity.java" lines="3-11"
+```
+
+在 `updatedAt` 下面加上：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/SessionEntity.java" region="fields"
+```
+
+类的末尾加上：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/SessionEntity.java" region="getters"
+```
+
+`SessionRepository` 的导入换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/SessionRepository.java" region="imports"
+```
+
+接口里加上两个方法：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/SessionRepository.java" region="detail"
+```
+
+第一个没有写查询，Spring Data 从方法名里的 `ById` 看出条件，名字拼错会在启动时报错。第二个直接执行一条 `update`。为什么不把会话查出来，改 `updatedAt`？那样脏检查会顺便把 `version` 加 1，助手每回一句话，正在改名的用户就会得到一次冲突。版本号保护的是用户的修改，不该被消息推着走。
+
+`JpaSessionStore` 的导入换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/JpaSessionStore.java" region="imports"
+```
+
+前三个方法换成下面两段：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/JpaSessionStore.java" region="basic"
+```
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/JpaSessionStore.java" region="detail"
+```
+
+- `@Transactional` 让整个方法在一个事务里：正常返回就提交，抛出 `RuntimeException` 就回滚。它的细节在 9.15，这里先照着写。`append` 有两条 SQL，要么都成功，要么都不算。JPA 这边漏了它，`touch` 会直接抛出异常，说 `Executing an update/delete query` 需要事务。MyBatis 那边漏了没有任何提示，消息编号重复时，消息没写进去，活跃时间却改了。
+- `getReferenceById` 不查数据库，只给一个带着 id 的占位对象，填外键够用了。
+- 新增用 `persist`。换成 `save`，编号重复的消息会覆盖原来的。
+- `detail` 在事务里就转成了 `SessionDetail`，外面拿到的是普通的 record。
+
+再写 MyBatis。`SessionMapper` 的导入换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/SessionMapper.java" region="imports"
+```
+
+接口里写上：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/SessionMapper.java" region="basic"
+```
+
+`owner_id` 能对应到 `ownerId`，查出来的列能按名字传给 record 的构造方法，靠的是 `application.yml` 里 `mybatis.configuration` 下的两个设置。`#{m.createdAt}` 直接传 `Instant`，MyBatis 会转成 JDBC 认识的类型。
+
+`MyBatisSessionStore` 的导入换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/MyBatisSessionStore.java" region="imports"
+```
+
+前三个方法换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step2/src/main/java/com/mll/sessions/MyBatisSessionStore.java" region="basic"
+```
+
+`detail` 执行两条 SQL，而不是用一条连接查询。会话只有一个，多一次往返很便宜，代码简单得多。N+1 的问题在于条数跟着数据变多，两条是固定的。
+
+判题，满足 5 条。
+
+### 第 3 步：带最后一条消息的列表
+
+`SessionRepository` 加上 `import java.util.List;`，再加上「JPA 还是 MyBatis」那一节里的 `list` 方法。`select new` 直接把结果放进 record，不经过实体，也就没有懒加载。`left join lateral` 是「对每个会话，执行一次右边的子查询」，在 2.9 用过。列表只取前 `limit` 条，要接着往后翻时，用 2.9 讲的游标分页，不要用 `offset`。
+
+`JpaSessionStore` 的 `list` 换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step3/src/main/java/com/mll/sessions/JpaSessionStore.java" region="list"
+```
+
+MyBatis 的 SQL 长了，放进 XML。新建 `src/main/resources/mapper/SessionMapper.xml`：
+
+```xml file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/resources/mapper/SessionMapper.xml"
+```
+
+`namespace` 是接口的全名，`id` 是方法名，两个都要对得上。`position(... in ...)` 找子串，关键词里的 `%` 和 `_` 就是普通字符；用 `like` 要先转义。XML 里的 `<` 要写成 `&lt;`，`>` 可以直接写。
+
+`SessionMapper` 加上：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step3/src/main/java/com/mll/sessions/SessionMapper.java" region="list"
+```
+
+`MyBatisSessionStore` 的 `list` 换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/examples/steps/step3/src/main/java/com/mll/sessions/MyBatisSessionStore.java" region="list"
+```
+
+判题，满足 8 条。
+
+### 第 4 步：同时改名
+
+`JpaSessionStore` 加上 `import org.springframework.orm.ObjectOptimisticLockingFailureException;`，`rename` 换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/JpaSessionStore.java" region="rename"
+```
+
+检查有两道，少一道都不行：
+
+- 第一道拦的是**早就过期**的版本：读出来已经是第 3 版，用户手里还是第 1 版。
+- 第二道拦的是**刚好同时**：两个人都读到第 1 版，都通过了第一道，`update` 时后一个更新不到任何行。
+- `flush` 让 `update` 现在就执行。不写它，要等方法返回、事务提交时才执行，异常在 `try` 外面才抛出来，这里的 `catch` 接不到。
+
+`SessionMapper` 加上：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/SessionMapper.java" region="rename"
+```
+
+`MyBatisSessionStore` 的 `rename` 换成：
+
+```java file="../../../../lessons/stage-9/9-14-data-access/solution/src/main/java/com/mll/sessions/MyBatisSessionStore.java" region="rename"
+```
+
+检查和修改在同一条 SQL 里，两种情况一次都拦住了。不要写成先查版本号、在 Java 里比较、再不带条件地 `update`，那两步之间别人可以插进来。
+
+判题，9 条全部满足。
 
 ## 常见错误
 
-### `find` 找不到时返回 null
+<Callout type="warning" title="导入失败几次以后，整个服务都连不上数据库">
+  出错的路径上没有归还连接。平时测的都是成功的情况，发现不了。`Connection` 一律写在 try-with-resources 里。已经发生时，打开 `leak-detection-threshold` 找位置，调大连接池只会晚一点再出现。
+</Callout>
 
-`Optional` 把缺失变成显式分支。
+<Callout type="warning" title="部署新版本时应用起不来，提示 checksum mismatch">
+  有人改了已经执行过的迁移文件，哪怕只是改了一行注释。把文件恢复原样，改动写成新的版本。本机的库可以直接删掉重建，所以在开发时不容易发现。
+</Callout>
 
-### 业务层直接依赖 Map
+<Callout type="warning" title="读会话详情时报 LazyInitializationException">
+  事务已经结束，才去读还没有加载的关联。在事务里用 `@EntityGraph` 或 `join fetch` 取齐，再转成 record 返回。不要打开 `open-in-view`，也不要改成 `EAGER`。
+</Callout>
 
-替换存储实现时会连带修改业务代码。
+<Callout type="warning" title="会话一多，列表接口就变慢">
+  循环里触发了懒加载，SQL 条数跟着会话数变多。开发时只有几条数据，感觉不到。给列表接口写测试时，数一数 SQL 的条数，2 条数据和 20 条数据应该一样。
+</Callout>
 
-### 把 JPA 实体当作接口返回值
+<Callout type="warning" title="筛选条件里带一个单引号就报错，甚至查出别人的会话">
+  MyBatis 里用了 `${}`，值被直接拼进了 SQL。改成 `#{}`，两边的引号也要去掉。要按用户选的列排序时，在 Java 里把选项对应到写死的列名。
+</Callout>
 
-持久化细节会泄漏到 API，后续改 MyBatis 需要大面积改动。
-
-### 空 id 被写入
-
-没有稳定键就无法可靠更新和回放会话。
+<Callout type="warning" title="刚改好的标题，过一会儿又变了回去">
+  另一个人拿着旧数据保存，覆盖了新的。更新时没有带上版本号，或者查完以后在代码里比较，没有写进 `update` 的条件。JPA 用 `@Version`，MyBatis 自己在 `where` 里写上版本号。
+</Callout>
 
 ## 自测题
 
-<Quiz question="仓储接口的主要收益是什么？" options={['替换存储而不改业务规则','数据库会自动选择索引','所有查询都会变成异步','实体会自动序列化成页面']} answer={1} explanation="接口隔离变化点。" />
-<Quiz question="JPA 与 MyBatis 的核心差异是什么？" options={['JPA只能读，MyBatis只能写','JPA偏实体，MyBatis偏SQL','两者都要求真实数据库才能测试','两者会自动提供相同查询计划']} answer={2} explanation="选择取决于对象映射和 SQL 控制需求。" />
-<Quiz question="找不到会话时为什么返回 Optional.empty？" options={['让 null 在更远处再抛出','自动创建数据库记录','调用方必须显式处理缺失分支','把 id 转成异步任务']} answer={3} explanation="Optional 把缺失写进返回契约。" />
-<Quiz question="同 id 保存两次应发生什么？" options={['两个值随机合并','第二次保存一定失败','旧值只能靠重启删除','后写覆盖先写']} answer={4} explanation="稳定 id 表示同一会话记录。" />
-<Quiz question="为什么服务依赖 SessionStore 接口？" options={['接口会自动生成 SQL','更换存储实现不改业务','服务不再需要处理缺失会话','Map 会自动获得事务']} answer={2} explanation="接口隔离存储变化点。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个 `@Transactional` 的方法里，用 `findById` 查出会话，调用 `setTitle`，然后正常返回，没有调用 `save`。数据库会怎样？"
+  options={['标题改了，提交时执行了一条 update', '没有变化，因为没有 save', '抛出异常，提示有未保存的修改', '取决于 open-in-view 是否打开']}
+  answer={1}
+  explanation="查出来的对象是受管的，提交前 Hibernate 逐个比较字段，有变化就更新。把同样的代码放在事务外面，就不会有任何效果。"
+/>
+
+<Quiz
+  type="single"
+  question="服务开始报「Connection is not available, request timed out」，日志里 active=10、idle=0，数据库的 CPU 却很低。先做什么？"
+  options={['把 maximum-pool-size 改成 100', '重启数据库', '打开 leak-detection-threshold，找借了很久不还的代码', '把 connection-timeout 调到 5 分钟']}
+  answer={3}
+  explanation="连接全借出去了，数据库却不忙，说明借走的人没有在用：可能漏了 close，也可能拿着连接在等模型。调大池子只会把时间推后。"
+/>
+
+<Quiz
+  type="multi"
+  question="列出 50 个会话时执行了 51 条 SQL。下面哪些办法能让条数固定下来？（多选）"
+  options={['在 getMessages 外面加一层缓存 Map', '查询上加 @EntityGraph(attributePaths = "messages")', '写一条带 lateral 子查询的 SQL，直接查成 record', '把 maximum-pool-size 调大']}
+  answer={[2, 3]}
+  explanation="@EntityGraph 让关联跟着一起查出来；专门写一条查询更省，只取需要的列和行。每个会话只读一次消息，缓存没有用。连接池大小不影响执行几条。"
+/>
+
+<Quiz
+  type="single"
+  question="MyBatis 的列表要支持「按时间」和「按标题」排序，前端传来 `sort` 参数。哪种写法是安全的？"
+  options={['order by #{sort}', 'order by ${sort}，前端只会传两种值', 'order by ${sort}，去掉里面的单引号', '在 Java 里把 sort 对应到写死的列名，再用 ${} 拼进去']}
+  answer={4}
+  explanation="#{} 是参数，order by ? 按一个常量排序，等于没排。请求可以不经过你的前端直接发来，过滤引号也不够，这里根本不需要引号就能注入。只有值来自代码里写死的选项时，才能用 ${}。"
+/>
+
+<Quiz
+  type="single"
+  question="`rename` 里去掉 `sessions.flush()`，两个人同时改名，后一个会得到什么？"
+  options={['SessionConflictException，和原来一样', 'ObjectOptimisticLockingFailureException，catch 没有接到', '改名成功，覆盖了前一个', '一直等到超时']}
+  answer={2}
+  explanation="冲突仍然会被 @Version 发现，数据不会错。但 update 推迟到了事务提交时，也就是方法返回以后，这时已经离开了 try，调用方看到的是 Spring 的异常，而不是约定好的那个。"
+/>
+
+<Quiz
+  type="single"
+  question="线上已经执行过 V1～V5。现在发现 V3 建的索引多余，应该怎么做？"
+  options={['新建 V6，里面写 drop index', '修改 V3，去掉那一行', '删掉 V3', '把实体上对应的注解去掉，由 ddl-auto 处理']}
+  answer={1}
+  explanation="已经执行过的文件不能改也不能删，不然校验和对不上，应用拒绝启动。所有改动都是往后加一个新版本，新环境从 V1 走到 V6，结果和线上一样。"
+/>
+
+<Quiz
+  type="single"
+  question="消息的 id 由客户端生成。用 Spring Data 的 `messages.save(entity)` 新增，两次用了同一个 id，内容不同。`MessageEntity` 上没有 `@Version`。结果是什么？"
+  options={['第二次抛出 DuplicateKeyException', '表里有两条', '第二次覆盖了第一次的内容，没有报错', '第二次被忽略']}
+  answer={3}
+  explanation="id 不为空，又没有 @Version 可以参考，save 当成已有的对象走 merge：先查出来，再更新成新的内容。要在重复时报错，用 EntityManager.persist。"
+/>
 
 ## 练习
 
-- 保存后能按 id 找回会话。
-- 找不到时返回空 Optional。
-- 空白 id 被拒绝。
-- 服务对缺失会话抛出明确异常。
-- 同 id 保存会覆盖旧值。
+在 `workspace/9.14` 里按「动手写」完成迁移、`MessageImporter`，以及 `SessionStore` 的两个实现。判题启动整个应用，连上一个临时的 PostgreSQL，对容器里的**每一个** `SessionStore` 各跑一遍，共 9 条要求：
 
-```text title="开始"
-pnpm lesson start 9.14
+- 升级迁移：已有的会话和消息都保留，版本号从 0 开始，消息表有按会话的索引；不改动已经执行过的 V1
+- 批量导入：几百条一起发给数据库，中途出错时一条也不留，连接还回连接池
+- 存进去的内容原样取出，引号、分号、百分号都不会被当成 SQL
+- 会话详情带全部消息，按时间从早到晚；会话不存在时抛出 SessionNotFoundException
+- 追加消息会更新最近活跃时间，不改变版本号；消息编号重复时抛出异常，不覆盖原来的
+- 会话列表按最近活跃排列，带最后一条消息；没有消息的会话也在里面
+- 列 20 个会话和列 2 个会话，执行的 SQL 条数一样；只要几个时，不把所有会话都取回来
+- 所有者和关键词都可以不填；填了就只列出符合的，% 和 _ 按普通字符匹配
+- 两个人同时改名，后提交的得到 SessionConflictException，先提交的不被覆盖
+
+导入历史消息时，不改会话的最近活跃时间，判题不检查这一点。不满足时，说明的开头会写是哪个实现类。时间相同的消息，按编号从小到大排。
+
+下面的命令都在仓库根目录执行：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.14" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.14" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.14 --mine" />
+
+<Note>
+  第一次判题如果还缺依赖，会先联网下载，这段时间不算进判题限时。示例会用两种实现各走一遍建会话、列表、详情和改名，去掉 `--mine` 看到的是参考答案的效果。
+</Note>
+
+想自己写测试，加在 `src/test/java/com/mll/sessions/SessionStoreTest.java` 里。它要连真实的数据库，`with-postgres.mjs` 会起一个临时的，把地址放进环境变量，再运行后面的命令。在 `workspace/9.14` 里：
+
+```bash
+node ../../lessons/stage-9/9-14-data-access/examples/with-postgres.mjs mvn -q test
 ```
-```text title="判题"
-pnpm lesson test 9.14
-```
-```text title="看效果"
-pnpm lesson demo 9.14
-```
+
+不用 H2 这类内存数据库代替：SQL 方言、约束和并发时的表现都和 PostgreSQL 有出入，测试通过了也说明不了什么。
+
+做完后还有三个选做题：
+
+1. 用 `JdbcClient` 写第三个实现 `JdbcSessionStore`，标上 `@Repository`。判题会自动把它也跑一遍。
+2. 在 `application.yml` 里打开 `spring.jpa.show-sql`，运行 `pnpm lesson demo 9.14 --mine`，数一数 JPA 的每一步各执行了几条 SQL，再和 MyBatis 的实现比较。
+3. 给会话加一个「置顶」：写 V3，改两个实现，列表里置顶的排在前面。记下每边改了几处。新加的列要允许为空或者带默认值，判题会照原来的列插入数据，做完后 9 条要求仍然满足。
 
 ## 小结
 
-接口隔离让 JPA、MyBatis 和内存实现都能服务同一业务层。缺失值和主键规则要在边界明确表达。
+- 连接用完要还，出错的路径也一样，用 try-with-resources。等模型的时候不要占着连接，JPA 要关掉 `open-in-view`。
+- `JdbcClient` 负责借还连接和异常翻译，只留下 SQL、参数和 RowMapper，表少时用它就够了。
+- JPA 里只有受管的对象会被脏检查，提交时自动更新；事务结束以后再改没有效果。
+- 集合默认懒加载。循环里用会变成 N+1，事务外用会抛异常；每个查询自己说明要一起取出什么，返回 record，不返回实体。
+- 同时修改用版本号发现冲突，检查要写进 `update` 的条件里。
+- MyBatis 的 SQL 就是执行的 SQL，值一律用 `#{}`。同一个事务里重复的查询会用一级缓存，不再去数据库。
+- 表结构用 Flyway 管，执行过的文件不再改；`ddl-auto` 只用 `validate`。
 
 ## 延伸阅读
 
-- [Spring Data JPA Reference](https://docs.spring.io/spring-data/jpa/reference/)
-- [MyBatis Spring Boot Starter](https://mybatis.org/spring-boot-starter/mybatis-spring-boot-autoconfigure/)
+<ReadingList
+  links={[
+    { title: 'Spring Boot 文档：SQL 数据库', href: 'https://docs.spring.io/spring-boot/reference/data/sql.html' },
+    { title: 'Spring Framework 文档：JdbcClient', href: 'https://docs.spring.io/spring-framework/reference/data-access/jdbc/core.html' },
+    { title: 'Spring Data JPA 文档：查询方法', href: 'https://docs.spring.io/spring-data/jpa/reference/jpa/query-methods.html' },
+    { title: 'Hibernate ORM 用户指南', href: 'https://docs.jboss.org/hibernate/orm/6.6/userguide/html_single/Hibernate_User_Guide.html' },
+    { title: 'HikariCP：连接池该多大', href: 'https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing' },
+    { title: 'MyBatis 文档：动态 SQL', href: 'https://mybatis.org/mybatis-3/zh_CN/dynamic-sql.html' },
+    { title: 'Flyway 文档：迁移', href: 'https://documentation.red-gate.com/flyway/flyway-concepts/migrations' },
+  ]}
+/>

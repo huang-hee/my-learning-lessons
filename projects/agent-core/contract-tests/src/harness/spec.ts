@@ -23,17 +23,58 @@ export const schemas = {
   run: validator('run.schema.json'),
   event: validator('event.schema.json'),
   message: validator('message.schema.json'),
+  note: validator('note.schema.json'),
   errorResponse: validator('error-response.schema.json'),
   agentCoreJson: validator('agent-core-json.schema.json'),
 };
 
+/** 规格里某个内置工具的参数 Schema，用来核对请求模型时的工具定义。 */
+export function toolArgumentsSchema(tool: string): unknown {
+  const text = readFileSync(`${SCHEMA_DIR}tools.schema.json`, 'utf8');
+  const { $defs } = JSON.parse(text) as { $defs: Record<string, unknown> };
+  return $defs[`${tool}_arguments`];
+}
+
 /** 不符合规格时抛出带详细原因的错误，让失败信息直接指出哪个字段不对。 */
 export function assertMatches(validate: ValidateFunction, value: unknown, what: string): void {
   if (validate(value)) return;
-  const reasons = (validate.errors ?? []).map(describeError).join('；');
-  throw new Error(`${what}不符合规格：${reasons}\n实际内容：${JSON.stringify(value)}`);
+  const reasons = closestBranch(validate.errors ?? []).map(describeError);
+  throw new Error(
+    `${what}不符合规格：${[...new Set(reasons)].join('；')}\n实际内容：${JSON.stringify(value)}`,
+  );
 }
 
-function describeError(error: ErrorObject): string {
-  return `${error.instancePath || '(根)'} ${error.message ?? ''}`.trim();
+/** 值可以是几种结构之一（oneOf）、一种都对不上时，每种都会报一遍错。只留差得最少的那一种 */
+function closestBranch(all: ErrorObject[]): ErrorObject[] {
+  // if 只说「没有匹配 then」，具体原因在别的几条里
+  const errors = all.filter(({ keyword }) => keyword !== 'if');
+  const union = errors.find(({ keyword }) => keyword === 'oneOf');
+  if (union === undefined) return errors;
+  const others = errors.filter((error) => error !== union);
+  const inside = others.filter(({ instancePath }) => instancePath.startsWith(union.instancePath));
+  const branches = Map.groupBy(inside, ({ schemaPath }) => /\$defs\/[^/]+/.exec(schemaPath)?.[0]);
+  const [closest = [union]] = [...branches.values()].sort((a, b) => a.length - b.length);
+  return [...others.filter((error) => !inside.includes(error)), ...closest];
+}
+
+const TYPES: Record<string, string> = {
+  number: '数字',
+  integer: '整数',
+  string: '字符串',
+  boolean: 'true 或 false',
+  object: '对象',
+  array: '数组',
+  null: 'null',
+};
+
+function describeError({ instancePath, keyword, params, message }: ErrorObject): string {
+  const at = instancePath === '' ? '最外层' : instancePath.slice(1).replaceAll('/', '.');
+  const { missingProperty, additionalProperty, type } = params as Record<string, unknown>;
+  if (keyword === 'required') return `${at} 缺少字段 ${String(missingProperty)}`;
+  if (keyword === 'additionalProperties') return `${at} 多了字段 ${String(additionalProperty)}`;
+  if (keyword === 'type') {
+    const names = [type].flat().map((name) => TYPES[String(name)] ?? String(name));
+    return `${at} 应是${names.join('或')}`;
+  }
+  return `${at} ${message ?? ''}`.trim();
 }

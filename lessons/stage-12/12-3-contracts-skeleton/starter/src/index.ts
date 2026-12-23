@@ -7,6 +7,8 @@ export interface RequestContext {
   traceparent?: string;
   runId?: string;
   idempotencyKey?: string;
+  /** 凭据的过期时间，Unix 秒。没有过期时间的凭据不带这一项。 */
+  credentialExpiresAt?: number;
 }
 
 export function makeRequestContext(input: RequestContext): RequestContext {
@@ -54,6 +56,7 @@ export function makeError(
 // #region idempotency
 export interface CreateRunRequest {
   tenantId: string;
+  subjectId: string;
   idempotencyKey: string;
   requestHash: string;
 }

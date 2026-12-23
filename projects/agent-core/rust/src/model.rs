@@ -11,7 +11,11 @@ use crate::{
 
 pub enum Part {
     Text(String),
-    Done(Vec<ModelCall>),
+    Done {
+        calls: Vec<ModelCall>,
+        /// 因为长度上限停下：文字是完整收到的，但模型没有写完。
+        truncated: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -53,23 +57,39 @@ pub fn reply<'a>(
         let mut response = request
             .send()
             .await
-            .map_err(|_| llm_error("无法连接模型服务"))?;
+            .map_err(|error| {
+                eprintln!("请求模型失败：{error:?}");
+                llm_error("无法连接模型服务")
+            })?;
         if !response.status().is_success() {
             Err(http_error(&response))?;
         }
+        require_event_stream(&response)?;
 
         let mut parser = SseParser::default();
         let mut calls = BTreeMap::<i64, ModelCall>::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| interrupted())? {
+        let mut truncated = false;
+        let mut size = 0;
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            eprintln!("读取模型的流失败：{error:?}");
+            interrupted()
+        })? {
             for data in parser.push(&chunk)? {
                 if data == "[DONE]" {
-                    yield Part::Done(calls.into_values().collect());
+                    yield Part::Done { calls: calls.into_values().collect(), truncated };
                     return;
                 }
                 let chunk = parse_frame(&data)?;
-                let delta = &chunk["choices"][0]["delta"];
-                merge_calls(&mut calls, &delta["tool_calls"]);
-                if let Some(text) = delta["content"].as_str().filter(|text| !text.is_empty()) {
+                let choice = &chunk["choices"][0];
+                truncated |= choice["finish_reason"] == "length";
+                let delta = &choice["delta"];
+                size += merge_calls(&mut calls, &delta["tool_calls"]);
+                let text = delta["content"].as_str().unwrap_or_default();
+                size += text.len();
+                if size > MAX_REPLY_BYTES {
+                    Err(llm_error("模型的回复过大"))?;
+                }
+                if !text.is_empty() {
                     yield Part::Text(text.to_owned());
                 }
             }
@@ -78,22 +98,80 @@ pub fn reply<'a>(
     }
 }
 
+/// 200 但返回网页或 JSON：多半是地址填错，或中间的网关返回了错误页。
+fn require_event_stream(response: &reqwest::Response) -> Result<()> {
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    if media_type.eq_ignore_ascii_case("text/event-stream") {
+        return Ok(());
+    }
+    Err(llm_error(format!(
+        "模型服务返回的不是事件流：{content_type}"
+    )))
+}
+
 fn parse_frame(data: &str) -> Result<Value> {
-    let frame: Value =
-        serde_json::from_str(data).map_err(|_| llm_error("模型返回的 JSON 分片无法解析"))?;
-    if frame
-        .get("choices")
-        .is_some_and(|choices| !choices.is_array())
-    {
+    let frame: Value = serde_json::from_str(data)
+        .or_else(|_| serde_json::from_str(&replace_lone_surrogates(data)))
+        .map_err(|_| llm_error("模型返回的 JSON 分片无法解析"))?;
+    if !frame.is_object() {
+        return Err(llm_error("模型返回的分片不是 JSON 对象"));
+    }
+    // 已经开始输出之后才出错时，状态码早就发出去了，错误只能放在流里。
+    if let Some(error) = frame["error"].as_object() {
+        let reason = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("没有说明");
+        return Err(llm_error(format!("模型在输出途中报错：{reason}")));
+    }
+    if !matches!(frame["choices"], Value::Null | Value::Array(_)) {
         return Err(llm_error("模型分片的 choices 必须是数组"));
     }
     Ok(frame)
 }
 
-fn merge_calls(calls: &mut BTreeMap<i64, ModelCall>, data: &Value) {
-    let Some(parts) = data.as_array() else {
-        return;
+/// 把 JSON 文本里落单的代理项转义换成 `\ufffd`，其余原样保留。
+///
+/// JSON 可以用 `\ud83d\ude00` 这样的一对转义写一个表情，模型服务有时把两半分在两个分片里。
+/// Rust 的字符串必须是合法的 UTF-8，存不下单独的一半，`serde_json` 会拒绝整个分片。
+fn replace_lone_surrogates(json: &str) -> String {
+    let escape = |at: usize| {
+        let digits = json.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(digits, 16).ok()
     };
+    let mut fixed = String::with_capacity(json.len());
+    let mut start = 0;
+    while let Some(offset) = json[start..].find('\\') {
+        let at = start + offset;
+        fixed.push_str(&json[start..at]);
+        let length = match (escape(at), escape(at + 6)) {
+            (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => 12,
+            (Some(0xD800..=0xDFFF), _) => {
+                fixed.push_str("\\ufffd");
+                start = at + 6;
+                continue;
+            }
+            // 反斜杠和它后面的一个字符一起跳过，`\\ud83d` 里的 `\u` 就不会被当成转义。
+            _ => 1 + json[at + 1..].chars().next().map_or(0, char::len_utf8),
+        };
+        fixed.push_str(&json[at..at + length]);
+        start = at + length;
+    }
+    fixed.push_str(&json[start..]);
+    fixed
+}
+
+/// 合并一个分片里的工具调用，返回新增的参数字节数。
+fn merge_calls(calls: &mut BTreeMap<i64, ModelCall>, data: &Value) -> usize {
+    let Some(parts) = data.as_array() else {
+        return 0;
+    };
+    let mut added = 0;
     for part in parts {
         let Some(index) = part["index"].as_i64() else {
             continue;
@@ -108,8 +186,10 @@ fn merge_calls(calls: &mut BTreeMap<i64, ModelCall>, data: &Value) {
         }
         if let Some(arguments) = function["arguments"].as_str() {
             call.arguments.push_str(arguments);
+            added += arguments.len();
         }
     }
+    added
 }
 
 fn llm_error(message: impl Into<String>) -> Problem {
@@ -138,6 +218,8 @@ fn http_error(response: &reqwest::Response) -> Problem {
 }
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// 一次回复的文字和工具参数合计的上限，避免异常的模型服务占满内存。
+const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 struct SseParser {
@@ -200,11 +282,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frame_rejects_choices_with_the_wrong_type() {
+    fn frame_rejects_errors_and_values_of_the_wrong_type() {
         for frame in [
             r#"{"choices":"x"}"#,
             r#"{"choices":{}}"#,
-            r#"{"choices":null}"#,
+            r#"{"error":{"message":"overloaded"}}"#,
+            "[]",
+            "1",
         ] {
             assert_eq!(parse_frame(frame).unwrap_err().code, "llm_error");
         }
@@ -220,6 +304,22 @@ mod tests {
                 .unwrap();
         assert_eq!(text["choices"][0]["delta"]["content"], "ok");
         assert!(parse_frame(r#"{"extra":true}"#).is_ok());
+        assert!(parse_frame(r#"{"choices":null}"#).is_ok());
+    }
+
+    #[test]
+    fn lone_surrogate_escapes_are_replaced_and_pairs_are_kept() {
+        for (json, text) in [
+            (r#""a\ud83d""#, "a\u{fffd}"),
+            (r#""\ude00b""#, "\u{fffd}b"),
+            (r#""\ud83d\ude00""#, "😀"),
+            (r#""\ud83d\ud83d\ude00""#, "\u{fffd}😀"),
+            (r#""\\ud83d\ud83d""#, "\\ud83d\u{fffd}"),
+            (r#""\ud83d你\n""#, "\u{fffd}你\n"),
+        ] {
+            let fixed = replace_lone_surrogates(json);
+            assert_eq!(serde_json::from_str::<String>(&fixed).unwrap(), text);
+        }
     }
 
     #[test]

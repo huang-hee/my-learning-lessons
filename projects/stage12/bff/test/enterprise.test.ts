@@ -361,7 +361,15 @@ it('校验 Edge 凭据、标记、可信请求号、工作区、严格字段及 
   expect(
     (await bff.webhook({ ...event, nonce: 'a'.repeat(16 * 1024) }, 'request-big')).status,
   ).toBe(413);
+  for (const subjectId of ['a'.repeat(129), ' ', ' subject', 'subject\n', 'sub\u200bject']) {
+    expect((await bff.webhook({ ...event, subjectId }, 'request-1')).status).toBe(400);
+  }
+  for (const tenantId of ['a'.repeat(129), ' ', 'tenant first', 'a,b', '租户', 'tenant\n']) {
+    expect((await bff.webhook({ ...event, tenantId }, 'request-1')).status).toBe(400);
+  }
   expect((await bff.webhook({ ...event, tenantId: 'outside' }, 'request-1')).status).toBe(404);
+  const longest = { ...event, subjectId: 'a'.repeat(128) };
+  expect((await bff.webhook(longest, 'request-1')).status).toBe(404);
   expect((await bff.webhook({ ...event, subjectId: 'outside' }, 'request-1')).status).toBe(404);
   expect((await bff.webhook({ ...event, ticketId: 'WO-9000' }, 'request-1')).status).toBe(409);
   expect(await (await bff.webhook(event, 'request-1')).json()).toEqual({ duplicate: false });

@@ -169,9 +169,36 @@ JavaScript 的 `for (const name of …)` 每一轮都新建一个 `name` 绑定�
 | --- | --- | --- | --- |
 | 能装饰什么 | 组件 | 类和类的成员 | 任意函数、方法和类 |
 | 写法 | `withAuth(Page)` | `@logged` 写在类或方法上 | `@timed(...)` 写在 `def` 上 |
-| 保留原来的名字 | 手动设 `displayName` | 不需要，原方法不变 | `functools.wraps` |
+| 保留原来的名字 | 手动设 `displayName` | 要自己设回去 | `functools.wraps` |
 
-ECMAScript 的[装饰器提案](https://github.com/tc39/proposal-decorators)只能用在类和类的成员上，不能装饰普通函数；Python 的装饰器可以用在任何函数上。
+ECMAScript 的[装饰器提案](https://github.com/tc39/proposal-decorators)只能用在类和类的成员上，不能装饰普通函数：写在 `function` 上，TS 报 `TS1206: Decorators are not valid here.`。Python 的装饰器可以用在任何函数上，也能用在类上：装饰器收到的是类，返回什么，类名就指向什么。3.6 会用到标准库的 `@dataclass`，它读类里的字段标注，补上 `__init__` 等方法。
+
+最后一行容易想错。TS 的方法装饰器也可以返回一个新函数，方法就换成了它，名字和参数个数跟着变成新函数的，和 Python 遇到的是同一个问题：
+
+```ts file="../../../../lessons/stage-3/3-3-functions-decorators/examples/ts/standard.ts" region="standard"
+```
+
+在 tsconfig 里打开 `experimentalDecorators` 用的是旧的实验性装饰器，参数换成了 `(target, key, descriptor)`，靠改写 `descriptor.value` 换掉方法，结果一样：
+
+```ts file="../../../../lessons/stage-3/3-3-functions-decorators/examples/ts-legacy/legacy.ts" region="legacy"
+```
+
+Node 不认识装饰器语法，`examples/decorators_ts.mjs` 先用 TypeScript 把两个文件编译成 ES2022 再运行：
+
+```bash
+node examples/decorators_ts.mjs
+```
+
+```text title="运行输出"
+标准装饰器，返回新函数：name = 'wrapper'，length = 0
+标准装饰器，返回新函数后设回 name：name = 'summarize'，length = 0
+标准装饰器，不返回新函数：name = 'translate'，length = 1
+旧的实验性装饰器，换掉函数：name = 'wrapper'，length = 0
+```
+
+只登记、不返回新函数的装饰器（第三行）不影响方法本身。返回了新函数，就要自己把 `name` 设回去；JavaScript 没有现成的工具做这件事，Python 有。
+
+TS 的装饰器还能存元数据：标准装饰器写进 `context.metadata`，旧的装饰器打开 `emitDecoratorMetadata`，由编译器写入参数类型。Python 不需要这一步，函数的标注运行时就读得到，下一节的签名就是这样来的。
 
 ### functools.wraps：让包装函数顶着原函数的名字
 
@@ -195,7 +222,37 @@ ECMAScript 的[装饰器提案](https://github.com/tc39/proposal-decorators)只�
 
 在这个例子里，日志如果用 `__name__` 记录函数名，就会记成 `wrapper`。`help()` 也读不到原函数的说明，按签名工作的库看到的参数只有 `*args, **kwargs`。FastAPI 就是用 `inspect.signature` 读处理函数的参数，决定从路径、查询串还是请求体里取值（[源码 `fastapi/dependencies/utils.py`](https://github.com/fastapi/fastapi/blob/master/fastapi/dependencies/utils.py)）。
 
-`@functools.wraps(func)` 把原函数的 `__name__`、`__doc__` 等属性复制到 `wrapper` 上，再设一个 `__wrapped__` 指向原函数。[`inspect.signature`](https://docs.python.org/zh-cn/3/library/inspect.html#inspect.signature) 默认会顺着 `__wrapped__` 找到原函数的签名，所以签名也对了。它的作用相当于 React 高阶组件里手动设的 `displayName`，让调试工具认得出原来是谁。Python 的异常调用栈显示实际跑过的函数体，用了 `wraps` 仍会看到 `wrapper` 那一层。
+`@functools.wraps(func)` 把原函数的 `__name__`、`__doc__` 等属性复制到 `wrapper` 上，再设一个 `__wrapped__` 指向原函数。[`inspect.signature`](https://docs.python.org/zh-cn/3/library/inspect.html#inspect.signature) 默认会顺着 `__wrapped__` 找到原函数的签名，所以签名也对了。它的作用相当于 React 高阶组件里手动设的 `displayName`，让调试工具认得出原来是谁。
+
+`wraps` 只搬走属性，`wrapper` 还是原来那个接收 `*args, **kwargs` 的函数。哪些变了、哪些没变，逐项打印出来看：
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/wraps_detail.py" region="detail"
+```
+
+```text title="运行输出"
+复制的属性： ('__module__', '__name__', '__qualname__', '__doc__', '__annotate__', '__type_params__')
+合并的属性： ('__dict__',) -> /sessions
+标注： {'session_id': <class 'str'>, 'title': <class 'str'>, 'return': <class 'bool'>}
+签名： (session_id: str, title: str = '新会话') -> bool
+不跟随 __wrapped__ 的签名： (*args, **kwargs) -> bool
+自己的默认值： None ，原函数的： ('新会话',)
+函数体的名字： wrapper
+绕过包装： True
+  进入 wrapper
+传错参数： TypeError rename() got an unexpected keyword argument 'titel'. Did you mean 'title'?
+```
+
+第一行的列表随版本变化：Python 3.14 之前，第五项是 `__annotations__`。
+
+| 信息 | 用了 `wraps` 之后 |
+| --- | --- |
+| 名字、说明、所在模块、标注、自己挂的属性 | 和原函数一样 |
+| `inspect.signature` 读到的签名 | 和原函数一样，靠的是顺着 `__wrapped__` 去找 |
+| 默认值 `__defaults__`、函数体 `__code__` | 仍是 `wrapper` 的，异常调用栈里照样有 `wrapper` 这一层 |
+| 调用时检查参数的时机 | 参数先全部进入 `wrapper`，传给原函数时才报 `TypeError` |
+| 类型检查器看到的类型 | 由装饰器自己的标注决定，3.5 讲怎么写 |
+
+最后两次调用说明了两件事。`__wrapped__` 就是原函数，写测试时可以用它跳过重试和计时，直接测里面的逻辑。传错参数的那次调用已经进了 `wrapper`，所以 `timed` 会为它上报一次耗时。
 
 ### 叠加：写在下面的先套上，写在上面的在最外层
 
@@ -229,6 +286,22 @@ ECMAScript 的[装饰器提案](https://github.com/tc39/proposal-decorators)只�
 ```
 
 两种顺序都有用：想知道「用户等了多久」，`timed` 放外层；想知道「每次请求多快、失败率多少」，放里层。要想清楚要的是哪个。
+
+### 类的写法，先对上这五处
+
+后面的例子会用到类。结构和 TS 一样，换几个写法就能读懂：
+
+| TS | Python |
+| --- | --- |
+| `constructor(name) { … }` | `def __init__(self, name): …` |
+| `this.name`，方法的参数里不写 `this` | `self.name`，每个方法的第一个参数写 `self` |
+| `class Search extends Tool` | `class Search(Tool):` |
+| `super(name)`、`super.run()` | `super().__init__(name)`、`super().run()` |
+| `get total() { … }` | `def total(self): …` 上面写 `@property` |
+
+创建实例不写 `new`：`tool = Tool("search")`。调用 `tool.run("你好")` 时，Python 把 `tool` 填进 `self`，不用自己传。
+
+有两处和 TS 不同。子类写了 `__init__` 却忘了调用 `super().__init__(…)`，Python 不报错，要等读取父类设的属性时才抛 `AttributeError`。`@property` 就是一个装饰器：它把方法换成只读属性，调用方写 `tool.total`，不加括号。
 
 ### functools 里的其他工具
 
@@ -283,6 +356,18 @@ CacheInfo(hits=1, misses=1, maxsize=None, currsize=1)
 ```
 
 函数明明等了 0.2 秒，`timed` 报的却是 0。调用 `async def` 函数时，函数体还没执行就返回了，`timed` 量到的只是「创建」的时间；`retry` 同样接不到它后来抛出的异常。后面 3.9 的「协程对象不是 Promise：调用时不执行」会讲协程什么时候开始跑。下一节 3.4 要讲的生成器函数也有同样的问题。
+
+给 `async def` 用的版本，只改两处：`wrapper` 也写成 `async def`，调用原函数时加 `await`。
+
+```python file="../../../../lessons/stage-3/3-3-functions-decorators/examples/async_timed.py" region="async-timed"
+```
+
+```text title="运行输出"
+  report：ask_model 用时 0.2 秒
+  拿到 '回复'
+```
+
+`await` 会等原函数真正执行完，`finally` 里算出来的才是 0.2 秒，它抛出的异常也在这一行接得到。写异步的 `retry` 同样改这两处，另外把等待换成 `await asyncio.sleep(…)`：`time.sleep` 会让整个事件循环停下来等，3.9 会讲。练习只写普通函数的版本。
 
 ## 动手写
 
@@ -427,7 +512,7 @@ CacheInfo(hits=1, misses=1, maxsize=None, currsize=1)
 </Callout>
 
 <Callout type="warning" title="第一次调用会重试，第二次调用一失败就直接抛出">
-  记次数的变量放在了 `decorate` 或最外层，再用 `nonlocal` 在 `wrapper` 里修改：它在定义时只创建一次，被之后所有的调用共享，第一次调用就把次数用完了。把它放进 `wrapper` 的函数体，每次调用重新开始数。
+  记次数的变量放在了 `decorate` 或最外层，再用 `nonlocal` 在 `wrapper` 里修改：它在定义时只创建一次，被之后所有的调用共享，第一次调用就把次数用完了。在 `wrapper` 开头把它重置成 1 也不行：被装饰的函数里再调用自己或另一个被装饰的函数，里面的调用会改掉外面的次数，外面就停不下来。把它写成 `wrapper` 的局部变量，不用 `nonlocal`。
 </Callout>
 
 <Callout type="warning" title="@retry 那一行报 TypeError: retry() takes 0 positional arguments">
@@ -448,7 +533,7 @@ CacheInfo(hits=1, misses=1, maxsize=None, currsize=1)
 
 ## 自测题
 
-<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
 <Quiz
   type="single"
@@ -506,6 +591,14 @@ CacheInfo(hits=1, misses=1, maxsize=None, currsize=1)
   explanation="self 是缓存键的一部分，所有实例共用这个方法的缓存。maxsize 限制条目数，同一实例用不同 text 时可以占多条。该实例的条目全部被淘汰或清空后，缓存会放开引用。"
 />
 
+<Quiz
+  type="single"
+  question="`rename(session_id, title)` 被一个用了 `functools.wraps(func)` 的装饰器包住，包装函数是 `def wrapper(*args, **kwargs)`，第一行打印「进入」。调用 `rename('s1', titel='周报')`，会看到什么？"
+  options={['先打印「进入」，再由原函数抛出 TypeError', '直接抛出 TypeError，wraps 已经把签名换成原函数的', '打印「进入」后正常返回，titel 被 **kwargs 忽略了', '直接抛出 AttributeError，因为找不到 titel']}
+  answer={1}
+  explanation="wraps 让 inspect.signature 读到原函数的签名，没有改变 wrapper 能接收什么参数。titel 先被 **kwargs 收下，wrapper 开始执行，传给原函数时才报错。以为签名变了、调用就会先被拦住，是把「读到的签名」和「真正的参数」当成了一回事。"
+/>
+
 ## 练习
 
 在 `workspace/3.3/decorators.py` 里按「动手写」实现 `timed`、`retry`，并改好 `make_model_caller` 的叠加顺序。判题会检查 9 条要求：
@@ -541,7 +634,8 @@ CacheInfo(hits=1, misses=1, maxsize=None, currsize=1)
 - 默认值在定义函数时求值一次。
 - 闭包记住的是变量，不是值。循环里创建的闭包调用时读到的都是最后一个值；用默认值或 `partial` 在创建时存下来。
 - 装饰器在定义函数时执行一次，返回的包装函数在每次调用时执行。带参数的装饰器有三层，状态放在哪层，就被哪个范围共享；每次调用独立的状态放在最里层。
-- `functools.wraps` 复制原函数的名字、说明，并设置 `__wrapped__`，`inspect.signature` 和按签名工作的库靠它找到原函数的签名。
+- `functools.wraps` 复制原函数的名字、说明，并设置 `__wrapped__`，`inspect.signature` 和按签名工作的库靠它找到原函数的签名。包装函数真正接收的参数、默认值和函数体不变。
+- TS 的方法装饰器返回新函数时，名字同样会丢，要用 `Object.defineProperty` 设回去。
 - 叠加时离 `def` 最近的先套上，写在最上面的在最外层、调用时最先执行。
 - 方法上的 `lru_cache` 会持有仍有缓存条目的实例。`partial` 预填参数，`singledispatch` 按类型选实现。
 - 同步的装饰器量不到 `async def` 和生成器函数真正的执行过程。
@@ -562,5 +656,6 @@ CacheInfo(hits=1, misses=1, maxsize=None, currsize=1)
     { title: 'Ruff 规则：B019 cached-instance-method', href: 'https://docs.astral.sh/ruff/rules/cached-instance-method/' },
     { title: 'React 旧版文档：高阶组件（包装显示名称）', href: 'https://legacy.reactjs.org/docs/higher-order-components.html' },
     { title: 'TC39：装饰器提案', href: 'https://github.com/tc39/proposal-decorators' },
+    { title: 'TypeScript 手册：装饰器（旧的实验性写法）', href: 'https://www.typescriptlang.org/docs/handbook/decorators.html' },
   ]}
 />

@@ -1,9 +1,17 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from sys import platform
 
 import psycopg
 import pytest
 from lesson_kit import PostgresService, start_postgres, target_dir
+
+if platform == "win32":
+    from asyncio import AbstractEventLoop, SelectorEventLoop
+
+    # psycopg 的异步连接不支持 Windows 默认的 Proactor 事件循环
+    def pytest_asyncio_loop_factories() -> dict[str, Callable[[], AbstractEventLoop]]:
+        return {"selector": SelectorEventLoop}
 
 
 @pytest.fixture(scope="session")

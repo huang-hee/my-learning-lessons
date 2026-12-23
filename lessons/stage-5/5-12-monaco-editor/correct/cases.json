@@ -1,0 +1,243 @@
+{
+  "cases": [
+    {
+      "title": "加载用 Promise 链，退出标记换成 AbortController",
+      "edits": [
+        {
+          "file": "src/ui/EditorHost.tsx",
+          "find": [
+            "    let closed = false;",
+            "    let opened: EditorSession | null = null;",
+            "    async function open() {",
+            "      try {",
+            "        const { openSession } = await loadEditor();",
+            "        if (closed || !box.current) return;",
+            "        opened = openSession(box.current, {"
+          ],
+          "replace": [
+            "    const leaving = new AbortController();",
+            "    let opened: EditorSession | null = null;",
+            "    loadEditor()",
+            "      .then(({ openSession }) => {",
+            "        if (leaving.signal.aborted || !box.current) return;",
+            "        opened = openSession(box.current, {"
+          ]
+        },
+        {
+          "file": "src/ui/EditorHost.tsx",
+          "find": [
+            "        setStatus('ready');",
+            "      } catch {",
+            "        if (!closed) setStatus('failed');",
+            "      }",
+            "    }",
+            "    void open();",
+            "    return () => {",
+            "      closed = true;"
+          ],
+          "replace": [
+            "        setStatus('ready');",
+            "      })",
+            "      .catch(() => {",
+            "        if (!leaving.signal.aborted) setStatus('failed');",
+            "      });",
+            "    return () => {",
+            "      leaving.abort();"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "写入用视图的 executeEdits，整段替换，不算最小改动",
+      "edits": [
+        {
+          "file": "src/ui/editor/session.ts",
+          "find": [
+            "      const cursor = current === name ? view.getSelections() : null;",
+            "      model.pushStackElement();",
+            "      model.pushEditOperations(cursor, [minimalEdit(model, text)], () => null);",
+            "      model.pushStackElement();"
+          ],
+          "replace": [
+            "      if (current !== name || view.getOption(monaco.editor.EditorOption.readOnly)) {",
+            "        const { range, text: part } = minimalEdit(model, text);",
+            "        model.pushStackElement();",
+            "        model.pushEditOperations(null, [{ range, text: part }], () => null);",
+            "        model.pushStackElement();",
+            "        return;",
+            "      }",
+            "      view.pushUndoStop();",
+            "      view.executeEdits('fill', [{ range: model.getFullModelRange(), text }]);",
+            "      view.pushUndoStop();"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "补全和悬停在模块加载时注册一次，不注销，只按模型过滤",
+      "edits": [
+        {
+          "file": "src/ui/editor/template-language.ts",
+          "find": ["let registered: monaco.IDisposable[] = [];", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/ui/editor/template-language.ts",
+          "find": [
+            "  if (scopes.size === 0) {",
+            "    registered = [",
+            "      monaco.languages.registerCompletionItemProvider(LANGUAGE, completion),",
+            "      monaco.languages.registerHoverProvider(LANGUAGE, hover),",
+            "      registerQuickFix(LANGUAGE),",
+            "    ];",
+            "  }",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/ui/editor/template-language.ts",
+          "find": [
+            "      if (scopes.size > 0) return;",
+            "      registered.forEach((provider) => provider.dispose());",
+            "      registered = [];",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/ui/editor/template-language.ts",
+          "find": ["// #region attach", ""],
+          "replace": [
+            "monaco.languages.registerCompletionItemProvider(LANGUAGE, completion);",
+            "monaco.languages.registerHoverProvider(LANGUAGE, hover);",
+            "registerQuickFix(LANGUAGE);",
+            "",
+            "// #region attach",
+            ""
+          ]
+        }
+      ]
+    },
+    {
+      "title": "不用 Ajv，逐个字段手写检查",
+      "edits": [
+        {
+          "file": "src/approval/parameters.ts",
+          "find": ["import { Ajv, type ErrorObject } from 'ajv';", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/approval/parameters.ts",
+          "find": [
+            "const matchesSchema = new Ajv({ allErrors: true }).compile(parameterSchema);",
+            "",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/approval/parameters.ts",
+          "find": [
+            "function describe({ keyword, instancePath, params }: ErrorObject): Problem {",
+            "  if (keyword === 'required')",
+            "    return { pointer: instancePath, message: `缺少字段 ${String(params['missingProperty'])}` };",
+            "  if (keyword === 'additionalProperties') {",
+            "    const extra = String(params['additionalProperty']);",
+            "    return { pointer: `${instancePath}/${extra}`, message: `没有 ${extra} 这个字段` };",
+            "  }",
+            "  return { pointer: instancePath, message: rules[instancePath] ?? '取值不符合要求' };",
+            "}",
+            ""
+          ],
+          "replace": [
+            "const isCount = (value: unknown, max: number) =>",
+            "  Number.isInteger(value) && Number(value) >= 1 && Number(value) <= max;",
+            "const accepts: Record<string, (value: unknown) => boolean> = {",
+            "  kbId: (value) => value === policy.kbId,",
+            "  documentId: (value) => value === policy.documentId,",
+            "  version: (value) => value === policy.version,",
+            "  nightlyLimitYuan: (value) => isCount(value, policy.limit),",
+            "  nights: (value) => isCount(value, 30),",
+            "};",
+            ""
+          ]
+        },
+        {
+          "file": "src/approval/parameters.ts",
+          "find": [
+            "  if (matchesSchema(value)) return [];",
+            "  return (matchesSchema.errors ?? []).map(describe);"
+          ],
+          "replace": [
+            "  if (typeof value !== 'object' || value === null) return [{ message: '要写成一个 JSON 对象' }];",
+            "  const fields = value as Record<string, unknown>;",
+            "  const problems: Problem[] = [];",
+            "  for (const [name, accept] of Object.entries(accepts)) {",
+            "    if (!(name in fields)) problems.push({ pointer: '', message: `缺少字段 ${name}` });",
+            "    else if (!accept(fields[name]))",
+            "      problems.push({ pointer: `/${name}`, message: rules[`/${name}`] ?? '取值不符合要求' });",
+            "  }",
+            "  for (const name of Object.keys(fields))",
+            "    if (!(name in accepts)) problems.push({ pointer: `/${name}`, message: `没有 ${name} 这个字段` });",
+            "  return problems;"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "字段的位置用文本查找，不走语法树",
+      "edits": [
+        {
+          "file": "src/ui/editor/locate.ts",
+          "find": [
+            "import type { ASTNode } from 'monaco-editor/languages/features/json/register.js';",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/ui/editor/locate.ts",
+          "find": [
+            "function nodeAt(root: ASTNode, pointer: string): ASTNode {",
+            "  let node = root;",
+            "  for (const part of pointer.split('/').slice(1)) {",
+            "    const key = part.replaceAll('~1', '/').replaceAll('~0', '~');",
+            "    let next: ASTNode | undefined;",
+            "    if (node.type === 'object') {",
+            "      const property = node.properties.find((one) => one.keyNode.value === key);",
+            "      next = property?.valueNode ?? property;",
+            "    } else if (node.type === 'array') next = node.items[Number(key)];",
+            "    if (!next) return node;",
+            "    node = next;",
+            "  }",
+            "  return node;",
+            "}"
+          ],
+          "replace": [
+            "function valueRange(text: string, pointer: string): [number, number] {",
+            "  const name = pointer.split('/').at(-1);",
+            "  const found = name && new RegExp(`\"${name}\"\\\\s*:\\\\s*`).exec(text);",
+            "  if (!found) return [0, 1];",
+            "  const start = found.index + found[0].length;",
+            "  const length = /^(\"[^\"]*\"|[^,}\\]\\s]+)/.exec(text.slice(start))?.[0].length ?? 1;",
+            "  return [start, start + length];",
+            "}"
+          ]
+        },
+        {
+          "file": "src/ui/editor/locate.ts",
+          "find": [
+            "    const node = parsed.root && nodeAt(parsed.root, problem.pointer ?? '');",
+            "    const [start, end] = node ? [node.offset, node.offset + node.length] : [0, 1];",
+            ""
+          ],
+          "replace": [
+            "    const [start, end] = valueRange(model.getValue(), problem.pointer ?? '');",
+            ""
+          ]
+        }
+      ]
+    }
+  ]
+}

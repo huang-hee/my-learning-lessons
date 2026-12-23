@@ -93,8 +93,15 @@ def test_bad_limit(tools: ModuleType) -> None:
   - 学习者代码调用 `sys.exit`：说明函数里不能退出进程。
   - 判题调用学习者的函数、协程函数、方法或类时参数对不上（参数名拼错、少一个参数、该按位置传的写成了仅关键字参数）：说明是哪个函数、判题怎样调用（几个位置参数、哪些关键字参数）、学习者的函数现在接受哪些参数和定义所在的那一行，期望「按要求里的签名定义参数」。判断条件：`TypeError` 抛在判题这一侧、报错文字是参数对不上的那几种、被调用的对象定义在学习者代码里；判题工具转手调用（如 `call_within(functools.partial(...))`）时不显示那一行调用。学习者自己的代码里调用错了，仍按「学习者代码抛出的异常」说明。
   - 异常在判题代码里抛出（如学习者返回了 `None`，判题去解包）：说明「出错的地方不在你的代码里，常见原因是返回值的类型或结构和要求不一致」。
+  - 判题等学习者的代码等到了超时（`TimeoutError`、HTTPX 的 `ReadTimeout` 等，不是在学习者代码里抛出的）：「判题等了 6 秒没有等到 POST /v1/chat 的响应」。用 `waiting_for` 写明在等什么，说明更具体。
   - 判题测试自己的 `assert`、`pytest-timeout` 的超时、跳过：不改，交给 `pnpm lesson test` 按原来的规则显示。
   - 原始调用栈放进 pytest 输出里的「lesson-kit：原始调用栈」一节，`pnpm lesson test --verbose` 能看到。
+  - 装饰器少写一层 `return`、`@wraps` 后面漏了 `(func)`、包装函数没有接住全部参数或写成了 `async def`：说明是哪一种，怎么改。
+  - 学习者的格式器、处理器里抛出异常：`logging` 会接住它，只往标准错误打印一段 `--- Logging error ---`。用例没通过时，说明里补上这个异常和它在学习者代码里的位置；`run_python`、`start_python` 起的子进程也一样。
+- **KeyboardInterrupt**：`pnpm lesson test` 起的判题里，它一路抛到 pytest 时只算这条用例没通过，后面的照常判。直接运行 pytest 时照常中断。
+- **超时**：每条用例开始、结束时把结果写进环境变量 `MLL_JUDGE_PROGRESS` 指定的文件，整次判题超时被强制结束后，`pnpm lesson test` 仍能显示已经有的结果和卡在哪一条。
+- **没有跑完**：测试中途停下时，没跑到的用例也写进报告，`pnpm lesson test` 把它们单列在「没有跑到的要求」里，不算满足。
+- **内存**：判题进程用的内存超过 2 GB 时，在正在运行学习者代码的线程里抛出一个 `except Exception` 接不住的异常，这条用例记为「用的内存太多，被判题打断」，附代码停在哪一行，后面的用例照常运行。停不下来、又涨了一半时结束进程，说明里写出当时在哪一行。Windows 上不检查，子进程不算在内。macOS 的沙盒里运行不了 `ps`，改按进程用过的最多内存算，照样打断。没有启用或换了算法时，pytest 的输出末尾有一行「内存保护：……」写明原因，`pnpm lesson test <编号> --verbose` 能看到。
 - **关闭事件循环时卡住**：pytest-asyncio 在每条用例结束后关闭事件循环，要等所有任务结束。学习者的任务接住 `CancelledError` 后接着等时，它会一直等下去；插件发现卡在这一步超过 3 秒就打断，这条用例记为「用例结束后关闭事件循环时，被测代码创建的任务取消后 3 秒还没结束」，后面的用例照常运行。
 - **大量输出**：每段捕获的输出只保留最后 2 万个字符。
 - **收尾**：判题结束、被 Ctrl+C、收到 SIGTERM 或 SIGHUP（课程命令超时或被中断时会发）时，结束本包启动的子进程和服务。
@@ -115,6 +122,7 @@ def explain(note: str, *, expected: object, actual: object) -> str  # "说明\n�
 def assert_equal(note: str, *, expected: object, actual: object) -> None  # 期望、实际用 repr 显示
 def call_within[T](call: Callable[[], T], *, seconds: float, note: str | None = None) -> T
 async def await_within[T](awaitable: Awaitable[T], *, seconds: float, note: str | None = None) -> T
+def waiting_for(what: str) -> ContextManager[None]  # 写明这一步在等什么，同步、异步代码里都写 with
 def assert_raises[E: BaseException](
     expected: type[E] | tuple[type[E], ...], call: Callable[[], object], *, note: str, seconds: float | None = None
 ) -> E  # 返回抛出的异常
@@ -173,6 +181,7 @@ class PythonProcess:  # 支持 with，退出块就 stop()
     def stop(self, grace: float = 5.0) -> int | None  # 先 SIGTERM，等 grace 秒，再结束整组
     def kill(self) -> None
 
+def environment_problem(problem: str) -> NoReturn  # 问题出在这台电脑上：整次判题没有结论，自动再判一次
 class LessonKitError(Exception)  # 环境或用法问题（找不到仓库、服务起不来、模块重名），文字是三段式说明
 ```
 
@@ -190,6 +199,7 @@ class LessonKitError(Exception)  # 环境或用法问题（找不到仓库、服
   - 到时间没完成：取消它，说明里带它卡在哪一行；取消后 1 秒还不结束（学习者接住了 `CancelledError`），让它正在等的那个 Future 抛出一个 `except asyncio.CancelledError` 接不住的异常，强制结束它，否则测试结束时 pytest-asyncio 关闭事件循环会一直等它。
   - 事件循环被卡住（`async def` 里 `time.sleep`、不 `await` 的死循环）：超过 `seconds + 0.5` 秒时打断，说明「事件循环被卡住了」和卡住的那一行。
   - 判断「等太久」和「卡住事件循环」的写法要分开时（如 3.9 要区分学习者自己抛出的 `TimeoutError`），在课程里自己写，用 `explain` 组织说明。
+- `with waiting_for("响应头：先返回流式响应，再逐片读模型"):` 自己不限时，只写明里面在等什么。里面的代码等到超时（`TimeoutError`、HTTPX 的 `ReadTimeout`、`subprocess.TimeoutExpired`）时，说明写成「判题等了 6 秒没有等到响应头：先返回流式响应，再逐片读模型」。`what` 接在「没有等到」后面。
 - `assert_raises`、`assert_raises_async`、`assert_no_raise` 给了 `seconds` 时分别按 `call_within`、`await_within` 限时。要调用的函数不存在、调用时参数对不上，它们给出和判题插件相同的说明，不写成「期望抛出 ValueError，实际抛出了 TypeError」。
 - 即使写了 `assert_raises(KeyboardInterrupt, …)`，`KeyboardInterrupt` 也会原样抛出。`call_within` 会把工作线程抛出的异常带回调用线程，主线程里未捕获的 `KeyboardInterrupt` 会中断整次判题。要检查学习者的代码有没有吞掉这个异常，在传给 `call_within` 的函数里用 `try/except KeyboardInterrupt` 接住它，返回观察结果，再到外面做断言。
 - 这些函数收到返回协程的同步函数时抛出 `LessonKitError`，提示改用异步版本。

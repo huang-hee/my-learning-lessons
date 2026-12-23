@@ -1,72 +1,57 @@
 import { useState } from 'react';
-import { readLocalPolicy, type PolicyResult } from './policyDesk.ts';
+import type { Platform } from './platform.ts';
+import { useDesk } from './useDesk.ts';
 import './style.css';
 
-const messages: Record<string, string> = {
-  UNKNOWN_DOCUMENT: '已拒绝：只允许读取差旅制度样本。',
-  FORBIDDEN: '已拒绝：请求没有来自工作台主页面。',
-  READ_FAILED: '读取失败：差旅制度样本不可用。',
-  BRIDGE_MISSING: '桌面桥接尚不可用，请从课程命令启动桌面示例。',
-  IPC_FAILED: '桌面通信中断，请重试。',
-};
+const DOCUMENT_ID = 'expense-policy';
 
 export default function App() {
-  const [result, setResult] = useState<PolicyResult | null>(null);
-  const [pending, setPending] = useState(false);
-
-  async function request(documentId: string) {
-    setPending(true);
-    setResult(null);
-    try {
-      setResult(await readLocalPolicy(documentId));
-    } finally {
-      setPending(false);
-    }
+  if (!window.platform) {
+    return (
+      <main>
+        <p role="status">桌面能力尚不可用：预加载脚本没有暴露 platform。</p>
+      </main>
+    );
   }
+  return <Workbench platform={window.platform} />;
+}
 
-  const document = result?.ok ? result.document : null;
-  const status = pending
-    ? '正在读取样本…'
-    : result?.ok
-      ? '已读取制度原文'
-      : result
-        ? (messages[result.code] ?? '读取未完成。')
-        : '待读取';
+function Workbench({ platform }: { platform: Platform }) {
+  const desk = useDesk(platform);
+  const [note, setNote] = useState('');
+  const { folder, document } = desk;
 
   return (
     <main>
       <header>
         <p className="context">差旅工作台 / 本地核对</p>
         <h1>差旅制度核对</h1>
-        <p>住宿每晚最高能报销多少？读取已固定版本的制度原文核对。</p>
+        <p>住宿每晚最高能报销多少？从你授权的资料文件夹里打开制度原文核对。</p>
       </header>
 
-      <section className="request" aria-labelledby="request-title">
+      <section className="request" aria-labelledby="folder-title">
         <div>
-          <h2 id="request-title">差旅与报销</h2>
-          <p className="identity">
-            <code>travel</code> / <code>expense-policy</code> · 第 2 版
-          </p>
+          <h2 id="folder-title">资料文件夹</h2>
+          <p className="identity">{folder ? folder.name : '还没有授权任何文件夹'}</p>
         </div>
         <div className="actions">
-          <button disabled={pending} onClick={() => void request('expense-policy')}>
-            读取制度原文
-          </button>
-          <button
-            className="secondary"
-            disabled={pending}
-            onClick={() => void request('unknown-policy')}
-          >
-            请求未授权文档
+          <button onClick={() => void desk.pickFolder()}>选择资料文件夹</button>
+          <button className="secondary" disabled={!folder} onClick={() => void desk.forgetFolder()}>
+            撤销授权
           </button>
         </div>
+        <p className="status" role="status" aria-label="文件夹状态">
+          {desk.status}
+        </p>
       </section>
 
       <section className="preview" aria-labelledby="preview-title">
-        <h2 id="preview-title">制度原文</h2>
-        <p className="status" role="status">
-          {status}
-        </p>
+        <div className="actions">
+          <h2 id="preview-title">制度原文</h2>
+          <button disabled={!folder} onClick={() => void desk.readPolicy(DOCUMENT_ID)}>
+            读取制度原文
+          </button>
+        </div>
         {document && (
           <>
             <p className="identity">
@@ -75,6 +60,29 @@ export default function App() {
             <pre>{document.text}</pre>
           </>
         )}
+      </section>
+
+      <section className="preview" aria-labelledby="note-title">
+        <h2 id="note-title">核对记录</h2>
+        <textarea
+          aria-labelledby="note-title"
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+        />
+        <div className="actions">
+          <button
+            disabled={!folder || note === ''}
+            onClick={() => void desk.saveNote(DOCUMENT_ID, note)}
+          >
+            保存核对记录
+          </button>
+          <span className="identity" role="status" aria-label="保存结果">
+            {desk.noteStatus}
+          </span>
+          <a href="https://www.electronjs.org/docs/latest/tutorial/security" target="_blank">
+            Electron 安全指南
+          </a>
+        </div>
       </section>
     </main>
   );

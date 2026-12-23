@@ -93,6 +93,65 @@ describe('第 4 步 续传与补发', () => {
     }
   });
 
+  // 客户端订阅后先不读，历史（6 MB）超过操作系统的套接字缓冲区，补发就停在中途；
+  // 任务在这时继续写事件，等别的订阅都收到了，再让它读。先后由数据量和消息决定，不靠等待时间
+  test.each([
+    ['补发途中任务继续写事件', false],
+    ['任务在补发途中结束', true],
+  ])('%s：从头订阅、带 last_seq 订阅，收到的事件都不丢、不重、不乱序', async (_name, ends) => {
+    const small = await startGateway({
+      upstreamUrl: agent.url,
+      env: { RUN_BUFFER_SIZE: '4', MAX_BUFFERED_BYTES: String(256 * 1024) },
+    });
+    const run = agent.createRun('你好');
+    run.start();
+    emitDeltas(run, 96, 'x'.repeat(64 * 1024));
+    // 先有两个跟在最新事件后面的订阅，共用一条上游：网关的缓存从这里开始，更早的都要另向上游请求
+    const live = await Client.connect(small);
+    const shared = await Client.connect(small);
+    await live.subscribe('live', `run:${run.id}`, run.events.length);
+    await shared.subscribe('live', `run:${run.id}`, run.events.length);
+    const late: { client: Client; from: number }[] = [];
+    for (const from of [0, 2]) {
+      const client = await Client.connect(small);
+      await client.subscribe('late', `run:${run.id}`, from);
+      client.ws.pause();
+      late.push({ client, from });
+    }
+    // 比缓存（4 个）多：补发停下的位置和实时事件之间，缓存接不上
+    emitDeltas(run, 12);
+    if (ends) run.complete('好');
+    await live.waitSeq('live', run.events.length);
+    // 每个订阅各开一条上游时，没有「从补发改接共用的缓存」这一步，下面检查的衔接处并不存在
+    const requests = eventRequests(agent, run.id).length;
+    if (requests !== 3) {
+      fail(
+        '跟在最新事件后面的订阅共用一条上游，比缓存早的各自另向上游请求一次来补发',
+        '上游的事件流共被请求 3 次（共用的一次、两个补发各一次）',
+        `${requests} 次`,
+      );
+    }
+
+    for (const { client } of late) client.ws.resume();
+    if (!ends) {
+      for (const { client } of late) await client.waitSeq('late', run.events.length, 15_000);
+      emitDeltas(run, 2);
+      run.complete('好');
+    }
+    const last = run.events.length;
+    for (const { client, from } of late) {
+      const end = await client.waitEnd('late', 15_000);
+      expectContiguous(client.eventsOf('late'), from + 1, last, `last_seq 为 ${from} 的订阅 `);
+      if (end.type !== 'unsubscribed' || end['reason'] !== 'ended') {
+        fail(
+          '补发完、任务也结束了：正常结束订阅，不要求重新订阅',
+          'unsubscribed ended',
+          short(end),
+        );
+      }
+    }
+  });
+
   test('上游断线：网关带 Last-Event-ID 重连，客户端收到的事件连续、不重复；连续失败超过 UPSTREAM_MAX_RETRIES 次，订阅收到 unsubscribed（upstream_unavailable）', async () => {
     const run = agent.createRun('你好');
     const client = await Client.connect(gateway);

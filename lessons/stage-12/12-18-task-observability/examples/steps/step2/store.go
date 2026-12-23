@@ -54,9 +54,10 @@ type jobKey struct {
 }
 
 type entry struct {
-	plan   Plan
-	job    Job
-	events []Event
+	plan    Plan
+	job     Job
+	attempt int // 最近一次开始的尝试
+	events  []Event
 }
 
 type Store struct {
@@ -122,16 +123,27 @@ func (s *Store) Record(scope Scope, runID, executionID string, attempt int, stat
 	if !ok {
 		return ErrNotFound
 	}
-	if current.job.ExecutionID != executionID || current.job.Status == "succeeded" || attempt < 1 {
+	if current.job.ExecutionID != executionID || current.job.Status == "succeeded" {
 		return ErrConflict
 	}
 	switch status {
-	case "running", "retry_wait":
-	case "succeeded":
-		if ticketID == "" {
+	case "running":
+		// 新尝试的编号只能比上一次大。
+		if attempt <= current.attempt {
 			return ErrConflict
 		}
-		current.job.TicketID = ticketID
+		current.attempt = attempt
+	case "retry_wait", "succeeded":
+		// 只收当前尝试在执行中交回的结果，旧尝试迟到的结果丢弃。
+		if current.job.Status != "running" || attempt != current.attempt {
+			return ErrConflict
+		}
+		if status == "succeeded" {
+			if ticketID == "" {
+				return ErrConflict
+			}
+			current.job.TicketID = ticketID
+		}
 	default:
 		return ErrConflict
 	}

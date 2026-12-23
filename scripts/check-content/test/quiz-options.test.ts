@@ -131,6 +131,91 @@ describe('答案位置集中', () => {
   });
 });
 
+describe('题型', () => {
+  it('single、multi 和不写都可以', () => {
+    expect(
+      messages(
+        lesson(
+          quiz(['甲', '乙'], 1),
+          quiz(['甲', '乙'], 2, ' type="single"'),
+          quiz(['甲', '乙', '丙'], [1, 3], ' type="multi"'),
+          quiz(['甲', '乙', '丙'], [1, 3], " type={'multi'}"),
+        ),
+      ),
+    ).toEqual([]);
+  });
+
+  it.each([
+    [' type="multiple"', 'multiple'],
+    [" type={'multiple'}", 'multiple'],
+    [' type="Multi"', 'Multi'],
+    [' type="multi "', 'multi '],
+    [' type=""', ''],
+    [' type={1}', '1'],
+    [" type={['multi']}", '["multi"]'],
+  ])('组件不认识的写法%s报出课号、文件和行号', (attribute, received) => {
+    const source = lesson(quiz(['甲', '乙'], 1), quiz(['甲', '乙', '丙'], [1, 3], attribute));
+    expect(findQuizProblems('x.mdx', source)).toEqual([
+      {
+        location: 'x.mdx:11',
+        message: `9.9 课第 2 题（第 11 行）写错，打开这一页会报错。自测题：type 只能是 "single" 或 "multi"，收到 ${JSON.stringify(received)}`,
+      },
+    ]);
+  });
+
+  it('自测组里的题也检查', () => {
+    const source = lesson(
+      ['<SelfCheck>', '', quiz(['甲', '乙'], 1, ' type="radio"'), '', '</SelfCheck>'].join('\n'),
+    );
+    expect(messages(source)).toEqual([expect.stringContaining('自测组第 1 题（第 11 行）写错')]);
+  });
+
+  it('算不出来的表达式只报要写成字面量', () => {
+    expect(messages(lesson(quiz(['甲', '乙'], 1, ' type={kind}')))).toEqual([
+      expect.stringContaining('type 要写成字面量'),
+    ]);
+  });
+});
+
+describe('组件不接受的选项和答案', () => {
+  const problems = (source: string) => findQuizProblems('x.mdx', lesson(source));
+  const reported = (reason: string) => ({
+    location: 'x.mdx:9',
+    message: `9.9 课第 1 题（第 9 行）写错，打开这一页会报错。${reason}`,
+  });
+
+  it.each(['', ' type="single"'])('单选题写了多个答案（题型写作「%s」）', (type) => {
+    expect(problems(quiz(['甲', '乙', '丙'], [1, 3], type))).toEqual([
+      reported('自测题：单选题只能有一个正确答案，多个正确答案请用 type="multi"'),
+    ]);
+  });
+
+  it.each(['', ' type="multi"'])('选项少于两个（题型写作「%s」）', (type) => {
+    const error = reported('自测题：options 需要至少两个字符串选项');
+    expect(problems(quiz(['甲'], [1], type))).toEqual([error]);
+    expect(problems(quiz([], [1], type))).toContainEqual(error);
+  });
+
+  it('一个答案都没写', () => {
+    expect(messages(lesson(quiz(['甲', '乙'], [], ' type="multi"')))).toEqual([
+      expect.stringContaining('answer 写正确选项的序号'),
+    ]);
+  });
+
+  it('组件接受的写法不报', () => {
+    expect(problems(quiz(['甲', '乙'], [2]))).toEqual([]);
+    expect(problems(quiz(['甲', '乙'], [2, 2]))).toEqual([]);
+    expect(problems(quiz(['甲', '乙'], [2], ' type="multi"'))).toEqual([]);
+  });
+
+  it('题型和选项都写错时两条都报', () => {
+    expect(messages(lesson(quiz(['甲'], 1, ' type="multiple"')))).toEqual([
+      expect.stringContaining('type 只能是'),
+      expect.stringContaining('options 需要至少两个'),
+    ]);
+  });
+});
+
 describe('单题问题', () => {
   it('answer 超出选项范围', () => {
     expect(messages(lesson(quiz(['甲', '乙'], 3)))).toEqual([

@@ -3,6 +3,11 @@ use tokio::net::{TcpListener, TcpStream};
 
 pub async fn receive(listener: &TcpListener) -> (TcpStream, String) {
     let (socket, _) = listener.accept().await.expect("接收本地连接");
+    read_request(socket).await
+}
+
+/// 读完请求头，交出连接和路径。
+pub async fn read_request(socket: TcpStream) -> (TcpStream, String) {
     let mut reader = BufReader::new(socket);
     let mut request = String::new();
     reader.read_line(&mut request).await.expect("读取请求行");

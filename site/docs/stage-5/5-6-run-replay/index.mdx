@@ -2,12 +2,14 @@
 lesson: '5.6'
 language: react
 goals:
-  - 说清事件序号、录制时刻和播放时钟各自解决什么问题
-  - 写出可前后定位的历史快照，让截止时刻决定可见的回复和工具结果
-  - 写出基于实际经过时间的播放控制，支持暂停、跳转和切换速度
-  - 判断回放代码在哪里可能重复写入，并用假时钟验证播放边界
+  - 把游标当作输入，写出能前后定位、和实时页结论一致的历史快照
+  - 用检查点让长录制的拖动只重算一小段，并能证明结果没有变
+  - 写出按事件移动、首尾可达的时间条键盘操作
+  - 写出支持暂停、倍速和跟随最新事件的播放器，并用假时钟验证边界
+  - 找出会让回放不确定或者重复执行动作的代码
 prerequisites:
   - '1.9'
+  - '5.3'
   - '5.5'
 ---
 
@@ -15,7 +17,9 @@ prerequisites:
 
 同事问 Agent「住宿每晚能报多少？核对后保存一条笔记」。录制结束后，他想拖回人工确认的时刻，查清批准前的笔记里有没有写明制度出处。如果只有时间条退回，右侧仍保留最终参数和笔记编号，他会误以为审核时就看到了这些内容。
 
-本节做一个可以拖动、播放和暂停的历史记录。拖到 3.5 秒，页面还在等待确认。6.1 秒才出现确认后的参数，7.5 秒才出现保存结果。第 5.18 节的 Web 工作台会用到这种回放。这里使用本地录制样本，住宿金额和文档版本来自 [4.20 的差旅教学库](/stage-4/4-20-knowledge-base-agent/)（`travel / expense-policy / v2`）。事件沿用 Agent core 契约，样本可以断网播放。
+本节做一个可以拖动、播放和暂停的历史记录。拖到 3.5 秒，页面还在等待确认。6.1 秒才出现确认后的参数，7.5 秒才出现保存结果。回放是用来查证的，它说的每一句话都要和当时的实时页一致，所以本节不另写一套规则，直接用 [5.5](/stage-5/5-5-run-timeline/) 的投影。
+
+第 5.18 节的 Web 工作台会用到这种回放。这里使用本地录制样本，住宿金额和文档版本来自 [4.20 的差旅教学库](/stage-4/4-20-knowledge-base-agent/)（`travel / expense-policy / v2`）。事件沿用 Agent 服务的约定，样本可以断网播放。
 
 <Command step={1} title="打开参考示例" command="pnpm lesson demo 5.6" />
 
@@ -23,113 +27,266 @@ prerequisites:
 
 ## 原理
 
-### 序号控制发生顺序，时间控制播放距离
+### 实时和回放用同一个投影
 
-日志保留 5.5 用过的 `{ seq, run_id, type, at, data }`。两个任务都可能有第 2 条，先选 `run_id`，再按 `seq` 去重和排序。样本有一条回复片段重复投递，还把第 5 条放到了第 4 条前面。
+最容易想到的做法是给回放单独写一个「事件变成画面」的函数，因为它要显示的东西和时间线不太一样。两份代码一开始结论相同，过几个月就会分开：实时页修了「取消之后又收到完成」的问题，回放页没有修，同一个任务在两个页面上一个是「已取消」，一个是「已完成」。这时用户没法判断该信哪个。
 
-`at` 是服务端记录的绝对时刻。时间条用相对值 `offsetMs`，把按序号排序后的第一条事件放在 0 毫秒。假如序号 2 在 500 毫秒、序号 3 的时钟退到了 400 毫秒，让序号 3 沿用 500 毫秒，在同一位置按顺序应用 2、3。这样播放时间单调不减，多个事件可以共用同一落点。示例接收已正确解码的事件。生产录制需要在上游校验事件信封与载荷，缺失序号时应提醒用户历史不完整。
+所以规则只留一份。实时页和回放页的差别只在**喂给投影多少事件**：
+
+| | 喂给投影的事件 | 「现在」是几点 |
+| --- | --- | --- |
+| 实时页 | 目前收到的全部 | 对过表的时钟 |
+| 回放页 | 到游标为止的前一段 | 游标对应的录制时刻 |
+
+本节的 `model.ts`、`timeline.ts` 和 `labels.ts` 就是 5.5 的文件，一字未改。5.5 定下的规则在这里自动成立：缺一条事件就停在缺口并显示「状态未知」，任务结束之后的事件不改结论，两个确认只决定了一个时任务仍在等待。时间线里没有的助手回复，另写一个很小的投影，但它跟着同一个结论走：时间线没有采用的事件，回复也不采用。
+
+### 游标是输入，不是命令
 
 <Figure
   name="stage-5/5-6-run-replay/replay-prefix"
-  alt="normalizeReplay 筛选任务、去重和排序。游标为 3500 毫秒时，projectReplay 只应用第 1 到第 5 条事件，页面显示核对提示和待确认参数。第 6 到第 11 条仍留在日志里，确认后的参数、工具结果和完结状态都还未出现。"
+  alt="normalizeReplay 筛选任务、去重和排序。游标为 3500 毫秒时，frameAt 只应用第 1 到第 5 条事件，页面显示核对提示和待确认参数。第 6 到第 11 条仍留在日志里，确认后的参数、工具结果和完结状态都还未出现。"
   caption="图 1　游标停在 3.5 秒时的事件前缀"
 />
 
-### 同一位置应得到同一份快照
+另一种思路是把「后退」做成操作：退过一条 `tool.completed`，就把结果删掉。这样每种事件都要写一个反操作，还得记住被覆盖的旧参数。把游标当作输入就没有这些问题：`frameAt(replay, playMs)` 是纯函数，同一个位置永远得到同一份快照，前进、后退、跳转没有区别。React 里也只需要存一个数字 `positionMs`，画面在渲染时算出来。
 
-`projectReplay` 从空白状态遍历时间轴，读到首条 `offsetMs > positionMs` 就停。把前面这段日志换算成任务状态、回复、工具参数与结果，叫作「投影」。
+`examples/inspect.ts` 在几段录制上取不同的位置：
 
-- `message.delta` 按 `message_id` 追加，`message.completed` 用完整文本接替拼出来的片段。样本先结束「正在核对差旅制度。」这轮消息，再请求工具。工具完成后开始一条新消息，8999 毫秒只能看到「经核对，」，9000 毫秒才看到拼接后的完整回复。末轮消息和 `run.completed.output` 的全文一致，页面只展示一次。
-- `tool.approval_resolved` 带来确认结果和当时的参数，`tool.completed` 带来执行结果。实时执行由服务端负责处理写入，回放只从日志读取已发生的动作。
-- 确认被拒绝后，工具先显示「已拒绝」，任务恢复运行。收到 `tool.failed` 时，把错误写在对应的工具调用上。收到 `run.failed` 才显示任务失败和任务错误摘要。
-- 延续 5.5 的终态规则。任务结束时，把仍未结束的工具调用标为「已中断」，保留已经完成或失败的工具记录。回到取消前的等待确认时刻，会重新看到当时的等待状态。
-- 从 9.5 秒退回 3.5 秒时，重新从空帧计算到 3.5 秒。时间条可以一直显示总时长，快照只展示已经抵达的内容。若用户没有权限读取部分数据，服务端应先裁剪日志，浏览器里的隐藏逻辑无法执行访问控制。
-
-在仓库根目录运行：
-
-```bash
-node lessons/stage-5/5-6-run-replay/examples/inspect.mjs
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/inspect.ts" region="inspect"
 ```
 
-```js file="../../../../lessons/stage-5/5-6-run-replay/examples/inspect.mjs" region="inspect"
+```bash
+node lessons/stage-5/5-6-run-replay/examples/inspect.ts
 ```
 
 ```text title="运行输出"
-3500 ms | 等待确认 | 5 条 | 未记录
-7499 ms | 运行中 | 6 条 | 未记录
-7500 ms | 运行中 | 8 条 | note_travel_v2
-9500 ms | 已完成 | 11 条 | note_travel_v2
-3500 ms | 等待确认 | 5 条 | 未记录
+① 拖到末尾再拖回来
+   3500 ms（00:03.5） 第 5 条 任务 waiting_approval save_note=waiting_approval
+   7499 ms（00:07.4） 第 6 条 任务 running save_note=approved
+   7500 ms（00:07.5） 第 8 条 任务 running save_note=completed
+   9500 ms（00:09.5） 第 11 条 任务 completed save_note=completed
+   3500 ms（00:03.5） 第 5 条 任务 waiting_approval save_note=waiting_approval
+② 取消之后又收到完成
+   2300 ms（00:02.3） 第 3 条 任务 cancelled
+   2640 ms（00:02.6） 第 4 条 任务 cancelled
+③ 等了两小时才确认
+   1000 ms（00:01.0） 第 3 条 任务 waiting_approval save_note=waiting_approval
+   2500 ms（1:00:01.0） 第 3 条 任务 waiting_approval save_note=waiting_approval
+   4000 ms（2:00:01.0） 第 4 条 任务 running save_note=approved
+   5050 ms（2:00:02.0） 第 6 条 任务 completed save_note=completed
+④ 录制缺第 4 条
+   900 ms（00:00.9） 第 3 条 任务 running calculator=requested
+   1600 ms（00:01.6） 第 4 条 任务 unknown calculator=unknown
+   2000 ms（00:02.0） 第 5 条 任务 unknown calculator=unknown
 ```
 
-7500 毫秒已经看得到工具结果，此时整个任务还在运行。最后一行回到 3500 毫秒，工具结果随着快照回退消失。
+第 ② 段里，取消之后的那条 `run.completed` 算进了已发生的条数，日志里也看得到，但任务仍是 `cancelled`。第 ④ 段缺了计算器的结果，游标走到缺口之前一切正常，走过缺口就只能说不知道。页面这时会写明缺第几条，看回放的人才知道是录制不完整，不是任务出了问题。
 
-### 播放游标按时钟差推进
+权限不能靠游标来做。用户没有权限看的数据要在服务端裁掉，浏览器里没显示的事件，打开开发者工具一样看得到。
 
-页面每 50 毫秒请求刷新一次。回调的实际间隔可能更大，按「刷新次数 × 50」计算会让播放跟着页面的忙碌程度变慢。用 `performance.now()` 得到实际经过时间，再乘当前的播放速度。[MDN：performance.now()](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)
+### 两条时间轴
 
-从 0 开始放，125 毫秒把 1× 改成 2×，再过 125 毫秒，位置应是 `125 × 1 + 125 × 2 = 375` 毫秒。切速度时先用旧速度算到点击时刻，再存新速度。暂停也先补上最后这一小段，然后丢掉时钟锚点。恢复时从新的时刻计时。切换录制时，页面用 `key={recording.id}` 重置播放器，旧定时器随 Effect 清理。[React：保留和重置状态](https://react.dev/learn/preserving-and-resetting-state) · [React：useEffect 清理](https://react.dev/reference/react/useEffect)
+事件的先后由 `seq` 决定，和 5.5 相同。时间条需要的是另一个东西：每条事件在条上的位置。先算真实的相对时间 `offsetMs`：第一条事件是 0，后面的减去第一条的 `at`。时钟往回跳时沿用上一条的时间，位置单调不减，几条事件可以落在同一点。
+
+只有这一条轴还不够。用户开会去了，确认等了两小时，照实播放，中间两小时画面一动不动；整段录制缩在时间条上，两小时占满全长，前后几十条事件挤成两个点。所以再算一条播放用的轴 `playMs`：两条事件之间最多播 3 秒。
+
+<Figure
+  name="stage-5/5-6-run-replay/idle-compress"
+  alt="回放页面截图。时间条总长对应 2 小时 0 分 2 秒，滑块在正中，显示的游标时间是 1:00:01.0。下方写着 00:01.0 起等待 2 小时 0 分，播放时压缩为 3.0 秒。工具 save_note 显示等待确认 60 分 0 秒。"
+  caption="图 2　播放条走 playMs，显示的是真实时间"
+/>
+
+压缩改变的只是播放的快慢，不能改变看到的事实。页面上显示的时间、工具等了多久，都要从 `playMs` 换算回真实时间。压缩过的段落要写出来，否则看回放的人会以为审批只花了 3 秒。
+
+### 检查点让拖动只算一小段
+
+游标每动一下都从第 1 条算起，几十条事件时没有感觉。两千条事件的录制，拖一次时间条会触发上百次 `change`，每次平均算一千条。5.5 的增量投影在这里帮不上忙，因为拖动会往回走。
+
+办法是隔一段存一份投影结果，叫**检查点**（checkpoint）。拖到第 170 条，从第 150 条的检查点出发，再应用 20 条。
+
+<Figure
+  name="stage-5/5-6-run-replay/checkpoints"
+  alt="每 50 条事件存一份检查点：0、50、100、150、200。游标在第 170 条，从 150 的检查点出发，只应用第 151 到 170 条。第 1 到 150 条不再应用。"
+  caption="图 3　从最近的检查点往后算"
+/>
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/seek-cost.ts" region="cost"
+```
+
+```bash
+node lessons/stage-5/5-6-run-replay/examples/seek-cost.ts
+```
+
+```text title="运行输出"
+从第 1 条开始算：拖动 100 次，应用事件 101100 次
+从检查点继续算：拖动 100 次，应用事件 2100 次
+检查点 41 份，第一个工具行是同一个对象：true
+```
+
+存 41 份状态听起来很占内存。5.5 的投影每次只换掉变了的那一行，没变的行在各份检查点里是同一个对象，多存一份只多一个数组。这也是检查点能直接拿来用的前提：如果投影是就地修改，从检查点续算会把检查点自己改坏，下次拖到同一位置得到的就是错的。
+
+检查点是缓存，会遇到缓存共有的问题：什么时候作废。录制还在增长时，在末尾追加事件不影响前面的检查点；缺的第 120 条后来补到了，第 120 条之后的检查点就都不能用了。判断办法是比较新旧两份事件列表，找到第一处不同，只留下它之前的检查点。
+
+选多大的间隔是取舍：间隔 50，最多重算 49 条，两千条事件存 41 份；间隔 1，不用重算，要存两千份。
+
+### 时间条的键盘操作
+
+原生的 `<input type="range">` 自带键盘操作，方向键每次走一个 `step`。时间条的单位是毫秒，`step` 默认是 1，9.5 秒的录制要按九千多次右方向键才能走完，而且每次按下去画面都没有变化。[5.3](/stage-5/5-3-components-tokens/) 说过键盘用户要能完成同样的操作，这样的时间条等于不能用。
+
+写 `step={100}` 能缓解，但有一个陷阱：原生控件只能停在 `min + n × step` 上。录制长 2640 毫秒时，最远只能到 2600，最后一条事件永远看不到。
+
+本节按事件走，因为画面只在有事件的地方变化：
+
+| 按键 | 去哪里 |
+| --- | --- |
+| 右、上 | 下一个有事件的位置 |
+| 左、下 | 上一个有事件的位置 |
+| PageUp、PageDown | 往后、往前走十分之一的事件，至少 5 个位置 |
+| Home、End | 开头、末尾 |
+
+上和 PageUp 是增大，这是 [W3C 对滑块的约定](https://www.w3.org/WAI/ARIA/apg/patterns/slider/)，和页面滚动的方向相反。拦下来的键要调用 `preventDefault()`，否则浏览器还会按 `step` 再走一步；没有处理的键（比如 Tab）不能拦。
+
+读屏默认读出 `value`，用户听到的是「三千五百」。`aria-valuetext` 换成人能听懂的话：「00:03.5，等待人工确认，第 5 条，共 11 条」。
+
+时间条上方还有一个显示游标时间的 `<output>`。这个元素隐含的角色是 `status`，[MDN 说明](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/output)许多浏览器把它当成实时播报区。播放时它一秒变十几次，读屏用户会听到一连串念不完的时间。这里加了 `aria-live="off"`：需要知道位置时，焦点移到时间条上就能听到。规则和 [5.5](/stage-5/5-5-run-timeline/) 的播报相同，只播报要人处理的变化，不停跳动的数字不进播报区。
+
+### 播放器按时钟差推进
+
+页面每 50 毫秒请求刷新一次。回调的实际间隔可能更大，按「刷新次数 × 50」计算会让播放跟着页面的忙碌程度变慢。用 `performance.now()` 得到实际经过时间，再乘当前的播放速度。
+
+从 0 开始放，125 毫秒把 1× 改成 2×，再过 125 毫秒，位置应是 `125 × 1 + 125 × 2 = 375` 毫秒。切速度时先用旧速度算到点击时刻，再存新速度。暂停也先补上最后这一小段，然后丢掉时钟锚点，恢复时从新的时刻计时。
+
+任务还在执行时也可以回看，这时录制的末尾在往后移动。规则和 5.5 的滚动跟随一样：停在末尾就跟着走，拖到前面就停在那里。它不需要一个单独的 `isFollowing` 状态，因为「正在跟随」就是「没在播放，并且位置等于总长」，新事件到达时看一眼就知道：
+
+- 停在末尾：总长变了，位置跟着变成新的总长。
+- 停在前面：位置不动，页面显示「回到最新（落后 N 条）」。
+- 正在播放：按原来的速度往后放，放到末尾就停下，从此开始跟随。
+
+能推导出来的状态不要另存一份，另存的那份总有一天会和事实不一致。
+
+### 什么会让回放说不准
+
+回放的价值在于任何时候重看都一样。投影或者组件只要从日志以外的地方取一个值，这一点就没有了。常见的有三种：当前时间、随机数或自增编号、重新调用一次工具。
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/nondeterministic.ts" region="impure"
+```
+
+```bash
+node lessons/stage-5/5-6-run-replay/examples/nondeterministic.ts
+```
+
+```text title="运行输出"
+当天回放，  取外面的值： 等了 10 秒，行标识 row_1，上限：每晚 650 元
+当天回放，  只用日志：   等了 1.5 秒，行标识 run_travel_recorded/5，上限：住宿上限为每晚 650 元。
+第二天回放，取外面的值： 等了 86410 秒，行标识 row_2，上限：每晚 700 元
+第二天回放，只用日志：   等了 1.5 秒，行标识 run_travel_recorded/5，上限：住宿上限为每晚 650 元。
+```
+
+第二天制度改成了 700 元，重新查询的回放就显示「当时查到 700 元」，这是在伪造历史。回放只显示日志里记下的结果；日志里没有的，说没有记录。
+
+重新调用工具还有更严重的后果。实时页看到某条事件时可能会顺手做点事，比如弹通知、播提示音、把草稿清掉、请求保存笔记。回放会让同一条事件反复经过，这些动作就会反复执行。所以副作用不能写在投影里，也不能写成「看到 `tool.completed` 就执行」的 Effect；它们属于接收实时事件的那一层，回放根本不经过那里。
 
 ## 动手写
 
-起始代码接好了录制切换和控制界面。日志未重新排序，快照内容没有重建，点击播放也不会推进游标。这四步只改 `src` 下的四个文件，组件和 Hook 已经接好。
+起始代码接好了录制切换和控制界面。日志没有重新排序，快照是空的，时间条按方向键只走 1 毫秒，点击播放也不会推进。这四步改 `src` 下的五个文件，其余的是现成的。先看一眼 `replay.ts` 里的类型，后面几步都用到它们：
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/solution/src/replay.ts" region="entry"
+```
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/solution/src/replay.ts" region="frame"
+```
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/solution/src/replay.ts" region="replay"
+```
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.6" />
 
 <Command step={2} title="判题" command="pnpm lesson test 5.6" />
 
-在仓库根目录执行命令，修改 `workspace/5.6` 里的文件。起始代码满足 0 / 8 条。
+在仓库根目录执行命令，修改 `workspace/5.6` 里的文件。起始代码满足 0 条。
 
-### 第 1 步　规范化所选任务的日志
+### 第 1 步 · 整理日志，算出两条时间轴
 
-在 `src/normalizeReplay.ts` 保留类型导入，替换整个 `normalizeReplay`。重复包保留首份，排序以序号为准，用已经经过的最大相对时间兜住时钟回跳。空日志直接返回空数组。
+把 `src/normalizeReplay.ts` 的全部内容换成下面两段。重复的事件保留先到的一份，排序以序号为准。`playMs` 累加每一段的时间，每段最多加 3 秒：
 
 ```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step1/src/normalizeReplay.ts" region="normalize"
 ```
 
-判题应满足 2 / 8 条。乱序包、重复包和跨任务同号事件能正确归位，时间戳回跳不会倒置事件。
+`realOffset` 把播放位置换算回真实时间。它找到前后两条事件，按比例算中间的时刻。没压缩的段落两边走得一样快，压缩过的段落真实时间走得更快：
 
-### 第 2 步　重建游标之前的状态
-
-在 `src/projectReplay.ts` 首行的类型导入里加入 `RunEvent`，保留现有类型和 `emptyFrame`。替换 `projectReplay`。用 `>` 判断何时停，正好到达的事件要计入。若这一帧已经到达任务终态，再收尾当前帧中尚未结束的工具。
-
-```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="project"
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step1/src/normalizeReplay.ts" region="real-offset"
 ```
 
-在文件底部加入 `applyEvent`。状态只写到本轮创建的 `frame` 中，已经返回的快照和事件日志仍可复用。
+判题应满足 2 条。用 `pnpm lesson demo 5.6 --mine` 打开「等了两小时才确认」，拖到末尾，游标时间是 `2:00:02.0`。
 
-```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="apply"
+### 第 2 步 · 算出游标处的状态
+
+打开 `src/projectReplay.ts`，把开头的导入换成：
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="imports"
 ```
 
-紧接着添加 `ToolEvent` 类型和 `applyToolEvent`。用 `call_id` 更新工具条目，确认时替换参数，完成时补上结果。完成事件只带调用 ID 和结果，工具名来自这一帧已经应用的请求事件。
+在导入下面加 `step`。它在上一个状态后面应用一条事件，规则全部交给 5.5 的 `receive`。`receive` 之后序号没有走到这一条（停在缺口前，或者任务已经结束），或者多了一条没有采用的记录（这次调用不该收到它），回复就不变：
 
-```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="tools"
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="step"
 ```
 
-判题应满足 5 / 8 条。拖动时间条，回复、工具参数和任务状态应回到当时的值。切到「复查差旅制度」并拖到末尾，会看到「已取消」。
+然后把原来的 `emptyReplay` 和 `append` 一起换掉。`append` 重新整理事件列表，找到第一处变化，留下它之前的检查点，从那里往后补：
 
-### 第 3 步　跳到严格相邻的时间点
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="append"
+```
 
-在 `src/jump.ts` 保留类型导入，替换整个 `jump`。从 1700 毫秒往后跳应该到 2400 毫秒，往回跳到 1100 毫秒。两条事件位于同一毫秒时，把这一组视作同一落点。按钮和拖动都会调用 `player.seek`，停在新的位置。
+排序每次都做，投影只做新的部分。排序两千条很便宜，投影要建对象，拖动时又会反复用到。最后替换 `frameAt`：
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step2/src/projectReplay.ts" region="frame-at"
+```
+
+判题应满足 6 条。拖动时间条，回复、工具参数和任务状态应回到当时的值。切到「复查差旅制度」并拖到末尾，仍是「已取消」，最后一条事件标着「没有采用」。
+
+### 第 3 步 · 跳到相邻的事件，接上键盘
+
+在 `src/jump.ts` 保留类型导入，替换 `jump`。从 1700 毫秒往后跳应该到 2400 毫秒，往回跳到 1100 毫秒。比较用严格的大于、小于，落在同一毫秒的几条事件算一个位置：
 
 ```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step3/src/jump.ts" region="jump"
 ```
 
-判题应满足 6 / 8 条。分别按「下一事件」和「上一事件」，时间和快照会一起切换。
+`seekByKey` 自己写。它接收事件列表、当前位置和 `event.key`，返回要去的位置：
 
-### 第 4 步　按实际时间更新播放游标
+- 按「时间条的键盘操作」那张表处理八个键，其余的键返回 `null`。
+- 方向键直接用 `jump`。翻页键连着跳若干次，次数是事件总数的十分之一，至少 5 次。
+- 没有事件时，End 返回 0。
 
-在 `src/playback.ts` 保留 `Player` 和 `PlayerAction`，在 `updatePlayer` 前加入 `advance`。没在播放时 `anchorMs` 是 `null`，直接返回。到达录制末尾也清掉锚点，Effect 据此停掉定时器。
+<details>
+<summary>参考写法</summary>
+
+```ts file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step3/src/jump.ts" region="seek-key"
+```
+
+</details>
+
+再把它接到时间条上。替换 `src/TimeBar.tsx` 的导入，`TimeBarProps` 保留，替换 `TimeBar`：
+
+```tsx file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step3/src/TimeBar.tsx" region="imports"
+```
+
+```tsx file="../../../../lessons/stage-5/5-6-run-replay/examples/steps/step3/src/TimeBar.tsx" region="time-bar"
+```
+
+带 Ctrl、Cmd、Alt 的组合键是浏览器和系统的快捷键，不处理。判题应满足 8 条。用 Tab 把焦点移到时间条上，按右方向键，时间、事件列表和右侧状态一起变化。
+
+### 第 4 步 · 播放和跟随
+
+在 `src/playback.ts` 保留两个类型，在 `updatePlayer` 前加入 `advance`。没在播放时 `anchorMs` 是 `null`，直接返回。到达末尾也清掉锚点，`useReplayPlayer` 里的 Effect 据此停掉定时器：
 
 ```ts file="../../../../lessons/stage-5/5-6-run-replay/solution/src/playback.ts" region="advance"
 ```
 
-再替换 `updatePlayer`。暂停与切速度时先算到动作传入的 `nowMs`。跳转直接把位置设到目标，停在末尾再播放则回到开头。
+再替换 `updatePlayer`。暂停与切速度时先算到动作传入的 `nowMs`。`grow` 在录制变长时派发，判断要不要跟随：
 
 ```ts file="../../../../lessons/stage-5/5-6-run-replay/solution/src/playback.ts" region="player"
 ```
 
-判题应满足 8 / 8 条。用 `pnpm lesson demo 5.6 --mine` 看自己的版本。播放后暂停，再继续播放，游标应从原位置走。播放中改成 4×，到末尾应显示「重新播放」。再播一次并切到另一条记录，新的进度应停在开头。
+判题应满足 11 条。播放后暂停，再继续播放，游标应从原位置走。打开「正在执行的任务」，点「收下一条事件」，页面跟着走；拖到前面再收一条，页面不动，出现「回到最新」。
 
 ### 用假时钟检查两次刷新之间的切换
 
@@ -141,29 +298,44 @@ node lessons/stage-5/5-6-run-replay/examples/inspect.mjs
 ```ts file="../../../../lessons/stage-5/5-6-run-replay/tests/replay.test.tsx" region="speed-boundary"
 ```
 
-在仓库根目录运行 `pnpm lesson test 5.6`，即可执行这段检查。125 毫秒落在第 100 和第 150 毫秒的两次刷新之间。切速时要把刚过去的 25 毫秒按 1× 算完，接下来的 125 毫秒才按 2× 算，游标应为 375 毫秒。若把测试里的切换点放在第 100 毫秒，切换正好撞上刷新，漏算两次刷新之间时间的实现也可能通过。
+125 毫秒落在第 100 和第 150 毫秒的两次刷新之间。切速时要把刚过去的 25 毫秒按 1× 算完，接下来的 125 毫秒才按 2× 算，游标应为 375 毫秒。若把切换点放在第 100 毫秒，切换正好撞上刷新，漏算两次刷新之间时间的实现也可能通过。
+
+jsdom 不实现时间条的按键。判题发出按键事件之后，如果没有被 `preventDefault()` 拦下，就照浏览器的规则按 `step` 移动。所以改用按时间走的写法也能通过，只要每按一次看得出变化，并且末尾到得了。真实浏览器里的拖动手感和帧率，判题查不出来。
 
 ## 常见错误
 
-### 回复里的同一句话出现两次
+### 回复里的同一句话出现两次，或者确认结果排到了请求前面
 
-补传把相同的 `message.delta` 带了回来。合并日志时先过滤任务，再用序号把重复包压成一条。
+原始记录没有整理就拿来播放：
 
-### 确认结果出现在确认请求前
+- **同一句话出现两次**：补传把相同的 `message.delta` 带了回来。先过滤任务，再用序号把重复的压成一条。
+- **确认结果出现在确认请求前**：只按 `at` 排序，时钟回跳时先后就颠倒了。按 `seq` 排列，把回跳的时间压到上一个播放位置，同一位置的事件仍按序应用。
 
-只按 `at` 排序会在时钟回跳时颠倒因果顺序。按 `seq` 排列，把回跳的时间压到上一个播放位置，同一位置的事件仍按序应用。
+### 拖动之后，页面上的状态和当时不一样
 
-### 拖回等待确认，笔记编号还在
+游标处的状态没有从事件重新算：
 
-拖动时只改了游标，却沿用了末尾的工具对象。每次从空快照应用到当前游标，后面的工具结果就不会进入这次计算。
+- **拖回等待确认，笔记编号还在**：只改了游标，却沿用了末尾的状态。只应用到当前游标为止的事件，后面的工具结果就不会进入这次计算。
+- **任务已取消，拖到末尾却显示「已完成」**：回放自己写了一套状态规则，最后一条事件是什么就显示什么。用 5.5 的投影，终态之后的事件只留在日志里。
 
-### 点击「下一事件」后游标停在原地
+### 点「下一事件」或者按方向键，游标几乎不动
 
-用 `>=` 会命中当前事件。往后找严格更大的时间，往前找严格更小的时间，两条同刻事件共享一个落点。
+移动的单位应当是事件，不是毫秒：
+
+- **点「下一事件」停在原地**：用 `>=` 找，命中的是当前事件。往后找严格更大的时间，往前找严格更小的时间。
+- **按方向键几乎不动**：时间条的单位是毫秒，`step` 默认是 1。拦下方向键，按事件移动。只加 `step` 时要检查末尾到不到得了。
+
+### 读屏念出来的是一串毫秒数
+
+没有写 `aria-valuetext`，或者直接把毫秒数放了进去。换算成录制里的时间，再加上当前事件的名称和序号。
 
 ### 播放中提速，时间轴突然多走了一截
 
 把两次刷新之间的时间都乘以新速度，会给切换前的毫秒也提速。先用旧速度结算到点击时刻，再按新速度推进。
+
+### 正在看前面的步骤，来一条新事件就被拉到末尾
+
+录制变长时无条件把位置设成新的总长。只有原来就停在末尾、又没在播放时才跟随。
 
 ## 自测题
 
@@ -208,6 +380,22 @@ node lessons/stage-5/5-6-run-replay/examples/inspect.mjs
 />
 
 <Quiz
+  type="single"
+  question="录制每 50 条存一份检查点，共 2000 条。缺的第 120 条后来补到了，哪些检查点还能用？"
+  options={['0、50、100 这三份', '全部，检查点是不可变的', '全部作废，要从头再算', '只有 120 之后的']}
+  answer={1}
+  explanation="检查点保存的是「应用了前 n 条之后的状态」。前 100 条没有变，那三份仍然对；后面的都是停在缺口处算出来的，要重新算。不可变只保证它不会被改坏，不保证它还符合新的列表。"
+/>
+
+<Quiz
+  type="single"
+  question="录制长 2640 ms，时间条写了 step={100}，没有自己处理按键。按 End 会怎样？"
+  options={['到 2640 ms，End 不受 step 限制', '到 2600 ms，看不到最后一条事件', '到 2700 ms，超出总长的部分空着', '留在原地，End 对时间条无效']}
+  answer={2}
+  explanation="原生控件只能停在 min + n × step 上，2600 是不超过总长的最后一格。录制长度很少正好是整百，所以这个问题在样本整齐时看不出来。"
+/>
+
+<Quiz
   type="multi"
   question="哪些观察可以直接验证回放只读和工具结果的显示边界？"
   options={['在 7499 ms 看不到笔记编号，7500 ms 才出现', '第一次播放到末尾时总时长一栏始终没变', '回退并再次经过完成事件，网络写入调用次数仍为 0', '回放窗口顶部一直显示同一个任务标题']}
@@ -217,34 +405,46 @@ node lessons/stage-5/5-6-run-replay/examples/inspect.mjs
 
 ## 练习
 
+实现 `workspace/5.6/src` 里的 `normalizeReplay.ts`、`projectReplay.ts`、`jump.ts`、`TimeBar.tsx` 和 `playback.ts`。判题检查 11 条：
+
+- 只读取选中任务并按序号去重排序，时间戳回跳时游标时间单调
+- 长时间的等待压缩播放，显示的仍是录制时的时间
+- 游标恰好到达事件时才显示该事件的内容
+- 回退恢复当时的快照且保持只读，任务结束后的事件不改写状态
+- 录制缺事件时，从缺口起显示状态未知
+- 拖动长录制时从检查点继续算，结果与从头投影一致
+- 前后跳转落在严格相邻的事件时间
+- 键盘移动时间条，每按一次都看得出变化，首尾都能到达
+- 播放、暂停和倍速按实际经过的时间推进，在末尾停住
+- 拖动进度会暂停，切换任务会从新日志起点重建
+- 停在末尾时跟随新事件，拖走之后不再跟随
+
 <Command step={1} title="开始练习" command="pnpm lesson start 5.6" />
 
 <Command step={2} title="判题" command="pnpm lesson test 5.6" />
 
 <Command step={3} title="查看自己的效果" command="pnpm lesson demo 5.6 --mine" />
 
-判题检查这 8 条要求：
-
-1. 回放只读取选中任务并按序号去重排序
-2. 时间戳回跳时保留事件顺序并让游标时间单调
-3. 游标恰好到达事件时才显示该事件的内容
-4. 任意回退会恢复历史快照且重复经过工具结果保持只读
-5. 前后跳转落在严格相邻的事件时间
-6. 播放可暂停且恢复后不计入暂停的时间
-7. 切换倍速按各段实际时间推进并在末尾停住
-8. 拖动进度会暂停，切换任务会从新日志起点重建
-
-选做：给长日志加快照索引。每隔若干条保存一个快照，定位时从最近且不晚于目标时间的快照继续应用后续事件。用同一份日志逐个对比事件时间，两种实现投影出的回复、工具状态和终态应该一致。
+想再练一步：把 `EVERY` 改成 1、10、200，用 `examples/seek-cost.ts` 的办法各数一次重算条数，再数一次检查点份数，看看在哪个值附近比较划算。
 
 ## 小结
 
-- 任务 ID 定位日志，序号控制应用次序，相对时间控制播放距离。
-- 游标位置决定应用哪段事件前缀，工具动作在回放中表现为只读记录。
-- 暂停和倍速切换先结算已经播放的部分，拖动和切换任务会结束当前播放。
+- 实时页和回放页共用一个投影，差别只在喂给它多少事件、用哪个时刻当「现在」。
+- 游标是输入。同一个位置永远得到同一份快照，后退不需要反操作。
+- 播放位置和真实时间是两条轴。压缩等待只改变播放的快慢，显示的时间和耗时要换算回来。
+- 检查点是缓存，前面的事件变了要作废；投影不可变，检查点才能放心共用。
+- 停在末尾就是跟随，不用另存状态。暂停和切速先结算已经播放的部分。
+- 时间条按事件移动，用 `aria-valuetext` 说清位置；一直在变的时间不进播报区。
+- 回放只读日志，不读当前时间，不重新调用工具，不触发副作用。
 
 ## 延伸阅读
 
-- 定时器如何随 Effect 清理。[React：useEffect](https://react.dev/reference/react/useEffect)
-- 播放时钟的单调时间与时间原点。[MDN：Performance.now()](https://developer.mozilla.org/en-US/docs/Web/API/Performance/now)
-- 用假时钟逐段推进播放器。[Vitest：vi.useFakeTimers](https://vitest.dev/api/vi#vi-usefaketimers)
-- 在断言前应用测试触发的界面更新。[React：act](https://react.dev/reference/react/act)
+<ReadingList
+  links={[
+    { title: 'W3C · 滑块的键盘操作', href: 'https://www.w3.org/WAI/ARIA/apg/patterns/slider/' },
+    { title: 'MDN · range 输入框的 step 与取值', href: 'https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/input/range' },
+    { title: 'MDN · Performance.now()', href: 'https://developer.mozilla.org/en-US/docs/Web/API/Performance/now' },
+    { title: 'React 文档 · 保持组件纯粹', href: 'https://react.dev/learn/keeping-components-pure' },
+    { title: 'Vitest · vi.useFakeTimers', href: 'https://vitest.dev/api/vi#vi-usefaketimers' },
+  ]}
+/>

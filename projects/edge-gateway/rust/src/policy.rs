@@ -2,19 +2,26 @@ use axum::{
     body::Bytes,
     http::{HeaderMap, Method, StatusCode, header},
 };
-use reqwest::{Client, Url, redirect};
+use reqwest::{Client, RequestBuilder, Url, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Semaphore;
 
-use crate::config::Config;
+use crate::{
+    config::Config,
+    upstream::{Call, Failure, FailureKind},
+};
 
+const TARGET: &str = "policy";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// Webhook 验签在鉴权之前执行，任何人都能触发，所以单独限制，不与业务请求共用名额。
+const WEBHOOK_MAX_IN_FLIGHT: usize = 8;
 
 pub struct PolicyClient {
     url: Option<Url>,
     client: Client,
     in_flight: Semaphore,
+    webhook_in_flight: Semaphore,
 }
 
 #[derive(Serialize)]
@@ -30,6 +37,9 @@ pub struct EdgeContext {
     pub run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// 凭据的过期时间，Unix 秒。BFF 用它结束凭据过期后仍开着的实时连接。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_expires_at: Option<u64>,
 }
 
 pub struct PolicyTarget<'a> {
@@ -82,6 +92,15 @@ pub enum PolicyError {
     Timeout,
 }
 
+impl From<Failure> for PolicyError {
+    fn from(failure: Failure) -> Self {
+        match failure.kind {
+            FailureKind::Timeout => Self::Timeout,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 pub enum WebhookVerificationError {
     InvalidSignature,
     Replay,
@@ -95,10 +114,13 @@ impl PolicyClient {
             url: config.policy_url.clone(),
             client: Client::builder()
                 .timeout(config.policy_timeout)
+                // 请求里有用户和租户身份，不能按 HTTP_PROXY 等环境变量发给代理
+                .no_proxy()
                 .redirect(redirect::Policy::none())
                 .build()
                 .expect("固定的策略客户端配置必须有效"),
             in_flight: Semaphore::new(config.policy_max_in_flight),
+            webhook_in_flight: Semaphore::new(WEBHOOK_MAX_IN_FLIGHT),
         }
     }
 
@@ -142,44 +164,12 @@ impl PolicyClient {
         if let Some(traceparent) = &context.traceparent {
             request = request.header("traceparent", traceparent);
         }
-        let mut response = request.send().await.map_err(map_transport_error)?;
-        let status = response.status();
-        match status {
-            StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => {
-                return Err(PolicyError::Timeout);
-            }
-            StatusCode::OK
-            | StatusCode::FORBIDDEN
-            | StatusCode::PAYLOAD_TOO_LARGE
-            | StatusCode::TOO_MANY_REQUESTS => {}
-            _ => return Err(PolicyError::Unavailable),
-        }
-
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(map_transport_error)? {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(PolicyError::Unavailable);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let result = serde_json::from_slice::<PolicyResponse>(&body)
-            .map_err(|_| PolicyError::Unavailable)?;
-        if result.code.is_empty() || result.reason.is_empty() || !result.audit.matches(context) {
-            return Err(PolicyError::Unavailable);
-        }
-        match (status, result.decision, result.code.as_str()) {
-            (StatusCode::OK, Decision::Allow, "allowed") => Ok(()),
-            (StatusCode::OK | StatusCode::FORBIDDEN, Decision::Deny, _) => {
-                Err(PolicyError::Denied(result.code))
-            }
-            (StatusCode::PAYLOAD_TOO_LARGE, Decision::Deny, "body_too_large") => {
-                Err(PolicyError::BodyTooLarge(result.code))
-            }
-            (StatusCode::TOO_MANY_REQUESTS, Decision::Deny, "rate_limited") => Err(
-                PolicyError::RateLimited(result.retry_after_seconds.unwrap_or(1)),
-            ),
-            _ => Err(PolicyError::Unavailable),
-        }
+        let call = Call::start(TARGET, "POST", url.path())
+            .for_request(&context.request_id, context.traceparent.as_deref());
+        decide(request, context).await.unwrap_or_else(|failure| {
+            call.log(&failure);
+            Err(failure.into())
+        })
     }
 
     pub async fn verify_webhook(
@@ -201,7 +191,7 @@ impl PolicyClient {
 
         let mut request = self
             .client
-            .post(verify_url)
+            .post(verify_url.clone())
             .header("x-request-id", request_id)
             .body(body);
         for name in ["x-webhook-timestamp", "x-webhook-signature"] {
@@ -211,24 +201,83 @@ impl PolicyClient {
             request = request.header(name, value);
         }
         let _permit = self
-            .in_flight
+            .webhook_in_flight
             .try_acquire()
             .map_err(|_| Error::Policy(PolicyError::Unavailable))?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| Error::Policy(map_transport_error(error)))?;
-        match response.status() {
-            StatusCode::OK => Ok(()),
-            StatusCode::UNAUTHORIZED => Err(Error::InvalidSignature),
-            StatusCode::CONFLICT => Err(Error::Replay),
-            StatusCode::PAYLOAD_TOO_LARGE => Err(Error::BodyTooLarge),
-            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
-                Err(Error::Policy(PolicyError::Timeout))
-            }
-            _ => Err(Error::Policy(PolicyError::Unavailable)),
-        }
+        let call = Call::start(TARGET, "POST", verify_url.path()).for_request(request_id, None);
+        let failure = match request.send().await {
+            Ok(response) => match response.status() {
+                StatusCode::OK => return Ok(()),
+                StatusCode::UNAUTHORIZED => return Err(Error::InvalidSignature),
+                StatusCode::CONFLICT => return Err(Error::Replay),
+                StatusCode::PAYLOAD_TOO_LARGE => return Err(Error::BodyTooLarge),
+                status => unexpected_status(status),
+            },
+            Err(error) => error.into(),
+        };
+        call.log(&failure);
+        Err(Error::Policy(failure.into()))
     }
+}
+
+/// 外层的错误表示没有拿到可信的策略结论，内层是边车明确给出的结论。
+async fn decide(
+    request: RequestBuilder,
+    context: &EdgeContext,
+) -> Result<Result<(), PolicyError>, Failure> {
+    let mut response = request.send().await?;
+    let status = response.status();
+    if !matches!(
+        status,
+        StatusCode::OK
+            | StatusCode::FORBIDDEN
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        return Err(unexpected_status(status));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(Failure::invalid(format!(
+                "响应超过 {MAX_RESPONSE_BYTES} 字节"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    // 不写 serde 的错误原文，它可能引用响应里的内容
+    let result = serde_json::from_slice::<PolicyResponse>(&body)
+        .map_err(|_| Failure::invalid("响应不是约定的 JSON"))?;
+    if result.code.is_empty() || result.reason.is_empty() {
+        return Err(Failure::invalid("响应缺少 code 或 reason"));
+    }
+    if !result.audit.matches(context) {
+        return Err(Failure::invalid("审计上下文与请求不一致"));
+    }
+    match (status, result.decision, result.code.as_str()) {
+        (StatusCode::OK, Decision::Allow, "allowed") => Ok(Ok(())),
+        (StatusCode::OK | StatusCode::FORBIDDEN, Decision::Deny, _) => {
+            Ok(Err(PolicyError::Denied(result.code)))
+        }
+        (StatusCode::PAYLOAD_TOO_LARGE, Decision::Deny, "body_too_large") => {
+            Ok(Err(PolicyError::BodyTooLarge(result.code)))
+        }
+        (StatusCode::TOO_MANY_REQUESTS, Decision::Deny, "rate_limited") => Ok(Err(
+            PolicyError::RateLimited(result.retry_after_seconds.unwrap_or(1)),
+        )),
+        _ => Err(Failure::invalid(format!(
+            "状态码 {} 与策略结论不一致",
+            status.as_u16()
+        ))),
+    }
+}
+
+fn unexpected_status(status: StatusCode) -> Failure {
+    let kind = match status {
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => FailureKind::Timeout,
+        _ => FailureKind::InvalidResponse,
+    };
+    Failure::new(kind, format!("状态码 {}", status.as_u16()))
 }
 
 fn header_value(
@@ -244,12 +293,4 @@ fn header_value(
     value
         .map(|value| value.to_str().map_err(|_| PolicyError::InvalidMetadata))
         .transpose()
-}
-
-fn map_transport_error(error: reqwest::Error) -> PolicyError {
-    if error.is_timeout() {
-        PolicyError::Timeout
-    } else {
-        PolicyError::Unavailable
-    }
 }

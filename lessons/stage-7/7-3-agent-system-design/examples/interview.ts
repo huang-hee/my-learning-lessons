@@ -1,23 +1,75 @@
-import { performance } from 'node:perf_hooks';
-import { setTimeout as wait } from 'node:timers/promises';
+import { stdin, stdout } from 'node:process';
+import { createInterface } from 'node:readline/promises';
+import { parseArgs } from 'node:util';
 
-const phases = [
-  { minute: 0, text: '澄清：谁使用、要作出什么决策、怎样算按时交付？' },
-  { minute: 5, text: '画图：从员工请求到人工审核，标出身份与证据的边界。' },
-  { minute: 18, text: '量化：对照单流程、串行与并行，算每条请求的耗时和成本，再求整批 p95。' },
-  { minute: 28, text: '追问：制度换版、例外分支变慢、授权被撤回。挑一题说出行为和验证法。' },
-  { minute: 33, text: '收束：给出上线选择、替代方案成立的条件和回退信号。' },
-  { minute: 35, text: '到时。停笔，保留答稿，打开自评表。' },
-] as const;
+/** 40 分钟限时演练。到点自动换段，也可以按回车提前进入下一段 */
+const { values } = parseArgs({
+  options: {
+    question: { type: 'string', default: 'runs' },
+    'seconds-per-minute': { type: 'string', default: '60' },
+  },
+});
 
-const rehearsal = process.argv.includes('--rehearse');
-const msPerMinute = rehearsal ? 1000 : 60_000;
-const started = performance.now();
-console.log(
-  rehearsal ? '快速试钟：每 1 秒模拟 1 分钟。' : '面试计时：35 分钟。Ctrl+C 可提前结束。',
-);
-for (const { minute, text } of phases) {
-  const remaining = started + minute * msPerMinute - performance.now();
-  if (remaining > 0) await wait(Math.ceil(remaining));
-  console.log(`[${String(minute).padStart(2, '0')}:00] ${text}`);
+interface Question {
+  title: string;
+  brief: string;
+  hardest: string;
+  change: string;
 }
+
+const questions: Record<string, Question> = {
+  runs: {
+    title: '多租户的 Agent 运行服务',
+    brief: '200 家公司共用，每天 20 万次运行，一次约 20 秒，一成要等人确认，平均等 10 分钟。',
+    hardest: '两家公司同时占满名额；进程重启时有几百个运行没做完；写操作没收到回应。',
+    change: '最大的客户要求数据只留在他自己的机房。你的设计哪里要改？',
+  },
+  knowledge: {
+    title: '企业知识库问答',
+    brief: '3000 名员工，每人每天 10 个问题，2 万份文档，按部门授权。5 秒内要有结论。',
+    hardest: '权限在回答途中变了；原文更正了索引没跟上；模型慢的时候怎么守住 5 秒。',
+    change: '推广到整个集团，4 万人、30 万份文档。模型、人、机器各算一遍，先撞上哪个？',
+  },
+};
+
+const question = questions[values.question];
+const scale = Number(values['seconds-per-minute']);
+if (question === undefined) {
+  throw new Error(`--question 只能是 ${Object.keys(questions).join(' 或 ')}`);
+}
+if (!Number.isInteger(scale) || scale < 1 || scale > 60) {
+  throw new Error('--seconds-per-minute 应为 1 到 60 的整数');
+}
+
+const stages: [minutes: number, title: string, prompt: string][] = [
+  [5, '澄清', '问三个会改变设计的问题，写下你假设的答案。'],
+  [5, '估算', '写输入、公式、结果，再写这个数逼出了什么决定。'],
+  [10, '组件、数据流和接口', '画框和箭头，标出谁能做决定、数据存在哪，写三到四个接口。'],
+  [12, '最难的两三处', question.hardest],
+  [5, '条件变化', question.change],
+  [3, '收尾', '怎么观测、坏了怎么降级、下一步先做哪件。一句话说清放弃了什么。'],
+];
+
+const input = createInterface({ input: stdin, output: stdout });
+const session = new AbortController();
+input.once('SIGINT', () => input.close());
+input.once('close', () => session.abort());
+
+console.log(`题目：${question.title}\n${question.brief}`);
+let begin = 0;
+for (const [minutes, title, prompt] of stages) {
+  if (session.signal.aborted) break;
+  console.log(`\n[第 ${begin}～${begin + minutes} 分钟] ${title}\n${prompt}`);
+  begin += minutes;
+  const phase = AbortSignal.timeout(minutes * scale * 1000);
+  try {
+    await input.question('写完按回车进入下一段。\n', {
+      signal: AbortSignal.any([session.signal, phase]),
+    });
+  } catch (error) {
+    if (!phase.aborted && !session.signal.aborted) throw error;
+    if (!session.signal.aborted) console.log('时间到。');
+  }
+}
+if (!session.signal.aborted) console.log('\n停笔。打开课文的自查表打分。');
+input.close();

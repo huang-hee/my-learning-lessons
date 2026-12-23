@@ -1,0 +1,206 @@
+{
+  "cases": [
+    {
+      "mistake": "两个 I/O 任务到不了同一个同步点",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "    futures = [pool.submit(work, item) for item in items]\n",
+          "replace": ""
+        },
+        {
+          "file": "batch.py",
+          "find": "    for index, (item, future) in enumerate(zip(items, futures, strict=True)):",
+          "replace": "    for index, item in enumerate(items):\n        future = pool.submit(work, item)"
+        }
+      ],
+      "fails": [
+        "两个 I/O 任务能同时在等待。",
+        "进程池能用满、也不超过工作进程上限，并按原顺序保留每项成功或失败。"
+      ]
+    },
+    {
+      "mistake": "一项失败后，后面的成功项也没返回",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": [
+            "    futures = [pool.submit(work, item) for item in items]",
+            "    results: list[BatchResult[T, R]] = []"
+          ],
+          "replace": [
+            "    values = list(pool.map(work, items))",
+            "    return [",
+            "        BatchResult(index, item, value=value)",
+            "        for index, (item, value) in enumerate(zip(items, values, strict=True))",
+            "    ]",
+            "    futures: list = []",
+            "    results: list[BatchResult[T, R]] = []"
+          ]
+        }
+      ],
+      "fails": ["线程任务失败时保留出错的位置、输入和异常，也保留成功结果。"]
+    },
+    {
+      "mistake": "一个工作进程崩溃，整批输入都被记成失败",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": [
+            "        except BrokenExecutor:",
+            "            raise  # 工作进程没了，整个池都不能再用，不是这一项的错"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["工作进程意外退出时，run_cpu 抛出 BrokenProcessPool，不把它记成每一项的失败。"]
+    },
+    {
+      "mistake": "已经拿到结果，工作进程仍在",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": [
+            "    with ProcessPoolExecutor(max_workers=max_workers, mp_context=get_context(\"spawn\")) as pool:",
+            "        return _collect(pool, items, work)"
+          ],
+          "replace": [
+            "    pool = ProcessPoolExecutor(max_workers=max_workers, mp_context=get_context(\"spawn\"))",
+            "    return _collect(pool, items, work)"
+          ]
+        }
+      ],
+      "fails": ["进程池返回前结束这批任务的工作进程。"]
+    },
+    {
+      "mistake": "两笔增量进来了，总数只加了一笔",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": ["        with self._lock:", "            self._total += amount"],
+          "replace": "        self._total += amount"
+        }
+      ],
+      "fails": ["两个线程交错更新用量时，两笔增量都进入总数。"]
+    },
+    {
+      "shortcut": "只给写回加锁，读旧值和加法在锁外",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": ["        with self._lock:", "            self._total += amount"],
+          "replace": [
+            "        total = self._total + amount",
+            "        with self._lock:",
+            "            self._total = total"
+          ]
+        }
+      ],
+      "fails": ["两个线程交错更新用量时，两笔增量都进入总数。"]
+    },
+    {
+      "shortcut": "每次 add 都新建一把锁，谁也挡不住谁",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": ["        with self._lock:", "            self._total += amount"],
+          "replace": ["        with Lock():", "            self._total += amount"]
+        }
+      ],
+      "fails": ["两个线程交错更新用量时，两笔增量都进入总数。"]
+    },
+    {
+      "shortcut": "run_cpu 用线程池冒充进程池",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "    with ProcessPoolExecutor(max_workers=max_workers, mp_context=get_context(\"spawn\")) as pool:",
+          "replace": "    with ThreadPoolExecutor(max_workers=max_workers) as pool:"
+        }
+      ],
+      "fails": [
+        "计算任务用 spawn 在调用进程以外执行。",
+        "进程池能用满、也不超过工作进程上限，并按原顺序保留每项成功或失败。",
+        "进程池返回前结束这批任务的工作进程。",
+        "工作进程意外退出时，run_cpu 抛出 BrokenProcessPool，不把它记成每一项的失败。"
+      ]
+    },
+    {
+      "shortcut": "不指定启动方式，用平台默认值",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "max_workers=max_workers, mp_context=get_context(\"spawn\")",
+          "replace": "max_workers=max_workers"
+        }
+      ],
+      "fails": ["计算任务用 spawn 在调用进程以外执行。"]
+    },
+    {
+      "shortcut": "上限写死，不看 max_workers",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "max_workers=max_workers, mp_context=get_context(\"spawn\")",
+          "replace": "max_workers=4, mp_context=get_context(\"spawn\")"
+        }
+      ],
+      "fails": ["进程池能用满、也不超过工作进程上限，并按原顺序保留每项成功或失败。"]
+    },
+    {
+      "shortcut": "只开一个工作进程，逐项执行冒充并行",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "max_workers=max_workers, mp_context=get_context(\"spawn\")",
+          "replace": "max_workers=1, mp_context=get_context(\"spawn\")"
+        }
+      ],
+      "fails": ["进程池能用满、也不超过工作进程上限，并按原顺序保留每项成功或失败。"]
+    },
+    {
+      "shortcut": "按完成先后放结果，不按输入顺序",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "    futures = [pool.submit(work, item) for item in items]\n",
+          "replace": "    from concurrent.futures import as_completed\n\n    futures = list(as_completed([pool.submit(work, item) for item in items]))\n"
+        }
+      ],
+      "fails": ["线程任务按原输入顺序返回，重复输入各有一条结果。"]
+    },
+    {
+      "shortcut": "相同的输入只执行一次，重用上次的结果",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "    futures = [pool.submit(work, item) for item in items]\n",
+          "replace": "    seen: dict = {}\n    futures = [\n        seen[repr(item)]\n        if repr(item) in seen\n        else seen.setdefault(repr(item), pool.submit(work, item))\n        for item in items\n    ]\n"
+        }
+      ],
+      "fails": ["线程任务按原输入顺序返回，重复输入各有一条结果。"]
+    },
+    {
+      "shortcut": "忽略传进来的 lock，自己新建一把",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "        self._lock = lock if lock is not None else Lock()",
+          "replace": "        self._lock = Lock()"
+        }
+      ],
+      "fails": ["两个线程交错更新用量时，两笔增量都进入总数。"]
+    },
+    {
+      "shortcut": "run_io 也用进程池，等待任务要打包传给别的进程",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "    with ThreadPoolExecutor(max_workers=max_workers) as pool:",
+          "replace": "    with ProcessPoolExecutor(max_workers=max_workers, mp_context=get_context(\"spawn\")) as pool:"
+        }
+      ],
+      "fails": ["两个 I/O 任务能同时在等待。"]
+    }
+  ]
+}

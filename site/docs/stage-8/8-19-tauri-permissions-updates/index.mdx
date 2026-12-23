@@ -2,210 +2,635 @@
 lesson: '8.19'
 language: rust
 goals:
-  - 说清应用注册的插件怎样通过能力配置对本地窗口开放命令
-  - 写出只接受本机更新源、只提示更高稳定版的 Rust 规则
-  - 判断更新清单、包签名和 macOS 安装映像各自解决什么问题
-  - 判断回退应用时哪些本地数据需要单独处理
+  - 用能力文件和作用域给每个窗口只开放它需要的命令和文件
+  - 把页面、链接、命令行参数都当成外来输入，在 Rust 里核对后再使用
+  - 说清更新清单、更新签名和系统代码签名各自防什么
+  - 写出能报告进度、拒绝假包、失败可重试、新版打不开会退回的更新流程
 prerequisites:
+  - '5.17'
   - '8.18'
 ---
 
 ## 为什么需要
 
-差旅制度 8.18 已经能从桌面窗口读取。到了交付环节，另一台 Mac 需要一个能打开的安装映像。同事还希望点一下就能看到系统提示，应用新版来了也能知道。窗口如果只要弹提示，应用就只给它弹提示的权限。更新如果只要预检，应用就只读清单、下载和验签。
+[8.18](/stage-8/8-18-tauri-commands/) 的窗口已经能读制度，但只在自己的电脑上跑。发给同事以后，情况就不同了：
 
-本课的实验有两个应用版本。应用 `1.0.0` 显示差旅制度 `travel/expense-policy` v1，每晚 500 元；应用 `1.1.0` 显示该文档 v2，每晚 650 元。**应用版本描述可执行包，制度版本描述知识文档**。这里只用两份固定值观察应用间的变化，无需加载真实公司文档。
+- 笔记里粘贴了一段带脚本的网页，这段脚本和你的页面一样，能调用页面能调的所有命令。
+- 有人发来一个链接 `travel-notes://open/../../secret`，点一下就把内容送进了你的程序。
+- 你修好了一个错误，两百个同事还在用旧版。你让程序自己下载新版来替换自己，这个能力如果被别人利用，等于在每台电脑上装任何东西。
 
-先在项目根目录执行 `pnpm lesson demo 8.19`。终端演示无需桌面依赖：
+这节课给「差旅笔记」补上这三处防线，然后在本机把发布、更新、安装、重启和退回完整走一遍。先看成品：
 
-```text title="Rust 演示"
-第一幕 · 更新源
-127.0.0.1:44391 -> http://127.0.0.1:44391
-0.0.0.0:44391 -> 拒绝
-第二幕 · 稳定通道
-1.0.0 -> 1.1.0: 提供更新
-1.0.0 -> 1.1.0-rc.1: 保持当前版本
-1.0.0 -> 0.9.0: 保持当前版本
+```bash
+pnpm lesson demo 8.19
 ```
 
-后面 8.20 会把多种本地工作台操作接进 Tauri。同样可以从每个窗口真正要做的事推导它的权限。
+保存一篇笔记，右边的「只读查看」窗口会跟着显示。把名称改成 `../trip` 再保存，会看到「名称只能用小写字母、数字和连字符」。点「检查更新」会提示查不到，因为配置里的更新地址是假的，真正的更新在后面的实验里做。
+
+编译结果接近 1 GB 一份，和 [8.18](/stage-8/8-18-tauri-commands/) 一样分在三处。学完可以删掉：`workspace/8.19/target`，以及 `lessons/stage-8/8-19-tauri-permissions-updates` 下面的 `target`、`solution/target`。
 
 ## 原理
 
-### 插件注册之后，谁可以用哪条命令？
+### 能力文件回答：哪个窗口能调什么
 
-8.18 的 `invoke` 会把 WebView 请求发给 Rust 进程。加入 Dialog 插件后，Rust 多了消息框和文件选择框等命令。**注册插件提供命令，能力配置决定本地页面能调用哪些命令**。可以把它类比成服务端注册路由再加权限校验：只从 React 里隐藏一个按钮，服务端路由依然存在。
+8.18 用过能力文件，这里看完整的规则。一份能力文件有三部分：`windows` 写对哪些窗口生效，`permissions` 写放行什么，`remote` 写要不要对外部网页生效，不写就只认应用自带的页面。没有任何文件提到的窗口，什么都调不了。
+
+权限有三种写法：
+
+| 写法 | 含义 |
+| --- | --- |
+| `fs:allow-read-text-file` | 放行一条命令。`deny-` 开头的是禁止，两者冲突时禁止优先 |
+| `core:default` | 插件作者打包好的一组权限，用之前先看它包含什么 |
+| `{ "identifier": …, "allow": […], "deny": […] }` | 放行一条命令，并用作用域限定路径或网址 |
+
+作用域是最容易漏的一层。示例依次试了八种配置，用的是 Tauri 自己的权限检查，不开窗口：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/lab/src/main.rs" region="command-only"
+```
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/lab/src/main.rs" region="scoped"
+```
+
+```bash
+cd lessons/stage-8/8-19-tauri-permissions-updates/examples/lab
+cargo run --locked --quiet
+```
+
+```text title="运行输出（前三种）"
+一、没有能力文件
+notes/trip.txt：拒绝 "fs.read_text_file not allowed. …
+
+二、只放行命令，没有写作用域
+notes/trip.txt：拒绝 "forbidden path: <临时目录>/permission-lab/notes/trip.txt, maybe it is not allowed on the scope for `allow-read-text-file` permission in your capability file"
+
+三、放行 notes 里的 .txt，但 deny 了 salary.txt
+notes/trip.txt：成功 住宿 620 元
+notes/salary.txt：拒绝 "forbidden path: <临时目录>/permission-lab/notes/salary.txt"
+plan.txt：拒绝 "forbidden path: <临时目录>/permission-lab/plan.txt, maybe it is not allowed on the scope for `allow-read-text-file` permission in your capability file"
+```
+
+看错误就知道卡在哪一层：`not allowed` 是命令没放行，`forbidden path` 是命令放行了、路径不在作用域里。`*` 只匹配一层，`notes/*.txt` 不包含子目录，`**` 才包含所有层级。`$APPDATA` 这类变量由 Tauri 换成各平台的真实目录，不要写死 `/Users/…`。
 
 <Figure
-  name="stage-8/8-19-tauri-permissions-updates/dialog-capability"
-  caption="同一个 Dialog 插件，分别授权不同命令"
-  alt="本地 main 窗口的调用先匹配 Tauri 能力配置。显示消息有 dialog:allow-message，调用进入系统消息框；文件选择缺少权限，调用被拒绝。"
+  name="stage-8/8-19-tauri-permissions-updates/capability-match"
+  alt="流程图：读取文件前依次问四个问题。页面来自哪里，外部网页被拒绝；哪几份能力文件列出了这个窗口，没有配置的窗口被拒绝；其中有没有放行这条命令，只给了事件权限的窗口被拒绝；路径在不在作用域里，deny 命中就拒绝，salary.txt 和 update.json 得到 forbidden path。四问都通过才读取文件。"
+  caption="图 1　前两问看窗口，后两问看命令和路径"
 />
 
-`main.json` 中的 `windows` 匹配窗口标签，`permissions` 列出允许的命令。本课的页面可以读应用内固定制度摘要、发起本地验证、弹系统消息框。文件选择、保存和 updater 的前端命令没有授权。多个能力配置如果同时匹配同一窗口，窗口会获得它们合在一起的访问权限。这里在 `tauri.conf.json` 的 `app.security.capabilities` 显式只引用 `main`。命令注册和 Rust 自身的业务检查仍要各自做好。参见 [Tauri 能力配置](https://v2.tauri.app/security/capabilities/)。
+第四到第六种配置各说明一条规则：
 
-两个应用命令由 `build.rs` 的 `AppManifest` 生成权限标识符，再用 `invoke_handler` 接入 IPC。Dialog 已提供自己的权限。前端沿用无打包器页面，直接走和 Dialog JavaScript 包同样的 IPC 调用；业务项目可以用该包导出的 `message()`。
-
-```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src-tauri/build.rs" lines="1-5"
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/lab/src/main.rs" region="everyone"
 ```
 
-```js file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/web/app.js" lines="20-27"
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/lab/src/main.rs" region="own-command"
 ```
 
-### 更新先问版本，再验下载内容
+```text title="运行输出（四到六）"
+四、又来一份能力文件，窗口写成 *
+plan.txt：成功 别的文件
+notes/salary.txt：拒绝 "forbidden path: <临时目录>/permission-lab/notes/salary.txt"
 
-**更新清单**类似一个发布 API 的响应。客户端用其中的 `version` 比较正在运行的应用版本，用 `url` 找到待下载的包，用 `signature` 验证包。实验切换不同的应答，应用始终访问同一个回环地址上的两个固定路径。
+五、自己的命令读同一个文件
+成功 "工资"
 
-```python file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/release_lab.py" region="manifest"
+六、同一个窗口跳到了外部网页
+拒绝 "read_note not allowed on window \"scoped\", webview \"scoped\", URL: https://example.com/
+
+allowed on: [windows: \"*\", URL: local]
+
+referenced by: capability: everyone, permission: allow-read-note"
 ```
 
-**包签名**由发布侧用私钥生成，客户端用预先配置的公钥验证。它验证下载内容来自持有对应私钥的一方并保持完整。这里还开启 `requireSignedVersion`，要求签名绑定的应用版本与清单一致。拿到清单、比较出版本更高、下载完成，分别只是进度，验签成功才表示验证完成。包签名和 Apple 的应用代码签名、公证是各自独立的检查。
+- **多份能力文件相加。** 新加的一份把窗口写成 `*`，`scoped` 窗口就多了整个目录的读取权限。单独看每个文件都没有问题，合起来才出错。`deny` 不受影响，写在哪份文件里都有效。
+- **作用域只管插件的命令。** 你自己写的命令直接用 `std::fs`，`deny` 的文件照样读得到。自己的命令要自己核对路径。写入也一样：本课的 `save_note` 能覆盖 `salary.txt`，因为 `deny` 只拦插件的读取命令，名称核对也没有把它排除在外。要连写入一起禁止，得在 `save_note` 里加判断。
+- **外部网页默认没有权限。** 窗口即使被带到别的网站，那边的脚本也调不了你的命令。
 
-```python file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/release_lab.py" region="overlay"
+最后两种配置是按平台区分，和禁止自己写的命令：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/lab/src/main.rs" region="platforms"
 ```
 
-普通启动只注册 Dialog。打包脚本把 `plugins.updater` 写入本次构建的配置，应用读取到这段配置才注册 Updater。实验更新的 HTTP 请求限制在 `127.0.0.1`。脚本用端口 0 让系统分配一个实际监听端口，然后才将分配好的端口交给客户端。客户端拒绝其他地址，只收同源固定路径的包，并禁用网络代理和重定向。实际分发应按平台要求完成代码签名与公证，并用 HTTPS 更新源。本课两把实验用钥匙随临时目录清理，留存的 DMG 内只有验签用公钥。参见 [Tauri Updater](https://v2.tauri.app/plugin/updater/) 和 [macOS DMG](https://v2.tauri.app/distribute/dmg/)。
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/lab/src/main.rs" region="deny"
+```
 
-### 保持当前版本和回退是两件事
+```text title="运行输出（七和八）"
+七、只在手机上生效的能力文件
+notes/trip.txt：拒绝 "fs.read_text_file not allowed on window \"phone\", webview \"phone\", URL: local
 
-`1.0.0` 下载失败时仍运行 **原来的**应用，这个现象叫保持当前版本。假如团队已装了 `1.1.0`，制度摘要显示每晚 650 元，再把清单指回 `1.0.0`，本课的稳定版规则会直接跳过。生产中可发布一个经过验证的更高修复版本，例如 `1.1.1`，让它恢复旧的业务行为。
+allowed on: [windows: \"command-only\", URL: local], [windows: \"scoped\", URL: local]
 
-旧应用也可能读不懂新应用已写入的数据。比如新版把住宿上限存成了「地点 → 金额」映射，旧版只接受一个数字。恢复旧二进制之前要验证数据兼容或恢复经过验证的备份，再决定是否回退。本课的制度摘要来自固定值，更新实验只到 `download()`，应用包和用户数据在验证链中均未被替换。
+referenced by: capability: command-only, permission: allow-read-text-file || capability: scoped, permission: allow-read-text-file"
+
+八、在 guest 的能力文件里禁止 read_note
+拒绝 "read_note explicitly denied on origin local
+
+referenced by: capability: guest, permission: deny-read-note"
+拒绝 "read_note explicitly denied on origin local
+
+referenced by: capability: guest, permission: deny-read-note"
+```
+
+- **`platforms` 写在哪些平台生效。** 可选 `macOS`、`windows`、`linux`、`iOS`、`android`，不写就是全部。扫码、快捷键这类只有部分平台才有的插件，放进单独一份文件，别的平台不会多出权限。
+- **`deny-` 对所有窗口生效。** 第八种的两行分别来自 `guest` 和 `scoped`。禁止写在 `guest` 的文件里，`scoped` 原本能用的 `read_note` 也被拒绝了。只想让某个窗口用不了，不给它放行就够，`deny-` 留给「任何窗口都不许调」的命令。
+
+### 页面和链接都是外来输入
+
+写 React 时会在提交前检查表单，那是为了让用户早点看到提示。能调用 `invoke` 的不只有你的表单：页面里被注入的脚本、开发者工具的控制台，都能绕过表单直接发请求。服务端不会因为前端检查过就相信参数，Rust 这一侧也一样。
+
+<Figure
+  name="stage-8/8-19-tauri-permissions-updates/trust-boundary"
+  alt="三列结构图。左列不可信：页面送来名称和正文，链接和第二次启动送来 travel-notes 网址，更新服务送来清单和更新包。中列 Rust 核对：NoteName 加大小检查；协议、动作、名称，不认识的直接忽略；版本加签名，公钥编译在应用里。右列是要保护的东西：notes 目录、页面要打开哪篇、程序文件。"
+  caption="图 2　三个入口送来的东西，都先经过中间一列"
+/>
+
+核对过的名称用一个新类型装起来，叫 `NoteName`。里面的字段是私有的，唯一的来源是 `NoteName::parse`。函数参数写成 `&NoteName`，编译器就能保证没核对过的字符串传不进来，不用在每处重复检查。校验的写法也有讲究：列出允许的字符，比列出禁止的安全。只禁止 `..` 和 `/`，会漏掉 Windows 的 `\` 和 `C:`。
+
+**链接**让浏览器或邮件里的一次点击打开应用，系统按协议名（这里是 `travel-notes`）找到程序。任何网页都能写这样的链接，用户点之前不会细看。所以链接只用来表达「打开哪一篇」，核对名称后交给页面，不能直接触发删除、发送这类动作。
+
+链接还有一个时间上的坑：应用没开着时，点链接会先启动程序，链接内容到达时页面还没有加载，这时发事件没人听见。做法是把名称存在 `State` 里，事件只当作提醒，页面准备好以后主动来取。
+
+**单实例**解决另一个问题：Windows 和 Linux 上，点链接是「带着参数再启动一次程序」。不处理的话会开出第二个窗口，两个进程同时写同一批文件。单实例插件让第二个进程把参数交给第一个，然后退出：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/main.rs" region="plugins"
+```
+
+其他常用的系统能力都做成了插件，加的时候照同一个问题走：哪个窗口需要、需要哪一条命令。
+
+| 需要 | 插件 | 只要基本功能时放行 |
+| --- | --- | --- |
+| 选文件、确认框 | `dialog` | `dialog:allow-open`、`dialog:allow-ask` |
+| 系统通知 | `notification` | `notification:allow-notify` |
+| 开机启动 | `autostart` | `autostart:allow-enable`、`autostart:allow-disable` |
+| 全局快捷键 | `global-shortcut` | `global-shortcut:allow-register` |
+| 菜单栏图标 | `tauri` 的 `tray-icon` 特性 | 在 Rust 里创建就不用放行 |
+
+如果动作由 Rust 发起，页面就一条权限都不用给。选文件是个好例子：让 Rust 弹出选择框、自己读内容，页面只拿到文字，比放行「打开选择框」加「读任意文件」安全得多。
+
+### CSP 拦住没打算运行的脚本
+
+能力文件管「调用命令」，CSP 管「页面能运行谁的脚本、能连到哪里」。[1.8](/stage-1/1-8-incremental-markdown/) 讲过渲染模型输出要防注入，桌面应用里后果更重，因为注入的脚本能调用本机的命令。
+
+CSP 写在 `tauri.conf.json` 的 `app.security.csp`，默认是 `null`，也就是没有限制。本课用这一条：
+
+```text title="CSP"
+default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; form-action 'none'
+```
+
+先全部禁止，再放行自带的脚本和样式。图片、框架、字体没有单独写，就按 `default-src` 全部禁止，`new Image().src = 'https://…?' + 笔记` 也发不出去。`form-action` 是例外，它不看 `default-src`，不写的话，注入的表单可以把内容提交到外部网站。`connect-src` 只留 `invoke` 要用的两个地址，页面就没法用 `fetch` 把笔记发到外面。漏了 `ipc:`，`invoke` 会退回较慢的备用通道，控制台有警告。不要为了省事写 `'unsafe-inline'`，它放行的正是注入最常用的内联脚本。
+
+CSP 还有一处管不到：页面自己跳走。脚本执行 `location.href = 'https://…?' + 笔记`，窗口会打开那个网站，内容跟着网址一起出去。跳过去以后那边调不了你的命令，但数据已经泄露。要拦住它，在插件的 `Builder` 上用 `on_navigation` 只允许自带页面的地址。本课没有加这一步，第一道防线仍然是不让外来脚本运行。
+
+### 更新的三道核对
+
+更新由 `tauri-plugin-updater` 完成。它先取一份清单，再按清单下载：
+
+```js file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/release-lab.mjs" region="feed"
+```
+
+这是后面实验用的更新服务。`/latest.json` 返回清单，写明版本号、更新说明，以及每个平台的下载地址和签名。真实项目里它就是放在对象存储上的一个静态文件。
+
+清单本身没有签名，谁控制了服务器就能改它。真正可靠的是**签名**：发布时用私钥对更新包签名，公钥编译在应用里，下载完成后插件用公钥核对。包被改过一个字节，或者用别的密钥签名，都通不过。
+
+还剩一个漏洞。攻击者拿不到私钥，但能拿到你以前发布的 1.0.0，签名是真的。他在清单里写版本 1.3.0，指向 1.0.0 的包，用户就被「更新」回有漏洞的旧版。所以签名工具会把版本号一起签进去，插件核对签名时再和清单比较，不一致就拒绝。
+
+可是较早的签名工具不写版本号，那些旧包的签名仍然有效。遇到没有版本号的签名，插件默认放行，攻击者专挑这样的旧包就行。把配置里的 `requireSignedVersion` 打开，没有版本号的也一律拒绝。
+
+**版本比较**也要自己定规则。默认只要更高就算更新，`1.2.0-beta.1` 也会推给所有人。本课只提示稳定版。
+
+三道核对拦的是假包，拦不住**不给包**。服务器收下请求却不回答，或者每隔几秒才发一个字节，下载就一直不结束。这时状态停在「安装中」，用户再点只会看到「正在安装更新」，直到重启应用。所以每一段等待都要有上限：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/lib.rs" region="limits"
+```
+
+`idle` 和 `download` 缺一不可。只看有没有动静，一字节一字节地发就能拖到天亮；只看总时长，断线以后要白等半小时。`package` 防的是另一种情况：插件把整个包放在内存里，签名要等下载完才能核对，在那之前服务器想发多少就发多少。超过任何一个上限就放弃这次下载，更新留着，用户可以再试。
+
+除此之外，系统还有自己的**代码签名**，它回答的是另一个问题：这个安装包来自哪个开发者。两者不能互相代替：
+
+| | 更新签名 | 系统代码签名 |
+| --- | --- | --- |
+| 谁来核对 | 你的应用 | 操作系统 |
+| 什么时候 | 安装更新之前 | 用户第一次打开时 |
+| 密钥从哪来 | 自己生成，免费 | 向苹果或证书机构申请 |
+| 没有会怎样 | 插件拒绝安装 | 系统警告，用户可能打不开 |
+
+### 替换程序和退回
+
+签名通过以后，才轮到最危险的一步：用新程序换掉正在运行的自己。三个平台做法不同：
+
+- **macOS**：把新的 `.app` 解到临时目录，再和旧的对调。运行中的旧版不受影响，重启后才是新版。
+- **Linux 的 AppImage**：替换单个文件，同样要重启。
+- **Windows**：运行中的文件不能覆盖，插件会启动安装程序，然后**退出你的应用**。用户有没保存的内容，要在安装之前处理。
+
+所以「安装」和「重启」分成两个按钮，由用户决定什么时候重启。Windows 上没有第二个按钮的机会，要在点「安装更新」之前就提醒用户保存。
+
+<Figure
+  name="stage-8/8-19-tauri-permissions-updates/update-chain"
+  alt="流程图：检查、下载、核对签名、留下旧版（只有 macOS）、替换程序、重启六步。检查失败返回 check_failed；断线或太慢返回 download_failed，可以重试；签名不对或包大得离谱返回 untrusted，丢弃内容；留下旧版和替换程序失败都返回 install_failed，旧程序还在原处；重启后新版打不开，macOS 上第三次启动换回旧版。"
+  caption="图 3　前五步失败，用户用的都还是旧版；只有 macOS 留下了旧版"
+/>
+
+最后一种失败最麻烦：包是真的，也装好了，但新版一打开就白屏。用户连「检查更新」的按钮都点不到，你再发布修复版也没用。办法是让新版自己证明能用：安装前记下要观察的版本，每次启动把次数加一，页面加载完、能调通命令后调用 `confirm_started` 清掉记录。两次启动都没有确认，第三次就换回留下的旧版。
+
+换回这一步依赖平台，本课只实现了 macOS：
+
+| 平台 | 安装前留下旧版 | 两次没有确认以后 |
+| --- | --- | --- |
+| macOS 的 `.app` | 复制到应用数据目录 | 第三次启动换回旧版，自动重启 |
+| Windows、Linux | 没有做 | 换不回去，照常打开坏版本 |
+
+在 Windows 和 Linux 上，启动记录仍然有用：坏版本会被记下来，不再提示。只要「检查更新」还点得动，用户就能装上你后来发布的更高版本；连它也点不动时，只能重新下载安装包，所以下载页上要一直留着上一个稳定版。要补上退回，Linux 的 AppImage 是单个文件，照 macOS 的办法先复制、再改名；Windows 要留下旧版的安装程序，退回时重新运行它。写法是给 `InstallSite` 加一个实现，再在 `main.rs` 里选用它。
+
+<Figure
+  name="stage-8/8-19-tauri-permissions-updates/start-guard"
+  alt="状态图：装好 1.2.0 时次数为 0，第一次启动变成 1，第二次启动变成 2。任何一次启动里页面确认可用，就清掉记录，不再计数。两次都没有确认，第三次启动换回 1.1.0，不开窗口，之后 1.1.0 继续工作，1.2.0 不再提示。这套换回只在 macOS 上实现了。"
+  caption="图 4　只有页面真的跑起来，新版才算站稳。换回旧版只在 macOS 上有效"
+/>
+
+退回只换程序，不换数据。新版如果把笔记改成了旧版读不懂的格式，退回以后一样打不开。所以改动数据格式的版本，至少要保证上一版还能读，确认稳定后再去掉旧字段，和 [3.12](/stage-3/3-12-database-migrations/) 的数据库迁移是同一个道理。
 
 ## 动手写
 
-先在项目根目录执行 `pnpm lesson start 8.19`。下面文件路径都相对 `workspace/8.19`。在项目根运行 `pnpm lesson test 8.19` 查看进度，起始 **2 / 7**。终端判题只编译根目录的 Rust crate，和桌面的 `src-tauri/Cargo.toml` 是两个入口。
+<Command step={1} title="开始练习" command="pnpm lesson start 8.19" />
 
-### 第 1 步：约束更新源并只开放消息框
+下面的路径都相对 `workspace/8.19`。
 
-在 `src/lib.rs` 顶部，把 `SocketAddr` 的导入改为 `use std::net::{Ipv4Addr, SocketAddr};`。替换 `release_base` 函数。对 `SocketAddr` 匹配时，`V4` 分支还能用守卫判断地址和端口。这里端口 0 对监听者有意义，客户端需要服务最终拿到的非零端口。
+| 文件 | 说明 |
+| --- | --- |
+| `capabilities/`、`tauri.conf.json` | 第一步：权限和 CSP |
+| `src/notes.rs`、`src/links.rs` | 第二步：保存笔记、核对链接 |
+| `src/update.rs` | 第三步：检查、下载、安装 |
+| `src/guard.rs` | 第四步：启动记录和退回，读写文件的部分已写好 |
+| `src/site.rs` | 已写好：替换 `.app`、留下旧版、换回旧版 |
+| `src/lib.rs`、`src/main.rs` | 已写好：装配插件、单实例、链接 |
+| `src/lab.rs` | 已写好：更新实验用，替人点按钮 |
 
-```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/steps/step1/src/lib.rs" region="source"
+页面和六个命令的登记都已经接好，命令体是占位的，会返回「还没有实现」。
+
+### 第一步：收紧权限
+
+打开 `capabilities/main.json`，现在的内容是「先全部放开」：窗口是 `*`，能读写整个应用数据目录，还能直接调用更新插件。换成只给主窗口的版本：
+
+```json file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/capabilities/main.json" lines="1-24"
 ```
 
-用下列内容替换 `src-tauri/capabilities/main.json`。源码里的 `tauri_plugin_dialog::init()` 已注册插件，只修改允许调用的权限。
+再新建 `capabilities/viewer.json`：
 
-```json file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/steps/step1/src-tauri/capabilities/main.json" lines="1-6"
+```json file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/capabilities/viewer.json" lines="1-14"
 ```
 
-在仓库根运行 `pnpm lesson test 8.19`，此时 **4 / 7**。本机具备 Tauri 桌面编译环境时，可从仓库根执行 `cargo run --locked --manifest-path workspace/8.19/src-tauri/Cargo.toml`。打开窗口后点「显示系统提示」会调用系统消息框。点「检查文件选择权限」，状态显示权限拒绝。更新预检由第 2 步的打包脚本启用。关掉窗口后再改下一步。
+- `updater:default` 去掉了。它允许页面直接检查、下载和安装，会绕过下面写的所有规则。更新只走自己的两个命令。
+- `fs` 只给了读。写入必须经过 `save_note`，由 Rust 核对。
+- `$APPDATA/notes` 这一条给 `read_dir` 用，列出目录里有哪些笔记。
 
-### 第 2 步：只提示较新的稳定版并生成 DMG
+`tauri.conf.json` 的 `app.security` 换成下面这段。能力文件列在 `capabilities` 里才会生效：
 
-在 `src/lib.rs` 替换 `offer_release`；`semver::Version` 已导入。用 `pre.is_empty()` 判断候选版是不是稳定版，`cmp_precedence()` 比较语义版本优先级，忽略 `+` 后的构建元数据。两个条件都满足才提供更新。
-
-```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/lib.rs" region="offer"
+```json file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/tauri.conf.json" lines="13-16"
 ```
 
-再次替换 `src-tauri/capabilities/main.json`，增加 `allow-verify-update`。Rust 的 `verify_update` 命令从启动状态拿实验地址。前端只能发起验证，无需提供源地址。
+这个列表不能留空。空列表的意思不是「都不生效」，而是 `capabilities` 目录里的文件**全部**生效，以后随手放一份实验用的文件进去，就多出一份权限。
 
-```json file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src-tauri/capabilities/main.json" lines="1-6"
+最后在 `plugins.updater` 里加一行 `"requireSignedVersion": true`，第三步会用到。
+
+<Command step={2} title="运行判题" command="pnpm lesson test 8.19" />
+
+满足 **3 条**。如果某个文件读不到，先看实际收到的是 `not allowed` 还是 `forbidden path`。权限名拼错、JSON 多了逗号时编译就过不去，说明里有 Tauri 的原文，拼错的名字后面还会提示接近的写法。这是 `build.rs` 里的 `check` 做的，它把配置的错误转成 `src/lib.rs` 的编译错误。
+
+### 第二步：核对页面和链接送来的内容
+
+`src/notes.rs` 的 `use` 换成：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/notes.rs" lines="1-7"
 ```
 
-`src-tauri/src/main.rs` 已接好原生验证流程。它调用本课刚写完的两个函数。先 `check()` 验证是否有可提示的候选版，再用 `download()` 读取并校验包。检查和下载错误分别从对应的步骤返回给调用者。
+实现 `NoteName` 和 `save_note`：
 
-```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src-tauri/src/main.rs" region="verify"
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/notes.rs" region="name"
 ```
 
-在项目根再次运行 `pnpm lesson test 8.19`，此时 **7 / 7**。然后用装有 Xcode 命令行工具、Rust、Node.js、npm 和 Python 3 的 Mac 执行：
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/notes.rs" region="save-note"
+```
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/notes.rs" region="write"
+```
+
+`valid.then(…)` 在 `valid` 为真时返回 `Some`，否则返回 `None`。`text.len()` 数的是字节，一个汉字占 3 个，和文件大小的单位一致。`device` 排除的是 `con`、`nul` 这些名字，Windows 把它们留给设备，`con.txt` 也打不开。
+
+`write` 先写临时文件再改名。改名是一步完成的，查看窗口读到的要么是旧内容，要么是新内容。临时文件每篇只有一个，两次保存同时写它，内容会混在一起，后改名的那次还会找不到文件，所以用 `WRITING` 让它们排队。拿着这把锁的代码在 `spawn_blocking` 里，排队时等的是专门用来等的线程。判题只查写盘不在主线程上；只写 `async`、直接在里面调用 `write`，会占住运行异步任务的线程，判题查不出来，自己留意。
+
+`src/links.rs` 的第三行 `use` 换成 `use tauri::{AppHandle, Emitter, Manager, Runtime, State, Url};`，再实现这两段：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/links.rs" region="parse"
+```
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/links.rs" region="open"
+```
+
+`open` 收到的是命令行参数，第一个通常是程序自己的路径，所以要在里面找第一个认识的链接。事件的内容是 `()`：它只提醒页面来取。8.18 讲过，页面直接用 `listen` 时，`emit_to` 发给别的窗口的事件也听得到，所以名称不放在事件里，只有 `take_requested_note` 这一个出口，`take()` 取走以后就空了，同一个链接不会打开两次。
+
+再判一次，满足 **6 条**。
+
+### 第三步：检查、下载、安装
+
+`src/update.rs` 顶部换成：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/update.rs" lines="1-13"
+```
+
+更新分几步走，用一个枚举记住现在到了哪一步，替换占位的 `Updates`：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/update.rs" region="state"
+```
+
+`Update` 很大，枚举的每个值都会按最大的成员占空间，用 `Box` 放到堆上，其他两个状态就不用陪着占地方。接着是版本规则和检查：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/update.rs" region="newer"
+```
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/update.rs" region="check"
+```
+
+`cmp_precedence` 按语义化版本比较高低，会忽略 `+` 后面的构建信息。`src/lib.rs` 已经把 `is_newer_stable` 交给了插件，插件认为没有更新时返回 `None`。加锁放在 `check().await` 之后，8.18 讲过原因。`timeout` 管查更新的总时长。`read_timeout` 设在 HTTP 客户端上，查到的 `Update` 会一直带着这个客户端，后面的下载也受它约束。
+
+安装命令只管状态的进出：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/update.rs" region="install"
+```
+
+`mem::replace` 在一次加锁里完成「看现在是什么」和「改成安装中」。分成两次加锁，两次点击就可能都看到 `Found`。真正的工作在这里：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/update.rs" region="replace"
+```
+
+`ready.timeout` 管下载的总时长。插件没有提供大小上限，也不能在进度回调里喊停，所以用 `tokio::select!` 让两件事同时等：下载完成，或者回调发现超过了上限。它和 `Promise.race` 相似，区别是输掉的那个会被直接丢弃，下载随之中断。清单里的 `total` 由服务器填写，不能拿来判断大小，要数实际收到的字节。
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/update.rs" region="refused"
+```
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/update.rs" region="swap"
+```
+
+`download` 在返回之前已经核对过签名，`Ok` 里的字节可以信任。`refused` 把错误分成两类：网络问题可以重试，签名问题重试也没用。`swap` 复制整个 `.app`，要放进 `spawn_blocking`。
+
+再判一次，满足 **11 条**。
+
+### 第四步：新版打不开就退回
+
+最后写 `src/guard.rs` 里的四个函数：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/guard.rs" region="decide"
+```
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/guard.rs" region="settle"
+```
+
+写完可以删掉文件里的几处 `#[allow(dead_code)]`。它们是给没写完的起始代码用的。
+
+- 次数在启动的最开始写进文件，早于打开窗口。放在页面加载以后再写，白屏的那次就记不上。
+- 版本对不上，说明上次安装没有做完，运行的还是旧版，清掉记录就好。
+- 退回时记下 `rejected`，否则旧版一启动又会提示同一个坏版本。
+
+`src/main.rs` 里的小插件负责调用它。插件的 `setup` 早于窗口创建，要退回时用户看不到白屏。Windows 和 Linux 走到 `restore` 会得到错误，打印一行提示后继续打开现在的版本：
+
+```rust file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/solution/src/main.rs" region="start-guard"
+```
+
+再判一次，满足 **12 条**。
+
+### 在本机发布三个版本
+
+判题用替身代替了「替换程序」这一步。下面的实验不用替身：打出三个版本的安装包，起一个本机更新服务，把真正的 `.app` 从 1.0.0 更新到 1.1.0，再发布一个坏的 1.2.0 看它退回。只支持 macOS，在仓库根目录运行：
 
 ```bash
-python3 lessons/stage-8/8-19-tauri-permissions-updates/examples/release_lab.py workspace/8.19
+node lessons/stage-8/8-19-tauri-permissions-updates/examples/release-lab.mjs workspace/8.19
 ```
 
-脚本调用 Tauri CLI 构建两份本机架构的 `.app`。它将 `1.1.0` 打成待验证的应用归档，用 macOS 磁盘映像工具将 `1.0.0` 放进用于首次安装的 DMG。第一次执行可能需要下载依赖。脚本检查磁盘映像，并打印留在临时目录中的 DMG 路径；加 `--interactive` 可接着从临时应用包打开实验窗口，点「验证本地更新包」，看到当前制度依然为 v1。实验签名材料、更新归档、默认构建产物和 DMG 都写入临时目录。构建时也可能在工程的 `src-tauri/gen/schemas/` 和 `src-tauri/permissions/autogenerated/` 下生成 Git 忽略的文件。
+第一次要编译完整的窗口依赖，约需几分钟。命令行工具 `@tauri-apps/cli` 由 `npm exec` 临时取用，不会装到全局。密钥、更新服务和装好的应用都在临时目录里，结束时一起删掉。窗口不会显示出来，`src/lab.rs` 替你点「检查更新」和「安装更新」。
 
-默认流程中的三次原生探针结果如下：
+打包时覆盖了几项配置：
 
-```text title="macOS 更新预检"
-较新稳定版 → 1.1.0 已通过签名验证，当前应用未替换
-包内容与签名不匹配 → 更新拒绝：The signature verification failed
-已经运行相同版本 → 没有更高的稳定版本
+```js file="../../../../lessons/stage-8/8-19-tauri-permissions-updates/examples/release-lab.mjs" region="overlay"
 ```
+
+`createUpdaterArtifacts` 让打包命令多产出一个 `.app.tar.gz` 和同名的 `.sig`，后者的内容就是清单里的 `signature`。`dangerousInsecureTransportProtocol` 允许用 `http`，只能出现在这种实验里，不要抄进自己的 `tauri.conf.json`，判题会查。
+
+```text title="运行输出（一到四）"
+一、更新包在路上被改了一个字节
+启动 1.0.0
+  页面已确认可用
+  可以更新到 1.1.0：可以打开链接里的笔记
+  更新包没有通过签名核对，已经丢弃。
+  退出
+
+二、拿 1.0.0 的包冒充 1.3.0
+启动 1.0.0
+  页面已确认可用
+  可以更新到 1.3.0：可以打开链接里的笔记
+  更新包没有通过签名核对，已经丢弃。
+  退出
+
+三、正常发布 1.1.0
+启动 1.0.0
+  页面已确认可用
+  可以更新到 1.1.0：可以打开链接里的笔记
+  1.1.0 已装好，重启后生效。
+  退出
+
+四、再次打开，已经是 1.1.0；这时发布了坏的 1.2.0
+启动 1.1.0
+  页面已确认可用
+  可以更新到 1.2.0：这一版的页面是坏的
+  1.2.0 已装好，重启后生效。
+  退出
+```
+
+1.2.0 的包签名完全正确，三道核对都拦不住它，因为它确实是你发布的。接下来靠的是启动记录：
+
+```text title="运行输出（五到八）"
+五、1.2.0 第一次启动
+启动 1.2.0
+  页面没有准备好
+
+六、1.2.0 第二次启动
+启动 1.2.0
+  页面没有准备好
+
+七、第三次启动
+  已换回旧版，下次启动生效
+
+八、再次打开
+启动 1.1.0
+  页面已确认可用
+  已经是最新版本。
+  退出
+```
+
+第八步里服务器上仍然挂着 1.2.0，但它已经被记为退回过，不再提示。
+
+### 真实发布还差什么
+
+实验和真实发布差在系统代码签名。苹果要求开发者账号（按年付费），没有证书时这一步做不了，本课也没有运行。流程是这样的：
+
+| 步骤 | 作用 | 打包时要设置的环境变量 |
+| --- | --- | --- |
+| 签名 | 证明安装包来自哪个开发者 | `APPLE_CERTIFICATE` 和它的密码 |
+| 公证 | 上传给苹果扫描 | `APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID` |
+| 装订 | 把公证结果贴在安装包上，离线也能核对 | 公证后自动完成 |
+
+设好以后运行同一条 `tauri build`，三步会依次完成。各平台的产物和不签名的后果：
+
+| 平台 | 常用格式 | 没有代码签名时 |
+| --- | --- | --- |
+| macOS | `.app`、`.dmg` | 下载的应用会被系统拦下，提示无法验证开发者 |
+| Windows | NSIS 的 `.exe`、`.msi` | SmartScreen 警告，用户要点「仍要运行」 |
+| Linux | `.AppImage`、`.deb`、`.rpm` | 没有统一的拦截 |
+
+更新用的私钥要格外小心。**丢了**，已经装好的应用再也收不到更新，只能请每个用户重新下载安装。**泄露了**，拿到它的人能给你的用户推送任何程序。把它放在持续集成的密钥库里，通过 `TAURI_SIGNING_PRIVATE_KEY` 传给打包命令，另外离线备份一份，不要提交到仓库。
 
 ## 常见错误
 
-- **注册 Dialog 就直接调用，却忘了加权限。** 第 1 步前调用「显示系统提示」会收到拒绝。第 1 步只加 `dialog:allow-message` 即可让它成功；文件选择仍应拒绝。
-- **把监听端口 0 当连接端口。** 完成第 1 步后，把 `workspace/8.19/src/main.rs` 地址列表里的 `127.0.0.1:44391` 改为 `127.0.0.1:0`，从项目根运行 `pnpm lesson demo 8.19 --mine`。第一幕会打印「拒绝」。监听者采用端口 0 后，应读取系统分配的端口。
-- **把地址当作任意字符串。** 起始代码会接受 `0.0.0.0:44391`，把本该限定给实验进程的设置变成可连接目标。匹配明确的地址和端口，让实验边界在 Rust 入口成立。
-- **用字符串比较应用版本。** 用当前 `1.9.0`、候选 `1.10.0` 试，直接比较字符串会漏报新版。按整数段和预发布标识的语义比较才能得到本课要的顺序。
-- **有更新就把下载结果当安装结果。** 运行打包脚本会看到正常包通过验签、损坏包被拒绝。同意更新和替换应用还要做额外步骤，本课只执行验证。
-- **用清单回指旧版执行回退。** 演示里的 `0.9.0` 会保持当前版本。稳定通道按版本向前更新；回退需要单独安排应用与本地数据的兼容检查。
+### 查看窗口也能保存笔记、安装更新
+
+能力文件的 `windows` 写成了 `["*"]`。以后每加一个窗口，它都会自动得到这些权限。按窗口的 `label` 逐个写。
+
+### 作用域写成 $APPDATA/**，页面读到了别的数据
+
+应用数据目录里不只有笔记，还有更新记录、登录信息。作用域写到存放笔记的那一层，再限定扩展名。
+
+### 名称只在页面里检查，换个方式调用就能写到别处
+
+`pattern`、`disabled` 和 `if (!valid) return` 都只在你的表单里起作用。在控制台执行 `invoke('save_note', { name: '../x', text: '' })` 就绕过去了。检查放在 `NoteName::parse`，页面的检查只当提示。
+
+### 旧版本的包冒充新版本，也装上了
+
+没有打开 `requireSignedVersion`。签名里写了版本号的包，插件会和清单比较；早期发布的包没有写，默认直接放行。已经有用户在用旧包时，先用新工具重新签名、重新发布，再打开这一项。
+
+### 安装失败以后，再点安装只说没有可以安装的更新
+
+把 `Found` 换成 `Installing` 以后，失败时直接回到了 `Idle`，更新信息丢了。失败要放回 `Found`，用户才能原地重试。
+
+### 坏版本退回以后又提示更新，来回循环
+
+退回时没有记下这个版本。旧版启动，查到 1.2.0，用户点安装，又打不开，又退回。记进 `rejected`，等更高的版本出现。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="Rust 已注册 Dialog，main 窗口只有 dialog:allow-message。点击文件选择按钮会怎样？"
-  options={['选择框正常打开，插件已经有文件选择命令', '调用被 Tauri 拒绝', '先弹消息框，请用户追加文件访问权限', '更换前端按钮的 id 后可以打开选择框']}
+  question="页面读取文件时收到 forbidden path，应该先检查什么？"
+  options={[
+    '能力文件的 windows 里有没有这个窗口',
+    '这条命令的 allow 和 deny 怎么写的路径',
+    'CSP 的 connect-src 有没有写 ipc:',
+    'build.rs 里有没有列出这条命令',
+  ]}
   answer={2}
-  explanation="权限按窗口和命令匹配。注册插件提供命令实现，调用文件选择需要自己的权限；消息框的权限只覆盖消息命令。"
+  explanation="forbidden path 出现在命令已经放行之后，说明窗口和命令都匹配上了，卡在作用域。窗口没匹配或命令没放行，收到的是 not allowed。CSP 不影响文件路径，build.rs 只管自己写的命令。"
 />
 
 <Quiz
   type="single"
-  question="本机服务监听 127.0.0.1:0 后得到端口 49182。给课程客户端哪个地址？"
-  options={['127.0.0.1:49182', '127.0.0.1:0，由客户端询问内核后自动追踪', '0.0.0.0:49182，连接时交给系统选择网卡', '[::1]:49182，所有回环地址都应通过本课规则']}
+  question="main.json 给 main 窗口的 fs 作用域写了 deny salary.txt。你又写了一个命令 export_all，用 std::fs 读取 notes 里的全部文件并返回。页面调用它会怎样？"
+  options={[
+    '拿到全部内容，包括 salary.txt',
+    '拿到除了 salary.txt 以外的全部内容',
+    '调用被拒绝，因为和 deny 冲突',
+    '编译时报错，提示作用域不一致',
+  ]}
   answer={1}
-  explanation="本课只认 127.0.0.1 和服务实际取得的非零端口。端口 0 供监听进程向系统动态申请端口，客户端需要具体端口。"
+  explanation="作用域由 fs 插件的命令自己读取和执行，Tauri 不会去拦标准库的文件操作。自己写的命令能碰到什么，全看自己的代码。要么在命令里跳过它，要么把敏感文件放到别的目录。"
+/>
+
+<Quiz
+  type="multi"
+  question="更新服务器被攻破，攻击者能随意改 latest.json 和下载内容，但没有私钥。下面哪些攻击会被挡住（requireSignedVersion 已打开）？"
+  options={[
+    '把更新包换成自己写的程序，签名原样保留',
+    '把 version 写成 9.9.9，包和签名用你以前发布的 1.0.0',
+    '把清单删掉，让所有人都收不到更新',
+    '用自己生成的密钥给恶意程序签名',
+  ]}
+  answer={[1, 2, 4]}
+  explanation="换内容和换密钥都过不了公钥核对。旧包冒充新版本时，签名里的版本号和清单对不上；签名里没有版本号的，也被 requireSignedVersion 拦下。让更新停掉拦不住：服务器不在自己手里，就没有办法保证它继续回答，只能另外提供下载渠道。"
 />
 
 <Quiz
   type="single"
-  question="已经运行 1.0.0，哪个候选版会进入本课的稳定通道验证？"
-  options={['0.9.0，使用较小号码代表修复', '1.0.0+build.8，构建编号更大', '1.1.0-rc.1，更高版本的候选发布', '1.1.0，较高的稳定版']}
-  answer={4}
-  explanation="候选必须是稳定版，且语义版本优先级更高。构建元数据不参与优先级，rc 表示预发布。"
-/>
-
-<Quiz
-  type="single"
-  question="清单检测出 1.1.0，文件下载完成但没通过签名验证。终端探针应该报告什么？"
-  options={['切换到新版并显示每晚 650 元', '记录更新完成，启动时再验证应用', '拒绝更新，当前应用包保持原状', '改用安装盘重新开始，并静默替换原来的应用']}
+  question="启动次数为什么在插件的 setup 里、打开窗口之前就写进文件？"
+  options={[
+    'setup 只会执行一次，窗口可能打开多次',
+    '窗口打开以后，文件会被 WebView 锁住',
+    '新版如果一打开就崩溃，后面的代码没有机会执行',
+    '只有 setup 里能拿到应用数据目录',
+  ]}
   answer={3}
-  explanation="检查清单和下载完成都是中间阶段，验签失败时实验返回错误。完成安装需要明确的安装操作，下载流程不会执行它。"
+  explanation="要统计的正是「打不开」的那几次。计数写得越晚，漏掉的失败越多。确认则相反，要尽量晚：页面跑完、命令调得通，才能说明新版能用。"
 />
 
 <Quiz
   type="single"
-  question="刚生成一份经过 updater 实验签名的应用归档。它对 macOS 发布有什么含义？"
-  options={['公钥已经代替 Apple 开发者身份，应用可以直接面向客户分发', '归档可由 updater 验签，Apple 签名和公证另办', '把归档改名为 dmg 就具备 Apple 公证', '系统只看文件名中的版本，需要把名字改成高版本']}
+  question="应用没有运行，用户点了 travel-notes://open/trip。程序启动时立刻 emit 事件带上名称，页面却没有打开这篇笔记。原因最可能是什么？"
+  options={[
+    '链接没有经过 NoteName 核对，被忽略了',
+    '发事件时页面还没有注册监听，事件不会补发',
+    '单实例插件把这次启动当成了第二个进程',
+    '能力文件没有放行 core:event:allow-emit',
+  ]}
   answer={2}
-  explanation="Updater 的签名针对更新包字节与绑定的版本。Apple 的代码签名和公证有独立的平台流程，改文件名无法完成任一类检查。"
+  explanation="事件只送给当时在听的页面。冷启动时，Rust 先拿到链接，页面还在加载。把名称存进 State，页面准备好以后来取，两种先后顺序就都能工作。Rust 发事件不需要能力文件放行，页面发才需要。"
 />
 
 <Quiz
   type="single"
-  question="新版已经写入旧版读不了的配置。原应用需要恢复旧的业务行为，应同时确认什么？"
-  options={['确认数据可被恢复后的应用读取', '确认旧版二进制文件名与新版完全相同', '确认两个版本的磁盘占用量差距足够小', '确认清单还能返回相同的文档库显示名称']}
-  answer={1}
-  explanation="应用代码和本地数据各有版本演进。恢复旧行为时要检查数据兼容性、迁移或备份；二进制同名也可能读不了新结构。"
+  question="给应用做了苹果的代码签名和公证，是否可以不做更新签名？"
+  options={[
+    '可以，两者都用来证明安装包没有被改过',
+    '可以，只要更新地址使用 HTTPS',
+    '不可以，公证只对 DMG 有效，管不到 .app',
+    '不可以，插件只认自己的公钥，签名缺失或不对就拒绝安装',
+  ]}
+  answer={4}
+  explanation="更新插件在安装前用编译进应用的公钥核对，这一步关不掉。系统代码签名由操作系统在打开时核对开发者身份。HTTPS 只保护传输途中，服务器本身被攻破时不起作用。"
 />
 
 ## 练习
 
-在 `workspace/8.19/src/lib.rs` 实现 `release_base` 与 `offer_release`，完成两步中的窗口权限配置。终端判题会检查这七条：
+<Command step={1} title="开始练习" command="pnpm lesson start 8.19" />
+<Command step={2} title="运行判题" command="pnpm lesson test 8.19" />
+<Command step={3} title="运行自己的桌面版" command="pnpm lesson demo 8.19 --mine" />
 
-- 接受 IPv4 地址 127.0.0.1 的非零端口，返回保留端口的 HTTP 基地址
-- 拒绝所有其他地址，包括未指定地址、其他 IPv4 地址与 IPv6 地址
-- 拒绝把端口 0 当作可连接的更新源
-- 按语义版本优先级提供更高的稳定版
-- 跳过优先级低于当前应用版本的候选版
-- 稳定通道跳过预发布候选版
-- 跳过同优先级的候选版，忽略构建元数据差异
+判题不开窗口。它用你的能力文件和配置装配应用，从窗口发起真实的调用；更新从本机的 HTTP 服务下载，签名由更新插件核对，只有「替换程序文件」换成了记录步骤的替身，更新的几项上限也改短了，不用真的等半小时。第一次判题要编译约半分钟到几分钟，全部写完以后每次几秒；没写完的步骤要等满时限，会慢一些。一共 12 条要求：
 
-在 Mac 上另外执行打包脚本，通过桌面按钮和终端输出来检查三件事：消息框能打开、文件选择被拒绝、验证更新包后仍停留在旧版。Linux 可以完成全部终端判题；macOS DMG 由 macOS 生成。
+- 主窗口只能读 notes 目录里的 .txt、只能列出这一个目录，deny 列出的 salary.txt、子目录和别处的文件都读不到
+- 每个窗口只有自己用得到的权限，没有配置的窗口、外部网页都不能调用命令，页面不能绕过命令直接更新
+- 页面不能执行内联脚本和外来脚本，脚本、图片、框架、表单都不能连到外部网站
+- save_note 只写进 notes 目录，名称或大小不合规矩时拒绝，不留下任何文件
+- save_note 不在主线程写盘，几次保存同一篇也不会互相打断，读到的总是某一次完整的内容
+- 链接里的笔记名核对过才交给页面，每次只取一次，不认识的链接直接忽略
+- 检查更新只提示比当前版本高的稳定版，查不到时返回 check_failed
+- 下载进度按顺序送出，核对签名后只安装一次，安装途中再点返回 busy，装好以后可以重启
+- 内容被改过、换了密钥、旧包冒充新版本，都返回 untrusted，不会安装
+- 下载中断或安装失败时旧版照常使用，不用重新检查就能再试一次
+- 更新服务不回应、下到一半停住、慢得没有尽头或者更新包过大时，按 limits 放弃，之后还能再试
+- 安装前先记下新版本，它两次启动都没有确认可用，第三次启动时退回，退回的版本不再提示
+
+用 macOS 的话，再对自己的工程跑一次上面的更新实验，八步的结果应该一致。两道选做题，不判题：
+
+- 用户正在编辑时点「重启应用」，没保存的内容会丢。让页面在有改动时先提示。
+- 加一个菜单栏图标，菜单里有「打开主窗口」和「退出」。想一想，这两个动作要不要给页面权限。
 
 ## 小结
 
-- 权限是一笔从具体窗口发出的、针对具体命令的授权。Dialog 的 `allow-message` 只满足弹消息框的需求。
-- 稳定版规则决定尝试验证哪个版本。下载校验结合公钥和版本绑定检查更新包，验证成功之后仍由应用决定何时安装。
-- DMG 用于首次获得应用，应用更新归档用来更新已有应用。恢复旧行为时，要同时处理版本策略和本地数据兼容。
+- 能力文件按窗口放行命令，作用域限定路径；多份文件相加，`deny` 优先。
+- 作用域管不到自己写的命令，自己的命令要自己核对参数。
+- 页面、链接、命令行参数都是外来输入，核对后用 `NoteName` 这样的类型往下传。
+- 更新要核对三件事：内容、密钥、版本号。
+- 安装前留下旧版，失败放回原状态，重启由用户决定。
+- 新版自己确认能用；两次没有确认，下次启动就退回，并且不再提示它。
 
 ## 延伸阅读
 
-- [Tauri 能力配置与窗口匹配](https://v2.tauri.app/security/capabilities/)
-- [Dialog 插件的权限表](https://v2.tauri.app/plugin/dialog/#permission-table)
-- [Tauri Updater 配置与发布清单](https://v2.tauri.app/plugin/updater/)
-- [Tauri 的 macOS DMG 分发](https://v2.tauri.app/distribute/dmg/)
-- [语义版本优先级](https://semver.org/lang/zh-CN/#spec-item-11)
+- [能力文件](https://v2.tauri.app/security/capabilities/)和[作用域](https://v2.tauri.app/security/scope/)
+- [Tauri 的 CSP](https://v2.tauri.app/security/csp/)
+- [更新插件](https://v2.tauri.app/plugin/updater/)：清单格式、签名、各平台差别
+- [深链插件](https://v2.tauri.app/plugin/deep-linking/)和[单实例插件](https://v2.tauri.app/plugin/single-instance/)
+- [macOS 代码签名](https://v2.tauri.app/distribute/sign/macos/)和 [Windows 代码签名](https://v2.tauri.app/distribute/sign/windows/)

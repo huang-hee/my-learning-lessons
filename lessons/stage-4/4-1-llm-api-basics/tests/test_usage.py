@@ -44,7 +44,7 @@ def test_mock_usage(usage: ModuleType) -> None:
     client = import_target("client")
     with start_mock_llm() as mock:
         messages = [{"role": "user", "content": "请回答🙂"}]
-        body = client.make_body(messages, include_usage=True, temperature=0.2, reserved_output=8)
+        body = client.make_body(messages, include_usage=True, temperature=0.2, reserved_output=10)
         actual = call_within(
             lambda: usage.collect_usage(client.stream_reply(mock, body)), seconds=4
         )

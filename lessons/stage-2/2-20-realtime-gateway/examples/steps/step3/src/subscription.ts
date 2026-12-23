@@ -18,7 +18,7 @@ export interface EventSource {
 
 /** 订阅需要连接提供的能力 */
 export interface SubscriptionOwner {
-  /** 发一条消息（控制消息不受积压上限限制） */
+  /** 发一条消息，不看积压：只用来回应客户端，和发每个订阅最多一条的 subscribed、结束消息 */
   send(message: ServerMessage): void;
   /** 积压没超过上限时返回 true；超过时返回 false，并在积压写出去之后调用 subscription.pump() */
   writable(subscription: Subscription): boolean;
@@ -47,6 +47,8 @@ export class Subscription {
   source: EventSource | null = null;
   /** 主题那一侧在订阅结束时要做的清理（从订阅列表里移除），由主题在接手时设置 */
   onEnd: () => void = () => {};
+  /** 积压期间没发出去的在线人数，只留最新的 */
+  #presence: number | null = null;
   /** 报告过「事件来源给错了序号」的位置 */
   #reportedAt = 0;
 
@@ -71,12 +73,15 @@ export class Subscription {
     this.owner.send({ type: 'subscribed', id: this.id, topic: this.topic, last_seq: this.start });
   }
 
-  /** 从事件来源取事件发出去，直到追上、积压超过上限、或者订阅结束 */
+  /** 从事件来源取事件发出去，直到追上、积压超过上限、或者订阅结束；追上之后补发欠着的在线人数 */
   pump(): void {
     while (this.state === 'active' && this.source !== null) {
       const wanted = this.delivered + 1;
       const next = this.source.eventAt(wanted);
-      if (next === 'pending') return;
+      if (next === 'pending') {
+        if (this.#presence !== null) this.presence(this.#presence);
+        return;
+      }
       if (next === 'ended') return this.end('ended');
       if (next === 'trimmed') return this.resync();
       // 事件来源给错了序号：deliver 不会发它，delivered 不动，再取还是同一个，只能停下
@@ -103,8 +108,13 @@ export class Subscription {
     this.delivered = event.seq;
   }
 
+  /** 人数变化由别的连接引起，对方不读也会一直来：积压时只记下最新的一个，写得出去了再由 pump 发 */
   presence(count: number): void {
-    if (this.state === 'active') this.owner.send({ type: 'presence', id: this.id, count });
+    if (this.state !== 'active') return;
+    this.#presence = count;
+    if (!this.owner.writable(this)) return;
+    this.#presence = null;
+    this.owner.send({ type: 'presence', id: this.id, count });
   }
   // endregion 发送
 

@@ -3,16 +3,14 @@ import { sha256 } from '../hash.ts';
 import type { Database } from '../db/database.ts';
 import { ApiError, invalidRequest } from '../http/errors.ts';
 import { findRunByIdempotencyKey, type Run } from '../store/runs.ts';
-import { characterCount } from '../text.ts';
 
 // region 幂等键
-/** 读取 Idempotency-Key 请求头；没带时返回 undefined，带了但长度不在 1～255 时报错。 */
+/** 读取 Idempotency-Key 请求头；没带时返回 undefined，带了但不是 1～255 个可见 ASCII 字符时报错。 */
 export function readIdempotencyKey(request: IncomingMessage): string | undefined {
   const value = request.headers['idempotency-key'];
   if (value === undefined) return undefined;
   const key = Array.isArray(value) ? value.join(',') : value;
-  const length = characterCount(key);
-  if (length < 1 || length > 255) throw invalidRequest(['Idempotency-Key']);
+  if (!/^[!-~]{1,255}$/.test(key)) throw invalidRequest(['Idempotency-Key']);
   return key;
 }
 

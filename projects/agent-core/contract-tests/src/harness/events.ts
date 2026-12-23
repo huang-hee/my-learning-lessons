@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { expect } from 'vitest';
 import { QUEUED_LIMIT_MS, TERMINAL_EVENTS, type RunEvent } from './api.ts';
 import { SseTimeoutError, type SseReader } from './sse.ts';
@@ -57,8 +58,8 @@ export async function readEvents(
   for (;;) {
     let item;
     try {
-      // 每次最多等 1 秒，中间检查一次有没有必要继续等，让明显卡住的实现尽快失败
-      item = await stream.next(Math.max(Math.min(deadline - Date.now(), 1000), 1));
+      // 每隔一会儿检查一次有没有必要继续等，让明显卡住的实现尽快失败
+      item = await stream.next(Math.max(Math.min(deadline - Date.now(), stream.watchdogMs()), 1));
     } catch (error) {
       if (!(error instanceof SseTimeoutError)) throw error;
       if (Date.now() >= deadline) {
@@ -67,8 +68,8 @@ export async function readEvents(
         });
       }
       const reason = await stream.watchdog?.();
-      if (reason !== undefined)
-        throw new Error(`${reason}${describeReceived(events)}`, { cause: error });
+      // 已经收到过事件时不会是 queued，说明里不用写收到了什么
+      if (reason !== undefined) throw new Error(reason, { cause: error });
       continue;
     }
     if (item === undefined) return events;
@@ -130,9 +131,48 @@ function unparsedSuffix(stream: SseReader): string {
   return `；还有无法解析成事件的数据（开头 200 字节）：${JSON.stringify(head)}`;
 }
 
-/** 序号从 first 开始连续递增，没有重复和遗漏。 */
-export function expectContiguous(events: RunEvent[], first = 1): void {
-  expect(events.map((event) => event.seq)).toEqual(events.map((_, index) => first + index));
+/** 序号从 first 开始连续递增，没有重复和遗漏。what 说明是哪些事件。 */
+export function expectContiguous(
+  events: readonly Pick<RunEvent, 'seq'>[],
+  first = 1,
+  what = '事件',
+): void {
+  const seqs = events.map((event) => event.seq);
+  const at = seqs.findIndex((seq, index) => seq !== first + index);
+  if (at === -1) return;
+  expect.fail(
+    `${what}的序号应从 ${first} 开始，每个加 1，不缺、不重、不乱序\n` +
+      `期望：第 ${at + 1} 个事件的序号是 ${first + at}\n` +
+      `实际：${describeBreak(seqs, at, first + at)}`,
+  );
+}
+
+/** 两次读到的事件应当完全相同。几千条里差一条也只说第一处不同在哪，不把两边都打印出来。 */
+export function expectSameEvents(actual: RunEvent[], wanted: RunEvent[], what: string): void {
+  expectContiguous(actual, wanted[0]?.seq, what);
+  const at = wanted.findIndex((event, index) => !isDeepStrictEqual(actual[index], event));
+  if (at === -1 && actual.length === wanted.length) return;
+  const index = at === -1 ? wanted.length : at;
+  expect.fail(
+    `${what}和实时收到的不一样，第一处在第 ${index + 1} 条\n` +
+      `期望：共 ${wanted.length} 条，第 ${index + 1} 条${describeEvent(wanted[index])}\n` +
+      `实际：共 ${actual.length} 条，第 ${index + 1} 条${describeEvent(actual[index])}`,
+  );
+}
+
+function describeEvent(event: RunEvent | undefined): string {
+  return event === undefined ? '没有' : `是 ${JSON.stringify(event).slice(0, 300)}`;
+}
+
+function describeBreak(seqs: number[], at: number, want: number): string {
+  const seq = seqs[at]!;
+  const where = at === 0 ? `第一个事件的序号是 ${seq}` : `${seqs[at - 1]} 后面收到的是 ${seq}`;
+  if (seqs.slice(0, at).includes(seq)) return `${where}，这个序号前面已经收到过`;
+  if (seq < want) return `${where}，它不该在这里出现`;
+  const late = seqs.indexOf(want, at);
+  if (late !== -1) return `${where}，${want} 到第 ${late + 1} 个才收到，顺序乱了`;
+  const next = seq - 1;
+  return `${where}，缺了 ${next === want ? want : `${want} 到 ${next}`}`;
 }
 
 /** 恰好一个终态事件，而且是最后一个。 */
@@ -152,4 +192,11 @@ export function typesOf(events: RunEvent[]): string[] {
 
 export function ofType(events: RunEvent[], type: string): RunEvent[] {
   return events.filter((event) => event.type === type);
+}
+
+/** 第一个这种类型的事件；没有时判失败，并列出实际收到的事件类型。 */
+export function firstOf(events: RunEvent[], type: string): RunEvent {
+  const found = events.find((event) => event.type === type);
+  expect(found, `应有 ${type} 事件，实际收到：${typesOf(events).join(', ')}`).toBeDefined();
+  return found!;
 }

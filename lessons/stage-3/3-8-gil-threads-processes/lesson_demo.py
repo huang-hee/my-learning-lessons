@@ -1,9 +1,11 @@
 from collections.abc import Callable
+from os import _exit, getpid
 from time import perf_counter, sleep
 
 # region work
 ADDRESSES = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta")
-DOCUMENTS = tuple(("one two one " + name + " ") * 8_000 for name in ADDRESSES)
+SMALL = tuple(("one two one " + name + " ") * 6_000 for name in ADDRESSES)  # 每份约 0.1 MB
+LARGE = tuple(text * 70 for text in SMALL)  # 每份约 7 MB
 
 
 def fetch(address: str) -> int:
@@ -19,6 +21,13 @@ def count_words(text: str) -> dict[str, int]:
 
 
 # endregion work
+
+
+def exit_in_worker(caller_pid: int) -> str:
+    """在工作进程里直接退出，模拟被系统结束；还没用进程池时不退出，免得把示例也关掉。"""
+    if getpid() != caller_pid:
+        _exit(1)
+    return "在调用进程里执行"
 
 
 def timings[R](

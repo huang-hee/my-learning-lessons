@@ -1,12 +1,18 @@
 import type {
   Stage12AgentConfig,
   Stage12AgentProject,
+  Stage12AgentProjectSummary,
   Stage12AgentRelease,
   Stage12AgentSnapshot,
+  Stage12AgentVersion,
 } from '@mll/contracts';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { BffError, notFound } from './errors.ts';
+import { BffError, notFound, quotaExceeded } from './errors.ts';
+
+export const MAX_WORKSPACE_PROJECTS = 50;
+export const MAX_PROJECT_VERSIONS = 100;
+const MAX_LISTED_RELEASES = 100;
 
 const schema = `
   CREATE TABLE IF NOT EXISTS agent_projects (
@@ -51,6 +57,10 @@ function config(value: string): Stage12AgentConfig {
   return JSON.parse(value) as Stage12AgentConfig;
 }
 
+function versionOf({ version, config: json, createdAt }: VersionRow): Stage12AgentVersion {
+  return { version, createdAt, ...config(json) };
+}
+
 function sameConfig(a: Stage12AgentConfig, b: Stage12AgentConfig): boolean {
   return (
     a.instructions === b.instructions &&
@@ -67,13 +77,22 @@ export class ProjectStore {
     db.exec(schema);
   }
 
-  list(workspaceId: string): Stage12AgentProject[] {
+  /** 列表只带生效版本。历史版本会一直累积，合在一起会超出网关允许的响应大小。 */
+  list(workspaceId: string): Stage12AgentProjectSummary[] {
     return this.#transaction(false, () => {
       const rows = this.#db
         .prepare('SELECT * FROM agent_projects WHERE workspaceId = ? ORDER BY rowid')
         .all(workspaceId) as unknown as ProjectRow[];
-      return rows.map((row) => this.#project(row));
+      return rows.map((row) => {
+        const active =
+          row.activeVersion === null ? undefined : this.#version(row.id, row.activeVersion);
+        return { ...row, draft: config(row.draft), active: active ? versionOf(active) : null };
+      });
     });
+  }
+
+  read(workspaceId: string, projectId: string): Stage12AgentProject {
+    return this.#transaction(false, () => this.#project(this.#owned(workspaceId, projectId)));
   }
 
   workspaceId(projectId: string): string | undefined {
@@ -94,6 +113,16 @@ export class ProjectStore {
         )
         .run(id, workspaceId, name, JSON.stringify(draft), createdAt, createdAt);
       if (result.changes === 0) throw conflict('project_name_conflict', '当前工作区已有同名项目');
+      const { count } = this.#db
+        .prepare('SELECT COUNT(*) AS count FROM agent_projects WHERE workspaceId = ?')
+        .get(workspaceId) as { count: number };
+      if (count > MAX_WORKSPACE_PROJECTS) {
+        throw quotaExceeded(
+          'projects',
+          MAX_WORKSPACE_PROJECTS,
+          `一个工作区最多有 ${MAX_WORKSPACE_PROJECTS} 个 Agent 项目`,
+        );
+      }
       return this.#project(this.#owned(workspaceId, id));
     });
   }
@@ -119,6 +148,13 @@ export class ProjectStore {
       const { latest } = this.#db
         .prepare('SELECT MAX(version) AS latest FROM agent_project_versions WHERE projectId = ?')
         .get(projectId) as { latest: number | null };
+      if (latest !== null && latest >= MAX_PROJECT_VERSIONS) {
+        throw quotaExceeded(
+          'project_versions',
+          MAX_PROJECT_VERSIONS,
+          `一个项目最多发布 ${MAX_PROJECT_VERSIONS} 个版本，请新建项目`,
+        );
+      }
       const version = (latest ?? 0) + 1;
       this.#db
         .prepare(
@@ -172,23 +208,23 @@ export class ProjectStore {
   #project(row: ProjectRow): Stage12AgentProject {
     const versions = this.#db
       .prepare(
-        'SELECT version, config, createdAt FROM agent_project_versions WHERE projectId = ? ORDER BY version',
+        `SELECT version, config, createdAt FROM agent_project_versions
+         WHERE projectId = ? AND (version = ? OR version > (
+           SELECT MAX(version) FROM agent_project_versions WHERE projectId = ?
+         ) - ?) ORDER BY version`,
       )
-      .all(row.id) as unknown as VersionRow[];
+      .all(row.id, row.activeVersion, row.id, MAX_PROJECT_VERSIONS) as unknown as VersionRow[];
     const releases = this.#db
       .prepare(
-        'SELECT action, version, createdAt FROM agent_project_releases WHERE projectId = ? ORDER BY id',
+        `SELECT action, version, createdAt FROM agent_project_releases
+         WHERE projectId = ? ORDER BY id DESC LIMIT ?`,
       )
-      .all(row.id) as unknown as Stage12AgentRelease[];
+      .all(row.id, MAX_LISTED_RELEASES) as unknown as Stage12AgentRelease[];
     return {
       ...row,
       draft: config(row.draft),
-      versions: versions.map(({ version, config: json, createdAt }) => ({
-        version,
-        createdAt,
-        ...config(json),
-      })),
-      releases,
+      versions: versions.map(versionOf),
+      releases: releases.reverse(),
     };
   }
 

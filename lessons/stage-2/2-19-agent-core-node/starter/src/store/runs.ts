@@ -95,7 +95,7 @@ export function incrementSteps(db: Database, id: string, updatedAt: string): voi
 }
 
 export type RunOutcome =
-  | { status: 'completed'; output: string }
+  | { status: 'completed'; output: string; truncated?: boolean }
   | { status: 'failed'; error: RunError }
   | { status: 'cancelled' };
 

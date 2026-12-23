@@ -1,0 +1,4 @@
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY NOT NULL,
+    title TEXT NOT NULL
+);

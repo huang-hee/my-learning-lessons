@@ -1,6 +1,7 @@
 // 一条 WebSocket 连接：解析客户端消息、管理这条连接上的订阅、处理慢客户端。规格第 4、7 节。
 import type { WebSocket } from 'ws';
 import { parseClientMessage, type ClientMessage, type ServerMessage } from './protocol.ts';
+import { createRateLimit, type RateLimit } from './rate-limit.ts';
 import type { RunFeeds } from './run-feed.ts';
 import type { SessionHubs } from './session-hub.ts';
 import { Subscription, type SubscriptionOwner } from './subscription.ts';
@@ -10,6 +11,7 @@ export interface ConnectionDeps {
   feeds: RunFeeds;
   hubs: SessionHubs;
   maxSubscriptions: number;
+  maxMessagesPerSecond: number;
   maxBufferedBytes: number;
   slowClientTimeoutMs: number;
   closeTimeoutMs: number;
@@ -25,9 +27,10 @@ export class Connection implements SubscriptionOwner {
   readonly ws: WebSocket;
   readonly apiKey: string;
   readonly subscriptions = new Map<string, Subscription>();
-  /** 心跳：上次发 ping 之后有没有收到 pong */
+  /** 心跳：上次发 ping 之后有没有收到 pong 或别的消息 */
   alive = true;
   readonly #deps: ConnectionDeps;
+  readonly #rate: RateLimit;
   #slowTimer: NodeJS.Timeout | null = null;
   #closeTimer: NodeJS.Timeout | null = null;
   /** 交给 ws 的消息条数、其中已经写进操作系统的条数：两者相等说明积压都写出去了 */
@@ -41,10 +44,15 @@ export class Connection implements SubscriptionOwner {
     this.ws = ws;
     this.apiKey = apiKey;
     this.#deps = deps;
+    this.#rate = createRateLimit(deps.maxMessagesPerSecond);
     // 文本帧在 ws 里是 Buffer（binaryType 默认是 nodebuffer）
-    ws.on('message', (data, isBinary) =>
-      this.#onMessage((data as Buffer).toString('utf8'), isBinary),
-    );
+    ws.on('message', (data, isBinary) => {
+      // 收到消息就说明对端还在：它的 pong 可能排在一大批还没读完的消息后面
+      this.alive = true;
+      this.#onMessage((data as Buffer).toString('utf8'), isBinary);
+    });
+    // ws 自己会回 pong，待回的超过 60 个就断开；这里只计频率
+    ws.on('ping', () => void this.#admit());
     ws.on('pong', () => {
       this.alive = true;
     });
@@ -54,7 +62,17 @@ export class Connection implements SubscriptionOwner {
   }
 
   // region 收消息
+  /** 每条消息、每个 ping 帧用掉一个额度；用完就以 4029 关闭。返回这条还要不要处理 */
+  #admit(): boolean {
+    // 已经在关闭的连接，对方回关闭帧之前可能还在发：读掉，不处理
+    if (this.ws.readyState !== this.ws.OPEN) return false;
+    if (this.#rate.take()) return true;
+    this.close(4029, 'too many messages');
+    return false;
+  }
+
   #onMessage(text: string, isBinary: boolean): void {
+    if (!this.#admit()) return;
     if (isBinary) {
       this.send({ type: 'error', code: 'invalid_message', message: '只接受文本帧' });
       return;
@@ -124,6 +142,7 @@ export class Connection implements SubscriptionOwner {
       this.#flushed += 1;
       if (this.#flushed === this.#sent) this.#drained();
     });
+    if (this.#congested) this.#hold();
   }
 
   forget(subscription: Subscription): void {
@@ -134,30 +153,36 @@ export class Connection implements SubscriptionOwner {
   // endregion 发消息
 
   // region 慢客户端
-  /**
-   * bufferedAmount 是交给了 ws、还没写进操作系统缓冲区的字节数，超过上限说明客户端读不动了。
-   * 这时不再发事件（事件留在任务的缓存里），积压都写出去之后再叫醒等着的订阅
-   */
+  /** bufferedAmount 是交给了 ws、还没写进操作系统缓冲区的字节数，超过上限说明客户端读不动了 */
+  get #congested(): boolean {
+    return this.ws.bufferedAmount > this.#deps.maxBufferedBytes;
+  }
+
+  /** 积压时不再发事件（事件留在任务的缓存里），积压都写出去之后再叫醒等着的订阅 */
   writable(subscription: Subscription): boolean {
-    if (this.ws.bufferedAmount <= this.#deps.maxBufferedBytes) return true;
+    if (!this.#congested) return true;
     this.#waiting.add(subscription);
-    this.#startSlowTimer();
     return false;
   }
 
   /** 补发的代码用：可写时立即兑现，否则等积压写出去（或连接关闭） */
   whenWritable(): Promise<void> {
-    if (this.ws.bufferedAmount <= this.#deps.maxBufferedBytes) return Promise.resolve();
-    this.#startSlowTimer();
+    if (!this.#congested) return Promise.resolve();
     return new Promise((resolve) => this.#wakers.push(resolve));
   }
 
   resynced(): void {
     this.#deps.onResync();
   }
+  // endregion 慢客户端
 
-  /** 从开始等算起，SLOW_CLIENT_TIMEOUT_MS 内积压一直没写出去，就以 4008 关闭 */
-  #startSlowTimer(): void {
+  // region 停止读取
+  /**
+   * 积压超过上限：停止读取这条连接。它每发一条消息都会得到回复，只发不读的话积压会一直涨；
+   * 停止读取后，数据堆在它自己那一侧。从这时算起，SLOW_CLIENT_TIMEOUT_MS 内积压没写出去，就以 4008 关闭
+   */
+  #hold(): void {
+    this.ws.pause();
     this.#slowTimer ??= setTimeout(() => {
       this.#deps.onSlowClose();
       this.close(4008, 'slow consumer');
@@ -167,6 +192,7 @@ export class Connection implements SubscriptionOwner {
   #drained(): void {
     if (this.#slowTimer !== null) clearTimeout(this.#slowTimer);
     this.#slowTimer = null;
+    this.ws.resume();
     const waiting = [...this.#waiting];
     const wakers = this.#wakers;
     this.#waiting.clear();
@@ -174,7 +200,7 @@ export class Connection implements SubscriptionOwner {
     for (const wake of wakers) wake();
     for (const subscription of waiting) subscription.pump();
   }
-  // endregion 慢客户端
+  // endregion 停止读取
 
   // region 关闭
   /**
@@ -183,6 +209,8 @@ export class Connection implements SubscriptionOwner {
    */
   close(code: number, reason: string): void {
     this.ws.close(code, reason);
+    // 停止读取时收不到对方回的关闭帧
+    this.ws.resume();
     this.#closeTimer ??= setTimeout(() => this.ws.terminate(), this.#deps.closeTimeoutMs);
   }
   // endregion 关闭

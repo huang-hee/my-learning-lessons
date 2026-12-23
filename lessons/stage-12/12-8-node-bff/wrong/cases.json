@@ -1,0 +1,114 @@
+{
+  "cases": [
+    {
+      "mistake": "工作区列表里出现别的租户",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "workspace.tenantId === context.tenantId && workspace.subjectId === context.subjectId",
+          "replace": "workspace.subjectId === context.subjectId"
+        }
+      ],
+      "fails": ["工作区列表只返回当前租户和当前主体的工作区"]
+    },
+    {
+      "mistake": "同租户的同事也能触发上游审批",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "if (!run || !ownsSession(run.sessionId, context)) return",
+          "replace": "if (!run) return"
+        }
+      ],
+      "fails": ["只有能看见运行且拥有审批权限的主体才能调用上游审批"]
+    },
+    {
+      "mistake": "页面收到成功响应，上游却没识别工具调用",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    if (!updated) return problem(404, context.requestId);\n    runs.set(runId, updated);\n    return Response.json({ run: updated });",
+          "replace": "    if (updated) runs.set(runId, updated);\n    return Response.json({ run: updated ?? run });"
+        }
+      ],
+      "fails": ["非法审批决定返回 400，未知工具调用返回 404"]
+    },
+    {
+      "mistake": "审批没有送到上游，页面却显示执行中",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": [
+            "    const updated = await agent.decideApproval(runId, callId, decision, context);",
+            "    if (!updated) return problem(404, context.requestId);",
+            "    runs.set(runId, updated);",
+            "    return Response.json({ run: updated });"
+          ],
+          "replace": [
+            "    runs.set(runId, { ...run, status: decision === 'approve' ? 'running' : 'cancelled' });",
+            "    try {",
+            "      const updated = await agent.decideApproval(runId, callId, decision, context);",
+            "      if (!updated) return problem(404, context.requestId);",
+            "      runs.set(runId, updated);",
+            "      return Response.json({ run: updated });",
+            "    } catch {",
+            "      return problem(404, context.requestId);",
+            "    }"
+          ]
+        }
+      ],
+      "fails": ["上游没有确认审批时，运行状态保持不变，上游故障返回 503"]
+    },
+    {
+      "shortcut": "先改状态再调用上游，失败时改回来，等待期间页面看到的是假状态",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": [
+            "    const updated = await agent.decideApproval(runId, callId, decision, context);",
+            "    if (!updated) return problem(404, context.requestId);",
+            "    runs.set(runId, updated);",
+            "    return Response.json({ run: updated });"
+          ],
+          "replace": [
+            "    runs.set(runId, { ...run, status: decision === 'approve' ? 'running' : 'cancelled' });",
+            "    try {",
+            "      const updated = await agent.decideApproval(runId, callId, decision, context);",
+            "      if (updated) {",
+            "        runs.set(runId, updated);",
+            "        return Response.json({ run: updated });",
+            "      }",
+            "    } catch (error) {",
+            "      runs.set(runId, run);",
+            "      throw error;",
+            "    }",
+            "    runs.set(runId, run);",
+            "    return problem(404, context.requestId);"
+          ]
+        }
+      ],
+      "fails": ["上游没有确认审批时，运行状态保持不变，上游故障返回 503"]
+    },
+    {
+      "shortcut": "上游审批失败时吞掉错误，返回旧的运行冒充成功",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": [
+            "    const updated = await agent.decideApproval(runId, callId, decision, context);",
+            "    if (!updated) return problem(404, context.requestId);",
+            "    runs.set(runId, updated);",
+            "    return Response.json({ run: updated });"
+          ],
+          "replace": [
+            "    const updated = await agent.decideApproval(runId, callId, decision, context).catch(() => run);",
+            "    if (!updated) return problem(404, context.requestId);",
+            "    runs.set(runId, updated);",
+            "    return Response.json({ run: updated });"
+          ]
+        }
+      ],
+      "fails": ["上游没有确认审批时，运行状态保持不变，上游故障返回 503"]
+    }
+  ]
+}

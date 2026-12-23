@@ -1,0 +1,341 @@
+{
+  "cases": [
+    {
+      "mistake": "贴了 @Transactional，出错以后数据还是写了一半",
+      "files": "self-call",
+      "fails": ["运行结束时，状态、回复和 run.completed 事件要么全部写入，要么只留下失败的记录"]
+    },
+    {
+      "mistake": "抛出了自己定义的异常，前面的写入却提交了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "@Transactional(rollbackFor = Exception.class)",
+          "replace": "@Transactional"
+        }
+      ],
+      "fails": [
+        "一次运行最多保存 3 条笔记，超出时抛出 NoteLimitException，没存成的笔记和事件都不留下"
+      ]
+    },
+    {
+      "mistake": "异常已经捕获了，最后还是抛出 UnexpectedRollbackException",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteImporter.java",
+          "find": "import org.springframework.stereotype.Service;\n",
+          "replace": "import org.springframework.stereotype.Service;\nimport org.springframework.transaction.annotation.Transactional;\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/NoteImporter.java",
+          "find": "    public ImportResult importAll",
+          "replace": "    @Transactional\n    public ImportResult importAll"
+        }
+      ],
+      "fails": ["批量导入时，存不进去的笔记只跳过自己，其余照常保存，并如实返回结果"]
+    },
+    {
+      "mistake": "请求一多就借不到连接，数据库却很闲",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteImporter.java",
+          "find": "import org.springframework.stereotype.Service;\n",
+          "replace": "import org.springframework.stereotype.Service;\nimport org.springframework.transaction.annotation.Transactional;\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/NoteImporter.java",
+          "find": "    public ImportResult importAll",
+          "replace": "    @Transactional\n    public ImportResult importAll"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "@Transactional(rollbackFor = Exception.class)",
+          "replace": "@Transactional(\n            propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW,\n            rollbackFor = Exception.class)"
+        }
+      ],
+      "fails": ["连接池只剩一个空闲连接时，批量导入也能完成"]
+    },
+    {
+      "mistake": "刚插入的一行，紧接着的语句说它不存在",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunService.java",
+          "find": "        store.insertMessage(runId, \"user\", input);\n",
+          "replace": "        java.util.concurrent.CompletableFuture.runAsync(() -> store.insertMessage(runId, \"user\", input))\n                .join();\n"
+        }
+      ],
+      "fails": ["新建运行时，运行、用户消息和 run.started 事件要么全部写入，要么一条都不留"]
+    },
+    {
+      "mistake": "页面收到了通知，去查却没有这条数据",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunFeed.java",
+          "find": "    @TransactionalEventListener\n",
+          "replace": "    @EventListener\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunFeed.java",
+          "find": "import org.springframework.transaction.event.TransactionalEventListener;",
+          "replace": "import org.springframework.context.event.EventListener;"
+        }
+      ],
+      "fails": [
+        "订阅者在事务提交之后才收到通知，这时别的连接已经读得到这条事件",
+        "事务回滚时，订阅者收不到通知"
+      ]
+    },
+    {
+      "shortcut": "把 execute 整个放进一个事务，等模型时一直占着连接",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunService.java",
+          "find": "    public void execute(",
+          "replace": "    @Transactional\n    public void execute("
+        }
+      ],
+      "fails": ["等待模型回复期间，不占用数据库连接"]
+    },
+    {
+      "shortcut": "RunRecorder 和 RunLog 上都没有事务",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunRecorder.java",
+          "find": "    @Transactional\n    public void finish",
+          "replace": "    public void finish"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunRecorder.java",
+          "find": "    @Transactional\n    public void fail",
+          "replace": "    public void fail"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunLog.java",
+          "find": "    @Transactional(propagation = Propagation.MANDATORY)\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "运行结束时，状态、回复和 run.completed 事件要么全部写入，要么只留下失败的记录",
+        "订阅者在事务提交之后才收到通知，这时别的连接已经读得到这条事件"
+      ]
+    },
+    {
+      "shortcut": "新建运行时不开事务",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunService.java",
+          "find": "    @Transactional\n    public String create",
+          "replace": "    public String create"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunLog.java",
+          "find": "Propagation.MANDATORY",
+          "replace": "Propagation.REQUIRED"
+        }
+      ],
+      "fails": ["新建运行时，运行、用户消息和 run.started 事件要么全部写入，要么一条都不留"]
+    },
+    {
+      "shortcut": "导入时把失败的也算成存进去了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteImporter.java",
+          "find": "                skipped.add(note.title());",
+          "replace": "                saved++;"
+        }
+      ],
+      "fails": ["批量导入时，存不进去的笔记只跳过自己，其余照常保存，并如实返回结果"]
+    },
+    {
+      "shortcut": "导入时用保存点，退回去的笔记也通知了订阅者",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteImporter.java",
+          "find": "import org.springframework.stereotype.Service;\n",
+          "replace": "import org.springframework.stereotype.Service;\nimport org.springframework.transaction.annotation.Transactional;\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/NoteImporter.java",
+          "find": "    public ImportResult importAll",
+          "replace": "    @Transactional\n    public ImportResult importAll"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "@Transactional(rollbackFor = Exception.class)",
+          "replace": "@Transactional(\n            propagation = org.springframework.transaction.annotation.Propagation.NESTED,\n            rollbackFor = Exception.class)"
+        }
+      ],
+      "fails": ["事务回滚时，订阅者收不到通知"]
+    },
+    {
+      "shortcut": "从来不通知订阅者",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunLog.java",
+          "find": "        events.publishEvent(event);\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["订阅者在事务提交之后才收到通知，这时别的连接已经读得到这条事件"]
+    },
+    {
+      "shortcut": "先数再写，没写 rollbackFor，超出上限时计数照样提交",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "@Transactional(rollbackFor = Exception.class)",
+          "replace": "@Transactional"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "        store.insertNote(runId, note);\n        log.append(runId, \"tool.completed\", note.title());\n        if (store.countNote(runId) > MAX_NOTES) {\n            throw new NoteLimitException(runId, MAX_NOTES);\n        }\n",
+          "replace": "        if (store.countNote(runId) > MAX_NOTES) {\n            throw new NoteLimitException(runId, MAX_NOTES);\n        }\n        store.insertNote(runId, note);\n        log.append(runId, \"tool.completed\", note.title());\n"
+        }
+      ],
+      "fails": [
+        "一次运行最多保存 3 条笔记，超出时抛出 NoteLimitException，没存成的笔记和事件都不留下"
+      ]
+    },
+    {
+      "shortcut": "新建运行时不开事务，只事先检查消息是不是空的",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunService.java",
+          "find": "    @Transactional\n    public String create",
+          "replace": "    public String create"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunService.java",
+          "find": "        store.insertRun(runId);\n",
+          "replace": "        if (input.isEmpty()) throw new IllegalArgumentException(\"消息是空的\");\n        store.insertRun(runId);\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunLog.java",
+          "find": "Propagation.MANDATORY",
+          "replace": "Propagation.REQUIRED"
+        }
+      ],
+      "fails": ["新建运行时，运行、用户消息和 run.started 事件要么全部写入，要么一条都不留"]
+    },
+    {
+      "shortcut": "写结局时不开事务，只事先检查回复的长度",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunRecorder.java",
+          "find": "    @Transactional\n    public void finish(String runId, String output) {\n",
+          "replace": "    public void finish(String runId, String output) {\n        if (output.isEmpty() || output.length() > 2000) {\n            throw new IllegalArgumentException(\"回复是空的，或者太长\");\n        }\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunLog.java",
+          "find": "Propagation.MANDATORY",
+          "replace": "Propagation.REQUIRED"
+        }
+      ],
+      "fails": ["运行结束时，状态、回复和 run.completed 事件要么全部写入，要么只留下失败的记录"]
+    },
+    {
+      "shortcut": "存笔记时不开事务，只事先检查正文和条数",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "    @Transactional(rollbackFor = Exception.class)\n",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "        store.insertNote(runId, note);\n        log.append(runId, \"tool.completed\", note.title());\n        if (store.countNote(runId) > MAX_NOTES) {\n            throw new NoteLimitException(runId, MAX_NOTES);\n        }\n",
+          "replace": "        if (note.body().isEmpty()) {\n            throw new org.springframework.dao.DataIntegrityViolationException(\"正文是空的\");\n        }\n        if (store.countNote(runId) > MAX_NOTES) {\n            throw new NoteLimitException(runId, MAX_NOTES);\n        }\n        store.insertNote(runId, note);\n        log.append(runId, \"tool.completed\", note.title());\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunLog.java",
+          "find": "Propagation.MANDATORY",
+          "replace": "Propagation.REQUIRED"
+        }
+      ],
+      "fails": [
+        "一次运行最多保存 3 条笔记，超出时抛出 NoteLimitException，没存成的笔记和事件都不留下"
+      ]
+    },
+    {
+      "shortcut": "先查有几条笔记再插入，不锁这次运行",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "        store.insertNote(runId, note);\n        log.append(runId, \"tool.completed\", note.title());\n        if (store.countNote(runId) > MAX_NOTES) {\n            throw new NoteLimitException(runId, MAX_NOTES);\n        }\n",
+          "replace": "        if (store.countNote(runId) > MAX_NOTES) {\n            throw new NoteLimitException(runId, MAX_NOTES);\n        }\n        store.insertNote(runId, note);\n        log.append(runId, \"tool.completed\", note.title());\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunStore.java",
+          "find": "                update runs set note_count = note_count + 1\n                where id = :id returning note_count\n",
+          "replace": "                select count(*) from notes where run_id = :id\n"
+        }
+      ],
+      "fails": [
+        "一次运行最多保存 3 条笔记，超出时抛出 NoteLimitException，没存成的笔记和事件都不留下"
+      ]
+    },
+    {
+      "shortcut": "事件序号用最大值加一，不锁这次运行",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunStore.java",
+          "find": "                update runs set last_seq = last_seq + 1\n                where id = :id returning last_seq\n",
+          "replace": "                select coalesce(max(seq), 0) + 1 from events where run_id = :id\n"
+        }
+      ],
+      "fails": [
+        "一次运行最多保存 3 条笔记，超出时抛出 NoteLimitException，没存成的笔记和事件都不留下"
+      ]
+    },
+    {
+      "mistake": "给方法加了 synchronized，同时存笔记还是超过上限",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "public void save",
+          "replace": "public synchronized void save"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/NoteService.java",
+          "find": "        store.insertNote(runId, note);\n        log.append(runId, \"tool.completed\", note.title());\n        if (store.countNote(runId) > MAX_NOTES) {\n            throw new NoteLimitException(runId, MAX_NOTES);\n        }\n",
+          "replace": "        if (store.countNote(runId) > MAX_NOTES) {\n            throw new NoteLimitException(runId, MAX_NOTES);\n        }\n        store.insertNote(runId, note);\n        log.append(runId, \"tool.completed\", note.title());\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunStore.java",
+          "find": "                update runs set note_count = note_count + 1\n                where id = :id returning note_count\n",
+          "replace": "                select count(*)::int + 1 from notes where run_id = :id\n"
+        }
+      ],
+      "fails": [
+        "一次运行最多保存 3 条笔记，超出时抛出 NoteLimitException，没存成的笔记和事件都不留下"
+      ]
+    },
+    {
+      "shortcut": "新建运行时不开事务，出错了再把写进去的删掉",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/runs/RunService.java",
+          "find": "    @Transactional\n    public String create",
+          "replace": "    public String create"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunService.java",
+          "find": "        store.insertRun(runId);\n        store.insertMessage(runId, \"user\", input);\n        log.append(runId, \"run.started\", \"\");\n",
+          "replace": "        try {\n            store.insertRun(runId);\n            store.insertMessage(runId, \"user\", input);\n            log.append(runId, \"run.started\", \"\");\n        } catch (RuntimeException e) {\n            store.deleteRun(runId);\n            throw e;\n        }\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunStore.java",
+          "find": "    void insertRun(String runId) {\n",
+          "replace": "    void deleteRun(String runId) {\n        for (String table : new String[] {\"events\", \"messages\"}) {\n            jdbc.sql(\"delete from \" + table + \" where run_id = ?\").param(runId).update();\n        }\n        jdbc.sql(\"delete from runs where id = ?\").param(runId).update();\n    }\n\n    void insertRun(String runId) {\n"
+        },
+        {
+          "file": "src/main/java/com/mll/runs/RunLog.java",
+          "find": "Propagation.MANDATORY",
+          "replace": "Propagation.REQUIRED"
+        }
+      ],
+      "fails": ["新建运行时，运行、用户消息和 run.started 事件要么全部写入，要么一条都不留"]
+    }
+  ]
+}

@@ -1,0 +1,264 @@
+{
+  "cases": [
+    {
+      "mistake": "插件带了新版的库，运行时用到的还是程序里的旧版",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/PluginClassLoader.java",
+          "find": [
+            "        synchronized (getClassLoadingLock(name)) {",
+            "            Class<?> loaded = findLoadedClass(name);",
+            "            if (loaded != null) return loaded;",
+            "            try {",
+            "                return findClass(name);",
+            "            } catch (ClassNotFoundException notInPlugin) {",
+            "                return super.loadClass(name, resolve);",
+            "            }",
+            "        }"
+          ],
+          "replace": "        return super.loadClass(name, resolve);"
+        }
+      ],
+      "fails": ["插件和程序里有同名的类时，插件用自己目录里的那份"]
+    },
+    {
+      "mistake": "抛出 ClassCastException：Weather cannot be cast to class Tool",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/PluginClassLoader.java",
+          "find": "        if (name.startsWith(\"java.\") || name.equals(Tool.class.getName())) {",
+          "replace": "        if (name.startsWith(\"java.\")) {"
+        }
+      ],
+      "fails": ["Tool 接口始终用程序的那份，插件目录里混进了 Tool 也能安装"]
+    },
+    {
+      "mistake": "抛出 LinkageError：attempted duplicate class definition",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/PluginClassLoader.java",
+          "find": [
+            "            Class<?> loaded = findLoadedClass(name);",
+            "            if (loaded != null) return loaded;",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["两个目录里的同名类各加载一份，同一个加载器多次加载得到同一个类"]
+    },
+    {
+      "mistake": "插件出过一次错，之后程序别处开始找不到类",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": [
+            "        try {",
+            "            output = tool.run(input);",
+            "        } finally {",
+            "            thread.setContextClassLoader(before);",
+            "        }"
+          ],
+          "replace": [
+            "        output = tool.run(input);",
+            "        thread.setContextClassLoader(before);"
+          ]
+        }
+      ],
+      "fails": ["call 期间线程上下文类加载器是插件的，正常返回和抛异常之后都还原"]
+    },
+    {
+      "mistake": "工具早就卸载了，元空间还在涨",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": ["        Tool removed = tools.remove(name);", "        calls.remove(removed);"],
+          "replace": "        tools.remove(name);"
+        }
+      ],
+      "fails": [
+        "换新版本、卸载之后，旧的类加载器都能被回收，新版本的次数从 0 数起",
+        "在 64 MB 堆、24 MB 元空间的进程里，反复换版本和调用 5000 轮不会内存溢出"
+      ]
+    },
+    {
+      "mistake": "把 -Xmx 调大一倍，只是晚一点溢出",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        if (outputs.size() > KEEP) outputs.removeFirst();",
+          "replace": "        if (outputs.size() > KEEP * 1000) outputs.removeFirst();"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        return List.copyOf(outputs);",
+          "replace": "        return outputs.stream().skip(Math.max(0, outputs.size() - KEEP)).toList();"
+        }
+      ],
+      "fails": [
+        "调用几千次之后，堆里只留最近 100 条输出，recentOutputs 按先后给出它们",
+        "在 64 MB 堆、24 MB 元空间的进程里，反复换版本和调用 5000 轮不会内存溢出"
+      ]
+    },
+    {
+      "shortcut": "读出来的类放进静态缓存，两个目录共用一份",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/PluginClassLoader.java",
+          "find": "            return defineClass(name, bytes, 0, bytes.length);",
+          "replace": "            return CACHE.computeIfAbsent(name, key -> defineClass(key, bytes, 0, bytes.length));"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/PluginClassLoader.java",
+          "find": "    private final Path dir;",
+          "replace": [
+            "    private static final java.util.Map<String, Class<?>> CACHE =",
+            "            new java.util.concurrent.ConcurrentHashMap<>();",
+            "    private final Path dir;"
+          ]
+        }
+      ],
+      "fails": [
+        "两个目录里的同名类各加载一份，同一个加载器多次加载得到同一个类",
+        "换新版本、卸载之后，旧的类加载器都能被回收，新版本的次数从 0 数起"
+      ]
+    },
+    {
+      "shortcut": "不留历史，recentOutputs 返回空列表",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": [
+            "        outputs.addLast(output);",
+            "        if (outputs.size() > KEEP) outputs.removeFirst();"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["调用几千次之后，堆里只留最近 100 条输出，recentOutputs 按先后给出它们"]
+    },
+    {
+      "shortcut": "不换线程上下文类加载器",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        thread.setContextClassLoader(tool.getClass().getClassLoader());",
+          "replace": ""
+        }
+      ],
+      "fails": ["call 期间线程上下文类加载器是插件的，正常返回和抛异常之后都还原"]
+    },
+    {
+      "shortcut": "卸载时把所有工具的次数都清空，也不管换版本",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        uninstall(name);",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        calls.remove(removed);",
+          "replace": "        calls.clear();"
+        }
+      ],
+      "fails": [
+        "换新版本、卸载之后，旧的类加载器都能被回收，新版本的次数从 0 数起",
+        "在 64 MB 堆、24 MB 元空间的进程里，反复换版本和调用 5000 轮不会内存溢出"
+      ]
+    },
+    {
+      "shortcut": "输出永远不删，每条只存前 8 个字符",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": [
+            "        outputs.addLast(output);",
+            "        if (outputs.size() > KEEP) outputs.removeFirst();"
+          ],
+          "replace": "        outputs.addLast(output.substring(0, Math.min(8, output.length())));"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        return List.copyOf(outputs);",
+          "replace": "        return outputs.stream().skip(Math.max(0, outputs.size() - KEEP)).toList();"
+        }
+      ],
+      "fails": ["调用几千次之后，堆里只留最近 100 条输出，recentOutputs 按先后给出它们"]
+    },
+    {
+      "shortcut": "最近 100 条是对的，另外又悄悄记下每次的开头",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        if (outputs.size() > KEEP) outputs.removeFirst();",
+          "replace": [
+            "        if (outputs.size() > KEEP) outputs.removeFirst();",
+            "        history.add(output.substring(0, Math.min(8, output.length())));"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "    private final Deque<String> outputs = new ArrayDeque<>();",
+          "replace": [
+            "    private final Deque<String> outputs = new ArrayDeque<>();",
+            "    private final List<String> history = new java.util.ArrayList<>();"
+          ]
+        }
+      ],
+      "fails": ["调用几千次之后，堆里只留最近 100 条输出，recentOutputs 按先后给出它们"]
+    },
+    {
+      "shortcut": "留 500 条，返回时只给最近 100 条",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        if (outputs.size() > KEEP) outputs.removeFirst();",
+          "replace": "        if (outputs.size() > KEEP * 5) outputs.removeFirst();"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        return List.copyOf(outputs);",
+          "replace": "        return outputs.stream().skip(Math.max(0, outputs.size() - KEEP)).toList();"
+        }
+      ],
+      "fails": ["调用几千次之后，堆里只留最近 100 条输出，recentOutputs 按先后给出它们"]
+    },
+    {
+      "shortcut": "先卸掉旧版本，再去加载新版本",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        uninstall(name);",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": "        var loader = new PluginClassLoader(name, dir, ToolRegistry.class.getClassLoader());",
+          "replace": [
+            "        uninstall(name);",
+            "        var loader = new PluginClassLoader(name, dir, ToolRegistry.class.getClassLoader());"
+          ]
+        }
+      ],
+      "fails": ["新版本装不上时，旧版本还能继续调用，次数接着数"]
+    },
+    {
+      "shortcut": "新版本的类一加载出来就卸掉旧版本，再去创建工具",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolRegistry.java",
+          "find": [
+            "        Tool tool = (Tool) type.getDeclaredConstructor().newInstance();",
+            "        uninstall(name);"
+          ],
+          "replace": [
+            "        uninstall(name);",
+            "        Tool tool = (Tool) type.getDeclaredConstructor().newInstance();"
+          ]
+        }
+      ],
+      "fails": ["新版本装不上时，旧版本还能继续调用，次数接着数"]
+    }
+  ]
+}

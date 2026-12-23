@@ -7,7 +7,18 @@ from starlette.responses import JSONResponse
 
 # endregion errors-imports
 
-type ApiErrorCode = Literal["invalid_request", "unauthorized", "not_found", "internal_error"]
+# 除了 request_rejected，都是 2.8 登记过的错误码
+type ApiErrorCode = Literal[
+    "invalid_request",
+    "unauthorized",
+    "not_found",
+    "payload_too_large",
+    "unsupported_media_type",
+    "rate_limited",
+    "internal_error",
+    "service_unavailable",
+    "request_rejected",
+]
 
 
 class ApiError(Exception):

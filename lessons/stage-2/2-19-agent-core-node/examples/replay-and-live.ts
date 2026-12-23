@@ -60,7 +60,7 @@ class EventLog {
 // region strategies
 type Connect = (log: EventLog, send: Listener) => void | Promise<void>;
 
-/** 先查库再订阅，中间没有 await：参考实现的写法反过来，在 Node 里照样正确。 */
+/** 先查库再订阅，中间没有 await，所以没漏；发送时要等客户端读走数据，就成了下面那种。 */
 const replayThenSubscribeSync: Connect = (log, send) => {
   for (const event of log.listAfter(0)) send(event);
   log.subscribe(send);

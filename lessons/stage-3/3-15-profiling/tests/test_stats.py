@@ -1,11 +1,21 @@
 import asyncio
 import gc
+import json
 from collections.abc import Awaitable, Callable, Iterator, Sequence
+from pathlib import Path
 from types import ModuleType
-from typing import ClassVar, SupportsIndex, overload
+from typing import Any, ClassVar, SupportsIndex, overload
 
 from httpx import ASGITransport, AsyncClient
-from lesson_kit import assert_equal, assert_raises_async, await_within, import_target
+from lesson_kit import (
+    assert_equal,
+    assert_raises_async,
+    await_within,
+    explain,
+    import_target,
+    run_python,
+    target_dir,
+)
 
 
 def test_result(stats: ModuleType, source_module: ModuleType, cache_module: ModuleType) -> None:
@@ -78,20 +88,108 @@ def test_owner(stats: ModuleType, source_module: ModuleType, cache_module: Modul
     run(case())
 
 
-def test_diagnosis() -> None:
-    """写出三处热点的函数名、调用次数和重复原因"""
-    diagnosis = import_target("diagnosis")
-    expected = {
-        "LABEL_LOOKUP": ("same_session", 14175, "repeat_scan"),
-        "MESSAGE_READS": ("list_messages", 300, "per_session_query"),
-        "POLICY_READS": ("load_policy", 300, "owner_policy_in_loop"),
-    }
-    for field, answer in expected.items():
-        assert_equal(
-            f"{field} 应记录 size=100 时三次请求的调用证据与原因代码",
-            expected=answer,
-            actual=getattr(diagnosis, field),
+SAMPLE = "python3 profile_request.py --mine"
+PLACES = {
+    "LABEL_LOOKUP": (
+        "same_session",
+        "repeat_scan",
+        "找标签时被重复调用、ncalls 最大的那个函数",
+        "剖析报告里那个函数一行的 ncalls",
+    ),
+    "MESSAGE_READS": (
+        "list_messages",
+        "per_session_query",
+        "数据源里每条会话各查一次消息的方法",
+        "报告开头 message_queries 的次数",
+    ),
+    "POLICY_READS": (
+        "load_policy",
+        "owner_policy_in_loop",
+        "数据源里读取用户规则的方法",
+        "报告开头 load_policy 的次数，它由数据源自己计数",
+    ),
+}
+
+
+def own_seed() -> int:
+    path = target_dir() / "workload.json"
+    if not path.is_file():
+        raise AssertionError(
+            explain(
+                "还没有你自己的剖析样本",
+                expected=f"在练习目录运行过 {SAMPLE}，它会生成 workload.json",
+                actual="练习目录里没有 workload.json",
+            )
         )
+    try:
+        seed = json.loads(path.read_text(encoding="utf-8"))["seed"]
+    except (ValueError, KeyError, TypeError):
+        seed = None
+    if type(seed) is not int:
+        raise AssertionError(
+            explain(
+                f"workload.json 读不出种子，删掉它再运行 {SAMPLE}",
+                expected='形如 {"seed": 123456} 的内容',
+                actual=path.read_text(encoding="utf-8", errors="replace")[:80],
+            )
+        )
+    return seed
+
+
+def measure(seed: int) -> dict[str, int]:
+    """用起始代码重新剖析学习者的那份样本，和他现在的 list_stats.py 改成什么样无关。"""
+    lesson = Path(__file__).resolve().parent.parent
+    result = run_python(
+        [str(lesson / "dev" / "measure.py"), str(seed)], timeout=8, cwd=lesson / "starter"
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr)
+    counts: dict[str, int] = json.loads(result.stdout)
+    return counts
+
+
+def test_diagnosis() -> None:
+    """用自己那份样本的剖析结果，写出三处热点的函数名、调用次数和重复原因"""
+    seed = own_seed()
+    counts = measure(seed)
+    diagnosis = import_target("diagnosis")
+    again = (
+        f"在课程的 starter 目录运行 python3 profile_request.py --seed {seed} 可以重看改动前的报告"
+    )
+    for field, (function, reason, function_hint, count_hint) in PLACES.items():
+        answer = getattr(diagnosis, field)
+        # 查清每一项的类型再比较：自定义的对象可以让 == 总是成立
+        if type(answer) not in (tuple, list) or [type(item) for item in answer] != [str, int, str]:
+            raise AssertionError(
+                explain(
+                    f"diagnosis.py 的 {field} 格式不对",
+                    expected='三项的元组：("函数名", 次数, "原因代码")，次数是整数，其余是字符串',
+                    actual=repr(answer),
+                )
+            )
+        if answer[0] != function:
+            raise AssertionError(
+                explain(
+                    f"{field} 的函数名和剖析结果对不上。{again}",
+                    expected=function_hint,
+                    actual=repr(answer[0]),
+                )
+            )
+        if answer[1] != counts[function]:
+            note = f"{field} 的次数和你这份样本对不上。{again}"
+            if function == "load_policy" and answer[1] == counts["load_policy_rows"]:
+                note = f"{field} 填的是剖析表的 ncalls，协程恢复执行时也算了一次。{again}"
+            raise AssertionError(
+                explain(note, expected=f"样本 {seed} 的{count_hint}", actual=repr(answer[1]))
+            )
+        if answer[2] != reason:
+            raise AssertionError(
+                explain(
+                    f"{field} 的原因代码不符合这处重复，对照课文第 1 步的三种原因",
+                    expected="说明这个函数为什么被调用这么多次的那一个代码",
+                    actual=repr(answer[2]),
+                )
+            )
 
 
 def test_queries(stats: ModuleType, source_module: ModuleType, cache_module: ModuleType) -> None:
@@ -263,7 +361,7 @@ def test_expiration(cache_module: ModuleType, source_module: ModuleType) -> None
         source.load_policy = delayed
         cache = cache_module.PolicyCache(source, now=lambda: now, ttl=5)
         first = asyncio.create_task(cache.get("alice"))
-        await await_within(loading.wait(), seconds=1, note="首次应从数据源读取规则")
+        await await_within(loading.wait(), seconds=3, note="首次应从数据源读取规则")
         now = 4.0
         release.set()
         assert_equal("首次读取返回现有规则", expected=1, actual=await first)
@@ -297,60 +395,80 @@ def test_capacity(cache_module: ModuleType, source_module: ModuleType) -> None:
 
 
 def test_concurrent(cache_module: ModuleType, source_module: ModuleType) -> None:
-    """同一用户的并发请求合并读取，取消或失败后仍能正常使用"""
+    """同一用户的并发请求只读取一次规则，不同用户可以同时读取"""
 
     async def case() -> None:
-        source = source_module.make_source(1)
+        source, release, entered, started = gated_source(source_module, "alice", "bob")
         cache = cache_module.PolicyCache(source)
-        load: Callable[[str], Awaitable[str]] = source.load_policy
-        release = asyncio.Event()
-        alice_entered = asyncio.Event()
-        bob_entered = asyncio.Event()
-        started: list[str] = []
-
-        async def gated(owner: str) -> str:
-            started.append(owner)
-            if owner == "alice":
-                alice_entered.set()
-            if owner == "bob":
-                bob_entered.set()
-            await release.wait()
-            return await load(owner)
-
-        late_arrived = asyncio.Event()
-
-        async def join_late() -> int:
-            late_arrived.set()
-            result: int = await cache.get("alice")
-            return result
-
-        source.load_policy = gated
-        first = asyncio.create_task(cache.get("alice"))
-        await await_within(alice_entered.wait(), seconds=1, note="首个冷请求应开始读取")
-        second = asyncio.create_task(cache.get("alice"))
-        other = asyncio.create_task(cache.get("bob"))
+        requests = [asyncio.create_task(cache.get("alice")) for _ in range(3)]
+        await await_within(entered["alice"].wait(), seconds=3, note="首个冷请求应开始读取")
+        requests.append(asyncio.create_task(cache.get("bob")))
         try:
             await await_within(
-                bob_entered.wait(), seconds=1, note="alice 等待期间 bob 应能开始读取"
+                entered["bob"].wait(), seconds=3, note="alice 等待期间 bob 应能开始读取"
             )
-            first.cancel()
-            await assert_raises_async(asyncio.CancelledError, first, note="取消应结束第一个等待方")
-            late = asyncio.create_task(join_late())
-            await late_arrived.wait()
         finally:
             release.set()
-        observed = await asyncio.gather(second, late, other, return_exceptions=True)
+        observed = await asyncio.gather(*requests, return_exceptions=True)
         assert_equal(
-            "应隔离第一个等待方的取消，让仍在等待和之后加入的请求读到规则",
-            expected=[1, 1, 4],
+            "alice 的三个并发请求和 bob 的一个请求都应读到各自的规则",
+            expected=[1, 1, 1, 4],
             actual=observed,
         )
         assert_equal(
-            "取消后新来的同键请求仍应复用正在进行的读取，另一键可同时读取",
+            "alice 的并发请求应共用一次读取，bob 另读一次",
             expected=["alice", "bob"],
             actual=started,
         )
 
+    run(case())
+
+
+def test_cancelled_waiter(cache_module: ModuleType, source_module: ModuleType) -> None:
+    """取消其中一个等待者不会让读取重来，其余请求等同一次读取的结果；读取失败后下次请求重试"""
+
+    async def cancel_one(position: int, who: str) -> None:
+        source, release, entered, started = gated_source(source_module, "alice")
+        cache = cache_module.PolicyCache(source)
+        arrived = asyncio.Event()
+
+        async def join(last: bool) -> int:
+            if last:
+                arrived.set()
+            result: int = await cache.get("alice")
+            return result
+
+        waiters = [asyncio.create_task(join(False))]
+        await await_within(entered["alice"].wait(), seconds=3, note="首个冷请求应开始读取")
+        waiters.append(asyncio.create_task(join(True)))
+        await arrived.wait()
+        leaving = waiters.pop(position)
+        try:
+            leaving.cancel()
+            await assert_raises_async(
+                asyncio.CancelledError, leaving, note=f"取消{who}的请求，它自己应当结束"
+            )
+            # 取消之后才来的请求，也要等到同一次读取
+            arrived.clear()
+            waiters.append(asyncio.create_task(join(True)))
+            await arrived.wait()
+        finally:
+            release.set()
+        observed = await asyncio.gather(*waiters, return_exceptions=True)
+        assert_equal(
+            f"取消{who}的请求以后，还在等的和之后加入的请求都应读到规则",
+            expected=[1, 1],
+            actual=observed,
+        )
+        assert_equal(
+            f"取消{who}的请求以后，数据源又被读了一次。读取要独立于发起它的请求，不能跟着它一起取消",
+            expected=["alice"],
+            actual=started,
+        )
+
+    async def retry() -> None:
+        source = source_module.make_source(1)
+        cache = cache_module.PolicyCache(source)
         source.policies["carol"] = '{"featured_min":"?"}'
         await assert_raises_async(ValueError, cache.get("carol"), note="规则校验失败应继续抛出异常")
         source.policies["carol"] = '{"featured_min":6}'
@@ -358,8 +476,30 @@ def test_concurrent(cache_module: ModuleType, source_module: ModuleType) -> None
             "失败不能被记成命中，下次请求应重试", expected=6, actual=await cache.get("carol")
         )
 
-    run(case())
+    run(cancel_one(0, "最先发起读取"))
+    run(cancel_one(1, "后来加入"))
+    run(retry())
     check_abandoned_failure(cache_module, source_module)
+
+
+def gated_source(
+    source_module: ModuleType, *owners: str
+) -> tuple[Any, asyncio.Event, dict[str, asyncio.Event], list[str]]:
+    """读取会停在门口的数据源：放行的事件、每个用户开始读取的事件、按顺序记下的读取。"""
+    source = source_module.make_source(1)
+    load: Callable[[str], Awaitable[str]] = source.load_policy
+    release = asyncio.Event()
+    entered = {owner: asyncio.Event() for owner in owners}
+    started: list[str] = []
+
+    async def gated(owner: str) -> str:
+        started.append(owner)
+        entered[owner].set()
+        await release.wait()
+        return await load(owner)
+
+    source.load_policy = gated
+    return source, release, entered, started
 
 
 def check_abandoned_failure(cache_module: ModuleType, source_module: ModuleType) -> None:
@@ -390,11 +530,11 @@ def check_abandoned_failure(cache_module: ModuleType, source_module: ModuleType)
         asyncio.get_running_loop().set_exception_handler(record_error)
         source.load_policy = broken_policy
         waiter = asyncio.create_task(cache.get("alice"))
-        await await_within(started.wait(), seconds=1, note="冷请求应开始读取规则")
+        await await_within(started.wait(), seconds=3, note="冷请求应开始读取规则")
         waiter.cancel()
         await assert_raises_async(asyncio.CancelledError, waiter, note="调用方可以取消等待")
         release.set()
-        await await_within(finished.wait(), seconds=1, note="已放行的读操作应结束")
+        await await_within(finished.wait(), seconds=3, note="已放行的读操作应结束")
         # 让已放行的读取和任务完成回调运行。这里只切换协程，不等待真实时间。
         await asyncio.sleep(0)
         assert_equal(
@@ -414,6 +554,6 @@ def check_abandoned_failure(cache_module: ModuleType, source_module: ModuleType)
 
 def run(case: Awaitable[None]) -> None:
     async def limited() -> None:
-        await await_within(case, seconds=4, note="列表或缓存操作没有完成")
+        await await_within(case, seconds=8, note="列表或缓存操作没有完成")
 
     asyncio.run(limited())

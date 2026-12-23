@@ -20,13 +20,16 @@ import { knowledgeUnavailable, type KnowledgeApi } from './knowledge.ts';
 import { createRealtimeBridge, RealtimeError } from './realtime.ts';
 import {
   hasFields,
+  hasHiddenCharacters,
   idValue,
   isId,
   queryId,
   readBody,
   readIdempotencyKey,
+  requestUrl,
   stringValue,
 } from './request.ts';
+import { createRunCreations, type RunRequest } from './run-creations.ts';
 import {
   parseAgentSnapshot,
   Store,
@@ -53,6 +56,7 @@ interface BffOptions {
   realtimeUrl: string;
   apiKey: string;
   allowedOrigins: string[];
+  runRecoveryMs?: number;
 }
 
 export function createBffApp(options: BffOptions) {
@@ -60,7 +64,6 @@ export function createBffApp(options: BffOptions) {
   const store = new Store(options.databasePath);
   const { agent, knowledge } = options;
   const tasks = createTasks(store.tasks, agent, options.runner);
-  const creations = new Map<string, Promise<void>>();
   const realtime = createRealtimeBridge({
     realtimeUrl: options.realtimeUrl,
     apiKey: options.apiKey,
@@ -86,16 +89,26 @@ export function createBffApp(options: BffOptions) {
     },
   });
 
+  const creations = createRunCreations({
+    store,
+    agent,
+    onStored: (sessionId, runId) => realtime.notifySessionMapped(sessionId, runId),
+    intervalMs: options.runRecoveryMs,
+  });
+
   const server = createServer((request, response) => {
     void handle(request, response);
   });
   server.on('upgrade', (request, socket, head) => realtime.handleUpgrade(request, socket, head));
   let stopping: Promise<void> | undefined;
   function stopTasks(): Promise<void> {
-    stopping ??= tasks.close();
+    stopping ??= Promise.all([tasks.close(), creations.close()]).then(() => undefined);
     return stopping;
   }
-  server.on('listening', () => tasks.start());
+  server.on('listening', () => {
+    tasks.start();
+    creations.start();
+  });
   server.on('close', () => {
     realtime.close();
     void stopTasks().then(() => store.close());
@@ -111,64 +124,15 @@ export function createBffApp(options: BffOptions) {
     return terminal(run.status) ? run : store.updateRun(run, await agent.getRun(run.id));
   }
 
-  // 上游创建要等待网络。按会话排队，其他会话可以独立执行。
   async function createRun(
     context: Stage12RequestContext,
     sessionId: string,
-    submission:
-      | { input: string; projectId?: string }
-      | { knowledgeKey: string; resolveInput: () => Promise<string> },
+    submission: RunRequest,
     key: string,
   ): Promise<{ run: Run; status: 200 | 201 }> {
-    const previous = creations.get(sessionId) ?? Promise.resolve();
-    const operation = previous.then(async () => {
-      // 先查原请求，重放时复用已落库的计划，即使知识服务暂时不可用。
-      let reservation = store.checkRunReservation(context, sessionId, key, submission);
-      if (!reservation) {
-        const input = 'input' in submission ? submission.input : await submission.resolveInput();
-        reservation = store.reserveRun(context, sessionId, key, submission, input);
-      }
-      if (reservation.runId !== null) {
-        const existing = store.findRun(context, reservation.runId);
-        if (!existing) throw new Error('幂等记录对应的运行不存在');
-        return { run: existing, status: 200 as const, cached: true };
-      }
-
-      let created;
-      try {
-        created = await agent.createRun({
-          input: reservation.input,
-          idempotencyKey: key,
-          context: { ...context, requestId: reservation.requestId },
-          agentSnapshot: parseAgentSnapshot(reservation.agentSnapshot),
-          ...(reservation.upstreamSessionId === null
-            ? {}
-            : { upstreamSessionId: reservation.upstreamSessionId }),
-        });
-      } catch (error) {
-        // 请求超时后上游可能已创建运行。保留意向，使用同一个键重试。
-        if (error instanceof AgentError && error.status < 500 && !error.retryable) {
-          store.discardRunRequest(context, key);
-        }
-        throw error;
-      }
-
-      const run = store.recordRun(context, reservation, key, created);
-      realtime.notifySessionMapped(sessionId, run.id);
-      return { run, status: created.created ? (201 as const) : (200 as const), cached: false };
-    });
-
-    const finished = operation.then(
-      () => undefined,
-      () => undefined,
-    );
-    creations.set(sessionId, finished);
-    const result = await operation.finally(() => {
-      if (creations.get(sessionId) === finished) creations.delete(sessionId);
-    });
+    const { run, created, replayed } = await creations.create(context, sessionId, submission, key);
     // 重放只读运行状态，释放创建队列后再查上游。
-    const run = result.cached ? await refresh(result.run) : result.run;
-    return { run: publicRun(run), status: result.status };
+    return { run: publicRun(replayed ? await refresh(run) : run), status: created ? 201 : 200 };
   }
 
   async function history(
@@ -200,7 +164,8 @@ export function createBffApp(options: BffOptions) {
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     let requestId: string = randomUUID();
     try {
-      const url = new URL(request.url ?? '/', 'http://localhost');
+      const url = requestUrl(request);
+      if (!url) throw notFound();
       const method = request.method;
       const path = url.pathname;
       if (method === 'GET' && path === '/healthz') {
@@ -234,6 +199,7 @@ export function createBffApp(options: BffOptions) {
         if (!hasFields(body, 'name')) throw invalid('body');
         if (typeof body.name !== 'string' || !body.name.isWellFormed()) throw invalid('name');
         const name = stringValue(body.name.trim(), 'name', 48);
+        if (hasHiddenCharacters(name)) throw invalid('name');
         sendJson(response, 201, { workspace: store.createWorkspace(context, name) });
         return;
       }

@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { App } from '../app.ts';
 import { streamEvents } from '../routes/events.ts';
 import { getHealth } from '../routes/health.ts';
+import { getNote, getNotes } from '../routes/notes.ts';
 import { getRunById, postApproval, postCancel, postRun } from '../routes/runs.ts';
 import { getSessionMessages } from '../routes/sessions.ts';
 import { authenticate } from './auth.ts';
@@ -16,7 +17,9 @@ const router = new Router()
   .add('GET', '/v1/runs/:runId/events', streamEvents)
   .add('POST', '/v1/runs/:runId/cancel', postCancel)
   .add('POST', '/v1/runs/:runId/approvals/:callId', postApproval)
-  .add('GET', '/v1/sessions/:sessionId/messages', getSessionMessages);
+  .add('GET', '/v1/sessions/:sessionId/messages', getSessionMessages)
+  .add('GET', '/v1/notes', getNotes)
+  .add('GET', '/v1/notes/:noteId', getNote);
 
 export function createHttpServer(app: App): Server {
   return createServer((request, response) => {
@@ -29,7 +32,7 @@ export function createHttpServer(app: App): Server {
 // region 处理请求
 /** 每个请求依次经过：跨域 → 预检 → 健康检查 → 鉴权 → 路由。 */
 async function handleRequest(app: App, request: IncomingMessage, response: ServerResponse) {
-  const url = new URL(request.url ?? '/', 'http://localhost');
+  const url = parseTarget(request.url ?? '/');
   const method = request.method ?? 'GET';
 
   applyCors(request, response, app.corsOrigins);
@@ -51,6 +54,16 @@ async function handleRequest(app: App, request: IncomingMessage, response: Serve
   await route.handler({ app, request, response, url, params: route.params, owner });
 }
 // endregion 处理请求
+
+/**
+ * 解析请求行里的地址。直接写 `new URL(target, base)` 的话，`//` 会被当成「省略协议的地址」而抛错，
+ * 所以先拼上来源再解析；仍然解析不了的按不存在的路径处理。
+ */
+function parseTarget(target: string): URL {
+  const url = URL.parse(`http://localhost${target}`);
+  if (url === null) throw notFound('接口');
+  return url;
+}
 
 function sendError(response: ServerResponse, error: unknown): void {
   // 事件流已经开始输出后不能再改状态码，只能断开连接

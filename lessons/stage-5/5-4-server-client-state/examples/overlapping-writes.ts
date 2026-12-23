@@ -1,20 +1,25 @@
 import { createSessionApi } from '../solution/src/session-api.ts';
-import { createSessionCache, getVisibleRows } from '../solution/src/session-cache.ts';
+import { createSessionCache } from '../solution/src/session-cache.ts';
 
-const cache = createSessionCache(createSessionApi(), 'reviewer');
+const api = createSessionApi();
+const cache = createSessionCache(api, 'reviewer');
 
 function print(label: string) {
-  const rows = getVisibleRows(cache.getSnapshot());
-  const badges = rows.map((row) => `${row.id} ${row.archived ? '已归档' : '进行中'}`);
+  const badges = cache
+    .getView()
+    .rows.map((row) => `${row.id} ${row.archived ? '已归档' : '进行中'}`);
   console.log(`${label}｜${badges.join('，')}`);
 }
 
 // #region demonstration
-await cache.refresh('normal');
+await cache.refresh();
 print('初始');
-const oldRead = cache.refresh('slow');
-const failed = cache.setArchived('01', true, 'fail');
-const succeeded = cache.setArchived('02', true, 'normal');
+api.modes.read = 'slow';
+const oldRead = cache.refresh();
+api.modes.write = 'fail';
+const failed = cache.setArchived('01', true);
+api.modes.write = 'normal';
+const succeeded = cache.setArchived('02', true);
 print('两行同时待确认');
 await succeeded;
 await failed;

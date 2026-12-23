@@ -8,6 +8,8 @@ import tseslint from 'typescript-eslint';
 export default defineConfig(
   // ESLint 默认不读 .gitignore：直接引用它，生成物、依赖和本地目录只在一处维护
   includeIgnoreFile(fileURLToPath(new URL('.gitignore', import.meta.url))),
+  // 错误实现故意写错；其他正确写法在原位置不属于任何 tsconfig，由 scripts/lint 叠到参考答案上检查
+  { ignores: ['lessons/**/wrong/**', 'lessons/**/correct/**'] },
   js.configs.recommended,
   tseslint.configs.recommendedTypeChecked,
   {

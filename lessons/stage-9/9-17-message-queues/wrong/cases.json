@@ -1,0 +1,371 @@
+{
+  "cases": [
+    {
+      "mistake": "服务重启以后，同一条通知收到了两次",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationHandler.java",
+          "find": ["    @Transactional", "    public boolean handle"],
+          "replace": "    public boolean handle"
+        },
+        {
+          "file": "src/main/java/com/mll/notify/NotificationHandler.java",
+          "find": [
+            "        int first = jdbc.sql(\"\"\"",
+            "                        insert into processed_events (event_id) values (:id)",
+            "                        on conflict do nothing",
+            "                        \"\"\")",
+            "                .param(\"id\", event.id())",
+            "                .update();",
+            "        if (first == 0) return false;"
+          ],
+          "replace": [
+            "        long seen = jdbc.sql(\"select count(*) from processed_events where event_id = :id\")",
+            "                .param(\"id\", event.id())",
+            "                .query(Long.class)",
+            "                .single();",
+            "        if (seen > 0) return false;"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/notify/NotificationHandler.java",
+          "find": "        return true;",
+          "replace": [
+            "        jdbc.sql(\"insert into processed_events (event_id) values (:id) on conflict do nothing\")",
+            "                .param(\"id\", event.id())",
+            "                .update();",
+            "        return true;"
+          ]
+        }
+      ],
+      "fails": ["处理到一半或还没确认时进程被杀，重启后不丢也不重复"]
+    },
+    {
+      "mistake": "运行显示已完成，通知却一直没来",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/RunService.java",
+          "find": ["    @Transactional", "    public void finish"],
+          "replace": "    public void finish"
+        }
+      ],
+      "fails": ["运行的状态和要发的事件一起提交，事件写不进去时状态也不变"]
+    },
+    {
+      "mistake": "进程一重启，正在处理的几条就没了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationConsumer.java",
+          "find": "            handler.handle(NotifyEvent.fromFields(message.getValue()));",
+          "replace": [
+            "            streams.acknowledge(stream, Partitions.GROUP, message.getId());",
+            "            handler.handle(NotifyEvent.fromFields(message.getValue()));"
+          ]
+        }
+      ],
+      "fails": ["处理到一半或还没确认时进程被杀，重启后不丢也不重复"]
+    },
+    {
+      "mistake": "一条格式不对的消息，让整个分区再也不动了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationConsumer.java",
+          "find": [
+            "        try {",
+            "            handler.handle(NotifyEvent.fromFields(message.getValue()));"
+          ],
+          "replace": [
+            "        NotifyEvent event = NotifyEvent.fromFields(message.getValue());",
+            "        try {",
+            "            handler.handle(event);"
+          ]
+        }
+      ],
+      "fails": ["处理了 3 次还不行的消息进死信，写明原因，后面的消息继续处理"]
+    },
+    {
+      "mistake": "前一条还在等重试，后面的通知先到了",
+      "edits": [
+        {
+          "file": "src/main/resources/read-next.lua",
+          "find": [
+            "if redis.call('XPENDING', stream, group)[1] > 0 then",
+            "  return nil",
+            "end",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/notify/NotificationConsumer.java",
+          "find": "        if (pending.isEmpty()) return readNext(stream);",
+          "replace": [
+            "        if (readNext(stream)) return true;",
+            "        if (pending.isEmpty()) return false;"
+          ]
+        }
+      ],
+      "fails": [
+        "同一个会话里前一条还没做完时，后一条不会先处理，别的分区不受影响",
+        "处理失败的消息隔一会儿再试，间隔加倍，成功之前后面的消息等着"
+      ]
+    },
+    {
+      "mistake": "多开一个实例以后，同一个会话的通知先后反了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/OutboxRelay.java",
+          "find": "                        for update",
+          "replace": "                        for update skip locked"
+        }
+      ],
+      "fails": ["两个转发器同时工作时，同一个会话的事件仍按写入的顺序发出"]
+    },
+    {
+      "shortcut": "先标记已发，再发到 Redis，没有放在一个事务里",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/OutboxRelay.java",
+          "find": ["    @Transactional", "    public int relay"],
+          "replace": "    public int relay"
+        },
+        {
+          "file": "src/main/java/com/mll/notify/OutboxRelay.java",
+          "find": [
+            "            redis.opsForStream()",
+            "                    .add(partitions.streamOf(event.sessionId()), event.toFields());",
+            "            jdbc.sql(\"update outbox set sent_at = now() where event_id = :id\")",
+            "                    .param(\"id\", event.id())",
+            "                    .update();"
+          ],
+          "replace": [
+            "            jdbc.sql(\"update outbox set sent_at = now() where event_id = :id\")",
+            "                    .param(\"id\", event.id())",
+            "                    .update();",
+            "            redis.opsForStream()",
+            "                    .add(partitions.streamOf(event.sessionId()), event.toFields());"
+          ]
+        }
+      ],
+      "fails": ["按写入顺序转发到会话的分区，Redis 出错时留在发件箱，恢复后按原来的顺序补发"]
+    },
+    {
+      "shortcut": "处理过的编号只记在内存里",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationHandler.java",
+          "find": [
+            "        int first = jdbc.sql(\"\"\"",
+            "                        insert into processed_events (event_id) values (:id)",
+            "                        on conflict do nothing",
+            "                        \"\"\")",
+            "                .param(\"id\", event.id())",
+            "                .update();",
+            "        if (first == 0) return false;"
+          ],
+          "replace": "        if (!seen.add(event.id())) return false;"
+        },
+        {
+          "file": "src/main/java/com/mll/notify/NotificationHandler.java",
+          "find": "    private final JdbcClient jdbc;",
+          "replace": [
+            "    private final java.util.Set<String> seen =",
+            "            java.util.concurrent.ConcurrentHashMap.newKeySet();",
+            "    private final JdbcClient jdbc;"
+          ]
+        }
+      ],
+      "fails": ["处理到一半或还没确认时进程被杀，重启后不丢也不重复"]
+    },
+    {
+      "shortcut": "先单独记下编号，再写通知，没有放在一个事务里",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationHandler.java",
+          "find": ["    @Transactional", "    public boolean handle"],
+          "replace": "    public boolean handle"
+        }
+      ],
+      "fails": ["处理到一半或还没确认时进程被杀，重启后不丢也不重复"]
+    },
+    {
+      "shortcut": "失败的消息直接确认，当作处理过了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationConsumer.java",
+          "find": [
+            "                bury(stream, message, reason, attempt);",
+            "            } else {",
+            "                retryLater(stream, message, attempt);",
+            "            }"
+          ],
+          "replace": [
+            "                bury(stream, message, reason, attempt);",
+            "            } else {",
+            "                streams.acknowledge(stream, Partitions.GROUP, message.getId());",
+            "            }"
+          ]
+        }
+      ],
+      "fails": [
+        "处理失败的消息隔一会儿再试，间隔加倍，成功之前后面的消息等着",
+        "处理了 3 次还不行的消息进死信，写明原因，后面的消息继续处理"
+      ]
+    },
+    {
+      "shortcut": "失败以后马上再试，中间不等",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationConsumer.java",
+          "find": "        Duration idle = settings.claimAfter().minus(delay);",
+          "replace": "        Duration idle = settings.claimAfter().plus(delay);"
+        }
+      ],
+      "fails": ["处理失败的消息隔一会儿再试，间隔加倍，成功之前后面的消息等着"]
+    },
+    {
+      "shortcut": "不看空闲多久，见到没确认的就认领",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationConsumer.java",
+          "find": ["        if (idle.compareTo(settings.claimAfter()) < 0) return false;", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/notify/NotificationConsumer.java",
+          "find": [
+            "                settings.consumer(),",
+            "                settings.claimAfter(),",
+            "                oldest.getId());"
+          ],
+          "replace": [
+            "                settings.consumer(),",
+            "                Duration.ZERO,",
+            "                oldest.getId());"
+          ]
+        }
+      ],
+      "fails": ["同一个会话里前一条还没做完时，后一条不会先处理，别的分区不受影响"]
+    },
+    {
+      "shortcut": "只数抛异常的次数，不管每次都让进程退出的消息",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationConsumer.java",
+          "find": "            if (tried >= settings.maxAttempts()) {",
+          "replace": "            if (tried >= Integer.MAX_VALUE) {"
+        }
+      ],
+      "fails": ["处理了 3 次还不行的消息进死信，写明原因，后面的消息继续处理"]
+    },
+    {
+      "shortcut": "重放时换一个新的事件编号",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/DeadLetters.java",
+          "find": "            streams.add(letter.stream(), letter.fields());",
+          "replace": [
+            "            letter.fields().put(\"id\", java.util.UUID.randomUUID().toString());",
+            "            streams.add(letter.stream(), letter.fields());"
+          ]
+        }
+      ],
+      "fails": ["死信重放时放回原来的分区，带着原来的事件编号，重复重放也只通知一次"]
+    },
+    {
+      "shortcut": "转发时有一条发送失败就跳过，接着发后面的",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/OutboxRelay.java",
+          "find": [
+            "            redis.opsForStream()",
+            "                    .add(partitions.streamOf(event.sessionId()), event.toFields());"
+          ],
+          "replace": [
+            "            try {",
+            "                redis.opsForStream()",
+            "                        .add(partitions.streamOf(event.sessionId()), event.toFields());",
+            "            } catch (RuntimeException e) {",
+            "                continue;",
+            "            }"
+          ]
+        }
+      ],
+      "fails": ["按写入顺序转发到会话的分区，Redis 出错时留在发件箱，恢复后按原来的顺序补发"]
+    },
+    {
+      "shortcut": "查发件箱时漏写 order by",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/OutboxRelay.java",
+          "find": "                        order by outbox.id limit :batch",
+          "replace": "                        limit :batch"
+        }
+      ],
+      "fails": ["按写入顺序转发到会话的分区，Redis 出错时留在发件箱，恢复后按原来的顺序补发"]
+    },
+    {
+      "shortcut": "先查有没有没确认的，再另外发一条命令领新消息",
+      "edits": [
+        {
+          "file": "src/main/resources/read-next.lua",
+          "find": [
+            "if redis.call('XPENDING', stream, group)[1] > 0 then",
+            "  return nil",
+            "end",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["同一个会话里前一条还没做完时，后一条不会先处理，别的分区不受影响"]
+    },
+    {
+      "shortcut": "去重靠 synchronized 加查通知表，只在一个进程里有效",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/NotificationHandler.java",
+          "find": [
+            "        int first = jdbc.sql(\"\"\"",
+            "                        insert into processed_events (event_id) values (:id)",
+            "                        on conflict do nothing",
+            "                        \"\"\")",
+            "                .param(\"id\", event.id())",
+            "                .update();",
+            "        if (first == 0) return false;"
+          ],
+          "replace": [
+            "        long seen = jdbc.sql(\"select count(*) from notifications where event_id = :id\")",
+            "                .param(\"id\", event.id())",
+            "                .query(Long.class)",
+            "                .single();",
+            "        if (seen > 0) return false;"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/notify/NotificationHandler.java",
+          "find": "    public boolean handle",
+          "replace": "    public synchronized boolean handle"
+        }
+      ],
+      "fails": ["同一个事件不管投递几次、几个消费者同时处理，都只写一条通知，未读数只加一"]
+    },
+    {
+      "shortcut": "重放时先删掉死信，再放回分区",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/notify/DeadLetters.java",
+          "find": [
+            "            streams.add(letter.stream(), letter.fields());",
+            "            streams.delete(Partitions.DEAD, id);"
+          ],
+          "replace": [
+            "            streams.delete(Partitions.DEAD, id);",
+            "            streams.add(letter.stream(), letter.fields());"
+          ]
+        }
+      ],
+      "fails": ["死信重放时放回原来的分区，带着原来的事件编号，重复重放也只通知一次"]
+    }
+  ]
+}

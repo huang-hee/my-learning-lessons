@@ -5,6 +5,7 @@ goals:
   - 说清读取实例属性时，数据描述符、实例属性和普通方法谁先起作用
   - 写出一个描述符，让类上的字段声明负责校验，每个实例各自保存字段值
   - 写出支持默认值、继承和错误汇总的模型，并按声明顺序导出字段
+  - 说清多重继承时 `super()` 会调到谁，参数该怎么往后传
   - 判断循环导入里哪个名字还没被定义，并把依赖改为单向
 prerequisites:
   - '3.2'
@@ -39,7 +40,7 @@ prerequisites:
 
 ### 属性名一样，结果要看访问的是谁
 
-`title = Text(max_length=60)` 在类体里执行一次，创建一个 `Text` 对象。这个对象会处理所有便签的 `title`，所以它适合存「最多 60 个字符」这种共同规则。当前标题要存进每一条便签自己的字典里。否则第二条便签一创建，第一条的标题就被盖掉了。
+`title = Text(max_length=60)` 在类体里执行一次，创建一个 `Text` 对象。这个对象会处理所有便签的 `title`，所以它适合存「最多 60 个字符」这种共同规则。当前标题要存进每一条便签自己的字典里。否则第二条便签一创建，第一条的标题就被盖掉了。在字段对象上按 `id(instance)` 分开存也不行：便签删掉以后值还留着，新便签还可能用到同一个 `id`。
 
 **描述符**是放在类上的对象。它的类型定义了 `__get__`、`__set__`、`__delete__` 中至少一个时，Python 就能把属性读写交给它。字段对象定义了读写两种方法，所以 `note.title = "周报"` 会调用 `Text` 从 `Field` 继承的 `__set__`。从类上读 `CreateNote.title` 时，`__get__` 收到的实例是 `None`。本练习在这种情况下返回字段本身，调用方就能读到规则。
 
@@ -48,7 +49,7 @@ JavaScript 的原型上也能放 getter 和 setter。读属性时，实例如有
 ```python file="../../../../lessons/stage-3/3-16-object-model/examples/lookup.py" lines="1-25" title="examples/lookup.py"
 ```
 
-```text
+```bash
 uv run python -m examples.lookup
 ```
 
@@ -74,7 +75,101 @@ Python 先沿类的 **MRO**（方法解析顺序，也就是查找类成员的�
 
 `__getattribute__` 是实例读属性的入口，会参与每次点访问。要扩展它时，可把普通读取委托给 `super().__getattribute__(name)`。在方法里直接用 `self.x` 读取内部状态会再次进入同一个入口。只想补缺失值时，像示例那样用 `__getattr__`。正常查找抛出 `AttributeError` 后，点访问才会尝试它，描述符内部抛出的 `AttributeError` 也会触发这个回退。
 
+### `super()` 找的是 MRO 里的下一个，不一定是父类
+
+JavaScript 的 `extends` 只能写一个父类，原型链是一条直线，`super` 指向谁在写代码时就定了。Python 可以同时继承几个类，继承关系会分叉再合拢。下面的 `Timed` 和 `Audited` 都继承 `Tool`，`SearchTool` 又同时继承它们两个，画出来是一个菱形。
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/super_chain.py" region="classes" title="examples/super_chain.py"
+```
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/super_chain.py" region="diamond"
+```
+
+```bash
+uv run python -m examples.super_chain
+```
+
+```text title="运行输出（节选）"
+SearchTool → Timed → Audited → Tool → object
+创建 SearchTool：
+  Timed
+  Audited
+  Tool
+创建 Timed：
+  Timed
+  Tool
+```
+
+`Timed` 里那一行 `super().__init__(...)` 没有改过。创建 `SearchTool` 时它调到 `Audited`，单独创建 `Timed` 时它调到 `Tool`。`super()` 取的是**当前实例所属类**的 MRO，从 `Timed` 后面的那一个开始找。`Timed` 的作者不用知道 `Audited` 存在，`Tool` 也只初始化了一次。
+
+第一行的顺序由 **C3 线性化**算出，规则是每次从各个队列的队首挑一个，挑中的类不能还排在别的队列后面。算 `SearchTool` 时有三个队列，前两个是两个基类各自的 MRO，第三个是括号里的书写顺序：
+
+```text
+[Timed, Tool, object]   [Audited, Tool, object]   [Timed, Audited]
+取 Timed      它不在任何队列的后面部分
+跳过 Tool     它还排在 Audited 后面
+取 Audited    换到第二个队列的队首
+取 Tool，再取 object
+```
+
+于是得到两条保证：子类总在父类前面，括号里先写的总在后写的前面。两条保证互相矛盾时，类根本建不出来。`Timed` 是 `Tool` 的子类，却要求 `Tool` 排在前面，就会这样：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/super_chain.py" region="conflict"
+```
+
+```text title="运行输出（节选）"
+Cannot create a consistent method resolution order (MRO) for bases Tool, Timed
+```
+
+把更具体的类写在前面就好。[Python 文档的 `super()`](https://docs.python.org/3/library/functions.html#super)
+
+下一个是谁既然不固定，参数也得配合着传。例子里每个类用关键字参数取走自己要的那个，剩下的装进 `**rest` 往后传，到 `Tool` 时应当只剩 `name`。多传一个没人认领的参数，`Tool` 会抛出 `TypeError`，拼错的名字不会被悄悄吞掉。只要有一个类绕开 `super()`、直接写父类的名字，这条链就断在那里：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/super_chain.py" region="by_name"
+```
+
+```text title="运行输出（节选）"
+创建 BrokenTool：
+  FixedParent
+  Tool
+有 owner 吗： False
+```
+
+`Audited` 被跳过了，创建时不报错，等到读 `broken.owner` 才失败。练习的第 4 步会直接用到 `cls.__mro__`，合并字段的顺序和这里的查找顺序是同一个。
+
+### `__slots__`：同一种小对象有很多个时再用
+
 本练习使用有 `__dict__` 的实例。声明 `__slots__ = ("title",)` 时，Python 会为槽位创建管理读写的描述符。如果基类没提供实例字典，并且类也没把 `__dict__` 列入槽位，实例就没有字典，随手赋新属性会报 `AttributeError`。例如只给继承自 `Model` 的子类加 `__slots__ = ()`，基类提供的实例字典仍然存在。[Python 数据模型](https://docs.python.org/3/reference/datamodel.html#slots)
+
+固定住属性名，换来的是内存。把一篇长文档切成十万个小片段，每片只有编号和文字两个字段，三种存法这样比较。[3.6](/stage-3/3-6-data-modeling/) 用过的 `@dataclass(slots=True)` 会替你生成 `__slots__`：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/slots_memory.py" region="classes" title="examples/slots_memory.py"
+```
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/slots_memory.py" region="measure"
+```
+
+```bash
+uv run python -m examples.slots_memory
+```
+
+```text title="运行输出（节选，数字取决于 Python 版本）"
+字典： 184 字节
+普通类： 88 字节
+slots 类： 48 字节
+```
+
+量的是对象自己占的内存，编号和文字本身不算。十万个片段从普通类换成 slots 类，省下约 4 MB。每片文字有几百字时，文字才是大头，这点节省就不起眼了。所以先量，再决定要不要用。几十个配置对象不用为此加 `slots`，不过它还有一个好处，拼错的属性名会当场报错：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/slots_memory.py" region="limits"
+```
+
+```text title="运行输出（节选）"
+text 写入成功
+txet → 'Slotted' object has no attribute 'txet' and no __dict__ for setting new attributes
+```
+
+代价是依赖实例字典的功能不能用了，例如 `functools.cached_property`。要对实例做弱引用，得写 `@dataclass(slots=True, weakref_slot=True)`。
 
 ### 创建类时准备规则，创建实例时填入值
 
@@ -86,7 +181,7 @@ Python 先沿类的 **MRO**（方法解析顺序，也就是查找类成员的�
 ```python file="../../../../lessons/stage-3/3-16-object-model/examples/creation.py" region="use" title="examples/creation.py · 使用"
 ```
 
-```text
+```bash
 uv run python -m examples.creation
 ```
 
@@ -110,10 +205,50 @@ __init_subclass__: CreateNote
 
 - 类体里的 `title = Text(...)` 创建字段时，`Text` 只收到长度限制。随后 `__set_name__(owner, name)` 才告诉字段，它在 `CreateNote` 上叫 `title`。
 - `Model.__init_subclass__` 在名称登记之后执行。它收到新建的子类，可以用 `vars(cls)` 读出类自己声明的原始成员，读取过程不会触发描述符。我们的框架只需在这时收集字段。
-- 更早介入类创建，例如在类体执行前准备命名空间，或在调用 `type.__new__` 前处理类声明，可以用元类。在 Pydantic 里，`BaseModel` 的元类 `ModelMetaclass` 参与建立模型字段等信息。[Pydantic 模型文档](https://pydantic.dev/docs/validation/latest/concepts/models/)
-- SQLAlchemy 的 `DeclarativeBase` 用 `__init_subclass__` 参与声明式映射，把模型类与数据库表的定义关联起来。映射后的属性通过描述符提供两种读法。`Session.title` 可参与构造查询条件，`session.title` 读出某一条会话的值。这个分工和本课的「类上返回字段、实例上返回值」很像。[SQLAlchemy 的声明式映射](https://docs.sqlalchemy.org/en/20/orm/declarative_config.html)
+- 更早介入类创建，例如在类体执行前准备命名空间，或在调用 `type.__new__` 前处理类声明，可以用元类。标准库的 `Enum` 就用元类的 `__prepare__` 给类体换了一个特殊的字典，同一个成员名写两次会当场报错。在 Pydantic 里，`BaseModel` 的元类 `ModelMetaclass` 参与建立模型字段等信息。[Pydantic 模型文档](https://pydantic.dev/docs/validation/latest/concepts/models/)
+- SQLAlchemy 的 `DeclarativeBase` 用 `__init_subclass__` 参与声明式映射，把模型类与数据库表的定义关联起来。映射后的属性通过描述符提供两种读法。`Session.title` 可参与构造查询条件，`session.title` 读出某一条会话的值。这个分工和本课的「类上返回字段、实例上返回值」很像。[SQLAlchemy 的声明式映射](https://docs.sqlalchemy.org/en/21/orm/declarative_config.html)
 
 随后调用 `CreateNote(...)`，默认的创建流程会先用 `__new__` 得到实例。它返回该类的实例时，再用 `__init__` 初始化。框架只实现一个共享的 `Model.__init__`，子类沿用它，传参时用自己的字段表。这里的声明看起来像每个子类自动有了构造器，实际共享的是一个按字段表工作的初始化方法。
+
+### 先用 `__init_subclass__` 和装饰器，再考虑元类
+
+元类最常被提到的用途是登记：定义一个子类，它就自动出现在某张表里。Agent 的工具、ORM 的模型都有这种需求。这件事 `__init_subclass__` 就能做，类定义的括号里还能带参数：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/registry.py" region="subclass_hook" title="examples/registry.py"
+```
+
+```bash
+uv run python -m examples.registry
+```
+
+```text title="运行输出（节选）"
+{'search': <class '__main__.Search'>}
+定义类时报错： 工具名 search 已经被 Search 占用
+```
+
+两个工具重名，程序在启动时就停下，不会等到模型调用工具时才发现调错了。登记发生在执行 `class` 语句的那一刻，所以定义工具的模块必须有人导入过。漏了导入，表里就没有它，也不会报错。
+
+不想让每个子类都自动登记时，用类装饰器。它就是一个接收类、返回类的函数，和 [3.3](/stage-3/3-3-functions-decorators/) 的函数装饰器一样：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/registry.py" region="decorator"
+```
+
+```text title="运行输出（节选）"
+{'done': <class '__main__.SaveReply'>}
+```
+
+`SaveAndNotify` 继承了 `SaveReply`，但没写装饰器，表里就没有它。
+
+元类留给前两者做不到的事：改变类对象自己的行为，例如让类能被 `for` 遍历、能用 `len()` 求长度，或者像上面的 `Enum` 那样控制类体的命名空间。它的代价是互相排斥。一个类只能有一个元类，两个基类带着不相干的元类时，子类建不出来：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/registry.py" region="conflict"
+```
+
+```text title="运行输出（节选）"
+metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases
+```
+
+这里的 `ABC` 自带元类 `ABCMeta`。Pydantic 的 `BaseModel` 和 SQLAlchemy 的 `DeclarativeBase` 也各有自己的元类，让一个类同时继承它们两个，报的是同一句话。所以数据库模型和接口模型要分成两个类写，用 [3.6](/stage-3/3-6-data-modeling/) 的 `from_attributes` 从前者读出后者。`__init_subclass__` 只是普通的类方法，不占用元类的位置，能和别的基类放在一起。
 
 ### 模块已经在缓存里，名字还可能没定义
 
@@ -127,7 +262,7 @@ __init_subclass__: CreateNote
 ```python file="../../../../lessons/stage-3/3-16-object-model/examples/cycle_bad/views.py" lines="1-5" title="examples/cycle_bad/views.py"
 ```
 
-```text
+```bash
 uv run python -c 'import examples.cycle_bad.model'
 ```
 
@@ -145,7 +280,7 @@ model 开始执行，已进入缓存：True
 ```python file="../../../../lessons/stage-3/3-16-object-model/examples/cycle_fixed/model.py" lines="1-11" title="examples/cycle_fixed/model.py"
 ```
 
-```text
+```bash
 uv run python -m examples.cycle_fixed.model
 ```
 
@@ -153,7 +288,41 @@ uv run python -m examples.cycle_fixed.model
 标题：草稿
 ```
 
-项目里如果两边确实需要同一份类型或常量，可以把它挪到第三个模块，两边都导入第三个模块。只在调用时需要的依赖也能用函数内的导入延后，前提是调用发生时相关模块已经初始化完成。
+项目里如果两边确实需要同一份类型或常量，可以把它挪到第三个模块，两边都导入第三个模块。
+
+依赖方向暂时改不了，就把加载推迟。前端用 `React.lazy` 推迟加载组件，Python 3.15 起也有对应的语法，在导入语句前加 `lazy`：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/cycle_lazy/model.py" lines="1-7" title="examples/cycle_lazy/model.py"
+```
+
+`views.py` 和出错的那份完全一样。`__main__.py` 导入 `model`，再调用 `render()`：
+
+```python file="../../../../lessons/stage-3/3-16-object-model/examples/cycle_lazy/__main__.py" lines="5-9" title="examples/cycle_lazy/__main__.py"
+```
+
+```bash
+uv run python -m examples.cycle_lazy
+```
+
+```text title="运行输出（Python 3.15 起）"
+导入 model 之后，views 加载了吗： False
+标题：草稿
+调用 render 之后： True
+```
+
+执行到 `lazy from .views import show` 时，Python 只记下 `show` 从哪里来。`render()` 第一次用到 `show`，才真正去加载 `views`，这时 `TITLE` 早已定义好。用它之前要知道三件事：
+
+- 导入失败也推迟了。模块名写错时程序照常启动，第一次用到那个名字才抛出 `ImportError`。
+- 它只能写在模块顶层，放进函数、类或 `try` 里是语法错误，也不能写 `lazy from x import *`。
+- 顶层代码马上就用到那个名字，等于没有推迟，循环导入照样失败。它推迟了问题发生的时间，没有理顺依赖。
+
+更早的版本遇到 `lazy` 会报 `SyntaxError`，下面几种做法都能用：
+
+- 函数里写 `import`。适合只有某个函数要用的情况。依赖藏在函数里，看文件开头看不出来。
+- `if TYPE_CHECKING:`。适合只有类型标注要用的情况，见 [3.5](/stage-3/3-5-type-hints/)。运行时没有这个名字，Pydantic 读不到。
+- `importlib.util.LazyLoader`。适合命令行工具缩短启动时间。要自己写加载代码，`from x import y` 会立刻触发加载。
+
+[Python 文档的延迟导入](https://docs.python.org/3/reference/simple_stmts.html#lazy) · [PEP 810](https://peps.python.org/pep-0810/) · [`LazyLoader`](https://docs.python.org/3/library/importlib.html#importlib.util.LazyLoader)
 
 ## 动手写
 
@@ -220,7 +389,7 @@ uv run python -m examples.cycle_fixed.model
 ```python file="../../../../lessons/stage-3/3-16-object-model/examples/steps/step3/validation.py" region="init" title="validation.py · Model.__init__"
 ```
 
-`self` 后面的 `/` 表示 `self` 只能按位置绑定，由 Python 把新实例传进来。调用者传入 `self="额外输入"` 时，这个关键字会进入 `values`，可以跟其他输入一起校验。少了 `/`，Python 会在进入 `__init__` 前因为 `self` 收到两个值而抛出 `TypeError`。[Python 参数文档](https://docs.python.org/3.12/tutorial/controlflow.html#special-parameters)
+`self` 后面的 `/` 表示 `self` 只能按位置绑定，由 Python 把新实例传进来。调用者传入 `self="额外输入"` 时，这个关键字会进入 `values`，可以跟其他输入一起校验。少了 `/`，Python 会在进入 `__init__` 前因为 `self` 收到两个值而抛出 `TypeError`。[Python 参数文档](https://docs.python.org/3/tutorial/controlflow.html#special-parameters)
 
 只有预期的 `ValidationError` 会被汇总。如果实现本身出现了别的异常，调用方能看到真正的错误。创建失败时不会返回半成品。构造之后直接赋值只检查这一次写入，因此单字段失败仍会立即抛出。
 
@@ -329,6 +498,14 @@ uv run python -m examples.cycle_fixed.model
 
 <Quiz
   type="single"
+  question="`class Report(Cached, Logged)`，`Cached` 和 `Logged` 都继承 `Base`，三个类的 `__init__` 都调用 `super().__init__(**rest)`。创建 `Report()` 时，`Cached.__init__` 里的 `super()` 会调到谁？"
+  options={['`Logged.__init__`，它在 `Report` 的 MRO 里排在 `Cached` 后面', '`Base.__init__`，因为 `Cached` 的定义里写的父类只有 `Base` 一个', '先调 `Logged.__init__`，返回后再由 `Cached` 自己去调 `Base.__init__`', '`Report.__init__`，因为正在创建的实例属于 `Report` 这个类']}
+  answer={1}
+  explanation="Report 的 MRO 是 Report、Cached、Logged、Base、object，super() 从 Cached 后面的那一个开始找，得到 Logged。Logged 再用自己的 super() 调到 Base，Base 只初始化一次。按类定义时写的父类去找，是单继承语言的规则。"
+/>
+
+<Quiz
+  type="single"
   question="在新进程里先导入 `model`。它的顶层先导入 `views`，再声明 `TITLE`。`views` 顶层执行 `from .model import TITLE`。失败的直接原因是什么？"
   options={['查找器必须等 model 的执行结束才知道 views 的位置', 'Python 在开始创建模块时就检测并禁止所有依赖环', 'TITLE 是模块常量，所以只能经由 model.TITLE 访问', 'model 已进入缓存，执行却还没走到 TITLE 的赋值']}
   answer={4}
@@ -359,9 +536,11 @@ uv run python -m examples.cycle_fixed.model
 ## 小结
 
 - 可读的数据描述符先于实例字典，普通函数的读取落在实例字典之后。读取实例上的普通方法会绑定 `self`。
+- `super()` 沿当前实例所属类的 MRO 找下一个。参与多重继承的类都用 `super()`，各取自己的关键字参数，剩下的往后传。
 - 类创建时，`__set_name__` 确定字段名，`__init_subclass__` 收集子类规则。创建对象时，`__new__` 得到实例，`__init__` 校验并写入初始值。
+- 登记子类用 `__init_subclass__` 或类装饰器。元类会和别的元类冲突，留给要改变类对象自身行为的场合。
 - 每个实例有自己的值和可变默认值。每个子类有自己的字段表，覆盖字段时沿用原字段的位置。
-- 模块进入 `sys.modules` 早于顶层代码执行完毕。循环导入出错时，追踪当时正在取用的名字是否已定义。
+- 模块进入 `sys.modules` 早于顶层代码执行完毕。循环导入出错时，追踪当时正在取用的名字是否已定义。先改依赖方向，改不了再用 `lazy` 或函数内的导入推迟。
 
 ## 延伸阅读
 
@@ -369,8 +548,9 @@ uv run python -m examples.cycle_fixed.model
   links={[
     { title: 'Python 文档：描述符指南', href: 'https://docs.python.org/3/howto/descriptor.html' },
     { title: 'Python 文档：数据模型与类创建', href: 'https://docs.python.org/3/reference/datamodel.html#customizing-class-creation' },
+    { title: 'Python 文档：MRO 的计算规则', href: 'https://docs.python.org/3/howto/mro.html' },
     { title: 'Python 文档：导入系统', href: 'https://docs.python.org/3/reference/import.html' },
     { title: 'Pydantic 文档：模型', href: 'https://pydantic.dev/docs/validation/latest/concepts/models/' },
-    { title: 'SQLAlchemy 文档：声明式映射', href: 'https://docs.sqlalchemy.org/en/20/orm/declarative_config.html' },
+    { title: 'SQLAlchemy 文档：声明式映射', href: 'https://docs.sqlalchemy.org/en/21/orm/declarative_config.html' },
   ]}
 />

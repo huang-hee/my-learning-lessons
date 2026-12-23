@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { scenario, useTarget } from '../src/harness/fixtures.ts';
+import { SseTimeoutError } from '../src/harness/sse.ts';
 import { expectResponseStatus } from '../src/harness/status.ts';
 
 const HEARTBEAT_MS = 100;
@@ -19,18 +20,27 @@ describe('第 3 步 事件流', () => {
   });
 
   it('连接空闲时按 HEARTBEAT_MS 发送注释行心跳', async () => {
-    // slow 场景每 300 毫秒才有一个事件，两次事件之间的连接是空闲的
-    const run = await fixture().api.createRun(scenario('slow'));
+    // 模型一直不输出，期间没有任何事件，连接一直空闲
+    const run = await fixture().api.createRun(scenario('hang'));
     const stream = await fixture().api.openEvents(run.id);
     try {
-      const deadline = Date.now() + HEARTBEAT_MS * 12;
-      let pings = 0;
-      while (pings < 3 && Date.now() < deadline) {
-        const item = await stream.next(deadline - Date.now());
-        if (item?.kind === 'comment') pings += 1;
-        if (item === undefined) break;
-      }
-      expect(pings, '应在约 12 个心跳间隔内收到至少 3 次心跳').toBeGreaterThanOrEqual(3);
+      // 从第一次心跳开始计时，不受任务启动快慢影响；留一倍余量，繁忙的机器上也不误判
+      const nextPing = async () => {
+        for (;;) {
+          const item = await stream.next(5000).catch((error: unknown) => {
+            if (!(error instanceof SseTimeoutError)) throw error;
+            throw new Error(
+              `${error.message}\n期望：没有事件时，每隔 HEARTBEAT_MS（这里是 ${HEARTBEAT_MS} 毫秒）发一行以冒号开头的注释\n实际：5 秒内一行也没有`,
+            );
+          });
+          if (item === undefined) throw new Error('任务还没结束，事件流就被关闭了');
+          if (item.kind === 'comment') return Date.now();
+        }
+      };
+      const first = await nextPing();
+      let last = first;
+      for (let count = 0; count < 10; count += 1) last = await nextPing();
+      expect(last - first, '10 次心跳应在约 10 个间隔内到达').toBeLessThan(HEARTBEAT_MS * 20);
     } finally {
       stream.close();
     }

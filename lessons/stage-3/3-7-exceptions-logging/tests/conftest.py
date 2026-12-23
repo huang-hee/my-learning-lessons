@@ -12,3 +12,8 @@ def executor() -> ModuleType:
 @pytest.fixture(scope="session")
 def request_logs() -> ModuleType:
     return import_target("request_logs")
+
+
+@pytest.fixture(scope="session")
+def app_logging() -> ModuleType:
+    return import_target("app_logging")

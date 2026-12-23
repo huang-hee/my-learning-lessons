@@ -99,3 +99,33 @@ pub fn select_store(
     None
 }
 // #endregion select
+
+// #region layered
+/// 盒子里的后端也算后端。S 可以是具体类型，也可以是 dyn PolicyStore。
+impl<S: PolicyStore + ?Sized> PolicyStore for Box<S> {
+    fn get(&self, _id: &PolicyId) -> Lookup {
+        Ok(None)
+    }
+}
+
+/// 先查 first，查不到再查 second。
+pub struct Layered<A, B> {
+    _first: A,
+    _second: B,
+}
+
+impl<A, B> Layered<A, B> {
+    pub fn new(first: A, second: B) -> Self {
+        Self {
+            _first: first,
+            _second: second,
+        }
+    }
+}
+
+impl<A: PolicyStore, B: PolicyStore> PolicyStore for Layered<A, B> {
+    fn get(&self, _id: &PolicyId) -> Lookup {
+        Ok(None)
+    }
+}
+// #endregion layered

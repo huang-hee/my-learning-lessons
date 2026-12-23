@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
-import type { ReplayApi, Run, Scope } from './model.ts';
+import type { ReplayApi, Run, RunEvent, Scope } from './model.ts';
 
 export function useRuns(api: ReplayApi, scope: Scope, refresh: number) {
   const [rows, setRows] = useState<readonly Run[]>();
   const [runId, setRunId] = useState<string>();
-  const [events, setEvents] = useState<string[]>([]);
+  const [events, setEvents] = useState<readonly RunEvent[]>([]);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const selected = rows?.find((row) => row.id === runId);
@@ -46,5 +46,6 @@ export function useRuns(api: ReplayApi, scope: Scope, refresh: number) {
     setAttempt((value) => value + 1);
   }
 
-  return { rows, selected, events, error, select, reset, retry };
+  const timeline = selected ? [...selected.events, ...events] : [];
+  return { rows, selected, events: timeline, error, select, reset, retry };
 }

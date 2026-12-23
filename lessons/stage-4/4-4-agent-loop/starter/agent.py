@@ -1,23 +1,70 @@
-"""执行一次用户任务，返回终态和本次任务的消息记录。"""
+"""执行一次用户任务：反复请求模型、执行工具，直到有一个明确的结束原因。"""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from chat import ChatMessage, Model
+from chat import ChatMessage, Choice, Model, ModelError
+from tools import Execute, execute_tool
+
+# region instructions
+INSTRUCTIONS = """你是一个查天气和算账的助手。
+- 需要实时天气或金额时调用工具，不要猜，也不要心算。
+- 工具返回 error 时，按说明改正参数，或者告诉用户查不到。不要编造结果。
+- 信息够了就直接回答，不要重复查同一件事。
+- 工具做不到的事，直接说明做不到。"""
+# endregion instructions
 
 
 # region result
+type Status = Literal["completed", "refused", "incomplete", "step_limit", "failed"]
+
+
 @dataclass
 class RunResult:
-    status: Literal["completed", "incomplete", "step_limit"]
-    answer: str | None
-    steps: int
-    messages: list[ChatMessage]
+    status: Status
+    answer: str | None  # 只有 completed 时有值
+    steps: int  # 请求了几次模型
+    messages: list[ChatMessage]  # 始终合法，可以接着用
+    dropped: Choice | None = None  # 没有放进历史的那条回复，留着排查
+    error: ModelError | None = None  # 只有 failed 时有值
 
 
 # endregion result
 
 
-def run_agent(prompt: str, model: Model, *, max_steps: int = 5) -> RunResult:
+# region judge-reply
+type Verdict = Literal["completed", "tools", "refused", "incomplete"]
+
+
+def judge_reply(choice: Choice) -> Verdict:
+    """这条回复接下来该怎么办。"""
+    return "incomplete"
+
+
+# endregion judge-reply
+
+
+# region run-tools
+def run_tools(assistant: ChatMessage, execute: Execute = execute_tool) -> list[ChatMessage]:
+    """执行这条回复里的每个调用，一个调用一条结果。"""
+    return []
+
+
+# endregion run-tools
+
+
+# region run
+def run_agent(
+    prompt: str,
+    model: Model,
+    *,
+    history: Sequence[ChatMessage] = (),
+    max_steps: int = 5,
+    execute: Execute = execute_tool,
+) -> RunResult:
     messages: list[ChatMessage] = [{"role": "user", "content": prompt}]
     return RunResult("incomplete", None, 0, messages)
+
+
+# endregion run

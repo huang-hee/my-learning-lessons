@@ -20,6 +20,10 @@ export class SseReader {
    * 用于明显不会再有进展的情况（如任务一直是 queued），不必等满超时。
    */
   watchdog: (() => Promise<string | undefined>) | undefined;
+  /** 隔多久检查一次 */
+  watchdogMs = () => 1000;
+  /** 连接出错断开（不是正常结束）时调用，查明原因后可以抛出说明。 */
+  onBroken: (() => Promise<void>) | undefined;
   private readonly reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   private readonly controller: AbortController;
   private readonly decoder = new TextDecoder();
@@ -47,20 +51,34 @@ export class SseReader {
         : undefined;
   }
 
+  /** 等待期间收没收到过数据（含心跳），决定超时的说明怎么写。 */
+  private describeSilence(received: boolean, timeoutMs: number): string {
+    const seconds = timeoutMs / 1000;
+    return received
+      ? `事件流的连接上有数据，但 ${seconds} 秒内没有等到一条完整的消息`
+      : `事件流的连接还开着，但 ${seconds} 秒内没有收到任何数据，连心跳也没有`;
+  }
+
   /** 读取下一项；连接结束（含被服务端关闭或出错）时返回 undefined；超时抛 SseTimeoutError。 */
   async next(timeoutMs: number): Promise<StreamItem | undefined> {
     const deadline = Date.now() + timeoutMs;
+    let received = false;
     while (this.queue.length === 0) {
       if (this.finished || this.reader === undefined) return undefined;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new SseTimeoutError('等待事件流数据超时');
+      const silence = () => new SseTimeoutError(this.describeSilence(received, timeoutMs));
+      if (remaining <= 0) throw silence();
       this.pendingRead ??= this.reader.read();
-      const result = await withTimeout(this.pendingRead, remaining).catch((error: unknown) => {
-        if (error instanceof SseTimeoutError) throw error;
-        // 连接被断开时读取会出错，和正常结束一样处理
-        return { done: true as const, value: undefined };
-      });
+      const result = await withTimeout(this.pendingRead, remaining, silence).catch(
+        async (error: unknown) => {
+          if (error instanceof SseTimeoutError) throw error;
+          if (!this.controller.signal.aborted) await this.onBroken?.();
+          // 连接被断开时读取会出错，和正常结束一样处理
+          return { done: true as const, value: undefined };
+        },
+      );
       this.pendingRead = undefined;
+      received = true;
       if (result.done) {
         this.finished = true;
         this.feed(this.decoder.decode(), true);
@@ -142,16 +160,19 @@ export class SseReader {
   }
 }
 
-export async function openSse(url: string, headers: Record<string, string>): Promise<SseReader> {
+export async function openSse(
+  open: (init: RequestInit) => Promise<Response>,
+  headers: Record<string, string>,
+): Promise<SseReader> {
   const controller = new AbortController();
-  const response = await fetch(url, { headers, signal: controller.signal });
+  const response = await open({ headers, signal: controller.signal });
   return new SseReader(response, controller);
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, ms: number, error: () => Error): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new SseTimeoutError('等待事件流数据超时')), ms);
+    timer = setTimeout(() => reject(error()), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }

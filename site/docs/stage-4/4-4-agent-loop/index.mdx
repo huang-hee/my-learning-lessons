@@ -2,10 +2,10 @@
 lesson: '4.4'
 language: python
 goals:
-  - 说清一条工具调用如何变成下一次模型请求的输入
-  - 写出每次运行都有独立消息历史的 Agent 循环
-  - 判断模型答完、回复未完成和步数用完分别怎样结束任务
-  - 写出按调用 ID 记录工具结果的代码，能从消息记录里查到任务走到了哪一步
+  - 把一次请求改成循环，说清每一步历史里多了哪几条消息
+  - 说出循环的三条规矩，写代码保证每条都成立
+  - 区分答完、被拒绝、没写完、步数用完和请求失败，各自返回什么
+  - 判断一个任务该用 Agent，还是直接写固定流程
 prerequisites:
   - '4.3'
   - '3.18'
@@ -13,240 +13,643 @@ prerequisites:
 
 ## 为什么需要
 
-用户问「查上海天气。如果多云，算一下三件单价 0.10 元的商品要多少钱。」一次模型请求先给你一张待办单，里面只有「查上海天气」。天气工具查完说「多云」，这时程序手上有天气数据，模型却还没收到。把结果送回去，模型才有机会判断要不要算账。
+用户问：「查上海天气。如果多云，算三件单价 0.10 元的商品要多少钱。」第一次请求，模型只会提出「查上海天气」。要不要算账，得看到天气才知道。所以程序要查完天气，把结果发回去，再问一次。模型看到「多云」，才提出算账。算完还要再发一次，它才能写出答复。
 
-从仓库根运行下面的命令。它会启动本地模拟模型，执行参考答案，再关闭模型服务。若终端已设置 `LLM_BASE_URL`，先用 `unset LLM_BASE_URL` 清掉它。天气是虚构数据，三幕用的是同一个任务。
+一共要请求几次，写代码的时候不知道。答案是循环：请求模型，执行它要的工具，把结果加进历史，再请求，直到它不再要工具。这就是 Agent 的核心，不到四十行。
+
+从仓库根目录运行参考答案。如果终端里设置过 `LLM_BASE_URL`，先清掉它：macOS、Linux 用 `unset LLM_BASE_URL`，PowerShell 用 `Remove-Item Env:LLM_BASE_URL`。
 
 ```bash
 pnpm lesson demo 4.4
 ```
 
-```text title="运行输出（节选）"
-第 1 幕｜天气结果决定下一次调用
-  第 1 步提出调用 get_weather（call_mock_1_0）
-    call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
-  第 2 步提出调用 calculate_bill（call_mock_2_0）
-    call_mock_2_0 → {"total": "0.30", "currency": "CNY"}
-  第 3 步回复 上海多云，三件商品合计 0.30 元。
-  终态 completed，模型请求 3 次
+```text title="运行输出（demo.py，节选）"
+第 1 幕　天气结果决定要不要算账
+  [1] user      查上海天气。如果多云，算三件单价 0.10 元的商品要多少钱。[[scenario:weather-budget]]
+  [2] assistant 调用 get_weather {"city":"上海"} (call_mock_1_0)
+  [3] tool      call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
+  [4] assistant 调用 calculate_bill {"unit_price":"0.10","quantity":3} (call_mock_2_0)
+  [5] tool      call_mock_2_0 → {"total": "0.30", "currency": "CNY"}
+  [6] assistant 上海多云，三件商品合计 0.30 元。
+  结束：completed，请求了 3 次模型
 
-第 2 幕｜模拟漏发工具结果
-  第 1 步提出调用 get_weather（call_mock_1_0）
-    call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
-  第 2 步回复 没能取得上海天气。
-  终态 completed，模型请求 2 次
+第 2 幕　只允许请求 1 次
+  [1] user      查上海天气。如果多云，算三件单价 0.10 元的商品要多少钱。[[scenario:weather-budget]]
+  [2] assistant 调用 get_weather {"city":"上海"} (call_mock_1_0)
+  [3] tool      call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
+  结束：step_limit，请求了 1 次模型
 ```
 
-第二幕查到了天气，但发下一次请求前把 `tool` 消息过滤掉了。模拟模型回了「没能取得上海天气」。在 Agent 循环里，模型给出下一步建议，程序执行工具，再把结果交给模型继续做决定。消息记录还能让你查到每一步发生了什么。
+第 1 幕请求了三次。第 2 幕只允许请求一次，天气查到了，账没有算，程序停下来，并说明是步数用完了。这两种结束都是正常的。不正常的是停不下来，或者停下来却说不清为什么。
 
-[4.3](../4-3-tool-calling/) 已经做完一轮的工具分派和结果组装。本节让这个过程反复进行，直到遇到一个明确的终态。[4.5](../4-5-stop-budget-recovery/) 会把运行控制扩展到费用、时间和失败后的恢复。
+[4.3](../4-3-tool-calling/) 已经写好了中间一段：校验参数，执行工具，把结果按 ID 装成消息。这节课在它外面加上循环，并保证循环在每种情况下都能停、都有说法。费用、时间、重试和取消放在 [4.5](../4-5-stop-budget-recovery/)。
+
+<Note>后面的示例都在课程目录 `lessons/stage-4/4-4-agent-loop` 下运行，命令是 `uv run python examples/<文件名>.py`。除了最后可选的 `real_model.py`，它们只请求本机的模拟模型。</Note>
 
 ## 原理
 
-### 模型看见的是本次请求带来的消息
+### 模型没有记忆，历史由你保管
 
-本节使用非流式 Chat Completions，一次 HTTP 请求拿到完整响应。发请求时用 `messages` 传目前的消息历史，用 `tools` 描述模型能要求程序调用的工具。提供的 `chat.py` 负责 HTTP，循环只调用 `model(messages)` 并读取第一项回复。
+模型接口是无状态的，和 HTTP 一样。它不记得上一次请求说过什么，知道的只有这次 `messages` 里的内容。你在聊天页面里觉得「它记得」，是因为页面每次都把之前的对话重新发了一遍。
 
-```python file="../../../../lessons/stage-4/4-4-agent-loop/starter/chat.py" region="request"
+如果用 React 的状态打比方：`messages` 是 state，模型是一个以它为输入的函数，每次都从头读一遍。不同的是，这个函数每次调用都要钱，而且历史越长越贵。
+
+课程提供的 `chat.py` 把一次请求包成一个函数，类型叫 `Model`：收下历史，交回一条回复。
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/solution/chat.py" region="message"
 ```
 
-这里的 `cast` 只给类型检查器标注本地模拟模型的返回结构。模型请求成功时，循环会收到一项 `Choice`，里面有消息和结束原因。 `ChatMessage` 是一个带字段类型的字典，和 TypeScript 里用类型描述对象的写法相近。
+循环只认这个类型。判题传进来的是一个按剧本回复的假模型，示例传进来的是连接模拟服务的函数，换成真实模型也不用改循环。
 
-```python file="../../../../lessons/stage-4/4-4-agent-loop/starter/chat.py" region="message"
+### 从一次请求长成循环
+
+`grow` 把同一个任务写了三遍。第一遍只请求一次：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/grow.py" region="once"
 ```
 
-第二幕用了一个只删掉工具结果的包装函数。模拟模型按场景脚本选择输出，所以能够用相同输入重现失败。
-
-```python file="../../../../lessons/stage-4/4-4-agent-loop/demo.py" region="omit-observation"
+```text title="运行输出（examples/grow.py，节选）"
+写法一：请求一次
+  [0] user      查上海天气。如果多云，算三件单价 0.10 元的商品要多少钱。[[scenario:weather-budget]]
+  [1] assistant 调用 get_weather {"city":"上海"} (call_mock_1_0)
+  finish_reason=tool_calls，天气还没有查
 ```
 
-`assistant` 消息完整保留模型这次说了什么、要调哪些工具。每条 `tool` 消息的 `tool_call_id` 填该次调用的 `id`，`content` 填结果的 JSON 字符串。工具返回失败数据时，也用同样的办法传回。否则模型收不到失败原因。
+`print_history` 是课程提供的小工具，在 `history.py` 里，方括号里的数字是消息在列表里的位置。历史停在模型的调用上，天气还没有查。
 
-| 发给模型的第几步 | `messages` 从头到尾有什么 |
+第二遍执行这个调用，把结果加进去，再请求一次。`run_tools` 是你等会儿要写的函数，它执行一条回复里的全部调用，返回对应的 `tool` 消息：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/grow.py" region="twice"
+```
+
+```text title="运行输出（examples/grow.py，节选）"
+写法二：把结果送回去，再请求一次
+  [0] user      查上海天气。如果多云，算三件单价 0.10 元的商品要多少钱。[[scenario:weather-budget]]
+  [1] assistant 调用 get_weather {"city":"上海"} (call_mock_1_0)
+  [2] tool      call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
+  [3] assistant 调用 calculate_bill {"unit_price":"0.10","quantity":3} (call_mock_2_0)
+  finish_reason=tool_calls，账还没有算
+```
+
+模型看到了「多云」，提出算账。可是代码写到这里就完了。再复制一段，能处理三次请求的任务，处理不了四次的。复制的那几行每次都一样，所以改成循环：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/grow.py" region="loop"
+```
+
+```text title="运行输出（examples/grow.py，节选）"
+写法三：循环，直到模型给出答复
+  第 1 次请求带了 1 条消息，然后多了：
+  [1] assistant 调用 get_weather {"city":"上海"} (call_mock_1_0)
+  [2] tool      call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
+  第 2 次请求带了 3 条消息，然后多了：
+  [3] assistant 调用 calculate_bill {"unit_price":"0.10","quantity":3} (call_mock_2_0)
+  [4] tool      call_mock_2_0 → {"total": "0.30", "currency": "CNY"}
+  第 3 次请求带了 5 条消息，然后多了：
+  [5] assistant 上海多云，三件商品合计 0.30 元。
+```
+
+每一步只做两件事：带着全部历史请求一次；把模型的回复和工具结果加到历史后面。下一次请求自然就带上了它们。
+
+<Figure
+  name="stage-4/4-4-agent-loop/history-growth"
+  alt="三行消息，每行是一次请求。第 1 次发出系统提示和问题，收到查天气的调用，加上天气结果 22℃ 多云。第 2 次发出这四条，收到算账的调用，加上结果 0.30 元。第 3 次发出六条，收到最终答复。"
+  caption="图 1　历史只在后面加，前面的消息一条都不改"
+/>
+
+示例为了短，省掉了系统提示，所以输出里的条数比图上少一条。
+
+| 第几次请求 | 发出去的消息 | 收到什么 | 之后加进历史的 |
+| --- | --- | --- | --- |
+| 1 | 系统提示、问题 | 调用 `get_weather` | 这条回复，天气结果 |
+| 2 | 上面的全部 | 调用 `calculate_bill` | 这条回复，账单结果 |
+| 3 | 上面的全部 | 文字答复，没有调用 | 这条回复，然后结束 |
+
+请求一次模型算一步。一条回复里带三个调用，也只算一步。
+
+### 循环要守的三条规矩
+
+上面的 `loop` 只在顺利的时候对。工具出错、回复被截断、模型一直要工具，它都没有考虑。要考虑的情况很多，但都可以归到三条规矩上：
+
+1. **历史始终合法。** 每个工具调用后面都紧跟着它的结果，一个不多，一个不少。
+2. **每一轮要么有进展，要么结束。** 有进展，指历史里多了一条回复和它的全部结果。没有东西可加，就必须停。
+3. **停下时说得清原因。** 每种结束有自己的名字，调用方不用猜。
+
+这种「循环每转一圈都成立」的条件叫不变量。写代码时不去想所有情况，只检查每条路径有没有破坏它们。判题在每个用例收尾时，都会检查第一条。
+
+破坏第一条会怎样？`broken_history` 拿同一批调用，拼出五种历史发出去：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/broken_history.py" region="broken"
+```
+
+```text title="运行输出（examples/broken_history.py）"
+两条结果都在
+  发送之前自己检查：合法
+  发给模型服务：HTTP 200，上海多云，22°C。合计 0.30 CNY。
+两条结果都没带
+  发送之前自己检查：历史结束时，还有调用没有结果：call_mock_1_0、call_mock_1_1
+  发给模型服务：HTTP 400，出错的位置 messages.[1].role
+只带了天气
+  发送之前自己检查：历史结束时，还有调用没有结果：call_mock_1_1
+  发给模型服务：HTTP 400，出错的位置 messages.[1].role
+只带结果，没带调用
+  发送之前自己检查：第 1 条结果找不到对应的调用
+  发给模型服务：HTTP 400，出错的位置 messages.[1].role
+结果前面插了一句话
+  发送之前自己检查：第 2 条之前，还有调用没有结果：call_mock_1_0、call_mock_1_1
+  发给模型服务：HTTP 400，出错的位置 messages.[1].role
+```
+
+请求在模型回答之前就被拒绝，返回 400。重试没有用，因为再发一次还是同样的历史。
+
+- OpenAI 的指南要求[把每个调用的结果都发回去](https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat)，缺了会怎样报错，官方文档没有写原文，未确认。
+- Anthropic 写得很明确：`tool_use` 后面没有紧跟着 `tool_result`，会返回 [400](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)。
+- `messages.[1].role` 这个位置来自本课的模拟模型，真实接口的写法会不一样。
+
+这类错误麻烦在它不会当场出现。历史可能是存进数据库的，昨天那一步工具抛了异常，结果没写进去，今天用户接着聊，每一句都是 400。所以要在写进去的时候就保证合法。`history.py` 里的 `find_problem` 能在发送之前指出是哪一条：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/solution/history.py" region="find-problem"
+```
+
+历史合法，不代表内容有用。`no_observation` 把每条结果换成空对象再发，配对没有坏：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/no_observation.py" region="blank"
+```
+
+```text title="运行输出（examples/no_observation.py）"
+  [2] assistant 调用 get_weather {"city":"上海"} (call_mock_1_0)
+  [3] tool      call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
+  [4] assistant 没能取得上海天气。
+  status=completed
+```
+
+你的日志里明明有「22 度多云」，模型却说没查到，因为它收到的是 `{}`。遇到「工具查到了，模型说没有」，先打印真正发出去的那份消息，不要看自己这边的变量。`status` 仍然是 `completed`：它只说明模型答完了，不说明答对了。
+
+### 思考、行动、观察
+
+你可能见过 Agent 的另一种画法：思考、行动、观察，再思考。它来自 [ReAct 论文](https://arxiv.org/abs/2210.03629)，和上面的循环是同一件事：
+
+| 说法 | 在消息里是什么 |
 | --- | --- |
-| 1 | 用户问题 |
-| 2 | 用户问题、查天气的 assistant 请求、天气结果 |
-| 3 | 第二步发过的历史、算账的 assistant 请求、账单结果 |
+| 思考 | assistant 消息里的文字，或者推理模型的思考内容 |
+| 行动 | assistant 消息里的 `tool_calls` |
+| 观察 | `tool` 消息 |
 
-一条 `assistant` 消息也可能同时要求查天气和算账。这时仍只增加一步，因为模型只返回了一次。程序取齐该批的工具结果再发下一次请求。同一个工具也可能被调用多次，比如查北京和成都，名字一样，调用 ID 各有一个。
+**思考会和行动一起出现。** 模型常常先说一句「我先查一下上海的天气」，同一条回复里就带着调用。看到有文字就当成答复返回，任务会停在这句话上。所以判断时先看有没有调用，再看文字。
 
-### 什么算终态
+先说理由再行动，往往选得更准，也方便你排查。非推理模型可以在系统提示里要求它调用之前用一句话说明目的。推理模型自己会思考，不用这样要求。
 
-每次运行只处理一个用户问题。把消息列表建在函数里，这次运行只往自己的列表追加记录。我们把运行结果放在 `RunResult` 中，`@dataclass` 会按字段生成初始化方法。
+**思考内容要原样带回去。** 推理模型在两次工具调用之间，要接着上次的思路想。各家的规定：
 
-```python file="../../../../lessons/stage-4/4-4-agent-loop/starter/agent.py" region="result"
+- OpenAI 的 Responses 接口：带工具调用的回复里如果有推理项，要[和工具结果一起传回去](https://developers.openai.com/api/docs/guides/function-calling)。
+- Anthropic：使用工具时，`thinking` 块要原样传回，哪怕里面的文字是空的。[改动过会返回 400](https://platform.claude.com/docs/en/api/errors#thinking-blocks-cannot-be-modified)。有的型号还会检查它前面的消息有没有改过，[4.6](../4-6-context-engineering/) 讲压缩时会遇到。
+- 其他兼容 Chat Completions 的服务，可能在 assistant 消息里多加自己的字段。要不要传回、字段叫什么，查它自己的文档。
+
+三种情况可以用同一个做法应付：**把收到的 assistant 消息整条追加进历史，不要自己重新拼一个。** 挑出 `content` 和 `tool_calls` 拼一条新的，看起来干净，却丢掉了你不认识的字段。换一个模型，第二次请求就会报错，或者效果变差而不报错。
+
+### 系统提示在循环里管什么
+
+工具说明告诉模型「这个工具是什么」。系统提示告诉它「整个任务怎么做」，包括什么时候不用工具：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/solution/agent.py" region="instructions"
 ```
 
-| 终态 | 本节的触发条件 |
+每一行对着一种会浪费步数或出错的做法：
+
+| 提示里的话 | 不写会怎样 |
 | --- | --- |
-| `completed` | `finish_reason` 是 `stop`，没有待调用的工具，并给出非空白的正文 |
-| `incomplete` | 模型回复没满足结束或执行工具的条件，例如 `length` 表示截断 |
-| `step_limit` | 循环需要再请求模型，但已用完允许的次数 |
+| 需要实时数据时调用工具，不要猜 | 直接编一个天气 |
+| 工具返回 error 时，改参数或者告诉用户 | 同样的参数再试一遍，或者当成查到了 |
+| 信息够了就直接回答 | 重复查同一件事，直到步数用完 |
+| 工具做不到的事，直接说明 | 拿不相干的工具硬凑 |
 
-最后一次请求收到 `length` 时，仍按回复截断结束为 `incomplete`。程序会把收到的 `assistant` 消息留在历史里。
+它放在历史的第一条，整个对话只有一条。带着旧历史接着问时，不要再加一条。
 
-`completed` 表示模型结束了这次回答。第二幕的「没能取得上海天气」是一条完整答复，业务问题仍没解决。这个状态字段表达程序走到了哪里，业务是否成功需要根据业务结果另外判断。
+系统提示是请求，不是保证。写了「不要重复查」，模型仍可能重复，所以步数上限要写在代码里。能不能花钱、能不能删数据这类规则更不能只靠提示，[4.18](../4-18-agent-security/) 会讲在哪里拦。
+
+### 五种结束，各有各的说法
+
+收到一条回复，先问三个问题，顺序不能乱：它写完了吗？有没有调用？有没有答复？
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/solution/agent.py" region="judge-reply"
+```
+
+- 拒绝最先判断，和 [4.2](../4-2-prompts-structured-output/) 一样。被拒绝时 `finish_reason` 可能是 `stop`，看上去像正常结束。
+- 只有 `stop` 和 `tool_calls` 算写完，其他值一律当成没写完。写成「不在这两个里就停」，以后出现不认识的值也不会执行工具。
+- 有没有调用看 `tool_calls` 数组，不看 `finish_reason`。`stop` 带着调用，也照样执行。
+- 调用缺少 ID，或者 ID 重复，结果就没法对应，执行了也送不回去。整条当成没写完。
+
+| `status` | 什么时候 | 历史停在哪 | 给用户看什么 |
+| --- | --- | --- | --- |
+| `completed` | 写完了，没有调用，有文字 | 模型的答复 | 答复 |
+| `refused` | 模型拒绝，或者被内容过滤 | 上一批结果，或用户的问题 | 「这个问题没法处理」，换个问法 |
+| `incomplete` | 被截断，结束原因不认识，回复不成形 | 同上 | 「回答没有生成完整」，可以重试 |
+| `step_limit` | 步数用完，模型还想调用工具 | 最后一批工具结果 | 查到了哪些，哪些没做完 |
+| `failed` | 模型请求失败，没有收到回复 | 上一批结果，或用户的问题 | 「服务暂时不可用」，可以重试 |
+
+被拒绝和没写完的回复不写进历史，放在 `dropped` 里留着排查。截断的回复可能带着半截调用，写进历史就破坏了第一条规矩。这样五种结束之后，历史都是合法的，可以带着它接着问。
+
+用户主动取消是第六种。这节课的循环是同步的，按 Ctrl+C 会抛出 `KeyboardInterrupt`，直接穿出去，历史也就丢了。4.5 改成异步之后再处理。
 
 <Figure
   name="stage-4/4-4-agent-loop/agent-loop"
-  alt="流程图从写入用户消息开始。还有模型请求次数就请求模型并追加 assistant 消息，否则结束为 step_limit。收到完整答复结束为 completed，收到截断等其他回复结束为 incomplete。收到工具请求则按调用 ID 追加结果，返回次数判断。"
-  caption="图 1　只在收到工具请求后继续循环，下一步先检查是否还有请求次数"
+  alt="流程图。写入系统提示和用户问题之后，先看还有没有步数，没有就以 step_limit 结束。有就带上全部历史请求模型，没收到回复以 failed 结束。收到后用 judge_reply 判断：完整答复写进历史，以 completed 结束；有工具调用就执行 run_tools，追加回复和结果，回到步数检查；其他情况以 refused 或 incomplete 结束，回复不写进历史。"
+  caption="图 2　只有执行完工具才会回到上面，每个出口都有名字"
 />
 
-[3.18](../../stage-3/3-18-agent-core-python/) 服务的执行器也按「请求模型、按调用 ID 加入工具结果、再次请求」的顺序推进。它根据流式累积后的回复判定何时停止，并把会话消息存入数据库、向调用方发事件。本节根据非流式回复的 `finish_reason` 和消息内容判定终态，直接返回 `status`、`steps` 和 `messages`。
+### 模型请求失败，和程序写错是两回事
+
+网络断了、被限流、服务端报错，都是预料之中的。`chat.py` 把它们统一翻译成 `ModelError`，带一个错误码：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/solution/chat.py" region="model-error"
+```
+
+| 错误码 | 什么情况 |
+| --- | --- |
+| `llm_timeout` | 在限定时间内没收到完整回复 |
+| `llm_rate_limited` | HTTP 429 |
+| `llm_error` | 其他 HTTP 错误、连不上、回复读不出来 |
+| `llm_stream_interrupted` | 流式回复传到一半断开 |
+
+错误码沿用 [1.9](../../stage-1/1-9-run-state-machine/) 和 [3.18](../../stage-3/3-18-agent-core-python/) 的名字。循环只接住 `ModelError`，变成 `failed`。其他异常，例如 `KeyError`，说明程序写错了，要让它带着堆栈抛出去。写成 `except Exception`，一个拼错的字段名也会显示成「模型服务故障」，你会去查网络。
+
+工具的失败是第三种，规则又不一样：它变成一条结果发给模型，循环继续。模型看到 `weather_unavailable`，可以告诉用户查不到。[4.3](../4-3-tool-calling/) 的 `execute_tool` 已经把所有工具异常都变成了结果，所以循环里不用再接。
+
+### 流式的回复，收齐了再判断
+
+聊天页面要一边生成一边显示。流式接口把一条回复拆成许多片，循环要不要重写？不用。`Model` 约定的是「交回一条完整的回复」，怎么收是它自己的事：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/stream_model.py" region="stream-model"
+```
+
+`merge_delta` 把文字接起来、把调用按 `index` 拼好，和 4.3 的拼接一样。`run_agent` 一行没改，直接换上它：
+
+```text title="运行输出（examples/stream_model.py）"
+场景 weather-budget，收到的文字：[上海多云][，三件商][品合计 ][0.30][ 元。]
+  status=completed error=None answer=上海多云，三件商品合计 0.30 元。
+  历史有 7 条，最后一条是 assistant
+场景 stream-cut，收到的文字：[流式输出][把一次完][整的回复]
+  status=failed error=llm_stream_interrupted answer=None
+  历史有 2 条，最后一条是 user
+```
+
+| | 非流式 | 流式 |
+| --- | --- | --- |
+| 什么时候能显示 | 整条收到之后 | 第一片到了就可以 |
+| 什么时候能执行工具 | 收到就可以 | 流正常结束、看到 `finish_reason` 之后 |
+| 断开时手上有什么 | 什么都没有 | 半句话，也可能是半个调用 |
+
+第二个场景里，用户已经看到了「流式输出把一次完整的回复」，然后连接断了。这半句话不能当成答复，也不写进历史。页面上要把它标成「没有生成完整」，不能让用户以为说完了。
+
+没收到 `finish_reason` 就断开时，读取的循环有时会安静地结束，不抛任何异常。所以最后要检查 `reason is None`。
+
+### 一批调用可以同时执行，结果要收齐
+
+`run_tools` 逐个执行，练习的两个工具都很快，够用了。真实的查询要等网络，三个查询同时发能省不少时间。`parallel_tools` 演示一批四个调用，一个慢，一个失败，一个需要用户确认：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/parallel_tools.py" region="parallel"
+```
+
+```text title="运行输出（examples/parallel_tools.py，时间取决于机器）"
+  [0] assistant 调用 get_weather {"city": "上海"} (c1)
+  [0] assistant 调用 get_weather {"city": "杭州"} (c2)
+  [0] assistant 调用 cancel_order {"order": "A001"} (c3)
+  [0] assistant 调用 get_weather {"city": "北京"} (c4)
+  [1] tool      c1 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
+  [2] tool      c2 → {"error": {"code": "weather_unavailable", "message": "没有杭州的天…（共 77 字）
+  [3] tool      c3 → {"error": {"code": "needs_approval", "message": "取消订单要用户确认，这…（共 69 字）
+  [4] tool      c4 → {"city": "北京", "temperature_c": 15, "condition": "晴"}
+  检查历史：合法
+  同时执行用了约 0.3 秒，逐个执行至少要 0.4 秒
+```
+
+- `gather` 返回的顺序和传进去的一样，不管谁先完成。所以可以和 `calls` 用 `zip` 对上。`strict=True` 让数量不一致时直接报错。
+- 每个调用都有结果，包括失败的和没执行的。少一个，下一次请求就是 400。
+- 需要确认的那个，这里先告诉模型「没有执行」，循环可以继续。更常见的需求是停下来等用户点确认，确认后再接着跑，4.5 实现。
+- 同时执行只适合只读的工具。会改数据的要逐个执行，理由和写法见 4.3 的「只读的可以同时执行，有副作用的逐个执行」。
+
+### 步数用完之后，再要一个答复
+
+`step_limit` 时历史里可能已经有不少有用的结果，直接告诉用户「失败了」很可惜。可以多请求一次，这次不许调用工具，请模型用已有的结果作答：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/wrap_up.py" region="wrap-up"
+```
+
+```text title="运行输出（examples/wrap_up.py）"
+max_steps=2 status=step_limit
+  （没有做完，以下是已经查到的）上海多云，三件商品合计 0.30 元。
+max_steps=1 status=step_limit
+  （没有做完，以下是已经查到的）这次请求没有可用的工具，我只能直接回复。
+```
+
+办法是把 `tool_choice` 设成 `none`，`tools` 照样带着。第一次收尾，天气和账单都在历史里，答复是完整的。第二次只有天气，模拟模型没有别的话可说；真实模型一般会说出已经查到的部分。
+
+这次请求也会花钱，也会失败，所以外面还有一句固定的话兜底。前面加上「没有做完」，不要让用户把它当成完整的答案。
+
+### 步数上限挡不住原地打转
+
+模拟模型的 `tool-loop` 场景每次都要求同样的调用。分别允许 5 步和 50 步：
+
+```text title="运行输出（examples/endless.py）"
+max_steps=5 status=step_limit 请求 5 次
+  每次都要带上全部历史，加起来发送了 30 条消息
+max_steps=50 status=step_limit 请求 50 次
+  每次都要带上全部历史，加起来发送了 2550 条消息
+最后几条消息：
+  [98] assistant 调用 calculator {"expression":"1+1"} (call_mock_49_0)
+  [99] tool      call_mock_49_0 → {"error": {"code": "unknown_tool", "message": "没有这个工具，可用的有：g…（共 89 字）
+  [100] assistant 调用 calculator {"expression":"1+1"} (call_mock_50_0)
+  [101] tool      call_mock_50_0 → {"error": {"code": "unknown_tool", "message": "没有这个工具，可用的有：g…（共 89 字）
+```
+
+它总会停，但停之前的钱已经花了。每次都要重发全部历史，所以步数是 10 倍，发送的消息是 85 倍。上限要按任务来定：看平时完成一个任务用几步，留一倍的余量。这里的 5 是给三步任务用的。
+
+连续几次都是同名同参数、拿到同样的结果，再来一次多半还是这样，不用等到上限。4.5 会加上这个检查，还有费用和时间的上限。
+
+### 什么任务不用 Agent
+
+循环把「下一步做什么」交给了模型。代价是每一步都要请求一次，步数不固定，同样的输入可能走不同的路，出错了也难重现。先看任务是不是真的需要：
+
+| 任务 | 用什么 |
+| --- | --- |
+| 每次都是查天气、算账、发邮件，顺序不变 | 普通函数，依次调用 |
+| 步骤固定，其中一步要理解文字 | 普通函数，那一步请求一次模型，不用工具循环 |
+| 先分类，再走几条固定路线之一 | 一次分类请求（4.2），后面是普通代码 |
+| 下一步取决于上一步查到了什么，事先列不出来 | Agent 循环 |
+
+判断方法很简单：能不能画出流程图。画得出来，就写成代码，更快、更便宜，也能测试。[4.16](../4-16-multi-agent-workflows/) 会展开这几种编排。Anthropic 的 [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents) 也建议先用最简单的办法，不够再加。
+
+### 换一套工具，循环不用改
+
+循环没有规定是哪两个工具。换一套要换两样东西，分别从两个可选参数传进去，不传就是课程的两个工具：
+
+| 换什么 | 传给谁 | 是什么 |
+| --- | --- | --- |
+| 模型看到的工具定义 | `chat_model(definitions=…)` | 返回定义列表的函数，每次请求前调用一次 |
+| 真正执行的代码 | `run_agent(execute=…)` | 收下工具名和参数原文、返回结果的函数，不抛异常 |
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/own_tools.py" region="own-tools"
+```
+
+```text title="运行输出（examples/own_tools.py）"
+completed
+  [2] assistant 调用 read_note {"title":"发版步骤"} (call_mock_1_0)
+  [3] tool      call_mock_1_0 → {"title": "发版步骤", "text": "先跑测试，再打标签。"}
+  [4] assistant 完成
+```
+
+两样要成对换。只换了定义，模型提出 `read_note`，执行的还是课程的工具，只会得到 `unknown_tool`。[4.10](../4-10-skills/) 加两个读 Skill 的工具，[4.16](../4-16-multi-agent-workflows/) 给每个角色不同的工具，换的都是这两样。
+
+### 和 3.18 的执行器对照
+
+[3.18](../../stage-3/3-18-agent-core-python/) 的执行器里有同一个循环，只是周围的东西更多：
+
+| | 这节课 | 3.18 |
+| --- | --- | --- |
+| 历史放在哪 | 内存里的列表 | 会话消息存进数据库 |
+| 过程怎么让人看到 | 返回后打印 | 边执行边发事件 |
+| 步数用完 | `status="step_limit"` | 任务 `failed`，错误码 `max_steps_exceeded` |
+| 文字写到一半被截断 | `incomplete`，不当成答复 | 任务完成，带上 `truncated` 标记，页面提示不完整 |
+
+最后一行两种做法都可以。聊天页面里，半截的回答也有用，标明就行。这节课的结果要交给程序接着用，半截的不能用。选哪种，看谁来读这个结果。
 
 ## 动手写
 
-在仓库根运行 `pnpm lesson start 4.4`。接下来只改 `workspace/4.4/agent.py`。`chat.py` 提供模型接口的消息类型和发送方法，`tools.py` 包含和 4.3 同样的两种本地工具。每步改完都回到仓库根运行 `pnpm lesson test 4.4`。
+从仓库根目录运行 `pnpm lesson start 4.4`。三步都只改 `workspace/4.4/agent.py`。`chat.py`、`tools.py`、`history.py` 是写好的，可以读，不用改。`tools.py` 就是 4.3 的两个工具，改成了只用标准库的写法。
 
-### 第 1 步　先接受一次完整的模型回答
+`agent.py` 里已经有 `INSTRUCTIONS`、`Status` 和 `RunResult`：
 
-替换 `run_agent` 函数。每次调用用当前的 `prompt` 建一个新列表。发请求后先追加原始的 `assistant` 消息，再判断有没有完整的答复，可以让调用方看到模型确实返回过什么。暂时碰到工具请求就先记为 `incomplete`。
+```python file="../../../../lessons/stage-4/4-4-agent-loop/solution/agent.py" region="result"
+```
+
+每一步都先自己写，写完再和下面的代码对照。写不出来时，回去看「循环要守的三条规矩」和那张 `status` 表。
+
+### 第 1 步：判断一条回复，请求一次
+
+先写 `judge_reply`，返回 `completed`、`tools`、`refused`、`incomplete` 四个值之一。写的时候逐条对照：
+
+- 拒绝要排在最前面。
+- 不认识的 `finish_reason` 归到哪一类？
+- 只有空格和换行的文字，算不算答复？
+- `read_tool_calls` 在调用没有 ID，或者两个调用的 ID 重复时抛 `ValueError`，在这里接住。
+
+它要用到 `read_tool_calls`，把 `tools` 的导入改成：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/steps/step1/agent.py" lines="8-8"
+```
+
+写好的 `judge_reply` 应该和「五种结束」里那段等价。接着改 `run_agent`，先只请求一次，不管工具：
 
 ```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/steps/step1/agent.py" region="run"
 ```
 
-现在应满足 **3 条**。直接答复会结束，截断、空答复和缺少调用明细的工具请求会返回未完成，两次运行的消息历史各自独立。
+列表在函数里新建，两次运行就不会混在一起。写成模块顶层的变量，第二个用户会看到第一个用户的对话。
 
-### 第 2 步　执行整批工具，把结果送回下一轮
+运行 `pnpm lesson test 4.4`，满足 3/9 条。
 
-把 `agent.py` 开头的导入换成下面这一组。保留 `RunResult`。
+### 第 2 步：执行工具，写出循环
 
-```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/steps/step2/agent.py" region="imports"
+文件开头加上 `import json`。
+
+写 `run_tools`。一个调用一条 `tool` 消息，`content` 是 JSON 字符串。`execute_tool` 从不抛异常，失败也会返回一个带 `error` 的字典，照样装进去。参数 `execute` 默认就是它，后面会说为什么要能换：
+
+```python file="../../../../lessons/stage-4/4-4-agent-loop/solution/agent.py" region="run-tools"
 ```
 
-在 `RunResult` 和 `run_agent` 之间加上 `observe`。它调用现成的 `execute_tool`，把结果变成一条模型可以读的消息。比如天气表没有这个城市时，工具给出含 `error` 的对象，照样编码进 `content`。
+现在写循环主体，这是整节课最重要的一段。先按下面的顺序自己写：
 
-```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/steps/step2/agent.py" region="observe"
-```
+1. `max_steps` 小于 1 时抛 `ValueError`。一次请求都发不出去，多半是调用方算错了。
+2. 准备好系统提示和用户问题。
+3. 最多转 `max_steps` 圈。每圈请求一次，用 `judge_reply` 判断。
+4. `refused`、`incomplete`：立即返回，回复放进 `dropped`，不加进历史。
+5. 其他两种都把回复整条加进历史。`completed` 就返回，`tools` 就执行并追加结果。
+6. 圈数用完，返回 `step_limit`。
 
-替换 `run_agent` 函数。先固定最多请求三次，方便跑通开头的三步任务。只要结束原因是 `tool_calls` 且确实有调用明细，就把这一批请求逐个执行并追加结果。下一轮一开始就会带上更新过的 `messages`。模型有时会边说「我来查一下」边请求工具，仍然要处理工具调用。
+写完对照：
 
 ```python file="../../../../lessons/stage-4/4-4-agent-loop/examples/steps/step2/agent.py" region="run"
 ```
 
-现在应满足 **7 条**。三轮任务已经跑通，同一轮里的工具调用都有结果，工具返回失败也能继续交给模型处理。还差「按传入的步数上限停止」。
+检查三条规矩：回复和它的结果总是一起加进去；每圈不是返回，就是多了至少两条消息；每个 `return` 都带着 `status`。步数的检查在请求之前，所以最后一步收到的答复仍然算完成，不会被丢掉。
 
-### 第 3 步　把上限交给调用方，写清最后一轮
+运行 `pnpm lesson test 4.4`，满足 7/9 条。
 
-再次替换 `run_agent`。Python 的 `range` 不包含右端，用 `range(1, max_steps + 1)` 让最后一个步号等于上限。上限是 0 时一次模型请求都不发。负数会报参数错误。最后一个允许的请求如果返回完整正文，就直接完成。如果返回工具请求，本节仍执行并记下这一批只读工具的结果，随后以 `step_limit` 结束。第三幕正是这种情况。
+### 第 3 步：请求失败，接着上次的历史问
+
+还差两件事。`model` 抛出 `ModelError` 时，前面查到的结果不能丢。调用方传来 `history` 时，在它后面接着问：
 
 ```python file="../../../../lessons/stage-4/4-4-agent-loop/solution/agent.py" region="run"
 ```
 
-```text title="运行输出（节选）"
-第 3 幕｜只允许发一次模型请求
-  第 1 步提出调用 get_weather（call_mock_1_0）
-    call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
-  终态 step_limit，模型请求 1 次
+`[*history] or […]` 的意思是：有旧历史就复制一份，没有就从系统提示开始。空列表在 Python 里算假。一定要复制，直接在传进来的列表上追加，会改掉调用方手里的那份。如果它正显示在页面上，或者另一个请求也在用，就会出现莫名其妙的消息。
+
+`try` 里面只有请求那一行。范围放大，工具或判断里的错误也会被它接住。
+
+运行 `pnpm lesson test 4.4`，满足 9/9 条。用 `pnpm lesson demo 4.4 --mine` 看自己的代码，第 3、4 幕对应这一步：
+
+```text title="运行输出（demo.py，节选）"
+第 3 幕　带着第 2 幕的历史接着问
+  [4] user      再查一次，账也一起算。[[scenario:weather-and-bill]]
+  [5] assistant 调用 get_weather {"city":"上海"} (call_mock_1_0)
+  [5] assistant 调用 calculate_bill {"unit_price":"0.10","quantity":3} (call_mock_1_1)
+  [6] tool      call_mock_1_0 → {"city": "上海", "temperature_c": 22, "condition": "多云"}
+  [7] tool      call_mock_1_1 → {"total": "0.30", "currency": "CNY"}
+  [8] assistant 上海多云，22°C。合计 0.30 CNY。
+  结束：completed，请求了 2 次模型
+
+第 4 幕　模型服务报错
+  [1] user      查上海天气。[[scenario:server-error]]
+  结束：failed，请求了 1 次模型，错误码 llm_error
 ```
 
-现在应满足全部 **8 条**。只读工具执行了，后续模型请求没有发出。请求次数上限约束的是模型调用次数。要限制累计时长、费用或工具调用总数，还需要各自的检查。
+### 可选：接真实模型
+
+需要自备密钥，会产生费用，不影响判题。`examples/real_model.py` 用同一个 `run_agent` 问三个问题。环境变量和 4.3 一样，尖括号里换成自己的值：
+
+```bash title="macOS、Linux"
+export LLM_BASE_URL="https://api.openai.com/v1"
+export LLM_MODEL="<支持在 Chat Completions 里调用工具的模型名>"
+export LLM_API_KEY="<你的密钥>"
+uv run python examples/real_model.py
+```
+
+```powershell title="Windows PowerShell"
+$env:LLM_BASE_URL = "https://api.openai.com/v1"
+$env:LLM_MODEL = "<支持在 Chat Completions 里调用工具的模型名>"
+$env:LLM_API_KEY = "<你的密钥>"
+uv run python examples/real_model.py
+```
+
+选哪些模型、要不要设置 `LLM_REASONING_EFFORT`，见 4.3 的「可选：接真实模型」。每个问题最多请求 4 次，每次输出上限 1000。
+
+和模拟模型相比，注意看这几点：
+
+- 天气和算账可能在一次回复里一起提出来，也可能分两次。它没看到天气就先算了账，也不奇怪。
+- 问「你能做什么」时，应该一次就结束，不调用工具。如果它调用了，改系统提示再试。
+- 上限 1000 对推理模型可能不够，会看到 `incomplete`。把 `MAX_OUTPUT` 调大再试。
+
+跑完清掉这几个环境变量，否则下次运行 `pnpm lesson demo` 会连到真实接口。
 
 ## 常见错误
 
-<Callout type="warning" title="天气已经查到，模型却说没收到">
-  检查下一次请求是否同时带了原始的 `assistant` 调用和相同 ID 的 `tool` 结果。示例第二幕过滤了结果。判题还会换一组调用 ID，并检查发出的消息，防止代码只对样例 ID 有效。
-</Callout>
+### 工具失败了一个，下一次请求就返回 400
 
-<Callout type="warning" title="模型说「我来查一下」后程序就返回">
-  `content` 非空也可能带有 `tool_calls`。现在的回复要求先查数据，模型还没给出最终答复。按结束原因和调用明细决定这一轮要不要执行工具。
-</Callout>
+只把成功的结果加进了历史，失败的跳过了。模型接口要求每个调用都有结果。失败也是结果，装进 `content` 发回去。
 
-<Callout type="warning" title="一道新问题带上了上一位用户的回答">
-  消息列表如果放在函数外，就会被多次运行共用。在 `run_agent` 内新建列表，让本次任务只从当前用户消息开始。
-</Callout>
+### 模型说「我来查一下」，程序就返回了
 
-<Callout type="warning" title="工具说找不到城市，算账也没了">
-  一批工具里只有天气返回错误对象时，把错误发回对应的调用 ID，继续完成同批的算账。等两条结果都追加到历史，再发下一次模型请求。
-</Callout>
+看到 `content` 有文字，就当成最终答复。同一条回复里可以既有文字又有调用。先看有没有调用，再看文字。
 
-<Callout type="warning" title="允许三步，第三步的答复却被丢了">
-  上限检查要放在发下一个请求之前。第三步的回复已经收到，即使正好用完次数，也要按回复走完本轮分支。
-</Callout>
+### 回复写到一半被截断，里面的工具却执行了
+
+只看了有没有 `tool_calls`，没看 `finish_reason`。截断的回复可能少写了几个调用，参数也可能只有一半。不是 `stop` 或 `tool_calls`，就不执行。
+
+### 接上推理模型之后，第二次请求就报错
+
+自己拼了一条新的 assistant 消息，只带了 `content` 和 `tool_calls`，思考内容或服务商加的字段丢了。把收到的消息整条追加进去。
+
+### 模型服务断了一次，前面查到的全没了
+
+`model` 抛出的异常直接穿出了 `run_agent`，局部变量里的历史跟着消失。接住 `ModelError`，返回 `failed`，把历史带上。
+
+### 程序自己写错了，日志里却说模型服务故障
+
+写成了 `except Exception`。拼错的键名、类型错误都被当成了请求失败。只接 `ModelError`，其他的让它带着堆栈抛出去。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="同一次模型回复让程序查北京和成都，两条调用的工具名称一样。程序怎样让结果与调用对应？"
-  options={['用城市名作为 tool_call_id', '给每条工具结果填上同一个工具名称', '分别回填对应调用的 id', '程序为两个结果生成新的随机 ID']}
-  answer={3}
-  explanation="调用 ID 由模型的调用消息带来。工具名称可能相同，所以用名称对应时，北京和成都的结果会争用同一个标识。"
-/>
-
-<Quiz
-  type="single"
-  question="模型说「我来查一下」，同时 finish_reason 为 tool_calls，列表里有两次工具调用。本轮怎样处理？"
-  options={['保留这条消息，执行两次工具调用', '把这段正文当成最终回答', '只处理列表中的第一个调用，然后立即请求模型', '把两条调用拆成两条新 user 消息']}
-  answer={1}
-  explanation="非空正文可以和工具请求一起出现。保存整条 assistant 消息，再执行齐本批两个调用，才能携带全部结果发下一次请求。"
-/>
-
-<Quiz
-  type="single"
-  question="上限为 2。第一次请求执行了天气和算账两个工具，第二次请求返回包含正文的完整答复。终态是什么？"
-  options={['step_limit，因为两个工具已经耗尽了请求上限', 'incomplete，因为一次回复里请求了两个工具', 'step_limit，因为第二次请求正好用完次数', 'completed，因为第二次请求给出了完整答复']}
-  answer={4}
-  explanation="每次请求模型算一步。同一批执行两个工具仍是第一步。第二次请求已经发出并成功收到答复，要处理该答复。"
-/>
-
-<Quiz
-  type="single"
-  question="一次回复有文字「上海的天气为」，finish_reason 却是 length。这次任务应返回什么？"
-  options={['completed，因为模型返回了正文', 'incomplete，并留着这条回复供排查', 'step_limit，因为模型把字数写到了上限', 'completed，把这段文字视作工具结果']}
+  question="同一条回复里有三个工具调用，程序执行完，再请求一次，模型给出了答复。一共算几步？"
+  options={['四步，三个工具加一个答复', '两步，请求了两次模型', '一步，因为只有一条用户消息', '五步，每条新加进历史的消息都算一步']}
   answer={2}
-  explanation="length 表示模型输出被截断。它和 Agent 还有多少次模型请求是两件事，消息记录仍会留下这段未完成的回复。"
+  explanation="这节课按请求模型的次数计步。一条回复里带几个调用，都只算一步。"
 />
 
 <Quiz
   type="single"
-  question="第一位用户刚完成任务，接着同一个模型接口处理第二位用户的问题。本节代码在哪里建立新历史？"
-  options={['创建工具注册表时', '模块导入时，所有任务共用这个列表', '每次进入 run_agent 时', '第一次接到工具结果时，再丢掉已有消息']}
-  answer={3}
-  explanation="每次进入函数都执行列表的创建，初始消息只有传入的当前用户问题。用模块级的共享列表会让后一次运行看到前一次历史。"
+  question="日志里能看到天气工具返回了 22 度，模型却回答「没能取得天气」，请求也没有报错。先检查什么？"
+  options={['步数上限是不是太小', '模型服务是不是限流了，返回了 429', '工具说明里有没有写支持上海，没写清楚模型就不敢相信查到的结果', '真正发出去的那份消息里，结果的内容是什么']}
+  answer={4}
+  explanation="没有报错，说明历史是合法的，配对没坏。结果的内容可能在发送之前被清空、截断或替换了。限流会得到请求失败，不会得到一句答复。"
 />
 
 <Quiz
   type="single"
-  question="一次模型请求同时要求查天气和算账。查的城市没有样本，算账成功，下一轮该带什么？"
-  options={['天气错误和账单结果，分别写回对应 ID', '只带成功的账单结果，让模型忽略那次天气查询', '只带天气错误，让模型重新请求整批工具', '用一条没有调用 ID 的消息合并两份结果']}
+  question="`max_steps` 是 2。第 1 步执行了两个工具，第 2 步收到完整的答复。`status` 是什么？"
+  options={['`completed`', '`step_limit`，因为步数正好用完', '`step_limit`，因为两个工具已经用掉了两步', '`incomplete`']}
   answer={1}
-  explanation="工具错误也是本次调用的观察结果。省略它会让模型缺少这条调用的反馈；把它和账单分别写回才能看出哪次失败。"
+  explanation="步数在请求之前检查。第 2 步已经请求并收到了答复，就按答复处理。只有还想请求第 3 次时才是 step_limit。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些情况下，收到的 assistant 消息不应该写进历史？（多选）"
+  options={['有文字，也有一个完整的调用，finish_reason 是 tool_calls', 'finish_reason 是 length，里面有一个参数完整的调用', '两个调用用了同一个 ID', 'finish_reason 是 stop，里面有一个调用']}
+  answer={[2, 3]}
+  explanation="被截断的回复可能还有没写出来的调用。ID 重复时结果没法对应。另外两种都是写完了的回复，要执行调用并写进历史。"
+/>
+
+<Quiz
+  type="single"
+  question="想让聊天页面逐字显示，又不想改 `run_agent`。流式的 `Model` 应该什么时候返回？"
+  options={['收到第一片文字就返回，后面的片再补上', '收到第一个能解析的工具参数时返回，这样工具可以早点开始执行', '流正常结束、拿到 finish_reason 之后返回，途中用回调显示文字', '每收到一片返回一次，让循环自己判断']}
+  answer={3}
+  explanation="循环需要一条完整的回复才能判断。显示是另一件事，用回调做。参数能解析时流还没结束，后面可能还有别的调用，也可能断开。"
+/>
+
+<Quiz
+  type="single"
+  question="每晚固定做三件事：查库存、算补货量、发一封邮件。补货量按公式算。该怎么实现？"
+  options={['Agent 循环，给它三个工具', '三个 Agent，每个负责一件事，再加一个 Agent 协调', '普通代码依次调用三个函数', 'Agent 循环，把 max_steps 设成 3']}
+  answer={3}
+  explanation="顺序固定，每一步都能写成代码，不需要模型来决定下一步。用循环会更慢、更贵，还可能漏掉一步。"
+/>
+
+<Quiz
+  type="single"
+  question="`run_agent` 里写了 `messages = history`，没有复制。最可能出现什么问题？"
+  options={['下一次请求返回 400', '调用方手里的那份历史被悄悄改掉', '系统提示被重复添加', '工具执行两遍']}
+  answer={2}
+  explanation="两个名字指向同一个列表，追加的消息会出现在调用方那里。历史本身仍然合法，所以不会报 400，更难发现。"
 />
 
 ## 练习
 
-在 `workspace/4.4/agent.py` 中实现 `run_agent`。判题共检查 8 条要求：
+实现 `workspace/4.4/agent.py`，让同一个循环能处理完成、拒绝、截断、步数用完和请求失败。判题检查 9 条要求。
 
-- 模型直接给出完整答复时立即结束，并保留答复
-- 遇到截断、空答复或没有调用明细的工具请求时标记未完成
-- 每次任务都从自己的用户消息开始，互不混入历史
-- 回传整条 assistant 工具请求和同轮每个工具按调用 ID 对应的结果
-- 模型根据工具结果继续调用时，下一轮保留之前所有消息
-- 工具失败也按调用 ID 回传，同轮正常工具仍有结果
-- 到达步数上限就结束，不再请求模型，并保留已执行的工具结果
-- 最后允许的一步收到完整答复时仍算完成
+- 模型直接给出完整答复时立即结束，并返回这条答复
+- 回复被拒绝、被截断或结束原因不认识时停下，不执行工具，也不写进历史
+- 每次任务都从系统提示和自己的问题开始，互不混入
+- 同一条回复里的每个调用都有结果，按 ID 对应，紧跟在回复后面
+- 模型继续提出调用时循环下去，每次请求都在上一次的消息后面追加
+- 工具失败也回传一条结果，同一批的其他调用照常执行，循环继续
+- 用完步数就停下，已执行的结果留在历史里；最后一步收到答复仍算完成
+- 模型请求失败时返回 failed 和错误码，已有的历史不丢；没预料到的异常照常抛出
+- 带着上一次的历史接着问，模型接口照常接受
+
+判题在每条要求里都会检查历史是否合法：每个调用后面紧跟着它的结果。保留 `run_agent` 的名字和参数，其他函数可以自己安排。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 4.4" />
-<Command step={2} title="判题" command="pnpm lesson test 4.4" />
-<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.4" />
 
-<Note>在仓库根运行这三条命令。判题通过后，用 `pnpm lesson demo 4.4 --mine` 看自己的实现。示例固定连接课程命令启动的本地模拟模型。若之前配置过 `LLM_BASE_URL`，先在运行示例的终端去掉它。</Note>
+<Command step={2} title="判题" command="pnpm lesson test 4.4" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.4" />
 
 ## 小结
 
-- 一次模型请求算一步。回复同时包含多个工具调用时，把同轮结果收齐后再进入下一步。
-- 下一步用当前任务的完整历史，工具结果通过 `tool_call_id` 对应到原始调用。
-- 完整回答、未完成回复、请求次数用完有各自的终态。要判断最后一步是否完成，先处理这一轮回复。
-- 任务结束后，消息记录能告诉调用方模型提了什么请求、程序执行了什么、在哪一步结束。
+- 模型不记得上一次请求。每次都带上全部历史，历史只在后面加。
+- 三条规矩：历史始终合法，每一轮有进展或结束，停下时说得清原因。
+- 先看写完没有，再看有没有调用，最后看文字。assistant 消息整条追加，不要重新拼。
+- 工具失败变成结果，循环继续。模型请求失败返回 `failed`，历史留着。程序写错的异常不要接。
+- 流程能画出来，就写成普通代码。
 
 ## 延伸阅读
 
 <ReadingList
   links={[
-    { title: 'OpenAI：Chat Completions 函数调用流程', href: 'https://developers.openai.com/api/docs/guides/function-calling#the-tool-calling-flow' },
-    { title: 'OpenAI：Chat Completions 响应与 finish_reason', href: 'https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create' },
-    { title: 'Python：dataclasses 数据类', href: 'https://docs.python.org/3/library/dataclasses.html#dataclasses.dataclass' },
+    { title: 'OpenAI：Function calling', href: 'https://developers.openai.com/api/docs/guides/function-calling?api-mode=chat' },
+    { title: 'Anthropic：处理 stop_reason', href: 'https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons' },
+    { title: 'Anthropic：Building effective agents', href: 'https://www.anthropic.com/engineering/building-effective-agents' },
+    { title: 'ReAct：Synergizing Reasoning and Acting in Language Models', href: 'https://arxiv.org/abs/2210.03629' },
   ]}
 />

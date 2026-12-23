@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { KnowledgeDocument, KnowledgeVersion, createApi } from './api';
 import { KnowledgeSource } from './KnowledgeSource';
+import { useDirtyReport } from './useDirtyReport';
 
 const sampleTitle = '差旅管理办法';
 const sampleText = [
@@ -22,6 +23,7 @@ export function ImportDocument({
   onEdit,
   save,
   back,
+  onDirtyChange,
 }: {
   initial: DocumentDraft;
   existing?: KnowledgeDocument;
@@ -30,12 +32,14 @@ export function ImportDocument({
   onEdit: () => void;
   save: (draft: DocumentDraft) => void;
   back: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [draft, setDraft] = useState(initial);
   const [reading, setReading] = useState(false);
   const [fileName, setFileName] = useState('');
   const [fileError, setFileError] = useState('');
   const fileInput = useRef<HTMLInputElement>(null);
+  useDirtyReport(draft.title !== initial.title || draft.text !== initial.text, onDirtyChange);
   const tooLarge = new TextEncoder().encode(draft.text).length > maxBytes;
   const titleTooLong = Array.from(draft.title.trim()).length > 80;
   const editable = !busy && !reading;

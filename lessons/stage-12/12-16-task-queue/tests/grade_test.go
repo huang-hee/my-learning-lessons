@@ -139,39 +139,42 @@ func TestActiveLimit(t *testing.T) {
 	}
 }
 
+// 积压越长，领取时扫描的时间越久，同时进来的几次领取越容易交错；没有锁时每轮都可能撞上，多跑几轮稳定暴露。
 func TestRunningLimit(t *testing.T) {
-	q := NewQueue(6, 2, time.Minute)
-	const count = 6
-	for i := range count {
-		gradeSubmit(t, q, gradeScope, fmt.Sprintf("ticket-%d", i))
-	}
-
+	const rounds, backlog, limit, workers = 20, 2000, 2, 16
 	type claim struct {
 		job Job
 		ok  bool
 	}
-	ready := make(chan struct{})
-	results := make(chan claim, count)
-	for range count {
-		go func() {
-			<-ready
-			job, ok := q.Claim(gradeNow)
-			results <- claim{job, ok}
-		}()
-	}
-	close(ready)
-
-	successes := 0
-	ids := make(map[uint64]bool)
-	for range count {
-		result := <-results
-		if result.ok {
-			successes++
-			ids[result.job.ID] = true
+	for range rounds {
+		q := NewQueue(backlog, limit, time.Minute)
+		for i := range backlog {
+			gradeSubmit(t, q, gradeScope, fmt.Sprintf("ticket-%d", i))
 		}
-	}
-	if successes != 2 || len(ids) != 2 {
-		gradeFail(t, "并发领取产生了重复分配，或没有遵守执行槽位上限", "恰好 2 次成功且得到 2 个不同编号", fmt.Sprintf("成功=%d，编号=%v", successes, ids))
+
+		ready := make(chan struct{})
+		results := make(chan claim, workers)
+		for range workers {
+			go func() {
+				<-ready
+				job, ok := q.Claim(gradeNow)
+				results <- claim{job, ok}
+			}()
+		}
+		close(ready)
+
+		successes := 0
+		ids := make(map[uint64]bool)
+		for range workers {
+			result := <-results
+			if result.ok {
+				successes++
+				ids[result.job.ID] = true
+			}
+		}
+		if successes != limit || len(ids) != limit {
+			gradeFail(t, "并发领取产生了重复分配，或没有遵守执行槽位上限", fmt.Sprintf("恰好 %d 次成功且得到 %d 个不同编号", limit, limit), fmt.Sprintf("成功=%d，编号=%v", successes, ids))
+		}
 	}
 }
 
@@ -227,5 +230,48 @@ func TestStaleCompletion(t *testing.T) {
 	third := gradeSubmit(t, q, gradeScope, "next")
 	if third.ID == second.ID {
 		gradeFail(t, "新任务复用了已完成任务的编号", "释放容量后能创建有新编号的任务", third.ID)
+	}
+	gradeCompleteWhileSubmitting(t)
+}
+
+// 几个 worker 同时交回结果，同时还有新任务入队，两边改的是同一份列表。
+func gradeCompleteWhileSubmitting(t *testing.T) {
+	t.Helper()
+	const count = 8
+	q := NewQueue(2*count, count, time.Minute)
+	for i := range count {
+		gradeSubmit(t, q, gradeScope, fmt.Sprintf("running-%d", i))
+	}
+	ready := make(chan struct{})
+	results := make(chan error, 2*count)
+	for i := range count {
+		job, ok := q.Claim(gradeNow)
+		if !ok {
+			gradeFail(t, "限额内的排队任务无法领取", "领取标记为 true", ok)
+		}
+		go func() {
+			<-ready
+			results <- q.Complete(job.ID, job.Attempt, gradeNow)
+		}()
+		go func() {
+			<-ready
+			_, err := q.Submit(gradeScope, fmt.Sprintf("later-%d", i), gradeRequest)
+			results <- err
+		}()
+	}
+	close(ready)
+	for range 2 * count {
+		if err := <-results; err != nil {
+			gradeFail(t, "同时完成和提交时有调用失败", "全部成功", err)
+		}
+	}
+	for i := range count {
+		if job := gradeSubmit(t, q, gradeScope, fmt.Sprintf("running-%d", i)); job.Status != Succeeded {
+			gradeFail(t, "同时完成和提交后，有任务的完成状态丢失", "succeeded", job.Status)
+		}
+		gradeSubmit(t, q, gradeScope, fmt.Sprintf("more-%d", i))
+	}
+	if _, err := q.Submit(gradeScope, "overflow", gradeRequest); !errors.Is(err, ErrFull) {
+		gradeFail(t, "同时完成和提交后，未完成任务的数量不对", fmt.Sprintf("已有 %d 个未完成任务，返回 ErrFull", 2*count), err)
 	}
 }

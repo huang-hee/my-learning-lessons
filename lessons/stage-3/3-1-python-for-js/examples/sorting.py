@@ -27,11 +27,22 @@ print("按码点顺序：", sorted(names))
 # endregion names
 
 # region hashable
-by_pair = {("user", "2026-12-01"): 3}  # 元组不可变，可以当键
+by_pair = {("user", "2026-12-01"): 3}
 print("元组当键：", by_pair[("user", "2026-12-01")])
-try:
-    bad = {["user", "2026-12-01"]: 3}
-except TypeError as error:
-    print("列表当键：TypeError", error)
+for key in (["user", "2026-12-01"], ("user", ["2026-12-01"])):
+    try:
+        print({key: 3})
+    except TypeError as error:
+        print(f"{key} 当键：TypeError", error)
+
+
+class Session:  # 自己定义的类，实例的属性可以随便改
+    title = "新会话"
+
+
+first, second = Session(), Session()
+online = {first: "在线", second: "离线"}
+first.title = "改过的标题"
+print("实例当键：", online[first], len(online))
 print("Counter：", Counter(["search", "fetch", "search"]).most_common())
 # endregion hashable

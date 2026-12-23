@@ -5,7 +5,17 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { onTestFinished } from 'vitest';
+import { expect, onTestFinished } from 'vitest';
+import {
+  CrashWatch,
+  describeExit,
+  type ExitInfo,
+} from '../../../../../packages/lesson-kit/src/crash/index.ts';
+import {
+  diagnosePort,
+  environmentProblem,
+  wrongPortNote,
+} from '../../../../../packages/lesson-kit/src/ports/index.ts';
 import { schemas, violation } from './spec.ts';
 
 /** 判题用的两个密钥：KEY_A 是假 Agent 服务认的那个，KEY_B 用来检查不同密钥互不共用 */
@@ -14,6 +24,8 @@ export const KEY_B = 'contract-key-b';
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const STOP_GRACE_MS = 5000;
+/** 进程退出后最多再等多久，把输出读完 */
+const OUTPUT_GRACE_MS = 1000;
 
 interface GatewayJson {
   name: string;
@@ -23,10 +35,7 @@ interface GatewayJson {
   startupTimeoutMs?: number;
 }
 
-export interface ExitInfo {
-  code: number | null;
-  signal: NodeJS.Signals | null;
-}
+export type { ExitInfo };
 
 export interface Gateway {
   readonly url: string;
@@ -35,6 +44,8 @@ export interface Gateway {
   signal(signal: NodeJS.Signals): void;
   stop(): Promise<void>;
   logs(): string;
+  /** 网关没等判题结束就自己退出了时，由它说明 */
+  crash: CrashWatch;
 }
 
 const running = new Set<Gateway>();
@@ -105,9 +116,18 @@ export async function startGateway(options: StartOptions): Promise<Gateway> {
       return gateway;
     } catch (error) {
       await gateway.stop();
-      if (attempt < 3 && /EADDRINUSE|已被占用/.test(gateway.logs())) continue;
+      const verdict = await diagnosePort(port, gateway.logs());
+      // 停下来以后再看，占着端口的程序可能刚好退出了：网关说的就是这个端口时也换一个再试
+      const retry =
+        verdict === 'taken' ||
+        (verdict === 'unused' && new RegExp(`\\b${port}\\b`).test(gateway.logs()));
+      if (retry && attempt < 3) continue;
+      if (verdict === 'taken') {
+        environmentProblem(`要用的端口被别的程序占着，换了 ${attempt} 次都是这样：${port}`);
+      }
+      const reason = verdict === 'unused' ? wrongPortNote('网关', port) : (error as Error).message;
       throw new Error(
-        `被测网关没有就绪：${(error as Error).message}\n启动命令：${config.start.join(' ')}（端口 ${port}）\n` +
+        `被测网关没有就绪：${reason}\n启动命令：${config.start.join(' ')}（端口 ${port}）\n` +
           `网关输出：\n${gateway.logs() || '（没有输出）'}`,
         { cause: error },
       );
@@ -137,16 +157,33 @@ function launch(config: GatewayJson, port: number, env: Record<string, string>):
     env: { ...inheritedEnv(), PORT: String(port), ...env },
   });
   let output = '';
-  child.stdout?.on('data', (chunk: Buffer) => (output += chunk.toString()));
-  child.stderr?.on('data', (chunk: Buffer) => (output += chunk.toString()));
+  let errors = '';
+  // 一个汉字可能跨两块数据，由流来拼
+  child.stdout?.setEncoding('utf8').on('data', (chunk: string) => (output += chunk));
+  child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+    output += chunk;
+    errors += chunk;
+  });
   const exited = new Promise<ExitInfo>((resolveExit) => {
-    child.once('exit', (code, signal) => resolveExit({ code, signal }));
+    // close 等输出都读完才触发，日志的最后一段（多半是出错原因）不会漏。
+    // 后代进程还占着输出时它一直不来，所以退出后最多再等一会儿
+    child.once('close', (code, signal) => resolveExit({ code, signal }));
+    child.once('exit', (code, signal) => {
+      setTimeout(() => resolveExit({ code, signal }), OUTPUT_GRACE_MS).unref();
+    });
     child.once('error', (error) => {
       output += `无法启动「${command}」：${error.message}\n`;
       resolveExit({ code: null, signal: null });
     });
   });
-  const gateway = createHandle(child, port, exited, () => output);
+  const crash = new CrashWatch({
+    what: '网关',
+    exited,
+    stderr: () => errors,
+    output: () => output,
+    current: () => expect.getState().currentTestName,
+  });
+  const gateway = createHandle(child, port, exited, crash, () => output);
   running.add(gateway);
   registerPid(child.pid);
   void exited.then(() => {
@@ -159,7 +196,7 @@ function launch(config: GatewayJson, port: number, env: Record<string, string>):
 /** 被测网关只拿到判题给的配置：测试框架和开发者终端里的变量不传下去 */
 function inheritedEnv(): NodeJS.ProcessEnv {
   const blocked =
-    /^(NODE_ENV|TEST|MODE|VITEST.*|CONTRACT_.*|TINYPOOL.*|HOST|PORT|API_KEYS|UPSTREAM_.*|ALLOWED_ORIGINS|REDIS_.*|TICKET_TTL_MS|HEARTBEAT_MS|RUN_BUFFER_SIZE|MAX_.*|SLOW_CLIENT_TIMEOUT_MS|CLOSE_TIMEOUT_MS|PRESENCE_TTL_MS|LOG_LEVEL|(HTTPS?|ALL|NO)_PROXY)$/i;
+    /^(NODE_ENV|TEST|MODE|VITEST.*|CONTRACT_.*|TINYPOOL.*|HOST|PORT|API_KEYS|UPSTREAM_.*|ALLOWED_ORIGINS|REDIS_.*|TICKET_TTL_MS|HEARTBEAT_MS|RUN_BUFFER_SIZE|MAX_.*|SLOW_CLIENT_TIMEOUT_MS|CLOSE_TIMEOUT_MS|PRESENCE_TTL_MS|LOG_LEVEL|NODE_USE_ENV_PROXY|(HTTPS?|ALL|NO)_PROXY)$/i;
   return Object.fromEntries(Object.entries(process.env).filter(([name]) => !blocked.test(name)));
 }
 
@@ -167,11 +204,13 @@ function createHandle(
   child: ChildProcess,
   port: number,
   exited: Promise<ExitInfo>,
+  crash: CrashWatch,
   logs: () => string,
 ): Gateway {
   let done = false;
   void exited.then(() => (done = true));
   const signal = (name: NodeJS.Signals) => {
+    crash.expectExit();
     if (child.pid === undefined) return;
     try {
       if (process.platform === 'win32') child.kill(name);
@@ -186,6 +225,7 @@ function createHandle(
     exited,
     signal,
     logs,
+    crash,
     async stop() {
       if (done) return;
       signal('SIGTERM');
@@ -210,9 +250,7 @@ async function waitUntilReady(gateway: Gateway, config: GatewayJson): Promise<vo
   let last = '';
   while (Date.now() < deadline) {
     if (exitInfo !== undefined) {
-      throw new Error(
-        `进程在就绪前退出（退出码 ${exitInfo.code ?? '无'}，信号 ${exitInfo.signal ?? '无'}）`,
-      );
+      throw new Error(`进程在就绪前退出（${describeExit(exitInfo)}）`);
     }
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(1000) });
@@ -225,7 +263,10 @@ async function waitUntilReady(gateway: Gateway, config: GatewayJson): Promise<vo
     await sleep(50);
   }
   throw new Error(
-    `${timeoutMs} 毫秒内 ${url} 没有返回 200${last}。先确认网关按环境变量 HOST、PORT 监听`,
+    `${timeoutMs} 毫秒内 ${url} 没有返回 200` +
+      (last ||
+        '：你的网关还在运行，但没有开始监听环境变量 HOST、PORT 指定的地址。' +
+          '常见的原因：端口写死了，或者没有读 PORT；开始监听之前卡住了'),
   );
 }
 

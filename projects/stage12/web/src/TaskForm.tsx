@@ -3,6 +3,7 @@ import type { Stage12TaskCreateRequest, Stage12TaskScenario } from '@mll/contrac
 import { ApiError } from './api';
 import { taskErrorMessage } from './useTaskData';
 import type { TaskActionError } from './useTaskAction';
+import { useDirtyReport } from './useDirtyReport';
 
 export const taskScenarios: Record<Stage12TaskScenario, string> = {
   normal: '正常',
@@ -68,6 +69,7 @@ export function TaskForm({
   clearError,
   back,
   changeToken,
+  onDirtyChange,
 }: {
   workspaceId: string;
   canWrite: boolean;
@@ -79,15 +81,27 @@ export function TaskForm({
   clearError: () => void;
   back: () => void;
   changeToken: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const submitted = failure?.command.kind === 'create' ? failure.command.body : undefined;
-  const [title, setTitle] = useState(submitted?.title ?? (continuing ? '' : '上海住宿超标复核'));
-  const [description, setDescription] = useState(
-    submitted?.description ?? (continuing ? '' : '每晚 680 元，超过上限 30 元，请补充说明。'),
-  );
-  const [scenario, setScenario] = useState<Stage12TaskScenario>(submitted?.scenario ?? 'normal');
+  const [initial] = useState(() => ({
+    title: submitted?.title ?? (continuing ? '' : '上海住宿超标复核'),
+    description:
+      submitted?.description ?? (continuing ? '' : '每晚 680 元，超过上限 30 元，请补充说明。'),
+    scenario: submitted?.scenario ?? 'normal',
+  }));
+  const [title, setTitle] = useState(initial.title);
+  const [description, setDescription] = useState(initial.description);
+  const [scenario, setScenario] = useState<Stage12TaskScenario>(initial.scenario);
   const [fieldError, setFieldError] = useState('');
   const locked = busy || Boolean(failure?.retryable);
+  useDirtyReport(
+    title !== initial.title ||
+      description !== initial.description ||
+      scenario !== initial.scenario ||
+      Boolean(submitted),
+    onDirtyChange,
+  );
   const titleText = title.trim();
   const descriptionText = description.trim();
 

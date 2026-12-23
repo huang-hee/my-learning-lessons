@@ -1,7 +1,7 @@
-import type { ComponentPropsWithoutRef, ReactElement } from 'react';
+import type { ComponentProps, ReactElement } from 'react';
 
-export type ActionButtonProps = ComponentPropsWithoutRef<'button'> & {
-  variant?: 'primary' | 'secondary';
+export type ActionButtonProps = ComponentProps<'button'> & {
+  variant?: 'primary' | 'secondary' | 'danger';
   busy?: boolean;
 };
 

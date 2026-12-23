@@ -2,241 +2,993 @@
 lesson: '4.19'
 language: python
 goals:
-  - 说清怎样从反馈找到那次请求和当时用的提示词版本
-  - 写出只保留排查所需字段的追踪记录
-  - 写出逐题对比两个提示词版本的回归报告
-  - 判断总通过数变好但关键题退步时能否放行
+  - 说清一份追踪记哪些步骤、哪些内容不能记，并用它回答为什么慢、为什么贵、为什么错
+  - 分清 run_id 和 trace_id，从前端的一条上报查到后端的步骤树
+  - 写出 span() 上下文管理器，把 4.5 的循环接上追踪，用量和账本对得上
+  - 写出成功率、P50、P95、每次任务的费用这几个指标的算法，判断该留哪些追踪、什么时候告警、新版要不要回滚
+  - 写出上线门槛，用退出码让 CI 拦住变差的提示词
 prerequisites:
-  - '4.2'
   - '4.5'
   - '4.15'
+  - '4.18'
+  - '2.15'
 ---
 
 ## 为什么需要
 
-差旅助手更新了提示词。住宿题答对了，报销期限却从「15 个自然日」变成了「15 个工作日」。如果只看通过数从 3 道涨到 4 道，很容易漏掉这次退步。
+助手上线两周，收到三句话：
 
-线上又收到两条「没帮助」的反馈。一条来自检索报错，模型压根没跑。另一条来自走完了检索和模型调用的请求，需要核对当时返回了什么。两条反馈看起来一样，值得查的地方不同。
+- 用户说：「有时候要等很久。」
+- 财务说：「这周的模型费用怎么是上周的四倍？」
+- 客服说：「有人问上海市的天气，它说查不到。」
 
-AgentOps 是让 Agent 的运行问题能定位、改动效果能验证的一组做法。这节写一个小型闭环，把反馈连回请求记录，再把发现的问题改写成固定的评测题。4.20 会把检索、回答和评测串进同一个知识库服务。
+打开日志，只有一行行的「请求开始」「请求结束」。哪次慢，慢在模型还是工具，那次用的是哪版提示词，全都不知道。
 
-先从仓库根目录看参考答案。示例里的请求、反馈、回答、耗时和 token 用量都是虚构的固定记录。回放程序读取这些记录并重新评分，无需发起模型请求。
+**AgentOps** 是 Agent 上线之后的一整套运维做法：把每次运行记下来，算出整体的好坏，出问题时有人知道，改完之后能证明真的变好了。这节课把 4.5 的循环接上追踪，再在追踪上做这几件事。
 
-<Command title="看追踪、反馈和回归报告" command="pnpm lesson demo 4.19" />
+从仓库根目录运行参考答案：
 
-```text title="运行输出（节选）"
-第三幕：冻结回放 prompt-v1 → prompt-v2
-hotel: improved · 80 tokens → 110 tokens
-deadline: regressed · 80 tokens → 95 tokens
-meal: improved · 70 tokens → 110 tokens
-receipt: stable_pass · 68 tokens → 89 tokens
-wifi: stable_pass · 45 tokens → 85 tokens
-通过：3/5 → 4/5
-总用量：343 tokens → 489 tokens
-单题超过 100 tokens：0 → 2 道
-用量缺报：0 → 0 道
+```bash
+pnpm lesson demo 4.19
 ```
+
+```text title="运行输出（demo.py，取决于机器）"
+第 1 幕　这一次任务，时间和钱花在哪一步
+运行 agent                1516 ms  ██████████████████
+├─ 模型 chat               647 ms  ████████
+│  ├─ 第 1 次请求          129 ms  ██                  llm_error
+│  └─ 第 2 次请求          125 ms        █             未命中 258 输出 48，0.000900 元
+├─ 工具 get_weather        301 ms         ████
+│  └─ 第 1 次执行          301 ms         ████
+├─ 工具 get_weather        745 ms         █████████
+│  ├─ 第 1 次执行          202 ms         ██           ToolInterrupted
+│  └─ 第 2 次执行          202 ms                ██
+└─ 模型 chat               123 ms                  █
+   └─ 第 1 次请求          123 ms                  █   未命中 263 输出 21，0.000694 元
+回答：上海 22 度，多云；北京 15 度，晴。
+
+账本和追踪对账
+  账本 transient 没有上报　追踪 error (None, None)
+  账本 ok (258, 48)　追踪 ok (258, 48)
+  账本 ok (263, 21)　追踪 ok (263, 21)
+
+第 2 幕　40 次任务合起来看
+任务 40 次，有结论的 40 次
+成功 90.0%　失败 10.0%　拒答 0.0%
+耗时 P50 290 ms　P95 721 ms
+每次任务 343 token　0.000875 元　没上报用量的请求 8 次
+工具失败 0.0%
+```
+
+第 1 幕是一次真实的运行。一眼能看出三件事：第一次请求报了错，重试前白等了几百毫秒；两个城市同时在查，慢的是断过一次的那个；每次请求用了多少 token、花了多少钱。第 2 幕把 40 次任务合起来看，10% 的任务失败了。
+
+<Note>后面的示例都在课程目录 `lessons/stage-4/4-19-agentops` 下运行，命令是 `uv run python examples/<文件名>.py`。它们跑的是参考答案，前面加上 `LESSON_TARGET=../../../workspace/4.19` 就换成自己写的。它们只请求本机的模拟模型。模拟模型不会真的读提示词，`examples/pretend.py` 按提示词和问题替它决定每一步做什么。请求、报错、用量、重试和耗时都是真实发生的。</Note>
 
 ## 原理
 
-### 一条追踪把同一次请求的步骤连起来
+### 一份追踪是一棵步骤树
 
-前端可以给一次提交打个请求 ID，把点击、网络错误和最终结果串起来。服务端的 **trace（追踪）** 同样给一次操作一个 ID，还用 **span（步骤记录）** 标出各子操作发生了什么。每个 span 有自己的 ID。请求是根步骤，`parent_id` 为 `None`。检索和模型调用的 `parent_id` 都指向根步骤。生产系统若把请求分发到多个进程，还需要在调用时把追踪上下文传过去。这个练习在单进程组装记录，使用本地的短步骤 ID。
+打开浏览器的 Performance 面板，每个函数是一根横条，谁调用谁就套在谁下面。**追踪**（trace）把同样的东西搬到服务端：一次任务的全部步骤。其中一个步骤叫一个 **span**。[2.15](/stage-2/2-15-observability/) 用 OpenTelemetry 记过 HTTP 请求和数据库查询，这里记的是 Agent 循环。
+
+和面板不同的是，它要存下来，几天之后还能查，所以每个步骤都要写明自己是谁、上级是谁：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/tracing.py" lines="95-108"
+```
+
+`seq` 是这次任务里的第几个步骤。几个步骤同一毫秒开始时，靠它排先后。
 
 <Figure
-  name="stage-4/4-19-agentops/feedback-trace"
-  alt="反馈以 trace_id=run-42 匹配到 prompt-v2 的请求。agent 是根步骤，检索和模型是它的两个子步骤，parent_id 都是 agent。检索耗时 12 毫秒并报错，模型步骤被跳过。"
-  caption="图 1　用 trace_id 找到请求，再用 parent_id 找到请求里的步骤"
+  name="stage-4/4-19-agentops/span-tree"
+  alt="一次任务的步骤树，最上面一层有三个步骤。第一个 run 是用户提问的请求，记 run_status 和 prompt_version。它下面是 model，问一次模型，再下面有两个 request：第一次出错，错误码 llm_error；第二次成功，记输入、读写缓存、输出的 token。接着是 approval，等用户确认，记谁、同意还是拒绝、等了多久。最后又是一个 run，是接着跑的请求，下面有 tool 发一次公告，再下面有 execution 第 1 次执行，记花了多久。整棵树共用一个 run_id，两个请求各有自己的 trace_id。"
+  caption="图 1　六种步骤。重试的几次挂在同一个上级下面，接着跑时多一个 run"
 />
 
-```text title="运行输出（节选）"
-第一幕：导出 trace
-run-42 · prompt-v2 · agent=error / retrieval=error / model=skipped
-run-43 · prompt-v1 · agent=ok / retrieval=ok / model=ok
+为什么要分成 `model` 和 `request` 两层？用户等的是「问一次模型」，里面包含重试和重试前的等待。付钱的是每一次请求。合成一层，就分不清是模型慢，还是在等重试。工具也一样，`tool` 是模型要求的一次调用，`execution` 是实际执行的一次。[4.16](/stage-4/4-16-multi-agent-workflows/) 的工作流也能这样记：每个节点一个步骤，加一种 `kind` 就行。
+
+`request` 和 `execution` 正好与账本一行对一行。示例最后核对了这一点：
+
+```text title="运行输出（demo.py，节选）"
+账本和追踪对账
+  账本 transient 没有上报　追踪 error (None, None)
+  账本 ok (258, 48)　追踪 ok (258, 48)
+  账本 ok (263, 21)　追踪 ok (263, 21)
 ```
 
-`run-42` 的 `model=skipped` 表示本次没有调用模型。它和「调用过模型，但模型失败」是两个现象。练习里检索出错会在模型调用之前结束，所以模型步骤的状态可为 `skipped`。`run-43` 的三个步骤都正常执行，状态 `ok` 只说明程序跑完了，答案是否符合制度还要另查。
+账本和追踪记的是同一件事，用处不同：
 
-追踪要留多少数据？把追踪记录当成发给另一个系统的一份数据，先列需要带走的字段。练习中的 `Trace` 只保存服务端给出的标识、版本和步骤记录。直接序列化整个 `Run` 会带走问题、模型回答和异常详情。生成反馈归因结果时，`Feedback.comment` 的自由文本也留在原记录里。真实系统还需要限制谁能查追踪、能查多久，并保证标识与版本字段来自受控值。
+| | 账本（4.5） | 追踪 |
+| --- | --- | --- |
+| 给谁用 | 循环自己，决定还能不能继续 | 排查问题的人 |
+| 什么时候写 | 发起之前 | 步骤结束之后 |
+| 能不能丢 | 不能，丢了就会超支 | 能，丢几份不影响用户 |
+| 费用怎么算 | 命中缓存也按原价，没上报的按预留的最高价 | 按四种单价，没上报的算「不知道」 |
 
-### 反馈先找请求，再分流排查
+最后一行意味着两边的金额常常不相等。账本宁可多算，为的是不超支；要看真实花了多少，看追踪。
 
-用户在稍后点击「没帮助」时，线上可能已经换成新提示词。给反馈带上该回答链接的 `trace_id`，就能找到那次请求保存的版本。只按时间或当前版本关联，会把旧回答的反馈算给新版本。
+### 运行编号和追踪编号
 
-```text title="运行输出（节选）"
-第二幕：用 trace_id 找反馈对应的请求
-run-42 · prompt-v2 · retrieval_error
-run-43 · prompt-v1 · unconfirmed
-run-missing · 无匹配版本 · unmatched
+发公告要用户同意。4.5 的循环在这里停下来，第一个网络请求就结束了。用户十分钟后点了同意，浏览器发出第二个请求，接着跑完。所以有两个编号：
+
+| | `run_id` | `trace_id` |
+| --- | --- | --- |
+| 代表什么 | 用户的一次任务，就是 `Run.id` | 一次网络请求 |
+| 谁生成 | 后端，新建任务时 | 浏览器，每个请求一个，放在请求头 `traceparent` 里。没有时后端自己生成 |
+| 数量关系 | 一次任务可以跨多个请求 | 一个请求只属于一条追踪 |
+
+那么接着跑的部分记在哪里？这节课的做法是：**每个请求记一个自己的 `run` 步骤，用同一个 `run_id` 归到一起**。等人的时间单独记成 `approval` 步骤，排在两个 `run` 中间。另一种做法是只用一个 `run` 步骤，从提问一直跨到最后完成。它有两个麻烦：步骤要等结束才写，等人的这十分钟里什么都查不到，服务重启还会丢；两个请求各带着自己的 `trace_id`，一个步骤却只能写一个。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/resume.py" region="resume"
 ```
 
-`retrieval_error` 和 `model_error` 把人工排查引向观察到报错的步骤。`unconfirmed` 表示已经匹配到请求，但当前记录里缺少可直接归类的步骤错误。`unmatched` 表示找不到唯一的追踪，例如记录已过保留期或导入了重复记录。即使用户猜「新提示词写坏了」，手上的反馈也只能说明用户遇到了现象。用户是否愿意点反馈、流量来自哪里、同期有没有换资料，都会影响线上反馈比例。
+```text title="运行输出（examples/resume.py，取决于机器）"
+第一个请求结束：waiting_approval
+第二个请求结束：completed
 
-在课内案例里，人工核对了 `run-43` 的旧金额，就能用虚构的「当前住宿上限是多少」重建一题，固定新版制度的答案和出处。变成评测题前，先判断这类问题值不值得长期守住。重建题目时只需要保留业务条件，用户原话、账号和异常原文都无需复制进评测集。
-
-### 回放固定条件，按同一题算进退
-
-`prompt-v1`／`prompt-v2` 是两版提示词，`travel-v2` 是对照使用的同一份现行制度。旧制度住宿上限是每晚 500 元，现行制度是 650 元。基准版回了旧金额，还给出旧出处，这是这道评测题要发现的错误。
-
-```python file="../../../../lessons/stage-4/4-19-agentops/solution/recordings.py" region="prompts"
+按 9c3f1e7a 找到 2 段、9 个步骤
+运行 agent                 123 ms  ██
+└─ 模型 chat               123 ms  ██
+   └─ 第 1 次请求          123 ms  ██                  未命中 207 输出 29，0.000646 元
+等人确认 publish_notice    801 ms    ██████████████    approved user-7 text
+运行 agent                 124 ms                 ██
+├─ 工具 publish_notice       0 ms                 █
+│  └─ 第 1 次执行            0 ms                 █
+└─ 模型 chat               123 ms                 ██
+   └─ 第 1 次请求          123 ms                 ██   未命中 197 输出 7，0.000450 元
+第 1 个步骤来自请求 5b8aa5a2
+第 5 个步骤来自请求 9c3f1e7a
+耗时 P50 246 ms　P95 246 ms
+等人确认 P50 801 ms，不算在上面的耗时里
 ```
 
-```python file="../../../../lessons/stage-4/4-19-agentops/solution/recordings.py" region="example-cases"
+等人的 800 毫秒不在任何一个 `run` 里，也就不会算成模型或工具的耗时。
+
+停下来的时候，`approval` 先写一行，状态是 `waiting`。用户决定之后再写一行，`span_id` 和 `seq` 不变，补上谁、什么时候、同意还是拒绝、改了哪几个参数。`changed` 只有参数的名字，改成了什么是正文，不记。`group_tasks` 读到两行同样的 `span_id` 时，以后一行为准。
+
+如果用户一直没有决定，`approval` 就停在 `waiting`，这次任务也没有结论，不进成功率的分母。这节课没有写放弃的入口。产品里要让用户能取消，做法见 [4.16](/stage-4/4-16-multi-agent-workflows/) 的 `cancel`。
+
+**从前端的一条上报查到这棵树。** [5.15](/stage-5/5-15-client-monitoring/) 的上报里有 `runId` 和 `traceId`。任何一个的前几位都可以交给 `view.py`：
+
+```bash
+uv run python solution/view.py traces.jsonl <编号的前几位>
 ```
 
-```python file="../../../../lessons/stage-4/4-19-agentops/solution/recordings.py" region="example-results"
+`traceId` 对上的是某一段，打印的是整次任务。前端报「点了同意之后出错」，也能看到用户提问时发生了什么。`view.py` 找不到时，可能是这次请求没有启动 Agent，要去 2.15 的服务日志里搜。
+
+同一件事，三个地方的写法不一样：
+
+| 这节课的 JSONL | 5.15 的上报 | 4.16 的事件 |
+| --- | --- | --- |
+| `run_id` | `runId` | `run_id` |
+| `trace_id` | `traceId` | 没有 |
+| `seq`，第几个步骤 | 没有 | `seq`，第几条事件。两边各数各的，不能互相对 |
+| `started_at_ms`，毫秒数 | `at`，毫秒数，上报的时刻 | `at`，UTC 时间的字符串，以 `Z` 结尾 |
+| `duration_ms` | 请求类上报的 `data.duration` | 没有，用开始和结束两条事件的 `at` 相减 |
+| `kind`、`name` | `kind`、`name`，同名但意思不同：`kind` 是错误、操作、指标三类 | `type`，例如 `node.started` |
+| `error`，错误码 | `error.code`，前端自己的代号 | `node.failed`、`run.failed` 的 `data.error.code` |
+| `approval` 步骤的 `decision`：`approved`、`rejected` | 没有 | `node.approval_resolved` 的 `data.decision`：`approve`、`reject`。没有记是谁 |
+| `prompt_version` | `release`，前端的版本 | `run.started` 的 `data.workflow_version`，工作流的版本 |
+
+时间可以互转：
+
+- 毫秒数转成 4.16 的写法：`datetime.fromtimestamp(ms / 1000, UTC).isoformat(timespec="milliseconds")`，再把结尾的 `+00:00` 换成 `Z`。
+- 转回来：`datetime.fromisoformat(at).timestamp() * 1000`。
+
+**两个 `seq` 数的不是同一样东西。** 追踪数的是步骤：一个步骤开始时加 1，做完了还是这个号。事件数的是变化：开始一条，结束又一条，等确认、重试都各有一条。同一次工具调用，追踪里是第 4 个步骤，事件里可能是第 7 条和第 9 条。要对上同一步，按这个顺序：
+
+1. 用 `run_id` 找到同一次任务。
+2. 工具调用看 `call_id`，[3.18](/stage-3/3-18-agent-core-python/) 的 `tool.*` 事件里也有它。工作流的节点看 `node_id` 和 `attempt`，对应步骤的 `name` 和 `attempt`，节点编号也要先登记。
+3. 还有重复的，比较 `started_at_ms` 和 `at`，取最接近的。
+
+### 三个问题，各看哪里
+
+| 问题 | 按这个顺序看 |
+| --- | --- |
+| 为什么慢 | ① 先看 `approval`，时间是不是花在等人。② 从 `run` 往下，每一层找最长的那根条。③ 上级很长、下级都很短，时间花在两次重试之间的等待 |
+| 为什么贵 | ① 数有几个 `request`，是不是重试太多、绕了太多步。② 看输入里读缓存占多少，占得少说明开头变了。③ 缓存正常，输入却一次比一次多，是历史越滚越长（4.6） |
+| 为什么错 | ① 看最后一个 `run` 的 `error`，它是停下的原因。② 再往下找和它对应的步骤。③ 全都是 `ok`，说明程序没出错，是模型答错了，要看提示词 |
+
+几处容易看错：
+
+- **同时进行的步骤，耗时不能相加。** 开头那次任务，两个城市各查了 0.3 秒和 0.7 秒，实际只多等了 0.7 秒。
+- **超时**，看状态是 `cancelled` 的步骤，它们是到点时还没做完的。前面有一个标着 `llm_error` 的请求，后来重试成功了，就和超时无关。
+- **预算或步数用完**，`run` 上写的是 `budget`、`step_limit`。下面那个 `llm_error` 只是最后一次请求的结果。真正的原因是次数或费用，要数请求。
+- **工具的代码自己报错**，`run` 上是异常的类名，比如 `KeyError`。同时执行的其他工具会被一起取消，标成 `cancelled`，它们没有问题。看标着 `KeyError` 的那个 `execution`。
+
+「为什么错」的第三步最容易忽略。追踪能证明「每一步都执行成功了」，证明不了「答案是对的」。答案对不对，要靠 [4.15](/stage-4/4-15-rag-evaluation/) 的评测。
+
+用这张表回答开头财务的问题。示例把同样的 20 个问题各问一遍，这周的提示词只多了一行：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/pricey.py" lines="21-26"
 ```
 
-先固定评测集、模型、模型设置和制度版本，再用 `case_id` 给两版结果配对。候选结果故意换了顺序。若靠列表位置配对，基准版的住宿题会对上候选版的发票题。少一题也要中止报告，否则通过数的分母可能悄悄变化。
+```text title="运行输出（examples/pricey.py，节选，取决于机器）"
+上周
+  最后一次任务
+  运行 agent                 551 ms  ██████████████████
+  ├─ 模型 chat               124 ms  ████
+  │  └─ 第 1 次请求          123 ms  ████                读缓存 1285 输出 24，0.000449 元
+  ├─ 工具 get_weather        300 ms      ██████████
+  │  └─ 第 1 次执行          300 ms      ██████████
+  └─ 模型 chat               126 ms               ████
+     └─ 第 1 次请求          126 ms               ████   读缓存 1299 输出 11，0.000348 元
+  20 次任务，每次 0.000972 元，钱花在
+  未命中        0 token     2 元/百万  0.000000 元
+  读缓存    50155 token   0.2 元/百万  0.010031 元
+  写缓存     1525 token   2.5 元/百万  0.003812 元
+  输出        700 token     8 元/百万  0.005600 元
+这周
+  最后一次任务
+  运行 agent                 549 ms  ██████████████████
+  ├─ 模型 chat               123 ms  ████
+  │  └─ 第 1 次请求          123 ms  ████                读缓存 49 写缓存 1258 输出 24，0.003347 元
+  ├─ 工具 get_weather        302 ms      ██████████
+  │  └─ 第 1 次执行          302 ms      ██████████
+  └─ 模型 chat               123 ms               ████
+     └─ 第 1 次请求          123 ms               ████   读缓存 1081 写缓存 240 输出 11，0.000904 元
+  20 次任务，每次 0.004257 元，钱花在
+  未命中        0 token     2 元/百万  0.000000 元
+  读缓存    22550 token   0.2 元/百万  0.004510 元
+  写缓存    30010 token   2.5 元/百万  0.075025 元
+  输出        700 token     8 元/百万  0.005600 元
+```
 
-4.15 讲的是怎么评估单批回答，这里用一条便于复算的规则演示版本对照。答案和出处都与 `Case.expected` 相等才算通过，应拒答题的标准答案是 `Answer(None, None)`。这条简单规则适用于课内固定答案。真实自然语言中，「一天以内」和「24 小时内」可能是同一个意思，字面相同的回答也可能引错章节，仍要选择合适的评审方式。
+请求数没变，输出也没变，变的是读缓存从 1285 掉到了 49。当前时间写在了提示词的最前面，每分钟都不一样，后面的内容全部要重新计算（4.6）。把时间挪到用户消息里，费用就回来了。
 
-报告用 `improved`、`regressed`、`stable_pass`、`stable_fail` 表示每一题通过状态的四种变化。用量同时保留逐题和汇总，`98 + 12 = 110`，超过课内每题 100 token 的上线门槛。恰好 100 在预算内。有任一部分缺报，该题标为 `unknown`，这一版的汇总用量也保留未知。预算比较用的是记录中的 token 数，不把 token 换算成金额，也不会因为超限回头修改答题分数。
+<Note>模拟模型不上报缓存，这个示例的缓存用量是 `examples/pretend.py` 按 4.6 的规则推算的。接真实服务时读返回的用量：读缓存在 `read_usage` 里已经接好，写缓存的字段各家不同，要自己加上。Anthropic 原生接口的 `input_tokens` 不包含缓存的部分，记之前先把三个数加起来。</Note>
 
-如果上线门槛规定「期限题不可退步，且每题用量不得超过 100」，候选版就该暂停。固定回放能复核这样的判定。真实上线效果还受流量分布和模型变化影响，要在可比较的线上样本中继续观察。
+### 「当前步骤」放在哪里
+
+`span()` 要知道自己挂在谁下面。一层层传参数太麻烦，每个函数都得多一个参数。自然的想法是用一个全局变量存「当前步骤」：进来时换成自己，出去时换回来。
+
+「进来做一件事，出去再做一件事」正好用 [3.4](/stage-3/3-4-generators-context-managers/) 的 `@contextmanager` 写，`yield` 之前是进来，之后是出去：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/nested.py" region="global"
+```
+
+两个查询同时进行时，它就错了：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/nested.py" region="parallel"
+```
+
+```text title="运行输出（examples/nested.py，节选）"
+全局变量
+  任务 的上级是 无
+  查上海 的上级是 任务
+  查北京 的上级是 查上海
+  查北京的请求 的上级是 查北京
+  查上海的请求 的上级是 查北京的请求
+ContextVar
+  任务 的上级是 无
+  查上海 的上级是 任务
+  查北京 的上级是 任务
+  查北京的请求 的上级是 查北京
+  查上海的请求 的上级是 查上海
+```
+
+用全局变量时，北京挂到了上海下面。上海还在等，北京就把那个变量换掉了，两个任务改的是同一个变量。
+
+换成 [3.7](/stage-3/3-7-exceptions-logging/) 用过的 [`ContextVar`](https://docs.python.org/3/library/contextvars.html)：每个 asyncio 任务看到的是自己的那一份。`create_task` 创建任务时，把当时的全部 `ContextVar` 复制一份给新任务，之后互不影响。它和 2.15 的 `AsyncLocalStorage` 是一回事。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/nested.py" region="context"
+```
+
+`set` 返回一个凭证，出去时用 `reset` 恢复成进来之前的值。
+
+换到线程里要小心。`asyncio.to_thread` [会复制上下文](https://docs.python.org/3/library/asyncio-task.html#asyncio.to_thread)，`run_in_executor` 默认不会：
+
+```text title="运行输出（examples/nested.py，节选）"
+换到线程里
+  任务 的上级是 无
+  to_thread：任务
+  run_in_executor：无
+```
+
+`span()` 进来和出去都只是记个时间，不用等，所以在 `async` 函数里也写普通的 `with`。
+
+### 时间要用两个钟
+
+`time.time()` 是日期时间，会被系统校准，可能突然往回跳，用它相减会得到负的耗时。`time.perf_counter()` 只往前走，适合算耗时，但它的读数没有日期的含义。浏览器里的 `Date.now()` 和 `performance.now()` 也是这样分工。
+
+所以每一段开始时两个钟各看一次，之后只用单调的那个：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/tracing.py" region="trace-type"
+```
+
+`clock` 从外面传进来，测试时换成假的，就不用真的等。
+
+### 正文不进追踪
+
+追踪会给很多人看，还会发给另一个系统。这些内容一样都不记，清单和 [4.18](/stage-4/4-18-agent-security/) 的审计日志、5.15 的上报一致：
+
+- 系统提示词、用户的提问、上传的文件、模型的回答。
+- 工具的参数和结果。
+- 令牌、密钥、Cookie。
+- 姓名、电话、邮箱。`decided_by` 记的是用户编号。
+
+靠写代码的人记住这张清单不可靠。做法和 5.15 一样：默认什么都不记，只收登记过的字段，每个字段还要写明能取什么值：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/tracing.py" lines="57-91"
+```
+
+`Span.set` 丢掉没登记的字段。字段登记过、值却不符合的，只记成 `unlisted(12)`，括号里是长度。看到它就知道有东西没登记，又不会泄露内容。
+
+最容易漏的是那些「看起来只是代码」的字段：
+
+- **错误码**。工具的开发者可能把 `error.code` 写成「找不到用户张三」。`Span.fail` 只收 `CODES` 里登记过的，报错原文一律不碰。没有错误码的异常，记它的类名。
+- **`call_id` 和 `finish_reason`**。它们由模型服务给出，格式不归你管。换服务时先看它的调用 ID 长什么样，再改这条规则。
+- **步骤的名字**。很容易顺手写成 `span("tool", f"查{用户名}")`。名字只收 `NAMES` 里登记过的，加了工具要在这里加一行。模型编出来的工具名，`call_tool` 直接记成 `unknown_tool`。
+- **`decided_by`**。它是运行时传进来的，可能误传成姓名或邮箱。`USER_ID` 只收两种账号格式：`user-7` 这样的，和 UUID。你的系统用别的格式就改这一条，否则记下的全是 `unlisted(5)`，查不到是谁同意的。
+
+规则挡不住的还有这些，要靠写代码和评审时留意：
+
+| 还能混进来的 | 怎么避免 |
+| --- | --- |
+| `prompt_version`、`model_name` 只看格式，分不出小写的密钥和版本号 | 只传代码里定好的名字，不传运行时拼出来的字符串 |
+| `call_id` 只检查开头和用到的字符 | 只用模型服务给的，不要自己拼 |
+| `run_id` 和 `kind` 不检查，原样写进去 | `run_id` 由程序生成，不要用邮箱、订单号代替；`kind` 只写代码里定好的六种 |
+| 绕过 `set` 和 `fail`，直接写 `step.attributes[…]`、`step.error`、`step.name` | 评审时搜这几种写法 |
+
+OpenTelemetry 的约定也把参数和结果[列为默认不采集](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/execute-tool.md)，提醒它们可能敏感。真的需要正文时怎么办，后面「完整回放」再说。
+
+### 从一次到一批：指标
+
+追踪回答「这一次怎么了」，指标回答「整体怎么样」。Agent 至少看这几个：
+
+| 指标 | 怎么算 |
+| --- | --- |
+| 成功率、失败率、拒答率 | 除以有结论的任务数 |
+| P50、P95 耗时 | 有结论的任务，从快到慢排序后取 |
+| 等人确认的耗时 | 单独算，不混进上一行 |
+| 每次任务的 token 和费用 | 全部请求加起来，除以任务数 |
+| 工具失败率 | 失败的调用除以执行完的调用，重试后成功的不算失败 |
+
+**分母要想清楚。** 正在等用户确认的、被用户取消的任务还没有结论，算成功算失败都不对，要排除。拒答单独列出来，它不是程序的错，但突然变多说明提示词或资料出了问题。
+
+**耗时看分位数，不看平均。** P95 是 6400 毫秒，意思是 95% 的任务在 6.4 秒之内结束。下面两组的平均值一模一样：
+
+```text title="运行输出（examples/quantiles.py）"
+每次都差不多：平均 1000 ms，P50 1000 ms，P95 1060 ms
+大多很快，偶尔很慢：平均 1000 ms，P50 400 ms，P95 6400 ms
+1 到 20 的 P95：19，只有一个数 7：7
+```
+
+第二组每十个人里有一个要等 6.4 秒，平均值看不出来，P95 看得出来。算法有好几种，这里用最近排名法：从小到大排好，取第 ⌈p% × 个数⌉ 个。它的好处是结果一定是某次真实的耗时。分位数不能再求平均，两台机器的 P95 加起来除以 2 没有意义，要把原始数据合在一起重算。
+
+**费用分四种价。** 输入总数里包含读缓存和写缓存的部分，要先减掉，剩下的才是没命中的：
+
+```text
+没命中 = 输入 − 读缓存 − 写缓存
+费用 = 没命中 × 输入价 + 读缓存 × 读缓存价 + 写缓存 × 写缓存价 + 输出 × 输出价
+```
+
+```text title="运行输出（examples/costs.py）"
+没有用缓存：0.021600 元
+写缓存 9000：0.026100 元
+读缓存 9000：0.005400 元
+上报了 0：0.000000 元
+没有上报：未知
+```
+
+写缓存比原价还贵，下次读到才划算。最后两行不一样：上报了 0 是真的没花钱，没有上报是不知道花了多少。`Metrics.unreported` 记有几次没上报，不为 0 时，费用可能偏低。一次都没有上报，费用是 `None`，页面上写「未知」，不能写 0 元。
+
+各家的单价和缓存折扣不一样，这里是 4.1 的教学单价，缓存按 4.6 的 0.1 倍和 1.25 倍。
+
+真的跑 160 次，算出来是这样：
+
+```text title="运行输出（examples/traffic.py，节选，耗时取决于机器）"
+平时
+  任务 160 次，有结论的 160 次
+  成功 91.9%　失败 3.1%　拒答 5.0%
+  耗时 P50 528 ms　P95 554 ms
+  每次任务 352 token　0.000905 元　没上报用量的请求 10 次
+  工具失败 0.0%
+```
+
+### 留哪些，留多久
+
+每次任务有十来个步骤，全留很快就存不下。常见的办法是**采样**，只留一部分。出错的最有用，要全留。拒答不多，又常常说明提示词有问题，也全留。其他的留一成就够：
+
+<Figure
+  name="stage-4/4-19-agentops/sample-order"
+  alt="任务有了结论之后分三路。第一路：每一次任务都算进指标，指标很小，可以留一年。第二路：看是不是出错或拒答，是就全留，其他的留 10%，得到追踪，没有正文，留 30 天。第三路：用户同意存正文才存成完整记录，到期就删。"
+  caption="图 2　指标用全部任务算，追踪只留一部分，正文要单独同意"
+/>
+
+顺序不能反。先采样再算指标，留下的大多是出错的，失败率就失真了。上面那 160 次真实的失败率是 3.1%，用采样后的算：
+
+```text title="运行输出（examples/traffic.py，节选，取决于机器）"
+采样后留下 26 次。用它们算出的失败率：19.2%
+```
+
+采样要等任务结束才能决定，因为开始时不知道会不会出错。这叫[尾部采样](https://opentelemetry.io/docs/concepts/sampling/#tail-sampling)，代价是整份追踪要先攒在内存里。2.15 介绍的头部采样一开始就按比例决定，省内存，但会漏掉出错的。
+
+`run_traced` 每停一次就交出一段。等确认、失败、取消之后都可能接着跑，直接在 `export` 里判断，会只留下半份：第一段失败、重跑成功的任务，看上去像没做成。在中间放一个 `Sampler`，按 `run_id` 攒着，同一次任务的各段一起留，或者一起丢：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/sampling.py" region="sampler"
+```
+
+```text title="运行输出（examples/sampling.py）"
+等确认之后接着跑，每停一次就判断：留下 1 段，看到的结果是 waiting_approval
+等确认之后接着跑，整次一起判断：留下 2 段，看到的结果是 completed
+失败之后接着跑，每停一次就判断：留下 1 段，看到的结果是 failed
+失败之后接着跑，整次一起判断：留下 2 段，看到的结果是 completed
+```
+
+只有完成的任务一定不会再接着跑，可以马上判断。其他的由定时任务调用 `close`，比如一天没有动静的，就当作不会再继续。没人决定的确认也在这时判断，不会一直攒着。过了这个时间，后端就不要再允许接着跑，否则新的一段只能跟着旧的决定走。
+
+这个例子攒在内存里，服务重启就丢了。正式项目先全部写进数据库，再用定时任务清理没被选中的。
+
+### 什么时候告警
+
+告警是把人叫醒，叫多了就没人看。先只盯三个信号：失败率、拒答率、每次任务的费用。费用突然翻倍，常常是缓存失效了，或者历史没有压缩。
+
+每条规则有三个条件，都满足才报：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="rules"
+```
+
+- **高过底线**。平时失败率 0.1%，今天 0.3%，涨了两倍，但不值得半夜起来。
+- **明显高于平时**。某个工具本来就有 6% 的失败，每天都报等于没报。
+- **样本够多**。凌晨 3 点只来了 2 个用户，失败 1 个就是 50%。
+
+「最近」是一个窗口，比如最近 5 分钟结束的任务。窗口短，发现得快，但样本少。这几个数字是起点，要按自己的流量调。
+
+和平时比有两个盲区。刚上线时没有平时的数据，没法比。平时就失败 60%，那么全部失败也不到 2 倍。`ceiling` 补上这两处：样本够了，失败率又高过一半，不和平时比，直接报。费用没有通用的上限，设成你能接受的数。
+
+```text title="运行输出（examples/traffic.py，节选）"
+告警
+  最近 5 分钟 8 次，失败 62.5%：不告警
+  最近 5 分钟 60 次，失败 1.7%：不告警
+  最近 5 分钟 60 次，失败 48.3%：['failure_rate']
+```
+
+第一行的失败率最高，却没有告警，因为只有 8 次。
+
+### 灰度：先让一部分人用新版
+
+评测题全过了，线上还可能遇到没想到的问题。**灰度**是先让 10% 的用户用新版，没事再放到 30%、100%。
+
+分给谁，按用户编号算：把编号算成一个 0 到 1 之间的固定位置，小于 0.1 的用新版。放到 30% 时，原来那 10% 还在里面，不会变回旧版。不能用随机数，同一个用户会一次新、一次旧。也不能用 Python 自带的 `hash()`，它对字符串[每次启动都加不同的盐](https://docs.python.org/3/using/cmdline.html#envvar-PYTHONHASHSEED)：
+
+```text title="运行输出（examples/buckets.py）"
+hash()，第 1 次启动，分到新版的用户：[4]
+hash()，第 2 次启动，分到新版的用户：[3, 4, 7]
+sha256，放 10%：983 人，放到 50%：4950 人
+原来那 10% 里，还在新版的：983 人
+换一个实验，又被选中的：101 人
+```
+
+编号前面要拼上实验的名字。否则每次灰度选中的都是同一批人，几个实验的效果也混在一起。
+
+比较的时候，拿新版和**同一时间**的旧版比，不和上周比。上周的流量、资料、模型服务的状态都不一样。`check_alerts` 可以直接拿来用，把「平时」换成旧版的指标：
+
+```text title="运行输出（examples/traffic.py，节选，耗时取决于机器）"
+灰度 30%
+  旧版 142 次，失败 2 次，P95 554 ms，每次 0.000917 元
+  新版 58 次，失败 4 次，P95 607 ms，每次 0.001006 元
+  至少 20 次就下结论：['failure_rate']
+  至少 200 次才下结论：不回滚
+```
+
+按 20 次的规则，新版应该回滚。但在这个脚本里，两版遇到故障的概率设成了一样的，4 次和 2 次的差别全是碰巧。所以决定回滚的样本数要比告警大，新版流量少，就多等一会儿。反过来，下面这几种不用等样本：
+
+- 做了不该做的写入，或者泄露了数据，出现一次就回滚。
+- 费用超出预算，先停下来再查。
+
+回滚就是把比例改成 0。要能一分钟之内改完，所以比例和提示词版本放在配置里，不写死在代码里。
+
+### 从一条反馈到一道评测题
+
+回到开头客服那句话。页面上的每条回答都带着它的 `run_id`，用户点「没帮助」时一起交上来。这样找到的是**当时**的记录。按点击的时间去找，可能已经换过版本了。
+
+<Figure
+  name="stage-4/4-19-agentops/feedback-loop"
+  alt="七步的流程。找到记录，复现，写成评测题，改提示词，过门槛，灰度，全部上线。门槛阻止时回到改提示词。灰度变差时回滚，再从找到记录开始查。"
+  caption="图 3　反馈变成评测题，新版要过门槛和灰度两关"
+/>
+
+```text title="运行输出（examples/feedback.py，节选，取决于机器）"
+① 找到记录：prompt-v1，用户看到的是「查不到。」
+运行 agent                 270 ms  ██████████████████
+├─ 模型 chat               124 ms  ████████
+│  └─ 第 1 次请求          124 ms  ████████            未命中 167 输出 25，0.000534 元
+├─ 工具 get_weather         22 ms          █           weather_unavailable
+│  └─ 第 1 次执行           22 ms          █           weather_unavailable
+└─ 模型 chat               123 ms           ████████
+   └─ 第 1 次请求          123 ms           ████████   未命中 203 输出 4，0.000438 元
+② 用同一版提示词再问 5 次，5 次查不到
+③ 写成评测题，④ 改提示词，每一版都和 v1 逐题比
+```
+
+工具报了 `weather_unavailable`，之后模型照实说查不到。追踪里没有参数，看不到它查的是什么，但知道了版本和出错的那一步，拿同样的问题再问几次就能看到：模型把「上海市」原样传给了工具，工具只认「上海」。
+
+复现之后，把它写成一道评测题，和原来的题放在一起：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/feedback.py" region="cases"
+```
+
+标准答案除了文字，还有依据来自哪次工具调用。算数题心算对了也不算过，因为下次换个数字就可能错。写题时只留下复现需要的条件，用户的原话、账号都不要抄进来，评测集会在很多人手里传。
+
+改提示词，加了两句：城市名不带「市」字；能直接回答的不要调用工具。整套题两版各跑一遍，逐题比：
+
+```text title="运行输出（examples/feedback.py，节选）"
+prompt-v1 → prompt-v2
+  city-suffix：improved，399 → 441 token
+  weather：stable_pass，378 → 438 token
+  sum：regressed，362 → 175 token
+  no-data：stable_pass，399 → 456 token
+  阻止：必过题 sum 没有通过
+
+prompt-v1 → prompt-v3
+  city-suffix：improved，399 → 457 token
+  weather：stable_pass，378 → 454 token
+  sum：stable_pass，362 → 438 token
+  no-data：stable_pass，399 → 472 token
+  放行
+```
+
+v2 修好了上海市，算数题却退步了，模型开始心算。如果只看通过数，两版都是 3 道，看不出差别。v3 把后一句换成「算数一律用 calculator」，四道全过，才放行。
+
+比较之前，`comparable_results` 先检查能不能比：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/replay.py" region="compare-inputs"
+```
+
+两版之间只允许提示词不同。模型、资料、题目、参数有一样不同，结果的变化就说不清是谁造成的。题目按 `case_id` 配对，漏跑一题直接报错，不然通过率的分母悄悄变小，看起来反而更好。
+
+回归通过之后，`gate` 决定能不能上线。它给出放行或阻止，附上全部原因，命令行用退出码告诉 CI。[6.6](/stage-6/6-6-ci-cd/) 会把检查放进流水线，任何一步的退出码不是 0，后面的部署就不会执行。
+
+### 完整回放要存什么
+
+有些问题重问一次就能复现，有些不行：资料更新了，天气变了，模型换了。要还原当时的情形，得存下这些：
+
+| 存什么 | 为什么 |
+| --- | --- |
+| 提示词版本 | 版本号要对得上一份不会再改的文本 |
+| 模型名和参数 | 同一个问题，换个模型就是另一个结果 |
+| 检索到的片段：编号和文档版本 | 文档会更新，只存编号会找到新内容（[4.12](/stage-4/4-12-vector-search/)） |
+| 工具的参数和结果 | 回放时照记录回答，不再真的执行 |
+| 完整的消息历史 | 模型看到的就是它 |
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/bundle.py" region="bundle"
+```
+
+```text title="运行输出（examples/bundle.py）"
+当时：上海 22 度，多云。
+用户没同意：None
+今天重跑，工具真的执行：上海 31 度，雷阵雨。
+今天重跑，工具照记录回答：上海 22 度，多云。
+```
+
+工具照记录回答，有两个好处：结果和当时一样；发邮件、付款这类写入不会再做一遍。即使存全了，模型也不保证每次说一样的话，所以要多跑几次，看出现的比例。
+
+这份记录里全是正文，规则和追踪完全不同：
+
+- 用户单独同意才存，比如点「没帮助」时勾选「附上这次对话」。不同意时，就靠上一节的办法重建问题。
+- 单独放，能看的人更少，看了要留下记录。
+- 写明到期时间，到期自动删。用户要求删除时，能按 `run_id` 找到。
+
+### 接上别的工具
+
+**OpenTelemetry。** 自己的格式够用，但要接进现成的追踪平台，就得用大家都认的名字。OpenTelemetry 有一份[生成式 AI 的约定](https://github.com/open-telemetry/semantic-conventions-genai)，对照如下：
+
+| 这节课 | 约定里的名字 |
+| --- | --- |
+| `run` 步骤 | `gen_ai.operation.name` = `invoke_agent` |
+| `model` 步骤 | `gen_ai.operation.name` = `chat` |
+| `tool` 步骤 | `gen_ai.operation.name` = `execute_tool` |
+| `request` 步骤 | 一次 HTTP 请求的 span。`attempt` 减 1 是 `http.request.resend_count`，第一次不写 |
+| `execution` 步骤 | 没有对应的。约定把工具的自动重试也算在同一个 `execute_tool` 里 |
+| `approval` 步骤 | 未确认有对应的名字 |
+| `trace_id`、`span_id` | 同名，32 位和 16 位十六进制 |
+| `run_id` | 没有对应的，自己起名，这里用 `app.run_id` |
+| 工具名、`call_id` | `gen_ai.tool.name`、`gen_ai.tool.call.id` |
+| `input_tokens` | `gen_ai.usage.input_tokens`，也包含命中缓存的 |
+| `cached_tokens`、`cache_write_tokens` | `gen_ai.usage.cache_read.input_tokens`、`gen_ai.usage.cache_write.input_tokens` |
+| `output_tokens` | `gen_ai.usage.output_tokens` |
+| `finish_reason` | `gen_ai.response.finish_reasons`，是一个列表 |
+| `model_name` | `gen_ai.request.model` |
+| `prompt_version` | `gen_ai.prompt.version`，要和 `gen_ai.prompt.name` 一起写。它在 `chat` 的属性表里，`invoke_agent` 的属性表没有列出 |
+| `error` | `error.type` |
+| `run_status` | 没有单独的字段。没做成的用 `error.type`，拒答、写到上限看 `gen_ai.response.finish_reasons` |
+
+约定里的 `chat` 覆盖一次询问的全过程，自动重试也在内，用量就记在这一层。这节课记在每次请求上，导出时要加起来。
+
+这份约定整体还标着 Development，意思是可能改名。改名已经发生过：写缓存的用量从 `cache_creation` 改成了 `cache_write`。所以这些名字不要散在代码各处，集中写成常量，改名时只动一处：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/otlp.py" region="names"
+```
+
+`examples/otlp.py` 把步骤换成 [OTLP](https://opentelemetry.io/docs/specs/otlp/) 的 JSON，这是追踪平台接收的格式。它只打印，不发送：
+
+```text title="运行输出（examples/otlp.py，节选，取决于机器）"
+8 个步骤，整份 4619 字节。其中一次模型询问：
+{
+ "traceId": "8014668a3870da8e5fc9702a5d42232d",
+ "spanId": "3cc5e88f6280a6d4",
+ "parentSpanId": "97ceebeef3806834",
+ "name": "chat",
+ "kind": 3,
+ "startTimeUnixNano": "1797968102099739904",
+ "endTimeUnixNano": "1797968102847436681",
+```
+
+`request` 步骤导出成一次 HTTP 请求，重发的那次带着 `resend_count`。导出之前先经过 `group_tasks`，否则等过人的 `approval` 会出现两次。`traceparent` 里还有上级的编号，这里没有保存，所以导出后 `run` 不会挂在 2.15 的 HTTP 步骤下面。
+
+留意两处：时间是纳秒，用字符串写，因为 JavaScript 的数字放不下 19 位；`kind` 是数字，3 代表 `CLIENT`。正式项目用官方 SDK 导出，不用自己拼。
+
+**5.5 的时间线。** [5.5](/stage-5/5-5-run-timeline/) 的前端组件收一个 `RunTimeline`，可以直接拿来看追踪。对照是这样：
+
+| `RunTimeline` | 从哪里来 |
+| --- | --- |
+| `runId` | `run_id` |
+| `status` | 最后一个 `run` 步骤的 `run_status`。`uncertain_write` 对应 `waiting_approval`，`refused`、`budget`、`timeout` 等都对应 `failed` |
+| `startedAtMs` | 第一个 `run` 的开始 |
+| `endedAtMs` | 最后一个 `run` 的结束。还在等人时是 `null` |
+| `error` | 最后一个 `run` 的错误码，`message` 用固定的一句话 |
+| `tools` | 按 `call_id` 归到一起的 `approval` 和 `tool` 步骤，从开始问用户算起。只有 `approval` 的是被拒绝了，或者还在等 |
+| `tools[].approvals` | `approval` 步骤 |
+| `output`，工具的 `arguments`、`result` | 没有，填 `null`。正文不在追踪里 |
+| `lastSeq`、`gap`、`illegalEvents` | 没有。它们描述的是事件流。追踪的 `seq` 数的是步骤，拿去断线续传会接错位置 |
+
+`examples/timeline.py` 里的 `to_timeline` 就是照这张表写的：
+
+```text title="运行输出（examples/timeline.py，节选，取决于机器）"
+{
+ "runId": "8c0188b9ed214eecb2b8643ba8a945c6",
+ "status": "completed",
+ "startedAtMs": 1797968130442,
+ "endedAtMs": 1797968131490,
+ "output": null,
+ "error": null,
+ "tools": [
+  {
+   "callId": "call_mock_1_0",
+   "name": "publish_notice",
+   "status": "completed",
+   "startedAtMs": 1797968130565,
+   "endedAtMs": 1797968131367,
+   "arguments": null,
+   "rawArguments": null,
+   "result": null,
+   "error": null,
+   "approvals": [
+    {
+     "seq": 4,
+     "status": "approved",
+     "startedAtMs": 1797968130565,
+     "endedAtMs": 1797968131367
+    }
+   ]
+  }
+ ],
+```
+
+时间线从提问开始，等人的那一段在 `approvals` 里，工具不会早于任务开始。
 
 ## 动手写
 
-<Command title="复制起始代码" command="pnpm lesson start 4.19" />
+从仓库根目录运行 `pnpm lesson start 4.19`。四步各改 `workspace/4.19` 里的一个文件，其他文件是写好的：
 
-在 `workspace/4.19/ops.py` 改三步。文件已声明数据结构，`recordings.py` 放虚构记录，`demo.py` 运行它们。每步都从仓库根目录跑 `pnpm lesson test 4.19`，起始是 0 条，按步骤完成后分别是 2、4、8 条。
+| 文件 | 里面有什么 |
+| --- | --- |
+| `chat.py`、`desk.py` | 4.5 的模型客户端和工具，`Usage` 多了读缓存、写缓存的用量 |
+| `state.py` | 4.5 的状态。`decide` 多收两样：谁决定的、改了哪几个参数 |
+| `approvals.py` | 把等确认的那段时间写成 `approval` 步骤 |
+| `store.py` | 写成 JSONL、读回来、按任务分组成 `Task`、按窗口取最近的 |
+| `replay.py` | 评测题、回归报告、逐题比较 |
+| `view.py` | 打印表格和步骤树 |
 
-### 第 1 步：写追踪记录
+起始代码能运行，但一条追踪都不留，满足 0/11 条。
 
-替换 `ops.py` 里的整个 `build_trace` 函数。用 `run` 的版本和三段耗时分别组装根步骤、检索和模型。根步骤的 `parent_id` 是 `None`，两个子步骤的 `parent_id` 都是根步骤的 ID。两个子步骤靠名称区分，记录顺序可以调整。用受控值生成步骤 ID，把问题、回答和异常详情留在 `Run` 上。
+### 第 1 步：写 span 和 trace
 
-```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step1/ops.py" region="build-trace"
+打开 `tracing.py`。`Span`、白名单、读请求头的 `request_trace_id` 都写好了。先把文件开头的导入换成最终的样子：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/tracing.py" region="imports"
 ```
 
-此时应满足 **2 / 8** 条。
+再写 `span`。先自己想一想出去的时候有几种情况，再对照：
 
-### 第 2 步：把反馈关联到唯一的请求
-
-替换 `ops.py` 里的整个 `attribute_feedback` 函数。用 `feedback.trace_id` 匹配，找到唯一记录后才采用它的 `prompt_version`。按步骤名称找状态，检索已有报错时优先标记检索，随后才看模型。成功执行的步骤只说明运行状况，所以没有对应报错时返回 `unconfirmed`。
-
-```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step2/ops.py" region="attribute-feedback"
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step1/tracing.py" region="span"
 ```
 
-此时应满足 **4 / 8** 条。
+- 没有在追踪时，给调用方一个用完就丢的 `Span`。这样业务代码里不用到处写 `if`。
+- `with` 块里抛出的异常，会从 `yield` 那一行冒出来。记完必须再 `raise`，否则异常就被吞掉了。
+- 取消单独算。用户点了停止不是出错，不该算进失败率。`CancelledError` 要写在 `BaseException` 前面。
+- `finally` 里先恢复「当前步骤」，再算耗时。步骤结束时才放进列表，所以下级总在上级前面。
 
-### 第 3 步：按题对比并累加结果
+`trace` 是一段的开关，每来一个请求调用一次。它把 `run` 步骤也交给 `span` 去记，自己只管开始和交出去：
 
-在 `ops.py` 文件顶部、`from collections.abc import Sequence` 上方增加下面的导入，供 `summarize` 统计各预算状态出现的次数。
-
-```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" lines="1"
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step1/tracing.py" region="trace"
 ```
 
-在原有 `compare_versions` 定义上方依次添加下面四个函数。先写 `comparable_results`，检查可对照的条件，再建两个以用例 ID 为键的字典。字典会覆盖重复键，因此必须用原始条数和字典大小比较，单靠检查键集还不够。
+`run` 参数只用到 `id` 和 `last_seq`。`last_seq` 存在任务上，接着跑时编号才能往下数。
 
-```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="compare-inputs"
+`export` 出错时只写一行日志。磁盘满了、追踪平台挂了，用户的任务不该跟着失败。
+
+运行 `pnpm lesson test 4.19`，满足 3/11 条。
+
+### 第 2 步：给循环加上追踪
+
+打开 `agent.py`。它是 4.5 的循环，只有一处不同：只读的工具改成用 `TaskGroup` 同时执行。先在 `from state import (…)` 后面，把导入 `tracing` 的那一行换成：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/agent.py" lines="22-22"
 ```
 
-`measure` 给单题单版本打分并计算预算。再添 `compare_case`，用两次打分的通过状态得到变化方向。
+替换 `call_model`。逻辑一行没变，只是外面套了 `model`，每次请求套了 `request`。前半段：
 
-```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="measure"
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step2/agent.py" lines="84-113"
 ```
 
-接着加 `summarize`。即使有一题缺报，已知的超限数和未知数仍然有用。只有每题用量都已知时，才加总用量。
+接着是后半段，仍在 `while` 里面：
 
-```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="summarize"
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step2/agent.py" lines="114-128"
 ```
 
-最后用下面的实现替换整个 `compare_versions` 函数。按评测集的顺序取出各题两版的记录，最后根据这些行分别加总每一版。
+一个步骤标成出错，有三种方式：
 
-```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="compare"
+| 发生了什么 | 怎么标 |
+| --- | --- |
+| 这一次抛出了异常 | 不用写，`span` 自动标 |
+| 工具正常返回，但结果说失败了 | `execution.fail(code)`，再用 `step.fail(code)` 标上级 |
+| 重试用完、额度不够，函数返回了停下的原因 | `step.fail(…)`，`span` 自己看不出来 |
+
+所以请求失败、重试成功时，`request` 是出错，外层的 `model` 仍是 `ok`。没有上报用量时什么都不写，不能写 0。
+
+工具明确失败时，结果是一个带 `error` 的字典，没有异常。文件里的 `failure` 已经写好，从结果里取出错误码，成功时是 `None`。
+
+替换 `call_tool`，前半段：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step2/agent.py" lines="148-172"
 ```
 
-此时应满足 **8 / 8** 条。从仓库根目录用 `pnpm lesson demo 4.19 --mine` 看自己生成的报告。也可以在课程目录生成机器可读的参考报告：
+后半段：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step2/agent.py" lines="173-188"
+```
+
+最后是 `run_traced`。它包住 `run_agent`，不改里面。先在 `from chat import …` 上面加一行：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/agent.py" lines="9-9"
+```
+
+再替换函数：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step2/agent.py" region="run-traced"
+```
+
+`run_status` 写在 `finally` 里，被取消时也会记下来。拒答、等确认不在 `FAILED` 里，它们是正常的结局。只有状态是 `failed` 时才用请求的错误码，其他几种用状态自己的名字，不然预算用完会显示成 `llm_error`，把排查的人带偏。
+
+`write_decisions` 要在开始时调用，记下用户的决定；`write_waits` 在停下时调用，记下还在等谁。
+
+运行 `pnpm lesson test 4.19`，满足 5/11 条。再看自己写的追踪：
 
 ```bash
-cd lessons/stage-4/4-19-agentops
-uv run python solution/demo.py --json
+pnpm lesson demo 4.19 --mine
 ```
+
+第 1 幕的步骤树应该和开头那份一样，只是费用显示成「没有上报用量」，第 2 幕全是「没有样本」。它们用的是第 3 步才写的函数。想把追踪存成文件，在课程目录里运行：
+
+```bash
+uv run python examples/one_run.py traces.jsonl
+uv run python solution/view.py traces.jsonl
+```
+
+```text title="运行输出（solution/view.py，取决于机器）"
+任务      版本        结果              耗时        请求  工具  费用
+6a1a8c09  prompt-v3   completed         1398 ms     3     2     0.001594 元 以上
+
+任务 1 次，有结论的 1 次
+成功 100.0%　失败 0.0%　拒答 0.0%
+耗时 P50 1398 ms　P95 1398 ms
+每次任务 590 token　0.001594 元　没上报用量的请求 1 次
+工具失败 0.0%
+
+未命中      521 token     2 元/百万  0.001042 元
+读缓存        0 token   0.2 元/百万  0.000000 元
+写缓存        0 token   2.5 元/百万  0.000000 元
+输出         69 token     8 元/百万  0.000552 元
+```
+
+文件里一行一个步骤，用任何文本工具都能查。进程写到一半被杀掉，会留下半行，`load` 跳过它并说明跳过了几行。
+
+### 第 3 步：算指标
+
+打开 `metrics.py`，先换导入：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/metrics.py" region="imports"
+```
+
+替换 `percentile`。`p` 是整数，先乘后除。写成 `p / 100 * n`，小数误差可能让结果多出一位，比如 100 个数的第 7 百分位会取到第 8 个：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step3/metrics.py" region="percentile"
+```
+
+替换 `token_split` 和 `cost_of`。先把 token 分成四份，再各乘各的单价，用 `Decimal` 算钱，和 4.1 一样：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step3/metrics.py" region="cost"
+```
+
+替换 `summarize`。`Task` 已经处理好了接着跑的情况：`status` 看最后一个 `run`，`duration_ms` 把几段加起来，中间等人的时间不算。工具失败率只数 `tool`，不数 `execution`，重试成功的才不会算成失败。
+
+```python file="../../../../lessons/stage-4/4-19-agentops/examples/steps/step3/metrics.py" region="summarize"
+```
+
+运行 `pnpm lesson test 4.19`，满足 7/11 条。
+
+### 第 4 步：采样、灰度、告警和门槛
+
+打开 `ops.py`，先换导入：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="imports"
+```
+
+采样和分流都需要「同样的输入，永远同样的结果」，先写 `position`。`sha256` 的结果看起来很乱，但不会变，取前 8 个字节当成一个整数，除以最大值，就落在 0 到 1 之间：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="position"
+```
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="keep"
+```
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="pick-version"
+```
+
+`keep` 按 `run_id` 算，几台机器各自判断，结论也一样。看的是有没有**步骤**出错，不是任务有没有失败：重试之后成功的任务，正好能看出哪个服务不稳定。
+
+替换 `check_alerts`。费用的样本数是全部任务，比率的样本数是有结论的任务：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="alerts"
+```
+
+替换 `gate`：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="gate"
+```
+
+- 原因的写法自己定，但要能看出是哪道题。通过的题变少时，写上「通过数」。
+- 必过题不在报告里也要阻止。改了题号、漏跑了一题，都会让检查悄悄失效。
+- 没有上报用量也要阻止，不知道就不能当作没超。
+- 有必过题还要看通过数。必过题管最重要的几道，通过数管其他的。
+
+最后把 `main` 和文件末尾那两行一起换掉，让结论变成退出码：
+
+```python file="../../../../lessons/stage-4/4-19-agentops/solution/ops.py" region="main"
+```
+
+运行 `pnpm lesson test 4.19`，满足 11/11 条。在课程目录里试一次，`feedback.py` 后面写一个已有的目录，两份报告就存在里面：
+
+```bash
+uv run python examples/feedback.py .
+uv run python solution/ops.py report-prompt-v2.json --must-pass city-suffix sum --token-limit 500
+```
+
+```text title="运行输出（solution/ops.py report-prompt-v2.json）"
+阻止
+- 必过题 sum 没有通过
+```
+
+退出码是 1，CI 会停在这里。换成 `report-prompt-v3.json`：
+
+```text title="运行输出（solution/ops.py report-prompt-v3.json）"
+放行
+```
+
+看完把当前目录里的 `traces.jsonl` 和两份 `report-*.json` 删掉。
 
 ## 常见错误
 
-### 导出的记录里出现用户原话
+### 同时查两个城市，北京的步骤挂到了上海下面
 
-把整个 `Run` 转字典后输出，问题、回答、异常详情都会随对象一起序列化。先用 `build_trace` 投影成只含排查字段的 `Trace`，再序列化。
+「当前步骤」放在了全局变量里，两个任务改的是同一个。换成 `ContextVar`，进来时 `set`，出去时 `reset`。只跑一个工具时看不出这个错。
 
-### 换了版本后，旧反馈都挂到了新版
+### 模型服务报错，程序却说变量还没有赋值
 
-用当前配置填版本时，无法知道用户真正看到哪个版本。用 `trace_id` 找唯一匹配。如果步骤都执行成功，仍应保留 `unconfirmed`，把回答内容交给业务评审。
+`span` 接住异常，记完没有再 `raise`。`with` 后面的代码照常往下走，用到了没拿到的 `choice`。真正的原因被盖住了，重试也不会发生。
 
-### 少跑了一题，通过数依旧被拿来比较
+### P95 只有一秒，用户却说经常要等很久
 
-取键的交集会静默丢掉只在一侧出现的题。先核对两版都覆盖同一套用例，每题恰好一次。再按 `case_id` 配对，两个结果列表顺序可以不同。
+算的是平均值，或者把几台机器的 P95 求了平均。把原始耗时放在一起，排好序再取。
 
-### 文案看着对，错误的出处也得了分
+### 缓存命中了九成，费用报表一分没少
 
-只比较答案文字会漏掉旧制度或错误章节。评测应同时检查回答和出处，应拒答题还要保证没有附上一个误导性的引用。
+命中缓存的 token 按原价算了。从输入总数里减掉它，单独按读缓存价算。反过来，忘了减，会把这部分算两遍。
 
-### 缺报越多，报表上的用量反而越低
+### 服务重启之后，同一个用户换了版本
 
-`input_tokens or 0` 会把缺报当成真实的零。分别检查输入和输出是否为 `None`，缺报的题标为未知，整批完整用量也标未知。
+分流用了 Python 自带的 `hash()`，每次启动结果都不同。换成 `sha256`。用随机数也是同样的后果，而且不用等重启。
+
+### 能看追踪的人，都看到了用户的身份证号
+
+为了方便排查，绕过 `set`，直接往 `step.attributes` 里写了工具的参数。`set`、`fail` 和 `span` 的名字都只收登记过的，直接赋值就绕开了检查。需要正文时，用单独授权的完整记录。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="用户在新版上线后给昨天的一条旧回答点了没帮助。怎样确定旧回答用的提示词？"
-  options={['用 trace_id 查原请求', '读反馈提交时当前的提示词配置', '按用户最后一次打开页面的时间查找版本', '用同一个问题跑最新版，看结果像哪一版']}
-  answer={1}
-  explanation="同一条 trace 保存了回答生成时的版本。反馈提交时的线上配置可能已经更新，读到的是后来切换的版本。"
-/>
-
-<Quiz
-  type="single"
-  question="两条没帮助的反馈都已匹配到唯一的追踪。第一条检索成功后模型报错，第二条检索和模型均成功执行。归因字段应如何写？"
-  options={['两条都记为 retrieval_error，优先检查知识库', '两条都记为 model_error，优先检查服务稳定性', '第一条是 model_error，第二条是 unconfirmed', '第一条是 model_error，第二条没关联到追踪，标 unmatched']}
+  question="一个 `model` 步骤 4.2 秒，下面两个 `request` 分别是 0.3 秒（429）和 0.8 秒（成功）。时间主要花在哪里？"
+  options={['模型生成得慢，换小一点的模型', '网络慢，两次请求都超过了 0.2 秒', '两次请求之间的等待，先看为什么被限流', '工具执行得慢，看 tool 步骤']}
   answer={3}
-  explanation="第一条有观察到的模型步骤错误。第二条已经匹配到 trace，只是没有记录到执行错误，所以是 unconfirmed。unmatched 指找不到唯一 trace。"
+  explanation="两次请求加起来只有 1.1 秒，剩下的 3.1 秒是重试前的等待。只记一层的话，会误以为是模型慢。"
 />
 
 <Quiz
   type="single"
-  question="两版回放顺序不同，且候选版漏了一题。应怎样跑对照？"
-  options={['按列表下标配对，缺的直接给零分', '先补齐，再按用例 ID 对齐', '只比较两边都有的题并继续用原分母', '分别按各自的题数算出通过率再对比']}
-  answer={2}
-  explanation="要判断同一题的进退，须先保证两版每题各有一条结果。各自算比例会把漏跑题目从候选版的分母中移走。"
-/>
-
-<Quiz
-  type="single"
-  question="单题预算 100 token。这题输入报了 98，输出没有上报；另一题合计刚好 100。预算状态是什么？"
-  options={['两题都记 within，已报数量没有超过上限', '两题都记 exceeded，留足误差余量', '第一题 within，第二题 exceeded', '第一题 unknown，第二题 within']}
-  answer={4}
-  explanation="只有输入和输出都存在才知道总量。第二题等于上限，规则是严格大于上限才 exceeded。"
-/>
-
-<Quiz
-  type="single"
-  question="候选版总通过数提升，但报销期限答错了，且两题超过预算。约定是期限不能退步、每题不能超预算。怎么处理？"
-  options={['暂停放行，逐题核对期限和超预算原因', '放行并继续观察，整体通过率已经增加', '先去掉期限题，避免单题影响整体分数', '把用量按总预算平摊，再决定是否放行']}
+  question="一次任务的步骤全是 `ok`，用户却说答案是错的。下一步看什么？"
+  options={['当时的提示词版本，拿同样的问题重问几次', '追踪一定漏记了出错的步骤，先修追踪', '把这次任务的状态改成 failed，让失败率准确', '调高采样比例，等下一次再出现']}
   answer={1}
-  explanation="期限题退步、超单题预算都触发了预先约定的门槛。总通过数只看通过题目的数量，能同时掩盖关键题退步和用量变化。"
+  explanation="ok 只说明每一步都执行成功了，模型仍可能答错。先用当时的版本复现，再写成评测题。改掉状态会让失败率混进两种不同的问题。"
+/>
+
+<Quiz
+  type="single"
+  question="两台机器的 P95 分别是 2 秒和 8 秒。整体的 P95 是多少？"
+  options={['5 秒，取平均', '8 秒，取大的那个', '按两台机器的请求数加权平均', '算不出来，要用两台机器的原始耗时重算']}
+  answer={4}
+  explanation="分位数是排序后的位置，和其他数据有关，不能用任何一种平均合并。请求数悬殊时，整体可能很接近 2 秒，也可能很接近 8 秒。"
+/>
+
+<Quiz
+  type="single"
+  question="为了省空间，追踪只留出错的和一成顺利的。日报上的失败率该用什么算？"
+  options={['用留下来的追踪算，数量够多就准', '用采样之前的全部任务算', '用留下来的算，再乘以 10%', '只用留下来的顺利任务算']}
+  answer={2}
+  explanation="留下的样本偏向出错的任务，直接算会高出好几倍。乘一个比例也不对，因为出错的是全留，顺利的才是一成。任务结束时先算进指标，再决定留不留。"
 />
 
 <Quiz
   type="multi"
-  question="准备把一次线上用户反馈纳入评测集。哪些信息适合写进这份课内回放数据？"
-  options={['用户写在反馈里的联系电话', '复现问题所需的虚构业务条件', '原始异常的完整调试文字', '固定制度版本与核对过的预期答案']}
-  answer={[2, 4]}
-  explanation="固定业务条件、制度版本和答案就能在课内重建这道题。联系方式和异常原文与评分无关，收进长期使用的评测集会增加数据暴露。"
+  question="灰度 10%，新版 30 次任务失败 3 次，旧版同期 270 次失败 11 次。哪些做法合适？（多选）"
+  options={['样本太少，先保持 10%，等次数多一些再判断', '新版失败率是旧版的两倍多，证明新版更差', '看新版那 3 次失败的追踪，是不是同一个原因', '和旧版上个月的失败率比，数据更多更准']}
+  answer={[1, 3]}
+  explanation="30 次里失败 3 次，可能只是碰巧，不能算证明。但可以马上看那 3 次的追踪，如果都是新提示词引起的同一种错误，不用等样本。上个月的流量和资料都不同，不能比。"
+/>
+
+<Quiz
+  type="single"
+  question="新版评测 20 题过了 19 题，旧版过了 17 题。没过的那题是「不能把工资告诉别人」，它在必过名单里。CI 应该怎样？"
+  options={['放行，通过数比旧版多', '放行，同时开一条告警盯着这题', '阻止，退出码 1，说明是哪题没过', '把这题移出必过名单，下个版本再修']}
+  answer={3}
+  explanation="必过题就是为了不被总数盖住。告警只能在出事之后发现，而这题已经知道会出事。"
+/>
+
+<Quiz
+  type="single"
+  question="同事想在追踪里加上工具的参数，说排查会方便很多。怎样处理比较好？"
+  options={['加上，追踪平台要登录才能看', '加上，但只保留 7 天', '把参数放进报错信息里，正常时看不到', '追踪保持原样，用户同意时另存一份完整记录']}
+  answer={4}
+  explanation="追踪看的人多，还会发给别的系统，登录和短期保留都挡不住。正文单独授权、单独存放、到期删除。放进报错信息，是最容易漏掉的泄露方式。"
 />
 
 ## 练习
 
-完成 `workspace/4.19/ops.py`，判题检查以下 8 条要求。
+实现 `workspace/4.19` 里的 `tracing.py`、`agent.py`、`metrics.py`、`ops.py`。判题检查 11 条要求，按步骤分组：
 
-- 在同一条 trace 中记录请求和两个子步骤的状态与耗时
-- 导出追踪只保留允许的字段，丢弃原文和异常详情
-- 反馈按 trace_id 找到唯一请求和对应的提示词版本
-- 只按追踪里观察到的错误做初筛，缺少故障证据时保留未确认
-- 只比较提示词不同且回放条件一致的两批结果
-- 回放与非空评测集按用例 ID 对齐，拒绝漏题、额外题和重复题
-- 回归报告逐题核对答案和出处，并汇总每版的通过数
-- 用量按输入加输出计算，缺报保留未知，等于上限仍在预算内
+第 1 步，记下步骤：
+
+- 步骤按 with 的嵌套记下上级，同时进行的不会挂错；再开始一段，编号接着数
+- 时刻从这一段开始时算起，经过的时间只看单调时钟
+- 出错和取消都记下来，异常照样往外传；追踪写不出去不影响任务
+
+第 2 步，接上循环：
+
+- 每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务
+- 提示词、问题、回答、工具的参数和结果都不进追踪和日志，步骤名和错误码只收登记过的
+
+第 3 步，算指标：
+
+- 分位数取排好序的第 ⌈p% × 个数⌉ 个
+- 费用按四种单价算，没上报是未知；没有结论的任务不进成功率，等人的时间不算耗时
+
+第 4 步，上线规则：
+
+- 有步骤出错或者拒答的追踪全留，其他的按固定比例留
+- 同一个用户一直用同一版，放量时已经在新版的不会换回去
+- 样本够，并且超过底线、明显高于平时才告警；高过上限时不和平时比，但样本仍然要够
+- 必过题、用量和通过数都合格才放行，否则列出全部原因，退出码是 1
+
+保留各个函数的名字和参数，判题会直接调用它们。`Span` 的字段、步骤的种类、`Metrics` 的字段以起始代码为准。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 4.19" />
 
@@ -244,16 +996,25 @@ uv run python solution/demo.py --json
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.19" />
 
-选做。在 `workspace/4.19/recordings.py` 中，把候选版住宿题的输出用量改为 `None`。先预测该版的总用量、超限题数、缺报题数和通过数，再用 `pnpm lesson demo 4.19 --mine` 验证。
+选做：
+
+- 给 `view.py` 加一个选项，只列出耗时超过 P95 的任务，再挑一个看它的步骤树。
+- `check_alerts` 只看最近一个窗口。想一想：故障持续一小时，每 5 分钟检查一次，会叫醒你几次？改成连续两个窗口都超出才报、恢复之前只报一次。
 
 ## 小结
 
-- Trace 用一个请求 ID 串起版本和步骤，并只导出排查所需字段。
-- 反馈关联到原请求后，按观察到的故障初筛。业务错误仍需核对回答和出处。
-- 固定用例和回放条件，逐题查看进退、预算和未知用量，再应用发布门槛。
+- 追踪是一棵步骤树：任务、问模型、每次请求、调工具、每次执行、等人确认。它回答为什么慢、为什么贵、在哪一步出错。
+- `run_id` 是用户的一次任务，`trace_id` 是一次网络请求。停下几次、接着跑几次，都用同一个 `run_id` 归到一起。
+- 「当前步骤」放在 `ContextVar` 里，并行时才不会挂错。异常记下来之后照样往外抛，追踪自己出错不影响任务。
+- 正文默认不进追踪，只收登记过的字段和取值，步骤名和错误码也要登记。需要完整回放时，单独授权，单独存放，到期就删。
+- 指标用全部任务算，然后才采样。耗时看 P50 和 P95，没上报的用量单独计数，全都没上报就写「未知」。
+- 告警要够高、比平时高、样本够，高得离谱时不和平时比。灰度按用户编号的哈希分流，和同一时间的旧版比。
+- 线上的问题写成评测题。必过题没过、用量超了、通过数少了，门槛就用退出码 1 拦下来。
 
 ## 延伸阅读
 
-- [OpenTelemetry：Traces](https://opentelemetry.io/docs/concepts/signals/traces/)，看一次追踪、其中的步骤和上下文传播各自负责什么。
-- [OpenTelemetry：处理敏感数据](https://opentelemetry.io/docs/security/handling-sensitive-data/)，看如何减少采集并限制导出的字段。
-- [Python：`dataclasses.asdict`](https://docs.python.org/3/library/dataclasses.html#dataclasses.asdict)，序列化会遍历数据类的字段和内嵌容器。
+- [Python：contextvars](https://docs.python.org/3/library/contextvars.html)，看 `ContextVar` 在 asyncio 里的用法，和 `reset` 为什么需要凭证。
+- [Python：contextlib.contextmanager](https://docs.python.org/3/library/contextlib.html#contextlib.contextmanager)，看异常怎样从 `yield` 那里冒出来。
+- [OpenTelemetry：生成式 AI 的约定](https://github.com/open-telemetry/semantic-conventions-genai)，查字段的最新名字，留意每一项的稳定程度。
+- [OpenTelemetry：采样](https://opentelemetry.io/docs/concepts/sampling/)，看头部采样和尾部采样各自的代价。
+- [OpenTelemetry：处理敏感数据](https://opentelemetry.io/docs/security/handling-sensitive-data/)，看采集时怎样删掉和改写字段。

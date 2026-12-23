@@ -36,9 +36,10 @@ const context = {
 
 const request = {
   tenantId: 'acme',
+  subjectId: 'operator-7',
   idempotencyKey: 'north:42',
   requestHash: 'hash-a',
-} satisfies Stage12IdempotencyRequest;
+} satisfies Stage12IdempotencyRequest & Pick<Stage12RequestContext, 'subjectId'>;
 
 const { version, ...event } = {
   version: 1,
@@ -52,7 +53,7 @@ const { version, ...event } = {
   data: { percent: 50 },
 } satisfies Stage12EventEnvelope<{ percent: number }>;
 
-test('上下文保留租户、主体、权限和请求 ID，并按需附上追踪字段', () => {
+test('上下文保留租户、主体、权限和请求 ID，并按需附上追踪字段和凭据过期时间', () => {
   const traced = {
     ...context,
     requestId: 'req-traced',
@@ -63,6 +64,14 @@ test('上下文保留租户、主体、权限和请求 ID，并按需附上追�
     learner.makeRequestContext(context),
   );
   check('允许空权限数组，有追踪字段时应透传。', traced, () => learner.makeRequestContext(traced));
+  for (const credentialExpiresAt of [1_893_456_000, 0]) {
+    const expiring = { ...context, credentialExpiresAt } satisfies Stage12RequestContext;
+    check(
+      `上下文带着 credentialExpiresAt: ${credentialExpiresAt}，丢掉它之后长连接不知道凭据何时失效，应原样保留。`,
+      expiring,
+      () => learner.makeRequestContext(expiring),
+    );
+  }
 });
 
 test('错误字段放在 error 对象中，并保留请求 ID 和明确的重试标记', () => {
@@ -97,27 +106,40 @@ test('支持 not_found，默认不可重试，可附上错误详情', () => {
   );
 });
 
-test('任务键绑定租户和幂等键，两个字段包含冒号时也不冲突', () => {
+test('任务键绑定租户、主体和幂等键，字段包含冒号时也不冲突', () => {
+  const sameAs = (change: Partial<typeof request>) => () =>
+    learner.createRunKey({ ...request, ...change }) === learner.createRunKey(request)
+      ? '同一个任务键'
+      : '不同的任务键';
   check(
-    '同一租户和幂等键应保持同一记录位置，其他身份组合应该有不同的键。',
-    {
-      stableAcrossHashes: true,
-      separatesTenants: true,
-      separatesClientKeys: true,
-      separatesDelimiters: true,
-    },
-    () => {
-      const key = learner.createRunKey(request);
-      return {
-        stableAcrossHashes: learner.createRunKey({ ...request, requestHash: 'hash-b' }) === key,
-        separatesTenants: learner.createRunKey({ ...request, tenantId: 'other' }) !== key,
-        separatesClientKeys:
-          learner.createRunKey({ ...request, idempotencyKey: 'north:43' }) !== key,
-        separatesDelimiters:
-          learner.createRunKey({ ...request, tenantId: 'acme:north', idempotencyKey: '42' }) !==
-          key,
-      };
-    },
+    '同一个用户用同一个幂等键重发，只有请求指纹变了，仍应找到原来的记录再比较指纹。',
+    '同一个任务键',
+    sameAs({ requestHash: 'hash-b' }),
+  );
+  check(
+    '另一个租户的用户恰好用了相同的幂等键，两边不应共用一条记录。',
+    '不同的任务键',
+    sameAs({ tenantId: 'other' }),
+  );
+  check(
+    '同一租户的另一个用户恰好用了相同的幂等键，共用一条记录会让他拿到别人的运行结果。',
+    '不同的任务键',
+    sameAs({ subjectId: 'reviewer-3' }),
+  );
+  check(
+    '同一个用户换了幂等键，是另一次请求。',
+    '不同的任务键',
+    sameAs({ idempotencyKey: 'north:43' }),
+  );
+  check(
+    '主体 operator-7 配键 north:42，和主体 operator-7:north 配键 42，是两个用户的请求。',
+    '不同的任务键',
+    sameAs({ subjectId: 'operator-7:north', idempotencyKey: '42' }),
+  );
+  check(
+    '租户 acme 配主体 operator-7，和租户 acme:operator-7 配主体 north，是两个租户的请求。',
+    '不同的任务键',
+    sameAs({ tenantId: 'acme:operator-7', subjectId: 'north', idempotencyKey: '42' }),
   );
 });
 

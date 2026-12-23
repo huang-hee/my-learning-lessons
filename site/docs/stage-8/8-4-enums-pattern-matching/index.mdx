@@ -6,6 +6,7 @@ goals:
   - 说清穷尽匹配能检查什么，哪些业务规则仍需测试
   - 写出同时匹配当前状态和事件的迁移函数
   - 判断解构时该移动还是借用枚举里的数据
+  - 用守卫、`let … else` 和切片模式写出带条件、能提前返回的匹配
 prerequisites:
   - '8.2'
 ---
@@ -15,10 +16,10 @@ prerequisites:
 审核按钮的请求先于草稿到达。如果处理函数只把任务的 `status` 改成 `approved`，任务就能显示为已批准，却查不到批准的是哪版制度。先在仓库根目录运行这个漏写检查的 JavaScript 示例。
 
 ```bash
-node lessons/stage-8/8-4-enums-pattern-matching/examples/loose-state.mjs
+node lessons/stage-8/8-4-enums-pattern-matching/examples/other/loose-state.mjs
 ```
 
-```js file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/loose-state.mjs" lines="1-9"
+```js file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/other/loose-state.mjs" lines="1-9"
 ```
 
 ```text title="运行输出"
@@ -34,7 +35,7 @@ node lessons/stage-8/8-4-enums-pattern-matching/examples/loose-state.mjs
 
 ### 枚举值可以带数据
 
-先运行完成版，看同一个「批准」在哪一行被拒绝、在哪一行生效。
+先在仓库根目录运行完成版，看同一个「批准」在哪一行被拒绝、在哪一行生效。
 
 ```bash
 pnpm lesson demo 8.4
@@ -54,11 +55,60 @@ pnpm lesson demo 8.4
 ```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/starter/src/lib.rs" lines="1-21"
 ```
 
-`Queued`、`Running` 没有附带数据。用 `TaskState::AwaitingReview(draft)` 构造待审状态时，调用方必须给一个 `Draft`。`Rejected` 有两个具名字段，构造时要给出原草稿和审核人填写的原因。类似 TypeScript 把字段放进各自的联合成员，Rust 把变体名和这些数据放在同一个枚举值里。Rust 仍然允许代码直接构造一个带草稿的 `Approved`，所以本课约定任务从 `Queued` 开始，调用方统一用迁移函数推进。
+`Queued`、`Running` 没有附带数据。用 `TaskState::AwaitingReview(draft)` 构造待审状态时，调用方必须给一个 `Draft`。`Rejected` 有两个具名字段，构造时要给出原草稿和审核人填写的原因。类似 TypeScript 把字段放进各自的联合成员，Rust 把变体名和这些数据放在同一个枚举值里。Rust 仍然允许代码直接构造一个带草稿的 `Approved`，所以本课约定任务从 `Queued` 开始，调用方统一用迁移函数推进。「让错误状态写不出来」一小节再把这个约定交给编译器。
+
+### `Option` 和 `Result` 也是普通枚举
+
+8.1 用过的 `Option` 不是特殊语法，就是标准库里的一个枚举，只有两个变体。下一课的 `Result` 也是。照着标准库的定义自己写一份，用起来完全一样：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/std_enums.rs" lines="1-29"
+```
+
+尖括号里的 `T` 和 `E` 是类型占位，和 TypeScript 的泛型一样，用的时候才填成 `u32`、`String`。`Some(T)` 的意思是这个变体带一个 `T`。标准库的 `Some`、`None`、`Ok`、`Err` 默认已经导入，所以平时不用写 `Option::Some`。
+
+从这里开始，小例子都在示例目录运行。从仓库根目录进入：
+
+```bash
+cd lessons/stage-8/8-4-enums-pattern-matching/examples
+cargo run -q --bin std_enums
+```
+
+```text title="运行输出"
+v2：每晚 650
+v9：没有 v9 这一版制度
+```
+
+Rust 没有 `null`，「可能没有」只能用 `Option` 表达。它和里面的值是两种类型，忘了处理「没有」就编译不过：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/bad_unhandled.rs" lines="9-12"
+```
+
+```bash
+cargo check -q --bin bad_unhandled
+```
+
+```text title="运行输出（节选）"
+error[E0308]: mismatched types
+  --> src/bin/bad_unhandled.rs:10:22
+   |
+10 |     let limit: u32 = limit_of(9);
+   |                ---   ^^^^^^^^^^^ expected `u32`, found `Option<u32>`
+   |                |
+   |                expected due to this
+   |
+   = note: expected type `u32`
+              found enum `Option<u32>`
+help: consider using `Option::expect` to unwrap the `Option<u32>` value, panicking if the value is an `Option::None`
+   |
+10 |     let limit: u32 = limit_of(9).expect("REASON");
+   |                                 +++++++++++++++++
+```
+
+`help` 给的 `expect` 能让它编译通过，代价是没有值时程序直接停止。这里该做的是用 `match` 写出没有这一版时怎么办。什么时候可以用 `expect`，下一课讲。
 
 ### `match` 同时判断形状和取出数据
 
-状态机是一组规则，描述一个任务收到事件后可以转到哪里。图里有四条业务迁移，箭头上的事件只在它的起始状态生效。最下面两个状态叫终态，任务到达后，后续事件都无法再改变它。
+回到审核任务。状态机是一组规则，描述一个任务收到事件后可以转到哪里。图里有四条业务迁移，箭头上的事件只在它的起始状态生效。最下面两个状态叫终态，任务到达后，后续事件都无法再改变它。
 
 <Figure
   name="stage-8/8-4-enums-pattern-matching/task-states"
@@ -71,12 +121,37 @@ pnpm lesson demo 8.4
 
 `match (state, event)` 一次看两个值，按顺序选中第一个匹配分支。比如 `(Running, Submit(draft))` 既检查任务在核对中，也检查事件是提交，还把事件里带来的草稿绑定到局部变量 `draft`。这种按形状取出内部数据的写法叫解构。代码里没有 `break`，选中的分支会产出 `match` 的值，这里是二元组「下一状态、事件结果」。
 
-最后一个分支里的小写 `state` 是一个新绑定，可以接住任意当前状态。事件侧用 `|` 写出任意一种已知事件，`Submit(_)` 和 `Reject(_)` 只检查事件名，忽略事件携带的数据。编译器检查分支是否覆盖所有输入，称为穷尽匹配。增加新事件时，必须为它补匹配。增加新状态时，这个末尾分支已经能接住它，但下面的 `label` 会要求为新状态补名称。即使所有分支都能编译，通过哪个分支仍然取决于你写的业务规则。
+最后一个分支里的小写 `state` 是一个新绑定，可以接住任意当前状态。事件侧用 `|` 写出任意一种已知事件，`Submit(_)` 和 `Reject(_)` 只检查事件名，忽略事件携带的数据。编译器检查分支是否覆盖所有输入，称为穷尽匹配。增加新事件时，必须为它补匹配。要是把末尾写成 `(state, _)`，现在的结果一样，以后多了「撤回」这样的事件，编译器就不再提醒，它会悄悄得到「时机不合法」。增加新状态时，这个末尾分支已经能接住它，但下面的 `label` 会要求为新状态补名称。即使所有分支都能编译，通过哪个分支仍然取决于你写的业务规则。
 
 ```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step1/src/lib.rs" lines="37-47"
 ```
 
 这里用 `match self` 借用状态读出标签。模式里的 `_` 忽略一个位置上的数据，`{ .. }` 忽略具名字段。所有变体都被逐一列出，返回的值都是字符串字面量，因此可以返回 `&'static str`。这个类型表示字符串切片在整个程序运行期间都有效，调用方在移动状态后还能用它打印原来的标签。
+
+### 和 TypeScript 的 `never` 检查对照
+
+TypeScript 的可辨识联合也能做穷尽检查，习惯写法是在 `default` 里把剩下的值赋给 `never`：
+
+```ts file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/other/bad-exhaustive.ts" lines="1-20"
+```
+
+`awaiting` 没有写，类型检查能指出来。先回到仓库根目录，再运行这两条命令：
+
+```bash
+pnpm exec tsc -p lessons/stage-8/8-4-enums-pattern-matching/examples/other
+node lessons/stage-8/8-4-enums-pattern-matching/examples/other/bad-exhaustive.ts
+```
+
+```text title="运行输出（节选）"
+bad-exhaustive.ts(13,13): error TS2322: Type '{ status: "awaiting"; version: number; }' is not assignable to type 'never'.
+漏了：{"status":"awaiting","version":2}
+```
+
+第一条命令的输出省去了文件所在的目录。思路一样，差别有三处：
+
+- **默认打开**。TypeScript 默认只有在函数标了返回类型、又没写 `default` 时才会自己发现漏了一种（`TS2366`）。打开 `noImplicitReturns` 后，没标返回类型的也会报（`TS7030`）。`switch` 里只做事、不返回时，仍要靠那行 `never`。Rust 的 `match` 不穷尽就编译不过，不需要额外写什么。
+- **报错拦得住运行**。第二条命令照样跑了起来，因为 Node 直接擦掉类型。Rust 编译不过就没有可以运行的程序。
+- **外部数据混不进来**。`JSON.parse(…) as Task` 只是一句声明，服务端多返回一种状态，代码照样往下走。Rust 的枚举值只能由代码构造出来，读 JSON 时要先逐个对上变体，对不上就得到错误。后面 8.15 会用到。
 
 ### 更新用所有权，展示用借用
 
@@ -96,11 +171,282 @@ pnpm lesson demo 8.4
 
 由于 `if let` 匹配的是引用，`draft` 和 `reason` 也借自状态，展示结束后仍可使用整个状态。这里的「已驳回」是任务进入了审核驳回的终态，「时机不合法」是本次事件没有改变任务。枚举 `EventOutcome` 让调用方直接区分一次请求的处理结果，8.5 会用 `Result` 进一步表达失败细节。
 
+### 匹配守卫：形状对了，再加一个条件
+
+有些分支只看形状不够。待审核的草稿要是旧版本，或者额度偏高，处理办法都不同。在模式后面写 `if 条件`，形状和条件都满足才进这个分支，这叫**匹配守卫**：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/guards.rs" lines="1-18"
+```
+
+从这里到「动手写」之前，命令又都在示例目录运行，先从仓库根目录进去：
+
+```bash
+cd lessons/stage-8/8-4-enums-pattern-matching/examples
+cargo run -q --bin guards
+```
+
+```text title="运行输出"
+v1 已经过时，先换成 v2
+每晚 1200 元偏高，请主管一起看
+可以审核 v2
+v1 已经批准
+```
+
+- 条件不成立时不会结束匹配，而是接着看下一个分支。第三条是 v2、650 元，前两个守卫都不满足，落到第三个分支。
+- `nightly_limit: limit` 是取出字段并换个名字，和 JavaScript 解构的 `{ nightlyLimit: limit }` 一样。8.8 的第一步写的 `id: current` 就是它。
+- `review` 是借用，取出来的 `version` 类型是 `&u32`，和 `u32` 比较前用 `*` 取出数字。
+
+编译器不分析守卫里的条件，所以带守卫的分支不算进穷尽检查。下面两个条件合起来明明覆盖了所有数字：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/bad_guard.rs" lines="1-7"
+```
+
+```bash
+cargo check -q --bin bad_guard
+```
+
+```text title="运行输出（节选）"
+error[E0004]: non-exhaustive patterns: `Some(_)` not covered
+   --> src/bin/bad_guard.rs:2:11
+    |
+  2 |     match limit {
+    |           ^^^^^ pattern `Some(_)` not covered
+    |
+```
+
+诊断里另有一行 `note: match arms with guards don't count towards exhaustivity`。把最后一个分支的条件去掉，写成 `Some(_) => "偏高"`。
+
+守卫还解决一个容易写错的地方。模式里的小写名字永远是**新变量**，不会拿外面的同名变量来比：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/shadowed_name.rs" lines="1-10"
+```
+
+```bash
+cargo run -q --bin shadowed_name
+```
+
+```text title="运行输出（节选）"
+warning: unreachable pattern
+ --> src/bin/shadowed_name.rs:4:9
+  |
+3 |         latest => true,
+  |         ------ matches any value
+4 |         _ => false,
+  |         ^ no value can reach this
+  |
+```
+
+编译只给警告，运行却得到 `v1 是最新版吗：true`。想和已有的变量比较，写成守卫 `v if v == latest`，或者直接用 `version == latest`。看到 `unreachable pattern` 警告时，先查是不是这个原因。
+
+### 数字范围、`@`、切片和 `matches!`
+
+模式还有几种写法。前两种用在数字上：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/more_patterns.rs" lines="1-8"
+```
+
+`3..=7` 包含两头，`8..` 没有上限。`名字 @ 模式` 表示符合这个模式，同时把整个值叫做这个名字。`1 | 2` 是任意一个都行，`transition` 最后一个分支用的也是它。
+
+切片也能按形状匹配。命令行参数是一组字符串，几个参数、第一个是什么，一次就能分清楚：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/more_patterns.rs" lines="10-19"
+```
+
+`["list"]` 要求恰好一个元素，而且等于 `list`。`..` 跳过中间任意个，`amounts @ ..` 把剩下的收成一个切片，相当于 JavaScript 的 `[a, b, ...amounts]`，区别是没有复制，只是借用原来的一段。下一课的 `main.rs` 就用切片模式分发参数。
+
+只想知道「是不是这种形状」，用 `matches!`。它返回 `bool`，也能带守卫：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/more_patterns.rs" lines="33-35"
+```
+
+```bash
+cargo run -q --bin more_patterns
+```
+
+```text title="运行输出"
+至少住一晚
+2 晚，直接核对
+5 晚，要写明事由
+30 晚，按长住处理
+--
+没有参数，运行演示
+列出制度
+查看 travel@v2
+核对 travel@v2，共 2 笔
+不认识 remove，最后一个是 now
+不认识 remove
+--
+true
+false
+```
+
+### 只关心一种形状：`if let` 和 `let … else`
+
+`if let` 适合「是这种形状就多做一点」。要是「不是这种形状就别往下走」，用它会一层套一层。把 `travel@v2` 拆成库名和版本号，两种写法各来一遍：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/let_else.rs" lines="1-21"
+```
+
+`let … else` 读作：匹配上就把变量留在当前作用域，匹配不上就执行 `else`。它就是前端常写的提前返回 `if (!match) return null;`，正常流程不再往右缩进。`Ok(version @ 1..)` 把「解析成功」和「至少是 1」写在一个模式里。
+
+```bash
+cargo run -q --bin let_else
+```
+
+```text title="运行输出"
+travel@v2：Some(("travel", 2)) Some(("travel", 2))
+travel：None None
+travel@v0：None None
+travel@vx：None None
+处理 travel@v2，还剩 1
+处理 travel@v1，还剩 0
+```
+
+最后两行来自 `main` 里的 `while let`：只要还能匹配上就继续循环，适合「一直取，取到没有为止」。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/let_else.rs" lines="28-31"
+```
+
+`else` 里必须离开，用 `return`、`break`、`continue` 或者停止程序都行。只打印一句，后面的 `version` 就没有值可用：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/bad_let_else.rs" lines="1-6"
+```
+
+```bash
+cargo check -q --bin bad_let_else
+```
+
+```text title="运行输出（节选）"
+error[E0308]: `else` clause of `let...else` does not diverge
+ --> src/bin/bad_let_else.rs:2:57
+  |
+2 |       let Some((_, version)) = text.split_once("@v") else {
+  |  _________________________________________________________^
+3 | |         println!("没有写版本");
+4 | |     };
+  | |_____^ expected `!`, found `()`
+  |
+  = note:   expected type `!`
+          found unit type `()`
+  = help: try adding a diverging expression, such as `return` or `panic!(..)`
+  = help: ...or use `match` instead of `let...else`
+```
+
+`!` 是「不会有返回值」的类型，和 TypeScript 的 `never` 对应，`return` 这样的表达式就是它。
+
+| 想做的事 | 写法 |
+| --- | --- |
+| 每种情况都要处理 | `match` |
+| 只有一种情况要多做一点 | `if let` |
+| 不是这种形状就离开当前函数 | `let … else` |
+| 只要一个真假 | `matches!` |
+
+### 让错误状态写不出来
+
+本课的枚举规定了 `Approved` 必须带草稿，却没规定草稿是不是真的批准过。整个项目任何一处写 `TaskState::Approved(随便一份草稿)` 都能编译。想让编译器守住这一条，把数据包进一个字段私有的结构体：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/sealed.rs" lines="1-35"
+```
+
+`mod review` 是一个模块，作用相当于一个 ES 模块文件，没写 `pub` 的东西外面用不了，8.9 细讲。`Approval` 的字段 `draft` 没有 `pub`，只有模块里面能构造它，而里面唯一构造它的地方是 `approve` 中 `Awaiting` 那个分支。外面仍然能匹配 `Task::Approved(approval)`，再用 `draft()` 借出来看。
+
+```bash
+cargo run -q --bin sealed
+```
+
+```text title="运行输出"
+没有批准：Running
+已批准 v2，每晚 650
+```
+
+想在外面绕过审核，编译器不答应：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/bad_forge.rs" lines="24-29"
+```
+
+```bash
+cargo check -q --bin bad_forge
+```
+
+```text title="运行输出（节选）"
+error[E0451]: field `draft` of struct `Approval` is private
+  --> src/bin/bad_forge.rs:28:42
+   |
+28 |         task = Task::Approved(Approval { draft });
+   |                                          ^^^^^ private field
+```
+
+于是拿到一个 `Approval`，就说明它走过审核，后面的函数不用再检查一遍。
+
+更进一步，可以给每个状态一个类型，迁移写成方法。方法按值接收 `self`，用过的旧状态不能再用：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/typestate.rs" lines="5-30"
+```
+
+`struct Running;` 是没有字段的结构体，叫**单元结构体**，写出名字 `Running` 就得到它的值，所以能直接调用 `Running.submit(…)`。结构体和枚举的变体一样有三种形状：没有数据、只按位置放数据（`struct Report(Draft);`，叫**元组结构体**，用 `.0`、`.1` 取）、带字段名。
+
+`Running` 上根本没有 `approve` 这个方法，提前批准连调用都写不出来：
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/bad_typestate.rs" lines="21-25"
+```
+
+```bash
+cargo check -q --bin bad_typestate
+```
+
+```text title="运行输出（节选）"
+error[E0599]: no method named `approve` found for struct `Running` in the current scope
+  --> src/bin/bad_typestate.rs:23:25
+   |
+ 5 | struct Running;
+   | -------------- method `approve` not found for this struct
+...
+23 |     let approved = task.approve();
+   |                         ^^^^^^^ method not found in `Running`
+```
+
+两种写法的取舍看状态是什么时候知道的。写代码时就知道顺序，例如先配置再启动，用每个状态一个类型。状态来自数据库或用户点击，编译时不知道是哪一种，还是要用枚举，再用私有字段守住关键的变体。本课的练习属于后一种，为了让判题能直接构造各种状态，没有把字段设为私有。
+
+### 枚举值占多大地方
+
+一个枚举变量随时可能换成另一个变体，所以它占的地方要装得下最大的那个，另加一个标记说明现在是哪一个。
+
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/enum_size.rs" lines="5-20"
+```
+
+```bash
+cargo run -q --bin enum_size
+```
+
+```text title="运行输出（64 位系统）"
+只有名字的枚举 1
+最大变体 1024 字节的枚举 1028
+把大块数据放进 Box 16
+--
+u32 4，Option<u32> 8
+Box<u32> 8
+Option<Box<u32>> 8
+&str 16，Option<&str> 16
+String 24，Option<String> 24
+```
+
+- `Outcome` 只有名字，1 字节的标记就够了。
+- `Task` 只要有一个变体带着 1024 字节的数组，每个值都占 1028 字节，连 `Running` 也一样。放进 `Vec` 或者移动时都按这个大小算。
+- `BoxedTask` 把大块数据放到堆上，枚举里只留一个指针，降到 16 字节。`Box` 的细节在 8.8。
+
+<Figure
+  name="stage-8/8-4-enums-pattern-matching/enum-layout"
+  caption="图 2　每个变体占同样大的地方，指针不会是 0 所以不用另加标记"
+  alt="三组格子。第一组 Task，每个值都是 4 字节标记加 1024 字节数据区，共 1028 字节：Running 的数据区空着，Awaiting 只用了版本和额度两格，Snapshot 用满 256 个 u32。第二组 Option<u32> 共 8 字节：None 是标记加空着的 4 字节，Some(650) 是标记加 650。第三组 Option<Box<u32>> 只有一个 8 字节的指针：None 存 0，Some 存堆上的地址，地址不会是 0。"
+/>
+
+后面几行里，`Option<u32>` 比 `u32` 多了标记，加上对齐变成 8 字节。`Option<Box<u32>>` 却和 `Box<u32>` 一样大：`Box` 里的地址不可能是 0，编译器就用 0 表示 `None`。`&str` 和 `String` 也有这样用不到的值。所以在 Rust 里用 `Option` 代替空指针没有额外开销。
+
 ## 动手写
 
 <Command step={1} title="开始练习" command="pnpm lesson start 8.4" />
 
-起始代码已经定义三种枚举、草稿结构和命令行演示。在仓库根目录运行命令进行判题。起始代码应通过 1 条，共 7 条。它会原样返回所有状态，所以已经满足终态拒绝后续事件的要求。只改 `workspace/8.4/src/lib.rs`。
+起始代码已经定义三种枚举、草稿结构和命令行演示。在仓库根目录运行命令进行判题。起始代码应通过 1 条，共 9 条。它会原样返回所有状态，所以已经满足终态拒绝后续事件的要求。只改 `workspace/8.4/src/lib.rs`。
 
 <Command step={2} title="判题" command="pnpm lesson test 8.4" />
 
@@ -114,7 +460,11 @@ pnpm lesson demo 8.4
 ```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step1/src/lib.rs" lines="49-58"
 ```
 
-现在只有「待开始 + 开始」会进入「核对中」。函数末尾把其余组合原样返回并报告时机不合法。运行 `pnpm lesson test 8.4`，应通过 3 条。用 `pnpm lesson demo 8.4 --mine` 能看到「开始」成功，第一幕剩余事件均未改变核对中的状态。
+现在只有「待开始 + 开始」会进入「核对中」。函数末尾把其余组合原样返回并报告时机不合法。`label` 里逐个写出五个状态，`transition` 末尾逐个写出四种事件，都不要用 `_` 兜底：判题会临时给两个枚举各加一个变体再编译，看编译器能不能提醒你补上。它还会改掉状态的显示名称和 `{:?}` 的文本，再走一遍全部迁移，所以规则要匹配变体，不要比较文字。用一串 `if let` 或 `matches!` 写规则也能通过，只是它们本来就不做穷尽检查，新增事件时没有提醒。
+
+有两种坏写法判题查不出来，自己留意。一种是先把状态和事件换成自己起的代号，再比较 `"q-start"` 这样的文字：代号拼错了照样编译，规则悄悄失效。另一种是在打日志的函数里列全四种事件，`transition` 的 `match` 却用 `_` 收尾：新增事件时编译器只提醒你补日志，迁移规则还是没人管。
+
+运行 `pnpm lesson test 8.4`，应通过 4 条。用 `pnpm lesson demo 8.4 --mine` 能看到「开始」成功，第一幕剩余事件均未改变核对中的状态。
 
 ### 第 2 步　提交草稿，批准待审版本
 
@@ -123,54 +473,91 @@ pnpm lesson demo 8.4
 ```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step2/src/lib.rs" lines="49-60"
 ```
 
-运行 `pnpm lesson test 8.4`，应通过 5 条。再运行 `pnpm lesson demo 8.4 --mine`，第一幕结束时应显示第 2 版、650 元/晚。第二幕提交草稿后进入待审核。此时驳回分支还没实现，任务会继续待审核，随后收到批准才进入已批准。第 3 步补上驳回分支后，任务会根据待审核时先收到的审核决定进入已批准或已驳回。
+运行 `pnpm lesson test 8.4`，应通过 6 条。再运行 `pnpm lesson demo 8.4 --mine`，第一幕结束时应显示第 2 版、650 元/晚。第二幕提交草稿后进入待审核。此时驳回分支还没实现，任务会继续待审核，随后收到批准才进入已批准。第 3 步补上驳回分支后，任务会根据待审核时先收到的审核决定进入已批准或已驳回。
 
 ### 第 3 步　驳回时同时保留草稿和原因
 
-完整替换 `transition`。新分支解构 `AwaitingReview` 和 `Reject`，把取出的草稿与原因都放入 `Rejected`。已批准和已驳回都只能走末尾分支，原样返回状态并报告时机不合法。
+完整替换 `transition`。新分支解构 `AwaitingReview` 和 `Reject`，把取出的草稿与原因都放入 `Rejected`。已批准和已驳回都只能走末尾分支，原样返回状态并报告时机不合法。`match` 拿到的是 `state` 和 `event` 本身，取出来的草稿和原因可以直接放进新状态，不需要 `clone`。
 
 ```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/steps/step3/src/lib.rs" lines="49-61"
 ```
 
-运行 `pnpm lesson test 8.4`，应通过 7 条。运行 `pnpm lesson demo 8.4 --mine`，第二幕最后一次「批准」应显示「时机不合法」，并接着打印第 1 版草稿和驳回原因。
+运行 `pnpm lesson test 8.4`，应通过 9 条。运行 `pnpm lesson demo 8.4 --mine`，第二幕最后一次「批准」应显示「时机不合法」，并接着打印第 1 版草稿和驳回原因。
 
 ## 常见错误
 
 ### 新增待审状态后，标签函数报 E0004
 
-这段小程序遗漏了 `AwaitingReview`，编译器能指出缺哪个分支。从仓库根目录运行下面的编译命令。
+这段小程序遗漏了 `AwaitingReview`，编译器能指出缺哪个分支。这一条和下一条的命令都在示例目录 `lessons/stage-8/8-4-enums-pattern-matching/examples` 运行。
 
-```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/non-exhaustive.rs" lines="1-14"
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/bad_non_exhaustive.rs" lines="1-14"
 ```
 
 ```bash
-rustc --edition 2024 -o /tmp/lesson-8-4-missing \
-  lessons/stage-8/8-4-enums-pattern-matching/examples/non-exhaustive.rs
+cargo check -q --bin bad_non_exhaustive
 ```
 
 ```text title="运行输出（节选）"
 error[E0004]: non-exhaustive patterns: `State::AwaitingReview` not covered
+ --> src/bin/bad_non_exhaustive.rs:7:11
+  |
+7 |     match state {
+  |           ^^^^^ pattern `State::AwaitingReview` not covered
+  |
+note: `State` defined here
+ --> src/bin/bad_non_exhaustive.rs:1:6
+  |
+1 | enum State {
+  |      ^^^^^
+2 |     Running,
+3 |     AwaitingReview,
+  |     -------------- not covered
+  = note: the matched value is of type `State`
+help: ensure that all possible cases are being handled by adding a match arm with a wildcard pattern or an explicit pattern as shown
+  |
+8 ~         State::Running => "核对中",
+9 ~         State::AwaitingReview => todo!(),
+  |
 ```
 
-给 `State::AwaitingReview` 加一个返回「待审核」的分支。用 `_` 兜底虽然也能编译，但以后添加新变体，编译器不会提醒给它起名字。
+主标注指着 `match` 后面的值，`note` 指回枚举定义里漏掉的那一行。`help` 用 `todo!()` 占位，运行到那里会停止程序，要换成真正的名称。
+
+给 `State::AwaitingReview` 加一个返回「待审核」的分支。用 `_` 兜底虽然也能编译，但以后添加新变体，编译器不会提醒给它起名字，「以后新增状态、事件或改显示名称时，规则不会悄悄出错」这条判题会失败。
 
 ### 打印过驳回原因，再借用原状态时报 E0382
 
 第一次解构按值取走了里面的 `String`。这时单独打印原因是合法的，接下来的 `&state` 却需要完整的状态，编译器因此报错。
 
-```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/moved-reason.rs" lines="1-13"
+```rust file="../../../../lessons/stage-8/8-4-enums-pattern-matching/examples/src/bin/bad_moved_reason.rs" lines="1-13"
 ```
 
 ```bash
-rustc --edition 2024 -o /tmp/lesson-8-4-move \
-  lessons/stage-8/8-4-enums-pattern-matching/examples/moved-reason.rs
+cargo check -q --bin bad_moved_reason
 ```
 
 ```text title="运行输出（节选）"
 error[E0382]: borrow of partially moved value: `state`
+  --> src/bin/bad_moved_reason.rs:11:38
+   |
+ 9 |     let State::Rejected { reason } = state;
+   |                           ------ value partially moved here
+10 |     println!("{reason}");
+11 |     let State::Rejected { reason } = &state;
+   |                                      ^^^^^^ value borrowed here after partial move
+   |
+   = note: partial move occurs because value has type `String`, which does not implement the `Copy` trait
+help: borrow this binding in the pattern to avoid moving the value
+   |
+ 9 |     let State::Rejected { ref reason } = state;
+   |                           +++
 ```
 
-把第一次解构右边改成 `&state`，两次绑定到的都将是借来的 `&String`。
+`partially moved` 是说只有一个字段被拿走，剩下的整体就不能再用了。改法有两种，选一种：
+
+- 把第一次解构右边改成 `&state`，两次绑定到的都将是借来的 `&String`。
+- 照 `help` 写 `ref reason`，在模式里注明借用，效果一样。
+
+两样一起写反而编译不过，报 `cannot explicitly borrow within an implicitly-borrowing pattern`。规则是：**被匹配的是引用时，取出来的名字自动就是引用**，不用再写 `ref`。`label` 里的 `match self`、展示时的 `if let … = &state`、守卫那一节的 `&u32` 都是这条规则。
 
 ### 还在核对中就批准成功
 
@@ -183,6 +570,10 @@ error[E0382]: borrow of partially moved value: `state`
 ### 已驳回的任务又回到核对中
 
 如果开始分支写成 `(_, Start)`，已驳回的任务也会变回 `Running`，丢掉草稿和原因。「终态拒绝后续事件，并完整保留终态中的数据」会失败。让 `Start` 只从 `Queued` 生效，终态便会原样返回。
+
+### 状态和金额都对，判题却说草稿被复制了一份
+
+把迁移写成 `match (&state, &event)`，取出来的都是借用。借来的草稿放不进新状态，只好写 `Approved(draft.clone())`。结果正确，可是每走一步就把库名、文档名和原因复制一遍，用完的旧状态随即丢掉。「迁移时把草稿和原因移进新状态，不复制其中的文本」会失败。`transition` 按值收到了旧状态，直接 `match (state, event)`，把取出来的草稿交出去。只有旧状态之后还要用时才需要复制。
 
 ## 自测题
 
@@ -234,17 +625,35 @@ error[E0382]: borrow of partially moved value: `state`
   explanation="最后一个分支虽然接住任意状态，但事件侧仍然只匹配四种已知事件。变体数量不影响元组匹配，新增 Cancel 后可以明确决定哪些状态允许取消，或明确拒绝。"
 />
 
+<Quiz
+  type="single"
+  question="match limit { None => A, Some(n) if n < 500 => B, Some(n) if n >= 500 => C } 会怎样？"
+  options={['正常编译，两个条件合起来覆盖了所有数字', '报 E0004，带守卫的分支不算进穷尽检查', '正常编译，但 n 等于 500 时没有分支执行', '报类型错误，守卫里不能使用刚取出来的 n']}
+  answer={2}
+  explanation="编译器不去证明两个条件合起来是否完整，所以提示 Some(_) 没有覆盖。把最后一个条件去掉就行。守卫里可以使用同一个模式刚绑定的变量。"
+/>
+
+<Quiz
+  type="single"
+  question="Approval 的字段 draft 没有写 pub。模块外面拿到 Task::Approved(approval) 后，下面哪一项做不到？"
+  options={['用 match 判断任务是不是已经批准', '调用 approval.draft() 查看批准的版本', '把这个任务交给另一个按值接收 Task 的函数', '用 Approval { draft } 把另一份草稿变成批准过的']}
+  answer={4}
+  explanation="字段私有只限制在模块外构造和直接访问字段，变体名仍然公开，所以可以匹配、移动，也可以调用公开的方法。构造会报 E0451。"
+/>
+
 ## 练习
 
-完成 `workspace/8.4/src/lib.rs` 里的 `label` 和 `transition`。判题会检查 7 条要求。
+完成 `workspace/8.4/src/lib.rs` 里的 `label` 和 `transition`。判题会检查 9 条要求。
 
 - 五种任务状态分别显示对应的中文名称
+- 以后新增状态、事件或改显示名称时，规则不会悄悄出错
 - 只有待开始的任务能进入核对中
 - 只有核对中的任务能提交草稿，待审核状态保留整份草稿
 - 只有待审核的任务能批准，且批准后保留原草稿
 - 只有待审核的任务能驳回，且驳回后保留原草稿和原因
 - 终态拒绝后续事件，并完整保留终态中的数据
 - 交错处理同名制度的不同库和版本时，各任务保留自己的来源和内容
+- 迁移时把草稿和原因移进新状态，不复制其中的文本
 
 <Command step={1} title="开始练习" command="pnpm lesson start 8.4" />
 
@@ -257,6 +666,9 @@ error[E0382]: borrow of partially moved value: `state`
 - 枚举让草稿和驳回原因跟着各自的状态走。
 - `match` 选中匹配分支并解构数据，穷尽检查覆盖输入，判题核对每一种允许或拒绝的行为。
 - 迁移时用所有权把原草稿交给新状态，展示时借用。同一条非法事件返回旧状态和 `InvalidTransition`。
+- 要比较条件用守卫，不匹配就离开用 `let … else`。带守卫的分支不算穷尽，模式里的名字是新变量。
+- 字段私有能保证某个状态只能经迁移函数得到。
+- 枚举按最大的变体占地方，`Option<Box<T>>` 和 `Box<T>` 一样大。
 
 ## 延伸阅读
 
@@ -264,3 +676,5 @@ error[E0382]: borrow of partially moved value: `state`
 - 匹配分支、绑定变体内部的值以及穷尽检查。[《Rust 程序设计语言》match 控制流](https://doc.rust-lang.org/book/ch06-02-match.html)
 - 只处理一种形状时如何使用 `if let`。[《Rust 程序设计语言》使用 if let 简洁控制流](https://doc.rust-lang.org/book/ch06-03-if-let.html)
 - 解构、绑定和忽略字段的精确定义。[Rust Reference · Patterns](https://doc.rust-lang.org/reference/patterns.html)
+- 哪些类型放进 `Option` 后大小不变。[Rust 标准库 · Option 的内存表示](https://doc.rust-lang.org/std/option/index.html#representation)
+- 不匹配就离开的写法和限制。[Rust Reference · let 语句](https://doc.rust-lang.org/reference/statements.html#let-statements)

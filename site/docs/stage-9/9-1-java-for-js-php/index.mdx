@@ -2,94 +2,1147 @@
 lesson: '9.1'
 language: java
 goals:
-  - 说清 javac、java、Maven 在编译和运行中的分工
-  - 写出带包名的不可变值对象并通过构造器校验输入
-  - 判断 Java 的 null、重载、集合和 JS/PHP 运行时差异
-  - 改写可复用的文本、金额和问候工具类
+  - 装好 JDK 21 和 Maven，说清 `java`、`javac`、`JAVA_HOME`、类路径各管什么
+  - 写出带包名的类，在命令行里编译、运行，看懂 `ClassNotFoundException` 是哪里没对上
+  - 判断一个变量里存的是值还是引用，什么时候用 `==`，什么时候用 `equals`
+  - 用类、记录、枚举和 `switch` 表达式改写一组 JavaScript 工具函数
+  - 说清 Java 里的空值从哪里来，用 `Optional`、构造器检查和 `Objects.equals` 挡住空指针
 prerequisites:
   - '0.2'
 ---
 
 ## 为什么需要
 
-Java 把源文件编译成字节码，再由 JVM 启动。`javac` 只负责编译，`java` 负责运行，Maven 按 POM 串起编译、测试和打包。练习把金额、文本和问候逻辑拆成 `com.example.basics` 包中的类。
+下面的函数数一个会话里有几条消息，JavaScript 里天天这样写：
+
+```js file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/original/tools.mjs" region="count"
+```
+
+照着改成 Java，`===` 换成 `==`，测试用的会话编号是 7，结果正确。上线后编号涨到 1001，同一段代码永远数出 0 条，没有报错，也没有警告。
+
+原因是 `==` 在 Java 里比较的是「是不是同一个对象」，而小于 128 的编号碰巧共用一个对象。Java 的语法看着和 JavaScript、PHP 很像，这样的差别却藏在每个角落：
+
+- 没有顶层函数，所有代码都写在类里。
+- 数字分成好几种，会静默溢出，两个整数相除还是整数。
+- 没有 `undefined`，对象类型的变量随时可能是 `null`。
+- 一个进程一直活着，同时处理很多请求，静态变量被所有请求共用。
+
+这一节先装好环境，再把这些差别逐个跑一遍，最后把一组处理会话消息的 JavaScript 工具函数改写成 Java。写出来的金额、角色、消息这几个类型，是第 9 阶段后面各课的起点，9.19 用 Java 写 Agent 服务时还会见到它们。
 
 ## 原理
 
-包名必须和 `src/main/java` 下的目录一致。`Money` 用 `private final long cents` 保存最小货币单位，构造器拒绝负数，`add` 返回新对象。Java 的 `null` 不会自动变成空文本，调用 `isBlank` 前要先处理它。Java 的方法重载按编译期参数类型选择，不能像 JavaScript 那样在运行时按参数个数自动切换。PHP 的 `null`、空字符串和弱类型转换规则也不能直接套到 Java 上。
+### 装好 JDK，看懂 JAVA_HOME
 
-Java 的 `String` 是不可变值，`trim()` 会返回新字符串。`capitalize(null)` 和 `greet(null)` 需要显式定义边界。金额用 `long` 分值避免浮点舍入误差，`add` 返回新对象才能保持原值不变。
+写 Java 要装的是 **JDK**，它包含编译器、标准库和运行程序的虚拟机 JVM。JDK 有很多家在发布，代码来自同一个 OpenJDK 项目，日常使用没有区别，选一个就行。课程用 21，它是长期支持版本（LTS）。从 [Adoptium](https://adoptium.net/temurin/releases/?version=21) 下载 21 的安装包，macOS 选 `.pkg`，Windows 选 `.msi`；Linux 用系统的包管理器装，命令见[安装说明](https://adoptium.net/installation/)。
 
-<Figure name="stage-9/9-1-java-for-js-php/9-1-java-for-js-php" caption="图 1　Java 源文件、编译器和 JVM 的边界" alt="Java 源码进入 javac，生成字节码，再由 java 启动 JVM 运行。" />
+还要装 Maven，它相当于 npm 加上构建脚本，按[官方说明](https://maven.apache.org/install.html)装最新的 3.x 版本。9.6 会讲它是怎么工作的，在那之前照着课文的命令运行就行。
+
+重新打开终端，在仓库根目录检查：
+
+```bash
+java -version
+javac -version
+mvn -version
+pnpm lesson doctor 9.1
+```
+
+```text title="运行输出（节选，版本号和路径以你的电脑为准）"
+openjdk version "21.0.13.1" 2026-11-17
+javac 21.0.13.1
+Apache Maven 3.10.3
+Java version: 21.0.13.1, vendor: Homebrew, runtime: /opt/homebrew/Cellar/openjdk@21/…/Contents/Home
+环境检查：9.1 给 JS / PHP 工程师的 Java
+  ✓ Java（JDK） 21.0.13
+  ✓ Maven 3.10.3
+```
+
+第一行和 `Java version` 那一行都要是 21。它们可能不一样，因为两个命令找 JDK 的办法不同：
+
+- `java`、`javac` 靠 `PATH` 找。macOS 稍有不同：`PATH` 里默认的 `/usr/bin/java` 只负责转发，它也看 `JAVA_HOME`，没设时用版本最新的那个 JDK。
+- `mvn` 先看环境变量 `JAVA_HOME`，它的值是 JDK 的安装目录；没设时才自己去找一个。
+
+电脑上装了两个 JDK 时，就会出现「`java -version` 是 21，`mvn` 却在用 27」。Homebrew 装的 Maven 就是这样，它自带依赖一个最新的 JDK。把 `JAVA_HOME` 指到 21 即可。先在当前终端里试，只影响这一个窗口：
+
+```bash
+# macOS
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+# Linux，换成你自己的目录
+export JAVA_HOME=/usr/lib/jvm/temurin-21-jdk
+```
+
+```powershell
+# Windows PowerShell，换成你自己的目录
+$env:JAVA_HOME = 'C:\Program Files\Eclipse Adoptium\jdk-21'
+```
+
+`mvn -version` 显示 21 之后，再把 `export` 那一行写进 `~/.zshrc` 或 `~/.bashrc`，Windows 在「系统环境变量」里新建。
+
+编辑器用 VS Code 时，装微软和红帽一起维护的 [Extension Pack for Java](https://code.visualstudio.com/docs/java/java-tutorial)，补全、报错、调试、跑测试都在里面。很多 Java 工程师用 IntelliJ IDEA，免费的功能够这个阶段用。两者都把带 `pom.xml` 的文件夹当成一个项目，打开时选 `workspace/9.1` 这一层，不要选整个课程仓库，否则它会把几十个练习一起导入。
+
+### 从源码到运行
+
+在课程仓库以外找一个临时目录，建一个 `hello-java`，把下面的内容存成 `Hello.java`：
+
+```bash
+mkdir hello-java
+cd hello-java
+```
+
+```java title="Hello.java" file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/hello/Hello.java"
+```
+
+和 `console.log('你好，世界')` 比，多出来的每个词都有用处：
+
+- **`class Hello`**：Java 没有顶层函数，也没有顶层语句，代码必须放在类里。不需要对象的函数写成 `static`，这时类只起到命名空间的作用。
+- **`public static void main(String[] args)`**：程序入口。虚拟机启动时还没有任何对象，所以它必须是 `static`；`void` 是没有返回值；`args` 是命令行参数，从第一个真正的参数开始，不像 `process.argv` 前面有两个占位。
+- **`System.out.println`**：输出一行。`System` 是类，`out` 是它的静态字段。
+
+先编译，再运行：
+
+```bash
+javac Hello.java
+java Hello
+java Hello 小明
+```
+
+```text title="运行输出"
+你好，世界
+你好，小明
+```
+
+`javac` 检查类型并生成 `Hello.class`，里面是**字节码**：一种给虚拟机看的指令，和操作系统无关，同一个 `.class` 在 macOS 上编译，拿到 Linux 上就能运行。`java` 后面写的是**类名**，不是文件名，写成 `java Hello.class` 会报找不到类。字节码可以用 `javap` 看：
+
+```bash
+javap -c Hello
+```
+
+```text title="运行输出（节选）"
+       8: goto          13
+      11: ldc           #7                  // String 世界
+      13: astore_1
+      14: getstatic     #9                  // Field java/lang/System.out:Ljava/io/PrintStream;
+      17: aload_1
+      18: invokedynamic #15,  0             // InvokeDynamic #0:makeConcatWithConstants:…
+      23: invokevirtual #19                 // Method java/io/PrintStream.println:…
+      26: return
+```
+
+现在不用读懂每一条。以后怀疑「编译器到底把我的代码变成了什么」时，用它看，9.2 讲泛型就会用到。
+
+虚拟机拿到字节码后先一条条解释执行，发现某段代码执行次数很多，再把它编译成机器码，这一步叫 JIT。Node 也是这个过程，差别只在前面：V8 直接读源码，在内存里生成自己的字节码。
+
+<Figure
+  name="stage-9/9-1-java-for-js-php/compile-run"
+  alt="两列对照图，分构建和运行两层。Java 一列：Hello.java 源码经过 javac 检查类型并编译，得到 Hello.class 字节码；运行时先做类加载，按类路径找到 Hello.class，再解释执行字节码，最后由 JIT 把执行次数多的代码编译成机器码。Node 一列：构建层只有 hello.mjs 源码，不用先编译；运行时 V8 解析源码，在内存里生成字节码，然后同样是解释执行、JIT 编译成机器码。"
+  caption="图 1　Java 把解析和类型检查提前到构建时，运行时只需要 .class"
+/>
+
+所以 Java 服务刚启动时比较慢，跑一阵才到最高速度，压测前要先预热。编译时生成的 `.class` 记着版本，用旧的 JVM 运行新 JDK 编译的类会报 `UnsupportedClassVersionError`，看到它就去对一下 `java -version`。
+
+只有一个文件时，两步可以合成一步。直接把文件名给 `java`，它在内存里编译后立刻运行，不留下 `.class`：
+
+```bash
+java Hello.java 小红
+```
+
+本节后面的示例都这样运行。Java 21 里这种方式只认一个文件，不会去找旁边的 `.java`，从 22 开始才支持多个文件。
+
+新一些的资料里 `main` 会短得多：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/broken/ShortMain.java"
+```
+
+它从 Java 25 开始才是[正式功能](https://openjdk.org/jeps/512)。Java 21 里是预览，直接运行会报 `unnamed classes are a preview feature and are disabled by default`。课程统一用完整写法；参数写成 `String... args` 也可以，两者一样。
+
+### 包、目录和类路径
+
+一个类写在一个文件里，类多了靠**包**分组。源码按包名放进对应的目录，包名全部小写，习惯用倒过来的域名开头，避免和别人的类重名。在 `hello-java` 里建目录 `com/mll/demo`，放两个文件：
+
+```java title="com/mll/demo/Greeter.java" file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/pkg/com/mll/demo/Greeter.java"
+```
+
+```java title="com/mll/demo/App.java" file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/pkg/com/mll/demo/App.java"
+```
+
+仍然在 `hello-java` 目录里编译，`-d out` 让编译结果放进 `out`，不和源码混在一起：
+
+```bash
+javac -d out com/mll/demo/App.java com/mll/demo/Greeter.java
+java -cp out com.mll.demo.App
+```
+
+```text title="运行输出"
+你好，小明
+PT1H30M
+```
+
+`-cp` 就是**类路径**（class path）：虚拟机去哪些目录里找类。它拿「类路径里的目录 + 包名换成的目录 + 类名.class」去找文件，这里就是 `out/com/mll/demo/App.class`。类路径可以有很多项，除了目录还可以是 `.jar`（打成一包的 `.class`），macOS、Linux 用冒号隔开，Windows 用分号。用了几十个依赖库时，这一串由 Maven 拼好。
+
+类路径不对，报的错只有几种：
+
+```bash
+java com.mll.demo.App
+java -cp out App
+java -cp out/com/mll/demo App
+```
+
+```text title="运行输出"
+Error: Could not find or load main class com.mll.demo.App
+Caused by: java.lang.ClassNotFoundException: com.mll.demo.App
+Error: Could not find or load main class App
+Caused by: java.lang.ClassNotFoundException: App
+Error: Could not find or load main class App
+Caused by: java.lang.NoClassDefFoundError: App (wrong name: com/mll/demo/App)
+```
+
+第一条没给类路径，默认只找当前目录。第二条的类名少了包名：类的全名是 `com.mll.demo.App`，任何时候都不能省。第三条直接指到了包里面，文件找到了，里面写的名字却对不上。类路径要停在包的**最上层目录的外面**。
+
+#### 源码放错目录会怎样
+
+上面说的是 `.class`：运行时按包名找目录，对不上就找不到，没有例外。源码的要求松一些。把两个文件原样放进一个和包名无关的目录：
+
+```bash
+mkdir misplaced
+cp com/mll/demo/*.java misplaced
+cd misplaced
+javac -d ../out-a App.java Greeter.java
+java -cp ../out-a com.mll.demo.App
+```
+
+```text title="运行输出"
+你好，小明
+PT1H30M
+```
+
+没有任何提示。文件是你一个个列给 `javac` 的，它不检查放在哪；有了 `-d`，生成的 `.class` 照样按包名放进 `out-a/com/mll/demo/`。少列一个文件，就要它自己找了：
+
+```bash
+javac -d ../out-b App.java
+```
+
+```text title="运行输出（节选）"
+App.java:7: error: cannot find symbol
+  symbol:   variable Greeter
+  location: class App
+```
+
+`Greeter.java` 就在旁边，`javac` 却只按包名去找 `com/mll/demo/Greeter.java`。起点是类路径，没写就是当前目录，也可以用 `-sourcepath` 另外指定。这几种情况放在一起：
+
+| 源码的情况 | 结果 |
+| --- | --- |
+| 目录不对，文件全部列出，有 `-d` | 编译成功，`.class` 按包名放好 |
+| 目录不对，靠 `javac` 自己找 | `cannot find symbol` |
+| 按包名找到了文件，里面的 `package` 不同 | `cannot access Greeter`、`bad source file` |
+| 目录不对，没写 `-d` | 编译成功，`.class` 落在源码旁边，运行时找不到 |
+| `public` 类和文件名不同 | 总是报错：`should be declared in a file named …` |
+
+Maven 约定源码放在 `src/main/java/` 加包名换成的目录。它编译时会列出下面的全部文件，所以放错了也能通过，`target/classes` 里的 `.class` 仍按包名放。别指望构建替你发现放错的文件：照约定放，编译器、IDE 和同事才找得到。做完用 `cd ..` 回到 `hello-java`。
+
+和 ES 模块对照：
+
+| | JavaScript | Java |
+| --- | --- | --- |
+| 模块的单位 | 一个文件 | 一个类 |
+| 导入 | 按文件路径，会执行那个文件，可以改名 | 按类的全名，不执行代码 |
+| 不用导入就能用 | 全局对象 | 同包的类和 `java.lang` 包 |
+| 导出 | `export` | `public`，不写就只有同包能用 |
+
+一个文件里最多一个 `public` 类，文件名必须和它相同。`java.lang` 包里有 `String`、`Math`、`System`，所以它们从来不用导入。导入也不能像 `import { a as b }` 那样改名，两个类重名时，其中一个要写全名。
+
+PHP 的命名空间加 PSR-4 自动加载和这一套很接近：都是把全名换成路径去找文件。`Greeter.prefix()` 没写 `public`，同包的 `App` 可以调用它，换一个包就编译不过：
+
+```text title="在别的包里调用 Greeter.prefix() 的编译错误"
+error: prefix() is not public in Greeter; cannot be accessed from outside package
+```
+
+### 基本类型：数字分好几种
+
+后面的示例都在课程仓库里，每个文件单独运行。`hello-java` 用完可以删掉，回到课程仓库的根目录，进入示例目录：
+
+```bash
+cd lessons/stage-9/9-1-java-for-js-php/examples
+java Numbers.java
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Numbers.java" region="declare"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Numbers.java" region="integer"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Numbers.java" region="decimal"
+```
+
+```text title="运行输出"
+① 声明
+1200 3000000000 0.5 false 语
+没赋值的字段：count = 0，title = null
+② 整数
+7 / 2 = 3，-7 / 2 = -3，-7 % 2 = -1
+7 / 2.0 = 3.5
+max + 1 = -2147483648
+(int) total = -1294967296
+Math.addExact：integer overflow
+③ 小数
+0.1 + 0.2 = 0.30000000000000004
+BigDecimal：0.3
+new BigDecimal(0.1) = 0.1000000000000000055511151231257827021181583404541015625
+```
+
+类型写在名字前面，和 TypeScript 相反。Java 有 8 种**基本类型**，其余全是对象：
+
+| 类型 | 大小 | 什么时候用 |
+| --- | --- | --- |
+| `int` | 32 位，最大约 21 亿 | 数量、下标，写数字默认就是它 |
+| `long` | 64 位 | 编号、毫秒时间戳、金额的分；数字后面加 `L` |
+| `double` | 64 位浮点 | 就是 JS 的 `number` |
+| `boolean` | | 只有 `true`、`false` |
+| `char` | 16 位 | 一个 UTF-16 单元，写在单引号里 |
+| `byte`、`short`、`float` | 8、16、32 位 | 读写二进制、省内存时才用 |
+
+**溢出不报错。** `int` 加过头会变成负数，和 Rust 的 release 构建一样。JS 的 `number` 到 2^53 才开始丢精度，也不会突然变号，所以这是最不容易想到的一种错。计算结果可能很大时用 `long`，或者用 `Math.addExact`、`Math.multiplyExact`，溢出时抛出异常。
+
+**整数相除还是整数**，向零取整。要小数就让其中一个是 `double`。
+
+**钱不用 `double`。** 可以用 `long` 存分，或者用 `BigDecimal`。`BigDecimal` 从字符串创建，或者用 `BigDecimal.valueOf(0.1)`，不要写 `new BigDecimal(0.1)`：它会把 `double` 里已经存在的误差原样带进来。
+
+字段不赋值有默认值：数字是 0，布尔是 `false`，对象是 `null`。方法里的局部变量没有默认值，没赋值就读，编译不过：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/broken/Unassigned.java" region="code"
+```
+
+```text title="java broken/Unassigned.java 的输出（节选）"
+broken/Unassigned.java:8: error: variable total might not have been initialized
+```
+
+编译器按每条分支检查，有一条路没赋值就不放行。JS 里得到的是 `undefined`，要到用的时候才发现。
+
+类型转换分两个方向。小的放进大的自动进行，`int` 可以直接赋给 `long`。反过来可能丢数据，编译器要你明确写出 `(int) total`，写了就照做，丢了也不报错：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/broken/Narrow.java" region="code"
+```
+
+```text title="java broken/Narrow.java 的输出（节选）"
+broken/Narrow.java:5: error: incompatible types: possible lossy conversion from long to int
+        int count = total;
+                    ^
+broken/Narrow.java:6: error: incompatible types: int cannot be converted to boolean
+        if (count) {
+            ^
+broken/Narrow.java:10: error: incompatible types: int cannot be converted to String
+        text = 42;
+               ^
+```
+
+第二条说明 `if` 里只能放 `boolean`，没有「非零为真」「空字符串为假」。第三条说明变量的类型一旦定下就不会变，TypeScript 也这样，区别是 Java 没有 `any` 可以绕过去。
+
+### 包装类型和装箱：== 时对时错
+
+基本类型不是对象，不能是 `null`，也不能放进集合。需要这两点时，用对应的**包装类型**：`int` 对应 `Integer`，`long` 对应 `Long`，其余是首字母大写的全名。两者之间由编译器自动转换，`int` 变 `Integer` 叫装箱，反过来叫拆箱。
+
+方便的代价是「为什么需要」里的那个错误：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Boxing.java" region="cache"
+```
+
+```text title="java Boxing.java 的输出（第一段）"
+① 用 == 比较两个 Integer
+127 == 127：true
+128 == 128：false
+equals：true
+```
+
+<Figure
+  name="stage-9/9-1-java-for-js-php/integer-cache"
+  alt="引用关系图。左边四个变量，右边是对象。Integer a = 127 和 Integer b = 127 的箭头都指向 Integer 缓存里的同一个 127，缓存覆盖 -128 到 127，每个数只有一个对象。Integer c = 128 和 Integer d = 128 各自指向一个新建的 Integer 128 对象。下方说明：== 比较箭头指向的是不是同一个对象，所以 a == b 是 true，c == d 是 false，比较值要用 equals。"
+  caption="图 2　-128 到 127 的装箱结果是缓存好的，超出范围每次新建"
+/>
+
+装箱调用的是 `Integer.valueOf`，它保证 -128 到 127 之间返回缓存里的同一个对象，超出范围一般就新建。`==` 对两个对象只看是不是同一个，于是测试数据小的时候总是对的。**包装类型一律用 `equals` 比较。**
+
+`equals` 也有自己的规矩，类型不同直接是 `false`：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Boxing.java" region="mixed"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Boxing.java" region="unbox"
+```
+
+```text title="java Boxing.java 的输出（后两段）"
+② 类型不同
+id == 1：true
+id.equals(1)：false
+id.equals(1L)：true
+③ 拆箱遇到 null
+Exception in thread "main" java.lang.NullPointerException: Cannot invoke "java.lang.Integer.intValue()" because "<local6>" is null
+	at Boxing.main(Boxing.java:25)
+```
+
+`id == 1` 的一边是基本类型，`Long` 会先拆箱，比较的是数值，所以是 `true`。`id.equals(1)` 把 `1` 装箱成 `Integer`，和 `Long` 不是一类，永远是 `false`，编译器也不提醒。
+
+第三段是另一个常见的崩溃：把 `null` 赋给 `int`，看着只是赋值，其实编译器插入了一次 `intValue()` 调用。`<local6>` 本来应该是变量名 `limit`，直接用 `java 文件名` 运行时编译器没有带上变量名，用 Maven 编译就能看到。
+
+选哪个很简单：**默认用基本类型，只有「可能没有值」或者要放进集合时才用包装类型。**
+
+### 引用：变量里存的是什么
+
+对象类型的变量存的是**引用**，可以理解成指向对象的箭头。这一点和 JS 完全一样。看一段代码，先猜输出：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/References.java" region="rename"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/References.java" region="call"
+```
+
+```text title="java References.java 的输出（第一段）"
+① 传给方法
+first.title = 改过的标题
+second.title = 改过的标题
+count = 1
+```
+
+<Figure
+  name="stage-9/9-1-java-for-js-php/stack-heap"
+  alt="内存图，左边是栈，右边是堆，画的是 rename 快要返回的那一刻。栈上 main 有三个变量：count = 1，first 和 second 两个引用都指向堆上标题为「改过的标题」的 Session。栈上 rename 有两个变量：session 引用，后来换了指向，指向堆上另一个标题为「再改一次」的 Session；count = 99，是自己的副本。"
+  caption="图 3　参数是一份拷贝：基本类型拷贝值，对象类型拷贝箭头"
+/>
+
+每次方法调用在**栈**上占一块，存这次调用的局部变量，方法返回就没了。`new` 出来的对象在**堆**上，没有引用指向它之后由垃圾回收处理。调用 `rename(first, count)` 时，两个参数都是拷贝：`count` 拷贝的是数字，`session` 拷贝的是箭头。
+
+- 顺着箭头改对象的字段，`first` 看得见，因为是同一个对象。
+- 让 `session` 指向新对象，只改了自己的那份箭头，`first` 不受影响。
+
+`==` 比较的就是箭头：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/References.java" region="compare"
+```
+
+```text title="java References.java 的输出（第二段）"
+② == 和 equals
+first == second：true
+first == third：false
+first.equals(third)：false
+```
+
+`first` 和 `third` 内容一样，`equals` 仍然是 `false`。每个类都从 `Object` 继承了一个 `equals`，默认实现就是 `==`。想让它按内容比较，要自己写，或者用后面讲的记录。
+
+数组也是对象：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/References.java" region="array"
+```
+
+```text title="java References.java 的输出（第三段，[I@ 后面的数每次不同）"
+③ 数组
+alias：[0, 800, 300]
+copy：[1200, 800, 300]
+copy.equals(same)：false
+Arrays.equals(copy, same)：true
+直接打印 copy：[I@4fe767f3
+Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index 3 out of bounds for length 3
+	at References.main(References.java:54)
+```
+
+- 数组**长度固定**，创建后不能 `push`。会增长的列表用 `ArrayList`，9.3 讲。`new int[3]` 创建三个元素，都是 0；对象数组的元素都是 `null`。
+- 赋值不会复制，要一份独立的用 `clone()`。写过 PHP 的要当心：PHP 的数组[赋值就是复制](https://www.php.net/manual/zh/language.types.array.php)，Java 和 JS 不是。
+- 越界直接抛异常，不返回 `undefined`。
+- 比较内容、打印内容都要用 `Arrays` 里的静态方法，数组自己的 `equals` 和 `toString` 还是 `Object` 的那一份。
+
+### 字符串：不可变的对象
+
+字符串是对象，所以 `==` 的问题它也有：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Strings.java" region="compare"
+```
+
+```text title="java Strings.java 的输出（第一段）"
+① 比较
+a == b：true
+a == c：false
+a.equals(c)：true
+"报0" == d：false，equals：true
+```
+
+源码里写着的字符串叫字面量，相同的字面量在**常量池**里只有一份，所以 `a == b` 是 `true`。运行时拼出来、读进来的字符串每次都是新对象。和 `Integer` 的缓存一样，这让 `==` 在小例子里看起来能用。规则也一样：**字符串用 `equals` 比较**，不分大小写用 `equalsIgnoreCase`。
+
+可能是 `null` 的变量放在括号里：`"user".equals(role)` 在 `role` 是 `null` 时得到 `false`，`role.equals("user")` 会崩溃。
+
+字符串和 JS 一样不可变，所有「修改」的方法都返回新的，忘了接住返回值就等于没调用：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Strings.java" region="immutable"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Strings.java" region="length"
+```
+
+```text title="java Strings.java 的输出（第二、三段）"
+② 不可变
+[  差旅标准  ]
+[差旅标准]
+③ 长度
+length() = 4
+codePointCount = 3
+substring(0, 3) = 好的?
+```
+
+长度的问题也和 JS 相同：两边都按 UTF-16 计数，一个 emoji 占两个 `char`，`substring` 会把它切成半个，显示成问号。JS 用 `[...text]` 按字符拆开，Java 用名字里带 `codePoint` 的方法：`codePointCount` 数字符，`offsetByCodePoints` 算出第几个字符在什么下标。
+
+剩下三个日常要用的：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Strings.java" region="block"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Strings.java" region="builder"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Strings.java" region="locale"
+```
+
+```text title="java Strings.java 的输出（后三段）"
+④ 文本块
+{
+  "role": "user",
+  "content": "你好"
+}
+⑤ StringBuilder
+第 1 条
+第 2 条
+第 3 条
+⑥ 大小写跟着系统语言走
+toLowerCase()：tıtle
+toLowerCase(Locale.ROOT)：title
+```
+
+**文本块**用三个双引号，会去掉每行共同的缩进。它没有 `${}` 插值，用 `formatted` 填占位符：`%s` 是任何值，`%d` 是整数，`%02d` 是补零到两位。
+
+**`StringBuilder`** 用来在循环里拼字符串。`text += "x"` 每次都要新建一个字符串，把前面的内容再复制一遍，次数翻倍，时间不止翻倍：
+
+```text title="java ConcatCost.java 的输出（数字取决于机器）"
+20000 次：+= 用了 17 ms，StringBuilder 用了 0 ms，长度 20000 / 20000
+40000 次：+= 用了 50 ms，StringBuilder 用了 0 ms，长度 40000 / 40000
+80000 次：+= 用了 161 ms，StringBuilder 用了 0 ms，长度 80000 / 80000
+```
+
+不在循环里时，直接用 `+` 就好，编译器会处理成一次拼接。
+
+**大小写转换跟着系统语言走**，这点和 JS 不同。JS 的 `toLowerCase` 不看系统设置，Java 不带参数的版本看。土耳其语里 `I` 的小写是没有点的 `ı`，服务部署到语言设置不同的机器上，`"TITLE"` 就变成了 `"tıtle"`。给程序用的字符串（文件名、协议字段、枚举名）一律传 `Locale.ROOT`。
+
+### 控制流、var 和 switch
+
+`if`、`while`、`for`、`break`、`continue` 和 JS 一样。遍历数组用冒号，相当于 `for…of`：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Flow.java" region="loops"
+```
+
+`var` 让编译器推断局部变量的类型：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Flow.java" region="inferred"
+```
+
+它和 JS 的 `var` 没有关系，类型在编译时就定死，更像 TypeScript 的 `let` 不写类型。只能用在有初始值的局部变量上，字段、参数、返回值都要写明类型：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/broken/Inferred.java" region="code"
+```
+
+```text title="java broken/Inferred.java 的输出（节选）"
+broken/Inferred.java:5: error: incompatible types: String cannot be converted to int
+        count = "三";
+                ^
+broken/Inferred.java:6: error: cannot infer type for local variable limit
+        var limit = null;
+            ^
+```
+
+右边一眼看得出类型时用 `var`，看不出时写明类型。`final` 加在变量前面，表示只能赋值一次，相当于 `const`。
+
+`switch` 有新旧两种写法：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Flow.java" region="old-switch"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Flow.java" region="new-switch"
+```
+
+```text title="java Flow.java 的输出"
+0=user 1=assistant 2=tool 
+user tool 
+5
+排队中
+运行中
+排队中
+```
+
+第一种和 JS 一样要写 `break`，漏了一个，`queued` 就把「运行中」也打印了出来。第二种用箭头，每个分支互不影响，还能作为**表达式**直接得到一个值；分支里要写多条语句时，用花括号，最后用 `yield` 给出值。它要求覆盖所有可能，这里是字符串，所以必须有 `default`。新代码用第二种。
+
+### 类：字段、构造器和访问范围
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Classes.java" region="session"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Classes.java" region="use"
+```
+
+```text title="java Classes.java 的输出"
+s1「差旅」0 条
+s2「报销」0 条
+一共创建了 2 个
+```
+
+和 JS 的 `class` 对照着看：
+
+- **字段必须先声明**，带类型。不能在外面给对象加一个新属性。
+- **构造器和类同名**，没有返回类型。可以写好几个，参数不同就行，这叫重载。`this(id, "新会话")` 调用另一个构造器，用来补默认值，因为 Java 没有默认参数。一个都不写时，编译器送一个没有参数的；只要自己写了，送的那个就没有了。
+- **`this` 不会丢。** 它总是指当前对象，不存在 JS 里「把方法取出来单独调用」的问题。没有重名时可以省略，直接写 `title`。
+- **`static`** 的成员属于类，只有一份，用 `Session.created()` 访问。上面 `Classes` 里的 `static class Session` 写在另一个类里面，只是为了一个文件能放下整个示例。
+- **`final`** 字段在构造器里赋值后不能再变。加在方法上表示子类不能改写，加在类上表示不能被继承。它只管箭头，不管箭头指向的内容，和 `const` 一样。
+- **`@Override`** 告诉编译器「我在改写从上面继承来的方法」，写错名字会编译不过。`toString` 继承自 `Object`，`println` 和字符串拼接会自动调用它。
+
+访问范围有四级，写在成员前面：
+
+| 写法 | 谁能访问 |
+| --- | --- |
+| `private` | 只有这个类 |
+| 什么都不写 | 同一个包 |
+| `protected` | 同一个包，加上别处的子类 |
+| `public` | 所有地方 |
+
+字段一律 `private`，需要给外面看的写方法。下面四处都编译不过：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/broken/Access.java"
+```
+
+```text title="java broken/Access.java 的输出（节选）"
+broken/Access.java:9: error: cannot assign a value to final variable id
+broken/Access.java:15: error: constructor Session in class Session cannot be applied to given types;
+  required: String
+  found:    no arguments
+broken/Access.java:16: error: id has private access in Session
+broken/Access.java:17: error: cannot find symbol
+  symbol:   variable owner
+```
+
+最后一条的 `cannot find symbol` 是 Java 里最常见的编译错误，意思是「没见过这个名字」：拼错了、忘了导入，或者它真的不存在。
+
+### 记录和枚举
+
+只装数据的类，用**记录**（record）一行就够：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Data.java" region="record"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Data.java" region="use-record"
+```
+
+```text title="java Data.java 的输出（第一段）"
+① 记录
+Usage[model=claude, tokens=1200]
+a.model() = claude，a.expensive() = true
+a == b：false，a.equals(b)：true
+```
+
+括号里的两项叫组件。编译器据此生成 `private final` 字段、构造器、同名的读取方法、按内容比较的 `equals` 和 `hashCode`、能看的 `toString`。读取是 `a.model()`，不是 `a.model`，也没有 `getModel()`。
+
+`Usage { … }` 这种没有参数列表的写法叫**紧凑构造器**，在字段赋值之前执行，适合检查参数、补默认值。记录创建后不能再改，要改一项就新建一个；Java 没有 `{...a, tokens: 5}`。
+
+**枚举**是一组固定的对象，每个常量就是一个实例，可以带字段和方法：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Data.java" region="enum"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Data.java" region="use-enum"
+```
+
+```text title="java Data.java 的输出（第二段）"
+② 枚举
+RUNNING 进行中 false
+[QUEUED, RUNNING, COMPLETED]
+status == Status.RUNNING：true
+Exception in thread "main" java.lang.IllegalArgumentException: No enum constant Data.Status.running
+```
+
+它比 TypeScript 的 `'queued' | 'running'` 严格：字符串变不成枚举，必须经过 `valueOf`，对不上就抛异常，大小写也算。每个常量只有一个对象，所以枚举可以放心用 `==`。
+
+### 接口和抽象类
+
+接口只说「能做什么」：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Tools.java" region="interface"
+```
+
+抽象类还能带状态和写好一半的流程，但不能直接 `new`：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Tools.java" region="abstract"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Tools.java" region="implement"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Tools.java" region="use"
+```
+
+```text title="java Tools.java 的输出"
+工具 reverse
+[第 1 次] cba
+[第 2 次] 旅差
+```
+
+`Reverse` 没有写 `describe` 和 `run`：前者是接口里的 `default` 方法，有现成的实现；后者来自抽象类，它记完次数再调用子类的 `execute`。
+
+一个类只能 `extends` 一个父类，但可以 `implements` 很多个接口。所以先写接口，几个实现确实有共同的状态或流程时，再加一个抽象类。
+
+和 TypeScript 最大的不同是**实现接口必须明说**。一个类恰好有 `name` 和 `run` 两个方法，没写 `implements Tool`，就不能当 `Tool` 用。9.2 会从这里开始，讲类型之间到底怎么才算兼容，方法被改写后调用的是哪一个。
+
+### 模式匹配：检查类型，顺手取出来
+
+变量类型是 `Object` 或某个接口时，常常要先问「你到底是什么」：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Patterns.java" region="instance"
+```
+
+`value instanceof String text` 检查类型，成立时把它当作 `String` 放进新变量 `text`。TypeScript 靠 `typeof` 让同一个变量收窄，Java 的变量类型不会变，所以要给一个新名字。旧代码里常见先 `instanceof`、再强制转换 `(String) value`，效果相同，多写一遍类型而已。`null instanceof 任何类型` 都是 `false`，不用单独判断。
+
+`switch` 也支持类型，还能加条件：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Patterns.java" region="switch"
+```
+
+```text title="java Patterns.java 的输出"
+2 0 0
+没有值
+负数 -3
+整数 42
+文字，2 个字符
+数组，2 个数
+其他：java.lang.Double
+```
+
+从上到下，第一个匹配的生效，`when` 后面是附加条件。没有写 `case null` 时，传入 `null` 会直接抛 `NullPointerException`，不会走到 `default`。
+
+### null：最常见的崩溃
+
+对象类型的变量都可以是 `null`，类型上看不出来。TypeScript 开了 `strictNullChecks` 会拦住 `user.email.length`，Java 编译器不拦：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Nulls.java" region="npe"
+```
+
+```text title="java Nulls.java 的输出（第三段）"
+③ 空指针
+Exception in thread "main" java.lang.NullPointerException: Cannot invoke "Nulls$User.email()" because the return value of "Nulls$Run.owner()" is null
+	at Nulls.main(Nulls.java:43)
+```
+
+消息从中间读：`because` 后面说的是**谁是 null**，这里是 `run.owner()` 的返回值；前面说的是当时想对它做什么。`Nulls$User` 是写在 `Nulls` 里面的类 `User`。
+
+应对办法有三种，按位置选：
+
+**一、不该是空的，在入口就检查。** `Objects.requireNonNull(值, "说明")` 遇到 `null` 立刻抛出异常。写在构造器里，错误发生在「谁创建了坏数据」的地方，不用等到几个方法之后才崩。
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Nulls.java" region="require"
+```
+
+**二、可能没有结果的方法，返回 `Optional`。** 它是一个最多装一个值的盒子，调用方不打开盒子就拿不到值，忘不掉「没有」这种情况。Rust 的 `Option` 是同一个想法。
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Nulls.java" region="find"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/Nulls.java" region="optional"
+```
+
+```text title="java Nulls.java 的输出（前两段）"
+① Optional
+ming@example.com
+没有邮箱
+没有邮箱
+② 早一点报错
+小红没有填邮箱
+```
+
+`map` 只在有值时执行，小红的 `email` 是 `null`，`map` 之后自动变成空的，所以这串调用相当于 JS 的 `find(users, name)?.email ?? '没有邮箱'`。`User::email` 是方法引用，等于 `user -> user.email()`，9.4 细讲。`Optional` 只用在返回值上，字段和参数不用它。返回 `Optional` 的方法绝不能返回 `null`，那样调用方以为安全，反而崩得更意外。
+
+**三、比较两个都可能是空的值，用 `Objects.equals(a, b)`。** 两个都是 `null` 算相等，只有一个是 `null` 算不等，不会崩溃。
+
+### 一个进程，很多请求
+
+最后一处差别不在语法里，在程序怎么运行上。下面启动一个小服务，连续请求三次：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/StaticServer.java" region="handler"
+```
+
+```text title="java StaticServer.java 的输出"
+第 1 次请求：local=1 visits=1 线程=pool-1-thread-1
+第 2 次请求：local=1 visits=2 线程=pool-1-thread-2
+第 3 次请求：local=1 visits=3 线程=pool-1-thread-1
+```
+
+`visits` 是静态字段，三次请求共用一份，而且处理它们的是两个不同的线程。
+
+| | PHP（FPM） | Node | Java |
+| --- | --- | --- | --- |
+| 静态变量、全局变量 | 请求结束就清空 | 所有请求共用 | 所有请求共用 |
+| 同一时刻执行你的代码 | 每个进程一个请求 | 只有一个请求 | 很多线程同时执行 |
+| 同步读文件、查数据库 | 只卡住自己 | 卡住所有请求 | 只卡住这个线程 |
+
+从 PHP 过来的人容易把「这次请求的用户」存进静态字段，结果被别的请求读到。从 Node 过来的人知道会共用，但习惯了 `visits++` 不会被打断，在 Java 里两个线程同时执行它就会丢数。怎么保护是 9.9 的内容，在那之前记住一条：**请求里的数据放在局部变量和参数里，不放进静态字段。** 从对象创建后就不再变的角度看，记录和 `final` 字段正好能放心共用。
 
 ## 动手写
 
-先在仓库根目录运行 `pnpm lesson start 9.1`，然后修改 `workspace/9.1/src/main/java/com/example/basics/` 下的三个文件。每一步完成后进入 `workspace/9.1/` 执行 `mvn -q test`，再从仓库根目录执行 `pnpm lesson test 9.1`。判题条数以 9 条为满分。
+回到仓库根目录，把起始代码复制到 `workspace/9.1`：
 
-### 第 1 步　完成 Money 的值对象
+<Command step={1} title="开始练习" command="pnpm lesson start 9.1" />
 
-在 `Money` 构造器保存 `cents`，让 `cents()` 返回字段，并在 `add(Money other)` 中用两个对象的分值创建新 `Money`。完成后应通过 2 / 9 条。
-
-```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step1/src/main/java/com/example/basics/Money.java" lines="1-10"
+```text title="workspace/9.1"
+pom.xml                                       Maven 的配置，不用改
+src/main/java/com/mll/transcript/
+  Main.java                                   试用这组工具，不用改
+  TextTools.java                              第 1 步
+  Money.java                                  第 2 步
+  Role.java、Message.java                     第 3 步
+  Transcript.java                             第 4 步
+src/test/java/com/mll/transcript/
+  TranscriptTest.java                         你自己的测试
 ```
 
-### 第 2 步　处理构造器和文本边界
+这是 Maven 的固定目录：`src/main/java` 是源码，`src/test/java` 是测试，再往下才是包。在练习目录里编译并运行：
 
-在 `Money(long cents)` 中对负数抛出 `IllegalArgumentException`，在 `TextTools.capitalize` 处理 `null`、空串和首字符。完成后应通过 5 / 9 条。
-
-```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step2/src/main/java/com/example/basics/Money.java" lines="1-10"
+```bash
+cd workspace/9.1
+mvn -q compile
+java -cp target/classes com.mll.transcript.Main
 ```
 
-```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step2/src/main/java/com/example/basics/TextTools.java" lines="1-10"
+```text title="运行输出（起始代码）"
+短名：
+
+会话 1001 有 0 条消息
+Role.parse(" User ")：Optional.empty
 ```
 
-### 第 3 步　完成问候并运行全部判题
+`mvn compile` 做的事就是前面手动执行的 `javac`，结果放在 `target/classes`，所以类路径写它。`-q` 去掉过程日志。第一次运行 Maven 会下载插件，要等一会儿。
 
-在 `TextTools.slug` 去掉两端空白并把空白和斜杠变为连字符。在 `Greeter.greet` 先用 `name == null || name.isBlank()` 选择 `friend`，否则使用 `trim()` 后的名字，返回 `Hello, ...!`。完成后应通过 9 / 9 条。
+要改写的 JavaScript 版本在 `lessons/stage-9/9-1-java-for-js-php/examples/original/tools.mjs`，下面每一步先看原来的代码，再写 Java。
 
-```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step3/src/main/java/com/example/basics/Greeter.java" lines="1-8"
+### 先跑一次测试
+
+起始代码带了一个测试：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/starter/src/test/java/com/mll/transcript/TranscriptTest.java"
+```
+
+`@Test` 标在方法上，表示这是一条测试，框架叫 JUnit。`assertEquals` 的顺序是**期望值在前**，和 `expect(实际).toBe(期望)` 相反，写反了报错信息会误导人。`import static` 导入的是静态方法，之后不用写类名。`assertNotEquals`、`assertThrows` 和 `Optional` 后面几步会用到，没用上的导入在 Java 里不算错。
+
+在练习目录执行：
+
+```bash
+mvn -q test
+```
+
+```text title="运行输出（节选）"
+[ERROR] Failures: 
+[ERROR]   TranscriptTest.slugJoinsWordsWithHyphen:14 expected: <travel-policy> but was: <>
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0
+```
+
+`:14` 是测试文件的行号。全部通过时 `mvn -q test` 什么都不输出。判题用的是另一份测试，在仓库根目录运行 `pnpm lesson test 9.1`，你怎么改自己的测试都不影响它。下面每一步先加测试、看它失败，再写实现。
+
+### 第 1 步：TextTools，处理文字
+
+原来的 JavaScript：
+
+```js file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/original/tools.mjs" region="text"
+```
+
+在 `TranscriptTest` 的最后一个 `}` 前面加一条测试：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step1/src/test/java/com/mll/transcript/TranscriptTest.java" region="test-preview"
+```
+
+```text title="mvn -q test 的输出（节选）"
+[ERROR]   TranscriptTest.previewKeepsEmojiWhole:19 expected: <好的👍…> but was: <>
+```
+
+打开 `TextTools.java`，在 `package` 那一行下面加上导入：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step1/src/main/java/com/mll/transcript/TextTools.java" lines="3-3"
+```
+
+替换 `slug` 和 `preview`：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step1/src/main/java/com/mll/transcript/TextTools.java" region="slug"
+```
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step1/src/main/java/com/mll/transcript/TextTools.java" region="preview"
+```
+
+- 正则写在普通字符串里，没有 `/…/`，所以反斜杠要写两个。`\p{L}` 是任何语言的字母，`\p{N}` 是数字，汉字因此保留下来。
+- `replaceAll` 的第一个参数是正则；另有一个 `replace`，按原文替换，也是替换全部，名字容易混。
+- Java 的 `\s` 默认只认 ASCII 空白，JS 的 `\s` 还包括全角空格。前面加 `(?U)` 让它按 Unicode 判断，结果才和原来的 JS 一样。
+- `strip` 去掉两边的空白，包括全角空格；老代码里的 `trim` 只认 ASCII 空白。
+- 截断时先用 `offsetByCodePoints` 算出第 `max` 个字符的下标，再 `substring`，不会切坏 emoji。
+- `private TextTools() {}` 是起始代码里就有的，私有构造器让别人不能 `new` 它：只有静态方法的类，创建对象没有意义。
+
+`mvn -q test` 通过后，回到仓库根目录运行 `pnpm lesson test 9.1`，9 条要求中应满足 2 条。
+
+### 第 2 步：Money，自己写一个值对象
+
+原来的金额只是一个数字：
+
+```js file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/original/tools.mjs" region="money"
+```
+
+`formatMoney(messageCount)` 也能运行，得到一个看起来正常的金额。Java 里给它一个自己的类型，编译器就不会让两种数字混在一起。先加测试：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step2/src/test/java/com/mll/transcript/TranscriptTest.java" region="test-money"
+```
+
+`() -> new Money(-1)` 是 Lambda，和 JS 的箭头函数一样，只是箭头是 `->`。这里要的是「一段等会儿再执行的代码」，才能检查它有没有抛异常。
+
+```text title="mvn -q test 的输出（节选）"
+[ERROR]   TranscriptTest.moneyIsAValue:27 expected: <250> but was: <0>
+[ERROR]   TranscriptTest.moneyRejectsNegative:35 Expected java.lang.IllegalArgumentException to be thrown, but nothing was thrown.
+```
+
+`Money.java` 保留 `ZERO` 那一行，把构造器、`cents` 和 `plus` 换成：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step2/src/main/java/com/mll/transcript/Money.java" region="state"
+```
+
+再在 `plus` 后面加上三个方法：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step2/src/main/java/com/mll/transcript/Money.java" region="equality"
+```
+
+- 字段是 `private final`，也没有提供修改的方法，所以创建之后不会变，可以放心地共用。`plus` 返回新对象，和字符串的方法一个道理。
+- `Math.addExact` 在溢出时抛 `ArithmeticException`。直接写 `cents + other.cents`，两个很大的正数相加会得到负数，然后构造器报「金额不能是负数」，看到这条消息的人只会去查谁传了负数。
+- `equals` 的参数是 `Object`，写成 `equals(Money other)` 是另一个方法，集合不会调用它，加上 `@Override` 编译器就能发现。
+- **`equals` 和 `hashCode` 必须一起写。** `HashSet`、`HashMap` 先用 `hashCode` 决定放在哪一格，再在那一格里用 `equals` 找。只写 `equals`，两个相等的金额会落在不同的格子里，谁也找不到谁。9.2 会把这条约定拆开来验证。
+
+这个类用记录写只要几行。这里手写一遍，是为了知道记录替你生成了什么，也因为你会在老项目里不断见到这种写法。
+
+判题应满足 5 条。
+
+### 第 3 步：Role 和 Message，把坏数据挡在外面
+
+```js file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/original/tools.mjs" region="message"
+```
+
+这两个函数的问题写在注释里：结果可能是 `undefined`，字段可能少写。先加测试：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step3/src/test/java/com/mll/transcript/TranscriptTest.java" region="test-message"
+```
+
+```text title="mvn -q test 的输出（节选）"
+[ERROR]   TranscriptTest.messageFillsMissingCost:46 expected: <0.00 元> but was: <null>
+[ERROR]   TranscriptTest.roleParsesModelOutput:40 expected: <Optional[ASSISTANT]> but was: <Optional.empty>
+```
+
+替换 `Role.java` 里的 `parse`：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step3/src/main/java/com/mll/transcript/Role.java" region="parse"
+```
+
+`values()` 是每个枚举都有的方法，返回全部常量；`name()` 是常量的名字。认不出来是正常情况，模型和外部接口什么都可能发来，所以返回空的 `Optional`，由调用方决定跳过还是报错。
+
+`Message.java` 加上导入：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step3/src/main/java/com/mll/transcript/Message.java" lines="3-3"
+```
+
+在记录的花括号里写紧凑构造器：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/steps/step3/src/main/java/com/mll/transcript/Message.java" region="constructor"
+```
+
+紧凑构造器里的 `cost` 是参数，给它重新赋值，之后自动存进字段。`conversationId` 允许是 `null`，因为草稿还没有编号，这也是它用 `Long` 而不用 `long` 的原因。
+
+判题应满足 7 条。
+
+### 第 4 步：Transcript，统计和输出
+
+```js file="../../../../lessons/stage-9/9-1-java-for-js-php/examples/original/tools.mjs" region="transcript"
+```
+
+测试特意用了大于 127 的编号，还有一条草稿：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/solution/src/test/java/com/mll/transcript/TranscriptTest.java" region="test-transcript"
+```
+
+```text title="mvn -q test 的输出（节选）"
+[ERROR]   TranscriptTest.countHandlesLargeIdsAndDrafts:57 expected: <2> but was: <0>
+[ERROR]   TranscriptTest.renderSkipsSystemMessage:67 expected: <用户：你好
+费用：0.05 元> but was: <>
+```
+
+`Transcript.java` 加上导入：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/solution/src/main/java/com/mll/transcript/Transcript.java" lines="3-3"
+```
+
+替换 `count`：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/solution/src/main/java/com/mll/transcript/Transcript.java" region="count"
+```
+
+替换 `render`，并在它后面加上 `speaker`：
+
+```java file="../../../../lessons/stage-9/9-1-java-for-js-php/solution/src/main/java/com/mll/transcript/Transcript.java" region="render"
+```
+
+- `Objects.equals` 同时解决了两个问题：编号按值比较，草稿的 `null` 不会让程序崩溃。
+- `total = total.plus(…)` 要赋回去，`Money` 不可变，只写 `total.plus(…)` 什么都不会发生。
+- `speaker` 的 `switch` 没有 `default`：枚举的四个常量都写到了，编译器认得出来。以后给 `Role` 加一个常量，这里会编译不过，提醒你补上。写了 `default`，新角色就会悄悄走进去。原来的 JavaScript 用对象查名字，漏了一个会显示「undefined：…」。
+- 系统消息不显示，但费用要算进去，所以累加写在 `continue` 前面。
+
+判题应满足全部 9 条。最后在练习目录重新编译，运行自己的程序，换一个标题试试：
+
+```bash
+mvn -q compile
+java -cp target/classes com.mll.transcript.Main "Hello World"
+```
+
+```text title="运行输出"
+短名：hello-world
+用户：去上海出差， 酒店每晚能报多少？
+助手：一线城市每晚上限 600 元，超出的部分…
+工具：已保存笔记
+费用：0.15 元
+会话 1001 有 4 条消息
+Role.parse(" User ")：Optional[USER]
 ```
 
 ## 常见错误
 
-- `Money.add` 后原金额也变了。原地修改违反不可变值对象契约，必须返回新 `Money`。
-- `greet(null)` 抛出空指针。先判断 `null` 和 `isBlank()`，再调用实例方法。
-- `capitalize(null)` 或空串被拼接成错误文本。边界输入应分别返回 `null` 和空串。
-- `slug` 只替换一个空格。连续空白和斜杠要一起归一化成一个连字符。
-- 把金额存成 `double`。浮点表示会产生分值舍入误差，字段应保存整数分。
+<Callout type="warning" title="编号小的会话数得对，编号一大就数出 0 条">
+  用 `==` 比较了两个 `Long`。-128 到 127 的包装对象是缓存好的，超出后每次都是新对象。包装类型和字符串一律用 `equals`；可能是 `null` 时用 `Objects.equals`。测试数据里至少放一个大于 127 的编号。
+</Callout>
+
+<Callout type="warning" title="统计里混进一条草稿，就报 NullPointerException">
+  写成了 `message.conversationId().equals(…)`，草稿的编号是 `null`，不能在它上面调用方法。报错里 `because` 后面写明了谁是 `null`。两边都可能为空时用 `Objects.equals(a, b)`。
+</Callout>
+
+<Callout type="warning" title="两个金额 equals 是 true，放进 HashSet 却有两份">
+  只写了 `equals`，没有写 `hashCode`。默认的 `hashCode` 每个对象都不一样，相等的两个金额落在不同的格子里，集合根本不会去比较它们。两个方法一起写，用到的字段要相同。
+</Callout>
+
+<Callout type="warning" title="明明调用了 strip，结果还是带着空白">
+  字符串不可变，`strip`、`replace`、`toLowerCase` 都返回新字符串。单独写一行 `text.strip();` 是合法的，编译器不提醒，结果被丢掉了。要写 `text = text.strip();`。`Money.plus` 这类不可变对象的方法也是如此。
+</Callout>
+
+<Callout type="warning" title="本地测试都对，换一台服务器 slug 就变了">
+  不带参数的 `toLowerCase()` 按系统语言转换，系统语言是土耳其语时 `TITLE` 会变成 `tıtle`。给程序用的字符串传 `Locale.ROOT`。
+</Callout>
+
+<Callout type="warning" title="两个正数相加，报的却是「金额不能是负数」">
+  `long` 加过头不报错，直接变成负数，再被构造器拦下，报出来的原因是错的。用 `Math.addExact`，溢出时抛出 `ArithmeticException`，消息就是 `long overflow`。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="`javac` 的输出是什么？" options={['字节码文件','运行中的 HTTP 响应','Maven 本地仓库','JavaScript bundle']} answer={1} explanation="javac 编译源文件并生成 JVM 可执行的字节码。" />
-<Quiz type="single" question="为什么 Money 的字段用 final？" options={['让对象自动序列化','构造后金额不能被悄悄改写','让 JVM 跳过构造器','把 long 变成字符串']} answer={2} explanation="不可变值对象让加法返回新值并保持原值稳定。" />
-<Quiz type="single" question="空白名字应该如何处理？" options={['直接调用 name.trim()','把 null 拼接成字符串','先判断 null 和 isBlank 再使用 trim','交给集合 API 随机选择']} answer={3} explanation="边界判断必须早于实例方法调用。" />
-<Quiz type="single" question="Money.add 的正确结果是什么？" options={['修改原对象后返回同一个引用','把金额转换成 double 再相加','遇到任意参数都返回零','返回新 Money 且原对象分值不变']} answer={4} explanation="值对象通过新实例表达新金额，原实例保持稳定。" />
-<Quiz type="single" question="Java 重载选择依据是什么？" options={['运行时传入参数的 JSON 形状','编译期可见的参数类型','PHP 的隐式转换规则','调用次数最多的方法']} answer={2} explanation="Java 在编译期根据参数列表选择重载，不能套用 JavaScript 的动态调用习惯。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`Integer a = 100, b = 100;` 时 `a == b` 是 true。把两个 100 都改成 1000，结果是？"
+  options={['true，比较的是数值', '编译不过，Integer 不能用 ==', 'false，两次装箱得到两个对象', '抛出异常，1000 超出了缓存范围']}
+  answer={3}
+  explanation="两边都是包装类型，== 比较是不是同一个对象。-128 到 127 有缓存，所以 100 相等；1000 每次装箱都新建对象。只要有一边是 int，就会拆箱成数值再比较。"
+/>
+
+<Quiz
+  type="single"
+  question="编译用 `javac -d out com/mll/App.java`，文件里写着 `package com.mll;`。哪条命令能运行它？"
+  options={['java -cp out com.mll.App', 'java -cp out/com/mll App', 'java out/com/mll/App.class', 'java -cp out App']}
+  answer={1}
+  explanation="类的全名是 com.mll.App，不能省掉包名；类路径停在 com 的外面，也就是 out。第二种能找到文件，但里面的名字对不上，报 wrong name。java 后面要的是类名，不是 .class 文件名。"
+/>
+
+<Quiz
+  type="single"
+  question="方法 `void clear(Money money) { money = Money.ZERO; }`，调用 `clear(total)` 之后，`total` 是？"
+  options={['0 分，对象按引用传递', 'null，原来的对象被回收了', '编译不过，参数不能重新赋值', '不变，改的只是方法自己的那份引用']}
+  answer={4}
+  explanation="参数是引用的拷贝。让它指向别的对象，只影响方法里的这个变量。能被外面看见的是「顺着引用改对象的字段」，而 Money 又是不可变的，没有字段可改。JS 传对象也是这样。"
+/>
+
+<Quiz
+  type="single"
+  question="`int days = 5; double rate = days / 2;`，`rate` 是？"
+  options={['2.5', '2.0', '编译不过，int 不能赋给 double', '3.0，自动四舍五入']}
+  answer={2}
+  explanation="先算右边：两个 int 相除得到 int 的 2，再放宽成 double 的 2.0。左边的类型不影响右边怎么算。要 2.5 就写 days / 2.0。"
+/>
+
+<Quiz
+  type="multi"
+  question="关于空值，哪些说法正确？"
+  options={['没赋值的局部变量是 null，用到时才崩溃', '没赋值的 String 字段是 null', 'Objects.equals(null, null) 会抛出异常', '把值为 null 的 Integer 赋给 int 会抛出 NullPointerException']}
+  answer={[2, 4]}
+  explanation="字段有默认值，对象类型是 null；局部变量没有默认值，没赋值就读，编译不过。Objects.equals 两边都是 null 时返回 true。Integer 赋给 int 要拆箱，等于在 null 上调用 intValue()。"
+/>
+
+<Quiz
+  type="single"
+  question="Java 服务里有 `static User currentUser`，每个请求开头给它赋值，后面的代码直接读。本地测试正常，上线后偶尔有人看到别人的数据。原因是？"
+  options={['static 字段会被垃圾回收，之后读到旧值', '多个线程同时处理请求，共用这一个字段', 'JVM 把它缓存起来，要重启才会更新', '数据库连接用完后串了会话']}
+  answer={2}
+  explanation="static 字段整个进程只有一份。请求 A 赋值后还没读，请求 B 又赋了值，A 就读到了 B 的用户。本地一次只发一个请求，看不出来。PHP 每个请求重新开始，没有这个问题。"
+/>
+
+<Quiz
+  type="single"
+  question="`switch` 表达式处理枚举 `Role`，四个常量都写了分支，没有 `default`。之后有人给 `Role` 加了一个常量，会怎样？"
+  options={['新常量走到最后一个分支', '返回 null，调用方可能崩溃', '没有影响，直到运行时遇到它', '重新编译时报错，指出没有覆盖所有情况']}
+  answer={4}
+  explanation="switch 表达式必须覆盖所有可能，枚举的常量是已知的，编译器能检查出少了一个。这正是不写 default 的好处：写了 default，新常量会不声不响地走进去。"
+/>
 
 ## 练习
 
-- 金额保存分
-- 金额相加返回新值
-- 金额拒绝负数
-- 文本首字母大写
-- 首字母大写保留空边界
-- slug 清理空白和符号
-- 问候处理空名字
-- 问候会去掉两端空白
-- 问候处理 null 名字
+在 `workspace/9.1/src/main/java/com/mll/transcript/` 里按「动手写」完成五个类。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
 
-```bash
-pnpm lesson start 9.1
-cd workspace/9.1 && mvn -q test
-cd workspace/9.1 && node ../../lessons/stage-9/9-1-java-for-js-php/examples/demo.mjs .
-```
+- slug 转成小写，连续的空白和标点合并成一个连字符，首尾不留连字符
+- preview 压成一行，超过长度时截断并加省略号，不会把 emoji 切成两半
+- Money 相加得到新对象，原来的两个金额不变
+- Money 拒绝负数，相加超出 long 的范围时抛出异常
+- 金额相同的两个 Money 相等，放进 HashSet 只留一个
+- Role.parse 忽略大小写和两边空白，认不出时返回空的 Optional
+- Message 拒绝 null 的角色和内容，没给费用时按 0 计算
+- count 数出同一个会话的消息，编号很大或是 null 时也数得对
+- render 每条消息一行，跳过系统消息，长内容截断，最后一行是总费用
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.1" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.1" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.1 --mine" />
+
+<Note>代码编译不过时，判题开头会写明是编译没通过、在哪个文件第几行，要求一条都不会检查，先修好它。去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `Money` 改写成记录，保留 `ZERO`、`plus`、负数检查和 `toString`，看判题是否仍然全部满足。数一数少写了哪几个方法。
+2. 给 `Role` 加一个常量 `REVIEWER`，运行 `mvn -q compile`，看编译器在哪里报错。然后给 `speaker` 的 `switch` 加上 `default -> "其他"`，再编译一次，想一想哪种结果是你想要的。
 
 ## 小结
 
-先确认包路径和编译链，再用不可变值对象表达金额，最后补齐文本和问候的边界行为。
+- `javac` 把源码编译成和系统无关的 `.class`，`java` 按类路径找到类再执行。类的全名包含包名，类路径停在包的最外层目录外面。`mvn` 用的是 `JAVA_HOME` 指向的 JDK。
+- 一切代码都在类里。没有顶层函数、默认参数、`undefined` 和「非零为真」。
+- 整数会静默溢出，整数相除还是整数，钱不用 `double`。
+- `==` 比较基本类型的值、对象的引用。包装类型和字符串在小例子里碰巧能用 `==`，实际一律用 `equals`；枚举可以用 `==`。
+- 参数是拷贝：基本类型拷贝值，对象拷贝引用。数组赋值不复制。
+- 只装数据用记录，固定的几种取值用枚举，`switch` 表达式不写 `default`，让编译器发现漏掉的情况。自己写类时 `equals` 和 `hashCode` 一起写。
+- 空值在构造器里拦下，查找方法返回 `Optional`，比较用 `Objects.equals`。
+- 进程常驻，多个线程同时处理请求，请求的数据不放进静态字段。
 
 ## 延伸阅读
 
-- [Java 编译器 javac 文档](https://docs.oracle.com/en/java/javase/21/docs/specs/man/javac.html)
-- [Java 语言规范的重载方法](https://docs.oracle.com/javase/specs/jls/se21/html/jls-8.html#jls-8.4.9)
-- [Maven 生命周期简介](https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html)
+<ReadingList
+  links={[
+    { title: 'Dev.java：Java 语言基础', href: 'https://dev.java/learn/language-basics/' },
+    { title: 'VS Code 文档：Getting Started with Java', href: 'https://code.visualstudio.com/docs/java/java-tutorial' },
+    { title: 'java 命令：参数与单文件运行', href: 'https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html' },
+    { title: 'Java 语言规范：转换（装箱、拆箱、放宽与收窄）', href: 'https://docs.oracle.com/javase/specs/jls/se21/html/jls-5.html' },
+    { title: 'Java API：Integer.valueOf 的缓存范围', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Integer.html' },
+    { title: 'JEP 395：记录', href: 'https://openjdk.org/jeps/395' },
+    { title: 'JEP 441：switch 的模式匹配', href: 'https://openjdk.org/jeps/441' },
+    { title: 'JEP 358：更清楚的空指针消息', href: 'https://openjdk.org/jeps/358' },
+  ]}
+/>

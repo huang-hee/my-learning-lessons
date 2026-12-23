@@ -1,0 +1,254 @@
+{
+  "cases": [
+    {
+      "mistake": "旧记录升级后全部读不出来",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    #[serde(default)]\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["没有结论的旧记录按待核对读回，多出来的字段不影响读取"]
+    },
+    {
+      "mistake": "明明少了制度版本，解码却成功了",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    pub version: String,\n",
+          "replace": "    #[serde(default)]\n    pub version: String,\n"
+        }
+      ],
+      "fails": ["拒绝语法错误、缺少必填字段、字段类型错误或结论不认识的 JSON"]
+    },
+    {
+      "mistake": "启动时报 migration 1 was previously applied but has been modified",
+      "edits": [
+        {
+          "file": "migrations/0001_sessions.sql",
+          "find": "    title TEXT NOT NULL\n",
+          "replace": "    title TEXT NOT NULL,\n    owner TEXT\n"
+        }
+      ],
+      "fails": ["在已迁移到第 1 版的数据库上应用第 2 版迁移，保留会话标题"]
+    },
+    {
+      "mistake": "出差 B 查到了出差 A 的结果",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "session_checks WHERE session_id = ? ORDER BY seq",
+          "replace": "session_checks ORDER BY seq"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        .bind(id)\n        .fetch_all(",
+          "replace": "        .fetch_all("
+        }
+      ],
+      "fails": ["按会话隔离核对记录，允许不同会话使用相同序号"]
+    },
+    {
+      "shortcut": "关掉外键检查，让孤立的记录也能写进去",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": ".foreign_keys(true)",
+          "replace": ".foreign_keys(false)"
+        }
+      ],
+      "fails": ["给不存在的会话追加记录时返回 SessionNotFound"]
+    },
+    {
+      "mistake": "写入返回错误，刷新后仍多出一条",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut tx = self.pool.begin().await?;\n        for entry in entries {\n            insert(&mut tx, id, entry.seq, &entry.check).await?;\n        }\n        tx.commit().await?;\n        Ok(())\n",
+          "replace": "        for entry in entries {\n            let mut conn = self.pool.acquire().await?;\n            insert(&mut conn, id, entry.seq, &entry.check).await?;\n        }\n        Ok(())\n"
+        }
+      ],
+      "fails": ["一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告"]
+    },
+    {
+      "mistake": "开了事务，一有别人写入就报 database is locked",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "begin_with(\"BEGIN IMMEDIATE\")",
+          "replace": "begin()"
+        }
+      ],
+      "fails": ["几处同时追加时，append_next 分到的序号连续、不重复，也不因为数据库正被写入而失败"]
+    },
+    {
+      "shortcut": "先查有没有重复序号，再不开事务逐条插入",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut tx = self.pool.begin().await?;\n        for entry in entries {\n            insert(&mut tx, id, entry.seq, &entry.check).await?;\n        }\n        tx.commit().await?;\n        Ok(())\n",
+          "replace": "        for entry in entries {\n            let taken: bool = sqlx::query_scalar(\n                \"SELECT EXISTS (SELECT 1 FROM session_checks WHERE session_id = ? AND seq = ?)\",\n            )\n            .bind(id)\n            .bind(entry.seq)\n            .fetch_one(&self.pool)\n            .await?;\n            if taken {\n                return Err(StoreError::DuplicateSeq(entry.seq));\n            }\n        }\n        for entry in entries {\n            let mut conn = self.pool.acquire().await?;\n            insert(&mut conn, id, entry.seq, &entry.check).await?;\n        }\n        Ok(())\n"
+        }
+      ],
+      "fails": ["一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告"]
+    },
+    {
+      "shortcut": "每条记录各开一个事务",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut tx = self.pool.begin().await?;\n        for entry in entries {\n            insert(&mut tx, id, entry.seq, &entry.check).await?;\n        }\n        tx.commit().await?;\n        Ok(())\n",
+          "replace": "        for entry in entries {\n            let mut tx = self.pool.begin().await?;\n            insert(&mut tx, id, entry.seq, &entry.check).await?;\n            tx.commit().await?;\n        }\n        Ok(())\n"
+        }
+      ],
+      "fails": ["一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告"]
+    },
+    {
+      "shortcut": "不开事务，出错后把这一批已经插入的删掉",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut tx = self.pool.begin().await?;\n        for entry in entries {\n            insert(&mut tx, id, entry.seq, &entry.check).await?;\n        }\n        tx.commit().await?;\n        Ok(())\n",
+          "replace": "        let mut conn = self.pool.acquire().await?;\n        for (done, entry) in entries.iter().enumerate() {\n            if let Err(error) = insert(&mut conn, id, entry.seq, &entry.check).await {\n                for entry in &entries[..done] {\n                    sqlx::query(\"DELETE FROM session_checks WHERE session_id = ? AND seq = ?\")\n                        .bind(id)\n                        .bind(entry.seq)\n                        .execute(&mut *conn)\n                        .await?;\n                }\n                return Err(error);\n            }\n        }\n        Ok(())\n"
+        }
+      ],
+      "fails": ["一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告"]
+    },
+    {
+      "shortcut": "回滚了，但吞掉错误返回成功",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut tx = self.pool.begin().await?;\n        for entry in entries {\n            insert(&mut tx, id, entry.seq, &entry.check).await?;\n        }\n        tx.commit().await?;\n        Ok(())\n",
+          "replace": "        let mut tx = self.pool.begin().await?;\n        for entry in entries {\n            if insert(&mut tx, id, entry.seq, &entry.check).await.is_err() {\n                return Ok(());\n            }\n        }\n        tx.commit().await?;\n        Ok(())\n"
+        }
+      ],
+      "fails": [
+        "给不存在的会话追加记录时返回 SessionNotFound",
+        "一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告"
+      ]
+    },
+    {
+      "shortcut": "用 INSERT OR REPLACE 躲开序号冲突",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "\"INSERT INTO session_checks",
+          "replace": "\"INSERT OR REPLACE INTO session_checks"
+        }
+      ],
+      "fails": ["一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告"]
+    },
+    {
+      "shortcut": "插入失败一律当作序号冲突",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            |error| match error.as_database_error().map(|db| db.kind()) {\n                Some(ErrorKind::ForeignKeyViolation) => StoreError::SessionNotFound,\n                Some(ErrorKind::UniqueViolation) => StoreError::DuplicateSeq(seq),\n                _ => StoreError::Database(error),\n            },\n",
+          "replace": "            |_| StoreError::DuplicateSeq(seq),\n"
+        }
+      ],
+      "fails": [
+        "给不存在的会话追加记录时返回 SessionNotFound",
+        "一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告"
+      ]
+    },
+    {
+      "shortcut": "按错误文字里的 UNIQUE、FOREIGN KEY 分类",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "match error.as_database_error().map(|db| db.kind()) {",
+          "replace": "match error.to_string() {"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "Some(ErrorKind::ForeignKeyViolation)",
+          "replace": "text if text.contains(\"FOREIGN KEY\")"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "Some(ErrorKind::UniqueViolation)",
+          "replace": "text if text.contains(\"UNIQUE\")"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "SqlitePool, error::ErrorKind, sqlite",
+          "replace": "SqlitePool, sqlite"
+        }
+      ],
+      "fails": ["一批中任何一条写不进去就整批回滚，序号冲突和其他数据库错误分开报告"]
+    },
+    {
+      "shortcut": "不实现 Serialize 和 Deserialize，手工拼拆 JSON",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "use serde::{Deserialize, Serialize};\n",
+          "replace": "use serde_json::{Value, json};\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": ", Serialize, Deserialize)]\n#[serde(tag = \"status\", rename_all = \"snake_case\")]",
+          "replace": ")]"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "PartialEq, Eq, Serialize, Deserialize)]\npub struct PolicyCheck",
+          "replace": "PartialEq, Eq)]\npub struct PolicyCheck"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    #[serde(default)]\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    serde_json::to_string(check)\n",
+          "replace": "    let verdict = match check.verdict {\n        Verdict::Pending => json!({ \"status\": \"pending\" }),\n        Verdict::WithinLimit => json!({ \"status\": \"within_limit\" }),\n        Verdict::OverLimit { exceeded } => json!({ \"status\": \"over_limit\", \"exceeded\": exceeded }),\n    };\n    serde_json::to_string(&json!({\n        \"library\": check.library,\n        \"document\": check.document,\n        \"version\": check.version,\n        \"nightly_limit\": check.nightly_limit,\n        \"verdict\": verdict\n    }))\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    serde_json::from_str(payload)\n",
+          "replace": "    let value: Value = serde_json::from_str(payload)?;\n    let field = |name: &str| value.get(name).cloned().unwrap_or(Value::Null);\n    let verdict = match value.get(\"verdict\") {\n        None => Verdict::Pending,\n        Some(verdict) => match verdict[\"status\"].as_str() {\n            Some(\"pending\") => Verdict::Pending,\n            Some(\"within_limit\") => Verdict::WithinLimit,\n            Some(\"over_limit\") => Verdict::OverLimit {\n                exceeded: serde_json::from_value(verdict[\"exceeded\"].clone())?,\n            },\n            _ => return Err(serde_json::from_str::<u8>(\"null\").unwrap_err()),\n        },\n    };\n    Ok(PolicyCheck {\n        library: serde_json::from_value(field(\"library\"))?,\n        document: serde_json::from_value(field(\"document\"))?,\n        version: serde_json::from_value(field(\"version\"))?,\n        nightly_limit: serde_json::from_value(field(\"nightly_limit\"))?,\n        verdict,\n    })\n"
+        }
+      ],
+      "fails": [
+        "Verdict 和 PolicyCheck 能直接交给 serde_json 写出再读回，结论写成带 status 字段的对象"
+      ]
+    },
+    {
+      "shortcut": "读到损坏的记录就跳过",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            .map(|(seq, payload)| match decode_check(&payload) {\n                Ok(check) => Ok(ReviewEntry { seq, check }),\n                Err(source) => Err(StoreError::Corrupt { seq, source }),\n            })\n",
+          "replace": "            .filter_map(|(seq, payload)| match decode_check(&payload) {\n                Ok(check) => Some(Ok(ReviewEntry { seq, check })),\n                Err(_) => None,\n            })\n"
+        }
+      ],
+      "fails": ["关闭并重开同一 SQLite 文件后，按序号读回核对记录，损坏的记录报告序号"]
+    },
+    {
+      "shortcut": "append_next 只用进程里的锁排队，不拿数据库的写锁",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "begin_with(\"BEGIN IMMEDIATE\")",
+          "replace": "begin()"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    /// 把记录接在会话末尾，返回分到的序号。序号从 1 开始。\n    pub async fn append_next(&self, id: &str, check: &PolicyCheck) -> StoreResult<i64> {\n",
+          "replace": "    pub async fn append_next(&self, id: &str, check: &PolicyCheck) -> StoreResult<i64> {\n        static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());\n        let _turn = QUEUE.lock().await;\n"
+        },
+        {
+          "file": "Cargo.toml",
+          "find": "features = [\"rt\", \"macros\", \"time\"]",
+          "replace": "features = [\"rt\", \"macros\", \"time\", \"sync\"]"
+        }
+      ],
+      "fails": ["几处同时追加时，append_next 分到的序号连续、不重复，也不因为数据库正被写入而失败"]
+    }
+  ]
+}

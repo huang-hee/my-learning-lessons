@@ -8,6 +8,7 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,6 +39,35 @@ export function isAlive(pid: number): boolean {
     // EPERM：进程在，只是没有权限发信号
     return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+export interface Semaphore {
+  id: string;
+  key: number;
+  creator: number;
+}
+
+/**
+ * 键从 key 往后排的 PostgreSQL 信号量组和它们的创建者。只有 macOS 的 PostgreSQL 用 System V 信号量，
+ * 别的系统返回空。键取自数据目录的 inode，同时启动的实例的键互相交错，所以要按创建者分清是谁的。
+ */
+export function semaphoresFrom(key: number): Semaphore[] {
+  if (process.platform !== 'darwin') return [];
+  return spawnSync('ipcs', ['-s', '-a'], { encoding: 'utf8' })
+    .stdout.split('\n')
+    .map((line) => line.trim().split(/\s+/))
+    .filter((fields) => {
+      const offset = Number(fields[2]) - key;
+      return fields[0] === 's' && offset >= 0 && offset < 64;
+    })
+    .map(([, id = '', itemKey = '', , , , , , count = '']) => {
+      // 4 是 GETPID：PostgreSQL 建好一组信号量后，在最后一个上做的那次操作留下自己的进程号
+      const script = 'printf "%d", semctl($ARGV[0], $ARGV[1], 4, 0) || 0';
+      const pid = spawnSync('perl', ['-e', script, id, String(Number(count) - 1)], {
+        encoding: 'utf8',
+      }).stdout;
+      return { id, key: Number(itemKey), creator: Number(pid) };
+    });
 }
 
 export async function until(

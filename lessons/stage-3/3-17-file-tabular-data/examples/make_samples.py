@@ -29,6 +29,26 @@ def make_csv(folder: Path) -> None:
     (folder / "with-bom.csv").write_bytes(BOM_UTF8 + utf8_example.encode("utf-8"))
 
 
+def make_messy_csv(folder: Path) -> None:
+    header = ",".join(COLUMNS) + "\r\n"
+    no_bom = f"{header}00031,2025-04-18,20,北京仓库发货\r\n00032,2025-04-18,21,快件\r\n"
+    (folder / "no-bom.csv").write_bytes(no_bom.encode("utf-8"))
+    (folder / "coal.csv").write_bytes(f"{header}00033,2025-04-18,22,煤\r\n".encode("gb18030"))
+
+    lines = (
+        " order_id ,day,ａｍｏｕｎｔ,note",
+        "０００２１,2025年4月18日,￥１２.５０,全角编号和中文日期",
+        "",
+        "00022,2025/4/18,1,234.50,千分位没有加引号",
+        "00023,2025-04-18,12①,金额后面贴着脚注",
+        "00024,20250418,9,八位数字的日期",
+        ",,,",
+        "2.02504E+17,2025-04-18,9,编号成了科学计数法",
+        "",
+    )
+    (folder / "messy.csv").write_bytes("\r\n".join(lines).encode("gb18030"))
+
+
 def make_excel(path: Path) -> None:
     workbook = Workbook()
     sheet = workbook.active
@@ -62,6 +82,7 @@ def make_pdf(path: Path) -> None:
 def make_samples(folder: Path) -> None:
     folder.mkdir()
     make_csv(folder)
+    make_messy_csv(folder)
     make_excel(folder / "orders.xlsx")
     make_pdf(folder / "orders.pdf")
 

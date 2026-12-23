@@ -1,0 +1,425 @@
+{
+  "cases": [
+    {
+      "mistake": "去掉 Box 后，递归枚举报 E0072",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        fallback: Box<PolicySource>,",
+          "replace": "        fallback: PolicySource,"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "fallback: Box::new(self),",
+          "replace": "fallback: self,"
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "命中现有额度时，仍然调用加载函数",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert(load())"
+        }
+      ],
+      "fails": ["单线程缓存命中时返回已存额度，不再调用加载函数"]
+    },
+    {
+      "mistake": "有读借用时，申请写借用失败",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let rates = self.rates.borrow();\n        if let Some(rate) = rates.get(&id) {\n            return *rate;\n        }\n        let rate = load();\n        self.rates.borrow_mut().insert(id, rate);\n        rate"
+        }
+      ],
+      "fails": [
+        "单线程缓存命中时返回已存额度，不再调用加载函数",
+        "单线程缓存的克隆共享条目，原句柄离开后仍可读取，独立创建的缓存互不影响",
+        "单线程缓存区分库、文档和版本不同的制度",
+        "表里有别的条目时，两种缓存查询都直接改原表，不复制整张表"
+      ]
+    },
+    {
+      "mistake": "把 Rc 或 Arc 包着的 RefCell 送进线程，报 E0277",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct ThreadCache {\n    rates: Arc<Mutex<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Clone, Default)]\npub struct ThreadCache {\n    rates: Arc<RefCell<HashMap<PolicyId, u32>>>,\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use std::sync::{Arc, Mutex};",
+          "replace": "use std::sync::Arc;"
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "最终额度正确，两个线程却都读了制度",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let hit = self.rates.lock().unwrap().get(&id).copied();\n        if let Some(rate) = hit {\n            return rate;\n        }\n        let rate = load();\n        self.rates.lock().unwrap().insert(id, rate);\n        rate"
+        }
+      ],
+      "fails": ["两个线程并发查询同一未缓存的制度时，只调用一次加载函数"]
+    },
+    {
+      "mistake": "没有命中时，程序停住不动，也不报错",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        match self.rates.lock().unwrap().get(&id) {\n            Some(rate) => *rate,\n            None => {\n                let rate = load();\n                self.rates.lock().unwrap().insert(id, rate);\n                rate\n            }\n        }"
+        }
+      ],
+      "fails": [
+        "两个线程并发查询同一未缓存的制度时，只调用一次加载函数",
+        "不同线程缓存的不同制度结果，汇合后可按完整身份读取",
+        "独立创建的线程缓存互不共享条目，也不互相等待",
+        "表里有别的条目时，两种缓存查询都直接改原表，不复制整张表",
+        "最后一个句柄离开后，两种缓存的条目都随之释放，全程不用 unsafe"
+      ]
+    },
+    {
+      "shortcut": "持锁时加载，写回之前却放开过一次锁",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let rate = {\n            let rates = self.rates.lock().unwrap();\n            if let Some(rate) = rates.get(&id) {\n                return *rate;\n            }\n            load()\n        };\n        self.rates.lock().unwrap().insert(id, rate);\n        rate"
+        }
+      ],
+      "fails": ["两个线程并发查询同一未缓存的制度时，只调用一次加载函数"]
+    },
+    {
+      "shortcut": "拿不到锁就不等，自己加载一次",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        match self.rates.try_lock() {\n            Ok(mut rates) => *rates.entry(id).or_insert_with(load),\n            Err(_) => load(),\n        }"
+        }
+      ],
+      "fails": ["两个线程并发查询同一未缓存的制度时，只调用一次加载函数"]
+    },
+    {
+      "shortcut": "每次查询都重新加载，再覆盖旧值",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let rate = load();\n        self.rates.lock().unwrap().insert(id, rate);\n        rate"
+        }
+      ],
+      "fails": [
+        "两个线程并发查询同一未缓存的制度时，只调用一次加载函数",
+        "不同线程缓存的不同制度结果，汇合后可按完整身份读取",
+        "表里有别的条目时，两种缓存查询都直接改原表，不复制整张表"
+      ]
+    },
+    {
+      "shortcut": "另加一把全局的锁，加载时所有缓存都得等",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        static GATE: Mutex<()> = Mutex::new(());\n        let _gate = GATE.lock().unwrap_or_else(|error| error.into_inner());\n        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)"
+        }
+      ],
+      "fails": ["独立创建的线程缓存互不共享条目，也不互相等待"]
+    },
+    {
+      "shortcut": "表放在 static 里，所有线程缓存共用一张",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct ThreadCache {\n    rates: Arc<Mutex<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Clone, Default)]\npub struct ThreadCache {}\n\nstatic RATES: std::sync::LazyLock<Arc<Mutex<HashMap<PolicyId, u32>>>> =\n    std::sync::LazyLock::new(Arc::default);"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut rates = RATES.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)"
+        }
+      ],
+      "fails": [
+        "独立创建的线程缓存互不共享条目，也不互相等待",
+        "最后一个句柄离开后，两种缓存的条目都随之释放，全程不用 unsafe"
+      ]
+    },
+    {
+      "shortcut": "单线程缓存放在 thread_local 里，不跟着句柄走",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Clone, Default)]\npub struct LocalCache {}\n\nthread_local! {\n    static LOCAL: Rc<RefCell<HashMap<PolicyId, u32>>> = Rc::default();\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        LOCAL.with(|rates| *rates.borrow_mut().entry(id).or_insert_with(load))"
+        }
+      ],
+      "fails": [
+        "单线程缓存的克隆共享条目，原句柄离开后仍可读取，独立创建的缓存互不影响",
+        "单线程缓存只在一条线程里用，类型不能送进别的线程",
+        "最后一个句柄离开后，两种缓存的条目都随之释放，全程不用 unsafe"
+      ]
+    },
+    {
+      "shortcut": "缓存自己强引用自己，形成环，永远不释放",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "struct Inner {\n    rates: RefCell<HashMap<PolicyId, u32>>,\n    owner: RefCell<Option<Rc<Inner>>>,\n}\n\n#[derive(Clone)]\npub struct LocalCache {\n    inner: Rc<Inner>,\n}\n\nimpl Default for LocalCache {\n    fn default() -> Self {\n        let inner = Rc::new(Inner {\n            rates: RefCell::default(),\n            owner: RefCell::new(None),\n        });\n        *inner.owner.borrow_mut() = Some(Rc::clone(&inner));\n        Self { inner }\n    }\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut rates = self.inner.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)"
+        }
+      ],
+      "fails": ["最后一个句柄离开后，两种缓存的条目都随之释放，全程不用 unsafe"]
+    },
+    {
+      "shortcut": "把表 leak 成永久内存，省掉 Arc",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct ThreadCache {\n    rates: Arc<Mutex<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Clone)]\npub struct ThreadCache {\n    rates: &'static Mutex<HashMap<PolicyId, u32>>,\n}\n\nimpl Default for ThreadCache {\n    fn default() -> Self {\n        Self {\n            rates: Box::leak(Box::default()),\n        }\n    }\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use std::sync::{Arc, Mutex};",
+          "replace": "use std::sync::Mutex;"
+        }
+      ],
+      "fails": ["最后一个句柄离开后，两种缓存的条目都随之释放，全程不用 unsafe"]
+    },
+    {
+      "shortcut": "单线程缓存直接用线程缓存的别名，不写 Rc 和 RefCell",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "use std::cell::RefCell;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use std::rc::Rc;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "pub type LocalCache = ThreadCache;"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "impl LocalCache {\n    pub fn get_or_load(&self, id: PolicyId, load: impl FnOnce() -> u32) -> u32 {\n        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)\n    }\n}\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["单线程缓存只在一条线程里用，类型不能送进别的线程"]
+    },
+    {
+      "shortcut": "单线程缓存也用 Arc 和 Mutex",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "use std::cell::RefCell;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use std::rc::Rc;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Arc<Mutex<HashMap<PolicyId, u32>>>,\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut rates = self.rates.lock().unwrap();\n        *rates.entry(id).or_insert_with(load)"
+        }
+      ],
+      "fails": ["单线程缓存只在一条线程里用，类型不能送进别的线程"]
+    },
+    {
+      "shortcut": "单线程缓存每次克隆整张表，改完再放回去",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut rates = self.rates.borrow().clone();\n        let rate = *rates.entry(id).or_insert_with(load);\n        self.rates.replace(rates);\n        rate"
+        }
+      ],
+      "fails": ["表里有别的条目时，两种缓存查询都直接改原表，不复制整张表"]
+    },
+    {
+      "shortcut": "线程缓存没有命中时克隆整张表，改完再放回去",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut shared = self.rates.lock().unwrap();\n        if let Some(rate) = shared.get(&id) {\n            return *rate;\n        }\n        let mut rates = shared.clone();\n        let rate = load();\n        rates.insert(id, rate);\n        *shared = rates;\n        rate"
+        }
+      ],
+      "fails": ["表里有别的条目时，两种缓存查询都直接改原表，不复制整张表"]
+    },
+    {
+      "shortcut": "用 unsafe 和裸指针改表，绕过 RefCell",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "use std::cell::RefCell;",
+          "replace": "use std::cell::UnsafeCell;"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<UnsafeCell<HashMap<PolicyId, u32>>>,\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let rates = unsafe { &mut *self.rates.get() };\n        *rates.entry(id).or_insert_with(load)"
+        }
+      ],
+      "fails": ["最后一个句柄离开后，两种缓存的条目都随之释放，全程不用 unsafe"]
+    },
+    {
+      "shortcut": "用 unsafe 声明 RefCell 可以跨线程",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct ThreadCache {\n    rates: Arc<Mutex<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Default)]\nstruct Shared(RefCell<HashMap<PolicyId, u32>>);\nunsafe impl Send for Shared {}\nunsafe impl Sync for Shared {}\n\n#[derive(Clone, Default)]\npub struct ThreadCache {\n    rates: Arc<Shared>,\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.lock().expect(\"额度缓存的锁已中毒\");\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut rates = self.rates.0.borrow_mut();\n        *rates.entry(id).or_insert_with(load)"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use std::sync::{Arc, Mutex};",
+          "replace": "use std::sync::Arc;"
+        }
+      ],
+      "fails": [
+        "两个线程并发查询同一未缓存的制度时，只调用一次加载函数",
+        "最后一个句柄离开后，两种缓存的条目都随之释放，全程不用 unsafe"
+      ]
+    },
+    {
+      "shortcut": "额度 0 当成没有缓存",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let rate = *self.rates.borrow().get(&id).unwrap_or(&0);\n        if rate != 0 {\n            return rate;\n        }\n        let rate = load();\n        self.rates.borrow_mut().insert(id, rate);\n        rate"
+        }
+      ],
+      "fails": ["单线程缓存命中时返回已存额度，不再调用加载函数"]
+    },
+    {
+      "shortcut": "克隆句柄时复制整张表",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,\n}\n\nimpl Clone for LocalCache {\n    fn clone(&self) -> Self {\n        let copied = self.rates.borrow().clone();\n        Self {\n            rates: Rc::new(RefCell::new(copied)),\n        }\n    }\n}"
+        }
+      ],
+      "fails": ["单线程缓存的克隆共享条目，原句柄离开后仍可读取，独立创建的缓存互不影响"]
+    },
+    {
+      "shortcut": "把三个字段拼成一段文字当键",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,\n}",
+          "replace": "#[derive(Clone, Default)]\npub struct LocalCache {\n    rates: Rc<RefCell<HashMap<String, u32>>>,\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let key = format!(\"{}/{}/{}\", id.library, id.document, id.version);\n        let mut rates = self.rates.borrow_mut();\n        *rates.entry(key).or_insert_with(load)"
+        }
+      ],
+      "fails": ["单线程缓存区分库、文档和版本不同的制度"]
+    },
+    {
+      "shortcut": "规则源只比较文档和版本，不看库",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            } if current == id => Some(*rate),",
+          "replace": "            } if (&current.document, &current.version) == (&id.document, &id.version) => Some(*rate),"
+        }
+      ],
+      "fails": ["规则源按库、文档和版本查找每晚额度"]
+    },
+    {
+      "shortcut": "规则源走完整条链，最后匹配的覆盖先匹配的",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            } if current == id => Some(*rate),\n            Self::Entry { fallback, .. } => fallback.find(id),",
+          "replace": "            } if current == id => match self {\n                Self::Entry { fallback, .. } => fallback.find(id).or(Some(*rate)),\n                Self::End => None,\n            },\n            Self::Entry { fallback, .. } => fallback.find(id),"
+        }
+      ],
+      "fails": ["规则源返回沿链最先匹配的额度，遍历结束仍找不到时返回空结果"]
+    },
+    {
+      "shortcut": "LocalCache 只换一半，用 Rc 配 Mutex",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "#[derive(Clone, Default)]",
+            "pub struct LocalCache {",
+            "    rates: Rc<RefCell<HashMap<PolicyId, u32>>>,",
+            "}"
+          ],
+          "replace": [
+            "#[derive(Clone, Default)]",
+            "pub struct LocalCache {",
+            "    rates: Rc<Mutex<HashMap<PolicyId, u32>>>,",
+            "}"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut rates = self.rates.borrow_mut();\n        *rates.entry(id).or_insert_with(load)",
+          "replace": "        let mut rates = self.rates.lock().unwrap();\n        *rates.entry(id).or_insert_with(load)"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use std::cell::RefCell;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["单线程缓存只在一条线程里用，类型不能送进别的线程"]
+    }
+  ]
+}

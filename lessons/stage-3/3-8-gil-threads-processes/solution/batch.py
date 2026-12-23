@@ -1,6 +1,6 @@
 # region imports
 from collections.abc import Callable, Sequence
-from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import BrokenExecutor, Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from multiprocessing import get_context
@@ -26,6 +26,8 @@ def _collect[T, R](
     for index, (item, future) in enumerate(zip(items, futures, strict=True)):
         try:
             results.append(BatchResult(index, item, value=future.result()))
+        except BrokenExecutor:
+            raise  # 工作进程没了，整个池都不能再用，不是这一项的错
         except Exception as error:
             results.append(BatchResult(index, item, error=error))
     return results

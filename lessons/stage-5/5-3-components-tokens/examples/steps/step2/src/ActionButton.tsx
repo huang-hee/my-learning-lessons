@@ -1,11 +1,12 @@
 // #region action-props
-import type { ComponentPropsWithoutRef, ReactElement } from 'react';
+import type { ComponentProps, ReactElement } from 'react';
 
-export type ActionButtonProps = ComponentPropsWithoutRef<'button'> & {
-  variant?: 'primary' | 'secondary';
-  busy?: boolean;
-};
+/** 忙碌和不可用只能选一个：两个都传时类型不通过 */
+export type ButtonAvailability =
+  { busy?: boolean; disabled?: undefined } | { busy?: undefined; disabled?: boolean };
 
+export type ActionButtonProps = Omit<ComponentProps<'button'>, 'disabled'> &
+  ButtonAvailability & { variant?: 'primary' | 'secondary' | 'danger' };
 // #endregion action-props
 
 // #region action-button

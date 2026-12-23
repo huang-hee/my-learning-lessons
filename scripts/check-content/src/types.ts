@@ -17,7 +17,13 @@ export interface NothingToCheck {
   nothingToCheck: string;
 }
 
-export type CheckOutcome = CheckIssue[] | NothingToCheck;
+/** 除了问题还有警告：警告打印出来，不影响退出码（如豁免清单里还没达标的课） */
+export interface IssuesAndWarnings {
+  issues: CheckIssue[];
+  warnings: CheckIssue[];
+}
+
+export type CheckOutcome = CheckIssue[] | IssuesAndWarnings | NothingToCheck;
 
 export interface ContentCheck {
   name: string;
@@ -27,6 +33,8 @@ export interface ContentCheck {
 export interface CheckResult {
   name: string;
   issues: CheckIssue[];
+  /** 不影响退出码的提醒 */
+  warnings?: CheckIssue[];
   /** 前置检查失败而没有执行。 */
   skipped?: boolean;
   /** 没有可检查的内容时的说明。 */

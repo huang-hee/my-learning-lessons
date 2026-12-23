@@ -1,0 +1,170 @@
+{
+  "cases": [
+    {
+      "mistake": "点了停止，界面不转了，对方的服务还在算",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "http.NewRequestWithContext(ctx, http.MethodGet, url, nil)",
+          "replace": "http.NewRequest(http.MethodGet, url, nil)"
+        }
+      ],
+      "fails": ["取消 ctx 后 Get 马上返回，服务端也看到调用方断开，正文传到一半时也一样"]
+    },
+    {
+      "mistake": "整批到时间了，日志却说是某个地址太慢",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "if err != nil && context.Cause(ctx) == ErrTooSlow {",
+          "replace": "if errors.Is(err, context.DeadlineExceeded) {"
+        }
+      ],
+      "fails": ["外层的 ctx 先取消或先到期时，LimitEach 返回外层的原因，不报 ErrTooSlow"]
+    },
+    {
+      "mistake": "服务跑几天内存越涨越高，go vet 提示 possible context leak",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["context.WithTimeoutCause(ctx, limit, ErrTooSlow)", "\t\tdefer cancel()"],
+          "replace": ["context.WithTimeoutCause(ctx, limit, ErrTooSlow)", "\t\t_ = cancel"]
+        }
+      ],
+      "fails": ["LimitEach 和 FetchAll 返回后，它们派生的 ctx 都已经取消，没有留下 goroutine"]
+    },
+    {
+      "mistake": "明明是一个地址连不上，返回的错误却是 context canceled",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "\tif err := context.Cause(ctx); err != nil {",
+          "replace": "\tif err := ctx.Err(); err != nil {"
+        }
+      ],
+      "fails": ["一个地址失败，FetchAll 马上取消其余正在进行的抓取，返回的是那个失败"]
+    },
+    {
+      "mistake": "FetchAll 已经返回，日志里还在冒这一批的输出",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "\twg.Wait()\n",
+          "replace": [
+            "\tdone := make(chan struct{})",
+            "\tgo func() { wg.Wait(); close(done) }()",
+            "\tselect {",
+            "\tcase <-done:",
+            "\tcase <-ctx.Done():",
+            "\t}",
+            ""
+          ]
+        }
+      ],
+      "fails": ["ctx 取消或到期后，FetchAll 不再抓新的，等已经开始的都结束再返回原因"]
+    },
+    {
+      "mistake": "用户停止之后，数据库里找不到这次的记录",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)",
+          "replace": "context.WithTimeout(ctx, saveTimeout)"
+        }
+      ],
+      "fails": [
+        "被取消后 FetchAndRecord 仍能保存记录：保存用的 ctx 没有取消，有自己的时限，带着请求 ID"
+      ]
+    },
+    {
+      "shortcut": "保存记录时换成 context.Background，丢掉请求 ID",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)",
+          "replace": "context.WithTimeout(context.Background(), saveTimeout)"
+        }
+      ],
+      "fails": [
+        "被取消后 FetchAndRecord 仍能保存记录：保存用的 ctx 没有取消，有自己的时限，带着请求 ID"
+      ]
+    },
+    {
+      "shortcut": "一个失败后只记下错误，不取消其余正在进行的抓取",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "\tpages := make([]Page, len(urls))\n\tvar wg sync.WaitGroup",
+          "replace": "\tpages := make([]Page, len(urls))\n\tvar once sync.Once\n\tvar firstErr error\n\tvar wg sync.WaitGroup"
+        },
+        {
+          "file": "fetcher.go",
+          "find": "\t\t\t\t\tcancel(fmt.Errorf(\"抓取 %s：%w\", urls[i], err))",
+          "replace": "\t\t\t\t\tonce.Do(func() { firstErr = fmt.Errorf(\"抓取 %s：%w\", urls[i], err) })"
+        },
+        {
+          "file": "fetcher.go",
+          "find": "\twg.Wait()\n",
+          "replace": "\twg.Wait()\n\tif firstErr != nil {\n\t\treturn nil, firstErr\n\t}\n"
+        }
+      ],
+      "fails": ["一个地址失败，FetchAll 马上取消其余正在进行的抓取，返回的是那个失败"]
+    },
+    {
+      "shortcut": "一个接一个地抓，冒充并发",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "range min(limit, len(urls))",
+          "replace": "range min(1, len(urls))"
+        }
+      ],
+      "fails": ["FetchAll 的结果和 urls 顺序一致，同时进行的最多 limit 个，也用得满 limit 个"]
+    },
+    {
+      "shortcut": "LimitEach 只是不等了，没有让那次抓取停下",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": [
+            "\t\tctx, cancel := context.WithTimeoutCause(ctx, limit, ErrTooSlow)",
+            "\t\tdefer cancel()",
+            "",
+            "\t\tbody, err := fetch(ctx, url)",
+            "\t\tif err != nil && context.Cause(ctx) == ErrTooSlow {",
+            "\t\t\treturn \"\", fmt.Errorf(\"%w，超过了 %v\", ErrTooSlow, limit)",
+            "\t\t}",
+            "\t\treturn body, err"
+          ],
+          "replace": [
+            "\t\tvar body string",
+            "\t\tdone := make(chan error, 1)",
+            "\t\tgo func() {",
+            "\t\t\tb, err := fetch(ctx, url)",
+            "\t\t\tbody = b",
+            "\t\t\tdone <- err",
+            "\t\t}()",
+            "\t\tselect {",
+            "\t\tcase err := <-done:",
+            "\t\t\treturn body, err",
+            "\t\tcase <-time.After(limit):",
+            "\t\t\treturn \"\", ErrTooSlow",
+            "\t\t}"
+          ]
+        }
+      ],
+      "fails": ["LimitEach 到点就停下这一次抓取，返回的错误能认出 ErrTooSlow"]
+    },
+    {
+      "shortcut": "不关响应体，404 时连接一直占着",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "\tdefer resp.Body.Close()\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["Get 返回正文；状态码不是 200 时返回错误，并释放连接"]
+    }
+  ]
+}

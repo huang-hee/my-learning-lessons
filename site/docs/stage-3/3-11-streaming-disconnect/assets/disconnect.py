@@ -26,7 +26,7 @@ upstream = diagram.box(
 )
 
 for origin, target, y, title, sub in (
-    (browser, server, 214, "连接断开", "客户端停止读取"),
+    (browser, server, 214, "连接断开", "客户端关闭连接"),
     (server, gateway, 356, "http.disconnect", "框架通知发送任务"),
     (gateway, upstream, 498, "清理上游", "取消读取，再等待 aclose()"),
 ):

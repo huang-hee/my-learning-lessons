@@ -1,0 +1,203 @@
+{
+  "cases": [
+    {
+      "mistake": "批量输出一直不回来",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "                    if sender.send((index, check(claim))).is_err() {\n                        break;\n                    }\n                }\n            }));\n        }\n        drop(sender);\n",
+          "replace": "                    if sender.send((index, check(claim))).is_err() {\n                        break;\n                    }\n                }\n            }));\n        }\n"
+        }
+      ],
+      "fails": [
+        "每条输入恰好核对一次，批量结果按输入顺序保留重复申请和单条核对错误",
+        "批量核对至多使用两条工作线程，两条核对可以重叠进行",
+        "工作线程 panic 时，等待所有工作线程结束后返回批次错误",
+        "空批次直接返回空结果，且不调用核对函数"
+      ]
+    },
+    {
+      "mistake": "启动了两条线程，却还是一条一条地核对",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "                loop {\n                    let next = receiver.lock().expect(\"持锁时不会 panic\").recv();\n                    let Ok(claim) = next else { break };\n                    progress.record(&check(&claim), notify);\n                }",
+          "replace": "                while let Ok(claim) = receiver.lock().expect(\"持锁时不会 panic\").recv() {\n                    progress.record(&check(&claim), notify);\n                }"
+        }
+      ],
+      "fails": [
+        "边取边核对时两条线程一起干活，等待核对的申请不超过 QUEUE_LIMIT 条，线程 panic 时返回批次错误"
+      ]
+    },
+    {
+      "mistake": "单个线程 panic 后，整次调用也 panic",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut received: Vec<_> = receiver.into_iter().collect();\n\n        let mut worker_panicked = false;\n        for worker in workers {\n            if worker.join().is_err() {\n                worker_panicked = true;\n            }\n        }",
+          "replace": "        let mut received: Vec<_> = receiver.into_iter().collect();\n\n        let worker_panicked = false;\n        for worker in workers {\n            worker.join().expect(\"核对线程正常结束\");\n        }"
+        }
+      ],
+      "fails": ["工作线程 panic 时，等待所有工作线程结束后返回批次错误"]
+    },
+    {
+      "mistake": "用 RefCell 累计进度，报 E0277",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    summary: Mutex<Summary>,",
+          "replace": "    summary: std::cell::RefCell<Summary>,"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "*self.summary.lock().expect(\"持锁时不会 panic\")\n",
+          "replace": "*self.summary.borrow()\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "self.summary.lock().expect(\"持锁时不会 panic\");\n            match",
+          "replace": "self.summary.borrow_mut();\n            match"
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "在通知里读一次进度，程序就卡住",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let current = {\n            let mut summary = self.summary.lock().expect(\"持锁时不会 panic\");\n            match result {\n                Ok(_) => summary.passed += 1,\n                Err(_) => summary.failed += 1,\n            }\n            *summary\n        };\n        notify(current);",
+          "replace": "        let mut summary = self.summary.lock().expect(\"持锁时不会 panic\");\n        match result {\n            Ok(_) => summary.passed += 1,\n            Err(_) => summary.failed += 1,\n        }\n        notify(*summary);"
+        }
+      ],
+      "fails": ["多条线程同时记录进度时一条不丢，每次通知的合计各不相同，通知里还能再读进度"]
+    },
+    {
+      "shortcut": "启动一条就等它结束，再启动下一条",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "                    if sender.send((index, check(claim))).is_err() {\n                        break;\n                    }\n                }\n            }));\n        }\n        drop(sender);\n",
+          "replace": "                    if sender.send((index, check(claim))).is_err() {\n                        break;\n                    }\n                }\n            }));\n            let finished = workers.pop().expect(\"刚放进去\");\n            if finished.join().is_err() {\n                return Err(BatchError::WorkerPanicked);\n            }\n        }\n        drop(sender);\n"
+        }
+      ],
+      "fails": [
+        "批量核对至多使用两条工作线程，两条核对可以重叠进行",
+        "工作线程 panic 时，等待所有工作线程结束后返回批次错误"
+      ]
+    },
+    {
+      "shortcut": "按收到的顺序返回结果",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        received.sort_by_key(|(index, _)| *index);\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "let mut received: Vec<_>",
+          "replace": "let received: Vec<_>"
+        }
+      ],
+      "fails": ["每条输入恰好核对一次，批量结果按输入顺序保留重复申请和单条核对错误"]
+    },
+    {
+      "shortcut": "读取和写回各拿一次锁，中间被别的线程插队",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let current = {\n            let mut summary = self.summary.lock().expect(\"持锁时不会 panic\");\n            match result {\n                Ok(_) => summary.passed += 1,\n                Err(_) => summary.failed += 1,\n            }\n            *summary\n        };\n        notify(current);",
+          "replace": "        let mut current = self.snapshot();\n        match result {\n            Ok(_) => current.passed += 1,\n            Err(_) => current.failed += 1,\n        }\n        *self.summary.lock().expect(\"持锁时不会 panic\") = current;\n        notify(current);"
+        }
+      ],
+      "fails": ["多条线程同时记录进度时一条不丢，每次通知的合计各不相同，通知里还能再读进度"]
+    },
+    {
+      "shortcut": "放开锁以后再读一次合计，两次通知可能相同",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            *summary\n        };",
+          "replace": "        }"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let current = {\n            let mut summary",
+          "replace": "        {\n            let mut summary"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        notify(current);",
+          "replace": "        notify(self.snapshot());"
+        }
+      ],
+      "fails": ["多条线程同时记录进度时一条不丢，每次通知的合计各不相同，通知里还能再读进度"]
+    },
+    {
+      "shortcut": "用没有上限的通道，取数不会等核对",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "mpsc::sync_channel(QUEUE_LIMIT)",
+          "replace": "mpsc::channel()"
+        }
+      ],
+      "fails": [
+        "边取边核对时两条线程一起干活，等待核对的申请不超过 QUEUE_LIMIT 条，线程 panic 时返回批次错误"
+      ]
+    },
+    {
+      "shortcut": "主线程留着一个接收端，工作线程都退出后 send 永远等着",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        drop(receiver);\n\n        for claim in claims {\n            if sender.send(claim).is_err() {\n                break;\n            }\n        }\n",
+          "replace": "        for claim in claims {\n            if sender.send(claim).is_err() {\n                break;\n            }\n        }\n        drop(receiver);\n"
+        }
+      ],
+      "fails": [
+        "边取边核对时两条线程一起干活，等待核对的申请不超过 QUEUE_LIMIT 条，线程 panic 时返回批次错误"
+      ]
+    },
+    {
+      "shortcut": "开五条线程，把队列改小来凑总数",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "mpsc::sync_channel(QUEUE_LIMIT)",
+          "replace": "mpsc::sync_channel(QUEUE_LIMIT - 3)"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "for _ in 0..2 {",
+          "replace": "for _ in 0..5 {"
+        }
+      ],
+      "fails": [
+        "边取边核对时两条线程一起干活，等待核对的申请不超过 QUEUE_LIMIT 条，线程 panic 时返回批次错误"
+      ]
+    },
+    {
+      "shortcut": "用 Rc 共享接收端，编译器不让它进线程",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "let receiver = Arc::new(Mutex::new(receiver));",
+          "replace": "let receiver = std::rc::Rc::new(Mutex::new(receiver));"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "let receiver = Arc::clone(&receiver);",
+          "replace": "let receiver = std::rc::Rc::clone(&receiver);"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "sync::{Arc, Mutex, mpsc}",
+          "replace": "sync::{Mutex, mpsc}"
+        }
+      ],
+      "expect": "compile-error"
+    }
+  ]
+}

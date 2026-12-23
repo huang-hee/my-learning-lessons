@@ -51,6 +51,7 @@ function setup() {
   let nextSession = 0;
   let nextRun = 0;
   let unavailable = false;
+  let onDecide: (() => Promise<void>) | undefined;
   const starts: unknown[] = [];
   const decisions: unknown[] = [];
   const upstreamRuns = new Map<string, NonNullable<Result['data']['run']>>();
@@ -78,15 +79,17 @@ function setup() {
         upstreamRuns.set(run.id, run);
         return Promise.resolve(run);
       },
-      decideApproval: (runId, callId, decision, context) => {
+      decideApproval: async (runId, callId, decision, context) => {
         decisions.push({ runId, callId, decision, subjectId: context.subjectId });
+        await onDecide?.();
+        if (unavailable) throw new Error('测试上游不可用');
         const run = upstreamRuns.get(runId);
-        if (!run || callId !== 'tool-7') return Promise.resolve(undefined);
-        return Promise.resolve({
+        if (!run || callId !== 'tool-7') return undefined;
+        return {
           ...run,
           status: decision === 'approve' ? 'running' : 'cancelled',
           lastSeq: 2,
-        });
+        };
       },
     },
   });
@@ -138,6 +141,13 @@ function setup() {
     decisions,
     goOffline: () => {
       unavailable = true;
+    },
+    goOnline: () => {
+      unavailable = false;
+    },
+    /** 上游收到审批、还没有答复时执行 */
+    whileDeciding: (action: () => Promise<void>) => {
+      onDecide = action;
     },
   };
 }
@@ -376,6 +386,51 @@ test('只有能看见运行且拥有审批权限的主体才能调用上游审�
   );
   const listed = await send(`/v1/runs?sessionId=${sessionId}`);
   check(listed.data.runs, [expected], '审批后的运行状态应可读回');
+});
+
+test('上游没有确认审批时，运行状态保持不变，上游故障返回 503', async () => {
+  const { send, session, decisions, goOffline, goOnline, whileDeciding } = setup();
+  const { data } = await session();
+  const sessionId = data.session?.id ?? 'missing';
+  const { data: created } = await send('/v1/runs', {
+    method: 'POST',
+    body: { sessionId, input: '审批' },
+  });
+  const run = created.run;
+  check(run?.status, 'waiting_approval', '新建的运行应在等待审批');
+  const approve = (callId: string) =>
+    send(`/v1/runs/${run?.id ?? 'missing'}/approvals/${callId}`, {
+      method: 'POST',
+      body: { decision: 'approve' },
+    });
+  const saved = async () => (await send(`/v1/runs?sessionId=${sessionId}`)).data.runs;
+
+  let duringDecision: unknown;
+  whileDeciding(async () => {
+    duringDecision = await saved();
+  });
+  goOffline();
+  failure(
+    await approve('tool-7'),
+    503,
+    'upstream_unavailable',
+    owner.requestId,
+    '审批时上游故障，用户的决定没有送到，不能返回成功或未找到',
+  );
+  check(decisions.length, 1, '审批应该交给上游一次');
+  check(duringDecision, [run], '上游还没有答复审批，此时读运行列表，状态不应提前改变');
+  check(await saved(), [run], '审批时上游故障，之后读运行列表，状态应仍是等待审批');
+
+  goOnline();
+  check((await approve('missing')).status, 404, '上游没有识别这次工具调用');
+  check(await saved(), [run], '上游没有识别工具调用，之后读运行列表，状态应仍是等待审批');
+
+  const retried = await approve('tool-7');
+  check(
+    [retried.status, retried.data.run?.status],
+    [200, 'running'],
+    '上游恢复后，用户应该还能对同一次工具调用再提交一次决定',
+  );
 });
 
 test('非法审批决定返回 400，未知工具调用返回 404', async () => {

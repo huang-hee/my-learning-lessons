@@ -18,9 +18,9 @@ export default defineConfig({
     },
   },
   test: {
-    environment: 'jsdom',
+    environment: 'node',
+    // 一个浏览器里最多同时开几个页面，每条要求用一个
+    maxConcurrency: 4,
     include: ['**/*.test.{ts,tsx}'],
-    // 判题用例之间不共享替换过的 fetch
-    unstubGlobals: true,
   },
 });

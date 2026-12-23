@@ -1,175 +1,95 @@
-from collections.abc import Sequence
+"""上线之后的几条规则：留哪些追踪、谁用新版、什么时候告警、能不能放行。"""
+
+# region imports
+import sys
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
+from metrics import Metrics
+from replay import Report
+from store import Task
 
-# region trace-types
+# endregion imports
+
+
+# region position
+def position(key: str) -> float:
+    """把一个字符串固定地放到 0 到 1 之间的某个位置。哪台机器、哪次启动，算出来都一样。"""
+    return 0
+
+
+# endregion position
+
+
+# region keep
+def keep(task: Task, rate: float) -> bool:
+    """这次任务的追踪留不留。出错和拒答的全留，其他的留下 rate 这么多。"""
+    return True
+
+
+# endregion keep
+
+
+# region pick-version
+def pick_version(user_id: str, experiment: str, percent: float) -> Literal["new", "old"]:
+    """灰度分流。experiment 不同，被选中的用户也不同。"""
+    return "old"
+
+
+# endregion pick-version
+
+
+# region rules
 @dataclass(frozen=True)
-class Span:
-    span_id: str
-    parent_id: str | None
-    name: Literal["agent", "retrieval", "model"]
-    elapsed_ms: int
-    status: Literal["ok", "error", "skipped"]
+class Rule:
+    signal: Literal["failure_rate", "refusal_rate", "cost_per_task"]
+    above: float  # 至少要高过这个数
+    times: float  # 还要高过平时的几倍
+    ceiling: float | None = None  # 高过这个数，不看平时也报
+    min_tasks: int = 20  # 样本不够时不下结论
 
 
+RULES = (
+    Rule("failure_rate", above=0.05, times=2, ceiling=0.5),
+    Rule("refusal_rate", above=0.05, times=2, ceiling=0.5),
+    Rule("cost_per_task", above=0, times=1.5),
+)
+# endregion rules
+
+
+# region alerts
+def check_alerts(recent: Metrics, usual: Metrics, rules: Sequence[Rule] = RULES) -> list[str]:
+    """返回触发了告警的信号。recent 是最近这个窗口，usual 是拿来对照的平时。"""
+    return []
+
+
+# endregion alerts
+
+
+# region gate
 @dataclass(frozen=True)
-class Trace:
-    trace_id: str
-    prompt_version: str
-    model: str
-    corpus_version: str
-    spans: tuple[Span, ...]
+class Decision:
+    allowed: bool
+    reasons: tuple[str, ...]  # 阻止的原因，放行时是空的
 
 
-# endregion trace-types
+def gate(report: Report, must_pass: Collection[str], token_limit: int) -> Decision:
+    """新版能不能上线。列出全部原因：和某道题有关的写明题号，通过的题变少时写「通过数」。"""
+    return Decision(True, ())
 
 
-@dataclass(frozen=True)
-class Run:
-    # 标识和状态由服务端产生。后三个字段是业务数据，不能交给追踪导出器。
-    trace_id: str
-    prompt_version: str
-    model: str
-    corpus_version: str
-    total_ms: int
-    retrieval_ms: int
-    model_ms: int
-    retrieval_ok: bool
-    model_ok: bool | None
-    question: str
-    answer_text: str
-    error_detail: str
+# endregion gate
 
 
-# region build-trace
-def build_trace(run: Run) -> Trace:
-    return Trace(run.trace_id, run.prompt_version, run.model, run.corpus_version, ())
+# region main
+def main(argv: Sequence[str] | None = None) -> int:
+    """给 CI 用：放行时退出码 0，阻止时退出码 1。"""
+    return 0
 
 
-# endregion build-trace
+if __name__ == "__main__":
+    sys.exit(main())
 
 
-# region feedback-types
-@dataclass(frozen=True)
-class Feedback:
-    trace_id: str
-    helpful: bool
-    comment: str
-
-
-@dataclass(frozen=True)
-class Attribution:
-    trace_id: str
-    helpful: bool
-    prompt_version: str | None
-    reason: Literal["unmatched", "retrieval_error", "model_error", "unconfirmed"]
-
-
-# endregion feedback-types
-
-
-# region attribute-feedback
-def attribute_feedback(traces: Sequence[Trace], feedback: Feedback) -> Attribution:
-    return Attribution(feedback.trace_id, feedback.helpful, None, "unmatched")
-
-
-# endregion attribute-feedback
-
-
-# region replay-types
-@dataclass(frozen=True)
-class Answer:
-    text: str | None  # None 表示拒答
-    source: str | None
-
-
-@dataclass(frozen=True)
-class Case:
-    case_id: str
-    question: str
-    expected: Answer
-
-
-@dataclass(frozen=True)
-class Result:
-    case_id: str
-    answer: Answer
-    input_tokens: int | None
-    output_tokens: int | None
-
-
-@dataclass(frozen=True)
-class Replay:
-    prompt_version: str
-    model: str
-    corpus_version: str
-    dataset_version: str
-    settings_version: str
-    results: tuple[Result, ...]
-
-
-# endregion replay-types
-
-
-# region report-types
-@dataclass(frozen=True)
-class Measurement:
-    passed: bool
-    tokens: int | None
-    budget: Literal["within", "exceeded", "unknown"]
-
-
-@dataclass(frozen=True)
-class Change:
-    case_id: str
-    before: Measurement
-    after: Measurement
-    outcome: Literal["improved", "regressed", "stable_pass", "stable_fail"]
-
-
-@dataclass(frozen=True)
-class Totals:
-    passed: int
-    tokens: int | None
-    exceeded: int
-    unknown: int
-
-
-@dataclass(frozen=True)
-class Report:
-    before_version: str
-    after_version: str
-    corpus_version: str
-    dataset_version: str
-    model: str
-    settings_version: str
-    token_limit: int
-    rows: tuple[Change, ...]
-    before: Totals
-    after: Totals
-
-
-# endregion report-types
-
-
-# region compare
-def compare_versions(
-    cases: Sequence[Case], baseline: Replay, candidate: Replay, *, token_limit: int
-) -> Report:
-    empty = Totals(0, None, 0, 0)
-    return Report(
-        baseline.prompt_version,
-        candidate.prompt_version,
-        baseline.corpus_version,
-        baseline.dataset_version,
-        baseline.model,
-        baseline.settings_version,
-        token_limit,
-        (),
-        empty,
-        empty,
-    )
-
-
-# endregion compare
+# endregion main

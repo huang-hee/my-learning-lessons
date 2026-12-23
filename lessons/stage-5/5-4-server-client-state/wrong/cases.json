@@ -1,0 +1,691 @@
+{
+  "cases": [
+    {
+      "shortcut": "没有合并正在进行的请求，每个组件挂载都发一次",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "    if (entry.state.fetching) return;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["同一个键被几处同时使用时，只发一次请求，结果一起更新"]
+    },
+    {
+      "shortcut": "不经过缓存：响应写进组件自己的状态，组件离开或换了键，旧响应照样写进来",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "import { useCallback, useEffect, useEffectEvent, useSyncExternalStore } from 'react';",
+          "replace": "import { useEffect, useEffectEvent, useState } from 'react';"
+        },
+        {
+          "file": "src/request-cache.ts",
+          "find": "export function useRequest<T>(\n  cache: RequestCache,\n  key: RequestKey,\n  fetcher: Fetcher<T>,\n): RequestState<T> {\n  const hash = hashKey(key);\n  const subscribe = useCallback(\n    (listener: () => void) => cache.subscribe(hash, listener),\n    [cache, hash],\n  );\n  const state = useSyncExternalStore(subscribe, () => cache.getState(hash));\n\n  // fetcher 每次渲染都是新函数，不能让它触发请求\n  const ensure = useEffectEvent(() => cache.ensure(hash, fetcher));\n  useEffect(() => ensure(), [cache, hash]);\n\n  return state as RequestState<T>;\n}\n",
+          "replace": "export function useRequest<T>(\n  cache: RequestCache,\n  key: RequestKey,\n  fetcher: Fetcher<T>,\n): RequestState<T> {\n  const hash = hashKey(key);\n  const [state, setState] = useState<RequestState<T>>({\n    data: undefined,\n    error: null,\n    fetching: true,\n  });\n  const load = useEffectEvent(() => {\n    fetcher().then(\n      (data) => setState({ data, error: null, fetching: false }),\n      (error: unknown) => setState({ data: undefined, error, fetching: false }),\n    );\n  });\n  useEffect(() => load(), [cache, hash]);\n  return state;\n}\n"
+        }
+      ],
+      "fails": [
+        "同一个键被几处同时使用时，只发一次请求，结果一起更新",
+        "换键、失效或清空以后，之前的请求晚到也不会写进来",
+        "没过期直接用缓存；过期后先显示旧数据再更新，更新失败也不丢旧数据",
+        "失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除"
+      ]
+    },
+    {
+      "shortcut": "键只取第一段，不同会话共用一份数据",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "=> JSON.stringify(key);",
+          "replace": "=> JSON.stringify(key.slice(0, 1));"
+        }
+      ],
+      "fails": [
+        "换键、失效或清空以后，之前的请求晚到也不会写进来",
+        "失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除"
+      ]
+    },
+    {
+      "shortcut": "过期以后先清空旧数据，再重新请求",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "    update(entry, { fetching: true });",
+          "replace": "    update(entry, { data: undefined, fetching: true });"
+        }
+      ],
+      "fails": ["没过期直接用缓存；过期后先显示旧数据再更新，更新失败也不丢旧数据"]
+    },
+    {
+      "shortcut": "不看有没有过期，每次用到都重新请求",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "  staleTime = 0,\n",
+          "replace": ""
+        },
+        {
+          "file": "src/request-cache.ts",
+          "find": "    const fresh = entry.updatedAt > 0 && Date.now() - entry.updatedAt < staleTime;\n    if (!fresh) void start(entry);",
+          "replace": "    void start(entry);"
+        }
+      ],
+      "fails": [
+        "换键、失效或清空以后，之前的请求晚到也不会写进来",
+        "没过期直接用缓存；过期后先显示旧数据再更新，更新失败也不丢旧数据",
+        "失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除"
+      ]
+    },
+    {
+      "shortcut": "有数据就一直用，从来不检查过期",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": " && Date.now() - entry.updatedAt < staleTime",
+          "replace": ""
+        }
+      ],
+      "fails": ["没过期直接用缓存；过期后先显示旧数据再更新，更新失败也不丢旧数据"]
+    },
+    {
+      "shortcut": "后台更新失败时把旧数据一起清掉",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "update(entry, { error, fetching: false });",
+          "replace": "update(entry, { data: undefined, error, fetching: false });"
+        }
+      ],
+      "fails": ["没过期直接用缓存；过期后先显示旧数据再更新，更新失败也不丢旧数据"]
+    },
+    {
+      "shortcut": "失效只做标记，正在页面上的组件不会更新",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "      if (entry.listeners.size > 0) void start(entry);\n      else if (entry.state.fetching)",
+          "replace": "      if (entry.state.fetching)"
+        }
+      ],
+      "fails": [
+        "换键、失效或清空以后，之前的请求晚到也不会写进来",
+        "失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除"
+      ]
+    },
+    {
+      "shortcut": "失效时没人使用的键也立即重新请求",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "      if (entry.listeners.size > 0) void start(entry);\n      else if",
+          "replace": "      if (entry.fetcher) void start(entry);\n      else if"
+        }
+      ],
+      "fails": ["失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除"]
+    },
+    {
+      "shortcut": "键用短横线拼接，按开头几个字符判断要不要失效",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "=> JSON.stringify(key);",
+          "replace": "=> key.join('-');"
+        },
+        {
+          "file": "src/request-cache.ts",
+          "find": "hashKey(prefix).slice(0, -1);",
+          "replace": "hashKey(prefix);"
+        },
+        {
+          "file": "src/request-cache.ts",
+          "find": "!hash.startsWith(`${opening},`) && hash !== `${opening}]`",
+          "replace": "!hash.startsWith(opening)"
+        }
+      ],
+      "fails": ["失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除"]
+    },
+    {
+      "shortcut": "失效时正好有请求在路上，就等它的结果",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "      entry.updatedAt = 0;\n      // 还没",
+          "replace": "      if (entry.state.fetching) continue;\n      entry.updatedAt = 0;\n      // 还没"
+        }
+      ],
+      "fails": ["换键、失效或清空以后，之前的请求晚到也不会写进来"]
+    },
+    {
+      "shortcut": "清空缓存时没有作废还在路上的请求",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "      entry.run += 1;\n      entry.updatedAt = 0;\n      update(entry, emptyState);",
+          "replace": "      entry.updatedAt = 0;\n      update(entry, emptyState);"
+        }
+      ],
+      "fails": ["换键、失效或清空以后，之前的请求晚到也不会写进来"]
+    },
+    {
+      "shortcut": "组件离开时开始计时，回来以后没有取消",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "    clearTimeout(entry.removeTimer);\n    entry.listeners.add(listener);",
+          "replace": "    entry.listeners.add(listener);"
+        }
+      ],
+      "fails": ["失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除"]
+    },
+    {
+      "shortcut": "数据一直留着，从来不删除",
+      "edits": [
+        {
+          "file": "src/request-cache.ts",
+          "find": "      entry.removeTimer = setTimeout(() => entries.delete(hash), keepTime);\n",
+          "replace": ""
+        },
+        {
+          "file": "src/request-cache.ts",
+          "find": "  keepTime = 300_000,\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除"]
+    },
+    {
+      "shortcut": "刷新失败时清空已经读到的列表",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "if (requestId === latestRead) update({ readError: true });",
+          "replace": "if (requestId === latestRead) update({ confirmed: null, readError: true });"
+        }
+      ],
+      "fails": [
+        "切换账号后只显示当前账号的会话和提示，切回来直接显示它的列表",
+        "没有等到响应时保留目标状态，重新读到列表后再决定"
+      ]
+    },
+    {
+      "shortcut": "每次切回账号都重新读取列表",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "if (!state.confirmed && !state.refreshing)",
+          "replace": "if (!state.refreshing)"
+        }
+      ],
+      "fails": ["切换账号后只显示当前账号的会话和提示，切回来直接显示它的列表"]
+    },
+    {
+      "shortcut": "读取回来就整份替换，不比较版本",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "      const response = await api.list(account);\n      update({ confirmed: newest(state.confirmed, response) });",
+          "replace": "      const response = await api.list(account);\n      update({ confirmed: response });"
+        }
+      ],
+      "fails": ["晚到的旧快照不能覆盖已确认的较新快照"]
+    },
+    {
+      "shortcut": "前一次刷新失败，盖掉了后一次刷新的成功",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "      if (requestId === latestRead) update({ readError: true });",
+          "replace": "      update({ readError: true });"
+        }
+      ],
+      "fails": ["晚到的旧快照不能覆盖已确认的较新快照"]
+    },
+    {
+      "shortcut": "叠加待确认状态时用了或运算，恢复操作不会立即生效",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "archived: write.archived } : row;\n  });",
+          "replace": "archived: write.archived || row.archived } : row;\n  });"
+        }
+      ],
+      "fails": ["归档和恢复立即更新，同一行不重复发送，被拒绝时只撤销该行"]
+    },
+    {
+      "shortcut": "等到响应回来才改行的状态",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "    return write ? { ...row, archived: write.archived } : row;",
+          "replace": "    return write ? { ...row } : row;"
+        }
+      ],
+      "fails": [
+        "归档和恢复立即更新，同一行不重复发送，被拒绝时只撤销该行",
+        "没有等到响应时保留目标状态，重新读到列表后再决定"
+      ]
+    },
+    {
+      "mistake": "一行被拒绝，另一行已经成功的归档也撤销了",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "    mark(id, { run, archived, status: 'sending' });\n    try",
+          "replace": "    mark(id, { run, archived, status: 'sending' });\n    const before = state.confirmed;\n    try"
+        },
+        {
+          "file": "src/session-cache.ts",
+          "find": "        mark(id, null, true);\n      }",
+          "replace": "        update({ confirmed: before });\n        mark(id, null, true);\n      }"
+        }
+      ],
+      "fails": ["归档和恢复立即更新，同一行不重复发送，被拒绝时只撤销该行"]
+    },
+    {
+      "mistake": "页面说归档失败，刷新以后它却已经归档",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "    } catch (error) {\n      if (error instanceof UnknownResultError) {\n        // 可能已经执行了：保留目标状态，重新读取列表再决定\n        mark(id, { run, archived, status: 'checking' });\n        await refresh();\n      } else {\n        mark(id, null, true);\n      }\n    }",
+          "replace": "    } catch {\n      mark(id, null, true);\n    }"
+        },
+        {
+          "file": "src/session-cache.ts",
+          "find": "import { UnknownResultError } from './session-api.ts';\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["没有等到响应时保留目标状态，重新读到列表后再决定"]
+    },
+    {
+      "shortcut": "写入响应回来就整份替换，不比较版本",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "      const response = await api.setArchived(account, { id, archived });\n      update({ confirmed: newest(state.confirmed, response) });",
+          "replace": "      const response = await api.setArchived(account, { id, archived });\n      update({ confirmed: response });"
+        }
+      ],
+      "fails": ["晚到的旧快照不能覆盖已确认的较新快照"]
+    },
+    {
+      "shortcut": "没有等到响应就当成已经成功",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "        mark(id, { run, archived, status: 'checking' });\n        await refresh();",
+          "replace": "        const { confirmed } = state;\n        const rows = confirmed!.rows.map((row) => (row.id === id ? { ...row, archived } : row));\n        update({ confirmed: { ...confirmed!, rows } });\n        mark(id, null);"
+        }
+      ],
+      "fails": ["没有等到响应时保留目标状态，重新读到列表后再决定"]
+    },
+    {
+      "shortcut": "核对用的读取失败以后，当成写入失败",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "if (!readOk) return mark(id, { ...write, status: 'unknown' });",
+          "replace": "if (!readOk) return mark(id, null, true);"
+        }
+      ],
+      "fails": ["没有等到响应时保留目标状态，重新读到列表后再决定"]
+    },
+    {
+      "shortcut": "拿写入之前就开始的读取来判断写入结果",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "      for (const [id, write] of unsure) reconcile(id, write, true);",
+          "replace": "      for (const [id, write] of state.pending) {\n        if (write.status !== 'sending') reconcile(id, write, true);\n      }"
+        }
+      ],
+      "fails": ["没有等到响应时保留目标状态，重新读到列表后再决定"]
+    },
+    {
+      "shortcut": "只靠按钮禁用防止重复提交",
+      "edits": [
+        {
+          "file": "src/session-cache.ts",
+          "find": "    if (state.pending.has(id)) return;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["归档和恢复立即更新，同一行不重复发送，被拒绝时只撤销该行"]
+    },
+    {
+      "mistake": "切到周宁，看到的还是林晓的会话",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "list: (account: AccountId) => ['sessions', account, 'list'] as const",
+          "replace": "list: (_account: AccountId) => ['sessions', 'list'] as const"
+        }
+      ],
+      "fails": [
+        "查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据",
+        "后台刷新不会冲掉待确认的目标状态，被拒绝的写入只撤销该行且不重试",
+        "没有等到响应时用同一个幂等键重试，重试用完以重新读到的列表为准",
+        "退出登录后清掉数据，晚到的响应不再写入"
+      ]
+    },
+    {
+      "shortcut": "详情的键里没有会话 ID",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "detail: (account: AccountId, id: string) => ['sessions', account, 'detail', id] as const",
+          "replace": "detail: (account: AccountId, _id: string) => ['sessions', account, 'detail'] as const"
+        }
+      ],
+      "fails": ["查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据"]
+    },
+    {
+      "mistake": "详情已经更新，标题旁边还是旧状态",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "import {\n  queryOptions,",
+          "replace": "import { useState } from 'react';\nimport {\n  queryOptions,"
+        },
+        {
+          "file": "src/query-sessions.ts",
+          "find": "  return useQuery({\n    queryKey: sessionKeys.detail(account, id),\n    queryFn: ({ signal }) => api.detail(account, id, signal),\n  });",
+          "replace": "  const query = useQuery({\n    queryKey: sessionKeys.detail(account, id),\n    queryFn: ({ signal }) => api.detail(account, id, signal),\n  });\n  // 把读到的详情拷进组件自己的状态，换会话时才再拷一次\n  const [copy, setCopy] = useState(query.data);\n  if (query.data && copy?.id !== id) setCopy(query.data);\n  return { ...query, data: copy };"
+        }
+      ],
+      "fails": ["查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据"]
+    },
+    {
+      "mistake": "归档刚点完，过一会又退回进行中",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "    onSuccess: (response) => {",
+          "replace": "    onMutate: ({ id, archived }) => {\n      // 目标状态直接写进缓存\n      client.setQueryData<ListSnapshot>(\n        sessionKeys.list(account),\n        (old) =>\n          old && {\n            ...old,\n            rows: old.rows.map((row) => (row.id === id ? { ...row, archived } : row)),\n          },\n      );\n    },\n    onSuccess: (response) => {"
+        },
+        {
+          "file": "src/query-sessions.ts",
+          "find": "return step === 'failed' ? row : { ...row, archived: write.archived };",
+          "replace": "return row;"
+        }
+      ],
+      "fails": ["后台刷新不会冲掉待确认的目标状态，被拒绝的写入只撤销该行且不重试"]
+    },
+    {
+      "shortcut": "写入以后让列表失效，但是沿用还没回来的旧读取",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "      // 第一次读取还没回来时，失效会沿用那次旧读取，所以先取消\n      await client.cancelQueries(filters);\n      await client.invalidateQueries(filters);",
+          "replace": "      await client.invalidateQueries(filters, { cancelRefetch: false });"
+        }
+      ],
+      "fails": [
+        "查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据",
+        "后台刷新不会冲掉待确认的目标状态，被拒绝的写入只撤销该行且不重试"
+      ]
+    },
+    {
+      "shortcut": "详情第一次读取还没回来时归档，只让它失效，没有先取消",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "      // 第一次读取还没回来时，失效会沿用那次旧读取，所以先取消\n      await client.cancelQueries(filters);\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据"]
+    },
+    {
+      "shortcut": "写入以后让数据失效，但是没有等它重新读完",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "      await client.invalidateQueries(filters);",
+          "replace": "      void client.invalidateQueries(filters);"
+        }
+      ],
+      "fails": ["没有等到响应时用同一个幂等键重试，重试用完以重新读到的列表为准"]
+    },
+    {
+      "shortcut": "写入响应直接放进 TanStack Query 的缓存，不比较版本",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "(old) => old && newest(old, response),",
+          "replace": "(old) => old && response,"
+        },
+        {
+          "file": "src/query-sessions.ts",
+          "find": "import { newest } from './sessions-model.ts';\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["后台刷新不会冲掉待确认的目标状态，被拒绝的写入只撤销该行且不重试"]
+    },
+    {
+      "shortcut": "没有检查同一行是不是正在写，只靠按钮禁用",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "    const busy = client.isMutating({\n      mutationKey: archiveKey(account),\n      predicate: (mutation) => (mutation as ArchiveMutation).state.variables?.id === id,\n    });\n    if (busy === 0) mutate(",
+          "replace": "    mutate("
+        }
+      ],
+      "fails": ["后台刷新不会冲掉待确认的目标状态，被拒绝的写入只撤销该行且不重试"]
+    },
+    {
+      "shortcut": "读取详情时没有把 signal 传给请求",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "queryFn: ({ signal }) => api.detail(account, id, signal),",
+          "replace": "queryFn: () => api.detail(account, id),"
+        }
+      ],
+      "fails": ["查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据"]
+    },
+    {
+      "shortcut": "读取列表时没有把 signal 传给请求",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "queryFn: ({ signal }) => api.list(account, signal),",
+          "replace": "queryFn: () => api.list(account),"
+        }
+      ],
+      "fails": ["查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据"]
+    },
+    {
+      "shortcut": "明确被拒绝的写入也自动重试",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "error instanceof UnknownResultError && count < 2,",
+          "replace": "error instanceof Error && count < 2,"
+        }
+      ],
+      "fails": ["后台刷新不会冲掉待确认的目标状态，被拒绝的写入只撤销该行且不重试"]
+    },
+    {
+      "shortcut": "每次重试都换一个新的幂等键",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "mutationFn: (request: ArchiveRequest) => api.setArchived(account, request),",
+          "replace": "mutationFn: (request: ArchiveRequest) =>\n      api.setArchived(account, { ...request, key: crypto.randomUUID() }),"
+        }
+      ],
+      "fails": ["没有等到响应时用同一个幂等键重试，重试用完以重新读到的列表为准"]
+    },
+    {
+      "shortcut": "没有等到响应时不重试，也没有带幂等键",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "    retry: (count, error) => error instanceof UnknownResultError && count < 2,\n",
+          "replace": ""
+        },
+        {
+          "file": "src/query-sessions.ts",
+          "find": ", key: crypto.randomUUID() }",
+          "replace": "  }"
+        }
+      ],
+      "fails": ["没有等到响应时用同一个幂等键重试，重试用完以重新读到的列表为准"]
+    },
+    {
+      "shortcut": "重试用完以后不看列表，直接当成失败",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "      if (row.archived === write.archived) return row;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["没有等到响应时用同一个幂等键重试，重试用完以重新读到的列表为准"]
+    },
+    {
+      "mistake": "归档成功了，打开着的详情还是「进行中」",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "const filters = { queryKey: sessionKeys.account(account) };",
+          "replace": "const filters = { queryKey: [account, 'sessions'] };"
+        }
+      ],
+      "fails": [
+        "查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据",
+        "后台刷新不会冲掉待确认的目标状态，被拒绝的写入只撤销该行且不重试",
+        "没有等到响应时用同一个幂等键重试，重试用完以重新读到的列表为准"
+      ]
+    },
+    {
+      "shortcut": "写入以后让所有账号的数据都失效",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "const filters = { queryKey: sessionKeys.account(account) };",
+          "replace": "const filters = { queryKey: ['sessions'] };"
+        }
+      ],
+      "fails": ["查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据"]
+    },
+    {
+      "shortcut": "退出登录没有清掉缓存",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "  client.removeQueries({ queryKey: sessionKeys.account(account) });\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["退出登录后清掉数据，晚到的响应不再写入"]
+    },
+    {
+      "shortcut": "退出以后才到的写入响应，把清掉的列表又写了回来",
+      "edits": [
+        {
+          "file": "src/query-sessions.ts",
+          "find": "(old) => old && newest(old, response),",
+          "replace": "(old) => newest(old, response),"
+        }
+      ],
+      "fails": ["退出登录后清掉数据，晚到的响应不再写入"]
+    },
+    {
+      "shortcut": "所有账号共用一个存储键",
+      "edits": [
+        {
+          "file": "src/view-preferences.ts",
+          "find": "preferenceKey(account: AccountId) {\n  return `workbench:preference:${account}/sessions/filter`;",
+          "replace": "preferenceKey(_account: AccountId) {\n  return 'workbench:preference:sessions/filter';"
+        }
+      ],
+      "fails": ["正在看的会话和筛选写在地址里，筛选偏好按账号保存，存储出错也能用"]
+    },
+    {
+      "shortcut": "读到什么就用什么，不检查取值",
+      "edits": [
+        {
+          "file": "src/view-preferences.ts",
+          "find": "if (value === 'all' || value === 'active' || value === 'archived') return value;",
+          "replace": "return value as SessionFilter;"
+        }
+      ],
+      "fails": ["正在看的会话和筛选写在地址里，筛选偏好按账号保存，存储出错也能用"]
+    },
+    {
+      "shortcut": "浏览器不允许写存储时，切换筛选会抛错",
+      "edits": [
+        {
+          "file": "src/view-preferences.ts",
+          "find": "  try {\n    localStorage.setItem(preferenceKey(account), JSON.stringify(filter));\n  } catch {\n    // 写入可能失败，筛选仍由当前页面的 React 状态驱动。\n  }",
+          "replace": "  localStorage.setItem(preferenceKey(account), JSON.stringify(filter));"
+        }
+      ],
+      "fails": ["正在看的会话和筛选写在地址里，筛选偏好按账号保存，存储出错也能用"]
+    },
+    {
+      "shortcut": "改了地址，没有通知页面",
+      "edits": [
+        {
+          "file": "src/view-in-url.ts",
+          "find": "  listeners.forEach((listener) => listener());\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据"]
+    },
+    {
+      "shortcut": "按后退时地址变了，页面没有跟着变",
+      "edits": [
+        {
+          "file": "src/view-in-url.ts",
+          "find": "  // 浏览器的前进后退会触发 popstate，自己调用 pushState 不会，所以另外通知\n  window.addEventListener('popstate', listener);\n",
+          "replace": ""
+        },
+        {
+          "file": "src/view-in-url.ts",
+          "find": "    window.removeEventListener('popstate', listener);\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["正在看的会话和筛选写在地址里，筛选偏好按账号保存，存储出错也能用"]
+    },
+    {
+      "shortcut": "打开会话只替换地址，后退会直接离开页面",
+      "edits": [
+        {
+          "file": "src/view-in-url.ts",
+          "find": "window.history[`${how}State`]",
+          "replace": "window.history.replaceState"
+        }
+      ],
+      "fails": ["正在看的会话和筛选写在地址里，筛选偏好按账号保存，存储出错也能用"]
+    },
+    {
+      "shortcut": "换掉一项时，把地址里其他参数也丢了",
+      "edits": [
+        {
+          "file": "src/view-in-url.ts",
+          "find": "  const params = new URLSearchParams(search);\n  for",
+          "replace": "  const params = new URLSearchParams();\n  for"
+        }
+      ],
+      "fails": ["正在看的会话和筛选写在地址里，筛选偏好按账号保存，存储出错也能用"]
+    },
+    {
+      "shortcut": "地址里的筛选写成什么就用什么",
+      "edits": [
+        {
+          "file": "src/view-in-url.ts",
+          "find": "  const filter = params.get('filter');\n  const known = filter === 'all' || filter === 'active' || filter === 'archived';\n  return { session: params.get('session'), filter: known ? filter : null };",
+          "replace": "  return {\n    session: params.get('session'),\n    filter: params.get('filter') as SessionFilter | null,\n  };"
+        }
+      ],
+      "fails": ["正在看的会话和筛选写在地址里，筛选偏好按账号保存，存储出错也能用"]
+    }
+  ]
+}

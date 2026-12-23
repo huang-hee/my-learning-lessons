@@ -1,0 +1,369 @@
+{
+  "cases": [
+    {
+      "mistake": "换成了 ConcurrentHashMap，次数还是少",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/UsageMeter.java",
+          "find": "        bySession.merge(sessionId, new Usage(1, inputTokens, outputTokens), Usage::plus);",
+          "replace": [
+            "        Usage before = bySession.getOrDefault(sessionId, Usage.ZERO);",
+            "        bySession.put(sessionId, before.plus(new Usage(1, inputTokens, outputTokens)));"
+          ]
+        }
+      ],
+      "fails": ["add 在多个线程里同时调用，次数和 token 数一笔都不丢"]
+    },
+    {
+      "mistake": "加了锁，同一个会话还是启动了两次",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/RunRegistry.java",
+          "find": "        return active.computeIfAbsent(sessionId, id -> launcher.get());",
+          "replace": [
+            "        Run running = active.get(sessionId);",
+            "        if (running != null) return running;",
+            "        synchronized (this) {",
+            "            Run started = launcher.get();",
+            "            active.put(sessionId, started);",
+            "            return started;",
+            "        }"
+          ]
+        }
+      ],
+      "fails": ["startOrJoin 在同一个会话上同时调用，只启动一次运行，大家拿到同一个"]
+    },
+    {
+      "mistake": "两个方向互转，请求全部卡住",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/QuotaBook.java",
+          "find": [
+            "        boolean fromFirst = from.compareTo(to) < 0;",
+            "        Account first = accounts.get(fromFirst ? from : to);",
+            "        Account second = accounts.get(fromFirst ? to : from);"
+          ],
+          "replace": [
+            "        Account first = accounts.get(from);",
+            "        Account second = accounts.get(to);"
+          ]
+        }
+      ],
+      "fails": ["transfer 几个方向同时进行也不会卡死，总额度不变"]
+    },
+    {
+      "mistake": "点了批准，有的工具调用还在等",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "        notifyAll();",
+          "replace": "        notify();"
+        }
+      ],
+      "fails": ["decide 同时调用只认第一次，每个在等的线程都拿到这个决定"]
+    },
+    {
+      "mistake": "调用了 interrupt，线程没有停",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "            TimeUnit.NANOSECONDS.timedWait(this, left);",
+          "replace": [
+            "            try {",
+            "                TimeUnit.NANOSECONDS.timedWait(this, left);",
+            "            } catch (InterruptedException ignored) {",
+            "                continue;",
+            "            }"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "    public synchronized Decision awaitDecision(Duration timeout) throws InterruptedException {",
+          "replace": "    public synchronized Decision awaitDecision(Duration timeout) {"
+        }
+      ],
+      "fails": ["awaitDecision 等待中被中断，抛出 InterruptedException"]
+    },
+    {
+      "shortcut": "次数和两种 token 各用一个原子计数器，读的时候对不上",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/UsageMeter.java",
+          "find": "    private final ConcurrentHashMap<String, Usage> bySession = new ConcurrentHashMap<>();",
+          "replace": [
+            "    private static final class Counters {",
+            "        private final java.util.concurrent.atomic.LongAdder calls =",
+            "                new java.util.concurrent.atomic.LongAdder();",
+            "        private final java.util.concurrent.atomic.LongAdder input =",
+            "                new java.util.concurrent.atomic.LongAdder();",
+            "        private final java.util.concurrent.atomic.LongAdder output =",
+            "                new java.util.concurrent.atomic.LongAdder();",
+            "    }",
+            "",
+            "    private final ConcurrentHashMap<String, Counters> bySession = new ConcurrentHashMap<>();"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/UsageMeter.java",
+          "find": "        bySession.merge(sessionId, new Usage(1, inputTokens, outputTokens), Usage::plus);",
+          "replace": [
+            "        Counters counters = bySession.computeIfAbsent(sessionId, id -> new Counters());",
+            "        counters.calls.increment();",
+            "        counters.input.add(inputTokens);",
+            "        counters.output.add(outputTokens);"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/UsageMeter.java",
+          "find": "        return Map.copyOf(bySession);",
+          "replace": [
+            "        Map<String, Usage> all = new java.util.HashMap<>();",
+            "        bySession.forEach((id, counters) ->",
+            "                all.put(id, new Usage(counters.calls.sum(), counters.input.sum(), counters.output.sum())));",
+            "        return all;"
+          ]
+        }
+      ],
+      "fails": ["snapshot 里的次数和 token 数对得上，拿到之后不再变化"]
+    },
+    {
+      "shortcut": "snapshot 直接返回内部的 Map",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/UsageMeter.java",
+          "find": "        return Map.copyOf(bySession);",
+          "replace": "        return bySession;"
+        }
+      ],
+      "fails": ["snapshot 里的次数和 token 数对得上，拿到之后不再变化"]
+    },
+    {
+      "shortcut": "先启动运行，再看有没有别人启动过",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/RunRegistry.java",
+          "find": "        return active.computeIfAbsent(sessionId, id -> launcher.get());",
+          "replace": [
+            "        Run started = launcher.get();",
+            "        Run running = active.putIfAbsent(sessionId, started);",
+            "        return running == null ? started : running;"
+          ]
+        }
+      ],
+      "fails": ["startOrJoin 在同一个会话上同时调用，只启动一次运行，大家拿到同一个"]
+    },
+    {
+      "shortcut": "finish 不看是不是自己的运行",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/RunRegistry.java",
+          "find": "        return active.remove(sessionId, run);",
+          "replace": "        return active.remove(sessionId) != null;"
+        }
+      ],
+      "fails": ["finish 只清掉自己那次运行，迟到的 finish 不影响新的运行"]
+    },
+    {
+      "shortcut": "转额度时去掉锁",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/QuotaBook.java",
+          "find": [
+            "        synchronized (first) {",
+            "            synchronized (second) {",
+            "                return move(accounts.get(from), accounts.get(to), amount);",
+            "            }",
+            "        }"
+          ],
+          "replace": "        return move(accounts.get(from), accounts.get(to), amount);"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/QuotaBook.java",
+          "find": [
+            "        boolean fromFirst = from.compareTo(to) < 0;",
+            "        Account first = accounts.get(fromFirst ? from : to);",
+            "        Account second = accounts.get(fromFirst ? to : from);"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "transfer 几个方向同时进行也不会卡死，总额度不变",
+        "transfer 同时从一个会话扣也不会扣成负数，额度不够时返回 false"
+      ]
+    },
+    {
+      "shortcut": "额度够不够在拿锁之前检查",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/QuotaBook.java",
+          "find": ["        synchronized (first) {", "            synchronized (second) {"],
+          "replace": [
+            "        if (accounts.get(from).balance < amount) return false;",
+            "        synchronized (first) {",
+            "            synchronized (second) {"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/QuotaBook.java",
+          "find": "        if (from.balance < amount) return false;",
+          "replace": ""
+        }
+      ],
+      "fails": ["transfer 同时从一个会话扣也不会扣成负数，额度不够时返回 false"]
+    },
+    {
+      "shortcut": "后来的决定覆盖前面的",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "        if (decision != null) return false;",
+          "replace": ""
+        }
+      ],
+      "fails": ["decide 同时调用只认第一次，每个在等的线程都拿到这个决定"]
+    },
+    {
+      "shortcut": "被叫醒后不检查有没有决定",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": [
+            "        long deadline = System.nanoTime() + timeout.toNanos();",
+            "        while (decision == null) {",
+            "            long left = deadline - System.nanoTime();",
+            "            if (left <= 0) return Decision.EXPIRED;",
+            "            TimeUnit.NANOSECONDS.timedWait(this, left);",
+            "        }",
+            "        return decision;"
+          ],
+          "replace": [
+            "        if (decision == null) TimeUnit.NANOSECONDS.timedWait(this, timeout.toNanos());",
+            "        return decision == null ? Decision.EXPIRED : decision;"
+          ]
+        }
+      ],
+      "fails": ["awaitDecision 到时间才返回 EXPIRED，中途被叫醒不会提前返回，也不会重新计时"]
+    },
+    {
+      "shortcut": "每次被叫醒都重新等一个完整的 timeout",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": [
+            "        long deadline = System.nanoTime() + timeout.toNanos();",
+            "        while (decision == null) {",
+            "            long left = deadline - System.nanoTime();",
+            "            if (left <= 0) return Decision.EXPIRED;",
+            "            TimeUnit.NANOSECONDS.timedWait(this, left);",
+            "        }",
+            "        return decision;"
+          ],
+          "replace": [
+            "        while (decision == null) {",
+            "            long begin = System.nanoTime();",
+            "            TimeUnit.NANOSECONDS.timedWait(this, timeout.toNanos());",
+            "            if (System.nanoTime() - begin >= timeout.toNanos()) return Decision.EXPIRED;",
+            "        }",
+            "        return decision;"
+          ]
+        }
+      ],
+      "fails": ["awaitDecision 到时间才返回 EXPIRED，中途被叫醒不会提前返回，也不会重新计时"]
+    },
+    {
+      "shortcut": "用死循环等决定，占满一个核",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "    private Decision decision;",
+          "replace": "    private volatile Decision decision;"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "    public synchronized Decision awaitDecision(",
+          "replace": "    public Decision awaitDecision("
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "            TimeUnit.NANOSECONDS.timedWait(this, left);",
+          "replace": "            Thread.onSpinWait();"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "throws InterruptedException {",
+          "replace": "{"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "import java.util.concurrent.TimeUnit;",
+          "replace": ""
+        }
+      ],
+      "fails": ["decide 同时调用只认第一次，每个在等的线程都拿到这个决定"]
+    },
+    {
+      "shortcut": "只有 add 加锁，snapshot 不加锁",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/UsageMeter.java",
+          "find": "    private final ConcurrentHashMap<String, Usage> bySession = new ConcurrentHashMap<>();",
+          "replace": "    private final Map<String, Usage> bySession = new java.util.HashMap<>();"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/UsageMeter.java",
+          "find": "    public void add(",
+          "replace": "    public synchronized void add("
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/UsageMeter.java",
+          "find": "import java.util.concurrent.ConcurrentHashMap;",
+          "replace": ""
+        }
+      ],
+      "fails": ["snapshot 里的次数和 token 数对得上，拿到之后不再变化"]
+    },
+    {
+      "shortcut": "finish 先查是不是自己的，再删",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/RunRegistry.java",
+          "find": "        return active.remove(sessionId, run);",
+          "replace": [
+            "        if (!run.equals(active.get(sessionId))) return false;",
+            "        active.remove(sessionId);",
+            "        return true;"
+          ]
+        }
+      ],
+      "fails": ["finish 只清掉自己那次运行，迟到的 finish 不影响新的运行"]
+    },
+    {
+      "shortcut": "剩下的时间换算成毫秒，不到 1 毫秒时变成 wait(0)",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "            TimeUnit.NANOSECONDS.timedWait(this, left);",
+          "replace": "            wait(left / 1_000_000);"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ApprovalGate.java",
+          "find": "import java.util.concurrent.TimeUnit;",
+          "replace": ""
+        }
+      ],
+      "fails": ["awaitDecision 到时间才返回 EXPIRED，中途被叫醒不会提前返回，也不会重新计时"]
+    },
+    {
+      "shortcut": "按 hashCode 决定先拿谁的锁",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/QuotaBook.java",
+          "find": "        boolean fromFirst = from.compareTo(to) < 0;",
+          "replace": "        boolean fromFirst = from.hashCode() < to.hashCode();"
+        }
+      ],
+      "fails": ["transfer 几个方向同时进行也不会卡死，总额度不变"]
+    }
+  ]
+}

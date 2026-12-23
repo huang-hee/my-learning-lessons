@@ -5,10 +5,10 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from 'node:http';
-import { createServer, type AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Plugin } from 'vite';
+import { confirmOwner, PortTakenError, withFreePort } from '../ports/index.ts';
 
 /**
  * Vite 插件：开发服务器启动时一并启动 projects/agent-core/node 作为后端，
@@ -51,30 +51,13 @@ const DEFAULT_LLM_BASE_URL = 'http://127.0.0.1:4010/v1';
 /** 关掉标准输入后，等看护进程自己收尾的最长时间（服务按规格 5 秒内退出） */
 const STOP_GRACE_MS = 8000;
 
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
 /** 启动后端并等它就绪。插件内部用它，判题测试也可以直接用。 */
 export async function startAgentBackend(options: AgentBackendOptions = {}): Promise<AgentBackend> {
-  try {
-    return await launch(options);
-  } catch (error) {
-    // 空闲端口在查到和服务监听之间被别的程序抢走时，换一个端口再试一次
-    if (error instanceof PortTakenError) return launch(options);
-    throw error;
-  }
+  return withFreePort((port) => launch(options, port));
 }
 
-class PortTakenError extends Error {}
-
-async function launch(options: AgentBackendOptions): Promise<AgentBackend> {
+async function launch(options: AgentBackendOptions, port: number): Promise<AgentBackend> {
   const apiKey = options.apiKey ?? 'demo-key';
-  const port = await freePort();
   const supervisor: ChildProcessWithoutNullStreams = spawn(
     process.execPath,
     [SUPERVISOR, options.serviceDir ?? DEFAULT_SERVICE_DIR],
@@ -118,8 +101,10 @@ async function launch(options: AgentBackendOptions): Promise<AgentBackend> {
 
   try {
     await waitUntilReady(url, supervisor, options.startupTimeoutMs ?? 15_000);
+    confirmOwner(port, supervisor.pid!);
   } catch (error) {
     await stop();
+    if (error instanceof PortTakenError) throw error;
     // Node 参考实现报「端口 N 已被占用」，其他实现多半带 EADDRINUSE
     if (/EADDRINUSE|已被占用/.test(output)) throw new PortTakenError(output);
     const reason = error instanceof Error ? error.message : String(error);

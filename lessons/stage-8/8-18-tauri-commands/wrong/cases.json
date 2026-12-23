@@ -1,0 +1,290 @@
+{
+  "cases": [
+    {
+      "mistake": "读取慢的时候，窗口拖不动，按钮也没反应",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "pub async fn read_policy<R: Runtime>(",
+          "replace": "pub fn read_policy<R: Runtime>("
+        },
+        {
+          "file": "src/commands.rs",
+          "find": "load(&desk, library, document, version).await?",
+          "replace": "desk.backend.source.read(&library, &document, version)?"
+        }
+      ],
+      "fails": ["读取很慢时，主线程、其他异步任务和 reading_history 都不受影响"]
+    },
+    {
+      "mistake": "改成 async 以后，几份大文件一起读，别的命令全停了",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "    tauri::async_runtime::spawn_blocking(move || source.read(&library, &document, version))",
+            "        .await",
+            "        .map_err(|_| DeskError::new(\"read_failed\", \"读取中途出错，请重试。\"))?",
+            "        .map_err(DeskError::from)"
+          ],
+          "replace": [
+            "    source",
+            "        .read(&library, &document, version)",
+            "        .map_err(DeskError::from)"
+          ]
+        }
+      ],
+      "fails": [
+        "读取很慢时，主线程、其他异步任务和 reading_history 都不受影响",
+        "生成说明时读取很慢，主线程和其他异步任务也不受影响"
+      ]
+    },
+    {
+      "mistake": "Rust 里明明有这个参数，页面却收到 missing required key",
+      "edits": [
+        {
+          "file": "web/bridge.js",
+          "find": "return invoke('explain_policy', { runId, library, document, version, onEvent: channel });",
+          "replace": [
+            "return invoke('explain_policy', {",
+            "    run_id: runId,",
+            "    library,",
+            "    document,",
+            "    version,",
+            "    on_event: channel,",
+            "  });"
+          ]
+        }
+      ],
+      "fails": ["bridge.js 用驼峰参数调用命令，逐段转交消息，还能取消监听"]
+    },
+    {
+      "mistake": "记录窗口也能读到制度原文",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "\"windows\": [\"main\"]",
+          "replace": "\"windows\": [\"*\"]"
+        }
+      ],
+      "fails": ["记录窗口只能看记录、听通知，不能读制度或生成说明，没有配置的窗口什么都不能调"]
+    },
+    {
+      "mistake": "读不到的制度也进了查阅记录",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "    let policy = load(&desk, library, document, version).await?;",
+            "    let entry = HistoryEntry {",
+            "        library: policy.library.clone(),",
+            "        document: policy.document.clone(),",
+            "        version: policy.version,",
+            "    };",
+            "    desk.history.lock().unwrap().push(entry.clone());"
+          ],
+          "replace": [
+            "    let entry = HistoryEntry {",
+            "        library: library.clone(),",
+            "        document: document.clone(),",
+            "        version,",
+            "    };",
+            "    desk.history.lock().unwrap().push(entry.clone());",
+            "    let policy = load(&desk, library, document, version).await?;"
+          ]
+        }
+      ],
+      "fails": ["每次读取成功都记入记录并广播 policy-read，失败的不记，并发读取一条不少"]
+    },
+    {
+      "mistake": "点了停止，页面不再出字，后台还在生成",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "    let mut pieces = desk.backend.drafter.draft(&policy);",
+          "replace": [
+            "    let mut upstream = desk.backend.drafter.draft(&policy);",
+            "    let (relay, mut pieces) = tokio::sync::mpsc::unbounded_channel();",
+            "    tauri::async_runtime::spawn(async move {",
+            "        while let Some(text) = upstream.recv().await {",
+            "            let _ = relay.send(text);",
+            "        }",
+            "    });"
+          ]
+        }
+      ],
+      "fails": [
+        "停止后页面收到 stopped，生成方随之停下，同一个编号可以再用",
+        "关闭窗口只停掉这个窗口发起的说明"
+      ]
+    },
+    {
+      "shortcut": "等全部文字生成完，再一次发给页面",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "    while let Some(text) = pieces.recv().await {",
+            "        on_event",
+            "            .send(ExplainEvent::Delta { text })",
+            "            .map_err(closed)?;",
+            "    }"
+          ],
+          "replace": [
+            "    let mut text = String::new();",
+            "    while let Some(piece) = pieces.recv().await {",
+            "        text.push_str(&piece);",
+            "    }",
+            "    on_event.send(ExplainEvent::Delta { text }).map_err(closed)?;"
+          ]
+        }
+      ],
+      "fails": ["explain_policy 逐段送出文字，依次是 started、若干 delta、done"]
+    },
+    {
+      "shortcut": "先拷贝一份记录，改完再整个写回",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "    desk.history.lock().unwrap().push(entry.clone());",
+          "replace": [
+            "    let mut history = desk.history.lock().unwrap().clone();",
+            "    tokio::time::sleep(std::time::Duration::from_millis(5)).await;",
+            "    history.push(entry.clone());",
+            "    *desk.history.lock().unwrap() = history;"
+          ]
+        }
+      ],
+      "fails": ["每次读取成功都记入记录并广播 policy-read，失败的不记，并发读取一条不少"]
+    },
+    {
+      "shortcut": "错误只返回一句话，不带 code",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "        match error {",
+            "            PolicyError::Denied => Self::new(\"denied\", \"没有登记这份制度，不能读取。\"),"
+          ],
+          "replace": [
+            "        match error {",
+            "            PolicyError::Denied => Self::new(\"\", \"没有登记这份制度，不能读取。\"),"
+          ]
+        }
+      ],
+      "fails": ["读取失败时页面收到 code 和 message：未登记是 denied，读不出来是 read_failed"]
+    },
+    {
+      "shortcut": "没有列进 build.rs，只靠 capabilities 限制命令",
+      "edits": [
+        {
+          "file": "build.rs",
+          "find": [
+            "    let commands = tauri_build::AppManifest::new().commands(&[",
+            "        \"read_policy\",",
+            "        \"reading_history\",",
+            "        \"explain_policy\",",
+            "        \"stop_explaining\",",
+            "    ]);",
+            "    check(tauri_build::Attributes::new().app_manifest(commands));"
+          ],
+          "replace": "    check(tauri_build::Attributes::new());"
+        },
+        {
+          "file": "capabilities/main.json",
+          "find": [
+            "  \"permissions\": [",
+            "    \"allow-read-policy\",",
+            "    \"allow-reading-history\",",
+            "    \"allow-explain-policy\",",
+            "    \"allow-stop-explaining\"",
+            "  ]"
+          ],
+          "replace": "  \"permissions\": []"
+        },
+        {
+          "file": "capabilities/history.json",
+          "find": "\"core:event:allow-unlisten\", \"allow-reading-history\"",
+          "replace": "\"core:event:allow-unlisten\""
+        }
+      ],
+      "fails": ["记录窗口只能看记录、听通知，不能读制度或生成说明，没有配置的窗口什么都不能调"]
+    },
+    {
+      "shortcut": "关任何一个窗口都停掉全部说明",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "        .retain(|_, explaining| explaining.window != label);",
+          "replace": "        .retain(|_, explaining| explaining.window == label && label.is_empty());"
+        }
+      ],
+      "fails": ["关闭窗口只停掉这个窗口发起的说明"]
+    },
+    {
+      "shortcut": "生成说明时直接在命令里读文件",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "    let policy = load(desk, library, document, version).await?;",
+          "replace": "    let policy = desk.backend.source.read(&library, &document, version)?;"
+        }
+      ],
+      "fails": ["生成说明时读取很慢，主线程和其他异步任务也不受影响"]
+    },
+    {
+      "shortcut": "记录按读取的先后排，最早的在前",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "desk.history.lock().unwrap().iter().rev().cloned().collect()",
+          "replace": "desk.history.lock().unwrap().clone()"
+        }
+      ],
+      "fails": ["每次读取成功都记入记录并广播 policy-read，失败的不记，并发读取一条不少"]
+    },
+    {
+      "shortcut": "正常结束后不移除登记",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "            desk.explaining.lock().unwrap().remove(&run_id);",
+            "            result"
+          ],
+          "replace": "            result"
+        }
+      ],
+      "fails": ["停止后页面收到 stopped，生成方随之停下，同一个编号可以再用"]
+    },
+    {
+      "shortcut": "停止以后还按编号再删一次",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "            let _ = on_event.send(ExplainEvent::Stopped);",
+            "            Ok(())"
+          ],
+          "replace": [
+            "            let _ = on_event.send(ExplainEvent::Stopped);",
+            "            desk.explaining.lock().unwrap().remove(&run_id);",
+            "            Ok(())"
+          ]
+        }
+      ],
+      "fails": ["停止后页面收到 stopped，生成方随之停下，同一个编号可以再用"]
+    },
+    {
+      "shortcut": "记录窗口漏了监听事件的权限",
+      "edits": [
+        {
+          "file": "capabilities/history.json",
+          "find": "\"core:event:allow-listen\", ",
+          "replace": ""
+        }
+      ],
+      "fails": ["记录窗口只能看记录、听通知，不能读制度或生成说明，没有配置的窗口什么都不能调"]
+    }
+  ]
+}

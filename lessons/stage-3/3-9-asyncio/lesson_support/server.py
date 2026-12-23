@@ -9,6 +9,9 @@
 - /hang：一直不响应，直到客户端断开
 - /close：读完请求就断开连接，不发任何响应，用来制造连接失败
 - /drip/<毫秒>：马上返回响应头，然后每 50 毫秒发 1 个字节，持续这么久
+- /until/<个数>：等服务器一共收到这么多个请求（算上它自己）再返回 200，用来确认几个请求同时在进行
+- /alone：等到服务器只剩它这一个请求在进行再返回 200；前面的请求没有断开，它就一直等
+- /bad-gzip：声明响应体用 gzip 压缩，发的却不是压缩数据，客户端解不开
 """
 
 import asyncio
@@ -41,6 +44,7 @@ class LocalServer:
         self._lock = threading.Lock()
         self._active = 0
         self._max_active = 0
+        self._received = 0
         self._finished: list[str] = []
         self._disconnected: list[str] = []
         self._loop = asyncio.new_event_loop()
@@ -109,6 +113,12 @@ class LocalServer:
             return self._max_active
 
     @property
+    def received(self) -> int:
+        """到目前为止一共收到多少个请求。"""
+        with self._lock:
+            return self._received
+
+    @property
     def disconnected(self) -> list[str]:
         with self._lock:
             return list(self._disconnected)
@@ -128,6 +138,7 @@ class LocalServer:
         with self._lock:
             if kind == "start":
                 self._active += 1
+                self._received += 1
                 self._max_active = max(self._max_active, self._active)
             else:
                 self._active -= 1
@@ -176,6 +187,21 @@ class LocalServer:
         if route == "hang":
             await _client_left_within(None, reader)
             return None
+        if route == "until":
+            while self.received < int(argument):
+                if await _client_left_within(0.01, reader):
+                    return None
+            await _send(writer, 200, path.encode())
+            return 200
+        if route == "alone":
+            while self.active > 1:
+                if await _client_left_within(0.01, reader):
+                    return None
+            await _send(writer, 200, path.encode())
+            return 200
+        if route == "bad-gzip":
+            await _send(writer, 200, b"not gzip", "Content-Encoding: gzip")
+            return 200
         if route == "close":
             # 不连一个没人监听的端口来制造失败：Windows 连接被拒绝时会重试约 2 秒，会被判成超时
             return None
@@ -193,15 +219,19 @@ class LocalServer:
         return 404
 
 
-def _head(status: int, length: int) -> bytes:
-    return (
-        f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\nContent-Type: text/plain\r\n"
-        f"Content-Length: {length}\r\nConnection: close\r\n\r\n"
-    ).encode()
+def _head(status: int, length: int, *extra: str) -> bytes:
+    lines = [
+        f"HTTP/1.1 {status} {HTTPStatus(status).phrase}",
+        "Content-Type: text/plain",
+        f"Content-Length: {length}",
+        "Connection: close",
+        *extra,
+    ]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
 
-async def _send(writer: asyncio.StreamWriter, status: int, body: bytes) -> None:
-    writer.write(_head(status, len(body)) + body)
+async def _send(writer: asyncio.StreamWriter, status: int, body: bytes, *extra: str) -> None:
+    writer.write(_head(status, len(body), *extra) + body)
     await writer.drain()
 
 

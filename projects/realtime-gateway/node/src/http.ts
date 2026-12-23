@@ -4,6 +4,7 @@ import type { Duplex } from 'node:stream';
 import type { ApiKeys } from './auth.ts';
 import type { Logger } from './logger.ts';
 import type { Metrics } from './metrics.ts';
+import { splitTarget } from './request-target.ts';
 import type { SessionHubs } from './session-hub.ts';
 import { TicketStoreUnavailable, type TicketStore } from './tickets.ts';
 import { UpstreamError, type Upstream } from './upstream.ts';
@@ -23,7 +24,10 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
 }
 
-/** 握手被拒绝：连接还是原始的套接字，自己写一个完整的 HTTP 响应再关掉 */
+/**
+ * 握手被拒绝：连接还是原始的套接字，自己写一个完整的 HTTP 响应再关掉。
+ * end 只关掉写的这一半，对方不关时连接会一直占着，所以响应写出去之后再销毁
+ */
 export function rejectUpgrade(socket: Duplex, status: number, code: string, message: string): void {
   const body = JSON.stringify({ error: { code, message } });
   socket.end(
@@ -31,6 +35,7 @@ export function rejectUpgrade(socket: Duplex, status: number, code: string, mess
       'Connection: close\r\n' +
       'Content-Type: application/json\r\n' +
       `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
+    () => socket.destroy(),
   );
 }
 // endregion 响应
@@ -45,22 +50,23 @@ export interface HttpDeps {
 }
 
 const MAX_BODY_BYTES = 1024 * 1024;
+/** 超限后最多再读掉这么多：请求体没读完就关闭连接，客户端看到的是连接被重置，收不到 413 */
+const MAX_DISCARDED_BYTES = 8 * 1024 * 1024;
 
 async function readBody(req: IncomingMessage): Promise<Buffer | null> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req as AsyncIterable<Buffer>) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) return null;
-    chunks.push(chunk);
+    if (size <= MAX_BODY_BYTES) chunks.push(chunk);
+    else if (size > MAX_BODY_BYTES + MAX_DISCARDED_BYTES) break;
   }
-  return Buffer.concat(chunks);
+  return size > MAX_BODY_BYTES ? null : Buffer.concat(chunks);
 }
 
 export function createHttpHandler(deps: HttpDeps) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const { pathname } = new URL(req.url ?? '/', 'http://gateway');
-    const route = `${req.method ?? 'GET'} ${pathname.replace(/\/+$/, '') || '/'}`;
+    const route = `${req.method ?? 'GET'} ${splitTarget(req).path}`;
     try {
       switch (route) {
         case 'GET /healthz':
@@ -127,17 +133,24 @@ async function createRun(req: IncomingMessage, res: ServerResponse, deps: HttpDe
     if (!(error instanceof UpstreamError)) throw error;
     return sendError(res, 502, 'upstream_unavailable', error.message);
   }
-  if (upstream.status === 201) {
-    // 只有新建的任务才通知；200 是幂等重放，任务早就通知过了
-    const created = JSON.parse(upstream.body.toString('utf8')) as {
-      run: { id: string; session_id: string };
-    };
-    await deps.hubs.runCreated(apiKey, created.run.session_id, created.run.id);
-  }
   res.writeHead(
     upstream.status,
     upstream.contentType === null ? {} : { 'Content-Type': upstream.contentType },
   );
   res.end(upstream.body);
+  // 只有新建的任务才通知；200 是幂等重放，任务早就通知过了
+  if (upstream.status === 201) void notifyRunCreated(apiKey, upstream.body, deps);
+}
+
+/** 任务已经建好、响应也已经发出：通知要再读一次会话消息，失败只记日志，不影响发起任务的人 */
+async function notifyRunCreated(apiKey: string, body: Buffer, deps: HttpDeps): Promise<void> {
+  try {
+    const { run } = JSON.parse(body.toString('utf8')) as {
+      run: { id: string; session_id: string };
+    };
+    await deps.hubs.runCreated(apiKey, run.session_id, run.id);
+  } catch (error) {
+    deps.log.warn({ err: (error as Error).message }, '任务已经发起，但没能通知会话的订阅者');
+  }
 }
 // endregion 发起任务

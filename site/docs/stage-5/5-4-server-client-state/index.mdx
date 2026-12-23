@@ -2,10 +2,11 @@
 lesson: '5.4'
 language: react
 goals:
-  - 说清会话快照、待确认操作和筛选偏好各自的来源
-  - 写出按账号隔离的会话列表缓存，阻止晚到的旧快照覆盖新结果
-  - 写出可并发处理不同行的乐观归档，失败时撤销对应操作
-  - 判断哪些数据可以跨刷新保留，并处理损坏的浏览器存储
+  - 说清服务端状态和本地状态的区别，判断一份数据该放在哪里
+  - 写出一个请求缓存：同键去重、过期先显示旧值、失效重取、没人使用后删除
+  - 写出可以同时处理多行的乐观更新，区分「被拒绝」和「不知道结果」
+  - 用 TanStack Query 重做同一个页面，说清它的默认行为
+  - 判断乐观值会不会被后台刷新冲掉，并给出处理办法
 prerequisites:
   - '1.2'
   - '1.7'
@@ -14,37 +15,259 @@ prerequisites:
 
 ## 为什么需要
 
-林晓核对完「差旅住宿上限」，点归档。接口很慢，她接着归档「成都差旅通知草稿」。第二条先成功，第一条后来失败。假如第一条失败时把列表恢复成点击前的整份快照，已经成功归档的成都草稿也会重新变成进行中。再刷新一次，它又跳回已归档。
+林晓核对完「差旅住宿上限」，点了归档。她遇到四件怪事：
 
-这节课完成一个可以复现这种竞争的会话列表。页面支持归档、恢复、切换账号和控制响应快慢。后面的 5.18 会把会话切换放入完整工作台，结合执行时间线和人工干预。
+- 会话标题和消息是两个组件，都要读会话详情。打开一次，同一个接口发了两遍。
+- 归档成功了，旁边打开着的详情还写着「进行中」。
+- 两行一起归档，第二行成功、第一行被拒绝。页面恢复成点击前的整份列表，第二行也变回了「进行中」。
+- 网络断了一下，页面提示「归档失败」。刷新以后，这一行却已经归档。
 
-示例沿用 4.20 的差旅制度 `travel/expense-policy` 第 2 版，每晚 650 元。现有 Agent 服务提供按 ID 查询会话消息的接口。列表、归档和两个演示账号来自本课的 `session-api.ts`。它在页面进程里独立维护数据、异步返回快照，重新打开页面时重置为种子数据。账号切换用于观察缓存边界。真正的服务要按认证身份限制数据读取和写入，服务密钥留在服务端。
+这四件事的根源是同一个：页面上的会话列表是一份**拷贝**，真正的数据在服务端。拷贝什么时候重新取、几处共用时怎么保持一致、写入还没有结果时显示什么，都要有人管。
+
+本课先手写一个最小的请求缓存，再写一个能处理并发写入的会话列表，然后用 TanStack Query 把同一个页面重做一遍。写过一遍再用库，才看得懂它的每个选项在解决什么。
+
+![页面上方可以选择实现方式和模拟的响应。会话列表里「差旅住宿上限核对」显示已归档，按钮是「待确认」，下面写着「没有等到响应，正在核对」。底部的请求记录列出每次请求。](./assets/workbench.jpg)
+
+上面是本课做完的样子。示例沿用 4.20 的差旅制度 `travel/expense-policy` 第 2 版，每晚 650 元。列表、归档和两个演示账号来自 `session-api.ts`，它在页面内存里维护数据，可以指定下一次请求变慢、被拒绝或丢掉响应，重新打开页面就恢复原样。页面底部的「请求记录」列出每次请求，后面都靠它观察。
+
+真正的服务要按登录身份限制读写，这里切换账号只用来观察缓存的边界。
 
 ## 原理
 
-### 页面显示由三份数据推导
+### 服务端状态和本地状态
+
+| | 服务端状态 | 本地状态 |
+| --- | --- | --- |
+| 例子 | 会话列表、会话详情 | 筛选、选中哪一行、输入到一半的文字 |
+| 谁说了算 | 服务端，页面上是某一时刻的拷贝 | 页面自己 |
+| 会不会自己变 | 会，别人或别的标签页都能改 | 不会 |
+| 要操心什么 | 多久算过期、几处怎样共用、写入失败怎么办 | 放在哪个组件里 |
+
+本地状态不用缓存，只要选好放在哪。输入到一半的文字用 `useState`，组件里放多高见 [R.5](/remedial/r-5-state-placement/)。正在看哪个会话、用什么筛选，放在地址里，后面「哪些状态进地址栏」一节细说。
+
+服务端状态也放进 `useState`，就得自己补上表里最后一行的那些事。最常见的错误是**再拷一次**：把读到的数据用 `useState(data)` 存一份。`useState` 的参数只在第一次渲染时起作用，之后服务端的数据更新了，这份拷贝还是旧的：
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/testing/copies.test.tsx" region="copy"
+```
+
+`setQueryData` 把缓存改成「已归档」以后，页面显示的是「缓存 已归档，拷贝 进行中」。正确的做法是缓存里只留一份，组件订阅它，需要别的形式就在渲染时算。
+
+### 一份缓存要回答五个问题
+
+| 问题 | 做法 |
+| --- | --- |
+| 存在哪 | 按键存。键里带上影响结果的全部参数，如 `['detail', 'reviewer', '01']` |
+| 几处同时要用 | 键相同、正在请求，就等同一次请求 |
+| 旧数据能不能先用 | 能。先显示旧值，再在后台更新 |
+| 什么时候知道它不对了 | 过了一段时间，或者写入以后主动让它失效 |
+| 什么时候删 | 没有组件使用，再过一段时间 |
+
+「能不能用」和「什么时候删」是两回事，分别由过期时间和保留时间决定：
+
+<Figure
+  name="stage-5/5-4-server-client-state/query-lifetime"
+  alt="没有数据时显示加载状态，读到以后变成新鲜，直接用、不发请求。超过 staleTime 变成过期，照样显示，再次用到或重新聚焦时在后台读，读到后又变新鲜。不管新鲜还是过期，组件都卸载后数据还在缓存里，过期时间照样在走。再用到时还新鲜就直接用，已经过期就先显示旧值再在后台读。没有组件使用的时间超过 gcTime 就删除，再用到要从头读。"
+  caption="图 1　过期只决定要不要重新读，删除要等到没有组件使用"
+/>
+
+先看本课手写的缓存。过期时间设成 200 毫秒，保留时间设成 300 毫秒，一次请求 50 毫秒：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/request-cache.ts" region="demonstration"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/request-cache.ts
+```
+
+```text title="运行输出"
+两处同时要用｜没有数据｜正在请求｜共 1 次
+没过期，再用一次｜第 1 次请求的数据｜空闲｜共 1 次
+过期后再用｜第 1 次请求的数据｜正在请求｜共 2 次
+后台请求回来｜第 2 次请求的数据｜空闲｜共 2 次
+主动失效｜第 2 次请求的数据｜正在请求｜共 3 次
+没人使用超过保留时间｜没有数据｜空闲｜共 3 次
+```
+
+「过期后再用」和「主动失效」这两行里，旧数据一直都在，只是同时有一个请求在后台进行。这种做法叫 stale-while-revalidate，意思是「先用旧的，同时重新验证」。HTTP 缓存里也有同名的规则。
+
+### 晚到的响应写到哪
+
+组件里直接请求再 `setState`，会碰到竞态。先看 01 再看 02，01 的响应后到，页面上就是 `id` 为 02、内容却是 01 的消息：
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/testing/copies.test.tsx" region="race"
+```
+
+按键存放以后，这个问题消失了一大半：01 的响应写进 01 的格子，不影响正在看的 02。组件卸载也一样，响应写进缓存，不碰已经卸载的组件。
+
+剩下的是**同一个键**先后有两次请求。例如请求还没有回来，就主动让它失效。失效以前发出的请求可能读到旧数据，不能用。做法是给每次请求编号，响应回来时编号不是最新的就丢掉：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/request-cache.ts" region="request"
+```
+
+### TanStack Query 的默认行为
+
+TanStack Query 做的也是这些事，用 `useQuery({ queryKey, queryFn })` 读取。它的默认值偏向「多请求几次，保证数据新」：
+
+| 选项 | 默认值 | 含义 |
+| --- | --- | --- |
+| `staleTime` | `0` | 读到就算过期，下次用到会在后台再读一次 |
+| `gcTime` | 5 分钟 | 没有组件使用以后，再保留多久 |
+| `retry` | 读取 3 次，写入 0 次 | 失败后自动重试的次数 |
+| `retryDelay` | 1、2、4 秒…最多 30 秒 | 每次翻倍 |
+| `refetchOnMount`<br/>`refetchOnWindowFocus`<br/>`refetchOnReconnect` | `true` | 挂载、重新可见、恢复联网时，**已过期**才读 |
+| `networkMode` | `'online'` | 收到 `offline` 事件后先暂停，恢复后再继续 |
+
+`staleTime` 和 `gcTime` 最容易混。`staleTime` 从**读到数据**开始算，管的是要不要重新请求。`gcTime` 从**没有组件使用**开始算，管的是要不要从内存里删掉。把 `gcTime` 调大，不会减少请求。
+
+库一开始总当成在线，不看 `navigator.onLine`。所以离线时才打开页面，请求照样会发，然后失败重试，不会暂停。
+
+「重新聚焦」监听的是 `visibilitychange`，也就是标签页从隐藏变成可见。切到旁边的窗口、页面仍然看得见时，不会触发。
+
+下面的脚本用库自带的 `QueryObserver` 代替组件，创建并订阅相当于挂载，取消订阅相当于卸载：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/query-timing.ts" region="setup"
+```
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/query-timing.ts" region="demonstration"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/query-timing.ts
+```
+
+```text title="运行输出"
+两个组件同时挂载｜没有数据｜正在请求｜共 1 次
+没过期，再挂载一个｜第 1 次请求的数据｜空闲｜共 1 次
+没过期，窗口重新获得焦点｜第 1 次请求的数据｜空闲｜共 1 次
+过期后，窗口重新获得焦点｜第 1 次请求的数据｜正在请求｜共 2 次
+主动失效｜第 2 次请求的数据｜正在请求｜共 3 次
+全部卸载 100 ms｜第 3 次请求的数据｜空闲｜共 3 次
+全部卸载 400 ms｜没有数据｜空闲｜共 3 次
+```
+
+没过期时重新聚焦，不发请求；过期以后重新聚焦，才在后台更新。和手写的那份相比，多出来的就是聚焦重取。
+
+:::tip
+开发时可能看到第一次请求「已取消」，紧接着又发一次。这是 `StrictMode` 故意把组件挂载、卸载、再挂载一遍。请求函数用了 `signal`，卸载时就取消了。构建后的页面没有这一次。
+:::
+
+### 后台重新读取，组件渲染几次
+
+后台更新很频繁，每次都让组件重新渲染就浪费了。库在两处省掉渲染：
+
+- **结构共享**：新旧数据按内容比较，没变的部分沿用原来的引用。整份都没变，`data` 就是同一个对象，`memo` 和依赖数组照常有效。
+- **按读取的字段订阅**：组件读了返回值的哪几个字段，只有它们变了才渲染。
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/testing/copies.test.tsx" region="tracked"
+```
+
+所以不要写 `const { data, ...rest } = useQuery(...)`，展开会读到所有字段，等于全部订阅。结构共享要求数据能用 JSON 表示，里面有 `Date`、`Map` 这类对象时，它们每次都算变了。
+
+### 查询键怎么设计
+
+键决定了两件事：哪些组件共用一份数据，以及一次失效能影响到谁。
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/query-sessions.ts" region="keys"
+```
+
+- **影响结果的参数都要在键里**。少了账号，切到周宁会先看到林晓的列表。少了会话 ID，打开 02 会看到 01 的消息。
+- **从大到小排**。失效按开头匹配：`['sessions', 'reviewer']` 失效，这个账号的列表和所有详情都会跟着失效，周宁的不受影响。
+- **键写在一处**。键写错不会报错，`invalidateQueries` 只是一份也没找到。
+
+比较时按内容比，不按引用，所以每次渲染新建一个数组没有关系。对象里属性的先后也不影响，`{ page: 1, filter: 'all' }` 和 `{ filter: 'all', page: 1 }` 是同一个键。
+
+### 几种常用的读取写法
+
+这些写法放在一个实验页里，每种都会列出它发了哪些请求：
+
+```bash
+pnpm --dir lessons/stage-5/5-4-server-client-state exec vite examples/lab
+```
+
+**依赖查询**：第二个请求要用到第一个的结果。`enabled` 为 `false` 时不会请求：
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/lab/patterns.tsx" region="dependent"
+```
+
+```text title="运行输出"
+0.1 秒 · 开始 当前用户
+0.9 秒 · 完成 当前用户
+0.9 秒 · 开始 reviewer 的会话
+1.7 秒 · 完成 reviewer 的会话
+```
+
+两次请求排队，总时间是两倍。如果服务端能从登录身份知道是谁，就不必先问一次。
+
+**并行查询**：同一个组件里写几个 `useQuery`，它们会同时发出。数量不固定时用 `useQueries`：
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/lab/patterns.tsx" region="parallel"
+```
+
+**分页**：页码放进键里，每一页是一份独立的数据。`keepPreviousData` 让换页时先显示上一页，`isPlaceholderData` 告诉你现在显示的还不是这一页：
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/lab/patterns.tsx" region="paginated"
+```
+
+**无限列表**：所有已加载的页放在**同一个键**里，数据是 `{ pages, pageParams }`。`getNextPageParam` 返回 `null` 或 `undefined` 表示没有下一页。重新读取时从第一页起一页接一页重读，加载过 20 页就是 20 次请求。`maxPages` 可以限制保留的页数。
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/lab/patterns.tsx" region="infinite"
+```
+
+**取消**：在搜索框里连续输入，键不断变化，旧键没有组件使用。请求函数用了 `signal`，旧请求就会取消。没有用 `signal`，请求会继续，结果照样存进缓存：
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/lab/patterns.tsx" region="cancel"
+```
+
+```text title="运行输出"
+9.7 秒 · 开始 搜索「差」
+9.9 秒 · 取消 搜索「差」
+9.9 秒 · 开始 搜索「差旅」
+10.7 秒 · 完成 搜索「差旅」
+```
+
+**重试**：读取默认重试 3 次，所以接口一直出错时，要过大约 7 秒才看到错误。404、403 这类重试也没用的错误，可以给 `retry` 传函数，按错误类型决定。
+
+**Suspense**：`useSuspenseQuery` 在没有数据时挂起，`data` 的类型里没有 `undefined`，加载和错误交给外层的 `Suspense` 和错误边界。[R.6](/remedial/r-6-suspense-concurrent/) 里手写的 Promise 缓存，可以换成它。代价是同一个组件里连写两个，会变成排队：
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/lab/patterns.tsx" region="suspense"
+```
+
+```text title="运行输出"
+12.9 秒 · 开始 制度 甲
+13.7 秒 · 完成 制度 甲
+13.7 秒 · 开始 制度 乙
+14.5 秒 · 完成 制度 乙
+```
+
+第一个查询挂起，后面的代码没有机会执行。要并行就用 `useSuspenseQueries`，或者拆成两个组件。`useSuspenseQuery` 也没有 `enabled` 和 `placeholderData`。本课的列表要在刷新时保留旧数据、单独显示错误，用 `useQuery` 更直接。
+
+### 乐观更新：两份数据叠加
+
+点了归档，等 2 秒才变，用户会以为没点到。乐观更新是先按成功显示，等结果回来再确认。
+
+不要直接改已经读到的列表。把「服务端确认过的」和「还没有结果的」分开存，显示时再叠加：
 
 <Figure
   name="stage-5/5-4-server-client-state/session-cache"
-  alt="教学数据源返回带单调版本的列表快照。每个账号独立保留已确认快照和按会话记录的待确认写入。视图把待确认的目标状态覆盖到对应行，再应用本地筛选。换账号就切换这组输入，旧回调只写回原账号。浏览器存储仅保存各账号的筛选。"
-  caption="图 1　会话快照、待确认写入和筛选各有自己的更新时机"
+  alt="教学数据源返回带单调版本的列表快照。每个账号独立保留已确认快照和按会话记录的待确认写入。视图把待确认的目标状态覆盖到对应行，再应用筛选，筛选以地址栏为准，地址里没有写才用本地偏好。换账号就切换这组输入，地址里的会话和筛选一起清掉，旧回调只写回原账号。"
+  caption="图 2　会话快照、待确认写入和筛选各有自己的更新时机"
 />
 
-`confirmed` 是最近接受的列表快照。它是服务端状态在客户端的一个副本。点「刷新列表」时保留内存中的确认快照，用户还能继续看列表。首次读取失败时没有旧数据可以展示，就显示错误和刷新入口。
+- `confirmed` 是最近接受的列表快照。刷新时保留它，刷新失败也保留它。
+- `pending` 记录还没有结果的目标状态，如 `01 → 已归档`，按会话分开。被拒绝时只删掉这一条。
+- 筛选最后应用。在「进行中」里归档一行，它立即离开列表；被拒绝了再回来。
 
-`pending` 记录尚未确认的目标状态，如 `01 → 已归档`。归档发出后先这么显示，等数据源确认，这就是乐观更新。确认失败时删除这一个目标状态。接下来显示哪种状态，由当前 `confirmed` 决定。
+存「点击前的整份列表」，失败时整份写回，就是开头第三件怪事的原因：点击以后别的行发生的变化全被盖掉了。
 
-筛选来自用户的视图偏好。先算出每行当前应显示的状态，再按「全部」「进行中」「已归档」过滤。在「进行中」里点击归档，这行立即消失。请求失败后它会回来。待确认数量和失败提示放在列表外，让行暂时消失时仍有反馈。
+### 响应到达的先后，不是执行的先后
 
-### 请求编号和列表版本解决不同的问题
+读和写同时进行时，先发的可能后到：
 
-发起读取的次序、数据源取快照的次序和响应抵达的次序可以不同。本课的 `revision` 由数据源为每个账号分别递增。每次写入成功后加一，写响应返回整个新列表。读响应带上它读取到的版本。刚回来的一份 #0 即使比 #1 晚抵达，内容依旧更旧。
-
-`latestRead` 是浏览器的读取编号。它只决定哪次读取可以更新加载状态和读错误。例如较新的刷新还在等，较早的刷新失败了，不能提前关掉「正在刷新」。判断数据能否写进缓存，靠 `revision`。请求编号无法比较同时发生的读和写。只有当数据源保证同账号版本单调且版本对应整份快照时，才能像本课这样比较版本并整表替换。
-
-同一行操作待确认时，按钮禁用，缓存入口也拦住重复写入。第二层保护能覆盖两个入口同时调用的情况。不同行可以并发。如果要让同一行连续反转状态，需要另定排队或版本冲突规则。这个练习只允许一行同时有一个写入。
-
-运行下面的脚本，用实际的模拟响应复现两条写入重叠和旧读取晚到：
+<Figure
+  name="stage-5/5-4-server-client-state/overlapping-writes"
+  alt="时序图。缓存先读列表，数据源取快照 #0，回得很慢。页面接着归档 01 和 02，两行都先显示已归档。02 成功返回快照 #1，缓存接受它并去掉 02 的待确认。01 被拒绝，只去掉 01 的待确认，页面显示 01 进行中、02 已归档。最早那次读取带着快照 #0 最后才到，#0 比 #1 旧，不要。"
+  caption="图 3　旧读取最后才到，靠版本号认出来"
+/>
 
 ```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/overlapping-writes.ts" region="demonstration"
 ```
@@ -60,156 +283,643 @@ node lessons/stage-5/5-4-server-client-state/examples/overlapping-writes.ts
 旧读取返回｜01 进行中，02 已归档，03 已归档
 ```
 
-### 切换账号时同时切换缓存和组件实例
+这里有两种编号，各管各的：
 
-两个演示账号的列表都有 ID 为 `01` 的会话。缓存实例创建时已经绑定账号。林晓的旧请求即使在周宁的页面上结束，也只更新林晓的实例。切回林晓时有结果可直接显示，手动点刷新才重新读取已加载的列表。
+- `revision` 由数据源给出，每次写入加 1。它回答「哪份数据更新」，决定能不能写进缓存。
+- `latestRead` 是页面自己给读取编的号。它回答「哪次读取是最后发出的」，只用来决定加载状态和错误提示听谁的。
 
-`AccountPanel` 以账号为 `key`，切换时重建组件内部的筛选状态。缓存由外层 `App` 持有。React 用 `useSyncExternalStore(cache.subscribe, cache.getSnapshot)` 订阅当前实例。缓存没有变化时，`getSnapshot` 应返回同一个对象引用。每次更新创建新对象，再通知订阅者。真实登出时应释放对应身份的缓存和订阅。这里的切换是在一页内来回查看两个教学账号。
+页面的编号代替不了数据源的版本。一次读和一次写同时进行，哪个先执行，只有数据源知道。
+
+### 没有版本号怎么办
+
+很多接口不给列表版本号。有三种替代办法：
+
+| 办法 | 怎么做 | 还剩什么问题 |
+| --- | --- | --- |
+| 写入前取消读取 | 发写入以前，丢掉在路上的读取 | 写入期间新发起的读取仍可能是旧的 |
+| 写入后让列表失效 | 写入有结果后，丢掉旧读取再读一次 | 多一次请求，读完前可能闪回旧值 |
+| 按行比较更新时间 | 每行有 `updated_at`，留下较新的 | 删掉的行没得比；精度不够分不出先后 |
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/no-revision.ts" region="demonstration"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/no-revision.ts
+```
+
+```text title="运行输出"
+只写入结果｜写入刚确认 已归档，全部请求结束后 进行中
+写入前取消读取｜写入刚确认 已归档，全部请求结束后 已归档
+写入后让列表失效｜写入刚确认 已归档，全部请求结束后 已归档
+按行比较更新时间｜旧读取之后 已归档
+```
+
+前两种通常一起用，它们不需要服务端配合。
+
+用 TanStack Query 的 `invalidateQueries` 时要当心：它**只在已经有数据时**才取消还没回来的读取。第一次读取还在路上就失效，它会接着等那一次。下面的服务端先取数、100 毫秒后才回应，归档发生在这中间：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/invalidate-in-flight.ts" region="demonstration"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/invalidate-in-flight.ts
+```
+
+```text title="运行输出"
+已经有数据，刷新途中失效｜请求 3 次｜已归档｜算新鲜
+第一次读取途中失效｜请求 1 次｜进行中｜算新鲜
+第一次读取途中，先取消再失效｜请求 2 次｜已归档｜算新鲜
+```
+
+中间那行显示「进行中」，而且算新鲜数据，`staleTime` 设了 30 秒就会错 30 秒。读取成功时，「已失效」的标记也一起清掉了。原因是失效后要重新读，库先看有没有数据，没有就直接返回正在进行的那个 Promise。所以要先 `await cancelQueries`，再让它失效，本课的 `onSettled` 就是这样写的。
+
+### 乐观值会不会被后台刷新冲掉
+
+会，要看乐观值放在哪。官方文档里常见的写法是在 `onMutate` 里直接改缓存：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/optimistic-in-cache.ts" region="demonstration"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/optimistic-in-cache.ts
+```
+
+```text title="运行输出"
+直接写缓存｜刚点完 已归档｜之前的读取回来 进行中｜又刷新一次 进行中
+先取消读取｜刚点完 已归档｜之前的读取回来 已归档｜又刷新一次 进行中
+先写再取消｜刚点完 已归档｜之前的读取回来 已归档｜又刷新一次 进行中
+```
+
+- 直接写缓存：之前发出的读取一回来就冲掉了。`setQueryData` 不会取消正在进行的读取。
+- 先 `await cancelQueries` 再写：之前的读取挡住了。写入还没有执行时又刷新一次，例如用户切走又切回来，还是会冲掉。
+
+先写再取消，结果和先取消再写一样。`cancelQueries` 会把数据恢复原样，但是 `setQueryData` 把「恢复成什么」也一起换成了新值，所以乐观值不会丢。官方示例先取消，是因为接着要存一份「写之前」的数据，失败时用来恢复。先取消，存下的这份才不会马上被在路上的读取改掉。
+
+所以本课不改缓存。TanStack Query 本来就记着每次写入的参数和状态，用 `useMutationState` 取出来，显示时叠加上去。后台怎么刷新都不影响它。只改一个地方、期间不会刷新的页面，用 `onMutate` 写缓存更省事。
+
+### 没有等到响应，不等于失败
+
+归档请求发出去，等了很久没有响应，最后超时。这时有三种可能：请求没到服务端、服务端正在做、**已经做完了，只是响应丢了**。页面分不出是哪种。
+
+当成失败处理，开头第四件怪事就会出现。如果操作不是归档，而是「发表评论」这种做两次就多一条的，后果更重：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/unknown-result.ts" region="demonstration"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/unknown-result.ts
+```
+
+```text title="运行输出"
+当成失败，让用户重做： [ '同意报销', '同意报销' ]
+先重新读取再决定： [ '同意报销' ]
+用同一个幂等键重试： [ '同意报销' ]
+```
+
+所以写入的结果要分三种：
+
+<Figure
+  name="stage-5/5-4-server-client-state/write-result"
+  alt="发出写入时先显示目标状态。返回成功就是确认成功，去掉待确认、采用新快照。返回 400、403、409 就是明确被拒绝，去掉待确认并提示失败。超时、断线、502、504 都是不知道结果，继续待确认，并重新读取列表：列表里已生效就算成功，没生效就算失败，也没读到就等下次读取。"
+  caption="图 4　不知道结果时，重新读取再决定"
+/>
+
+不知道结果时有两种办法：
+
+- **重新读取再决定**。要用写入超时**以后**才开始的读取，之前就在路上的那次说明不了结果。它有一个漏洞：服务端可能很慢，读的时候还没执行，读完才执行。
+- **带着同一个幂等键重试**。服务端见过这个键就不再执行，直接返回结果，没有上面的漏洞。但是要服务端支持，做法见 [2.13](/stage-2/2-13-job-queue-idempotency/)。[2.19](/stage-2/2-19-agent-core-node/) 的 `Idempotency-Key` 就是它。
+
+幂等键要靠服务端落实，请求头里带上它本身没有作用。服务端通常建一张表，对「用户加键」设唯一约束，插入这一行和业务写入放在**同一个数据库事务**里。这样三种情况都有着落，细节见 2.13：
+
+- **第一次还在执行，重试就到了**：重试插入同一个键，数据库让它等第一次的事务结束。第一次提交了，插入失败，就直接返回记下的结果；回滚了，重试照常执行。
+- **业务做完了，还没记下键就崩溃**：两者在一个事务里，要么都在，要么都不在。
+- **这张表越来越大**：定期删除旧的行。保留时间要比客户端最长的重试时间长得多，常见是一天以上。
+
+键在页面内存里，写入途中关掉页面，它就丢了。归档不要紧，重新读列表就能核对。发表、付款这类操作做两次后果重，要在发请求**以前**把键和内容存进本机存储，有了明确结果再删。它和草稿一样按账号和对象隔开，键名用工作台统一的格式 `workbench:用途:账号/模块/对象`：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/keep-write-key.ts" region="keep"
+```
+
+存在哪，决定了哪些情况下还能接着重试。下面每种存法都是先发一次、响应丢了，然后发生三件事之一，再打开页面。没有记录可接时，用户以为没发出去，又点了一次：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/keep-write-key.ts" region="demonstration"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/keep-write-key.ts
+```
+
+```text title="运行输出"
+页面内存｜刷新 2 条｜关标签页再打开 2 条｜换一台设备 2 条
+sessionStorage｜刷新 1 条｜关标签页再打开 2 条｜换一台设备 2 条
+localStorage｜刷新 1 条｜关标签页再打开 1 条｜换一台设备 2 条
+用服务端草稿的编号当键｜刷新 1 条｜关标签页再打开 1 条｜换一台设备 1 条
+```
+
+- **刷新**：内存里的键没了，`sessionStorage` 和 `localStorage` 里的都还在。
+- **关掉标签页**：`sessionStorage` 跟着标签页一起没了，只有 `localStorage` 还在。所以存 `localStorage`。
+- **换设备、清掉浏览器数据、用无痕窗口**：本机存什么都没用，只能靠服务端。
+
+服务端兜底有两种做法。一种是先建草稿：开始填写时就在服务端建一条，拿它的编号当幂等键。换一台设备打开的是同一条草稿，编号没变，再点一次也只生效一次，还能看到它「已发送」。另一种是按业务本身去重，例如一张报销单只能付一次款，就对报销单编号加唯一约束。
+
+本机存的记录还有两点要注意。`localStorage` 是明文，不放令牌和卡号。服务端的键有保留时间，过期后再用旧键重试会当成新操作，所以记下发送时间，太久的不自动重试，先核对。
+
+一次操作用一个键，重试沿用，新的操作换新键。本课手写版用第一种，TanStack Query 版用第二种，重试用完了再退回第一种。
+
+浏览器里怎么分辨？`fetch` 拿到了 400、403、409 这样的响应，就是明确被拒绝。`fetch` 抛出 `TypeError`、自己设的超时到了，都是不知道结果。5xx 要看接口约定，502、504 往往也是不知道。
+
+### 写入以后，哪些数据要更新
+
+写入成功后有两种更新缓存的办法：
+
+- **直接写**：`setQueryData(键, 旧值 => 新值)`。响应里已经有完整的新数据时用，不多发请求。更新函数要返回新对象，返回 `undefined` 表示不更新。
+- **失效**：`invalidateQueries({ queryKey })`。标成过期，正在使用的立即重新读，没人使用的等下次用到再读。
+
+本课两种都用：写入响应带着新列表，直接写进去；详情里也有归档状态，但响应里没有详情，就让它失效。
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/query-sessions.ts" region="archive"
+```
+
+`onSettled` 返回了 Promise，先取消再失效的理由在「没有版本号怎么办」里。库会等它完成，才把这次写入标成结束，所以「待确认」一直显示到新列表读回来。
+
+`onSuccess` 里仍然比较了版本。两行同时归档，响应可能反着到，不比较就会用旧快照盖掉新的。接下来重新读取又失败了，页面就一直停在旧状态。同一类写入要严格排队执行，可以给 `useMutation` 加 `scope: { id }`。
+
+### 流式数据怎样进缓存
+
+Agent 的回答是一段一段到的。能不能每来一段就写进详情缓存？
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/stream-into-cache.ts" region="per-fragment"
+```
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/stream-into-cache.ts" region="terminal-only"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/stream-into-cache.ts
+```
+
+```text title="运行输出"
+每个片段都写缓存： [
+  '每晚',
+  '每晚上限',
+  '每晚上限 650 ',
+  '每晚上限 650 元，',
+  '（没有回答）',
+  '每晚上限 650 元，已核对',
+  '每晚上限 650 元，已核对第 2 版。'
+]
+结束时才写缓存： [ '（没有回答）', '每晚上限 650 元，已核对第 2 版。' ] 列表读取 2 次
+```
+
+每段都写缓存有两个问题。中途窗口重新聚焦触发一次读取，服务端还没有保存这条回答，已经显示的文字突然消失。另外每写一次，所有用到这份详情的组件都要重新计算，一次回答可能有几百段。
+
+所以正在生成的文字放在流自己的状态里，页面把它接在消息后面显示。收到结束事件，再把完整的消息写进详情，并让列表失效，因为标题和更新时间可能变了。事件怎样变成页面上的时间线，在 [5.5](/stage-5/5-5-run-timeline/) 讲。
+
+### 分页列表里的乐观更新
+
+无限列表的数据分成一页一页。乐观更新只改行，不动 `pages` 的层次和 `pageParams`：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/infinite-optimistic.ts" region="optimistic"
+```
+
+麻烦在下一页从哪里开始。下面的列表只显示进行中的会话，每页 3 条，归档 02 以后继续加载：
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/infinite-optimistic.ts
+```
+
+```text title="运行输出"
+offset｜归档 02 之后：01 03
+offset｜再读下一页：01 03 | 05 06 07
+offset｜让列表失效：01 03 04 | 05 06 07
+cursor｜归档 02 之后：01 03
+cursor｜再读下一页：01 03 | 04 05 06
+cursor｜让列表失效：01 03 04 | 05 06 07
+```
+
+`offset` 按「跳过前 3 条」取下一页。归档 02 以后，后面的行都往前挪了一位，04 正好被跳过。`cursor` 按「03 之后」取，不受影响。让列表失效以后两种都会对齐，因为会从第一页重读。
+
+所以会变动的列表，翻页要用游标。已经是 `offset` 的接口，写入以后要让整个列表失效，不能只改本地。
+
+### 哪些状态进地址栏
+
+本地状态有三个地方可以放：
+
+| 放在哪 | 刷新后还在 | 能发给别人 | 适合 |
+| --- | --- | --- | --- |
+| `useState` | 不在 | 不能 | 展开、悬停、输入到一半的文字 |
+| 地址栏 | 在 | 能 | 正在看什么：打开的会话、筛选、搜索词、页码 |
+| `localStorage` | 在 | 不能 | 个人习惯：主题、上次用的筛选 |
+
+判断方法是问一句：把链接发给同事，或者刷新一下，该看到同样的内容吗？该，就进地址栏。
+
+有三类不要放进去：
+
+- **一闪而过的**。悬停、展开、每敲一个字都变的草稿。放进去，后退键要按几十次才能离开。
+- **身份**。当前账号由登录状态决定，写进地址就等于让别人改。会话编号可以放，能不能看由服务端按登录身份判断。
+- **敏感内容**。令牌、手机号这类。地址会留在浏览历史和服务器日志里，截图、转发也会带上。
+
+[5.1](/stage-5/5-1-workbench-architecture/) 的蓝图把选中的任务放在地址里，本课的会话和筛选也这样做。读写地址是两个纯函数：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/view-in-url.ts" region="url"
+```
+
+地址本身就是状态，不要再用 `useState` 存一份，否则按后退时地址变了，页面不变。
+
+筛选同时也是个人习惯，所以两处都放：地址里写了的优先，没有写才用上次的：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/filter-in-url.ts" region="demonstration"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/filter-in-url.ts
+```
+
+```text title="运行输出"
+同事发来的链接： 会话 02，筛选 archived
+自己直接打开： 会话 没有选，筛选 active（来自本地偏好）
+链接被改坏： 会话 没有选，筛选 active（来自本地偏好）
+切到已归档： ?session=02&filter=archived
+切回全部： ?session=02&filter=all
+换账号： ?lang=zh
+```
+
+`localStorage` 有两个要小心的地方：存储可能被禁用，读写都会抛错；内容可能是旧版本留下的，能解析也不代表能用。键里还要带账号，否则两个账号会互相覆盖。换账号时，地址里的会话和筛选属于上一个人，要一起清掉。
+
+### 多个标签页，和退出登录
+
+每个标签页各有一份缓存。在一个标签页里归档，另一个不知道。切过去时，如果数据已经过期，聚焦重取会更新它。要立即更新，可以用 `BroadcastChannel` 通知：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/tabs-and-sign-out.ts" region="open-tab"
+```
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/tabs-and-sign-out.ts" region="sync"
+```
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/tabs-and-sign-out.ts" region="sign-out"
+```
+
+```bash
+node lessons/stage-5/5-4-server-client-state/examples/tabs-and-sign-out.ts
+```
+
+```text title="运行输出"
+都打开了列表｜标签页一：1 条已归档，标签页二：1 条已归档
+标签页一归档了一条｜标签页一：2 条已归档，标签页二：2 条已归档
+标签页一退出登录｜标签页一：没有数据，标签页二：没有数据
+```
+
+消息里只说「哪类数据变了」，不传数据本身。另一个标签页可能登录着别的账号，让它自己去读，服务端会按它的身份返回。
+
+退出登录必须清掉缓存，否则换一个人登录，会先看到上一个人的数据。清缓存有两个容易漏的地方：
+
+- **还没回来的请求**。读取会随着 `clear()` 或 `removeQueries()` 一起取消，写入不会。写入的响应回来时，不能把已经清掉的列表又写回去。同一个人马上重新登录，新列表可能是写入以前读的，写入有结果以后要再读一次。
+- **其他标签页**。它们也要清。
+
+### 测试时怎样隔离缓存
+
+缓存放在模块顶层，几个用例就会共用它，前一个用例的数据会漏到后一个：
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/testing/isolated-cache.test.tsx" region="shared"
+```
+
+```tsx file="../../../../lessons/stage-5/5-4-server-client-state/examples/testing/isolated-cache.test.tsx" region="isolated"
+```
+
+```bash
+pnpm --dir lessons/stage-5/5-4-server-client-state exec vitest run --config dev/vitest.config.ts --dir examples/testing --reporter=verbose
+```
+
+```text title="运行输出（只保留用例名）"
+✓ 会出错的写法 > 请求回来直接 setState：01 晚到，盖住了正在看的 02
+✓ 会出错的写法 > 把读到的数据再存进 useState：缓存更新了，它还是旧的
+✓ 后台重新读取时，组件渲染几次 > 只读 data，内容没变：0 次
+✓ 后台重新读取时，组件渲染几次 > 还读了 isFetching：2 次
+✓ 几个用例共用一个 QueryClient > 第一个用例读到「甲」
+✓ 几个用例共用一个 QueryClient > 第二个用例的接口返回「乙」，页面上却还是「甲」
+✓ 每个用例新建一个，并关掉重试 > 读到自己的数据
+✓ 每个用例新建一个，并关掉重试 > 失败立即显示，不用等 1、2、4 秒的重试
+```
+
+前四个是前面讲过的反例和渲染次数。每个用例新建一个 `QueryClient`，再关掉重试。`retry` 写在 `defaultOptions` 里，组件自己写了 `retry` 时以组件的为准。
+
+### 手写的和 TanStack Query 逐项比较
+
+| | 手写的 | TanStack Query |
+| --- | --- | --- |
+| 同键去重 | 看 `fetching` | 同一个键共用一个 Promise |
+| 过期、保留 | `staleTime`、`keepTime` | `staleTime`、`gcTime` |
+| 失效 | 按键的开头匹配 | 同样，还能按函数筛选 |
+| 旧读取 | 比较版本号 | 先取消，再失效并重新读一次 |
+| 乐观更新 | `pending` 表 | 写入记录 + `useMutationState` |
+| 没有等到响应 | 重新读取再决定 | 用同一个幂等键重试 |
+| 退出登录 | 丢掉整个缓存对象 | 删查询，再删写入记录 |
+| 聚焦重取、断网暂停、<br/>取消、重试、分页 | 没有 | 有 |
+
+项目里用库。手写只在两种情况下合适：数据不是「请求一次、返回一次」的形状，例如事件流；或者更新规则很特别，套进库里反而要绕。
 
 ## 动手写
 
-从仓库根目录运行 `pnpm lesson start 5.4`。起始代码已经有页面、教学数据源和缓存的订阅接口。只改下面列出的文件。每步改完，在仓库根目录运行 `pnpm lesson test 5.4`。
+从仓库根目录运行 `pnpm lesson start 5.4`。页面、教学数据源和请求记录都写好了，只需要改 `workspace/5.4/src` 里的五个文件。每个文件都用 `#region` 标出了要替换的部分，名字和下面的代码对应。
 
-### 第 1 步：保留确认快照并拦截旧响应
+用 `pnpm lesson demo 5.4 --mine` 打开自己的页面。每步改完运行 `pnpm lesson test 5.4`。起始代码一条也不满足。
 
-在 `workspace/5.4/src/session-cache.ts` 内，把 `read-list` 区域整体替换成下面的代码。新增的 `latestRead` 和 `newest` 与 `refresh` 同一层，后面的写入也会调用 `newest`。
+### 第 1 步：请求缓存（4 条）
 
-```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/steps/step1/src/session-cache.ts" region="read-list"
+改 `request-cache.ts`，分两半做。
+
+**去重和换键。** 先把第一行的导入换掉：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/request-cache.ts" lines="1-1"
 ```
 
-然后替换返回对象中 `ensure` 区域的同名方法，只有没有快照、也没有正在读取时才自动加载。切回已有缓存的账号时无需借刷新才能看到列表。
+`entry` 部分定义一个键存些什么：
 
-```ts file="../../../../lessons/stage-5/5-4-server-client-state/examples/steps/step1/src/session-cache.ts" region="ensure"
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/request-cache.ts" region="entry"
 ```
 
-应满足 4 条要求。用 `pnpm lesson demo 5.4 --mine` 打开自己的页面。读取模式选「失败」，点「刷新列表」。原列表保留，并显示请求失败。
+`store` 部分负责存放和订阅。没有组件订阅时开始计时，到时间就删除；又有组件订阅就取消计时：
 
-### 第 2 步：按行叠加待确认状态，按行结算
-
-在同一个文件中，把 `visible-rows` 区域的 `getVisibleRows` 替换成下面的代码。这里显式区分 `undefined` 和 `false`，因为恢复操作的目标值就是 `false`。
-
-```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/session-cache.ts" region="visible-rows"
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/request-cache.ts" region="store"
 ```
 
-把 `write-list` 区域的 `setArchived` 整体替换。同步登记待确认操作，等接口返回后再从**当时的** `state` 取得其他写入的进度。只删除本行的待确认记录。
+`request` 部分已经在「原理」里出现过，照着写。再写 `use-request` 部分的 Hook：
 
-```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/session-cache.ts" region="write-list"
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/request-cache.ts" region="use-request"
 ```
 
-应满足 7 条要求。在「全部」视图设写入模式为「失败」，归档第一行。它先显示已归档、待确认。赶在它失败前，把写入模式改成「正常」，归档第二行。最终第一行进行中、第二行已归档，失败提示出现在第一行。每次点击会固定使用那一刻的响应设置。
+`getState` 在没有变化时要返回同一个对象，否则 `useSyncExternalStore` 会认为一直在变，不停地渲染。所以没有数据时返回的是同一个 `emptyState`。`useEffectEvent` 读到最新的 `fetcher`，又不会因为它每次都是新函数而重新执行，见 [R.4](/remedial/r-4-hook-closures-deps/)。
 
-### 第 3 步：存取筛选偏好并从坏数据恢复
+`useSyncExternalStore` 还解决了一个问题。并发渲染可以中途停下来，如果这时缓存变了，前后渲染的组件会读到两个版本，标题是新的，消息是旧的。它在提交以前再核对一遍，发现变了就重新渲染。自己用 `useEffect` 加 `useState` 订阅，就没有这一步。
 
-在 `workspace/5.4/src/view-preferences.ts` 中替换 `preferences` 区域。两个函数使用现成的 `preferenceKey`，按当前账号读写。成功解析 JSON 之后仍要校验内容。旧数据也可能是结构合法、业务值无效的 JSON。
+做到这里判题满足第 1、3 两条。
+
+**失效和清空。** `invalidate` 部分：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/request-cache.ts" region="invalidate"
+```
+
+清空时保留了还有组件订阅的那几格，只把内容清掉。整格删掉，组件就订阅在一个没人更新的对象上了。
+
+应满足 4 条。打开页面，点开一个会话，「请求记录」里只有一次「读详情」。换到另一个会话再换回来，30 秒以内不会再请求。
+
+### 第 2 步：会话列表（8 条）
+
+改 `session-cache.ts`。它管的是列表，除了读还要处理写入。换掉 `imports` 部分：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/session-cache.ts" region="imports"
+```
+
+`to-view` 部分把待确认的目标状态叠加上去：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/session-cache.ts" region="to-view"
+```
+
+`settle` 部分是空的，加上两个函数。`mark` 只改一行的记录。`reconcile` 用新读到的列表判断一次没有响应的写入：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/session-cache.ts" region="settle"
+```
+
+`refresh` 部分读取列表：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/session-cache.ts" region="refresh"
+```
+
+注意 `unsure` 在发请求**以前**就取好了。读取期间才超时的写入，不能用这次的结果判断。
+
+`ensure` 部分让切回来的账号直接用已有的列表：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/session-cache.ts" region="ensure"
+```
+
+剩下 `set-archived` 部分自己写，要做到：
+
+1. 这一行已经有待确认的写入，就什么也不做。
+2. 发请求以前，用 `mark` 记下目标状态，状态是 `sending`，`run` 每次加 1。
+3. 成功了，用 `newest` 决定要不要采用响应里的列表，再去掉这一行的记录。
+4. 错误是 `UnknownResultError`，把状态改成 `checking`，然后重新读取列表。
+5. 其他错误，去掉这一行的记录并标成失败。
+
+<details>
+<summary>参考写法</summary>
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/session-cache.ts" region="set-archived"
+```
+
+</details>
+
+应满足 8 条。在页面上把「写入」设成「超时，其实执行了」，归档第一行。它先显示「待确认」，再显示「没有等到响应，正在核对」，最后变成已归档，没有失败提示。换成「超时，也没有执行」再试一次，核对以后才提示没有生效。
+
+### 第 3 步：换成 TanStack Query（12 条）
+
+改 `query-sessions.ts`。页面上的「实现方式」选「TanStack Query」，用的就是它。
+
+**读取。** 先换掉 `imports` 和 `keys` 部分，`keys` 的代码在「查询键怎么设计」里：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/query-sessions.ts" region="imports"
+```
+
+`queries` 部分定义两种读取。`queryOptions` 把键和请求函数放在一起，几处共用时不会写岔：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/query-sessions.ts" region="queries"
+```
+
+两处都把 `signal` 传给了请求。读到一半换了会话，旧请求会取消，不占连接，服务端也能提前停下。
+
+**写入。** `archive` 部分的代码在「写入以后，哪些数据要更新」里。`row-status` 部分把一次写入的记录换成页面要的状态：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/query-sessions.ts" region="row-status"
+```
+
+`merge-writes` 部分叠加到列表上：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/query-sessions.ts" region="merge-writes"
+```
+
+**拼起来。** `use-sessions` 部分把它们合在一起，返回的内容和手写版的一样，所以页面不用改：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/query-sessions.ts" region="use-sessions"
+```
+
+`forget` 部分在退出登录时调用：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/query-sessions.ts" region="forget"
+```
+
+过期时间和重试间隔在 `query-client.ts` 里，已经写好：30 秒内的数据直接用，读取失败重试 1 次。
+
+应满足 12 条。把「写入」设成「超时，其实执行了」再归档一行，「请求记录」里有两次归档：第一次没有响应，第二次带着同一个幂等键，数据源没有再执行一遍，快照的版本号只加了 1。
+
+### 第 4 步：地址栏和筛选偏好（13 条）
+
+**地址栏。** 起始代码把正在看的会话和筛选记在内存里，刷新就没了。改 `view-in-url.ts`，`url` 部分在「哪些状态进地址栏」里。`use-url` 部分让页面跟着地址走：
+
+```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/view-in-url.ts" region="use-url"
+```
+
+打开会话用 `push`，浏览历史多一条，按后退能回到上一个会话。切换筛选用 `replace`，连点几次也不会留下一串历史。用了路由库，就换成它读写参数的方法，道理一样。
+
+**筛选偏好。** 改 `view-preferences.ts` 的 `preferences` 部分。解析成功以后还要检查取值：
 
 ```ts file="../../../../lessons/stage-5/5-4-server-client-state/solution/src/view-preferences.ts" region="preferences"
 ```
 
-应满足全部 9 条要求。设林晓只看「已归档」、周宁只看「进行中」。用浏览器重新载入页面，再来回切换，确认浏览器只恢复各自的筛选。教学数据源重新初始化，列表状态回到种子数据。
+应满足全部 13 条。打开 02 再打开 01，按后退回到 02，刷新后还是 02。林晓选「已归档」，周宁选「进行中」，来回切换，两个人的筛选互不影响。
 
 ## 常见错误
 
-### 刷新失败，原来能看的列表突然清空
+### 详情已经更新，标题旁边还是旧状态
 
-失败只说明这次更新没有拿到结果。保留此前的 `confirmed`，单独显示读错误；首次加载再用没有快照的界面。
+把读到的数据又存进了 `useState`。这份拷贝只在第一次有值时写入，缓存更新以后它不会跟着变。直接用 `useQuery` 返回的 `data`，要换形式就在渲染时算。确实需要「从服务端的值开始编辑」的表单，用会话 ID 当 `key`，换会话时重新开始。
 
-### 归档刚成功，等了一会又退回进行中
+### 切到周宁，看到的还是林晓的会话
 
-慢刷新在归档前抓到了旧快照。正常写入先返回，慢读取随后返回。读和写都走版本检查，别只在读取彼此之间比较请求顺序。
+查询键里漏了账号，两个人共用了一份数据。请求函数里用到的、会影响结果的变量，都要出现在键里。`@tanstack/eslint-plugin-query` 有一条规则专门检查这个，本仓库没有安装。
 
-### 第一行归档失败，把第二行已成功的归档也撤销了
+### 归档成功了，打开着的详情还是「进行中」
 
-点击前拷贝整表，失败时整表写回，会覆盖点击之后产生的更新。改为记录每行的待确认目标，失败时只移除自己的那条记录。
+写入以后没有让详情失效，或者失效的键写错了。键对不上时不会报错，只是什么也没发生。把键集中写在一处，读取和失效用同一个函数生成。
 
-### 一行正在等待，另一个入口又发送了反向操作
+### 归档刚点完，过一会又退回进行中
 
-仅靠按钮禁用，挡不住缓存方法被同一次事件中的另一入口调用。在调用数据源之前同步记录待确认操作，并在方法开头检查本行是否已有写入。
+乐观值写进了缓存，后台刷新带着旧数据回来，把它冲掉了。先 `await cancelQueries` 只能挡住已经发出的读取，挡不住之后发起的。把待确认的目标状态单独存，显示时再叠加。
 
-### 切到周宁后，筛选还是林晓的选项，或存储坏了打不开页面
+### 一行被拒绝，另一行已经成功的归档也撤销了
 
-组件如果不重建，已经初始化过的 React 状态会继续使用。按账号更换组件 `key`，用账号专属键读偏好。读取或解析抛错时回到「全部」，写入失败时本页仍能筛选。
+点击前存了整份列表，失败时整份写回。点击以后的变化都丢了。按行记录目标状态，失败时只去掉自己那一条。
+
+### 页面说归档失败，刷新以后它却已经归档
+
+把超时、断线当成了失败。服务端可能已经执行，只是响应没有回来。保留目标状态，重新读取列表再决定，或者用同一个幂等键重试。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="林晓从「全部」切到「已归档」，数据源列表没有变化。这个选择应该放在哪里？"
-  options={['放在已确认的全量快照中，与版本一起替换', '放在账号自己的视图偏好中', '写入每条会话，用字段标记它是否可见', '与待确认归档一起保存，等下一次写入确认']}
-  answer={2}
-  explanation="筛选只控制眼前显示哪些行，和数据源是否确认归档无关。塞入确认快照会让下一次刷新冲掉选择。"
-/>
-
-<Quiz
-  type="single"
-  question="读取先抓到快照 #3，归档成功后写响应返回 #4。延迟的读取结果最后抵达，页面应怎么做？"
-  options={['保留 #4，当前账号的确认版本已经更新', '换成 #3，因为读取请求给的是整张列表', '合并两个版本的所有行并按标题去重', '显示两份列表，让用户自己判断哪份准确']}
-  answer={1}
-  explanation="两个响应都是完整列表，版本由同一个数据源生成，#3 更旧。收到得晚只说明传输时间长。"
-/>
-
-<Quiz
-  type="single"
-  question="A 和 B 都在归档，B 已经成功。A 失败时，哪个动作保住了 B 的结果？"
-  options={['把确认列表换成 A 操作前保存的整份快照', '删除所有待确认状态并重新请求列表', '移除 A 的待确认状态，保留当前确认快照', '在最新列表上把所有归档行都改为进行中']}
+  question="staleTime 是 1 分钟，gcTime 是 5 分钟。读到详情 2 分钟后离开，过 1 分钟又回来。会看到什么？"
+  options={['加载状态，数据已经从缓存里删掉', '旧的详情，不发请求', '旧的详情，同时在后台重新读取', '加载状态，因为数据已经过期']}
   answer={3}
-  explanation="B 的成功已经进入当前确认快照。只移除 A 的覆盖层就会恢复 A 的确认状态，B 原来的写入不会被整表回滚抹去。"
+  explanation="离开才 1 分钟，没到 gcTime，数据还在，先显示。读到已经 3 分钟，超过了 staleTime，所以在后台重新读。"
 />
 
 <Quiz
   type="single"
-  question="林晓和周宁都有 ID 为 01 的会话。切到周宁后，林晓的归档响应才回来。应该写到哪里？"
-  options={['当前页面的列表，因为响应发生在现在', '两个账号的缓存，因为会话 ID 相同', '共用的错误或成功状态，行数据先保留', '请求发起时绑定的林晓缓存']}
-  answer={4}
-  explanation="会话 ID 在这份演示数据里只在账号内区分行。回调必须拿请求发起时的账号归属，当前页面不能决定响应写到谁的缓存。"
-/>
-
-<Quiz
-  type="single"
-  question="存储里读到可正常解析的 JSON `{&quot;filter&quot;:&quot;active&quot;}`。而本课读写的是一个字符串。应该怎么处理？"
-  options={['按约定校验失败，使用「全部」', '直接把这个对象当成筛选条件传给列表', '用对象的序列化结果覆盖账号的快照版本', '把值传给数据源，让数据源修复本地偏好']}
+  question="想减少来回切换会话时的重复请求，应该改哪个选项？"
+  options={['调大 staleTime', '调大 gcTime', '关掉 retry', '给每个组件用不同的键']}
   answer={1}
-  explanation="JSON 可解析只说明语法没坏。读出的值还要满足约定，目前只接受三个字符串。"
+  explanation="staleTime 决定数据多久以内直接用。gcTime 只决定没人使用后留多久，数据留着但已经过期，用到时还是会请求。"
+/>
+
+<Quiz
+  type="single"
+  question="刷新列表已经发出，数据源取的是 #3。归档随后成功，返回 #4。刷新的响应最后才到，应该怎么做？"
+  options={['换成 #3，因为它最后到', '两份按行合并，以 #3 为准', '清空列表，再读一次', '保留 #4']}
+  answer={4}
+  explanation="版本由数据源给出，#3 更旧。到得晚只说明路上花的时间长。"
+/>
+
+<Quiz
+  type="single"
+  question="「发表评论」请求 10 秒没有响应，超时了。下面哪种处理最稳妥？"
+  options={['提示发表失败，让用户再发一次', '用同一个幂等键自动重试', '当成已经发表，不再管它', '换一个新的幂等键重试']}
+  answer={2}
+  explanation="服务端可能已经保存了评论。用同一个键重试，服务端见过就不再保存，直接返回结果。换新键等于一次新的操作，会多出一条。"
+/>
+
+<Quiz
+  type="single"
+  question="staleTime 是 30 秒。详情第一次读取还没有回来，用户就归档了这个会话，成功后只调用 invalidateQueries。服务端在归档以前已经取好了详情。会怎样？"
+  options={['取消旧读取，重新读到「已归档」', '等旧读取回来，再自动读一次', '沿用旧读取，「进行中」被当成新鲜数据', '详情被删掉，回到加载状态']}
+  answer={3}
+  explanation="还没有数据时，invalidateQueries 不会取消重发，而是沿用正在进行的那次读取。它成功后「已失效」的标记也清掉了，旧值要用满 30 秒。先 await cancelQueries，再让它失效。"
+/>
+
+<Quiz
+  type="single"
+  question="回答正在一段一段地生成。这些片段应该先放在哪？"
+  options={['每段都用 setQueryData 写进详情缓存', '每段都让详情失效，重新读取', '写进 localStorage，结束后再读出来', '放在流自己的状态里，结束时再写进缓存']}
+  answer={4}
+  explanation="服务端在结束时才保存，中途任何一次重新读取都会冲掉已经写进缓存的片段。结束后数据和服务端一致，再写进缓存。"
 />
 
 <Quiz
   type="multi"
-  question="切换账号后，要让新账号读取自己的列表和筛选。下面哪些做法是本课用到的？"
-  options={['在请求发出时绑定账号的缓存实例', '每次 getSnapshot 都从空对象重新拼一份状态', '用账号作为 AccountPanel 的 key', '把已确认快照序列化进各账号的 localStorage', '用账号区分保存筛选值的键']}
-  answer={[1, 3, 5]}
-  explanation="缓存实例对应请求身份，组件 key 对应筛选的 React 状态，存储键对应刷新后的偏好。每次调用 getSnapshot 都创建新对象会破坏稳定的快照引用。"
+  question="列表用无限加载，按 offset 翻页，只显示进行中的会话。归档一条以后，怎样避免漏掉一行？"
+  options={['从本地删掉这一行就够了', '接口改成按游标翻页', '把 gcTime 设成 0', '归档以后让整个列表失效']}
+  answer={[2, 4]}
+  explanation="删掉一行后，后面的行都往前挪，按 offset 取下一页会跳过一条。游标从某一行之后取，不受影响；让列表失效会从第一页重读，也能对齐。"
+/>
+
+<Quiz
+  type="multi"
+  question="林晓退出登录，换周宁在同一个浏览器登录。哪些事要做？"
+  options={['清掉缓存里林晓的数据', '通知其他标签页也清掉', '把 staleTime 设成 0', '让晚到的写入响应不能再写回缓存']}
+  answer={[1, 2, 4]}
+  explanation="staleTime 为 0 时仍会先显示旧数据再更新，周宁会看到林晓的列表。必须真的清掉，还要管住其他标签页和还在路上的写入。"
 />
 
 ## 练习
 
-在 `workspace/5.4/` 实现会话列表缓存与筛选偏好。判题检查以下 9 条要求：
+实现 `workspace/5.4/src` 里的五个文件，判题检查 13 条：
 
-- 切回已加载账号时直接复用它的列表
-- 刷新失败时保留该账号已加载的列表
-- 晚到的旧列表不能覆盖已确认的较新快照
-- 切换账号后只显示当前账号的会话和提示
-- 归档与恢复在请求确认前立即更新行状态
-- 一条写入失败时只撤销该行并保留其他行的改动
-- 同一行待确认时不会发送第二次变更
-- 重新打开时按账号恢复筛选且只保存筛选值
-- 偏好数据损坏或无法访问时使用可继续操作的默认筛选
+第 1 步，4 条：
 
-```bash
-pnpm lesson start 5.4
-pnpm lesson test 5.4
-pnpm lesson demo 5.4 --mine
-```
+- 同一个键被几处同时使用时，只发一次请求，结果一起更新
+- 换键、失效或清空以后，之前的请求晚到也不会写进来
+- 没过期直接用缓存；过期后先显示旧数据再更新，更新失败也不丢旧数据
+- 失效时正在使用的立即重新请求，没有组件使用的超过保留时间就删除
 
-选做：给「更新会话标题」增加乐观更新。想清楚同一行的标题编辑和归档能否同时发送。如果允许，改变待确认记录的粒度，再复现其中一项失败的结果。
+第 2 步，4 条：
+
+- 切换账号后只显示当前账号的会话和提示，切回来直接显示它的列表
+- 晚到的旧快照不能覆盖已确认的较新快照
+- 归档和恢复立即更新，同一行不重复发送，被拒绝时只撤销该行
+- 没有等到响应时保留目标状态，重新读到列表后再决定
+
+第 3 步，4 条：
+
+- 查询键分开账号和会话，不用的读取会取消，写入后重新读取这个账号的数据
+- 后台刷新不会冲掉待确认的目标状态，被拒绝的写入只撤销该行且不重试
+- 没有等到响应时用同一个幂等键重试，重试用完以重新读到的列表为准
+- 退出登录后清掉数据，晚到的响应不再写入
+
+第 4 步，1 条：
+
+- 正在看的会话和筛选写在地址里，筛选偏好按账号保存，存储出错也能用
+
+一条里可能有几个侧面，例如第 9 条同时看查询键、取消读取、失效范围和详情还没读到时归档。没满足时，说明会写出是哪一个侧面、看哪个文件。
+
+<Command step={1} title="开始练习" command="pnpm lesson start 5.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test 5.4" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.4" />
+
+要看自己的实现，运行 `pnpm lesson demo 5.4 --mine`。
+
+判题渲染整个页面，用可以按住响应的数据源安排先后，再看页面上显示什么、发了几次请求。真实的断网、标签页切换和多个标签页之间的通知，它测不到，要在浏览器里试。
+
+选做：给「修改会话标题」也加上乐观更新。先想清楚同一行的标题和归档能不能同时修改。能的话，待确认的记录要按「会话加字段」来分，再试试其中一项被拒绝。
 
 ## 小结
 
-- 每个账号有独立的已确认快照和待确认写入。数据版本决定快照能否覆盖缓存，请求编号管理读取状态。
-- 页面基于确认快照叠加按行记录的目标状态，失败只移除失败操作。
-- 筛选由 React 状态驱动，浏览器按账号保存允许的筛选值。存储不可读写时，页面仍可筛选。
+- 服务端状态是一份拷贝，缓存里只留一份，组件订阅它，不要再存进 `useState`。
+- 键里带上影响结果的全部参数。过期决定要不要重新读，没人使用决定什么时候删。
+- 确认过的数据和待确认的写入分开存，显示时叠加，被拒绝时只撤销自己那一条。
+- 没有等到响应不等于失败：重新读取再决定，或者用同一个幂等键重试。
+- 写入以后让相关的键失效；流式片段等结束了再写进缓存；退出登录要清掉缓存。
+- 正在看什么放地址栏，个人习惯放本地存储，草稿和展开留在组件里。
 
 ## 延伸阅读
 
-- [React · useSyncExternalStore](https://react.dev/reference/react/useSyncExternalStore)
-- [React · 使用 key 重置状态](https://react.dev/learn/preserving-and-resetting-state)
-- [MDN · Window.localStorage](https://developer.mozilla.org/en-US/docs/Web/API/Window/localStorage)
-- [MDN · Storage.setItem](https://developer.mozilla.org/en-US/docs/Web/API/Storage/setItem)
+<ReadingList
+  links={[
+    { title: 'TanStack Query · 重要的默认行为', href: 'https://tanstack.com/query/latest/docs/framework/react/guides/important-defaults' },
+    { title: 'TanStack Query · 乐观更新', href: 'https://tanstack.com/query/latest/docs/framework/react/guides/optimistic-updates' },
+    { title: 'TanStack Query · 取消请求', href: 'https://tanstack.com/query/latest/docs/framework/react/guides/query-cancellation' },
+    { title: 'TanStack Query · 测试', href: 'https://tanstack.com/query/latest/docs/framework/react/guides/testing' },
+    { title: 'React · useSyncExternalStore', href: 'https://react.dev/reference/react/useSyncExternalStore' },
+    { title: 'MDN · BroadcastChannel', href: 'https://developer.mozilla.org/en-US/docs/Web/API/BroadcastChannel' },
+    { title: 'MDN · localStorage', href: 'https://developer.mozilla.org/en-US/docs/Web/API/Window/localStorage' },
+  ]}
+/>

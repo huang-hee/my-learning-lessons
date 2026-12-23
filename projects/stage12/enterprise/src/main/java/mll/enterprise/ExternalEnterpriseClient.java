@@ -14,8 +14,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Base64;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantLock;
 
 final class ExternalEnterpriseClient implements AutoCloseable {
@@ -29,8 +29,8 @@ final class ExternalEnterpriseClient implements AutoCloseable {
     private final URI address;
     private final String authorization;
     private final Clock clock;
-    private final Map<Owner, Token> tokens = new HashMap<>();
-    private final ReentrantLock tokenLock = new ReentrantLock();
+    private final ConcurrentMap<Owner, Token> tokens = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Owner, ReentrantLock> refreshLocks = new ConcurrentHashMap<>();
 
     record Owner(String tenantId, String subjectId, String workspaceId) {}
 
@@ -38,7 +38,11 @@ final class ExternalEnterpriseClient implements AutoCloseable {
 
     record Approval(String externalId, String customerId, String decision) {}
 
-    private record Token(String value, Instant expiresAt) {}
+    private record Token(String value, Instant expiresAt) {
+        boolean usable(Token rejected, Instant now) {
+            return this != rejected && now.isBefore(expiresAt);
+        }
+    }
 
     static final class Failure extends IOException {
         private final int status;
@@ -118,18 +122,24 @@ final class ExternalEnterpriseClient implements AutoCloseable {
     }
 
     private Token tokenFor(Owner owner, Token rejected) throws IOException, InterruptedException {
-        tokenLock.lockInterruptibly();
+        Token cached = tokens.get(owner);
+        if (cached != null && cached.usable(rejected, clock.instant())) return cached;
+        // 换令牌要等远程响应。锁按归属分开，只让同一归属的并发请求合并成一次。
+        var refreshLock = refreshLocks.computeIfAbsent(owner, key -> new ReentrantLock());
+        refreshLock.lockInterruptibly();
         try {
             Instant now = clock.instant();
             tokens.values().removeIf(value -> !now.isBefore(value.expiresAt()));
             Token current = tokens.get(owner);
-            if (current != null && current != rejected) return current;
-            if (rejected != null) tokens.remove(owner);
+            if (current != null && current.usable(rejected, now)) return current;
+            if (rejected != null) tokens.remove(owner, rejected);
             Token fresh = exchangeToken(owner, now);
             tokens.put(owner, fresh);
             return fresh;
         } finally {
-            tokenLock.unlock();
+            // 新令牌先写入缓存再移除锁，之后才来的请求直接读缓存。
+            refreshLocks.remove(owner, refreshLock);
+            refreshLock.unlock();
         }
     }
 

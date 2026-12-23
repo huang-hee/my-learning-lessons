@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { expectedStageSlug, type Curriculum, type Lesson } from '@mll/curriculum';
 import { format, resolveConfig } from 'prettier';
 
-export const TEMPLATES = ['node-ts', 'react', 'python', 'rust', 'java'] as const;
+export const TEMPLATES = ['node-ts', 'react', 'python', 'rust', 'java', 'go'] as const;
 export type TemplateName = (typeof TEMPLATES)[number];
 
 const TEMPLATE_ROOT = fileURLToPath(new URL('../templates/', import.meta.url));
@@ -68,6 +68,7 @@ export async function createLesson(options: CreateLessonOptions): Promise<Create
     slug: lesson.slug,
     packageName: `@mll/lesson-${lesson.slug}`,
     cargoPackageName: `lesson-${lesson.slug}`,
+    goModule: `lesson/${lesson.slug}`,
     rustCrateName: `lesson_${lesson.slug.replaceAll('-', '_')}`,
   };
   const templateDir = join(TEMPLATE_ROOT, options.template);
@@ -111,9 +112,9 @@ function fill(template: string, values: Record<string, string>): string {
   });
 }
 
-/** 生成的文件直接符合仓库的 Prettier 规则；Python、Rust、Java 和 Maven 文件按模板原样写出 */
+/** 生成的文件直接符合仓库的 Prettier 规则；Python、Rust、Go、Java 和 Maven 文件按模板原样写出 */
 async function formatted(path: string, text: string): Promise<string> {
-  if (/\.(py|toml|rs|java|xml)$/.test(path) || path.endsWith('Cargo.lock')) return text;
+  if (/\.(py|toml|rs|java|xml|go|mod)$/.test(path) || path.endsWith('Cargo.lock')) return text;
   const config = (await resolveConfig(path, { config: PRETTIER_CONFIG })) ?? {};
   return format(text, { ...config, filepath: path });
 }

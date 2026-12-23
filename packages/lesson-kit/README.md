@@ -1,6 +1,6 @@
 # @mll/lesson-kit
 
-课程的判题测试和示例共用的工具，四个入口：
+课程的判题测试和示例共用的工具，八个入口：
 
 | 入口                         | 给谁用                                                         | 作用                                                        |
 | ---------------------------- | -------------------------------------------------------------- | ----------------------------------------------------------- |
@@ -8,8 +8,54 @@
 | `@mll/lesson-kit/fake-agent` | 1.9～1.14 的判题                                               | 进程内的假 Agent 服务，测试脚本逐个放出事件、制造断线和错误 |
 | `@mll/lesson-kit/vite-agent` | 1.10、1.11、1.14 的示例页                                      | Vite 插件：启动 Agent 服务作为后端，转发页面的 `/v1/*`      |
 | `@mll/lesson-kit/services`   | 2.9～2.14、2.20 的判题和示例；其他语言课程的判题通过命令行使用 | 临时的 PostgreSQL 和 Redis，以及断言 SQL 的小工具           |
+| `@mll/lesson-kit/ports`      | 要先选端口再启动进程的判题和示例                               | 选端口、确认连上的是自己的进程、端口被占时换一个再试        |
+| `@mll/lesson-kit/waiting`    | 要等被测代码给出结果的判题                                     | 限时等待，超时的说明里写出等的是什么                        |
+| `@mll/lesson-kit/unsupported`| 有要求在某个系统上没法检查的判题                               | 跳过用例并写明原因，判题结果里列为「这个系统上不检查」      |
+| `@mll/lesson-kit/crash`      | 启动被测服务的判题（两份契约测试）                             | 服务中途自己退出时说清退出码、正在判哪一条和最后的输出      |
 
 要用它的课程，在课程的 `package.json` 的 `devDependencies` 里手动加 `"@mll/lesson-kit": "workspace:*"` 再运行 `pnpm install`（`pnpm new:lesson` 生成的骨架不会自动加），以 `.ts` 源码直接导入。
+
+## ports：启动服务用的端口
+
+服务只监听 `127.0.0.1`，连的时候也写 `127.0.0.1`，不写 `localhost`。在判题进程里 `server.listen(0, '127.0.0.1')` 就够了，不会撞端口。要先选好端口再启动别的进程时：
+
+```ts
+import { confirmOwner, PortTakenError, withFreePort } from '@mll/lesson-kit/ports';
+
+const server = await withFreePort(async (port) => {
+  const child = spawn('node', ['server.ts'], { env: { ...process.env, PORT: String(port) } });
+  await ready(child, port); // 自己写：等就绪接口有回应；端口被占时抛出 PortTakenError
+  confirmOwner(port, child.pid!); // 监听这个端口的不是它，也抛出 PortTakenError
+  return child;
+});
+```
+
+- `withFreePort` 遇到 `PortTakenError` 就换一个端口重来，一共 3 次，都不行时按判题环境的问题报告。回调抛出之前要自己结束已经启动的进程。
+- `confirmOwner` 用 `lsof`（Windows 用 `netstat`）查是谁在监听，它启动的后代进程也算（Windows 只认它自己）。没有 `lsof` 时不检查。
+- `diagnosePort(端口, 服务的输出)`：服务没有就绪、停掉以后，区分端口真的被别的程序占着（`taken`），还是服务没有用给它的端口（`unused`，这是练习代码的问题，说明用 `wrongPortNote`）。
+- `environmentProblem(说明)`：问题出在这台电脑上，整次判题没有结论，判题命令会自动再判一次。
+
+## waiting、unsupported：超时和跳过时说清原因
+
+```ts
+import { unsupportedWhen } from '@mll/lesson-kit/unsupported';
+import { waitingFor } from '@mll/lesson-kit/waiting';
+
+const itWithSignals = unsupportedWhen(it, process.platform === 'win32', 'Windows 没有 SIGTERM');
+
+itWithSignals('收到 SIGTERM 后退出', async () => {
+  // 超时时说明写成「判题等了 5 秒没有等到响应头：先返回流式响应，再逐片读模型」
+  const response = await waitingFor(
+    '响应头：先返回流式响应，再逐片读模型',
+    (signal) => fetch(url, { signal }),
+    5,
+  );
+});
+```
+
+## crash：被测服务中途退出
+
+启动服务以后建一个 `CrashWatch`，判题自己要结束服务之前调用 `expectExit()`。请求失败时先 `await watch.throwIfExited()`：服务确实退出了就抛出说明，还在运行时正常返回，由调用方报告请求失败的原因。
 
 ## types：判类型
 
@@ -316,18 +362,6 @@ export class ServiceUnavailableError extends Error {
 
 收尾时先让连接自己断开：本机 PostgreSQL 先「智能关闭」（`SIGTERM`），1.5 秒后还有连接才「快速关闭」（`SIGINT`），再不行「立即关闭」（`SIGQUIT`）；Docker 容器同样先发 `SIGTERM` 再删除；外部地址先不带 `FORCE` 删库，1.5 秒后还有连接才 `WITH (FORCE)`。pg 的 `Pool.end()` 不等连接真正关闭就返回，这样做之后 `await pool.end()` 紧接着 `stop()` 不会让连接收到「服务端断开」（`57P01`）的报错；忘了关连接池的，收尾多等 1.5 秒，连接池会收到这个报错，没有监听 `error` 事件时测试进程会崩掉。
 
-PostgreSQL 主进程被强制结束（`SIGKILL`）后，macOS 上它的 System V 共享内存和信号量会留在系统里（`kern.sysv.shmmni` 全系统只有 32 个，留多了你自己的 PostgreSQL 会起不来）。本工具尽量不强制结束；不得不强制结束、或它被别人 `kill -9` 时，收尾会在同一个数据目录上再正常启动、关闭一次，由 PostgreSQL 自己认出并删掉上次留下的共享内存和信号量。
-
-看护进程自己被单独强制结束（`kill -9` 它的进程号），或 Windows 上课程命令用 `taskkill /T` 结束整棵进程树时，它来不及收尾：临时目录里的 PostgreSQL / Redis 会一直运行（只监听 `127.0.0.1`、有随机密码），临时目录、外部地址上建的 `mll_test_` 库和占用的编号库都留着。照下面清理：
-
-```text
-ps -ax -o pid,command | grep -E 'mll-(postgres|redis)-'   # 找到还在运行的实例：命令行里带着临时目录
-kill -INT <PostgreSQL 主进程号>                            # 正常关闭，它会删掉自己的共享内存；Redis 用 kill <进程号>
-rm -rf "$TMPDIR"/mll-postgres-* "$TMPDIR"/mll-redis-*     # 确认上面的进程都已退出后再删
-docker ps -a --filter label=mll-lesson-kit                # Docker 来源的容器，用 docker rm -f <ID> 删除
-ipcs -m -s                                                # macOS：还剩属于自己的项、又确认没有自己在用的 PostgreSQL 时，ipcrm -m <ID> / ipcrm -s <ID>
-```
-
 外部地址上留下的库用 `DROP DATABASE "mll_test_…"` 删除，编号库用 `redis-cli -n <编号> FLUSHDB` 清空。
 
 ```ts
@@ -358,6 +392,24 @@ test('……', async () => {
   await db.drop();
 });
 ```
+
+### 残留怎样收回
+
+看护进程自己被 `SIGKILL` 时来不及收尾：编辑器停止任务、编程工具结束超时的命令会从最深的子进程开始结束整棵进程树，`killall node`、内存不足也会。所以每个临时目录（`mll-postgres-*`、`mll-redis-*`、`mll-docker-env-*`、vite-agent 的 `agent-backend-*`）里都有一份登记 `owner.json`：看护进程号、服务进程号、PostgreSQL 的共享内存键。下一个看护进程启动时、运行 `pnpm lesson doctor` 时，按登记停掉留下的服务、删掉共享内存和信号量、删目录（`leftovers.ts`）。
+
+- 只处理登记过、看护进程已经不在的。进程号可能已经给了别的程序，所以还要比对进程的启动时刻和程序名；Linux 上别的进程号空间（容器）登记的不处理。
+- 共享内存段只删「键是这个数据目录的 inode、自己名下、没有进程挂接、创建者已经退出」的；信号量还要核对最后一个信号量上 PostgreSQL 写的标记和创建者进程号。没登记过的段一概不碰，`pnpm lesson doctor` 发现时给出清理命令，由使用者自己决定。
+- Docker 容器按标签认：`mll-lesson-kit.owner-host` 是本机、`mll-lesson-kit.owner-pid` 的进程已经不在时删掉。
+- 收回按 `TMPDIR` 找登记，换了 `TMPDIR` 就找不到以前的。外部地址上建的 `mll_test_` 库和占用的编号库没有登记，要手动清理（见上）。Windows 上没有 `ps`，看护进程号还在用时不处理。
+
+### PostgreSQL 与 System V 共享内存
+
+每个 PostgreSQL 实例（`initdb` 期间也一样）都要建一个 56 字节的 System V 共享内存段，用来发现同一个数据目录被启动了两次；`shared_memory_type` 选 `mmap` 还是 `sysv` 都躲不开。macOS 上另外还要十几组 System V 信号量。它们归内核管，创建者被 `SIGKILL` 后一直留到重启电脑。macOS 的段全系统只有 32 个（`kern.sysv.shmmni`），占满以后包括使用者自己的 PostgreSQL 在内都起不来；信号量有八万多组，Linux 的段默认 4096 个。
+
+- **沙盒**：macOS 沙盒（AI 编程工具执行命令时常用）允许创建段、不允许后续操作，在里面每运行一次 `initdb` 就留下一个段，沙盒里还删不掉，32 次就占满。所以启动之前先用系统自带的 `perl` 以固定的键试一次（先信号量、后段，建完马上删），不允许就不启动 PostgreSQL，直接说明原因；这样探测多少次最多也只留下一个，下次在沙盒外运行时自动删掉。
+- **用完了**：先收回登记过的残留；还是满的、又有程序在用，就排队等，最多等到启动限时；全是残留时马上报错，写明怎么确认、怎么安全地清理。
+- **不急着强制结束**：停 `initdb` 和 PostgreSQL 时依次用请求退出的信号，每步都等几秒，最后才 `SIGKILL`，随后核对段确实没有了再删目录。
+- 并行查询用的动态共享内存改成放在数据目录里（`dynamic_shared_memory_type=mmap`），随目录一起删；默认的 `posix` 方式在强制结束后会留在系统里，而且没有命令能列出来。
 
 ### 命令行：其他语言的判题
 

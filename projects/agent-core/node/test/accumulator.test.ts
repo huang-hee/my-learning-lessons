@@ -9,7 +9,11 @@ describe('拼接流式分片', () => {
     expect(accumulator.add(chunk({ role: 'assistant', content: '' }))).toBe('');
     expect(accumulator.add(chunk({ content: '你好' }))).toBe('你好');
     expect(accumulator.add(chunk({ content: '，世界' }))).toBe('，世界');
-    expect(accumulator.result()).toEqual({ content: '你好，世界', toolCalls: [] });
+    expect(accumulator.result()).toEqual({
+      content: '你好，世界',
+      toolCalls: [],
+      truncated: false,
+    });
   });
 
   it('工具调用按 index 拼接：id 和 name 只在第一片，参数分多片', () => {

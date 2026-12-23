@@ -57,9 +57,14 @@ export async function routeProjects({
   const collection = url.pathname === PROJECTS;
   if (collection && request.method === 'GET') {
     requireScope(context, 'runs:read');
-    if (url.searchParams.size !== 1) throw invalid('query');
+    const single = url.searchParams.has('projectId');
+    if (url.searchParams.size !== (single ? 2 : 1)) throw invalid('query');
     const workspaceId = queryId(url, 'workspaceId');
     if (!store.ownsWorkspace(context, workspaceId)) throw notFound();
+    if (single) {
+      sendJson(response, 200, { project: projects.read(workspaceId, queryId(url, 'projectId')) });
+      return;
+    }
     sendJson(response, 200, {
       projects: projects.list(workspaceId),
       canWrite: context.scopes.includes('runs:write'),

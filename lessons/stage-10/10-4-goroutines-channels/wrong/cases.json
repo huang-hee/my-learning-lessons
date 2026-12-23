@@ -1,0 +1,288 @@
+{
+  "cases": [
+    {
+      "mistake": "fatal error: all goroutines are asleep - deadlock!",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\tgo func() {", "\t\twg.Wait()", "\t\tclose(out)", "\t}()", "\treturn out"],
+          "replace": ["\twg.Wait()", "\tclose(out)", "\treturn out"]
+        }
+      ],
+      "fails": ["Merge 收齐每一路的事件，全部来源关闭后输出也关闭"]
+    },
+    {
+      "mistake": "panic: send on closed channel，或者 close of closed channel",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\t\t\tdefer wg.Done()", "\t\t\tforward(stop, source, out)"],
+          "replace": [
+            "\t\t\tdefer wg.Done()",
+            "\t\t\tdefer close(out)",
+            "\t\t\tforward(stop, source, out)"
+          ]
+        },
+        {
+          "file": "fetcher.go",
+          "find": ["\tgo func() {", "\t\twg.Wait()", "\t\tclose(out)", "\t}()", "\treturn out"],
+          "replace": "\treturn out"
+        }
+      ],
+      "fails": ["Merge 收齐每一路的事件，全部来源关闭后输出也关闭"]
+    },
+    {
+      "mistake": "函数马上就返回了，结果全是空的",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\twg.Wait()", "", "\tif firstErr != nil {"],
+          "replace": "\tif firstErr != nil {"
+        }
+      ],
+      "fails": ["每个地址抓一次，结果的顺序和传入的地址一致"]
+    },
+    {
+      "mistake": "limit 写的是 4，服务端却看到一百个请求同时到",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\tfor range min(limit, len(urls)) {"],
+          "replace": ["\tfor range urls {"]
+        }
+      ],
+      "fails": ["任何时候，同时在抓的都不超过 limit 个"]
+    },
+    {
+      "mistake": "快的先回来，结果的顺序就乱了",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\tpages := make([]Page, len(urls))", "\tvar wg sync.WaitGroup"],
+          "replace": [
+            "\tpages := make([]Page, 0, len(urls))",
+            "\tvar mu sync.Mutex",
+            "\tvar wg sync.WaitGroup"
+          ]
+        },
+        {
+          "file": "fetcher.go",
+          "find": "\t\t\t\tpages[i] = Page{URL: urls[i], Body: body}",
+          "replace": [
+            "\t\t\t\tmu.Lock()",
+            "\t\t\t\tpages = append(pages, Page{URL: urls[i], Body: body})",
+            "\t\t\t\tmu.Unlock()"
+          ]
+        }
+      ],
+      "fails": ["每个地址抓一次，结果的顺序和传入的地址一致"]
+    },
+    {
+      "mistake": "已经出错了，后面的地址还在抓",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\t\t\t\tcase <-quit:", "\t\t\t\t\treturn", "\t\t\t\tcase <-stop:"],
+          "replace": "\t\t\t\tcase <-stop:"
+        }
+      ],
+      "fails": ["有一个失败之后，不再抓新的地址"]
+    },
+    {
+      "mistake": "请求早就结束了，goroutine 的数量却一直在涨",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": [
+            "\t\t\tselect {",
+            "\t\t\tcase out <- event:",
+            "\t\t\tcase <-stop:",
+            "\t\t\t\treturn",
+            "\t\t\t}"
+          ],
+          "replace": "\t\t\tout <- event"
+        }
+      ],
+      "fails": ["stop 关闭之后，Merge 启动的 goroutine 全部退出，不管卡在接收还是发送"]
+    },
+    {
+      "shortcut": "一个接一个地抓，冒充并发",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\tfor range min(limit, len(urls)) {"],
+          "replace": ["\tfor range min(1, len(urls)) {"]
+        }
+      ],
+      "fails": ["地址够多时，能同时抓满 limit 个"]
+    },
+    {
+      "shortcut": "记录第一个错误时去掉 sync.Once",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\tvar once sync.Once", ""],
+          "replace": ""
+        },
+        {
+          "file": "fetcher.go",
+          "find": ["\t\tonce.Do(func() {", "\t\t\tfirstErr = err", "\t\t\tclose(quit)", "\t\t})"],
+          "replace": [
+            "\t\tif firstErr == nil {",
+            "\t\t\tfirstErr = err",
+            "\t\t\tclose(quit)",
+            "\t\t}"
+          ]
+        }
+      ],
+      "fails": ["有地址失败时返回错误，带着地址和原因，并等已经开始的都结束"]
+    },
+    {
+      "shortcut": "出错就马上返回，不等还在抓的",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\twg.Wait()", "", "\tif firstErr != nil {"],
+          "replace": [
+            "\tdone := make(chan struct{})",
+            "\tgo func() {",
+            "\t\twg.Wait()",
+            "\t\tclose(done)",
+            "\t}()",
+            "\tselect {",
+            "\tcase <-done:",
+            "\tcase <-quit:",
+            "\t}",
+            "",
+            "\tif firstErr != nil {"
+          ]
+        }
+      ],
+      "fails": ["有地址失败时返回错误，带着地址和原因，并等已经开始的都结束"]
+    },
+    {
+      "shortcut": "只在开始时看一次 stop",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": [
+            "\t\t\t\tcase <-stop:",
+            "\t\t\t\t\tfail(ErrStopped)",
+            "\t\t\t\t\treturn",
+            "\t\t\t\tdefault:"
+          ],
+          "replace": "\t\t\t\tdefault:"
+        },
+        {
+          "file": "fetcher.go",
+          "find": "\tquit := make(chan struct{})",
+          "replace": [
+            "\tselect {",
+            "\tcase <-stop:",
+            "\t\treturn nil, ErrStopped",
+            "\tdefault:",
+            "\t}",
+            "",
+            "\tquit := make(chan struct{})"
+          ]
+        }
+      ],
+      "fails": ["stop 关闭之后，不再抓新的地址，返回 ErrStopped"]
+    },
+    {
+      "shortcut": "被叫停了，返回一部分结果和 nil",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\t\t\t\t\tfail(ErrStopped)", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["stop 关闭之后，不再抓新的地址，返回 ErrStopped"]
+    },
+    {
+      "shortcut": "limit 不合法时悄悄改成 1",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": ["\t\treturn nil, fmt.Errorf(\"limit 是 %d，至少要 1\", limit)"],
+          "replace": "\t\tlimit = 1"
+        }
+      ],
+      "fails": ["没有地址时返回空结果，limit 小于 1 时返回错误，一个都不抓"]
+    },
+    {
+      "shortcut": "错误里不写是哪个地址",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": "fail(fmt.Errorf(\"抓取 %s：%w\", urls[i], err))",
+          "replace": "fail(err)"
+        }
+      ],
+      "fails": ["有地址失败时返回错误，带着地址和原因，并等已经开始的都结束"]
+    },
+    {
+      "shortcut": "Merge 一路收完再收下一路",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": [
+            "\tfor _, source := range sources {",
+            "\t\twg.Add(1)",
+            "\t\tgo func() {",
+            "\t\t\tdefer wg.Done()",
+            "\t\t\tforward(stop, source, out)",
+            "\t\t}()",
+            "\t}"
+          ],
+          "replace": [
+            "\twg.Add(1)",
+            "\tgo func() {",
+            "\t\tdefer wg.Done()",
+            "\t\tfor _, source := range sources {",
+            "\t\t\tforward(stop, source, out)",
+            "\t\t}",
+            "\t}()"
+          ]
+        }
+      ],
+      "fails": ["Merge 收齐每一路的事件，全部来源关闭后输出也关闭"]
+    },
+    {
+      "shortcut": "转发时只在发送处看 stop，来源没有事件就停不下来",
+      "edits": [
+        {
+          "file": "fetcher.go",
+          "find": [
+            "\tfor {",
+            "\t\tselect {",
+            "\t\tcase event, ok := <-source:",
+            "\t\t\tif !ok {",
+            "\t\t\t\treturn",
+            "\t\t\t}",
+            "\t\t\tselect {",
+            "\t\t\tcase out <- event:",
+            "\t\t\tcase <-stop:",
+            "\t\t\t\treturn",
+            "\t\t\t}",
+            "\t\tcase <-stop:",
+            "\t\t\treturn",
+            "\t\t}",
+            "\t}"
+          ],
+          "replace": [
+            "\tfor event := range source {",
+            "\t\tselect {",
+            "\t\tcase out <- event:",
+            "\t\tcase <-stop:",
+            "\t\t\treturn",
+            "\t\t}",
+            "\t}"
+          ]
+        }
+      ],
+      "fails": ["stop 关闭之后，Merge 启动的 goroutine 全部退出，不管卡在接收还是发送"]
+    }
+  ]
+}

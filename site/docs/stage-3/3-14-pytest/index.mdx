@@ -5,7 +5,7 @@ goals:
   - 说清夹具的作用域和依赖关系，写出能在断言失败后释放资源的夹具
   - 写出带边界输入的参数化测试，并检查异常类型和错误字段
   - 写出每条测试独享仓储的异步测试，用固定时钟和编号验证翻页
-  - 判断该从服务、ASGI 请求还是外部 HTTP 替身入手验证故障
+  - 判断该从服务、ASGI 请求还是外部 HTTP 替身入手验证故障，并选对手写替身、`monkeypatch` 和 `unittest.mock`
 prerequisites:
   - '2.18'
   - '3.10'
@@ -53,7 +53,30 @@ uv run --locked pytest -o "pythonpath=starter ." -q -s examples/playground/test_
 关闭 app
 ```
 
-前面的点是 pytest 打印的通过标记。`-s` 让 `print` 的输出直接显示。夹具默认是 `scope="function"`，每条测试各准备一次，包括参数化生成的每一组用例。把内存仓储改为 `scope="module"` 后，同文件内上一条测试创建的会话还会留着。适合复用的是只读配置。会被改动的仓储、计数器和客户端可以每条测试新建。夹具放进同目录的 `conftest.py`，该目录及子目录的测试就能按参数名使用。
+前面的点是 pytest 打印的通过标记。`-s` 让 `print` 的输出直接显示。夹具默认是 `scope="function"`，每条测试各准备一次，包括参数化生成的每一组用例。夹具放进同目录的 `conftest.py`，该目录及子目录的测试就能按参数名使用。
+
+### 作用域放大之后：上一条测试的数据还在
+
+启动慢的资源可以写 `scope="module"`，整个文件只准备一次，相当于从 `beforeEach` 换成 `beforeAll`。代价是所有测试拿到同一个对象。下面把内存仓储改成了模块级，两条测试各自看都没有问题：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/failures/test_shared_repository.py" region="cases"
+```
+
+在课程目录运行。`-p no:lesson_kit` 关掉判题用的插件，显示 pytest 原本的报错；这几个文件是故意写错的，看到失败才对。
+
+```bash
+uv run --locked pytest -p no:lesson_kit -o "pythonpath=starter ." -q --tb=short examples/failures/test_shared_repository.py
+```
+
+```text title="运行输出（节选）"
+.F                                                                       [100%]
+________________________ test_new_user_has_no_sessions _________________________
+examples/failures/test_shared_repository.py:41: in test_new_user_has_no_sessions
+    assert len(response.json()["sessions"]) == 0
+E   AssertionError: assert 1 == 0
+```
+
+第二条要的是一个还没有会话的用户，拿到的仓储里却留着第一条写进去的「复盘」。单独运行第二条，它又会通过。遇到「单跑通过、一起跑失败」，先查夹具的作用域和模块顶层的变量。适合复用的是只读配置；会被改动的仓储、计数器和客户端每条测试新建。
 
 ### 同一个判断换几组输入
 
@@ -65,13 +88,50 @@ pytest 会在导入它收集的测试模块时改写 `assert`。例如 `assert c
 
 [3.9](../3-9-asyncio/) 已经演示过，调用一个 `async def` 只会拿到协程对象。pytest-asyncio 在事件循环中运行标了 `@pytest.mark.asyncio` 的测试，测试里再 `await` 服务方法。练习使用严格模式，异步夹具写 `@pytest_asyncio.fixture`。Vitest 会等待测试函数返回的 Promise，pytest 的异步测试由插件接手。
 
-夹具的 `scope` 决定**复用几条测试**，事件循环的 `loop_scope` 决定**在哪一圈事件循环里运行**。练习给测试和夹具都配置了函数级事件循环，每条测试有自己的循环。若要复用建在事件循环里的连接池，夹具作用域和循环作用域都要考虑。循环的作用域至少和异步夹具的缓存作用域一样大，使用绑定了循环的资源时，创建它和使用它还得在同一个循环里。练习通过新建应用、仓储和客户端回避跨循环复用。
+夹具的 `scope` 决定**复用几条测试**，事件循环的 `loop_scope` 决定**在哪一圈事件循环里运行**。练习给测试和夹具都配置了函数级事件循环，每条测试有自己的循环。若要复用建在事件循环里的连接池，两个作用域都要考虑，漏掉一个就是下面两种报错。
+
+第一种，只把夹具改成了模块级：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/failures/test_scope_mismatch.py" region="mismatch"
+```
+
+```bash
+uv run --locked pytest -p no:lesson_kit -o "pythonpath=starter ." -q --tb=short examples/failures/test_scope_mismatch.py
+```
+
+```text title="运行输出（节选）"
+__________________ ERROR at setup of test_queue_starts_empty ___________________
+ScopeMismatch: You tried to access the function scoped fixture _function_scoped_runner with a module scoped request object. Requesting fixture stack:
+examples/failures/test_scope_mismatch.py:9:  def queue() -> 'AsyncIterator[asyncio.Queue[str]]'
+```
+
+`_function_scoped_runner` 是 pytest-asyncio 内部的夹具，它管着函数级的事件循环。整个文件共用的队列，不能建在一条测试结束就关闭的循环上。所以循环的作用域至少要和异步夹具一样大：`@pytest_asyncio.fixture(scope="module", loop_scope="module")`。
+
+第二种，夹具改对了，使用它的测试没改。`jobs` 夹具在模块级循环里建好队列和消费它的任务，两条测试做同一件事，只有循环不同：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/failures/test_wrong_loop.py" region="worker"
+```
+
+```bash
+uv run --locked pytest -p no:lesson_kit -o "pythonpath=starter ." -q --tb=short examples/failures/test_wrong_loop.py
+```
+
+```text title="运行输出（节选）"
+_______________________________ test_other_loop ________________________________
+examples/failures/test_wrong_loop.py:33: in test_other_loop
+    await jobs.join()
+E   RuntimeError: <asyncio.locks.Event object at 0x10adc12b0 [unset]> is bound to a different event loop
+```
+
+队列、锁、数据库连接池第一次等待时就绑定了当时的事件循环，换一个循环来等就报错。`test_same_loop` 写了 `loop_scope="module"`，和夹具在同一个循环里，所以通过。搜到 `ScopeMismatch` 查夹具的声明，搜到 `different event loop` 查测试的标记。
+
+练习每条测试都新建应用、仓储和客户端，用不到跨循环复用。FastAPI 的文档用的是另一个插件，写法是 `@pytest.mark.anyio`，它随 FastAPI 依赖的 anyio 一起装好了，判题也认。
 
 ### 替身应该换在哪一层
 
 先看代码接收的东西。3.10 的服务已经接收时钟和编号生成器，测试可以直接传固定值。假时钟让两条会话拿到同一个毫秒，再用编号决定顺序。因此写翻页用例时可以强制出现「同毫秒」的边界，无需等时间流逝。固定时钟并不需要改系统时间。
 
-外部参数没有入口时，可以用 `monkeypatch` 临时替换名字。下面的 `snapshot.py` 已经执行了 `from examples.playground.clock import read_time`，所以保存时查找的是 `snapshot.read_time`。替换 `clock.read_time` 不会改动已经绑定到 `snapshot` 的名字。
+外部参数没有入口时，可以用 `monkeypatch` 临时替换名字。下面的 `snapshot.py` 已经执行了 `from examples.playground.clock import read_time`，所以保存时查找的是 `snapshot.read_time`。替换 `clock.read_time` 不会改动已经绑定到 `snapshot` 的名字，下一小节会把两种替换都跑一遍。
 
 ```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/snapshot.py" lines="1-9"
 ```
@@ -97,20 +157,135 @@ pytest 会在导入它收集的测试模块时改写 `assert`。例如 `assert c
 uv run --locked pytest -o "pythonpath=starter ." -q examples/playground/test_snapshot.py examples/playground/test_transports.py
 ```
 
+### 替换要打在使用它的模块上
+
+Vitest 里 `vi.mock('./clock')` 换掉的是整个模块，不用想谁导入了它。ES 模块的 `import { readTime }` 本来就是活绑定，每次使用都去源模块取当前的值。Python 的 `from … import read_time` 是一次赋值：导入那一刻，把当时的函数对象记到自己模块的 `read_time` 这个名字上，之后和源模块再没有关系。
+
+标准库的 `unittest.mock.patch` 和 `monkeypatch.setattr` 一样按名字替换。同一个 `save_snapshot`，两条测试只有替换的位置不同：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_patch_target.py" region="target"
+```
+
+```bash
+uv run --locked pytest -o "pythonpath=starter ." -q -s examples/playground/test_patch_target.py
+```
+
+```text title="运行输出（节选）"
+clock.read_time 已替换： True
+文件里是固定时间： False
+.文件里是固定时间： True
+```
+
+第一条的替换确实生效了，`clock.read_time()` 返回固定时间，可 `save_snapshot` 用的是 `snapshot` 自己记下的那个原函数。判断该打在哪，看被测代码那一行写的是什么：
+
+- 写 `read_time()`，函数从自己的模块里找这个名字，替换 `snapshot.read_time`。
+- 写 `clock.read_time()`（文件顶部是 `from examples.playground import clock`），每次都从 `clock` 模块取属性，替换 `clock.read_time` 才有效。
+- 写在参数默认值里，比如 3.10 的 `create_app(now=utc_now)`，默认值在 `def` 执行时就取好了，之后替换哪个名字都没用，要从参数传进去。
+
+这也是练习给服务传时钟、不替换名字的原因：从参数进来的依赖没有「打在哪」的问题。
+
+### unittest.mock：Python 自带的 vi.fn
+
+前面的替身都是手写的 lambda 和内存仓储。标准库的 `unittest.mock` 能现造一个对象，调用会被记下来，这一点和 `vi.fn()` 一样。`vi.fn()` 只是一个函数；`Mock` 多出来的是，访问它的任何属性都会当场造出一个新的替身，名字写错了也照给。被测代码是一个让模型起标题的函数：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/titles.py"
+```
+
+`Mock` 的方法是同步的，`AsyncMock` 的方法返回可以 `await` 的协程。替换异步方法要用后者：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_mock.py" region="await"
+```
+
+`return_value` 对应 `mockResolvedValue`，`assert_awaited_once_with` 对应 `toHaveBeenCalledWith` 再加上「只等待了一次」。
+
+属性随便访问、参数随便传，也就查不出写错的调用。`suggest_title_typo` 把参数名写成了 `limit`，真实的客户端只收 `max_tokens`：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_mock.py" region="autospec"
+```
+
+```bash
+uv run --locked pytest -o "pythonpath=starter ." -q -s examples/playground/test_mock.py
+```
+
+```text title="运行输出（节选，文字随 Python 版本略有不同）"
+.'Mock' object can't be awaited
+..missing a required keyword-only argument: 'max_tokens'
+```
+
+`AsyncMock()` 让写错的代码通过了测试，上线第一次调用才会报错。`create_autospec(ModelClient, instance=True)` 照着真实的类造替身：调用签名不对抛 `TypeError`，访问类上没有的方法抛 `AttributeError`，`async def` 的方法自动变成 `AsyncMock`。`patch(…, autospec=True)` 是同一个检查。它只认得类上定义的方法，`__init__` 里赋值的属性要自己补。
+
+要让替身抛异常，或者几次调用给出不同结果，用 `side_effect`，对应 `mockRejectedValueOnce` 和 `mockResolvedValueOnce` 连着写：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_mock.py" region="side-effect"
+```
+
+几种替身各有合适的地方：
+
+| 被测代码的样子 | 用什么 |
+| --- | --- |
+| 依赖从参数、构造函数进来 | 直接传 lambda 或手写的假对象 |
+| 依赖有自己的规则，如仓储 | 内存实现，断言最后的数据 |
+| 只关心有没有这样调用，如发通知 | `create_autospec` |
+| 自己导入、没有入口 | `monkeypatch.setattr` 或 `patch` |
+| 读环境变量、当前目录 | `monkeypatch.setenv`、`chdir` |
+| 往外发 HTTP | `httpx.MockTransport` |
+
+拿不准时先选靠上的。对着 mock 断言「调用了哪个方法、传了什么」，测到的是实现的步骤；把仓储整个换成 mock，再断言它返回了自己刚写进去的值，什么也没测到。
+
+### 测取消和日志：先等到同步点
+
+[3.9](../3-9-asyncio/) 讲过，`task.cancel()` 只登记一个请求，`CancelledError` 在任务挂起的那个 `await` 抛出，清理写在 `finally`，最后要让异常传出去。测试就按这几点断言。被测的函数一边收回复一边攒着，结束或取消时保存已经收到的部分：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/replies.py"
+```
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_cancel.py" region="cancel"
+```
+
+- 什么时候取消要说得准。创建任务后马上取消，函数体一行都不会执行；先 `sleep(0.1)`，够不够收到第一段又取决于机器有多忙。这里等 `waiting` 事件：它响了，说明第一段已经收下，任务正停在等第二段的地方。`asyncio.timeout(1)` 只防止永远等不到。
+- `with pytest.raises(asyncio.CancelledError)` 里 `await task`，既等清理做完，又确认异常传了出来。函数吞掉取消时，这里报 `DID NOT RAISE`。
+- 日志断言事件名和字段，不断言整行文字，和 [3.7](../3-7-exceptions-logging/) 的写法对应：事件名是消息，`extra` 里的字段成为记录的属性。
+
+`caplog` 靠挂在根日志器上的处理器收记录。测试里调用了 3.7 那样的 `dictConfig`，根日志器的处理器会被换掉，`caplog` 就空了：
+
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/playground/test_log_config.py" region="config"
+```
+
+```bash
+uv run --locked pytest -o "pythonpath=starter ." -q -s examples/playground/test_log_config.py examples/playground/test_cancel.py
+```
+
+```text title="运行输出（节选）"
+caplog 收到 0 条，stream 收到 reply_saved
+```
+
+所以分两种测：测「业务代码记了哪条日志」，不碰配置，用 `caplog`；测「配置输出的 JSON 长什么样」，像 3.7 那样把 `StringIO` 当输出流传进去，读它的内容。日志配置是整个进程共用的，改过要还原，`keep_root_logger` 做的就是这件事。
+
+### 测试盯住结果，不盯住写法
+
+最后一个选择是断言什么。重构会话仓储，把 `_sessions` 换成按用户分组的字典，接口返回一个字节都没变，测试就不该失败。只要测试读了 `service.repository._sessions`、替换了内部的小函数，或者比对了源代码，重构就会带来一片红，而真正写错时它又未必能发现。
+
+判题会检查这一点：课程另有一份会话服务，公开的函数、类和 HTTP 接口行为相同，私有字段、内部函数和文件内容都不同。你的测试在这一份上也要全部通过，把错误换成它的写法再犯一次，也要能发现。这一份的每个文件判题时都会加上一行随机内容，记住源代码的散列也对不上。能用的入口是 `clean_title`、`SessionService`、`MemorySessionRepository` 的公开方法、`create_app` 和 HTTP 响应。
+
+从参数传进去的时钟和编号也算公开行为，调用了几次，外面看得见。`create` 先取时间和编号，再校验标题，所以标题不合法也会用掉一个编号，两份实现都是这样。测试可以断言这个次序；不关心它时，拿 `create` 返回的 `session.id` 去比，别把下一个编号写死成 `ses_b`，以后调整次序就不用改测试。
+
 ## 动手写
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.14" />
 
 <Command step={2} title="判题" command="pnpm lesson test 3.14" />
 
-练习目录是 `workspace/3.14/`。`session_app/` 是 3.10 会话服务的独立副本。`specs/` 是你的测试目录，起始代码里只有一个查普通标题的测试。判题把 `specs/` 拷贝到临时目录，用课程提供的服务和 pytest 配置分别运行正确实现和各个错误实现。每条测试在正确实现上都必须实际通过。失败、跳过、收集或夹具错误以及 XFAIL（预期失败）、XPASS（意外通过）都会拦住这一关。
+练习目录是 `workspace/3.14/`。`session_app/` 是 3.10 会话服务的独立副本。`specs/` 是你的测试目录，起始代码里只有一个查普通标题的测试。判题把 `specs/` 拷贝到临时目录，用课程提供的服务和 pytest 配置，在正确实现、换了写法的正确实现和各个错误实现上各跑一遍，每一遍都在新的进程里从头导入。每条测试在正确实现上都必须实际通过。失败、跳过、收集或夹具错误、XFAIL（预期失败）、XPASS（意外通过），还有 10 秒没结束，都会拦住这一关。在错误实现上，跑到第一条失败就停。
 
-判题在同一个临时目录连续跑两次，再换到新目录试倒序、固定乱序和最多三个轮转起点。轮转时把抽中的测试移到最前，完整执行剩下的测试。这样能抽查共享状态的依赖。要确认某一条能独立执行，可以用下文的单条运行命令。
+判题在同一个临时目录连续跑两次，再换到新目录试倒序、固定乱序和最多三个轮转起点。轮转时把抽中的测试移到最前，完整执行剩下的测试。这样能抽查共享状态的依赖。每次收集到的测试和参数都要相同，随机数据放到测试函数里面生成。要确认某一条能独立执行，可以用下文的单条运行命令。
+
+加起来一共是 32 遍，同时跑 4 份，合计最多 90 秒。所以整套测试最好在几秒内跑完：一遍 0.3 秒，判题只要几秒；一遍 3 秒，要等二十来秒；超过十几秒就可能判不完，这时「实际」一行会列出最慢的三条。时间多半花在 `sleep` 上，等事件、传固定时钟都能省下来。平时改一行代码就要跑一遍的测试，慢了就没人跑，这个上限在工作里同样适用。
 
 ```text title="判题输出（起始代码，节选）"
-已满足的要求（2 条）：
+已满足的要求（3 条）：
   ✓ 测试在正确的实现上全部通过
   ✓ 测试换顺序且连续运行仍然通过
+  ✓ 实现换一种写法、行为不变时，测试仍然全部通过
 ```
 
 每一步都可以在练习目录先跑自己的测试。用课程的虚拟环境，测试入口仍然从练习目录找：
@@ -123,10 +298,13 @@ uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q
 
 用下面的完整代码替换 `specs/test_title.py`。保留普通标题的测试，再加两组参数。成功组比较返回字符串。失败组先检查 `ApiError`，再检查状态码和错误字段。`ids` 为各组参数起名字，失败时 pytest 会显示是哪一组。
 
-```python file="../../../../lessons/stage-3/3-14-pytest/examples/steps/step1/specs/test_title.py" lines="1-25"
+```python file="../../../../lessons/stage-3/3-14-pytest/examples/steps/step1/specs/test_title.py" lines="1-29"
 ```
 
-在仓库根目录重新判题，9 条中满足 4 条。新满足：
+`broken-char` 这一组来自 [3.10 的标题校验](../3-10-fastapi/)：`"\ud800"` 是半个字符，编码不成 UTF-8。服务少了这段校验，创建会返回 500，会话却已经存下，这个用户的列表从此一直 500。修好这样的问题，就把当时的输入加进参数表，以后谁删掉那段校验，测试会立刻失败。判题不检查这一组，它是给以后改代码的人留的。
+
+
+在仓库根目录重新判题，10 条中满足 5 条。新满足：
 
 - 能发现标题保留首尾空白
 - 能发现标题长度边界或错误字段有误
@@ -143,7 +321,7 @@ uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q
 ```python file="../../../../lessons/stage-3/3-14-pytest/examples/steps/step2/specs/test_listing.py" region="cases"
 ```
 
-重新判题，9 条中满足 6 条。新满足：
+重新判题，10 条中满足 7 条。新满足：
 
 - 能发现列表混入其他用户的会话
 - 能发现翻页重复或末页仍返回游标
@@ -170,7 +348,7 @@ uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q
 ```python file="../../../../lessons/stage-3/3-14-pytest/solution/specs/test_http.py" region="fields"
 ```
 
-重新判题，9 条全部满足。新满足：
+重新判题，10 条全部满足。新满足：
 
 - 能发现未带密钥也可以访问会话接口
 - 能发现可以读取其他用户的会话
@@ -196,7 +374,7 @@ uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q --cov=sess
 
 ### 正序通过，倒序时却找不到会话
 
-把创建会话和检查会话拆到两条测试，让后一条依赖前一条写的数据。反过来执行，读到的仓储还是空的。把数据准备移进当前测试或函数级夹具。
+把创建会话和检查会话拆到两条测试，让后一条依赖前一条写的数据。反过来执行，读到的仓储还是空的，判题会指出倒序时失败的那一条，例如「会话不存在」。常见的来源是给仓储夹具写了 `scope="module"`。把数据准备移进当前测试或函数级夹具。
 
 ### 纯空白失败了，61 字却没人发现
 
@@ -216,7 +394,7 @@ uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q --cov=sess
 
 ### 总在固定时间的断言上失败
 
-把替身打到了定义它的 `clock` 上，但 `snapshot` 早已把名字导入自己的模块。改成替换 `snapshot.read_time`。在替身示例改错这一处，固定时间的断言会显示实际写入的当前时间。
+替身打错了地方，被测代码用的还是真实时间。`snapshot` 早已把名字导入自己的模块，要替换 `snapshot.read_time`，不是定义它的 `clock.read_time`；`examples/playground/test_patch_target.py` 能看到两种结果。练习里容易犯的是替换 `session_service.utc_now`：`create_app` 的默认参数在定义时就取好了原函数，替换不影响它，把固定时钟从 `now` 参数传进去。
 
 ## 自测题
 
@@ -268,12 +446,29 @@ uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q --cov=sess
   explanation="夹具报错时没有执行翻页操作。要确认测试能识别错误，需要看到原来通过的用例真的走到翻页行为并失败。"
 />
 
+<Quiz
+  type="single"
+  question="客户端的 complete 参数从 limit 改名成了 max_tokens，被测代码还在传 limit。测试用 AsyncMock() 代替客户端，结果通过。怎样改动最小，又能让测试发现这个错误？"
+  options={['再加一条断言，检查 complete 只被等待了一次', '把 AsyncMock() 换成 Mock()，让调用变成同步的', '给 AsyncMock 设置 side_effect，让第一次调用抛出 TypeError', '换成 create_autospec(ModelClient, instance=True)']}
+  answer={4}
+  explanation="autospec 照着真实的类检查签名，传错参数名就抛 TypeError。AsyncMock 什么参数都接受，数调用次数发现不了；自己设置 side_effect 时，写对写错都会抛，说明不了问题。"
+/>
+
+<Quiz
+  type="single"
+  question="把内存仓储的 _sessions 字典改成按用户分组，HTTP 响应和公开方法的结果都没变，却有三条测试失败，报 AttributeError。该怎么处理？"
+  options={['让测试改用公开方法或 HTTP 响应来断言', '把 _sessions 加回来，保持和测试一致', '给这三条测试标上 xfail，等下次重构再说', '把断言里的 _sessions 换成新的字段名']}
+  answer={1}
+  explanation="行为没变，测试却失败，说明测试绑在了内部写法上。改成新的字段名只能撑到下一次重构，换成公开入口才不用再改。"
+/>
+
 ## 练习
 
-在 `workspace/3.14/specs/` 内补齐测试。判题检查 9 条：
+在 `workspace/3.14/specs/` 内补齐测试。判题检查 10 条：
 
 - 测试在正确的实现上全部通过
 - 测试换顺序且连续运行仍然通过
+- 实现换一种写法、行为不变时，测试仍然全部通过
 - 能发现标题保留首尾空白
 - 能发现标题长度边界或错误字段有误
 - 能发现列表混入其他用户的会话
@@ -303,12 +498,17 @@ uv run --locked --project ../../lessons/stage-3/3-14-pytest pytest -q --cov=sess
 - 夹具用参数声明依赖，适当缩小作用域，让每条测试各自准备和清理。
 - 参数化让每个边界分别执行。异常用 `pytest.raises`，成功结果用普通 `assert`。
 - 固定时钟和编号可以构造精确边界。测试真实 HTTP 路由用 ASGI 客户端，换掉外部 HTTP 调用用 MockTransport。
-- 正确实现必须通过，错误实现需要在预期行为处失败。只看到红色或高覆盖率都不能证明测到了目标。
+- 依赖能从参数传就不替换名字；非替换不可时，打在使用它的模块上。造替身用 `create_autospec`，签名写错才发现得了。
+- 夹具和事件循环各有作用域。可变的东西每条测试新建，跨测试复用时两个作用域一起改。
+- 测取消先等到同步点，再断言 `CancelledError` 传了出来、清理做完了。
+- 正确实现必须通过，换一种写法也要通过，错误实现需要在预期行为处失败。只看到红色或高覆盖率都不能证明测到了目标。
 
 ## 延伸阅读
 
 - [pytest 夹具、作用域与清理](https://docs.pytest.org/en/stable/how-to/fixtures.html)
 - [pytest 参数化](https://docs.pytest.org/en/stable/how-to/parametrize.html)
+- [unittest.mock：该替换哪个名字](https://docs.python.org/3/library/unittest.mock.html#where-to-patch)
+- [unittest.mock：autospec 能检查什么、不能检查什么](https://docs.python.org/3/library/unittest.mock.html#autospeccing)
 - [pytest-asyncio 的运行模式与事件循环](https://pytest-asyncio.readthedocs.io/en/stable/concepts.html)
 - [FastAPI 异步测试](https://fastapi.tiangolo.com/advanced/async-tests/)
 - [FastAPI 替换测试依赖](https://fastapi.tiangolo.com/advanced/testing-dependencies/)

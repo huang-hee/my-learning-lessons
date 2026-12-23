@@ -94,6 +94,50 @@ describe('sliceSource 区域', () => {
     expect(sliceSource(source)).toBe('create table t ();\n-- 普通注释');
   });
 
+  it('XML、HTML 用 <!-- --> 写区域标记，紧贴注释符号也认', () => {
+    const source = [
+      '<project>',
+      '  <!-- #region 依赖 管理 -->',
+      '  <dependencies>',
+      '    <!-- 普通注释 -->',
+      '    <!--region 内层-->',
+      '    <dependency />',
+      '    <!--endregion 内层-->',
+      '  </dependencies>',
+      '  <!-- #endregion 依赖 管理 -->',
+      '</project>',
+    ].join('\n');
+    expect(sliceSourceWithLines(source, { region: '依赖 管理' })).toEqual({
+      code: '<dependencies>\n  <!-- 普通注释 -->\n  <dependency />\n</dependencies>',
+      lineNumbers: [3, 4, 6, 8],
+      startLine: 3,
+    });
+    expect(sliceSource(source, { region: '内层' })).toBe('<dependency />');
+  });
+
+  it('没有写完的 XML 注释、同一行后面还有内容的注释不是标记', () => {
+    const source = [
+      '<!-- region a',
+      '-->',
+      '<!-- region b --><b />',
+      'x',
+      '<!-- endregion b -->',
+    ].join('\n');
+    expect(sliceSource(source)).toBe(source);
+  });
+
+  it.each([
+    ['YAML', '# region 服务', 'services:', '# endregion 服务'],
+    ['TOML', '# region 依赖', '[dependencies]', '# endregion 依赖'],
+    ['Dockerfile', '# region 构建', 'RUN npm ci', '# endregion 构建'],
+    ['properties', '#region 端口', 'server.port=8080', '#endregion 端口'],
+    ['Shell、nginx', '# #region 转发', 'proxy_pass http://app;', '# #endregion 转发'],
+    ['SQL', '-- #region 表', 'create table t ();', '-- #endregion 表'],
+  ])('%s 的区域标记', (_, start, code, end) => {
+    const name = start.split(' ').at(-1)!;
+    expect(sliceSource(['x', start, code, end, 'y'].join('\n'), { region: name })).toBe(code);
+  });
+
   it('落单的 region 注释是普通注释，保留在代码里', () => {
     const source = ['def f():', '    # region 选择要看部署文档', '    return 1'].join('\n');
     expect(sliceSource(source)).toBe(source);

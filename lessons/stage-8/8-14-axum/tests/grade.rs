@@ -1,25 +1,144 @@
 use std::{
     fmt::Debug,
     future::Future,
+    io::{self, ErrorKind},
+    panic::{set_hook, take_hook},
+    path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Once, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use lesson_8_14_axum::{AppState, Policy, app};
-use reqwest::{Client, Response};
+use lesson_8_14_axum::{Access, AppState, Passages, Policy, SourceError, app, serve};
+use reqwest::{Client, Method, RequestBuilder, Response, header::HeaderValue};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 
 const TOKEN: &str = "grading-example";
 const LIMIT: Duration = Duration::from_secs(5);
 const FINANCE_RUN: &str = "run_finance_v2";
 const TRAVEL_RUN: &str = "run_travel_v2";
 
+/// 练习代码 panic 时，记下位置和原文。服务跑在别的任务里，客户端只会看到连接断开。
+static CRASHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn watch_crashes() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = take_hook();
+        set_hook(Box::new(move |info| {
+            let file = info.location().map(|place| Path::new(place.file()));
+            if file.is_some_and(|file| file.starts_with("src")) {
+                let text = info.to_string();
+                CRASHES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(text.trim_start_matches("panicked at ").to_owned());
+            }
+            previous(info);
+        }));
+    });
+    CRASHES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+/// 把客户端库的内部错误换成说得清的话。
+fn readable(actual: impl Debug) -> String {
+    let text = format!("{actual:?}");
+    if text == "Elapsed(())" || text.contains("TimedOut") {
+        return format!("等了 {} 秒没有等到", LIMIT.as_secs());
+    }
+    if text.contains("source: Error(") {
+        return "正文不是要求的 JSON".to_owned();
+    }
+    if text.contains("ConnectError") {
+        return "连不上服务".to_owned();
+    }
+    if text.starts_with("reqwest::Error") || text.starts_with("Kind(") || text.starts_with("Os {") {
+        return "连接中途断开，没有收到完整的响应".to_owned();
+    }
+    serde_json::from_str::<String>(&text).unwrap_or(text)
+}
+
 fn fail(reason: &str, expected: &str, actual: impl Debug) -> ! {
-    panic!("{reason}\n期望：{expected}\n实际：{actual:?}");
+    let crashes = CRASHES.lock().unwrap_or_else(PoisonError::into_inner);
+    let crash = crashes.first().map_or(String::new(), |crash| {
+        format!("\n运行中练习代码 panic 过：\n{crash}")
+    });
+    drop(crashes);
+    panic!(
+        "{reason}\n期望：{expected}\n实际：{}{crash}",
+        readable(actual)
+    );
+}
+
+/// 分块发送请求体：请求头里没有 Content-Length，服务要边收边数。
+async fn post_chunked(url: &str, body: &str) -> io::Result<Response> {
+    let (host, path) = url
+        .trim_start_matches("http://")
+        .split_once('/')
+        .expect("判题给出的地址里有路径");
+    let mut request = format!(
+        "POST /{path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\n\
+         Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    for piece in body.as_bytes().chunks(4096) {
+        let piece = std::str::from_utf8(piece).expect("判题的请求体只有 ASCII");
+        request += &format!("{:x}\r\n{piece}\r\n", piece.len());
+    }
+    request += "0\r\n\r\n";
+    let stream = TcpStream::connect(host).await?;
+    let mut rest = request.as_bytes();
+    while !rest.is_empty() {
+        stream.writable().await?;
+        match stream.try_write(rest) {
+            Ok(sent) => rest = &rest[sent..],
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    // 响应体有多长由 Content-Length 决定，不等连接关闭。
+    let (mut received, mut buffer) = (Vec::new(), [0; 4096]);
+    loop {
+        if let Some(response) = parse_response(&received) {
+            return Ok(response);
+        }
+        stream.readable().await?;
+        match stream.try_read(&mut buffer) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(size) => received.extend_from_slice(&buffer[..size]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// 还没有收全时返回 None。
+fn parse_response(received: &[u8]) -> Option<Response> {
+    let end = received.windows(4).position(|bytes| bytes == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&received[..end]);
+    let mut lines = head.lines();
+    let status: u16 = lines.next()?.split(' ').nth(1)?.parse().ok()?;
+    let mut response = axum::http::Response::builder().status(status);
+    let mut length = 0;
+    for (name, value) in lines.filter_map(|line| line.split_once(": ")) {
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.parse().ok()?;
+        }
+        response = response.header(name, value);
+    }
+    let body = received.get(end + 4..end + 4 + length)?.to_vec();
+    response.body(body).ok().map(Response::from)
 }
 
 fn require(condition: bool, reason: &str, expected: &str, actual: impl Debug) {
@@ -33,6 +152,7 @@ fn checked<T, E: Debug>(result: Result<T, E>, reason: &str, expected: &str) -> T
 }
 
 fn run(test: impl Future<Output = ()>) {
+    watch_crashes();
     checked(
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -49,13 +169,26 @@ struct Server {
     worker: JoinHandle<()>,
 }
 
+async fn listen() -> TcpListener {
+    checked(
+        TcpListener::bind("127.0.0.1:0").await,
+        "测试环境无法绑定回环地址",
+        "操作系统分配一个临时端口",
+    )
+}
+
 impl Server {
     async fn start(state: AppState) -> Self {
-        let listener = checked(
-            TcpListener::bind("127.0.0.1:0").await,
-            "测试环境无法绑定回环地址",
-            "操作系统分配一个临时端口",
-        );
+        let listener = listen().await;
+        Self::run(listener, |listener| async move {
+            let _ = axum::serve(listener, app(state)).await;
+        })
+    }
+
+    fn run<F: Future<Output = ()> + Send + 'static>(
+        listener: TcpListener,
+        work: impl FnOnce(TcpListener) -> F,
+    ) -> Self {
         let addr = checked(listener.local_addr(), "读取监听地址失败", "读取到本机地址");
         let client = checked(
             Client::builder()
@@ -66,13 +199,10 @@ impl Server {
             "测试环境创建 HTTP 客户端失败",
             "建立回环 HTTP 连接",
         );
-        let worker = tokio::spawn(async move {
-            let _ = axum::serve(listener, app(state)).await;
-        });
         Self {
             base: format!("http://{addr}"),
             client,
-            worker,
+            worker: tokio::spawn(work(listener)),
         }
     }
 
@@ -106,54 +236,38 @@ impl Server {
     }
 }
 
+/// 错误响应的状态码、JSON 类型和错误体都要对上，返回 error 对象。
+async fn error_body(response: Response, status: u16, code: &str, reason: &str) -> Value {
+    let expected =
+        format!("{status}，JSON 正文为 {{\"error\":{{\"code\":\"{code}\",\"message\":…}}}}");
+    let actual = response.status();
+    let media = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("没有 Content-Type")
+        .to_owned();
+    let text = checked(response.text().await, "读取错误响应失败", &expected);
+    let body: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let error = body["error"].clone();
+    require(
+        actual == status
+            && media.starts_with("application/json")
+            && error["code"] == code
+            && error["message"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+        reason,
+        &expected,
+        format!("{actual}，{media}，正文 {text}"),
+    );
+    error
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.worker.abort();
     }
-}
-
-#[test]
-fn health_is_public() {
-    run(async {
-        let server = Server::start(AppState::new(TOKEN)).await;
-        let response = checked(
-            server.client.get(server.url("/healthz")).send().await,
-            "健康检查没有返回",
-            "不带授权头也能访问 /healthz",
-        );
-        require(
-            response.status() == 200,
-            "公开健康检查状态错误",
-            "200",
-            response.status(),
-        );
-        let media = response
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .map(|value| value.trim().to_ascii_lowercase());
-        require(
-            media
-                .as_deref()
-                .and_then(|value| value.strip_prefix("application/"))
-                .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json")),
-            "健康检查没有声明 JSON 响应类型",
-            "Content-Type 为 application/json 或 application/…+json，可带参数",
-            media,
-        );
-        let body: Value = checked(
-            response.json().await,
-            "健康检查的响应体有误",
-            "一个 JSON 对象",
-        );
-        require(
-            body == json!({"status": "ok"}),
-            "健康检查字段有误",
-            "status 为 ok",
-            body,
-        );
-    });
 }
 
 #[test]
@@ -196,6 +310,8 @@ fn preview_uses_full_policy_identity() {
             ("travel", "another-policy", "v2"),
             ("travel", "expense-policy", "v9"),
             ("missing", "expense-policy", "v2"),
+            // %FF 不是合法的 UTF-8，解不成文字。
+            ("%FF", "expense-policy", "v2"),
         ] {
             let response = server
                 .preview(
@@ -203,66 +319,131 @@ fn preview_uses_full_policy_identity() {
                     json!({"document_id": document, "version": version}),
                 )
                 .await;
-            require(
-                response.status() == 404,
-                "找不到制度时不应退回别的制度",
-                "404",
-                (library, document, version, response.status()),
-            );
+            let reason = format!("预览 {library}/{document} {version}，没有这条制度");
+            error_body(response, 404, "not_found", &reason).await;
         }
     });
 }
 
 #[test]
-fn preview_rejects_invalid_json() {
+fn preview_lists_invalid_fields() {
     run(async {
         let server = Server::start(AppState::new(TOKEN)).await;
         let url = server.url("/lesson/libraries/travel/preview");
-        let valid_json = r#"{"document_id":"expense-policy","version":"v2"}"#;
-        for (media_type, body, expected) in [
-            (None, valid_json, 415),
-            (Some("text/plain"), valid_json, 415),
-            (Some("application/json"), valid_json, 200),
-            (Some("application/ld+json"), valid_json, 200),
-            (Some("application/json"), "{", 400),
+        let oversized = format!(
+            r#"{{"document_id":"expense-policy","version":"v2","note":"{}"}}"#,
+            "a".repeat(16 * 1024)
+        );
+        for (what, body, fields) in [
+            ("请求体写到一半就没了", "{", &["body"][..]),
+            ("请求体是数组", "[]", &["body"]),
+            ("请求体是空的", "", &["body"]),
+            ("请求体太大（超过 16 KiB）", &oversized, &["body"]),
             (
-                Some("application/json"),
+                "version 是数字",
                 r#"{"document_id":"expense-policy","version":2}"#,
-                422,
+                &["version"],
             ),
+            ("缺少 document_id", r#"{"version":"v2"}"#, &["document_id"]),
             (
-                Some("application/json"),
-                r#"{"document_id":"expense-policy"}"#,
-                422,
+                "两个字段都不对",
+                r#"{"document_id":null}"#,
+                &["document_id", "version"],
             ),
         ] {
-            let mut request = server.client.post(&url).bearer_auth(TOKEN).body(body);
-            if let Some(value) = media_type {
-                request = request.header("Content-Type", value);
-            }
+            let request = server
+                .client
+                .post(&url)
+                .bearer_auth(TOKEN)
+                .body(body.to_owned());
             let response = checked(
                 request.send().await,
-                "预览未返回 HTTP 响应",
-                "返回与媒体类型及 JSON 内容相符的状态",
+                &format!("{what}时没有收到响应"),
+                "400 和统一的错误体",
             );
+            let error = error_body(
+                response,
+                400,
+                "invalid_request",
+                &format!("{what}时，响应不对"),
+            )
+            .await;
+            let mut named: Vec<_> = error["details"]["fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            named.sort_unstable();
             require(
-                response.status() == expected,
-                "预览对该媒体类型或 JSON 内容返回了错误状态",
-                &expected.to_string(),
-                (media_type, body, response.status()),
+                named == fields,
+                &format!("{what}时，details.fields 没有列对"),
+                &format!("{fields:?}"),
+                &error["details"],
+            );
+        }
+        let what = "请求体太大，而且是分块发送的（没有 Content-Length）";
+        // 服务回答得早时，连接可能先断开，重试两次。
+        let mut attempt = timeout(LIMIT, post_chunked(&url, &oversized)).await;
+        for _ in 0..2 {
+            if !matches!(attempt, Ok(Err(_))) {
+                break;
+            }
+            attempt = timeout(LIMIT, post_chunked(&url, &oversized)).await;
+        }
+        let expected = "400 和统一的错误体";
+        let reason = format!("{what}，没有收到响应");
+        let response = checked(checked(attempt, &reason, expected), &reason, expected);
+        let error = error_body(
+            response,
+            400,
+            "invalid_request",
+            &format!("{what}，响应不对"),
+        )
+        .await;
+        require(
+            error["details"]["fields"] == json!(["body"]),
+            &format!("{what}，details.fields 没有列对"),
+            r#"["body"]"#,
+            &error["details"],
+        );
+        let almost = format!(
+            r#"{{"document_id":"expense-policy","version":"v2","note":"{}"}}"#,
+            "a".repeat(15 * 1024)
+        );
+        for (what, media, body) in [
+            (
+                "请求体有 15 KiB，还多带了一个字段",
+                "application/json",
+                &almost[..],
+            ),
+            (
+                "没有把 Content-Type 声明成 JSON",
+                "text/plain",
+                r#"{"document_id":"expense-policy","version":"v2"}"#,
+            ),
+        ] {
+            let request = server.client.post(&url).bearer_auth(TOKEN);
+            let request = request.header("content-type", media).body(body.to_owned());
+            let response = checked(request.send().await, "预览没有返回响应", "200");
+            require(
+                response.status() == 200,
+                &format!("{what}，内容是对的，预览却没有成功"),
+                "200",
+                response.status(),
             );
         }
     });
 }
 
 #[test]
-fn bearer_guards_only_protected_routes() {
+fn guards_only_protected_routes() {
     run(async {
         let called = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&called);
-        let server = Server::start(AppState::with_source(TOKEN, move |_| {
+        let server = Server::start(AppState::new(TOKEN).with_source(move |_| {
             seen.fetch_add(1, Ordering::Relaxed);
-            mpsc::channel(1).1
+            Ok(mpsc::channel(1).1)
         }))
         .await;
         let events = server.url(&format!("/v1/runs/{TRAVEL_RUN}/events"));
@@ -295,6 +476,13 @@ fn bearer_guards_only_protected_routes() {
                 "WWW-Authenticate: Bearer",
                 scheme,
             );
+            error_body(
+                response,
+                401,
+                "unauthorized",
+                "被拒绝的事件请求，错误体不对",
+            )
+            .await;
         }
         let duplicate = checked(
             server
@@ -340,12 +528,12 @@ fn bearer_guards_only_protected_routes() {
                 .send()
                 .await,
             "正确凭据未得到预览响应",
-            "通过鉴权后由 JSON 提取器返回 415",
+            "通过鉴权后检查请求体",
         );
         require(
-            accepted.status() == 415,
-            "中间件没有放行合法的 Bearer 凭据",
-            "JSON 提取器返回 415",
+            accepted.status() == 400,
+            "方案名大小写不同、中间有两个空格，凭据仍是对的，却没有放行",
+            "通过鉴权，再因为请求体为空返回 400",
             accepted.status(),
         );
 
@@ -360,16 +548,42 @@ fn bearer_guards_only_protected_routes() {
             "未注册的路径仍返回 404",
             missing.status(),
         );
-        let health = checked(
+        let response = checked(
             server.client.get(server.url("/healthz")).send().await,
-            "健康检查未返回响应",
-            "200",
+            "健康检查没有返回",
+            "不带授权头也能访问 /healthz",
         );
         require(
-            health.status() == 200,
-            "鉴权范围覆盖了健康检查",
-            "/healthz 仍公开返回 200",
-            health.status(),
+            response.status() == 200,
+            "公开健康检查状态错误",
+            "200",
+            response.status(),
+        );
+        let media = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(|value| value.trim().to_ascii_lowercase());
+        require(
+            media
+                .as_deref()
+                .and_then(|value| value.strip_prefix("application/"))
+                .is_some_and(|subtype| subtype == "json" || subtype.ends_with("+json")),
+            "健康检查没有声明 JSON 响应类型",
+            "Content-Type 为 application/json 或 application/…+json，可带参数",
+            media,
+        );
+        let body: Value = checked(
+            response.json().await,
+            "健康检查的响应体有误",
+            "一个 JSON 对象",
+        );
+        require(
+            body == json!({"status": "ok"}),
+            "健康检查字段有误",
+            "status 为 ok",
+            body,
         );
     });
 }
@@ -579,12 +793,10 @@ fn stream_uses_agent_events_and_closes() {
     run(async {
         let server = Server::start(AppState::new(TOKEN)).await;
         let missing = server.events("run_unknown").await;
-        require(
-            missing.status() == 404,
-            "不存在的运行打开了事件流",
-            "404",
-            missing.status(),
-        );
+        error_body(missing, 404, "not_found", "打开没有的运行，响应不对").await;
+        let broken = server.events("%FF").await;
+        let reason = "地址里的运行编号是 %FF，解不成文字，响应不对";
+        error_body(broken, 404, "not_found", reason).await;
         let mut tap = Tap::open(server.events(TRAVEL_RUN).await);
         let start = tap.expect(1, "run.started", TRAVEL_RUN).await;
         require(
@@ -624,7 +836,7 @@ fn stream_uses_agent_events_and_closes() {
         tap.end().await;
 
         for send_empty in [false, true] {
-            let empty_source = AppState::with_source(TOKEN, move |_| {
+            let empty_source = AppState::new(TOKEN).with_source(move |_| {
                 let (sender, receiver) = mpsc::channel(1);
                 if send_empty {
                     checked(
@@ -633,7 +845,7 @@ fn stream_uses_agent_events_and_closes() {
                         "送入一个空片段",
                     );
                 }
-                receiver
+                Ok(receiver)
             });
             let empty = Server::start(empty_source).await;
             let mut tap = Tap::open(empty.events(TRAVEL_RUN).await);
@@ -661,13 +873,10 @@ fn controlled_source() -> (AppState, mpsc::Sender<String>, mpsc::Receiver<Policy
     let (pieces, receiver) = mpsc::channel(2);
     let (selected, choices) = mpsc::channel(1);
     let receiver = Mutex::new(Some(receiver));
-    let state = AppState::with_source(TOKEN, move |policy| {
+    let state = AppState::new(TOKEN).with_source(move |policy| {
         let _ = selected.try_send(policy);
-        receiver
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap_or_else(|| mpsc::channel(1).1)
+        let receiver: Option<Passages> = receiver.lock().unwrap().take();
+        Ok(receiver.unwrap_or_else(|| mpsc::channel(1).1))
     });
     (state, pieces, choices)
 }
@@ -757,5 +966,294 @@ fn disconnect_releases_request_source() {
             "客户端已断开，但请求专属的来源仍被接收端占用",
             "无需再推任何片段，连接关闭后释放来源的接收端",
         );
+    });
+}
+
+type Logs = Arc<Mutex<Vec<Access>>>;
+
+fn logged(state: AppState) -> (AppState, Logs) {
+    let logs = Logs::default();
+    let sink = Arc::clone(&logs);
+    let state = state.with_log(move |access| sink.lock().unwrap().push(access));
+    (state, logs)
+}
+
+fn is_request_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+/// 发一个请求，核对响应头里的编号和这次请求的那条日志。返回响应、编号和日志。
+async fn tracked(
+    request: RequestBuilder,
+    logs: &Logs,
+    what: &str,
+    line: (&str, &str, u16),
+) -> (Response, String, Access) {
+    logs.lock().unwrap().clear();
+    let response = checked(
+        request.send().await,
+        &format!("{what}，没有收到响应"),
+        "一个响应",
+    );
+    let id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            fail(
+                &format!("{what}，响应没有带请求编号"),
+                "每个响应都有 X-Request-ID，不管成功还是失败",
+                format!("{}，没有这个响应头", response.status()),
+            )
+        });
+    let seen = logs.lock().unwrap().clone();
+    let (method, path, status) = line;
+    let expected = format!("一条日志：{method} {path} {status}，编号 {id}");
+    let matches = |access: &Access| {
+        access.method == method
+            && access.path == path
+            && access.status == status
+            && access.request_id == id
+    };
+    require(
+        seen.len() == 1 && matches(&seen[0]),
+        &format!("{what}，日志和响应对不上"),
+        &expected,
+        &seen,
+    );
+    let access = seen[0].clone();
+    (response, id, access)
+}
+
+#[test]
+fn tracks_every_response() {
+    run(async {
+        let (state, logs) = logged(AppState::new(TOKEN));
+        let server = Server::start(state).await;
+        let get = |path: &str| server.client.get(server.url(path));
+        let health = ("GET", "/healthz", 200);
+
+        let named = get("/healthz").header("X-Request-ID", "web-42.a_b");
+        let (_, id, _) = tracked(named, &logs, "带着合法编号访问 /healthz", health).await;
+        require(
+            id == "web-42.a_b",
+            "没有沿用客户端给的编号",
+            "web-42.a_b",
+            id,
+        );
+
+        let (_, first, _) = tracked(get("/healthz"), &logs, "不带编号访问 /healthz", health).await;
+        let (_, second, _) = tracked(get("/healthz"), &logs, "不带编号访问 /healthz", health).await;
+        require(
+            first != second && is_request_id(&first) && is_request_id(&second),
+            "没有给编号时，生成的编号不合格",
+            "每次一个新编号，由字母、数字、点、下划线、短横线组成",
+            (first, second),
+        );
+        for (what, values) in [
+            ("编号里有空格", vec![HeaderValue::from_static("web 42")]),
+            ("编号是空的", vec![HeaderValue::from_static("")]),
+            (
+                "编号有 129 个字符",
+                vec![HeaderValue::from_str(&"a".repeat(129)).unwrap()],
+            ),
+            (
+                "编号重复发送了两次",
+                vec![
+                    HeaderValue::from_static("web-1"),
+                    HeaderValue::from_static("web-2"),
+                ],
+            ),
+        ] {
+            let mut request = get("/healthz");
+            for value in &values {
+                request = request.header("X-Request-ID", value);
+            }
+            let (_, id, _) = tracked(request, &logs, what, health).await;
+            require(
+                is_request_id(&id) && !values.iter().any(|value| value == id.as_str()),
+                &format!("{what}，却被原样用了"),
+                "换成服务生成的新编号",
+                id,
+            );
+        }
+
+        let run_path = format!("/v1/runs/{TRAVEL_RUN}/events");
+        let line = ("GET", run_path.as_str(), 401);
+        let what = "不带凭据打开事件流";
+        let (response, ..) = tracked(get(&run_path), &logs, what, line).await;
+        error_body(response, 401, "unauthorized", "被拒绝的请求，错误体不对").await;
+
+        let what = "访问没有注册的路径 /missing";
+        let (response, ..) = tracked(get("/missing"), &logs, what, ("GET", "/missing", 404)).await;
+        error_body(response, 404, "not_found", what).await;
+
+        let what = "用 DELETE 访问 /healthz";
+        let request = server
+            .client
+            .request(Method::DELETE, server.url("/healthz"));
+        let (response, ..) = tracked(request, &logs, what, ("DELETE", "/healthz", 404)).await;
+        error_body(response, 404, "not_found", what).await;
+    });
+}
+
+#[test]
+fn hides_internal_errors() {
+    run(async {
+        const REASON: &str = "打不开 /srv/archive/travel-v1.md";
+        let state = AppState::new(TOKEN).with_source(|_| Err(SourceError(REASON.to_owned())));
+        let (state, logs) = logged(state);
+        let server = Server::start(state).await;
+        let path = format!("/v1/runs/{TRAVEL_RUN}/events");
+        let request = server.client.get(server.url(&path)).bearer_auth(TOKEN);
+        let what = "文字来源打不开时";
+        let (response, _, access) = tracked(request, &logs, what, ("GET", &path, 500)).await;
+        let error = error_body(
+            response,
+            500,
+            "internal_error",
+            "文字来源打不开时，响应不对",
+        )
+        .await;
+        require(
+            !error.to_string().contains("/srv/archive"),
+            "把内部错误的原因发给了客户端",
+            "正文里只有错误码和一句通用的说明",
+            error,
+        );
+        require(
+            access
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains(REASON)),
+            "日志里没有写明 500 的原因",
+            &format!("detail 为「{REASON}」"),
+            access.detail,
+        );
+    });
+}
+
+/// 等到端口不再接受连接。用连接的结果当同步点，不靠固定的等待时间。
+async fn refused(address: std::net::SocketAddr) -> bool {
+    timeout(LIMIT, async {
+        while TcpStream::connect(address).await.is_ok() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[test]
+fn finishes_streams_before_stopping() {
+    run(async {
+        let start = |state: AppState, listener: TcpListener, grace: Duration| {
+            let (stop, stopped) = oneshot::channel::<()>();
+            let (returned, done) = oneshot::channel();
+            let server = Server::run(listener, |listener| async move {
+                let stopped = async move {
+                    let _ = stopped.await;
+                };
+                let _ = returned.send(serve(listener, state, stopped, grace).await.is_ok());
+            });
+            (server, stop, done)
+        };
+
+        let (state, pieces, _choices) = controlled_source();
+        let listener = listen().await;
+        let address = listener.local_addr().unwrap();
+        let (server, stop, mut done) = start(state, listener, Duration::from_secs(60));
+        let mut tap = Tap::open(server.events(TRAVEL_RUN).await);
+        tap.expect(1, "run.started", TRAVEL_RUN).await;
+        let _ = stop.send(());
+        require(
+            refused(address).await,
+            "发出停机信号后，还能建立新连接",
+            "停止监听，新连接被拒绝",
+            "5 秒后仍然能连上",
+        );
+        require(
+            timeout(Duration::from_millis(100), &mut done)
+                .await
+                .is_err(),
+            "还有一条事件流没有发完，serve 就返回了",
+            "等这条流发完。serve 一返回，进程就会退出，连接跟着断开",
+            "serve 已经返回",
+        );
+        checked(
+            pieces.send("停机后的一段".to_owned()).await,
+            "停机时把正在进行的事件流断开了",
+            "宽限时间内，流可以继续发",
+        );
+        tap.expect(2, "message.delta", TRAVEL_RUN).await;
+        drop(pieces);
+        tap.expect(3, "message.completed", TRAVEL_RUN).await;
+        tap.expect(4, "run.completed", TRAVEL_RUN).await;
+        tap.end().await;
+        let returned = timeout(LIMIT, done).await;
+        require(
+            matches!(returned, Ok(Ok(true))),
+            "在途的响应都发完了，serve 还没有返回",
+            "没有在途的响应就立刻返回 Ok，不用等满 60 秒的宽限时间",
+            "5 秒后仍未返回，或返回了错误",
+        );
+
+        // 两个宽限时间一长一短，写死的时间总有一个对不上。
+        const SHORT: Duration = Duration::from_millis(200);
+        const LONG: Duration = Duration::from_millis(1200);
+        // 来源一直开着，流不会自己结束。返回从停机信号到 serve 返回过了多久。
+        let measure = async |grace: Duration| {
+            let (state, _pieces, _choices) = controlled_source();
+            let (server, stop, mut done) = start(state, listen().await, grace);
+            if grace == SHORT {
+                require(
+                    timeout(SHORT * 3, &mut done).await.is_err(),
+                    "没有收到停机信号，serve 自己返回了",
+                    "一直服务下去，收到停机信号才开始计算 200 毫秒的宽限时间",
+                    "启动后不到 0.6 秒，serve 就返回了",
+                );
+            }
+            let mut tap = Tap::open(server.events(TRAVEL_RUN).await);
+            tap.expect(1, "run.started", TRAVEL_RUN).await;
+            let stopping = Instant::now();
+            let _ = stop.send(());
+            let returned = timeout(LIMIT, done).await;
+            let waited = stopping.elapsed();
+            let limit = grace.as_millis();
+            require(
+                matches!(returned, Ok(Ok(true))),
+                "一条不会结束的事件流，把停机一直拖住了",
+                &format!("超过 {limit} 毫秒的宽限时间，serve 不再等，返回 Ok"),
+                "5 秒后仍未返回，或返回了错误",
+            );
+            require(
+                waited >= grace,
+                "事件流还没发完，宽限时间也没到，serve 就返回了",
+                &format!("从收到停机信号算起，等满 {limit} 毫秒"),
+                format!("只等了 {} 毫秒", waited.as_millis()),
+            );
+            waited
+        };
+        // 机器很忙时可能偶尔晚醒，三次都晚才算没按宽限时间返回。
+        let in_time = async |grace: Duration, latest: Duration| {
+            let mut waited = measure(grace).await;
+            for _ in 0..2 {
+                if waited < latest {
+                    return;
+                }
+                waited = measure(grace).await;
+            }
+            require(
+                waited < latest,
+                "宽限时间早就过了，serve 才返回",
+                &format!("宽限时间传的是 {} 毫秒，到时间就返回", grace.as_millis()),
+                format!("等了 {} 毫秒", waited.as_millis()),
+            );
+        };
+        tokio::join!(in_time(SHORT, LONG), in_time(LONG, LONG * 2));
     });
 }

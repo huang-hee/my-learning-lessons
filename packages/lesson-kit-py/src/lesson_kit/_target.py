@@ -186,7 +186,7 @@ def _import_failure(name: str, base: Path, error: BaseException, timeout: float)
 
 
 def _syntax_failure(file: str, error: SyntaxError, location: Location | None) -> str:
-    kind = "缩进不对" if isinstance(error, IndentationError) else "语法错误"
+    kind = "缩进错误" if isinstance(error, IndentationError) else "语法错误"
     if location is None:
         return explain(
             f"{file} 有{kind}，Python 没法读懂这个文件",

@@ -1,5 +1,7 @@
 use reqwest::Client;
-use tokio::sync::oneshot;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,12 +39,16 @@ pub async fn fetch_policy(client: &Client, url: &str) -> Result<String, FetchErr
 pub async fn fetch_all(
     client: Client,
     urls: Vec<String>,
+    limit: NonZeroUsize,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<Vec<PolicyResult>, BatchError> {
+    let slots = Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS)));
     let mut tasks = JoinSet::new();
     for url in urls {
         let client = client.clone();
+        let slots = slots.clone();
         tasks.spawn(async move {
+            let _slot = slots.acquire_owned().await.expect("没有代码会关闭信号量");
             let result = fetch_policy(&client, &url).await;
             PolicyResult { url, result }
         });

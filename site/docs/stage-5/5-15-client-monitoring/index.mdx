@@ -2,258 +2,777 @@
 lesson: '5.15'
 language: react
 goals:
-  - 判断一条工作台事件该作为日志、行为、异常还是性能上报
-  - 写出有字段白名单、容量上限和单批确认的客户端队列
-  - 判断哪些失败值得重试，以及重试时怎样保持事件编号
-  - 写出与 React 组件生命周期一致的浏览器监听和销毁逻辑
+  - 分清一条上报里哪些字段能发、哪些绝不能发，写出按登记表取字段的代码
+  - 把脚本、Promise、资源和 React 渲染四种错误都收上来，用指纹把同一处错误合在一起
+  - 带上版本、运行编号、追踪编号和最近操作，拿到一条上报就能查到后端那次请求
+  - 写出有上限、会退避、最后才丢错误、关掉页面前能发完的发送队列
+  - 说清首字时间、停顿、中断率的口径，按访问抽样并还原总量
 prerequisites:
-  - '2.1'
-  - '4.20'
+  - '2.15'
+  - '5.1'
 ---
 
 ## 为什么需要
 
-用户说：「点开差旅制度之前卡住了，页面最后又好了。」单看 200 响应，很难判断用户点过哪里、脚本有没有崩过、核对到底慢在哪里。把完整问答和报错堆栈一股脑发到服务端，又可能把专有制度、邮箱或凭据带进监控系统。
+用户反馈：「昨天下午批准一个操作的时候，页面突然少了一块。」你打开监控平台，昨天下午收到 312 条，每条都长这样：
 
-这一节做一条能在本机反复试的上报链路。工作台使用 [4.20 的差旅样例](/stage-4/4-20-knowledge-base-agent/) 中 `travel` 库的 `expense-policy` 第 2 版，住宿上限为每晚 650 元。课内接收端旁边有一个返回这份固定资料的教学接口。打开引用、触发错误、核对住宿上限时，可以在页面底部看到接收端真正收到了什么。后面的 Web 工作台实战可以复用这条采集路径。
+```text title="一条上报"
+{ "name": "runtime_error", "kind": "error" }
+```
 
-<Command title="启动参考工作台" command="pnpm lesson demo 5.15" />
+这是一个错误发生了 312 次，还是 312 个不同的错误？影响了几个人？是哪一行代码？新版本才有，还是一直都有？一个都答不出来。这份监控很安全，也没有用。
+
+另一个极端是把错误消息、页面地址、最近的请求全发上去。很快就能查到问题，因为用户的提问原文、姓名电话、写在地址里的令牌也都在里面，而且监控平台的访问权限通常比业务数据库宽得多。
+
+这一节做的是中间那条路：**一份上报足够定位故障，同时不含用户写的任何内容**。代码放在 [5.1 蓝图](/stage-5/5-1-workbench-architecture/) 的 `diagnostics` 模块里，由 `app` 接到 React 和 `gateway` 上，`session`、`run` 不知道它的存在。所有请求只发到本机的假接收端。
 
 ## 原理
 
-### 四类信号回答四个问题
+### 一条错误上报要有什么
 
-| 类别 | 回答的问题 | 本节事件 |
-| --- | --- | --- |
-| 日志 | 程序走到了什么状态？ | 工作台已开启，或核对请求失败 |
-| 行为 | 用户做了哪个动作？ | 打开制度引用 |
-| 异常 | 哪类故障逃出了业务处理？ | 脚本报错，或 Promise 无人处理 |
-| 性能 | 一个明确的操作用了多久？ | 请求资料到读完 JSON 的耗时 |
+从「拿到它之后要做什么」倒推字段：
 
-点「核对住宿上限」时，页面用 `performance.now()` 记下起点，响应 JSON 解码完成后调用 `performance.measure()`。这个数字覆盖资料请求与解析，范围在 React 提交与绘制之前。频繁测量时清理同名时间条目，观察器接收后只取指定名称的耗时。浏览器支持观察 `measure` 时才注册观察器，日志、点击和异常采集无需依赖它。 [User Timing 测量](https://developer.mozilla.org/en-US/docs/Web/API/Performance/measure) · [PerformanceObserver.observe](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceObserver/observe)
+| 要回答的问题 | 靠哪个字段 |
+| --- | --- |
+| 是不是同一个错误 | `fingerprint`，同一处错误算出来相同 |
+| 在哪一行 | `frames` 里的行列，加上 `release` 对应的源码映射 |
+| 是哪个组件 | `components`，React 渲染错误才有 |
+| 几次、几个人 | `count` 和不重复的 `visitId` |
+| 哪个版本开始的 | `release` |
+| 用户当时在做什么 | `route` 和最近 20 步操作 `trail` |
+| 服务端那边发生了什么 | `traceId`，对应 4.19 的 `trace_id` |
+| 是哪一次运行 | `runId`，对应 4.19 的 `run_id`，也能打开 [5.5 的时间线](/stage-5/5-5-run-timeline/)看全过程 |
 
-浏览器脚本抛错时，`window` 会收到 `ErrorEvent`。Promise 拒绝后仍无人处理时，浏览器派发 `unhandledrejection`。本节只在字段白名单中保留两种事件名。资源加载也能派发 `error`，因此这里检查 `ErrorEvent`，只采集运行时错误。浏览器自己的错误报告照常进行。 [window.error](https://developer.mozilla.org/en-US/docs/Web/API/Window/error_event) · [window.unhandledrejection](https://developer.mozilla.org/en-US/docs/Web/API/Window/unhandledrejection_event)
+错误本身只留这些：
 
-### 入队前去敏，收到确认才交账
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/report.ts" region="error-info"
+```
+
+其余是出事时的环境：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/report.ts" region="context"
+```
+
+`route` 是模板，不是地址。`/invite/K7QF2M` 报成 `/invite/:code`，查询参数和 `#` 后面的一律丢掉，没登记的地址报成 `unknown`。`runId` 也不是从地址里直接抄的：只有地址符合 `/runs/:runId`、编号又长得像服务端生成的，才带上。`visitId` 每次打开页面随机生成，能数出影响了多少次访问，但不对应到某个人。
 
 <Figure
-  name="stage-5/5-15-client-monitoring/report-flow"
-  alt="浏览器将日志、行为、异常和性能投影到字段白名单，再放进最多四十条的内存队列。发送时最多取八条进入在途批次，接收端校验字段并按编号去重，收到 2xx 才清空原批次。临时错误退避后重发，永久错误丢弃，销毁停止监听和发送。"
-  caption="图 1　从浏览器采集到接收端确认"
+  name="stage-5/5-15-client-monitoring/error-path"
+  alt="一个错误经过八步。浏览器里五步：抛出时从四个入口汇到一个函数，加上来源；描述时去掉消息原文、域名、查询参数、页面地址，加上类型、句式、位置、组件、指纹；合并时去掉重复，加上次数；装信封时去掉没登记的字段，加上版本、编号和最近操作；排队发送时去掉 Cookie 和来源页，加上丢了几条。服务端三步：校验时拒收没登记的内容，按编号去重；用源码映射还原位置，去掉第三方的那几层；看板按新指纹合并。"
+  caption="图 1　一个错误经过的每一步，去掉什么，加上什么"
 />
 
-每条事件从允许的名称现组一个对象。共用字段只有类别、事件名和随机事件编号，性能类多一个按 10 毫秒取整且封顶的耗时。日志或点击的调用者就算附上自由文本，也不会把文本复制到队列。上报请求省略 Cookie 等请求凭据，也省略来源页。编号只为去重，同一批重试沿用原编号，客户端没有生成常驻用户编号。 [Fetch 凭据和请求选项](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch)
+### 哪些绝不能上报
 
-容积按照「正在发送或等待重试的批次 + 尚未出队的事件」一起算。满 40 条时，后来的事件计入丢弃。常规定时每秒尝试一次，手动发送也调用同一个 `flush()`。在途和退避期间，调用只返回，原批次仍受管。新事件排在它后面。
+监控平台和日志、追踪一样，能看到的人很多。清单和 [4.18](/stage-4/4-18-agent-security/) 的审计日志、[4.19](/stage-4/4-19-agentops/) 的追踪是同一份：
 
-`fetch()` 收到 HTTP 503 会兑现并给出 `Response`。网络失败、请求被中止或请求配置无效时，`fetch()` 可能拒绝。这里的请求地址和选项固定，发送器把请求拒绝当作传输失败处理。遇到传输失败（包括 3 秒超时），或收到 429、5xx 时，第一次和第二次失败后分别等待 1.2 秒和 2.4 秒。第三次仍失败就丢弃整批，400 这类拒收直接丢弃。发送器把失败变成自己的状态和计数，避免上报失败触发新的异常采集。 [Fetch 错误状态](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch#checking_response_status) · [请求拒绝的原因](https://developer.mozilla.org/en-US/docs/Web/API/Window/fetch#exceptions)
+| 内容 | 前端容易从哪里漏出去 |
+| --- | --- |
+| 系统提示词、用户的提问、上传的文件、模型的回答 | 操作事件「顺手」带上的参数、错误消息 |
+| 工具的参数和结果 | 把整个 `ToolSpan` 塞进上下文 |
+| 令牌、密钥、Cookie | 地址里的邀请码和查询参数、请求头、请求配置对象 |
+| 姓名、电话、邮箱 | 错误消息、表单字段、页面标题 |
 
-### 本机接收端也独立校验
+错误消息最容易被忽略。`JSON.parse` 失败时，浏览器会把原文的一段写进消息：
 
-客户端队列只约束自己的调用。其他进程可以直接发 HTTP，所以接收端把请求体限制为 4 KiB，检查批次长度及每条记录的所有字段。一个批次有坏事件就整体拒收，避免客户端以为剩余几条也已确认。
-
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/dev/receiver.ts" region="receiver-schema"
+```text
+Unexpected token '张', ..."50, "备注": 张伟的行程}" is not valid JSON
 ```
 
-服务端可能先收到了记录，浏览器随后才丢了响应。重试就可能把已收到的事件送第二次，接收端用最近 256 个事件编号过滤重复。界面展示最近 40 条，两个窗口都只存在进程内存中。刷新页面会丢弃客户端未确认事件，重启服务会清空接收端记录，超过去重窗口的重发可能被再次接收。
+常见的做法是先全发，再用正则抹掉手机号和邮箱。它抹不掉没想到的东西：「张伟的行程」不符合任何一种格式。反过来做更可靠：**默认什么都不发，只发登记过的**。登记表是代码，加一个字段就是一次改动，评审的人看得见：
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/dev/receiver.ts" region="receiver-batch"
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/catalog.ts" region="rules"
 ```
 
-下面的脚本使用同一个接收器，临时监听回环地址，发真实 HTTP 请求。一条记录遇到 503 后恢复接收，再重复发送相同编号。最后额外带上引用正文，接收端拒收。
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/catalog.ts" region="catalog"
+```
+
+表里没有「任意文字」这种类型。想报文字，就得把所有可能的取值列出来，提问只能报长度。写代码的人不需要记住规则，记错了也发不出去。
+
+错误里的三段文字也照登记表来。类名和代号，没登记的不报原文：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/catalog.ts" region="error-names"
+```
+
+代号本来就该有，界面和重试逻辑也要靠它分支。有了代号，业务错误的消息就不用发。
+
+消息要多想一步。`Cannot read properties of undefined (reading 'arguments')` 是浏览器写的，看上去很安全，但引号里那个名字可能是用户输入的：用输入框里的文字去查一个还没加载好的对象，消息就成了 `reading '李晓明'`。工作流里的变量也是用户起的名字，「某某 is not defined」很常见。所以登记的是**句式**，会变的地方写成星号，报上去的就是这张表里的那一行。表里还有 JSON、网页接口、React、Firefox 和 Safari 几组，每一句都照真实的报错原文写，这是最大的一组：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/catalog.ts" region="messages"
+```
+
+少了那个名字不影响定位，位置已经指到了行和列。表里没有的消息，一个字都不留，只报长度和一个摘要，用来看出两次是不是同一句话：
+
+```text title="对不上任何句式"
+{ "message": "[unrecognized, 28 chars]", "digest": "d2c4e1d2" }
+```
+
+摘要要先掺进一段随机数再算。直接对消息算哈希不等于匿名：拿一份员工名单挨个算一遍，对上的那个就是原文。随机数每次打开页面重新生成，只留在内存里，所以这个摘要只在同一次访问里能比。跨访问靠指纹。
+
+### 认不出的消息怎么办
+
+登记表不会一次写全。Chrome 里常见的报错基本都在，第三方库自己写的句子一句都没有。认不出的不要放着，也不要为了看原文把消息放出来，按四步处理：
+
+1. **排序**。按指纹统计认不出的消息出现了几次，从最多的开始。
+2. **看摘要有几种**。同一次访问里，每次摘要都一样，说明这句话是固定的，值得登记。每次都不同，说明里面拼了会变的内容，多半是自己代码写的，改成业务代号。
+3. **在本机复现**。用源码映射把位置还原到源码，照着 `route` 和 `trail` 走一遍，从自己的控制台里抄下原文。
+4. **登记**。会变的地方换成星号，加进 `catalog.ts`。再写一条测试：星号处放一个编造的姓名，确认上报里找不到它。
+
+第一、二步是这样算的：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/unrecognized.ts" region="rank"
+```
 
 ```bash
-node lessons/stage-5/5-15-client-monitoring/examples/receiver-demo.ts
+cd lessons/stage-5/5-15-client-monitoring
+node examples/unrecognized.ts
 ```
 
 ```text title="运行输出"
-故障开关启用后： 503
-恢复后重试、重复递送： 200 200
-携带额外字段的事件： 400
-上报请求 / 失败开关拒绝 / 接收： 4 1 1
+120 次，1 种摘要  [unrecognized, 78 chars]  /assets/index-B1xK9vQ2.js:1:9120
+80 次，80 种摘要  [unrecognized, 11 chars]  /assets/index-B1xK9vQ2.js:1:20344
 ```
+
+第一行是浏览器的固定句子，登记它。第二行每次都不同，是代码里拼的「员工 1001 不存在」，给它一个代号。这里模拟的是同一次访问，线上要先按 `visitId` 分开再数。
+
+既认不出、又没有位置的错误，指纹里只剩类型，会合成一条。它的次数高起来时，按 `route` 拆开看。
+
+### 错误从四个口出来
+
+| 哪里出错 | 从哪里收 |
+| --- | --- |
+| 点击处理函数、定时器回调 | `window` 的 `error` 事件 |
+| 没有人处理的 Promise 拒绝 | `window` 的 `unhandledrejection` 事件 |
+| 图片、脚本、样式加载失败 | `window` 的 `error` 事件，要在捕获阶段听 |
+| React 渲染 | `createRoot` 的 `onCaughtError` 和 `onUncaughtError`，第二个参数里有 `componentStack` |
+
+最后一行最容易漏。渲染时抛错，被错误边界接住以后，React 默认只在控制台打印，**不会**触发 `window` 的 `error` 事件。页面少了一块，监控里一条都没有，开头那个用户遇到的就是这种情况。错误边界的写法见 [R.6](/remedial/r-6-suspense-concurrent/)。
+
+不用给每个边界加代码。React 允许在根节点上统一接收（[createRoot](https://react.dev/reference/react-dom/client/createRoot)），`app` 里写一次，所有模块的边界都管到。传了自己的函数，React 就不再打印了，要自己补一句 `console.error`。
+
+这两个函数的第二个参数里有 `componentStack`，从出错的组件往外一层层列出来。有一类错误只能靠它：把对象当成子节点，抛错的是 React 自己，`stack` 里从头到尾都是 react-dom，两个不相干的组件看上去一模一样。它和 `stack` 一样是一整段文字，要按同一套规则取，每层只留组件名和自己脚本里的位置：
+
+```text title="一条 React 自己抛的错，还原之后"
+消息  Minified React error #31;*
+位置  全在 react-dom 里
+组件  PolicyNote
+      ErrorBoundary  src/ui/ErrorBoundary.tsx:6:1
+      RunPanel       src/run/RunPanel.tsx:23:36
+```
+
+第一层只有名字，因为 React 常常找不到出错的那个组件的位置。生产构建会把函数名压缩成 `E`、`Ee`，每次发版都可能变。想看到真名，在 Vite 里打开 `build.rolldownOptions.output.keepNames`，代价是体积大一点。
+
+资源加载失败也会派发 `error` 事件，但它不冒泡，`addEventListener` 的第三个参数要传 `true`。
+
+如果收到的消息只有一句 `Script error.`，没有错误对象，说明出错的脚本来自别的域名，浏览器故意不给细节。自己的脚本放在 CDN 上时，要在 `<script>` 上加 `crossorigin`，并让 CDN 返回允许跨域的响应头。
+
+### 指纹：几千条变成一个问题
+
+看板按条数排没有意义，一个死循环一分钟能产生几万条。指纹把同一处错误归到一起，由四样东西算出来：类型、代号、最近三层位置、最近两个组件。
+
+**消息不能参与计算**。「员工 1001 不存在」和「员工 1002 不存在」是同一个问题，把消息算进去就成了两个。只有连位置都没有的时候，才拿登记过的句式来分。`unlisted(长度)` 也不参与，它随页面地址的长短变化。
+
+**客户端分不清哪一层是 React 的**。打包以后，react-dom 和自己的代码在同一个文件里。这要等还原了源码位置才知道，见后面的「源码映射」。
+
+同一个错误在客户端也要合并：第一次马上报，之后十秒内同一指纹的只计数，到时间合成一条，`count` 写成 49。这样死循环占不满队列，别的错误还报得出去，总次数也没有丢。
+
+### 位置只认登记过的文件
+
+堆栈里的位置能把人带到出错的那一行，也能把别的东西带出去。取的时候过三关：
+
+**是不是调用栈里的一行**。Chrome 把消息原文放在堆栈开头，消息里要是另起一行写着 `at https://…/合同.js:1:1`，看起来和真的位置一样。所以先核对开头是不是「类名: 消息」，一字不差才把它去掉、往后读。读到第一行不像调用的就停，拼在后面的「Caused by」不要。
+
+「像不像调用」要按浏览器分开判断：Chrome 的一层以 `at` 开头，Firefox 和 Safari 的写成「函数@网址」。只要带 `@` 就算的话，「Caused by: 找不到 lin@example.test」这一行也混进来了，跟在它后面的位置会接着收。还有一种堆栈里一层调用都没有，只剩「Error: 消息」，所以 `@` 前面有冒号的也不算。
+
+对不上，说明 `message` 后来被改过，这时分不清哪几行是真的，位置一行都不报。所以包装错误时不要改 `message`，新建一个错误，把原来的放进 `cause`。`cause` 只在控制台里看得到，不会上报。
+
+**是不是自己的域名**。别的域名的不要。
+
+**文件名是不是登记过的样子**。自己的域名下也有页面地址和用户上传的文件。直接写在 HTML 里的脚本出错时，位置写的就是页面地址，邀请码在里面。构建产物的名字有固定的样子，开发时的源码只在几个目录里：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/catalog.ts" region="files"
+```
+
+对不上的记成 `unlisted(24)`，只有路径的长度。图片不在这张表里，加载失败时也只报长度。组件名按同样的办法处理：`displayName` 写成「张伟的节点」，报上去是 `unlisted(5)`。
+
+### 剩余风险
+
+这套规则认的是**样子**，不是来源。下面这些仍然会报上去，要靠别的办法堵：
+
+| 仍会报上去的 | 怎么堵 |
+| --- | --- |
+| `displayName` 写成 `LiXiaoming`，它是一个合格的组件名 | 组件名在代码里写死，不要用用户起的名字 |
+| 用户的文件放在 `/assets/` 下，名字正好像构建产物，例如 `zhangwei-passport.js` | 上传的文件放到别的目录，最好是别的域名 |
+| 用户的代码在本页面运行，用 `sourceURL` 给自己起了一个像构建产物的名字 | 用户的代码放进别的域名的 iframe 里跑 |
+| 消息里夹着一行像构建产物的位置，后来 `message` 又被改成原消息的第一行 | 不要改 `message` |
+| 地址写成 `/runs/run_zhangwei`，样子和真编号一样 | 编号只由服务端生成，接收端拿它查一遍，查不到就丢掉 |
+| 消息、路径和提问的长度，行号和列号 | 单独看推不出内容，接受 |
+| 消息的摘要。`hash.ts` 不是加密用的哈希，拿着候选原文的人能排除其中一部分 | 要求更严时不报摘要，代价是第二步没法做 |
+
+新增一种上报内容时，先问一句：它是**程序写死的**，还是**可能来自用户**？后一种就算现在的样子很规矩，也要写进这张表。
+
+### 源码映射：还原到哪一行
+
+生产环境的代码是压缩过的，堆栈里的位置是 `/assets/main-Dnw4KnVH.js:72:8769`。构建时生成的源码映射（source map）记着每个位置对应源码的哪一行。它含有完整源码，处理的规矩是三条：
+
+1. 构建时设 `sourcemap: 'hidden'`，照常生成 `.map` 文件，但产物末尾不写它的地址（[Vite 文档](https://vite.dev/config/build-options)）。
+2. 发布时把 `.map` 按版本号传到监控服务，不放到公开的目录。
+3. 还原在服务端做，客户端只报压缩后的行列。
+
+`examples/source-map.ts` 走一遍这个过程。它构建两个版本，两版只有一个无关的文件不同，然后让压缩后的 React 组件在渲染时真的抛一次错：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/source-map.ts" region="restore"
+```
+
+```bash
+node examples/source-map.ts
+```
+
+```text title="运行输出"
+版本 2.4.0：TypeError Cannot read properties of undefined (reading *)
+  客户端指纹 5339ac27，报的位置和还原结果：
+    /assets/main-Dnw4KnVH.js:72:8769 → approval.js:5:52
+    /assets/main-Dnw4KnVH.js:60:3128 → node_modules/react-dom/…
+    /assets/main-Dnw4KnVH.js:60:5077 → node_modules/react-dom/…
+    /assets/main-Dnw4KnVH.js:60:15044 → node_modules/react-dom/…
+    /assets/main-Dnw4KnVH.js:60:12551 → node_modules/react-dom/…
+  去掉第三方剩 1 层，重新算的指纹 9b95a3eb
+版本 2.4.1：TypeError Cannot read properties of undefined (reading *)
+  客户端指纹 3a9efeee，报的位置和还原结果：
+    /assets/main-BWBaQgZ3.js:72:8769 → approval.js:5:52
+    /assets/main-BWBaQgZ3.js:60:3128 → node_modules/react-dom/…
+    /assets/main-BWBaQgZ3.js:60:5077 → node_modules/react-dom/…
+    /assets/main-BWBaQgZ3.js:60:15044 → node_modules/react-dom/…
+    /assets/main-BWBaQgZ3.js:60:12551 → node_modules/react-dom/…
+  去掉第三方剩 1 层，重新算的指纹 9b95a3eb
+```
+
+看两处：
+
+- 文件名里带着内容哈希，发一次版，同一个错误在客户端算出的指纹就变了，看板上会以为旧问题消失、新问题出现。所以客户端的指纹只用来当场合并，**跨版本的归类要等还原之后重新算**。
+- 五层里有四层是 react-dom。升级一次 React，它们的行号就变，所以重新算之前要去掉 `node_modules` 里的。去掉之后一层都不剩的，就是 React 自己抛的，改用组件来算。
+
+源码本身改了行号时仍然会变，成熟的平台会换成函数名和那一行的文字来比。
+
+### 带上线索
+
+有了位置，还差「为什么会走到这里」。三样线索：
+
+**最近的操作**，也叫面包屑。只留最近 20 步，每一步是登记过的事件名和字段，加上它发生在出错前多少毫秒。它让你看到「提问、收到 200、打开出处、然后崩了」。
+
+**追踪编号**。`gateway` 给每个请求生成一个编号，放进 `traceparent` 请求头，服务端的日志带着同一个编号（[2.15](/stage-2/2-15-observability/)）：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/gateway/gateway.ts" region="call"
+```
+
+渲染错误没有对应的请求，带的是离它最近的那一次，只能当线索，不能当结论。
+
+**会话和运行编号**。它们是系统生成的，拿到它的人要有权限才能打开那次运行，内容不会跟着编号一起泄露。
+
+编号什么时候取，流式回答最容易错。用户在 `run_1042` 里提问，等回答时切到了 `run_1041`，页面又发了一个请求，这时前一条连接断了。如果出错时才去问「现在是哪次运行、最近是哪个请求」，拿到的是 `run_1041` 和一次成功的请求，查半天什么都查不到。**编号要在发起请求时就绑在这条流上**，出错时取流自己的：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/app/wire.ts" region="gateway"
+```
+
+`monitor.bind` 记下提问那一刻的环境，之后不管用户切到哪里都不变。`reply_finished` 这类指标也走同一对函数，不会记到别的运行名下。
+
+拿到一条上报，查后端是这样走的：用 `traceId` 在 [4.19](/stage-4/4-19-agentops/) 的追踪里找到 `trace_id` 相同的那个请求，从它的 `run_id` 展开整次任务的步骤树，看是哪一步慢了或者错了。上报里的 `runId` 就是这个 `run_id`，两个一起带，少一个也还能查。
+
+`gateway` 里没有出现监控。它只在约定的时机调用传进来的函数，由 `app/wire.ts` 接上。换监控方案时只改这个文件，业务模块的测试也不用准备一个假的监控。
+
+### 发送：不能影响用户，也不能丢了最后几条
+
+监控的第一条规矩是自己不能添乱：
+
+- **有上限**。没确认的最多 40 条。满了先丢还没发的操作和指标，全是错误时才丢新来的错误：早来的往往是源头，后面的多半是它引起的。正在发的那些不能丢，40 条全在路上时，新来的错误也只能丢，最多持续到 3 秒的时限到。
+- **丢了要说**。丢掉的条数写进下一批第一条的 `dropped`。不说的话，看板上「一切正常」和「大半没收到」看起来一样。这个数是上限：接收端收下了，回应却来得太慢，客户端也算作丢了。
+- **一次一批**。每批最多 8 条，上一批没回来不发下一批。
+- **会放弃**。超时、429、5xx 等 1.2 秒和 2.4 秒再试，第三次还不行就丢。400 说明内容不对，再发也没用。浏览器自己知道断网时（`navigator.onLine` 是 `false`）先不试，不然几秒钟就把三次用完了。
+- **自己的失败不上报**。否则断网会产生错误，错误又要发送。
+
+重发用同一个编号。接收端可能已经收下、只是回应丢在了路上，它靠编号去重：
+
+```bash
+node examples/receiver-demo.ts
+```
+
+```text title="运行输出"
+接收端故障：     503 {"error":"receiver_unavailable"}
+恢复后重发：     200 {"accepted":1,"rejected":0}
+同一批又来一次： 200 {"accepted":0,"rejected":0}
+一条多带字段：   200 {"accepted":2,"rejected":1}
+按指纹合并后： [
+  {
+    fingerprint: '1f0c9a2e',
+    type: 'TypeError',
+    place: '/assets/index-B1xK9vQ2.js:1:20344',
+    count: 51,
+    visits: 2,
+    firstRelease: '2.4.0',
+    lastRelease: '2.4.1'
+  }
+]
+```
+
+最后一次请求有三条，其中一条多带了 `question`，接收端只拒收它，另外两条照收。客户端的代码用户能改，登记表在服务端要再查一遍，查出来的问题也不能连累同一批里的其他错误。
+
+**离开页面**是最容易丢的时刻。用户看到页面坏了，第一反应就是关掉它，而队列一秒才发一次。`visibilitychange` 变成 `hidden` 时要马上把剩下的发出去，这是页面能可靠收到的最后一个信号，手机上切走应用也算（[MDN](https://developer.mozilla.org/en-US/docs/Web/API/Document/visibilitychange_event)）。这时有两种发送办法：
+
+```bash
+node examples/hide-page.ts
+```
+
+```text title="运行输出"
+fetch      送到 20/20，没有带 Cookie
+keepalive  送到 20/20，没有带 Cookie
+beacon     送到 20/20，带着 Cookie
+```
+
+在本机上普通 `fetch` 也全送到了，因为请求几毫秒就发完。但浏览器没有这个承诺：页面卸载时还没发完的普通请求可以被取消，`keepalive: true` 才保证继续（[MDN](https://developer.mozilla.org/en-US/docs/Web/API/RequestInit)）。`sendBeacon` 也有这个保证，但它会带上同源的 Cookie，关不掉。本课用 `keepalive`，因为能设 `credentials: 'omit'`。
+
+代价是正文最多 64 KB，而且不是每个请求 64 KB，是**没发完的 `keepalive` 请求加起来** 64 KB（[Fetch 标准](https://fetch.spec.whatwg.org/#http-network-or-cache-fetch)）。10 KB 还在路上时，再发 20、20、19 KB：
+
+```bash
+node examples/keepalive-limit.ts
+```
+
+```text title="运行输出"
+10 KB  送到
+20 KB  送到
+20 KB  送到
+19 KB  TypeError: Failed to fetch
+```
+
+所以错误排在前面，算空位时先扣掉正在发的那一批，装不下的留在队列里。
+
+切走不等于关掉。用户多半只是看一眼别的标签页，过一会儿就回来。切走时发出去的要等到确认才算完，没送到的放回队列，回来以后接着发，编号不变。
+
+**切走时的请求也要有时限**。接收端收了请求却一直不回应时，`fetch` 会一直等下去：既不算失败，也就不会放回队列，待确认的数字停在那里，等到用户关掉页面，这几条错误就没了，`dropped` 还是 0。参考代码给每个请求 3 秒，到时间就取消、放回队列，下一次定时检查时重发。
+
+接收端恢复以后多久能补上，要看积压了多少。平时只有一两批，几秒内就能送到。积压多时慢得多：38 条操作加一条错误，切走时一次发出五批，接收端过两秒就恢复了，第一条错误却等了 32 秒才送到。原因在 Chrome 对 `keepalive` 的处理：请求取消以后，它的连接还要占大约 30 秒才断开。HTTP/1.1 下，浏览器对同一个地址最多开 6 条连接，五批占着不放，重发的排不上队，在等连接时就把三次机会用掉了，有 17 条操作被算作丢弃。去掉 `keepalive`，取消时连接马上断开，但关掉页面时没发完的请求就没有保证了，所以本课仍然用它。页面自己的接口不受影响，上报不带 Cookie，走的是另一组连接。
+
+一次性的时限可以写成 `signal: AbortSignal.timeout(3000)`（[MDN](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static)）。较老的浏览器没有这个方法，一调用就抛错，监控最不该在老浏览器上坏掉。所以这里用 `AbortController` 加 `setTimeout`，效果相同，收到回应后还能马上取消计时。
+
+### 指标要先说清口径
+
+错误之外还要知道慢不慢。首屏、交互、布局位移有通用的定义：LCP 是最大的那块内容画出来的时间，INP 接近最慢的那次交互（[5.14](/stage-5/5-14-app-performance/) 拆过它的三段），CLS 是内容自己移动了多少。它们的共同点是**最后才知道结果**，要等页面隐藏时再报。项目里直接用 [web-vitals](https://github.com/GoogleChrome/web-vitals)，它处理了很多边角情况，`diagnostics/vitals.ts` 是便于看清原理的简化版：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/vitals.ts" region="vitals"
+```
+
+`first-input` 那一行是补漏的。监控启动之前的操作，浏览器只替你留着 104 毫秒以上的，唯独第一次操作多快都留（[MDN](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceEventTiming)）。不听它，操作都很快的访问就没有 INP，剩下的全是慢的，75 分位会偏高。
+
+流式回答没有现成的指标，要自己定义。只看总用时没有意义，长回答本来就久：
+
+<Figure
+  name="stage-5/5-15-client-monitoring/reply-timing"
+  alt="一条 7.3 秒的时间轴。0.3 秒来了一个空片段，不算。3.2 秒来第一段文字，首字时间 3.2 秒。3.7 秒到 6.3 秒没有新内容，停顿 2.6 秒，记 1 次。从第一段到最后一段共 4 秒，15 个字，每秒 4 个。7.3 秒正常结束。"
+  caption="图 2　一次回答拆成四个数"
+/>
+
+每个数都有一个容易算错的地方：第一个片段常常只有角色、没有文字，把它当成首字，数字会很漂亮；等首字的时间不能再算成停顿；用户主动停止和连接断开要分开记，否则中断率里混进了正常操作。
+
+拿本机的假接口跑四种情况：
+
+```bash
+node examples/stream-stats.ts
+```
+
+```text title="运行输出"
+正常说完
+  首字 0.4 秒，总用时 1 秒，停顿 0 次，每秒 72 字，completed
+中途停顿 2.6 秒
+  首字 0.4 秒，总用时 3.6 秒，停顿 1 次，每秒 13 字，completed
+说到一半断开
+  首字 0.4 秒，总用时 0.8 秒，停顿 0 次，每秒 79 字，interrupted
+  另报一条错误：stream_interrupted
+0.6 秒后用户点停止
+  首字 0.4 秒，总用时 0.6 秒，停顿 0 次，每秒 88 字，cancelled
+```
+
+服务端也能量首字时间，但量不到网络和页面卡顿。两边的数字差得远，问题就在中间。
+
+### 抽样和看板上的数
+
+错误不抽样，全部进队列。操作和性能的量大，又只看整体趋势，抽一部分就够。抽样有两条规矩：
+
+**按访问抽，不按事件抽**。每个事件各自掷骰子，会得到「打开了运行、却没有打开页面」这种残缺的记录。用 `visitId` 算出一个数，和抽样率比，同一次访问要么全报，要么全不报。
+
+**抽样率写进每一条**。看板上的总数是 `count ÷ rate` 的和，中途改过抽样率也算得对。
+
+```bash
+node examples/dashboard.ts
+```
+
+```text title="运行输出"
+真实访问 2000 次，抽中 507 次，还原成 2028 次
+最大内容绘制：平均 3143 ms，75 分位 2200 ms
+版本 2.4.0：20 次访问出错，约 1408 次访问，错误率 1.4%
+版本 2.4.1：30 次访问出错，约 620 次访问，错误率 4.8%
+```
+
+数据是编的，算法是真的。看两处：
+
+- 每十次访问里有一次网络很慢，平均值被拉到 3,143 毫秒，没有哪个用户真的遇到这个数。75 分位的意思是四分之三的访问比它快，用它判断多数人的体验。
+- 旧版本出错 20 次，新版本 30 次，看次数差不多。除以各自的访问数，新版本的错误率是旧版本的三倍多。
+
+告警也按这个思路设：**看新版本相对旧版本的错误率，以及有没有新指纹**，不看绝对条数。发版后先放一小部分用户，等新版本积累了几百次访问再比较，明显升高就回滚。只有十几次访问时，多一个错误比例就翻倍，不能当依据。
 
 ## 动手写
 
-<Command title="开始练习" command="pnpm lesson start 5.15" />
+<Command step={1} title="生成练习目录" command="pnpm lesson start 5.15" />
 
-在 `workspace/5.15/src` 修改 `capture.ts` 和 `monitor.ts`。起始代码已经有页面、事件类型和接收端，也已经用 Effect 挂载采集器。当用户选「停止采集」或组件卸载，Effect 调用 `dispose()`。重新开启时由新的采集器拥有计时器和监听器。
+在 `workspace/5.15/src` 里改九个文件，除了 `app/wire.ts`，都在 `diagnostics` 下。起始代码满足 0 条。先读 `report.ts` 和 `catalog.ts`，它们规定了上报长什么样，第二个里是所有的登记表。
 
-```tsx file="../../../../lessons/stage-5/5-15-client-monitoring/starter/src/App.tsx" region="owner"
+用 `pnpm lesson demo 5.15 --mine` 打开页面。左边提问，右边制造错误，下面是接收端收到的内容。
+
+### 第 1 步 · 决定报什么
+
+打开 `describe-error.ts`，依次写四段。第一段把消息换成登记过的句式：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/describe-error.ts" region="message"
 ```
 
-### 第 1 步　投影事件并批量发送
+`find` 返回的是登记表里的那一行，不是从消息里截出来的，星号处原来写着什么都带不走。`fits` 没有用正则，因为用户写的内容可能很长，拼出来的正则容易卡住页面。
 
-在 `capture.ts` 删除原来的 `Report` 类型导入，替换 `toReport` 函数为下面的导入和实现，保留下方 `attachCapture` 空实现。名称通过枚举以后才生成新对象，业务侧的任意字段在这里截断。
+第二段取位置：
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/capture.ts" region="project-event"
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/describe-error.ts" region="frames"
 ```
 
-将 `monitor.ts` 整个替换为下面依次给出的五段。前两段定义创建参数、队列以及采集入口。每次进队时计算待确认总数，所以发送过程中的一批也占容量。
+`stack` 不在语言标准里，各浏览器的写法不同：只有 Chrome 把消息放在开头，Firefox 和 Safari 从第一行起就是调用。`callStack` 负责找出真正的那几行，`ownFrame` 只看一行。
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="imports"
+第三段取组件，位置复用 `ownFrame`：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/describe-error.ts" region="components"
 ```
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="monitor-state"
+第四段组装。什么都可能被抛出来，`throw '文字'`、`throw undefined` 都合法，不能假设它是 `Error`，`stack` 也不一定是文字。读它时再出错，就报一条最简单的，不能让监控自己把页面弄坏：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/describe-error.ts" region="describe"
 ```
 
-接着写 `flush`。先把队首移进 `batch`，在第一次 `await` 之前占住 `active`，这样两个调用无法同时各算各的。调用 `finish` 时本次请求已经结束。这一步失败只记丢弃，下一步再接入重试。
+文件开头的导入换成：
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="send"
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/describe-error.ts" region="imports"
 ```
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="retry"
+再打开 `pick-fields.ts`，照着登记表取：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/pick-fields.ts" region="imports"
 ```
 
-最后装上定时发送，函数结尾返回对外入口。销毁后只处理资源回收，在途结果即使后来返回也已经被 `disposed` 挡住。
-
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step1/src/monitor.ts" region="dispose"
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/pick-fields.ts" region="pick"
 ```
 
-在仓库根目录运行 `pnpm lesson test 5.15`，此时应满足 **4 条**。用 `pnpm lesson demo 5.15 --mine` 打开自己的工作台。展开「制度引用」，等一个发送周期，接收记录出现「打开引用」。在浏览器网络面板看 `POST /__monitor/events`，可以看到事件的编号、类别和名称。
+循环走的是登记表，不是传进来的数据，多出来的字段没有机会被看到。`Object.hasOwn` 挡住 `__proto__`、`constructor` 这类名字。
 
-### 第 2 步　失败时退避并重发原批次
+判题应满足 2 条。
 
-接收端按事件编号识别重试。继续沿用第 1 步的投影，编号只在入队前生成一次。
+### 第 2 步 · 决定在哪采
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/capture.ts" region="project-event"
+`capture.ts` 接住 `window` 上的三种：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/capture.ts" region="capture"
 ```
 
-按顺序用下面五段替换 `monitor.ts`。文件头加上退避基准值，`createMonitor` 增加批次尝试次数和退避计时器。新事件依然进入队尾，记状态时还能区分「发送中」和「等待重试」。
+图片和脚本加载失败时没有错误对象。把它的地址当成一层位置，就能用同一套规则清洗：自己的脚本会报出文件名，用户上传的图片只剩一句 `img load failed` 和地址的长度。取的是元素的 `src` 属性值，浏览器已经补全成完整网址，网址不合法时也不会抛错。
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="imports"
+不要调用 `preventDefault()`，否则控制台里看不到报错，开发时更难查。
+
+`error-gate.ts` 决定要不要报：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/error-gate.ts" region="gate"
 ```
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="monitor-state"
+接着是收尾。`flush` 给离开页面时用，`dispose` 给停止监控时用：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/error-gate.ts" region="finish"
 ```
 
-`flush` 检查退避中的状态，并把网络失败和临时 HTTP 状态标给 `finish`。它使用已有的 `batch`，因此不重新生成编号。
+同一个错误对象可能先由 `gateway` 报一次，再被抛出去、没有人接，又从 `window` 报一次。`WeakSet` 记住报过的对象，不妨碍它们被回收。
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="send"
+`monitor.ts` 把几块拼起来。`types` 那一段保留，导入换成：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/monitor.ts" region="imports"
 ```
 
-`finish` 只在成功、永久拒收或预算耗尽后清空批次。在退避回调里先释放定时器标记，再交给 `flush`。销毁时也清理退避定时器。
+用下面四段依次替换原来的 `createMonitor`：
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="retry"
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/monitor.ts" region="monitor"
 ```
 
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step2/src/monitor.ts" region="dispose"
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/monitor.ts" region="record"
 ```
 
-运行 `pnpm lesson test 5.15`，此时应满足 **6 条**。试着开启「模拟接收失败」。如果第 1 步已展开「制度引用」，先收起再打开。打开引用后点「立即发送」。看到「等待重试」后马上点「恢复接收」，接收端会在之后的重试收到原事件，且只收一次。也可以保持故障开关直到重试用尽，观察「待确认」归零和「已丢弃」增加。
-
-### 第 3 步　接入异常和耗时，并跟随组件销毁
-
-替换 `capture.ts` 下方的 `attachCapture`。回调只认运行时错误、未处理拒绝以及指定测量名。事件原始对象保留在浏览器，采集函数只接到固定名字和耗时。
-
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step3/src/capture.ts" region="attach-listeners"
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/monitor.ts" region="errors"
 ```
 
-在 `monitor.ts` 首行导入 `toReport` 的花括号里加上 `attachCapture`。将 `const interval` 到文件结尾替换成下面的代码。这样 `createMonitor` 拥有清理回调，`dispose` 可以统一释放监听器和传输资源。
-
-```ts file="../../../../lessons/stage-5/5-15-client-monitoring/examples/steps/step3/src/monitor.ts" region="dispose"
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/monitor.ts" region="lifecycle"
 ```
 
-运行 `pnpm lesson test 5.15`，此时应满足 **9 条**。用自己的工作台点一次「核对住宿上限」，再分别点两种异常按钮。接收记录应该新增「核对耗时」「运行时错误」「未处理的拒绝」。耗时取决于机器和当次请求。点「停止采集」，等已经确认的旧记录显示后，再点异常按钮，接收端计数不应增加。
+注意先后：记面包屑在抽样之前，环境在出错的当时取。合并的那一条十秒后才发，那时用户可能已经切到另一次运行了。`bind` 用的是同一个 `recorder`，只是把「现在的环境」换成「当时记下的环境」。
+
+最后打开 `app/wire.ts`，把 React 接上：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/app/wire.ts" region="root"
+```
+
+判题应满足 5 条。在页面上把六个错误按钮都点一遍，再点「发送」和「打开出处」，看最近一条里的 `trail`。点「点击时出错」，确认整份上报里找不到「张伟」。
+
+再试一次流式中断：连续提问三次，第三次开始出字以后马上切换运行，看那条 `stream_interrupted` 带的 `runId`，应该是提问时的那一次。
+
+开发时看到的行列对不上源码，上报里写 `RunPanel.tsx:27`，源码其实在第 20 行，因为浏览器执行的是 Vite 转换后的代码。react-dom 的几层是 `unlisted(…)`，因为开发时它不在登记的目录里。线上都没有这两个问题。
+
+### 第 3 步 · 决定怎样送
+
+现在是来一条发一条。打开 `transport.ts`，`types` 保留，导入和常量换成：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/transport.ts" region="imports"
+```
+
+然后用六段替换 `createTransport`。先是队列，满了丢谁在这里决定：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/transport.ts" region="queue"
+```
+
+`findLastIndex` 找不到时返回 -1，`splice(-1, 1)` 去掉的正好是最后一条，也就是新来的那条错误。
+
+丢掉几条要记账，取一批时写在第一条上：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/transport.ts" region="drop"
+```
+
+发送。在第一个 `await` 之前就占住 `active`，手动和定时同时来也只有一个请求。时限写在 `post` 里，切走页面时发的请求也用它，不会漏掉：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/transport.ts" region="flush"
+```
+
+`fetch` 收到 503 不会抛错，要看 `status`。失败后怎么办：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/transport.ts" region="retry"
+```
+
+页面要走了，能发的都发出去，没送到的放回来：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/transport.ts" region="rest"
+```
+
+最后是定时和销毁：
+
+```ts file="../../../../lessons/stage-5/5-15-client-monitoring/solution/src/diagnostics/transport.ts" region="dispose"
+```
+
+判题应满足 9 条。在页面上点「模拟接收失败」，制造一个错误，看状态从 `sending` 变成 `retrying`；马上点「恢复接收」，它会在下一次重试时送到，只有一条。
+
+### 第 4 步 · 指标和抽样
+
+这一步只给要求。
+
+`stream-meter.ts` 的 `createStreamMeter`，`now` 返回当前毫秒数：
+
+- `first`：从创建到第一段**非空**文字。没有文字就不要这个字段。
+- `stalls`：有字之后，相邻两段文字间隔超过 2 秒记一次；最后一段到结束超过 2 秒也算一次。
+- `speed`：总字数除以第一段到最后一段的秒数，取整。只有一段时是 0。
+- `end` 只有第一次调用返回结果，之后返回 `undefined`。
+
+`sampling.ts` 的 `sampled`：同一个 `visitId` 每次结果相同；大量不同的 `visitId` 里，返回 `true` 的比例接近 `rate`。`hash.ts` 里有现成的函数，返回 0 到 2³² 之间均匀分布的整数。
+
+判题应满足 11 条。在页面上连续提问三次，三次分别是正常、停顿和中断，对照最近一条里的数字。示例页的抽样率是 1，方便看到每一条。
 
 ## 常见错误
 
-### 请求体里出现了原始引用或原始异常
+### 用户说过的话出现在监控平台上
 
-把业务数据用展开语法塞进上报对象，原文、邮箱、参数和错误堆栈都会一起发送。用事件名查白名单，再逐字段构造上报对象。终端脚本里额外带引用正文的那批也会被接收端拒绝。
+把 `error.message` 直接发了。`JSON.parse`、校验库和自己写的错误都会把输入写进消息，浏览器自己的句式里也有用户起的名字。只报登记过的句式，业务错误用代号。
 
-### 定时发送与手动发送同时发出
+### 用正则抹掉手机号和邮箱，换个写法又漏出来
 
-只在请求结束后写入发送状态，两个调用能一起越过检查。先同步获取请求占用，再执行 `await`。判题故意延迟第一次响应，在等待期间添加新事件并重复请求发送。
+正则只认得想到过的格式，姓名、一句提问、一段路径都不是格式。认不出的消息整条不要，只留长度和加了随机数的摘要。
 
-### 碰到 503 就清空队列
+### 看板上出现了邀请链接
 
-503 也会进入 `fetch` 的成功回调。读取 `response.ok` 和状态码决定确认、重试还是丢弃。用故障开关能在同一条真实链路上看到失败与恢复。
+写在 HTML 里的脚本出错时，堆栈里的位置就是页面地址。位置只收名字像构建产物的文件，其余只报长度；页面只报路由模板。
 
-### 监控端失联后，异常记录越报越多
+### 一处错误在看板上变成几千个
 
-在发送器里重新抛出未捕获异常，监听器就会把上报器自己的拒绝当作新故障。将上报错误收在传输逻辑里，维护有限的重试和丢弃计数。
+指纹里算进了消息，每个编号都是一个新问题。只用类型、代号和位置。
 
-### 点停止后，过几秒仍在发送
+### 两个组件的错误合成了一个
 
-只拆监听器会留下发送间隔、退避回调和在途请求。用 `dispose` 一并取消。判题在等待退避和请求未决时分别销毁，再推进时钟。
+React 自己抛的错，堆栈里全是 react-dom，算出来的指纹都一样。把 `componentStack` 里最近的组件也算进去。
+
+### 用黑名单删字段，过一阵又漏出新的
+
+先复制整个对象，再删掉已知的敏感字段。后来加的字段没人记得删。改成按登记表一个一个取。
+
+### 页面白了一块，监控里什么都没有
+
+渲染错误被错误边界接住了，不会触发 `window` 的 `error` 事件。在 `createRoot` 传 `onCaughtError`。
+
+### 一个死循环把别的错误都挤出队列
+
+同一处错误没有合并，几秒就占满 40 条。按指纹合并，只计次数。
+
+### 看板上的次数比实际少很多
+
+合并时把重复的丢了，没有累加。`count` 写这一条代表几次。
+
+### 拿追踪编号去查，查到的是另一个请求
+
+出错时才去取编号，拿到的是最近一次请求的。用户在回答途中切走，运行编号也跟着错。发起请求时就绑定，出错时用绑定的那份。
+
+### 接收端故障时，收到的全是「打开出处」，一条错误都没有
+
+队列满了以后不分种类，新来的一律丢。先丢操作和指标，最后才丢错误，并把丢掉的条数报上去。
+
+### 接收端恢复以后，同一条事件收到两份
+
+每次重发都重新生成了编号，接收端认不出来。编号在事件产生时生成一次，重发沿用。
+
+### 接收端一恢复，马上又被压垮
+
+失败后立刻重试，所有打开着的页面一起涌过来。等待时间逐次加倍，并限制次数。
+
+### 用户关掉页面，最后几条总是收不到
+
+页面隐藏时没有发送，或者用的是普通 `fetch`。监听 `visibilitychange`，加上 `keepalive: true`。
+
+### 切了一下标签页，错误就没了，读数还显示一切正常
+
+页面隐藏时发出去就当作送到了，失败也不管。等确认，没送到的放回队列，被拒收的计入丢弃。
+
+### 切回来以后，错误一直停在待确认
+
+切走时发的请求没有时限，接收端不回应就一直等。给每个请求 3 秒，超时按失败处理，放回队列重发。
+
+### 停止监控以后，后台还在发请求
+
+只停了定时器，忘了 `window` 上的监听。谁装上的，谁在 `dispose` 里取消。
+
+### 首字时间很漂亮，用户却说等了很久
+
+把只有角色的空片段当成了第一个字。只数有文字的片段。
+
+### 错误报上来了，却看不到用户之前做了什么
+
+先抽样，再记面包屑，没抽中的访问就没有线索。先记，再决定要不要单独上报。
+
+### 同一次访问，有打开没有关闭
+
+每个事件各自用 `Math.random()` 抽样。用 `visitId` 算，让整次访问一起抽中或者一起不抽中。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="业务调用 record('citation_opened', { excerpt, email })。上报前该怎么做？"
-  options={['输出对象只含固定类别、事件名和随机事件编号', '先发整个对象，再由接收端忽略两个私有字段', '把业务对象转成 JSON 字符串作为事件正文', '将 email 加入随机编号，接收端就能按人去重']}
-  answer={1}
-  explanation="上报对象在客户端逐字段构造，私有值不会进入队列或网络。到接收端再忽略时，原文已经随请求离开了浏览器。"
-/>
-
-<Quiz
-  type="single"
-  question="当前在途批次 8 条，待发送队列 32 条。此时再采集一次打开引用，会发生什么？"
-  options={['把旧批次里的第一条换成这次点击', '舍弃新点击，待确认总数仍为四十条', '允许入队，队列还剩八条的空余容量', '立刻并发发送新点击，给它单开一批']}
-  answer={2}
-  explanation="容量按在途和排队的总数算。只看尚未发送的 32 条会把重试中的原批排除在内存上限之外。"
-/>
-
-<Quiz
-  type="single"
-  question="接收端已经记录了事件，浏览器却没收到响应。重试时该沿用哪个编号？"
-  options={['新分配编号，靠接收时间推测重复', '改成事件名，相同类别都用一个编号', '沿用原编号，让接收端可识别重复', '用事件在队列中的下标生成新编号']}
+  question="要在「导出失败」的上报里带上失败原因，哪种做法合适？"
+  options={['带上错误消息，发送前用正则去掉手机号和邮箱', '带上错误消息的前 50 个字', '在登记表里加一个原因代号字段', '带上整个错误对象，由服务端决定留哪些']}
   answer={3}
-  explanation="同一次采集的事件编号跨网络尝试保持稳定。仅凭时间或事件名去重，可能把用户两次真实点击合并为一次。"
+  explanation="前 50 个字里一样可能有用户内容，正则也认不出姓名和正文。到了服务端再删，内容已经离开浏览器，经过了网络和日志。"
 />
 
 <Quiz
   type="single"
-  question="故障开关使上报 POST 返回 503。发送器的下一步是什么？"
-  options={['等待 catch 做重试，HTTP 错误总会进入 catch', '直接认为成功，fetch 已经给到了 Response', '重新抛出错误，让全局监听器收下一条异常', '检查状态码并保留该批，按退避时间重试']}
-  answer={4}
-  explanation="fetch 对 HTTP 状态 503 通常正常兑现。发送器自行检查状态码，避免丢弃临时故障，也避免被异常采集器捕捉后循环上报。"
-/>
-
-<Quiz
-  type="single"
-  question="测量起点在 fetch 之前，终点在响应 JSON 解码后。该数字可以说明什么？"
-  options={['本次资料请求到读完 JSON 的耗时', '工作台文本在屏幕上出现的时间', '接收端写下监控记录的具体用时', '用户从打开网页到首次交互的耗时']}
+  question="错误边界显示了「加载失败，重试」，监控里没有记录。先检查什么？"
+  options={['根节点有没有传 onCaughtError', '发送队列是不是已经满了四十条', '错误是不是被抽样去掉了', 'window 的 error 监听有没有放在捕获阶段']}
   answer={1}
-  explanation="测量区间由两个时间点决定，当前终点在 React 完成绘制之前。监控端何时接收记录，也和这段资料请求是两个操作。"
+  explanation="被边界接住的错误，React 默认只打印到控制台，不会到 window。捕获阶段影响的是图片、脚本这类资源加载失败。"
+/>
+
+<Quiz
+  type="single"
+  question="发布 2.4.1 之后，看板上一个老错误消失，同时冒出一个新错误，类型相同。最可能是什么情况？"
+  options={['老错误恰好在这一版修好了，同时又引入了一个新错误', '还是同一个错误，压缩后的文件名和位置变了', '新版本的抽样率变高了', '接收端把两个版本的事件去重了']}
+  answer={2}
+  explanation="客户端指纹里有带哈希的文件名，每次发版都变。用源码映射还原后重新计算指纹，它们会归到一起。"
 />
 
 <Quiz
   type="multi"
-  question="组件卸载时，采集器正等待重试。哪些资源需要一并处理？"
-  options={['浏览器监听器与性能观察器', '等待重试的计时器', '接收端之前已确认的记录', '常规发送间隔和仍在途的请求']}
-  answer={[1, 2, 4]}
-  explanation="销毁本地采集器要撤销它拥有的监听、观察、计时和请求。已确认的接收记录属于接收端，不随浏览器组件卸载。"
+  question="哪些内容可以放进上报？"
+  options={['路由模板 /runs/:runId', '用户提问的字数', '当前地址 location.href', '工具调用的参数', '请求自带的追踪编号']}
+  answer={[1, 2, 5]}
+  explanation="地址里可能有查询参数和令牌，工具参数里常有用户内容。模板、长度和程序生成的编号都不含用户写的东西。"
+/>
+
+<Quiz
+  type="single"
+  question="接收端会收下合格的、只拒绝不合格的，现在整批返回 400。发送队列应该怎么做？"
+  options={['等 1.2 秒后重发', '拆成单条逐个重发，直到全部收下', '换一个编号再发一次', '丢掉这一批并计数']}
+  answer={4}
+  explanation="能挑的接收端已经挑过了，还返回 400，说明整批的格式就不对，拆开或重发结果都一样。拦在队首不放，后面的好数据也发不出去。"
+/>
+
+<Quiz
+  type="single"
+  question="旧版本 9,000 次访问里 90 次出错，新版本 12 次访问里 1 次出错。现在该怎么判断？"
+  options={['新版本的错误率是旧版本的八倍多，应该立即回滚这个版本', '新版本只错了 1 次，比旧版本好', '访问还太少，先看这个错误是不是新指纹', '把两个版本合起来算，错误率约 1%，没有问题']}
+  answer={3}
+  explanation="12 次访问里多一次少一次，比例就会大变。样本小的时候看单个错误的内容更有用：如果是全新的指纹，而且发生在关键流程上，也可以先停止放量。"
+/>
+
+<Quiz
+  type="single"
+  question="一次回答：1 秒时来了空片段，4 秒时来第一个字，之后一直很快，6 秒时用户点了停止。应该记成什么？"
+  options={['首字 1 秒，停顿 1 次，中断', '首字 4 秒，停顿 0 次，用户取消', '首字 4 秒，停顿 1 次，用户取消', '首字 1 秒，停顿 0 次，中断']}
+  answer={2}
+  explanation="空片段不算首字。等首字的 4 秒已经记在首字时间里，不再算停顿。用户自己点的停止和连接断开要分开统计。"
 />
 
 ## 练习
 
-判题会检查 9 条要求：
+实现 `workspace/5.15/src` 里的 `app/wire.ts`，以及 `diagnostics` 下的 `describe-error.ts`、`pick-fields.ts`、`capture.ts`、`error-gate.ts`、`monitor.ts`、`transport.ts`、`stream-meter.ts` 和 `sampling.ts`。判题检查 11 条：
 
-- 上报只包含白名单事件与允许的字段
-- 队列满时保留旧事件并丢弃新事件
-- 每批最多发送八条并保留批外事件
-- 定时发送与手动发送共用同一个在途请求
-- 网络错误与服务端故障退避后重发同一批
-- 拒收或重试用尽时丢弃批次，上报失败不会产生异常记录
-- 浏览器异常只记录类别，不发送错误详情
-- 只采集指定测量项并限制耗时精度与上限
-- 销毁取消上报、定时器与浏览器监听
+| 步骤 | 做完后满足 | 这一步新增的要求 |
+| --- | ---: | --- |
+| 1 报什么 | 2 条 | 位置与指纹、用户内容带不出去 |
+| 2 在哪采 | 5 条 | 四个入口、合并、环境与编号 |
+| 3 怎样送 | 9 条 | 上限与丢弃、重发、离开页面、停止 |
+| 4 指标 | 11 条 | 流式指标、抽样 |
+
+逐条是：
+
+- 错误带上类型、代号和自己代码里的位置，同一处的指纹相同，别处的不同
+- 用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报
+- 脚本错误、没人处理的拒绝、资源加载失败和 React 渲染错误都会上报，渲染错误带着组件线索
+- 同一个错误只报一次，短时间内重复的合并成一条并记下次数
+- 上报带着出事那一刻的版本、页面、编号和之前的操作，流式中断带的是那次提问的编号
+- 每批最多八条，满四十条先丢操作后丢错误，丢了几条跟着下一批报上去
+- 发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃
+- 页面隐藏时把剩下的都发出去，没送到的切回来接着发
+- 停止监控后不再采集和发送，不留下监听和计时器
+- 一次回答的首字时间、停顿次数、速度和结束方式算得对
+- 行为和性能按访问抽样并写明抽样率，错误全部上报
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.15" />
+
 <Command step={2} title="判题" command="pnpm lesson test 5.15" />
+
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.15" />
+
+想再练一步：给页面加一个「反馈问题」按钮。用户主动写的描述可以上报，但要单独走一个接口，发送前把要带上的内容完整显示给他看，由他确认。想一想它为什么不能走 `record`。
 
 ## 小结
 
-- 日志、行为、异常和性能各自有固定事件名。白名单和字段投影在入队前完成。
-- 一批在途记录占用容量，重试时沿用原编号，接收端用编号去重。超过重试预算后释放该批。
-- 采集器的所有监听、超时和请求都归一个组件生命周期管理。故障只更新状态，避免监控失败递归触发监控。
+- 从「收到之后要做什么」倒推字段：位置、组件、指纹、次数、版本、线索。
+- 默认什么都不发，只发登记过的。消息只报句式，地址只报模板，位置只报登记过的文件。规则认的是样子，剩余风险要写下来，用别的办法堵。
+- 编号在发起请求时绑定到这条流，出错时取流自己的。
+- 四个入口都要接：脚本、Promise、资源、React 根节点。
+- 客户端指纹用来当场合并，跨版本的归类要在还原源码位置、去掉第三方代码之后重新算。
+- 发送要有上限、会放弃，满了最后才丢错误，丢了几条要说。页面隐藏时抢着发，没送到的回来接着发。
+- 指标先定口径再采集；按访问抽样，抽样率写进每一条；看 75 分位和分版本的错误率。
+
+项目里多半会用现成的服务，例如 [Sentry](https://docs.sentry.io/platforms/javascript/guides/react/) 或自己部署的 [OpenTelemetry](https://opentelemetry.io/docs/languages/js/) 采集端。它们替你做了采集、合并和还原，默认会收集哪些内容、发送前怎样过滤，仍然要你自己检查，标准就是这一节的登记表。
 
 ## 延伸阅读
 
-- [MDN · 使用 Fetch](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch) 讲响应状态、凭据和取消请求。
-- [MDN · PerformanceObserver.observe](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceObserver/observe) 说明怎样按条目类型订阅性能记录。
-- [Vite · 插件 API](https://vite.dev/guide/api-plugin.html#configurepreviewserver) 说明开发和本地预览怎样装载 Node 中间件。生产打包只输出客户端资源，部署时由同源服务实现接收路由。
+<ReadingList
+  links={[
+    { title: 'React 文档 · createRoot 的错误回调', href: 'https://react.dev/reference/react-dom/client/createRoot' },
+    { title: 'MDN · window 的 error 事件', href: 'https://developer.mozilla.org/en-US/docs/Web/API/Window/error_event' },
+    { title: 'MDN · unhandledrejection 事件', href: 'https://developer.mozilla.org/en-US/docs/Web/API/Window/unhandledrejection_event' },
+    { title: 'MDN · sendBeacon', href: 'https://developer.mozilla.org/en-US/docs/Web/API/Navigator/sendBeacon' },
+    { title: 'web.dev · Web Vitals', href: 'https://web.dev/articles/vitals' },
+    { title: 'W3C · Trace Context', href: 'https://www.w3.org/TR/trace-context/' },
+  ]}
+/>

@@ -2,87 +2,895 @@
 lesson: '9.4'
 language: java
 goals:
-  - 区分 Stream 的惰性管道和已经物化的集合
-  - 组合 filter、map、groupingBy 完成日志统计
-  - 用 Optional 表达可能缺失的首条错误日志
-  - 判断副作用、重复消费和并行流带来的风险
+  - 说清一个 Lambda 是什么类型、能用什么接口来接，写出四种方法引用
+  - 判断一条流水线里的每一步会不会执行、执行几次、按什么顺序执行
+  - 用收集器写出分组、分区、合并重复键、一遍算出多个统计值
+  - 判断 `Optional` 该用在哪里，说清 `orElse` 和 `orElseGet` 的差别
+  - 判断一段代码能不能换成并行流，说清它什么时候更慢、什么时候结果会错
 prerequisites:
   - '9.3'
 ---
 
 ## 为什么需要
 
-日志统计经常要筛选、映射、去重和分组。Stream 只描述管道，终端操作才会执行。`Optional` 让“没有错误日志”成为显式结果。
+Agent 服务每调用一次模型就写一行日志：
+
+```text title="调用日志"
+OK s1 claude 1200 search_notes,read_note
+OK s2 gpt 300 -
+ERROR s1 claude 4100 search_notes
+```
+
+想从里面看出几件事：每个模型调用了几次、慢调用都用过哪些工具、每个会话最后一次调用怎么样、错误率和平均耗时、第一条错误是什么。文件可能有几个 GB，不能先全部读进内存。
+
+用 9.3 的集合加 `for` 循环能写，只是每个统计都要写一遍「建一个容器、循环、判断、放进去」。`Stream`（流）把它写成一条流水线：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/solution/src/main/java/com/mll/lesson/LogStats.java" region="slow-tools"
+```
+
+看着就是 JavaScript 的数组方法。这个直觉能帮你读懂它，也会让你踩坑：
+
+- 写好了 `filter`、`map`，里面的打印一行都没出现。
+- 同一个流用第二次就抛异常。
+- 加上 `.parallel()` 想让它快一点，结果少了几万条。
+
+这一节先讲 Lambda 本身，再把流的执行过程拆开看，最后写出这几个统计。8.7 用 Rust 的迭代器做过同类的练习，可以对照着看。
+
+<Note>示例都在课程目录里，每个文件可以单独运行。先在仓库根目录执行 `cd lessons/stage-9/9-4-streams-functional`，再用 `java examples/文件名.java` 运行。</Note>
 
 ## 原理
 
-`LogStats` 用 `groupingBy` 统计级别，用 `filter` 和 `distinct` 找慢路径，用 `findFirst` 返回首条错误。一个 Stream 不能重复消费，输入列表也不应被排序或修改。`parallelStream()` 会改变任务调度和遇到顺序，只有操作无共享可变状态、数据量和拆分成本都合适时才值得考虑。日志统计需要稳定的首次顺序，因此本课使用顺序 `stream()`。
+### Lambda 要有一个接口来接
 
-<Figure name="stage-9/9-4-streams-functional/9-4-streams-functional" caption="图 1　日志 Stream 管道" alt="日志依次经过筛选、映射、去重和分组统计，Optional 表示可能缺失的错误。" />
+`text -> text.toUpperCase()` 和 JavaScript 的箭头函数写法几乎一样，只是箭头是 `->`。差别在类型。TypeScript 里函数自己就有类型 `(text: string) => string`；Java 没有「函数类型」，Lambda 的类型由接收它的**接口**决定：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Lambdas.java" region="custom"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Lambdas.java" region="same-lambda"
+```
+
+```text title="java examples/Lambdas.java 的输出（节选）"
+HELLO HELLO
+```
+
+同一段 Lambda，前一行是 `Tool`，后一行是 `Function<String, String>`。只有一个抽象方法的接口叫**函数式接口**（functional interface），编译器看到这里需要一个 `Tool`，就把 Lambda 当成它那唯一方法的实现。调用时要写出方法名 `shout.run("hello")`，不能写 `shout("hello")`。`@FunctionalInterface` 可以不写，写了编译器会帮你守着，不让别人再加第二个抽象方法。
+
+所以用 `var` 接是编译不过的，编译器不知道该当成哪个接口：
+
+```text title="java examples/broken/NoTarget.java 的输出（节选）"
+examples/broken/NoTarget.java:4: error: cannot infer type for local variable upper
+        var upper = (String text) -> text.toUpperCase();
+            ^
+  (lambda expression needs an explicit target-type)
+```
+
+不用每次都自己定义接口，标准库的 `java.util.function` 包里有现成的：
+
+| 接口 | 方法 | 相当于 TypeScript 的 |
+| --- | --- | --- |
+| `Function<T, R>` | `apply` | `(t: T) => R` |
+| `BiFunction<T, U, R>` | `apply` | `(t: T, u: U) => R` |
+| `UnaryOperator<T>` | `apply` | `(t: T) => T` |
+| `Predicate<T>` | `test` | `(t: T) => boolean` |
+| `Supplier<T>` | `get` | `() => T` |
+| `Consumer<T>` | `accept` | `(t: T) => void` |
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Lambdas.java" region="common"
+```
+
+9.3 见过的 `removeIf` 收的是 `Predicate`，`computeIfAbsent` 收的是 `Function`，`Comparator` 本身也是函数式接口。这些接口还带着组合用的方法，`andThen` 先做这个再做那个，`Predicate` 有 `and`、`or`、`negate`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Lambdas.java" region="compose"
+```
+
+```text title="java examples/Lambdas.java 的输出（节选）"
+3 true
+```
+
+它们有一个限制：`Function` 的 `apply` 没有声明会抛受检异常，所以 Lambda 里直接调用读文件这类方法编译不过。怎么处理留给 9.5。
+
+### 方法引用：四种形式
+
+Lambda 只是把参数原样交给一个现成的方法时，可以写成 `::`，叫方法引用。形式一共四种：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/MethodRefs.java" region="four"
+```
+
+```text title="java examples/MethodRefs.java 的输出"
+43
+false
+true
+[]
+```
+
+最容易混的是第 2 种和第 3 种，都是实例方法。`allowed::contains` 前面是一个**对象**，参数传给它的 `contains`。`String::equalsIgnoreCase` 前面是**类名**，没有现成的对象，于是第一个参数来当那个对象。`LogEntry::model` 就是第 3 种：流里的每个 `LogEntry` 自己当对象，调用自己的 `model()`。
+
+JavaScript 里 `list.map(obj.method)` 会丢掉 `this`，Java 的 `allowed::contains` 不会，对象已经绑在里面了。
+
+### 捕获的变量不能再改
+
+Lambda 可以用外面的变量，但有个 JavaScript 没有的限制：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/broken/CaptureLoop.java" region="capture"
+```
+
+```text title="java examples/broken/CaptureLoop.java 的输出（节选）"
+examples/broken/CaptureLoop.java:11: error: local variables referenced from a lambda expression must be final or effectively final
+            jobs.add(() -> System.out.println("任务 " + i));
+                                                      ^
+examples/broken/CaptureLoop.java:12: error: local variables referenced from a lambda expression must be final or effectively final
+            jobs.add(() -> count++);
+                           ^
+```
+
+被 Lambda 用到的局部变量必须是「事实上不可变」的（effectively final）：可以不写 `final`，但赋过值以后，不管在 Lambda 里面还是外面，都不能再改。
+
+原因是两种语言抓住的东西不同。JavaScript 的闭包抓住变量本身，里外看到的是同一个：
+
+```js file="../../../../lessons/stage-9/9-4-streams-functional/examples/capture.mjs" region="js"
+```
+
+```text title="node examples/capture.mjs 的输出"
+count = 11
+```
+
+Java 的局部变量放在方法的栈上，方法一返回就没了，而 Lambda 可能活得更久，还可能交给别的线程执行。所以 Java 在创建 Lambda 时把当时的值**复制**一份带走。如果允许再改，外面的和 Lambda 里的就成了两个不同的值，不如直接禁止。Rust 的 `move` 闭包也是把值带走，8.7 讲过。
+
+要用循环变量，就在循环体里复制成一个新变量；要累加，就改对象里的字段：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Capture.java" region="fixed"
+```
+
+```text title="java examples/Capture.java 的输出"
+任务 0
+任务 1
+任务 2
+执行了 3 次
+```
+
+`counter` 这个变量没有再赋值，改的是它指向的对象里的字段，编译器就放行。但这只在一个线程里可靠：多个线程一起执行 `counter.value++` 会丢计数，后面讲并行流时会看到实际的例子。能用流自带的统计方法算出来的，就不要这样写。
+
+### 流水线：没人要结果，就什么都不做
+
+流分三段：**源**（`list.stream()`、`Stream.of(…)`、`Files.lines(…)`），若干个**中间操作**（`filter`、`map`，返回另一个流），一个**终止操作**（`toList`、`count`、`findFirst`，给出结果）。来自列表的流不用关，来自文件的要关，下面「从文件来的流要关」讲。
+
+先在 `filter` 和 `map` 用到的方法里加上打印，看它们什么时候执行：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/LazyOrder.java" region="steps"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/LazyOrder.java" region="no-terminal"
+```
+
+`times` 是 `[50, 300, 200, 400]`：
+
+```text title="java examples/LazyOrder.java 的输出（节选）"
+① 只搭流水线
+② 调用 toList
+  filter 50
+  filter 300
+  map 300
+  filter 200
+  map 200
+  filter 400
+  map 400
+结果：[300ms, 200ms, 400ms]
+```
+
+两件事和数组方法不同：
+
+- ① 之后什么都没打印。中间操作只是把「要做什么」记下来，直到 `toList` 这个终止操作出现才开始执行。这叫惰性求值（lazy evaluation）。
+- 执行时不是先把 `filter` 做完再做 `map`，而是一个元素走完全程，再取下一个。
+
+同样的事用 JavaScript 的数组方法写：
+
+```js file="../../../../lessons/stage-9/9-4-streams-functional/examples/lazy-order.mjs" region="array"
+```
+
+```text title="node examples/lazy-order.mjs 的输出（节选）"
+数组方法
+  filter 50
+  filter 300
+  filter 200
+  filter 400
+  map 300
+  map 200
+  map 400
+结果： 300ms
+```
+
+每个数组方法立刻执行，做完一整遍，产生一个新数组，再交给下一个。
+
+### 短路：够了就停
+
+一个元素走完再取下一个，好处在只要一部分结果时才显出来：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/LazyOrder.java" region="short-circuit"
+```
+
+```text title="java examples/LazyOrder.java 的输出（节选）"
+③ 只要第一个
+  filter 50
+  filter 300
+  map 300
+结果：300ms
+```
+
+`findFirst` 拿到 `300ms` 就不再要了，`200` 和 `400` 从来没有被取出来。这类能提前结束的操作叫短路（short-circuit）操作：`findFirst`、`findAny`、`anyMatch`、`allMatch`、`noneMatch`、`limit`、`takeWhile`。日志有几个 GB 而错误在第三行时，差别就是「读三行」和「读完整个文件」。
+
+<Figure
+  name="stage-9/9-4-streams-functional/lazy-pull"
+  alt="上下两张网格，行是元素 50、300、200、400，列是源、filter、map 和结果，格子里写第几次调用。上面是数组方法：filter 按列执行第 1 到 4 次，map 执行第 5 到 7 次，共 7 次，最后取第 0 个得到 300ms。下面是流加 findFirst：filter 50 是第 1 次，filter 300 是第 2 次，map 300 是第 3 次，得到 300ms 就停，200 和 400 没有执行，共 3 次。"
+  caption="图 1　数组方法按列做，流按行做，拿到要的就停"
+/>
+
+JavaScript 现在也有惰性的写法。数组的 `values()` 返回迭代器，迭代器上也有 `filter`、`map`，每次 `next()` 才往前走一步：
+
+```js file="../../../../lessons/stage-9/9-4-streams-functional/examples/lazy-order.mjs" region="iterator"
+```
+
+```text title="node examples/lazy-order.mjs 的输出（节选）"
+迭代器方法
+  filter 50
+  filter 300
+  map 300
+结果： 300ms
+```
+
+Python 的生成器（3.4）、Rust 的迭代器（8.7）也是这样。四种放在一起比：
+
+| | 什么时候执行 | 能用几次 | 能不能并行 |
+| --- | --- | --- | --- |
+| JS 数组方法 | 立即 | 随便 | 不能 |
+| JS 迭代器、Python 生成器 | 有人要才执行 | 一次 | 不能 |
+| Rust 迭代器 | 有人要才执行 | 一次，再用编译不过 | 另装 rayon |
+| Java Stream | 有终止操作才执行 | 一次，再用抛异常 | `.parallel()` |
+
+Rust 的迭代器通常会编译得和手写循环一样快，Java 的流多几层对象和方法调用，JIT 能消掉大部分，但不保证全部。
+
+### 从文件来的流要关
+
+`Files.lines(路径)` 一行一行地读文件，配上短路，几个 GB 的日志也能很快找到第一条错误。但它打开了文件，**终止操作不会替你关**。源是列表时没有这个问题，所以容易忘：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/FileLines.java" region="leak"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/FileLines.java" region="close"
+```
+
+各读 200 次，数一数这个进程多打开了几个文件：
+
+```text title="java examples/FileLines.java 的输出（节选，Windows 上查不到个数）"
+用 try 读 200 次，多打开了 0 个文件
+不关，读 200 次，多打开了 200 个文件
+```
+
+`leak` 把流放进 `kept` 只是为了数得准：没人引用的流被垃圾回收时，文件有可能顺带关掉。漏关的是那句 `Files.lines`，不放进列表也一样漏，只是什么时候关、关不关得掉都说不准。
+
+一个进程能同时打开的文件数有上限，攒到上限以后，连新的网络连接都建立不了。`try (…)` 的圆括号里打开的东西，离开花括号时一定会关，中途 `return`、抛异常也一样，相当于自动写好的 `finally`，9.5 细讲。
+
+流是惰性的，所以关的时机也有讲究：**谁打开，谁关，而且要等终止操作做完再关**。在 `try` 里打开文件，却把还没执行的流 `return` 出去，外面开始读时文件已经关了，会抛异常。接收流、返回流的方法不用管这件事，留给打开文件的那一方。
+
+### 有的操作必须先看完全部
+
+`filter`、`map` 处理一个元素时不用知道别的元素。`sorted`、`distinct`、`limit`、`skip` 要记住前面见过什么，叫**有状态**操作。`sorted` 最极端，没看完最后一个，就不知道谁排第一：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/LazyOrder.java" region="sorted"
+```
+
+```text title="java examples/LazyOrder.java 的输出（节选）"
+④ 中间排个序，再要第一个
+  filter 50
+  filter 300
+  filter 200
+  filter 400
+  map 200
+结果：200ms
+```
+
+`sorted` 像一道闸，前面的步骤全部做完、全部存进内存，才放行后面的。所以：
+
+- 源有几个 GB 时，`sorted` 会把通过 `filter` 的元素全部留在内存里。能先筛掉的，放在 `sorted` 前面筛。
+- 对无限长的流调用 `sorted`，永远不会结束。
+- 只要最小的一个，用 `min(比较器)`，不用排序再取第一个。
+
+`distinct` 不会等到最后，它边走边用一个哈希集合记住见过的元素，重复的丢掉，留下首次出现的。
+
+### 一个流只能用一次
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/OneShot.java" region="twice"
+```
+
+```text title="java examples/OneShot.java 的输出（节选）"
+最大：300
+stream has already been operated upon or closed
+```
+
+流不是装数据的容器，它代表「把源走一遍」这件事，走完就没了。Python 的生成器第二次遍历会悄悄得到空的结果，Java 选择抛 `IllegalStateException`。中间操作也算用过：`logs.filter(…)` 之后，`logs` 就不能再用，只能用返回的那个新流。
+
+要算两个数怎么办？有三种办法：
+
+- 源还在手上，每次重新打开一个流：
+
+  ```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/OneShot.java" region="supplier"
+  ```
+
+- 数据不大，先 `toList()` 存下来，再从列表开流。
+- 只能走一遍的，用一个收集器同时算出多个结果，后面讲 `teeing`。
+
+还有一个坑和惰性有关。`peek` 可以在中途看一眼元素，常被用来打印调试：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/OneShot.java" region="peek"
+```
+
+```text title="java examples/OneShot.java 的输出（节选）"
+count：3
+```
+
+「看到 1」没有打印。源是一个长度已知的列表，中间又没有会改变个数的操作，`count` 直接报了长度，流水线根本没有执行。所以**不要在中间操作里做正事**，写数据库、累加计数、往外面的列表里加东西，都不能指望它一定发生、只发生一次。要对每个元素做点什么，用终止操作 `forEach`，或者老老实实写 `for` 循环。
+
+### collect：把元素装进结果
+
+`toList()` 只会装进列表。要装成别的形状，用 `collect` 加一个收集器（`Collector`），现成的都在 `Collectors` 里。准备四条调用记录：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Collecting.java" region="call"
+```
+
+最常用的是分组。`groupingBy` 有三种写法，参数一个比一个多：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Collecting.java" region="grouping"
+```
+
+```text title="java examples/Collecting.java 的输出（节选）"
+一个参数，claude 组：[Call[model=claude, user=bob, ms=1200], Call[model=claude, user=ada, ms=800]]
+两个参数：{claude=2, gpt=2}
+三个参数：{claude=[bob, ada], gpt=[ada, bob]}
+```
+
+- 一个参数：按什么分组。每组是一个列表，和 `Object.groupBy` 一样。
+- 加上**下游收集器**：每组再怎么收。`counting()` 数个数，`mapping(取字段, 再怎么收)` 先变换再收，`averagingLong`、`summingLong`、`filtering` 都可以接在这里，还能再套一层 `groupingBy`。
+- 中间再加一个 `Map` 的创建方法：不写时用的是 `HashMap`，**没有顺序**。要排序写 `TreeMap::new`，要按首次出现的顺序写 `LinkedHashMap::new`。
+
+按条件分成两组时，`partitioningBy` 和 `groupingBy` 看着一样，区别在某一组没有元素的时候：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Collecting.java" region="partition"
+```
+
+```text title="java examples/Collecting.java 的输出（节选）"
+partitioningBy 里超过 1 秒的：[]
+groupingBy 里超过 1 秒的：null
+```
+
+`partitioningBy` 的结果里 `true`、`false` 两个键永远都在，不用再判断空指针。
+
+`toMap` 要给出键和值，键重复时它不会像 `Object.fromEntries` 那样后者覆盖前者：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Collecting.java" region="to-map"
+```
+
+```text title="java examples/Collecting.java 的输出（节选）"
+两个参数：IllegalStateException，Duplicate key claude (attempted merging values 1200 and 800)
+加上合并函数：{claude=1200, gpt=500}
+```
+
+第三个参数告诉它两个值怎么合成一个：`Math::max` 留大的，`(older, newer) -> newer` 留后出现的。不确定键是否唯一就一定要写。第四个参数和 `groupingBy` 一样，指定用哪种 `Map`。另外，`toMap` 的值不能是 `null`，`groupingBy` 的键不能是 `null`，遇到都会抛 `NullPointerException`。
+
+剩下几个常用的：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Collecting.java" region="summary"
+```
+
+```text title="java examples/Collecting.java 的输出（节选）"
+joining：ada、bob
+LongSummaryStatistics{count=4, sum=2800, min=300, average=700.000000, max=1200}
+teeing：300～1200
+```
+
+`teeing` 把每个元素同时交给两个收集器，最后用一个函数把两边的结果合起来。流只能走一遍，又要两种统计时，就用它。
+
+最后分清两个长得像的：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Collecting.java" region="lists"
+```
+
+```text title="java examples/Collecting.java 的输出（节选）"
+stream.toList() 的结果 add：UnsupportedOperationException，null
+Collectors.toList() 得到 ArrayList
+```
+
+`stream.toList()`（Java 16 起）返回不能改的列表。`Collectors.toList()` 目前给的是 `ArrayList`，但文档说明不保证类型、也不保证能不能改。需要能改的列表，写 `Collectors.toCollection(ArrayList::new)`。
+
+### flatMap：一个变多个
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Flattening.java" region="flat-map"
+```
+
+```text title="java examples/Flattening.java 的输出（节选）"
+map：[[], [search_notes, read_note], [read_note]]
+flatMap：[search_notes, read_note, read_note]
+```
+
+和 JavaScript 的 `flatMap` 同名同义，区别是里面要返回一个**流**，不是数组或列表，所以要多写一个 `.stream()`。没有工具的那条消息变成空的流，自然就消失了，「变成零个」就是过滤。
+
+每个元素只产生零个或一两个结果时，为它专门建一个流有点浪费。Java 16 加了 `mapMulti`，给你一个 `emit`，想产生几个就调用几次：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Flattening.java" region="map-multi"
+```
+
+```text title="java examples/Flattening.java 的输出（节选）"
+mapMulti：[assistant:search_notes, assistant:read_note, assistant:read_note]
+```
+
+前面的 `<String>` 要写出来，编译器从 `emit.accept(…)` 推断不出结果的类型。平时用 `flatMap` 就好，`mapMulti` 用在逻辑本来就是个循环、或者性能要紧的地方。
+
+### 数字用 IntStream、LongStream
+
+泛型不能装 `int`、`long`，`Stream<Long>` 里的每个数都是一个对象，要先装箱再拆箱。标准库另外准备了 `IntStream`、`LongStream`、`DoubleStream`。加一百万个数试试：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/BoxingCost.java" region="boxing"
+```
+
+```text title="java examples/BoxingCost.java 的输出（数字取决于机器）"
+Stream<Long> 的 reduce：4.26 毫秒
+Stream<Long> 先 mapToLong：0.61 毫秒
+LongStream：0.24 毫秒
+for 循环：0.25 毫秒
+```
+
+`reduce` 每加一次就产生一个新的 `Long` 对象，慢了十几倍。先用 `mapToLong` 变成基本类型流再求和，省掉的就是这些对象。基本类型流还自带 `sum`、`average`、`max`、`summaryStatistics`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Flattening.java" region="primitive"
+```
+
+```text title="java examples/Flattening.java 的输出（节选）"
+range：10
+平均：2.3333333333333335
+空流的平均：OptionalDouble.empty
+int 求和溢出：-294967296
+先转 long：4000000000
+```
+
+注意最后两行：`IntStream` 的 `sum` 返回 `int`，超出范围不报错，直接变成负数。累加 token、毫秒、字节数，用 `mapToLong`。
+
+### Optional：明说可能没有
+
+`findFirst`、`max`、`average` 可能找不到结果，返回的是 `Optional`：一个要么装着一个值、要么空着的盒子。它的作用是写在返回类型上，让调用方看得见「可能没有」。TypeScript 用 `T | undefined` 加编译器检查做到这件事，Rust 用 `Option`；Java 的 `null` 不出现在类型里，才需要这个类。
+
+取值不要「先判断再取」，用它自带的方法：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Optionals.java" region="find"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Optionals.java" region="use"
+```
+
+```text title="java examples/Optionals.java 的输出（节选）"
+s1 的主人：ADA
+s2 的主人：没有
+s9 的主人：没有
+通知 ada
+```
+
+`map` 相当于 `?.`，`orElse` 相当于 `??`。`s2` 存在但主人是 `null`，`map` 得到 `null` 时会自动变成空的 `Optional`。如果里面的函数自己就返回 `Optional`，用 `flatMap`，否则会套成 `Optional<Optional<…>>`。
+
+`orElse` 和 `??` 有一处不同，会悄悄多做事：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Optionals.java" region="or-else"
+```
+
+```text title="java examples/Optionals.java 的输出（节选）"
+orElse：
+  去数据库查了默认用户
+  ada
+orElseGet：
+  ada
+```
+
+`orElse(…)` 是普通的方法调用，参数总是先算好再传进去，不管用不用得上。JavaScript 的 `??` 右边只在需要时才执行。默认值要花代价才能得到时，用 `orElseGet(() -> …)`。
+
+空的时候直接取会抛异常：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/Optionals.java" region="throwing"
+```
+
+```text title="java examples/Optionals.java 的输出（节选）"
+get：No value present
+orElseThrow：没有会话 s9
+```
+
+`get()` 的报错说不出缺了什么，换成 `orElseThrow` 并写清楚。使用上还有几条约定：
+
+- 只用在方法的返回值上。字段和参数不用它，参数会多出「传了 null 的 Optional」这种第三种状态。
+- 返回集合的方法，没有数据就返回空集合，不套 `Optional`。
+- 返回类型是 `Optional` 的方法绝不返回 `null`。
+- `Optional` 有个 `stream()` 方法，空的变成空流，有值的变成一个元素的流。所以 `流.flatMap(Optional::stream)` 正好去掉所有空的，练习第一步就用它。
+
+### 并行流：什么时候快，什么时候更慢
+
+在流水线里加一个 `.parallel()`，或者用 `list.parallelStream()` 开头，就会把数据拆成几段，交给多个线程一起算，再把结果合并。三种情况各量一次，方法和 9.3 一样：先热身，再量二十来遍取中位数。
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/ParallelCost.java" region="works"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/ParallelCost.java" region="rows"
+```
+
+```text title="java examples/ParallelCost.java 的输出（数字取决于机器）"
+CPU 核数：18
+    顺序流     并行流   单位微秒
+    7892.0      698.8   找三十万以内的质数
+       0.3        9.3   一千个数相加
+    1094.0     4550.8   用 iterate 逐个推出一百万个数再相加
+```
+
+- 找质数：每个元素都要算一阵，拆开很划算，快了十一倍。核数是 18，没有快 18 倍，拆分、合并、等最慢的那一段都要花时间。
+- 一千个数相加：0.3 微秒的活，光是叫醒别的线程就用了 9 微秒，慢了三十多倍。
+- `iterate`：后一个数要由前一个推出来，没法从中间切开，只能一个个取出来再分给别人，慢了四倍。
+
+源能不能从中间切开，差别有多大？同样二十万行日志，从五个地方来，「第一刀」是第一次切开时前一半分到的行数：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/SplitCost.java" region="split"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/SplitCost.java" region="works"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/SplitCost.java" region="rows"
+```
+
+```text title="java examples/SplitCost.java 的输出（数字取决于机器）"
+第一刀    轻活：顺序   并行  重活：顺序   并行   单位毫秒，共二十万行
+  100000      0.6    0.1      132.7    8.4   ArrayList
+  102217      3.2    1.0      136.0    9.7   Files.lines
+    1024      3.8    3.8      133.0   14.2   BufferedReader.lines
+    1024      0.5    0.6      149.4   13.3   LinkedList
+    1024      2.1    1.1      133.0   10.3   Stream.iterate
+```
+
+- 切得好的：`ArrayList`、数组、`range` 按下标对半切。`Files.lines` 也切得好：它跳到文件正中间，就近找一个换行切开。这只对 UTF-8、ASCII、ISO-8859-1 编码、不超过 2 GB 的文件有效，其他情况退回下面那种切法。
+- 切不好的：`BufferedReader.lines()`、`LinkedList`、`Stream.iterate`，凡是只知道「下一个」的源都一样，自己把迭代器包成的流也是。第一刀只能先取出 1024 个分给别人，下一刀多取 1024 个，取的过程只有一个线程在做。
+- 每行的活很轻时，切不好的源并行后省不下多少，有的还更慢。每行的活够重时，取数据的时间不值一提，并行照样快很多，只是比不上切得好的。
+- 同样是 `iterate`，上一张表里并行慢了四倍，这里的轻活却快了近一倍。上一张表每个数只做一次加法，这里还要取出字符串、比较开头，每个元素的活多了一点，结果就反过来。快还是慢没法凭源的种类下结论，要拿自己的数据量一次。
+
+所以分析一个大日志文件，`Files.lines(路径).parallel()` 是可行的写法，前提是每行有足够的计算。
+
+还有一个条件容易忘：得有空闲的线程。所有并行流默认共用一个线程池 `ForkJoinPool.commonPool()`，线程数是核数减一，发起的线程自己也参与。如果别的代码在并行流里等网络，就把这些线程占住了：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/CommonPool.java" region="work"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/CommonPool.java" region="blocked"
+```
+
+```text title="java examples/CommonPool.java 的输出（数字取决于机器）"
+公共线程池的线程数：17
+顺序流：41.4 毫秒
+并行流，公共线程池空闲：4.6 毫秒
+并行流，线程都被占住：43.4 毫秒
+```
+
+`primes` 一行都没改，并行的好处全没了，和顺序流一样慢：17 个线程都在等，只剩发起的那个线程自己算。两个结论：
+
+- 并行流里只做纯计算，不等网络、不查数据库、不加锁。一处堵住，整个进程的并行流都跟着慢。并发调用几个接口该用自己的线程池，9.10 讲。
+- 服务端通常几十个请求同时在处理，一个请求把活拆开，只是在和别的请求抢同一批线程和 CPU。所以并行流适合离线的批量计算，接口里很少用。
+
+### 并行流：什么时候结果会错
+
+第一种，往外面的集合里写：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/ParallelBroken.java" region="broken"
+```
+
+```text title="java examples/ParallelBroken.java 的输出（每次运行都不同）"
+第 1 次：应有 100000 个，实际 43163
+第 2 次：应有 100000 个，实际 70876
+第 3 次：应有 100000 个，实际 31654
+第 4 次：应有 100000 个，实际 24357
+第 5 次：ArrayIndexOutOfBoundsException
+```
+
+`ArrayList` 的 `add` 是「写进第 `size` 格，再把 `size` 加一」。两个线程同时读到同一个 `size`，写进同一格，就少了一个；扩容时撞上，还会越界。更麻烦的是，数据少或者机器忙的时候，它可能碰巧一个不少：测试通过，上线才错。
+
+<Figure
+  name="stage-9/9-4-streams-functional/parallel-merge"
+  alt="上下两部分。上面是 collect 和 toList：0 到 99999 拆成三段，线程 A、B、C 各算一段，各自写进自己的列表，最后按段的先后合并成结果，顺序不变。下面是 forEach 里调用 shared.add：同样三个线程，全部写进同一个 shared 列表，两个线程会读到同一个 size，写进同一格。"
+  caption="图 2　收集器给每个线程一个自己的容器，共享的列表没有"
+/>
+
+正确的写法是不碰外面的东西，让终止操作去装：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/ParallelBroken.java" region="right"
+```
+
+```text title="java examples/ParallelBroken.java 的输出（节选）"
+toList：100000 个，前三个 [0, 1, 2]
+```
+
+`toList`、`collect` 让每个线程装自己的，再按段的先后合并，所以既不丢也不乱。这也是为什么 `collect` 要的是「怎么建容器、怎么放、怎么合并」一套办法，而不是一个现成的容器。
+
+第二种，合并规则本身不对：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/ParallelBroken.java" region="identity"
+```
+
+```text title="java examples/ParallelBroken.java 的输出（节选）"
+reduce(10, …) 顺序：20，并行：50
+```
+
+`reduce` 的第一个参数看着像 JavaScript 里的初始值，其实要求它是「加了等于没加」的值，加法是 0，乘法是 1。并行时每一段都从它开始，四段就多加了三个 10。合并函数还要满足结合律，减法就不行。
+
+多个线程同时改一个变量为什么会丢，9.9 讲。
+
+判断要不要用并行流，按顺序问：每个元素之间没有依赖、不碰外面的变量？数据多、每个元素的计算重？源切得开？公共线程池和 CPU 都有空？全部是「是」，再**实测**一次，确实快了才留下。
 
 ## 动手写
 
-修改 `workspace/9.4/src/main/java/com/example/logs/LogStats.java`，数据类型在同目录的 `LogEntry.java`。每一步完成后在 `workspace/9.4/` 执行 `mvn -q test`，并运行 `pnpm lesson test 9.4`。
+回到仓库根目录，把起始代码复制到 `workspace/9.4`：
 
-### 第 1 步　实现筛选和计数
+<Command step={1} title="开始练习" command="pnpm lesson start 9.4" />
 
-在 `countByLevel` 使用 `groupingBy(LogEntry::level, counting())`。在 `slowPaths` 过滤 `latencyMs() > threshold`，映射路径并用 `distinct()` 去重。完成后应通过 2 / 7 条。
+源代码在 `src/main/java/com/mll/lesson/` 里：
 
-```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step1/src/main/java/com/example/logs/LogStats.java" lines="1-10"
+| 文件 | 内容 |
+| --- | --- |
+| `LogStats.java` | 要写的六个方法，都在这里 |
+| `LogEntry.java`、`Summary.java` | 一条日志、一份汇总，不用改 |
+| `App.java` | 示例程序，不用改 |
+
+先看 `LogEntry.java`。它已经写好了「解析一行」，认不出时返回空的 `Optional`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/starter/src/main/java/com/mll/lesson/LogEntry.java"
 ```
 
-### 第 2 步　表达可能缺失的错误
+`LogStats` 的每个方法都收一个 `Stream`，不收 `List`。这样调用方可以用 `Files.lines` 把几个 GB 的文件一行行喂进来，不用先读进内存；文件由调用方打开，也由它用 `try` 关掉，这里的方法都不用管。代价是方法里只能走一遍，而且不知道传进来的是不是并行流，所以写法要在两种情况下都对。
 
-在 `firstError` 过滤级别为 `ERROR` 后调用 `findFirst()`，不要返回 `null`。没有错误时返回空 Optional。完成后应通过 4 / 7 条。
+你自己的测试在 `src/test/java/com/mll/lesson/LogStatsTest.java`，在练习目录里运行，起始代码会失败：
 
-```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step2/src/main/java/com/example/logs/LogStats.java" lines="1-9"
+```bash
+cd workspace/9.4
+mvn -q test
 ```
 
-### 第 3 步　完成分组平均值
+### 第 1 步：把文字行变成日志流
 
-在 `averageLatency` 用 `Collectors.averagingLong(LogEntry::latencyMs)` 按路径分组，运行全部判题并确认输入顺序没有改变。完成后应通过 7 / 7 条。
+打开 `LogStats.java`，替换整个 `parse`：
 
-```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step3/src/main/java/com/example/logs/LogStats.java" lines="1-8"
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step1/src/main/java/com/mll/lesson/LogStats.java" region="parse"
+```
+
+`map(LogEntry::parse)` 得到的是 `Stream<Optional<LogEntry>>`，`flatMap(Optional::stream)` 把空的去掉，把有值的取出来。整个方法没有终止操作，返回时一行都还没读，读多少由后面的人决定。所以调用方要等后面的统计做完，才能关文件。
+
+`mvn -q test` 通过后没有任何输出。回到仓库根目录运行 `pnpm lesson test 9.4`，8 条要求中应满足 2 条。
+
+### 第 2 步：分组计数，展开工具
+
+在 `LogStatsTest` 的最后加一条测试，并在导入里加上 `import java.util.Map;`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step2/src/test/java/com/mll/lesson/LogStatsTest.java" region="test-group"
+```
+
+运行 `mvn -q test`，看到它失败，再写实现。`LogStats.java` 的导入换成：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step2/src/main/java/com/mll/lesson/LogStats.java" lines="3-8"
+```
+
+替换 `callsByModel` 和 `slowTools`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step2/src/main/java/com/mll/lesson/LogStats.java" region="calls-by-model"
+```
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step2/src/main/java/com/mll/lesson/LogStats.java" region="slow-tools"
+```
+
+- `TreeMap::new` 让结果按模型名排序。不写它，得到的是没有顺序的 `HashMap`。
+- `counting()` 的结果是 `Long`，所以返回类型是 `Map<String, Long>`。
+- `filter` 放在 `flatMap` 前面：先扔掉不要的日志，再展开，少做很多事。
+- `distinct` 保留首次出现的顺序，并行时也一样。
+
+再判题，应满足 4 条。
+
+### 第 3 步：留最后一条，一遍算出汇总
+
+再加一条测试：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step3/src/test/java/com/mll/lesson/LogStatsTest.java" region="test-merge"
+```
+
+`LogStats.java` 的导入换成：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step3/src/main/java/com/mll/lesson/LogStats.java" lines="3-10"
+```
+
+替换 `latestBySession`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step3/src/main/java/com/mll/lesson/LogStats.java" region="latest-by-session"
+```
+
+四个参数依次是键、值、键重复时留谁、用哪种 `Map`。`Function.identity()` 就是 `log -> log`，值就是日志本身。留下 `newer`，同一个会话后面的日志就盖掉前面的；`LinkedHashMap` 里已有的键被更新时位置不变，所以会话仍按首次出现的顺序。
+
+再替换 `summarize`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/examples/steps/step3/src/main/java/com/mll/lesson/LogStats.java" region="summarize"
+```
+
+次数和平均耗时，`summarizingLong` 一次就给全了；错误数要先筛选再数，用 `filtering` 接 `counting`。`teeing` 让每条日志同时进两边。写成先 `logs.count()` 再 `logs.filter(…)` 就会撞上「流只能用一次」。没有日志时，`getAverage()` 返回 0，不会除以零。
+
+再判题，应满足 6 条。
+
+### 第 4 步：第一条错误
+
+加上最后一条测试，并在测试文件里 `assertEquals` 那行导入的下面加上 `import static org.junit.jupiter.api.Assertions.assertTrue;`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/solution/src/test/java/com/mll/lesson/LogStatsTest.java" region="test-first-error"
+```
+
+替换 `firstError`：
+
+```java file="../../../../lessons/stage-9/9-4-streams-functional/solution/src/main/java/com/mll/lesson/LogStats.java" region="first-error"
+```
+
+一行就够，它自己会停。不能换成 `findAny`：顺序流里两者结果一样，并行流里 `findAny` 谁先找到就给谁，不一定是第一条。
+
+判题 8 条全部满足后，在仓库根目录看看效果：
+
+```bash
+pnpm lesson demo 9.4 --mine
+```
+
+```text title="运行输出"
+各模型的调用次数：{claude=2, gemini=1, gpt=2}
+超过 2 秒的调用用过：[search_notes, run_code, read_note]
+每个会话最后一次调用：
+  s1 claude 4100ms
+  s2 gpt 500ms
+  s3 gemini 2600ms
+汇总：Summary[calls=5, errors=1, averageMs=1740.0]
+第一条错误：s1 4100ms
 ```
 
 ## 常见错误
 
-- 终端操作前不会执行 filter 和 map，管道本身不是集合。
-- 返回 `null` 会让调用方重新承担空值分支，应返回 `Optional.empty()`。
-- 在统计前对输入列表排序会产生副作用，统计函数应保持输入顺序。
-- 一个 Stream 经过终端操作后再次使用会抛出非法状态异常，应创建新管道。
-- 直接改用 `parallelStream()` 后依赖遇到顺序或写共享列表，结果可能不稳定。
+<Callout type="warning" title="流水线写好了，结果却是空的">
+  只有中间操作，没有终止操作，一个元素都没有处理。常见的样子是在 `peek` 或 `map` 里往外面的列表加元素，然后直接返回那个列表。结果要由终止操作给出，用 `toList()` 或 `collect(…)`。
+</Callout>
+
+<Callout type="warning" title="抛出 IllegalStateException：stream has already been operated upon or closed">
+  同一个流用了两次，比如先 `count()` 再 `filter(…)`。每次重新从源打开，或者先存成列表，或者用 `teeing`、`summarizingLong` 一遍算完。
+</Callout>
+
+<Callout type="warning" title="抛出 IllegalStateException：Duplicate key">
+  `toMap` 遇到了重复的键，又没有写合并函数。测试数据里键都不重复时不会出现，换成真实数据就抛。只要不能保证唯一，就写第三个参数，想清楚留哪一个。
+</Callout>
+
+<Callout type="warning" title="分组的结果对，键的顺序却是乱的">
+  `groupingBy` 和 `toMap` 默认用 `HashMap`。要顺序就传 `TreeMap::new` 或 `LinkedHashMap::new`。
+</Callout>
+
+<Callout type="warning" title="只要第一条，却把整份日志都读完了">
+  中途写了 `toList()`、`sorted()`，或者先收集成列表再 `getFirst()`，前面的步骤就必须全部做完。日志小的时候看不出来，文件大了才又慢又占内存。让 `findFirst` 直接接在惰性的步骤后面。
+</Callout>
+
+<Callout type="warning" title="平时都对，换成并行流就少几条，或者直接抛异常">
+  在 `forEach` 里往外面的 `ArrayList`、`HashMap` 写。它们不能让多个线程同时改。换成 `toList`、`groupingBy`、`toMap`，每个线程装自己的，再由流来合并。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="Stream 什么时候执行中间操作？" options={['遇到终端操作时','创建 Stream 的瞬间','编译 Java 源文件时','调用 parallelStream 之前']} answer={1} explanation="终端操作触发整个惰性管道。" />
-<Quiz type="single" question="没有错误日志时 firstError 应返回什么？" options={['返回一个表示空值的 null 字符串','Optional.empty()','随机返回一条 INFO 日志对象','直接抛出所有收集阶段的异常']} answer={2} explanation="Optional.empty 明确表示缺失而不引入空指针。" />
-<Quiz type="single" question="为什么 slowPaths 使用 distinct？" options={['让 Stream 变成并行','把 long 转为 String','同一路径多条慢日志只输出一次','保证输入列表被修改']} answer={3} explanation="distinct 去除重复路径并保留首次出现顺序。" />
-<Quiz type="single" question="什么时候不该直接使用 parallelStream？" options={['数据完全独立且计算量足够大','终端操作只读取不可变值','每个元素都能独立计算','存在共享可变状态或顺序依赖']} answer={4} explanation="共享状态和顺序依赖会让并行结果不稳定，先保持顺序流更安全。" />
-<Quiz type="single" question="averageLatency 的分组键是什么？" options={['每条日志的对象地址作为分组键','LogEntry.path() 返回的路径','日志级别和路径拼接后的复合键','Stream 创建时使用的线程名称']} answer={2} explanation="Collectors.groupingBy 按路径聚合，再对每组调用 averagingLong。" />
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`Stream.of(1, 2, 3, 4).filter(n -> { System.out.println(n); return n > 1; }).findFirst()` 会打印几行？"
+  options={['0 行，filter 是惰性的', '2 行', '3 行', '4 行']}
+  answer={2}
+  explanation="findFirst 是终止操作，流水线会执行。1 不满足，2 满足，拿到 2 就停，所以打印 1 和 2。选 0 行是把「惰性」当成了「不执行」；选 4 行是按数组方法的习惯，以为 filter 会先走完全部。"
+/>
+
+<Quiz
+  type="single"
+  question="下面哪段代码编译不过？"
+  options={['`int base = 10; Function<Integer, Integer> f = n -> n + base;`', '`List<String> out = new ArrayList<>(); Runnable r = () -> out.add("a");`', '`final int base = 10; Supplier<Integer> s = () -> base;`', '`int total = 0; Consumer<Integer> c = n -> total += n;`']}
+  answer={4}
+  explanation="Lambda 里给捕获的局部变量 total 重新赋值，不满足「事实上不可变」。第一种没写 final，但也没有再改，可以。第二种改的是对象的内容，变量 out 没有重新赋值，可以编译（能不能在多个线程里用是另一回事）。"
+/>
+
+<Quiz
+  type="single"
+  question="一万条日志有 3 个模型，`collect(Collectors.toMap(LogEntry::model, log -> 1))` 会怎样？"
+  options={['抛出 IllegalStateException', '得到 3 个键，值是各自的条数', '得到 3 个键，值都是 1', '得到 3 个键，值是最后一条日志的']}
+  answer={1}
+  explanation="第二条同模型的日志出现时键就重复了，没有合并函数，直接抛 Duplicate key。选第三个是按 Object.fromEntries 的行为推断的。要数条数，用 groupingBy 加 counting，或者 toMap 加第三个参数 Integer::sum。"
+/>
+
+<Quiz
+  type="single"
+  question="`cache.find(id).orElse(loadFromDb(id))`，缓存命中时会发生什么？"
+  options={['不查数据库，直接返回缓存里的', '编译不过，orElse 只能传常量', '数据库照样查了一次，结果被丢掉', '返回数据库里的，覆盖缓存的结果']}
+  answer={3}
+  explanation="orElse 是普通方法，参数要先算出来才能传进去，所以 loadFromDb 每次都执行。它不像 JavaScript 的 ?? 会跳过右边。要按需执行，写 orElseGet(() -> loadFromDb(id))。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些改动可能让并行流得到和顺序流不同的结果？"
+  options={['用 `forEach` 往外面的 `HashMap` 里累加', '用 `collect(Collectors.groupingBy(…))` 分组', '把 `findFirst` 换成 `findAny`', '`reduce(100, Integer::sum)`，想从 100 开始累加']}
+  answer={[1, 3, 4]}
+  explanation="HashMap 被多个线程同时改会丢数据；findAny 谁先找到就给谁；reduce 的第一个参数每一段都会加一次，拆成几段就多加几个 100。groupingBy 让每个线程装自己的 Map 再合并，结果和顺序流一样。"
+/>
+
+<Quiz
+  type="single"
+  question="接口里要对 500 条记录各加一个字段，有人建议把 `stream()` 改成 `parallelStream()` 提速。最合适的判断是什么？"
+  options={['改，18 核的机器上能快十几倍', '不改，活太轻，拆分的开销更大，还要和别的请求抢 CPU', '改，但要先把 ArrayList 换成 LinkedList，方便拆分', '不改，parallelStream 返回的顺序是乱的']}
+  answer={2}
+  explanation="每个元素的计算很轻，叫醒线程的时间就超过了计算本身，而且服务里其他请求已经在用这些核。最后一个的结论碰巧对，理由不对：toList、collect 在并行流里保持原来的顺序。LinkedList 只能从头数，反而最难拆分。"
+/>
+
+<Quiz
+  type="single"
+  question="一个接口每次请求都执行 `Files.lines(log).filter(…).findFirst()`，上线几天后开始报 `Too many open files`。该怎么改？"
+  options={['在后面再加一个终止操作，流走完就会自己关', '换成 `parallel()`，读得快就来不及堆积', '把 `Files.lines(log)` 放进 `try (…)` 的圆括号里', '改成先 `toList()` 再 `getFirst()`，列表不占用文件']}
+  answer={3}
+  explanation="终止操作不关文件，走完整个流也一样，只有 close 才关，try (…) 保证它一定执行。先 toList 再取第一条，文件同样没有关，还把整份日志读进了内存。"
+/>
+
+<Quiz
+  type="single"
+  question="`Function<LogEntry, String> f = LogEntry::model;` 里，`LogEntry::model` 等价于哪个 Lambda？"
+  options={['`log -> log.model()`', '`() -> LogEntry.model()`', '`log -> LogEntry.model(log)`', '`(log, model) -> log.model(model)`']}
+  answer={1}
+  explanation="`类名::实例方法`，第一个参数就是调用方法的对象。第三个是把 model 当成了静态方法；`Integer::parseInt` 那样的静态方法才是把参数传进去。"
+/>
 
 ## 练习
 
-- 按级别计数
-- 筛出慢路径并去重
-- 首条错误是 Optional
-- 没有错误时返回空 Optional
-- 按路径平均延迟
-- 统计不改动输入顺序
-- 阈值使用严格大于
+在 `workspace/9.4` 的 `LogStats.java` 里按「动手写」实现六个方法。判题会检查 8 条要求，下面的命令都在仓库根目录执行：
 
-```bash
-pnpm lesson start 9.4
-cd workspace/9.4 && mvn -q test
-cd workspace/9.4 && node ../../lessons/stage-9/9-4-streams-functional/examples/demo.mjs .
-```
+- parse 跳过认不出的行，其余按原来的顺序转成 LogEntry
+- parse 只搭流水线：没有终止操作时一行都不读，只要一条时不会读完全部
+- callsByModel 统计每个模型的调用次数，按模型名排序
+- slowTools 列出耗时超过阈值的调用用过的工具，不重复，按首次出现的顺序
+- latestBySession 同一会话有多条时留最后一条，会话按首次出现的顺序
+- summarize 读一遍就算出次数、错误数和平均耗时，没有日志时都是 0
+- firstError 找到第一条错误就停下，没有错误时返回空的 Optional
+- 传入并行流、日志很多时，每个统计的结果和顺序流一样
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.4" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.4 --mine" />
+
+<Note>代码编译不过时，判题开头会写明是编译没通过、在哪个文件第几行，要求一条都不会检查，先修好它。去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 用 `for` 循环重写 `latestBySession` 和 `summarize`（`logs.iterator()` 可以拿到迭代器），比较哪种更好读，再想想传入并行流时你的循环版本为什么仍然正确。
+2. 写一个 `slowestByModel`，返回每个模型耗时最长的那条日志。`groupingBy` 加 `maxBy` 会得到 `Map<String, Optional<LogEntry>>`，`toMap` 加 `BinaryOperator.maxBy` 不会，两种都写一遍。
 
 ## 小结
 
-把每个统计目标写成独立 Stream 管道，用 Optional 表达缺失，并避免对输入集合产生副作用。
+- Lambda 的类型由接收它的函数式接口决定。`Function` 有进有出，`Predicate` 给真假，`Supplier` 只出，`Consumer` 只进。
+- 方法引用有四种：静态方法、对象的方法、类名加实例方法（第一个参数当对象）、构造方法。
+- 捕获的局部变量不能再赋值，因为 Lambda 带走的是值的副本。
+- 中间操作只记下要做什么，终止操作才开始执行；元素逐个走完全程，短路操作拿够了就停。`sorted` 要等全部元素到齐。
+- 流只能用一次。中间操作里的副作用可能根本不执行。
+- `Files.lines` 打开了文件，放在 `try (…)` 里，等终止操作做完再关。
+- `groupingBy` 和 `toMap` 默认用没有顺序的 `HashMap`；`toMap` 键可能重复时要写合并函数；只能走一遍又要几个结果，用 `teeing`。
+- `Optional` 用在返回值上；`orElse` 的参数总会执行，`orElseGet` 按需执行。
+- 并行流只适合元素多、计算重、源切得开、线程池有空的纯计算，用之前实测。不写外面的变量，不在里面等 I/O。
 
 ## 延伸阅读
 
-- [Stream API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Stream.html)
-- [Collectors.groupingBy API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Collectors.html#groupingBy(java.util.function.Function))
-- [Java 并行流教程](https://docs.oracle.com/javase/tutorial/collections/streams/parallelism.html)
+<ReadingList
+  links={[
+    { title: 'Java 21 API：java.util.stream 包说明（惰性、有状态、并行的正式定义）', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/package-summary.html' },
+    { title: 'Java 21 API：Collectors', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/stream/Collectors.html' },
+    { title: 'Java 21 API：Optional', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Optional.html' },
+    { title: 'Java 21 API：ForkJoinPool（公共线程池的配置）', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ForkJoinPool.html' },
+    { title: 'dev.java 教程：Lambda 表达式', href: 'https://dev.java/learn/lambdas/' },
+    { title: 'dev.java 教程：Stream API', href: 'https://dev.java/learn/api/streams/' },
+    { title: 'MDN：Iterator（JavaScript 的惰性迭代器方法）', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Iterator' },
+  ]}
+/>

@@ -2,10 +2,11 @@
 lesson: '10.6'
 language: go
 goals:
-  - 说清 net/http 的 Handler、Server 和请求生命周期
-  - 写出带请求 ID 的 HTTP 中间件
-  - 判断普通 JSON 响应和 SSE 流的差异
-  - 为服务配置超时并在取消时释放资源
+  - 用标准库写出路由、中间件和 JSON 接口，说清一个请求从进来到响应出去经过哪些层
+  - 写出能即时送达、能发现客户端断开、能发心跳的流式接口
+  - 判断请求体、超时、panic 会怎样拖垮服务，并给出限制
+  - 收到停止信号后让服务有序退出，说清 `Shutdown` 会等什么、不会等什么
+  - 用 `httptest` 测处理函数和流式响应
 prerequisites:
   - '10.4'
   - '10.5'
@@ -13,117 +14,833 @@ prerequisites:
 
 ## 为什么需要
 
-Go 的标准库已经提供了 HTTP 服务需要的路由、请求和响应类型。把它们组合起来时，最容易漏掉的是请求头、响应刷新和服务关闭。漏掉这些边界，服务能在本机返回一次结果，却会在真实连接中积累请求或让客户端一直等待。
+[2.5](../../stage-2/2-5-native-http-streaming/) 用 Node 写过一个流式对话服务：模型说一段，浏览器就显示一段。现在用 Go 写同一个服务，最直接的写法是这样：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/why/main.go" region="naive"
+```
+
+```bash
+cd lessons/stage-10/10-6-http-server/examples
+go run ./why
+```
+
+```text title="运行输出"
+① 等它回答完
+  [0.2s] 服务端：生成了「先提交申请」
+  [0.4s] 服务端：生成了「，再上传发票」
+  [0.6s] 服务端：生成了「，等主管审批」
+  [0.6s] 客户端：收到「先提交申请，再上传发票，等主管审批」
+② 0.3 秒时关掉页面
+  [0.2s] 服务端：生成了「先提交申请」
+  [0.3s] 客户端：关掉了页面
+  [0.4s] 服务端：生成了「，再上传发票」
+  [0.6s] 服务端：生成了「，等主管审批」
+```
+
+它能跑，但有两处不对。① 里每 0.2 秒写了一段，客户端却等到最后才一次收到。② 里用户 0.3 秒就关了页面，服务端还在继续生成。
+
+还有几处要到线上才看得见：请求体多大都收，连上来不说话的客户端一直占着连接，按 Ctrl+C 时正在进行的请求全部中断。
+
+Go 的 `net/http` 不是只给开发用的服务器，线上服务常常直接用它，前面不一定要有框架。代价是上面这些事要自己做决定。这一节把它们逐个做对。10.8 的任务执行器会放进这样一个服务里。
 
 ## 原理
 
-`http.Handler` 只负责处理一次请求，`http.Server` 负责监听连接和服务生命周期。中间件接收一个 Handler，再返回一个增加行为的 Handler。SSE 仍然是 HTTP 响应，只是保持连接并在每个事件后调用 `Flush`。
+这一节的例子都在刚才的 `examples` 目录里运行。
 
-![HTTP 请求经过请求 ID 中间件和路由，JSON Handler 结束响应，SSE Handler 保持连接并刷新事件。](./assets/http-server-lifecycle.png)
+### 一个接口撑起整个 net/http
+
+处理请求的东西叫 `http.Handler`，它是只有一个方法的接口：
+
+```text title="go doc http.Handler（去掉注释）"
+type Handler interface {
+	ServeHTTP(ResponseWriter, *Request)
+}
+```
+
+10.2 讲过，类型只要有这个方法，就满足接口，不用声明。普通函数没有方法，`http.HandlerFunc` 给它补上：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/handler/main.go" region="handler"
+```
+
+```text title="go run ./handler 的输出（①）"
+① 两种写法
+  前台 收到 GET /docs
+  pong
+```
+
+- `http.HandlerFunc(ping)` 是类型转换，不是函数调用。`HandlerFunc` 是一个函数类型，它的 `ServeHTTP` 方法就是调用自己。
+- `r` 是请求，和 Node 的 `req` 一样，`r.Body` 是一个流，用到时才读。
+- `w` 用来写响应。`fmt.Fprintf` 能往里写，因为它满足 10.2 讲过的 `io.Writer`。
+
+路由器是 Handler，中间件返回的是 Handler，整个应用也是一个 Handler。它们能随意嵌套，后面的内容都建立在这一点上。
+
+### 每条连接一个 goroutine
+
+`net/http` 给每条连接开一个 goroutine，请求就在里面处理。所以处理函数可以直接等：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/handler/main.go" region="slow"
+```
+
+```text title="go run ./handler 的输出（②）"
+② 三个请求同时到，每个要 0.2 秒
+  查完了
+  查完了
+  查完了
+  一共用了 0.2 秒
+```
+
+几种服务端的做法放在一起看：
+
+| | 谁来处理一个请求 | 等数据库时 | 共享变量 |
+| --- | --- | --- | --- |
+| Node | 共用一个线程 | `await` | 只在 `await` 处交错 |
+| PHP-FPM | 一个进程一次一个 | 直接等 | 请求之间不共享 |
+| axum | tokio 的任务 | `.await` | 编译器要求加锁 |
+| Spring MVC | 线程池或虚拟线程 | 直接等 | 自己加锁 |
+| Go | goroutine | 直接等 | 自己加锁 |
+
+Go 的写法像 PHP，直接等就行；但变量是共享的，这一点像 Java。处理函数里改了包级变量、结构体字段或 map，就要按 10.4 的办法加锁。
+
+goroutine 里的 panic 还有一条规则，影响整个服务：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/crash/main.go" region="crash"
+```
+
+```text title="go run ./crash 的输出（节选）"
+/inside 没有响应，连接断了
+/ok 200
+panic: 数组越界
+
+goroutine 66 [running]:
+```
+
+处理函数自己 panic，`net/http` 会接住，记一段日志，断开这条连接，别的请求不受影响。处理函数里用 `go` 另开的 goroutine 一旦 panic，没有人接，**整个进程退出**，最后那次 `/ok` 没有机会执行。`recover` 只能接住同一个 goroutine 里的 panic，所以自己启动的 goroutine 要自己负责。
+
+### ServeMux 按方法和路径选处理函数
+
+`http.ServeMux` 是标准库自带的路由器，它的模式写成「方法 空格 路径」：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/routes/main.go" region="routes"
+```
+
+```text title="go run ./routes 的输出（节选）"
+GET /                200 首页
+GET /about           404 404 page not found
+GET /docs/7          200 文档 7
+GET /docs/latest     200 最新的文档
+GET /docs/7/edit     404 404 page not found
+GET /files/a/b.txt   200 文件 a/b.txt
+HEAD /docs/7         200 文档 7
+POST /docs/7         405 Method Not Allowed，Allow: GET, HEAD
+```
+
+- `{id}` 匹配一段，用 `r.PathValue("id")` 取。它总是字符串，要数字就自己转换。
+- `{path...}` 匹配剩下的全部，只能放在最后。
+- `/docs/7` 和 `/docs/latest` 都能匹配时，更具体的那个优先，和注册的先后无关。Express 是先注册的先匹配，这一点不同。
+- 路径对、方法不对，自动返回 405 并带上 `Allow` 头。
+- 写了 `GET` 就同时接受 `HEAD`。真正的服务器会丢掉 `HEAD` 的响应体，这里直接调用处理函数，所以还看得见。
+- 以 `/` 结尾的模式匹配它下面的所有路径，`/` 就是匹配一切。只想匹配首页，写 `/{$}`。
+
+两个模式分不出谁更具体，注册时就 panic，不会等到请求来了才选错：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/routes/main.go" region="conflict"
+```
+
+```text title="go run ./routes 的输出（节选，省去文件路径）"
+注册时崩溃： pattern "GET /docs/{name}" (registered at …/main.go:49) conflicts with pattern "GET /docs/{id}" (registered at …/main.go:15):
+GET /docs/{name} matches the same requests as GET /docs/{id}
+```
+
+`go.mod` 里的 `go` 版本低于 1.22 时，`ServeMux` 按旧规则工作：方法和 `{id}` 都不认识，路由会全部变成 404。
+
+### 写响应有固定的顺序
+
+HTTP 响应先发状态码和头，再发内容。发出去的收不回来，所以三个动作只能按这个顺序做：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/writer/main.go" region="order"
+```
+
+```text title="go run ./writer 的输出"
+right：201，application/json
+  服务端日志：http: superfluous response.WriteHeader call from main.wrong (main.go:22)
+wrong：200，text/plain; charset=utf-8
+```
+
+`wrong` 先写了内容，状态码就定成了 200，类型由 `net/http` 按内容猜，后面两句都不起作用。日志里的 `superfluous response.WriteHeader call` 就是在说这件事，常见原因是写完错误响应忘了 `return`，接着又写了一次。
+
+这也是流式接口的难点：第一个字发出去之后，再出错就换不了状态码了。
+
+### 读请求体：JSON 比你想的宽容
+
+TypeScript 里 `JSON.parse` 之后还要用 zod 校验。Go 解码到结构体时会检查类型，看着已经够了：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/jsonpit/main.go" region="request"
+```
+
+```text title="go run ./jsonpit 的输出（①，省去对齐空格）"
+{"query":"报销","limit":5} → {Query:报销 Limit:5}，错误：<nil>
+{"query":"报销","limt":5} → {Query:报销 Limit:0}，错误：<nil>
+{"QUERY":"报销"} → {Query:报销 Limit:0}，错误：<nil>
+{"query":"报销"} → {Query:报销 Limit:0}，错误：<nil>
+{"query":"报销"} 后面还有 → {Query:报销 Limit:0}，错误：<nil>
+{"query":7} → {Query: Limit:0}，错误：json: cannot unmarshal number into Go struct field searchRequest.query of type string
+```
+
+只有最后一个类型不对的报了错，原文里带着 Go 的结构体名 `searchRequest`，所以它只适合写进日志。其余几个都放过去了：
+
+- 字段名写错，当作没有这个字段。调用 `decoder.DisallowUnknownFields()` 后才会报错。
+- 字段名不分大小写。
+- 没有传的字段是零值，看不出是没传还是传了 `0`。要区分就用指针，没有传时是 `nil`。
+- `Decode` 只读一个 JSON 值，后面还有什么它不管。要再读一次，确认已经到结尾。
+
+指针的写法和结果：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/jsonpit/main.go" region="pointer"
+```
+
+```text title="go run ./jsonpit 的输出（②，省去对齐空格）"
+{"query":"报销"} → 没有传
+{"query":"报销","limit":0} → 0
+```
+
+反过来，把 Go 的值编码成 JSON 也有两处容易出错：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/jsonpit/main.go" region="encode"
+```
+
+```text title="go run ./jsonpit 的输出（③）"
+{"empty":[],"none":null,"user":{"name":"小林"}}
+```
+
+`nil` 切片编码成 `null`，前端对它 `.map` 会报错，要返回空列表就写 `[]string{}`。小写开头的字段没有导出，`encoding/json` 看不见，直接跳过，连提醒都没有。
+
+请求体的大小也要管。`r.Body` 是流，对方发多少就能读多少。`http.MaxBytesReader(w, r.Body, 上限)` 包一层，读过了上限就返回 `*http.MaxBytesError`。Fastify 默认有 1 MB 的上限，Go 没有。
+
+### 中间件是包了一层的 Handler
+
+中间件是一个函数：收一个 Handler，返回一个新的 Handler。前后各能做点事，也可以不往里传：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/onion/main.go" region="wrap"
+```
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/onion/main.go" region="use"
+```
+
+```text title="go run ./onion 的输出"
+① 没有登录
+请求 ID 进
+日志 进
+日志 出
+请求 ID 出
+② 登录了
+请求 ID 进
+日志 进
+处理函数
+日志 出
+请求 ID 出
+```
+
+写在最外面的最先执行、最后结束。这一节要写的服务按这个顺序套：
+
+<Figure name="stage-10/10-6-http-server/middleware-onion" caption="图 1　先给请求 ID，日志那一层才拿得到它；日志包在路由外面，404 和 405 也会记到" alt="嵌套结构图。最外层 withRequestID 取出或生成请求 ID，写进响应头和 ctx。第二层 logAndRecover 进入时记下开始时间，换上能记状态码的 w，返回后接住 panic 并记一行日志。第三层 ServeMux 按方法和路径选处理函数，没有就返回 404 或 405。最里面是处理函数 chat，读请求体，调用模型，写响应。请求从外往里走，响应从里往外走。" />
+
+和别的框架比，区别在于「往里走」这一步写成什么：Express 是 `next()`，FastAPI 是 `await call_next(request)`，axum 是 `next.run(request).await`，Spring 的 Filter 是 `chain.doFilter(req, res)`，Go 是 `next.ServeHTTP(w, r)`。
+
+Express 的 `next()` 不等异步的处理函数，要等响应结束得监听 `res` 的 `finish` 事件。Go 的 `next.ServeHTTP` 返回时，处理函数已经执行完了，所以在它后面写日志、用 `defer` 收尾都可靠。
+
+### 流式响应要自己 Flush
+
+开头的例子为什么一次才收到？`net/http` 会先把内容攒在缓冲区里，攒满几 KB 或者处理函数返回了才发。要马上发，就在每次写完后调用 `Flush`：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/flush/main.go" region="handler"
+```
+
+再看一个很常见的中间件。为了记状态码，它把 `w` 换成了自己的结构体：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/flush/main.go" region="recorder"
+```
+
+```text title="go run ./flush 的输出"
+① 不 Flush
+  [0.6s] 收到 data: 差旅
+  [0.6s] 收到 data: 报销
+  [0.6s] 收到 data: 流程
+② 每次 Flush
+  [0.2s] 收到 data: 差旅
+  [0.4s] 收到 data: 报销
+  [0.6s] 收到 data: 流程
+③ 每次 Flush，外面包了一层 recorder
+  Flush 失败： feature not supported
+  Flush 失败： feature not supported
+  Flush 失败： feature not supported
+  [0.6s] 收到 data: 差旅
+  [0.6s] 收到 data: 报销
+  [0.6s] 收到 data: 流程
+```
+
+`http.ResponseWriter` 接口里没有 `Flush`，它是真正的那个 `w` 额外带的方法。10.2 讲过，把接口值嵌进结构体，只得到**接口里写着的**方法。`recorder` 于是把 `Flush` 弄丢了，③ 又退回到一次收到。
+
+办法是给 `recorder` 加一个 `Unwrap() http.ResponseWriter` 方法，返回里面的那个。`http.NewResponseController(w)` 找不到 `Flush` 时会顺着 `Unwrap` 往里找。
+
+> 旧代码里常见 `w.(http.Flusher)` 这种类型断言。它不会顺着 `Unwrap` 找，外面包了一层就断言失败。新代码用 `ResponseController`，而且它会返回错误，断开了能知道。
+
+事件的格式和 [1.4](../../stage-1/1-4-sse-parser/)、2.5 一致：`event:` 一行、`data:` 一行、一个空行结束；冒号开头的是注释，客户端会忽略，用来当心跳。1.11 的事件还带 `id`，断线后凭它补发漏掉的，因为那里的事件存在数据库里。这个服务和 2.5 一样不存事件，断了没法补发，所以不带。
+
+### 客户端走了，怎么知道
+
+每个请求自带一个 ctx，用 `r.Context()` 取。客户端断开，或者处理函数返回，它就取消。10.5 说的取消链，在服务端就从这里开始。
+
+但它有一个前提。下面的处理函数要做 1 秒，客户端 0.2 秒就走：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/gone/main.go" region="handler"
+```
+
+```text title="go run ./gone 的输出"
+① 没有读请求体： 做完了 1 秒的活，不知道客户端早就走了
+② 读完了请求体： 0.2 秒时停下：context canceled
+```
+
+连接断没断，只有去读它才知道。请求体还没读完、响应也还没开始写时，连接上的数据归处理函数读，`net/http` 不能抢。读完之后，它才在后台接着读这条连接，读到「对方关了」就取消 ctx。
+
+所以带请求体的接口，**先把请求体读完，再去做耗时的事**。GET 没有请求体，不受影响。
+
+几个框架对断开的反应不一样：Express 要自己监听 `res` 的 `close` 事件；Spring MVC 默认不通知，要写的时候才报错（[官方文档](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html)）；axum 一般是丢掉还没执行完的 future，依据是 [tower-http 的文档](https://docs.rs/tower-http/latest/tower_http/on_early_drop/index.html)，其中没有说断开后多久发生，要靠它停下昂贵的任务，先在自己的项目里试一次。Go 只是取消 ctx，处理函数听不听由你决定。
+
+### 不设超时就是不限时
+
+`http.Server` 的几个超时默认都是 0，意思是一直等。它们各管一段：
+
+<Figure name="stage-10/10-6-http-server/server-timeouts" caption="图 2　WriteTimeout 从收完请求头开始算，流没发完它也会到点" alt="时间轴图。一条连接依次经过收请求头、收请求体、处理函数写响应、等下一个请求四段。ReadHeaderTimeout 只覆盖收请求头。ReadTimeout 覆盖请求头和请求体。WriteTimeout 从头收完覆盖到响应写完，到点就写不出去。IdleTimeout 覆盖等下一个请求。最后一行是每次写之前延长，写响应那一段里每个事件有各自的期限。" />
+
+用三种客户端试一遍。前两种连上之后只发一半，就不动了：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/timeouts/main.go" region="half"
+```
+
+第三种正常发完请求，处理函数要用 1 秒回它 5 个数：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/timeouts/main.go" region="stream"
+```
+
+```text title="go run ./timeouts 的输出（省去地址）"
+什么都不设
+  请求头发一半： 过了 2 秒还连着
+  请求体发一半： 过了 2 秒还连着
+  要发 1 秒的流： 收到 "1 2 3 4 5 "，错误：<nil>
+ReadHeaderTimeout 0.5 秒
+  请求头发一半： 0.5 秒时被断开
+  请求体发一半： 过了 2 秒还连着
+  要发 1 秒的流： 收到 "1 2 3 4 5 "，错误：<nil>
+ReadTimeout 0.5 秒
+  请求头发一半： 0.5 秒时被断开
+  请求体发一半： 0.5 秒时被断开
+  要发 1 秒的流： 收到 "1 2 3 4 5 "，错误：<nil>
+WriteTimeout 0.5 秒
+  请求头发一半： 过了 2 秒还连着
+  请求体发一半： 过了 2 秒还连着
+  服务端：第 4 次发不出去： write tcp …: i/o timeout
+  要发 1 秒的流： 收到 "1 2 3 "，错误：unexpected EOF
+```
+
+发一半就停的连接，每条占一个 goroutine 和一个文件描述符。有人故意开几万条，服务就接不了别人了，这叫 Slowloris 攻击。Node 的 HTTP 服务器默认限制请求头 60 秒、整个请求 5 分钟，Go 要自己设：
+
+- `ReadHeaderTimeout` 只管请求头。停在请求体上的，它管不着。
+- `ReadTimeout` 从开始收请求算起，请求头和请求体都要在这段时间内收完。收完之后它就不再起作用，后面的流发多久都行，所以流式接口也可以设。
+- `IdleTimeout` 管两次请求之间：客户端留着下次再用的连接，空闲多久就关掉。不设时用 `ReadTimeout` 的值。它不会打断任何请求，只会让客户端下次重新连接，设成一两分钟都可以。
+- `WriteTimeout` 从收完请求头算起，到点就不能再写。流还没发完也一样，上面的客户端只收到 3 个数。
+
+`ReadTimeout` 有代价：它只看总时间，分不清客户端是停住了，还是网速慢、一直在发。下面的 `/files` 只有 `ReadTimeout` 0.5 秒，`/large-files` 自己放宽到 2 秒：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/upload/main.go" region="receive"
+```
+
+```text title="go run ./upload 的输出"
+/files
+  一直在发，要 1 秒： 0.5 秒时得到 408 发得太慢
+  发 0.3 秒就停住： 0.5 秒时得到 408 发得太慢
+/large-files
+  一直在发，要 1 秒： 1.0 秒时得到 200 收到 10 字节
+  发 0.3 秒就停住： 2.0 秒时得到 408 发得太慢
+```
+
+所以 `ReadTimeout` 要按请求体上限和能接受的最慢网速来定。练习里请求体最多 64 KB，给 5 秒，每秒能传 13 KB 就来得及。
+
+有的接口要收大文件，不要为它把整个服务的 `ReadTimeout` 调大，用 `SetReadDeadline` 只放宽这一个。它定的是一个时刻，管的是这次请求剩下没读的部分。要在读请求体之前调用，已经超时了再设，救不回来。请求体读完之后，`net/http` 自己会清掉它，不要用 `defer` 去清：超时的时候清掉，`net/http` 会接着等剩下的请求体，连接断不开。
+
+也可以反过来，整个服务只设 `ReadHeaderTimeout`，每个读请求体的接口自己调用 `SetReadDeadline`。这样更灵活，但是漏掉一个接口，那个接口就不限时。接口不多、请求体都很小时，设一个 `ReadTimeout` 更省事。
+
+写响应这一边，模型回复可能持续几分钟，`WriteTimeout` 设多大都不合适。不设也不行：客户端不断开、也不接收，`Write` 就会一直等。
+
+流式接口的做法是不靠 `WriteTimeout`，改成**每次写之前**用 `ResponseController.SetWriteDeadline` 给这一次写定个期限。这样限制的是「一个事件最多写多久」，不是「整条流最多多久」。它会盖掉 `WriteTimeout` 定下的期限，两个同时有也不冲突。
+
+2.5 里 `res.write` 返回 `false` 时要等 `drain` 事件。Go 没有这一步：`Write` 写不动就停在那里等，生成内容的一方自然也慢下来。
+
+### Shutdown 会等流，但不通知它
+
+直接结束进程，正在处理的请求都会断。`server.Shutdown(ctx)` 先关掉监听，不接新连接，再等手上的请求做完：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/shutdown/main.go" region="stop"
+```
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/shutdown/main.go" region="handlers"
+```
+
+```text title="go run ./shutdown 的输出"
+① 请求要 0.5 秒
+  [0.1s] 开始关闭
+  [0.1s] Serve 返回：http: Server closed
+  [0.5s] 客户端：收到 结果
+  [0.7s] Shutdown 返回：<nil>
+② 流一直不结束
+  [0.1s] 开始关闭
+  [0.1s] Serve 返回：http: Server closed
+  [1.1s] Shutdown 返回：context deadline exceeded
+  [1.1s] 处理函数：context canceled
+  [1.1s] 客户端：连接断了
+```
+
+① 里请求 0.5 秒就做完了，`Shutdown` 又过了一会儿才返回。它是隔一段时间看一次还有没有没做完的，间隔从 1 毫秒逐渐加到 0.5 秒，还带一点随机，所以每次运行晚多少不完全一样。
+
+另外有两个坑：
+
+- `Serve` 和 `ListenAndServe` 在 `Shutdown` **一开始**就返回了，返回的是 `http.ErrServerClosed`，不算出错。`main` 如果这时跟着返回，进程就退出，没有人等那个 0.5 秒的请求。要等的是 `Shutdown` 返回。
+- `Shutdown` 不会取消正在处理的请求的 ctx。② 里那条流不知道服务要关，`Shutdown` 就一直等到自己的限时。最后是 `server.Close()` 断开连接，处理函数才收到取消。
+
+所以流要另外通知。`server.RegisterOnShutdown` 登记一个函数，`Shutdown` 开始时会调用它，在里面关闭一个 channel，所有流都能收到，就是 10.4 的广播。
+
+<Figure name="stage-10/10-6-http-server/graceful-shutdown" caption="图 3　普通请求等它自己做完，流要通知才会结束" alt="时序图，参与者是 Run、http.Server、普通请求、流。ctx 取消后，Run 调用 Shutdown 并带限时。http.Server 关掉监听，新连接进不来，Serve 立刻返回。http.Server 通过 RegisterOnShutdown 通知流，流发出 error 事件 service_unavailable 后返回。普通请求做完后返回。最后 Shutdown 返回 nil。有一个一直不返回时，限时一到 Shutdown 返回错误，Run 再调用 Close 断开剩下的连接。" />
+
+### 日志用 slog
+
+标准库的 `log/slog` 把一条日志拆成一句话和若干「名字、值」，程序能按字段查：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/logs/main.go" region="logs"
+```
+
+```text title="go run ./logs 的输出（时间会变）"
+time=… level=INFO msg=处理完一个请求 path=/api/chat status=200
+{"time":"…","level":"WARN","msg":"没有生成完","request_id":"web-42","reason":"context canceled"}
+```
+
+`With` 返回一个新的 logger，之后每一行都带着那个字段。[2.15](../../stage-2/2-15-observability/) 用 `AsyncLocalStorage` 让日志自动带上请求编号，Go 没有这种隐式的东西：请求 ID 放在 ctx 里，写日志的地方取出来交给 `With`。换一个 Handler 就换了输出格式，写日志的代码不用动。这里的 `slog.Handler` 是处理日志的，和 `http.Handler` 只是重名。
 
 ## 动手写
 
-先在仓库根目录创建练习目录。
+回到仓库根目录，把起始代码复制到 `workspace/10.6`：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 10.6" />
+
+| 文件 | 内容 |
+| --- | --- |
+| `types.go` | 类型和写 JSON 的函数，已经写好，不用改 |
+| `request.go` | 第 1 步：读请求体 |
+| `middleware.go` | 第 2 步：请求 ID、日志和 recover |
+| `stream.go` | 第 3 步：流式接口 |
+| `server.go` | 第 4 步：超时和停止。路由已经写好 |
+| `chatapi_test.go` | 你自己的测试，随便改 |
+| `cmd/server/main.go` | 用一个假模型运行你的服务，不用改 |
+
+模型是一个接口，服务不关心背后是谁：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/solution/types.go" region="model"
+```
+
+和 1.6、2.5 里的异步迭代器对应的，是一个 channel：每片是一个 `Piece`，说完就关闭。channel 里传不了异常，所以错误放在 `Piece` 的字段里。
+
+### 第 1 步：请求体不合格就说清楚
+
+测试用 `httptest`：`NewRequest` 造一个请求，`NewRecorder` 记下写了什么，不用开端口。加到 `chatapi_test.go` 末尾：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step1/chatapi_test.go" region="test-body"
+```
+
+测试文件的导入加上 `strings`，运行：
 
 ```bash
-pnpm lesson start 10.6
+cd workspace/10.6
+go test
 ```
 
-修改 `workspace/10.6/main.go`。每一步改完后，在仓库根目录运行 `pnpm lesson test 10.6`，确认通过条数。
-
-### 第 1 步　先让健康检查可用
-
-保留 `/healthz` 的 JSON 响应，并让 `NewServer` 返回带 Handler 的服务。运行后应通过 **2 条**判题。
-
-```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step1/main.go" lines="1-29"
+```text title="运行输出（节选，几行的先后会变，行号以你的文件为准）"
+--- FAIL: TestChatRejectsBadBody (0.00s)
+    chatapi_test.go:50: {"message":[]} 得到 501，期望 400
+    chatapi_test.go:50: {"messages":[]} 得到 501，期望 400
 ```
 
-### 第 2 步　增加请求 ID 中间件
+把 `request.go` 的导入换成下面这样，`errTODO` 那一行删掉：
 
-中间件读取 `X-Request-ID`。请求没有带这个头时生成一个值，并把值写回响应头。运行后应累计通过 **5 条**判题。
-
-```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/main.go" lines="1-35"
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step1/request.go" lines="3-10"
 ```
 
-```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/main.go" lines="36-52"
+替换 `readChat`：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step1/request.go" region="read-chat"
 ```
 
-这一步累计通过 **5 / 6** 条。
+再写 `explain`，把标准库的错误换成给客户端看的说明，加在文件末尾：
 
-### 第 3 步　处理 JSON 请求
-
-`POST /echo` 只接受带有非空 `message` 的 JSON。解析失败和空字符串都返回 400。运行后应累计通过 **5 条**判题。
-
-```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/main.go" lines="1-40"
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step1/request.go" region="explain"
 ```
 
-```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/main.go" lines="41-52"
+- `limit` 一到，`Decode` 返回的错误里包着 `*http.MaxBytesError`，用 10.3 的 `errors.As` 取出来。它是 413；格式不对都是 400。
+- 第二次 `Decode` 有两个作用：确认 JSON 后面没有别的东西；把请求体读到结尾，这样之后才发现得了客户端断开。
+- `json.RawMessage` 是一段不解析的 JSON，这里只想知道后面还有没有，内容不重要。
+- `os.ErrDeadlineExceeded` 表示收请求体超时了，回 408。第 4 步设了 `ReadTimeout` 才会遇到。
+- `*json.SyntaxError` 是写法不对，`*json.UnmarshalTypeError` 是类型不对，它的 `Field` 是出错的字段。多了字段时没有专门的错误类型，归到最后那句通用的说明里。
+
+给客户端的说明是自己写的，标准库的错误原文放进 `Cause`，只写日志。请求体发一个 `[]`，两边分别是：
+
+```text title="客户端收到的，和日志里的（节选）"
+{"error":{"code":"invalid_request","message":"请求体不是规定的格式：只能有 messages，每条消息只能有 role 和 content"}}
+
+level=WARN msg=请求体不合格 reason="请求体不是规定的格式：…：json: cannot unmarshal array into Go value of type struct { Messages []chatapi.Message \"json:\\\"messages\\\"\" }"
 ```
 
-这一步累计通过 **5 / 6** 条。
+原文把内部的结构体定义都带出来了，超时的原文里还有本机地址。这些对方用不上，也不该知道，而且换个 Go 版本文字就可能变，别人没法依赖。说明里可以有字段名，它本来就是接口约定的一部分。[10.8](../10-8-task-runner/) 的接口用同一条规则。
 
-### 第 4 步　发送 SSE 事件并设置超时
+`stream.go` 里的 `chat` 已经写好了出错的分支：先记一行日志，再把 `*badRequest` 换成状态码和 JSON，然后 `return`。`go test` 通过后，回到仓库根目录运行 `pnpm lesson test 10.6`，9 条要求中应满足 1 条。
 
-SSE 响应使用 `text/event-stream`，每条事件以空行结束，再调用 `http.Flusher.Flush` 把数据送到客户端。服务器还要设置请求头超时和空闲连接超时。运行后应累计通过 **6 条**判题。
+### 第 2 步：两层中间件
 
-```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step4/main.go" lines="1-78"
+测试直接套在一个很小的处理函数外面，不用经过整个服务：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/chatapi_test.go" region="test-middleware"
 ```
 
-```go file="../../../../lessons/stage-10/10-6-http-server/solution/main.go" lines="1-40"
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestRequestIDReachesHandler (0.00s)
+    chatapi_test.go:66: 响应头是 ""，处理函数看到 ""
+--- FAIL: TestPanicBecomes500 (0.00s)
+panic: 数组越界 [recovered, repanicked]
 ```
 
-```go file="../../../../lessons/stage-10/10-6-http-server/solution/main.go" lines="41-93"
+`middleware.go` 的导入换成：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/middleware.go" lines="3-12"
 ```
 
-## 常见错误
+先写请求 ID。用下面的代码替换 `requestIDKey` 到 `withRequestID` 的部分：
 
-- 响应没有 `text/event-stream`，客户端会把流当成普通文本等待结束。
-- 写完 SSE 数据没有调用 `Flush`，数据留在缓冲区里，客户端看不到第一帧。
-- JSON 解析失败仍返回 200，调用方无法区分请求错误和业务结果。
-- 只在路由里读取请求 ID，其他路由的日志没有统一关联字段。
-- `http.Server` 没有设置超时，慢连接可以长期占用资源。
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/middleware.go" region="request-id"
+```
 
-## 自测题
+- 客户端给的 ID 会原样进响应头和日志，所以只接受短的、没有空白的。随便什么都收，别人就能往日志里塞假内容。
+- `r.WithContext(ctx)` 返回一份带着新 ctx 的浅拷贝，原来的 `r` 不变，所以要把返回的那份传给 `next`。
+- ID 放进 ctx 用的是 10.5 讲的未导出类型做键。
 
-<Quiz type="single" question="SSE 响应发送一帧后还要做什么？" options={['调用 Flush 把缓冲数据发给客户端','关闭整个 HTTP 服务','把 Content-Type 改成 application/json','重新创建一个 ServeMux']} answer={1} explanation="SSE 保持连接，Flush 让已经写入的事件及时离开缓冲区。" />
-<Quiz type="single" question="中间件为什么接收并返回 http.Handler？" options={['为了替代 go.mod','为了包住下一个 Handler 并增加统一行为','为了把所有响应写进数据库','为了让客户端自动重试']} answer={2} explanation="中间件通过包装 Handler 统一处理请求头、日志或鉴权。" />
-<Quiz type="single" question="POST /echo 收到无效 JSON 时适合返回什么？" options={['200，继续返回空对象','301，跳转到健康检查','400，表示请求内容无法解析','500，把客户端错误当成服务故障']} answer={3} explanation="无效 JSON 是客户端请求错误，服务应返回 400 并说明修复方向。" />
-<Quiz type="single" question="ReadHeaderTimeout 主要限制哪一段时间？" options={['SSE 事件之间的业务间隔','编译 Go 程序的时间','客户端解析 JSON 的时间','读取请求头的最长时间']} answer={4} explanation="它限制服务器读取请求头的时间，能减少慢速连接长期占用资源。" />
-<Quiz type="single" question="为什么 SSE 事件通常以两个换行结束？" options={['两个换行会自动关闭 TCP','空行表示一条事件的边界','浏览器只接受两个 JSON 对象','它能替代 Flush 调用']} answer={2} explanation="SSE 使用空行分隔事件，客户端据此判断一帧已经完成。" />
+再写记录状态码的 `w`，加在后面：
 
-## 练习
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/middleware.go" region="recorder"
+```
 
-在 `workspace/10.6` 完成以下判题要求：
+最后替换 `logAndRecover`：
 
-- `/healthz` 返回 200 和 `{"status":"ok"}`。
-- `NewServer` 配置正数的请求头超时。
-- 请求 ID 中间件回显客户端提供的 `X-Request-ID`。
-- `POST /echo` 返回 JSON 请求体。
-- 无效 JSON 返回 400。
-- `/events` 返回 SSE 类型并发送 `data: connected` 事件。
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step2/middleware.go" region="log"
+```
 
-在仓库根目录判题，随后启动自己的服务。
+- `statusRecorder` 嵌入了原来的 `ResponseWriter`，只改两个方法，其余的照旧。`Unwrap` 少了的话，第 3 步的 `Flush` 会失败，流发完第一片就断。
+- `recover()` 只在 `defer` 的函数里直接调用才有用，返回 `nil` 表示没有 panic。
+- 响应还没开始，就换成 500。已经发出一半，状态码改不了，正常返回的话客户端会以为收完了。`panic(http.ErrAbortHandler)` 是标准库约定的做法：断开连接，不打印堆栈。
+- `log.Info` 写在 `recover` 之后，崩溃的请求也有这一行。
+
+判题应满足 3 条。
+
+### 第 3 步：一片一片发出去
+
+先写一个由测试控制的模型。它就是一个 channel，测试放什么，它就给什么：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/chatapi_test.go" region="script"
+```
+
+测试流式要用 `httptest.NewServer` 起真的服务。`NewRecorder` 只在处理函数返回后才能看，看不出内容是不是及时发的。这里只给一片，不让模型结束，客户端仍然应当收到它：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/chatapi_test.go" region="test-stream"
+```
+
+测试文件的导入换成：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/chatapi_test.go" lines="3-13"
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestChatSendsEachPieceAtOnce (0.00s)
+    chatapi_test.go:108: 读到 "{\"error\":{\"code\":\"not_implemented\",\"message\":\"还没有实现\"}}"（<nil>），期望 "event: delta"
+```
+
+`stream.go` 的导入换成：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/stream.go" lines="3-10"
+```
+
+先写负责格式和发送的部分，放在 `chat` 前面：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/stream.go" region="event-writer"
+```
+
+- `json.Marshal` 会把换行变成 `\n` 两个字符，所以一个事件的 `data` 总是一行，不会被内容里的换行截断。
+- 每次写都做三件事：定期限、写、Flush。期限每次重新算，只在开头定一次的话，流一超过这个时间就断。`httptest.NewRecorder` 不支持写期限，遇到 `ErrNotSupported` 就跳过。
+- `X-Accel-Buffering: no` 是告诉 nginx 别攒着，2.5 讲过。
+
+再写「等下一片」。等的时候有四件事可能发生：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/stream.go" region="next"
+```
+
+- 四种情况放进一个 `select`，哪个先来处理哪个，10.4 的写法。
+- 每次等待都新建一个 `Ticker`，所以心跳按「多久没有新内容」算，内容一直在来就不发。
+- 心跳有两个用处：一是中间的代理看到有数据，不会当成空闲连接关掉；二是写失败能发现客户端没了。
+- `stopping` 现在没有人关闭，第 4 步接上。
+
+最后替换 `chat`，并在它后面加上 `describe`：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/stream.go" region="chat"
+```
+
+```go file="../../../../lessons/stage-10/10-6-http-server/examples/steps/step3/stream.go" region="describe"
+```
+
+- 第一片来之前什么都不发，此时模型出错还能返回 500。第一片之后头已经发出，只能发 `error` 事件，再结束。
+- `chat` 没有自己开 goroutine，也没有加锁。心跳和内容都由它一个人写。两个 goroutine 同时写 `w` 会把两个事件混在一起。
+- 传给模型的是 `r.Context()`。中途 `return` 时处理函数结束，ctx 跟着取消，模型那边的 goroutine 也会退出，不会漏。
+- 模型的错误也只进日志，和第 1 步的规则一样。里面可能有内部地址，客户端只需要知道没有生成完。
+
+`go test -race` 通过，判题应满足 7 条。运行起来看看，另开一个终端发请求：
 
 ```bash
-pnpm lesson test 10.6
 pnpm lesson demo 10.6 --mine
 ```
 
-让服务在当前终端继续运行，另开一个终端请求健康检查与 SSE。
-
 ```bash
-curl http://127.0.0.1:8080/healthz
-curl -N http://127.0.0.1:8080/events
+curl -iN http://127.0.0.1:8080/api/chat -d '{"messages":[{"role":"user","content":"差旅怎么报销？"}]}'
 ```
 
-看到 `data: connected` 后，按 Ctrl+C 断开 SSE 连接。验证结束后，在启动服务的终端也按 Ctrl+C 停止服务。
+```text title="运行输出（节选，每隔 0.3 秒出现一个事件）"
+HTTP/1.1 200 OK
+Cache-Control: no-cache
+Content-Type: text/event-stream
+X-Accel-Buffering: no
+X-Request-Id: 48d242cdad9e62a48c944c854b6ecfeb
+Transfer-Encoding: chunked
+
+event: delta
+data: {"text":"你问的是"}
+
+event: delta
+data: {"text":"「差旅怎么报销？」。"}
+
+event: delta
+data: {"text":"\n\n"}
+```
+
+`-i` 显示响应头，`-N` 让 curl 收到就打印，不要自己攒着。没有写 `Content-Length`，长度事先不知道，`net/http` 就自动用分块传输。
+
+> PowerShell 里引号的规则不一样，`curl` 也可能是别的命令。把那段 JSON 存成 `body.json`，再运行 `curl.exe -iN http://127.0.0.1:8080/api/chat -d '@body.json'`。
+
+中途按 Ctrl+C 停掉 curl，服务那边会打印：
+
+```text title="服务的输出（节选）"
+模型：对方走了，停在第 3 段
+time=… level=WARN msg=没有生成完 request_id=108f602b… reason="context canceled"
+time=… level=INFO msg=处理完一个请求 request_id=108f602b… method=POST path=/api/chat status=200 duration=701.5225ms
+```
+
+两行日志的 `request_id` 相同，查问题时用它把一次请求的记录串起来。
+
+### 第 4 步：限时和有序退出
+
+测试在流进行到一半时让服务停下，流应当收到通知，`Run` 应当正常返回：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/solution/chatapi_test.go" region="test-run"
+```
+
+测试文件的导入加上 `net`。
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestRunTellsStreams (4.00s)
+    chatapi_test.go:140: 流收到 "event: delta\ndata: {\"text\":\"你好\"}\n\n"（context deadline exceeded (Client.Timeout or context cancellation while reading body)），期望有 service_unavailable
+    chatapi_test.go:148: 过了 2 秒，Run 还没有返回
+```
+
+`server.go` 的导入加上 `fmt`。替换 `NewServer`，`health` 不变：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/solution/server.go" region="new-server"
+```
+
+再替换 `Run`：
+
+```go file="../../../../lessons/stage-10/10-6-http-server/solution/server.go" region="run"
+```
+
+- `ReadTimeout` 管住只发一半的请求体。`ReadHeaderTimeout` 单独再设一个更短的：正常的请求头很小，用不了那么久。对话请求最多 64 KB，5 秒够用；以后加上传文件的接口，再单独放宽。
+- `Serve` 会一直不返回，所以放进 goroutine，主流程去等 ctx。`served` 有一个缓冲位，这样没有人接收时那个 goroutine 也能退出。
+- ctx 此时已经取消，直接拿它派生限时，一出生就到期了。10.5 的 `WithoutCancel` 用在这里。
+- `Run` 等的是 `Shutdown` 返回，不是 `Serve` 返回。
+- `main` 里的 `signal.NotifyContext` 返回一个 ctx，收到 Ctrl+C 或者 `SIGTERM` 就取消。容器平台停服务时发的是 `SIGTERM`，过一段时间还没退出就强行结束，所以 `grace` 要比那段时间短。
+- `grace` 又要比 `ReadTimeout` 长。请求体只收到一半，`Shutdown` 也算它没做完，会等它。`main.go` 里 `ReadTimeout` 是 5 秒，`grace` 是 10 秒：这时按 Ctrl+C，服务等到那个请求超时回了 408，再正常退出。没有 `ReadTimeout` 的话，会等满 `grace`，然后以错误退出。
+
+判题应满足全部 9 条。再运行一次，趁回复还没说完，在服务那边按 Ctrl+C，curl 会收到最后一个事件：
+
+<Command step={2} title="看自己代码的效果" command="pnpm lesson demo 10.6 --mine" />
+
+```text title="curl 的输出（节选）"
+event: delta
+data: {"text":"你问的是"}
+
+event: error
+data: {"error":{"code":"service_unavailable","message":"服务正在重启，请稍后重试"}}
+```
+
+服务端随后打印「服务已停止」。用 `pnpm lesson demo` 运行时，这一行可能出现在命令行提示符后面，因为 pnpm 先退出了，服务仍然是正常停止的。
+
+## 常见错误
+
+<Callout type="warning" title="本来是流式的，加了日志中间件之后变成一次全部出来">
+  中间件把 `w` 换成了自己的结构体，`Flush` 被挡住了。给它加上 `Unwrap() http.ResponseWriter`，用 `http.NewResponseController(w).Flush()`，并检查它返回的错误。本机正常、上线后才这样，多半是 nginx 在攒，看 `X-Accel-Buffering` 有没有发。
+</Callout>
+
+<Callout type="warning" title="用户关了页面，模型的账单还在涨">
+  两种原因。传给模型的不是 `r.Context()`，或者请求体没有读完，`net/http` 还没开始看连接断没断。先把请求体读到结尾，再把 `r.Context()` 一路传下去。
+</Callout>
+
+<Callout type="warning" title="回复稍微长一点就断，客户端报 unexpected EOF">
+  设了 `WriteTimeout`。它从收完请求头开始算，不管流是不是还在发。去掉它，改成每次写之前用 `SetWriteDeadline` 延长。
+</Callout>
+
+<Callout type="warning" title="写了 Shutdown，重启时请求还是断了">
+  `ListenAndServe` 在 `Shutdown` 一开始就返回，`main` 跟着返回，进程已经退出。把 `Serve` 放进 goroutine，让主流程等 `Shutdown` 返回。
+</Callout>
+
+<Callout type="warning" title="日志里有 superfluous response.WriteHeader call">
+  状态码写了两次，第二次没有起作用。通常是写完错误响应之后忘了 `return`，代码接着往下执行。日志末尾有文件名和行号。
+</Callout>
+
+<Callout type="warning" title="没有多少流量，连接数却一直涨，重启还总是超时">
+  有客户端只发一半请求就不动了，服务一直等着。`http.Server` 的超时默认都不限时，要设 `ReadTimeout`，它连请求体一起管；只设 `ReadHeaderTimeout` 管不到停在请求体上的。
+</Callout>
+
+## 自测题
+
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="处理函数里写了 `time.Sleep(3 * time.Second)`，这时又来了一个访问别的接口的请求。会怎样？"
+  options={['等 3 秒后才开始处理', '返回 503', '照常处理，两个请求在各自的 goroutine 里', '取决于请求是不是来自同一个用户']}
+  answer={3}
+  explanation="每条连接一个 goroutine，一个在等，不影响另一个。在 Node 里同步地等 3 秒会卡住所有请求，这是最容易带过来的误解。"
+/>
+
+<Quiz
+  type="single"
+  question="注册了 `GET /docs/{id}` 和 `GET /docs/latest`，先后不定。请求 `POST /docs/latest` 得到什么？"
+  options={['405，并带 Allow 头', '404', '由先注册的那个处理', '由 `/docs/latest` 处理，因为它更具体']}
+  answer={1}
+  explanation="路径匹配上了，方法没有匹配的，ServeMux 自动返回 405。路径完全没有匹配的才是 404。具体程度只在方法和路径都匹配时才用来挑选。"
+/>
+
+<Quiz
+  type="single"
+  question="处理函数先 `fmt.Fprint(w, &quot;出错了&quot;)`，再 `w.WriteHeader(500)`。客户端看到的状态码是？"
+  options={['500', '200', '没有状态码，连接断开', '先是 200，随后变成 500']}
+  answer={2}
+  explanation="第一次写内容时，状态码就按 200 发出去了，后面的 WriteHeader 只留下一行 superfluous 日志。要先 WriteHeader，再写内容。"
+/>
+
+<Quiz
+  type="multi"
+  question="结构体是 `{ Limit int }`，标签 `json:&quot;limit&quot;`，用默认设置的 `json.NewDecoder(r.Body).Decode(&req)`。哪些请求体不会返回错误？"
+  options={['`{"limt": 5}`', '`{"limit": "5"}`', '`{}`', '`{"limit": 5} 多余的内容`']}
+  answer={[1, 3, 4]}
+  explanation="不认识的字段被忽略，没有传的字段留着零值，第一个 JSON 值后面的内容根本没有读。只有类型对不上会报错。前三种问题要靠 DisallowUnknownFields、指针和再读一次来发现。"
+/>
+
+<Quiz
+  type="single"
+  question="流式接口每次写完都调用了 `Flush`，本机直接访问正常。套上一个记录状态码的中间件后，内容又变成最后一起出现。最可能是哪里的问题？"
+  options={[
+    '中间件里多调用了一次 `WriteHeader`，头被发了两遍',
+    '中间件执行得太慢，把每次写都拖住了',
+    '`Content-Type` 被中间件改掉了，客户端不按流处理',
+    '中间件换掉的 `w` 没有 `Unwrap`',
+  ]}
+  answer={4}
+  explanation="嵌入接口只带来接口里写着的方法，Flush 不在 http.ResponseWriter 里。ResponseController 沿着 Unwrap 才找得到真正的 w，找不到就返回 feature not supported，没有检查错误就看不见。"
+/>
+
+<Quiz
+  type="single"
+  question="POST 接口没有读 `r.Body`，直接调用模型 30 秒，期间 `select` 里一直在等 `r.Context().Done()`。用户第 5 秒关掉页面，会怎样？"
+  options={['第 5 秒收到取消', '30 秒后才结束，收不到取消', '处理函数立刻被终止', '`r.Context()` 在第一次写响应时就取消']}
+  answer={2}
+  explanation="请求体没有读完，net/http 不会在后台读这条连接，也就发现不了断开。先把请求体读到结尾就能及时收到。goroutine 不能从外面终止，所以也不会被直接打断。"
+/>
+
+<Quiz
+  type="single"
+  question="服务有普通接口，也有持续几分钟的 SSE。写响应的限时怎么设？"
+  options={[
+    '`WriteTimeout` 设 10 分钟，比最长的流还长就行',
+    '`WriteTimeout` 设 10 秒，靠前端断线重连补上后面的',
+    '不靠 `WriteTimeout`，每次写之前延长写期限',
+    '用 `http.TimeoutHandler` 包住 SSE 接口',
+  ]}
+  answer={3}
+  explanation="要限制的是客户端一直不接收，不是流的总长度。10 分钟意味着一个不接收的客户端也能占 10 分钟。TimeoutHandler 会先把响应攒在内存里，流式就没有了。"
+/>
+
+<Quiz
+  type="multi"
+  question="调用 `server.Shutdown(ctx)` 之后，哪些说法正确？"
+  options={['正在处理的请求的 ctx 会马上取消', '`Serve` 会马上返回 `ErrServerClosed`', 'ctx 到期后返回错误，剩下的连接要自己调用 `Close` 断开', '新的连接进不来']}
+  answer={[2, 3, 4]}
+  explanation="Shutdown 的意思是等它们做完，所以不会取消。流不会自己结束，要用 RegisterOnShutdown 登记的函数去通知，否则每次都等满限时。"
+/>
+
+## 练习
+
+在 `workspace/10.6` 里按「动手写」完成四个文件。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
+
+- 请求体不合格时返回 400，超过 MaxBody 时返回 413，用自己的话说明错在哪里，错误原文只进日志
+- 每个响应都带 X-Request-ID：合格的沿用客户端的，否则新生成，处理函数和日志里是同一个
+- 处理函数 panic 时返回 500 并记日志，发到一半才 panic 就断开连接，之后的请求照常
+- 回复一片一片发出：模型给一片，客户端就收到一个 delta，换行不走样，最后是 done
+- 模型出错：还没发出内容时返回 500，发出过就发 error 事件再结束，都不带内部原文
+- 客户端断开，或者连着却一直不收内容，模型都会收到取消，处理函数退出
+- 流可以一直开着：没有新内容时每隔 Heartbeat 发一次心跳，持续得比写期限久也不会断
+- 请求头或请求体收得太慢时断开连接，请求体超时先回 408，正在进行的流不受影响
+- Run 停止时不再接新连接，等进行中的请求完成，通知正在进行的流，超过 grace 就断开并返回错误
+
+<Command step={1} title="开始练习" command="pnpm lesson start 10.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 10.6" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 10.6 --mine" />
+
+<Note>判题在本机随机端口上起真的服务，按 SSE 的规则解析收到的内容，注释里写什么、要不要多发几个响应头都不影响结果。`Config` 里的 `MaxBody`、`Heartbeat` 和三个超时，每条用例会给不同的值，不要写死。请求体不合格的错误码是 `invalid_request`，过大是 `payload_too_large`，收得太慢是 408 和 `request_timeout`。解码器的错误原文要写进 `Config.Logger`，不能出现在响应里。有一条用例还会把 `http.Server` 的 `WriteTimeout` 改成 0.5 秒，每次写之前都延长期限的话，不受它影响。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `statusRecorder` 的 `Unwrap` 删掉，先猜 `curl -N` 会看到什么，再运行 demo 看看。猜的时候留意 `eventWriter.write` 会不会返回错误。
+2. 加一个 `limitConcurrent(n int, next http.Handler) http.Handler` 中间件：同时处理的请求最多 `n` 个，满了就马上返回 503，不排队。用 10.4 的带缓冲 channel 来数。
 
 ## 小结
 
-Handler 处理请求，Server 管理连接和生命周期。中间件负责统一行为，SSE 用 Flush 及时发送事件，超时设置保护服务资源。
+- `http.Handler` 只有一个方法，路由、中间件、整个应用都是它。中间件就是收一个、返回一个。
+- 每条连接一个 goroutine，处理函数可以直接等；共享的变量要加锁，自己开的 goroutine 里 panic 会结束整个进程。
+- 解码 JSON 时限制大小，拒绝不认识的字段，检查尾随内容。读完请求体才能发现客户端断开。
+- 流式响应每次写完都 Flush。包过的 `w` 要有 `Unwrap`。
+- 超时默认都不限时。收请求用 `ReadHeaderTimeout` 和 `ReadTimeout` 限制；有流就不靠 `WriteTimeout`，改成每次写之前延长期限。
+- 停止时等 `Shutdown` 返回，另外通知流，给整个过程一个限时。
 
 ## 延伸阅读
 
-- [Go net/http package](https://pkg.go.dev/net/http)
-- [Go Concurrency Patterns: Context](https://go.dev/blog/context)
-- [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+<ReadingList
+  links={[
+    { title: 'Go 官方文档：net/http 包', href: 'https://pkg.go.dev/net/http' },
+    { title: 'Go 博客：Routing Enhancements for Go 1.22', href: 'https://go.dev/blog/routing-enhancements' },
+    { title: 'Go 官方文档：ResponseController', href: 'https://pkg.go.dev/net/http#ResponseController' },
+    { title: 'Go 博客：Structured Logging with slog', href: 'https://go.dev/blog/slog' },
+    { title: 'Go 官方文档：encoding/json 包', href: 'https://pkg.go.dev/encoding/json' },
+    { title: 'WHATWG：Server-sent events', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html' },
+  ]}
+/>

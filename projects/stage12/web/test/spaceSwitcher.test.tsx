@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ApiError } from '../src/api';
@@ -240,4 +240,90 @@ it('无可读租户时展示空态，不额外发出工作区请求', async () =
   await screen.findByText('暂无可访问的租户。');
   expect(root.listWorkspaces).not.toHaveBeenCalled();
   expect(other.listWorkspaces).not.toHaveBeenCalled();
+});
+
+it('切换很慢时可以取消并留在原空间，晚到的结果不再切换', async () => {
+  const user = userEvent.setup();
+  const { createApiForTenant, onSwitch } = fixture();
+  let signal!: AbortSignal;
+  let finish!: () => void;
+  onSwitch.mockImplementationOnce((_next: unknown, next: AbortSignal) => {
+    signal = next;
+    return new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+  });
+  render(
+    <SpaceSwitcher
+      createApiForTenant={createApiForTenant}
+      workspace={defaultWorkspace}
+      onSwitch={onSwitch}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: '切换空间' }));
+  const target = { name: '切换到 海岬商贸 / 运营中心' };
+  await user.click(await screen.findByRole('button', target));
+  await user.click(screen.getByRole('button', { name: '取消' }));
+  expect(signal.aborted).toBe(true);
+  expect(await screen.findByRole('button', target)).toBeTruthy();
+  finish();
+  await Promise.resolve();
+  expect(screen.getByRole('dialog', { name: '切换空间' })).toBeTruthy();
+
+  await user.click(screen.getByRole('button', target));
+  expect(onSwitch).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('切换时按 Esc 取消，取消创建后重新读取工作区列表', async () => {
+  const user = userEvent.setup();
+  const { createApiForTenant, onSwitch, root, other, createWorkspace } = fixture();
+  createApiForTenant.mockImplementation((tenantId) =>
+    tenantId ? other : { ...root, createWorkspace },
+  );
+  createWorkspace.mockReturnValueOnce(new Promise(() => undefined));
+  render(
+    <SpaceSwitcher
+      createApiForTenant={createApiForTenant}
+      workspace={defaultWorkspace}
+      onSwitch={onSwitch}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: '切换空间' }));
+  await user.click(await screen.findByRole('button', { name: '新建工作区' }));
+  await user.type(screen.getByRole('textbox', { name: '工作区名称' }), created.name);
+  await user.click(screen.getByRole('button', { name: '创建并切换' }));
+  root.listWorkspaces.mockResolvedValue([defaultWorkspace, created]);
+  fireEvent(screen.getByRole('dialog'), new Event('cancel', { cancelable: true }));
+  expect(await screen.findByRole('button', { name: '切换到 晴川商旅 / 华东报销' })).toBeTruthy();
+  expect(onSwitch).not.toHaveBeenCalled();
+});
+
+it('工作区数量已满时说明上限，不提示改名', async () => {
+  const user = userEvent.setup();
+  const { createApiForTenant, onSwitch, root, other, createWorkspace } = fixture();
+  createApiForTenant.mockImplementation((tenantId) =>
+    tenantId ? other : { ...root, createWorkspace },
+  );
+  createWorkspace.mockRejectedValueOnce(
+    new ApiError(409, {
+      code: 'invalid_request',
+      message: '工作区数量已达上限',
+      retryable: false,
+      details: { reason: 'quota_exceeded', resource: 'workspaces', limit: 20 },
+    }),
+  );
+  render(
+    <SpaceSwitcher
+      createApiForTenant={createApiForTenant}
+      workspace={defaultWorkspace}
+      onSwitch={onSwitch}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: '切换空间' }));
+  await user.click(await screen.findByRole('button', { name: '新建工作区' }));
+  await user.type(screen.getByRole('textbox', { name: '工作区名称' }), created.name);
+  await user.click(screen.getByRole('button', { name: '创建并切换' }));
+  expect(await screen.findByText('工作区数量已达上限。')).toBeTruthy();
+  expect(screen.queryByText(/同名工作区/)).toBeNull();
 });

@@ -18,6 +18,13 @@ import { createUpstream } from './upstream.ts';
 /** 单条消息的上限（规格第 4 节）。OWASP 建议 64 KB 以内；超过时 ws 以 1009 断开 */
 const MAX_MESSAGE_BYTES = 64 * 1024;
 
+/** 从连上到收完请求头、收完整个请求的时间，每 5 秒检查一次。只连不发、发得极慢的连接靠它断开 */
+const HTTP_TIMEOUTS = {
+  headersTimeout: 10_000,
+  requestTimeout: 30_000,
+  connectionsCheckingInterval: 5_000,
+};
+
 export interface Gateway {
   server: Server;
   close(): Promise<void>;
@@ -77,7 +84,15 @@ export function createGateway(config: Config, log: Logger): Gateway {
   // region 握手与连接
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
   const handle = createHttpHandler({ apiKeys, tickets, upstream, hubs: sessionHubs, metrics, log });
-  const server = createServer((req, res) => void handle(req, res));
+  const server = createServer(HTTP_TIMEOUTS, (req, res) => {
+    // 没人接住的拒绝会让进程退出，一个请求出错不能断开所有人
+    handle(req, res).catch((error: unknown) => {
+      log.error({ err: (error as Error).message }, '处理请求出错');
+      res.destroy();
+    });
+  });
+  // WebSocket 连接之外，给换票据、健康检查这些短请求留同样多的名额；超过的连接一建立就关掉
+  server.maxConnections = config.maxConnections * 2;
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
@@ -86,6 +101,7 @@ export function createGateway(config: Config, log: Logger): Gateway {
       tickets,
       apiKeys,
       closing: () => closing,
+      full: () => connections.size >= config.maxConnections,
     })
       .then((result) => {
         if (!result.ok) return rejectUpgrade(socket, result.status, result.code, result.message);
@@ -94,6 +110,7 @@ export function createGateway(config: Config, log: Logger): Gateway {
             feeds,
             hubs: sessionHubs,
             maxSubscriptions: config.maxSubscriptions,
+            maxMessagesPerSecond: config.maxMessagesPerSecond,
             maxBufferedBytes: config.maxBufferedBytes,
             slowClientTimeoutMs: config.slowClientTimeoutMs,
             closeTimeoutMs: config.closeTimeoutMs,

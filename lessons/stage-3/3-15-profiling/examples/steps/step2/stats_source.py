@@ -2,7 +2,9 @@ import asyncio
 import json
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from random import Random
 
 from session_data import ChatSession, decode_cursor
 
@@ -67,3 +69,25 @@ def make_source(size: int) -> StatsSource:
             if i % 4:
                 source.labels[session_id] = "项目" if i % 2 else "资料"
     return source
+
+
+@dataclass(frozen=True)
+class Sample:
+    source: StatsSource
+    size: int
+    requests: int
+
+
+def make_sample(seed: int) -> Sample:
+    """按种子造一份样本：页大小、请求次数、哪些会话有标签都由种子决定，同一个种子每次都一样。"""
+    rng = Random(seed)
+    size = 60 + int(rng.random() * 40)
+    requests = 3 + int(rng.random() * 4)
+    source = make_source(size)
+    coverage = 0.5 + rng.random() * 0.4
+    for i in range(size):
+        session_id = f"ses_alice_{i:04}"
+        source.labels.pop(session_id, None)
+        if rng.random() < coverage:
+            source.labels[session_id] = "项目" if i % 2 else "资料"
+    return Sample(source, size, requests)

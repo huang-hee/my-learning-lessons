@@ -3,7 +3,7 @@ from typing import Annotated
 from pydantic import Field
 
 from agent_core.tools.arithmetic import evaluate
-from agent_core.tools.base import Tool, ToolArguments, ToolContext
+from agent_core.tools.base import Tool, ToolArguments, ToolContext, ToolOutput
 
 
 class CalculatorArguments(ToolArguments):
@@ -27,8 +27,8 @@ class Calculator(Tool[CalculatorArguments]):
     description = "计算只含数字、小数点、+ - * /、括号的四则运算表达式"
     arguments = CalculatorArguments
 
-    async def run(self, args: CalculatorArguments, context: ToolContext) -> dict[str, object]:
+    async def run(self, args: CalculatorArguments, context: ToolContext) -> ToolOutput:
         value = evaluate(args.expression)
         # JavaScript 只有一种数字，3 就是 3；Python 的 1+2 算出来是 3.0，json.dumps 会写成 3.0。
         # 整数值按 int 输出，交给模型和写进 tool 消息的文本才和规格的示例 {"value":3} 一样
-        return {"value": int(value) if value.is_integer() else value}
+        return ToolOutput({"value": int(value) if value.is_integer() else value})

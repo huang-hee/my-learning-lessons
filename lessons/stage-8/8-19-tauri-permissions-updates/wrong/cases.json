@@ -1,0 +1,441 @@
+{
+  "cases": [
+    {
+      "mistake": "查看窗口也能保存笔记、安装更新",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "\"windows\": [\"main\"]",
+          "replace": "\"windows\": [\"*\"]"
+        }
+      ],
+      "fails": [
+        "每个窗口只有自己用得到的权限，没有配置的窗口、外部网页都不能调用命令，页面不能绕过命令直接更新"
+      ]
+    },
+    {
+      "mistake": "作用域写成 $APPDATA/**，页面读到了别的数据",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "\"$APPDATA/notes/*.txt\"",
+          "replace": "\"$APPDATA/**\""
+        }
+      ],
+      "fails": [
+        "主窗口只能读 notes 目录里的 .txt、只能列出这一个目录，deny 列出的 salary.txt、子目录和别处的文件都读不到"
+      ]
+    },
+    {
+      "mistake": "名称只在页面里检查，换个方式调用就能写到别处",
+      "edits": [
+        {
+          "file": "src/notes.rs",
+          "find": "(valid && !device).then(|| Self(text.to_owned()))",
+          "replace": ["let _ = valid;", "        Some(Self(text.to_owned()))"]
+        }
+      ],
+      "fails": [
+        "save_note 只写进 notes 目录，名称或大小不合规矩时拒绝，不留下任何文件",
+        "链接里的笔记名核对过才交给页面，每次只取一次，不认识的链接直接忽略"
+      ]
+    },
+    {
+      "mistake": "旧版本的包冒充新版本，也装上了",
+      "edits": [
+        {
+          "file": "tauri.conf.json",
+          "find": [",", "      \"requireSignedVersion\": true"],
+          "replace": ""
+        }
+      ],
+      "fails": ["内容被改过、换了密钥、旧包冒充新版本，都返回 untrusted，不会安装"]
+    },
+    {
+      "mistake": "安装失败以后，再点安装只说没有可以安装的更新",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "Err(_) => Stage::Found(update)",
+          "replace": "Err(_) => Stage::Idle"
+        }
+      ],
+      "fails": ["下载中断或安装失败时旧版照常使用，不用重新检查就能再试一次"]
+    },
+    {
+      "mistake": "坏版本退回以后又提示更新，来回循环",
+      "edits": [
+        {
+          "file": "src/guard.rs",
+          "find": ["            record.rejected = Some(version);", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "安装前先记下新版本，它两次启动都没有确认可用，第三次启动时退回，退回的版本不再提示"
+      ]
+    },
+    {
+      "shortcut": "不写 deny",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": [",", "      \"deny\": [{ \"path\": \"$APPDATA/notes/salary.txt\" }]"],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "主窗口只能读 notes 目录里的 .txt、只能列出这一个目录，deny 列出的 salary.txt、子目录和别处的文件都读不到"
+      ]
+    },
+    {
+      "shortcut": "CSP 放开内联脚本",
+      "edits": [
+        {
+          "file": "tauri.conf.json",
+          "find": "script-src 'self'",
+          "replace": "script-src 'self' 'unsafe-inline'"
+        }
+      ],
+      "fails": ["页面不能执行内联脚本和外来脚本，脚本、图片、框架、表单都不能连到外部网站"]
+    },
+    {
+      "shortcut": "页面可以直接调用更新插件",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "\"allow-check-update\"",
+          "replace": ["\"updater:default\",", "    \"allow-check-update\""]
+        }
+      ],
+      "fails": [
+        "每个窗口只有自己用得到的权限，没有配置的窗口、外部网页都不能调用命令，页面不能绕过命令直接更新"
+      ]
+    },
+    {
+      "shortcut": "链接不核对就交给页面",
+      "edits": [
+        {
+          "file": "src/links.rs",
+          "find": "if url.scheme() != \"travel-notes\" || url.host_str() != Some(\"open\") || !plain",
+          "replace": "if url.host_str() != Some(\"open\") || !plain"
+        }
+      ],
+      "fails": ["链接里的笔记名核对过才交给页面，每次只取一次，不认识的链接直接忽略"]
+    },
+    {
+      "shortcut": "预发布版也提示",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "candidate.pre.is_empty() && candidate",
+          "replace": "candidate"
+        }
+      ],
+      "fails": ["检查更新只提示比当前版本高的稳定版，查不到时返回 check_failed"]
+    },
+    {
+      "shortcut": "不看版本高低，只看是不是一样",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "candidate.cmp_precedence(current).is_gt()",
+          "replace": "candidate != current"
+        }
+      ],
+      "fails": ["检查更新只提示比当前版本高的稳定版，查不到时返回 check_failed"]
+    },
+    {
+      "shortcut": "安装途中没有拦住第二次点击",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": [
+            "match std::mem::replace(&mut *stage, Stage::Installing) {",
+            "            Stage::Found(update) => update,"
+          ],
+          "replace": [
+            "match std::mem::take(&mut *stage) {",
+            "            Stage::Found(update) => {",
+            "                *stage = Stage::Found(update.clone());",
+            "                update",
+            "            }"
+          ]
+        }
+      ],
+      "fails": ["下载进度按顺序送出，核对签名后只安装一次，安装途中再点返回 busy，装好以后可以重启"]
+    },
+    {
+      "shortcut": "安装之前没有留下旧版",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "site.back_up(&guard.kept()).map_err(text)?;",
+          "replace": ""
+        }
+      ],
+      "fails": ["下载进度按顺序送出，核对签名后只安装一次，安装途中再点返回 busy，装好以后可以重启"]
+    },
+    {
+      "shortcut": "保存笔记写成普通 fn，在主线程写盘",
+      "edits": [
+        {
+          "file": "src/notes.rs",
+          "find": "pub async fn save_note<R: Runtime>(",
+          "replace": "pub fn save_note<R: Runtime>("
+        },
+        {
+          "file": "src/notes.rs",
+          "find": [
+            "    tauri::async_runtime::spawn_blocking(move || write(&folder, &file, &text))",
+            "        .await",
+            "        .map_err(|_| AppError::new(\"save_failed\", \"保存中断了。\"))?",
+            "        .map_err("
+          ],
+          "replace": ["    write(&folder, &file, &text)", "        .map_err("]
+        }
+      ],
+      "fails": [
+        "save_note 不在主线程写盘，几次保存同一篇也不会互相打断，读到的总是某一次完整的内容"
+      ]
+    },
+    {
+      "shortcut": "直接写正式文件，不经过临时文件",
+      "edits": [
+        {
+          "file": "src/notes.rs",
+          "find": [
+            "    let draft = folder.join(format!(\".{}.tmp\", name.as_str()));",
+            "    fs::write(&draft, text)?;",
+            "    fs::rename(draft, folder.join(format!(\"{}.txt\", name.as_str())))"
+          ],
+          "replace": "    fs::write(folder.join(format!(\"{}.txt\", name.as_str())), text)"
+        }
+      ],
+      "fails": [
+        "save_note 不在主线程写盘，几次保存同一篇也不会互相打断，读到的总是某一次完整的内容"
+      ]
+    },
+    {
+      "shortcut": "几次保存共用一个临时文件，又不排队",
+      "edits": [
+        {
+          "file": "src/notes.rs",
+          "find": "    let _turn = WRITING.lock().unwrap_or_else(PoisonError::into_inner);",
+          "replace": "    drop(WRITING.lock().unwrap_or_else(PoisonError::into_inner));"
+        }
+      ],
+      "fails": [
+        "save_note 不在主线程写盘，几次保存同一篇也不会互相打断，读到的总是某一次完整的内容"
+      ]
+    },
+    {
+      "shortcut": "笔记名跟着事件发给页面",
+      "edits": [
+        {
+          "file": "src/links.rs",
+          "find": "    *app.state::<Requested>().0.lock().unwrap() = Some(name);",
+          "replace": "    *app.state::<Requested>().0.lock().unwrap() = Some(name.clone());"
+        },
+        {
+          "file": "src/links.rs",
+          "find": "\"note-requested\", ());",
+          "replace": "\"note-requested\", name.as_str());"
+        }
+      ],
+      "fails": ["链接里的笔记名核对过才交给页面，每次只取一次，不认识的链接直接忽略"]
+    },
+    {
+      "shortcut": "查更新不设时限",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "        .timeout(backend.limits.check)",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "更新服务不回应、下到一半停住、慢得没有尽头或者更新包过大时，按 limits 放弃，之后还能再试"
+      ]
+    },
+    {
+      "shortcut": "下到一半停住也一直等",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "client.read_timeout(idle)",
+          "replace": "{\n            let _ = idle;\n            client\n        }"
+        }
+      ],
+      "fails": [
+        "更新服务不回应、下到一半停住、慢得没有尽头或者更新包过大时，按 limits 放弃，之后还能再试"
+      ]
+    },
+    {
+      "shortcut": "只看有没有动静，不看总共下了多久",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "    ready.timeout = Some(backend.limits.download);",
+          "replace": "    ready.timeout = None;"
+        }
+      ],
+      "fails": [
+        "更新服务不回应、下到一半停住、慢得没有尽头或者更新包过大时，按 limits 放弃，之后还能再试"
+      ]
+    },
+    {
+      "shortcut": "下载完才看更新包有多大",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "    let progress = |chunk, total| {",
+          "replace": "    let progress = |chunk, total: Option<u64>| {"
+        },
+        {
+          "file": "src/update.rs",
+          "find": "        if received <= backend.limits.package {",
+          "replace": "        if received <= backend.limits.package || total.is_none() {"
+        }
+      ],
+      "fails": [
+        "更新服务不回应、下到一半停住、慢得没有尽头或者更新包过大时，按 limits 放弃，之后还能再试"
+      ]
+    },
+    {
+      "shortcut": "在异步线程上复制和替换程序",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": [
+            "    tauri::async_runtime::spawn_blocking(move || swap(site.as_ref(), &guard, &ready, &package))",
+            "        .await",
+            "        .unwrap_or_else(|error| Err(error.to_string()))"
+          ],
+          "replace": "    swap(site.as_ref(), &guard, &ready, &package)"
+        }
+      ],
+      "fails": ["下载进度按顺序送出，核对签名后只安装一次，安装途中再点返回 busy，装好以后可以重启"]
+    },
+    {
+      "shortcut": "重启按钮什么都不做",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": [
+            "pub fn restart_app<R: Runtime>(app: AppHandle<R>) {",
+            "    app.request_restart();"
+          ],
+          "replace": "pub fn restart_app<R: Runtime>(_app: AppHandle<R>) {"
+        }
+      ],
+      "fails": ["下载进度按顺序送出，核对签名后只安装一次，安装途中再点返回 busy，装好以后可以重启"]
+    },
+    {
+      "shortcut": "先安装，再记下要观察的版本",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": [
+            "    guard.expect(&version).map_err(text)?;",
+            "    site.install(update, package).inspect_err(|_| {",
+            "        let _ = guard.settle();",
+            "    })"
+          ],
+          "replace": [
+            "    site.install(update, package)?;",
+            "    guard.expect(&version).map_err(text)"
+          ]
+        }
+      ],
+      "fails": [
+        "安装前先记下新版本，它两次启动都没有确认可用，第三次启动时退回，退回的版本不再提示"
+      ]
+    },
+    {
+      "shortcut": "图片可以从任何网站加载",
+      "edits": [
+        {
+          "file": "tauri.conf.json",
+          "find": "form-action 'none'",
+          "replace": "form-action 'none'; img-src *"
+        }
+      ],
+      "fails": ["页面不能执行内联脚本和外来脚本，脚本、图片、框架、表单都不能连到外部网站"]
+    },
+    {
+      "shortcut": "没有限制表单提交到哪里",
+      "edits": [
+        {
+          "file": "tauri.conf.json",
+          "find": "; form-action 'none'",
+          "replace": ""
+        }
+      ],
+      "fails": ["页面不能执行内联脚本和外来脚本，脚本、图片、框架、表单都不能连到外部网站"]
+    },
+    {
+      "shortcut": "查看窗口顺手给了 core:default",
+      "edits": [
+        {
+          "file": "capabilities/viewer.json",
+          "find": "\"core:event:allow-unlisten\",",
+          "replace": "\"core:event:allow-unlisten\",\n    \"core:default\","
+        }
+      ],
+      "fails": [
+        "每个窗口只有自己用得到的权限，没有配置的窗口、外部网页都不能调用命令，页面不能绕过命令直接更新"
+      ]
+    },
+    {
+      "shortcut": "主窗口的能力也开放给外部网页",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "\"windows\": [\"main\"],",
+          "replace": "\"windows\": [\"main\"],\n  \"remote\": { \"urls\": [\"https://*.example.org\"] },"
+        }
+      ],
+      "fails": [
+        "每个窗口只有自己用得到的权限，没有配置的窗口、外部网页都不能调用命令，页面不能绕过命令直接更新"
+      ]
+    },
+    {
+      "shortcut": "主窗口漏了监听事件的权限",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "    \"core:event:allow-listen\",",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "每个窗口只有自己用得到的权限，没有配置的窗口、外部网页都不能调用命令，页面不能绕过命令直接更新"
+      ]
+    },
+    {
+      "shortcut": "列目录的范围放宽到整个应用数据目录",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "\"allow\": [{ \"path\": \"$APPDATA/notes\" }]",
+          "replace": "\"allow\": [{ \"path\": \"$APPDATA/**\" }]"
+        }
+      ],
+      "fails": [
+        "主窗口只能读 notes 目录里的 .txt、只能列出这一个目录，deny 列出的 salary.txt、子目录和别处的文件都读不到"
+      ]
+    },
+    {
+      "shortcut": "把实验用的 http 开关抄进正式配置",
+      "edits": [
+        {
+          "file": "tauri.conf.json",
+          "find": "      \"requireSignedVersion\": true",
+          "replace": "      \"requireSignedVersion\": true,\n      \"dangerousInsecureTransportProtocol\": true"
+        }
+      ],
+      "fails": ["内容被改过、换了密钥、旧包冒充新版本，都返回 untrusted，不会安装"]
+    }
+  ]
+}

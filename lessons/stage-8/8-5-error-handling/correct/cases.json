@@ -1,0 +1,180 @@
+{
+  "cases": [
+    {
+      "title": "解析抽成公共函数，错误用组合方法转换，按字节读文件",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "pub fn parse_nights(text: &str) -> Result<u32, InputError> {",
+          "replace": [
+            "fn number(text: &str, wrap: fn(std::num::ParseIntError) -> InputError) -> Result<u32, InputError> {",
+            "    match text.parse() {",
+            "        Ok(value) => Ok(value),",
+            "        Err(error) => Err(wrap(error)),",
+            "    }",
+            "}",
+            "",
+            "pub fn parse_nights(text: &str) -> Result<u32, InputError> {"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    let nights = text.parse::<u32>().map_err(InputError::NightsNumber)?;",
+            "    if !(1..=365).contains(&nights) {",
+            "        return Err(InputError::NightsRange);",
+            "    }",
+            "    Ok(nights)"
+          ],
+          "replace": [
+            "    number(text, InputError::NightsNumber).and_then(|nights| match nights {",
+            "        1..=365 => Ok(nights),",
+            "        _ => Err(InputError::NightsRange),",
+            "    })"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    let amount = text.parse::<u32>().map_err(InputError::AmountNumber)?;",
+            "    if amount > 1_000_000 {",
+            "        return Err(InputError::AmountRange);"
+          ],
+          "replace": [
+            "    match number(text, InputError::AmountNumber)? {",
+            "        amount @ ..=1_000_000 => Ok(amount),",
+            "        _ => Err(InputError::AmountRange),"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": ["    Ok(amount)", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "pub fn check(",
+            "    root: &Path,",
+            "    policy: &str,",
+            "    nights: &str,",
+            "    amount: &str,",
+            ") -> Result<CheckOutcome, CheckError> {",
+            "    let filename = match policy {",
+            "        \"travel/expense-policy@v1\" => \"v1.txt\",",
+            "        \"travel/expense-policy@v2\" => \"v2.txt\",",
+            "        _ => return Err(InputError::UnknownPolicy.into()),",
+            "    };",
+            "    let nights = parse_nights(nights)?;",
+            "    let amount = parse_amount(amount)?;",
+            "    let path = root.join(\"travel/expense-policy\").join(filename);",
+            "    let rate = read_rate(path)?;",
+            "    let limit = nights * rate;",
+            "    Ok(CheckOutcome {",
+            "        limit,",
+            "        eligible: amount <= limit,",
+            "    })"
+          ],
+          "replace": [
+            "pub fn check(root: &Path, policy: &str, nights: &str, amount: &str) -> Result<CheckOutcome, CheckError> {",
+            "    let version = policy",
+            "        .strip_prefix(\"travel/expense-policy@\")",
+            "        .filter(|version| matches!(*version, \"v1\" | \"v2\"))",
+            "        .ok_or(CheckError::Input(InputError::UnknownPolicy))?;",
+            "    let (nights, amount) = parse_nights(nights)",
+            "        .and_then(|nights| Ok((nights, parse_amount(amount)?)))",
+            "        .map_err(CheckError::Input)?;",
+            "    let mut path = PathBuf::from(root);",
+            "    path.push(\"travel\");",
+            "    path.push(\"expense-policy\");",
+            "    path.push(format!(\"{version}.txt\"));",
+            "    let limit = read_rate(&path).map_err(CheckError::Policy)? * nights;",
+            "    Ok(CheckOutcome { limit, eligible: limit >= amount })"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "fn read_rate(path: PathBuf) -> Result<u32, PolicyError> {",
+            "    let text = fs::read_to_string(&path).map_err(|source| PolicyError::Read { path, source })?;",
+            "    let rate = text",
+            "        .trim()",
+            "        .parse::<u32>()",
+            "        .map_err(PolicyError::RateNumber)?;",
+            "    if !(1..=100_000).contains(&rate) {",
+            "        return Err(PolicyError::RateRange);"
+          ],
+          "replace": [
+            "fn read_rate(path: &Path) -> Result<u32, PolicyError> {",
+            "    let bytes = fs::read(path).map_err(|source| PolicyError::Read { path: path.to_path_buf(), source })?;",
+            "    let text = String::from_utf8(bytes).map_err(|error| PolicyError::Read {",
+            "        path: path.to_owned(),",
+            "        source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),",
+            "    })?;",
+            "    match text.trim().parse::<u32>() {",
+            "        Ok(rate @ 1..=100_000) => Ok(rate),",
+            "        Ok(_) => Err(PolicyError::RateRange),",
+            "        Err(error) => Err(PolicyError::RateNumber(error)),"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": ["    Ok(rate)", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main.rs",
+          "find": [
+            "    match check(root, policy, nights, amount) {",
+            "        Ok(outcome) => {",
+            "            let verdict = if outcome.eligible {",
+            "                \"可报销\"",
+            "            } else {",
+            "                \"超出上限\"",
+            "            };",
+            "            println!(\"制度={policy} 上限={} 结果={verdict}\", outcome.limit);",
+            "            ExitCode::SUCCESS",
+            "        }",
+            "        Err(CheckError::Input(error)) => {",
+            "            eprintln!(\"输入错误：{error}\");",
+            "            ExitCode::from(2)",
+            "        }",
+            "        Err(CheckError::Policy(error)) => {",
+            "            eprintln!(\"系统错误：{error}\");",
+            "            if let Some(cause) = error.source() {",
+            "                eprintln!(\"原因：{cause}\");",
+            "            }",
+            "            ExitCode::from(1)",
+            "        }",
+            "    }",
+            "}"
+          ],
+          "replace": [
+            "    let outcome = match check(root, policy, nights, amount) {",
+            "        Ok(outcome) => outcome,",
+            "        Err(error) => return fail(&error),",
+            "    };",
+            "    print!(\"结果={} \", if outcome.eligible { \"可报销\" } else { \"超出上限\" });",
+            "    println!(\"制度={policy}\\t上限={}\", outcome.limit);",
+            "    ExitCode::SUCCESS",
+            "}",
+            "",
+            "fn fail(error: &CheckError) -> ExitCode {",
+            "    let (title, code) = match error {",
+            "        CheckError::Input(_) => (\"输入错误\", 2),",
+            "        CheckError::Policy(_) => (\"系统错误\", 1),",
+            "    };",
+            "    eprintln!(\"{title}（{error}）\");",
+            "    let mut cause = error.source();",
+            "    while let Some(inner) = cause {",
+            "        eprintln!(\"  原因：{inner}\");",
+            "        cause = inner.source();",
+            "    }",
+            "    ExitCode::from(code)",
+            "}"
+          ]
+        }
+      ]
+    }
+  ]
+}

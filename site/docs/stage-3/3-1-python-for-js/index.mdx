@@ -4,7 +4,7 @@ language: python
 goals:
   - 说清 Python 的赋值只是给对象多起一个名字，判断浅拷贝、深拷贝之后改动会不会传回原对象，写出不共享状态的默认参数
   - 判断一个值在 Python 里是真是假，写出不把 0 和空字符串当成「没有」的判断，说清 or 和 JS 的 ?? 差在哪
-  - 认出 KeyError 的原因，用 get 取不一定存在的键
+  - 认出 KeyError、IndexError 的原因，用 get 或 try/except 处理取不到的值
   - 说清 /、//、%、round 和 JS 对应写法的差别，用整数运算写出 .5 进位的百分比
   - 用 sorted 的 key 写出多条件排序，说清 list.sort() 为什么返回 None
 prerequisites:
@@ -73,6 +73,11 @@ uv run python demo.py starter
 | `` `${a}` `` | `f"{a}"` |
 | `c ? a : b` | `a if c else b` |
 | `for (const x of xs)` | `for x in xs:` |
+| `for (const [i, x] of xs.entries())` | `for i, x in enumerate(xs):` |
+| `for (const [k, v] of Object.entries(o))` | `for k, v in d.items():` |
+| 按下标同时走两个数组 | `for a, b in zip(xs, ys, strict=True):` |
+| `try {} catch (e) {} finally {}` | `try:`、`except E as e:`、`else:`、`finally:` |
+| `throw new Error('…')` | `raise ValueError("…")` |
 | `xs.map(f).filter(g)` | `[f(x) for x in xs if g(x)]` |
 | `arr.slice(0, 2)` | `xs[:2]` |
 | `import x from './x.js'` | `import x`、`from x import y` |
@@ -87,6 +92,98 @@ uv run python demo.py starter
 - `import` 怎样找到模块，后面 3.2 会讲。
 
 解构也有对应的写法：`a, b = pair` 对应 `[a, b] = pair`，`first, *rest = items` 对应 `[first, ...rest] = items`，`{**a, **b}` 和 `[*a, *b]` 对应对象和数组的展开。
+
+### 遍历：enumerate、items 和 zip
+
+`for` 只有「逐个取元素」这一种，相当于 `for…of`。要下标、要键值对、要同时走两个列表，都是换一个被遍历的对象，再用解构接住：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/loops.py" region="loops"
+```
+
+```text title="运行输出"
+1 search
+2 calc
+3 fetch
+直接遍历字典拿到的是键： ['search', 'calc']
+search 最多 5 次
+calc 最多 2 次
+```
+
+直接遍历字典拿到的是键，键值都要就写 `.items()`。不用写 `for i in range(len(xs))` 再 `xs[i]`，要下标时用 `enumerate`。
+
+JavaScript 没有内置的 `zip`。Python 的 `zip` 有个坑：两边不一样长时，多出来的元素被悄悄丢掉。两边本来就该一样长（调用和结果、输入和输出）时写上 `strict=True`，不一样长就报错：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/loops.py" region="zip"
+```
+
+```text title="运行输出"
+zip： [('查天气', '晴'), ('查汇率', '7.1')]
+strict=True：ValueError zip() argument 2 is shorter than argument 1
+```
+
+`enumerate`、`zip` 和 `map`、`filter` 返回的不是列表，是只能遍历一次的迭代器：第二次遍历得到空的，也不报错。要反复用，先 `list(...)` 存下来。原因在 3.4 讲。
+
+### try/except：按类型接，多一个 else
+
+JavaScript 只有一个 `catch`，进去以后再用 `instanceof` 分辨是哪种错误。Python 直接在 `except` 后面写类型，从上往下找第一个对得上的；一个都对不上，异常继续往外抛：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/errors.py" region="errors"
+```
+
+```text title="运行输出"
+read_limit({'limit': '5'})
+  else：没有出错
+  finally：不管怎样都执行
+  返回 5
+read_limit({})
+  except KeyError：没写 limit，用默认值
+  finally：不管怎样都执行
+  返回 10
+read_limit({'limit': '五'})
+  except ValueError： invalid literal for int() with base 10: '五'
+  finally：不管怎样都执行
+  外面接到 RuntimeError： limit 要写整数
+```
+
+- 几种类型一起接写成元组：`except (TypeError, ValueError) as error:`。`error` 只在这个 `except` 块里能用。
+- `else` 是 JavaScript 没有的：`try` 里没出错才执行。它让 `try` 里只留可能出错的那一步。
+- `finally` 和 JavaScript 一样，出不出错都执行。
+- `raise RuntimeError(...) from error` 对应 `throw new Error(…, { cause: error })`。
+
+`int("五")` 抛出 `ValueError`，不像 `Number('五')` 得到 `NaN`。Python 的转换、取值大多这样：做不到就抛异常，不返回一个特殊值。异常该接在哪一层、怎样记日志，3.7 细讲。
+
+### match：按消息的样子分支
+
+`match` 长得像 `switch`，能做的更多：`case` 后面写的是「值长什么样」，对上了还能顺手把里面的部分取出来。Agent 的消息带 `type` 字段，正好这样分：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/match_message.py" region="match"
+```
+
+```text title="运行输出"
+文本：你好
+空文本
+调用 weather，城市是 杭州
+调用 now
+结束：stopped
+不认识的消息
+```
+
+- 从上往下找第一个对得上的 `case`，执行完就结束，不用写 `break`，也不会落到下一个。所以具体的写在前面：`text` 是空字符串的那条要排在 `str(text)` 前面。
+- 写字典时只要求列出的键对得上，多出来的键（`seq`、`unit`）不影响。
+- 小写的名字（`name`、`city`）是取值，不是比较。`str(text)` 要求是字符串，所以最后一条的 `42` 没有对上。
+- `case _` 相当于 `default`。一个都没对上又没写 `case _` 时，什么都不执行，也不报错。
+
+最容易错的是把常量写进 `case`。单独一个名字永远是取值，什么都能对上：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/match_message.py" region="capture"
+```
+
+```text title="运行输出"
+SyntaxError： name capture 'STOPPED' makes remaining patterns unreachable
+匹配上了，STOPPED 变成了 'done'
+```
+
+后面还有 `case` 时，Python 在编译时就报错；它是最后一个时不报错，`"done"` 也走进了「停止」这一支，`STOPPED` 还被改掉了。要和常量比较，写字面量 `case "stopped":`，或者写带点的名字，如枚举成员 `case Status.STOPPED:`。只有两三种情况时，用 `if`、`elif`（对应 `else if`）更直接。
 
 ### 作用域：if、for 不新建局部作用域
 
@@ -156,7 +253,7 @@ Python 里每个值都是对象，变量只是指向对象的名字。`same = de
 
 所以 `[1, 2] == [1, 2]` 在 Python 里是 `True`。`is` 主要用来和 `None` 比较：`None` 全程只有一个对象，写成 `x is None`。
 
-数字、字符串、元组（`tuple`，写成 `(1, 2)`，创建后不能改）是不可变的。对它们来说共用没有危险：`count += 1` 不是改了原来的数字，而是让 `count` 指向一个新数字。会出事的是列表、字典、集合这些可变对象。
+数字、字符串、元组（`tuple`，写成 `(1, 2)`，创建后不能增删、替换里面的元素）是不可变的。对它们来说共用没有危险：`count += 1` 不是改了原来的数字，而是让 `count` 指向一个新数字。会出事的是列表、字典、集合这些可变对象。
 
 ### 默认参数只求值一次
 
@@ -252,6 +349,65 @@ message.get('role', 'tool')： tool
 message['role']：KeyError 'role'
 ```
 
+### 写法一样，意思不同
+
+下面几种写法在两边都合法，结果却不一样。先看 Python：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/traps.py" region="in"
+```
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/traps.py" region="index"
+```
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/traps.py" region="types"
+```
+
+```text title="Python 输出"
+'user' in roles： True   0 in roles： False
+'role' in {'role': 'user'}： True
+roles[-1]： assistant   roles[1:99]： ['assistant']
+roles[2]：IndexError list index out of range
+'共 ' + 3：TypeError can only concatenate str (not "int") to str
+'3' == 3： False   1 == 1.0： True   1 == True： True
+{1: 'a', True: 'b'}： {1: 'b'}
+```
+
+```js file="../../../../lessons/stage-3/3-1-python-for-js/examples/traps.mjs" region="all"
+```
+
+```text title="JavaScript 输出"
+'user' in roles： false   0 in roles： true
+roles[2]： undefined   roles.at(-1)： assistant
+'共 ' + 3： 共 3   '3' == 3： true
+Map 的键 1 和 true： 2 个
+边遍历边删 Map 的键： [ 'b' ]
+```
+
+- **`in`**：Python 对列表问的是「有没有这个元素」，对应 `includes`；JavaScript 问的是「有没有这个下标」。对字典，两边都是问有没有这个键，只是 JavaScript 还会查原型链：`'toString' in {}` 是 `true`，Python 的字典没有这回事。
+- **下标越界**：取单个元素越界抛出 `IndexError`，不会得到 `undefined`；切片越界不报错，能取多少取多少。负数下标从末尾数，对应 `at(-1)`。
+- **不自动转换类型**：字符串加数字直接报 `TypeError`，要写 `f"共 {count} 条"` 或 `str(count)`；`"3" == 3` 是 `False`。
+- **`True` 就是 1**：`bool` 是 `int` 的一种，`True == 1`，两者当字典的键时是同一个键。判断一个值是不是整数时，`isinstance(True, int)` 也是 `True`。
+
+再看两处和「共用对象」「遍历」有关的：
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/traps.py" region="repeat"
+```
+
+```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/traps.py" region="mutate"
+```
+
+```text title="Python 输出"
+[[]] * 3 之后改第一行： [['x'], ['x'], ['x']]
+推导式建三行，改第一行： [['x'], [], []]
+边遍历边 remove： ['旧 2', '新 1']
+边遍历边删字典的键：RuntimeError dictionary changed size during iteration
+过滤出一个新字典： {'b': 5}
+```
+
+`[[]] * 3` 把同一个空列表放了三次，和 JavaScript 的 `Array(3).fill([])` 是同一个坑。边遍历边从列表里删，后面的元素往前挪，就漏掉了紧跟着的那个：「旧 2」没有删掉，也不报错。JavaScript 的 `Map` 允许边遍历边删，Python 的字典遍历途中增删键会抛 `RuntimeError`。两种情况都改成用推导式过滤出一个新的。
+
+还有一个坑和闭包有关：在循环里创建函数，几个函数读到的都是循环变量最后的值。原因就是前面说的「`for` 不新建作用域」，3.3 讲怎么改。
+
 ### 数字：除法、取整和大整数
 
 ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/numbers.py" region="division"
@@ -309,7 +465,7 @@ Math.round： [ 1, 2, 3, 13, 14 ]
 1/201 先乘：0.4975124378109453 → 0
 ```
 
-后端用整数的商和余数判断有没有到半点，计算过程不经过浮点数。金额有自己的精度要求，3.17 会用到 `decimal`。
+后端用整数的商和余数判断有没有到半点，计算过程不经过浮点数。金额有自己的精度要求，3.6 讲用 `Decimal` 表示它。
 
 ### 字符串：len 数的是码点
 
@@ -324,7 +480,7 @@ abc  len = 3  码点：U+0061 U+0062 U+0063
 😀  len = 1  码点：U+1F600
 👍🏽  len = 2  码点：U+1F44D U+1F3FD
 👨‍👩‍👧  len = 5  码点：U+1F468 U+200D U+1F469 U+200D U+1F467
-切片 '👨‍👩‍👧'[:2] → '👨‍'
+切片 '👨‍👩‍👧'[:2] → '👨\u200d'
 ```
 
 ```text title="JavaScript 输出（node examples/strings.mjs）"
@@ -335,7 +491,7 @@ abc  length = 3  [...text].length = 3  字素 = 3
 👨‍👩‍👧  length = 8  [...text].length = 5  字素 = 1
 ```
 
-Python 的 `len`、切片相当于 JavaScript 的 `[...text]`：单个表情不会被切成两半。但用户眼里的「一个字符」（字素）可能由几个码点组成：带肤色的 👍🏽 是 2 个，一家三口 👨‍👩‍👧 是 3 个人加 2 个连接符，共 5 个。按码点截断会把它们切开，上面的切片就只剩一个人和半个连接符。JavaScript 用 `Intl.Segmenter` 按字素切分；Python 到 3.15 才在标准库里加了 `unicodedata.iter_graphemes`，3.12～3.14 要用第三方库。
+Python 的 `len`、切片相当于 JavaScript 的 `[...text]`：单个表情不会被切成两半。但用户眼里的「一个字符」（字素）可能由几个码点组成：带肤色的 👍🏽 是 2 个，一家三口 👨‍👩‍👧 是 3 个人加 2 个连接符，共 5 个。按码点截断会把它们切开，上面的切片就只剩一个人和一个连接符（`\u200d`）。JavaScript 用 `Intl.Segmenter` 按字素切分；Python 到 3.15 才在标准库里加了 `unicodedata.iter_graphemes`，3.12～3.14 要用第三方库。
 
 和前端交换长度限制时要说清按什么数：前端输入框的 `maxLength` 按 UTF-16 单元数，Python 的 `len` 按码点数，带表情的同一个标题两边数出来不一样。
 
@@ -393,16 +549,20 @@ Python 比较字符串时，从第一个字符开始逐个比码点。`F` 的码
 
 本节对照的是 ASCII 工具名（如 `fetch`、`Fetch`、`search_docs`），大小写属于名字的一部分。这个范围内，JavaScript 用 `<`、`>` 逐字符比较的结果和 Python 的码点顺序相同。
 
-字典的键必须是可哈希的，也就是创建后不会变的值。元组可以当键，列表不行。计数用标准库的 `Counter`，它是带计数功能的字典：
+字典的键必须可哈希（hashable）：Python 要能给它算出一个固定不变的哈希值，靠这个值找到它存在哪。列表、字典、集合会变，不能当键。元组要看里面装了什么，每个元素都可哈希才行。自己定义的类，实例默认按「是不是同一个对象」算哈希值，属性随便改也能当键。计数用标准库的 `Counter`，它是带计数功能的字典：
 
 ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/sorting.py" region="hashable"
 ```
 
 ```text title="运行输出"
 元组当键： 3
-列表当键：TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+['user', '2026-12-01'] 当键：TypeError cannot use 'list' as a dict key (unhashable type: 'list')
+('user', ['2026-12-01']) 当键：TypeError cannot use 'tuple' as a dict key (unhashable type: 'list')
+实例当键： 在线 2
 Counter： [('search', 2), ('fetch', 1)]
 ```
+
+第二行的元组不能当键，因为里面有一个列表。最后一条里的两个实例内容相同，仍是两个不同的键；JavaScript 的 `Map` 用对象当键也是按身份比较。给类定义了 `__eq__`、按内容比较以后，默认的哈希就没有了，除非另外定义 `__hash__`。
 
 ### 模块就是文件，只执行一次
 
@@ -540,33 +700,103 @@ Counter： [('search', 2), ('fetch', 1)]
 
 ## 常见错误
 
+下面的写法都放在 `examples/mistakes.py` 里，运行 `uv run python examples/mistakes.py` 能看到同样的输出。
+
 <Callout type="warning" title="新会话里出现了上一个会话的消息">
-  默认参数写成了 `history=[]`。默认值只在定义函数时创建一次，所有不传 `history` 的调用共用这个列表。默认值写 `None`，在函数里用 `if history is None: history = []` 新建。ruff 的 B006 规则专门检查这种写法，3.2 会配置 ruff。
+  默认参数写成了 `history=[]`：
+
+  ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/mistakes.py" region="shared-default"
+  ```
+
+  ```text title="运行输出"
+  ① 会话 B 的历史： ['会话 A：你好', '会话 B：你好']
+  ```
+
+  默认值只在定义函数时创建一次，所有不传 `history` 的调用共用这个列表。默认值写 `None`，在函数里用 `if history is None: history = []` 新建。ruff 的 B006 规则专门检查这种写法，3.2 会配置 ruff。
 </Callout>
 
 <Callout type="warning" title="传进去的空列表，调用后还是空的">
-  用了 `history = history or []` 或 `if not history:`。空列表是假值，调用方传的 `[]` 被换成了一个新列表，消息加进了新列表。判断「有没有传」要写 `is None`。
+  用了 `history = history or []`，写成 `if not history:` 也一样：
+
+  ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/mistakes.py" region="empty-list"
+  ```
+
+  ```text title="运行输出"
+  ② 调用方手里的列表： []
+  ```
+
+  空列表是假值，调用方传的 `[]` 被换成了一个新列表，消息加进了新列表。判断「有没有传」要写 `is None`。
 </Callout>
 
 <Callout type="warning" title="改了一个会话的设置，后面所有会话都变了">
-  `dict.copy()`、`{**d}`、`dict(d)` 都只复制第一层，嵌套的字典两边共用，改它就改了原来的默认设置。先用 `copy.deepcopy` 复制默认值和覆盖项，再合并。只多复制一层，里面还可能共用更深的字典或列表。
+  浅拷贝之后，去改里面那层字典：
+
+  ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/mistakes.py" region="shallow-copy"
+  ```
+
+  ```text title="运行输出"
+  ③ 默认设置变成了： {'model': 'small', 'tools': {'code': True}}
+  ```
+
+  `dict.copy()`、`{**d}`、`dict(d)` 都只复制第一层，嵌套的字典两边共用。先用 `copy.deepcopy` 复制默认值和覆盖项，再合并。只多复制一层，里面还可能共用更深的字典或列表。
 </Callout>
 
 <Callout type="warning" title="用户发了空消息，却显示「没有消息」">
-  把 JavaScript 的 `a ?? b` 翻译成了 `a or b`。`or` 会把 `""`、`0`、`[]` 都换成右边的值。只在 `None` 时换，写 `a if a is not None else b`。
+  把 JavaScript 的 `a ?? b` 翻译成了 `a or b`：
+
+  ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/mistakes.py" region="empty-text"
+  ```
+
+  ```text title="运行输出"
+  ④ 页面上显示： （没有消息）
+  ```
+
+  `or` 会把 `""`、`0`、`[]` 都换成右边的值。只在 `None` 时换，写 `a if a is not None else b`。
 </Callout>
 
 <Callout type="warning" title="KeyError: 'role'">
-  用 `message["role"]` 取一个不一定存在的键。Python 取不到的键会抛出 `KeyError`，不会得到 `undefined`。不一定有的键用 `message.get("role")`。
+  用 `[]` 取一个不一定存在的键：
+
+  ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/mistakes.py" region="missing-key"
+  ```
+
+  ```text title="运行输出"
+  ⑤ KeyError: 'role'
+  ```
+
+  工具结果没有 `role`，取不到的键会抛出 `KeyError`，不会得到 `undefined`。不一定有的键用 `message.get("role")`。
 </Callout>
 
 <Callout type="warning" title="排序函数返回了 None，或者次数相同时名字倒着排">
-  `return items.sort(...)` 返回的是 `None`：`list.sort` 原地排序，要返回新列表用 `sorted`。`key=(次数, 名字), reverse=True` 会把名字也倒过来，把次数取负、不用 `reverse`。
+  直接返回了 `items.sort(...)`，或者用 `reverse=True` 排元组：
+
+  ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/mistakes.py" region="sort-none"
+  ```
+
+  ```text title="运行输出"
+  ⑥ rank 返回： None
+  ⑥ 名字也倒过来了： [('search', 3), ('fetch', 2), ('calc', 2)]
+  ```
+
+  `list.sort` 原地排序，返回 `None`；要返回新列表用 `sorted`。`reverse=True` 把名字也倒了过来，改成 `key=lambda item: (-item[1], item[0])`，不用 `reverse`。
+</Callout>
+
+<Callout type="warning" title="后端算出 12%，前端显示 13%">
+  把 `Math.round` 翻译成了 `round`：
+
+  ```python file="../../../../lessons/stage-3/3-1-python-for-js/examples/mistakes.py" region="half"
+  ```
+
+  ```text title="运行输出"
+  ⑦ 12.5% 和 57.5%： 12 57
+  ```
+
+  这里有两个错。`round` 遇到正好一半取偶数，12.5 变成 12；`23 / 40 * 100` 先除后乘，得到 57.49999999999999，根本没到一半。用 `divmod(done * 100, total)` 得到整数的商和余数，余数的两倍不小于 `total` 时进一。
 </Callout>
 
 ## 自测题
 
-<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
 <Quiz
   type="single"
@@ -621,7 +851,15 @@ Counter： [('search', 2), ('fetch', 1)]
   question="下面哪些可以作为字典的键？"
   options={["('user', '2026-12-01')", "['user', '2026-12-01']", "'user'", "{'id': 1}"]}
   answer={[1, 3]}
-  explanation="键必须可哈希，也就是创建后不会变：元组和字符串可以，列表和字典是可变的，用作键会抛出 TypeError。要用两个值组合成键时，用元组。"
+  explanation="键必须可哈希。字符串可以；元组里的元素都可哈希时，元组也可以，这里装的是两个字符串。列表和字典会变，算不出固定的哈希值，用作键会抛出 TypeError。要用两个值组合成键时，用元组。"
+/>
+
+<Quiz
+  type="single"
+  question="`DONE = 'done'`。`match status:` 下面只写了 `case DONE: print('完成')`。`status` 是 `'running'` 时会怎样？"
+  options={['什么都不打印', '抛出 MatchError，提示没有匹配的分支', '打印「完成」', '编译时报错，提示 case 后面不能写变量名']}
+  answer={3}
+  explanation="case 后面单独一个名字是取值，不是比较：'running' 被存进 DONE，这一支总会执行。后面还有别的 case 时，编译才会报 name capture 的 SyntaxError。要比较就写字面量 'done'，或者写带点的名字，如枚举成员。"
 />
 
 ## 练习
@@ -654,7 +892,8 @@ Counter： [('search', 2), ('fetch', 1)]
 - 缩进标记代码块。普通 `if`、`for` 不新建局部作用域，函数通常有自己的局部作用域。局部变量在赋值前被读取时抛出 `UnboundLocalError`。
 - 赋值只是给对象起名字。`copy()`、`{**d}`、切片都是浅拷贝，嵌套的对象两边共用；`copy.deepcopy` 才对应 `structuredClone`。`==` 比较内容，`is` 比较是不是同一个对象。
 - 默认参数在定义函数时求值一次；可变的默认值会在调用之间留下状态，用 `None` 代替。
-- 空列表、空字典是假值，和 JavaScript 相反；没有 `??`，`or` 会换掉所有假值，判断「没有值」写 `is None`。取不到的键抛出 `KeyError`，用 `get`。
+- 遍历用 `enumerate`、`.items()`、`zip(..., strict=True)`；`except` 按类型接异常，没出错才执行 `else`；`match` 按值的样子分支，`case` 里单独一个名字是取值，不是比较。
+- 空列表、空字典是假值，和 JavaScript 相反；没有 `??`，`or` 会换掉所有假值，判断「没有值」写 `is None`。取不到的键抛出 `KeyError`，用 `get`；下标越界抛出 `IndexError`。类型不会自动转换，`True` 和 `1` 是同一个字典键。
 - 整数之间 `/` 也得浮点数，`//` 向负无穷取整，`%` 和除数同号，`round` 遇一半取偶数；整数没有上限。`len` 数码点，不数 UTF-16 单元，也不数字素。
 - 字典保持插入顺序；`sorted` 返回新列表，`list.sort` 返回 `None`；多条件排序用元组 key，方向不同的项取负。
 
@@ -664,6 +903,10 @@ Counter： [('search', 2), ('fetch', 1)]
   links={[
     { title: 'Python 教程：更多控制流工具（函数定义、默认参数值）', href: 'https://docs.python.org/zh-cn/3/tutorial/controlflow.html#default-argument-values' },
     { title: 'Python 语言参考：命名与绑定（作用域、UnboundLocalError）', href: 'https://docs.python.org/zh-cn/3/reference/executionmodel.html#naming-and-binding' },
+    { title: 'Python 教程：match 语句', href: 'https://docs.python.org/zh-cn/3/tutorial/controlflow.html#match-statements' },
+    { title: 'Python 教程：遍历的技巧（enumerate、items、zip）', href: 'https://docs.python.org/zh-cn/3/tutorial/datastructures.html#looping-techniques' },
+    { title: 'Python 教程：处理异常', href: 'https://docs.python.org/zh-cn/3/tutorial/errors.html#handling-exceptions' },
+    { title: 'Python 术语表：hashable（可哈希）', href: 'https://docs.python.org/zh-cn/3/glossary.html#term-hashable' },
     { title: 'Python 文档：copy 模块（浅拷贝与深拷贝）', href: 'https://docs.python.org/zh-cn/3/library/copy.html' },
     { title: 'Python 文档：逻辑值检测', href: 'https://docs.python.org/zh-cn/3/builtins/stdtypes.html#truth-value-testing' },
     { title: 'Python 文档：内置函数 round', href: 'https://docs.python.org/zh-cn/3/builtins/functions.html#round' },

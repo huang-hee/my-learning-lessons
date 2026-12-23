@@ -38,7 +38,7 @@ type Directory = CatalogRequest & { defaultTenantId: string; groups: Group[] };
 type Action =
   | { kind: 'switch'; selection: WorkspaceSelection }
   | { kind: 'create'; tenant: Stage12Tenant; defaultTenantId: string; name: string };
-type ActionFailure = { action: Action; status?: number };
+type ActionFailure = { action: Action; status?: number; quota?: string };
 
 function target(action: Action) {
   return action.kind === 'switch'
@@ -138,7 +138,8 @@ function SpacePicker({
   const validName =
     normalized.isWellFormed() && !!normalized && Array.from(normalized).length <= 48;
   const createdBeforeFailure = creating && failure?.action.kind === 'switch';
-  const duplicateName = failure?.action.kind === 'create' && failure.status === 409;
+  const duplicateName =
+    failure?.action.kind === 'create' && failure.status === 409 && !failure.quota;
 
   useLayoutEffect(() => {
     const node = dialog.current;
@@ -234,12 +235,27 @@ function SpacePicker({
       await onSwitch(selection, signal);
       if (!signal.aborted) dismiss();
     } catch (error) {
-      if (!signal.aborted)
-        setFailure({ action: retry, status: error instanceof ApiError ? error.status : undefined });
+      if (!signal.aborted) {
+        const apiError = error instanceof ApiError ? error : undefined;
+        const quota = apiError?.details?.reason === 'quota_exceeded' ? apiError.message : undefined;
+        setFailure({ action: retry, status: apiError?.status, quota });
+      }
     } finally {
-      active.current = null;
-      if (!signal.aborted) setBusy(undefined);
+      if (!signal.aborted) {
+        active.current = null;
+        setBusy(undefined);
+      }
     }
+  }
+
+  // 取消时新建工作区的请求可能已经成功，重新读取列表就能看到结果。
+  function cancel() {
+    active.current?.abort();
+    active.current = null;
+    setBusy(undefined);
+    if (creating) setAttempt((value) => value + 1);
+    setCreating(false);
+    setName('');
   }
 
   function choose(action: Action) {
@@ -270,8 +286,8 @@ function SpacePicker({
       className="space-picker"
       onCancel={(event) => {
         event.preventDefault();
-        if (busy) return;
-        if (confirmation) dismiss();
+        if (busy) cancel();
+        else if (confirmation) dismiss();
         else if (creating) returnToList();
         else dismiss();
       }}
@@ -283,9 +299,9 @@ function SpacePicker({
             {title}
           </h2>
         </div>
-        {!busy && !confirmation && (
-          <button type="button" onClick={creating ? returnToList : dismiss}>
-            {creating ? '返回' : '关闭'}
+        {!confirmation && (
+          <button type="button" onClick={busy ? cancel : creating ? returnToList : dismiss}>
+            {busy ? '取消' : creating ? '返回' : '关闭'}
           </button>
         )}
       </div>
@@ -308,7 +324,7 @@ function SpacePicker({
       ) : busy ? (
         <div className="space-picker-notice" role="status">
           <strong>正在打开 {target(busy)}</strong>
-          <p>目标工作区可用后再切换。</p>
+          <p>目标工作区可用后再切换。取消后留在原工作区。</p>
         </div>
       ) : (
         <>
@@ -322,9 +338,11 @@ function SpacePicker({
                   ? '访问令牌已失效，请重新进入工作台。'
                   : failure.status === 403 || failure.status === 404
                     ? '目标空间当前不可访问。'
-                    : failure.status === 409 && failure.action.kind === 'create'
-                      ? '此租户下已有同名工作区。请改名，或返回列表核对。'
-                      : '仍在原工作区。请检查连接后重试。'}
+                    : failure.quota
+                      ? `${failure.quota}。`
+                      : duplicateName
+                        ? '此租户下已有同名工作区。请改名，或返回列表核对。'
+                        : '仍在原工作区。请检查连接后重试。'}
               </p>
               {failure.action.kind === 'switch' && (
                 <button type="button" onClick={() => choose(failure.action)}>

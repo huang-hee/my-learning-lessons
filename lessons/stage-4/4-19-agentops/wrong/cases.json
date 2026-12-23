@@ -1,0 +1,514 @@
+{
+  "cases": [
+    {
+      "mistake": "同时查两个城市，北京的步骤挂到了上海下面",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": "current: ContextVar[tuple[Trace, str | None] | None] = ContextVar(\"current\", default=None)",
+          "replace": [
+            "class Place:",
+            "    value: tuple[Trace, str | None] | None = None",
+            "",
+            "    def get(self) -> tuple[Trace, str | None] | None:",
+            "        return self.value",
+            "",
+            "    def set(self, value: tuple[Trace, str | None] | None) -> tuple[Trace, str | None] | None:",
+            "        before, self.value = self.value, value",
+            "        return before",
+            "",
+            "    def reset(self, before: tuple[Trace, str | None] | None) -> None:",
+            "        self.value = before",
+            "",
+            "",
+            "current = Place()"
+          ]
+        }
+      ],
+      "fails": ["步骤按 with 的嵌套记下上级，同时进行的不会挂错；再开始一段，编号接着数"]
+    },
+    {
+      "mistake": "模型服务报错，程序却说变量还没有赋值",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": ["        step.fail(error)", "        raise"],
+          "replace": "        step.fail(error)"
+        }
+      ],
+      "fails": ["出错和取消都记下来，异常照样往外传；追踪写不出去不影响任务"]
+    },
+    {
+      "mistake": "P95 只有一秒，用户却说经常要等很久",
+      "edits": [
+        {
+          "file": "metrics.py",
+          "find": [
+            "    ordered = sorted(values)",
+            "    rank = math.ceil(p * len(ordered) / 100)",
+            "    return ordered[max(rank, 1) - 1]"
+          ],
+          "replace": "    return sum(values) / len(values)"
+        }
+      ],
+      "fails": ["分位数取排好序的第 ⌈p% × 个数⌉ 个"]
+    },
+    {
+      "mistake": "缓存命中了九成，费用报表一分没少",
+      "edits": [
+        {
+          "file": "metrics.py",
+          "find": "    return {\"fresh\": fresh, \"cache_read\": read, \"cache_write\": write, \"output\": output}",
+          "replace": [
+            "    fresh = total",
+            "    return {\"fresh\": fresh, \"cache_read\": 0, \"cache_write\": 0, \"output\": output}"
+          ]
+        }
+      ],
+      "fails": ["费用按四种单价算，没上报是未知；没有结论的任务不进成功率，等人的时间不算耗时"]
+    },
+    {
+      "mistake": "服务重启之后，同一个用户换了版本",
+      "edits": [
+        {
+          "file": "ops.py",
+          "find": [
+            "    digest = hashlib.sha256(key.encode(\"utf-8\")).digest()",
+            "    return int.from_bytes(digest[:8]) / 2**64"
+          ],
+          "replace": "    return hash(key) % 10_000 / 10_000"
+        }
+      ],
+      "fails": ["同一个用户一直用同一版，放量时已经在新版的不会换回去"]
+    },
+    {
+      "mistake": "能看追踪的人，都看到了用户的身份证号",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["        if not repeatable:", "            pending.unsure"],
+          "replace": [
+            "        step.attributes[\"arguments\"] = arguments",
+            "        if not repeatable:",
+            "            pending.unsure"
+          ]
+        }
+      ],
+      "fails": ["提示词、问题、回答、工具的参数和结果都不进追踪和日志，步骤名和错误码只收登记过的"]
+    },
+    {
+      "shortcut": "没有上报的用量写成 0",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "                with span(\"request\", \"chat\", attempt=used + 1) as request:",
+          "replace": [
+            "                with span(\"request\", \"chat\", attempt=used + 1) as request:",
+            "                    request.set(input_tokens=0, cached_tokens=0)",
+            "                    request.set(cache_write_tokens=0, output_tokens=0)"
+          ]
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "用系统时间算耗时",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": "        return self.began_at_ms + (self.clock() - self.began) * 1000",
+          "replace": "        return self.wall() * 1000"
+        },
+        {
+          "file": "tracing.py",
+          "find": "    began_at_ms: float  # 这一段开始时的日期时间，单位毫秒",
+          "replace": [
+            "    began_at_ms: float  # 这一段开始时的日期时间，单位毫秒",
+            "    wall: Callable[[], float]"
+          ]
+        },
+        {
+          "file": "tracing.py",
+          "find": "    active = Trace(run, trace_id, clock, clock(), wall() * 1000)",
+          "replace": "    active = Trace(run, trace_id, clock, clock(), wall() * 1000, wall)"
+        }
+      ],
+      "fails": ["时刻从这一段开始时算起，经过的时间只看单调时钟"]
+    },
+    {
+      "shortcut": "把取消也记成出错",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": [
+            "    except asyncio.CancelledError:",
+            "        step.status = \"cancelled\"",
+            "        raise",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["出错和取消都记下来，异常照样往外传；追踪写不出去不影响任务"]
+    },
+    {
+      "shortcut": "追踪写不出去，任务跟着失败",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": [
+            "        try:",
+            "            export(active.spans)",
+            "        except Exception:",
+            "            logger.exception(\"追踪没有写出去 run_id=%s\", run.id)"
+          ],
+          "replace": "        export(active.spans)"
+        }
+      ],
+      "fails": ["出错和取消都记下来，异常照样往外传；追踪写不出去不影响任务"]
+    },
+    {
+      "shortcut": "一段结束后不恢复，后面的步骤还往里记",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": ["        current.reset(token)", "        try:"],
+          "replace": "        try:"
+        }
+      ],
+      "fails": ["出错和取消都记下来，异常照样往外传；追踪写不出去不影响任务"]
+    },
+    {
+      "shortcut": "不看请求头，每次都自己生成追踪编号",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": "    trace_id = request_trace_id(traceparent)",
+          "replace": "    trace_id = request_trace_id(None)"
+        }
+      ],
+      "fails": ["步骤按 with 的嵌套记下上级，同时进行的不会挂错；再开始一段，编号接着数"]
+    },
+    {
+      "shortcut": "把询问模型的那一层也记成 run",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    with span(\"model\", \"chat\") as step:",
+          "replace": "    with span(\"run\", \"chat\") as step:"
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "预算用完、超时，根步骤仍然是 ok",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "            if run.status in FAILED:",
+          "replace": "            if run.status == \"failed\":"
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "步数用完了，根步骤写的却是上一次请求的错误",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "root.fail(run.error if run.status == \"failed\" and run.error else run.status)",
+          "replace": "root.fail(run.error or run.status)"
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "重试用完、预算不够，model 步骤仍然是 ok",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["                step.fail(stopped)", ""],
+          "replace": ""
+        },
+        {
+          "file": "agent.py",
+          "find": ["                    step.fail(error.code)", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "工具最后没做成，tool 步骤仍然是 ok",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["            step.fail(\"tool_unavailable\")", ""],
+          "replace": ""
+        },
+        {
+          "file": "agent.py",
+          "find": ["        step.fail(\"uncertain_write\")", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "接着跑时，不写下谁同意的",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["        write_decisions(run)", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "每个 model 步骤都带上系统提示词",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    with span(\"model\", \"chat\") as step:",
+          "replace": [
+            "    with span(\"model\", \"chat\") as step:",
+            "        step.attributes[\"prompt\"] = str(messages[0][\"content\"])"
+          ]
+        }
+      ],
+      "fails": ["提示词、问题、回答、工具的参数和结果都不进追踪和日志，步骤名和错误码只收登记过的"]
+    },
+    {
+      "shortcut": "工具返回的错误码不检查就写进去",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["                step.fail(code)", "            pending"],
+          "replace": [
+            "                step.status, step.error = \"error\", code",
+            "            pending"
+          ]
+        }
+      ],
+      "fails": ["提示词、问题、回答、工具的参数和结果都不进追踪和日志，步骤名和错误码只收登记过的"]
+    },
+    {
+      "shortcut": "把模型的回复写进日志",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": "logger = logging.getLogger(__name__)",
+          "replace": ["logger = logging.getLogger(__name__)", "logger.setLevel(logging.INFO)"]
+        },
+        {
+          "file": "agent.py",
+          "find": "                    request.set(finish_reason=choice[\"finish_reason\"])",
+          "replace": [
+            "                    logging.getLogger(\"tracing\").info(\"收到回复 %s\", choice)",
+            "                    request.set(finish_reason=choice[\"finish_reason\"])"
+          ]
+        },
+        {
+          "file": "agent.py",
+          "find": ["import asyncio", ""],
+          "replace": ["import asyncio", "import logging", ""]
+        }
+      ],
+      "fails": ["提示词、问题、回答、工具的参数和结果都不进追踪和日志，步骤名和错误码只收登记过的"]
+    },
+    {
+      "shortcut": "先除以 100 再乘，小数误差多取了一位",
+      "edits": [
+        {
+          "file": "metrics.py",
+          "find": "    rank = math.ceil(p * len(ordered) / 100)",
+          "replace": "    rank = math.ceil(p / 100 * len(ordered))"
+        }
+      ],
+      "fails": ["分位数取排好序的第 ⌈p% × 个数⌉ 个"]
+    },
+    {
+      "shortcut": "写缓存按没命中的价格算",
+      "edits": [
+        {
+          "file": "metrics.py",
+          "find": ["    fresh = total - read - write", ""],
+          "replace": ["    fresh = total - read", "    write = 0", ""]
+        }
+      ],
+      "fails": ["费用按四种单价算，没上报是未知；没有结论的任务不进成功率，等人的时间不算耗时"]
+    },
+    {
+      "shortcut": "一次都没有上报用量，费用写成 0",
+      "edits": [
+        {
+          "file": "metrics.py",
+          "find": "    known = bool(tasks) and (bool(splits) or not requests)  # 发过请求却一次都没上报，就是不知道",
+          "replace": "    known = bool(tasks)"
+        }
+      ],
+      "fails": ["费用按四种单价算，没上报是未知；没有结论的任务不进成功率，等人的时间不算耗时"]
+    },
+    {
+      "shortcut": "等确认、被取消的任务也算进成功率的分母",
+      "edits": [
+        {
+          "file": "metrics.py",
+          "find": "    settled = [task for task in tasks if task.settled]",
+          "replace": "    settled = list(tasks)"
+        }
+      ],
+      "fails": ["费用按四种单价算，没上报是未知；没有结论的任务不进成功率，等人的时间不算耗时"]
+    },
+    {
+      "shortcut": "工具重试成功了，前几次失败也算进失败率",
+      "edits": [
+        {
+          "file": "metrics.py",
+          "find": "step.kind == \"tool\" and",
+          "replace": "step.kind in (\"tool\", \"execution\") and"
+        }
+      ],
+      "fails": ["费用按四种单价算，没上报是未知；没有结论的任务不进成功率，等人的时间不算耗时"]
+    },
+    {
+      "shortcut": "采样时不管有没有出错",
+      "edits": [
+        {
+          "file": "ops.py",
+          "find": "    if task.status == \"refused\" or any(step.status == \"error\" for step in task.spans):",
+          "replace": "    if task.status == \"refused\":"
+        }
+      ],
+      "fails": ["有步骤出错或者拒答的追踪全留，其他的按固定比例留"]
+    },
+    {
+      "shortcut": "样本只有几个也告警",
+      "edits": [
+        {
+          "file": "ops.py",
+          "find": "        if samples < rule.min_tasks or value is None:",
+          "replace": "        if value is None:"
+        }
+      ],
+      "fails": ["样本够，并且超过底线、明显高于平时才告警；高过上限时不和平时比，但样本仍然要够"]
+    },
+    {
+      "shortcut": "没有平时的数据就不告警",
+      "edits": [
+        {
+          "file": "ops.py",
+          "find": "        if samples < rule.min_tasks or value is None:",
+          "replace": "        if samples < rule.min_tasks or value is None or normal is None:"
+        }
+      ],
+      "fails": ["样本够，并且超过底线、明显高于平时才告警；高过上限时不和平时比，但样本仍然要够"]
+    },
+    {
+      "shortcut": "只看通过数，不看必过题",
+      "edits": [
+        {
+          "file": "ops.py",
+          "find": [
+            "        elif not after[case_id].passed:",
+            "            reasons.append(f\"必过题 {case_id} 没有通过\")",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["必过题、用量和通过数都合格才放行，否则列出全部原因，退出码是 1"]
+    },
+    {
+      "shortcut": "打印了阻止，退出码还是 0",
+      "edits": [
+        {
+          "file": "ops.py",
+          "find": "    return 0 if decision.allowed else 1",
+          "replace": "    return 0"
+        }
+      ],
+      "fails": ["必过题、用量和通过数都合格才放行，否则列出全部原因，退出码是 1"]
+    },
+    {
+      "shortcut": "步骤名原样写进追踪",
+      "edits": [
+        {
+          "file": "tracing.py",
+          "find": ["    step.set(**attributes)", "    token"],
+          "replace": ["    step.name = name", "    step.set(**attributes)", "    token"]
+        }
+      ],
+      "fails": ["提示词、问题、回答、工具的参数和结果都不进追踪和日志，步骤名和错误码只收登记过的"]
+    },
+    {
+      "shortcut": "接着跑时，不把请求头传给 trace",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "export, traceparent=traceparent)",
+          "replace": "export)"
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "每次重试都记成第 1 次",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "span(\"request\", \"chat\", attempt=used + 1)",
+          "replace": "span(\"request\", \"chat\", attempt=1)"
+        },
+        {
+          "file": "agent.py",
+          "find": "span(\"execution\", known, attempt=used + 1)",
+          "replace": "span(\"execution\", known, attempt=1)"
+        }
+      ],
+      "fails": [
+        "每次请求、每次执行各是一个步骤，和账本一行对一行；没做成的标成出错；接着跑仍是同一次任务"
+      ]
+    },
+    {
+      "shortcut": "失败率高过上限，就不看样本够不够",
+      "edits": [
+        {
+          "file": "ops.py",
+          "find": [
+            "        if samples < rule.min_tasks or value is None:",
+            "            continue",
+            "        far_too_high = rule.ceiling is not None and value > rule.ceiling",
+            ""
+          ],
+          "replace": [
+            "        if value is None:",
+            "            continue",
+            "        far_too_high = rule.ceiling is not None and value > rule.ceiling",
+            "        if samples < rule.min_tasks and not far_too_high:",
+            "            continue",
+            ""
+          ]
+        }
+      ],
+      "fails": ["样本够，并且超过底线、明显高于平时才告警；高过上限时不和平时比，但样本仍然要够"]
+    }
+  ]
+}

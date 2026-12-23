@@ -1,6 +1,6 @@
 import type { Config } from '../config.ts';
 import { ReplyAccumulator, type ModelReply } from './accumulator.ts';
-import { readSseData } from './sse.ts';
+import { EventTooLargeError, readSseData } from './sse.ts';
 
 /** 发给模型的消息，格式与 OpenAI Chat Completions 一致。 */
 export type ChatMessage =
@@ -34,6 +34,9 @@ export class ModelError extends Error {
     this.details = details;
   }
 }
+
+/** 一次回复的文字和工具参数合计的上限（字节），避免异常的模型服务占满内存。 */
+const MAX_REPLY_BYTES = 4 * 1024 * 1024;
 
 export interface ChatRequest {
   messages: ChatMessage[];
@@ -81,10 +84,20 @@ export async function streamChat(llm: Config['llm'], request: ChatRequest): Prom
       throw new ModelError('llm_error', `模型服务返回 ${response.status}`);
     }
 
+    // 200 但返回网页或 JSON：多半是地址填错，或中间的网关返回了错误页
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!/^text\/event-stream\s*(;|$)/i.test(contentType)) {
+      await response.body.cancel();
+      throw new ModelError('llm_error', `模型服务返回的不是事件流：${contentType || '没有类型'}`);
+    }
+
     const accumulator = new ReplyAccumulator();
     for await (const data of readSseData(response.body)) {
       if (data === '[DONE]') return accumulator.result();
       const text = accumulator.add(parseChunk(data));
+      if (accumulator.size > MAX_REPLY_BYTES) {
+        throw new ModelError('llm_error', '模型的回复过大');
+      }
       if (text !== '') deliverText(request, text);
     }
     // 流正常结束却没有收到 [DONE]：回复可能不完整，不能当作成功
@@ -98,6 +111,7 @@ export async function streamChat(llm: Config['llm'], request: ChatRequest): Prom
       throw new ModelError('llm_timeout', `模型请求超过 ${llm.timeoutMs} 毫秒`);
     }
     if (error instanceof ModelError) throw error;
+    if (error instanceof EventTooLargeError) throw new ModelError('llm_error', error.message);
     // 连上之前出错是模型服务不可用，连上之后出错是流被中途切断
     if (!connected) throw new ModelError('llm_error', `无法连接模型服务：${String(error)}`);
     throw new ModelError('llm_stream_interrupted', `与模型服务的连接中断：${String(error)}`);
@@ -116,12 +130,27 @@ function deliverText(request: ChatRequest, text: string): void {
   }
 }
 
-function parseChunk(data: string): unknown {
+function parseChunk(data: string): Record<string, unknown> {
+  let chunk: unknown;
   try {
-    return JSON.parse(data);
+    chunk = JSON.parse(data);
   } catch {
     throw new ModelError('llm_error', '模型返回的分片不是合法 JSON');
   }
+  if (typeof chunk !== 'object' || chunk === null || Array.isArray(chunk)) {
+    throw new ModelError('llm_error', '模型返回的分片不是 JSON 对象');
+  }
+  const { choices, error } = chunk as { choices?: unknown; error?: unknown };
+  // 已经开始输出之后才出错时，状态码早就发出去了，错误只能放在流里
+  if (typeof error === 'object' && error !== null) {
+    const message = (error as { message?: unknown }).message;
+    const reason = typeof message === 'string' ? message : '没有说明';
+    throw new ModelError('llm_error', `模型在输出途中报错：${reason}`);
+  }
+  if (choices !== undefined && choices !== null && !Array.isArray(choices)) {
+    throw new ModelError('llm_error', '模型返回的分片里 choices 不是数组');
+  }
+  return chunk as Record<string, unknown>;
 }
 
 function retryAfterOf(response: Response): Record<string, unknown> | undefined {

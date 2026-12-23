@@ -8,6 +8,7 @@ export const saveNote: Tool = {
   name: 'save_note',
   description: '保存一条笔记，执行前需要用户确认',
   parameters: {
+    description: '保存一条笔记，执行前需要用户确认',
     type: 'object',
     required: ['title', 'content'],
     properties: {
@@ -26,17 +27,16 @@ export const saveNote: Tool = {
     return invalid;
   },
 
-  execute(args, { db, owner, runId }) {
-    const id = newId('note');
-    insertNote(db, {
-      id,
+  execute(args, { owner, runId }) {
+    const note = {
+      id: newId('note'),
       owner,
       runId,
       title: String(args.title),
       content: String(args.content),
       createdAt: now(),
-    });
-    return { note_id: id };
+    };
+    return { result: { note_id: note.id }, persist: (db) => insertNote(db, note) };
   },
 };
 

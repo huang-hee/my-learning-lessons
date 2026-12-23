@@ -2,8 +2,11 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { z } from 'zod';
-import { describeLabelledFailure } from './labelled-failure.ts';
+import { displayPrefix } from '../judge-tools.ts';
+import { describeCargoFailure } from '../cargo-build.ts';
+import { describeCase } from './cargo-cases.ts';
 import type { CaseResult, ReporterAdapter } from './types.ts';
+import { splitUnsupported } from './unsupported.ts';
 
 const Cases = z
   .record(z.string().regex(/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/), z.string().trim().min(1))
@@ -16,11 +19,30 @@ const Report = z.object({
   cases: Cases,
   code: z.number().nullable(),
   stdout: z.string(),
+  stderr: z.string().default(''),
+  /** 判题程序逐条运行的记录；没编译成功时没有 */
+  run: z
+    .object({
+      listed: z.array(z.string()),
+      cases: z.array(
+        z.object({
+          id: z.string(),
+          status: z.enum(['ok', 'failed', 'ignored', 'stopped']),
+          output: z.string(),
+          reason: z.string().optional(),
+          stopped: z.enum(['timeout', 'memory', 'output']).optional(),
+          elapsedMs: z.number().optional(),
+          code: z.number().nullable().optional(),
+          signal: z.string().nullable().optional(),
+        }),
+      ),
+    })
+    .optional(),
   target: z.string(),
   stage: z.string(),
 });
 
-export type CargoReport = z.infer<typeof Report>;
+export type CargoReport = z.input<typeof Report>;
 
 export function parseCargoCases(json: string): CargoReport['cases'] {
   const result = Cases.safeParse(JSON.parse(json));
@@ -45,7 +67,19 @@ const Span = z.object({
   column_start: z.number(),
   is_primary: z.boolean(),
   label: z.string().nullable(),
+  /** 由宏展开得到时：展开的位置，以及宏定义在哪里 */
+  expansion: z.unknown().optional(),
 });
+
+const Expansion = z.object({ span: Span, def_site_span: Span.nullish() });
+
+/** 宏定义的位置，由外到内 */
+function definitions(span: z.infer<typeof Span>): z.infer<typeof Span>[] {
+  const expansion = Expansion.safeParse(span.expansion);
+  if (!expansion.success) return [];
+  const { def_site_span: site, span: outer } = expansion.data;
+  return [...(site ? [{ ...site, is_primary: true }] : []), ...definitions(outer)];
+}
 
 const Diagnostic = z.object({
   reason: z.literal('compiler-message'),
@@ -62,13 +96,11 @@ const Diagnostic = z.object({
 interface CargoOutput {
   messages: unknown[];
   buildFailed: boolean;
-  testOutput: string;
   raw: string;
 }
 
 export function decodeCargoOutput(stdout: string): CargoOutput {
   const messages: unknown[] = [];
-  const testLines: string[] = [];
   const rawLines: string[] = [];
   let compiling = true;
   let buildFailed = false;
@@ -95,10 +127,108 @@ export function decodeCargoOutput(stdout: string): CargoOutput {
         // 编译阶段也可能混入文本，保留在原始输出里。
       }
     }
-    if (!compiling) testLines.push(line);
     rawLines.push(line);
   }
-  return { messages, buildFailed, testOutput: testLines.join('\n'), raw: rawLines.join('\n') };
+  return { messages, buildFailed, raw: rawLines.join('\n') };
+}
+
+/** 除了第一处，还有几处错误只列位置时最多列几条 */
+const MAX_LISTED = 5;
+/** 一处诊断最多显示的行数 */
+const MAX_LINES = 40;
+
+/**
+ * 编译器排好版的诊断：源码、主次标注、help、note 都在。读借用检查的错误要靠次标注指出的另一处，不能只留主标注。
+ * 文件换成练习目录里的，从仓库根目录能打开。太长时从后往前收起附注，第一段（源码和标注）始终完整。
+ */
+function showDiagnostic(
+  { rendered, code, message }: z.infer<typeof Diagnostic>['message'],
+  label: string | null,
+  display: (path: string) => string,
+): string {
+  if (rendered === null) {
+    return [[code?.code, message].filter(Boolean).join(' '), label].filter(Boolean).join('\n');
+  }
+  const text = rendered
+    .trimEnd()
+    .replace(
+      /^( *(?:-->|:::) )((?!tests[\\/])[^\s/\\:][^:]*\.rs:)/gm,
+      (_, arrow: string, file: string) => `${arrow}${display(file.replaceAll('\\', '/'))}`,
+    );
+  // help: 和 note: 顶格开始新的一段，「= note:」接在源码下面
+  const sections = text.split(/\n(?=(?:help|note|warning): | *= (?:help|note): )/);
+  const kept: string[] = [];
+  let count = 0;
+  for (const section of sections) {
+    count += section.split('\n').length;
+    if (kept.length > 0 && count > MAX_LINES) break;
+    kept.push(section);
+  }
+  const hidden = sections.slice(kept.length).join('\n').split('\n').length;
+  if (kept.length < sections.length) kept.push(`……还有 ${hidden} 行附注，加 --verbose 可以看到`);
+  return kept.join('\n');
+}
+
+const COMPILE = {
+  message: '练习代码没有通过编译。先打开下面的文件，按编译器标出的原因修改。',
+  expected: '练习代码能够编译，Cargo 可以开始运行判题测试',
+};
+const INTERFACE = {
+  message:
+    '你的代码自己能编译，但判题照要求来用时编译不过：公开的名字、参数、返回类型或约束和要求的不一样。',
+  expected: '公开的接口和课文「要求」里写的一致',
+};
+
+function unverified(report: CargoReport): CaseResult[] {
+  return Object.values(report.cases).map((name) => ({ name, passed: false, skipped: true }));
+}
+
+/** 编译没有成功，又没有练习代码里的位置可以指 */
+function withoutPlace(
+  report: CargoReport,
+  output: CargoOutput,
+  diagnostics: z.infer<typeof Diagnostic>['message'][],
+  inTests: { file: string; span: z.infer<typeof Span> } | undefined,
+  display: (path: string) => string,
+): CaseResult[] {
+  const name = '判题测试没能运行（Cargo 编译）';
+  const [first] = diagnostics;
+  const stack = diagnostics
+    .map(({ rendered, message }) => rendered ?? message)
+    .join('\n')
+    .trim();
+  if (inTests !== undefined && first !== undefined) {
+    const { file, span } = inTests;
+    return [
+      {
+        name,
+        passed: false,
+        loadFailed: true,
+        ...INTERFACE,
+        actual: [
+          `编译器报在判题代码的 ${file.split(sep).join('/')}:${span.line_start}:${span.column_start}。不用改它，看它是怎样用你的代码的`,
+          '',
+          showDiagnostic(first, span.label, display),
+        ].join('\n'),
+        stack,
+      },
+      ...unverified(report),
+    ];
+  }
+  const practice = displayPrefix(report.target).replace(/\/$/, '') || '练习目录';
+  const cargo =
+    first === undefined
+      ? describeCargoFailure(
+          report.stderr ?? '',
+          (text) => text.replaceAll(report.stage, practice),
+          practice,
+        )
+      : { ...COMPILE, actual: showDiagnostic(first, null, display), stack };
+  if (cargo !== undefined) {
+    return [{ name, passed: false, loadFailed: true, ...cargo }, ...unverified(report)];
+  }
+  if (output.buildFailed) throw new Error('Cargo 编译失败，编译器没有标出练习或判题文件中的位置');
+  throw new Error('Cargo 未编译出 tests/grade.rs 的原生测试入口');
 }
 
 function loadFailure(report: CargoReport, output: CargoOutput): CaseResult[] {
@@ -117,119 +247,95 @@ function loadFailure(report: CargoReport, output: CargoOutput): CaseResult[] {
   }
   const errors = diagnostics.flatMap((diagnostic) => localSpans(diagnostic, diagnostic.spans));
   const isExercise = ({ file }: { file: string }) => file.split(sep)[0] !== 'tests';
-  // 跨 crate 引用私有项时，主位置在判题的 use 处，定义位置在 rustc 的附注中。
+  // 判题用到练习公开的东西时才报错的，主位置在判题代码里，练习里的位置在附注或宏的定义处
   const own =
     errors.find(isExercise) ??
-    errors
-      .filter(({ diagnostic }) => diagnostic.code?.code === 'E0603')
-      .flatMap(({ diagnostic }) =>
-        (diagnostic.children ?? [])
-          .filter(({ level }) => level === 'note')
-          .flatMap(({ spans }) => localSpans(diagnostic, spans)),
+    diagnostics
+      .flatMap((diagnostic) =>
+        localSpans(diagnostic, [
+          ...diagnostic.spans.flatMap(definitions),
+          ...(diagnostic.children ?? [])
+            .filter(({ level }) => level === 'note')
+            .flatMap(({ spans }) => spans),
+        ]),
       )
       .find(isExercise);
-  if (own === undefined) {
-    const testError = errors[0];
-    if (testError !== undefined) {
-      const { file, span, diagnostic } = testError;
-      throw new Error(
-        `编译判题代码失败（${file}:${span.line_start}:${span.column_start}）：${diagnostic.message}。请先核对练习需公开的接口、参数类型和 trait 约束`,
-      );
-    }
-    if (output.buildFailed) throw new Error('Cargo 编译失败，编译器没有标出练习或判题文件中的位置');
-    throw new Error('Cargo 未编译出 tests/grade.rs 的原生测试入口');
-  }
+  const display = (path: string) => `${displayPrefix(report.target)}${path.split(sep).join('/')}`;
+  if (own === undefined) return withoutPlace(report, output, diagnostics, errors[0], display);
   const { file, span, diagnostic } = own;
-  const detail = [diagnostic.code?.code, diagnostic.message].filter(Boolean).join(' ');
+  const describe = (item: (typeof errors)[number]) =>
+    [
+      `${display(item.file)}:${item.span.line_start}:${item.span.column_start}`,
+      item.diagnostic.code?.code,
+      item.diagnostic.message.split('\n', 1)[0],
+    ]
+      .filter(Boolean)
+      .join(' ');
+  const usedByTests = errors.every((item) => !isExercise(item));
+  const showsTests = /(?:-->|:::) tests[\\/]/.test(diagnostic.rendered ?? '');
+  const others = errors.filter((item) => item.diagnostic !== diagnostic && isExercise(item));
+  const listed = [...new Set(others.map(describe))];
   return [
     {
       name: '判题测试没能运行（Cargo 编译）',
       passed: false,
       loadFailed: true,
-      message: '练习代码没有通过编译。先打开下面的文件，按编译器标出的原因修改。',
-      expected: '练习代码能够编译，Cargo 可以开始运行判题测试',
-      actual: `${resolve(report.target, file)}:${span.line_start}:${span.column_start}\n${detail}${span.label ? `\n${span.label}` : ''}`,
+      ...(usedByTests ? INTERFACE : COMPILE),
+      actual: [
+        `${display(file)}:${span.line_start}:${span.column_start}`,
+        ...(usedByTests || showsTests
+          ? ['下面写着 tests/ 的位置在判题代码里，不用改它，要改的是上面这一行']
+          : []),
+        '',
+        showDiagnostic(diagnostic, span.label, (path) => display(path)),
+        ...(listed.length === 0
+          ? []
+          : [
+              '',
+              `另外 ${listed.length} 处错误，改完上面的再看：`,
+              ...listed.slice(0, MAX_LISTED),
+              ...(listed.length > MAX_LISTED ? ['……'] : []),
+            ]),
+      ].join('\n'),
       stack: diagnostics
         .map(({ rendered, message }) => rendered ?? message)
         .join('\n')
         .trim(),
     },
-    ...Object.values(report.cases).map((name) => ({ name, passed: false, skipped: true })),
+    ...unverified(report),
   ];
 }
 
-function failedCase(name: string, block: string): CaseResult {
-  // catch_unwind 会保留原始 panic。判题随后给出的三段提示比原始异常更能说明任务。
-  const panics = [...block.matchAll(/^thread .* panicked at ([^\n]+):\n/gm)];
-  const reasons = panics.map((panic, index) =>
-    block
-      .slice(panic.index + panic[0].length, panics[index + 1]?.index)
-      .split(/\n(?:stack backtrace:|note: (?:run|Some details|Some frames))/)[0]!
-      .trim(),
-  );
-  const labelled = (reasons.length === 0 ? [block] : reasons)
-    .map(describeLabelledFailure)
-    .findLast((parts) => parts !== undefined);
-  return {
-    name,
-    passed: false,
-    message: labelled?.message ?? '运行这条要求时发生错误，请检查最先出错的位置。',
-    expected: labelled?.expected ?? name,
-    actual: labelled?.actual ?? (panics[0] ? `${panics[0][1]}\n${reasons[0]}` : '测试没有正常完成'),
-    ...(block === '' ? {} : { stack: block }),
-  };
-}
-
-function readTestResults(report: CargoReport, testOutput: string): CaseResult[] {
-  const start = /^running (\d+) tests?$/gm;
-  const end =
-    /^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; (\d+) filtered out; finished in [\d.]+s$/gm;
-  const [run, ...otherRuns] = testOutput.matchAll(start);
-  const [summary, ...otherSummaries] = testOutput.matchAll(end);
-  const count = Object.keys(report.cases).length;
-  if (
-    run === undefined ||
-    summary === undefined ||
-    otherRuns.length !== 0 ||
-    otherSummaries.length !== 0 ||
-    Number(run[1]) !== count ||
-    summary.slice(4, 7).some((value) => value !== '0') ||
-    (report.code === 0) !== (summary[1] === 'ok') ||
-    report.code === null ||
-    run.index >= summary.index
-  ) {
-    throw new Error(`Cargo 没有完整执行 cases.json 中列出的 ${count} 条要求`);
+function readTestResults(report: CargoReport): CaseResult[] {
+  const ids = Object.keys(report.cases);
+  const { run } = report;
+  if (run === undefined) throw new Error(`Cargo 没有运行 cases.json 中列出的 ${ids.length} 条要求`);
+  const listed = new Set(run.listed);
+  const unknown = run.listed.find((id) => !Object.hasOwn(report.cases, id));
+  const missing = ids.find((id) => !listed.has(id));
+  if (unknown !== undefined || missing !== undefined || listed.size !== run.listed.length) {
+    throw new Error(
+      `判题测试与 cases.json 不一致（${unknown === undefined ? `缺少用例 ${missing ?? ''}` : `多出用例 ${unknown}`}）`,
+    );
   }
-
-  const body = testOutput.slice(run.index + run[0].length, summary.index);
-  const failures = body.indexOf('\nfailures:\n');
-  const statuses = new Map<string, boolean>();
-  const statusLines = failures === -1 ? body : body.slice(0, failures);
-  for (const [, id = '', status] of statusLines.matchAll(/^test (\S+) \.\.\. (ok|FAILED)$/gm)) {
-    if (!Object.hasOwn(report.cases, id) || statuses.has(id)) {
-      throw new Error(`判题测试与 cases.json 不一致（多出或重复用例 ${id}）`);
+  const cases = new Map(run.cases.map((item) => [item.id, item]));
+  const paths = { stage: report.stage, prefix: displayPrefix(report.target) };
+  return Object.entries(report.cases).map(([id, name]) => {
+    const item = cases.get(id);
+    if (item?.status === 'ok') return { name, passed: true };
+    if (item?.status === 'ignored') {
+      const unsupported = splitUnsupported(item.reason);
+      if (unsupported !== undefined) return { name, passed: true, unsupported };
+      throw new Error(`cases.json 里的 ${id} 被标成了 #[ignore]`);
     }
-    statuses.set(id, status === 'ok');
-  }
-  const passed = [...statuses.values()].filter(Boolean).length;
-  if (
-    statuses.size !== count ||
-    passed !== Number(summary[2]) ||
-    count - passed !== Number(summary[3])
-  ) {
-    throw new Error('判题测试与 cases.json 不一致，存在缺失、忽略或未完成的用例');
-  }
-
-  const blocks = new Map<string, string>();
-  const failureOutput = failures < 0 ? '' : body.slice(failures + '\nfailures:\n'.length);
-  const sections = failureOutput.split(/^---- (\S+) stdout ----\n/gm);
-  for (let index = 1; index < sections.length; index += 2) {
-    const block = sections[index + 1]!.split(/^failures:\s*$/m)[0]!.trim();
-    blocks.set(sections[index]!, block);
-  }
-  return Object.entries(report.cases).map(([id, name]) =>
-    statuses.get(id) === true ? { name, passed: true } : failedCase(name, blocks.get(id) ?? ''),
-  );
+    if (item !== undefined) return describeCase(name, item, paths);
+    return {
+      name,
+      passed: false,
+      skipped: true,
+      message: '没有轮到这一条：前面的要求用完了判题的时间。先解决它们，再判一次',
+    };
+  });
 }
 
 export function parseCargoReport(report: CargoReport): CaseResult[] {
@@ -250,7 +356,7 @@ export function parseCargoReport(report: CargoReport): CaseResult[] {
   if (ownEntry === undefined) return loadFailure(report, output);
   if (ownEntry.fresh) throw new Error('Cargo 复用了旧判题程序，无法确认它来自这次复制的代码');
   if (entries.length !== 1) throw new Error('Cargo 编译了多个 grade 入口，无法确认判题结果');
-  return readTestResults(report, output.testOutput);
+  return readTestResults(report);
 }
 
 export const cargoAdapter: ReporterAdapter = {

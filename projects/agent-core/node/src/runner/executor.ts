@@ -107,7 +107,8 @@ export class Executor {
 
       const reply = await this.requestModel(run, messages, signal, tools);
       if (reply.toolCalls.length === 0) {
-        events.finish(run.id, { status: 'completed', output: reply.content });
+        const { content: output, truncated } = reply;
+        events.finish(run.id, { status: 'completed', output, truncated });
         return;
       }
 

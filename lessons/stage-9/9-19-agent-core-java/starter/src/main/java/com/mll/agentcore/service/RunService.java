@@ -1,0 +1,126 @@
+package com.mll.agentcore.service;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.mll.agentcore.Todo;
+import com.mll.agentcore.domain.EventData;
+import com.mll.agentcore.domain.Ids;
+import com.mll.agentcore.domain.Message;
+import com.mll.agentcore.domain.Run;
+import com.mll.agentcore.domain.RunOutcome;
+import com.mll.agentcore.domain.RunStatus;
+import com.mll.agentcore.domain.Timestamps;
+import com.mll.agentcore.domain.ToolCall;
+import com.mll.agentcore.events.RunEvents;
+import com.mll.agentcore.runner.ActiveRuns;
+import com.mll.agentcore.runner.RunExecutor;
+import com.mll.agentcore.store.Json;
+import com.mll.agentcore.store.MessageStore;
+import com.mll.agentcore.store.RunStore;
+import com.mll.agentcore.store.SessionStore;
+import com.mll.agentcore.store.ToolCallStore;
+import com.mll.agentcore.tool.ToolRegistry;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * 调用方能对任务做的三件事：发起、取消、确认工具调用。
+ *
+ * <p>每个方法是一个事务，检查和写入之间不会插进别的写入。
+ * 要让执行器做的事用 publishEvent 发布，提交成功之后才会送到；回滚了就不会送到。
+ */
+@Service
+public class RunService {
+
+    private final SessionStore sessions;
+    private final RunStore runs;
+    private final MessageStore messages;
+    private final ToolCallStore toolCalls;
+    private final RunEvents events;
+    private final ToolRegistry tools;
+    private final Json json;
+    private final ApplicationEventPublisher publisher;
+
+    public RunService(
+            SessionStore sessions,
+            RunStore runs,
+            MessageStore messages,
+            ToolCallStore toolCalls,
+            RunEvents events,
+            ToolRegistry tools,
+            Json json,
+            ApplicationEventPublisher publisher) {
+        this.sessions = sessions;
+        this.runs = runs;
+        this.messages = messages;
+        this.toolCalls = toolCalls;
+        this.events = events;
+        this.tools = tools;
+        this.json = json;
+        this.publisher = publisher;
+    }
+
+    /** created 为 false 表示同一个幂等键已经创建过，run 是那个任务的当前状态。 */
+    public record CreateRunResult(Run run, boolean created) {}
+
+    // region 发起任务
+    /** 按规格的顺序：幂等键 → 会话归属 → 会话是否空闲，全部通过才创建。 */
+    public CreateRunResult create(String owner, CreateRunRequest request) {
+        // TODO 第 2 步：先调用 findReplay，有结果就返回它，created 为 false。然后检查会话、写会话、任务和 user 消息，
+        // 用 publisher 发布 RunExecutor.RunCreated，返回 runs.get(...)。错误用 ApiException 的几个静态方法。
+        // 这个方法需要 @Transactional 吗？
+        throw Todo.unfinished(2, "RunService.create");
+    }
+    // endregion 发起任务
+
+    // region 幂等键
+    private Optional<Run> findReplay(String owner, CreateRunRequest request) {
+        // TODO 第 8 步：没带幂等键时返回空。带了就按 owner 和键查，查到的任务 requestHash 和这次不同时是 idempotency_conflict。
+        if (request.idempotencyKey() == null) {
+            return Optional.empty();
+        }
+        throw Todo.unfinished(8, "RunService.findReplay");
+    }
+    // endregion 幂等键
+
+    // region 取消任务
+    /**
+     * 先写终态，提交后再叫停执行线程。终态写成功的那一刻任务就算取消了，
+     * 执行线程之后想写的任何事件都会被 RunEvents 拒绝，不用等它真的停下。
+     * 已结束的任务什么都不变，所以重复取消是安全的。
+     */
+    public Run cancel(String owner, String runId) {
+        // TODO 第 6 步：任务不存在是 404。写终态，写成功了才发布 ActiveRuns.RunCancelled。返回任务当前的样子。
+        throw Todo.unfinished(6, "RunService.cancel");
+    }
+    // endregion 取消任务
+
+    /** 任务和工具调用都存在、且属于调用方，否则 404。 */
+    @Transactional
+    public ToolCall requireToolCall(String owner, String runId, String callId) {
+        return runs.find(runId, owner)
+                .flatMap(run -> toolCalls.find(runId, callId))
+                .orElseThrow(() -> ApiException.notFound("工具调用"));
+    }
+
+    // region 确认工具调用
+    /** 按规格的顺序：是否存在 → 是否已有决定 → 是否正在等它 → 参数是否合法 → 记录决定。 */
+    public Run approve(String owner, String runId, String callId, ApprovalRequest request) {
+        // TODO 第 5 步：已有相同的决定直接返回，不同的是 approval_conflict；调用不在 waiting_approval 是 run_not_waiting_approval；
+        // 有 replacement 时先 checkArguments。然后记录决定、任务回到 running、写事件、发布 ApprovalDecided。
+        throw Todo.unfinished(5, "RunService.approve");
+    }
+    // endregion 确认工具调用
+
+    private void checkArguments(String toolName, JsonNode arguments) {
+        List<String> invalid = tools.find(toolName).orElseThrow().invalidFields(arguments);
+        if (!invalid.isEmpty()) {
+            throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "invalid_tool_arguments",
+                    "参数不合法：" + String.join("、", invalid), Map.of("fields", invalid));
+        }
+    }
+}

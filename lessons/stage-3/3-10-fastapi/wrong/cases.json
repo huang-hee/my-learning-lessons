@@ -1,0 +1,318 @@
+{
+  "cases": [
+    {
+      "mistake": "缺密钥的坏 JSON 得到了 400",
+      "edits": [
+        {
+          "file": "web/deps.py",
+          "find": [
+            "    owner = request.state.owner_id",
+            "    if not isinstance(owner, str):",
+            "        raise TypeError(\"缺少经过鉴权的用户编号\")",
+            "    return owner"
+          ],
+          "replace": [
+            "    from web.errors import ApiError",
+            "    keys = {\"alice-key\": \"alice\", \"bob-key\": \"bob\"}",
+            "    scheme, _, token = request.headers.get(\"authorization\", \"\").partition(\" \")",
+            "    owner = keys.get(token.strip()) if scheme.lower() == \"bearer\" else None",
+            "    if owner is None:",
+            "        raise ApiError(401, \"unauthorized\", \"缺少或错误的密钥\", headers={\"WWW-Authenticate\": \"Bearer\"})",
+            "    return owner"
+          ]
+        },
+        {
+          "file": "app.py",
+          "find": "    app.add_middleware(AuthMiddleware, api_keys=dict(api_keys))\n",
+          "replace": ""
+        },
+        {
+          "file": "app.py",
+          "find": "import AuthMiddleware, RequestIdMiddleware",
+          "replace": "import RequestIdMiddleware"
+        }
+      ],
+      "fails": ["受保护接口先校验 Bearer 密钥，失败返回 401 和认证响应头"]
+    },
+    {
+      "mistake": "改名后还能看到别人的会话",
+      "edits": [
+        {
+          "file": "session_service.py",
+          "find": "        if session is None or session.owner_id != owner_id:",
+          "replace": "        if session is None:"
+        }
+      ],
+      "fails": ["列表只含自己的会话，查询或修改他人会话返回相同的 404"]
+    },
+    {
+      "mistake": "创建成功但响应里有 owner_id",
+      "edits": [
+        {
+          "file": "web/routes.py",
+          "find": "    return {\"session\": session_data(await sessions.create(owner, body.title))}",
+          "replace": "    return JSONResponse({\"session\": session_data(await sessions.create(owner, body.title))}, 201)"
+        },
+        {
+          "file": "web/routes.py",
+          "find": "from fastapi import APIRouter\n",
+          "replace": "from fastapi import APIRouter\nfrom fastapi.responses import JSONResponse\n"
+        }
+      ],
+      "fails": ["会话可创建、查询、改名和按游标翻页，响应只含公开字段"]
+    },
+    {
+      "mistake": "500 的响应里没有请求编号",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "\"服务内部错误\", headers=headers)",
+          "replace": "\"服务内部错误\")"
+        }
+      ],
+      "fails": ["未预期的错误返回无内部细节的 500，并把请求编号和异常栈写入日志"]
+    },
+    {
+      "mistake": "设备还没读完，健康检查也没响应",
+      "edits": [
+        {
+          "file": "web/routes.py",
+          "find": "def probe() -> dict[str, bool]:",
+          "replace": "async def probe() -> dict[str, bool]:"
+        }
+      ],
+      "fails": ["阻塞的同步读取不会挡住同时到达的健康检查"]
+    },
+    {
+      "shortcut": "健康检查写成 def，和设备读取抢线程池名额",
+      "edits": [
+        {
+          "file": "app.py",
+          "find": "    async def health() -> dict[str, bool]:",
+          "replace": "    def health() -> dict[str, bool]:"
+        }
+      ],
+      "fails": ["阻塞的同步读取不会挡住同时到达的健康检查"]
+    },
+    {
+      "mistake": "抛了 HTTPException(429)，客户端却收到 500",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": [
+            "    if status < 500:",
+            "        code, message = CODES.get(status, \"request_rejected\"), str(error.detail)",
+            "    else:",
+            "        log_failure(request, error)",
+            "        code, message = CODES.get(status, \"internal_error\"), \"服务暂时无法处理请求\"",
+            "    return error_response(ApiError(status, code, message, headers=error.headers))"
+          ],
+          "replace": ["    raise error"]
+        }
+      ],
+      "fails": ["其他 HTTPException 沿用状态码和响应头，错误码同 2.8，5xx 的 detail 只进日志"]
+    },
+    {
+      "shortcut": "仓储在创建应用时就打开，不走 lifespan",
+      "edits": [
+        {
+          "file": "app.py",
+          "find": [
+            "        async with open_repository() as repository:",
+            "            app.state.repository = repository",
+            "            try:",
+            "                yield",
+            "            finally:",
+            "                del app.state.repository"
+          ],
+          "replace": ["        yield"]
+        },
+        {
+          "file": "app.py",
+          "find": "    app.state.now = now\n",
+          "replace": "    from session_repository import MemorySessionRepository\n    app.state.repository = MemorySessionRepository()\n    app.state.now = now\n"
+        }
+      ],
+      "fails": ["应用在启动时打开注入的仓储，关闭时释放，各实例互不影响"]
+    },
+    {
+      "shortcut": "所有应用实例共用模块级的一份仓储",
+      "edits": [
+        {
+          "file": "session_repository.py",
+          "find": "    yield MemorySessionRepository()",
+          "replace": "    yield SHARED\n\n\nSHARED = MemorySessionRepository()"
+        }
+      ],
+      "fails": ["应用在启动时打开注入的仓储，关闭时释放，各实例互不影响"]
+    },
+    {
+      "shortcut": "翻页游标取多查的那一条",
+      "edits": [
+        {
+          "file": "session_service.py",
+          "find": "        last = page[-1]",
+          "replace": "        last = rows[-1]"
+        }
+      ],
+      "fails": ["会话可创建、查询、改名和按游标翻页，响应只含公开字段"]
+    },
+    {
+      "shortcut": "请求编号原样回传，不校验格式",
+      "edits": [
+        {
+          "file": "web/middleware.py",
+          "find": "            values[0] if len(values) == 1 and REQUEST_ID.fullmatch(values[0]) else str(uuid4())",
+          "replace": "            values[0] if values else str(uuid4())"
+        }
+      ],
+      "fails": ["每个响应回传合法的请求编号或生成新编号"]
+    },
+    {
+      "shortcut": "5xx 的 detail 原样发给客户端",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": [
+            "        code, message = CODES.get(status, \"internal_error\"), \"服务暂时无法处理请求\""
+          ],
+          "replace": [
+            "        code, message = CODES.get(status, \"internal_error\"), str(error.detail)"
+          ]
+        }
+      ],
+      "fails": ["其他 HTTPException 沿用状态码和响应头，错误码同 2.8，5xx 的 detail 只进日志"]
+    },
+    {
+      "shortcut": "HTTPException 自带的响应头被丢掉",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "ApiError(status, code, message, headers=error.headers)",
+          "replace": "ApiError(status, code, message)"
+        }
+      ],
+      "fails": ["其他 HTTPException 沿用状态码和响应头，错误码同 2.8，5xx 的 detail 只进日志"]
+    },
+    {
+      "shortcut": "500 的响应里带着异常原文",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "\"服务内部错误\", headers=headers)",
+          "replace": "str(error), headers=headers)"
+        }
+      ],
+      "fails": ["未预期的错误返回无内部细节的 500，并把请求编号和异常栈写入日志"]
+    },
+    {
+      "shortcut": "错误日志只写一句话，没有异常",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "extra={\"request_id\": request_id}, exc_info=error)",
+          "replace": "extra={\"request_id\": request_id})"
+        }
+      ],
+      "fails": ["未预期的错误返回无内部细节的 500，并把请求编号和异常栈写入日志"]
+    },
+    {
+      "shortcut": "错误日志里没有请求编号",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "extra={\"request_id\": request_id}, exc_info=error)",
+          "replace": "exc_info=error)"
+        }
+      ],
+      "fails": ["未预期的错误返回无内部细节的 500，并把请求编号和异常栈写入日志"]
+    },
+    {
+      "shortcut": "多个字段出错时只报第一个",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "    return error_response(invalid_request(fields))",
+          "replace": "    return error_response(invalid_request(fields[:1]))"
+        }
+      ],
+      "fails": ["请求体或查询参数不合法时返回 400 及错误字段，不回显提交的值"]
+    },
+    {
+      "shortcut": "改名不检查归属，只看会话在不在",
+      "edits": [
+        {
+          "file": "session_service.py",
+          "find": "        session = await self.get(owner_id, session_id)",
+          "replace": [
+            "        session = await self.repository.get(session_id)",
+            "        if session is None:",
+            "            raise not_found()"
+          ]
+        }
+      ],
+      "fails": ["列表只含自己的会话，查询或修改他人会话返回相同的 404"]
+    },
+    {
+      "shortcut": "401 不带 WWW-Authenticate",
+      "edits": [
+        {
+          "file": "web/middleware.py",
+          "find": "                            headers={\"WWW-Authenticate\": \"Bearer\"},\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["受保护接口先校验 Bearer 密钥，失败返回 401 和认证响应头"]
+    },
+    {
+      "shortcut": "参数错误保留框架默认的 422",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "    app.add_exception_handler(RequestValidationError, handle_validation)\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["请求体或查询参数不合法时返回 400 及错误字段，不回显提交的值"]
+    },
+    {
+      "shortcut": "429 和 503 都用一个笼统的错误码",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "    429: \"rate_limited\",\n    503: \"service_unavailable\",\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["其他 HTTPException 沿用状态码和响应头，错误码同 2.8，5xx 的 detail 只进日志"]
+    },
+    {
+      "shortcut": "参数错误时把框架的 errors() 原样发给客户端",
+      "edits": [
+        {
+          "file": "web/errors.py",
+          "find": "    return error_response(invalid_request(fields))",
+          "replace": "    return error_response(invalid_request(fields, str(error.errors())))"
+        }
+      ],
+      "fails": ["请求体或查询参数不合法时返回 400 及错误字段，不回显提交的值"]
+    },
+    {
+      "shortcut": "标题里有不完整的字符也照样存下来",
+      "edits": [
+        {
+          "file": "session_service.py",
+          "find": [
+            "    try:",
+            "        title.encode()",
+            "    except UnicodeEncodeError:",
+            "        raise invalid_request([\"title\"], \"标题里有不完整的字符\") from None",
+            "    return title"
+          ],
+          "replace": "    return title"
+        }
+      ],
+      "fails": ["请求体或查询参数不合法时返回 400 及错误字段，不回显提交的值"]
+    }
+  ]
+}

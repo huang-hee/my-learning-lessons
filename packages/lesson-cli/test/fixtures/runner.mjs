@@ -1,6 +1,6 @@
 // 假的判题命令：按被测目录里 mode.txt 的内容模拟各种结果，用来测 lesson-cli 的判题流程
 import { spawn } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const [target, report] = process.argv.slice(2);
@@ -32,6 +32,53 @@ if (mode === 'import-error') {
       '<testcase classname="tests/a.test.ts" name="tests/a.test.ts"><failure message="SyntaxError: Unexpected token"/></testcase>',
     ),
   );
+  process.exit(1);
+}
+if (mode.startsWith('port-taken')) {
+  // 判题代码发现端口被占：第一次写下说明，第二次正常（always 时每次都写）
+  const again = join(target, 'attempts.txt');
+  const attempts = (existsSync(again) ? Number(readFileSync(again, 'utf8')) : 0) + 1;
+  writeFileSync(again, String(attempts));
+  if (attempts === 1 || mode.endsWith('always')) {
+    writeFileSync(process.env.MLL_JUDGE_ENVIRONMENT, '端口被占了');
+    writeFileSync(report, junit('<testcase name="要求一"><failure message="连错了"/></testcase>'));
+    process.exit(1);
+  }
+  writeFileSync(report, junit('<testcase name="要求一"/>'));
+  process.exit(0);
+}
+if (mode === 'environment') {
+  writeFileSync(
+    report,
+    JSON.stringify({ results: [], environment: '依赖下载失败\n检查网络后重试' }),
+  );
+  process.exit(1);
+}
+if (mode === 'prepare') {
+  // 下载依赖用的时间比判题限时长，之后很快判完
+  writeFileSync(process.env.LESSON_PREPARE_FILE, '正在下载依赖');
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  rmSync(process.env.LESSON_PREPARE_FILE);
+  writeFileSync(report, JSON.stringify({ results: [{ name: '要求一', passed: true }] }));
+  process.exit(0);
+}
+if (mode.startsWith('not-run')) {
+  // 第二条没有跑到：测试进程中途结束了。冒号后面是测试工具的输出
+  const notRun = { skipped: true, message: '测试进程没有跑到这一条', actual: '退出码是 1' };
+  writeFileSync(
+    report,
+    JSON.stringify({
+      results: [
+        { name: '要求一', passed: true },
+        { name: '要求二', passed: false, ...notRun },
+      ],
+    }),
+  );
+  console.log(mode.slice('not-run:'.length));
+  process.exit(1);
+}
+if (mode === 'killed') {
+  console.error("process didn't exit successfully: (signal: 9, SIGKILL: kill)");
   process.exit(1);
 }
 if (mode === 'crash') {

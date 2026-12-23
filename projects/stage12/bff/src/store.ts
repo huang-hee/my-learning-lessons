@@ -14,7 +14,7 @@ import { ProjectStore } from './agent-project-store.ts';
 import type { AgentRun } from './agent.ts';
 import { DesktopStore } from './desktop-store.ts';
 import { EnterpriseStore } from './enterprise-store.ts';
-import { BffError } from './errors.ts';
+import { BffError, quotaExceeded } from './errors.ts';
 import { TaskStore } from './task-store.ts';
 
 export interface Session {
@@ -47,7 +47,17 @@ export interface RunRecord extends Omit<Run, 'knowledgePlan' | 'agentSnapshot'> 
 
 export type RunSubmission = { input: string; projectId?: string } | { knowledgeKey: string };
 
-interface Reservation {
+export const MAX_WORKSPACES = 20;
+export const MAX_WORKSPACE_SESSIONS = 500;
+export const MAX_SESSION_RUNS = 100;
+
+export interface PendingRun {
+  key: string;
+  context: Stage12RequestContext;
+  reservation: Reservation;
+}
+
+export interface Reservation {
   sessionId: string;
   input: string;
   requestId: string;
@@ -221,16 +231,24 @@ export class Store {
   }
 
   createWorkspace(context: Stage12RequestContext, name: string): Stage12Workspace {
-    this.workspace(context);
-    const workspace = this.#db
-      .prepare(
-        `INSERT INTO workspaces (id, name, tenant_id, subject_id)
-         VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, subject_id, name) DO NOTHING
-         RETURNING id, name`,
-      )
-      .get(randomUUID(), name, context.tenantId, context.subjectId);
-    if (!workspace) throw new BffError(409, 'invalid_request', '工作区名称已存在');
-    return workspace as unknown as Stage12Workspace;
+    return this.#transaction(() => {
+      const workspace = this.#db
+        .prepare(
+          `INSERT INTO workspaces (id, name, tenant_id, subject_id)
+           VALUES (?, ?, ?, ?) ON CONFLICT (tenant_id, subject_id, name) DO NOTHING
+           RETURNING id, name`,
+        )
+        .get(randomUUID(), name, context.tenantId, context.subjectId);
+      if (!workspace) throw new BffError(409, 'invalid_request', '工作区名称已存在');
+      if (this.listWorkspaces(context).length > MAX_WORKSPACES) {
+        throw quotaExceeded(
+          'workspaces',
+          MAX_WORKSPACES,
+          `每人在一个租户内最多有 ${MAX_WORKSPACES} 个工作区`,
+        );
+      }
+      return workspace as unknown as Stage12Workspace;
+    });
   }
 
   ownsWorkspace(
@@ -274,6 +292,17 @@ export class Store {
         }
       }
 
+      const { count } = this.#db
+        .prepare('SELECT COUNT(*) AS count FROM sessions WHERE workspaceId = ?')
+        .get(workspaceId) as { count: number };
+      if (count >= MAX_WORKSPACE_SESSIONS) {
+        throw quotaExceeded(
+          'sessions',
+          MAX_WORKSPACE_SESSIONS,
+          `一个工作区最多有 ${MAX_WORKSPACE_SESSIONS} 个会话，请换一个工作区`,
+        );
+      }
+
       const session = { id: randomUUID(), workspaceId, title, createdAt: new Date().toISOString() };
       this.#db
         .prepare('INSERT INTO sessions (id, workspaceId, title, createdAt) VALUES (?, ?, ?, ?)')
@@ -314,6 +343,14 @@ export class Store {
       .get(id, context.tenantId, context.subjectId) as unknown as RunRecord | undefined;
   }
 
+  hasRunRequest(context: Stage12RequestContext, key: string): boolean {
+    return (
+      this.#db
+        .prepare('SELECT 1 FROM run_requests WHERE tenant_id = ? AND subject_id = ? AND key = ?')
+        .get(context.tenantId, context.subjectId, key) !== undefined
+    );
+  }
+
   checkRunReservation(
     context: Stage12RequestContext,
     sessionId: string,
@@ -335,20 +372,38 @@ export class Store {
       }
       return existing;
     }
-    if (
-      this.#db
-        .prepare('SELECT 1 FROM run_requests WHERE sessionId = ? AND runId IS NULL')
-        .get(sessionId)
-    ) {
+    if (this.pendingRun(sessionId)) {
       throw new BffError(
         409,
         'invalid_request',
-        '会话有一笔结果待确认的创建请求，请用原幂等键重试',
+        '上一次提交的结果还没有确认，正在自动恢复，请稍后重试',
         true,
         { reason: 'run_creation_pending' },
       );
     }
     return undefined;
+  }
+
+  /** 读出结果待确认的创建，连同原键和提交人，不依赖客户端就能重放。 */
+  pendingRun(sessionId: string): PendingRun | undefined {
+    const row = this.#db
+      .prepare('SELECT * FROM run_requests WHERE sessionId = ? AND runId IS NULL')
+      .get(sessionId) as unknown as
+      (Reservation & { tenant_id: string; subject_id: string; key: string }) | undefined;
+    if (!row) return undefined;
+    const { tenant_id: tenantId, subject_id: subjectId, key, ...reservation } = row;
+    return {
+      key,
+      context: { tenantId, subjectId, requestId: row.requestId, scopes: ['runs:write'] },
+      reservation,
+    };
+  }
+
+  pendingRunSessions(): string[] {
+    return this.#db
+      .prepare('SELECT sessionId FROM run_requests WHERE runId IS NULL ORDER BY rowid')
+      .all()
+      .map(({ sessionId }) => sessionId as string);
   }
 
   reserveRun(
@@ -365,6 +420,13 @@ export class Store {
 
       const session = this.findSession(context, sessionId);
       if (!session) throw new Error('创建运行前必须确认会话归属');
+      if (this.listRuns(sessionId).length >= MAX_SESSION_RUNS) {
+        throw quotaExceeded(
+          'runs',
+          MAX_SESSION_RUNS,
+          `一个会话最多有 ${MAX_SESSION_RUNS} 次运行，请新建会话`,
+        );
+      }
       const upstreamSessionId = session.upstreamSessionId;
       const knowledgeKey = 'knowledgeKey' in submission ? submission.knowledgeKey : null;
       const agentSnapshot =

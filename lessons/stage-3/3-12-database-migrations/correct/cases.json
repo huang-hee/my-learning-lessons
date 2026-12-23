@@ -1,0 +1,73 @@
+{
+  "cases": [
+    {
+      "title": "手写提交回滚，窗口函数取最后一条",
+      "edits": [
+        {
+          "file": "database.py",
+          "find": "        async with self.sessions.begin() as session:\n            yield session\n",
+          "replace": "        async with self.sessions() as session:\n            try:\n                yield session\n            except BaseException:\n                await session.rollback()\n                raise\n            await session.commit()\n"
+        },
+        {
+          "file": "postgres_repository.py",
+          "find": "        last = aliased(MessageRow)\n        last_id = (\n            select(MessageRow.id)\n            .where(MessageRow.session_id == SessionRow.id)\n            .order_by(MessageRow.created_at.desc(), MessageRow.id.desc())\n            .limit(1)\n            .correlate(SessionRow)\n            .scalar_subquery()\n        )\n",
+          "replace": "        position = func.row_number().over(\n            partition_by=MessageRow.session_id,\n            order_by=(MessageRow.created_at.desc(), MessageRow.id.desc()),\n        )\n        ranked = select(MessageRow, position.label(\"position\")).subquery()\n        last = aliased(MessageRow, ranked)\n"
+        },
+        {
+          "file": "postgres_repository.py",
+          "find": ".outerjoin(last, last.id == last_id)",
+          "replace": ".outerjoin(last, (last.session_id == SessionRow.id) & (ranked.c.position == 1))"
+        }
+      ]
+    },
+    {
+      "title": "改名时先取出对象再改属性",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": "        statement = (\n            update(SessionRow)\n            .where(SessionRow.id == session_id)\n            .values(title=title, updated_at=updated_at)\n            .returning(SessionRow.id)\n        )\n        return await self.db.scalar(statement) is not None\n",
+          "replace": "        row = await self.db.get(SessionRow, session_id, with_for_update=True)\n        if row is None:\n            return False\n        row.title, row.updated_at = title, updated_at\n        await self.db.flush()\n        return True\n"
+        }
+      ]
+    },
+    {
+      "title": "等锁时限写在迁移文件里，多打日志",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": "            connection.execute(text(\"SET LOCAL lock_timeout = '3s'\"))\n",
+          "replace": "            print(\"开始迁移\")\n"
+        },
+        {
+          "file": "migrations/versions/0002_archived.py",
+          "find": "def upgrade() -> None:\n",
+          "replace": "def upgrade() -> None:\n    op.execute(\"SET LOCAL lock_timeout = '1s'\")\n"
+        }
+      ]
+    },
+    {
+      "title": "用一张表的锁让迁移排队",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": "text(f\"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})\")",
+          "replace": "text(\"CREATE TABLE IF NOT EXISTS migration_lock (id int)\")"
+        },
+        {
+          "file": "migrations/env.py",
+          "find": "            connection.execute(text(\"SET LOCAL lock_timeout = '3s'\"))\n",
+          "replace": "            connection.execute(text(\"LOCK TABLE migration_lock\"))\n            connection.execute(text(\"SET LOCAL lock_timeout = '3s'\"))\n"
+        },
+        {
+          "file": "migrations/env.py",
+          "find": "compare_server_default=True",
+          "replace": "compare_server_default=True,\n            include_name=lambda name, kind, _: name != 'migration_lock'"
+        }
+      ]
+    },
+    {
+      "title": "不用 ORM 对象，全部写 SQL；会话级咨询锁跨过每个迁移各自的事务",
+      "files": "core_style"
+    }
+  ]
+}

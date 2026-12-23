@@ -1,5 +1,5 @@
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export class InstanceLockError extends Error {}
@@ -26,15 +26,15 @@ const SQLITE_NOTADB = 26;
  * - 锁的是另一个文件，主库照常可读，运行时仍能用 sqlite3 命令查看数据。
  */
 export function acquireInstanceLock(dbPath: string): InstanceLock {
-  const lockPath = `${dbPath}.lock`;
   try {
-    mkdirSync(dirname(lockPath), { recursive: true });
+    mkdirSync(dirname(dbPath), { recursive: true });
   } catch (error) {
     throw new InstanceLockError(
-      `无法创建数据目录 ${dirname(lockPath)}：${reasonOf(error)}。请检查 DB_PATH 和目录权限。`,
+      `无法创建数据目录 ${dirname(dbPath)}：${reasonOf(error)}。请检查 DB_PATH 和目录权限。`,
       { cause: error },
     );
   }
+  const lockPath = `${realPathOf(dbPath)}.lock`;
 
   let db: DatabaseSync;
   try {
@@ -63,6 +63,25 @@ export function acquireInstanceLock(dbPath: string): InstanceLock {
       db.close();
     },
   };
+}
+
+/**
+ * 数据文件的真实路径。锁文件名由它得来：按传入的路径拼的话，
+ * 通过符号链接指到同一个数据文件的两个实例会各锁各的。
+ */
+function realPathOf(dbPath: string): string {
+  if (lstatSync(dbPath, { throwIfNoEntry: false }) === undefined) {
+    // 第一次启动，数据文件还没创建：所在目录已经存在，只解析目录
+    return join(realpathSync(dirname(dbPath)), basename(dbPath));
+  }
+  try {
+    return realpathSync(dbPath);
+  } catch (error) {
+    throw new InstanceLockError(
+      `DB_PATH ${dbPath} 是符号链接，但它指向的文件不存在：${reasonOf(error)}。请改成真实的文件路径。`,
+      { cause: error },
+    );
+  }
 }
 
 /** 只有「被占用」才是实例冲突，其余错误如实说明，不让学习者朝错误的方向排查。 */

@@ -3,7 +3,9 @@ lesson: '8.7'
 language: rust
 goals:
   - 说清创建迭代器、取一项和消费迭代器时分别会执行什么
-  - 判断闭包何时借用或持有外部数据，以及调用是否会交出捕获的值
+  - 判断该用 iter、iter_mut 还是 into_iter，并写出自己的迭代器
+  - 判断该用 collect 收集成什么，遇到坏数据时是停下还是跳过
+  - 判断闭包何时借用或持有外部数据，看懂调用它、存放它时的报错
   - 写出先筛选后截断的日志统计，让读取停在最后一条所需的匹配上
 prerequisites:
   - '8.2'
@@ -33,20 +35,22 @@ prerequisites:
 共读 6 行
 ```
 
-两条匹配藏在六行里，第七行本来也是告警，程序没有读到它。想想用 JavaScript 数组写 `filter(...).map(...).slice(0, 2)` 会怎样。数组的 `filter` 会先处理整份数组，`slice` 再截取结果。日志源如果一直在产出数据，等全部读完才截取就可能一直拿不到结果。Rust 这条管道由下游按需取值。8.17 的 Agent 服务会把类似的筛选、截断思路用到资料处理上。
+两条匹配藏在六行里，第七行本来也是告警，程序没有读到它。想想用 JavaScript 数组写 `filter(...).map(...).slice(0, 2)` 会怎样。数组的 `filter` 会先处理整份数组，`slice` 再截取结果。日志源如果一直在产出数据，等全部读完才截取就可能一直拿不到结果。Rust 这条管道由下游按需取值。8.17 的 Agent 服务读配置时用的是同一种写法：按逗号拆开，去掉空白，筛掉空项，再收集成列表。
 
 ## 原理
 
+[8.5](/stage-8/8-5-error-handling/) 的第 2 步写过一次闭包：`map_err(|source| PolicyError::Read { path, source })`。你把一小段代码交出去，由 `map_err` 决定什么时候执行。这节课的 `map`、`filter_map`、`fold` 都这样接收闭包。先看它们什么时候执行，再看闭包怎样带着外面的变量走。
+
 ### 创建管道后，转换还没有开始
 
-下面的例子给每次转换加了打印。先预测「已建管道」和第一次「转换」谁先出现。两个小示例都从仓库根目录运行。
+下面的例子给每次转换加了打印。先预测「已建管道」和第一次「转换」谁先出现。小例子都在示例目录运行，从仓库根目录进入：
 
-```text
-cd lessons/stage-8/8-7-iterators-closures/solution
-cargo run --locked --quiet --example pull
+```bash
+cd lessons/stage-8/8-7-iterators-closures/examples
+cargo run -q --bin pull
 ```
 
-```rust file="../../../../lessons/stage-8/8-7-iterators-closures/solution/examples/pull.rs" lines="1-11"
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/pull.rs" lines="1-11"
 ```
 
 ```text title="运行输出"
@@ -61,6 +65,113 @@ cargo run --locked --quiet --example pull
 
 `take(1)` 从当前位置起最多让一项通过，`collect` 才开始持续取值，并把这次拿到的项装进 `Vec`。因此 810 没触发转换。这里 `collect` 接管了传给它的迭代器。要留着原迭代器继续取后面的项，可以先调用 `by_ref()` 借出它，再在借出的迭代器上做 `take` 和 `collect`。这与 JavaScript generator 的按需推进相似，Rust 这里用 `Option` 表达取到了什么。
 
+### 和 JavaScript 的两种写法对照
+
+惰性不是 Rust 独有的。JavaScript 数组的 `map`、`filter` 每步都处理完整个数组，但先用 `values()` 取出迭代器，后面的同名方法就按需取值：
+
+```js file="../../../../lessons/stage-8/8-7-iterators-closures/examples/other/lazy.mjs" lines="1-14"
+```
+
+```bash
+node other/lazy.mjs
+```
+
+```text title="运行输出"
+数组方法 [ 680, 720 ] 读了 5 行
+管道建好 读了 0 行
+迭代器方法 [ 680, 720 ] 读了 4 行
+```
+
+第二条管道建好时一行没读，取够两笔就停在第 4 行，和 Rust 一样。所以真正的区别有两处。
+
+**哪种是默认。** JavaScript 里顺手写出来的是数组方法，要多写一个 `.values()` 才惰性。Rust 的 `map`、`filter` 只有惰性的这一种，想要数组得自己调用 `collect`。
+
+**管道是什么。** 把 Rust 管道的类型打印出来：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/concrete.rs" lines="3-14"
+```
+
+```bash
+cargo run -q --bin concrete
+```
+
+```text title="运行输出"
+core::iter::adapters::take::Take<core::iter::adapters::filter::Filter<core::iter::adapters::map::Map<core::slice::iter::Iter<'_, &str>, concrete::main::{{closure}}>, concrete::main::{{closure}}>>
+占 24 字节
+[680, 720]
+```
+
+从外往里读：`Take` 包着 `Filter`，`Filter` 包着 `Map`，最里面是切片的迭代器，两个 `{{closure}}` 是那两个闭包。整条管道是一个写代码时就定下来的具体类型，也就是 [8.6](/stage-8/8-6-traits-generics/) 讲的泛型。24 字节里，切片迭代器存了两个地址，`Take` 存了还剩几个名额，两个闭包没有捕获任何东西，不占地方。`map`、`filter` 这几步不申请堆内存，也没有中间数组。JavaScript 的每一层是运行时创建的迭代器对象，每取一项都返回一个 `{ value, done }`。
+
+### `iter`、`iter_mut`、`into_iter`：借用、改、拿走
+
+从一个 `Vec` 拿到迭代器有三种方法，对应 [8.2](/stage-8/8-2-ownership-borrowing/) 的三种用法。让程序自己说出每一项是什么类型：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/three_iters.rs" lines="3-25"
+```
+
+```bash
+cargo run -q --bin three_iters
+```
+
+```text title="运行输出"
+iter 给的是 &u32：500
+iter 给的是 &u32：650
+iter_mut 给的是 &mut u32
+iter_mut 给的是 &mut u32
+改过之后：[550, 700]
+into_iter 给的是 alloc::string::String
+into_iter 给的是 alloc::string::String
+文本没有复制：true
+```
+
+| 方法 | 每项是 | `for` 里的简写 | 之后集合还能用吗 |
+| --- | --- | --- | --- |
+| `v.iter()` | `&T`，只读 | `for x in &v` | 能 |
+| `v.iter_mut()` | `&mut T`，能改 | `for x in &mut v` | 能，已经改过 |
+| `v.into_iter()` | `T`，归你了 | `for x in v` | 不能 |
+
+`for x in &v` 就是 `for x in v.iter()`。8.2 里循环完 `versions` 再用报 `E0382`，正是因为直接写 `for x in versions` 会调用 `into_iter`。最后一行说明「拿走」只是换了主人：`String` 的文字还在原来那块内存，没有复制。
+
+选法从上往下试。只看，用 `iter()`；要原地改，用 `iter_mut()`；要把元素装进别的集合，原来的又不用了，用 `into_iter()`，省掉一次 `clone`。
+
+`iter()` 给的是引用，再接 `filter` 又多一层，因为 `filter` 只把每一项借给闭包看。于是最常见的报错是这个：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/bad_compare.rs" lines="1-5"
+```
+
+```bash
+cargo check -q --bin bad_compare
+```
+
+```text title="运行输出（节选）"
+error[E0308]: mismatched types
+ --> src/bin/bad_compare.rs:3:53
+  |
+3 |     let high = limits.iter().filter(|limit| limit > 600).count();
+  |                                                     ^^^ expected `&&_`, found integer
+  |
+  = note: expected reference `&&_`
+                  found type `{integer}`
+```
+
+`expected &&_` 是说左边的 `limit` 是引用的引用，右边却是一个数字。三种改法的结果一样：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/compare.rs" lines="2-10"
+```
+
+```bash
+cargo run -q --bin compare
+```
+
+```text title="运行输出"
+1
+1
+[650]，原来的还在：[500, 650]
+```
+
+第一种用 `**` 解开两层。第二种在参数位置写 `&&limit`，按形状拆掉两层引用，和 `match` 的模式是一回事。第三种先用 `copied()` 把每项复制成数字，只适合 `u32` 这类复制很便宜的类型。
+
 ### 筛选的位置决定什么时候停
 
 <Figure
@@ -73,17 +184,139 @@ cargo run --locked --quiet --example pull
 
 如果改成先 `take(2)` 再筛，看到的只是原始日志的前两行，两条都不符合本次查询。上限限制的是需要交付的结果数。稀疏匹配时，拿到这几条结果需要扫描多少原始行，取决于它们的位置。
 
+### 自己写一个迭代器
+
+`Iterator` 要你写的只有 `next`。下面用一个结构体把筛选写出来，不用 `filter_map`：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/own_iter.rs" lines="1-22"
+```
+
+结构体里放上游 `lines` 和一个计数。`next` 一直向上游要，直到碰到有效告警才返回。上游没有了，`?` 就让它跟着返回 `None`，相当于 [3.4](/stage-3/3-4-generators-context-managers/) 里 Python 迭代器抛出 `StopIteration`。下面的 `warnings()` 用五行日志造出一个 `Warnings`。没有给它写过 `take`、`sum`、`max`，照样能用：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/own_iter.rs" lines="38-49"
+```
+
+```bash
+cargo run -q --bin own_iter
+```
+
+```text title="运行输出"
+建好时读了 0 行
+Some(680)，读了 2 行
+Some(720)，读了 4 行
+前两笔合计 1400
+最高 Some(810)
+第 1 笔 680
+第 2 笔 720
+第 3 笔 810
+```
+
+`take`、`sum`、`enumerate` 都是 `Iterator` 的默认方法，实现只靠反复调用 `next`，所以有了 `next` 就都有了。建好时读了 0 行，也是因为没人调用 `next`。本课练习用 `filter_map` 一行就够，写成这样的结构体同样能通过判题。需要记住「读了几行」这类状态、或者要给管道起一个类型名时，才值得自己写。
+
+### `collect` 能收集成什么
+
+`collect` 做成什么由等着接收的类型决定，所以前面常要标上类型：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/collects.rs" lines="4-23"
+```
+
+```bash
+cargo run -q --bin collects
+```
+
+```text title="运行输出"
+[500, 650] "v1v2" v2=650
+遇错就停：Ok([680, 720])，读了 2 行
+跳过坏行：[680, 720]
+遇错就停：Err(ParseIntError { kind: InvalidDigit })，读了 2 行
+跳过坏行：[680, 720]
+```
+
+第一行是三种成功的结果。数字收成 `Vec`，字符串片段首尾相接成 `String`，二元组 `(键, 值)` 收成 `HashMap`，键相同时后来的覆盖前面的。
+
+后面四行是两种对待坏数据的约定。每项是 `Result` 时，可以整体收成 `Result<Vec<_>, E>`：全部成功才得到 `Ok(Vec)`，碰到第一个 `Err` 就停，把它交出来。第二份输入有四行，读到第 2 行的 `unknown` 就结束，后面的 `abc` 没有看。`filter_map` 配 `.ok()` 则跳过坏行继续。
+
+选哪个看坏数据意味着什么。本课统计的是日志，混进几行格式不对的很正常，跳过。导入一份制度表时少一行就算错账，应当停下来报告。8.17 从数据库读多行用的就是前一种，`collect::<rusqlite::Result<_>>()`，有一行读不出来就整体失败。
+
+不标类型，编译器不知道该做成哪一种：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/bad_collect.rs" lines="1-4"
+```
+
+```bash
+cargo check -q --bin bad_collect
+```
+
+```text title="运行输出（节选）"
+error[E0283]: type annotations needed
+    --> src/bin/bad_collect.rs:2:9
+     |
+   2 |     let amounts = ["680", "720"].into_iter().map(str::len).collect();
+     |         ^^^^^^^                                            ------- type must be known at this point
+     |
+     = note: the type must implement `FromIterator<usize>`
+note: required by a bound in `collect`
+```
+
+照 `help` 写成 `let amounts: Vec<_>`，`_` 表示元素类型让编译器推断。也可以写在方法上：`collect::<Vec<_>>()`。
+
+每项是 `Option` 时同理：收成 `Option<Vec<_>>`，碰到第一个 `None` 就停，整体得到 `None`。
+
+### 迭代器链会比手写循环慢吗
+
+同一件事写四遍：一百万笔金额，把超过 650 元的部分加起来。先是下标循环和迭代器链：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/speed.rs" lines="4-22"
+```
+
+再加两种看起来差不多的写法。`boxed` 从哪头读要到运行时才知道，只能返回 `Box<dyn Iterator>`。`collected` 每一步都先 `collect` 成 `Vec`：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/speed.rs" lines="24-48"
+```
+
+每种跑 21 次，取中间那次。先量优化构建，再量默认构建：
+
+```bash
+cargo run -q --release --bin speed
+```
+
+```text title="运行输出（数字取决于机器）"
+下标循环   0.09 毫秒
+迭代器链   0.08 毫秒
+装进 dyn   0.94 毫秒
+多余收集   1.04 毫秒
+```
+
+```bash
+cargo run -q --bin speed
+```
+
+```text title="运行输出（数字取决于机器）"
+下标循环   2.65 毫秒
+迭代器链   8.81 毫秒
+装进 dyn   12.15 毫秒
+多余收集   20.89 毫秒
+```
+
+这些数字是在一台同时忙着别的事的 Apple 芯片笔记本上量的，看是不是同一个量级就好，别比较小数。
+
+优化以后，前两种一样快。这就是常说的**零成本抽象**：多数迭代器链写出来，和你自己手写的循环一样快。它不是说「不花时间」，也不是「怎么写都快」，靠的是编译器能把 `next()` 和闭包展开、合成一个循环。看不见或展不开时就不成立：
+
+- **默认构建**不展开，每取一项都真的调用好几层函数，这里的用时是下标循环的三倍多。测快慢要加 `--release`，8.16 会再量一次。
+- **`dyn Iterator`** 要到运行时才知道调用哪个 `next`，没法展开，原因和 [8.6](/stage-8/8-6-traits-generics/) 量过的动态分发一样。平均到每一项大约多一纳秒，每一项里要读文件、查数据库时看不出来。
+- **多余的 `collect`** 要申请内存，把数据多抄两遍。这是多做了事，和用不用迭代器无关。能接着往下链，就别先收集。
+
+例外不止这三种。例如用 `for` 去取 `chain` 接起来的两段，每一项都要先判断走到了哪一段，可能比写两个循环慢。真在意快慢，就用优化构建量一下。
+
 ### 闭包怎样带着状态一起走
 
 闭包是可以捕获外部变量的匿名函数，例如 `|candidate| candidate == scope`。熟悉 React 的话，可以把它想成组件传给子组件的回调。Rust 编译器会继续追踪回调对外部值的借用或所有权。
 
-从上面进入的 `solution` 目录继续运行下面的示例。
-
-```text
-cargo run --locked --quiet --example capture
+```bash
+cargo run -q --bin capture
 ```
 
-```rust file="../../../../lessons/stage-8/8-7-iterators-closures/solution/examples/capture.rs" lines="1-24"
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/capture.rs" lines="1-24"
 ```
 
 ```text title="运行输出"
@@ -105,6 +338,187 @@ cargo run --locked --quiet --example capture
 - `FnOnce` 按值接收闭包，允许把捕获值交出去。`into_receipt` 把自己的 `String` 交给调用者，只能用这份闭包调用一次。能够通过共享借用调用的闭包也能满足 `FnMut` 和 `FnOnce` 的要求。
 
 `filter_map` 接收可反复调用的 `FnMut`。这让它既能使用只读的比较规则，也能接受需要更新状态的回调。
+
+### 调用闭包的四个报错
+
+`FnOnce` 只能调用一次，不是靠自觉。把上面的 `into_receipt` 调用两次：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/bad_call_twice.rs" lines="2-5"
+```
+
+```bash
+cargo check -q --bin bad_call_twice
+```
+
+```text title="运行输出（节选）"
+error[E0382]: use of moved value: `into_receipt`
+ --> src/bin/bad_call_twice.rs:5:20
+  |
+4 |     println!("{}", into_receipt());
+  |                    -------------- `into_receipt` moved due to this call
+5 |     println!("{}", into_receipt());
+  |                    ^^^^^^^^^^^^ value used here after move
+  |
+note: closure cannot be invoked more than once because it moves the variable `receipt` out of its environment
+ --> src/bin/bad_call_twice.rs:3:32
+  |
+3 |     let into_receipt = move || receipt;
+  |                                ^^^^^^^
+note: this value implements `FnOnce`, which causes it to be moved when called
+ --> src/bin/bad_call_twice.rs:4:20
+  |
+4 |     println!("{}", into_receipt());
+  |                    ^^^^^^^^^^^^
+```
+
+就是 8.2 的 `E0382`，只是被移动的换成了闭包自己。两段 `note` 说清了来龙去脉：闭包体把 `receipt` 移了出去，所以它只实现了 `FnOnce`；调用 `FnOnce` 会把闭包一起用掉。
+
+接收方要求 `Fn`，闭包却要交出捕获的值，会报 `E0507`：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/bad_fn_moves.rs" lines="1-8"
+```
+
+```bash
+cargo check -q --bin bad_fn_moves
+```
+
+```text title="运行输出（节选）"
+error[E0507]: cannot move out of `receipt`, a captured variable in an `Fn` closure
+ --> src/bin/bad_fn_moves.rs:7:25
+  |
+6 |     let receipt = String::from("差旅告警回执");
+  |         -------   ---------------------------- move occurs because `receipt` has type `String`, which does not implement the `Copy` trait
+  |         |
+  |         captured outer variable
+7 |     print_twice(move || receipt);
+  |                 ------- ^^^^^^^ `receipt` is moved here
+  |                 |
+  |                 captured by this `Fn` closure
+  |
+help: `Fn` and `FnMut` closures require captured values to be able to be consumed multiple times, but `FnOnce` closures may consume them only once
+ --> src/bin/bad_fn_moves.rs:1:27
+  |
+1 | fn print_twice(make: impl Fn() -> String) {
+  |                           ^^^^^^^^^^^^^^
+```
+
+`print_twice` 要调用两次，参数写的是 `impl Fn`。闭包第一次就把 `receipt` 交出去了，第二次没有东西可交。最后一段 `help` 指着第 1 行，说明要求是从那个签名来的。
+
+改法看谁对。确实要多次调用，就让闭包每次交出一份新的，写 `move || receipt.clone()`。只会调用一次，就把签名放宽成 `impl FnOnce() -> String`。自己写接收闭包的函数时，先试 `FnOnce`，不够再收紧成 `FnMut`、`Fn`：要求越少，能传进来的闭包越多。8.8 的加载函数只在缓存没有命中时调用一次，签名就是 `FnOnce`。
+
+要求 `Fn` 时，闭包也不能改外面的变量，否则报 `E0594`。想顺手数一下查了几次：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/bad_fn_mutates.rs" lines="1-12"
+```
+
+```bash
+cargo check -q --bin bad_fn_mutates
+```
+
+```text title="运行输出（节选）"
+error[E0594]: cannot assign to `over`, as it is a captured variable in a `Fn` closure
+ --> src/bin/bad_fn_mutates.rs:8:9
+  |
+1 | fn check_twice(check: impl Fn(u32) -> bool) {
+  |                       -------------------- change this to accept `FnMut` instead of `Fn`
+...
+6 |     let mut over = 0;
+  |         -------- `over` declared here, outside the closure
+7 |     check_twice(|amount| {
+  |     ----------- -------- in this closure
+  |     |
+  |     expects `Fn` instead of `FnMut`
+8 |         over += 1;
+  |         ^^^^^^^^^ cannot assign
+```
+
+第一处标注已经给了办法：把签名放宽成 `mut check: impl FnMut(u32) -> bool`。参数前面也要加 `mut`，不加就是最后一种报错 `E0596`。它在自己的变量上更常见，忘了写 `let mut`：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/bad_not_mut.rs" lines="2-6"
+```
+
+```bash
+cargo check -q --bin bad_not_mut
+```
+
+```text title="运行输出（节选）"
+error[E0596]: cannot borrow `record` as mutable, as it is not declared as mutable
+ --> src/bin/bad_not_mut.rs:3:9
+  |
+3 |     let record = || seen += 1;
+  |         ^^^^^^      ---- calling `record` requires mutable binding due to mutable borrow of `seen`
+  |         |
+  |         not mutable
+4 |     record();
+  |     ------ cannot borrow as mutable
+5 |     record();
+  |     ------ cannot borrow as mutable
+  |
+help: consider changing this to be mutable
+  |
+3 |     let mut record = || seen += 1;
+  |         +++
+```
+
+`record` 会改它借来的 `seen`，调用一次就要可变借用 `record` 一次，和对 `Vec` 调用 `push` 前要写 `let mut` 是同一条规则。照 `help` 加上 `mut` 即可。
+
+### 把闭包存起来
+
+`scope_matcher` 返回的闭包用完就丢。想把规则留在结构体里反复使用，字段要写什么类型？闭包的类型没有名字，写不出来，办法有两个，正好是 8.6 的泛型和 trait 对象：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/stored.rs" lines="1-25"
+```
+
+用的时候：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/stored.rs" lines="27-51"
+```
+
+```bash
+cargo run -q --bin stored
+```
+
+```text title="运行输出"
+差旅第 2 版：true
+finance/expense-policy@2 → Some("财务库")
+travel/expense-policy@1 → Some("第 1 版")
+hr/leave@3 → None
+泛型字段 24 字节
+Box 字段 16 字节
+```
+
+`Rule` 用泛型，一个 `Rule` 里只能是一种闭包，24 字节就是它捕获的那个 `String`。`RuleBook` 的 `Vec` 里要放几种不同的闭包，只能装进 `Box<dyn Fn(&str) -> bool>`，每个 16 字节：一个地址指向捕获的数据，另一个指向调用方法。直接放两个闭包，写法再像也不行：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/bad_two_closures.rs" lines="2-7"
+```
+
+```bash
+cargo check -q --bin bad_two_closures
+```
+
+```text title="运行输出（节选）"
+error[E0308]: mismatched types
+ --> src/bin/bad_two_closures.rs:5:9
+  |
+4 |         move |scope: &str| scope.starts_with(&travel),
+  |         ------------------ the expected closure
+5 |         move |scope: &str| scope.starts_with(&finance),
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected closure, found a different closure
+  |
+  = note: expected closure `{closure@src/bin/bad_two_closures.rs:4:9: 4:27}`
+             found closure `{closure@src/bin/bad_two_closures.rs:5:9: 5:27}`
+  = note: no two closures, even if identical, have the same type
+  = help: consider boxing your closure and/or using it as a trait object
+```
+
+`no two closures, even if identical, have the same type`：每写一处闭包，编译器就造一个新类型。
+
+| 场景 | 字段类型 |
+| --- | --- |
+| 一个结构体配一个闭包，写代码时就定了 | 泛型 `F: Fn(&str) -> bool` |
+| 一个列表放好几种，或者运行时才决定用哪种 | `Box<dyn Fn(&str) -> bool>` |
+
+调用字段里的闭包要加一层括号：`(self.matches)(scope)`。写成 `self.matches(scope)`，编译器会去找名叫 `matches` 的方法。React 里把回调存进 `useRef` 再调用 `ref.current(x)` 没有这个区分，因为 JavaScript 的方法就是属性。
 
 ## 动手写
 
@@ -141,7 +555,11 @@ pnpm lesson test 8.7
 
 `'a` 把输入里的借用和返回管道的使用范围关联起来，因此管道可以保留上游，但还得遵守上游所借数据的寿命。
 
-一次下游请求可以跳过多条日志。`parse_warning(line)?` 为无效行返回 `None`，`.then_some(warning.amount)` 则只在身份相等时返回 `Some(金额)`。这时判题应满足 **5 条**。示例第二幕暂时还是零，因为下一步才开始取金额。
+一次下游请求可以跳过多条日志。`parse_warning(line)?` 为无效行返回 `None`，`.then_some(warning.amount)` 则只在身份相等时返回 `Some(金额)`。这里的 `?` 退出的是闭包，不是 `matching_amounts`，也不会结束迭代。
+
+匹配器直接用传进来的那份 `String`，比较时只读。写成 `scope.clone()` 答案一样，却每比较一行就复制一次身份，日志有一百万行就复制一百万次。日志行也一样：`parse_warning` 和管道里都直接借用，不要把整行或某个字段转成 `String`。判题会用一个很长的身份，分别检查匹配器和整条管道有没有多出来的复制，用完有没有释放。
+
+这时判题应满足 **6 条**。示例第二幕暂时还是零，因为下一步才开始取金额。
 
 ### 第 3 步　取到上限后停止并汇总
 
@@ -152,13 +570,13 @@ pnpm lesson test 8.7
 
 `Stats::default()` 让条数和总和从零开始。`fold` 每次拿到上一份统计和一笔金额，再把修改后的统计交给下一次调用。金额本身是 `u32`，先转成 `u64` 再加，因为多笔合法金额相加可能超过一笔的取值范围。
 
-判题应满足 **7 条**。再次运行自己的示例，第二幕在第六行停下，输出两笔共 1400 元。
+判题应满足 **8 条**。再次运行自己的示例，第二幕在第六行停下，输出两笔共 1400 元。
 
 ## 常见错误
 
 ### 出现一条坏金额后，程序直接退出
 
-把 `parse::<u32>().ok()?` 改成 `parse::<u32>().unwrap()`，示例读到 `unknown` 会 panic。日志格式异常时，这一步的约定是跳过。用 `.ok()?` 把这行的解析失败变成 `None`。
+把 `parse::<u32>().ok()?` 改成 `parse::<u32>().unwrap()`，示例读到 `unknown` 会 panic。判题说明里会写出是 `src/lib.rs` 的哪一行，以及 `ParseIntError { kind: InvalidDigit }`。日志格式异常时，这一步的约定是跳过。用 `.ok()?` 把这行的解析失败变成 `None`。
 
 ### 财务库的 900 元也被加了进来
 
@@ -170,51 +588,97 @@ pnpm lesson test 8.7
 
 ### 输入里明明有告警，结果却是零条
 
-把 `take(2)` 移到示例的原始日志上，同时让统计读取这份已截断的输入。前两行分别是普通日志和旧版本告警，筛完只剩空结果。在筛选后的金额上设上限。
+在 `matching_amounts` 里写成 `lines.take(2).filter_map(…)`，限制的是原始日志。示例的前两行分别是普通日志和旧版本告警，筛完只剩空结果。上限要放在筛选之后，也就是 `summarize` 里。
 
 ### 返回匹配器时报 `E0373`
 
-把 `scope_matcher` 的 `move` 删掉，闭包尝试借用该函数里的局部 `scope`，返回时借用会越过局部变量的寿命。用 `move` 让闭包持有这份 `String`。同理，筛选管道也要拥有内部的 `matches_scope`。
+把 `scope_matcher` 的 `move` 删掉：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/bad_no_move.rs" lines="1-3"
+```
+
+```bash
+cargo check -q --bin bad_no_move
+```
+
+```text title="运行输出（节选）"
+error[E0373]: closure may outlive the current function, but it borrows `scope`, which is owned by the current function
+ --> src/bin/bad_no_move.rs:2:5
+  |
+2 |     |candidate| candidate == scope
+  |     ^^^^^^^^^^^              ----- `scope` is borrowed here
+  |     |
+  |     may outlive borrowed value `scope`
+  |
+note: closure is returned here
+ --> src/bin/bad_no_move.rs:2:5
+  |
+2 |     |candidate| candidate == scope
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: to force the closure to take ownership of `scope` (and any other referenced variables), use the `move` keyword
+  |
+2 |     move |candidate| candidate == scope
+  |     ++++
+```
+
+闭包只读 `scope`，编译器就选了借用。`scope` 是函数的参数，函数返回时被清理，闭包却要带着这个借用离开。标题里的 `may outlive the current function` 就是「可能比当前函数活得久」。`help` 直接给出了该加的 `move`，让闭包持有这份 `String`。同理，筛选管道也要拥有内部的 `matches_scope`。
+
+### 手写的 next 遇到一条普通日志，后面的告警全没了
+
+自己实现迭代器时，把 `filter_map` 闭包里的写法原样搬进了 `next`：
+
+```rust file="../../../../lessons/stage-8/8-7-iterators-closures/examples/src/bin/early_end.rs" lines="8-12"
+```
+
+```bash
+cargo run -q --bin early_end
+```
+
+```text title="运行输出"
+[680]
+```
+
+输入里有 680、720、810 三笔，只拿到一笔。同样是返回 `None`，在 `filter_map` 的闭包里表示「这一行没有输出」，在 `next` 里表示「全部结束」，下游不会再来要。只有上游的 `next()` 后面能用 `?`，其余没有输出的情况要留在循环里接着取，像「自己写一个迭代器」里那样。
 
 ## 自测题
 
 <Quiz
   type="single"
   question="只创建了 amounts.map(...) 并存到变量，转换回调会运行几次？"
-  options={['零次，等消费端请求数据', '一次，用于推断返回的元素类型', '每个元素一次，结果留在迭代器里', '有第一项时执行一次，其余项之后再做']}
-  answer={1}
+  options={['一次，用于推断返回的元素类型', '每个元素一次，结果留在迭代器里', '零次，等消费端请求数据', '有第一项时执行一次，其余项之后再做']}
+  answer={3}
   explanation="map 先把回调保存到适配器里。元素类型由编译器推断，所以无需先取第一项试运行。"
 />
 
 <Quiz
   type="single"
   question="输入四行依次是普通日志、目标告警、另一个库的告警、目标告警。筛选后 take(1) 并汇总，要读几行？"
-  options={['一行，只尝试一次读取', '两行，读到第一条目标告警即结束', '三行，要提前查看下一行的制度身份', '四行，所有筛选完成后才能累计']}
-  answer={2}
+  options={['两行，读到第一条目标告警即结束', '一行，只尝试一次读取', '三行，要提前查看下一行的制度身份', '四行，所有筛选完成后才能累计']}
+  answer={1}
   explanation="take(1) 限制筛选之后的输出。普通日志不占这个名额，第二行产出第一笔金额后便已达到上限。"
 />
 
 <Quiz
   type="single"
   question="scope 是 String。用 move |candidate: &str| candidate == scope 得到 matcher 后可以怎样使用？"
-  options={['只能调用一次，因为 move 会消耗闭包自身', '只要外面没改 scope，就还可以在外面使用 scope', '可以反复调用 matcher，比较时只是读取字符串', '必须用 let mut matcher，比较会改变捕获的值']}
-  answer={3}
+  options={['只能调用一次，因为 move 会消耗闭包自身', '只要外面没改 scope，就还可以在外面使用 scope', '必须用 let mut matcher，比较会改变捕获的值', '可以反复调用 matcher，比较时只是读取字符串']}
+  answer={4}
   explanation="move 让闭包在创建时拿走 scope。调用时只做比较，所以闭包仍能反复运行。原变量不再持有那份 String。"
 />
 
 <Quiz
   type="single"
   question="对一份原样的日志先 take(2) 再 filter_map，最多能查看几条原始日志？"
-  options={['读到两条有效金额为止', '读到第一个无法解析的金额为止', '只要存在两条匹配，就要读完整个来源', '最多两行']}
-  answer={4}
+  options={['读到两条有效金额为止', '最多两行', '读到第一个无法解析的金额为止', '只要存在两条匹配，就要读完整个来源']}
+  answer={2}
   explanation="此时 take 的上游是原始日志，每行都占用一个名额。筛选发生在其后，因此最后可能产出零条。"
 />
 
 <Quiz
   type="single"
   question="统计上限是 8，但有限输入只有两笔金额 680 和 720。函数返回什么？"
-  options={['2 条，共 1400 元', '8 条，共 1400 元，空位也计数', '2 条，共 720 元，保留最后一笔', '0 条，共 0 元，上限必须刚好凑齐']}
-  answer={1}
+  options={['0 条，共 0 元，上限必须刚好凑齐', '2 条，共 720 元，保留最后一笔', '8 条，共 1400 元，空位也计数', '2 条，共 1400 元']}
+  answer={4}
   explanation="take 的意思是最多取这么多项。输入提早结束时，fold 返回已累计的实际条数和总和。"
 />
 
@@ -226,6 +690,22 @@ pnpm lesson test 8.7
   explanation="回调返回的 None 只表示这一个输入没有输出。filter_map 会继续向上游请求数据，直到找到 Some 或上游结束。"
 />
 
+<Quiz
+  type="single"
+  question="scopes 是 Vec<String>。要把其中的差旅制度移进另一个 Vec<String>，之后不再用 scopes，又不想复制文本。用哪种写法开头？"
+  options={['scopes.into_iter()，每一项就是 String', 'scopes.iter()，再对每一项调用 clone', 'scopes.iter_mut()，拿到可变引用后直接收集', '(&scopes).into_iter()，每一项就是 String']}
+  answer={1}
+  explanation="into_iter 按值交出元素，文本留在原来的内存。iter 只给引用，要得到 String 就得复制。对引用调用 into_iter 等于 iter，得到的是 &String，这是最容易选错的一项。"
+/>
+
+<Quiz
+  type="single"
+  question="四行文本 680、unknown、720、abc 逐项 parse 成数字，再 collect 成 Result<Vec<u32>, ParseIntError>。得到什么？"
+  options={['Ok，里面是 680 和 720，坏行被跳过', 'Err，里面收集了 unknown 和 abc 两个错误', 'Err，是 unknown 的错误，后面两行没有读', 'Err，四行都读完以后返回最后一个错误']}
+  answer={3}
+  explanation="收集成 Result 时，碰到第一个 Err 就停止取值并返回它。想跳过坏行，用 filter_map 配 ok()。想保留全部错误，要自己分开收集。"
+/>
+
 ## 练习
 
 实现 `workspace/8.7/src/lib.rs` 中的解析、闭包、筛选和统计。判题检查以下行为。
@@ -233,6 +713,7 @@ pnpm lesson test 8.7
 - 从有效 WARN 行读出制度身份与金额
 - 跳过非 WARN、字段数不符或金额无效的行
 - 每个闭包记住自己的完整制度身份，可反复匹配
+- 闭包和管道都直接用传入的制度身份，不复制文本
 - 按原顺序产出目标制度的有效告警金额
 - 创建管道时不读行，每次取值只读到下一条匹配
 - 返回实际告警条数和金额总和，空输入为零
@@ -244,20 +725,33 @@ pnpm lesson test 8.7
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 8.7" />
 
+选做，不判题：
+
+1. 把 `matching_amounts` 换成手写的结构体，实现 `Iterator`，要求仍然全部通过。判题会检查每次只读到下一条匹配。
+2. 写一个 `check_all`，遇到第一条坏金额就返回错误，用 `collect` 收成 `Result<Vec<u32>, ParseIntError>`。想一想它和 `matching_amounts` 各适合什么场合。
+
 ## 小结
 
 - `map` 和 `filter_map` 返回按需取值的迭代器。`next` 请求下一项，`fold` 负责消耗输入并收拢结果。
 - 筛选后用 `take` 可以对匹配数设置上限。读取行数由匹配在输入中的位置决定。
+- `iter()` 借用元素，`iter_mut()` 可以改，`into_iter()` 拿走。`for x in &v` 就是 `v.iter()`。
+- 实现 `Iterator` 只要写 `next`，其余方法都现成。`next` 返回 `None` 表示全部结束，不是跳过一项。
+- `collect` 按接收的类型决定做成什么。收成 `Result<Vec<_>, E>` 会停在第一个错误，`filter_map` 配 `ok()` 跳过坏数据。
+- 优化构建里，迭代器链通常和手写循环一样快。默认构建、`dyn Iterator`、多余的 `collect` 不在此列，拿不准就量一下。
 - 闭包可以借用外部数据，也可以用 `move` 持有捕获值。闭包体决定它怎样被调用，以及调用时会不会交出捕获值。
+- 存一个闭包用泛型字段，存几种不同的闭包用 `Box<dyn Fn(…)>`。
 
 ## 延伸阅读
 
 <ReadingList
   links={[
     { title: 'Rust Book · 迭代器、适配器和消费者', href: 'https://doc.rust-lang.org/book/ch13-02-iterators.html' },
+    { title: 'Rust Book · 循环和迭代器的性能对比', href: 'https://doc.rust-lang.org/book/ch13-04-performance.html' },
     { title: '标准库 · filter_map 跳过没有输出的项', href: 'https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.filter_map' },
     { title: '标准库 · take 的上限与零值行为', href: 'https://doc.rust-lang.org/std/iter/trait.Iterator.html#method.take' },
     { title: 'Rust Book · 闭包捕获借用和所有权', href: 'https://doc.rust-lang.org/book/ch13-01-closures.html#capturing-references-or-moving-ownership' },
+    { title: '标准库 · 哪些类型能由 collect 收集出来', href: 'https://doc.rust-lang.org/std/iter/trait.FromIterator.html#implementors' },
+    { title: 'MDN · JavaScript 的迭代器辅助方法', href: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Iterator' },
     { title: 'Rust Reference · 闭包的调用 trait', href: 'https://doc.rust-lang.org/reference/types/closure.html#call-traits-and-coercions' },
   ]}
 />

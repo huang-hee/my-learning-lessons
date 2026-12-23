@@ -3,13 +3,11 @@ import { realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createClient, type RedisClientType } from 'redis';
 import { stopContainer } from './docker.ts';
+import { PortTakenError } from '../ports/index.ts';
 import {
   delay,
-  makeTempDir,
   NotOurInstance,
   PORT_TAKEN,
-  PortTakenError,
-  removeDir,
   spawnServer,
   startContainer,
   waitReady,
@@ -17,6 +15,7 @@ import {
   type RunningService,
   type StartContext,
 } from './instance.ts';
+import { claimTempDir, reclaimLeftovers, removeDir } from './leftovers.ts';
 import type { LocalInstall } from './locate.ts';
 import { lastLines, randomPassword } from './postgres.ts';
 import { compareVersions, REDIS, redactUrl, tooOldMessage } from './shared.ts';
@@ -296,7 +295,8 @@ export async function startLocalRedis(
   install: LocalInstall,
   ctx: StartContext,
 ): Promise<RunningService> {
-  const root = makeTempDir('mll-redis-');
+  await reclaimLeftovers();
+  const { root, record } = claimTempDir('redis');
   // 随机密码：同一台机器上的其他用户也连得到 127.0.0.1。写进只有自己能读的配置文件，不出现在命令行参数里
   const password = randomPassword();
   try {
@@ -320,6 +320,7 @@ export async function startLocalRedis(
         { mode: 0o600 },
       );
       const server = spawnServer(install.programs['redis-server']!, [config], ctx.env);
+      if (server.child.pid !== undefined) record({ server: server.child.pid });
       const url = `redis://:${password}@127.0.0.1:${port}`;
       try {
         const ready = await waitReady(

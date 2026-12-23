@@ -1,0 +1,336 @@
+{
+  "cases": [
+    {
+      "mistake": "没收到回应就重试，同事收到两封一样的邮件",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    repeatable = tool is None or tool.kind == \"read\" or tool.idempotent",
+          "replace": "    repeatable = True"
+        }
+      ],
+      "fails": ["没有幂等键的写入没收到回应时停下来核对，接着跑也不会重发"]
+    },
+    {
+      "mistake": "密钥填错了，任务还在一遍遍重试",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    return error.status in (408, 429) or error.status >= 500",
+          "replace": "    return error.status >= 400"
+        }
+      ],
+      "fails": ["只重试明确的临时错误，先听服务端说等多久，等不起就不等"]
+    },
+    {
+      "mistake": "重试了两次，账上只有最后一次",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "        row = Attempt(\"model\", \"请求模型\", reserved)",
+            "        run.ledger.append(row)"
+          ],
+          "replace": ["        row = Attempt(\"model\", \"请求模型\", reserved)"]
+        },
+        {
+          "file": "agent.py",
+          "find": "            row.status, row.usage, run.error = \"ok\", choice[\"usage\"], None",
+          "replace": [
+            "            row.status, row.usage, run.error = \"ok\", choice[\"usage\"], None",
+            "            run.ledger.append(row)"
+          ]
+        }
+      ],
+      "fails": ["每次请求记一行账，失败和重试也算，没有上报用量时按预留计费"]
+    },
+    {
+      "mistake": "每次请求都没超时，整个任务却跑了十分钟",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["            choice = await model(messages, limits.output_tokens)"],
+          "replace": [
+            "            async with asyncio.timeout(limits.seconds):",
+            "                choice = await model(messages, limits.output_tokens)"
+          ]
+        },
+        {
+          "file": "agent.py",
+          "find": ["    timer = asyncio.timeout_at(deadline)"],
+          "replace": ["    timer = asyncio.timeout(None)"]
+        },
+        {
+          "file": "agent.py",
+          "find": [
+            "        if not timer.expired():",
+            "            run.status = \"failed\"",
+            "            raise",
+            ""
+          ],
+          "replace": [""]
+        }
+      ],
+      "fails": ["总时限管住请求、重试前的等待和工具，到点就停"]
+    },
+    {
+      "mistake": "用户点了停止，上层却以为任务正常结束",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["        run.status = \"cancelled\"", "        raise"],
+          "replace": ["        run.status = \"cancelled\""]
+        }
+      ],
+      "fails": ["用户取消时记下 cancelled 并把取消传出去，发出去的写入不会被忘掉"]
+    },
+    {
+      "mistake": "用户还没点头，工资已经查出来了",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "        if call_id in pending.results or call_id in pending.waiting:",
+            "            continue  # 有结果的不重做，等确认的一律不执行"
+          ],
+          "replace": ["        if call_id in pending.results:", "            continue"]
+        }
+      ],
+      "fails": ["要确认的调用同意之前不执行，只读的也一样；已完成的不重做，拒绝也给模型一个结果"]
+    },
+    {
+      "shortcut": "没有上报的用量当成 0",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "        return row.reserved",
+          "replace": "        return 0"
+        }
+      ],
+      "fails": ["每次请求记一行账，失败和重试也算，没有上报用量时按预留计费"]
+    },
+    {
+      "shortcut": "先请求，回来再看预算够不够",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "    if sum(map(charged, run.ledger)) + reserved > limits.micro_yuan:",
+            "        return \"budget\"",
+            ""
+          ],
+          "replace": [""]
+        },
+        {
+          "file": "agent.py",
+          "find": "            row.status, row.usage, run.error = \"ok\", choice[\"usage\"], None",
+          "replace": [
+            "            row.status, row.usage, run.error = \"ok\", choice[\"usage\"], None",
+            "            if sum(map(charged, run.ledger)) > limits.micro_yuan:",
+            "                return \"budget\""
+          ]
+        }
+      ],
+      "fails": ["剩下的钱不够下一次请求的预留时，不再发起请求"]
+    },
+    {
+      "shortcut": "重试不算步数",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    if sum(row.kind == \"model\" for row in run.ledger) >= limits.steps:",
+          "replace": "    if sum(row.status == \"ok\" for row in run.ledger if row.kind == \"model\") >= limits.steps:"
+        }
+      ],
+      "fails": ["重试也占一步，用完步数就停；重试用完还失败，留下错误码"]
+    },
+    {
+      "shortcut": "幂等键直接用调用 ID",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    key = f\"{run.id}:{len(run.messages)}:{call_id}\"  # 重试和续跑时都不变",
+          "replace": "    key = call_id"
+        }
+      ],
+      "fails": ["只读工具和认幂等键的写入可以重试，每次重试用同一个键"]
+    },
+    {
+      "shortcut": "判断原地打转时只看调用，不看结果",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    run.rounds.append((json.dumps(latest, ensure_ascii=False), all_failed))",
+          "replace": "    run.rounds.append((str([call for call, _ in latest]), all_failed))"
+        }
+      ],
+      "fails": ["连续几轮调用和结果都一样，或者工具全部失败，就停下来"]
+    },
+    {
+      "shortcut": "收到带调用的回复就先写进历史，结果以后再补",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "            run.pending = Pending(choice[\"message\"])",
+          "replace": [
+            "            run.pending = Pending(choice[\"message\"])",
+            "            run.messages.append(choice[\"message\"])"
+          ]
+        },
+        {
+          "file": "agent.py",
+          "find": "    run.messages.extend([pending.assistant, *results])",
+          "replace": "    run.messages.extend(results)"
+        }
+      ],
+      "fails": [
+        "没有幂等键的写入没收到回应时停下来核对，接着跑也不会重发",
+        "要确认的调用同意之前不执行，只读的也一样；已完成的不重做，拒绝也给模型一个结果"
+      ]
+    },
+    {
+      "shortcut": "到点之后直接报成失败，不留原因",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "        run.status = \"timeout\"",
+          "replace": "        run.status = \"failed\""
+        }
+      ],
+      "fails": ["总时限管住请求、重试前的等待和工具，到点就停"]
+    },
+    {
+      "shortcut": "停下之后只能从头再来",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["    run.status, run.error, run.dropped = \"running\", None, None"],
+          "replace": [
+            "    run.status, run.error, run.dropped = \"running\", None, None",
+            "    run.pending, run.ledger = None, []"
+          ]
+        }
+      ],
+      "fails": ["每种停止之后放宽限制再跑一次，能接着做完，模型接口照常接受"]
+    },
+    {
+      "shortcut": "点了同意之后，把整批调用从头做一遍",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "        if call_id in pending.results or call_id in pending.waiting:",
+          "replace": "        if call_id in pending.waiting:"
+        }
+      ],
+      "fails": ["要确认的调用同意之前不执行，只读的也一样；已完成的不重做，拒绝也给模型一个结果"]
+    },
+    {
+      "shortcut": "有调用在等确认时，同一批的写入照样先做",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "        if pending.waiting and tool and tool.kind == \"write\":",
+            "            continue  # 有别的调用在等确认，写入先不做，只读的照常",
+            ""
+          ],
+          "replace": [""]
+        }
+      ],
+      "fails": ["要确认的调用同意之前不执行，只读的也一样；已完成的不重做，拒绝也给模型一个结果"]
+    },
+    {
+      "shortcut": "每次执行工具都生成一个新的幂等键",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "import random",
+          "replace": ["import random", "import uuid"]
+        },
+        {
+          "file": "agent.py",
+          "find": "    key = f\"{run.id}:{len(run.messages)}:{call_id}\"  # 重试和续跑时都不变",
+          "replace": "    key = uuid.uuid4().hex"
+        }
+      ],
+      "fails": ["只读工具和认幂等键的写入可以重试，每次重试用同一个键"]
+    },
+    {
+      "shortcut": "写入一直没有回应，告诉模型工具不可用",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["    if kind == \"read\":", "        pending.results[call_id] = UNAVAILABLE"],
+          "replace": ["    if repeatable:", "        pending.results[call_id] = UNAVAILABLE"]
+        }
+      ],
+      "fails": ["只读工具和认幂等键的写入可以重试，每次重试用同一个键"]
+    },
+    {
+      "shortcut": "没有步数了，还是等满服务端要求的秒数",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "            if check_limits(run, reserved, limits) is None:  # 没有下一次了，就不用等",
+            "                await asyncio.sleep(delay)"
+          ],
+          "replace": ["            await asyncio.sleep(delay)"]
+        }
+      ],
+      "fails": ["重试也占一步，用完步数就停；重试用完还失败，留下错误码"]
+    },
+    {
+      "shortcut": "没写完的回复也写进历史",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "            run.dropped = choice",
+          "replace": [
+            "            run.dropped = choice",
+            "            run.messages.append(choice[\"message\"])"
+          ]
+        }
+      ],
+      "fails": ["没写完或被拒绝的回复不写进历史也不执行，没预料到的异常照常抛出"]
+    },
+    {
+      "shortcut": "没预料到的异常记成 failed 就返回",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["    except Exception:", "        run.status = \"failed\"", "        raise"],
+          "replace": ["    except Exception:", "        run.status = \"failed\""]
+        }
+      ],
+      "fails": ["没写完或被拒绝的回复不写进历史也不执行，没预料到的异常照常抛出"]
+    },
+    {
+      "shortcut": "只要是 TimeoutError 就算总时限到了",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "        if not timer.expired():",
+            "            run.status = \"failed\"",
+            "            raise",
+            ""
+          ],
+          "replace": [""]
+        }
+      ],
+      "fails": ["没写完或被拒绝的回复不写进历史也不执行，没预料到的异常照常抛出"]
+    },
+    {
+      "shortcut": "发的是压缩过的历史，预留还按完整的历史算",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    reserved = reserve(messages, limits.output_tokens, definitions)",
+          "replace": "    reserved = reserve(run.messages, limits.output_tokens, definitions)"
+        }
+      ],
+      "fails": ["剩下的钱不够下一次请求的预留时，不再发起请求"]
+    }
+  ]
+}

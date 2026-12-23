@@ -57,13 +57,30 @@ function detailText() {
   return screen.getByRole('region', { name: '运行回放' }).textContent ?? '';
 }
 
+function shownTimes(text: string) {
+  return detailText().split(text).length - 1;
+}
+
+async function deliver(
+  fixture: ReturnType<typeof createReplayFixture>,
+  scope: Scope,
+  runId: string,
+  text: string,
+) {
+  await act(async () => {
+    fixture.emit(scope, runId, text);
+    await Promise.resolve();
+  });
+}
+
 async function complete(
   fixture: ReturnType<typeof createReplayFixture>,
   scope: Scope,
   outcome: 'ok' | 'error' = 'ok',
+  which: 'first' | 'last' = 'first',
 ) {
   await act(async () => {
-    same(fixture.settle(scope, outcome), true, '先留下指定工作区的待完成请求，再交付结果。');
+    same(fixture.settle(scope, outcome, which), true, '先留下指定工作区的待完成请求，再交付结果。');
     await Promise.resolve();
   });
 }
@@ -123,6 +140,25 @@ it('旧工作区的迟到列表不会覆盖当前列表', async () => {
   same(historyContains('周一差旅核对'), false, '迟到结果不能把晴川运行塞进海岬列表。');
 });
 
+it('切走再切回后，第一次的迟到列表不会覆盖新列表', async () => {
+  const fixture = createReplayFixture();
+  fixture.holdNext(home);
+  await mount(fixture);
+  await switchTo(other);
+  await deliver(fixture, home, 'run-1', '差额已复核');
+  fixture.holdNext(home);
+  await switchTo(home);
+  await complete(fixture, home, 'ok', 'last');
+  clickRun('周一差旅核对');
+  same(shownTimes('差额已复核'), 1, '切回晴川后，第二次请求读到的新记录应显示出来。');
+  await complete(fixture, home, 'ok', 'first');
+  same(
+    shownTimes('差额已复核'),
+    1,
+    '第一次请求也属于晴川，但它更早发出。它的旧结果迟到时，新记录应当保留。',
+  );
+});
+
 it('旧工作区失败与重试的响应不会改变当前状态', async () => {
   const fixture = createReplayFixture();
   fixture.holdNext(home);
@@ -155,6 +191,30 @@ it('切换后解除旧订阅，旧事件不会进入新时间线', async () => {
   same(fixture.activeSubscriptions(), 1, '退出晴川后只应保留当前海岬运行的一条订阅。');
   same(detailText().includes('晴川迟到事件'), false, '已经进入回调队列的晴川事件也要丢弃。');
   same(detailText().includes('海岬新事件'), true, '当前运行的事件仍要进入新时间线。');
+});
+
+it('列表刷新后同一事件只显示一次', async () => {
+  const { fixture, rerender } = await mount();
+  let refresh = 0;
+  async function refreshList() {
+    refresh += 1;
+    rerender(<App api={fixture.api} refresh={refresh} />);
+    await flush();
+  }
+  clickRun('周一差旅核对');
+  await deliver(fixture, home, 'run-1', '差额已复核');
+  same(shownTimes('差额已复核'), 1, '实时收到的事件应进入时间线。');
+  await refreshList();
+  same(shownTimes('差额已复核'), 1, '刷新后的记录已包含这条事件，和实时收到的是同一条。');
+
+  fixture.holdNext(home);
+  await refreshList();
+  await deliver(fixture, home, 'run-1', '笔记已保存');
+  await complete(fixture, home);
+  same(shownTimes('笔记已保存'), 1, '刷新的结果比这条事件旧，已经收到的事件应当保留。');
+
+  await deliver(fixture, home, 'run-1', '差额已复核');
+  same(shownTimes('差额已复核'), 2, '序号不同的两条事件即使文字相同，也要各显示一次。');
 });
 
 it('切回原工作区可以恢复该工作区上次查看的运行', async () => {

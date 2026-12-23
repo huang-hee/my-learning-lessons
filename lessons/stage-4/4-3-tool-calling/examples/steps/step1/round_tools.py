@@ -1,6 +1,8 @@
 """一批 Chat Completions 函数调用的工具定义、执行和结果消息。"""
 
-import re
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field
 
 type JsonObject = dict[str, object]
 
@@ -10,64 +12,96 @@ MAX_QUANTITY = 9_999
 # endregion price-rule
 
 
+# region arguments
+class ToolArguments(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+
+class WeatherArguments(ToolArguments):
+    city: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=20,
+            pattern=r"\S",
+            description="城市的中文名，不带「市」字，例如「上海」。",
+        ),
+    ]
+
+
+class BillArguments(ToolArguments):
+    unit_price: Annotated[
+        str,
+        Field(
+            pattern=PRICE_PATTERN,
+            description="单价，单位是人民币元，写成十进制字符串，例如「0.10」。不带货币符号。",
+        ),
+    ]
+    quantity: Annotated[int, Field(ge=1, le=MAX_QUANTITY, description="数量，1 到 9999 的整数。")]
+
+
+# endregion arguments
+
+
 # region definitions
+def define_tool(name: str, description: str, arguments: type[ToolArguments]) -> JsonObject:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "strict": True,
+            "parameters": arguments.model_json_schema(),
+        },
+    }
+
+
 def tool_definitions() -> list[JsonObject]:
     return [
-        {
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "description": "查询本地演示天气。支持上海、北京、成都，数据为虚构样例。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"city": {"type": "string", "minLength": 1, "maxLength": 20}},
-                    "required": ["city"],
-                    "additionalProperties": False,
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "calculate_bill",
-                "description": "按人民币单价乘以数量。单价传十进制字符串，如 0.10。",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "unit_price": {"type": "string", "pattern": PRICE_PATTERN},
-                        "quantity": {"type": "integer", "minimum": 1, "maximum": MAX_QUANTITY},
-                    },
-                    "required": ["unit_price", "quantity"],
-                    "additionalProperties": False,
-                },
-            },
-        },
+        define_tool(
+            "get_weather",
+            "查询一个城市当前的气温（摄氏度）和天气。只支持上海、北京、成都，不能查预报和历史。"
+            "用户问到多个城市时，每个城市调用一次。",
+            WeatherArguments,
+        ),
+        define_tool(
+            "calculate_bill",
+            "用单价乘以数量，返回人民币总额，精确到分。涉及金额时一律用它计算，不要心算。"
+            "不处理折扣、运费和外币。",
+            BillArguments,
+        ),
     ]
 
 
 # endregion definitions
 
 
+# region table
+WEATHER = {"上海": (22, "多云"), "北京": (15, "晴"), "成都": (18, "小雨")}
+
+
+def look_up_weather(city: str) -> tuple[int, str] | None:
+    """代替外部天气服务。真实的服务可能超时、断线，也就是会抛出异常。"""
+    return WEATHER.get(city)
+
+
+# endregion table
+
+
+# region tool-error
 def tool_error(code: str, message: str) -> JsonObject:
     return {"error": {"code": code, "message": message}}
 
 
+# endregion tool-error
+
+
 # region weather
-WEATHER = {"上海": (22, "多云"), "北京": (15, "晴"), "成都": (18, "小雨")}
-
-
 def get_weather(arguments: JsonObject) -> JsonObject:
-    city = arguments.get("city")
-    if (
-        arguments.keys() != {"city"}
-        or not isinstance(city, str)
-        or not 1 <= len(city) <= 20
-        or not city.strip()
-    ):
-        return tool_error("invalid_arguments", "天气工具需要一个非空的城市字符串 city。")
-    sample = WEATHER.get(city)
+    city = WeatherArguments.model_validate(arguments).city
+    sample = look_up_weather(city)
     if sample is None:
-        return tool_error("weather_unavailable", f"演示天气表里没有{city}。")
+        return tool_error("weather_unavailable", f"没有{city}的天气，只支持上海、北京、成都。")
     temperature, condition = sample
     return {"city": city, "temperature_c": temperature, "condition": condition}
 
@@ -77,23 +111,10 @@ def get_weather(arguments: JsonObject) -> JsonObject:
 
 # region bill
 def calculate_bill(arguments: JsonObject) -> JsonObject:
-    unit_price = arguments.get("unit_price")
-    quantity = arguments.get("quantity")
-    if (
-        arguments.keys() != {"unit_price", "quantity"}
-        or not isinstance(unit_price, str)
-        or re.fullmatch(PRICE_PATTERN, unit_price) is None
-        or type(quantity) is not int
-        or not 1 <= quantity <= MAX_QUANTITY
-    ):
-        return tool_error(
-            "invalid_arguments",
-            "单价须为非负金额字符串，整数最多七位、小数最多两位；数量须为 1 到 9999 的整数。",
-        )
-
-    yuan, _, fraction = unit_price.partition(".")
+    bill = BillArguments.model_validate(arguments)
+    yuan, _, fraction = bill.unit_price.partition(".")
     unit_cents = int(yuan) * 100 + int(fraction.ljust(2, "0"))
-    total_yuan, total_cents = divmod(unit_cents * quantity, 100)
+    total_yuan, total_cents = divmod(unit_cents * bill.quantity, 100)
     return {"total": f"{total_yuan}.{total_cents:02d}", "currency": "CNY"}
 
 
@@ -141,8 +162,18 @@ def read_tool_calls(assistant: JsonObject) -> list[tuple[str, str, str]]:
 # endregion read-calls
 
 
+# region incomplete
+class IncompleteReply(RuntimeError):
+    """回复没有正常结束。里面的调用可能缺参数，也可能少了几个，都不能执行。"""
+
+
+# endregion incomplete
+
+
 # region followup
-def build_followup(history: list[JsonObject], assistant: JsonObject) -> list[JsonObject]:
+def build_followup(
+    history: list[JsonObject], assistant: JsonObject, finish_reason: str
+) -> list[JsonObject]:
     return [*history, assistant]
 
 

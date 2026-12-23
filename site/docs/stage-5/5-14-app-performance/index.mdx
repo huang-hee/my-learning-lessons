@@ -2,231 +2,627 @@
 lesson: '5.14'
 language: react
 goals:
-  - 说清列表就绪、首屏产物体积和订阅残留各自怎么测
-  - 写出保留滚动范围、只挂载可视窗口的定高会话列表
-  - 写出打开面板时才加载数据、关闭面板时解除订阅的实现
-  - 判断优化前后的读数支持哪些结论，哪些还需要换环境验证
+  - 拿到一个慢页面，先判断慢在接口、下载、执行还是渲染，再用一份性能记录找到具体的函数
+  - 把一次交互拆成等待、处理、呈现三段，说清每一段变长该改什么
+  - 找出是谁把大模块带进首屏，改成按需加载，并用体积上限守住
+  - 让流式回答和几千个步骤的筛选不占满主线程
+  - 顺着堆快照里的引用链找到泄漏，给长时间开着的页面设上限
 prerequisites:
-  - '5.4'
+  - '5.5'
   - '5.12'
 ---
 
 ## 为什么需要
 
-差旅工作台刚打开时，值班同事只想在历史会话里找到一条记录。页面却先把 12,000 条会话都变成 DOM，再载入很少打开的核对记录。同事打开并关闭核对面板十次，面板已消失，再发一条更新却还有十个回调被调用。
+工作台上线三个月，收到四条反馈：公司网络差的时候打开要等很久；回答生成期间风扇一直转；在步骤筛选框里打字，字母隔一会儿才出来；开了一下午，标签页越来越卡。
 
-本节对同一份工作台做三个调整。会话列表按滚动位置挂载定高行，核对数据等用户打开面板再下载，每个面板只在存活时接收更新。两版共享 12,000 条合成会话和 1,600 条本地核对记录。首条记录沿用 [4.20 的差旅制度库](/stage-4/4-20-knowledge-base-agent/)（`travel`）中 `expense-policy` 第 2 版的住宿标准（TRAVEL-07），每晚报销上限为 650 元。核对记录由本课生成。后面的 5.15 会把性能和错误观测接到本地监控。5.18 会在同一个差旅场景里把会话、任务和证据串起来。
+这时最容易做的事是动手改自己觉得慢的地方。回答生成时卡，那就给 Markdown 解析加缓存；打字卡，那就加防抖。改完好像快了一点，又说不出快了多少。本节的工作台正好说明这样做的风险：筛选框里留着关键词时，生成回答的将近九成脚本时间花在旁边的步骤筛选上，跟 Markdown 没有关系；把筛选框清空，它又几乎不占时间。瓶颈跟着数据和操作走，坐在那里猜不出来。
+
+本节给你一个慢的工作台：会话里有 2,000 条历史消息，一次运行有 3,000 个工具步骤，模型每秒吐 200 个片段。长列表已经用了 [1.12 的虚拟列表](/stage-1/1-12-long-chat-performance/)，时间线已经是 [5.5 的增量投影](/stage-5/5-5-run-timeline/)，能想到的常规优化都在，它还是慢。你要先量，找到原因，再改，再量一次。
 
 ## 原理
 
-<Figure
-  name="stage-5/5-14-app-performance/performance-path"
-  alt="两列比较同一次操作。基线启动时挂载全部会话并载入核对数据，打开面板后订阅更新，关闭后回调仍持有快照。优化版启动只挂载会话窗口，打开才加载并订阅，关闭便切断订阅到快照的引用。"
-  caption="图 1　启动、打开和关闭三个阶段分别观察"
-/>
+### 先固定测量条件
 
-### 先固定对照条件
+量出来的数字要能比较，得先把条件固定下来：
 
-在仓库根目录执行下面的命令，构建两版。把 `--serve` 和端口去掉时，脚本只打印构建体积，构建产物保存在临时目录并在退出时清理。
+- **用生产构建**。开发版的 React 多做很多检查，模块也没有合并，它的耗时和用户遇到的不是一回事。
+- **把 CPU 和网络降下来**。开发机比多数用户的电脑快。在开发机上筛选一次只要 12 毫秒，CPU 降速 4 倍之后是 51 毫秒，问题才看得出来。
+- **同一个操作**。每次都打开同一份数据，点同样的按钮，打同样的字。
+- **量几轮，取中位数，写出范围**。后台任务会让某一轮特别慢，平均数会被它带偏。
+
+本课的脚本按这几条来做：构建出生产代码，用本机的 Chrome 打开，自动操作，再读浏览器给的数字。先进入课程目录，后面的命令都在这里运行：
 
 ```bash
 cd lessons/stage-5/5-14-app-performance
-node examples/measure-build.mjs --serve 5314
+node dev/measure.ts startup typing
 ```
 
-打开终端打印的优化版或基线版地址。滚到列表最底部，末条应为 `TR-12000`。打开核对记录，确认读到 1,600 条。第一条应显示每晚 650 元及出处 `travel / expense-policy v2` 的住宿标准（TRAVEL-07）。关闭后点「发送一次模拟更新」，看「更新分发」计数。重复关闭会让基线版的分发数增长。
+想自己在开发者工具里录制，用 `node dev/preview.ts` 打开同一份生产构建。`pnpm lesson demo` 打开的是开发版，适合看效果，不适合量时间。
 
-用浏览器开发者工具的控制台复现完整对照。保持标签页在前台。脚本在同一个页面里交替创建两版测量用的内嵌页面，每轮从新导航开始，滚到末尾，再打开并关闭面板十次。服务器对两版都返回 `Cache-Control: no-store`，本地浏览器进程会继续复用，运行环境和调度仍可能影响时间。
+### 慢在哪一类
 
-```js file="../../../../lessons/stage-5/5-14-app-performance/examples/console.mjs" lines="1-2"
+「慢」有四种原因，改法完全不同。先分类，再找具体的代码：
+
+<Figure
+  name="stage-5/5-14-app-performance/where-slow"
+  alt="从上往下的四个判断。在等接口返回就是接口慢，拿追踪编号查服务端。在等脚本下载就是下载慢，查谁把大模块带进首屏。主线程在跑长函数就是执行慢，找到函数后少算、合并、推后。函数很短但排版绘制很长就是渲染慢，减少节点数。都不是，就看真实用户的数据。"
+  caption="图 1　从上往下问四个问题"
+/>
+
+四条反馈对应到这张图上：打开慢，先看网络面板；风扇转和打字卡，看性能面板；越用越卡，还要看内存面板。接口慢时前端能做的不多，把请求头里的 `traceparent` 交给服务端去查，见 [2.15](/stage-2/2-15-observability/)。
+
+### 一次交互分三段
+
+[1.1](/stage-1/1-1-event-loop-rendering/) 讲过，超过 50 毫秒的任务叫长任务，它会让后面的点击排队。从用户的角度量，看的是从按下到屏幕给出下一帧的时间，分成三段：
+
+| 哪一段 | 从哪到哪 | 变长通常是因为 |
+| --- | --- | --- |
+| 等待 | 按下，到处理函数开始执行 | 主线程正忙着别的任务 |
+| 处理 | 处理函数开始，到全部结束 | 处理函数和它触发的同步渲染太久 |
+| 呈现 | 处理结束，到下一帧画出来 | 要排版、绘制的内容太多 |
+
+浏览器用 Event Timing 接口给出这几个时刻。`examples/interaction-parts.ts` 做了三个按钮，慢在三个不同的地方：
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/examples/interaction-parts.ts" region="page"
 ```
-
-一次桌面 Chromium 测量使用 1440×900 的浏览器视口、960×810 的嵌入页、本机 HTTP 服务和五轮交替加载，得到下表。时间为中位数，数字取决于机器。其余读数取自各版的首轮，函数返回的 `samples` 可查看每轮原始数据。两版首轮的末条均为 `TR-12000`，均读出 1,600 条核对记录。
-
-| 浏览器读数 | 基线 | 优化 |
-| --- | ---: | ---: |
-| 导航到会话列表就绪 | 391.3 ms | 125.3 ms |
-| 滚到底后首次打开核对记录 | 36.0 ms | 10.7 ms |
-| 首屏实际挂载行数 | 12,000 | 10 |
-| 关闭十次后单次更新分发 | 10 | 0 |
-
-列表就绪点来自 `App.tsx` 的 `session-list-ready`。组件挂载后连续等待两个动画帧，再记 `performance.mark`。脚本从页面时间原点读到该标记，覆盖导航、代码载入和首轮列表提交及帧调度。它是本课的就绪代理指标，LCP 等页面体验指标需另行采集。打开面板的时间从触发按钮开始，到脚本轮询时发现记录内容对应的 DOM 节点为止。它衡量的是节点何时可被查询，实际绘制时机需要另测。这里的优化同时减少了 DOM 和启动载入，这组实验没有隔离变量，无法量出两项改动各自缩短了多少时间。换成慢网后，延迟下载可能让第一次打开更慢。测两条路径能发现这种开销转移。[User Timing 的标记](https://developer.mozilla.org/en-US/docs/Web/API/Performance/mark)
-
-### 列表的滚动范围可以独立于 DOM 数量
-
-固定行高为 52px。容器内的 `ol` 保留 `会话数 × 行高` 的总高度，确保滚动条可以到达末尾。每行按原始下标绝对定位，滚动时只挂载覆盖可视范围的几行。上下各多放几行叫缓冲行，目的是在快速滚动时提前准备下一批内容。
-
-起始下标由滚动偏移向下取整。结束下标向上取整，整体使用前闭后开区间。偏移落在半行上时，首尾各可能只显示一部分。缓冲行也必须夹到列表边界内。这个公式适用于等高行。支持换行后要取得每行的实际高度，再用累计高度来定位，或选可测量可变行高的虚拟列表实现。
-
-### 资源要看生产入口能到达哪里
-
-[5.12 的 Monaco 编辑器](/stage-5/5-12-monaco-editor/)按需加载。本课进一步核对生产构建是否真的把面板的数据留到了点击以后。基线使用静态导入，入口依赖链上会携带这个 TSV 文本。优化版在打开面板时调用动态导入，Vite 构建把它拆成独立 JavaScript 文件。
-
-脚本从构建清单的入口出发，递归计入静态依赖、CSS 和资源，重复引入的文件只算一次。脚本也检查末条核对记录 `AR-1600` 在哪一组产物里。分组只说明数据是否属于入口的静态依赖。把动态导入放在模块顶层，数据即使分到了独立文件，也会在页面打开时开始加载。[Vite 构建清单](https://vite.dev/guide/backend-integration.html)
-
-```js file="../../../../lessons/stage-5/5-14-app-performance/examples/measure-build.mjs" region="manifest"
-```
-
-| 构建产物（字节） | 基线 | 优化 |
-| --- | ---: | ---: |
-| 首屏文件原始体积 | 345,267 | 227,576 |
-| 首屏文件 gzip 体积 | 80,215 | 71,593 |
-| 延迟文件原始体积 | 0 | 119,670 |
-| 延迟文件 gzip 体积 | 0 | 7,838 |
-
-gzip 数是对每个文件分别压缩后求和，用来和生产压缩传输的量级对照。本地测量服务器直接发原始文件。对会打开核对记录的人，算总开销要把两组加在一起。拆包后的文件头、加载代码和压缩边界也会影响总大小。
-
-### 关闭后要切断外部引用
-
-面板依赖的 `auditFeed` 是模块级对象。每次打开得到一个新的 `AuditSnapshot`。监听集合持有回调，回调捕获快照。只卸载 React 面板，集合仍然能访问旧回调和快照，所以它们仍然可达。释放订阅会删除这个引用。动态导入的模块仍由页面运行环境缓存，之后再打开可以复用源数据。解析后的面板快照有单独的生命周期。
-
-从组件 `useEffect` 返回解除订阅函数，依赖变化和卸载会执行清理。加载回调也要尊重面板的关闭时机。当前实现用 effect 内的 `active` 在异步结果晚到时跳过状态写入。它只跳过过期结果，浏览器已开始的模块请求仍可能完成。[React effect 的清理顺序](https://react.dev/reference/react/useEffect)
-
-分发计数能证明旧监听器是否还能触发。要核对保留对象，先结束前面的测量服务。在课件目录用下面的命令启动堆快照专用服务。它关闭构建压缩以保留类名。体积和耗时仍用前面的默认构建来测。
 
 ```bash
-node examples/measure-build.mjs --heap --serve 5314
+node examples/interaction-parts.ts
 ```
 
-分别在新标签页打开终端打印的基线和优化地址。每版都在 Chrome DevTools 的 Memory 面板先拍一张 Heap snapshot。再开关核对面板十次，每次等到显示 1,600 条记录后再关闭。拍第二张快照，切到 Comparison 和首张比较，筛选 `AuditSnapshot`。在 Retainers 查看是谁保留了实例。基线能沿着回调找到模块级订阅集合，优化版关闭面板后应切断这条路径。堆大小也受垃圾回收时机和其他对象影响，单看两个 MB 数值容易把正常缓存当成泄漏。[Chrome 堆快照与保留引用](https://developer.chrome.com/docs/devtools/memory-problems/heap-snapshots)
+```text title="运行输出"
+别的任务占着主线程
+  一共 184 ms：等待 178，处理 0，呈现 6
+处理函数里算了很久
+  一共 208 ms：等待 0，处理 201，呈现 7
+处理函数很快，要排版的东西很多
+  一共 504 ms：等待 0，处理 12，呈现 492
+```
+
+第一个按钮自己没有问题，优化它的处理函数一点用都没有。先看是哪一段长，再决定去哪里找。
+
+读这个接口有两处容易算错。一次按键会产生 `keydown`、`input`、`keyup` 几条记录，React 的渲染发生在 `input` 里，只看 `keydown` 那条，渲染的时间会被算进「呈现」。所以要把画在同一帧的记录合在一起算。另外 `duration` 精确到 8 毫秒，低于 16 毫秒的不报（[MDN](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceEventTiming)）。
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/solution/src/app/readings.ts" region="parts"
+```
+
+线上统计用的 INP 指标就是它：取一次访问里最慢的那次交互（交互很多时去掉几个极端值），75% 的访问在 200 毫秒以内算好（[web.dev](https://web.dev/articles/inp)）。
+
+### 从长任务找到函数
+
+知道是「处理」这一段长，下一步是找出哪个函数。用 `node dev/preview.ts` 打开起始代码，在开发者工具的性能面板里把 CPU 设成 4 倍降速，点录制，在筛选框里打几个字母，停止。按这个顺序看：
+
+1. 主线程那一条里，找右上角带红色三角的长任务，点它。
+2. 往下看它的调用栈，越往下越具体。跳过 `react-dom` 的部分，找第一个自己写的函数。
+3. 切到「自下而上」，按自身时间排序。排第一的就是真正花时间的函数。
+
+`dev/profile.ts` 用同一种采样数据打印出文字版：
+
+```bash
+node dev/profile.ts typing
+```
+
+```text title="运行输出"
+主线程执行脚本 102 ms，自身时间最多的函数：
+   86%     88 ms  (匿名函数)  src/run/step-search.ts:8
+    6%      6 ms  (garbage collector)
+    1%      1 ms  focus
+    1%      1 ms  TimelinePanel  src/run/TimelinePanel.tsx:10
+    1%      1 ms  constructSelectEvent  react-dom/cjs/react-dom-client.production.js:2398
+    1%      1 ms  (匿名函数)  react-dom/cjs/react-dom-client.production.js:13931
+
+每次都走用时最多的那一支：
+           React 内部 13 层
+     90 ms  TimelinePanel  src/run/TimelinePanel.tsx:10
+     89 ms  searchSteps  src/run/step-search.ts:5
+     88 ms  (匿名函数)  src/run/step-search.ts:8
+```
+
+`step-search.ts` 第 8 行对每个步骤做一次 `JSON.stringify` 再转小写，3,000 步、每步约 2 KB，每打一个字母就从头做一遍。
+
+再看回答生成时。筛选框里留着关键词，点「模拟一段回答」：
+
+```bash
+node dev/profile.ts stream
+```
+
+```text title="运行输出"
+主线程执行脚本 5827 ms，自身时间最多的函数：
+   87%   5049 ms  (匿名函数)  src/run/step-search.ts:8
+    6%    346 ms  (garbage collector)
+    2%    107 ms  (匿名函数)  src/ui/virtual-list/useVirtualList.ts:150
+    1%     57 ms  applyEvents  src/projection/live-run.ts:23
+    1%     32 ms  searchSteps  src/run/step-search.ts:5
+    0%     17 ms  inline  src/session/MessageCard.tsx:6
+
+每次都走用时最多的那一支：
+           React 内部 11 层
+   4008 ms  TimelinePanel  src/run/TimelinePanel.tsx:10
+   4001 ms  searchSteps  src/run/step-search.ts:5
+   3973 ms  (匿名函数)  src/run/step-search.ts:8
+```
+
+还是它，前提是筛选框里有字。每来一个字，`RunScreen` 重新渲染，带着步骤面板一起渲染，又搜索了一遍 3,000 步，而步骤根本没有变。`MessageCard` 里解析 Markdown 的部分只排到第六。
+
+渲染次数和「为什么渲染」用 React 开发者工具看更直接，用法见 [R.7](/remedial/r-7-react-profiling/)。
+
+### 三种改法：不做、合并、推后
+
+找到函数之后，改法按这个顺序想：
+
+1. **不做**。输入没变就不要重算。只订阅用得到的那一块状态，用 `memo` 挡住没变的子树，把算过的文字存起来。
+2. **合并**。必须做，但一帧里只有最后一次看得见。把同一帧里的事件攒起来，更新一次。
+3. **推后**。必须做，但不急。先让用户看到自己打的字，再去更新列表。
+
+<Figure
+  name="stage-5/5-14-app-performance/main-thread"
+  alt="五条 150 毫秒的主线程时间条。改前打第一个字母，搜索 62 毫秒，约 67 毫秒后才看到字。改后先显示字，约 19 毫秒，然后搜索 55 毫秒。改后打第四个字母，文字已经缓存，9 毫秒内完成。改前回答生成中，三段约 47 毫秒的搜索首尾相接，几乎没有空闲。改后每 16 毫秒左右一小段约 6 毫秒的工作，其余空闲。"
+  caption="图 2　同样的操作，改前和改后主线程的占用"
+/>
+
+顺序很重要，因为「推后」没有减少工作。图 2 的第二条里，`useDeferredValue` 让字先显示出来，55 毫秒的搜索仍然占着主线程，这时再按一个键照样要等。React 的后台渲染可以中断，但中断不了一个正在执行的函数。第三条才是真正解决了：文字已经缓存，后面的搜索不到 1 毫秒。
+
+每一处改动各有多大贡献，要分开量。下面这张表从起始代码出发，每次只换上一处改动，量的是同一段 1,200 个片段的回答。同样的操作量两遍，一遍在筛选框里留着关键词 `travel`，一遍把筛选框清空：
+
+```bash
+node dev/measure.ts stream stream-empty
+```
+
+| 从起始代码出发 | 主线程忙的时间，留着关键词 | 主线程忙的时间，筛选框空着 |
+| --- | ---: | ---: |
+| 不改 | 99%（98～100） | 39%（38～48） |
+| 只改按帧合并 | 83%（82～86） | 29%（27～31） |
+| 只缩小渲染范围 | 37%（36～52） | 35%（33～44） |
+| 只把搜索改快 | 45%（30～49） | 41%（37～46） |
+| 三处都改 | 29%（22～31） | 30%（27～31） |
+
+表里是 5 轮的中位数，括号里是范围，CPU 降速 4 倍。
+
+先看左边一列。只加按帧合并，主线程还有八成时间在忙：一次渲染要 45 毫秒左右，比一帧长得多，渲染已经首尾相接，省不下几次。只缩小渲染范围，或者只把搜索改快，都能降到四成上下。如果一上来就把三处全改了，你会得到同样的结果，也会以为按帧合并立了大功。
+
+右边一列的结论是反的。没有关键词就不用搜索，一次渲染很快，这时收益最大的恰恰是按帧合并，把搜索改快一点用都没有。所以报数字时要连操作一起报：「主线程忙 99%」只在筛选框里有字时成立。
+
+点击到下一帧也是同样的规律：留着关键词时不改要 48 毫秒，只加按帧合并要 40 毫秒，其余三种都在 16 毫秒以内；筛选框空着时五种都在 16 毫秒以内。16 毫秒是这个接口能报的最小值，再快也看不出差别。
+
+脚本还会打印长任务的个数，表里没有放，因为它在这里不可靠。同一份起始代码，电脑忙的时候量到 90 个，闲的时候是 0 个：一次搜索正好在 50 毫秒上下，稍快一点就不算长任务了。遇到这种卡在门槛上的数字，换一个连续的指标来比。
+
+### 是谁把大模块带进来的
+
+打开慢，要查的是首屏脚本里有什么。编辑器、图表库、文档转换这类大模块，很少是有人故意放进首屏的，多数是被别的导入顺带进来的。拿 [5.12](/stage-5/5-12-monaco-editor/) 的 Monaco 做个对照，同一个编辑器，三种写法：
+
+```bash
+node examples/bundles.ts
+```
+
+```text title="运行输出"
+直接导入编辑器
+  首屏 gzip 后 1009.3 KB
+  src/main.js → src/editor.js → monaco-editor
+点击时才 import()，但按钮从 ui.js 导入
+  首屏 gzip 后 1009.3 KB
+  src/main.js → src/ui.js → src/editor.js → monaco-editor
+点击时才 import()，按钮从 button.js 导入
+  首屏 gzip 后 1.3 KB
+```
+
+第二种写了 `import()`，首屏却一点没变小。原因在 `ui.js`，它把组件集中到一处再导出：
+
+```js file="../../../../lessons/stage-5/5-14-app-performance/examples/bundles/barrel/src/ui.js"
+```
+
+页面只要了 `createButton`，但 `editor.js` 也在静态导入的路径上，Monaco 又带有加载时就执行的代码，打包工具不敢删。同一个模块只要有一条静态导入的路能走到，就会留在首屏，别处的 `import()` 不起作用。
+
+所以看体积报告时，要看的不只是「哪个包大」，还有「从入口怎么走到它」。`dev/bundle-report.ts` 把两样一起打印，从左往右是一层层被谁导入：
+
+```bash
+node dev/bundle-report.ts starter --budget 80
+```
+
+```text title="运行输出"
+首屏：1 个文件，426.3 KB，gzip 后 131.7 KB
+   524.2 KB  react-dom ← src/app/main.tsx
+   445.7 KB  react-dom ← src/run/export-report.tsx ← src/app/export-loader.ts ← src/app/App.tsx ← src/app/main.tsx
+    28.3 KB  自己的代码
+
+首屏预算 80 KB，现在 131.7 KB
+超出预算，构建不通过
+```
+
+第二行就是问题：导出功能为了生成网页引入了 `react-dom/server`，很少有人点的按钮占了首屏的四成多。
+
+最后两行是体积上限。超过上限脚本以退出码 1 结束，放进持续集成就能拦住下一次误引入。上限定在现状稍高一点的地方，只比 gzip 后的首屏总量。项目里可以直接用 [size-limit](https://github.com/ai/size-limit) 设上限，用 [rollup-plugin-visualizer](https://github.com/btd/rollup-plugin-visualizer) 看组成图。顺便检查是不是为了一个函数引入了整个工具库。
+
+还有一种浪费，看包名看不出来：**同一个库装了两个版本**。页面要 `tiny-date` 2，图表库要的还是 1，包管理器没法合成一份，两份都会进首屏。认它们要看文件来自哪个目录，包名相同、目录不同就是两份：
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/dev/build.ts" region="copies"
+```
+
+下面的脚本现造这样一个项目，打包一次；再把图表库换成支持 `tiny-date` 2 的新版，打包第二次：
+
+```bash
+node examples/duplicates.ts
+```
+
+```text title="运行输出"
+对齐之前：
+  tiny-date 1.4.0  node_modules/chart-lib/node_modules/tiny-date
+  tiny-date 2.1.0  node_modules/tiny-date
+对齐之后：每个包只有一份
+```
+
+`bundle-report.ts` 也用这个函数，有重复时会多打印一行「装了 2 份的包」。在自己的项目里接着用 `pnpm why <包名>` 看是谁要的旧版本，升级它，或者对齐版本范围。两份代码不只是多下载一遍，模块里的状态也各有一份，React 装了两份时的后果见 [5.2](/stage-5/5-2-monorepo-boundaries/)。
+
+### 什么时候下载
+
+拆出去之后，首屏快了，点击的人要等。慢网（往返 150 毫秒、下行 1.6 Mbps）、CPU 降速 4 倍，5 轮中位数，后两行的括号里是范围：
+
+| | 起始代码 | 改成按需加载 |
+| --- | ---: | ---: |
+| 首屏脚本（gzip） | 132 KB | 73 KB |
+| 首次绘制 | 1,224 ms | 884 ms |
+| 点「导出记录」到完成，直接点 | 31 ms（27～33） | 510 ms（502～515） |
+| 点「导出记录」到完成，指针先停 300 毫秒 | 49 ms（43～58） | 162 ms（160～164） |
+
+起始代码没有东西要下载，它那一列的几十毫秒是生成网页的时间。首屏省下的 340 毫秒每个人都受益，导出多出来的半秒落在少数人身上。鼠标点击之前，指针总会先移到按钮上，利用这段时间提前下载，能再藏掉大半。提前下载的时机有三种：
+
+- **指针移入或键盘聚焦**：意图最明确，浪费最少。触摸屏没有悬停，仍然要等。
+- **空闲时**：首屏忙完之后用 `requestIdleCallback` 下载大多数人都会用到的部分，例如工作台的画布。
+- **和页面一起**：几乎人人都马上要用，那它就该在首屏。
+
+下载会失败，要能重试。`examples/chunk-retry.ts` 让第一次请求返回 503，再连续 `import()` 几次：
+
+```bash
+node examples/chunk-retry.ts
+```
+
+```text title="运行输出"
+第 1 次 import()：TypeError: Failed to fetch dynamically imported module
+第 2 次 import()：成功
+第 3 次 import()：成功
+服务器收到 2 次请求
+```
+
+这是本机 Chrome 的行为，失败不会被记住。旧一些的浏览器会记住第一次的失败，再试也不会重新请求，只能刷新页面。你自己写的缓存更要小心：把 `import()` 返回的 Promise 存进变量，存下的可能是一次失败。
+
+还有一种失败重试也没用：你发了新版本，旧文件从服务器上删掉了，用户的页面还开着，点导出时请求的是旧文件名，得到 404。做法是发版后保留旧文件一段时间；仍然遇到时提示用户刷新。HTML 文件还要设 `Cache-Control: no-cache`，意思是每次用之前先问服务器有没有新的，不是不缓存；不设的话，刷新拿到的可能还是缓存里的旧 HTML，里面写的仍是旧文件名。Vite 会在这时触发 `vite:preloadError` 事件（[Vite 文档](https://vite.dev/guide/build#load-error-handling)）。提示之前先确认没有未保存的输入，不要直接替用户刷新。
+
+### 内存：谁还拿着它
+
+页面越用越卡，多半是有东西一直没有释放。JavaScript 没有「忘了释放」，只有「还有人拿着它」。所以查内存要回答两个问题：多出来的是什么，谁拿着它。
+
+在内存面板里拍一张堆快照，操作十次，再拍一张，用「比较」视图看多了哪些对象，选中一个看下方的引用链。`dev/heap.ts` 做同样的事，打开十次别的运行再回来：
+
+```bash
+node dev/heap.ts starter
+```
+
+```text title="运行输出"
+打开页面：堆 5.9 MB，留着 1 次运行
+看过 10 次别的运行：堆 44.6 MB，留着 11 次运行
+其中一份的引用链，最后 8 环：
+  → [1]（<select>）
+  → __reactProps$m1oem4f3rc（Object）
+  → onChange（函数）
+  → gateway（Object）
+  → connect（函数）
+  → open（Map）
+  → 42（push）
+  → live（Object）
+```
+
+从下往上读：那份状态 `live` 被 `push` 函数拿着，`push` 在 `connect` 的 `open` 里。`open` 登记的是还开着的连接，说明页面离开了，连接没有断。快照只能看到它被谁拿着，该由谁放手要回到代码里判断。
+
+常见的泄漏就三种：
+
+| 谁拿着 | 例子 | 怎么放手 |
+| --- | --- | --- |
+| 订阅 | `window` 的事件、事件流、`ResizeObserver` | 订阅时返回取消函数，Effect 清理时调用 |
+| 定时器 | `setInterval`、排着的重试 | 清理时 `clearInterval`，在途的请求用 `AbortSignal` 取消 |
+| 没有上限的缓存 | 以运行编号为键、只增不减的 `Map` | 设上限，按最近使用清理 |
+
+第三种不算写错，只是没想过它会长到多大。工作台一开就是一天，凡是随时间增长的东西都要定一个上限：
+
+- **看过的运行**留最近几份，再打开旧的就从服务端重新读。
+- **一次运行里的工具结果**超过一定大小只留开头，点开再取全文。
+- **会话消息**只加载最近几页，往上翻再取。虚拟列表省的是 DOM，数据还在内存里。
+- **没应用的事件**设条数上限，5.5 的 `trim` 做的就是这件事。
+
+以对象为键的缓存用 `WeakMap`，对象没人用了，缓存跟着回收。它也不是免费的。第 3 步会把每一步的文字存下来，3,000 步筛选一次之后，堆从 10.6 MB 变成 18.2 MB（`node dev/measure.ts search-memory`）。多出来的 8 MB 换来后面每次筛选不到 1 毫秒，值得，但要知道自己付了什么。
+
+五轮的中位数：起始代码看过 10 次运行后，堆从 5.9 MB 涨到 44.5 MB；改完涨到 13.8 MB，留着最近的三四次运行。这里没有打字，不含上面那 8 MB。
+
+### 改完以后别退回去
+
+性能会一点点退回去，每次都不明显。能放进持续集成的检查分两种：
+
+**能数的，直接设死**。首屏多少 KB、来一个字渲染几次、关掉面板后还剩几条连接，这些每次运行结果都一样，超了就不通过。本课的判题只用这一类。
+
+**时间，只和同一台机器上的旧版比**。换一台机器，绝对毫秒数就作废了。`dev/measure.ts` 的做法是每一轮把几份代码各量一次，再换个顺序量下一轮，机器忽快忽慢时大家一起受影响：
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/dev/measure.ts" region="rounds"
+```
+
+比较中位数的比值，例如新版比主分支慢 20% 以上才报告，低于这个幅度分不清是退化还是波动。脚本的 `--limit 1.2` 就是这样判断的，超过时以退出码 1 结束：
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/dev/measure.ts" region="limit"
+```
+
+拿没有优化过的起始代码试一次：
+
+```bash
+node dev/measure.ts typing --mine starter --limit 1.2
+```
+
+```text title="运行输出的最后一行"
+交互：我的代码是全部改完的 2.50 倍，超过 1.2
+```
+
+确认的办法是多跑几轮，不是把阈值调到不报为止。
+
+本机数据说明不了用户那边怎么样：他们的设备、网络和会话长度都不同。真实数据靠 [5.15 的监控](/stage-5/5-15-client-monitoring/)采集。
 
 ## 动手写
 
-从仓库根目录运行 `pnpm lesson start 5.14`。每次修改后用 `pnpm lesson test 5.14` 检查。刚开始通过 1 条要求，两版都能打开核对面板并收到更新。
+<Command step={1} title="生成练习目录" command="pnpm lesson start 5.14" />
 
-### 第一步　限制会话列表的挂载窗口
+在 `workspace/5.14/src` 里改七个文件，分四步，正好对应开头的四条反馈。它们分在 [5.1 蓝图](/stage-5/5-1-workbench-architecture/)的 `app`、`session`、`run`、`projection` 四个模块里，其中合并事件和清理看过的运行归 `projection`。其余文件是现成的。起始代码满足 1 条：它来一条事件就更新一次，切到后台也不会停。第 2 步改成合并更新以后，这一条要继续满足。
 
-打开 `workspace/5.14/src/visibleRows.ts`，替换整个文件。先限制滚动偏移，再计算带缓冲区的起止下标。`App.tsx` 已经用该区间做 `slice(start, end)`，并用原下标摆放绝对定位的行。保留 `ROW_HEIGHT`，CSS 列表与计算共用它。
+用 `pnpm lesson demo 5.14 --mine` 打开页面，底部有一行读数：长任务、最近一次交互的三段、渲染次数、内存里留着几次运行。每一步改之前先操作一遍，记下数字，改完再操作一遍。
 
-```ts file="../../../../lessons/stage-5/5-14-app-performance/examples/steps/step1/src/visibleRows.ts" lines="1-13"
+### 第 1 步 · 导出功能不进首屏
+
+打开 `app/export-loader.ts`。它现在静态导入了导出功能。先写一个通用的加载器：
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/solution/src/app/export-loader.ts" region="loader"
 ```
 
-此时满足 4 条要求。首屏仍有第一条，滚到深处仍有最后一条，短列表不会超出边界。
+存的是 Promise，不是结果，这样下载还没完成时又来一次，拿到的是同一个。失败时清掉，下次能重来。`preload` 是顺手做的，没有人等它的结果，要把失败吞掉，否则控制台会报「未处理的拒绝」。
 
-### 第二步　打开面板才读取核对数据
+再把最后一段换掉，并删掉第一行的静态导入：
 
-打开 `workspace/5.14/src/loadAudit.ts`，替换整个文件。删除顶部的静态导入，把动态导入放入 `loadAudit`。保留 `?raw`，Vite 会把 TSV 内容作为字符串导出。`AuditPanel` 挂载后才调用此函数，现成的载入、失败和晚到结果处理照常工作。
-
-```ts file="../../../../lessons/stage-5/5-14-app-performance/examples/steps/step2/src/loadAudit.ts" lines="1-4"
+```ts file="../../../../lessons/stage-5/5-14-app-performance/solution/src/app/export-loader.ts" region="export"
 ```
 
-此时满足 5 条要求。判题临时构建你的页面，检查记录文本落在延迟组，再挂载页面验证点击前后加载记录模块的时机。
+按钮已经接好了 `preload`，看一眼 `App.tsx`：指针移入和键盘聚焦都会触发。
 
-### 第三步　卸载核对面板时解除订阅
+判题应满足 3 条。在课程目录里量自己的代码：
 
-打开 `workspace/5.14/src/auditFeed.ts`，只替换末尾的 `subscribeAudit`。回调仍然持有本次快照，返回监听器的实际解除函数。`AuditPanel` 的 effect 会在卸载时调用它。
-
-```ts file="../../../../lessons/stage-5/5-14-app-performance/solution/src/auditFeed.ts" lines="31-33"
+```bash
+node dev/bundle-report.ts ../../../workspace/5.14 --budget 80
 ```
 
-此时满足全部 7 条要求。打开面板时发送模拟更新，当前面板会显示已收到。关闭后发送，分发数会回到 0。
+首屏应该在 80 KB 以内，多出一个「用到才下载」的文件。
+
+### 第 2 步 · 来一个字，只更新一张卡片
+
+先合并。打开 `projection/run-store.ts`，用下面两段换掉 `createRunStore`：
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/solution/src/projection/run-store.ts" region="store"
+```
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/solution/src/projection/run-store.ts" region="next-paint"
+```
+
+事件一条不丢，都在 `queue` 里，合并的只是通知。计时器不能省：标签页切到后台时，浏览器不给动画帧（[MDN](https://developer.mozilla.org/en-US/docs/Web/API/Window/requestAnimationFrame)），只靠它的话，用户切走的时候页面就停了，任务完成的通知也弹不出来。后台的计时器也会被放慢到一秒一次，长时间不看会更慢，但不会停。
+
+再缩小范围。打开 `app/RunScreen.tsx`，`RunScreen` 自己不再订阅：
+
+```tsx file="../../../../lessons/stage-5/5-14-app-performance/solution/src/app/RunScreen.tsx" region="screen"
+```
+
+```tsx file="../../../../lessons/stage-5/5-14-app-performance/solution/src/app/RunScreen.tsx" region="slices"
+```
+
+`useSyncExternalStore` 用 `Object.is` 比较两次快照。能这样切，是因为 5.5 的投影只换掉变了的那一层：来的是文字，`run.tools` 还是原来的数组。选择函数里不能现做一个新对象，否则每次比较都不相等，会报错「Maximum update depth exceeded」。
+
+最后是历史消息。`LiveSession` 每来一个字还会渲染，虚拟列表里看得见的几张卡片会跟着渲染。打开 `session/SessionView.tsx`，从 `react` 导入 `memo`，加上这一段，再把历史消息的 `<MessageCard message={message} />` 换成 `<HistoryCard message={message} />`：
+
+```tsx file="../../../../lessons/stage-5/5-14-app-performance/solution/src/session/SessionView.tsx" region="card"
+```
+
+判题应满足 5 条。点「模拟一段回答」，「步骤面板渲染」不再增加。
+
+### 第 3 步 · 先显示字，再搜索
+
+先让搜索变快。打开 `run/step-search.ts`，换成：
+
+```ts file="../../../../lessons/stage-5/5-14-app-performance/solution/src/run/step-search.ts" region="search"
+```
+
+键用步骤对象，不用 `callId`。工具返回结果时，投影会给这一步换一个新对象，旧文字自然作废；用 `callId` 作键，就会一直拿着没有结果时的文字。必须是 `WeakMap`，换成普通的 `Map`，看过的步骤一个都回收不了，第 4 步就白做了。
+
+再把第一次搜索推后。打开 `run/TimelinePanel.tsx`，改导入和组件开头：
+
+```tsx file="../../../../lessons/stage-5/5-14-app-performance/solution/src/run/TimelinePanel.tsx" region="imports"
+```
+
+```tsx file="../../../../lessons/stage-5/5-14-app-performance/solution/src/run/TimelinePanel.tsx" region="panel"
+```
+
+`useMemo` 不能省。`query` 变了，组件会立即渲染一次，这时 `wanted` 还是旧的，靠它跳过搜索。列表落后时给外层加上 `aria-busy={wanted !== query}`。
+
+用防抖也行，区别是防抖每次都要等固定的时间，`useDeferredValue` 在快的机器上几乎不等。如果搜索要发请求，仍然需要防抖，它不会减少请求次数。
+
+判题应满足 7 条。在课程目录里运行 `node dev/measure.ts typing --mine ../../../workspace/5.14`，输出会多一行「我的代码」。
+
+### 第 4 步 · 只留最近几次运行
+
+这一步只给要求，自己写 `projection/run-cache.ts`。`App.tsx` 里已经这样用它：
+
+```tsx file="../../../../lessons/stage-5/5-14-app-performance/solution/src/app/App.tsx" region="retain"
+```
+
+- `retain` 开始看一次运行，返回「不看了」的函数。两个面板可以同时看同一次运行，只建一条连接。
+- 最后一个面板关掉时断开连接，把已经收到的事件应用掉，不留下计时器。「不看了」被调用两次也只算一次。
+- 再打开时，从已经应用的最后一条之后接着读，不从头来。
+- 没有人看的运行最多留 `limit` 份，清掉最久没有打开的。正在看的不能清，也不占名额。
+- `get` 在渲染期间调用。React 可能丢掉一次渲染重来，所以 `get` 里不能清理。
+- 页面切换时，React 先渲染新的（调用 `get`），再执行清理和 `retain`。刚取走的那份不能在中间被清掉。
+
+<details>
+<summary>提示</summary>
+
+- 每份要记三样东西：`store`、正在看的人数、断开函数。
+- `Map` 按加入的先后遍历。每次用到就删掉再加回去，最前面的就是最久没用的。
+- 清理放在「不看了」里做。
+
+</details>
+
+判题应满足 9 条。在课程目录里运行 `node dev/heap.ts ../../../workspace/5.14`，应该只留着 3 到 4 次运行。然后跑一次全部的测量，和起始代码比：
+
+```bash
+node dev/measure.ts --mine ../../../workspace/5.14
+```
+
+全部跑完要几分钟，期间不要操作电脑。没有装 Chrome 时脚本会提示怎样指定浏览器的位置。
 
 ## 常见错误
 
-<Callout type="warning" title="只看得到最早几条会话，滚到底一片空白">
-固定取 `sessions.slice(0, 10)` 只能证明首屏快。滚动时要根据当前位置移动窗口，并把这批行放到它们的原始坐标。
-</Callout>
+### 用了 import()，首屏体积却没有变小
 
-<Callout type="warning" title="视口底部偶尔少半行">
-去掉缓冲行后，用 `floor((top + viewportHeight) / ROW_HEIGHT)` 当排他上界会跳过底部只露出一部分的行。先用向上取整覆盖可视范围，再计算缓冲并限制末尾。
-</Callout>
+还有一处静态导入能走到同一个模块，常见的是集中导出的文件，或者某处只为了拿一个常量。看体积报告里的导入路径，把那一条断开。只导入类型不算，`import type` 编译后就没有了。
 
-<Callout type="warning" title="打开走了异步流程，首屏中仍能搜到 AR-1600">
-`async` 包住静态导入时，数据仍在首屏依赖图里。把导入移入操作触发的函数，并检查同一数据是否还被其他首屏模块静态引用。
-</Callout>
+### 页面一打开，导出功能就开始下载
 
-<Callout type="warning" title="每关闭一次面板，分发数就加一">
-空清理函数只结束了 React 侧的 effect。由注册动作返回解除函数，删除实际注册进去的那个回调，旧快照才失去这条外部引用。
-</Callout>
+在模块最外层就执行了 `import()`，变量里存的是已经开始的下载。传一个函数进去，等 `load` 或 `preload` 时再调用。
+
+### 导出失败一次以后，怎么点都失败
+
+把失败的 Promise 存下来了，后面每次拿到的都是它。在 `catch` 里清掉再抛出。
+
+### 回答生成期间页面一个字都不更新，停下来才整段出现
+
+用了防抖：每来一片都重新计时，片段间隔比等待时间短，就一直等不到。合并要保证最迟多久更新一次，已经排了就不再重排。
+
+### 切到别的标签页再回来，任务状态还是旧的
+
+只用了 `requestAnimationFrame`，后台没有动画帧。加一个计时器，谁先到用谁，另一个取消。
+
+### 只加了 memo，历史卡片还是全部重新渲染
+
+`memo` 逐个比较 props，而你每次都传了一个新对象或新函数，例如 `message={{ ...message }}`。把原来的对象直接传下去。
+
+### 订阅了整个 run，每来一个字步骤面板都要渲染
+
+每条事件都会改 `run.lastSeq`，所以 `run` 总是新对象。订阅到 `run.tools` 这一层，它只在步骤变化时才换。
+
+### 用了 useDeferredValue，打字还是一顿一顿
+
+搜索仍然用 `query`，或者没有 `useMemo`，第一次渲染就把搜索做了。搜索只用推后的那个值，并用 `useMemo` 让它不变时跳过。
+
+### 步骤已经有结果，搜结果里的字却搜不到
+
+缓存的键是 `callId`，存的是没有结果时的文字。用步骤对象作键。
+
+### 关掉面板以后，服务端还看得到这条连接
+
+只取消了组件的订阅，没有断开它背后的连接。谁建立连接，谁负责在没人看时断开。
+
+### 切回刚看过的运行，页面停住不动
+
+页面拿着的那一份已经从缓存里清掉，新的事件进了另一份。取走时就要把它记成最近用过的。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="会话行高 52px，视口高 364px，scrollTop 为 13px。先不算缓冲行，下标区间应该怎样算？"
-  options={['用首行 0 和 floor 算出的结束下标 7', '用首行 0 和 ceil 算出的结束下标 8', '从编号 1 开始，固定渲染 7 个完整行', '根据当前已挂载行数加 1，再作为结束下标']}
+  question="点「停止」到界面有反应用了 230 毫秒，其中等待 210、处理 8、呈现 12。先去查什么？"
+  options={['「停止」的处理函数里做了什么', '点击之前主线程在执行哪个任务', '按钮周围有多少 DOM 节点', '停止请求在网络上花了多久']}
   answer={2}
-  explanation="视口跨过下标 7 的行，所以排他结束位置是 8。第一个选项漏掉了底部只露出一点的行。"
+  explanation="等待长，说明处理函数还没轮到执行，主线程被别的任务占着。处理函数只有 8 毫秒，改它没有用。"
 />
 
 <Quiz
   type="single"
-  question="网络很慢，但很多用户从不打开核对记录。对两个版本做性能比较时，应保留哪些数字？"
-  options={['只留复制生产 URL 后第一次点击耗时', '只看所有生成文件的原始体积总和', '只看 DevTools 中初次出现的 JavaScript 请求数', '分别看会话就绪、初次打开和产物分组']}
+  question="编辑器改成了点击时 import()，构建后首屏还是 1 MB。最可能的原因是什么？"
+  options={['构建工具要手动配置分包才支持 import()', '编辑器太大，构建工具把它合并回了首屏', '浏览器会提前下载所有 import() 的文件', '另有一处静态导入能走到编辑器所在的文件']}
   answer={4}
-  explanation="首次打开和启动是两条不同路径，包的分组能解释传输开销去了哪里。只看体积总和会丢掉用户实际下载的时机。"
+  explanation="只要从入口有一条全是静态导入的路能走到它，它就必须在首屏里。查导入路径，把那条路断开。"
 />
 
 <Quiz
   type="single"
-  question="把审计组件动态导入后，另一个首屏小组件仍静态导入它使用的 TSV。哪里最可能还能找到 TSV？"
-  options={['首屏的静态依赖中', '仅在打开面板时发出的网络请求中', '只有生成的 manifest 文件里', '编译器会丢掉整个 TSV，等运行时重新生成']}
-  answer={1}
-  explanation="首屏的一条有效静态依赖路径足以把数据拉进首屏。动态加载的组件依然可以和其他组件共享这份数据。"
-/>
-
-<Quiz
-  type="single"
-  question="关闭面板后三次堆大小不同，但发出的模拟更新确实触发了三份旧面板快照回调。最直接的证据是什么？"
-  options={['堆大小不同本身证明每次都泄漏同样的字节数', '浏览器的动态模块缓存已在关闭面板时释放', '旧回调仍有可访问的订阅路径', 'React 列表的 key 在滚动时发生了碰撞']}
-  answer={3}
-  explanation="旧回调能被事件分发触达，说明外部集合的引用还在。探查堆能确认谁保留了快照，单次堆大小无法提供这条路径。"
-/>
-
-<Quiz
-  type="single"
-  question="固定的数据从首屏拆走后，两版 gzip 总体积相差不多。用户只看会话列表，应该怎么看这次变化？"
-  options={['只看所有产物体积，首屏的下载量就能从总和推导', '比较入口静态资源，延迟文件此时可能根本没下载', '把延迟文件体积从两版总量同时减掉再比较', '把 DOM 行数当成浏览器下载的资源字节数']}
+  question="回答生成时每次渲染要 45 毫秒，给事件加了按帧合并，主线程仍有八成时间在忙。为什么？"
+  options={['合并的间隔应该加大到两三帧', '一次渲染就超过一帧，没有多少多余的可以合并', '合并之后每次要处理的事件更多，抵消了收益', '应该先开启并发渲染，合并才生效']}
   answer={2}
-  explanation="首屏静态依赖图能判断这个用户的路径是否会拉取数据。总量接近不代表两条首次导航下载了同样多的文件。"
+  explanation="渲染本身超过一帧时，它们已经一次接一次排满了。先让单次渲染变快，合并才有意义。把间隔加大只会让文字一顿一顿地出现。"
+/>
+
+<Quiz
+  type="multi"
+  question="筛选 3,000 个步骤要 60 毫秒，只加了 useDeferredValue。下面哪些说法对？"
+  options={['打的字会先显示出来', '搜索的总时间变短了', '搜索执行期间再按键，仍然可能要等', '搜索会被分成小段，中间可以响应按键']}
+  answer={[1, 3]}
+  explanation="推后只是把搜索移出了这次交互。后台渲染可以中断，但一个函数一旦开始执行就停不下来。要缩短它，得缓存或者分段。"
 />
 
 <Quiz
   type="single"
-  question="用户点开核对记录后马上关闭，动态导入随后才完成。之前面板的异步结果应该怎样处理？"
-  options={['卸载时标记这次加载过期，晚到结果直接丢弃', '更新已关闭的面板，等下一次打开再统一清理', '先注册订阅提醒用户载入完成，再根据页面标题判断是否关闭', '让外部发布器替所有页面持有最近打开的快照']}
+  question="堆快照的引用链是 window → 事件监听 → 回调 → 已关闭面板的数据。怎么修？"
+  options={['面板关闭时取消这个监听', '面板关闭时把数据设成 null', '用 WeakMap 存面板的数据', '定时触发一次垃圾回收']}
   answer={1}
-  explanation="各次面板有各自的 effect 生命周期。已关闭这一次的结果不能再更新界面或产生新的订阅，下一次打开由新的生命周期处理。"
+  explanation="链上第一个不该存在的环节是监听。把数据设成 null 只放掉了这一份，监听还在，下次打开又多一个。"
+/>
+
+<Quiz
+  type="single"
+  question="持续集成里要防止性能退化。哪种检查最适合超了就不通过？"
+  options={['首次绘制不超过 900 毫秒', '交互延迟的平均值不超过 50 毫秒', '来一个文字片段，历史卡片渲染 0 次', '综合评分不低于 90 分']}
+  answer={3}
+  explanation="渲染次数每次运行都一样，不受机器快慢影响。时间和由时间算出的评分会随机器波动，只能和同一台机器上的旧版比。"
+/>
+
+<Quiz
+  type="multi"
+  question="同事说「加了缓存之后快了 40%」。要相信这个结论，还需要知道什么？"
+  options={['用的是不是生产构建', '缓存用了哪个库', '量了几轮，各轮差多少', '是不是只改了缓存这一处']}
+  answer={[1, 3, 4]}
+  explanation="开发版的耗时不能代表用户；各轮相差 50% 时，40% 可能只是波动；几处一起改，就分不清是谁的功劳。"
 />
 
 ## 练习
 
-完成 `visibleRows.ts`、`loadAudit.ts` 和 `auditFeed.ts`，交付一份自己的前后对比。无需命中示例里的毫秒数。
+实现 `workspace/5.14/src` 里的 `app/export-loader.ts`、`app/RunScreen.tsx`、`projection/run-store.ts`、`projection/run-cache.ts`、`session/SessionView.tsx`、`run/step-search.ts` 和 `run/TimelinePanel.tsx`。判题检查 9 条，都是能数出来的结果，不看毫秒：
 
-```bash
-pnpm lesson start 5.14
-pnpm lesson test 5.14
-pnpm lesson demo 5.14 --mine
-```
+- 首屏文件里没有导出功能的代码，点「导出记录」时才下载
+- 提前下载只下一次，失败后再点能重新下载
+- 一帧内收到再多批事件，页面也只更新一次，一条都不少
+- 页面在后台时，收到的事件也会更新到页面
+- 回答变长时，只有正在生成的那张卡片重新渲染
+- 在筛选框打字，先显示出这个字，再更新步骤列表
+- 每个步骤只转换一次文字，有了结果又能搜到，没人用的步骤能被回收
+- 关掉面板后断开连接、不留计时器，再打开从断开的地方接着读
+- 看过很多运行以后只留最近 limit 份，正在看的一直留着
 
-判题检查以下要求。
+<Command step={1} title="开始练习" command="pnpm lesson start 5.14" />
 
-1. 首屏挂载可视会话并把额外 DOM 行限制在小窗口内
-2. 滚动经过半行时仍覆盖视口上下两端
-3. 列表末尾、记录不足一屏和空列表都返回有效窗口
-4. 生产构建把核对记录数据移出首屏静态资源，打开面板后才加载
-5. 打开记录后展示同一份数据并能接收模拟更新
-6. 关闭旧记录后只向当前面板分发更新
-7. 连续打开和关闭记录后活跃订阅数回到初始值
+<Command step={2} title="判题" command="pnpm lesson test 5.14" />
 
-在课件目录下，把工作区代码作为优化组重跑生产测量。若开发示例占用了 5314 端口，先结束示例。控制台仍运行前面的 `measureBrowser(5, 10)`，使用两版相同的窗口和操作，记录启动、首次打开、首屏字节数及关闭后的更新分发。
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.14" />
 
-```bash
-cd lessons/stage-5/5-14-app-performance
-node examples/measure-build.mjs --candidate ../../../workspace/5.14 --serve 5314
-```
-
-选做：用浏览器的网络限速重跑脚本。对比两版初次打开面板的中位数，再估算有多少用户打开面板时，值得为他们提前加载记录。记录自己的假设和实测条件。
+想再练一步：打开一次运行时，服务端把 6,001 条事件一批补发过来。在开发机上应用 3,000 步要一百多毫秒，9,000 步要六七百毫秒，步骤数变成 3 倍，时间变成 4 到 7 倍。用 `dev/profile.ts` 的办法找出是哪几行，再改 `projection/timeline.ts`，让时间随步骤数成正比增长，并且 5.5 的「没变的行沿用原来的对象」仍然成立。
 
 ## 小结
 
-- 列表窗口决定挂载哪些 DOM，逻辑列表大小和滚动坐标继续用原始数据。
-- 静态资源递归归入首屏，按操作加载的资源单独核对。启动和首次打开都要测。
-- 谁注册外部资源，谁负责归还。旧回调的分发计数和堆保留路径能验证生命周期。
+- 先分类再定位：接口、下载、执行、渲染，看的面板和改法都不同。
+- 交互延迟分等待、处理、呈现。等待长，要查的是点击之前在跑什么。
+- 改法按「不做、合并、推后」的顺序想。推后没有减少工作，只是换了时间。
+- 每处改动分开量，才知道是谁起了作用。
+- 体积报告要看是谁一路把它带进首屏的；内存快照要看是谁还拿着它。
+- 能数的指标设上限，时间只和同一台机器上的旧版比。
+
+画布的测量和优化见 [5.8](/stage-5/5-8-react-flow-basics/)。虚拟列表在项目里可以直接用 [TanStack Virtual](https://tanstack.com/virtual/latest) 或 [React Virtuoso](https://virtuoso.dev)。
 
 ## 延伸阅读
 
-- [Vite 静态资源处理](https://vite.dev/guide/assets.html)
-- [Vite 构建清单中的导入关系](https://vite.dev/guide/backend-integration.html)
-- [React effect 的设置与清理](https://react.dev/reference/react/useEffect)
-- [Chrome DevTools 堆快照](https://developer.chrome.com/docs/devtools/memory-problems/heap-snapshots)
+<ReadingList
+  links={[
+    { title: 'Chrome 文档 · 性能面板', href: 'https://developer.chrome.com/docs/devtools/performance' },
+    { title: 'Chrome 文档 · 堆快照', href: 'https://developer.chrome.com/docs/devtools/memory-problems/heap-snapshots' },
+    { title: 'web.dev · 优化交互延迟', href: 'https://web.dev/articles/optimize-inp' },
+    { title: 'React 文档 · useDeferredValue', href: 'https://react.dev/reference/react/useDeferredValue' },
+    { title: 'Vite 文档 · 构建生产版本', href: 'https://vite.dev/guide/build' },
+    { title: 'Lighthouse CI', href: 'https://github.com/GoogleChrome/lighthouse-ci' },
+  ]}
+/>

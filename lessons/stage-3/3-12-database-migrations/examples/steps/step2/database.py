@@ -18,7 +18,10 @@ def database_url(raw_url: str) -> URL:
 class Database:
     def __init__(self, raw_url: str, *, pool_size: int = 5, max_overflow: int = 0) -> None:
         self.engine = create_async_engine(
-            database_url(raw_url), pool_size=pool_size, max_overflow=max_overflow
+            database_url(raw_url),
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_pre_ping=True,
         )
         self.sessions = async_sessionmaker(self.engine)
 

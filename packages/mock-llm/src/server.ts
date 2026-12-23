@@ -2,8 +2,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { buildCompletion, buildStreamPlan, CREATED, type Chunk } from './chunks.ts';
-import { parseChatRequest, RequestError } from './request.ts';
-import type { Reply } from './scenarios.ts';
+import { limitOutput } from './output-limit.ts';
+import { parseChatRequest, type ParsedRequest } from './request.ts';
+import { NO_TOOLS_REPLY, type Reply } from './scenarios.ts';
+import { RequestError } from './validate.ts';
 
 export interface MockLlmOptions {
   /** 0 表示由系统分配空闲端口，测试里并行启动多个实例时用。默认 0。 */
@@ -22,14 +24,14 @@ export interface MockLlmServer {
 }
 
 /** 最多保留多少个最近收到的请求体，够测试查询，又不会无限增长；超出时丢掉最早的。 */
-const MAX_RECORDED_REQUESTS = 500;
+const MAX_RECORDED_REQUESTS = 2000;
 
 /** 测试辅助接口用到的状态，每个实例一份。 */
 interface MockState {
   /** 正在输出（或挂起）的请求：键是请求序号，值是最后一条 user 消息的文字。 */
   active: Map<number, string>;
   /** 最近收到的请求体，按到达顺序，带最后一条 user 消息的文字以便按标记查找。 */
-  recorded: { lastUserText: string; body: unknown }[];
+  recorded: { lastUserText: string; body: unknown; authorization: string | null }[];
 }
 
 export async function startMockLlm(options: MockLlmOptions = {}): Promise<MockLlmServer> {
@@ -87,14 +89,16 @@ async function handle(
     sendJson(response, 200, { active: count });
     return;
   }
-  // 测试用：查看最近收到的请求体（最多保留最近 500 个，含返回 400 的），
+  // 测试用：查看最近收到的请求体（最多保留最近 2000 个，含返回 400 的），
   // 验证调用方按规格组织了请求（如带上 stream_options.include_usage）
   if (request.method === 'GET' && path === '/_mock/requests') {
     const needle = url.searchParams.get('contains') ?? '';
-    const requests = state.recorded
-      .filter((item) => item.lastUserText.includes(needle))
-      .map((item) => item.body);
-    sendJson(response, 200, { requests });
+    const matched = state.recorded.filter((item) => item.lastUserText.includes(needle));
+    sendJson(response, 200, {
+      requests: matched.map((item) => item.body),
+      // 和 requests 一一对应：每个请求的 Authorization 请求头，没带时为 null
+      authorizations: matched.map((item) => item.authorization),
+    });
     return;
   }
   if (request.method === 'GET' && path === '/v1/models') {
@@ -138,19 +142,29 @@ async function handleChat(
   } catch (error) {
     if (!(error instanceof RequestError)) throw error;
     // 返回 400 的请求也记下来：调用方查请求记录时，能看到自己的请求到了、只是格式不对
-    record(state, lastUserTextOf(body), body);
-    sendError(response, 400, 'invalid_request_error', error.code, error.message);
+    record(state, lastUserTextOf(body), body, request);
+    sendError(response, 400, 'invalid_request_error', error.code, error.message, error.param);
     return;
   }
 
-  record(state, parsed.lastUserText, body);
+  record(state, parsed.lastUserText, body, request);
   if (clientGone) return;
+  if (request.headers['x-mock-expect'] === 'rejected') {
+    sendError(
+      response,
+      500,
+      'server_error',
+      'expected_rejection',
+      '请求头 X-Mock-Expect: rejected 声明这个请求应当被拒绝，但它没有不合规的地方',
+    );
+    return;
+  }
 
   const requestId = (requestCounter += 1);
   state.active.set(requestId, parsed.lastUserText);
   response.once('close', () => state.active.delete(requestId));
 
-  const reply = parsed.scenario.reply(parsed.context);
+  const reply = replyTo(parsed);
   if (reply.type === 'error') {
     sendReplyError(response, reply);
     return;
@@ -160,6 +174,10 @@ async function handleChat(
       'Content-Type': parsed.stream ? 'text/event-stream' : 'application/json',
     });
     response.flushHeaders();
+    return;
+  }
+  if (reply.type === 'raw_stream') {
+    await writeRawStream(response, reply, () => clientGone);
     return;
   }
   if (!parsed.stream) {
@@ -186,6 +204,25 @@ async function handleChat(
   response.end('data: [DONE]\n\n');
 }
 
+/** 场景定好的回复，再按请求调整：没有可用的工具时不返回工具调用，超过输出长度上限时截断。 */
+function replyTo(request: ParsedRequest): Reply {
+  const planned = request.scenario.reply(request.context);
+  const reply: Reply =
+    planned.type === 'tool_calls' &&
+    !request.canCallTools &&
+    !planned.calls.some((call) => call.ignoresMissingTools)
+      ? {
+          type: 'text',
+          text: NO_TOOLS_REPLY,
+          chunkSize: 4,
+          intervalMs: planned.intervalMs,
+        }
+      : planned;
+  return reply.type === 'text' || reply.type === 'tool_calls' || reply.type === 'stream_cut'
+    ? limitOutput(reply, request.outputLimit)
+    : reply;
+}
+
 async function writeChunks(
   response: ServerResponse,
   chunks: Chunk[],
@@ -193,7 +230,7 @@ async function writeChunks(
   isClientGone: () => boolean,
 ) {
   for (const [index, chunk] of chunks.entries()) {
-    if (index > 0) await sleep(intervalMs);
+    if (index > 0 && intervalMs > 0) await sleep(intervalMs);
     // 调用方中途断开（如任务被取消）时不再继续写
     if (isClientGone()) return;
     // 等数据交给系统再写下一片：stream-cut 场景紧接着断开连接，不等的话最后一片可能丢
@@ -201,6 +238,28 @@ async function writeChunks(
       response.write(`data: ${JSON.stringify(chunk)}\n\n`, () => resolve());
     });
   }
+}
+
+/** 原样发送调用方给出的分片；传了 sliceBytes 就切成小块逐块写出，切口可能落在一个汉字中间。 */
+async function writeRawStream(
+  response: ServerResponse,
+  reply: Extract<Reply, { type: 'raw_stream' }>,
+  isClientGone: () => boolean,
+) {
+  response.writeHead(200, { 'Content-Type': reply.contentType });
+  const bytes = Buffer.from(
+    reply.frames.map((frame) => `data: ${frame}${reply.eol}${reply.eol}`).join(''),
+  );
+  const size = reply.sliceBytes ?? Math.max(bytes.length, 1);
+  for (let start = 0; start < bytes.length; start += size) {
+    // 隔开一点再写下一块：连着写的话，接收方一次就能读到很多块，切口就不起作用了
+    if (start > 0) await sleep(1);
+    if (isClientGone()) return;
+    await new Promise<void>((resolve) => {
+      response.write(bytes.subarray(start, start + size), () => resolve());
+    });
+  }
+  response.end();
 }
 
 function sendReplyError(response: ServerResponse, reply: Extract<Reply, { type: 'error' }>) {
@@ -216,8 +275,9 @@ function sendError(
   type: string,
   code: string | null,
   message: string,
+  param: string | null = null,
 ) {
-  sendJson(response, status, { error: { message, type, param: null, code } });
+  sendJson(response, status, { error: { message, type, param, code } });
 }
 
 function sendJson(response: ServerResponse, status: number, body: unknown) {
@@ -239,8 +299,14 @@ async function readJson(request: IncomingMessage): Promise<unknown> {
   }
 }
 
-function record(state: MockState, lastUserText: string, body: unknown): void {
-  state.recorded.push({ lastUserText, body });
+function record(
+  state: MockState,
+  lastUserText: string,
+  body: unknown,
+  request: IncomingMessage,
+): void {
+  const authorization = request.headers.authorization ?? null;
+  state.recorded.push({ lastUserText, body, authorization });
   if (state.recorded.length > MAX_RECORDED_REQUESTS) state.recorded.shift();
 }
 

@@ -6,8 +6,11 @@ import type {
 } from '@mll/contracts';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { BffError } from './errors.ts';
+import { BffError, quotaExceeded } from './errors.ts';
 import { taskTraceId } from './task-protocol.ts';
+
+export const MAX_UNFINISHED_TASKS = 32;
+export const MAX_WORKSPACE_TASKS = 500;
 
 export type TaskCommand = { kind: 'cancel' } | { kind: 'retry'; executionId: string; key: string };
 
@@ -25,6 +28,8 @@ export interface TaskRecord {
   decisionRecorded: boolean;
   authorized: boolean;
   dispatchStarted: boolean;
+  /** 首次派发的毫秒时间戳。旧记录没有这个字段，从下一次派发算起。 */
+  dispatchedAt?: number;
   command: TaskCommand | null;
   retries: Array<{ key: string; executionId: string }>;
   nextCheckAt: number;
@@ -88,6 +93,7 @@ export class TaskStore {
       }
       return { record, created: false };
     }
+    this.#checkQuota(submission.workspaceId, context);
     const record: TaskRecord = {
       id: randomUUID(),
       submission,
@@ -119,6 +125,32 @@ export class TaskStore {
       )
       .run(record.id, submission.workspaceId, key, JSON.stringify(record));
     return { record, created: true };
+  }
+
+  #checkQuota(workspaceId: string, { tenantId, subjectId }: Stage12RequestContext): void {
+    const { unfinished } = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS unfinished FROM task_requests r JOIN workspaces w ON w.id = r.workspace_id
+         WHERE r.reconcile = 1 AND w.tenant_id = ? AND w.subject_id = ?`,
+      )
+      .get(tenantId, subjectId) as { unfinished: number };
+    if (unfinished >= MAX_UNFINISHED_TASKS) {
+      throw quotaExceeded(
+        'tasks',
+        MAX_UNFINISHED_TASKS,
+        `未结束的工单计划已达 ${MAX_UNFINISHED_TASKS} 个，请先处理或取消一些`,
+      );
+    }
+    const { total } = this.#db
+      .prepare('SELECT COUNT(*) AS total FROM task_requests WHERE workspace_id = ?')
+      .get(workspaceId) as { total: number };
+    if (total >= MAX_WORKSPACE_TASKS) {
+      throw quotaExceeded(
+        'workspace_tasks',
+        MAX_WORKSPACE_TASKS,
+        `一个工作区最多有 ${MAX_WORKSPACE_TASKS} 个工单计划，请换一个工作区`,
+      );
+    }
   }
 
   save(record: TaskRecord): void {

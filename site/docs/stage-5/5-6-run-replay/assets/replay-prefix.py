@@ -15,7 +15,7 @@ name = Path(__file__).with_suffix("")
 d = Diagram("游标决定当前可见的事件", "以差旅制度录制的 3.5 秒为例", scheme="macaron")
 
 replay = d.box(130, 120, 560, 68, "normalizeReplay", "按任务取日志，去重并按 seq 排列", role="lav")
-cutoff = d.box(130, 233, 560, 68, "projectReplay(timeline, 3500)", "仅取 offsetMs ≤ 3500 的事件", role="key")
+cutoff = d.box(130, 233, 560, 68, "frameAt(replay, 3500)", "仅取 playMs ≤ 3500 的事件", role="key")
 d.edge(replay, cutoff, src="B", dst="T")
 
 prefix = d.box(43, 385, 340, 86, "已到达的 #1–#5", "播放到等待人工确认", role="ok")

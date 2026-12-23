@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from contextlib import aclosing
 from importlib import import_module
 from pathlib import Path
 
@@ -30,11 +31,12 @@ async def show_errors(client: httpx.AsyncClient) -> None:
     response = await client.post(CHAT, json={"question": "[[scenario:server-error]]"})
     print("响应头前", response.status_code, response.json())
     try:
-        async with client.stream(
-            "POST", CHAT, json={"question": "[[scenario:stream-cut]]"}
-        ) as stream:
+        async with (
+            client.stream("POST", CHAT, json={"question": "[[scenario:stream-cut]]"}) as stream,
+            aclosing(frames(stream)) as messages,
+        ):
             print("开始响应", stream.status_code)
-            event = await first_event(stream, "error")
+            event = await first_event(messages, "error")
             print("响应头后", event.data if event else "没有 error 事件")
     except httpx.RemoteProtocolError:
         print("下游连接也被异常中断")
@@ -43,15 +45,18 @@ async def show_errors(client: httpx.AsyncClient) -> None:
 async def show_disconnect(client: httpx.AsyncClient, model: MockLlm) -> None:
     print("\n③ 客户端收一片就断开")
     marker = "演示断开 [[scenario:slow]]"
-    async with client.stream("POST", CHAT, json={"question": marker}) as response:
-        first = await first_event(response, "delta")
+    async with (
+        client.stream("POST", CHAT, json={"question": marker}) as response,
+        aclosing(frames(response)) as messages,
+    ):
+        first = await first_event(messages, "delta")
         if first is None:
             print("没有收到流式文本")
             return
         print("收到", first.data)
         print("断开前模型请求数", await count_active(client, model.url, marker))
     await await_within(
-        wait_inactive(client, model.url, marker), seconds=2, note="等待此次模型请求退出"
+        wait_inactive(client, model.url, marker), seconds=10, note="等待此次模型请求退出"
     )
     print("断开后模型请求数", await count_active(client, model.url, marker))
 
@@ -64,7 +69,7 @@ async def run(model: MockLlm) -> None:
     server = gateway.ChatServer(app, stopping)
     async with (
         serve(server) as url,
-        httpx.AsyncClient(base_url=url, trust_env=False, timeout=3) as client,
+        httpx.AsyncClient(base_url=url, trust_env=False, timeout=10) as client,
     ):
         await show_output(client)
         await show_errors(client)

@@ -2,88 +2,874 @@
 lesson: '9.3'
 language: java
 goals:
-  - 按顺序、去重和键值查找的需求选择 Java 集合
-  - 写出不会暴露内部可变状态的集合返回值
-  - 用 Map 合并同一用户的事件计数
-  - 判断 HashMap、LinkedHashMap 和 List 在常见操作中的差异
+  - 按顺序、去重、按键查找、两头进出这些要求，判断该用哪个接口、哪个实现，说清代价在哪里
+  - 说清一次 `HashMap.get` 经过哪几步，判断一个对象能不能当键，写坏了会出什么现象
+  - 写出不会抛 `ConcurrentModificationException`、也不会漏删的清理代码
+  - 判断一个返回值是只读视图还是独立的副本，写出不泄漏内部数据的方法
+  - 写出能比较两种集合快慢的小测试，说清哪些读数不能信
 prerequisites:
   - '9.2'
 ---
 
 ## 为什么需要
 
-集合类型表达业务约束。`List` 保存顺序，`Set` 去重，`Map` 按键查找。统计用户事件时要同时保留首次出现的键顺序和累计次数。
+Agent 服务在内存里要管几样东西：模型一次要求执行的几个工具调用，有重复的只执行一遍；每个模型花了多少 token；哪些运行已经结束，可以清掉；最近用过的会话，留在缓存里不再查数据库。
+
+用 JavaScript 写，手边只有 `Array`、`Map`、`Set`。PHP 更省事，全用数组。Java 的标准库里却有几十个集合类，选错了编译照样通过，上线以后才出问题：
+
+- 统计结果每次重启，输出的顺序都不一样。
+- 对象明明放进了 `Set`，`contains` 却说没有。
+- 清理列表的循环，有时抛异常，有时不抛但漏掉一个。
+- 把内部的列表返回出去，别的代码改了它，自己的数据就坏了。
+
+这一节把这些现象逐个跑出来，看清背后的结构，再写出上面这四样东西。9.4 会用流写同类的统计。这一节的代码都只有一个线程在用，多个线程共用同一个集合要加锁，9.9 讲。
+
+<Note>示例都在课程目录里，每个文件可以单独运行。先在仓库根目录执行 `cd lessons/stage-9/9-3-collections`，再用 `java examples/文件名.java` 运行。`java` 后面直接跟源文件时，它会先编译到内存里再执行，不用建 Maven 工程。</Note>
 
 ## 原理
 
-`CollectionPlanner` 用 `LinkedHashSet` 实现有序去重，用 `LinkedHashMap.merge` 累加计数。`HashSet` 和 `HashMap` 只保证键唯一或查找，不保证迭代顺序。`LinkedHashMap` 记录插入链，因此输出顺序是可预测的。排行榜先按数量降序，再按用户名升序解决同分顺序。快照通过复制输入列表隔离后续修改。
+### 接口说能做什么，实现说怎么存
 
-这和 JavaScript 的 `Map` 不能直接等同。Java `Map` 的实现决定迭代和并发特性，`Map.of` 还拒绝 `null` 键和值。PHP 数组同时承担列表和键值表，Java 则要求根据约束选择接口和实现。
+JavaScript 的 `Map` 既是接口也是实现：只有一种，顺序就是插入顺序。Java 把两件事分开。`Map` 是接口，只承诺「按键存取」；`HashMap`、`LinkedHashMap`、`TreeMap` 是三种存法。同样五个键，按同样的次序放进去：
 
-<Figure name="stage-9/9-3-collections/9-3-collections" caption="图 1　集合选择与数据流" alt="输入列表经过去重、Map 计数和排序后生成稳定快照。" />
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Orders.java" region="fill"
+```
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Orders.java" region="orders"
+```
+
+```text title="java examples/Orders.java 的输出（节选）"
+HashMap        [gemini, claude, llama, qwen, gpt]
+LinkedHashMap  [qwen, gpt, claude, gemini, llama]
+TreeMap        [claude, gemini, gpt, llama, qwen]
+```
+
+`HashMap` 的顺序和放入的次序无关，`LinkedHashMap` 记着插入的次序，`TreeMap` 按键排序。习惯了 JavaScript 的 `Map`，最接近的是 `LinkedHashMap`，不是名字最像的 `HashMap`。
+
+常用的类型就这些：
+
+<Figure
+  name="stage-9/9-3-collections/collection-types"
+  alt="集合类型的层次图。上半部分是 Collection：下面有 Queue、SequencedCollection、Set 三个接口。Deque 同时继承 Queue 和 SequencedCollection，List 继承 SequencedCollection，SequencedSet 同时继承 SequencedCollection 和 Set。实现类：ArrayDeque 实现 Deque，ArrayList 实现 List，LinkedHashSet 和 TreeSet 实现 SequencedSet，HashSet 实现 Set。下半部分是 Map，它不是 Collection：SequencedMap 继承 Map，LinkedHashMap 和 TreeMap 实现 SequencedMap，HashMap 实现 Map。"
+  caption="图 1　紫色是接口，绿色是实现，箭头指向上一级"
+/>
+
+- `Collection` 是一组元素，`Map` 是从键到值，两者没有继承关系。要遍历 `Map`，先用 `keySet()`、`values()`、`entrySet()` 取出它的键、值或键值对。
+- 变量、参数、返回值的类型写接口，`new` 的时候才写实现：`Map<String, Integer> tokens = new HashMap<>()`。以后要保留顺序，只改 `new` 后面那一处。
+- 名字里带 `Sequenced` 的三个接口是 Java 21 加的，表示「有明确的先后」。`HashSet`、`HashMap` 没有实现它们，因为它们没有顺序可言。
+
+有先后的集合都能直接取头尾、倒过来看：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Orders.java" region="sequenced"
+```
+
+```text title="java examples/Orders.java 的输出（节选）"
+最后一个：r3、r3
+倒过来看：[r4, r3, r2, r1]
+```
+
+`newestFirst` 是在加入 `r4` 之前取的，打印出来却有 `r4`。`reversed()` 没有复制数据，返回的是一个**视图**：看的还是原来那份，只是方向反了。JavaScript 的 `array.toReversed()` 会复制一份，和它不同。Java 的集合里视图很多，`map.keySet()`、`map.values()`、`list.subList(…)` 都是，后面几个小节会反复碰到。
+
+视图跟着源变，也有跟不上的：取了 `subList` 之后，源又增删了元素，再读这个 `subList` 会抛 `ConcurrentModificationException`。它记着自己从第几个到第几个，源的长度一变就不作数了，所以现取现用，要留着就复制一份。
+
+### ArrayList：里面是一个会换大的数组
+
+Java 的数组 `int[]`、`String[]` 长度固定，创建后不能变长。`ArrayList` 在里面放一个数组，装满了就换个更大的，把旧的复制过去。示例用反射读出里面那个数组的长度：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/ListGrowth.java" region="growth"
+```
+
+JDK 默认不让外面的代码反射读它的私有字段，运行时要多加一个参数放行：
+
+```bash
+java --add-opens java.base/java.util=ALL-UNNAMED examples/ListGrowth.java
+```
+
+```text title="运行输出"
+刚创建：容量 0
+放第 1 个：容量 0 -> 10
+放第 11 个：容量 10 -> 15
+放第 16 个：容量 15 -> 22
+放第 23 个：容量 22 -> 33
+放第 34 个：容量 33 -> 49
+放第 50 个：容量 49 -> 73
+放第 74 个：容量 73 -> 109
+事先说好 100 个：容量 100
+删到剩 1 个：容量 100
+trimToSize 之后：容量 1
+```
+
+第一次放元素时开 10 格，之后每次变成原来的 1.5 倍。某一次 `add` 赶上扩容会慢，但越往后扩得越少，平均到每个元素上是固定的开销，这叫「均摊 O(1)」。Rust 的 `Vec` 是同一个思路。
+
+最后三行来自文件的后半段，说明两件事：知道大约有多少个元素时写 `new ArrayList<>(100)`，中间就不用扩容；删元素不会把数组变小，一个曾经装过一百万条的列表，清空以后仍然占着那一百万格，要还回去得调用 `trimToSize()` 或者换一个新列表。
+
+### LinkedList 为什么几乎不用
+
+教科书会说：数组查得快、插得慢，链表插得快、查得慢，所以「经常在中间插入就用 `LinkedList`」。量一下。准备一万个元素的列表，两种各做一遍下面的事：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/ListCost.java" region="works"
+```
+
+```text title="java examples/ListCost.java 的输出（数字取决于机器）"
+ArrayList   LinkedList   一万个元素，单位毫秒
+   0.089        0.050   末尾逐个追加一万个
+   0.062        0.051   for-each 求和
+   0.064       39.699   按下标求和
+   0.575       17.352   正中间插入并删除 1000 个
+   1.025        0.027   最前面插入并删除 1000 个
+ArrayDeque 在最前面插入并删除 1000 个：0.039
+```
+
+「正中间插入」是 `ArrayList` 快了三十倍，和教科书说的相反。链表把一个节点接进去确实只改几个引用，但先得走到那个位置：每次都从头或尾数五千个节点。节点散落在内存各处，每走一步都可能要等内存。`ArrayList` 要把后面五千个元素往后挪一格，听着更费事，实际上是一整块连续内存的复制，CPU 做这件事极快。
+
+「按下标求和」差了六百倍，是同一个原因：`linked.get(i)` 每次都重新数一遍，一万个元素的循环成了一万次「走平均两千多步」。
+
+前两行差不到一倍，摊到每个元素只有几纳秒，换台机器就可能反过来，不能拿来选型。`LinkedList` 真正占优的只有最前面增删，而这件事 `ArrayDeque` 同样快，还不用给每个元素多建一个节点对象。所以：**列表用 `ArrayList`，两头进出用 `ArrayDeque`**，基本不用再考虑 `LinkedList`。
+
+### 量之前，先热身
+
+上面的数字是怎么来的？不能照 `console.time` 的习惯把代码跑一遍就读数。同一段求和，连跑一万遍：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/WarmUp.java" region="warm-up"
+```
+
+```text title="java examples/WarmUp.java 的输出（数字取决于机器）"
+第 1 遍：396 微秒
+第 10 遍：65 微秒
+第 100 遍：19 微秒
+第 10000 遍：19 微秒
+```
+
+第一遍慢了 20 倍。JVM 先逐条解释执行字节码，发现哪段代码跑得多，才把它编译成机器码并逐步优化，这叫 JIT（即时编译）。V8 也是这样。只跑一遍，量到的主要是「还没编译好」的速度。`ListCost.java` 用的测量方法是这样的：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/ListCost.java" region="measure"
+```
+
+三个细节缺一不可：
+
+- **热身**：先跑若干遍不计时。
+- **取中位数**：垃圾回收、别的进程都会让某一遍特别慢，平均值会被它带偏。
+- **用掉结果**：把结果写进 `volatile` 字段。算出来没人用的值，JIT 可以整段删掉，你会量到「0 毫秒」。
+
+这种小测试只够看出数量级的差别。差几个百分点的结论，要用 OpenJDK 官方的 [JMH](https://github.com/openjdk/jmh)，它会分多个进程重复测量。更要紧的是先想清楚元素有多少：几十个元素的列表，用什么都一样。
+
+自己想比较别的写法，照 `ListCost.java` 的样子改：换掉 `works` 里的方法，在 `main` 里加一行 `row(…)`。
+
+### List 上的两个坑
+
+`List<Integer>` 的 `remove` 有两种：传 `int` 是按下标删，传对象是按内容删。
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/ListTraps.java" region="remove"
+```
+
+```text title="java examples/ListTraps.java 的输出（节选）"
+remove(1)：[3, 1, 0]
+remove(Integer.valueOf(1))：[3, 0]
+```
+
+第一次 `ports.remove(1)` 删的是下标 1 上的 `2`，不是数字 `1`。编译器按参数类型选方法，`1` 是 `int`，正好对上按下标的那个。
+
+第二个坑是 `Arrays.asList`。它看着像「把数组变成列表」：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/ListTraps.java" region="as-list"
+```
+
+```text title="java examples/ListTraps.java 的输出（节选）"
+add：UnsupportedOperationException
+set：成功
+原来的数组：[grep, read]
+Arrays.asList(int[]) 的长度：1
+```
+
+它返回的又是一个视图：长度就是数组的长度，不能增删；改元素会改到原来的数组。传 `int[]` 时，因为泛型不能装 `int`，整个数组被当成了一个元素。要一个独立的、能增删的列表，写 `new ArrayList<>(Arrays.asList(names))`；要一个不变的，写 `List.of(…)`。
+
+示例里的 `attempt` 只是把「执行一段代码、打印成功还是抛了什么异常」包起来，`() -> …` 和 JavaScript 的箭头函数一样，9.4 细讲。
+
+### Map 的读写：取不到是 null
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/MapApi.java" region="map-api"
+```
+
+```text title="java examples/MapApi.java 的输出（节选）"
+merge 两次：{claude=1500}
+get 没有的键：null
+getOrDefault：0
+computeIfAbsent：{s1=[你好, 在吗]}
+```
+
+- `merge(键, 新值, 合并方法)`：没有这个键就放进去，有就用旧值和新值算出结果再放回。`Integer::sum` 是 `(a, b) -> a + b` 的简写。累加计数用它，一行就够。
+- `computeIfAbsent(键, 创建方法)`：没有就创建一个放进去，然后返回它。「每个会话一个列表」这类结构都这样写。
+
+取不到时返回 `null`，和基本类型碰到一起会出事：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/MapApi.java" region="unboxing"
+```
+
+```text title="java examples/MapApi.java 的输出（节选）"
+int gpt = tokens.get("gpt")：NullPointerException
+```
+
+`Map` 里存的是 `Integer` 对象，赋给 `int` 时编译器会悄悄加上「取出里面的数字」这一步，叫拆箱；对 `null` 拆箱就是空指针。值可能不存在时用 `getOrDefault`，或者先存进 `Integer` 变量再判断。
+
+### HashMap：先找桶，再逐个比
+
+`HashMap` 里面也是一个数组，每一格叫一个桶（bucket）。放一个键时，先算出它该去哪个桶，桶里已经有别的键，就接在后面排成链表。算桶的下标只有几步：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Buckets.java" region="index"
+```
+
+- `hashCode()` 是每个对象都有的方法，返回一个 `int`。`String` 按内容算，内容相同值就相同。
+- 桶的个数永远是 2 的幂，所以「除以桶数取余」可以写成 `hash & (桶数 - 1)`，只留最低几位。
+- 只看最低几位，高位的差别就浪费了，于是先用 `h ^ (h >>> 16)` 把高 16 位混进低位。源码里这一步叫扰动（spread）。
+
+示例把键 `r1`～`r12` 放进去，再放第 13 个，前后各打印一次全部的桶：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Buckets.java" region="resize"
+```
+
+```bash
+java --add-opens java.base/java.util=ALL-UNNAMED examples/Buckets.java
+```
+
+```text title="运行输出（节选）"
+刚创建：0 个桶
+12 个键，16 个桶：
+  桶 0：r2 -> r10
+  桶 1：r3
+  桶 2：r4 -> r12
+  桶 3：r5 -> r11
+  桶 4：r6
+  桶 5：r7
+  桶 6：r8
+  桶 7：r9
+  桶 15：r1
+13 个键，32 个桶：
+  桶 0：r2
+  …
+  桶 16：r10
+  桶 18：r12
+  桶 19：r11
+  桶 21：r13
+  桶 31：r1
+r1：16 个桶时在 15，32 个桶时在 31
+r5：16 个桶时在 3，32 个桶时在 3
+```
+
+键数超过「桶数 × 0.75」就扩容，桶数翻倍。0.75 叫负载因子（load factor）：太大，桶里排的链表长，查得慢；太小，空桶多，浪费内存。16 × 0.75 = 12，所以第 13 个键触发了扩容。
+
+<Figure
+  name="stage-9/9-3-collections/hashmap-buckets"
+  alt="HashMap 找桶和扩容的示意图。最上面是四步：hashCode、混合高低位、和桶数减一做按位与、在桶里逐个比较。中间是 16 个桶时的样子：桶 2 里有 r4 和 r12，桶 3 里有 r5 和 r11，桶 15 里有 r1，每个键标出哈希的最低 5 位。下面是扩容到 32 个桶之后：多出来的那一位是 0 的 r4、r5 留在桶 2 和桶 3；是 1 的 r12、r11、r1 搬到了桶 18、19、31，也就是原下标加 16。"
+  caption="图 2　扩容时每个键只有两个去处：留在原下标，或者搬到原下标加 16"
+/>
+
+扩容时每个键的下标多看一位：这一位是 0 就留在原处，是 1 就搬到「原下标 + 旧桶数」。原来挤在一个桶里的 `r4` 和 `r12` 就这样分开了。迭代 `HashMap` 是从桶 0 走到最后一个桶，所以**顺序由哈希值和桶数决定，扩容一次，顺序就可能全变**。依赖它的顺序，等于依赖此刻有几个桶。
+
+扩容要把所有键重新放一遍。事先知道数量时可以一次开够，但构造函数的参数是桶数，不是键数：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Buckets.java" region="presize"
+```
+
+```text title="运行输出（节选）"
+new HashMap<>(1000)：1024 个桶
+HashMap.newHashMap(1000)：2048 个桶
+```
+
+1024 个桶在第 769 个键时就要扩容，装不下 1000 个。`HashMap.newHashMap(键数)` 是 Java 19 加的，会替你换算。
+
+### 键的规矩：equals、hashCode，和不要改它
+
+找一个键分两步：用 `hashCode` 定桶，再在桶里用 `equals` 逐个比。这两步决定了自定义的类要当键（或放进 `HashSet`），必须守一条规矩：**`equals` 相等的两个对象，`hashCode` 必须相等**。只写 `equals`、忘了 `hashCode`，两个相等的对象就会被分到不同的桶，`get` 返回 `null`，9.2 已经跑过这个例子。
+
+还有一种更隐蔽，`equals` 和 `hashCode` 都写对了，但键的字段在放进去以后被改了。`Tag` 按 `name` 判断相等，而 `name` 能改：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/BrokenKeys.java" region="mutable"
+```
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/BrokenKeys.java" region="changed"
+```
+
+```text title="java examples/BrokenKeys.java 的输出（节选）"
+遍历得到的第一个：Java
+contains(tag)：false
+contains(new Tag("java"))：false
+remove(tag)：false，size 还是 1
+```
+
+它就在集合里，遍历看得见，却查不到、也删不掉：按新名字算，桶不对；按旧名字找，桶对了，`equals` 又不相等。放在长期存在的 `Map` 里，就是一条永远清不掉的数据。
+
+所以键要用**不可变**的对象：`String`、`Integer`、枚举，或者 9.2 讲过的 record，它会按全部字段生成 `equals` 和 `hashCode`。但 record 只保证字段不能重新赋值，字段里装着可变的 `Map` 或 `List`，内容一改，哈希值照样变，练习的第一步就是处理它。
+
+JavaScript 没有这条规矩：`Map` 的键是对象时按引用比较，两个内容相同的对象是两个键，怎么改字段都不影响查找。代价是没法用「内容相同」的对象去查，只好先 `JSON.stringify` 成字符串。Rust 走得更远：键交给 `HashMap` 后所有权就归它，正常写法下外面没法再改。
+
+### 哈希值写得差，会慢成什么样
+
+`hashCode` 全部返回同一个数字，规矩没有破，查找结果都对，只是所有键挤在一个桶里：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/HashCost.java" region="keys"
+```
+
+```text title="java examples/HashCost.java 的输出（数字取决于机器）"
+   键数   正常    全相同   全相同但能比大小   （每次查找的纳秒数）
+    500      2       375           53
+   1000      7      1120           52
+   2000      6      2579           60
+   4000      5     11212           58
+```
+
+- 「正常」一列，键多了 8 倍，耗时都在几纳秒：这就是 O(1)。最开始的几行有出入是测量误差，看数量级。
+- 「全相同」一列，键数翻倍，耗时也至少翻倍：每次查找都要把一大堆键比一遍，是 O(n)。
+- 「能比大小」一列几乎不涨：桶里已经不是链表，而是一棵红黑树，按大小往下找，是 O(log n)。
+
+链表什么时候变成树？`Buckets.java` 的最后一段把哈希值相同的键一个个放进去：
+
+```text title="运行输出（节选）"
+8 个键挤在一个桶里：16 个桶，节点类型 Node
+9 个键挤在一个桶里：32 个桶，节点类型 Node
+10 个键挤在一个桶里：64 个桶，节点类型 Node
+11 个键挤在一个桶里：64 个桶，节点类型 TreeNode
+```
+
+往一个已经有 8 个节点的桶里再放一个，就会尝试转树。但总桶数不到 64 时，先扩容：多半只是桶太少，分开就好。所以第 9、第 10 个键只是让桶数翻倍，第 11 个才真的变成 `TreeNode`。键没有实现 `Comparable`、哈希值又完全相同时，树里没法判断该往哪边走，只能两边都找，于是「全相同」一列有树也快不起来。
+
+正常的键很少走到这一步。它防的是有人故意构造一批哈希值相同的字符串当请求参数，让服务器的 `Map` 越查越慢；`String` 能比大小，变成树以后像上面的第三列，慢一些，但拖不垮服务。
+
+### LinkedHashMap：按访问排序就是一个 LRU 缓存
+
+`LinkedHashMap` 在 `HashMap` 之外，再用一条双向链表把所有键值对串起来，迭代时沿着链表走。构造函数的第三个参数决定链表怎么排：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/AccessOrder.java" region="access"
+```
+
+```text title="java examples/AccessOrder.java 的输出（节选）"
+按插入：[s1, s2, s3]
+按访问：[s2, s3, s1]
+```
+
+传 `true` 是「按访问」：谁被读过或写过，就移到末尾，最前面的永远是最久没用过的。再配合它留给子类改写的 `removeEldestEntry`，每次放入新元素后它都会问一句「要不要删掉最前面那个」，返回 `true` 就删。最近最少使用（LRU）缓存只剩这一个判断要写，练习的最后一步就用它。
+
+「按访问」的副作用是**读也会改结构**：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/AccessOrder.java" region="read-is-write"
+```
+
+```text title="java examples/AccessOrder.java 的输出（节选）"
+边遍历边 get：ConcurrentModificationException
+```
+
+单线程里要记得遍历时别调用 `get`。多个线程共用时，连「只读」的操作都要加锁，后面 9.9 讲怎么加。
+
+### TreeMap 和 Comparator
+
+`TreeMap` 用红黑树按键排好序，查找是 O(log n)，换来的是能按范围找。代价有多大？一万个字符串键，三种 `Map` 各放一遍、查一遍、遍历一遍：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/MapCost.java" region="works"
+```
+
+```text title="java examples/MapCost.java 的输出（数字取决于机器）"
+                 放入     查找     遍历   一万个键，单位毫秒
+HashMap         0.155    0.022    0.011
+LinkedHashMap   0.162    0.025    0.020
+TreeMap         0.800    0.770    0.082
+```
+
+`LinkedHashMap` 和 `HashMap` 几乎一样快，每个键值对只多占两个引用的内存，所以要给人看的结果放心用它。`TreeMap` 查找慢了三十多倍：一万个键要比十几次字符串，每次还可能在等内存。不过平均一次也只有 77 纳秒，几百个键的配置表用它没有问题。
+
+按范围找是这样用的。「用了 25 万 token，该算哪一档」就是找不大于它的最大键：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Sorting.java" region="tree-map"
+```
+
+```text title="java examples/Sorting.java 的输出（节选）"
+用了 250000 个 token：标准版
+不到一百万的档位：{0=免费版, 100000=标准版}
+```
+
+排序规则用 `Comparator`，相当于传给 `array.sort` 的比较函数，返回负数、零、正数。Java 可以把几条规则拼起来：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Sorting.java" region="comparator"
+```
+
+```text title="java examples/Sorting.java 的输出（节选）"
+星数从多到少，同星按标题：[Note[title=c, stars=9], Note[title=a, stars=5], Note[title=b, stars=5]]
+reversed 写在最后：[Note[title=c, stars=9], Note[title=b, stars=5], Note[title=a, stars=5]]
+```
+
+`reversed()` 反转的是它前面拼好的整条规则。只想反转星数，就紧跟在星数后面写。
+
+拿 `Comparator` 给 `TreeSet`、`TreeMap` 用时有个陷阱。它们不调用 `equals`，比较结果是 0 就当成同一个：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Sorting.java" region="lost-in-tree"
+```
+
+```text title="java examples/Sorting.java 的输出（节选）"
+3 条笔记放进只比星数的 TreeSet，剩 2 条
+contains(没放过的笔记)：true
+```
+
+两条 5 星的笔记只留下一条，没有任何提示。放进 `TreeSet` 的比较规则，要一直比到能区分每个元素为止，比如最后再比 id。
+
+还有一个从 JavaScript 带来的习惯要改：`(a, b) => a - b`。
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Sorting.java" region="overflow"
+```
+
+```text title="java examples/Sorting.java 的输出（节选）"
+small - big：294967296
+Integer.compare(small, big)：-1
+```
+
+比较函数返回正数表示前一个更大，于是负二十亿排到了二十亿后面。`int` 只有 32 位，减出来超过范围就绕回另一头，负数变成了正数。JavaScript 的数字是 64 位浮点数，不会这样绕回。Java 里写 `Integer.compare(a, b)`、`Long.compare(a, b)`，或者直接用 `Comparator.comparing…`。
+
+比较器还不能自相矛盾。手写时常漏掉相等的情况：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Sorting.java" region="contract"
+```
+
+```text title="java examples/Sorting.java 的输出（节选）"
+10 个元素：没有报错
+200 个元素：Comparison method violates its general contract!
+```
+
+`sort` 归并两段较长的数据时，发现前后结论对不上，就抛 `IllegalArgumentException`。元素少于 32 个时走的是插入排序，不检查；元素多了也只是有可能碰上。所以这类错误在几条测试数据上看不出来，上线才抛。相等一定要返回 0。
+
+### 遍历的时候不能随手删
+
+清理已经结束的运行，很自然会写成在 `for` 循环里删：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/RemoveWhileIterating.java" region="for-each"
+```
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/RemoveWhileIterating.java" region="cases"
+```
+
+```text title="java examples/RemoveWhileIterating.java 的输出（节选）"
+[done1, run1, run2] 删掉 done：ConcurrentModificationException，剩下 [run1, run2]
+[run1, done1, done2] 删掉 done：没有报错，剩下 [run1, done2]
+```
+
+第一次抛异常，第二次更糟：没有报错，却漏掉了 `done2`。
+
+`for (String run : runs)` 会被编译成用迭代器（`Iterator`）循环：反复调用 `hasNext()` 和 `next()`。集合里有个计数器 `modCount`，每次增删元素加一。迭代器创建时记下它，`next()` 发现数字对不上，就知道有人在背后改过，立刻抛 `ConcurrentModificationException`。这叫快速失败（fail-fast）：与其带着错位的下标继续走，不如马上停下。名字里有「并发」，其实一个线程就能触发。
+
+第二次为什么没抛？删掉倒数第二个元素后，长度变成 2，迭代器正好也走了 2 步，`hasNext()` 认为已经走完，循环直接结束，没有机会检查。文档也写明了，快速失败只是尽量发现问题，不能依赖它。
+
+JavaScript 的 `for…of` 不检查：
+
+```js file="../../../../lessons/stage-9/9-3-collections/examples/remove-while-iterating.mjs" region="js"
+```
+
+```text title="node examples/remove-while-iterating.mjs 的输出"
+数组边遍历边 splice： [ 'run1', 'done2' ]
+Map 边遍历边 delete： [ 'r3' ]
+```
+
+数组同样漏掉一个，只是从来不提醒。`Map` 边遍历边删是规范保证可以的，这个习惯不能带到 Java。PHP 的 `foreach` 按值遍历的是数组的副本，边遍历边 `unset` 没有问题；Rust 干脆编译不过，遍历借走了集合，中途不许再改。
+
+正确的写法有两种：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/RemoveWhileIterating.java" region="right"
+```
+
+```text title="java examples/RemoveWhileIterating.java 的输出（节选）"
+从前往后按下标删：[done2, run1]
+Iterator.remove：[run1]
+removeIf：[run1]
+删 values() 里的元素，Map 也少了一项：{r2=running}
+```
+
+- 首选 `removeIf(条件)`，一次扫完。`map.values()` 和 `map.keySet()` 是视图，从它们里面删，`Map` 里对应的键值对也就没了。
+- 需要在循环里做更多事时，自己拿迭代器，用 `it.remove()` 删刚取出的那个。它删完会同步计数器，不会抛异常。
+- 输出的第一行是同一个文件里的反例：从前往后按下标删，后面的元素补到当前位置，`i++` 又跨过了它，相邻的两个总会漏掉一个。
+
+### 不能改的集合：视图还是副本
+
+方法返回一个集合时，调用方拿到的是引用。要不让别人改，有两类做法，差别在源数据变了以后：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/ReadOnly.java" region="view-or-copy"
+```
+
+```text title="java examples/ReadOnly.java 的输出（节选）"
+view.add：UnsupportedOperationException
+copy.add：UnsupportedOperationException
+源加了 c 之后，view：[a, b, c]，copy：[a, b]
+再 copyOf 一次还是同一个对象：true
+```
+
+<Figure
+  name="stage-9/9-3-collections/view-or-copy"
+  alt="对比图。上半部分：view 是 Collections.unmodifiableList 返回的，读取转发给 source，source 指向数据 a、b、c，source 仍然可以增加元素。下半部分：copy 是 List.copyOf 返回的，直接指向自己的一份数据 a、b，和 source 没有关系。"
+  caption="图 3　视图只拦住经过它的修改，副本和源再没有关系"
+/>
+
+两个都不能 `add`，但 `view` 会跟着源变。输出的最后一行是说：源是 `List.of`、`List.copyOf` 得到的时，`copyOf` 直接把它还给你，不会再复制一遍，所以层层都写 `copyOf` 也不浪费。9.4 会用到的 `stream.toList()` 是个例外：它的结果也不能改，但允许含有 `null`，`copyOf` 仍然会复制一遍。
+
+把 `view` 叫「不可修改的视图」很准确：是**不能通过它修改**，不是不会变。TypeScript 的 `readonly string[]` 也是这个意思，只是它在编译时拦，Java 在运行时抛异常：类型上仍然是普通的 `List`，编译器不会提醒你 `add` 会失败。
+
+| 写法 | 源变了会不会跟着变 | 能不能含 null | 顺序 |
+| --- | --- | --- | --- |
+| `List.of(…)` | 没有源 | 不能 | 和写的一样 |
+| `List.copyOf(源)` | 不会 | 不能 | 和源一样 |
+| `Set.copyOf`、`Map.copyOf` | 不会 | 不能 | **不保证** |
+| `Collections.unmodifiableXxx(源)` | 会 | 能 | 和源一样 |
+
+`null` 的差别实际跑一遍：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/ReadOnly.java" region="nulls"
+```
+
+```text title="java examples/ReadOnly.java 的输出（节选）"
+unmodifiableList 包含 null：成功
+List.copyOf 包含 null：NullPointerException
+List.of("a").contains(null)：NullPointerException
+Map.of 重复的键：IllegalArgumentException
+```
+
+连问一句「有没有 null」都会抛异常。从数据库或 JSON 来的数据可能带 `null`，复制之前先过滤。
+
+再看顺序。把 `java examples/ReadOnly.java` 多运行几次，只看最后一行：
+
+```text title="两次运行的最后一行（你看到的顺序会不同）"
+Map.of 的顺序：[s3, s4, s1, s2]
+Map.of 的顺序：[s4, s3, s2, s1]
+```
+
+`Map.of`、`Set.of` 和对应的 `copyOf` 每次启动 JVM 都会换一个打乱的方式，故意让依赖顺序的代码早点露馅。所以想返回一个「有顺序又不能改」的 `Map`，要写成 `Collections.unmodifiableMap(new LinkedHashMap<>(源))`：先复制，再套视图。复制出来的那份没有别人拿着，视图也就不会变了。
+
+最后，不可变只管一层：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/ReadOnly.java" region="shallow"
+```
+
+```text title="java examples/ReadOnly.java 的输出（节选）"
+List.of 里的可变列表：[[a, b]]
+```
+
+和 `Object.freeze` 一样，里面的对象该变还是会变。要彻底不变，每一层都得是不可变的。
+
+### 按场景选
+
+还有三个类型前面没有展开。先看两头进出的 `ArrayDeque` 和总是先取最小的 `PriorityQueue`：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Queues.java" region="deque"
+```
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Queues.java" region="priority"
+```
+
+```text title="java examples/Queues.java 的输出（节选）"
+当队列，先进先出：j1
+当栈，后进先出：j3
+遍历：批准付款 回复用户 整理笔记 发周报 
+逐个 poll：批准付款 回复用户 发周报 整理笔记 
+```
+
+`PriorityQueue` 只保证 `poll` 取出的是最小的，遍历的顺序没有意义：里面是一个堆，不是排好的列表。
+
+键是枚举时用 `EnumMap`，枚举 `Level` 的声明是 `enum Level { INFO, WARN, ERROR }`：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/Queues.java" region="enum-map"
+```
+
+```text title="java examples/Queues.java 的输出（节选）"
+EnumMap 按枚举声明的顺序：{INFO=1, ERROR=2}
+```
+
+`EnumMap` 里面就是一个数组。枚举的每个常量有固定的序号，`INFO` 是 0，`ERROR` 是 2，拿序号当下标，不用算哈希，也不会撞在一起，遍历自然按声明的顺序。
+
+创建时为什么要传 `Level.class`？它要先知道 `Level` 有几个常量，才能决定数组开多大。`<Level, Integer>` 只给编译器看，运行时已经擦除，`EnumMap` 自己查不到，只能由你把类交给它。这就是 9.2 讲过的类令牌 `Class<T>`。
+
+| 要做的事 | 用 | 原因 |
+| --- | --- | --- |
+| 存一串东西，按下标或逐个读 | `ArrayList` | 默认选择 |
+| 队列、栈，两头进出 | `ArrayDeque` | 两头增删都是 O(1) |
+| 每次取优先级最高的 | `PriorityQueue` | 放、取都是 O(log n) |
+| 去重、按键查，不在乎顺序 | `HashSet`、`HashMap` | O(1)，实测一次 2 纳秒 |
+| 去重或计数，结果要给人看 | `LinkedHashSet`、`LinkedHashMap` | 顺序固定，和上一行差不多快 |
+| 按范围查，或始终有序 | `TreeSet`、`TreeMap` | O(log n)，实测一次 77 纳秒 |
+| 键是枚举 | `EnumMap` | 里面就是数组，按序号存 |
+| 多个线程同时读写 | `ConcurrentHashMap` | 见下 |
+
+上面除了最后一个，都**不能**让多个线程同时修改。JavaScript 一个线程，PHP 每个请求单独一份内存，都没有这个问题；Java 服务的每个请求跑在各自的线程上，放在共享对象里的 `HashMap` 会丢数据。`ConcurrentHashMap` 的单个方法是线程安全的，累加要写成一次 `merge`，拆成 `get` 再 `put` 仍然会丢。原因在 9.9 讲，线程池里怎么用在 9.10 讲，这里先记住类名。
+
+最后和学过的语言对照，中间三行说的是键值对，「没有」指标准库里没有：
+
+|  | JavaScript | PHP 数组 | Python | Rust | Java |
+| --- | --- | --- | --- | --- | --- |
+| 列表 | `Array` | 键是 0、1、2… | `list` | `Vec` | `ArrayList` |
+| 插入顺序 | `Map` | 数组本身 | `dict` | 没有 | `LinkedHashMap` |
+| 无序 | 没有 | 没有 | 没有 | `HashMap` | `HashMap` |
+| 按键排序 | 没有 | `ksort` 排一次 | 没有 | `BTreeMap` | `TreeMap` |
+| 对象当键 | 按引用 | 不行 | `__hash__` | `Hash` | `hashCode` |
+| 赋值、传参 | 共享 | 写时复制 | 共享 | 移动 | 共享 |
+
+三种要写哈希的语言，都还要写配套的相等判断：Python 的 `__eq__`、Rust 的 `Eq`、Java 的 `equals`。Python 的规矩和 Java 最像，但多一道保护：`list`、`dict` 这些可变的内置类型没有哈希值，拿来当键直接报 `TypeError`；只写 `__eq__` 不写 `__hash__` 的类也一样。Java 两种都放行，等你查不到时才发现。
+
+PHP 数组最容易误导人。它是一个**有序的哈希表**，同时当列表、字典、队列用。对应到 Java 没有单独一个类：当列表用的部分是 `ArrayList`，按键存取又要保留顺序的部分是 `LinkedHashMap`。还有两处不同：PHP 会把键 `"8"` 转成整数 `8`，Java 的 `"8"` 和 `8` 是两个键；PHP 把数组传进函数里改，外面不受影响，Java 传的是引用，函数里 `add` 一下，外面也变了。
 
 ## 动手写
 
-修改 `workspace/9.3/src/main/java/com/example/collections/CollectionPlanner.java`。每一步完成后在 `workspace/9.3/` 执行 `mvn -q test`，并运行 `pnpm lesson test 9.3`。
+回到仓库根目录，把起始代码复制到 `workspace/9.3`：
 
-### 第 1 步　实现有序去重和计数
+<Command step={1} title="开始练习" command="pnpm lesson start 9.3" />
 
-在 `uniqueInOrder` 返回 `LinkedHashSet` 转成的新列表。在 `countByUser` 用 `LinkedHashMap` 和 `merge`，不要返回普通 `HashMap`。完成后应通过 3 / 6 条。
+源代码在 `src/main/java/com/mll/lesson/` 里：
 
-```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step1/src/main/java/com/example/collections/CollectionPlanner.java" lines="1-8"
+| 文件 | 内容 |
+| --- | --- |
+| `ToolCall.java`、`RunStats.java`、`SessionCache.java` | 要写的代码 |
+| `Usage.java`、`Session.java`、`RunStatus.java` | 用到的类型，不用改 |
+| `App.java` | 示例程序，把写好的方法都跑一遍，不用改 |
+
+`src/test/java/com/mll/lesson/RunStatsTest.java` 是你自己的测试，随便改。它用 JUnit 编写：带 `@Test` 的方法就是一条测试，`assertEquals(期望, 实际)` 不相等就失败。在练习目录里运行：
+
+```bash
+cd workspace/9.3
+mvn -q test
 ```
 
-### 第 2 步　实现排行榜
+起始代码的方法都返回空结果，这条测试现在是失败的。第一次运行要下载依赖，会慢一些。判题用的是另一份测试，不会读你改的这一份。
 
-在 `topUsers` 对 `counts.entrySet()` 排序，数量使用降序，名字使用升序，最后 `limit(limit)` 并映射回键。完成后应通过 5 / 6 条。
+### 第 1 步：工具调用去重
 
-```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step2/src/main/java/com/example/collections/CollectionPlanner.java" lines="1-8"
+模型有时会在一次回复里要求执行两遍一模一样的工具，只该执行一次。`ToolCall` 是 record，按内容比较，直接放进 `Set` 就能去重。但它的 `args` 是调用方传进来的 `Map`，调用方之后改了它，这个 `ToolCall` 的哈希值就变了，和前面「放进去又被改」的 `Tag` 一样会找不到。
+
+所以先把参数复制一份。打开 `ToolCall.java`，把最后一行 `public record ToolCall(…) {}` 换成：
+
+```java file="../../../../lessons/stage-9/9-3-collections/solution/src/main/java/com/mll/lesson/ToolCall.java" lines="6-10"
 ```
 
-### 第 3 步　返回输入快照
+这是 9.2 讲过的紧凑构造器，给 `args` 赋的值就是最后存进字段的值。`Map.copyOf` 返回的是独立的副本，外面改不到，`call.args().put(…)` 也会抛异常。它不接受 `null`：工具参数里不该有 `null`，在这里就报错比留到执行时好。写成 `Collections.unmodifiableMap(args)` 不行，那只是一层视图。
 
-在 `snapshot` 返回 `new ArrayList<>(source)` 或等价不可变副本。修改源列表后输出必须保持原内容。完成后应通过 6 / 6 条。
+再打开 `RunStats.java`，替换整个 `uniqueCalls`：
 
-```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step3/src/main/java/com/example/collections/CollectionPlanner.java" lines="1-12"
+```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step1/src/main/java/com/mll/lesson/RunStats.java" region="unique-calls"
+```
+
+并在文件开头的导入里加一行 `import java.util.LinkedHashSet;`。
+
+`LinkedHashSet` 去重并且记住首次出现的顺序，工具才会按模型给的先后执行。`List.copyOf` 按它的顺序复制成不可变列表。
+
+`mvn -q test` 通过后没有任何输出。回到仓库根目录运行 `pnpm lesson test 9.3`，9 条要求中应满足 2 条。
+
+### 第 2 步：按模型累加，取前几名
+
+先在 `RunStatsTest` 的最后加一条测试：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step2/src/test/java/com/mll/lesson/RunStatsTest.java" region="test-top"
+```
+
+运行 `mvn -q test`，看到它失败，再写实现。`RunStats.java` 的导入换成：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step2/src/main/java/com/mll/lesson/RunStats.java" lines="3-9"
+```
+
+替换 `tokensByModel`：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step2/src/main/java/com/mll/lesson/RunStats.java" region="tokens-by-model"
+```
+
+结果要保留顺序又不能改，所以是 `LinkedHashMap` 外面套 `unmodifiableMap`。`totals` 是方法里新建的，除了这层视图没有别人拿着它，不会再变。这里不能图省事写 `Map.copyOf(totals)`，顺序会丢。
+
+再替换 `topModels`：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step2/src/main/java/com/mll/lesson/RunStats.java" region="top-models"
+```
+
+- `tokens.keySet()` 是视图，`new ArrayList<>(…)` 复制一份再排序。
+- 先比 token 数，`reversed()` 反过来变成从多到少，数量相同再比名字。没有第二条规则，同分的两个谁在前就看 `HashMap` 的心情。
+- `(String model) ->` 要写出类型：后面接着 `.reversed()` 时，编译器推断不出 `model` 是什么。
+- `Math.clamp(limit, 0, models.size())` 把 `limit` 收进合法范围，`subList` 的下标越界会抛异常。这个方法是 Java 21 加的。
+- `subList` 也是视图，会一直拖着整个 `models`，所以最后 `List.copyOf` 一次。
+
+再判题，应满足 6 条。
+
+### 第 3 步：清理已结束的运行
+
+再加一条测试，并在测试文件的导入里加上 `import java.util.HashMap;`：
+
+```java file="../../../../lessons/stage-9/9-3-collections/examples/steps/step3/src/test/java/com/mll/lesson/RunStatsTest.java" region="test-remove"
+```
+
+替换 `removeFinished`：
+
+```java file="../../../../lessons/stage-9/9-3-collections/solution/src/main/java/com/mll/lesson/RunStats.java" region="remove-finished"
+```
+
+这个方法和前面几个不同：它就是要改传进来的 `Map`，注释里写明了「从 `runs` 里删掉」。`values()` 是视图，从里面删，键值对一起消失。`removeIf` 只告诉你有没有删过，个数靠前后的大小相减。
+
+再判题，应满足 7 条。
+
+### 第 4 步：最近会话的缓存
+
+加上最后一条测试，并在测试文件里 `assertEquals` 那行导入的下面加上 `import static org.junit.jupiter.api.Assertions.assertNull;`：
+
+```java file="../../../../lessons/stage-9/9-3-collections/solution/src/test/java/com/mll/lesson/RunStatsTest.java" region="test-cache"
+```
+
+打开 `SessionCache.java`，导入换成：
+
+```java file="../../../../lessons/stage-9/9-3-collections/solution/src/main/java/com/mll/lesson/SessionCache.java" lines="3-5"
+```
+
+类里面的内容全部换成：
+
+```java file="../../../../lessons/stage-9/9-3-collections/solution/src/main/java/com/mll/lesson/SessionCache.java" region="session-cache"
+```
+
+- `new LinkedHashMap<>(…) { … }` 后面跟着大括号，是当场写一个没有名字的子类，只改写 `removeEldestEntry`。`LinkedHashMap` 每放进一个新键就调用它，返回 `true` 就删掉最前面那个。
+- 前两个参数 `16`、`0.75f` 是默认的桶数和负载因子，不写它们就没法写第三个。第三个 `true` 才是重点：`get` 和 `put` 都会把会话移到末尾。
+- `ids()` 如果直接返回 `sessions.keySet()`，调用方一边遍历一边 `get`，就会撞上前面那个 `ConcurrentModificationException`，还能通过视图删掉缓存里的东西。复制一份就都没有了。
+
+判题 9 条全部满足后，在仓库根目录看看效果：
+
+```bash
+pnpm lesson demo 9.3 --mine
+```
+
+```text title="运行输出"
+要执行的工具调用：
+  search_notes {query=HashMap}
+  read_note {id=n1}
+各模型的 token：{gpt=800, claude=1500, gemini=500}
+用量前两名：[claude, gpt]
+清理了 2 个运行，剩下 {r2=RUNNING}
+缓存里的会话：[s1, s3]
 ```
 
 ## 常见错误
 
-- `HashSet` 去重后顺序变化。输入 `delta、alpha、delta、charlie、bravo` 时必须保留首次出现顺序。
-- 只按数量排序。同分用户还要按名字升序，否则排行榜不稳定。
-- 直接返回输入列表。调用方追加元素会改变已生成的快照。
-- 用普通 `HashMap` 计数。键的迭代顺序无法表达首次出现顺序。
-- 用 `Map.of` 保存需要 `null` 的数据。该工厂方法不接受 `null` 键和值，应按业务约束选择实现。
+<Callout type="warning" title="已经包成不可修改的了，内容还是变了">
+  用的是 `Collections.unmodifiableMap(args)`。它是一层视图，只拦住经过它的修改，拿着原来那个 `Map` 的人照样能改。对象当键用时，后果是放进 `Set` 就再也找不到。需要独立的一份时用 `Map.copyOf`，或者先 `new` 一份再套视图。
+</Callout>
+
+<Callout type="warning" title="去重以后，顺序和原来不一样">
+  用了 `HashSet` 或 `HashMap`。它们按哈希值决定的桶来迭代，和放入的次序无关。只有两三个元素时经常碰巧是对的，元素一多或者扩容一次就乱了。需要顺序就用 `LinkedHashSet`、`LinkedHashMap`。
+</Callout>
+
+<Callout type="warning" title="总数算对了，返回前包了一层，顺序却乱了">
+  最后写了 `Map.copyOf(totals)`。`Map.of` 和 `Map.copyOf` 不保留顺序，每次启动 JVM 顺序都可能不同。要「有序又不可变」，写 `Collections.unmodifiableMap(new LinkedHashMap<>(源))`。
+</Callout>
+
+<Callout type="warning" title="数字小的时候排序正常，数字一大就排反了">
+  比较器写成了 `(a, b) -> a - b` 这样的减法，结果超出 `int` 的范围后正负颠倒。`long` 相减再强制转成 `int` 也一样。用 `Integer.compare`、`Long.compare`，或 `Comparator.comparing…`。
+</Callout>
+
+<Callout type="warning" title="清理到一半抛出 ConcurrentModificationException">
+  在 `for` 循环里直接调用了集合的 `remove`。迭代器发现集合被改过，拒绝继续。有时恰好不抛异常，却漏删一个，更难发现。改用 `removeIf`，或迭代器自己的 `remove()`。
+</Callout>
+
+<Callout type="warning" title="刚用过的会话被淘汰了">
+  `new LinkedHashMap<>()` 默认按插入顺序，`get` 不改变位置，淘汰的是最早放进去的，不是最久没用的。要用三个参数的构造函数，第三个传 `true`。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="需要保留首次键顺序时选哪种 Map？" options={['LinkedHashMap','HashMap','TreeMap 按哈希值','ConcurrentSkipListSet']} answer={1} explanation="LinkedHashMap 按插入顺序迭代键。" />
-<Quiz type="single" question="Map.merge 的用途是什么？" options={['把列表排序成降序','按键合并旧值和新值','复制整个对象图','启动 Maven reactor']} answer={2} explanation="merge 可以把已有计数和本次增量相加。" />
-<Quiz type="single" question="为什么 snapshot 要复制列表？" options={['让元素自动去重','改变元素的泛型','隔离源集合后续修改','保证 HashMap 有序']} answer={3} explanation="复制后的结果不再共享源列表的结构。" />
-<Quiz type="single" question="HashMap 和 LinkedHashMap 的关键差异是什么？" options={['前者会自动按键排序','后者不能通过键查找','前者只能存整数值','后者维护可预测的插入迭代顺序']} answer={4} explanation="LinkedHashMap 维护链表来记录迭代顺序，HashMap 不提供这个承诺。" />
-<Quiz type="single" question="排行榜同分时应怎样排序？" options={['保留 HashMap 的任意顺序','再按用户名升序排列','把同分用户全部删除','按对象地址排序']} answer={2} explanation="第二排序键让结果稳定且可复现。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个类改写了 `equals`，没有改写 `hashCode`。把两个内容相同的对象依次放进 `HashSet`，最可能的结果是什么？"
+  options={['编译不过：两个方法必须一起改写', '放第二个时抛出异常', '两个都留下，size 是 2', '第二个被当成重复的，size 是 1']}
+  answer={3}
+  explanation="没有改写时，每个对象各有各的哈希值，两个对象多半落在不同的桶里，equals 根本没有机会被调用。编译器不检查这条规矩，运行时也不报错，只会表现成「去重没有生效」。"
+/>
+
+<Quiz
+  type="single"
+  question="`List<Integer> ids = new ArrayList<>(List.of(5, 3, 1))`，执行 `ids.remove(1)` 之后是什么？"
+  options={['[5, 1]', '[5, 3]', '[3, 1]', '抛出 UnsupportedOperationException']}
+  answer={1}
+  explanation="参数 1 是 int，选中的是按下标删除，删掉的是下标 1 上的 3。选第二个是把它当成了按内容删除，那要写 ids.remove(Integer.valueOf(1))。外面包了 new ArrayList，所以能增删，不会抛异常。"
+/>
+
+<Quiz
+  type="single"
+  question="方法里写 `return Collections.unmodifiableList(this.messages);`，调用方拿着返回值不放，之后服务又往 `this.messages` 里加了一条。调用方看到什么？"
+  options={['抛出 UnsupportedOperationException，因为列表不可修改', '看不到新的一条，返回时已经复制过', '抛出 ConcurrentModificationException', '能看到新的一条，返回的是视图']}
+  answer={4}
+  explanation="unmodifiableList 不复制数据，只是不让人通过它修改。UnsupportedOperationException 是调用方自己去 add 时才会遇到的。只有正在遍历的途中被别处修改，才可能遇到 ConcurrentModificationException。"
+/>
+
+<Quiz
+  type="single"
+  question="要装 1000 个键，不想中途扩容。哪种写法能做到？"
+  options={['new HashMap<>(1000)', 'HashMap.newHashMap(1000)', 'new HashMap<>()，它会按需要自动调整', 'new HashMap<>(1000, 0.75f)']}
+  answer={2}
+  explanation="构造函数的参数是桶数，1000 会取成 1024，乘以 0.75 是 768，放第 769 个键时就要扩容。第四种写的就是默认的负载因子，和第一种一样。newHashMap 的参数是键数，它会换算出 2048 个桶。"
+/>
+
+<Quiz
+  type="single"
+  question="`for (String s : list) { if (s.isEmpty()) list.remove(s); }` 在测试数据上没有抛异常。能说明这段代码没问题吗？"
+  options={['能，没有抛异常就说明删除成功', '不能，删到倒数第二个时不会抛异常，还会漏掉最后一个', '能，只有多线程时才需要担心', '不能，它一定会抛异常，只是被别处捕获了']}
+  answer={2}
+  explanation="快速失败的检查发生在 next()。删掉倒数第二个元素后，hasNext() 认为已经走到头，循环提前结束，最后一个元素没有检查。异常名字里的 Concurrent 容易让人以为和线程有关，单线程同样会触发。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些说法是对的？"
+  options={['在中间频繁插入时，LinkedList 通常比 ArrayList 快', 'HashMap 扩容之后，迭代的顺序可能改变', 'hashCode 全部返回 1 时，查找结果仍然正确，只是慢', 'TreeSet 判断重复用的是比较结果是不是 0，不看 equals']}
+  answer={[2, 3, 4]}
+  explanation="链表要先一个个走到中间，实测慢了几十倍。扩容改变桶数，键的位置跟着变。哈希值相同不违反规矩，只会让键挤在一个桶里。TreeSet 只比星数时会丢掉同星的笔记，就是因为它不看 equals。"
+/>
+
+<Quiz
+  type="single"
+  question="接口要返回「按首次出现顺序、调用方不能改」的统计结果，数据在局部变量 `totals`（一个 `LinkedHashMap`）里。该怎么返回？"
+  options={['Map.copyOf(totals)', 'new HashMap<>(totals)', 'Collections.unmodifiableMap(totals)', 'new TreeMap<>(totals)']}
+  answer={3}
+  explanation="totals 是局部变量，方法返回后没有别人拿着它，套一层视图就足够了，顺序也还在。Map.copyOf 不可变但丢掉顺序；HashMap 两样都没做到；TreeMap 是按键排序，不是首次出现的顺序，而且能被修改。"
+/>
 
 ## 练习
 
-- 有序去重
-- 计数合并
-- 计数保持首次键顺序
-- 排行榜按数量降序
-- 排行榜同分按名字稳定排序
-- 快照不受源列表修改影响
+在 `workspace/9.3` 里按「动手写」完成 `ToolCall`、`RunStats` 和 `SessionCache`。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
 
-```bash
-pnpm lesson start 9.3
-cd workspace/9.3 && mvn -q test
-cd workspace/9.3 && node ../../lessons/stage-9/9-3-collections/examples/demo.mjs .
-```
+- ToolCall 创建后，再改传入的参数 Map 不影响它
+- uniqueCalls 去掉工具名和参数都相同的调用，按首次出现的顺序返回
+- tokensByModel 按模型累加 token，键按首次出现的顺序
+- topModels 按 token 从多到少返回前 limit 个，相同时按名字排序
+- topModels 的 limit 太大时返回全部，为 0 或负数时返回空列表
+- uniqueCalls、tokensByModel、topModels 返回的集合不能被修改
+- removeFinished 从传入的 Map 里删掉所有已结束的运行，返回删掉的个数
+- SessionCache 放满以后淘汰最久没用过的会话，读和写都算用过
+- SessionCache 的 ids 从旧到新返回一份不可变的快照，之后再读写缓存也不影响它
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.3" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.3" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.3 --mine" />
+
+<Note>代码编译不过时，判题开头会写明是编译没通过、在哪个文件第几行，要求一条都不会检查，先修好它。去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 不继承 `LinkedHashMap`，只用一个按插入顺序的 `LinkedHashMap` 重写 `SessionCache`：每次读到就先删掉再放回末尾。写完用同一套判题检查，再想想哪种写法更容易看懂。
+2. 照 `examples/ListCost.java` 的样子写一个测试，比较在一万个元素里判断「有没有」：`ArrayList.contains` 和 `HashSet.contains` 差多少？元素只有 5 个时呢？
 
 ## 小结
 
-先用集合类型写清顺序、去重和键查找，再用稳定排序和快照保护可观察行为。
+- 变量写接口，`new` 时选实现。`HashMap` 没有顺序，`LinkedHashMap` 按插入，`TreeMap` 按键排序；最像 JavaScript `Map` 的是 `LinkedHashMap`。
+- `ArrayList` 里面是数组，满了换成 1.5 倍大的。列表用它，两头进出用 `ArrayDeque`，`LinkedList` 几乎没有用武之地。
+- `HashMap` 用 `hashCode` 定桶，用 `equals` 在桶里比较，键数超过桶数的 0.75 就翻倍。桶里挤到第 9 个、总桶数又不少于 64 时，链表变成树。
+- `equals` 相等则 `hashCode` 必须相等；放进去的键不能再改。否则查不到，也删不掉。
+- 遍历时用 `removeIf` 或迭代器自己的 `remove()` 删。快速失败只是尽量发现问题，不抛异常不代表没问题。
+- `Collections.unmodifiableXxx` 是会跟着源变的视图，`List.of`、`copyOf` 是独立的不可变集合，不收 `null`；`Map.copyOf`、`Set.copyOf` 不保留顺序。
+- 量性能先热身、取中位数、用掉结果，只相信数量级的差别。
 
 ## 延伸阅读
 
-- [Java Collection Framework 概览](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Collection.html)
-- [LinkedHashMap API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/LinkedHashMap.html)
-- [Map.merge API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Map.html#merge(K,V,java.util.function.BiFunction))
+<ReadingList
+  links={[
+    { title: 'Java 21 API：集合框架概览', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/doc-files/coll-overview.html' },
+    { title: 'Java 21 API：HashMap', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/HashMap.html' },
+    { title: 'JEP 431：有序集合（Sequenced Collections）', href: 'https://openjdk.org/jeps/431' },
+    { title: 'Java 核心库指南：创建不可变的 List、Set、Map', href: 'https://docs.oracle.com/en/java/javase/21/core/creating-immutable-lists-sets-and-maps.html' },
+    { title: 'dev.java 教程：集合框架', href: 'https://dev.java/learn/api/collections-framework/' },
+    { title: 'JMH：OpenJDK 的微基准测试工具', href: 'https://github.com/openjdk/jmh' },
+    { title: 'PHP 手册：数组', href: 'https://www.php.net/manual/zh/language.types.array.php' },
+  ]}
+/>

@@ -13,7 +13,7 @@ d = Diagram(
 )
 
 d.band(30, 130, 850, 120, "线程 A", "抓取任务", label_w=120)
-d.band(30, 278, 850, 120, "线程 B", "分词统计", label_w=120)
+d.band(30, 278, 850, 120, "线程 B", "词频统计", label_w=120)
 a_start = d.box(170, 158, 174, 64, "发出请求", "持有 GIL", role="key")
 a_wait = d.box(422, 158, 174, 64, "等网络响应", "释放 GIL", role="apricot")
 a_finish = d.box(686, 158, 174, 64, "处理响应", "重新持有 GIL", role="key")

@@ -19,7 +19,7 @@ class FailureReason(StrEnum):
 
     TIMEOUT = "timeout"  # 整个请求超过了 timeout 秒，或 httpx 客户端自己的超时先到
     HTTP_STATUS = "http_status"  # 服务端返回的不是 2xx，如 404、500
-    CONNECTION = "connection"  # 连不上、连接被重置等网络错误
+    CONNECTION = "connection"  # 没拿到完整可用的响应：地址写错、连不上、中途断开、响应体解不开
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,9 +107,12 @@ async def _request(client: httpx.AsyncClient, url: str, timeout: float) -> httpx
         return Failed(url, FailureReason.TIMEOUT, f"httpx 超时（{type(error).__name__}）")
     except httpx.HTTPStatusError as error:
         return Failed(url, FailureReason.HTTP_STATUS, f"服务端返回 {error.response.status_code}")
-    except httpx.TransportError as error:
+    except Exception as error:
+        # 连不上、中途断开、响应体解不开、地址写错，各抛各的异常，写错的地址甚至不抛 httpx 的异常。
+        # try 里只有这一个请求，所以不管抛了什么，都只算这个地址失败
         return Failed(url, FailureReason.CONNECTION, f"{type(error).__name__}: {error}")
-    # 不要 except asyncio.CancelledError（也不要 except BaseException），吞掉的位置不同，后果不同：
+    # CancelledError 不继承 Exception，上面接不住它，会原样传出去。
+    # 不要改成 except: 或 except BaseException，也不要单独接住它，吞掉的位置不同，后果不同：
     # - 写在 timeout 块里面：asyncio.timeout 靠抛 CancelledError 实现，吞掉后不再报 TimeoutError，
     #   超时失灵；吞掉后还接着重试的话，请求就停不下来；
     # - 写在这里（timeout 块外面）：超时照常，但外面取消 fetch_all 时，

@@ -1,0 +1,386 @@
+{
+  "cases": [
+    {
+      "mistake": "处理大文件时，内存一路涨到几百 MB",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        for number, raw in enumerate(file, start=1):",
+          "replace": "        for number, raw in enumerate(file.readlines(), start=1):"
+        }
+      ],
+      "fails": [
+        "读完约 32 MB 的日志，内存峰值不超过 4 MB",
+        "只取前 10 条时只读文件开头，提前停下调用 close() 后文件立即关掉"
+      ]
+    },
+    {
+      "mistake": "坏行的行号对不上，越往后差得越多",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        for number, raw in enumerate(file, start=1):",
+          "replace": "        rows = (raw for raw in file if raw.strip())\n        for number, raw in enumerate(rows, start=1):"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "mistake": "batched(items, 0) 没有报错，过了很久才抛出 ValueError",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    return _batches(iter(items), size)\n",
+          "replace": "    yield from _batches(iter(items), size)\n"
+        }
+      ],
+      "fails": ["batched 按 size 分批，最后一批可以不满；size 小于 1 时调用就报错"]
+    },
+    {
+      "mistake": "早就不读了，日志文件却一直开着",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    with open(path, \"rb\") as file:  # 按字节读：某一行的字节坏了，不影响别的行\n",
+          "replace": "    file = open(path, \"rb\")\n    if file:\n"
+        },
+        {
+          "file": "eventlog.py",
+          "find": "            else:\n                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n",
+          "replace": "            else:\n                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n    file.close()\n"
+        }
+      ],
+      "fails": ["只取前 10 条时只读文件开头，提前停下调用 close() 后文件立即关掉"]
+    },
+    {
+      "mistake": "一行写坏了，整份日志都读不出来",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    with open(path, \"rb\") as file:  # 按字节读：某一行的字节坏了，不影响别的行\n",
+          "replace": "    with open(path, encoding=\"utf-8\") as file:\n"
+        },
+        {
+          "file": "eventlog.py",
+          "find": "                event = json.loads(raw.decode(\"utf-8\"))",
+          "replace": "                event = json.loads(raw)"
+        },
+        {
+          "file": "eventlog.py",
+          "find": "                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n",
+          "replace": "                on_bad_line(number, raw.rstrip(\"\\n\"))\n"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "mistake": "按了 Ctrl+C，目录里留下一堆 .tmp 文件",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    except BaseException:\n",
+          "replace": "    except Exception:\n"
+        }
+      ],
+      "fails": ["atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出"]
+    },
+    {
+      "mistake": "写入中途出错了，调用方却以为写成功了",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        Path(temp_name).unlink(missing_ok=True)\n        raise",
+          "replace": "        Path(temp_name).unlink(missing_ok=True)"
+        }
+      ],
+      "fails": ["atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出"]
+    },
+    {
+      "shortcut": "先把整份日志解析成列表，再一个一个产出",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    with open(path, \"rb\") as file:  # 按字节读：某一行的字节坏了，不影响别的行\n",
+          "replace": "    events = []\n    with open(path, \"rb\") as file:  # 按字节读：某一行的字节坏了，不影响别的行\n"
+        },
+        {
+          "file": "eventlog.py",
+          "find": "                yield event\n",
+          "replace": "                events.append(event)\n"
+        },
+        {
+          "file": "eventlog.py",
+          "find": "                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n",
+          "replace": "                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n    yield from events\n"
+        }
+      ],
+      "fails": [
+        "读完约 32 MB 的日志，内存峰值不超过 4 MB",
+        "只取前 10 条时只读文件开头，提前停下调用 close() 后文件立即关掉"
+      ]
+    },
+    {
+      "shortcut": "只接 JSON 写错，不管解码失败",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "            except ValueError:  # JSON 写错、字节不是 UTF-8 都是它的子类",
+          "replace": "            except json.JSONDecodeError:"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "shortcut": "用 errors=\"replace\" 读，坏字节换成占位符混进数据",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    with open(path, \"rb\") as file:  # 按字节读：某一行的字节坏了，不影响别的行\n",
+          "replace": "    with open(path, encoding=\"utf-8\", errors=\"replace\") as file:\n"
+        },
+        {
+          "file": "eventlog.py",
+          "find": "                event = json.loads(raw.decode(\"utf-8\"))",
+          "replace": "                event = json.loads(raw)"
+        },
+        {
+          "file": "eventlog.py",
+          "find": "                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n",
+          "replace": "                on_bad_line(number, raw.rstrip(\"\\n\"))\n"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "shortcut": "用 errors=\"ignore\" 解码，坏字节悄悄丢掉",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "                event = json.loads(raw.decode(\"utf-8\"))",
+          "replace": "                event = json.loads(raw.decode(\"utf-8\", errors=\"ignore\"))"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "shortcut": "tail 把条数写死成 3",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    return list(deque(items, maxlen=n))",
+          "replace": "    return list(deque(items, maxlen=3))[-n:] if n else []"
+        }
+      ],
+      "fails": ["tail 返回最后 n 条，内存里只留 n 条"]
+    },
+    {
+      "shortcut": "清理时临时文件不在就报错，盖住 Ctrl+C",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        Path(temp_name).unlink(missing_ok=True)\n        raise",
+          "replace": "        os.unlink(temp_name)\n        raise"
+        }
+      ],
+      "fails": ["atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出"]
+    },
+    {
+      "shortcut": "把原始字节直接交给 on_bad_line",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n",
+          "replace": "                on_bad_line(number, raw)\n"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "shortcut": "遇到第一个坏行就停下",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n",
+          "replace": "                on_bad_line(number, raw.decode(\"utf-8\", errors=\"replace\").rstrip(\"\\r\\n\"))\n                return\n"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "shortcut": "是 JSON 但不是对象的行也当成事件产出",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "            if isinstance(event, dict):",
+          "replace": "            if event is not None:"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "shortcut": "用 splitlines 切行，JSON 字符串里的 U+2028 被当成换行",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        for number, raw in enumerate(file, start=1):",
+          "replace": "        text = file.read().decode(\"utf-8\", errors=\"replace\")\n        for number, line in enumerate(text.splitlines(), start=1):\n            raw = line.encode()"
+        }
+      ],
+      "fails": ["坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"]
+    },
+    {
+      "shortcut": "用 with 打开文件，但产出事件前就已经全部读完",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        for number, raw in enumerate(file, start=1):",
+          "replace": "        for number, raw in enumerate(list(file), start=1):"
+        }
+      ],
+      "fails": [
+        "读完约 32 MB 的日志，内存峰值不超过 4 MB",
+        "只取前 10 条时只读文件开头，提前停下调用 close() 后文件立即关掉"
+      ]
+    },
+    {
+      "shortcut": "分批时每次都从输入的开头重新取",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    return _batches(iter(items), size)\n",
+          "replace": "    return _batches(items, size)\n"
+        }
+      ],
+      "fails": ["batched 按 size 分批，最后一批可以不满；size 小于 1 时调用就报错"]
+    },
+    {
+      "shortcut": "先把输入全部装进列表再分批",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    return _batches(iter(items), size)\n",
+          "replace": "    everything = list(items)\n    return (tuple(everything[i : i + size]) for i in range(0, len(everything), size))\n"
+        }
+      ],
+      "fails": ["batched 取一批只从输入拿一批的量，无穷的输入也能用"]
+    },
+    {
+      "shortcut": "产出一批之前多取一个，看看后面还有没有",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    while batch := tuple(islice(iterator, size)):\n        yield batch",
+          "replace": "    batch: list[T] = []\n    for item in iterator:\n        if len(batch) == size:\n            yield tuple(batch)\n            batch = []\n        batch.append(item)\n    if batch:\n        yield tuple(batch)"
+        }
+      ],
+      "fails": ["batched 取一批只从输入拿一批的量，无穷的输入也能用"]
+    },
+    {
+      "shortcut": "tail 装下全部输入再切片",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    return list(deque(items, maxlen=n))",
+          "replace": "    return list(items)[-n:]"
+        }
+      ],
+      "fails": ["tail 返回最后 n 条，内存里只留 n 条"]
+    },
+    {
+      "shortcut": "tail 单独处理了 0，还是装下全部输入",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    return list(deque(items, maxlen=n))",
+          "replace": "    return list(items)[-n:] if n else []"
+        }
+      ],
+      "fails": ["tail 返回最后 n 条，内存里只留 n 条"]
+    },
+    {
+      "shortcut": "直接写目标文件",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f\".{target.name}.\", suffix=\".tmp\")\n",
+          "replace": "    temp_name = os.devnull\n    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n"
+        },
+        {
+          "file": "eventlog.py",
+          "find": "        os.replace(temp_name, target)\n",
+          "replace": ""
+        },
+        {
+          "file": "eventlog.py",
+          "find": "        Path(temp_name).unlink(missing_ok=True)\n        raise",
+          "replace": "        raise"
+        }
+      ],
+      "fails": [
+        "atomic_writer 写的过程中原文件保持旧内容，正常结束后用同目录的临时文件替换，不留临时文件",
+        "atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出"
+      ]
+    },
+    {
+      "shortcut": "临时文件建在系统临时目录里",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f\".{target.name}.\", suffix=\".tmp\")\n",
+          "replace": "    fd, temp_name = tempfile.mkstemp(prefix=f\".{target.name}.\", suffix=\".tmp\")\n"
+        }
+      ],
+      "fails": [
+        "atomic_writer 写的过程中原文件保持旧内容，正常结束后用同目录的临时文件替换，不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "先删掉旧文件，再把临时文件改名过去",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        os.replace(temp_name, target)\n",
+          "replace": "        target.unlink(missing_ok=True)\n        os.rename(temp_name, target)\n"
+        }
+      ],
+      "fails": [
+        "atomic_writer 写的过程中原文件保持旧内容，正常结束后用同目录的临时文件替换，不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "写完后把临时文件的内容复制进目标文件",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        os.replace(temp_name, target)\n",
+          "replace": "        target.write_text(Path(temp_name).read_text(encoding=\"utf-8\"), encoding=\"utf-8\")\n        os.unlink(temp_name)\n"
+        }
+      ],
+      "fails": [
+        "atomic_writer 写的过程中原文件保持旧内容，正常结束后用同目录的临时文件替换，不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "出错时也用写了一半的内容替换",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "    except BaseException:\n        # 接",
+          "replace": "    except BaseException:\n        os.replace(temp_name, target)\n        # 接"
+        }
+      ],
+      "fails": ["atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出"]
+    },
+    {
+      "shortcut": "清理完换成另一种异常抛出",
+      "edits": [
+        {
+          "file": "eventlog.py",
+          "find": "        Path(temp_name).unlink(missing_ok=True)\n        raise",
+          "replace": "        Path(temp_name).unlink(missing_ok=True)\n        raise RuntimeError(\"写入失败\") from None"
+        }
+      ],
+      "fails": ["atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出"]
+    }
+  ]
+}

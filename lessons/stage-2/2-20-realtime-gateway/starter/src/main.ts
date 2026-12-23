@@ -43,8 +43,11 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     if (exiting) return;
     exiting = true;
     log.info({ signal }, '开始退出');
-    // 兜底：关闭流程卡住时也要退出
-    setTimeout(() => process.exit(0), 5000).unref();
+    // 兜底：关闭流程卡住时也要退出。比关闭握手的时限多留 2 秒，正常退出时轮不到它
+    setTimeout(() => {
+      log.error('关闭流程没有按时完成，强制退出');
+      process.exit(1);
+    }, config.closeTimeoutMs + 2000).unref();
     gateway.close().then(
       () => process.exit(0),
       (error: unknown) => {

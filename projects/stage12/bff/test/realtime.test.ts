@@ -201,6 +201,61 @@ test('过期短票无法升级', async () => {
   expect(await handshake(f.url, ticket)).toMatchObject({ status: 401 });
 });
 
+test('令牌到期后，已建立的连接以 4401 关闭，不能再订阅或收到内容', async () => {
+  const gateway = await realGateway();
+  const f = await fixture({ realtimeUrl: gateway.url });
+  const run = gateway.agent.createRun('到期');
+  run.start();
+  f.owned.set(`run:${run.id}`, `run:${run.id}`);
+  const credentialExpiresAt = Math.floor(Date.now() / 1000) + 2;
+  const peer = await browser(f, { ...context, credentialExpiresAt });
+  const closed = once(peer.ws, 'close');
+  peer.send({ type: 'subscribe', id: 'live', topic: `run:${run.id}` });
+  await peer.wait({ type: 'event', id: 'live', seq: 1 });
+
+  const [code] = (await closed) as [number];
+  expect(code).toBe(4401);
+  expect(Date.now()).toBeGreaterThanOrEqual(credentialExpiresAt * 1000);
+  await expect(
+    f.bridge.issueTicket({ ...context, credentialExpiresAt }, ORIGIN),
+  ).rejects.toMatchObject({
+    status: 401,
+    code: 'unauthorized',
+  });
+});
+
+test('令牌到期时未使用的短票一并失效', async () => {
+  const f = await fixture();
+  const credentialExpiresAt = Math.floor(Date.now() / 1000) + 1;
+  const { ticket, expires_at } = await f.bridge.issueTicket(
+    { ...context, credentialExpiresAt },
+    ORIGIN,
+  );
+  expect(Date.parse(expires_at)).toBe(credentialExpiresAt * 1000);
+  await sleep(credentialExpiresAt * 1000 - Date.now() + 5);
+  expect(await handshake(f.url, ticket)).toMatchObject({ status: 401 });
+});
+
+test('没有到期时间的凭据达到最长连接时间后也要重新换票', async () => {
+  const f = await fixture({ maxConnectionMs: 50 });
+  const peer = await browser(f);
+  const [code] = (await once(peer.ws, 'close')) as [number];
+  expect(code).toBe(4401);
+});
+
+test('一个用户的连接和短票有上限，不影响其他用户', async () => {
+  const f = await fixture();
+  for (let index = 0; index < 32; index++) await browser(f);
+  const { ticket } = await f.bridge.issueTicket(context, ORIGIN);
+  expect(await handshake(f.url, ticket)).toMatchObject({
+    status: 429,
+    body: { error: { code: 'rate_limited', retryable: true } },
+  });
+  for (let index = 1; index < 64; index++) await f.bridge.issueTicket(context, ORIGIN);
+  await expect(f.bridge.issueTicket(context, ORIGIN)).rejects.toMatchObject({ status: 429 });
+  await browser(f, { ...context, subjectId: 'colleague' });
+});
+
 test('每条订阅检查租户与主体权限，待映射订阅可以取消、复用编号并拒绝非零游标', async () => {
   const f = await fixture();
   f.owned.set('session:local-session', 'unmapped');

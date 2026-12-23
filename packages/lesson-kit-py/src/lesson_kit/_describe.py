@@ -10,7 +10,7 @@ import traceback
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from types import FrameType, ModuleType, TracebackType
+from types import CodeType, FrameType, ModuleType, TracebackType
 
 from lesson_kit._errors import explain
 from lesson_kit._repo import shown_path
@@ -232,6 +232,14 @@ def _definition_line(path: Path, first: int, keywords: tuple[str, ...]) -> Locat
     return None
 
 
+def code_location(code: CodeType, target: Path | None) -> Location | None:
+    """函数在学习者代码里定义的那一行；不是学习者写的返回 None。"""
+    path = Path(code.co_filename)
+    if target is None or not _inside(path, target):
+        return None
+    return _definition_line(path, code.co_firstlineno, ("def ", "async def "))
+
+
 def _describe_callee(obj: object, name: str, target: Path) -> _Callee | None:
     """被调用的对象是学习者代码里定义的、名字和报错里的对得上时，说明它现在接受哪些参数。"""
     obj = getattr(obj, "__func__", obj)  # 绑定方法、classmethod、staticmethod
@@ -269,6 +277,10 @@ def _describe_callee(obj: object, name: str, target: Path) -> _Callee | None:
         signature = inspect.signature(obj, follow_wrapped=False)
     except (TypeError, ValueError):
         return None
+    if code.co_name != last and hasattr(obj, "__wrapped__"):
+        # functools.wraps 把原函数的名字抄了过来。报错里写的是原函数，参数对不上的是包装函数
+        location = _definition_line(path, code.co_firstlineno, ("def ", "async def "))
+        return _Callee("包装函数", code.co_name, f"{code.co_name}{signature}", location)
     qualname: str = getattr(obj, "__qualname__", last)
     owners = qualname.split(".")[:-1]
     method = bool(owners) and owners[-1] != "<locals>"
@@ -360,6 +372,14 @@ def call_mismatch(error: BaseException, target: Path | None) -> str | None:
         if callee is None:
             return None
     where = f"\n位置：{callee.location}" if callee.location else ""
+    if callee.kind == "包装函数":
+        return explain(
+            f"被装饰的函数在调用时参数对不上：你的包装函数接不住传给它的参数。"
+            f"{_how_called(source, call)}；你的包装函数现在是 {short(callee.signature, 160)}"
+            + where,
+            expected="包装函数写成 def wrapper(*args, **kwargs)，原样传给 func",
+            actual=f"抛出了 {headline(error)}",
+        )
     return explain(
         f"判题调用你写的{callee.kind} {callee.shown} 时参数对不上。{_how_called(source, call)}；"
         f"你的 {callee.shown} 现在接受 {short(callee.signature, 160)}" + where,
@@ -368,9 +388,118 @@ def call_mismatch(error: BaseException, target: Path | None) -> str | None:
     )
 
 
+def decorator_mistake(error: BaseException, target: Path | None) -> str | None:
+    """装饰器少写一层 return，或者 @wraps 后面漏了 (func)：装饰完得到的东西没法调用。
+
+    出错的那一帧在判题代码里，学习者的代码早就运行完了，不说清楚就找不到要改哪里。
+    """
+    if target is None or not isinstance(error, TypeError | AttributeError):
+        return None
+    innermost = _innermost_frame(error)
+    if innermost is None or learner_location(error, target):
+        return None
+    frame, lasti = innermost
+    if frame.f_code.co_name == "update_wrapper" or str(error).startswith("update_wrapper()"):
+        return explain(
+            "装饰完得到的不是你的包装函数，而是 functools.wraps 的半成品：@wraps 后面漏了 (func)",
+            expected="@functools.wraps(func) 写在包装函数上面",
+            actual=f"抛出了 {headline(error)}",
+        )
+    if str(error) != "'NoneType' object is not callable":
+        return None
+    source = _call_source(frame, lasti)
+    try:
+        node = ast.parse(source.strip(), mode="eval").body if source is not None else None
+    except SyntaxError:
+        node = None
+    called = f" {short(ast.unparse(node.func), 60)}" if isinstance(node, ast.Call) else ""
+    return explain(
+        f"判题要调用你的代码返回的函数{called}，得到的却是 None：外层函数忘了 return 里面那一层。"
+        "装饰器要 return wrapper，带参数的装饰器还要再 return decorate",
+        expected="返回一个可以调用的函数",
+        actual="返回了 None",
+    )
+
+
+def describe_interrupt(error: KeyboardInterrupt, target: Path | None) -> str:
+    """用例里冒出了没人接住的 KeyboardInterrupt。不是使用者按的 Ctrl+C，由调用方保证。"""
+    location = learner_location(error, target)
+    where = f"\n位置：{location}" if location else ""
+    frames = traceback.extract_tb(error.__traceback__)
+    if any(frame.filename.replace("\\", "/").endswith("asyncio/events.py") for frame in frames):
+        note = (
+            "KeyboardInterrupt（按 Ctrl+C 时的异常）中断了整个事件循环，没有沿着调用一层层抛出来。"
+            "用 asyncio.gather、create_task 或 TaskGroup 把调用放进另外的任务时会这样；"
+            "在当前任务里逐个 await，它才会原样抛给调用的一方"
+        )
+    else:
+        note = "KeyboardInterrupt（按 Ctrl+C 时的异常）没有人接住，用例没能跑完"
+    return explain(
+        note + where,
+        expected="异常抛给调用的一方，用例跑完",
+        actual="用例被 KeyboardInterrupt 中断",
+    )
+
+
+# 标准库、HTTPX、Playwright 等各有自己的超时异常，名字都是这个样子。没有共同的父类，只能看名字
+_TIMEOUT_NAME = re.compile(r"^(?:Read|Connect|Write|Pool)?Timeout(?:Error|Exception|Expired)?$")
+
+
+def _timeout_in(error: BaseException) -> BaseException | None:
+    """error 是等待超时，或者是只装着一个超时的异常组时，返回那个超时。"""
+    while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
+        error = error.exceptions[0]
+    named = any(_TIMEOUT_NAME.match(kind.__name__) for kind in type(error).__mro__)
+    return error if named else None
+
+
+def _waited(error: BaseException) -> float | None:
+    """等了多久才超时：HTTPX 记在请求里，subprocess 记在异常上，wait_for 是它的参数。"""
+    limits = getattr(getattr(error, "_request", None), "extensions", {}).get("timeout", {})
+    phase = type(error).__name__.removesuffix("Timeout").lower()
+    found = limits.get(phase, getattr(error, "timeout", None))
+    tb = error.__traceback__
+    while found is None and tb is not None:
+        if tb.tb_frame.f_code.co_name == "wait_for":
+            found = tb.tb_frame.f_locals.get("timeout")
+        tb = tb.tb_next
+    return float(found) if isinstance(found, int | float) else None
+
+
+def _awaited(error: BaseException) -> str:
+    """在等什么：HTTPX 的异常里有请求，其他的不知道。"""
+    request = getattr(error, "_request", None)
+    if request is None:
+        return "你的代码给出结果"
+    return f" {request.method} {request.url.path} 的响应"
+
+
+def describe_timeout(
+    error: BaseException,
+    target: Path | None,
+    *,
+    what: str | None = None,
+    waited: float | None = None,
+) -> str | None:
+    """判题等学习者的代码等到了超时。超时是在学习者的代码里抛出的，不归这里说明，返回 None。"""
+    found = _timeout_in(error)
+    if found is None or learner_location(found, target) is not None:
+        return None
+    seconds = waited if waited is not None else _waited(found)
+    time_spent = "等到超时也" if seconds is None else f"等了 {round(seconds, 1):g} 秒"
+    note = f"判题{time_spent}没有等到{what or _awaited(found)}"
+    if what is None:
+        note += "：你的代码可能卡住了，或者要等全部做完才给出第一个结果"
+    return explain(
+        note,
+        expected="在限时内等到",
+        actual=f"一直没有等到（{headline(found)}）",
+    )
+
+
 def describe(error: BaseException, target: Path | None) -> str:
     """用例里抛出了没预料到的异常（不是断言失败）时的说明。"""
-    mismatch = call_mismatch(error, target)
+    mismatch = call_mismatch(error, target) or decorator_mistake(error, target)
     if mismatch is not None:
         return mismatch
     found = missing_name(error, target)
@@ -392,6 +521,10 @@ def describe(error: BaseException, target: Path | None) -> str:
             expected="函数正常返回",
             actual=f"调用了 sys.exit({error.code!r})",
         )
+
+    timeout = describe_timeout(error, target)
+    if timeout is not None:
+        return timeout
 
     location = learner_location(error, target)
     explanation = hint(error)

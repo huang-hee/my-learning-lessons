@@ -1,32 +1,28 @@
-import type { AgentEvent, ApprovalBody, Decision, Note, Review } from './contracts.ts';
+import type { Fields, Review } from './contracts.ts';
+import type { AgentEvent } from './events.ts';
 
-export function readReview(runId: string, events: readonly AgentEvent[]): Review | undefined {
-  const initial = events.find(
-    (event) => event.run_id === runId && event.type === 'tool.approval_required',
-  );
-  if (initial?.type !== 'tool.approval_required') return undefined;
-  return {
-    key: { run_id: runId, call_id: initial.data.call_id },
-    original: initial.data.arguments,
-    status: 'waiting_approval',
-  };
+/** 第 1 步：一个任务里的每次人工确认。现在只看请求，不看后来发生了什么 */
+export function readReviews(runId: string, events: readonly AgentEvent[]): Review[] {
+  return events.flatMap((event): Review[] => {
+    if (event.run_id !== runId || event.type !== 'tool.approval_required') return [];
+    const { call_id: callId, name, arguments: args, expires_at: expiresAt } = event.data;
+    return [
+      {
+        key: { run_id: runId, call_id: callId },
+        toolName: name,
+        original: args as Fields,
+        final: null,
+        status: 'waiting_approval',
+        expiresAtMs: expiresAt ? Date.parse(expiresAt) : null,
+        tool: 'waiting_approval',
+        error: null,
+        run: 'waiting_approval',
+      },
+    ];
+  });
 }
 
-type Prepared = { body: ApprovalBody } | { error: string };
-
-export function buildApproval(decision: Decision, draft: Note): Prepared {
-  void decision;
-  void draft;
-  return { error: '审批请求尚未接线。' };
-}
-
-export function submitOnce<T>(
-  active: Set<string>,
-  key: string,
-  send: () => Promise<T>,
-): Promise<T | undefined> {
-  void active;
-  void key;
-  void send;
-  return Promise.resolve(undefined);
+/** 第 1 步：等着处理的排前面，先到期的先处理 */
+export function sortQueue(reviews: readonly Review[]): Review[] {
+  return [...reviews];
 }

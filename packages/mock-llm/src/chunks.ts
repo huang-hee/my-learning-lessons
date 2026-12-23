@@ -1,5 +1,6 @@
+import { outputLength, type OutputReply } from './output-limit.ts';
 import type { ParsedRequest } from './request.ts';
-import { mockToolCallId, type PlannedToolCall, type Reply } from './scenarios.ts';
+import { mockToolCallId, type PlannedToolCall } from './scenarios.ts';
 
 /** 固定的创建时间：真实服务每次不同，这里固定下来保证重复请求结果相同。 */
 export const CREATED = 1_700_000_000;
@@ -18,8 +19,6 @@ export interface StreamPlan {
   cut: boolean;
 }
 
-type TextOrToolReply = Extract<Reply, { type: 'text' | 'tool_calls' | 'stream_cut' }>;
-
 export function completionId(request: ParsedRequest): string {
   return `chatcmpl-mock-${request.scenario.name}-${request.context.step}`;
 }
@@ -28,11 +27,13 @@ export function toolCallId(request: ParsedRequest, index: number): string {
   return mockToolCallId(request.context.step, index);
 }
 
-export function buildStreamPlan(request: ParsedRequest, reply: TextOrToolReply): StreamPlan {
+export function buildStreamPlan(request: ParsedRequest, reply: OutputReply): StreamPlan {
   const deltas: { delta: Record<string, unknown>; finishReason: string | null }[] = [];
 
   if (reply.type === 'tool_calls') {
     deltas.push({ delta: { role: 'assistant', content: null }, finishReason: null });
+    for (const piece of reply.textPieces ?? [])
+      deltas.push({ delta: { content: piece }, finishReason: null });
     reply.calls.forEach((call, index) => {
       const pieces = request.scenario.vendorQuirks
         ? quirkToolCallDeltas(request, call, index)
@@ -40,13 +41,19 @@ export function buildStreamPlan(request: ParsedRequest, reply: TextOrToolReply):
       for (const toolCall of pieces)
         deltas.push({ delta: { tool_calls: [toolCall] }, finishReason: null });
     });
-    deltas.push({ delta: {}, finishReason: 'tool_calls' });
+    deltas.push({ delta: {}, finishReason: reply.finishReason ?? 'tool_calls' });
   } else {
-    deltas.push({ delta: { role: 'assistant', content: '' }, finishReason: null });
+    const refused = reply.type === 'text' && reply.refusal === true;
+    const opening = refused ? { content: null, refusal: '' } : { content: '' };
+    deltas.push({ delta: { role: 'assistant', ...opening }, finishReason: null });
     const pieces = splitText(reply.text, reply.chunkSize);
     const sent = reply.type === 'stream_cut' ? pieces.slice(0, reply.chunksBeforeCut) : pieces;
-    for (const piece of sent) deltas.push({ delta: { content: piece }, finishReason: null });
-    if (reply.type === 'text') deltas.push({ delta: {}, finishReason: 'stop' });
+    for (const piece of sent) {
+      deltas.push({ delta: refused ? { refusal: piece } : { content: piece }, finishReason: null });
+    }
+    if (reply.type === 'text') {
+      deltas.push({ delta: {}, finishReason: reply.finishReason ?? 'stop' });
+    }
   }
 
   const chunks = deltas.map(({ delta, finishReason }) =>
@@ -65,19 +72,27 @@ export function buildStreamPlan(request: ParsedRequest, reply: TextOrToolReply):
 
 export function buildCompletion(
   request: ParsedRequest,
-  reply: Extract<Reply, { type: 'text' | 'tool_calls' }>,
+  reply: Exclude<OutputReply, { type: 'stream_cut' }>,
 ): Chunk {
   const message =
     reply.type === 'text'
-      ? { role: 'assistant', content: reply.text }
+      ? {
+          role: 'assistant',
+          content: reply.refusal ? null : reply.text,
+          refusal: reply.refusal ? reply.text : null,
+        }
       : {
           role: 'assistant',
-          content: null,
-          tool_calls: reply.calls.map((call, index) => ({
-            id: toolCallId(request, index),
-            type: 'function',
-            function: { name: call.name, arguments: call.arguments },
-          })),
+          content: reply.textPieces?.join('') ?? null,
+          refusal: null,
+          // 输出长度上限小到一个调用都放不下时，不带 tool_calls
+          ...(reply.calls.length > 0 && {
+            tool_calls: reply.calls.map((call, index) => ({
+              id: toolCallId(request, index),
+              type: 'function',
+              function: { name: call.name, arguments: call.arguments },
+            })),
+          }),
         };
   return {
     id: completionId(request),
@@ -89,7 +104,7 @@ export function buildCompletion(
         index: 0,
         message,
         logprobs: null,
-        finish_reason: reply.type === 'text' ? 'stop' : 'tool_calls',
+        finish_reason: reply.finishReason ?? (reply.type === 'text' ? 'stop' : 'tool_calls'),
       },
     ],
     usage: usageOf(request, reply),
@@ -150,11 +165,8 @@ function baseChunk(request: ParsedRequest, choices: unknown[]): Chunk {
   };
 }
 
-function usageOf(request: ParsedRequest, reply: TextOrToolReply): Chunk {
-  const completion =
-    reply.type === 'tool_calls'
-      ? reply.calls.reduce((sum, call) => sum + (call.name?.length ?? 0) + call.arguments.length, 0)
-      : Array.from(reply.text).length;
+function usageOf(request: ParsedRequest, reply: OutputReply): Chunk {
+  const completion = outputLength(reply);
   return {
     prompt_tokens: request.promptCharacters,
     completion_tokens: completion,

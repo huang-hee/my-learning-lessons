@@ -10,12 +10,18 @@ import {
   type ServerMessage,
 } from '../../../realtime-gateway/node/src/protocol.ts';
 import { newTicket } from '../../../realtime-gateway/node/src/tickets.ts';
+import { requestUrl } from './request.ts';
 
 const MAX_CLIENT_FRAME_BYTES = 64 * 1024;
 const MAX_UPSTREAM_FRAME_BYTES = 1024 * 1024;
 const MAX_SUBSCRIPTIONS = 32;
 const MAX_CONNECTIONS = 512;
 const MAX_TICKETS = 4096;
+const MAX_SUBJECT_CONNECTIONS = 32;
+const MAX_SUBJECT_TICKETS = 64;
+/** 没有到期时间的凭据也按这个间隔重新换票，撤销后最多再保留这么久。 */
+const MAX_CONNECTION_MS = 15 * 60_000;
+const CREDENTIAL_EXPIRED = 4401;
 const TICKET_TTL_MS = 30_000;
 const UPSTREAM_TIMEOUT_MS = 5_000;
 const SESSION_NOTIFICATION_GRACE_MS = 150;
@@ -39,6 +45,7 @@ interface RealtimeOptions {
     runId: string,
   ): { question?: string } | null;
   ticketTtlMs?: number;
+  maxConnectionMs?: number;
   maxBufferedBytes?: number;
   slowClientTimeoutMs?: number;
 }
@@ -62,6 +69,29 @@ interface TicketEntry {
   context: Stage12RequestContext;
   origin: string | undefined;
   expiresAt: number;
+}
+
+function credentialExpiry(context: Stage12RequestContext): number {
+  return context.credentialExpiresAt === undefined ? Infinity : context.credentialExpiresAt * 1000;
+}
+
+/** 一个租户最多占一半名额，一个用户另有更低的上限。 */
+function checkShare(
+  holders: Iterable<{ readonly context: Stage12RequestContext }>,
+  { tenantId, subjectId }: Stage12RequestContext,
+  total: number,
+  perSubject: number,
+): void {
+  let tenant = 0;
+  let subject = 0;
+  for (const { context } of holders) {
+    if (context.tenantId !== tenantId) continue;
+    tenant += 1;
+    if (context.subjectId === subjectId) subject += 1;
+  }
+  if (subject >= perSubject || tenant >= total / 2) {
+    throw new RealtimeError(429, 'rate_limited', '实时连接数已达上限，请关闭不用的页面', true);
+  }
 }
 
 function requestIdOf(request: IncomingMessage): string | undefined {
@@ -103,8 +133,7 @@ export function createRealtimeBridge(options: RealtimeOptions) {
 
   function sweepTickets(now: number): void {
     for (const [hash, entry] of tickets) {
-      if (entry.expiresAt > now) break;
-      tickets.delete(hash);
+      if (entry.expiresAt <= now) tickets.delete(hash);
     }
   }
 
@@ -131,12 +160,16 @@ export function createRealtimeBridge(options: RealtimeOptions) {
         throw new RealtimeError(403, 'forbidden', '缺少实时读取权限');
       }
       const now = Date.now();
+      if (credentialExpiry(context) <= now) {
+        throw new RealtimeError(401, 'unauthorized', '访问令牌已过期');
+      }
       sweepTickets(now);
       if (closing || tickets.size >= MAX_TICKETS) {
         throw new RealtimeError(503, 'upstream_unavailable', '实时服务暂不可用', true);
       }
+      checkShare(tickets.values(), context, MAX_TICKETS, MAX_SUBJECT_TICKETS);
       const ticket = newTicket();
-      const expiresAt = now + ticketTtlMs;
+      const expiresAt = Math.min(now + ticketTtlMs, credentialExpiry(context));
       tickets.set(sha256(ticket), {
         context: { ...context, scopes: [...context.scopes] },
         origin,
@@ -150,8 +183,8 @@ export function createRealtimeBridge(options: RealtimeOptions) {
     socket.on('error', () => socket.destroy());
     let requestId: string | undefined;
     try {
-      const url = new URL(request.url ?? '/', 'http://bff');
-      if (url.pathname !== '/v1/ws') {
+      const url = requestUrl(request);
+      if (url?.pathname !== '/v1/ws') {
         throw new RealtimeError(404, 'not_found', '接口不存在');
       }
       if (!options.verifyInternal(request)) {
@@ -177,6 +210,7 @@ export function createRealtimeBridge(options: RealtimeOptions) {
       if (entry.origin !== origin) {
         throw new RealtimeError(403, 'forbidden', '握手来源与换票来源不同');
       }
+      checkShare(peers, entry.context, MAX_CONNECTIONS, MAX_SUBJECT_CONNECTIONS);
 
       // ws 完成握手校验后同步回调。检查票据与删除之间没有异步步骤。
       server.handleUpgrade(request, socket, head, (ws) => {
@@ -235,8 +269,10 @@ interface Subscription {
 }
 
 class BridgePeer {
+  readonly context: Stage12RequestContext;
   readonly #browser: WebSocket;
-  readonly #context: Stage12RequestContext;
+  readonly #expiresAt: number;
+  readonly #expiryTimer: NodeJS.Timeout;
   readonly #options: RealtimeOptions;
   readonly #aborted = new AbortController();
   readonly #subscriptions = new Map<string, Subscription>();
@@ -257,8 +293,14 @@ class BridgePeer {
     onClose: () => void,
   ) {
     this.#browser = browser;
-    this.#context = context;
+    this.context = context;
     this.#options = options;
+    const now = Date.now();
+    this.#expiresAt = Math.min(
+      credentialExpiry(context),
+      now + (options.maxConnectionMs ?? MAX_CONNECTION_MS),
+    );
+    this.#expiryTimer = setTimeout(() => this.#expire(), this.#expiresAt - now).unref();
     this.#maxBufferedBytes = options.maxBufferedBytes ?? 256 * 1024;
     browser.on('message', (data, binary) =>
       this.#handleClient((data as Buffer).toString('utf8'), binary),
@@ -285,6 +327,7 @@ class BridgePeer {
   }
 
   sessionStored(topic: string, runId: string): void {
+    if (this.#aborted.signal.aborted || this.#expired()) return;
     for (const subscription of this.#subscriptions.values()) {
       if (subscription.message.topicText !== topic) continue;
       if (subscription.upstreamTopic === null) this.#resolve(subscription);
@@ -313,15 +356,27 @@ class BridgePeer {
     this.#closeTimer = setTimeout(() => this.#browser.terminate(), CLOSE_TIMEOUT_MS).unref();
   }
 
+  // 计时器可能因事件循环繁忙而晚到，收发内容前再核对一次。
+  #expired(): boolean {
+    if (Date.now() < this.#expiresAt) return false;
+    this.#expire();
+    return true;
+  }
+
+  #expire(): void {
+    this.close(CREDENTIAL_EXPIRED, 'credential expired');
+  }
+
   #dispose(): void {
     this.#aborted.abort();
+    clearTimeout(this.#expiryTimer);
     clearTimeout(this.#slowTimer);
     for (const subscription of this.#subscriptions.values()) this.#forget(subscription);
     this.#upstream?.terminate();
   }
 
   #handleClient(text: string, binary: boolean): void {
-    if (this.#aborted.signal.aborted) return;
+    if (this.#aborted.signal.aborted || this.#expired()) return;
     if (binary) {
       this.#send({ type: 'error', code: 'invalid_message', message: '只接受文本帧' });
       return;
@@ -392,7 +447,7 @@ class BridgePeer {
     } = subscription.message;
     let topic;
     try {
-      topic = this.#options.resolveTopic(this.#context, `${kind}:${resourceId}`);
+      topic = this.#options.resolveTopic(this.context, `${kind}:${resourceId}`);
     } catch {
       this.#forget(subscription);
       this.#send({
@@ -505,7 +560,7 @@ class BridgePeer {
   }
 
   #handleUpstream(text: string, binary: boolean): void {
-    if (this.#aborted.signal.aborted) return;
+    if (this.#aborted.signal.aborted || this.#expired()) return;
     let frame: ServerMessage;
     try {
       if (binary) throw new Error('Unexpected binary data');
@@ -653,11 +708,7 @@ class BridgePeer {
       let run: { question?: string } | null = null;
       try {
         if (entry.frame.event === 'run.created' && typeof runId === 'string') {
-          run = this.#options.resolveSessionRun(
-            this.#context,
-            subscription.message.topic.id,
-            runId,
-          );
+          run = this.#options.resolveSessionRun(this.context, subscription.message.topic.id, runId);
         }
       } catch {
         // 存储暂时不可读，沿用等待提交的处理方式。

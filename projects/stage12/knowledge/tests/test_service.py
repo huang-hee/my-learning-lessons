@@ -3,7 +3,7 @@ import json
 import sqlite3
 import threading
 import unittest
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime
@@ -14,9 +14,11 @@ from typing import Any
 from unittest.mock import patch
 
 from ingestion import MAX_CHUNK_LENGTH, chunk_ranges
+from models import Chunk, Scope
 from plans import MAX_AGENT_INPUT, SCENARIO_PREFIX, validate_note_arguments
+from retrieval import RetrievalOutcome, retrieve_with_diagnostics
 from server import MAX_BODY_BYTES, KnowledgeServer
-from store import KnowledgeStore
+from store import MAX_SEARCH_ATTEMPTS, KnowledgeStore
 from validation import KnowledgeError
 
 PREFIX = "/v1/knowledge"
@@ -27,6 +29,7 @@ WORKSPACE = "workspace_a"
 TITLE = "差旅管理办法"
 TEXT = "前言🙂 保留原样\r\n\r\n  第 4.2 条 上海住宿每晚上限 650 元。超出部分须补充说明。\r\n"
 QUESTION = "上海住宿每晚上限是多少？"
+SLOW_SCOPE = Scope("company_a", "employee_a", WORKSPACE)
 DEFAULT_CONTEXT = {
     "requestId": "request_1",
     "tenantId": "company_a",
@@ -158,6 +161,64 @@ class ServiceTest(unittest.TestCase):
         current = self.request("GET", f"{DOCUMENTS}?workspaceId={WORKSPACE}")["documents"]
         self.assertEqual(len(current), 1)
         self.assertEqual([item["version"] for item in current[0]["versions"]], list(range(1, 8)))
+
+    def test_slow_search_of_one_tenant_does_not_block_another_tenant(self) -> None:
+        neighbor = {"tenantId": "company_b"}
+        import_body: dict[str, object] = {"workspaceId": WORKSPACE, "title": TITLE, "text": TEXT}
+        slow_question = "上海住宿每晚的上限是多少？"
+        self.publish()
+        self.request("POST", DOCUMENTS, import_body, context=neighbor, expected=201)
+        scanning, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def scan(question: str, chunks: Sequence[Chunk]) -> RetrievalOutcome:
+            if question == slow_question:
+                scanning.set()
+                release.wait(10)
+            return retrieve_with_diagnostics(question, chunks)
+
+        with patch("store.retrieve_with_diagnostics", scan), ThreadPoolExecutor(1) as executor:
+            slow = executor.submit(self.server.store.search, SLOW_SCOPE, slow_question)
+            try:
+                self.assertTrue(scanning.wait(3))
+                # request 的 3 秒超时短于 SQLite 等写锁的 5 秒，检索占着写锁时这里会超时。
+                search_body: dict[str, object] = {"workspaceId": WORKSPACE, "question": QUESTION}
+                answer = self.request("POST", SEARCH, search_body, context=neighbor)
+                self.assertEqual(answer["status"], "answered")
+                updated = {**import_body, "text": TEXT.replace("650", "700")}
+                self.request("POST", DOCUMENTS, updated, context=neighbor, expected=201)
+                self.assertFalse(slow.done())
+            finally:
+                release.set()
+            self.assertEqual(slow.result(5)["status"], "answered")
+
+    def test_answer_is_recomputed_when_the_cited_version_changes_during_the_scan(self) -> None:
+        self.publish()
+        amounts = iter(range(701, 800))
+
+        def publish_during(scans: int) -> Any:
+            remaining = iter(range(scans))
+
+            def scan(question: str, chunks: Sequence[Chunk]) -> RetrievalOutcome:
+                outcome = retrieve_with_diagnostics(question, chunks)
+                if next(remaining, None) is not None:
+                    self.publish(TEXT.replace("650", str(next(amounts))))
+                return outcome
+
+            return patch("store.retrieve_with_diagnostics", scan)
+
+        with publish_during(1):
+            answer = self.search()
+        self.assertIn("701 元", answer["answer"])
+        self.assertEqual(answer["citations"][0]["version"], 2)
+
+        with publish_during(MAX_SEARCH_ATTEMPTS):
+            failure = self.request(
+                "POST", SEARCH, {"workspaceId": WORKSPACE, "question": QUESTION}, expected=503
+            )
+        self.assertTrue(failure["error"]["retryable"])
+        with closing(sqlite3.connect(self.db_path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM answers").fetchone(), (1,))
 
     def test_mid_ingestion_sqlite_failure_keeps_current_version(self) -> None:
         first = self.publish()

@@ -97,6 +97,8 @@ export function projectTimeline(log: RunLog, _through = log.cursor): Timeline {
   };
   const messages = new Map<string, Message>();
   for (const event of view.events) {
+    // 终态不可逆，迟到的事件不再改变结论。
+    if (['completed', 'failed', 'cancelled'].includes(view.status)) break;
     updateMessage(messages, event, log.sampleSources);
     updateRun(view, event);
   }

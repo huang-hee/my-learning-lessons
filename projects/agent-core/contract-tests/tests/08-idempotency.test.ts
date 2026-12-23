@@ -123,6 +123,9 @@ describe('第 8 步 幂等', () => {
   it.each([
     ['为空', ''],
     ['超过 255 个字符', 'k'.repeat(256)],
+    ['含空格', 'a b'],
+    ['含制表符', 'a\tb'],
+    ['含非 ASCII 字符', 'caf\u00e9'],
   ])(
     'Idempotency-Key 不合法（%s）返回 400 invalid_request，details.fields 指出 Idempotency-Key',
     async (_, key) => {

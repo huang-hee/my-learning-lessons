@@ -2,9 +2,11 @@
 lesson: '10.7'
 language: go
 goals:
-  - 写出稳定的表驱动测试并运行 benchmark
-  - 用可重复的汇总结果定位热点
-  - 生成并校验 pprof CPU profile
+  - 写出表驱动测试和子测试，读懂失败输出，用 `-run`、`-v`、`-count=1` 只跑想看的那条
+  - 用接口和 `httptest` 换掉数据库、时间和网络，说清什么时候用 `NewRecorder`、什么时候用 `NewServer`
+  - 写出次数跟着 `b.N` 走的基准测试，用 `benchstat` 判断前后差别是不是真的
+  - 采集 CPU、堆、goroutine、锁的 profile，说清 `flat` 和 `cum`，从火焰图定位到该改的那一行
+  - 从一个真的慢函数出发，先测量再修改，用数据证明改快了而且没改错
 prerequisites:
   - '10.1'
   - '10.4'
@@ -13,100 +15,811 @@ prerequisites:
 
 ## 为什么需要
 
-功能测试告诉你结果是否正确，benchmark 和 profile 帮你判断时间花在哪里。性能分析要先有稳定的输入和可重复的指标，再用 profile 找候选热点，不能凭一次墙上时钟猜结论。
+Agent 会把工具的输出交给模型、写进日志。输出里可能夹着密钥和手机号，所以中间有一个 `Redact` 函数负责遮住它们。它上线后一直正常，直到有人让 Agent 去读一份几千行的日志。在仓库根目录执行：
+
+```bash
+cd lessons/stage-10/10-7-testing-pprof/starter
+go run ./cmd/demo
+```
+
+```text title="运行输出（数字取决于机器）"
+第 1 幕　脱敏结果
+export API_KEY=[密钥]
+联系人 138****5678，单号 202511110001
+open task-list-overview
+
+第 2 幕　行数每次翻倍，耗时涨几倍（数字取决于机器）
+ 1000 行　   10.96ms
+ 2000 行　   35.31ms　是上一行的 3.2 倍
+ 4000 行　  131.29ms　是上一行的 3.7 倍
+ 8000 行　  443.28ms　是上一行的 3.4 倍
+```
+
+结果是对的，速度有问题：行数翻倍，时间涨到三倍多。改之前要先回答两个问题。
+
+- **改完还对不对？** 靠测试。没有测试就不敢动它，漏掉一个密钥比慢更严重。
+- **慢在哪一行？** 靠性能分析。凭感觉改，常常改了一处不花时间的代码。
+
+Go 把这两件事都放进了自带的工具链，不用装测试框架，也不用另找分析器：
+
+| 你用过的 | Go 里 |
+| --- | --- |
+| Vitest、pytest、JUnit | `go test` 和标准库 `testing` |
+| `test.each`、`parametrize`、`@ParameterizedTest` | 一个切片加一个循环 |
+| `vi.mock`、Mockito | 不需要框架，接口加几行结构体 |
+| `beforeEach`、夹具 | 普通函数加 `t.Cleanup` |
+| Vitest 的 `bench`、Rust 的 Criterion | `func BenchmarkXxx` |
+| DevTools、`cProfile` | `pprof` |
+
+这节课给 `Redact` 补上测试，再把它从 60 毫秒修到 4 毫秒。10.8 的任务执行器会用同样的办法测并发代码。
 
 ## 原理
 
-Go 的表驱动测试把输入、期望值和边界放在同一张表里。`BenchmarkXxx` 由 `go test -bench` 控制重复次数，测试代码不要把某台机器的绝对耗时写成断言。`runtime/pprof` 生成的 CPU profile 是 gzip 数据，保存后可以用 `go tool pprof` 读取。
+这一节的例子都在 `examples` 目录里，有几个会故意失败。回到仓库根目录，再进去：
 
-![Go 测试与性能分析从行为测试开始，经过 benchmark 和结果汇总，最后生成 profile 交给 pprof 分析。](./assets/testing-pprof-loop.png)
+```bash
+cd lessons/stage-10/10-7-testing-pprof/examples
+```
+
+### 表驱动测试：一张表，一个循环
+
+10.1 写过 `func TestXxx(t *testing.T)`。要测的情况多了，Go 的习惯是把输入和期望值放进一个结构体切片，循环着跑。下面这个函数把标题截到指定的字数：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/clip/clip.go" region="clip"
+```
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/clip/clip_test.go" region="table"
+```
+
+```text title="go test ./clip 的输出"
+--- FAIL: TestClip (0.00s)
+    --- FAIL: TestClip/比上限短 (0.00s)
+        clip_test.go:22: Clip("报销", 5) = "报\xe9\x94…"，期望 "报销"
+    --- FAIL: TestClip/中文按字数算 (0.00s)
+        clip_test.go:22: Clip("差旅报销标准", 4) = "差\xe6…"，期望 "差旅报销…"
+FAIL
+```
+
+`len` 数的是字节，两个汉字就有 6 个字节，这是 10.1 讲过的坑。这张表把它抓住了。
+
+- `[]struct{ … }{ … }` 是没有名字的结构体切片，每行一种情况。加一种情况就是加一行，不用复制整段测试。
+- `t.Run(名字, 函数)` 启动一个**子测试**。每个子测试单独计通过和失败，第一行失败了，后面的照样跑。
+- Go 没有 `expect(…).toBe(…)`。标准做法是 `if got != want`，再自己写出输入、实际值和期望值。`%q` 会把看不见的字符也显示出来，比 `%s` 适合放在失败信息里。
+
+报告失败有两种方法：
+
+| 方法 | 做什么 | 什么时候用 |
+| --- | --- | --- |
+| `t.Errorf` | 记下失败，继续往下跑 | 一般的比较，一次看到所有不对的地方 |
+| `t.Fatalf` | 记下失败，马上结束这个测试 | 后面的代码依赖它，比如打开文件失败 |
+
+`t.Fatalf` 只能在测试自己的 goroutine 里调用。它靠退出当前 goroutine 来结束测试，在你用 `go` 启动的 goroutine 里调用，停下的是那个 goroutine，测试还在继续。子 goroutine 里用 `t.Errorf`，或者把错误通过 channel 送回来。
+
+只跑其中一部分：
+
+```bash
+go test -run 'TestClip/中文' -v ./clipfixed
+```
+
+```text title="运行输出（节选）"
+=== RUN   TestClip
+=== RUN   TestClip/中文按字数算
+--- PASS: TestClip (0.00s)
+    --- PASS: TestClip/中文按字数算 (0.00s)
+PASS
+```
+
+`-run` 后面是正则表达式，用 `/` 分开外层和子测试的名字。名字里的空格会变成下划线，写 `-run` 时要注意。`-v` 显示通过的测试和 `t.Log` 的内容，平时只显示失败的。
+
+代码没有变化时，`go test ./clipfixed` 第二次会显示 `(cached)`，直接用上次的结果。想强制重跑，加 `-count=1`。
+
+### 辅助函数、清理和临时目录
+
+把重复的判断提成函数，失败的位置就不对了。两个函数只差一行 `t.Helper()`：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/helpers/helpers_test.go" region="helper"
+```
+
+```text title="go test ./helpers 的输出（节选）"
+--- FAIL: TestLineNumbers (0.00s)
+    helpers_test.go:12: 得到 2，期望 3
+    helpers_test.go:25: 得到 2，期望 3
+```
+
+第 12 行在辅助函数里面，看不出是哪次调用失败了。第 25 行是测试里调用 `equal` 的那一行。`t.Helper()` 的意思是「我是辅助函数，报告位置时跳过我」。
+
+Go 没有 `beforeEach`。准备工作写成普通函数，收尾用 `t.Cleanup` 登记在同一个地方：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/helpers/helpers_test.go" region="cleanup"
+```
+
+```text title="go test -v -run Cleanup ./helpers 的输出（节选）"
+    helpers_test.go:53: 测试正文结束
+    helpers_test.go:49: 后登记的先执行
+    helpers_test.go:39: 关闭 run.log
+```
+
+- `t.Cleanup` 登记的函数在测试结束后执行，后登记的先执行，和 `defer` 的顺序一样。区别是 `defer` 在 `openLog` 返回时就执行了，文件交到测试手里已经关了。它相当于 pytest 夹具里 `yield` 后面的部分。
+- `t.TempDir()` 给一个空目录，测试结束自动删除，每次调用都是新的。
+- 要改环境变量用 `t.Setenv`，它会在结束时还原。
+
+### 并行的子测试什么时候开始跑
+
+默认所有测试一个接一个。在子测试里调用 `t.Parallel()`，它们就能同时跑。下面三个子测试各睡 300 毫秒：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/parallel/parallel_test.go" region="parallel"
+```
+
+```text title="go test -v ./parallel 的输出（节选，a、b、c 的先后每次不同）"
+    parallel_test.go:15: 0s defer 执行，外层函数返回
+    parallel_test.go:19: 0s 开始
+    parallel_test.go:19: 0s 开始
+    parallel_test.go:19: 0s 开始
+    parallel_test.go:21: 300ms 结束
+    parallel_test.go:21: 300ms 结束
+    parallel_test.go:21: 300ms 结束
+    parallel_test.go:14: 300ms Cleanup 执行
+```
+
+总共 300 毫秒，不是 900。但先看第一行：外层函数的 `defer` 比所有子测试都早。
+
+<Figure name="stage-10/10-7-testing-pprof/parallel-subtests" caption="图 1　t.Parallel 的子测试先暂停，等外层函数返回后再一起继续" alt="横向是时间。外层函数 TestParallel 先登记 a、b、c 三个子测试，每个子测试调用 t.Parallel 后进入 PAUSE 状态。外层函数返回后，三个子测试同时进入 CONT 状态，各跑 300 毫秒。它们都结束之后，外层的 Cleanup 才执行，测试结束。" />
+
+`t.Parallel()` 让子测试停在那一行，等外层函数返回后再一起继续。所以外层写 `defer server.Close()`，子测试开始时服务器已经关了。换成 `t.Cleanup(server.Close)` 就没有这个问题。
+
+能同时跑的前提是互不影响。用到同一个文件、同一个包级变量的测试不要并行。`t.Setenv` 改的是整个进程的环境变量，和 `t.Parallel` 用在一起会直接 panic。
+
+循环变量在这里是安全的：`go.mod` 写 `go 1.22` 或更高时，每一轮都是新变量。读老代码会看到 `tt := tt` 这一行，是以前用来避免所有子测试都拿到最后一个值的。
+
+### 替身：靠接口，不靠打桩框架
+
+`vi.mock` 能把一个模块整个换掉，因为 JavaScript 的导入在运行时可以替换。Go 编译完，函数调用就定死了，换不掉。可以替换的地方要在写代码时留好，通常是一个小接口，或者一个函数类型的字段：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/fakes/quota.go" region="quota"
+```
+
+发通知是外部服务，换成接口 `Notifier`。当前时间是另一种外部依赖，换成函数字段 `Now`。测试里各给一个几行的替身：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/fakes/quota_test.go" region="fake"
+```
+
+把 `now` 往后拨两分钟就过了零点，不用等，也不会因为半夜跑测试而失败。`fakeNotifier` 记下收到的消息，测试最后检查它，这比「断言某个方法被调用过」更接近真正关心的事。
+
+接口方法很多时，手写替身才麻烦。10.2 说过接口由使用方定义、越小越好，这里又多了一个理由。时间相关的并发代码从 Go 1.25 起还可以用标准库的 `testing/synctest`，它让一组 goroutine 用假的时钟运行。
+
+### httptest：测接口和测客户端是两件事
+
+测自己写的处理函数，不需要真的监听端口。`httptest.NewRecorder` 是一个假的 `ResponseWriter`，把写进去的状态码、响应头、正文都记下来：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/httpx/title_test.go" region="recorder"
+```
+
+反过来，代码要去请求别人的服务时，用 `httptest.NewServer` 开一个真的服务器来扮演对方。它监听本机的随机端口，地址是 `server.URL`：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/httpx/title_test.go" region="newserver"
+```
+
+对方 5 秒才回答，客户端只等 50 毫秒，测试 50 毫秒就结束了。这里还顺带检查了 10.5 的内容：`FetchTitle` 有没有把 `ctx` 传进请求。没有传，测试就会等满 5 秒然后失败。
+
+<Figure name="stage-10/10-7-testing-pprof/httptest-paths" caption="图 2　NewRecorder 是一次函数调用；NewServer 有真的连接，超时和断开也是真的" alt="上半部分：测试用 NewRequest 造一个请求，直接调用处理函数的 ServeHTTP，响应写进 rec，里面有 Code、Header、Body，没有端口和连接。下半部分：测试调用被测的客户端函数，请求经过 server.URL 对应的 TCP 连接到达处理函数，处理函数扮演别人的服务，响应、超时、断开都沿着真实的连接返回。" />
+
+测 10.6 的 SSE 接口也要用 `NewServer`。`NewRecorder` 要等处理函数返回才能看结果，看不出第一条事件是立刻到的还是最后一起到的。
+
+### 覆盖率和竞态检测各能说明什么
+
+把 `Clip` 改成按 `[]rune` 截，刚才的表就全过了。加上 `-cover` 再跑：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/clipfixed/clip.go" region="clip"
+```
+
+```text title="go test -cover ./clipfixed 的输出（节选）"
+ok  	lesson/examples/clipfixed	0.278s	coverage: 100.0% of statements
+```
+
+100% 的意思是每一行都**执行过**，不是每种情况都**检查过**。下一小节会在这个 100% 里找出一个崩溃。覆盖率适合反过来用：看哪些行一次都没跑到。
+
+```bash
+go test -coverprofile cover.out ./clipfixed
+go tool cover -html cover.out
+```
+
+第二条命令在浏览器里打开源码，绿色执行过，红色没有。看完把 `cover.out` 删掉。
+
+另一个开关是 10.2 用过的 `-race`。这个函数用很多 goroutine 数任务，忘了加锁：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/racy/counter.go" region="counter"
+```
+
+```bash
+go test ./racy
+go test -race ./racy
+```
+
+第一条多半通过，因为只有两个任务，很难正好撞上。第二条给出两处读写的位置，最后判为失败：
+
+```text title="go test -race ./racy 的输出（节选）"
+WARNING: DATA RACE
+Read at 0x00c000114178 by goroutine 8:
+  lesson/examples/racy.CountTasks.func1()
+      …/examples/racy/counter.go:15 +0x68
+--- FAIL: TestCountTasks (0.00s)
+    testing.go:1867: race detected during execution of test
+```
+
+断言都通过了，测试还是失败。竞态检测不看结果，看的是两次访问之间有没有同步。它会让程序慢好几倍，所以一般在持续集成里开，不在线上开。
+
+### 模糊测试：让机器去想边界
+
+表里的情况是人想出来的，人没想到的就没有。**模糊测试**反过来：你写一条对任何输入都成立的规则，由 `go test` 不停地变出新输入去试。[8.16](/stage-8/8-16-testing-benchmarks/) 用很多组输入检查同一条属性，也是这个思路。Go 的多了一步：观察新输入有没有走到新的代码分支，有就在它的基础上接着变。
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/clipfixed/clip_test.go" region="fuzz"
+```
+
+规则是「截完不超过 `limit` 个字，省略号另算」。`f.Add` 给两个起点。`-fuzz` 会一直跑，所以加上时限：
+
+```bash
+go test -run '^$' -fuzz FuzzClip -fuzztime 20s ./clipfixed
+```
+
+```text title="运行输出（节选）"
+--- FAIL: FuzzClip (0.04s)
+    --- FAIL: FuzzClip (0.00s)
+        testing.go:2078: panic: runtime error: slice bounds out of range [:-12]
+
+    Failing input written to testdata/fuzz/FuzzClip/6ee9073e15449216
+    To re-run:
+    go test -run=FuzzClip/6ee9073e15449216
+```
+
+不到一秒就试出了 `limit` 是负数的情况，覆盖率 100% 的函数在这里崩溃。出问题的输入存成了文件，内容就是两个参数。以后普通的 `go test` 也会跑它，相当于自动加了一条回归测试。真实项目里把它提交进仓库；这里只是演示，看完删掉 `clipfixed/testdata` 目录。
+
+适合模糊测试的是解析、编码、截断这类函数：输入随便给，规则一句话说得清，比如「解码再编码要和原来一样」「不能 panic」。
+
+### 基准测试：b.N 由框架决定
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/bench/bench_test.go" region="concat"
+```
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/bench/bench_test.go" region="bench"
+```
+
+`go test` 平时不跑基准测试，要用 `-bench` 加一个正则指定。`-benchmem` 让它同时报告内存分配：
+
+```text title="go test -bench Join -benchmem ./bench 的输出（节选，数字取决于机器）"
+BenchmarkJoin/concat-18    	     501	   2203926 ns/op	16395047 B/op	    1001 allocs/op
+BenchmarkJoin/build-18     	   57428	     19955 ns/op	  154337 B/op	      18 allocs/op
+```
+
+| 列 | 意思 |
+| --- | --- |
+| `-18` | 同时能用几个 CPU 核心 |
+| `501` | 最后一轮的 `b.N`，循环了多少次 |
+| `ns/op` | 平均每次多少纳秒 |
+| `B/op`、`allocs/op` | 平均每次分配多少字节、多少次 |
+
+`b.N` 不是你定的。框架先用 1 试一次，再逐步加大，直到一轮跑满大约 1 秒，用总时间除以 `b.N`。所以被测的代码一定要放在 `for range b.N` 里。漏了循环，总时间照样被除以 `b.N`，会得到一个小得离谱的数字。
+
+这里 1000 行，`+=` 分配了 16 MB。字符串不可变，每次 `+=` 都要新开一块内存，把前面所有内容复制过去，总量随行数的平方增长。`strings.Builder` 一直往同一块内存后面写，不够了才成倍扩大。JavaScript 引擎会把 `+=` 先记成一棵树，用到时才真正拼接，所以前端很少碰到这个问题；Java 的 `String` 和 Go 一样。
+
+微小的函数还有一个陷阱：结果没人用，编译器可能把计算整个删掉。
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/bench/bench_test.go" region="dead"
+```
+
+```text title="go test -bench Hash ./bench 的输出（节选，数字取决于机器）"
+BenchmarkHashDropped-18    	1000000000	         0.2355 ns/op
+BenchmarkHashKept-18       	1000000000	         0.6397 ns/op
+BenchmarkHashLoop-18       	708040142	         1.693 ns/op
+```
+
+0.24 纳秒大约只有一个时钟周期，做不完一次乘法加取余，第一行量的是空循环。把结果累加后存进包级变量，编译器就不敢删了。
+
+第三行用的是 Go 1.24 加入的写法，框架保证循环体不会被优化掉，循环前的准备工作也不计时：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/bench/loop_test.go" region="loop"
+```
+
+新项目优先用 `b.Loop()`。它要求 `go.mod` 里写 `go 1.24` 或更高，否则 `go vet` 会报错，较新的 Go 连 `go test` 也会因此拒绝运行。本课的练习写的是 `go 1.23`，用 `b.N`。
+
+### 比较两次基准：先看波动，再看差别
+
+同一份代码跑两次，数字也不一样。开着别的程序、CPU 降频都会影响。只跑一次就说「快了 5%」没有意义。官方的 `benchstat` 读入两份多次运行的结果，给出中位数、波动和差别是否可信。练习最后会用到，它的输出长这样：
+
+```text title="benchstat old.txt new.txt 的输出（节选，数字取决于机器）"
+                     │   old.txt    │               new.txt               │
+                     │    sec/op    │   sec/op     vs base                │
+Redact/lines=50-18     330.6µ ± 11%   103.6µ ± 2%  -68.66% (p=0.000 n=10)
+Redact/lines=2000-18   58.176m ± 8%   3.858m ± 2%  -93.37% (p=0.000 n=10)
+```
+
+- `± 11%` 是十次结果的波动范围。差别比波动还小，就当没有差别。
+- `p` 表示：假如其实没有变化，碰巧出现这么大差别的可能性有多大。超过 0.05 时，差别那一列显示 `~`，表示看不出变化。
+- 时间随机器变，`B/op` 和 `allocs/op` 几乎不变。要把性能写成会失败的测试，就断言分配次数，不要断言毫秒数。
+
+### pprof：每隔 10 毫秒看一眼正在执行谁
+
+基准测试说慢了多少，不说慢在哪。`pprof` 的 CPU profile 每秒打断程序约 100 次，每次记下当时的调用栈。一个函数在栈里出现得越多，占的时间就越多。
+
+程序要跑得够久才有样本。10 毫秒采一次，一个 5 毫秒就跑完的程序采到的可能是空表：`Total samples = 0`。放进基准测试里反复跑，正好解决这个问题。
+
+有三种采集办法，得到的文件格式一样：
+
+| 场景 | 怎么采 |
+| --- | --- |
+| 某个函数 | `go test -bench … -cpuprofile cpu.prof` |
+| 一次性的程序 | 代码里调用 `pprof.StartCPUProfile` |
+| 运行中的服务 | 导入 `net/http/pprof`，从 HTTP 下载 |
+
+先看第二种。这个程序里每个函数干几份活是写定的，用来练习读结果：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/hotspot/main.go" region="calls"
+```
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/hotspot/main.go" region="record"
+```
+
+```bash
+go run ./hotspot
+go tool pprof -top cpu.prof
+```
+
+```text title="运行输出（节选，抽样有误差，比例只是接近）"
+Duration: 2.12s, Total samples = 1750ms (82.59%)
+      flat  flat%   sum%        cum   cum%
+    1290ms 73.71% 73.71%     1350ms 77.14%  main.checksum (inline)
+     280ms 16.00% 89.71%      750ms 42.86%  main.parse (inline)
+      90ms  5.14% 94.86%     1750ms   100%  main.handle (inline)
+         0     0%   100%      880ms 50.29%  main.render (inline)
+```
+
+- `flat` 是这个函数自己花的时间，不算它调用的函数。对应 [2.16](/stage-2/2-16-memory-cpu-profiling/) 里 DevTools 的 Self time、[3.15](/stage-3/3-15-profiling/) 里 `cProfile` 的 `tottime`。
+- `cum` 是包括它调用的函数在内的时间。对应 Total time 和 `cumtime`。
+- `-top` 默认按 `flat` 排，加 `-cum` 按 `cum` 排。前者告诉你 CPU 花在哪种活上，后者告诉你是谁引来的。
+
+`render` 的 `flat` 是 0，`cum` 却有一半。它自己不慢，是它让 `checksum` 干了 4 份活。同一份数据画成火焰图更直观：
+
+```bash
+go tool pprof -http=: cpu.prof
+```
+
+它在本机随机端口上打开一个网页，按 Ctrl+C 结束。没有直接看到火焰图时，在 VIEW 菜单里选 Flame Graph。
+
+<Figure name="stage-10/10-7-testing-pprof/flame-graph" caption="图 3　hotspot 的火焰图：handle 一共 10 份活，checksum 分两处占了 7 份" alt="火焰图自上而下三层。第一层 handle 占满整个宽度，cum 是 10 份，flat 是 1 份。第二层左边 parse 宽 5 份，中间 render 宽 4 份，右边空出 1 份是 handle 自己的时间。第三层 parse 下面有宽 3 份的 checksum 和 2 份自己的时间，render 下面是宽 4 份的 checksum，占满 render。checksum 的 flat 合计 7 份。" />
+
+读法是从上往下找宽的块，一直走到下面不再有同样宽的块，那里就是该看的地方。找到函数后，用 `-list` 看它的每一行花了多少：
+
+```text title="go tool pprof -list main.parse cpu.prof 的输出（节选）"
+     280ms      750ms (flat, cum) 42.86% of Total
+         .          .     28:func parse() {
+      40ms       40ms     29:	for i := range uint64(2 * unit) {
+     240ms      240ms     30:		result = result*31 + i
+         .          .     31:	}
+         .      470ms     32:	checksum(3)
+         .          .     33:}
+```
+
+看完把 `cpu.prof` 删掉。
+
+### 不只有 CPU：堆、goroutine 和锁
+
+CPU 不高但接口很慢，说明程序在等，CPU profile 里什么也看不到。`pprof` 还有几种 profile，按症状选：
+
+| 症状 | 看哪种 | 看什么 |
+| --- | --- | --- |
+| CPU 很高 | CPU | `flat`、`cum` 大的函数 |
+| 内存一直涨 | heap，`inuse_space` | 现在还占着的内存是谁分配的 |
+| 垃圾回收很忙 | heap，`alloc_space` | 从启动到现在一共分配了多少 |
+| goroutine 越来越多 | goroutine | 每个 goroutine 停在哪一行 |
+| CPU 不高，延迟很高 | mutex、block | 谁占着锁，谁在等 channel 和锁 |
+
+运行中的服务用 `net/http/pprof`。导入这个包，它就会在默认路由上登记 `/debug/pprof/`。下面的程序有两个毛病，先看代码能不能猜到：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/leak/main.go" region="leak"
+```
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/leak/main.go" region="contention"
+```
+
+运行它，另开一个终端，在同一个目录里取 goroutine 的 profile：
+
+```bash
+go run ./leak
+```
+
+```text title="运行输出"
+50 个请求都已返回，现在有 52 个 goroutine。按 Ctrl+C 退出
+```
+
+```bash
+curl -s "http://127.0.0.1:6060/debug/pprof/goroutine?debug=1"
+```
+
+```text title="运行输出（节选）"
+goroutine profile: total 54
+50 @ 0x104094778 0x1040258a4 0x1040254b8 0x10424335c 0x10409b7b4
+#	0x10424335b	main.ask.func1+0x3b	…/examples/leak/main.go:25
+```
+
+50 个 goroutine 停在同一行：`answers <- "回答"`。请求 10 毫秒就超时返回了，没有人再接收。这是 10.4 讲过的泄漏，给 channel 留 1 个缓冲就好。`debug=1` 让它输出文字，并把停在同一处的合并计数，在线上排查时最先看它。PowerShell 里把 `curl` 写成 `curl.exe`，或者直接用浏览器打开这个地址。
+
+再看锁。`go tool pprof` 可以直接接网址，下载的文件会存一份在你的用户目录下的 `pprof` 目录：
+
+```bash
+go tool pprof -top http://127.0.0.1:6060/debug/pprof/mutex
+```
+
+```text title="运行输出（节选）"
+Type: delay
+      flat  flat%   sum%        cum   cum%
+     2.74s   100%   100%      2.74s   100%  sync.(*Mutex).Unlock
+         0     0%   100%      2.74s   100%  main.main.func2
+         0     0%   100%      2.74s   100%  main.save
+```
+
+50 个请求加起来等了 2.74 秒，全因为 `save` 拿着锁写磁盘。mutex 默认不采集，要像 `main` 里那样先调用 `runtime.SetMutexProfileFraction`；block 对应 `runtime.SetBlockProfileRate`。
+
+这些接口会暴露源码路径，还能让服务长时间忙于采集，不能放在公网端口上。常见做法是像这个例子一样，另开一个只监听 `127.0.0.1` 的端口。
+
+还有一个工具叫 `go tool trace`。profile 是汇总，看不出先后；trace 记录每个 goroutine 什么时候开始、停下、为什么停，画成时间轴，适合查「为什么明明有 8 个核，却没有同时跑起来」。用 `go test -trace trace.out` 采集，`go tool trace trace.out` 打开。这节课用不到，知道有它就行。
 
 ## 动手写
 
-### 第 1 步：写热点和延迟分类的表驱动测试
+回到仓库根目录，把起始代码复制到 `workspace/10.7`：
 
-完成后应通过 **2 / 6** 条判题。
+<Command step={1} title="开始练习" command="pnpm lesson start 10.7" />
 
-```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step1/profiler.go" lines="1-37"
+| 文件 | 内容 |
+| --- | --- |
+| `redact.go` | `Redact`：结果是对的，但是慢。第 3、4 步来改 |
+| `handler.go` | 接收日志的 HTTP 接口，已经写好，不用改 |
+| `redact_test.go` | 你的测试，这节课主要写它 |
+| `cmd/demo/main.go` | 前面看过的演示，不用改 |
+
+规则写在 `Redact` 的注释里：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/starter/redact.go" region="redact"
 ```
 
-### 第 2 步：测量结果并汇总样本
-
-完成后累计通过 **4 / 6** 条判题。
-
-```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step2/profiler.go" lines="1-57"
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/starter/redact.go" region="redact-line"
 ```
 
-### 第 3 步：采集 CPU profile
+判题分两半。一半检查你写的测试：先放在正确的实现上跑，应当全部通过；再依次换上 6 份有错的实现，每一份都要让至少一条测试失败。[2.18](/stage-2/2-18-server-testing/) 的判题也是这样做的。另一半检查你改过的 `Redact`。
 
-完成后累计通过 **6 / 6** 条判题。
+测试文件的第一行是 `package redact_test`，不是 `package redact`。同一个目录里允许多出一个带 `_test` 后缀的包，它和外面的人一样，只能用大写开头的名字。这样测试不依赖内部怎么写，换一种实现也不用改。
 
-```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step3/profiler.go" lines="1-69"
+### 第 1 步：把规则写成一张表
+
+先自己对着注释列一遍：哪些该遮，哪些不该遮，边界在哪里。然后把 `redact_test.go` 里的 `TestRedact` 换成：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step1/redact_test.go" region="test-redact"
 ```
 
-```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step3/cmd/profile/main.go" lines="1-24"
+- 「至少 8 位」要测刚好 8 位和 7 位。只测一个很长的密钥，写成 9 位也发现不了。
+- 不该遮的和该遮的一样重要。`task-list-overview` 里真的有一段 `sk-list-overview`。
+- 换行是文本处理最容易丢的东西，所以有一行专门带着空行和末尾的换行。
+
+```bash
+cd workspace/10.7
+go test
 ```
+
+全部通过，这时还不能放心：通过可能只是因为测得太少。**故意把代码改错**，看测试会不会失败。把 `redact.go` 里的 `{8,}` 改成 `{9,}`，再跑一次：
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestRedact (0.00s)
+    --- FAIL: TestRedact/刚好_8_位，算密钥 (0.00s)
+        redact_test.go:29: Redact("sk-12345678")
+            得到 "sk-12345678"
+            期望 "[密钥]"
+```
+
+改回 `{8,}`。回到仓库根目录运行 `pnpm lesson test 10.7`，11 条要求中应满足 6 条。
+
+### 第 2 步：用替身测 HTTP 接口
+
+`handler.go` 需要一个能保存日志的东西，它只认接口：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/solution/handler.go" region="store"
+```
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/solution/handler.go" region="handler"
+```
+
+在测试文件末尾加一个替身。它记下存了什么，也能按需要假装失败：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step2/redact_test.go" region="fake-store"
+```
+
+再加一个发请求的辅助函数：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step2/redact_test.go" region="post"
+```
+
+`redact.Store` 是接口，`*fakeStore` 有 `Save` 方法，所以能传进去。最后是两个测试：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step2/redact_test.go" region="test-handler"
+```
+
+导入改成：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step2/redact_test.go" lines="3-12"
+```
+
+- 只看状态码和响应不够。响应是脱敏的，存进去的是原文，这种错误只有检查 `store.saved` 才能发现。
+- 「磁盘满了」在真实环境里很难制造，替身里就是一个字段。
+- `post` 里有 `t.Helper()`，以后往里面加断言时，行号会指向调用它的测试。
+
+`go test` 应当通过，其中一行 `保存日志 run-1 失败：磁盘满了` 是接口自己打的日志。用第 1 步的办法试一次：把 `handler.go` 里 `Save` 的最后一个参数 `text` 改成 `string(body)`，确认测试失败，再改回来。判题应满足 8 条。
+
+### 第 3 步：先量，再改，再量
+
+在测试文件末尾加上基准测试。分成短日志和长日志两种，因为它们慢的原因不同：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step3/redact_test.go" region="bench"
+```
+
+导入再加上 `fmt`。`b.SetBytes` 告诉框架每轮处理多少字节，结果里就会多一列 `MB/s`。`b.ResetTimer` 把前面准备文本的时间去掉。在练习目录运行：
+
+```bash
+go test -run '^$' -bench Redact
+```
+
+`-run '^$'` 匹配不到任何测试，意思是只跑基准。
+
+```text title="运行输出（节选，数字取决于机器）"
+BenchmarkRedact/lines=50-18         	    3724	    323822 ns/op	  15.44 MB/s	  716227 B/op	    4278 allocs/op
+BenchmarkRedact/lines=2000-18       	      22	  61792220 ns/op	   3.24 MB/s	397446887 B/op	  169316 allocs/op
+```
+
+先把改之前的结果存一份，最后要用它对比。`-count 10` 是每个基准跑十遍，大约半分钟：
+
+```bash
+go test -run '^$' -bench Redact -count 10 > old.txt
+```
+
+再看刚才的两行，都不正常。50 行就要分配 4278 次，平均每行 85 次。长日志的 `MB/s` 只有短日志的五分之一，正常的话两行应该差不多。先查短日志，采一份 CPU profile：
+
+```bash
+go test -run '^$' -bench 'Redact/lines=50$' -cpu 1 -cpuprofile cpu.prof
+go tool pprof -top -cum -focus=Redact cpu.prof
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+Duration: 3.68s, Total samples = 940ms (25.52%)
+Active filters:
+   focus=Redact
+Showing nodes accounting for 340ms, 36.17% of 940ms total
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      340ms 36.17%  lesson/10-7-testing-pprof.Redact
+         0     0%     0%      290ms 30.85%  lesson/10-7-testing-pprof.redactLine
+         0     0%     0%      180ms 19.15%  regexp.MustCompile
+         0     0%     0%      110ms 11.70%  regexp.(*Regexp).ReplaceAllString
+```
+
+- `-cpu 1` 只用一个核。核多的电脑上，垃圾回收会叫醒很多线程，采到的大半是它们。
+- `-focus=Redact` 只留下调用栈里有 `Redact` 的样本。不加它，排在前面的会是一堆 `runtime.` 开头的名字：一部分是垃圾回收，一部分是空闲的线程在等活干，macOS 上尤其多。
+
+`MustCompile` 比真正做替换的 `ReplaceAllString` 还费时间。看具体是哪一行：
+
+```bash
+go tool pprof -list redactLine cpu.prof
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+         0      290ms (flat, cum) 30.85% of Total
+         .          .     30:func redactLine(line string) string {
+         .       80ms     31:	secretPattern := regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}`)
+         .      100ms     32:	phonePattern := regexp.MustCompile(`\b(1[3-9]\d)\d{4}(\d{4})\b`)
+         .       70ms     33:	line = secretPattern.ReplaceAllString(line, "[密钥]")
+         .       40ms     34:	return phonePattern.ReplaceAllString(line, "$1****$2")
+```
+
+每处理一行，就把两个正则重新编译一遍。JavaScript 的正则字面量由引擎缓存，写在函数里也没关系；Go 的 `MustCompile` 是普通的函数调用，每次都从头来。改成包级变量，程序启动时只编译一次：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/examples/steps/step3/redact.go" region="redact-line"
+```
+
+编译好的 `*regexp.Regexp` 可以被多个 goroutine 同时使用，不用加锁。先跑 `go test` 确认没改错，再跑基准：
+
+```text title="go test -run '^$' -bench Redact 的输出（节选，数字取决于机器）"
+BenchmarkRedact/lines=50-18         	    8270	    142354 ns/op	  35.12 MB/s	  278517 B/op	     502 allocs/op
+BenchmarkRedact/lines=2000-18       	      31	  40722505 ns/op	   4.91 MB/s	380009470 B/op	   21146 allocs/op
+```
+
+短日志快了一倍多，分配次数从 4278 降到 502。长日志还是慢：它分配的 380 MB 几乎没少，说明瓶颈在别处。判题应满足 10 条。
+
+### 第 4 步：用堆 profile 找出第二处
+
+这次问题在内存，换一种 profile：
+
+```bash
+go test -run '^$' -bench 'Redact/lines=2000$' -memprofile mem.prof
+go tool pprof -sample_index=alloc_space -list 'Redact$' mem.prof
+```
+
+`alloc_space` 是一共分配了多少，包括已经回收的；`inuse_space` 只算现在还占着的，在这里几乎是 0。不写 `-sample_index` 时看哪一种，要看文件从哪里来：`-memprofile` 生成的默认是 `alloc_space`，从运行中的服务采来的 heap 默认是 `inuse_space`。写明就不会看错。
+
+```text title="运行输出（节选，数字取决于机器）"
+    2.80GB     2.83GB (flat, cum) 99.77% of Total
+         .          .     16:func Redact(text string) string {
+         .          .     17:	out := ""
+         .          .     18:	for i, line := range strings.Split(text, "\n") {
+         .          .     19:		if i > 0 {
+    1.40GB     1.40GB     20:			out += "\n"
+         .          .     21:		}
+    1.40GB     1.43GB     22:		out += redactLine(line)
+         .          .     23:	}
+```
+
+两处 `+=` 占了全部。第 20 行只加一个换行，也要把前面的内容整个复制一遍。替换 `Redact`：
+
+```go file="../../../../lessons/stage-10/10-7-testing-pprof/solution/redact.go" region="redact"
+```
+
+`Grow` 先按原文的长度要好内存，后面基本不用再扩大。不写它也是线性的，只是多几次分配。
+
+`go test` 通过后，用 `benchstat` 和第 3 步存的 `old.txt` 对比。它不在标准库里，用 `go run` 临时运行就行，不会改你的 `go.mod`，第一次要联网下载：
+
+```bash
+go test -run '^$' -bench Redact -count 10 > new.txt
+go run golang.org/x/perf/cmd/benchstat@latest old.txt new.txt
+```
+
+在 Windows 上用 PowerShell 7 运行，自带的 5.1 版会把 `>` 的结果写成 UTF-16。
+
+```text title="运行输出（节选，数字取决于机器）"
+                     │   old.txt    │               new.txt               │
+                     │    sec/op    │   sec/op     vs base                │
+Redact/lines=50-18     330.6µ ± 11%   103.6µ ± 2%  -68.66% (p=0.000 n=10)
+Redact/lines=2000-18   58.176m ± 8%   3.858m ± 2%  -93.37% (p=0.000 n=10)
+
+                     │    old.txt     │               new.txt                │
+                     │      B/op      │     B/op      vs base                │
+Redact/lines=50-18      700.32Ki ± 0%   33.68Ki ± 0%  -95.19% (p=0.000 n=10)
+Redact/lines=2000-18   379.999Mi ± 0%   1.302Mi ± 0%  -99.66% (p=0.000 n=10)
+```
+
+2000 行从 58 毫秒降到 3.9 毫秒。两行的速度现在都是每秒 48 MB 左右，说明耗时和文本长度成正比了。回到仓库根目录，判题应满足全部 11 条。再运行 `pnpm lesson demo 10.7 --mine`，行数翻倍，时间也只翻倍：
+
+```text title="运行输出（节选，数字取决于机器）"
+ 1000 行　    1.89ms
+ 2000 行　    3.69ms　是上一行的 2.0 倍
+ 4000 行　    7.53ms　是上一行的 2.0 倍
+ 8000 行　   14.64ms　是上一行的 1.9 倍
+```
+
+做完把 `*.prof`、`*.txt` 和 `go test` 留下的 `10-7-testing-pprof.test` 删掉，那是为了读 profile 保存的测试程序。
+
+还能更快吗？可以不按行拆，直接对整段文本做两次替换，或者手写扫描代替正则。但是 4 毫秒已经远小于一次模型请求，再快用户也感觉不到，代码却会更难读。到这里就该停了。
 
 ## 常见错误
 
-### 用固定耗时判断性能
+<Callout type="warning" title="把 < 写成 <=，测试还是全绿">
+  表里只有一眼就能看出对错的输入，没有刚好在边界上的。规则里每出现一个数字，就测它本身和相邻的那个。写完把代码故意改错一次，测试没有失败，就说明少了一行。
+</Callout>
 
-不同机器、负载和 Go 版本都会影响耗时。断言结果、profile 是否生成和汇总逻辑，benchmark 只用于观察趋势。
+<Callout type="warning" title="接口返回 201，测试通过，库里却是明文">
+  测试只看了响应，没看替身收到了什么。副作用要直接检查：存进去的内容、发出去的消息、调用的次数。
+</Callout>
 
-### 只看总耗时，不看调用次数
+<Callout type="warning" title="ns/op 小得离谱，或者改了代码也不变">
+  被测的代码没有放进 `for range b.N`，只执行了一次，总时间却被除以 `b.N`。循环写死成 1000 次也一样，结果会随 `b.N` 变小。另一种可能是结果没人用，整段计算被编译器删掉了。
+</Callout>
 
-一个调用很慢但只执行一次，可能不如每次很快却调用很多次的函数消耗总时间。热点应该按单次耗时乘调用次数排序。
+<Callout type="warning" title="改快了，结果却错了">
+  换成 `strings.Builder` 时，换行加在每行后面，末尾就多出一个。每次改完先跑 `go test`，再看基准。顺序反了，容易为一份错误的代码高兴半天。
+</Callout>
 
-### profile 采集后忘记停止
+<Callout type="warning" title="pprof 显示 Total samples = 0">
+  程序跑得太快，10 毫秒一次的采样一次都没碰上。把它放进基准测试，或者像 `examples/hotspot` 那样循环两秒。加上 `-benchtime 5s` 可以采得更久。
+</Callout>
 
-`StartCPUProfile` 必须和 `StopCPUProfile` 成对出现。用 `defer` 保证函数提前返回时也能停止采集。
-
-### 把 profile 当成文本日志
-
-CPU profile 是二进制 gzip 数据。保存到文件后交给 `go tool pprof`，不要按行解析它。
+<Callout type="warning" title="profile 里全是 runtime 开头的名字">
+  `mallocgc`、`gcDrain`、`growslice` 说明分配太多，换 `-memprofile` 找是哪一行分配的。`kevent`、`pthread_cond_wait` 是线程在等。用 `-focus=函数名` 只看自己的代码引出的部分。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="表驱动测试最适合把什么放在一张表里？" options={['输入、期望结果和边界样例','固定机器的 CPU 型号','每次运行的随机时间','生产数据库连接串']} answer={1} explanation="测试表描述行为，机器信息不属于业务断言。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
-<Quiz type="single" question="为什么热点要结合调用次数计算？" options={['调用次数会改变 Go 类型','调用次数决定总成本','pprof 只能记录一次调用','benchmark 不允许循环']} answer={2} explanation="总成本应同时考虑单次耗时和调用次数。" />
+<Quiz
+  type="single"
+  question="外层测试里写了 `server := httptest.NewServer(h)` 和 `defer server.Close()`，接着用循环启动三个调用了 `t.Parallel()` 的子测试去请求它。会怎样？"
+  options={['正常通过，defer 等子测试都结束才执行', '请求全部失败，服务器在子测试继续之前就关了', '编译不过，t.Parallel 不能写在子测试里', '只有第一个子测试能请求成功']}
+  answer={2}
+  explanation="t.Parallel 让子测试暂停，等外层函数返回后再继续。外层一返回，defer 就关掉了服务器。换成 t.Cleanup(server.Close)，它会等所有子测试结束。"
+/>
 
-<Quiz type="single" question="benchmark 中不应写哪类断言？" options={['结果正确','输入为空时的边界行为','重复运行结果一致','必须低于某个固定毫秒数']} answer={4} explanation="固定耗时会随机器和负载变化，不能作为稳定验收条件。" />
+<Quiz
+  type="single"
+  question="`func BenchmarkRedact(b *testing.B) { redact.Redact(text) }`，没有循环。`Redact` 真实耗时 4 毫秒，报告里的 ns/op 会是什么样？"
+  options={['4000000，正好是一次的耗时', '编译不过，b 没有用到', '0，框架发现没有循环就不计时', '远小于 4000000，总时间被除以了很大的 b.N']}
+  answer={4}
+  explanation="框架看到一轮只用了 4 毫秒，就不断加大 b.N，想让一轮跑满 1 秒，但函数每次只做一遍。最后用 4 毫秒除以一个很大的 b.N，得到接近 0 的数字。"
+/>
 
-<Quiz type="single" question="CPU profile 通常由哪个工具读取？" options={['go fmt','go env','go tool pprof','go list']} answer={3} explanation="pprof 读取 runtime/pprof 生成的 profile。" />
+<Quiz
+  type="single"
+  question="`pprof -top` 里 `handleRequest` 的 flat 是 0，cum 是 90%。下一步做什么？"
+  options={['看它调用了谁，时间花在下面', '先优化它，它占了 90%', '忽略它，flat 是 0 说明没有执行', '重新采样，flat 不应该是 0']}
+  answer={1}
+  explanation="cum 包括它调用的函数，flat 只算自己。flat 为 0 说明它只负责调用别人，用 -list 或火焰图往下找，直到 flat 明显变大的地方。直接改它的代码没有用。"
+/>
 
-<Quiz type="single" question="StartCPUProfile 后怎样保证结束？" options={['defer StopCPUProfile','再次调用 StartCPUProfile','关闭 stdout','调用 go fmt']} answer={1} explanation="defer 能覆盖正常返回和提前返回路径。" />
+<Quiz
+  type="multi"
+  question="`go test -cover` 报告 100%，`go test -race` 也通过。哪些说法正确？"
+  options={['每一行都至少执行过一次', '所有边界情况都检查过了', '这次跑到的代码里没有发现数据竞争', '代码里不可能有数据竞争']}
+  answer={[1, 3]}
+  explanation="覆盖率只记录有没有执行，不管有没有断言，也不管试了几种输入。竞态检测只看这次真的发生的访问，没跑到的并发情况它不知道。"
+/>
 
-<Quiz type="single" question="profile 文件为空时首先应检查什么？" options={['是否把函数命名为 main','是否使用了 Map','是否真的执行并停止了采样','是否打开了 benchmark']} answer={3} explanation="采样必须启动、执行一段工作并停止后才会产生数据。" />
+<Quiz
+  type="single"
+  question="服务的 CPU 只有 5%，接口却要 2 秒才返回。先采哪种 profile 最可能有用？"
+  options={['CPU profile，找最宽的函数', 'heap 的 inuse_space，看谁占着内存', 'goroutine 和 mutex，看大家停在哪里', '先不采，把机器换成更多的核']}
+  answer={3}
+  explanation="CPU 很闲说明时间花在等待上：等锁、等 channel、等下游。CPU profile 只记录正在执行的代码，看不到等待。goroutine profile 会列出每个 goroutine 停在哪一行。"
+/>
+
+<Quiz
+  type="single"
+  question="要测「额度每天零点重置」，`Quota` 里直接调用了 `time.Now()`。最合适的改法是？"
+  options={['测试里 sleep 到零点以后', '测试里修改系统时间', '用打桩框架在运行时替换 time.Now', '给 Quota 加一个 func() time.Time 字段，测试里传自己的']}
+  answer={4}
+  explanation="Go 编译后函数调用就定死了，没有 vi.mock 那样的替换手段。把时间做成可以传入的依赖，线上不填就用 time.Now，测试里随意拨动，不用等也不受运行时刻影响。"
+/>
+
+<Quiz
+  type="single"
+  question="benchstat 显示 `sec/op 12.1m ± 9% → 11.8m ± 8% ~ (p=0.480 n=10)`。可以得出什么？"
+  options={['快了大约 2.5%，可以合并', '看不出差别，波动比差别还大', '结果无效，n 要到 100 才能用', '变慢了，p 值越大越慢']}
+  answer={2}
+  explanation="两边各自的波动有 8%～9%，中间只差 2.5%，p 也远大于 0.05，所以显示 ~。要确认这么小的差别，得先减少干扰、增加次数，或者改看不受机器影响的 allocs/op。"
+/>
 
 ## 练习
 
-- 用表驱动测试覆盖延迟分类边界
-- 用 `Hotspot` 按加权成本找出热点
-- 用 `Measure` 返回结果和测量时长
-- 用 `Analyze` 汇总样本总时长、数量和热点
-- 用 `CaptureCPU` 生成 gzip 格式的 CPU profile
-- 添加 benchmark 观察汇总函数的趋势
+在 `workspace/10.7` 里按「动手写」补上 `redact_test.go`，再改快 `redact.go`。判题会检查 11 条要求，下面的命令都在仓库根目录执行：
 
-```bash title="开始"
-go run ./cmd/profile
-```
+- 你写的测试在正确的实现上全部通过
+- 你的测试能发现：一行里有两个密钥，只遮住了第一个
+- 你的测试能发现：sk- 后面刚好 8 位的密钥没有遮住
+- 你的测试能发现：task-list-overview 这样的普通文字被误遮
+- 你的测试能发现：多行文本丢了最后的换行
+- 你的测试能发现：NewHandler 把没脱敏的原文存了进去
+- 你的测试能发现：保存失败了，NewHandler 仍然返回 201
+- BenchmarkRedact 每一轮都调用 Redact，次数跟着 b.N 走
+- 改快之后，Redact 的结果和原来一样
+- 每多处理一行，不会再编译一次正则表达式
+- 文本长度变成 4 倍，分配的内存不超过 8 倍
 
-```bash title="运行 benchmark"
-go test -bench=. -benchmem
-```
+<Command step={1} title="开始练习" command="pnpm lesson start 10.7" />
 
-```bash title="查看 profile"
-go run ./cmd/profile
-go tool pprof ./cpu.prof
-```
+<Command step={2} title="判题" command="pnpm lesson test 10.7" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 10.7 --mine" />
+
+<Note>判题要把你的测试编译、运行八九遍，比别的课慢几秒。它数的是内存分配，不看耗时，所以电脑慢也不影响结果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `Redact` 写一个 `FuzzRedact`，规则是「结果再脱敏一次，应当不变」。先想想这条规则一定成立吗，再跑 20 秒看看。
+2. 把 `Redact` 改成不按行拆，直接对整段文本替换两次。测试应当一条都不用改；用 `benchstat` 看它和现在的写法差多少，再决定留哪一种。
 
 ## 小结
 
-稳定的表驱动测试锁定行为，benchmark 观察趋势，pprof profile 帮你定位热点。先保证结果正确，再用可重复的汇总和 profile 指导优化。
+- 表驱动测试就是一个结构体切片加一个循环，`t.Run` 让每行单独报告。辅助函数写 `t.Helper()`，收尾用 `t.Cleanup`。
+- 替身靠接口和函数字段，在写代码时就留好位置。测处理函数用 `NewRecorder`，要真的连接时用 `NewServer`。
+- 覆盖率说的是执行过，`-race` 说的是这次没撞上，都不是证明。把代码故意改错，才知道测试有没有用。
+- 基准测试的循环次数由 `b.N` 决定。比较前后要多跑几次，用 `benchstat` 看差别是不是大过波动。
+- `flat` 是自己花的，`cum` 包括它调用的。先用 `-top -cum` 找到路径，再用 `-list` 找到行。
+- 改性能的顺序是：测试，测量，改一处，跑测试，再测量。够快了就停。
 
 ## 延伸阅读
 
-- [Go testing package](https://pkg.go.dev/testing)
-- [Go diagnostics guide](https://go.dev/doc/diagnostics)
-- [runtime/pprof package](https://pkg.go.dev/runtime/pprof)
+- [testing 包文档](https://pkg.go.dev/testing)：子测试、基准测试、`b.Loop` 和模糊测试的完整规则。
+- [Diagnostics](https://go.dev/doc/diagnostics)：官方整理的 profile、trace、调试工具各适合什么问题。
+- [Profiling Go Programs](https://go.dev/blog/pprof)：官方博客用一个程序从头走到尾，讲解怎样一步步读 pprof 的结果。
+- [Go Fuzzing](https://go.dev/doc/security/fuzz/)：模糊测试的种子、缓存和支持的参数类型。
+- [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat)：输出里每一列的含义，以及怎样按维度比较。

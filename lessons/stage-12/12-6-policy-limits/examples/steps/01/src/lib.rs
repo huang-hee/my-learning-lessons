@@ -48,7 +48,10 @@ impl ConcurrencyLimiter {
         Self
     }
 
-    pub fn run<T>(&self, _operation: impl FnOnce() -> T) -> Result<T, Decision> {
+    pub async fn run<T, Fut>(&self, _operation: impl FnOnce() -> Fut) -> Result<T, Decision>
+    where
+        Fut: Future<Output = T>,
+    {
         Err(Decision::deny("policy_missing", "并发策略尚未接入"))
     }
 }

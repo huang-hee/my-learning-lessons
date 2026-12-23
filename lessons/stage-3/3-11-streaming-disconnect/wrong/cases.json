@@ -1,0 +1,458 @@
+{
+  "cases": [
+    {
+      "mistake": "聊天窗口一直显示等待，最后突然出现整段文字",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": [
+            "            piece = next_chunk.result()",
+            "            yield sse(\"delta\", {\"text\": piece})",
+            "            next_chunk = asyncio.create_task(anext(chunks))"
+          ],
+          "replace": [
+            "            text = next_chunk.result()",
+            "            async for piece in chunks:",
+            "                text += piece",
+            "            yield sse(\"delta\", {\"text\": text})",
+            "            yield sse(\"done\", {})",
+            "            return"
+          ]
+        }
+      ],
+      "fails": ["模型第一片文本生成后立即送给客户端"]
+    },
+    {
+      "mistake": "客户端先看到 200，随后连接异常中止",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": [
+            "    try:",
+            "        upstream = await open_model(client, body.question)",
+            "    except httpx.HTTPError:",
+            "        return JSONResponse({\"error\": UPSTREAM_ERROR}, status_code=502)",
+            "    return await reply(upstream, stopping, heartbeat_seconds)"
+          ],
+          "replace": [
+            "    async def late() -> AsyncGenerator[bytes, None]:",
+            "        upstream = await open_model(client, body.question)",
+            "        async with aclosing(upstream), aclosing(",
+            "            events(model_text(upstream), stopping, heartbeat_seconds)",
+            "        ) as source:",
+            "            async for item in source:",
+            "                yield item",
+            "",
+            "    return EventSourceResponse(late(), headers=SSE_HEADERS)"
+          ]
+        }
+      ],
+      "fails": ["下游响应开始前遇到模型握手失败，返回 502"]
+    },
+    {
+      "mistake": "一发心跳，后面的文字就断了",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": [
+            "            ready, _ = await asyncio.wait(",
+            "                {next_chunk, shutdown},",
+            "                timeout=heartbeat_seconds,",
+            "                return_when=asyncio.FIRST_COMPLETED,",
+            "            )"
+          ],
+          "replace": [
+            "            if stopping.is_set():",
+            "                ready = {shutdown}",
+            "            else:",
+            "                try:",
+            "                    await asyncio.wait_for(next_chunk, heartbeat_seconds)",
+            "                    ready = {next_chunk}",
+            "                except TimeoutError:",
+            "                    ready = set()",
+            "                    next_chunk = asyncio.create_task(anext(chunks))"
+          ]
+        }
+      ],
+      "fails": ["等下一片时发送心跳且不丢失分片"]
+    },
+    {
+      "mistake": "请求已断开，上游连接还开着",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": [
+            "        try:",
+            "            await super().__call__(scope, receive, send)",
+            "        finally:",
+            "            with anyio.move_on_after(CLEANUP_SECONDS, shield=True):",
+            "                async with aclosing(self.upstream), aclosing(self.events):",
+            "                    pass"
+          ],
+          "replace": ["        await super().__call__(scope, receive, send)"]
+        }
+      ],
+      "fails": ["响应中途被取消时异步清理仍能完成，正文也不当成正常结束"]
+    },
+    {
+      "mistake": "停机后，最后几个聊天窗口一直等着",
+      "edits": [
+        {
+          "file": "chat_app.py",
+          "find": ["        self.stopping.set()", "        await super().shutdown(sockets)"],
+          "replace": ["        await super().shutdown(sockets)", "        self.stopping.set()"]
+        }
+      ],
+      "fails": ["服务关闭时给正在等待模型的客户端发送 shutdown"]
+    },
+    {
+      "mistake": "客户端读得慢，网关的内存一直涨",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": ["    next_chunk = asyncio.create_task(anext(chunks))", "    shutdown"],
+          "replace": [
+            "    queue: asyncio.Queue = asyncio.Queue()",
+            "",
+            "    async def pump() -> None:",
+            "        try:",
+            "            async for piece in chunks:",
+            "                queue.put_nowait(piece)",
+            "            queue.put_nowait(StopAsyncIteration())",
+            "        except Exception as error:",
+            "            queue.put_nowait(error)",
+            "",
+            "    async def take() -> str:",
+            "        item = await queue.get()",
+            "        if isinstance(item, StopAsyncIteration):",
+            "            return None",
+            "        if isinstance(item, Exception):",
+            "            raise item",
+            "        return item",
+            "",
+            "    pumping = asyncio.create_task(pump())",
+            "    next_chunk = asyncio.create_task(take())",
+            "    shutdown"
+          ]
+        },
+        {
+          "file": "chat.py",
+          "find": [
+            "            piece = next_chunk.result()",
+            "            yield sse(\"delta\", {\"text\": piece})",
+            "            next_chunk = asyncio.create_task(anext(chunks))"
+          ],
+          "replace": [
+            "            piece = next_chunk.result()",
+            "            if piece is None:",
+            "                yield sse(\"done\", {})",
+            "                return",
+            "            yield sse(\"delta\", {\"text\": piece})",
+            "            next_chunk = asyncio.create_task(take())"
+          ]
+        },
+        {
+          "file": "chat.py",
+          "find": "        next_chunk.cancel()\n",
+          "replace": "        next_chunk.cancel()\n        pumping.cancel()\n"
+        },
+        {
+          "file": "chat.py",
+          "find": "gather(next_chunk, shutdown,",
+          "replace": "gather(next_chunk, pumping, shutdown,"
+        }
+      ],
+      "fails": ["客户端不读时上游也停止读取，恢复读取后一片不少"]
+    },
+    {
+      "shortcut": "生成器收尾时不屏蔽取消",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": [
+            "        with anyio.move_on_after(CLEANUP_SECONDS, shield=True):",
+            "            await asyncio.gather(next_chunk, shutdown, return_exceptions=True)",
+            "            await chunks.aclose()"
+          ],
+          "replace": [
+            "        await asyncio.gather(next_chunk, shutdown, return_exceptions=True)",
+            "        await chunks.aclose()"
+          ]
+        }
+      ],
+      "fails": ["客户端断开后关闭仍在生成的上游连接"]
+    },
+    {
+      "shortcut": "断开后不取消读任务，也不关上游",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": [
+            "        next_chunk.cancel()",
+            "        shutdown.cancel()",
+            "        with anyio.move_on_after(CLEANUP_SECONDS, shield=True):",
+            "            await asyncio.gather(next_chunk, shutdown, return_exceptions=True)",
+            "            await chunks.aclose()"
+          ],
+          "replace": ["        pass"]
+        },
+        {
+          "file": "chat.py",
+          "find": [
+            "        try:",
+            "            await super().__call__(scope, receive, send)",
+            "        finally:",
+            "            with anyio.move_on_after(CLEANUP_SECONDS, shield=True):",
+            "                async with aclosing(self.upstream), aclosing(self.events):",
+            "                    pass"
+          ],
+          "replace": ["        await super().__call__(scope, receive, send)"]
+        }
+      ],
+      "fails": ["客户端断开后关闭仍在生成的上游连接"]
+    },
+    {
+      "shortcut": "不接上游异常，流中断时直接抛出",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": [
+            "    except (httpx.HTTPError, ModelStreamError):",
+            "        yield sse(\"error\", UPSTREAM_ERROR)"
+          ],
+          "replace": [""]
+        }
+      ],
+      "fails": ["下游响应开始后遇到模型读取失败，发送 error 并结束"]
+    },
+    {
+      "shortcut": "用 except BaseException 把取消也报成 error",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "    except (httpx.HTTPError, ModelStreamError):",
+          "replace": "    except BaseException:"
+        }
+      ],
+      "fails": ["客户端断开后关闭仍在生成的上游连接"]
+    },
+    {
+      "shortcut": "队列满了就把新的分片丢掉",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": ["    next_chunk = asyncio.create_task(anext(chunks))", "    shutdown"],
+          "replace": [
+            "    queue: asyncio.Queue = asyncio.Queue(16)",
+            "",
+            "    async def pump() -> None:",
+            "        try:",
+            "            async for piece in chunks:",
+            "                if not queue.full():",
+            "                    queue.put_nowait(piece)",
+            "            await queue.put(StopAsyncIteration())",
+            "        except Exception as error:",
+            "            await queue.put(error)",
+            "",
+            "    async def take() -> str:",
+            "        item = await queue.get()",
+            "        if isinstance(item, StopAsyncIteration):",
+            "            return None",
+            "        if isinstance(item, Exception):",
+            "            raise item",
+            "        return item",
+            "",
+            "    pumping = asyncio.create_task(pump())",
+            "    next_chunk = asyncio.create_task(take())",
+            "    shutdown"
+          ]
+        },
+        {
+          "file": "chat.py",
+          "find": [
+            "            piece = next_chunk.result()",
+            "            yield sse(\"delta\", {\"text\": piece})",
+            "            next_chunk = asyncio.create_task(anext(chunks))"
+          ],
+          "replace": [
+            "            piece = next_chunk.result()",
+            "            if piece is None:",
+            "                yield sse(\"done\", {})",
+            "                return",
+            "            yield sse(\"delta\", {\"text\": piece})",
+            "            next_chunk = asyncio.create_task(take())"
+          ]
+        },
+        {
+          "file": "chat.py",
+          "find": "        next_chunk.cancel()\n",
+          "replace": "        next_chunk.cancel()\n        pumping.cancel()\n"
+        },
+        {
+          "file": "chat.py",
+          "find": "gather(next_chunk, shutdown,",
+          "replace": "gather(next_chunk, pumping, shutdown,"
+        }
+      ],
+      "fails": ["客户端不读时上游也停止读取，恢复读取后一片不少"]
+    },
+    {
+      "shortcut": "收尾只关生成器，不关上游响应",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "aclosing(self.upstream), aclosing(self.events):",
+          "replace": "aclosing(self.events):"
+        }
+      ],
+      "fails": ["响应中途被取消时异步清理仍能完成，正文也不当成正常结束"]
+    },
+    {
+      "shortcut": "报过 error 之后又发 done",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "        yield sse(\"error\", UPSTREAM_ERROR)",
+          "replace": [
+            "        yield sse(\"error\", UPSTREAM_ERROR)",
+            "        yield sse(\"done\", {})"
+          ]
+        }
+      ],
+      "fails": ["下游响应开始后遇到模型读取失败，发送 error 并结束"]
+    },
+    {
+      "shortcut": "上游中断时发 done 冒充正常结束",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "        yield sse(\"error\", UPSTREAM_ERROR)",
+          "replace": "        yield sse(\"done\", {})"
+        }
+      ],
+      "fails": ["下游响应开始后遇到模型读取失败，发送 error 并结束"]
+    },
+    {
+      "shortcut": "不发心跳，只是继续等",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "                yield HEARTBEAT\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["等下一片时发送心跳且不丢失分片"]
+    },
+    {
+      "shortcut": "文本直接拼进 data，不做 JSON 编码",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "            yield sse(\"delta\", {\"text\": piece})",
+          "replace": "            yield f'event: delta\\ndata: {{\"text\": \"{piece}\"}}\\n\\n'.encode()"
+        }
+      ],
+      "fails": ["等下一片时发送心跳且不丢失分片"]
+    },
+    {
+      "shortcut": "没有告诉代理不要缓冲",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "{\"Cache-Control\": \"no-cache\", \"X-Accel-Buffering\": \"no\"}",
+          "replace": "{\"Cache-Control\": \"no-cache\"}"
+        }
+      ],
+      "fails": ["响应声明 SSE 且告诉代理不要缓冲"]
+    },
+    {
+      "shortcut": "停机时不说明原因，直接结束响应",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "                yield sse(\"shutdown\", {})\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["服务关闭时给正在等待模型的客户端发送 shutdown"]
+    },
+    {
+      "shortcut": "一个流结束时关掉所有流共用的客户端",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "    return await reply(upstream, stopping, heartbeat_seconds)",
+          "replace": [
+            "    upstream.extensions[\"client\"] = client",
+            "    return await reply(upstream, stopping, heartbeat_seconds)"
+          ]
+        },
+        {
+          "file": "chat.py",
+          "find": [
+            "                async with aclosing(self.upstream), aclosing(self.events):",
+            "                    pass"
+          ],
+          "replace": [
+            "                async with aclosing(self.upstream), aclosing(self.events):",
+            "                    pass",
+            "                await self.upstream.extensions[\"client\"].aclose()"
+          ]
+        }
+      ],
+      "fails": ["一个流停止时另一个流仍能独立完成"]
+    },
+    {
+      "shortcut": "先把模型读完，再返回流式响应",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "    return ManagedSSE(events(model_text(upstream), stopping, heartbeat_seconds), upstream)",
+          "replace": [
+            "    pieces = [piece async for piece in model_text(upstream)]",
+            "",
+            "    async def replay() -> AsyncGenerator[str, None]:",
+            "        for piece in pieces:",
+            "            yield piece",
+            "",
+            "    return ManagedSSE(events(replay(), stopping, heartbeat_seconds), upstream)"
+          ]
+        }
+      ],
+      "fails": ["模型第一片文本生成后立即送给客户端", "等下一片时发送心跳且不丢失分片"]
+    },
+    {
+      "shortcut": "接住 CancelledError 后当作正常结束",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": "    except (httpx.HTTPError, ModelStreamError):\n        yield",
+          "replace": [
+            "    except asyncio.CancelledError:",
+            "        pass",
+            "    except (httpx.HTTPError, ModelStreamError):",
+            "        yield"
+          ]
+        }
+      ],
+      "fails": ["响应中途被取消时异步清理仍能完成，正文也不当成正常结束"]
+    },
+    {
+      "shortcut": "响应对象收尾时不屏蔽取消",
+      "edits": [
+        {
+          "file": "chat.py",
+          "find": [
+            "            with anyio.move_on_after(CLEANUP_SECONDS, shield=True):",
+            "                async with aclosing(self.upstream)"
+          ],
+          "replace": [
+            "            with anyio.move_on_after(CLEANUP_SECONDS):",
+            "                async with aclosing(self.upstream)"
+          ]
+        }
+      ],
+      "fails": ["响应中途被取消时异步清理仍能完成，正文也不当成正常结束"]
+    }
+  ]
+}

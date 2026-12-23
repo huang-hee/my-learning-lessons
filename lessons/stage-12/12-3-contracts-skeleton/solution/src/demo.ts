@@ -5,13 +5,27 @@ const context = makeRequestContext({
   subjectId: 'agent-operator',
   scopes: ['runs:read'],
   requestId: 'req-1',
+  credentialExpiresAt: 1893456000,
 });
 console.log('① 请求上下文', JSON.stringify(context));
 console.log('   错误响应', JSON.stringify(makeError('not_found', '找不到运行', context.requestId)));
 
-const request = { tenantId: context.tenantId, idempotencyKey: 'create:1', requestHash: 'hash-a' };
-const other = { tenantId: 'acme:create', idempotencyKey: '1', requestHash: 'hash-a' };
-console.log('② 任务键是否不同', createRunKey(request) !== createRunKey(other));
+const request = {
+  tenantId: context.tenantId,
+  subjectId: context.subjectId,
+  idempotencyKey: 'create:1',
+  requestHash: 'hash-a',
+};
+const colleague = { ...request, subjectId: 'agent-reviewer' };
+const lookalike = { ...request, subjectId: 'agent-operator:create', idempotencyKey: '1' };
+console.log(
+  '② 同事用了同名的键，是否各有各的任务键',
+  createRunKey(request) !== createRunKey(colleague),
+);
+console.log(
+  '   字段里带冒号，是否各有各的任务键',
+  createRunKey(request) !== createRunKey(lookalike),
+);
 console.log('   原请求重试', checkReplay('hash-a', request));
 console.log('   改了输入又用原键', checkReplay('hash-b', request));
 

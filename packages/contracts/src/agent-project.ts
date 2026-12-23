@@ -18,17 +18,25 @@ export interface Stage12AgentRelease {
   createdAt: string;
 }
 
-export interface Stage12AgentProject {
+interface Stage12AgentProjectFields {
   id: string;
   workspaceId: string;
   name: string;
   draft: Stage12AgentConfig;
   revision: number;
   activeVersion: number | null;
-  versions: Stage12AgentVersion[];
-  releases: Stage12AgentRelease[];
   createdAt: string;
   updatedAt: string;
+}
+
+/** 列表里的项目只带生效版本，历史版本和发布记录从单个项目读取。 */
+export interface Stage12AgentProjectSummary extends Stage12AgentProjectFields {
+  active: Stage12AgentVersion | null;
+}
+
+export interface Stage12AgentProject extends Stage12AgentProjectFields {
+  versions: Stage12AgentVersion[];
+  releases: Stage12AgentRelease[];
 }
 
 export interface Stage12AgentSnapshot extends Stage12AgentConfig {
@@ -38,7 +46,7 @@ export interface Stage12AgentSnapshot extends Stage12AgentConfig {
 }
 
 export interface Stage12AgentProjectListResponse {
-  projects: Stage12AgentProject[];
+  projects: Stage12AgentProjectSummary[];
   canWrite: boolean;
 }
 

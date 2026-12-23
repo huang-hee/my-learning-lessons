@@ -2,101 +2,916 @@
 lesson: '9.20'
 language: java
 goals:
-  - 说清授权码、审批和 Webhook 的边界契约
-  - 写出带 TTL、幂等和签名校验的集成服务
-  - 判断重放、状态冲突和开放重定向的失败原因
+  - 写出对接服务的规格：接口、状态、错误码，以及哪些事不归它管
+  - 说清浏览器、身份提供方、企业系统这三条边界各凭什么认人，各自漏查一项会怎样
+  - 用带条件的更新挡住并发审批，用一个事务同时写下状态、待发送的事件和审计
+  - 给外部调用配上总时限、退避重试、熔断和幂等键，说出它们各管什么
+  - 收下回调时先验签再解析、去重、马上回答，乱序到达也不出错
 prerequisites:
+  - '9.13'
   - '9.14'
+  - '9.15'
   - '9.16'
+  - '9.17'
+  - '9.18'
   - '9.19'
 ---
 
 ## 为什么需要
 
-企业工作台同时接入身份提供方、人工审批系统和回调通知。每个外部边界都有重试和失败恢复，混在一个控制器里就无法判断请求是否可重放。本节用本地 fake IdP 和内存状态演示可重复的集成骨架。
+工单助手查出一笔超标的住宿费，下一步是请人批准，再把结果登记到公司的企业审批系统。登记以后，那边的财务还要走自己的流程，办结了才通知回来。
+
+这件事牵涉三个不归你管的系统：员工用公司账号登录，批准的人在浏览器里点按钮，登记的单子在另一个部门的服务里。任何一个都可能慢、停机、把同一件事说两遍，或者根本不是它本人。
+
+直接把几个接口拼起来，平时能用，出事的时候是这样：
+
+- 两个批准人同时点了按钮，一个点批准，一个点拒绝，两个人都看到「成功」。
+- 审批页面显示已批准，企业系统里没有这张单，也没有任何报错。
+- 企业系统停机十分钟，恢复以后一批单子再也没有登记上去。
+- 有人照着抓到的回调改了个单号发过来，申请单变成了「已办结」。
+- 财务问「这笔是谁批的，什么时候批的」，只能去翻日志。
+
+本节写一个**对接服务**，把这些情况一个一个挡住。9.13～9.18 讲过的东西都会用上，新增的主要是出站和入站这两条和外部系统打交道的边界。
+
+<Figure
+  name="stage-9/9-20-enterprise-integration/parties"
+  alt="关系图。中间是对接服务，里面有审批接口、登录、发送线程、回调接口四块，都读写同一个 PostgreSQL，库里有 approvals、outbox、inbox、audit 四张表。上方左边是浏览器，右边是身份提供方；下方是企业审批系统。箭头一共五组：一、浏览器跳到身份提供方登录，带授权码回来；二、登录模块用授权码向身份提供方换 ID Token，凭客户端密钥；三、浏览器向审批接口提交和决定，凭会话 Cookie；四、发送线程向企业审批系统登记决定，凭 API 密钥；五、企业审批系统向回调接口发送办结通知，凭 HMAC 签名。"
+  caption="图 1　对接服务和另外三方。每条边界上，认人的办法都不一样"
+/>
+
+先看完成以后的样子。命令会起一套临时环境：PostgreSQL、假的身份提供方、假的企业审批系统，再把故障一个一个演一遍，全部走完约两分钟：
+
+```bash
+pnpm lesson demo 9.20
+```
+
+```text title="运行输出（第 1 幕）"
+第 1 幕：一次申请从提交到办结
+  没登录就提交 → 401 unauthorized
+  ada 提交 → 201 status=pending syncStatus=none
+  ada 批准自己的 → 403 self_approval
+  bob 批准 → 200 status=approved syncStatus=pending
+  过一会儿再看 → 200 status=approved syncStatus=completed
+审计：
+  ada        approval.created      上海住宿超标复核
+  bob        approval.approved
+  system     sync.delivered        第 1 次发送，企业单号 INC-123
+  enterprise enterprise.completed  INC-123
+```
+
+## 规格
+
+写代码之前先把规格定下来。判题的 41 条要求都能在这一节找到出处。
+
+### 职责边界
+
+| 归对接服务管 | 不归它管 |
+| --- | --- |
+| 认出员工是谁、是不是批准人 | 保存密码、管理账号和角色：身份提供方负责 |
+| 申请单的提交、决定、过期 | 判断住宿费超没超标：提交申请的一方负责 |
+| 把决定可靠地登记到企业系统 | 企业系统里的后续流程 |
+| 收下企业系统的通知，更新进度 | 通知申请人：9.17 的通知服务负责 |
+| 记下谁在什么时候做了什么 | 死信的人工重放：[12.21](/stage-12/12-21-approval-replay/) 再做 |
+
+### 接口
+
+| 方法和地址 | 谁能用 | 成功 |
+| --- | --- | --- |
+| `GET /api/me` | 登录的人 | 200，名字、角色、CSRF 令牌 |
+| `POST /api/approvals` | 登录的人 | 201；重复提交 200 |
+| `GET /api/approvals` | 登录的人 | 200，自己的；批准人看到全部 |
+| `GET /api/approvals/{id}` | 申请人、批准人 | 200 |
+| `POST /api/approvals/{id}/decision` | 批准人，不能是申请人 | 200 |
+| `GET /api/approvals/{id}/audit` | 申请人、批准人 | 200，按先后排列 |
+| `POST /webhooks/enterprise` | 企业系统，凭签名 | 202；重放 200 |
+| `GET /oauth2/authorization/company` | 任何人 | 302，跳去登录 |
+| `POST /logout` | 登录的人 | 204 |
+| `GET /healthz` | 任何人 | 200，`enterprise` 是和企业系统的连接 |
+
+提交申请要带请求头 `Idempotency-Key`，请求体是 `{"ticketId":"…","title":"…"}`，最多 64 和 200 个字符，不能有控制字符。决定的请求体是 `{"decision":"APPROVED"}` 或 `REJECTED`，可以带 `reason`。JSON 里的类型也要对：`{"decision":0}` 不算决定，`{"title":true}` 不算事由。这靠 `application.yml` 里 `spring.jackson` 的几个开关和 `BridgeApplication` 的 `strictText`，已经写好了。写操作都要带 CSRF 令牌。请求体一律不超过 64 KiB。
+
+### 状态
+
+一张申请单有两个状态。`status` 是人做的决定，`syncStatus` 是企业系统那边进行到哪里：
+
+<Figure
+  name="stage-9/9-20-enterprise-integration/states"
+  alt="两张状态图。上面是 status：从 pending 出发，别人批准到 approved，别人拒绝到 rejected，过了 48 小时没人处理由后台清理到 expired，三个终点不再变化。下面是 sync_status：none 表示还没决定，有决定后到 pending 等着发送，登记成功到 accepted，办结到 completed；回调比登记的回答先到时，从 pending 直接到 completed。对方拒绝、没办成满 4 次、过了 24 小时，三种情况从 pending 到 failed，也就是进了死信。进了死信以后回调仍然可能到，也会变成 completed。"
+  caption="图 2　决定和同步各走各的。登记失败只影响下面那个状态"
+/>
+
+分成两个，是因为它们的失败互不相干。企业系统停机时，bob 的批准已经生效，不能因为没登记上就算没批。
+
+### 错误码
+
+错误响应沿用 [9.13](/stage-9/9-13-spring-boot-web/) 的格式 `{"error":{"code":"…","message":"…"}}`：
+
+| 状态码 | `code` | 什么时候 |
+| --- | --- | --- |
+| 400 | `invalid_json`、`invalid_request` | 不是 JSON；字段或请求头不对 |
+| 401 | `unauthorized`、`login_failed` | 没登录；登录没成功 |
+| 401 | `invalid_signature`、`timestamp_out_of_window` | 回调的签名不对；时间差超过 5 分钟 |
+| 403 | `forbidden`、`self_approval` | 没带 CSRF 令牌；处理自己的申请 |
+| 404 | `not_found` | 没有这张单，或者你不能看 |
+| 409 | `idempotency_conflict` | 同一个幂等键，内容换了 |
+| 409 | `approval_state_conflict` | 已经被别人处理过 |
+| 409 | `event_id_conflict` | 同一个事件编号，内容换了 |
+| 410 | `approval_expired` | 过了期限 |
+| 413 | `request_too_large` | 请求体超过 64 KiB |
+
+有一种 400 不是这个格式。地址里的编码坏了（如 `%zz`），或者带着 `%2F`、`%00`，Tomcat 在交给 Spring 之前就拒绝了，回答是一段 HTML。
+
+### 和企业系统的约定
+
+我们调用它：`POST {企业系统}/api/approvals`，请求头 `Authorization: Bearer <API 密钥>` 和 `Idempotency-Key`。它返回一张回执：
+
+```text title="企业系统的回执"
+{
+  "approvalId": "apr_…",
+  "externalId": "INC-123",
+  "status": "ACCEPTED",
+  "sequence": 1
+}
+```
+
+它回调我们：办结以后请求 `/webhooks/enterprise`，内容是同样几个字段，加上事件编号 `eventId`。请求头 `X-Webhook-Timestamp` 是秒级时间戳，`X-Webhook-Signature` 是 `sha256=` 加上签名的十六进制。
+
+`sequence` 是这张单在企业系统那边第几次更新，从 1 开始。它会派上大用场，「原理」里讲。
+
+还有两件事要和对方说好：
+
+- **幂等键至少保留 24 小时**，也就是我们的 `give-up-after`。对方要是一小时就忘掉，两小时以后的重发会被当成新的一张。
+- **忙的时候告诉我们等多久。** 429 和 503 可以带响应头 `Retry-After`，写秒数（`120`）或者一个时刻（`Wed, 21 Oct 2026 07:28:00 GMT`），两种都要认。
+
+### 登录、审计和各种上限
+
+- 登录走授权码加 PKCE，请求里要有 `S256` 的 `code_challenge`、`state`、`nonce`。ID Token 的签名、`iss`、`aud`、有效期、`nonce` 有一样不对就不算登录。登录成功换一个新的会话编号，回到首页；退出以后，原来的会话立刻作废。
+- 审计每条记下申请单、操作人、动作、说明、时间、请求编号。后台做的事，操作人是 `system`；回调带来的，操作人是 `enterprise`。
+
+数字都在 `application.yml` 里，演练时可以用环境变量调短：
+
+```yaml file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/resources/application.yml" region="bridge"
+```
+
+### 哪些失败要计次数
+
+登记没有成功，可能是这张单有问题，也可能是对方整个停机了。两种情况要分开：前一种试几次就该放弃，后一种要等到它恢复。
+
+| 出了什么事 | 计次数 | 接下来 |
+| --- | --- | --- |
+| 连不上、断线、超时 | 不计 | 过一会儿再发 |
+| 408、429、502、503、504 | 不计 | 过一会儿再发，有 `Retry-After` 就按它等 |
+| 401、403 | 不计 | 整个停下，间隔越来越长 |
+| 500 等别的 5xx、回执看不懂 | 计一次 | 再发，满 4 次进死信 |
+| 422 等别的 4xx | 不用计 | 马上进死信 |
+| 探测失败，除了被拒绝 | 不计 | 再断开一段 |
+| 我们的代码抛了异常 | 和 500 一样 | 和 500 一样 |
+| 发到一半进程退出，没有结局 | 计一次 | 租约到期再发，满 4 次进死信 |
+
+- 前三行都是没轮到处理这张单，换哪一张结果都一样。
+- 第四行，对方处理了这一张，没办成。这张单本身可能有毛病，所以有上限，由 `max-failures` 决定。
+- 对方停机时也常常返回 500。这时熔断器已经断开，发出去的都是探测，所以探测失败一律不计。
+- 最后一行，`catch` 根本没有机会执行。有的单会让进程每次都退出，不计次数的话，它会让服务一直重启下去。9.17 也遇到过这种消息，办法一样：领走时就先记上。
+- 不计次数的也不会永远试下去：从决定算起超过 `give-up-after`，还没登记上就进死信。
+
+有一种情况和直觉不同。**一直只有一张单**，对方每次都返回 500，它计到第 3 次熔断器就断开了，后面全是探测，不再计数，要等 24 小时才放弃。中间有别的单登记成功，熔断器合上，它才会计到第 4 次。这是有意的：没有别的单可以对照时，分不出是它有毛病，还是对方停机了。
+
+这时页面上一直是 `pending`，和刚批准的一样。要看原因，有两个地方：`/healthz` 的 `enterprise` 是 `unavailable`，日志里大约每 10 秒一行「第 N 次发送失败：企业系统返回 500」。它进了死信以后，`enterprise` 仍是 `unavailable`，要到下一张登记成功才变回 `ok`。
+
+重试的间隔从 `retry-delay` 开始，每次加倍，最多加到 `breaker-open`。除了被拒绝，其余失败熔断器都数一次，连着 `breaker-failures` 次就断开，`breaker-open` 之后探测一次。断开期间一张都不领。探测成功以后，其余的按批准的先后补发。
+
+有两种失败不用攒够次数，一次就断开：
+
+- **对方说了 `Retry-After`**，就断开这么久，最多 `max-pause`。看不懂的当作没写。
+- **401、403**，是我们的密钥不对，马上再问也一样。断开的时间从 `breaker-open` 开始加倍：10 秒、20 秒、40 秒，最长 `max-pause`，也就是 10 分钟。
+
+密钥不对要有人去处理，所以三个地方都看得到：`/healthz` 的 `enterprise` 变成 `key_rejected`，批准人的页面上方出现一行提示，审计里记一条 `sync.key_rejected`。对方停机时，`enterprise` 是 `unavailable`，平时是 `ok`。
+
+### 密钥
+
+三个密钥都从环境变量来：`IDP_CLIENT_SECRET`、`ENTERPRISE_API_KEY`、`WEBHOOK_SECRET`。**缺一个就拒绝启动**，没有默认值，`WEBHOOK_SECRET` 至少 32 个字符。
+
+首尾的空白读进来就去掉，因为密钥常放在文件里，末尾带着一个换行。中间还有换行、控制字符或全角字符，也拒绝启动。启动失败的提示说出是哪一个、哪里不对，不打印它的值。日志、审计和错误响应里，同样不能出现密钥。
+
+## 契约测试说明
+
+判题会启动你的服务，用真实的端口发请求，数据落在临时的 PostgreSQL 里。身份提供方和企业系统是判题自带的，密钥每次现生成。三种情况特别说明：
+
+- **时间由判题拨动。** 代码里取当前时间一律用注入的 `Clock`，不要写 `Instant.now()`。判题把时钟往前拨 48 小时，就能检查过期。
+- **后台线程不启动。** 判题自己一次一次地调用 `dispatchNext()`、`processNext()`、`expireOverdue()`，所以这三个方法的名字和返回值不能改。检查租约时还会直接调用 `Outbox.claim`，它的参数也不能改。
+- **并发靠锁撑开。** 检查两人同时批准时，判题先用自己的连接锁住那一行，等两个请求都停在锁上，再放开。这样每次都能撞上，不靠运气。判题的连接还会扮演另一个实例：等 bob 的请求停在锁上，它先写下 carol 的决定。进程里的锁管不到它，所以过不了这一条。
+
+四步和要求的对应关系：第 1 步管登录和密钥（8 条），第 2 步管审批（11 条），第 3 步管出站（14 条），第 4 步管入站和重启（8 条）。
 
 ## 原理
 
-<Figure name="stage-9/9-20-enterprise-integration/enterprise-boundaries" caption="图 1　凭证、审批和 Webhook 各自校验输入与重复请求" alt="fake IdP 生成带 PKCE 的短期授权码，服务边界校验 TTL 并一次性消费，审批状态从 pending 到 approved，Webhook 用 HMAC、时间戳和事件 ID 防重放。" />
+### 每条边界凭什么认人
 
-授权码绑定客户端和回调地址，默认 60 秒过期，成功交换后立即删除。审批创建用 `Idempotency-Key` 和请求体 hash 绑定资源，同一键的不同请求返回冲突。审批只允许 `pending → approved`。Webhook 要求 `X-Webhook-Timestamp` 和 `X-Webhook-Signature`，签名是 `HMAC-SHA256(timestamp + '.' + body)`，时间戳偏差超过 5 分钟或签名不匹配就拒绝。请求体限制为 64 KiB。
+图 1 里有四次「请证明你是谁」，每一次的办法都不同，因为两边手里有的东西不同：
 
-```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/enterprise/Main.java" lines="72-104"
+| 边界 | 凭什么 | 还要防什么 |
+| --- | --- | --- |
+| 浏览器 → 我们 | 会话 Cookie | 别的网站借用 Cookie：CSRF 令牌 |
+| 我们 → 身份提供方 | 客户端密钥 | 授权码被截走：PKCE |
+| 我们 → 企业系统 | API 密钥 | 重复登记：幂等键 |
+| 企业系统 → 我们 | HMAC 签名 | 重放：时间窗加事件编号 |
+
+前两条 [9.16](/stage-9/9-16-spring-security/) 讲过。这里的身份提供方更严格：`code_challenge` 缺了不行，算法不是 `S256` 也不行，和真实的企业登录一致：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/examples/FakeIdp.java" region="authorize"
 ```
+
+最后一条是新的。企业系统没有会话，也不会登录，怎么知道请求是它发的？办法是两边事先约好同一个密钥，发送方用它给内容算一个 **HMAC**：把密钥和内容一起放进 SHA-256，得到 32 字节。没有密钥算不出来，内容改一个字节，结果就完全不同。
+
+企业系统那一侧是这样算的：
+
+```js file="../../../../lessons/stage-9/9-20-enterprise-integration/examples/enterprise.mjs" region="sign"
+```
+
+这里有三个容易想当然的地方：
+
+- **签名盖住的是字节，不是 JSON。** `{"a":1}` 和 `{ "a": 1 }` 意思相同，字节不同，签名也就不同。所以要拿收到的原始字节去算，不能先解析成对象再转回来。
+- **先验签，再解析。** 解析器是一大段代码，签名没过的内容来自谁都不知道，没必要交给它。反过来做，还会告诉陌生人「你的 JSON 格式不对」。
+- **时间戳也要签进去。** 只签正文的话，攻击者抓到一次合法的请求，一年以后换个时间戳照样能发。签进去以后时间戳改不了，超过 5 分钟的一律不收。
+
+5 分钟以内的重放，签名和时间戳都对，靠的是事件编号去重。把伪造、过期、重放都试一遍：
+
+```js file="../../../../lessons/stage-9/9-20-enterprise-integration/examples/drill.mjs" region="webhook"
+```
+
+```text title="运行输出（第 3 幕）"
+第 3 幕：伪造、过期、重放、乱序的回调
+  用另一把密钥签名 → 401 invalid_signature
+  签名以后改了单号 → 401 invalid_signature
+  6 分钟前的时间戳 → 401 timestamp_out_of_window
+  正常的一次 → 202 duplicate=false
+  原样重放 → 200 duplicate=true
+  再重放 → 200 duplicate=true
+  同一个编号，换了内容 → 409 event_id_conflict
+  迟到的「已受理」 → 202 duplicate=false
+  最后 → 200 status=approved syncStatus=completed
+  ada        approval.created      机票改签
+  bob        approval.approved
+  system     sync.delivered        第 1 次发送，企业单号 INC-174
+  enterprise enterprise.completed  INC-174
+```
+
+正常的一次加上两次重放，只留下一条 `enterprise.completed`。最后那个迟到的「已受理」被收下了，状态却没有退回去，原因在后面讲。
+
+### 两个人同时点了按钮
+
+最直接的写法是先查再改：查出来是 `pending`，就改成 `approved`。两个请求同时查，都看到 `pending`，于是都改。后改的盖掉先改的，两个人都得到 200。
+
+2.13 和 9.17 用过的办法在这里同样有效：把检查写进 `update` 的条件，再看改到了几行。
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/ApprovalStore.java" region="decide"
+```
+
+两条这样的 `update` 同时执行，PostgreSQL 会让后到的停在行锁上。等前一个提交，它**重新检查一遍 `where`**，这时 `status` 已经不是 `pending`，于是改到 0 行。返回 0 行的那个人，就是没抢到的人。
+
+让 bob 和 carol 真的同时来 50 次，每次一个批准、一个拒绝：
+
+```text title="运行输出（第 2 幕，两行的次数每次不同，加起来总是 50）"
+第 2 幕：两个批准人同时处理同一张申请，来 50 次
+  bob 和 carol 分别得到 200 和 409：21 次
+  bob 和 carol 分别得到 409 和 200：29 次
+```
+
+没有一次是两个 200，也没有一次是两个 409。
+
+也许你会想到 [9.9](/stage-9/9-9-threads-memory-model/) 的 `synchronized`：同一时刻只让一个线程进来，先查再改就安全了。只有一个进程时确实如此。可是锁在进程的内存里，服务开两个实例，就有两把锁，bob 的请求到了第一个，carol 的到了第二个，谁也挡不住谁。两个实例共用的只有数据库，所以检查要放在数据库里。
+
+过期用的是同一个条件里的 `expires_at > :now`。后台每隔一会儿把到期的改成 `expired`，但「能不能批」不靠它：清理晚了一分钟，那一分钟里照样批不了。
+
+### 决定、待发送的事件、审计，一起写下
+
+批准以后要让企业系统知道。直接在接口里调用它有两个问题。先提交再调用，进程死在中间，企业系统永远不知道；先调用再提交，提交失败时，企业系统登记了一张没批准的单。
+
+[9.17](/stage-9/9-17-message-queues/) 的发件箱解决的就是这件事：不调用，只在同一个事务里记一行「要告诉它」。审计也放进来，这样不会出现「状态变了，却查不到是谁改的」。
+
+<Figure
+  name="stage-9/9-20-enterprise-integration/transactions"
+  alt="两列流程。左列是发送：事务一做决定，改状态、写 outbox、记审计；事务二领取，次数加一，租约内别人领不到；然后调用企业系统，最多等 2 秒，不开事务；最后事务三写结局，更新 outbox、同步状态和审计。进程死在领取之后时，租约到期重新领，带同一个幂等键再发一次。右列是回调：先验签再解析，不查数据库；事务一收下，写 inbox，事件编号是主键；回答 202，对方的等待到此结束；过一会儿后台线程开事务二，锁住一条，改同步状态、记审计、标记处理过。进程死在回答之后时，事件在 inbox 里，重启以后接着处理。"
+  caption="图 3　发送和回调各分成几个事务。等网络的那一段没有事务开着"
+/>
+
+9.17 转发到 Redis 时，锁一直拿到发完，这样另一个实例不会把同一批再发一遍，而且 Redis 几毫秒就回答。这里对面是别人的服务，可能要等满两秒。事务开着等，就占着一个数据库连接，十个连接被占满以后，连查看申请单都打不开。
+
+所以「领取」单独成为一个事务：把发送次数和失败次数都加一，把下次可以领取的时间推到 32 秒以后，马上提交。这段时间叫**租约**，期间别的线程、别的实例都领不到它。进程死在调用途中，租约到期，它会被重新领走。
+
+租约按各个实例自己的时钟算。两台机器的时间差得比 30 秒还多，走得快的那台会提前把它领走。服务器都要开着时间同步；万一真的提前了，后果也只是多发一次。
+
+重新领走就会再发一次，而上一次可能已经成功了，只是回答没收到。因此每次都带**同一个** `Idempotency-Key`，企业系统见过这个键，就返回原来的回执，不会多登记一张。
+
+### 时限、重试、熔断各管什么
+
+三样东西常常一起出现，管的事情不同：
+
+- **时限**保护自己：一次调用最多拖住这个线程多久。
+- **重试**对付偶发的失败：断线、对方正在重启。间隔要加倍，免得对方刚起来就被挤垮。
+- **熔断**对付持续的失败：连着失败几次，说明对方整个不行了，先停一会儿，一次都不调。
+
+只有前两样会怎样？让企业系统停机 40 秒，前一半时间不回答，后一半返回 500。这期间批准 6 张单，一次关掉熔断，一次打开。为了快些看完，演练把时限调成 0.3 秒，重试从 0.2 秒开始加倍，断开的时间调成 1 秒：
+
+```js file="../../../../lessons/stage-9/9-20-enterprise-integration/examples/drill.mjs" region="outage"
+```
+
+```text title="运行输出（第 4 幕，调用次数每次略有不同）"
+第 4 幕：企业系统停机 40 秒
+不熔断
+  企业系统卡住了，批准仍然成功 6 张
+  前 20 秒不回答，后 20 秒返回 500，一共调用了 90 次
+  恢复 5 秒以后：failed、failed、failed、failed、failed、failed
+连着失败 3 次就熔断
+  企业系统卡住了，批准仍然成功 6 张
+  前 20 秒不回答，后 20 秒返回 500，一共调用了 37 次
+  恢复 5 秒以后：completed、completed、completed、completed、completed、completed
+```
+
+没有熔断，看到的只是一次又一次的失败，分不清是单子有毛病还是对方停机。返回 500 的那 20 秒里，每张单都计满了 4 次，全部进了死信，对方恢复了也不会再发。9.17 没有把数据库连不上单独分出来，也是同样的结果，要靠人工重放补救。
+
+有熔断，断开期间一张都不领，只有探测还在发，**探测失败不算在单子头上**。恢复以后 6 张全部补上。停机十分钟、半小时走的是同一条路，只是多探测几次。
+
+批准一直是成功的，两种情况都是 6 张。员工感觉不到企业系统停机，这是发件箱带来的。
+
+熔断器断开的时间到了，放一次调用过去，这一次叫**探测**：成功就恢复，失败就再断开一段。常见的熔断库把这个阶段叫「半开」，还要限制同时放几个过去。这里只有一个发送线程，一次只发一个，天然就只有一个探测。
+
+探测用哪张单也有讲究。总用最早的那张，它要是恰好每次都让对方报错，探测就永远不成功，后面的单全被它挡住。
+
+平时也一样。有 3 张单总是让对方卡到超时，又排在最前面：探测换了一张，成功了，熔断器合上，接着又按先后去领，三张慢的连着超时，又断开。一轮要十几秒，只发出去一张正常的。
+
+所以规则定成一条：**上一次没成功，下一次就领最久没试过的那张**，成功了再按批准的先后领。这样慢的和正常的交替着来，慢的最多占去一半的次数。
+
+规格里那张表，写成代码是四种失败：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/EnterpriseException.java" region="kinds"
+```
+
+### 回调会重复、会乱序，还会抢在回答前面
+
+企业系统发回调也会超时、也会重试，所以同一个事件会来好几次。处理办法是用一张 `inbox` 表，事件编号当主键，插得进去才算第一次。
+
+它要的是「收到了」，不是「处理完了」。等我们改完申请单再回答，慢了它就当失败，又发一遍。因此接口只做三件事：验签、解析、记进 `inbox`，然后返回 202。改申请单的事交给后台线程。
+
+顺序也靠不住。「已受理」和「已办结」走两个连接，后发的可能先到。更常见的是这种：我们登记的请求还没收到回答，对方已经办完，回调先到了。
+
+```text title="登记的回答来晚了"
+我们　→ 企业系统　登记 apr_1
+企业系统 → 我们　　回调：COMPLETED，sequence 2
+企业系统 → 我们　　登记的回答：ACCEPTED，sequence 1
+```
+
+按到达的先后写，最后停在 `accepted`，这张单永远不会显示办结。按 `sequence` 比大小就不会：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/ApprovalStore.java" region="apply"
+```
+
+登记的回答和回调都走这一个方法。序号不比已经应用的大，就什么都不改。时间戳不能代替序号：两台机器的时钟可能差几十毫秒，同一毫秒里也可能有两次更新。
 
 ## 动手写
 
-### 第 1 步：实现授权码登录
+回到仓库根目录，把起始代码复制到 `workspace/9.20`：
 
-在 `authorize` 中只接受登记的 `lesson-web` 和回调地址，保存 code challenge 与签发时间。在 `token` 中校验客户端、回调、PKCE 和 TTL，通过后原子删除授权码。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.20" />
 
-```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/enterprise/Main.java" lines="53-95"
+起始代码能编译、能启动，要写的地方都标着 `TODO 第 N 步`，用到的 `import` 已经写在文件开头。代码在 `src/main/java/com/mll/bridge/`：
+
+- **第 1 步，登录**：`BridgeProperties.java`、`SecurityConfig.java`
+- **第 2 步，审批**：`ApprovalStore.java`、`ApprovalService.java`
+- **第 3 步，出站**：`Outbox.java`、`EnterpriseClient.java`、`CircuitBreaker.java`、`OutboxDispatcher.java`，还有 `ApprovalStore.java` 的 `apply`
+- **第 4 步，入站**：`BodyLimitFilter.java`、`WebhookVerifier.java`、`WebhookController.java`、`Inbox.java`、`InboxProcessor.java`，还有 `SecurityConfig.java` 的 `webhooks`
+
+其余文件已经写好：控制器、错误处理、审计、后台线程，还有首页的一个小工作台。表也建好了，在 `src/main/resources/db/migration/V1__create_tables.sql`，动手之前先看一眼申请单这张：
+
+```sql file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/resources/db/migration/V1__create_tables.sql" region="approvals"
 ```
 
-### 第 2 步：实现审批幂等和状态转移
+最后两行是约束。`unique (applicant, idempotency_key)` 让幂等键**按申请人区分**，ada 和 dan 用了同一个键互不相干。`check (decided_by <> applicant)` 是最后一道防线：代码忘了检查，数据库也不让自己批自己。
 
-在 `approval` 中先比较幂等键对应的请求体 hash，再创建 `pending` 资源。相同请求重放返回原资源，不同请求返回 `idempotency_conflict`。批准只接受 `pending`，重复批准返回 `approval_state_conflict`。
+想试试自己写到哪里了，可以把整套服务起起来，在 `workspace/9.20` 里运行：
 
-```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/enterprise/Main.java" lines="97-143"
+```bash
+node ../../lessons/stage-9/9-20-enterprise-integration/examples/serve.mjs
 ```
 
-### 第 3 步：验证 Webhook 签名和重放
+浏览器打开 `http://127.0.0.1:8080`，登录页上选 ada 提交，换个无痕窗口选 bob 批准。地址不要写成 `localhost`：身份提供方只跳回登记过的地址，换一个写法它就拒绝登录。
 
-读取并限制请求体，再校验时间戳和 HMAC。事件 ID 首次出现时返回 `duplicate:false`，相同事件和相同正文重放返回 `duplicate:true`，同一事件 ID 配不同正文返回 `event_id_conflict`。
+在终端里输入 `down`、`hang`、`denied`、`ok` 再回车，可以让企业系统停机、卡住、不认密钥、恢复。
 
-```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/enterprise/Main.java" lines="145-190"
+### 第 1 步：缺了密钥就别启动，用公司账号登录
+
+**要解决的问题**：服务带着空密钥启动，一切看起来正常，直到第一个回调进来。密钥为空时谁都能算出签名。
+
+配置类加上校验注解，Spring Boot 绑定配置时就会检查，不通过就启动失败：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/BridgeProperties.java" region="settings"
 ```
+
+`@Secret.Required` 是写好的注解，括号里是环境变量的名字，会写进提示。默认的提示是「不能为空」，部署的人看不出该去设哪一个。`application.yml` 里写的是 `${WEBHOOK_SECRET:}`，冒号后面留空：不设就是空字符串，交给这里来报错。
+
+密钥的类型不是 `String`，是 `Secret`：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/Secret.java" region="secret"
+```
+
+这样写是因为密钥最容易从打印里漏出去。`record` 自带的 `toString` 会列出每个字段，Spring Boot 启动失败时会打印不合格的值。类型换成 `Secret`，这些地方得到的都是 `***`，要用原文只能调用 `value()`。
+
+还有一种更隐蔽。密钥末尾多一个换行，服务照常启动，第一次发送时 `HttpClient` 才抛异常，说明里写着 `invalid header value`，后面跟着 `Authorization` 的**全部内容**。这句话一进日志，密钥就泄露了。所以在启动时就去掉空白、查好格式，记日志时也只写异常的类名，不写它的说明。
+
+然后是 `SecurityConfig`。先登记客户端：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/SecurityConfig.java" region="client"
+```
+
+9.16 用的是 `issuer-uri`，启动时要连得上身份提供方。那时一起停机、一起重启，谁先起来都不行。这里把三个地址直接写上，启动时就不用连了。代价是 `issuerUri(…)` 要记得自己写，**不写就不查 `iss`**，登录照样成功。
+
+过滤器链替换起始代码里的 `site`：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/SecurityConfig.java" region="site"
+```
+
+- `withPkce` 必须自己打开，9.16 讲过：有客户端密钥时默认不带。
+- 没登录时返回 401 和 JSON，不跳转。`/api` 是给页面里的脚本调用的，跳到登录页它没法处理，由页面自己决定去登录。
+- `defaultSuccessUrl` 的第二个参数是 `true`，表示登录以后总是回首页。不写的话，Spring Security 会跳回登录前被拒绝的那个地址。首页的脚本刚问过 `/api/me`，用户登录完看到的就是一段 JSON。
+- `failureHandler` 不把原因告诉浏览器。日志里也只写错误码，因为异常的说明里可能带着身份提供方返回的原文。
+
+最后，角色在 ID Token 的 `roles` 里，要自己变成权限：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/SecurityConfig.java" region="roles"
+```
+
+**容易漏的地方**：身份提供方卡住时，登录的请求会一直等。`BridgeApplication` 的 `main` 里给 JDK 的连接设了 3 秒时限，换令牌和取公钥都受它管，不用你改，但要知道它在那里。
+
+判题一次，41 条要求中应满足 8 条：
+
+<Command step={2} title="判题" command="pnpm lesson test 9.20" />
+
+### 第 2 步：提交、决定、过期、审计
+
+**要解决的问题**：重复提交只留一张；两个人同时决定只有一个成功；别人的单看不到；谁做了什么都查得到。
+
+`ApprovalStore` 有三条 SQL。`decide` 上面看过了，另外两条：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/ApprovalStore.java" region="insert"
+```
+
+`on conflict … do nothing` 把「有没有用过这个键」交给唯一约束。先查再插的话，两个同时到的请求都查不到，第二个会撞上约束，变成 500。
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/ApprovalStore.java" region="expire"
+```
+
+`returning id` 让数据库告诉你这次改了哪些，每一张都要记审计。
+
+业务规则在 `ApprovalService` 里。先是提交：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/ApprovalService.java" region="create"
+```
+
+键用过而内容不同，返回 409，不能悄悄返回旧的那张。用户改了事由再提交，会以为新的已经交上去了。
+
+服务端认的是键，键由页面来定，所以还要看页面怎么换它。首页的做法是**改了内容才换**：连点两下、没收到回答又点一次，带的都是同一个键，得到同一张单。请求没回来时按钮也是禁用的，但只靠禁用不够，隔 0.1 秒点两下，第二下时第一个请求已经回来了。
+
+再是查看。看不到和不存在，回答一模一样，否则拿编号一个一个试就知道哪些存在：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/ApprovalService.java" region="read"
+```
+
+然后是决定：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/ApprovalService.java" region="decide"
+```
+
+- 第一行就调用 `read`：看不到的人在这里得到 404。看得到、又不是申请人的，只可能是批准人，所以后面不用再查一次角色。
+- `outbox.append` 和 `audit.append` 在同一个 `@Transactional` 方法里，任何一个写不进去，状态也退回去。
+- 同一个人重复提交同一个决定，返回原来的结果。他可能只是没收到上一次的回答，不该看到报错。
+
+最后是清理过期：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/ApprovalService.java" region="expire"
+```
+
+**容易漏的地方**：`now()` 把时间截到了微秒。PostgreSQL 的 `timestamptz` 只存到微秒，Java 的 `Instant` 可能带纳秒。不截的话，第一次返回的时间和再查出来的不一样，幂等的回答就不相同了。
+
+判题一次，应满足 19 条。
+
+### 第 3 步：可靠地告诉企业系统
+
+**要解决的问题**：企业系统慢、断线、停机时，既不拖垮自己，也不丢事件，还不多登记。
+
+先写领取。租约就是把 `next_attempt_at` 推后，`failures` 先加一：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/Outbox.java" region="claim"
+```
+
+`for update skip locked` 让两个实例各领各的，不互相等。`order by` 里的 `case` 在平时得到的都是空值，等于只按 `id` 排，先批准的先发；`rotate` 为 `true` 时先比 `next_attempt_at`，最久没试过的排在前面。
+
+`failures` 领取时就加上，写结局时把不该计的还回去。反过来，等失败了再加，进程死在中间就漏掉了。写结局的 `settle` 已经写好了，它的条件里有 `attempts = :attempt`：租约过期、已经被别人重新领走的，不能再写结果。
+
+再写一次调用。`Retry-After` 由写好的 `RetryAfter.parse` 来读，没有这个头时得到 0：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/EnterpriseClient.java" region="submit"
+```
+
+等回答单独写成一个方法，因为有个坑：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/EnterpriseClient.java" region="await"
+```
+
+`HttpRequest` 自带的 `timeout` **只管到响应头到达**。对方发完响应头、内容发到一半停住，它就不管了，线程会一直等下去。`sendAsync` 拿到的是「整个响应都读完」的 `CompletableFuture`，在它上面限时，管的才是全程。
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/EnterpriseClient.java" region="receipt"
+```
+
+返回 200，内容却是一段「维护中」的 HTML，这在有网关的环境里很常见。只返回 `{}` 也一样，没有单号就不能当成功。按失败重试，反正带着同一个键。
+
+熔断器先写数次数的部分：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/CircuitBreaker.java" region="breaker"
+```
+
+`failures` 只有成功才清零，所以断开的时间过了、它却还够数，说明接下来这一次是探测。
+
+再写不用攒次数、一次就断开的两种：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/CircuitBreaker.java" region="pause"
+```
+
+`pause` 把 `failures` 直接拨到够数，这样停完以后那一次也算探测。写到这里可以先检查一下，在 `workspace/9.20` 里只运行熔断器的测试：
+
+```bash
+node ../../lessons/stage-9/9-20-enterprise-integration/examples/test.mjs -Dtest=CircuitBreakerTest
+```
+
+没有任何输出就是通过了。
+
+最后把它们串起来：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/OutboxDispatcher.java" region="dispatch"
+```
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/OutboxDispatcher.java" region="submit"
+```
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/OutboxDispatcher.java" region="failure"
+```
+
+- 先看熔断器，再领取。反过来的话，断开期间每隔一会儿就领一张又放回去，白白读写数据库，还打乱了探测的轮次。
+- 领到的单 `failures` 已经超过 4，说明前面有几次连结局都没写成，这一次不再发。
+- `probing` 要在发送之前问。发送以后再问，成功或失败已经改过熔断器了。
+- 失败以后先写结局，再告诉熔断器。下次能领的时间因此不会晚于断开结束的时间，恢复那一刻每张单都领得到，补发的先后才对。
+- 这个方法**不能加 `@Transactional`**，加了以后等网络的时候就占着连接。写结局的事务在 `DeliveryRecorder` 里，它是单独的类，调用时才会经过事务代理，自己调自己不生效，[9.15](/stage-9/9-15-transactions/) 讲过。
+- 审计里的 `sync.key_rejected` 只在刚开始不认的时候记，靠 `waitingForKey` 还是 `false` 来判断，所以也要在告诉熔断器之前。
+- 被拒绝时调用 `breaker.succeeded()`：对方好好地回答了我们，说明它没有坏。
+
+别忘了 `ApprovalStore.apply`，「原理」里看过，登记成功以后靠它记下单号。
+
+**容易漏的地方**：幂等键用的是 `delivery.eventId()`，写发件箱时就定好了。在 `submit` 里现生成一个，每次重试都是新的，企业系统就会多出几张单。
+
+判题一次，应满足 33 条。
+
+### 第 4 步：收下企业系统的回调
+
+**要解决的问题**：只收企业系统发的、刚发的、没收过的，而且马上回答。
+
+回调没有 Cookie，也不带 CSRF 令牌，走不通上面那条过滤器链。给它单独一条，排在前面：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/SecurityConfig.java" region="webhooks"
+```
+
+`permitAll` 看着吓人，意思只是「过滤器这里不查」，查的人是控制器。
+
+读请求体之前先限制大小。陌生人发来 1 GB，验签之前就得全读进内存：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/BodyLimitFilter.java" region="limit"
+```
+
+只看 `Content-Length` 不够：分块传输的请求没有这个头。多读一个字节，就知道超没超。这个过滤器对所有请求生效，提交申请也一样。
+
+验签：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/WebhookVerifier.java" region="verify"
+```
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/WebhookVerifier.java" region="sign"
+```
+
+比较用 `MessageDigest.isEqual`，它不管第几个字节不同，花的时间都一样。`String.equals` 遇到第一个不同就返回，攻击者可以从响应时间里一位一位地猜，2.14 讲过。签名先查、时间后查，这样时间不对时，知道对方至少是有密钥的，排查时少走弯路。
+
+验签也有写好的测试，在 `workspace/9.20` 里运行：
+
+```bash
+node ../../lessons/stage-9/9-20-enterprise-integration/examples/test.mjs -Dtest=WebhookVerifierTest
+```
+
+控制器：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/WebhookController.java" region="receive"
+```
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/WebhookController.java" region="parse"
+```
+
+参数类型是 `byte[]`，Spring 就把原始字节交给你，不解析。写成 `@RequestBody EnterpriseEvent`，进到方法里时已经解析完了，原来的字节也没了。
+
+收件箱：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/Inbox.java" region="save"
+```
+
+同一个编号、内容却不同，返回 409。这不是重放，是对方的编号出了错，悄悄丢掉会少一次更新。
+
+后台处理：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/main/java/com/mll/bridge/InboxProcessor.java" region="process"
+```
+
+取出、更新、记审计、标记处理过，都在一个事务里。中途出错全部回滚，它还在收件箱里，下次再来。没有对应申请单的也标成处理过，不然它会一直排在最前面，后面的都轮不到。
+
+判题一次，应满足全部 41 条。
+
+## 设计取舍
+
+### 登录会话放在内存里
+
+服务重启，所有人都要重新登录：
+
+```text title="运行输出（第 6 幕：批准以后、发出去之前，对接服务重启）"
+第 6 幕：批准以后、发出去之前，对接服务重启
+  bob 批准 → 200 status=approved syncStatus=pending
+  重启以后，ada 原来的会话 → 401 unauthorized
+  重新登录再看 → 200 status=approved syncStatus=completed
+  ada        approval.created      重启前批准
+  bob        approval.approved
+  system     sync.delivered        第 1 次发送，企业单号 INC-181
+  enterprise enterprise.completed  INC-181
+```
+
+申请单、待发送的事件都在，只有会话没了。换成 Spring Session 存进 Redis 就能保住，代价是多依赖一个 Redis，它停机时所有人都用不了。审批页面一天开几次，重新登录一次可以接受。要开多个实例时就得换了，否则下一个请求落到另一台上，又成了没登录。
+
+### 身份提供方停机时，已经登录的人照常用
+
+```text title="运行输出（第 5 幕）"
+第 5 幕：身份提供方停机
+  已经登录的 ada 提交申请 → 201 status=pending syncStatus=none
+  对接服务重启 → 启动成功
+  新来的 bob 登录 → 跳转 302，登录页打不开：ECONNREFUSED
+  身份提供方恢复，换了新的签名密钥，bob 登录 → 200 bob
+```
+
+登录以后只认自己的会话，不再去问身份提供方，这是它停机时还能用的原因。代价是员工离职、角色被收回，要等会话过期才生效，这里最长是闲置 30 分钟。要求立刻生效的场合，在做决定时再查一次角色，或者接收身份提供方的登出通知。
+
+### 熔断器记在内存里
+
+两个实例各记各的，对方停机时，一共要多失败几次才都断开，不影响正确性。放进数据库或 Redis 能省下这几次，却让每次调用都多一次读写。
+
+另外，真实环境里重试的间隔要加一点随机，这叫**抖动**。很多事件同时失败，间隔又一样，就会同时回来。这里只有一个发送线程，一次发一个，不会挤在一起，就省掉了。
+
+### 对方一直办不了，为什么 24 小时就放弃
+
+有的单会让对方每次都卡到超时，从我们这边看，和停机一模一样。没有上限，它会一直试下去，没有人知道。24 小时以后进死信，页面上显示 `failed`，人就看得到了。对方真的停机超过一天，这些单也会进死信，要靠人工重放；停机可能很长的话，把 `give-up-after` 调大。
+
+### 密钥不对，为什么不进死信，也不能悄悄等着
+
+401 换哪一张单都一样。让它们进死信，以后就要有人一张一张去重放；留在发件箱里，密钥能用了，就全部自动补发：
+
+```js file="../../../../lessons/stage-9/9-20-enterprise-integration/examples/drill.mjs" region="denied"
+```
+
+```text title="运行输出（第 7 幕，断开的时间从 1 秒开始）"
+第 7 幕：企业系统不认我们的 API 密钥
+对方出了错，密钥没有换：
+  bob 批准 → 200 status=approved syncStatus=pending
+  10 秒里被拒绝 4 次，syncStatus=pending
+  /healthz → key_rejected
+  对方恢复，我们什么都没做 → 200 status=approved syncStatus=completed
+  ada        approval.created      对方出错时批准
+  bob        approval.approved
+  system     sync.key_rejected     企业系统返回 401
+  system     sync.delivered        第 5 次发送，企业单号 INC-182
+  enterprise enterprise.completed  INC-182
+对方换了新密钥，我们改了环境变量，没有重启：
+  bob 批准 → 200 status=approved syncStatus=pending
+  10 秒里被拒绝 4 次，syncStatus=pending
+  重启以后 → 200 status=approved syncStatus=completed
+```
+
+但也不能每 10 秒问一次，又不告诉任何人。有的系统会把连续认证失败的账号锁住，那样换了密钥也没用。页面上又只显示 `pending`，和刚批准的一模一样，要到 24 小时以后才有人发现。所以间隔拉长到分钟级，同时让健康检查、页面、审计都说出来。
+
+密钥怎样才又能用，分两种情况：
+
+- **对方出了错，后来恢复**：我们什么都不用做，下一次探测成功就补发。代价是最多还要等 10 分钟。等不及就重启服务，熔断器记在内存里，重启就清零了。
+- **对方换了新密钥**：要改我们这边的 `ENTERPRISE_API_KEY`，然后**重启服务**，重启以后马上补发。环境变量在进程启动时就定下来了，之后再改，运行中的进程看不到。只改不重启，等多久都是 401，满 24 小时全部进死信。
+
+`/healthz` 这时仍然返回 200，`ok` 还是 `true`。部署平台看到失败会重启服务，可是重启治不好对方的问题。
+
+### 自己写重试，还是用现成的库
+
+Resilience4j、Spring Retry 都有现成的重试和熔断。它们的重试在内存里等，进程一退出就没了。对接外部系统，重试可能要持续几分钟，必须落库，所以重试用发件箱来做。熔断器本来就只需要内存，换成 Resilience4j 的 `CircuitBreaker` 完全可以，还能多得到按失败比例断开、监控指标。
+
+### 处理回调时一直出错的那一条
+
+`processNext` 总是取最早的一条。某一条每次都让程序抛异常，后面的就全等着。进入收件箱之前已经验过签名、查过每个字段，剩下的多半是数据库出错，那时后面的也处理不了，所以停下来等是对的。处理逻辑变复杂以后，要像 9.17 那样记次数、进死信。
+
+### 密钥怎么换
+
+`WEBHOOK_SECRET` 泄露了要换，两边不可能同时生效。常见做法是验签时同时接受新旧两个密钥，等对方换完，再去掉旧的。练习的选做题里有。
+
+### 和第 12 阶段的关系
+
+第 12 阶段的 `projects/stage12/enterprise` 也对接企业系统，站的位置却不同。本节的服务**接收**企业系统的回调；那里的 Java 连接器调用企业系统拿到结果，再自己签名，向工作台**发送** Webhook。收的那一侧分在两处：验签在 Rust 写的边车里，去重在 Node 写的 BFF 里。
+
+沿用的是签名的约定：`X-Webhook-Timestamp` 和 `X-Webhook-Signature` 两个请求头，`sha256=` 加十六进制，签的是时间戳、一个点、再加原始正文。其余不要照着本节去对：
+
+- **接口**：本节由浏览器访问 `/api/approvals`；那里由 BFF 带着内部令牌访问 `/v1/enterprise` 开头的地址。
+- **状态**：发件箱里一行的四个状态，名字和那里的投递记录一样；工作台收到了没有，那里叫 `localStatus`，不叫 `syncStatus`。
+- **存储**：本节用 PostgreSQL，那里的连接器和 BFF 各用一个 SQLite 文件。
+- **调用企业系统的凭证**：本节是固定的 API 密钥，那里是 [12.19](/stage-12/12-19-enterprise-identity/) 讲的短期访问令牌。
+- **发送失败**：那里每轮最多试三次，没有熔断器，进了死信由人重放，在 [12.20](/stage-12/12-20-outbox-webhook/) 和 [12.21](/stage-12/12-21-approval-replay/) 里讲。
 
 ## 常见错误
 
-### 授权码交换成功后仍能再次使用
+<Callout type="warning" title="两个批准人都看到处理成功，企业系统里登记了两次">
+  先查出 `pending`，再无条件地 `update`。两个请求都查到 `pending`，就都改成功，各写一个待发送的事件。自己一个人点怎么都测不出来。加 `synchronized` 也只管得住一个实例。把 `status = 'pending'` 写进 `update` 的 `where`，按改到的行数判断。
+</Callout>
 
-授权码是一次性凭证。交换成功必须在同一临界区删除。
+<Callout type="warning" title="申请单显示已批准，企业系统里却一直没有这张单">
+  去 `outbox` 里找这张单。没有它的行，是状态和事件没有一起提交：漏了 `@Transactional`，或者从同一个类里调用，绕过了代理。有行而状态是 `retry_wait`，看 `last_error`；是 `dead_letter`，说明已经放弃，要人来处理。
+</Callout>
 
-### 只用请求正文去重 Webhook
+<Callout type="warning" title="企业系统卡住几秒，连查看申请单都打不开了">
+  调用企业系统时开着事务。日志里是 `Connection is not available, request timed out`，数据库里能查到几个 `idle in transaction` 的连接。去掉 `dispatchNext` 上的 `@Transactional`，领取和写结局各自开事务。
+</Callout>
 
-重试请求正文可能变化，稳定的事件 ID才是去重键。正文变化时应报告冲突。
+<Callout type="warning" title="企业系统里同一张申请出现了好几个单号">
+  每次重试都生成一个新的 `Idempotency-Key`。第一次已经登记成功了，只是回答超时。键要在写发件箱时定下来，之后每次都用它。
+</Callout>
 
-### 先执行业务动作再写幂等记录
+<Callout type="warning" title="企业系统停机十分钟，恢复以后一批申请单都成了 failed">
+  每次失败都计了次数，没有区分是这张单办不成，还是对方整个停机了。停机期间每张单都把次数用完，进了死信。连不上、超时、503 不计次数，熔断以后的探测也不计。只把次数调大不解决问题，停机时间一长照样用完。
+</Callout>
 
-重试会产生第二次副作用。先记录幂等键和请求 hash，再推进资源状态。
-
-### 直接拼接外部回调地址
-
-只接受登记的完整回调地址，避免开放重定向。
-
-### 只检查签名不检查时间戳
-
-旧请求可能被重新发送。签名和时间戳必须一起校验。
+<Callout type="warning" title="企业系统的回调全都返回 401，两边打印出来的内容却一样">
+  验签用的不是收到的原始字节，而是解析以后再写出来的 JSON，空格或字段顺序变了。打印成对象看是一样的，要按字节比。用 `byte[]` 接请求体，先验签再解析。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="授权码交换成功后应如何处理原授权码？" options={['立即删除并拒绝再次交换','保留到服务重启','复制成两个新授权码','只写入访问日志']} answer={1} explanation="授权码是一次性凭证，成功交换后不能再次使用。" />
-<Quiz type="single" question="相同幂等键带不同正文时应返回什么？" options={['返回第一次资源并忽略差异','返回 idempotency_conflict','创建第二个审批资源','把正文拼接后继续执行']} answer={2} explanation="幂等键绑定请求语义，正文变化说明调用者复用了错误的键。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="bob 点了批准，服务器提交了事务，响应在路上丢了。bob 又点了一次批准。按本节的规格，他应当看到什么？"
+  options={['409，提示申请单已经由 bob 自己处理过', '200，和第一次的结果一样', '200，但企业系统会收到两次登记', '410，决定只能做一次']}
+  answer={2}
+  explanation="条件更新改到 0 行以后，再看是谁、做了什么决定：同一个人、同一个决定，就返回原来的结果。写发件箱在改到行之后，所以第二次不会再写。换成 carol 来点，或者 bob 改点拒绝，才是 409。"
+/>
+
+<Quiz
+  type="single"
+  question="攻击者抓到一条 2 分钟前的合法回调，原样再发一次。是哪一样挡住了它？"
+  options={['HMAC 签名', '时间戳的 5 分钟窗口', 'CSRF 令牌', '收件箱里事件编号的主键']}
+  answer={4}
+  explanation="原样重发，签名是对的；2 分钟在窗口以内，时间戳也过得去。只有事件编号重复了，插不进收件箱，于是返回 200，什么也不做。时间窗的作用是让编号不用永远留着：超过窗口的重放在验签那一步就挡住了。"
+/>
+
+<Quiz
+  type="single"
+  question="企业系统停机半小时，先是连不上，后来返回 500。发件箱里压着 20 张单。按本节的规格，它恢复的时候会怎样？"
+  options={['返回 500 的那段时间计满 4 次的单，已经进了死信', '20 张都还在，先探测一张，成功后补发其余的', '拿去探测过的那几张进了死信，其余的补发', '20 张都还在，但要有人手动重放才会再发']}
+  answer={2}
+  explanation="开头连不上的几次不计次数，然后熔断器断开，一张都不领，每 10 秒只探测一次。探测失败不计次数，返回 500 也一样。恢复后第一次探测成功，熔断器合上，其余的按批准的先后补发。超过 24 小时才会放弃。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些失败应当重试？选出所有正确的。"
+  options={['等了 2 秒没有回答', '422，字段不符合对方的要求', '503，对方正在重启', '200，内容是一段 HTML']}
+  answer={[1, 3, 4]}
+  explanation="超时、503 都可能过一会儿就好。200 加 HTML 多半是中间的网关在回答，企业系统有没有收到不知道，带同一个幂等键再问一次。422 是对方看懂了并且拒绝，同样的内容再发多少次都一样。"
+/>
+
+<Quiz
+  type="single"
+  question="回调接口的参数写成 `@RequestBody EnterpriseEvent event`，验签时用 `objectMapper.writeValueAsBytes(event)` 得到的字节。结果是什么？"
+  options={['能用，因为解析前后 JSON 的意思没有变', '能用，但每次要多做一遍序列化，慢一些', '对方的字段顺序不同，就验不过', '只有内容含中文时才会失败']}
+  answer={3}
+  explanation="签名盖住的是对方发出的那些字节。转成对象再写出来，字段的先后、空格、转义都按你这边的规则来，碰巧相同才能通过。自己测试时两边常用同一个库，刚好看不出来。"
+/>
+
+<Quiz
+  type="single"
+  question="回调「已办结，sequence 2」先处理完了，接着登记请求的回答「已受理，sequence 1」才到。`syncStatus` 最后是什么？"
+  options={['accepted，因为它最后到', 'failed，两边说法不一致', 'completed，序号 1 不应用', 'pending，要等企业系统下一次回调再定']}
+  answer={3}
+  explanation="两条路都走 `apply`，条件是 `sync_seq < :sequence`。序号 2 已经应用，1 改不到行。发件箱那一行照样标成 delivered，因为登记确实成功了。"
+/>
+
+<Quiz
+  type="single"
+  question="企业系统停机，发件箱里压着 200 个事件。这时 ada 提交申请、bob 批准，他们会看到什么？"
+  options={['批准很慢，要等到调用企业系统超时才返回', '批准成功，`syncStatus` 停在 pending', '批准失败，提示企业系统暂时不可用，请稍后再试', '能提交，但不能批准']}
+  answer={2}
+  explanation="批准只写自己的数据库，没有调用企业系统。同步状态停在 pending，页面可以据此显示「等待登记」。恢复以后后台补发。"
+/>
 
 ## 练习
 
-- 未登记的回调地址返回 4xx，且不生成重定向
-- 授权码校验 PKCE、TTL，并在成功交换后拒绝二次使用
-- 相同 `Idempotency-Key` 和正文返回同一审批资源
-- 同一幂等键的不同正文返回 `idempotency_conflict`
-- 审批只允许 `pending → approved`，重复批准返回状态冲突
-- Webhook 校验 HMAC 签名和 5 分钟时间戳窗口
-- 相同事件 ID 的重放只产生一次副作用，不同正文返回事件冲突
-- 超过 64 KiB 的请求体返回 `request_too_large`
+在 `workspace/9.20` 里按「动手写」完成四步。判题会检查 41 条要求，下面的命令都在仓库根目录执行：
 
-```text
-mvn -f lessons/stage-9/9-20-enterprise-integration/solution/pom.xml package
-node lessons/stage-9/9-20-enterprise-integration/tests/run-grade.mjs lessons/stage-9/9-20-enterprise-integration/solution /tmp/9-20-junit.xml
-curl -i 'http://127.0.0.1:4030/healthz'
+- 缺少任何一个密钥，或者 WEBHOOK_SECRET 短于 32 个字符，服务都拒绝启动，说出是哪一个，不打印它的值
+- 密钥首尾多了换行或空格，去掉再用；中间有换行、控制字符或全角字符，拒绝启动；启动失败的说明和日志里都不出现密钥
+- 没登录访问 /api 下的任何地址，都返回 401 和 JSON，不跳转
+- 登录走授权码加 PKCE：带上 S256 的 code_challenge、state 和 nonce；登录后换一个新会话，回到首页，/api/me 说出是谁、能不能审批
+- 回调里的 state 和发起登录时的不一样，登录失败，也不去换令牌
+- 回调地址里的参数编码坏了，返回 4xx 和 JSON，服务照常
+- ID Token 的签名、签发方、受众、有效期或 nonce 有一样不对，就不能登录
+- 写操作要带 CSRF 令牌；退出以后，原来的会话不能再用
+- 同一个 Idempotency-Key 提交同样的内容，得到原来那张申请单；内容不同返回 409
+- 页面上连点两下「提交申请」，两次用同一个 Idempotency-Key，只留下一张申请单；改了内容再提交，才是新的一张
+- 幂等键按申请人区分，两个人用了同一个键互不影响
+- 内容不对返回 400：不是 JSON、缺字段、类型不对、缺 Idempotency-Key；合法的内容原样保存
+- 申请单只有申请人和批准人看得到，别人得到的回答和不存在时一样
+- 申请人不能处理自己的申请，有批准人角色也不行；批准人能批准，也能拒绝
+- 两个批准人同时处理同一张申请，连的是同一个实例还是两个实例都一样：只有一个成功，另一个得到 409，只产生一个待发送的事件
+- 同一个人重复提交同一个决定，返回原来的结果，不再产生事件
+- 过了期限不能再处理，返回 410；后台清理时改成 expired，只改到期的
+- 状态、待发送的事件和审计要么一起写入，要么都不写，提交和过期也是这样
+- 审计记下谁在什么时候做了什么，只有看得到申请单的人能查
+- 处理过的申请会登记到企业系统，带着密钥和决定；收到回答后记下企业单号
+- 密钥末尾多了换行也照样登记；登记成功或失败，日志里都不出现密钥
+- 企业系统断开或返回 5xx、429、408 时重试：每次带同一个 Idempotency-Key，间隔 1 倍、2 倍地加长
+- 对方处理了却没办成，满 4 次进死信；连不上、超时、503 这类不计次数；422 直接进死信，也不算对方停机
+- 领走以后进程退出、没有结局，也计一次，满 4 次不再发送，进死信；自己的代码抛异常也一样；都不影响别的单
+- 返回 401、403 时不计次数，间隔从 10 秒开始加倍，最长 10 分钟；健康检查和审计里看得到，对方恢复以后自动补发
+- 429、503 带了 Retry-After 就整个停下，等够它说的时间，写成秒数或日期都认，最多 10 分钟；看不懂的当作没写
+- 一次调用从发出到读完响应有总时限，对方收了请求不回答、或者回答到一半停住，都会按时放弃
+- 等企业系统回答的时候，不占着数据库事务
+- 连着失败 3 次后熔断：断开的 10 秒里不领事件，也不调用；时间到了只探测一次，还是失败就再断开 10 秒
+- 企业系统停机 20 分钟，没有一张单进死信；恢复以后先探测一张，其余的按批准的先后补发，每张只登记一次
+- 上一次没成功，下一次就换最久没试过的单：3 张总是超时的排在最前面，后面 20 张也在 90 秒里都登记上
+- 探测轮着用不同的单，一张总是失败的单挡不住后面的；决定以后超过 24 小时还没登记上，才放弃
+- 领走的事件，租约到期以前别人领不到；领走的进程中途退出，到期后重新发送，键不变；两个实例同时领，不重复，也不互相等
+- 回调的签名不对、没带签名，或者时间戳和现在相差超过 5 分钟，都返回 401，什么都不记下
+- 先验签再解析：签名不对时内容是什么都返回 401；签名对了，JSON 坏掉、缺必填字段返回 400
+- 收到回调先返回 202，处理放到后台：申请单正被别人锁着，也不用等
+- 同一个事件重放多少次，业务动作都只发生一次；编号相同、内容不同返回 409
+- 处理到一半失败，什么都没改，事件还在收件箱里，下次接着处理
+- 回调乱序到达，旧的进展不覆盖新的；没有这张申请单的回调也不挡住后面的
+- 请求体超过 64 KiB 返回 413，分块传输、没有 Content-Length 的也一样
+- 服务重启以后，申请单、待发送的事件、没处理完的回调和审计都还在，后台接着做完
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.20" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.20" />
+
+<Command step={3} title="用自己的代码做故障演练" command="pnpm lesson demo 9.20 --mine" />
+
+<Note>
+  判题和演练会各起一个临时的 PostgreSQL，结束时连同数据一起删掉。找不到这个程序时，会说明怎么准备。对接服务的堆上限是 512 MB，代码里有停不下来的循环，会停下并说明，不会拖慢电脑。判题通常不到一分钟；第一次如果还缺依赖，会先联网下载，这段时间不算进判题限时。
+</Note>
+
+演练可以只走一幕。在 `workspace/9.20` 里运行，后面写幕的名字，有 `flow`、`concurrent`、`webhook`、`outage`、`idp`、`restart`、`denied`：
+
+```bash
+node ../../lessons/stage-9/9-20-enterprise-integration/examples/drill.mjs outage
 ```
+
+`src/test/java/com/mll/bridge/` 里有三个写好的测试，写完对应的步骤就会通过。熔断器和验签的不用启动应用，几十毫秒就跑完：
+
+```java file="../../../../lessons/stage-9/9-20-enterprise-integration/solution/src/test/java/com/mll/bridge/CircuitBreakerTest.java" region="breaker-test"
+```
+
+`ApprovalFlowTest` 要用数据库，由 `test.mjs` 起一个临时的。想加自己的测试，接着往里写，它们不参与判题：
+
+```bash
+node ../../lessons/stage-9/9-20-enterprise-integration/examples/test.mjs
+```
+
+还有两个选做题，不判题：
+
+1. 让 `WEBHOOK_SECRET` 支持新旧两个：加一个可以不填的 `WEBHOOK_SECRET_PREVIOUS`，验签时两个都试。先写测试，再改 `WebhookVerifier`。
+2. 清理收件箱。处理完超过 7 天的行可以删掉，想一想为什么不能只留 5 分钟：对方的重试会持续多久？
 
 ## 小结
 
-企业集成的可靠性来自短期一次性凭证、可核对的幂等键、单向状态转移和带时间窗口的签名验证。示例使用本地 fake 服务和进程内 Map，未覆盖真实 IdP、消息队列和持久化审计。
+- 先写规格：接口、状态、错误码、职责边界。申请单的决定和同步是两个状态，失败互不影响。
+- 每条边界认人的办法不同：浏览器凭会话加 CSRF 令牌，登录凭授权码加 PKCE，企业系统的回调凭 HMAC 签名。
+- 并发靠条件更新：检查写进 `where`，看改到几行。进程里的锁只管得住一个实例。状态、待发送的事件、审计在一个事务里。
+- 等网络的时候不开事务。领取、调用、写结局分成三段，靠租约和同一个幂等键保证重来不出错。
+- 时限保护自己，重试对付偶发的失败，熔断对付持续的失败。对方处理了却没办成、发到一半进程退出，才计次数；停机和探测都不计。密钥不对就拉长间隔，并且让人看得见。
+- 收回调：限大小、验签、解析、记进收件箱、回答 202，处理放到后台；重复靠事件编号，乱序靠序号。
+- 密钥缺了、格式不对就拒绝启动，不设默认值。用专门的类型装它，打印出来只有 `***`。
 
 ## 延伸阅读
 
-- [OAuth 2.0 授权码许可](https://www.rfc-editor.org/rfc/rfc6749#section-4.1)
-- [OAuth 2.0 PKCE](https://www.rfc-editor.org/rfc/rfc7636)
-- [Webhook 签名校验](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries)
+<ReadingList
+  links={[
+    { title: 'RFC 7636：Proof Key for Code Exchange', href: 'https://datatracker.ietf.org/doc/html/rfc7636' },
+    { title: 'RFC 2104：HMAC', href: 'https://datatracker.ietf.org/doc/html/rfc2104' },
+    { title: 'Spring Security 文档：OAuth 2.0 Login', href: 'https://docs.spring.io/spring-security/reference/servlet/oauth2/login/index.html' },
+    { title: 'PostgreSQL 文档：Read Committed 隔离级别', href: 'https://www.postgresql.org/docs/current/transaction-iso.html' },
+    { title: 'Amazon Builders’ Library：Timeouts, retries, and backoff with jitter', href: 'https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/' },
+    { title: 'Martin Fowler：CircuitBreaker', href: 'https://martinfowler.com/bliki/CircuitBreaker.html' },
+    { title: 'GitHub 文档：Validating webhook deliveries', href: 'https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries' },
+  ]}
+/>

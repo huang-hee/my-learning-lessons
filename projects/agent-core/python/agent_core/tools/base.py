@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -10,9 +10,20 @@ from agent_core.db.transaction import Database
 
 @dataclass(frozen=True, slots=True)
 class ToolContext:
-    db: Database
     owner: str
     run_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    result: dict[str, object]
+    """工具结果，写进 tool.completed 事件并交给模型。"""
+    persist: Callable[[Database], None] | None = None
+    """工具要写入数据库的内容。
+
+    工具自己不写库，交给执行器和 tool.completed 放在同一个事务里：分开写的话，
+    中间有一次 await，任务在这时被取消，会留下「笔记已保存、任务里却没有记录」。
+    """
 
 
 class ToolError(Exception):
@@ -65,11 +76,11 @@ class Tool[Args: ToolArguments](ABC):
             return sorted({str(item["loc"][0]) for item in error.errors() if item["loc"]})
         return []
 
-    async def execute(self, args: Mapping[str, object], context: ToolContext) -> dict[str, object]:
+    async def execute(self, args: Mapping[str, object], context: ToolContext) -> ToolOutput:
         return await self.run(self.arguments.model_validate(args), context)
 
     @abstractmethod
-    async def run(self, args: Args, context: ToolContext) -> dict[str, object]:
+    async def run(self, args: Args, context: ToolContext) -> ToolOutput:
         """执行工具。耗时的工具要在 await 处响应取消，尽快停下。"""
 
 

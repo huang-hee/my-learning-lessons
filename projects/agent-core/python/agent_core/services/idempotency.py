@@ -9,14 +9,8 @@ from agent_core.store.runs import Run, find_run_by_idempotency_key
 from agent_core.web.errors import ApiError
 
 # region 幂等键
-IdempotencyKey = Annotated[
-    str | None, Header(alias="Idempotency-Key", min_length=1, max_length=255)
-]
-"""Idempotency-Key 请求头：没带时为 None；带了但长度不在 1～255 时，和请求体的错误一起报 400。
-
-min_length、max_length 按码点计：Python 的 len 本来就数码点，
-不像 JavaScript 的 length 数 UTF-16 码元。
-"""
+IdempotencyKey = Annotated[str | None, Header(alias="Idempotency-Key", pattern=r"^[!-~]{1,255}$")]
+"""Idempotency-Key 请求头：没带时为 None；带了但不是 1～255 个可见 ASCII 字符时报 400。"""
 
 
 def request_hash_of(input: str, session_id: str | None) -> str:

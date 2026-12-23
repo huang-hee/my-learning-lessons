@@ -2,212 +2,578 @@
 lesson: '5.9'
 language: react
 goals:
-  - 写出含多个命名输入和输出的 React Flow 节点
-  - 判断两条边是否连接同一对端口，并拒绝类型不兼容的连线
-  - 写出从目标节点查回源节点的成环检测
-  - 写出复用连线规则且失败时保留原图的批量导入
+  - 写出端口由种类和参数算出来的节点，并让连线跟上端口的增减和换位
+  - 判断一条候选连线能不能接：端口、类型、重复、条数和成环
+  - 写出能删除、能改接、能用键盘操作的自定义连线
+  - 区分该存进文件的图和只属于界面的状态，写出带版本号的读写
 prerequisites:
   - '5.8'
 ---
 
 ## 为什么需要
 
-差旅知识库 `travel` 中，制度 `expense-policy` 第 2 版（`v2`）规定每晚住宿上限为 650 元。画布里，「读取制度」的输出是一段条款引用，「核对地区」的输入有两个，一个接条款，一个接上游核对结论。如果两条线最后都只写成 `policy → region`，后续执行器就分不清把条款交给哪个输入。
+差旅知识库 `travel` 中，制度 `expense-policy` 第 2 版规定每晚住宿上限为 650 元。画布里，「读取制度」的输出是一段条款引用，「核对地区」的输入有两个，一个接条款，一个接上游核对结论。如果两条线最后都只写成 `policy → region`，后续执行器就分不清把条款交给哪个输入。
 
 核对地区的结论先流向核对金额，再流向起草通知。如果把起草通知的「复核请求」接回核对地区，两个端口的数据类型完全匹配，整个流程却排不出先后顺序。
 
-本节接着用受控画布，给端口身份、数据类型和有向依赖立约定。样例数据来自本地。5.10 会处理编辑历史和保存载入，5.11 再让流程逐步执行。
+节点里还要能填参数。条件分支的出口个数由使用者决定，删掉一个出口时，接在上面的线怎么办？图存进文件，过几个月再用新版本打开，多出来的节点种类又怎么显示？这一节把这些规则定下来，5.10 的编排器和 5.11 的逐步执行会接着用。样例数据都在本地。
 
 <Command step={1} title="打开参考画布" command="pnpm lesson demo 5.9" />
 
 ## 原理
 
-### 端口 ID 决定数据交给谁
+### 端口编号决定数据交给谁
 
-端口是节点明确声明的数据入口或出口。`Handle` 把端口放到画布上，拖线结果带四个字段。比如住宿条款接到地区检查的制度条款时，`source` 是 `policy`，`sourceHandle` 是 `excerpt`，`target` 是 `region`，`targetHandle` 是 `citation`。
+端口是节点声明的数据入口或出口，在画布上用 `Handle` 画出来。拖出一条线，得到四个字段：`source`、`sourceHandle`、`target`、`targetHandle`。住宿条款接到地区检查时，它们依次是 `policy`、`citation`、`region`、`citation`。
 
-`Port.kind` 表示数据类型。本节的 `citation` 是条款引用，`decision` 是核对结论。端口名可以改成「报销条款」，只要稳定的 ID `excerpt` 仍在，历史连线就能找到它。不同节点可复用同一个端口 ID，比如核对地区和核对金额都有 `previous`，节点 ID 会限定查找范围。
+端口上显示的名字可以改，编号不能改。把「制度条款」改成「报销条款」，旧连线照样找得到它；把编号 `citation` 改了，旧文件里的线就断了。不同节点可以用同一个端口编号，节点编号会限定查找范围。同一个节点的输入和输出也可以同名，画布把两个方向分开查。
 
-重复连线比较四个字段。只比较两端节点会误拒同一对节点之间的另一条合法连线。只比较系统分配的边 ID 会漏掉内容相同、ID 不同的连线。本节直接用四个字段生成稳定的边 ID：
+判断两条线是不是同一条，要比较全部四个字段。只比较两端的节点，会误拒同一对节点之间的另一条合法连线。连线自己的 `id` 则只用来认出这条线，里面不要放端点：改接以后端点变了，它还是原来那条线。
 
-```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/workflow.ts" region="edge-identity"
+### 端口由种类和参数算出来
+
+一种办法是把端口列表放进每个节点的 `data`。麻烦在于同一份信息存了两遍：给「核对金额」加一个输入，所有旧文件都要跟着改。练习换一种办法，用一张登记表写明每种节点有哪些参数和端口，节点只记种类和参数：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/workflow.ts" region="region-branch"
+
 ```
 
-### 判断一条边会不会围成环
+条件分支的出口由 `params.cases` 推出来，端口编号是 `case:` 加分支的 `id`，不用下标。用下标的话，去掉第一个分支，原来接第二个分支的线会悄悄改接到第三个。
 
-候选边是 **源 → 目标**。从目标出发，只沿已有边的箭头走。能走到源，就能接上候选边回到起点。假如改成从源找目标，已有路径和新边同方向时会判错。例如已有 `A → B → C` 时，加 `A → C` 是合法的捷径，加 `C → A` 才会围成环。
+分支的 `id` 还有一个用处。执行时从 `value` 端口收到上游的内容，取出 `params.field` 指定的字段，值是字符串并且和某个 `id` 完全相同，就走那个出口，收到的内容原样送出去。一个都对不上，这个节点算失败，不会随便挑一个出口。条件写在节点的参数里，不写在连线上，所以存进文件的连线只有端点。
+
+端口会变，就要处理两件事：
+
+- **端口没了，线要一起去掉。** 画布不会替你删，它只是画不出这条线，数据里还留着。用 `setNodes` 去掉一个节点也一样，接在上面的线要自己删；只有按删除键和 `deleteElements` 会把线一起带上。
+- **端口挪了位置，要让画布重新量。** 画布把每个端口的位置量好存着，画线时直接用。卡片尺寸变化时它会自动重量，所以增加分支不用管。两个分支互换位置，卡片高度没变，它就不知道。这时调用 `useUpdateNodeInternals()` 返回的函数。只在次序变化时调用：卡片刚放上去时画布自己会量，每张卡片都再叫它量一遍，每次又要更新整张图，300 个连着线的节点要画近 3 秒，不多叫这一遍是 0.2 秒，1000 个节点也不到 1 秒。
+
+<Figure
+  name="stage-5/5-9-custom-nodes-edges/port-remeasure"
+  alt="三张条件分支卡片。换位之前，连线从第二行的未超上限出发。换位以后画布没有重新量，连线还从第二行出发，那里已经是超出上限。调用 updateNodeInternals 以后，连线从第一行的未超上限出发。"
+  caption="图 1　换位以后不重新量，连线会停在旧位置"
+/>
+
+### 节点里能打字，也能拖
+
+整个节点都是拖动的把手。在输入框里按住鼠标选文字，画布会当成拖节点。给表单外面包一层 `className="nodrag"`，画布看到这个类名就不开始拖动。类似的还有 `nopan`（按住时不平移画布）和 `nowheel`（滚轮留给里面的长列表）。只包表单，不要包整张卡片，否则节点就拖不动了。
+
+在输入框里按退格键不会删掉节点。焦点在 `input`、`select`、`textarea` 或可编辑元素里时，画布不响应快捷键。**按钮不在这个名单里**：选中条件分支，焦点移到某个「×」按钮上，再按退格键，删掉的是整个节点。给表单外面那一层再加上 `nokey` 类名，从里面发出的按键画布就都不管了。
+
+参数属于图，放在 `data` 里，不要放进输入框组件自己的 state，否则导出时拿不到。更新时只给这个节点换新的 `data`，其他节点保持原来的对象，5.8 量过为什么。画布按编号通知节点，所以打一个字只渲染一个节点组件。
+
+### 一条线能不能接
+
+<Figure
+  name="stage-5/5-9-custom-nodes-edges/check-order"
+  alt="流程图，候选连线依次检查六项：两个端口都存在吗，两端是同一个节点吗，数据类型能接吗，这对端口已经连着吗，输入端口还能再接吗，目标能走回源吗。任何一项不满足就给出对应的拒绝原因，全部通过后可以连接。"
+  caption="图 2　先查便宜的，最后才走整张图"
+/>
+
+**类型。** 只允许类型相同，很快就不够用：「附加材料」要的是文字，条款和结论都能转成文字。所以登记的是「这个输入端口还接受哪些类型」。转换只有一个方向，文字不能当结论用。
+
+**条数。** 一个输入端口接了两条线，执行时用哪条的数据？这必须提前定下来。练习的约定是默认只能接一条；写了 `many: true` 的端口可以接多条，收到的是一组结论。画布自己不管条数，`Handle` 没有「最多几条」这个设置。
+
+**必接。** 反过来，有的输入端口空着，节点就没法执行，登记时写上 `required: true`。它和上面几项不同，不能拿来拒绝一条线：图是一步步画出来的，中途总有端口还空着。所以它只提醒，不拦着接线和保存。必填的参数空着也一样提醒。
+
+**成环。** 候选连线是 **源 → 目标**。从目标出发，只沿已有连线的箭头走。能走到源，接上候选连线就回到了起点。假如改成从源找目标，已有路径和新线同方向时会判错。例如已有 `A → B → C`，加 `A → C` 是合法的捷径，加 `C → A` 才会围成环。
 
 <Figure
   name="stage-5/5-9-custom-nodes-edges/connection-cycle"
   alt="已有实线从核对地区指向核对金额，再指向起草通知。虚线候选从起草通知回到核对地区。沿已有实线已经能从候选目标核对地区走回候选源起草通知，加入虚线就会成环。"
-  caption="图 1　沿已有边从候选目标走回候选源，就能确认成环"
+  caption="图 3　沿已有连线从候选目标走回候选源，就能确认成环"
 />
 
-把已有边按源节点建一张下游索引，再用栈遍历可达节点。这就是深度优先搜索。记录访问过的节点可避免汇合分支反复展开，也能在遇到异常数据里的环时结束。建索引与最多扫描全图的成本随节点数和边数线性增长。
+把已有连线按源节点建一张下游索引，再用栈走遍能到达的节点，这就是深度优先搜索。走过的节点要记下来。它不只是为了防止死循环：图里没有环，两条路汇合到同一个节点时，不记就会把后面的部分再走一遍。每层两个节点、都接到下一层的两个节点，走完一共要多少步：
 
-### 拖线、提交和导入的检查时机
+```bash
+node lessons/stage-5/5-9-custom-nodes-edges/examples/cycle-cost.ts
+```
 
-拖动时，React Flow 调用 `isValidConnection` 判断候选端点能否连接。松手后，应用在更新边列表时再判一次，读取 reducer 手里当前那份列表。同一次渲染后提交两次，第二次就会看到第一次已添加的边。连接面板也派发同样的动作。
+```text title="运行输出（毫秒数随电脑变化）"
+5 层：记下走过的节点，走 15 步；不记，走 31 步
+10 层：记下走过的节点，走 35 步；不记，走 1023 步
+20 层：记下走过的节点，走 75 步；不记，走 1048575 步
+1000 个节点、2970 条连线：检查一条 0.4 ms，导入整份文件 413.8 ms
+```
 
-导入时先解析 JSON，再检查四个字段。每通过一条就放进临时边列表，下一条连线基于这个列表检查。这会抓到只在文件内部形成的重复或环。全部通过后一次性更新画布，批次中途出错时继续显示导入前的边。
+每多一层，不记的步数翻一倍。这样的图画出来只有几十个节点，页面却会卡住。最后一行的导入慢在每条线都重建一次索引，几千条线以内还能接受，再多就建一份索引、边加边更新。
 
-在仓库根目录运行 `node lessons/stage-5/5-9-custom-nodes-edges/examples/check-links.ts`，前三幕直接调用连线校验，第四幕导入含有相同回边的一批连线：
+### 拖线途中就告诉人能不能接
+
+三个回调分工不同：
+
+| 回调                | 什么时候调用                                 | 用来做什么                     |
+| ------------------- | -------------------------------------------- | ------------------------------ |
+| `isValidConnection` | 拖动途中，指针靠近一个端口时每移动一次调一次 | 返回能不能接，要快，不能改状态 |
+| `onConnect`         | 在能接的端口上松手                           | 把线加进图里                   |
+| `onConnectEnd`      | 每次松手都调，不管成没成                     | 说明为什么没接上               |
+
+`isValidConnection` 返回 `true` 时，画布给目标端口加上 `valid` 类名。起始代码的 `style.css` 已经写好：靠近时能接的端口多一圈绿边，不能接的变红。不传这个回调，每个端口看起来都能接。
+
+这些都只是**提前反馈**，挡不住别的入口：
+
+- 右侧的「连接端口」面板直接提交，不经过拖线。
+- 代码里调用 `useReactFlow()` 的 `addEdges`、`setEdges`、`updateEdge`。以后做粘贴、自动布局时都会用到。它们不经过 `onConnect`，结果以 `add`、`replace` 变更的形式从 `onEdgesChange` 交出来。
+- 导入文件。
+
+在每个入口各写一遍检查，迟早会漏一个。漏了的后果是图里有一条非法的线，存成文件后自己都打不开。所以规则放在数据这一层：所有改连线的动作最后都调用 store 的 `changeEdges`，它把新的列表和当前的比一遍，新加的、换了端点的逐条检查，有一条不合格，整批都不收。改节点同样只有一个 `changeNodes`：节点没了、换了编号、少了端口，就在这里去掉悬空的线；换了种类，同名端口的类型和条数可能不一样，剩下的线再逐条查一遍。store 的类型里只有 `getState` 和 `subscribe`，没有 `setState`，在别处直接改状态通不过类型检查。
+
+这要求连线是**受控**的。用 `defaultEdges` 时列表在画布内部，`addEdges` 直接改它，连 `onEdgesChange` 都不调用，没有地方可以拦。
+
+检查时总是用**当前的**节点和连线。用一开始的 `initialNodes` 去查，后来增加的分支端口会全被当成不存在。
+
+在仓库根目录运行下面的命令，直接用几条候选连线调这个函数：
+
+```bash
+node lessons/stage-5/5-9-custom-nodes-edges/examples/check-links.ts
+```
 
 ```text title="运行输出"
-第 1 幕 · 条款接到结论输入：输出与输入的数据类型不一致。
-第 2 幕 · 重复连接住宿条款：这对端口已经连接。
-第 3 幕 · 通知回连核对地区：目标节点已能沿已有连线回到源节点。
-第 4 幕 · 导入同一批连线：第 4 条连线。目标节点已能沿已有连线回到源节点。
+条款接到上游结论：输出与输入的数据类型不一致。
+条款接到附加材料：可以连接。
+同一对端口再连一次：这对端口已经连接。
+同一对节点换一对端口：可以连接。
+核对金额连回核对地区：目标节点已能沿已有连线回到源节点。
+把连回去的那条写进文件再导入：第 4 条连线：目标节点已能沿已有连线回到源节点。
+没完成：核对金额（amount）的「制度条款」没有接线
+没完成：条件分支（branch）的「判断依据」没有接线
 ```
+
+倒数第三行是导入，用的是同一个 `findRejection`。每通过一条就放进临时列表，下一条基于这个列表检查，才能发现只在文件内部形成的重复和环。全部通过才更新画布。最后两行是空着的必接端口，说明里写着是哪个节点的哪个端口。
+
+### 选中、删除和改接一条线
+
+连线也有选中和删除，和节点一样走变更。`onEdgesChange` 没接上，点了线没有反应，按删除键也没用。删除节点时，画布会把相连的线一起放进删除，同样从 `onEdgesChange` 交出来。
+
+自定义连线是一个组件，收到两端的坐标，返回路径。`getSmoothStepPath` 算出路径和中点，`BaseEdge` 画线，外面多画一条看不见的宽线，方便点中。中点放按钮有一个坑：选中的线会被抬到最上层，盖住写在 `EdgeLabelRenderer` 里的按钮，看得见却点不动。`EdgeToolbar` 会跟着线一起抬高，默认只在选中时出现，也不随画布缩放。
+
+改接是拖动线的一端换到别的端口。传了 `onReconnect`，画布才会在线的两端放出把手。检查时要当这条线不存在：「制度条款」只能接一条，占着它的正是要改接的这条线。`isValidConnection` 不知道你在改接哪条，要在 `onReconnectStart` 里自己记下来。还有一处容易挡住改接：给输出端口写了 `isConnectableEnd={false}`，线的起点就再也拖不到别的输出端口上，因为这时输出端口是拖动的终点。
+
+键盘怎么办？节点和连线能用 Tab 到达，回车选中，删除键删掉。端口不行，`Handle` 没有 `tabIndex`，键盘没有办法拉线。所以右侧的面板不是可有可无：两个原生的下拉框加一个按钮，键盘、读屏和拖不准鼠标的人都靠它。连线清单每行有一个删除按钮，也是同样的理由。原生控件自带键盘行为，图标按钮要补上名称，这两点 [5.3](/stage-5/5-3-components-tokens/) 讲过。
+
+### 画布上存什么
+
+存进文件的图只有这些：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/document.ts" region="document-types"
+
+```
+
+其他东西分成两类，都不存：
+
+| 内容       | 例子                                           | 为什么不存                                   |
+| ---------- | ---------------------------------------------- | -------------------------------------------- |
+| 能算出来的 | 端口列表、节点标题、连线的颜色和箭头           | 从种类和参数就能算出来，存了会和登记表对不上 |
+| 界面状态   | `selected`、`dragging`、`measured`、正在拖的线 | 只对这一次打开有意义                         |
+
+认识的节点只读登记过的参数，写回时也只有这四个字段。文件里多出来的字段，例如别人手写的 `note`，或者某个参数旁边多了一项，导入再导出就没有了。要保留它们，得像下面的占位卡片那样把原样存着。
+
+`params` 里只放能写成 JSON 的值。函数、组件和 `Date` 不行。
+
+`version` 从第一天就要有。登记表会变，已经存下的文件不会自己变。读文件时先看版本，按顺序一版一版改到最新，再检查内容。每一版只写「上一版到这一版」，不用为每个旧版本各写一套读取代码。5.10 存下的文件没有参数，就是这里的第 1 版。
+
+比当前更新的版本要直接拒绝，猜着读可能丢东西。版本相同、节点种类不认识，是另一种情况：可能是别人装了扩展，或者这种节点已经下线。整份拒绝的话，人连图都看不到；丢掉这个节点，一保存就再也找不回来。练习的办法是画一张占位卡片，照样连着线，导出时把文件里的原样写回去。它里面有什么都不检查，连 `params` 都可以没有：
+
+```bash
+node lessons/stage-5/5-9-custom-nodes-edges/examples/migrate.ts
+```
+
+```text title="运行输出"
+read 画成 step
+price 画成 unknown
+check 画成 step
+sort 画成 step
+{"id":"read","kind":"policy","position":{"x":0,"y":0},"params":{"documentId":"expense-policy"}}
+{"params":{},"id":"price","kind":"price-lookup","position":{"x":280,"y":0},"vendor":"试用接口"}
+{"id":"check","kind":"region","position":{"x":280,"y":200},"params":{"region":"全国"}}
+{"id":"sort","kind":"branch","position":{"x":560,"y":200},"params":{"field":"result","cases":[{"id":"c1","label":"超出上限"},{"id":"c2","label":"未超上限"}]}}
+link-1 接到 price 的 source
+link-2 接到 sort 的 value
+版本是 9：文件的版本是 9，这里只能打开第 1 版和第 2 版。
+版本是 valueOf：文件的版本是 "valueOf"，这里只能打开第 1 版和第 2 版。
+编号重复：第 2 个节点的编号重复。
+端口写错：第 1 条连线：请从存在的输出端口连到存在的输入端口。
+```
+
+前四行是打开一份第 1 版的文件，接着是导出的节点：认识的补上了默认参数，不认识的连 `vendor` 都还在。
+
+`link-2` 说明另一种旧内容。条件分支的输入端口原来叫 `decision`，后来改成了 `value`。前面说过端口编号不能改，真要改，就得在读文件时把旧连线的端点一起换掉，并且只换接到条件分支的，起草通知也有一个叫 `decision` 的输入。这次改名没有改变文件的结构，版本号没有升，两版的文件都要换。
+
+JSON 里写得下 `1e999`，读进来却是 `Infinity`，再写出去变成 `null`，下次就打不开了。所以读和写都只收有限的数字，遇到了就说明是哪一项。
+
+查版本用的是 `Map`，不是普通对象。写成 `migrations[version]`，文件里的 `version` 恰好是 `"valueOf"` 时，查到的是对象自带的方法，拿它去迁移就会抛异常。
+
+### 与后端的关系
+
+[4.16](/stage-4/4-16-multi-agent-workflows/) 的执行器在服务端读这样一张图。文件格式相同，节点种类两边各登记一份，`branch` 两边一致：
+
+| `branch` | 规定                                                              |
+| -------- | ----------------------------------------------------------------- |
+| 输入端口 | `value`，必接，只能接一条线                                       |
+| 参数     | `field` 必填；`cases` 必填，每项有 `id` 和 `label`，`id` 不能重复 |
+| 输出端口 | 每个分支一个，编号是 `case:<id>`                                  |
+
+登记表各写各的，靠一份样例文件核对：判题会导入 `tests/shared.json`，里面是两个 `branch`，内容和 4.16 的 `shared.json` 相同，读进来再导出要一模一样。文件里缺了 `field` 或 `cases`，两边都不收：替它填一个默认值，等于替写文件的人决定走哪条分支。其他种类只在一边登记，拿到对方的文件，画布会画成占位卡片，执行器会说明不认识哪一种。
+
+画布能保证的是：端口都存在，类型对得上，没有环，必接的端口和必填的参数空着时提醒过。请求可以绕过画布，这些服务端都要再查一遍。空着的端口在画布上只是提醒，在服务端就要拒绝运行。`field` 是空字符串时，4.16 运行前查不出来，执行到这个节点才报 `no_such_case`，所以画布上的提醒别忽略。
+
+哪一步先跑、失败怎么办，由执行器决定，5.11 会在画布上显示它的进度。
 
 ## 动手写
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.9" />
+<Command step={2} title="启动自己的画布" command="pnpm lesson demo 5.9 --mine" />
 
-在 `workspace/5.9` 下改文件。每步结束回仓库根目录运行 `pnpm lesson test 5.9`，也可以用 `pnpm lesson demo 5.9 --mine` 看画布。起始代码有四个节点和一条初始连线的记录，但卡片还没有端口，起始判题 0/9。
+要改的文件在 `workspace/5.9/src/`：
 
-### 第 1 步：用声明渲染真实端口
+- `StepCard.tsx`：节点卡片和端口，第 1 步。
+- `flowStore.ts`：图的状态和动作，前三步。
+- `rules.ts`：连线规则，第 2 步。
+- `Canvas.tsx`、`RemovableEdge.tsx`、`style.css`：把规则和连线操作接到画布，第 2、3 步。
+- `document.ts`：文件的读写，第 4 步。
 
-把 `src/WorkflowCard.tsx` 全文替换为下面的代码。`workflow.ts` 里已经定义各个节点的 `data.ports`。给每个 `Handle` 传入声明中的 `id` 和 `direction`，让输出在右侧、输入在左侧。把 `nodeTypes` 定义在模块级，React Flow 渲染节点时可持续使用同一组组件定义。
+登记表 `workflow.ts`、节点里的表单 `ParamsForm.tsx`、右侧面板和连线清单已经写好。每改完一步，用 `pnpm lesson test 5.9` 判题。它和 5.8 一样要用电脑上的 Chrome 或 Edge。
 
-```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/WorkflowCard.tsx" region="workflow-card"
+### 第 1 步　画出端口，跟上端口的变化
+
+打开 `StepCard.tsx`，给 `@xyflow/react` 的导入加上 `useUpdateNodeInternals`，给 `react` 的导入加上 `useEffect` 和 `useRef`。然后替换 `PortRow` 和 `StepCard`：
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/StepCard.tsx" region="port-row"
+
 ```
 
-判题应满足 1/9。初始那条边接到「核对地区」的制度条款端口。试着从条款引用拖到上游结论，此时仍可以添加，修复在下一步。
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/StepCard.tsx" region="step-card"
 
-### 第 2 步：在连线前同时检查端口和整张图
+```
 
-编辑 `src/rules.ts`。保留现有的导入、`Rejection` 和 `rejectionText`。在 `validateConnection` 前加入 `canReach`：
+`order` 只由端口编号拼成，改分支的名字不会触发重新量。`nodeTypes` 写在模块里，不在渲染时新建，5.8 量过它的代价。
+
+再到 `flowStore.ts`，给 `./workflow.ts` 的导入加上 `portsOf`，在 `export const flowStore` 上面加一个函数：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/examples/steps/step1/src/flowStore.ts" region="drop-dangling"
+
+```
+
+替换 `changeNodes`：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/examples/steps/step1/src/flowStore.ts" region="change-nodes"
+
+```
+
+再替换 `setParams`，它也走 `changeNodes`：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/examples/steps/step1/src/flowStore.ts" region="set-params"
+
+```
+
+节点和连线在同一次更新里改掉。分两次的话，中间会渲染一次「端口没了，线还在」的图。拖动节点每移动一次都会调用 `changeNodes`，先比较编号和 `data`，没变就不用算端口。只比较 `data` 会漏掉换编号：`updateNode` 能改节点的 `id`，连线却还指着旧编号。`keepValid` 用的规则在第 2 步才写，现在它什么都不会去掉。
+
+试一下：从「未超上限」拖线到起草通知，点它的上移按钮，线应该跟着走；再点旁边的 ×，线应该消失。判题应满足 **3 条**。
+
+### 第 2 步　在接上之前检查
+
+编辑 `rules.ts`。把第一行的导入换成下面两行，因为规则要调用登记表里的函数：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/rules.ts" lines="1-2"
+
+```
+
+再把 `export type Link` 下面的内容全部换成下面五段。前三段检查一条线，对照图 2 看顺序：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/rules.ts" region="can-feed"
+
+```
 
 ```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/rules.ts" region="can-reach"
-```
 
-将 `validateConnection` 完整替换为下面的实现。查端点时同时核对 ID 和方向。自环直接排除，之后检查类型和重复，最后才做遍历。
+```
 
 ```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/rules.ts" region="validate-connection"
+
 ```
 
-起始代码中的 `App.tsx` 已把规则接入两处。画布的 `isValidConnection` 读取当前边用于预览。提交时，画布或连接面板调用 `connect`，在 reducer 更新时用 `state.edges` 再检查：
+第四段检查一批线。端点没变的线已经查过，跳过它们，选中一条线就不用重查整张图：
 
-```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/App.tsx" region="graph-update"
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/rules.ts" region="find-rejection"
+
 ```
 
-判题应满足 7/9。如果第 1 步试过添加错误连线，先刷新页面恢复初始画布。拖「核对地区」的结论到「核对金额」的上游结论，计数从 1 到 2。再次尝试这对端口，状态显示「这对端口已经连接。」，计数保持为 2。
+第五段列出还缺哪些接线和参数。画布下方的「还没完成」清单、导出和导入后的状态文字都已经在用它：
 
-### 第 3 步：先在临时图中验证，再替换当前图
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/rules.ts" region="find-unfinished"
 
-将 `src/importEdges.ts` 全文替换为下面两段，按顺序拼接。第一段将每条输入转换为含四个字符串字段的连线请求。这里仅取端点字段，边的显示选项和标识仍由应用生成。
-
-```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/importEdges.ts" region="read-connection"
 ```
 
-第二段解析 JSON 数组，从空临时边列表开始，把候选逐条交给同一个 `validateConnection`。发生错误时返回条目序号和拒绝原因。允许空数组，用它可以清空现有连线。
+在 `flowStore.ts` 里，给 `./rules.ts` 的导入加上 `findRejection`，替换 `changeEdges`：
 
-```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/importEdges.ts" region="import-edges"
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/examples/steps/step2/src/flowStore.ts" region="change-edges"
+
 ```
 
-判题应满足 9/9。运行自己的画布，点「填入合法样例」再「校验并替换连线」，应显示「已导入 3 条连线。」。点「填入成环样例」再提交，应收到第 4 条成环的原因，当前画布保持三条合法连线。也可以直接在画布上拖「起草通知」的复核请求到「核对地区」的上游结论，观察同样的拒绝。
+面板用的 `connect` 已经在调用 `changeEdges`，导入文件用的 `readDocument` 已经在调用 `findRejection`，写到这里它们就都有了检查。
+
+最后让画布在拖线途中就给提示。`flowStore.ts` 的 `check` 已经写好，每次都读当前的图。在 `Canvas.tsx` 的导入里加上 `type FinalConnectionState`，在 `return` 上面加一个函数：
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/examples/steps/step2/src/Canvas.tsx" region="explain"
+
+```
+
+线可以从输出往输入拖，也可以反过来拖，所以先按端口的方向分清哪边是输出。两边都是输出或都是输入时没有对应的四个字段可查，直接说明端口不对。再替换「第 2 步」和下面的 `onConnect`：
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/examples/steps/step2/src/Canvas.tsx" region="connection-props"
+
+```
+
+试一下：从「适用条款」拖到核对金额的「上游结论」，不要松手，端口应该变红；松手后画布下方说明原因。再用右侧面板选同样两个端口，也应该被拒绝。判题应满足 **7 条**。
+
+### 第 3 步　让连线能删、能改接
+
+在 `flowStore.ts` 里替换 `onEdgesChange`，以及下面的 `removeEdge` 和 `reconnect`：
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/flowStore.ts" region="changes"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/flowStore.ts" region="edge-actions"
+
+```
+
+`onEdgesChange` 里没有直接写回列表，而是交给 `changeEdges`，代码里加的线就是在这里拦下的。改接时编号不变，选中状态和以后挂在这条线上的内容就都还在。再改 `RemovableEdge.tsx`：导入里加上 `EdgeToolbar` 和 `flowStore`，导入下面加一行 `const { removeEdge } = flowStore.getState();`，再往下到文件末尾的内容全部换成：
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/RemovableEdge.tsx" region="removable-edge"
+
+```
+
+再到 `Canvas.tsx`。从 `react` 导入 `useRef`，在组件里加一行：
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/Canvas.tsx" lines="40-41"
+
+```
+
+`explain` 和 `isValidConnection` 里的两处 `actions.check(ends)` 都改成 `actions.check(ends, reconnecting.current)`，然后替换第 3 步的注释：
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/Canvas.tsx" region="reconnect-props"
+
+```
+
+这个值只在事件里读写，不影响画面，用 `ref` 就够了。
+
+最后看左下角的缩放控件，三个按钮是绿色的方块，图标几乎看不见。画布的样式写在 `@layer xyflow` 里，你写的样式不在任何层里。**没有分层的样式总是赢过分了层的，和选择器写得多具体无关**（`!important` 除外），于是 `style.css` 里的 `button {}` 把控件的底色和内边距都改了。把两条 `button` 规则限定到自己的区域：
+
+```css file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/style.css" lines="269-281"
+
+```
+
+`button.secondary` 不会选中控件，但上面的规则变具体了，它和它的 `:hover` 也要在前面加上 `:is(.connection-panel, .edge-list)` 才能盖过去。最后给三个按钮起中文名，加在 `Canvas.tsx` 的 `labels` 里，替换第 3 步的注释：
+
+```tsx file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/Canvas.tsx" region="control-labels"
+
+```
+
+判题应满足 **10 条**。
+
+### 第 4 步　读写带版本号的文件
+
+这一步只给要求，改 `document.ts` 里四处标着「第 4 步」的地方：
+
+- `toDocument` 按 `FlowDocument` 写出图。认识的节点只写四个字段，位置只写 `x` 和 `y`；不认识的节点把 `data.raw` 原样写回去，只更新位置。连线只写五个字段。
+- `migrations` 里补上第 1 版到第 2 版。第 1 版的节点没有 `params`，用 `workflow.ts` 的 `defaultsOf` 补上这个种类的默认值，导入里加上它；没登记过的种类，它给空对象。要改的可能不是对象，用 `isFields` 判断过再展开。
+- `migrate` 在返回之前，把接到 `branch` 的 `decision` 端口改成 `value`。两版的文件都要改，其他种类的同名端口不动。
+- `readNode` 遇到登记表里没有的种类，用 `workflow.ts` 的 `createUnknown` 返回一个占位节点，把文件里的原样交给它，导入里也要加上这个函数。`readGraph` 读连线时会把用到的端口填进去。
+
+<details>
+<summary>参考写法</summary>
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/document.ts" region="to-document"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/document.ts" region="migrate"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/document.ts" region="rename-input"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-9-custom-nodes-edges/solution/src/document.ts" region="read-node"
+
+```
+
+`Object.hasOwn` 不能换成 `kind in steps`：`in` 会查到原型上，种类写成 `toString` 的节点会被当成认识的。`migrations` 用 `Map` 也是这个原因。
+
+</details>
+
+判题应全部满足：
+
+```text title="运行输出（节选）"
+全部 12 条要求都满足了。
+```
 
 ## 常见错误
 
-### 输入端口能用作连线起点
+### 调换分支以后，连线停在端口原来的位置
 
-按端口名找到声明后就接受，漏查了方向。检查 `sourceHandle` 时限定 `source`，检查 `targetHandle` 时限定 `target`。节点或端口 ID 找不到时直接拒绝。
+卡片高度没变，画布没有重新量端口。端口的次序变化以后调用 `updateNodeInternals(id)`。增加一个分支时线是对的，因为卡片变高了，所以这个错误很容易漏掉。
 
-### 类型不同的两个端口也能连接
+### 在输入框里选文字，节点跟着跑
 
-只检查 `Handle` 的方向和位置，没有比较两个端口的 `kind`。给连接面板选择住宿条款作为输出、上游结论作为输入，就能复现这种错误。
+表单外面没有 `nodrag`。反过来，把 `nodrag` 加到整张卡片上，节点就再也拖不动了。
 
-### 同一对节点换一对端口后连不上
+### 端口看着能接，松手后却没有连线
 
-把 `source + target` 当作边唯一标识会把多端口节点合并。判重需要两端节点 ID 和两端端口 ID，共四项。
+只在 `onConnect` 里检查，没有传 `isValidConnection`。线拖过去时端口是「可以接」的样子，松手才被拒绝。两处用同一个函数，一处给提示，一处把关。
 
-### 闭环前的一条边能连上
+### 改接时总是说「只能接一条」
 
-只查已有边里有没有 `目标 → 源` 这条直连边，漏掉经过多个节点的路径。从目标用栈一直向下游查，地区 → 金额 → 通知也能被发现。
+检查时把正在改接的线也算进去了。把它的编号传给检查函数，先从列表里去掉。改接结束要清空记下的编号，否则下一次普通连线也会跳过它。
 
-### 导入报错后工作流已经变了
+### 连线上的删除按钮点不动
 
-在循环里一条一条更新画布时，前两条可能已生效，第 3 条才失败。让导入函数先返回完整的新边列表，提交失败时仍用原列表。
+选中的线抬到了按钮上面。用 `EdgeToolbar`，或者自己给按钮写一个比选中的线（1000 起）更高的 `z-index`。`EdgeLabelRenderer` 里的内容默认也不接收鼠标，还要写 `pointerEvents: 'all'`。
+
+### 缩放控件里看不到图标
+
+页面自己的 `button {}` 盖过了画布的样式。任何第三方组件把样式放进 `@layer` 时都会这样。全局样式尽量只写字体和颜色变量，按钮的外观写在自己的类上。
+
+### 拖线拦得住，代码加的线却进了图
+
+检查只写在 `isValidConnection` 和 `onConnect` 里，`onEdgesChange` 直接把变更写回了列表。`addEdges`、`setEdges`、`updateEdge` 走的正是这条路。让所有改连线的动作都经过 `changeEdges`，在那里检查。
+
+### 导入一份坏文件，页面没有任何说明
+
+用普通对象当查找表：`migrations[version]`、`steps[kind]`。文件里写着 `"valueOf"` 时查到的是对象自带的方法，读文件的函数抛了异常，后面显示原因的那一行没有执行；写着 `"constructor"` 时查到的是 `Object`，它原样返回参数，版本永远升不上去，页面就卡死了。查找表用 `Map`，或者先用 `Object.hasOwn` 判断。来自文件和网络的字符串都要这样对待。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="把卡片上的「制度条款」改成「报销依据」。旧连线要继续命中原输入，应该保留哪个值？"
-  options={['这个输入的稳定端口 ID', '卡片上端口标签的文案', '端口在卡片中的坐标', '当前节点的显示标题']}
+  question="把卡片上的「制度条款」改成「报销依据」。旧连线要继续接到原来的输入，应该保留哪个值？"
+  options={['这个端口的编号', '卡片上端口的名字', '端口在卡片里的坐标', '当前节点显示的标题']}
   answer={1}
-  explanation="旧边保存 targetHandle，和 target 一起定位到输入端口。标签或坐标变了，连线端点仍有相同的身份。"
+  explanation="连线存的是 targetHandle，和 target 一起找到输入端口。名字和坐标变了，端口还是同一个。"
 />
 
 <Quiz
   type="single"
-  question="已有 A.out1 → B.in1，现拖 A.out1 → B.in2，且两个端口方向、类型兼容。按本节规则怎么处理？"
-  options={['拒绝，因为 A 和 B 已经相连', '拒绝，因为 out1 在画布上已连过一次', '允许，因为这是不同的端口组合', '先删除原连线，把 out1 移到第二个输入']}
+  question="已有 A.out1 → B.in1，现在拖 A.out1 → B.in2，两个端口方向和类型都合适。按本节的规则怎么处理？"
+  options={[
+    '拒绝，因为 A 和 B 之间已经有一条连线了',
+    '拒绝，因为 out1 这个输出已经用过一次',
+    '允许，四个字段不完全相同',
+    '先删掉原来的连线，再把 out1 接到 in2',
+  ]}
   answer={3}
-  explanation="目标端口不同，四元组不同。已有 A → B 和候选是同方向，单凭这条已有边不会构成从 B 返回 A 的路径。"
+  explanation="目标端口不同，不算重复。输出端口不限条数。两条线同方向，也不会成环。"
 />
 
 <Quiz
   type="single"
-  question="已有 A → B → C → D。输入和输出都匹配。哪根候选边加入时会成环？"
+  question="已有 A → B → C → D，输入和输出都匹配。加哪条连线会成环？"
   options={['A → C', 'B → D', 'A → D', 'D → B']}
   answer={4}
-  explanation="候选的目标 B 已能经 C 到达源 D，接上 D → B 闭环。A → D 只是给正向路径增加一条捷径。"
+  explanation="候选的目标 B 已经能经过 C 走到源 D，接上 D → B 就闭合了。A → D 只是多一条捷径。"
 />
 
 <Quiz
   type="single"
-  question="拖线预览检查已通过。两个添加动作在同一次渲染后连续提交，为何 reducer 要重查第二个动作？"
-  options={['重新读取 DOM 中端口的颜色', '使用已包含第一个动作的当前边列表', '刷新节点尺寸才能重新生成端口 ID', '按边 ID 的字符长度处理冲突']}
+  question="节点里有 3 个动态输出端口。哪种变化以后必须自己调用 updateNodeInternals？"
+  options={[
+    '新增第 4 个端口，卡片高了一行',
+    '第 1 个和第 2 个端口互换位置',
+    '节点被拖到画布的另一个位置',
+    '第 2 个端口的显示名字改了',
+  ]}
   answer={2}
-  explanation="预览用的是它运行那刻的边。reducer 顺序处理动作，第二次检查能看到第一次已添加的边。"
+  explanation="卡片变高会触发尺寸变化，画布自动重新量。拖动时端口跟着节点一起走。改名字不影响位置。只有互换位置时卡片尺寸不变，画布不知道。"
 />
 
 <Quiz
   type="multi"
-  question="用户粘贴一批要替换当前图的连线。哪些处理可以保证文件有坏边时仍保留当前图？"
-  options={['先用临时列表记录这批已通过的边', '每条合法边立即追加到画布', '全通过时一次性替换画布的边', '始终只对着导入前的边检查']}
+  question="导入一份文件，要保证里面有坏连线时画布不变。哪些做法是需要的？"
+  options={[
+    '通过检查的连线先放进临时列表',
+    '每通过一条就立刻加到画布上',
+    '全部通过以后一次换掉节点和连线',
+    '每条连线都对着导入前的图检查',
+  ]}
   answer={[1, 3]}
-  explanation="在临时列表内能看到同一批此前的合法边。始终用旧图会漏掉批内的冲突，也可能被将要移除的旧边干扰。"
+  explanation="临时列表里能看到同一份文件中前面的连线。对着导入前的图检查，会漏掉文件内部的重复和环，还会被马上要换掉的旧连线干扰。"
 />
 
 <Quiz
   type="single"
-  question="导入对象里有 sourceHandle: null，而这个节点目前只有一个输出。按本节输入契约怎么做？"
-  options={['拒绝这条记录并反馈条目位置', '用节点标题作为输出端口的 ID', '挑唯一的输出端口补上空字段', '默认为符合目标端口类型的第一个输出']}
+  question="isValidConnection 已经检查过，为什么把线加进图里之前还要再查一次？"
+  options={[
+    '面板和导入都不经过拖线',
+    '拖线的检查只在松手以后才运行一次',
+    '画布会改掉传给 onConnect 的端口编号',
+    'isValidConnection 的返回值只影响连线的颜色',
+  ]}
   answer={1}
-  explanation="连线完全由四个字符串字段标识。静默补端口可能把旧文件的数据接到语义已变化的输出，应该由发出文件的一方明确端点。"
+  explanation="它在拖动途中就会运行，返回 false 时 onConnect 不会被调用。但键盘面板、文件导入和代码里的 addEdges 走的是别的路，要在改数据的地方把关。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些应该存进文件？"
+  options={[
+    '每个节点当前是否选中',
+    '条件分支有哪几个分支',
+    '从登记表算出来的端口列表',
+    '节点在画布上的位置',
+  ]}
+  answer={[2, 4]}
+  explanation="分支是使用者填的参数，位置是使用者摆的，丢了就找不回来。选中只对这次打开有意义，端口可以从种类和参数算出来。"
+/>
+
+<Quiz
+  type="single"
+  question="打开一份版本号相同的文件，里面有一种登记表里没有的节点。练习里怎么处理？"
+  options={[
+    '跳过它，提示已经忽略了 1 个节点',
+    '拒绝整份文件，请使用者升级到新版本',
+    '按第一种已知节点的样子显示出来',
+    '画占位卡片，导出时原样写回',
+  ]}
+  answer={4}
+  explanation="跳过以后一保存，这个节点就永远没了。按别的种类显示会接错端口。占位卡片让人看得见图，又不丢内容。"
 />
 
 ## 练习
 
-实现三步后运行判题。判题检查 9 条要求：
-
-1. 画布按名称和方向呈现各个节点端口
-2. 拒绝不存在的节点、缺失端口或反向端口
-3. 只允许数据类型相同的输出和输入相连
-4. 按两端节点和端口判重
-5. 拒绝方向和类型都正确的自环
-6. 沿目标的下游查找源节点，拒绝间接成环
-7. 画布拖线与连接面板都只提交合法连线
-8. 导入先读取完整端口字段，再逐条检查候选图
-9. 合法导入替换整批连线，坏批次保留当前画布
+- 每个节点按登记表画出输入和输出端口，端口有名称和数据类型
+- 在节点里填参数不会带走节点，也不会让其他节点重新渲染
+- 增减、调换分支以后，连线跟着端口走，去掉的分支只带走它自己的线
+- 类型对得上的端口才能接，松手之前就标出能不能接
+- 重复、超过条数、连到自己和成环的连线都接不上，拖线、面板和代码加线都一样
+- 很多条路汇合的图，查环的步数不会成倍增加
+- 文件有错时说明是哪一处，没接的必接端口和没填的参数会列出来，但不拦着保存
+- 能用连线上的按钮、清单里的按钮删线，删节点时它的线一起删掉
+- 拖动连线的一端可以改接，编号不变，不能接时保留原来的连线
+- 只用键盘能接线、删线，缩放按钮看得见图标、有中文名称
+- 导出的文件只有图的内容，第 1 版的文件和后端的样例也能打开
+- 不认识的节点显示成占位卡片，导出时原样写回
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.9" />
-
 <Command step={2} title="判题" command="pnpm lesson test 5.9" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.9" />
 
-<Command step={3} title="查看自己的画布" command="pnpm lesson demo 5.9 --mine" />
+判题只看页面：拖线、改接、按键盘，再看画布、连线清单、状态文字和导出的文件。状态放在哪里、规则怎么拆，都不限制。页面上已有的名称要保留，例如「当前连线」清单和「流程 JSON」文本框，判题靠它们找到控件。它要启动浏览器，判一次约 4 秒。读屏软件实际念出来的内容和触屏上的拖线测不到，要自己试。
+
+想继续练，可以把 5.8 的撤销搬过来。注意去掉分支时节点和连线是一起变的，要算一步。
 
 ## 小结
 
-- 命名端口让边明确指向数据的输入和输出。边的业务身份由两个节点 ID 和两个端口 ID 决定。
-- 遍历现有有向边，检查候选目标能否回到候选源。
-- 交互预览和实际写入都复用同一规则。导入用临时图逐条检查，整批通过才提交。
+- 连线靠四个字段定位，端口编号不能随便改。端口从种类和参数算出来，变了要删掉失效的线，次序变了要重新量。
+- 规则放在改数据的唯一入口 `changeEdges`，导入用同一个检查函数，拖线时的提示只是提前告诉人。查环时记下走过的节点。
+- 连线的选中和删除走 `onEdgesChange`，改接时先当自己不存在。端口不能用键盘操作，要另外给一个入口。
+- 文件里只有种类、参数、位置和连线，带版本号。旧版本和旧端口名在读文件时改好，不认识的节点保留原样。
 
 ## 延伸阅读
 
-- [React Flow 的命名端口和多端口示例](https://reactflow.dev/learn/customization/handles)
-- [React Flow 的连线事件与候选校验回调](https://reactflow.dev/api-reference/react-flow)
-- [React Flow 的成环检查示例](https://reactflow.dev/examples/interaction/prevent-cycles)
+- [React Flow：自定义节点](https://reactflow.dev/learn/customization/custom-nodes)
+- [React Flow：端口](https://reactflow.dev/learn/customization/handles)
+- [React Flow：自定义连线](https://reactflow.dev/learn/customization/custom-edges)
+- [React Flow：阻止成环的示例](https://reactflow.dev/examples/interaction/prevent-cycles)
+- [MDN：@layer 的优先级](https://developer.mozilla.org/en-US/docs/Web/CSS/@layer)

@@ -9,7 +9,8 @@ from agent_core.db.transaction import Database
 def open_database(path: str) -> Database:
     """打开数据文件并建表。
 
-    整个进程只有这一个连接，只在事件循环所在的线程里用（为什么不放进单独的线程，见 README）。
+    整个进程只有这一个连接，只在事件循环所在的线程里用。
+    为什么不放进单独的线程，见 projects/agent-core/python/README.md 的「SQLite 的用法」。
     check_same_thread 保持默认的 True：哪天有人把处理函数写成 def（FastAPI 会放进线程池执行），
     从别的线程用这个连接会立即报错，而不是悄悄地让两个线程的事务交错在一起。
     """

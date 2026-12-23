@@ -1,7 +1,18 @@
-pub fn nightly_limit(version: &str) -> u32 {
-    if version == "v1" { 500 } else { 650 }
+/// 一笔住宿报销申请，金额单位是元。
+#[derive(Debug)]
+pub struct Claim {
+    pub nights: u32,
+    pub amount: u32,
 }
 
-pub fn total_limit(per_night: u32, nights: u32) -> u32 {
-    per_night * nights
+impl Claim {
+    /// 按每晚额度算出这次住宿的总上限。
+    pub fn total_limit(&self, per_night: u32) -> u32 {
+        per_night * self.nights
+    }
+}
+
+/// 制度版本对应的每晚额度。
+pub fn nightly_limit(version: &str) -> u32 {
+    if version == "v1" { 500 } else { 650 }
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { Api } from '../src/harness/api.ts';
 import { useTarget } from '../src/harness/fixtures.ts';
 import { expectResponseStatus, expectStatus } from '../src/harness/status.ts';
 
@@ -13,8 +14,8 @@ function corsHeaders(headers: Headers): string[] {
   return [...headers.keys()].filter((name) => name.startsWith('access-control-allow-'));
 }
 
-async function preflight(baseUrl: string, origin: string): Promise<Response> {
-  return fetch(`${baseUrl}/v1/runs`, {
+async function preflight(api: Api, origin: string): Promise<Response> {
+  return api.fetch('/v1/runs', {
     method: 'OPTIONS',
     headers: {
       Origin: origin,
@@ -50,7 +51,7 @@ describe('第 8 步 跨域', () => {
   });
 
   it('白名单内的来源的预检请求不需要密钥，返回 204 和允许的方法、请求头', async () => {
-    const response = await preflight(fixture().target.baseUrl, ALLOWED);
+    const response = await preflight(fixture().api, ALLOWED);
     await expectResponseStatus(response, 204);
     expect(response.headers.get('access-control-allow-origin')).toBe(ALLOWED);
     const methods = (response.headers.get('access-control-allow-methods') ?? '').toUpperCase();
@@ -66,7 +67,7 @@ describe('第 8 步 跨域', () => {
       headers: { Origin: DENIED },
     });
     expect(corsHeaders(response.headers)).toEqual([]);
-    const pre = await preflight(fixture().target.baseUrl, DENIED);
+    const pre = await preflight(fixture().api, DENIED);
     expect(corsHeaders(pre.headers)).toEqual([]);
   });
 
@@ -75,7 +76,7 @@ describe('第 8 步 跨域', () => {
       headers: { Origin: ALLOWED },
     });
     expect(corsHeaders(response.headers)).toEqual([]);
-    const pre = await preflight(noCors().target.baseUrl, ALLOWED);
+    const pre = await preflight(noCors().api, ALLOWED);
     expect(corsHeaders(pre.headers)).toEqual([]);
   });
 });

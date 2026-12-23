@@ -10,6 +10,7 @@ import {
   setToolCallStatus,
   type ToolCall,
 } from '../store/tool-calls.ts';
+import { isWellFormed } from '../text.ts';
 import { findTool } from '../tools/registry.ts';
 import { ToolError, type Tool } from '../tools/types.ts';
 import type { ApprovalDecision } from './active-runs.ts';
@@ -160,8 +161,8 @@ async function executeTool(
 
   try {
     // 工具应当响应 signal 尽快停下；不响应的工具，到时间也不再等它，按超时或取消处理
-    const result = await untilAborted(
-      tool.execute(args, { db, owner: run.owner, runId: run.id, signal: toolSignal }),
+    const { result, persist } = await untilAborted(
+      tool.execute(args, { owner: run.owner, runId: run.id, signal: toolSignal }),
       toolSignal,
     );
     signal.throwIfAborted();
@@ -169,6 +170,8 @@ async function executeTool(
     const content = JSON.stringify(result);
     const completed = events.append(run.id, 'tool.completed', { call_id: callId, result }, () => {
       const at = now();
+      // 工具的写入和它的记录在同一个事务里：任务已经结束时，两者都不会发生
+      persist?.(db);
       recordToolResult(db, callId, { status: 'completed', result: content }, at);
       insertToolMessage(deps, run, callId, tool.name, content, at);
     });
@@ -248,11 +251,14 @@ function insertToolMessage(
   });
 }
 
-/** 参数必须是 JSON 对象；不是合法 JSON，或是数组、数字等其他值时返回 undefined。 */
+/** 参数必须是 JSON 对象；不是合法 JSON、字符串里有落单的代理项，或是数组、数字等其他值时返回 undefined。 */
 function parseArguments(raw: string): Record<string, unknown> | undefined {
   try {
     const value: unknown = JSON.parse(raw);
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
+    return typeof value === 'object' &&
+      value !== null &&
+      !Array.isArray(value) &&
+      isWellFormed(value)
       ? (value as Record<string, unknown>)
       : undefined;
   } catch {

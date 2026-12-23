@@ -1,6 +1,7 @@
 """3.1 判题：照 JS 直觉翻译的工具函数。每个测试的 docstring 第一行就是判题输出里的要求。"""
 
 import copy
+import random
 from collections.abc import Callable
 from types import ModuleType
 
@@ -204,7 +205,7 @@ def test_progress_percent(chat_utils: ModuleType) -> None:
         ((23, 40), 58),  # 57.5
         ((29, 200), 15),  # 14.5
         ((1, 200), 1),  # 0.5
-        ((1, 201), 0),  # 略小于 0.5，直接取整
+        ((1, 201), 0),  # 略小于 0.5，不能进一
         ((1, 3), 33),
         ((2, 3), 67),
         ((7, 7), 100),
@@ -214,7 +215,11 @@ def test_progress_percent(chat_utils: ModuleType) -> None:
     ]
     for (done, total), expected in cases:
         actual = run(percent(chat_utils, done, total))
-        reason = f"将 {done * 100}/{total} 直接取整" if total else "total 为 0 时直接返回 0"
+        reason = (
+            f"{done * 100}/{total} 四舍五入到整数，正好一半时进一"
+            if total
+            else "total 为 0 时直接返回 0"
+        )
         assert_equal(
             f"progress_percent({done}, {total})：{reason}",
             expected=expected,
@@ -230,25 +235,51 @@ def test_progress_percent(chat_utils: ModuleType) -> None:
             )
 
 
+def assert_ranked(note: str, *, expected: list[tuple[str, int]], actual: object) -> None:
+    if isinstance(actual, list) and actual != expected:
+        pairs = [tuple(item) if isinstance(item, list) else item for item in actual]
+        if pairs == expected:
+            note = "次数和顺序都对，但每一项要是元组 (工具名, 次数)，返回的是列表 [工具名, 次数]"
+    assert_equal(note, expected=expected, actual=actual)
+
+
 def test_rank_tools(chat_utils: ModuleType) -> None:
     """rank_tools 按调用次数从多到少排，次数相同的按工具名的码点顺序"""
     names = ["fetch", "search", "code", "search", "calc", "fetch", "write", "code", "calc"]
     calls = [{"tool": name} for name in [*names, "search"]]
     before = copy.deepcopy(calls)
     ranked = run(lambda: chat_utils.rank_tools(calls))
-    assert_equal(
+    if ranked is None:
+        raise AssertionError(
+            explain(
+                "rank_tools 返回了 None：是不是忘了 return，或者返回了 items.sort(...)？"
+                "list.sort 原地排序，自己返回 None，要返回新列表用 sorted",
+                expected="排好序的 (工具名, 次数) 列表",
+                actual="None",
+            )
+        )
+    assert_ranked(
         "调用顺序 fetch、search、code、search、calc、fetch、write、code、calc、search："
         "search 3 次排第一；calc、code、fetch 都是 2 次，按码点顺序排",
         expected=[("search", 3), ("calc", 2), ("code", 2), ("fetch", 2), ("write", 1)],
         actual=ranked,
     )
     assert_unchanged("传入的 calls 不能被改动", before=before, after=calls)
-    assert_equal(
+    assert_ranked(
         "Fetch、fetch、code 各调用一次，保留大小写，先排大写 F，再排小写 c、f",
         expected=[("Fetch", 1), ("code", 1), ("fetch", 1)],
         actual=run(
             lambda: chat_utils.rank_tools([{"tool": name} for name in ("fetch", "code", "Fetch")])
         ),
+    )
+    # 每次判题随机生成一份调用记录，结果和判题自己数的比
+    tools = [random.choice(["calc", "code", "fetch", "Search", "write"]) for _ in range(12)]
+    counted = [(name, tools.count(name)) for name in sorted(set(tools))]
+    counted.sort(key=lambda item: item[1], reverse=True)
+    assert_ranked(
+        f"调用顺序 {'、'.join(tools)}：次数多的在前，次数相同的按码点顺序",
+        expected=counted,
+        actual=run(lambda: chat_utils.rank_tools([{"tool": name} for name in tools])),
     )
     assert_equal(
         "rank_tools([]) 返回空列表", expected=[], actual=run(lambda: chat_utils.rank_tools([]))

@@ -1,0 +1,503 @@
+{
+  "cases": [
+    {
+      "mistake": "调用方看到了空字符串",
+      "edits": [
+        {
+          "file": "executor.py",
+          "find": [
+            "    except ValueError as error:",
+            "        raise ToolInputError(\"工具参数无效\") from error",
+            "    except OSError as error:",
+            "        raise ToolUnavailableError(\"工具服务不可用\") from error"
+          ],
+          "replace": ["    except Exception:", "        return \"\""]
+        }
+      ],
+      "fails": [
+        "参数错误和服务错误转成各自的工具异常并保留原因，其他异常原样抛出",
+        "批次用 ExceptionGroup 报出所有工具失败，并注明出错位置"
+      ]
+    },
+    {
+      "mistake": "看到了 ToolInputError，却找不到它的原因",
+      "edits": [
+        {
+          "file": "executor.py",
+          "find": "raise ToolInputError(\"工具参数无效\") from error",
+          "replace": "raise ToolInputError(\"工具参数无效\")"
+        }
+      ],
+      "fails": [
+        "参数错误和服务错误转成各自的工具异常并保留原因，其他异常原样抛出",
+        "批次用 ExceptionGroup 报出所有工具失败，并注明出错位置"
+      ]
+    },
+    {
+      "shortcut": "遇到第一个失败就停下，后面的调用不跑",
+      "edits": [
+        {
+          "file": "executor.py",
+          "find": "            failures.append(error)",
+          "replace": "            raise ExceptionGroup(\"批次工具调用失败\", [error]) from None"
+        }
+      ],
+      "fails": ["批次用 ExceptionGroup 报出所有工具失败，并注明出错位置"]
+    },
+    {
+      "mistake": "一次故障打出了两遍",
+      "edits": [
+        {
+          "file": "executor.py",
+          "find": "# region setup\n",
+          "replace": "import logging\n"
+        },
+        {
+          "file": "executor.py",
+          "find": [
+            "    except ValueError as error:",
+            "        raise ToolInputError(\"工具参数无效\") from error",
+            "    except OSError as error:",
+            "        raise ToolUnavailableError(\"工具服务不可用\") from error"
+          ],
+          "replace": [
+            "    except ValueError as error:",
+            "        logging.getLogger(\"judge.tools\").error(\"tool_failed\")",
+            "        raise ToolInputError(\"工具参数无效\") from error",
+            "    except OSError as error:",
+            "        raise ToolUnavailableError(\"工具服务不可用\") from error"
+          ]
+        },
+        {
+          "file": "request_logs.py",
+          "find": ["    except ExceptionGroup as error:"],
+          "replace": [
+            "    except ExceptionGroup as error:",
+            "        for _ in error.exceptions:",
+            "            logger.error(\"tool_failed\")"
+          ]
+        }
+      ],
+      "fails": ["每个失败的批次只记一次日志，库代码不改根日志器的配置"]
+    },
+    {
+      "mistake": "A 恢复执行后，日志带着 B 的请求编号",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "from contextvars import ContextVar\n",
+          "replace": "import threading\n"
+        },
+        {
+          "file": "request_logs.py",
+          "find": "request_number: ContextVar[str | None] = ContextVar(\"request_number\", default=None)",
+          "replace": "request_number = threading.local()"
+        },
+        {
+          "file": "request_logs.py",
+          "find": "request_number.get()",
+          "replace": "getattr(request_number, \"value\", None)"
+        },
+        {
+          "file": "request_logs.py",
+          "find": "    token = request_number.set(request_id)",
+          "replace": "    before = getattr(request_number, \"value\", None)\n    request_number.value = request_id"
+        },
+        {
+          "file": "request_logs.py",
+          "find": "request_number.reset(token)",
+          "replace": "request_number.value = before"
+        }
+      ],
+      "fails": ["两个交错请求的编号互不串线，请求退出后恢复原上下文"]
+    },
+    {
+      "mistake": "JSON 已经打码，异常消息里仍有原始参数",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "        \"type\": type(error).__name__,\n",
+          "replace": "        \"type\": type(error).__name__,\n        \"message\": str(error),\n"
+        }
+      ],
+      "fails": ["工具参数在日志里打码，异常消息、附注和原始参数不会输出"]
+    },
+    {
+      "mistake": "配置日志以后，有的模块一条日志都不出了",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "            \"disable_existing_loggers\": False,\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["入口配置后每条日志只写一行 JSON，第三方库只留警告以上"]
+    },
+    {
+      "shortcut": "连取消和中断一起接住",
+      "edits": [
+        {
+          "file": "executor.py",
+          "find": "    except OSError as error:",
+          "replace": "    except BaseException as error:"
+        }
+      ],
+      "fails": ["参数错误和服务错误转成各自的工具异常并保留原因，其他异常原样抛出"]
+    },
+    {
+      "shortcut": "退出请求时不恢复编号",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "        request_number.reset(token)",
+          "replace": "        del token"
+        }
+      ],
+      "fails": ["两个交错请求的编号互不串线，请求退出后恢复原上下文"]
+    },
+    {
+      "shortcut": "日志只打一句固定的话",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "extra={\"error\": error_tree(error), \"arguments\": \"[REDACTED]\"}",
+          "replace": "extra={\"arguments\": \"[REDACTED]\"}"
+        }
+      ],
+      "fails": ["日志每行都是带时间的 JSON，保留异常组及每条原因链的类型和栈帧"]
+    },
+    {
+      "shortcut": "栈帧里没有文件名",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "                \"file\": short_path(frame.f_code.co_filename),\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["日志每行都是带时间的 JSON，保留异常组及每条原因链的类型和栈帧"]
+    },
+    {
+      "shortcut": "导入时就给根日志器装处理器",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "# region error-tree\n",
+          "replace": "logging.basicConfig(level=logging.INFO)\n\n\n"
+        }
+      ],
+      "fails": ["每个失败的批次只记一次日志，库代码不改根日志器的配置"]
+    },
+    {
+      "shortcut": "格式器不管 logger.exception 的堆栈",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": [
+            "        if record.exc_info and record.exc_info[1]:",
+            "            data[\"error\"] = error_tree(record.exc_info[1])"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "入口配置后每条日志只写一行 JSON，第三方库只留警告以上",
+        "主线程没人接住的异常写成一行 JSON，不带异常消息；Ctrl+C 照旧",
+        "线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧"
+      ]
+    },
+    {
+      "shortcut": "每次配置都再装一个处理器",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "    logging.config.dictConfig(\n",
+          "replace": "    logging.getLogger().addHandler(make_handler(stream))\n    logging.config.dictConfig(\n"
+        },
+        {
+          "file": "app_logging.py",
+          "find": "            \"root\": {\"level\": \"INFO\", \"handlers\": [\"json\"]},\n",
+          "replace": "            \"incremental\": False,\n"
+        }
+      ],
+      "fails": ["入口配置后每条日志只写一行 JSON，第三方库只留警告以上"]
+    },
+    {
+      "shortcut": "不处理没人接住的异常",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "    sys.excepthook = log_uncaught\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["主线程没人接住的异常写成一行 JSON，不带异常消息；Ctrl+C 照旧"]
+    },
+    {
+      "shortcut": "asyncio 记的消息原样写进日志",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "                \"asyncio\": {\"filters\": [\"asyncio_event\"]},\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧"
+      ]
+    },
+    {
+      "shortcut": "只接主线程，不接其他线程",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "    threading.excepthook = log_thread\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧"
+      ]
+    },
+    {
+      "shortcut": "工具用 asyncio.gather 并发执行",
+      "edits": [
+        {
+          "file": "executor.py",
+          "find": "# region setup\n",
+          "replace": "import asyncio\n"
+        },
+        {
+          "file": "executor.py",
+          "find": [
+            "    for index, (tool, arguments) in enumerate(calls, start=1):",
+            "        try:",
+            "            results.append(await run_tool(tool, arguments))",
+            "        except ToolError as error:"
+          ],
+          "replace": [
+            "    tasks = [asyncio.ensure_future(run_tool(tool, arguments)) for tool, arguments in calls]",
+            "    for index, task in enumerate(tasks, start=1):",
+            "        try:",
+            "            results.append(await task)",
+            "        except ToolError as error:"
+          ]
+        }
+      ],
+      "fails": [
+        "参数错误和服务错误转成各自的工具异常并保留原因，其他异常原样抛出",
+        "批次用 ExceptionGroup 报出所有工具失败，并注明出错位置"
+      ]
+    },
+    {
+      "shortcut": "只记最外层的类型",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "            extra={\"error\": error_tree(error), \"arguments\": \"[REDACTED]\"},\n",
+          "replace": [
+            "            extra={\"error\": {\"type\": \"ExceptionGroup\", \"frames\": []},",
+            "                   \"arguments\": \"[REDACTED]\"},",
+            ""
+          ]
+        }
+      ],
+      "fails": ["日志每行都是带时间的 JSON，保留异常组及每条原因链的类型和栈帧"]
+    },
+    {
+      "shortcut": "用键名绕过打码",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "            extra={\"error\": error_tree(error), \"arguments\": \"[REDACTED]\"},\n",
+          "replace": [
+            "            extra={\"error\": error_tree(error), \"arguments\": \"[REDACTED]\",",
+            "                   \"raw\": [text for _, text in calls]},",
+            ""
+          ]
+        }
+      ],
+      "fails": ["工具参数在日志里打码，异常消息、附注和原始参数不会输出"]
+    },
+    {
+      "shortcut": "任务出错的日志整条丢掉",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "                \"asyncio\": {\"filters\": [\"asyncio_event\"]},\n",
+          "replace": "                \"asyncio\": {\"level\": \"CRITICAL\"},\n"
+        }
+      ],
+      "fails": [
+        "线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧"
+      ]
+    },
+    {
+      "shortcut": "异常都归成 ToolError",
+      "edits": [
+        {
+          "file": "executor.py",
+          "find": "raise ToolInputError(",
+          "replace": "raise ToolError("
+        },
+        {
+          "file": "executor.py",
+          "find": "raise ToolUnavailableError(",
+          "replace": "raise ToolError("
+        }
+      ],
+      "fails": ["参数错误和服务错误转成各自的工具异常并保留原因，其他异常原样抛出"]
+    },
+    {
+      "shortcut": "钩子只打印，不写日志",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "    logging.getLogger(\"app\").critical(\"uncaught_exception\", exc_info=(kind, error, trace))\n",
+          "replace": "    print(\"程序出错，请联系管理员\")\n"
+        }
+      ],
+      "fails": ["主线程没人接住的异常写成一行 JSON，不带异常消息；Ctrl+C 照旧"]
+    },
+    {
+      "shortcut": "钩子把 Ctrl+C 也记成故障",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": [
+            "    if not issubclass(kind, Exception):",
+            "        sys.__excepthook__(kind, error, trace)",
+            "        return",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["主线程没人接住的异常写成一行 JSON，不带异常消息；Ctrl+C 照旧"]
+    },
+    {
+      "shortcut": "钩子写日志之后再打印原始回溯",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "    logging.getLogger(\"app\").critical(\"uncaught_exception\", exc_info=(kind, error, trace))\n",
+          "replace": [
+            "    logging.getLogger(\"app\").critical(\"uncaught_exception\", exc_info=(kind, error, trace))",
+            "    sys.__excepthook__(kind, error, trace)",
+            ""
+          ]
+        }
+      ],
+      "fails": ["主线程没人接住的异常写成一行 JSON，不带异常消息；Ctrl+C 照旧"]
+    },
+    {
+      "shortcut": "时间不带时区",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "fromtimestamp(record.created, UTC)",
+          "replace": "fromtimestamp(record.created)"
+        }
+      ],
+      "fails": ["日志每行都是带时间的 JSON，保留异常组及每条原因链的类型和栈帧"]
+    },
+    {
+      "shortcut": "时间写死",
+      "edits": [
+        {
+          "file": "request_logs.py",
+          "find": "datetime.fromtimestamp(record.created, UTC).isoformat(timespec=\"milliseconds\")",
+          "replace": "\"2026-03-05T08:00:00+00:00\""
+        }
+      ],
+      "fails": ["日志每行都是带时间的 JSON，保留异常组及每条原因链的类型和栈帧"]
+    },
+    {
+      "shortcut": "过滤器把 asyncio 每条日志的参数都清空",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": [
+            "            record.msg = \"uncaught_exception\"",
+            "            record.args = ()",
+            ""
+          ],
+          "replace": [
+            "            record.msg = \"uncaught_exception\"",
+            "        record.args = ()",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧"
+      ]
+    },
+    {
+      "shortcut": "线程里的异常只记类型，不记位置",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "    logging.getLogger(\"app\").error(\"uncaught_exception\", exc_info=info.exc_value)\n",
+          "replace": [
+            "    kind = info.exc_type.__name__",
+            "    logging.getLogger(\"app\").error(\"uncaught_exception\", extra={\"error\": {\"type\": kind}})",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧"
+      ]
+    },
+    {
+      "shortcut": "asyncio 任务的异常只记类型，不记位置",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": [
+            "            record.msg = \"uncaught_exception\"",
+            "            record.args = ()",
+            ""
+          ],
+          "replace": [
+            "            record.msg = \"uncaught_exception\"",
+            "            record.args = ()",
+            "            record.__dict__[\"error\"] = {\"type\": record.exc_info[0].__name__}",
+            "            record.exc_info = None",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧"
+      ]
+    },
+    {
+      "shortcut": "不给 httpcore 调级别",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "                \"httpcore\": {\"level\": \"WARNING\"},\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["入口配置后每条日志只写一行 JSON，第三方库只留警告以上"]
+    },
+    {
+      "shortcut": "不管传进来的 stream，写死 sys.stdout",
+      "edits": [
+        {
+          "file": "app_logging.py",
+          "find": "\"stream\": stream",
+          "replace": "\"stream\": sys.stdout"
+        }
+      ],
+      "fails": [
+        "入口配置后每条日志只写一行 JSON，第三方库只留警告以上",
+        "主线程没人接住的异常写成一行 JSON，不带异常消息；Ctrl+C 照旧",
+        "线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧"
+      ]
+    }
+  ]
+}

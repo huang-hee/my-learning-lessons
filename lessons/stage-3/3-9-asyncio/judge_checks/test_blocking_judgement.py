@@ -15,7 +15,7 @@ async def test_ready_responses() -> None:
     def respond(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=request.url.raw_path)
 
-    check = runpy.run_path(str(LESSON_DIR / "tests/test_fetcher.py"))["test_blocking"]
+    check = runpy.run_path(str(LESSON_DIR / "tests/test_fetcher.py"))["check_loop_responsive"]
     step = runpy.run_path(str(LESSON_DIR / "examples/steps/step2/fetcher.py"))
     solution = runpy.run_path(str(LESSON_DIR / "solution/fetcher.py"))
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as client:

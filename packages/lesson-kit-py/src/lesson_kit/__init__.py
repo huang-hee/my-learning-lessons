@@ -10,8 +10,9 @@ from lesson_kit._assertions import (
     assert_raises_async,
     await_within,
     call_within,
+    waiting_for,
 )
-from lesson_kit._errors import LessonKitError, ServiceUnavailableError, explain
+from lesson_kit._errors import LessonKitError, ServiceUnavailableError, environment_problem, explain
 from lesson_kit._target import import_target, lesson_dir, target_dir
 from lesson_kit.mock_llm import MockLlm, start_mock_llm
 from lesson_kit.process import PythonProcess, PythonResult, run_python, start_python
@@ -40,6 +41,7 @@ __all__ = [
     "assert_raises_async",
     "await_within",
     "call_within",
+    "environment_problem",
     "explain",
     "import_target",
     "lesson_dir",
@@ -49,4 +51,5 @@ __all__ = [
     "start_python",
     "start_redis",
     "target_dir",
+    "waiting_for",
 ]

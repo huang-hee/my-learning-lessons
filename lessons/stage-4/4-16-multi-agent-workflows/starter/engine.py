@@ -1,0 +1,195 @@
+"""最小的图执行器：上游齐了就开始，分支没走到就跳过，等人确认时停下。"""
+
+# region imports
+import asyncio
+import logging
+from collections.abc import Mapping
+from typing import Literal
+
+from graph import (
+    Emit,
+    Event,
+    Graph,
+    Node,
+    NodeError,
+    NodeType,
+    Problem,
+    Run,
+    Values,
+    Workflow,
+    begin,
+    check_graph,
+    check_outputs,
+    digest_of,
+    edges_into,
+    publish,
+    stop,
+    write_nodes,
+)
+
+logger = logging.getLogger(__name__)
+# endregion imports
+
+
+# region execute-node
+async def execute_node(run: Run, node: Node, node_type: NodeType, emit: Emit) -> None:
+    """执行一个已经发过 node.started 的节点，直到有结果。失败记在节点上，不往外抛。"""
+    node_id, state = node["id"], run.nodes[node["id"]]
+    key = f"{run.root_id}:{node_id}"  # 重试出来的运行也用同一个键，对方认得出是同一件事
+    assert node_type.run, f"{node_id} 要等人决定，不能执行"
+    while True:
+        again = False
+        try:
+            async with asyncio.timeout(node_type.seconds):
+                outputs = await node_type.run(node["params"], state.inputs, key)
+            check_outputs(outputs, node, node_type)
+        except NodeError as error:
+            problem = Problem(code=error.code, message=str(error))
+        except Exception as error:
+            if node_type.effect == "write":
+                problem = Problem(code="uncertain_write", message="发出去了，没有收到正常的回应")
+            elif isinstance(error, OSError):  # 超时、断线
+                problem = Problem(code="unavailable", message=str(error) or "没有按时回应")
+                again = state.attempts < node_type.attempts
+            else:
+                logger.exception("节点 %s 的代码出错", node_id)
+                problem = Problem(code="internal_error", message="节点的代码出错，详情见日志")
+        else:
+            publish(run, emit, "node.completed", node_id=node_id, outputs=outputs)
+            return
+        if not again:
+            publish(run, emit, "node.failed", node_id=node_id, error=problem)
+            return
+        publish(run, emit, "node.retrying", node_id=node_id, error=problem)
+        attempt = state.attempts + 1
+        publish(run, emit, "node.started", node_id=node_id, inputs=state.inputs, attempt=attempt)
+
+
+# endregion execute-node
+
+
+# region read-inputs
+def read_inputs(
+    run: Run, graph: Graph, node: Node, node_type: NodeType
+) -> Values | Literal["wait", "skip"]:
+    """上游还没结束就 wait；有个端口一份数据也等不到就 skip；否则返回各端口的数据。"""
+    return "wait"  # TODO 第 3 步
+
+
+# endregion read-inputs
+
+
+# region advance
+async def advance(
+    run: Run, workflow: Workflow, types: Mapping[str, NodeType], emit: Emit
+) -> dict[str, Values]:
+    """把能做的都做完。返回轮到了、要等人决定的节点，和它们的输入。"""
+    return {}  # TODO 第 3、4 步
+
+
+# endregion advance
+
+
+# region finish
+def finish(run: Run, workflow: Workflow, asking: dict[str, Values], emit: Emit) -> None:
+    """没有节点在执行了，看看停在哪里。"""
+    failed = next((node.error for node in run.nodes.values() if node.status == "failed"), None)
+    if failed:
+        publish(run, emit, "run.failed", error=failed)
+        return
+    for node_id, inputs in asking.items():
+        publish(run, emit, "node.approval_required", node_id=node_id, inputs=inputs)
+    if run.status == "waiting_approval":
+        return
+
+    left = [id_ for id_, node in run.nodes.items() if node.status == "pending"]
+    if left:
+        problem = Problem(code="internal_error", message=f"一直没有轮到：{'、'.join(left)}")
+        publish(run, emit, "run.failed", error=problem)
+        return
+    sources = {edge["source"] for edge in workflow.graph["edges"]}
+    output = {
+        node_id: node.outputs
+        for node_id, node in run.nodes.items()
+        if node_id not in sources and node.status == "completed"
+    }
+    publish(run, emit, "run.completed", output=output)
+
+
+# endregion finish
+
+
+# region outbox
+class NotSaved(Exception):
+    """终态没有存下来，库里还停在 running。"""
+
+
+class Outbox:
+    """交出事件。有一个存不下来，后面的都不再交，等 run_graph 收尾。"""
+
+    def __init__(self, emit: Emit) -> None:
+        self.emit = emit
+        self.broken = False
+        self.results: list[Event] = []
+
+    def __call__(self, event: Event) -> None:
+        try:
+            if self.broken:
+                raise NotSaved("前面的事件没有存下来")
+            self.emit(event)
+        except Exception:
+            self.broken = True
+            if event["type"] in ("node.completed", "node.failed"):
+                self.results.append(event)  # 事情已经做了，收尾时补上，不然就白做了
+            raise
+
+    def close(self, run: Run, error: Problem | None, writes: set[str]) -> None:
+        """中断之后收尾：补上节点的结果，再改成终态。"""
+        try:
+            for event in self.results:
+                publish(run, self.emit, event["type"], **event["data"])
+            stop(run, self.emit, error, writes)
+        except Exception as problem:
+            raise NotSaved("终态没有存下来，恢复之后请调用 recover") from problem
+
+
+# endregion outbox
+
+
+# region run-graph
+async def run_graph(run: Run, workflow: Workflow, types: Mapping[str, NodeType], emit: Emit) -> Run:
+    """跑到不能再往前为止。有了决定之后再调用一次，就是接着跑。
+
+    终态存不下来时抛 NotSaved，等数据库恢复之后，对这次运行调用 recover。
+    """
+    if (run.workflow_id, run.workflow_version) != (workflow.id, workflow.version):
+        raise ValueError(f"这次运行绑定的是第 {run.workflow_version} 版定义")
+    if digest_of(workflow.graph) != workflow.digest:
+        raise ValueError("定义在发布之后被改过，请发布新的一版")
+    if problems := check_graph(workflow.graph, types):
+        raise ValueError("；".join(problems))
+    if run.status not in ("queued", "running"):
+        return run
+
+    if any(node.status == "running" for node in run.nodes.values()):
+        raise ValueError("它正在执行，或者上一次没有收尾。没有收尾的先调用 recover")
+
+    outbox, writes = Outbox(emit), write_nodes(workflow, types)
+    try:
+        begin(run, outbox)
+        asking = await advance(run, workflow, types, outbox)
+        finish(run, workflow, asking, outbox)
+    except asyncio.CancelledError:
+        try:
+            outbox.close(run, None, writes)
+        except NotSaved:
+            logger.exception("运行 %s 的取消没有存下来", run.id)
+        raise
+    except Exception:
+        logger.exception("运行 %s 中断", run.id)
+        message = "执行中断，详情见日志"
+        outbox.close(run, {"code": "internal_error", "message": message}, writes)
+    return run
+
+
+# endregion run-graph

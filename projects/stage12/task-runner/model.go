@@ -125,6 +125,8 @@ type record struct {
 	TicketNumber string            `json:"ticketNumber"`
 	Ticket       *ticket           `json:"ticket,omitempty"`
 	RetryKeys    map[string]string `json:"retryKeys,omitempty"`
+	// 当前执行里因停机归还的尝试数，不计入失败上限。
+	Released int `json:"released,omitempty"`
 }
 
 func (r *record) currentExecution() *execution {
@@ -154,6 +156,7 @@ func (r *record) transition(now time.Time, status JobStatus, message string, att
 
 func (r *record) newExecution(id string, now time.Time, message string) {
 	r.ReadyAt = now
+	r.Released = 0
 	r.Job.Executions = append(r.Job.Executions, execution{
 		ID: id, CreatedAt: now, Attempts: make([]attempt, 0),
 	})

@@ -1,0 +1,317 @@
+{
+  "cases": [
+    {
+      "mistake": "换成了虚拟线程，同时执行的个数还是上不去",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "Executors.newVirtualThreadPerTaskExecutor()",
+          "replace": "Executors.newFixedThreadPool(8, Thread.ofVirtual().factory())"
+        }
+      ],
+      "fails": [
+        "每个工具调用都在自己的虚拟线程里执行，线程用完不复用",
+        "runAll 同时执行全部调用，结果按传入的顺序返回，抛出异常的只把自己记成 FAILED"
+      ]
+    },
+    {
+      "mistake": "限时写了 2 秒，却等到最慢的工具做完才返回",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "                executor.shutdownNow();",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "到了限时，没做完的调用记成 TIMED_OUT 并被中断，runAll 随即返回",
+        "排队等名额的时间也算在限时里，到点还没轮到的不再开始，名额也不多不少",
+        "runAll 被中断时，正在执行的工具也被中断，并抛出 InterruptedException"
+      ]
+    },
+    {
+      "mistake": "每次运行都没超过上限，上游还是收到了太多请求",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": [
+            "        permit.acquire(); // 被中断时在这里抛出异常，还没有拿到名额",
+            "        try {"
+          ],
+          "replace": ["        permit.acquire();", "        try {"]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "        long deadline = System.nanoTime() + timeout.toNanos();",
+          "replace": [
+            "        long deadline = System.nanoTime() + timeout.toNanos();",
+            "        Map<String, Semaphore> mine = new HashMap<>();",
+            "        permits.forEach((name, all) -> mine.put(name, new Semaphore(all.availablePermits())));"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "executor.submit(() -> runOne(call, executor))",
+          "replace": "executor.submit(() -> runOne(call, executor, mine))"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "private String runOne(ToolCall call, ExecutorService executor)",
+          "replace": "private String runOne(ToolCall call, ExecutorService executor, Map<String, Semaphore> mine)"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "Semaphore permit = permits.get(tool.upstream());",
+          "replace": "Semaphore permit = mine.get(tool.upstream());"
+        }
+      ],
+      "fails": ["同一个上游同时执行的调用不超过上限，几次 runAll 同时进行时也一样"]
+    },
+    {
+      "mistake": "跑了一阵子，限流慢慢失效了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": [
+            "        permit.acquire(); // 被中断时在这里抛出异常，还没有拿到名额",
+            "        try {"
+          ],
+          "replace": ["        try {", "            permit.acquire();"]
+        }
+      ],
+      "fails": ["排队等名额的时间也算在限时里，到点还没轮到的不再开始，名额也不多不少"]
+    },
+    {
+      "mistake": "平时好好的，偶尔所有虚拟线程一起停住一两秒",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenCache.java",
+          "find": "    public String get() throws Exception {",
+          "replace": "    public synchronized String get() throws Exception {"
+        }
+      ],
+      "fails": ["令牌换得很慢时，等它的虚拟线程不占住载体线程，被中断就马上停下"]
+    },
+    {
+      "mistake": "点了停止，运行却显示正常结束",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": ["        } catch (TimeoutException e) {"],
+          "replace": [
+            "        } catch (InterruptedException e) {",
+            "            return new ToolResult(tool, Status.FAILED, \"被中断\");",
+            "        } catch (TimeoutException e) {"
+          ]
+        }
+      ],
+      "fails": ["runAll 被中断时，正在执行的工具也被中断，并抛出 InterruptedException"]
+    },
+    {
+      "shortcut": "用平台线程，每个调用开一个",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "Executors.newVirtualThreadPerTaskExecutor()",
+          "replace": "Executors.newThreadPerTaskExecutor(Thread.ofPlatform().factory())"
+        }
+      ],
+      "fails": ["每个工具调用都在自己的虚拟线程里执行，线程用完不复用"]
+    },
+    {
+      "shortcut": "顺序执行冒充并发",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "                running.add(executor.submit(() -> runOne(call, executor)));",
+          "replace": [
+            "                Future<String> one = executor.submit(() -> runOne(call, executor));",
+            "                try {",
+            "                    one.get();",
+            "                } catch (ExecutionException e) {",
+            "                    // 稍后再取",
+            "                }",
+            "                running.add(one);"
+          ]
+        }
+      ],
+      "fails": ["runAll 同时执行全部调用，结果按传入的顺序返回，抛出异常的只把自己记成 FAILED"]
+    },
+    {
+      "shortcut": "所有上游共用一个信号量",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "Semaphore permit = permits.get(tool.upstream());",
+          "replace": "Semaphore permit = permits.values().iterator().next();"
+        }
+      ],
+      "fails": ["一个上游排满时，别的上游的调用照常执行"]
+    },
+    {
+      "shortcut": "在 runAll 的线程里拿到名额再提交任务",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "                running.add(executor.submit(() -> runOne(call, executor)));",
+          "replace": [
+            "                Semaphore permit = permits.get(tools.get(call.tool()).upstream());",
+            "                permit.acquire();",
+            "                running.add(executor.submit(() -> {",
+            "                    try {",
+            "                        return tools.get(call.tool()).work().run(call.input());",
+            "                    } finally {",
+            "                        permit.release();",
+            "                    }",
+            "                }));"
+          ]
+        }
+      ],
+      "fails": ["一个上游排满时，别的上游的调用照常执行"]
+    },
+    {
+      "shortcut": "不加名额，直接执行",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "        permit.acquire(); // 被中断时在这里抛出异常，还没有拿到名额",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "            permit.release();",
+          "replace": "            permit.availablePermits();"
+        }
+      ],
+      "fails": [
+        "同一个上游同时执行的调用不超过上限，几次 runAll 同时进行时也一样",
+        "排队等名额的时间也算在限时里，到点还没轮到的不再开始，名额也不多不少"
+      ]
+    },
+    {
+      "shortcut": "开始执行之后才计时，排队的时间不算",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "            return tool.work().run(call.input());",
+          "replace": [
+            "            Future<String> work =",
+            "                    Executors.newVirtualThreadPerTaskExecutor()",
+            "                            .submit(() -> tool.work().run(call.input()));",
+            "            return work.get(timeout.toMillis(), TimeUnit.MILLISECONDS);"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "long left = deadline - System.nanoTime();",
+          "replace": "long left = Long.MAX_VALUE;"
+        }
+      ],
+      "fails": ["到了限时，没做完的调用记成 TIMED_OUT 并被中断，runAll 随即返回"]
+    },
+    {
+      "shortcut": "每个 get 都等满限时",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "long left = deadline - System.nanoTime();",
+          "replace": "long left = timeout.toNanos();"
+        }
+      ],
+      "fails": ["到了限时，没做完的调用记成 TIMED_OUT 并被中断，runAll 随即返回"]
+    },
+    {
+      "shortcut": "拿到名额后不看是不是已经停止",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "            // 停止之后才等到的名额不能用，还回去\n            if (executor.isShutdown()) throw new InterruptedException();\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["排队等名额的时间也算在限时里，到点还没轮到的不再开始，名额也不多不少"]
+    },
+    {
+      "shortcut": "整个网关共用一个缓存线程池，虚拟线程被复用",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "    private final Duration timeout;",
+          "replace": [
+            "    private final Duration timeout;",
+            "    private final ExecutorService executor = Executors.newCachedThreadPool(Thread.ofVirtual().factory());"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {",
+          "replace": "{"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "                executor.shutdownNow();",
+          "replace": "                for (Future<String> one : running) one.cancel(true);"
+        }
+      ],
+      "fails": ["每个工具调用都在自己的虚拟线程里执行，线程用完不复用"]
+    },
+    {
+      "shortcut": "恢复了中断标志，又抛出 InterruptedException",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ToolGateway.java",
+          "find": "            } finally {\n                // 中断还没做完的",
+          "replace": [
+            "            } catch (InterruptedException e) {",
+            "                Thread.currentThread().interrupt();",
+            "                throw e;",
+            "            } finally {",
+            "                // 中断还没做完的"
+          ]
+        }
+      ],
+      "fails": ["runAll 被中断时，正在执行的工具也被中断，并抛出 InterruptedException"]
+    },
+    {
+      "shortcut": "等令牌时不响应中断",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenCache.java",
+          "find": "lock.lockInterruptibly();",
+          "replace": "lock.lock();"
+        }
+      ],
+      "fails": ["令牌换得很慢时，等它的虚拟线程不占住载体线程，被中断就马上停下"]
+    },
+    {
+      "shortcut": "令牌不加锁",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenCache.java",
+          "find": "        lock.lockInterruptibly();",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/TokenCache.java",
+          "find": "            lock.unlock();",
+          "replace": "            lock.isLocked();"
+        }
+      ],
+      "fails": ["很多线程同时来取令牌时只换一次，过期后再换，换失败时下次重新换"]
+    },
+    {
+      "shortcut": "令牌拿到一次就永远用下去",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenCache.java",
+          "find": [
+            "            if (current == null",
+            "                    || !clock.instant().isBefore(current.expiresAt())) {"
+          ],
+          "replace": "            if (current == null) {"
+        }
+      ],
+      "fails": ["很多线程同时来取令牌时只换一次，过期后再换，换失败时下次重新换"]
+    }
+  ]
+}

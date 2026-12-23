@@ -63,7 +63,14 @@ BFF（Backend for Frontend）是为前端组织业务 API 的后端。这节课�
 
 审批请求通过归属检查以后，BFF 才把 `runId`、`callId`、`decision` 和可信上下文传给运行适配器。适配器把结果带回来。BFF 用上游返回的状态更新运行视图，页面看到的是上游当时确认的运行状态。
 
-这节课的处理函数直接接收 Node 的 `Request` 并返回 `Response`，判题能检查 HTTP 方法、头、JSON 和状态码。存储用 `Map`，运行由注入的模拟 Agent 返回。项目 BFF 使用 SQLite 保存归属与运行映射，并通过适配器调用 Agent Core 和 Realtime Gateway。项目创建运行时还要求带 `Idempotency-Key`，以便在同一租户和主体下按键复用已处理的结果。12.9 会用到运行状态与幂等，12.10 会接上实时通道。
+顺序不能反过来。写 React 时常用乐观更新：先改界面，请求失败再改回来。界面只有自己看，出错了刷新一下就好。BFF 保存的状态是所有页面读取的依据，先把运行改成 `running` 再去调用上游，会留下两种假状态。
+
+- 上游故障，决定没有送到：页面一直显示「执行中」，工具其实还在等人批准，用户也不会再去点同意。
+- 上游还没有答复：这段时间里，另一个标签页读到的也是「执行中」。就算失败后再改回来，别人已经看到过一次不存在的状态。
+
+所以先等上游答复，拿到结果再保存。上游抛出错误时返回 503，表示这次决定没有得到确认，可以重试。上游没有识别工具调用时返回 404。两种情况下，保存的运行都保持原样。
+
+这节课的处理函数直接接收 Node 的 `Request` 并返回 `Response`，判题能检查 HTTP 方法、头、JSON 和状态码。存储用 `Map`，运行由注入的模拟 Agent 返回。项目 BFF 使用 SQLite 保存归属与运行映射，并通过适配器调用 Agent Core 和 Realtime Gateway。项目创建运行时还要求带 `Idempotency-Key`，以便在同一租户和主体下按键复用已处理的结果。同一个主体能建的工作区、会话和运行都有数量上限，达到上限返回 `409`，`details.reason` 是 `quota_exceeded`。12.9 会用到运行状态与幂等，12.10 会接上实时通道。
 
 本节练习和判题只需要 Node 课程环境。完整联调会启动第 12 阶段的所有业务服务，请先准备 Rust（含 Cargo）、Python 3.12 或以上（终端中的 `python3`）、Go 1.23 或以上、JDK 21 或以上和 Maven。准备好 Redis 7.2 或更新版本后，在仓库根目录任选一条命令。第一条使用本机的 `redis-server` 启动独立实例，第二条连接 [12.3 的 Compose](/stage-12/12-3-contracts-skeleton/) 启动的 Redis。
 
@@ -76,7 +83,7 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 
 ## 动手写
 
-在仓库根目录开始练习。起始代码通过 **0/8 条**。HTTP 路由、内部凭据比较、权限检查和响应工具已给出。三个步骤都只改 `workspace/12.8/src/index.ts`。
+在仓库根目录开始练习。起始代码通过 **0/9 条**。HTTP 路由、内部凭据比较、权限检查和响应工具已给出。三个步骤都只改 `workspace/12.8/src/index.ts`。
 
 <Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.8" />
 
@@ -94,7 +101,7 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 
 <Command title="检查可信上下文和工作区" command="node packages/lesson-cli/bin/lesson.mjs test 12.8" />
 
-应通过 **2/8 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.8 --mine`，第一幕应显示 200 和「运营中心」。如果还能看到「审计中心」，检查筛选条件是否同时比较了租户和主体。
+应通过 **2/9 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.8 --mine`，第一幕应显示 200 和「运营中心」。如果还能看到「审计中心」，检查筛选条件是否同时比较了租户和主体。
 
 ### 第 2 步：让会话继承工作区的归属
 
@@ -105,7 +112,7 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 
 <Command title="检查会话创建和归属" command="node packages/lesson-cli/bin/lesson.mjs test 12.8" />
 
-应通过 **5/8 条**。`--mine` 的第二幕依次显示创建返回 201、本人读回返回 200、同租户其他主体读取返回 404。若能创建但列表为空，检查写入的 `workspaceId` 和列表过滤用的工作区是否一致。
+应通过 **5/9 条**。`--mine` 的第二幕依次显示创建返回 201、本人读回返回 200、同租户其他主体读取返回 404。若能创建但列表为空，检查写入的 `workspaceId` 和列表过滤用的工作区是否一致。
 
 ### 第 3 步：创建运行并把审批决定交给上游
 
@@ -114,14 +121,14 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 ```ts file="../../../../lessons/stage-12/12-8-node-bff/solution/src/index.ts" region="runs"
 ```
 
-替换 `decideApproval`。沿运行查回会话，再由会话确认工作区归属。校验决定后把 `callId` 交给上游匹配，收到更新结果后写回。骨架的 `withScope` 在路由层先查 `approvals:write`，所以缺权限的请求进不了这个函数。
+替换 `decideApproval`。沿运行查回会话，再由会话确认工作区归属。校验决定后把 `callId` 交给上游匹配，收到更新结果后才写回，在这之前不改 `runs`。上游抛出的错误不在这里接住，交给路由统一转成 503。骨架的 `withScope` 在路由层先查 `approvals:write`，所以缺权限的请求进不了这个函数。
 
 ```ts file="../../../../lessons/stage-12/12-8-node-bff/solution/src/index.ts" region="approvals"
 ```
 
 <Command title="检查运行和审批" command="node packages/lesson-cli/bin/lesson.mjs test 12.8" />
 
-应通过 **8/8 条**。`--mine` 的第三幕显示创建运行的 201 和审批成功的 200。运行 ID 保持不变，状态从 `waiting_approval` 变为 `running`，序号从 1 增到 2。如果审批后列表还是等待状态，检查是否把上游返回值写回了运行表。
+应通过 **9/9 条**。`--mine` 的第三幕显示创建运行的 201 和审批成功的 200。运行 ID 保持不变，状态从 `waiting_approval` 变为 `running`，序号从 1 增到 2。如果审批后列表还是等待状态，检查是否把上游返回值写回了运行表。
 
 ## 常见错误
 
@@ -140,6 +147,10 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 ### 同租户的同事也能触发上游审批
 
 操作权限允许请求进入审批路由。BFF 还得沿运行、会话、工作区检查归属。判题让其他主体携带审批权限访问同一运行，并核对上游调用次数为零。
+
+### 审批没有送到上游，页面却显示执行中
+
+调用上游之前就把运行改成了 `running`，上游故障时又把错误吞掉。判题让上游在审批时抛出错误，核对响应是 503、列表里的运行仍是 `waiting_approval`，还会在上游答复之前读一次列表。先调用上游，拿到结果再写 `runs`。
 
 ### 页面收到成功响应，上游却没识别工具调用
 
@@ -197,7 +208,7 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 
 ## 练习
 
-在 `workspace/12.8/src/index.ts` 完成以下 8 条要求。保留 `createHandler` 的导出入参，让判题和示例能注入工作区、时钟和 Agent。命令都在仓库根目录执行。
+在 `workspace/12.8/src/index.ts` 完成以下 9 条要求。保留 `createHandler` 的导出入参，让判题和示例能注入工作区、时钟和 Agent。命令都在仓库根目录执行。
 
 - 只从通过内部校验的头读取请求上下文
 - 工作区列表只返回当前租户和当前主体的工作区
@@ -206,6 +217,7 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 - 外租户、同租户其他主体和不存在的工作区统一返回 404
 - 运行只能从自己的会话创建和读回
 - 只有能看见运行且拥有审批权限的主体才能调用上游审批
+- 上游没有确认审批时，运行状态保持不变，上游故障返回 503
 - 非法审批决定返回 400，未知工具调用返回 404
 
 <Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.8" />
@@ -214,7 +226,7 @@ REDIS_URL=redis://127.0.0.1:56379 node projects/stage12/check-workbench.mjs
 
 ## 小结
 
-BFF 从 Edge 的可信上下文取得租户、主体、权限和请求 ID。权限决定可以尝试哪些操作，归属决定当前操作能碰哪些数据。会话继承工作区归属，运行继承会话归属。BFF 验证业务请求后委托 Agent Core 推进运行，并把上游确认的状态返回给工作台。
+BFF 从 Edge 的可信上下文取得租户、主体、权限和请求 ID。权限决定可以尝试哪些操作，归属决定当前操作能碰哪些数据。会话继承工作区归属，运行继承会话归属。BFF 验证业务请求后委托 Agent Core 推进运行，只保存和返回上游确认过的状态。
 
 ## 延伸阅读
 

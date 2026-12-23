@@ -28,18 +28,18 @@ def read_events(
 
     行号从 1 开始，空行也算一行。
     """
-    with open(path, encoding="utf-8") as file:
-        for number, line in enumerate(file, start=1):
-            if not line.strip():
+    with open(path, "rb") as file:  # 按字节读：某一行的字节坏了，不影响别的行
+        for number, raw in enumerate(file, start=1):
+            if not raw.strip():
                 continue
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
+                event = json.loads(raw.decode("utf-8"))
+            except ValueError:  # JSON 写错、字节不是 UTF-8 都是它的子类
                 event = None
             if isinstance(event, dict):
                 yield event
             else:
-                on_bad_line(number, line.rstrip("\n"))
+                on_bad_line(number, raw.decode("utf-8", errors="replace").rstrip("\r\n"))
 
 
 # endregion read-events
@@ -89,8 +89,9 @@ def atomic_writer(path: str | os.PathLike[str]) -> Iterator[TextIO]:
             os.fsync(file.fileno())  # 先同步临时文件，再替换目标路径
         os.replace(temp_name, target)
     except BaseException:
-        # 接 BaseException：按 Ctrl+C（KeyboardInterrupt）时也要删掉临时文件
-        os.unlink(temp_name)
+        # 接 BaseException：按 Ctrl+C（KeyboardInterrupt）时也要删掉临时文件。
+        # missing_ok：异常落在替换之后时临时文件已经改名，不能让 FileNotFoundError 盖住原来的异常
+        Path(temp_name).unlink(missing_ok=True)
         raise
 
 

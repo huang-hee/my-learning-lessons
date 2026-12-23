@@ -61,6 +61,8 @@ async def handle_validation(_request: Request, error: Exception) -> JSONResponse
     for issue in error.errors():
         path = issue["loc"]
         field = str(path[1]) if len(path) > 1 and not isinstance(path[1], int) else "body"
+        # 多余的字段名是客户端写的，编码不了的字符换成 ?
+        field = field.encode(errors="replace").decode()
         if field not in fields:
             fields.append(field)
     return error_response(invalid_request(fields))

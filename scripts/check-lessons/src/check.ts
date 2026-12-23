@@ -1,19 +1,33 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { expectedStageSlug, type Curriculum, type Lesson } from '@mll/curriculum';
+import { triage, type Exemptions } from '@mll/curriculum/exemptions';
 import {
   CliError,
   isPassed,
   judge,
   lessonDirOf,
   locateLesson,
+  runSmoke,
+  withoutMavenIdentity,
+  type CaseResult,
   type JudgeOutcome,
   type LessonLocation,
+  type SmokeResult,
+  type Unchecked,
 } from '@mll/lesson-cli';
+import { measureLesson } from '../../check-content/src/lesson-metrics.ts';
+import { checkJudgeStrength, type RuleResult } from './strength.ts';
 
 export type Verdict =
-  { ok: true; summary: string } | { ok: false; summary: string; details: string[] };
+  | {
+      ok: true;
+      summary: string;
+      /** 豁免清单里的课没达标：打印出来，不算失败 */ warnings?: string[];
+      /** 这台电脑做不了某项检查（如竞态检测）：打印出来，不算失败 */ reminders?: string[];
+    }
+  | { ok: false; summary: string; details: string[] };
 
 export interface Check {
   label: string;
@@ -25,6 +39,8 @@ export interface LessonReport {
   checks: Check[];
   /** 这节课判题用了多久（毫秒）；checkLessons 填写 */
   durationMs?: number;
+  /** 参考答案判一次用了多久（毫秒） */
+  solutionMs?: number;
 }
 
 export interface Shard {
@@ -55,6 +71,20 @@ export function shardLessons<T>(lessons: readonly T[], shard: Shard | undefined)
   return lessons.filter((_, position) => position % shard.total === shard.index - 1);
 }
 
+/**
+ * 检查分两档，合起来恰好是 full，每一项只属于一档：
+ * - base：起始代码、参考答案、用例名、分步快照、快照文件、空实现；
+ * - strength：错误实现、其他正确写法、演示冒烟、判题自检，以及豁免清单本身的核对。
+ * 错误实现和其他正确写法每份都要单独判一次，比 base 慢得多，所以 CI 上只有 base 挡发布。
+ */
+export const LEVELS = ['base', 'strength', 'full'] as const;
+export type Level = (typeof LEVELS)[number];
+
+/** 解析 --level 的取值；不认识时返回 undefined */
+export function parseLevel(text: string): Level | undefined {
+  return LEVELS.find((level) => level === text.trim());
+}
+
 export type Judge = (location: LessonLocation, targetDir: string) => Promise<JudgeOutcome>;
 
 function describeOutcome(outcome: JudgeOutcome): string {
@@ -73,8 +103,11 @@ function describeOutcome(outcome: JudgeOutcome): string {
 }
 
 function outputTail(outcome: JudgeOutcome): string[] {
-  if (!('output' in outcome)) return [];
-  return outcome.output.trimEnd().split('\n').slice(-30);
+  return 'output' in outcome ? lastLines(outcome.output, 30) : [];
+}
+
+function lastLines(output: string, count: number): string[] {
+  return output.trimEnd().split('\n').slice(-count);
 }
 
 function fail(summary: string, details: string[] = []): Verdict {
@@ -89,6 +122,11 @@ export function judgeStarter(outcome: JudgeOutcome): Verdict {
   if (outcome.kind !== 'completed') {
     return fail(`判题没能正常完成（${summary}）`, outputTail(outcome));
   }
+  // 没有跑到不等于没满足：只有编译没过、或者真的跑到了才算
+  const failing = outcome.results.filter((result) => !result.passed);
+  if (failing.length > 0 && failing.every((result) => result.skipped === true)) {
+    return fail(`结果不可信：没满足的要求都没有跑到（${summary}）`, failing.map(describeFailure));
+  }
   // 必须有要求真的没满足：全部满足、只是测试命令以非 0 退出，说明判题测试没有起作用
   if (!outcome.results.some((result) => !result.passed)) {
     return fail(`所有要求都满足了（${summary}），判题测试没有起作用`);
@@ -96,8 +134,34 @@ export function judgeStarter(outcome: JudgeOutcome): Verdict {
   return { ok: true, summary: `不通过，符合预期（${summary}）` };
 }
 
-export function judgeSolution(outcome: JudgeOutcome): Verdict {
+const describeFailure = (result: CaseResult): string =>
+  `✗ ${result.name}${result.skipped === true ? '（没有跑到）' : ''}：${[
+    result.message,
+    result.actual,
+  ]
+    .filter((part) => part !== undefined)
+    .join('；')
+    .replaceAll('\n', ' ')}`;
+
+const uncheckedOf = (outcome: JudgeOutcome): Unchecked | undefined =>
+  outcome.kind === 'completed' ? outcome.unchecked : undefined;
+
+/** requireEveryCheck：课程声明的检查这台机器做不了时算失败。CI 上用，免得竞态检测悄悄不跑 */
+export function judgeSolution(
+  outcome: JudgeOutcome,
+  { requireEveryCheck = false }: { requireEveryCheck?: boolean } = {},
+): Verdict {
   const summary = describeOutcome(outcome);
+  const unchecked = uncheckedOf(outcome);
+  if (unchecked !== undefined && isPassed(outcome)) {
+    return requireEveryCheck
+      ? fail(`没有做${unchecked.what}，CI 上必须真的做（${summary}）`, [unchecked.reason])
+      : {
+          ok: true,
+          summary: `除${unchecked.what}外通过（${summary}）`,
+          reminders: [`没有做${unchecked.what}：${unchecked.reason}`],
+        };
+  }
   if (outcome.kind === 'completed' && outcome.lingered === true) {
     // 学习者判题时按报告算；参考答案是教材，留下没关掉的线程、连接或定时器要算失败
     return fail(
@@ -107,11 +171,22 @@ export function judgeSolution(outcome: JudgeOutcome): Verdict {
   if (isPassed(outcome)) return { ok: true, summary: `通过（${summary}）` };
   const failed =
     outcome.kind === 'completed'
-      ? outcome.results
-          .filter((result) => !result.passed)
-          .map((result) => `✗ ${result.name}：${result.message ?? ''}`)
+      ? outcome.results.filter((result) => !result.passed).map(describeFailure)
       : outputTail(outcome);
   return fail(`没有通过（${summary}）`, failed);
+}
+
+/**
+ * 有的错误实现、分步条数要靠那项检查才分得出来。这台电脑做不了它时，没分出来的只提醒：
+ * 是不是判题本身的问题，以做得了的机器（CI）为准。
+ */
+export function uncheckedOnly(verdict: Verdict, unchecked: Unchecked | undefined): Verdict {
+  if (verdict.ok || unchecked === undefined) return verdict;
+  return {
+    ok: true,
+    summary: `${verdict.summary}，没有做${unchecked.what}，只提醒`,
+    reminders: verdict.details,
+  };
 }
 
 function passedNames(outcome: JudgeOutcome): Set<string> | undefined {
@@ -162,6 +237,48 @@ export function compareCaseNames(
     : fail('与参考答案不一致，可能是测试没能正常加载', details);
 }
 
+/**
+ * 条数对不上时，说清是哪几条。lesson.json 只声明条数，所以拿前一步和后一步作参照：
+ * 少了，列出没满足的要求和各自的说明，前一步已经满足的单独标出；多了，列出比前一步新满足的要求。
+ */
+function explainCountMismatch(
+  step: StepOutcome,
+  passed: ReadonlySet<string>,
+  before: { label: string; passed: ReadonlySet<string> | undefined },
+): string[] {
+  if (step.outcome.kind !== 'completed') return [];
+  if (passed.size > step.declared) {
+    const gained = [...passed].filter((name) => before.passed?.has(name) !== true);
+    return [
+      `  多了 ${passed.size - step.declared} 条，在这些新满足的要求里（${before.label} 还没满足）：`,
+      ...gained.map((name) => `    ✓ ${name}`),
+    ];
+  }
+  const lines = [`  少了 ${step.declared - passed.size} 条，在这些没满足的要求里：`];
+  for (const result of step.outcome.results.filter((item) => !item.passed)) {
+    const regressed =
+      before.passed?.has(result.name) === true ? `（${before.label} 已经满足）` : '';
+    lines.push(`    ✗ ${result.name}${regressed}${describeReason(result)}`);
+  }
+  // 说明里没有线索时（如进程崩溃），原因在测试工具的输出里
+  lines.push('  判题输出的最后几行：', ...outputTail(step.outcome).map((line) => `    ${line}`));
+  return lines;
+}
+
+function describeReason(result: { message?: string; expected?: string; actual?: string }): string {
+  const parts = [
+    result.message?.split('\n')[0],
+    result.expected === undefined ? undefined : `期望 ${firstLine(result.expected)}`,
+    result.actual === undefined ? undefined : `实际 ${firstLine(result.actual)}`,
+  ].filter((part) => part !== undefined && part !== '');
+  return parts.length === 0 ? '' : `：${parts.join('；')}`;
+}
+
+function firstLine(text: string): string {
+  const [line = '', ...rest] = text.split('\n');
+  return rest.length > 0 || line.length > 200 ? `${line.slice(0, 200)}…` : line;
+}
+
 export interface StepOutcome {
   dir: string;
   declared: number;
@@ -178,14 +295,21 @@ export function judgeSteps(
   solution: JudgeOutcome,
 ): Verdict {
   const details: string[] = [];
-  for (const step of steps) {
+  steps.forEach((step, index) => {
     const passed = passedNames(step.outcome);
     if (passed === undefined) {
-      details.push(`${step.dir}：${describeOutcome(step.outcome)}`);
+      details.push(`${step.dir}：${describeOutcome(step.outcome)}`, ...outputTail(step.outcome));
     } else if (passed.size !== step.declared) {
-      details.push(`${step.dir}：声明满足 ${step.declared} 条，实际满足 ${passed.size} 条`);
+      const previous = steps[index - 1];
+      details.push(
+        `${step.dir}：声明满足 ${step.declared} 条，实际满足 ${passed.size} 条`,
+        ...explainCountMismatch(step, passed, {
+          label: previous?.dir ?? '起始代码',
+          passed: passedNames(previous?.outcome ?? starter),
+        }),
+      );
     }
-  }
+  });
 
   const chain = [
     { label: '起始代码', outcome: starter },
@@ -208,12 +332,91 @@ export function judgeSteps(
     : fail('与 lesson.json 声明的不一致', details);
 }
 
+/** 按豁免清单决定一条规则算失败、只警告，还是该从清单里删掉 */
+export function ruleVerdict(result: RuleResult, lessonId: string, exemptions: Exemptions): Verdict {
+  const findings = result.problems.map((message) => ({ rule: result.rule, message }));
+  const { errors, warnings, stale } = triage(exemptions, lessonId, findings, [result.rule]);
+  if (stale.length > 0) {
+    return fail(`已经达标，从 ${JUDGE_EXEMPTIONS_FILE} 里删掉 ${lessonId} 的「${result.rule}」`);
+  }
+  if (errors.length > 0) {
+    return fail(
+      '判题分不出对错',
+      errors.map((item) => item.message),
+    );
+  }
+  if (warnings.length > 0) {
+    return {
+      ok: true,
+      summary: '还没达标，在豁免清单里，只警告',
+      warnings: warnings.map((item) => item.message),
+    };
+  }
+  return { ok: true, summary: result.summary };
+}
+
+/** 课文「常见错误」各条的标题；没有课文、课文解析不了时返回 undefined，不核对标题 */
+function mistakeTitles(repoRoot: string, lesson: Lesson): string[] | undefined {
+  const file = lessonTextFile(repoRoot, lesson);
+  if (file === undefined) return undefined;
+  try {
+    return measureLesson(readFileSync(file, 'utf8'), file).mistakeTitles;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 豁免清单：判题还分不出对错的课，只减不增 */
+export const JUDGE_EXEMPTIONS_FILE = 'scripts/check-lessons/judge-exemptions.json';
+
+/** 演示和自检的命令都要按约定完成；没有的，写明是哪条命令和它最后几行输出 */
+export function judgeSmoke(results: readonly SmokeResult[]): Verdict {
+  const bad = results.filter((result) => result.problem !== undefined);
+  if (bad.length === 0) return { ok: true, summary: `${results.length} 条命令都符合约定` };
+  return fail(
+    `${results.length} 条命令中 ${bad.length} 条不符合约定`,
+    bad.flatMap(({ command, problem, output }) => [
+      `✗ ${command}：${problem}`,
+      ...lastLines(output, 15).map((line) => `    ${line}`),
+    ]),
+  );
+}
+
+/** judge_checks/ 里的自检没有列进 smoke 时没有人会跑它，提醒一句 */
+export function unlistedSelfChecks({ lessonDir, meta }: LessonLocation): Verdict | undefined {
+  const listed = meta.smoke?.some(({ command }) =>
+    [...command].some((arg) => arg.includes('judge_checks')),
+  );
+  if (listed === true || !existsSync(join(lessonDir, 'judge_checks'))) return undefined;
+  return {
+    ok: true,
+    summary: '没有运行',
+    reminders: [
+      'judge_checks/ 没有列在 lesson.json 的 smoke 里，写法见 docs/05-课程编写规范.md「冒烟检查」',
+    ],
+  };
+}
+
+export type SmokeRunner = (location: LessonLocation) => Promise<SmokeResult[]>;
+
+export interface CheckLessonOptions {
+  /** 运行 lesson.json 的 smoke 声明的命令；不给时真的运行 */
+  runSmoke?: SmokeRunner;
+  /** 豁免清单；不给时所有课都要达标 */
+  exemptions?: Exemptions;
+  /** 课程声明的检查（如竞态检测）这台机器做不了时算失败，默认只提醒 */
+  requireEveryCheck?: boolean;
+  /** 检查哪一档，默认 full */
+  level?: Level;
+}
+
 /** 检查一节已上线课程。缺课程目录或 lesson.json 有问题时记为失败：已上线就意味着学习者能 start / test 它。 */
 export async function checkLesson(
   repoRoot: string,
   curriculum: Curriculum,
   lesson: Lesson,
   runJudge: Judge,
+  options: CheckLessonOptions = {},
 ): Promise<LessonReport> {
   const dir = lessonDirOf(repoRoot, lesson);
   if (!existsSync(dir)) {
@@ -229,34 +432,65 @@ export async function checkLesson(
     return { lesson, checks: [{ label: '课程', verdict: fail(error.message) }] };
   }
 
+  const level = options.level ?? 'full';
   // 同一节课的几次判题依次进行：它们共用课程目录（如 uv 的虚拟环境），并行可能互相干扰
-  const starter = await runJudge(location, location.starterDir);
+  const starter = level === 'strength' ? undefined : await runJudge(location, location.starterDir);
   const steps: StepOutcome[] = [];
-  for (const step of location.meta.steps ?? []) {
+  for (const step of starter === undefined ? [] : (location.meta.steps ?? [])) {
     steps.push({
       dir: step.dir,
       declared: step.passed,
       outcome: await runJudge(location, join(location.lessonDir, step.dir)),
     });
   }
+  // strength 档也要判参考答案：错误实现和其他正确写法都在它上面改，它没通过就说明不了什么
+  const solutionStarted = Date.now();
   const solution = await runJudge(location, location.solutionDir);
+  const solutionMs = Date.now() - solutionStarted;
 
-  const checks: Check[] = [
-    { label: '起始代码', verdict: judgeStarter(starter) },
-    { label: '参考答案', verdict: judgeSolution(solution) },
-    {
-      label: '用例名',
-      verdict: compareCaseNames(
-        [
-          { label: '起始代码', outcome: starter },
-          ...steps.map((step) => ({ label: step.dir, outcome: step.outcome })),
-        ],
-        solution,
+  const requireEveryCheck = options.requireEveryCheck ?? false;
+  const unchecked = requireEveryCheck ? undefined : uncheckedOf(solution);
+  const checks: Check[] = [];
+  if (starter !== undefined) {
+    checks.push(
+      { label: '起始代码', verdict: judgeStarter(starter) },
+      { label: '参考答案', verdict: judgeSolution(solution, { requireEveryCheck }) },
+      {
+        label: '用例名',
+        verdict: compareCaseNames(
+          [
+            { label: '起始代码', outcome: starter },
+            ...steps.map((step) => ({ label: step.dir, outcome: step.outcome })),
+          ],
+          solution,
+        ),
+      },
+    );
+  } else if (!isPassed(solution)) {
+    // 这一档后面的错误实现、其他正确写法都会跳过，不报出来就成了悄悄通过
+    const verdict = judgeSolution(solution);
+    checks.push({
+      label: '参考答案',
+      verdict: fail(
+        `没有通过（${describeOutcome(solution)}），没法检查错误实现和其他正确写法`,
+        verdict.ok ? [] : verdict.details,
       ),
-    },
-  ];
-  if (steps.length > 0) {
-    checks.push({ label: '分步快照', verdict: judgeSteps(starter, steps, solution) });
+    });
+  }
+  if (level !== 'base') {
+    const smoke = location.meta.smoke ?? [];
+    if (smoke.length > 0) {
+      const run = options.runSmoke ?? defaultSmoke(repoRoot, process.env);
+      checks.push({ label: '演示冒烟', verdict: judgeSmoke(await run(location)) });
+    }
+    const unlisted = unlistedSelfChecks(location);
+    if (unlisted !== undefined) checks.push({ label: '判题自检', verdict: unlisted });
+  }
+  if (starter !== undefined && steps.length > 0) {
+    checks.push({
+      label: '分步快照',
+      verdict: uncheckedOnly(judgeSteps(starter, steps, solution), unchecked),
+    });
     checks.push({
       label: '快照文件',
       verdict: compareSnapshotFiles(
@@ -269,7 +503,25 @@ export async function checkLesson(
       ),
     });
   }
-  return { lesson, checks };
+
+  const strength = await checkJudgeStrength(
+    location,
+    { starter, solution },
+    mistakeTitles(repoRoot, lesson),
+    runJudge,
+    { variants: level !== 'base' },
+  );
+  for (const result of strength ?? []) {
+    checks.push({
+      label: result.rule,
+      verdict: uncheckedOnly(
+        ruleVerdict(result, lesson.id, options.exemptions ?? new Map()),
+        unchecked,
+      ),
+    });
+  }
+  // 参考答案判得慢不慢由 base 档提醒，strength 档不重复说
+  return { lesson, checks, ...(starter === undefined ? {} : { solutionMs }) };
 }
 
 function lessonTextFile(repoRoot: string, lesson: Lesson): string | undefined {
@@ -313,10 +565,6 @@ export function referencedFiles(repoRoot: string, lesson: Lesson): Set<string> {
 }
 
 /**
- * 快照目录里会进仓库的文件。用 git 列出，__pycache__、.DS_Store 这类被 .gitignore 忽略的生成文件不算；
- * 不在 git 仓库里时（如单测的临时目录）逐个遍历，跳过常见的生成目录。
- */
-/**
  * 实战课（总表里 kind 为 project）：课文不给完整代码，快照里必然有「写到一半」的文件。
  * 课文没引用的快照文件满足其一即可：与参考答案相同；与起始代码相同；文件名在课文正文的行内代码里提到过。
  * 都不满足的（随手多放的、忘了更新的）照样报出来。
@@ -328,8 +576,7 @@ function compareProjectSnapshots(
   mentioned: ReadonlySet<string>,
 ): Verdict {
   const details: string[] = [];
-  const same = (file: string, other: string) =>
-    existsSync(other) && readFileSync(file).equals(readFileSync(other));
+  const same = (file: string, other: string) => existsSync(other) && sameContent(file, other);
   for (const stepDir of stepDirs) {
     const root = join(location.lessonDir, stepDir);
     if (!existsSync(root)) continue;
@@ -353,6 +600,10 @@ function compareProjectSnapshots(
     : fail('快照里有说不清来历的文件', details);
 }
 
+/**
+ * 快照目录里会进仓库的文件。用 git 列出，__pycache__、.DS_Store 这类被 .gitignore 忽略的生成文件不算；
+ * 不在 git 仓库里时（如单测的临时目录）逐个遍历，跳过常见的生成目录。
+ */
 function listFiles(dir: string): string[] {
   const git = spawnSync(
     'git',
@@ -386,6 +637,15 @@ function walkFiles(dir: string): string[] {
   });
 }
 
+/** 两份同名文件内容相同。pom.xml 自己的 groupId、artifactId 每份都不同，不比。 */
+function sameContent(file: string, other: string): boolean {
+  if (basename(file) !== 'pom.xml') return readFileSync(file).equals(readFileSync(other));
+  const [left, right] = [file, other].map((path) =>
+    withoutMavenIdentity(readFileSync(path, 'utf8')),
+  );
+  return left === right;
+}
+
 /**
  * 快照里课文没引用的文件，学习者在这一步不会改到：已经改完的与参考答案相同，后面才改的与起始代码相同。
  * 两边都不一样的报出来，否则参考答案或起始代码改了（如修了一个 bug），快照会悄悄留在旧版本。
@@ -412,7 +672,7 @@ export function compareSnapshotFiles(
       const display = `${stepDir}/${rel.split(sep).join('/')}`;
       if (counterparts.length === 0) {
         details.push(`${display}：课文没有引用它，参考答案和起始代码里也没有同名文件`);
-      } else if (!counterparts.some((path) => readFileSync(file).equals(readFileSync(path)))) {
+      } else if (!counterparts.some((path) => sameContent(file, path))) {
         details.push(`${display}：课文没有引用它，但和参考答案、起始代码的同名文件都不一致`);
       }
     }
@@ -430,10 +690,18 @@ export async function checkLessons(
   repoRoot: string,
   curriculum: Curriculum,
   runJudge: Judge,
-  options: { jobs?: number; shard?: Shard; onReport?: (report: LessonReport) => void } = {},
+  options: CheckLessonOptions & {
+    jobs?: number;
+    shard?: Shard;
+    /** 只检查这几节，写编号；不给时检查全部已上线课程 */
+    only?: readonly string[];
+    onReport?: (report: LessonReport) => void;
+  } = {},
 ): Promise<LessonReport[]> {
   const lessons = shardLessons(
-    curriculum.lessons.filter((lesson) => lesson.status === 'published'),
+    curriculum.lessons.filter(
+      (lesson) => lesson.status === 'published' && options.only?.includes(lesson.id) !== false,
+    ),
     options.shard,
   );
   const reports: (LessonReport | undefined)[] = lessons.map(() => undefined);
@@ -443,7 +711,7 @@ export async function checkLessons(
       const index = next;
       next += 1;
       const started = Date.now();
-      const report = await checkLesson(repoRoot, curriculum, lessons[index]!, runJudge);
+      const report = await checkLesson(repoRoot, curriculum, lessons[index]!, runJudge, options);
       report.durationMs = Date.now() - started;
       reports[index] = report;
       options.onReport?.(report);
@@ -457,6 +725,11 @@ export async function checkLessons(
 export function reportPassed(report: LessonReport): boolean {
   return report.checks.every((check) => check.verdict.ok);
 }
+
+export const defaultSmoke =
+  (repoRoot: string, env: NodeJS.ProcessEnv): SmokeRunner =>
+  (location) =>
+    runSmoke(repoRoot, location, env);
 
 export function defaultJudge(env: NodeJS.ProcessEnv): Judge {
   return (location, targetDir) => {

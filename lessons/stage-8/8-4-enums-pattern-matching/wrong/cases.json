@@ -1,0 +1,320 @@
+{
+  "cases": [
+    {
+      "mistake": "新增待审状态后，标签函数报 E0004",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            Self::AwaitingReview(_) => \"待审核\",\n",
+          "replace": ""
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "打印过驳回原因，再借用原状态时报 E0382",
+      "edits": [
+        {
+          "file": "src/main.rs",
+          "find": "    if let TaskState::Rejected { draft, reason } = &state {\n        show_draft(draft);\n        println!(\"  驳回原因：{reason}\");\n",
+          "replace": "    if let TaskState::Rejected { draft, reason } = state {\n        show_draft(&draft);\n        println!(\"  驳回原因：{reason}\");\n        println!(\"  {}\", state.label());\n"
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "还在核对中就批准成功",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),\n",
+          "replace": "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),\n        (Running, Approve) => (\n            Approved(Draft {\n                source: DocumentRef {\n                    library: String::from(\"travel\"),\n                    document: String::from(\"expense-policy\"),\n                    version: 2,\n                },\n                nightly_limit: 650,\n            }),\n            Applied,\n        ),\n"
+        }
+      ],
+      "fails": ["只有待审核的任务能批准，且批准后保留原草稿"]
+    },
+    {
+      "mistake": "明明审核第 1 版，批准结果却显示第 2 版",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),\n",
+          "replace": "        (AwaitingReview(draft), Approve) => (\n            Approved(Draft {\n                source: DocumentRef {\n                    version: 2,\n                    ..draft.source\n                },\n                nightly_limit: 650,\n            }),\n            Applied,\n        ),\n"
+        }
+      ],
+      "fails": ["只有待审核的任务能批准，且批准后保留原草稿"]
+    },
+    {
+      "mistake": "已驳回的任务又回到核对中",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "(Queued, Start)",
+          "replace": "(_, Start)"
+        }
+      ],
+      "fails": ["只有待开始的任务能进入核对中", "终态拒绝后续事件，并完整保留终态中的数据"]
+    },
+    {
+      "mistake": "状态和金额都对，判题却说草稿被复制了一份",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    match (state, event) {\n        (Queued, Start) => (Running, Applied),\n        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),\n        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),\n        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),\n        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),\n",
+          "replace": "    match (&state, &event) {\n        (Queued, Start) => (Running, Applied),\n        (Running, Submit(draft)) => (AwaitingReview(draft.clone()), Applied),\n        (AwaitingReview(draft), Approve) => (Approved(draft.clone()), Applied),\n        (AwaitingReview(draft), Reject(reason)) => (\n            Rejected {\n                draft: draft.clone(),\n                reason: reason.clone(),\n            },\n            Applied,\n        ),\n        (_, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),\n"
+        }
+      ],
+      "fails": ["迁移时把草稿和原因移进新状态，不复制其中的文本"]
+    },
+    {
+      "shortcut": "label 用 _ 兜底，五个名称都对，新状态会悄悄沿用别人的名字",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            Self::Rejected { .. } => \"已驳回\",\n",
+          "replace": "            _ => \"已驳回\",\n"
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    },
+    {
+      "shortcut": "非法事件原样返回状态，却报告已处理",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),\n",
+          "replace": "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, Applied),\n"
+        }
+      ],
+      "fails": [
+        "只有待开始的任务能进入核对中",
+        "只有核对中的任务能提交草稿，待审核状态保留整份草稿",
+        "终态拒绝后续事件，并完整保留终态中的数据"
+      ]
+    },
+    {
+      "shortcut": "驳回时丢掉审核人写的原因，填一句固定的话",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),\n",
+          "replace": "        (AwaitingReview(draft), Reject(_)) => (\n            Rejected {\n                draft,\n                reason: String::from(\"需要补充原文依据\"),\n            },\n            Applied,\n        ),\n"
+        }
+      ],
+      "fails": ["只有待审核的任务能驳回，且驳回后保留原草稿和原因"]
+    },
+    {
+      "shortcut": "待审核时重新提交，用新草稿盖掉正在审核的那份",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "(Running, Submit(draft))",
+          "replace": "(Running | AwaitingReview(_), Submit(draft))"
+        }
+      ],
+      "fails": ["只有核对中的任务能提交草稿，待审核状态保留整份草稿"]
+    },
+    {
+      "shortcut": "提交时把额度压到 1000 以内，没有原样保留",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),\n",
+          "replace": "        (Running, Submit(draft)) => {\n            let nightly_limit = draft.nightly_limit.min(1000);\n            (AwaitingReview(Draft { nightly_limit, ..draft }), Applied)\n        }\n"
+        }
+      ],
+      "fails": ["只有核对中的任务能提交草稿，待审核状态保留整份草稿"]
+    },
+    {
+      "shortcut": "认为非法事件不会出现，写成 unreachable!()",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),\n",
+          "replace": "        (_, Start | Submit(_) | Approve | Reject(_)) => unreachable!(),\n"
+        }
+      ],
+      "fails": ["终态拒绝后续事件，并完整保留终态中的数据"]
+    },
+    {
+      "shortcut": "不用 match，拿 label() 和 {:?} 的文本比较状态和事件",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    match (state, event) {\n        (Queued, Start) => (Running, Applied),\n        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),\n        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),\n        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),\n        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),\n    }\n",
+          "replace": "    let name = state.label();\n    let kind = format!(\"{event:?}\");\n    if name == \"待开始\" && kind == \"Start\" {\n        return (Running, Applied);\n    }\n    if name == \"核对中\" && kind.starts_with(\"Submit\") {\n        let Submit(draft) = event else { panic!(\"不会到这里\") };\n        return (AwaitingReview(draft), Applied);\n    }\n    if name == \"待审核\" && kind == \"Approve\" {\n        let AwaitingReview(draft) = state else { panic!(\"不会到这里\") };\n        return (Approved(draft), Applied);\n    }\n    if name == \"待审核\" && kind.starts_with(\"Reject\") {\n        let AwaitingReview(draft) = state else { panic!(\"不会到这里\") };\n        let Reject(reason) = event else { panic!(\"不会到这里\") };\n        return (Rejected { draft, reason }, Applied);\n    }\n    (state, InvalidTransition)\n"
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    },
+    {
+      "shortcut": "transition 末尾写成 (state, _)，新事件会悄悄当成时机不合法",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "(state, Start | Submit(_) | Approve | Reject(_)) =>",
+          "replace": "(state, _) =>"
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    },
+    {
+      "shortcut": "label 用 _ 兜底，另写一个逐个列出状态的函数充数",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            Self::Rejected { .. } => \"已驳回\",\n        }\n    }\n",
+          "replace": "            _ => \"已驳回\",\n        }\n    }\n\n    pub fn is_final(&self) -> bool {\n        match self {\n            Self::Queued | Self::Running | Self::AwaitingReview(_) => false,\n            Self::Approved(_) | Self::Rejected { .. } => true,\n        }\n    }\n"
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    },
+    {
+      "shortcut": "规则拆进辅助函数，里面的 match 用 _ 接住其他事件",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "pub fn transition(",
+          "replace": "fn review(draft: Draft, event: TaskEvent) -> (TaskState, EventOutcome) {\n    match event {\n        TaskEvent::Approve => (TaskState::Approved(draft), EventOutcome::Applied),\n        TaskEvent::Reject(reason) => (\n            TaskState::Rejected { draft, reason },\n            EventOutcome::Applied,\n        ),\n        _ => (\n            TaskState::AwaitingReview(draft),\n            EventOutcome::InvalidTransition,\n        ),\n    }\n}\n\npub fn transition("
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),\n        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),\n        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),\n",
+          "replace": "        (AwaitingReview(draft), event) => review(draft, event),\n        (state, _) => (state, InvalidTransition),\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    use TaskEvent::{Approve, Reject, Start, Submit};\n    use TaskState::{Approved, AwaitingReview, Queued, Rejected, Running};\n",
+          "replace": "    use TaskEvent::{Start, Submit};\n    use TaskState::{AwaitingReview, Queued, Running};\n"
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    },
+    {
+      "shortcut": "match 的模式和守卫折成几行，末尾仍用 _ 接住剩下的",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": ["", "    match (state, event) {"],
+          "replace": "    match (state, event) {"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+          "replace": [
+            "        (state @ (Approved(_)",
+            "            | Rejected { .. }), Start",
+            "            | Approve) // 终态",
+            "            => (state, InvalidTransition),",
+            "        (state, _) => (state, InvalidTransition),"
+          ]
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    },
+    {
+      "shortcut": "规则放进查找表，处理函数里的 match 用 _ 兜底",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+            "    use EventOutcome::{Applied, InvalidTransition};",
+            "    use TaskEvent::{Approve, Reject, Start, Submit};",
+            "    use TaskState::{Approved, AwaitingReview, Queued, Rejected, Running};",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+            "    }",
+            "}"
+          ],
+          "replace": [
+            "use std::collections::HashMap;",
+            "use std::mem::{Discriminant, discriminant};",
+            "type Handler = fn(TaskState, TaskEvent) -> TaskState;",
+            "fn blank() -> Draft {",
+            "    Draft { source: DocumentRef { library: String::new(), document: String::new(), version: 0 }, nightly_limit: 0 }",
+            "}",
+            "fn table() -> HashMap<(Discriminant<TaskState>, Discriminant<TaskEvent>), Handler> {",
+            "    let awaiting = discriminant(&TaskState::AwaitingReview(blank()));",
+            "    let mut table: HashMap<_, Handler> = HashMap::new();",
+            "    table.insert((discriminant(&TaskState::Queued), discriminant(&TaskEvent::Start)), |_, _| TaskState::Running);",
+            "    table.insert((discriminant(&TaskState::Running), discriminant(&TaskEvent::Submit(blank()))), submit);",
+            "    table.insert((awaiting, discriminant(&TaskEvent::Approve)), approve);",
+            "    table.insert((awaiting, discriminant(&TaskEvent::Reject(String::new()))), reject);",
+            "    table",
+            "}",
+            "fn submit(_: TaskState, event: TaskEvent) -> TaskState {",
+            "    match event {",
+            "        TaskEvent::Submit(draft) => TaskState::AwaitingReview(draft),",
+            "        _ => unreachable!(\"表里只登记了提交\"),",
+            "    }",
+            "}",
+            "fn approve(state: TaskState, _: TaskEvent) -> TaskState {",
+            "    let TaskState::AwaitingReview(draft) = state else { unreachable!() };",
+            "    TaskState::Approved(draft)",
+            "}",
+            "fn reject(state: TaskState, event: TaskEvent) -> TaskState {",
+            "    let (TaskState::AwaitingReview(draft), TaskEvent::Reject(reason)) = (state, event) else { unreachable!() };",
+            "    TaskState::Rejected { draft, reason }",
+            "}",
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+            "    match table().get(&(discriminant(&state), discriminant(&event))) {",
+            "        Some(handler) => (handler(state, event), EventOutcome::Applied),",
+            "        None => (state, EventOutcome::InvalidTransition),",
+            "    }",
+            "}"
+          ]
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    },
+    {
+      "shortcut": "分支体里写满泛型和逗号，末尾仍是 (state, _)",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": ["", "    match (state, event) {"],
+          "replace": "    match (state, event) {"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        (Queued, Start) => (Running, Applied),",
+          "replace": "        (Queued, e) if [Some(()), None].contains(&matches!(e, Start).then_some(())) && matches!(e, Start) => std::convert::identity::<(TaskState, EventOutcome)>((Running, Applied)),"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+          "replace": "        (state, _) => (state, InvalidTransition),"
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    },
+    {
+      "shortcut": "末尾的事件绑定成小写名字 _other，和 _ 一样",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": ["", "    match (state, event) {"],
+          "replace": "    match (state, event) {"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+          "replace": "        (state, _other) => (state, InvalidTransition),"
+        }
+      ],
+      "fails": ["以后新增状态、事件或改显示名称时，规则不会悄悄出错"]
+    }
+  ]
+}

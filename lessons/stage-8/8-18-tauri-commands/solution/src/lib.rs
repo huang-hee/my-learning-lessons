@@ -1,67 +1,50 @@
-use std::fs;
-use std::io::Read;
-use std::path::Path;
+mod commands;
+pub mod drafter;
+pub mod policy;
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct PolicyDocument {
-    pub library: &'static str,
-    pub document: &'static str,
-    pub version: u32,
-    pub text: String,
+use std::sync::Arc;
+
+use tauri::{Builder, Context, Manager, Runtime};
+
+use commands::Desk;
+pub use commands::window_closed;
+use drafter::Drafter;
+use policy::PolicySource;
+
+// 能力文件或 tauri.conf.json 有错时，build.rs 把 Tauri 说的原因带到这里
+#[cfg(broken_config)]
+compile_error!(concat!(
+    "tauri.conf.json 或 capabilities 有错，要改的是它们，不是这一行：",
+    env!("CONFIG_PROBLEM")
+));
+
+/// 制度从哪里读、说明由谁写。真窗口和判题传入不同的实现。
+#[derive(Clone)]
+pub struct Backend {
+    pub source: Arc<dyn PolicySource>,
+    pub drafter: Arc<dyn Drafter>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum PolicyError {
-    Denied,
-    ReadFailed,
+// region configure
+/// 真窗口和测试共用的装配：命令、共享状态、窗口事件都在这里接上。
+pub fn configure<R: Runtime>(builder: Builder<R>, backend: Backend) -> Builder<R> {
+    builder
+        .manage(Desk::new(backend))
+        .invoke_handler(tauri::generate_handler![
+            commands::read_policy,
+            commands::reading_history,
+            commands::explain_policy,
+            commands::stop_explaining,
+        ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                window_closed(window.app_handle(), window.label());
+            }
+        })
 }
+// endregion configure
 
-const MAX_POLICY_BYTES: u64 = 8 * 1024;
-
-pub fn read_policy(
-    root: &Path,
-    library: &str,
-    document: &str,
-    version: u32,
-) -> Result<PolicyDocument, PolicyError> {
-    let filename = match (library, document, version) {
-        ("travel", "expense-policy", 1) => "travel-expense-policy-v1.txt",
-        ("travel", "expense-policy", 2) => "travel-expense-policy-v2.txt",
-        _ => return Err(PolicyError::Denied),
-    };
-    let text = read_sample(root, &root.join(filename))?;
-    Ok(PolicyDocument {
-        library: "travel",
-        document: "expense-policy",
-        version,
-        text,
-    })
-}
-
-fn read_sample(root: &Path, path: &Path) -> Result<String, PolicyError> {
-    let directory = fs::symlink_metadata(root).map_err(|_| PolicyError::ReadFailed)?;
-    if directory.is_symlink() {
-        return Err(PolicyError::Denied);
-    }
-    if !directory.is_dir() {
-        return Err(PolicyError::ReadFailed);
-    }
-
-    let metadata = fs::symlink_metadata(path).map_err(|_| PolicyError::ReadFailed)?;
-    if metadata.is_symlink() {
-        return Err(PolicyError::Denied);
-    }
-    if !metadata.is_file() {
-        return Err(PolicyError::ReadFailed);
-    }
-
-    let file = fs::File::open(path).map_err(|_| PolicyError::ReadFailed)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_POLICY_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| PolicyError::ReadFailed)?;
-    if bytes.len() as u64 > MAX_POLICY_BYTES {
-        return Err(PolicyError::ReadFailed);
-    }
-    String::from_utf8(bytes).map_err(|_| PolicyError::ReadFailed)
+/// 编译时读入 tauri.conf.json、capabilities 和 web 目录。
+pub fn context<R: Runtime>() -> Context<R> {
+    tauri::generate_context!()
 }

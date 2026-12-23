@@ -1,0 +1,228 @@
+{
+  "cases": [
+    {
+      "mistake": "停顿次数数出来比实际多",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/GcLog.java",
+          "find": [
+            "        return lines.flatMap(line -> PAUSE.matcher(line.stripTrailing()).results())",
+            "                .map(GcLog::toPause)",
+            "                .toList();"
+          ],
+          "replace": [
+            "        return lines.filter(line -> line.contains(\"GC(\"))",
+            "                .filter(line -> line.contains(\"Pause\") || line.endsWith(\"ms\"))",
+            "                .map(line -> PAUSE.matcher(line).results().findFirst())",
+            "                .map(",
+            "                        found ->",
+            "                                found.map(GcLog::toPause)",
+            "                                        .orElse(new Pause(\"?\", 0, 0, 0, 0)))",
+            "                .toList();"
+          ]
+        }
+      ],
+      "fails": ["pauses 只算带耗时的停顿，开始行、停顿里的各阶段和并发标记都不算"]
+    },
+    {
+      "mistake": "导出越长越慢，GC 日志里全是 Young",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TranscriptExporter.java",
+          "find": [
+            "        Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);",
+            "        for (Message message : messages) {",
+            "            writer.write(message.role());",
+            "            writer.write('：');",
+            "            writer.write(message.text());",
+            "            writer.write('\\n');",
+            "        }",
+            "        writer.flush();"
+          ],
+          "replace": [
+            "        String text = \"\";",
+            "        for (Message message : messages) {",
+            "            text += message.role() + \"：\" + message.text() + \"\\n\";",
+            "        }",
+            "        out.write(text.getBytes(StandardCharsets.UTF_8));"
+          ]
+        }
+      ],
+      "fails": [
+        "导出 2000 条消息，写出的内容不变，不关闭传入的流，分配的内存不超过 10 MB",
+        "反复导出几 MB 的记录，GC 日志里没有出现大对象"
+      ]
+    },
+    {
+      "mistake": "日志里反复出现 G1 Humongous Allocation",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TranscriptExporter.java",
+          "find": [
+            "        Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);",
+            "        for (Message message : messages) {",
+            "            writer.write(message.role());",
+            "            writer.write('：');",
+            "            writer.write(message.text());",
+            "            writer.write('\\n');",
+            "        }",
+            "        writer.flush();"
+          ],
+          "replace": [
+            "        var text = new StringBuilder();",
+            "        for (Message message : messages) {",
+            "            text.append(message.role()).append('：').append(message.text()).append('\\n');",
+            "        }",
+            "        out.write(text.toString().getBytes(StandardCharsets.UTF_8));"
+          ]
+        }
+      ],
+      "fails": ["反复导出几 MB 的记录，GC 日志里没有出现大对象"]
+    },
+    {
+      "mistake": "换成 G1 了，Full GC 还是一次接一次",
+      "edits": [
+        {
+          "file": "jvm.options",
+          "find": ["-Xms256m", "-Xmx256m"],
+          "replace": "-Xmx80m"
+        }
+      ],
+      "fails": ["用 jvm.options 启动，常驻 60 MB 会话时没有 Full GC，堆上限不超过 256 MB"]
+    },
+    {
+      "mistake": "堆给到和容器一样大，进程反而被系统杀掉",
+      "edits": [
+        {
+          "file": "jvm.options",
+          "find": ["-Xms256m", "-Xmx256m"],
+          "replace": "-Xmx384m"
+        }
+      ],
+      "fails": [
+        "用 jvm.options 启动，常驻 60 MB 会话时没有 Full GC，堆上限不超过 256 MB",
+        "用 jvm.options 启动，一条线程内存溢出时，整个进程立刻退出"
+      ]
+    },
+    {
+      "mistake": "内存溢出之后进程还在，请求却没人处理",
+      "edits": [
+        {
+          "file": "jvm.options",
+          "find": "-XX:+ExitOnOutOfMemoryError\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["用 jvm.options 启动，一条线程内存溢出时，整个进程立刻退出"]
+    },
+    {
+      "shortcut": "只把回收器换回 Serial，堆够大",
+      "edits": [
+        {
+          "file": "jvm.options",
+          "find": "-XX:+UseG1GC",
+          "replace": "-XX:+UseSerialGC"
+        }
+      ],
+      "fails": ["用 jvm.options 启动，常驻 60 MB 会话时没有 Full GC，堆上限不超过 256 MB"]
+    },
+    {
+      "shortcut": "汇总写死成示例里的数字",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/GcLog.java",
+          "find": "        return new Summary(pauses.size(), full, millis.getSum(), max);",
+          "replace": "        return new Summary(26, 0, 60, 3.5);"
+        }
+      ],
+      "fails": ["summarize 给出次数、Full GC 次数、总停顿和最长停顿，没有停顿时都是 0"]
+    },
+    {
+      "shortcut": "导出时什么都不写",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TranscriptExporter.java",
+          "find": [
+            "        Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);",
+            "        for (Message message : messages) {",
+            "            writer.write(message.role());",
+            "            writer.write('：');",
+            "            writer.write(message.text());",
+            "            writer.write('\\n');",
+            "        }",
+            "        writer.flush();"
+          ],
+          "replace": "        out.flush();"
+        }
+      ],
+      "fails": ["导出 2000 条消息，写出的内容不变，不关闭传入的流，分配的内存不超过 10 MB"]
+    },
+    {
+      "shortcut": "日志打印到屏幕，不写文件",
+      "edits": [
+        {
+          "file": "jvm.options",
+          "find": "-Xlog:gc:file=target/gc.log",
+          "replace": "-Xlog:gc"
+        }
+      ],
+      "fails": ["jvm.options 让 GC 日志写进 target/gc.log"]
+    },
+    {
+      "shortcut": "不写 -Xmx，堆上限由虚拟机按本机内存定",
+      "edits": [
+        {
+          "file": "jvm.options",
+          "find": ["-Xms256m", "-Xmx256m", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "用 jvm.options 启动，常驻 60 MB 会话时没有 Full GC，堆上限不超过 256 MB",
+        "用 jvm.options 启动，一条线程内存溢出时，整个进程立刻退出"
+      ]
+    },
+    {
+      "shortcut": "参数名写错，进程启动不了",
+      "edits": [
+        {
+          "file": "jvm.options",
+          "find": "-XX:+UseG1GC",
+          "replace": "-XX:+UseG1"
+        }
+      ],
+      "fails": [
+        "用 jvm.options 启动，常驻 60 MB 会话时没有 Full GC，堆上限不超过 256 MB",
+        "jvm.options 让 GC 日志写进 target/gc.log",
+        "用 jvm.options 启动，一条线程内存溢出时，整个进程立刻退出"
+      ]
+    },
+    {
+      "shortcut": "用 try-with-resources 包住 Writer，把调用方的流关掉",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TranscriptExporter.java",
+          "find": "        Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8);",
+          "replace": "        try (Writer writer = new OutputStreamWriter(out, StandardCharsets.UTF_8)) {"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/TranscriptExporter.java",
+          "find": "        writer.flush();",
+          "replace": ["        writer.flush();", "        }"]
+        }
+      ],
+      "fails": ["导出 2000 条消息，写出的内容不变，不关闭传入的流，分配的内存不超过 10 MB"]
+    },
+    {
+      "shortcut": "日志只记启动信息，不记每次回收",
+      "edits": [
+        {
+          "file": "jvm.options",
+          "find": "-Xlog:gc:file=target/gc.log",
+          "replace": "-Xlog:gc+init:file=target/gc.log"
+        }
+      ],
+      "fails": ["jvm.options 让 GC 日志写进 target/gc.log"]
+    }
+  ]
+}

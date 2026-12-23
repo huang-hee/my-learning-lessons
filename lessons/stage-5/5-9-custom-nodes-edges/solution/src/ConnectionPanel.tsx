@@ -1,117 +1,112 @@
-import type { Connection } from '@xyflow/react';
+import { useShallow } from '@xyflow/react';
 import { useState, type FormEvent } from 'react';
-import {
-  amountToNotice,
-  noticeToRegion,
-  initialNodes,
-  kindLabels,
-  policyToRegion,
-  regionToAmount,
-  type Port,
-} from './workflow.ts';
+import { flowStore } from './flowStore.ts';
+import { useStore } from './store.ts';
+import { portsOf, titleOf, typeLabels, type FlowNode, type NodePorts } from './workflow.ts';
 
-function choices(direction: Port['direction']) {
-  return initialNodes.flatMap(({ id, data }) =>
-    data.ports
-      .filter((port) => port.direction === direction)
-      .map((port) => ({
-        value: `${id}:${port.id}`,
-        node: id,
+const { connect, exportText, importText } = flowStore.getState();
+
+type Choice = { value: string; node: string; handle: string; label: string };
+
+function choices(nodes: readonly FlowNode[], side: keyof NodePorts): Choice[] {
+  return nodes
+    .filter((node) => node.type === 'step')
+    .flatMap((node) =>
+      portsOf(node)[side].map((port) => ({
+        value: `${node.id}/${port.id}`,
+        node: node.id,
         handle: port.id,
-        label: `${data.title} · ${port.label}（${kindLabels[port.kind]}）`,
+        label: `${titleOf(node.data)} · ${port.label}（${typeLabels[port.type]}）`,
       })),
+    );
+}
+
+// #region panel-slice
+/** 只在端口可能变化时重新渲染：拖动节点会换节点对象，不会换 data */
+function usePortChoices() {
+  const data = useStore(
+    flowStore,
+    useShallow((state) => state.nodes.map((node) => node.data)),
+  );
+  const nodes = flowStore.getState().nodes.filter((node) => data.includes(node.data));
+  return { outputs: choices(nodes, 'outputs'), inputs: choices(nodes, 'inputs') };
+}
+// #endregion panel-slice
+
+function PortSelect(props: {
+  label: string;
+  value: string;
+  choices: Choice[];
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label>
+      {props.label}
+      <select value={props.value} onChange={(event) => props.onChange(event.target.value)}>
+        {props.choices.map(({ value, label }) => (
+          <option key={value} value={value}>
+            {label}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }
 
-const outputs = choices('source');
-const inputs = choices('target');
-const goodExample = [policyToRegion, regionToAmount, amountToNotice];
-const cycleExample = [policyToRegion, regionToAmount, amountToNotice, noticeToRegion];
-
-export function ConnectionPanel({
-  onConnect,
-  onImport,
-}: {
-  onConnect: (candidate: Connection) => void;
-  onImport: (text: string) => void;
-}) {
-  const [source, setSource] = useState('region:decision');
-  const [target, setTarget] = useState('amount:previous');
+export function ConnectionPanel() {
+  const { outputs, inputs } = usePortChoices();
+  const [source, setSource] = useState('region/decision');
+  const [target, setTarget] = useState('amount/previous');
   const [json, setJson] = useState('');
 
-  function submitConnection(event: FormEvent<HTMLFormElement>) {
+  function submitConnection(event: FormEvent) {
     event.preventDefault();
-    const from = outputs.find((port) => port.value === source);
-    const to = inputs.find((port) => port.value === target);
-    if (from && to) {
-      onConnect({
-        source: from.node,
-        sourceHandle: from.handle,
-        target: to.node,
-        targetHandle: to.handle,
-      });
-    }
+    const from = outputs.find(({ value }) => value === source) ?? outputs[0];
+    const to = inputs.find(({ value }) => value === target) ?? inputs[0];
+    if (!from || !to) return;
+    connect({
+      source: from.node,
+      sourceHandle: from.handle,
+      target: to.node,
+      targetHandle: to.handle,
+    });
+  }
+
+  function showFile() {
+    const text = exportText();
+    if (text !== undefined) setJson(text);
   }
 
   return (
     <aside className="connection-panel" aria-label="连线操作">
       <form onSubmit={submitConnection}>
         <h2>连接端口</h2>
-        <label>
-          输出端口
-          <select value={source} onChange={(event) => setSource(event.target.value)}>
-            {outputs.map(({ value, label }) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          输入端口
-          <select value={target} onChange={(event) => setTarget(event.target.value)}>
-            {inputs.map(({ value, label }) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
+        <PortSelect label="输出端口" value={source} choices={outputs} onChange={setSource} />
+        <PortSelect label="输入端口" value={target} choices={inputs} onChange={setTarget} />
         <button type="submit">添加连线</button>
       </form>
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          onImport(json);
+          importText(json);
         }}
       >
-        <h2>导入连线</h2>
-        <div className="examples">
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => setJson(JSON.stringify(goodExample, null, 2))}
-          >
-            填入合法样例
-          </button>
-          <button
-            type="button"
-            className="secondary"
-            onClick={() => setJson(JSON.stringify(cycleExample, null, 2))}
-          >
-            填入成环样例
-          </button>
-        </div>
+        <h2>流程文件</h2>
         <label>
-          连线 JSON
+          流程 JSON
           <textarea
             value={json}
             onChange={(event) => setJson(event.target.value)}
-            rows={7}
+            rows={9}
             spellCheck={false}
           />
         </label>
-        <button type="submit">校验并替换连线</button>
+        <div className="actions">
+          <button type="button" className="secondary" onClick={showFile}>
+            导出到文本框
+          </button>
+          <button type="submit">从文本框导入</button>
+        </div>
       </form>
     </aside>
   );

@@ -2,9 +2,11 @@
 lesson: '9.18'
 language: java
 goals:
-  - 说清单元测试、Mockito 与容器依赖的边界
-  - 写出隔离仓储且可重复运行的 JUnit 测试
-  - 判断动态端口和非法配置的失败原因
+  - 用 JUnit 5 写参数化、分组、断言异常的测试，说清每个测试方法拿到的是哪个实例
+  - 用「把实现改错，测试会不会失败」来判断一套测试有没有用
+  - 分清桩、模拟和假实现，写出换一种内部写法也不会坏的测试
+  - 用注入的时钟测期限，用闩锁测并发，不靠 sleep
+  - 按要发现的错误选纯单元测试、Spring 切片或整个应用加真实数据库
 prerequisites:
   - '9.12'
   - '9.15'
@@ -12,93 +14,672 @@ prerequisites:
 
 ## 为什么需要
 
-服务代码通常依赖数据库、HTTP 客户端和消息发布器。单元测试要隔离这些依赖，集成测试再接入可复现的容器。这样失败时能区分业务逻辑和环境问题。本节保留离线容器元数据测试，不要求本机启动 Docker。
+Agent 要删文件，先停下来问用户。用户点了批准，运行接着执行。这段代码不长，出错的方式却不少：
+
+- 期限到了还能批准。
+- 别人拿着编号也能批准。
+- 用户点的是拒绝，运行收到的是批准。
+- 手一抖点了两下，工具执行了两次。
+- 两个浏览器标签页，一个批准一个拒绝，两边都显示成功。
+
+它们都不会在点一遍页面时露出来。所以要写测试，而且要写能抓住这些错误的测试。
+
+[2.18](/stage-2/2-18-server-testing/) 和 [3.14](/stage-3/3-14-pytest/) 已经用 Vitest 和 pytest 写过服务端测试，挑哪些情况来测、怎样算有用，结论在 Java 里一样。这一节讲 Java 这边的工具，以及 Spring 应用特有的问题：启动一次要一两秒，怎样让大部分测试不用启动它。
+
+练习反过来做：审批服务已经写好，而且是对的，你来写测试。**判题会把实现一处一处改错，看你的测试会不会失败**，漏掉哪一种，就告诉你哪一种。
+
+<Note>示例在课程目录的 `examples` 里。先在仓库根目录执行 `cd lessons/stage-9/9-18-java-testing/examples`，再运行 `node run.mjs 测试类名`。有几条是故意失败的，用来看失败时的说明。第一次运行会下载依赖。建议留 3.5 小时。</Note>
 
 ## 原理
 
-<Figure name="stage-9/9-18-java-testing/testing-layers" caption="图 1　单元测试隔离依赖，集成测试使用动态端口" alt="JUnit 调用服务，Mockito 或 fake 提供仓储，容器依赖通过传入的宿主端口组成连接串，非法镜像和端口在边界处被拒绝。" />
+### JUnit 5：每个测试方法一个新实例
 
-JUnit 负责发现和报告测试，Mockito 用 stub 返回受控数据。容器运行时可能把容器端口映射到随机宿主端口，因此连接串必须使用传入端口。`ContainerizedDependency` 只验证配置并生成连接串，真实容器生命周期应放进单独的 Testcontainers 集成测试。
+先看一个测试类从头到尾发生了什么：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/LifecycleTest.java" region="lifecycle"
+```
+
+```text title="LifecycleTest 的输出"
+BeforeAll，整个类一次
+  BeforeEach，实例 一
+    [准备, 第一条测试]
+  AfterEach
+  BeforeEach，实例 二
+    [准备, 第二条测试]
+  AfterEach
+AfterAll，整个类一次
+```
+
+第二条测试的 `steps` 里没有「第一条测试」。JUnit 为**每个测试方法新建一个实例**，字段都是新的，写在字段上的初始化也会重新执行。Vitest 不是这样：`describe` 里用 `let` 声明的变量，几个 `it` 共用一个，所以要在 `beforeEach` 里重新赋值。在 Java 里直接写成字段就行。
+
+例外是 `static` 字段。它属于类，不属于实例，前一条测试留下的东西后一条看得到。`@BeforeAll` 在有实例之前执行，所以方法要写成 `static`。类上加 `@TestInstance(Lifecycle.PER_CLASS)`，整个类共用一个实例，就可以不写，代价是字段也跟着共用了。
+
+测试方法的执行顺序是固定的，但故意不让你猜到。不要让一条测试依赖另一条先跑过。
+
+对照 Vitest，常用的写法是这些：
+
+| Vitest | JUnit 5 |
+| --- | --- |
+| `describe('…', () => {})` | 一个类，里面再分组用 `@Nested` 内部类 |
+| `it('…', () => {})` | `@Test` 方法，中文名写在 `@DisplayName` |
+| `it.each([...])` | `@ParameterizedTest` 加 `@CsvSource`、`@ValueSource`、`@MethodSource` |
+| `beforeEach` | `@BeforeEach`，或者直接用字段 |
+| `expect(fn).toThrow()` | `assertThrows(类型, () -> …)`，返回抛出的异常 |
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/BackoffTest.java" region="backoff"
+```
+
+```text title="BackoffTest 的输出"
+BackoffTest$Invalid（0.00 秒）
+  ✓ 0 和负数都报错，说明里写了从几开始
+BackoffTest（0.05 秒）
+  ✓ 每次加倍，最多 30 秒 第 1 次等 1 秒
+  ✓ 每次加倍，最多 30 秒 第 2 次等 2 秒
+  ✓ 每次加倍，最多 30 秒 第 3 次等 4 秒
+  ✓ 每次加倍，最多 30 秒 第 5 次等 16 秒
+  ✓ 每次加倍，最多 30 秒 第 6 次等 30 秒
+  ✓ 每次加倍，最多 30 秒 第 100 次等 30 秒
+```
+
+`@CsvSource` 一行就是一条测试，参数按类型自动转换，`Duration`、枚举都可以。边界也一起写在这里：第 5 次还没到上限，第 6 次刚好碰到。
+
+### 失败的时候要看得出哪里错了
+
+测试大部分时间是绿的。它真正派上用场，是半年后红了的那一次，那时看到的只有一段说明：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/FailureMessageTest.java" region="messages"
+```
+
+```text title="FailureMessageTest 的输出"
+  ✗ assertTrue
+      expected: <true> but was: <false>
+  ✗ AssertJ
+      Expecting List12:
+      ["read_file", "write_file"]
+      to contain:
+      ["delete_file"]
+      but could not find the following element(s):
+      ["delete_file"]
+  ✗ assertAll
+      Multiple Failures (2 failures)
+      org.opentest4j.AssertionFailedError: expected: <3> but was: <2>
+      org.opentest4j.AssertionFailedError: expected: <list_files> but was: <read_file>
+```
+
+同一件事，第一种什么也没说，第二种把实际有什么、缺什么都列出来了。**AssertJ** 的写法是 `assertThat(实际值)`，后面接能用在这种类型上的判断，写到点号时编辑器会列出来，很像 Vitest 的 `expect`。`spring-boot-starter-test` 已经带上它，Java 项目里用得最多。
+
+`assertAll` 把几条断言都跑完再一起报。默认是碰到第一条失败就停，后面的错还得再跑一次才看得到。
+
+### 判断测试有没有用：把实现改错
+
+下面这段代码管一次运行能用多少 token：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/WeakBudgetTest.java" region="weak"
+```
+
+够用、不够用、参数不对，三种情况都有断言。再看覆盖率：
+
+```text title="WeakBudgetTest --coverage 的输出"
+WeakBudgetTest（0.07 秒）
+  ✓ 够用时返回 true
+  ✓ 0 报错
+  ✓ 不够时返回 false
+Budget 的覆盖率：行 100%，分支 100%
+```
+
+全绿，覆盖率 100%。现在把实现里的 `>` 换成 `>=`，正好用完也会说不够。再跑一遍，同时跑另一套测试：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/StrongBudgetTest.java" region="strong"
+```
+
+```text title="WeakBudgetTest,StrongBudgetTest --wrong 的输出"
+StrongBudgetTest（0.01 秒）
+  ✗ 正好用完可以，再多一个就不行
+      Expecting value to be true but was false
+  ✓ 不够时什么也不扣
+WeakBudgetTest（0.03 秒）
+  ✓ 够用时返回 true
+  ✓ 0 报错
+  ✓ 不够时返回 false
+```
+
+第一套没有一条变红。它用了 10 和 200，都离 100 很远，偏偏错误只在 100 那一点上。
+
+**覆盖率**说的是哪些行执行过，不管结果有没有人检查。把第一套里的断言全部删掉，覆盖率还是 100%。它反过来用才可靠：覆盖率是 0 的地方，一定没有测到。
+
+想知道测试有没有用，办法就是刚才做的：把实现改错，看它会不会失败。这叫**变异测试**，2.18 在 TypeScript 里做过。Java 有现成的工具 PIT，自动把 `>` 换成 `>=`、把返回值换成 `false`、删掉一次方法调用，再逐个跑测试，列出哪些改动没有被发现。它要把测试跑很多遍，适合用在核心的几个类上，或者每晚跑一次。
+
+<Figure
+  name="stage-9/9-18-java-testing/mutants"
+  alt="左边是 ApprovalService 的几份实现：正确的实现，另有一份规则相同、写法不同的；改错的三份分别是期限到了还能批准、拒绝被当成批准、被抢先了还恢复运行。它们一份一份交给你写的测试去跑。正确的应当全部通过；改错的有测试失败，说明发现了这个错误；改错的全部通过，说明漏掉了，指出是哪一种。"
+  caption="图 1　这一节的判题，就是一次小规模的变异测试"
+/>
+
+平时写测试，有个不用工具的做法：测试第一次变绿以后，故意把它要防的那行代码改错，看见它变红，再改回来。
+
+由此能推出什么是**好测试**：
+
+- 断言的是调用的人看得到的结果：返回值、存下来的数据、发出去的消息。
+- 边界两边各有一条。期限是 10 分钟，就测差一毫秒和正好到。
+- 不该发生的事也要断言：报错以后，状态没有变，消息没有发。
+- 内部换一种写法，结果没变，它就不该失败。
+
+### Mockito：桩、模拟、假实现
+
+被测的类要用到别的东西，比如发邮件，测试里不能真的发。换上去的东西统称**替身**，常用三种：
+
+- **桩**（stub）：事先准备好返回值，让被测的代码能往下走。
+- **模拟**（mock）：记下别人怎样调用了自己，事后检查。
+- **假实现**（fake）：自己写一个简单但真能用的，比如用 `Map` 存数据的仓储。
+
+Mockito 用一个对象兼任前两种：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/MockitoTest.java" region="mockito"
+```
+
+`when(…).thenReturn(…)` 是桩，`verify(…)` 是检查。`verify` 不写次数，意思是正好一次。`ArgumentCaptor` 把传过去的参数接住，好对它做细的断言。
+
+两个地方容易卡住。第一个是忘了准备返回值：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/MockitoTest.java" region="missing"
+```
+
+```text title="MockitoTest 的输出（没有准备返回值的那条）"
+  ✗ 没有准备返回值
+      Argument(s) are different! Wanted:
+      mailer.send("ada", "今天完成了 1 件：写周报");
+      -> at demo.MockitoTest.missingStub(MockitoTest.java:60)
+      Actual invocations have different arguments at position [1]:
+      mailer.send("ada", "今天完成了 1 件：null");
+```
+
+没有准备过的方法不会报错，返回的是空值：对象是 `null`，数字是 0，`boolean` 是 `false`，`List` 和 `Optional` 是空的。看到莫名其妙的 `null`，先查是不是漏了一个桩，或者参数和桩上写的对不上。
+
+第二个是准备了却没人用：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/MockitoTest.java" region="strict"
+```
+
+```text title="MockitoTest 的输出（准备了用不到的那条）"
+  ✗ 准备了用不到的返回值
+      Unnecessary stubbings detected.
+      Clean & maintainable test code requires zero unnecessary code.
+      Following stubbings are unnecessary (click to navigate to relevant line of code):
+      1. -> at demo.MockitoTest.unusedStub(MockitoTest.java:48)
+```
+
+这是 `MockitoExtension` 的**严格桩**。没用上的桩往往说明代码没有走到你以为的那条路，所以算失败。桩写在 `@BeforeEach` 里、只有一部分测试用得到，就会撞上它，把桩挪进用它的那条测试就好。直接用 `mock(…)` 创建、不加这个扩展时没有这项检查。
+
+### 模拟过头，一重构就坏
+
+`verify` 很顺手，容易写成把被测代码的每一步抄一遍：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/OverMockedTest.java" region="over"
+```
+
+后来有人发现一条一条查标题太慢，改成一次查回来：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/main/java/demo/RefactoredDigest.java" region="send"
+```
+
+用户收到的邮件一字不差，测试却坏了：
+
+```text title="OverMockedTest,FakeTitlesTest --refactored 的输出"
+FakeTitlesTest（0.04 秒）
+  ✓ ada 收到的那封邮件
+OverMockedTest（0.21 秒）
+  ✗ 先查 s1，再查 s2，再发邮件
+      Wanted but not invoked:
+      titles.find("s1");
+      -> at demo.OverMockedTest.callsInOrder(OverMockedTest.java:25)
+      However, there were exactly 2 interactions with this mock:
+      titles.findAll([s1, s2]);
+```
+
+没坏的是用假实现写的那一条，它只看发出去的邮件：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/FakeTitlesTest.java" region="fake"
+```
+
+怎么选？问一句：**这次调用本身是不是结果？**
+
+- 发邮件、恢复运行、扣款，调用就是用户能感觉到的结果，用 `verify`。
+- 查标题只是为了得到结果，怎么查是内部的事，不要 `verify`。数据用假实现给。
+- 假实现给不出来的情况，比如「查的时候还在，改的时候没了」、数据库抛异常，用桩。
+
+假实现要多写几行，几条测试共用，很快就省回来了。它也有风险：和真的不一致。所以真的那份也要有测试，下面用真实的数据库来测。
+
+### 时间自己拨，线程等闩锁
+
+期限是 10 分钟，测试不能等 10 分钟。直接调用 `Instant.now()` 的代码没法测边界，所以 9.12 的办法在这里也用得上：依赖从构造器传进来。JDK 有现成的 `java.time.Clock`，业务代码调用 `clock.instant()`，线上传 `Clock.systemUTC()`，测试里传 `Clock.fixed(某一刻, ZoneOffset.UTC)`，时间就停在那一刻。
+
+要在一条测试里往前走，写一个可以拨的：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/MovableClockTest.java" region="clock"
+```
+
+线程的事也一样，不要靠猜。后台任务做完要几毫秒到一百多毫秒，睡 100 毫秒再检查：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/WaitingTest.java" region="sleep"
+```
+
+换成做完了来通知，用 9.9 的 `CountDownLatch`：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/testing/src/test/java/demo/WaitingTest.java" region="latch"
+```
+
+```text title="WaitingTest 的输出（失败次数取决于机器）"
+  ✗ 睡 100 毫秒：20 次里失败 3 次，共 2.1 秒
+  ✓ 等闩锁：20 次里失败 0 次，共 1.1 秒
+```
+
+睡的时间短了会偶尔失败，长了每次都白等。闩锁做完马上往下走，5 秒只是坏了的时候最多等多久。`await` 超时返回 `false`，不抛异常，一定要断言它的返回值。
+
+闩锁还有另一种用法：让几个线程停在同一行，一起放开，好让它们真的撞上。练习的第 3 步要用。
+
+### Spring 切片：只启动需要的那一层
+
+9.12 用过 `@SpringBootTest`，它启动整个应用。很多时候只想测控制器，或者只想测 SQL。Spring Boot 为此准备了**切片**，只启动一层。下面几个类各自在新进程里运行，打印容器里有什么：
+
+```text title="PlainTest,WebSliceTest,JdbcSliceTest,JpaSliceTest,FullTest 的输出（耗时取决于机器）"
+PlainTest（0.31 秒）
+@JdbcTest：56 个 Bean，控制器没有，服务没有，JPA 仓储没有，JdbcClient有，Tomcat没有
+JdbcSliceTest（0.78 秒）
+@WebMvcTest：124 个 Bean，控制器有，服务是替身，JPA 仓储没有，JdbcClient没有，Tomcat没有
+WebSliceTest（0.87 秒）
+@DataJpaTest：79 个 Bean，控制器没有，服务没有，JPA 仓储有，JdbcClient有，Tomcat没有
+JpaSliceTest（1.25 秒）
+@SpringBootTest：240 个 Bean，控制器有，服务有，JPA 仓储有，JdbcClient有，Tomcat有
+FullTest（1.89 秒）
+```
+
+这个应用只有三个类。真实的项目有几百个 Bean、好几个外部连接，整个启动要十几秒，切片还是一两秒。
+
+| 注解 | 启动什么 | 适合发现 |
+| --- | --- | --- |
+| 不用注解，直接 `new` | 什么也不启动 | 业务规则错误 |
+| `@WebMvcTest` | MVC、JSON、校验、异常处理，还有过滤器 | 路径、参数、状态码 |
+| `@JdbcTest`、`@DataJpaTest` | 数据源、事务，后者再加 Hibernate 和 JPA 仓储 | SQL、映射、约束 |
+| `@SpringBootTest` | 整个应用，`RANDOM_PORT` 时真的监听端口 | 各层接不起来 |
+
+切片里没有的 Bean 要自己补。`@WebMvcTest` 不启动服务，控制器的构造器却要它，这时用 `@MockitoBean` 声明一个字段，Spring 会把 Mockito 的替身放进容器，每条测试以后自动清空。老代码里的 `@MockBean` 是它的前身，已经废弃。
+
+`@JdbcTest` 和 `@DataJpaTest` 每条测试结束时**回滚**，不用自己清数据。代价是看不到提交时才发生的事，比如 9.15 的提交后事件，别的线程也看不到这条测试写的数据。
+
+容器启动一次以后会**缓存**，配置相同的测试类共用一个：
+
+```text title="FullTest,SameConfigTest,OneMockMoreTest --same-jvm 的输出"
+FullTest（0.01 秒）
+OneMockMoreTest（0.32 秒）
+SameConfigTest（1.74 秒）
+```
+
+`SameConfigTest` 先跑，启动用了 1.74 秒。`FullTest` 和它配置一样，直接拿来用。`OneMockMoreTest` 只多了一个 `@MockitoBean`，配置就不同了，要另起一个。项目里这样的组合一多，测试就慢下来，常见的办法是把 `@SpringBootTest` 和常用的替身写进一个父类，大家都继承它。
+
+共用容器也意味着共用数据库。`@SpringBootTest` 真的提交，不会替你回滚，每条测试开始前要把表清空。
+
+### 集成测试用真的数据库
+
+SQL 对不对，只有真的数据库说了算。用 H2 这样的内存数据库代替 PostgreSQL，`on conflict`、部分索引、行锁都可能不一样，测试过了，上线照样报错。
+
+地址每次不同，写不进 `application.yml`。`@DynamicPropertySource` 在容器启动之前执行，把运行时才知道的值放进配置，优先级高过配置文件：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalFlowTest.java" region="database"
+```
+
+`RANDOM_PORT` 让系统挑一个空闲的端口。为什么还要写 `server.address`？Spring Boot 默认监听全部网卡（[9.13](/stage-9/9-13-spring-boot-web/) 的「动手写」提过），而在 macOS 上，别的程序仍然可以单独占住 `127.0.0.1` 的同一个端口。这时发给 `127.0.0.1` 的请求归它，测试连到了别人的程序，收到一个莫名其妙的 404，再跑一次又好了。只听 `127.0.0.1` 就不会：端口已经有人用，启动时直接报错，不会连错。`TestRestTemplate` 连的是 `localhost`，Java 先把它解析成 `127.0.0.1`，正好对上。
+
+`@DynamicPropertySource` 里传的是方法引用，等到真的需要时才调用，数据库也在那时才启动。`TempPostgres` 是起始代码里给的，和判题用同一个办法，起一个临时的 PostgreSQL，测试进程结束就删掉。
+
+`@JdbcTest` 默认会把数据源换成内存数据库，用 `@DynamicPropertySource` 给出地址时例外，会直接用你给的。
+
+公司项目里更常见的是 **Testcontainers**：测试开始时用 Docker 起一个 PostgreSQL 容器，结束时删掉。加三个依赖：
+
+```xml file="../../../../lessons/stage-9/9-18-java-testing/examples/containers/pom.xml" lines="45-62"
+```
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/examples/containers/src/test/java/demo/ContainerApprovalStoreTest.java" region="container"
+```
+
+- `@Container` 加在 `static` 字段上，整个类共用一个容器；不加 `static`，每条测试起一个，慢得多。
+- 容器里的 PostgreSQL 听 5432，Docker 把它映射到本机的一个空闲端口。每次都不同，所以不会和已经在用 5432 的数据库冲突。端口从 `postgres.getMappedPort(5432)` 读出来，`getJdbcUrl()` 已经拼好了。
+- `@ServiceConnection` 认出这是 PostgreSQL 容器，把地址、用户名、密码交给数据源，不用再写 `@DynamicPropertySource`。Redis、Kafka 等容器也支持。
+- 镜像的主版本要和线上一致。
+
+它需要 Docker 正在运行。没有 Docker 时，`@Testcontainers` 默认让测试失败。写成 `@Testcontainers(disabledWithoutDocker = true)` 就会跳过，原因是固定的一句英文。上面用 `@EnabledIf` 自己检查，好把原因和怎么办写清楚：
+
+```text title="ContainerApprovalStoreTest 的输出（Docker 没有运行）"
+ContainerApprovalStoreTest（0.00 秒）
+  - 决定过的不能再改
+      没有连上 Docker，跳过了容器测试。先打开 Docker Desktop，或者在 Linux 上启动 docker 服务，再运行一次
+共 1 条
+```
+
+<Callout type="warning" title="跳过不是通过">
+  本机跳过很方便，在 CI 上跳过却等于没有测。CI 上要让它失败，比如 `available` 里先看环境变量 `CI`，有就直接返回 `true`，让容器启动失败。
+</Callout>
+
+<Note>编写这一节时没有启动 Docker，实际运行过的是上面「跳过」的情况，容器启动以后的那一段没有运行过。练习不需要 Docker。</Note>
+
+### 哪一层测什么
+
+<Figure
+  name="stage-9/9-18-java-testing/test-layers"
+  alt="三层测试。最上面 ApprovalFlowTest，3 条，约 2.7 秒，真的是整个应用、HTTP、PostgreSQL，替身是 RunResumer，只有它能发现 SQL 写错、各层接错、几个请求同时来。中间 ApprovalControllerTest，8 条，约 1.2 秒，真的是 Spring MVC、JSON、校验，替身是 ApprovalService，能发现状态码不对、漏了校验、参数没传下去。最下面 ApprovalServiceTest，8 条，约 0.3 秒，真的是 ApprovalService 一个类，仓储用假的、时钟自己拨，能发现期限、归属、重复提交、被抢先。"
+  caption="图 2　练习里的三个测试类"
+/>
+
+一条规则放在能发现它的最低一层去测。期限有「差一毫秒」和「正好到」两种，在最底层各写一条，加起来几毫秒。上面那层只要确认异常能变成 410，不用把两种情况再走一遍 HTTP。
+
+反过来，底层测不出来的不要硬测。「两个请求同时来只有一个成功」靠的是那条 `update` 语句，用 `Map` 写的假仓储再怎么测，也说明不了 SQL 对不对。
 
 ## 动手写
 
-### 第 1 步：给服务注入仓储
+回到仓库根目录，把起始代码复制到 `workspace/9.18`：
 
-```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/main/java/com/example/testing/PriceService.java" lines="1-8"
+<Command step={1} title="开始练习" command="pnpm lesson start 9.18" />
+
+实现在 `src/main/java/com/mll/approvals/`，**不用改**，先读懂它。规则都在 `ApprovalService.decide` 里：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/main/java/com/mll/approvals/ApprovalService.java" region="decide"
 ```
 
-### 第 2 步：用 JUnit 和 Mockito 锁定业务结果
+要写的在 `src/test/java/com/mll/approvals/`：
 
-```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/example/testing/PriceServiceTest.java" lines="1-5"
+| 文件 | 内容 |
+| --- | --- |
+| `ApprovalServiceTest.java` | 第 1 步：规则，不启动 Spring |
+| `ApprovalControllerTest.java` | 第 2 步：HTTP 这一层 |
+| `ApprovalFlowTest.java` | 第 3 步：整个应用加真实的数据库 |
+| `FakeApprovalStore.java` | 给好的假仓储，用 `Map` 存 |
+| `TempPostgres.java` | 给好的临时数据库 |
+
+三个类的名字不要改，判题按名字找。类里的 `// TODO` 换成你的代码。
+
+下面给出一种写法。建议先看每步开头那句话，自己写一遍，判题告诉你漏了什么，再来对照。
+
+### 第 1 步：审批的规则
+
+打开 `ApprovalServiceTest.java`，在 `package` 下面加上 `import`：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalServiceTest.java" region="imports"
 ```
 
-### 第 3 步：校验离线容器元数据
+类里先放准备工作：
 
-构造时拒绝空镜像和超出 TCP 端口范围的值，连接串读取传入端口。
-
-```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/main/java/com/example/testing/ContainerizedDependency.java" lines="1-12"
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalServiceTest.java" region="setup"
 ```
+
+`store` 和 `resumer` 写成字段，每条测试都是新的。`at(某一刻)` 返回一个时间停在那一刻的服务，共用同一个仓储，像是同一个应用过了一会儿。
+
+决定要记下来，也要传给运行。批准和拒绝各测一次：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalServiceTest.java" region="resume"
+```
+
+`resumer` 用 `verify`，因为「恢复运行」就是这段代码要产生的结果。只测批准，参数写死成 `true` 就发现不了。
+
+期限的两边：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalServiceTest.java" region="expiry"
+```
+
+第二条自己算出十分钟以后是几点。要是两条都用 `approval.expiresAt()`，把有效期改成 10 小时，它们照样通过。
+
+别人不能决定：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalServiceTest.java" region="owner"
+```
+
+重复提交：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalServiceTest.java" region="repeat"
+```
+
+最后是被别的请求抢先。假仓储给不出「查的时候还在等待，改的时候已经不是」，这里用桩：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalServiceTest.java" region="race"
+```
+
+回到仓库根目录运行 `pnpm lesson test 9.18`，9 条要求中应满足 5 条。
+
+判题还会换上一份规则相同、写法不同的 `ApprovalService`，它多查了一次仓储。要是你写了 `verify(store).find(…)`，会在这里失败。
+
+### 第 2 步：HTTP 这一层
+
+打开 `ApprovalControllerTest.java`，加上 `import`：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalControllerTest.java" region="imports"
+```
+
+把类声明那一行和 `// TODO` 换成：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalControllerTest.java" region="setup"
+```
+
+`MockMvc` 不监听端口，直接把请求交给 Spring MVC 处理，路径匹配、JSON 解析、校验、异常处理都是真的。
+
+正常的请求：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalControllerTest.java" region="ok"
+```
+
+桩写明了三个参数。控制器传错任何一个，桩都对不上，返回 `null`，后面的 `$.status` 就取不到。这样不用再写 `verify`。
+
+漏写字段的请求：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalControllerTest.java" region="missing"
+```
+
+第三种把字段名拼错了。Spring Boot 默认忽略不认识的字段，结果和没写一样。去掉 `@Valid`，这三种都会被当成拒绝，而用户什么也没有决定。
+
+三种异常：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalControllerTest.java" region="errors"
+```
+
+写成 `is4xxClientError()` 就分不清 404 和 409 了，前端正是靠这个数字决定提示什么。
+
+运行判题，应满足 7 条。
+
+### 第 3 步：接上真实的数据库
+
+打开 `ApprovalFlowTest.java`，加上 `import`：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalFlowTest.java" region="imports"
+```
+
+类声明那一行和 `// TODO` 换成前面讲过的这一段：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalFlowTest.java" region="database"
+```
+
+再接着写：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalFlowTest.java" region="setup"
+```
+
+从 HTTP 走到数据库，只写一条：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalFlowTest.java" region="flow"
+```
+
+`TestRestTemplate` 知道随机的端口是几，路径从 `/` 开始写就行。它遇到 4xx、5xx 不抛异常，方便断言状态码。
+
+几个线程同时决定：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalFlowTest.java" region="race"
+```
+
+- 八个线程都停在 `start.await()`，主线程 `countDown` 以后一起往下走。少了它，线程池里前一个往往已经做完，后一个才开始，测不出问题。
+- `try` 的括号里放线程池，离开时会等所有任务做完，不用再写 `join`。
+- `resultNow()` 取已经完成的结果，任务抛过异常时它会报错，不会悄悄漏掉。
+
+这条绕过了服务，直接测仓储。服务里先有一次查询，慢的线程在那里就被拦下了，错的 `update` 不一定碰得到。
+
+判题里「先查再改」的那份错误实现，为了每次结果一样，会等第二个线程也查完再往下走。所以不用闩锁、让线程随机睡一会儿的写法，判题分不出来，也会放过。真的错误不会等人，靠睡眠错开多半碰不到它。
+
+最后是列表的查询条件，四个条件各放一条干扰数据：
+
+```java file="../../../../lessons/stage-9/9-18-java-testing/solution/src/test/java/com/mll/approvals/ApprovalFlowTest.java" region="pending"
+```
+
+故意先插入后到期的。先插入先到期的，去掉 `order by` 多半也能通过。
+
+运行判题，9 条全部满足。
 
 ## 常见错误
 
-### 单测连接真实数据库
+<Callout type="warning" title="测试全是绿的，代码却是错的">
+  断言写在 `catch` 里，没有抛异常时一条断言也没执行。或者只调用了方法，什么也没检查。测异常用 `assertThatThrownBy` 或 `assertThrows`，没抛出来就算失败。写完以后把实现改错一次，看见它变红。
+</Callout>
 
-网络和数据状态会让同一测试得到不同结果。单测注入 fake 或 Mockito，集成测试再单独启动容器。
+<Callout type="warning" title="行为没变，只改了内部写法，测试却红了一片">
+  测试里 `verify` 了每一次查询，还加了 `verifyNoMoreInteractions(仓储)`。只对「调用本身就是结果」的依赖用 `verify`，查数据的换成假实现，断言最后的状态。
+</Callout>
 
-### 把容器端口写死
+<Callout type="warning" title="单独跑都通过，整个类一起跑就失败">
+  有东西在几条测试之间共用：`static` 的替身或集合、没有清空的数据库表、改过没还原的系统属性。替身写成普通字段，表在 `@BeforeEach` 里清空。
+</Callout>
 
-并行测试常映射到随机宿主端口。使用构造器收到的端口，不能固定 5432。
+<Callout type="warning" title="期限那条测试，怎么写都碰不到到期的那一刻">
+  代码或测试用了系统时钟，只能测「早就过期」的。把 `Clock` 从构造器传进去，测试里用 `Clock.fixed` 停在到期的那一刻和前一毫秒。
+</Callout>
 
-### 只断言没有异常
+<Callout type="warning" title="接口测试全过，漏写字段的请求却被当成了拒绝">
+  只测了写得对的请求体。给 `{}`、`null` 和拼错的字段名各写一条，断言返回 400，并且用 `verifyNoInteractions` 确认服务没有被调用。
+</Callout>
 
-业务返回值错误时测试仍会通过。断言九折结果，并验证仓储调用。
-
-### 接受空镜像或非法端口
-
-错误配置会延迟到连接阶段才暴露。边界构造测试应直接抛出 `IllegalArgumentException`。
+<Callout type="warning" title="并发测试从来没红过，线上却同时批准了两次">
+  线程是一个接一个启动的，前一个做完了后一个才开始。用一个 `CountDownLatch` 让它们都到齐再放开，再把 SQL 里的 `and status = 'PENDING'` 去掉，确认测试会失败。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="单元测试隔离仓储的主要目的是什么？" options={['结果只由业务输入决定','保证外部网络一直在线','替代所有集成测试','隐藏数据库 schema 细节']} answer={1} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
-<Quiz type="single" question="为什么容器测试不能固定使用 5432？" options={['JUnit 不支持数字端口','宿主端口可能动态映射','PostgreSQL 不使用 TCP','Mockito 会改写端口值']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="single"
+  question="测试类里有字段 `private final List<String> sent = new ArrayList<>()`，两条测试各往里加一个元素，再断言 `hasSize(1)`。一起运行会怎样？"
+  options={['第二条失败，因为列表里有两个', '都通过，每条测试的实例是新的', '取决于哪一条先运行', '编译不通过，`final` 字段不能改']}
+  answer={2}
+  explanation="JUnit 为每个测试方法新建一个实例，字段初始化重新执行。写成 static 才会共用一份。final 只是不能换成另一个列表，往里加元素没有问题。"
+/>
 
-<Quiz type="single" question="哪个断言最能锁定九折规则？" options={['测试方法没有抛异常','仓储对象不是 null','输入 100 结果等于 90','编译器没有出现警告']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="single"
+  question="`ApprovalService` 的覆盖率是行 100%、分支 100%。由此能确定什么？"
+  options={['每条规则都测对了', '边界情况都测到了', '每个分支都有断言检查过结果', '每个分支都在测试里执行过']}
+  answer={4}
+  explanation="覆盖率只记录执行过没有，不知道有没有断言，也不知道用的数离边界多远。去掉所有断言，这两个数字也不会变。它适合用来找一次都没执行过的代码。"
+/>
 
-<Quiz type="single" question="传入端口为 0 时应在哪里失败？" options={['第一次 HTTP 请求之后','JUnit 报告上传之后','前端渲染连接串时','构造依赖时立即失败']} answer={4} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="single"
+  question="要测「拒绝以后，运行收到的是拒绝」。`RunResumer` 是另一个服务的客户端，怎么写最合适？"
+  options={['用 `mock(RunResumer.class)`，再 `verify(resumer).resume("r1", false)`', '用 `verify(resumer).resume(any(), anyBoolean())`，确认调用过就可以，参数由别的测试管', '启动真的服务，查它的数据库', '不用测，类型检查已经保证了']}
+  answer={1}
+  explanation="恢复运行是这段代码要产生的结果，适合用 verify，而且要写明参数。用 anyBoolean 时，把拒绝传成批准也能通过。类型检查只保证是个布尔值。"
+/>
 
-<Quiz type="single" question="Mockito stub 的职责是什么？" options={['替代所有领域对象实现','提供受控的仓储返回值','启动真实 PostgreSQL 容器','修改生产环境端口']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="multi"
+  question="下面哪些做法会让 Spring 多启动一次容器？"
+  options={['两个测试类都只写了 `@SpringBootTest`，没有别的配置', '其中一个类多了一个 `@MockitoBean` 字段', '其中一个类加了 `@TestPropertySource`，改了一个配置项', '其中一个类多了三条 `@Test` 方法']}
+  answer={[2, 3]}
+  explanation="容器按配置缓存。替身、配置项、激活的 profile 不同，都算不同的配置。测试方法有几条和配置无关。"
+/>
 
-<Quiz type="single" question="重复运行相同输入的测试应满足什么？" options={['每次必须换随机价格','编译通过就算成功','得到相同业务结果','必须连接固定宿主端口']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="single"
+  question="`@JdbcTest` 里插入一行，再开一个线程去查，查不到。为什么？"
+  options={['`JdbcClient` 不支持多线程', '新线程用了另一个内存数据库', '这条测试的事务还没提交，结束时会回滚', '`@JdbcTest` 把写入都记在内存里，不会发给数据库']}
+  answer={3}
+  explanation="切片测试默认每条包在一个事务里，结束时回滚。新线程用另一个连接，看不到没提交的数据。要测并发，就用 @Transactional(propagation = NOT_SUPPORTED) 关掉它，或者用 @SpringBootTest，自己清表。"
+/>
+
+<Quiz
+  type="single"
+  question="后台任务的测试写了 `done.await(5, TimeUnit.SECONDS);`，没有用它的返回值，后面也没有别的断言。任务卡住了，会怎样？"
+  options={['5 秒以后抛出 `TimeoutException`，测试失败', '测试等 5 秒，然后通过', '测试一直等下去，直到 Surefire 把进程杀掉', '`@Test` 默认有 5 秒的限时，会失败']}
+  answer={2}
+  explanation="await 超时返回 false，不抛异常。不检查返回值，5 秒以后照常往下走，什么也没断言就通过了。写成 assertThat(done.await(…)).isTrue()。JUnit 的测试默认没有限时。"
+/>
+
+<Quiz
+  type="single"
+  question="想确认「待审批列表不包含别人的」，`where owner_id = ?` 写在 SQL 里。放在哪一层测？"
+  options={['`ApprovalServiceTest`，假仓储也按 `ownerId` 过滤，结果一样，还快得多', '`ApprovalControllerTest`，看返回的 JSON', '`ApprovalFlowTest`，在真的数据库里放一条别人的数据', '不用测，`ApprovalService` 已经传了 `userId`']}
+  answer={3}
+  explanation="错误会出在 SQL 上，只有执行这条 SQL 的测试才能发现。假仓储的过滤是另写的一份，它对不等于 SQL 对。控制器测试里服务是替身，返回什么由测试自己定。"
+/>
 
 ## 练习
 
-- 服务通过构造器接收仓储
-- 100 元输入返回 90 元
-- 测试使用 fake 或 Mockito 隔离仓储
-- 容器连接串使用传入的动态端口
-- 空镜像和非法端口在构造时被拒绝
-- 测试报告生成 JUnit XML
-- 同一输入重复运行得到相同结果
+在 `workspace/9.18` 里按「动手写」写三个测试类。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
 
-```text title="开始"
-mvn -q test
+- `ApprovalServiceTest` 在正确的实现上全部通过，换一种写法也通过
+- `ApprovalServiceTest` 能发现期限算错
+- `ApprovalServiceTest` 能发现别人也能决定，或者决定传错了
+- `ApprovalServiceTest` 能发现重复提交处理错
+- `ApprovalServiceTest` 能发现被抢先决定了，运行还是又恢复一次
+- `ApprovalControllerTest` 能发现请求里的决定没校验，或者没原样传下去
+- `ApprovalControllerTest` 能发现错误的状态码不对
+- `ApprovalFlowTest` 能发现几个人同时决定，不止一个成功
+- `ApprovalFlowTest` 能发现待审批列表查错
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.18" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.18" />
+
+<Command step={3} title="运行自己的测试，看每个类用了多久" command="pnpm lesson demo 9.18 --mine" />
+
+漏掉的错误会一条条列出来。比如删掉「到期的那一刻」那条测试：
+
+```text title="运行输出"
+没满足的原因：
+  ✗ ApprovalServiceTest 能发现期限算错
+    说明：把实现改错，ApprovalServiceTest 没有发现
+    期望：每一种错误都至少有一条测试不通过
+    实际：
+      改成下面这样，7 条测试还是全部通过：
+      过了期限还能批准
+      正好到期的那一刻还能批准
+      有效期从 10 分钟变成了 10 小时
 ```
 
-```text title="判题"
-mvn -q -DskipTests=false test
+<Note>
+  判题用的实现是起始代码里那份，你改了 `src/main` 也不影响。依赖也按起始代码的 `pom.xml`，不要另外加。判题要运行二十多遍测试，通常十几秒。临时的 PostgreSQL 用完就删，不需要 Docker。
+</Note>
+
+写的过程中，在 `workspace/9.18` 里运行单个类更快：
+
+```bash
+mvn -q test -Dtest=ApprovalServiceTest
 ```
 
-```text title="看效果"
-mvn -q -DtrimStackTrace=false test
-```
+还有两个选做题，不判题：
+
+1. 有 Docker 的话，打开它，运行 `node run.mjs ContainerApprovalStoreTest`，再把 `ApprovalFlowTest` 改成用 Testcontainers。
+2. 给实现找一个判题没有列出来的错误改法，让你的测试全部通过，然后补一条测试抓住它。比如 `request` 里把 `tool` 的位置也写成了 `runId`：用户看到的是「要执行 r1」，不知道批准的是删除文件，三个类的测试却一条也没有红。
 
 ## 小结
 
-JUnit 固定行为，Mockito 隔离仓储边界，容器连接串读取动态端口，非法配置在构造时失败。默认测试保持离线，真实容器放在独立集成测试。
+- JUnit 每个测试方法一个新实例，普通字段互不影响，`static` 字段和数据库会互相影响。
+- 测试有没有用，看实现改错时它会不会失败。覆盖率只说明执行过。
+- 断言结果，不断言过程。调用本身就是结果时用 `verify`，查数据用假实现，造不出来的情况用桩。
+- 时间用注入的 `Clock`，线程用 `CountDownLatch`，等待要有上限，而且要断言等到了。
+- 大部分测试不启动 Spring；控制器用 `@WebMvcTest`；SQL 用真的数据库；整个应用只走通一两条路。配置相同的测试类共用一个容器。
+- 数据库的地址用 `@DynamicPropertySource` 或 `@ServiceConnection` 交给应用，没有 Docker 时跳过要写明原因，CI 上不能跳过。
 
 ## 延伸阅读
 
-- [JUnit 5 User Guide](https://junit.org/junit5/docs/current/user-guide/)
-- [Mockito documentation](https://javadoc.io/doc/org.mockito/mockito-core/latest/org/mockito/Mockito.html)
-- [Testcontainers Java](https://java.testcontainers.org/)
+<ReadingList
+  links={[
+    { title: 'JUnit 5 用户指南', href: 'https://docs.junit.org/5.12.2/user-guide/' },
+    { title: 'AssertJ 文档', href: 'https://docs.assertj.dev/' },
+    { title: 'Spring Boot 文档：测试 Spring Boot 应用', href: 'https://docs.spring.io/spring-boot/3.5/reference/testing/spring-boot-applications.html' },
+    { title: 'Spring Boot 文档：Testcontainers', href: 'https://docs.spring.io/spring-boot/3.5/reference/testing/testcontainers.html' },
+    { title: 'PIT：Java 的变异测试工具', href: 'https://pitest.org/' },
+  ]}
+/>

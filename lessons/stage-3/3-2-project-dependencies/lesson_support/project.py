@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,8 +61,10 @@ CLEARED_ENV = (
     "PYTEST_PLUGINS",
     "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
 )
-# 单个命令的时限。离线安装、跑几条测试本机都在 1 秒左右，线上慢几倍也够
+# 单个命令的时限。离线安装本机在 1 秒左右，线上慢几倍也够
 COMMAND_TIMEOUT = 60.0
+# 学习者的测试跑一遍的时限：判题最多跑五遍，加起来不能超过 test_dev_tools_work 的时限
+TESTS_TIMEOUT = 15.0
 PACKAGE = "pin_check"
 COMMAND = "pin-check"
 RUNTIME_SYNC_ARGS = ("--no-default-groups", "--no-editable")
@@ -87,6 +90,7 @@ class Result:
     returncode: int
     stdout: str
     stderr: str
+    timed_out: bool = False
 
     @property
     def ok(self) -> bool:
@@ -114,7 +118,9 @@ def offline_hint(result: Result) -> str | None:
     return None
 
 
-def run(args: list[str], *, cwd: Path, shown: str | None = None) -> Result:
+def run(
+    args: list[str], *, cwd: Path, shown: str | None = None, seconds: float = COMMAND_TIMEOUT
+) -> Result:
     try:
         done = subprocess.run(
             args,
@@ -124,11 +130,13 @@ def run(args: list[str], *, cwd: Path, shown: str | None = None) -> Result:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=COMMAND_TIMEOUT,
+            timeout=seconds,
             stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
-        return Result(shown or " ".join(args), -1, "", f"超过 {COMMAND_TIMEOUT:g} 秒没有结束")
+        return Result(
+            shown or " ".join(args), -1, "", f"超过 {seconds:g} 秒没有结束", timed_out=True
+        )
     except FileNotFoundError as error:
         return Result(shown or " ".join(args), -1, "", f"找不到命令：{error.filename}")
     return Result(shown or " ".join(args), done.returncode, done.stdout, done.stderr)
@@ -265,6 +273,35 @@ def _edits_sys_path(
     return False
 
 
+def _aliases(tree: ast.Module, sys_names: set[str], path_names: set[str]) -> set[str]:
+    """path = sys.path 这样给它起的别名；同一个名字在别处还赋过别的值时不算。"""
+    values: dict[str, list[ast.expr]] = {}
+    stores: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    values.setdefault(target.id, []).append(node.value)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            stores[node.id] += 1
+
+    def is_sys_path(value: ast.expr) -> bool:
+        if isinstance(value, ast.Name):
+            return value.id in path_names
+        return (
+            isinstance(value, ast.Attribute)
+            and value.attr == "path"
+            and isinstance(value.value, ast.Name)
+            and value.value.id in sys_names
+        )
+
+    return {
+        name
+        for name, found in values.items()
+        if len(found) == stores[name] and all(map(is_sys_path, found))
+    }
+
+
 def python_files(root: Path) -> list[Path]:
     files = []
     for path in sorted(root.rglob("*.py")):
@@ -300,6 +337,7 @@ def sys_path_edits(root: Path) -> list[PathEdit]:
                     key = (node.module, alias.name)
                     if key in imports:
                         imports[key].add(alias.asname or alias.name)
+        imports["sys", "path"] |= _aliases(tree, modules["sys"], imports["sys", "path"])
         for node, parameters in _nodes_with_parameters(tree):
             if _edits_sys_path(node, modules, imports, parameters):
                 line = getattr(node, "lineno", 1)

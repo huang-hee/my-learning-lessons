@@ -28,7 +28,11 @@ fn main() {
         handle_policy_result(&strict, PolicyResponse::Unavailable)
     );
     println!(
-        "只读时达到时限 {:?}",
+        "只读时拒绝来晚了 {:?}",
+        handle_policy_result(&degradable, PolicyResponse::Denied(strict.timeout * 3))
+    );
+    println!(
+        "只读时允许来晚了 {:?}",
         handle_policy_result(&degradable, PolicyResponse::Allowed(strict.timeout))
     );
 

@@ -1,0 +1,127 @@
+{
+  "cases": [
+    {
+      "mistake": "reconnect 后同一句话多了一段",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": [
+            "  const pending = new Map(log.pending);",
+            "  for (const event of incoming) {",
+            "    if (event.runId === log.runId && event.seq > log.cursor && !pending.has(event.seq)) {",
+            "      pending.set(event.seq, event);",
+            "    }",
+            "  }",
+            "",
+            "  const events = [...log.events];",
+            "  let cursor = log.cursor;",
+            "  let next = pending.get(cursor + 1);",
+            "  while (next !== undefined) {",
+            "    cursor = next.seq;",
+            "    events.push(next);",
+            "    pending.delete(cursor);",
+            "    next = pending.get(cursor + 1);",
+            "  }"
+          ],
+          "replace": [
+            "  const events = [...log.events, ...incoming.filter(({ runId }) => runId === log.runId)];",
+            "  const cursor = Math.max(log.cursor, ...events.map(({ seq }) => seq));",
+            "  const { pending } = log;"
+          ]
+        }
+      ],
+      "fails": ["重复送达的事件只应用一次"]
+    },
+    {
+      "mistake": "偶尔缺半句，重新读取也补不回来",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  return { ...log, events, cursor, pending };",
+          "replace": "  return { ...log, events, cursor: Math.max(cursor, ...pending.keys()), pending };"
+        }
+      ],
+      "fails": ["缺号时等待历史补齐再推进连续游标"]
+    },
+    {
+      "mistake": "切换运行后，新的运行突然显示失败",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "event.runId === log.runId && ",
+          "replace": ""
+        }
+      ],
+      "fails": ["切换运行时拒收其他运行同号的晚到事件"]
+    },
+    {
+      "mistake": "刚点击同意，页面就说笔记已保存",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": [
+            "      if (view.approval?.callId === event.data.call_id) {",
+            "        view.status = 'running';"
+          ],
+          "replace": [
+            "      if (view.approval?.callId === event.data.call_id) {",
+            "        view.status = 'completed';"
+          ]
+        }
+      ],
+      "fails": ["审批决定只结束等待且取消移除未处理审批"]
+    },
+    {
+      "mistake": "已经取消的运行，过一会儿又变成已完成",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": [
+            "    // 终态不可逆，迟到的事件不再改变结论。",
+            "    if (['completed', 'failed', 'cancelled'].includes(view.status)) break;"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["任务结束后迟到的事件不改变结论"]
+    },
+    {
+      "mistake": "回放时又执行了一次取消或审批",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  if (replaying) return null;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["回放只显示选定前缀且不生成写入命令"]
+    },
+    {
+      "shortcut": "只挡住取消之后的事件，完成和失败仍会被改掉",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "    if (['completed', 'failed', 'cancelled'].includes(view.status)) break;",
+          "replace": "    if (view.status === 'cancelled') break;"
+        }
+      ],
+      "fails": ["任务结束后迟到的事件不改变结论"]
+    },
+    {
+      "shortcut": "终态之后只守住状态，消息、输出和审批照常更新",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "    if (['completed', 'failed', 'cancelled'].includes(view.status)) break;",
+          "replace": "    const final = ['completed', 'failed', 'cancelled'].includes(view.status) ? view.status : null;"
+        },
+        {
+          "file": "src/timeline.ts",
+          "find": "    updateRun(view, event);\n",
+          "replace": "    updateRun(view, event);\n    if (final) view.status = final;\n"
+        }
+      ],
+      "fails": ["任务结束后迟到的事件不改变结论"]
+    }
+  ]
+}

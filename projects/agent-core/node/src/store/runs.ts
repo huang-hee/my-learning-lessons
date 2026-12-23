@@ -1,5 +1,5 @@
 import type { Stage12AgentSnapshot } from '../../../../../packages/contracts/src/agent-project.ts';
-import { parseAgentSnapshot } from '../agent-snapshot.ts';
+import { readStoredSnapshot } from '../agent-snapshot.ts';
 import type { Database } from '../db/database.ts';
 import { integer, nullableText, text, type Row } from '../db/rows.ts';
 
@@ -131,7 +131,7 @@ export function incrementSteps(db: Database, id: string, updatedAt: string): voi
 
 // region 写终态
 export type RunOutcome =
-  | { status: 'completed'; output: string }
+  | { status: 'completed'; output: string; truncated?: boolean }
   | { status: 'failed'; error: RunError }
   | { status: 'cancelled' };
 
@@ -168,7 +168,7 @@ function toRun(row: Row): Run {
   const errorCode = nullableText(row, 'error_code');
   const details = nullableText(row, 'error_details');
   const rawSnapshot = nullableText(row, 'agent_snapshot');
-  const agentSnapshot = rawSnapshot === null ? null : parseAgentSnapshot(JSON.parse(rawSnapshot));
+  const agentSnapshot = rawSnapshot === null ? null : readStoredSnapshot(JSON.parse(rawSnapshot));
   if (agentSnapshot === undefined) throw new TypeError('任务的 Agent 快照无效');
   return {
     id: text(row, 'id'),

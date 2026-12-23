@@ -74,6 +74,15 @@ describe('createLesson', () => {
       for (const file of created.files) {
         expect(readFileSync(join(dir, file), 'utf8')).not.toMatch(/\{\{\w+\}\}/);
       }
+      // 错误实现的样例能直接用：要替换的原文在参考答案里恰好出现一次
+      const { cases } = JSON.parse(readFileSync(join(dir, 'wrong/cases.json'), 'utf8')) as {
+        cases: { edits: { file: string; find: string }[] }[];
+      };
+      expect(cases).toHaveLength(2);
+      for (const { file, find } of cases.flatMap((item) => item.edits)) {
+        const source = readFileSync(join(dir, 'solution', file), 'utf8');
+        expect(source.split(find), `${file}：${find}`).toHaveLength(2);
+      }
     },
   );
 
@@ -128,7 +137,7 @@ describe('createLesson', () => {
       language: 'java',
       toolchain: ['java', 'maven'],
       test: {
-        reporter: 'junit',
+        reporter: 'java',
         command: [
           'node',
           '{lesson}/../../../packages/lesson-cli/src/java.ts',
@@ -138,12 +147,50 @@ describe('createLesson', () => {
         ],
       },
     });
-    expect(readFileSync(join(dir, 'pom.xml'), 'utf8')).toContain(
-      '<maven.compiler.release>21</maven.compiler.release>',
+    for (const part of ['starter', 'solution']) {
+      const pom = readFileSync(join(dir, part, 'pom.xml'), 'utf8');
+      expect(pom).toContain('<maven.compiler.release>21</maven.compiler.release>');
+      expect(pom).toContain('junit-jupiter');
+      expect(pom).toContain(`<artifactId>lesson-1-9-run-state-machine-${part}</artifactId>`);
+      expect(pom).toContain('maven-surefire-plugin');
+    }
+    // 判题用练习自己的 pom.xml，用例都写了要求
+    expect(existsSync(join(dir, 'tests/pom.xml'))).toBe(false);
+    const grade = readFileSync(
+      join(dir, 'tests/src/test/java/com/mll/lesson/GradeTest.java'),
+      'utf8',
     );
-    const testsPom = readFileSync(join(dir, 'tests/pom.xml'), 'utf8');
-    expect(testsPom).toContain('junit-jupiter');
-    expect(testsPom).toContain('maven-surefire-plugin');
+    expect(grade.match(/@DisplayName/g)).toHaveLength(grade.match(/@Test/g)!.length);
+  });
+
+  it('go 模板：判题清单和测试函数一一对应，起始代码能在练习目录自己跑测试', async () => {
+    const root = tempRoot();
+    const created = await createLesson({ repoRoot: root, curriculum, id: '1.9', template: 'go' });
+    const dir = join(root, created.dir);
+    const meta = readLessonJson(join(dir, 'lesson.json'));
+    expect(meta.ok ? meta.lesson : meta.issues).toMatchObject({
+      language: 'go',
+      toolchain: ['go'],
+      test: {
+        reporter: 'go',
+        command: [
+          'node',
+          '{lesson}/../../../packages/lesson-cli/src/go.ts',
+          '{target}',
+          '{tests}',
+          '{report}',
+        ],
+      },
+    });
+    expect(readFileSync(join(dir, 'starter/go.mod'), 'utf8')).toContain(
+      'module lesson/1-9-run-state-machine',
+    );
+    expect(existsSync(join(dir, 'starter/greet_test.go'))).toBe(true);
+    const cases = JSON.parse(readFileSync(join(dir, 'tests/cases.json'), 'utf8')) as object;
+    const grade = readFileSync(join(dir, 'tests/grade_test.go'), 'utf8');
+    expect(Object.keys(cases)).toEqual(
+      [...grade.matchAll(/^func (Test\w+)/gm)].map((match) => match[1]),
+    );
   });
 
   it.each(['1.9', 'r.1'])(

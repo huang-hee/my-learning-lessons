@@ -88,10 +88,16 @@ function setup() {
   const onRunEvents = vi.fn<ConnectionOptions['onRunEvents']>();
   const onRunCreated = vi.fn();
   const onStatus = vi.fn();
+  const onUnauthorized = vi.fn();
+  const onTopicError = vi.fn();
+  const onTopicReady = vi.fn();
   const connection = new WorkbenchConnection(api, {
     onRunEvents,
     onRunCreated,
     onStatus,
+    onUnauthorized,
+    onTopicError,
+    onTopicReady,
     makeSocket,
     origin: 'https://workbench.example',
     retryDelayMs: 1,
@@ -106,6 +112,9 @@ function setup() {
     onRunEvents,
     onRunCreated,
     onStatus,
+    onUnauthorized,
+    onTopicError,
+    onTopicReady,
   };
 }
 
@@ -266,6 +275,91 @@ describe('工作台实时连接', () => {
     expect(onRunEvents).toHaveBeenCalledExactlyOnceWith('run_1', [
       expect.objectContaining({ eventType: 'run.cancelled', seq: 1 }),
     ]);
+  });
+
+  it('凭据到期断开后重新换票续读，换票被拒绝时停止重连并要求更换凭据', async () => {
+    const { connection, sockets, createTicket, onStatus, onUnauthorized } = setup();
+    connection.watch('session_1', []);
+    (await socketAt(sockets, 0)).close(4401);
+    expect(onStatus).toHaveBeenLastCalledWith('reconnecting', '访问凭据已到期，正在重新确认');
+    const socket = await socketAt(sockets, 1);
+    expect(createTicket).toHaveBeenCalledTimes(2);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    const denied = new ApiError(401, {
+      code: 'unauthorized',
+      message: '凭据不可用',
+      retryable: false,
+    });
+    createTicket.mockRejectedValueOnce(denied);
+    socket.close(4401);
+    await vi.waitFor(() => expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith(denied));
+    expect(onStatus).toHaveBeenLastCalledWith('disconnected', '凭据不可用');
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('一个运行的历史读取失败时只重试这一个，连接和其他运行不受影响', async () => {
+    const { connection, sockets, listEvents, createTicket, onStatus, onTopicError, onTopicReady } =
+      setup();
+    const failure = new ApiError(503, {
+      code: 'upstream_unavailable',
+      message: '任务服务暂时不可用',
+      retryable: true,
+    });
+    let failing = true;
+    listEvents.mockImplementation((id) =>
+      failing && id === 'run_1' ? Promise.reject(failure) : Promise.resolve([]),
+    );
+    connection.watch('session_1', [{ id: 'run_1' }, { id: 'run_2' }]);
+    const socket = await socketAt(sockets, 0);
+    await vi.waitFor(() =>
+      expect(onTopicError).toHaveBeenCalledWith('run:run_1', '任务服务暂时不可用', true),
+    );
+    await vi.waitFor(() => expect(socket.subscription('run:run_2')).toBeDefined());
+    expect(socket.subscription('run:run_1')).toBeUndefined();
+
+    failing = false;
+    await vi.waitFor(() => expect(socket.subscription('run:run_1')).toBeDefined());
+    expect(onTopicReady).toHaveBeenCalledWith('run:run_1');
+    expect(listEvents.mock.calls.filter(([id]) => id === 'run_2')).toHaveLength(1);
+    expect(createTicket).toHaveBeenCalledTimes(1);
+    expect(sockets).toHaveLength(1);
+    expect(onStatus).toHaveBeenLastCalledWith('connected');
+  });
+
+  it('不能重试的历史错误只放弃这一个运行，凭据失效仍停止整条连接', async () => {
+    const { connection, sockets, listEvents, onStatus, onTopicError, onUnauthorized } = setup();
+    listEvents.mockRejectedValueOnce(
+      new ApiError(403, { code: 'policy_denied', message: '没有权限', retryable: false }),
+    );
+    connection.watch('session_1', [{ id: 'run_1' }]);
+    const socket = await socketAt(sockets, 0);
+    await vi.waitFor(() =>
+      expect(onTopicError).toHaveBeenCalledExactlyOnceWith('run:run_1', '没有权限', false),
+    );
+    expect(socket.subscription('session:session_1')).toBeDefined();
+    expect(onStatus).toHaveBeenLastCalledWith('connected');
+
+    const denied = new ApiError(401, {
+      code: 'unauthorized',
+      message: '凭据不可用',
+      retryable: false,
+    });
+    listEvents.mockRejectedValueOnce(denied);
+    connection.watch('session_1', [{ id: 'run_2' }]);
+    await vi.waitFor(() => expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith(denied));
+    expect(onStatus).toHaveBeenLastCalledWith('disconnected', '凭据不可用');
+  });
+
+  it('移除正在等待重试的运行后不再读取它', async () => {
+    const { connection, listEvents, onTopicError } = setup();
+    listEvents.mockRejectedValue(new Error('读取失败'));
+    connection.watch('session_1', [{ id: 'run_1' }]);
+    await vi.waitFor(() => expect(onTopicError).toHaveBeenCalled());
+    connection.watch('session_1', []);
+    const { length } = listEvents.mock.calls;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(listEvents.mock.calls).toHaveLength(length);
   });
 
   it('票据请求被拒绝时结束自动重试，可手动再次连接', async () => {

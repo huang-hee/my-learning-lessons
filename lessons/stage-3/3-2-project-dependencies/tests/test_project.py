@@ -1,17 +1,28 @@
 """3.2 判题：把散装脚本改成换个地方也能跑的项目。docstring 第一行就是判题输出里的要求。"""
 
+import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 from lesson_kit import explain
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 
+from lesson_support.broken import (
+    LOOSE_AS_PINNED,
+    PINNED_AS_LOOSE,
+    RULE,
+    Breakage,
+    broken,
+    find_rule,
+)
 from lesson_support.checker import Checker, shown
 from lesson_support.project import (
     COMMAND,
     PACKAGE,
+    TESTS_TIMEOUT,
     python_problem,
     run,
     sys_path_edits,
@@ -19,15 +30,15 @@ from lesson_support.project import (
 )
 
 DEV_TOOLS = ("pytest", "ruff")
-# 判题自己准备的 pyproject.toml：两个没写死版本，一个写死了
+# 判题自己准备的 pyproject.toml：范围、通配符、没写版本的都有，只有一个写死了
 SAMPLE = """
 [project]
 name = "sample"
 version = "0.1.0"
-dependencies = ["packaging==26.4", "httpx>=0.28"]
+dependencies = ["packaging==26.4", "httpx>=0.28", "pydantic>=2,<3"]
 
 [dependency-groups]
-dev = ["ruff"]
+dev = ["ruff", "mypy==2.*"]
 """
 UNPINNED = """
 [project]
@@ -165,8 +176,29 @@ def test_clean_install(checker: Checker) -> None:
     checker.installed(dev=False)
 
 
+def raised_at(stderr: str) -> str:
+    """Traceback 里最后一处学习者自己的代码，写成项目里的路径和行号；没有时返回空字符串。"""
+    frames = re.findall(rf'File "[^"]*[/\\]{PACKAGE}[/\\]([^"]+)", line (\d+)', stderr)
+    if not frames:
+        return ""
+    file, line = frames[-1]
+    return f"（src/{PACKAGE}/{file.replace(chr(92), '/')} 第 {line} 行）"
+
+
 def run_command(command: Path, args: list[str], cwd: Path) -> tuple[int, str]:
     result = run([str(command), *args], cwd=cwd, shown=" ".join([COMMAND, *args]))
+    if "SyntaxError" in result.stderr and "Traceback" not in result.stderr:
+        # 出错的是 uv 按 [project.scripts] 生成的入口文件，学习者的代码还没开始运行
+        lines = [line.strip() for line in result.stderr.splitlines()]
+        code = next((line for line in lines if line.startswith(("from ", "import "))), "")
+        raise AssertionError(
+            explain(
+                "[project.scripts] 的入口写错了，按它生成的命令有语法错误。等号右边写的是导入名，"
+                f'不是项目名：- 要换成 _，写成 {COMMAND} = "{PACKAGE}.cli:main"',
+                expected=f"入口文件里是 from {PACKAGE}.cli import main",
+                actual=code or result.first_error(),
+            )
+        )
     if result.returncode not in (0, 1) or "Traceback" in result.stderr:
         error = result.first_error()
         hint = ""
@@ -178,7 +210,7 @@ def run_command(command: Path, args: list[str], cwd: Path) -> tuple[int, str]:
             explain(
                 f"在另一个目录里运行 {result.command} 出错了{hint}",
                 expected="正常输出检查结果，退出码 0 或 1",
-                actual=error,
+                actual=error + raised_at(result.stderr),
             )
         )
     return result.returncode, "\n".join((result.stdout, result.stderr))
@@ -210,14 +242,17 @@ def test_command_runs_anywhere(checker: Checker) -> None:
     (elsewhere / "pinned" / "pyproject.toml").write_text(PINNED, encoding="utf-8")
 
     code, output = run_command(command, ["sample.toml"], elsewhere)
-    reported = [text for text in ("httpx>=0.28", "ruff") if text in output]
-    if code != 1 or len(reported) != 2 or "packaging==26.4" in output:
+    loose = ("httpx>=0.28", "pydantic", "ruff", "mypy")
+    missing = [text for text in loose if text not in output]
+    if code != 1 or missing or "packaging==26.4" in output:
         raise AssertionError(
             explain(
-                f"在另一个目录里运行 {COMMAND} sample.toml：httpx>=0.28、ruff 没写死版本，"
-                "要列出来并以退出码 1 结束；packaging==26.4 写死了，不该列出",
-                expected="列出 httpx>=0.28 和 ruff，退出码 1",
-                actual=f"退出码 {code}，输出：{output.strip()[:200]}",
+                f"在另一个目录里运行 {COMMAND} sample.toml：httpx>=0.28、pydantic>=2,<3、ruff、"
+                "mypy==2.* 都没写死版本，要列出来并以退出码 1 结束；"
+                "packaging==26.4 写死了，不该列出",
+                expected="列出 httpx>=0.28、pydantic>=2,<3、ruff、mypy==2.*，退出码 1",
+                actual=(f"漏了 {'、'.join(missing)}；" if missing else "")
+                + f"退出码 {code}，输出：{output.strip()[:200]}",
             )
         )
     code, output = run_command(command, [], elsewhere)
@@ -242,11 +277,22 @@ def test_command_runs_anywhere(checker: Checker) -> None:
         )
 
 
+@pytest.mark.timeout(110)
 def test_dev_tools_work(checker: Checker) -> None:
-    """装上开发依赖组后，项目自带的测试用 pytest 能跑通，ruff check 没有报错"""
+    """项目自带的测试能跑通，能发现 is_pinned 把写死和没写死的判反；ruff check 没有报错"""
     project = checker.installed(dev=True)
     python = venv_command(project, "python")
-    tests = run([str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider"], cwd=project)
+    pytest_command = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    tests = run(pytest_command, cwd=project, seconds=TESTS_TIMEOUT)
+    if tests.timed_out:
+        raise AssertionError(
+            explain(
+                f"项目自带的测试跑了 {TESTS_TIMEOUT:g} 秒还没结束：检查测试里有没有很长的 sleep、"
+                "死循环，或者在等输入。判断版本写法的测试不用等待",
+                expected=f"全部测试在 {TESTS_TIMEOUT:g} 秒内跑完",
+                actual="没有跑完",
+            )
+        )
     lines = [line for line in tests.stdout.strip().splitlines() if line.strip()]
     if tests.returncode == 5:
         raise AssertionError(
@@ -259,6 +305,7 @@ def test_dev_tools_work(checker: Checker) -> None:
     if tests.returncode != 0:
         output = lines + tests.stderr.strip().splitlines()
         missing = [line for line in output if "No module named" in line]
+        failed = [line for line in lines if line.startswith(("FAILED ", "ERROR "))]
         note = "在干净的环境里运行项目自带的测试，没有全部通过"
         if any("No module named pytest" in line for line in missing):
             note = "装上 dev 组之后环境里还是没有 pytest：它要写在 [dependency-groups] 的 dev 里"
@@ -267,11 +314,20 @@ def test_dev_tools_work(checker: Checker) -> None:
             note += f"：测试导入不了 {PACKAGE}，项目本身没有装进环境，检查 [build-system]"
         elif missing:
             note += "：缺模块，检查依赖写进了哪一组"
+        reasons = missing or failed or lines or [tests.first_error()]
         raise AssertionError(
             explain(
                 note,
                 expected="全部通过",
-                actual=(missing or lines or [tests.first_error()])[-1].removeprefix("E   "),
+                actual=reasons[-1].removeprefix("E   "),
+            )
+        )
+    if not venv_command(project, "ruff").exists():
+        raise AssertionError(
+            explain(
+                "装上 dev 组之后环境里没有 ruff：它要写在 [dependency-groups] 的 dev 里",
+                expected="环境里有 ruff 命令",
+                actual="没有",
             )
         )
     ruff = run([str(venv_command(project, "ruff")), "check", "."], cwd=project, shown="ruff check")
@@ -283,5 +339,44 @@ def test_dev_tools_work(checker: Checker) -> None:
                 "uv run ruff check --fix 能自动修一部分",
                 expected="ruff check 没有报错",
                 actual=found[0] if found else ruff.first_error(),
+            )
+        )
+    check_tests_notice(project, pytest_command)
+
+
+def check_tests_notice(project: Path, pytest_command: list[str]) -> None:
+    """把 is_pinned 换成有错的版本，重跑学习者的测试：写死的、没写死的各判错一次，都要被发现。"""
+    path = find_rule(project / "src" / PACKAGE)
+    if path is None:
+        raise AssertionError(
+            explain(
+                f"src/{PACKAGE} 的模块顶层找不到 {RULE} 函数。判题要把它换成几种有错的版本，看你的"
+                f"测试能不能发现，所以要保留 {RULE}(text) 这个函数，不要改名，也不要改成类的方法",
+                expected=f"src/{PACKAGE}/rules.py 里有 def {RULE}(text: str) -> bool",
+                actual="没有",
+            )
+        )
+
+    def noticed(breakage: Breakage) -> bool:
+        with broken(path, breakage):
+            return not run([*pytest_command, "-x"], cwd=project, seconds=TESTS_TIMEOUT).ok
+
+    if not noticed(PINNED_AS_LOOSE):
+        raise AssertionError(
+            explain(
+                f"{RULE} 把写死版本的依赖判成没写死时，项目自带的测试还是全部通过。"
+                f'补上断言，如 assert {RULE}("{PINNED_AS_LOOSE.example}")',
+                expected="这时至少一条测试不通过",
+                actual="全部通过",
+            )
+        )
+    if not any(map(noticed, LOOSE_AS_PINNED)):
+        cases = "、".join(f'{RULE}("{item.example}")' for item in LOOSE_AS_PINNED)
+        raise AssertionError(
+            explain(
+                f"{RULE} 把没写死版本的依赖也判成写死时，项目自带的测试还是全部通过。"
+                f"补上断言，这些都应当是 False：{cases}",
+                expected="这时至少一条测试不通过",
+                actual="全部通过",
             )
         )

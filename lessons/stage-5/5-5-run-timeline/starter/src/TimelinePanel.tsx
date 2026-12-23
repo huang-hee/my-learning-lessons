@@ -1,56 +1,62 @@
 import type { ReactElement } from 'react';
-import type { RunTimeline, Span } from './model.ts';
+import type { Clock } from './clock.ts';
+import { approvalLabels, runLabels, toolLabel } from './labels.ts';
+import { Metrics } from './Metrics.tsx';
+import type { RunTimeline } from './model.ts';
 
-const labels = {
-  queued: '等待开始',
-  running: '执行中',
-  waiting: '等待确认',
-  completed: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
-  interrupted: '已中断',
-  approved: '已同意',
-  rejected: '已拒绝',
-} as const;
+// region panel-props
+type ChildRuns = Readonly<Record<string, RunTimeline>>;
 
-function Metrics({ span }: { span: Span & { status: keyof typeof labels } }): ReactElement {
+export type TimelinePanelProps = {
+  run: RunTimeline;
+  clock: Clock;
+  /** 工具调用另起了一个任务时，它的时间线；键是 call_id */
+  childRuns?: ChildRuns;
+  /** 任务或子任务的缺口补取了几次都没补上 */
+  lost?: boolean;
+  onReload?: () => void;
+};
+// endregion panel-props
+
+/** 第 3 步：现在是平铺的列表，不能折叠，也没有提示和播报 */
+export function TimelinePanel({ run, clock }: TimelinePanelProps): ReactElement {
+  const { startedAtMs } = run;
   return (
-    <span className="metrics">
-      <span className="elapsed">{span.durationMs === null ? '—' : `${span.durationMs} ms`}</span>
-      <span className="status" data-state={span.status}>
-        {labels[span.status]}
-      </span>
-    </span>
-  );
-}
-
-export function TimelinePanel({ run }: { run: RunTimeline }): ReactElement {
-  return (
-    <section className="timeline" aria-label="执行记录">
+    <section className="timeline" aria-label="执行记录" tabIndex={0}>
       <div className="row">
         <span>任务执行</span>
-        <Metrics span={run} />
+        <Metrics
+          span={run}
+          label={runLabels[run.status]}
+          runStartedAtMs={startedAtMs}
+          clock={clock}
+        />
       </div>
-      {run.detail && <p className="detail">{run.detail}</p>}
-      {run.tools.length === 0 && <p className="empty">没有工具调用</p>}
-      <ol className="branch">
+      <ol className="branch" aria-label="工具调用">
         {run.tools.map((tool) => (
-          <li key={tool.id}>
+          <li key={tool.callId}>
             <div className="row">
               <span>{tool.name || '未命名工具'}</span>
-              <Metrics span={tool} />
+              <Metrics
+                span={tool}
+                label={toolLabel(tool)}
+                runStartedAtMs={startedAtMs}
+                clock={clock}
+              />
             </div>
-            {tool.detail && <p className="detail">{tool.detail}</p>}
-            {tool.approvals.length > 0 && (
-              <ol className="branch" aria-label="确认记录">
-                {tool.approvals.map((approval) => (
-                  <li key={approval.id} className="row">
-                    <span>人工确认</span>
-                    <Metrics span={approval} />
-                  </li>
-                ))}
-              </ol>
-            )}
+            <ol className="branch" aria-label="确认记录">
+              {tool.approvals.map((approval) => (
+                <li key={approval.seq} className="row">
+                  <span>人工确认</span>
+                  <Metrics
+                    span={approval}
+                    label={approvalLabels[approval.status]}
+                    runStartedAtMs={startedAtMs}
+                    clock={clock}
+                  />
+                </li>
+              ))}
+            </ol>
           </li>
         ))}
       </ol>

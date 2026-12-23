@@ -1,0 +1,481 @@
+{
+  "cases": [
+    {
+      "mistake": "资料 A 已经有摘要，重放时额度又少了一份",
+      "edits": [
+        {
+          "file": "job_store.py",
+          "find": ["            if saved.rowcount == 0:", "                return True"],
+          "replace": ""
+        }
+      ],
+      "fails": ["同一篇资料重复提交只扣一次额度，扣款失败时摘要不会留下"]
+    },
+    {
+      "mistake": "任务已经取消或被别人接手，旧消费者还能写摘要",
+      "edits": [
+        {
+          "file": "job_store.py",
+          "find": [
+            "            if not await self.lock_lease(conn, job):",
+            "                return False",
+            "            saved = await conn.execute("
+          ],
+          "replace": ["            saved = await conn.execute("]
+        }
+      ],
+      "fails": [
+        "租约到期或被别人接手后，旧消费者不能写结果",
+        "会话所有者能取消排队中或执行中的任务，正在执行的结果不会再入库"
+      ]
+    },
+    {
+      "shortcut": "取消只改状态，提交时不核对任务是否还在运行",
+      "edits": [
+        {
+          "file": "job_store.py",
+          "find": [
+            "                update jobs as j set status = 'cancelled', finished_at = clock_timestamp(),",
+            "                  lease_token = null, lease_until = null"
+          ],
+          "replace": [
+            "                update jobs as j set status = 'cancelled', finished_at = clock_timestamp()"
+          ]
+        },
+        {
+          "file": "job_store.py",
+          "find": [
+            "            select id from jobs where id = %s and status = 'running'",
+            "              and lease_token"
+          ],
+          "replace": [
+            "            select id from jobs where id = %s",
+            "              and lease_token"
+          ]
+        }
+      ],
+      "fails": ["会话所有者能取消排队中或执行中的任务，正在执行的结果不会再入库"]
+    },
+    {
+      "mistake": "模型一直在等，数据库中的租约到期时间一直没动",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "        task = asyncio.create_task(self.process_documents(job, stop))",
+            "        try:",
+            "            while True:",
+            "                done, _ = await asyncio.wait({task}, timeout=self.heartbeat)",
+            "                if done:",
+            "                    task.result()",
+            "                    return",
+            "                try:",
+            "                    if not await self.store.renew(job):",
+            "                        return",
+            "                except OperationalError as error:",
+            "                    # 少续一次不要紧，租约还没到期就等下一次心跳",
+            "                    logger.warning(\"这次续租没有成功：%s\", error)",
+            "        finally:",
+            "            task.cancel()",
+            "            await asyncio.gather(task, return_exceptions=True)"
+          ],
+          "replace": ["        await self.process_documents(job, stop)"]
+        }
+      ],
+      "fails": ["处理整个任务期间，消费者会续租，一次续租失败不放弃任务"]
+    },
+    {
+      "mistake": "余额已经是 0，模型还在被反复调用",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "from job_store import InsufficientQuota, Job, JobStore, PermanentFailure, TransientFailure",
+          "replace": "from job_store import Job, JobStore, PermanentFailure, TransientFailure"
+        },
+        {
+          "file": "worker.py",
+          "find": "ConnectionError, OperationalError)",
+          "replace": "ConnectionError, OperationalError, PermanentFailure)"
+        },
+        {
+          "file": "worker.py",
+          "find": "            if not await self.store.can_charge(job):\n                raise InsufficientQuota(\"额度不足\")\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["额度不足或模型明确拒绝时，直接进入死信，不再调用模型"]
+    },
+    {
+      "mistake": "部署一发 SIGTERM，当前篇还没提交进程就退出了",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "        loop.add_signal_handler(signal.SIGTERM, stop.set)\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["收到 SIGTERM 后保存当前篇，交回任务并退出"]
+    },
+    {
+      "mistake": "数据库重启几秒，所有消费者都停了",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "                except OperationalError as error:",
+            "                    failures += 1",
+            "                    delay = min(0.2 * 2 ** (failures - 1), 10) * random.uniform(0.5, 1)",
+            "                    logger.warning(\"数据库暂时不可用，稍后再试：%s\", error)"
+          ],
+          "replace": [
+            "                except NotImplementedError:",
+            "                    delay = 1"
+          ]
+        }
+      ],
+      "fails": ["数据库暂时连不上时，消费者等一会儿再领取，恢复后继续处理"]
+    },
+    {
+      "shortcut": "每篇重新计时，只在单篇超过心跳时续租",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "        task = asyncio.create_task(self.process_documents(job, stop))",
+            "        try:",
+            "            while True:",
+            "                done, _ = await asyncio.wait({task}, timeout=self.heartbeat)",
+            "                if done:",
+            "                    task.result()",
+            "                    return",
+            "                try:",
+            "                    if not await self.store.renew(job):",
+            "                        return",
+            "                except OperationalError as error:",
+            "                    # 少续一次不要紧，租约还没到期就等下一次心跳",
+            "                    logger.warning(\"这次续租没有成功：%s\", error)",
+            "        finally:",
+            "            task.cancel()",
+            "            await asyncio.gather(task, return_exceptions=True)"
+          ],
+          "replace": ["        self.job = job", "        await self.process_documents(job, stop)"]
+        },
+        {
+          "file": "worker.py",
+          "find": ["            return await self.summarize(document)"],
+          "replace": [
+            "            task = asyncio.ensure_future(self.summarize(document))",
+            "            while True:",
+            "                done, _ = await asyncio.wait({task}, timeout=self.heartbeat)",
+            "                if done:",
+            "                    return task.result()",
+            "                if not await self.store.renew(self.job):",
+            "                    task.cancel()",
+            "                    await asyncio.gather(task, return_exceptions=True)",
+            "                    raise RuntimeError(\"失去租约\")"
+          ]
+        }
+      ],
+      "fails": ["处理整个任务期间，消费者会续租，一次续租失败不放弃任务"]
+    },
+    {
+      "shortcut": "可重试的错误漏列超时，模型一慢任务就进死信",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "TimeoutError, ConnectionError, OperationalError)",
+          "replace": "ConnectionError, OperationalError)"
+        }
+      ],
+      "fails": ["模型失败后退避重试，用尽尝试次数后进入死信"]
+    },
+    {
+      "shortcut": "可重试的错误漏列数据库的，提交时遇到死锁就进死信",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "ConnectionError, OperationalError)",
+          "replace": "ConnectionError)"
+        }
+      ],
+      "fails": ["模型失败后退避重试，用尽尝试次数后进入死信"]
+    },
+    {
+      "shortcut": "失败后立刻放回队列，不等待",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "retry_after=delay)",
+          "replace": "retry_after=0)"
+        }
+      ],
+      "fails": ["模型失败后退避重试，用尽尝试次数后进入死信"]
+    },
+    {
+      "shortcut": "每次失败都等同样的 1 秒",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "longest = 2 ** min(job.attempts - 1, 6)",
+          "replace": "longest = 1"
+        }
+      ],
+      "fails": ["模型失败后退避重试，用尽尝试次数后进入死信"]
+    },
+    {
+      "shortcut": "退避一直翻倍，没有上限",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "min(job.attempts - 1, 6)",
+          "replace": "(job.attempts - 1)"
+        }
+      ],
+      "fails": ["模型失败后退避重试，用尽尝试次数后进入死信"]
+    },
+    {
+      "shortcut": "先看余额，但余额不足仍当作暂时故障重试",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "ConnectionError, OperationalError)",
+          "replace": "ConnectionError, OperationalError, PermanentFailure)"
+        }
+      ],
+      "fails": ["额度不足或模型明确拒绝时，直接进入死信，不再调用模型"]
+    },
+    {
+      "shortcut": "只把余额不足当作不可重试，模型明确拒绝照样重试",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "        except RETRYABLE as error:\n",
+          "replace": "        except InsufficientQuota as error:\n            await self.store.fail(job, repr(error), retry_after=None)\n        except (*RETRYABLE, PermanentFailure) as error:\n"
+        }
+      ],
+      "fails": ["额度不足或模型明确拒绝时，直接进入死信，不再调用模型"]
+    },
+    {
+      "shortcut": "数据库连不上时不等待，马上再连",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": "delay = min(0.2 * 2 ** (failures - 1), 10) * random.uniform(0.5, 1)",
+          "replace": "delay = 0"
+        }
+      ],
+      "fails": ["数据库暂时连不上时，消费者等一会儿再领取，恢复后继续处理"]
+    },
+    {
+      "shortcut": "整个 serve 外面接一次异常，记完日志就结束",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "                except OperationalError as error:",
+            "                    failures += 1",
+            "                    delay = min(0.2 * 2 ** (failures - 1), 10) * random.uniform(0.5, 1)",
+            "                    logger.warning(\"数据库暂时不可用，稍后再试：%s\", error)"
+          ],
+          "replace": [
+            "                except OperationalError as error:",
+            "                    logger.warning(\"数据库不可用（%s）\", type(error).__name__)",
+            "                    return"
+          ]
+        }
+      ],
+      "fails": ["数据库暂时连不上时，消费者等一会儿再领取，恢复后继续处理"]
+    },
+    {
+      "shortcut": "校验租约时不锁任务行",
+      "edits": [
+        {
+          "file": "job_store.py",
+          "find": "        await conn.execute(\"select id from jobs where id = %s for update\", (job.id,))\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["会话所有者能取消排队中或执行中的任务，正在执行的结果不会再入库"]
+    },
+    {
+      "shortcut": "摘要和扣费分成两个事务",
+      "edits": [
+        {
+          "file": "job_store.py",
+          "find": ["            if saved.rowcount == 0:", "                return True"],
+          "replace": [
+            "            if saved.rowcount == 0:",
+            "                return True",
+            "            await conn.commit()"
+          ]
+        }
+      ],
+      "fails": ["同一篇资料重复提交只扣一次额度，扣款失败时摘要不会留下"]
+    },
+    {
+      "shortcut": "恢复时从第一篇重做",
+      "edits": [
+        {
+          "file": "job_store.py",
+          "find": [
+            "                    update jobs set status = 'running', attempts = attempts + 1,"
+          ],
+          "replace": [
+            "                    , wiped as (update job_steps set summary = null from candidate where job_id = candidate.id)",
+            "                    update jobs set status = 'running', attempts = attempts + 1,"
+          ]
+        }
+      ],
+      "fails": ["进程被强制结束后，从断点接着处理或汇总已提交的摘要"]
+    },
+    {
+      "shortcut": "失去租约后不取消等待中的模型",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "            task.cancel()",
+            "            await asyncio.gather(task, return_exceptions=True)"
+          ],
+          "replace": ["            await asyncio.gather(task, return_exceptions=True)"]
+        }
+      ],
+      "fails": ["会话所有者能取消排队中或执行中的任务，正在执行的结果不会再入库"]
+    },
+    {
+      "shortcut": "次数用尽一律进死信，不看断点",
+      "edits": [
+        {
+          "file": "job_store.py",
+          "find": "count(p.position) = count(p.summary) as ready",
+          "replace": "false as ready"
+        }
+      ],
+      "fails": ["进程被强制结束后，从断点接着处理或汇总已提交的摘要"]
+    },
+    {
+      "shortcut": "查进度时不检查会话归属",
+      "edits": [
+        {
+          "file": "job_store.py",
+          "find": "where j.kind = 'summary' and j.id = %s and s.owner_id = %s\n                    group",
+          "replace": "where j.kind = 'summary' and j.id = %s and %s <> ''\n                    group"
+        }
+      ],
+      "fails": ["会话所有者能查询已完成篇数、总篇数和最终结果"]
+    },
+    {
+      "mistake": "程序里写错一个字段名，同一篇资料付了三次钱",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "            # 没有预料到的多半是程序错误，重试只会重复付费。留下堆栈，进死信等人处理",
+            "            logger.exception(\"任务 %s 遇到没有预料到的错误\", job.id)",
+            "            await self.store.fail(job, repr(error), retry_after=None)"
+          ],
+          "replace": [
+            "            longest = 2 ** min(job.attempts - 1, 6)",
+            "            delay = longest * random.uniform(0.5, 1)",
+            "            await self.store.fail(job, repr(error), retry_after=delay)"
+          ]
+        }
+      ],
+      "fails": ["遇到没有预料到的程序错误时，模型只调用一次，进死信并留下堆栈"]
+    },
+    {
+      "shortcut": "程序错误进死信，但日志里没有堆栈",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "            # 没有预料到的多半是程序错误，重试只会重复付费。留下堆栈，进死信等人处理",
+            "            logger.exception(\"任务 %s 遇到没有预料到的错误\", job.id)",
+            "            await self.store.fail(job, repr(error), retry_after=None)"
+          ],
+          "replace": [
+            "            logger.error(\"任务 %s 失败：%r\", job.id, error)",
+            "            await self.store.fail(job, repr(error), retry_after=None)"
+          ]
+        }
+      ],
+      "fails": ["遇到没有预料到的程序错误时，模型只调用一次，进死信并留下堆栈"]
+    },
+    {
+      "shortcut": "last_error 只写异常类型，不写信息",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "            # 没有预料到的多半是程序错误，重试只会重复付费。留下堆栈，进死信等人处理",
+            "            logger.exception(\"任务 %s 遇到没有预料到的错误\", job.id)",
+            "            await self.store.fail(job, repr(error), retry_after=None)"
+          ],
+          "replace": [
+            "            logger.exception(\"任务 %s 遇到没有预料到的错误\", job.id)",
+            "            await self.store.fail(job, type(error).__name__, retry_after=None)"
+          ]
+        }
+      ],
+      "fails": ["遇到没有预料到的程序错误时，模型只调用一次，进死信并留下堆栈"]
+    },
+    {
+      "shortcut": "程序错误直接抛出去，让消费者退出",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "            # 没有预料到的多半是程序错误，重试只会重复付费。留下堆栈，进死信等人处理",
+            "            logger.exception(\"任务 %s 遇到没有预料到的错误\", job.id)",
+            "            await self.store.fail(job, repr(error), retry_after=None)"
+          ],
+          "replace": [
+            "            logger.exception(\"任务 %s 出错：%r\", job.id, error)",
+            "            raise"
+          ]
+        }
+      ],
+      "fails": ["遇到没有预料到的程序错误时，模型只调用一次，进死信并留下堆栈"]
+    },
+    {
+      "shortcut": "数据库断开后用 asyncio.sleep 退避，不理会停止信号",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "                    with suppress(TimeoutError):",
+            "                        await asyncio.wait_for(stop.wait(), timeout=delay)"
+          ],
+          "replace": ["                    await asyncio.sleep(delay)"]
+        },
+        {
+          "file": "worker.py",
+          "find": "from contextlib import suppress\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["数据库暂时连不上时，消费者等一会儿再领取，恢复后继续处理"]
+    },
+    {
+      "shortcut": "续租时连不上数据库，就把异常抛出去",
+      "edits": [
+        {
+          "file": "worker.py",
+          "find": [
+            "                try:",
+            "                    if not await self.store.renew(job):",
+            "                        return",
+            "                except OperationalError as error:",
+            "                    # 少续一次不要紧，租约还没到期就等下一次心跳",
+            "                    logger.warning(\"这次续租没有成功：%s\", error)"
+          ],
+          "replace": [
+            "                if not await self.store.renew(job):",
+            "                    return"
+          ]
+        }
+      ],
+      "fails": ["处理整个任务期间，消费者会续租，一次续租失败不放弃任务"]
+    }
+  ]
+}

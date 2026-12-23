@@ -45,11 +45,13 @@ export function KnowledgeView({
   workspaceId,
   submitting,
   submitRun,
+  onDirtyChange,
 }: {
   api: ReturnType<typeof createApi>;
   workspaceId: string;
   submitting: boolean;
   submitRun: (request: KnowledgePlanRequest) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [tab, setTab] = useState<'search' | 'documents'>('search');
   const [listing, setListing] = useState<{ documents: KnowledgeDocument[]; canWrite: boolean }>();
@@ -195,6 +197,7 @@ export function KnowledgeView({
           setFailure(undefined);
           setUpload(undefined);
         }}
+        onDirtyChange={onDirtyChange}
       />
     );
   }
@@ -212,6 +215,7 @@ export function KnowledgeView({
           setFailure(undefined);
           setPlan(undefined);
         }}
+        onDirtyChange={onDirtyChange}
       />
     );
   }

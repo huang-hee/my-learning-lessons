@@ -2,10 +2,11 @@
 lesson: '5.12'
 language: react
 goals:
-  - 写出只在编辑区打开时加载 Monaco 的 React 集成
-  - 说清 Monaco 编辑器、文本模型和 JSON worker 各自持有什么
-  - 写出读取最新草稿的保存校验，并核对草稿与已保存参数的差异
-  - 判断切换视图、关闭编辑区和生产部署时有哪些资源需要检查
+  - 说清视图、文本模型、worker 和 React 状态各自保存什么、各活多久
+  - 写出按需加载 Monaco 的宿主组件，关闭、失败和重试都能收住
+  - 写出上游变量的补全、提示词模板的高亮，以及自己定位的中文诊断
+  - 判断程序改写编辑器内容时该用哪个方法，让用户一次撤销就能退回
+  - 说清一种 Monaco 入口下载多少、为什么，并选出预加载的时机
 prerequisites:
   - '5.3'
   - '5.7'
@@ -13,190 +14,480 @@ prerequisites:
 
 ## 为什么需要
 
-Agent 查到《差旅与报销》第 2 版规定住宿每晚最高报销 **650 元**。它先填了 600 元，操作人要对照制度调整金额。填成字符串 `"650"` 或误填 980 元时，页面应该标出是哪一行。即使改完立刻点保存，也要守住 650 元的上限。改多处时，操作人还要看清哪些字段变了。
+Agent 查到《差旅与报销》第 2 版，规定住宿每晚最高报销 650 元，然后生成了一份通知草稿：一个参数文件 `parameters.json`，两份提示词模板 `notice.prompt` 和 `summary.prompt`。操作人要在批准之前核对、修改它们。
 
-本节用 4.20 的制度样本，保留知识库 `travel`、文档 `expense-policy` 和版本 `2`。工具名 `draft_travel_notice` 和参数形状是本节教学数据。页面只保存本次打开期间的参数快照。5.7 处理审批，本节的保存按钮只更新本地草稿基准。实际接入时，由审批界面把校验后的对象交给 Agent 服务的审批接口，服务端再独立验证参数。见 [4.20 知识库 Agent](/stage-4/4-20-knowledge-base-agent/)和 [Agent 审批契约](/stage-2/2-19-agent-core-node/)。
+用普通文本框能改字，但下面这些事做不了：
+
+- 金额填成 980 元，要在第 5 行标出来，并说清上限是多少。
+- 在模板里输入 `{{`，要列出上游节点已经产出的变量。写了不存在的变量，要当场标出来。
+- 点「按酒店报价填 980 元」以后反悔，按一次撤销就该回到自己改到一半的内容。
+- 服务端说「超过 5 晚要先提交行程审批」，要标在 `nights` 那一行。
+
+这些都是代码编辑器的本事。Agent 平台里改提示词、工具参数、节点表达式的界面，用的多半是 Monaco，也就是 VS Code 的编辑器核心。难点在接进 React 之后：它有自己的状态、自己的线程，还有约 1 MB 的下载量。
+
+本节沿用 4.20 的制度样本。工具名 `draft_travel_notice`、参数形状和服务端的两条规则是教学数据。审批流程见 [5.7](/stage-5/5-7-human-in-the-loop/)，节点产物从哪里来见 [5.10](/stage-5/5-10-workflow-editor/)。
 
 ## 原理
 
-### 视图可以关掉，草稿还在
+### 四样东西，各活各的
 
-Monaco 把 `editor`（光标、滚动位置、显示区域）和 `ITextModel`（文本、语言、URI、编辑历史）分开。这里每次打开编辑区创建一个 JSON 模型，并把编辑内容同步回 React。关闭时销毁编辑器与模型，重新打开时从 React 的草稿文本创建新模型。草稿保留，原模型的撤销历史随模型释放。
+React 组件里通常只有状态和 DOM。接入 Monaco 之后，要分清四样东西：
 
-`EditorHost` 的 DOM 容器存在后才创建视图。打开编辑区触发动态 `import()`，首次只看参数快照时不请求 Monaco 代码。用户快速关闭时，已经发出的模块请求仍可能完成。清理函数标记这次挂载已结束，迟到的模块结果就跳过创建视图。React Strict Mode 的开发期 Effect 重建也走这条路径。
+| 是什么 | 保存什么 | 活多久 |
+| --- | --- | --- |
+| React 状态 | 每个文件的草稿全文、当前文件 | 和页面一样久 |
+| 文本模型 `ITextModel` | 文本、撤销历史、标记、装饰 | 编辑区打开期间，每个文件一个 |
+| 视图 `ICodeEditor` | 光标、选区、滚动位置、DOM | 编辑区打开期间，只有一个 |
+| worker | 解析好的语法树 | 由 Monaco 启动，闲置后自己退出 |
 
-### 诊断与保存读同一份规则
+**模型不属于视图。** 视图像一扇窗，`view.setModel(另一个模型)` 就换成另一个文件。所以多文件编辑不需要多个编辑器：每个文件留一个模型，切换时只换模型。撤销历史在模型上，切回来还能接着撤销。光标和滚动位置在视图上，换模型之前要用 `saveViewState()` 存下来，切回来用 `restoreViewState()` 还给它。
 
 <Figure
-  name="stage-5/5-12-monaco-editor/diagnostics-and-save"
-  alt="草稿中的金额是 980 元。左路由 JSON worker 异步匹配 Schema，回传第 5 行的诊断。右路由 validateDraft 在点击保存时同步校验最新文本，拒绝 980 元并保留已保存的 600 元。"
-  caption="图 1　编辑期间定位错误，保存时校验当前文本"
+  name="stage-5/5-12-monaco-editor/editor-lifecycle"
+  alt="四条生命线从左到右是 React 宿主、视图、文本模型、JSON worker。点编辑后，宿主创建视图，用草稿创建模型。打字时视图每次按键改模型，停 200 毫秒模型把全文交给宿主，停 250 毫秒向 worker 要语法树，结果核对版本号后写成标记。切换文件时先存旧文件的光标，再换模型并恢复光标。关闭编辑区时释放视图，模型交出最后一次全文后逐个释放。"
+  caption="图 1　编辑区从打开到关闭，数据在四方之间怎样走"
 />
 
-`parameterSchema` 约束必填项、固定的引用版本、金额范围及晚数。相同规则送给 Monaco 的 JSON 服务和 Ajv。这样把金额上限改成新版本时，两条路径读的是同一个常量。
+**外部传入的模型，销毁视图时不会一起销毁。** Monaco 只替你释放它自己创建的模型。本节的模型都由我们创建，关闭编辑区时要逐个 `dispose()`，否则每打开一次就多留下一组文本、标记和订阅。
 
-`fileMatch` 把规则限定在名为 `draft-parameters.json` 的模型。URI 带有递增的编号，每次创建都有独立身份。Monaco 的诊断事件给出发生变化的 URI，订阅者先筛当前 URI，再读取该模型的 markers。样例关闭了远程 Schema 下载，规则内容直接内嵌。
+本节把这些对象收进一个「会话」（`session.ts` 的 `openSession`）。React 宿主只认识会话的几个方法，不直接碰 Monaco：
 
-语言服务异步计算，用户看到的提示可能落后于光标下的文本。保存时直接读 `latest.current`，用 `JSON.parse` 检查语法，再用 Ajv 校验规则。语法错误和超出制度上限是两种失败，因此有不同的提示。保存失败时保留上一份 `saved`。即使诊断区一时显示「暂无错误」，980 元也保存不了。
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/session.ts" region="session-types"
+```
 
-### 差异视图用两份模型
+### 不要写成受控组件
 
-把 `saved` 放进 `original`，把 `draft` 放进 `modified`，差异才会按「已保存 → 草稿」的方向解释。视图两侧只读。窄屏自动用行内差异，让删除和新增仍能在同一个编辑区看见。关闭对比时先释放视图，再释放两份模型。关闭 JSON 编辑区时还需要释放草稿变更与 marker 订阅。
+表单里习惯写 `value` 加 `onChange`。照搬到编辑器，就是每次按键把全文传给上层，上层的新值回来时发现和编辑器不一致，再 `setValue`：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/examples/labs/echo.ts" region="echo"
+```
+
+上层慢 50 毫秒，用户每 30 毫秒打一个字，结果是这样：
+
+```bash
+node lessons/stage-5/5-12-monaco-editor/examples/run-lab.mjs echo
+```
+
+```text title="运行输出"
+依次输入「住」「两」「晚」	编辑器里是「晚备注：住」	光标在第 1 列
+```
+
+「住」的回传到达时，用户已经打到「两」，于是旧文本覆盖了新文本，「两」丢了。`setValue` 还把光标送回开头，「晚」就插到了最前面。React 的 `<input>` 在同一次事件里同步更新，才没有这个问题。中间隔着 `startTransition`、网络或协同编辑，就会遇到。
+
+就算回传不延迟，代价也不小。每次按键都要取出全文、更新状态、渲染整页，还要重新解析 JSON、算差异。
+
+所以正文归模型管，React 拿到的是一份**晚一点的副本**：
+
+- 停止输入 200 毫秒后，把全文交给 `onDraft`，用来显示「有未保存改动」和字段差异。
+- 关闭编辑区时立刻补交一次，刚打的字不会丢。
+- 保存这类不能用旧值的动作，直接向会话要此刻的文本：`editor.current.read(active)`。
+- 上层要改内容，明确调用 `write`，不靠改一个 prop。
+
+### Monaco 有多大，什么时候下载
+
+同一个页面换五种入口，用生产模式各构建一次。脚本是 `examples/bundle-size.mjs`，可以自己重跑：
+
+```bash
+node lessons/stage-5/5-12-monaco-editor/examples/bundle-size.mjs
+```
+
+```js file="../../../../lessons/stage-5/5-12-monaco-editor/examples/bundle-size.mjs" region="entries"
+```
+
+| 入口 | 打开 JSON 时下载的脚本（gzip） | 全部产物 |
+| --- | --- | --- |
+| 完整入口 `monaco-editor` | 4099 KB（1039 KB） | 96 个文件，14544 KB |
+| 核心 + 全部功能 + JSON | 4074 KB（1032 KB） | 7 个文件，5220 KB |
+| 核心 + JSON | 4081 KB（1036 KB） | 8 个文件，5227 KB |
+| 核心 + 全部功能，没有 JSON | 4012 KB（1014 KB） | 5 个文件，4687 KB |
+| 只有核心 | 2790 KB（708 KB） | 4 个文件，3224 KB |
+
+表里的数字来自课程锁定的依赖版本，换版本会变。worker 是另外下载的：JSON 的 470 KB，通用的 341 KB（未压缩）。
+
+**精简入口省的是部署体积，不是用户的下载量。** 完整入口多出来的是 80 多种语言的小文件，以及 TypeScript、CSS、HTML 的 worker（光 TypeScript 就有 6963 KB）。没人打开 `.ts` 文件时，它们不会下载。
+
+**「核心 + JSON」看着最省，其实最差。** JSON 语言特性自己引用了全部编辑器功能，打开 JSON 时照样下载，而且来得晚：
+
+```bash
+node lessons/stage-5/5-12-monaco-editor/examples/run-lab.mjs late
+```
+
+```text title="运行输出"
+第一个编辑器	已注册的命令 0 个	补全命令不存在
+第二个编辑器	已注册的命令 130 个	补全命令可用
+```
+
+编辑器在创建那一刻收集已经注册的功能。第一个编辑器创建时功能还没下载完，于是没有补全、没有折叠，关掉再打开才正常。这种「第二次就好了」的故障很难查。本节用第二行的入口，先注册全部功能，再创建编辑器：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/monaco.ts" lines="1-15"
+```
+
+只编辑提示词、不需要 JSON 时，可以从「只有核心」开始，按 `monaco-editor/features/<名称>/register.js` 挑功能。每少一个功能，都要把界面实际操作一遍再上线。
+
+1 MB 的脚本不该放进首屏，也不必等到点击才开始下载：
+
+- **鼠标移到「编辑」按钮上，或者键盘焦点到了按钮上时**：意图明确，能抢出几百毫秒。本节用这一种。
+- **浏览器空闲时**：适合大多数人进来都会打开编辑器的页面。用 `requestIdleCallback`，不支持它的浏览器退回 `setTimeout`。用户开了省流量模式（`navigator.connection?.saveData`）就跳过。
+- **只在点击时**：适合很少有人打开的入口。
+
+预加载调用的就是打开时用的 `loadEditor`，两处共用一个 Promise，不会下载两次。
+
+### 语言服务注册在全局，不在编辑器上
+
+`monaco.languages.registerCompletionItemProvider(语言, 提供器)` 没有「哪个编辑器」这个参数。注册一次，页面上所有这种语言的模型都会问它。由此有三条规则：
+
+- **注册一次。** 在每次打开编辑器时注册而不注销，第二次打开时每条补全会出现两遍。
+- **按模型区分。** `notice.prompt` 排在保存参数之前，用不了 `draft.nights`；`summary.prompt` 可以。两个文件语言相同，要在提供器里按 `model.uri` 查这个文件有哪些变量。
+- **没有模型要用了就注销。** 注册方法返回 `IDisposable`，最后一个模型关闭时释放它。
+
+语法高亮是另一条路。Monarch 用一组正则把每一行切成记号，在主线程上逐行运行，只看文字，不知道 `draft.nights` 存不存在。「这个变量上游没有」要靠诊断来说。高亮的颜色由主题按记号名决定，而主题也是全局的：`monaco.editor.setTheme` 会改掉页面上所有的编辑器。
+
+### 诊断为什么要自己写
+
+Monaco 自带 JSON Schema 校验，本节把它关掉了，原因有三个：
+
+- 文案是英文的，例如 `Value is above the maximum of 650.`。加载中文语言包也没用：语言包只翻译编辑器界面，这些句子在 worker 里生成。
+- 它只认识 Schema，不认识「上游没有这个变量」，更不知道服务端的规则。
+- 保存时还要再查一遍，两套规则容易对不上。
+
+本节的做法是：业务代码只回答**哪里不对**，用 JSON Pointer 指位置，例如 `/nights`。编辑器外壳负责把它换成**第几行第几列**。保存时的检查、输入时的波浪线、服务端返回的错误，走的都是这一条路：
+
+```bash
+node lessons/stage-5/5-12-monaco-editor/examples/check-parameters.mjs
+```
+
+```text title="运行输出（节选）"
+两处都不对 → 不能保存
+  /nightlyLimitYuan：每晚金额须为 1～650 元的整数
+  /nights：晚数须为 1～30 的整数
+```
+
+位置从哪里来？`JSON.parse` 的结果没有位置信息。JSON worker 已经为补全和折叠解析过文本，它的语法树里每个节点都带起止字符，问它要就行：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/json-tree.ts" region="parse"
+```
+
+这里有三件事容易漏：
+
+- **等结果的时候文本可能又变了。** 发请求前记下 `model.getVersionId()`，回来时不一样就丢掉，否则波浪线会画到别的字上。
+- **不同来源用不同的 owner。** `setModelMarkers(model, owner, 标记)` 每次替换这个 owner 的全部标记。本地检查和服务端错误共用一个 owner，后写的会冲掉先写的。
+- **服务端的错误说的是提交时那份内容。** 用户在前面插了一行，波浪线要跟着往下走；改掉出错的那个值，错误就该消失。普通标记不管这些，要用装饰（decoration）来跟踪位置。
+
+还有一件更容易错的：**没有问题，和没检查成，不能写成同一句话。** 编辑器还没下载完、JSON worker 下载失败时，诊断列表也是空的，页面写「没有发现问题」，用户就会放心地去批准。更麻烦的是，worker 的脚本下载失败时，Monaco 只在控制台写一条日志，问它要语法树的 Promise 一直等不到结果，`catch` 也不会执行。
+
+所以检查分两段：业务规则在主线程上算，马上知道有没有问题；位置要问 worker，可能等很久。先把第一段的结论告诉页面，位置到了再补上。页面按三种状态写：还没检查、有问题但没找到在哪一行、检查完了。
+
+### 程序改内容，用哪个方法
+
+「一键填入」、格式化、Agent 改参数，都是程序在改用户的文本。Monaco 有四个方法都能做到，后果不同。实验里用户先把 600 改成 650，程序再整段写入 980，然后按一次撤销：
+
+```bash
+node lessons/stage-5/5-12-monaco-editor/examples/run-lab.mjs writes
+```
+
+```text title="运行输出"
+setValue	写入后 { "金额": 980 }	标记剩 0 个	按一次撤销 { "金额": 980 }
+applyEdits	写入后 { "金额": 980 }	标记剩 1 个	按一次撤销 { "金额": 600 }
+pushEditOperations	写入后 { "金额": 980 }	标记剩 1 个	按一次撤销 { "金额": 650 }
+executeEdits	写入后 { "金额": 980 }	标记剩 1 个	按一次撤销 { "金额": 650 }
+executeEdits（只读时）	写入后 { "金额": 650 }	标记剩 1 个	按一次撤销 { "金额": 600 }
+```
+
+- `setValue` 等于换一份新文件：撤销历史和装饰全部清空，用户改的 650 再也回不来。只适合「放弃草稿，载入另一份内容」。
+- `applyEdits` 改了文本却不进撤销栈，撤销时会越过这次写入，把更早的一步退掉。
+- `pushEditOperations` 是模型的方法，进撤销栈。没有打开视图的文件也能写。
+- `executeEdits` 是视图的方法，也进撤销栈，但视图只读时**什么都不做，也不报错**。
+
+前后各调一次 `pushStackElement()`，这次写入才会自成一步，不和用户刚打的字并在一起。替换范围尽量小：整段替换会让光标和装饰都挪位，只替换真正不同的那一截就不会。
+
+### 按文本比较，还是按字段比较
+
+差异视图比较的是文本。把 JSON 重新排一次版，几个字段都没变，它也会显示好几行改动。审批的人关心的是「金额从 600 变成 650」，所以页面下方另有一份按字段比较的列表，解析两边之后逐个字段对照。
+
+两种都要：字段列表用来判断改了什么、单独撤回一个字段；文本差异用来核对模板这种没有字段的内容。差异视图右边直接用正在编辑的模型，点行号旁边的箭头就能把那一处退回已保存的内容，草稿和撤销历史也跟着变。
+
+### 几 MB 的 JSON
+
+Monaco 自己的大文件保护从 20 MB 或 30 万行才开始，几 MB 的工具返回值不在此列。下面用 4 万条订单实测（数字取决于机器）：
+
+```bash
+node lessons/stage-5/5-12-monaco-editor/examples/run-lab.mjs large
+```
+
+```text title="运行输出"
+排好版 4.7 MB，280002 行；压成一行 3.2 MB
+排好版，默认选项	每次按键 17 ms	卡住共 550 ms
+排好版，关掉附加功能	每次按键 16 ms	卡住共 89 ms
+压成一行，默认选项	每次按键 141 ms	卡住共 3033 ms
+压成一行，关掉附加功能	每次按键 153 ms	卡住共 2673 ms
+压成一行，当成纯文本	每次按键 17 ms	卡住共 0 ms
+排好版	取一次语法树	卡住共 188 ms
+```
+
+- **先看是不是一整行。** 接口返回的 JSON 常常没有换行，每次按键都要重新切分这一整行，关掉附加功能也救不了。打开之前先排好版，或者把语言设成 `plaintext`。
+- 排好版之后，按键本身不慢。附加功能带来的是打开后的几次停顿，关掉下面这一组就好。
+- 自己写的检查也要算进去：取一次几 MB 的语法树，主线程要停近 200 毫秒。这种文件只在保存时检查，不跟着输入检查。
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/examples/labs/large.ts" region="light"
+```
+
+### 主题、只读、退路和取舍
+
+- **主题**：监听 `prefers-color-scheme`，变了就 `setTheme`。自定义语言的记号颜色，浅色和深色各定义一份。
+- **只读**：保存期间 `updateOptions({ readOnly: true })`，防止提交之后内容又变。只读只拦用户输入，拦不住模型上的 `pushEditOperations`。
+- **无障碍名称**：编辑视图用 `ariaLabel` 起名。差异视图有两个文本框，创建时传的 `originalAriaLabel`、`modifiedAriaLabel` 留不住：之后每次更新选项，没带上的名称都会被清空。`session.ts` 的 `keepName` 监听配置变化，发现名称没了就补上。
+- **离开编辑器**：Tab 默认是缩进，键盘用户进得来出不去，[WCAG 2.1.2](https://www.w3.org/WAI/WCAG22/Understanding/no-keyboard-trap.html) 不允许这样。小编辑器打开 `tabFocusMode`，让 Tab 走到下一个控件，缩进改用 Ctrl/⌘ + ]。整页的编辑器可以保留缩进，但要在旁边写明切换的快捷键。
+- **加载失败**：1 MB 的脚本总有人下载不下来。加载中和失败时先给普通文本框，能改、能保存，只是没有提示。
+- **什么时候不用 Monaco**：官方说明它不支持手机浏览器。只需要高亮、几行表达式，或者要在手机上用，可以看 [CodeMirror](https://codemirror.net/docs/guide/)，它把功能都拆成扩展，按需要组装。需要差异视图、JSON 语言服务和接近 VS Code 的操作习惯时再选 Monaco。
 
 ## 动手写
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.12" />
 
-在 `workspace/5.12/src/` 里改下面的文件。工作台、按钮、草稿状态和 React 宿主已经写好。起始代码会通过 2 条要求。合法的样例能保存，宿主也能丢弃关闭后才到达的加载结果。
+在 `workspace/5.12/src/` 里改。目录按职责分开：
 
-### 第一步：让保存拒绝不合法的 JSON
-
-`parameters.ts` 已经定义好这一份 Schema：
-
-```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/parameters.ts" region="schema"
+```text
+approval/            业务规则：哪些内容合法，改了哪些字段
+ui/EditorHost.tsx    编辑器外壳：加载、退路、主题、只读
+ui/editor-loader.ts  下载编辑器的入口
+ui/editor/           Monaco 本体，只能经过 editor-loader.ts 动态导入
 ```
 
-- 在 `parameters.ts` 顶部加上 `import { Ajv } from 'ajv';`。
-- 把文件底部的 `validateDraft` 占位实现替换为下面整段。它包含新加的 `matchesSchema` 声明和完整的 `validateDraft` 函数。编译规则只需要一次，每次保存只运行编译后的函数。
-- 解析结果先放进 `unknown`。`JSON.parse` 接受数字、数组和 `null`，下一步仍要用规则确保它是包含指定字段的对象。
+页面、保存流程、差异视图、主题和快速修复已经写好。要改的地方有「第几步」的注释。起始代码满足 **0 条**要求。判题会打开本机的 Chrome，在真实的编辑器里打字，全程不联网。
 
-```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/parameters.ts" region="validate"
+### 第一步：检查参数，列出改动
+
+改 `approval/parameters.ts`。先在文件顶部加上 `import { Ajv, type ErrorObject } from 'ajv';`，再把 `// #region check` 和 `// #endregion check` 之间换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/approval/parameters.ts" region="check"
 ```
 
-`App.tsx` 已写好保存入口。它同步读取当前草稿，验证通过才前移对比基准：
+- 一次返回全部问题，不是遇到第一个就停，所以编译规则时打开 `allErrors`。
+- `JSON.parse` 能解析出数字、数组和 `null`，规则里的 `type: 'object'` 会拦住它们。
+- 缺少字段时，字段本身没有位置，指到它所在的对象。
+
+再把 `// #region changes` 那一段换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/approval/parameters.ts" region="changes"
+```
+
+`App.tsx` 里的保存流程已经写好。它读的是会话此刻的文本，不是 `drafts` 里那份晚一点的副本：
 
 ```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/App.tsx" region="save"
 ```
 
-先运行 `pnpm lesson test 5.12`，这时应满足 **3/6**。也可以在仓库根目录运行下面的例子，分别看同一份规则怎样处理合法金额、超限金额和未写完的 JSON。
+运行 `pnpm lesson test 5.12`，应满足 **2 条**。
 
-```bash
-node lessons/stage-5/5-12-monaco-editor/examples/check-draft.mjs
+### 第二步：按需加载，切换和关闭都收得住
+
+先写 `ui/editor-loader.ts`，把 `// #region loader` 那一段换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor-loader.ts" region="loader"
 ```
 
-```text title="运行输出"
-按制度填写 → 允许保存
-金额高于上限 → 每晚金额须为 1～650 元的整数。
-删掉结尾大括号 → JSON 格式有误，请检查引号、逗号和括号。
+失败时要清空 `loading`。否则缓存住的是一个已经失败的 Promise，之后每次重试都立刻失败，连请求都不会发出去。
+
+然后写 `ui/EditorHost.tsx`，改四处：
+
+- 第一行的 React 导入加上 `useEffectEvent`。
+- 加上 `import { loadEditor } from './editor-loader.ts';`。
+- 从 `props` 里多取出 `files` 和 `onProblems`。
+- 把 `effect-events` 和 `load-effect` 两段分别换成：
+
+```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/EditorHost.tsx" region="effect-events"
 ```
 
-### 第二步：装载 JSON 编辑器，离开时释放
-
-用下面整段替换 `loadEditor.ts` 的内容。入口使用 Monaco 的完整注册模块，整体放在延迟加载边界之后。Vite 的 `?worker` 导入给出 worker 构造函数。工厂根据语言标签返回实例，Vite 在生产构建时为两种 worker 生成独立资产。Diff 使用通用编辑器 worker，JSON 诊断使用 JSON worker。对照 [Vite 的 Web Worker 文档](https://vite.dev/guide/features.html#web-workers)和 [Monaco 的 ESM 集成指南](https://github.com/microsoft/monaco-editor/blob/main/docs/integrate-esm.md)。
-
-```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/loadEditor.ts" region="configure"
+```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/EditorHost.tsx" region="load-effect"
 ```
 
-在 `editorModel.ts` 的 `draftFile` 后加上 `let nextModel = 0;`。用下列两段连续的代码替换原来整个 `mountEdit` 函数，第一段创建视图并接入订阅，第二段紧接着返回生命周期方法。
+`files` 是模块里的常量，`attempt` 由「重试加载」加一，只有它们变化才重新打开会话。草稿和两个回调用 Effect Event 读取：打开的那一刻要最新的值，它们变化时又不该把编辑器拆了重建。用户在下载完成之前关掉编辑区，或者 Strict Mode 在开发时把 Effect 多跑一遍，`closed` 都会让迟到的结果停在创建之前。
 
-```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/editorModel.ts" region="edit-model"
+最后写 `ui/editor/session.ts`，三段。`current` 换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/session.ts" region="current"
 ```
 
-```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/editorModel.ts" region="edit-release"
+`show` 里的 `switch-file` 换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/session.ts" region="switch-file"
 ```
 
-现成的 `EditorHost.tsx` 从 Effect 调用动态加载入口，拿到 Monaco 后才挂载。看看宿主怎样收住「关掉之后才加载完」的结果。Effect Event 让挂载读取最新的草稿，输入变化不用触发一次新的加载。
+`dispose` 换成：
 
-```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/EditorHost.tsx" region="host-types"
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/examples/steps/step2/src/ui/editor/session.ts" region="dispose"
 ```
 
-```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/EditorHost.tsx" region="mount-current"
+每个文件的模型由同一个文件里的 `openDocument` 创建，第一次切到这个文件时才建。它的 `dispose` 会先交出最后一次全文，再取消定时器和订阅，最后释放模型。
+
+应满足 **4 条**。用 `pnpm lesson demo 5.12 --mine` 打开页面，在开发者工具的 Network 里看：鼠标移到「编辑」上，才开始下载编辑器。
+
+### 第三步：诊断、高亮和补全
+
+先让问题找到自己的行。改 `ui/editor/locate.ts`，把两行导入换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/locate.ts" lines="1-3"
 ```
 
-```tsx file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/EditorHost.tsx" region="load-effect"
+`pointer` 和 `place` 两段换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/locate.ts" region="pointer"
 ```
 
-现在应满足 **5/6**。用 `pnpm lesson demo 5.12 --mine` 打开页面。点「编辑 JSON」和「填入 980 元」，等第 5 行出现标记，再点保存。把金额改回 650，能保存。关闭编辑区再打开，草稿文本仍在。
-
-### 第三步：用已保存版本比较草稿
-
-在 `diffModel.ts` 里替换 `mountDiff` 函数，保留顶部类型导入。创建 Diff 视图，分别传入两份模型。跟编辑视图一样，为模型留出明确的释放位置。
-
-```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/diffModel.ts" region="diff-model"
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/locate.ts" region="place"
 ```
 
-现在应满足 **6/6**。在一张新打开的页面填 650，还没保存时点「比较改动」，差异应显示 600 元到 650 元。回编辑区点保存后再比较，两侧没有差异。比较过程中继续用键盘输入，模型保持原值。
+改 `ui/editor/problems.ts`：加上 `import { placeProblems } from './locate.ts';`，把 `const local`、`const state` 都改成 `let`，`check` 换成：
 
-### 检查打包后的 worker
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/problems.ts" region="check"
+```
 
-开发服务器能加载编辑器之后，再核对生产资产。从仓库根目录运行下面这组命令。两条 Vite 命令都用 `LESSON_TARGET` 指向你的练习目录，把产物放到新建的临时目录。
+再写 `ui/editor/template-language.ts`。加上 `import { registerQuickFix } from './quick-fix.ts';`，把 `language` 换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/template-language.ts" region="language"
+```
+
+`variable` 状态在行尾要退出，否则少写一个 `}}`，后面整篇都会被当成变量。`completion` 和 `hover` 换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/template-language.ts" region="completion"
+```
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/template-language.ts" region="hover"
+```
+
+用户输入第二个 `{` 时，编辑器已经自动补上了 `}}`。替换范围要把它们算进去，不然选中之后会多出两个花括号。最后把 `attach` 换成：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/solution/src/ui/editor/template-language.ts" region="attach"
+```
+
+应满足 **7 条**。在页面里打开 `notice.prompt`，把 `search.limitYuan` 改成 `LimitYuan`，等波浪线出现后按 Ctrl/⌘ + `.`，会看到已经写好的快速修复。
+
+### 第四步：自己完成
+
+这一步只给要求，不给代码。
+
+**`ui/editor/session.ts` 的 `write`。** 现在是这样写的：
+
+```ts file="../../../../lessons/stage-5/5-12-monaco-editor/examples/steps/step3/src/ui/editor/session.ts" region="write"
+```
+
+要做到：
+
+- 填入之后按一次撤销，回到填入之前，用户手工改的内容还在；再按一次，才撤销手工改的那一处。
+- 要写入的文件不一定正在显示，编辑区也可能处于只读。
+- `ui/editor/minimal-edit.ts` 已经算好了要替换的范围。
+
+**同一个文件的 `common` 选项。** 按 Tab 要走到下一个控件，内容不变。
+
+**`ui/editor/server-problems.ts` 的 `trackServerProblems`。** `problems.ts` 会在每次内容变化时调用 `follow()`，然后用 `list()` 的结果画波浪线。要做到：
+
+- `report` 给每个问题找到位置并记下来。等位置的时候内容变了，或者模型已经释放，就不要写入。
+- 在错误前面插入一行，它跟着下移。
+- 出错的那几个字被改过，这一条就消失，其他的不受影响。紧挨着它输入也算改过：`8` 后面补一个 `0` 就是 `80`。
+
+`placeProblems` 可以直接用。装饰的用法查 [`ITextModel`](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.ITextModel.html) 的 `deltaDecorations` 和 `getDecorationRange`，两头输入时范围怎样变，由 `TrackedRangeStickiness` 决定。
+
+全部满足是 **10 条**。
+
+### 判题没有查什么
+
+下面这些要自己打开页面看。先运行 `pnpm lesson demo 5.12 --mine`：
+
+- **中文输入法**：在 `notice.prompt` 的正文里用拼音打一句话，选字时不应该出现补全框。再到 `{{` 后面打拼音：补全框原来就开着，选字时会一直留着，上屏之后才关。这时按方向键和回车，动的应该是输入法的候选字，补全框的高亮不变。
+- **读屏**：打开系统的读屏软件，从「编辑」按钮走进编辑器，听它念不念「文件内容」；点「比较改动」，听左右两边是不是「已保存的内容」和「草稿」；改错一个值，听「问题」区域有没有播报。
+- **深色模式**：切换系统外观，正文、变量、波浪线都要看得清。
+- **逐处撤回**：点「比较改动」，把鼠标移到改动行的行号旁边，点箭头。
+- **弱网**：在 Network 里选慢速网络再点「编辑」，先用文本框改几个字。编辑器出现之后，这几个字和光标都应该还在。
+
+生产构建还要单独看一次 worker。它们是独立的文件，部署路径不对时页面照常显示，只是标不出位置，「问题」区域停在「还没有找到在哪一行」。`LESSON_TARGET` 指定构建哪一份代码，不写就是参考答案：
 
 ```bash
 cd lessons/stage-5/5-12-monaco-editor
-target="$(cd ../../../workspace/5.12 && pwd)"
-output="$(mktemp -d)"
-LESSON_TARGET="$target" pnpm exec vite build --config dev/vite.config.ts --outDir "$output" --base ./
-LESSON_TARGET="$target" pnpm exec vite preview --config dev/vite.config.ts --outDir "$output" --port 5312 --strictPort
+export LESSON_TARGET="$PWD/../../../workspace/5.12"
+pnpm exec vite build --config dev/vite.config.ts --outDir ../dist-check --base ./
+pnpm exec vite preview --config dev/vite.config.ts --outDir ../dist-check --port 5312 --strictPort
 ```
 
-用预览命令输出的网址打开页面，清空 Network 面板并刷新。初始页应只有页面代码和样式。点编辑后查找 `loadEditor-…js` 与 `json.worker-…js`，填 980 后应出现诊断。点对比查看 `editor.worker-…js`，核对差异内容。两个 worker 地址应来自同一预览服务。若 Network 里脚本 404，先查部署路径和产物是否完整。控制台出现主线程回退信息时，进一步核对 worker 入口和响应类型。
+打开预览地址，点「编辑」，Network 里应该有 `json.worker-…js`，状态 200。看完删掉 `dist-check` 目录，它和练习代码在同一层，也就是 `workspace/dist-check`。Vite 怎样处理 `?worker` 见 [Web Workers](https://vite.dev/guide/features.html#web-workers)。
 
 ## 常见错误
 
-- **980 元刚输入就能保存。** 保存使用了上一轮诊断的结果。点击时重新读当前文本，再解析并校验。
-- **关闭编辑区后，已保存参数变成半截 JSON。** 字段校验之前先调用 `JSON.parse`，并在失败时保留上次的 `saved`。重新打开编辑区时仍可接着修复未保存的草稿。
-- **刚关闭编辑区，加载完成后又创建了视图。** 每次 Effect 都有自己的退出标记，异步继续时检查它，已经退出的 Effect 直接返回。
-- **关闭再开，多出来一个模型或一条诊断订阅。** 管理创建资源的 React 宿主负责调用 `dispose`。编辑器实例、外部传入的模型、订阅各自释放。
-- **600 元显示成新增，650 元显示成删除。** 对比基准是 `saved`，用它创建 `original`。当前草稿才对应 `modified`。
+- **点了一键填入，按撤销回不到自己改的内容。** 用了 `setValue`，它会清空撤销历史。改用 `pushEditOperations`，前后各加一次 `pushStackElement`。
+- **编辑区重新打开一次，每条补全就多出一份。** 提供器注册在全局，关闭编辑器不会带走它。保存注册方法返回的 `IDisposable`，最后一个模型关闭时释放。
+- **编辑区已经关掉，后台又多出一个编辑器。** 下载不能取消，关闭之后它仍会完成。清理函数留下记号，`await` 回来先看记号再创建。
+- **第一次下载失败以后，点多少次重试都打不开。** 失败的 Promise 被缓存住了。在 `catch` 里清空缓存，再把错误抛出去。
+- **编辑区关掉以后，模型数量只增不减。** 视图不会替你释放外部传入的模型。在控制台用 `monaco.editor.getModels().length` 能看到它一直在涨，关闭时逐个 `dispose`。
+- **看过一次差异对比，补全框就再也不出来。** 同一页的编辑器共用一部分内部服务，后创建的先销毁，会让还在用的那个编辑器拿到已经释放的服务。差异视图建一次就留着，关闭对比时只 `setModel(null)`，和编辑视图一起销毁。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="已有参数是 600 元。用户输入 980 元，旧的 markers 仍为空，立刻点击保存。应发生什么？"
-  options={['就地校验 980 元并拒绝保存', '先更新已保存参数，等 markers 返回后再撤销', '把 980 元按上限截成 650 元并保存', '只检查 JSON 能解析，然后保存 980 元']}
+  question="两个标签页共用一个编辑器视图。用户在 A 文件改了三处，切到 B 再切回 A，光标跑到了开头，但撤销还能用。最可能漏了什么？"
+  options={['切换前没有 saveViewState，切回时没有 restoreViewState', '切换时把 A 的模型销毁，切回来又用草稿新建了一个', '没有为 A 和 B 各创建一个视图', '没有在切换时把 A 的全文交给 React']}
   answer={1}
-  explanation="保存入口进行同步语法与范围检查，所以 980 会被拒绝，600 仍是已保存基准。JSON 能解析只说明格式正确，范围还要用 Schema 检查。"
+  explanation="撤销历史在模型上，它还能用，说明模型没有换过。光标和滚动位置在视图上，换模型时会丢，要自己存、自己还。如果模型重建过，撤销历史也会一起消失。"
 />
 
 <Quiz
   type="single"
-  question="同一张页面上还有另一份 JSON 模型，它的 marker 更新了。为什么本课订阅者先对比 URI？"
-  options={['URI 用来强制重跑一次 JSON.parse', 'marker 变化事件可涉及其他模型，要筛出当前草稿', 'URI 和当前金额绑定，金额变化时必须重新注册语言', '只要文件都是 JSON，就可以合并显示两份诊断']}
-  answer={2}
-  explanation="事件携带变化涉及的 URI。按当前 URI 筛选可以避免把其他文档的错误带到草稿诊断区。文件语言相同也不代表文档相同。"
-/>
-
-<Quiz
-  type="single"
-  question="用户在 import() 完成前关闭编辑区。加载 Promise 随后成功，清理还应保证什么？"
-  options={['把下载好的模块从浏览器缓存删掉', '关掉整个页面的 worker 工厂', '跳过本次视图与模型创建', '在不可见的容器重建视图以提前预热']}
+  question="把 Monaco 从完整入口换成「核心 + 全部功能 + JSON」。用户第一次打开 JSON 编辑器时，会明显变快吗？"
+  options={['会，少下载了约 9 MB', '会，TypeScript 的 worker 不再下载', '不会，两种入口在这时下载的脚本差不多大', '不会，而且会变慢，因为多了一次请求']}
   answer={3}
-  explanation="清理给本次挂载写入退出标记，迟到的 Promise 继续运行时就跳过视图与模型创建。模块可留给下一次打开复用。"
+  explanation="完整入口多出来的语言和 worker 本来就按需下载，打开 JSON 时不会请求它们。换入口主要减少部署产物。想让用户感觉更快，要靠预加载和加载期间的文本框。"
+/>
+
+<Quiz
+  type="single"
+  question="保存期间编辑器设成了只读。这时 Agent 的修改到了，代码调用 view.executeEdits 写入，结果是什么？"
+  options={['抛出异常，提示编辑器只读', '写入成功，因为只读只限制键盘', '排队等到只读解除后写入', '内容没有变化，也没有报错']}
+  answer={4}
+  explanation="executeEdits 走视图，视图只读时直接返回。模型的 pushEditOperations 不受视图只读影响。写入之后内容没变又没有报错时，先查这一条。"
 />
 
 <Quiz
   type="multi"
-  question="JSON 编辑区成功加载后，应用能在关闭该视图时立即清理哪些由 mountEdit 创建的资源？"
-  options={['草稿模型', '当前编辑器实例', '由模块加载器缓存的 JavaScript 模块', '本次创建的内容和诊断订阅']}
-  answer={[1, 2, 4]}
-  explanation="编辑器实例、草稿模型和订阅由挂载过程创建，可以立即释放。已经下载和加载的 JavaScript 模块由浏览器管理，留给后续打开。"
+  question="检查一份 JSON 要等 worker 返回语法树。结果回来以后，写标记之前应该核对什么？"
+  options={['模型有没有被释放', '编辑器现在有没有焦点', '模型的版本号和发请求时是否一致', '标记的数量是否超过上限']}
+  answer={[1, 3]}
+  explanation="等待期间用户可能关闭了编辑区，也可能又改了字。前一种情况写入会报错，后一种会把波浪线画到错的位置。焦点和数量与结果是否过期无关。"
 />
 
 <Quiz
   type="single"
-  question="当前对比显示 600 元变成 650 元。保存 650 元后，在不继续改稿的情况下重新打开对比，应看到什么？"
-  options={['依然显示 600 元变成 650 元，因为对比应固定最初版本', '在原侧保留 600 元，并把草稿清空', '显示 650 元变成 600 元，让用户知道如何恢复', '两侧都是 650 元，没有差异']}
-  answer={4}
-  explanation="本节的基准是最近一次已保存参数。保存成功让 saved 前移到 650 元，草稿也仍为 650 元。若产品要查历史改动，需要另外存历史快照。"
+  question="服务端返回「晚数超过上限」，标在第 6 行。用户先在第 2 行插入一个空行，再把别的字段改对。这条错误应该怎样？"
+  options={['留在第 6 行，直到下次保存', '移到第 7 行，直到晚数被改过或重新提交', '立刻消失，因为内容和提交时不同了', '变成本地错误，由本地规则重新判断']}
+  answer={2}
+  explanation="错误说的是晚数的值，它还没改，错误就还成立，只是位置变了。内容一变就全部清掉，用户会忘记还有哪一处没改。本地规则不认识服务端的限制，没法替它判断。"
 />
 
 <Quiz
   type="single"
-  question="生产预览里编辑器能显示，但修改 JSON 后诊断始终没有更新。网络面板显示 json.worker 地址返回 404。先查什么？"
-  options={['核对 worker 产物和部署路径', '先改保存按钮的禁用条件', '把 Schema 的最大金额改成 980 元', '把 createEditor 换成 createDiffEditor']}
-  answer={1}
-  explanation="404 表明该请求没拿到 worker 脚本，先核对构建资产是否上传以及部署基路径。Schema 最大值只影响检查规则，改它无法修复请求地址。"
+  question="打开一份 3 MB 的工具返回值，每按一个键都要卡一下。关掉缩略图、折叠和括号着色之后还是一样。先查什么？"
+  options={['同步草稿的防抖时间是不是太短', '有没有打开大文件优化选项', '这份 JSON 是不是整个压在一行里', 'JSON worker 有没有启动']}
+  answer={3}
+  explanation="高亮按行切分，全文只有一行时，每次按键都要重新切分 3 MB。排好版再打开就好。大文件优化默认就开着，但 3 MB 没有到它的门槛。防抖影响的是停下来之后，不是每次按键。"
+/>
+
+<Quiz
+  type="single"
+  question="审批页写着「有未保存改动」，字段列表却显示没有变化。哪种操作会造成这个结果？"
+  options={['把金额从 600 改成 650 后保存', '把 JSON 重新排版，没有改任何值', '删掉了一个必填字段', '把数字 600 改成了字符串 "600"']}
+  answer={2}
+  explanation="前者比较文本，后者比较解析后的字段。重新排版只改了文本。把数字改成字符串是值变了，字段列表会显示 600 → &quot;600&quot;。"
 />
 
 ## 练习
 
-- 保存前拒绝超出制度上限的草稿并保留旧值
-- 合法草稿保存后成为新的已保存版本
-- 首次打开才加载编辑器且关闭后丢弃迟到的结果
-- JSON 编辑区同步草稿并只显示当前模型的错误诊断
-- 关闭 JSON 编辑区时释放视图模型与订阅
-- 差异视图只读对比已保存和草稿且关闭时释放两个模型
+- 保存时检查点下那一刻的内容：不合要求就拒绝并保留旧值，合格才成为新版本
+- 按字段列出改动，只改缩进不算改动，每个字段可以单独撤回
+- 打开编辑区才下载编辑器，关掉之后才下载完的不再创建，下载失败时先用普通文本框
+- 切换文件保留光标和撤销历史，关闭编辑区后视图和模型全部释放
+- 参数写错时在对应的行标出中文说明，改对就消失
+- 模板里输入 `{{` 时列出这个文件能用的上游产物，重新打开也不重复
+- 模板变量和正文颜色不同，上游没有的变量在对应的行标出来
+- 一键填入的内容按一次撤销就回到填入之前
+- 服务端返回的字段错误标在对应的行，跟着文字移动，改过那一处才消失
+- 在编辑器里按 Tab 走到下一个控件，内容不变
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.12" />
 
@@ -204,14 +495,20 @@ LESSON_TARGET="$target" pnpm exec vite preview --config dev/vite.config.ts --out
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.12" />
 
+选做，不判题：给字段列表里的每一处改动加上「只接受这一处」，保存时只提交接受的字段。
+
 ## 小结
 
-- React 保存草稿快照。Monaco 视图和模型跟随编辑区打开与关闭。
-- Worker 指出编辑中的问题，保存入口对点击时的文本校验。
-- Diff 的原始侧是上一份保存结果，修改侧是当前草稿。
+- 模型保存文本和撤销历史，视图保存光标和滚动，React 只留一份晚一点的草稿副本。谁创建，谁释放。
+- 精简入口减少部署产物，减不了打开 JSON 时的 1 MB。体验靠预加载和文本框退路。
+- 语言能力注册在全局：注册一次，按模型区分，用完注销。
+- 业务规则用字段路径指出问题，编辑器外壳换成行号。异步结果先核对版本号，服务端错误用装饰跟着文字走。
+- 程序改写内容用 `pushEditOperations`，并让它自成一步撤销。
 
 ## 延伸阅读
 
 - [Monaco 编辑器 API](https://microsoft.github.io/monaco-editor/typedoc/)
-- [Monaco 的 JSON 语言服务](https://microsoft.github.io/monaco-editor/typedoc/modules/languages_features_json_register.html)
-- [Ajv 编译与复用验证函数](https://ajv.js.org/guide/getting-started.html#basic-data-validation)
+- [Monaco 的 ESM 集成指南](https://github.com/microsoft/monaco-editor/blob/main/docs/integrate-esm.md)
+- [Monarch 语法与在线试写](https://microsoft.github.io/monaco-editor/monarch.html)
+- [JSON Pointer（RFC 6901）](https://datatracker.ietf.org/doc/html/rfc6901)
+- [React 的 useEffectEvent](https://react.dev/reference/react/useEffectEvent)

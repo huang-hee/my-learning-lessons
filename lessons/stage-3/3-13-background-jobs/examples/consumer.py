@@ -37,4 +37,6 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # psycopg 的异步连接在 Windows 上要用 SelectorEventLoop
+    factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    asyncio.run(main(), loop_factory=factory)

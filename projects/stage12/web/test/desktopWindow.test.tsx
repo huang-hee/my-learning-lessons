@@ -10,9 +10,9 @@ const original = { id: 'travel-default', name: '运营中心' };
 const sibling = { id: 'travel-sibling', name: '差旅复核' };
 const other = { id: 'trade-default', name: '运营中心' };
 const directory = {
-  defaultTenantId: 'legacy default',
+  defaultTenantId: 'legacy/default',
   tenants: [
-    { id: 'legacy default', name: '晴川商旅', canWrite: true },
+    { id: 'legacy/default', name: '晴川商旅', canWrite: true },
     { id: 'g7-demo', name: '海岬商贸', canWrite: true },
   ],
 };
@@ -202,7 +202,7 @@ it('桌面切换租户及同租户工作区后，回到原区仍能读回本机�
   expect(invoke).toHaveBeenCalledWith('desktop_request', {
     request: { path: '/v1/enterprise?workspaceId=trade-default', tenantId: 'g7-demo' },
   });
-  expect(invoke.mock.calls.some(([, { request }]) => request?.tenantId === 'legacy default')).toBe(
+  expect(invoke.mock.calls.some(([, { request }]) => request?.tenantId === 'legacy/default')).toBe(
     false,
   );
 });

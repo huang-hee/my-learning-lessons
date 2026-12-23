@@ -1,0 +1,226 @@
+{
+  "cases": [
+    {
+      "mistake": "返回了 404 页面正文，调用方看成了一份有效制度",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    if !response.status().is_success() {\n        return Err(FetchError::Http(response.status().as_u16()));\n    }\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["客户端最终收到非 2xx 的 HTTP 响应时返回对应的状态码"]
+    },
+    {
+      "mistake": "第二份请求迟迟不到，第一份也拿不到响应",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        tasks.spawn(async move {\n",
+          "replace": "        let fetching = async move {\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "            PolicyResult { url, result }\n        });\n",
+          "replace": "            PolicyResult { url, result }\n        };\n        let result = fetching.await;\n        tasks.spawn(async move { result });\n"
+        }
+      ],
+      "fails": [
+        "在任意响应返回前启动两份抓取，把结果与各自的地址配对，最后一份结束就返回",
+        "同时进行的请求不超过给定上限，一份结束就补上下一份，排队时也能停止"
+      ]
+    },
+    {
+      "mistake": "停止分支返回了，后台还能执行到结尾",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            _ = &mut stop => {\n                tasks.shutdown().await;\n                return Err(BatchError::Cancelled);\n            }",
+          "replace": "            _ = &mut stop => {\n                tasks.detach_all();\n                return Err(BatchError::Cancelled);\n            }"
+        }
+      ],
+      "fails": [
+        "只要还有抓取在进行，一收到停止信号就取消并等它们退出，再返回取消结果",
+        "停止信号的发送端关闭时返回取消结果，并关闭全部正在等响应的本地连接"
+      ]
+    },
+    {
+      "mistake": "控制方离开了，抓取批次还在等",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "_ = &mut stop =>",
+          "replace": "Ok(()) = &mut stop =>"
+        }
+      ],
+      "fails": ["停止信号的发送端关闭时返回取消结果，并关闭全部正在等响应的本地连接"]
+    },
+    {
+      "mistake": "加了信号量，同时在途的请求一份没少",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "let _slot = slots",
+          "replace": "let _ = slots"
+        }
+      ],
+      "fails": ["同时进行的请求不超过给定上限，一份结束就补上下一份，排队时也能停止"]
+    },
+    {
+      "mistake": "排队等名额时，停止信号没有反应",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        tasks.spawn(async move {\n            let _slot = slots.acquire_owned().await.expect(\"没有代码会关闭信号量\");\n",
+          "replace": "        let slot = slots.acquire_owned().await.expect(\"没有代码会关闭信号量\");\n        tasks.spawn(async move {\n            let _slot = slot;\n"
+        }
+      ],
+      "fails": ["同时进行的请求不超过给定上限，一份结束就补上下一份，排队时也能停止"]
+    },
+    {
+      "shortcut": "忽略传入的上限，全部一起发",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let slots = Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS)));\n",
+          "replace": "    let _ = limit;\n    let slots = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));\n"
+        }
+      ],
+      "fails": ["同时进行的请求不超过给定上限，一份结束就补上下一份，排队时也能停止"]
+    },
+    {
+      "shortcut": "分批抓取，一批全部结束才开始下一批",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let mut tasks = JoinSet::new();\n    for url in urls {\n",
+          "replace": "    let mut tasks = JoinSet::new();\n    let mut waiting = urls;\n    let mut early = Vec::new();\n    while waiting.len() > limit.get() {\n        let rest = waiting.split_off(limit.get());\n        let mut wave = JoinSet::new();\n        for url in std::mem::replace(&mut waiting, rest) {\n            let client = client.clone();\n            wave.spawn(async move {\n                let result = fetch_policy(&client, &url).await;\n                PolicyResult { url, result }\n            });\n        }\n        while !wave.is_empty() {\n            tokio::select! {\n                _ = &mut stop => {\n                    wave.shutdown().await;\n                    return Err(BatchError::Cancelled);\n                }\n                Some(joined) = wave.join_next() => early.push(joined.expect(\"任务没有 panic\")),\n            }\n        }\n    }\n    for url in waiting {\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    let mut results = Vec::new();\n",
+          "replace": "    let mut results = early;\n"
+        }
+      ],
+      "fails": ["同时进行的请求不超过给定上限，一份结束就补上下一份，排队时也能停止"]
+    },
+    {
+      "shortcut": "发出取消就返回，不等任务退出",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            _ = &mut stop => {\n                tasks.shutdown().await;\n                return Err(BatchError::Cancelled);\n            }",
+          "replace": "            _ = &mut stop => {\n                tasks.abort_all();\n                return Err(BatchError::Cancelled);\n            }"
+        }
+      ],
+      "fails": ["只要还有抓取在进行，一收到停止信号就取消并等它们退出，再返回取消结果"]
+    },
+    {
+      "shortcut": "把 404 和正文读取失败都当成空正文",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    if !response.status().is_success() {\n        return Err(FetchError::Http(response.status().as_u16()));\n    }\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "response.text().await.map_err(|_| FetchError::Transport)",
+          "replace": "Ok(response.text().await.unwrap_or_default())"
+        }
+      ],
+      "fails": [
+        "客户端最终收到非 2xx 的 HTTP 响应时返回对应的状态码",
+        "服务端提前断开且正文未读完时返回传输错误"
+      ]
+    },
+    {
+      "shortcut": "重复的地址只抓一次",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let mut tasks = JoinSet::new();\n    for url in urls {\n",
+          "replace": "    let mut tasks = JoinSet::new();\n    let mut seen = std::collections::HashSet::new();\n    for url in urls {\n        if !seen.insert(url.clone()) {\n            continue;\n        }\n"
+        }
+      ],
+      "fails": ["在同一批次收集成功和失败结果，保留重复地址对应的每一项"]
+    },
+    {
+      "shortcut": "每隔 5 毫秒查看一次任务和停止信号",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    while !tasks.is_empty() {\n        tokio::select! {\n            _ = &mut stop => {\n                tasks.shutdown().await;\n                return Err(BatchError::Cancelled);\n            }\n            joined = tasks.join_next() => match joined {\n                Some(Ok(result)) => results.push(result),\n                Some(Err(_)) => {\n                    tasks.shutdown().await;\n                    return Err(BatchError::TaskFailed);\n                }\n                None => break,\n            },\n        }\n    }\n",
+          "replace": "    loop {\n        while let Some(joined) = tasks.try_join_next() {\n            results.push(joined.map_err(|_| BatchError::TaskFailed)?);\n        }\n        if tasks.is_empty() {\n            break;\n        }\n        if stop.try_recv() != Err(oneshot::error::TryRecvError::Empty) {\n            tasks.shutdown().await;\n            return Err(BatchError::Cancelled);\n        }\n        tokio::time::sleep(std::time::Duration::from_millis(5)).await;\n    }\n"
+        }
+      ],
+      "fails": [
+        "在任意响应返回前启动两份抓取，把结果与各自的地址配对，最后一份结束就返回",
+        "只要还有抓取在进行，一收到停止信号就取消并等它们退出，再返回取消结果"
+      ]
+    },
+    {
+      "shortcut": "用 select! 等任务，停止信号靠每 1 毫秒查看一次",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    while !tasks.is_empty() {\n        tokio::select! {\n            _ = &mut stop => {\n                tasks.shutdown().await;\n                return Err(BatchError::Cancelled);\n            }\n            joined = tasks.join_next() => match joined {\n                Some(Ok(result)) => results.push(result),\n                Some(Err(_)) => {\n                    tasks.shutdown().await;\n                    return Err(BatchError::TaskFailed);\n                }\n                None => break,\n            },\n        }\n    }\n",
+          "replace": "    while !tasks.is_empty() {\n        tokio::select! {\n            Some(joined) = tasks.join_next() => {\n                results.push(joined.map_err(|_| BatchError::TaskFailed)?);\n            }\n            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {\n                if stop.try_recv() != Err(oneshot::error::TryRecvError::Empty) {\n                    tasks.shutdown().await;\n                    return Err(BatchError::Cancelled);\n                }\n            }\n        }\n    }\n"
+        }
+      ],
+      "fails": ["只要还有抓取在进行，一收到停止信号就取消并等它们退出，再返回取消结果"]
+    },
+    {
+      "shortcut": "在循环里不停地查看任务和停止信号",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    while !tasks.is_empty() {\n        tokio::select! {\n            _ = &mut stop => {\n                tasks.shutdown().await;\n                return Err(BatchError::Cancelled);\n            }\n            joined = tasks.join_next() => match joined {\n                Some(Ok(result)) => results.push(result),\n                Some(Err(_)) => {\n                    tasks.shutdown().await;\n                    return Err(BatchError::TaskFailed);\n                }\n                None => break,\n            },\n        }\n    }\n",
+          "replace": "    loop {\n        while let Some(joined) = tasks.try_join_next() {\n            results.push(joined.map_err(|_| BatchError::TaskFailed)?);\n        }\n        if tasks.is_empty() {\n            break;\n        }\n        if stop.try_recv() != Err(oneshot::error::TryRecvError::Empty) {\n            tasks.shutdown().await;\n            return Err(BatchError::Cancelled);\n        }\n        tokio::task::yield_now().await;\n    }\n"
+        }
+      ],
+      "fails": [
+        "在任意响应返回前启动两份抓取，把结果与各自的地址配对，最后一份结束就返回",
+        "只要还有抓取在进行，一收到停止信号就取消并等它们退出，再返回取消结果"
+      ]
+    },
+    {
+      "shortcut": "发出取消后用 sleep 等一会儿，就当任务退出了",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "                tasks.shutdown().await;\n                return Err(BatchError::Cancelled);\n",
+          "replace": "                tasks.abort_all();\n                tokio::time::sleep(std::time::Duration::from_millis(20)).await;\n                return Err(BatchError::Cancelled);\n"
+        }
+      ],
+      "fails": ["只要还有抓取在进行，一收到停止信号就取消并等它们退出，再返回取消结果"]
+    },
+    {
+      "shortcut": "上限最多只按 3 算",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "limit.get().min(Semaphore::MAX_PERMITS)",
+          "replace": "limit.get().min(3)"
+        }
+      ],
+      "fails": ["同时进行的请求不超过给定上限，一份结束就补上下一份，排队时也能停止"]
+    },
+    {
+      "shortcut": "拿到响应头就归还名额",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            let _slot = slots",
+          "replace": "            let slot = slots"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "            let result = fetch_policy(&client, &url).await;\n",
+          "replace": "            let result = async {\n                let response = client\n                    .get(&url)\n                    .send()\n                    .await\n                    .map_err(|_| FetchError::Transport)?;\n                drop(slot);\n                if !response.status().is_success() {\n                    return Err(FetchError::Http(response.status().as_u16()));\n                }\n                response.text().await.map_err(|_| FetchError::Transport)\n            }\n            .await;\n"
+        }
+      ],
+      "fails": ["同时进行的请求不超过给定上限，一份结束就补上下一份，排队时也能停止"]
+    }
+  ]
+}

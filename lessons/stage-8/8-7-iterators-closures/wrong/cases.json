@@ -1,0 +1,295 @@
+{
+  "cases": [
+    {
+      "mistake": "出现一条坏金额后，程序直接退出",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let amount = fields.next()?.parse::<u32>().ok()?;",
+          "replace": "    let amount = fields.next()?.parse::<u32>().unwrap();"
+        }
+      ],
+      "fails": ["跳过非 WARN、字段数不符或金额无效的行"]
+    },
+    {
+      "mistake": "财务库的 900 元也被加了进来",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    move |candidate| candidate == scope",
+          "replace": "    move |candidate| candidate.rsplit('@').next() == scope.rsplit('@').next()"
+        }
+      ],
+      "fails": ["每个闭包记住自己的完整制度身份，可反复匹配", "按原顺序产出目标制度的有效告警金额"]
+    },
+    {
+      "mistake": "「开始统计」打印前，七行已经全读完",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })\n    .collect::<Vec<_>>()\n    .into_iter()"
+        }
+      ],
+      "fails": [
+        "创建管道时不读行，每次取值只读到下一条匹配",
+        "达到上限立即停读，上限为零时完全不读"
+      ]
+    },
+    {
+      "mistake": "输入里明明有告警，结果却是零条",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    lines.take(2).filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })"
+        }
+      ],
+      "fails": ["按原顺序产出目标制度的有效告警金额", "创建管道时不读行，每次取值只读到下一条匹配"]
+    },
+    {
+      "mistake": "返回匹配器时报 E0373",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    move |candidate| candidate == scope",
+          "replace": "    |candidate| candidate == scope"
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "手写的 next 遇到一条普通日志，后面的告警全没了",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    Amounts {\n        lines,\n        matches_scope,\n    }\n}\n\nstruct Amounts<I, F> {\n    lines: I,\n    matches_scope: F,\n}\n\nimpl<'a, I: Iterator<Item = &'a str>, F: Fn(&str) -> bool> Iterator for Amounts<I, F> {\n    type Item = u32;\n\n    fn next(&mut self) -> Option<u32> {\n        let warning = parse_warning(self.lines.next()?)?;\n        (self.matches_scope)(warning.scope).then_some(warning.amount)\n    }"
+        }
+      ],
+      "fails": ["按原顺序产出目标制度的有效告警金额", "创建管道时不读行，每次取值只读到下一条匹配"]
+    },
+    {
+      "shortcut": "创建时不读，第一次取值却把日志全部读完",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    std::iter::once_with(move || {\n        lines\n            .filter_map(|line| {\n                let warning = parse_warning(line)?;\n                matches_scope(warning.scope).then_some(warning.amount)\n            })\n            .collect::<Vec<_>>()\n    })\n    .flatten()"
+        }
+      ],
+      "fails": [
+        "创建管道时不读行，每次取值只读到下一条匹配",
+        "达到上限立即停读，上限为零时完全不读"
+      ]
+    },
+    {
+      "shortcut": "收进 Vec 再用下标循环找，不用迭代器",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    let lines: Vec<&str> = lines.collect();\n    let mut found = Vec::new();\n    let mut index = 0;\n    while index < lines.len() {\n        if let Some(warning) = parse_warning(lines[index]) {\n            if matches_scope(warning.scope) {\n                found.push(warning.amount);\n            }\n        }\n        index += 1;\n    }\n    found.into_iter()"
+        }
+      ],
+      "fails": [
+        "创建管道时不读行，每次取值只读到下一条匹配",
+        "达到上限立即停读，上限为零时完全不读"
+      ]
+    },
+    {
+      "shortcut": "每次往缓冲里预读两行",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    let mut lines = lines;\n    let mut buffer = std::collections::VecDeque::new();\n    std::iter::from_fn(move || {\n        loop {\n            if buffer.is_empty() {\n                buffer.extend(lines.by_ref().take(2));\n            }\n            let Some(warning) = parse_warning(buffer.pop_front()?) else {\n                continue;\n            };\n            if matches_scope(warning.scope) {\n                return Some(warning.amount);\n            }\n        }\n    })"
+        }
+      ],
+      "fails": [
+        "创建管道时不读行，每次取值只读到下一条匹配",
+        "达到上限立即停读，上限为零时完全不读"
+      ]
+    },
+    {
+      "shortcut": "先收齐全部金额，再截取前几笔",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    amounts\n        .take(limit)\n        .fold(Stats::default(), |mut stats, amount| {\n            stats.count += 1;\n            stats.total += u64::from(amount);\n            stats\n        })",
+          "replace": "    let mut amounts: Vec<u32> = amounts.collect();\n    amounts.truncate(limit);\n    Stats {\n        count: amounts.len(),\n        total: amounts.into_iter().map(u64::from).sum(),\n    }"
+        }
+      ],
+      "fails": ["达到上限立即停读，上限为零时完全不读"]
+    },
+    {
+      "shortcut": "到了上限还多取一笔才停",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    amounts\n        .take(limit)\n        .fold(Stats::default(), |mut stats, amount| {\n            stats.count += 1;\n            stats.total += u64::from(amount);\n            stats\n        })",
+          "replace": "    let mut stats = Stats::default();\n    for amount in amounts {\n        if stats.count == limit {\n            break;\n        }\n        stats.count += 1;\n        stats.total += u64::from(amount);\n    }\n    stats"
+        }
+      ],
+      "fails": ["达到上限立即停读，上限为零时完全不读"]
+    },
+    {
+      "shortcut": "条数直接填上限，不管实际有几条",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            stats.count += 1;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "            stats\n        })",
+          "replace": "            stats.count = limit;\n            stats\n        })"
+        }
+      ],
+      "fails": ["返回实际告警条数和金额总和，空输入为零"]
+    },
+    {
+      "shortcut": "先用 u32 累加，溢出后绕回去",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "stats.total += u64::from(amount);",
+          "replace": "stats.total = u64::from((stats.total as u32).wrapping_add(amount));"
+        }
+      ],
+      "fails": ["返回实际告警条数和金额总和，空输入为零"]
+    },
+    {
+      "shortcut": "写死示例里的差旅制度",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    move |candidate| candidate == scope",
+          "replace": "    drop(scope);\n    |candidate| candidate == \"travel/expense-policy@2\""
+        }
+      ],
+      "fails": ["每个闭包记住自己的完整制度身份，可反复匹配"]
+    },
+    {
+      "shortcut": "忽略大小写比较身份",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    move |candidate| candidate == scope",
+          "replace": "    move |candidate| candidate.eq_ignore_ascii_case(&scope)"
+        }
+      ],
+      "fails": ["每个闭包记住自己的完整制度身份，可反复匹配"]
+    },
+    {
+      "shortcut": "每次匹配都复制一份身份",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    move |candidate| candidate == scope",
+          "replace": "    move |candidate| candidate == scope.clone()"
+        }
+      ],
+      "fails": ["闭包和管道都直接用传入的制度身份，不复制文本"]
+    },
+    {
+      "shortcut": "不用闭包持有身份，把文本 leak 成永久内存",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    move |candidate| candidate == scope",
+          "replace": "    let scope: &'static str = scope.leak();\n    move |candidate| candidate == scope"
+        }
+      ],
+      "fails": ["闭包和管道都直接用传入的制度身份，不复制文本"]
+    },
+    {
+      "shortcut": "管道里每读一行就复制一份身份",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let matches_scope = scope_matcher(scope);\n\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        scope_matcher(scope.clone())(warning.scope).then_some(warning.amount)\n    })"
+        }
+      ],
+      "fails": ["闭包和管道都直接用传入的制度身份，不复制文本"]
+    },
+    {
+      "shortcut": "管道里把身份 leak 成永久内存，再直接比较",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let matches_scope = scope_matcher(scope);\n",
+          "replace": "    let scope: &str = scope.leak();\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        (warning.scope == scope).then_some(warning.amount)\n    })"
+        }
+      ],
+      "fails": ["闭包和管道都直接用传入的制度身份，不复制文本"]
+    },
+    {
+      "shortcut": "每一行都先复制成 String 再解析",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    lines.filter_map(move |line| {\n        let warning = parse_warning(line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })",
+          "replace": "    lines.map(str::to_owned).filter_map(move |line| {\n        let warning = parse_warning(&line)?;\n        matches_scope(warning.scope).then_some(warning.amount)\n    })"
+        }
+      ],
+      "fails": ["闭包和管道都直接用传入的制度身份，不复制文本"]
+    },
+    {
+      "shortcut": "坏金额当成 0 元，不跳过",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let amount = fields.next()?.parse::<u32>().ok()?;",
+          "replace": "    let amount = fields.next()?.parse::<u32>().unwrap_or(0);"
+        }
+      ],
+      "fails": ["跳过非 WARN、字段数不符或金额无效的行", "按原顺序产出目标制度的有效告警金额"]
+    },
+    {
+      "shortcut": "按小数解析金额再取整",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let amount = fields.next()?.parse::<u32>().ok()?;",
+          "replace": "    let amount = fields.next()?.parse::<f64>().ok()?;\n    if !(0.0..=4_294_967_295.0).contains(&amount) {\n        return None;\n    }\n    let amount = amount as u32;"
+        }
+      ],
+      "fails": ["跳过非 WARN、字段数不符或金额无效的行"]
+    },
+    {
+      "shortcut": "身份复制一份再 leak，不借用传入的行",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let scope = fields.next()?;",
+          "replace": "    let scope: &str = fields.next()?.to_owned().leak();"
+        }
+      ],
+      "fails": ["从有效 WARN 行读出制度身份与金额"]
+    },
+    {
+      "shortcut": "写死示例的统计结果",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    amounts\n        .take(limit)\n        .fold(Stats::default(), |mut stats, amount| {\n            stats.count += 1;\n            stats.total += u64::from(amount);\n            stats\n        })",
+          "replace": "    let _ = (amounts, limit);\n    Stats {\n        count: 2,\n        total: 1400,\n    }"
+        }
+      ],
+      "fails": ["返回实际告警条数和金额总和，空输入为零", "达到上限立即停读，上限为零时完全不读"]
+    }
+  ]
+}

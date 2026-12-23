@@ -1,172 +1,105 @@
-use std::{
-    collections::HashMap,
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fs, process};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
+use crate::system::Disk;
 
+// region draft
+/// 页面交来的报告。字段都可能是任何内容，先 checked 再用。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReportDraft {
     pub title: String,
     pub body: String,
+    /// 依据，例如「差旅与报销 · 第 2 版」。
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
+// endregion draft
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+// region report
+/// 存在磁盘上的报告，一份一个 JSON 文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Report {
     pub id: String,
     pub title: String,
     pub body: String,
+    /// 保存时间，毫秒。早期的文件没有这两项，读成 0 和空列表。
+    #[serde(default)]
+    pub saved_at: u64,
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Notice {
-    Submitted,
-    Unavailable,
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Saved {
+    pub reports: Vec<Report>,
+    /// 读不出来、已经挪到一边的文件有几个。
+    pub damaged: usize,
+}
+// endregion report
+
+pub struct ReportStore {
+    folder: PathBuf,
+    disk: Arc<dyn Disk>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct Receipt {
-    pub report: Report,
-    pub notice: Notice,
-}
-
-pub trait Notifier {
-    fn report_saved(&self) -> Notice;
-}
-
-pub struct FileStore {
-    root: PathBuf,
-}
-
-impl FileStore {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
+impl ReportStore {
+    pub fn new(folder: PathBuf, disk: Arc<dyn Disk>) -> Self {
+        Self { folder, disk }
     }
 
-    // #region publish
-    fn save(&self, report: &Report) -> Result<(), Error> {
-        fs::create_dir_all(&self.root).map_err(|_| Error::Storage)?;
-        let destination = self.root.join(format!("{}.json", report.id));
-        let staging = self.root.join(format!("{}.tmp", report.id));
-        let bytes = serde_json::to_vec(report).map_err(|_| Error::Storage)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)
-            .map_err(|_| Error::Storage)?;
-
-        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
-        drop(file);
-        let result = result.and_then(|()| fs::hard_link(&staging, &destination));
-        let _ = fs::remove_file(staging);
-        result.map_err(|_| Error::Storage)
-    }
-    // #endregion publish
-
-    pub fn list(&self) -> Result<Vec<Report>, Error> {
-        let entries = match fs::read_dir(&self.root) {
+    // region list
+    /// 按保存先后列出报告。坏文件改名留着，不影响其他报告。
+    pub fn list(&self) -> io::Result<Saved> {
+        let entries = match fs::read_dir(&self.folder) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Err(Error::Storage),
+            // 还没有保存过
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Saved::default()),
+            Err(error) => return Err(error),
         };
-        let mut reports = Vec::new();
+        let mut saved = Saved::default();
         for entry in entries {
-            let entry = entry.map_err(|_| Error::Storage)?;
-            if !entry.file_type().map_err(|_| Error::Storage)?.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-                let bytes = fs::read(&path).map_err(|_| Error::Storage)?;
-                reports.push(serde_json::from_slice::<Report>(&bytes).map_err(|_| Error::Storage)?);
+            let path = entry?.path();
+            match path.extension().and_then(|extension| extension.to_str()) {
+                Some("json") => {
+                    let bytes = self.disk.read(&path)?;
+                    match serde_json::from_slice(&bytes) {
+                        Ok(report) => saved.reports.push(report),
+                        Err(_) => {
+                            // 改名失败也不要紧，下次打开还会再试
+                            let _ = fs::rename(&path, path.with_extension("damaged"));
+                            saved.damaged += 1;
+                        }
+                    }
+                }
+                Some("damaged") => saved.damaged += 1,
+                // 没写完的 .tmp 和其他文件
+                _ => {}
             }
         }
-        reports.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(reports)
+        saved.reports.sort_by(|one, other| one.id.cmp(&other.id));
+        Ok(saved)
     }
+    // endregion list
 }
 
-pub struct Desktop<N> {
-    store: FileStore,
-    #[allow(dead_code)]
-    notify: N,
-    pending: HashMap<String, ReportDraft>,
-}
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-fn report_id() -> String {
-    let elapsed = SystemTime::now()
+/// 现在的时间，毫秒。
+pub fn now() -> u64 {
+    let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!(
-        "{:032x}-{:08x}-{:016x}",
-        elapsed.as_nanos(),
-        std::process::id(),
-        seq
-    )
+    since.as_millis() as u64
 }
 
-impl<N: Notifier> Desktop<N> {
-    pub fn new(store: FileStore, notify: N) -> Self {
-        Self {
-            store,
-            notify,
-            pending: HashMap::new(),
-        }
-    }
-
-    pub fn reports(&self) -> Result<Vec<Report>, Error> {
-        self.store.list()
-    }
-
-    pub fn prepare(&mut self, action: &str, draft: ReportDraft) -> Result<String, Error> {
-        if action != "save_report" {
-            return Err(Error::UnsupportedAction);
-        }
-        let title = draft.title.trim();
-        let body = draft.body.trim();
-        if !(1..=100).contains(&title.chars().count())
-            || !(1..=2000).contains(&body.chars().count())
-        {
-            return Err(Error::InvalidReport);
-        }
-        let id = report_id();
-        self.pending.insert(
-            id.clone(),
-            ReportDraft {
-                title: title.into(),
-                body: body.into(),
-            },
-        );
-        Ok(id)
-    }
-
-    pub fn reject(&mut self, id: &str) -> Result<(), Error> {
-        self.pending.remove(id).ok_or(Error::UnknownApproval)?;
-        Ok(())
-    }
-
-    // #region confirm
-    pub fn confirm(&mut self, id: &str) -> Result<Receipt, Error> {
-        let draft = self.pending.get(id).ok_or(Error::UnknownApproval)?;
-        let report = Report {
-            id: id.into(),
-            title: draft.title.clone(),
-            body: draft.body.clone(),
-        };
-        self.store.save(&report)?;
-        self.pending.remove(id);
-        let notice = Notice::Unavailable;
-        Ok(Receipt { report, notice })
-    }
-    // #endregion confirm
+/// 时间在前，文件名排序就是保存的先后；后面两段防止同一毫秒重名。
+pub fn new_id(saved_at: u64) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{saved_at:013}-{:08x}-{number:04x}", process::id())
 }

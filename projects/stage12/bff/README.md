@@ -45,17 +45,38 @@ node projects/stage12/bff/src/main.ts
 
 创建运行时通过 `Idempotency-Key` 标识当前提交。在同一租户和主体下，使用同一会话、输入和键重试，会返回已有运行的当前状态。上游请求超时后，继续使用原键和原输入来确认本次是否已创建。BFF 会把首次提交参数和上游会话映射保存到 SQLite，供进程重启后恢复。
 
+客户端刷新页面后可能已经没有原键。BFF 每 2 秒检查一次结果待确认的创建，用保存的原键重放，失败后退避，间隔最长 60 秒。找回的运行出现在会话的运行列表里，并照常通知会话订阅者。期间用新键提交时先确认上一笔：已创建则返回 `409`，`details` 为 `{ reason: "run_recovered", runId }`；上游明确拒绝过则受理这一次；仍不能确认则返回可重试的 `409`，`details.reason` 为 `run_creation_pending`。
+
+### 实时连接的有效期
+
+Edge 把 JWT 的 `exp` 放在上下文的 `credentialExpiresAt`。票据和用它建立的 WebSocket 都不会活过这个时间，到时 BFF 以 `4401` 关闭连接，之后换票返回 `401`。凭据没有过期时间时，连接最长保留 15 分钟，重新换票会再次经过 Edge 的鉴权。每个用户最多 32 条连接和 64 张未使用的票据，每个租户最多 256 条和 2048 张，超出返回可重试的 `429 rate_limited`。
+
+### 数量上限
+
+| 资源 | 上限 |
+| --- | --- |
+| 一个用户在一个租户内的工作区 | 20 |
+| 一个工作区的会话 | 500 |
+| 一个会话的运行 | 100 |
+| 一个工作区的 Agent 项目 | 50 |
+| 一个项目的版本 | 100 |
+| 一个用户未完成的工单任务 | 32 |
+| 一个工作区的工单任务 | 500 |
+
+达到上限返回 `409 invalid_request`，`details` 为 `{ reason: "quota_exceeded", resource, limit }`。工单执行队列另有按工作区、用户和租户的限额，见 [Go 执行器](../task-runner/README.md#配额与公平性)。
+
 `GET /v1/runs/:runId/events?after=0` 每次返回最多 200 条事件，按上游 `seq` 排序。取下一页时，把最后一条事件的 `seq` 放入 `after`。回读过的事件保存到 SQLite，方便下次补读。
 
 ## 个人工作区与 Agent 项目
 
 工作台右上角的「切换空间」先向 [Rust Edge](../../edge-gateway/rust/README.md) 请求 `GET /v1/tenants`。前端按租户分别携带 `X-Stage12-Tenant` 读取 `GET /v1/workspaces`。默认租户不可读时，前端显式指定目录里第一个可读租户。BFF 只使用 Edge 校验后的租户与主体，两个账号即使选中同名工作区，也读不到对方的数据。
 
-在当前租户中提交 `POST /v1/workspaces` 和 `{ "name": "差旅复核" }` 创建个人工作区。同一租户、同一账号下重名返回 `409`。初次打开旧库时，BFF 在事务中替换原有的工作区唯一约束，保留工作区编号和名称，再校验外键。会话和已有运行仍指向原工作区。升级前应备份 SQLite 文件。
+在当前租户中提交 `POST /v1/workspaces` 和 `{ "name": "差旅复核" }` 创建个人工作区。名称去掉首尾空白后不能含控制字符（换行、制表符等）、零宽字符和文字方向控制符，否则返回 `400 invalid_request`，因此用零宽连字符拼成的组合表情也不能用。同一租户、同一账号下重名返回 `409`。初次打开旧库时，BFF 在事务中替换原有的工作区唯一约束，保留工作区编号和名称，再校验外键。会话和已有运行仍指向原工作区。升级前应停止 BFF 并备份 SQLite 文件。升级后的库不能直接交给旧版 BFF：旧版依赖已被替换的唯一约束，新用户建默认工作区时会报错。要退回旧版，先恢复升级前的备份，升级后写入的数据不在其中。
 
 | 入口 | 请求参数 | 结果 |
 | --- | --- | --- |
-| `GET /v1/agent-projects` | 查询参数 `workspaceId` | 该区项目的草稿、版本、发布历史与写权限 |
+| `GET /v1/agent-projects` | 查询参数 `workspaceId` | 该区项目的草稿、生效版本与写权限 |
+| `GET /v1/agent-projects` | 查询参数 `workspaceId`、`projectId` | 一个项目的草稿、全部版本和最近 100 条发布记录 |
 | `POST /v1/agent-projects` | `workspaceId`、`name`、`instructions`、`tools` | 创建未发布项目 |
 | `POST /v1/agent-projects/:id/draft` | `revision`、`instructions`、`tools` | 替换草稿，保留已发布版本 |
 | `POST /v1/agent-projects/:id/publish` | `revision` | 冻结草稿并启用新版本 |
@@ -93,9 +114,9 @@ BFF 校验 Edge 请求上下文、权限与工作区归属，再向 Python 发�
 | `POST /v1/tasks`、`POST /v1/tasks/:runId/cancel`、`POST /v1/tasks/:runId/retry` | `runs:write` |
 | `POST /v1/tasks/:runId/decision` | `approvals:write` |
 
-创建请求提交归属工作区、标题、说明、场景和 `Idempotency-Key`。SQLite 先保存创建意向，重复提交或重启时复用同一个 Agent 内部幂等键。Agent 实际运行产生的 `runId` 是工单任务的查询入口。审批只提交决定，BFF 验证待审工具及授权结果与原工单计划一致，之后由后台按 `runId` 幂等创建 Go 任务。
+创建请求提交归属工作区、标题、说明、场景和 `Idempotency-Key`。SQLite 先保存创建意向，重复提交或重启时复用同一个 Agent 内部幂等键。Agent 实际运行产生的 `runId` 是工单任务的查询入口。审批只提交决定，BFF 验证待审工具及授权结果与原工单计划一致，之后由后台按 `runId` 幂等创建 Go 任务。Go 的队列已满时保留这次派发并退避重试，任务提示写明满的是工作区、用户、租户还是全部租户。首次派发后一直没有收到结果时，7 天内按原 `runId` 重放。超过 7 天只向 Go 查询这项任务，查不到就标记失败，不再创建。这个期限与 Go 保留防重记录的时间相同。
 
-BFF 后台同步计划和执行状态，续办已保存的审批、派发、取消和重新执行请求。Go 管理执行、尝试和示例工单。只有死信的当前执行可以重新执行，调用时携带其 `executionId` 和新的 `Idempotency-Key`，历史执行继续保留。
+BFF 后台同步计划和执行状态，续办已保存的审批、派发、取消和重新执行请求。Go 管理执行、尝试和示例工单。只有死信的当前执行可以重新执行，调用时携带其 `executionId` 和新的 `Idempotency-Key`，历史执行继续保留。Go 按容量清理过的任务不能再重新执行，返回 `409`，需要新建工单计划。
 
 任务详情提供当前状态及各轮执行。事件接口使用独立游标增量读取，BFF 计划与审批事件排在 Go 执行历史之前。最初请求的有效 `traceparent` 中的 trace ID 会一直保留，供 Agent 运行、Go 任务、每轮执行和事件串联。
 

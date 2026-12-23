@@ -93,8 +93,8 @@ class RunEvents:
 
 def terminal_event(outcome: RunOutcome) -> tuple[EventType, dict[str, object]]:
     match outcome:
-        case Completed(output=output):
-            return "run.completed", {"output": output}
+        case Completed(output=output, truncated=truncated):
+            return "run.completed", {"output": output} | ({"truncated": True} if truncated else {})
         case Failed(error=error):
             return "run.failed", {"error": run_error_json(error)}
         case Cancelled():

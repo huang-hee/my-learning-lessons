@@ -5,7 +5,7 @@ from pydantic import Field
 from agent_core.clock import now
 from agent_core.ids import new_id
 from agent_core.store.notes import Note, insert_note
-from agent_core.tools.base import Tool, ToolArguments, ToolContext
+from agent_core.tools.base import Tool, ToolArguments, ToolContext, ToolOutput
 
 
 class SaveNoteArguments(ToolArguments):
@@ -22,17 +22,13 @@ class SaveNote(Tool[SaveNoteArguments]):
     needs_approval = True
     arguments = SaveNoteArguments
 
-    async def run(self, args: SaveNoteArguments, context: ToolContext) -> dict[str, object]:
-        note_id = new_id("note")
-        insert_note(
-            context.db,
-            Note(
-                id=note_id,
-                owner=context.owner,
-                run_id=context.run_id,
-                title=args.title,
-                content=args.content,
-                created_at=now(),
-            ),
+    async def run(self, args: SaveNoteArguments, context: ToolContext) -> ToolOutput:
+        note = Note(
+            id=new_id("note"),
+            owner=context.owner,
+            run_id=context.run_id,
+            title=args.title,
+            content=args.content,
+            created_at=now(),
         )
-        return {"note_id": note_id}
+        return ToolOutput({"note_id": note.id}, persist=lambda db: insert_note(db, note))

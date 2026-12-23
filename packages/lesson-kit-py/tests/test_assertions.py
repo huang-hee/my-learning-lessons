@@ -16,6 +16,7 @@ from lesson_kit import (
     explain,
     import_target,
 )
+from lesson_kit._errors import JudgeFailure
 
 # 说明里的路径相对仓库根目录
 TOOLS = "packages/lesson-kit-py/tests/fixtures/learner/tools.py"
@@ -63,8 +64,11 @@ def test_call_within_reraises_learner_error(tools: ModuleType) -> None:
 
 
 def test_call_within_rejects_coroutine(tools: ModuleType) -> None:
-    with pytest.raises(LessonKitError, match="协程"):
+    with pytest.raises(JudgeFailure, match="你的 echo 写成了 async def"):
         call_within(lambda: tools.echo("a"), seconds=1)
+
+    with pytest.raises(LessonKitError, match="call_within 收到的函数返回了协程"):
+        _ = call_within(functools.partial(asyncio.sleep, 0), seconds=1)
 
 
 async def test_await_within_returns_value(tools: ModuleType) -> None:

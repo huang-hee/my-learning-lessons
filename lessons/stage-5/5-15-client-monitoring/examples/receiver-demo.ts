@@ -1,41 +1,46 @@
-import { randomUUID } from 'node:crypto';
+// 同一个接收端，真的走 HTTP：故障、重发、重复、同批里有一条不合格，各会怎样。
+//   node examples/receiver-demo.ts
 import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { createReceiver } from '../dev/receiver.ts';
-import { COLLECT, STATUS, type ReceiverStatus } from '../solution/src/events.ts';
+import type { Report } from '../solution/src/diagnostics/report.ts';
 
 const receiver = createReceiver();
-const server = createServer((req, res) => receiver(req, res, () => res.writeHead(404).end()));
-await new Promise<void>((resolve, reject) => {
-  server.once('error', reject).listen(0, '127.0.0.1', resolve);
+const server = createServer((request, response) => receiver(request, response, () => {}));
+await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+const post = async (path: string, body: unknown) => {
+  const response = await fetch(base + path, { method: 'POST', body: JSON.stringify(body) });
+  return `${response.status} ${await response.text()}`;
+};
+const report = (id: string, visitId: string, count: number, release = '2.4.0'): Report => ({
+  id,
+  at: Date.now(),
+  kind: 'error',
+  name: 'TypeError',
+  count,
+  rate: 1,
+  release,
+  route: '/runs/:runId',
+  visitId,
+  source: 'render',
+  error: {
+    type: 'TypeError',
+    frames: ['/assets/index-B1xK9vQ2.js:1:20344'],
+    fingerprint: '1f0c9a2e',
+  },
 });
-const address = server.address();
-if (!address || typeof address === 'string') throw new Error('没有回环地址');
-const base = `http://127.0.0.1:${address.port}`;
 
-// #region demo-http
-const post = (path: string, data: unknown) =>
-  fetch(base + path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
-  });
-
-try {
-  const report = { id: randomUUID(), kind: 'action', name: 'citation_opened' };
-  await post(STATUS, true);
-  const failed = await post(COLLECT, [report]);
-  console.log('故障开关启用后：', failed.status);
-
-  await post(STATUS, false);
-  const retried = await post(COLLECT, [report]);
-  const duplicate = await post(COLLECT, [report]);
-  console.log('恢复后重试、重复递送：', retried.status, duplicate.status);
-
-  const unsafe = await post(COLLECT, [{ ...report, excerpt: '样例引用正文' }]);
-  console.log('携带额外字段的事件：', unsafe.status);
-  const state = (await (await fetch(base + STATUS)).json()) as ReceiverStatus;
-  console.log('上报请求 / 失败开关拒绝 / 接收：', state.requests, state.rejected, state.accepted);
-} finally {
-  server.close();
-}
-// #endregion demo-http
+const first = report('e1', 'visit-a', 1);
+await post('/__monitor/status', true);
+console.log('接收端故障：    ', await post('/__monitor/events', [first]));
+await post('/__monitor/status', false);
+console.log('恢复后重发：    ', await post('/__monitor/events', [first]));
+console.log('同一批又来一次：', await post('/__monitor/events', [first]));
+const extra = { ...report('e2', 'visit-a', 1), question: '张伟住两晚' };
+const others = [report('e3', 'visit-a', 49), report('e4', 'visit-b', 1, '2.4.1')];
+console.log('一条多带字段：  ', await post('/__monitor/events', [extra, ...others]));
+const status = (await (await fetch(`${base}/__monitor/status`)).json()) as { issues: unknown[] };
+console.log('按指纹合并后：', status.issues);
+server.close();
