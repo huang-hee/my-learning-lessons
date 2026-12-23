@@ -14,7 +14,7 @@ import {
   type JavaCase,
   type JavaEvent,
 } from './java-output.ts';
-import { canRelaunch, judgeBudgetMs } from './java-relaunch.ts';
+import { canRelaunch, judgeBudgetMs, relaunchTimeoutMs } from './java-relaunch.ts';
 import { hasArgLineProperty, limitArgLine, MAVEN_LIMITS, testLimits } from './jvm-limits.ts';
 import {
   copyTree,
@@ -225,7 +225,11 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
     const repo = process.env.MLL_MAVEN_REPO?.trim();
     const packaging =
       args.options.has('--package') || (tests !== undefined && existsSync(join(tests, 'pom.xml')));
-    const maven = (extra: string[], env: NodeJS.ProcessEnv = {}): Promise<CommandResult> =>
+    const maven = (
+      extra: string[],
+      env: NodeJS.ProcessEnv = {},
+      timeoutMs?: number,
+    ): Promise<CommandResult> =>
       runCommand(
         [
           'mvn',
@@ -264,6 +268,7 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
             SERVER_ADDRESS: '127.0.0.1',
             ...env,
           },
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
         },
       );
 
@@ -324,10 +329,13 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
     }
 
     // 有用例让测试进程退出（System.exit、停不下来的死循环）：再起进程跑还没有结果的
-    let outOfTime = false;
+    let outOfTime: boolean;
     while (true) {
       const all = events();
       const { results, unfinished } = collectResults(all);
+      // 再起的进程到时间被这里结束了：正在跑的那条不是它让进程退出的，和后面的一样算没验证
+      outOfTime = result.killed;
+      if (outOfTime) break;
       if (unfinished !== undefined) record(eventsFile, crashed(unfinished, result.output));
       const left = cases.filter((item) => !results.has(item.key) && item.key !== unfinished);
       const classFailed = all.some((event) => event.type === 'class');
@@ -338,9 +346,9 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
       const finished = [...results.keys(), ...(unfinished === undefined ? [] : [unfinished])];
       for (const key of finished) record(eventsFile, { type: 'done', key });
       const before = finished.length;
-      result = await maven(['-o']);
+      result = await maven(['-o'], {}, relaunchTimeoutMs(spentMs, budgetMs));
       logs += result.output;
-      if (collectResults(events()).results.size <= before) break;
+      if (!result.killed && collectResults(events()).results.size <= before) break;
     }
     process.stdout.write(logs);
     stopRecording();

@@ -13,7 +13,7 @@ import {
   parseJavaCases,
   topLevelTypes,
 } from '../src/java-output.ts';
-import { canRelaunch, judgeBudgetMs } from '../src/java-relaunch.ts';
+import { canRelaunch, judgeBudgetMs, relaunchTimeoutMs } from '../src/java-relaunch.ts';
 import { looksLikeNetworkFailure } from '../src/judge-tools.ts';
 import { checkTool } from '../src/toolchain.ts';
 import { runJudgeScript } from './judge-fixture.ts';
@@ -1362,7 +1362,11 @@ describe.skipIf(process.platform === 'win32')('测试进程中途没有了', () 
       `printf '%s\\n' '${output}'`,
       'exit 1',
     ]);
-  const judgeWithScript = (script: string[]) => {
+  const judgeWithScript = (
+    script: string[],
+    options: string[] = [],
+    env: NodeJS.ProcessEnv = {},
+  ) => {
     const bin = mkdtempSync(join(tmpdir(), '假的 mvn-'));
     try {
       const lines = [
@@ -1376,8 +1380,8 @@ describe.skipIf(process.platform === 'win32')('测试进程中途没有了', () 
         'java.ts',
         { 'pom.xml': POM, 'src/main/java/lesson/App.java': 'package lesson;\nclass App {}\n' },
         { 'src/test/java/lesson/GradeTest.java': GRADE },
-        [],
-        { PATH: path },
+        options,
+        { PATH: path, ...env },
       ).report;
     } finally {
       rmSync(bin, { recursive: true, force: true });
@@ -1444,6 +1448,22 @@ describe.skipIf(process.platform === 'win32')('测试进程中途没有了', () 
         'Maven 的退出码是 1，测试进程的退出码是 134\nThe forked VM terminated without properly saying goodbye',
     });
   });
+
+  it('再起的进程到总限时还没跑完：结束它，没有结论的写明还没有验证', () => {
+    const { results } = judgeWithScript(
+      [
+        // 第一次给第一条留下结果就退出；再起的那一次开始了第二条，一直不结束
+        `if [ ! -s "$MLL_JUDGE_EVENTS" ]; then echo '{"type":"pass","key":"GradeTest#add"}' >> "$MLL_JUDGE_EVENTS"; exit 1; fi`,
+        `echo '{"type":"start","key":"GradeTest#greet"}' >> "$MLL_JUDGE_EVENTS"`,
+        'exec sleep 60',
+      ],
+      ['--case-timeout', '1'],
+      { LESSON_TIMEOUT_MS: '11500' },
+    );
+    expect(results[0]).toEqual({ name: 'add 返回两数之和', passed: true });
+    expect(results[1]).toMatchObject({ passed: false, skipped: true });
+    expect(results[1]?.message).toContain('判题的时间用完了');
+  }, 30_000);
 });
 
 const mavenJava = spawnSync('mvn', ['-v'], {
@@ -1952,5 +1972,10 @@ describe('再起一个测试进程跑剩下的用例', () => {
     expect(canRelaunch(105_000, 120_000, 5000)).toBe(true);
     expect(canRelaunch(105_001, 120_000, 5000)).toBe(false);
     expect(canRelaunch(150_000, 180_000, 30_000)).toBe(false);
+  });
+
+  it('再起的进程在总限时之前留出收尾的时间就结束', () => {
+    expect(relaunchTimeoutMs(25_000, 120_000)).toBe(92_000);
+    expect(relaunchTimeoutMs(119_000, 120_000)).toBe(0);
   });
 });
