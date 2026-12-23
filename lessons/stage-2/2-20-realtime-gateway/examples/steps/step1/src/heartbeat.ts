@@ -6,6 +6,7 @@ import type { Connection } from './connection.ts';
 /**
  * 第 5 步：每隔 intervalMs 遍历一遍连接：上一轮发了 ping、到现在 connection.alive 还是 false 的，
  * 用 ws.terminate() 断开；其余的把 alive 设为 false 再发 ws.ping()（收到 pong 时 Connection 会把它设回 true）。
+ * 网关自己停止读取的连接（ws.isPaused，第 6 步会用到）这一轮跳过，alive 设回 true：pong 到了也读不到，不能算它没回应。
  * 返回停止心跳的函数，退出时调用。
  */
 export function startHeartbeat(

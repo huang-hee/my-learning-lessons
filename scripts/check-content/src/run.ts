@@ -33,11 +33,9 @@ export async function runContentChecks(
   const results: CheckResult[] = [{ name: STRUCTURE_CHECK_NAME, issues: [] }];
   for (const check of checks) {
     const outcome = await check.run({ repoRoot, curriculum });
-    results.push(
-      Array.isArray(outcome)
-        ? { name: check.name, issues: outcome }
-        : { name: check.name, issues: [], nothingToCheck: outcome.nothingToCheck },
-    );
+    if (Array.isArray(outcome)) results.push({ name: check.name, issues: outcome });
+    else if ('issues' in outcome) results.push({ name: check.name, ...outcome });
+    else results.push({ name: check.name, issues: [], nothingToCheck: outcome.nothingToCheck });
   }
   return results;
 }

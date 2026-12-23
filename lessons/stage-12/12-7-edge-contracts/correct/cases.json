@@ -1,0 +1,55 @@
+{
+  "cases": [
+    {
+      "title": "更安全：没有可用的答复时一律停止请求，不使用降级",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable if config.fail_open => {",
+            "            Ok(\"policy_degraded\")",
+            "        }",
+            ""
+          ],
+          "replace": ""
+        }
+      ]
+    },
+    {
+      "title": "先单独拦下拒绝，再用 if 判断时限和降级配置",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match response {",
+            "        // 已经拿到的拒绝，来得再晚也要执行",
+            "        PolicyResponse::Denied(_) => Err(EdgeError::PolicyDenied),",
+            "        PolicyResponse::Allowed(elapsed) if elapsed < config.timeout => Ok(\"policy_checked\"),",
+            "        // 到这里只剩没有答复，或允许来得太晚",
+            "        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable if config.fail_open => {",
+            "            Ok(\"policy_degraded\")",
+            "        }",
+            "        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable => {",
+            "            Err(EdgeError::PolicyUnavailable)",
+            "        }",
+            "    }"
+          ],
+          "replace": [
+            "    let elapsed = match response {",
+            "        PolicyResponse::Denied(_) => return Err(EdgeError::PolicyDenied),",
+            "        PolicyResponse::Allowed(elapsed) => Some(elapsed),",
+            "        PolicyResponse::Unavailable => None,",
+            "    };",
+            "    if elapsed.is_some_and(|elapsed| elapsed < config.timeout) {",
+            "        Ok(\"policy_checked\")",
+            "    } else if config.fail_open {",
+            "        Ok(\"policy_degraded\")",
+            "    } else {",
+            "        Err(EdgeError::PolicyUnavailable)",
+            "    }"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -5,6 +5,11 @@ import { readSingleHeader } from './identity.ts';
 
 export const MAX_JSON_BYTES = 64 * 1024;
 
+/** 请求目标由客户端控制，解析失败时返回 null，例如 `//`。 */
+export function requestUrl(request: IncomingMessage): URL | null {
+  return URL.parse(`http://localhost${request.url ?? '/'}`);
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -23,6 +28,15 @@ export function isId(value: unknown): value is string {
 
 export function isText(value: unknown, maxLength: number): value is string {
   return typeof value === 'string' && value.trim() !== '' && Array.from(value).length <= maxLength;
+}
+
+// 控制字符、文字方向控制符、零宽字符和行分隔符，和检查主体编号时拒绝的范围一致。
+const HIDDEN_CHARACTERS =
+  /[\p{Cc}\p{Bidi_Control}\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u;
+
+/** 名称显示在一行里，看不见的字符会让它换行、倒序，或冒充另一个名称。 */
+export function hasHiddenCharacters(value: string): boolean {
+  return HIDDEN_CHARACTERS.test(value);
 }
 
 export function idValue(value: unknown, name: string): string {

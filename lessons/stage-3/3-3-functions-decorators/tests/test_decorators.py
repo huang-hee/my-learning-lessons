@@ -16,6 +16,8 @@ from lesson_kit import assert_raises, call_within, explain
 
 type Decorate = Callable[[Callable[..., Any]], Callable[..., Any]]
 
+# 停不下来的重试最多调用这么多次，之后让被装饰的函数正常返回，重试随之结束
+CAP = 10
 LIMIT = 3  # 正确的实现都是瞬间返回；卡住（比如真的 sleep 了很久）时 3 秒内给出说明
 
 # 判题里被装饰的函数抛出的异常都记在这里，用来区分「原函数抛的」和「被测代码自己出错」
@@ -72,18 +74,24 @@ class FakeClock:
 
 
 class Flaky:
-    """前 failures 次调用抛出 error_type，之后返回 "ok"。calls 记录调用了几次。"""
+    """前 failures 次调用抛出 error_type，之后返回 "ok"。calls 记录调用了几次。
+
+    被装饰的是 send 这个真正的函数：装饰器里读 func.__name__ 等属性、用 functools.wraps 都照常工作。
+    """
 
     def __init__(self, failures: int, error_type: type[BaseException] = ConnectionError) -> None:
         self.failures = failures
         self.error_type = error_type
         self.calls = 0
 
-    def __call__(self) -> str:
-        self.calls += 1
-        if self.calls <= self.failures:
-            raise_ours(self.error_type(f"第 {self.calls} 次失败"))
-        return "ok"
+        def send() -> str:
+            """发送一次请求。"""
+            self.calls += 1
+            if self.calls <= self.failures:
+                raise_ours(self.error_type(f"第 {self.calls} 次失败"))
+            return "ok"
+
+        self.send = send
 
 
 def no_wait(seconds: float) -> None:
@@ -273,7 +281,7 @@ def test_retry_waits(decorators: ModuleType) -> None:
     flaky = Flaky(failures=3)
     decorated = decorators.retry(
         times=4, on=(ConnectionError,), delays=(0.1, 0.5), sleep=clock.sleep
-    )(flaky)
+    )(flaky.send)
     result = call_within(lambda: outcome(decorated), seconds=LIMIT)
     reject_no_retry(flaky.calls, result, "ConnectionError")
     if flaky.calls != 4 or result != ("返回", "ok"):
@@ -290,7 +298,7 @@ def test_retry_waits(decorators: ModuleType) -> None:
         )
 
     flaky = Flaky(failures=1)
-    decorated = decorators.retry(times=2, on=(ConnectionError,), sleep=clock.sleep)(flaky)
+    decorated = decorators.retry(times=2, on=(ConnectionError,), sleep=clock.sleep)(flaky.send)
     clock.sleeps.clear()
     result = call_within(lambda: outcome(decorated), seconds=LIMIT)
     if flaky.calls != 2 or result != ("返回", "ok") or clock.sleeps:
@@ -302,7 +310,7 @@ def test_retry_waits(decorators: ModuleType) -> None:
 
     # TimeoutError 是 OSError 的子类：和 except 一样，on 里的类型也包括它的子类
     flaky = Flaky(failures=1, error_type=TimeoutError)
-    decorated = decorators.retry(times=2, on=(OSError,), sleep=no_wait)(flaky)
+    decorated = decorators.retry(times=2, on=(OSError,), sleep=no_wait)(flaky.send)
     result = call_within(lambda: outcome(decorated), seconds=LIMIT)
     if flaky.calls != 2 or result != ("返回", "ok"):
         fail(
@@ -317,7 +325,7 @@ def test_retry_only_listed(decorators: ModuleType) -> None:
     """不在 on 里的异常（包括 KeyboardInterrupt）不重试，立即原样抛出"""
     clock = FakeClock()
     flaky = Flaky(failures=5, error_type=ValueError)
-    decorated = decorators.retry(times=3, on=(ConnectionError,), sleep=clock.sleep)(flaky)
+    decorated = decorators.retry(times=3, on=(ConnectionError,), sleep=clock.sleep)(flaky.send)
     result = call_within(lambda: outcome(decorated), seconds=LIMIT)
     if flaky.calls != 1 or result[0] != "抛出" or result[1] is not RAISED[-1]:
         fail(
@@ -334,7 +342,7 @@ def test_retry_only_listed(decorators: ModuleType) -> None:
         )
 
     flaky = Flaky(failures=5, error_type=KeyboardInterrupt)
-    decorated = decorators.retry(times=3, on=(Exception,), sleep=clock.sleep)(flaky)
+    decorated = decorators.retry(times=3, on=(Exception,), sleep=clock.sleep)(flaky.send)
     result = call_within(lambda: outcome(decorated), seconds=LIMIT)
     if flaky.calls != 1 or result[0] != "抛出" or result[1] is not RAISED[-1] or clock.sleeps:
         fail(
@@ -360,7 +368,9 @@ def test_retry_gives_up(decorators: ModuleType) -> None:
 def check_retry_gives_up(decorators: ModuleType, times: int) -> tuple[str, ...]:
     raised: list[ConnectionError] = []
 
-    def always_fails() -> NoReturn:
+    def always_fails() -> str:
+        if len(raised) >= CAP:
+            return "停不下来"
         error = ConnectionError(f"第 {len(raised) + 1} 次连接失败")
         raised.append(error)
         raise_ours(error)
@@ -402,7 +412,7 @@ def test_retry_independent(decorators: ModuleType) -> None:
     """每次调用各自从头计次，同一个 retry(...) 装饰几个函数也互不影响"""
     policy = decorators.retry(times=3, on=(ConnectionError,), sleep=no_wait)
     first, second = Flaky(failures=3), Flaky(failures=2)
-    load_first, load_second = policy(first), policy(second)
+    load_first, load_second = policy(first.send), policy(second.send)
 
     result = call_within(lambda: outcome(load_first), seconds=LIMIT)
     reject_no_retry(first.calls, result, "ConnectionError")
@@ -432,6 +442,101 @@ def test_retry_independent(decorators: ModuleType) -> None:
             "最外层，被这个 policy 装饰的所有函数共享。放进包装函数里，每次调用从 1 开始数",
             expected="另一个函数同样试 3 次，返回了 'ok'",
             actual=f"只试了 {second.calls} 次，{shown(result)}",
+        )
+    check_nested(decorators)
+    check_recursive(decorators)
+    check_interleaved(decorators)
+
+
+SHARED = (
+    "每次调用开头把它重置成 1 也不行。把 attempt 写成包装函数 wrapper 里的局部变量，"
+    "不用 global 和 nonlocal"
+)
+
+
+def check_nested(decorators: ModuleType) -> None:
+    """一个被装饰的函数里，调用另一个被同一个 policy 装饰的函数。"""
+    policy: Decorate = decorators.retry(times=3, on=(ConnectionError,), sleep=no_wait)
+    calls = {"inner": 0, "outer": 0}
+
+    @policy
+    def inner() -> str:
+        calls["inner"] += 1
+        if calls["inner"] % 2 == 1:  # 每次都要试第 2 次才成功
+            raise_ours(ConnectionError("里层失败"))
+        return "ok"
+
+    @policy
+    def outer() -> str:
+        calls["outer"] += 1
+        if calls["outer"] >= CAP:
+            return "停不下来"
+        inner()
+        raise_ours(ConnectionError("外层失败"))
+
+    result = call_within(lambda: outcome(outer), seconds=LIMIT)
+    if calls["outer"] != 3 or result[0] != "抛出":
+        fail(
+            "被装饰的 outer 里调用了另一个被装饰的 inner，inner 重试时改动了 outer 的次数："
+            f"两次调用用的是同一个记次数的变量。{SHARED}",
+            expected="times=3：outer 一直失败，调用 3 次后抛出最后一次的 ConnectionError",
+            actual=f"outer 调用了 {calls['outer']} 次，{shown(result)}"
+            + ("（判题在这里喊停，否则会一直重试）" if calls["outer"] >= CAP else ""),
+        )
+
+
+def check_recursive(decorators: ModuleType) -> None:
+    """被装饰的函数调用自己：同一个包装函数有两次调用同时没结束。"""
+    policy: Decorate = decorators.retry(times=3, on=(ConnectionError,), sleep=no_wait)
+    calls = {"outer": 0}
+
+    @policy
+    def walk(depth: int) -> str:
+        if depth == 0:
+            return "到底了"
+        calls["outer"] += 1
+        if calls["outer"] >= CAP:
+            return "停不下来"
+        walk(depth - 1)
+        raise_ours(ConnectionError("外层失败"))
+
+    result = call_within(lambda: outcome(lambda: walk(1)), seconds=LIMIT)
+    if calls["outer"] != 3 or result[0] != "抛出":
+        fail(
+            "被装饰的函数 walk 调用了自己，里面那次调用改动了外面那次的次数："
+            f"记次数的变量放在了包装函数外面。{SHARED}",
+            expected="times=3：walk(1) 一直失败，调用 3 次后抛出最后一次的 ConnectionError",
+            actual=f"walk(1) 调用了 {calls['outer']} 次，{shown(result)}"
+            + ("（判题在这里喊停，否则会一直重试）" if calls["outer"] >= CAP else ""),
+        )
+
+
+def check_interleaved(decorators: ModuleType) -> None:
+    """一次调用等待重试时，同一个函数的另一次调用开始并结束，相当于两个线程交替执行。"""
+    calls = {"a": 0, "b": 0}
+    results: list[tuple[str, object]] = []
+
+    def sleep(seconds: float) -> None:
+        if calls["b"] == 0:
+            results.append(outcome(lambda: load("b")))
+
+    policy: Decorate = decorators.retry(times=3, on=(ConnectionError,), delays=(0.1,), sleep=sleep)
+
+    @policy
+    def load(name: str) -> str:
+        calls[name] += 1
+        if calls[name] <= 2:
+            raise_ours(ConnectionError(f"{name} 失败"))
+        return name
+
+    results.append(call_within(lambda: outcome(lambda: load("a")), seconds=LIMIT))
+    if results != [("返回", "b"), ("返回", "a")]:
+        fail(
+            "load('a') 等待重试时，load('b') 开始执行，用掉了 load('a') 的次数。"
+            f"多个请求同时调用同一个函数时就是这样。{SHARED}",
+            expected="两次调用各自试 3 次，都成功",
+            actual=f"load('a') 试了 {calls['a']} 次，load('b') 试了 {calls['b']} 次；"
+            + "；".join(shown(result) for result in results),
         )
 
 
@@ -506,7 +611,7 @@ def check_stacked(decorators: ModuleType, *, succeeds: bool) -> None:
     def send(prompt: str) -> str:
         events.append(("send", prompt))
         clock.advance(0.2)
-        if not succeeds or len(errors) < 2:
+        if len(errors) < (2 if succeeds else CAP):
             error = ConnectionError("连接被重置")
             errors.append(error)
             raise_ours(error)

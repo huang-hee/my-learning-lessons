@@ -1,4 +1,5 @@
-// 第 6 步：慢客户端。积压超过上限时暂停给它发，落后得太多就发 resync_required，迟迟写不出去就以 4008 断开，不影响别人
+// 第 6 步：慢客户端。积压超过上限时暂停给它发、也不再读它发来的消息，落后得太多就发 resync_required，
+// 迟迟写不出去就以 4008 断开，发得太频繁以 4029 断开，不影响别人
 //
 // 慢客户端是真的停止读取（ws 的 pause()：不再从套接字读数据）。它读不动之后，数据先填满操作系统的套接字缓冲区，
 // 之后才堆在网关进程里（bufferedAmount）。本机 macOS 实测，客户端一开始就不读时内核吸收约 0.6 MB；
@@ -75,6 +76,28 @@ async function keepUp(fast: Client, seq: number): Promise<void> {
       `30 秒内只收到 ${fast.eventsOf('f').at(-1)?.seq ?? 0}`,
     );
   }
+}
+
+const FLOOD = 400;
+
+/**
+ * 一个客户端停止读取，再发 24 MB 格式不对的消息。编号会原样带在 error 里，回复和发来的一样大，
+ * 很快就超过积压上限和两个方向的套接字缓冲区。不限频率，只检查积压
+ */
+async function floodScenario(env: Record<string, string>) {
+  const gateway = await startGateway({
+    upstreamUrl: 'http://127.0.0.1:1',
+    env: {
+      MAX_BUFFERED_BYTES: String(256 * 1024),
+      MAX_MESSAGES_PER_SECOND: '1000000',
+      ...env,
+    },
+  });
+  const client = await Client.connect(gateway);
+  client.ws.pause();
+  const message = JSON.stringify({ type: 'publish', id: 'x'.repeat(60 * 1024) });
+  for (let index = 0; index < FLOOD; index += 1) client.send(message);
+  return { gateway, client };
 }
 
 function endOf(client: Client, id: string): ServerMessage | undefined {
@@ -203,5 +226,73 @@ describe('第 6 步 慢客户端', () => {
     const subscriptions = await metric(gateway, 'gateway_subscriptions');
     if (subscriptions !== 1)
       fail('被断开的连接的订阅也要清理', 'gateway_subscriptions 1', String(subscriptions));
+  });
+
+  test('控制消息也计入积压：客户端只发不读，积压超过 MAX_BUFFERED_BYTES 后网关停止读取它发来的消息；它恢复读取后，每条消息都有回复', async () => {
+    const { gateway, client } = await floodScenario({
+      SLOW_CLIENT_TIMEOUT_MS: '60000',
+      HEARTBEAT_MS: '800',
+    });
+    // 一直在读的网关几十毫秒就能收完；停止读取的，数据堆在客户端这一侧。等 2 个多心跳间隔，顺便检查心跳没有误判
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (client.ws.bufferedAmount === 0)
+        fail(
+          '客户端不读回复时，网关要停止读取它的消息：不然发多少就积压多少，内存用光后所有人一起断开',
+          '客户端发出的数据有一部分一直发不出去',
+          `${FLOOD} 条消息（24 MB）全被网关收下了`,
+        );
+      await sleep(20);
+    }
+    client.ws.resume();
+    await client.until(
+      () => (client.messages.length >= FLOOD ? true : undefined),
+      `恢复读取后收到 ${FLOOD} 条回复`,
+      20_000,
+    );
+    await client.roundTrip();
+    const other = await Client.connect(gateway);
+    await other.roundTrip();
+  });
+
+  test('控制消息的积压在 SLOW_CLIENT_TIMEOUT_MS 内写不出去：同样以 4008 关闭，CLOSE_TIMEOUT_MS 后断开；其他连接不受影响', async () => {
+    const { gateway } = await floodScenario({
+      SLOW_CLIENT_TIMEOUT_MS: '300',
+      CLOSE_TIMEOUT_MS: '500',
+    });
+    const other = await Client.connect(gateway);
+    await waitMetric(
+      gateway,
+      'gateway_slow_consumer_closes_total',
+      1,
+      '只发不读的客户端，回复的积压超过上限 300 毫秒后应当被关闭（指标计数）',
+      5000,
+    );
+    await waitMetric(gateway, 'gateway_connections', 1, '只发不读的连接应当被断开', 5000);
+    await other.roundTrip();
+  });
+
+  test('消息太频繁：一秒内超过 MAX_MESSAGES_PER_SECOND 条就以关闭码 4029 断开，ping 帧也算；没超过的照常服务', async () => {
+    const gateway = await startGateway({
+      upstreamUrl: 'http://127.0.0.1:1',
+      env: { MAX_MESSAGES_PER_SECOND: '20' },
+    });
+    const polite = await Client.connect(gateway);
+    for (let index = 0; index < 15; index += 1) polite.send({ type: 'ping' });
+    await polite.roundTrip();
+    for (const [label, send] of [
+      ['消息', (client: Client) => client.send({ type: 'ping' })],
+      ['ping 帧', (client: Client) => client.ws.ping()],
+    ] as const) {
+      const noisy = await Client.connect(gateway);
+      // 一次发 2000 条：处理得再慢，也不会有补上来的额度够用
+      for (let index = 0; index < 2000; index += 1) send(noisy);
+      const closed = await Promise.race([noisy.closed, sleep(5000).then(() => null)]);
+      if (closed === null)
+        fail(`MAX_MESSAGES_PER_SECOND=20，一次发 2000 条${label}`, '关闭码 4029', '连接还开着');
+      if (closed.code !== 4029)
+        fail(`${label}太频繁时的关闭码`, '4029', `${closed.code}（${closed.reason}）`);
+    }
+    await polite.roundTrip();
   });
 });

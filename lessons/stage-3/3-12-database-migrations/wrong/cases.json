@@ -1,0 +1,449 @@
+{
+  "cases": [
+    {
+      "mistake": "会话列表只显示最后一条消息，却越用越慢",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": [
+            "        return [",
+            "            (_session(session), None if message is None else _message(message))",
+            "            for session, message in await self.db.execute(statement)",
+            "        ]"
+          ],
+          "replace": [
+            "        result = []",
+            "        for (session_id, last_message_id) in (await self.db.execute(statement.with_only_columns(SessionRow.id, last.id))).all():",
+            "            session = await self.db.get(SessionRow, session_id)",
+            "            message = None if last_message_id is None else await self.db.get(MessageRow, last_message_id)",
+            "            result.append((_session(session), None if message is None else _message(message)))",
+            "        return result"
+          ]
+        }
+      ],
+      "fails": ["最近活跃列表带最后一条消息，最多查询两次，不取回用不到的历史消息"]
+    },
+    {
+      "mistake": "第二次写入失败，第一次写入已经留下",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": [
+            "                updated_at=session.updated_at,",
+            "            )",
+            "        )",
+            "        await self.db.flush()"
+          ],
+          "replace": [
+            "                updated_at=session.updated_at,",
+            "            )",
+            "        )",
+            "        await self.db.commit()"
+          ]
+        }
+      ],
+      "fails": ["请求成功才提交，出错回滚整次请求并归还连接；提交后仍能读取已加载的字段"]
+    },
+    {
+      "mistake": "提交之后读标题报 DetachedInstanceError",
+      "edits": [
+        {
+          "file": "database.py",
+          "find": "self.engine, expire_on_commit=False)",
+          "replace": "self.engine)"
+        }
+      ],
+      "fails": ["请求成功才提交，出错回滚整次请求并归还连接；提交后仍能读取已加载的字段"]
+    },
+    {
+      "mistake": "升级之后，旧程序新建会话报错",
+      "edits": [
+        {
+          "file": "migrations/versions/0002_archived.py",
+          "find": [
+            "    op.add_column(",
+            "        \"sessions\", sa.Column(\"archived\", sa.Boolean(), nullable=False, server_default=sa.false())",
+            "    )"
+          ],
+          "replace": [
+            "    op.add_column(",
+            "        \"sessions\", sa.Column(\"archived\", sa.Boolean(), nullable=False, server_default=sa.false())",
+            "    )",
+            "    op.alter_column(\"sessions\", \"archived\", server_default=None)"
+          ]
+        },
+        {
+          "file": "models.py",
+          "find": "mapped_column(server_default=false())",
+          "replace": "mapped_column(default=False)"
+        },
+        {
+          "file": "models.py",
+          "find": "Text, false, text",
+          "replace": "Text, text"
+        }
+      ],
+      "fails": ["迁移与模型一致，保留旧写入口并能逐级降回空库"]
+    },
+    {
+      "mistake": "几个副本一起启动，有一个报「列已存在」起不来",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": "            connection.execute(text(f\"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})\"))\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["两个进程同时迁移时，都正常结束，迁移只执行一次"]
+    },
+    {
+      "shortcut": "不检查池里的旧连接",
+      "edits": [
+        {
+          "file": "database.py",
+          "find": "            pool_pre_ping=True,\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["用异步引擎连上 PostgreSQL，映射两张表；池里的连接断掉后，下一次请求仍能执行"]
+    },
+    {
+      "shortcut": "取回这一页会话的全部历史，在 Python 里挑最后一条",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": [
+            "        return [",
+            "            (_session(session), None if message is None else _message(message))",
+            "            for session, message in await self.db.execute(statement)",
+            "        ]"
+          ],
+          "replace": [
+            "        rows = [s for s, _ in await self.db.execute(statement)]",
+            "        every = (await self.db.scalars(select(MessageRow).where(MessageRow.session_id.in_([r.id for r in rows])).order_by(MessageRow.created_at, MessageRow.id))).all()",
+            "        latest = {m.session_id: m for m in every}",
+            "        return [(_session(r), _message(latest[r.id]) if r.id in latest else None) for r in rows]"
+          ]
+        }
+      ],
+      "fails": ["最近活跃列表带最后一条消息，最多查询两次，不取回用不到的历史消息"]
+    },
+    {
+      "shortcut": "用 selectinload 加载整个消息关系再挑最后一条",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": "from sqlalchemy.orm import aliased\n",
+          "replace": "from sqlalchemy.orm import aliased, selectinload\n"
+        },
+        {
+          "file": "postgres_repository.py",
+          "find": "            select(SessionRow, last)\n",
+          "replace": "            select(SessionRow, last).options(selectinload(SessionRow.messages))\n"
+        }
+      ],
+      "fails": ["最近活跃列表带最后一条消息，最多查询两次，不取回用不到的历史消息"]
+    },
+    {
+      "shortcut": "把整份历史拼成一行 JSON 取回来",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": "            select(SessionRow, last)\n",
+          "replace": "            select(\n                SessionRow,\n                last,\n                select(func.json_agg(MessageRow.content))\n                .where(MessageRow.session_id == SessionRow.id)\n                .correlate(SessionRow)\n                .scalar_subquery(),\n            )\n"
+        },
+        {
+          "file": "postgres_repository.py",
+          "find": "for session, message in await self.db.execute(statement)",
+          "replace": "for session, message, _history in await self.db.execute(statement)"
+        }
+      ],
+      "fails": ["最近活跃列表带最后一条消息，最多查询两次，不取回用不到的历史消息"]
+    },
+    {
+      "shortcut": "先按更新时间取一页，再补最后一条消息",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": "func.coalesce(last.created_at, SessionRow.updated_at).desc(), SessionRow.id.desc()",
+          "replace": "SessionRow.updated_at.desc(), SessionRow.id.desc()"
+        }
+      ],
+      "fails": ["最近活跃列表带最后一条消息，最多查询两次，不取回用不到的历史消息"]
+    },
+    {
+      "shortcut": "游标比较写成小于或等于",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": "tuple_(SessionRow.updated_at, SessionRow.id) < (",
+          "replace": "tuple_(SessionRow.updated_at, SessionRow.id) <= ("
+        }
+      ],
+      "fails": ["按用户隔离列表并越过游标继续稳定分页"]
+    },
+    {
+      "shortcut": "所有请求共用一个数据库会话",
+      "edits": [
+        {
+          "file": "database.py",
+          "find": [
+            "        async with self.sessions.begin() as session:",
+            "            yield session"
+          ],
+          "replace": [
+            "        if not hasattr(self, \"shared\"):",
+            "            self.shared = self.sessions()",
+            "        try:",
+            "            yield self.shared",
+            "            await self.shared.commit()",
+            "        except BaseException:",
+            "            await self.shared.rollback()",
+            "            raise"
+          ]
+        }
+      ],
+      "fails": ["两个并发请求各自持有会话，失败互不影响"]
+    },
+    {
+      "shortcut": "出错也提交",
+      "edits": [
+        {
+          "file": "database.py",
+          "find": [
+            "        async with self.sessions.begin() as session:",
+            "            yield session"
+          ],
+          "replace": [
+            "        async with self.sessions() as session:",
+            "            try:",
+            "                yield session",
+            "            finally:",
+            "                await session.commit()"
+          ]
+        }
+      ],
+      "fails": ["请求成功才提交，出错回滚整次请求并归还连接；提交后仍能读取已加载的字段"]
+    },
+    {
+      "shortcut": "请求结束后不关闭会话，连接留在外面",
+      "edits": [
+        {
+          "file": "database.py",
+          "find": [
+            "        async with self.sessions.begin() as session:",
+            "            yield session"
+          ],
+          "replace": [
+            "        session = self.sessions()",
+            "        await session.connection()",
+            "        yield session",
+            "        await session.commit()",
+            "        await session.connection()"
+          ]
+        }
+      ],
+      "fails": ["请求成功才提交，出错回滚整次请求并归还连接；提交后仍能读取已加载的字段"]
+    },
+    {
+      "shortcut": "读完迁移记录才拿锁：把加锁写进迁移文件",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": "            connection.execute(text(f\"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})\"))\n",
+          "replace": ""
+        },
+        {
+          "file": "migrations/versions/0002_archived.py",
+          "find": "def upgrade() -> None:\n",
+          "replace": "def upgrade() -> None:\n    op.execute(\"SELECT pg_advisory_xact_lock(3120001)\")\n"
+        }
+      ],
+      "fails": ["两个进程同时迁移时，都正常结束，迁移只执行一次"]
+    },
+    {
+      "shortcut": "抢不到锁就当作迁移已经做完",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": [
+            "            connection.execute(text(f\"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})\"))",
+            "            # lock_timeout 也管咨询锁：先排队拿到咨询锁，再限制等表锁的时间",
+            "            connection.execute(text(\"SET LOCAL lock_timeout = '3s'\"))",
+            "            context.run_migrations()"
+          ],
+          "replace": [
+            "            key = {\"key\": MIGRATION_LOCK}",
+            "            if connection.scalar(text(\"SELECT pg_try_advisory_xact_lock(:key)\"), key):",
+            "                connection.execute(text(\"SET LOCAL lock_timeout = '3s'\"))",
+            "                context.run_migrations()"
+          ]
+        }
+      ],
+      "fails": ["两个进程同时迁移时，都正常结束，迁移只执行一次"]
+    },
+    {
+      "shortcut": "不限制迁移等表锁的时间",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": "            connection.execute(text(\"SET LOCAL lock_timeout = '3s'\"))\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["有事务占着表时，迁移在 10 秒内放弃并报错，原有结构不变"]
+    },
+    {
+      "shortcut": "降级时顺手清空消息表",
+      "edits": [
+        {
+          "file": "migrations/versions/0002_archived.py",
+          "find": "    op.drop_column(\"sessions\", \"archived\")",
+          "replace": [
+            "    op.drop_column(\"sessions\", \"archived\")",
+            "    op.execute(\"DELETE FROM messages\")"
+          ]
+        }
+      ],
+      "fails": ["迁移与模型一致，保留旧写入口并能逐级降回空库"]
+    },
+    {
+      "shortcut": "改名时不更新会话的更新时间",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": ".values(title=title, updated_at=updated_at)",
+          "replace": ".values(title=title)"
+        }
+      ],
+      "fails": ["创建、读取和改名会话；消息按时间和 ID 升序，写消息不改变会话时间"]
+    },
+    {
+      "mistake": "一个会话聊得多，别的会话就显示「没有消息」",
+      "edits": [
+        {
+          "file": "postgres_repository.py",
+          "find": [
+            "        last = aliased(MessageRow)",
+            "        last_id = (",
+            "            select(MessageRow.id)",
+            "            .where(MessageRow.session_id == SessionRow.id)",
+            "            .order_by(MessageRow.created_at.desc(), MessageRow.id.desc())",
+            "            .limit(1)",
+            "            .correlate(SessionRow)",
+            "            .scalar_subquery()",
+            "        )",
+            "        statement = (",
+            "            select(SessionRow, last)",
+            "            .outerjoin(last, last.id == last_id)",
+            "            .where(SessionRow.owner_id == owner_id)",
+            "            .order_by(",
+            "                func.coalesce(last.created_at, SessionRow.updated_at).desc(), SessionRow.id.desc()",
+            "            )",
+            "            .limit(limit)",
+            "        )",
+            "        return [",
+            "            (_session(session), None if message is None else _message(message))",
+            "            for session, message in await self.db.execute(statement)",
+            "        ]"
+          ],
+          "replace": [
+            "        sessions = [",
+            "            _session(row)",
+            "            for row in await self.db.scalars(",
+            "                select(SessionRow)",
+            "                .outerjoin(MessageRow, MessageRow.session_id == SessionRow.id)",
+            "                .where(SessionRow.owner_id == owner_id)",
+            "                .group_by(SessionRow.id)",
+            "                .order_by(",
+            "                    func.coalesce(func.max(MessageRow.created_at), SessionRow.updated_at).desc(),",
+            "                    SessionRow.id.desc(),",
+            "                )",
+            "                .limit(limit)",
+            "            )",
+            "        ]",
+            "        newest = await self.db.scalars(",
+            "            select(MessageRow)",
+            "            .where(MessageRow.session_id.in_([session.id for session in sessions]))",
+            "            .order_by(MessageRow.created_at.desc(), MessageRow.id.desc())",
+            "            .limit(limit)",
+            "        )",
+            "        last: dict[str, ChatMessage] = {}",
+            "        for message in newest:",
+            "            last.setdefault(message.session_id, _message(message))",
+            "        return [(session, last.get(session.id)) for session in sessions]"
+          ]
+        },
+        {
+          "file": "postgres_repository.py",
+          "find": "from sqlalchemy.orm import aliased\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["最近活跃列表带最后一条消息，最多查询两次，不取回用不到的历史消息"]
+    },
+    {
+      "shortcut": "先设 lock_timeout，再拿咨询锁",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": [
+            "            connection.execute(text(f\"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})\"))",
+            "            # lock_timeout 也管咨询锁：先排队拿到咨询锁，再限制等表锁的时间",
+            "            connection.execute(text(\"SET LOCAL lock_timeout = '3s'\"))"
+          ],
+          "replace": [
+            "            connection.execute(text(\"SET LOCAL lock_timeout = '3s'\"))",
+            "            connection.execute(text(f\"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})\"))"
+          ]
+        }
+      ],
+      "fails": ["两个进程同时迁移时，都正常结束，迁移只执行一次"]
+    },
+    {
+      "shortcut": "每个迁移单独一个事务，仍用事务级锁",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": "            connection=connection, target_metadata=Base.metadata, compare_server_default=True",
+          "replace": [
+            "            connection=connection,",
+            "            target_metadata=Base.metadata,",
+            "            compare_server_default=True,",
+            "            transaction_per_migration=True,"
+          ]
+        }
+      ],
+      "fails": ["两个进程同时迁移时，都正常结束，迁移只执行一次"]
+    },
+    {
+      "shortcut": "用本机的锁文件排队",
+      "edits": [
+        {
+          "file": "migrations/env.py",
+          "find": "            connection.execute(text(f\"SELECT pg_advisory_xact_lock({MIGRATION_LOCK})\"))",
+          "replace": [
+            "            lock_file = open(__file__ + \".lock\", \"w\")",
+            "            fcntl.flock(lock_file, fcntl.LOCK_EX)"
+          ]
+        },
+        {
+          "file": "migrations/env.py",
+          "find": "from alembic import context\n",
+          "replace": "import fcntl\n\nfrom alembic import context\n"
+        },
+        {
+          "file": "migrations/env.py",
+          "find": "MIGRATION_LOCK = 3120001\n",
+          "replace": ""
+        },
+        {
+          "file": "migrations/env.py",
+          "find": "finally:\n",
+          "replace": "    lock_file.close()\nfinally:\n"
+        }
+      ],
+      "fails": ["两个进程同时迁移时，都正常结束，迁移只执行一次"]
+    }
+  ]
+}

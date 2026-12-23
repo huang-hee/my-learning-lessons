@@ -1,0 +1,44 @@
+{
+  "cases": [
+    {
+      "title": "一层一层取出依赖都已安排的包，扫描清单时只留工作区里有的名字",
+      "edits": [
+        {
+          "file": "src/plan.ts",
+          "find": "  const pending = new Set<string>();\n  const done = new Set<string>();\n\n  function visit(name: string): void {\n    if (done.has(name)) return;\n    if (pending.has(name)) throw new Error(`循环依赖：${[...pending, name].join(' → ')}`);\n\n    const dependencies = graph.get(name);\n    if (!dependencies) throw new Error(`找不到依赖包 ${name}`);\n\n    pending.add(name);\n    for (const dependency of dependencies) visit(dependency);\n    pending.delete(name);\n    done.add(name);\n  }\n\n  for (const name of graph.keys()) visit(name);\n  return [...done];\n",
+          "replace": "  const left = new Map([...graph].map(([name, dependencies]) => [name, new Set(dependencies)]));\n  const order: string[] = [];\n  while (left.size > 0) {\n    const ready = [...left].filter(([, dependencies]) => dependencies.size === 0);\n    if (ready.length === 0) throw new Error(`这些包互相等待：${[...left.keys()].join('、')}`);\n    for (const [name] of ready) {\n      order.push(name);\n      left.delete(name);\n      for (const dependencies of left.values()) dependencies.delete(name);\n    }\n  }\n  return order;\n"
+        },
+        {
+          "file": "src/workspace.ts",
+          "find": "  const declared = {\n    ...manifest.optionalDependencies,\n    ...manifest.peerDependencies,\n    ...manifest.devDependencies,\n    ...manifest.dependencies,\n  };\n  return Object.fromEntries(Object.entries(declared).filter(([name]) => name.startsWith('@desk/')));\n",
+          "replace": "  const fields: DependencyField[] = [\n    'dependencies',\n    'devDependencies',\n    'peerDependencies',\n    'optionalDependencies',\n  ];\n  const internal: Record<string, string> = {};\n  for (const field of fields) {\n    for (const [name, range] of Object.entries(manifest[field] ?? {})) {\n      if (/^@desk\\//.test(name)) internal[name] ??= range;\n    }\n  }\n  return internal;\n"
+        }
+      ]
+    },
+    {
+      "title": "依赖规则写成一条判断，指纹逐个文件喂给摘要",
+      "edits": [
+        {
+          "file": "src/workspace.ts",
+          "find": "  const allowed = new Map([\n    ['@desk/policy', []],\n    ['@desk/workbench', ['@desk/policy']],\n    ['@desk/audit', []],\n  ]);\n\n  for (const { name, dependencies } of packages.values()) {\n    const allowedDependencies = allowed.get(name);\n    if (!allowedDependencies) throw new Error(`没有为 ${name} 定义依赖规则`);\n    for (const [dependency, range] of Object.entries(dependencies)) {\n      if (!allowedDependencies.includes(dependency)) {\n        throw new Error(`禁止依赖：${name} → ${dependency}`);\n      }\n      if (range !== 'workspace:*') {\n        throw new Error(`${name} 对 ${dependency} 必须声明 workspace:*`);\n      }\n    }\n  }\n",
+          "replace": "  for (const pkg of packages.values()) {\n    for (const [dependency, range] of Object.entries(pkg.dependencies)) {\n      const legal = pkg.name === '@desk/workbench' && dependency === '@desk/policy';\n      if (!legal || range !== 'workspace:*') {\n        throw new Error(`${pkg.name} 不能这样依赖 ${dependency}（${range}）`);\n      }\n    }\n  }\n"
+        },
+        {
+          "file": "src/cache.ts",
+          "find": "  const globalFiles = ['package.json', 'pnpm-workspace.yaml', 'pnpm-lock.yaml', 'copy-entry.mjs'];\n  const localFiles = globSync(['package.json', 'src/**/*.mjs', 'build.mjs'], {\n    cwd: pkg.dir,\n  }).sort();\n  const inputs = (dir: string, files: string[]) =>\n    files.map((file) => [file, readFileSync(join(dir, file), 'utf8')]);\n\n  return createHash('sha256')\n    .update(\n      JSON.stringify([\n        process.version,\n        inputs(root, globalFiles),\n        inputs(pkg.dir, localFiles),\n        dependencyKeys,\n      ]),\n    )\n    .digest('hex');\n",
+          "replace": "  const hash = createHash('sha512').update(process.versions.node);\n  const add = (dir: string, pattern: string | string[]) => {\n    for (const file of globSync(pattern, { cwd: dir }).sort()) {\n      hash.update(`\\n${file}\\n`).update(readFileSync(join(dir, file)));\n    }\n  };\n  add(root, ['package.json', '*.yaml', '*.mjs']);\n  add(pkg.dir, ['package.json', '*.mjs', 'src/**/*.mjs']);\n  for (const key of dependencyKeys) hash.update(`\\n${key}`);\n  return hash.digest('base64');\n"
+        }
+      ]
+    },
+    {
+      "title": "ESLint 规则逐包手写，用 group 通配代替正则，另外用自带的语法规则拦跨包相对路径",
+      "edits": [
+        {
+          "file": "eslint.boundaries.mjs",
+          "find": "const names = ['policy', 'workbench', 'audit'];\n/** 每个包可以使用谁；没列出的都不行 */\nconst allowed = { policy: [], workbench: ['policy'], audit: [] };\n\nconst deep = {\n  regex: '^@desk/[^/]+/',\n  message: '只从包的公开入口导入，缺什么就让那个包导出来',\n};\nconst crossing = {\n  regex: `^(\\\\.\\\\./)+(${names.join('|')})/`,\n  message: '跨包用包名导入，相对路径绕过了依赖声明',\n};\n\n/** 同名规则后写的会整条盖掉先写的，所以每个包一次写全 */\nexport default names.map((name) => {\n  const banned = names.filter((other) => other !== name && !allowed[name].includes(other));\n  const reverse = {\n    regex: `^@desk/(${banned.join('|')})$`,\n    message: `${name} 不能依赖它，依赖方向见 allowed`,\n  };\n  return {\n    files: [`packages/${name}/**/*.mjs`],\n    rules: { 'no-restricted-imports': ['error', { patterns: [deep, crossing, reverse] }] },\n  };\n});\n",
+          "replace": "const crossing = [\n  {\n    selector: ':matches(ImportDeclaration, ExportAllDeclaration)[source.value=/^(\\\\.\\\\.\\\\u002F)+(policy|workbench|audit)\\\\u002F/]',\n    message: '跨包用包名导入',\n  },\n];\nconst boundary = (name, group) => ({\n  files: [`packages/${name}/**`],\n  rules: {\n    'no-restricted-imports': ['error', { patterns: [{ group, message: '不在允许的依赖里' }] }],\n    'no-restricted-syntax': ['error', ...crossing],\n  },\n});\n\nexport default [\n  boundary('policy', ['@desk/*', '@desk/*/**']),\n  boundary('audit', ['@desk/*', '@desk/*/**']),\n  boundary('workbench', ['@desk/audit', '@desk/*/**']),\n];\n"
+        }
+      ]
+    }
+  ]
+}

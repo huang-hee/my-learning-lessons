@@ -31,12 +31,14 @@ const ERROR_PREFIX = '[remark-lesson-code]';
 const META_ATTRIBUTE = /(?:^|\s)([\w-]+)=(?:"([^"]*)"|'([^']*)'|`([^`]*)`|([^\s]+))(?=\s|$)/g;
 
 /**
- * 区域标记的候选行：`// region 名字`、`# region 名字`、`-- region 名字`（SQL）及对应的 endregion，`region` 前可带 `#`。
+ * 区域标记的候选行：`// region 名字`、`# region 名字`、`-- region 名字`（SQL）、`<!-- region 名字 -->`（XML、HTML）
+ * 及对应的 endregion，`region` 前可带 `#`。
  * 名字取到行尾（去掉首尾空白），可以是中文、可以含空格，如「SSE 格式」。
  * 候选行只有成对出现（同名的 region 与 endregion，嵌套正确）才算标记，
  * 落单的行按普通注释处理，所以「# region 选择要看部署文档」这类注释不会被误删。
  */
 const MARKER_CANDIDATE = /^\s*(?:\/\/|#|--)\s*#?\s*(end)?region\s+(\S(?:.*\S)?)\s*$/;
+const XML_MARKER_CANDIDATE = /^\s*<!--\s*#?\s*(end)?region\s+(\S(?:.*\S)?)\s*-->\s*$/;
 
 const LINES_PATTERN = /^(\d+)(?:-(\d*))?$/;
 
@@ -70,7 +72,7 @@ export function getMetaValue(meta: string | null | undefined, name: string): str
 }
 
 function parseCandidate(line: string): Marker | undefined {
-  const match = MARKER_CANDIDATE.exec(line);
+  const match = XML_MARKER_CANDIDATE.exec(line) ?? MARKER_CANDIDATE.exec(line);
   if (!match?.[2]) return undefined;
   return { kind: match[1] ? 'end' : 'start', name: match[2] };
 }

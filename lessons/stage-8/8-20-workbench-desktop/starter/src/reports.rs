@@ -1,117 +1,43 @@
-#![allow(dead_code, unused_imports)]
-
-use std::{
-    collections::HashMap,
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::process;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
-
+// region draft
+/// 页面交来的报告。字段都可能是任何内容，先 checked 再用。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReportDraft {
     pub title: String,
     pub body: String,
+    /// 依据，例如「差旅与报销 · 第 2 版」。
+    #[serde(default)]
+    pub sources: Vec<String>,
 }
+// endregion draft
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+// region report
+/// 存在磁盘上的报告，一份一个 JSON 文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Report {
     pub id: String,
     pub title: String,
     pub body: String,
 }
+// endregion report
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Notice {
-    Submitted,
-    Unavailable,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct Receipt {
-    pub report: Report,
-    pub notice: Notice,
-}
-
-pub trait Notifier {
-    fn report_saved(&self) -> Notice;
-}
-
-pub struct FileStore {
-    root: PathBuf,
-}
-
-impl FileStore {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
-    }
-
-    // #region publish
-    fn save(&self, report: &Report) -> Result<(), Error> {
-        let _ = report;
-        Err(Error::Unimplemented)
-    }
-    // #endregion publish
-
-    pub fn list(&self) -> Result<Vec<Report>, Error> {
-        Ok(Vec::new())
-    }
-}
-
-pub struct Desktop<N> {
-    store: FileStore,
-    notify: N,
-    pending: HashMap<String, ReportDraft>,
-}
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-fn report_id() -> String {
-    let elapsed = SystemTime::now()
+/// 现在的时间，毫秒。
+pub fn now() -> u64 {
+    let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    format!(
-        "{:032x}-{:08x}-{:016x}",
-        elapsed.as_nanos(),
-        std::process::id(),
-        seq
-    )
+    since.as_millis() as u64
 }
 
-impl<N: Notifier> Desktop<N> {
-    pub fn new(store: FileStore, notify: N) -> Self {
-        Self {
-            store,
-            notify,
-            pending: HashMap::new(),
-        }
-    }
-
-    pub fn reports(&self) -> Result<Vec<Report>, Error> {
-        self.store.list()
-    }
-
-    pub fn prepare(&mut self, action: &str, draft: ReportDraft) -> Result<String, Error> {
-        let _ = (action, draft);
-        Err(Error::Unimplemented)
-    }
-
-    pub fn reject(&mut self, id: &str) -> Result<(), Error> {
-        let _ = id;
-        Err(Error::Unimplemented)
-    }
-
-    // #region confirm
-    pub fn confirm(&mut self, id: &str) -> Result<Receipt, Error> {
-        let _ = id;
-        Err(Error::Unimplemented)
-    }
-    // #endregion confirm
+/// 时间在前，文件名排序就是保存的先后；后面两段防止同一毫秒重名。
+pub fn new_id(saved_at: u64) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{saved_at:013}-{:08x}-{number:04x}", process::id())
 }

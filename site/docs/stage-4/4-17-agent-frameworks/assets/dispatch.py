@@ -15,12 +15,12 @@ d = Diagram(
 
 for x, title, lines in (
     (24, "手写循环", ("while 循环顶部", "循环中调用模型", "循环中调用工具")),
-    (363, "LangGraph", ("guard 节点", "model 节点", "tool 节点")),
+    (401, "LangGraph", ("guard 节点", "model 节点", "tool 节点")),
 ):
-    d.group(x, 110, 320, 371)
-    d.band(x, 110, 320, 38, title, label_w=320)
+    d.group(x, 110, 358, 371)
+    d.band(x, 110, 358, 38, title, label_w=358)
     main_x = x + 28
-    result_x = x + 214
+    result_x = x + 252
     budget = d.box(main_x, 169, 126, 66, "检查轮数", lines[0], role="lav")
     model = d.box(main_x, 278, 126, 66, "问模型", lines[1], role="lav")
     tool = d.box(main_x, 387, 126, 66, "查询制度", lines[2], role="lav")
@@ -42,6 +42,6 @@ for x, title, lines in (
     d.text(x + 26, 456, 253, 19, "查询成功后，写入结果并回到顶部", size=13)
 
 d.legend(24, 498, [("lav", "执行步骤"), ("mint", "成功终态"), ("peach", "停止终态")])
-d.footer(24, 526, "读图：往下是继续执行，往右是本次运行结束，左侧回线进入下一轮。", w=658)
+d.footer(24, 526, "读图：往下是继续执行，往右是本次运行结束，左侧回线进入下一轮。", w=735)
 d.save(str(name.with_suffix(".drawio")))
 d.export(str(name.with_suffix(".drawio")), str(name.with_suffix(".png")), scale=d.scale_for(4000))

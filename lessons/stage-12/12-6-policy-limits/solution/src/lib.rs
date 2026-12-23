@@ -79,12 +79,16 @@ impl ConcurrencyLimiter {
         }
     }
 
-    pub fn run<T>(&self, operation: impl FnOnce() -> T) -> Result<T, Decision> {
+    /// 名额由 `_permit` 占着，动作完成、出错或被取消时才归还。
+    pub async fn run<T, Fut>(&self, operation: impl FnOnce() -> Fut) -> Result<T, Decision>
+    where
+        Fut: Future<Output = T>,
+    {
         let _permit = self
             .permits
             .try_acquire()
             .map_err(|_| Decision::deny("concurrency_limited", "没有空闲执行名额"))?;
-        Ok(operation())
+        Ok(operation().await)
     }
 }
 

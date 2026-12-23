@@ -3,6 +3,15 @@
  * 回复内容、切片大小、间隔都是固定的，同样的请求总是得到同样的结果。
  */
 import { KNOWLEDGE_NOTE_SCENARIO } from './knowledge-note.ts';
+import {
+  CALL_TOOL_SCENARIO,
+  LONG_TEXT_SCENARIO,
+  RAW_STREAM_SCENARIO,
+  STRUCTURED_OUTPUT_SCENARIO,
+  TEXT_THEN_TOOLS_SCENARIO,
+  type RawStreamParameters,
+  type ScenarioParameters,
+} from './parameterized.ts';
 import { TASK_TICKET_SCENARIO } from './task-ticket.ts';
 
 export interface ToolResult {
@@ -23,17 +32,38 @@ export interface ScenarioContext {
   knowledgeNoteArguments?: string;
   /** BFF 内部的工单计划参数。 */
   taskTicketArguments?: string;
+  /** 可传参的场景的参数。 */
+  parameters?: ScenarioParameters;
 }
 
 export interface PlannedToolCall {
   name?: string;
   /** 参数原文，不一定是合法 JSON（bad-arguments 场景故意不完整）。 */
   arguments: string;
+  /** 请求没有给工具时也照样返回这个调用；默认改成文字回复。 */
+  ignoresMissingTools?: boolean;
 }
 
 export type Reply =
-  | { type: 'text'; text: string; chunkSize: number; intervalMs: number }
-  | { type: 'tool_calls'; calls: readonly PlannedToolCall[]; intervalMs: number }
+  | {
+      type: 'text';
+      text: string;
+      chunkSize: number;
+      intervalMs: number;
+      /** 模型拒绝回答：这段文字放在 refusal 里，不放在 content 里。 */
+      refusal?: boolean;
+      /** 没说完就停下时为 length，默认 stop。 */
+      finishReason?: 'length';
+    }
+  | {
+      type: 'tool_calls';
+      calls: readonly PlannedToolCall[];
+      intervalMs: number;
+      /** 工具调用之前输出的文字，每项一片。 */
+      textPieces?: readonly string[];
+      /** 没说完就停下时为 length，默认 tool_calls。 */
+      finishReason?: 'length';
+    }
   | {
       type: 'stream_cut';
       text: string;
@@ -42,6 +72,7 @@ export type Reply =
       chunksBeforeCut: number;
     }
   | { type: 'hang' }
+  | ({ type: 'raw_stream' } & RawStreamParameters)
   | {
       type: 'error';
       status: number;
@@ -59,10 +90,21 @@ export interface Scenario {
    * （要求了用量时其余分片的 usage 为 null）；工具参数切成多片且只有第一片带 id 和 name。
    */
   vendorQuirks?: boolean;
+  /**
+   * 模型在这个场景里就没给出工具名，调用方只能带着空名字回传，这里收下，好让场景走到第 2 步。
+   * OpenAI 的接口不接受空的工具名。
+   */
+  acceptsMissingToolName?: boolean;
   reply(context: ScenarioContext): Reply;
 }
 
 export const DEFAULT_REPLY = '你好，我是模拟模型。';
+/** call-tool、raw-stream、text-then-tools 场景第 2 步的回复。 */
+export const DONE_REPLY = '完成';
+
+/** 没有可用的工具时，用这句话代替场景里的工具调用。 */
+export const NO_TOOLS_REPLY = '这次请求没有可用的工具，我只能直接回复。';
+export const REFUSAL_REPLY = '抱歉，我不能协助处理这个请求。';
 
 export const LONG_TEXT =
   '流式输出把一次完整的回复拆成许多小片段，按生成顺序依次发送给客户端。' +
@@ -364,6 +406,7 @@ const scenarioList: Scenario[] = [
   {
     name: 'missing-tool-name',
     description: '第 1 步返回缺少 function.name 的工具调用；第 2 步根据工具结果回复',
+    acceptsMissingToolName: true,
     reply: ({ step, toolResults }) =>
       step === 1 ? toolCalls({ arguments: '{}' }) : text(`${describeResult(toolResults[0])}。`),
   },
@@ -392,6 +435,74 @@ const scenarioList: Scenario[] = [
       step === 1
         ? toolCalls(calculator('(1+2)*3'))
         : text(`(1+2)*3 的计算${describeResult(toolResults[0])}。`),
+  },
+  {
+    name: CALL_TOOL_SCENARIO,
+    description:
+      '第 1 步按消息里的 JSON 调用工具，如 {"name":"calculator","arguments":{"expression":"1 + 2"}}；传数组时一次调用多个，arguments 是字符串时原样发出；第 2 步回复「完成」',
+    reply: ({ step, parameters }) =>
+      step === 1 && parameters?.callTool !== undefined
+        ? toolCalls(...parameters.callTool)
+        : text(DONE_REPLY),
+  },
+  {
+    name: LONG_TEXT_SCENARIO,
+    description:
+      '按消息里的 JSON（{"chunks":分片数,"size":每片字符数}）不停顿地输出，用于大量分片和超大分片',
+    reply: ({ parameters }) => {
+      const { chunks, size } = parameters?.longText ?? { chunks: 1, size: 1 };
+      return text('x'.repeat(chunks * size), size, 0);
+    },
+  },
+  {
+    name: RAW_STREAM_SCENARIO,
+    description:
+      '第 1 步原样发送消息里的 JSON 给出的分片（{"frames":[…],"contentType"?,"eol"?,"sliceBytes"?}），不补 [DONE]，用于少见的流格式；第 2 步回复「完成」',
+    reply: ({ step, parameters }) =>
+      step === 1 && parameters?.rawStream !== undefined
+        ? { type: 'raw_stream', ...parameters.rawStream }
+        : text(DONE_REPLY),
+  },
+  {
+    name: TEXT_THEN_TOOLS_SCENARIO,
+    description:
+      '第 1 步不停顿地输出几段文字，再调用工具（{"text":[{"chunks","size"}…],"calls":[{"name","arguments"}…]}），用于先攒下很多事件、再停在等待确认；第 2 步回复「完成」',
+    reply: ({ step, parameters }) => {
+      if (step !== 1 || parameters?.textThenTools === undefined) return text(DONE_REPLY);
+      const { text: parts, calls } = parameters.textThenTools;
+      const textPieces = parts.flatMap(({ chunks, size }) =>
+        Array.from({ length: chunks }, () => 'x'.repeat(size)),
+      );
+      return { type: 'tool_calls', calls, intervalMs: 0, textPieces };
+    },
+  },
+  {
+    name: 'refusal',
+    description: '模型拒绝回答：拒绝的说明在 refusal 里，content 为 null，结束原因仍是 stop',
+    reply: () => ({
+      type: 'text',
+      text: REFUSAL_REPLY,
+      chunkSize: 4,
+      intervalMs: TEXT_INTERVAL_MS,
+      refusal: true,
+    }),
+  },
+  {
+    name: STRUCTURED_OUTPUT_SCENARIO,
+    description:
+      '输出消息里给出的 JSON（{"value":…,"flaw"?:"schema"|"truncated","ignoresStrict"?}），flaw 用来给出不符合 Schema 或没输出完的 JSON',
+    reply: ({ parameters }) => {
+      const { text: output, flaw } = parameters?.structuredOutput ?? { text: '{}' };
+      if (flaw !== 'truncated') return text(output);
+      const characters = Array.from(output);
+      return {
+        type: 'text',
+        text: characters.slice(0, Math.ceil(characters.length / 2)).join(''),
+        chunkSize: 4,
+        intervalMs: TEXT_INTERVAL_MS,
+        finishReason: 'length',
+      };
+    },
   },
 ];
 

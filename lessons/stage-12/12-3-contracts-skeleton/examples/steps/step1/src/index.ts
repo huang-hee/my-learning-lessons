@@ -7,10 +7,21 @@ export interface RequestContext {
   traceparent?: string;
   runId?: string;
   idempotencyKey?: string;
+  /** 凭据的过期时间，Unix 秒。没有过期时间的凭据不带这一项。 */
+  credentialExpiresAt?: number;
 }
 
 export function makeRequestContext(input: RequestContext): RequestContext {
-  const { requestId, tenantId, subjectId, scopes, traceparent, runId, idempotencyKey } = input;
+  const {
+    requestId,
+    tenantId,
+    subjectId,
+    scopes,
+    traceparent,
+    runId,
+    idempotencyKey,
+    credentialExpiresAt,
+  } = input;
   return {
     requestId,
     tenantId,
@@ -19,6 +30,7 @@ export function makeRequestContext(input: RequestContext): RequestContext {
     ...(traceparent === undefined ? {} : { traceparent }),
     ...(runId === undefined ? {} : { runId }),
     ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    ...(credentialExpiresAt === undefined ? {} : { credentialExpiresAt }),
   };
 }
 // #endregion context-types
@@ -62,6 +74,7 @@ export function makeError(
 // #region idempotency
 export interface CreateRunRequest {
   tenantId: string;
+  subjectId: string;
   idempotencyKey: string;
   requestHash: string;
 }

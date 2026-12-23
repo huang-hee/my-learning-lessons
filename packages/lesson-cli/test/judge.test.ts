@@ -56,11 +56,72 @@ describe('judge', () => {
     });
   });
 
+  it('适配器报告环境问题时原样显示原因，不说成代码没通过', async () => {
+    const { outcome } = await run('environment');
+    expect(judgeExitCode(outcome)).toBe(ExitCode.environment);
+    expect(outcome).toMatchObject({ environment: true, reason: '依赖下载失败\n检查网络后重试' });
+  });
+
+  it('有的要求没有跑到时说不出结论，退出码和没通过不一样', async () => {
+    const { outcome } = await run('not-run:第二个测试类没有启动');
+    expect(judgeExitCode(outcome)).toBe(ExitCode.environment);
+    const out = captureOutput();
+    printJudgeOutcome(outcome, out, { verbose: false, retryCommand: 'pnpm lesson test 1.7' });
+    expect(out.text()).toContain('没有跑到的要求（1 条）：\n  ? 要求二');
+    expect(out.text()).toContain('退出码是 1');
+    expect(out.text()).toContain('1 条满足，1 条没有跑到，还说不出你的代码对不对');
+    expect(out.text()).not.toContain('改完再运行');
+  });
+
+  it('没有跑到是因为电脑的问题时，整次判题算环境问题', async () => {
+    const { outcome } = await run('not-run:[ERROR] Too many open files');
+    expect(judgeExitCode(outcome)).toBe(ExitCode.environment);
+    expect(outcome).toMatchObject({
+      kind: 'no-report',
+      environment: true,
+      reason: expect.stringMatching(/打开的文件数到了上限[\s\S]*原文：\[ERROR\]/) as string,
+    });
+  });
+
+  it('测试进程被系统结束时说明多半是内存，不断言和代码无关', async () => {
+    const { outcome } = await run('killed');
+    expect(outcome).toMatchObject({
+      kind: 'no-report',
+      reason: expect.stringContaining('被系统强制结束了') as string,
+    });
+    expect(outcome.kind === 'no-report' && outcome.environment).toBeFalsy();
+  });
+
+  it('判题代码说端口被占时再判一次；还是这样就算环境问题，不算没满足要求', async () => {
+    const first = await run('port-taken');
+    expect(judgeExitCode(first.outcome)).toBe(ExitCode.ok);
+    const { outcome, location } = await run('port-taken-always');
+    expect(judgeExitCode(outcome)).toBe(ExitCode.environment);
+    expect(outcome).toMatchObject({
+      kind: 'no-report',
+      environment: true,
+      reason: '端口被占了\n这不是练习代码的问题，重新运行一次判题。',
+    });
+    expect(readFileSync(join(location.solutionDir, 'attempts.txt'), 'utf8')).toBe('2');
+  });
+
+  it('下载依赖的时间不计入判题限时', async () => {
+    const { outcome } = await run('prepare', 2000);
+    expect(judgeExitCode(outcome)).toBe(ExitCode.ok);
+  });
+
   it('没写出报告时算环境问题，并保留测试工具的输出', async () => {
     const { outcome } = await run('crash');
     expect(outcome).toMatchObject({ kind: 'no-report' });
     expect(outcome.kind === 'no-report' && outcome.output).toContain('SyntaxError: boom');
     expect(judgeExitCode(outcome)).toBe(ExitCode.environment);
+    const out = captureOutput();
+    printJudgeOutcome({ ...outcome, language: 'rust' } as JudgeOutcome, out, {
+      verbose: false,
+      retryCommand: 'x',
+    });
+    expect(out.text()).toContain('比如调用了 std::process::exit');
+    expect(out.text()).not.toContain('os._exit');
   });
 
   it('用例跑完、报告写好但进程不退出时，按报告的结果判，不算超时', async () => {
@@ -123,6 +184,56 @@ describe('printJudgeOutcome', () => {
     expect([...positions].sort((a, b) => a - b)).toEqual(positions);
     expect(text).not.toContain('at a.ts:1');
     expect(text).toContain('加 --verbose');
+  });
+
+  describe('有一项检查在这台电脑上做不了', () => {
+    const show = (results: CaseResult[], verbose = false) => {
+      const out = captureOutput();
+      const partial: JudgeOutcome = {
+        kind: 'completed',
+        commandExitCode: 0,
+        output: '',
+        results,
+        unchecked: { what: '竞态检测', reason: '没有 C 编译器。安装 gcc 后再判一次' },
+      };
+      printJudgeOutcome(partial, out, { verbose, retryCommand: 'x', solutionHint: 'lessons/x' });
+      return out.text();
+    };
+    const counted: CaseResult = { name: '一条不少', passed: true };
+    const race: CaseResult = { name: '没有数据竞争', passed: true, unchecked: true };
+
+    it('没有检验的要求单独列出，不打勾；结论不说全部满足', () => {
+      const text = show([counted, race]);
+      expect(text).toContain('已满足的要求（1 条）');
+      expect(text).toContain('没有检验的要求（1 条）');
+      expect(text).toContain('? 没有数据竞争');
+      expect(text).not.toContain('✓ 没有数据竞争');
+      expect(text).toContain('除竞态检测外都通过了：2 条要求中 1 条满足，1 条没有检验');
+      expect(text).toContain('安装 gcc 后再判一次');
+      expect(text).not.toContain('全部 2 条要求都满足了');
+      expect(text).toContain('可以对照参考答案');
+    });
+
+    it('没有哪条要求专门讲它时，结论也写明没有做这项检查', () => {
+      const text = show([counted]);
+      expect(text).toContain('除竞态检测外都通过了：1 条要求中 1 条满足');
+      expect(text).not.toContain('全部 1 条');
+    });
+
+    it('还有没满足的要求时，三种条数分开写', () => {
+      const text = show([counted, race, { name: '错了', passed: false, message: '说明' }]);
+      expect(text).toContain('3 条要求中 1 条满足，1 条没有检验，1 条没满足');
+      expect(text).toContain('安装 gcc 后再判一次');
+    });
+
+    it('分步的课不把没有检验的算作满足', () => {
+      const text = show([
+        { name: '第 1 步：结果对', passed: true },
+        { name: '第 2 步：没有数据竞争', passed: true, unchecked: true },
+      ]);
+      expect(text).toContain('✓ 第 1 步：1 条要求中 1 条满足');
+      expect(text).toContain('? 第 2 步：1 条要求中 0 条满足，1 条没有检验');
+    });
   });
 
   it('--verbose 时把堆栈和原始输出放在最后', () => {
@@ -249,7 +360,7 @@ describe('printJudgeOutcome', () => {
     expect(out.text().match(/同一个说明/g)).toHaveLength(1);
   });
 
-  it('测试文件没能运行时：说明只显示一次、不计入要求数，被跳过的只给条数', () => {
+  it('被测服务启动不了：只说这一个原因，不列各条要求，也不给条数', () => {
     const notReady = (port: number) => ({
       name: `判题测试没能运行（tests/0${port % 10}.test.ts）`,
       passed: false,
@@ -270,9 +381,9 @@ describe('printJudgeOutcome', () => {
     );
     const text = out.text();
     expect(text.match(/被测服务没有就绪/g)).toHaveLength(1);
-    expect(text).toContain('3 条要求都还没法验证');
-    expect(text).not.toContain('第 1 步 存储 > 甲');
-    expect(text).toContain('3 条要求中 0 条满足，3 条没满足。');
+    expect(text).toContain('你的服务没有启动起来：');
+    expect(text).toContain('服务没有启动起来，还不知道各条要求的情况。');
+    expect(text).not.toMatch(/甲|乙|丙|\d+ 条/);
   });
 
   it('模块初始化的英文异常放在实际诊断里，仅详细输出显示堆栈', () => {

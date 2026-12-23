@@ -1,7 +1,9 @@
+import gc
+import weakref
 from functools import partial
 from types import ModuleType
 
-from lesson_kit import assert_equal, assert_raises, call_within
+from lesson_kit import assert_equal, assert_no_raise, assert_raises, call_within
 
 
 def test_instance_isolation(validation: ModuleType) -> None:
@@ -19,6 +21,24 @@ def test_instance_isolation(validation: ModuleType) -> None:
         actual=(first.title, second.title),
     )
 
+    class Attachment:
+        pass
+
+    class Mail(validation.Model):  # type: ignore[name-defined, misc]
+        file = validation.Field()
+
+    mail = Mail(file=Attachment())
+    alive = weakref.ref(mail.file)
+    del mail
+    gc.collect()
+    released = "实例删掉以后，它的值也被回收"
+    assert_equal(
+        "把一个对象存进实例的字段，再删掉这个实例。值应当跟着实例走，"
+        "存在字段对象上、用 id(instance) 作键会一直留着",
+        expected=released,
+        actual=released if alive() is None else "实例已经删掉，它的值还留在内存里",
+    )
+
 
 def test_class_access(validation: ModuleType) -> None:
     """从类上读取字段返回字段对象本身"""
@@ -26,10 +46,12 @@ def test_class_access(validation: ModuleType) -> None:
     class Note(validation.Model):  # type: ignore[name-defined, misc]
         title = validation.Text(max_length=20)
 
+    declared = "Note.title 返回声明时的字段对象"
+    value = Note.title
     assert_equal(
-        "访问 Note.title 时还没有实例，检查读取分支返回什么",
-        expected=True,
-        actual=Note.title is vars(Note)["title"],
+        "访问 Note.title 时还没有实例，检查 __get__ 在 instance 是 None 时返回什么",
+        expected=declared,
+        actual=declared if value is vars(Note)["title"] else f"Note.title 返回了 {value!r}",
     )
 
 
@@ -98,7 +120,8 @@ def test_mutable_default(validation: ModuleType) -> None:
     first.data["labels"].append("甲")
     third = Note()
     assert_equal(
-        "修改一个实例的嵌套列表后再读已有实例和新实例，检查默认值是否逐实例复制",
+        "只给第一个实例的 data['labels'] 加了一项，已有的和后来新建的实例都不该看到它。"
+        "默认值里嵌套的列表也要逐个实例复制",
         expected=({"labels": ["甲"]}, {"labels": []}, {"labels": []}),
         actual=(first.data, second.data, third.data),
     )
@@ -121,9 +144,10 @@ def test_all_field_errors(validation: ModuleType) -> None:
         seconds=2,
     )
     assert_equal(
-        "从异常的 errors 中读取全部出错字段",
-        expected={"title", "pinned", "summary", "archived", "label"},
-        actual=set(error.errors),
+        "errors 要列出全部有问题的字段：title 和 pinned 传错，summary 漏传，"
+        "archived 和 label 的默认值不符合自己的规则",
+        expected=["archived", "label", "pinned", "summary", "title"],
+        actual=sorted(error.errors),
     )
 
 
@@ -133,21 +157,29 @@ def test_unknown_keyword(validation: ModuleType) -> None:
     class Note(validation.Model):  # type: ignore[name-defined, misc]
         title = validation.Text(max_length=4)
 
-    for values, names in (
-        ({"title": "ok", "titel": "笔误"}, {"titel"}),
-        ({"title": 42, "titel": "笔误"}, {"title", "titel"}),
-        ({"title": 42, "self": "额外输入"}, {"title", "self"}),
+    for values, names, note in (
+        ({"title": "ok", "titel": "笔误"}, ["titel"], "titel 不是声明过的字段，应当报告"),
+        (
+            {"title": 42, "titel": "笔误"},
+            ["titel", "title"],
+            "值不对的字段和没声明的字段要放进同一份错误字典",
+        ),
+        (
+            {"title": 42, "self": "额外输入"},
+            ["self", "title"],
+            "调用方传了名叫 self 的关键字，__init__ 自己的 self 要写成只能按位置传",
+        ),
     ):
         try:
             call_within(partial(Note, **values), seconds=2)
         except validation.ValidationError as error:
-            actual: set[str] | str = set(error.errors)
-        except TypeError:
-            actual = "构造器在生成字段错误前抛出了 TypeError"
+            actual: list[str] | str = sorted(error.errors)
+        except TypeError as error:
+            actual = f"还没生成字段错误就抛出了 TypeError：{error}"
         else:
-            actual = "构造成功，未报告未知字段"
+            actual = "构造成功，没有报告任何字段"
         assert_equal(
-            f"传入 {values!r} 后，未知字段应加到同一份错误字典。检查构造方法能否接收这些关键字",
+            f"用 {values!r} 创建实例：{note}",
             expected=names,
             actual=actual,
         )
@@ -167,8 +199,16 @@ def test_subclass(validation: ModuleType) -> None:
     class LabeledNote(ShortNote):
         label = validation.Text(max_length=10, default="新")
 
-    parent = Note(title="123456")
-    child = LabeledNote(title="12")
+    parent = assert_no_raise(
+        lambda: Note(title="123456"),
+        note="父类的 title 最多 6 个字符，子类把它改成 2 个，不能影响父类",
+        seconds=2,
+    )
+    child = assert_no_raise(
+        lambda: LabeledNote(title="12"),
+        note="两级子类继承并覆盖字段后，用合法的标题创建实例",
+        seconds=2,
+    )
     assert_equal(
         "查看父类和两级子类的输出，覆盖字段应留在原位，新增字段应排在后面",
         expected=(
@@ -204,8 +244,14 @@ def test_subclass(validation: ModuleType) -> None:
     class JoinedNote(Left, Right):
         pass
 
+    joined = assert_no_raise(
+        JoinedNote,
+        note="JoinedNote 的 MRO 是 Left、Right、Note。Left 没有自己声明 title，"
+        "规则和默认值都应取自 Right，不能一个来自 Note、一个来自 Right",
+        seconds=2,
+    )
     assert_equal(
-        "Left 没有自己声明标题，沿方法解析顺序应先用 Right 的标题规则和默认值",
+        "Left 没有自己声明 title，沿 MRO 往后找，应先用 Right 的规则和默认值",
         expected={"title": "短", "pinned": False},
-        actual=JoinedNote().to_dict(),
+        actual=joined.to_dict(),
     )

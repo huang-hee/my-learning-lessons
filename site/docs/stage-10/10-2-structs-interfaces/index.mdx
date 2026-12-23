@@ -2,84 +2,634 @@
 lesson: '10.2'
 language: go
 goals:
-  - 说清 Go 结构体、方法和接口之间的关系
-  - 写出一个可替换的 Store 实现
-  - 判断嵌入字段和继承之间的差异
-  - 用组合扩展已有存储行为
+  - 说清赋值、传参时结构体的哪些部分被复制，哪些部分仍然共享
+  - 给方法选对值接收者或指针接收者，看懂 `method has pointer receiver` 这个编译错误
+  - 用一个小接口隔开业务代码和存储，再用嵌入给存储加功能，说清嵌入和继承差在哪
+  - 解释为什么装着空指针的 `error` 不等于 `nil`，并避开它
+  - 用锁保护共享的 map，并用竞态检测确认没有漏加
 prerequisites:
   - '10.1'
 ---
 
 ## 为什么需要
 
-Go 没有 class 继承层次。服务代码通常用结构体保存状态，用方法表达行为，再用接口把调用方和具体实现隔开。这样可以先用内存存储开发，后面替换成数据库时不必改业务代码。
+Agent 的笔记工具要存笔记。开发时放内存里就够了，上线后换成数据库；后来又提出一个要求：每次写入都要留下记录，方便排查是谁改的。
 
-本节写一个 `Store` 接口。`MemoryStore` 保存数据，`AuditStore` 通过组合包装它并记录写入日志。
+业务代码「把笔记标题改一下」不应该跟着变三次。做法是让它只认识一个接口，背后换哪种存储都行。在仓库根目录执行：
+
+```bash
+cd lessons/stage-10/10-2-structs-interfaces/solution
+go run ./cmd/demo
+```
+
+```text title="运行输出"
+① MemoryStore
+  读回 {ID:n1 Title:差旅报销标准 Tags:[制度]}，错误 <nil>
+  读 n2：笔记不存在："n2"，是 ErrNotFound 吗：true
+② AuditStore 包着 MemoryStore
+  读回 {ID:n1 Title:差旅报销标准 Tags:[制度]}，错误 <nil>
+  读 n2：笔记不存在："n2"，是 ErrNotFound 吗：true
+  写入记录： [n1 n1]
+```
+
+①、② 跑的是同一个函数，只是传进去的存储不同。
+
+用 TypeScript 你会写 `interface Store` 和 `class MemoryStore implements Store`，再写一个 `class AuditStore extends …`。Go 里没有 `class`，没有 `implements`，也没有 `extends`，对应的东西是这几样：
+
+| 你熟悉的 | Go 里 | 差在哪 |
+| --- | --- | --- |
+| class 的字段 | 结构体 `struct` | 赋值会复制，不是引用 |
+| class 的方法 | 带接收者的函数 | 要自己决定接收者是值还是指针 |
+| `implements` | 不写，方法对得上就算 | 类似 TypeScript 的结构化类型、Python 的 `Protocol` |
+| `extends` | 嵌入一个字段 | 只是把方法提到外层，没有动态派发 |
+
+每一样都有一处和直觉不同，写错了大多能编译通过，所以要逐个看清楚。
 
 ## 原理
 
-结构体只描述数据。方法把行为绑定到接收者，接口只列出调用者需要的行为。一个类型只要拥有接口里的方法，就自动满足接口，不需要显式声明。
+这一节的例子都在 `examples` 目录里。回到仓库根目录，再进去：
 
-<Figure name="stage-10/10-2-structs-interfaces/10-2-structs-interfaces" caption="图 1　调用方依赖 Store 接口，MemoryStore 和 AuditStore 提供具体实现" alt="业务调用方指向 Store 接口，接口下方有 MemoryStore 和 AuditStore 两个实现，AuditStore 再组合一个 Store。" />
+```bash
+cd lessons/stage-10/10-2-structs-interfaces/examples
+```
 
-组合把一个值放进另一个结构体。嵌入字段可以提升方法调用，但它不会创建继承关系。`AuditStore` 仍然可以显式重写 `Put`，在委托底层实现后追加审计逻辑。
+### 结构体：赋值就是复制
+
+结构体是一组有名字的字段。反引号里的是**字段标签**，编译器不管它的内容，由用到它的库去读：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/structs/main.go" region="type"
+```
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/structs/main.go" region="create"
+```
+
+```text title="go run ./structs 的输出（①）"
+{ID:n1 Title:差旅报销 Tags:[制度]}
+{ID:n2 Title: Tags:[]}
+n3
+[{"id":"n1","title":"差旅报销","tags":["制度"]},{"id":"n2","title":""}]
+```
+
+- 没写的字段是零值，和 10.1 讲的一样，不会报「缺少字段」。
+- `&Note{…}` 创建结构体并取它的地址，得到 `*Note`。用指针访问字段还是写 `p.ID`，不用先解引用。
+- `encoding/json` 只看得到大写开头的字段，标签决定 JSON 里叫什么，`omitempty` 表示空的就不输出。10.6 写 HTTP 接口时每个请求体都会用到。
+
+再看赋值。同样两行代码，JavaScript 和 Go 的结果不同：
+
+```js file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/structs.mjs" region="copied"
+```
+
+```text title="node structs.mjs 的输出"
+a.title = 请假流程 b.title = 请假流程
+```
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/structs/main.go" region="copied"
+```
+
+```text title="go run ./structs 的输出（②）"
+a.Title = 差旅报销 b.Title = 请假流程
+```
+
+JavaScript 的变量存的是引用，两个变量指向同一个对象。Go 的变量存的就是结构体本身，`b := a` 把所有字段复制一份。传参数、从函数返回、放进 map、从 map 取出，也都是复制。
+
+但只复制一层。切片字段复制的是切片头，底层数组还是同一个：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/structs/main.go" region="shallow"
+```
+
+```text title="go run ./structs 的输出（③）"
+a.Tags = [财务] b.Tags = [财务]
+```
+
+这和 `{ ...a }` 的浅拷贝是一回事。结构体里有切片、map 或指针时，要各自独立就得自己复制那个字段，练习第 1 步会遇到。
+
+### 方法：接收者是值还是指针
+
+方法是名字前面多了一个参数的函数，这个参数叫**接收者**，相当于 `this`，但要自己起名、自己写类型：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/methods/main.go" region="counter"
+```
+
+```text title="go run ./methods 的输出"
+值接收者： 0
+指针接收者： 1
+```
+
+`AddByValue` 的接收者是 `Counter`，调用时整个结构体被复制，方法改的是副本。`AddByPointer` 的接收者是 `*Counter`，改的是原来那个。对照 Rust，前者像按值拿走一份 `Clone`，后者像 `&mut self`，区别是 Go 编译器不会提醒你改错了对象。
+
+怎么选：
+
+- 方法要修改字段，用指针。
+- 结构体里有锁，或者体积很大，用指针。
+- 小而不变的数据，比如时间、坐标，用值。
+- 同一个类型的方法尽量统一，有一个要用指针，就全用指针。
+
+第二条的「有锁」值得单独看。锁被复制之后就是另一把锁，谁也拦不住谁：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/broken/copylock.go" region="code"
+```
+
+它能编译，输出 `0`。`go vet` 能发现：
+
+```bash
+go vet broken/copylock.go
+```
+
+```text title="运行输出（节选）"
+broken/copylock.go:16:9: Add passes lock by value: command-line-arguments.Counter contains sync.Mutex
+```
+
+### 接口：方法对得上就算实现
+
+接口是一组方法签名。类型不用声明自己实现了谁，方法齐了就能用：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/interfaces/main.go" region="implicit"
+```
+
+```text title="go run ./interfaces 的输出（①）"
+欢迎！ 我是小明
+欢迎！ 我是机器人 claude
+```
+
+`User` 和 `Bot` 的代码里没有出现过 `Greeter`。这和 TypeScript 的结构化类型是一个思路，有两处不同：
+
+- TypeScript 比较整个形状，字段也算；Go 的接口里只有方法，没有字段。
+- TypeScript 的类型在运行时就没了；Go 的接口值在运行时还记着里面装的是什么类型，所以能再取出来。
+
+Java 要写 `implements`，Rust 要写 `impl Trait for Type`，都是由实现方声明。Go 不需要声明，于是接口可以**由使用方定义**：谁要调用，谁就写下自己需要的那一两个方法。接口越小，能满足它的类型越多，测试时也越容易写一个假的。
+
+标准库最常用的两个接口就各只有一个方法。`io.Reader` 是 `Read(p []byte) (n int, err error)`，`io.Writer` 是 `Write(p []byte) (n int, err error)`。文件和网络连接能读也能写，两个都实现了；HTTP 请求体、`strings.NewReader` 包起来的字符串只能读，实现了 `io.Reader`。参数写成 `io.Reader`，一个函数就能处理所有来源：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/interfaces/main.go" region="standard"
+```
+
+```text title="go run ./interfaces 的输出（②）"
+字符串有 9 个字节
+go.mod 有 32 个字节
+```
+
+### 指针接收者决定谁满足接口
+
+`*MemoryStore` 有 `Get` 方法，不代表 `MemoryStore` 也有：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/broken/methodset.go" region="code"
+```
+
+```text title="go run broken/methodset.go 的输出（节选）"
+broken/methodset.go:18:16: cannot use MemoryStore{} (value of struct type MemoryStore) as Store value in variable declaration: MemoryStore does not implement Store (method Get has pointer receiver)
+```
+
+规则是：指针 `*T` 拥有全部方法，值 `T` 只拥有值接收者的方法。前面的 `counter.AddByPointer()` 能直接写，是因为 `counter` 是变量，编译器能取到它的地址；装进接口的是一份副本，取不到原来的地址，所以编译器直接拒绝。
+
+解决办法几乎总是传指针：`&MemoryStore{}`，或者让构造函数返回指针。Go 没有构造函数语法，约定写一个普通函数，名字叫 `NewXxx`。
+
+实现和接口不在一起时，少写一个方法要到使用的地方才报错。常见的做法是在实现旁边加一行编译期检查：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step1/notes.go" region="memory-type"
+```
+
+`(*MemoryStore)(nil)` 是一个类型为 `*MemoryStore` 的空指针，把它赋给 `Store`，方法不齐就编译不过。变量名是 `_`，运行时什么都不留下。
+
+### 从接口里取回具体类型
+
+`any` 是没有任何方法的接口，所以什么都装得下，写法和用途都像 TypeScript 的 `unknown`：用之前要先判断类型。
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/interfaces/main.go" region="assert"
+```
+
+```text title="go run ./interfaces 的输出（③）"
+"claude" true
+0 false
+空的
+字符串，长度 6
+会打招呼：我是机器人 claude
+没见过的类型 float64
+```
+
+- `value.(string)` 叫**类型断言**。带 `ok` 的写法不对时给零值和 `false`；不带 `ok` 的写法不对时直接 panic。TypeScript 的 `as` 运行时什么都不检查，两者不要混淆。
+- `switch v := value.(type)` 按类型分支，进到某个分支后 `v` 就是那个类型。分支里也可以写接口，比如 `Greeter`，意思是「有这些方法就行」。
+
+业务代码里到处断言，说明接口设计得不对。如果 `Rename` 里要判断「是不是 `*MemoryStore`」，换一种存储它就坏了。
+
+### 接口值有两格，所以有「不等于 nil 的 nil」
+
+接口值里存着两样东西：里面装的是什么**类型**，以及指向**数据**的指针。两格都空，它才等于 `nil`。
+
+<Figure name="stage-10/10-2-structs-interfaces/interface-value" caption="图 1　没有赋值的 error、装着空指针的 error、装着真错误的 error" alt="三种情况各画两格。第一种 var err error，类型和数据都是 nil，err == nil 是 true。第二种把空的 *EmptyIDError 指针赋给 err，类型是 *EmptyIDError，数据是 nil，err == nil 是 false。第三种赋值 &EmptyIDError{}，类型是 *EmptyIDError，数据是地址，指向真正的结构体，err == nil 是 false。" />
+
+`error` 就是一个接口，只要求有 `Error() string` 方法，所以第二种情况很容易写出来：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/nilinterface/main.go" region="code"
+```
+
+```text title="go run ./nilinterface 的输出"
+checkWrong 返回的 err != nil： true
+checkRight 返回的 err != nil： false
+wrong 里的类型是 *main.EmptyIDError，right 里的类型是 <nil>
+```
+
+`checkWrong("n1")` 没有遇到任何问题，`problem` 是空指针。但 `return problem` 把它装进 `error`，类型那一格填上了 `*EmptyIDError`，调用方的 `err != nil` 就成立了。JavaScript、Java 里的 `null` 不带类型，没有这种情况。
+
+避开它只要两条：返回类型写 `error`，不写具体的错误类型；没有错误时直接 `return nil`，不要返回一个可能为空的指针变量。练习里写成这样，判题会告诉你「返回的 error 里装着一个空的指针」。10.3 写自定义错误时会再次用到。
+
+### 嵌入：把别人的方法提到外层
+
+要给已有的类型加功能，可以把它放进一个字段。字段有两种写法：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/embedding/main.go" region="base"
+```
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/embedding/main.go" region="embed"
+```
+
+`Named` 用普通的**具名字段**，`Worker` 只写类型名，这叫**嵌入**。嵌入的字段名就是类型名 `Logger`，它的字段和方法会被**提升**到外层，可以直接写 `w.Prefix`、`w.Start()`：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/embedding/main.go" region="use"
+```
+
+```text title="go run ./embedding 的输出"
+[具名] 开始
+字段也被提升： [嵌入]
+[嵌入] worker 7：开始
+[嵌入] 启动
+```
+
+看最后一行：`Start` 里调用了 `Info`，用的却是 `Logger` 自己的版本，没有 `worker 7`。换成 JavaScript 的继承，结果不一样：
+
+```js file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/inheritance.mjs" region="code"
+```
+
+```text title="node inheritance.mjs 的输出"
+[继承] worker 7：启动
+```
+
+<Figure name="stage-10/10-2-structs-interfaces/embedding" caption="图 2　w.Info 先到外层的方法，w.Start 直接进到 Logger，再也不会回到外层" alt="Worker 里嵌入了 Logger。w.Info 调用到 Worker 自己写的 Info，它再通过 w.Logger.Info 调用 Logger 的 Info。w.Start 调用到被提升的 Logger.Start，它通过 l.Info 调用的也是 Logger 的 Info，不经过 Worker 的 Info。" />
+
+继承里 `this` 始终是最外层的对象，父类会调到子类覆盖的方法。嵌入里 `Start` 的接收者就是那个 `Logger`，它不知道自己被谁装着。所以嵌入适合「加一层」，不适合「写个骨架，让子类填空」。要填空，就把可变的部分做成接口或函数参数传进去。
+
+嵌入的字段也可以是接口。`struct { Store }` 里能装任何一种存储，外层自动有了 `Put` 和 `Get`，于是它自己也满足 `Store`。这正是练习里 `AuditStore` 的写法：
+
+<Figure name="stage-10/10-2-structs-interfaces/store-relations" caption="图 3　Rename 只依赖 Store；两种存储都满足它，AuditStore 里面还装着一个 Store" alt="Rename 和 cmd/demo 的 business 以参数形式使用 Store 接口，接口有 Put 和 Get。MemoryStore 和 AuditStore 用虚线指向 Store，表示实现。AuditStore 另有一条实线指向 Store，表示里面装着一个 Store。" />
+
+### 多个 goroutine 共用数据要加锁
+
+Go 的 HTTP 服务每个请求都在自己的 goroutine 里执行，它们会同时访问同一个 `MemoryStore`。goroutine 10.4 再细讲，这里先当成很轻的线程，用 `go func() { … }()` 启动。启动之后不会等它，所以要用 `sync.WaitGroup` 计数：启动前 `wg.Add(1)` 加一，结束时 `wg.Done()` 减一，`wg.Wait()` 一直等到减回零。
+
+它们真的会在多个 CPU 核心上同时运行。Node 里两段同步代码不会交错，`count++` 不用保护；Go 里要保护：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/locks/main.go" region="without"
+```
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/locks/main.go" region="with"
+```
+
+```text title="go run ./locks 的输出（① 每次不同）"
+① 不加锁： 922
+② 加锁： 1000
+```
+
+- `sync.Mutex` 同一时间只让一个 goroutine 通过。零值就能用，不用初始化。
+- `sync.RWMutex` 分读锁和写锁：`RLock` 可以很多个同时持有，`Lock` 独占。读多写少时用它。
+- `defer mu.Unlock()` 紧跟在加锁后面写，函数从哪里返回都会解锁。
+- Go 的锁不可重入。拿着锁再调用另一个也要加这把锁的方法，会一直等下去。
+
+锁和数据的关系只存在于你的脑子里：Rust 的 `Mutex<T>` 不加锁就拿不到数据，Go 忘了加照样编译通过。补救办法是**竞态检测**：
+
+```bash
+go run -race ./locks
+```
+
+```text title="运行输出（节选）"
+WARNING: DATA RACE
+Read at 0x00c00019a038 by goroutine 9:
+  main.withoutLock.func1()
+      …/examples/locks/main.go:21 +0x68
+
+Previous write at 0x00c00019a038 by goroutine 7:
+  main.withoutLock.func1()
+      …/examples/locks/main.go:21 +0x78
+```
+
+它会记录运行时每次读写内存，发现两个 goroutine 没有经过同步就访问同一处、其中至少一个是写，就报告两边的位置。它只能发现**执行到了**的代码，所以要配一条真的会并发的测试。Linux 和 Windows 上使用 `-race` 需要装 C 编译器。
+
+### 泛型：看得懂就够用
+
+读 Go 项目时会遇到方括号里的类型参数，相当于 TypeScript 的尖括号：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/generics/main.go" region="code"
+```
+
+```text title="go run ./generics 的输出"
+[6 3]
+```
+
+`[T, U any]` 里的 `any` 是约束，写在类型参数后面，相当于 `extends`；要能排序就写 `cmp.Ordered`。10.1 用过的 `slices.Clone`、`maps.Keys` 都是这样写的。要表达「不同类型有同样的行为」，用接口；要表达「同一段算法处理不同类型的元素」，用泛型。
 
 ## 动手写
 
-先在仓库根目录运行 `pnpm lesson start 10.2`，然后在 `workspace/10.2/` 里按步骤修改 `storage.go`。每一步完成后运行 `go test ./...`，再从仓库根目录运行 `pnpm lesson test 10.2`。
+回到仓库根目录，把起始代码复制到 `workspace/10.2`：
 
-### 第 1 步　定义数据和接口
+<Command step={1} title="开始练习" command="pnpm lesson start 10.2" />
 
-保留 `Item` 的两个字段，声明 `Store` 的 `Put` 和 `Get` 方法。完成后应通过 2 / 7 条。
+| 文件 | 内容 |
+| --- | --- |
+| `notes.go` | `Note`、`Store` 已经写好，两种存储和 `Rename` 由你来写 |
+| `notes_test.go` | 你自己的测试，随便改 |
+| `cmd/demo/main.go` | 同一段业务代码换两种存储，不用改 |
+| `go.mod` | 模块路径和 Go 版本，不用改 |
 
-```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step1/storage.go" lines="1-28"
+已经写好的部分是全课的约定：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/solution/notes.go" region="types"
 ```
 
-### 第 2 步　实现内存存储
+`ErrNotFound` 是包级变量，调用方用 `errors.Is(err, notes.ErrNotFound)` 判断是不是「没有这条笔记」，不去比较错误文字。接口方法没有带 `context.Context`，真实的数据库存储需要它，10.5 会讲。
 
-给 `MemoryStore` 增加 map 和读写锁。`Put` 写入 Item，`Get` 找不到数据时返回 `ErrNotFound`，两个方法都要先响应已取消的 context。完成后应通过 6 / 7 条。
+`cmd/demo/main.go` 是另一个包，它按模块路径导入你写的 `notes`：
 
-```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step2/storage.go" lines="1-50"
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/starter/cmd/demo/main.go" region="business"
 ```
 
-### 第 3 步　用组合增加审计
+一个模块里放一个库包，再在 `cmd/程序名/` 下放可执行程序，是 Go 项目常见的布局。
 
-在 `AuditStore.Put` 中委托底层 Store，成功后记录 Item 的 ID，并提供 `Logs` 返回日志副本。完成后应通过 7 / 7 条。
+### 第 1 步：MemoryStore
 
-```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step3/storage.go" lines="1-80"
+先写测试。起始代码带了一条「写入后能读回」，在 `notes_test.go` 末尾再加一条，检查外面改 `Tags` 会不会影响存着的笔记：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step1/notes_test.go" region="test-copy"
 ```
+
+测试文件的导入加上 `slices`：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step1/notes_test.go" lines="3-6"
+```
+
+```bash
+cd workspace/10.2
+go test
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestMemoryStoreReadsBack (0.00s)
+    notes_test.go:14: Put 返回了错误：还没有实现
+--- FAIL: TestMemoryStoreKeepsItsOwnTags (0.00s)
+    notes_test.go:30: Put 返回了错误：还没有实现
+```
+
+再写实现。先把 `notes.go` 的导入换成三个包：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step1/notes.go" lines="4-8"
+```
+
+替换 `MemoryStore` 的类型和构造函数：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step1/notes.go" region="memory-type"
+```
+
+再替换 `Put` 和 `Get`：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step1/notes.go" region="memory-methods"
+```
+
+- `notes` 字段的零值是 nil map，写入会崩溃，所以要有构造函数把它建好。字段名小写，别的包碰不到它，只能通过方法访问。
+- `Put` 的参数 `note` 已经是副本，但 `Tags` 还和调用方共享底层数组，要 `slices.Clone`。`Get` 返回时同样要复制，否则调用方改返回值，就改到了存着的数据。
+- `fmt.Errorf` 的 `%w` 把 `ErrNotFound` 包在新错误里，既带上了 ID，又能被 `errors.Is` 认出来。
+
+`go test` 通过后，回到仓库根目录运行 `pnpm lesson test 10.2`，9 条要求中应满足 3 条。
+
+### 第 2 步：先看见竞态，再加锁
+
+现在的 `MemoryStore` 单独用没有问题。加一条并发的测试，测试文件的导入再加上 `strconv` 和 `sync`：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step2/notes_test.go" region="test-race"
+```
+
+它只检查有没有返回错误，主要是让 100 个 goroutine 同时读写，有没有竞态交给竞态检测判断。在练习目录运行：
+
+```bash
+go test -race
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+WARNING: DATA RACE
+Write at 0x00c000110e70 by goroutine 12:
+  lesson/10-2-structs-interfaces.(*MemoryStore).Put()
+      notes.go:54 +0x118
+  lesson/10-2-structs-interfaces.TestMemoryStoreConcurrently.func1()
+      notes_test.go:56 +0x8c
+
+Previous write at 0x00c000110e70 by goroutine 8:
+  lesson/10-2-structs-interfaces.(*MemoryStore).Put()
+      notes.go:54 +0x118
+```
+
+报告指向 `Put` 里写 map 的那一行。不带 `-race` 运行，多半会直接崩溃：`fatal error: concurrent map writes`。这是 Go 的 map 自带的检查，`recover` 也接不住，整个进程都会退出。
+
+`notes.go` 的导入里加上 `sync`，给结构体加一把读写锁，注释里也写明现在可以并发使用：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step2/notes.go" region="memory-type"
+```
+
+`Put` 用写锁，`Get` 用读锁：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step2/notes.go" region="memory-methods"
+```
+
+- `mu` 写在它保护的字段上面，是 Go 里约定俗成的排法，读代码的人据此知道哪些字段要加锁。
+- 读也要加锁。一个在读、一个在写，同样是竞态。
+- 检查 ID、复制切片不碰共享数据，放在加锁之前，持有锁的时间更短。
+
+再运行 `go test -race`，没有报告了。判题也带着 `-race`，应满足 4 条。
+
+### 第 3 步：只认接口的业务代码
+
+接口在测试里很有用。要检查「写入失败时 `Rename` 会不会把错误报出来」，不用真的把磁盘写满，几行就能写一个写入总是失败的存储：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step3/notes_test.go" region="test-rename"
+```
+
+`brokenStore` 从没提过 `Store`，方法对得上就能传给 `Rename`。测试文件的导入加上 `errors`，运行 `go test`：
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestRenameReturnsPutError (0.00s)
+    notes_test.go:80: Rename 返回 还没有实现，期望 磁盘满了
+```
+
+替换 `Rename`：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/examples/steps/step3/notes.go" region="rename"
+```
+
+参数类型是 `Store`，不是 `*MemoryStore`。读不到、写不进时，把错误原样返回，由调用方决定怎么办。
+
+`Get` 和 `Put` 各自加锁，中间有空档：两个请求同时改同一条笔记，后写的会盖掉先写的。这里没有数据竞争，丢掉的是业务上的更新，`-race` 发现不了。数据库里用事务或版本号解决。
+
+`go test` 通过，判题应满足 5 条。
+
+### 第 4 步：用嵌入加上写入记录
+
+测试分两半：写入成功要留下记录，写入失败不能留。后一半用的还是 `brokenStore`：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/solution/notes_test.go" region="test-audit"
+```
+
+```text title="go test 的输出（节选，行号以你的文件为准）"
+--- FAIL: TestAuditStoreRecordsOnlySuccess (0.00s)
+    notes_test.go:90: Put 返回了错误：还没有实现
+```
+
+替换 `AuditStore` 的类型和构造函数，删掉起始代码里的 `errTODO`：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/solution/notes.go" region="audit-type"
+```
+
+再替换 `Put` 和 `Written`，并**删掉手写的 `Get`**：
+
+```go file="../../../../lessons/stage-10/10-2-structs-interfaces/solution/notes.go" region="audit-methods"
+```
+
+- 没有写 `Get`，它是从嵌入的 `Store` 提升上来的。删掉之后 `AuditStore` 仍然满足 `Store`。
+- 外层的 `Put` 覆盖了提升上来的那个。里面要写 `a.Store.Put(note)`；写成 `a.Put(note)` 就是调用自己，会无限递归。
+- 先写入，成功了再记。顺序反过来，写入失败的 ID 也会留在记录里。
+- `ids` 是另一份共享数据，底层存储的锁管不到它，要有自己的锁。锁用具名字段 `mu`，不要嵌入 `sync.Mutex`，否则 `Lock` 也会被提升成 `AuditStore` 的公开方法。
+- `Written` 返回副本，理由和 `Get` 复制 `Tags` 一样。
+
+换成具名字段 `inner Store` 也可以，那样 `Get` 就要自己写一行转发。接口有十几个方法、只想改其中一个时，嵌入省事；只想暴露少数几个方法时，用具名字段更稳妥，不会把不想公开的方法一起带出来。
+
+`go test -race` 通过，判题应满足全部 9 条。再在练习目录运行 `go vet ./...`，它会顺便检查有没有复制锁。
 
 ## 常见错误
 
-- 把接口写成具体的 `*MemoryStore` 参数。调用方会失去替换实现的能力。
-- 用 nil map 直接赋值。必须在构造器里初始化 map。
-- 读写 map 时不加锁。并发请求会触发数据竞争或运行时崩溃。
-- `AuditStore` 直接复制一份数据。包装器应该委托底层 Store，避免两份状态不一致。
-- 返回内部日志切片。调用方修改返回值会破坏审计记录，应返回副本。
+<Callout type="warning" title="编译不过：method Get has pointer receiver">
+  把 `MemoryStore{}` 或解引用后的 `*store` 传给了接口参数。方法定义在指针上，只有 `*MemoryStore` 满足接口。改成传指针，或者用返回指针的构造函数 `NewMemoryStore()`。
+</Callout>
+
+<Callout type="warning" title="程序崩溃：fatal error: concurrent map writes">
+  多个 goroutine 同时写同一个 map，没有加锁。它不是 panic，`recover` 接不住。读和写都要加锁，再用 `go test -race` 确认没有漏掉的地方。
+</Callout>
+
+<Callout type="warning" title="锁也加了，竞态检测还是报错">
+  方法用了值接收者 `func (s MemoryStore) Put`。每次调用都复制出一把新锁，大家各锁各的，map 却还是同一个。改成指针接收者，`go vet` 会提示 `passes lock by value`。
+</Callout>
+
+<Callout type="warning" title="明明写入成功了，err != nil 却是 true">
+  函数里声明了 `var problem *MyError`，最后 `return problem`。空指针装进 `error` 后，类型那一格有内容，就不等于 `nil`。没有错误时直接写 `return nil`。
+</Callout>
+
+<Callout type="warning" title="读出来改了一下，还没保存，存着的笔记已经变了">
+  复制结构体时，`Tags` 只复制了切片头，底层数组还是同一个。存进去和取出来时都要 `slices.Clone`。map 字段用 `maps.Clone`。
+</Callout>
+
+<Callout type="warning" title="写入记录里有这个 ID，存储里却没有这条笔记">
+  先记录、后写入，写入失败时记录已经留下了。先调用 `a.Store.Put`，返回 `nil` 之后再追加记录。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="Go 类型如何满足接口？" options={['只要拥有接口列出的全部方法','在类型声明后写 implements Store','把接口嵌入结构体就自动继承全部业务行为','运行时向接口注册类型']} answer={1} explanation="Go 用方法集合判断接口满足关系，不需要 implements 关键字。" />
-<Quiz type="single" question="为什么 MemoryStore 要使用读写锁？" options={['让 map 自动排序','保护并发读写同一个 map 的操作','让编译器生成 getter','把结构体变成可替换的接口类型']} answer={2} explanation="普通 map 不能并发读写，锁保护共享状态。" />
-<Quiz type="single" question="AuditStore 的正确职责是什么？" options={['复制一份数据并让两份状态分别更新且分别写入','把 Store 接口改成数据库连接','调用底层 Store 成功后记录审计信息','隐藏所有错误并返回零值']} answer={3} explanation="组合包装器应该委托底层行为，再增加自己的横切逻辑。" />
-<Quiz type="single" question="嵌入字段和继承的差别是什么？" options={['嵌入会创建父子类型关系并自动继承行为','嵌入只能用于基本类型','嵌入只能出现在接口中','嵌入提升方法调用，但不会创建继承层次']} answer={4} explanation="嵌入是组合，方法可以被提升调用，但类型之间没有继承关系。" />
-<Quiz type="single" question="为什么 Logs 要返回副本？" options={['防止调用方通过返回值修改内部切片','副本能让日志自动持久化到独立存储','切片只有复制后才能遍历','Go 不允许返回切片']} answer={1} explanation="返回内部切片会暴露可变状态，副本保留 AuditStore 的封装边界。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question={'`a := Note{Title: "旧", Tags: []string{"x"}}`，`b := a`，`b.Title = "新"`，`b.Tags[0] = "y"`。现在 `a` 是什么？'}
+  options={['Title 是新，Tags 是 [y]', 'Title 是旧，Tags 是 [x]', 'Title 是旧，Tags 是 [y]', 'Title 是新，Tags 是 [x]']}
+  answer={3}
+  explanation="赋值复制了结构体的每个字段，Title 各有一份。Tags 复制的是切片头，两边指向同一个底层数组，改元素会互相影响。"
+/>
+
+<Quiz
+  type="single"
+  question="`type Counter struct{ n int }`，方法是 `func (c Counter) Add() { c.n++ }`。执行 `c := &Counter{}`，`c.Add()`，`c.Add()` 之后，`c.n` 是多少？"
+  options={['0', '1', '2', '编译不过，c 是指针，不能调用值接收者的方法']}
+  answer={1}
+  explanation="起作用的是方法怎么定义，不是变量是不是指针。通过指针调用值接收者的方法时，Go 先解引用再复制一份，两次加的都是副本。指针可以调用全部方法，所以能编译。"
+/>
+
+<Quiz
+  type="single"
+  question="`func find(id string) *NotFoundError` 找到时返回 `nil`。调用方写 `var err error = find(id)`，`if err != nil { … }`。找到时会怎样？"
+  options={['不进入 if，nil 就是 nil', '编译不过，类型不一致', '运行时 panic：空指针', '进入 if，err 里装着类型']}
+  answer={4}
+  explanation="find 返回的是 *NotFoundError 类型的空指针，赋给 error 时类型那一格被填上，err 就不等于 nil。让 find 的返回类型直接写 error 就没有这个问题。"
+/>
+
+<Quiz
+  type="single"
+  question="`Base` 有 `Name()` 返回「base」，`Hello()` 打印 `b.Name()`。`Child` 嵌入 `Base`，自己又写了返回「child」的 `Name()`。`Child{}.Hello()` 打印什么？"
+  options={['child，外层的方法优先', 'base，Hello 的接收者是 Base', '编译不过，Name 有两个', '先 base 后 child，两个都调用']}
+  answer={2}
+  explanation="Hello 是从 Base 提升上来的，它的接收者是里面的 Base，不知道外面有 Child。外层优先只在直接写 child.Name() 时成立。JavaScript 的继承会打印 child，因为 this 是最外层的对象。"
+/>
+
+<Quiz
+  type="multi"
+  question="`MemoryStore` 的 `Put` 加了写锁，`Get` 没加锁。哪些说法正确？"
+  options={['一个 goroutine 在读、另一个在写，仍然是数据竞争', '只要没有两个同时写，就是安全的', '测试里没有并发读写时，-race 也不会报告', '-race 通过了，就证明代码里没有竞态']}
+  answer={[1, 3]}
+  explanation="两边只要有一个是写，又没有同步，就是竞态，所以读也要加锁。竞态检测只看实际执行到的读写，没有报告只说明这次没碰到，不能当成证明。"
+/>
+
+<Quiz
+  type="single"
+  question="`AuditStore` 嵌入了 `Store`，它的 `Put` 里写了 `if err := a.Put(note); err != nil`。运行会怎样？"
+  options={['调用底层的 Put，正常工作', '编译不过，Put 有歧义', 'Store 的 Put 执行两次', '不停调用自己，直到栈溢出']}
+  answer={4}
+  explanation="外层有同名方法时，a.Put 就是外层自己这个。要调用被覆盖的那个，得写出字段名：a.Store.Put(note)，相当于 super.put(note)。"
+/>
+
+<Quiz
+  type="single"
+  question="业务代码只需要按 ID 读笔记，数据库包提供的 `*sqlstore.DB` 有 15 个方法。`func Show(…)` 的参数怎么写最合适？"
+  options={['在业务包里定义只有 Get 的接口', '直接用 *sqlstore.DB，类型最准确', '让数据库包导出一个含 15 个方法的接口', '用 any，函数里再做类型断言']}
+  answer={1}
+  explanation="Go 的接口不需要实现方声明，使用方可以只写自己要的方法，*sqlstore.DB 自动满足。这样测试时写一个只有 Get 的假对象就行；15 个方法的接口，假对象也得写 15 个。"
+/>
 
 ## 练习
 
-- Item 保存 ID 和 Value 字段
-- Store 接口可以接受替代实现
-- MemoryStore 能写入并读回 Item
-- 缺失键返回 ErrNotFound
-- 已取消的 context 会让 Put 立即返回
-- AuditStore 委托底层 Store 并记录日志
-- 并发写入和读取不会丢失数据
+在 `workspace/10.2/notes.go` 里按「动手写」实现两种存储和 `Rename`。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
+
+- MemoryStore 写入后能读回同一条笔记，ID 相同时覆盖
+- MemoryStore 读不到时返回 ErrNotFound，ID 为空时拒绝写入
+- 外面改动 Tags，不影响 MemoryStore 里存着的笔记
+- 多个 goroutine 同时读写 MemoryStore，没有数据竞争，一条不丢
+- Rename 换一种存储也能用，读写失败时返回原来的错误
+- AuditStore 把读写交给底层存储，读到的就是底层的笔记
+- AuditStore 按顺序记下写入成功的 ID，写入失败时不记，并返回原来的错误
+- 改动 Written 返回的切片，不影响已有的记录
+- 多个 goroutine 同时通过 AuditStore 写入，没有数据竞争，记录一条不少
+
+<Command step={1} title="开始练习" command="pnpm lesson start 10.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 10.2" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 10.2 --mine" />
+
+<Note>判题带着 `-race` 运行，会报告数据竞争发生在哪个文件第几行。电脑上没有 C 编译器时，判题会提醒这次没有检查数据竞争，其余要求照常检查。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 写一个 `ReadOnlyStore`，嵌入 `Store`，`Put` 永远返回错误。把它、`AuditStore`、`MemoryStore` 按不同顺序套在一起，先想清楚写入失败时 `AuditStore` 会不会留下记录，再写测试验证。
+2. 给 `Store` 接口加一个 `Delete(id string) error`，先不写实现，在练习目录运行 `go test ./...`。编译器停在 `var _ Store = (*MemoryStore)(nil)` 这一行。给 `MemoryStore` 补上 `Delete` 再运行，下一处报错在测试里的 `brokenStore`。`AuditStore` 从头到尾没有报错，想想为什么；再想想通过 `AuditStore` 删除时，写入记录会不会知道。
 
 ## 小结
 
-结构体保存状态，方法提供行为，接口描述调用方需要的最小契约。组合可以在保留原行为的同时增加审计、缓存或指标。
+- 结构体赋值、传参都会复制，但只复制一层；切片和 map 字段要各自独立，得自己复制。
+- 要修改字段或者带锁的类型，方法一律用指针接收者。这时只有指针满足接口，构造函数也返回指针。
+- 接口不用声明实现，由使用方定义，越小越好。业务代码只依赖接口，测试时就能换成几行的假对象。
+- 接口值有类型和数据两格，都空才等于 `nil`。没有错误就写 `return nil`。
+- 嵌入把字段和方法提升到外层，外层可以覆盖。它不是继承，里面的方法调不到外层的版本。
+- 共享的数据，读和写都要加锁。编译器不检查，要写并发的测试，用 `-race` 运行。
 
 ## 延伸阅读
 
-- [Go 官方文档：结构体](https://go.dev/tour/moretypes/2)
-- [Go 官方文档：接口](https://go.dev/tour/methods/9)
+<ReadingList
+  links={[
+    { title: 'Effective Go：Interfaces and other types', href: 'https://go.dev/doc/effective_go#interfaces_and_types' },
+    { title: 'Effective Go：Embedding', href: 'https://go.dev/doc/effective_go#embedding' },
+    { title: 'Go FAQ：为什么我的 nil error 不等于 nil', href: 'https://go.dev/doc/faq#nil_error' },
+    { title: 'Go FAQ：方法该用值接收者还是指针接收者', href: 'https://go.dev/doc/faq#methods_on_values_or_pointers' },
+    { title: 'Go Wiki：Code Review Comments（接口、接收者）', href: 'https://go.dev/wiki/CodeReviewComments' },
+    { title: 'Go 官方文档：Data Race Detector', href: 'https://go.dev/doc/articles/race_detector' },
+    { title: 'Go 官方教程：Getting started with generics', href: 'https://go.dev/doc/tutorial/generics' },
+  ]}
+/>

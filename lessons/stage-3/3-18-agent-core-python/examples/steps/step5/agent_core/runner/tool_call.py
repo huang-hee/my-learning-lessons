@@ -112,9 +112,9 @@ async def execute_tool(
     deps: ExecutorDeps, run: Run, tool: Tool[Any], call_id: str, args: dict[str, object]
 ) -> ToolOutcome:
     seconds = deps.config.tool_timeout_ms / 1000
-    context = ToolContext(db=deps.db, owner=run.owner, run_id=run.id)
+    context = ToolContext(owner=run.owner, run_id=run.id)
     try:
-        result = await wait_at_most(tool.execute(args, context), seconds)
+        output = await wait_at_most(tool.execute(args, context), seconds)
     except ToolTimedOut:
         message = f"工具执行超过 {deps.config.tool_timeout_ms} 毫秒"
         record_failure(deps, run, tool.name, call_id, "tool_timeout", message)
@@ -123,14 +123,17 @@ async def execute_tool(
     except ToolError as error:
         return record_failure(deps, run, tool.name, call_id, "tool_error", str(error))
 
-    content = to_json_text(result)
+    content = to_json_text(output.result)
 
     def save_result() -> None:
         at = now()
+        # 工具的写入和它的记录在同一个事务里：任务已经结束时，两者都不会发生
+        if output.persist is not None:
+            output.persist(deps.db)
         record_tool_result(deps.db, call_id, result=content, updated_at=at)
         insert_tool_message(deps, run, call_id, tool.name, content, at)
 
-    data: dict[str, object] = {"call_id": call_id, "result": result}
+    data: dict[str, object] = {"call_id": call_id, "result": output.result}
     if deps.events.append(run.id, "tool.completed", data, save_result) is None:
         return STOP
     return ToolOutcome(content)

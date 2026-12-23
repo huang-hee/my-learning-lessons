@@ -1,0 +1,148 @@
+{
+  "cases": [
+    {
+      "mistake": "方法名和签名都对，传进去还是报 E0277",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "impl PolicyStore for FileStore {\n    fn get(",
+          "replace": "impl FileStore {\n    pub fn get("
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "两个分支各返回一种后端，报 E0308",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": ") -> Option<Box<dyn PolicyStore>> {\n    match mode {\n        \"memory\" => Some(Box::new(memory)),\n        \"file\" => Some(Box::new(files)),",
+          "replace": ") -> Option<impl PolicyStore> {\n    match mode {\n        \"memory\" => Some(memory),\n        \"file\" => Some(files),"
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "给 trait 加了一个泛型方法，dyn PolicyStore 全部报 E0038",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    fn get(&self, id: &PolicyId) -> Lookup;\n}",
+          "replace": "    fn get(&self, id: &PolicyId) -> Lookup;\n    fn load<T: From<String>>(&self, id: &PolicyId) -> Result<Option<T>, StoreError> {\n        Ok(self.get(id)?.map(T::from))\n    }\n}"
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "选出来的后端装在 Box 里，放进泛型就报 E0277",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "impl<S: PolicyStore + ?Sized> PolicyStore for Box<S> {\n    fn get(&self, id: &PolicyId) -> Lookup {\n        (**self).get(id)\n    }\n}\n",
+          "replace": ""
+        }
+      ],
+      "expect": "compile-error"
+    },
+    {
+      "mistake": "编译通过，一查盒子里的后端程序就崩溃",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        (**self).get(id)\n",
+          "replace": "        self.get(id)\n"
+        }
+      ],
+      "fails": [
+        "组合后端用泛型装下任意两个后端，先查前一个，查不到再查后一个，读取错误原样返回，装在 Box 里的后端也能放进去"
+      ]
+    },
+    {
+      "shortcut": "组合后端用 .ok() 把读取失败当成查不到",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        match self.first.get(id)? {\n",
+          "replace": "        match self.first.get(id).ok().flatten() {\n"
+        }
+      ],
+      "fails": [
+        "组合后端用泛型装下任意两个后端，先查前一个，查不到再查后一个，读取错误原样返回，装在 Box 里的后端也能放进去"
+      ]
+    },
+    {
+      "shortcut": "内存后端只比较版本，不看库名和文档名",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            if stored_id == id {\n",
+          "replace": "            if stored_id.version == id.version {\n"
+        }
+      ],
+      "fails": ["内存后端按库、文档和版本读取对应的制度正文"]
+    },
+    {
+      "shortcut": "所有读取错误都当成制度不存在",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            Err(source) => Err(StoreError::Read { path, source }),\n",
+          "replace": "            Err(_) => Ok(None),\n"
+        }
+      ],
+      "fails": ["文件后端遇到除找不到文件之外的读取错误时，返回路径和原始错误"]
+    },
+    {
+      "shortcut": "不看选项，固定装入内存后端",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        \"file\" => Some(Box::new(files)),\n",
+          "replace": "        \"file\" => {\n            drop(files);\n            Some(Box::new(memory))\n        }\n"
+        }
+      ],
+      "fails": ["运行时能按选项使用内存或文件后端，未知选项不选后端"]
+    },
+    {
+      "shortcut": "组合后端不用泛型，把两个后端都装进 Box",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "pub struct Layered<A, B> {\n    first: A,\n    second: B,\n}",
+          "replace": "pub struct Layered {\n    first: Box<dyn PolicyStore>,\n    second: Box<dyn PolicyStore>,\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "impl<A, B> Layered<A, B> {\n    pub fn new(first: A, second: B) -> Self {\n        Self { first, second }",
+          "replace": "impl Layered {\n    pub fn new(first: impl PolicyStore + 'static, second: impl PolicyStore + 'static) -> Self {\n        Self {\n            first: Box::new(first),\n            second: Box::new(second),\n        }"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "impl<A: PolicyStore, B: PolicyStore> PolicyStore for Layered<A, B> {",
+          "replace": "impl PolicyStore for Layered {"
+        }
+      ],
+      "fails": [
+        "组合后端用泛型装下任意两个后端，先查前一个，查不到再查后一个，读取错误原样返回，装在 Box 里的后端也能放进去"
+      ]
+    },
+    {
+      "shortcut": "类型参数只挂个名，里面还是两个 Box<dyn PolicyStore>",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "pub struct Layered<A, B> {\n    first: A,\n    second: B,\n}",
+          "replace": "pub struct Layered<A, B> {\n    first: Box<dyn PolicyStore>,\n    second: Box<dyn PolicyStore>,\n    kinds: std::marker::PhantomData<(A, B)>,\n}"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "impl<A, B> Layered<A, B> {\n    pub fn new(first: A, second: B) -> Self {\n        Self { first, second }",
+          "replace": "impl<A: PolicyStore + 'static, B: PolicyStore + 'static> Layered<A, B> {\n    pub fn new(first: A, second: B) -> Self {\n        Self {\n            first: Box::new(first),\n            second: Box::new(second),\n            kinds: std::marker::PhantomData,\n        }"
+        }
+      ],
+      "fails": [
+        "组合后端用泛型装下任意两个后端，先查前一个，查不到再查后一个，读取错误原样返回，装在 Box 里的后端也能放进去"
+      ]
+    }
+  ]
+}

@@ -80,6 +80,7 @@ const MIGRATIONS: readonly string[] = [
   );
   `,
   'ALTER TABLE runs ADD COLUMN agent_snapshot TEXT;',
+  'CREATE INDEX notes_owner ON notes(owner);',
 ];
 
 export function migrate(db: Database): void {

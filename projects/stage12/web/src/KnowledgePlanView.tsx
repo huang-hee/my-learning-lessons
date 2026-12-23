@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Citation, KnowledgePlan } from './api';
+import { useDirtyReport } from './useDirtyReport';
 
 export function citationKey(citation: Citation): string {
   return JSON.stringify([
@@ -61,6 +62,7 @@ export function KnowledgePlanView({
   preview,
   submit,
   back,
+  onDirtyChange,
 }: {
   plan: KnowledgePlan;
   busy: boolean;
@@ -69,10 +71,12 @@ export function KnowledgePlanView({
   preview: (title: string) => Promise<boolean>;
   submit: () => void;
   back: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [mode, setMode] = useState<'plan' | 'edit' | 'preview'>('plan');
   const [draft, setDraft] = useState(plan.arguments.title);
   const title = draft.trim();
+  useDirtyReport(mode === 'edit' && draft !== plan.arguments.title, onDirtyChange);
   if (submitting) {
     return (
       <div className="view">

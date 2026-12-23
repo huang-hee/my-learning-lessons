@@ -176,8 +176,8 @@ server.on('upgrade', (req, browser: Socket, head: Buffer) => {
   upstream.end();
 });
 
-server.listen(pagePort, () => {
-  console.log(`示例页：http://localhost:${pagePort}/ （网关在 ${gatewayPort} 端口）`);
+server.listen(pagePort, '127.0.0.1', () => {
+  console.log(`示例页：http://127.0.0.1:${pagePort}/ （网关在 ${gatewayPort} 端口）`);
 });
 // endregion 页面服务器
 

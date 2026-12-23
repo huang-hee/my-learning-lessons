@@ -12,22 +12,37 @@ export interface Session {
   archived: boolean;
 }
 
+/** 整个列表的快照。数据源每执行一次写入，revision 加 1 */
 export interface ListSnapshot {
   revision: number;
   rows: readonly Session[];
 }
 
-export type ResponseMode = 'normal' | 'slow' | 'fail';
+export interface SessionDetail {
+  id: string;
+  title: string;
+  archived: boolean;
+  messages: readonly string[];
+}
+
+export interface ArchiveRequest {
+  id: string;
+  archived: boolean;
+  /** 幂等键：同一次操作重试时传同一个，数据源只执行一次 */
+  key?: string;
+}
+
+/** 请求发出去了，但是没有等到响应：可能已经执行，也可能没有 */
+export class UnknownResultError extends Error {}
 
 export interface SessionApi {
-  list(account: AccountId, mode: ResponseMode): Promise<ListSnapshot>;
-  setArchived(
-    account: AccountId,
-    sessionId: string,
-    archived: boolean,
-    mode: ResponseMode,
-  ): Promise<ListSnapshot>;
+  list(account: AccountId, signal?: AbortSignal): Promise<ListSnapshot>;
+  detail(account: AccountId, id: string, signal?: AbortSignal): Promise<SessionDetail>;
+  setArchived(account: AccountId, request: ArchiveRequest): Promise<ListSnapshot>;
 }
+
+export type ReadMode = 'normal' | 'slow' | 'fail';
+export type WriteMode = 'normal' | 'slow' | 'fail' | 'lost' | 'dropped';
 
 const seed: Record<AccountId, Session[]> = {
   reviewer: [
@@ -46,37 +61,68 @@ const seed: Record<AccountId, Session[]> = {
   ],
 };
 
-const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(signal.reason as Error);
+    });
+  });
+}
 
-export function createSessionApi(): SessionApi {
-  const lists: Record<AccountId, ListSnapshot> = {
-    reviewer: { revision: 0, rows: seed.reviewer.map((row) => ({ ...row })) },
-    coordinator: { revision: 0, rows: seed.coordinator.map((row) => ({ ...row })) },
-  };
+/** 教学数据源：数据在内存里，可以指定下一次请求怎样回应 */
+export function createSessionApi() {
+  const modes: { read: ReadMode; write: WriteMode } = { read: 'normal', write: 'normal' };
+  const lists = structuredClone({
+    reviewer: { revision: 0, rows: seed.reviewer },
+    coordinator: { revision: 0, rows: seed.coordinator },
+  });
+  const attempted = new Set<string>();
+  const executed = new Set<string>();
 
-  function snapshot(account: AccountId): ListSnapshot {
+  function execute(account: AccountId, { id, archived, key }: ArchiveRequest) {
+    // 见过的幂等键不再执行，直接把现在的列表还回去
+    if (key !== undefined && executed.has(key)) return;
     const list = lists[account];
-    return { revision: list.revision, rows: list.rows.map((row) => ({ ...row })) };
+    const row = list.rows.find((item) => item.id === id);
+    if (!row) throw new Error('会话不存在');
+    row.archived = archived;
+    list.revision += 1;
+    if (key !== undefined) executed.add(key);
   }
 
-  return {
-    async list(account, mode) {
-      // 刻意在等待前取快照，用于回放旧读取晚到的场景。
-      const response = snapshot(account);
-      await wait(mode === 'slow' ? 2600 : 300);
+  const api: SessionApi = {
+    async list(account, signal) {
+      // 故意在等待之前取快照，这样能看到旧的读取晚到
+      const response = structuredClone(lists[account]);
+      const mode = modes.read;
+      await wait(mode === 'slow' ? 2600 : 300, signal);
       if (mode === 'fail') throw new Error('列表请求失败');
       return response;
     },
-    async setArchived(account, sessionId, archived, mode) {
-      await wait(mode === 'normal' ? 450 : 2300);
-      if (mode === 'fail') throw new Error('归档请求失败');
-      const { revision, rows } = lists[account];
-      if (!rows.some((row) => row.id === sessionId)) throw new Error('会话不存在');
-      lists[account] = {
-        revision: revision + 1,
-        rows: rows.map((row) => (row.id === sessionId ? { ...row, archived } : row)),
-      };
-      return snapshot(account);
+    async detail(account, id, signal) {
+      const mode = modes.read;
+      await wait(mode === 'slow' ? 2600 : 300, signal);
+      if (mode === 'fail') throw new Error('详情请求失败');
+      const row = lists[account].rows.find((item) => item.id === id);
+      if (!row) throw new Error('会话不存在');
+      const { title, archived, detail } = row;
+      return { id, title, archived, messages: [`请核对：${detail}`, '已经核对完，结论见草稿。'] };
+    },
+    async setArchived(account, request) {
+      // 用同一个幂等键重试时，这次正常回应
+      const retried = request.key !== undefined && attempted.has(request.key);
+      const mode = retried ? 'normal' : modes.write;
+      if (request.key !== undefined) attempted.add(request.key);
+      await wait(mode === 'normal' ? 450 : mode === 'lost' || mode === 'dropped' ? 1200 : 2300);
+      if (mode === 'fail') throw new Error('数据源拒绝了这次操作');
+      if (mode === 'dropped') throw new UnknownResultError('等待响应超时');
+      execute(account, request);
+      if (mode === 'lost') throw new UnknownResultError('等待响应超时');
+      return structuredClone(lists[account]);
     },
   };
+  return { ...api, modes };
 }

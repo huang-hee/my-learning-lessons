@@ -72,12 +72,14 @@ export function EnterpriseConnector({
   active,
   back,
   changeToken,
+  onDirtyChange,
 }: {
   api: EnterpriseApi & Pick<TaskApi, 'listTasks'>;
   workspaceId: string;
   active: boolean;
   back: () => void;
   changeToken: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { overview, readFailure, writeFailure, pendingCreate, busy, refresh, perform } =
     useEnterprise(api, workspaceId, active);
@@ -253,6 +255,7 @@ export function EnterpriseConnector({
             if (pendingCreate) void perform(pendingCreate, created);
           }}
           changeToken={changeToken}
+          onDirtyChange={onDirtyChange}
           back={() => {
             focusAfterRender.current = 'new';
             setCreating(false);

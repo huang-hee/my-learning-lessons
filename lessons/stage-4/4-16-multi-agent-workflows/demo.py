@@ -1,133 +1,126 @@
-"""从练习目录加载 workflow，展示虚构语料上的路由、并发、失败和取消。"""
+"""从练习目录加载 workflow 和 engine，展示路线、漏来源、失败、取消，和同一流程的图。不请求模型。"""
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
-# lesson demo 以参考答案或学习者的练习目录为当前目录。
+LESSON = Path(__file__).resolve().parent
+# lesson demo 以参考答案或学习者的练习目录为当前目录
 sys.path.insert(0, str(Path.cwd()))
-from workflow import Evidence, EvidenceSet, Request, Source, run_workflow  # noqa: E402
+from engine import run_graph  # noqa: E402
+from graph import Event, decide, release, retry, start_run  # noqa: E402
+from workflow import EvidenceSet, Rejected, Report, Request, Source, run_workflow  # noqa: E402
 
 from agents import research_agent, writer_agent  # noqa: E402
+from nodes import node_types  # noqa: E402
 
 
-# region signals
-async def show_success() -> None:
-    print("第 1 幕｜速览只查手册")
-    result = await run_workflow(Request("差旅报销", "brief"), research_agent, writer_agent)
-    print_draft(result)
-
-    print("\n第 2 幕｜对照时，两路调研都启动才放行")
-    started: dict[Source, asyncio.Event] = {"handbook": asyncio.Event(), "faq": asyncio.Event()}
-
-    async def research(topic: str, source: Source) -> EvidenceSet:
-        print(f"调研开始：{source}")
-        started[source].set()
-        other: Source = "faq" if source == "handbook" else "handbook"
-        await started[other].wait()
-        evidence = await research_agent(topic, source)
-        print(f"调研完成：{source}")
-        return evidence
-
-    async def write(request: Request, evidence: EvidenceSet) -> EvidenceSet:
-        print("写作收到：" + "、".join(item.source for item in evidence))
-        return await writer_agent(request, evidence)
-
-    async with asyncio.timeout(1.5):
-        result = await run_workflow(Request("差旅报销", "compare"), research, write)
-        print_draft(result)
+def print_report(report: Report) -> None:
+    if not report.items:
+        print("  没有稿件")
+    for item in report.items:
+        print(f"  - {item.text} [{item.source}]")
+    if report.missing:
+        print(f"  缺少的来源：{'、'.join(report.missing)}")
 
 
-# endregion signals
+async def broken_faq(topic: str, source: Source) -> EvidenceSet:
+    if source == "faq":
+        print("  问答库断线")
+        raise ConnectionError("问答库读不出来")
+    try:
+        await asyncio.sleep(0.05)
+        return await research_agent(topic, source)
+    finally:
+        print("  手册调研结束")
 
 
-def print_draft(result: EvidenceSet) -> None:
-    if not result:
-        print("无稿件")
-        return
-    for item in result:
-        print(f"- {item.text} [{item.source}]")
+async def show_brief() -> None:
+    print("第 1 幕　速览只查手册")
+    print_report(await run_workflow(Request("差旅报销", "brief"), research_agent, writer_agent))
 
 
-async def show_unsupported() -> None:
-    print("\n第 3 幕｜有来源名称也可能伪造证据")
+async def show_left_out() -> None:
+    print("\n第 2 幕　对照稿漏掉了问答库")
 
-    async def write(request: Request, evidence: EvidenceSet) -> EvidenceSet:
-        return (Evidence("handbook", "三十日内可补交。"),)
+    async def handbook_only(request: Request, evidence: EvidenceSet) -> EvidenceSet:
+        return tuple(item for item in evidence if item.source == "handbook")
 
     try:
-        result = await run_workflow(Request("差旅报销", "brief"), research_agent, write)
-    except ValueError as exc:
-        print(f"拒绝交付：{exc}")
-    else:
-        print_draft(result)
+        request = Request("差旅报销", "compare")
+        print_report(await run_workflow(request, research_agent, handbook_only))
+    except Rejected as error:
+        print(f"  不交付：{error}")
 
 
 async def show_failure() -> None:
-    print("\n第 4 幕｜问答调研失败，工作流取消手册调研")
-    handbook_started = asyncio.Event()
-
-    async def research(topic: str, source: Source) -> EvidenceSet:
-        if source == "faq":
-            await handbook_started.wait()
-            print("问答失败")
-            raise OSError("问答资料暂不可读")
+    print("\n第 3 幕　问答库读不出来")
+    for allow_gaps in (False, True):
+        print(f"  允许带缺口：{allow_gaps}")
+        request = Request("差旅报销", "compare", allow_gaps)
         try:
-            handbook_started.set()
-            await asyncio.Event().wait()
-            return await research_agent(topic, source)
-        finally:
-            print("手册调研已清理")
-
-    async with asyncio.timeout(1.5):
-        try:
-            await run_workflow(Request("差旅报销", "compare"), research, writer_agent)
-        except* OSError as group:
-            print("调用方收到调研错误：" + "、".join(str(error) for error in group.exceptions))
+            print_report(await run_workflow(request, broken_faq, writer_agent))
+        except* OSError as errors:
+            print(f"  不交付：{errors.exceptions[0]}")
 
 
 async def show_cancel() -> None:
-    print("\n第 5 幕｜调用方在写作时取消整个工作流")
-    writing_started = asyncio.Event()
+    print("\n第 4 幕　写作时，调用方取消")
+    writing = asyncio.Event()
 
-    async def write(request: Request, evidence: EvidenceSet) -> EvidenceSet:
+    async def slow_writer(request: Request, evidence: EvidenceSet) -> EvidenceSet:
         try:
-            writing_started.set()
-            print("写作开始，等待结果")
-            await asyncio.Event().wait()
+            writing.set()
+            await asyncio.sleep(3600)
             return evidence
         finally:
-            print("写作已清理")
+            print("  写作清理完了")
 
-    async with asyncio.timeout(1.5):
-        async with asyncio.TaskGroup() as group:
-            task = group.create_task(
-                run_workflow(Request("差旅报销", "brief"), research_agent, write)
-            )
-            watcher = group.create_task(writing_started.wait())
-            finished, _ = await asyncio.wait(
-                {task, watcher},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if task in finished:
-                watcher.cancel()
-                return
-            print("调用方请求取消")
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                print("调用方收到取消")
+    request = Request("差旅报销", "brief")
+    task = asyncio.create_task(run_workflow(request, research_agent, slow_writer))
+    await asyncio.wait({task, asyncio.create_task(writing.wait())}, return_when="FIRST_COMPLETED")
+    task.cancel()
+    try:
+        await task
+        print("  没有等到取消")
+    except asyncio.CancelledError:
+        print("  调用方收到取消")
+
+
+async def show_graph() -> None:
+    print("\n第 5 幕　同一个流程，写成图再跑")
+    graph = json.loads((LESSON / "report.json").read_text(encoding="utf-8"))
+    types = node_types(broken_faq, writer_agent)
+    workflow = release("travel-report", 3, graph, types)
+    run = start_run(workflow, {"request": {"topic": "差旅报销", "mode": "compare"}})
+
+    def show(event: Event) -> None:
+        data = event["data"]
+        note = f"：{data['error']['message']}" if "error" in data else ""
+        note += "（沿用）" if data.get("reused") else ""
+        print(f"  {event['type']} {data.get('node_id', '')}{note}")
+
+    await run_graph(run, workflow, types, show)
+    if run.status != "failed":
+        print(f"  停在 {run.status}")
+        return
+    print("  —— 问答库修好了，重试 ——")
+    run, types = retry(run, []), node_types(research_agent, writer_agent)
+    await run_graph(run, workflow, types, show)
+    decide(run, "review", True, show)
+    await run_graph(run, workflow, types, show)
 
 
 async def main() -> None:
-    for scene in (show_success, show_unsupported, show_failure, show_cancel):
+    for scene in (show_brief, show_left_out, show_failure, show_cancel, show_graph):
         try:
-            await scene()
+            async with asyncio.timeout(5):
+                await scene()
         except TimeoutError:
-            print("仍在等任务，示例停止等待")
-        except Exception as exc:
-            print(f"工作流报错：{exc}")
+            print("  等了 5 秒没有结果，这一幕停在这里")
+        except Exception as error:
+            print(f"  报错：{type(error).__name__}：{error}")
 
 
 if __name__ == "__main__":

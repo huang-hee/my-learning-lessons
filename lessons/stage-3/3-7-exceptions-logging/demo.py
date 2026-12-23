@@ -1,14 +1,17 @@
 """用同一个脚本观察起始代码和参考答案。"""
 
 import asyncio
+import gc
 import io
 import logging
 import sys
+import threading
 from pathlib import Path
 
 if str(Path.cwd()) not in sys.path:
     sys.path.insert(0, str(Path.cwd()))
 
+from app_logging import configure_logging  # noqa: E402
 from executor import ToolCall, ToolError, run_batch, run_tool  # noqa: E402
 from request_logs import handle_request, make_handler  # noqa: E402
 
@@ -93,6 +96,42 @@ async def show_logs() -> None:
     print(f"日志出现原始参数：{'是' if SAMPLE_PRIVATE in stream.getvalue() else '否'}")
 
 
+def show_startup() -> None:
+    print("④ 应用入口配置日志，再模拟一次没人接住的异常", flush=True)
+    configure_logging(sys.stdout)
+    logging.getLogger("app").info("server_started")
+    logging.getLogger("httpx").info("HTTP Request: GET https://api.example.com/?key=demo-key")
+    try:
+        raise RuntimeError(f"启动失败 {SAMPLE_PRIVATE}")
+    except RuntimeError as error:
+        sys.excepthook(type(error), error, error.__traceback__)
+
+
+# region background
+def show_background() -> None:
+    print("⑤ 线程和任务里没人接住的异常", flush=True)
+
+    def export() -> None:
+        raise OSError(f"写入失败 {SAMPLE_PRIVATE}")
+
+    thread = threading.Thread(target=export)
+    thread.start()
+    thread.join()
+
+    async def refresh() -> None:
+        raise ConnectionError(f"缓存断开 {SAMPLE_PRIVATE}")
+
+    async def start_and_forget() -> None:
+        asyncio.create_task(refresh())
+        await asyncio.sleep(0.01)
+        gc.collect()
+
+    asyncio.run(start_and_forget())
+
+
+# endregion background
+
+
 async def main() -> None:
     await show_chain()
     await show_group()
@@ -101,3 +140,5 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+    show_startup()
+    show_background()

@@ -2,99 +2,841 @@
 lesson: '9.19'
 language: java
 goals:
-  - 说清 Java Agent Core 的 HTTP、状态和持久化边界
-  - 写出按契约推进任务、事件和工具审批的服务
-  - 判断 SSE 续传、幂等键和归属隔离的失败原因
+  - 说出 Java 版和 Node、Python、Rust 三份实现在线程、事务、依赖注入、流式响应上的不同写法和原因
+  - 用 @Transactional 划清事务边界，让状态和事件一起提交，提交之后才通知别的线程
+  - 用虚拟线程写阻塞式的执行循环和事件流，让一次取消中断到最里层的模型请求
+  - 按 8 个步骤在起始代码上实现 Agent 服务核心，通过全部契约测试
+  - 判断连接池大小、载体线程上限、停机顺序这几处选择在什么情况下要改
 prerequisites:
-  - '9.1'
-  - '9.5'
+  - '2.19'
+  - '9.11'
+  - '9.14'
+  - '9.15'
+  - '9.16'
   - '9.18'
 ---
 
 ## 为什么需要
 
-工作台只依赖 HTTP 契约。服务换成 Java 后，任务状态、事件顺序和错误语义仍要保持一致。本节把前面的 Java、并发、SQLite 和 JUnit 收束成可运行的 Agent Core。
+[2.19](/stage-2/2-19-agent-core-node/) 用 Node 写过 Agent 服务核心，3.18、8.17 又用 Python 和 Rust 各写了一遍。规格没变，契约测试没变，为什么还要写第四遍？
+
+因为这份服务里最难的几件事，换到 Java 之后答案全都不一样：
+
+- **Node 里不存在的并发，Java 里天天发生。** Node 的业务代码在一个线程里跑，两行同步代码之间不会插进别的请求。Java 里，取消接口和执行器真的在两个 CPU 核上同时写同一个任务。2.19「设计取舍」最后一条说「有些顺序错误在 Node 里测不出来」，在这里它们会真的出现。
+- **等待的写法反过来了。** Node 用 `await` 让出事件循环；Java 21 有虚拟线程，直接阻塞就行。执行循环、等用户确认、推送事件流，全都是从上往下的普通代码。
+- **框架替你做了很多事，也要求你知道它做了什么。** 事务由注解开启，对象由容器组装，鉴权在过滤器链里。注解少写一个，编译照样通过，任务却永远停在 `queued`。
+
+企业里的后端服务，多数就是 Spring Boot、关系数据库、连接池这一套。第 9 阶段前 18 节分开讲过它们，这一节把它们用在一个完整的服务上，并且有 258 条契约检查你用得对不对。
+
+一次普通的对话，在 Java 版里经过这些地方：
+
+<Figure
+  name="stage-9/9-19-agent-core-java/architecture"
+  alt="分层结构图，从上到下五层。第一层是 HTTP 层：Tomcat 为每个请求开一个虚拟线程，请求先经过跨域和密钥两个过滤器，再进入任务控制器或事件流控制器。第二层是业务层：RunService 的发起、取消、确认，每个方法是一个事务。第三层是执行层：RunExecutor 为每个任务开一个虚拟线程，自己不开事务，经 ToolCallRunner 执行工具，经 ChatClient 请求模型服务。第四层是写库层：RunJournal 把一步的结果写在一个事务里，RunEvents 是事件唯一的写入口；RunExecutor 和 ToolCallRunner 既调用 RunJournal，也直接调用 RunEvents，RunService 取消和确认时调用 RunEvents。第五层是数据层：各个 Store 通过只有一个连接的连接池访问 SQLite。事务提交后，RunService 通知 RunExecutor 开始执行，RunEvents 通知 EventBus，由它唤醒事件流控制器，事件流控制器再自己从 SQLite 读取事件。"
+  caption="图 1　Java 版的结构。实线是方法调用，虚线是事务提交之后才发出的通知"
+/>
+
+<Note>本节命令都在仓库根目录运行。参考实现在 `projects/agent-core/java`，包名 `com.mll.agentcore`；下文的 `runner/RunExecutor.java` 这类路径，都从 `src/main/java/com/mll/agentcore/` 算起。</Note>
+
+## 规格
+
+规格和前三份实现完全相同，在 `projects/agent-core/spec/README.md`。八个接口、11 种事件、四条最容易写错的规则，2.19 的「规格」一节都列过，忘了就回去看一眼。这里只重复和 Java 写法直接相关的几条：
+
+| 规格的要求 | 在 Java 里意味着什么 |
+| --- | --- |
+| 状态变化和对应的事件在同一个事务里 | 哪些写入放进同一个 `@Transactional` 方法 |
+| 先持久化再推送 | 通知要等事务提交之后才发出 |
+| 每个任务恰好一个终态事件 | 多个线程同时写终态，只能有一个成功 |
+| 取消后立即停止模型请求、工具和等待 | 中断要从一个线程传到另一个线程 |
+| 至少 4 个任务能同时执行，等待确认的不能挡住别人 | 每个任务一个线程，等待时不能占着数据库连接 |
+| 长度按 Unicode 码点算 | `String.length()` 不能直接用 |
+| 收到 SIGTERM 后以退出码 0 结束，5 秒以内 | JVM 默认的退出码是 143 |
+| 同一个数据文件只能有一个实例 | 打开数据库之前先拿到文件锁 |
+
+启动参考实现看看效果，命令会先打包，再启动模拟模型和服务：
+
+```bash
+pnpm lesson demo 9.19
+```
+
+另开一个终端发起任务、订阅事件：
+
+```bash
+curl -s -X POST localhost:4020/v1/runs -H "Authorization: Bearer demo-key" -d '{"input":"[[scenario:tool-auto]]"}'
+curl -s -N localhost:4020/v1/runs/<上一步返回的 run.id>/events -H "Authorization: Bearer demo-key"
+```
+
+PowerShell 7 里把 `curl` 写成 `curl.exe`，其余不变。事件流的内容和 Node 版逐行对得上，只有 id 和时间不同：
+
+```text title="事件流的输出（data 只保留 type 和 data 两个字段，中间的 message.delta 省略）"
+retry: 1000
+
+id: 1
+event: run.started
+data: {"type":"run.started","data":{}}
+
+id: 2
+event: tool.requested
+data: {"type":"tool.requested","data":{"call_id":"call_e1d2…","name":"calculator","arguments":{"expression":"1+2"}}}
+
+id: 3
+event: tool.completed
+data: {"type":"tool.completed","data":{"call_id":"call_e1d2…","result":{"value":3}}}
+
+id: 9
+event: run.completed
+data: {"type":"run.completed","data":{"output":"1+2 的计算结果是 3。"}}
+```
+
+## 契约测试说明
+
+契约测试和 2.19 用的是同一套，只通过 HTTP 访问服务，不知道里面是哪种语言。对 Java 有两处不同：
+
+- **先打包，再测。** `agent-core.json` 里的启动命令是 `java -jar target/agent-core-java.jar`，测的是 JAR，不是源码。改了代码忘了打包，测的就是旧代码。`pnpm lesson test 9.19` 会先在临时副本里打包，跳过你自己写的单元测试，所以单元测试没通过也能判题。
+- **每个测试文件重新启动服务。** 全部跑完要启动五十多次 JVM，比 Node 版慢，所以判题同时只跑两个测试文件，免得十几个 JVM 一起占满电脑。电脑空闲时可以把环境变量 `VITEST_MAX_WORKERS` 设大。
+
+`pnpm lesson test 9.19` 按步骤分批跑：第 1～3 步，然后第 4、5、6、7、8 步各一批。前一批有没满足的，后面的就不跑，在输出里记为「没有跑到」。第 4、5 步先跑最基本的一条，它没满足就停在那里。这样前 3 步判一次半分钟左右，第 4 步一分多钟，之后要三分钟左右，电脑忙的时候更久。没满足的要求会附上服务日志里的异常和出错的行。
+
+判题启动服务的方式和你平时不同：JAR 先解开，加载过的类存成归档（CDS）给后面的启动用，等数据库连接的上限从 30 秒缩短到 6 秒。它们只影响快慢，不影响对错。
+
+想只跑一个文件时自己打包，再直接调用契约测试，打包之后多数文件要十几秒到二十几秒：
+
+```bash
+mvn -q -f workspace/9.19/pom.xml -Dmaven.test.skip=true package
+pnpm contract --target workspace/9.19 -- 05-calculator
+```
+
+`-Dmaven.test.skip=true` 让 Maven 不编译也不运行 `src/test`（[9.6](/stage-9/9-6-maven/)）。
+
+最后一个参数按文件名匹配，写开头几个字就行。每一步对应这些文件：
+
+| 步骤 | 契约测试文件 |
+| --- | --- |
+| 1 存储 | `00-basics`（一开始就全过）、`01-storage` |
+| 2 发起任务 | `02-create-run` |
+| 3 事件流 | `03-event-stream` |
+| 4 执行器 | `04-executor`、`04-model-request`、`04-model-stream`、`04-restart` |
+| 5 工具与确认 | `05-calculator`、`05-tools`、`05-approvals`、`05-notes`、`05-concurrency` |
+| 6 取消 | `06-cancel` |
+| 7 续传 | `07-resume` |
+| 8 鉴权与幂等 | `08-auth`、`08-cors`、`08-idempotency` |
+
+单独跑时有一处例外：`04-model-request` 里有 3 条属于第 5 步（工具结果怎么交给模型），第 4 步写完时它们还不会通过。
 
 ## 原理
 
-<Figure name="stage-9/9-19-agent-core-java/agent-core-java" caption="图 1　请求经过处理器和状态机，事件先写入 SQLite 再由 SSE 发送" alt="HTTP 请求经过 HttpServer 处理器进入任务状态机，状态机把 runs、events、messages 写入 SQLite，SSE 从持久化事件续传。" />
+状态机、唯一终态、按序号续传的道理，2.19 已经讲过，这里不重复。下面四件事是换成 Java 之后才要面对的。
 
-处理器校验 API Key、请求体和幂等键，再把任务交给执行器。执行器推进 `queued`、`running`、`waiting_approval`、`completed`、`failed` 和 `cancelled`。事件先持久化，SSE 才发送，这样 `Last-Event-ID` 能从 SQLite 补发。`save_note` 在 `waiting_approval` 状态停住，批准时再校验最终参数。
+### 事务边界：一起写的放一起，等待的放外面
 
-```java file="../../../../projects/agent-core/java/src/main/java/agent/Main.java" lines="52-55"
+Node 版用一个 `transaction(db, () => { … })` 函数，边界就是那对花括号。Spring 里边界是方法：标了 `@Transactional` 的方法，进入时开事务，正常返回时提交，抛出运行时异常时回滚（[9.15](/stage-9/9-15-transactions/)）。
+
+于是「哪些写入必须一起成功」就变成了「哪些写入放进同一个方法」。工具执行成功之后要写四样东西：事件、工具自己的数据（比如笔记）、调用的状态、交给模型的消息。它们在一个方法里：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/RunJournal.java" region="记录工具结果"
 ```
+
+`events.append` 自己也标了 `@Transactional`。默认的传播方式是「外面有事务就加入，没有才新开」，所以在这里它加入外层的事务：后面任何一步抛异常，事件也一起撤销。
+
+第一行的 `if` 决定了「批准后立刻取消」的结果。`append` 在任务已经结束时返回 `false`，笔记就不会写入。规格的要求「笔记存在，当且仅当有对应的 `tool.completed`」由此成立，不用再写别的判断。
+
+工具不能自己写库。`SaveNote` 只把要写的内容准备好，放进 `persist`，由上面的方法在事务里执行：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/tool/SaveNote.java" region="保存笔记"
+```
+
+**反过来，等待绝对不能放进事务。** 事务占着一个数据库连接，直到方法返回。执行一个任务可能要几分钟，中间还要等模型、等用户。执行器要是标了 `@Transactional`，这几分钟里连接一直被它占着，而这个服务的连接池只有一个连接，其他请求全都动不了。
+
+所以写库的方法单独放在 `RunJournal` 里，执行器在外面按顺序调用它们，自己不标注解。单独成类还有第二个原因：`@Transactional` 靠代理生效，同一个类里 `this.completed(...)` 不经过代理，注解等于没写。
+
+### 提交之后才通知
+
+`RunEvents` 写完事件，要告诉正在推送的连接「有新事件了」。通知早了会出事：事务还没提交，对方来查库，查不到；更糟的是事务后来回滚了，客户端却已经收到一个不存在的事件。
+
+Node 版的做法是在 `transaction(...)` 返回之后再调用 `publish`。Java 版里 `append` 可能在别人的事务里被调用，它返回的时候事务还没提交，这个办法不行。Spring 的办法是先登记，提交后再送：
+
+- 事务里调用 `publisher.publishEvent(new RunAdvanced(runId))`，这时什么也没发生，只是记下来。
+- 接收的方法标 `@TransactionalEventListener`。事务提交成功，它才执行；事务回滚，它不执行。
+
+<Figure
+  name="stage-9/9-19-agent-core-java/commit-notify"
+  alt="时序图，四条生命线：执行线程、SQLite、EventBus、推送线程。推送线程先在 EventBus 订阅，再从 SQLite 读一页事件并发给客户端，然后等通知。执行线程开始事务，写入第 6 号事件，并登记一条 RunAdvanced 通知，这时通知还没有送出；随后提交事务。提交成功后 EventBus 收到通知，给信号量加一，推送线程醒来，再次从 SQLite 读取序号大于 5 的事件，读到第 6 号并发送。图下方注明：事务回滚时，登记的通知被丢掉，推送线程不会醒来。"
+  caption="图 2　通知在事务里登记，提交之后才送出，所以被叫醒的线程一定查得到新事件"
+/>
+
+三个地方用了同样的办法：新事件叫醒推送线程，任务创建后叫醒执行器，用户批准后叫醒等待中的任务。
+
+它有一个必须知道的特点：**发布时如果没有事务，默认直接丢掉，不报错。** 发起任务的方法漏写 `@Transactional`，数据照样写进去了（每条 SQL 各自提交），接口照样返回 201，但执行器永远收不到通知。「常见错误」里有这一条。
+
+通知只存在于内存，进程在提交和通知之间崩溃，通知就没了。这里没关系：事件都在库里，重启时会把没结束的任务统一标记为失败，客户端按序号补齐。如果收不到通知就会丢业务，要用 [9.17](/stage-9/9-17-message-queues/) 讲的发件箱：把「要通知」也写进数据库，和业务数据一起提交。
+
+### 事件流：一条连接一个线程，自己去库里读
+
+客户端连上来时，任务可能已经写了几百个事件，还在继续写。要先补发旧的，再接上新的。**从补发切换到实时的那一刻，是事件流里最容易错的地方。** 先看最自然、也是错的写法，补发完了再订阅：
+
+| 顺序 | 推送线程 | 执行线程 | 客户端收到 |
+| --- | --- | --- | --- |
+| 1 | 查库，补发第 1～5 号 | | 1～5 |
+| 2 | | 写入第 6 号并通知，这时没有人订阅 | |
+| 3 | 订阅，从此只等新的 | | |
+| 4 | | 写入第 7 号并通知 | 7 |
+
+第 6 号丢了，而且补不回来：客户端记下的游标已经是 7，断线重连也从第 8 号开始。界面上是中间少了几个字，没有任何报错。补发越慢、任务写得越快，空当越大；只有几个事件时几乎碰不上，所以自己试的时候总是好的。
+
+正确的写法都遵守同一条规则：**先订阅，再补发**，订阅之后的事件一个也不会漏。剩下的问题是补发期间到达的事件会重复，有两种处理办法：
+
+- **传事件的总线**（Node 版）：补发期间到达的事件先攒着，补发完再发，按序号跳过已经发过的。
+- **只传信号的总线**（Java 版）：通知里没有事件，只说「有新的」。要发什么，永远按「序号大于已发送的」去库里查。
+
+第二种更简单，总线的代码如下：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/events/EventBus.java" region="一条订阅"
+```
+
+`Semaphore`（信号量）是一个计数器：`release` 加一，`tryAcquire` 减一，计数是 0 时就等。在等待之前到来的通知会留在计数里，不会错过。
+
+推送的一方循环做同一件事：把库里新的事件发完，等信号，再发：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/web/EventStreamController.java" region="推送循环"
+```
+
+- **补发和实时推送是同一段代码。** 都是「读序号大于 `sent` 的事件」，没有衔接处，也就不用攒、不用去重。通知合并了、重复了、乱序了，都不影响结果。
+- **订阅仍然要在第一次查库之前。** 反过来写，这个结构不会丢事件，但会晚到：查完和订阅之间写入的事件没有人通知，如果它正好是终态事件，后面不会再有通知，要等到下一次心跳、循环再查一次库时才发得出去，用户看到的是最后一段卡住十几秒。这种情况只是偶尔出现，自己点几下发现不了。
+- **内存有上限。** 客户端停住不读时，线程阻塞在 `out.write`，不会继续查库，内存里最多一页 100 个事件。Node 版要自己统计积压、超过 8 MiB 就断开。
+
+用四种情形检查一遍，自己写的实现也可以这样对照：
+
+- **首次连接，任务正在快速输出。** 已发送序号从 0 开始。补发一页的同时又写入几十个，下一次查库会从已发送的后面接着读。
+- **带着游标 5 重连。** 已发送序号从 5 开始，后面和首次连接走同一段代码。
+- **补发到一半，服务要停机。** 发完手里这一页就结束连接，剩下的不发。已经发出去的序号仍然连续，客户端重连时从断的地方接着要。总线里攒着事件的写法在这里容易出错：补发停了，攒着的却照样发出去，客户端记下的游标就跳过了中间那一段，重连也要不回来。
+- **补发到一半，任务结束了。** 终态事件也是库里的一行，补发会读到它，发完就关闭连接。循环只认读到的事件，不看任务当时的状态。
+
+最后一种情形还有一个常见的错：查到任务状态是「已结束」，就发完手里这一页、关闭连接。终态事件可能在下一页，客户端没有收到它，只能当成断线，要再重连才拿得到剩下的。
+
+代价是每次通知都要查一次库，一条连接一次。SQLite 在本机，按主键范围查询很快，换来的是一段不用推敲时机的代码。
+
+这个循环会占着线程，从连上一直到断开。放在平台线程上，Tomcat 默认的 200 个线程只够 200 条事件流。`application.yml` 里打开 `spring.threads.virtual.enabled` 之后，每个请求用一个虚拟线程，等待时让出载体线程（[9.11](/stage-9/9-11-virtual-threads/)），一直阻塞就没有关系了。
+
+### 取消：中断要一层一层传下去
+
+Node 里取消靠 `AbortSignal`：一个信号传给所有人，谁都能监听。Java 没有对应的东西，它的办法是中断线程。`thread.interrupt()` 会叫醒正在 `sleep`、等队列、等另一个线程结果的线程，让它抛出 `InterruptedException`。JDK 的 `HttpClient` 也支持，发请求和读响应流的途中被中断，都会立即抛异常。
+
+麻烦在于中断只对**一个线程**有效，而执行一个任务要用两个线程。模型请求有总时限（`LLM_TIMEOUT_MS`），`HttpRequest` 自带的 `timeout` 只管到收到响应头，后面读流的时间不算。所以要另开一个线程去读，原来的线程掐着时间等它：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/Deadline.java" region="限时执行"
+```
+
+取消接口中断的是外面那个线程，正在读网络的是里面那个。只让外面的停下，里面的会继续读，模型继续生成、继续计费。用一个小程序看清楚：
+
+```java file="../../../../lessons/stage-9/9-19-agent-core-java/examples/InterruptChain.java" region="一层层传下去"
+```
+
+```bash
+java lessons/stage-9/9-19-agent-core-java/examples/InterruptChain.java
+```
+
+```text title="运行输出"
+只中断外层，没有 cancel：
+  外层：InterruptedException，不再等了
+  里层：读完了，没人要的结果
+  里层的线程结束，request.isCancelled() = false
+外层在 finally 里 cancel(true)：
+  外层：InterruptedException，不再等了
+  里层的线程结束，request.isCancelled() = true
+```
+
+`cancel(true)` 里的 `true` 就是「中断执行它的线程」。放在 `finally` 里，超时、取消、出错三种离开方式都会执行到；任务已经做完时它什么都不做。
+
+<Figure
+  name="stage-9/9-19-agent-core-java/cancel-chain"
+  alt="取消的传递过程，从左到右三个线程。取消请求的线程：先在事务里写入终态 cancelled 和 run.cancelled 事件，提交之后把 stopped 设为 true，再中断执行线程。执行线程：正阻塞在 FutureTask.get，收到 InterruptedException，在 finally 里调用 cancel(true)，看到 stopped 为 true，安静地结束，不再写任何东西。读流线程：正阻塞在读响应体，被中断后抛出异常，try-with-resources 关闭响应体，和模型服务的连接断开。"
+  caption="图 3　一次取消经过三个线程：先写终态，再从外到里逐层中断"
+/>
+
+顺序和 2.19 一样：**先写终态，再中断。** 终态提交的那一刻任务就算取消了，执行线程之后想写的事件都会被 `RunEvents` 拒绝，不用等它真的停下。
+
+执行线程醒来时，手里是一个异常。它要分清「任务出错了」和「我被叫停了」，否则会去写一个 `internal_error`。所以中断之前先立一个标记：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/ActiveRuns.java" region="正在执行的任务"
+```
+
+`stopped` 是 `volatile`：一个线程写、另一个线程读，没有它，执行线程可能看不到新值（[9.9](/stage-9/9-9-threads-memory-model/)）。
+
+### 四份实现放在一起看
+
+| | Node 2.19 | Python 3.18 | Rust 8.17 | Java |
+| --- | --- | --- | --- | --- |
+| 谁在执行任务 | 事件循环上的 Promise | 事件循环上的 Task | tokio 的任务 | 每个任务一个虚拟线程 |
+| 怎么等 | `await` | `await` | `.await` | 直接阻塞 |
+| 取消 | `AbortSignal` | `task.cancel()` | 取消令牌 | 中断线程，逐层传 |
+| 事务边界 | 一个函数的回调 | `with` 代码块 | 传给写库方法的闭包 | 标了 `@Transactional` 的方法 |
+| 并发写库 | 同步驱动，天然排队 | 同步驱动，天然排队 | 互斥锁保护的连接 | 只有一个连接的连接池 |
+| 组装依赖 | 手写，启动时依次创建 | 手写，启动时依次创建 | 手写，`Arc` 共享 | Spring 按构造器参数注入 |
+| 推送事件流 | 回调加去重 | 异步生成器 | 流 | 线程里一个循环 |
+
+最后两行值得多看一眼。前三份实现都有一个地方亲手 `new` 出全部对象，再传给需要的人，Java 版没有：每个类在构造器里写明要什么，Spring 启动时算出顺序，逐个创建（[9.12](/stage-9/9-12-spring-container/)）。`ToolRegistry` 的构造器要一个 `List<Tool>`，容器里有几个实现了 `Tool` 的 Bean，就给它几个，新增工具不用改任何已有的代码。
 
 ## 动手写
 
-### 第 1 步：先让服务启动
+起始代码和参考实现的文件一样多，已经写好的部分包括：配置、数据文件锁、连接池、建表语句、领域类型、JSON 读写、错误响应、模型响应的解析、工具的参数校验。要写的方法里有 `TODO` 和提示，没写之前会抛出「第 N 步还没完成」，判题输出能看到是哪个方法。
 
-在 `Main.App` 中读取环境变量、建立 SQLite 表和数据库文件锁。运行下面的命令，确认 `/healthz` 返回 200。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.19" />
 
-```text
-mvn -f projects/agent-core/java/pom.xml package
-java -jar projects/agent-core/java/target/agent-core-java-1.jar
+<Command step={2} title="判题" command="pnpm lesson test 9.19" />
+
+动手之前先认识两处已经写好、后面每一步都会依赖的代码。
+
+第一处是数据源。它决定了整个服务的并发模型：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/config/AppConfig.java" region="数据库"
 ```
 
-### 第 2 步：实现任务和事件状态机
+`setMaximumPoolSize(1)` 不是省资源，是有意的。SQLite 同一时刻只允许一个写事务，给十个连接，它们会在数据库里互相等锁，等不到就报 `SQLITE_BUSY`。只给一个，写入就在连接池门口排队，两个事务不可能交错。它也让「提交的顺序」和「事件的序号」自然一致。
 
-实现 `create`、`execute`、`runEvent` 和 `ownerRun`。创建任务时保存用户消息，执行时先写 `run.started`，终态只写一次。不同 API Key 只能读取自己的任务。
+第二处是错误响应。业务代码只管抛 `ApiException`，由一个地方统一写成规格要求的格式：
 
-```java file="../../../../projects/agent-core/java/src/main/java/agent/Main.java" lines="56-80"
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/web/ApiErrors.java" region="统一错误响应"
 ```
 
-### 第 3 步：补 SSE 续传与审批
+`@RestControllerAdvice` 对全部控制器生效。没有它，Spring 会按自己的格式返回错误，调用方要处理两种结构。
 
-在 `sse` 中读取 `Last-Event-ID` 后补发持久化事件，在 `approve` 中只允许当前等待中的调用接受决定。`arguments` 通过同一工具 Schema 校验，错误响应的 `details.fields` 列出全部出错字段。
+### 第 1 步：存储
 
-```java file="../../../../projects/agent-core/java/src/main/java/agent/Main.java" lines="88-94"
+**要解决的问题。** 用 `JdbcClient`（[9.14](/stage-9/9-14-data-access/)）读写任务、事件和笔记。
+
+**要改的文件。** `store/RunStore.java`、`store/EventStore.java`、`store/NoteStore.java`。
+
+先看已经写好的 `store/SessionStore.java` 和 `store/MessageStore.java`，照着写就行。建表语句在 `src/main/resources/db/migration/V1__create_tables.sql`，启动时由 Flyway 执行。
+
+有两个方法要写成一条语句，不要「先查再改」。写终态：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/store/RunStore.java" region="写终态"
 ```
+
+`UNFINISHED` 是写进 SQL 的条件。`update()` 返回改到的行数，改到 1 行才算写成功。先 `SELECT` 看状态、再 `UPDATE` 的写法，两个线程可能都看到「还没结束」。现在只有一个连接，放在事务里先查再改也不会错；写成一条语句，以后换成多个连接时才不用回来改。
+
+给事件分配序号：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/store/EventStore.java" region="写事件"
+```
+
+`RETURNING` 让 `UPDATE` 顺便把新值带回来，加一和读取是同一条语句，两个线程拿不到同一个序号。
+
+**容易漏的地方。**
+
+- `find` 同时按 `id` 和 `owner` 查，查不到就是空。第 8 步的数据隔离全靠它。
+- `optional()` 用在可能没有的查询，`single()` 用在一定有的查询，没有时它会抛异常。
+- 笔记按 `position` 排序，不按 `created_at`：同一毫秒写入的几条分不出先后。
+- `NoteStore.list` 的 `after` 可能是 `null`。SQL 里用 `COALESCE((SELECT position …), 0)`，就不用写两条查询。
+
+**这一步通过的用例。** 新通过 4 条，累计 41 条。「第 1 步 存储」的 13 条全部满足；事件流里有 1 条只查不存在的任务，也跟着通过了。
+
+### 第 2 步：发起任务
+
+**要解决的问题。** 检查会话、写入任务和用户消息，提交之后让执行器开始执行。
+
+**要改的文件。** `service/RunService.java` 的 `create`。
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/service/RunService.java" region="发起任务"
+```
+
+- 检查和写入在同一个事务里，两个请求同时发起，只有一个能通过「会话空闲」的检查。
+- 建表语句里还有一个部分唯一索引 `runs_unfinished`，一个会话最多一行未结束的任务。代码写错时，数据库会拒绝第二行。
+- `throw` 一个 `ApiException` 就够了：它是运行时异常，事务自动回滚，刚插入的会话也不会留下。
+- 请求内容已经由 `CreateRunRequest.parse` 检查过。它逐个字段看类型，不让 Jackson 直接绑定成对象：绑定时数字 `123` 会被悄悄转成字符串 `"123"`，而规格要求返回 400。
+
+启动自己的服务，发起一个任务，再看数据库：
+
+```bash
+pnpm lesson demo 9.19 --mine
+```
+
+```bash
+curl -s -X POST localhost:4020/v1/runs -H "Authorization: Bearer demo-key" -d '{"input":"你好"}'
+node lessons/stage-2/2-19-agent-core-node/examples/peek-db.ts workspace/9.19/data/agent-core.db
+```
+
+任务是 `queued`，消息表有一行，事件表是空的。执行器还没写，它会一直停在这里。
+
+**这一步通过的用例。** 新通过 12 条，累计 53 条，都在「第 2 步 发起任务」下：创建、校验、会话续用和 `session_busy`。
+
+### 第 3 步：事件流
+
+**要解决的问题。** 事件只有一个写入口；写完通知在线的连接；连接把事件推给客户端。
+
+**要改的文件。** `events/RunEvents.java`、`events/EventBus.java`、`web/EventStreamController.java` 的 `send`。
+
+写事件的两个方法很短，因为判断都交给了数据库：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/events/RunEvents.java" region="追加事件"
+```
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/events/RunEvents.java" region="写终态"
+```
+
+登记和通知：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/events/EventBus.java" region="登记与通知"
+```
+
+`subscribe` 和 `close` 会被不同的线程同时调用。`ConcurrentHashMap.compute` 保证对同一个键的操作一个一个来：删掉最后一个订阅者的同时，不会有别的线程正好往同一个集合里加（[9.9](/stage-9/9-9-threads-memory-model/)）。用 `get` 拿到集合再 `add`，新加的订阅者可能落在一个刚被移走的集合里，永远收不到通知。
+
+推送循环「原理」里已经讲过。调用它的地方用 `try-with-resources`，连接无论怎么断开，订阅都会取消：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/web/EventStreamController.java" region="事件流接口"
+```
+
+**容易漏的地方。**
+
+- 起始代码里 `onRunAdvanced` 用的是 `@EventListener`，发布时立即执行。换成 `@TransactionalEventListener`，并给 `RunEvents` 的三个方法标上 `@Transactional`，两者缺一不可。
+- 发完一段要 `flush()`。不调用的话，几个字节的事件会留在 8 KB 的缓冲区里，客户端看不到。
+- 一页装满时说明后面可能还有，要接着读，不能去等通知。
+
+**这一步通过的用例。** 新通过 2 条，累计 55 条：响应头和 `retry: 1000`、心跳。推送事件本身要等下一步有了执行器才能测。
+
+### 第 4 步：执行器
+
+**要解决的问题。** 在后台执行任务：请求模型、边收边写事件、写最终结果；处理出错、超时和重启。
+
+**要改的文件。** `runner/Deadline.java`、`llm/ChatClient.java`、`runner/RunJournal.java` 的 `replied`、`runner/RunExecutor.java`。
+
+从外往里写。最外层负责「无论如何都要有结局」：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/RunExecutor.java" region="启动任务"
+```
+
+这里捕获的是 `Throwable`，不是 `Exception`。平时不该这么写，但这是线程的最外层：漏掉一个 `StackOverflowError`，异常就跟着线程消失了，任务永远停在 `running`，会话一直返回 `session_busy`。
+
+中间一层是循环，和其他三份实现一样，只是没有 `await`：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/RunExecutor.java" region="执行循环"
+```
+
+最里层是一次模型请求：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/RunExecutor.java" region="一次模型请求"
+```
+
+读流的部分：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/llm/ChatClient.java" region="流式读取"
+```
+
+两种异常分得很清楚：网络出错是 `IOException`，在这里换成模型的错误码；`onText` 里写库失败是运行时异常，不会被这个 `catch` 抓住，最后记成 `internal_error`。Java 的受检异常在这里帮上了忙：`IOException` 只可能来自读网络。
+
+分行已经写好了，但值得看一眼。它按字节找换行，攒够一整行再解码：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/llm/SseReader.java" region="按字节分行"
+```
+
+重启恢复和停机在同一个类里，靠 `SmartLifecycle` 接口接进 Spring 的启动过程：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/RunExecutor.java" region="启动时恢复与停机"
+```
+
+实现了 `SmartLifecycle` 的 Bean，Spring 按 `phase` 从小到大启动、从大到小停止。Tomcat 开始监听的 `phase` 很大，执行器是 0，于是恢复一定在处理第一个请求之前完成，停机时一定在 Tomcat 之后才停。
+
+**容易漏的地方。**
+
+- `onCreated` 也要换成 `@TransactionalEventListener`。用 `@EventListener` 的话，另一个线程在提交之前就去查任务，现在只是因为连接只有一个、它得排队，才碰巧查得到。
+- `conversationOf` 只取 `user` 和 `assistant` 消息。以前任务的工具调用不带：取消时可能留下没有结果的调用，带上它，模型服务会拒绝整个请求。
+- 文字为空时不写 `message.completed`。
+
+**这一步通过的用例。** 新通过 47 条，累计 102 条，都在「第 4 步 执行器」下：普通回复、会话并发、模型出错、发给模型的请求、解析模型的流、退出与重启。
+
+### 第 5 步：工具与确认
+
+**要解决的问题。** 处理模型要求的工具调用，需要时等用户确认。
+
+**要改的文件。** `tool/Arithmetic.java`、`tool/Calculator.java`、`runner/RunJournal.java`、`runner/ActiveRuns.java`、`runner/ToolCallRunner.java`、`service/RunService.java` 的 `approve`。
+
+**先写计算器。** 四则运算用递归下降：每一级优先级一个方法，低的调用高的。
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/tool/Arithmetic.java" region="优先级"
+```
+
+`expression` 负责加减，它的每一项由 `term` 算出，`term` 负责乘除，每一项由 `factor` 算出。乘除先被算完，优先级就对了。循环从左往右累计，`8/4/2` 得 1。`factor` 处理正负号和括号，括号里又是一个 `expression`。
+
+`evaluate` 算完之后要检查后面没有剩下的字符，不然 `1 2` 会得到 1。想马上知道写对没有，把 `projects/agent-core/java/src/test/java/com/mll/agentcore/tool/ArithmeticTest.java` 复制到练习目录的同一位置，再运行：
+
+```bash
+mvn -q -f workspace/9.19/pom.xml test
+```
+
+没有输出就是通过。
+
+结果写成 JSON 时还有一个 Java 才有的坑：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/tool/Calculator.java" region="计算结果"
+```
+
+**再写整个流程。**
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/ToolCallRunner.java" region="处理一个工具调用"
+```
+
+除了超时，所有失败都交给模型，任务继续。模型看到「参数不合法：expression」，可能会改对了再试一次。
+
+**等待确认。** 其他语言里这一步最费脑筋，Java 里就是阻塞在 `decision.get()` 上：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/ToolCallRunner.java" region="等待确认"
+```
+
+线程停在这里，可能停几小时。它是虚拟线程，也没有占着数据库连接，不影响别的任务。但前两行的顺序不能反。用一个小程序模拟用户在两行之间点了批准：
+
+```java file="../../../../lessons/stage-9/9-19-agent-core-java/examples/LostSignal.java" region="两种顺序"
+```
+
+```text title="java lessons/stage-9/9-19-agent-core-java/examples/LostSignal.java 的运行输出"
+先公布、再登记：等了 1 秒，没有等到
+先登记、再公布：收到 approve
+```
+
+写反了，契约测试多半也全部通过：两行之间只有几毫秒，测试客户端的批准到得没有这么快。这个顺序要靠想清楚，不能靠测出来。
+
+**确认接口。** 所有检查都看数据库，不看内存里有没有线程在等：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/service/RunService.java" region="确认工具调用"
+```
+
+`publishEvent` 登记的通知在提交后送到 `ActiveRuns`，由它完成那个 `CompletableFuture`：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/runner/ActiveRuns.java" region="叫停与送达决定"
+```
+
+**容易漏的地方。**
+
+- `RunJournal` 的 `completed`、`failed` 和 `RunService` 的 `approve` 要自己标上 `@Transactional`，起始代码里没有。`completed` 漏标时平时看不出来，进程在写事件和写笔记之间退出，才会留下「有事件、没笔记」的数据。
+- 工具抛出的 `ToolException` 是工具自己的错误，任务继续；其他异常往外抛，任务失败。
+- 写进数据库的 `tool` 消息用服务生成的 `call_id`，交给模型的用模型给的 id。
+- 批准时可以改参数，执行时要用决定里的参数，不用模型给的。
+
+**这一步通过的用例。** 新通过 84 条，累计 186 条，都在「第 5 步 工具」下。只写完计算器时一条也不会多：契约测试只能从接口看结果，要等工具流程写完。
+
+### 第 6 步：取消
+
+**要解决的问题。** 立即结束任务，停下模型请求、工具执行和等待。
+
+**要改的文件。** `service/RunService.java` 的 `cancel`、`runner/ActiveRuns.java`、`runner/RunExecutor.java` 的 `execute`。
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/service/RunService.java" region="取消任务"
+```
+
+`events.finish` 返回 `false` 说明任务已经结束，不用通知任何人。`ActiveRuns` 里 `stop` 和 `onCancelled` 见上文，`execute` 里加上 `if (!active.stopped())`。
+
+任务可能停在四个地方，同一个中断对它们都有效：
+
+| 执行线程停在哪里 | 中断之后 |
+| --- | --- |
+| 等模型的回复 | `FutureTask.get` 抛异常，`finally` 中断读流的线程，连接断开 |
+| 等工具执行 | 同上，`slow_task` 里的 `Thread.sleep` 立即抛异常 |
+| 等用户确认 | `CompletableFuture.get` 抛异常 |
+| 还没开始 | `events.start` 发现状态不是 `queued`，直接返回 |
+
+**这一步通过的用例。** 新通过 14 条，累计 200 条，都在「第 6 步 取消」下。
+
+### 第 7 步：续传
+
+**要解决的问题。** 从客户端给的序号之后开始推送。
+
+**要改的文件。** `web/EventStreamController.java` 的 `cursor`。
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/web/EventStreamController.java" region="续传游标"
+```
+
+`Numbers.parse` 已经写好。它不用 `Long.parseLong`：那个方法接受 `+5` 和全角的 `５`，遇到一百位数字会抛异常，变成 500。
+
+注释里提到的内存问题实测得到：`run` 里有任务的整段输出，写在 `stream` 方法里，这个局部变量会一直占着内存，而 `stream` 要运行到连接断开。同样是 500 条停住不读的连接，写在一起时占 660 MB 堆内存，拆成 `cursor` 之后约 55 MB。
+
+**这一步通过的用例。** 新通过 27 条，累计 227 条。其中 20 条在「第 7 步 续传」下，另外 7 条是第 8 步的：这一批现在才开始跑，跨域和幂等里有几条什么都不写也能满足。续传里「补发途中任务还在写事件」一组有 4 条，专门检查从补发到实时的切换：客户端接上几 MB 的历史，先不读，让补发停在中途；这时批准工具调用，任务写入新事件，甚至结束；然后才开始读，收到的序号仍要连续。
+
+### 第 8 步：鉴权、跨域和幂等
+
+**要解决的问题。** 认出调用方，隔离数据；按白名单放行跨域；让重试的请求不重复创建任务。
+
+**要改的文件。** `web/ApiKeyFilter.java`、`web/CorsHeadersFilter.java`、`web/SecurityConfig.java`、`service/RunService.java` 的 `findReplay`。
+
+鉴权分成两件事，由两个地方负责（[9.16](/stage-9/9-16-spring-security/)）。过滤器只负责认人：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/web/ApiKeyFilter.java" region="密钥鉴权"
+```
+
+放不放行由规则决定：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/web/SecurityConfig.java" region="过滤器链"
+```
+
+- 跨域过滤器在最前面。先鉴权的话，401 响应上没有放行头，浏览器只会报跨域错误，前端看不到 401。
+- 关掉 CSRF 保护是有条件的：调用方每次自己带 `Authorization` 请求头，浏览器不会替它自动带上。换成 cookie 登录，这一行就必须删掉。
+- 控制器里的 `@AuthenticationPrincipal String owner` 就是过滤器写进去的那个哈希。所有查询都带上它，别人的数据自然查不到，返回 404。
+
+跨域过滤器：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/web/CorsHeadersFilter.java" region="跨域"
+```
+
+幂等键。`create` 一开头就调用它，和后面的写入在同一个事务里：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/service/RunService.java" region="幂等键"
+```
+
+20 个相同的请求同时到达，第一个提交之后，其余 19 个才轮到自己的事务，都查得到第一个创建的任务。
+
+**容易漏的地方。**
+
+- 方案名 `Bearer` 不区分大小写，后面可以有多个空格。
+- 没认出调用方时，过滤器也要调用 `chain.doFilter`，让后面的规则去拒绝。在过滤器里直接返回 401 的话，`/healthz` 也要带密钥了。
+- 预检请求不管来源在不在白名单，都返回 204。
+
+**这一步通过的用例。** 新通过 31 条，累计 258 条，全部满足。
+
+### 8 步实测
+
+每一步写完时判一次，258 条契约里累计满足的条数（没有跑到的不算）：
+
+| | 起始代码 | 1 存储 | 2 发起 | 3 事件流 | 4 执行器 | 5 工具 | 6 取消 | 7 续传 | 8 鉴权 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 满足 | 37 | 41 | 53 | 55 | 102 | 186 | 200 | 227 | 258 |
+
+每一步的完整代码在 `lessons/stage-9/9-19-agent-core-java/examples/steps/` 下，卡住时可以用编辑器的比较功能对照。
+
+全部通过后，把 `projects/agent-core/java/src/test` 复制到 `workspace/9.19/src/`，在练习目录运行 `mvn test`。里面有单元测试，也有一个把整个应用启动起来的集成测试，用一个假的模型服务验证「20 个线程只有一个成功」「回滚之后没有通知」「补发的同时任务飞快地写事件，24 条连接收到的序号都连续」这类契约测试不容易造出来的事（[9.18](/stage-9/9-18-java-testing/)）。
+
+## 设计取舍
+
+### 技术选型
+
+- **Spring MVC + 虚拟线程。** 事件流和执行循环都能写成普通的阻塞代码，调用栈完整，好调试。没选 WebFlux：同样能撑住很多连接，但从控制器到数据库都要改成响应式的写法，`JdbcClient` 用不了。
+- **直接写响应流。** 一段循环就是全部逻辑，中断、写失败都是普通的异常。没选 `SseEmitter`：要另找线程来发，超时、出错、完成各一个回调。用它也能满足全部要求，但要多放行一种请求：`complete()` 之后 Spring 会用 `DispatcherType.ASYNC` 把请求再分发一次，这时没有登录信息，不放行就被拒绝，连接被直接掐断。在 `authorizeHttpRequests` 里最先写 `dispatcherTypeMatchers(DispatcherType.ASYNC).permitAll()`。
+- **`JdbcClient`。** 关键的几条是带条件的 `UPDATE` 和 `RETURNING`，直接写 SQL 最清楚。没选 JPA：先读成对象、改字段、再写回，正好是这里要避免的「先查再改」；SQLite 的方言也不在 Hibernate 主包里。
+- **Flyway。** 表结构随代码一起进版本库，升级时自动执行缺的那几个文件。没选启动时执行 `CREATE TABLE IF NOT EXISTS`：以后要加列就没办法了。
+- **Spring Security。** 过滤器链、401 的处理都有固定的位置，以后换成单点登录只改这里。没选自己写一个过滤器：现在更短，第二种登录方式进来就要重写。
+- **JDK 的 `HttpClient`。** 阻塞读取、中断即断开，正好配合虚拟线程，不用加依赖。没选 `WebClient`：要引入整个 WebFlux。
+- **进程内通知。** 事件已经在库里，通知丢了也能补。没选消息队列：多个实例时才需要，见下文。
+
+### 连接池只有一个连接
+
+读和写都排同一个队。每次占用连接只有几条 SQL，马上就还回去。下面的对比里，200 个带工具的任务一两秒就全部跑完，真正慢的是模型。
+
+它的危险在于嵌套：已经占着连接的线程再去要一个，就永远等不到，30 秒后 Hikari 报超时。`@Transactional(propagation = REQUIRES_NEW)` 就会这样，它要第二个连接来开新事务。在事务里等另一个线程，而那个线程也要查库，同样会卡死。
+
+换成 PostgreSQL 时，把这个数改大就行，SQL 里带条件的更新照样成立。但有一处要重新检查：`findReplay` 和「会话空闲」是先查再插入，多个连接时两个事务会同时通过检查，要靠唯一索引拦住第二个，再把唯一约束的异常转换成 409 或者重放。
+
+### 虚拟线程的 256 个载体线程
+
+「虚拟线程等待时让出载体线程」有例外，[9.11](/stage-9/9-11-virtual-threads/) 讲过两种，后果不一样：
+
+- **在 `synchronized` 里等，或者排队等 `synchronized` 的锁。** 虚拟线程固定在载体线程上，JVM 不补充新的。等着的虚拟线程有 CPU 核数那么多，其他虚拟线程就都停了。
+- **`Object.wait`。** 同样占住载体线程，但 JVM 会临时多开一个来补上，加起来最多 256 个，由 `jdk.virtualThreadScheduler.maxPoolSize` 决定（[默认值见 `Thread` 的文档](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html)）。
+
+用一个小程序看：
+
+```java file="../../../../lessons/stage-9/9-19-agent-core-java/examples/PinnedThreads.java" region="还能不能执行新任务"
+```
+
+```text title="java PinnedThreads.java 的运行输出（JDK 21，18 核）"
+100 个在 Object.wait：新任务马上执行
+300 个在 Object.wait：新任务没有载体线程可用，要等别人醒来
+20 个在 synchronized 里 sleep（18 核）：新任务没有载体线程可用，要等别人醒来
+```
+
+```text title="加上 -Djdk.virtualThreadScheduler.maxPoolSize=1200 再运行"
+100 个在 Object.wait：新任务马上执行
+300 个在 Object.wait：新任务马上执行
+20 个在 synchronized 里 sleep（18 核）：新任务没有载体线程可用，要等别人醒来
+```
+
+调大上限救得了 `Object.wait`，救不了 `synchronized`，那一种只能改代码，换成 `ReentrantLock`。
+
+这个服务碰到的正好是前者。客户端停住不读，Tomcat 的写缓冲满了，就在 `Object.wait` 里等它。对参考实现实测：300 个客户端连上一个输出很长的任务，只连不读，`GET /healthz` 等了 57 秒才返回。做法是把上限提到比最大连接数还大，再限制连接数，让「每条连接都卡住」也还有富余的线程：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/AgentCoreApplication.java" region="启动与退出"
+```
+
+连接数的上限 1000 在 `application.yml` 的 `max-connections` 里。改完再测，900 条停住的连接，`/healthz` 在 5 毫秒内返回。停住的连接由 Tomcat 在 20 秒后断开，客户端按序号重连。JDK 24 起，`synchronized` 不再固定载体线程，[官方指南](https://docs.oracle.com/en/java/javase/24/core/virtual-threads.html)列出的固定原因只剩本地方法和外部函数。升级之后重新测一遍，再决定这个设置还要不要。
+
+### 停机的顺序
+
+上面那段代码的后半部分换掉了信号的处理方式。JVM 收到 SIGTERM 会正常执行关闭钩子，但退出码是 143，进程管理工具会当成崩溃。`System.exit(0)` 走同样的钩子，只是退出码变成 0。
+
+Spring 在钩子里按 `phase` 从大到小停：
+
+1. `EventBus` 叫醒全部事件流，让它们结束。不先做这一步，Tomcat 会一直等这些永远不会自己结束的请求。
+2. Tomcat 不再接受新请求，等正在处理的请求结束，最多 1.5 秒。
+3. `RunExecutor` 中断全部任务。它们看到 `stopped`，什么都不写就结束，任务留在 `running`，下次启动时处理。
+4. 关闭连接池，最后放开数据文件的锁。
+
+第 4 步的顺序来自创建顺序：销毁总是和创建相反。`dataSource` 的参数里写了 `InstanceLock`，所以锁先创建、后释放。
+
+前两步的先后，契约测试分不出来。它检查停机后进程按时退出、任务能恢复，不检查停机那一刻正在处理的请求和事件流有没有好好收尾。不等正在处理的请求就停，或者不先叫醒事件流，判题都会全部通过，要对着上面的顺序自己核对。
+
+### 只能运行一个实例
+
+`EventBus`、`ActiveRuns` 都在内存里，数据文件也只允许一个进程打开。第二个实例启动时，拿不到文件锁就退出：
+
+```java file="../../../../projects/agent-core/java/src/main/java/com/mll/agentcore/db/InstanceLock.java" region="独占数据文件"
+```
+
+要部署多个实例，有三处要改：SQLite 换成 PostgreSQL；通知换成 Redis 或数据库自带的发布订阅，因为执行任务的和推送事件的可能不在同一个进程；取消要能找到任务在哪个实例上。带条件的更新、按序号续传、提交后才通知，这三条不用改。
+
+### 和其他三份实现比一比
+
+同一台电脑、同一个模拟模型，四份实现做同样的事。运行一次的结果：
+
+| | Node | Python | Rust | Java |
+| --- | --- | --- | --- | --- |
+| 代码行数（不含空行、注释、测试） | 约 2800 | 约 2700 | 约 2400 | 约 2800 |
+| 从启动到能响应 | 0.1 秒 | 1.0 秒 | 0.4 秒 | 2.7 秒 |
+| 发起任务到第一段文字（中位数） | 24 毫秒 | 27 毫秒 | 24 毫秒 | 26 毫秒 |
+| 200 个带工具的任务，每批 50 个 | 1.3 秒 | 1.6 秒 | 1.3 秒 | 1.5 秒 |
+| 内存，空闲 | 110 MB | 73 MB | 10 MB | 286 MB |
+| 内存，跑完任务之后 | 187 MB | 83 MB | 19 MB | 321 MB |
+
+- **延迟和吞吐几乎一样。** 时间都花在等模型上，这里的第一段文字大约要等 20 毫秒，真实的模型要等几百毫秒。这类服务选语言，不用先看计算有多快。
+- **启动和内存差别很大。** JVM 要加载大量的类，再边运行边编译热点代码；它也倾向于先把堆用起来，再回收，脚本用 `-Xmx512m` 限制了堆，不限制时占用更多。常驻的服务不在意这几秒，按请求启停的函数计算就很在意。
+- **代码量差不多，** 但放的地方不同：Java 版没有手写的路由、组装和事务代码，多出来的是类的声明和构造器。
+
+想在自己的电脑上跑，先准备好 Rust 和 Java 的产物，再运行脚本。少装了哪种语言，就在命令后面只写有的，比如 `node java`：
+
+```bash
+cargo build --release --manifest-path projects/agent-core/rust/Cargo.toml
+mvn -q -f projects/agent-core/java/pom.xml -Dmaven.test.skip=true package
+node lessons/stage-9/9-19-agent-core-java/examples/compare.mjs
+```
+
+数字随电脑和当时的负载变化，只看数量级。内存一栏在 Windows 上不统计。
 
 ## 常见错误
 
-### 只检查 `/healthz` 就认为服务完成
+<Callout type="warning" title="工具执行完了，笔记没有存进数据库">
+  批准后收到了 `tool.completed`，任务也正常结束，`GET /v1/notes` 却是空的。工具返回的 `ToolResult` 里有一个 `persist`，它只是「要写什么」，没有人执行它就什么都不会发生。在 `RunJournal.completed` 里、写完 `tool.completed` 事件之后调用 `result.persist().run()`，和事件在同一个事务里。
+</Callout>
 
-契约还会检查事件顺序、取消、重启恢复和归属隔离。用契约测试验证整条链路。
+<Callout type="warning" title="计算器把 1 + 2 算成 1">
+  表达式里有空格时，结果是第一个数。解析器读完 `1`，看见空格，以为表达式到头了，后面的内容没有人检查，也就没有报错。两处都要写对：每次读符号之前先跳过空格；`evaluate` 最后确认已经读到结尾，没读完就抛错。只写第二处，正确的式子会报错，但至少不会给出错误的结果。
+</Callout>
 
-### 先推送事件再写数据库
+<Callout type="warning" title="并发一高，任务偶尔失败，会话里少了几条消息">
+  日志里能看到 `SQLITE_BUSY`，判题输出也会附上。连接池里有多个连接，它们同时开事务写同一个数据库文件，后到的一方拿不到写锁，写入就失败了。一次只有几个请求时碰不上，所以自己试的时候总是好的。把 `maximumPoolSize` 设成 1，让写入在连接池门口排队。另一种写法更隐蔽：不用连接池，几个线程共用一个 `Connection` 对象。事务是跟着连接走的，一个线程 `rollback()`，会把别的线程刚写的内容一起撤销，而且不报错。
+</Callout>
 
-断线发生在写库之前时，客户端无法用 `Last-Event-ID` 补回事件。先提交 SQLite 事务，再发送到 SSE 队列。
+<Callout type="warning" title="接口返回 201，任务一直停在 queued">
+  日志里没有任何错误。`create` 上没有 `@Transactional`：每条 SQL 各自提交，数据写进去了，但发布 `RunCreated` 的时候没有事务，`@TransactionalEventListener` 直接把它丢掉，执行器不知道有新任务。判题停在第 4 步最基本的一条，提示「发起的任务没有开始执行」。还有一种写法结果相同：在同一个类里用 `this.create(...)` 调用，绕过了代理。
+</Callout>
 
-### 把会话串行做成全局串行
+<Callout type="warning" title="点了取消，模型还在继续生成">
+  任务状态已经是 `cancelled`，模型服务那边的请求却一直没有断开。中断只叫醒了外层等待的线程，读流的是另一个线程。在 `Deadline.run` 的 `finally` 里调用 `task.cancel(true)`。写成 `cancel(false)` 也不行，那只是标记成已取消，不会中断正在执行的线程。
+</Callout>
 
-同一会话只能有一个未结束任务，不同会话仍应并行。按 `session_id` 检查占用。
+<Callout type="warning" title="刷新页面后，回复中间少了几个字">
+  在任务输出得很快的时候刷新，更容易出现。把收到的 `seq` 打印出来，会看到中间跳号。原因是补发完才开始接收新事件，两者之间写入的没有人发。先订阅、再查库，并且只按「序号大于已发送的」决定发什么。不要在补发结束后把已发送序号直接改成任务的 `last_seq`，那等于跳过了还没发的几个。
+</Callout>
 
-### `save_note` 使用固定 owner
-
-笔记必须保存实际 API Key 的 hash。固定字符串会让不同调用者共享数据。
+<Callout type="warning" title="30 秒后报 Connection is not available, request timed out">
+  占着连接的线程又去等另一个连接。常见的两种写法：把 `@Transactional` 标在 `RunExecutor` 或 `ToolCallRunner` 的方法上，等模型、等用户的时候一直占着唯一的连接；在事务里调用标了 `REQUIRES_NEW` 的方法。写库的方法要短，等待放在事务外面。判题停在第 5 步最基本的一条，附上的异常里写的是 6 秒，提示「唯一的数据库连接一直被占着」。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="SSE 断线重连时应以什么为依据补发？" options={['客户端的内存数组','Last-Event-ID 对应的持久化事件序号','当前时间戳','服务端线程名']} answer={2} explanation="持久化序号能让补发与实时事件衔接且不重不漏。" />
-<Quiz type="single" question="为什么同一会话要限制一个未结束任务？" options={['避免会话消息和状态互相覆盖','让所有会话都只能用一个线程','减少 JSON 字段数量','让数据库不必建立索引']} answer={1} explanation="会话串行是任务状态和消息顺序的边界。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="有人把 `RunExecutor` 里的执行循环整个标上了 `@Transactional`，理由是「任务要么全部成功，要么全部回滚」。连接池只有一个连接。发起一个需要用户确认的任务，会怎样？"
+  options={['任务正常执行，只是事件会在最后一起推送', '执行线程占着唯一的连接等用户，批准请求拿不到连接，30 秒后报错', '批准请求会加入执行线程已经打开的那个事务，用同一个连接执行，最后两边一起提交', 'Spring 启动时发现事务里有等待，拒绝启动']}
+  answer={2}
+  explanation="事务从方法开始到结束一直占着连接。执行线程在等批准，批准请求在等连接，谁也不会先放手，直到 Hikari 的等待超时。事务和线程绑定，另一个线程不可能加入进来，所以第三项不对；Spring 也不会检查方法里有没有等待。"
+/>
+
+<Quiz
+  type="single"
+  question="`EventBus.onRunAdvanced` 上的 `@TransactionalEventListener` 被换成了 `@EventListener`，其他不变。最可能看到什么？"
+  options={['通知完全收不到：普通的监听方法不能接收事务里发布的事件，事件流里只有心跳', '通知在提交前送出，但推送线程查库要等唯一的连接，多数时候看不出问题', '每个事件都推送两遍', '编译失败：发布事件的方法标了 @Transactional']}
+  answer={2}
+  explanation="@EventListener 在发布时立即执行，这时还没提交。推送线程被叫醒后去查库，唯一的连接正被写入的事务占着，只好等，等到的时候已经提交了。这是连接池大小恰好掩盖了错误：换成多个连接，它就会查不到新事件，然后去等一个不会再来的通知。"
+/>
+
+<Quiz
+  type="multi"
+  question="取消接口只中断了执行任务的线程。下面哪些等待会因此直接结束，不需要再做别的事？"
+  options={['执行线程自己在 CompletableFuture.get 里等用户确认', '另一个线程正在读模型的响应体', '执行线程自己在 FutureTask.get 里等结果', '推送线程在 Semaphore.tryAcquire 里等通知']}
+  answer={[1, 3]}
+  explanation="中断只作用于被中断的那个线程。读响应体的是 Deadline 另开的线程，要靠 finally 里的 cancel(true) 再传一次；推送线程和取消没有关系，它是被终态事件的通知叫醒的。"
+/>
+
+<Quiz
+  type="single"
+  question="事件流的推送循环改成「先查库发送，再订阅，再等信号」。任务的最后一个事件恰好在查库之后、订阅之前提交。客户端会怎样？"
+  options={['立即收到：总线会保存最近的通知，新订阅者一来就先补发给它', '永远收不到：信号量会丢掉订阅之前的计数', '要等到下一次心跳，循环再查一次库时才收到', '收到两遍，靠序号去重']}
+  answer={3}
+  explanation="订阅之前的通知没有人接，循环只能等心跳的时间到了再查一次库。规格的心跳间隔是 15 秒，用户看到的是最后一段卡住十几秒才出来。信号量没有丢东西，它在订阅时才创建。总线不保存通知，所以也不会补发。"
+/>
+
+<Quiz
+  type="single"
+  question="两个线程几乎同时要给同一个任务写终态：执行线程写 `completed`，取消请求写 `cancelled`。`RunStore.finish` 里的 `UPDATE` 带着「还没结束」这个条件。为什么还要检查 `update()` 的返回值？"
+  options={['JdbcClient 在改到 0 行时会抛异常，检查返回值可以避免它', '返回值决定要不要重试，直到写成功', '返回值是新的事件序号', '返回 0 说明别人已经写了终态，自己就不能再写终态事件']}
+  answer={4}
+  explanation="条件保证了状态只写一次，返回值告诉你写的人是不是自己。不看返回值就接着插入终态事件，任务会有两个终态事件。改到 0 行不会抛异常；也不该重试，任务已经结束了。"
+/>
+
+<Quiz
+  type="single"
+  question="JDK 21 上，一个服务用虚拟线程处理请求，没有调整任何参数。有 300 个客户端连上来，只连接、不读数据，它们的线程都在 `Object.wait` 里等着写。这时一个新请求到达，会怎样？"
+  options={['等很久才有人处理：载体线程最多 256 个，都被占住了', '照常处理：虚拟线程等待时不占载体线程', '被 Tomcat 拒绝：超过了默认 200 个线程', '抛出 OutOfMemoryError：虚拟线程的栈很大']}
+  answer={1}
+  explanation="JDK 21 里 Object.wait 会占住载体线程，JVM 会补充新的，但默认最多 256 个。第二项对大多数等待成立（sleep、ReentrantLock、网络读取），偏偏对这一种不成立。用了虚拟线程之后，Tomcat 默认的 200 个线程不再是上限。"
+/>
+
+<Quiz
+  type="single"
+  question="服务要部署成两个实例，数据库换成 PostgreSQL，其他代码不动。下面哪一项最先出问题？"
+  options={['带条件的 UPDATE 不再能保证唯一终态', '订阅连在实例 A，任务在实例 B 执行，A 收不到通知，事件要等心跳才推出去', '按 Last-Event-ID 续传失效，因为序号会重复', '@Transactional 在 PostgreSQL 上不生效']}
+  answer={2}
+  explanation="EventBus 在内存里，只能通知本进程。事件本身在共享的数据库里，所以不会丢，只是晚到。带条件的更新和 last_seq 加一都由数据库完成，几个实例都有效，这正是把判断写进 SQL 的好处。"
+/>
 
 ## 练习
 
-- API Key 只能读取自己创建的任务和消息
-- 同一会话存在未结束任务时返回 `session_busy`
-- 幂等键重复同一请求返回原任务，参数变化返回 `idempotency_conflict`
-- 事件先持久化，再按 `Last-Event-ID` 补发 SSE
-- `save_note` 必须等待审批，批准后的参数按工具 Schema 校验
-- 审批参数有多个错误时，`details.fields` 列出全部字段
-- 模型返回 429 时仅在响应头存在整数 `Retry-After` 时写入 `details.retry_after`
-- 笔记使用实际 owner hash 保存
+在 `workspace/9.19` 里按「动手写」的 8 步实现服务，直到契约测试全部通过：
 
-```text
-mvn -f projects/agent-core/java/pom.xml package
-pnpm contract --target projects/agent-core/java
-curl -H 'Authorization: Bearer demo-key' http://127.0.0.1:4020/healthz
-```
+<Command step={1} title="开始练习" command="pnpm lesson start 9.19" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.19" />
+
+<Command step={3} title="看参考实现的效果" command="pnpm lesson demo 9.19" />
+
+<Note>判题先在临时副本里打包，再启动服务跑契约测试，前几步半分钟左右，全部跑完要三分钟左右，电脑忙的时候更久。打包失败时，输出会指出是哪个文件的哪一行。限时 10 分钟，第一次下载 Maven 依赖的时间不算在内。</Note>
+
+做完后还有三个选做题，不判题：
+
+1. **让错误自己暴露。** 把 `onRunAdvanced` 换成 `@EventListener`，再把 `maximumPoolSize` 改成 5。先预测契约测试会在哪里失败，再跑一遍。然后只改回其中一处，看哪一处是真正的原因。
+2. **给它加一个工具。** 写一个 `CurrentTime` 工具，标上 `@Component`，不改其他文件。用 `curl` 确认模型收到的工具列表里有了它，再想一想：如果这个工具要查数据库，查询应当放在 `execute` 里还是 `persist` 里。
+3. **写取舍说明。** 用一页纸回答：你的团队要在 Node 版和 Java 版之间选一个上线，你选哪个。列出你看重的三项、每项的证据（延迟、内存、团队熟悉程度、和公司其他系统的对接），以及什么情况会让你改主意。
 
 ## 小结
 
-Java Agent Core 的边界由 HTTP 校验、任务状态机、SQLite 事件持久化和 SSE 续传共同组成。契约测试固定了跨语言实现必须保持的行为。
+- 事务边界就是方法边界。必须一起成功的写入放进同一个 `@Transactional` 方法，等模型、等用户的代码放在事务外面。
+- 通知用 `@TransactionalEventListener`，提交之后才送出，回滚就不送。发布时没有事务，通知会被悄悄丢掉。
+- 事件流的总线只传「有新事件」。推送线程自己按序号查库，补发和实时推送是同一段代码，前提是先订阅、再查库。补发完才订阅，会漏掉两者之间的事件，而且重连也补不回来。
+- 虚拟线程让执行循环和事件流都能写成阻塞的代码。JDK 21 上有两个例外要记住：在 `synchronized` 里等会固定载体线程，占满 CPU 核数就停；`Object.wait` 占住的会补上，最多 256 个。
+- 取消靠中断，中断只对一个线程有效。每开一个线程去干活，就要在 `finally` 里把它也停掉。
+- 会并发的判断交给数据库：带条件的 `UPDATE` 看改到几行，`RETURNING` 取回新序号，唯一索引兜底。
+
+这份服务现在只认 API 密钥。企业里的用户用公司账号登录，审批走公司的流程，结果要通知别的系统。[9.20](/stage-9/9-20-enterprise-integration/) 在 Spring 上把这些接进来。
 
 ## 延伸阅读
 
-- [Agent Core 统一规格](https://github.com/huang-hee/my-learning-lessons/blob/main/projects/agent-core/spec/README.md)
-- [Agent Core OpenAPI](https://github.com/huang-hee/my-learning-lessons/blob/main/projects/agent-core/spec/openapi.yaml)
-- [Java 21 HttpServer 文档](https://docs.oracle.com/en/java/javase/21/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpServer.html)
+<ReadingList
+  links={[
+    { title: 'Spring 文档：声明式事务（代理、传播方式、回滚规则）', href: 'https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative.html' },
+    { title: 'Spring 文档：Transaction-bound Events（@TransactionalEventListener）', href: 'https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html' },
+    { title: 'Spring 文档：Startup and Shutdown Callbacks（SmartLifecycle 与 phase）', href: 'https://docs.spring.io/spring-framework/reference/core/beans/factory-nature.html' },
+    { title: 'Spring Boot 文档：Graceful Shutdown', href: 'https://docs.spring.io/spring-boot/reference/web/graceful-shutdown.html' },
+    { title: 'JEP 444：Virtual Threads（载体线程与固定）', href: 'https://openjdk.org/jeps/444' },
+    { title: 'JEP 491：Synchronize Virtual Threads without Pinning', href: 'https://openjdk.org/jeps/491' },
+    { title: 'JDK 21 API：java.net.http.HttpClient', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.net.http/java/net/http/HttpClient.html' },
+    { title: 'SQLite 文档：Write-Ahead Logging', href: 'https://www.sqlite.org/wal.html' },
+    { title: 'HikariCP：About Pool Sizing', href: 'https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing' },
+  ]}
+/>

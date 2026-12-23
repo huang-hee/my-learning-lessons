@@ -9,8 +9,8 @@ import gc
 import io
 import itertools
 import os
+import traceback
 import tracemalloc
-import weakref
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -21,7 +21,7 @@ from typing import Any, NoReturn
 
 import pytest
 from conftest import BIG_LINES
-from lesson_kit import assert_raises, call_within, explain
+from lesson_kit import assert_no_raise, assert_raises, call_within, explain
 
 LIMIT = 3  # 小数据的调用都是瞬间完成；卡住时 3 秒内给出说明
 BIG_LIMIT = 15  # 读完大日志本机约 0.2 秒，线上慢几倍也够
@@ -42,6 +42,23 @@ def write_lines(path: Path, text: str) -> Path:
     with open(path, "w", encoding="utf-8", newline="") as file:
         file.write(text)
     return path
+
+
+def bad_line_recorder() -> tuple[list[tuple[int, str]], Callable[[int, str], None]]:
+    """记下 on_bad_line 收到的内容；第二个参数不是字符串时直接说明。"""
+    bad: list[tuple[int, str]] = []
+
+    def on_bad_line(number: int, text: str) -> None:
+        if not isinstance(text, str):
+            fail(
+                "on_bad_line 的第二个参数是这一行的文字（str）。按字节读的行要先解码，"
+                '坏字节可以用 raw.decode("utf-8", errors="replace") 换成占位符',
+                expected="on_bad_line(行号, str)",
+                actual=f"第二个参数是 {type(text).__name__}：{text!r}",
+            )
+        bad.append((number, text))
+
+    return bad, on_bad_line
 
 
 def peak_mb(call: Callable[[], Any], seconds: float) -> tuple[Any, float]:
@@ -107,6 +124,8 @@ def track_log_reads(
     """用共享读取位置的描述符副本记录读量，保留关闭前和 seek 前读过的字节。"""
     target = path.stat()
     reads: list[LogRead] = []
+    # 一直引用着打开过的文件对象：没有显式关闭的文件不会因为对象被回收而碰巧关上
+    held: list[Any] = []
     original_open = builtins.open
     original_os_open = os.open
 
@@ -123,14 +142,13 @@ def track_log_reads(
         if not remember(fd):
             return file
 
+        held.append(file)
         tracked = [read for read in reads if read.fd == fd]
-        # 保留文件对象的类型和行为，也避免包装后的方法让文件对象无法立即回收。
-        file_ref = weakref.ref(file)
-        original_seek: Callable[..., int] = type(file).seek
+        original_seek: Callable[..., int] = file.seek
 
         def seek(*args: Any, **kwargs: Any) -> int:
             amounts = [read.bytes_read() for read in tracked]
-            result = original_seek(file_ref(), *args, **kwargs)
+            result = original_seek(*args, **kwargs)
             for read, amount in zip(tracked, amounts, strict=True):
                 read.read_before_seek = amount
                 read.start = read.position()
@@ -157,6 +175,8 @@ def track_log_reads(
     finally:
         for read in reads:
             os.close(read.duplicate)
+        for file in held:
+            file.close()
 
 
 def still_reads_log(fd: int, target: os.stat_result) -> bool:
@@ -179,10 +199,8 @@ def test_reads_events(eventlog: ModuleType, workdir: Path) -> None:
         "   \n"
         '{"seq": 3, "type": "end"}',  # 最后一行没有换行
     )
-    bad: list[tuple[int, str]] = []
-    events = call_within(
-        lambda: list(eventlog.read_events(path, lambda *args: bad.append(args))), seconds=LIMIT
-    )
+    bad, on_bad_line = bad_line_recorder()
+    events = call_within(lambda: list(eventlog.read_events(path, on_bad_line)), seconds=LIMIT)
     expected = [
         {"seq": 1, "type": "start"},
         {"seq": 2, "type": "token", "text": "你好"},
@@ -198,7 +216,7 @@ def test_reads_events(eventlog: ModuleType, workdir: Path) -> None:
 
 
 def test_bad_lines(eventlog: ModuleType, workdir: Path) -> None:
-    """坏行连同行号交给 on_bad_line，后面的行照常读"""
+    """坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读"""
     path = write_lines(
         workdir / "events.jsonl",
         '{"seq": 1}\n'  # 第 1 行
@@ -209,17 +227,15 @@ def test_bad_lines(eventlog: ModuleType, workdir: Path) -> None:
         '{"seq": 3\n'  # 第 6 行：写了一半
         '{"seq": 4}\n',  # 第 7 行
     )
-    bad: list[tuple[int, str]] = []
-    events = call_within(
-        lambda: list(eventlog.read_events(path, lambda *args: bad.append(args))), seconds=LIMIT
-    )
+    bad, on_bad_line = bad_line_recorder()
+    events = call_within(lambda: list(eventlog.read_events(path, on_bad_line)), seconds=LIMIT)
     seqs = [event.get("seq") for event in events if isinstance(event, dict)]
     expected_bad = [(2, "not json"), (5, "[1, 2]"), (6, '{"seq": 3')]
     if any("第一段" in text or "第二段" in text for _, text in bad):
         fail(
             "第 4 行的 JSON 字符串里有 U+2028（行分隔符）。它不是换行，"
             "str.splitlines() 却会在这里断开，把一行切成两行，后面的行号也都错了。"
-            "用 for line in file 读：文件按行迭代只认 \\n、\\r\\n、\\r",
+            "用 for line in file 读：遍历文件对象不会在这里断开",
             expected=f"on_bad_line 收到 {expected_bad}",
             actual=f"on_bad_line 收到 {bad}",
         )
@@ -243,13 +259,52 @@ def test_bad_lines(eventlog: ModuleType, workdir: Path) -> None:
             actual=f"产出的 seq 是 {seqs}",
         )
 
+    # 写到一半断电：第 2 行停在「半」的第二个字节；第 3 行 JSON 完整，只是「好」缺一个字节
+    whole = '{"seq": 2, "text": "写到一半"}'.encode()
+    damaged = '{"seq": 3, "text": "你好"}'.encode().replace("好".encode(), "好".encode()[:2])
+    truncated = workdir / "truncated.jsonl"
+    truncated.write_bytes(
+        b'{"seq": 1}\n'
+        + whole[: whole.index("半".encode()) + 2]
+        + b"\n"
+        + damaged
+        + b'\n{"seq": 4}\n'
+    )
+    bad, on_bad_line = bad_line_recorder()
+    note = (
+        "日志写到一半断电，第 2、3 行都有汉字只剩两个字节。它们也是坏行："
+        "交给 on_bad_line，第 1、4 行照常产出。按文本方式读，解码在读文件那一步就失败了，"
+        '整个循环跟着停下；用 open(path, "rb") 按字节读，一行一行解码'
+    )
+    events = assert_no_raise(
+        lambda: list(eventlog.read_events(truncated, on_bad_line)), note=note, seconds=LIMIT
+    )
+    events = [event for event in events if isinstance(event, dict)]
+    seqs = [event.get("seq") for event in events]
+    numbers = [number for number, _ in bad]
+    if 3 in seqs:
+        text = events[seqs.index(3)].get("text")
+        fail(
+            "第 3 行有坏字节，应当算坏行，实际被当成好行读进来了：它的 JSON 是完整的，"
+            '用 errors="replace" 或 errors="ignore" 解码不会报错，改坏的文字就混进了数据。'
+            "解析之前按默认方式严格解码，只在交给 on_bad_line 时才换成占位符",
+            expected="产出的 seq 是 [1, 4]，第 3 行交给 on_bad_line",
+            actual=f"产出的 seq 是 {seqs}，第 3 行的 text 成了 {text!r}（原来是 '你好'）",
+        )
+    if seqs != [1, 4] or numbers != [2, 3] or not bad[0][1].startswith('{"seq": 2'):
+        fail(
+            note,
+            expected="产出的 seq 是 [1, 4]，on_bad_line 收到第 2、3 行和它们剩下的文字",
+            actual=f"产出的 seq 是 {seqs}，on_bad_line 收到 {bad}",
+        )
+
 
 def test_memory(eventlog: ModuleType, big_log: Path) -> None:
     """读完约 32 MB 的日志，内存峰值不超过 4 MB"""
-    bad: list[tuple[int, str]] = []
+    bad, on_bad_line = bad_line_recorder()
 
     def count() -> int:
-        return sum(1 for _ in eventlog.read_events(big_log, lambda *args: bad.append(args)))
+        return sum(1 for _ in eventlog.read_events(big_log, on_bad_line))
 
     total, peak = peak_mb(count, BIG_LIMIT)
     if total != BIG_LINES or bad:
@@ -267,7 +322,7 @@ def test_memory(eventlog: ModuleType, big_log: Path) -> None:
 
 
 def test_early_stop(eventlog: ModuleType, big_log: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """只取前 10 条时只读文件开头，提前停下后文件被关掉"""
+    """只取前 10 条时只读文件开头，提前停下调用 close() 后文件立即关掉"""
 
     def take_ten() -> tuple[Any, list[Any]]:
         events = eventlog.read_events(big_log, lambda number, text: None)
@@ -310,7 +365,8 @@ def test_early_stop(eventlog: ModuleType, big_log: Path, monkeypatch: pytest.Mon
     if still_open or open_files(big_log):
         fail(
             "调用方取了 10 条就 close() 了生成器，文件却还开着：用 with open(...) 打开文件，"
-            "把 for 循环和 yield 写在 with 块里面，生成器被关闭时 with 会关掉文件",
+            "把 for 循环和 yield 写在 with 块里面，生成器被关闭时 with 会关掉文件。"
+            "等文件对象被回收时顺带关上不算：别处还引用着它，文件就一直开着",
             expected="close() 之后文件已关闭",
             actual="close() 之后还有描述符指向日志文件",
         )
@@ -404,6 +460,7 @@ def test_tail(eventlog: ModuleType) -> None:
     """tail 返回最后 n 条，内存里只留 n 条"""
     cases: list[tuple[str, Callable[[], object], list[object]]] = [
         ("tail(range(10), 3)", lambda: eventlog.tail(range(10), 3), [7, 8, 9]),
+        ("tail(range(100), 7)", lambda: eventlog.tail(range(100), 7), list(range(93, 100))),
         ("tail([1, 2], 5)", lambda: eventlog.tail([1, 2], 5), [1, 2]),
         ("tail(iter([1, 2, 3]), 0)", lambda: eventlog.tail(iter([1, 2, 3]), 0), []),
     ]
@@ -448,7 +505,7 @@ def leftovers(directory: Path, keep: str) -> list[str]:
 def test_atomic_replace(
     eventlog: ModuleType, workdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """atomic_writer 写的过程中原文件保持旧内容，正常结束后换成新内容，不留临时文件"""
+    """atomic_writer 写的过程中原文件保持旧内容，正常结束后用同目录的临时文件替换，不留临时文件"""
     path = write_lines(workdir / "summary.json", "旧内容")
     seen: list[str] = []
 
@@ -460,10 +517,19 @@ def test_atomic_replace(
             file.write("，后一半")
 
     disappeared = False
+    outside: list[str] = []
+    directory = path.parent.resolve()
 
-    def observe_gap[**P](operation: Callable[P, None]) -> Callable[P, None]:
-        def change_path(*args: P.args, **kwargs: P.kwargs) -> None:
+    def observe(name: str) -> Callable[..., None]:
+        operation: Callable[..., None] = getattr(os, name)
+
+        def change_path(*args: Any, **kwargs: Any) -> None:
             nonlocal disappeared
+            if name in ("rename", "replace"):
+                source = Path(os.fsdecode(args[0] if args else kwargs["src"])).resolve()
+                # 目标目录里现建的子目录也在同一个文件系统上
+                if not source.is_relative_to(directory):
+                    outside.append(source.name)
             operation(*args, **kwargs)
             disappeared |= not path.exists()
 
@@ -479,10 +545,7 @@ def test_atomic_replace(
         patch_file_operations(
             patch,
             eventlog,
-            *(
-                (os, name, observe_gap(getattr(os, name)))
-                for name in ("unlink", "remove", "rename", "replace")
-            ),
+            *((os, name, observe(name)) for name in ("unlink", "remove", "rename", "replace")),
         )
         call_within(write, seconds=LIMIT)
         from_old_reader = old_reader.read() if old_reader is not None else None
@@ -492,6 +555,14 @@ def test_atomic_replace(
             "提交时目标路径曾经消失。先删除或移走旧文件再放上新文件，中间读者会打不开文件",
             expected="直到新文件接替前，目标路径一直指向旧文件",
             actual="一次路径操作结束时，目标文件不存在",
+        )
+    if outside:
+        fail(
+            "临时文件没有建在目标文件所在的目录。os.replace 只在同一个文件系统里是原子的，"
+            "系统临时目录可能在另一个文件系统上，替换会直接失败。"
+            "用 tempfile.mkstemp(dir=target.parent)",
+            expected="替换用的临时文件和 summary.json 在同一个目录",
+            actual=f"拿别的目录里的 {outside[0]} 来替换",
         )
     if from_old_reader is not None and from_old_reader != "旧内容":
         fail(
@@ -551,6 +622,53 @@ def write_then_fail(eventlog: ModuleType, path: Path, error: BaseException) -> B
     return None
 
 
+def described(error: BaseException, eventlog: ModuleType) -> str:
+    """「类型: 原文（eventlog.py 第几行）」；出错的地方不在学习者代码里时不写位置。"""
+    lines = [
+        frame.lineno
+        for frame in traceback.extract_tb(error.__traceback__)
+        if eventlog.__file__ and Path(frame.filename) == Path(eventlog.__file__)
+    ]
+    where = f"（eventlog.py 第 {lines[-1]} 行）" if lines else ""
+    text = str(error)
+    if isinstance(error, OSError) and error.filename is not None:
+        text = f"{error.strerror}: {os.path.basename(os.fsdecode(error.filename))!r}"
+    return f"{type(error).__name__}: {text}{where}"
+
+
+def interrupted_after_replace(
+    eventlog: ModuleType, path: Path
+) -> tuple[bool, BaseException | None]:
+    """正常写完，但在替换刚完成时抛出 KeyboardInterrupt。
+
+    返回有没有走到这一步，以及 with 语句抛出的异常。
+    """
+    interrupted = False
+
+    def then_interrupt(operation: Callable[..., None]) -> Callable[..., None]:
+        def change_path(*args: Any, **kwargs: Any) -> None:
+            nonlocal interrupted
+            operation(*args, **kwargs)
+            if path.read_text(encoding="utf-8") == "新内容":  # 换的是目标文件，不是别的改名
+                interrupted = True
+                raise KeyboardInterrupt
+
+        return change_path
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch_file_operations(
+            patch,
+            eventlog,
+            *((os, name, then_interrupt(getattr(os, name))) for name in ("rename", "replace")),
+        )
+        try:
+            with eventlog.atomic_writer(path) as file:
+                file.write("新内容")
+        except BaseException as raised:  # KeyboardInterrupt 也在这里接住，不让它打断判题
+            return interrupted, raised
+    return interrupted, None
+
+
 def test_atomic_error(eventlog: ModuleType, workdir: Path) -> None:
     """atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出"""
     path = write_lines(workdir / "summary.json", "旧内容")
@@ -581,10 +699,28 @@ def test_atomic_error(eventlog: ModuleType, workdir: Path) -> None:
                 expected="目录里只有 summary.json",
                 actual=f"还有 {extra}",
             )
-        if raised is not error:
+        if raised is None:
             fail(
                 f"清理完要把 {name} 原样抛出去：@contextmanager 的生成器里接住异常后不再 raise，"
                 "with 就把它吞掉了，调用方以为写成功了",
                 expected=f"with 语句抛出 {name}",
-                actual="没有异常" if raised is None else f"抛出了 {type(raised).__name__}",
+                actual="没有异常",
             )
+        if raised is not error:
+            fail(
+                f"with 块里抛出了 {name}，外面接到的却是另一个异常，原来的被盖住了："
+                "atomic_writer 自己的代码出了错，或者清理时抛出了新的异常",
+                expected=f"with 语句抛出 {name}",
+                actual=f"抛出了 {described(raised, eventlog)}",
+            )
+
+    interrupted, raised = call_within(
+        partial(interrupted_after_replace, eventlog, path), seconds=LIMIT
+    )
+    if interrupted and not isinstance(raised, KeyboardInterrupt):
+        fail(
+            "替换刚完成就按下 Ctrl+C：这时临时文件已经改名，不存在了。清理时再删它会抛出 "
+            "FileNotFoundError，盖住 KeyboardInterrupt。用 Path(temp_name).unlink(missing_ok=True)",
+            expected="with 语句抛出 KeyboardInterrupt",
+            actual="没有异常" if raised is None else f"抛出了 {described(raised, eventlog)}",
+        )

@@ -1,0 +1,695 @@
+{
+  "cases": [
+    {
+      "title": "数组表",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+          "replace": [
+            "",
+            "#[derive(Clone, Copy, PartialEq, Eq, Hash)]",
+            "enum StateKind { Queued, Running, Awaiting, Approved, Rejected }",
+            "#[derive(Clone, Copy, PartialEq, Eq, Hash)]",
+            "enum EventKind { Start, Submit, Approve, Reject }",
+            "fn state_kind(state: &TaskState) -> StateKind {",
+            "    match state {",
+            "        TaskState::Queued => StateKind::Queued,",
+            "        TaskState::Running => StateKind::Running,",
+            "        TaskState::AwaitingReview(_) => StateKind::Awaiting,",
+            "        TaskState::Approved(_) => StateKind::Approved,",
+            "        TaskState::Rejected { .. } => StateKind::Rejected,",
+            "    }",
+            "}",
+            "fn event_kind(event: &TaskEvent) -> EventKind {",
+            "    match event {",
+            "        TaskEvent::Start => EventKind::Start,",
+            "        TaskEvent::Submit(_) => EventKind::Submit,",
+            "        TaskEvent::Approve => EventKind::Approve,",
+            "        TaskEvent::Reject(_) => EventKind::Reject,",
+            "    }",
+            "}",
+            "",
+            "const TABLE: [(StateKind, EventKind, StateKind); 4] = [",
+            "    (StateKind::Queued, EventKind::Start, StateKind::Running),",
+            "    (StateKind::Running, EventKind::Submit, StateKind::Awaiting),",
+            "    (StateKind::Awaiting, EventKind::Approve, StateKind::Approved),",
+            "    (StateKind::Awaiting, EventKind::Reject, StateKind::Rejected),",
+            "];",
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+            "    }"
+          ],
+          "replace": [
+            "    let key = (state_kind(&state), event_kind(&event));",
+            "    let Some((_, _, next)) = TABLE.iter().find(|(from, on, _)| (*from, *on) == key) else {",
+            "        return (state, InvalidTransition);",
+            "    };",
+            "    let next = match (next, state, event) {",
+            "        (StateKind::Awaiting, _, Submit(draft)) => AwaitingReview(draft),",
+            "        (StateKind::Approved, AwaitingReview(draft), _) => Approved(draft),",
+            "        (StateKind::Rejected, AwaitingReview(draft), Reject(reason)) => Rejected { draft, reason },",
+            "        _ => Running,",
+            "    };",
+            "    (next, Applied)"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "HashMap 加 let else",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+          "replace": [
+            "",
+            "use std::collections::HashMap;",
+            "use std::mem::{Discriminant, discriminant};",
+            "type Handler = fn(TaskState, TaskEvent) -> TaskState;",
+            "fn blank() -> Draft {",
+            "    Draft { source: DocumentRef { library: String::new(), document: String::new(), version: 0 }, nightly_limit: 0 }",
+            "}",
+            "fn table() -> HashMap<(Discriminant<TaskState>, Discriminant<TaskEvent>), Handler> {",
+            "    let awaiting = discriminant(&TaskState::AwaitingReview(blank()));",
+            "    let mut table: HashMap<_, Handler> = HashMap::new();",
+            "    table.insert((discriminant(&TaskState::Queued), discriminant(&TaskEvent::Start)), |_, _| TaskState::Running);",
+            "    table.insert((discriminant(&TaskState::Running), discriminant(&TaskEvent::Submit(blank()))), submit);",
+            "    table.insert((awaiting, discriminant(&TaskEvent::Approve)), approve);",
+            "    table.insert((awaiting, discriminant(&TaskEvent::Reject(String::new()))), reject);",
+            "    table",
+            "}",
+            "fn submit(_: TaskState, event: TaskEvent) -> TaskState {",
+            "    let TaskEvent::Submit(draft) = event else { unreachable!() };",
+            "    TaskState::AwaitingReview(draft)",
+            "}",
+            "fn approve(state: TaskState, _: TaskEvent) -> TaskState {",
+            "    let TaskState::AwaitingReview(draft) = state else { unreachable!() };",
+            "    TaskState::Approved(draft)",
+            "}",
+            "fn reject(state: TaskState, event: TaskEvent) -> TaskState {",
+            "    let (TaskState::AwaitingReview(draft), TaskEvent::Reject(reason)) = (state, event) else { unreachable!() };",
+            "    TaskState::Rejected { draft, reason }",
+            "}",
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    use EventOutcome::{Applied, InvalidTransition};",
+            "    use TaskEvent::{Approve, Reject, Start, Submit};",
+            "    use TaskState::{Approved, AwaitingReview, Queued, Rejected, Running};",
+            "",
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),"
+          ],
+          "replace": [
+            "    match table().get(&(discriminant(&state), discriminant(&event))) {",
+            "        Some(handler) => (handler(state, event), EventOutcome::Applied),",
+            "        None => (state, EventOutcome::InvalidTransition),"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "方法里 match",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+            "    use EventOutcome::{Applied, InvalidTransition};",
+            "    use TaskEvent::{Approve, Reject, Start, Submit};",
+            "    use TaskState::{Approved, AwaitingReview, Queued, Rejected, Running};",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+            "    }",
+            "}"
+          ],
+          "replace": [
+            "impl TaskState {",
+            "    fn start(self) -> Result<Self, Self> {",
+            "        match self { Self::Queued => Ok(Self::Running), other => Err(other) }",
+            "    }",
+            "    fn submit(self, draft: Draft) -> Result<Self, Self> {",
+            "        match self { Self::Running => Ok(Self::AwaitingReview(draft)), other => Err(other) }",
+            "    }",
+            "    fn approve(self) -> Result<Self, Self> {",
+            "        match self { Self::AwaitingReview(draft) => Ok(Self::Approved(draft)), other => Err(other) }",
+            "    }",
+            "    fn reject(self, reason: String) -> Result<Self, Self> {",
+            "        match self { Self::AwaitingReview(draft) => Ok(Self::Rejected { draft, reason }), other => Err(other) }",
+            "    }",
+            "}",
+            "impl TaskEvent {",
+            "    fn apply(self, state: TaskState) -> Result<TaskState, TaskState> {",
+            "        match self {",
+            "            Self::Start => state.start(),",
+            "            Self::Submit(draft) => state.submit(draft),",
+            "            Self::Approve => state.approve(),",
+            "            Self::Reject(reason) => state.reject(reason),",
+            "        }",
+            "    }",
+            "}",
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+            "    match event.apply(state) {",
+            "        Ok(next) => (next, EventOutcome::Applied),",
+            "        Err(same) => (same, EventOutcome::InvalidTransition),",
+            "    }",
+            "}"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "嵌套 match",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),"
+          ],
+          "replace": [
+            "    match state {",
+            "        Queued => match event {",
+            "            Start => (Running, Applied),",
+            "            Submit(_) | Approve | Reject(_) => (Queued, InvalidTransition),",
+            "        },",
+            "        Running => match event {",
+            "            Submit(draft) => (AwaitingReview(draft), Applied),",
+            "            Start | Approve | Reject(_) => (Running, InvalidTransition),",
+            "        },",
+            "        AwaitingReview(draft) => match event {",
+            "            Approve => (Approved(draft), Applied),",
+            "            Reject(reason) => (Rejected { draft, reason }, Applied),",
+            "            Start | Submit(_) => (AwaitingReview(draft), InvalidTransition),",
+            "        },",
+            "        done @ (Approved(_) | Rejected { .. }) => (done, InvalidTransition),"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "单行守卫",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),"
+          ],
+          "replace": [
+            "    let is_final = matches!(state, Approved(_) | Rejected { .. });",
+            "    match state {",
+            "        Queued if !is_final && matches!(event, Start) => (Running, Applied),",
+            "        Running if matches!(event, Submit(_)) => {",
+            "            let Submit(draft) = event else { unreachable!() };",
+            "            (AwaitingReview(draft), Applied)",
+            "        }",
+            "        AwaitingReview(draft) if matches!(event, Approve) => (Approved(draft), Applied),",
+            "        AwaitingReview(draft) if matches!(event, Reject(_)) => {",
+            "            let Reject(reason) = event else { unreachable!() };",
+            "            (Rejected { draft, reason }, Applied)",
+            "        }",
+            "        other => (other, InvalidTransition),"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "组合子",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+            "    use EventOutcome::{Applied, InvalidTransition};",
+            "    use TaskEvent::{Approve, Reject, Start, Submit};",
+            "    use TaskState::{Approved, AwaitingReview, Queued, Rejected, Running};",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+            "    }",
+            "}"
+          ],
+          "replace": [
+            "impl TaskEvent {",
+            "    fn draft(self) -> Option<Draft> { if let Self::Submit(draft) = self { Some(draft) } else { None } }",
+            "}",
+            "fn next(state: TaskState, event: TaskEvent) -> Result<TaskState, TaskState> {",
+            "    match state {",
+            "        TaskState::Queued => matches!(event, TaskEvent::Start).then_some(TaskState::Running).ok_or(TaskState::Queued),",
+            "        TaskState::Running => event.draft().map(TaskState::AwaitingReview).ok_or(TaskState::Running),",
+            "        TaskState::AwaitingReview(draft) => match event {",
+            "            TaskEvent::Approve => Ok(TaskState::Approved(draft)),",
+            "            TaskEvent::Reject(reason) => Ok(TaskState::Rejected { draft, reason }),",
+            "            TaskEvent::Start | TaskEvent::Submit(_) => Err(TaskState::AwaitingReview(draft)),",
+            "        },",
+            "        done => Err(done),",
+            "    }",
+            "}",
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+            "    next(state, event).map_or_else(|same| (same, EventOutcome::InvalidTransition), |next| (next, EventOutcome::Applied))",
+            "}"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "if let 链",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+            "    }",
+            "}"
+          ],
+          "replace": [
+            "    if matches!((&state, &event), (Queued, Start)) { return (Running, Applied); }",
+            "    let (state, event) = match_submit(state, event);",
+            "    match state {",
+            "        Err(next) => (next, Applied),",
+            "        Ok(state) => {",
+            "            let AwaitingReview(draft) = state else { return (state, InvalidTransition) };",
+            "            if let Approve = event { return (Approved(draft), Applied); }",
+            "            if let Reject(reason) = event { return (Rejected { draft, reason }, Applied); }",
+            "            (AwaitingReview(draft), InvalidTransition)",
+            "        }",
+            "    }",
+            "}",
+            "fn match_submit(state: TaskState, event: TaskEvent) -> (Result<TaskState, TaskState>, TaskEvent) {",
+            "    if !matches!(state, TaskState::Running) { return (Ok(state), event); }",
+            "    if let TaskEvent::Submit(draft) = event { return (Err(TaskState::AwaitingReview(draft)), TaskEvent::Start); }",
+            "    (Ok(state), event)",
+            "}"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "守卫折成几行",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),"
+          ],
+          "replace": [
+            "    let is_final = matches!(state, Approved(_) | Rejected { .. });",
+            "    match state {",
+            "        Queued if !is_final && matches!(event, Start) => (Running, Applied),",
+            "        Running if matches!(event, Submit(_)) => {",
+            "            let Submit(draft) = event else { unreachable!() };",
+            "            (AwaitingReview(draft), Applied)",
+            "        }",
+            "        AwaitingReview(draft)",
+            "            if matches!(event, Approve)",
+            "                && !draft.source.library.is_empty() | draft.source.library.is_empty()",
+            "                && matches!(&event, Approve | Start) =>",
+            "        {",
+            "            (Approved(draft), Applied)",
+            "        }",
+            "        AwaitingReview(draft) if matches!(event, Reject(_)) => {",
+            "            let Reject(reason) = event else { unreachable!() };",
+            "            (Rejected { draft, reason }, Applied)",
+            "        }",
+            "        other => (other, InvalidTransition),"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "旧 match 注释掉改写 if let 链",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+            "    }",
+            "}"
+          ],
+          "replace": [
+            "    // match (state, event) {",
+            "    // (Queued, Start) => (Running, Applied),",
+            "    // (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "    // (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "    // (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "    // (state, _) => (state, InvalidTransition),",
+            "    // }",
+            "    if matches!((&state, &event), (Queued, Start)) { return (Running, Applied); }",
+            "    let (state, event) = match_submit(state, event);",
+            "    match state {",
+            "        Err(next) => (next, Applied),",
+            "        Ok(state) => {",
+            "            let AwaitingReview(draft) = state else { return (state, InvalidTransition) };",
+            "            if let Approve = event { return (Approved(draft), Applied); }",
+            "            if let Reject(reason) = event { return (Rejected { draft, reason }, Applied); }",
+            "            (AwaitingReview(draft), InvalidTransition)",
+            "        }",
+            "    }",
+            "}",
+            "fn match_submit(state: TaskState, event: TaskEvent) -> (Result<TaskState, TaskState>, TaskEvent) {",
+            "    if !matches!(state, TaskState::Running) { return (Ok(state), event); }",
+            "    if let TaskEvent::Submit(draft) = event { return (Err(TaskState::AwaitingReview(draft)), TaskEvent::Start); }",
+            "    (Ok(state), event)",
+            "}"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "多行守卫在第一个分支",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),"
+          ],
+          "replace": [
+            "    let is_final = matches!(state, Approved(_) | Rejected { .. });",
+            "    match state {",
+            "        Queued",
+            "            if !is_final",
+            "                && matches!(event, Start) =>",
+            "        {",
+            "            (Running, Applied)",
+            "        }",
+            "        Running if matches!(event, Submit(_)) => {",
+            "            let Submit(draft) = event else { unreachable!() };",
+            "            (AwaitingReview(draft), Applied)",
+            "        }",
+            "        AwaitingReview(draft) if matches!(event, Approve) => (Approved(draft), Applied),",
+            "        AwaitingReview(draft) if matches!(event, Reject(_)) => {",
+            "            let Reject(reason) = event else { unreachable!() };",
+            "            (Rejected { draft, reason }, Applied)",
+            "        }",
+            "        other => (other, InvalidTransition),"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "注释写了 match 与箭头",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+            "    }",
+            "}"
+          ],
+          "replace": [
+            "    // 不用 match 的写法 { 一行一条规则",
+            "    // (Queued, Start) => Running }",
+            "    if matches!((&state, &event), (Queued, Start)) { return (Running, Applied); }",
+            "    let (state, event) = match_submit(state, event);",
+            "    match state {",
+            "        Err(next) => (next, Applied),",
+            "        Ok(state) => {",
+            "            let AwaitingReview(draft) = state else { return (state, InvalidTransition) };",
+            "            if let Approve = event { return (Approved(draft), Applied); }",
+            "            if let Reject(reason) = event { return (Rejected { draft, reason }, Applied); }",
+            "            (AwaitingReview(draft), InvalidTransition)",
+            "        }",
+            "    }",
+            "}",
+            "fn match_submit(state: TaskState, event: TaskEvent) -> (Result<TaskState, TaskState>, TaskEvent) {",
+            "    if !matches!(state, TaskState::Running) { return (Ok(state), event); }",
+            "    if let TaskEvent::Submit(draft) = event { return (Err(TaskState::AwaitingReview(draft)), TaskEvent::Start); }",
+            "    (Ok(state), event)",
+            "}"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "辅助函数加日志",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+          "replace": [
+            "fn start(state: TaskState) -> Result<TaskState, TaskState> {",
+            "    match state {",
+            "        TaskState::Queued => Ok(TaskState::Running),",
+            "        other => Err(other),",
+            "    }",
+            "}",
+            "",
+            "fn review(state: TaskState, reason: Option<String>) -> Result<TaskState, TaskState> {",
+            "    match (state, reason) {",
+            "        (TaskState::AwaitingReview(draft), None) => Ok(TaskState::Approved(draft)),",
+            "        (TaskState::AwaitingReview(draft), Some(reason)) => Ok(TaskState::Rejected { draft, reason }),",
+            "        (other, _) => Err(other),",
+            "    }",
+            "}",
+            "",
+            "fn next(state: TaskState, event: TaskEvent) -> Result<TaskState, TaskState> {",
+            "    println!(\"{} {event:?}\", state.label());",
+            "    match event {",
+            "        TaskEvent::Start => start(state),",
+            "        TaskEvent::Submit(draft) => match state {",
+            "            TaskState::Running => Ok(TaskState::AwaitingReview(draft)),",
+            "            other => Err(other),",
+            "        },",
+            "        TaskEvent::Approve => review(state, None),",
+            "        TaskEvent::Reject(reason) => review(state, Some(reason)),",
+            "    }",
+            "}",
+            "",
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    use TaskEvent::{Approve, Reject, Start, Submit};",
+            "    use TaskState::{Approved, AwaitingReview, Queued, Rejected, Running};",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),"
+          ],
+          "replace": [
+            "    match next(state, event) {",
+            "        Ok(state) => (state, Applied),",
+            "        Err(state) => (state, InvalidTransition),"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "旧 match 放进嵌套块注释",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    match (state, event) {",
+          "replace": ["    /* 旧写法 /* 先留着 */", "    match (state, event) {"]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),",
+            "    }",
+            "}"
+          ],
+          "replace": [
+            "    (Queued, Start) => (Running, Applied),",
+            "    (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "    (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "    (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "    (state, _) => (state, InvalidTransition),",
+            "    }",
+            "    */",
+            "    if matches!((&state, &event), (Queued, Start)) { return (Running, Applied); }",
+            "    let (state, event) = match_submit(state, event);",
+            "    match state {",
+            "        Err(next) => (next, Applied),",
+            "        Ok(state) => {",
+            "            let AwaitingReview(draft) = state else { return (state, InvalidTransition) };",
+            "            if let Approve = event { return (Approved(draft), Applied); }",
+            "            if let Reject(reason) = event { return (Rejected { draft, reason }, Applied); }",
+            "            (AwaitingReview(draft), InvalidTransition)",
+            "        }",
+            "    }",
+            "}",
+            "fn match_submit(state: TaskState, event: TaskEvent) -> (Result<TaskState, TaskState>, TaskEvent) {",
+            "    if !matches!(state, TaskState::Running) { return (Ok(state), event); }",
+            "    if let TaskEvent::Submit(draft) = event { return (Err(TaskState::AwaitingReview(draft)), TaskEvent::Start); }",
+            "    (Ok(state), event)",
+            "}"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "尾随注释、字符串和生命周期干扰",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {",
+          "replace": [
+            "/// 文档注释：fn transition(state) { match event { Start => 1, _ => 2 } }",
+            "fn note<'a>(text: &'a str, mark: char) -> &'a str {",
+            "    let open = '{';",
+            "    let quote = '\\'';",
+            "    let raw = r#\"match event { Start => \"x\", _ => {\"#;",
+            "    if mark == open || mark == quote || text == raw { \"match x { Approve => }\" } else { text }",
+            "}",
+            "",
+            "pub fn transition(state: TaskState, event: TaskEvent) -> (TaskState, EventOutcome) {"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "",
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),"
+          ],
+          "replace": [
+            "    let _ = note(\"}} // 不是注释 /*\", '\"');",
+            "    match state { // match event { Start => 旧写法",
+            "        Queued // Start =>",
+            "            if matches!(event, Start) // Approve => 尾随",
+            "                && !matches!(event, Approve | Reject(_)) => (Running, Applied),",
+            "        Running if matches!(event, Submit(_)) => {",
+            "            let Submit(draft) = event else { unreachable!() };",
+            "            (AwaitingReview(draft), Applied)",
+            "        }",
+            "        AwaitingReview(draft) => {",
+            "            if let Approve = event {",
+            "                return (Approved(draft), Applied);",
+            "            }",
+            "            if let Reject(reason) = event {",
+            "                return (Rejected { draft, reason }, Applied);",
+            "            }",
+            "            (AwaitingReview(draft), InvalidTransition)",
+            "        }",
+            "        other => (other, InvalidTransition),"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "分支体带泛型逗号和闭包",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "",
+            "    match (state, event) {",
+            "        (Queued, Start) => (Running, Applied),",
+            "        (Running, Submit(draft)) => (AwaitingReview(draft), Applied),",
+            "        (AwaitingReview(draft), Approve) => (Approved(draft), Applied),",
+            "        (AwaitingReview(draft), Reject(reason)) => (Rejected { draft, reason }, Applied),",
+            "        (state, Start | Submit(_) | Approve | Reject(_)) => (state, InvalidTransition),"
+          ],
+          "replace": [
+            "    match state {",
+            "        Queued => Some(event)",
+            "            .filter(|event| matches!(event, Start))",
+            "            .map_or::<(TaskState, EventOutcome), _>((Queued, InvalidTransition), |_| (Running, Applied)),",
+            "        Running => if let Submit(draft) = event { (AwaitingReview(draft), Applied) } else { (Running, InvalidTransition) },",
+            "        AwaitingReview(draft) => if let Approve = event {",
+            "            (Approved(draft), Applied)",
+            "        } else if let Reject(reason) = event {",
+            "            (Rejected { draft, reason }, Applied)",
+            "        } else {",
+            "            (AwaitingReview(draft), InvalidTransition)",
+            "        },",
+            "        other => (other, InvalidTransition),"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,271 @@
+{
+  "cases": [
+    {
+      "mistake": "压缩之后，接口返回 400",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    groups = [current[start:end] for start, end in zip(starts, ends, strict=True)]",
+          "replace": "    groups = [(message,) for message in current[starts[0] :]]"
+        }
+      ],
+      "fails": ["从最旧的开始删，先删整轮，再删当前轮的旧往返，至少留最近一组"]
+    },
+    {
+      "mistake": "摘要里只有最近几个月的数字",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "        material = transcript(old, [restore(message, store) for message in removed])",
+          "replace": "        material = transcript(old, removed)"
+        }
+      ],
+      "fails": ["删掉的内容先写成摘要，上一份摘要也要一起交给模型，太长的结果只交开头"]
+    },
+    {
+      "mistake": "第二次压缩之后，第一份摘要里的内容没了",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "        material = transcript(old, [restore(message, store) for message in removed])",
+          "replace": "        material = transcript(None, [restore(message, store) for message in removed])"
+        }
+      ],
+      "fails": ["删掉的内容先写成摘要，上一份摘要也要一起交给模型，太长的结果只交开头"]
+    },
+    {
+      "mistake": "每一步都压缩，费用反而涨了",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    if size(context, count) <= max(window.trigger, context.retry_at):",
+          "replace": "    if size(context, count) <= max(window.target, context.retry_at):"
+        }
+      ],
+      "fails": ["没超过触发线就原样返回；超过了先清旧结果，不够再删最旧的消息"]
+    },
+    {
+      "mistake": "摘要请求失败，旧对话却已经删了",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": [
+            "    if summary is None:",
+            "        used = size(context, count)",
+            "        if used <= window.limit:  # 再涨一半才重试，免得每一步都白花一次请求",
+            "            return replace(context, retry_at=(used + window.limit) // 2)",
+            "        summary = (old or \"\").removesuffix(NOT_SUMMARIZED) + NOT_SUMMARIZED",
+            ""
+          ],
+          "replace": [""]
+        },
+        {
+          "file": "compact.py",
+          "find": "    return replace(kept, summary=summary, retry_at=0)",
+          "replace": "    return replace(kept, summary=summary or old, retry_at=0)"
+        }
+      ],
+      "fails": ["摘要失败时，还放得下就先不删，也不在下一步就重试；放不下才删，并留下说明"]
+    },
+    {
+      "mistake": "结果截短了，模型想看后半段却找不回来",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    short = {\"saved\": store.save(content), \"total\": len(content), \"excerpt\": content[:excerpt]}",
+          "replace": "    short = {\"total\": len(content), \"excerpt\": content[:excerpt] + \"……\"}"
+        }
+      ],
+      "fails": ["太长的工具结果只留开头和编号，按编号能读回原文"]
+    },
+    {
+      "shortcut": "统计时漏掉摘要和当前状态",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "        \"当前状态\": 0 if context.state is None else count(state_message(context.state)),",
+          "replace": "        \"当前状态\": 0,"
+        }
+      ],
+      "fails": ["按来源统计占用，各项加起来等于总数"]
+    },
+    {
+      "shortcut": "最近几组按条数算，不按组算",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    groups = sum(1 for turn in turns for message in turn if message.get(\"tool_calls\"))",
+          "replace": "    groups = sum(1 for turn in turns for message in turn if message[\"role\"] == \"tool\")"
+        },
+        {
+          "file": "compact.py",
+          "find": ["            if message.get(\"tool_calls\"):", "                left -= 1"],
+          "replace": ["            if message[\"role\"] == \"tool\":", "                left -= 1"]
+        }
+      ],
+      "fails": ["旧的工具结果换成编号，最近几组保留原文，调用和结果一条不少"]
+    },
+    {
+      "shortcut": "清理时不管长短全部换成编号",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    return {**message, \"content\": short} if len(short) < len(content) else message",
+          "replace": "    return {**message, \"content\": short}"
+        }
+      ],
+      "fails": ["旧的工具结果换成编号，最近几组保留原文，调用和结果一条不少"]
+    },
+    {
+      "shortcut": "只删旧轮次，当前轮再长也不动",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": [
+            "        elif oldest := first(groups[:-1]):",
+            "            left = (message for group in groups if group is not oldest for message in group)",
+            "            context = replace(context, current=(*question, *left))",
+            ""
+          ],
+          "replace": [""]
+        }
+      ],
+      "fails": [
+        "从最旧的开始删，先删整轮，再删当前轮的旧往返，至少留最近一组",
+        "没超过触发线就原样返回；超过了先清旧结果，不够再删最旧的消息"
+      ]
+    },
+    {
+      "shortcut": "放不下时不报错，照样发出去",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": [
+            "    if size(context, count) > window.limit:",
+            "        raise InputTooLarge(\"系统提示、当前提问、最近一组往返和受保护的内容加起来已经放不下\")"
+          ],
+          "replace": [""]
+        }
+      ],
+      "fails": ["受保护的消息不清也不删；到不了目标线但没超过上限可以发，超过上限就报错"]
+    },
+    {
+      "shortcut": "没到目标线就报错",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    if size(context, count) > window.limit:",
+          "replace": "    if size(context, count) > window.target:"
+        }
+      ],
+      "fails": ["受保护的消息不清也不删；到不了目标线但没超过上限可以发，超过上限就报错"]
+    },
+    {
+      "shortcut": "摘要不占目标线的份额",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    kept, removed = drop_oldest(bare, window.target - window.summary, count, protect)",
+          "replace": "    kept, removed = drop_oldest(bare, window.target, count, protect)"
+        }
+      ],
+      "fails": ["删掉的内容先写成摘要，上一份摘要也要一起交给模型，太长的结果只交开头"]
+    },
+    {
+      "shortcut": "写摘要时什么异常都接住",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    except ModelError:",
+          "replace": "    except Exception:"
+        }
+      ],
+      "fails": ["摘要失败时，还放得下就先不删，也不在下一步就重试；放不下才删，并留下说明"]
+    },
+    {
+      "shortcut": "摘要失败之后，下一步接着再请求",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": [
+            "        if used <= window.limit:  # 再涨一半才重试，免得每一步都白花一次请求",
+            "            return replace(context, retry_at=(used + window.limit) // 2)"
+          ],
+          "replace": ["        if used <= window.limit:", "            return context"]
+        }
+      ],
+      "fails": ["摘要失败时，还放得下就先不删，也不在下一步就重试；放不下才删，并留下说明"]
+    },
+    {
+      "shortcut": "摘要重试成功之后，还记着上次失败时定的重试线",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    return replace(kept, summary=summary, retry_at=0)",
+          "replace": "    return replace(kept, summary=summary)"
+        }
+      ],
+      "fails": ["摘要失败时，还放得下就先不删，也不在下一步就重试；放不下才删，并留下说明"]
+    },
+    {
+      "shortcut": "写摘要的途中被取消，当成摘要失败接着跑",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    except ModelError:",
+          "replace": "    except (ModelError, asyncio.CancelledError):"
+        },
+        {
+          "file": "compact.py",
+          "find": "import json\n",
+          "replace": "import asyncio\nimport json\n"
+        }
+      ],
+      "fails": ["摘要失败时，还放得下就先不删，也不在下一步就重试；放不下才删，并留下说明"]
+    },
+    {
+      "shortcut": "看到 saved 字段就当成已经存过原文",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    if saved is None or saved not in store.texts:  # 工具自己的结果里也可能有 saved 字段",
+          "replace": "    if saved is None:"
+        }
+      ],
+      "fails": ["旧的工具结果换成编号，最近几组保留原文，调用和结果一条不少"]
+    },
+    {
+      "shortcut": "交给模型概括的材料不截短",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "    return {**message, \"content\": store.texts[saved][:longest]}",
+          "replace": "    return {**message, \"content\": store.texts[saved]}"
+        }
+      ],
+      "fails": ["删掉的内容先写成摘要，上一份摘要也要一起交给模型，太长的结果只交开头"]
+    },
+    {
+      "shortcut": "受保护的工具结果照样换成编号",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "            if message[\"role\"] == \"tool\" and left >= 0 and not protect(message):",
+          "replace": "            if message[\"role\"] == \"tool\" and left >= 0:"
+        }
+      ],
+      "fails": ["受保护的消息不清也不删；到不了目标线但没超过上限可以发，超过上限就报错"]
+    },
+    {
+      "shortcut": "受保护的旧消息照样删掉",
+      "edits": [
+        {
+          "file": "compact.py",
+          "find": "        return next((unit for unit in units if not any(map(protect, unit))), None)",
+          "replace": "        return units[0] if units else None"
+        }
+      ],
+      "fails": ["受保护的消息不清也不删；到不了目标线但没超过上限可以发，超过上限就报错"]
+    }
+  ]
+}

@@ -1,10 +1,10 @@
-import type { Run } from './model.ts';
+import type { Run, RunEvent } from './model.ts';
 import { replaySnapshot } from './replay.ts';
 
 interface RunDeskProps {
   rows: readonly Run[] | undefined;
   selected: Run | undefined;
-  events: readonly string[];
+  events: readonly RunEvent[];
   error: string;
   select: (id: string) => void;
   retry: () => void;
@@ -63,8 +63,8 @@ export function RunDesk({ rows, selected, events, error, select, retry }: RunDes
             )}
             <h3>运行时间线</h3>
             <ol>
-              {[...selected.events, ...events].map((event, index) => (
-                <li key={`${index}:${event}`}>{event}</li>
+              {events.map((event) => (
+                <li key={event.seq}>{event.text}</li>
               ))}
             </ol>
           </>

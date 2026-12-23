@@ -42,6 +42,7 @@ export class RunEvents {
 
   /**
    * 写入终态和终态事件（run.completed / run.failed / run.cancelled）；任务已经结束时返回 false。
+   * outcome.truncated 为 true 时，run.completed 带上 truncated: true。
    * alsoWrite 只在终态写成功时、在同一个事务里执行，用于一并收尾相关数据（如未完成的工具调用）。
    */
   finish(runId: string, outcome: RunOutcome, alsoWrite?: () => void): boolean {

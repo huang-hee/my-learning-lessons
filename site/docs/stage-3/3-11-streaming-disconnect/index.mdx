@@ -6,6 +6,7 @@ goals:
   - 判断响应头发出前后应该怎么报告上游错误
   - 写出等待下一片时的心跳与服务停机事件
   - 说清客户端断开后怎样取消读取并完成清理
+  - 判断客户端读得慢时，分片会不会堆在网关的内存里
 prerequisites:
   - '2.5'
   - '3.9'
@@ -129,6 +130,38 @@ uv run python -m examples.probes
 重新进入生成器，任务组报告失败
 ```
 
+### 客户端读得慢时，上游也要停下来
+
+模型吐字比客户端读得快时，多出来的分片得有地方放。[2.5](../../stage-2/2-5-native-http-streaming/) 里要自己看 `write()` 的返回值，等到 `drain` 再写。Python 这边由 Uvicorn 代劳：连接的发送缓冲区超过 64 KB，框架的 `await send(...)` 就停住，直到客户端读走一部分。发送停住，框架就不来取下一项，生成器停在 `yield`，也就不向模型要下一片。这种让上游跟着下游变慢的机制叫**背压**。
+
+前提是「取一片、发一片」没有被拆开。`examples/backpressure.py` 让一个很快的上游生成 8 MB，客户端先不读：
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/backpressure.py" region="model"
+```
+
+第一种写法直接 `async for` 再 `yield`。第二种在中间加了队列。`asyncio.Queue` 是给协程用的先进先出队列，一个任务 `await queue.put(...)`，另一个任务 `await queue.get()`，常用来把读模型和发事件拆成两个任务：
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/backpressure.py" region="queued"
+```
+
+```bash
+uv run python -m examples.backpressure
+```
+
+```text title="运行输出（取走多少取决于系统的套接字缓冲区）"
+直接 async for：停住时上游被取走 0.6 MB，继续读，一共收到 8.4 MB
+Queue()：停住时上游被取走 8.4 MB，继续读，一共收到 8.4 MB
+Queue(maxsize=16)：停住时上游被取走 0.7 MB，继续读，一共收到 8.4 MB
+```
+
+三种写法最后都收齐了，差别在客户端停住的那段时间。`Queue()` 不限长度，`put` 从不等待，整个回答都堆进了进程内存。一个用户几 MB 不起眼，几百个手机切到后台的连接加起来就能把服务撑垮。
+
+用队列时要同时做到两点：
+
+- 给 `maxsize`。
+- 用 `await queue.put(...)`，队列满了就等。`put_nowait` 在队列满时抛 `QueueFull`，把异常吞掉等于丢分片，用户看到的回答会缺字。
+
+本课的参考答案没有队列。积压的只有正在处理的几片，加上 Uvicorn 和操作系统的发送缓冲区，通常几十到几百 KB，不会随着回答变长。
 
 ### 连接断开时，有两处可能停下来
 
@@ -145,7 +178,46 @@ uv run python -m examples.probes
 
 Starlette 在 ASGI HTTP 2.4 及以上使用另一条路径，从发送失败发现连接关闭。本课的真实断开判题覆盖 Uvicorn HTTP 2.3，并另造一个「写网络写到一半」的场景核对收尾。
 
-清理自己的异步操作也会遇到取消。Starlette 在这里使用 AnyIO 的取消作用域，作用域一旦取消，任务在新的挂起点还可能再次收到取消。如果 `finally` 里的 `await` 要做必要的清理，把这一小段放进 `CancelScope(shield=True)`。把正常工作留在屏蔽范围外，取消才能尽快打断它。
+### 两层屏蔽各保护一段清理
+
+3.9 讲过，清理里还要 `await` 时，再来一次取消会把清理打断。那里的第二次取消要有人再调一次 `task.cancel()`。Starlette 用的是 AnyIO 的**取消作用域**，它更执着：作用域取消以后，里面的任务每到一个新的 `await` 都会再收到一次取消，直到离开作用域。所以 `finally` 里的第一个 `await` 就会被打断。
+
+AnyIO 的挡法是 `CancelScope(shield=True)`，外面作用域的取消进不来。`examples/shield_layers.py` 有两处清理，各带一个屏蔽开关。一处在生成器里：
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/shield_layers.py" region="generator"
+```
+
+另一处在响应对象里，关完连接后还要保存进度：
+
+```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/shield_layers.py" region="response"
+```
+
+示例分别关掉一层屏蔽，再用两种方式取消：客户端断开；响应外面的中间件给整个请求设了总时限，时间到了。
+
+```bash
+uv run python -m examples.shield_layers
+```
+
+```text title="运行输出"
+客户端断开
+  两层都屏蔽： 上游已关闭，进度已保存
+  去掉生成器里的： 上游还连着，进度已保存
+  去掉响应对象里的： 上游已关闭，进度已保存
+外层中间件的总时限到了
+  两层都屏蔽： 上游已关闭，进度已保存
+  去掉生成器里的： 上游还连着，进度已保存
+  去掉响应对象里的： 上游已关闭，进度没存上
+```
+
+**生成器里的一层保护读任务的收尾。** 生成器在 Starlette 的作用域里面运行，客户端一断开，作用域就取消。读任务收到取消后，HTTPX 开始关上游连接。没有屏蔽时，`await asyncio.gather(...)` 又收到一次取消，`gather` 会把取消转给它等的读任务，关连接的动作做到一半被打断。HTTPX 这时已经把响应记成「已关闭」，后面再调 `aclose()` 什么也不做，连接就一直留着。
+
+**响应对象里的一层保护响应自己的收尾。** `super().__call__()` 返回时，Starlette 的作用域已经结束，普通断开的取消到不了这里，所以前一组输出看不出它的作用。响应外面还可能有别的作用域，例如限制总时长的中间件。那里的取消会打断这段清理，后一组的进度就没存上。
+
+两处都只包住清理。正常的读取和发送留在屏蔽外面，断开时才能立即停下。
+
+屏蔽之后，清理不再受外面控制，对方不回应就会一直等。和 3.9 一样要给它限时，AnyIO 里两件事一个调用写完：`anyio.move_on_after(3, shield=True)`，3 秒内不受外面打断，到时间就放弃清理接着往下走。
+
+<Note>AnyIO 的屏蔽只挡 AnyIO 作用域的取消，挡不住 `task.cancel()`。自己的代码会对同一个任务取消两次时，用 3.9 的 `asyncio.shield`。</Note>
 
 ### 心跳与中间件
 
@@ -202,7 +274,7 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
 ```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step1/chat.py" region="manual"
 ```
 
-再次判题，应满足 5 条。首片已经可以独立到达，两个请求各自的迭代器互不干扰。用 `pnpm lesson demo 3.11 --mine` 看第一幕，`delta` 会逐行打印。第二幕的流中断仍会让下游看到异常断开。
+再次判题，应满足 6 条。首片已经可以独立到达，两个请求各自的迭代器互不干扰。取一片发一片，背压也有了。用 `pnpm lesson demo 3.11 --mine` 看第一幕，`delta` 会逐行打印。第二幕的流中断仍会让下游看到异常断开。
 
 ### 第 2 步：接住中途失败，加心跳和确定的清理
 
@@ -211,12 +283,12 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
 ```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step2/chat.py" region="imports"
 ```
 
-第一块换用 FastAPI 自带的 `EventSourceResponse` 和 SSE 编码函数，将上游连接与生成器一起交给 `ManagedSSE` 管理。它的 `finally` 覆盖读取下一片、发送当前片和发送响应头的过程。嵌套的 `aclosing` 先关闭正文生成器，再关闭上游响应。
+第一块换用 FastAPI 自带的 `EventSourceResponse` 和 SSE 编码函数，将上游连接与生成器一起交给 `ManagedSSE` 管理。它的 `finally` 覆盖读取下一片、发送当前片和发送响应头的过程。嵌套的 `aclosing` 先关闭正文生成器，再关闭上游响应。这是前面说的外面一层屏蔽，最多等 `CLEANUP_SECONDS` 秒。
 
 ```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step2/chat.py" region="response"
 ```
 
-第二块让模型读取独立等待。`asyncio.wait` 超时后，`next_chunk` 仍然运行，下一轮继续等它。拿到一片并发送完，再建下一次读取任务。模型中途失败时发送 `error`。取消请求时，`CancelledError` 会穿过这两个具体的异常分支，由 `finally` 关闭读任务和迭代器。
+第二块让模型读取独立等待。`asyncio.wait` 超时后，`next_chunk` 仍然运行，下一轮继续等它。拿到一片并发送完，再建下一次读取任务，不要反过来：先读下一片再发送，会多攒一片。`next_chunk` 这个变量同时拿着任务的引用，任务不会被回收。模型中途失败时发送 `error`。取消请求时，`CancelledError` 会穿过这两个具体的异常分支，由 `finally` 关闭读任务和迭代器，里面一层屏蔽就在这里。
 
 ```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step2/chat.py" region="events"
 ```
@@ -226,7 +298,7 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
 ```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/examples/steps/step2/chat.py" region="reply"
 ```
 
-再次判题，应满足 8 条。示例第二幕现在会打印 `error` 数据，即使模型把自己的连接直接断开。第三幕会看到关闭客户端一侧后，模拟模型的在途请求数从 1 变成 0。
+再次判题，应满足 9 条。示例第二幕现在会打印 `error` 数据，即使模型把自己的连接直接断开。第三幕会看到关闭客户端一侧后，模拟模型的在途请求数从 1 变成 0。
 
 ### 第 3 步：服务停机时发最后一条消息
 
@@ -243,7 +315,7 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
 ```python file="../../../../lessons/stage-3/3-11-streaming-disconnect/solution/chat.py" region="reply"
 ```
 
-再次判题，应满足 9 条。停机用例让模型握手后一直保持沉默，客户端看到心跳后才启动服务器关闭。收到 `shutdown` 并读到 HTTP 正文结束，模拟模型的连接也会释放。
+再次判题，应满足 10 条。停机用例让模型握手后一直保持沉默，客户端看到心跳后才启动服务器关闭。收到 `shutdown` 并读到 HTTP 正文结束，模拟模型的连接也会释放。
 
 ## 常见错误
 
@@ -260,7 +332,11 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
 </Callout>
 
 <Callout type="warning" title="请求已断开，上游连接还开着">
-  发送中断时，生成器可能正停在 yield。把确定的清理放在响应对象的 finally 中，关闭暂停的生成器，再关闭底下的 HTTP 响应。遇到 AnyIO 取消作用域时，让必要的异步清理在屏蔽范围内完成。
+  发送中断时，生成器可能正停在 yield。把确定的清理放在响应对象的 finally 中，关闭暂停的生成器，再关闭底下的 HTTP 响应。生成器自己的 finally 里要等读任务结束，这个等待也要屏蔽取消，否则关连接会被打断。
+</Callout>
+
+<Callout type="warning" title="客户端读得慢，网关的内存一直涨">
+  后台任务不停地读模型，往没有上限的队列里放，发送却停住了。去掉队列，取一片发一片。确实要拆成两个任务时，给队列设 maxsize，用 await queue.put() 放入，不要在队列满时丢掉分片。
 </Callout>
 
 <Callout type="warning" title="停机后，最后几个聊天窗口一直等着">
@@ -317,6 +393,22 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
   explanation="AnyIO 的取消可能在 finally 的下一个挂起点再次生效。把屏蔽范围缩到 aclose 等清理操作，正常的模型读取仍能被立即打断。整个请求都屏蔽会推迟断开生效。"
 />
 
+<Quiz
+  type="single"
+  question="生成器里写着 async for piece in chunks: yield 编码后的 piece。客户端读了一片就不再读，连接还开着。模型那边会怎样？"
+  options={['继续生成，剩下的分片都排在网关内存里', '很快收到断开通知，这次生成被取消', '缓冲区写满以后，网关不再取下一片', '网关每隔一段时间丢掉旧的分片']}
+  answer={3}
+  explanation="缓冲区满了，框架的 await send 停住，不会来取生成器的下一项，生成器停在 yield。连接没有断开，所以也没有取消。中间加一个不限长度的队列，才会变成第一种情况。"
+/>
+
+<Quiz
+  type="single"
+  question="生成器的 finally 里先 reading.cancel()，再直接 await asyncio.gather(reading, return_exceptions=True)，没有屏蔽。客户端断开后，上游连接为什么可能还开着？"
+  options={['gather 收到再次取消并转给读任务，打断了关连接', 'return_exceptions=True 让 gather 忽略了取消', '读任务没有人引用，被垃圾回收了', 'cancel() 只对还没开始的任务有效']}
+  answer={1}
+  explanation="AnyIO 作用域会在新的 await 处再次取消。gather 把取消转给正在关连接的读任务，关到一半停下。之后再调 aclose() 也没有用，HTTPX 已经把响应记成已关闭。"
+/>
+
 ## 练习
 
 实现 `POST /v1/chat`，请求体是 `{"question":"你好"}`。事件约定如下。
@@ -332,7 +424,11 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
 
 下游还未开始响应时，模型握手失败返回 HTTP 502，响应体是 `{"error":{"code":"upstream_error","message":"模型响应失败"}}`。下游已经开始响应时，即使没有发出第一条 `delta`，模型读取失败也要发送一条 `error` 并结束响应。
 
-判题检查以下 9 条。
+客户端读得慢时，网关不能把读到的分片越攒越多。判题让上游准备 2048 片，把发送停在第一片上，这时网关取走的不能超过 512 片。恢复发送后，分片一片也不能少。
+
+响应可能在发送途中被取消：客户端断开，或者外面的中间件到了总时限。这时要把上游关掉。回答只发了一半，不能再发 `done` 或 `error`，也不能正常结束响应正文，否则客户端会以为已经发完。按 3.9 的规则，不接住 `CancelledError`，或者清理完再抛出，就不会出错。
+
+判题检查以下 10 条。
 
 1. 响应声明 SSE 且告诉代理不要缓冲
 2. 模型第一片文本生成后立即送给客户端
@@ -340,9 +436,10 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
 4. 下游响应开始前遇到模型握手失败，返回 502
 5. 下游响应开始后遇到模型读取失败，发送 error 并结束
 6. 等下一片时发送心跳且不丢失分片
-7. 一个流停止时另一个流仍能独立完成
-8. 服务关闭时给正在等待模型的客户端发送 shutdown
-9. 客户端在发送期间断开时异步清理仍能完成
+7. 客户端不读时上游也停止读取，恢复读取后一片不少
+8. 一个流停止时另一个流仍能独立完成
+9. 服务关闭时给正在等待模型的客户端发送 shutdown
+10. 响应中途被取消时异步清理仍能完成，正文也不当成正常结束
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.11" />
 <Command step={2} title="判题" command="pnpm lesson test 3.11" />
@@ -353,7 +450,9 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
 - SSE 的事件按空行划分。模型的每一片可单独编成一条事件。
 - 上游 HTTP 握手失败可以返回 502。下游响应开始后，用 SSE 的 `error` 表达失败。
 - 心跳超时只结束一次等待。读任务继续运行，断开时取消并等待它退出。
+- 取一片、发一片，客户端读得慢时上游会跟着停。中间加队列就要设上限，满了用 `await put` 等。
 - 发送侧退出时，显式关闭生成器和上游连接。服务停机信号要在 HTTP 排空之前送达在途流。
+- `finally` 里的 `await` 会被 AnyIO 作用域再次取消。只屏蔽清理这一段，并给它限时。
 
 ## 延伸阅读
 
@@ -362,6 +461,7 @@ Starlette 的 `GZipMiddleware` 默认豁免 `text/event-stream`。本例的二�
     { title: 'HTML 标准：解析 SSE 事件流', href: 'https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream' },
     { title: 'FastAPI：Server-Sent Events', href: 'https://fastapi.tiangolo.com/tutorial/server-sent-events/' },
     { title: 'Python：contextlib.aclosing', href: 'https://docs.python.org/3/library/contextlib.html#contextlib.aclosing' },
+    { title: 'Python：asyncio 队列', href: 'https://docs.python.org/3/library/asyncio-queue.html' },
     { title: 'AnyIO：取消作用域与屏蔽', href: 'https://anyio.readthedocs.io/en/stable/cancellation.html' },
     { title: 'ASGI：HTTP 请求、响应及断开消息', href: 'https://asgi.readthedocs.io/en/latest/specs/www.html' },
   ]}

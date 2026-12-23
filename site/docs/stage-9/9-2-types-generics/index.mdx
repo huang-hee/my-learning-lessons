@@ -2,91 +2,936 @@
 lesson: '9.2'
 language: java
 goals:
-  - 写出用接口表达能力、用记录表达数据的事件模型
-  - 用 sealed interface 限定事件变体并在 switch 中穷尽处理
-  - 用泛型保证事件载荷和读取方的类型一致
-  - 判断类型擦除对运行时 instanceof 和重载的影响
+  - 判断一次方法调用最终执行哪个方法，分清编译时选重载和运行时选重写
+  - 写出符合约定的 `equals` 和 `hashCode`，说清破坏约定后集合会出什么错
+  - 用密封接口、记录和 `switch` 写出一组固定的事件，漏处理一种就编译不过
+  - 写出带类型参数和通配符的方法，按编译器的报错判断该用 `extends` 还是 `super`
+  - 说清类型擦除带来的限制，解释 `ClassCastException` 为什么会出现在没有写强制转换的地方
 prerequisites:
   - '9.1'
 ---
 
 ## 为什么需要
 
-事件模型需要同时表达固定字段和有限变体。`record` 适合不可变数据，`sealed interface` 把变体列在类型声明中，泛型信封让读取方保留具体事件类型。
+Agent 执行任务时会不断发出事件：模型吐出一段文字、要调用一个工具、任务完成、任务失败。规格里它们长这样：
+
+```json file="../../../../lessons/stage-9/9-2-types-generics/examples/message-delta.json"
+```
+
+TypeScript 里你会写一个可辨识联合，`switch (event.type)` 之后 `data` 的类型自动收窄，漏了一种还能用 `never` 查出来。Java 没有联合类型，最容易想到的写法是一个大类，里面放 `type` 和一个 `Map<String, Object>`：
+
+- 取 `delta` 要写 `(String) data.get("delta")`，键名写错得到 `null`，类型写错运行时才崩。
+- 新加一种事件，编译器不会告诉你哪些地方忘了处理。
+- 写一个「挑出所有失败事件」的工具方法，返回的还是大类，每次用都要再转换一次。
+
+这一节把这三件事交给编译器。先弄清 Java 怎么判断两个类型能不能互换、一次调用到底执行哪个方法，再用密封接口和泛型写出一套类型安全的事件模型。9.12 之后的 Spring 代码里到处是泛型和重写，9.19 的事件流要表达的也是这组事件。
 
 ## 原理
 
-`Event` 只声明 `id()`，并通过 `permits` 限定 `UserSignedUp` 和 `FileUploaded`。`EventEnvelope<T extends Event>` 把事件和发生时间绑在一起。Java 泛型主要在编译期检查，运行时不能写 `instanceof EventEnvelope<UserSignedUp>` 这样的参数化判断。类型擦除也意味着不能只靠泛型参数重载两个方法，例如 `use(List<String>)` 和 `use(List<Integer>)` 会产生同样的擦除签名。
+### 名字相同才算数：接口要明说
 
-`sealed` 是编译契约，普通 `interface` 允许任意新实现，穷举 `switch` 也失去边界。记录组件通过访问器暴露数据，不能照搬 JavaScript 对象随时添加字段的习惯。
+示例都在课程仓库里，从仓库根目录进入：
 
-<Figure name="stage-9/9-2-types-generics/9-2-types-generics" caption="图 1　事件接口、记录和泛型信封" alt="事件变体实现 sealed interface，由泛型信封携带具体事件并在 switch 中处理。" />
+```bash
+cd lessons/stage-9/9-2-types-generics/examples
+java Nominal.java
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Nominal.java" region="types"
+```
+
+`Tool` 和 `Model` 形状一模一样，都只有一个返回字符串的 `name()`。TypeScript 里它们可以随便互换，因为 TypeScript 只看形状（结构类型）。Java 看的是名字和声明（名义类型）：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/broken/NotATool.java" region="code"
+```
+
+```text title="java broken/NotATool.java 的输出（节选）"
+broken/NotATool.java:15: error: method register in class NotATool cannot be applied to given types;
+  required: Tool
+  found:    Model
+  reason: argument mismatch; Model cannot be converted to Tool
+broken/NotATool.java:16: error: incompatible types: Model cannot be converted to Tool
+```
+
+**一个类能当 `Tool` 用，只因为它或它的父类型写了 `implements Tool`。** 好处是不会因为碰巧同名而混用：`UserId` 和 `OrderId` 都只包着一个字符串，在 Java 里天然不能互换，TypeScript 要靠加标记才做得到。Rust 也看声明：`implements Tool` 相当于 `impl Tool for Calculator`，区别是 Rust 可以在别处给已有的类型补上 `impl`，Java 只能写在类自己的定义里。
+
+形状一样、又确实想传过去时，用一个 Lambda 或方法引用转接：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Nominal.java" region="use"
+```
+
+```text title="java Nominal.java 的输出"
+登记了 工具 calculator
+登记了 工具 save_note
+登记了 工具 claude
+登记了 工具 claude
+```
+
+只有一个抽象方法的接口叫**函数式接口**，Lambda 就是它的一个匿名实现。所以 Java 的 Lambda 自己没有类型，要看把它交给谁：同一个 `() -> "claude"` 可以是 `Tool`，也可以是 `Model`。`default` 方法带着实现，给老接口加新方法时用它，已有的实现类不用改；`static` 方法常用来放工厂方法。
+
+### 重载在编译时选，重写在运行时选
+
+下面的 `Failed` 继承 `Event` 并改写了 `describe`，`Logger` 有两个同名的 `log`：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Dispatch.java" region="types"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Dispatch.java" region="use"
+```
+
+```text title="java Dispatch.java 的输出（前三行）"
+log(Failed) 收到：失败，事件的一种
+log(Event) 收到：失败，事件的一种
+log(Event) 收到：失败，事件的一种
+```
+
+三次传的是同一个对象，第二、三次却选中了 `log(Event)`；而 `describe()` 每次执行的都是 `Failed` 的版本。两件事由不同的规则决定：
+
+<Figure
+  name="stage-9/9-2-types-generics/dispatch"
+  alt="两层对照图，代码是 Event event = failed; logger.log(event)。上层是编译时：变量 event 声明为 Event，按参数类型匹配选中 log(Event event)；log(Failed failed) 对真实对象更合适，但编译器看不到，没有选中。下层是运行时：event.describe() 的对象是 new Failed()，按对象查找，执行 Failed.describe()，被改写的 Event.describe() 不会执行。"
+  caption="图 1　重载看声明的类型，重写看真正的对象"
+/>
+
+- **重载**（overload）：同一个名字，参数不同，是几个不同的方法。编译器按参数**声明的类型**挑一个，写进字节码，之后不会再变。
+- **重写**（override）：子类改写父类的同一个方法。运行时按**对象真正的类型**查找，这就是多态。
+
+JavaScript 没有重载：同名函数后写的盖掉先写的，只能在一个函数里自己判断参数。TypeScript 的重载签名也只是给类型检查看的，实现仍然只有一份。要「按真实类型走不同的分支」，在 Java 里用重写，或者用后面的模式匹配，不要指望重载。
+
+基本类型参与重载时还有一层顺序：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Dispatch.java" region="number"
+```
+
+`size(1)` 选的是 `size(long)`，不是 `size(Integer)`。编译器先试不装箱的（`int` 放宽到 `long`），不行再试装箱，最后才是可变参数。三个分别传 `1`、`"1"`、`(Integer) 1`，输出是 `long Object Integer`。同名方法的参数类型靠得太近时，读代码的人很难看出选了哪个，这种时候换个名字更好。
+
+重写时，`super.describe()` 调用父类的版本。返回类型可以更具体，访问范围只能更宽，不能更窄。`private`、`static` 方法和字段不参与重写，按声明的类型决定。
+
+### 初始化顺序：构造器里别调用会被重写的方法
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/InitOrder.java" region="classes"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/InitOrder.java" region="use"
+```
+
+```text title="java InitOrder.java 的输出"
+1 Base 的 static 块
+2 Child 的 static 块
+3 Base 的构造器，name=null status=null
+4 Child 的实例块，status = ready
+5 Child 的构造器，status = ready
+6 完成，name=计算器 status=ready
+再创建一个
+3 Base 的构造器，name=null status=null
+4 Child 的实例块，status = ready
+5 Child 的构造器，status = ready
+```
+
+顺序是固定的：
+
+1. 第一次用到这个类时，先父类后子类，执行 `static` 字段的初始值和 `static` 块，整个进程只执行一次。
+2. 每次 `new`，先执行完父类的构造器；再按书写顺序执行子类的字段初始值和**实例初始化块**（类里直接写的一对花括号）；最后执行子类构造器剩下的部分。
+
+实例初始化块很少用，初始化逻辑通常写在构造器里，读到时知道它在构造器之前执行就行。
+
+第 3 行是要当心的地方。父类构造器里调用 `describe()`，按上一小节的规则，执行的是子类的版本，而这时子类的字段一个都还没有赋值。`status` 明明写着 `= "ready"`，`name` 明明是 `final`，读出来都是 `null`。JS 的 `class` 顺序一样，子类字段也在 `super()` 返回之后才赋值。做法是构造器里只赋值和检查参数，要调用的方法声明成 `private` 或 `final`。
+
+在 Java 21 里，`super(…)` 必须是构造器的第一句，不写时编译器自动补一个没有参数的 `super()`；父类没有这样的构造器，就会报 `constructor … cannot be applied to given types`。
+
+### equals 和 hashCode 的约定
+
+9.1 说过两个方法要一起写。这里看看破坏约定时集合怎么出错。`Object` 的[文档](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Object.html)给 `equals` 定了五条：和自己相等；`a.equals(b)` 与 `b.equals(a)` 结果相同；能传递；数据没变时结果不变；和 `null` 比较是 `false`。给 `hashCode` 定的最重要的一条是：**相等的对象，`hashCode` 必须相同。**
+
+第一种错，只写 `equals`：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/EqualsContract.java" region="broken-hash"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/EqualsContract.java" region="use-hash"
+```
+
+```text title="java EqualsContract.java 的输出（第一段）"
+① 只写 equals，不写 hashCode
+a.equals(b)：true
+owners.get(b)：null
+List.of(a).contains(b)：true
+```
+
+`List.contains` 从头到尾逐个 `equals`，所以找得到。`HashMap` 先用 `hashCode` 算出放在哪一格，只看那一格；默认的 `hashCode` 每个对象不同，两个相等的键几乎总是落在不同的地方。数据一条没丢，就是取不出来。
+
+第二种错，`equals` 的参数写成了自己的类型：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/EqualsContract.java" region="overload"
+```
+
+```text title="java EqualsContract.java 的输出（第二段）"
+② equals 的参数写成了自己的类型
+c.equals(d)：true
+names.contains(d)：false
+```
+
+这是重载，不是重写。自己写 `c.equals(d)` 时，编译器按声明的类型选中了新方法，看着一切正常；集合内部的变量声明为 `Object`，选中的是从 `Object` 继承的那个，它比较的是引用。写上 `@Override`，编译器会直接报 `method does not override or implement a method from a supertype`。
+
+第三种错，两个方向结果不同：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/EqualsContract.java" region="asymmetric"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/EqualsContract.java" region="use-asymmetric"
+```
+
+```text title="java EqualsContract.java 的输出（第三段）"
+③ 两个方向结果不同
+loose.equals("save_note")：true
+"save_note".equals(loose)：false
+List.of(loose).contains("save_note")：false
+List.of("save_note").contains(loose)：true
+```
+
+「顺便也认字符串」看起来方便，但 `String.equals` 不认识你的类。集合用哪个方向比较由它自己决定，于是同一个问题有时是 `true`，有时是 `false`。`equals` 只和同类比较。
+
+都是同类也不一定安全。子类继承后多比较一个字段，两边各自都写得很规矩：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/EqualsContract.java" region="subclass"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/EqualsContract.java" region="use-subclass"
+```
+
+```text title="java EqualsContract.java 的输出（第四段）"
+④ 子类多比较一个字段
+tool.equals(versioned)：true
+versioned.equals(tool)：false
+```
+
+父类用 `instanceof Tool` 判断，子类对象也算；反过来就不成立。所以自己写了 `equals` 的类，声明成 `final` 不让继承；一定要能继承时，改成比较 `getClass() == other.getClass()`，子类和父类就永远不相等。
+
+由此得到写法：类声明成 `final`，`equals` 用 `other instanceof 自己的类 名字` 开头，比较的字段和 `hashCode` 用的字段完全一致；能用记录就用记录，它本来就是 `final`，两个方法自动按全部组件生成。组件是数组时例外，数组的 `equals` 比较引用，内容相同的两个记录也不相等：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/EqualsContract.java" region="use-array"
+```
+
+```text title="java EqualsContract.java 的输出（第五段）"
+⑤ 记录里放数组
+left.equals(right)：false
+```
+
+`toString` 没有硬性约定，给看日志的人写清楚类型和关键字段即可，不要把密钥放进去。
+
+### 记录只冻结第一层
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/ShallowRecord.java" region="records"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/ShallowRecord.java" region="use"
+```
+
+```text title="java ShallowRecord.java 的输出（节选）"
+Shared[id=n1, tags=[差旅, 后来加的]]
+Copied[id=n1, tags=[差旅]]
+Exception in thread "main" java.lang.UnsupportedOperationException
+```
+
+`List` 是会增长的数组，相当于 JS 的数组；`List.of(…)` 创建不能修改的，`new ArrayList<>()` 创建能修改的。集合的实现和选择 9.3 专门讲，这一节只用到添加、取出和遍历。
+
+记录的字段是 `final`，箭头不能换，箭头指向的列表照样能改，和 `Object.freeze` 只冻一层是一回事。组件是 `List`、`Map` 时，在紧凑构造器里用 `List.copyOf`、`Map.copyOf` 复制一份。它们返回不能修改的副本，所以外面改不到，从里面拿出来也改不了。两个方法都不接受 `null` 元素，遇到就抛异常。
+
+### 密封接口：一共就这几种
+
+普通接口谁都能实现，编译器永远不知道一共有几种。**密封**（sealed）接口把允许的子类型列出来：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Sealed.java" region="types"
+```
+
+`permits` 后面是名单。子类型和接口写在同一个文件里时，`permits` 可以省略，编译器自己收集，练习就是这样写的。名单里的每个类型要说明自己还能不能被继承：`final` 不能，`sealed` 继续列名单，`non-sealed` 放开。记录和枚举天生不能被继承，不用写。
+
+有了名单，`switch` 就能检查有没有漏：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Sealed.java" region="describe"
+```
+
+```text title="java Sealed.java 的输出"
+小明 批准了
+小红 拒绝了，没写原因
+小红 拒绝了：超标
+等待处理
+已过期
+```
+
+`case Rejected(String by, String reason)` 是**记录解构**，按顺序把组件取到变量里，类型可以写 `var`。注意顺序按位置，不按名字，和 JS 的对象解构不同。`when` 的条件不满足时继续往下找，所以窄的写在前面，写反了编译器会报 `this case label is dominated by a preceding case label`。
+
+加一种 `Delegated`，忘了改 `switch`；再在别处偷偷实现这个接口：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/broken/MissingCase.java"
+```
+
+```text title="java broken/MissingCase.java 的输出"
+broken/MissingCase.java:11: error: the switch expression does not cover all possible input values
+        return switch (decision) {
+               ^
+broken/MissingCase.java:18: error: class is not allowed to extend sealed class: Decision (as it is not listed in its 'permits' clause)
+final class Intruder implements MissingCase.Decision {}
+      ^
+```
+
+这就是 TypeScript 里 `const _: never = event` 做的事，只是不用自己写。Rust 的 `match` 对枚举做的是同一种检查，`default` 相当于 `_ =>`。前提是 **`switch` 里没有 `default`**：有了它，新类型永远有地方去，编译器就不再提醒。用 `if … else if … else` 也一样查不出来。
+
+`default` 里写什么都一样：返回「其他」、抛异常、拼上 `event.kind()`，新类型都能不声不响地走进来，等于放弃了编译期检查。只有一种例外，整句说明都由接口的抽象方法给出，比如 `default -> event.label()`，新类型不写自己的 `label()` 就编译不过。真要这样，不如整个 `describe` 都交给 `label()`，连 `switch` 也省了。
+
+| | TypeScript 可辨识联合 | Java 密封接口 |
+| --- | --- | --- |
+| 怎么区分 | 靠一个字段，如 `type` | 靠对象自己的类 |
+| 数据从哪来 | `JSON.parse` 后就是它，不检查 | 必须用构造器创建，顺便检查 |
+| 漏了一种 | 自己写 `never` 检查 | `switch` 表达式自动检查 |
+
+### 泛型：把类型也当成参数
+
+泛型的写法和 TypeScript 几乎一样。先看没有它的时候：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Generics.java" region="raw"
+```
+
+`List` 后面不写尖括号，叫**原始类型**，里面什么都能放，取出来要自己强制转换。这是为了兼容 2004 年以前的代码才留着的，编译器会警告 `unchecked call`。新代码不要用。
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Generics.java" region="pair"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Generics.java" region="bound"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Generics.java" region="use"
+```
+
+```text title="java Generics.java 的输出（节选，省略编译警告）"
+① 没有泛型的年代
+claude
+② 有了泛型
+Pair[first=claude, second=1200] Pair[first=claude, second=true]
+9 b
+③ 原始类型的错误在这里才出现
+Exception in thread "main" java.lang.ClassCastException: class java.lang.Integer cannot be cast to class java.lang.String …
+```
+
+- 类型参数声明在类名或返回类型**前面**：`<C> Pair<A, C> withSecond(C other)` 开头的 `<C>` 是声明，后面的是使用。TypeScript 写在方法名后面。
+- `new Pair<>(…)` 的空尖括号让编译器推断，叫菱形写法。漏写成 `new Pair(…)` 就成了原始类型。
+- `<T extends Comparable<T>>` 是**有界类型参数**，要求 `T` 能和自己比大小，方法里才能调用 `compareTo`。多个要求用 `&` 连接。
+
+写错时的报错比较长，抓住 `required`、`found` 和 `reason` 三行就行：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/broken/Bound.java" region="code"
+```
+
+```text title="java broken/Bound.java 的输出（节选）"
+broken/Bound.java:17: error: no suitable method found for add(int)
+      (argument mismatch; int cannot be converted to String)
+broken/Bound.java:18: error: unexpected type
+  required: reference
+  found:    int
+broken/Bound.java:19: error: method max in class Bound cannot be applied to given types;
+  required: List<T>
+  found:    List<Usage>
+  reason: inference variable E has incompatible bounds
+    upper bounds: Comparable<T>,Object
+    lower bounds: Usage
+```
+
+第二条说明类型参数只能是对象类型，`List<int>` 不行，要写 `List<Integer>`，每个数都会装箱。第三条是 `Usage` 没有实现 `Comparable`，达不到要求的上界。同一个文件还有一处：没写上界的 `T` 只能当 `Object` 用，`item.tokens()` 报 `cannot find symbol`。
+
+### `List<Delta>` 不是 `List<Event>`
+
+`Delta` 是 `Event` 的子类型，`List<Delta>` 却不能当 `List<Event>` 用：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/broken/Invariant.java" region="code"
+```
+
+```text title="java broken/Invariant.java 的输出（节选）"
+broken/Invariant.java:16: error: incompatible types: List<Delta> cannot be converted to List<Event>
+        List<Event> events = deltas;
+                             ^
+```
+
+假如允许，下一行就能往里放一个 `Failed`，而 `deltas` 的主人以为里面全是 `Delta`。
+
+`Delta` 是 `Event` 的子类型，那么装着它们的容器是什么关系？这个问题叫**型变**（variance），答案有三种：
+
+- **协变**（covariant）：方向相同，装 `Delta` 的可以当装 `Event` 的用。
+- **逆变**（contravariant）：方向相反，装 `Event` 的可以当装 `Delta` 的用。
+- **不变**（invariant）：两个方向都不行。
+
+Java 的 `List<T>` 是不变的，因为它既能读又能写。只读时协变才安全，只写时逆变才安全，下一小节就讲这两种。
+
+TypeScript 的数组是协变的，却没有禁止写入，代价是真的会出错：
+
+```ts file="../../../../lessons/stage-9/9-2-types-generics/examples/variance.ts" region="code"
+```
+
+```text title="node variance.ts 的输出（节选）"
+[ 'claude', 42 ]
+TypeError: names[1].toUpperCase is not a function
+```
+
+Java 的**数组**也是协变的。它比泛型早出现好几年，当时要写一个能处理各种数组的方法，只有这个办法：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/ArrayStore.java" region="code"
+```
+
+```text title="java ArrayStore.java 的输出"
+实际类型：String[]
+Exception in thread "main" java.lang.ArrayStoreException: java.lang.Integer
+	at ArrayStore.main(ArrayStore.java:7)
+```
+
+数组记得自己的元素类型，每次写入都检查，所以错误在写进去的那一刻就爆出来，比 TypeScript 早。但仍然是运行时才发现。三种选择放在一起：
+
+| | 型变 | 放错东西时 |
+| --- | --- | --- |
+| TypeScript 数组 | 协变 | 不报错，用到时才崩 |
+| Java 数组 | 协变 | 写入时抛 `ArrayStoreException` |
+| Java 的 `List<T>` | 不变 | 赋值那一行就编译不过 |
+
+### 通配符：从 extends 里读，往 super 里写
+
+不变很安全，但太死板。统计失败次数的方法只读不写，传 `List<Failed>` 进来完全没有风险。**通配符**用来表达「我只会读」或「我只会写」：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Wildcards.java" region="extends"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Wildcards.java" region="super"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Wildcards.java" region="copy"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Wildcards.java" region="use"
+```
+
+```text title="java Wildcards.java 的输出"
+1 0
+读出来只知道是 Object：Failed[code=llm_error]
+读出来只知道是 Object：Delta[text=你好]
+读出来只知道是 Object：Failed[code=timeout]
+4 5
+```
+
+- `List<? extends Event>`：元素是 `Event` 的某个子类型，具体哪个不知道。读出来肯定是 `Event`；不能写，因为它可能是 `List<Delta>`。
+- `List<? super Failed>`：元素是 `Failed` 的某个父类型。写进去一个 `Failed` 肯定放得下；读出来只能当 `Object`，因为它可能是 `List<Object>`。
+
+`? extends` 就是协变，`? super` 就是逆变。变量之间赋值更容易看清方向：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Variance.java" region="covariant"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Variance.java" region="contravariant"
+```
+
+```text title="java Variance.java 的输出"
+读到 Delta[text=你好]
+记录 Failed[code=timeout]
+```
+
+`Consumer<T>` 是「收一个 `T`，不返回」的函数式接口。能处理任何 `Event` 的函数，当然能处理 `Failed`，所以 `Consumer<Event>` 可以交给需要 `Consumer<? super Failed>` 的地方，方向和 `Failed`、`Event` 的父子关系相反。
+
+| 写法 | 型变 | 可以接收 | 读出来是 | 能写进去 |
+| --- | --- | --- | --- | --- |
+| `List<Event>` | 不变 | 只有它自己 | `Event` | `Event` |
+| `List<? extends Event>` | 协变 | `List<Delta>` 等 | `Event` | 只有 `null` |
+| `List<? super Event>` | 逆变 | `List<Object>` 等 | `Object` | `Event` |
+
+<Figure
+  name="stage-9/9-2-types-generics/pecs"
+  alt="copyAll(List<? extends T> from, List<? super T> to) 在 T 是 Event 时的示意图，分左右两列。左列 from 是 List<? extends Event>，传进来的可能是 List<Event>、List<Delta> 或 List<Failed>；能读，元素都是 Event；不能写，因为可能本来就是 List<Delta>。右列 to 是 List<? super Event>，传进来的可能是 List<Event> 或 List<Object>；能写，都放得下 Event；读出来只是 Object，因为可能本来就是 List<Object>。中间的箭头表示从 from 读出 item，写进 to。底部说明：只读用 extends，只写用 super，又读又写就不用通配符。"
+  caption="图 2　copyAll 从 from 里读、往 to 里写，两边各用一种通配符"
+/>
+
+用反了，编译器这样说：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/broken/WildcardMisuse.java" region="code"
+```
+
+```text title="java broken/WildcardMisuse.java 的输出（节选）"
+broken/WildcardMisuse.java:12: error: no suitable method found for add(Failed)
+      (argument mismatch; Failed cannot be converted to CAP#1)
+    CAP#1 extends Event from capture of ? extends Event
+broken/WildcardMisuse.java:13: error: incompatible types: CAP#1 cannot be converted to Failed
+    CAP#1 extends Object super: Failed from capture of ? super Failed
+broken/WildcardMisuse.java:14: error: no suitable method found for add(Delta)
+```
+
+`CAP#1` 是编译器给「不知道是哪个的那个类型」起的临时名字。看到它就说明这里有通配符，再看你是在读还是在写。
+
+资料里把这条规则叫 **PECS**：producer extends, consumer super。参数给你提供数据（生产者），要协变，用 `extends`；参数接收你的数据（消费者），要逆变，用 `super`。处理函数写成 `Consumer<? super T>` 也是同一条规则。
+
+通配符写在**参数**上让调用方更自由。返回值不要用，否则麻烦会传给每一个调用方。只写 `List<?>` 表示元素类型无所谓，适合只要 `size()` 这类方法。
+
+### 型变在 TypeScript 和 Rust 里
+
+Java 在**使用类型的地方**决定型变，同一个 `List` 这次写 `extends`、下次写 `super`。TypeScript 反过来，型变属于类型自己：它按结构比较，`T` 只出现在返回值里就是协变，只出现在参数里就是逆变，两边都有就是不变。多数时候编译器自己算，也可以用 `out`、`in` 写明，写得和结构不符会报错：
+
+```ts file="../../../../lessons/stage-9/9-2-types-generics/examples/annotations.ts" region="code"
+```
+
+最后两行反过来赋值都编译不过，和 Java 的规则一致。漏洞在用**方法**写法声明的参数，比如 `handle(event: T): void`：TypeScript 对它不检查方向，两边都放行，数组的 `push` 正是这样声明的，前面 `things[1] = 42` 那类错误就查不出来。想要安全，自己的回调用 `handle: (event: T) => void` 这种属性写法，只读的参数声明成 `readonly Event[]`。
+
+Rust 的结构体、枚举之间没有父子关系，`Vec<Box<Failed>>` 不能当 `Vec<Box<dyn Event>>` 用，要逐个转换。Rust 里有父子关系的是生命周期：活得更长的 `&'static str` 可以当 `&'a str` 用。型变也只对它起作用：`Vec<T>` 协变，函数参数逆变，`&mut T` 不变，理由仍然是「能读又能写」。
+
+| | 谁决定型变 | 怎么写 |
+| --- | --- | --- |
+| Java | 使用的地方 | `? extends`、`? super` |
+| TypeScript | 类型的定义 | 自动推断，或写 `out`、`in` |
+| Rust | 类型的定义 | 自动推断，只影响生命周期 |
+
+### 类型擦除：运行时没有类型参数
+
+TypeScript 编译后类型全部消失。Java 的类型还在，但**类型参数**消失了：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Erasure.java" region="same-class"
+```
+
+```text title="java Erasure.java 的输出（前两行）"
+true
+class java.util.ArrayList
+```
+
+两个列表是同一个类，对象上没有记着 `String` 或 `Integer`。编译器检查完之后，把 `T` 换成它的上界，没写上界就换成 `Object`，这叫**类型擦除**。不管有多少种 `List<…>`，运行时只有一份 `ArrayList` 的代码。
+
+Rust 正好相反，走的是单态化：`Vec<i32>` 和 `Vec<String>` 各生成一份机器码，元素直接排在内存里。所以 Rust 能写 `Vec<i32>`，没有装箱，代价是编译慢、产物大。Java 的那一份代码要能装任何类型，只能存引用，`List<int>` 因此不行，`List<Integer>` 每个数都是一个对象。
+
+用 `javap` 看下面的代码变成了什么（Windows 上把 `/tmp/erasure` 换成任意一个能写的目录）：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Erasure.java" region="box"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Erasure.java" region="read"
+```
+
+```bash
+javac -d /tmp/erasure Erasure.java
+javap -c -cp /tmp/erasure Erasure
+```
+
+```text title="运行输出（节选，length 方法）"
+  static int length(Erasure$Box<java.lang.String>);
+    Code:
+       0: aload_0
+       1: invokevirtual #7                  // Method Erasure$Box.get:()Ljava/lang/Comparable;
+       4: checkcast     #13                 // class java/lang/String
+       7: invokevirtual #15                 // Method java/lang/String.length:()I
+      10: ireturn
+```
+
+`get()` 返回的是 `Comparable`，编译器在后面补了一条 `checkcast`，也就是 `(String)`。你写的代码里没有强制转换，字节码里有。
+
+第一行为什么还写着 `Box<java.lang.String>`？`.class` 里另外存了一份**声明**时的写法，叫 Signature，给编译器和工具看，执行时不用。反射读得到：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Erasure.java" region="signature"
+```
+
+```text title="java Erasure.java 的输出（第三、四行）"
+class Erasure$Box
+Erasure$Box<java.lang.String>
+```
+
+准确地说，丢掉的是**对象身上**的类型参数：拿到一个列表，问不出它装的是什么。字段、方法参数、父类这些声明里的还在，框架就是靠它们知道一个字段是 `List<String>` 的。
+
+<Figure
+  name="stage-9/9-2-types-generics/erasure"
+  alt="左右对照图，左边是源码，右边是运行时真正执行的。T get()，其中 T extends Comparable<T>，变成 Comparable get()，没有上界时就是 Object。参数 Box<String> box 变成 Box box，对象不记得 <String>。box.get().length() 中间插入一次 checkcast String。NameBox 改写的 void set(String value) 对应两个方法：自己写的 set(String)，和编译器生成的桥方法 set(Comparable)，桥方法先强制转换再调用前者。"
+  caption="图 3　类型检查在编译时做完，留给运行时的只有强制转换和桥方法"
+/>
+
+图中最后一行是**桥方法**。子类改写时写的是 `set(String)`：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/Erasure.java" region="bridge"
+```
+
+父类擦除后却是 `set(Comparable)`，参数不同，按上面的规则算不上重写。编译器于是多生成一个 `set(Comparable)`，里面转换成 `String` 再调用你写的那个：
+
+```text title="java Erasure.java 的输出（最后两行，顺序可能不同）"
+void Erasure$NameBox.set(java.lang.String)
+void Erasure$NameBox.set(java.lang.Comparable)  <- 桥方法
+```
+
+平时不用管它。在堆栈里看到同一个方法连着出现两次、用反射列方法多出来一个，就是它。
+
+擦除带来的限制，全都能用「运行时不知道 `T` 是什么」解释：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/broken/Erased.java" region="code"
+```
+
+```text title="java broken/Erased.java 的输出（节选，按行号重新排过）"
+broken/Erased.java:6: error: unexpected type
+  required: class
+  found:    type parameter T
+broken/Erased.java:10: error: generic array creation
+broken/Erased.java:14: error: Object cannot be safely cast to List<String>
+broken/Erased.java:19: error: name clash: use(List<Integer>) and use(List<String>) have the same erasure
+broken/Erased.java:21: error: non-static type variable T cannot be referenced from a static context
+```
+
+| 不能写 | 为什么 | 改成 |
+| --- | --- | --- |
+| `new T()` | 不知道调用谁的构造器 | 传 `Supplier<T>` |
+| `new T[10]` | 数组必须记住元素类型 | 用 `List<T>` |
+| `instanceof List<String>` | 对象上没有 `String` | 逐个检查元素 |
+| 两个只有类型参数不同的重载 | 擦除后是同一个方法 | 换个名字 |
+| `static T shared` | 静态字段只有一份，`T` 有很多种 | 去掉 `static` |
+
+`Supplier<T>` 是「不要参数、返回一个 `T`」的函数式接口，传 `ArrayList::new` 这样的构造器引用即可。
+
+### 堆污染和 Class 令牌
+
+强制转换到泛型类型时，运行时没有东西可以检查，编译器只能给一个警告：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/HeapPollution.java" region="cast"
+```
+
+```text title="java HeapPollution.java 的警告（节选）"
+HeapPollution.java:7: warning: [unchecked] unchecked cast
+  required: List<T>
+  found:    List<CAP#1>
+```
+
+用 `javac` 或 Maven 编译时默认只有一句 `uses unchecked or unsafe operations`，加上参数 `-Xlint:unchecked` 才显示在哪一行。不理它会怎样：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/HeapPollution.java" region="use"
+```
+
+```text title="java HeapPollution.java 的输出（节选，省略警告）"
+[claude]
+转换成功，一共 2 个
+[claude, 1200]
+6
+Exception in thread "main" java.lang.ClassCastException: class java.lang.Integer cannot be cast to class java.lang.String …
+	at HeapPollution.main(HeapPollution.java:28)
+```
+
+转换成功了，长度对，打印也对，到循环里才抛异常。第 28 行是 `for (String name : names)`，那里没有写强制转换，是编译器补的 `checkcast` 失败了。声明为 `List<String>` 的变量里装着别的东西，叫**堆污染**。真实项目里，出错的地方可能离那句转换隔着好几个文件。**所以 unchecked 警告要当错误看**，除非你能说出为什么一定安全。
+
+TypeScript 的 `as string[]` 是同样的问题，而且更隐蔽：运行时没有 `checkcast`，数字 `1200` 会一直往下传，直到有人对它调用字符串方法。
+
+需要在运行时知道类型时，把类型当成值传进来：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/HeapPollution.java" region="checked"
+```
+
+`String.class` 的类型是 `Class<String>`，叫**类令牌**。`isInstance` 相当于运行时的 `instanceof`，`cast` 真的做检查。传入 `String.class`，编译器就能推断出 `T` 是 `String`，返回值也就是 `List<String>`。9.13 把 JSON 变成对象时，要传一个 `ChatRequest.class`，原因正是这个：不告诉它，它在运行时不知道该创建哪个类。`Class<T>` 表达不了 `List<String>`，那时要靠上一小节的 Signature：把类型写在一个子类的声明里，再用反射读出来，到时再讲。
 
 ## 动手写
 
-修改 `workspace/9.2/src/main/java/com/example/events/` 下的四个文件。每一步完成后在 `workspace/9.2/` 执行 `mvn -q test`，并运行 `pnpm lesson test 9.2` 检查进度。
+回到仓库根目录，把起始代码复制到 `workspace/9.2`：
 
-### 第 1 步　先完成记录和 sealed 接口
+<Command step={1} title="开始练习" command="pnpm lesson start 9.2" />
 
-确认两个记录实现 `Event` 并暴露 `id()`，保留 `permits` 列表，不要把事件字段改成可变 setter。完成后应通过 5 / 7 条。
-
-```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step1/src/main/java/com/example/events/Event.java" lines="1-2"
+```text title="workspace/9.2/src"
+main/java/com/mll/events/
+  Main.java                    试用这个模型，不用改
+  RunEvent.java                第 1 步：四种事件
+  EventText.java               第 1 步：每种事件一句说明
+  ToolName.java                第 2 步：忽略大小写的工具名
+  Envelope.java                第 3 步：给事件加序号
+  EventLog.java                第 3 步：筛选和复制
+  EventBus.java                第 4 步：按类型分发
+test/java/com/mll/events/
+  EventsTest.java              你自己的测试
 ```
 
-```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step1/src/main/java/com/example/events/UserSignedUp.java" lines="1-2"
+起始代码能编译，但类型都很宽：`RunEvent` 是普通接口，`Envelope` 里装的只是 `RunEvent`。先看事件：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/starter/src/main/java/com/mll/events/RunEvent.java" lines="5-18"
 ```
 
-### 第 2 步　实现泛型信封边界
+记录写在接口里面，全名是 `RunEvent.MessageDelta`，别的文件用 `import com.mll.events.RunEvent.MessageDelta;` 导入后就能直接写短名。写在接口里的类型自动是 `public static`。
 
-在 `EventEnvelope` 构造器拒绝 `null` 事件和负的 `occurredAt`。保持 `T extends Event`，这样 `event()` 仍返回具体类型。完成后应通过 7 / 7 条。
+自己的测试已经有一条，在练习目录运行 `mvn -q test` 能看到它失败。测试文件的导入已经写全，后面只加方法。
 
-```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step2/src/main/java/com/example/events/EventEnvelope.java" lines="1-6"
+### 第 1 步：密封的事件和没有漏洞的 switch
+
+在 `EventsTest` 的最后一个 `}` 前面加两条测试：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step1/src/test/java/com/mll/events/EventsTest.java" region="test-events"
 ```
 
-### 第 3 步　用穷举 switch 生成描述
+```text title="mvn -q test 的输出（节选）"
+[ERROR]   EventsTest.approvalIsShownFirst:29 expected: <等待批准：save_note> but was: <>
+[ERROR]   EventsTest.argumentsAreCopied:38 expected: <差旅> but was: <null>
+[ERROR]   EventsTest.describesFailure:23 expected: <失败：模型没有响应（llm_timeout）> but was: <>
+```
 
-在 `describe()` 对 `UserSignedUp` 返回 `signup:<email>`，对 `FileUploaded` 返回 `file:<path>:<bytes>`。完成后应通过 7 / 7 条。
+`RunEvent.java` 加上导入 `import java.util.Objects;`，再把整个接口连同上面的注释换成：
 
-```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step3/src/main/java/com/example/events/EventEnvelope.java" lines="1-6"
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step1/src/main/java/com/mll/events/RunEvent.java" region="events"
+```
+
+- 四个记录和接口在同一个文件里，`sealed` 后面不用写 `permits`。
+- 每个字段都检查 `null`。事件会被存起来、推给前端，坏数据在创建时拦下，堆栈正好指着写错的那一行。
+- `Map.copyOf` 既复制又检查 `null`，`arguments` 不用再单独 `requireNonNull`。
+- 紧凑构造器写了 `public`，因为记录是 `public` 的，构造器的访问范围不能比记录更窄。
+
+替换 `EventText.java` 里的 `describe`：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step1/src/main/java/com/mll/events/EventText.java" region="describe"
+```
+
+两个 `ToolRequested` 分支，带 `when` 的必须写在前面。`requested` 有四个组件，只用到两个，用类型模式比解构清楚；`RunFailed` 用解构只是为了演示，写成 `failed.message()` 也可以。末尾没有 `default`。
+
+回到仓库根目录运行 `pnpm lesson test 9.2`，8 条要求中应满足 3 条。其中一条会在你的源码副本里给 `RunEvent` 多加一种事件，确认编译器在 `describe` 里报错。你给接口多加方法、把 `switch` 拆到别的方法里，都不影响这一条；它看的是新事件会不会落进兜底的分支。
+
+### 第 2 步：忽略大小写的工具名
+
+模型有时返回 `Save_Note`，有时返回 `save_note`。统计用到几个工具时，它们应该算一个：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step2/src/test/java/com/mll/events/EventsTest.java" region="test-tool-name"
+```
+
+```text title="mvn -q test 的输出（节选）"
+[ERROR]   EventsTest.toolNameIgnoresCase:47 expected: <1> but was: <2>
+```
+
+`ToolName.java` 加上导入：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step2/src/main/java/com/mll/events/ToolName.java" lines="3-3"
+```
+
+把字段和构造器换成下面这一段，`toString` 保留：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step2/src/main/java/com/mll/events/ToolName.java" region="name"
+```
+
+- 这里不能直接用记录自动生成的 `equals`，它按原文比较。
+- 相等的规则变了，`hashCode` 要跟着变。先算好一份统一小写的 `key`，两个方法都只用它，就不会不一致。
+- 不要写成 `equals` 用 `equalsIgnoreCase`、`hashCode` 用 `toLowerCase()`：两者对少数字符的判断不同，比如 `"I"` 和没有点的 `"ı"`，`equalsIgnoreCase` 认为相等，转成小写却是两个字母，约定又被破坏了。
+
+判题应满足 4 条。
+
+### 第 3 步：带类型参数的信封和工具方法
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step3/src/test/java/com/mll/events/EventsTest.java" region="test-generics"
+```
+
+这次测试连编译都过不了，因为要验证的就是类型：
+
+```text title="mvn -q test 的输出（节选，省略目录）"
+[ERROR] EventsTest.java:[52,17] type com.mll.events.Envelope does not take parameters
+[ERROR] EventsTest.java:[61,52] incompatible types: java.util.List<com.mll.events.RunEvent> cannot be converted to java.util.List<com.mll.events.RunEvent.MessageDelta>
+```
+
+`Envelope.java` 加上导入 `import java.util.Objects;`，把记录连同上面的注释换成：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step3/src/main/java/com/mll/events/Envelope.java" region="envelope"
+```
+
+`T extends RunEvent` 同时管两头：`Envelope<String>` 编译不过；从 `Envelope<RunFailed>` 里取出来的就是 `RunFailed`，能直接调用 `code()`。序号从 1 开始，小于 1 和 `null` 事件都在创建时拦下。
+
+`EventLog.java` 的导入加上 `java.util.ArrayList`：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step3/src/main/java/com/mll/events/EventLog.java" lines="3-4"
+```
+
+替换两个方法：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step3/src/main/java/com/mll/events/EventLog.java" region="select"
+```
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/examples/steps/step3/src/main/java/com/mll/events/EventLog.java" region="copy-all"
+```
+
+- `select` 只从 `events` 里读，所以用 `? extends RunEvent`，`List<MessageDelta>` 也能传。
+- 直接 `return (List<T>) events` 也能通过编译，只多一条警告，然后在调用方循环的时候崩溃。用类令牌逐个检查，返回的列表才名副其实。
+- `copyAll` 就是图 2。标准库的 `Collections.copy(List<? super T> dest, List<? extends T> src)` 用的是同一条规则，只是目标写在前面。
+
+判题应满足 7 条。
+
+### 第 4 步：按类型分发的 EventBus
+
+登记 `RunFailed` 的处理函数，参数就应该是 `RunFailed`；登记 `RunEvent` 的，应该收到全部：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/solution/src/test/java/com/mll/events/EventsTest.java" region="test-bus"
+```
+
+```text title="mvn -q test 的输出（节选，省略目录）"
+[ERROR] EventsTest.java:[69,58] cannot find symbol
+  symbol:   method code()
+  location: variable failed of type com.mll.events.RunEvent
+```
+
+`EventBus.java` 的导入一共三个：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/solution/src/main/java/com/mll/events/EventBus.java" lines="3-5"
+```
+
+把类里的两个空方法换成：
+
+```java file="../../../../lessons/stage-9/9-2-types-generics/solution/src/main/java/com/mll/events/EventBus.java" region="bus"
+```
+
+难点在存放。每次登记的 `T` 都不同，放进同一个列表只能写成 `Subscription<?>`。取出来之后，编译器不知道 `?` 是什么，不会让你直接调用 `handler.accept(event)`。解决办法是把类型令牌和处理函数装进同一个记录，在记录**内部**它们共用同一个 `T`，`type.cast(event)` 得到 `T`，交给 `Consumer<? super T>` 正好对得上，全程没有一处强制转换。
+
+常见的另一种写法是 `Map<Class<?>, List<Consumer<?>>>`，取出来必须写一句 unchecked 转换；如果再用 `event.getClass()` 去查，登记在 `RunEvent.class` 上的处理函数就永远查不到。
+
+判题应满足全部 8 条。在练习目录运行自己的程序：
+
+```bash
+mvn -q compile
+java -cp target/classes com.mll.events.Main
+```
+
+```text title="运行输出"
+① 每种事件一句说明
+文字：我先查一下制度。
+调用工具：calculator，1 个参数
+等待批准：save_note
+完成：两晚最多 1200 元
+失败：模型没有响应（llm_timeout）
+② 用到的工具
+1 个
+③ 只看工具调用
+2 次
+④ 失败时通知
+告警：RunFailed[runId=run_2, code=llm_timeout, message=模型没有响应]
 ```
 
 ## 常见错误
 
-- 用普通 `interface` 代替 sealed 接口。新增实现不会再被编译器限制，事件边界会失效。
-- 写 `instanceof EventEnvelope<UserSignedUp>`。类型擦除后运行时没有这个参数化类型。
-- 只用 `Event` 强转具体事件。强转绕过泛型检查，错误会推迟到运行时。
-- 负时间戳被信封接受。构造器应立即拒绝负值，避免无效事件进入后续管道。
+<Callout type="warning" title="加了一种新事件，编译没报错，页面上却显示成别的">
+  `switch` 里写了 `default`，新事件走进了兜底的分支。处理密封接口和枚举时不写 `default`，编译器会指出每一处没有处理新类型的地方。在 `default` 里抛异常也不行，那是把编译时能发现的问题推迟到了线上。
+</Callout>
+
+<Callout type="warning" title="事件已经创建好了，里面的参数后来自己变了">
+  记录保存的是外面那个 `Map` 的引用，别处继续修改它，事件跟着变。在紧凑构造器里写 `arguments = Map.copyOf(arguments);`。只检查 `null` 不够。
+</Callout>
+
+<Callout type="warning" title="equals 改成忽略大小写之后，HashSet 里还是有两个">
+  `hashCode` 仍然按原文计算，相等的两个对象哈希不同，集合不会拿它们去比较。改 `equals` 的规则时，`hashCode` 必须用同一份数据重新计算。
+</Callout>
+
+<Callout type="warning" title="子类型的列表传不进去：List<MessageDelta> cannot be converted to List<RunEvent>">
+  泛型是不变的，参数写成 `List<RunEvent>` 就只收 `List<RunEvent>`。方法只从参数里读，改成 `List<? extends RunEvent>`；只往里写，改成 `List<? super RunEvent>`。不要用强制转换绕过去。
+</Callout>
+
+<Callout type="warning" title="放进去时没报错，取出来才抛 ClassCastException">
+  某处用 `(List<T>)` 之类的写法转换了泛型类型，运行时检查不了，列表里混进了别的东西。看编译时的 unchecked 警告，加上 `-Xlint:unchecked` 找到那一行，改成用 `Class<T>` 逐个检查。
+</Callout>
+
+<Callout type="warning" title="登记了 RunEvent.class，却一个事件都收不到">
+  用 `type == event.getClass()` 判断，只有类型完全一样才算。没有哪个对象的类恰好是接口 `RunEvent`。判断「是不是它或它的子类型」用 `type.isInstance(event)`。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="record 最适合表达什么？" options={['字段固定的不可变数据载体','全局可变缓存','线程池调度器','HTTP 连接池']} answer={1} explanation="record 自动提供组件访问和基于字段的值语义。" />
-<Quiz type="single" question="sealed interface 的直接作用是什么？" options={['让所有对象自动序列化','列出允许的实现类型','禁止构造器参数','把泛型变成运行时类型']} answer={2} explanation="允许的实现由 permits 明确列出。" />
-<Quiz type="single" question="为什么 `instanceof EventEnvelope<UserSignedUp>` 不可用？" options={['record 不能被判断','sealed 接口禁止 instanceof','泛型参数在运行时擦除','UserSignedUp 没有 id']} answer={3} explanation="擦除后 JVM 看不到参数化类型参数。" />
-<Quiz type="single" question="事件信封为何声明 `T extends Event`？" options={['让所有事件自动变成字符串','允许任意对象跳过校验','把 occurredAt 改成泛型字段','限制载荷并保留具体事件访问器']} answer={4} explanation="上界保证载荷至少具备 Event 的契约，同时让读取方保留 T。" />
-<Quiz type="single" question="下面哪种重载会因类型擦除冲突？" options={['两个方法分别接收 String 和 int','两个方法只在 List 的泛型参数上不同','两个方法名称不同但参数相同','两个构造器参数个数不同']} answer={2} explanation="List<String> 和 List<Integer> 擦除后都是 List，不能作为同一类中的重载区分。" />
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question={'`void log(Object o)` 和 `void log(String s)` 两个重载，执行 `Object value = "你好"; log(value);`，会调用哪个？'}
+  options={['log(String)，对象真正的类型是 String', 'log(Object)，按变量声明的类型选', '编译不过，两个都匹配', '先调用 log(Object)，再调用 log(String)']}
+  answer={2}
+  explanation="重载在编译时按参数声明的类型选定，value 声明为 Object。按真正的类型决定的是重写：同一个方法在子类里被改写时才看对象。"
+/>
+
+<Quiz
+  type="single"
+  question="一个类重写了 `equals`，没有重写 `hashCode`。下面哪个操作最可能出错？"
+  options={['list.contains(x)，会漏掉相等的元素', 'x.equals(y)，总是返回 false', 'x.toString()，输出不对', 'map.get(x)，用相等的另一个键取不到']}
+  answer={4}
+  explanation="HashMap 先按 hashCode 找位置，默认的 hashCode 每个对象不同，相等的两个键落在不同位置。List.contains 逐个调用 equals，不用 hashCode，所以不受影响。"
+/>
+
+<Quiz
+  type="single"
+  question="方法要从参数里读出一批 `RunEvent` 做统计，调用方手里有时是 `List<RunFailed>`。参数类型写哪种？"
+  options={['List<? extends RunEvent>', 'List<RunEvent>', 'List<? super RunEvent>', 'List<Object>']}
+  answer={1}
+  explanation="只读，用 extends：不管实际是哪种子类型的列表，读出来都是 RunEvent。List<RunEvent> 和 List<Object> 都不接受 List<RunFailed>，因为泛型不变。super 允许的是父类型的列表，方向反了。"
+/>
+
+<Quiz
+  type="single"
+  question={'`List<? extends Event> events = new ArrayList<Delta>();` 之后执行 `events.add(new Delta("你"))`，会怎样？'}
+  options={['正常，列表本来就是 Delta 的', '运行时抛出 ArrayStoreException', '编译不过，编译器不知道元素到底是哪种', '正常，但会有 unchecked 警告']}
+  answer={3}
+  explanation="编译器只看声明的类型 List<? extends Event>，它可能是 List<Failed>，所以任何具体的事件都不让放。ArrayStoreException 是数组在运行时检查出来的，泛型在编译时就拦下了。"
+/>
+
+<Quiz
+  type="multi"
+  question="关于类型擦除，哪些说法正确？"
+  options={['new ArrayList<String>() 和 new ArrayList<Integer>() 的 getClass() 相同', 'TypeScript 和 Java 一样，取出元素时会检查类型', '可以写两个重载：use(List<String>) 和 use(List<Integer>)', '没有写强制转换的代码，也可能抛出 ClassCastException']}
+  answer={[1, 4]}
+  explanation="类型参数在运行时不存在，所以两个列表是同一个类，两个重载擦除后也变成同一个方法，编译不过。Java 编译器会在取出元素的地方补上强制转换，列表被污染时就在那里失败；TypeScript 编译后没有任何检查。"
+/>
+
+<Quiz
+  type="single"
+  question={'父类构造器里调用了 `describe()`，子类重写了它，里面用到子类字段 `private String status = "ready"`。创建子类对象时，这次调用读到的 `status` 是？'}
+  options={['"ready"，字段初始值最先赋好', 'null，子类字段还没有赋值', '编译不过，父类不能调用子类的方法', '空字符串，String 的默认值']}
+  answer={2}
+  explanation="重写按对象真正的类型决定，执行的是子类版本；而子类字段要等父类构造器全部执行完才赋初始值，这时还是默认值 null。String 是对象，默认值不是空字符串。"
+/>
+
+<Quiz
+  type="single"
+  question="接口 `Decision` 是密封的，`switch` 表达式覆盖了全部子类型，没有 `default`。同事想在另一个包里新加一个实现类，会发生什么？"
+  options={['可以加，switch 遇到它时返回 null', '可以加，所有 switch 都会编译不过', '实现类本身就编译不过，它不在允许的名单里', '可以加，前提是写成 final']}
+  answer={3}
+  explanation="密封接口只允许名单里的类型实现，别处写 implements Decision 直接报错。要加必须先改接口的名单，改完之后没有处理新类型的 switch 才会报错。这两步合起来保证不会漏。"
+/>
+
+<Quiz
+  type="multi"
+  question="`Failed` 是 `Event` 的子类型。关于型变，哪些说法正确？"
+  options={['List<Failed> 能赋给 List<Event>，因为泛型是协变的', 'Consumer<Event> 能赋给 Consumer<? super Failed>，这是逆变', 'Failed[] 能赋给 Event[]，这是协变，写入时才检查', 'List<? extends Event> 是协变，所以可以往里写 Failed']}
+  answer={[2, 3]}
+  explanation="List 是不变的，要写成 List<? extends Event> 才协变，而协变的代价正是不能写入。逆变的方向相反：能处理父类型的函数可以交给需要处理子类型的地方。数组天生协变，放错类型时抛出 ArrayStoreException。"
+/>
 
 ## 练习
 
-- 记录按组件访问
-- 密封事件统一 id
-- Event 保持密封变体边界
-- 泛型信封保留事件
-- 记录校验发生时间
-- switch 覆盖注册事件
-- switch 覆盖文件事件
+在 `workspace/9.2/src/main/java/com/mll/events/` 里按「动手写」完成事件模型。判题会检查 8 条要求，下面的命令都在仓库根目录执行：
 
-```bash
-pnpm lesson start 9.2
-cd workspace/9.2 && mvn -q test
-cd workspace/9.2 && node ../../lessons/stage-9/9-2-types-generics/examples/demo.mjs .
-```
+- 事件拒绝值为 null 的字段，创建之后不受外面那份参数的影响
+- describe 给每种事件一句说明，需要批准的工具单独说明
+- 新增一种事件而 describe 没有处理时，代码编译不过
+- ToolName 忽略大小写相等，放进 HashSet 只算一个
+- Envelope 记得住里面是哪种事件，不收小于 1 的序号和 null 事件
+- select 按类型挑出事件，返回的列表就是那种类型
+- copyAll 能把具体事件的列表加进更宽的列表，反过来编译不过
+- EventBus 按类型分发，登记父类型的处理函数能收到所有子类型
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.2" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.2" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.2 --mine" />
+
+<Note>和类型有关的要求，判题会编译几行使用你代码的小程序，失败说明里写着那几行代码和编译器的原话。代码本身编译不过时，要求一条都不会检查，先按提示的文件和行号修好。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `RunEvent` 加一种 `RunCancelled(String runId)`，运行 `mvn -q compile`，看编译器在哪里报错，补上之后再编译。对照仓库里的规格 `projects/agent-core/spec/README.md` 第 6 节，想想还缺哪几种。
+2. 给 `Envelope` 加一个方法 `<R extends RunEvent> Optional<Envelope<R>> as(Class<R> type)`：里面的事件是 `type` 时返回类型更具体的信封，否则返回空。要求不出现 unchecked 警告。
 
 ## 小结
 
-record 表达数据，sealed interface 表达有限变体，泛型信封把具体事件类型带到读取方。
+- Java 按声明判断类型，形状一样不算数，要写 `implements`。
+- 重载在编译时按声明的类型选，重写在运行时按对象选。构造器里不调用会被重写的方法，那时子类字段还没赋值。
+- 相等的对象 `hashCode` 必须相同，两个方法用同一份数据；`equals` 的参数是 `Object`，只和同类比较，类声明成 `final`。
+- 记录只冻结第一层，集合组件用 `List.copyOf`、`Map.copyOf` 复制。
+- 密封接口列出全部子类型，`switch` 不写 `default`，漏了就编译不过。
+- `List<T>` 是不变的；数组是协变的，写入时才检查，放错抛 `ArrayStoreException`。
+- 只读的参数用 `? extends`，是协变；只写的参数用 `? super`，是逆变。这就是 PECS。
+- 对象上没有类型参数，编译器在取值处补强制转换。unchecked 警告说明检查不了，要换成 `Class<T>` 令牌逐个检查。
 
 ## 延伸阅读
 
-- [Java 21 record 规范](https://docs.oracle.com/javase/specs/jls/se21/html/jls-8.html#jls-8.10)
-- [Java 21 sealed classes 规范](https://docs.oracle.com/javase/specs/jls/se21/html/jls-8.html#jls-8.1.6)
-- [Java 泛型擦除教程](https://docs.oracle.com/javase/tutorial/java/generics/erasure.html)
+<ReadingList
+  links={[
+    { title: 'Dev.java：Generics', href: 'https://dev.java/learn/generics/' },
+    { title: 'JEP 409：密封类', href: 'https://openjdk.org/jeps/409' },
+    { title: 'JEP 441：switch 的模式匹配', href: 'https://openjdk.org/jeps/441' },
+    { title: 'JEP 395：记录', href: 'https://openjdk.org/jeps/395' },
+    { title: 'Java API：Object 的 equals 与 hashCode 约定', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Object.html' },
+    { title: 'Java 语言规范：类型、类型变量与擦除', href: 'https://docs.oracle.com/javase/specs/jls/se21/html/jls-4.html' },
+    { title: 'Java 语言规范：方法、重写与初始化', href: 'https://docs.oracle.com/javase/specs/jls/se21/html/jls-8.html' },
+  ]}
+/>

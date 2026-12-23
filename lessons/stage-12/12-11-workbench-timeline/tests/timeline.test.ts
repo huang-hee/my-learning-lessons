@@ -141,6 +141,41 @@ grade('审批决定只结束等待且取消移除未处理审批', '收到审批
   check('等待时取消运行', '状态和审批', [stopped.status, stopped.approval], ['cancelled', null]);
 });
 
+grade('任务结束后迟到的事件不改变结论', '任务已有终态，之后又收到其他事件', () => {
+  const finals: [string, RunEvent, unknown[]][] = [
+    ['取消', { ...cancelled, seq: 4 }, ['cancelled', null, null]],
+    ['完成', completed, ['completed', '已保存住宿核对笔记', null]],
+    ['失败', { ...failed, seq: 4 }, ['failed', null, '上游超时']],
+  ];
+  const late: RunEvent[] = [
+    { ...draft, seq: 5 },
+    { ...request, seq: 6 },
+    { ...start, seq: 7 },
+    { ...completed, seq: 8, data: { output: '迟到的结果' } },
+    { ...failed, seq: 9, data: { error: { code: 'late', message: '迟到的失败' } } },
+    { ...cancelled, seq: 10 },
+  ];
+  for (const [name, final, expected] of finals) {
+    let log = receive(emptyLog(runId), [start, delta, draft, final]);
+    for (const event of late) {
+      log = receive(log, [event]);
+      const view = projectTimeline(log);
+      check(
+        `${name}之后收到 ${event.eventType}`,
+        '状态、输出、错误、审批和消息正文',
+        [
+          view.status,
+          view.output,
+          view.error,
+          view.approval,
+          view.messages.map(({ text }) => text),
+        ],
+        [...expected, null, ['上海住宿费用待核对']],
+      );
+    }
+  }
+});
+
 grade('重复送达的事件只应用一次', '历史和实时各送来同一个流式片段', () => {
   const history = receive(emptyLog(runId), [start, delta]);
   const replay = receive(history, [delta, draft, draft]);

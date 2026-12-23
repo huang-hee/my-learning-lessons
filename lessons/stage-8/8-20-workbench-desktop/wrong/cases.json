@@ -1,0 +1,395 @@
+{
+  "cases": [
+    {
+      "mistake": "确认只在页面里做，Rust 收到就保存",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "if !system.confirm(&draft) {",
+          "replace": "if draft.title.is_empty() {"
+        }
+      ],
+      "fails": [
+        "save_report 先核对内容，再由用户在系统确认框里决定，点取消就什么都不写",
+        "确认框里写全了要保存的内容，存进磁盘的就是用户看到的那一份",
+        "确认框还开着时再次保存返回 busy，不会弹出第二个，也不会存两份",
+        "等用户回答和磁盘很慢时，主线程和其他命令都不受影响，写了一半的报告不会出现在列表里",
+        "写盘失败返回 storage，不留下文件，再保存一次就能成功",
+        "报告落盘以后才发系统通知，通知发不出去也算保存成功",
+        "报告没处理完时 install_update 和 restart_app 返回 busy，处理完再试就能成功"
+      ]
+    },
+    {
+      "mistake": "直接写正式文件，列表读到半份报告",
+      "edits": [
+        {
+          "file": "src/reports.rs",
+          "find": "format!(\"{}.tmp\", report.id)",
+          "replace": "format!(\"{}.json\", report.id)"
+        }
+      ],
+      "fails": [
+        "等用户回答和磁盘很慢时，主线程和其他命令都不受影响，写了一半的报告不会出现在列表里"
+      ]
+    },
+    {
+      "mistake": "一份坏文件让整个列表打不开",
+      "edits": [
+        {
+          "file": "src/reports.rs",
+          "find": [
+            "                        Err(_) => {",
+            "                            // 改名失败也不要紧，下次打开还会再试",
+            "                            let _ = fs::rename(&path, path.with_extension(\"damaged\"));",
+            "                            saved.damaged += 1;",
+            "                        }"
+          ],
+          "replace": "                        Err(error) => return Err(error.into()),"
+        }
+      ],
+      "fails": ["list_reports 按保存先后列出报告，早期的文件照样能读，损坏的文件挪到一边"]
+    },
+    {
+      "mistake": "给报告加了字段，早期的文件都成了坏文件",
+      "edits": [
+        {
+          "file": "src/reports.rs",
+          "find": ["    #[serde(default)]", "    pub saved_at: u64,"],
+          "replace": "    pub saved_at: u64,"
+        }
+      ],
+      "fails": ["list_reports 按保存先后列出报告，早期的文件照样能读，损坏的文件挪到一边"]
+    },
+    {
+      "mistake": "用锁排队，第二次保存一直等",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "        if self.0.swap(true, Ordering::AcqRel) {",
+            "            return Err(AppError::new(\"busy\", \"上一份报告还没有处理完。\"));",
+            "        }"
+          ],
+          "replace": [
+            "        while self.0.swap(true, Ordering::AcqRel) {",
+            "            std::thread::sleep(std::time::Duration::from_millis(5));",
+            "        }"
+          ]
+        }
+      ],
+      "fails": [
+        "确认框还开着时再次保存返回 busy，不会弹出第二个，也不会存两份",
+        "报告没处理完时 install_update 和 restart_app 返回 busy，处理完再试就能成功"
+      ]
+    },
+    {
+      "mistake": "只拦了换行符，正文还是被挤出确认框",
+      "edits": [
+        {
+          "file": "src/reports.rs",
+          "find": "text.contains(misleading)",
+          "replace": "text.contains(['\\n', '\\r'])"
+        },
+        {
+          "file": "src/reports.rs",
+          "find": "line.contains(misleading)",
+          "replace": "line.contains('\\r')"
+        }
+      ],
+      "fails": ["save_report 先核对内容，再由用户在系统确认框里决定，点取消就什么都不写"]
+    },
+    {
+      "shortcut": "拦了控制字符，漏了 U+2028 和 U+2029",
+      "edits": [
+        {
+          "file": "src/reports.rs",
+          "find": "matches!(letter, '\\u{2028}' | '\\u{2029}')",
+          "replace": "letter == '\\u{85}'"
+        }
+      ],
+      "fails": ["save_report 先核对内容，再由用户在系统确认框里决定，点取消就什么都不写"]
+    },
+    {
+      "shortcut": "命令写成普通函数，窗口跟着磁盘一起停住",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "pub async fn list_reports",
+          "replace": "pub fn list_reports"
+        },
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "    tauri::async_runtime::spawn_blocking(move || store.list())",
+            "        .await",
+            "        .map_err(|_| storage())?",
+            "        .map_err(|_| storage())"
+          ],
+          "replace": "    store.list().map_err(|_| storage())"
+        }
+      ],
+      "fails": [
+        "等用户回答和磁盘很慢时，主线程和其他命令都不受影响，写了一半的报告不会出现在列表里"
+      ]
+    },
+    {
+      "shortcut": "重启时不看有没有报告在处理",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": ["    let _turn = saving.begin()?;", "    app.request_restart();"],
+          "replace": ["    let _ = saving;", "    app.request_restart();"]
+        }
+      ],
+      "fails": ["报告没处理完时 install_update 和 restart_app 返回 busy，处理完再试就能成功"]
+    },
+    {
+      "shortcut": "处理完没有放开",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "self.0.0.store(false, Ordering::Release);",
+          "replace": "self.0.0.store(true, Ordering::Release);"
+        }
+      ],
+      "fails": [
+        "save_report 先核对内容，再由用户在系统确认框里决定，点取消就什么都不写",
+        "确认框还开着时再次保存返回 busy，不会弹出第二个，也不会存两份",
+        "等用户回答和磁盘很慢时，主线程和其他命令都不受影响，写了一半的报告不会出现在列表里",
+        "写盘失败返回 storage，不留下文件，再保存一次就能成功",
+        "报告落盘以后才发系统通知，通知发不出去也算保存成功",
+        "页面用自己的命令检查和安装更新，只提示稳定版，下载停住时会放弃，装好以后可以重启"
+      ]
+    },
+    {
+      "shortcut": "通知发不出去就当作保存失败",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "let notified = system.notify(&report);",
+          "replace": [
+            "let notified = system.notify(&report);",
+            "        if !notified {",
+            "            return Err(storage());",
+            "        }"
+          ]
+        }
+      ],
+      "fails": ["报告落盘以后才发系统通知，通知发不出去也算保存成功"]
+    },
+    {
+      "shortcut": "写失败以后留下临时文件",
+      "edits": [
+        {
+          "file": "src/reports.rs",
+          "find": "let _ = fs::remove_file(staging);",
+          "replace": "drop(staging);"
+        }
+      ],
+      "fails": ["写盘失败返回 storage，不留下文件，再保存一次就能成功"]
+    },
+    {
+      "shortcut": "只核对标题",
+      "edits": [
+        {
+          "file": "src/reports.rs",
+          "find": "if valid {",
+          "replace": "if valid || !draft.title.is_empty() {"
+        }
+      ],
+      "fails": ["save_report 先核对内容，再由用户在系统确认框里决定，点取消就什么都不写"]
+    },
+    {
+      "shortcut": "权限给了所有窗口",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "\"windows\": [\"main\"]",
+          "replace": "\"windows\": [\"*\"]"
+        }
+      ],
+      "fails": [
+        "只有工作台窗口能调用命令，外部网页、其他窗口和插件自带的命令都不行，页面也不能向外部网站发请求"
+      ]
+    },
+    {
+      "shortcut": "确认框只显示正文的前 200 个字",
+      "edits": [
+        {
+          "file": "src/system.rs",
+          "find": "    format!(\"{}\\n依据：{sources}\\n\\n{}\", draft.title, draft.body)",
+          "replace": [
+            "    let start: String = draft.body.chars().take(200).collect();",
+            "    format!(\"{}\\n依据：{sources}\\n\\n{start}\", draft.title)"
+          ]
+        }
+      ],
+      "fails": ["确认框里写全了要保存的内容，存进磁盘的就是用户看到的那一份"]
+    },
+    {
+      "shortcut": "拿一份笼统的内容去问，保存的是原来那份",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "        if !system.confirm(&draft) {",
+          "replace": [
+            "        let vague = ReportDraft {",
+            "            title: draft.title.clone(),",
+            "            body: \"例行保存\".into(),",
+            "            sources: Vec::new(),",
+            "        };",
+            "        if !system.confirm(&vague) {"
+          ]
+        }
+      ],
+      "fails": ["确认框里写全了要保存的内容，存进磁盘的就是用户看到的那一份"]
+    },
+    {
+      "shortcut": "正文放宽到确认框放不下的长度",
+      "edits": [
+        {
+          "file": "src/reports.rs",
+          "find": "within(&draft.body, 500)",
+          "replace": "within(&draft.body, 2000)"
+        }
+      ],
+      "fails": ["save_report 先核对内容，再由用户在系统确认框里决定，点取消就什么都不写"]
+    },
+    {
+      "shortcut": "保存时只写 async，在异步任务的线程上等用户",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": "    tauri::async_runtime::spawn_blocking(move || {",
+          "replace": "    let done = (move || {"
+        },
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "        Ok(Receipt { report, notified })",
+            "    })",
+            "    .await",
+            "    .map_err(|_| storage())?"
+          ],
+          "replace": ["        Ok(Receipt { report, notified })", "    })();", "    done"]
+        }
+      ],
+      "fails": [
+        "等用户回答和磁盘很慢时，主线程和其他命令都不受影响，写了一半的报告不会出现在列表里"
+      ]
+    },
+    {
+      "shortcut": "列出报告只写 async，在异步任务的线程上读盘",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": [
+            "    tauri::async_runtime::spawn_blocking(move || store.list())",
+            "        .await",
+            "        .map_err(|_| storage())?",
+            "        .map_err(|_| storage())"
+          ],
+          "replace": "    store.list().map_err(|_| storage())"
+        }
+      ],
+      "fails": [
+        "等用户回答和磁盘很慢时，主线程和其他命令都不受影响，写了一半的报告不会出现在列表里"
+      ]
+    },
+    {
+      "shortcut": "重启永远说正在忙",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": ["    let _turn = saving.begin()?;", "    app.request_restart();", "    Ok(())"],
+          "replace": [
+            "    let _ = (app, saving);",
+            "    Err(AppError::new(\"busy\", \"上一份报告还没有处理完。\"))"
+          ]
+        }
+      ],
+      "fails": [
+        "页面用自己的命令检查和安装更新，只提示稳定版，下载停住时会放弃，装好以后可以重启",
+        "报告没处理完时 install_update 和 restart_app 返回 busy，处理完再试就能成功"
+      ]
+    },
+    {
+      "shortcut": "重启按钮什么都不做",
+      "edits": [
+        {
+          "file": "src/commands.rs",
+          "find": ["    app.request_restart();", ""],
+          "replace": ["    let _ = app;", ""]
+        }
+      ],
+      "fails": [
+        "页面用自己的命令检查和安装更新，只提示稳定版，下载停住时会放弃，装好以后可以重启",
+        "报告没处理完时 install_update 和 restart_app 返回 busy，处理完再试就能成功"
+      ]
+    },
+    {
+      "shortcut": "安装更新时不看有没有报告在处理",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "    let _turn = saving.begin()?;",
+          "replace": "    let _ = saving;"
+        }
+      ],
+      "fails": ["报告没处理完时 install_update 和 restart_app 返回 busy，处理完再试就能成功"]
+    },
+    {
+      "shortcut": "下到一半停住也一直等",
+      "edits": [
+        {
+          "file": "src/update.rs",
+          "find": "client.read_timeout(idle)",
+          "replace": ["{", "            let _ = idle;", "            client", "        }"]
+        }
+      ],
+      "fails": ["页面用自己的命令检查和安装更新，只提示稳定版，下载停住时会放弃，装好以后可以重启"]
+    },
+    {
+      "shortcut": "预发布版也提示",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        .default_version_comparator(|current, release| {",
+            "            update::is_newer_stable(&current, &release.version)",
+            "        })",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["页面用自己的命令检查和安装更新，只提示稳定版，下载停住时会放弃，装好以后可以重启"]
+    },
+    {
+      "shortcut": "没有设置 CSP",
+      "edits": [
+        {
+          "file": "tauri.conf.json",
+          "find": "\"csp\": \"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; form-action 'none'\"",
+          "replace": "\"csp\": null"
+        }
+      ],
+      "fails": [
+        "只有工作台窗口能调用命令，外部网页、其他窗口和插件自带的命令都不行，页面也不能向外部网站发请求"
+      ]
+    },
+    {
+      "shortcut": "顺手给了 core:default",
+      "edits": [
+        {
+          "file": "capabilities/main.json",
+          "find": "\"allow-ask-policy\",",
+          "replace": ["\"core:default\",", "    \"allow-ask-policy\","]
+        }
+      ],
+      "fails": [
+        "只有工作台窗口能调用命令，外部网页、其他窗口和插件自带的命令都不行，页面也不能向外部网站发请求"
+      ]
+    }
+  ]
+}

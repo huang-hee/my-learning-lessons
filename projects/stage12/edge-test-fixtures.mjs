@@ -94,10 +94,10 @@ export function createProcessFixture(signal) {
         let stderr = '';
         const onData = (chunk) => {
           stderr += chunk;
-          const match = /http:\/\/127\.0\.0\.1:([1-9]\d*)\r?\n/.exec(stderr);
+          const match = /(http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9]\d*)\r?\n/.exec(stderr);
           if (match) {
             cleanupReady();
-            resolve(`http://${host}:${match[1]}`);
+            resolve(match[1]);
           }
         };
         const onAbort = () => {
@@ -115,12 +115,24 @@ export function createProcessFixture(signal) {
           reject(new Error(`${executable} 提前退出：${reason ?? code}\n${command.output()}`));
         });
       });
-      return { address, stop: command.stop };
+      const { child, closed, output, stop } = command;
+      return { address, stop, output, closed, terminate: () => child.kill('SIGTERM') };
     },
     async close() {
       await Promise.all([...running].map((stop) => stop()));
     },
   };
+}
+
+/** 身份服务会同时发布、但 RS256 验签用不上的公钥。 */
+export function unusableKeys(rsaKey) {
+  const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  return [
+    { ...publicKey.export({ format: 'jwk' }), kid: 'ec-key', alg: 'ES256', use: 'sig' },
+    { ...rsaKey, kid: 'rsa-enc', alg: undefined, use: 'enc' },
+    { kty: 'RSA', kid: 'rsa-broken' },
+    { kty: 'OKP', crv: 'Ed25519', x: 'AA' },
+  ];
 }
 
 export async function startMockServices(policyAddress) {
@@ -130,6 +142,7 @@ export async function startMockServices(policyAddress) {
     jwksAvailable: true,
     policyRequests: [],
     policyStalled: false,
+    policyDelayMs: 0,
   };
   function publish(kid) {
     const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -171,6 +184,7 @@ export async function startMockServices(policyAddress) {
       };
       state.policyRequests.push(entry);
       if (state.policyStalled) return;
+      if (state.policyDelayMs > 0) await delay(state.policyDelayMs);
 
       const upstream = await fetch(policyAddress + policyPath, {
         method: 'POST',
@@ -193,9 +207,10 @@ export async function startMockServices(policyAddress) {
     jwksUrl,
     policyUrl: issuer + policyPath,
     publish,
-    token(claims = {}, kid = 'key-1') {
+    /** headerKid 写进令牌头，默认就是签名用的密钥。 */
+    token(claims = {}, kid = 'key-1', headerKid = kid) {
       const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
-      const header = encode({ alg: 'RS256', typ: 'JWT', kid });
+      const header = encode({ alg: 'RS256', typ: 'JWT', kid: headerKid });
       const payload = encode({
         sub: 'user-demo',
         tenant_id: 'tenant-demo',

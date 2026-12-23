@@ -2,10 +2,11 @@
 lesson: '8.13'
 language: rust
 goals:
-  - 说清为什么 Node 加载 Rust 原生模块要经过 FFI
-  - 判断把外部指针变成 Rust 切片需要满足哪些条件
-  - 写出只在一次调用内借用外部字节的查询入口
-  - 判断传入的字节应返回金额还是 JavaScript 错误
+  - 说清 `unsafe` 多放开了哪五件事，哪些检查一直都在
+  - 判断一个裸指针能不能读，写出把 `unsafe` 包在里面的安全函数和 `SAFETY` 说明
+  - 说清跨语言的内存由谁分配、谁释放，写出成对的交出和收回函数
+  - 写出一条完整的 Node 原生调用：取参数、返回结果、把错误和 panic 变成 JS 异常
+  - 判断一个需求该用原生模块、WASM 还是子进程
 prerequisites:
   - '8.2'
   - '8.5'
@@ -15,93 +16,523 @@ prerequisites:
 
 ## 为什么需要
 
-差旅核对工具要同时读旧版和新版住宿标准。应用已经用 Node 写好了，制度查询逻辑在 Rust 里。怎样让 Node 直接调用这份 Rust 代码？
+差旅核对服务用 Node 写好了，制度查询的逻辑在 Rust 里。怎样让 Node 在同一个进程里直接调用这份 Rust 代码？
 
 <Command step={1} title="运行 Node 原生模块示例" command="pnpm lesson demo 8.13" />
 
-```text title="运行输出"
+```text title="运行输出（节选）"
 ① 精确匹配资料库、文档与版本
-travel/expense-policy@v1 => 500 元/晚
-travel/expense-policy@v2 => 650 元/晚
-finance/expense-policy@v2 => 900 元/晚
-② 验证原始字节
+travel/expense-policy@v1 => 500
+travel/expense-policy@v2 => 650
+finance/expense-policy@v2 => 900
+② 失败变成带 code 的 JS 异常
 坏 UTF-8 => ERR_POLICY_UTF8
 65 字节 => ERR_POLICY_TOO_LONG
 未知版本 => ERR_POLICY_UNKNOWN
-③ 使用视图并继续调用
-只读中间这段 => 650 元/晚
 共享缓冲区 => ERR_POLICY_ARGUMENT
+会 panic 的坏记录 => ERR_POLICY_NATIVE
+③ 只读视图覆盖的那一段
+packet.subarray(1, -1) => 650
+④ 句柄指向 Rust 拥有的内存
+打开 => object
+读文字 => 每晚 650 元
+关闭 => undefined
+关闭后再读 => ERR_POLICY_CLOSED
+传入普通对象 => ERR_POLICY_ARGUMENT
 ```
 
-制度键由「库名 / 文档名 @ 版本」组成。财务库的 900 元是本课单独准备的模拟记录，用来观察同名、同版本的文档在不同库里能查到不同结果。差旅库 v1 和 v2 分别是每晚 500 元和 650 元。后面 [8.18](../8-18-tauri-commands/) 会让前端通过 Tauri 命令访问 Rust 的本地能力，两节课都要约定跨语言边界的输入、输出和所有权。
+中间还会夹着一段 `panicked at src/fixture.rs`。那是故意留的一条坏记录，Rust 打印了 panic 的位置，Node 收到的是一个普通异常，进程接着往下跑。
 
-加载脚本调用 Cargo 生成动态库，再把它复制为 Node 可加载的 `.node` 文件。ES 模块用 `createRequire()` 得到支持加载原生扩展的函数，再从 `.node` 取出 `lookupLimit`，查询随后在同一个 Node 进程里执行。安装好课程要求的 Node 和 Rust 工具链后，用系统提供给 Rust 的链接器即可构建。脚本无需额外安装 npm 包、Rust crate 或全局构建工具。
+第 ② 幕和第 ④ 幕是这节课的重点。前面十二节里，指针有没有效、内存什么时候释放，都由编译器保证。跨到另一种语言，编译器看不见对面的代码，这些保证要由你写出来。写错的后果也不一样：不是编译失败，也不一定是异常，可能是整个进程退出，或者读到一串乱码。
 
-<Note>本课的原生构建脚本支持 macOS 和 Linux。请用和 Node 进程同架构的 Rust 工具链。可以在仓库根目录运行课程命令，也可以在 `workspace/8.13` 里运行 `node demo.mjs`，脚本会先构建再加载模块。</Note>
+<Note>本课的原生构建支持 macOS 和 Linux，Rust 工具链要和 Node 进程同架构。只用到系统自带的链接器，不装 npm 包，也没有第三方 crate。</Note>
 
 ## 原理
 
-### JavaScript 怎么找到 Rust 函数
+前半部分的示例在同一个目录下运行：
+
+```bash
+cd lessons/stage-8/8-13-unsafe-ffi/examples
+```
+
+### unsafe 多放开了五件事
+
+`unsafe` 不是「关掉检查」。它只多允许五种操作，下面这个程序各用了一次：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/five_powers.rs" lines="1-8"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/five_powers.rs" lines="10-18"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/five_powers.rs" lines="20-44"
+```
+
+```bash
+cargo run -q --bin five_powers
+```
+
+```text title="运行输出"
+解引用裸指针：650
+调用 unsafe 函数：1300
+读写可变静态变量：1
+读联合体的字段：0x3f800000
+实现 unsafe trait：900
+```
+
+| 操作 | 编译器为什么放不了心 |
+| --- | --- |
+| 解引用裸指针 | 不知道地址还有没有效 |
+| 调用 `unsafe` 函数 | 不知道你满足了它的前提 |
+| 读写 `static mut` | 不知道有没有别的线程在用 |
+| 实现 `unsafe trait` | 比如 `Send`（8.10），要由你担保 |
+| 读联合体的字段 | 不知道里面存的是哪一种 |
+
+不写 `unsafe` 就做这些事，编译器会拦住：
+
+```bash
+cargo check -q --bin bad_no_unsafe
+```
+
+```text title="运行输出（节选）"
+error[E0133]: dereference of raw pointer is unsafe and requires unsafe block
+ --> src/bin/bad_no_unsafe.rs:4:20
+  |
+4 |     println!("{}", *address);
+  |                    ^^^^^^^^ dereference of raw pointer
+  |
+  = note: raw pointers may be null, dangling or unaligned; they can violate aliasing rules and cause data races: all of these are undefined behavior
+```
+
+先看 `^^^^` 下面那句「dereference of raw pointer」，它说的是五种操作里的哪一种。`note` 列出了这样做可能出的问题。
+
+**没放开的更多。**类型检查、所有权、借用检查在 `unsafe` 里照常工作：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/bad_still_borrowed.rs" lines="1-8"
+```
+
+```bash
+cargo check -q --bin bad_still_borrowed
+```
+
+```text title="运行输出（节选）"
+warning: unnecessary `unsafe` block
+ --> src/bin/bad_still_borrowed.rs:3:5
+  |
+3 |     unsafe {
+  |     ^^^^^^ unnecessary `unsafe` block
+  |
+  = note: `#[warn(unused_unsafe)]` (part of `#[warn(unused)]`) on by default
+
+error[E0502]: cannot borrow `limits` as mutable because it is also borrowed as immutable
+ --> src/bin/bad_still_borrowed.rs:5:9
+  |
+4 |         let first = &limits[0];
+  |                      ------ immutable borrow occurs here
+5 |         limits.push(900);
+  |         ^^^^^^^^^^^^^^^^ mutable borrow occurs here
+6 |         println!("{first}");
+  |                    ----- immutable borrow later used here
+```
+
+第一条警告的意思是：这个 `unsafe` 块里没有用到那五种操作，是多余的。第二条就是 8.2 见过的 `E0502`，一点没少。
+
+所以 `unsafe { … }` 这对花括号是写给两方看的。对编译器说：这里的前提我核对过了。对读代码的人说：出了内存问题，先查这几处。
+
+### 裸指针：造出来不用 unsafe，读它才要
+
+裸指针有两种，`*const T` 和 `*mut T`。它和引用一样是个地址，但少了引用的全部保证：可以为空，可以指向已经释放的内存，不参与借用检查，也没有生命周期。JavaScript 里没有对应物。最接近的是「一个数组下标」：下标本身只是数字，拿去取值时才可能越界。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/raw_pointers.rs" lines="1-29"
+```
+
+```bash
+cargo run -q --bin raw_pointers
+```
+
+```text title="运行输出"
+空的吗：false true
+第 2 个：650
+改完：[500, 650, 950]
+Some(650) None
+还没有地址：0x0
+有了：true
+```
+
+`&raw const x` 和 `&raw mut x` 直接取地址，中间不产生引用。老代码里常见的 `&x as *const i32` 是先借用再转换，意思差不多。
+
+`add(1)` 往后挪一个元素，不是一个字节。它本身就是 `unsafe` 的：挪出这块内存的范围，哪怕不读，也已经违反约定。
+
+### 哪些情况下，读一次就错了
+
+有些操作 Rust 规定绝对不能发生，叫**未定义行为**。它不等于「会崩溃」。编译器优化时假定这些事不会发生，一旦发生，程序可能崩溃，可能读到别人的数据，也可能这次正常、换个版本才出错。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/ub_cases.rs" lines="2-9"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/ub_cases.rs" lines="11-15"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/ub_cases.rs" lines="17-21"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/ub_cases.rs" lines="23-31"
+```
+
+四种分别是：内存已经释放（悬垂）、超出了范围、地址没对齐、和一个独占引用同时改。另外还有两种常见的：读没有初始化过的内存；造出一个类型里不存在的值，比如值是 3 的 `bool`、不合法 UTF-8 的 `&str`。
+
+最后一个例子最容易忽略。裸指针不受借用检查约束，**引用的规则还在**：只要 `&mut` 还要用，别处就不能碰那块内存。
+
+编译器能看出一部分。把 `CString` 的地址存下来，那个 `CString` 却是临时值：
+
+```bash
+cargo check -q --bin warn_dangling
+```
+
+```text title="运行输出（节选）"
+warning: this creates a dangling pointer because temporary `CString` is dropped at end of statement
+ --> src/bin/warn_dangling.rs:4:51
+  |
+4 |     let label = CString::new("每晚 650 元").unwrap().as_ptr();
+  |                 ------------------------------------ ^^^^^^ pointer created here
+  |                 |
+  |                 this `CString` is dropped at end of statement
+  |
+  = help: bind the `CString` to a variable such that it outlives the pointer returned by `as_ptr`
+  = note: a dangling pointer is safe, but dereferencing one is undefined behavior
+  = note: returning a pointer to a local variable will always result in a dangling pointer
+  = note: for more information, see <https://doc.rust-lang.org/reference/destructors.html>
+  = note: `#[warn(dangling_pointers_from_temporaries)]` on by default
+```
+
+换成空指针也有提示：
+
+```bash
+cargo check -q --bin bad_null_slice
+```
+
+```text title="运行输出（节选）"
+error: calling this function with a null pointer is undefined behavior, even if the result of the function is unused
+ --> src/bin/bad_null_slice.rs:7:26
+  |
+7 |     let bytes = unsafe { std::slice::from_raw_parts(data, length) };
+  |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+这类提示只对写在同一处的代码有效。地址从函数参数进来，编译器就看不出了。标准库在调试构建里还会检查一部分前提，不满足时报 `unsafe precondition(s) violated` 并中止进程；加了 `--release` 就没有这道检查。
+
+### 把 unsafe 包在安全的函数里
+
+标准库到处是 `unsafe`，用的人感觉不到，因为它们都包在安全的函数里。看一个例子：把一个切片从中间切开，两半都能改。
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/bad_split.rs" lines="1-3"
+```
+
+```bash
+cargo check -q --bin bad_split
+```
+
+```text title="运行输出（节选）"
+error[E0499]: cannot borrow `*limits` as mutable more than once at a time
+ --> src/bin/bad_split.rs:2:34
+  |
+1 | fn halves(limits: &mut [u32], middle: usize) -> (&mut [u32], &mut [u32]) {
+  |                   - let's call the lifetime of this reference `'1`
+2 |     (&mut limits[..middle], &mut limits[middle..])
+  |     -----------------------------^^^^^^-----------
+  |     |     |                      |
+  |     |     |                      second mutable borrow occurs here
+  |     |     first mutable borrow occurs here
+  |     returning this value requires that `*limits` is borrowed for `'1`
+  |
+  = help: use `.split_at_mut(position)` to obtain two mutable non-overlapping sub-slices
+```
+
+读法：`first mutable borrow` 和 `second mutable borrow` 标的是同一个 `limits`。编译器看不出两段不重叠，它只知道借了两次。`help` 提示标准库里有现成的 `split_at_mut`。自己写一遍它：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/safe_split.rs" lines="3-15"
+```
+
+```bash
+cargo run -q --bin safe_split
+```
+
+```text title="运行输出"
+[1150, 650, 900]
+```
+
+三处要点：
+
+- 前提由函数自己核对，不推给调用方。`middle` 超过长度时先 panic，不会走到 `unsafe`。
+- `// SAFETY:` 逐条写明为什么成立。写不出来，就是还没想清楚。
+- 返回值的生命周期跟着入参（8.3）。调用方还拿着其中一半时，编译器不让他再碰原来的切片。
+
+判断一层封装合不合格，只有一个标准：**调用方只写安全代码，无论传什么参数，都不能引发未定义行为**。做不到，就把函数声明成 `unsafe fn`，在文档里用 `# Safety` 一节写清调用方要保证什么。
+
+例如 `fn first(address: *const u8) -> u8`，里面直接 `unsafe { *address }`，就是不合格的封装：谁都能传一个空指针进来，而他一个 `unsafe` 都没写。
+
+`unsafe fn` 和 `unsafe { … }` 的方向正好相反。前者说「这里有前提，调用的人负责」，后者说「前提我负责了」。
+
+### 怎样检查 unsafe 代码
+
+测试通过不能说明没有未定义行为，它可能只是这次碰巧正常。**Miri** 是官方的解释器，它不把程序编译成机器码，而是逐条解释执行，每次读写都核对地址是否有效、是否对齐、有没有初始化、是否违反引用的独占规则，还能查出数据竞争和泄漏。它在 nightly 工具链里，默认没有安装。下面的命令来自官方说明，本课没有运行它，也就没有贴输出。想用时自己装：
+
+```bash
+rustup toolchain install nightly --component miri
+cargo +nightly miri run --bin ub_cases -- dangling
+```
+
+上一节的四个函数都在 `ub_cases` 里，参数换成 `bounds`、`align`、`alias`，按官方说明，它会停在第一处未定义行为，报出那一行。不要用普通的 `cargo run` 执行它们。
+
+Miri 有两个限制。只检查实际执行到的路径，没跑到的分支它不知道。执行不了别的语言编译出来的代码，所以 `lookup_raw` 能在它下面测，加载进 Node 的那部分不能。那部分常用 AddressSanitizer，它让编译器在每次读写前插入检查，同样要 nightly。
+
+Clippy 里也有两条规则值得打开：`undocumented_unsafe_blocks` 要求每个 `unsafe` 块都有 `SAFETY` 注释，`missing_safety_doc` 要求公开的 `unsafe fn` 写 `# Safety`。
+
+### 两种语言要约定什么
+
+FFI（外部函数接口）让不同语言编译出来的代码互相调用。双方要在三件事上一致。
+
+**怎么调用。**参数放哪个寄存器、返回值从哪取，这套规则叫 ABI。Rust 自己的 ABI 不公开，也不保证不变。各种语言都认的是 C 的那一套，写作 `extern "C"`。
+
+**叫什么名字。**Rust 编译后会在函数名里加上 crate 和类型信息。`#[unsafe(no_mangle)]` 让它保留原名，对面才找得到。名字撞上别的库会出问题，所以属性里也有 `unsafe`。2024 edition 以前写作 `#[no_mangle]`。
+
+**数据怎么摆。**看同一个结构体的两种布局：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/layout.rs" lines="3-14"
+```
+
+```bash
+cargo run -q --bin layout
+```
+
+```text title="运行输出"
+默认布局 8 字节：active 在 6，limit 在 0，level 在 4
+repr(C) 12 字节：active 在 0，limit 在 4，level 在 8
+```
+
+默认布局里 `limit` 被挪到了最前面，省出 4 个字节。编译器可以随意调换字段，不同版本的结果也可以不同。要让对面按偏移量读字段，就得写 `#[repr(C)]`，字段按声明的顺序排。同样的道理，`String`、`Vec`、`&str`、带数据的 `enum` 都不能直接交给别的语言，能过边界的是数字、指针和 `repr(C)` 的类型。
+
+反过来，Rust 调用 C 的函数也要先声明：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/call_c.rs" lines="3-21"
+```
+
+```bash
+cargo run -q --bin call_c
+```
+
+```text title="运行输出"
+abs(-650) = 650
+strlen = 14 字节
+读回来 = 每晚 650 元
+中间有 0 = true
+```
+
+`extern` 块前面的 `unsafe` 表示：声明写得对不对，编译器没法核对，由你担保。写错一个参数类型，编译能过，运行时才出事。块里的函数可以逐个标成 `safe`。
+
+字符串的两种类型要分清。C 的字符串没有长度，靠末尾的 0 标记结束。`CString` 拥有一段这样的内存，是要**交出去**时用的。`CStr` 只是借用别人的，是**收进来**时用的。内容中间有 0 时，`CString::new` 会返回 `Err`，否则对面读到那里就停了。
+
+### 内存由谁分配，就由谁释放
+
+函数返回一个数字很简单，复制过去就行。返回一段文字，得给对方一个地址。可是 Rust 的函数一返回，局部变量就释放了，地址跟着作废。所以要有办法说「先别释放，我把它交出去了」，以后再有办法收回来：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/ownership.rs" lines="1-27"
+```
+
+```bash
+cargo run -q --bin ownership
+```
+
+```text title="运行输出"
+① 正常：离开作用域就释放
+  释放「每晚 500 元」
+② 交出去：into_raw 之后 Rust 不再管
+  变量没了，内存还在：true
+③ 收回来：from_raw 重新拥有它
+  又能正常使用：每晚 650 元
+  释放「每晚 650 元」
+④ 交出去却没收回：下面没有「释放」
+```
+
+`Box::into_raw` 交出所有权，换来一个裸指针，从此 `Drop` 不再自动运行。`Box::from_raw` 用这个指针重新造出 `Box`，它离开作用域时照常释放。`CString` 有同名的一对方法。
+
+<Figure
+  name="stage-8/8-13-unsafe-ffi/memory-owner"
+  alt="两组对照。第一组是 C 接口：policy_label_new 用 CString::into_raw 交出内存，调用方的指针指向 Rust 堆上的「每晚 650 元」；policy_label_free 用 CString::from_raw 收回，指针作废，内存释放。第二组是 Node 句柄：openPolicy 用 Box::into_raw 交出，JS 的句柄指向堆上的 Box，Box 再指向文字；closePolicy 只放掉文字，Box 还在；垃圾回收后 drop_policy 用 Box::from_raw 收回 Box。"
+  caption="图 1　每块内存一个 into_raw，对应一个 from_raw"
+/>
+
+交出去之后，编译器就管不着了，三种错误都得自己防：
+
+| 写错成 | 后果 |
+| --- | --- |
+| 没有 `into_raw`，直接返回 `as_ptr()` | 地址已经作废，读到乱码或别人的数据 |
+| 对面忘了交回来 | 内存一直占着，长时间运行后越涨越高 |
+| 同一个地址交回两次 | 分配器可能当场中止进程，也可能把别人正在用的内存放掉 |
+
+还有一条：Rust 分配的内存不能让 C 的 `free` 去放。两边的分配器不保证是同一个，`from_raw` 还需要知道原来的类型和大小。所以给别的语言用的库总是**成对**提供函数，一个 `xxx_new`，一个 `xxx_free`。读 C 库的文档时，也先找「返回的内存由谁释放」这一句。
+
+返回不同的东西，做法如下：
+
+| 要返回 | 做法 |
+| --- | --- |
+| 数字、布尔 | 直接返回，没有归属问题 |
+| 不超过固定长度的内容 | 对面准备好内存，把地址和容量传进来，Rust 往里写 |
+| 长度不定的文字 | `CString::into_raw`，配一个释放函数 |
+| 一份有状态的对象 | `Box::into_raw` 当句柄，配一组函数和一个释放函数 |
+| 给 Node 的字符串、对象 | 用 Node-API 创建，它会复制一份，Rust 的照常释放 |
+
+### panic 到了边界会怎样
+
+8.5 说过，panic 会一路展开栈帧，直到有人接住。`extern "C"` 函数不允许展开穿过它。外层套了 `catch_unwind` 也没有用：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/panic_boundary.rs" lines="1-13"
+```
+
+```bash
+cargo run -q --bin panic_boundary
+```
+
+```text title="运行输出（节选，略去了位置和一长段调用栈）"
+没有收到制度键
+panic in a function that cannot unwind
+thread caused non-unwinding panic. aborting.
+```
+
+「外层接住了吗」那行没有打印，进程以 134（`SIGABRT`）退出。从 Rust 1.81 起，这个行为是确定的：panic 到达 `extern "C"` 的边界，直接中止进程。放在 Node 里，就是一次查询出错，所有用户的请求一起断掉，JS 的 `try/catch` 收不到任何东西。
+
+所以要在函数**里面**接住：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/src/bin/panic_caught.rs" lines="3-12"
+```
+
+```bash
+cargo run -q --bin panic_caught
+```
+
+```text title="运行输出"
+thread 'main' (51715788) panicked at src/bin/panic_caught.rs:7:13:
+没有收到制度键
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+得到 0
+进程还活着，再查一次：650
+```
+
+`catch_unwind` 不是万能的。`Cargo.toml` 里设了 `panic = "abort"` 时，它接不住；内存已经被写坏时，它也修不好。确实需要让展开穿过边界的（两边都是 Rust 或 C++），用 `extern "C-unwind"`。
+
+### Node 怎样找到 Rust 函数
+
+`require()` 平时加载 JS 文件，加载 `.node` 时打开的是一个动态库：
 
 ```js file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/demo.mjs" lines="1-5"
 ```
 
-用过 React 项目的 npm 包时，`require()` 通常加载另一个 JavaScript 模块。这里加载的是平台编译出来的动态库。Node 加载 `.node` 时要能找到固定名称的注册函数。这个注册函数给导出对象挂上 `lookupLimit`，调用它才进入 Rust 回调。
+`buildAddon()` 让 Cargo 编译出 `.dylib` 或 `.so`，复制成 `.node`。Node 打开它，按约定的名字找到 `napi_register_module_v1` 并调用，传入一个空的 `exports`。Rust 往上面挂函数，JS 就能用了。
 
-```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" region="node-register"
+这套约定叫 **Node-API**，是 Node 提供的一组 C 函数。用 Rust 调用它们，先要有声明，练习里的 `src/napi.rs` 已经写好了这些，相当于一份 `.d.ts`：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/napi.rs" region="napi-basic"
 ```
 
-FFI（外部函数接口）让不同语言编译出来的程序可以互相调用。它们需要共用一套 ABI（二进制调用约定），比如参数怎么传、函数怎么返回。Node-API 是 Node 提供的 C 接口。Rust 用 `extern "C"` 声明和实现采用这种约定的函数，用 `#[unsafe(no_mangle)]` 保留 Node 要找的入口名称。Rust 编译器按声明生成调用代码，声明里的参数和返回值需要与 Node-API 一致。
+三个约定贯穿所有函数：
 
-`Env`、`Value` 这些指针在这里用作句柄。句柄像一张号码牌，Rust 把它传回 Node-API，由 Node 找到对应的 JS 环境或 JS 值。要读某个字节，就把视图的句柄和下标交给 Node-API。
+- `Value` 是**句柄**，像一张取物凭证。Rust 不能直接读它，要拿它去问 Node。它只在这一次回调里有效，不能存到以后用。
+- 返回值是状态码，0 表示成功。真正的结果写进最后一个参数指向的变量，状态码不是 0 时那个变量不能用。
+- 抛异常不会打断 Rust 的执行。`napi_throw_error` 只是登记一个异常，回调返回以后 JS 才看到它。
 
-查询金额这件事可以全用安全 Rust。注册与调用的声明、借用外部内存的代码要履行编译器无法验证的约定。
+Node-API 跨 Node 版本兼容，编译好的模块升级 Node 后不用重编。但每种系统和 CPU 架构要各编译一份。
 
-### 为什么传字节，还要先检查视图
+### 传字节进来，先看清是哪一种视图
 
-Node 的 `Buffer` 是一种 `Uint8Array`。它可能只覆盖一个更大缓冲区的中间一段。上面的「只读中间这段」正是这种情况。
+`Buffer` 是 `Uint8Array` 的一种，它可能只覆盖一大块内存中间的一段。第 ③ 幕就是这样：底层缓冲区两头有 `!` 和 `?`，视图只露出中间。
 
-```js file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/demo.mjs" lines="29-32"
-```
+回调收到参数后，要先弄清几件事。是不是类型化数组？元素是不是一个字节？底层是不是 `SharedArrayBuffer`？最后一种可能正被另一个 Worker 改写，读到一半内容就变了，直接拒绝。
 
-`napi_get_typedarray_info` 成功时能给出元素类型、元素数量、底层缓冲区等信息。本课只取元数据，确认元素类型为 `Uint8Array` 后，元素数就是字节数。
-
-```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" region="node-view"
-```
-
-先拒绝 `SharedArrayBuffer`。它可能被其他线程同时改动，分开读几个字节时，就可能拼出一份从未完整存在过的制度键。普通 `ArrayBuffer` 不会被其他 JS 线程共享写入。
-
-即使缓冲区没有被共享，Node 里也可以用 `Buffer.allocUnsafe()` 获得未填充的内存。要用 Rust 的 `&[u8]` 直接借用，还需要证实每个字节都已初始化，本课的 Node 入口没有这个保证。所以检查长度后，用 Node-API 按视图下标读元素，再把得到的数字填入 Rust 自己的数组。最多读 64 个字节。视图下标从 0 开始，不需要手动计算底层缓冲区的偏移。
-
-```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" region="node-copy"
-```
-
-本课把填好的数组的地址和长度交给 `lookup_raw`，用它演练怎样把一段满足条件的原始内存封装成安全的查询。其他原生接口可以复用这个入口，只要调用方能保证相同的内存条件。
+内容也不直接借用。JS 可以用 `Buffer.allocUnsafe()` 拿到没有填充过的内存，而 `&[u8]` 要求每个字节都已初始化。所以本课按下标读出来，填进 Rust 自己的数组，最多 64 字节。
 
 <Figure
   name="stage-8/8-13-unsafe-ffi/native-boundary"
   alt="从上到下三层。Node 持有 Uint8Array。FFI 边界检查元素类型、缓冲区和长度，将视图内的字节复制到 Rust 自有数组，再临时借用它。安全 Rust 验证 UTF-8 和制度键。原生调用向 Node 返回金额或抛出异常。"
-  caption="图 1　Node 持有输入，Rust 查询读取自己的字节副本"
+  caption="图 2　Node 持有输入，Rust 查询读取自己的字节副本"
 />
 
-### 从原始地址到切片，再到字符串
+填好的数组再以「地址加长度」的形式交给 `lookup_raw`。它演练的是所有 C 接口都会遇到的一步：从两个数字还原出一个切片。用 `from_raw_parts` 之前要核对的，正好是前面讲过的那几条：非空、对齐、范围内都可读且已初始化、借用期间没人改。
 
-在 [8.2](../8-2-ownership-borrowing/) 里，借用 Rust 拥有的数据时，编译器已经知道它从哪儿来、至少活到什么时候。外部接口如果只给 Rust 一个地址和一个数字，编译器没法从这两个值推断接下来有这么多字节能读。
+### 句柄：让垃圾回收来触发释放
 
-`unsafe` 标出由代码负责满足的安全条件。用 `from_raw_parts` 造切片时，地址要非空且对齐，读取范围要连续、已初始化、处于同一次分配中，借用时始终有效、不会被改写。本课读取的是 `u8`，对齐要求为 1。长度限制为 64 字节之后，也能满足切片最大尺寸的要求。
+C 接口可以要求调用方记得 `free`，JS 的使用者没有这个习惯。Node-API 的办法是 `napi_create_external`：把一个指针装进 JS 值里，同时登记一个**终结器**。这个 JS 值被垃圾回收后，Node 调用终结器，Rust 在里面 `Box::from_raw`。
 
-空输入单独传安全的 `&[]`。Rust 的 `from_raw_parts` 即使长度为 0 也要求地址非空且对齐，外部接口可能用空地址表示没有字节。非零长度但地址为空时直接报错。非空地址是否真的可读，仍要由提供地址的调用方保证。这里调用方握有已经填好的 Rust 数组，由它保证字节有效。
+垃圾回收什么时候来，由 V8 决定，可能很久。占内存多的、占着文件或连接的，还应该给一个主动关闭的函数。这样就有两处会释放，必须避免释放两次。图 1 下半部分的做法是：**关闭只清空内容，外壳留给终结器**。
 
-`&[u8]` 可以包含任意字节，`&str` 要求合法 UTF-8。JS 的 `Buffer.toString('utf8')` 遇到坏字节会产生替换字符。这里传原始字节，由安全函数 `std::str::from_utf8` 检查并报告失败。成功时它给出借用的 `&str`，不用复制制度键。
-
-### 谁管理字节，谁把失败交回 Node
-
-Node 管理输入，Rust 管理副本。借用期间只查制度，返回独立的 `u32` 或错误枚举。退出 `lookup_raw` 时，切片和从它借出的字符串都用完了。`query_view` 把结果交回 Node 回调时，局部数组的作用域已经结束。回调再把金额创建为 JS 数字，或者把错误翻译成带 `code` 的 JS 异常。
-
-```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" region="node-callback"
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs" lines="156-159"
 ```
 
-可预期失败用 [8.5](../8-5-error-handling/) 的 `Result`。原生回调还在边界内用 `catch_unwind` 捕获会展开的 Rust panic。让这种 panic 从 `extern "C"` 回调穿出去可能终止进程。捕获展开式 panic 后，回调抛出 `ERR_POLICY_NATIVE`。`catch_unwind` 无法捕获配置为直接终止进程的 panic，也无法修复无效指针造成的未定义行为。
+`label` 是 `None`，就表示关闭了。
+
+external 还有一个隐患。别的原生模块也会创建 external，JS 把它传给你，里面的地址指向的根本不是 `OpenPolicy`。只写 JS 就能引发未定义行为，按前面的标准，这层封装不合格。所以创建时用 `napi_type_tag_object` 打上本模块的标记，取出前用 `napi_check_object_type_tag` 核对。
+
+### 耗时的计算不要占着主线程
+
+原生函数运行时，JS 也停着，和一段很长的 JS 循环没有区别。Node-API 可以把工作排到线程池，算完再回到主线程兑现 Promise。另一个示例对比了两种写法：
+
+```bash
+node async-addon/demo.mjs
+```
+
+```text title="运行输出"
+返回对象： { label: '每晚 650 元', limit: 650 }
+主线程上算：148933 个素数，期间定时器一次都没触发
+工作线程上算：148933 个素数，期间定时器照常触发
+```
+
+第一行演示返回对象：先 `napi_create_object`，再逐个设属性。异步的部分分三段。先在 JS 线程准备：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/async-addon/src/lib.rs" lines="89-112"
+```
+
+然后在工作线程计算，最后回到 JS 线程收尾：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/async-addon/src/lib.rs" lines="114-118"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/async-addon/src/lib.rs" lines="120-128"
+```
+
+归属的写法和前面一样：`Job` 用 `into_raw` 交给任务，`finish` 用 `from_raw` 收回。`execute` 在另一条线程上，不能碰任何 JS 值，只能算完把结果写进 `Job`。示例为了看清主线省略了状态码检查，自己写时要补上。
+
+### 手写绑定，还是用 napi-rs
+
+真实项目里给 Node 写原生模块，多数用 **napi-rs**。同样的查询，用它写大约是这样（需要联网安装依赖，本课不编译它）：
+
+```text title="napi-rs 的写法"
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
+
+#[napi(catch_unwind)]
+pub fn lookup_limit(bytes: Buffer) -> Result<u32> {
+    policy_native::lookup_limit(&bytes)
+        .map_err(|error| Error::new(Status::InvalidArg, format!("{error:?}")))
+}
+```
+
+`#[napi]` 是过程宏里的属性宏，8.12 讲过。它生成的正是本课手写的这些：取参数并核对类型、把 `Err` 变成带 `code` 的异常、注册函数，还顺便生成 `.d.ts`。结构体标上 `#[napi]`，JS 就能拿着它的实例，回收时自动释放。想让 JS 自己 `new`，还要加 `#[napi(constructor)]`：字段全是 `pub` 时写在结构体上，否则写在 `impl` 里的构造函数上。没写就 `new`，会抛出异常。`catch_unwind` 要自己写上，不写时 panic 仍会中止进程。
+
+本课选手写，是因为框架只能省掉重复的代码，省不掉判断。内存归谁、能不能存到以后、panic 会怎样，这些问题用了框架一样要回答。练习写完，再看宏的展开结果就不神秘了。
+
+### 原生模块、WASM、子进程怎么选
+
+| | 原生模块 | WASM | 子进程 |
+| --- | --- | --- | --- |
+| 一次调用的开销 | 最小 | 小，数据要拷进拷出 | 最大，先启动进程再传数据 |
+| 出错的影响 | 整个进程 | 只在沙箱里，JS 收到异常 | 只有子进程退出 |
+| 分发 | 每个平台编译一份 | 一份到处用 | 每个平台编译一份 |
+| 文件、网络、线程 | 都能用 | 默认没有，由 JS 提供 | 都能用 |
+
+- 频繁调用、要访问系统能力，用原生模块。数据库驱动、图片处理库多是这一类。
+- 纯计算、浏览器里也要用，用 WASM。Rust 加一个编译目标就能生成它。它有自己的一块线性内存，JS 传进去的仍然是地址和长度，字符串同样要考虑谁释放。`wasm-bindgen` 之于 WASM，相当于 napi-rs 之于 Node。
+- 本来就是命令行程序，或者不信任它会不会崩溃，用子进程。
+
+后面 [8.18](../8-18-tauri-commands/) 的 Tauri 是第四种：界面和 Rust 之间传 JSON，不直接碰对方的内存。
 
 ## 动手写
 
@@ -109,16 +540,27 @@ Node 管理输入，Rust 管理副本。借用期间只查制度，返回独立�
 
 <Command step={3} title="判题" command="pnpm lesson test 8.13" />
 
-在仓库根目录启动练习后，修改 `workspace/8.13/src/lib.rs`。起始代码能编译和加载到 Node，查询统一返回找不到制度，8 条中只满足「未知或不完整的制度键返回找不到制度」。`src/node.rs` 的注册、取参数和 JS 错误转换已经写好。三步都只需要替换 `src/lib.rs` 中指定的函数。
+在仓库根目录启动练习，然后改 `workspace/8.13/src` 里的 `lib.rs` 和 `node.rs`。已经写好、不用改的有：`fixture.rs`（制度表，其中 v0 是一条会让 `limit()` panic 的坏记录）、`napi.rs`（Node-API 声明）、构建脚本和 `demo.mjs`。起始代码能编译，也能被 Node 加载，只是还没挂上任何函数，9 条都不满足。
 
-### 第 1 步：按完整制度键查金额
+### 第 1 步：用安全 Rust 写好查询
 
-把占位的 `lookup_limit` 整个替换成下面的函数。它先把能解码的字节借成 `&str`，再精确匹配完整的键。比如在 `travel/expense-policy@v2` 末尾多加一个空格，或把库名改成 `Travel`，都返回 `UnknownPolicy`。这一步先接通有效制度，坏字节暂时也走未知制度的分支。
+打开 `src/lib.rs`，在 `use std::ffi::c_char;` 前面加一行导入：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step1/src/lib.rs" lines="9-9"
+```
+
+替换整个 `lookup_limit`：
 
 ```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step1/src/lib.rs" region="lookup-limit"
 ```
 
-在 `workspace/8.13` 运行 `cargo run --locked --quiet`，用安全的 Rust 入口验证已经写好的查询。
+顺序是有意的。先看长度，超过 64 字节的不用再解码。再用 `from_utf8` 检查编码，坏字节得到 `InvalidUtf8`。JS 的 `toString('utf8')` 会把坏字节换成替换字符继续走，这里不能那样，否则「传错了」会变成「没查到」。最后拿整个键去比，库名、文档名、版本一个都不能少。
+
+把能用安全 Rust 写的部分先写完、测好，后面的 `unsafe` 就只剩「把数据搬进来、搬出去」。在 `workspace/8.13` 里运行：
+
+```bash
+cargo run --locked --quiet
+```
 
 ```text title="运行输出"
 travel/expense-policy@v1 => 500 元/晚
@@ -126,129 +568,275 @@ travel/expense-policy@v2 => 650 元/晚
 finance/expense-policy@v2 => 900 元/晚
 ```
 
-回仓库根目录判题，满足 **3 / 8**。现在能区分差旅版本、区分财务库，也能拒绝未知的库、文档或版本。
+回仓库根目录判题，满足 **2 / 9**。
 
-### 第 2 步：分别报告长度和编码错误
+### 第 2 步：给 C 接口交出一段文字，再收回来
 
-再替换整个 `lookup_limit`。用文件开头给出的 `MAX_KEY_BYTES` 判断长度，先拒绝超过 64 字节的输入。然后用 `map_err` 把 UTF-8 错误变成 `PolicyError::InvalidUtf8`，把合法的字符串交给原来的匹配。
+`src/lib.rs` 开头的几行导入换成：
 
-```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step2/src/lib.rs" region="lookup-limit"
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step2/src/lib.rs" lines="9-12"
 ```
 
-22 个「差」占 66 字节，会得到长度错误。输入同时超长且包含坏字节时，也先返回 `TooLong`。判题满足 **5 / 8**，新增字节长度和 UTF-8 两条。此时 Node 还没接上这份查询，下一步补齐。
+先写原始字节的入口，把 `lookup_raw` 连同文档注释一起替换：
 
-### 第 3 步：把 Node 视图接到安全的查询函数
-
-把 `lookup_raw` 的文档注释和函数一起替换。保留 `# Safety` 段落，以后增加调用方时就能知道使用这个函数需要保证哪些事。代码先处理长输入、空输入或空地址，再把有效的地址和长度包成一个局部切片。Node 回调会经由这个入口调用前两步的 `lookup_limit`。
-
-```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/lib.rs" region="lookup-raw"
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step2/src/lib.rs" region="lookup-raw"
 ```
 
-`unsafe fn` 让调用方承担这个安全义务。函数内部用一个 `unsafe { ... }` 标明发生外部内存借用的那一行，紧贴的注释说明它为什么满足条件。
+能在函数里核对的都先核对：过长、为空、空指针。`from_raw_parts` 即使长度为 0 也要求地址非空，所以空输入直接用安全的 `&[]`。剩下「地址指向的内存真的有这么长」没法核对，写进 `# Safety`，由调用方负责。
 
-回仓库根目录判题，满足 **8 / 8**。新增原始字节入口和两个 Node 原生调用的检查。下面的命令应看到与开头相同的三幕。直接运行 `cargo run --locked --quiet` 仍会调用同一个安全查询函数。
+在 `lookup_raw` 后面加一个接 panic 的小函数，后面每个边界函数都要用它：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step2/src/lib.rs" region="catch"
+```
+
+`UnwindSafe` 约束闭包里用到的东西：中途 panic 之后，它们不会停在改了一半的状态。
+
+接着替换 `policy_label_new`：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step2/src/lib.rs" region="label-new"
+```
+
+`catch` 返回 `Option`，里面的闭包也返回 `Option`，所以成功是两层 `Some`。没查到和 panic 都归到 `_`，返回空指针。C 接口没有异常，用空指针表示失败是通行的约定，要写进注释。
+
+最后是收回的那一半：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step2/src/lib.rs" region="label-free"
+```
+
+判题会像别的语言那样打开动态库，按名字找到这两个函数来调用。它还换上了一个会记账的内存分配器：每块内存释放后填满坏字节，同一块释放两次会立刻报出来。满足 **4 / 9**。
+
+### 第 3 步：写出一条完整的 Node 调用
+
+现在写 `src/node.rs`。清空起始内容，按顺序放入下面十段。第一段是导入：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" lines="1-5"
+```
+
+一次调用里可能出的错，先列成枚举。`check` 把状态码变成 `Result`，后面就能用 `?`：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="errors"
+```
+
+**参数进来。**`napi_get_cb_info` 把参数填进数组，并把实际个数写回 `argc`。数组开了 2 格，多传一个也能发现：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="read-argument"
+```
+
+核对视图的种类，拿到长度：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="node-view"
+```
+
+逐个读出字节，填进自己的数组。`get_mut(..length)` 在超过 64 时返回 `None`，正好对应 `TooLong`：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="node-copy"
+```
+
+**错误出去。**每种错误对应一个稳定的 `code`。`c"…"` 是以 0 结尾的静态字符串，不用分配，也不用释放：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="error-details"
+```
+
+所有回调共用一个出口。正常值原样返回，错误和 panic 都登记成 JS 异常：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="respond"
+```
+
+**结果出去。**有了前面这些，回调本身就很短。以后每加一个函数，只要写 `body` 里的几行：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="lookup-callback"
+```
+
+最后注册。`export` 把一个回调包成 JS 函数，挂到 `exports` 上：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="node-register"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step3/src/node.rs" region="node-module"
+```
+
+判题满足 **7 / 9**。运行自己的模块，前三幕应和开头一样，第 ④ 幕还没有函数：
 
 <Command step={4} title="运行自己的 Node 原生模块" command="pnpm lesson demo 8.13 --mine" />
 
+### 第 4 步：让 JS 拿着 Rust 的内存
+
+`src/node.rs` 改四处。导入那行换成 `use std::ffi::{CStr, c_void};`。`AddonError` 末尾加一项 `Closed,`。`error_details` 里在 `AddonError::Status(_)` 那行前面加上对应的错误码：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step4/src/node.rs" lines="113"
+```
+
+第四处在 `lookup` 后面，加入句柄的类型、标记和打开函数：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step4/src/node.rs" region="open-policy"
+```
+
+顺着归属读一遍。`into_raw` 之后，`data` 没有人管。`napi_create_external` 成功，它归终结器；失败，终结器不会运行，要当场收回。打标记失败时句柄已经建好，终结器会处理，不能再收一次。
+
+`POLICY_TAG` 的两个数是随机生成的，自己的模块要换成别的。
+
+再加入三个使用句柄的函数。第一个从 JS 值里取出地址，第二、三个分别读和关闭：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step4/src/node.rs" lines="197-221"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step4/src/node.rs" lines="223-238"
+```
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step4/src/node.rs" lines="240-250"
+```
+
+`policy_label` 里没有 `into_raw`：`napi_create_string_utf8` 复制了一份给 JS，Rust 的原件还在 `Box` 里。`close_policy` 把 `label` 换成 `None`，旧的 `String` 当场释放；`Box` 留给终结器。
+
+最后在注册函数里，`lookupLimit` 那行后面加三行：
+
+```rust file="../../../../lessons/stage-8/8-13-unsafe-ffi/examples/steps/step4/src/node.rs" lines="290-292"
+```
+
+判题满足 **8 / 9**。它反复打开一百多个句柄，有的关闭、有的直接丢掉，触发几次垃圾回收，再数还剩多少块内存。它还会拿另一个原生模块的句柄来试。去掉类型标记的核对，别人的内存就会被当成 `OpenPolicy` 读。
+
+最后一条自己写：加一个 `policyLimit(policy)`，返回句柄那条制度的上限，是 JS 里能直接相加的数字，不是字符串。这次不给代码，要求是：
+
+- 参数不是本模块的句柄，抛出 `ERR_POLICY_ARGUMENT`。
+- 句柄已经关闭，抛出 `ERR_POLICY_CLOSED`。
+
+想清楚三件事再动手。`OpenPolicy` 里现在只有文字，上限存在哪里？怎样知道已经关闭了？返回数字用哪个 Node-API 函数，`lookup` 里是不是写过？写完注册上，应满足 **9 / 9**。卡住时看 `lessons/stage-8/8-13-unsafe-ffi/solution/src/node.rs` 里的 `policy_limit`。
+
+### 判题查不到、你自己要保证的
+
+- `SAFETY` 注释写得对不对。它只是注释，写错了编译器和判题都不知道。
+- `napi.rs` 里的声明和 Node 的头文件是否一致。换一个没用过的函数时，照头文件逐个核对参数。
+- 把 `Value` 存进全局变量，下次回调再用。它可能这次恰好还有效。
+- 从别的线程调用 Node-API。除了排队用的少数几个函数，其余都只能在 JS 线程上用。
+- C 接口的使用者有没有在 `policy_label_free` 之后继续读。约定只能写在文档里。
+
 ## 常见错误
 
-<Callout type="warning" title="差旅 v1 和 v2 都返回 650">
-  只拿库名和文档名查询时，经常会取到当前版本。把版本也放进匹配条件，分别查 v1 和 v2 时，两个金额都要对。
-</Callout>
+### 坏字节只报找不到制度
 
-<Callout type="warning" title="查询财务库也返回差旅库的上限">
-  键里遗漏库名时，同名同版本的文档会撞在一起。财务库和差旅库各自有一条 v2，用完整键分别匹配。
-</Callout>
+`lookup_limit` 里用了 `String::from_utf8_lossy`。坏字节被换成替换字符，后面自然查不到。对外就把「传错了」说成了「没有这条制度」。换回 `from_utf8` 加 `map_err`。
 
-<Callout type="warning" title="坏字节只报找不到制度">
-  先宽容解码会把坏字节换成替换字符，后续查表只能返回未知制度。把 `Buffer.from([0xff])` 原样传入，Rust 才能返回 `ERR_POLICY_UTF8`。
-</Callout>
+### 返回的文字是一串乱码，有时又是对的
 
-<Callout type="warning" title="22 个中文字没有触发长度限制">
-  按字符数计数会漏掉多字节输入。查询的限制是 64 字节，`bytes.len()` 在解码前就能判断，超过时返回 `TooLong`。
-</Callout>
+`policy_label_new` 返回了 `label.as_ptr().cast_mut()`。编译没有警告，因为 `label` 是个正经变量。函数一返回它就释放了，地址指向的内存随时会被别人用掉。改成 `label.into_raw()`。判题会指出「这块内存在返回之前就已经释放了」。
 
-<Callout type="warning" title="独立的 Buffer 查得到，截出来的视图却查不到">
-  把整个底层缓冲区传给查询，会把视图前后的字节也算进去。示例的输入两端有 `!` 和 `?`，只有中间的视图才是制度键。按视图的下标读即可。
-</Callout>
+### 文字都交还了，内存还是越涨越高
 
-<Callout type="warning" title="普通字节视图能用，共享视图也被放进了查询">
-  另一条线程可能修改共享字节。原生入口拿到视图后还要确认底层是普通的 `ArrayBuffer`。判题传入同样内容的共享视图时，应收到 `ERR_POLICY_ARGUMENT`。
-</Callout>
+`policy_label_free` 里用了 `CStr::from_ptr(label)`。`CStr` 是借用，用完不会释放。要用 `CString::from_raw` 拿回所有权。判题会报出还剩几块。
+
+### 关闭过的句柄，过一会儿让整个进程崩溃
+
+`close_policy` 里写了 `drop(Box::from_raw(data))`。当时看着正常，等垃圾回收来了，终结器对同一个地址又 `from_raw` 一次。这种错误的崩溃位置离写错的地方很远，时间也不固定，非常难查。判题会指出「这个句柄指向的内存在读之前就已经释放了」。让一块内存只在一处收回：关闭时只清空内容，`Box` 归终结器。
+
+### 查到一条坏记录，整个 Node 服务就退出了
+
+回调里直接运行了 `body()`，没有经过 `catch`。JS 那边写了 `try/catch` 也没用，进程已经没了。凡是 `extern "C"` 的函数，函数体都包进 `catch`，`openPolicy` 也一样。判题的说明里会写出 panic 发生在哪个文件哪一行。
+
+### 共享内存的视图也被放进了查询
+
+`view_length` 只看了元素类型，没有检查底层缓冲区。平时测不出来，另一个 Worker 正好在改时才会读到半新半旧的内容。`napi_is_arraybuffer` 对 `SharedArrayBuffer` 返回 `false`，据此拒绝。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="把 Cargo 产出的动态库复制成 .node 后，Node 通过什么找到原生模块的初始化入口？"
-  options={['通过 Cargo.toml 的 package.name 生成 JavaScript 属性', '在动态库里查找规定名称的注册函数', '把每个 Rust pub 函数自动加入 exports', '从 Node 调用方的文件名推断初始化函数名']}
+  question="在 unsafe 块里先取 let first = &limits[0]，再调用 limits.push(900)，最后打印 first。会怎样？"
+  options={['能编译，unsafe 里不做借用检查', '编译失败，报 E0502，和块外一样', '能编译，运行时 push 会 panic', '编译失败，因为 unsafe 块里不能用引用']}
   answer={2}
-  explanation="Node 查找原生模块的注册入口，注册函数才把 lookupLimit 挂到 exports。Rust 的 pub 只控制 Rust 代码中的可见性，无法替代原生模块的注册。"
+  explanation="unsafe 只多允许五种操作，借用检查照常。这里还会多一条警告：块里没有用到那五种操作，unsafe 是多余的。"
 />
 
 <Quiz
   type="single"
-  question="Buffer 中有两端带 ! 和 ? 的制度键，传入 buffer.subarray(1, -1)。查询要读哪一段？"
-  options={['从底层分配的首地址开始的完整内存', '从 Buffer 的首地址开始，读取视图的长度', '先对视图下标加上底层缓冲区的偏移', '从视图下标 0 开始，读到视图末尾']}
-  answer={4}
-  explanation="视图下标 0 指向第一个可见字节，Uint8Array 的元素数就是字节数。再加一次偏移会跳过制度键开头的一段。"
-/>
-
-<Quiz
-  type="single"
-  question="外部 API 传入空指针和 0 长度，Rust 查询入口怎么处理这个空输入？"
-  options={['直接传安全的 &[] 给查询函数', '用空指针和 0 长度调用 from_raw_parts', '把空指针当作结尾字节并继续解码', '返回一个带静态生命周期的外部切片']}
-  answer={1}
-  explanation="零长度也不能拿空指针创建 Rust 切片。安全的 &[] 已经能表达没有字节，可以直接用来查询。"
-/>
-
-<Quiz
-  type="single"
-  question="把 Buffer.from([0xff]) 原样传入本课的原生函数，会得到什么？"
-  options={['丢弃坏字节后按空制度键查找', '把 255 当作制度的住宿上限返回', '带 ERR_POLICY_UTF8 的异常', '自动补上替换字符并查出默认制度']}
+  question="有人写了 pub fn byte_at(data: &[u8], index: usize) -> u8 { unsafe { *data.as_ptr().add(index) } }。问题在哪？"
+  options={['data.as_ptr() 需要写在 unsafe 外面', '没有问题，data 是引用，地址一定有效', '调用方只写安全代码，就能让它越界读', '返回值应该是 *const u8，不能是 u8']}
   answer={3}
-  explanation="输入长度合法，Rust 接着严格验证 UTF-8。只有先在 JS 里进行宽容解码，才会把坏字节替换成可用的字符。"
+  explanation="地址有效只说明开头有效，index 可以是任意数字。安全函数要自己核对前提，比如先比较 index 和 data.len()；不想核对就声明成 unsafe fn，并写明要求。"
 />
 
 <Quiz
   type="single"
-  question="用 Node worker 共享了一个 SharedArrayBuffer，Rust 入口为什么拒绝它的 Uint8Array 视图？"
-  options={['读取字节期间，另一个线程可能改动制度键', 'SharedArrayBuffer 的视图每个元素占两个字节', 'Node 收到这种视图会立刻把它从原缓冲区分离', '只读 Rust 切片需要把整个底层缓冲区复制成字符串']}
+  question="Rust 函数用 CString::into_raw 返回了一段文字，C 代码用完后应该怎么做？"
+  options={['调用同一个库提供的释放函数，每个地址一次', '调用 free()，它对所有内存都有效', '什么都不用做，Rust 会在合适的时候回收', '把第一个字节改成 0，表示已经用完']}
   answer={1}
-  explanation="读几个字节的过程中，别的 worker 可能改写同一段内存，查询就可能拼出半新半旧的一串字节。"
+  explanation="into_raw 之后 Rust 不再自动释放，必须交回来。C 的 free 和 Rust 的分配器不保证是同一个，在某台电脑上碰巧能用也不能依赖。"
 />
 
 <Quiz
   type="single"
-  question="正常的查询可能遇到未知版本，可以直接在原生回调里 unwrap() 查找结果吗？"
-  options={['可以，JavaScript 的 try/catch 会自然接住 Rust panic', '可以，只要所有 Node-API 函数都返回成功状态', '可以，声明 extern C 的函数会自动转发所有错误', '应处理 Result，再把未知版本转成 JS 异常']}
+  question="一个 Node 原生函数里 panic 了，回调没有用 catch_unwind。JS 侧写了 try/catch。结果是？"
+  options={['catch 收到一个 Error，message 是 panic 的内容', '函数返回 undefined，控制台打印警告', '当前请求失败，其他请求不受影响', '整个 Node 进程中止，catch 不会执行']}
   answer={4}
-  explanation="未知版本是可预期的查找结果，应用应该让 JavaScript 收到可识别的错误码。Rust 的 panic 和 JS 异常跨边界时需要显式处理。"
+  explanation="panic 到达 extern C 的边界时，Rust 直接中止进程。它不是 JS 异常，try/catch 看不到。要在回调里面接住，再用 napi_throw_error 抛出。"
+/>
+
+<Quiz
+  type="single"
+  question="closePolicy 里为什么只把 label 设成 None，不直接 Box::from_raw 收回整个对象？"
+  options={['Box::from_raw 只能在终结器里调用，在别处调用编译不过', 'JS 的句柄还在，以后终结器会再收一次', '设成 None 更快，整个对象太大了', 'napi_create_external 会自动把 Box 复制一份']}
+  answer={2}
+  explanation="句柄还在 JS 手里，它被回收时终结器一定会运行。关闭时收回整个 Box，终结器就会对同一个地址再收一次。Box::from_raw 在哪里都能调用，编译器不会帮你发现。"
+/>
+
+<Quiz
+  type="single"
+  question="想把 #[derive(Debug)] struct Policy { active: bool, limit: u32 } 的地址交给 C 代码按偏移量读字段，还缺什么？"
+  options={['给每个字段加上 pub', '把 bool 换成 u8，其余不变', '给结构体加上 #[repr(C)]', '用 Box 包起来再取地址']}
+  answer={3}
+  explanation="默认布局下编译器可以调换字段顺序，C 按声明顺序算出的偏移就对不上。放在堆上还是栈上，都不影响字段怎么排。"
+/>
+
+<Quiz
+  type="single"
+  question="Buffer 里两端有 ! 和 ?，传给 Rust 的是 packet.subarray(1, -1)。按下标 0 读到的是哪个字节？"
+  options={['视图里的第一个字节，也就是制度键的开头', '底层缓冲区的第一个字节 !', '要先加上 byteOffset 才能读到正确的字节', '不确定，取决于 Buffer 是不是从池里分配的']}
+  answer={1}
+  explanation="视图的下标从自己的开头算。再加一次 byteOffset，就会跳过制度键开头的一段。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些事 Miri 能帮你发现？"
+  options={['测试执行到的一处越界读取', '没有任何测试走到的分支里的悬垂指针', '两条线程对同一个变量的数据竞争', '加载进 Node 之后才发生的重复释放']}
+  answer={[1, 3]}
+  explanation="Miri 解释执行 Rust 代码，只看得到真正走到的路径，也执行不了 Node 这样的外部程序。Node 里的部分要靠归属写清楚，再用会记账的分配器或 AddressSanitizer 检查。"
 />
 
 ## 练习
 
-在 `workspace/8.13/src/lib.rs` 实现 `lookup_limit` 和 `lookup_raw`。判题会检查 8 条要求。
+在 `workspace/8.13/src` 完成 `lib.rs` 和 `node.rs`。判题检查以下 9 条要求。
 
-- 用库名、文档名和版本查到差旅制度的两个住宿上限
-- 同名文档和同版本在财务库里返回财务库的上限
-- 未知或不完整的制度键返回找不到制度
-- 无效 UTF-8 返回编码错误，合法多字节内容仍能参与查询
-- 制度键允许 64 字节，超过 64 字节返回长度错误
+- 用库名、文档名和版本查到上限，同名文档在财务库里返回财务库的，未知或不完整的键返回找不到制度
+- 超过 64 字节先返回长度错误，没超过的坏 UTF-8 返回编码错误，合法中文照常参与匹配
 - 原始字节入口处理空输入、空指针和超长输入，并且只借用给定长度的字节
+- policy_label_new 每次交出一份独立的文字，policy_label_free 收回后不剩内存，查不到时返回空指针
 - Node 能加载原生模块并查询两个版本、同名文档及偏移字节视图
 - Node 能区分无效参数、编码错误、超长和未知制度，出错后还能继续调用
+- 查询时发生 panic，C 接口返回空指针，Node 收到 ERR_POLICY_NATIVE，进程都不退出
+- openPolicy 的句柄能反复读文字，关闭后报 ERR_POLICY_CLOSED，遇到坏记录或别的模块的句柄只抛异常，关闭和垃圾回收合起来恰好释放一次
+- 自己写的 policyLimit 以数字返回句柄那条制度的上限，句柄已关闭或不是本模块的，抛出对应的错误码
+
+选做，不判题：
+
+- 给 `demo.mjs` 的第 ④ 幕加一行，打印 `policyLimit` 的结果，再试试关闭之后会怎样。
+- 在 `workspace/8.13` 里运行 `cargo build`，再用 `nm target/debug/libpolicy_native.dylib | grep policy_label`（Linux 上是 `.so`）看符号，中间一列是 `T` 的才是对外导出的。然后去掉 `src/lib.rs` 里两处 `no_mangle` 重来一次，看还剩几个 `T`。看完记得加回来。
 
 ## 小结
 
-- FFI 让 Node 和 Rust 按同一套二进制约定互相调用。固定名称的入口负责注册能从 JavaScript 调用的函数。
-- 把指针变成切片前，先检查类型、长度和空值，逐条确认调用方提供的内存保证。借用结束后，原生回调只返回金额或异常。
-- 安全 Rust 函数负责 UTF-8 验证和制度查找。命令行和 Node 共用同一份实现。
+- `unsafe` 多允许五种操作，借用检查一直都在。每个 `unsafe` 块写明 `SAFETY`，安全函数不能让调用方引发未定义行为。
+- 裸指针能随便造，读之前要确认非空、对齐、在范围内、已初始化、没有别人在改。
+- 跨边界的内存由分配它的一方释放。一个 `into_raw` 对应一个 `from_raw`，少了泄漏，多了崩溃。
+- panic 到了 `extern "C"` 会中止整个进程，要在函数里面接住，变成对面看得懂的错误。
+- 给 Node 写原生模块，取参数、核对类型、返回结果、转换错误、管理句柄，napi-rs 能代劳写法，归属仍要自己想清楚。
 
 ## 延伸阅读
 
-- [Node-API：导出模块和函数](https://nodejs.org/api/n-api.html#module-registration)
-- [Node-API：读取 TypedArray 视图](https://nodejs.org/api/n-api.html#napi_get_typedarray_info)
-- [Rust 标准库：from_raw_parts 的安全要求](https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html#safety)
-- [Rust 标准库：catch_unwind](https://doc.rust-lang.org/std/panic/fn.catch_unwind.html)
-- [Rust Edition Guide：unsafe 属性](https://doc.rust-lang.org/edition-guide/rust-2024/unsafe-attributes.html)
+- [Rust 程序设计语言：Unsafe Rust](https://doc.rust-lang.org/book/ch20-01-unsafe-rust.html)
+- [Rust 参考手册：哪些行为是未定义的](https://doc.rust-lang.org/reference/behavior-considered-undefined.html)
+- [Rustonomicon：FFI](https://doc.rust-lang.org/nomicon/ffi.html)
+- [标准库：CString::into_raw](https://doc.rust-lang.org/std/ffi/struct.CString.html#method.into_raw)
+- [Rust 1.81 发布说明：extern "C" 遇到 panic 会中止](https://blog.rust-lang.org/2024/09/05/Rust-1.81.0/)
+- [Miri 的用法和能查出的问题](https://github.com/rust-lang/miri)
+- [Node-API 文档](https://nodejs.org/api/n-api.html)
+- [napi-rs：错误处理与 catch_unwind](https://napi.rs/docs/concepts/error-handling)
+- [wasm-bindgen 指南](https://wasm-bindgen.github.io/wasm-bindgen/)

@@ -2,10 +2,11 @@
 lesson: '9.7'
 language: java
 goals:
-  - 说清堆、线程栈和元空间各自放什么
-  - 读取堆使用量与上限
-  - 通过 ClassLoader 观察类加载上下文
-  - 用有界实验捕获 OutOfMemoryError 并解释边界
+  - 说清局部变量、对象、静态字段、类信息、直接内存各放在哪块内存，判断一条内存溢出报错说的是哪一块
+  - 判断一个对象在堆里占多少字节，说清装箱集合为什么费内存
+  - 判断一行代码会不会触发类的初始化，说清 `ClassNotFoundException` 和 `NoClassDefFoundError` 的区别
+  - 写出一个类加载器，让两个版本的同名类同时运行，并且卸载后能被回收
+  - 用 `jcmd`、`jstat` 和堆转储，从一次内存溢出找到引用着那些对象的字段
 prerequisites:
   - '9.1'
   - '9.2'
@@ -13,78 +14,1003 @@ prerequisites:
 
 ## 为什么需要
 
-内存故障要先有可重复的边界。`Main` 读取 MemoryMXBean，报告应用 ClassLoader，并在固定 64 MiB 分配实验中捕获 `OutOfMemoryError`。
+Agent 服务要能在不重启的情况下安装工具插件。写好上线，三天后进程退出，日志里只有一行：
+
+```text title="线上日志"
+java.lang.OutOfMemoryError: Metaspace
+```
+
+有人把 `-Xmx` 从 2 GB 加到 4 GB，三天后又是同一行。`-Xmx` 管的是堆，而这行说的是元空间，加多少都没用。
+
+Node 里你只需要知道一个数：`--max-old-space-size`。Java 进程的内存分成好几块，各有各的上限、各报各的错。类也不一样：`import` 一个模块，Node 帮你读一次、缓存一次；Java 的类由**类加载器**装进来，同一个类可以装两份，装进来的还能卸掉，前提是没人引用它。
+
+这一节先把每块内存都撑爆一次，看清各自的报错；再看一个类怎么从文件变成能用的东西；最后写一个能同时运行两个版本插件的类加载器，并修好里面的两处内存泄漏。9.8 讲垃圾回收，9.12 的 Spring 容器和 9.14 的数据库驱动也都建在类加载器上面。
+
+<Note>示例要先编译再运行。先在仓库根目录执行 `cd lessons/stage-9/9-7-jvm-memory-classloading`，再执行 `javac -d target/ex examples/*.java`（`-d` 指定 `.class` 放哪里，PowerShell 里写成 `javac -d target/ex (Get-ChildItem examples/*.java)`）。不用 9.3 那种 `java 文件名.java` 的写法，是因为它把编译器也装进同一个进程，编译器自己就要占掉几十 MB，会干扰这里很小的内存上限。</Note>
+
+<Note>会撑爆内存的示例都带着很小的上限，整个进程不超过两三百 MB，不会拖慢电脑。命令里的上限不要去掉。PowerShell 里请给 `-XX:` 开头的参数加上单引号，例如 `'-XX:MaxMetaspaceSize=16m'`；行尾的 `\` 表示命令没完，PowerShell 里换成反引号。</Note>
 
 ## 原理
 
-堆保存对象，线程栈保存调用帧，类元数据位于元空间。`getHeapMemoryUsage` 给出 used 和 max，`Main.class.getClassLoader()` 展示加载上下文。OOME 实验的边界由 `-Xmx` 控制，不能用一次机器默认值推断所有环境。
+### 一个 Java 进程的内存分成几块
 
-<Figure name="stage-9/9-7-jvm-memory-classloading/overview" alt="JVM 的堆、线程栈和元空间分工，应用通过 MemoryMXBean 和 ClassLoader 输出观察值。" caption="图 1　JVM 内存区域和类加载器" />
+看一段很短的代码，想想每样东西放在哪里：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Where.java" region="where"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Where.java" lines="21-22"
+```
+
+<Figure
+  name="stage-9/9-7-jvm-memory-classloading/runtime-areas"
+  alt="左右两部分。左边是 main 线程自己的内存：虚拟机栈里有两个栈帧，栈帧 fill 放着数值 blocks=10、bytes=1048576、i=3 和引用 block，栈帧 main 放着引用 direct；下面是程序计数器和本地方法栈，后者在 HotSpot 里和虚拟机栈是同一个。右边是全部线程共用的：堆里有 Class 对象 Where，它的静态字段 CACHE 指向 ArrayList，ArrayList 的第 4 个元素和 block 指向同一个 byte 数组；direct 指向堆里的 ByteBuffer 对象，这个对象只有几十字节，再指向堆外的直接内存里的 20 MB 数据；堆外还有元空间，放着类 Where 的方法、字节码和运行时常量池。"
+  caption="图 1　局部变量在栈上，对象在堆上，类信息和直接内存在堆外"
+/>
+
+| 区域 | 放什么 | 谁在用 | 限制它的参数 |
+| --- | --- | --- | --- |
+| 虚拟机栈 | 每次方法调用的局部变量 | 每条线程一份 | `-Xss` |
+| 程序计数器 | 当前执行到哪条字节码 | 每条线程一份 | 没有，也不会溢出 |
+| 本地方法栈 | 调用 C 写的方法时用 | 每条线程一份 | HotSpot 和虚拟机栈合用 |
+| 堆 | 对象和数组 | 全部线程共用 | `-Xmx` |
+| 元空间 | 类的方法、字节码、常量池 | 全部线程共用 | `-XX:MaxMetaspaceSize` |
+| 直接内存 | 网络、文件读写的缓冲区 | 全部线程共用 | `-XX:MaxDirectMemorySize` |
+
+前五行是 Java 虚拟机规范定的名字，规范里和元空间对应的叫**方法区**，元空间是 HotSpot 对它的实现。HotSpot 是你装的 OpenJDK 用的那个虚拟机。直接内存不在规范里，但它照样占机器的内存。
+
+和 V8 对照着看，前两行很熟：V8 也是局部变量放栈上、对象放堆上。有两点不一样：
+
+- Java 有很多条线程，每条都有自己的栈。局部变量别的线程看不到，堆里的对象谁都能拿到引用，9.9 的并发问题全部出在堆上。
+- `int i = 3` 就是栈帧里的 4 个字节，不是对象。类型写成 `Integer` 才会去堆里。
+
+这几块占了多少，可以问正在运行的虚拟机。`jcmd` 是 JDK 自带的工具，给一个 Java 进程发命令。开两个终端，第一个里运行：
+
+```bash
+java -Xmx64m -XX:NativeMemoryTracking=summary -cp target/ex Where
+```
+
+它会打印自己的进程号，停 60 秒。在第二个终端里把 `进程号` 换成那个数字：
+
+```bash
+jcmd 进程号 VM.native_memory summary scale=MB
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+Total: reserved=1539MB, committed=206MB
+-                 Java Heap (reserved=72MB, committed=64MB)
+-                    Thread (reserved=36MB, committed=36MB)
+                            (threads #18)
+-                      Code (reserved=242MB, committed=7MB)
+-                        GC (reserved=62MB, committed=62MB)
+-                     Other (reserved=20MB, committed=20MB)
+```
+
+`Other` 的 20 MB 就是那块直接内存。只有一条 `main` 线程的程序其实有 18 条线程，其余的是编译和垃圾回收用的。
+
+这里的两个数都不是「现在占了多少物理内存」。那个数叫**常驻内存**（RSS），问操作系统：
+
+```bash
+ps -o rss= -p 进程号
+```
+
+```text title="运行输出（单位 KB，数字取决于机器）"
+ 72832
+```
+
+| | 意思 | 这个进程 | 在哪看 |
+| --- | --- | --- | --- |
+| reserved | 占下一段地址，还不能用 | 1539 MB | `VM.native_memory` |
+| committed | 系统答应给了，随时能用 | 206 MB | `VM.native_memory` |
+| 常驻 | 真正碰过、占着物理内存的 | 约 71 MB | `ps`、任务管理器 |
+
+内存要到第一次写进去，系统才给真正的物理页。所以 committed 是上界：线程栈、回收器的账本申请了 98 MB，大半还没碰过。容器算的是用到的页，接近常驻这一列。
+
+这张表最要紧的结论是：**堆只是其中一块**。堆的 64 MB 迟早会全部碰到，堆外的部分再加在上面。给容器设内存上限时只算堆，就可能超出，9.8 接着讲这件事。
+
+### 栈：每次调用压一个栈帧
+
+一个方法被调用时，虚拟机在这条线程的栈上压一个**栈帧**，方法返回时弹掉。栈帧里是**局部变量表**和**操作数栈**，两者多大，编译时就定好了。拿一个最小的方法看：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Frames.java" region="add"
+```
+
+```bash
+javap -c -v -cp target/ex Frames
+```
+
+```text title="运行输出（节选）"
+  static int total(int, int);
+    Code:
+      stack=2, locals=3, args_size=2
+         0: iload_0
+         1: iload_1
+         2: imul
+         3: istore_2
+         4: iload_2
+         5: iconst_1
+         6: iadd
+         7: ireturn
+```
+
+`locals=3` 是三个格子：`price`、`count`、`sum`。`iload_0` 把 0 号格子压到操作数栈，`imul` 弹出两个、压回乘积，`istore_2` 存进 2 号格子。操作数栈最多同时放两个值，所以 `stack=2`。
+
+递归不返回，栈帧就一直压：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/StackDepth.java" region="few"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/StackDepth.java" region="many"
+```
+
+`-Xss` 设置一条线程的栈有多大。分别给 256 KB 和 1 MB：
+
+```bash
+java -Xss256k -cp target/ex StackDepth
+java -Xss1m -cp target/ex StackDepth
+```
+
+```text title="运行输出（数字取决于机器，每次运行也略有不同）"
+没有参数的递归：1479 层，java.lang.StackOverflowError
+有 6 个 long 的递归：682 层
+程序还在运行
+
+没有参数的递归：17427 层，java.lang.StackOverflowError
+有 6 个 long 的递归：5624 层
+程序还在运行
+```
+
+栈大，能递归得更深；栈帧大，能递归的层数更少。层数不和 `-Xss` 成正比：虚拟机要留一段给自己，而且递归次数多了以后，JIT 编译出的机器码用的栈帧更小。
+
+这和 Node 的 `RangeError: Maximum call stack size exceeded` 是一回事（`node examples/stack.mjs` 可以看到）。遇到它先查递归有没有出口，尤其是互相引用的对象在 `toString`、`hashCode` 或转 JSON 时来回调用。确实要很深的递归，改成循环加一个自己的 `ArrayDeque`，不靠调大 `-Xss`：它会让每条线程都变大。
+
+### 堆：放不下新对象
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/HeapOom.java" region="fill"
+```
+
+```bash
+java -Xmx16m -cp target/ex HeapOom
+```
+
+```text title="运行输出（节选）"
+堆上限：16 MB
+放下了 7 块，java.lang.OutOfMemoryError: Java heap space
+```
+
+先别管为什么 16 MB 只放下 7 个 1 MB，答案在 9.8：默认的回收器把堆切成 1 MB 的小格子，1 MB 的数组加上对象头刚好超过一格，要占两格。
+
+`Java heap space` 是说垃圾回收过了，还是腾不出地方。另一种报错长得像，原因不同：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/HeapOom.java" region="huge"
+```
+
+```text title="java -Xmx16m -cp target/ex HeapOom 的输出（节选）"
+一次要 20 亿个 int：java.lang.OutOfMemoryError: Requested array size exceeds VM limit
+```
+
+一个数组的长度到了虚拟机的极限，堆再大也没用。通常是长度算错了，比如把字节数当成了元素个数。
+
+Node 的堆用完时，整个进程立刻终止，`try` 抓不住（`node --max-old-space-size=32 examples/heap-oom.mjs` 可以看到）。Java 抛的是一个 `Error`，**只结束抛出它的那条线程**，别的线程继续运行：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/OneThreadDies.java" region="threads"
+```
+
+```bash
+java -Xmx32m -cp target/ex OneThreadDies
+```
+
+```text title="运行输出（节选）"
+Exception in thread "导出" java.lang.OutOfMemoryError: Java heap space
+main 还在运行，导出线程活着：false
+```
+
+听着更好，在服务里往往更糟：处理请求的线程已经死了几条，进程还在，健康检查也还通过。所以线上服务都加一个参数，堆溢出就退出，让容器重新拉起来：
+
+```bash
+java -Xmx32m -XX:+ExitOnOutOfMemoryError -cp target/ex OneThreadDies
+```
+
+```text title="运行输出（节选）"
+Terminating due to java.lang.OutOfMemoryError: Java heap space
+```
+
+退出码是 3。它只管堆和下面要讲的元空间。直接内存和线程的溢出是由 Java 代码或系统调用报出来的，这个参数和堆转储都不起作用，后面会看到。
+
+也因为这样，不要在业务代码里 `catch (OutOfMemoryError …)` 然后当没事。这里的示例捕获它，只是为了把说明打印出来。
+
+### 元空间、直接内存、线程：不在堆里的溢出
+
+元空间放的是类。要撑爆它，得有很多很多个类：把同一份字节码交给一个又一个新的类加载器，每次都会得到一个新的类（为什么，后面讲类加载器时说）。
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/MetaspaceOom.java" region="payload"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/MetaspaceOom.java" region="fill"
+```
+
+```bash
+java -Xmx64m -XX:MaxMetaspaceSize=16m -cp target/ex MetaspaceOom
+```
+
+```text title="运行输出"
+加载了 2670 次，java.lang.OutOfMemoryError: Metaspace
+```
+
+默认没有上限，`MaxMetaspaceSize` 的默认值是能表示的最大的数。所以真实的泄漏往往先把机器的内存吃光，而不是报这个错。线上设一个上限，问题才会早点露出来。
+
+直接内存用 `ByteBuffer.allocateDirect` 申请，作用和 [2.4](/stage-2/2-4-buffer-stream/) 讲过的 Node 的 `Buffer` 一样：数据放在 JS 堆外，交给系统读写时少复制一次。
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/DirectOom.java" region="fill"
+```
+
+```bash
+java -Xmx64m -XX:MaxDirectMemorySize=16m -cp target/ex DirectOom
+```
+
+```text title="运行输出"
+放下了 16 块，java.lang.OutOfMemoryError: Cannot reserve 1048576 bytes of direct buffer memory (allocated: 16777216, limit: 16777216)
+这时堆只用了 1 MB
+```
+
+不设 `MaxDirectMemorySize` 时，上限和 `-Xmx` 一样大。堆只用了 1 MB 却报内存溢出，看堆转储是看不出问题的。给这条命令加上 `-XX:+ExitOnOutOfMemoryError` 和 `-XX:+HeapDumpOnOutOfMemoryError` 再运行一次，程序照样跑到最后，退出码是 0，也没有转储文件。网络库常常用直接内存（Java 最常用的 Netty 就是），所以调用外部接口很多的服务要留意它。
+
+最后一种，创建线程失败。正经的复现要开出几千条线程，会拖垮电脑，这里换个办法：只开一条，但是要一个大得离谱的栈，让操作系统拒绝。
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/ThreadOom.java" region="start"
+```
+
+```bash
+java -Xmx64m -cp target/ex ThreadOom
+```
+
+```text title="运行输出（节选）"
+java.lang.OutOfMemoryError: unable to create native thread: possibly out of memory or process/resource limits reached
+```
+
+`-XX:+ExitOnOutOfMemoryError` 对它同样无效。服务里看到它，几乎都是线程开得太多，撞上了系统或容器的线程数上限。先查是谁在不停地 `new Thread`，9.10 的线程池就是为这个准备的；调大堆反而更糟，留给线程栈的内存更少了。
+
+把报错和去处放在一起：
+
+| 报错 | 哪一块满了 | 先查什么 |
+| --- | --- | --- |
+| `StackOverflowError` | 一条线程的栈 | 没有出口的递归 |
+| `Java heap space` | 堆 | 只增不减的集合，一次读太多 |
+| `Requested array size exceeds VM limit` | 一个数组太长 | 长度算错了 |
+| `Metaspace` | 元空间 | 类加载器没有被回收 |
+| `Cannot reserve … direct buffer memory` | 直接内存 | 缓冲区没有释放 |
+| `unable to create native thread` | 系统的线程数 | 线程开得太多 |
+
+### 一个对象占多少字节
+
+`new` 出来的对象不只有字段。JOL（Java Object Layout）是 OpenJDK 的小工具，能打印每个字节的用途，这里用一个单独的 Maven 工程引入它：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/layout/src/main/java/com/mll/layout/Layout.java" region="tool-call"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/layout/src/main/java/com/mll/layout/Layout.java" region="print"
+```
+
+```bash
+mvn -q -f examples/layout/pom.xml compile exec:java
+```
+
+```text title="运行输出（节选，类指针的值取决于机器）"
+OFF  SZ               TYPE DESCRIPTION               VALUE
+  0   8                    (object header: mark)     0x0000000000000001 (non-biasable; age: 0)
+  8   4                    (object header: class)    0x01372208
+ 12   4                int ToolCall.attempts         0
+ 16   8               long ToolCall.startedAt        0
+ 24   1            boolean ToolCall.approved         false
+ 25   3                    (alignment/padding gap)
+ 28   4   java.lang.String ToolCall.name             null
+Instance size: 32 bytes
+```
+
+（开头两行以 `# WARNING` 起头的提示不影响结果。）
+
+<Figure
+  name="stage-9/9-7-jvm-memory-classloading/object-layout"
+  alt="两条字节带，下面标着偏移。上面是 ToolCall 对象共 32 字节：0 到 8 是标记字，放锁、分代年龄、哈希码；8 到 12 是压缩后的类指针；12 到 16 是 int 字段 attempts；16 到 24 是 long 字段 startedAt；24 到 28 是 boolean 字段 approved，占 1 字节，空 3 字节；28 到 32 是压缩引用 name。下面是 int[3] 共 32 字节：标记字 8 字节，类指针 4 字节，长度 4 字节，三个 int 共 12 字节，最后 4 字节是填充。"
+  caption="图 2　12 字节的头，字段重新排过序，总长补齐到 8 的倍数"
+/>
+
+逐行读：
+
+- **标记字**（mark，8 字节）：这个对象的锁状态、熬过几次垃圾回收（`age`）、`hashCode()` 的结果。示例的最后调用了一次 `hashCode()` 再打印，能看到哈希码被存进了这里。`synchronized` 的锁也记在这里，9.9 会用到；`age` 是 9.8 的主角。
+- **类指针**（4 字节）：指向元空间里的类信息，`getClass()`、`instanceof` 靠它。
+- **字段**：源码里 `approved` 写在最前面，内存里却不是。虚拟机会重排字段，减少为了对齐而空出来的字节。
+- **填充**：整个对象的长度必须是 8 的倍数。
+
+`name` 是引用，64 位机器上的地址本来要 8 字节，这里只占 4。对象都从 8 的倍数开始，地址的最低三位永远是 0，不用存；4 字节于是能表示 32 GB 的范围。这叫**压缩指针**，堆上限不到 32 GB 时默认开启。它带来一个反直觉的结论：把堆从 31 GB 加到 33 GB，所有引用一下子变大一倍，能装的东西反而更少。
+
+知道了对象头的大小，就能算出装箱的代价。一百万个数字，两种存法：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Boxed.java" region="compare"
+```
+
+```bash
+java -Xmx128m -cp target/ex Boxed
+java -Xmx128m -XX:-UseCompressedOops -cp target/ex Boxed
+```
+
+```text title="运行输出（节选，第二组关掉了压缩指针，数字取决于机器）"
+int[]：4.2 MB
+ArrayList<Integer>：20.4 MB
+
+int[]：4.2 MB
+ArrayList<Integer>：24.7 MB
+```
+
+`int[]` 每个数 4 字节。`ArrayList<Integer>` 每个数是一个 16 字节的对象（头 12，数据 4），外加数组里 4 字节的引用，正好五倍。关掉压缩指针，引用变成 8 字节，多出 4 MB。9.4 说数字用 `IntStream`、`LongStream`，省的就是这些。
+
+### new 出来的不一定进堆
+
+「对象在堆上」有一个例外。JIT 编译一个方法时会做**逃逸分析**：如果一个对象只在这个方法里用，没有存进字段、没有返回、没有传给看不透的方法，就不真的创建它，把字段拆成几个局部变量。
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Escape.java" region="points"
+```
+
+`stays` 里的 `point` 出不了方法，`leaves` 把它存进了静态字段。各调用一百万次，量每次在堆上分配了多少：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Escape.java" region="measure"
+```
+
+```bash
+java -cp target/ex Escape
+java -XX:-DoEscapeAnalysis -cp target/ex Escape
+```
+
+```text title="运行输出（节选，第二组关掉了逃逸分析）"
+第 3 轮：没有逃逸 0 字节，逃逸 24 字节
+第 3 轮：没有逃逸 24 字节，逃逸 24 字节
+```
+
+所以不用为了「少创建对象」把小小的 `record` 拆成好几个参数，代码清楚更重要。它也有靠不住的时候：方法太大、JIT 没有内联调用、对象在某个分支里逃逸，都会让它失效。要不要优化，先量分配量，9.8 的练习会用同一个办法量。
+
+### 字符串常量池
+
+9.1 说过字面量在常量池里只有一份，所以字符串要用 `equals` 比较。现在可以把边界看清楚：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/StringPool.java" region="literals"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/StringPool.java" region="intern"
+```
+
+```text title="java -cp target/ex StringPool 的输出"
+两段字面量相加：true
+加上 static final 常量：true
+加上普通变量：false
+new String：false
+intern 之后：true true
+```
+
+前两个在编译时就算好了，`.class` 里直接写着 `"tool"`。第三个要等运行时拼接，是新对象。`intern()` 去池里找内容相同的那个，没有就放进去，返回池里的。
+
+池是一张全局的哈希表，字符串本身在堆里，没人用时照样会被回收。`intern` 能让几百万个重复的短字符串（模型名、状态名）只留一份，代价是每次都要查表。平时用不上；也不要因为 `intern` 过了就改用 `==` 比较，漏掉一处就是一个难查的错误。
+
+### 类从文件到能用，要走五步
+
+9.1 里 `java` 按类路径找到 `.class` 就能运行，中间其实有五步：
+
+<Figure
+  name="stage-9/9-7-jvm-memory-classloading/class-lifecycle"
+  alt="从上到下五步，每步右边是失败时的报错。1 加载：找到字节，建出 Class 对象，失败报 ClassNotFoundException。2 验证：检查字节码合不合规矩，失败报 VerifyError。3 准备：静态字段分配空间，先给 0 和 null，这时示例里的 size 是 0。4 解析：把名字换成真正的类、方法、字段，失败报 NoClassDefFoundError 或 NoSuchMethodError。5 初始化：按源码顺序执行静态赋值和 static 块，只执行一次，失败报 ExceptionInInitializerError。"
+  caption="图 3　加载、验证、准备、解析、初始化"
+/>
+
+加 `-Xlog:class+load` 能看到加载了哪些类。只打印一个数字的程序也要四百多个，大多数来自 JDK 事先处理好的共享文件，所以很快：
+
+```bash
+java -Xlog:class+load -cp target/ex Frames
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+[0.009s][info][class,load] java.lang.Object source: shared objects file
+[0.009s][info][class,load] java.io.Serializable source: shared objects file
+```
+
+「准备」和「初始化」分开，会造成一个真实的坑。猜猜 `seen` 是几：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Preparation.java" region="order"
+```
+
+```text title="java -cp target/ex Preparation 的输出（节选）"
+构造时看到的 size：0
+最后的 size：10
+```
+
+静态字段按源码从上往下赋值。`INSTANCE` 排在前面，执行构造方法时 `size = 10` 还没轮到，看到的是准备阶段给的 0；构造方法把它改成 99，随后又被 `size = 10` 盖掉。这就是 JavaScript 的 `let` 会抛「暂时性死区」错误的场景，Java 不报错，悄悄给你零值。单例写成静态字段时，把它放在它用到的字段后面。
+
+### 初始化要等到真正用到
+
+`import` 一行代码在 Java 里什么都不执行，它只是让你少写包名。类的 `static` 块什么时候跑？给两个类各加一句打印：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/InitOrder.java" region="classes"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/InitOrder.java" region="passive"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/InitOrder.java" region="active"
+```
+
+```text title="java -cp target/ex InitOrder 的输出"
+声明变量
+创建数组
+读编译期常量 100
+写类名.class Config
+只加载，不初始化
+读装箱的常量
+    初始化 Base
+    初始化 Config
+    100
+第二次用到
+结束
+```
+
+- 声明变量、创建数组、写 `Config.class` 都不会初始化。
+- `LIMIT` 是编译期常量，编译时已经把 100 抄进了 `InitOrder`，运行时根本不碰 `Config`。所以改了别人库里的常量，自己的代码要重新编译才会变。
+- `BOXED` 看着一样，类型是 `Integer`，要执行一次装箱，不算编译期常量，于是触发了初始化。
+- 触发的有：`new`、调用静态方法、读写非常量的静态字段、`Class.forName(名字)`，以及 `main` 所在的类。初始化子类之前先初始化父类。
+- 只执行一次。多条线程同时用到时，虚拟机保证只有一条去执行，其余的等着，9.9 会用这一点写单例。
+
+初始化时抛了异常，第二次的报错会变：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Preparation.java" region="broken"
+```
+
+```text title="java -cp target/ex Preparation 的输出（节选）"
+第 1 次：java.lang.ExceptionInInitializerError
+  原因：java.lang.NumberFormatException: For input string: "八千"
+第 2 次：java.lang.NoClassDefFoundError: Could not initialize class Preparation$Settings
+  原因：java.lang.ExceptionInInitializerError: Exception java.lang.NumberFormatException: For input string: "八千" [in thread "main"]
+```
+
+这个类就此作废，进程不重启不会再试。日志里全是 `Could not initialize class …` 时，先看这一条自己的 `Caused by`：JDK 21 把第一次的异常类型、说明和线程名都记在里面了。它只有一行，没有出错的完整调用栈，要看是哪一行代码，再往前翻第一次的那条。旧版本的 JDK 可能没有这一行，那就只能往前翻。
+
+### 类加载器：先问上级
+
+负责「加载」这一步的是类加载器。内置的有三个，一个比一个靠上：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Loaders.java" region="chain"
+```
+
+```text title="java -cp target/ex Loaders 的输出"
+app　jdk.internal.loader.ClassLoaders$AppClassLoader
+platform　jdk.internal.loader.ClassLoaders$PlatformClassLoader
+再往上是 null，代表启动类加载器
+String：null
+java.sql.Connection：platform
+Loaders：app
+```
+
+启动类加载器写在虚拟机里，没有对应的 Java 对象，所以是 `null`。你的代码和 `pom.xml` 里的依赖，都由 `app` 从类路径加载。
+
+<Figure
+  name="stage-9/9-7-jvm-memory-classloading/loader-delegation"
+  alt="左右两部分。左边是默认规则：自定义加载器先问 app，app 先问 platform，platform 先问启动类加载器；没找到就一层层退回来，都没有时才调用自定义加载器自己的 findClass。右边是练习里的 PluginClassLoader：loadClass 收到名字后，先判断是不是 java 开头或者是 Tool，是的话直接交给父加载器 app；不是就先用 findClass 看插件目录里有没有，没有再交给父加载器。"
+  caption="图 4　默认先问父加载器；插件加载器先看自己"
+/>
+
+规则叫**双亲委派**（parent delegation）：收到一个类名，先交给父加载器，父加载器找不到，才自己找。「双亲」是翻译的习惯叫法，其实只有一个上级。它保证两件事：`java.lang.String` 永远是 JDK 的那个，你在自己的目录里放一个同名的也没用；大家用到的公共类只有一份。
+
+Node 的做法正相反：`require` 从自己旁边的 `node_modules` 找起，找不到才往上一级。所以 Node 里两个包可以各带各的 `lodash`，而 9.6 见过，Java 的类路径上一个库只能留一个版本。想要 Node 那种效果，就得自己写类加载器，把顺序倒过来，这就是练习的第 2 步。
+
+（内置的三个之间还有一条捷径：类所在的包属于某个 JDK 模块时，直接交给负责那个模块的加载器，不用逐层问。结果一样。）
+
+### 同一个类，装两次就是两个类
+
+写一个类加载器，要紧的只有 `defineClass`：给它一段字节，还你一个 `Class`。
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/SameName.java" region="loader"
+```
+
+把已经在用的 `Note` 再装一次：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/SameName.java" region="compare"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/SameName.java" region="cast"
+```
+
+```text title="java -cp target/ex SameName 的输出（@ 后面的数字每次不同）"
+名字相同：true
+是同一个类：false
+instanceof：false
+class SameName$Note cannot be cast to class SameName$Note (SameName$Note is in unnamed module of loader '插件' @15db9742; SameName$Note is in unnamed module of loader 'app')
+```
+
+虚拟机认一个类，看的是**名字加上定义它的加载器**。同一份字节，两个加载器各装一次，就是两个互不相干的类，静态字段也是各有一份。「A 不能转成 A」这种看着荒唐的报错，括号里写明了两边各是哪个加载器。
+
+前端也有这个现象：页面里装了两份 React，`instanceof` 和 Hook 全都对不上；或者从 iframe 里拿来的数组，`instanceof Array` 是 `false`。
+
+好处是隔离：两个插件可以各带一个版本的同名库。代价是交界处要小心：程序和插件说话用的接口（练习里的 `Tool`）必须是同一个类，也就是都从父加载器来，否则插件装好了却转不成 `Tool`。
+
+一个类什么时候能从元空间里卸掉？要等到**定义它的加载器**不再被任何东西引用。加载器记着自己定义的全部类，每个类又指回加载器，每个对象又指着自己的类。所以只要还有一个插件的对象留在某个 `Map` 里，这个插件的全部类、全部静态字段就都走不掉。开头那条 `Metaspace` 就是这么来的。三个内置加载器一直在，它们加载的类不会被卸载。
+
+### 线程上下文类加载器
+
+默认规则只能往上找，有一种情况走不通：公共库由 `app` 加载，它要的东西却在插件的目录里。库往上问，永远问不到下面的插件。
+
+Java 给每条线程留了一个位置，放「现在该用哪个加载器」，叫**线程上下文类加载器**。看一个假装是公共库的类：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/ContextLoader.java" region="library"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/ContextLoader.java" region="switch"
+```
+
+```text title="java -cp target/ex ContextLoader 的输出"
+默认的上下文类加载器：app
+库用自己的加载器：app 里没有
+库用上下文类加载器：插件 里找到了
+```
+
+很多库都这样找东西：`ServiceLoader`、JSON 库按名字找类、日志库找配置文件。所以运行插件之前要把它换成插件的加载器，运行完**在 `finally` 里换回来**。线程池的线程会反复使用，忘了还原，下一个请求就带着别人的加载器运行，还会让这个插件一直卸不掉。
+
+### 两种「找不到类」
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Missing.java" region="by-name"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Missing.java" region="compiled"
+```
+
+先正常运行一次，再删掉 `MissingHelper.class`，不重新编译，再运行一次：
+
+```bash
+java -cp target/ex Missing
+rm target/ex/MissingHelper.class
+java -cp target/ex Missing
+```
+
+```text title="运行输出"
+按名字找：java.lang.ClassNotFoundException: com.mll.tools.Weather
+MissingHelper 在
+
+按名字找：java.lang.ClassNotFoundException: com.mll.tools.Weather
+编译时在、运行时不在：java.lang.NoClassDefFoundError: MissingHelper
+  原因：java.lang.ClassNotFoundException: MissingHelper
+```
+
+| | `ClassNotFoundException` | `NoClassDefFoundError` |
+| --- | --- | --- |
+| 谁在找 | 代码按字符串找：`Class.forName`、`loadClass` | 虚拟机执行到用了那个类的地方 |
+| 说明什么 | 名字写错，或者依赖没加 | 编译时有，运行时没有，或者初始化失败过 |
+| 先查 | 拼写，配置文件里的类名 | 依赖范围是不是 `provided`，打包漏了没有 |
+
+9.6 里的 `NoSuchMethodError` 是第三种：类找到了，但是另一个版本，没有那个方法。
+
+### 从一次内存溢出找到泄漏点
+
+Java 有垃圾回收，为什么还会泄漏？因为它只回收没人引用的对象，而你忘了从 `Map` 里删掉的，都还有人引用着：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/Leak.java" region="leak"
+```
+
+运行它，大约半分钟后内存用完。`-XX:+HeapDumpOnOutOfMemoryError` 让虚拟机在溢出的那一刻，把整个堆写进文件，线上服务都应该带着：
+
+```bash
+java -Xmx64m -XX:+HeapDumpOnOutOfMemoryError \
+  -XX:HeapDumpPath=target/leak.hprof -cp target/ex Leak
+```
+
+**第一步，确认是泄漏。** 趁它还在运行，在另一个终端里每两秒看一次，看半分钟（`jcmd -l` 列出全部 Java 进程和进程号）。开头十几秒 Eden 还没满，一次回收都没有，`O` 一直是 0，等它动起来：
+
+```bash
+jstat -gcutil 进程号 2000 16
+```
+
+```text title="运行输出（节选，每次回收挑了一行，数字取决于机器）"
+  S0     S1     E      O      M     CCS    YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT
+     - 100.00   7.69  40.25  69.88  24.27      1     0.004     0     0.000     0     0.000     0.004
+     - 100.00   0.00  59.05  69.91  24.27      2     0.006     0     0.000     0     0.000     0.006
+     - 100.00  33.33  70.04  67.99  21.49      3     0.007     0     0.000     2     0.001     0.008
+     - 100.00   0.00  77.97  67.99  21.49      4     0.008     0     0.000     2     0.001     0.008
+```
+
+`O` 是老年代用了百分之几，`YGC`、`FGC` 是垃圾回收的次数。每回收一次，`O` 反而更高，说明回收不掉。正常的程序这一列涨一阵会落回来。
+
+**第二步，看是什么东西多。** `GC.class_histogram` 按类统计个数和字节：
+
+```bash
+jcmd 进程号 GC.class_histogram
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+ num     #instances         #bytes  class name (module)
+-------------------------------------------------------
+   1:         12652       48085520  [B (java.base@21.0.13.1)
+   3:         10189         244536  java.lang.String (java.base@21.0.13.1)
+   9:          2399          38384  Leak$RunState
+```
+
+`[B` 是 `byte[]`。排第一的几乎总是 `byte[]`、`String`，它们只是被装着的内容，说明不了问题。这条命令默认只数活着的对象，会先做一次完整的回收，进程要停一下，堆大的线上服务要避开高峰。往下找**你自己的类**：处理完的运行有 2399 个 `RunState` 还在内存里，这就不对了。
+
+**第三步，看是谁不放手。** 这要靠堆转储。平时用 Eclipse MAT 或 VisualVM 打开 `.hprof` 文件，它们有图形界面。为了不用另外装东西，课程目录里带了一个两百多行的小工具，做的是同一件事：从 GC 根（虚拟机认定一定活着的东西，比如正在执行的方法的局部变量、类的静态字段）出发，一圈圈往外找，走到目标时把路径记下来。核心就是一个广度优先搜索：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/HeapPath.java" region="search"
+```
+
+```bash
+java examples/HeapPath.java target/leak.hprof 'Leak$RunState'
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+3239 个，25912 字节：
+  已加载 -> 类 Leak
+  静态字段 ACTIVE -> java.util.HashMap
+  字段 table -> java.util.HashMap$Node[]
+  数组元素 -> java.util.HashMap$Node
+  字段 value -> Leak$RunState
+```
+
+读法是从上往下：类 `Leak` 的静态字段 `ACTIVE` 是一个 `HashMap`，3239 个 `RunState` 全挂在它的 `value` 上。泄漏点就是往 `ACTIVE` 里放、却忘了删的那行代码。这和 [2.16](/stage-2/2-16-memory-cpu-profiling/) 里 Chrome 堆快照的「保留路径」是一回事。
+
+两点提醒：堆转储里有全部对象的内容，包括用户的消息和密钥，按敏感数据保管；写文件时整个进程会停住，堆越大停得越久，所以线上手动执行 `jcmd 进程号 GC.heap_dump 文件` 之前，先把流量切走。
+
+### 和 V8、CPython、Rust 对照
+
+| | Java（HotSpot） | V8 | CPython | Rust |
+| --- | --- | --- | --- | --- |
+| 数字放哪 | `int` 在栈上或对象里，`Integer` 是对象 | 小整数直接放在引用的位置，其余是对象 | 都是对象 | 栈上或结构体里 |
+| 对象头 | 12 字节 | 有，指向隐藏类 | 有，含引用计数 | 没有 |
+| 谁来释放 | 垃圾回收器 | 垃圾回收器 | 引用计数归零就释放，循环引用另有回收器 | 所有者离开作用域 |
+| 堆的上限 | `-Xmx`，默认是内存的四分之一 | `--max-old-space-size` | 没有 | 没有 |
+| 堆用完时 | 抛 `OutOfMemoryError`，只结束那条线程 | 进程终止 | 抛 `MemoryError` | 进程终止 |
+| 代码能不能卸载 | 能，丢掉类加载器 | 模块缓存不清就不能 | 同左 | 静态链接，不能 |
 
 ## 动手写
 
-修改 `workspace/9.7/src/main/java/lesson/Main.java`。
+回到仓库根目录，把起始代码复制到 `workspace/9.7`：
 
-### 第 1 步　输出堆上限和类加载器
+<Command step={1} title="开始练习" command="pnpm lesson start 9.7" />
 
-让 `memorySummary` 输出 `heap.used` 与 `heap.max`，让 `loadCount` 返回 `getDefinedPackages().length`。主程序打印 ClassLoader 名称和包数量。运行后应通过 **6 条**第 1 步判题。
+要做的是一个工具插件的宿主：程序提供 `Tool` 接口，插件编译好放在各自的目录里，程序运行时装上、换版本、卸载。
 
-```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step1/src/main/java/lesson/Main.java"
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/starter/src/main/java/com/mll/lesson/Tool.java"
 ```
 
-### 第 2 步　做可重复的 OOME 实验
+| 文件 | 内容 |
+| --- | --- |
+| `PluginClassLoader.java` | 要写：从一个目录加载插件 |
+| `ToolRegistry.java` | 要改：安装、调用、卸载工具，里面有两处泄漏 |
+| `plugins/v1`、`plugins/v2` | 天气插件的两个版本，不用改 |
+| `PluginCompiler.java` | 把插件源码编译到 `target/plugins`，不用改 |
+| `App.java`、`Stress.java` | 示例程序，不用改 |
 
-在 `boundedAllocation` 循环申请 64 个 1 MiB 数组并捕获 `OutOfMemoryError`，输出 `allocation=limited` 和已申请块数。用 `java -Xmx32m -cp target/classes lesson.Main` 复现受限结果。运行后应累计通过 **6 条**判题。
+Java 文件都在 `src/main/java/com/mll/lesson/` 里。v2 的插件自带了一个 `com.mll.text.Units`，把温度写成「°C」，而程序自己也有一个同名的旧版，写成「度」：
 
-```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step2/src/main/java/lesson/Main.java"
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/starter/plugins/v2/com/mll/plugins/Weather.java"
 ```
 
-### 第 3 步　比较边界而非耗时
-
-去掉小堆参数运行同一程序，观察它可能输出 `allocation=completed`。记录 `heap.max` 和 allocation 结果，不把机器耗时当成判定标准。运行后应累计通过 **6 条**判题。
-
-```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step3/src/main/java/lesson/Main.java"
-```
-
-## 常见错误
-
-- 把 `heap.max` 当成当前已用内存，读错指标含义。
-- 只捕获 `Exception`，`OutOfMemoryError` 不会被处理。
-- 让分配循环无限增长，实验可能拖垮判题 JVM。
-- 把不同 `-Xmx` 的耗时直接比较，忽略机器和收集器差异。
-
-## 自测题
-
-<Quiz type="single" question="MemoryMXBean 的 heap.max 表示什么？" options={['JVM 堆上限','线程数量','类路径长度','GC 日志行数']} answer={1} explanation="堆使用量对象同时提供已用和上限信息。" />
-<Quiz type="single" question="为什么 OOME 实验必须固定 -Xmx？" options={['让 JVM 跳过字节码验证','让边界在不同机器上可复现','让 ClassLoader 变成 null','让 GC 永远不运行']} answer={2} explanation="堆上限由参数固定后，实验现象才可比较。" />
-<Quiz type="single" question="getDefinedPackages 观察的是什么？" options={['堆中对象数量','线程栈深度','已定义的包集合','Maven 模块顺序']} answer={3} explanation="它返回加载器上下文中的已定义包。" />
-<Quiz type="single" question="为什么分配循环必须有上限？" options={['让元空间自动清空','保证耗时恒定为零','关闭所有 GC','避免失控并保持可重复']} answer={4} explanation="固定块数限制资源消耗，才能安全比较边界。" />
-<Quiz type="single" question="线程栈主要保存什么？" options={['所有堆对象的副本','调用帧和局部变量','Maven 依赖图','GC 日志文件']} answer={2} explanation="每个线程的栈随调用压入和弹出栈帧。" />
-
-## 练习
-
-在 `workspace/9.7/src/main/java/lesson/Main.java` 完成以下真实判题要求：
-
-- `memorySummary` 输出非负的 `heap.used` 和正数 `heap.max`。
-- `loadCount` 返回当前 ClassLoader 定义的包数量，主程序输出 loader 类名和 packages。
-- 固定 `-Xmx32m` 启动时，64 个 1 MiB 分配捕获 OOME 并输出 `allocation=limited`，进程正常退出。
-- 默认堆启动时，输出 `allocation=completed blocks=64`，并且 heap.max 为正数。
+你自己的测试在 `src/test/java/com/mll/lesson/PluginTest.java`，在练习目录里运行，起始代码会失败：
 
 ```bash
 cd workspace/9.7
-mvn -q package
-java -Xmx32m -cp target/classes lesson.Main
-java -cp target/classes lesson.Main
-cd ../..
-pnpm lesson start 9.7
-pnpm lesson test 9.7
-pnpm lesson demo 9.7 --mine
+mvn -q test
 ```
+
+### 第 1 步：从目录里读出类
+
+打开 `PluginClassLoader.java`，把 `import java.nio.file.Path;` 换成三行：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step1/src/main/java/com/mll/lesson/PluginClassLoader.java" lines="3-5"
+```
+
+再替换 `findClass`：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step1/src/main/java/com/mll/lesson/PluginClassLoader.java" region="find-class"
+```
+
+`ClassLoader` 已经写好了 `loadClass`：查有没有加载过、问父加载器、都没有再调用 `findClass`。所以只要覆盖 `findClass`，委派的顺序就是默认的。
+
+- 类名里的点换成斜杠，就是文件的相对路径，和 9.1 讲类路径时一样。
+- 找不到时必须抛 `ClassNotFoundException`，不能返回 `null`。返回 `null`，错误会晚几步才出现，变成一个看不懂的空指针。
+- 读文件失败时，把原来的异常放进第二个参数，9.5 讲过为什么。
+
+`mvn -q test` 通过后没有任何输出。看一下效果：
+
+```bash
+mvn -q compile exec:java
+```
+
+```text title="运行输出（节选）"
+上海：晴（v1，第 1 次）
+北京：晴（v1，第 2 次）
+上海：晴，26 度（v2，第 1 次）
+```
+
+两个版本同时在运行，静态的次数也各数各的。但 v2 写的是「26 度」，它自带的 `Units` 没有用上。回到仓库根目录运行 `pnpm lesson test 9.7`，10 条要求中应满足 5 条。
+
+### 第 2 步：先看插件自己的
+
+在 `PluginTest` 的最后加一条测试，并在导入里 `assertEquals` 那行的下面加上 `import static org.junit.jupiter.api.Assertions.assertSame;`：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step2/src/test/java/com/mll/lesson/PluginTest.java" region="test-own-first"
+```
+
+运行 `mvn -q test`，看到它失败，再替换 `loadClass`：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step2/src/main/java/com/mll/lesson/PluginClassLoader.java" region="load-class"
+```
+
+- `java.` 开头的类一律交给父加载器。虚拟机本来就不许别人定义 `java.` 开头的包。
+- `Tool` 必须用程序的那份。插件打包时不小心带上了 `Tool.class`，先看自己就会得到另一个 `Tool`，安装时抛「A 不能转成 A」。
+- `findLoadedClass` 不能省。同一个加载器把同一个名字定义两次，会抛 `LinkageError`。
+- `getClassLoadingLock` 让两条线程同时要同一个类时排队，原因和上一条一样。锁在 9.9 讲。
+
+再运行 `mvn -q compile exec:java`，v2 那行变成「26 °C」。判题应满足 6 条。
+
+### 第 3 步：调用时换上插件的加载器
+
+再加一条测试，用的 `ContextProbe` 插件会报告它看到的上下文类加载器：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step3/src/test/java/com/mll/lesson/PluginTest.java" region="test-context"
+```
+
+打开 `ToolRegistry.java`，替换 `call`：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/examples/steps/step3/src/main/java/com/mll/lesson/ToolRegistry.java" region="call"
+```
+
+先存下原来的，换上，运行，在 `finally` 里还原。还原成**原来的那个**，不要写死成 `app`：调用方自己可能也换过。再判题，应满足 7 条。
+
+### 第 4 步：找出两处泄漏
+
+`Stress.java` 反复换版本、反复调用，每 1000 轮先回收一次垃圾，再报告内存：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/solution/src/main/java/com/mll/lesson/Stress.java" region="stress"
+```
+
+在练习目录里，用很小的堆和元空间运行它（先运行过 `exec:java`，插件才编译好了）：
+
+```bash
+java -Xmx64m -XX:MaxMetaspaceSize=24m \
+  -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=target/heap.hprof \
+  -cp target/classes com.mll.lesson.Stress
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+第 1000 轮：堆 23.1 MB，元空间 4.3 MB，已加载的类 2407 个
+第 2000 轮：堆 45.1 MB，元空间 7.1 MB，已加载的类 4036 个
+java.lang.OutOfMemoryError: Java heap space
+Heap dump file created [72210472 bytes in 0.040 secs]
+```
+
+三列全都只涨不落。堆先满了，先看它。最占地方的是 `byte[]`，问问是谁引用着它们：
+
+```bash
+java ../../lessons/stage-9/9-7-jvm-memory-classloading/examples/HeapPath.java \
+  target/heap.hprof
+java ../../lessons/stage-9/9-7-jvm-memory-classloading/examples/HeapPath.java \
+  target/heap.hprof 'byte[]'
+```
+
+```text title="第二条命令的输出（节选，数字取决于机器）"
+2883 个，57746484 字节：
+  线程栈上的局部变量 -> com.mll.lesson.ToolRegistry
+  字段 outputs -> java.util.ArrayList
+  字段 elementData -> java.lang.Object[]
+  数组元素 -> java.lang.String
+  字段 value -> byte[]
+```
+
+57 MB 全在 `ToolRegistry` 的 `outputs` 里。它记下每一次输出，`recentOutputs` 却只用最后 100 条。换成 9.3 讲过的 `ArrayDeque`，多出来的从头上删。导入改成：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/solution/src/main/java/com/mll/lesson/ToolRegistry.java" lines="3-8"
+```
+
+`outputs` 字段换成下面的最后一行，再替换 `remember` 和 `recentOutputs`：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/solution/src/main/java/com/mll/lesson/ToolRegistry.java" region="fields"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/solution/src/main/java/com/mll/lesson/ToolRegistry.java" region="remember"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/solution/src/main/java/com/mll/lesson/ToolRegistry.java" region="recent"
+```
+
+重新编译，再跑一次。转储文件换个名字，虚拟机不会覆盖已有的：
+
+```bash
+mvn -q compile
+java -Xmx64m -XX:MaxMetaspaceSize=24m \
+  -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=target/meta.hprof \
+  -cp target/classes com.mll.lesson.Stress
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+第 1000 轮：堆 5.6 MB，元空间 4.3 MB，已加载的类 2407 个
+第 2000 轮：堆 8.3 MB，元空间 7.1 MB，已加载的类 4036 个
+第 3000 轮：堆 10.7 MB，元空间 9.8 MB，已加载的类 5537 个
+java.lang.OutOfMemoryError: Metaspace
+```
+
+堆降下来了，第二处泄漏露了出来：元空间和类的个数还在涨，旧版本的类没有卸掉。要看的是类加载器被谁引用着：
+
+```bash
+java ../../lessons/stage-9/9-7-jvm-memory-classloading/examples/HeapPath.java \
+  target/meta.hprof com.mll.lesson.PluginClassLoader
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+3776 个，456896 字节：
+  线程栈上的局部变量 -> com.mll.lesson.ToolRegistry
+  字段 calls -> java.util.HashMap
+  字段 table -> java.util.HashMap$Node[]
+  数组元素 -> java.util.HashMap$Node
+  字段 key -> com.mll.plugins.Weather
+  它的类 -> 类 com.mll.plugins.Weather
+  它的类加载器 -> com.mll.lesson.PluginClassLoader
+```
+
+这条链就是「一个对象拖住整个插件」：`calls` 用 `Tool` 对象当键记次数，换版本、卸载时只从 `tools` 里删了，`calls` 里还留着旧的 `Weather`。对象拖住类，类拖住加载器。先加一条测试，用弱引用（`WeakReference`，不会拦着垃圾回收的引用）检查加载器走没走。导入里加上 `import java.lang.ref.WeakReference;` 和 `import static org.junit.jupiter.api.Assertions.assertNull;`：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/solution/src/test/java/com/mll/lesson/PluginTest.java" region="test-collect"
+```
+
+再替换 `uninstall`，并让 `install` 在放进新工具之前先卸掉旧的：
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/solution/src/main/java/com/mll/lesson/ToolRegistry.java" region="uninstall"
+```
+
+```java file="../../../../lessons/stage-9/9-7-jvm-memory-classloading/solution/src/main/java/com/mll/lesson/ToolRegistry.java" region="install"
+```
+
+`uninstall(name)` 写在新工具创建成功**之后**：新版本装不上时，旧版本还能继续用，判题也会检查这一点。
+
+最后再跑一次 `Stress`（先 `mvn -q compile`）：
+
+```text title="运行输出（数字取决于机器）"
+第 1000 轮：堆 3.2 MB，元空间 1.6 MB，已加载的类 886 个
+第 2000 轮：堆 3.5 MB，元空间 1.7 MB，已加载的类 1013 个
+第 3000 轮：堆 3.5 MB，元空间 1.7 MB，已加载的类 1016 个
+第 4000 轮：堆 3.5 MB，元空间 1.7 MB，已加载的类 1016 个
+第 5000 轮：堆 3.5 MB，元空间 1.7 MB，已加载的类 1016 个
+5000 轮跑完，没有内存溢出
+```
+
+三列都平了。回到仓库根目录判题，10 条全部满足。
+
+## 常见错误
+
+<Callout type="warning" title="插件带了新版的库，运行时用到的还是程序里的旧版">
+  只覆盖了 `findClass`，`loadClass` 还是默认的先问父加载器。程序的类路径上有同名的类，就轮不到插件目录。覆盖 `loadClass`，先看自己。
+</Callout>
+
+<Callout type="warning" title="抛出 ClassCastException：Weather cannot be cast to class Tool">
+  插件目录里也有一份 `Tool.class`，加载器优先用了它，于是有了两个 `Tool`。程序和插件交界处的接口必须都从父加载器来。报错的括号里会写两边各是哪个加载器。
+</Callout>
+
+<Callout type="warning" title="抛出 LinkageError：attempted duplicate class definition">
+  覆盖 `loadClass` 时没有先调用 `findLoadedClass`，同一个名字被 `defineClass` 了两次。
+</Callout>
+
+<Callout type="warning" title="插件出过一次错，之后程序别处开始找不到类">
+  还原线程上下文类加载器的那行没有写在 `finally` 里，插件抛异常时被跳过，这条线程从此带着插件的加载器。
+</Callout>
+
+<Callout type="warning" title="工具早就卸载了，元空间还在涨">
+  还有东西引用着插件的某个对象：统计用的 `Map`、监听器列表、没停的线程、`ThreadLocal`。只要一个对象，就能拖住整个加载器和它的全部类。给类加载器找引用路径，断开那一处。
+</Callout>
+
+<Callout type="warning" title="把 -Xmx 调大一倍，只是晚一点溢出">
+  回收之后的占用一直往上走，是泄漏，不是堆太小。看堆转储里最占地方的对象被谁引用着，给那个集合设上限或者及时删除。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="线上服务报 `OutOfMemoryError: Metaspace`，进程的 `-Xmx` 是 4 GB，堆平时只用 1 GB。最该先查什么？"
+  options={['把 `-Xmx` 调到 8 GB，再观察几天', '堆转储里最大的 `byte[]` 是谁的', '有没有类加载器一直没被回收', '是不是某处递归没有出口']}
+  answer={3}
+  explanation="元空间放的是类信息，它满了，通常是反复创建类加载器、旧的又没被回收。元空间不在堆里，调大 -Xmx 没有用。找 byte[] 是堆溢出时的做法，递归没有出口报的是 StackOverflowError。"
+/>
+
+<Quiz
+  type="single"
+  question="一个方法里写了 `int n = 5; Integer m = 500; int[] a = {1, 2};`，哪些东西在堆里？"
+  options={['500 对应的 Integer 对象和那个数组', '只有数组，数字都在栈上', '三个变量本身都在堆里', '5、500 和数组都在堆里']}
+  answer={1}
+  explanation="n 的值就在栈帧里。m 和 a 这两个变量也在栈帧里，但它们是引用，指向堆里的 Integer 对象和数组。认为数字都在栈上，是把 Integer 当成了 int。"
+/>
+
+<Quiz
+  type="multi"
+  question="`class Limits { static final int MAX = 10; static final List<String> NAMES = List.of(); static void touch() {} }`，哪些写法会触发 `Limits` 初始化？"
+  options={['`int m = Limits.MAX;`', '`Limits.touch();`', '`Limits[] all = new Limits[2];`', '`var names = Limits.NAMES;`']}
+  answer={[2, 4]}
+  explanation="调用静态方法、读非常量的静态字段都会触发。MAX 是编译期常量，编译时已经抄到了使用它的类里；创建数组只产生数组，没有用到 Limits 本身。NAMES 虽然也是 final，值要执行代码才能得到，不是编译期常量。"
+/>
+
+<Quiz
+  type="single"
+  question="日志里有几千条 `NoClassDefFoundError: Could not initialize class Config`，下一步做什么？"
+  options={['检查依赖，把缺的 jar 加进 pom.xml', '重试几次，等 Config 初始化成功', '把 Config 的字段全改成非 final', '看它的 Caused by，那是第一次失败的原因']}
+  answer={4}
+  explanation="Could not initialize class 说明类找到了，只是静态初始化失败过一次，之后永远不再试。JDK 21 会把第一次的异常写在这条的 Caused by 里，要看完整的调用栈再往前翻。选加依赖的，是把它和「类文件不存在」的 NoClassDefFoundError 混在了一起，那种的说明里只有类名。"
+/>
+
+<Quiz
+  type="single"
+  question="插件和程序各有一份 `Tool.class`，插件的类加载器先看自己的目录。`(Tool) plugin` 会怎样？"
+  options={['抛出 ClassCastException，因为两个 Tool 来自不同的加载器', '正常，因为两份 Tool 的内容一模一样', '编译不过，编译器发现类名重复', '正常，但会多占一份元空间']}
+  answer={1}
+  explanation="虚拟机认一个类，看的是名字加上定义它的加载器，内容相同没有用。插件实现的是插件目录里的 Tool，程序要的是自己的 Tool。编译时只看得见一份，所以编译器不会报错。"
+/>
+
+<Quiz
+  type="single"
+  question="堆上限 8 GB，存一亿个数字，`ArrayList<Integer>` 和 `int[]` 大约各占多少？"
+  options={['都是 0.4 GB，泛型擦除后没有区别', '0.8 GB 和 0.4 GB，多一个引用', '2 GB 和 0.4 GB，每个数多出对象头和引用', '4 GB 和 0.4 GB，每个对象占 32 字节以上']}
+  answer={3}
+  explanation="int 每个 4 字节，共 0.4 GB。每个 Integer 对象 16 字节，加上列表里 4 字节的压缩引用，一共 20 字节，约 2 GB。只算多一个引用的，漏掉了 12 字节的对象头。"
+/>
+
+<Quiz
+  type="single"
+  question="`jstat -gcutil` 每隔几秒输出一行，哪种情况最像内存泄漏？"
+  options={['`E` 从 0 涨到 100，又回到 0，反复循环', '每次回收之后 `O` 都比上一次更高', '`YGC` 的次数一直在增加', '`M` 停在 95 附近不再变化']}
+  answer={2}
+  explanation="O 是老年代的占用。回收之后还越来越高，说明有对象一直被引用着。E 反复涨落、YGC 一直增加，是正常分配和回收的样子。M 是已提交的元空间用掉的比例，高而不变也正常。"
+/>
+
+## 练习
+
+在 `workspace/9.7` 里按「动手写」完成 `PluginClassLoader` 和 `ToolRegistry`。判题会检查 10 条要求，下面的命令都在仓库根目录执行：
+
+- 插件目录里的类能加载出来并运行，程序的类路径上没有它
+- 目录里没有的类抛出 ClassNotFoundException，说明里写着类名
+- 两个目录里的同名类各加载一份，同一个加载器多次加载得到同一个类
+- 插件和程序里有同名的类时，插件用自己目录里的那份
+- Tool 接口始终用程序的那份，插件目录里混进了 Tool 也能安装
+- call 期间线程上下文类加载器是插件的，正常返回和抛异常之后都还原
+- 换新版本、卸载之后，旧的类加载器都能被回收，新版本的次数从 0 数起
+- 新版本装不上时，旧版本还能继续调用，次数接着数
+- 调用几千次之后，堆里只留最近 100 条输出，recentOutputs 按先后给出它们
+- 在 64 MB 堆、24 MB 元空间的进程里，反复换版本和调用 5000 轮不会内存溢出
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.7" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.7" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.7 --mine" />
+
+<Note>代码编译不过时，判题开头会写明是编译没通过、在哪个文件第几行，要求一条都不会检查，先修好它。去掉 `--mine` 看到的是参考答案的效果。`Stress` 结束不了、越来越慢时按 Ctrl+C，那是内存快用完了，一直在做垃圾回收。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `calls` 的类型换成 `WeakHashMap`，`install` 和 `uninstall` 都不再删它，看判题还能不能通过，想想为什么；再把次数包进一个记着 `Tool` 的 `record Usage(Tool tool, int times)` 当值，看看还通不通过。
+2. 写一个 v3 插件，在构造方法里启动一条不停睡眠的线程，装上再卸载，用 `HeapPath` 看它的类加载器为什么走不掉。`App` 只编译 v1 和 v2，v3 要自己调用 `PluginCompiler.compile`；卸载之后让程序睡一会儿，在另一个终端里执行 `jcmd 进程号 GC.heap_dump 绝对路径`，就能得到转储。
+
 ## 小结
 
-MemoryMXBean 提供结构化的堆观察值，ClassLoader 提供加载上下文，有界分配把 OOME 变成可复现的实验结果。`-Xmx32m` 只是本实验边界，不能代表所有部署上限。
+- 局部变量在各线程自己的栈上，对象在共用的堆里，类信息在元空间，读写缓冲区在直接内存。`-Xmx` 只管堆，堆外的要另外算；committed 是申请的量，真正占了多少看常驻内存。
+- 内存溢出的报错写明了是哪一块。`OutOfMemoryError` 只结束那条线程，线上加 `-XX:+ExitOnOutOfMemoryError` 和 `-XX:+HeapDumpOnOutOfMemoryError`，它们只管堆和元空间，直接内存和线程数要另外监控。
+- 对象有 12 字节的头，长度补齐到 8 的倍数。`Integer` 列表的占用是 `int[]` 的五倍。不逃逸的小对象会被 JIT 省掉。
+- 类要到真正用到才初始化，只做一次；编译期常量不触发。初始化失败的类不会再试，先看报错自己的 `Caused by`。
+- 类加载器默认先问父加载器。类由「名字加加载器」认定，两个加载器装的同名类互不相干。
+- 类要等加载器没人引用才能卸载，一个对象就能拖住整个插件。
+- 查泄漏分三步：`jstat` 看回收之后降不降，`GC.class_histogram` 看什么多，堆转储看谁引用着它。
 
 ## 延伸阅读
 
-- [Java SE 21 MemoryMXBean](https://docs.oracle.com/en/java/javase/21/docs/api/java.management/java/lang/management/MemoryMXBean.html)
-- [Java SE 21 ClassLoader](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ClassLoader.html)
+<ReadingList
+  links={[
+    { title: 'Java 虚拟机规范（SE 21）2.5：运行时数据区', href: 'https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-2.html#jvms-2.5' },
+    { title: 'Java 虚拟机规范（SE 21）第 5 章：加载、链接和初始化', href: 'https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-5.html' },
+    { title: 'Java 语言规范（SE 21）12.4：什么时候初始化一个类', href: 'https://docs.oracle.com/javase/specs/jls/se21/html/jls-12.html#jls-12.4' },
+    { title: 'Java 21 API：ClassLoader（委派规则和 defineClass）', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ClassLoader.html' },
+    { title: 'JDK 21 工具：jcmd 的全部命令', href: 'https://docs.oracle.com/en/java/javase/21/docs/specs/man/jcmd.html' },
+    { title: 'JDK 21 工具：jstat 每一列的含义', href: 'https://docs.oracle.com/en/java/javase/21/docs/specs/man/jstat.html' },
+    { title: 'Oracle 排查指南：各种内存溢出报错的含义', href: 'https://docs.oracle.com/en/java/javase/21/troubleshoot/troubleshooting-memory-leaks.html' },
+    { title: 'JOL：查看对象布局的工具', href: 'https://github.com/openjdk/jol' },
+  ]}
+/>

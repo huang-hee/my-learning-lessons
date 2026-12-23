@@ -149,7 +149,7 @@ paths:
     post:
       operationId: createWorkspace
       summary: 在当前租户创建个人工作区
-      description: 需要 runs:write 权限。名称去掉首尾空白后保存，当前租户下该主体的工作区名称不能重复。
+      description: 需要 runs:write 权限。名称去掉首尾空白后保存，不能含控制字符、零宽字符、行分隔符和文字方向控制符。当前租户下该主体的工作区名称不能重复。
       requestBody:
         required: true
         content:
@@ -179,48 +179,76 @@ paths:
     parameters: *tenantSelection
     get:
       operationId: listAgentProjects
-      summary: 列出工作区的 Agent 项目
-      description: 需要 runs:read 权限。返回项目草稿、版本与发布记录，以及当前租户是否授予 runs:write。
+      summary: 列出工作区的 Agent 项目，或读取其中一个
+      description: 需要 runs:read 权限。不带 projectId 时返回各项目的草稿与生效版本，以及当前租户是否授予 runs:write。带 projectId 时返回这个项目的全部版本与最近 100 条发布记录。
       parameters:
         - name: workspaceId
           in: query
           required: true
           description: 当前主体的工作区 ID，只出现一次。
           schema: { $ref: '#/components/schemas/ResourceId' }
+        - name: projectId
+          in: query
+          description: 只读取工作区里的这个项目，最多出现一次。
+          schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectId' }
       responses:
         '200':
-          description: 工作区的 Agent 项目
+          description: 工作区的 Agent 项目，或指定的一个项目
           headers: *businessHeaders
           content:
             application/json:
-              schema: { $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectListResponse' }
-              example:
-                projects:
-                  - &releasedProject
-                    id: 2b77ded7-5375-4a5c-830d-221b71635d6a
-                    workspaceId: workspace_demo
-                    name: 差旅核对助手
-                    draft:
-                      instructions: 核算差旅金额并在批准后保存笔记。
-                      tools: [calculator, save_note]
-                    revision: 5
-                    activeVersion: 1
-                    versions:
-                      - version: 1
-                        createdAt: '2026-06-01T10:01:00Z'
-                        instructions: 核算差旅金额。
-                        tools: [calculator]
-                      - version: 2
-                        createdAt: '2026-06-01T10:03:00Z'
+              schema:
+                oneOf:
+                  - $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectListResponse'
+                  - $ref: './src/schemas/agent-project.schema.json#/$defs/ProjectResponse'
+              examples:
+                list:
+                  summary: 不带 projectId
+                  value:
+                    projects:
+                      - id: 2b77ded7-5375-4a5c-830d-221b71635d6a
+                        workspaceId: workspace_demo
+                        name: 差旅核对助手
+                        draft:
+                          instructions: 核算差旅金额并在批准后保存笔记。
+                          tools: [calculator, save_note]
+                        revision: 5
+                        activeVersion: 1
+                        active:
+                          version: 1
+                          createdAt: '2026-06-01T10:01:00Z'
+                          instructions: 核算差旅金额。
+                          tools: [calculator]
+                        createdAt: '2026-06-01T10:00:00Z'
+                        updatedAt: '2026-06-01T10:04:00Z'
+                    canWrite: true
+                project:
+                  summary: 带 projectId
+                  value:
+                    project: &releasedProject
+                      id: 2b77ded7-5375-4a5c-830d-221b71635d6a
+                      workspaceId: workspace_demo
+                      name: 差旅核对助手
+                      draft:
                         instructions: 核算差旅金额并在批准后保存笔记。
                         tools: [calculator, save_note]
-                    releases:
-                      - { action: publish, version: 1, createdAt: '2026-06-01T10:01:00Z' }
-                      - { action: publish, version: 2, createdAt: '2026-06-01T10:03:00Z' }
-                      - { action: rollback, version: 1, createdAt: '2026-06-01T10:04:00Z' }
-                    createdAt: '2026-06-01T10:00:00Z'
-                    updatedAt: '2026-06-01T10:04:00Z'
-                canWrite: true
+                      revision: 5
+                      activeVersion: 1
+                      versions:
+                        - version: 1
+                          createdAt: '2026-06-01T10:01:00Z'
+                          instructions: 核算差旅金额。
+                          tools: [calculator]
+                        - version: 2
+                          createdAt: '2026-06-01T10:03:00Z'
+                          instructions: 核算差旅金额并在批准后保存笔记。
+                          tools: [calculator, save_note]
+                      releases:
+                        - { action: publish, version: 1, createdAt: '2026-06-01T10:01:00Z' }
+                        - { action: publish, version: 2, createdAt: '2026-06-01T10:03:00Z' }
+                        - { action: rollback, version: 1, createdAt: '2026-06-01T10:04:00Z' }
+                      createdAt: '2026-06-01T10:00:00Z'
+                      updatedAt: '2026-06-01T10:04:00Z'
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -450,7 +478,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '408': { $ref: '#/components/responses/RequestTimeout' }
         '409':
-          description: 同一工作区内复用键但更改了标题，返回 idempotency_conflict。
+          description: 同一工作区内复用键但更改了标题，返回 idempotency_conflict。会话数达到上限时返回 invalid_request，details.reason 为 quota_exceeded。
           headers: *correlationHeaders
           content:
             application/json:
@@ -804,8 +832,11 @@ paths:
         '409':
           description: |
             同一主体复用键但改了会话、输入或项目时返回 idempotency_conflict。
-            同一会话仍有结果待确认的创建请求时返回 invalid_request，
-            details.reason 为 run_creation_pending，使用原请求的键重试。
+            同一会话的上一次创建结果还没有确认时返回 invalid_request，
+            details.reason 为 run_creation_pending。服务会自动用原键确认，稍后重试即可，不需要保存原键。
+            提交时确认到上一次创建已成功，返回 invalid_request，details.reason 为 run_recovered，
+            details.runId 是找回的运行。这一次提交没有被接受。
+            会话的运行数达到上限时返回 invalid_request，details.reason 为 quota_exceeded。
             项目尚未发布时返回 invalid_request，details.reason 为 project_not_published。
             上游会话已有未结束的运行时返回 invalid_request，details.upstreamCode 为 session_busy。
           headers: *correlationHeaders
@@ -1052,7 +1083,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '408': { $ref: '#/components/responses/RequestTimeout' }
         '409':
-          description: 同一租户、主体和工作区使用已存在的创建键但参数不同（idempotency_conflict）。
+          description: 同一租户、主体和工作区使用已存在的创建键但参数不同（idempotency_conflict），或工单计划数达到上限（invalid_request，details.reason 为 quota_exceeded）。
           headers: *correlationHeaders
           content: *errorContent
         '413': { $ref: '#/components/responses/ContentTooLarge' }
@@ -1963,11 +1994,11 @@ components:
       headers: *correlationHeaders
       content: *errorContent
     WorkspaceConflict:
-      description: 当前租户下该主体已有同名工作区（invalid_request）
+      description: 当前租户下该主体已有同名工作区，或工作区数达到上限（invalid_request，后者的 details.reason 为 quota_exceeded）
       headers: *correlationHeaders
       content: *errorContent
     AgentProjectNameConflict:
-      description: 工作区里已有同名项目（invalid_request，details.reason 为 project_name_conflict）
+      description: 工作区里已有同名项目，或项目数达到上限（invalid_request，details.reason 为 project_name_conflict 或 quota_exceeded）
       headers: *correlationHeaders
       content: *errorContent
     AgentProjectRevisionConflict:
@@ -1975,7 +2006,7 @@ components:
       headers: *correlationHeaders
       content: *errorContent
     AgentProjectActiveConflict:
-      description: 项目已有更新，或操作指定的配置已生效（invalid_request，details.reason 为 revision_conflict 或 already_active）
+      description: 项目已有更新，操作指定的配置已生效，或版本数达到上限（invalid_request，details.reason 为 revision_conflict、already_active 或 quota_exceeded）
       headers: *correlationHeaders
       content: *errorContent
     NotFound:

@@ -16,6 +16,8 @@ export type ToolCallOutcome = { kind: 'continue'; content: string } | { kind: 's
  *    用 activeRuns.waitForApproval 等待决定；reject → tool.failed（tool_rejected）。
  * 4. 执行工具（超时 config.toolTimeoutMs，工具不响应 signal 时到时间也不再等它）：成功写 tool.completed；工具出错（tools/types.ts 的 ToolError）
  *    → tool.failed（tool_error）；超时 → tool.failed（tool_timeout）后任务 failed（tool_timeout），返回 stop。
+ *    工具返回 { result, persist? }（tools/types.ts 的 ToolOutput），要写数据库的工具把写入放在 persist 里：
+ *    它和 tool.completed、tool 消息在同一个事务里执行，任务已经结束时都不写。
  * 5. 每个结果（成功或失败）都写一条 tool 消息，content 是交给模型的 JSON：成功为结果对象，失败为 { error }。
  * 除超时外，失败都返回 continue，任务继续。
  */

@@ -2,10 +2,11 @@
 lesson: '5.2'
 language: typescript
 goals:
-  - 说清工作区链接、包的公开入口和依赖方向分别约束什么
+  - 判断一块代码该不该单独成包，写出包之间允许的依赖方向
+  - 说清包管理器、TypeScript、ESLint 和 Node 各能拦住哪种越界
   - 写出先建依赖、再建使用方的构建计划，并拒绝循环依赖
-  - 判断一次改动会使哪些包的构建结果失效
-  - 写出同时校验输入和本地产物的构建缓存
+  - 判断一次改动会使哪些包的构建结果失效，写出校验输入和产物的构建缓存
+  - 说清两份 React 是怎么来的，并查出是哪个包带进来的
 prerequisites:
   - '5.1'
 ---
@@ -14,11 +15,49 @@ prerequisites:
 
 差旅工作台要根据制度生成住宿通知。政策包从 650 元改到 710 元，工作台源码一个字都没变，生成的通知却必须更新。同时，单独改审计日志的标签，住宿通知也跟着重建就浪费了。
 
-[5.1](../5-1-workbench-architecture/) 划分了工作台的模块。这一节把依赖关系落到三个真实的包：政策管制度数据，工作台拿制度数据生成通知，审计维护自己的标签。后面的 [5.3](../5-3-components-tokens/) 会遇到类似的问题：工作台使用组件库的公开入口，组件库也得知道哪些修改会影响使用方。
+[5.1](../5-1-workbench-architecture/) 定了模块和依赖方向，但那只是一张图。赶工时有人让组件库导入了投影的类型，代码照样编译、照样上线，图就不准了。这一节把模块变成包，再让工具看住边界。
+
+练习用三个真实的小包：政策管制度数据，工作台拿制度数据生成通知，审计维护自己的标签。后面的 [5.3](../5-3-components-tokens/) 会遇到类似的问题：工作台使用组件库的公开入口，组件库也得知道哪些修改会影响使用方。
 
 从仓库根目录运行 `pnpm lesson demo 5.2`。四幕分别展示首次构建、重复构建、修改政策和修改审计。课内快照取自 [4.20](../../stage-4/4-20-knowledge-base-agent/) 的差旅制度演示数据，保留知识库 `travel`、文档 ID `expense-policy` 和第 2 版。不同知识库可以使用相同的文档 ID，所以通知也显示知识库。演示切换到教学用第 3 版时，只改临时文件。
 
 ## 原理
+
+### 包的边界按变化原因划
+
+一个包是一组一起改、一起发布的代码，对外只有一个公开入口。拆包之前先问：最近的改动里，哪些文件总是一起动？
+
+下面拿八次改动做比较。改动清单是为讲解编的教学样本，你可以换成自己项目里 `git log --stat` 的真实记录再跑。
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/change-cost.ts" region="changes"
+```
+
+```bash
+cd lessons/stage-5/5-2-monorepo-boundaries
+node examples/change-cost.ts
+```
+
+```text title="运行输出"
+按文件类型拆（component、hook、util、type）：一共要动 17 个包，1 次改动只动一个包
+按变化原因拆（approval、run、flow……）：一共要动 8 个包，8 次改动只动一个包
+```
+
+按文件类型拆出来的包，几乎每次改动都要跨包，还得按顺序发版。按变化原因拆，大多数改动停在一个包里。
+
+5.1 的模块照这个原则落成包：
+
+| 模块 | 放在哪 | 为什么 |
+| --- | --- | --- |
+| `app` | `apps/workbench` | 唯一要部署的东西 |
+| 六个功能模块 | 先放应用里的目录 | 只有一个应用在用，不单独发布 |
+| `contracts` | `packages/contracts` | 跟着服务端的契约变 |
+| `projection`、`gateway` | 各一个包 | 桌面版、回放页也要用 |
+| `ui` | `packages/ui` | 跟着设计稿变，不跟业务变 |
+| `platform` | `packages/platform` | 网页和桌面两份实现 |
+
+公共类型放哪儿，看它描述什么。事件和请求的类型是和服务端的约定，放 `contracts`。「时间线的一行」是投影算出来的，类型就放在 `projection` 里一起导出。不要建一个 `types` 包收所有类型：谁改字段都要动它，而它一变，所有包都要重新检查。
+
+**什么时候先不拆**：只有一个使用方，也不单独发布，就先放目录，用 ESLint 规则一样能管住方向，[写法见后面](#还没拆成包时规则按目录写)。出现第二个使用方、构建慢到需要单独缓存，或者归另一个团队维护时，再拆成包。
 
 ### 工作区负责链接，包入口负责暴露能力
 
@@ -42,13 +81,157 @@ Monorepo 把多个项目放在同一仓库里。工作区告诉包管理器该�
   直读政策源文件：ERR_PACKAGE_PATH_NOT_EXPORTED
 ```
 
-这里的「直读」指 `import '@desk/policy/src/index.mjs'`。用绝对路径或相对路径跨目录读文件，仍然可能绕开包名解析。团队可在 lint 或 CI 另加跨包路径规则。依赖声明也要有方向规则。例如政策包一旦依赖通知文案，另一个应用想复用政策时，也得带上这套工作台。把文案留在使用方，就能单独构建政策包。
+这里的「直读」指 `import '@desk/policy/src/index.mjs'`。用相对路径跨目录读文件，会绕开包名解析，`exports` 管不到。依赖声明也要有方向规则。例如政策包一旦依赖通知文案，另一个应用想复用政策时，也得带上这套工作台。把文案留在使用方，就能单独构建政策包。
 
 <Figure
   name="stage-5/5-2-monorepo-boundaries/package-boundaries"
   alt="同一个工作区有三个包。@desk/workbench 用 workspace:* 依赖 @desk/policy 的公开入口，@desk/audit 独立。构建时先生成政策包的产物，再由工作台生成通知。政策改动重建这两个包，审计改动只重建审计包。"
-  caption="工作台依赖政策，审计独立"
+  caption="图 1　工作台依赖政策，审计独立"
 />
+
+### 四道检查，各拦各的
+
+一次跨包导入从写下到运行，会经过四个工具。它们看的东西不同，没有一个能全管。
+
+`examples/lab/` 是一个用真工具搭的小工作区，包名和方向照 5.1：`contracts`、`projection`、`ui` 三个包和一个 `workbench` 应用。工具装在它自己的目录里，和课程仓库互不影响。先把它复制到系统临时目录，再安装依赖，这一步要联网：
+
+```bash
+node lessons/stage-5/5-2-monorepo-boundaries/examples/new-lab.ts
+```
+
+```text title="运行输出（节选，路径因机器而异）"
+✓ Lockfile passes supply-chain policies
+……
+实验工作区建好了，先进入它：
+  cd "/tmp/mll-5-2-lab"
+```
+
+第一行是供应链检查。锁文件写明了每个包装哪一版，可锁文件也是人提交的，有人能往里塞一个刚发布的恶意版本。所以 pnpm 照锁文件安装之前，会逐条核对里面的版本。默认要求发布满一天（`minimumReleaseAge`，1440 分钟），间接依赖也不能来自 git 仓库或压缩包地址（`blockExoticSubdeps`）。
+
+这项检查要读注册表里的发布时间。遇到它报错，先看是哪个包、为什么不合格，等一天或换一个版本。有人会建议写上 `trustLockfile: true`，那是把整项检查跳过。官方文档说，只要外部协作者能改锁文件，就应该让它保持 `false`（[pnpm 设置](https://pnpm.io/settings/dependency-resolution#trustlockfile)）。
+
+按提示进入那个目录，后面几节的命令都在里面跑。先确认一切正常：
+
+```bash
+node --run build
+node --run start
+```
+
+```text title="运行输出"
+<section><button type="button" aria-expanded="true">等待确认</button><p>住宿上限：每晚 650 元</p></section>
+```
+
+`build` 是 `tsc -b`，按 `tsconfig.json` 里的 `references` 先后编译各个包。`lint` 是 `eslint .`，方向规则写在这里：
+
+```js file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/lab/eslint.config.js" lines="3-27"
+```
+
+`no-restricted-imports` 是 ESLint 自带的规则，按导入路径匹配，命中就报错。第一条拦深层导入，第二条拦跨包相对路径，第三条拦反方向。
+
+**这些 pnpm 命令只在实验目录里跑。** `pnpm run` 和 `pnpm exec` 发现依赖没装齐时会先自动安装，可能联网，也可能换掉 `node_modules`。在课程仓库里误跑，会动到课程的依赖。所以这里跑脚本用 `node --run`，它只执行命令，不检查也不安装依赖。
+
+现在动手破坏它。`change.mjs` 每次改坏一处，`reset` 还原。它改 `package.json` 时顺手把锁文件也改好了。在真实项目里，你改完依赖声明直接运行 `pnpm install`，它会解析版本，再自己更新锁文件。先试一个**不成环的反向依赖**：组件库开始认识「运行」。
+
+```js file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/lab/change.mjs" region="reverse"
+```
+
+```bash
+node change.mjs reverse
+pnpm install
+node --run build
+node --run lint
+```
+
+```text title="运行输出（节选 lint 的部分）"
+packages/ui/src/RunBadge.tsx
+  1:1  error  '@desk/projection' import is restricted from being used by a pattern. 依赖方向反了  no-restricted-imports
+```
+
+安装成功，编译也成功。对 pnpm 和 TypeScript 来说，这就是一条普通的依赖。「组件库不该认识业务」是团队的约定，只有自己写的规则知道。
+
+还原以后，再依次换成 `cycle`、`deep`、`source`、`output`、`alias` 各试一遍。`reset` 会把装好的依赖一起清掉，所以改完要再装一次：
+
+```bash
+node change.mjs reset
+node change.mjs deep
+pnpm install
+node --run build
+```
+
+```text title="运行输出（节选 build 的部分）"
+apps/workbench/src/main.tsx(5,26): error TS2307: Cannot find module '@desk/projection/dist/status.js' or its corresponding type declarations.
+```
+
+六种改法和四个工具的反应如下。「放行」表示命令成功，什么也没说：
+
+| 改法 | pnpm install | tsc -b | ESLint | Node 运行 |
+| --- | --- | --- | --- | --- |
+| `reverse` 反向，不成环 | 放行 | 放行 | **报错** | 放行 |
+| `cycle` 反向，成环 | 只警告 | **TS6202** | **报错** | 编译不出来 |
+| `deep` 包名加内部路径 | 放行 | **TS2307** | **报错** | **报错** |
+| `source` 相对路径读源码 | 放行 | 放行 | **报错** | **找不到文件** |
+| `output` 相对路径读产物 | 放行 | 放行 | **报错** | 放行 |
+| `alias` 路径别名指向内部 | 放行 | 放行 | 放行 | **找不到包** |
+
+- `cycle` 时 pnpm 只打印 `There are cyclic workspace dependencies`。在 `pnpm-workspace.yaml` 里写 `disallowWorkspaceCycles: true`，它才会让安装失败。
+- `source` 最容易上当。编译时 TypeScript 顺着项目引用找到了那个包的类型，运行时那个路径下只有 `.ts` 源码，没有 `.js`。
+- `output` 能编译能运行，也就永远没人发现。它绕过了 `package.json`，后面会看到缓存因此给出旧结果。
+
+规则也有盲区，它只看导入语句里写的那串字：
+
+- **动态导入**：`no-restricted-imports` 只管静态的 `import` 和 `export … from`，`import('@desk/ui/dist/x.js')` 它不管。需要时再加一条 `no-restricted-syntax` 匹配 `ImportExpression`。[ESLint 规则说明](https://eslint.org/docs/latest/rules/no-restricted-imports)
+- **路径别名**：`alias` 在 `tsconfig.json` 的 `paths` 里写了 `~projection/*`，指向别的包的源码。`tsc` 照着它找到了类型，ESLint 只看到 `~projection/status.js`，和哪条规则都不像。只有 Node 不认识别名，报 `ERR_MODULE_NOT_FOUND`。如果打包工具也配了同样的别名，连这个错都可能没有。别名只指向自己包里的目录，跨包一律用包名。
+
+### 还没拆成包时，规则按目录写
+
+六个功能模块先放在应用的 `src/features/` 下，没有包名，也没有 `package.json` 可查。规则改成匹配目录：文件在哪个功能模块里，就不能导入其余五个。
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/feature-rules.ts" region="rules"
+```
+
+正则开头的 `\\.\\.` 和 `@/features` 对应两种写法：相对路径，以及应用自己的别名。拿五条导入试一下，回到课程仓库的本课目录运行：
+
+```bash
+node examples/feature-rules.ts
+```
+
+```text title="运行输出"
+拦下 src/features/run/Timeline.tsx
+     import { Canvas } from '../flow/Canvas.tsx';
+拦下 src/features/run/replay/Bar.tsx
+     import { Canvas } from '@/features/flow/Canvas.tsx';
+放行 src/features/run/replay/Bar.tsx
+     import { Timeline } from '../Timeline.tsx';
+放行 src/features/run/Timeline.tsx
+     import { project } from '@desk/projection';
+放行 src/app/routes.tsx
+     import { Timeline } from '../features/run/Timeline.tsx';
+```
+
+规则按目录名匹配，所以功能模块里面的子目录不要再叫 `flow`、`run` 这些名字，否则自己导入自己也会被拦。时间线里真要显示审批表单，按 5.1 的办法由 `app` 传进去。
+
+### 入口指向产物，还是指向源码
+
+实验工作区的包把入口指向构建产物，类型和代码各一个：
+
+```json file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/lab/packages/projection/package.json"
+```
+
+`types` 要写在最前面，TypeScript 按顺序找第一个能用的条件，完整规则见 [2.3](/stage-2/2-3-modules-publishing/)。改了 `projection` 的源码以后必须重新 `tsc -b`，使用方才看得到。
+
+你正在用的这个课程仓库走的是另一条路。判题用的公共包直接把 `.ts` 源码当入口，没有构建这一步：
+
+```json file="../../../../packages/lesson-kit/package.json" lines="7-13"
+```
+
+| | 指向源码 | 指向产物 |
+| --- | --- | --- |
+| 改完要不要构建 | 不用，保存就生效 | 要，或者开着监听 |
+| 谁来编译这个包 | 每个使用方各编一遍 | 自己编一遍，大家共用 |
+| 能不能发到注册表 | 不能直接发 | 能 |
+| 能不能单独缓存 | 不能 | 能 |
+
+选哪个看谁来用。只在仓库里用、使用方都能处理 TypeScript，就指向源码，少一层麻烦。要发布、要给不经过打包的 Node 程序用，或者仓库大到重复编译很慢，就指向产物。
 
 ### 先构建依赖，再构建使用方
 
@@ -56,15 +239,25 @@ Monorepo 把多个项目放在同一仓库里。工作区告诉包管理器该�
 
 把每个包看成一个点，每条依赖看成一条边。拓扑顺序就是一份满足所有依赖先后关系的任务顺序。这里唯一需要保证的是政策先于工作台。审计可以先做，也可以后做。如果两个包在构建时互相等待，干净环境里没有能先启动的那个包，应该在执行任务前拒绝这张图。
 
+`pnpm -r run build` 和 `tsc -b` 都会自己算这个顺序，前者看 `package.json` 里的依赖，后者看 `references`。两份声明要保持一致，漏写一边就会出现「我这里能构建，CI 上不行」。
+
 ### 缓存按任务失效，依赖的变化也会传下去
 
 每次构建给包算一个任务指纹。指纹是输入内容的摘要，相同输入算出相同指纹。在本课里，输入包括：
 
 - 自己的源码、包清单，以及包内构建脚本。
-- 根清单、工作区配置、锁文件、共用构建脚本和 Node 版本。这些是课内三个任务共用的输入。
+- 根清单、工作区配置、锁文件、共用构建脚本和 Node 版本。这些是课内三个任务共用的输入。升级一个第三方依赖只会改动锁文件，不把它算进来，构建就会继续用旧版本的结果。
 - 构建依赖的指纹。政策的指纹变化，工作台的指纹也跟着变。
 
 只有任务指纹相同，且本地 `dist/index.mjs` 仍存在、内容摘要也吻合，才跳过构建。这里的「缓存」复用手头的产物。CI 如果要在一台干净机器上命中，还得能从缓存存储恢复产物。真实工程若在构建时读取环境变量、编译配置或外部生成文件，也要把它们加入输入。[Turborepo 构建缓存](https://turborepo.dev/docs/crafting-your-repository/caching)
+
+<Figure
+  name="stage-5/5-2-monorepo-boundaries/rebuild-spread"
+  alt="两张同样的依赖图。app 依赖功能模块，功能模块依赖 projection、gateway、ui，projection 和 gateway 依赖 contracts。左图只改 ui：ui、功能模块、app 重跑，projection、gateway、contracts 命中。右图改 contracts：除了 ui 命中，其余五个都重跑。"
+  caption="图 2　改哪个包，决定了多少任务要重跑。图里假设功能模块也已经拆成包"
+/>
+
+越靠下的包，改一次牵动越多。`contracts` 要小、要稳，理由就在这里。
 
 ```text title="运行输出（第 3、4 幕节选）"
 第 3 幕：换用教学样本第 3 版政策
@@ -80,19 +273,256 @@ Monorepo 把多个项目放在同一仓库里。工作区告诉包管理器该�
   住宿上限：每晚 710 元（travel/expense-policy 第 3 版）
 ```
 
-课内演示在每次启动时创建独立临时工作区，随副本保留自己的 `pnpm-lock.yaml`。安装时用离线、冻结锁文件模式。锁文件记录的是依赖怎么链接；构建缓存记录的是某次构建结果能否复用。没有外部依赖，也需要把本地包声明与链接记录配套保存，才能冻结安装。
+### 没声明的依赖，缓存看不见
+
+上面的指纹顺着 `package.json` 里的声明往下传。绕过声明去读别的包，它就不知道。`stale-cache.ts` 在临时副本里让审计包用相对路径读政策的源码，`package.json` 里什么也没写：
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/stale-cache.ts" region="cross"
+```
+
+在课目录下运行：
+
+```bash
+node examples/stale-cache.ts
+```
+
+```text title="运行输出"
+第一次构建
+  @desk/audit built，@desk/policy built，@desk/workbench built
+  workbench 产物里的金额：650
+  audit 产物里的金额：650
+政策从 650 改到 710，再构建
+  @desk/audit cached，@desk/policy built，@desk/workbench built
+  workbench 产物里的金额：710
+  audit 产物里的金额：650
+```
+
+审计显示命中，产物里还是 650。没有任何报错，两个包各说各的。补救办法不是把全仓源码塞进每个指纹，而是不让这种导入出现：用包名导入，就必须先声明依赖，声明了缓存就看得见。所以第 4 步要写的规则和第 3 步的缓存是配套的。
+
+`tsc -b` 的缓存更细一点。它还比较上游导出的类型：只改 `contracts` 里的注释，类型没变，下游就不重新编译。在实验工作区里加一行注释再看：
+
+```bash
+node node_modules/typescript/bin/tsc -b --verbose
+```
+
+```text title="运行输出（节选，去掉了时间）"
+Building project '…/packages/contracts/tsconfig.json'...
+Project 'packages/projection/tsconfig.json' is up to date with .d.ts files from its dependencies
+Project 'apps/workbench/tsconfig.json' is up to date with .d.ts files from its dependencies
+```
+
+这对类型检查是对的，对本课的通知就不行：政策从 650 改到 710，导出的类型一个字没变，产物却必须更新。缓存按什么失效，取决于任务真正读了什么。
+
+### 只跑受影响的包
+
+仓库大了以后，CI 不必每次全跑。`--filter` 按依赖图选包，三个点写在前面表示「和依赖它的」，写在后面表示「和它依赖的」：
+
+```bash
+pnpm --filter "...@desk/projection" ls --depth -1
+```
+
+```text title="运行输出（去掉了路径）"
+@desk/projection@1.0.0 (PRIVATE)
+
+@desk/workbench@1.0.0 (PRIVATE)
+```
+
+换成 `--filter "...[origin/main]"`，就是「和主分支相比改动过的包，以及依赖它们的」。CI 里常写成 `pnpm --filter "...[origin/main]" run test`。它需要远端分支和测试脚本，实验目录里都没有，这里只给写法。[pnpm 过滤语法](https://pnpm.io/filtering)
+
+CI 每次在干净机器上跑，本地的 `dist` 都不在。远端缓存把「指纹 → 产物」存到一台服务器上，别的机器算出同样的指纹就直接下载。Turborepo 和 Nx 都提供这个能力，本课没有搭。用之前先确认两件事：指纹有没有漏掉输入，产物里有没有写进密钥。漏了输入，一台机器上的错误结果会发给所有人。
+
+CI 安装依赖要加 `--frozen-lockfile`，意思是只照锁文件装，不许改它（pnpm 在 CI 环境里默认就这样）。改了 `package.json` 却忘了提交锁文件，会停在安装这一步：
+
+```text title="给 ui 加了依赖，没提交锁文件（节选）"
+Error: ERR_PNPM_OUTDATED_LOCKFILE
+
+  × installing dependencies
+  ╰─▶ Cannot install with "frozen-lockfile" because pnpm-lock.yaml is not up to date with package.json.
+……
+      * in importers["packages/ui"]:
+      * 1 dependency was added: @desk/contracts@workspace:^
+```
+
+在本机运行 `pnpm install`，把更新后的 `pnpm-lock.yaml` 和 `package.json` 一起提交。不要在 CI 里去掉这个参数，那样每次装到的版本可能都不一样。
+
+### 两份 React 是怎么来的
+
+`ui` 用了 `useState`，它需要一份 React。`package.json` 有两种写法，差别很大：
+
+- 写进 `dependencies`：我自己要一份，版本我说了算。
+- 写进 `peerDependencies`：由使用方提供，我只说能接受哪些版本。开发自己时另在 `devDependencies` 里写一份。
+
+组件库要用第二种。先看第一种会怎样。`react` 这个改法把 `react` 写进 `ui` 的 `dependencies`，版本还比工作台低一点；它要下载另一个版本的 React。想离线做这一步，得先让缓存里有这个版本：
+
+```js file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/lab/change.mjs" region="react-copy"
+```
+
+```bash
+node change.mjs reset
+node change.mjs react
+pnpm install
+node --run build
+node --run start
+```
+
+```text title="运行输出（节选）"
+Invalid hook call. Hooks can only be called inside of the body of a function component. This could happen for one of the following reasons:
+……
+TypeError: Cannot read properties of null (reading 'useState')
+```
+
+安装和编译都成功，类型也对得上。运行时才报一句和真正原因不沾边的错。
+
+<Figure
+  name="stage-5/5-2-monorepo-boundaries/two-reacts"
+  alt="react-dom 在渲染前，把 Hook 的实现写进工作台那份 react。接着它调用组件库的 Disclosure 组件。组件里的 useState 来自组件库自己的那份 react，那一份的当前实现还是 null，于是报错。"
+  caption="图 3　两份 React 时，useState 找错了地方"
+/>
+
+`useState` 本身没有逻辑，它去读 React 包里的一个变量，拿到「当前渲染器给的实现」再调用。渲染器只往自己加载的那份 React 里写。
+
+pnpm 能直接告诉你有几个版本、谁带进来的：
+
+```bash
+pnpm why -r react
+```
+
+```text title="运行输出"
+react@19.2.8
+└── @desk/ui@1.0.0 (dependencies)
+
+react@19.3.1
+├── @desk/workbench@1.0.0 (dependencies)
+└─┬ react-dom@19.3.1
+  └── @desk/workbench@1.0.0 (dependencies)
+
+Found 2 versions of react
+```
+
+把版本改成一样就没事了吗？这次换 `linked`：组件库放在工作区外面，自己安装过一遍，再用 `link:` 接回来。本地联调另一个仓库的组件库时常这么做。两边都是同一个版本：
+
+```bash
+node change.mjs reset
+node change.mjs linked
+pnpm --dir outside/ui install
+pnpm install
+node --run build
+node --run start
+node find-react.mjs
+```
+
+```text title="运行输出（节选 start 和 find-react 的部分）"
+TypeError: Cannot read properties of null (reading 'useState')
+……
+工作台、react-dom → node_modules/.pnpm/react@19.3.1/node_modules/react/package.json
+组件库 → outside/ui/node_modules/.pnpm/react@19.3.1/node_modules/react/package.json
+有 2 份 React
+```
+
+这时 `pnpm why -r react` 会说 `Found 1 version of react`，它数的是版本，不是份数。Node 按文件的真实路径认模块，路径不同就是两个模块，各有各的变量。`find-react.mjs` 比的就是真实路径：
+
+```js file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/lab/find-react.mjs" region="find"
+```
+
+查到以后这样修：
+
+1. 组件库把 React 移到 `peerDependencies`，版本范围写宽，例如 `^19.0.0`。
+2. 联调外部仓库时，别直接链接带着 `node_modules` 的目录。先打包再装，或者在打包工具里设置 `resolve.dedupe: ['react', 'react-dom']`（[Vite 文档](https://vite.dev/config/shared-options.html#resolve-dedupe)）。
+3. 范围写窄了，安装不会失败，要主动查。`node change.mjs peer` 把范围改成 `^18.0.0`，再运行 `pnpm peers check`：
+
+```text title="运行输出（节选）"
+✕ unmet peer react
+  Installed: 19.3.1
+  Wanted:
+    ^18.0.0:
+      @desk/ui@1.0.0
+```
+
+### 没声明却能用的依赖
+
+npm 会把所有包摊平在一个 `node_modules` 里，没声明的包也能导入，这叫**幽灵依赖**。哪天真正需要它的包把它删了，你的代码就断了。pnpm 只把声明过的包链接进来，但有一个例外：
+
+```bash
+node change.mjs reset
+pnpm install
+node ghost.mjs
+```
+
+```text title="运行输出"
+packages/ui 导入 eslint（写在工作区根目录）：找得到
+apps/workbench 导入 scheduler（react-dom 依赖它）：MODULE_NOT_FOUND
+packages/projection 导入 react（只有别的包声明了它）：MODULE_NOT_FOUND
+```
+
+Node 会一级一级往上找 `node_modules`，工作区根目录装的东西对所有包都可见。根目录因此只放工具，不放运行时要用的库。
+
+另一种混乱是同一个库在各包里写了不同的版本。`pnpm-workspace.yaml` 里的 `catalog` 把版本集中到一处，各包写 `"react": "catalog:"`，升级时只改一行：
+
+```yaml file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/lab/pnpm-workspace.yaml" lines="1-13"
+```
+
+### 版本号和变更记录
+
+仓库里互相依赖用 `workspace:`，发布到注册表以后外面的人没有工作区，pnpm 打包时会把它换成真实版本。`contracts` 现在是 1.2.0，三种写法打包后分别变成：
+
+| 仓库里写 | 打包后 | 含义 |
+| --- | --- | --- |
+| `workspace:^` | `^1.2.0` | 接受不破坏兼容的升级 |
+| `workspace:~` | `~1.2.0` | 只接受修补 |
+| `workspace:*` | `1.2.0` | 只要这一版 |
+
+在 `packages/projection` 里运行 `pnpm pack`，解开压缩包看 `package.json`，就能看到第一行的结果。练习里的三个包不发布，用 `*` 最直接。
+
+改了公开入口就要写清楚对使用方的影响，趁还记得的时候写。删字段、改含义是大版本，加一个可选字段是小版本，修错误是修补版本。pnpm 自带一条命令，把这句话存成文件，跟代码一起提交：
+
+```bash
+pnpm change @desk/contracts --bump minor --summary "事件多一个 occurredAt 字段"
+```
+
+```text title=".changeset/ 下新文件的内容"
+---
+"@desk/contracts": minor
+---
+
+事件多一个 occurredAt 字段
+```
+
+发版时由 `pnpm version -r` 汇总这些文件：升版本号，写进 `CHANGELOG.md`，删掉用过的变更文件，再在 `.changeset/ledger.yaml` 里记一笔。提交和发布要自己做。
+
+```bash
+pnpm version -r
+```
+
+```text title="运行输出"
+Versions applied:
+@desk/contracts: 1.2.0 → 1.3.0
+```
+
+实验工作区的包都写了 `"private": true`，所以直接升。要发布的包第一次执行时，版本号可能不动：
+
+| 包 | 版本号怎么变 |
+| --- | --- |
+| `private: true` | 不发布，变更总是叠加上去：1.2.0 → 1.3.0 |
+| 要发布，注册表里已有 1.2.0 | 1.2.0 → 1.3.0 |
+| 要发布，注册表里还没有 1.2.0 | 算首次发布，就用清单里的 1.2.0，之后的变更才升版本 |
+
+为了分清后两种，这条命令会去注册表查每个要发布的包。设了 `offline: true` 它也照样联网，断网时直接报错。先加 `--dry-run` 看计划，不改文件。规则见 [pnpm 的版本管理](https://pnpm.io/versioning)。
+
+只在仓库内部用的包，不想要版本记录就不用写变更文件，靠提交记录就够。
+
+做完实验，临时目录可以直接删掉。
 
 ## 动手写
 
 <Command title="开始练习" command="pnpm lesson start 5.2" />
 
-三包工程和单包构建脚本已备好。本节只改 `workspace/5.2/src/` 下的四个 TypeScript 文件。每一步都从仓库根目录运行 `pnpm lesson test 5.2`。起始代码能构建这份工程，但仅满足 **1 条**要求。
+三包工程和单包构建脚本已备好。前三步改 `workspace/5.2/src/` 下的四个 TypeScript 文件，第 4 步写 `workspace/5.2/eslint.boundaries.mjs`。每一步都从仓库根目录运行 `pnpm lesson test 5.2`。起始代码能构建这份工程，但仅满足 **1 条**要求。
 
 ### 第 1 步：把依赖放到包前面
 
 在 `workspace/5.2/src/plan.ts` 里替换整个 `planBuild`。传入的 `graph` 记录「包名 → 它使用的包名列表」。递归沿依赖走，某个包的依赖都安排好后，才把这个包加入 `done`。
 
-`pending` 保存当前还没走完的链。如果从链上的某个包一路走回它自己，就是一个环。不同分支共享同一个依赖时，第一次走完它就已经在 `done` 里，第二条分支会直接复用这个结果。这里利用 `Set` 保留插入顺序，返回时依赖已经排在使用方前面。
+`pending` 保存当前还没走完的链。如果从链上的某个包一路走回它自己，就是一个环。只用一个集合分不清「正在走」和「已走完」，会漏报环，或把共享的依赖当成环。不同分支共享同一个依赖时，第一次走完它就已经在 `done` 里，第二条分支会直接复用这个结果。这里利用 `Set` 保留插入顺序，返回时依赖已经排在使用方前面。
 
 ```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/steps/step1/src/plan.ts" region="plan"
 ```
@@ -101,7 +531,12 @@ Monorepo 把多个项目放在同一仓库里。工作区告诉包管理器该�
 
 ### 第 2 步：禁止政策反向依赖工作台
 
-在 `workspace/5.2/src/workspace.ts` 里替换整个 `assertBoundaries`。当前工程唯一允许的边是「工作台 → 政策」，并要求用 `workspace:*`。先检查允许的包名，再检查清单里声明的版本范围。构建入口已经在排任务前调用它。
+打开 `workspace/5.2/src/workspace.ts`。起始代码只读 `dependencies` 一个字段。有人把反向依赖写进 `devDependencies`，后面的检查就看不到它，而 pnpm 对四种字段一视同仁，都会建立链接。先替换 `internalDependencies`，把四个字段合在一起，只留工作区内部的包：
+
+```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/steps/step2/src/workspace.ts" region="dependencies"
+```
+
+再替换整个 `assertBoundaries`。当前工程唯一允许的边是「工作台 → 政策」，并要求用 `workspace:*`。先检查允许的包名，再检查清单里声明的版本范围。构建入口已经在排任务前调用它。
 
 ```ts file="../../../../lessons/stage-5/5-2-monorepo-boundaries/examples/steps/step2/src/workspace.ts" region="boundary"
 ```
@@ -127,23 +562,51 @@ Monorepo 把多个项目放在同一仓库里。工作区告诉包管理器该�
 
 改完运行判题，应满足 **9 条**。运行 `pnpm lesson demo 5.2 --mine`，确认第二幕全命中、第三幕只重建政策和工作台、第四幕只重建审计。
 
+### 第 4 步：让 ESLint 看住源码里的导入
+
+`assertBoundaries` 只看 `package.json`。源码里写 `../../policy/src/index.mjs`，它不知道，缓存也不知道。这一步自己写，没有现成代码可抄。
+
+打开 `workspace/5.2/eslint.boundaries.mjs`，默认导出一个 ESLint 配置数组。要求：
+
+- `policy` 和 `audit` 不能导入任何别的包，`workbench` 只能导入 `@desk/policy`。
+- 谁都不能深层导入，不管文件叫什么、目录多深，例如 `@desk/policy/src/index.mjs`、`@desk/policy/dist/rules/hotel.mjs`。
+- 谁都不能用相对路径读别的包，例如 `../../policy/src/index.mjs`、`../policy/src/index.mjs`。
+- 包内的相对导入、Node 内置模块照常能用。
+- 用错误级别，警告不会让命令失败。
+
+文件在 `packages/<包名>/` 下，源码在 `src/`，构建脚本 `build.mjs` 在包的根目录，两处都要管到。语法照「四道检查」里的 `eslint.config.js`，包名和允许的方向换成这里的。
+
+改完运行判题，应满足 **11 条**。判题拿一组导入语句逐条交给你的配置，说明里会写是哪个文件里的哪一句判错了。这个文件特意不叫 `eslint.config.mjs`，免得被课程仓库自己的 ESLint 当成配置读进去。
+
+<details>
+<summary>写完再看：一种写法</summary>
+
+```js file="../../../../lessons/stage-5/5-2-monorepo-boundaries/solution/eslint.boundaries.mjs"
+```
+
+</details>
+
 ## 常见错误
 
 ### 目录改名后，首次构建找不到政策入口
 
 任务顺序来自目录扫描顺序。名字靠前的工作台先运行，导入政策包时产物还不存在。把目录顺序换成清单依赖图的拓扑顺序。
 
-### 单独给构建计划传入循环依赖图，递归直到报错
+### 政策包在 devDependencies 里引用工作台，检查没有拦住
 
-沿边递归时没有区分「正在遍历这条链」和「已经安排好」。只用一个集合很容易漏报环，或把共享依赖认成环。用 `pending` 识别回边，用 `done` 复用已经安排的任务。完整的三包构建入口会更早拒绝政策反向依赖工作台。
-
-### 政策包开始引用工作台内部文案
-
-只检查两个名字都在工作区，没检查谁可以依赖谁。对照允许方向拒绝这条边。通知文案由工作台持有，政策包只需要提供生成文案所需的数据。
+边界检查只读了 `dependencies`。pnpm 会把四种字段里的包都链接进来，代码照样能导入。检查要合并 `dependencies`、`devDependencies`、`peerDependencies`、`optionalDependencies`。通知文案由工作台持有，政策包只需要提供生成文案所需的数据。
 
 ### 政策已改到 710 元，通知还是 650 元
 
 工作台只用自己的源码算指纹，没看到政策在构建时换了。让工作台的指纹纳入政策的本轮指纹。把全仓所有包的源码塞进每个指纹也能更新通知，但只改审计标签时会无端重建政策和工作台。
+
+### 只升级了依赖，构建却全部命中
+
+升级第三方库只改动 `pnpm-lock.yaml`，每个包的源码都没变。指纹里没有锁文件，构建就跳过了，线上跑的还是旧版本。把锁文件、根清单、工作区配置和 Node 版本都算进去。
+
+### 加了一条 ESLint 规则，原来的深层导入不报了
+
+两段配置都命中同一个文件，又都写了 `no-restricted-imports`。扁平配置里，后写的那条整条替换先写的，不会合并。前面禁深层导入的规则就没了，而且没有任何提示。同一个文件要用的模式写在同一条规则里。
 
 ### 清理或手动修改产物后仍显示命中
 
@@ -199,18 +662,36 @@ Monorepo 把多个项目放在同一仓库里。工作区告诉包管理器该�
   explanation="done 存放已经完成排序的包。只有访问一个还在 pending 中的包，才表示沿当前依赖链走回了它自己。"
 />
 
+<Quiz
+  type="single"
+  question="组件库用了 useState。工作台和它的 React 都是同一个版本号，运行时仍然报 Invalid hook call。先查什么？"
+  options={['useState 有没有写在条件语句里面', '工作台有没有漏掉 StrictMode', '两边加载的 React 是不是同一个真实路径', '锁文件里 React 的版本号是不是最新']}
+  answer={3}
+  explanation="版本号相同也可能是磁盘上的两份，Node 按真实路径区分模块。用 link: 接入自己装过依赖的目录时最常见。写在条件里报的是另一种错，和多一份 React 无关。"
+/>
+
+<Quiz
+  type="single"
+  question="有人给 ui 包声明了对 projection 的依赖，没有成环，安装和类型检查都通过。哪个工具能拦住它？"
+  options={['pnpm，因为它检查循环依赖', 'ESLint 里写明方向的规则', 'TypeScript 的项目引用', 'Node 的 exports 字段']}
+  answer={2}
+  explanation="对其他三个工具来说这是一条合法的依赖。「组件库不认识业务」是团队的约定，只有把它写成规则的地方才知道。"
+/>
+
 ## 练习
 
-判题检查 9 条要求：
+判题检查 11 条要求：
 
 - 把每个依赖排在使用它的包前，独立包也只安排一次
 - 依赖成环时拒绝生成构建计划
 - 空产物时能从公开入口读到第 2 版通知，按包名深层导入失败
 - 拒绝政策包反向依赖工作台，允许工作台依赖政策包
-- 内部依赖必须声明 workspace:*，构建前拒绝未允许的依赖方向
+- 四种依赖字段里的内部依赖都要写 workspace:*，构建前拒绝未允许的依赖方向
 - 输入和产物未变时跳过三个包，共用构建脚本更新时重建三个包
-- 只改政策版本和金额时，重建政策包与工作台，通知读到 710 元
-- 只改审计源码时，仅重建审计，工作台继续复用原通知
+- 只改政策时重建政策包与工作台，只改审计时仅重建审计
+- 锁文件、包清单和 Node 版本变化时，重建受影响的包
+- ESLint 拒绝反方向的导入，工作台导入政策的公开入口不受影响
+- ESLint 拒绝深层导入和跨包相对路径，包内相对导入不受影响
 - 产物缺失或内容被修改时重新执行对应的构建
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.2" />
@@ -219,29 +700,22 @@ Monorepo 把多个项目放在同一仓库里。工作区告诉包管理器该�
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.2" />
 
-想单独试包管理器的链接和包入口，可以从仓库根目录运行下面这组命令。第一行创建一个独立目录，随后只在副本里安装和构建。主仓库的 `workspace/5.2` 只放练习代码。
+选做。在实验工作区里加一个 `packages/gateway`，只允许它依赖 `contracts`。要改四处：`package.json`、`tsconfig.json` 的 `references`、`eslint.config.js`、使用方的依赖声明。漏掉任何一处，看看是哪个工具告诉你的。
 
-```bash
-desk_copy="$(mktemp -d)"
-cp -R lessons/stage-5/5-2-monorepo-boundaries/examples/workbench/. "$desk_copy/"
-(
-  cd "$desk_copy" &&
-    pnpm install --offline --frozen-lockfile --ignore-scripts &&
-    (cd packages/policy && node --run build) &&
-    (cd packages/workbench && node --run build &&
-      node --input-type=module -e "import { notice } from '@desk/workbench'; console.log(notice);")
-)
-```
+选做。拿你自己的项目，用 `git log --stat` 挑最近十次改动，替换 `change-cost.ts` 里的清单。看看现在的目录划分，一次改动平均要动几个地方。
 
 ## 小结
 
-- 工作区链接把包名指向本地包，`exports` 为包名导入划定公开入口。
-- 依赖方向由包的职责决定。构建顺序先满足被依赖包，再执行使用方。
-- 用包自身的输入和依赖指纹决定失效范围。跳过构建前还要验证产物可以复用。
+- 一起改、一起发布的代码放一个包。公共类型跟着它描述的东西走，不单独建类型包。
+- 四道检查各管一段：安装看声明，编译看类型和引用，ESLint 看方向和路径，运行看入口。方向只有自己写的规则管得住。
+- 构建先做被依赖的包。指纹包含自身输入、公共输入和依赖的指纹，跳过前还要核对产物。
+- 组件库把 React 写进 `peerDependencies`。怀疑有两份时，比真实路径，不只比版本号。
 
 ## 延伸阅读
 
 - [pnpm 工作区与 workspace 协议](https://pnpm.io/workspaces#workspace-protocol-workspace)
-- [pnpm install 的离线与冻结锁文件选项](https://pnpm.io/cli/install)
+- [pnpm 的 catalog](https://pnpm.io/catalogs)　在一处写版本号。
+- [TypeScript 项目引用](https://www.typescriptlang.org/docs/handbook/project-references.html)　`composite`、`references` 和 `tsc -b`。
+- [React：Invalid Hook Call](https://react.dev/warnings/invalid-hook-call-warning)　三种原因和排查办法。
 - [Node.js 的包入口与导出规则](https://nodejs.org/docs/latest-v24.x/api/packages.html#package-entry-points)
 - [Turborepo 的任务输入与产物缓存](https://turborepo.dev/docs/crafting-your-repository/caching)

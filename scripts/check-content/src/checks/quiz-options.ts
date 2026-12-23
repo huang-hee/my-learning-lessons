@@ -1,4 +1,8 @@
 import { readFileSync } from 'node:fs';
+import {
+  normalizeQuiz,
+  type QuizInput,
+} from '../../../../site/theme/components/lesson/lesson-utils.ts';
 import { DOCS_DIR, listTexts } from '../lesson-files.ts';
 import { attributeValue, childrenOf, componentsInScript, isJsx, parseMdx } from '../mdx.ts';
 import type { CheckIssue, CheckOutcome, ContentCheck } from '../types.ts';
@@ -16,6 +20,7 @@ export interface ParsedQuiz {
   /** 页面上显示的题号：自测组内从 1 编号，组外的题接着组外编号 */
   number: number;
   inSelfCheck: boolean;
+  /** 课文里写的题型，没写时是 single；写成数字或数组时是它的 JSON 文本 */
   type: string;
   options: string[] | undefined;
   /** 正确选项的序号，从 1 开始 */
@@ -54,7 +59,10 @@ export function parseQuizzes(source: string): ParsedQuiz[] {
         line: node.position?.start?.line ?? 0,
         number: typeof explicitNumber === 'number' ? explicitNumber : number,
         inSelfCheck: group !== undefined,
-        type: typeof type === 'string' ? type : 'single',
+        type:
+          type === undefined || typeof type === 'string'
+            ? (type ?? 'single')
+            : JSON.stringify(type),
         options:
           Array.isArray(options) && options.every((item) => typeof item === 'string')
             ? options
@@ -129,6 +137,39 @@ function label(quiz: ParsedQuiz): string {
   return `${quiz.inSelfCheck ? '自测组' : ''}第 ${quiz.number} 题（第 ${quiz.line} 行）`;
 }
 
+/** 课文 frontmatter 里的课号，读不出时返回 undefined */
+function lessonIdOf(source: string): string | undefined {
+  const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source)?.[1] ?? '';
+  return /^lesson:\s*['"]?([\w.]+)/m.exec(frontmatter)?.[1];
+}
+
+/** 组件拒绝这种写法时返回它抛出的原因 */
+function rejection(input: QuizInput): string[] {
+  try {
+    normalizeQuiz(input);
+    return [];
+  } catch (error) {
+    return [(error as Error).message];
+  }
+}
+
+function outOfRangeAnswers(options: string[], answer: number[]): number[] {
+  return answer.filter((value) => !Number.isInteger(value) || value < 1 || value > options.length);
+}
+
+/**
+ * 会让 Quiz 组件抛错的写法。规则以组件的 normalizeQuiz 为准，这里不另记一份。
+ * 它一次只报第一个错，所以题型和选项分开试，其余属性填合格的值；两样都合格再连同答案一起试。
+ */
+function componentErrors({ type, options, answer }: ParsedQuiz): string[] {
+  const errors = rejection({ type, options: ['甲', '乙'], answer: 1 });
+  if (options) errors.push(...rejection({ type: 'single', options, answer: 1 }));
+  if (errors.length > 0 || !options || !answer) return errors;
+  // 序号超出范围由 findQuizProblems 逐个列出，不重复报
+  if (outOfRangeAnswers(options, answer).length > 0) return [];
+  return rejection({ type, options, answer });
+}
+
 /** 单选题里正确项是唯一最长一项 */
 export function correctIsUniqueLongest(quiz: ParsedQuiz): boolean {
   const { options, answer } = quiz;
@@ -155,12 +196,19 @@ export function findQuizProblems(file: string, source: string): CheckIssue[] {
     message: 'Quiz 要直接写成标签，不能写在 {…} 表达式或 export 里：检查读不出它的选项和答案',
   }));
 
+  const lessonId = lessonIdOf(source);
   for (const quiz of quizzes) {
     const location = `${file}:${quiz.line}`;
     if (quiz.unreadable.length > 0) {
       issues.push({
         location,
         message: `${label(quiz)}的 ${quiz.unreadable.join('、')} 要写成字面量（字符串、数字或它们的数组），检查读不出来`,
+      });
+    }
+    for (const error of componentErrors(quiz)) {
+      issues.push({
+        location,
+        message: `${lessonId === undefined ? '' : `${lessonId} 课`}${label(quiz)}写错，打开这一页会报错。${error}`,
       });
     }
     const { options, answer } = quiz;
@@ -186,9 +234,7 @@ export function findQuizProblems(file: string, source: string): CheckIssue[] {
         issues.push({ location, message: `${label(quiz)}缺少 answer 或写法不对` });
       }
     } else if (options) {
-      const outOfRange = answer.filter(
-        (value) => !Number.isInteger(value) || value < 1 || value > options.length,
-      );
+      const outOfRange = outOfRangeAnswers(options, answer);
       if (outOfRange.length > 0) {
         issues.push({
           location,
@@ -241,9 +287,9 @@ export function findQuizProblems(file: string, source: string): CheckIssue[] {
   return issues;
 }
 
-/** 自测题选项：全部课文里的 Quiz（含 SelfCheck 里的） */
+/** 自测题的写法和选项：全部课文里的 Quiz（含 SelfCheck 里的） */
 export const quizOptionsCheck: ContentCheck = {
-  name: '自测题选项',
+  name: '自测题写法和选项',
   run({ repoRoot }): CheckOutcome {
     const texts = listTexts(repoRoot) ?? [];
     if (texts.length === 0) return { nothingToCheck: `${DOCS_DIR} 下还没有课文` };

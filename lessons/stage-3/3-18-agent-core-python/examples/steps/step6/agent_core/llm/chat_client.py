@@ -8,8 +8,11 @@ from typing import Literal, NotRequired, TypedDict
 import httpx
 
 from agent_core.config import LlmConfig
-from agent_core.llm.accumulator import ModelReply, ReplyAccumulator
-from agent_core.llm.sse import read_sse_data
+from agent_core.llm.accumulator import ModelReply, ReplyAccumulator, repair_surrogates
+from agent_core.llm.sse import EventTooLargeError, read_sse_data
+
+MAX_REPLY_BYTES = 4 * 1024 * 1024
+"""一次回复的文字和工具参数合计的上限，避免异常的模型服务占满内存。"""
 
 
 class FunctionCall(TypedDict):
@@ -98,9 +101,17 @@ class ChatClient:
                 connected = True
                 if not response.is_success:
                     raise ModelError("llm_error", f"模型服务返回 {response.status_code}")
+                # 200 但返回网页或 JSON：多半是地址填错，或中间的网关返回了错误页
+                content_type = response.headers.get("content-type", "")
+                if content_type.partition(";")[0].strip().lower() != "text/event-stream":
+                    raise ModelError(
+                        "llm_error", f"模型服务返回的不是事件流：{content_type or '没有类型'}"
+                    )
                 async with aclosing(read_reply(response)) as parts:
                     async for part in parts:
                         yield part
+        except EventTooLargeError as error:
+            raise ModelError("llm_error", str(error)) from error
         except httpx.HTTPError as error:
             # 连上之前出错是模型服务不可用，连上之后出错是流被中途切断
             if not connected:
@@ -122,20 +133,35 @@ async def read_reply(response: httpx.Response) -> AsyncGenerator[ReplyPart, None
     async with aclosing(read_sse_data(response.aiter_bytes())) as datas:
         async for data in datas:
             if data == "[DONE]":
+                if rest := accumulator.finish():
+                    yield TextDelta(rest)
                 yield accumulator.result()
                 return
             text = accumulator.add(parse_chunk(data))
+            if accumulator.size > MAX_REPLY_BYTES:
+                raise ModelError("llm_error", "模型的回复过大")
             if text != "":
                 yield TextDelta(text)
     # 流正常结束却没有收到 [DONE]：回复可能不完整，不能当作成功
     raise ModelError("llm_stream_interrupted", "模型的流在 [DONE] 之前结束")
 
 
-def parse_chunk(data: str) -> object:
+def parse_chunk(data: str) -> dict[str, object]:
     try:
-        return json.loads(data)
-    except ValueError as error:
+        chunk = json.loads(data)
+    except (ValueError, RecursionError) as error:
         raise ModelError("llm_error", "模型返回的分片不是合法 JSON") from error
+    if not isinstance(chunk, dict):
+        raise ModelError("llm_error", "模型返回的分片不是 JSON 对象")
+    # 已经开始输出之后才出错时，状态码早就发出去了，错误只能放在流里
+    failure = chunk.get("error")
+    if isinstance(failure, dict):
+        message = failure.get("message")
+        reason = repair_surrogates(message) if isinstance(message, str) else "没有说明"
+        raise ModelError("llm_error", f"模型在输出途中报错：{reason}")
+    if not isinstance(chunk.get("choices"), list | None):
+        raise ModelError("llm_error", "模型返回的分片里 choices 不是数组")
+    return chunk
 
 
 def retry_after_of(response: httpx.Response) -> dict[str, object] | None:

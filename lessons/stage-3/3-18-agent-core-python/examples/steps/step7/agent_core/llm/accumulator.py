@@ -14,6 +14,8 @@ class ModelToolCall:
 class ModelReply:
     content: str
     tool_calls: list[ModelToolCall] = field(default_factory=list)
+    truncated: bool = False
+    """因为长度上限停下：文字是完整收到的，但模型没有写完。"""
 
 
 # region 拼接分片
@@ -27,12 +29,18 @@ class ReplyAccumulator:
     def __init__(self) -> None:
         self._content = TextJoiner()
         self._tool_calls: dict[int, ModelToolCall] = {}
+        self._truncated = False
+        self.size = 0
+        """已收到的文字和工具参数合计的字节数。"""
 
     def add(self, chunk: object) -> str:
         """处理一个分片，返回其中新增的文字（没有文字时为空字符串）。"""
-        # choices 为空的分片（如最后的用量分片）不是错误，直接跳过
-        delta = first_delta(chunk)
-        if delta is None:
+        # choices 缺失或为空的分片（如最后的用量分片）不是错误，直接跳过
+        choice = first_choice(chunk)
+        if choice.get("finish_reason") == "length":
+            self._truncated = True
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
             return ""
 
         parts = delta.get("tool_calls")
@@ -48,27 +56,33 @@ class ReplyAccumulator:
             if isinstance(fn.get("name"), str) and fn["name"]:
                 call.name = repair_surrogates(fn["name"])
             if isinstance(fn.get("arguments"), str):
-                call.arguments += repair_surrogates(fn["arguments"])
+                arguments = repair_surrogates(fn["arguments"])
+                call.arguments += arguments
+                self.size += len(arguments.encode())
 
         content = delta.get("content")
-        return self._content.add(content) if isinstance(content, str) else ""
+        text = self._content.add(content) if isinstance(content, str) else ""
+        self.size += len(text.encode())
+        return text
+
+    def finish(self) -> str:
+        """流结束时调用一次，返回最后补上的文字：末尾留着的半个表情等不到另一半了。"""
+        return self._content.finish()
 
     def result(self) -> ModelReply:
+        self.finish()
         calls = [self._tool_calls[index] for index in sorted(self._tool_calls)]
-        return ModelReply(content=self._content.finish(), tool_calls=calls)
+        return ModelReply(self._content.text(), calls, self._truncated)
 
 
 # endregion 拼接分片
 
 
-def first_delta(chunk: object) -> dict[str, object] | None:
-    if not isinstance(chunk, dict):
-        return None
-    choices = chunk.get("choices")
+def first_choice(chunk: object) -> dict[str, object]:
+    choices = chunk.get("choices") if isinstance(chunk, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return None
-    delta = choices[0].get("delta")
-    return delta if isinstance(delta, dict) else None
+        return {}
+    return choices[0]
 
 
 class TextJoiner:
@@ -94,9 +108,11 @@ class TextJoiner:
         return text
 
     def finish(self) -> str:
-        if self._pending:
-            self._parts.append(repair_surrogates(self._pending))
-            self._pending = ""
+        rest, self._pending = repair_surrogates(self._pending), ""
+        self._parts.append(rest)
+        return rest
+
+    def text(self) -> str:
         return "".join(self._parts)
 
 

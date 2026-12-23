@@ -1,64 +1,16 @@
-use crate::{MAX_KEY_BYTES, PolicyError, lookup_raw};
-use std::ffi::{CStr, c_char, c_uint, c_void};
-use std::panic::catch_unwind;
+use crate::napi::*;
+use crate::{MAX_KEY_BYTES, PolicyError, catch, lookup_raw};
+use std::ffi::{CStr, c_void};
+use std::panic::UnwindSafe;
 use std::ptr::null_mut;
 
-type Env = *mut c_void;
-type Value = *mut c_void;
-type CallbackInfo = *mut c_void;
-type Callback = unsafe extern "C" fn(Env, CallbackInfo) -> Value;
-type Status = c_uint;
-
-const OK: Status = 0;
-const INVALID_ARG: Status = 1;
-const PENDING_EXCEPTION: Status = 10;
-const UINT8_ARRAY: c_uint = 1;
-
-// 对应 Node 安装目录 include/node/js_native_api{,_types}.h 的声明。
-unsafe extern "C" {
-    fn napi_get_cb_info(
-        env: Env,
-        info: CallbackInfo,
-        argc: *mut usize,
-        argv: *mut Value,
-        this_arg: *mut Value,
-        data: *mut *mut c_void,
-    ) -> Status;
-    fn napi_get_typedarray_info(
-        env: Env,
-        view: Value,
-        kind: *mut c_uint,
-        length: *mut usize,
-        data: *mut *mut c_void,
-        arraybuffer: *mut Value,
-        offset: *mut usize,
-    ) -> Status;
-    fn napi_is_arraybuffer(env: Env, value: Value, result: *mut bool) -> Status;
-    fn napi_get_element(env: Env, value: Value, index: u32, out: *mut Value) -> Status;
-    fn napi_get_value_uint32(env: Env, value: Value, out: *mut u32) -> Status;
-    fn napi_create_uint32(env: Env, value: u32, out: *mut Value) -> Status;
-    fn napi_throw_error(env: Env, code: *const c_char, message: *const c_char) -> Status;
-    fn napi_create_function(
-        env: Env,
-        name: *const c_char,
-        length: usize,
-        callback: Callback,
-        data: *mut c_void,
-        out: *mut Value,
-    ) -> Status;
-    fn napi_set_named_property(
-        env: Env,
-        object: Value,
-        name: *const c_char,
-        value: Value,
-    ) -> Status;
-}
-
+// #region errors
 enum AddonError {
     Status(Status),
     BadArgument,
     Policy(PolicyError),
     Panic,
+    Closed,
 }
 
 fn check(status: Status) -> Result<(), AddonError> {
@@ -68,7 +20,9 @@ fn check(status: Status) -> Result<(), AddonError> {
         Err(AddonError::Status(status))
     }
 }
+// #endregion errors
 
+// #region read-argument
 unsafe fn read_argument(env: Env, info: CallbackInfo) -> Result<Value, AddonError> {
     let mut argv = [null_mut(); 2];
     let mut argc = argv.len();
@@ -88,6 +42,7 @@ unsafe fn read_argument(env: Env, info: CallbackInfo) -> Result<Value, AddonErro
     }
     Ok(argv[0])
 }
+// #endregion read-argument
 
 // #region node-view
 unsafe fn view_length(env: Env, view: Value) -> Result<usize, AddonError> {
@@ -143,9 +98,10 @@ unsafe fn query_view(env: Env, view: Value) -> Result<u32, AddonError> {
 }
 // #endregion node-copy
 
-fn error_details(error: AddonError) -> (&'static CStr, &'static CStr) {
+// #region error-details
+fn error_details(error: &AddonError) -> (&'static CStr, &'static CStr) {
     match error {
-        AddonError::BadArgument => (c"ERR_POLICY_ARGUMENT", c"需要一个非共享 Uint8Array"),
+        AddonError::BadArgument => (c"ERR_POLICY_ARGUMENT", c"参数的个数或类型不对"),
         AddonError::Policy(PolicyError::TooLong) => (c"ERR_POLICY_TOO_LONG", c"制度键超过长度上限"),
         AddonError::Policy(PolicyError::InvalidUtf8) => {
             (c"ERR_POLICY_UTF8", c"制度键不是合法 UTF-8")
@@ -154,69 +110,208 @@ fn error_details(error: AddonError) -> (&'static CStr, &'static CStr) {
         AddonError::Policy(PolicyError::MissingBytes) => {
             (c"ERR_POLICY_POINTER", c"制度键没有可读字节")
         }
+        AddonError::Closed => (c"ERR_POLICY_CLOSED", c"这条制度已经关闭"),
         AddonError::Status(_) | AddonError::Panic => (c"ERR_POLICY_NATIVE", c"原生模块调用失败"),
     }
 }
+// #endregion error-details
 
-unsafe fn throw(env: Env, error: AddonError) -> Value {
+// #region respond
+/// 每个回调都从这里回到 Node：成功返回 JS 值，失败和 panic 变成 JS 异常。
+unsafe fn respond(
+    env: Env,
+    body: impl FnOnce() -> Result<Value, AddonError> + UnwindSafe,
+) -> Value {
+    let error = match catch(body) {
+        Some(Ok(value)) => return value,
+        Some(Err(error)) => error,
+        None => AddonError::Panic,
+    };
+    // Node-API 自己已经抛出过异常时，不再盖上一个新的。
     if !matches!(error, AddonError::Status(PENDING_EXCEPTION)) {
-        let (code, message) = error_details(error);
-        // SAFETY: env 来自 Node，两个 C 字符串有静态存储期且以零结尾。
+        let (code, message) = error_details(&error);
+        // SAFETY: env 来自 Node，两个 C 字符串是静态的，以 0 结尾。
         unsafe { napi_throw_error(env, code.as_ptr(), message.as_ptr()) };
     }
     null_mut()
 }
+// #endregion respond
 
-// #region node-callback
+// #region lookup-callback
 unsafe extern "C" fn lookup(env: Env, info: CallbackInfo) -> Value {
-    // SAFETY: 两个句柄由 Node 提供，只在当前同步回调内使用。
-    let result = catch_unwind(|| unsafe { query_view(env, read_argument(env, info)?) });
-    let limit = match result {
-        Ok(Ok(limit)) => limit,
-        Ok(Err(error)) => return unsafe { throw(env, error) },
-        Err(payload) => {
-            // panic 负载的析构也可能 panic。这里放弃它，避免再次展开。
-            std::mem::forget(payload);
-            return unsafe { throw(env, AddonError::Panic) };
-        }
+    let body = || {
+        // SAFETY: 两个句柄由 Node 提供，只在当前同步回调内使用。
+        let limit = unsafe { query_view(env, read_argument(env, info)?) }?;
+        let mut number = null_mut();
+        // SAFETY: env 仍有效，number 是可写的局部变量。
+        check(unsafe { napi_create_uint32(env, limit, &mut number) })?;
+        Ok(number)
     };
-    let mut number = null_mut();
-    // SAFETY: env 仍有效，out 指向可写的局部变量。
-    match check(unsafe { napi_create_uint32(env, limit, &mut number) }) {
-        Ok(()) => number,
-        Err(error) => unsafe { throw(env, error) },
-    }
+    // SAFETY: env 来自本次回调。
+    unsafe { respond(env, body) }
 }
-// #endregion node-callback
+// #endregion lookup-callback
+
+// #region open-policy
+struct OpenPolicy {
+    label: Option<String>,
+    limit: u32,
+}
+
+// 随机生成的两个数，用来认出「这个 JS 值是本模块创建的」。
+static POLICY_TAG: TypeTag = TypeTag {
+    lower: 0x9d3f_1c52_7ab8_44e1,
+    upper: 0xb06e_85d2_13f7_4c9a,
+};
+
+unsafe extern "C" fn open_policy(env: Env, info: CallbackInfo) -> Value {
+    let body = || {
+        // SAFETY: 两个句柄由 Node 提供，只在当前同步回调内使用。
+        let limit = unsafe { query_view(env, read_argument(env, info)?) }?;
+        let label = Some(format!("每晚 {limit} 元"));
+        let data = Box::into_raw(Box::new(OpenPolicy { label, limit }));
+        let mut handle = null_mut();
+        // SAFETY: data 刚由 into_raw 交出，drop_policy 按同一类型收回。
+        let created =
+            unsafe { napi_create_external(env, data.cast(), drop_policy, null_mut(), &mut handle) };
+        if let Err(error) = check(created) {
+            // SAFETY: Node 没有接手，终结器不会运行，由这里收回。
+            drop(unsafe { Box::from_raw(data) });
+            return Err(error);
+        }
+        // SAFETY: handle 刚创建成功。失败也不用收回，终结器会处理。
+        check(unsafe { napi_type_tag_object(env, handle, &POLICY_TAG) })?;
+        Ok(handle)
+    };
+    // SAFETY: env 来自本次回调。
+    unsafe { respond(env, body) }
+}
+
+/// JS 里的句柄被垃圾回收后，Node 调用一次。
+unsafe extern "C" fn drop_policy(_env: Env, data: *mut c_void, _hint: *mut c_void) {
+    // SAFETY: data 是 open_policy 交出的那个 Box，只在这里收回。
+    drop(unsafe { Box::from_raw(data.cast::<OpenPolicy>()) });
+}
+// #endregion open-policy
+
+// #region use-policy
+unsafe fn policy_data(env: Env, info: CallbackInfo) -> Result<*mut OpenPolicy, AddonError> {
+    // SAFETY: env 和 info 来自本次回调。
+    let handle = unsafe { read_argument(env, info) }?;
+    let (mut kind, mut ours) = (0, false);
+    // SAFETY: handle 来自本次回调，两个输出位置是可写的局部变量。
+    unsafe {
+        check(napi_typeof(env, handle, &mut kind))?;
+        if kind != EXTERNAL {
+            return Err(AddonError::BadArgument);
+        }
+        check(napi_check_object_type_tag(
+            env,
+            handle,
+            &POLICY_TAG,
+            &mut ours,
+        ))?;
+    }
+    if !ours {
+        return Err(AddonError::BadArgument);
+    }
+    let mut data = null_mut();
+    // SAFETY: 标记对得上，这是本模块创建的 external。
+    check(unsafe { napi_get_value_external(env, handle, &mut data) })?;
+    Ok(data.cast())
+}
+
+unsafe extern "C" fn policy_label(env: Env, info: CallbackInfo) -> Value {
+    let body = || {
+        // SAFETY: 回调期间参数里的句柄还在用，不会被回收，Box 一定活着。
+        // JS 代码在同一条线程上，这里只读，没有别的可变引用。
+        let policy = unsafe { &*policy_data(env, info)? };
+        let label = policy.label.as_deref().ok_or(AddonError::Closed)?;
+        let mut text = null_mut();
+        // SAFETY: 地址和长度来自活着的 &str。Node 会复制一份，不留指针。
+        check(unsafe {
+            napi_create_string_utf8(env, label.as_ptr().cast(), label.len(), &mut text)
+        })?;
+        Ok(text)
+    };
+    // SAFETY: env 来自本次回调。
+    unsafe { respond(env, body) }
+}
+
+unsafe extern "C" fn policy_limit(env: Env, info: CallbackInfo) -> Value {
+    let body = || {
+        // SAFETY: Box 活着的理由和 policy_label 一样，这里也只读。
+        let policy = unsafe { &*policy_data(env, info)? };
+        if policy.label.is_none() {
+            return Err(AddonError::Closed);
+        }
+        let mut number = null_mut();
+        // SAFETY: env 仍有效，number 是可写的局部变量。
+        check(unsafe { napi_create_uint32(env, policy.limit, &mut number) })?;
+        Ok(number)
+    };
+    // SAFETY: env 来自本次回调。
+    unsafe { respond(env, body) }
+}
+
+unsafe extern "C" fn close_policy(env: Env, info: CallbackInfo) -> Value {
+    let body = || {
+        // SAFETY: Box 活着的理由同上，本次回调里只有这一个引用。
+        let policy = unsafe { &mut *policy_data(env, info)? };
+        // 只放掉里面的文字。外面的 Box 仍留给终结器，避免释放两次。
+        policy.label = None;
+        Ok(null_mut())
+    };
+    // SAFETY: env 来自本次回调。
+    unsafe { respond(env, body) }
+}
+// #endregion use-policy
 
 // #region node-register
-// SAFETY: 加载器按这个约定名称查找当前动态库内唯一的 C ABI 入口。
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_register_module_v1(env: Env, exports: Value) -> Value {
-    let name = c"lookupLimit";
+unsafe fn export(
+    env: Env,
+    exports: Value,
+    name: &CStr,
+    callback: Callback,
+) -> Result<(), AddonError> {
+    let length = name.to_bytes().len();
     let mut function = null_mut();
-    // SAFETY: Node 提供有效的 env 和 exports。name、回调和输出位置符合声明。
-    let result = unsafe {
+    // SAFETY: env 和 exports 来自 Node，name 以 0 结尾，function 可写。
+    unsafe {
         check(napi_create_function(
             env,
             name.as_ptr(),
-            name.to_bytes().len(),
-            lookup,
+            length,
+            callback,
             null_mut(),
             &mut function,
+        ))?;
+        check(napi_set_named_property(
+            env,
+            exports,
+            name.as_ptr(),
+            function,
         ))
-        .and_then(|()| {
-            check(napi_set_named_property(
-                env,
-                exports,
-                name.as_ptr(),
-                function,
-            ))
-        })
-    };
-    match result {
-        Ok(()) => exports,
-        Err(error) => unsafe { throw(env, error) },
     }
 }
 // #endregion node-register
+
+// #region node-module
+// SAFETY: 这个名字由 Node 约定，本动态库里只定义这一次。
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_register_module_v1(env: Env, exports: Value) -> Value {
+    let body = || {
+        // SAFETY: env 和 exports 由 Node 提供，回调的签名符合 Callback。
+        unsafe {
+            export(env, exports, c"lookupLimit", lookup)?;
+            export(env, exports, c"openPolicy", open_policy)?;
+            export(env, exports, c"policyLabel", policy_label)?;
+            export(env, exports, c"closePolicy", close_policy)?;
+            export(env, exports, c"policyLimit", policy_limit)?;
+        }
+        Ok(exports)
+    };
+    // SAFETY: env 由 Node 提供。
+    unsafe { respond(env, body) }
+}
+// #endregion node-module

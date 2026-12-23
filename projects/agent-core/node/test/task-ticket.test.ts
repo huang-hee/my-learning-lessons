@@ -158,7 +158,7 @@ async function requestedToolNames(input: string): Promise<string[][]> {
 }
 
 function waitingCall(runId: string): string {
-  const waiting = listEventsAfter(app.db, runId, 0).find(
+  const waiting = listEventsAfter(app.db, runId, 0, 100).find(
     ({ type }) => type === 'tool.approval_required',
   );
   const callId = waiting?.data.call_id;
@@ -184,7 +184,7 @@ describe('工单计划', () => {
     expect(repeated.id).toBe(run.id);
     await waitFor(run.id, 'waiting_approval');
     const callId = waitingCall(run.id);
-    expect(listEventsAfter(app.db, run.id, 0).map(({ type }) => type)).toEqual([
+    expect(listEventsAfter(app.db, run.id, 0, 100).map(({ type }) => type)).toEqual([
       'run.started',
       'tool.requested',
       'tool.approval_required',
@@ -253,7 +253,7 @@ describe('工单计划', () => {
       if (event.type === 'tool.approval_resolved') app.activeRuns.abort(run.id);
     });
     await readRun(await decide(run.id, callId, 'approve'), 200);
-    expect(listEventsAfter(app.db, run.id, 0).at(-1)?.type).toBe('tool.approval_resolved');
+    expect(listEventsAfter(app.db, run.id, 0, 100).at(-1)?.type).toBe('tool.approval_resolved');
     await stop();
     await start();
     const repeated = await readRun(await create(taskInput, 'ticket-recovery'), 200);
@@ -296,7 +296,7 @@ describe('工单计划', () => {
     });
     const noteRun = await readRun(await create(input), 201);
     await waitFor(noteRun.id, 'waiting_approval');
-    const required = listEventsAfter(app.db, noteRun.id, 0).at(-1);
+    const required = listEventsAfter(app.db, noteRun.id, 0, 100).at(-1);
     expect(required).toMatchObject({
       type: 'tool.approval_required',
       data: { name: 'save_note', arguments: args },
@@ -346,7 +346,12 @@ describe('Agent 版本快照', () => {
   });
 
   it('零工具仍能返回文本并拦住模型主动发起的工具调用', async () => {
-    const input = '按纯文本回答 [[scenario:tool-auto]]';
+    const call = {
+      name: 'calculator',
+      arguments: { expression: '1 + 2' },
+      ignoresMissingTools: true,
+    };
+    const input = `按纯文本回答 [[scenario:call-tool]] ${JSON.stringify(call)}`;
     const run = await readRun(await createProject(input, { ...snapshot, tools: [] }), 201);
     await waitFor(run.id, 'completed');
     expect(await requestedToolNames(input)).toEqual([[], []]);
@@ -374,7 +379,7 @@ describe('Agent 版本快照', () => {
     expect(run.agent_snapshot).toEqual(published);
     await waitFor(run.id, 'waiting_approval');
     expect(app.db.prepare('SELECT COUNT(*) AS count FROM notes').get()?.count).toBe(0);
-    const required = listEventsAfter(app.db, run.id, 0).at(-1);
+    const required = listEventsAfter(app.db, run.id, 0, 100).at(-1);
     expect(required).toMatchObject({ type: 'tool.approval_required', data: { name: 'save_note' } });
     await readRun(await decide(run.id, required!.data.call_id as string, 'approve'), 200);
     expect((await waitFor(run.id, 'completed')).output).toBe('已保存');
@@ -479,7 +484,9 @@ describe('Agent 版本快照', () => {
     const input = '旧版运行原请求';
     const legacy = await readRun(await create(input, 'legacy'), 201);
     await waitFor(legacy.id, 'completed');
-    app.db.exec('ALTER TABLE runs DROP COLUMN agent_snapshot; PRAGMA user_version = 1');
+    app.db.exec(
+      'ALTER TABLE runs DROP COLUMN agent_snapshot; DROP INDEX notes_owner; PRAGMA user_version = 1',
+    );
     await stop();
     await start();
     const replay = await readRun(await create(input, 'legacy'), 200);
@@ -487,5 +494,18 @@ describe('Agent 版本快照', () => {
     expect(replay).not.toHaveProperty('agent_snapshot');
     const next = await readRun(await createProject('升级后新运行', snapshot), 201);
     expect((await waitFor(next.id, 'completed')).agent_snapshot).toEqual(snapshot);
+  });
+
+  it('快照里有已经下线的工具时，历史任务仍能读出来', async () => {
+    const run = await readRun(await createProject('下线工具', snapshot), 201);
+    await waitFor(run.id, 'completed');
+    const stored = JSON.stringify({ ...snapshot, tools: ['calculator', 'retired_tool'] });
+    app.db.prepare('UPDATE runs SET agent_snapshot = ? WHERE id = ?').run(stored, run.id);
+    expect((await waitFor(run.id, 'completed')).agent_snapshot).toMatchObject({
+      tools: ['calculator', 'retired_tool'],
+    });
+    // 新提交的快照仍然严格校验
+    const rejected = await createProject('下线工具', JSON.parse(stored));
+    expect(rejected.status).toBe(400);
   });
 });

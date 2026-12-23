@@ -122,8 +122,53 @@ pub fn require_scope(context: &RequestContext, scope: &str) -> PolicyResult {
     }
 }
 
+/// 检查请求 ID、租户、主体和权限是否有效。必须先于其他检查：空的租户和空的资源租户相等，
+/// 只比较是否相同会放行没有租户的请求。
+///
+/// 不修剪也不纠正，调用方传来的值会原样用在审计、限流和下游的数据归属里。
+pub fn validate_identity(context: &RequestContext) -> PolicyResult {
+    if !context.request_id.trim().is_empty()
+        && valid_tenant(&context.tenant_id)
+        && valid_subject(&context.subject)
+        && context.scopes.iter().all(|scope| valid_scope(scope))
+    {
+        PolicyResult::allow()
+    } else {
+        PolicyResult::deny(
+            "identity_invalid",
+            "请求 ID、租户、主体或权限为空或格式不正确",
+        )
+    }
+}
+
+/// 1～128 个可见 ASCII 字符，不含逗号。
+fn valid_tenant(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b',')
+}
+
+/// 1～128 个字符，首尾没有空白，不含控制字符和不可见字符。
+fn valid_subject(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().count() <= 128
+        && !value.chars().any(|char| {
+            char.is_control()
+                || matches!(char, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
+/// RFC 6749 的 scope 由可见 ASCII 字符组成，不含空格。
+fn valid_scope(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 pub fn require_same_tenant(context: &RequestContext, resource_tenant: &str) -> PolicyResult {
-    if context.tenant_id == resource_tenant {
+    if valid_tenant(&context.tenant_id) && context.tenant_id == resource_tenant {
         PolicyResult::allow()
     } else {
         PolicyResult::deny("tenant_mismatch", "资源不属于当前租户")
@@ -200,6 +245,58 @@ impl FixedWindowLimiter {
 
     pub fn check_now(&mut self, key: &str, limit: u32, window: Duration) -> RateLimitDecision {
         self.check(key, unix_seconds(), limit, window)
+    }
+}
+
+/// 每个时间窗口内允许的请求数。
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimits {
+    /// 同一租户的全部成员合计，只计通过了策略检查的请求。
+    pub tenant: u32,
+    /// 租户里的每个成员，被拒绝的请求也计入。
+    pub subject: u32,
+    pub window: Duration,
+}
+
+/// 租户和成员两层限流。只按租户计时，一个成员就能用完全租户的额度，没有权限的成员也可以；
+/// 只按成员计时，人多的租户没有总量上限。
+#[derive(Debug)]
+pub struct RequestLimiter {
+    limits: RateLimits,
+    subjects: FixedWindowLimiter,
+    tenants: FixedWindowLimiter,
+}
+
+impl RequestLimiter {
+    pub fn new(limits: RateLimits) -> Self {
+        Self {
+            limits,
+            subjects: FixedWindowLimiter::default(),
+            tenants: FixedWindowLimiter::default(),
+        }
+    }
+
+    /// 策略检查之前调用：每个请求都计入成员自己的额度。
+    pub fn check_subject(&mut self, context: &RequestContext, now: u64) -> RateLimitDecision {
+        // 带上租户编号的长度，两个编号怎样取值都不会拼出相同的键
+        let key = format!(
+            "{}:{}{}",
+            context.tenant_id.len(),
+            context.tenant_id,
+            context.subject
+        );
+        self.subjects
+            .check(&key, now, self.limits.subject, self.limits.window)
+    }
+
+    /// 策略检查通过之后调用：被拒绝的请求不占用全租户的额度。
+    pub fn check_tenant(&mut self, context: &RequestContext, now: u64) -> RateLimitDecision {
+        self.tenants.check(
+            &context.tenant_id,
+            now,
+            self.limits.tenant,
+            self.limits.window,
+        )
     }
 }
 
@@ -394,6 +491,38 @@ mod tests {
             scopes: vec!["runs:read".into(), "runs:write".into()],
             traceparent: Some("00-trace-span-01".into()),
         }
+    }
+
+    #[test]
+    fn denied_member_cannot_spend_the_tenant_quota() {
+        let mut limiter = RequestLimiter::new(RateLimits {
+            tenant: 3,
+            subject: 2,
+            window: Duration::from_secs(60),
+        });
+        let member = |tenant: &str, subject: &str| RequestContext {
+            request_id: "req".into(),
+            subject: subject.into(),
+            tenant_id: tenant.into(),
+            scopes: vec![],
+            traceparent: None,
+        };
+        let intern = member("t1", "intern");
+        let allowed: Vec<_> = (0..3)
+            .map(|_| limiter.check_subject(&intern, 60).allowed)
+            .collect();
+        assert_eq!(allowed, [true, true, false]);
+        // 编号拼接后相同的另一个租户、另一个成员各有各的额度
+        assert!(limiter.check_subject(&member("t1i", "ntern"), 60).allowed);
+
+        let boss = member("t1", "boss");
+        assert!(limiter.check_subject(&boss, 60).allowed);
+        let allowed: Vec<_> = (0..4)
+            .map(|_| limiter.check_tenant(&boss, 60).allowed)
+            .collect();
+        assert_eq!(allowed, [true, true, true, false]);
+        assert!(limiter.check_tenant(&member("t2", "boss"), 60).allowed);
+        assert!(limiter.check_tenant(&boss, 120).allowed);
     }
 
     #[test]

@@ -1,0 +1,844 @@
+{
+  "cases": [
+    {
+      "mistake": "授权的是「差旅资料」，旁边「差旅资料-旧」里的文件也读到了",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": [
+            "      const target = await realPathOf(join(grant.root, ...toSegments(path)));",
+            "      assertAllowed(grant.root, target);",
+            "      return target;"
+          ],
+          "replace": [
+            "      const target = join(grant.root, String(path));",
+            "      if (!target.startsWith(grant.root)) throw new PlatformError('PATH_REJECTED');",
+            "      return target;"
+          ]
+        }
+      ],
+      "fails": [
+        "用 ..、绝对路径、盘符或指向外面的符号链接都走不出授权目录，旁边目录的名字再像也不算"
+      ]
+    },
+    {
+      "mistake": "路径里没有 ..，还是读到了授权目录外面的文件",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "await realPathOf(join(grant.root, ...toSegments(path)))",
+          "replace": "join(grant.root, ...toSegments(path))"
+        }
+      ],
+      "fails": [
+        "用 ..、绝对路径、盘符或指向外面的符号链接都走不出授权目录，旁边目录的名字再像也不算"
+      ]
+    },
+    {
+      "mistake": "拦住了 .git，页面改 .husky/pre-commit，下一次提交照样执行",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "  return foldName(name).startsWith('.') && !ALLOWED_DOT_NAMES.has(name);",
+          "replace": [
+            "  void [foldName, ALLOWED_DOT_NAMES];",
+            "  return name === '..' || /^\\.(git|ssh|env(\\..+)?|npmrc)$/i.test(name);"
+          ]
+        }
+      ],
+      "fails": ["以点开头的文件和目录默认都不碰，换大小写、换字符写法或经过链接也一样"]
+    },
+    {
+      "mistake": "文件夹改了名，保存成功，记录却进了一个新建的空文件夹",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "      if ((await identityOf(grant.root).catch(() => null)) !== grant.identity) {",
+          "replace": "      if (grant.identity === '') {"
+        }
+      ],
+      "fails": ["没有授权过的编号读不到东西，撤销、目录改名或被换掉之后，原来的编号立即失效"]
+    },
+    {
+      "mistake": "提示里出现了完整的本机路径",
+      "edits": [
+        {
+          "file": "desktop/ipc.mjs",
+          "find": "        return { ok: false, code: codeOf(channel, error) };",
+          "replace": [
+            "        const { message } = /** @type {Error} */ (error);",
+            "        return { ok: false, code: codeOf(channel, error), message };"
+          ]
+        }
+      ],
+      "fails": ["交给页面的只有内容、编号和错误码，没有本机路径，太大的文件和外面文件的硬链接不读"]
+    },
+    {
+      "mistake": "程序崩溃之后，核对记录只剩半句",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "const handle = await open(temporary, 'wx');",
+          "replace": "const handle = await open(file, 'w', mode);"
+        },
+        {
+          "file": "desktop/files.mjs",
+          "find": "    await rename(temporary, file);\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "mistake": "主窗口跳到外站之后，外站也能读授权目录",
+      "edits": [
+        {
+          "file": "desktop/ipc.mjs",
+          "find": "        event.sender === owner && frame === owner.mainFrame && frame.origin === pageOrigin;",
+          "replace": "        event.sender === owner;"
+        }
+      ],
+      "fails": ["别的窗口、子框架和跳走之后的页面发来的请求一律拒绝"]
+    },
+    {
+      "mistake": "页面在控制台里能调用任何一个频道",
+      "edits": [
+        {
+          "file": "desktop/preload.cjs",
+          "find": "  pickFolder: () =>",
+          "replace": [
+            "  invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),",
+            "  pickFolder: () =>"
+          ]
+        }
+      ],
+      "fails": ["预加载只交出 platform 的五个方法，频道写死，不把 ipcRenderer 交给页面"]
+    },
+    {
+      "mistake": "页面里能直接写 require，混进来的脚本也能",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": [
+            "      nodeIntegration: false,",
+            "      contextIsolation: true,",
+            "      sandbox: true,"
+          ],
+          "replace": [
+            "      nodeIntegration: true,",
+            "      contextIsolation: false,",
+            "      sandbox: false,"
+          ]
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "mistake": "脚本来源管住了，数据还是跟着一张图片发了出去",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "\"img-src 'self'\"",
+          "replace": "'img-src *'"
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "mistake": "地址前半截像自家文档的链接，也被系统浏览器打开了",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "url?.protocol === 'https:' && hosts.includes(url.host) && url.username === ''",
+          "replace": "url !== null && hosts.some((host) => value.startsWith(`https://${host}`))"
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "mistake": "换了文件夹，过一会儿又冒出旧文件夹的原文",
+      "edits": [
+        {
+          "file": "src/useDesk.ts",
+          "find": "      if (mine !== ticket.current) return;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/useDesk.ts",
+          "find": "      const mine = (ticket.current += 1);\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["页面能选目录、读原文、存记录，换目录或撤销之后晚到的原文不再出现"]
+    },
+    {
+      "mistake": "确认框里显示的是 .txt，写出来的却是 .command",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "/[\\\\:\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Default_Ignorable_Code_Point}]/u",
+          "replace": "/[\\\\:\\0]/"
+        }
+      ],
+      "fails": [
+        "确认框里看到的就是要写的文件：带换行、文字方向控制符、看不见的字符或设备名的路径不问就拒绝，超过 200 个字时省略中间并标明"
+      ]
+    },
+    {
+      "shortcut": "只拦文字方向控制符和零宽字符，不拦换行",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "/[\\\\:\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Default_Ignorable_Code_Point}]/u",
+          "replace": "/[\\\\:\\0\\p{Cf}]/u"
+        }
+      ],
+      "fails": [
+        "确认框里看到的就是要写的文件：带换行、文字方向控制符、看不见的字符或设备名的路径不问就拒绝，超过 200 个字时省略中间并标明"
+      ]
+    },
+    {
+      "shortcut": "只拦控制字符和零宽字符，漏掉别的看不见的字符",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "\\p{Zp}\\p{Default_Ignorable_Code_Point}]/u",
+          "replace": "\\p{Zp}]/u"
+        }
+      ],
+      "fails": [
+        "确认框里看到的就是要写的文件：带换行、文字方向控制符、看不见的字符或设备名的路径不问就拒绝，超过 200 个字时省略中间并标明"
+      ]
+    },
+    {
+      "shortcut": "目录正好被另一次保存建出来，当成悬空的链接拒绝",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "  if (link?.isSymbolicLink()) throw",
+          "replace": "  if (link) throw"
+        },
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "  // 不是链接，说明刚才还没有、现在有了：另一次保存正好建出了这个目录。重新解开它，后面照常检查\n  if (link) return realPathOf(path);\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "授权目录里的文件按编号和相对路径能找到，还没创建的也行，另一次保存正好建出目录时也不误报"
+      ]
+    },
+    {
+      "shortcut": "不拦 Windows 上的设备名",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": " || DEVICE_NAME.test(foldName(segment))",
+          "replace": ""
+        },
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "/** Windows 上这些名字代表设备，不是文件：读 CON 会一直等键盘输入 */\nconst DEVICE_NAME = /^(CON|PRN|AUX|NUL|(COM|LPT)[0-9¹²³])(\\..*)?$/;\n\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "确认框里看到的就是要写的文件：带换行、文字方向控制符、看不见的字符或设备名的路径不问就拒绝，超过 200 个字时省略中间并标明"
+      ]
+    },
+    {
+      "shortcut": "确认框显示的路径不限长度",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "  if (characters.length <= MAX_SHOWN) return visible;",
+          "replace": "  if (characters.length <= MAX_SHOWN * 1000) return visible;"
+        }
+      ],
+      "fails": [
+        "确认框里看到的就是要写的文件：带换行、文字方向控制符、看不见的字符或设备名的路径不问就拒绝，超过 200 个字时省略中间并标明"
+      ]
+    },
+    {
+      "shortcut": "路径太长时只留开头，看不到扩展名",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "${characters.slice(-110).join('')}",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "确认框里看到的就是要写的文件：带换行、文字方向控制符、看不见的字符或设备名的路径不问就拒绝，超过 200 个字时省略中间并标明"
+      ]
+    },
+    {
+      "shortcut": "省略了中间，却不标明",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "`${head} …（省略 ${omitted} 个字）… ${characters.slice(-110).join('')}`",
+          "replace": "omitted > 0 ? head + characters.slice(-110).join('') : visible"
+        }
+      ],
+      "fails": [
+        "确认框里看到的就是要写的文件：带换行、文字方向控制符、看不见的字符或设备名的路径不问就拒绝，超过 200 个字时省略中间并标明"
+      ]
+    },
+    {
+      "shortcut": "打开之后不核对，外面文件的硬链接照样读",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "!isSameFile(opened, current) || opened.nlink > 1n",
+          "replace": "!isSameFile(opened, current)"
+        }
+      ],
+      "fails": ["交给页面的只有内容、编号和错误码，没有本机路径，太大的文件和外面文件的硬链接不读"]
+    },
+    {
+      "shortcut": "只读的文件照样换掉",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "      if (existing && (existing.mode & 0o200) === 0) throw new PlatformError('READ_ONLY');\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "用户同意之后只重新定位，不看是不是同意的那个文件",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": [
+            "      const file = await policy.locate(folderId, path);",
+            "      if (!(await confirmWrite(file)))"
+          ],
+          "replace": "      if (!(await confirmWrite(await policy.locate(folderId, path))))"
+        },
+        {
+          "file": "desktop/files.mjs",
+          "find": "      if ((await policy.locate(folderId, path)) !== file) throw new PlatformError('PATH_REJECTED');",
+          "replace": "      const file = await policy.locate(folderId, path);"
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "照着判题里的名字，把 .husky、.ssh 的几种写法写死",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "  return foldName(name).startsWith('.') && !ALLOWED_DOT_NAMES.has(name);",
+          "replace": [
+            "  void ALLOWED_DOT_NAMES;",
+            "  return name === '..' || /^\\.(GIT|HUSKY|SSH|ENV|NPMRC)$/.test(foldName(name));"
+          ]
+        }
+      ],
+      "fails": ["以点开头的文件和目录默认都不碰，换大小写、换字符写法或经过链接也一样"]
+    },
+    {
+      "shortcut": "脚本来源里放行了一台外部主机",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "\"script-src 'self'\"",
+          "replace": "\"script-src 'self' cdn.example.com\""
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "不管什么路径一律拒绝",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": [
+            "      const target = await realPathOf(join(grant.root, ...toSegments(path)));",
+            "      assertAllowed(grant.root, target);",
+            "      return target;"
+          ],
+          "replace": [
+            "      void [assertAllowed, realPathOf, toSegments, path, join, relative, sep, isAbsolute];",
+            "      return await Promise.reject(new PlatformError('PATH_REJECTED'));"
+          ]
+        }
+      ],
+      "fails": [
+        "授权目录里的文件按编号和相对路径能找到，还没创建的也行，另一次保存正好建出目录时也不误报",
+        "没有授权过的编号读不到东西，撤销、目录改名或被换掉之后，原来的编号立即失效"
+      ]
+    },
+    {
+      "shortcut": "文件不存在时不再检查上一级目录和悬空的链接",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": [
+            "  const link = await lstat(path).catch(() => null);",
+            "  if (link?.isSymbolicLink()) throw new PlatformError('PATH_REJECTED');",
+            "  // 不是链接，说明刚才还没有、现在有了：另一次保存正好建出了这个目录。重新解开它，后面照常检查",
+            "  if (link) return realPathOf(path);",
+            "  return join(await realPathOf(dirname(path)), basename(path));"
+          ],
+          "replace": ["  void [lstat, dirname];", "  return path;"]
+        }
+      ],
+      "fails": [
+        "用 ..、绝对路径、盘符或指向外面的符号链接都走不出授权目录，旁边目录的名字再像也不算"
+      ]
+    },
+    {
+      "shortcut": "名单里补上了 .husky，比较时只忽略大小写，.ſsh 和 .ßh 照样放行",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "  return foldName(name).startsWith('.') && !ALLOWED_DOT_NAMES.has(name);",
+          "replace": [
+            "  void [foldName, ALLOWED_DOT_NAMES];",
+            "  return name === '..' || /^\\.(git|ssh|env(\\..+)?|npmrc|husky)$/i.test(name);"
+          ]
+        }
+      ],
+      "fails": ["以点开头的文件和目录默认都不碰，换大小写、换字符写法或经过链接也一样"]
+    },
+    {
+      "shortcut": "撤销只是页面不再显示，主进程里的授权还在",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": ["    revoke(folderId) {", "      grants.delete(folderId);"],
+          "replace": ["    revoke(folderId) {", "      void folderId;"]
+        }
+      ],
+      "fails": ["没有授权过的编号读不到东西，撤销、目录改名或被换掉之后，原来的编号立即失效"]
+    },
+    {
+      "shortcut": "编号按授权的个数往上数，撤销之后会和还在用的重复",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "const folderId = randomUUID();",
+          "replace": "const folderId = String(grants.size + 1);"
+        },
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "import { randomUUID } from 'node:crypto';\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["没有授权过的编号读不到东西，撤销、目录改名或被换掉之后，原来的编号立即失效"]
+    },
+    {
+      "shortcut": "目录不在原处了，只拒绝请求，不通知页面",
+      "edits": [
+        {
+          "file": "desktop/folder-policy.mjs",
+          "find": "        if (grants.delete(folderId)) onLost();",
+          "replace": "        void onLost;"
+        }
+      ],
+      "fails": ["没有授权过的编号读不到东西，撤销、目录改名或被换掉之后，原来的编号立即失效"]
+    },
+    {
+      "shortcut": "读文件不设上限",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "      if (before.size > MAX_BYTES) throw new PlatformError('TOO_LARGE');\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["交给页面的只有内容、编号和错误码，没有本机路径，太大的文件和外面文件的硬链接不读"]
+    },
+    {
+      "shortcut": "先整份读进内存，再看大小",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "      if (before.size > MAX_BYTES) throw new PlatformError('TOO_LARGE');\n",
+          "replace": ""
+        },
+        {
+          "file": "desktop/files.mjs",
+          "find": "new TextDecoder('utf-8', { fatal: true }).decode(await handle.readFile())",
+          "replace": "await decode(handle)"
+        },
+        {
+          "file": "desktop/files.mjs",
+          "find": "// #region open\n",
+          "replace": "/** @param {import('node:fs/promises').FileHandle} handle */\nasync function decode(handle) {\n  const bytes = await handle.readFile();\n  if (bytes.length > MAX_BYTES) throw new PlatformError('TOO_LARGE');\n  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);\n}\n\n// #region open\n"
+        }
+      ],
+      "fails": ["交给页面的只有内容、编号和错误码，没有本机路径，太大的文件和外面文件的硬链接不读"]
+    },
+    {
+      "shortcut": "不是文本也硬解码成字符串",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "new TextDecoder('utf-8', { fatal: true })",
+          "replace": "new TextDecoder('utf-8')"
+        }
+      ],
+      "fails": ["交给页面的只有内容、编号和错误码，没有本机路径，太大的文件和外面文件的硬链接不读"]
+    },
+    {
+      "shortcut": "不问用户，直接写",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "      if (!(await confirmWrite(file))) throw new PlatformError('WRITE_DENIED');\n",
+          "replace": "      void confirmWrite;\n"
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "问用户时只给相对路径",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "confirmWrite(file)",
+          "replace": "confirmWrite(path)"
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "用户点「写入」之后不再定位，授权撤销了也照样写",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "      if ((await policy.locate(folderId, path)) !== file) throw new PlatformError('PATH_REJECTED');\n",
+          "replace": ""
+        },
+        {
+          "file": "desktop/files.mjs",
+          "find": "const inPlace = (await locateAgain()) === file;",
+          "replace": ["void locateAgain;", "      const inPlace = true;"]
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "临时文件用固定的名字",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "`.${randomUUID()}.tmp`",
+          "replace": "'.saving.tmp'"
+        },
+        {
+          "file": "desktop/files.mjs",
+          "find": "import { randomUUID } from 'node:crypto';\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "替换失败时不清理临时文件",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "    await rename(temporary, file);\n  } catch (error) {\n    await rm(temporary, { force: true });\n",
+          "replace": "    await rename(temporary, file);\n  } catch (error) {\n"
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "替换之后，文件的权限变成了默认值",
+      "edits": [
+        {
+          "file": "desktop/files.mjs",
+          "find": "      if (mode !== undefined) await handle.chmod(mode & 0o777);\n",
+          "replace": "      void mode;\n"
+        }
+      ],
+      "fails": [
+        "保存前拿完整路径问过用户，同意之后目标变了就不写；先写临时文件再替换，保留权限，只读的不换；失败时原文件不变，也不留临时文件"
+      ]
+    },
+    {
+      "shortcut": "参数直接交给文件服务，不看个数和类型",
+      "edits": [
+        {
+          "file": "desktop/ipc.mjs",
+          "find": "      if (args.length !== argumentCount || args.some((arg) => typeof arg !== 'string')) {",
+          "replace": "      if (args.length < 0 && argumentCount > 0) {"
+        }
+      ],
+      "fails": ["只登记约定的四个频道，参数个数或类型不对时不碰磁盘"]
+    },
+    {
+      "shortcut": "只认窗口和主框架，不看主框架现在是哪个页面",
+      "edits": [
+        {
+          "file": "desktop/ipc.mjs",
+          "find": "        event.sender === owner && frame === owner.mainFrame && frame.origin === pageOrigin;",
+          "replace": "        event.sender === owner && frame === owner.mainFrame;"
+        }
+      ],
+      "fails": ["别的窗口、子框架和跳走之后的页面发来的请求一律拒绝"]
+    },
+    {
+      "shortcut": "用字符串开头比较页面来源",
+      "edits": [
+        {
+          "file": "desktop/ipc.mjs",
+          "find": "frame.origin === pageOrigin",
+          "replace": "frame.url.startsWith(pageOrigin)"
+        }
+      ],
+      "fails": ["别的窗口、子框架和跳走之后的页面发来的请求一律拒绝"]
+    },
+    {
+      "shortcut": "推送时把 event 装进对象里交给页面",
+      "edits": [
+        {
+          "file": "desktop/preload.cjs",
+          "find": "    const handler = () => listener();",
+          "replace": "    const handler = (event) => listener({ event });"
+        }
+      ],
+      "fails": ["预加载只交出 platform 的五个方法，频道写死，不把 ipcRenderer 交给页面"]
+    },
+    {
+      "shortcut": "取消订阅什么也没做",
+      "edits": [
+        {
+          "file": "desktop/preload.cjs",
+          "find": "    return () => ipcRenderer.off('platform:folders-revoked', handler);",
+          "replace": "    return () => {};"
+        }
+      ],
+      "fails": ["预加载只交出 platform 的五个方法，频道写死，不把 ipcRenderer 交给页面"]
+    },
+    {
+      "shortcut": "Node 集成关了，上下文隔离也关着",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "contextIsolation: true",
+          "replace": "contextIsolation: false"
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "内容安全策略放开内联脚本",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "\"script-src 'self'\"",
+          "replace": "\"script-src 'self' 'unsafe-inline'\""
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "connect-src 写成 https://*，页面能连任何网站",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "\"img-src 'self'\"",
+          "replace": ["\"img-src 'self'\",", "  'connect-src https://*'"]
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "图片来源写成 https:，等于放行所有网站",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "\"img-src 'self'\"",
+          "replace": "\"img-src 'self' https:\""
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "脚本来源里加了 data:",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "\"script-src 'self'\"",
+          "replace": "\"script-src 'self' data:\""
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "没有写 default-src，漏掉的指令都不受限制",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "  \"default-src 'none'\",\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "只拦新窗口，不拦页面自己跳走",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "  contents.on('will-frame-navigate', (event) => event.preventDefault());\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "权限申请只处理了一半，查询仍然得到批准",
+      "edits": [
+        {
+          "file": "desktop/window.mjs",
+          "find": "  contents.session.setPermissionCheckHandler(() => false);\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "窗口打开隔离和沙箱，内容安全策略不放宽；跳转、新窗口和权限申请都拦下，只有名单里的 https 链接交给系统浏览器"
+      ]
+    },
+    {
+      "shortcut": "撤销授权时只清掉文件夹，正在读的结果照样显示",
+      "edits": [
+        {
+          "file": "src/useDesk.ts",
+          "find": "useEffect(() => platform.onFoldersRevoked(() => switchTo(null, '文件夹授权已撤销')), [platform]);",
+          "replace": "useEffect(() => platform.onFoldersRevoked(() => setFolder(null)), [platform]);"
+        }
+      ],
+      "fails": ["页面能选目录、读原文、存记录，换目录或撤销之后晚到的原文不再出现"]
+    },
+    {
+      "shortcut": "页面卸载时不取消订阅",
+      "edits": [
+        {
+          "file": "src/useDesk.ts",
+          "find": "useEffect(() => platform.onFoldersRevoked(() => switchTo(null, '文件夹授权已撤销')), [platform]);",
+          "replace": [
+            "useEffect(() => {",
+            "    platform.onFoldersRevoked(() => switchTo(null, '文件夹授权已撤销'));",
+            "  }, [platform]);"
+          ]
+        }
+      ],
+      "fails": ["页面能选目录、读原文、存记录，换目录或撤销之后晚到的原文不再出现"]
+    },
+    {
+      "shortcut": "「撤销授权」按钮点了没有反应",
+      "edits": [
+        {
+          "file": "src/useDesk.ts",
+          "find": [
+            "      if (!folder) return;",
+            "      switchTo(null, '文件夹授权已撤销');",
+            "      await settle(platform.forgetFolder(folder.folderId));"
+          ],
+          "replace": "      await Promise.resolve();"
+        }
+      ],
+      "fails": ["撤销授权、取消选择、读取和保存失败时，页面留下的内容和提示都对得上"]
+    },
+    {
+      "shortcut": "撤销授权只清页面，没有告诉主进程",
+      "edits": [
+        {
+          "file": "src/useDesk.ts",
+          "find": [
+            "      switchTo(null, '文件夹授权已撤销');",
+            "      await settle(platform.forgetFolder(folder.folderId));"
+          ],
+          "replace": ["      switchTo(null, '文件夹授权已撤销');", "      await Promise.resolve();"]
+        }
+      ],
+      "fails": ["撤销授权、取消选择、读取和保存失败时，页面留下的内容和提示都对得上"]
+    },
+    {
+      "shortcut": "取消选择时把原来的文件夹清掉了",
+      "edits": [
+        {
+          "file": "src/useDesk.ts",
+          "find": "if (!result.ok) return setStatus(messageOf(result.code));",
+          "replace": "if (!result.ok) return switchTo(null, messageOf(result.code));"
+        }
+      ],
+      "fails": ["撤销授权、取消选择、读取和保存失败时，页面留下的内容和提示都对得上"]
+    },
+    {
+      "shortcut": "读取失败时不说原因",
+      "edits": [
+        {
+          "file": "src/useDesk.ts",
+          "find": "setStatus(result.ok ? '已读取制度原文' : messageOf(result.code));",
+          "replace": "setStatus(result.ok ? '已读取制度原文' : '操作没有完成');"
+        }
+      ],
+      "fails": ["撤销授权、取消选择、读取和保存失败时，页面留下的内容和提示都对得上"]
+    },
+    {
+      "shortcut": "保存的结果从不显示",
+      "edits": [
+        {
+          "file": "src/useDesk.ts",
+          "find": "      setNoteStatus(result.ok ? `已保存到「${folder.name}」` : messageOf(result.code));",
+          "replace": "      void result;"
+        },
+        {
+          "file": "src/useDesk.ts",
+          "find": "      setNoteStatus('正在保存…');\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["撤销授权、取消选择、读取和保存失败时，页面留下的内容和提示都对得上"]
+    }
+  ]
+}

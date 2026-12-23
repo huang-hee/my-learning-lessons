@@ -5,6 +5,8 @@ goals:
   - 判断 Result 中哪些值是正常业务结论，哪些值表示核对无法完成
   - 写出用 map_err 补充上下文、用问号向调用方传递错误的函数
   - 写出保留底层原因的分层错误，并让命令行区分申请输入与制度故障
+  - 判断一处失败该停止程序还是返回 Result，说清 unwrap 和 expect 可以用在哪里
+  - 说清 thiserror、anyhow 和 Box<dyn Error> 各省了什么、丢了什么
 prerequisites:
   - '8.1'
   - '8.4'
@@ -27,7 +29,7 @@ pnpm lesson demo 8.5
 系统错误：无法读取制度文件 policies/not-installed/travel/expense-policy/v2.txt
 ```
 
-8.1 用过退出码和两条输出通道。这节把「哪层遇到问题」「谁可以处理」写进错误值。到 8.14，HTTP 服务也要根据失败的原因决定给调用方怎样的响应。
+8.1 用过退出码和两条输出通道。这节把「哪层遇到问题」「谁可以处理」写进错误值。这套分层在后面还会接着用：8.14 的 HTTP 服务要根据失败的原因决定给调用方怎样的响应，8.15 的存储层要把数据库的错误分成几种处理办法。
 
 ## 原理
 
@@ -35,19 +37,19 @@ pnpm lesson demo 8.5
 
 `"2".parse::<u32>()` 得到 `Ok(2)`，`"两晚".parse::<u32>()` 得到 `Err`。用 8.4 的枚举思路读 `Result<T, E>`：`Ok(T)` 带成功值，`Err(E)` 带错误值。尖括号里的两个位置分别填成功和错误的类型。在这里是 `u32` 和标准库的 `ParseIntError`。调用方拿到的是一个可继续传递、也可用 `match` 拆开的值。
 
-前端也能用带判别字段的联合类型写这种接口，例如通过 `ok` 分支读取 `value` 或 `error`。JS 的 `throw` 则把控制流交给最近能接住异常的 `catch`，函数的 TypeScript 返回类型本身不列出可能抛出的异常类型。Rust 里的这类预期失败通过函数声明里的 `Result` 交给上一级。
+前端也能用带判别字段的联合类型写这种接口，例如通过 `ok` 分支读取 `value` 或 `error`。JS 的 `throw` 则把控制流交给最近能接住异常的 `catch`，函数的 TypeScript 返回类型本身不列出可能抛出的异常类型，Python 的 `raise` 也一样。Rust 里的这类预期失败通过函数声明里的 `Result` 交给上一级。
 
-下面两种写法在本例中交出相同的结果。问号遇到 `Ok` 就取出其中的值，遇到 `Err` 就从当前函数提前返回。在仓库根目录运行小例子：
+下面两种写法在本例中交出相同的结果。问号遇到 `Ok` 就取出其中的值，遇到 `Err` 就从当前函数提前返回。
 
-```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/result.rs" lines="1-21"
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/result.rs" lines="1-21"
 ```
+
+小例子都在示例目录运行。从仓库根目录进入：
 
 ```bash
-rustc --edition 2024 lessons/stage-8/8-5-error-handling/examples/result.rs -o result-8-5
-./result-8-5
+cd lessons/stage-8/8-5-error-handling/examples
+cargo run -q --bin result
 ```
-
-PowerShell 可把输出文件名写成 `result-8-5.exe`，再运行 `.\result-8-5.exe`。
 
 ```text title="运行输出"
 match "2" -> Ok(2)
@@ -55,6 +57,51 @@ match "2" -> Ok(2)
 match "两晚" -> Err(ParseIntError { kind: InvalidDigit })
 ?     "两晚" -> Err(ParseIntError { kind: InvalidDigit })
 ```
+
+三种语言的差别，看一次「晚数填错」从里往外传要做什么：
+
+| | JS / Python 的异常 | Rust 的 `Result` |
+| --- | --- | --- |
+| 会不会失败 | 看文档或源码 | 写在返回类型里 |
+| 往上传 | 什么都不写，自动往外抛 | 写一个 `?`，看得见 |
+| 接住 | `try` 包住一段代码 | `match` 这一个返回值 |
+| 带上原因 | `cause`、`raise … from …` | 错误里的字段，用 `source()` 读 |
+| 忘了处理 | 运行到那里才知道 | 用不了里面的值，或者得到警告 |
+
+`examples/other/cause.mjs` 是 JS 的写法，看它的 `check`：里面没有任何迹象说明 `parseNights` 会失败，读代码的人只能自己记住。
+
+```js file="../../../../lessons/stage-8/8-5-error-handling/examples/other/cause.mjs" lines="1-18"
+```
+
+```bash
+node other/cause.mjs
+```
+
+```text title="运行输出"
+1300
+晚数必须是整数，原因：看不懂「两晚」
+```
+
+表格最后一行说的警告长这样。删除失败了，程序却接着报喜：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/unused_result.rs" lines="3-6"
+```
+
+```bash
+cargo run -q --bin unused_result
+```
+
+```text title="运行输出（节选）"
+warning: unused `Result` that must be used
+ --> src/bin/unused_result.rs:4:5
+  |
+4 |     fs::remove_file("没有这份草稿.txt");
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this `Result` may be an `Err` variant, which should be handled
+```
+
+`remove_file` 的成功值是 `()`，没有东西可取，很容易忘记看结果。真的不关心成败，就写 `let _ = …`，告诉读代码的人这是有意的。
 
 ### 每层补上自己知道的信息
 
@@ -68,6 +115,37 @@ match "两晚" -> Err(ParseIntError { kind: InvalidDigit })
   alt="从上往下看。晚数解析失败经 map_err 成为 InputError，问号把它包装成 CheckError::Input，命令行提示修改晚数并退出 2。制度文件不存在时，读取错误成为带路径的 PolicyError，问号把它包装成 CheckError::Policy，命令行提示检查制度文件并退出 1。排查时可用 source 逐层追溯原因。"
 />
 
+图里从 `ParseIntError` 到 `CheckError` 有两步，一个 `?` 只会转换一步。下面两段 `From` 都写了，编译器也不会自动把它们连起来：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/bad_two_hops.rs" lines="11-26"
+```
+
+```bash
+cargo check -q --bin bad_two_hops
+```
+
+```text title="运行输出（节选）"
+error[E0277]: `?` couldn't convert the error to `CheckError`
+  --> src/bin/bad_two_hops.rs:24:39
+   |
+23 | pub fn check(nights: &str) -> Result<u32, CheckError> {
+   |                               ----------------------- expected `CheckError` because of this
+24 |     let nights = nights.parse::<u32>()?;
+   |                         --------------^ the trait `From<ParseIntError>` is not implemented for `CheckError`
+   |                         |
+   |                         this can't be annotated with `?` because it has type `Result<_, ParseIntError>`
+   |
+help: the trait `From<ParseIntError>` is not implemented for `CheckError`
+      but trait `From<InputError>` is implemented for it
+  --> src/bin/bad_two_hops.rs:17:1
+   |
+17 | impl From<InputError> for CheckError {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: for that trait implementation, expected `InputError`, found `ParseIntError`
+```
+
+最后的 `help` 说明只找到了从 `InputError` 转来的那一段。中间那一步要自己写：`nights.parse::<u32>().map_err(InputError::NightsNumber)?`，`map_err` 走第一步，`?` 走第二步。练习里由 `parse_nights` 先返回 `InputError`，道理相同。
+
 ### 错误说明和错误来源各有用途
 
 起始代码的 `src/errors.rs` 已声明三类枚举和显示方式。`Display` 是 Rust 用 `{}` 格式化时遵循的约定。范围错误显示一条能照着改的提示，读文件错误则显示需要检查的路径。`Debug` 是调试输出的约定，`{:?}` 可以看出变体及其中的值。`#[derive(Debug)]` 让编译器生成调试格式，8.12 会展开这类写法。
@@ -79,6 +157,265 @@ match "两晚" -> Err(ParseIntError { kind: InvalidDigit })
 
 有了这些信息，命令行才能选择提示重填输入，或显示制度文件路径和底层故障。内部错误的处理人不同，保留路径与原始原因能帮助维护者定位问题。
 
+### 从 `Option` 到 `Result`，常用的组合方法
+
+8.1 的 `read_number` 返回 `Option<u32>`，只能说「没看懂」，说不出为什么。需要告诉调用方原因时，就把 `Option` 换成 `Result`。在返回 `Result` 的函数里直接对 `Option` 用问号，编译不过：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/bad_option_question.rs" lines="6-9"
+```
+
+```bash
+cargo check -q --bin bad_option_question
+```
+
+```text title="运行输出（节选）"
+error[E0277]: the `?` operator can only be used on `Result`s, not `Option`s, in a function that returns `Result`
+ --> src/bin/bad_option_question.rs:7:47
+  |
+6 | pub fn version(policy: &str) -> Result<&str, InputError> {
+  | -------------------------------------------------------- this function returns a `Result`
+7 |     let (_, version) = policy.split_once("@v")?;
+  |                                               ^ use `.ok_or(...)?` to provide an error compatible with `Result<&str, InputError>`
+```
+
+`None` 不带任何原因，编译器不知道该交出哪个错误。标注里给了办法：用 `ok_or` 补一个。这类小方法把「拆开、处理、再包回去」缩成一步，下面用到四个：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/combine.rs" lines="3-27"
+```
+
+`|error| …` 是**闭包**，写法像箭头函数：两条竖线之间是参数，后面是要执行的表达式。没有参数时写 `||`。8.7 会细讲。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/combine.rs" lines="29-50"
+```
+
+```bash
+cargo run -q --bin combine
+```
+
+```text title="运行输出"
+Ok("travel")
+Err("没有写库名")
+Ok(2)
+Err("travel/expense-policy 没有写版本")
+Err("版本 二 有误：invalid digit found in string")
+Some(650)
+没有 v9，改问最新版
+650
+Ok(None)
+Ok(Some(1100))
+Err(ParseIntError { kind: InvalidDigit })
+```
+
+| 方法 | 做什么 | JS 里接近的写法 |
+| --- | --- | --- |
+| `ok_or(错误)` | `None` 换成 `Err(错误)` | 没有值就 `throw` |
+| `and_then(函数)` | 有值才接着做下一件可能失败的事 | `x == null ? x : f(x)` |
+| `unwrap_or_else(函数)` | 没有值时现算一个 | `x ?? f()` |
+| `transpose()` | `Option<Result>` 和 `Result<Option>` 互换 | 没有对应 |
+
+- `ok_or` 的错误不管用不用都会先算好。要拼文本时用 `ok_or_else`，传一个闭包，真的缺了才执行。`unwrap_or` 和 `unwrap_or_else` 的区别也是这样。
+- `and_then` 和 `map` 的区别：函数返回普通值用 `map`，函数自己也返回 `Option` 或 `Result` 用 `and_then`，结果不会套两层。`Promise` 的 `then` 会自动把里层拆开，Rust 要自己选。
+- `transpose` 用在「可以不填，填了就要填对」的地方。先 `map` 得到「有没有、对不对」两层，再翻过来，`?` 就能先处理对不对。
+
+### 什么时候可以直接停止程序
+
+`Result` 之外还有一种失败，叫 **panic**：程序打印一句话，然后停下。越界取数、`unwrap()` 遇到 `None`、调试构建里的整数溢出都会触发，也可以自己写 `panic!("…")`。
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/stop.rs" lines="1-13"
+```
+
+```bash
+cargo run -q --bin stop
+```
+
+```text title="运行输出"
+v2 两晚：1300
+
+thread 'main' (48251111) panicked at src/bin/stop.rs:3:5:
+index out of bounds: the len is 2 but the index is 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+```
+
+两者按「谁能处理」来分：
+
+| | `Result` | panic |
+| --- | --- | --- |
+| 说明什么 | 输入、文件、网络出了预料得到的问题 | 程序自己写错了 |
+| 谁来处理 | 调用方 | 写代码的人改代码 |
+| 例子 | 晚数填了「两晚」、制度文件不存在 | 下标算错、内置数据缺了一项 |
+
+真实的工具里版本号来自用户，就不该 panic，要返回 `Result` 说「没有 v3」。
+
+`unwrap()` 和 `expect("…")` 都是「失败就 panic」。`expect` 多带一句话，写上为什么认定这里不会失败，出事时能看到当初的假设错在哪里。可以用它们的场合只有这几种：
+
+- 测试代码。失败了本来就该停下来。
+- 示例和一次性的小脚本，重点在别处时。
+- 前面已经保证过，编译器看不出来。例如 `"650".parse::<u32>().expect("内置额度是数字")`。
+
+判断的办法是问一句：用户换一种输入，它会不会失败？会，就不能用。
+
+**看停在哪里。** 输出里的 `stop.rs:3:5` 只说了越界的那一行，没说是谁传错了版本。照提示打开调用栈：
+
+```bash
+RUST_BACKTRACE=1 cargo run -q --bin stop
+```
+
+```text title="运行输出（节选）"
+   2: core::panicking::panic_bounds_check
+             at /rustc/…/library/core/src/panicking.rs:271:5
+   3: stop::nightly_limit
+             at ./src/bin/stop.rs:3:5
+   4: stop::check
+             at ./src/bin/stop.rs:7:5
+   5: stop::main
+             at ./src/bin/stop.rs:12:32
+```
+
+PowerShell 分两步：先 `$env:RUST_BACKTRACE = 1`，再运行 `cargo run -q --bin stop`。跳过 `core`、`std` 开头的几层，从第一个自己的文件往下读：`main` 第 12 行调用 `check(3, 2)`，一路传到了 `nightly_limit`。JS 的 `error.stack` 总是带着，Rust 要打开这个变量才收集，因为收集一次不便宜。`Result` 不带调用栈，所以才要靠每一层补上下文。
+
+**panic 之后发生什么。** 默认会从出事的函数开始，一层层退出，每退一层就把那里的变量清理掉。这叫栈展开：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/unwind.rs" lines="3-24"
+```
+
+```bash
+cargo run -q --bin unwind
+```
+
+```text title="运行输出"
+thread 'main' (48251053) panicked at src/bin/unwind.rs:14:31:
+内置制度应当写着每晚额度
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+收起报告：读制度
+收起报告：核对
+接住了吗：true
+```
+
+`struct Report(&'static str);` 是 8.4 提过的元组结构体，数据没有字段名，用 `self.0` 取第一个。两份报告都照常收起，所以文件会关上，锁也会放开。`catch_unwind` 能在外层接住，但它不是 `try/catch`：发布时可以设成 `panic = "abort"`，那时程序直接结束，什么也接不住。它用在不能一起倒下的边界，例如 8.10 里一条线程 panic 不影响别的线程、Web 框架不让一个请求拖垮整个服务。本课的判题也靠它，把你代码里的 panic 变成一条失败说明。
+
+### `Box<dyn Error>` 和返回 `Result` 的 `main`
+
+给每一层都定义错误枚举，对十几行的小工具来说太重。最省事的写法是让 `main` 也返回 `Result`，错误类型写成 `Box<dyn Error>`，意思是「装着任意一种错误的盒子」：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/box_main.rs" lines="1-10"
+```
+
+标准库给所有错误类型都准备了到 `Box<dyn Error>` 的 `From`，字符串也有，所以三处 `?` 遇到三种不同的错误都能转换。分别给一个不存在的文件和一个内容不是数字的文件：
+
+```bash
+cargo run -q --bin box_main -- not-installed/v2.txt
+cargo run -q --bin box_main -- Cargo.toml
+```
+
+```text title="运行输出"
+Error: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+Error: ParseIntError { kind: InvalidDigit }
+```
+
+代价也在这两行里：
+
+- **给人看的话没了**。`main` 交出错误时，标准库用的是 `{:?}` 调试格式，不是 `Display`。
+- **不知道是哪个文件**。`?` 只转换类型，不会补路径。
+- **退出码只能是 1**。申请人填错和制度文件坏了，脚本分不出来。要自己决定退出码，`main` 就返回 `ExitCode`，像本课的 `main.rs` 那样。
+- **调用方不能用 `match` 按变体分**。只剩「某种错误」，要区分就得逐个猜类型：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/boxed.rs" lines="6-22"
+```
+
+```bash
+cargo run -q --bin boxed
+```
+
+```text title="运行输出"
+没有这个文件.txt 读不到：No such file or directory (os error 2)
+Cargo.toml 不是数字：InvalidDigit
+```
+
+`is` 和 `downcast_ref` 在运行时看盒子里是不是某个类型。里层多了一种错误，这里不会有任何提醒，而枚举加 `match` 会编译不过。所以它适合只有自己用的脚本、示例和测试，不适合给别人调用的函数。
+
+它默认还不能交给别的线程，因为没有保证里面的错误可以过线程。要从线程或异步任务里返回，写成 `Box<dyn Error + Send + Sync>`，`?` 照样能转换。`Send` 和 `Sync` 在 8.10 讲。
+
+### `thiserror` 和 `anyhow` 省了什么
+
+真实项目里很少手写整份 `errors.rs`，通常用两个第三方库。怎么把库加进项目、版本号怎么写，8.9 会讲，这里先看它们替你写了什么。示例单独放在一个包里，第一次运行要联网下载：
+
+```bash
+cd crates
+cargo run -q --bin derived
+```
+
+**`thiserror` 生成 `errors.rs` 里那些重复的 `impl`。** 同样的三个枚举：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/crates/src/bin/derived.rs" lines="9-39"
+```
+
+```text title="运行输出"
+申请输入无效
+  原因：晚数必须是整数
+  原因：invalid digit found in string
+无法获取制度额度
+  原因：无法读取制度文件 not-installed/v2.txt
+  原因：No such file or directory (os error 2)
+请选择差旅制度 travel/expense-policy@v1 或 travel/expense-policy@v2
+```
+
+提示文字、错误链和本课手写的那一份一样，不算开头的导入，95 行变成 31 行。对照着看省掉的三段：
+
+| 标注 | 代替手写的哪一段 |
+| --- | --- |
+| `#[error("…")]` | `impl Display` 里 `match` 的一个分支 |
+| `#[source]`，或字段名就叫 `source` | `impl Error` 里 `source()` 的一个分支 |
+| `#[from]` | 一段 `impl From`，并且同时当作 `#[source]` |
+
+枚举本身、每个变体带什么数据、哪里要 `map_err`，仍然要你自己设计。例如晚数和金额的底层错误都是 `ParseIntError`，不能都写 `#[from]`：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/crates/src/bin/bad_two_from.rs" lines="5-11"
+```
+
+```bash
+cargo check -q --bin bad_two_from
+```
+
+```text title="运行输出（节选）"
+error[E0119]: conflicting implementations of trait `From<ParseIntError>` for type `InputError`
+  --> src/bin/bad_two_from.rs:10:20
+   |
+ 8 |     NightsNumber(#[from] ParseIntError),
+   |                    ---- first implementation here
+ 9 |     #[error("金额必须是整数元")]
+10 |     AmountNumber(#[from] ParseIntError),
+   |                    ^^^^ conflicting implementation for `InputError`
+```
+
+一种来源只能对应一个变体，`?` 才知道转成哪个。需要由当前位置决定含义时，还是得用 `map_err`。练习里手写一遍，就是为了看见 `?`、`Display`、`source()` 之间的关系。之后换成 `thiserror`，报错时才知道它展开成了什么。
+
+**`anyhow` 用在应用最外层。** 它提供一个能装任意错误的 `anyhow::Error`，和 `Box<dyn Error>` 相似，多了补上下文的 `context`：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/crates/src/bin/anyhow_main.rs" lines="1-20"
+```
+
+```bash
+cargo run -q --bin anyhow_main -- not-installed/v2.txt
+cd ..
+```
+
+```text title="运行输出"
+Error: 无法读取制度文件 not-installed/v2.txt
+
+Caused by:
+    No such file or directory (os error 2)
+```
+
+路径补上了，`Caused by` 按错误链列出原因，都是给人看的文字。`ensure!` 在条件不成立时返回错误。退出码仍然是 1，调用方仍然不能按变体匹配。
+
+| 写在哪里 | 用什么 | 为什么 |
+| --- | --- | --- |
+| 给别人用的库、要分原因处理的层 | 自己的枚举，可配 `thiserror` | 调用方能 `match` |
+| 应用最外层，出错只报告后退出 | `anyhow` | 不用给每种失败起名 |
+| 不想加依赖的小脚本 | `Box<dyn Error>` | 标准库自带 |
+
+本课的命令行要给两种退出码，所以核对层交出 `CheckError`，不用 `anyhow`。
+
 ## 动手写
 
 在仓库根目录执行 `pnpm lesson start 8.5`，修改 `workspace/8.5/src/`。以下 Cargo 命令在 `workspace/8.5` 执行，`pnpm lesson test 8.5` 每次回到仓库根目录执行。起始代码应满足 **0/9** 条。
@@ -87,7 +424,7 @@ match "两晚" -> Err(ParseIntError { kind: InvalidDigit })
 
 ### 第 1 步　分开报告格式错误和范围错误
 
-在 `src/lib.rs` 里替换 `parse_nights` 和 `parse_amount` 两个占位函数。晚数需在 1 到 365 之间，金额允许从 0 到 1000000 元。两处问号前的 `map_err` 各选一个变体，这样调用方能知道哪个字段需要修改。负数、小数、带「元」的字符串和超出 `u32` 表示范围的数字会在解析时失败；像 `366` 这样的晚数由范围条件拒绝。
+在 `src/lib.rs` 里替换 `parse_nights` 和 `parse_amount` 两个占位函数。晚数需在 1 到 365 之间，金额允许从 0 到 1000000 元。两处问号前的 `map_err` 各选一个变体，这样调用方能知道哪个字段需要修改。`map_err` 把 `parse` 给的原始错误放进变体，不要丢掉它另造一个：里面的 `InvalidDigit`、`PosOverflow` 说明了到底是哪里不对。负数、小数、带「元」的字符串和超出 `u32` 表示范围的数字会在解析时失败；像 `366` 这样的晚数由范围条件拒绝。
 
 ```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step1/src/lib.rs" lines="12-26"
 ```
@@ -96,7 +433,7 @@ match "两晚" -> Err(ParseIntError { kind: InvalidDigit })
 
 ### 第 2 步　把制度读取和输入校验接进核对流程
 
-在 `src/errors.rs` 文件末尾，把空的 `impl Error for CheckError {}` 替换为下面三段实现。两个 `From` 各定义一种从内层到外层的转换，`source()` 可以沿包装追到内层。
+在 `src/errors.rs` 文件末尾，把空的 `impl Error for CheckError {}` 替换为下面三段实现。两个 `From` 各定义一种从内层到外层的转换，`?` 靠它们自动转换。`source()` 可以沿包装追到内层，漏了它，或者跳过一层直接交出最里面的原因，判题会把来源链逐层列出来对比。处处写 `map_err(CheckError::Input)?`、不写 `From` 也能得到同样的结果，判题不查用的是哪一种。
 
 ```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step2/src/errors.rs" lines="82-101"
 ```
@@ -113,6 +450,11 @@ match "两晚" -> Err(ParseIntError { kind: InvalidDigit })
 
 在 `check` 下方追加 `read_rate`。借用 `path` 读文件，失败时把路径连同 `io::Error` 放进 `PolicyError::Read`。读到文本后先去除文件末尾的换行等两侧空白，再解析整数。额度限定为 1 到 100000 元。文件不存在、文件内容不是有效 UTF-8、额度非法，这些都属于制度故障。用户不能通过重填金额修好制度文件。
 
+`map_err` 那一行有两处新东西：
+
+- `|source| PolicyError::Read { path, source }` 是闭包，竖线中间是参数，写法像箭头函数，8.7 细讲。`map_err` 只在失败时调用它，参数就是 `io::Error`。前面的 `map_err(InputError::NightsNumber)` 直接把变体名当函数传，这里要多带一个 `path`，才需要自己写。
+- 同一行先借用 `&path`，又把 `path` 移进错误里，并不冲突。`read_to_string` 返回时借用已经结束，它交出的文本和错误都不引用 `path`，闭包这时可以把它拿走。成功的话闭包不会执行，`path` 随函数结束清理。
+
 ```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step2/src/lib.rs" lines="51-61"
 ```
 
@@ -128,12 +470,12 @@ travel/expense-policy@v2 → Err(Input(NightsNumber(ParseIntError { kind: Invali
 
 ### 第 3 步　在命令行边界决定用户能做什么
 
-在 `src/main.rs` 顶部用以下两条导入替换 `use lesson_8_5_error_handling::check;`，保留 `Path` 和 `ExitCode` 的原有导入。
+`src/main.rs` 的 `main` 已经写好，用 8.4 讲过的切片模式按参数个数分发：`[]` 是没有参数，`[policy, nights, amount]` 是正好三个。在文件顶部用以下两条导入替换 `use lesson_8_5_error_handling::check;`，保留 `Path` 和 `ExitCode` 的原有导入。
 
 ```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step3/src/main.rs" lines="1-2"
 ```
 
-把同文件的 `report` 函数整体替换。对 `Ok` 里的两种结论都输出业务结果，对 `Err` 则按枚举变体写标准错误并返回相应退出码。这里对系统错误额外显示 `source()` 提供的底层原因。这是供维护者使用的本地终端工具；到 Web 服务边界再决定哪些诊断只留在服务端。
+把同文件的 `report` 函数整体替换。对 `Ok` 里的两种结论都输出业务结果，对 `Err` 则按枚举变体写标准错误并返回相应退出码。这里对系统错误额外显示 `source()` 提供的底层原因。额度超出范围这一种没有底层原因，`if let` 会跳过它，不要打印出 `原因：None`。这是供维护者使用的本地终端工具；到 Web 服务边界再决定哪些诊断只留在服务端。
 
 ```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/steps/step3/src/main.rs" lines="40-63"
 ```
@@ -165,7 +507,35 @@ echo $?
 
 ### 用问号时编译器提示无法转换错误
 
-在 `parse_nights` 中去掉 `.map_err(InputError::NightsNumber)`，直接写 `text.parse::<u32>()?`，`cargo check --locked` 会报告 `E0277`。此时问号左边的错误为 `ParseIntError`，函数签名的错误为 `InputError`。核对层的两个 `From` 管的是另一层。恢复 `map_err`，在这里指定「晚数格式」这个字段。
+在 `parse_nights` 中去掉 `.map_err(InputError::NightsNumber)`，直接写 `text.parse::<u32>()?`，`cargo check --locked` 会报告 `E0277`。示例目录 `lessons/stage-8/8-5-error-handling/examples` 里有一份最小的复现：
+
+```rust file="../../../../lessons/stage-8/8-5-error-handling/examples/src/bin/bad_missing_map_err.rs" lines="3-11"
+```
+
+```bash
+cargo check -q --bin bad_missing_map_err
+```
+
+```text title="运行输出（节选）"
+error[E0277]: `?` couldn't convert the error to `InputError`
+ --> src/bin/bad_missing_map_err.rs:9:37
+  |
+8 | pub fn parse_nights(text: &str) -> Result<u32, InputError> {
+  |                                    ----------------------- expected `InputError` because of this
+9 |     let nights = text.parse::<u32>()?;
+  |                       --------------^ the trait `From<ParseIntError>` is not implemented for `InputError`
+  |                       |
+  |                       this can't be annotated with `?` because it has type `Result<_, ParseIntError>`
+  |
+note: `InputError` needs to implement `From<ParseIntError>`
+ --> src/bin/bad_missing_map_err.rs:4:1
+  |
+4 | pub enum InputError {
+  | ^^^^^^^^^^^^^^^^^^^
+  = note: the question mark operation (`?`) implicitly performs a conversion on the error value using the `From` trait
+```
+
+从下往上读：主标注说缺的是 `From<ParseIntError>`；左边的标注说 `parse` 给的错误是 `ParseIntError`；上面的标注说函数签名要的是 `InputError`。最后的 `note` 解释了原因，`?` 要靠 `From` 转换。照 `note` 补一个 `From` 能编译，但晚数和金额的错误类型一样，补了就分不清是哪个字段。核对层的两个 `From` 管的是另一层。恢复 `map_err`，在这里指定「晚数格式」这个字段。
 
 ### 输入「两晚」时程序直接 panic
 
@@ -182,6 +552,10 @@ echo $?
 ### 找不到制度文件时却提示申请人改输入
 
 把 `report` 里 `CheckError::Policy` 分支的「系统错误」前缀和退出码改成「输入错误」和 2，最后一条核对命令就会把故障交给申请人。用 `CheckError` 的两个分支分别报告并退出，脚本也能根据退出码采取不同动作。
+
+### 提示都对，判题却说没有保留原始错误
+
+把 `map_err(InputError::NightsNumber)` 改成 `map_err(|_| …)`，自己另造一个错误放进去，命令行的输出完全一样。维护者用 `source()` 往里查时，看到的却是编出来的原因：`4294967296` 明明是超出范围，查到的是「不是数字」。「晚数接受 1 到 365 的整数，分别报告格式错误和范围错误」会失败，说明里写着 `parse` 给出的原始错误。`map_err` 的闭包里出现 `|_|`，就说明有一个原因被丢掉了，先想想调用方需不需要它。
 
 ## 自测题
 
@@ -233,6 +607,22 @@ echo $?
   explanation="source() 沿错误对象保存的引用查找原因。它可以返回 io::Error 这样的原因，但不会从显示文本或日志里重建错误对象。"
 />
 
+<Quiz
+  type="single"
+  question="下面哪一处最适合用 expect？"
+  options={['程序内置的 "650" 在启动时解析成数字', '读取用户在命令行里填写的住宿晚数', '打开管理员手工维护的制度文件', '向制度服务发请求，等待它返回额度']}
+  answer={1}
+  explanation="内置文本由写代码的人保证，解析失败说明程序写错了，应当停下来改代码。另外三处换一种输入或环境就会失败，是预料得到的情况，要返回 Result。"
+/>
+
+<Quiz
+  type="single"
+  question="一个 crate 要给别的团队调用，对方需要在文件缺失时重试、额度非法时报警。错误类型选哪一种？"
+  options={['anyhow::Error，用 context 写清每一步在做什么', 'Box<dyn Error>，标准库自带，不用多加一个依赖', '自己定义枚举，可以用 thiserror 生成重复的实现', 'String，把原因拼成一句话，对方按文字内容判断']}
+  answer={3}
+  explanation="对方要按原因选择不同的处理，枚举能直接 match，新增一种失败时编译器也会提醒。anyhow 和 Box<dyn Error> 只剩某种错误，要靠猜类型。文字改一个字，对方的判断就失效。"
+/>
+
 ## 练习
 
 按三个步骤完成工具。以下命令都从仓库根目录运行。已有练习目录时从当前代码继续。
@@ -243,7 +633,7 @@ pnpm lesson test 8.5
 pnpm lesson demo 8.5 --mine
 ```
 
-单笔核对完成时，用空白分隔输出 `制度=…`、`上限=…` 和 `结果=…`，结果为「可报销」或「超出上限」。单笔核对出错时，标准输出为空。输入提示包含「输入错误」及对应字段；系统提示包含「系统错误」，读取失败时报告路径与「原因：」后的底层诊断。
+单笔核对完成时，用空白分隔输出 `制度=…`、`上限=…` 和 `结果=…`，结果为「可报销」或「超出上限」。单笔核对出错时，标准输出为空。输入提示包含「输入错误」及对应字段，不同的错误给不同的提示；系统提示包含「系统错误」，读取失败时还要有路径。系统错误有更底层的原因时，写在「原因：」后面，没有就不写。
 
 - 晚数接受 1 到 365 的整数，分别报告格式错误和范围错误
 - 金额接受 0 到 1000000 的整数，分别报告格式错误和范围错误
@@ -260,6 +650,8 @@ pnpm lesson demo 8.5 --mine
 - `Result` 把预期失败放进返回类型。超限申请可以是一次正常完成的核对。
 - `map_err` 补充当前层的含义，`?` 取出成功值或通过 `From` 提前返回错误。
 - 上层用错误变体选择处理方法，用 `source()` 追溯底层原因。
+- 预料得到的失败返回 `Result`，程序自己写错了才 panic。`unwrap` 和 `expect` 只用在测试、示例和已经保证过的地方。
+- 库和要分情况处理的层定义具体的错误类型，`thiserror` 能生成重复的实现。应用最外层可以用 `anyhow`，小脚本可以用 `Box<dyn Error>`，代价是调用方不能按变体匹配。
 
 ## 延伸阅读
 
@@ -267,3 +659,6 @@ pnpm lesson demo 8.5 --mine
 - [Rust 语言参考 · 问号的传播规则](https://doc.rust-lang.org/reference/expressions/operator-expr.html#the-try-propagation-expression)
 - [Rust 标准库 · Error::source](https://doc.rust-lang.org/std/error/trait.Error.html#method.source)
 - [Rust 标准库 · read_to_string](https://doc.rust-lang.org/std/fs/fn.read_to_string.html)
+- [Rust 官方教程 · 要不要 panic](https://doc.rust-lang.org/book/ch09-03-to-panic-or-not-to-panic.html)
+- [Rust 标准库 · Option 的方法](https://doc.rust-lang.org/std/option/index.html#method-overview)
+- [thiserror 文档](https://docs.rs/thiserror/latest/thiserror/)、[anyhow 文档](https://docs.rs/anyhow/latest/anyhow/)

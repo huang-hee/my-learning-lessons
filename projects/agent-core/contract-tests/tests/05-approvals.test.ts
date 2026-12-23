@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   expectContiguous,
   expectSingleTerminalAtEnd,
+  firstOf,
   ofType,
   readEvents,
   readUntilClosed,
@@ -158,6 +159,22 @@ describe('第 5 步 工具：人工确认', () => {
     expect((await api.getRun(run.id)).status).toBe('waiting_approval');
   });
 
+  it('批准的参数里有落单的代理项转义返回 400 invalid_request，调用仍在等待确认', async () => {
+    const { api, run, stream, callId } = await waitForApproval();
+    stream.close();
+    await api.expectError(
+      400,
+      'invalid_request',
+      'POST',
+      `/v1/runs/${run.id}/approvals/${callId}`,
+      {
+        rawBody: '{"decision":"approve","arguments":{"title":"\\ud83d","content":"内容"}}',
+        headers: { 'Content-Type': 'application/json' },
+      },
+    );
+    expect((await api.getRun(run.id)).status).toBe('waiting_approval');
+  });
+
   it('任务存在但 call_id 不存在时返回 404 not_found，即使请求体不是合法 JSON 也先判断存在性', async () => {
     const { api, run, stream } = await waitForApproval();
     stream.close();
@@ -203,7 +220,7 @@ describe('第 5 步 工具：人工确认', () => {
   it('对不需要确认、已经执行完的调用提交决定返回 409 run_not_waiting_approval', async () => {
     const api = fixture().api;
     const { run, events } = await runToEnd(api, scenario('tool-auto'));
-    const callId = ofType(events, 'tool.requested')[0]!.data.call_id!;
+    const callId = firstOf(events, 'tool.requested').data.call_id!;
     await api.expectError(
       409,
       'run_not_waiting_approval',
@@ -223,7 +240,7 @@ describe('第 5 步 工具：人工确认', () => {
       const events = await readEvents(stream, {
         until: (event) => event.type === 'tool.approval_required',
       });
-      const calculatorCall = ofType(events, 'tool.requested')[0]!.data.call_id!;
+      const calculatorCall = firstOf(events, 'tool.requested').data.call_id!;
       await api.expectError(
         409,
         'run_not_waiting_approval',

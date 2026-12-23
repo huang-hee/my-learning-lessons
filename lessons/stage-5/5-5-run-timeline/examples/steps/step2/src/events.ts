@@ -1,8 +1,12 @@
+// Agent 服务的任务事件，字段与 projects/agent-core/spec 一致，和 1.9 用的是同一份约定。
+// 这个文件是现成的，练习里不用改。
+
+// region types
 type ErrorDetail = { code: string; message: string };
 
 type Payloads = {
   'run.started': Record<string, never>;
-  'run.completed': { output: string };
+  'run.completed': { output: string; truncated?: boolean };
   'run.failed': { error: ErrorDetail };
   'run.cancelled': Record<string, never>;
   'message.delta': { message_id: string; delta: string };
@@ -32,3 +36,4 @@ export type AgentEvent = {
     data: Payloads[Kind];
   };
 }[keyof Payloads];
+// endregion types

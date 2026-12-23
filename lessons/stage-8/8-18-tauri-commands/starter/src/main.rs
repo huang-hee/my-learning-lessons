@@ -1,17 +1,22 @@
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
-use travel_policy::read_policy;
+use travel_desk::drafter::TemplateDrafter;
+use travel_desk::policy::SampleDirectory;
+use travel_desk::{Backend, configure, context};
 
 fn main() {
-    let Some(directory) = std::env::args_os().nth(1) else {
-        println!("运行方式：cargo run --locked --quiet -- <样本目录>");
-        return;
+    let samples = std::env::args_os()
+        .nth(1)
+        .map_or_else(|| PathBuf::from("samples"), PathBuf::from);
+    let backend = Backend {
+        source: Arc::new(SampleDirectory(samples)),
+        drafter: Arc::new(TemplateDrafter {
+            pause: Duration::from_millis(120),
+        }),
     };
-    let root = Path::new(&directory);
-    for (library, version) in [("travel", 1), ("travel", 2), ("finance", 2)] {
-        match read_policy(root, library, "expense-policy", version) {
-            Ok(document) => println!("{library} v{version}｜{}", document.text.trim_end()),
-            Err(error) => println!("{library} v{version}｜{error:?}"),
-        }
-    }
+    configure(tauri::Builder::default(), backend)
+        .run(context())
+        .expect("无法启动差旅制度台");
 }

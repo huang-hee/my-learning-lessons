@@ -1,7 +1,6 @@
 use async_stream::stream;
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, State, rejection::PathRejection},
     response::{
         IntoResponse, Response,
         sse::{Event, Sse},
@@ -9,17 +8,22 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-use crate::{AppState, POLICIES};
+use crate::{
+    error::ApiError,
+    fixture::{AppState, POLICIES},
+};
 
 pub async fn events(
-    Path(run_id): Path<String>,
+    run_id: Result<Path<String>, PathRejection>,
     State(state): State<AppState>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, ApiError> {
+    let Path(run_id) = run_id?;
     let policy = POLICIES
         .into_iter()
         .find(|policy| policy.run_id == run_id)
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let mut passages = (state.source)(policy);
+        .ok_or(ApiError::NotFound)?;
+    // 响应头还没发出，打不开来源仍能返回 500。
+    let mut passages = (state.source)(policy)?;
     let stream = stream! {
         let message_id = format!("msg_{run_id}");
         let mut seq = 1;

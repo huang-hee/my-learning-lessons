@@ -70,7 +70,7 @@ impl Tool {
             Self::Calculator => {
                 let expression = args["expression"].as_str().expect("已校验表达式");
                 let value = evaluate(expression)?;
-                Ok(ToolOutput::Value(json!({"value": value})))
+                Ok(ToolOutput::Value(json!({"value": number(value)})))
             }
             Self::SaveNote => Ok(ToolOutput::Note {
                 title: args["title"].as_str().expect("已校验标题").into(),
@@ -82,6 +82,17 @@ impl Tool {
                 Ok(ToolOutput::Value(json!({"done": true})))
             }
         }
+    }
+}
+
+/// `serde_json` 把 `3.0_f64` 写成 `3.0`。整数值转成 i64，写出来才是 `3`；`-0.0` 也随之变成 `0`。
+/// 超过 2^53 时 f64 已经表示不了每一个整数，保持原样。
+fn number(value: f64) -> Value {
+    const MAX_SAFE: f64 = 9_007_199_254_740_992.0;
+    if value.fract() == 0.0 && value.abs() <= MAX_SAFE {
+        json!(value as i64)
+    } else {
+        json!(value)
     }
 }
 
@@ -223,6 +234,13 @@ mod tests {
         assert_eq!(evaluate("8 / 2 / 2").unwrap(), 2.0);
         for invalid in ["1 / 0", "(2 + 3", "1..0 + 2", "1 2", "2 + javascript()"] {
             assert!(evaluate(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn integral_results_are_written_without_a_fraction() {
+        for (value, text) in [(3.0, "3"), (-0.0, "0"), (-5.0, "-5"), (3.5, "3.5")] {
+            assert_eq!(number(value).to_string(), text);
         }
     }
 

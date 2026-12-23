@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import signal
 import socket
 import sqlite3
 from collections.abc import Callable, Iterator
@@ -76,6 +77,11 @@ async def serve(config: Config) -> None:
                     ),
                     on_shutdown=core.bus.close,
                 )
+                # 服务退出时 uvicorn 会恢复原来的信号处理。同一个信号可能稍后再来一次
+                # （见 AgentServer），那时收尾已经开始，不该再被它打断、变成非 0 的退出码，
+                # 所以让「原来的处理」是忽略
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    signal.signal(sig, signal.SIG_IGN)
                 await server.serve(sockets=[sock])
 
 

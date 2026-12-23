@@ -11,7 +11,7 @@ from lesson_kit import await_within
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from local_http import first_event, serve
+from local_http import first_event, frames, serve
 
 
 # region close
@@ -101,8 +101,11 @@ async def native() -> None:
         serve(server) as url,
         httpx.AsyncClient(base_url=url, trust_env=False, timeout=2) as client,
     ):
-        async with client.stream("GET", "/native") as response:
-            print("自动编码", await first_event(response, "delta"))
+        async with (
+            client.stream("GET", "/native") as response,
+            aclosing(frames(response)) as messages,
+        ):
+            print("自动编码", await first_event(messages, "delta"))
         await await_within(closed.wait(), seconds=1, note="等待原生 SSE 生成器关闭")
         print("自动编码路由断开后已清理")
 

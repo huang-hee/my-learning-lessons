@@ -1,4 +1,6 @@
-#[derive(Debug, PartialEq, Eq)]
+use field_names::FieldNames;
+
+#[derive(Debug, PartialEq, Eq, FieldNames)]
 pub struct Policy {
     pub library: &'static str,
     pub document: &'static str,

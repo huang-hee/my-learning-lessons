@@ -31,6 +31,8 @@ prerequisites:
 ```json file="../../../../projects/edge-policy-rust/contracts/policy-response.deny.json" lines="1-12"
 ```
 
+按操作找 scope 之前，边车先检查身份本身。请求 ID、租户、主体或某一项权限为空、格式不对时，返回 `403` 和 `identity_invalid`。Edge 验证令牌时已经查过一遍，边车仍要自己查，因为租户一致性检查靠不住这种情况。它比较「上下文里的租户」和「资源的租户」是否相同，两边都是空字符串时，结果正好是相同。判断有没有租户，要放在比较是不是同一个租户之前。
+
 ### 限制请求数量和正在执行的数量
 
 设每分钟有 2 次提交预算，同时只允许 1 个动作执行。第一个动作仍在执行时，即使还有提交预算，也可能因为执行名额已满被拒绝。反过来，若两个动作都很快完成，执行名额已经归还，本分钟的第三次提交仍会超出预算。
@@ -40,7 +42,74 @@ prerequisites:
 | 速率 | 一个时间窗口内计入预算的请求 | 进入新窗口 |
 | 并发 | 当前已经占用执行名额的操作 | 每个操作结束后 |
 
-课内用 `reset()` 手动模拟换窗。参考边车按租户计数，以实际时间划分固定窗口，超限时返回 HTTP `429` 和 `retryAfterSeconds`。并发名额跟着执行操作走，课内用同步闭包观察名额的借出与归还。
+课内用 `reset()` 手动模拟换窗。参考边车以实际时间划分固定窗口，超限时返回 HTTP `429` 和 `retryAfterSeconds`。它按两层计数，两层都有余量才放行。
+
+- **每个成员**：同一租户的每个用户各有一份额度，默认是租户额度的一半。被拒绝的请求也计入，反复试探会先用完自己的这一份。
+- **整个租户**：所有成员合计，只计通过了策略检查的请求。
+
+只按租户计数时，一个没有 `runs:write` 权限的实习生反复点「创建运行」，每次都得到 `403`，却会用完全公司的额度，有权限的同事第一次请求就得到 `429`。只按成员计数时，人多的租户又没有总量上限。
+
+### 判断和加一要在同一步完成
+
+「先读出已用次数，没到上限就加一写回去」分成两步，两个线程就能同时读到同一个旧值，各自放行一次，计数却只加了一。Node 里同一段同步代码不会被别的请求打断，内存里的计数遇不到这个问题。Rust 的服务用多个线程处理请求，两步之间随时会插进别的线程。
+
+预算设成 50000，8 个线程各提交 50000 次，同样的判断换三种写法，在仓库根目录运行：
+
+```bash
+cargo run --quiet --manifest-path lessons/stage-12/12-6-policy-limits/examples/Cargo.toml --bin budget
+```
+
+```text title="运行输出（后两行的数字每次可能不同）"
+fetch_update             放行 50000 次
+先 load，再 store        放行 317524 次
+先 load，再 fetch_add    放行 50007 次
+```
+
+`fetch_update` 把判断和加一做成一个原子操作，每次都恰好等于预算。第二种先 `load` 判断，再 `store` 写回加一后的值，会把别人刚加上的次数覆盖掉，所以多放行好几倍。第三种先 `load` 判断，再 `fetch_add` 加一，只在快到上限时出错，每次多放几个，压测时不容易发现。三种写法单线程跑结果都对，一个请求一个请求地试，看不出差别。
+
+### 函数返回了，操作不一定结束
+
+并发名额要占到操作真正结束。写过 JavaScript 的人对这个坑不陌生：
+
+```js file="../../../../lessons/stage-12/12-6-policy-limits/examples/release-too-early.mjs" region="少了 await"
+```
+
+传入一个要等 50 毫秒的操作，运行 `node lessons/stage-12/12-6-policy-limits/examples/release-too-early.mjs`，名额在操作结束之前就还了。
+
+```text title="运行输出"
+占用名额
+归还名额
+上游答复，操作结束
+```
+
+`operation()` 返回的是 Promise，请求还在路上，`finally` 已经把名额还了。改成 `return await operation()` 才会等到结果再归还。
+
+Rust 里的对应物是 `Future`。`async { … }` 写出来的是一个值，描述「要做什么」，和 Promise 不同的是，没有人 `.await` 它（或交给 `tokio::spawn`）之前，里面一行都不会执行。所以下面这个同步的 `run` 从来没有限制过异步操作。
+
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/src/bin/leaky_permit.rs" region="同步的 run"
+```
+
+示例把上限设成 1，连续传入两个要等 200 毫秒的异步操作，再把拿到的两个 `Future` 交给 `tokio::spawn`。
+
+```bash
+cargo run --quiet --manifest-path lessons/stage-12/12-6-policy-limits/examples/Cargo.toml --bin leaky_permit
+```
+
+```text title="运行输出"
+第一次 run 已经返回，空闲名额 1
+第一个操作完成
+第二个操作完成
+每个操作要等 200 毫秒，两个同时在跑: true
+```
+
+第一个操作还没开始，名额就已经空出来了，第二个没有被拒绝，两个同时在跑。编译没有报错，也没有任何警告，限制却不存在。
+
+名额的归还靠守卫对象。`try_acquire` 返回一个 `SemaphorePermit`，它被丢弃（离开所在的作用域）时，`Drop` 里的代码把名额还给信号量，不用手写 `finally`。因此问题只剩一个：`_permit` 什么时候离开作用域。把 `run` 改成 `async fn`，在它里面 `.await` 操作：
+
+- **正常完成或返回错误**：`operation().await` 得到结果后，`run` 才执行到结尾，`_permit` 在这时丢弃。操作自己的错误是普通的返回值，走的是同一条路。
+- **中途取消**：客户端断开、外层超时，都会让 `run` 的 `Future` 被直接丢弃。它停在 `.await` 处时，局部变量存在 `Future` 里，会跟着一起丢弃，先丢弃没做完的操作，再丢弃 `_permit`。[8.11 讲过](/stage-8/8-11-async-tokio/)，取消就是丢弃 `Future`。
+
+如果在 `.await` 后面手动加回名额，取消时那一行不会执行，名额就永远少一个。几次断线之后，所有请求都会被拒绝。项目里的 `projects/edge-gateway/rust/src/policy.rs` 用的也是守卫：`check` 开头取得 `_permit`，等边车答复、解析完响应才离开函数。
 
 ### 按字节限制正文，按来源和验签结果判断请求
 
@@ -66,7 +135,7 @@ Webhook 的 HMAC-SHA256 校验使用发送方与接收方共享的密钥来验�
 <Command title="运行第 1 幕" command="pnpm lesson demo 12.6 --mine" />
 <Command title="检查第 1 步" command="pnpm lesson test 12.6" />
 
-第 1 幕显示 `reader` 得到 `insufficient_scope`，`operator` 得到 `Allow`。判题通过 **3/8** 条。若 1024 字节被拒，检查正文分支是否用了 `>`。
+第 1 幕显示 `reader` 得到 `insufficient_scope`，`operator` 得到 `Allow`。判题通过 **3/10** 条。若 1024 字节被拒，检查正文分支是否用了 `>`。
 
 ### 第 2 步　给窗口预算和并发名额各建一个计数器
 
@@ -75,7 +144,7 @@ Webhook 的 HMAC-SHA256 校验使用发送方与接收方共享的密钥来验�
 ```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="1-6"
 ```
 
-从 `#[derive(Clone)]` 开始替换 `PolicySidecar` 的结构体和 `impl`。以下两段接起来是完整定义。`fetch_update` 在低于上限时加一，到上限就返回错误。角色、方法和正文的检查仍在计数之前。
+从 `#[derive(Clone)]` 开始替换 `PolicySidecar` 的结构体和 `impl`。以下两段接起来是完整定义。`fetch_update` 在低于上限时加一，到上限就返回错误，中途被别的线程改过就用新值重新判断。角色、方法和正文的检查仍在计数之前。
 
 ```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="23-35"
 ```
@@ -83,9 +152,9 @@ Webhook 的 HMAC-SHA256 校验使用发送方与接收方共享的密钥来验�
 ```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="37-61"
 ```
 
-接着替换 `ConcurrencyLimiter` 的结构体和 `impl`。`Semaphore` 管理一组可借出的名额。`try_acquire` 有空位就返回一个名额，满了立即报错。把借到的名额存在 `_permit` 中，等 `operation()` 执行结束、`run` 离开作用域时，Tokio 会归还名额。
+接着替换 `ConcurrencyLimiter` 的结构体和 `impl`。`Semaphore` 管理一组可借出的名额。`try_acquire` 有空位就返回一个名额，满了立即报错。`run` 是异步函数，参数 `operation` 是一个返回 `Future` 的闭包，没拿到名额时连闭包都不会调用。把借到的名额存在 `_permit` 中，在它还活着的时候 `.await` 操作，操作完成、出错或被取消时，名额才归还。
 
-```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="67-85"
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/examples/steps/02/src/lib.rs" lines="67-89"
 ```
 
 <Command title="观察第 2 幕" command="pnpm lesson demo 12.6 --mine" />
@@ -94,11 +163,12 @@ Webhook 的 HMAC-SHA256 校验使用发送方与接收方共享的密钥来验�
 ```text title="运行输出（第 2 幕节选）"
 同一窗口再次提交: Deny { code: "rate_limited", reason: "当前窗口的动作数量已达上限" }
 新窗口首次提交: Allow
-前一个动作尚未完成: Ok(Err(Deny { code: "concurrency_limited", reason: "没有空闲执行名额" }))
-名额已归还: Ok("执行动作")
+第一个动作还在等上游: Err(Deny { code: "concurrency_limited", reason: "没有空闲执行名额" })
+等第一个动作结束: Ok("第一个动作完成")
+名额已归还: Ok("第三个动作执行了")
 ```
 
-判题通过 **5/8** 条。若第一个操作运行时第二个也成功，查看 `_permit` 是否在操作开始前就被释放。如果换窗后仍被限流，检查 `reset` 是否清零了 `check` 使用的同一个计数。
+判题通过 **7/10** 条。若第一个操作还在等上游时第二个也成功，查看 `_permit` 是否在 `.await` 之前就被释放。如果提示多个请求同时到达时放行总数和预算对不上，检查判断和加一是不是分成了两步。如果换窗后仍被限流，检查 `reset` 是否清零了 `check` 使用的同一个计数。
 
 ### 第 3 步　补上 Origin、Webhook 和关联字段
 
@@ -109,7 +179,7 @@ Webhook 的 HMAC-SHA256 校验使用发送方与接收方共享的密钥来验�
 
 最后替换 `check_webhook` 和 `trace_context`。验签器需要收到原始正文和签名头字段的值。`requestId` 跟踪一次请求，`runId` 关联业务运行。课内把两者放进一行演示输出，项目的结构化审计字段还保留租户和 `traceparent`。
 
-```rust file="../../../../lessons/stage-12/12-6-policy-limits/solution/src/lib.rs" lines="91-105"
+```rust file="../../../../lessons/stage-12/12-6-policy-limits/solution/src/lib.rs" lines="95-109"
 ```
 
 <Command title="观察第 3 幕" command="pnpm lesson demo 12.6 --mine" />
@@ -122,7 +192,7 @@ Webhook 的 HMAC-SHA256 校验使用发送方与接收方共享的密钥来验�
 requestId=req-1;runId=run-2
 ```
 
-判题通过 **8/8** 条。若验签正反用例得出相同结果，检查是否真的调用了 `verify` 并按它的返回值分支。
+判题通过 **10/10** 条。若验签正反用例得出相同结果，检查是否真的调用了 `verify` 并按它的返回值分支。
 
 ## 常见错误
 
@@ -138,9 +208,17 @@ requestId=req-1;runId=run-2
 
 旧窗口的计数没有清零，或者各实例各自维护了一份计数。克隆实例要共用计数，`reset()` 重置这一份。
 
+### 请求一起涌来时，放行的次数超过了预算
+
+先 `load` 判断、再 `store` 或 `fetch_add`，两步之间会插进别的线程。用 `fetch_update` 把判断和加一放进同一个原子操作，或者用一把锁把两步一起包住。
+
 ### 前一个动作没结束，第二个动作却已经执行
 
-Rust 中 `let _ = ...` 不绑定取到的值，名额会在该语句结束时归还。用 `_permit` 保存名额，让它覆盖整个 `operation()`。
+Rust 中 `let _ = ...` 不绑定取到的值，名额会在该语句结束时归还。用 `_permit` 保存名额，让它覆盖整个 `operation().await`。
+
+### 动作还在等上游，名额却已经还回去了
+
+`_permit` 只包住了 `operation()` 这次调用，得到 `Future` 后就离开了作用域，`.await` 写在作用域外面。让 `.await` 和 `_permit` 在同一个作用域里。
 
 ### 同一主机换了端口，来源检查仍通过
 
@@ -156,7 +234,7 @@ Rust 中 `let _ = ...` 不绑定取到的值，名额会在该语句结束时归
 
 <Quiz type="single" question="每分钟允许 2 次提交，两个操作都已经执行完。同一分钟的第三次提交会遇到什么？" options={['速率预算已用完', '并发名额仍被占用', '提交自动进入下一分钟', '第一个动作的权限过期']} answer={1} explanation="操作结束会归还并发名额，已经用掉的提交预算要等换窗才恢复。" />
 
-<Quiz type="single" question="只允许 1 个操作并发执行，第一个操作正在等待上游响应。第二个操作还在速率预算内，应如何处理？" options={['直接同时执行两个操作', '清零速率计数并继续执行', '先归还第一个操作的名额', '拒绝第二个操作，保留第一个名额']} answer={4} explanation="名额要覆盖第一个操作的整个执行过程。速率预算充足时也要满足并发限制。" />
+<Quiz type="single" question="只允许 1 个操作并发执行，第一个操作正在等待上游响应。第二个操作还在速率预算内，应如何处理？" options={['直接同时执行两个操作', '清零速率计数并继续执行', '先归还第一个操作的名额', '拒绝第二个操作，保留第一个名额']} answer={4} explanation="第一个操作停在 .await 处也算正在执行，名额要占到它真正结束。速率预算充足时也要满足并发限制。" />
 
 <Quiz type="single" question="白名单只有 https://app.example，现在收到 https://app.example:444。课内规则会怎样？" options={['主机相同就允许', '端口不同，返回 origin_denied', '同为 HTTPS 就允许', '把这个来源当成缺省值']} answer={2} explanation="协议、主机和端口共同决定 Origin。只比主机会把不同端口也归进白名单。" />
 
@@ -166,13 +244,23 @@ Rust 中 `let _ = ...` 不绑定取到的值，名额会在该语句结束时归
 
 ## 练习
 
-在 `workspace/12.6/src/lib.rs` 完成本课的策略。判题检查 8 条要求。
+在 `workspace/12.6/src/lib.rs` 完成本课的策略。判题检查 10 条要求，按步骤分组列出。
+
+**第 1 步**
 
 - 允许 operator 和 admin 提交 POST /v1/actions
 - 拒绝无动作权限的角色和不匹配的方法或路径
 - 允许恰好 1 KiB 的请求体并拒绝超限请求
+
+**第 2 步**
+
 - 同一窗口用完预算时拒绝，新窗口恢复预算
-- 并发名额用完时不执行动作，归还后可继续执行
+- 多个请求同时到达时，放行总数恰好等于预算
+- 异步动作没有结束时一直占着名额，名额用完就不执行新动作
+- 动作完成、出错或被取消后都归还名额
+
+**第 3 步**
+
 - 允许白名单中的 Origin 和缺省 Origin，拒绝其他来源
 - 把原始正文和签名交给验签器，仅在验签成功时允许
 - 保留 requestId 和 runId 两个关联字段
@@ -184,7 +272,7 @@ Rust 中 `let _ = ...` 不绑定取到的值，名额会在该语句结束时归
 ## 小结
 
 - Edge 执行入口策略，获准请求继续交给 BFF 判断资源归属和审批。
-- 速率按窗口扣预算，并发按操作占用名额，二者各自恢复容量。
+- 速率按窗口扣预算，判断和加一是同一个原子操作。并发按操作占用名额，守卫对象和 `.await` 在同一个作用域里，操作结束或被取消才归还。
 - Webhook 用受信任验签器验证原始正文，拒绝结果提供稳定的 `code` 和可读的 `reason`。
 
 ## 延伸阅读

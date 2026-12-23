@@ -1,0 +1,198 @@
+{
+  "cases": [
+    {
+      "title": "所有按键都在 KEY_DOWN_COMMAND 里按 event.key 分流",
+      "edits": [
+        {
+          "file": "src/ui/composer/keys.ts",
+          "find": [
+            "import {",
+            "  COMMAND_PRIORITY_HIGH,",
+            "  KEY_ARROW_DOWN_COMMAND,",
+            "  KEY_ARROW_UP_COMMAND,",
+            "  KEY_DOWN_COMMAND,",
+            "  KEY_ENTER_COMMAND,",
+            "  KEY_ESCAPE_COMMAND,",
+            "  mergeRegister,",
+            "  type LexicalEditor,",
+            "} from 'lexical';"
+          ],
+          "replace": [
+            "import {",
+            "  COMMAND_PRIORITY_HIGH,",
+            "  INSERT_LINE_BREAK_COMMAND,",
+            "  KEY_DOWN_COMMAND,",
+            "  type LexicalEditor,",
+            "} from 'lexical';"
+          ]
+        },
+        {
+          "file": "src/ui/composer/keys.ts",
+          "find": [
+            "  const whenOpen = (act: () => void) => (event: KeyboardEvent) => {",
+            "    if (!actions.isMenuOpen()) return false;",
+            "    event.preventDefault();",
+            "    act();",
+            "    return true;",
+            "  };",
+            "  const onEnter = (event: KeyboardEvent | null) => {",
+            "    // 返回 false，交给下一个处理者：Lexical 会插入换行",
+            "    if (!event || event.shiftKey) return false;",
+            "    event.preventDefault();",
+            "    if (event.repeat) return true;",
+            "    if (actions.isMenuOpen()) actions.confirm();",
+            "    else actions.submit();",
+            "    return true;",
+            "  };",
+            "  return mergeRegister(",
+            "    // 返回 true 表示处理完了：后面的回车、方向键命令都不再派发，按键留给输入法",
+            "    editor.registerCommand(KEY_DOWN_COMMAND, isComposingKey, COMMAND_PRIORITY_HIGH),",
+            "    editor.registerCommand(",
+            "      KEY_ARROW_DOWN_COMMAND,",
+            "      whenOpen(() => actions.move(1)),",
+            "      COMMAND_PRIORITY_HIGH,",
+            "    ),",
+            "    editor.registerCommand(",
+            "      KEY_ARROW_UP_COMMAND,",
+            "      whenOpen(() => actions.move(-1)),",
+            "      COMMAND_PRIORITY_HIGH,",
+            "    ),",
+            "    editor.registerCommand(KEY_ESCAPE_COMMAND, whenOpen(actions.dismiss), COMMAND_PRIORITY_HIGH),",
+            "    editor.registerCommand(KEY_ENTER_COMMAND, onEnter, COMMAND_PRIORITY_HIGH),",
+            "  );",
+            "}"
+          ],
+          "replace": [
+            "  return editor.registerCommand(",
+            "    KEY_DOWN_COMMAND,",
+            "    (event) => {",
+            "      if (isComposingKey(event)) return true;",
+            "      const open = actions.isMenuOpen();",
+            "      if (event.key === 'Enter' && event.shiftKey) editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false);",
+            "      else if (event.key === 'Enter') {",
+            "        if (!event.repeat) (open ? actions.confirm : actions.submit)();",
+            "      } else if (open && event.key === 'ArrowDown') actions.move(1);",
+            "      else if (open && event.key === 'ArrowUp') actions.move(-1);",
+            "      else if (open && event.key === 'Escape') actions.dismiss();",
+            "      else return false;",
+            "      event.preventDefault();",
+            "      return true;",
+            "    },",
+            "    COMMAND_PRIORITY_HIGH,",
+            "  );",
+            "}"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "不用正则的后行断言，从光标往左逐字找触发符",
+      "edits": [
+        {
+          "file": "src/ui/composer/trigger.ts",
+          "find": [
+            "  const term = (mention.exec(left) ?? command.exec(left))?.[0];",
+            "  return term?.replace(/^＠/, '@').replace(/^、/, '/') ?? null;",
+            "}"
+          ],
+          "replace": [
+            "  let spaces = 0;",
+            "  for (let at = left.length - 1; at >= 0; at--) {",
+            "    const char = left[at]!;",
+            "    const before = left[at - 1];",
+            "    if (char === '＠') return '@' + left.slice(at + 1);",
+            "    if (char === '@') return spaces === 0 && !(before && /[\\w.%+-]/.test(before)) ? left.slice(at) : null;",
+            "    if (char === '/') return !before || /\\s/.test(before) ? left.slice(at) : null;",
+            "    if (char === ' ' && ++spaces > 1) return null;",
+            "    if (char !== ' ' && !/[\\p{L}\\p{N}_-]/u.test(char)) return null;",
+            "  }",
+            "  return null;",
+            "}"
+          ]
+        },
+        {
+          "file": "src/ui/composer/trigger.ts",
+          "find": ["const mention = /(?<![\\w.%+-])[@＠][\\p{L}\\p{N}_-]*$/u;", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/ui/composer/trigger.ts",
+          "find": [
+            "const command = /(?<!\\S)[/、][\\p{L}\\p{N}_-]*(?: [\\p{L}\\p{N}_-]*)?$/u;",
+            ""
+          ],
+          "replace": ""
+        }
+      ]
+    },
+    {
+      "title": "过期结果用递增的编号判断，不中止请求",
+      "edits": [
+        {
+          "file": "src/ui/composer/remote.ts",
+          "find": ["  let controller: AbortController | null = null;", ""],
+          "replace": ["  let latest = 0;", ""]
+        },
+        {
+          "file": "src/ui/composer/remote.ts",
+          "find": ["    controller?.abort();", "    controller = null;", ""],
+          "replace": ["    latest++;", ""]
+        },
+        {
+          "file": "src/ui/composer/remote.ts",
+          "find": "      const { signal } = (controller = new AbortController());",
+          "replace": "      const turn = latest;"
+        },
+        {
+          "file": "src/ui/composer/remote.ts",
+          "find": "        load(signal).then(",
+          "replace": "        load(new AbortController().signal).then("
+        },
+        {
+          "file": "src/ui/composer/remote.ts",
+          "find": "            if (!signal.aborted) show({ status: 'ready', choices });",
+          "replace": "            if (turn === latest) show({ status: 'ready', choices });"
+        },
+        {
+          "file": "src/ui/composer/remote.ts",
+          "find": "            if (!signal.aborted) show({ status: 'failed', choices: [] });",
+          "replace": "            if (turn === latest) show({ status: 'failed', choices: [] });"
+        }
+      ]
+    },
+    {
+      "title": "引用节点用类字段保存 id，自己写 clone、importJSON 和 exportJSON",
+      "files": "classic-node"
+    },
+    {
+      "title": "链接写成「文字 <地址>」，标题不写成 Markdown 标题",
+      "edits": [
+        {
+          "file": "src/ui/composer/markdown.ts",
+          "find": "`[${escapeInline(label.trim())}](${href.replace(/&(?=#?\\w+;)/g, '&amp;')})`",
+          "replace": "`${escapeInline(label.trim())} <${href}>`"
+        },
+        {
+          "file": "src/ui/composer/rich-text.ts",
+          "find": "  { kind: 'mark', text: `${'#'.repeat(Number(element.localName[1]))} ` },\n",
+          "replace": "  { text: '【' },\n"
+        },
+        {
+          "file": "src/ui/composer/rich-text.ts",
+          "find": ["  ...oneLine(inside(element)),", "  newline,", "];"],
+          "replace": ["  ...oneLine(inside(element)),", "  { text: '】' },", "  newline,", "];"]
+        }
+      ]
+    },
+    {
+      "title": "草稿每次改动都立刻存，不防抖",
+      "edits": [
+        {
+          "file": "src/session/draft-store.ts",
+          "find": "      timer = setTimeout(flush, 300);",
+          "replace": ["      timer = setTimeout(flush, 0);", "      flush();"]
+        }
+      ]
+    }
+  ]
+}

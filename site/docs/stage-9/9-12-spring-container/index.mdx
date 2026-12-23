@@ -2,89 +2,858 @@
 lesson: '9.12'
 language: java
 goals:
-  - 说清依赖注入为什么把构造过程移到组装处
-  - 写出按类型注册、获取和关闭对象的最小容器
-  - 判断生命周期关闭与全局单例的差别
+  - 写出一个按构造器参数装配对象的迷你容器，说清 Spring 替你做了什么
+  - 判断一个类该用注解登记还是用 `@Bean` 方法登记，同类型有多个时让容器选对
+  - 说出一个 Bean 从创建到销毁的顺序，把初始化和收尾放在正确的位置
+  - 写一个切面，并解释为什么同一个类里面自己调自己时它不执行
+  - 看懂自动配置的条件评估报告，说出某个 Bean 为什么有、为什么没有
 prerequisites:
   - '9.6'
+  - '9.9'
 ---
-
-一个服务直接 `new` 依赖时，测试只能接受真实时钟和真实客户端。Spring 容器把对象创建集中到组装处，业务类只声明需要什么。
 
 ## 为什么需要
 
-React 组件通过 props 接收依赖，Java 服务也可以用构造器接收依赖。容器做的是登记、查找和关闭，不是把依赖藏进全局变量。
+一个 Agent 服务里的对象互相依赖：执行运行的 `AgentRunner` 要工具，工具要笔记存储，存储要文件路径。不用框架，就在启动时按顺序 `new`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/ByHand.java" region="assemble"
+```
+
+对象只有四个时，这是最好的写法。到了四十个，麻烦就来了：
+
+- 加一个依赖，要找到每个 `new` 它的地方，还要排对先后。
+- 关闭服务时，要按相反的顺序收尾：先停止接活，再写回文件，最后关连接。
+- 要给每次工具调用加审计日志，就得改每一个工具，漏掉一个也没有人发现。
+
+**Spring 容器**接管这三件事：创建对象并传好依赖，在固定的时机调用初始化和收尾方法，在对象外面套一层来加审计、事务、权限检查。代价是代码里看不到谁创建了谁，出问题时要知道容器在哪一步做了什么。所以这一节先自己写一个迷你容器，再看 Spring 多做了哪些，最后给工具调用加上审计切面。
+
+<Note>示例都在课程目录的 `examples/container` 里，是一个 Maven 工程。先在仓库根目录执行 `cd lessons/stage-9/9-12-spring-container/examples/container`，再运行 `mvn -q compile exec:java "-Dexec.mainClass=类名"`，每段示例下面写了类名。双引号不能省，PowerShell 会把没加引号的参数从点号处拆开。</Note>
 
 ## 原理
 
-![容器先注册依赖，再构造服务，最后按生命周期关闭对象。](./assets/flow.png)
+### 依赖注入：不自己找，等别人传
 
-依赖注入有三个动作。注册表保存类型到实例的映射，构造器把实例传给服务，容器关闭时通知可关闭对象。Spring 的 `ApplicationContext` 还会根据注解扫描 Bean，这节先用一个最小实现看清边界。
+同样是要用笔记存储，有两种写法：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/ByHand.java" region="inside"
+```
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/ByHand.java" region="outside"
+```
+
+第一种写死了用哪个实现、存在哪个文件。测试时换不成假的，两个工具各建一个存储，写进去的内容还会互相覆盖。第二种只声明「我需要一个 `NoteStore`」，谁来创建、是不是共用，由外面决定。这就叫**依赖注入**（dependency injection）。它只是「依赖从参数传进来」，不需要框架。
+
+容器做的是剩下那一步：看构造器要什么，就去把它创建好传进来。这一步要用到 Java 的两个机制。
+
+### 注解和反射
+
+**注解**（annotation）是贴在类、方法、参数上的标记，本身不执行任何代码。`@Override` 给编译器看，`@Test` 给 JUnit 看。自己也能定义一个：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/mini/Component.java" region="annotation"
+```
+
+默认的保留策略下，注解会写进 class 文件，运行时却读不到，所以要写 `RUNTIME`。它不是 TypeScript 的装饰器：装饰器是函数，会收到类并可以替换它；注解只是数据，要有别的代码来读它、决定怎么处理。
+
+**反射**（reflection）就是那段「别的代码」用的工具：在运行时拿到一个类，查它有哪些构造器、参数是什么类型、贴了哪些注解，还能调用它们。下面会用到四个方法：
+
+| 方法 | 作用 |
+| --- | --- |
+| `type.isAnnotationPresent(X.class)` | 这个类贴了 `@X` 吗 |
+| `type.getDeclaredConstructors()` | 全部构造器 |
+| `constructor.getParameterTypes()` | 构造器参数的类型 |
+| `constructor.newInstance(参数…)` | 调用构造器，等于 `new` |
+
+TypeScript 的类型编译后默认就没了，运行时不知道构造器要什么。打开 `emitDecoratorMetadata`，编译器会给带装饰器的类多写一份构造器的参数类型，NestJS 靠的就是它；但接口不是运行时的值，记下来只剩 `Object`。Java 的类型都写在 class 文件里，接口也在，容器可以直接读。
+
+### 自己写一个容器
+
+第一件事是**扫描**：到编译输出的目录里，找出某个包下贴了标记的类。
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/mini/MiniContainer.java" region="scan"
+```
+
+第二件事是**创建**：要一个类型的对象时，先看有没有现成的；没有就看构造器要什么，把每个参数也按同样的办法拿到，再调用构造器。
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/mini/MiniContainer.java" region="get"
+```
+
+`get` 调用 `create`，`create` 又对每个参数调用 `get`，这个递归就是「自动装配」的全部内容。`isAssignableFrom` 判断「能不能当作这个类型来用」，所以构造器写的是接口 `NoteStore`，也能找到它的实现 `MemoryNoteStore`。
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/mini/MiniMain.java" region="use"
+```
+
+```text title="mini.MiniMain 的输出"
+创建了 MemoryNoteStore
+创建了 SearchTool
+创建了 AgentRunner
+找到：关于 预算 的笔记
+两次拿到同一个 NoteStore：true
+```
+
+<Figure
+  name="stage-9/9-12-spring-container/recursive-create"
+  alt="get(AgentRunner) 先进入 AgentRunner 的构造器，它要 SearchTool 和 NoteStore；第 1 步去建 SearchTool，第 2 步发现它也要 NoteStore，第 3 步建好没有依赖的 MemoryNoteStore 并记进 singletons，第 4 步再要 NoteStore 时直接用已有的"
+  caption="图 1　创建从最底层的依赖开始，已经建好的直接复用"
+/>
+
+一共四十来行，它没有处理的情况很多：两个类都实现了 `NoteStore` 怎么办，A 要 B、B 又要 A 会怎样，对象关闭时谁来收尾。这些都是下面 Spring 要回答的问题，前两个也会放进练习里由你补上。
+
+### ApplicationContext 和 Bean 定义
+
+Spring 的容器叫 `ApplicationContext`，它创建并保管的对象叫 **Bean**。和迷你容器一样，它也分两步。先登记，得到一份 **Bean 定义**（类是什么、叫什么名字、怎么创建）；调用 `refresh()` 之后才逐个创建对象：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Definitions.java" region="refresh"
+```
+
+```text title="demo.Definitions 的输出"
+登记之后：
+  definitions.SearchTool：singleton
+  definitions.NoteStore：singleton
+refresh：
+  创建 NoteStore
+  创建 SearchTool
+按类型和按名字取到同一个：true
+```
+
+`SearchTool` 先登记，但它的构造器要 `NoteStore`，所以 `NoteStore` 先被创建。你不用排顺序，依赖关系就是顺序。
+
+先登记、后创建，好处是在创建任何对象之前，容器就有了完整的清单。缺依赖、有循环、类型不唯一，都在启动时报错。默认所有单例在 `refresh()` 时一次建完，也是为了这个：宁可启动失败，不要等第一个用户请求进来才发现。
+
+平时不会写 `register` 和 `refresh`，Spring Boot 的 `SpringApplication.run(App.class)` 替你调用，返回的就是一个 `ApplicationContext`。
+
+### Bean 从哪里来
+
+**一、组件扫描。** 自己写的类贴上 `@Component`，容器从某个包开始往下找。Spring Boot 从带 `@SpringBootApplication` 的类所在的包开始，所以这个类要放在最外层的包里，放在旁边的包扫描不到。
+
+`@Service`、`@Repository`、`@Controller` 自己身上都贴着 `@Component`，扫描时一视同仁。区别在用途：`@Service` 标业务类，只是给人看的；`@Repository` 标数据访问类，9.14 会看到它还能把各种数据库的异常翻译成统一的类型；`@Controller` 标处理 HTTP 请求的类，9.13 用它。Bean 的名字默认是类名首字母小写。
+
+**二、`@Configuration` 加 `@Bean` 方法。** `Clock`、HTTP 客户端、连接池这些类不是你写的，没法往上贴注解。或者创建前要先算一算、选一选。这时写一个配置类，方法的返回值就是 Bean，方法名就是 Bean 的名字，方法参数由容器按类型注入：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/ConfigBeans.java" region="config"
+```
+
+`search()` 和 `mail()` 都调用了 `pool()`，看起来会得到两个池子。示例里还有一个 `LiteConfig`，内容一样，只是写成了 `@Configuration(proxyBeanMethods = false)`：
+
+```text title="demo.ConfigBeans 的输出（编号每次不同）"
+ToolConfig
+  给 工具 创建了 HttpPool
+  search 用 1493255114，mail 用 1493255114
+  配置类的实例是 ConfigBeans$ToolConfig$$SpringCGLIB$$0
+LiteConfig
+  给 工具 创建了 HttpPool
+  给 工具 创建了 HttpPool
+  给 工具 创建了 HttpPool
+  search 用 1020905361，mail 用 1051054741
+  配置类的实例是 LiteConfig
+```
+
+Spring 没有直接用你的 `ToolConfig`，而是在运行时生成了一个它的子类，覆盖了 `pool()`：容器里已经有这个 Bean 就直接返回。名字里的 `$$SpringCGLIB$$` 就是生成的子类，后面讲代理时还会见到。关掉这个功能，方法之间的调用就是普通调用，建了三个池子。
+
+更清楚的写法是不要互相调用，把依赖写成参数：`String search(HttpPool pool)`。这样两种配置类的结果都一样。
+
+### 三种注入方式，首选构造器
+
+依赖可以从构造器、字段或 setter 方法进来。先看前两种：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Injection.java" region="constructor"
+```
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Injection.java" region="field"
+```
+
+```text title="demo.Injection 的输出（节选）"
+构造器注入，构造器里：true
+字段注入，构造器里：false
+字段注入，容器里取出来：true
+字段注入，自己 new 出来：false
+```
+
+字段注入少写几行，但对象要先创建出来，容器才能用反射把字段填上，所以构造器里它还是 `null`。在测试里自己 `new` 一个，字段永远是 `null`，用到时才抛 `NullPointerException`。构造器注入没有这些问题：
+
+- 字段能写 `final`，创建完就是完整的，多个线程一起读也安全（9.9）。
+- 少传一个参数编译不过。测试里直接 `new`，不用启动容器。
+- 参数多到七八个时很扎眼，提醒你这个类管的事太多了。
+
+类只有一个构造器时不用写 `@Autowired`。setter 注入（方法上写 `@Autowired`）只留给可有可无的依赖。
+
+### 同一个类型有好几个
+
+模型客户端有快的和聪明的两种，都实现 `ModelClient`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Candidates.java" region="models"
+```
+
+构造器写 `Planner(ModelClient client)`，启动失败：
+
+```text title="demo.Candidates 的输出（第一行）"
+No qualifying bean of type 'demo.Candidates$ModelClient' available: expected single matching bean but found 2: fast,smart
+```
+
+这句话要会读：要找的类型是哪个，期望一个，实际找到几个，分别叫什么。找到 0 个时开头相同，后面是 `expected at least 1 bean`，多半是忘了贴注解，或者类不在扫描的包里。
+
+有四种办法说清要哪个：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Candidates.java" region="resolve"
+```
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Candidates.java" region="primary"
+```
+
+```text title="demo.Candidates 的输出（其余）"
+参数名 smart：SmartModel
+@Qualifier("fast")：FastModel
+List 里有 SmartModel
+List 里有 FastModel
+Map 的键：[fast, smart]
+有 @Primary：DefaultModel
+```
+
+- `@Qualifier("名字")` 在用的地方点名，最明确。
+- `@Primary` 在登记的地方指定默认的那个，大多数地方用它、少数地方用 `@Qualifier` 换别的。
+- 参数名恰好等于 Bean 的名字，也能选中。这依赖编译时保留参数名（Spring Boot 的父工程打开了 `-parameters`），而且改个参数名就换了实现，不要特意这样用。
+- 要全部，就写 `List` 或 `Map`。`List` 的顺序由 `@Order` 决定，小的在前；`Map` 的键是 Bean 的名字。工具注册表正适合这样写：新增一个工具只要加一个类，注册表不用改。
+
+### 作用域：默认只有一个
+
+Bean 默认是**单例**（singleton）：一个容器里只有一个，所有人拿到的是同一个。Web 服务同时处理很多请求，它们在不同的线程里用着同一个对象。把某次请求的数据放进字段，就会串：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Scopes.java" region="shared"
+```
+
+让 ada 和 bob 相隔 10 毫秒先后调用：
+
+```text title="demo.Scopes 的输出（前两行）"
+ada 的请求，回答发给了 bob
+bob 的请求，回答发给了 bob
+```
+
+ada 等模型的时候，bob 把 `user` 改掉了。这不是 Spring 的错，它只负责创建一个，不管你线程安不安全。单例 Bean 的字段只放两种东西：创建后不再变的依赖和配置，本身就线程安全的容器（`ConcurrentHashMap`、`AtomicInteger`）。属于一次请求的数据用局部变量、方法参数传递。
+
+确实想每次都要新的，用 `@Scope("prototype")`，叫**原型**：每次向容器要，就新建一个。坑在于「每次向容器要」和「每次使用」不是一回事：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Scopes.java" region="prototype"
+```
+
+两个 Runner 各运行两次，打印第二次看到的记录：
+
+```text title="demo.Scopes 的输出（后两行）"
+直接注入：[运行 1, 运行 2]
+ObjectProvider：[运行 2]
+```
+
+`WrongRunner` 是单例，构造器只执行一次，`RunLog` 也就只要了一次，从此一直是同一个。注入 `ObjectProvider<RunLog>` 就是注入「怎么要」，用的时候再 `getObject()`。规律是：**寿命长的里面放寿命短的，不能直接注入**。
+
+原型 Bean 创建后容器就不管了，不会调用它的销毁方法。还有一点：如果它没有依赖要注入，直接 `new RunLog()` 更简单。
+
+Web 应用里还有**请求**作用域 `@RequestScope`，每个 HTTP 请求一个。它可以直接注入单例，因为注入的是一个代理，每次调用方法时再去当前请求里找真正的对象。9.13 讲请求时会用到。
+
+### 一个 Bean 的一生
+
+容器不只是调用构造器。下面的 `SaveQueue` 依赖 `NoteStore`，在每个时机打印一行。另外再放一个 `LoggingPostProcessor`，它是**后处理器**（`BeanPostProcessor`），每个 Bean 初始化前后都会经过它：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Lifecycle.java" region="bean"
+```
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Lifecycle.java" region="post-processor"
+```
+
+`SaveQueue` 还实现了 `SmartLifecycle` 接口的 `start()`、`stop()`，也各打印一行：
+
+```text title="demo.Lifecycle 的输出"
+NoteStore 构造器
+SaveQueue 构造器
+SaveQueue 属性填充
+  后处理器：初始化之前
+SaveQueue @PostConstruct
+  后处理器：初始化之后
+SaveQueue start
+ContextRefreshedEvent，全部 Bean 就绪
+---- 使用中 ----
+SaveQueue stop
+SaveQueue @PreDestroy
+NoteStore @PreDestroy
+```
+
+<Figure
+  name="stage-9/9-12-spring-container/bean-lifecycle"
+  alt="左侧是 refresh 时每个 Bean 各走一遍的步骤：读出定义、构造器、属性填充、后处理器初始化之前、@PostConstruct、后处理器初始化之后套上代理、放进单例池；右上是全部建好之后依次执行 SmartLifecycle.start、ContextRefreshedEvent、使用中；右下是 close 时先 SmartLifecycle.stop，再 @PreDestroy，最后销毁被它依赖的 Bean"
+  caption="图 2　一个单例 Bean 从登记到销毁"
+/>
+
+把代码放在哪一步，看它需要什么：
+
+| 位置 | 这时有什么 | 适合做什么 |
+| --- | --- | --- |
+| 构造器 | 只有构造器参数 | 保存依赖，不做 I/O |
+| `@PostConstruct` | 依赖全部注入完 | 读文件、建缓存；抛异常会让启动失败 |
+| `SmartLifecycle.start` | 全部 Bean 都建好了 | 开始接活：监听端口、消费消息、定时任务 |
+| `SmartLifecycle.stop` | 别的 Bean 都还能用 | 停止接活，等手上的做完 |
+| `@PreDestroy` | 自己依赖的 Bean 还没销毁 | 写回数据、关闭连接 |
+
+**销毁的顺序和创建相反。** `SaveQueue` 依赖 `NoteStore`，所以它先销毁，在自己的 `@PreDestroy` 里还能往 `NoteStore` 里写最后一批数据。这个保证靠的是依赖关系，两个互不依赖的 Bean 不要假设谁先谁后。
+
+`SmartLifecycle` 用 `getPhase()` 返回的数字排先后：启动时从小到大，停止时从大到小，默认是最大的整数，也就是最后启动、最先停止。Spring Boot 内置的网页服务器也是这样启停的：全部 Bean 就绪后才开始监听端口，关闭时先停止接收请求。9.19 的 Agent 服务靠它在退出前按顺序停下任务。
+
+`@PreDestroy` 只在容器正常关闭时执行。`SpringApplication.run` 会注册一个 JVM 关闭钩子，按 Ctrl+C 或收到 SIGTERM 都算正常；`kill -9` 和断电什么都不会执行，重要的数据不能只等到这时才写。
+
+### 用事件解开两个 Bean
+
+一次运行结束后要发通知、记用量、清缓存。让 `AgentRunner` 注入这三个 Bean，它就要认识和自己无关的东西。换成发布一个**事件**，谁关心谁来听：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/Events.java" region="events"
+```
+
+```text title="demo.Events 的输出"
+运行 r1 结束，线程 main
+  通知用户 r1，线程 main
+publishEvent 返回了，线程 main
+```
+
+它和 Node 的 `EventEmitter` 一样是**同步**的：监听方法在发布者的线程里执行，全部做完 `publishEvent` 才返回。监听方法慢，发布者跟着慢；监听方法抛异常，会从 `publishEvent` 抛出来。它也只在这个进程里有效，进程退出事件就没了，要可靠地通知别的服务用 9.17 的消息队列。
+
+### 循环依赖
+
+`AgentRunner` 要 `ToolService` 来执行工具，`ToolService` 又想在工具出错时让运行停下：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/cyclic/CyclicApp.java" region="cycle"
+```
+
+要创建第一个，得先有第二个；要创建第二个，得先有第一个。Spring 发现自己又回到了正在创建的 Bean，启动失败，Spring Boot 把这一圈画了出来：
+
+```text title="cyclic.CyclicApp 的输出（节选，省略了文件路径）"
+APPLICATION FAILED TO START
+
+The dependencies of some of the beans in the application context form a cycle:
+
+┌─────┐
+|  cyclicApp.AgentRunner
+↑     ↓
+|  cyclicApp.ToolService
+└─────┘
+```
+
+提示里会说可以设置 `spring.main.allow-circular-references=true`。它只对字段和 setter 注入有用：先用构造器把两个都建出来，再互相填字段。构造器注入设了也一样失败。不要用这个开关，循环说明职责没分清，常见的改法有三种：
+
+- 把两边都要用的部分抽成第三个 Bean，比如 `RunState`，两边都依赖它。
+- 反过来通知的那一条改成返回值、异常，或者上面的事件。
+- 实在拆不开，一边注入 `ObjectProvider`，用的时候再取。
+
+### 代理：在对象外面套一层
+
+现在解决开头的第三个麻烦：不改工具的代码，给每次调用加审计。办法是**代理**（proxy）：做一个和原来看起来一样的对象，调用先到它这里，它做完自己的事再转给真正的对象。JavaScript 的 `Proxy` 你用过，JDK 也自带一个：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/HandProxy.java" region="handler"
+```
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/HandProxy.java" region="use"
+```
+
+```text title="demo.HandProxy 的输出（耗时和类名里的数字会变）"
+[耗时] run 2096 微秒
+关于 预算 的笔记
+代理的类：$Proxy28
+是 Tool：true
+是 SearchTool：false
+```
+
+`Proxy.newProxyInstance` 在运行时生成一个实现了 `Tool` 接口的类，每个方法都转到 `invoke`。它和 `SearchTool` 是两个平级的实现，所以「是 `Tool`，不是 `SearchTool`」。
+
+类没有接口时怎么办？生成一个它的**子类**，覆盖每个方法。做这件事的库叫 CGLIB，Spring 自带一份。两种代理的差别：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/ProxyKinds.java" region="tool"
+```
+
+```text title="demo.ProxyKinds 的输出"
+ByInterface：$Proxy39
+  是 SearchTool 吗：false
+BySubclass：ProxyKinds$SearchTool$$SpringCGLIB$$0
+  是 SearchTool 吗：true
+[审计] run 预算 成功，0 毫秒
+  run：notes:预算
+  describe：索引 null
+```
+
+| | JDK 动态代理 | CGLIB |
+| --- | --- | --- |
+| 怎么生成 | 实现同样的接口 | 继承目标类 |
+| 能注入成具体的类吗 | 不能，只能写接口 | 能 |
+| 代理不了什么 | 接口里没有的方法 | `final` 的类和方法、`private` 方法 |
+
+Spring Boot 默认一律用 CGLIB，所以构造器参数写类还是写接口都行。
+
+最后一行的 `索引 null` 是 CGLIB 的坑：代理是另一个对象，创建时**没有执行构造器**，它自己的字段都是空的。普通方法被覆盖了，会转给真正的对象，看不出来；`final` 方法覆盖不了，直接在代理上执行，读到的就是代理的空字段。会被代理的类不要写 `final` 方法，也不要从外面直接读它的字段。
+
+`final` 写在类上和写在方法上，后果不一样。整个类是 `final`，CGLIB 继承不了，应用启动时就失败，报错里有 `Cannot subclass final class`，改起来很快。只有方法是 `final`，启动正常，调用也正常，只是这个方法上的切面不生效，没有任何提示。
+
+### 代理是在哪一步套上的
+
+回到图 2。后处理器收到一个对象，返回什么，容器就保存什么、注入什么。代理就是有人在「初始化之后」返回了另一个对象：
+
+```text title="demo.WhereProxied 的输出"
+初始化之前，手里是 ToolService
+@PostConstruct 执行时，手里是 ToolService
+初始化之后，手里是 WhereProxied$ToolService$$SpringCGLIB$$0
+容器里的后处理器：
+  AutowiredAnnotationBeanPostProcessor
+  CommonAnnotationBeanPostProcessor
+  Watcher
+  AnnotationAwareAspectJAutoProxyCreator
+```
+
+这个列表是登记的先后，不是执行的先后。最后一个声明了最高的优先级，比没有声明顺序的 `Watcher` 先执行，所以 `Watcher` 在「初始化之后」拿到的已经是代理。
+
+套代理的就是 `AnnotationAwareAspectJAutoProxyCreator`：每个 Bean 初始化完，它检查有没有切面要作用在上面，有就返回代理，没有就原样返回。另外两个也眼熟：`@Autowired` 和 `@PostConstruct` 不是 Java 语言的功能，也是由后处理器读注解来执行的。
+
+由此可以推出两件事。`@PostConstruct` 方法里调用自己的方法，切面不会生效，那时代理还没有套上。自己 `new` 出来的对象没有经过容器，注解一个也不起作用。
+
+9.15 的 `@Transactional`、9.16 的方法权限用的都是这一套，读懂这里，那两课的失效场景就都有了解释。
+
+### 切面：哪些方法，做什么
+
+自己写代理要为每个工具套一次。**切面**（aspect）只要说清两件事：作用在哪些方法上，在前后做什么。先定义一个注解当标记，再写切面：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/AuditAspect.java" region="aspect"
+```
+
+几个名词对上号：整个类是切面；`@Around(…)` 括号里的表达式是**切点**（pointcut），选中哪些方法；`audit` 方法是**通知**（advice），说明做什么；`call` 是这一次被拦下来的调用。切点常用两种写法：
+
+| 切点 | 选中什么 |
+| --- | --- |
+| `@annotation(demo.Audited)` | 贴了 `@Audited` 的方法 |
+| `execution(* demo.Tool.run(..))` | `Tool` 接口的 `run` 方法，参数任意 |
+
+第一种在方法上看得见，改名也不会失效；第二种不用改业务代码，适合「某个接口的全部实现」。范围不要写得太大，写成整个包，容器会给几百个 Bean 都套上代理。
+
+切点是字符串，编译器不检查里面的名字。类名、方法名拼错，或者参数条件和方法对不上，结果都是一个方法也没选中：照常启动，不报错，切面一次也不执行。写完先调用一次，确认它真的执行了。
+
+`@Around` 最灵活也最容易写错，三条都要守住：`proceed()` 只调用一次，不调用原方法就不执行；它的返回值要返回，否则调用方拿到 `null`；异常要原样抛出去。只想在前面或后面做点事，用 `@Before`、`@AfterReturning`、`@AfterThrowing` 更不容易错。同一个方法上有多个切面时，用 `@Order` 排，数字小的在外层。
+
+什么时候该用切面？和业务无关、很多地方都要、漏了也看不出来的事：审计、耗时、事务、权限。业务规则不要放进去，读代码的人在调用处看不到它。
+
+### 自己调自己，不经过代理
+
+给 `call` 贴上 `@Audited`，再加一个批量方法：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/SelfCall.java" region="service"
+```
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/SelfCall.java" region="calls"
+```
+
+```text title="demo.SelfCall 的输出"
+① 从外面调用 call
+[审计] call search_notes 成功，0 毫秒
+② 从外面调用 callAll，它在里面调用两次 call
+③ 由另一个 Bean 来循环
+[审计] call read_note 成功，0 毫秒
+[审计] call write_note 成功，0 毫秒
+容器给的：SelfCall$ToolService$$SpringCGLIB$$0
+方法里的 this：ToolService
+```
+
+② 调用了两次 `call`，一条审计都没有，也没有任何报错。原因在最后两行：外面拿到的是代理，方法里的 `this` 却是真正的对象。`call(tool)` 就是 `this.call(tool)`，从头到尾没有离开过它。
+
+<Figure
+  name="stage-9/9-12-spring-container/proxy-call"
+  alt="上半部分：AgentRunner 调用 call，先到代理，代理执行审计后用 proceed 转给 ToolService；下半部分：AgentRunner 调用 callAll，代理直接转给真正的对象，callAll 在里面用 this.call 调用 call，没有再经过代理，所以没有审计"
+  caption="图 3　切面只在经过代理的那一下执行"
+/>
+
+JavaScript 的 `Proxy` 不是这样：`proxy.callAll()` 执行时 `this` 就是 `proxy`，里面再调用 `this.call()` 还会经过它。Spring 的代理手里拿着真正的对象，是**转发**过去的，`this` 就换了。
+
+改法是让调用从另一个 Bean 发出，像 ③ 那样，`AgentRunner` 里注入的 `tools` 是代理：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/demo/SelfCall.java" region="fixed"
+```
+
+也有人让 `ToolService` 注入自己，再用 `self.call(tool)` 调用。能用，但要配合 `ObjectProvider` 或 `@Lazy` 才不会变成循环依赖，读的人也不明白为什么要绕一圈。拆成两个类更清楚。
+
+### 配置：从外面改，不重新打包
+
+模型名、步数上限、超时这些值，放进 `src/main/resources/application.properties`：
+
+```properties file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/resources/application.properties" region="defaults"
+```
+
+再用一个 record 接住它们：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/boot/AgentSettings.java" region="settings"
+```
+
+`@ConfigurationProperties("agent")` 把 `agent.` 开头的项按名字对上去，`max-steps` 对应 `maxSteps`，`5s` 转成 `Duration`。类型对不上时启动就失败。它是普通的 Bean，谁要用就注入谁。启动类上的 `@ConfigurationPropertiesScan` 负责找到它。没写的项会得到 `null` 或 0，不报错，怎么校验放到 9.13 讲。
+
+同一项可以在好几处给出，后面的盖过前面的：`application.properties`、`application-环境名.properties`、环境变量、命令行参数。环境变量写成大写，点换成下划线，去掉横线，所以 `agent.max-steps` 按规则是 `AGENT_MAXSTEPS`，写成 `AGENT_MAX_STEPS` 也认得。密钥只从环境变量来，不写进文件。
+
+**profile** 是给一组配置起的名字，比如 `prod`。除了切换配置文件，还能决定用哪个 Bean：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/boot/BootApp.java" region="profile"
+```
+
+```bash
+mvn -q compile exec:java "-Dexec.mainClass=boot.BootApp"
+mvn -q compile exec:java "-Dexec.mainClass=boot.BootApp" "-Dexec.args=--spring.profiles.active=prod --agent.max-steps=20"
+```
+
+```text title="两次的输出"
+AgentSettings[model=demo-small, maxSteps=8, toolTimeout=PT5S]
+ModelClient[kind=本机假模型]
+[打印到控制台] 程序启动了
+Bean 个数：57
+
+AgentSettings[model=demo-large, maxSteps=20, toolTimeout=PT5S]
+ModelClient[kind=真实的模型接口]
+[写进数据库] 程序启动了
+Bean 个数：57
+```
+
+### 自动配置：57 个 Bean 是谁放的
+
+这个程序自己只写了几个 Bean，容器里却有 57 个，连 AOP 都没有手动打开。其余的来自 Spring Boot 的**自动配置**。它没有新机制，就是一批别人写好的 `@Configuration` 类，每个都带着条件：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/container/src/main/java/starter/AuditAutoConfiguration.java" region="auto"
+```
+
+启动时发生三件事：
+
+1. `@SpringBootApplication` 里包含 `@EnableAutoConfiguration`，它去每个依赖包里读同一个文件：`META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`，每行一个类名。Spring Boot 自己的那份列了一百五十多个。
+2. 逐个检查条件。`@ConditionalOnClass` 看依赖里有没有某个类，`@ConditionalOnMissingBean` 看你有没有自己定义，`@ConditionalOnProperty` 看配置项的值。
+3. 条件满足的才登记。自动配置排在你自己的 Bean 之后处理，所以「你定义了，它就让开」才成立。
+
+上面 `prod` 那次输出的 `[写进数据库]`，就是应用自己定义了 `AuditSink`，默认的那个自动让开了。引入一个 **starter** 依赖就能用，也是这个道理：starter 带来了 jar，`@ConditionalOnClass` 随之满足。
+
+想知道某个 Bean 为什么有、为什么没有，加 `--debug` 启动，会打印一份条件评估报告：
+
+```bash
+mvn -q compile exec:java "-Dexec.mainClass=boot.BootApp" "-Dexec.args=--debug"
+```
+
+```text title="运行输出（节选）"
+Positive matches:
+   AuditAutoConfiguration#consoleSink matched:
+      - @ConditionalOnMissingBean (types: starter.AuditSink; SearchStrategy: all) did not find any beans (OnBeanCondition)
+
+Negative matches:
+   DataSourceAutoConfiguration:
+      Did not match:
+         - @ConditionalOnClass did not find required class 'org.springframework.jdbc.datasource.embedded.EmbeddedDatabaseType' (OnClassCondition)
+```
+
+`Positive matches` 是生效的，`Negative matches` 是没生效的和原因。「加了依赖却没反应」「我的 Bean 没被用上」都先来这里搜类名，不用猜。
+
+### 和你用过的对照
+
+| | 谁来装配 | 按什么找 | 默认多久一个 |
+| --- | --- | --- | --- |
+| Spring | 容器在启动时装好全部 | 运行时的类型，重名时看名字 | 整个应用一个 |
+| React Context | 组件自己 `useContext` 去取 | `createContext` 返回的那个对象 | 跟着最近的 Provider |
+| FastAPI `Depends`（3.10） | 框架在每次请求时调用函数 | 直接写出那个函数 | 每次请求一个 |
+| NestJS | 容器在启动时装好 | 类或自定义的标识 | 整个应用一个 |
+| Rust | 自己在 `main` 里逐个传 | 泛型或 `Arc<dyn Trait>` | 自己决定 |
+
+NestJS 的模型和 Spring 最接近，但 TypeScript 的接口编译后就没了，注入接口要另外起一个标识；Java 可以直接按接口找。从 FastAPI 过来最容易踩的是最后一列：在 Python 里每次请求新建的对象，到这里默认全部请求共用。
 
 ## 动手写
 
-### 第一步，登记并读取依赖
+回到仓库根目录，把起始代码复制到 `workspace/9.12`：
 
-把 `Container` 的 `register` 和 `get` 补齐。运行后应满足前两条要求。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.12" />
 
-```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step-1/src/main/java/com/example/App.java"
+前两步写迷你容器，后两步用真的 Spring 装配一个小应用。源代码在 `src/main/java/com/mll/lesson/` 里：
+
+| 文件 | 内容 |
+| --- | --- |
+| `MiniContainer.java` | 要写：第 1、2 步 |
+| `PostProcessor.java` | 迷你容器的后处理器接口，不用改 |
+| `NoteStore.java`、两个 `…Tool.java` | 逻辑写好了，第 3 步加注解交给容器 |
+| `AuditLog.java`、`UsageCounter.java`、`RunLog.java` | 同上 |
+| `ToolRegistry.java`、`AppConfig.java` | 第 3 步写 |
+| `AgentRunner.java`、`ToolService.java` | 第 3、4 步改 |
+| `AuditAspect.java` | 第 4 步新建：审计切面 |
+
+其余的 `App`、`Audited`、`NotesSettings`、`Tool`、`ToolCall` 不用改。
+
+### 第 1 步：按构造器参数创建
+
+讲解里的迷你容器遇到两个实现时随便挑一个，遇到循环依赖时会栈溢出。这次补上。组件的类由构造器传进来，不用扫描。
+
+打开 `MiniContainer.java`，导入换成：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step1/src/main/java/com/mll/lesson/MiniContainer.java" lines="3-8"
 ```
 
-### 第二步，补上构造注入和生命周期
+在 `postProcessors` 下面加两个字段：
 
-让缺失类型抛出带类型名的异常，`Service` 只通过构造器接收 `Clock`，`close` 通知可关闭 Bean。参考答案位于 `solution/src/main/java/com/example/App.java`。
-
-```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step-2/src/main/java/com/example/App.java"
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step1/src/main/java/com/mll/lesson/MiniContainer.java" region="fields"
 ```
+
+替换 `get`，先找出全部候选，不是正好一个就报错：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step1/src/main/java/com/mll/lesson/MiniContainer.java" region="get"
+```
+
+再加上取单例和创建两部分：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step1/src/main/java/com/mll/lesson/MiniContainer.java" region="singleton"
+```
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step1/src/main/java/com/mll/lesson/MiniContainer.java" region="create"
+```
+
+- `creating` 按顺序记着正在创建的类。要创建的类已经在里面，说明绕回来了，把这条路径写进异常。只说「有循环依赖」，四十个类里要找半天。
+- 从 `creating` 里移除放在 `finally` 里。创建失败也要移除，否则下次再取时，会把上次留下的记录误当成路径的一部分。
+- 构造器自己抛出的异常被反射包在 `InvocationTargetException` 里，取 `getCause()` 才是原来的那个。
+
+起始代码带了一个测试 `MiniContainerTest`，在练习目录里运行，没有任何输出就是通过了：
+
+```bash
+cd workspace/9.12
+mvn -q test
+```
+
+回到仓库根目录运行 `pnpm lesson test 9.12`，9 条要求中应满足 3 条。
+
+### 第 2 步：后处理器可以换掉组件
+
+先在 `MiniContainerTest` 的最后加一条测试，导入里加上 `import java.lang.reflect.Proxy;`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/test/java/com/mll/lesson/MiniContainerTest.java" region="test-proxy"
+```
+
+`newProxyInstance` 的第三个参数是 `InvocationHandler`，它只有一个方法，所以能写成 Lambda。运行 `mvn -q test` 看到它失败，再替换 `singleton`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/main/java/com/mll/lesson/MiniContainer.java" region="singleton"
+```
+
+多了一个循环。关键是 `created = processor.process(created)`，用的是**返回值**，并且在放进 `singletons` 之前。这就是 Spring 套代理的位置：之后不管谁来要，拿到的都是代理。
+
+再判题，应满足 4 条。
+
+### 第 3 步：交给 Spring
+
+迷你容器到此为止，下面换成真的。应用的功能是：执行一次运行里的几个工具调用，返回这次的记录；笔记启动时从文件读出，关闭时写回。
+
+先给类贴注解，下面这些都是 `import org.springframework.stereotype.Component;` 加类上的 `@Component`：`NoteStore`、`SaveNoteTool`、`SearchNotesTool`、`AuditLog`、`UsageCounter`、`ToolService`。
+
+再处理**生命周期**。`NoteStore` 的 `open()` 要在依赖注入之后、使用之前执行，`close()` 要在关闭时执行，分别加上 `@PostConstruct` 和 `@PreDestroy`（都在 `jakarta.annotation` 包里）。`UsageCounter` 的 `save()` 也加上 `@PreDestroy`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/main/java/com/mll/lesson/UsageCounter.java" region="usage"
+```
+
+`save()` 要往 `NoteStore` 里写一条，必须在 `NoteStore` 写文件之前执行。不用做任何事来保证：`UsageCounter` 依赖 `NoteStore`，就会先销毁。
+
+`ToolRegistry` 收下容器里全部的 `Tool`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/main/java/com/mll/lesson/ToolRegistry.java" region="registry"
+```
+
+导入换成 `java.util` 的 `List`、`Map`、`Set`、`TreeMap`，再加上 `Component`。用 `TreeMap` 是为了让名字的顺序固定。
+
+`RunLog` 要用 `Clock` 写时间。`Clock` 是 JDK 的类，在 `AppConfig` 里登记：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/main/java/com/mll/lesson/AppConfig.java"
+```
+
+`RunLog` 每次运行都要一个新的，加上 `@Component` 和 `@Scope("prototype")`（在 `org.springframework.context.annotation` 包里）。`AgentRunner` 是单例，不能直接注入它，改成：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step3/src/main/java/com/mll/lesson/AgentRunner.java"
+```
+
+最后加一个启动真正容器的测试，新建 `src/test/java/com/mll/lesson/AgentAppTest.java`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/test/java/com/mll/lesson/AgentAppTest.java"
+```
+
+`@SpringBootTest` 从测试类所在的包往上找到 `App`，用它启动容器，再把 Bean 填进测试类的字段。测试类由 JUnit 创建，不是 Bean，所以这里用字段注入是正常的。启动一次要一两秒，只有要检查装配结果时才这样测；`ToolRegistry` 这样的类直接 `new` 就能测。
+
+再判题，应满足 7 条。
+
+### 第 4 步：审计切面
+
+要求是：贴了 `@Audited` 的方法，每次被调用都往 `AuditLog` 里记一条，写明工具名、是否成功、耗时。先写测试，新建 `AuditTest.java`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/test/java/com/mll/lesson/AuditTest.java"
+```
+
+在 `ToolService` 的 `call` 方法上加 `@Audited`，再新建 `AuditAspect.java`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/main/java/com/mll/lesson/AuditAspect.java"
+```
+
+切点里的 `args(call)` 有两个作用：只匹配唯一的参数是 `ToolCall` 的方法，并把这个参数传给 `audit` 的 `call`，不用自己从 `getArgs()` 里取出来转类型。`ok` 只在 `proceed()` 正常返回之后才变成 `true`，抛异常时经过 `finally` 记一条失败，异常继续往外抛。
+
+运行 `mvn -q test`，`AuditTest` 还是失败：
+
+```text title="运行输出（节选）"
+[ERROR]   AuditTest.everyCallIsAudited:21 expected: <3> but was: <0>
+```
+
+切面没有写错，判题此时已经满足 8 条。问题在第 3 步的 `AgentRunner` 调用的是 `tools.callAll(calls)`。`ToolService` 原来是这样的，`callAll` 在里面自己调用 `call`：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step3/src/main/java/com/mll/lesson/ToolService.java" region="service"
+```
+
+把循环移到 `AgentRunner` 里，让每次调用都从外面进来，经过代理：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/main/java/com/mll/lesson/AgentRunner.java" region="runner"
+```
+
+`ToolService` 里不再需要 `callAll`，连同用不到的导入一起删掉，免得以后又有人调用它：
+
+```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/main/java/com/mll/lesson/ToolService.java" region="service"
+```
+
+判题 9 条全部满足后，在仓库根目录看看效果：
+
+```bash
+pnpm lesson demo 9.12 --mine
+```
+
+```text title="运行输出（时间和耗时会变）"
+第一幕：启动，存一条笔记，再搜索
+  工具：[save_note, search_notes]
+  20:44:47 save_note：已保存
+  20:44:47 search_notes：预算 三万
+  审计：[Entry[tool=save_note, ok=true, millis=0], Entry[tool=search_notes, ok=true, millis=0]]
+第二幕：重新启动，搜索上次关闭时写进文件的笔记
+  工具：[save_note, search_notes]
+  20:44:47 search_notes：上次运行一共调用了 2 次工具
+  审计：[Entry[tool=search_notes, ok=true, millis=0]]
+```
+
+第二幕搜到的那条，是第一幕关闭时由 `UsageCounter` 写进 `NoteStore`、再由 `NoteStore` 写进文件的。
 
 ## 常见错误
 
-### `get` 返回 null，错误在很远处才出现
+<Callout type="warning" title="expected single matching bean but found 2">
+  同一个类型有两个 Bean，容器不知道该用哪个。只要一个，就加 `@Primary` 或 `@Qualifier`；想要全部，参数写成 `List<Tool>`。
+</Callout>
 
-容器边界应该在查找处说明缺失依赖。
+<Callout type="warning" title="第二次运行的记录里，混着第一次的内容">
+  把原型 Bean 直接注入了单例，或者把一次请求的数据存进了单例的字段。注入 `ObjectProvider`，用的时候再取；能用局部变量就用局部变量。
+</Callout>
 
-### 服务内部再次 new 依赖
+<Callout type="warning" title="贴了注解，切面、事务却没有执行，也不报错">
+  先看是不是同一个类里自己调自己，再看方法是不是 `private` 或 `final`、对象是不是自己 `new` 的、调用是不是发生在 `@PostConstruct` 里。这几种都没有经过代理。都不是，就检查切点：把注入进来的对象的 `getClass()` 打印出来，类名里没有 `$$SpringCGLIB$$`，说明切点一个方法也没选中，多半是名字拼错或参数条件对不上。
+</Callout>
 
-这样绕过了测试替身，也让容器无法管理生命周期。
+<Callout type="warning" title="加了切面之后，方法的返回值变成了 null">
+  `@Around` 方法调用了 `proceed()`，却没有返回它的结果。返回类型写 `Object`，把结果原样返回。
+</Callout>
 
-### 用静态字段保存唯一实例
+<Callout type="warning" title="工具抛出了异常，调用方却以为成功了">
+  切面里捕获了异常，记完日志没有再抛出去。用 `finally` 记录，或者在 `catch` 的最后重新抛出。
+</Callout>
 
-静态单例把测试之间的状态串起来。容器可以在每个测试创建独立实例。
-
-### 关闭顺序没有定义
-
-连接、文件句柄这类资源必须在容器结束时释放。
+<Callout type="warning" title="关闭服务之后，内存里的数据没有写回文件">
+  收尾方法没有加 `@PreDestroy`，或者容器没有正常关闭（`kill -9`、示例里没有调用 `close()`）。原型 Bean 的 `@PreDestroy` 从来不会被调用。
+</Callout>
 
 ## 自测题
 
-<Quiz question="构造注入的直接收益是什么？" options={['服务声明依赖，由组装处选择','所有对象自动变成全局单例','调用方不再需要处理异常','容器会替业务代码决定业务规则']} answer={1} explanation="构造器参数把依赖显式化。" />
-<Quiz question="缺少 Clock 时最适合的行为是什么？" options={['返回 null 并让调用方猜原因','在 get 处抛出带类型名的错误','自动 new 一个默认时钟','静默跳过该服务']} answer={2} explanation="组装边界越早失败，越容易定位配置缺口。" />
-<Quiz question="容器为什么保存类型到实例的映射？" options={['容器就能替业务代码决定所有规则','每次 get 都必须新建对象','调用方能按契约取回已注册实例','类型映射会自动开启事务']} answer={3} explanation="类型是组装处查找依赖的稳定键。" />
-<Quiz question="哪个做法能让测试替换时钟？" options={['在 Service 内部固定 new 系统时钟','把时钟放进静态字段','让 Service 读取环境变量','Clock 作为构造器参数传入']} answer={4} explanation="显式参数允许测试传入固定实现。" />
-<Quiz question="关闭容器时应通知谁？" options={['所有业务方法都调用一次','通知可关闭对象','只通知最后注册的对象','只通知没有依赖的对象']} answer={2} explanation="生命周期协议由可关闭接口表达。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`ReportTool` 贴了 `@Component`，启动时报 `No qualifying bean of type 'ReportTool' available: expected at least 1 bean`。最可能的原因是什么？"
+  options={['容器里有两个 `ReportTool`，要加 `@Primary`', '它的构造器有参数，容器不会创建', '它所在的包不在启动类的包下面', '应该用 `@Service`，`@Component` 不能注入']}
+  answer={3}
+  explanation="「at least 1」说明一个也没找到。组件扫描从启动类所在的包往下找，放在旁边的包里就扫不到。有两个时提示是「expected single matching bean but found 2」。构造器有参数正是容器要处理的，@Service 和 @Component 在扫描时没有区别。"
+/>
+
+<Quiz
+  type="single"
+  question="单例 `ChatService` 的构造器注入了原型 `RunLog`。服务处理了 100 个请求，一共创建过几个 `RunLog`？"
+  options={['100 个，每个请求一个', '1 个', '0 个，用到时才创建', '取决于有几个线程']}
+  answer={2}
+  explanation="原型的意思是「每次向容器要就新建」。ChatService 只创建一次，只要了一次，100 个请求共用这一个。要每个请求一个，注入 ObjectProvider 并在方法里 getObject()，或者直接 new。"
+/>
+
+<Quiz
+  type="single"
+  question="`ToolService.callAll` 里循环调用同一个类的 `call`，`call` 贴了 `@Audited`。从别的 Bean 调用一次 `callAll`，传入 3 个工具，会有几条审计？"
+  options={['0 条', '1 条', '3 条', '4 条']}
+  answer={1}
+  explanation="callAll 没有贴注解，代理直接转给真正的对象；之后的 this.call 都在真正的对象内部，没有经过代理。给 callAll 也贴上只会得到 1 条，记的是整批而不是每个工具。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些写法能让每次工具调用都经过代理？"
+  options={['把循环移到注入了 `ToolService` 的另一个 Bean 里', '把 `call` 改成 `private`，防止别人直接调用', '把 `call` 拆到另一个 Bean，`callAll` 注入它来调用', '在 `callAll` 里先 `new ToolService(registry)`，再用它调用 `call`']}
+  answer={[1, 3]}
+  explanation="两种正确写法都让调用从另一个 Bean 发出，注入进来的就是代理。private 方法代理覆盖不了，更不会生效。自己 new 的对象没有经过容器，没有代理。"
+/>
+
+<Quiz
+  type="single"
+  question="服务启动时要开始消费消息队列，每条消息会用到好几个 Bean。开始消费的代码放在哪里最合适？"
+  options={['构造器里，最早开始', '`@PostConstruct` 方法里，依赖已经注入', '`@Bean` 方法里，返回之前启动', '`SmartLifecycle` 的 `start()` 里']}
+  answer={4}
+  explanation="start() 在全部 Bean 建好之后才执行。@PostConstruct 时只保证自己的依赖齐了，别的 Bean 可能还没创建，自己的代理也还没有套上，这时来了消息就可能出错。对应地，stop() 会在任何 Bean 销毁之前执行，正好用来停止消费。"
+/>
+
+<Quiz
+  type="single"
+  question="`B` 的构造器要 `A`，两个类都有 `@PreDestroy`。关闭容器时谁先执行？"
+  options={['A，它先创建', 'B，它依赖 A，所以先销毁', '同时执行，各用一个线程', '不确定，要用 `@Order` 指定']}
+  answer={2}
+  explanation="销毁的顺序和创建相反：A 先建好才能传给 B，所以 B 先销毁，它收尾时 A 还能用。先创建的先销毁，B 就会用到一个已经关闭的 A。只有两个 Bean 之间没有依赖时，才不该假设顺序。"
+/>
+
+<Quiz
+  type="single"
+  question="依赖里有个 starter 会自动创建一个 `RetryPolicy`，你自己用 `@Bean` 也定义了一个。启动后容器里通常是哪个？"
+  options={['starter 的，自动配置优先级更高', '两个都有，注入时报错', '你的，starter 的默认 Bean 带着 `@ConditionalOnMissingBean`，会让开', '后加载的那个覆盖前面的，要看 jar 的顺序']}
+  answer={3}
+  explanation="自动配置在应用自己的 Bean 之后处理，写得规范的 starter 会给默认 Bean 加 @ConditionalOnMissingBean，发现你已经定义了就让开。不确定时加 --debug 启动，在报告的 Negative matches 里搜这个类。"
+/>
 
 ## 练习
 
-- 按类型登记后能取回同一个实例。
-- 读取未登记类型时抛出包含类型名的异常。
-- 服务通过构造器接收时钟并生成问候语。
-- 关闭容器会调用可关闭 Bean。
-- 同一容器可以替换实现，不依赖全局单例。
+在 `workspace/9.12` 里按「动手写」完成迷你容器和 Spring 应用。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
 
-```text title="开始"
-pnpm lesson start 9.12
-```
-```text title="判题"
-pnpm lesson test 9.12
-```
-```text title="看效果"
-pnpm lesson demo 9.12
-```
+- MiniContainer 按构造器的参数递归创建依赖，每个组件只创建一个实例
+- MiniContainer 按接口也能找到组件，一个都没有或不止一个时报错，写明是哪个类型
+- MiniContainer 遇到循环依赖时报出完整的路径，而不是栈溢出
+- MiniContainer 的后处理器可以把组件换成代理，注入到别处的也是代理
+- 容器收齐全部工具并按名字查找，不认识的名字抛出 IllegalArgumentException
+- 每次运行用一个新的 RunLog，几次运行同时进行时记录也不会混在一起
+- 启动时读出笔记文件，关闭时先记下调用次数再写回文件
+- 标了 @Audited 的方法每次被调用都留下审计记录：工具名、是否成功、耗时，异常原样抛出
+- 一次运行里连续调用几个工具，每一次都有审计记录
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.12" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.12" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.12 --mine" />
+
+<Note>代码编译不过或者 Spring 启动失败时，判题开头会写明原因，先修好它。第 3 步做完之前，第三条命令会报 `No qualifying bean of type …ToolRegistry`，去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给迷你容器加上关闭：记下创建的顺序，`close()` 时倒着找出实现了 `AutoCloseable` 的组件，逐个关闭。一个关闭失败，其余的也要继续关（9.5 的 `addSuppressed`）。
+2. 新加一个工具类 `CountNotesTool`，返回笔记的条数。检查除了这个类和 `NoteStore`，还需不需要改别的文件。
 
 ## 小结
 
-依赖注入让对象关系在组装处可见。容器还要负责缺失依赖的早失败和资源生命周期。
+- 依赖注入就是依赖从外面传进来。容器读构造器的参数类型，递归地把依赖创建好，默认每个类只留一个实例。
+- 自己的类用 `@Component` 一类的注解登记，别人的类用 `@Configuration` 里的 `@Bean` 方法登记。注入首选构造器。
+- 同类型有多个时用 `@Primary`、`@Qualifier`，或者注入 `List` 全部收下。
+- 单例被所有线程共用，不能存某次请求的数据。寿命短的 Bean 不能直接注入寿命长的，用 `ObjectProvider`。
+- 顺序是构造器、属性填充、`@PostConstruct`、套代理、`start()`；关闭时先 `stop()`，再按依赖的反方向执行 `@PreDestroy`。
+- 切面、事务、方法权限都靠代理。只有从外面进来、经过代理的调用才生效，同一个类里自己调自己不生效。
+- 自动配置是一批带条件的配置类，你定义了同类型的 Bean 它就让开。用 `--debug` 看它为什么生效或没生效。
 
 ## 延伸阅读
 
-- [Spring Framework IoC 容器](https://docs.spring.io/spring-framework/reference/core/beans.html)
+<ReadingList
+  links={[
+    { title: 'Spring 官方文档：容器与 Bean', href: 'https://docs.spring.io/spring-framework/reference/core/beans.html' },
+    { title: 'Spring 官方文档：Bean 的作用域', href: 'https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html' },
+    { title: 'Spring 官方文档：生命周期回调', href: 'https://docs.spring.io/spring-framework/reference/core/beans/factory-nature.html' },
+    { title: 'Spring 官方文档：理解 AOP 代理', href: 'https://docs.spring.io/spring-framework/reference/core/aop/proxying.html' },
+    { title: 'Spring Boot 官方文档：编写自己的自动配置', href: 'https://docs.spring.io/spring-boot/reference/features/developing-auto-configuration.html' },
+    { title: 'Spring Boot 官方文档：外部化配置', href: 'https://docs.spring.io/spring-boot/reference/features/external-config.html' },
+  ]}
+/>

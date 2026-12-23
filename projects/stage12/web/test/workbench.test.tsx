@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Stage12AgentProject } from '@mll/contracts';
@@ -261,6 +261,8 @@ function g7Gateway(workspaceName = '运营中心') {
   let otherReadable = true;
   let failSwitch = false;
   let failCreate = false;
+  let recovered = false;
+  let ticketDenied = false;
   let activeVersion = 1;
   const runs: Run[] = [];
   const creates: { key: string | null; body: unknown }[] = [];
@@ -281,9 +283,22 @@ function g7Gateway(workspaceName = '运营中心') {
         if (!defaultReadable && !other) return Response.json({}, { status: 403 });
         return Response.json({ workspaces: [other ? alternate : workspace] });
       case '/v1/agent-projects':
+        if (path.searchParams.has('projectId')) {
+          return Response.json({ project: { ...project, activeVersion } });
+        }
         return Response.json({
           canWrite: true,
-          projects: other ? [] : [{ ...project, activeVersion }],
+          projects: other
+            ? []
+            : [
+                {
+                  ...project,
+                  versions: undefined,
+                  releases: undefined,
+                  activeVersion,
+                  active: project.versions.find((item) => item.version === activeVersion),
+                },
+              ],
         });
       case '/v1/sessions':
         if (init.method === 'POST') {
@@ -293,11 +308,51 @@ function g7Gateway(workspaceName = '运营中心') {
         }
         if (other && failSwitch) return Response.json({}, { status: 503 });
         return Response.json({ sessions: other ? [otherSession] : sessionExists ? [session] : [] });
+      case '/v1/tasks':
+        return Response.json({ tasks: [], canWrite: true, canApprove: true });
+      case '/v1/enterprise':
+        return Response.json({
+          connector: {
+            connectorId: 'connector',
+            status: 'connected',
+            createdAt,
+            updatedAt: createdAt,
+          },
+          receipts: [],
+          canWrite: true,
+          canReplay: true,
+        });
+      case '/v1/knowledge/documents':
+        return Response.json({ documents: [], canWrite: true });
       case '/v1/tickets':
+        if (ticketDenied) return Response.json({}, { status: 401 });
         return Response.json({ ticket: 'fixture-ticket', expires_at: createdAt });
       case '/v1/runs': {
         if (init.method !== 'POST') return Response.json({ runs: other ? [] : runs });
         creates.push({ key: headers.get('Idempotency-Key'), body });
+        if (recovered) {
+          recovered = false;
+          runs.push({
+            id: 'run-lost',
+            sessionId: session.id,
+            input: '丢失响应的提交',
+            status: 'completed',
+            lastSeq: 1,
+            createdAt,
+          });
+          return Response.json(
+            {
+              error: {
+                code: 'idempotency_conflict',
+                message: '上一次提交已经恢复，请先查看它的结果，再决定是否提交这一次',
+                retryable: false,
+                requestId: 'request',
+                details: { reason: 'run_recovered', runId: 'run-lost' },
+              },
+            },
+            { status: 409 },
+          );
+        }
         if (failCreate) {
           failCreate = false;
           return Response.json({}, { status: 503 });
@@ -324,6 +379,8 @@ function g7Gateway(workspaceName = '运营中心') {
         runs.push(run);
         return Response.json({ run }, { status: 201 });
       }
+      case '/v1/runs/run-lost':
+        return Response.json({ run: runs.find(({ id }) => id === 'run-lost') });
       default:
         if (path.pathname.endsWith('/events')) {
           return Response.json({
@@ -349,6 +406,12 @@ function g7Gateway(workspaceName = '运营中心') {
   return {
     creates,
     gateway,
+    recoverOnNextCreate: () => {
+      recovered = true;
+    },
+    denyTickets: () => {
+      ticketDenied = true;
+    },
     failNextCreate: () => {
       failCreate = true;
     },
@@ -823,4 +886,163 @@ it('普通任务用结果标题和状态徽标分别展示内容及状态', () =
   expect(screen.getByRole('heading', { name: '运行结果' })).toBeTruthy();
   expect(screen.getByRole('status').textContent).toBe('已完成');
   expect(screen.getAllByText(output)).toHaveLength(1);
+});
+
+const spaceTrigger = () =>
+  within(screen.getByRole('banner', { name: '工作台顶栏' })).getByRole<HTMLButtonElement>(
+    'button',
+    { name: '切换空间' },
+  );
+const navigationButton = (name: string) =>
+  within(screen.getByRole('navigation', { name: '工作区导航' })).getByRole<HTMLButtonElement>(
+    'button',
+    { name },
+  );
+
+it.each([
+  {
+    form: '任务',
+    entry: '任务中心',
+    keptAcrossPages: true,
+    fill: async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(await screen.findByRole('button', { name: '新建工单计划' }));
+      await user.type(screen.getByRole('textbox', { name: '工单标题' }), '补充');
+      return screen.getByRole('textbox', { name: '工单标题' });
+    },
+  },
+  {
+    form: '企业投递',
+    entry: '企业连接器',
+    keptAcrossPages: true,
+    fill: async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(await screen.findByRole('button', { name: '新建投递' }));
+      await user.click(screen.getByRole('radio', { name: '已驳回' }));
+      return screen.getByRole('radio', { name: '已驳回' });
+    },
+  },
+  {
+    form: '知识库导入',
+    entry: '知识库',
+    keptAcrossPages: false,
+    fill: async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(await screen.findByRole('button', { name: '导入第一份资料' }));
+      await user.type(screen.getByRole('textbox', { name: '资料标题' }), '未保存');
+      return screen.getByRole('textbox', { name: '资料标题' });
+    },
+  },
+])('$form 表单有未保存内容时，切换空间前要求确认', async ({ entry, keptAcrossPages, fill }) => {
+  const restore = enableDialogs();
+  try {
+    const user = userEvent.setup();
+    g7Gateway();
+    render(<App initialToken="fixture-key" />);
+    await waitFor(() => expect(navigationButton(entry).disabled).toBe(false));
+    await user.click(navigationButton(entry));
+    const field = await fill(user);
+
+    await user.click(spaceTrigger());
+    await user.click(await screen.findByRole('button', { name: '切换到 海岬商贸 / 运营中心' }));
+    expect(screen.getByText('还有未保存的修改')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '继续编辑' }));
+    expect(field.isConnected).toBe(true);
+
+    await user.click(navigationButton('平台与权限'));
+    if (keptAcrossPages) {
+      expect(screen.queryByRole('dialog', { name: '离开编辑？' })).toBeNull();
+      await user.click(screen.getByRole('button', { name: '更换演示凭据' }));
+    }
+    const leaving = screen.getByRole('dialog', { name: '离开编辑？' });
+    await user.click(within(leaving).getByRole('button', { name: '继续编辑' }));
+    if (keptAcrossPages) await user.click(navigationButton(entry));
+    expect(field.isConnected).toBe(true);
+    expect(field.closest('[hidden]')).toBeNull();
+  } finally {
+    cleanup();
+    restore();
+  }
+});
+
+it('重填提交时找回上一次的运行，可以打开它，放弃前保留正在填写的内容', async () => {
+  const restore = enableDialogs();
+  try {
+    const user = userEvent.setup();
+    const gateway = g7Gateway();
+    gateway.recoverOnNextCreate();
+    render(<App initialToken="fixture-key" />);
+    await user.click(await screen.findByRole('button', { name: /打开会话.*旧范围会话/ }));
+    const input = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: '任务内容' });
+    await user.type(input, '重新填写的提交');
+    await user.click(screen.getByRole('button', { name: '发起运行' }));
+    expect(await screen.findByText('上一次提交已恢复')).toBeTruthy();
+    expect(input.value).toBe('重新填写的提交');
+
+    await user.click(screen.getByRole('button', { name: '查看恢复的运行' }));
+    await user.click(screen.getByRole('button', { name: '继续编辑' }));
+    expect(input.value).toBe('重新填写的提交');
+    await user.click(screen.getByRole('button', { name: '查看恢复的运行' }));
+    await user.click(screen.getByRole('button', { name: '放弃修改并离开' }));
+    expect(await screen.findByRole('heading', { name: '运行结果' })).toBeTruthy();
+    expect(screen.queryByText('上一次提交已恢复')).toBeNull();
+    expect(gateway.creates).toHaveLength(1);
+  } finally {
+    cleanup();
+    restore();
+  }
+});
+
+it('会话有新的运行时保留正在填写的内容', async () => {
+  const restore = enableDialogs();
+  try {
+    const user = userEvent.setup();
+    const gateway = g7Gateway();
+    gateway.recoverOnNextCreate();
+    render(<App initialToken="fixture-key" />);
+    await user.click(await screen.findByRole('button', { name: /打开会话.*旧范围会话/ }));
+    const input = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: '任务内容' });
+    await user.type(input, '重新填写的提交');
+    await user.click(screen.getByRole('button', { name: '发起运行' }));
+    await screen.findByText('上一次提交已恢复');
+    await waitFor(() =>
+      expect(SocketStub.current?.sent.some((frame) => frame.includes('session:s1'))).toBe(true),
+    );
+    const subscription = JSON.parse(SocketStub.current!.sent[0]!) as { id: string };
+    act(() => {
+      SocketStub.current?.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            type: 'event',
+            id: subscription.id,
+            seq: 1,
+            event: 'run.created',
+            at: createdAt,
+            data: { run_id: 'run-lost' },
+          }),
+        }),
+      );
+    });
+    expect(await screen.findByText('会话有新的运行')).toBeTruthy();
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe('重新填写的提交');
+    await user.click(screen.getByRole('button', { name: '发起运行' }));
+    expect(await screen.findByRole('heading', { name: '运行结果' })).toBeTruthy();
+    expect(gateway.creates).toHaveLength(2);
+  } finally {
+    cleanup();
+    restore();
+  }
+});
+
+it('凭据到期后实时连接被关闭，换票被拒绝时提示更换凭据', async () => {
+  const user = userEvent.setup();
+  const gateway = g7Gateway();
+  render(<App initialToken="fixture-key" />);
+  await user.click(await screen.findByRole('button', { name: /打开会话.*旧范围会话/ }));
+  await waitFor(() => expect(SocketStub.current).toBeDefined());
+  gateway.denyTickets();
+  act(() => {
+    SocketStub.current?.dispatchEvent(Object.assign(new Event('close'), { code: 4401 }));
+  });
+  expect(await screen.findByText('演示凭据无效或已过期', {}, { timeout: 3000 })).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: '更换演示凭据' }));
+  expect(screen.getByLabelText('演示凭据')).toBeTruthy();
 });

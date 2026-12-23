@@ -1,20 +1,48 @@
-import type { ReplayEntry } from './events.ts';
+import type { ReplayEntry } from './replay.ts';
 
-// #region jump
+// region jump
+/** 相邻的事件在哪里。落在同一毫秒的几条事件算一个位置 */
 export function jump(
-  timeline: readonly ReplayEntry[],
-  positionMs: number,
+  entries: readonly ReplayEntry[],
+  playMs: number,
   direction: 'previous' | 'next',
 ): number {
   if (direction === 'next') {
-    return timeline.find(({ offsetMs }) => offsetMs > positionMs)?.offsetMs ?? positionMs;
+    return entries.find((entry) => entry.playMs > playMs)?.playMs ?? playMs;
   }
-
-  let previous = 0;
-  for (const { offsetMs } of timeline) {
-    if (offsetMs >= positionMs) break;
-    previous = offsetMs;
-  }
-  return previous;
+  return entries.findLast((entry) => entry.playMs < playMs)?.playMs ?? 0;
 }
-// #endregion jump
+// endregion jump
+
+// region seek-key
+/** 时间条上按下这个键该去哪里；返回 null 表示这个键不归时间条管 */
+export function seekByKey(
+  entries: readonly ReplayEntry[],
+  playMs: number,
+  key: string,
+): number | null {
+  switch (key) {
+    case 'ArrowRight':
+    case 'ArrowUp':
+      return jump(entries, playMs, 'next');
+    case 'ArrowLeft':
+    case 'ArrowDown':
+      return jump(entries, playMs, 'previous');
+    case 'PageUp':
+    case 'PageDown': {
+      const direction = key === 'PageUp' ? 'next' : 'previous';
+      let target = playMs;
+      for (let left = Math.max(5, entries.length / 10); left > 0; left -= 1) {
+        target = jump(entries, target, direction);
+      }
+      return target;
+    }
+    case 'Home':
+      return 0;
+    case 'End':
+      return entries.at(-1)?.playMs ?? 0;
+    default:
+      return null;
+  }
+}
+// endregion seek-key

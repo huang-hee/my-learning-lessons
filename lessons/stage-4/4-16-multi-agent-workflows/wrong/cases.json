@@ -1,0 +1,482 @@
+{
+  "cases": [
+    {
+      "mistake": "对照稿里只有手册，问答库查到的内容不见了",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    if missing:",
+            "        raise Rejected(f\"稿件漏掉了：{'、'.join(missing)}\", missing)",
+            ""
+          ],
+          "replace": [""]
+        }
+      ],
+      "fails": [
+        "稿件的每条都要来自这次的证据，每个来源都要用到，漏了就指出是哪一路，重复的只留一条。"
+      ]
+    },
+    {
+      "mistake": "稿件写着「三十日内可补交」，资料里没有这句话",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": ["    if any(item not in evidence for item in items):"],
+          "replace": [
+            "    sources = {item.source for item in evidence}",
+            "    if any(item.source not in sources for item in items):"
+          ]
+        }
+      ],
+      "fails": [
+        "稿件的每条都要来自这次的证据，每个来源都要用到，漏了就指出是哪一路，重复的只留一条。"
+      ]
+    },
+    {
+      "mistake": "调用方已经收到错误，手册还在查",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = {source: group.create_task(one(source)) for source in sources}",
+            "",
+            "    found = {source: task.result() for source, task in tasks.items()}"
+          ],
+          "replace": [
+            "    results = await asyncio.gather(*(one(source) for source in sources))",
+            "    found = dict(zip(sources, results, strict=True))"
+          ]
+        }
+      ],
+      "fails": ["一路失败或用户取消时，先清理正在做的事再报告，后面的步骤不做。"]
+    },
+    {
+      "mistake": "点了停止，页面上却出现一份空稿件",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    async with asyncio.timeout(limits.write_seconds):",
+            "        draft = await write(request, evidence)"
+          ],
+          "replace": [
+            "    try:",
+            "        async with asyncio.timeout(limits.write_seconds):",
+            "            draft = await write(request, evidence)",
+            "    except asyncio.CancelledError:",
+            "        return Report((), missing)"
+          ]
+        }
+      ],
+      "fails": ["一路失败或用户取消时，先清理正在做的事再报告，后面的步骤不做。"]
+    },
+    {
+      "mistake": "同一个节点执行了两遍",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": [
+            "                publish(run, emit, \"node.started\", node_id=node_id, inputs=inputs, attempt=1)",
+            "                group.create_task(step(node, node_type))"
+          ],
+          "replace": ["                group.create_task(step(node, node_type, inputs))"]
+        },
+        {
+          "file": "engine.py",
+          "find": ["    async def step(node: Node, node_type: NodeType) -> None:"],
+          "replace": [
+            "    async def step(node: Node, node_type: NodeType, inputs: Values) -> None:",
+            "        publish(run, emit, \"node.started\", node_id=node[\"id\"], inputs=inputs, attempt=1)"
+          ]
+        }
+      ],
+      "fails": ["互不依赖的节点同时执行，每个端口按连线的次序收到数据，和谁先做完无关。"]
+    },
+    {
+      "mistake": "选了速览，写作节点一直没有开始",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": [
+            "        if any(source.status not in (\"completed\", \"skipped\") for source in sources):"
+          ],
+          "replace": ["        if any(source.status != \"completed\" for source in sources):"]
+        }
+      ],
+      "fails": ["节点按连线的先后执行，没有走到的分支跳过，汇合的节点收到走到的那一路。"]
+    },
+    {
+      "shortcut": "先查完手册再查问答",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = {source: group.create_task(one(source)) for source in sources}",
+            "",
+            "    found = {source: task.result() for source, task in tasks.items()}"
+          ],
+          "replace": ["    found = {source: await one(source) for source in sources}"]
+        }
+      ],
+      "fails": ["对照同时查手册和问答，都查完之后按手册在前、问答在后交接。"]
+    },
+    {
+      "shortcut": "没见过的路线当成速览",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "        case \"brief\":",
+            "            sources = (\"handbook\",)",
+            "        case \"compare\":",
+            "            sources = (\"handbook\", \"faq\")",
+            "        case _:",
+            "            raise ValueError(f\"没有这条路线：{request.mode}\")"
+          ],
+          "replace": [
+            "        case \"compare\":",
+            "            sources = (\"handbook\", \"faq\")",
+            "        case _:",
+            "            sources = (\"handbook\",)"
+          ]
+        }
+      ],
+      "fails": ["速览只查一次手册再交给写作，没见过的路线直接报错，不去查资料。"]
+    },
+    {
+      "shortcut": "按谁先查完的次序交接",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = {source: group.create_task(one(source)) for source in sources}",
+            "",
+            "    found = {source: task.result() for source, task in tasks.items()}"
+          ],
+          "replace": [
+            "    found = {}",
+            "",
+            "    async def keep(source: Source) -> None:",
+            "        found[source] = await one(source)",
+            "",
+            "    async with asyncio.TaskGroup() as group:",
+            "        for source in sources:",
+            "            group.create_task(keep(source))",
+            "    sources = tuple(found)"
+          ]
+        }
+      ],
+      "fails": ["对照同时查手册和问答，都查完之后按手册在前、问答在后交接。"]
+    },
+    {
+      "shortcut": "写作超时也重试一次",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    async with asyncio.timeout(limits.write_seconds):",
+            "        draft = await write(request, evidence)"
+          ],
+          "replace": [
+            "    try:",
+            "        async with asyncio.timeout(limits.write_seconds):",
+            "            draft = await write(request, evidence)",
+            "    except TimeoutError:",
+            "        async with asyncio.timeout(limits.write_seconds):",
+            "            draft = await write(request, evidence)"
+          ]
+        }
+      ],
+      "fails": ["只读的调研断线或超时就再试，不超过规定的次数；写作超时不重试。"]
+    },
+    {
+      "shortcut": "程序写错了也当成一路没查到",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": ["        except OSError:", "            if request.allow_gaps:"],
+          "replace": ["        except Exception:", "            if request.allow_gaps:"]
+        }
+      ],
+      "fails": ["允许带缺口时，一路查不到仍然交付，并写明缺了哪一路；两路都没有就报错。"]
+    },
+    {
+      "shortcut": "带缺口交付，但没有写明缺了哪一路",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": ["    return Report(check_draft(draft, evidence), missing)"],
+          "replace": ["    return Report(check_draft(draft, evidence))"]
+        }
+      ],
+      "fails": ["允许带缺口时，一路查不到仍然交付，并写明缺了哪一路；两路都没有就报错。"]
+    },
+    {
+      "shortcut": "发现重复条目时直接交付，没有去重",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": ["    items = tuple(dict.fromkeys(draft))  # 字典的键不重复，并且保持加入的次序"],
+          "replace": ["    items = tuple(draft)"]
+        }
+      ],
+      "fails": [
+        "稿件的每条都要来自这次的证据，每个来源都要用到，漏了就指出是哪一路，重复的只留一条。"
+      ]
+    },
+    {
+      "shortcut": "有人要确认，其他节点就都不做了",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": ["    def start_ready() -> None:"],
+          "replace": [
+            "    def start_ready() -> None:",
+            "        if asking:",
+            "            return None"
+          ]
+        }
+      ],
+      "fails": ["要人确认的节点等别的都做完才问，停下之后换一个进程也能接着跑，或者取消。"]
+    },
+    {
+      "shortcut": "失败之后，别的分支继续往下做",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": [
+            "        if all(state.status != \"failed\" for state in run.nodes.values()):",
+            "            start_ready()"
+          ],
+          "replace": ["        start_ready()"]
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "点了取消，还在后台执行的节点没有停下",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        start_ready()",
+            "    return asking"
+          ],
+          "replace": [
+            "    group = asyncio.TaskGroup()",
+            "",
+            "    async def play() -> None:",
+            "        async with group:",
+            "            start_ready()",
+            "",
+            "    await asyncio.shield(asyncio.create_task(play()))",
+            "    return asking"
+          ]
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "等上游时，一个节点一个节点地做",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": ["    def start_ready() -> None:"],
+          "replace": ["    one_by_one = asyncio.Lock()", "", "    def start_ready() -> None:"]
+        },
+        {
+          "file": "engine.py",
+          "find": ["        await execute_node(run, node, node_type, emit)"],
+          "replace": [
+            "        async with one_by_one:",
+            "            await execute_node(run, node, node_type, emit)"
+          ]
+        }
+      ],
+      "fails": ["互不依赖的节点同时执行，每个端口按连线的次序收到数据，和谁先做完无关。"]
+    },
+    {
+      "shortcut": "端口能接多条线，只收下第一条的数据",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": ["values if port.many else values[0]"],
+          "replace": ["values[:1] if port.many else values[0]"]
+        }
+      ],
+      "fails": ["互不依赖的节点同时执行，每个端口按连线的次序收到数据，和谁先做完无关。"]
+    },
+    {
+      "shortcut": "轮到确认就马上问，别的节点还在做",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": ["                asking[node_id] = inputs"],
+          "replace": [
+            "                publish(run, emit, \"node.approval_required\", node_id=node_id, inputs=inputs)"
+          ]
+        }
+      ],
+      "fails": ["要人确认的节点等别的都做完才问，停下之后换一个进程也能接着跑，或者取消。"]
+    },
+    {
+      "shortcut": "断线就自己再试一次，写入的也一样",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": ["        await execute_node(run, node, node_type, emit)"],
+          "replace": [
+            "        await execute_node(run, node, node_type, emit)",
+            "        if (error := run.nodes[node[\"id\"]].error) and error[\"code\"] == \"uncertain_write\":",
+            "            await execute_node(run, node, node_type, emit)"
+          ]
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "跳过节点时只改状态，没有发事件",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": ["                publish(run, emit, \"node.skipped\", node_id=node_id)"],
+          "replace": ["                run.nodes[node_id].status = \"skipped\""]
+        }
+      ],
+      "fails": ["节点按连线的先后执行，没有走到的分支跳过，汇合的节点收到走到的那一路。"]
+    },
+    {
+      "shortcut": "自己多发了一次 run.failed",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": [
+            "        if all(state.status != \"failed\" for state in run.nodes.values()):",
+            "            start_ready()"
+          ],
+          "replace": [
+            "        if all(state.status != \"failed\" for state in run.nodes.values()):",
+            "            start_ready()",
+            "        else:",
+            "            publish(run, emit, \"run.failed\", error=run.nodes[node[\"id\"]].error)"
+          ]
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "重试时只看直接的那一次，不看整条链",
+      "edits": [
+        {
+          "file": "graph.py",
+          "find": [
+            "    links = {other.id: other.retry_of for other in others}",
+            "    earlier, before = set[str](), run.retry_of",
+            "    while before is not None and before in links:",
+            "        earlier.add(before)",
+            "        before = links[before]",
+            "    if links.keys() - earlier:",
+            "        raise ValueError(\"它已经重试过了，请从链上最后一次运行重试\")"
+          ],
+          "replace": ["    others = [other for other in others if other.retry_of == run.id]"]
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "结果不明的写入，不核对就重试",
+      "edits": [
+        {
+          "file": "graph.py",
+          "find": ["[\"code\"] == \"uncertain_write\" and id_ not in checked:"],
+          "replace": ["[\"code\"] == \"uncertain_write\" and False:"]
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "分支的参数写错了，也照样运行",
+      "edits": [
+        {
+          "file": "graph.py",
+          "find": [
+            "        if problem := node_type.check(params):",
+            "            problems.append(f\"{node['id']}：{problem}\")",
+            "            continue",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "坐标只看有没有写，不看是不是数字",
+      "edits": [
+        {
+          "file": "graph.py",
+          "find": "all(is_finite(place.get(k)) for k in \"xy\")",
+          "replace": "{\"x\", \"y\"} <= place.keys()"
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "编号只要是字符串就收，空白也行",
+      "edits": [
+        {
+          "file": "graph.py",
+          "find": "named = is_text(node.get(\"id\")) and is_text(node.get(\"kind\"))",
+          "replace": "named = all(isinstance(node.get(k), str) for k in (\"id\", \"kind\"))"
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "人工填的输出不核对端口，下游一路跳过，运行显示完成",
+      "edits": [
+        {
+          "file": "graph.py",
+          "find": ["    check_by_hand(run, checked, workflow, types)", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "以为画布查过了，运行之前不再检查图",
+      "edits": [
+        {
+          "file": "engine.py",
+          "find": [
+            "    if problems := check_graph(workflow.graph, types):",
+            "        raise ValueError(\"；\".join(problems))",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    },
+    {
+      "shortcut": "分支一个出口都没有，也收下运行",
+      "edits": [
+        {
+          "file": "graph.py",
+          "find": [
+            "            if node_type.exclusive and not outputs[node[\"id\"]]:",
+            "                problems.append(f\"{node['id']}：至少要有一个分支\")",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。"]
+    }
+  ]
+}

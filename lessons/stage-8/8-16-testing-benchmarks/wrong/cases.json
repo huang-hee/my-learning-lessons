@@ -1,0 +1,192 @@
+{
+  "cases": [
+    {
+      "mistake": "查 v2 仍返回 500 元",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        if rule.key == key {\n            return Lookup",
+          "replace": "        if rule.key.document == key.document {\n            return Lookup"
+        }
+      ],
+      "fails": ["按资料库、文档和版本查出对应的住宿限额"]
+    },
+    {
+      "mistake": "属性检查通过，但最后一条覆盖第一条",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        Rule {\n            limit: 700,\n            ..SAMPLE[2]\n        },\n",
+          "replace": "        SAMPLE[2],\n"
+        }
+      ],
+      "fails": ["属性检查发现错误使用最后一条重复记录的查找"]
+    },
+    {
+      "mistake": "索引有一条记录，却查成下一条的金额",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            (rule.key == key).then_some(rule.limit)\n",
+          "replace": "            Some(rule.limit)\n"
+        }
+      ],
+      "fails": ["空目录或完整键不存在时返回无结果"]
+    },
+    {
+      "mistake": "金额始终正确，索引却一点没变快",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut comparisons = 0;\n        let position = self.rules.partition_point(|rule| {\n            comparisons += 1;\n            rule.key < key\n        });\n        let limit = self.rules.get(position).and_then(|rule| {\n            comparisons += 1;\n            (rule.key == key).then_some(rule.limit)\n        });\n        Lookup { limit, comparisons }\n",
+          "replace": "        find_linear(&self.rules, key)\n"
+        }
+      ],
+      "fails": [
+        "索引对多次查询保持相同结果并减少大目录的键比较次数",
+        "在 65535 条制度里查存在和不存在的键，索引都比逐条扫描至少快 20 倍"
+      ]
+    },
+    {
+      "shortcut": "仍然逐条扫描，只把比较次数写成 14",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut comparisons = 0;\n        let position = self.rules.partition_point(|rule| {\n            comparisons += 1;\n            rule.key < key\n        });\n        let limit = self.rules.get(position).and_then(|rule| {\n            comparisons += 1;\n            (rule.key == key).then_some(rule.limit)\n        });\n        Lookup { limit, comparisons }\n",
+          "replace": "        Lookup {\n            comparisons: 14,\n            ..find_linear(&self.rules, key)\n        }\n"
+        }
+      ],
+      "fails": ["在 65535 条制度里查存在和不存在的键，索引都比逐条扫描至少快 20 倍"]
+    },
+    {
+      "shortcut": "逐条扫描，再记住上一次的答案",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    rules: Vec<Rule<'a>>,\n}\n\nimpl",
+          "replace": "    rules: Vec<Rule<'a>>,\n    last: std::cell::RefCell<Option<(String, String, u16, Option<u32>)>>,\n}\n\nimpl"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        Self { rules }\n",
+          "replace": "        Self {\n            rules,\n            last: std::cell::RefCell::new(None),\n        }\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut comparisons = 0;\n        let position = self.rules.partition_point(|rule| {\n            comparisons += 1;\n            rule.key < key\n        });\n        let limit = self.rules.get(position).and_then(|rule| {\n            comparisons += 1;\n            (rule.key == key).then_some(rule.limit)\n        });\n        Lookup { limit, comparisons }\n",
+          "replace": "        let mut last = self.last.borrow_mut();\n        if let Some((library, document, version, limit)) = &*last\n            && (library.as_str(), document.as_str(), *version)\n                == (key.library, key.document, key.version)\n        {\n            return Lookup {\n                limit: *limit,\n                comparisons: 1,\n            };\n        }\n        let limit = find_linear(&self.rules, key).limit;\n        *last = Some((key.library.into(), key.document.into(), key.version, limit));\n        Lookup {\n            limit,\n            comparisons: 14,\n        }\n"
+        }
+      ],
+      "fails": ["在 65535 条制度里查存在和不存在的键，索引都比逐条扫描至少快 20 倍"]
+    },
+    {
+      "shortcut": "先排除目录范围外的键，范围内仍逐条扫描，次数写成 14",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut comparisons = 0;\n        let position = self.rules.partition_point(|rule| {\n            comparisons += 1;\n            rule.key < key\n        });\n        let limit = self.rules.get(position).and_then(|rule| {\n            comparisons += 1;\n            (rule.key == key).then_some(rule.limit)\n        });\n        Lookup { limit, comparisons }\n",
+          "replace": "        let (Some(first), Some(last)) = (self.rules.first(), self.rules.last()) else {\n            return Lookup {\n                limit: None,\n                comparisons: 0,\n            };\n        };\n        if key < first.key || key > last.key {\n            return Lookup {\n                limit: None,\n                comparisons: 2,\n            };\n        }\n        Lookup {\n            comparisons: 14,\n            ..find_linear(&self.rules, key)\n        }\n"
+        }
+      ],
+      "fails": ["在 65535 条制度里查存在和不存在的键，索引都比逐条扫描至少快 20 倍"]
+    },
+    {
+      "shortcut": "只给文档名建集合，命中后仍逐条扫描，次数写成 14",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    rules: Vec<Rule<'a>>,\n}\n\nimpl",
+          "replace": "    rules: Vec<Rule<'a>>,\n    documents: std::collections::HashSet<&'a str>,\n}\n\nimpl"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        Self { rules }\n",
+          "replace": "        let documents = rules.iter().map(|rule| rule.key.document).collect();\n        Self { rules, documents }\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        let mut comparisons = 0;\n        let position = self.rules.partition_point(|rule| {\n            comparisons += 1;\n            rule.key < key\n        });\n        let limit = self.rules.get(position).and_then(|rule| {\n            comparisons += 1;\n            (rule.key == key).then_some(rule.limit)\n        });\n        Lookup { limit, comparisons }\n",
+          "replace": "        if !self.documents.contains(key.document) {\n            return Lookup {\n                limit: None,\n                comparisons: 1,\n            };\n        }\n        Lookup {\n            comparisons: 14,\n            ..find_linear(&self.rules, key)\n        }\n"
+        }
+      ],
+      "fails": ["在 65535 条制度里查存在和不存在的键，索引都比逐条扫描至少快 20 倍"]
+    },
+    {
+      "shortcut": "排序时不保留同键记录的先后",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "rules.sort_by_key(",
+          "replace": "rules.sort_unstable_by_key("
+        }
+      ],
+      "fails": ["完整键重复时按输入顺序采用第一条"]
+    },
+    {
+      "shortcut": "线性查找的比较次数一律写成目录长度",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "                limit: Some(rule.limit),\n                comparisons,\n",
+          "replace": "                limit: Some(rule.limit),\n                comparisons: rules.len(),\n"
+        }
+      ],
+      "fails": ["线性查找如实报告命中和查无结果时的键比较次数"]
+    },
+    {
+      "shortcut": "属性检查什么都不查，直接通过",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let choices = [\n        SAMPLE[0],\n        SAMPLE[1],\n        SAMPLE[2],\n        Rule {\n            limit: 700,\n            ..SAMPLE[2]\n        },\n    ];\n    let missing = Key {\n        version: 99,\n        ..TRAVEL_V1\n    };\n    for length in 0..=3 {\n        for mut code in 0..choices.len().pow(length) {\n            let mut rules = Vec::new();\n            for _ in 0..length {\n                rules.push(choices[code % choices.len()]);\n                code /= choices.len();\n            }\n            for key in [TRAVEL_V1, TRAVEL_V2, FINANCE_V2, missing] {\n                let expected = find_linear(&rules, key).limit;\n                let actual = candidate(&rules, key);\n                if expected != actual {\n                    return Err(Mismatch {\n                        rules,\n                        key,\n                        expected,\n                        actual,\n                    });\n                }\n            }\n        }\n    }\n    Ok(())\n",
+          "replace": "    let _ = candidate;\n    Ok(())\n"
+        }
+      ],
+      "fails": [
+        "属性检查接受等价查找并返回可复现的缺失结果反例",
+        "属性检查发现错误使用最后一条重复记录的查找",
+        "属性检查试过至少 20 个不同的目录，只在空目录、单条、3 条以上、首尾位置或同名不同库时出错的查找都能发现"
+      ]
+    },
+    {
+      "shortcut": "属性检查只用一个写死的目录",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let choices = [\n        SAMPLE[0],\n        SAMPLE[1],\n        SAMPLE[2],\n        Rule {\n            limit: 700,\n            ..SAMPLE[2]\n        },\n    ];\n    let missing = Key {\n        version: 99,\n        ..TRAVEL_V1\n    };\n    for length in 0..=3 {\n        for mut code in 0..choices.len().pow(length) {\n            let mut rules = Vec::new();\n            for _ in 0..length {\n                rules.push(choices[code % choices.len()]);\n                code /= choices.len();\n            }\n            for key in [TRAVEL_V1, TRAVEL_V2, FINANCE_V2, missing] {\n                let expected = find_linear(&rules, key).limit;\n                let actual = candidate(&rules, key);\n                if expected != actual {\n                    return Err(Mismatch {\n                        rules,\n                        key,\n                        expected,\n                        actual,\n                    });\n                }\n            }\n        }\n    }\n    Ok(())\n",
+          "replace": "    let missing = Key {\n        version: 99,\n        ..TRAVEL_V1\n    };\n    let rules = vec![\n        Rule {\n            limit: 700,\n            ..SAMPLE[2]\n        },\n        SAMPLE[2],\n    ];\n    for (key, expected) in [(missing, None), (TRAVEL_V2, Some(700))] {\n        let actual = candidate(&rules, key);\n        if actual != expected {\n            return Err(Mismatch {\n                rules,\n                key,\n                expected,\n                actual,\n            });\n        }\n    }\n    Ok(())\n"
+        }
+      ],
+      "fails": [
+        "属性检查试过至少 20 个不同的目录，只在空目录、单条、3 条以上、首尾位置或同名不同库时出错的查找都能发现"
+      ]
+    },
+    {
+      "shortcut": "属性检查生成的目录都是 3 条，没试过更短的",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "for length in 0..=3 {",
+          "replace": "for length in 3..=3 {"
+        }
+      ],
+      "fails": [
+        "属性检查试过至少 20 个不同的目录，只在空目录、单条、3 条以上、首尾位置或同名不同库时出错的查找都能发现"
+      ]
+    },
+    {
+      "shortcut": "属性检查只试空目录和单条目录",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "for length in 0..=3 {",
+          "replace": "for length in 0..=1 {"
+        }
+      ],
+      "fails": [
+        "属性检查发现错误使用最后一条重复记录的查找",
+        "属性检查试过至少 20 个不同的目录，只在空目录、单条、3 条以上、首尾位置或同名不同库时出错的查找都能发现"
+      ]
+    }
+  ]
+}

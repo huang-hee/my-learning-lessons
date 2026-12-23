@@ -21,6 +21,7 @@ import { findFreePort, isPortInUse } from '../src/ports.ts';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/app.ts';
+import { waitingText } from '../src/commands/run.ts';
 import { ExitCode } from '../src/exit-codes.ts';
 import { ROADMAP_URL } from '../src/lessons.ts';
 import { captureOutput, LESSON_PATH, makeContext, makeRepo } from './helpers.ts';
@@ -307,6 +308,29 @@ describe('start / reset', () => {
     expect(out.text()).toContain('不能直接在那里运行和判题');
   });
 
+  it('复制 Maven 起始代码时去掉 artifactId 的 -starter，依赖里的 spring-boot-starter 不动', async () => {
+    const { root, ctx } = setup();
+    const module = (name: string, more = '') =>
+      `<project>\n  <parent>\n    <groupId>com.mll</groupId>\n    <artifactId>chat-starter</artifactId>\n  </parent>\n  <artifactId>${name}</artifactId>\n${more}</project>\n`;
+    const dependency =
+      '  <dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId></dependency></dependencies>\n';
+    const starter = join(root, LESSON_PATH, 'starter');
+    mkdirSync(join(starter, 'core'));
+    const parent = `<project>\n  <!-- <artifactId>old-starter</artifactId> -->\n  <groupId>com.mll</groupId>\n  <artifactId>chat-starter</artifactId>\n${dependency}</project>\n`;
+    writeFileSync(join(starter, 'pom.xml'), parent);
+    writeFileSync(join(starter, 'core/pom.xml'), module('core-starter', dependency));
+
+    for (const command of ['start', 'reset']) {
+      expect(await runCli([command, '1.7'], ctx)).toBe(ExitCode.ok);
+      const copied = (file: string) => readFileSync(join(root, 'workspace/1.7', file), 'utf8');
+      expect(copied('pom.xml')).toBe(parent.replace('chat-starter', 'chat'));
+      expect(copied('core/pom.xml')).toBe(
+        module('core', dependency).replace('chat-starter', 'chat'),
+      );
+    }
+    expect(readFileSync(join(starter, 'pom.xml'), 'utf8')).toBe(parent);
+  });
+
   it('reset 先备份再恢复起始代码', async () => {
     const { root, ctx } = setup();
     await runCli(['start', '1.7'], ctx);
@@ -328,6 +352,11 @@ describe('test', () => {
     const { out, ctx } = setup();
     expect(await runCli(['test', '1.7'], ctx)).toBe(ExitCode.usage);
     expect(out.text()).toContain('pnpm lesson start 1.7');
+  });
+
+  it('限时放宽过的课，写明最多等多久', () => {
+    expect(waitingText()).toBe('正在判题，通常不到 1 分钟……');
+    expect(waitingText(300_000)).toBe('正在判题，这节课要久一些，最多等 5 分钟……');
   });
 
   it('--starter 不通过、--solution 通过', async () => {
@@ -484,11 +513,8 @@ describe('demo', () => {
     const { out, ctx } = setup((lesson) => {
       lesson.demo = { command: ['node', '-e', '0'], needsMockLlm: true };
     });
-    writeFileSync(
-      join(ctx.repoRoot, 'package.json'),
-      JSON.stringify({ scripts: { 'mock-llm': 'x' } }),
-    );
-    mkdirSync(join(ctx.repoRoot, 'packages/mock-llm'), { recursive: true });
+    mkdirSync(join(ctx.repoRoot, 'packages/mock-llm/src'), { recursive: true });
+    writeFileSync(join(ctx.repoRoot, 'packages/mock-llm/src/cli.ts'), '');
     const env: NodeJS.ProcessEnv = { ...ctx.env, MOCK_LLM_PORT: 'abc' };
     delete env['LLM_BASE_URL'];
     expect(await runCli(['demo', '1.7'], { ...ctx, env })).toBe(ExitCode.environment);

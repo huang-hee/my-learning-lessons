@@ -19,7 +19,7 @@ class FailureReason(StrEnum):
 
     TIMEOUT = "timeout"  # 整个请求超过了 timeout 秒，或 httpx 客户端自己的超时先到
     HTTP_STATUS = "http_status"  # 服务端返回的不是 2xx，如 404、500
-    CONNECTION = "connection"  # 连不上、连接被重置等网络错误
+    CONNECTION = "connection"  # 没拿到完整可用的响应：地址写错、连不上、中途断开、响应体解不开
 
 
 @dataclass(frozen=True, slots=True)

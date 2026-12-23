@@ -8,7 +8,11 @@ import {
   typesOf,
 } from '../src/harness/events.ts';
 import {
+  callTool,
+  chunk,
+  DONE,
   elapsedBetween,
+  rawStream,
   runToEnd,
   runUntil,
   scenario,
@@ -95,6 +99,19 @@ describe('第 5 步 工具：自动执行', () => {
 });
 
 describe('第 5 步 工具：失败后任务继续', () => {
+  it('参数的字符串里有落单的代理项转义：和不是合法 JSON 一样处理，不会存进乱码', async () => {
+    const args = '{"title":"\\ud83d","content":"正文"}';
+    const { run, events } = await runToEnd(fixture().api, callTool('save_note', args));
+    expect(ofType(events, 'tool.requested')[0]?.data).toMatchObject({
+      arguments: null,
+      raw_arguments: args,
+    });
+    expect(ofType(events, 'tool.failed')[0]?.data).toMatchObject({
+      error: { code: 'invalid_tool_arguments' },
+    });
+    expect(run.status).toBe('completed');
+  });
+
   it('参数不是合法 JSON：tool.requested 的 arguments 为 null 并带 raw_arguments，随后 tool.failed（invalid_tool_arguments）', async () => {
     const { tools } = await expectToolFailureThenCompleted(
       'bad-arguments',
@@ -168,6 +185,57 @@ describe('第 5 步 工具：失败后任务继续', () => {
 });
 
 describe('第 5 步 工具：一次返回多个工具调用', () => {
+  it('同一次回复既有文字又有两个调用、参数分片交错：文字照常成为消息，参数各自拼完整', async () => {
+    const api = fixture().api;
+    const call = (index: number, args: string, head: Record<string, unknown> = {}) => ({
+      index,
+      ...head,
+      function: { ...(head.id === undefined ? {} : { name: 'calculator' }), arguments: args },
+    });
+    const { run, events } = await runToEnd(
+      api,
+      rawStream([
+        chunk({ role: 'assistant', content: '我来' }),
+        chunk({ content: '算一下' }),
+        chunk({ tool_calls: [call(0, '{"expr', { id: 'model_a' })] }),
+        chunk({ tool_calls: [call(1, '{"expression":', { id: 'model_b' })] }),
+        chunk({ tool_calls: [call(0, 'ession":"1+1"}'), call(1, '"2*')] }),
+        chunk({ tool_calls: [call(1, '5"}')] }),
+        chunk({}, 'tool_calls'),
+        DONE,
+      ]),
+    );
+    expect(run).toMatchObject({ status: 'completed', steps: 2, output: '完成' });
+    expect(ofType(events, 'message.completed').map((event) => event.data.content)).toEqual([
+      '我来算一下',
+      '完成',
+    ]);
+    expect(ofType(events, 'tool.requested').map((event) => event.data.arguments)).toEqual([
+      { expression: '1+1' },
+      { expression: '2*5' },
+    ]);
+    expect(ofType(events, 'tool.completed').map((event) => event.data.result)).toEqual([
+      { value: 2 },
+      { value: 10 },
+    ]);
+    const text = events.findIndex((event) => event.type === 'message.completed');
+    expect(text, '文字结束后才处理工具调用').toBeLessThan(
+      events.findIndex((event) => event.type === 'tool.requested'),
+    );
+    const messages = await api.messages(run.session_id);
+    expect(messages.map((message) => message.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'tool',
+      'assistant',
+    ]);
+    expect(messages[1]).toMatchObject({
+      id: ofType(events, 'message.completed')[0]?.data.message_id,
+      content: '我来算一下',
+    });
+  });
+
   it('按 index 逐个处理：前一个有结果后才处理下一个，需要确认的在轮到它时才请求确认', async () => {
     const api = fixture().api;
     const { run, stream, events } = await runUntil(

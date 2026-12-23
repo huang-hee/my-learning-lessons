@@ -2,7 +2,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::domain::{Event, Message, Problem, Result, Run, Status, id, now, sha256};
+use crate::domain::{Event, Message, Note, Problem, Result, Run, Status, id, now, sha256};
 
 #[derive(Clone)]
 pub struct Database {
@@ -65,9 +65,13 @@ impl Database {
             (0, 0) => {
                 tx.execute_batch(include_str!("schema.sql"))?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-                tx.pragma_update(None, "user_version", 1)?;
+                tx.pragma_update(None, "user_version", 2)?;
             }
-            (APPLICATION_ID, 1) => {}
+            (APPLICATION_ID, 1) => {
+                tx.execute_batch("CREATE INDEX notes_owner ON notes(owner);")?;
+                tx.pragma_update(None, "user_version", 2)?;
+            }
+            (APPLICATION_ID, 2) => {}
             (APPLICATION_ID, other) => return Err(format!("不支持的数据库版本：{other}").into()),
             _ => return Err("DB_PATH 指向其他服务的数据文件".into()),
         }
@@ -92,7 +96,9 @@ impl Database {
     {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let locked = conn.lock().map_err(Problem::internal)?;
+            // 某次操作 panic 会让锁中毒，但它的事务在回退时已经回滚，连接仍然可用。
+            // 不忽略中毒的话，之后所有请求都会失败，直到重启。
+            let locked = conn.lock().unwrap_or_else(PoisonError::into_inner);
             op(&locked.conn)
         })
         .await
@@ -107,7 +113,7 @@ impl Database {
         let conn = self.conn.clone();
         let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
-            let mut locked = conn.lock().map_err(Problem::internal)?;
+            let mut locked = conn.lock().unwrap_or_else(PoisonError::into_inner);
             let tx = locked
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -278,6 +284,46 @@ pub fn messages(conn: &Connection, session_id: &str, owner: &str) -> Result<Vec<
         .collect::<rusqlite::Result<_>>()?)
 }
 
+const NOTE_FIELDS: &str = "id, run_id, title, content, created_at";
+
+pub fn note(conn: &Connection, note_id: &str, owner: &str) -> Result<Note> {
+    conn.query_row(
+        &format!("SELECT {NOTE_FIELDS} FROM notes WHERE id = ?1 AND owner = ?2"),
+        params![note_id, owner],
+        note_row,
+    )
+    .optional()?
+    .ok_or_else(Problem::not_found)
+}
+
+/// 某个调用方的笔记，按写入顺序。rowid 随写入递增（笔记只增不删），
+/// 不按 created_at 排序：同一毫秒写入的几条分不出先后。
+pub fn notes(
+    conn: &Connection,
+    owner: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Note>> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {NOTE_FIELDS} FROM notes
+            WHERE owner = ?1 AND rowid > COALESCE((SELECT rowid FROM notes WHERE id = ?2), 0)
+            ORDER BY rowid LIMIT ?3"
+    ))?;
+    Ok(statement
+        .query_map(params![owner, after, limit as i64], note_row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn note_row(row: &Row<'_>) -> rusqlite::Result<Note> {
+    Ok(Note {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        title: row.get(2)?,
+        content: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
 pub fn history(conn: &Connection, run: &Run) -> Result<Vec<Value>> {
     let mut statement = conn.prepare(
         "SELECT role, content FROM messages
@@ -308,7 +354,7 @@ pub fn add_message(
 }
 
 pub fn events_after(_conn: &Connection, _run_id: &str, _after: i64) -> Result<Vec<Event>> {
-    Err(Problem::unfinished("第 2 步，实现 events_after"))
+    Err(Problem::unfinished("课文第 2 步：实现 events_after"))
 }
 
 // 调用方先在同一事务内判断是否能写入及是否需要改变状态。
@@ -327,7 +373,7 @@ pub fn append_event(tx: &Transaction<'_>, run_id: &str, kind: &str, data: Value)
 }
 
 pub fn start_run(_tx: &Transaction<'_>, _run_id: &str) -> Result<Vec<Value>> {
-    Err(Problem::unfinished("第 3 步，实现 start_run"))
+    Err(Problem::unfinished("课文第 3 步：实现 start_run"))
 }
 
 pub fn require_status(conn: &Connection, run_id: &str, status: Status) -> Result<Run> {
@@ -347,7 +393,7 @@ fn set_status(tx: &Transaction<'_>, run_id: &str, status: Status) -> Result<()> 
 }
 
 pub fn next_step(_tx: &Transaction<'_>, _run_id: &str) -> Result<()> {
-    Err(Problem::unfinished("第 3 步，实现 next_step"))
+    Err(Problem::unfinished("课文第 3 步：实现 next_step"))
 }
 
 pub fn record_delta(
@@ -356,7 +402,7 @@ pub fn record_delta(
     _message_id: &str,
     _delta: &str,
 ) -> Result<()> {
-    Err(Problem::unfinished("第 3 步，实现 record_delta"))
+    Err(Problem::unfinished("课文第 3 步：实现 record_delta"))
 }
 
 pub fn record_reply(
@@ -365,21 +411,21 @@ pub fn record_reply(
     _message_id: &str,
     _content: &str,
 ) -> Result<()> {
-    Err(Problem::unfinished("第 3 步，实现 record_reply"))
+    Err(Problem::unfinished("课文第 3 步：实现 record_reply"))
 }
 
 pub enum Outcome {
-    Completed(String),
+    Completed { output: String, truncated: bool },
     Failed(Problem),
     Cancelled,
 }
 
 pub fn finish(_tx: &Transaction<'_>, _run: Run, _outcome: Outcome) -> Result<Run> {
-    Err(Problem::unfinished("第 3 步，实现 finish"))
+    Err(Problem::unfinished("课文第 3 步：实现 finish"))
 }
 
 pub fn recover(_tx: &Transaction<'_>) -> Result<()> {
-    Err(Problem::unfinished("第 3 步，实现 recover"))
+    Err(Problem::unfinished("课文第 3 步：实现 recover"))
 }
 
 pub struct Call {
@@ -414,7 +460,7 @@ pub fn request_tool(
     _raw: &str,
     _arguments: Option<&Value>,
 ) -> Result<()> {
-    Err(Problem::unfinished("第 4 步，实现 request_tool"))
+    Err(Problem::unfinished("课文第 4 步：实现 request_tool"))
 }
 
 pub fn await_approval(
@@ -424,7 +470,7 @@ pub fn await_approval(
     _name: &str,
     _arguments: &Value,
 ) -> Result<()> {
-    Err(Problem::unfinished("第 4 步，实现 await_approval"))
+    Err(Problem::unfinished("课文第 4 步：实现 await_approval"))
 }
 
 pub fn apply_decision(
@@ -435,7 +481,7 @@ pub fn apply_decision(
     _decision: &str,
     _arguments: Option<Value>,
 ) -> Result<Run> {
-    Err(Problem::unfinished("第 4 步，实现 apply_decision"))
+    Err(Problem::unfinished("课文第 4 步：实现 apply_decision"))
 }
 
 pub fn settle_tool(
@@ -445,5 +491,5 @@ pub fn settle_tool(
     _name: &str,
     _outcome: Result<crate::tools::ToolOutput>,
 ) -> Result<String> {
-    Err(Problem::unfinished("第 4 步，实现 settle_tool"))
+    Err(Problem::unfinished("课文第 4 步：实现 settle_tool"))
 }

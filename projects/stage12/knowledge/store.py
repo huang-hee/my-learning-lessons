@@ -8,12 +8,23 @@ from typing import cast
 from uuid import uuid4
 
 from ingestion import chunk_ranges
-from models import Chunk, Citation, Document, DocumentVersion, Plan, Scope, SearchResult, Version
+from models import (
+    Chunk,
+    Citation,
+    Document,
+    DocumentVersion,
+    Plan,
+    RetrievalResult,
+    Scope,
+    SearchResult,
+    Version,
+)
 from plans import build_plan
 from retrieval import RetrievalOutcome, retrieve_with_diagnostics
 from validation import KnowledgeError, document_text, limited_text, not_found, positive_version
 
 MAX_KNOWLEDGE_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_SEARCH_ATTEMPTS = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -250,7 +261,25 @@ class KnowledgeStore:
         self, scope: Scope, question: str
     ) -> tuple[SearchResult, RetrievalOutcome]:
         question = limited_text(question, "question", 300)
-        with self._transaction(write=True) as connection:
+        for _ in range(MAX_SEARCH_ATTEMPTS):
+            # 扫描耗时随工作区的段落数增长，放在事务外。写锁全库共用，持锁扫描会挡住其他租户。
+            chunks = self._active_chunks(scope)
+            outcome = retrieve_with_diagnostics(question, chunks)
+            result = outcome.result
+            if result["status"] != "answered":
+                if result["citations"]:
+                    raise RuntimeError("拒答不能携带引用")
+                return SearchResult(answerId=None, question=question, **result), outcome
+            _check_citations(result["citations"], chunks)
+            answer_id = self._save_answer(scope, question, result)
+            if answer_id is not None:
+                return SearchResult(answerId=answer_id, question=question, **result), outcome
+        raise KnowledgeError(
+            503, "upstream_unavailable", "文档正在更新，请稍后重新提问", retryable=True
+        )
+
+    def _active_chunks(self, scope: Scope) -> list[Chunk]:
+        with self._transaction() as connection:
             rows = connection.execute(
                 CHUNK_SELECT
                 + """
@@ -258,31 +287,35 @@ class KnowledgeStore:
                 """,
                 scope.key,
             )
-            chunks = [_chunk(row) for row in rows]
-            outcome = retrieve_with_diagnostics(question, chunks)
-            result = outcome.result
-            answer_id = None
-            if result["status"] == "answered":
-                _check_citations(result["citations"], chunks)
-                answer_id = uuid4().hex
-                connection.execute(
-                    """
-                    INSERT INTO answers (
-                        answer_id, tenant_id, subject_id, workspace_id, question, answer, citations
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        answer_id,
-                        *scope.key,
-                        question,
-                        result["answer"],
-                        json.dumps(result["citations"], ensure_ascii=False),
-                    ),
+            return [_chunk(row) for row in rows]
+
+    def _save_answer(self, scope: Scope, question: str, result: RetrievalResult) -> str | None:
+        """保存回答快照。扫描期间引用的文档换了生效版本时不保存，返回 None。"""
+        with self._transaction(write=True) as connection:
+            for citation in result["citations"]:
+                document = connection.execute(
+                    "SELECT active_version FROM documents WHERE source_id = ?",
+                    (citation["sourceId"],),
+                ).fetchone()
+                if document is None or document["active_version"] != citation["version"]:
+                    return None
+            answer_id = uuid4().hex
+            connection.execute(
+                """
+                INSERT INTO answers (
+                    answer_id, tenant_id, subject_id, workspace_id, question, answer, citations
                 )
-            elif result["citations"]:
-                raise RuntimeError("拒答不能携带引用")
-            return SearchResult(answerId=answer_id, question=question, **result), outcome
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    answer_id,
+                    *scope.key,
+                    question,
+                    result["answer"],
+                    json.dumps(result["citations"], ensure_ascii=False),
+                ),
+            )
+            return answer_id
 
     def plan(self, scope: Scope, answer_id: str, title: str) -> Plan:
         title = limited_text(title, "title", 80)

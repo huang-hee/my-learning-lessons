@@ -8,12 +8,13 @@
 | `schemas/run.schema.json`             | 任务对象                             |
 | `schemas/event.schema.json`           | 事件信封和每种事件的载荷             |
 | `schemas/message.schema.json`         | 会话消息                             |
+| `schemas/note.schema.json`            | 笔记                                 |
 | `schemas/error-response.schema.json`  | 错误响应                             |
 | `schemas/tools.schema.json`           | 内置工具的参数和结果                 |
 | `schemas/common.schema.json`          | 时间、id、错误对象等公共定义         |
 | `schemas/agent-core-json.schema.json` | 每个实现根目录下的 `agent-core.json` |
 
-本文中「必须」是实现必须满足的要求，其中能从 HTTP 观察到的由契约测试检查（如事件的持久化顺序），观察不到的靠代码审查把关（如传给模型的上下文）；「应当」是建议，不强制。
+本文中「必须」是实现必须满足的要求，能观察到的都由契约测试检查：服务的响应和事件从 HTTP 观察，发给模型的请求（模型名、密钥、上下文、工具定义）从模拟模型的请求记录观察。观察不到的靠代码审查把关（如只保存密钥的哈希）；「应当」是建议，不强制。
 
 ## 1. 整体模型
 
@@ -21,10 +22,11 @@
 - **任务（run）**：用户的一次输入，以及服务为了回答它而做的全部事情：请求模型、调用工具、等待用户确认。
 - **事件（event）**：任务执行中发生的每件事，按发生顺序编号（`seq` 从 1 开始连续递增），先持久化再推送。客户端靠事件流实时看到进展，断线后按序号续传。
 - **消息（message）**：会话的对话记录，供下一次任务把上下文交给模型，也供客户端展示历史。
+- **笔记（note）**：`save_note` 工具保存的内容，归属发起任务的密钥，不随会话变化。
 
 时间一律是 UTC 的 ISO 8601 字符串，以 `Z` 结尾，如 `2025-01-01T08:00:00.000Z`。同一资源多次读取时，时间字段保持不变；资源本身发生变化时，`updated_at` 随之更新。
 
-服务生成的 id 是带前缀的随机字符串：`run_`、`ses_`、`msg_`、`call_`、`note_`，前缀之后只用字母、数字、`_`、`-`。请求里传入的 id（路径里的 `run_id`、`call_id`、`session_id`，请求体里的 `session_id`）是普通字符串，服务不校验格式：格式不对和不存在一样，返回 404 `not_found`。
+服务生成的 id 是带前缀的随机字符串：`run_`、`ses_`、`msg_`、`call_`、`note_`，前缀之后只用字母、数字、`_`、`-`。请求里传入的 id（路径里的 `run_id`、`call_id`、`session_id`、`note_id`，请求体里的 `session_id`）是普通字符串，服务不校验格式：格式不对和不存在一样，返回 404 `not_found`。
 
 字符串长度一律按 **Unicode 码点**计算（一个汉字、一个表情都算 1）。不同语言的默认「长度」含义不同（UTF-16 码元、字节、码点），实现时要显式按码点计。
 
@@ -36,7 +38,7 @@
 | ----------------- | -------------------------- | ----------------------------------------------------------------- |
 | `HOST`            | `127.0.0.1`                | 监听地址；默认只监听本机，容器里运行时设为 `0.0.0.0`              |
 | `PORT`            | `4020`                     | 监听端口                                                          |
-| `API_KEYS`        | 无，必填                   | 逗号分隔的密钥列表，每个密钥是一个调用方                          |
+| `API_KEYS`        | 无，必填                   | 逗号分隔的密钥列表，每个密钥是一个调用方；一个密钥都没有时启动失败 |
 | `LLM_BASE_URL`    | `http://127.0.0.1:4010/v1` | 兼容 OpenAI Chat Completions 的模型服务地址，默认指向模拟模型服务 |
 | `LLM_API_KEY`     | 空                         | 模型服务的密钥，非空时以 `Authorization: Bearer` 发送             |
 | `LLM_MODEL`       | `mock`                     | 模型名                                                            |
@@ -47,9 +49,10 @@
 | `CORS_ORIGINS`    | 空                         | 逗号分隔的跨域来源白名单；空表示不允许跨域                        |
 
 - `API_KEYS`、`CORS_ORIGINS` 按逗号切分后，每一项去掉首尾空白，忽略空项。
-- `HEARTBEAT_MS`、`TOOL_TIMEOUT_MS`、`LLM_TIMEOUT_MS` 必须是正整数；格式不对或为 0 时启动失败并说明原因。
+- `HEARTBEAT_MS`、`TOOL_TIMEOUT_MS`、`LLM_TIMEOUT_MS` 必须是只含数字 `0-9` 的正整数；`PORT` 必须是只含数字的 0～65535；`LLM_BASE_URL` 必须是 `http` 或 `https` 地址。格式不对时启动失败（退出码非 0），输出里要写明是哪个变量：配置错误在启动时暴露，不要等到第一次请求才失败。
+- 请求模型时不使用环境里的代理变量（`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`）。默认的模型服务在本机，请求进了代理就到不了；需要代理时，把 `LLM_BASE_URL` 指向代理后的地址。
 - 就绪时 `DB_PATH` 指定的文件必须已经存在：契约测试据此确认实现确实用了这个位置。
-- 同一个数据文件同时只允许一个实例使用。第二个实例启动时发现数据文件已被占用，必须退出（退出码非 0）并说明原因，不能改动数据；第一个实例不受影响。锁要随进程存亡：进程被强制结束后，立即重启不能被残留的锁挡住。
+- 同一个数据文件同时只允许一个实例使用；通过符号链接、相对路径指到同一个文件，也算同一个数据文件。`DB_PATH` 是目标不存在的符号链接时启动失败。第二个实例启动时发现数据文件已被占用，必须退出（退出码非 0）并说明原因，不能改动数据；第一个实例不受影响。锁要随进程存亡：进程被强制结束后，立即重启不能被残留的锁挡住。
 - 启动顺序：先确认独占数据文件，再做 [7. 持久化与重启](#7-持久化与重启) 里的恢复；恢复必须在处理任何请求之前完成。恢复和开始监听谁先谁后不做规定。
 
 每个实现在根目录放一个 `agent-core.json`（格式见 `schemas/agent-core-json.schema.json`）：
@@ -67,7 +70,7 @@
 
 1. 停止接收新请求；
 2. 关闭所有事件流连接；
-3. 退出进程（契约测试等待 5 秒）。
+3. 以退出码 0 结束进程（契约测试等待 5 秒）。正常停机用非 0 退出码，进程管理工具会当成崩溃。
 
 未结束的任务**不在退出时改状态**，下次启动时统一处理（见 [7. 持久化与重启](#7-持久化与重启)）。
 
@@ -76,7 +79,7 @@
 - 除 `GET /healthz` 和预检请求（`OPTIONS`）外，所有请求都必须带 `Authorization: Bearer <密钥>`。
 - 认证方案名不区分大小写（`Bearer`、`bearer` 都可以），方案名和密钥之间至少一个空格。
 - 缺少密钥、格式不对、密钥不在 `API_KEYS` 里：返回 401，错误码 `unauthorized`，并带响应头 `WWW-Authenticate: Bearer`。
-- 任务和会话归属创建它的密钥。访问属于其他密钥的任务、会话、工具调用，必须返回 404 `not_found`，和真的不存在一样，不暴露它是否存在。
+- 任务、会话和笔记归属创建它的密钥。访问属于其他密钥的任务、会话、工具调用、笔记，必须返回 404 `not_found`，和真的不存在一样，不暴露它是否存在。
 - 应当只保存密钥的哈希（如 SHA-256），不保存明文。
 
 跨域（CORS）：
@@ -86,11 +89,17 @@
 - 预检请求不需要鉴权，返回 204。来源在白名单内时还要带 `Access-Control-Allow-Methods: GET, POST, OPTIONS`，以及至少包含 `Authorization`、`Content-Type`、`Idempotency-Key`、`Last-Event-ID` 的 `Access-Control-Allow-Headers`；这几个名字要逐个写出，通配符 `*` 不代表 `Authorization`。
 - 白名单的目的是限制哪些网站的前端脚本能调用服务、读到响应，所以放行时回写请求的那个来源，不用 `*`。
 
-不存在的路径或不支持的方法返回 404 `not_found`；`/v1/` 下的路径先鉴权再判断，未带密钥时返回 401。
+不存在的路径或不支持的方法返回 404 `not_found`；`/v1/` 下的路径先鉴权再判断，未带密钥时返回 401。路径逐字匹配，不做规整、不重定向：末尾多一个斜杠、中间多一个斜杠都是另一个路径，返回 404。`GET //` 这样不能当成地址解析的请求目标也返回 404，不能报 500。
 
 ## 4. 接口
 
 完整的参数和响应见 `openapi.yaml`。错误响应统一为 `{ "error": { "code", "message", "details"? } }`。
+
+请求体的共同规则：
+
+- 按 UTF-8 的 JSON 解析，不看请求的 `Content-Type`：各语言的框架对它的默认处理不同，以解析结果为准。
+- 超过 1 MiB（1048576 字节）、不是合法的 UTF-8，或任何字符串里有落单的代理项转义（如 `"\ud83d"`，不是合法的 Unicode 文字，存不进 UTF-8），都按请求体整体不对处理：400 `invalid_request`，`details.fields` 为 `["body"]`。
+- 请求体过大时，客户端必须能收到这个 400：请求体还没读完就关闭连接，客户端看到的是连接被重置。发现超限后不再保存内容，但至少继续读掉 4 MiB 再放弃。
 
 ### 发起任务 `POST /v1/runs`
 
@@ -98,13 +107,15 @@
 
 按以下顺序处理，命中即返回：
 
-1. 请求体不是 JSON 对象，`input` 缺失、不是字符串、长度不在 1～8000，`session_id` 既不是字符串也不是 null，`Idempotency-Key` 请求头长度不在 1～255：400 `invalid_request`，`details.fields` 列出出错的字段名（请求头记为 `Idempotency-Key`；请求体整体不对时记为 `body`）。
+1. 请求体不是 JSON 对象，`input` 缺失、不是字符串、长度不在 1～8000，`session_id` 既不是字符串也不是 null，`Idempotency-Key` 请求头不是 1～255 个可见 ASCII 字符（`0x21`～`0x7E`）：400 `invalid_request`，`details.fields` 列出出错的字段名（请求头记为 `Idempotency-Key`；请求体整体不对时记为 `body`）。
 2. 带了 `Idempotency-Key`，且同一密钥下已经用这个键创建过任务：
    - 请求内容（`input` 和 `session_id`）相同：返回 **200** 和那个任务的当前状态，不新建任务，也不受第 4 条限制。
    - 请求内容不同：409 `idempotency_conflict`。
 3. 传了 `session_id`，但会话不存在或属于其他密钥：404 `not_found`。
 4. 会话里已有未结束的任务（`queued`、`running`、`waiting_approval`）：409 `session_busy`。
 5. 创建任务（状态 `queued`），没传 `session_id` 时同时新建会话；把 `input` 作为一条 `user` 消息写入会话；返回 **201** `{ "run": … }`，然后开始执行。201 返回的是创建那一刻的快照：`status` 为 `queued`，`steps`、`last_seq` 为 0。之后的进展通过查询或事件流获得。任务创建后必须在 **5 秒**内开始执行（离开 `queued`）；契约测试超过这个时间就判定执行器没有启动。
+
+`Idempotency-Key` 只允许可见 ASCII，是因为 HTTP 请求头没有约定字符编码：同样的字节，有的框架按 UTF-8 解码，有的按 Latin-1，长度和内容都会不同。
 
 第 2～5 条的检查和写入必须是一个整体（同一个写事务），并发请求下的结果和逐个处理一样：
 
@@ -152,6 +163,25 @@
 - `assistant`：模型每次回复里非空的文字，`id` 与该回复的 `message.completed` 事件里的 `message_id` 相同。
 - `tool`：每个工具调用的结果。`tool_call_id`、`tool_name` 必填，与 `tool.requested` 的 `call_id`、`name` 相同。模型未提供工具名时，`tool_name` 是空字符串。`content` 是交给模型的工具结果原文（见 [5.3](#53-工具结果)）。
 
+任务失败或取消时，没有输出完的回复不写入会话消息；此前已经写入的消息保留。
+
+### 读取笔记 `GET /v1/notes/{note_id}`
+
+返回 200 `{ "note": … }`。笔记见 `schemas/note.schema.json`：`id` 是 `save_note` 结果里的 `note_id`，`run_id` 是保存它的任务，`title`、`content` 是最终执行的参数。笔记不存在或属于其他密钥：404 `not_found`。
+
+### 列出笔记 `GET /v1/notes`
+
+返回 200 `{ "notes": [...], "next_after": string | null }`，包含当前密钥的全部笔记，不分会话，按写入顺序从早到晚排列。
+
+| 查询参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `limit` | `50` | 本页最多几条，只含数字 `0-9` 的 1～100；否则 400 `invalid_request`，`details.fields` 为 `["limit"]` |
+| `after` | 无 | 只返回写入顺序在这条笔记之后的，取上一页的 `next_after`；笔记不存在或属于其他密钥时 400 `invalid_cursor` |
+
+- 后面还有笔记时，`next_after` 是本页最后一条的 `id`；没有时为 null。
+- 笔记归属密钥，会随使用一直增加，所以要分页；从早到晚排列、用最后一条的 `id` 作游标，翻页途中有新笔记写入时，已经读过的不会重复，也不会漏。
+- 读取 `/v1/notes` 时没有笔记返回空数组，不是 404。
+
 ## 5. 执行
 
 ### 5.1 任务状态
@@ -177,14 +207,14 @@ queued → running ⇄ waiting_approval → completed / failed / cancelled
 
 每一步：
 
-1. 用会话里此前的 `user`、`assistant` 消息加上本任务到目前为止的对话，请求模型（见 [8. 模型服务](#8-模型服务)），`steps` 加 1。
+1. 请求模型（见 [8. 模型服务](#8-模型服务)），`steps` 加 1。`messages` 依次是：会话里此前各任务的 `user`、`assistant` 消息，本任务的 `input`，本任务到目前为止的模型回复和工具结果。此前任务的工具调用和工具结果不带：取消或失败的任务可能留下没有结果的调用，带上它，兼容 OpenAI 的服务会拒绝整个请求，会话就再也用不了。同理，此前任务没有输出完的回复不带。`messages` 开头可以有一条 `system` 消息。
 2. 模型的文字边到达边写入 `message.delta`；文字结束时写入 `message.completed`，并把整段文字作为一条 `assistant` 消息写入会话。没有文字时这两种事件都不产生。同一次回复的 `message_id` 相同。
-3. 回复里没有工具调用：写入 `run.completed`（`output` 为这次回复的文字），任务 `completed`。
+3. 回复里没有工具调用：写入 `run.completed`（`output` 为这次回复的文字，没有文字时为空字符串），任务 `completed`。模型因为长度上限停下（`finish_reason` 为 `length`）时，文字是完整收到的、但没有写完，任务仍算 `completed`，`run.completed` 里多一个 `truncated: true`，客户端据此提示；其他情况不带这个字段。
 4. 有工具调用：按 `index` 从小到大**逐个**处理，前一个有结果（`tool.completed` 或 `tool.failed`）后才处理下一个；全部有结果后进入下一步。
 
 每个工具调用的处理：
 
-1. 写入 `tool.requested`。`call_id` 由服务生成，不使用模型给的 id。`name` 是必填字符串，模型未提供工具名时写空字符串。参数不是合法 JSON 对象时，`arguments` 为 null、`raw_arguments` 为原文。
+1. 写入 `tool.requested`。`call_id` 由服务生成，不使用模型给的 id。`name` 是必填字符串，模型未提供工具名时写空字符串。参数不是合法 JSON 对象时（包括字符串里有落单的代理项转义），`arguments` 为 null、`raw_arguments` 为原文。
 2. 依次检查，失败时写入 `tool.failed`，把错误作为工具结果，**任务继续**：
    - 参数不是合法 JSON 对象，错误码为 `invalid_tool_arguments`。
    - 工具不存在（包括工具名为空字符串），错误码为 `unknown_tool`。
@@ -197,16 +227,18 @@ queued → running ⇄ waiting_approval → completed / failed / cancelled
    - 超过 `TOOL_TIMEOUT_MS`：`tool_timeout`，随后任务 `failed`（`tool_timeout`）。到时间就结束等待，不依赖工具自己响应超时。
 5. 把工具结果写入一条 `tool` 消息。
 
+工具在本服务里的副作用（`save_note` 写入的笔记）、调用的状态、`tool.completed` 或 `tool.failed` 事件、对应的 `tool` 消息，必须在同一个事务里持久化。任务已经结束时四者都不写。分开写的话，批准后立刻取消，会留下「笔记已保存、任务里却没有记录」。笔记存在，当且仅当有对应的 `tool.completed`。
+
 ### 5.3 工具结果
 
 交给模型、并写入 `tool` 消息的工具结果是一段 JSON 文本：
 
-- 成功：工具的结果对象，如 `{"value":3}`；
+- 成功：工具的结果对象，如 `{"value":3}`；数值是整数时不带小数部分（写 `3`，不写 `3.0`），负零写成 `0`；
 - 失败：`{"error":{"code":"tool_rejected","message":"…"}}`，`code` 与 `tool.failed` 事件相同。
 
 ### 5.4 内置工具
 
-参数和结果的 Schema 见 `schemas/tools.schema.json`，请求模型时把参数 Schema 原样放进 `tools[].function.parameters`。
+参数和结果的 Schema 见 `schemas/tools.schema.json`，请求模型时把每个工具的参数 Schema 原样放进 `tools[].function.parameters`：和 `$defs` 里的 `<工具名>_arguments` 逐字段相等，包括各层的 `description`，它们是给模型看的说明。实现可以另外注册自己的工具，这三个必须都在。
 
 | 工具         | 说明                                                                                                                                               | 是否需要确认 |
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
@@ -222,8 +254,16 @@ queued → running ⇄ waiting_approval → completed / failed / cancelled
 | ---------------------------------------------- | ----------------------------------------------------------------------------- |
 | 超过 `LLM_TIMEOUT_MS`                          | `llm_timeout`                                                                 |
 | 返回 429                                       | `llm_rate_limited`；有 `Retry-After`（秒数）时 `details.retry_after` 为该整数 |
-| 连不上模型服务、返回其他非 2xx，或响应无法解析 | `llm_error`                                                                   |
+| 连不上模型服务、返回其他非 2xx，或响应无法解析（见下） | `llm_error`                                                                   |
 | 连上之后，流在 `data: [DONE]` 之前断开         | `llm_stream_interrupted`                                                      |
+
+「响应无法解析」包括：
+
+- 响应的 `Content-Type` 不是 `text/event-stream`（参数如 `charset` 不影响判断）。
+- `data` 不是合法的 JSON 对象，或 `choices` 有值但不是数组。
+- 分片里有 `error` 对象：服务开始输出之后才出错时，错误只能放在流里。忽略它会把截断的文字当成完整的回复。
+- 单个事件超过 1 MiB（1048576 字节）：流没有总长度，不设上限的话，一条不换行的数据就能占满内存。
+- 一次回复的文字和工具参数合计超过 4 MiB（4194304 字节，按 UTF-8 计）：同样是为了限制内存。
 
 执行中出现以上都不是的意外错误时（包括读流过程中服务自身出错，如写库失败），任务 `failed`，错误码 `internal_error`，不能归为模型的错误。
 
@@ -253,7 +293,7 @@ queued → running ⇄ waiting_approval → completed / failed / cancelled
 | `tool.approval_resolved` | `{ call_id, decision, arguments }`，approve 时为最终执行的参数，reject 时为原参数 |
 | `tool.completed`         | `{ call_id, result }`                                                             |
 | `tool.failed`            | `{ call_id, error: { code, message } }`                                           |
-| `run.completed`          | `{ output }`                                                                      |
+| `run.completed`          | `{ output, truncated? }`                                                          |
 | `run.failed`             | `{ error: { code, message, details? } }`                                          |
 | `run.cancelled`          | `{}`                                                                              |
 
@@ -301,27 +341,34 @@ data: {"seq":3,…}
 - 游标必须是只含数字 `0-9` 的字符串，按十进制数值比较（前导零不影响数值，`03` 就是 3），且不大于任务当前的 `last_seq`，否则 400 `invalid_cursor`。位数很多、超出整数范围的游标也必须返回 400，不能报 500。
 - 任务已结束且游标等于 `last_seq`：返回 **204**，客户端据此停止重连。
 - 其余情况返回 200：先补发序号大于游标的已持久化事件，再接实时事件，按序号连续、不重不漏；发出终态事件后服务端必须在 **5 秒**内关闭连接。任务还没结束时不能关闭连接。
-- 补发和实时衔接处容易出错：应当先开始接收实时事件、再读取已持久化的事件，转发实时事件时丢弃序号不大于已发送序号的事件。
+- 补发和实时之间不丢、不重、不乱序，从头连接、带游标续接都一样。一个任务可能有几千个事件，客户端也可能读得很慢，补发会持续很久，任务这期间照常写事件，也可能就此结束：补发途中写入的事件，包括终态事件，都必须按序号发给这条连接。先补发、补发完再开始接收实时事件，途中写入的两边都拿不到；丢掉的如果是终态事件，客户端会一直等下去。
+- 用下面任一种做法保证：
+  - 先开始接收实时事件并缓冲，再读取已持久化的事件，补发完再转发缓冲的，丢弃序号不大于已发送序号的。缓冲有上限，满了就断开连接让客户端续传，或者从已发送的序号重新补发，不能丢掉放不下的继续发。
+  - 实时通知只当作「有新事件」的信号，每次都从已发送的序号往后读已持久化的事件。先开始接收信号，再读第一次。
+  - 「读到最后一个已持久化的事件」和「开始接收实时事件」在同一把锁或同一个事务里完成，期间不能写入新事件。
+- 客户端只连接、不读取时，积压的数据不能无限占用内存：实现应当在积压超过上限时断开这条连接，客户端按游标续传。补发也要考虑这一点，一个任务可能有几千个事件。一条停住的连接不能影响任务执行和其他连接。
 - 客户端断开连接不影响任务执行。同一任务可以同时有多个连接，每个连接都收到完整、有序的事件。
 
 ## 7. 持久化与重启
 
-- 任务、会话、消息、事件必须持久化在 `DB_PATH` 指定的位置。服务重启后，已有的任务、事件、消息仍可读取。
+- 任务、会话、消息、事件、笔记必须持久化在 `DB_PATH` 指定的位置。服务重启后，已有的任务、事件、消息、笔记仍可读取。
 - 启动时，把所有未结束的任务（`queued`、`running`、`waiting_approval`）改为 `failed`，错误码 `server_restarted`，并写入 `run.failed` 事件。重启前没有执行完的工作不再继续。
 - 恢复只在确认独占数据文件之后进行，并在处理任何请求之前完成（见 [2. 启动与配置](#2-启动与配置)）：第二个实例误用同一个数据文件时，不能把正在运行的实例的任务改成 `server_restarted`。
 
 ## 8. 模型服务
 
-服务通过 OpenAI Chat Completions 兼容接口请求模型：`POST {LLM_BASE_URL}/chat/completions`，请求体带 `model`、`messages`、`tools`、`stream: true`、`stream_options: { "include_usage": true }`。
+服务通过 OpenAI Chat Completions 兼容接口请求模型：`POST {LLM_BASE_URL}/chat/completions`，请求体带 `model`、`messages`、`tools`、`stream: true`、`stream_options: { "include_usage": true }`。`model` 取 `LLM_MODEL`；`LLM_API_KEY` 非空时带请求头 `Authorization: Bearer <密钥>`，为空时不带这个请求头。
 
 解析流时必须：
 
-- 逐行读取 `data: …`，遇到 `data: [DONE]` 结束；没收到它连接就断开算 `llm_stream_interrupted`。
+- 逐行读取 `data: …`，遇到 `data: [DONE]` 结束；没收到它连接就断开算 `llm_stream_interrupted`。行结束符可能是 LF、CRLF 或 CR，一次读到的数据可能切在任意位置，包括一个汉字的中间。
 - 文字取 `choices[0].delta.content`，按到达顺序拼接。
 - 工具调用取 `choices[0].delta.tool_calls[]`，**按 `index` 拼接**：`id` 只保证出现在该调用的第一片。`function.name` 可能只在第一片出现，也可能始终缺失。`function.arguments` 可能被切成任意多片，要全部拼起来再解析。
-- 忽略不认识的字段（如 `obfuscation`、`system_fingerprint`）；`choices` 为空数组的分片（用量分片）不是错误。
+- 忽略不认识的字段（如 `obfuscation`、`system_fingerprint`）；`choices` 缺失、为 null 或为空数组的分片（如用量分片）不是错误，跳过它。
+- 同一次回复可以既有文字又有工具调用，文字照常产生 `message.delta` 和 `message.completed`；多个工具调用的参数分片可以交错到达。
+- 分片里有落单的代理项转义（一个表情被切成两片）时，任务不能因此失败，拼不回来的部分用 U+FFFD 代替；事件里不出现落单的代理项，各个 `message.delta` 拼起来仍等于 `message.completed` 的 `content`。
 
-下一步请求时，把上一步的回复作为 `assistant` 消息（带 `tool_calls`），每个工具结果作为 `role: "tool"` 消息（`tool_call_id` 为模型给的 id，`content` 见 [5.3](#53-工具结果)）一起发给模型。
+下一步请求时，把上一步的回复作为 `assistant` 消息（带 `tool_calls`），每个工具结果作为 `role: "tool"` 消息（`tool_call_id` 为模型给的 id，`content` 见 [5.3](#53-工具结果)）一起发给模型。`content` 是这次回复的文字，没有文字时为 null 或空字符串。
 
 模拟模型服务（`packages/mock-llm`）在用户消息里按 `[[scenario:名称]]` 选择场景，契约测试用它覆盖上述每种情况；被测服务不需要知道场景的存在。
 
@@ -331,8 +378,8 @@ HTTP 错误：
 
 | HTTP | code                       | 场景                                            |
 | ---- | -------------------------- | ----------------------------------------------- |
-| 400  | `invalid_request`          | 请求体或请求头不合法，`details.fields` 列出字段 |
-| 400  | `invalid_cursor`           | 事件流游标不合法或超过 `last_seq`               |
+| 400  | `invalid_request`          | 请求体、请求头或查询参数不合法，`details.fields` 列出字段 |
+| 400  | `invalid_cursor`           | 事件流游标不合法或超过 `last_seq`；笔记列表的 `after` 不存在 |
 | 401  | `unauthorized`             | 缺少或错误的密钥                                |
 | 404  | `not_found`                | 不存在、属于其他密钥，或路径不存在              |
 | 409  | `idempotency_conflict`     | 同一幂等键对应不同的请求内容                    |

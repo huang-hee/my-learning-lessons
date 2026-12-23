@@ -2,12 +2,14 @@
 
 import importlib
 import json
+import logging
 import os
 import re
 import sys
 from http.client import HTTPConnection
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
 type JsonObject = dict[str, object]
 
@@ -31,7 +33,7 @@ def mock_port() -> int:
     return int(match[1])
 
 
-def request_assistant(request: JsonObject) -> JsonObject:
+def request_choice(request: JsonObject) -> JsonObject:
     connection = HTTPConnection("127.0.0.1", mock_port(), timeout=5)
     try:
         connection.request(
@@ -44,8 +46,8 @@ def request_assistant(request: JsonObject) -> JsonObject:
         if response.status != 200:
             raise SystemExit(f"本地模拟模型返回 HTTP {response.status}。")
         body = json.loads(response.read())
-        message: JsonObject = body["choices"][0]["message"]
-        return message
+        choice: JsonObject = body["choices"][0]
+        return choice
     finally:
         connection.close()
 
@@ -60,16 +62,20 @@ def one_round(tools: ModuleType) -> None:
         "model": "mock",
         "stream": False,
         "messages": history,
-        "tools": definitions,
     }
+    if definitions:  # 没有工具时不带 tools 字段
+        request["tools"] = definitions
     print("第 1 幕　发清单，收调用")
     print(f"请求公开的工具数：{len(definitions)}")
-    assistant = request_assistant(request)
+    choice = request_choice(request)
+    assistant = choice["message"]
+    if not definitions:
+        print(f"清单是空的，模型只能回复文字：{assistant['content']}")
     for call_id, name, arguments in tools.read_tool_calls(assistant):
         print(f"模型请求 {call_id} {name} {arguments}")
 
     print("第 2 幕　应用执行并准备回传")
-    followup = tools.build_followup(history, assistant)
+    followup = tools.build_followup(history, assistant, choice["finish_reason"])
     if followup[len(history) + 1 :]:
         for message in followup[len(history) + 1 :]:
             print(f"{message['role']} {message['tool_call_id']} {message['content']}")
@@ -93,6 +99,11 @@ def local_failures(tools: ModuleType) -> None:
     for label, name, arguments in cases:
         result = tools.execute_tool(name, arguments)
         print(f"{label}：{json.dumps(result, ensure_ascii=False)}")
+
+    logging.disable(logging.CRITICAL)  # 异常详情本来写进日志，演示里不打印
+    with patch.object(tools, "look_up_weather", side_effect=ConnectionError("10.0.0.8 连不上")):
+        result = tools.execute_tool("get_weather", '{"city":"上海"}')
+    print(f"天气服务断线：{json.dumps(result, ensure_ascii=False)}")
 
 
 # endregion failures

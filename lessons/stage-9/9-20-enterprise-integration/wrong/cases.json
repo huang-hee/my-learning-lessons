@@ -1,0 +1,827 @@
+{
+  "cases": [
+    {
+      "mistake": "两个批准人都看到处理成功，企业系统里登记了两次",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalStore.java",
+          "find": ["where id = :id and status = 'pending'", "                          and"],
+          "replace": ["where id = :id", "                          and"]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": ["        Approval.Status wanted = decision.status();", ""],
+          "replace": [
+            "        Approval.Status wanted = decision.status();",
+            "        if (approval.status() != Approval.Status.PENDING) {",
+            "            return alreadySettled(id, caller, wanted);",
+            "        }",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "两个批准人同时处理同一张申请，连的是同一个实例还是两个实例都一样：只有一个成功，另一个得到 409，只产生一个待发送的事件"
+      ]
+    },
+    {
+      "mistake": "申请单显示已批准，企业系统里却一直没有这张单",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": ["    @Transactional", "    public Approval decide"],
+          "replace": "    public Approval decide"
+        }
+      ],
+      "fails": ["状态、待发送的事件和审计要么一起写入，要么都不写，提交和过期也是这样"]
+    },
+    {
+      "mistake": "企业系统卡住几秒，连查看申请单都打不开了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "    public boolean dispatchNext()",
+          "replace": [
+            "    @org.springframework.transaction.annotation.Transactional",
+            "    public boolean dispatchNext()"
+          ]
+        }
+      ],
+      "fails": ["等企业系统回答的时候，不占着数据库事务"]
+    },
+    {
+      "mistake": "企业系统里同一张申请出现了好几个单号",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": ".header(\"Idempotency-Key\", delivery.eventId())",
+          "replace": ".header(\"Idempotency-Key\", java.util.UUID.randomUUID().toString())"
+        }
+      ],
+      "fails": [
+        "企业系统断开或返回 5xx、429、408 时重试：每次带同一个 Idempotency-Key，间隔 1 倍、2 倍地加长"
+      ]
+    },
+    {
+      "mistake": "企业系统停机十分钟，恢复以后一批申请单都成了 failed",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "e.kind() == Kind.FAILED && !probing",
+          "replace": "(e.kind() == Kind.FAILED || e.kind() == Kind.UNAVAILABLE)"
+        }
+      ],
+      "fails": [
+        "对方处理了却没办成，满 4 次进死信；连不上、超时、503 这类不计次数；422 直接进死信，也不算对方停机",
+        "企业系统停机 20 分钟，没有一张单进死信；恢复以后先探测一张，其余的按批准的先后补发，每张只登记一次"
+      ]
+    },
+    {
+      "mistake": "企业系统的回调全都返回 401，两边打印出来的内容却一样",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/WebhookController.java",
+          "find": [
+            "        verifier.verify(timestamp, signature, raw);",
+            "        boolean first = inbox.save(parse(raw));"
+          ],
+          "replace": [
+            "        EnterpriseEvent event = parse(raw);",
+            "        try {",
+            "            verifier.verify(timestamp, signature, json.writeValueAsBytes(event));",
+            "        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {",
+            "            throw new IllegalStateException(e);",
+            "        }",
+            "        boolean first = inbox.save(event);"
+          ]
+        }
+      ],
+      "fails": [
+        "收到回调先返回 202，处理放到后台：申请单正被别人锁着，也不用等",
+        "回调乱序到达，旧的进展不覆盖新的；没有这张申请单的回调也不挡住后面的"
+      ]
+    },
+    {
+      "shortcut": "密钥写了默认值，忘了设置也能启动；为了省事关掉了 CSRF 检查",
+      "edits": [
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "${WEBHOOK_SECRET:}",
+          "replace": "${WEBHOOK_SECRET:change-me-change-me-change-me-change-me}"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/SecurityConfig.java",
+          "find": "                .exceptionHandling(errors -> errors",
+          "replace": [
+            "                .csrf(csrf -> csrf.disable())",
+            "                .exceptionHandling(errors -> errors"
+          ]
+        }
+      ],
+      "fails": [
+        "缺少任何一个密钥，或者 WEBHOOK_SECRET 短于 32 个字符，服务都拒绝启动，说出是哪一个，不打印它的值",
+        "写操作要带 CSRF 令牌；退出以后，原来的会话不能再用"
+      ]
+    },
+    {
+      "shortcut": "密钥能直接打印出来，启动失败的提示和日志里都有原文；没有打开 PKCE",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/Secret.java",
+          "find": "return \"***\";",
+          "replace": "return value;"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/SecurityConfig.java",
+          "find": "                OAuth2AuthorizationRequestCustomizers.withPkce());",
+          "replace": "                request -> {});"
+        }
+      ],
+      "fails": [
+        "缺少任何一个密钥，或者 WEBHOOK_SECRET 短于 32 个字符，服务都拒绝启动，说出是哪一个，不打印它的值",
+        "登录走授权码加 PKCE：带上 S256 的 code_challenge、state 和 nonce；登录后换一个新会话，回到首页，/api/me 说出是谁、能不能审批"
+      ]
+    },
+    {
+      "shortcut": "没写登录成功以后去哪里；幂等键不分是谁用的；有批准人角色就能批，不看是不是自己的申请；限制请求体时只看 Content-Length；文字字段收下数字和布尔值；密钥不对就让这张单进死信",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/SecurityConfig.java",
+          "find": ["                        .defaultSuccessUrl(\"/\", true)", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/resources/db/migration/V1__create_tables.sql",
+          "find": "unique (applicant, idempotency_key)",
+          "replace": "unique (idempotency_key)"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalStore.java",
+          "find": "on conflict (applicant, idempotency_key) do nothing",
+          "replace": "on conflict (idempotency_key) do nothing"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalStore.java",
+          "find": "where applicant = :applicant and idempotency_key = :key",
+          "replace": "where :applicant <> '' and idempotency_key = :key"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": "if (approval.applicant().equals(caller.name()))",
+          "replace": "if (!caller.approver())"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/BodyLimitFilter.java",
+          "find": [
+            "        byte[] body = request.getInputStream().readNBytes(LIMIT + 1);",
+            "        if (body.length > LIMIT) {"
+          ],
+          "replace": [
+            "        byte[] body = request.getInputStream().readAllBytes();",
+            "        if (request.getContentLengthLong() > LIMIT) {"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/BridgeApplication.java",
+          "find": "CoercionInputShape.Integer, CoercionAction.Fail",
+          "replace": "CoercionInputShape.Integer, CoercionAction.TryConvert"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/BridgeApplication.java",
+          "find": "CoercionInputShape.Boolean, CoercionAction.Fail",
+          "replace": "CoercionInputShape.Boolean, CoercionAction.TryConvert"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": ["        if (e.kind() == Kind.REFUSED", "                ||"],
+          "replace": [
+            "        if (e.kind() == Kind.REFUSED || e.kind() == Kind.DENIED",
+            "                ||"
+          ]
+        }
+      ],
+      "fails": [
+        "登录走授权码加 PKCE：带上 S256 的 code_challenge、state 和 nonce；登录后换一个新会话，回到首页，/api/me 说出是谁、能不能审批",
+        "幂等键按申请人区分，两个人用了同一个键互不影响",
+        "申请人不能处理自己的申请，有批准人角色也不行；批准人能批准，也能拒绝",
+        "请求体超过 64 KiB 返回 413，分块传输、没有 Content-Length 的也一样",
+        "内容不对返回 400：不是 JSON、缺字段、类型不对、缺 Idempotency-Key；合法的内容原样保存",
+        "返回 401、403 时不计次数，间隔从 10 秒开始加倍，最长 10 分钟；健康检查和审计里看得到，对方恢复以后自动补发"
+      ]
+    },
+    {
+      "shortcut": "登记客户端时没写 issuerUri；同一个幂等键换了内容，也当作重复提交；处理回调没有放在一个事务里；首页提交成功马上换一个幂等键；403 当成对方拒绝这张单；每次发送都换一个幂等键，后面接上第几次",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/SecurityConfig.java",
+          "find": ["                .issuerUri(idp.issuer())", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": "if (!existing.sameContent(draft))",
+          "replace": "if (false)"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/InboxProcessor.java",
+          "find": ["    @Transactional", "    public boolean processNext"],
+          "replace": "    public boolean processNext"
+        },
+        {
+          "file": "src/main/resources/static/index.html",
+          "find": "          if (response.status === 200) {",
+          "replace": [
+            "          if (response.ok) key = crypto.randomUUID();",
+            "          if (response.status === 200) {"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": "case 401, 403 -> Kind.DENIED;",
+          "replace": "case 401 -> Kind.DENIED;"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": ".header(\"Idempotency-Key\", delivery.eventId())",
+          "replace": ".header(\"Idempotency-Key\", delivery.eventId() + \"-\" + delivery.attempt())"
+        }
+      ],
+      "fails": [
+        "ID Token 的签名、签发方、受众、有效期或 nonce 有一样不对，就不能登录",
+        "同一个 Idempotency-Key 提交同样的内容，得到原来那张申请单；内容不同返回 409",
+        "处理到一半失败，什么都没改，事件还在收件箱里，下次接着处理",
+        "页面上连点两下「提交申请」，两次用同一个 Idempotency-Key，只留下一张申请单；改了内容再提交，才是新的一张",
+        "对方处理了却没办成，满 4 次进死信；连不上、超时、503 这类不计次数；422 直接进死信，也不算对方停机",
+        "领走的事件，租约到期以前别人领不到；领走的进程中途退出，到期后重新发送，键不变；两个实例同时领，不重复，也不互相等"
+      ]
+    },
+    {
+      "shortcut": "只靠后台清理过期的申请，批准时不看期限；失败以后马上再试，中间不等；回调按到达的先后覆盖，不看序号；熔断器从来不断开；一直办不成的单永远不放弃；JSON 里的数字能当作决定和状态",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalStore.java",
+          "find": [
+            "where id = :id and status = 'pending'",
+            "                          and expires_at > :now"
+          ],
+          "replace": "where id = :id and status = 'pending'"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "now.plus(delay(delivery.attempt()))",
+          "replace": "now"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalStore.java",
+          "find": "where id = :id and sync_seq < :sequence",
+          "replace": "where id = :id"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/CircuitBreaker.java",
+          "find": "return !clock.instant().isBefore(openUntil);",
+          "replace": "return true;"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "                || now.isAfter(giveUpAt)) {",
+          "replace": ") {"
+        },
+        {
+          "file": "src/main/resources/application.yml",
+          "find": [
+            "      fail-on-numbers-for-enums: true",
+            "      accept-float-as-int: false",
+            "    mapper:",
+            "      # 整数也不收 \"3\" 这样的字符串",
+            "      allow-coercion-of-scalars: false",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "过了期限不能再处理，返回 410；后台清理时改成 expired，只改到期的",
+        "企业系统断开或返回 5xx、429、408 时重试：每次带同一个 Idempotency-Key，间隔 1 倍、2 倍地加长",
+        "回调乱序到达，旧的进展不覆盖新的；没有这张申请单的回调也不挡住后面的",
+        "连着失败 3 次后熔断：断开的 10 秒里不领事件，也不调用；时间到了只探测一次，还是失败就再断开 10 秒",
+        "探测轮着用不同的单，一张总是失败的单挡不住后面的；决定以后超过 24 小时还没登记上，才放弃",
+        "内容不对返回 400：不是 JSON、缺字段、类型不对、缺 Idempotency-Key；合法的内容原样保存",
+        "先验签再解析：签名不对时内容是什么都返回 401；签名对了，JSON 坏掉、缺必填字段返回 400"
+      ]
+    },
+    {
+      "shortcut": "查审计时不看是谁在查；先领走事件，再看熔断器；平时超时、断线也计次数，只有探测不计；补发时谁先到期谁先发，不管批准的先后；密钥读进来不去掉首尾的空白；密钥不对时间隔一直加倍，没有上限",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": "return audit.of(read(caller, id).id());",
+          "replace": "return audit.of(id);"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": ["        if (!breaker.allows()) return false;", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": ["        Outbox.Delivery delivery = next.get();", ""],
+          "replace": [
+            "        Outbox.Delivery delivery = next.get();",
+            "        if (!breaker.allows()) {",
+            "            outbox.retryAt(delivery.forgive(), now.plusSeconds(1), \"熔断\");",
+            "            return true;",
+            "        }",
+            ""
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "e.kind() == Kind.FAILED && !probing",
+          "replace": "(e.kind() == Kind.FAILED || e.kind() == Kind.UNAVAILABLE) && !probing"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Outbox.java",
+          "find": "case when :rotate then next_attempt_at end, id",
+          "replace": "case when :rotate then next_attempt_at else next_attempt_at end, id"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Secret.java",
+          "find": "this.value = raw.strip();",
+          "replace": "this.value = raw;"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Secret.java",
+          "find": "\"[ -~]+\"",
+          "replace": "\"[ -~\\\\s]+\""
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/CircuitBreaker.java",
+          "find": "wait.compareTo(most) < 0 ? wait : most",
+          "replace": "wait"
+        }
+      ],
+      "fails": [
+        "审计记下谁在什么时候做了什么，只有看得到申请单的人能查",
+        "连着失败 3 次后熔断：断开的 10 秒里不领事件，也不调用；时间到了只探测一次，还是失败就再断开 10 秒",
+        "对方处理了却没办成，满 4 次进死信；连不上、超时、503 这类不计次数；422 直接进死信，也不算对方停机",
+        "企业系统停机 20 分钟，没有一张单进死信；恢复以后先探测一张，其余的按批准的先后补发，每张只登记一次",
+        "密钥首尾多了换行或空格，去掉再用；中间有换行、控制字符或全角字符，拒绝启动；启动失败的说明和日志里都不出现密钥",
+        "返回 401、403 时不计次数，间隔从 10 秒开始加倍，最长 10 分钟；健康检查和审计里看得到，对方恢复以后自动补发"
+      ]
+    },
+    {
+      "shortcut": "只限制了收到响应头的时间，没限制读响应体；收到回调当场处理完再回答；探测总是用最早的那一张；408 当成对方拒绝，不再重试；发送前把请求头写进日志；Retry-After 说多久就等多久",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": "                .POST(BodyPublishers",
+          "replace": [
+            "                .timeout(settings.timeout())",
+            "                .POST(BodyPublishers"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": "settings.timeout().toMillis(), TimeUnit.MILLISECONDS",
+          "replace": "1, TimeUnit.MINUTES"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/WebhookController.java",
+          "find": "            WebhookVerifier verifier, Inbox inbox, ObjectMapper json, Validator validator) {",
+          "replace": [
+            "            WebhookVerifier verifier,",
+            "            Inbox inbox,",
+            "            InboxProcessor processor,",
+            "            ObjectMapper json,",
+            "            Validator validator) {",
+            "        this.processor = processor;"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/WebhookController.java",
+          "find": ["    private final Inbox inbox;", ""],
+          "replace": [
+            "    private final Inbox inbox;",
+            "    private final InboxProcessor processor;",
+            ""
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/WebhookController.java",
+          "find": "        boolean first = inbox.save(parse(raw));",
+          "replace": [
+            "        boolean first = inbox.save(parse(raw));",
+            "        processor.processNext();"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Outbox.java",
+          "find": "case when :rotate then next_attempt_at end, id",
+          "replace": "case when :rotate then 0 end, id"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": "case 408, 429,",
+          "replace": "case 429,"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": "        HttpResponse<byte[]> response = await(",
+          "replace": [
+            "        org.slf4j.LoggerFactory.getLogger(EnterpriseClient.class)",
+            "                .info(\"发送 {} {}\", request, request.headers().map());",
+            "        HttpResponse<byte[]> response = await("
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/CircuitBreaker.java",
+          "find": "wait.compareTo(most) < 0 ? wait : most",
+          "replace": "wait"
+        }
+      ],
+      "fails": [
+        "一次调用从发出到读完响应有总时限，对方收了请求不回答、或者回答到一半停住，都会按时放弃",
+        "收到回调先返回 202，处理放到后台：申请单正被别人锁着，也不用等",
+        "探测轮着用不同的单，一张总是失败的单挡不住后面的；决定以后超过 24 小时还没登记上，才放弃",
+        "企业系统断开或返回 5xx、429、408 时重试：每次带同一个 Idempotency-Key，间隔 1 倍、2 倍地加长",
+        "密钥末尾多了换行也照样登记；登记成功或失败，日志里都不出现密钥",
+        "429、503 带了 Retry-After 就整个停下，等够它说的时间，写成秒数或日期都认，最多 10 分钟；看不懂的当作没写"
+      ]
+    },
+    {
+      "shortcut": "企业系统返回 4xx 也接着重试；只验签名，不看时间戳；先解析 JSON，再验签；同一个事件编号换了内容，也当作重放；探测失败也计进那张单的次数；密钥不对时每次都记一条审计",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": "status >= 500 ? Kind.FAILED : Kind.REFUSED",
+          "replace": "Kind.FAILED"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/WebhookVerifier.java",
+          "find": "difference > settings.window().toSeconds()",
+          "replace": "difference < 0"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/WebhookController.java",
+          "find": [
+            "        verifier.verify(timestamp, signature, raw);",
+            "        boolean first = inbox.save(parse(raw));"
+          ],
+          "replace": [
+            "        EnterpriseEvent event = parse(raw);",
+            "        verifier.verify(timestamp, signature, raw);",
+            "        boolean first = inbox.save(event);"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Inbox.java",
+          "find": "if (!find(event.eventId()).equals(event))",
+          "replace": "if (find(event.eventId()) == null)"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "e.kind() == Kind.FAILED && !probing",
+          "replace": "e.kind() == Kind.FAILED"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "e.kind() == Kind.DENIED && !breaker.waitingForKey()",
+          "replace": "e.kind() == Kind.DENIED"
+        }
+      ],
+      "fails": [
+        "对方处理了却没办成，满 4 次进死信；连不上、超时、503 这类不计次数；422 直接进死信，也不算对方停机",
+        "回调的签名不对、没带签名，或者时间戳和现在相差超过 5 分钟，都返回 401，什么都不记下",
+        "先验签再解析：签名不对时内容是什么都返回 401；签名对了，JSON 坏掉、缺必填字段返回 400",
+        "同一个事件重放多少次，业务动作都只发生一次；编号相同、内容不同返回 409",
+        "企业系统停机 20 分钟，没有一张单进死信；恢复以后先探测一张，其余的按批准的先后补发，每张只登记一次",
+        "返回 401、403 时不计次数，间隔从 10 秒开始加倍，最长 10 分钟；健康检查和审计里看得到，对方恢复以后自动补发"
+      ]
+    },
+    {
+      "shortcut": "对方返回 422 也算停机，跟着熔断；用进程里的静态锁挡住同时批准，数据库的条件去掉了；领取时没写 for update skip locked；清理过期没有放在一个事务里；密钥里有换行、控制字符也照样启动；密钥不对时谁也不告诉",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "case REFUSED -> breaker.succeeded();",
+          "replace": "case REFUSED -> breaker.failed();"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalStore.java",
+          "find": ["where id = :id and status = 'pending'", "                          and"],
+          "replace": ["where id = :id", "                          and"]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalController.java",
+          "find": "        return approvals.decide(",
+          "replace": [
+            "        synchronized (ApprovalController.class) {",
+            "            return approvals.decide("
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalController.java",
+          "find": ["id, decision);", "    }"],
+          "replace": ["id, decision);", "        }", "    }"]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": ["        Approval.Status wanted = decision.status();", ""],
+          "replace": [
+            "        Approval.Status wanted = decision.status();",
+            "        if (approval.status() != Approval.Status.PENDING) {",
+            "            return alreadySettled(id, caller, wanted);",
+            "        }",
+            ""
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Outbox.java",
+          "find": [
+            "                          limit 1",
+            "                          for update skip locked)"
+          ],
+          "replace": "                          limit 1)"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": ["    @Transactional", "    public int expireOverdue"],
+          "replace": "    public int expireOverdue"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Secret.java",
+          "find": "if (!secret.value.matches(\"[ -~]+\"))",
+          "replace": "if (secret.value.isBlank())"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": ["            recorder.keyRejected(delivery, e.getMessage());", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "对方处理了却没办成，满 4 次进死信；连不上、超时、503 这类不计次数；422 直接进死信，也不算对方停机",
+        "两个批准人同时处理同一张申请，连的是同一个实例还是两个实例都一样：只有一个成功，另一个得到 409，只产生一个待发送的事件",
+        "领走的事件，租约到期以前别人领不到；领走的进程中途退出，到期后重新发送，键不变；两个实例同时领，不重复，也不互相等",
+        "状态、待发送的事件和审计要么一起写入，要么都不写，提交和过期也是这样",
+        "密钥首尾多了换行或空格，去掉再用；中间有换行、控制字符或全角字符，拒绝启动；启动失败的说明和日志里都不出现密钥",
+        "返回 401、403 时不计次数，间隔从 10 秒开始加倍，最长 10 分钟；健康检查和审计里看得到，对方恢复以后自动补发"
+      ]
+    },
+    {
+      "shortcut": "回执只要是 JSON 就当成功，不看字段；领取时没有设租约；提交申请没有放在一个事务里；登录以后还用原来的会话编号；先锁住这一行，提交以后再改；Retry-After 只认秒数",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": [
+            "            if (update != null",
+            "                    && delivery.approvalId().equals(update.approvalId())",
+            "                    && update.externalId() != null",
+            "                    && update.externalId().matches(\"[A-Za-z0-9_-]{1,64}\")",
+            "                    && update.status() != null",
+            "                    && update.sequence() > 0) {"
+          ],
+          "replace": "            if (update != null) {"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Outbox.java",
+          "find": "next_attempt_at = :leaseUntil",
+          "replace": "next_attempt_at = least(next_attempt_at, :leaseUntil)"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": ["    @Transactional", "    public Creation create"],
+          "replace": "    public Creation create"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/SecurityConfig.java",
+          "find": "                .oauth2Login(login -> login",
+          "replace": [
+            "                .sessionManagement(sessions -> sessions",
+            "                        .sessionFixation(fixation -> fixation.none()))",
+            "                .oauth2Login(login -> login"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalStore.java",
+          "find": [
+            "where id = :id and status = 'pending'",
+            "                          and expires_at > :now"
+          ],
+          "replace": "where id = :id"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalStore.java",
+          "find": ["    // region decide", ""],
+          "replace": [
+            "    @org.springframework.transaction.annotation.Transactional(",
+            "            propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)",
+            "    public Optional<Approval> lock(String id) {",
+            "        return jdbc.sql(\"select * from approvals where id = :id for update\")",
+            "                .param(\"id\", id)",
+            "                .query(ApprovalStore::map)",
+            "                .optional();",
+            "    }",
+            "",
+            "    // region decide",
+            ""
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": [
+            "        if (!store.decide(id, wanted, caller.name(), decision.reason(), now())) {",
+            "            return alreadySettled(id, caller, wanted);",
+            "        }"
+          ],
+          "replace": [
+            "        Approval seen = store.lock(id).orElseThrow();",
+            "        if (seen.status() != Approval.Status.PENDING || !seen.expiresAt().isAfter(now())) {",
+            "            return alreadySettled(id, caller, wanted);",
+            "        }",
+            "        store.decide(id, wanted, caller.name(), decision.reason(), now());"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/RetryAfter.java",
+          "find": "return at.isAfter(now) ?",
+          "replace": "return at.isBefore(now) ?"
+        }
+      ],
+      "fails": [
+        "对方处理了却没办成，满 4 次进死信；连不上、超时、503 这类不计次数；422 直接进死信，也不算对方停机",
+        "领走的事件，租约到期以前别人领不到；领走的进程中途退出，到期后重新发送，键不变；两个实例同时领，不重复，也不互相等",
+        "状态、待发送的事件和审计要么一起写入，要么都不写，提交和过期也是这样",
+        "登录走授权码加 PKCE：带上 S256 的 code_challenge、state 和 nonce；登录后换一个新会话，回到首页，/api/me 说出是谁、能不能审批",
+        "两个批准人同时处理同一张申请，连的是同一个实例还是两个实例都一样：只有一个成功，另一个得到 409，只产生一个待发送的事件",
+        "429、503 带了 Retry-After 就整个停下，等够它说的时间，写成秒数或日期都认，最多 10 分钟；看不懂的当作没写"
+      ]
+    },
+    {
+      "shortcut": "502、504 当成这张单没办成；401 和断线一样处理，每 10 秒敲一次门；不看 Retry-After；计满次数以后还是先发一遍",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/EnterpriseClient.java",
+          "find": "case 408, 429, 502, 503, 504 ->",
+          "replace": "case 408, 429, 503 ->"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "case DENIED -> breaker.keyRejected();",
+          "replace": "case DENIED -> breaker.failed();"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "if (e.retryAfter().isZero()) breaker.failed();",
+          "replace": "if (e.retryAfter() != null) breaker.failed();"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "if (delivery.failures() > settings.maxFailures()) {",
+          "replace": "if (delivery.failures() > settings.maxFailures() + 1) {"
+        }
+      ],
+      "fails": [
+        "对方处理了却没办成，满 4 次进死信；连不上、超时、503 这类不计次数；422 直接进死信，也不算对方停机",
+        "返回 401、403 时不计次数，间隔从 10 秒开始加倍，最长 10 分钟；健康检查和审计里看得到，对方恢复以后自动补发",
+        "429、503 带了 Retry-After 就整个停下，等够它说的时间，写成秒数或日期都认，最多 10 分钟；看不懂的当作没写",
+        "领走以后进程退出、没有结局，也计一次，满 4 次不再发送，进死信；自己的代码抛异常也一样；都不影响别的单"
+      ]
+    },
+    {
+      "shortcut": "Retry-After 只推迟这一张，别的照发；进程退出、没有结局的不计次数；只有探测时才换一张，平时总是领最早的",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "now.plus(delay(delivery.attempt()))",
+          "replace": "now.plus(delay(delivery.attempt())).plus(e.retryAfter())"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "if (e.retryAfter().isZero()) breaker.failed();",
+          "replace": "if (e.retryAfter() != null) breaker.failed();"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Outbox.java",
+          "find": "attempts = attempts + 1, failures = failures + 1,",
+          "replace": "attempts = attempts + 1,"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Outbox.java",
+          "find": "attempts as attempt, failures, created_at",
+          "replace": "attempts as attempt, failures + 1 as failures, created_at"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/OutboxDispatcher.java",
+          "find": "breaker.lastFailed()",
+          "replace": "probing"
+        }
+      ],
+      "fails": [
+        "429、503 带了 Retry-After 就整个停下，等够它说的时间，写成秒数或日期都认，最多 10 分钟；看不懂的当作没写",
+        "领走以后进程退出、没有结局，也计一次，满 4 次不再发送，进死信；自己的代码抛异常也一样；都不影响别的单",
+        "上一次没成功，下一次就换最久没试过的单：3 张总是超时的排在最前面，后面 20 张也在 90 秒里都登记上"
+      ]
+    },
+    {
+      "shortcut": "重复提交同一个决定时，不看原来是谁决定的；没登录时用默认的做法，跳到登录页；按编号查申请单时，不看是谁在查；收到的回调放在内存的队列里等着处理",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": [
+            "        if (current.status() == wanted",
+            "                && caller.name().equals(current.decidedBy())) {"
+          ],
+          "replace": "        if (current.status() == wanted) {"
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/SecurityConfig.java",
+          "find": ["                        .authenticationEntryPoint(denials)", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": [
+            "                .filter(found -> caller.approver()",
+            "                        || found.applicant().equals(caller.name()))",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Inbox.java",
+          "find": "        if (inserted == 1) return true;",
+          "replace": [
+            "        if (inserted == 1) {",
+            "            waiting.add(event);",
+            "            return true;",
+            "        }"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Inbox.java",
+          "find": ["    // region next", ""],
+          "replace": [
+            "    private final java.util.Queue<EnterpriseEvent> waiting =",
+            "            new java.util.concurrent.ConcurrentLinkedQueue<>();",
+            "",
+            "    // region next",
+            ""
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/Inbox.java",
+          "find": [
+            "        return jdbc.sql(\"select \" + COLUMNS + \"\"\"",
+            "                         from inbox",
+            "                        where processed_at is null",
+            "                        order by received_at, event_id limit 1",
+            "                        for update skip locked",
+            "                        \"\"\")",
+            "                .query(EnterpriseEvent.class)",
+            "                .optional();"
+          ],
+          "replace": "        return Optional.ofNullable(waiting.poll());"
+        }
+      ],
+      "fails": [
+        "申请人不能处理自己的申请，有批准人角色也不行；批准人能批准，也能拒绝",
+        "没登录访问 /api 下的任何地址，都返回 401 和 JSON，不跳转",
+        "申请单只有申请人和批准人看得到，别人得到的回答和不存在时一样",
+        "服务重启以后，申请单、待发送的事件、没处理完的回调和审计都还在，后台接着做完"
+      ]
+    },
+    {
+      "shortcut": "同一个人把同一个决定交了两次，第二次返回 409；登记成功只记了审计，没把企业单号写回申请单；登录失败时跳回首页，不返回 JSON",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/bridge/ApprovalService.java",
+          "find": [
+            "        if (current.status() == wanted",
+            "                && caller.name().equals(current.decidedBy())) {",
+            "            return current;",
+            "        }",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/DeliveryRecorder.java",
+          "find": ["        approvals.apply(receipt);", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/bridge/SecurityConfig.java",
+          "find": ".failureHandler(denials::loginFailed)",
+          "replace": ".failureUrl(\"/?error\")"
+        }
+      ],
+      "fails": [
+        "同一个人重复提交同一个决定，返回原来的结果，不再产生事件",
+        "处理过的申请会登记到企业系统，带着密钥和决定；收到回答后记下企业单号",
+        "回调里的 state 和发起登录时的不一样，登录失败，也不去换令牌",
+        "回调地址里的参数编码坏了，返回 4xx 和 JSON，服务照常"
+      ]
+    }
+  ]
+}

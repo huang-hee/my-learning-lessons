@@ -1,61 +1,90 @@
 # region convert
 import csv
 import re
-import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TextIO
 
 from csv_input import csv_rows
-from models import AUDIT_COLUMNS, COLUMNS, RawRow
-from normalizers import parse_amount, parse_day
+from models import AUDIT_COLUMNS, COLUMNS, DEFAULT_LIMITS, Limits, RawRow
+from normalizers import halfwidth, parse_amount, parse_day
 from office_inputs import excel_rows, pdf_rows
 
-TEXT_PREFIX = "文本："
-READERS = {".csv": csv_rows, ".xlsx": excel_rows, ".pdf": pdf_rows}
+
+class RowError(ValueError):
+    """一条记录不能接收：哪一列、原来的值、原因。"""
+
+    def __init__(self, reason: str, column: str = "", value: object = None) -> None:
+        super().__init__(reason)
+        self.column = column
+        self.value = value
 
 
-def clean_row(row: RawRow) -> tuple[str, str, str, str]:
-    if row.problem is not None:
-        raise ValueError(row.problem)
-    if len(row.values) != 4:
-        raise ValueError("列数不符")
-    order, day, amount, note = row.values
-    if not isinstance(order, str) or re.fullmatch(r"[0-9]{5}", order.strip()) is None:
-        raise ValueError("编号必须是五位数字")
-    if note is not None and not isinstance(note, str):
+def parse_order(value: object) -> str:
+    text = halfwidth(value) if isinstance(value, str) else ""
+    if re.fullmatch(r"[0-9]{5}", text) is None:
+        raise ValueError("编号必须是五位数字，例如 00042")
+    return text
+
+
+def parse_note(value: object) -> str:
+    if value is not None and not isinstance(value, str):
         raise ValueError("备注必须是文本")
-    return (
-        order.strip(),
-        parse_day(day).isoformat(),
-        format(parse_amount(amount), ".2f"),
-        note or "",
-    )
+    return value or ""
 
 
 # endregion convert
 
 
-# region spreadsheet
-def spreadsheet_text(value: str) -> str:
-    text = unicodedata.normalize("NFKC", value)
-    leading = text.lstrip()
-    if leading.startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")):
-        return f"{TEXT_PREFIX}{value}"
-    return value
+# region clean_row
+def clean_row(row: RawRow) -> tuple[str, str, str, str]:
+    values = dict(zip(COLUMNS, row.values, strict=False))
+    if row.problem is not None:
+        raise RowError(row.problem, row.column, values.get(row.column))
+    if len(row.values) != len(COLUMNS):
+        raise RowError(f"有 {len(row.values)} 列，应为 {len(COLUMNS)} 列")
+
+    def read[T](column: str, parse: Callable[[object], T]) -> T:
+        try:
+            return parse(values[column])
+        except ValueError as error:
+            raise RowError(str(error), column, values[column]) from error
+
+    return (
+        read("order_id", parse_order),
+        read("day", parse_day).isoformat(),
+        format(read("amount", parse_amount), ".2f"),
+        read("note", parse_note),
+    )
 
 
-def audit_file(value: str) -> str:
-    if value.startswith(TEXT_PREFIX):
-        return f"{TEXT_PREFIX}{value}"
-    return spreadsheet_text(value)
+# endregion clean_row
 
 
-# endregion spreadsheet
+# region open_rows
+def open_rows(path: Path, encoding: str | None, limits: Limits) -> Iterator[RawRow]:
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        return csv_rows(path, encoding)
+    if suffix == ".xlsx":
+        return excel_rows(path, limits)
+    if suffix == ".pdf":
+        return pdf_rows(path)
+    raise ValueError(f"{path.name}：不支持 {suffix} 文件，请提供 .csv、.xlsx 或 .pdf")
+
+
+# endregion open_rows
 
 
 # region clean
-def clean_orders(sources: Iterable[Path], accepted: TextIO, rejected: TextIO) -> tuple[int, int]:
+def clean_orders(
+    sources: Iterable[Path],
+    accepted: TextIO,
+    rejected: TextIO,
+    *,
+    encodings: Mapping[str, str] | None = None,
+    limits: Limits = DEFAULT_LIMITS,
+) -> tuple[int, int]:
     good = csv.writer(accepted)
     bad = csv.writer(rejected)
     good.writerow(COLUMNS)
@@ -63,19 +92,17 @@ def clean_orders(sources: Iterable[Path], accepted: TextIO, rejected: TextIO) ->
     seen: set[str] = set()
     written = refused = 0
     for path in sources:
-        reader = READERS.get(path.suffix.lower())
-        if reader is None:
-            raise ValueError(f"{path.name}：不支持的文件格式")
-        for row in reader(path):
+        encoding = (encodings or {}).get(path.name)
+        for row in open_rows(path, encoding, limits):
             try:
                 order, day, amount, note = clean_row(row)
                 if order in seen:
-                    raise ValueError("编号重复")
-            except ValueError as error:
-                bad.writerow((audit_file(row.file), row.line, str(error)))
+                    raise RowError("编号重复，前面已经接收过", COLUMNS[0], order)
+            except RowError as error:
+                bad.writerow((row.file, row.line, error.column, error.value, str(error)))
                 refused += 1
                 continue
-            good.writerow((order, day, amount, spreadsheet_text(note)))
+            good.writerow((order, day, amount, note))
             seen.add(order)
             written += 1
     return written, refused

@@ -1,0 +1,651 @@
+{
+  "cases": [
+    {
+      "mistake": "用户说过的话出现在监控平台上",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "  if (message) return { message };\n  return { message: `[unrecognized, ${text.length} chars]`, digest: hex(SALT + text + SALT) };",
+          "replace": "  void message;\n  return { message: text };"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "mistake": "用正则抹掉手机号和邮箱，换个写法又漏出来",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "  return { message: `[unrecognized, ${text.length} chars]`, digest: hex(SALT + text + SALT) };",
+          "replace": "  return { message: text.replace(/\\d{11}|\\S+@\\S+/g, '***'), digest: hex(SALT + text + SALT) };"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "mistake": "看板上出现了邀请链接",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "return OWN_FILE.test(path) ? `${path}:${row}:${column}` : unlisted(path);",
+          "replace": "return `${path}:${row}:${column}`;"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "mistake": "一处错误在看板上变成几千个",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "fingerprint: hex([type,",
+          "replace": "fingerprint: hex([text, type,"
+        }
+      ],
+      "fails": ["错误带上类型、代号和自己代码里的位置，同一处的指纹相同，别处的不同"]
+    },
+    {
+      "mistake": "两个组件的错误合成了一个",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": ", ...components.slice(0, 2)]",
+          "replace": "]"
+        }
+      ],
+      "fails": ["错误带上类型、代号和自己代码里的位置，同一处的指纹相同，别处的不同"]
+    },
+    {
+      "mistake": "用黑名单删字段，过一阵又漏出新的",
+      "edits": [
+        {
+          "file": "src/diagnostics/pick-fields.ts",
+          "find": "  const fields: Fields = {};",
+          "replace": "  const fields = { ...data } as Fields;\n  delete fields['apiKey'];"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "mistake": "页面白了一块，监控里什么都没有",
+      "edits": [
+        {
+          "file": "src/app/wire.ts",
+          "find": "    onCaughtError(error, { componentStack }) {\n      console.error(error, componentStack);\n      monitor.reportError(error, 'render', componentStack);\n    },",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "脚本错误、没人处理的拒绝、资源加载失败和 React 渲染错误都会上报，渲染错误带着组件线索"
+      ]
+    },
+    {
+      "mistake": "一个死循环把别的错误都挤出队列",
+      "edits": [
+        {
+          "file": "src/diagnostics/error-gate.ts",
+          "find": "const WINDOW_MS = 10_000;",
+          "replace": "const WINDOW_MS = 0;"
+        }
+      ],
+      "fails": ["同一个错误只报一次，短时间内重复的合并成一条并记下次数"]
+    },
+    {
+      "mistake": "看板上的次数比实际少很多",
+      "edits": [
+        {
+          "file": "src/diagnostics/error-gate.ts",
+          "find": "      const count = (waiting.get(fingerprint)?.count ?? 0) + 1;\n",
+          "replace": "      const count = 1;\n"
+        }
+      ],
+      "fails": ["同一个错误只报一次，短时间内重复的合并成一条并记下次数"]
+    },
+    {
+      "mistake": "拿追踪编号去查，查到的是另一个请求",
+      "edits": [
+        {
+          "file": "src/diagnostics/monitor.ts",
+          "find": "      const then = { ...context(), ...scope };\n      return recorder(() => then);",
+          "replace": "      return recorder(() => ({ ...context(), ...scope }));"
+        }
+      ],
+      "fails": ["上报带着出事那一刻的版本、页面、编号和之前的操作，流式中断带的是那次提问的编号"]
+    },
+    {
+      "mistake": "接收端故障时，收到的全是「打开出处」，一条错误都没有",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "        queue.splice(\n          queue.findLastIndex(({ kind }) => kind !== 'error'),\n          1,\n        ),",
+          "replace": "        queue.splice(-1, 1),"
+        }
+      ],
+      "fails": ["每批最多八条，满四十条先丢操作后丢错误，丢了几条跟着下一批报上去"]
+    },
+    {
+      "mistake": "接收端恢复以后，同一条事件收到两份",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "        body: JSON.stringify(reports),",
+          "replace": "        body: JSON.stringify(reports.map((report) => ({ ...report, id: crypto.randomUUID() }))),"
+        }
+      ],
+      "fails": ["发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃"]
+    },
+    {
+      "mistake": "接收端一恢复，马上又被压垮",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "const RETRY_MS = 1200;",
+          "replace": "const RETRY_MS = 0;"
+        }
+      ],
+      "fails": ["发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃"]
+    },
+    {
+      "mistake": "用户关掉页面，最后几条总是收不到",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "        keepalive: true,\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["页面隐藏时把剩下的都发出去，没送到的切回来接着发"]
+    },
+    {
+      "mistake": "切了一下标签页，错误就没了，读数还显示一切正常",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "        if (result === 'failed') queue.unshift(...reports);\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["页面隐藏时把剩下的都发出去，没送到的切回来接着发"]
+    },
+    {
+      "mistake": "切回来以后，错误一直停在待确认",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "setTimeout(() => controller.abort(), REQUEST_MS)",
+          "replace": "setTimeout(() => {\n      if (controller === active) controller.abort();\n    }, REQUEST_MS)"
+        }
+      ],
+      "fails": ["页面隐藏时把剩下的都发出去，没送到的切回来接着发"]
+    },
+    {
+      "mistake": "停止监控以后，后台还在发请求",
+      "edits": [
+        {
+          "file": "src/diagnostics/monitor.ts",
+          "find": "      detach();\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["停止监控后不再采集和发送，不留下监听和计时器"]
+    },
+    {
+      "mistake": "首字时间很漂亮，用户却说等了很久",
+      "edits": [
+        {
+          "file": "src/diagnostics/stream-meter.ts",
+          "find": "      if (ended || text === '') return;",
+          "replace": "      if (ended) return;"
+        }
+      ],
+      "fails": ["一次回答的首字时间、停顿次数、速度和结束方式算得对"]
+    },
+    {
+      "mistake": "错误报上来了，却看不到用户之前做了什么",
+      "edits": [
+        {
+          "file": "src/diagnostics/monitor.ts",
+          "find": "    trail.add(name, fields);\n",
+          "replace": ""
+        },
+        {
+          "file": "src/diagnostics/monitor.ts",
+          "find": "    transport.push({ ...envelope(from), kind, name, count: 1,",
+          "replace": "    trail.add(name, fields);\n    transport.push({ ...envelope(from), kind, name, count: 1,"
+        }
+      ],
+      "fails": ["行为和性能按访问抽样并写明抽样率，错误全部上报"]
+    },
+    {
+      "mistake": "同一次访问，有打开没有关闭",
+      "edits": [
+        {
+          "file": "src/diagnostics/sampling.ts",
+          "find": "  return hash(visitId) / 2 ** 32 < rate;",
+          "replace": "  void hash(visitId);\n  return Math.random() < rate;"
+        }
+      ],
+      "fails": ["行为和性能按访问抽样并写明抽样率，错误全部上报"]
+    },
+    {
+      "shortcut": "不解析堆栈，一律说没有位置",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "callStack(error.stack ?? '', text)",
+          "replace": "callStack('', text)"
+        }
+      ],
+      "fails": ["错误带上类型、代号和自己代码里的位置，同一处的指纹相同，别处的不同"]
+    },
+    {
+      "shortcut": "只有英文的消息就原样上报",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "  return { message: `[unrecognized, ${text.length} chars]`, digest: hex(SALT + text + SALT) };",
+          "replace": "  if (/^[\\x20-\\x7e]+$/.test(text)) return { message: text };\n  return { message: `[unrecognized, ${text.length} chars]`, digest: hex(SALT + text + SALT) };"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "句式里的名字照抄",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "  if (message) return { message };",
+          "replace": "  if (message) return { message: text.slice(0, 80) };"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "类名只要是字母就发",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "(ERROR_TYPES.find((name) => name === error.name) ?? 'Error')",
+          "replace": "(/^[A-Za-z]{1,40}$/.exec(error.name)?.[0] ?? 'Error')"
+        },
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "import { COMPONENT_NAME, ERROR_CODES, ERROR_TYPES, MESSAGES, OWN_FILE }",
+          "replace": "import { COMPONENT_NAME, ERROR_CODES, MESSAGES, OWN_FILE }"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "代号只要是小写字母就发",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "ERROR_CODES.find((name) => name === error.code)",
+          "replace": "/^[a-z][a-z_]{0,39}$/.exec(String(error.code))?.[0]"
+        },
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "import { COMPONENT_NAME, ERROR_CODES, ERROR_TYPES, MESSAGES, OWN_FILE }",
+          "replace": "import { COMPONENT_NAME, ERROR_TYPES, MESSAGES, OWN_FILE }"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "抛出的对象整个当成类型",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": ": typeof error;\n  const code",
+          "replace": ": (JSON.stringify(error) ?? typeof error);\n  const code"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "不去掉消息就找位置",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "if (head.replace(/^[^\\n:]*(: )?/, '') !== message) return [];",
+          "replace": "lines.unshift(...head.split('\\n').slice(1));"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "组件线索只留位置，没有位置的那一行扔掉",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "return [isTag ? '' : shown, ownFrame(line)].filter(Boolean).join(' ');",
+          "replace": "void [isTag, shown];\n  return ownFrame(line) ?? '';"
+        }
+      ],
+      "fails": ["错误带上类型、代号和自己代码里的位置，同一处的指纹相同，别处的不同"]
+    },
+    {
+      "shortcut": "摘要不加盐",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "hex(SALT + text + SALT)",
+          "replace": "hex(text)"
+        },
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "const SALT = crypto.randomUUID();",
+          "replace": ""
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "拒绝不再出现在控制台里",
+      "edits": [
+        {
+          "file": "src/diagnostics/capture.ts",
+          "find": "=> report(event.reason, 'promise');",
+          "replace": "=> {\n    event.preventDefault();\n    report(event.reason, 'promise');\n  };"
+        }
+      ],
+      "fails": [
+        "脚本错误、没人处理的拒绝、资源加载失败和 React 渲染错误都会上报，渲染错误带着组件线索"
+      ]
+    },
+    {
+      "shortcut": "把加载失败的完整地址写进类型",
+      "edits": [
+        {
+          "file": "src/diagnostics/capture.ts",
+          "find": "  error.name = 'ResourceError';\n  error.stack = `@${src ?? href}:0:0`;\n  return error;",
+          "replace": "  return Object.assign(error, { stack: `@${location.origin}/assets/${src ?? href}:0:0` });"
+        }
+      ],
+      "fails": [
+        "脚本错误、没人处理的拒绝、资源加载失败和 React 渲染错误都会上报，渲染错误带着组件线索"
+      ]
+    },
+    {
+      "shortcut": "没有边界的渲染错误不带组件线索",
+      "edits": [
+        {
+          "file": "src/app/wire.ts",
+          "find": "    onUncaughtError(error, { componentStack }) {\n      console.error(error, componentStack);\n      monitor.reportError(error, 'render', componentStack);",
+          "replace": "    onUncaughtError(error) {\n      console.error(error);\n      monitor.reportError(error, 'render');"
+        }
+      ],
+      "fails": [
+        "脚本错误、没人处理的拒绝、资源加载失败和 React 渲染错误都会上报，渲染错误带着组件线索"
+      ]
+    },
+    {
+      "shortcut": "同一个错误对象报两次",
+      "edits": [
+        {
+          "file": "src/diagnostics/error-gate.ts",
+          "find": "      if (reported.has(error)) return;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["同一个错误只报一次，短时间内重复的合并成一条并记下次数"]
+    },
+    {
+      "shortcut": "合并的那一条用发送时的环境",
+      "edits": [
+        {
+          "file": "src/diagnostics/monitor.ts",
+          "find": "    transport.push({ ...seen, kind: 'error',",
+          "replace": "    transport.push({ ...seen, ...envelope(context()), kind: 'error',"
+        }
+      ],
+      "fails": ["上报带着出事那一刻的版本、页面、编号和之前的操作，流式中断带的是那次提问的编号"]
+    },
+    {
+      "shortcut": "不管上一个请求，到时间就发",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "    if (disposed || active || retry !== undefined || !navigator.onLine) return;",
+          "replace": "    if (disposed || retry !== undefined || !navigator.onLine) return;"
+        }
+      ],
+      "fails": ["每批最多八条，满四十条先丢操作后丢错误，丢了几条跟着下一批报上去"]
+    },
+    {
+      "shortcut": "丢了几条不告诉接收端",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "    return [sum > 0 ? { ...first, dropped: sum } : first, ...others];",
+          "replace": "    void sum;\n    return [first, ...others];"
+        }
+      ],
+      "fails": ["每批最多八条，满四十条先丢操作后丢错误，丢了几条跟着下一批报上去"]
+    },
+    {
+      "shortcut": "一直重试，从不放弃",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "attempts < 3)",
+          "replace": "attempts < 300)"
+        }
+      ],
+      "fails": ["发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃"]
+    },
+    {
+      "shortcut": "429 当成拒收",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "status === 429 || status >= 500",
+          "replace": "status >= 500"
+        }
+      ],
+      "fails": ["发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃"]
+    },
+    {
+      "shortcut": "每次都等一样久",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "RETRY_MS * 2 ** (attempts - 1)",
+          "replace": "RETRY_MS"
+        }
+      ],
+      "fails": ["发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃"]
+    },
+    {
+      "shortcut": "请求不设时限",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "setTimeout(() => controller.abort(), REQUEST_MS)",
+          "replace": "setTimeout(() => {}, REQUEST_MS)"
+        }
+      ],
+      "fails": [
+        "发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃",
+        "页面隐藏时把剩下的都发出去，没送到的切回来接着发"
+      ]
+    },
+    {
+      "shortcut": "断网了照样试，三次就丢",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": " || !navigator.onLine) return;",
+          "replace": ") return;"
+        }
+      ],
+      "fails": ["发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃"]
+    },
+    {
+      "shortcut": "带上 Cookie 和来源页",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "        credentials: 'omit',\n        referrerPolicy: 'no-referrer',\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["发送失败时退避后重发同一批，断网时等着，被拒收或试满三次就丢弃"]
+    },
+    {
+      "shortcut": "切走页面时忘了还在合并的错误",
+      "edits": [
+        {
+          "file": "src/diagnostics/monitor.ts",
+          "find": "    gate.flush();\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["页面隐藏时把剩下的都发出去，没送到的切回来接着发"]
+    },
+    {
+      "shortcut": "切走页面时错误排在后面",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "isError(right) - isError(left)",
+          "replace": "isError(left) - isError(right)"
+        }
+      ],
+      "fails": ["页面隐藏时把剩下的都发出去，没送到的切回来接着发"]
+    },
+    {
+      "shortcut": "不管 64 KB，全发出去",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "      if (room < 0) {",
+          "replace": "      if (room < -1e9) {"
+        }
+      ],
+      "fails": ["页面隐藏时把剩下的都发出去，没送到的切回来接着发"]
+    },
+    {
+      "shortcut": "只算这几批的大小，忘了正在发的",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "REST_BYTES - flying.reduce((sum, reports) => sum + bytesOf(reports), 0)",
+          "replace": "REST_BYTES + 0 * flying.length"
+        }
+      ],
+      "fails": ["页面隐藏时把剩下的都发出去，没送到的切回来接着发"]
+    },
+    {
+      "shortcut": "错误也跟着抽样",
+      "edits": [
+        {
+          "file": "src/diagnostics/monitor.ts",
+          "find": "  const gate = createErrorGate<Detail>((error, { source, seen }, count) => {",
+          "replace": "  const gate = createErrorGate<Detail>((error, { source, seen }, count) => {\n    if (!sampled(seen.visitId, rates.metric)) return;"
+        }
+      ],
+      "fails": ["行为和性能按访问抽样并写明抽样率，错误全部上报"]
+    },
+    {
+      "shortcut": "切走时被拒收的不计数",
+      "edits": [
+        {
+          "file": "src/diagnostics/transport.ts",
+          "find": "        if (result === 'rejected') lose(reports);\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["页面隐藏时把剩下的都发出去，没送到的切回来接着发"]
+    },
+    {
+      "shortcut": "把 AggregateError 里子错误的消息拼进来",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "  const said = cleanMessage(text);",
+          "replace": "  const inner = error instanceof AggregateError ? error.errors.map(String).join('；') : '';\n  const said = { ...cleanMessage(text), ...(inner && { message: inner }) };"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "错误对象上多带的属性一起报",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "  return {\n    type,\n",
+          "replace": "  return {\n    ...(known && (Object.fromEntries(Object.entries(error)) as object)),\n    type,\n"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "堆栈开头和消息对不上，照样取位置",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "!== message) return [];",
+          "replace": "!== message) void 0;"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "拼在堆栈后面的也当成位置",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "return end < 0 ? lines : lines.slice(0, end);",
+          "replace": "return end < 0 ? lines : lines.concat();"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "Chrome 的堆栈里，带 @ 的行也当成一层调用",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "    call = /^\\s+at /;",
+          "replace": "    call = /^\\s+at |@/;"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "堆栈里只有消息时，把消息当成 Firefox 的一层",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "let call = /^[^:@]*@/;",
+          "replace": "let call = /@/;"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "/assets 和 /src 下的都算自己的文件",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "return OWN_FILE.test(path)",
+          "replace": "void OWN_FILE;\n  return /^\\/(assets|src)\\/[\\w./-]+$/.test(path)"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    },
+    {
+      "shortcut": "组件名原样上报",
+      "edits": [
+        {
+          "file": "src/diagnostics/describe-error.ts",
+          "find": "COMPONENT_NAME.test(name) ? name : unlisted(name)",
+          "replace": "name || String(COMPONENT_NAME)"
+        }
+      ],
+      "fails": ["用户内容、密钥和地址带不出去，只有登记过的事件和字段能上报"]
+    }
+  ]
+}

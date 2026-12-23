@@ -1,4 +1,5 @@
 use reqwest::Client;
+use std::num::NonZeroUsize;
 use tokio::sync::oneshot;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub async fn fetch_policy(client: &Client, url: &str) -> Result<String, FetchErr
 pub async fn fetch_all(
     _client: Client,
     _urls: Vec<String>,
+    _limit: NonZeroUsize,
     _stop: oneshot::Receiver<()>,
 ) -> Result<Vec<PolicyResult>, BatchError> {
     Ok(Vec::new())

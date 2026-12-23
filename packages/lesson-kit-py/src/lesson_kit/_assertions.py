@@ -5,13 +5,19 @@ import contextvars
 import functools
 import inspect
 import threading
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from lesson_kit._describe import (
     Location,
     call_mismatch,
+    code_location,
+    decorator_mistake,
     describe,
+    describe_timeout,
     headline,
     innermost_location,
     learner_location,
@@ -61,6 +67,17 @@ def _reject_awaitable(result: object, helper: str) -> None:
     if inspect.isawaitable(result):
         if inspect.iscoroutine(result):
             result.close()
+            code = result.cr_code
+            location = code_location(code, target_dir_or_none())
+            if location is not None:
+                raise JudgeFailure(
+                    explain(
+                        f"你的 {code.co_name} 写成了 async def：调用它只得到协程，代码没有运行。"
+                        f"这里要写成普通的 def\n位置：{location}",
+                        expected=f"def {code.co_name}(…)，调用后直接得到结果",
+                        actual="返回了协程",
+                    )
+                )
         raise LessonKitError(
             explain(
                 f"{helper} 收到的函数返回了协程，没有真正运行",
@@ -146,6 +163,25 @@ def _blocked(seconds: float, error: BaseException | None) -> JudgeFailure:
     )
 
 
+@contextmanager
+def waiting_for(what: str) -> Iterator[None]:
+    """写明判题这一步在等什么，等到超时时说明里就有它：「判题等了 6 秒没有等到……」。
+
+    what 接在「没有等到」后面，可以带上改法，如「响应头：先返回流式响应，再逐片读模型」。
+    限时仍由里面的代码自己设。用在异步代码里也写 with，不是 async with。
+    """
+    started = time.monotonic()
+    try:
+        yield
+    except Exception as error:
+        text = describe_timeout(
+            error, target_dir_or_none(), what=what, waited=time.monotonic() - started
+        )
+        if text is None:
+            raise
+        raise JudgeFailure(text) from error
+
+
 async def await_within[T](awaitable: Awaitable[T], *, seconds: float, note: str | None = None) -> T:
     """在 seconds 秒内等到 awaitable 完成并返回结果；超时时取消它，以三段式说明失败。
 
@@ -209,13 +245,21 @@ def _names(expected: type[BaseException] | tuple[type[BaseException], ...]) -> s
     return " 或 ".join(kind.__name__ for kind in kinds)
 
 
+def _wrong_shape(error: BaseException, target: Path | None) -> bool:
+    """被测代码的样子就不对，谈不上抛出了什么异常：名字不存在、参数对不上、得到的不是函数。"""
+    return any(
+        found(error, target) is not None
+        for found in (missing_name, call_mismatch, decorator_mistake)
+    )
+
+
 def _wrong_exception(
     note: str,
     expected: type[BaseException] | tuple[type[BaseException], ...],
     error: BaseException,
 ) -> JudgeFailure:
     target = target_dir_or_none()
-    if missing_name(error, target) is not None or call_mismatch(error, target) is not None:
+    if _wrong_shape(error, target):
         # 要调用的函数不存在、参数对不上：直接说清楚，比「抛出了 AttributeError / TypeError」清楚
         return JudgeFailure(describe(error, target))
     return JudgeFailure(
@@ -294,7 +338,7 @@ def assert_no_raise[T](call: Callable[[], T], *, note: str, seconds: float | Non
         raise
     except BaseException as error:
         target = target_dir_or_none()
-        if missing_name(error, target) is not None or call_mismatch(error, target) is not None:
+        if _wrong_shape(error, target):
             raise JudgeFailure(describe(error, target)) from error
         raise JudgeFailure(
             explain(note, expected="不抛出异常", actual=f"抛出了 {headline(error)}{_where(error)}")

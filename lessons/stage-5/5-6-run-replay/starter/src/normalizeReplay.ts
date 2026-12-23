@@ -1,12 +1,21 @@
-import type { ReplayEntry, RunEvent } from './events.ts';
+import type { AgentEvent } from './events.ts';
+import type { ReplayEntry } from './replay.ts';
 
-export function normalizeReplay(events: readonly RunEvent[], runId: string): ReplayEntry[] {
-  const matching = events.filter((event) => event.run_id === runId);
-  const first = matching[0];
-  if (!first) return [];
+/** 两条事件隔得再久，播放时也只等这么久 */
+export const IDLE_LIMIT_MS = 3000;
 
-  return matching.map((event) => ({
-    event,
-    offsetMs: Date.parse(event.at) - Date.parse(first.at),
-  }));
+/** 第 1 步：选出一个任务的事件，按序号去重、排序，算出每条的真实时间和播放位置 */
+export function normalizeReplay(events: readonly AgentEvent[], runId: string): ReplayEntry[] {
+  void runId;
+  const originMs = Date.parse(events[0]?.at ?? '');
+  return events.map((event) => {
+    const offsetMs = Date.parse(event.at) - originMs;
+    return { event, offsetMs, playMs: offsetMs };
+  });
+}
+
+/** 第 1 步：播放条上的位置对应录制时的第几毫秒 */
+export function realOffset(entries: readonly ReplayEntry[], playMs: number): number {
+  void entries;
+  return playMs;
 }

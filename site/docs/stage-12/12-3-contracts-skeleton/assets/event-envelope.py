@@ -20,11 +20,11 @@ def main():
 
     request = diagram.box(
         430, 125, 340, 70, "幂等请求",
-        "tenantId · idempotencyKey · requestHash", role="peach",
+        "tenantId · subjectId · idempotencyKey · requestHash", role="peach",
     )
     identity = diagram.box(
         430, 250, 340, 70, "按复合键查找幂等记录",
-        "(tenantId, idempotencyKey)", role="lav",
+        "(tenantId, subjectId, idempotencyKey)", role="lav",
     )
     event = diagram.box(
         205, 415, 335, 90, "事件信封",
@@ -56,7 +56,7 @@ def main():
     ], kind="soft", h=110)
     diagram.panel(710, 545, 320, "何时重试", [
         "error.retryable 为 true 时，按约定重试。",
-        "重试沿用同一租户、幂等键和请求内容。",
+        "由同一用户重试，沿用原幂等键和内容。",
     ], kind="soft", h=110)
     diagram.footer(40, 667, "遇到断线，可用同一运行中已收到的 seq 作为补发游标。")
 

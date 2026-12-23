@@ -60,7 +60,7 @@ class Executor:
 
             reply = await self._request_model(run, messages)
             if not reply.tool_calls:
-                events.finish(run.id, Completed(reply.content))
+                events.finish(run.id, Completed(reply.content, reply.truncated))
                 return
 
             messages.append(
@@ -152,6 +152,10 @@ class Executor:
 
 
 def to_run_error(error: Exception) -> RunError:
+    """任务为什么失败。ModelError 带着自己的错误码；其余都是没料到的异常，换成 internal_error。
+
+    客户端只看得到「服务内部错误」，所以没料到的异常要连同调用栈写进日志，否则没人知道哪里出了错。
+    """
     if isinstance(error, ModelError):
         return RunError(error.code, error.message, error.details)
     logger.error("任务执行时出现未预期的错误", exc_info=error)

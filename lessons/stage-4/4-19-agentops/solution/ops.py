@@ -1,270 +1,135 @@
-from collections import Counter
-from collections.abc import Sequence
+"""上线之后的几条规则：留哪些追踪、谁用新版、什么时候告警、能不能放行。"""
+
+# region imports
+import argparse
+import hashlib
+import sys
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
+from metrics import Metrics
+from replay import Report, load_report
+from store import Task
 
-# region trace-types
+# endregion imports
+
+
+# region position
+def position(key: str) -> float:
+    """把一个字符串固定地放到 0 到 1 之间的某个位置。哪台机器、哪次启动，算出来都一样。"""
+    digest = hashlib.sha256(key.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8]) / 2**64
+
+
+# endregion position
+
+
+# region keep
+def keep(task: Task, rate: float) -> bool:
+    """这次任务的追踪留不留。出错和拒答的全留，其他的留下 rate 这么多。"""
+    if task.status == "refused" or any(step.status == "error" for step in task.spans):
+        return True
+    return position(task.run_id) < rate
+
+
+# endregion keep
+
+
+# region pick-version
+def pick_version(user_id: str, experiment: str, percent: float) -> Literal["new", "old"]:
+    """灰度分流。experiment 不同，被选中的用户也不同。"""
+    return "new" if position(f"{experiment}:{user_id}") * 100 < percent else "old"
+
+
+# endregion pick-version
+
+
+# region rules
 @dataclass(frozen=True)
-class Span:
-    span_id: str
-    parent_id: str | None
-    name: Literal["agent", "retrieval", "model"]
-    elapsed_ms: int
-    status: Literal["ok", "error", "skipped"]
+class Rule:
+    signal: Literal["failure_rate", "refusal_rate", "cost_per_task"]
+    above: float  # 至少要高过这个数
+    times: float  # 还要高过平时的几倍
+    ceiling: float | None = None  # 高过这个数，不看平时也报
+    min_tasks: int = 20  # 样本不够时不下结论
 
 
+RULES = (
+    Rule("failure_rate", above=0.05, times=2, ceiling=0.5),
+    Rule("refusal_rate", above=0.05, times=2, ceiling=0.5),
+    Rule("cost_per_task", above=0, times=1.5),
+)
+# endregion rules
+
+
+# region alerts
+def check_alerts(recent: Metrics, usual: Metrics, rules: Sequence[Rule] = RULES) -> list[str]:
+    """返回触发了告警的信号。recent 是最近这个窗口，usual 是拿来对照的平时。"""
+    alerts: list[str] = []
+    for rule in rules:
+        value, normal = getattr(recent, rule.signal), getattr(usual, rule.signal)
+        samples = recent.tasks if rule.signal == "cost_per_task" else recent.settled
+        if samples < rule.min_tasks or value is None:
+            continue
+        far_too_high = rule.ceiling is not None and value > rule.ceiling
+        above_normal = normal is not None and value > float(normal) * rule.times
+        if far_too_high or (value > rule.above and above_normal):
+            alerts.append(rule.signal)
+    return alerts
+
+
+# endregion alerts
+
+
+# region gate
 @dataclass(frozen=True)
-class Trace:
-    trace_id: str
-    prompt_version: str
-    model: str
-    corpus_version: str
-    spans: tuple[Span, ...]
+class Decision:
+    allowed: bool
+    reasons: tuple[str, ...]  # 阻止的原因，放行时是空的
 
 
-# endregion trace-types
+def gate(report: Report, must_pass: Collection[str], token_limit: int) -> Decision:
+    """新版能不能上线。列出全部原因：和某道题有关的写明题号，通过的题变少时写「通过数」。"""
+    after = {row.case_id: row.after for row in report.rows}
+    reasons: list[str] = []
+    for case_id in sorted(must_pass):
+        if case_id not in after:
+            reasons.append(f"必过题 {case_id} 不在报告里")
+        elif not after[case_id].passed:
+            reasons.append(f"必过题 {case_id} 没有通过")
+    for case_id, result in after.items():
+        if result.tokens is None:
+            reasons.append(f"{case_id} 没有上报用量，不知道有没有超")
+        elif result.tokens > token_limit:
+            reasons.append(f"{case_id} 用了 {result.tokens} token，上限 {token_limit}")
+    before_passed = sum(row.before.passed for row in report.rows)
+    after_passed = sum(row.after.passed for row in report.rows)
+    if after_passed < before_passed:
+        reasons.append(f"通过数从 {before_passed} 降到 {after_passed}")
+    return Decision(not reasons, tuple(reasons))
 
 
-@dataclass(frozen=True)
-class Run:
-    # 标识和状态由服务端产生。后三个字段是业务数据，不能交给追踪导出器。
-    trace_id: str
-    prompt_version: str
-    model: str
-    corpus_version: str
-    total_ms: int
-    retrieval_ms: int
-    model_ms: int
-    retrieval_ok: bool
-    model_ok: bool | None
-    question: str
-    answer_text: str
-    error_detail: str
+# endregion gate
 
 
-# region build-trace
-def build_trace(run: Run) -> Trace:
-    model_status: Literal["ok", "error", "skipped"]
-    if run.model_ok is None:
-        model_status = "skipped"
-    else:
-        model_status = "ok" if run.model_ok else "error"
-    completed = run.retrieval_ok and run.model_ok is True
-    spans = (
-        Span("agent", None, "agent", run.total_ms, "ok" if completed else "error"),
-        Span(
-            "retrieval",
-            "agent",
-            "retrieval",
-            run.retrieval_ms,
-            "ok" if run.retrieval_ok else "error",
-        ),
-        Span("model", "agent", "model", run.model_ms, model_status),
-    )
-    return Trace(run.trace_id, run.prompt_version, run.model, run.corpus_version, spans)
+# region main
+def main(argv: Sequence[str] | None = None) -> int:
+    """给 CI 用：放行时退出码 0，阻止时退出码 1。"""
+    parser = argparse.ArgumentParser(description="按回归报告决定新版能不能上线")
+    parser.add_argument("report", type=Path)
+    parser.add_argument("--must-pass", nargs="*", default=[], metavar="题号")
+    parser.add_argument("--token-limit", type=int, required=True)
+    args = parser.parse_args(argv)
+
+    decision = gate(load_report(args.report), args.must_pass, args.token_limit)
+    print("放行" if decision.allowed else "阻止")
+    for reason in decision.reasons:
+        print(f"- {reason}")
+    return 0 if decision.allowed else 1
 
 
-# endregion build-trace
-
-
-# region feedback-types
-@dataclass(frozen=True)
-class Feedback:
-    trace_id: str
-    helpful: bool
-    comment: str
-
-
-@dataclass(frozen=True)
-class Attribution:
-    trace_id: str
-    helpful: bool
-    prompt_version: str | None
-    reason: Literal["unmatched", "retrieval_error", "model_error", "unconfirmed"]
-
-
-# endregion feedback-types
-
-
-# region attribute-feedback
-def attribute_feedback(traces: Sequence[Trace], feedback: Feedback) -> Attribution:
-    matches = [trace for trace in traces if trace.trace_id == feedback.trace_id]
-    if len(matches) != 1:
-        return Attribution(feedback.trace_id, feedback.helpful, None, "unmatched")
-    trace = matches[0]
-    statuses = {span.name: span.status for span in trace.spans}
-    reason: Literal["retrieval_error", "model_error", "unconfirmed"]
-    if statuses.get("retrieval") == "error":
-        reason = "retrieval_error"
-    elif statuses.get("model") == "error":
-        reason = "model_error"
-    else:
-        reason = "unconfirmed"
-    return Attribution(feedback.trace_id, feedback.helpful, trace.prompt_version, reason)
-
-
-# endregion attribute-feedback
-
-
-# region replay-types
-@dataclass(frozen=True)
-class Answer:
-    text: str | None  # None 表示拒答
-    source: str | None
-
-
-@dataclass(frozen=True)
-class Case:
-    case_id: str
-    question: str
-    expected: Answer
-
-
-@dataclass(frozen=True)
-class Result:
-    case_id: str
-    answer: Answer
-    input_tokens: int | None
-    output_tokens: int | None
-
-
-@dataclass(frozen=True)
-class Replay:
-    prompt_version: str
-    model: str
-    corpus_version: str
-    dataset_version: str
-    settings_version: str
-    results: tuple[Result, ...]
-
-
-# endregion replay-types
-
-
-# region report-types
-@dataclass(frozen=True)
-class Measurement:
-    passed: bool
-    tokens: int | None
-    budget: Literal["within", "exceeded", "unknown"]
-
-
-@dataclass(frozen=True)
-class Change:
-    case_id: str
-    before: Measurement
-    after: Measurement
-    outcome: Literal["improved", "regressed", "stable_pass", "stable_fail"]
-
-
-@dataclass(frozen=True)
-class Totals:
-    passed: int
-    tokens: int | None
-    exceeded: int
-    unknown: int
-
-
-@dataclass(frozen=True)
-class Report:
-    before_version: str
-    after_version: str
-    corpus_version: str
-    dataset_version: str
-    model: str
-    settings_version: str
-    token_limit: int
-    rows: tuple[Change, ...]
-    before: Totals
-    after: Totals
-
-
-# endregion report-types
-
-
-# region compare-inputs
-def comparable_results(
-    cases: Sequence[Case], baseline: Replay, candidate: Replay
-) -> tuple[dict[str, Result], dict[str, Result]]:
-    if baseline.prompt_version == candidate.prompt_version:
-        raise ValueError("请选择不同的提示词版本")
-    for field in ("model", "corpus_version", "dataset_version", "settings_version"):
-        if getattr(baseline, field) != getattr(candidate, field):
-            raise ValueError(f"回放条件不同：{field}")
-    ids = {case.case_id for case in cases}
-    if not ids or len(ids) != len(cases):
-        raise ValueError("评测集必须非空且用例 ID 唯一")
-    before = {result.case_id: result for result in baseline.results}
-    after = {result.case_id: result for result in candidate.results}
-    for index, replay in ((before, baseline), (after, candidate)):
-        if index.keys() != ids or len(index) != len(replay.results):
-            raise ValueError(f"{replay.prompt_version} 的回放须与评测集逐题对应")
-    return before, after
-
-
-# endregion compare-inputs
-
-
-# region measure
-def measure(case: Case, result: Result, limit: int) -> Measurement:
-    passed = result.answer == case.expected
-    if result.input_tokens is None or result.output_tokens is None:
-        return Measurement(passed, None, "unknown")
-    tokens = result.input_tokens + result.output_tokens
-    return Measurement(passed, tokens, "exceeded" if tokens > limit else "within")
-
-
-def compare_case(case: Case, before: Result, after: Result, limit: int) -> Change:
-    old = measure(case, before, limit)
-    new = measure(case, after, limit)
-    outcomes: dict[
-        tuple[bool, bool], Literal["improved", "regressed", "stable_pass", "stable_fail"]
-    ] = {
-        (False, True): "improved",
-        (True, False): "regressed",
-        (True, True): "stable_pass",
-        (False, False): "stable_fail",
-    }
-    return Change(case.case_id, old, new, outcomes[old.passed, new.passed])
-
-
-# endregion measure
-
-
-# region summarize
-def summarize(items: Sequence[Measurement]) -> Totals:
-    budget = Counter(item.budget for item in items)
-    known = [item.tokens for item in items if item.tokens is not None]
-    tokens = None if len(known) < len(items) else sum(known)
-    return Totals(sum(item.passed for item in items), tokens, budget["exceeded"], budget["unknown"])
-
-
-# endregion summarize
-
-
-# region compare
-def compare_versions(
-    cases: Sequence[Case], baseline: Replay, candidate: Replay, *, token_limit: int
-) -> Report:
-    if token_limit < 0:
-        raise ValueError("单题 token 上限不能为负数")
-    before, after = comparable_results(cases, baseline, candidate)
-    rows = tuple(
-        compare_case(case, before[case.case_id], after[case.case_id], token_limit) for case in cases
-    )
-    return Report(
-        baseline.prompt_version,
-        candidate.prompt_version,
-        baseline.corpus_version,
-        baseline.dataset_version,
-        baseline.model,
-        baseline.settings_version,
-        token_limit,
-        rows,
-        summarize([row.before for row in rows]),
-        summarize([row.after for row in rows]),
-    )
-
-
-# endregion compare
+if __name__ == "__main__":
+    sys.exit(main())
+# endregion main

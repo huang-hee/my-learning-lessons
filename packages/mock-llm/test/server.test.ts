@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   DEFAULT_REPLY,
+  DONE_REPLY,
   LONG_TEXT,
   scenarioNames,
   startMockLlm,
@@ -51,14 +52,48 @@ interface Message {
   role: string;
   content: string | null;
   tool_call_id?: string;
+  tool_calls?: { id?: string; type: string; function: { name: string; arguments: string } }[];
 }
 
 function user(text: string): Message {
   return { role: 'user', content: text };
 }
+/** 发起了工具调用的 assistant 消息；调用的编号由 withToolCalls 按后面的工具结果补上。 */
 const assistant: Message = { role: 'assistant', content: null };
 function tool(content: unknown, toolCallId = 'call_mock_1_0'): Message {
   return { role: 'tool', content: JSON.stringify(content), tool_call_id: toolCallId };
+}
+
+/** 各场景会用到的工具。 */
+const tools = [
+  'calculator',
+  'save_note',
+  'slow_task',
+  'get_weather',
+  'calculate_bill',
+  'request_ticket',
+].map(defineTool);
+
+function defineTool(name: string) {
+  return { type: 'function', function: { name, parameters: { type: 'object', properties: {} } } };
+}
+
+/** 给每条 assistant 占位消息补上工具调用，编号取自紧跟着它的工具结果。 */
+function withToolCalls(messages: readonly Message[]): Message[] {
+  return messages.map((message, index) => {
+    if (message !== assistant) return message;
+    const after = messages.slice(index + 1);
+    const end = after.findIndex(({ role }) => role !== 'tool');
+    const results = end === -1 ? after : after.slice(0, end);
+    return {
+      ...message,
+      tool_calls: results.map(({ tool_call_id: id }) => ({
+        id,
+        type: 'function',
+        function: { name: 'calculator', arguments: '{}' },
+      })),
+    };
+  });
 }
 
 async function post(body: unknown): Promise<Response> {
@@ -79,7 +114,13 @@ async function stream(
   messages: Message[],
   extra: Record<string, unknown> = {},
 ): Promise<StreamResult> {
-  const response = await post({ model: 'mock', stream: true, messages, ...extra });
+  const response = await post({
+    model: 'mock',
+    stream: true,
+    messages: withToolCalls(messages),
+    tools,
+    ...extra,
+  });
   expect(response.status).toBe(200);
   expect(response.headers.get('content-type')).toContain('text/event-stream');
   let raw = '';
@@ -650,8 +691,87 @@ describe('各场景', () => {
     expect(typeof chunks.at(-1)?.usage?.total_tokens).toBe('number');
   });
 
+  it('call-tool：按参数发出调用，字符串参数原样发出，第 2 步回复「完成」', async () => {
+    const call = { name: 'calculator', arguments: { expression: '1 + 2' } };
+    const single = user(`[[scenario:call-tool]] ${JSON.stringify(call)}`);
+    const first = await stream([single]);
+    expect(toolCallsOf(first.chunks)[0]?.function.name).toBe('calculator');
+    expect(argumentsOf(first.chunks)).toBe('{"expression":"1 + 2"}');
+    const second = await stream([single, assistant, tool({ value: 3 })]);
+    expect(contentOf(second.chunks)).toBe(DONE_REPLY);
+
+    const many = JSON.stringify([call, { name: 'save_note', arguments: '{"title":' }]);
+    const calls = toolCallsOf((await stream([user(`[[scenario:call-tool]] ${many}`)])).chunks);
+    expect(calls.filter((c) => c.id).map((c) => c.function.name)).toEqual([
+      'calculator',
+      'save_note',
+    ]);
+    const rawArguments = calls.filter((c) => c.index === 1).map((c) => c.function.arguments);
+    expect(rawArguments.join('')).toBe('{"title":');
+  });
+
+  it('long-text：按参数给出分片数和每片的字符数', async () => {
+    const { chunks, done } = await stream([user('[[scenario:long-text]]{"chunks":3,"size":5}')]);
+    expect(done).toBe(true);
+    expect(deltaContents(chunks.slice(1, -1))).toEqual(['xxxxx', 'xxxxx', 'xxxxx']);
+  });
+
+  it('text-then-tools：先输出几段文字，再发出工具调用，第 2 步回复「完成」', async () => {
+    const parameters = {
+      text: [
+        { chunks: 1, size: 3 },
+        { chunks: 2, size: 1 },
+      ],
+      calls: [{ name: 'save_note', arguments: '{}' }],
+    };
+    const request = user(`[[scenario:text-then-tools]] ${JSON.stringify(parameters)}`);
+    const { chunks, done } = await stream([request]);
+    expect(done).toBe(true);
+    expect(deltaContents(chunks).filter((content) => content)).toEqual(['xxx', 'x', 'x']);
+    expect(toolCallsOf(chunks)[0]?.function.name).toBe('save_note');
+    expect(chunks.at(-1)?.choices[0]?.finish_reason).toBe('tool_calls');
+    const second = await stream([request, assistant, tool({ note_id: 'note_1' })]);
+    expect(contentOf(second.chunks)).toBe(DONE_REPLY);
+  });
+
+  it('raw-stream：分片、行结束符、Content-Type 都按参数原样发送，不补 [DONE]', async () => {
+    const parameters = {
+      frames: [{ error: { message: '过载' } }, 'not json'],
+      contentType: 'text/html',
+      eol: '\r\n',
+      sliceBytes: 1,
+    };
+    const request = user(`[[scenario:raw-stream]] ${JSON.stringify(parameters)}`);
+    const response = await post({ stream: true, messages: [request] });
+    expect(response.headers.get('content-type')).toBe('text/html');
+    expect(await response.text()).toBe(
+      'data: {"error":{"message":"过载"}}\r\n\r\ndata: not json\r\n\r\n',
+    );
+    const second = await stream([request, assistant, tool({ value: 3 })]);
+    expect(contentOf(second.chunks)).toBe(DONE_REPLY);
+  });
+
+  it.each([
+    ['call-tool 没有参数', '[[scenario:call-tool]]'],
+    ['call-tool 缺少 arguments', '[[scenario:call-tool]] {"name":"calculator"}'],
+    ['call-tool 空数组', '[[scenario:call-tool]] []'],
+    ['long-text 分片数为 0', '[[scenario:long-text]] {"chunks":0,"size":1}'],
+    ['long-text 过长', '[[scenario:long-text]] {"chunks":9000000,"size":1}'],
+    ['text-then-tools 没有调用', '[[scenario:text-then-tools]] {"text":[{"chunks":1,"size":1}]}'],
+    [
+      'text-then-tools 没有文字',
+      '[[scenario:text-then-tools]] {"text":[],"calls":[{"arguments":{}}]}',
+    ],
+    ['raw-stream 没有分片', '[[scenario:raw-stream]] {}'],
+    ['raw-stream 的行结束符不对', '[[scenario:raw-stream]] {"frames":[],"eol":"x"}'],
+  ])('参数不合法时返回 400：%s', async (_name, text) => {
+    const response = await post({ stream: true, messages: [user(text)] });
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as ErrorBody).error.code).toBe('invalid_request');
+  });
+
   it('非流式请求返回完整的 chat.completion', async () => {
-    const response = await post({ messages: [user('[[scenario:parallel-tools]]')] });
+    const response = await post({ messages: [user('[[scenario:parallel-tools]]')], tools });
     const body = (await response.json()) as Completion;
     expect(body.object).toBe('chat.completion');
     expect(body.choices[0]?.finish_reason).toBe('tool_calls');
@@ -740,9 +860,13 @@ describe('测试辅助接口：请求记录', () => {
       stream_options: { include_usage: true },
     });
     const response = await fetch(`${server.url}/_mock/requests?contains=record-7`);
-    const { requests } = (await response.json()) as { requests: { stream_options?: unknown }[] };
+    const { requests, authorizations } = (await response.json()) as {
+      requests: { stream_options?: unknown }[];
+      authorizations: (string | null)[];
+    };
     expect(requests).toHaveLength(1);
     expect(requests[0]?.stream_options).toEqual({ include_usage: true });
+    expect(authorizations).toEqual(['Bearer anything']);
   });
 
   it('请求体发完后调用方立即断开的请求，不会一直算作进行中', async () => {

@@ -2,10 +2,11 @@
 lesson: '10.3'
 language: go
 goals:
-  - 说清错误包装如何保留底层原因
-  - 写出能被 errors.Is 和 errors.As 识别的错误
-  - 判断何时应该恢复 panic，何时应该继续返回错误
-  - 写出带上下文但不丢失原因的分层错误
+  - 用 `%w` 逐层补充说明，说清它和 `%v` 对调用方有什么差别
+  - 判断 `errors.Is`、`errors.As` 会不会匹配，写出能被它们认出来的错误类型
+  - 判断底层的错误该包进去，还是换成自己的错误，再在最外层统一换成状态码
+  - 用 `defer` 和具名返回值清理资源，不丢掉关闭时的错误
+  - 说清哪些情况该 panic，`recover` 写在哪里才有效、什么时候接不住
 prerequisites:
   - '10.1'
   - '10.2'
@@ -13,92 +14,813 @@ prerequisites:
 
 ## 为什么需要
 
-服务端需要把错误交给不同层处理。存储层知道找不到用户，HTTP 层决定返回什么状态，日志层需要保留具体原因。直接拼接字符串会丢掉错误的身份，调用方也无法用 `errors.Is` 或 `errors.As` 做判断。
+Agent 的笔记工具收到几个请求。参数写错了、笔记不存在、文件坏了，用户看到的应该不一样；排查问题的人还要能从日志里看出到底是哪里坏了：
+
+```bash
+cd lessons/stage-10/10-3-error-handling/solution
+go run ./cmd/demo
+```
+
+```text title="运行输出（第 ② 段）"
+② 读取
+GET /notes/n1?limit=10 → 200 差旅报销标准
+GET /notes/n1?limit=很多 → 400 
+  日志： 检查参数：limit：参数不合法："很多"，要写 1 到 100 的整数
+GET /notes/n9?limit=10 → 404 
+  日志： 读取笔记 "n9"：笔记不存在
+GET /notes/bad?limit=10 → 500 
+  日志： 笔记 "bad" 的内容坏了：unexpected end of JSON input
+```
+
+用 JavaScript 写，底层 `throw` 一个带 `code` 的错误，最外层一个 `catch` 统一处理，[2.8](../../stage-2/2-8-validation-errors/) 就是这样做的。Go 没有 `throw` 和 `catch`，错误是普通的返回值，要自己一层层交出去。于是有几个问题要想清楚：
+
+- 每一层都加一句说明之后，最外层怎么还认得出最初是哪种错误？
+- 底层的错误要不要原样交给调用方？
+- 文件写完了，关闭时才报错，这个错误谁来收？
+- 工具里数组越界，怎样不让整个服务跟着退出？
+
+这一节逐个回答，再写出上面这套代码。10.6 的 HTTP 服务会用同样的办法决定状态码，10.8 的任务执行器会用同样的办法接住任务里的崩溃。
 
 ## 原理
 
-Go 的 `%w` 包装会把底层错误放进错误链。`errors.Is` 沿链查找同一个 sentinel，`errors.As` 沿链提取指定类型。错误消息负责给人读，错误身份负责给程序判断。
+例子都在 `examples/` 目录，从上面的 `solution` 进去：
 
-<Figure name="stage-10/10-3-error-handling/error-flow" caption="图 1　错误从底层原因经过包装，最后由调用方作出决策" alt="底层错误经过 fmt.Errorf 包装，再由 errors.Is 或 errors.As 识别，最后交给调用方决定处理方式。" />
+```bash
+cd ../examples
+```
 
-`panic` 用来表示程序无法继续维持约定的状态。业务输入错误应该返回 `error`。边界层可以用 `recover` 把已知回调 panic 转成错误，但不要在每个函数里无条件吞掉 panic。
+### 错误是一个值，要自己往外交
+
+同样三步：把文字变成人数，算出每人多少钱，拼成一句话。先看 JavaScript：
+
+```js file="../../../../lessons/stage-10/10-3-error-handling/examples/values.mjs" region="report"
+```
+
+再看 Go：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/values/main.go" region="report"
+```
+
+```text title="go run ./values 的输出"
+"4" → "每人 300 元"，错误 <nil>
+"0" → ""，错误 人数不能是 0
+"四" → ""，错误 strconv.Atoi: parsing "四": invalid syntax
+```
+
+JavaScript 的 `report` 里看不出哪一步会失败，任何一行都可能直接跳到远处的 `catch`。Go 的每个 `if err != nil` 都是一个写在明面上的出口，代码长一些，但读到哪里会提前返回一目了然。
+
+`error` 是标准库里的一个接口，只有一个方法：
+
+```text title="builtin 包里的定义"
+type error interface {
+	Error() string
+}
+```
+
+任何类型只要有 `Error() string`，就能当错误返回。它不是特殊的语法，所以可以存进变量、放进切片、当参数传，和字符串没有两样。10.2 讲过接口值有类型和数据两格，装着空指针的 `error` 不等于 `nil`，自定义错误时同样要记得[直接 `return nil`](../10-2-structs-interfaces/)。
+
+和学过的几门语言放在一起看：
+
+| | 怎样往外交 | 签名里看得出什么 | 自带调用栈吗 |
+| --- | --- | --- | --- |
+| JS、Python 的异常 | 自动往外抛 | 看不出 | 带 |
+| Java 的受检异常 | 自动往外抛，编译器要求处理或声明 | 会抛哪些类型 | 带 |
+| Rust 的 `Result` | 写 `?`，顺便用 `From` 转换类型 | 错误的具体类型 | 不带 |
+| Go 的 `error` | 手写 `if err != nil` | 只知道会失败 | 不带 |
+
+最后一行有两处要自己补上。签名里只写 `error`，看不出有哪几种，所以要在函数的注释里写明，比如「没有时返回 ErrNotFound」。没有调用栈，就靠每一层加一句说明，下一小节讲。
+
+### 包装：每层只补自己知道的
+
+存储层知道是哪条笔记，业务层知道当时在做什么。每层用 `fmt.Errorf` 补一句，最里面的原因用 `%w` 放进去：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/wrap/main.go" region="layers"
+```
+
+`ErrNotFound` 这种包级变量叫**哨兵错误**，它本身就代表一种情况，给调用方拿来比较。约定名字以 `Err` 开头。
+
+包完之后，外面的错误里存着里面那个，可以用 `errors.Unwrap` 一层层拆开：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/wrap/main.go" region="unwrap"
+```
+
+```text title="go run ./wrap 的输出（①）"
+① 一层层拆开
+*fmt.wrapError     生成摘要：读取笔记 "n9"：笔记不存在
+*fmt.wrapError     读取笔记 "n9"：笔记不存在
+*errors.errorString 笔记不存在
+```
+
+最外层的消息从左到右读，就是「在做什么 → 哪一步 → 为什么」，作用相当于一份简短的调用栈。写的时候只补这一层知道的信息，不用加「失败」「出错」，拼起来才不啰嗦。
+
+`%w` 换成 `%v`，打印出来一个字都不差：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/wrap/main.go" region="verbs"
+```
+
+```text title="go run ./wrap 的输出（②）"
+② 两种动词
+生成摘要：笔记不存在 | 生成摘要：笔记不存在
+wrapped == ErrNotFound： false
+errors.Is(wrapped)： true
+errors.Is(formatted)： false
+```
+
+`%v` 只把文字抄了过来，原来的错误丢了。`%w` 还留着它，`errors.Is` 就能找到。包过之后已经是另一个值，所以直接用 `==` 比较也不成立，判断一律用 `errors.Is`。
+
+这和 JavaScript 的 `new Error('…', { cause })`、[Python 的 `raise … from`](../../stage-3/3-7-exceptions-logging/)、Rust 错误的 `source()` 是同一件事。差别在消息：`cause` 不会自动拼进 `message`，`%w` 会把里面的文字写在它所在的位置。
+
+### errors.Is：从外往里，逐个比较
+
+`errors.Is(err, target)` 从 `err` 开始，每一层先用 `==` 和 `target` 比；这一层有 `Is` 方法的话，再问它一次；都不是，就 `Unwrap` 到下一层。
+
+`==` 比的是不是同一个值，不看文字：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/matching/main.go" region="identity"
+```
+
+```text title="go run ./matching 的输出（①）"
+① 文字相同，不是同一个
+true false
+```
+
+`errors.New` 返回的是指针，每次调用都是新的一个。所以哨兵错误要声明成包级变量，大家用同一个；在函数里现写一个 `errors.New("笔记不存在")` 返回，调用方永远匹配不上。
+
+`Is` 方法用来处理「不是同一个值，但算同一种情况」。标准库里就有。打开一个不存在的文件，错误链里根本没有 `fs.ErrNotExist`：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/matching/main.go" region="errno"
+```
+
+```text title="go run ./matching 的输出（②，Windows 上文字不同）"
+② 标准库的 Is 方法
+*fs.PathError    open 没有这个文件: no such file or directory
+syscall.Errno    no such file or directory
+errors.Is(err, fs.ErrNotExist)： true
+最里层 == fs.ErrNotExist： false
+```
+
+最里层是操作系统给的错误码 `syscall.Errno`。它的 `Is` 方法知道，`ENOENT` 就是「文件不存在」。于是你的代码只写 `fs.ErrNotExist`，在各个系统上都对。
+
+自己的错误类型也可以这样做。模型接口返回 429 或 5xx 时可以重试，返回 400 时重试也没用：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/matching/main.go" region="is-method"
+```
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/matching/main.go" region="use-is"
+```
+
+```text title="go run ./matching 的输出（③）"
+③ 自己写 Is 方法
+true
+false
+```
+
+调用方只问「能不能重试」，不用知道有哪些状态码。`Is` 方法里只比较自己和 `target`，不要再去拆里面的错误，往里走是 `errors.Is` 的事。
+
+### errors.As：取出具体类型，读它的字段
+
+哨兵错误只能回答「是不是」。要知道是哪个字段、哪个状态码，就定义一个结构体，再用 `errors.As` 取出来：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/as/main.go" region="types"
+```
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/as/main.go" region="use"
+```
+
+它像 `catch` 里的 `error instanceof FieldError`，但会沿着错误链往里找，找到第一个类型对得上的，就存进你给的变量。变量的类型决定找什么，所以要先声明 `var p *ByPointer`，再把**它的地址** `&p` 传进去。
+
+忘了写 `&`，编译器不会报错，因为参数的类型是 `any`，传什么都行：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/broken/aspanic.go" region="code"
+```
+
+```bash
+go build broken/aspanic.go
+go test broken/aspanic.go broken/aspanic_test.go
+go test -vet=off broken/aspanic.go broken/aspanic_test.go
+```
+
+第一条什么都不打印，编译通过了。第二条没有执行到测试：
+
+```text title="go test 的输出"
+# command-line-arguments
+# [command-line-arguments]
+broken/aspanic.go:14:5: second argument to errors.As must be a non-nil pointer to either a type that implements error, or to any interface type
+FAIL	command-line-arguments [build failed]
+FAIL
+```
+
+`go test` 会先做 `go vet` 里几项很少误报的检查，查出问题就不往下走，也写成 `build failed`。所以看到这几个字，`go build` 却没有报错时，去运行 `go vet ./...`。第三条关掉了检查，运行时才 panic：
+
+```text title="加上 -vet=off 的输出（节选）"
+--- FAIL: TestFieldOf (0.00s)
+panic: errors: target must be a non-nil pointer [recovered, repanicked]
+```
+
+`go build` 和 `go run` 都不做这项检查，只靠它们，要等用户走到这一行才会发现。
+
+另一个错误更隐蔽。`T` 和 `*T` 是两种类型，返回的是指针，就只能用指针去取：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/as/main.go" region="mismatch"
+```
+
+```text title="go run ./as 的输出"
+取出来了： limit
+要 ByValue： false
+要 *ByValue： true
+```
+
+`ByValue` 的 `Error` 是值接收者，按 10.2 的规则，值和指针都满足 `error`，所以两种写法都能编译，只是悄悄地取不出来。避开它只要一条约定：**自定义错误类型一律用指针接收者，返回 `&T{…}`，取的时候用 `*T`**。这样返回值写成 `T{…}` 会直接编译不过。
+
+Go 1.26 起多了 `errors.AsType[*FieldError](err)`，返回错误和 `ok` 两个值，不用先声明变量。本课的 `go.mod` 要兼容 Go 1.23，用的还是 `errors.As`。
+
+自定义类型里装着别的错误时，要写 `Unwrap() error` 把它交出来，否则链到这里就断了。练习里的 `FieldError` 就要写这个方法。
+
+### 一次有好几个错误
+
+表单校验要把所有问题一起告诉用户；写文件失败，关闭又失败，也是两个错误。`errors.Join` 把它们合成一个：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/join/main.go" region="join"
+```
+
+```text title="go run ./join 的输出（前半段）"
+标题不能为空
+标签最多 5 个
+两个都认得： true true
+全是 nil： true
+errors.Unwrap： <nil>
+```
+
+它会跳过 `nil`，全是 `nil` 时返回 `nil`，所以可以直接写 `return errors.Join(errs...)`，不用先判断。消息是每个错误一行。
+
+合并之后，一条链变成了一棵树。`errors.Is` 和 `errors.As` 会走遍每个分支，只有 `errors.Unwrap` 不认识它，返回 `nil`：它只拆单个的包装。所以不要自己写循环 `Unwrap` 去判断，用 `errors.Is`。
+
+<Figure
+  name="stage-10/10-3-error-handling/error-tree"
+  alt="上半部分是一条链：最外层 *fmt.wrapError「检查参数」，Unwrap 得到 *FieldError，Field 是 limit，再 Unwrap 得到 *fmt.wrapError「参数不合法：很多」，最里层是 ErrInvalid。errors.As(err, &field) 停在 *FieldError，errors.Is(err, ErrInvalid) 停在最里层。下半部分是一棵树：errors.Join 的结果分成两枝，左边是写入笔记，里面是写到一半断开了；右边是关闭笔记，里面是磁盘空间不足。"
+  caption="图 1　练习里的两个错误：Is 和 As 从最外层开始，一层层往里找"
+/>
+
+想把两个错误写进同一句话，`fmt.Errorf` 可以用多个 `%w`（从 Go 1.20 开始）：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/join/main.go" region="multi"
+```
+
+```text title="go run ./join 的输出（后半段）"
+保存失败：标题不能为空；清理也失败：标签最多 5 个
+两个都认得： true true
+```
+
+[Python 的 `ExceptionGroup`](../../stage-3/3-7-exceptions-logging/) 也是装多个错误，但普通的 `except ValueError` 接不住里面的，要写 `except*`。Go 不用换写法，`errors.Is` 对单个和多个一样用。
+
+### 包不包进去，是在决定接口
+
+`%w` 让调用方能认出里面的错误。能认出，就会有人依赖它。下面两种存储，前一种把文件系统的错误也交了出去：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/boundary/main.go" region="stores"
+```
+
+调用方发现 `fs.ErrNotExist` 好用，就这样写了。后来存储换成内存，代码一行没改：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/boundary/main.go" region="caller"
+```
+
+```text title="go run ./boundary 的输出"
+404 没有这条笔记
+500 服务出故障了： 读取笔记 "n9"：笔记不存在
+```
+
+编译没有报错，但 404 变成了 500。存储里用的是文件还是数据库，本来是内部的事，`%w` 把它变成了对外的约定。所以每次写 `%w` 之前，先问一句：**以后换了实现，这个错误我还能保证给出来吗？**
+
+| 情况 | 怎么写 |
+| --- | --- |
+| 自己定义的 `ErrNotFound`、`*FieldError` | `%w`，这就是给调用方判断用的 |
+| 底层的「不存在」，调用方需要知道 | 换成自己的 `ErrNotFound` |
+| 底层的其他故障，调用方分不分都一样处理 | `%v`，原因留在文字里，供日志查看 |
+| 错误来自调用方自己传进来的东西，比如他给的文件 | `%w`，那本来就是他的错误 |
+| 同一个包内部的几层之间 | `%w`，改起来只影响自己 |
+
+还有一条规矩：**一个错误只处理一次**。处理就是记日志、换成状态码、重试或者改用默认值；不处理就补一句说明往外交。每一层都既记日志又返回，同一次失败会在日志里出现好几遍，看起来像出了好几个问题。最合适的地方是最外层，它才知道该给用户看什么。
+
+### defer：离开函数时一定执行
+
+10.2 用 `defer mu.Unlock()` 释放锁，这里把规则讲全。
+
+第一条，后登记的先执行：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/defers/main.go" region="order"
+```
+
+```text title="go run ./defers 的输出（①）"
+① 执行顺序
+函数体
+后登记的，先执行
+先登记的，最后执行
+```
+
+顺序反过来，正好符合资源的依赖：先打开文件、再在上面建缓冲，离开时先刷新缓冲、再关文件。
+
+第二条，参数在登记的那一刻就算好了：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/defers/main.go" region="arguments"
+```
+
+```text title="go run ./defers 的输出（②）"
+② 参数什么时候算
+写在函数里： 2
+直接传参： 1
+```
+
+`defer fmt.Println("直接传参：", count)` 登记时 `count` 是 1，之后怎么改都没用。想用离开时的值，就包进一个函数里，等它执行时再读。
+
+第三条，defer 能改具名返回值：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/defers/main.go" region="returns"
+```
+
+```text title="go run ./defers 的输出（③）"
+③ 改返回值
+没有名字的返回值： 原来的
+具名返回值： defer 改过的
+```
+
+`return "原来的"` 分两步：先把值放进返回值的位置，再执行 defer，最后才真正离开。返回值有名字，defer 就能改到那个位置；没有名字，`result` 只是个局部变量，值已经复制走了。下面两个小节都靠这条规则。`defer` 里不要写会改返回值的花样，它只适合一种用途：补上或合并错误。
+
+最后一处和 `finally` 不同：defer 属于**函数**，不属于花括号。写在循环里，要等整个函数结束才执行：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/defers/main.go" region="loop"
+```
+
+```text title="go run ./defers 的输出（④）"
+④ 循环里的 defer
+打开 a.json
+打开 b.json
+循环结束
+关闭 b.json
+关闭 a.json
+```
+
+处理一万个文件，就会同时开着一万个。把循环体提成一个函数，每次调用结束就关闭。
+
+### 关闭也会失败
+
+写文件时，`Write` 成功只说明数据交出去了，可能还在缓冲区里。带缓冲的写入器、压缩流、网络磁盘，都可能等到关闭时才真正写下去，也在这时才报错。示例用一个假文件模拟：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/closing/main.go" region="quota"
+```
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/closing/main.go" region="wrong"
+```
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/closing/main.go" region="right"
+```
+
+```text title="go run ./closing 的输出"
+saveWrong： <nil>
+saveRight： 超出配额，没有保存
+saveRight 写得下： <nil>
+```
+
+`saveWrong` 说成功了，数据却没有存下来。`defer file.Close()` 的返回值没有地方去，编译器和 `go vet` 都不提醒。`saveRight` 用具名返回值把它合并进来，写入和关闭都失败时，两个都留着。
+
+Java 的 try-with-resources 会自动做这件事：关闭时的异常附在主异常的 suppressed 列表里，只有关闭失败时直接抛出它。Go 要自己写这一行。
+
+只读的文件不会有「没写下去」的问题，`defer file.Close()` 就够了。
+
+### panic：留给程序自己写错的时候
+
+下标越界、解引用空指针、往 nil map 里写，这些是代码有 bug，不是外面的情况不好。运行时会 **panic**：立刻停下当前函数，执行它登记过的 defer，再退到调用它的函数，一层层往外，直到最外层，整个进程退出。
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/panics/main.go" region="code"
+```
+
+```text title="go run ./panics 的输出（节选）"
+first 的 defer
+main 的 defer
+panic: runtime error: index out of range [0] with length 0
+
+goroutine 1 [running]:
+main.first({0x348a716f8e60?, 0x348a7165a1e0?, 0x348a716f8e98?})
+	…/examples/panics/main.go:14 +0x8c
+main.main()
+	…/examples/panics/main.go:8 +0x64
+exit status 2
+```
+
+过程和没人接住的异常一样，也带调用栈。但 Go 不拿它当异常用，别人调用你的函数时，不会想到要防备 panic。区分的办法是看**谁能处理**：
+
+| 情况 | 用什么 |
+| --- | --- |
+| 用户写错参数、文件不存在、网络断开、模型返回 500 | 返回 `error`，运行时一定会遇到 |
+| 走到了绝不该走到的分支，继续跑会写坏数据 | `panic` |
+| 程序启动时就必须成功的，比如写死的正则 | `regexp.MustCompile`，名字里的 `Must` 表示失败就 panic |
+
+Java 的 `RuntimeException` 也表示程序写错了，但 Spring 这类框架常拿它传业务错误，靠全局处理器换成状态码。Go 里没有这种习惯。Rust 的 `panic!` 更接近 Go 的用法。
+
+### recover：只在三个条件都满足时接得住
+
+`recover` 让往外退的 panic 停下来，返回 panic 时给的值。写法是固定的：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/recovering/main.go" region="direct"
+```
+
+```text title="go run ./recovering 的输出（①、②）"
+① defer 的函数里直接调用： 接住了：出事了
+② 没有 panic 时调用： <nil>
+```
+
+接住之后，执行不会回到 panic 的那一行，而是从 `direct` 正常返回，返回值就是具名返回值当时的内容。所以 `recover` 几乎总是和具名返回值一起出现：不改返回值，调用方拿到的是零值和 `nil`，会以为成功了。
+
+三个条件缺一个都不行。
+
+**一、写在 defer 的函数里。** 没有 panic 时，或者不在 defer 里调用，它只返回 `nil`。
+
+**二、由那个函数直接调用。** 隔了一层就接不住：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/recovering/main.go" region="nested"
+```
+
+```text title="go run ./recovering 的输出（③，节选）"
+③ 隔了一层：
+main 的 defer 执行了，但 panic 还在往外走
+panic: 出事了
+```
+
+想把处理逻辑抽成函数，就写成 `defer handle()`，让 `handle` 自己成为被 defer 的那个函数。
+
+**三、在同一个 goroutine 里。** goroutine 是用 `go` 启动的一条单独的执行线，下一节细讲。它有自己的调用栈，和启动它的函数不相通：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/crash/main.go" region="code"
+```
+
+```text title="go run ./crash 的输出（节选）"
+panic: 后台任务出错
+
+goroutine 18 [running]:
+main.main.func2()
+	…/examples/crash/main.go:13 +0x2c
+created by main.main in goroutine 1
+	…/examples/crash/main.go:12 +0x40
+exit status 2
+```
+
+`main` 里的 `recover` 没有执行，「main 正常结束」也没有打印。**任何一个 goroutine 的 panic 没人接，整个进程都会退出**，正在处理的其他请求跟着全断。这和 Node 默认情况下没人处理的 Promise 拒绝会结束进程有点像。Java 不同：线程池里一个线程抛了异常，进程还在。
+
+<Figure
+  name="stage-10/10-3-error-handling/panic-unwind"
+  alt="左右两个 goroutine。左边从下往上：tool() 里 found[0] 越界，panic；往外退到 RunTool，它的 defer 里有 recover，接住后返回 ErrPanic；main 拿到 err，继续执行。右边从下往上：go func 里 panic，往外退，已经是最外层，没有人能接，整个进程退出，退出码 2。"
+  caption="图 2　panic 沿着自己的调用栈往外退：左边在 RunTool 停下，右边直接到顶"
+/>
+
+标准库的 HTTP 服务会替每个请求接住 panic：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/webpanic/main.go" region="code"
+```
+
+```text title="go run ./webpanic 的输出（节选，省略了调用栈）"
+http: panic serving 127.0.0.1:49598: assignment to entry in nil map
+/bad 失败：连接被断开
+/ok 200 正常响应 <nil>
+```
+
+出错的那个请求连接被断开，别的请求不受影响。但处理函数里再用 `go` 启动的 goroutine 不归它管，那里 panic 照样让服务退出。
+
+那么 `recover` 该写在哪？写在**运行别人代码的边界上**：HTTP 服务运行处理函数，任务执行器运行任务，Agent 运行工具。边界里面的代码照常让它 panic。每个函数都 `recover`，bug 会被藏起来，程序带着写了一半的数据继续跑。
+
+有两种退出连边界也接不住。10.2 见过的 `fatal error: concurrent map writes` 不是 panic；`os.Exit` 直接结束进程，defer 都不执行，`log.Fatal` 内部就调用了它。所以本课的 `cmd/demo` 把真正的工作放进 `run() error`，`main` 里只留一句 `log.Fatal`，临时目录才来得及清理。
 
 ## 动手写
 
-先在仓库根目录创建练习目录。
+回到仓库根目录，把起始代码复制到 `workspace/10.3`：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 10.3" />
+
+每个文件是一层，一步写一个：
+
+| 文件 | 内容 |
+| --- | --- |
+| `errors.go` | 三个哨兵错误和 `Note`，已经写好，不用改 |
+| `params.go` | 第 1 步：`FieldError` 和 `ParseLimit` |
+| `storage.go` | 第 2 步：读取和保存 |
+| `status.go` | 第 3 步：错误换成状态码 |
+| `tool.go` | 第 4 步：接住工具的 panic |
+| `notes_test.go` | 你自己的测试，随便改 |
+| `cmd/demo/main.go` | 把几层接起来，不用改 |
+
+`errors.go` 里是对外的约定：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/starter/errors.go" lines="4-14"
+```
+
+### 第 1 步：带字段名的参数错误
+
+先写测试。起始代码带了一条「正常的数字能解析」，在 `notes_test.go` 末尾再加一条：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step1/notes_test.go" region="test-field"
+```
+
+它用到 `errors`，把测试文件的导入换成：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step1/notes_test.go" lines="3-6"
+```
 
 ```bash
-pnpm lesson start 10.3
+cd workspace/10.3
+go test
 ```
 
-修改 `workspace/10.3/errors.go`。每一步改完后，在仓库根目录运行 `pnpm lesson test 10.3`，确认通过条数。
-
-### 第 1 步　保留 sentinel 和上下文
-
-`FindUser` 找不到用户时返回 `ErrNotFound`，空 id 返回 `ErrInvalid`。用 `%w` 加上用户 id 上下文，调用方才能继续使用 `errors.Is`。
-
-```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step1/errors.go" lines="1-43"
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestParseLimit (0.00s)
+    notes_test.go:14: ParseLimit("20") = 0, <nil>，期望 20, nil
+--- FAIL: TestParseLimitReportsField (0.00s)
+    notes_test.go:22: 返回的是 <nil>，期望 *FieldError
 ```
 
-完成后应通过 3 / 6 条。
+再写实现。在 `params.go` 的 `package notes` 下面加上导入：
 
-### 第 2 步　定义可提取的验证错误
-
-`ValidationError` 保存字段名和底层原因。实现 `Error` 和 `Unwrap`，让 `errors.As` 能取出字段，让 `errors.Is` 仍然能识别 `ErrInvalid`。
-
-```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step2/errors.go" lines="1-43"
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step1/params.go" lines="3-6"
 ```
 
-完成后应通过 5 / 6 条。
+替换 `FieldError` 和它的两个方法：
 
-### 第 3 步　只在边界恢复 panic
-
-`SafeCall` 用具名返回值配合 `defer` 和 `recover`，把回调 panic 转成 `ErrPanic`。普通错误直接返回，不能把它替换成新的错误。
-
-```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step3/errors.go" lines="1-47"
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step1/params.go" region="field-error"
 ```
 
-完成后应通过 6 / 6 条。
+再替换 `ParseLimit`：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step1/params.go" region="parse-limit"
+```
+
+- `FieldError` 管「哪个字段」，`ErrInvalid` 管「哪一类」。前端想把提示显示在对应的输入框旁边，用 `errors.As` 取 `Field`；只想知道是不是参数问题，用 `errors.Is`。
+- `Unwrap` 交出 `Err`，再往里是 `fmt.Errorf` 包着的 `ErrInvalid`，这条链就是图 1 的上半部分。
+- `strconv.Atoi` 的错误没有包进去。它说的是 `strconv.Atoi: parsing "很多": invalid syntax`，对用户没有帮助，用了哪个函数解析也是内部的事。换成自己的话，带上原文就够了。
+- 不要省略原文 `raw`。日志里只有「参数不合法」，没人知道用户到底写了什么。
+
+`go test` 通过后，回到仓库根目录运行 `pnpm lesson test 10.3`，9 条要求中应满足 2 条。
+
+### 第 2 步：读取和保存
+
+`FileStore` 里的 `fs.FS` 是标准库的接口，只有一个方法 `Open`，表示「能按路径打开文件的东西」。真实的目录用 `os.DirFS("路径")`，测试时用内存里的 `fstest.MapFS`，不用在磁盘上造文件。它不认带 `..` 的路径，用户传来的 ID 写成 `../secret` 也读不到目录外面。
+
+先加两条测试。`fakeFile` 不到十行，写入和关闭返回什么由测试说了算：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step2/notes_test.go" region="test-get"
+```
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step2/notes_test.go" region="test-save"
+```
+
+测试文件的导入现在是四个：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step2/notes_test.go" lines="3-8"
+```
+
+```text title="在 workspace/10.3 运行 go test 的输出（节选，行号以你的文件为准）"
+--- FAIL: TestGetTellsMissingFromBroken (0.00s)
+    notes_test.go:37: 读 n1 得到 {ID: Title:}, <nil>
+    notes_test.go:40: 读 n9 的错误是 <nil>，应当只认得出 ErrNotFound
+    notes_test.go:43: 读 bad 的错误是 <nil>，它在，只是内容坏了
+--- FAIL: TestSaveNoteReportsBothErrors (0.00s)
+    notes_test.go:60: 错误是 <nil>，应当两个都在
+    notes_test.go:63: 写入失败之后没有关闭文件
+```
+
+`storage.go` 的导入换成：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step2/storage.go" lines="3-9"
+```
+
+替换 `Get`：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step2/storage.go" region="get"
+```
+
+- 「不存在」换成自己的 `ErrNotFound`，用 `%w`。以后存储换成数据库，调用方一行都不用改。
+- 其他故障用 `%v`。没有权限、磁盘坏了、内容只有半截，对调用方都是「服务出问题了」，只把原因留在消息里给日志看。
+- 两个判断的顺序不能反。先写 `if err != nil`，后面的「不存在」就永远走不到了。
+- 最容易偷懒的写法是「读不到就返回 `ErrNotFound`」。那样磁盘坏了，所有用户都会看到「笔记不存在」，监控上却一个 500 都没有。
+
+再替换 `SaveNote`。参数 `io.WriteCloser` 是能写、能关闭的东西，`os.Create` 返回的文件就是：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step2/storage.go" region="save"
+```
+
+- `err` 是具名返回值。`return fmt.Errorf(…)` 先把写入的错误放进去，defer 再把关闭的错误合并上来。
+- `errors.Join(err, …)` 在写入成功时 `err` 是 `nil`，自动跳过，不用分情况。
+- 这里用的是 `%w`，和 `Get` 不同：文件是调用方打开后传进来的，出的错误也是他认识的。
+- 写入失败也要关闭，所以关闭写在 defer 里，不写在函数末尾。
+
+测试通过后，判题应满足 6 条。
+
+### 第 3 步：在最外层换成状态码
+
+先加测试，把前两步真的返回的错误喂进来：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step3/notes_test.go" region="test-status"
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestStatusFor (0.00s)
+    notes_test.go:72: 笔记不存在时状态码是 0，期望 404
+    notes_test.go:75: 参数不合法时状态码是 0，期望 400
+    notes_test.go:78: 只是文字相同的错误，状态码是 0，期望 500
+```
+
+`status.go` 的导入：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step3/status.go" lines="3-6"
+```
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/examples/steps/step3/status.go" region="status"
+```
+
+- `switch` 后面不写值，就按顺序找第一个成立的条件，代替一串 `else if`。
+- 只看错误的种类，不看文字。`strings.Contains(err.Error(), "不存在")` 眼下也能用，哪天有人改了提示语，状态码就跟着错了。
+- 不认识的一律 500，不要猜。
+
+`cmd/demo/main.go` 里的 `show` 就是最外层，错误只在这里处理一次：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/starter/cmd/demo/main.go" region="show"
+```
+
+它没有把 `err.Error()` 显示给用户，只写进日志。底层的消息里可能有文件路径、SQL、内部地址，不该让外面看到。
+
+测试通过后，判题应满足 7 条。
+
+### 第 4 步：接住工具的 panic
+
+最后一条测试，工具在空的切片里取第一个：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/solution/notes_test.go" region="test-tool"
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestRunToolSurvivesPanic (0.00s)
+    notes_test.go:88: 错误是 <nil>，期望 ErrPanic
+```
+
+`tool.go` 的导入：
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/solution/tool.go" lines="3-7"
+```
+
+```go file="../../../../lessons/stage-10/10-3-error-handling/solution/tool.go" region="run-tool"
+```
+
+- `return tool()` 正常返回时，`result` 和 `err` 是工具给的，defer 里 `recover()` 得到 `nil`，什么都不改。工具返回的普通错误原样交出去，它不是 panic。
+- panic 时 `return` 没有执行完，`result` 是空字符串，`err` 还是 `nil`，必须在 defer 里给它赋值。
+- `debug.Stack()` 是当前的调用栈，panic 发生的那一行就在里面，要趁还没离开这个 defer 时取。前面说一个错误只处理一次，这里既记日志又返回是例外：调用栈一离开就没有了，而返回的消息不该塞进几十行文字。
+- 工具自己又启动了 goroutine 时，那里面的 panic 仍然接不住。
+
+测试通过后，判题应满足全部 9 条。在练习目录运行 `go run ./cmd/demo`，第 ③ 段会先打印一份调用栈，然后程序照常往下走：
+
+```text title="运行输出（第 ③ 段，节选）"
+③ 运行工具
+  "找到 3 条"，错误 <nil>
+工具 取第一条 panic：runtime error: index out of range [0] with length 0
+goroutine 1 [running]:
+…
+  ""，错误 工具 取第一条：工具崩溃了：runtime error: index out of range [0] with length 0
+  进程还在运行
+```
+
+最后运行 `go vet ./...`，它检查的项目比 `go test` 自带的多，没有输出就是没有问题。
 
 ## 常见错误
 
-- 用 `fmt.Errorf("找不到：%v", err)` 拼接错误。这样会丢失错误链，`errors.Is` 无法识别原因。
-- 只比较错误文本。文本是给人看的，错误身份才是程序契约。
-- `ValidationError.Unwrap` 返回 `nil`。调用方拿不到底层 sentinel。
-- 在每个函数里 `recover`。这会掩盖真正的程序错误，调试时只剩一个空错误。
-- `recover` 后返回 `nil`。调用方会误以为操作成功。
+<Callout type="warning" title="日志里明明写着「笔记不存在」，errors.Is 却是 false">
+  中间某一层用 `%v` 拼了错误，文字还在，原来的错误丢了。需要让调用方判断的错误，每一层都要用 `%w`。另一个原因是现场又 `errors.New` 了一个文字相同的错误，那是另一个值。
+</Callout>
+
+<Callout type="warning" title="返回的就是 FieldError，errors.As 却取不出来">
+  返回的是 `FieldError{…}`，取的时候用的是 `*FieldError`，两种类型对不上。方法用了值接收者时，编译器不会报错。统一用指针接收者，返回 `&FieldError{…}`。
+</Callout>
+
+<Callout type="warning" title="磁盘出了故障，用户看到的却是 404">
+  `Get` 里只写了 `if err != nil`，任何失败都返回 `ErrNotFound`。先用 `errors.Is(err, fs.ErrNotExist)` 单独挑出「不存在」，其余的当作故障返回。
+</Callout>
+
+<Callout type="warning" title="提示保存成功，打开文件却是空的">
+  写了 `defer file.Close()`，关闭时的错误没人看。写入的文件要用具名返回值，在 defer 里把关闭的错误合并进 `err`。
+</Callout>
+
+<Callout type="warning" title="工具崩溃了，调用方拿到的 err 是 nil">
+  defer 里调用了 `recover()`，但没有给具名返回值赋值。panic 停住了，函数带着零值和 `nil` 正常返回，调用方以为成功了。接住之后一定要给 `err` 赋值。
+</Callout>
+
+<Callout type="warning" title="日志只有一句「工具崩溃了」，不知道为什么">
+  `recover()` 的返回值就是 panic 的内容，没有把它写进错误，也没有记下 `debug.Stack()`。接住 panic 却丢掉原因，比让程序崩溃更难排查。
+</Callout>
+
+<Callout type="warning" title="写了 recover，进程还是退出了">
+  `recover` 不是由 defer 的那个函数直接调用的，中间隔了一层；或者 panic 发生在另一个 goroutine 里。前一种改成 `defer handle()`，后一种要在那个 goroutine 自己的函数里写 defer。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="为什么找不到用户时要用 %w 包装 ErrNotFound？" options={['让 errors.Is 仍能识别底层原因','让错误自动重试并自动记录重试次数','让 panic 变成 nil','让 Go 编译器忽略错误']} answer={1} explanation="%w 会保留错误链，errors.Is 才能识别 ErrNotFound。" />
-<Quiz type="single" question="errors.As 最适合完成哪项工作？" options={['按错误文本排序','提取链中的指定错误类型','把错误转换成字符串','恢复任意 goroutine']} answer={2} explanation="errors.As 用于沿错误链提取指定类型，例如 ValidationError。" />
-<Quiz type="single" question="业务输入无效时通常应该怎样处理？" options={['返回 error','立刻 os.Exit','无条件 panic','吞掉错误继续执行']} answer={1} explanation="业务输入是可预期失败，应该返回 error 让上层决定响应。" />
-<Quiz type="single" question="recover 应放在哪里？" options={['每个小函数开头和所有调用入口','所有 getter 里','明确的边界层或回调适配层','每个循环内部']} answer={3} explanation="边界层知道如何把 panic 转成错误，普通业务函数应保留失败信息。" />
-<Quiz type="single" question="ValidationError 实现 Unwrap 的作用是什么？" options={['让错误自动打印完整堆栈并上传日志','让结构体变成接口','让 panic 可以重复触发','让 errors.Is 继续看到 ErrInvalid']} answer={4} explanation="Unwrap 返回 Cause 后，错误链仍保留底层 ErrInvalid。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question={'`a := fmt.Errorf("加载：%w", ErrNotFound)`，`b := fmt.Errorf("首页：%v", a)`。哪个判断是 true？'}
+  options={['a == ErrNotFound', 'errors.Is(b, ErrNotFound)', 'errors.Is(a, ErrNotFound)', 'errors.Is(b, a)']}
+  answer={3}
+  explanation="a 用 %w 包着 ErrNotFound，errors.Is 找得到，但 a 是一个新的值，== 不成立。b 用的是 %v，只抄走了文字，a 和 ErrNotFound 都不在它的链里，后面的两个判断都是 false。"
+/>
+
+<Quiz
+  type="single"
+  question="`func (e *RateError) Error() string` 用了指针接收者，函数返回 `&RateError{Wait: 5}`。怎样取出 `Wait`？"
+  options={['`var r *RateError`，`errors.As(err, &r)`', '`var r RateError`，`errors.As(err, &r)`', '`var r *RateError`，`errors.As(err, r)`', '`errors.Is(err, &RateError{})` 之后读 err.Wait']}
+  answer={1}
+  explanation="返回的是 *RateError，变量就要声明成 *RateError，再传它的地址。第二种里 RateError 本身没有实现 error，go vet 会报，运行时 panic。第三种少了 &，传进去的是空指针，也会 panic。第四种比较的是两个不同的指针，结果是 false。"
+/>
+
+<Quiz
+  type="single"
+  question="`GetUser` 用 `sql.ErrNoRows` 判断查无此人，现在写 `return fmt.Errorf(…, err)`。准备过几个月把数据库换成别的服务。动词和错误怎么选？"
+  options={['`%w` 包 sql.ErrNoRows，信息最完整', '`%v` 写 sql.ErrNoRows，文字里看得到', '直接 return err，少一层包装', '`%w` 包自己定义的 ErrUserNotFound']}
+  answer={4}
+  explanation="调用方需要知道「没有这个人」，这应当是你自己能一直保证的约定。包 sql.ErrNoRows 会让调用方依赖数据库驱动，换实现时编译不报错，判断却悄悄失效。用 %v 则调用方完全判断不了，只能去比较文字。"
+/>
+
+<Quiz
+  type="single"
+  question="`func f() (n int) { defer func() { n *= 2 }(); n = 1; return 5 }`。`f()` 返回多少？"
+  options={['2', '10', '5', '1']}
+  answer={2}
+  explanation="return 5 先把 n 设成 5，再执行 defer，n 变成 10，然后才离开。返回值没有名字时 defer 改不到它，才会是 5。算成 2 是以为 defer 在 return 之前执行。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些情况下 `recover` 接不住？"
+  options={['处理函数里用 go 启动的函数越界了，recover 写在处理函数里', 'defer 的函数里又调用了 logPanic()，recover 写在 logPanic 里', '越界发生在被调用的第三层函数里，defer 写在最外面那层', '两个 goroutine 同时写同一个 map，运行时报 fatal error']}
+  answer={[1, 2, 4]}
+  explanation="recover 只管自己 goroutine 的调用栈，并且要由 defer 的函数直接调用。fatal error 不是 panic，谁也接不住。调用了多少层没有关系：panic 会一层层往外退，退到有 recover 的那层就停。"
+/>
+
+<Quiz
+  type="single"
+  question="循环处理 5000 个文件，循环体里打开文件后写 `defer file.Close()`，跑到一半报 `too many open files`。原因是？"
+  options={['defer 要等整个函数返回才执行', 'Close 返回的错误没有处理', 'defer 的参数算早了，关错了文件', '5000 个 defer 超出了数量限制']}
+  answer={1}
+  explanation="defer 跟着函数走，不跟着循环体走，所有文件会一直开到函数结束。把循环体提成一个函数就好。参数在登记时算好，恰恰保证了每个 defer 关的是各自的文件。"
+/>
+
+<Quiz
+  type="single"
+  question="读配置文件的函数在文件不存在时写了 `panic(err)`，它被 HTTP 处理函数调用。最好怎么改？"
+  options={['在读配置的函数里加 recover，返回空配置', '不用改，HTTP 服务会接住 panic', '改成返回 error，由处理函数决定怎么响应', '改成 log.Fatal，日志更清楚']}
+  answer={3}
+  explanation="文件不存在是运行时会遇到的情况，应当返回 error。HTTP 服务确实会接住，但只会断开连接，客户端拿不到状态码。返回空配置会让错误带着零值传下去；log.Fatal 会结束整个服务，影响所有请求。"
+/>
 
 ## 练习
 
-- 找不到用户保留 ErrNotFound
-- 错误消息包含用户 id 上下文
-- errors.As 提取 ValidationError
-- 无效 limit 保留 ErrInvalid
-- SafeCall 把 panic 转成 ErrPanic
-- SafeCall 返回普通错误
+在 `workspace/10.3` 里按「动手写」完成四个文件。判题会检查 9 条要求：
 
-在仓库根目录运行课程判题。
+- ParseLimit 接受 1 到 100 的整数，其他输入返回 ErrInvalid
+- ParseLimit 的错误能取出 *FieldError，消息里有字段名和原文
+- Get 读得到时返回笔记，没有这条笔记时返回 ErrNotFound，消息里有 ID
+- Get 遇到其他故障时不当成 ErrNotFound，消息里有底层原因
+- SaveNote 写完会关闭文件，写入失败时也关闭，并返回写入的错误
+- SaveNote 返回关闭时的错误，写入和关闭都失败时两个都能认出
+- StatusFor 按错误链给出 400、404、500，包了几层都一样
+- RunTool 原样返回工具的结果和错误
+- RunTool 把工具的 panic 变成 ErrPanic，消息里有 panic 的内容
 
-```bash
-pnpm lesson test 10.3
-```
+<Command step={1} title="开始练习" command="pnpm lesson start 10.3" />
 
-如果你给练习加了 Go 测试，可以在 `workspace/10.3/` 目录里单独运行 `go test -json ./...`。
+<Command step={2} title="判题" command="pnpm lesson test 10.3" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 10.3 --mine" />
+
+做完后还有两个选做题，不判题：
+
+1. 用户传来的 ID 是 `../secret`。存储用 `NewFileStore(os.DirFS("."))` 建时，`Get` 的错误里是 `invalid argument`，`StatusFor` 给出 500；换成测试里的 `fstest.MapFS{}`，却是「笔记不存在」和 404。两个都不对，这是参数的问题。写一个 `CheckID`，在读文件之前拦下不合法的 ID，返回 `*FieldError`，让两种存储都得到 400。
+2. 工具里下标越界时，panic 的值本身就是一个 `error`（类型是 `runtime.Error`）。改 `RunTool`，值是 `error` 时也用 `%w` 包进去，再写测试确认 `errors.As` 能取出 `runtime.Error`，同时 `errors.Is` 还认得 `ErrPanic`。
 
 ## 小结
 
-错误消息用于解释，错误链用于判断。用 `%w` 保留原因，用 `errors.Is` 判断 sentinel，用 `errors.As` 提取结构化错误。只在明确的边界恢复 panic，并把它转成调用方能处理的错误。
+- 错误是普通的值，一层层手动返回。每层补一句自己知道的，拼起来代替调用栈。
+- 要让调用方判断，用 `%w`；只想留下文字，用 `%v`。判断用 `errors.Is` 和 `errors.As`，不用 `==`，不比较文字。
+- 自定义错误类型用指针接收者，返回 `&T{…}`；里面装着别的错误时写 `Unwrap`。
+- 包进去的错误会变成接口的一部分。底层的「不存在」换成自己的哨兵错误，不认识的故障只留文字。
+- 一个错误只处理一次，放在最外层。
+- `defer` 后登记的先执行，参数在登记时算好，能改具名返回值。写入的文件要收下关闭时的错误。
+- panic 留给程序写错的情况。`recover` 写在 defer 的函数里、由它直接调用、只管自己的 goroutine，放在运行别人代码的边界上，并且把原因留下来。
 
 ## 延伸阅读
 
-- [Go errors 包](https://pkg.go.dev/errors)
-- [Go fmt.Errorf 文档](https://pkg.go.dev/fmt#Errorf)
-- [Go blog：错误处理与 Go](https://go.dev/blog/go1.13-errors)
+<ReadingList
+  links={[
+    { title: 'Go 博客：Working with Errors in Go 1.13（包装、Is、As，什么时候该包）', href: 'https://go.dev/blog/go1.13-errors' },
+    { title: 'Go 博客：Errors are values', href: 'https://go.dev/blog/errors-are-values' },
+    { title: 'Go 博客：Defer, Panic, and Recover', href: 'https://go.dev/blog/defer-panic-and-recover' },
+    { title: '标准库文档：errors', href: 'https://pkg.go.dev/errors' },
+    { title: 'Go 语言规范：Handling panics', href: 'https://go.dev/ref/spec#Handling_panics' },
+    { title: 'Go Wiki：PanicAndRecover', href: 'https://go.dev/wiki/PanicAndRecover' },
+    { title: 'Go Wiki：Code Review Comments（错误的写法）', href: 'https://go.dev/wiki/CodeReviewComments#error-strings' },
+  ]}
+/>

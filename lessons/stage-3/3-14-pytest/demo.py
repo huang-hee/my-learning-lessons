@@ -1,20 +1,21 @@
 from pathlib import Path
 
-from dev.mutants import MUTATIONS
-from dev.runner import run_variant
+from dev.mutants import DEMO_MUTATIONS
+from dev.runner import CORRECT, Job, run_jobs
 
 
 def main() -> None:
-    target = Path.cwd()
-    print("① 正确的实现", flush=True)
-    baseline = run_variant(target)
+    jobs = [CORRECT, *(Job(mutation=mutation) for mutation in DEMO_MUTATIONS)]
+    runs = run_jobs(Path.cwd(), jobs)
+    baseline = runs[CORRECT]
+    print("① 正确的实现")
     print(f"   {baseline.describe()}")
     if not baseline.passed:
         return
 
-    for number, mutation in zip("②③④⑤⑥⑦⑧⑨", MUTATIONS, strict=True):
-        print(f"{number} 错误的实现：{mutation.label}", flush=True)
-        result = run_variant(target, mutation)
+    for number, mutation in zip("②③④⑤⑥⑦⑧⑨", DEMO_MUTATIONS, strict=True):
+        print(f"{number} 错误的实现：{mutation.label}")
+        result = runs[Job(mutation=mutation)]
         if result.detects_error(baseline):
             for name in result.failures:
                 print(f"   ✗ {name}")

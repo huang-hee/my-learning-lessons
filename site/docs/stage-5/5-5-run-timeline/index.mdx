@@ -2,13 +2,14 @@
 lesson: '5.5'
 language: react
 goals:
-  - 说清事件序号、工具调用标识和 React 列表键分别解决什么问题
-  - 写出能按任务隔离、按序处理并去重的时间线
-  - 判断执行中、等待确认和结束后各段耗时怎么计算
-  - 写出可以用键盘折叠且保留同一任务视图状态的时间线
+  - 说清事件流和界面状态的关系，把时间线写成可以重放的投影函数
+  - 正确处理乱序、重复、缺失的事件和任务结束之后才到的事件
+  - 让耗时每秒更新、事件不断追加时，只有变了的那一行重新渲染
+  - 写出能用键盘折叠、能跟随最新记录又不打断用户翻看的长时间线
 prerequisites:
   - '1.9'
   - '1.11'
+  - '1.12'
   - '2.19'
 ---
 
@@ -16,43 +17,52 @@ prerequisites:
 
 [4.20 的差旅制度](/stage-4/4-20-knowledge-base-agent/) `travel/expense-policy` 第 2 版写着住宿每晚最多 650 元。Agent 用计算器算两晚的上限，接着请求保存一条核对笔记。用户等了两秒，页面却只写着「处理中」。不知道这两秒花在算金额，还是花在等自己确认。
 
-一条「人工确认」行应出现在发起写入的工具下面，展开就能看到它的状态和耗时。用户点取消，页面要继续保留已经完成的计算，并注明未结束的工作已中断。连接重建时，服务端可能补发旧事件，用户也可能已切到另一个任务。这两种情况都不能制造多余的行或把甲的记录放到乙下面。
+时间线把这两秒摊开：算金额用了多久，哪一步在等人，等了多久。它看上去只是一个嵌套列表，难处在数据来源。事件从网络上一条一条到，断线重连时服务端会补发，中间可能漏一条，任务取消之后还可能有一条迟到的「完成」。这时最糟的结果不是空白，而是把错的写成对的：计算器明明成功了，页面写着「已中断」，用户就会再跑一遍。
 
-本节把收到的事件转换成一棵可折叠的树。5.6 会用同样的思路，把某个时间点之前的事件做成可定位的回放。
+本节写出这个「事件变成界面」的函数，再把它接到能折叠、能滚动、能跟随最新记录的组件上。[5.6](/stage-5/5-6-run-replay/) 的回放和 [5.7](/stage-5/5-7-human-in-the-loop/) 的人工确认都用这里的状态名和处理规则。
 
 ## 原理
 
-### 用三个层次的标识关联事件
+### 界面状态是事件流的投影
 
-沿用 [2.19 的 Agent 服务](/stage-2/2-19-agent-core-node/)。SSE 的 `data` 里有 `run_id`、`seq`、`type`、`at` 和带类型的 `data`，本节用现成的 `AgentEvent` 表达这两个层次。示例中的 `calculator`、`save_note`、`slow_task` 和载荷遵循服务契约，事件和时间是本地教学样本。按钮只向页面递交样本，不会发 HTTP 请求或写入真实笔记。
+页面需要的「计算器已完成，用了 250 ms」在任何一条事件里都没有直接写着。它是把两条事件放在一起得出的结论。把一串事件算成一个状态，叫**投影**（projection）。写成代码就是一次 `reduce`：`events.reduce(applyEvent, emptyTimeline)`。
+
+事件是事实，只增不改；时间线是从事实算出来的，丢了可以重算。这和「能从 props 算出来的就不要放进 state」是同一条规则，只是输入换成了事件数组。所以组件里不出现 `setToolStatus('completed')` 这样的写法：一旦有两个地方能改状态，页面和事件就会对不上，而且查不出是谁改的。
+
+[1.9 的任务状态机](/stage-1/1-9-run-state-machine/) 已经写过这样一个函数。本节沿用它的状态名和字段名，要解决的新问题是：输入不完整时投影该说什么。
+
+事件的形状沿用 [2.19 的 Agent 服务](/stage-2/2-19-agent-core-node/)。每条事件的信封有 `run_id`、`seq`、`type`、`at` 和随类型变化的 `data`。三个标识各管一件事：
 
 | 标识 | 在时间线里用来做什么 |
 | --- | --- |
 | `run_id` | 选出同一任务的事件，标识根节点 |
-| `seq` | 在任务内去重、重建事件顺序 |
-| `data.call_id` | 把一次工具调用的请求、审批、结果或失败接在一起 |
+| `seq` | 在任务内从 1 开始连续编号，用来排序、去重、发现缺失 |
+| `data.call_id` | 把一次工具调用的请求、确认、结果或失败接在一起，也是列表键 |
 
-先筛任务，再去重，再按序号处理。两个任务都有 `seq: 1`。先全局丢掉第二个序号 1，再筛任务，可能恰好丢掉选中任务的起点。一个任务里也能用两次 `calculator`，因此工具行用 `call_id`。审批有自己的行，键取 `tool.approval_required` 当时的 `seq`。
+先按任务筛选，再按 `seq` 去重。顺序反过来会出错：两个任务都有 `seq: 1`，先去重就可能丢掉当前任务的起点。工具行不能用工具名作标识，一个任务里可以调用两次 `calculator`。
 
-现有事件没有通用的 `parent_id`，也没有模型调用开始事件可拿来建立一层模型步骤。这里的嵌套关系是页面的解释：任务里面有本次各工具调用，工具里面有它等待的人工确认。消息事件仍留在原日志里，时间线不逐片加行。示例函数接收已交付的事件数组，排序可以重建其中的既有顺序；发现缺失事件后如何按游标续传，见 [1.11](/stage-1/1-11-stream-resume/)。
-
-### 耗时从哪一刻开始，在哪里停住
+### 乱序、重复和缺失
 
 <Figure
-  name="stage-5/5-5-run-timeline/approval-span"
-  alt="600 毫秒请求 save_note，750 毫秒开始等待确认，2250 毫秒收到决定，2600 毫秒工具结束。工具行包含确认行。工具耗时 2000 毫秒，确认耗时 1500 毫秒已经包含在工具耗时内。"
-  caption="图 1　同一工具的审批等待和工具耗时"
+  name="stage-5/5-5-run-timeline/projection-cases"
+  alt="完整记录有 5 条：开始、请求计算器、计算器完成、请求笔记、笔记完成。乱序到达时按序号依次应用，两个工具都已完成。重复到达时序号不超过已应用序号的跳过，计算器只有一行。缺第 3 条时停在第 2 条，后面的先存着，计算器显示状态未知并提示缺第 3 条。任务取消之后到达的事件不应用，记进 illegalEvents，任务仍是已取消。"
+  caption="图 1　同一份记录的四种到达方式"
 />
 
-起点和终点都用事件的 `at`。工具行从 `tool.requested` 到工具完成或失败，包含校验和审批等待，本节能算出这段总经过时间。人工确认从 `tool.approval_required` 到 `tool.approval_resolved`，它的耗时已经含在工具行里。任务执行耗时从 `run.started` 算到终态，包括模型生成和人工确认。开始前的排队时间不计入。
+**乱序**：按 `seq` 排，不按 `at` 排。`at` 是服务器的系统时间，校时会让它往回跳，后发生的事件可能带着更早的时间。`seq` 是服务端写入事件时分配的，它的顺序就是发生的顺序。
 
-只要还没有结束事件，就用页面传入的 `nowMs` 暂时算到此刻。函数不读系统时钟，拿同一份输入和时刻就重现同一个结果。真实页面的取样时钟需要与服务器时间基准对齐。演示用固定时钟，「再等 500 ms」只推进取样位置，不会收到新事件。若取样时刻比开始早，界面把结果压到零。任务可能在启动前就被取消，此时起点未知，耗时显示「—」。
+**重复**：投影记住已应用的最后一个序号 `lastSeq`，不大于它的直接跳过。断线重连后服务端从头补发一遍，时间线不会有任何变化。
 
-`tool.approval_resolved` 结束等待阶段。无论同意还是拒绝，任务和工具都离开等待状态。拒绝后，工具行先显示「执行中」，收到服务发出的 `tool.failed` 才显示「失败」。工具失败也可能只是给模型返回一个错误，任务可以继续。收到 `run.completed`、`run.failed` 或 `run.cancelled` 才结束任务。终态后停止解释事件，画面上仍开启的行统一在终态时刻封口并标为「已中断」，已经落下结果的行保留原状。
+**缺失**：第 3 条没收到，第 4 条到了。第 4 条先存进 `pending`，不应用。投影停在第 2 条，把计算器标成「状态未知」，并给出缺口 `{ from: 3, to: 3 }`。第 3 条补到之后，再连着应用后面存着的事件。
 
-下面的脚本把两批相同的事件和另一任务的事件混在一起，再对照完成与取消。它跑的就是页面调用的函数。
+停住看起来浪费了已经到手的数据，但接着应用会得到错误的结论。`examples/compare.ts` 里有一个顺手写出来的版本，缺了就当没有，任务结束时把没结果的都标成中断：
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/compare.ts" region="compare"
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/compare.ts" region="naive"
+```
+
+用同一批事件对照两种做法：
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/compare.ts" region="cases"
 ```
 
 ```bash
@@ -60,118 +70,380 @@ node lessons/stage-5/5-5-run-timeline/examples/compare.ts
 ```
 
 ```text title="运行输出"
-重复与跨任务投递：14 个事件，2 条工具行
-取样中：任务 1250 ms，笔记 650 ms，确认 500 ms（waiting）
-已完成：任务 3000 ms，笔记 2000 ms，确认 1500 ms（approved）
-已取消：任务 900 ms，笔记 700 ms，确认 550 ms（interrupted）
+① 第 3 条（计算器的结果）没有收到
+   不管缺口： calculator=interrupted，save_note=completed
+   停在缺口：任务 unknown；calculator=unknown
+   缺第 3 条，重连时带 Last-Event-ID: 2
+   补到之后：任务 completed；calculator=completed，save_note=completed
+② 同样的事件倒着到、重复到
+   倒序加重复：任务 completed；calculator=completed，save_note=completed
+③ 取消之后又收到完成
+   结论不变：任务 cancelled；save_note=interrupted
+   没有采用： [{"seq":5,"type":"run.completed","status":"cancelled"}]
 ```
 
-### 折叠由视图自己保存
+第一种写法说计算器中断了，其实它早就算出了 1300。两种「没有结果」要分开：
 
-同一工具收到新事件时，React 应继续复用原来的工具组件，折叠状态跟随该调用。点开另一个任务时，时间线根节点用新 `run.id` 作键，重建它下面的视图；另一任务恰巧用相同 `call_id` 也会按默认状态展开。本课的切换规则是重新进入任务时恢复默认展开，样本递交进度仍按任务保留。
+- `unknown`（状态未知）：没收到，不知道有没有结果。缺口没补齐时是它。任务已经 `completed`、某个工具却没有结果事件，也是它，因为正常的记录里不会出现这种情况，只能说不知道。
+- `interrupted`（已中断）：知道不会再有结果。只有任务 `failed` 或 `cancelled` 才能得出这个结论。没有决定的人工确认这时标成 `invalidated`（已失效）。
 
-折叠控制用原生按钮。按钮的 `aria-expanded` 表示现在是否展开，`aria-controls` 指向被控制的容器。隐藏容器使用 `hidden`，子组件仍挂载，因此折叠整个任务再打开，工具自己的折叠状态还在。
+这几个是投影推出来的状态，事件里没有，服务端也不会返回它们。
+
+### 缺口由谁来补，补不上怎么办
+
+停住之后要有人去补，否则页面会一直写着「状态未知」。补的办法是重连，[1.11](/stage-1/1-11-stream-resume/) 讲过 `Last-Event-ID`：它的含义是「这一条及之前的我都有了」，所以要带 `lastSeq`（这里是 2），不是收到过的最大序号。带成 5，服务端就不会再发第 3 条。
+
+**谁来触发。** 连接断了，1.11 的重连逻辑会带着 `lastSeq` 再连一次，缺的自然补上。连接没断、只漏了一条时，没有任何错误会冒出来，只有投影知道有缺口。所以由页面盯着 `run.gap`：先等一秒，也许只是到得晚；还没补上就主动换一条连接去取，间隔逐次加倍。
+
+**什么时候放弃。** 服务端的日志里也没有这一条时，取多少次都一样。`useRefill` 取三次，再等 8 秒还没有就返回 `true`。断网时补取会失败，也算一次没补上：不管 `refill` 是当场抛出异常，还是返回的 Promise 失败，都接着等下一次。页面这时要把话说完：哪几条没拿到、后面的过程无法还原，并给一个「重新载入」。取不到可能是服务端没有，也可能是一直断网，页面分不清，所以不说「服务端没有」。已经确认的部分照样留在页面上。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/useRefill.ts" region="refill"
+```
+
+`useEffectEvent` 包住 `refill`，定时器响的时候调用的是最新一次渲染里的函数，又不必把它写进依赖。写进去的话，每来一条事件就会重新计时，永远等不到第一秒。
+
+**存多少。** 停住期间后面的事件都堆在 `pending` 里，任务还在跑，它就一直变大。这里最多留 1000 条，超过时丢掉中间的，留下最前面的和最后一条。丢掉不会丢数据：补取从 `lastSeq` 之后全部重发。最后一条留着当记号，前面补上之后投影还看得出后面有缺口，会再取一次。
+
+**子任务也一样。** 子任务是另一个任务，有自己的序号，也会缺自己的记录。页面要盯住每一个任务的 `gap`，提示里写明缺的是谁的记录。否则子任务那一行一直是「状态未知」，用户找不到原因，也没有办法。
+
+1.11 发现跳号就丢掉本地状态从头读，和这里的做法各有代价：
+
+| | 1.11：丢掉，从头读 | 本节：停住，从 `lastSeq` 往后读 |
+| --- | --- | --- |
+| 要传多少 | 整个任务的事件 | 缺口之后的事件 |
+| 要写多少 | 一行，把状态换回初始值 | `pending`、缺口、上限、放弃的条件 |
+| 补取期间页面上有什么 | 清空，再从头长出来 | 已确认的步骤都在，只有后面的停住 |
+| 服务端也没有这一条 | 每次都断在同一处，反复重来 | 停在缺口处，说明缺了哪一条 |
+
+对话页面的事件少，清空重来只是一闪，用 1.11 的做法就好。时间线可能有几千条，用户正展开某一步在看，清空的代价大得多，才值得多写这些。
+
+### 终态不可逆，但要留痕
+
+规格规定 `run.completed`、`run.failed`、`run.cancelled` 是任务的最后一条事件。用户点了取消，页面显示「已取消」，这时又来了一条 `run.completed`。不管它是服务端的缺陷还是中间层把旧连接的数据串了过来，已经告诉用户的结论都不能翻转。
+
+不采用不等于当它没来过。投影把它记进 `illegalEvents`，写下序号、类型和到达时的任务状态，页面底部能展开看。不留痕的话，线上有人反映「我取消了但笔记还是存进去了」，就没有任何线索。
+
+任务没结束时也会有不合理的事件，比如一次已经完成的调用又来了一条完成，或者同一个 `call_id` 又被请求了一次。规则相同：不改结论，记下来，序号照常往前走。序号不往前走，后面所有事件都会被当成有缺口。
+
+任务结束之后，`lastSeq` 就停在终态那一条，不再往前走。这时到达的事件也可能乱序：先到第 6 条，再到第 5 条。如果记下第 6 条时把 `lastSeq` 推到 6，第 5 条会被当成重复的丢掉，留下的记录就和一次收齐时不同。所以终态之后去重看的是这个序号记过没有，`illegalEvents` 也按序号排，先到后到结果一样。
+
+### 耗时从哪一刻开始，在哪里停住
+
+<Figure
+  name="stage-5/5-5-run-timeline/approval-span"
+  alt="600 毫秒请求 save_note，750 毫秒开始等待确认，2250 毫秒收到决定，2600 毫秒工具结束。工具行包含确认行。工具耗时 2000 毫秒，确认耗时 1500 毫秒已经包含在工具耗时内。"
+  caption="图 2　同一工具的审批等待和工具耗时"
+/>
+
+起点和终点都用事件的 `at`。工具行从 `tool.requested` 到工具完成或失败，包含校验和等人的时间。人工确认从 `tool.approval_required` 到 `tool.approval_resolved`，它的耗时已经含在工具行里，不能再加一遍。任务耗时从 `run.started` 算到终态，开始前的排队不计入。任务可能在启动前就被取消，没有起点，耗时显示「—」，不显示 0。
+
+还没结束的一段要用「现在」来算。这里有两个问题。
+
+**第一个是谁来读时间。** 投影不读时钟，同样的事件任何时候都得到同样的结果，这样才能重放和测试。「现在」只在显示那一行时才用到，由 `elapsed(span, nowMs)` 计算。
+
+**第二个是用哪个钟。** `at` 是服务器的时间，`Date.now()` 是用户电脑的时间，两者差几分钟很常见。直接相减会得到负数或者多出三分钟。做法是对表：收到一条实时事件时，记下它的 `at` 和这一刻的 `performance.now()`，之后的「现在」等于 `at` 加上本机经过的时间。`performance.now()` 只往前走，用户改系统时间不影响它。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/clock.ts" region="server-clock"
+```
+
+组件用 `useSyncExternalStore` 读这个钟，`now` 就是它要的快照。React 对快照有两条要求：数据没变时，反复调用必须返回同一个值；数据变了，要通知订阅者。所以 `now` 不能直接返回当前时间，而是返回上一次响的时候记下的 `current`；定时器也只有一个，响一次改一次 `current`，再通知全部订阅者。每个订阅者各开一个定时器的写法看起来也能用，但甲的定时器改了 `current`，乙没有收到通知，两行读到的「现在」就对不上，一千行还会有一千个定时器。
+
+没有人订阅时表是停的。隔了一分钟又有一行开始计时，如果不先对一次，它会先显示一分钟前的数字，过一秒再跳过去。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/clock-skew.ts" region="skew"
+```
+
+```bash
+node lessons/stage-5/5-5-run-timeline/examples/clock-skew.ts
+```
+
+```text title="运行输出"
+过了 1000 ms：用 Date.now() 算 0 ms，对过表的钟 1000 ms
+过了 2000 ms：用 Date.now() 算 0 ms，对过表的钟 2000 ms
+过了 3000 ms：用 Date.now() 算 0 ms，对过表的钟 3000 ms
+```
+
+浏览器慢了 3 分钟，直接相减得到的负数被压成 0，耗时会一直停在 0。对过表的钟只多算不出网络延迟那几十毫秒。注意补发的旧事件不能拿来对表，它的 `at` 是几分钟前的；`serverClock` 应当用新产生的事件，或者同源请求响应头里的 `Date`。
+
+### 每秒更新的只有一行
+
+一个任务有一千行，其中一行在执行。最直接的写法是在最外层放一个每秒变一次的 `now`，当 prop 传下去，于是每秒一千行全部重新渲染，`memo` 也没有用，因为 `now` 真的变了。
+
+更好的办法是让读时间的那一行自己订阅时钟。`Metrics` 用 `useSyncExternalStore`，已经结束的行传一个什么都不做的订阅函数，时钟响的时候不会叫醒它：
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/Metrics.tsx" region="metrics"
+```
+
+横条是瀑布图：左边界是这一段离任务起点多远，宽度是持续多久，都要除以任务的总时长。总时长每秒在变，如果在 JS 里算百分比，已经结束的行又要跟着重新渲染。这里把总时长写进外层元素的 CSS 变量 `--total`，每行只写自己的 `--from` 和 `--length`，除法交给样式表里的 `calc()`。总时长变了，浏览器重新布局，React 不用重新渲染那些行。
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/Metrics.tsx" region="scale"
+```
+
+### 什么时候要增量投影
+
+每来一条事件就把全部事件重新算一遍，最简单，也最不容易错。几十条事件的任务这样写就够了。问题出在长任务：第 n 条到达时要处理 n 条，总量是平方级的。重算还会生成全新的对象，让每一行的 `memo` 失效。
+
+增量投影保留上一次的结果，只应用新到的事件，并且只换掉变了的那一行的对象，其余的行沿用原来的引用。这就是不可变更新，和你在 reducer 里做的一样。`examples/rerender.ts` 用 React 真的渲染一千行，数两件事：处理了多少次事件，行组件执行了多少次。
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/rerender.ts" region="append"
+```
+
+```bash
+node lessons/stage-5/5-5-run-timeline/examples/rerender.ts
+```
+
+```text title="运行输出"
+① 已有 1000 次调用，再逐条追加 100 条事件
+   从头投影，普通行  ：处理事件 205150 次，渲染行 102550 次
+   从头投影，memo 行 ：处理事件 205150 次，渲染行 102550 次
+   增量投影，普通行  ：处理事件 100 次，渲染行 102550 次
+   增量投影，memo 行 ：处理事件 100 次，渲染行 100 次
+② 1001 行里只有 1 行还没结束，时钟走 10 次
+   把当前时间当 prop 往下传：渲染行 10010 次
+   没结束的行自己订阅时钟：渲染行 10 次
+```
+
+第二行和第三行说明增量和 `memo` 缺一个都没有效果：引用不稳定时 `memo` 白加，没有 `memo` 时引用稳定也没人用。这里数的是次数，不是毫秒，所以换一台机器结果也一样，适合写进测试。
+
+增量投影多了一种出错的可能：分批应用和一次算完的结果不同。检查办法是把同一份事件按不同方式切成几批，逐批应用，每次都和从头投影的结果比较。判题里就有这一条。本节的 `buildTimeline` 直接用 `receive` 实现，两条路走的是同一段代码。
+
+### 并行的工具和子任务
+
+<Figure
+  name="stage-5/5-5-run-timeline/parallel-timeline"
+  alt="时间线页面截图。任务执行 1100 毫秒，下面有三个工具：calculator 从 200 毫秒到 900 毫秒已完成；slow_task 从 250 毫秒开始仍在执行；delegate 从 1000 毫秒开始，下面嵌着一个子任务，子任务里又有一个 calculator。横条画出各段的起止位置。"
+  caption="图 3　并行的调用在瀑布图里重叠，子任务再嵌一层"
+/>
+
+Agent 服务现在逐个执行工具，不会有两个调用重叠。但一次模型回复可以带多个工具调用，改成并行执行时，事件会交错：甲请求、乙请求、甲完成、乙完成。只要状态挂在每个 `call_id` 上，投影就不用改。会出错的是把「当前工具」存成一个变量的写法。任务的状态也一样，不由最近一条事件决定，而是看有没有工具在等确认：两个确认同时等着，同意一个之后任务仍然是「等待确认」。
+
+子任务指一次工具调用在背后另起了一个任务（常见的叫法是子 Agent）。它有自己的 `run_id`、自己从 1 开始的 `seq`、自己的终态，所以是**另一条时间线**，不要把它的事件混进父任务里投影。页面收到两个任务的事件，各自投影，再用一张 `call_id → 时间线` 的表把子任务挂到那次调用下面。组件是同一个，多渲染一层。
+
+事件契约里没有 `parent_id`，父子关系从工具结果里的 `run_id` 得来。样本里的 `delegate` 工具是为了演示这种嵌套加的，Agent 服务没有这个工具。
+
+### 长时间线：分段、跟随和播报
+
+一千次调用全部渲染，展开状态下是上万个节点。[1.12](/stage-1/1-12-long-chat-performance/) 讲过虚拟列表，时间线不一定要用它：每行能折叠，高度变化大，而用户绝大多数时候只看最后几步。这里用更简单的**分段**：只渲染最近 100 行，上面放一个「显示更早的记录」，每点一次多渲染 100 行。代价是滚动条的长度不代表全部内容，浏览器的页内查找也搜不到没渲染的行，所以按钮上写明还有多少条。列表项上加 `aria-setsize` 和 `aria-posinset`，读屏能报出「第 951 项，共 1000 项」。
+
+跟随的规则和 1.12 相同：停在底部时，新内容来了就滚到底；用户往上滚就停止跟随，显示「有 N 条新记录，回到最新」。跟随时还要管内容自己变高的情况：展开最后一行，没有新事件，页面底部却移走了，要用 `ResizeObserver` 看着内容的高度，再滚一次。
+
+分段多出两个要注意的地方。用户停止跟随之后，渲染的起点也要固定住，否则来一条新记录，顶上就裁掉一行，正在看的内容还是会动。点「显示更早的记录」会在上方插入内容，要把 `scrollTop` 加上多出来的高度，画面才不跳。
+
+读屏的播报要克制。[5.3](/stage-5/5-3-components-tokens/) 用常驻的 `role="status"` 播报按钮的结果，它等于 `aria-live="polite"`：内容变化时，读屏会在空闲时读出来。把整个时间线放进去，每条事件都会被读一遍，用户什么也听不清。这里单独放一个看不见的状态区，只在三种时候改它的文字：有工具在等确认、任务结束、记录有缺口（包括最后补不上）。其余的变化用户自己移动到那一行去读。
+
+参数和结果可能是几千行的 JSON。`JsonDetail` 等到这一行展开时才调用 `JSON.stringify`，超过 400 个字符先显示开头，点按钮再放出全文。
+
+### 折叠状态留在组件里
+
+展开还是折叠和任务的事实无关，不进投影，放在组件的 `useState` 里。工具行的键是 `call_id`，收到新事件时 React 复用原来的组件，折叠状态不变。切到另一个任务时，外层换了 `key`，整棵子树重建，两个任务里相同的 `call_id` 不会共用折叠状态。
+
+折叠控制用原生按钮，`aria-expanded` 表示现在是否展开，`aria-controls` 指向被控制的容器。容器用 `hidden` 隐藏而不卸载，折起整个任务再打开，里面各行的折叠状态还在。
 
 ## 动手写
 
 <Command step={1} title="生成练习目录" command="pnpm lesson start 5.5" />
 
-在 `workspace/5.5/src` 里改代码。起始代码已有事件类型、样本递交、取样时钟、样式和静态列表。先判题会满足 1 条。每一步完成都可以从仓库根目录再次运行 `pnpm lesson test 5.5`。
+在 `workspace/5.5/src` 里改三个文件：`timeline.ts`（第 1、2 步）、`TimelinePanel.tsx`（第 3 步）、`useTail.ts`（第 4 步）。其余文件是现成的，先读一遍 `model.ts`，投影要算出的就是里面的 `RunTimeline`：
 
-### 第 1 步 · 生成任务和工具行
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/model.ts" region="spans"
+```
 
-打开 `timeline.ts`，替换开头两行导入，保留已有的 `emptyTimeline`。
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/model.ts" region="run"
+```
+
+耗时条、时钟、`useRefill` 和页面都已经接好。起始代码满足 0 条。每一步完成后都在仓库根目录运行 `pnpm lesson test 5.5`。
+
+### 第 1 步 · 按序号应用事件
+
+这一步处理任务和工具的开始与结束，确认留到第 2 步。
+
+打开 `timeline.ts`，把开头两行导入换成下面这段，`emptyLog` 保留：
 
 ```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="imports"
 ```
 
-在 `emptyTimeline` 下面依次增加这些函数。先用 `orderedEvents` 筛选、去重并排序；`filter` 给出了新数组，排序不会修改来包。然后用 `newTool` 初始化单条工具行。
+在 `emptyLog` 下面加 `applyEvent`。调用它的时候，事件的序号一定正好接上，所以它只管「这条事件让状态变成什么」：
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="ordered"
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="apply-run"
 ```
+
+`newTool` 建一行新的工具记录：
 
 ```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="new-tool"
 ```
 
-增加 `applyToolEvent` 和 `applyRunEvent`。工具结果要先用 `call_id` 找到在处理这份输入期间创建的工具行。任务和工具处理各自的事件，本步先跳过审批事件。
+`applyToolEvent` 找到事件对应的那一行，换掉它，其余的行保持原来的引用。任务状态从所有工具推出来。找不到这一行，或者这一行现在不该收到这种事件，就记进 `illegalEvents`：
 
 ```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="tool-events"
 ```
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="run-events"
+`ignore` 不碰 `lastSeq`：调用它的两处，序号已经在 `applyEvent` 里推进过了。
+
+`changeTool` 是单个工具的状态机，返回 `null` 表示现在不该收到这种事件：
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="change-tool"
 ```
 
-增加 `finishTool`，用任务终态关闭仍开放的工具。耗时由起始代码中的 `duration` 计算。用本步代码替换原有的 `buildTimeline`，把这些操作串起来。对象和 Map 都由本次调用创建，对它们就地更新不会修改入参。
+最后替换 `receive`。它把新事件放进 `pending`，从 `lastSeq + 1` 开始一条一条取出来应用，取不到就停。任务到了终态，剩下的全部记为没有采用：
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="finish-tool"
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="receive"
 ```
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="project"
+`trim` 限制停住期间存多少条。上限可以自己定，判题会在缺口后面送来近 5000 条，留下的不能超过 2500 条：
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step1/src/timeline.ts" region="trim"
 ```
 
-判题应满足 5 条。用 `pnpm lesson demo 5.5 --mine` 打开页面，新建的两条工具行应各有自己的耗时。点击「重放已收事件」，递交条数增加，工具行数不变。
+没有新事件时返回原来的 `log`，页面收到重复的事件就不会重新渲染。`pending` 复制成新的 `Map`，因为旧的 `log` 可能还被 React 的上一次渲染拿着。
 
-### 第 2 步 · 在工具下挂确认阶段
+判题应满足 4 条。用 `pnpm lesson demo 5.5 --mine` 打开页面，点「从头补发一遍」，行数和状态都不变。`save_note` 现在显示「执行中」，因为确认请求还没有处理。
 
-继续在 `timeline.ts` 修改。先把 `applyToolEvent` 换成下面的版本，再在它下面新增 `applyApproval`。审批申请创建子行，决定只关闭工具里面尚在等待的审批行。审批处于等待时，工具也显示「等待确认」。
+### 第 2 步 · 人工确认，和不知道的部分
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="tool-events"
+先加人工确认。把 `changeTool` 里 `default` 下面的注释和 `return null` 换成 `return changeApproval(tool, event, at);`，再在 `changeTool` 下面加：
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="change-approval"
 ```
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="approvals"
+决定只结束等待，工具要等到 `tool.completed` 或 `tool.failed` 才结束。同意时可能改过参数，最终参数以 `tool.approval_resolved` 里的为准。
+
+`view` 自己写。它接收 `TimelineLog`，返回给页面看的 `RunTimeline`：
+
+- `pending` 里还有事件，说明有缺口。`gap` 是从 `lastSeq + 1` 到 `pending` 里最小序号减 1 的范围，任务状态改成 `unknown`。
+- 有缺口，或者任务是 `completed`：没有结束的工具行标成 `unknown`，它下面没有决定的确认也是 `unknown`，`endedAtMs` 保持 `null`。
+- 任务是 `failed` 或 `cancelled`：没有结束的工具行标成 `interrupted`，没有决定的确认标成 `invalidated`，结束时间用任务的结束时间。
+- 已经结束的行原样返回同一个对象。没有缺口、任务也没结束时，直接返回 `run`。
+
+不要改 `log.run`：补到缺的事件之后，`receive` 还要接着用它，写进去的「未知」会擦不掉。
+
+<details>
+<summary>参考写法</summary>
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="view"
 ```
 
-接着替换 `finishTool` 和 `buildTimeline`。工具封口时也结束仍未得到决定的审批，保留已做出的决定。遍历完后，只在任务仍为执行中且某个工具在等待时，将根行显示成「等待确认」。
+</details>
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="finish-tool"
+判题应满足 8 条。在页面上点「漏掉下一条」，再点「收下一条事件」，任务和 `save_note` 都变成「状态未知」，已经完成的 `calculator` 不变。等一秒，页面补取一次就恢复了。
+
+### 第 3 步 · 折叠、提示和播报
+
+打开 `TimelinePanel.tsx`，把全部导入换成：
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="ui-imports"
 ```
 
-```ts file="../../../../lessons/stage-5/5-5-run-timeline/examples/steps/step2/src/timeline.ts" region="project"
-```
-
-判题应满足 7 条。默认样本停在「等待确认」。点「收下一条事件」，确认行变成「已同意」，工具行变成「执行中」。点左侧「取消住宿核对」，工具与审批应分别显示「已中断」。
-
-### 第 3 步 · 给有内容的行加折叠按钮
-
-打开 `TimelinePanel.tsx`。替换从 `react` 导入的那一行，其他导入和 `Metrics` 保留。在 `Metrics` 与原来的 `TimelinePanel` 之间加入 `Disclosure` 与 `ToolRow`。每个 `Disclosure` 持有自己的开关。`useId` 关联按钮和容器，列表键继续从业务数据取。
-
-```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="ui-import"
-```
+`TimelinePanelProps` 保留。删掉它下面原来的 `TimelinePanel`，依次加入下面的组件。`Disclosure` 是一行加上它控制的内容。`children` 是函数，内容能知道自己是不是展开着：
 
 ```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="disclosure"
 ```
 
+`aria-label` 让按钮的名称只有工具名，耗时和状态放进 `aria-describedby`。不分开的话，耗时每秒在变，按钮的名称也跟着变。
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="approvals"
+```
+
+工具行包在 `memo` 里。它的 props 都是稳定的引用或原始值，来一条事件时只有变了的那一行重新渲染：
+
 ```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="tool-row"
 ```
 
-用下面这段替换原来的 `TimelinePanel`。现成的 `App.tsx` 已在渲染它时给了 `key={run.id}`。
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="tool-list"
+```
+
+`RunBody` 画一个任务。它被根任务和子任务共用，和 `ToolRow` 互相调用，嵌套几层都行：
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="run-body"
+```
+
+接着是播报的文字和两个提示。`lost` 由页面里的 `useRefill` 传进来，为真时提示要改口，不能还写着「正在补取」。`missingRecords` 把任务和各个子任务缺的记录合成一句话，播报和提示都用它判断有没有缺口：
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="announcement"
+```
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="gaps"
+```
+
+```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="illegal-events"
+```
+
+最后是 `TimelinePanel`。`role="status"` 的元素始终在页面上，只换里面的文字；等有内容时再插入这个元素，不少读屏不会播报：
 
 ```tsx file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/TimelinePanel.tsx" region="timeline-panel"
 ```
 
-判题应满足 8 条。用 Tab 找到 `save_note` 的按钮，按 Enter 折叠。先重放再递交下一条事件，该行仍保持折叠。合上再打开「任务执行」，工具行保持折叠。切到「取消住宿核对」，那里的 `save_note` 默认展开。
+判题应满足 10 条。用 Tab 找到 `save_note` 的按钮，按 Enter 折叠，再收一条事件，它仍然折着。合上再打开「任务执行」，里面的折叠状态也还在。切到「并行核算与子任务」，能看到图 3 的样子。打开「日志少了一条」等 15 秒，提示会从「正在补取」变成「无法还原」。
+
+### 第 4 步 · 只渲染最近一段，跟随最新记录
+
+起始的 `useTail` 渲染全部行。`PAGE` 和 `Tail` 类型保留，把第一行导入改成从 `react` 导入 `useEffect`、`useEffectEvent`、`useLayoutEffect`、`useRef`、`useState` 和类型 `RefObject`，再用下面四段替换原来的 `useTail`。
+
+第一段是状态。跟随时不存起点，由总行数算出来；离开底部时才把起点固定住：
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/useTail.ts" region="tail-state"
+```
+
+第二段在浏览器绘制之前调整滚动位置。用 `useLayoutEffect` 而不是 `useEffect`，否则会先画出一帧错误的位置：
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/useTail.ts" region="tail-effect"
+```
+
+它没有依赖数组，时间线每次重新渲染后都执行。展开一行只有那一行重新渲染，`useTail` 所在的组件不会执行，所以第三段用 `ResizeObserver` 看着内容的高度：
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/useTail.ts" region="tail-resize"
+```
+
+第四段是用户的操作：
+
+```ts file="../../../../lessons/stage-5/5-5-run-timeline/solution/src/useTail.ts" region="tail-actions"
+```
+
+`onScroll` 只在往上滚时停止跟随。内容变高时离底部的距离也会变大，只看距离会误判成用户离开了底部。「回到最新」点完就消失，焦点先移到滚动容器，否则会掉到 `body` 上。
+
+判题应满足 11 条。打开「批量核算 1000 次」，在开发者工具里数一下，列表只有 100 项。往上滚一点，点「收下 20 条」，画面不动，底部出现「有 10 条新记录」。
+
+判题在 jsdom 里运行，那里没有布局，滚动高度都是 0。判题用一个假的布局代替：每行 40 像素、容器高 400 像素，支持 `scrollTop`、`scrollTo`、`scrollIntoView` 和 `ResizeObserver`。所以判题能查出滚动位置算得对不对，查不出样式有没有问题，真实的滚动要在页面上看。用 `MutationObserver` 看着内容变化也行。假布局没有提供 `IntersectionObserver`，用它判断是否到底的写法通不过判题。
 
 ## 常见错误
 
-### 切到新任务后，新任务缺少开头几条记录
+### 不同任务、不同调用的记录混在一起
 
-只按 `seq` 全局去重，后做任务筛选，会误丢序号相同的事件。先保留当前 `run_id` 的事件，再按序号去重和排序。
+键用错了。事件、工具行和组件各有自己的键：
 
-### 调用两次计算器，界面只有一行
+- **切到新任务后，缺少开头几条记录**：只按 `seq` 去重，误丢了序号相同的事件。先按 `run_id` 留下当前任务的事件，再去重。
+- **调用两次计算器，界面只有一行**：按工具名称存 `Map` 或找结果。名称会复用，用 `call_id` 找到各自的请求。
+- **折叠笔记后切任务，另一条同名笔记也被折叠**：两个任务的时间线渲染在同一个位置，React 复用了折叠状态。给外层加上随任务变化的 `key`，同一个任务内用 `call_id` 作工具行的键。
 
-工具名称会复用。按名称存 Map 或找结果，会把两次调用合在一起。用 `call_id` 找到各自的请求。
+### 缺了一条记录，时间线说错结果，或者一直写着「正在补取」
+
+缺口没有停住，或者停住之后没有收场：
+
+- **工具其实已经成功，却写着「已中断」**：缺了 `tool.completed`，投影接着应用后面的事件，任务结束时把没有结果的工具都当成中断。序号接不上就停住，标成「状态未知」，补齐之后再继续。
+- **服务端补不出那一条，页面一直写着「正在补取」**：补取没有次数上限，或者放弃之后没有告诉页面。等待要有尽头，到头之后说清缺了哪一条，给出重新载入的入口。
+- **断网之后只补取了一次**：补取抛出异常，排下一次的那行代码没有执行。直接抛出的异常和 Promise 失败要走同一条路，都算一次没补上。
+- **子任务写着「状态未知」，页面上没有任何说明**：只看了最外层任务的 `gap`。子任务有自己的序号，也会缺。
+
+### 任务已经取消，过一会儿又变成「已完成」
+
+终态之后仍在应用事件。到达终态就停，后来的事件只记进 `illegalEvents`。
+
+记录时不要推进 `lastSeq`。否则**先到第 4 条、再到第 3 条时，第 3 条没有记录**，因为它被当成了重复。用 `illegalEvents` 里有没有这个序号来去重。
 
 ### 用户点了同意，工具马上变成「已完成」
 
-审批决定只结束等待，工具仍要等结果事件。先关闭确认行，再在工具结果到达后关闭工具行。
+把确认的结束当成了别的东西的结束。确认、工具、任务各有各的结束条件：
 
-### 任务已取消，确认行上的数字还在往上跳
+- **工具**要等 `tool.completed` 或 `tool.failed`。决定只结束等待，先关闭确认行。
+- **两个确认同意了一个，任务就变成「执行中」**：任务状态跟着最近一条事件走。它应当每次都从全部工具推出来，还有一个在等，任务就在等。
+- **任务已取消，确认行上的数字还在往上跳**：只结束了工具行，忘了它下面没有决定的确认。标成「已失效」，用任务的结束时间封口。
 
-没有收到审批决定并不表示继续等待。以任务终态时间关闭仍开放的工具和确认行。已结束的行以自己的结束时刻为准。
+### 往上翻看旧记录，一来新记录就被拉回底部
 
-### 折叠笔记后切任务，另一条同名笔记也被折叠
+每次更新都滚到底，没有区分用户在不在底部。往上滚就停止跟随，滚回底部或者点「回到最新」再恢复。
 
-根视图在同一位置又没有任务键时，React 可能复用原来的折叠状态。用 `run.id` 作为根视图的键让切换后重新初始化，用 `call_id` 在同一个任务内保留工具视图身份。
+### 每来一条记录，所有行都重新渲染
+
+行组件没有包 `memo`，或者传给它的 prop 每次都是新的（整个 `run`、现场写的箭头函数、用下标作键导致每一行都换了内容）。只传这一行用得到的东西，键用 `call_id`。
 
 ## 自测题
 
@@ -202,9 +474,25 @@ node lessons/stage-5/5-5-run-timeline/examples/compare.ts
 <Quiz
   type="single"
   question="用户刚同意保存，但还没收到工具结果。时间线应该怎么显示？"
-  options={['工具已完成，确认已同意', '工具仍等待确认，确认已完成', '工具执行中，确认已同意', '工具已中断，确认仍等待']}
+  options={['工具已完成，确认已同意', '工具仍等待确认，确认已完成', '工具已批准，确认已同意', '工具已中断，确认仍等待']}
   answer={3}
   explanation="收到同意只证明有决定了，完成还要等 tool.completed。现在仍看不到工具结果。"
+/>
+
+<Quiz
+  type="single"
+  question="收到了第 1、2、4、5 条事件，第 3 条是计算器的结果，还没到。时间线应该怎么处理？"
+  options={['先应用 4 和 5，任务结束时把计算器标成已中断', '跳过第 3 条，把计算器标成已完成', '停在第 2 条，计算器标成状态未知，重连时带 5', '停在第 2 条，计算器标成状态未知，重连时带 2']}
+  answer={4}
+  explanation="没收到结果不等于没有结果，不能推断成中断或完成。Last-Event-ID 表示这一条及之前的都有了，带 5 就再也拿不到第 3 条。"
+/>
+
+<Quiz
+  type="single"
+  question="一千行工具记录里只有一行在执行，每秒要更新一次耗时。哪种做法只重新渲染那一行？"
+  options={['在最外层存 now，传给每一行，行组件包上 memo', '没有结束的行自己订阅时钟，已结束的行不订阅', '投影时把当前耗时算好写进每一行', '每秒重新投影一遍全部事件']}
+  answer={2}
+  explanation="now 传给每一行时，prop 真的变了，memo 挡不住。把耗时写进投影会让每一行每秒都得到新对象，投影也不再是可以重放的纯函数。"
 />
 
 <Quiz
@@ -225,16 +513,19 @@ node lessons/stage-5/5-5-run-timeline/examples/compare.ts
 
 ## 练习
 
-实现 `workspace/5.5/src/timeline.ts` 的事件投影和 `TimelinePanel.tsx` 的折叠。判题检查 8 条：
+实现 `workspace/5.5/src` 里的 `timeline.ts`、`TimelinePanel.tsx` 和 `useTail.ts`。判题检查 11 条：
 
-- 没有事件时显示等待开始且没有耗时
+- 没有起点时不显示耗时，进行中的耗时随时钟走，结束后固定
 - 不同任务的同编号事件和同标识工具互不污染
-- 重复投递不增加执行行且同名调用各有一行
-- 进行中随取样时钟变化而已结束的耗时固定
-- 按任务终态停止更新并保留已发生的工具结果
+- 乱序、重复和时钟回拨的事件都按序号解释，每次调用只有一行
+- 分批到达和一次到齐结果相同，没变的工具行沿用原来的对象
 - 确认阶段嵌在对应工具内且决定只结束确认阶段
-- 取消时仍开放的工具和确认阶段标记中断并冻结耗时
+- 缺少事件时不推断结果，补齐之前显示状态未知
+- 任务结束后到达的事件不改结论，只留下记录
+- 任务失败或取消时，没有结果的工具标记已中断，没有决定的确认标记已失效
+- 页面显示的状态、缺口提示和播报与事件一致
 - 键盘可独立折叠各层且接收事件和切换任务不串状态
+- 上千次调用只渲染最近一段，离开底部后不再跟随新记录
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.5" />
 
@@ -242,18 +533,24 @@ node lessons/stage-5/5-5-run-timeline/examples/compare.ts
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.5" />
 
+想再练一步：给时间线加一个「只看没成功的」筛选。想一想筛选条件放在投影里还是组件里，筛选之后 `aria-setsize` 该是多少。
+
 ## 小结
 
-- `run_id` 隔离任务，`seq` 排序去重，`call_id` 关联一次工具调用。
-- 已结束的跨度只看事件时间，开放跨度随取样时刻增长。任务终态会封住仍开放的行。
-- 事件推进事实，局部视图状态决定展开。稳定的工具键保留同一任务内的视图状态。
+- 事件是事实，时间线是投影：纯函数，不读时钟，随时可以重算。
+- 按 `seq` 排序、去重、发现缺口。缺口处停住，说「不知道」，不猜结果。
+- 终态不可逆，后来的事件不改结论但要留痕。
+- 增量投影保持引用稳定，配合 `memo` 才能让追加一条事件只渲染一行；耗时由没结束的那一行自己订阅时钟。
+- 只播报要人处理的变化；用户离开底部之后，新记录不打断他。
 
 ## 延伸阅读
 
 <ReadingList
   links={[
     { title: 'React 文档 · 保留和重置状态', href: 'https://react.dev/learn/preserving-and-resetting-state' },
-    { title: 'React 文档 · useId', href: 'https://react.dev/reference/react/useId' },
+    { title: 'React 文档 · useSyncExternalStore', href: 'https://react.dev/reference/react/useSyncExternalStore' },
+    { title: 'React 文档 · memo', href: 'https://react.dev/reference/react/memo' },
     { title: 'W3C · 展开与折叠的可访问性模式', href: 'https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/' },
+    { title: 'MDN · ARIA 实时区域', href: 'https://developer.mozilla.org/zh-CN/docs/Web/Accessibility/ARIA/Guides/Live_regions' },
   ]}
 />

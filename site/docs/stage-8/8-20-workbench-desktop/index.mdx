@@ -2,10 +2,10 @@
 lesson: '8.20'
 language: rust
 goals:
-  - 说清 5.18 的 React 工作台怎样通过 Tauri 在本机核对制度
-  - 写出按库、文档、版本回读原文并返回码点引用的离线核对
-  - 写出经过确认才落盘、重开后可读的报告保存流程
-  - 判断保存、通知和界面权限分别由哪一层负责
+  - 把第 5 阶段的 React 工作台接到自己写的 Tauri 命令上，断网也能核对制度
+  - 让批准动作在 Rust 里请用户确认，页面被注入脚本时也不能自己保存
+  - 写出不怕断电、不怕坏文件、能读旧格式的本地报告存储
+  - 让慢磁盘、重复点击和更新重启互不干扰
 prerequisites:
   - '5.18'
   - '8.18'
@@ -14,269 +14,551 @@ prerequisites:
 
 ## 为什么需要
 
-出差途中没有网络。工作台还得回答「过夜能报多少」，点开证据能看到原文。报告批准后，关掉应用再打开也要找得到。等保存真正完成，系统才应该收到一条提醒。
+[5.18 的工作台](/stage-5/5-18-workbench-web/)能核对差旅制度、等你批准、生成报告，但它是一个网页。出差在高铁上没有网，它打不开；批准过的报告只在内存里，刷新就没了。
 
-[5.18 的 Web 工作台](/stage-5/5-18-workbench-web/) 已经有会话、审批和回放。它的本地演示可以回答差旅问题，报告只留在当前页面。本节把真实的 5.18 页面打进 Tauri 2，接上 Rust 的离线制度和报告存储。先看不带窗口的两幕演示：
+这节课把它变成桌面应用：制度跟着程序走，断网也能查；报告存在自己的电脑上，下次打开还在；有新版本时能自己更新。5.18 的组件、样式和时间线原样使用，要写的是它下面的 Rust。先看成品：
 
-<Command step={1} title="看离线差旅核对和报告恢复" command="pnpm lesson demo 8.20" />
-
-```text title="运行输出"
-第一幕｜离线查同一份制度的两个版本
-travel / expense-policy v2：住宿每晚最高报销 650 元。
-travel / expense-policy v1：住宿每晚最高报销 500 元。
-第二幕｜批准后保存，重开应用再读
-批准前报告数：0
-批准后：差旅核对；通知：Unavailable
-重新打开报告：住宿每晚最高报销 650 元。
+```bash
+pnpm lesson demo 8.20
 ```
 
-### 打开完整的桌面应用
+命令先构建 5.18 的页面，再编译并打开窗口，第一次约需几分钟。在窗口里走一遍：
 
-先按 [8.18](/stage-8/8-18-tauri-commands/) 和 Tauri 的平台指南准备原生编译工具。确认仓库已安装 5.18 的依赖。在仓库根目录运行下面两条命令。第一次会编译原生依赖。终端演示和判题只编译 Rust 核心，可以在没有图形界面的环境里运行。 [Tauri 平台前置条件](https://v2.tauri.app/start/prerequisites/)
+1. 点「开始核对」，答复是每晚 650 元。点「查看原文」，对应的句子会标出来。
+2. 点「批准并生成」，屏幕上弹出**系统**的确认框，不是网页里的弹窗。点「取消」，页面提示「没有保存。」，草稿还在。
+3. 再批准一次，点「保存」。下方的「本地核对报告」多出一份，关掉应用重新打开，它还在。
 
-```text
-cd lessons/stage-8/8-20-workbench-desktop/desktop
-node build.mjs
-cargo run --locked --manifest-path src-tauri/Cargo.toml
-```
+保存成功会发一条系统通知。反复试的时候不想被打扰，先设好环境变量 `WORKBENCH_NO_NOTICE=1` 再运行，页面会改成提示通知没有发出去。编译结果接近 1 GB 一份，学完可以删掉 `workspace/8.20/target`，以及 `lessons/stage-8/8-20-workbench-desktop` 下面的 `target`、`solution/target`。
 
-1. 在「差旅制度核对」中点「开始核对」。应答复每晚 650 元，点「查看原文」应看到第 2 版的摘录。把问题改成「过夜能报多少？v1」再核对，应得到 500 元及第 1 版证据。可以在当前审批先点「拒绝」，再发起第二次核对。
-2. 填一份报告，点「批准并生成」，页面下方的「本地核对报告」出现记录。关闭并重开应用，展开该报告检查正文。拒绝的草稿和当前会话的回放不会跨进程保存。
-3. 「已提交系统通知」表示插件接收了提交。最终能否弹出由系统与应用权限决定。即使通知不可用，刚保存的报告也可以打开。
-
-如只想验证流程，可以在 macOS 或 Linux 上运行下面这条命令来隔离数据并关闭通知。在同一终端再次执行最后一行会重用该临时目录。
-
-```text
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/mll-workbench.XXXXXXXX")"
-WORKBENCH_SMOKE_DIR="$scratch" cargo run --locked --manifest-path src-tauri/Cargo.toml
-```
+第 2 步是这节课最重要的设计，下面会讲为什么多此一举。
 
 ## 规格
 
-练习里要写的是 `workspace/8.20` 的 Rust 核心。课内 `desktop/` 是可以直接打开的集成参考，依赖 `solution/`。它真正加载 5.18 的工作台，另有一个报告列表显示磁盘里的数据。判题只调用 Rust 的公开接口，并用临时目录和记录通知次数的替身检查边界。桌面壳、按钮和系统弹窗见上面的手工验收。
+| 能力 | 本课交付 |
+| --- | --- |
+| 核对制度 | 在编译进程序的 4 份制度里查，给出答案和原文位置，没有依据就拒答 |
+| 保存报告 | 用户在系统确认框里点了保存才写盘；一次只处理一份 |
+| 报告列表 | 重开应用后还在；早期的文件能读，坏文件不影响别的 |
+| 通知 | 报告落盘以后才发，发不出去不影响保存 |
+| 更新 | 用 8.19 写好的流程；报告没处理完时不替换程序，也不重启 |
+| 权限 | 只有工作台窗口能调用这些命令，外部网页和其他窗口都不行 |
 
-| 步骤 | 验收范围 | 应通过 |
+命令和错误码是页面和 Rust 之间的约定，页面已经按它写好：
+
+| 命令 | 参数 | 成功返回 |
 | --- | --- | --- |
-| 起始 | 可以运行演示 | 0 / 8 |
-| 1 | 制度身份、引用和拒答 | 2 / 8 |
-| 2 | 受控操作、批准、持久化与重试 | 6 / 8 |
-| 3 | 通知时序和通知失败处理 | 8 / 8 |
+| `ask_policy` | `library`、`question` | 答案和引用，或拒答原因 |
+| `read_policy` | `library`、`document`、`version` | 制度原文 |
+| `list_reports` | 无 | `{ reports, damaged }` |
+| `save_report` | `draft` | `{ report, notified }` |
+| `restart_app` | 无 | 无 |
+
+失败时返回 `{ code, message }`：
+
+| 错误码 | 什么时候返回 |
+| --- | --- |
+| `invalid_question` | 问题是空白，或超过 240 个字 |
+| `unknown_policy` | 没有这个库，或没有这份制度的这个版本 |
+| `invalid_report` | 标题超过 100 个字，正文超过 500 个字或 12 行，依据超过 5 条或某一条超过 50 个字；是空白；正文的 `\n` 以外还有控制字符，或者有 U+2028、U+2029 和改变显示方向的字符 |
+| `busy` | 上一份报告还没有处理完，不能再保存、装更新或重启 |
+| `declined` | 用户在确认框里点了取消 |
+| `storage` | 读写磁盘失败 |
+
+检查、安装、确认更新的三个命令来自 8.19，文件已经放在工程里，第四步只给安装加两行。
+
+## 契约测试说明
+
+判题不开窗口，也不弹确认框。它调用你的 `configure`，用你的能力文件和配置装配应用，再从 `main` 窗口发起真实的调用。换掉的只有三样东西，它们都通过 `Backend` 传进来（更新的时限也改短了）：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/system.rs" lines="7-21"
+```
+
+| 真窗口 | 判题 | 用来检查什么 |
+| --- | --- | --- |
+| 系统确认框和通知 | 由判题决定什么时候回答、答什么，不发真的通知 | 确认前没有写盘，问的和存的是同一份，等待时不能再弹第二个 |
+| 真实磁盘 | 能停在一半、写到一半失败的磁盘 | 主线程不被卡住，列表看不到半份报告 |
+| 替换程序文件 | 只记录装了什么 | 更新接对了，假包装不上 |
+
+所以确认、读写文件都要经过 `backend.system` 和 `backend.disk`，绕过它们判题会报「没有请用户确认」或「没有经过 Disk」。练习代码 panic 时，说明里会带上它的位置和原文。第一次判题要编译 Tauri，约半分钟到几分钟；全部写完以后每次几秒，没写完时要等满几个时限，会慢到几十秒。Linux 需要先装好 [8.18](/stage-8/8-18-tauri-commands/) 列出的系统库。
 
 ## 原理
 
+### 页面只换两处
+
+5.18 的组件不知道答案从哪来，它只认 `Knowledge` 接口。Web 版给它一个发 HTTP 请求的实现，桌面版给它一个调用命令的实现：
+
+```ts file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/web/src/desktop.ts" region="knowledge"
+```
+
+第二处是批准。原来的 `decide` 直接把决定写进时间线，桌面版先请 Rust 保存，成功后再写：
+
+```ts file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/web/src/desktop.ts" region="approve"
+```
+
+顺序不能反。先写时间线，用户在确认框里点了取消，页面却已经显示「已生成报告」。
+
 <Figure
-  name="stage-8/8-20-workbench-desktop/desktop-flow"
-  alt="5.18 的会话、审批和回放页面经 main 窗口的 Tauri 命令调用 Rust。Rust 按库、文档、版本读取离线制度，并经审批保存报告。报告只有成功落盘之后才触发系统通知。"
-  caption="图 1　5.18 页面、Tauri 命令和本机能力"
+  name="stage-8/8-20-workbench-desktop/shell-map"
+  alt="三栏图。左栏是 React 页面：desktopKnowledge 负责提问和看原文，DesktopRunEngine 负责批准并生成，DesktopPanel 负责报告列表和更新。中栏是 Tauri 命令：ask_policy 和 read_policy 只读内存，save_report 核对并请用户确认，list_reports 跳过坏文件，check_update 等沿用 8.19 的流程。右栏是本机资源：离线制度、系统确认框和通知、reports 目录、更新服务。每条命令连到对应的资源，save_report 同时连到确认框和 reports 目录。"
+  caption="图 1　页面在左，资源在右，来往都经过中间的命令"
 />
 
-### 原页面接上另一种知识库
+构建脚本 `examples/web/build.mjs` 复制 5.18 的参考答案，在固定位置换上这两处，再用 Vite 打包。5.18 的代码变了、找不到要换的位置时，脚本直接报错，不会悄悄构建出一个没接上的页面。
 
-React 页面依赖的 `Knowledge` 只要会提问和回读原文。Web 版可以把这两件事交给 HTTP，桌面版用 `invoke` 把参数序列化后送进 Rust。构建脚本每次从 5.18 复制真实的 HTML、组件、事件引擎和样式到 `target/web/`，在副本里接上桌面适配器，再让 Vite 打包成 Tauri 嵌入的静态资源。查看 `build.mjs` 可以找到改动的接入点。 [Tauri 从前端调用 Rust](https://v2.tauri.app/develop/calling-rust/)
+### 批准为什么要由 Rust 来问
 
-```ts file="../../../../lessons/stage-8/8-20-workbench-desktop/desktop/web/desktop-engine.ts" region="knowledge"
+页面里已经有「批准并生成」按钮，为什么还要弹一次系统确认框？
 
+想一想谁能点这个按钮。报告内容来自模型和文档，页面依赖几十个 npm 包，其中任何一处带进脚本，脚本就能调用 `button.click()`，也能直接调用 `invoke('save_report', …)`。对 Rust 来说，这些调用和用户点的一模一样。CSP 能挡住大部分脚本，但不该是唯一的一道。
+
+常见的补救是让页面先申请一个编号，批准时再把编号传回来。这没有用：能调用一次的脚本，就能调用两次。
+
+系统确认框由操作系统画出来，不在 WebView 里，页面脚本看不到也点不到。Rust 自己弹出它、自己等回答，就不用相信页面说的「用户同意了」。确认框里显示的内容，和随后写进磁盘的内容是 Rust 手里的同一份 `draft`，页面不能让用户看一份、存另一份。
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/system.rs" region="question"
 ```
 
-`read_policy` 接收的是逻辑身份。比如 `travel/expense-policy/v1` 是 500 元，`travel/expense-policy/v2` 是 650 元，`finance/expense-policy/v1` 是财务口径 450 元。提问可以选择默认版本，点开已经生成的引用时必须用引用记录的版本。否则问题里说 500，证据页却会显示 650。
+文字要写**全**。只显示开头 200 个字，再把全文存下来，就又成了看一份、存另一份：前 200 个字写得规规矩矩，后面塞什么用户都不知道。加一句「还有 280 个字没有显示」也不够，用户只能回页面去看剩下的，而页面正是不能相信的那一方。
 
-原文有汉字和 🧳。Rust 的字节下标、JS 字符串的 UTF-16 下标和两边遍历字符时得到的 Unicode 码点下标可能各不相同。5.18 用 `Array.from(markdown)` 取得码点数组。Rust 用 `chars()` 算引用的起止码点，页面便可以原样复用 `verifiedExcerpt`。这一层只用固定规则匹配课内制度，匹配不到或同时匹配多个条款时返回拒答。
+写全以后又遇到另一个限制：macOS 的确认框不会滚动，文字越多框就越高，2000 个字约 1200 点，比很多笔记本的屏幕还高，「保存」按钮会跑到屏幕外面。一直换行也有同样的效果，而且能换行的不只 `\n`，标题里放 96 个 U+2028，框就有约 1700 点高。所以本课反过来定规矩：**框里放得下多少，就只收多少**。标题和依据各占一行，正文最多 500 个字、12 行，超过就在 `checked` 里拒绝。按字数估高度不算精确，少数符号一个就有好几个汉字宽，全用它们凑满 500 个，框仍会偏高。要批准更长的内容，就不能再用系统确认框，得由 Rust 另开一个窗口，用自带的页面显示全文，并且不给主窗口操作它的权限。
 
-### 批准之前，Rust 只记一份待办
-
-React 判断当前任务是否仍在等待审批。确认有效后，先由 Rust 根据固定操作名和校验后的报告内容创建一个编号，接着用这个编号提交批准。可以把它想成 JavaScript 里的 `Map`：键是本次批准要消费的编号，值是当时验证过的草稿。批准时只有编号，正文来自那份已登记的草稿。等待保存回执时，界面显示「正在保存…」，并禁用批准、拒绝和停止按钮。如果写盘失败，草稿仍在，调用者可以提交同一个编号重试。桌面适配器在界面报错后会取消这次编号，用户再点批准时可用修改后的正文重新准备。两种重试都只有在保存成功后才更新报告区。
-
-把待办放进 Tauri 的 `State<Mutex<_>>`，同一个窗口重复点击时，两个 Rust 调用也会依次读写同一份状态。能力清单限定 `main` 可以调用的业务命令，Rust 仍然逐项校验操作和参数。应用数据的目录由 Rust 决定，WebView 没有任意文件或 Shell 命令。 [Tauri 能力清单](https://v2.tauri.app/security/capabilities/)
-
-```json file="../../../../lessons/stage-8/8-20-workbench-desktop/desktop/src-tauri/capabilities/workbench.json" lines="1-12"
-
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/main.rs" region="native-system"
 ```
 
-### 通知跟在保存后面
+`blocking_show` 会一直等到用户回答，所以只能在专门等待的线程上调用。在主线程上调用会卡死：确认框要靠主线程画出来，主线程却在等它。
 
-先把报告序列化成 JSON 并写到同一目录的临时文件。写入完整后，用硬链接为同一个文件创建最终的 `.json` 名称，再清理临时名称。列表只读取发布后的文件。硬链接是给已存在的文件加一个目录入口，目标同名时会失败，这里可以用它避免覆盖另一份报告。应用数据目录应在支持硬链接的本地文件系统上。这个做法解决读取半份 JSON 和目标重名覆盖，普通重启后可以再读。
+Electron 里是同样的分工。渲染进程用 `ipcRenderer.invoke` 提出请求（[5.16](/stage-5/5-16-electron-ipc/)），主进程用 `dialog.showMessageBox` 去问用户。
 
-```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/reports.rs" region="publish"
+这道确认有代价：用户多点一下。只给有后果的动作用它，比如写文件、付款、对外发送。查制度这种只读操作不要弹，弹得多了，用户会习惯性地点「保存」。
 
+### 写一半的文件不能被看到
+
+往 `report.json` 里写内容时，程序可能崩溃，电脑可能断电。文件已经存在，内容只有前半段，下次打开就读不出来。没有崩溃也会出问题：另一个命令恰好在这时列出报告，读到的也是半份。
+
+解决办法是先写一个别的名字，写完整了再改名。在同一个目录里改名是一步完成的，其他程序要么看到改名前，要么看到改名后，没有中间状态。
+
+<Figure
+  name="stage-8/8-20-workbench-desktop/report-files"
+  alt="状态图：.tmp 是正在写或写到一半断电的文件，列表忽略它；写完后改名成 .json，是内容完整的报告，列表会列出来，缺少的字段用默认值补上；内容读不出来的 .json 改名成 .damaged，列表只计数，文件留着方便找回。"
+  caption="图 2　用扩展名区分三种状态，不用另外记账"
+/>
+
+改名之前还要调用 `sync_all`。`write_all` 返回时，内容可能只到了操作系统的缓存，这时断电，改好名的文件里仍然可能是空的。`sync_all` 等内容真正写到磁盘才返回，所以它比较慢，要放到别的线程上：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/system.rs" lines="41-46"
 ```
 
-保存成功后，核心才调用 `Notifier`。这是小接口，判题时可以替换为记录次数的对象。原生程序通过 Rust 通知插件提交固定提醒，通知内容不携带报告正文。即使插件不可用，保存结果仍然成功。 [Tauri 通知插件](https://v2.tauri.app/plugin/notification/)
+### 旧文件和坏文件
+
+服务端改表结构时，可以先跑一次迁移脚本。桌面应用做不到：用户可能半年后才更新，那时他的电脑上还是半年前的文件。**新程序必须能读旧文件**，这是桌面端和服务端很大的一处不同。
+
+前端同学可以类比 `localStorage`：你上线了新的数据结构，用户浏览器里存的还是旧的。
+
+`serde` 遇到缺少的字段默认会报错。加上 `#[serde(default)]`，缺少时就用默认值。规则是：只加字段，新字段都带默认值；不改已有字段的名字和含义。8.19 的更新会退回旧版，旧程序也会读到新文件，`serde` 默认忽略不认识的字段，所以这个方向不用处理。
+
+坏文件是另一回事。磁盘出错、用户手动改过，都会让某个文件读不出来。这时有三种做法：
+
+- 整个列表报错。一份坏了，其余九十九份也看不到。
+- 跳过它，什么都不说。用户发现少了一份，却不知道去哪找。
+- 改名成 `.damaged` 留在原处，告诉用户有几份。这是本课的做法。
+
+不要自动删除读不出来的文件。它可能只坏了一个字符，用文本编辑器就能修好。
+
+### 一次只处理一份
+
+确认框开着的时候，用户可能又点了一次批准，脚本也可能连续调用十次。要是每次都弹一个，屏幕上会叠十个确认框。
+
+页面已经在保存时禁用了按钮，但页面的限制不算数。Rust 里用一个标记表示「有报告正在处理」，再来的直接返回 `busy`。为什么不用 `Mutex` 让后来的排队？排队意味着第一份处理完，立刻又弹出第二个，用户不知道它从哪来。对需要人回答的事情，拒绝比排队好。
+
+标记的难点是**放开**。`save_report` 有五个出口：内容不对、点了取消、写失败、线程出错、成功。每个出口都写一行「放开」，迟早会漏掉一个，之后所有保存都是 `busy`，只能重启。
+
+Rust 可以把「放开」绑在变量上。占住时得到一个 `Turn`，函数无论从哪里返回，`Turn` 离开作用域时都会自动执行 `drop`。它相当于 JS 的 `try … finally`，区别是不用每次记得写。
+
+<Figure
+  name="stage-8/8-20-workbench-desktop/save-steps"
+  alt="流程图：保存依次经过五步。核对内容，不合规矩返回 invalid_report；占住 Saving，已被占住返回 busy；系统确认框，点了取消返回 declined；写 .tmp 再改名成 .json，写失败返回 storage 并删掉 .tmp；最后发系统通知，发不出去时 notified 为 false，仍然算保存成功。"
+  caption="图 3　前四步失败就结束，第五步失败不影响结果"
+/>
+
+最后一步通知要放在保存之后。先通知再写盘，写失败了，用户看到「报告已保存」却找不到。反过来，保存成功而通知发不出去，报告也已经在了，返回 `notified: false` 让页面提示一句就够。
+
+`notified: true` 也只表示通知交给了操作系统。用户关掉了这个应用的通知，或者开着勿扰模式，系统不会告诉应用。重要的结果一定要在界面里能找到，通知只用来提醒。
 
 ## 动手写
 
-在仓库根目录执行 `pnpm lesson start 8.20`。起始代码准备好了类型、四份原文、报告编号生成函数、演示和所有函数签名。按下面三步补函数，完成每步后从仓库根运行 `pnpm lesson test 8.20`。
+起始工程能编译，但 `configure` 只交出了 `Backend`，一条命令都没有注册。你要写六个文件：
 
-### 第 1 步：按版本拿到原文，拼出引用
+| 文件 | 写什么 |
+| --- | --- |
+| `build.rs`、`capabilities/main.json` | 列出命令，给工作台窗口放行 |
+| `src/lib.rs` | 在 `configure` 里注册命令、状态和更新插件 |
+| `src/commands.rs` | 五个命令 |
+| `src/reports.rs` | 报告的格式和存储 |
+| `src/update.rs` | 安装之前先占住保存，只加两行 |
 
-改 `src/policy.rs` 里的 `read_policy`、`ask_policy` 和 `cite`。现成的 `POLICIES` 可以借用其中的静态字符串，数据由程序持有。把查到的 `Policy` 值返回即可。
+其余已经写好：`policy.rs` 按关键词查制度，`error.rs`、`guard.rs`、`site.rs` 和更新流程来自 8.19，`system.rs` 定义确认框和磁盘，`main.rs` 装配真窗口。
 
-- `read_policy` 同时比对库、文档和版本。有一项对不上时返回 `Error::UnknownPolicy`。
-- `ask_policy` 把问题去掉首尾空白，检查 1 到 240 个字符，再做关键词匹配。`住宿`、`酒店`、`过夜`、`TRAVEL-07` 匹配住宿，`报销期限`、`自然日`、`多久报销` 匹配差旅期限，`高铁`、`席别`、`二等座`、`TRANSPORT-02` 匹配差旅交通。未知库用 `UnknownPolicy`。
-- 住宿和期限默认使用差旅第 2 版，财务住宿与差旅交通默认使用第 1 版。识别 `v1`、`第1版`、`第 1 版` 这样的版本标记，忽略英文大小写。连续数字要完整读取，例如 `v10` 指第 10 版。英文标记的两侧以空格、中文或标点作为分界，避免截取单词内部的字母和数字。
-- 先检查版本。同一个版本重复出现只算一个，出现不同的显式版本时返回 `ambiguous`。只有一个显式版本时，若所选库没有该版本就返回 `UnknownPolicy`。接下来按条款匹配，匹配多个条款返回 `ambiguous`，没有匹配返回 `no_evidence`。匹配唯一条款时，指定版本须在该条款所属的文档中存在，否则返回 `UnknownPolicy`。
-- `cite` 用 `split_once` 找到完整摘录前的前缀，再用 `chars().count()` 计算码点起点和终点。引用的数据要来自找到的这一个 `Policy`。如果原文找不到摘录，返回 `UnknownPolicy`。
+| 完成 | 判题满足 |
+| --- | --- |
+| 第一步 | 3 条 |
+| 第二步 | 4 条 |
+| 第三步 | 9 条 |
+| 第四步 | 12 条 |
 
-卡住时看 `examples/steps/step1/src/policy.rs` 中的 `read_policy` 和 `cite`。选错版本或用了字节数时，可以直接把返回的区间拿去截原文。完成后应通过 2 条。
+### 第一步：接通命令和权限
 
-```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step1/src/policy.rs" region="requested-versions"
+先做一条最短的通路：页面提问，Rust 回答。命令只有一行，因为查制度的逻辑在 `policy.rs` 里：
 
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step1/src/commands.rs"
 ```
 
-```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step1/src/policy.rs" region="citation"
+这两个命令不碰磁盘，几微秒就返回，用普通函数即可。
 
+在 `src/lib.rs` 里注册它们。没有注册的命令，页面调用时会收到 `Command … not found`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step1/src/lib.rs" region="configure"
 ```
 
-### 第 2 步：让批准真正保存一份报告
+然后是权限。把规格里的命令一次列全，后面几步就不用再改这两个文件。`build.rs` 让 Tauri 为每条命令生成 `allow-…` 权限，把 `main` 换成下面这样，后面的 `check` 不用动：
 
-改 `src/reports.rs`。先接通待办，再接通文件。已有的 `report_id` 生成可用作文件名的编号。用于文件路径的编号来自 Rust，标题只作为 JSON 的值保存。
-
-- `Desktop::prepare` 只接受 `save_report`，去掉标题和正文首尾空白，分别检查 1 到 100 和 1 到 2000 个字符。校验失败返回 `UnsupportedAction` 或 `InvalidReport`。成功时把规范化草稿插入 `pending`，返回键。
-- `Desktop::reject` 删除这一个编号。`Desktop::confirm` 找到草稿后组装 `Report`。编号不存在都返回 `UnknownApproval`。先 `self.store.save(&report)?`，成功后再删除待办。暂时在 `Receipt` 里返回 `Notice::Unavailable`。
-- `FileStore::save` 准备目录，序列化报告，写临时文件后发布为 `编号.json`。目标名称已存在时保留原文件并返回 `Storage`。其它 I/O 或序列化错误也返回 `Storage`。参考上面的 `save` 片段和现成的导入。
-- `FileStore::list` 在目录还没创建时返回空列表；其它读取失败返回 `Storage`。枚举普通的 `.json` 文件，逐个反序列化成 `Report`，用报告编号排序后返回。`Desktop::reports` 已经把读取交给它。
-
-卡住时看 `examples/steps/step2/src/reports.rs` 的 `prepare`、`confirm` 和 `list`。试着先把模拟报告目录创建成普通文件，观察保存失败后能否复用同一个编号。完成后应通过 6 条。
-
-### 第 3 步：落盘后发通知，分别返回两个结果
-
-仍改 `src/reports.rs` 的 `Desktop::confirm`。在保存并消费待办以后调用 `self.notify.report_saved()`，把返回的 `Notice` 原样放进 `Receipt`。这样记录通知次数的替身和真正的系统通知可以使用同一个实现。判题会在通知调用中用新实例读取报告，确认这时已经能打开它。
-
-如需对照，下面的片段也是 `examples/steps/step3/src/reports.rs` 最终要得到的流程。完成后应通过 8 条。然后回到「打开完整的桌面应用」，用集成参考走查 5.18 界面上的批准和重开。
-
-```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step3/src/reports.rs" region="confirm"
-
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/build.rs" lines="1-14"
 ```
+
+`capabilities/main.json` 把它们交给 `main` 窗口：
+
+```json file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/capabilities/main.json"
+```
+
+这里没有 `dialog:default`、`notification:default` 和 `updater:default`。确认框、通知和更新都由 Rust 自己调用，页面用不到这些插件的命令。能力文件只管页面，不管 Rust 代码。也不要顺手加上 `core:default`，判题会列出多出来的权限。
+
+运行 `pnpm lesson test 8.20`，满足 3 条。运行 `pnpm lesson demo 8.20 --mine`，自己的窗口已经能核对制度、查看原文，「本地核对报告」会报错，因为还没有 `list_reports`。
+
+### 第二步：列出报告
+
+先补全 `src/reports.rs` 里的格式。起始代码里的 `Report` 是早期版本，只有编号、标题和正文。加上保存时间和依据，再加上返回给页面的 `Saved`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/reports.rs" region="report"
+```
+
+文件开头的引用换成这些，`list` 和后面的 `save` 都会用到：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step2/src/reports.rs" lines="1-10"
+```
+
+`ReportStore` 记住目录和磁盘。`list` 逐个处理目录里的文件，按扩展名分三种情况：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step2/src/reports.rs" lines="47-55"
+```
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step2/src/reports.rs" region="list"
+```
+
+- 目录不存在说明还没有保存过，返回空列表，不算错误。
+- `self.disk.read` 失败会让整个列表返回错误，因为这时多半是磁盘或权限有问题，继续读下去也没有意义。`from_slice` 失败只影响这一份。
+- 编号以时间开头并补足 13 位，按编号排序就是保存的先后。
+
+再写命令。读磁盘可能很慢，照 [8.18](/stage-8/8-18-tauri-commands/) 的做法，用 `async` 加 `spawn_blocking`。先换掉 `src/commands.rs` 开头的引用：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step2/src/commands.rs" lines="1-8"
+```
+
+再加上找目录的函数和命令：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step2/src/commands.rs" region="store"
+```
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step2/src/commands.rs" region="list-reports"
+```
+
+两个 `map_err` 处理两种失败：第一个是线程本身出错，第二个是读文件出错。目录从 `app.path()` 取，页面不能指定读哪里。最后注册它：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step2/src/lib.rs" region="configure"
+```
+
+现在满足 4 条。
+
+### 第三步：确认、保存、通知
+
+页面交来的 `draft` 可能是任何内容，先核对再用。`checked` 拿走原来的值，返回整理过的值，后面的代码就不会误用没核对的那份。它返回 `AppError`，文件开头要加一行 `use crate::error::AppError;`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/reports.rs" region="draft"
+```
+
+长度用 `chars().count()` 数。`text.len()` 数的是字节，一个汉字占 3 个字节，100 个字的标题会被误判。
+
+正文按 `\n` 分行之后逐行检查，标题和依据连 `\n` 也不能有。不能出现的字符由 `misleading` 判断，为什么不能只查换行符，见后面的「常见错误」：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/reports.rs" region="misleading"
+```
+
+`save` 先写 `.tmp`，再改名成 `.json`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/reports.rs" region="save"
+```
+
+`and_then` 只在写成功时才改名。两步中任何一步失败，都删掉临时文件再返回错误。
+
+命令把它们按图 3 的顺序串起来。`src/commands.rs` 开头加上 `use serde::Serialize;`，从 `crate::reports` 再引入 `Report` 和 `ReportDraft`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step3/src/commands.rs" region="save-report"
+```
+
+等用户回答、写磁盘、发通知都放进同一个 `spawn_blocking`。用户可能五分钟后才回来点确认，这个线程就等五分钟，主线程和其他命令照常工作。写成普通函数，等待期间窗口拖不动；只写 `async`，会占住运行异步任务的线程，[8.18](/stage-8/8-18-tauri-commands/) 讲过。判题会在确认和读写磁盘时检查自己在哪种线程上。`confirm(&draft)` 和 `save(&draft)` 用的是同一个变量，中间不要再改它。
+
+注册 `save_report`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/steps/step3/src/lib.rs" region="configure"
+```
+
+判题满足 9 条。运行自己的桌面版保存一份报告，再到应用数据目录里看它。macOS 在 `~/Library/Application Support/dev.mll.agent-workbench/reports`，Windows 在 `%LOCALAPPDATA%\dev.mll.agent-workbench\reports`：
+
+```text title="运行输出（一份报告）"
+{
+  "id": "1797913436087-0000b851-0000",
+  "title": "差旅制度核对",
+  "body": "住宿每晚最高报销 650 元。",
+  "savedAt": 1797913436087,
+  "sources": ["差旅与报销 · 第 2 版"]
+}
+```
+
+用文本编辑器删掉最后几行，重开应用，列表会提示有 1 份文件读不出来，其他报告都在。
+
+### 第四步：一次一份，接上更新
+
+在 `src/commands.rs` 开头加上 `use std::sync::atomic::{AtomicBool, Ordering};`，再写 `Saving` 和 `Turn`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/commands.rs" region="turn"
+```
+
+`AtomicBool` 是能被多个线程同时读写的布尔值。`swap` 一步完成「写入新值并取回旧值」。分成先读再写两步的话，两个线程可能都读到 `false`，都以为自己占到了。
+
+然后让 `save_report` 占住它。参数里多一个 `saving`，核对完内容以后调用 `begin`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/commands.rs" region="save-report"
+```
+
+变量名写成 `_turn`，不能写成 `_`。`let _ = …` 不保存值，`Turn` 立刻就被丢掉，等于没有占住。
+
+更新装好以后，页面会显示「重启应用」。报告还在等确认时重启，这份报告就丢了，所以重启也要先占住 `Saving`：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/commands.rs" region="restart"
+```
+
+安装更新也有同样的问题。8.19 讲过，Windows 上安装程序一启动，你的应用就会退出。打开 `src/update.rs`，引入 `crate::commands::Saving`，在 `use tauri::{…}` 里补上 `Manager`，再到 `download_and_replace` 里，在送出 `Verified` 之后加上：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/update.rs" lines="150-152"
+```
+
+放在下载完成之后，是因为下载可能要几分钟，这段时间里保存报告应该照常能用。占不到就返回 `busy`，更新还留着，处理完报告再点一次「安装更新」即可。
+
+最后在 `configure` 里交出两份状态，注册更新插件和其余命令。`default_version_comparator` 用的是 8.19 写的「只更新到更高的稳定版」：
+
+```rust file="../../../../lessons/stage-8/8-20-workbench-desktop/solution/src/lib.rs" region="configure"
+```
+
+全部 12 条满足。再运行一次自己的桌面版，点「检查更新」，会看到「现在查不到更新，稍后再试。」，因为 `tauri.conf.json` 里的更新地址是假的。
+
+### 打成安装包
+
+在仓库根目录运行：
+
+```bash
+node lessons/stage-8/8-20-workbench-desktop/examples/launch.mjs workspace/8.20 --bundle
+```
+
+脚本先构建页面，再用 `@tauri-apps/cli` 打包，产物在 `workspace/8.20/target/debug/bundle`。macOS 得到 `.app` 和 `.dmg`。页面目录通过一份覆盖配置换掉，其余都来自你的 `tauri.conf.json`：
+
+```js file="../../../../lessons/stage-8/8-20-workbench-desktop/examples/launch.mjs" region="overlay"
+```
+
+这个包没有签名。你自己的电脑能打开，发给同事会被系统拦下。正式发布需要的开发者证书、公证和更新私钥，见 [8.19](/stage-8/8-19-tauri-permissions-updates/) 的「真实发布还差什么」。
+
+## 设计取舍
+
+- **制度编译进程序，不放在磁盘上。** 用户改不了，也不用处理读取失败。代价是制度更新要发新版本。内容多、更新勤的话，应该像 8.19 的更新包一样下载、核对签名再使用。
+- **一份报告一个文件，不用数据库。** 几百份报告这样最简单，坏一份不影响其他，用户还能直接备份目录。要按条件搜索、要一次改多条记录时，再换成 SQLite。
+- **排队还是拒绝。** 需要人回答的事情一次一件，直接拒绝。不需要人参与的工作，比如批量导出，排队更合适。
+- **`sync_all` 之后仍有极小的窗口。** 文件内容已经在磁盘上，改名这一步还可能没有落盘，断电后只剩 `.tmp`，用户要重新批准一次。对核对报告可以接受。数据库会再同步一次目录，来补上这个窗口。
+- **执行过程不保存。** 时间线和草稿仍然只在页面里，重开应用后从头核对。只有用户批准过的结果值得长期保存。
+
+和 [5.16](/stage-5/5-16-electron-ipc/)、[5.17](/stage-5/5-17-electron-packaging/) 的 Electron 版放在一起看：
+
+| 问题 | Electron | Tauri |
+| --- | --- | --- |
+| 页面能调用什么 | 预加载脚本里 `exposeInMainWorld` 的函数 | 能力文件放行的命令 |
+| 谁来问用户 | 主进程的 `dialog` | Rust 里的 `dialog` 插件 |
+| 磁盘慢时 | 用异步 `fs`，避免同步调用 | `async` 命令加 `spawn_blocking` |
+| 页面在各平台上 | 自带 Chromium，表现一致 | 用系统的 WebView，要在各平台上测 |
+
+两边的安全边界在同一个位置：页面提出请求，有权限的一侧核对、询问、执行。
 
 ## 常见错误
 
-### 第 1 版的出处也打开了 650 元
+### 确认只在页面里做，Rust 收到就保存
 
-按文档名找最新版会把已经生成的引用带到错误的制度。用 `read_policy("travel", "expense-policy", 1)` 对照第 2 版和同名的财务制度。三项同时相等才返回原文。
+页面有确认按钮，测试时也一切正常。但只要有一段脚本混进页面，它不用经过按钮就能调用 `save_report`。判题直接从窗口发起调用，会报「没有请用户确认」。确认必须由 Rust 发起，见第三步。问的内容也要完整，截短了再问和没有问差不多。
 
-### 能看到回答，但核验引用提示区间不一致
+### 直接写正式文件，列表读到半份报告
 
-`str::len` 得到 UTF-8 的字节数。碰到汉字或 🧳 时，用这个数切码点数组会从别处开始。用 `chars().count()` 计算前缀和摘录的长度。
+`File::create("….json")` 之后再慢慢写，写的过程中列表已经能看到这个文件。它内容不完整，`list` 会把它当成坏文件改名，等于亲手弄丢了一份正在保存的报告。先写 `.tmp`，完整了再改名。
 
-### 点「拒绝」之后，在本地报告里还能看见草稿
+### 一份坏文件让整个列表打不开
 
-把预备动作写成了保存。运行演示，批准之前的报告数应是 0。把磁盘操作留在 `confirm`，`prepare` 只登记已经校验的草稿。
+在循环里对 `from_slice` 直接用 `?`，第一份坏文件就让整个函数返回。用 `match` 分开处理：读不出内容只影响这一份，磁盘错误才影响整个列表。
 
-### 修好目录后，重试仍报「找不到待确认操作」
+### 给报告加了字段，早期的文件都成了坏文件
 
-先从 `pending` 删除再写盘，写失败时已经丢失了重试输入。可以先借用草稿并构造报告，等 `save` 返回成功，再消费它的编号。
+新字段没有写 `#[serde(default)]`，`serde` 会因为缺少字段而拒绝旧文件。更糟的是坏文件会被改名，用户更新一次，以前的报告全都不见了。改格式前先拿一份旧文件来测。
 
-### 报告写失败，通知却说「已保存」
+### 用锁排队，第二次保存一直等
 
-通知在写入之前执行，或遇到存储错误仍尝试提交。通知替身可以在调用发生的那一刻重开文件目录。把通知放在 `save` 成功和移除待办之后。
+用 `Mutex` 或循环等待来保证「一次一份」，第二次调用会停在那里，页面一直转圈，直到第一个确认框关掉，紧接着又弹出一个。改成占不到就返回 `busy`。
 
-### 系统通知关掉后，批准操作显示报告保存失败
+### 只拦了换行符，正文还是被挤出确认框
 
-报告和系统通知是两次独立操作。已写完的记录仍能在报告列表打开。此时 `Receipt` 应包含报告和 `Notice::Unavailable`。
+检查写成 `!text.contains(['\n', '\r'])`，用回车试过，确实拒绝了。但系统排版时会换行的字符还有好几个：U+2028（行分隔符）、U+2029（段分隔符）、U+000C（换页）、U+0085（下一行）。标题没超过 100 个字，正文也只算一行，框却高出屏幕，用户看不到正文，也可能点不到按钮。
+
+逐个补漏很容易再漏，要按类别拒绝。Rust 的 `char::is_control()` 能认出换页、U+0085 和制表符，但 U+2028、U+2029 在 Unicode 里属于分隔符，不算控制字符，要单独写上。U+202E 这类字符不换行，却会颠倒后面文字的显示顺序，存下的是 12，框里看到的是 21，所以一起拒绝。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="用户问了差旅第 1 版，后来切到财务会话。原来的引用该怎么打开？"
+  question="有人建议去掉系统确认框，改成：prepare_report 返回一个随机编号，页面批准时带着编号调用 confirm_report。页面被注入脚本时，这能防住自动保存吗？"
   options={[
-    '用 travel、expense-policy 和版本 1 回读',
-    '用当前财务会话的知识库和引用里的版本回读',
-    '用 travel 找版本号最大的 expense-policy，再核对原文',
-    '按制度显示标题查找文档，取第一条匹配结果',
-  ]}
-  answer={1}
-  explanation="旧引用锁定了提问时的库、文档和版本。切换到财务库，即使文档编号和版本号一致，也会打开另一份原文。"
-/>
-
-<Quiz
-  type="single"
-  question="原文前缀有汉字和 🧳，前端用 Array.from(markdown) 后按 start、end 截取。Rust 怎样算 start？"
-  options={[
-    '先把前缀转成 UTF-8 字节数组再数出它的长度',
-    '调用前缀的 chars().count()',
-    '用 encode_utf16().count()，因为前端是 JavaScript',
-    '数前缀里的换行符，再乘当前行的平均长度',
-  ]}
-  answer={2}
-  explanation="Rust 的 chars 和这里的 Array.from 都按码点迭代。JS 字符串的 length 才按 UTF-16 代码单元计数。"
-/>
-
-<Quiz
-  type="single"
-  question="工作台能查询制度，但打开保存目录发现它是一个普通文件。第一次批准失败后，核心应该做什么？"
-  options={[
-    '删掉待办，把错误写成一条内部报告',
-    '删掉待办，仍然交给系统发出保存成功通知',
-    '保留当前待办，返回存储错误',
-    '使用当前工作目录写入，把保存目录改成项目目录',
+    '能，编号是随机的，脚本猜不出来',
+    '能，编号只能用一次',
+    '不能，脚本也能调用 prepare_report 拿到编号',
+    '不能，编号会显示在开发者工具里，容易被别人抄走',
   ]}
   answer={3}
-  explanation="写入失败时还没有产生可打开的报告。保留待办才能在存储修好后用同一编号重试。改写工作目录会把报告保存到调用者未指定的位置。"
+  explanation="随机编号防的是「没拿到编号的人」。脚本运行在页面里，和页面有同样的权限，先调用一次拿编号，再调用一次确认就行。要证明是人点的，确认必须发生在页面碰不到的地方。"
 />
 
 <Quiz
   type="single"
-  question="新报告已写入磁盘，随后系统通知适配器返回 Unavailable。界面应该怎样显示？"
+  question="下面哪种写法能让 Saving 在 save_report 返回时放开？"
   options={[
-    '清掉已保存的报告，要求用户重新批准原草稿',
-    '只显示通知不可用，等系统可用再来读报告',
-    '显示待批准，让同一个编号继续尝试保存一次',
-    '报告已保存，系统通知不可用',
-  ]}
-  answer={4}
-  explanation="通知是保存后的动作。关闭通知不会撤销报告，也不需要重新保存一次。"
-/>
-
-<Quiz
-  type="single"
-  question="在桌面版点击「查看原文」时，5.18 的界面通过哪一层拿到 Rust 返回的原文？"
-  options={[
-    '替换后的 Knowledge 调用 Tauri 命令',
-    'Timeline 从 Web 版的任务回放事件里取整篇原文',
-    'React 直接用报告文件名读系统上的任意 JSON 文件',
-    '开发服务器模拟一份相同版本，再把数据交给页面',
-  ]}
-  answer={1}
-  explanation="前端通过适配层调用 read_policy，再沿用 5.18 的摘录核验。时间线的证据只含引用和摘录，原文需要回读。"
-/>
-
-<Quiz
-  type="single"
-  question="WebView 的能力清单只允许发起五种工作台命令。为什么 prepare_report 还要判断操作名是否合法？"
-  options={[
-    '为了让 Vite 给包含未知操作名的代码报编译错误',
-    '权限只决定命令能否进入，参数仍要检查',
-    '操作名只用于通知展示，报告执行时可以省略检查',
-    '应用从所有已保存报告中推断本次有效的操作名',
+    'let _ = saving.begin()?;',
+    'let _turn = saving.begin()?;',
+    'saving.begin()?;',
+    '三种都可以，返回时都会执行 drop',
   ]}
   answer={2}
-  explanation="能调用命令时，仍然可以传进无效的操作或报告数据。Rust 函数必须自己守住业务输入边界。"
+  explanation="另外两种写法里，Turn 在这一行结束时就被丢掉，标记马上放开，后面等于没有占住。绑定到有名字的变量，它才会活到函数返回。名字以下划线开头，只是告诉编译器不用提醒「变量没有使用」。"
+/>
+
+<Quiz
+  type="multi"
+  question="保存到一半时电脑断电。重新开机后，reports 目录里可能出现哪些情况？"
+  options={[
+    '只有一个 .tmp，列表里没有这份报告',
+    '有一个完整的 .json，列表里能看到',
+    '有一个只写了前半段的 .json',
+    '什么都没有多出来',
+  ]}
+  answer={[1, 2, 4]}
+  explanation="断在写 .tmp 期间，留下 .tmp 或什么都没有；断在改名之后，得到完整的 .json。改名之前已经用 sync_all 把内容写到磁盘，所以正式文件不会只有半份。这也是写文件要分两步的原因。"
+/>
+
+<Quiz
+  type="single"
+  question="1.1.0 给 Report 加了字段 tags: Vec<String>，没有写 #[serde(default)]。用户从 1.0.0 更新上来，第一次打开会看到什么？"
+  options={[
+    '以前的报告都在，tags 是空的',
+    '应用打不开，提示缺少字段',
+    '列表为空，提示有多份文件读不出来',
+    '以前的报告都在，但不能再次编辑',
+  ]}
+  answer={3}
+  explanation="serde 遇到缺少的必填字段会返回错误，list 把它们当成坏文件，全部改名成 .damaged。文件没有丢，但用户会以为丢了。发布前用旧版本保存的文件跑一次，就能发现。"
+/>
+
+<Quiz
+  type="single"
+  question="在 save_report 里不用 spawn_blocking，直接在 async 函数中调用 system.confirm(&draft)。最可能出现什么问题？"
+  options={[
+    '编译不通过，async 函数里不允许出现会阻塞线程的调用',
+    '确认框弹不出来，应用立刻退出',
+    '用户没回答之前，一个运行异步任务的线程一直被占着',
+    '没有区别，async 函数会自动换到别的线程',
+  ]}
+  answer={3}
+  explanation="async 不会让阻塞的代码自动让出线程。这个线程要等到用户回答才能做别的事，同时多来几次这样的调用，所有异步命令都会停住。spawn_blocking 用的是专门等待的线程，占住也不影响其他任务。"
+/>
+
+<Quiz
+  type="single"
+  question="能力文件里没有 dialog 和 notification 插件的任何权限，为什么确认框和通知仍然能用？"
+  options={[
+    '默认权限里已经包含了这两个插件',
+    '它们由 Rust 代码调用，能力文件只限制页面',
+    'allow-save-report 会自动带上它用到的插件',
+    '开发模式下不检查插件的权限',
+  ]}
+  answer={2}
+  explanation="能力文件检查的是从 WebView 发来的调用。Rust 代码是可信的一侧，直接调用插件的 Rust 接口，不经过这道检查。所以页面不需要这些权限，也就不该给它。"
 />
 
 ## 练习
 
 <Command step={1} title="开始练习" command="pnpm lesson start 8.20" />
-<Command step={2} title="判题" command="pnpm lesson test 8.20" />
-<Command step={3} title="运行自己的核心" command="pnpm lesson demo 8.20 --mine" />
+<Command step={2} title="运行判题" command="pnpm lesson test 8.20" />
+<Command step={3} title="运行自己的桌面版" command="pnpm lesson demo 8.20 --mine" />
 
-- 按知识库、文档和版本读取制度原文
-- 离线核对返回能还原的码点引用，无证据或多个匹配时拒答
-- 只受理有效的保存报告操作
-- 报告经一次批准才保存，拒绝和重复批准都不写入
-- 重新打开工作台后读回已保存的本地报告
-- 写入失败时保留待确认内容供重试
-- 报告成功落盘后才通知一次
-- 通知不可用时仍返回已保存的报告
+判题一共 12 条要求：
+
+- ask_policy 给出答案和引用，引用按字符位置能在 read_policy 的原文里找到
+- 问题不合规矩、制度没有登记时，页面收到 code 和 message；没有依据时拒答
+- 只有工作台窗口能调用命令，外部网页、其他窗口和插件自带的命令都不行，页面也不能向外部网站发请求
+- list_reports 按保存先后列出报告，早期的文件照样能读，损坏的文件挪到一边
+- save_report 先核对内容，再由用户在系统确认框里决定，点取消就什么都不写
+- 确认框里写全了要保存的内容，存进磁盘的就是用户看到的那一份
+- 确认框还开着时再次保存返回 busy，不会弹出第二个，也不会存两份
+- 等用户回答和磁盘很慢时，主线程和其他命令都不受影响，写了一半的报告不会出现在列表里
+- 写盘失败返回 storage，不留下文件，再保存一次就能成功
+- 报告落盘以后才发系统通知，通知发不出去也算保存成功
+- 页面用自己的命令检查和安装更新，只提示稳定版，下载停住时会放弃，装好以后可以重启
+- 报告没处理完时 install_update 和 restart_app 返回 busy，处理完再试就能成功
+
+判题通过后，在自己的窗口里再检查三件判题看不到的事：
+
+1. 确认框开着时拖动窗口、切换会话，界面仍然响应。
+2. 打开开发者工具，执行 `__TAURI__.core.invoke('save_report', { draft: { title: '偷偷保存', body: '测试' } })`，应该弹出确认框，点取消后列表里没有它。
+3. 在系统设置里关掉这个应用的通知，再保存一份。没有通知弹出来，页面仍然提示「报告已保存。」，报告也在列表里。
+
+两道选做题，不判题：
+
+- 给报告加一个 `tags` 字段，先写测试证明旧文件仍然能读，再改代码。
+- 加一个「导出」命令，用系统的保存对话框选位置。想一想：路径由页面传来，和由 Rust 从对话框拿到，有什么区别。
+
+### 和第 12 阶段的关系
+
+[12.22](/stage-12/12-22-desktop-sync/) 还会写一个桌面端，代码在仓库的 `projects/stage12/desktop`。两者的分工不同：
+
+| | 本课 | 第 12 阶段 |
+| --- | --- | --- |
+| 数据的主人 | 用户自己的电脑 | 服务器，本机只是副本 |
+| 断网时 | 所有功能都能用 | 先存草稿，联网后补发 |
+| 本地存储 | 一份报告一个 JSON 文件 | SQLite，草稿和待发请求一起提交 |
+| 主要难点 | 确认、落盘、旧格式 | 重发不重复、多台设备改了同一处 |
+| 访问服务器 | 只有查更新 | 由 Rust 带着令牌去请求，页面拿不到令牌 |
+
+页面只能调用具名命令、参数在 Rust 里核对、数据按用户目录存放，这几条在第 12 阶段原样沿用。把本课的 `reports.rs` 换成能同步的存储，就是那一课的起点。
 
 ## 小结
 
-- Web 工作台的渲染和事件回放可以随 Tauri 资源一起发布。Tauri 命令连接 React 和 Rust 的本机能力。
-- 制度身份由库、文档和版本组成，码点区间让摘录可以验证。
-- 审批编号只在持久化成功以后消费，通知结果单独回报。
+- 页面依赖接口，换一个实现就能从网页变成桌面应用。
+- 有后果的动作由 Rust 弹系统确认框，不相信页面说的「用户同意了」；框里写全要保存的内容，放不下的就不收。
+- 先写临时文件，同步到磁盘，再改名；失败就清理干净。
+- 新字段都带默认值，坏文件改名留着，一份出错不影响其他。
+- 用 `Turn` 这样离开作用域就放开的值，不会漏掉任何一个出口。
+- 会等待的工作放进 `spawn_blocking`；需要人回答的事情，忙时直接拒绝。
 
 ## 延伸阅读
 
-- [Tauri 调用 Rust 命令](https://v2.tauri.app/develop/calling-rust/)
-- [Tauri 能力清单与窗口](https://v2.tauri.app/security/capabilities/)
-- [Tauri 通知插件](https://v2.tauri.app/plugin/notification/)
-- [Rust 标准库 hard_link](https://doc.rust-lang.org/std/fs/fn.hard_link.html)
+- [对话框插件](https://v2.tauri.app/plugin/dialog/)和[通知插件](https://v2.tauri.app/plugin/notification/)
+- [Tauri 的安全模型](https://v2.tauri.app/security/)：信任边界在哪里
+- [serde 的字段属性](https://serde.rs/field-attrs.html)：`default`、`rename`、`alias`
+- [Tauri 打包](https://v2.tauri.app/distribute/)：各平台的安装包格式

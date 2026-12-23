@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 
-const USAGE = '用法：pnpm contract --target <实现目录> [--junit <报告文件>] [-- 其他 vitest 参数]';
+const USAGE = `用法：pnpm contract --target <实现目录> [--extended] [--junit <报告文件>] [-- 其他 vitest 参数]
+--extended 只跑扩展集合 tests-extended/，默认只跑 tests/`;
 const packageDir = fileURLToPath(new URL('..', import.meta.url));
 
 const isWindows = process.platform === 'win32';
@@ -17,6 +18,7 @@ function parseCommandLine() {
       options: {
         target: { type: 'string' },
         junit: { type: 'string' },
+        extended: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
       allowPositionals: true,
@@ -52,6 +54,10 @@ const startupTimeoutMs = readStartupTimeout(target);
 const runDir = mkdtempSync(join(tmpdir(), 'agent-core-contract-run-'));
 const pidDir = join(runDir, 'pids');
 mkdirSync(pidDir);
+const progressReporter = join(
+  packageDir,
+  '../../../packages/lesson-cli/src/progress/vitest-reporter.ts',
+);
 const reporterArgs =
   values.junit === undefined
     ? []
@@ -59,6 +65,8 @@ const reporterArgs =
         '--reporter=default',
         '--reporter=junit',
         `--outputFile.junit=${resolve(baseDir, values.junit)}`,
+        // 判题命令要边跑边记下结果，超时被强制结束时才有东西可以显示
+        ...(process.env.MLL_JUDGE_PROGRESS === undefined ? [] : [`--reporter=${progressReporter}`]),
       ];
 
 const vitest = spawn(
@@ -70,6 +78,7 @@ const vitest = spawn(
     env: {
       ...process.env,
       CONTRACT_TARGET: target,
+      CONTRACT_SUITE: values.extended === true ? 'extended' : 'default',
       CONTRACT_RUN_DIR: runDir,
       CONTRACT_STARTUP_TIMEOUT_MS: String(startupTimeoutMs),
     },

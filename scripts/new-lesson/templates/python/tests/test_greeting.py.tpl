@@ -11,3 +11,8 @@ def test_greet(greeting: ModuleType) -> None:
         expected="你好，小明",
         actual=greeting.greet("小明"),
     )
+    assert_equal(
+        "换一个名字，问候语也要跟着变",
+        expected="你好，小红",
+        actual=greeting.greet("小红"),
+    )

@@ -8,6 +8,11 @@ export function startHeartbeat(
 ): () => void {
   const timer = setInterval(() => {
     for (const connection of connections) {
+      // 积压太多时网关自己停下了读取，pong 到了也读不到：这一轮不判断，慢客户端的计时会处理它
+      if (connection.ws.isPaused) {
+        connection.alive = true;
+        continue;
+      }
       if (!connection.alive) {
         // 对端没有回应，关闭握手也不会有回应：terminate 直接销毁套接字，不等 closeTimeout
         connection.ws.terminate();

@@ -23,7 +23,7 @@ export function ProjectPicker({
   const projects = catalog.status === 'loaded' ? catalog.projects : [];
   const published = projects.filter((project) => project.activeVersion !== null);
   const project = published.find((item) => item.id === value);
-  const version = project?.versions.find((item) => item.version === project.activeVersion);
+  const version = project?.active;
   const valid = !value || !!version;
 
   useEffect(() => onSelectionValidityChange?.(valid), [onSelectionValidityChange, valid]);

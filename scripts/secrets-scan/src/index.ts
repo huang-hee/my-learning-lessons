@@ -5,6 +5,7 @@ import {
   allowlistEntry,
   GitError,
   gitRepositoryProblem,
+  isAllowed,
   listRepositoryFiles,
   MAX_FILE_BYTES,
   readAllowlist,
@@ -26,6 +27,11 @@ function summary(count: number): string {
   return count === 0 ? '没有发现密钥' : `发现 ${count} 处疑似密钥：`;
 }
 
+function allowedNote(all: readonly Finding[], left: readonly Finding[]): string {
+  const allowed = all.length - left.length;
+  return allowed > 0 ? `（另有 ${allowed} 处已在 ${ALLOWLIST_FILE} 里放行）` : '';
+}
+
 const problem = gitRepositoryProblem(repoRoot);
 if (problem !== undefined) {
   console.error(`无法确定哪些文件会被提交：${problem}`);
@@ -37,8 +43,11 @@ try {
   for (const line of allowlist.problems) console.log(line);
 
   const files = scanFiles(repoRoot, listRepositoryFiles(repoRoot));
-  console.log(`仓库文件：扫描了 ${files.scanned} 个文件，${summary(files.findings.length)}`);
-  report(files.findings);
+  const fileFindings = files.findings.filter((finding) => !isAllowed(finding, allowlist));
+  console.log(
+    `仓库文件：扫描了 ${files.scanned} 个文件，${summary(fileFindings.length)}${allowedNote(files.findings, fileFindings)}`,
+  );
+  report(fileFindings);
   if (files.tooLarge.length > 0) {
     console.log(
       `有 ${files.tooLarge.length} 个文件超过 ${MAX_FILE_BYTES / 1024 / 1024} MB，没有扫描：`,
@@ -51,22 +60,23 @@ try {
   if (history === undefined) {
     console.log('提交记录：还没有提交，没有可扫描的记录');
   } else {
-    historyFindings = history.findings.filter(
-      (finding) => !allowlist.entries.has(allowlistEntry(finding)),
-    );
-    const allowed = history.findings.length - historyFindings.length;
+    historyFindings = history.findings.filter((finding) => !isAllowed(finding, allowlist));
     console.log(
-      `提交记录：扫描了 ${history.commits} 个提交，${summary(historyFindings.length)}${allowed > 0 ? `（另有 ${allowed} 处已在 ${ALLOWLIST_FILE} 里放行）` : ''}`,
+      `提交记录：扫描了 ${history.commits} 个提交，${summary(historyFindings.length)}${allowedNote(history.findings, historyFindings)}`,
     );
     report(historyFindings);
   }
 
-  if (files.findings.length > 0) {
+  if (fileFindings.length > 0) {
     console.log('');
     console.log(
       '仓库文件里的：把密钥移到环境变量或不进仓库的 .env 文件；确实是故意写的假值（如测试数据）时，',
     );
-    console.log(`在同一行加注释「${ALLOW_MARKER}」。`);
+    console.log(`在同一行加注释「${ALLOW_MARKER}」。加不了注释的文件（如 JSON），在仓库根目录的`);
+    console.log(`${ALLOWLIST_FILE} 里逐条放行，每条后面写原因，如：`);
+    for (const finding of fileFindings) {
+      console.log(`  ${allowlistEntry(finding)} 原因：<为什么可以放行>`);
+    }
   }
   if (historyFindings.length > 0) {
     console.log('');
@@ -82,7 +92,7 @@ try {
     console.log('太大的文件不应该进仓库：确认里面没有密钥后加到 .gitignore，或者拆小。');
   }
   const failed =
-    files.findings.length +
+    fileFindings.length +
     historyFindings.length +
     files.tooLarge.length +
     allowlist.problems.length;

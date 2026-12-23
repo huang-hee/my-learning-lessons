@@ -1,32 +1,34 @@
 use axum::{
     extract::{Request, State},
-    http::{
-        StatusCode,
-        header::{AUTHORIZATION, WWW_AUTHENTICATE},
-    },
+    http::{HeaderMap, header::AUTHORIZATION},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
 };
+use sha2::{Digest, Sha256};
 
-use crate::AppState;
+use crate::{error::ApiError, fixture::AppState};
 
 pub async fn require_bearer(
     State(state): State<AppState>,
     request: Request,
     next: Next,
-) -> Response {
-    let mut headers = request.headers().get_all(AUTHORIZATION).iter();
-    let credentials = headers
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '));
-
-    let valid = credentials.is_some_and(|(scheme, token)| {
-        scheme.eq_ignore_ascii_case("Bearer") && token.trim_start_matches(' ') == &*state.token
-    }) && headers.next().is_none();
-
-    if valid {
-        return next.run(request).await;
+) -> Result<Response, ApiError> {
+    let token = bearer(request.headers()).ok_or(ApiError::Unauthorized)?;
+    if <[u8; 32]>::from(Sha256::digest(token)) != state.token_hash {
+        return Err(ApiError::Unauthorized);
     }
-    (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, "Bearer")]).into_response()
+    Ok(next.run(request).await)
+}
+
+/// 取出唯一一个 Authorization 头里的凭据。方案名不分大小写，后面可以有多个空格。
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = value.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("Bearer")
+        .then(|| token.trim_start_matches(' '))
 }

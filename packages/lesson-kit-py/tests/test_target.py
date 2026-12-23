@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from lesson_kit import LessonKitError, import_target, target_dir
+from lesson_kit import LessonKitError, environment_problem, import_target, target_dir
 from lesson_kit import _target as target_module
 
 
@@ -97,3 +97,13 @@ def test_name_clash_with_loaded_module(target: Path) -> None:
     write(target / "json.py", "")
     with pytest.raises(LessonKitError, match="已经加载的模块重名"):
         import_target("json")
+
+
+def test_environment_problem_is_written_for_the_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = tmp_path / "environment"
+    monkeypatch.setenv("MLL_JUDGE_ENVIRONMENT", str(note))
+    with pytest.raises(LessonKitError, match="不是练习代码的问题"):
+        environment_problem("端口被占了")
+    assert note.read_text(encoding="utf-8") == "端口被占了"

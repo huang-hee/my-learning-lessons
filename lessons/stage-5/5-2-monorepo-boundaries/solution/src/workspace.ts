@@ -7,11 +7,24 @@ export interface WorkspacePackage {
   dependencies: Record<string, string>;
 }
 
-interface PackageManifest {
-  name: string;
-  dependencies?: Record<string, string>;
-}
+type DependencyField =
+  'dependencies' | 'devDependencies' | 'peerDependencies' | 'optionalDependencies';
+type PackageManifest = { name: string } & Partial<Record<DependencyField, Record<string, string>>>;
 
+// region dependencies
+/** 四个字段里的工作区内部依赖都算边；第三方依赖的变化由锁文件和包清单体现 */
+function internalDependencies(manifest: PackageManifest): Record<string, string> {
+  const declared = {
+    ...manifest.optionalDependencies,
+    ...manifest.peerDependencies,
+    ...manifest.devDependencies,
+    ...manifest.dependencies,
+  };
+  return Object.fromEntries(Object.entries(declared).filter(([name]) => name.startsWith('@desk/')));
+}
+// endregion dependencies
+
+// region read
 export function readWorkspace(root: string): Map<string, WorkspacePackage> {
   const dir = join(root, 'packages');
   const packages = new Map<string, WorkspacePackage>();
@@ -27,11 +40,12 @@ export function readWorkspace(root: string): Map<string, WorkspacePackage> {
     packages.set(manifest.name, {
       name: manifest.name,
       dir: packageDir,
-      dependencies: manifest.dependencies ?? {},
+      dependencies: internalDependencies(manifest),
     });
   }
   return packages;
 }
+// endregion read
 
 // region boundary
 export function assertBoundaries(packages: ReadonlyMap<string, WorkspacePackage>): void {

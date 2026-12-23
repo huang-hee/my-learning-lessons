@@ -2,86 +2,748 @@
 lesson: '9.5'
 language: java
 goals:
-  - 说清受检异常如何把失败交给调用方
-  - 写出带 cause 的领域异常
-  - 用 try-with-resources 关闭 Reader
-  - 判断空结果、缺失和读取失败的差别
+  - 说清受检异常和非受检异常的区别，判断一个失败该用哪一种
+  - 写出带错误码和 cause 的业务异常，从栈轨迹里找到根本原因
+  - 用 try-with-resources 管理资源，说清关闭的先后，以及关闭也失败时异常去了哪里
+  - 判断一段 catch 有没有把错误藏起来，写出正确的捕获范围
+  - 把底层异常一层层翻译成接口的错误响应，不泄露内部信息
 prerequisites:
   - '9.1'
   - '9.2'
+  - '9.4'
 ---
 
 ## 为什么需要
 
-文件、网络和队列读取都可能失败。方法需要把原始原因带给上层，同时保证异常路径关闭资源。本节在 `lesson.Main` 中用 Reader 演示这两个契约。
+用户把历史会话导入 Agent 服务。文件每行一条消息，写成「角色|token 数|内容」。某天有人反馈导入失败，日志里只有一行：
+
+```text
+导入失败
+```
+
+是文件不存在、第几行写错了，还是数据库断开了？都不知道。再过几天，服务开始报 `Too many open files`：每次读失败，打开的文件都没有关掉。
+
+这两个问题都出在异常处理上。这一节写一个导入器，不管哪里失败，日志里都有根本原因，文件和数据库都收拾干净，接口返回的是调用方看得懂的错误码。
+
+Java 的异常和 JS、PHP 看起来一样，都是 `try`、`catch`、`finally`、`throw`，但有几处不同：
+
+- 有一类异常，编译器会逼你处理，不处理就编译不过。
+- 关文件不用写在 `finally` 里，而且写在 `finally` 里很容易写错。
+- 一个异常身上可以带着另外几个异常：是谁引起的、后来又出了什么错。
+
+9.13 的统一错误响应、9.15 的事务回滚、9.19 的 Agent 服务，都建立在这一节的写法上。
 
 ## 原理
 
-`TaskException` 是受检异常，构造器同时接收上下文消息和 cause。`readFirstLine` 用 `try (Reader reader = source)`，因此正常返回和 `IOException` 路径都会关闭 Reader。空输入是合法结果，读取失败才包装成异常。
+### 能抛的只有一棵树上的类
 
-<Figure name="stage-9/9-5-exceptions-resources/overview" alt="Reader 在成功和失败路径都经过 try-with-resources 关闭，IOException 被包装为带 cause 的 TaskException。" caption="图 1　异常包装和资源关闭" />
+JS 什么值都能抛，`catch` 拿到的东西没有类型：
+
+```js file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/throw-anything.mjs"
+```
+
+```text title="node throw-anything.mjs 的输出"
+string undefined undefined
+object undefined undefined
+object 读取 travel 失败 连接断开
+```
+
+Java 只能抛 `Throwable` 和它的子类，这一点和 PHP 的 `Throwable` 接口相同。`catch` 写的是类型，抛出的异常是这个类型或它的子类，才会进这个 `catch`。
+
+<Figure
+  name="stage-9/9-5-exceptions-resources/throwable-tree"
+  alt="Throwable 有两个子类：Error 和 Exception。Error 下面是 OutOfMemoryError、StackOverflowError，非受检，不要捕获。Exception 下面分两支：RuntimeException 一支非受检，有 NullPointerException、IllegalArgumentException、UncheckedIOException 和这节课自己定义的 AgentException；其余的如 IOException、SQLException、InterruptedException 是受检异常，必须 catch 或写 throws。"
+  caption="图 1　异常的继承关系"
+/>
+
+- **`Error`**：JVM 自己出了问题，比如堆用完了。程序这时候做不了什么有用的事，不要捕获。注意它和 JS 的 `Error` 只是同名：JS 的 `Error` 对应的是 Java 的 `Exception`。
+- **`Exception`**：程序运行中的失败。它下面的 `RuntimeException` 单独成一支。
+
+名字以什么结尾、写在哪个包里都不影响，编译器只看它在哪一支。规则写成代码就是这样：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/Hierarchy.java" region="checked"
+```
+
+回到仓库根目录，进入示例目录运行。Java 可以直接运行单个源文件，不用先编译：
+
+```bash
+cd lessons/stage-9/9-5-exceptions-resources/examples
+java Hierarchy.java
+```
+
+```text title="运行输出"
+受检    FileNotFoundException → IOException → Exception → Throwable
+受检    SQLException → Exception → Throwable
+受检    InterruptedException → Exception → Throwable
+非受检  NullPointerException → RuntimeException → Exception → Throwable
+非受检  NumberFormatException → IllegalArgumentException → RuntimeException → Exception → Throwable
+非受检  UncheckedIOException → RuntimeException → Exception → Throwable
+非受检  OutOfMemoryError → VirtualMachineError → Error → Throwable
+非受检  StackOverflowError → VirtualMachineError → Error → Throwable
+```
+
+### 受检异常：编译器在强制什么
+
+`read` 会抛出 `IOException`，调用它的 `main` 没有理会：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/broken/Unhandled.java"
+```
+
+```text title="java broken/Unhandled.java 的输出"
+broken/Unhandled.java:9: error: unreported exception IOException; must be caught or declared to be thrown
+        System.out.println(read("travel"));
+                               ^
+1 error
+error: compilation failed
+```
+
+编译器只要求二选一：在这里 `catch`，或者在自己的方法签名上写 `throws IOException`，把这件事告诉再上一层。它**不要求你处理得对**，`catch` 里什么都不写照样能编译。所以受检异常保证的是「你知道这里会失败」，不是「你处理好了」。
+
+反过来，`try` 里没有代码会抛出某个受检异常，却写了它的 `catch`，也编译不过：
+
+```text title="java broken/NeverThrown.java 的输出（节选）"
+broken/NeverThrown.java:7: error: exception IOException is never thrown in body of corresponding try statement
+```
+
+这个检查只在编译时有。程序运行起来以后，JVM 抛出、捕获两种异常的过程没有区别。
+
+和你用过的几种语言放在一起看，差别在「这个函数会失败」写在哪里、忘了处理会怎样：
+
+| 语言 | 会失败这件事写在 | 忘了处理 |
+| --- | --- | --- |
+| JS、TS、PHP | 不写，看文档或源码 | 运行到那里才知道 |
+| Java 受检异常 | 方法签名的 `throws` | 编译不过 |
+| Java 非受检异常 | 不写，最多写在注释里 | 运行到那里才知道 |
+| Rust 的 `Result` | 返回类型 | 拿不到里面的值；整个丢掉时编译器警告 |
+| Go 的 `error` | 最后一个返回值 | 编译通过，带着零值继续跑 |
+
+（Go 在第 10 阶段学，这里先看它的位置。）
+
+受检异常和 `Result` 想解决的是同一个问题，但代价不同。Rust 里失败是一个普通的值，能放进集合、传给闭包，往上传只要一个 `?`。受检异常不是值，它写在签名上：最底层的方法多抛一种异常，中间每一层的 `throws` 都要跟着改；而且它和 Lambda 合不来，后面会看到。
+
+### 该用哪一种
+
+先问一句：**调用我的人，看到这个失败后能不能做点不一样的事？**
+
+| 失败的性质 | 用哪种 | 例子 |
+| --- | --- | --- |
+| 外部环境造成，写底层库 | 受检 | JDK 的 `IOException`、`SQLException` |
+| 调用方写错了代码 | 非受检 | 参数是负数，抛 `IllegalArgumentException` |
+| 业务代码里的失败 | 非受检，自己定义 | 会话不存在、数据库连不上 |
+
+第三行是如今 Java 服务端的主流做法，Spring 也这样做：它把数据库的各种 `SQLException` 都换成了非受检的 `DataAccessException`（[Spring 文档](https://docs.spring.io/spring-framework/reference/data-access/dao.html)）。原因有两个：
+
+- 一次请求要经过控制器、服务、存储好几层，中间的层对「数据库断开」什么也做不了。让它们每个方法都写上 `throws`，只是在重复抄写。
+- 真正统一处理的地方在最外层，一个就够。
+
+还有一个很实际的后果，9.15 会遇到：Spring 的事务默认只在抛出非受检异常时回滚。业务代码抛受检异常，数据可能写了一半就提交了。
+
+所以分工是：调用 JDK 和驱动时遇到受检异常，在紧挨着它的那一层接住，换成自己的非受检异常；再往上的代码就不用写 `throws` 了。换的时候有一件事不能忘，下一小节讲。
+
+### 栈轨迹从哪里看起
+
+`importSession` 调用 `readFile`，`readFile` 调用 `openDisk`，最里面抛出 `IOException`。`importSession` 接住它，换成 `ImportException`，一次不带原来的异常，一次带上：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/StackTraces.java" lines="21-36"
+```
+
+```text title="java StackTraces.java 的输出（节选）"
+---- 没有带上 cause ----
+StackTraces$ImportException: 导入 travel 失败
+	at StackTraces.importSession(StackTraces.java:26)
+	at StackTraces.lambda$main$0(StackTraces.java:16)
+	at StackTraces.print(StackTraces.java:40)
+	at StackTraces.main(StackTraces.java:16)
+---- 带上 cause ----
+StackTraces$ImportException: 导入 travel 失败
+	at StackTraces.importSession(StackTraces.java:25)
+	at StackTraces.lambda$main$1(StackTraces.java:18)
+	at StackTraces.print(StackTraces.java:40)
+	at StackTraces.main(StackTraces.java:18)
+Caused by: java.io.IOException: 磁盘 travel.txt 读到一半断开
+	at StackTraces.openDisk(StackTraces.java:35)
+	at StackTraces.readFile(StackTraces.java:31)
+	at StackTraces.importSession(StackTraces.java:23)
+	... 8 more
+```
+
+你运行时，每段 `main` 下面还有 5 行 `java.base/…` 和 `jdk.compiler/…`，那是 `java 文件名.java` 这种运行方式自己的代码，这里没有贴。
+
+第一段只告诉你「导入失败」，磁盘断开这件事已经找不回来了。第二段的读法：
+
+1. **先看最后一个 `Caused by`**。它是最早发生的那个异常，也就是根本原因。有好几个 `Caused by` 时，越往下越接近源头。
+2. **在它下面找第一行自己的代码**。最上面一行是抛出异常的位置，往下依次是谁调用了它。最上面几行常常是 JDK 或框架，跳过，停在第一个自己包名的行。
+3. **再回到开头那一行**，看业务上在做什么。
+
+`... 8 more` 不是丢了信息。`importSession` 再往外的 8 层，和上面那个异常的最后 8 行一模一样，所以省略。JS 里从 `error.stack` 看到的是一样的东西，只是 JS 习惯先看最上面，而 Java 有好几段，要先跳到最后一段。
+
+`cause` 靠构造方法的最后一个参数带上，和 JS 的 `new Error(message, { cause })` 是一回事。自己定义异常类时，要写一个接收它的构造方法，再交给 `super(message, cause)`。
+
+记日志时也一样，要把整个异常交给日志库，而不是只取一句话：
+
+```text
+log.error("导入失败：" + e.getMessage());   只留下一句话，没有栈轨迹，也没有 Caused by
+log.error("导入失败，会话 {}", id, e);      最后一个参数传异常本身，打印完整的栈轨迹
+```
+
+### 不要在 `finally` 里 `return`
+
+`try` 里不管是正常走完、`return`，还是抛出异常，离开之前都会执行 `finally`。例外只有进程自己没了：调用 `System.exit(0)`、被 `kill -9`、断电。所以「绝对不能漏」的收尾，比如转账，不能只靠它。
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/FinallyOrder.java" region="order"
+```
+
+```text title="java FinallyOrder.java 的输出（节选）"
+  1 try 开始
+  2 try 结束
+  4 finally
+不出错时返回：try 的结果
+  1 try 开始
+  3 catch：出错了
+  4 finally
+出错时返回：catch 的结果
+```
+
+`try` 和 `catch` 里的 `return` 不会马上离开方法：先算好返回值，存起来，执行完 `finally` 才真正返回。这和 JS、PHP 相同。于是有两个推论。
+
+第一，返回值已经算好了，`finally` 里再改变量没有用：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/FinallyOrder.java" region="local"
+```
+
+```text title="运行输出（节选）"
+finally 里改变量：1
+```
+
+第二，`finally` 里自己写了 `return`，会把前面存着的结果顶掉。前面如果是一个正要抛出去的异常，它就消失了：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/FinallyOrder.java" region="swallow"
+```
+
+```text title="运行输出（节选）"
+finally 里 return：一切正常
+```
+
+数据库断开了，调用方得到的却是「一切正常」，日志里也没有任何记录。`finally` 里抛出新的异常，效果相同：旧的被顶掉。所以 `finally` 只做收尾，不 `return`，也不能让收尾的代码抛出异常。后一条很难做到，因为关文件、关连接本身就会失败。
+
+### `try-with-resources`：按相反的顺序关，谁的异常都不丢
+
+用完要关的东西叫资源：文件、数据库连接、网络连接。它们占着操作系统的句柄，垃圾回收管的是内存，不能指望它按时关文件。
+
+Java 给这类东西定了一个接口 `AutoCloseable`，只有一个方法 `close()`。实现了它，就能写在 `try` 后面的括号里，离开时自动关闭。不管是正常结束、`return`，还是抛出异常，都会关：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/CloseOrder.java" region="resource"
+```
+
+这个 `Resource` 故意在关闭时出错。打开两个，再在使用时抛出第三个异常：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/CloseOrder.java" region="with-resources"
+```
+
+同样的事手写在 `finally` 里：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/CloseOrder.java" region="by-hand"
+```
+
+`report` 打印最后抛出来的是哪个异常，它身上还挂着谁：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/CloseOrder.java" region="report"
+```
+
+```text title="java CloseOrder.java 的输出"
+---- try-with-resources ----
+  打开 连接
+  打开 语句
+  使用 语句
+  关闭 语句
+  关闭 连接
+抛出来的是：查询超时
+  被抑制的：关闭 语句 失败
+  被抑制的：关闭 连接 失败
+---- 手写 finally ----
+  打开 连接
+  关闭 连接
+抛出来的是：关闭 连接 失败
+```
+
+手写的那段，「查询超时」不见了，只剩下「关闭失败」。照着这条日志去查，方向就错了。`try-with-resources` 抛出来的是最先发生的那个，关闭时的错误用 `addSuppressed` 挂在它身上，用 `getSuppressed()` 取出来，打印栈轨迹时会显示成 `Suppressed: …`。
+
+<Figure
+  name="stage-9/9-5-exceptions-resources/close-order"
+  alt="六个步骤从上到下：打开连接、打开语句、执行 try 块并抛出查询超时、关闭语句失败、关闭连接失败、最后才轮到 catch 和 finally。查询超时成为主异常，最后抛出来的是它；两个关闭失败的异常放进主异常的 getSuppressed。"
+  caption="图 2　三处都失败时，先后顺序和各个异常的去向"
+/>
+
+从图里能读出三条规则：
+
+- 后打开的先关。语句要靠连接才能用，所以先关语句。
+- 前一个关闭失败，后一个照样会关。
+- 资源全部关好以后，才执行你写的 `catch` 和 `finally`。所以在 `catch` 里不能再用那个资源，那里也看不到括号里的变量。
+
+区分两个词：**cause 是「谁引起了我」，suppressed 是「我已经在往外抛了，后来又出了什么错」**。
+
+前面几个阶段学过的语言都有对应的写法，差别最大的是关闭也失败时抛出哪一个：
+
+| 语言 | 带上原因 | 自动关闭 | 使用和关闭都失败 |
+| --- | --- | --- | --- |
+| Java | `getCause()` | `try (…)` | 抛先发生的，后来的挂在它身上 |
+| JS | `error.cause` | `using` | 抛 `SuppressedError`，两个都在里面 |
+| Python | `raise … from e` | `with` | 抛关闭的，先发生的在 `__context__` |
+| Rust | `source()` | `Drop` | `drop` 不能返回错误，只报先发生的 |
+
+自己写的类也可以实现 `AutoCloseable`，不只是包着文件的才行。凡是「有始必须有终」的事都合适：加锁和解锁、开始事务和回滚、开始计时和结束计时。「动手写」第 3 步会写一个没提交就自动回滚的 `ImportBatch`。
+
+### 捕获多大的范围
+
+`catch` 从上到下匹配，先写具体的，再写宽泛的。写反了编译不过，因为后一个永远轮不到：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/broken/WrongOrder.java" lines="10-16"
+```
+
+```text title="java broken/WrongOrder.java 的输出（节选）"
+broken/WrongOrder.java:14: error: exception FileNotFoundException has already been caught
+```
+
+两种异常处理方式相同时，用竖线并在一起：`catch (NoSuchFileException | FileNotFoundException e)`。JDK 里「文件不存在」有两个类：较早的 `java.io` 抛 `FileNotFoundException`，`java.nio.file` 抛 `NoSuchFileException`，两个互相没有继承关系，只接一个会漏。
+
+不要图省事写 `catch (Exception e)`。它会把 `NullPointerException` 这类代码 bug 也接住，当成「读取失败」处理，bug 就藏起来了。`catch (Throwable t)` 更宽，连堆用完了都接。只有两个地方适合接 `Exception`：整个程序的最外层，负责记日志、返回 500；以及后台任务的循环，不能让一个任务把整个循环弄停。两处都必须把异常记下来。
+
+`InterruptedException` 要单独对待。它的意思是「有人请求这个线程停下」。抛出它的时候，线程上「请停下」这个标记已经被清掉了，只接住、不恢复，外面的循环就不知道该停：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/Interrupted.java" region="loop"
+```
+
+```text title="java Interrupted.java 的输出"
+只是接住：收到停止请求后，一共跑了 5 轮
+恢复中断标记：收到停止请求后，一共跑了 1 轮
+```
+
+能写 `throws` 就让它继续往外抛；不能抛时，接住后先调用 `Thread.currentThread().interrupt()` 把标记放回去。它和 Node 的 `AbortSignal` 作用相近，9.9 讲线程时会展开。
+
+### 受检异常遇到 Lambda
+
+9.4 的 Stream 里直接调用会抛受检异常的方法，编译不过：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/broken/InLambda.java" lines="9-12"
+```
+
+```text title="java broken/InLambda.java 的输出（节选）"
+broken/InLambda.java:10: error: unreported exception IOException; must be caught or declared to be thrown
+        List<String> all = List.of("a", "b").stream().map(id -> read(id)).toList();
+                                                                    ^
+```
+
+外面的方法写上 `throws IOException` 也没用。报错的位置在 Lambda 里面：Lambda 实现的是 `Function` 的 `apply` 方法，它的签名上没有 `throws`，所以 Lambda 体里不能漏出受检异常。
+
+办法是在 Lambda 里把它换成非受检异常。JDK 为此准备了 `UncheckedIOException`。常用的话，写一个小工具统一换：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/InStream.java" region="wrap"
+```
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/InStream.java" region="use"
+```
+
+```text title="java InStream.java 的输出"
+取出原来的异常：读取 b 失败
+```
+
+`map` 遇到第一个失败就停下，后面的 `c` 不会再读，和 JS 的 `array.map` 里抛异常一样。要「一个失败不影响其余」，就用普通的 for 循环，在循环体里 `try`，把失败当成结果收集起来。
+
+如果底层方法抛的本来就是你自己的非受检异常，`map(reader::load)` 直接就能写。这也是业务代码选非受检异常的一个理由。
+
+### 异常有多贵
+
+创建异常时，JVM 要把整个调用栈记下来；抛出后，还要一层层往外找谁能接。用 `Cost.java` 量一下，同一个「没找到」的结果，三种返回方式：
+
+```bash
+java Cost.java
+```
+
+```text title="运行输出（Apple 芯片的 Mac，数字取决于机器）"
+调用栈多加 10 层：
+  返回 -1：每次 3 纳秒
+  抛异常，不记录栈轨迹：每次 548 纳秒
+  抛异常：每次 1210 纳秒
+调用栈多加 100 层：
+  返回 -1：每次 45 纳秒
+  抛异常，不记录栈轨迹：每次 4484 纳秒
+  抛异常：每次 6855 纳秒
+```
+
+- 抛一次异常是微秒级。读一次文件、查一次数据库要几百微秒到几毫秒，相比之下可以忽略。**失败时该抛就抛，不用为了性能躲开它。**
+- 栈越深越贵。真实的 Spring 服务一次请求有上百层。
+- 不要用它代替判断。「缓存里没有」每秒会发生几万次，是正常情况，应当返回 `Optional`；循环靠 `IndexOutOfBoundsException` 结束也属于这一类，既慢，又会把真正的越界 bug 当成正常结束。
+
+记录栈轨迹可以关掉，把构造方法的第四个参数传 `false`：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/Cost.java" region="no-trace"
+```
+
+从上面的数字看，它省下三分之一到一半左右的时间，却丢掉了排查问题最重要的线索，业务代码不要用。
+
+这段测量只是手写的循环，用来看数量级。要认真比较两种写法，用专门的基准测试工具 JMH，它会处理 JIT 编译带来的干扰。
+
+JIT 还会引出一个线上怪事。同一个位置的空指针异常发生很多次以后，JIT 会换成一个事先建好的异常对象，没有消息，也没有栈轨迹：
+
+```text title="java FastThrow.java 的输出（第几次发生，每次运行不同）"
+第 1 次：栈轨迹 6 行，消息：Cannot invoke "String.length()" because "FastThrow.title" is null
+第 53249 次：栈轨迹 0 行，消息：null
+```
+
+日志里只有光秃秃一行 `NullPointerException` 时，往前翻到这个异常第一次出现的地方，那里有完整的栈轨迹。也可以给 JVM 加参数 `-XX:-OmitStackTraceInFastThrow` 关掉这个优化，再运行就一直有栈轨迹：
+
+```bash
+java -XX:-OmitStackTraceInFastThrow FastThrow.java
+```
+
+### 异常走到接口，要翻译两次
+
+底层抛的是 `SQLException`，接口要返回的是一段 JSON。中间翻译两次：
+
+<Figure
+  name="stage-9/9-5-exceptions-resources/translate-layers"
+  alt="四层从下到上：外部的文件、数据库、JDK 抛出 NumberFormatException；读写层的 SessionReader、ImportBatch 把它翻译成带 cause 的 AgentException；业务层的 Importer.importSession 不接异常，原样往上，只保证写了一半会回滚；接口层的 ErrorResponses.toBody 把它变成响应。调用方看到 422 和「第 2 行的 token 数不是整数」，日志里是同一个异常完整的栈轨迹，包括 Caused by。"
+  caption="图 3　读写层翻译一次，接口层翻译一次"
+/>
+
+1. **读写层把底层异常翻译成业务的错误**。`NoSuchFileException` 变成「会话不存在」，上层不用知道会话存在文件里还是数据库里。`cause` 必须带上。
+2. **接口层把业务的错误翻译成响应**。整个服务只有一处，状态码、错误码、能不能重试都从错误码查出来，不用每个接口各写一遍 `catch`。
+
+中间的业务层不接异常，让它穿过去。没料到的异常走到接口层，只返回一句固定的「服务内部错误」，原文写进日志。数据库驱动的异常消息里常有主机名、账号、整条 SQL，直接返回等于把它们交给任何一个调用方。
+
+这节课的 `ErrorBody` 是服务内部的中间结果，不是最后发出去的 JSON。2.8 定下的响应体是下面这样，9.13 和 9.19 接上 HTTP 以后用的也是它：
+
+```text title="2.8 的错误响应"
+HTTP 状态行：404
+响应体：    { "error": { "code": "not_found", "message": "…" } }
+```
+
+两者差在三处：状态码写在 HTTP 状态行里，不放进响应体；没有 `retryable`，调用方看状态码决定要不要重试；错误码更粗，查不到的东西一律是 `not_found`。这里把 `session_not_found`、`session_corrupted` 分得更细，是给日志和内部判断用的。
+
+每一层都「记一次日志再往外抛」也是常见的毛病：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/LogAndThrow.java" region="layers"
+```
+
+```text title="java LogAndThrow.java 的输出"
+ERROR 导入会话出错：java.lang.IllegalStateException: 数据库断开了
+ERROR 导入接口出错：java.lang.IllegalStateException: 数据库断开了
+ERROR 请求失败：java.lang.IllegalStateException: 数据库断开了
+```
+
+一次失败，日志里三条 ERROR，看起来像出了三次事故，告警也响三次。规则是：**要么处理它（记日志、返回结果），要么往外抛，不要两样都做**。
 
 ## 动手写
 
-修改 `workspace/9.5/src/main/java/lesson/Main.java`。
+回到仓库根目录，把起始代码复制到 `workspace/9.5`：
 
-### 第 1 步　读取第一行并关闭成功路径资源
+<Command step={1} title="开始练习" command="pnpm lesson start 9.5" />
 
-在 `readFirstLine` 中声明 `throws TaskException`，用 `try (Reader reader = source)` 逐字符读取到换行或 EOF。异常分支先抛出 `TaskException`，暂时不要求保留 cause。运行后应通过 **4 条**第 1 步判题。
+代码都在 `src/main/java/com/mll/lesson/` 下。先看不用改的几个：
 
-```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step1/src/main/java/lesson/Main.java"
+| 文件 | 内容 |
+| --- | --- |
+| `ErrorCode.java` | 错误码，每个都带着 HTTP 状态和能不能重试 |
+| `Message`、`Session` | 一条消息、一次会话，都是 record |
+| `SessionSource` | 打开会话文件，会抛 `IOException` |
+| `SessionStore` | 数据库的四个动作，会抛 `SQLException` |
+| `ErrorBody`、`ImportResult` | 错误响应、每个会话的导入结果 |
+| `Main`、`PrintingStore` | 示例程序，数据在 `data/` 里 |
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/starter/src/main/java/com/mll/lesson/ErrorCode.java" lines="4-9"
 ```
 
-### 第 2 步　包装 IOException 并保留 cause
+要写的是 `AgentException`、`SessionReader`、`ImportBatch`、`Importer`、`ErrorResponses` 五个类里的方法。起始代码里它们都返回空值，能编译，不能用。
 
-在 catch 中执行 `throw new TaskException("读取任务失败", error)`。不要返回一个没有类型的错误字符串。判题会注入会抛 IOException 的 Reader，并检查它已关闭以及 cause 类型。运行后应累计通过 **6 条**判题。
-
-```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step2/src/main/java/lesson/Main.java"
-```
-
-### 第 3 步　区分空输入和成功输出
-
-让 `run(true)` 返回空字符串，`run(false)` 返回 `ready`，并在主程序中打印两种结果。运行后应累计通过 **6 条**判题。
-
-```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step3/src/main/java/lesson/Main.java"
-```
-
-## 常见错误
-
-- 在 catch 中返回错误文本，调用方无法按异常类型处理失败。
-- 只在成功分支调用 `close`，导致读取异常时泄漏资源。
-- 把 EOF 当成 IOException，空输入就无法表达为合法结果。
-- 创建领域异常时丢掉 `cause`，日志只能看到外层消息。
-
-## 自测题
-
-<Quiz type="single" question="try-with-resources 在 IOException 路径的行为是什么？" options={['先关闭 Reader，再交给 catch','跳过 close 直接退出 JVM','把 Reader 变成 null','只关闭没有异常的资源']} answer={1} explanation="资源声明在 try 头部时，离开代码块会自动关闭。" />
-<Quiz type="single" question="领域异常为什么保留 cause？" options={['为了让异常变成 unchecked','上层可看到原始 IOException','为了跳过日志记录','为了延长 Reader 生命周期']} answer={2} explanation="cause 保留底层失败上下文，便于定位和恢复。" />
-<Quiz type="single" question="空输入和读取失败的区别是什么？" options={['二者都返回 null','二者都应重试十次','空输入为空结果，失败抛异常','空输入必须抛 IOException']} answer={3} explanation="EOF 是正常数据边界，IOException 是失败。" />
-<Quiz type="single" question="受检异常的调用方需要做什么？" options={['忽略所有编译错误','把 Reader 强制转换成 String','关闭 JVM','捕获或继续声明该异常']} answer={4} explanation="Java 编译器要求调用方捕获受检异常或在方法签名继续声明。" />
-<Quiz type="single" question="资源关闭失败时，try-with-resources 如何保留信息？" options={['静默吞掉所有异常','关闭异常可作为 suppressed 保留','覆盖原始 IOException 且不留记录','自动重试到成功']} answer={2} explanation="关闭阶段异常会附加到主异常的 suppressed 列表。" />
-
-## 练习
-
-在 `workspace/9.5/src/main/java/lesson/Main.java` 完成以下真实判题要求：
-
-- `readFirstLine` 从 Reader 读取首行并在成功返回后关闭 Reader。
-- 读取抛出 IOException 时关闭 Reader，抛出消息为 `读取任务失败` 的 TaskException，并保留 IOException 为 cause。
-- `run(true)` 返回空字符串，`run(false)` 返回 `ready`。
+`src/test/java/com/mll/lesson/ImportTest.java` 是你自己的测试，判题不读它。每一步都先加一条测试，看它失败，再写实现。在练习目录运行：
 
 ```bash
 cd workspace/9.5
-mvn -q test
-cd ../..
-pnpm lesson start 9.5
-pnpm lesson test 9.5
+mvn test
+```
+
+第一次会下载 JUnit 和 Maven 插件，之后断网也能跑。
+
+### 第 1 步：写坏的一行，要说得清是哪一行
+
+在 `ImportTest` 最后一个大括号前面加一条测试，再把文件开头的导入换成下面第二段：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step1/src/test/java/com/mll/lesson/ImportTest.java" region="test-cause"
+```
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step1/src/test/java/com/mll/lesson/ImportTest.java" lines="3-7"
+```
+
+`assertThrows` 执行后面的 Lambda，要求它抛出指定类型的异常，并把这个异常返回来，后面才能检查它的错误码和 `cause`。
+
+```text title="mvn test 的输出（节选）"
+[ERROR]   ImportTest.badTokenCountKeepsTheCause:20 Expected com.mll.lesson.AgentException to be thrown, but nothing was thrown.
+[ERROR]   ImportTest.parseLineKeepsBarsInText:14 expected: <Message[role=assistant, tokens=38, text=每晚 600 元 | 其他 400 元]> but was: <null>
+```
+
+先补好 `AgentException`。在 `package` 那行下面加上 `import java.util.Objects;`，把两个构造方法换成：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step1/src/main/java/com/mll/lesson/AgentException.java" region="constructors"
+```
+
+- `super(message, cause)` 把消息和原来的异常交给父类 `Throwable` 保存，起始代码漏了这一句。
+- 错误码是必填的，`Objects.requireNonNull` 在创建时就拦住 `null`，不留到生成响应时才出错。
+
+再替换 `SessionReader` 的 `parseLine`：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step1/src/main/java/com/mll/lesson/SessionReader.java" region="parse-line"
+```
+
+- `split` 的第一个参数是正则，竖线在正则里有特殊含义，要写成 `"\\|"`。第二个参数 3 表示最多切成 3 段，内容里的竖线就留在最后一段里。它和 JS 的 `split(sep, 3)` 不同：JS 是切完只取前 3 段，后面的丢掉。
+- `Integer.parseInt` 遇到不是整数的文字抛出 `NumberFormatException`，消息里有原文「三十」。它不知道自己在读第几行，`parseLine` 知道，所以由这里补上行号，再把原来的异常放进 `cause`。
+
+`mvn test` 通过后，回到仓库根目录运行 `pnpm lesson test 9.5`，9 条要求中应满足 1 条。
+
+### 第 2 步：读完一定关，两种失败分得开
+
+加一条测试：读取时抛出 `IOException`，也要关闭。
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step2/src/test/java/com/mll/lesson/ImportTest.java" region="test-close"
+```
+
+`new Reader() { … }` 是匿名类，当场写一个只用一次的实现。`SessionSource` 只有一个方法，所以可以用 Lambda `id -> broken` 代替。导入换成：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step2/src/test/java/com/mll/lesson/ImportTest.java" lines="3-11"
+```
+
+运行 `mvn test`，看到这条失败后，在 `SessionReader` 的 `package` 下面加上导入：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step2/src/main/java/com/mll/lesson/SessionReader.java" lines="3-8"
+```
+
+替换 `load`：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step2/src/main/java/com/mll/lesson/SessionReader.java" region="load"
+```
+
+- 只写了 `BufferedReader` 一个资源。关闭它，会连里面的 `Reader` 一起关掉。
+- 两个 `catch` 的顺序不能换：前两种都是 `IOException` 的子类。
+- `parseLine` 抛出的 `AgentException` 不是 `IOException`，不会进这两个 `catch`，原样往外走，错误码还是 `SESSION_CORRUPTED`。这就是捕获范围要写准的好处。
+- `source.open(id)` 写在括号里，它抛出的异常也归下面的 `catch` 管。这时资源还没有打开成功，不需要关。
+
+`mvn test` 通过后再判一次题，应满足 4 条。
+
+### 第 3 步：没有提交，就自动回滚
+
+加一条测试，写入时假装数据库断开：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step3/src/test/java/com/mll/lesson/ImportTest.java" region="test-rollback"
+```
+
+导入再多两个，`StringReader` 和 `SQLException`：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step3/src/test/java/com/mll/lesson/ImportTest.java" lines="3-13"
+```
+
+看到它失败后写实现。`ImportBatch` 开头加上 `import java.sql.SQLException;`，再把构造方法和三个方法换成：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step3/src/main/java/com/mll/lesson/ImportBatch.java" region="batch"
+```
+
+- `close` 是关键：没有提交过，就回滚。`finished` 记下「已经有结论了」，提交以后再关闭就什么都不做。
+- `commit` 失败时，`finished` 仍是 `false`，离开 `try` 时会回滚。
+- `AutoCloseable` 的 `close` 原本声明 `throws Exception`，实现它时可以去掉。这里去掉了，用它的人就不用再接一个 `Exception`。
+- `close` 开头先把 `finished` 设成 `true`，就算被调用两次也只回滚一次。
+
+`Importer` 的 `importSession` 就只剩三步：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/examples/steps/step3/src/main/java/com/mll/lesson/Importer.java" region="import-session"
+```
+
+代码里一个 `catch` 都没有，也没有一处写着「如果失败就回滚」，但写入失败、提交失败、将来有人在中间加一行代码抛出别的异常，都会回滚。回滚本身再失败，那个异常会挂在前一个身上，不会盖住它。
+
+`mvn test` 通过后，判题应满足 7 条。
+
+### 第 4 步：把失败变成结果和响应
+
+最后一条测试确认内部信息不会漏出去：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/solution/src/test/java/com/mll/lesson/ImportTest.java" region="test-body"
+```
+
+```text title="mvn test 的输出（节选）"
+[ERROR]   ImportTest.unknownErrorsDoNotLeakDetails:83 NullPointer Cannot invoke "com.mll.lesson.ErrorBody.status()" because "body" is null
+```
+
+在 `ErrorResponses` 开头加上 `import java.util.Locale;`，替换 `toBody`，再加一个私有方法 `body`：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/solution/src/main/java/com/mll/lesson/ErrorResponses.java" region="to-body"
+```
+
+- 沿着 `cause` 往里找，因为异步任务的工具会在外面再包一层自己的异常，9.10 会遇到。`instanceof AgentException known` 是 9.2 讲过的类型模式，判断和转换一步完成。
+- `toLowerCase(Locale.ROOT)` 固定按英文规则转小写。不写参数时跟随系统语言，在土耳其语系统上 `I` 会变成没有点的 `ı`，错误码就对不上了。
+
+`Importer` 在 `import java.util.List;` 前面加上 `import java.util.ArrayList;`，替换 `importAll`：
+
+```java file="../../../../lessons/stage-9/9-5-exceptions-resources/solution/src/main/java/com/mll/lesson/Importer.java" region="import-all"
+```
+
+只接 `AgentException`。代码里的 bug 会抛出空指针之类的异常，不属于「这个会话导入失败」，让它继续往外走，才有人发现。
+
+`mvn test` 通过后，判题应满足全部 9 条。在仓库根目录运行示例，看四个会话分别走到哪一步：
+
+```bash
 pnpm lesson demo 9.5 --mine
 ```
+
+```text title="运行输出（节选）"
+第 1 幕：逐个导入，坏的不影响好的
+  begin
+  insert travel，3 条消息
+  commit
+  begin
+  insert offline，1 条消息
+  rollback
+  => ImportResult[id=travel, messages=3, error=null]
+  => ImportResult[id=offline, messages=0, error=ErrorBody[status=503, code=store_unavailable, message=写入会话 offline 失败, retryable=true]]
+  => ImportResult[id=missing, messages=0, error=ErrorBody[status=404, code=session_not_found, message=会话 missing 不存在, retryable=false]]
+  => ImportResult[id=broken, messages=0, error=ErrorBody[status=422, code=session_corrupted, message=第 2 行的 token 数不是整数, retryable=false]]
+第 2 幕：日志里的完整堆栈
+com.mll.lesson.AgentException: 第 2 行的 token 数不是整数
+	at com.mll.lesson.SessionReader.parseLine(SessionReader.java:27)
+	at com.mll.lesson.SessionReader.load(SessionReader.java:36)
+	at com.mll.lesson.Main.main(Main.java:23)
+```
+
+后面还有 `Caused by: java.lang.NumberFormatException: For input string: "三十"`。`missing` 和 `broken` 没有对应的 `begin`：文件先读完才开始写入，读不出来就不碰数据库。
+
+## 常见错误
+
+<Callout type="warning" title="日志里只有「第 2 行的 token 数不是整数」，看不到是哪个字符串">
+  `catch` 里新建异常时没有把原来的那个传进去。IDE 不会报错，平时也看不出来，出事故时才发现查不下去。只要是在 `catch` 里 `throw new …`，最后一个参数就写 `e`。
+</Callout>
+
+<Callout type="warning" title="服务跑了几天，开始报 Too many open files">
+  `close()` 写在 `try` 块的最后一行，中间一出错就跳过去了。失败得不多时没有感觉，句柄攒够了才爆发，那时报错的位置往往和漏关的位置毫无关系。改成 `try-with-resources`。
+</Callout>
+
+<Callout type="warning" title="文件内容写错了，错误码却是 SESSION_UNAVAILABLE">
+  写成了 `catch (Exception e)`，把 `parseLine` 已经分好类的 `AgentException` 又包了一层。调用方看到「可以重试」，就会一直重试一个永远读不对的文件。只捕获这一层要翻译的 `IOException`。
+</Callout>
+
+<Callout type="warning" title="日志里只有「回滚失败」，写入为什么失败查不到了">
+  在 `finally` 里手写了回滚或关闭，它自己抛出的异常顶掉了前一个。把资源交给 `try-with-resources`，后来的异常会挂进 `getSuppressed()`。
+</Callout>
+
+<Callout type="warning" title="写入明明失败了，导入结果却显示成功">
+  `finally` 里写了 `return`，正在往外抛的异常被丢掉了。编译器默认不提醒，加上 `-Xlint:finally` 才会警告 `finally clause cannot complete normally`。`return` 放在 `try` 里。
+</Callout>
+
+<Callout type="warning" title="代码有 bug，导入报告里却只显示「导入失败」">
+  `importAll` 里捕获了 `Exception`，空指针也被记成了一次普通的导入失败。没有人会去看，直到所有会话都导入失败。循环里只接 `AgentException`。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`class QuotaException extends Exception {}`，方法 `check()` 里写了 `throw new QuotaException()`，签名上没有 `throws`。会怎样？"
+  options={['编译通过，运行时抛出 QuotaException', '编译通过，但 IDE 会给出警告', '编译不过，它是受检异常', '编译不过，自定义异常必须有构造方法']}
+  answer={3}
+  explanation="直接继承 Exception、不在 RuntimeException 那一支下面，就是受检异常，必须 catch 或写 throws。想让它非受检，改成继承 RuntimeException。没写构造方法时，编译器会补一个无参的，不影响编译。"
+/>
+
+<Quiz
+  type="single"
+  question="日志里一段栈轨迹有三个 `Caused by`。要找最先出错的地方，应该先看哪里？"
+  options={['最后一个 Caused by 下面，第一行自己包名的代码', '整段栈轨迹的第一行，那里是最早抛出的异常', '第一个 Caused by 下面的最后一行', '`... 12 more` 省略掉的部分']}
+  answer={1}
+  explanation="Caused by 越往下越接近源头，每一段里又是最上面的一行离抛出点最近。第一行是最外层的异常，说的是业务上在做什么。省略的那几行和上一段的结尾完全相同，没有新信息。"
+/>
+
+<Quiz
+  type="single"
+  question="`try (A a = new A(); B b = new B()) { throw new X(); } catch (X e) { … }`，A、B 关闭时都会抛异常。进入 catch 时，下面哪个说法对？"
+  options={['e 是 B 关闭时的异常，X 要从它的 getSuppressed() 里找', 'e 是 X，A 和 B 还没有关闭', 'e 是 X，它的 cause 依次是 B、A 关闭时抛出的异常', 'e 是 X，getSuppressed() 里依次是 B、A 的异常']}
+  answer={4}
+  explanation="资源先关，后打开的 B 先关，然后才轮到 catch。最先发生的 X 是主异常，后来的两个挂在 getSuppressed() 里。cause 表示谁引起了 X，而关闭失败发生在 X 之后，不可能是它的原因。"
+/>
+
+<Quiz
+  type="single"
+  question="`int f() { try { return Integer.parseInt(text); } finally { return -1; } }`，`text` 是 `42` 时 `f()` 返回什么？"
+  options={['42，try 里先返回了', '-1，不管 text 是什么', '42；text 不是数字时才是 -1', '编译不过，finally 里不能 return']}
+  answer={2}
+  explanation="try 里的 return 只是先把 42 存起来，finally 里的 return 把它顶掉了。看起来像「失败时返回 -1」，实际上成功时也是 -1。这种写法能编译，要加 -Xlint:finally 才有警告。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些地方用异常合适？"
+  options={['查缓存，没有命中', '参数 limit 是负数，调用方写错了', '用户搜索，结果是空的', '写数据库时连接断开']}
+  answer={[2, 4]}
+  explanation="没命中、没有结果都是正常情况，返回 Optional 或空列表，既快，调用方也不会漏掉。参数写错说明代码有问题，抛 IllegalArgumentException 让它马上暴露；连接断开时这个方法完成不了约定的事，应当抛出。"
+/>
+
+<Quiz
+  type="single"
+  question="`ids.stream().map(id -> read(id))` 编译不过，因为 `read` 声明了 `throws IOException`。怎么改合适？"
+  options={['在 Lambda 里接住，换成 UncheckedIOException 抛出', '在外面那个方法的签名上加 throws IOException', '把 stream 换成 parallelStream', '在 Lambda 里接住，打印日志后返回 null']}
+  answer={1}
+  explanation="map 要的 Function 没有声明 throws，所以 Lambda 里不能漏出受检异常，外面的方法写了 throws 也管不到它。换成非受检异常，cause 里还留着原来的。返回 null 会让后面的代码在离出错很远的地方抛空指针。"
+/>
+
+<Quiz
+  type="single"
+  question="接口的统一错误处理收到一个没见过的异常，消息是 `Connection to 10.0.0.8:5432 refused`。应该怎么做？"
+  options={['返回 500，把异常的消息原样放进响应，方便对方排查', '返回 200，body 里写失败', '返回 500 和固定的说明，完整异常写日志', '返回 500，不记日志，免得日志太多']}
+  answer={3}
+  explanation="原文里有内网地址，给调用方没有帮助，还暴露了内部结构。但它对你排查有用，所以整个异常都要进日志，包括 cause。返回 200 会让监控和调用方都以为成功了。"
+/>
+
+## 练习
+
+在 `workspace/9.5/src/main/java/com/mll/lesson/` 里按「动手写」完成五个类。判题会换上会出错的文件和数据库，检查 9 条要求。下面的命令都在仓库根目录执行：
+
+- parseLine 解析一行消息；写错的行抛出 SESSION_CORRUPTED，消息里有行号，cause 是原来的异常
+- load 按顺序读出全部消息；成功和失败时都会关闭读取器
+- load 找不到文件时是 SESSION_NOT_FOUND，其他读取失败是 SESSION_UNAVAILABLE，cause 都是原来的异常
+- load 处理到一半出错、关闭时又出错，抛出的是前一个错误，后一个在 getSuppressed 里
+- importSession 依次执行 begin、insert、commit，返回消息条数，提交以后不再回滚
+- importSession 写入或提交失败时回滚一次；数据库的错误变成 STORE_UNAVAILABLE，cause 是原来的异常
+- importSession 回滚也失败时，抛出的仍是写入的错误，回滚的错误在 getSuppressed 里
+- importAll 一个会话失败不影响其余；程序自己的 bug 照样抛出，不记成导入失败
+- toBody 能找到包在别的异常里的 AgentException；没料到的异常返回 500，不带内部信息
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.5" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.5" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.5 --mine" />
+
+<Note>去掉 `--mine` 看到的是参考答案的效果。写错的行没有原来的异常可带时（比如少了一段），`cause` 为空是正常的。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `importAll` 加上重试：错误码的 `retryable()` 是 `true` 时，等一会儿再试一次，最多试 3 次。想一想第 3 次也失败时，前两次的异常放在哪里合适。
+2. 在 `Main` 里让 `PrintingStore` 的 `rollback` 也抛出 `SQLException`，用 `printStackTrace` 打印 `importSession("offline")` 抛出的异常，在输出里找到 `Suppressed:` 那一段，看它自己的 `Caused by` 缩进在哪里。
+
 ## 小结
 
-try-with-resources 覆盖正常和异常退出路径。受检异常把处理责任交给调用方，`cause` 保留底层诊断信息，EOF 空结果与读取失败保持不同语义。
+- 能抛的只有 `Throwable` 的子类。`Error` 和 `RuntimeException` 两支非受检，其余受检，编译器要求 `catch` 或写 `throws`，但不管你处理得对不对。
+- 底层的受检异常在紧挨着它的那一层换成自己的非受检异常，带上错误码和 `cause`。
+- 看栈轨迹先找最后一个 `Caused by`，再找它下面第一行自己的代码。
+- `finally` 里的 `return` 和异常会顶掉前面的结果。资源用 `try-with-resources` 管：后开的先关，关闭时的异常进 `getSuppressed()`。
+- 捕获范围写准。`catch (Exception e)` 只放在最外层，并且一定要记下来。
+- 一个异常只处理一次：要么记日志、给出结果，要么往外抛。
+- 接口层统一生成错误响应。没料到的异常只给固定的说明，原文进日志。
 
 ## 延伸阅读
 
-- [Java SE 21 AutoCloseable](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/AutoCloseable.html)
-- [Java SE 21 Throwable cause](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Throwable.html)
+<ReadingList
+  links={[
+    { title: 'Java 语言规范第 11 章：异常', href: 'https://docs.oracle.com/javase/specs/jls/se21/html/jls-11.html' },
+    { title: 'Java 语言规范 14.20.3：try-with-resources', href: 'https://docs.oracle.com/javase/specs/jls/se21/html/jls-14.html#jls-14.20.3' },
+    { title: 'Java SE 21 API：Throwable（cause 与 suppressed）', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Throwable.html' },
+    { title: 'Java SE 21 API：AutoCloseable', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/AutoCloseable.html' },
+    { title: 'dev.java 教程：Exceptions', href: 'https://dev.java/learn/exceptions/' },
+    { title: 'Java 教程：受检异常之争（Unchecked Exceptions — The Controversy）', href: 'https://docs.oracle.com/javase/tutorial/essential/exceptions/runtime.html' },
+  ]}
+/>

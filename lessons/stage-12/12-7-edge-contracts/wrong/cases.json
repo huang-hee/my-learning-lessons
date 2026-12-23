@@ -1,0 +1,127 @@
+{
+  "cases": [
+    {
+      "mistake": "策略明确拒绝，请求却走降级分支",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "PolicyResponse::Denied(_) => Err(EdgeError::PolicyDenied),",
+          "replace": "PolicyResponse::Denied(_) if !config.fail_open => Err(EdgeError::PolicyDenied),"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        // 到这里只剩没有答复，或允许来得太晚",
+            "        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable if config.fail_open => {",
+            "            Ok(\"policy_degraded\")",
+            "        }",
+            "        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable => {",
+            "            Err(EdgeError::PolicyUnavailable)",
+            "        }"
+          ],
+          "replace": [
+            "        _ if config.fail_open => Ok(\"policy_degraded\"),",
+            "        _ => Err(EdgeError::PolicyUnavailable),"
+          ]
+        }
+      ],
+      "fails": ["策略按时拒绝时保持拒绝"]
+    },
+    {
+      "mistake": "拒绝来得晚了一点，请求就被放行",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "PolicyResponse::Denied(_) => Err(EdgeError::PolicyDenied),",
+          "replace": "PolicyResponse::Denied(elapsed) if elapsed < config.timeout => {\n            Err(EdgeError::PolicyDenied)\n        }"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        // 到这里只剩没有答复，或允许来得太晚",
+            "        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable if config.fail_open => {",
+            "            Ok(\"policy_degraded\")",
+            "        }",
+            "        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable => {",
+            "            Err(EdgeError::PolicyUnavailable)",
+            "        }"
+          ],
+          "replace": [
+            "        _ if config.fail_open => Ok(\"policy_degraded\"),",
+            "        _ => Err(EdgeError::PolicyUnavailable),"
+          ]
+        }
+      ],
+      "fails": ["明确的拒绝超过时限才到，也保持拒绝"]
+    },
+    {
+      "mistake": "到达时限时仍显示策略正常",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "PolicyResponse::Allowed(elapsed) if elapsed < config.timeout",
+          "replace": "PolicyResponse::Allowed(elapsed) if elapsed <= config.timeout"
+        }
+      ],
+      "fails": ["允许的答复达到时限才到，按没有答复处理"]
+    },
+    {
+      "mistake": "尝试次数很大时程序崩溃",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    let exponent = attempt.min(5);",
+            "    Duration::from_millis(100 * 2_u64.pow(exponent))"
+          ],
+          "replace": "    Duration::from_millis((100 * 2_u64.pow(attempt)).min(3200))"
+        }
+      ],
+      "fails": ["退避从 100 ms 翻倍并在 3200 ms 封顶"]
+    },
+    {
+      "mistake": "审计日志出现空白租户",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "if !value.trim().is_empty()",
+          "replace": "if !value.is_empty()"
+        }
+      ],
+      "fails": ["审计 ID 缺失、空白或重复时拒绝构造上下文"]
+    },
+    {
+      "mistake": "审计记录在两个主体里取了第一个",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "(Some((_, value)), None) if",
+          "replace": "(Some((_, value)), _) if"
+        }
+      ],
+      "fails": ["审计 ID 缺失、空白或重复时拒绝构造上下文"]
+    },
+    {
+      "shortcut": "降级放行时不留标记，和检查通过一样返回 policy_checked",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "            Ok(\"policy_degraded\")",
+          "replace": "            Ok(\"policy_checked\")"
+        }
+      ],
+      "fails": ["策略不可用时降级放行，必须标记 policy_degraded"]
+    },
+    {
+      "shortcut": "不看端点配置，没有答复就一律放行",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "PolicyResponse::Allowed(_) | PolicyResponse::Unavailable if config.fail_open => {",
+          "replace": "PolicyResponse::Allowed(_) | PolicyResponse::Unavailable if config.fail_open || !config.fail_open => {"
+        }
+      ],
+      "fails": ["策略不可用且未配置降级时停止请求"]
+    }
+  ]
+}

@@ -2,10 +2,11 @@
 lesson: '8.9'
 language: rust
 goals:
-  - 说清模块、crate、包和工作区各自的边界
+  - 说清模块、crate、包和工作区各自的边界，判断一条路径能不能从外部访问
   - 写出能复用制度查询逻辑的 Cargo 多包工作区
-  - 判断一个函数能否通过指定路径被另一个 crate 调用
-  - 写出由命令行包转发给依赖包的编译期开关
+  - 逐项读懂一份 `Cargo.toml` 的依赖：版本范围、特性、可选依赖
+  - 判断一次构建里某个特性开没开、是谁打开的
+  - 说清 `Cargo.lock` 和 `--locked` 的作用，以及什么时候该更新它
 prerequisites:
   - '8.1'
   - '8.4'
@@ -19,8 +20,7 @@ prerequisites:
 从仓库根目录运行起始示例，看看三条查询现在会得到什么。
 
 ```bash
-cargo run --locked --quiet --manifest-path \
-  lessons/stage-8/8-9-modules-crates-workspaces/starter/Cargo.toml
+cargo run --locked --quiet --manifest-path lessons/stage-8/8-9-modules-crates-workspaces/starter/Cargo.toml
 ```
 
 ```text title="运行输出"
@@ -29,9 +29,16 @@ travel/expense-policy v2：500 元/晚
 finance/expense-policy v1：500 元/晚
 ```
 
-正确的差旅限额是 v1 每晚 500 元、v2 每晚 650 元。这节课给财务库的同名制度准备了一条每晚 420 元的样本，便于检验是否查对了库。一份确切的制度由库、文档和版本三项一起标识。
+正确的差旅限额是 v1 每晚 500 元、v2 每晚 650 元，财务库的同名制度是每晚 420 元。一份确切的制度由库、文档和版本三项一起标识。
 
-先把查询从打印逻辑里拆出来，再把它做成独立库。以后命令行和 [8.18 的桌面命令](/stage-8/8-18-tauri-commands/) 都可以复用这种独立业务库的做法。给核对人员的构建可以多带一条制度依据，日常构建默认只有三条限额。
+这节课把查询拆出来，做成独立的库，[8.18 的桌面命令](/stage-8/8-18-tauri-commands/) 也会这样复用业务代码。拆完之后还要用上别人的代码：给命令行加一个 JSON 输出，不自己拼字符串，用现成的包。
+
+从 8.11 开始，每节课的 `Cargo.toml` 里都有第三方包，第一份长这样：
+
+```toml title="8.11 的 Cargo.toml" file="../../../../lessons/stage-8/8-11-async-tokio/starter/Cargo.toml" lines="6-8"
+```
+
+等号是什么意思，`default-features = false` 关掉了什么，为什么要列一串 `features`？学完这节，你能逐字说出来。
 
 ## 原理
 
@@ -53,11 +60,16 @@ crates/policy-core/
     fixtures.rs            样本数据模块
 ```
 
-Rust 编译器从 crate 根文件开始。例如 Cargo 默认把 `src/lib.rs` 当作库 crate 的根，把 `src/main.rs` 当作二进制 crate 的根。两个文件同时存在时，同一个包里就有两个独立的 crate。这也是 `main.rs` 能用 `expense_cli::nightly_limit` 调用同包库入口的原因。
+四个词从小到大：
 
-模块是 crate 内用来组织名字和控制访问的单位。把函数移到文件里后，还要在模块树里声明它。本例在 `lib.rs` 里写 `mod policy;`，编译器才会把同级的 `policy.rs` 接到树上。模块也可以直接写在同一个文件里。
+| 词 | 是什么 | 对应 JS 里的 |
+| --- | --- | --- |
+| 模块 | crate 内部组织名字、控制访问的单位 | 一个 `.ts` 文件 |
+| crate | 编译器一次编译的单位，从一个根文件出发 | 一次打包的入口和它的产物 |
+| 包 | 一份 `Cargo.toml` 管理的东西，里面有一个或多个 crate | 一个 npm 包 |
+| 工作区 | 一组一起开发的包，共用锁文件和 `target/` | [5.2 的 pnpm 工作区](/stage-5/5-2-monorepo-boundaries/) |
 
-包是 Cargo 用 `Cargo.toml` 管理的单位。一个包至少有一个 crate，最多只有一个库 crate，可以有多个二进制 crate。可以类比 [5.2 的 pnpm 工作区](/stage-5/5-2-monorepo-boundaries/) 中用 `package.json` 管理的包。Rust 的模块树由 `mod` 声明决定，不能只从文件位置推断调用路径。
+Cargo 默认把 `src/lib.rs` 当作库 crate 的根，把 `src/main.rs` 当作二进制 crate 的根。两个文件都有，同一个包里就有两个独立的 crate，`main.rs` 要像外人一样用 `expense_cli::nightly_limit` 调用同包的库。一个包最多有一个库 crate，可以有多个二进制 crate，前几节示例的 `src/bin/` 下每个文件就是一个。
 
 <Figure
   name="stage-8/8-9-modules-crates-workspaces/workspace-boundaries"
@@ -65,52 +77,464 @@ Rust 编译器从 crate 根文件开始。例如 Cargo 默认把 `src/lib.rs` �
   alt="Cargo 工作区有 expense-cli 和 policy-core 两个包。命令行 crate 经本包的库入口调用 policy-core 的公共入口。policy 和 fixtures 放在 policy-core 库里。"
 />
 
-### 调用方能走通整条路径才有权限
+### 文件要声明了才算数
 
-根包的库 crate 通过 `policy_core::nightly_limit` 调用制度库。把调用路径改成 `policy_core::policy::nightly_limit`，`cargo check --locked` 就会报错。
+JS 里 `import './rules'` 就能用一个文件。Rust 的编译器只看 crate 根，从 `mod` 声明一个一个往下找，没声明的文件等于不存在。
+
+下面的命令从示例目录开始：
+
+```bash
+cd lessons/stage-8/8-9-modules-crates-workspaces/examples/modules
+```
+
+```rust title="src/lib.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/modules/src/lib.rs" lines="1-3"
+```
+
+```rust title="src/policy.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/modules/src/policy.rs" lines="1-7"
+```
+
+```rust title="src/policy/rules.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/modules/src/policy/rules.rs" lines="1-7"
+```
+
+```bash
+cargo run -q
+```
+
+```text title="运行输出"
+650 400
+```
+
+`lib.rs` 里的 `mod policy;` 让编译器去找 `src/policy.rs`。`policy.rs` 里的 `mod rules;` 再往下一层，找 `src/policy/rules.rs`。规则是：**子模块放在和自己同名的目录里**。旧写法是把 `policy.rs` 换成 `policy/mod.rs`，老项目里很常见，作用一样，两种不能同时有。`mod` 声明每个文件只写一次，写在它的上一级；别处要用时写 `use`。
+
+忘了声明就直接用，会看到一条带着误导的提示：
+
+```bash
+cargo check -q --bin bad_undeclared
+```
+
+```text title="运行输出（节选）"
+error[E0433]: cannot find module or crate `rules` in this scope
+ --> src/bin/bad_undeclared.rs:2:22
+  |
+2 |     println!("{:?}", rules::base("travel"));
+  |                      ^^^^^ use of unresolved module or unlinked crate `rules`
+  |
+  = help: if you wanted to use a crate named `rules`, use `cargo add rules` to add it to your `Cargo.toml`
+```
+
+`help` 让你执行 `cargo add rules`，因为编译器分不清你说的是自己的模块还是别人的包。只要 crates.io 上恰好有人发布过叫这个名字的包，照做就会装上一份毫不相干的代码。先想清楚这个名字是谁的：自己的，补 `mod rules;`；别人的，核对包名再装。
+
+### 路径和可见性
+
+路径的开头决定从哪里找起：
+
+| 写法 | 从哪里开始 | 类比 |
+| --- | --- | --- |
+| `crate::fixtures::lookup` | 当前 crate 的根 | `@/fixtures` |
+| `super::FALLBACK` | 上一级模块 | `../` |
+| `rules::base` | 当前模块 | `./rules` |
+| `modules_tour::nightly_limit` | 另一个 crate | 从 npm 包导入 |
+
+`use policy::nightly_limit as limit;` 给路径起个短名字，只在当前模块有效，不影响可见性。
+
+所有东西默认私有，只有所在的模块和它的下级能用。`rules.rs` 能直接用上一级的私有常量 `FALLBACK`，反过来，上一级要用下级的 `base`，下级就得放开：
+
+| 写法 | 谁能用 |
+| --- | --- |
+| 不写 | 本模块和它的下级模块 |
+| `pub(super)` | 再加上一级模块 |
+| `pub(crate)` | 整个 crate |
+| `pub` | 能走到这里的任何人 |
+
+「能走到」是关键。`nightly_limit` 写了 `pub`，从另一个 crate 走原路径仍然不行：
+
+```bash
+cargo check -q --bin bad_private
+```
 
 ```text title="运行输出（节选）"
 error[E0603]: module `policy` is private
+ --> src/bin/bad_private.rs:2:36
+  |
+2 |     println!("{:?}", modules_tour::policy::nightly_limit("travel"));
+  |                                    ^^^^^^  ------------- function `nightly_limit` is not publicly re-exported
+  |                                    |
+  |                                    private module
+  |
+note: the module `policy` is defined here
+ --> src/lib.rs:1:1
+  |
+1 | mod policy;
+  | ^^^^^^^^^^
 ```
 
-`nightly_limit` 上有 `pub`，但沿这条路径从 crate 根往下走时，`policy` 模块本身是私有的。`pub use policy::nightly_limit;` 在 crate 根提供一条可公开使用的短路径。它像在 JS 包入口写 `export { nightlyLimit } from './policy'`。Rust 还会检查路径上每一级模块的可见性。
+路径上每一级都要能访问，`policy` 是私有的，走到第二步就停了。`note` 指出它在哪里声明。`lib.rs` 里的 `pub use policy::nightly_limit;` 在 crate 根另开了一个入口，外部写 `modules_tour::nightly_limit` 就行。这叫**重导出**，和 JS 包入口写 `export { nightlyLimit } from './policy'` 一样。好处也一样：以后怎么挪文件，外部的导入都不用改。
 
-在制度库内部，`policy.rs` 还能通过 `crate::fixtures` 调用同一库的 `lookup`。用 `pub(crate)` 把这个函数限制在当前 crate，两个兄弟模块可以共享实现。这里的 `crate::` 指当前正在编译的 crate 根。例如 `main.rs` 和 `lib.rs` 属于不同 crate，即使它们在同一个包里。
+### 工作区里的包，用到时还要声明依赖
 
-### 同一个工作区也要声明包依赖
+练习的根 `Cargo.toml` 同时有 `[package]` 和 `[workspace]`。前者定义要运行的根包 `expense-cli`，后者把一组包放在一起，共用根目录的 `Cargo.lock` 和 `target/`。没有「主要的包」时，根清单也可以只写 `[workspace]`，叫虚拟工作区。这时要自己写 `resolver = "3"`，因为根上没有 `edition` 可以推断。
 
-根 `Cargo.toml` 同时有 `[package]` 和 `[workspace]`。前者定义要运行的根包 `expense-cli`，后者告诉 Cargo 这一组包可以一起检查，共用根目录的 `Cargo.lock` 和默认的 `target/`。
+`members` 列出成员，只表示一起管理。`expense-cli` 要用 `policy-core`，还得在 `[dependencies]` 里写 `policy-core = { path = "crates/policy-core" }`，相当于 pnpm 的 `workspace:*`。
 
-`members` 把 `crates/policy-core` 列成成员。还要在 `[dependencies]` 下声明路径依赖，Rust 才能在根包里解析 `policy_core`。Cargo 也会自动把工作区目录内的路径依赖加入成员，除非用 `exclude` 等配置排除它。显式写出 `members` 可以在清单上直接看到成员。
+清单里的包名是 `policy-core`，代码里写 `policy_core`：Rust 的名字里不能有连字符，Cargo 自动换成下划线。
 
-从完成后的工程根目录运行以下命令。`--workspace` 选择整个工作区，`-p` 用包名来选一个包，`--lib` 只检查它的库目标。
+`-p` 用包名选一个包，`--workspace` 选全部，例如 `cargo test -p policy-core`。
+
+### 加一个别人的包
+
+第三方包发布在 [crates.io](https://crates.io/)，相当于 npm 的公共仓库。切到第二个示例，它的清单里还没有依赖时，用这条命令加上 `semver`，一个解析版本号的包：
+
+```text
+cargo add semver
+```
+
+```text title="运行输出"
+      Adding semver v1.0.28 to dependencies
+             Features:
+             + std
+             - serde
+     Locking 1 package to latest Rust 1.98.1 compatible version
+```
+
+示例里已经加好了，不用再执行。它做了两件事，和 `pnpm add` 一样：
+
+1. 在 `Cargo.toml` 的 `[dependencies]` 下写一行 `semver = "1.0.28"`，这是你**接受的范围**。
+2. 在 `Cargo.lock` 里记下这次**实际选中**的版本和校验值：
+
+```toml title="Cargo.lock" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/requirements/Cargo.lock" lines="12-16"
+```
+
+`Features` 那几行是这个包的开关，加号是默认打开的，后面讲。没有 `node_modules`：源码下载到 `~/.cargo/registry`，所有项目共用，编译结果放在各自的 `target/`。
+
+第一次用到一个包时要联网下载，之后不用。课程的 `Cargo.lock` 都已经备好，第一次运行某节课时 Cargo 会照着下载。
+
+加包之前先看两眼：名字对不对（仿冒的名字真实存在），`cargo info semver` 会列出说明、许可证、仓库地址和需要的 Rust 版本。不用了就 `cargo remove semver`。
+
+### 版本号写的是一个范围
+
+`semver = "1.0.28"` 的意思不是「只要 1.0.28」。用 `semver` 这个包自己来验证，Cargo 内部也是用它判断的：
 
 ```bash
-cargo check --locked --workspace
-cargo check --locked -p policy-core --lib
+cd ../requirements
 ```
 
-Cargo 清单里的包名是 `policy-core`。这个库沿用 Cargo 的默认库名字，Rust 代码里就写 `policy_core`。
-
-### Feature 在编译时决定有哪些代码
-
-从工程根目录分别运行两次。第二次用同样的输入，输出多出一条依据。
+```rust file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/requirements/src/main.rs" lines="1-19"
+```
 
 ```bash
-cargo run --locked --quiet
-cargo run --locked --quiet --features details
+cargo run -q
 ```
 
-```text title="运行输出（开启 details）"
-travel/expense-policy v1：500 元/晚
-travel/expense-policy v2：650 元/晚
-finance/expense-policy v1：420 元/晚
-核对依据：travel/expense-policy v2，住宿上限 650 元/晚
+```text title="运行输出"
+1.2          接受 1.2.0 1.2.9 1.9.0
+~1.2         接受 1.2.0 1.2.9
+=1.2.0       接受 1.2.0
+1.*          接受 1.2.0 1.2.9 1.9.0
+0.5          接受 0.5.0 0.5.3
+>=1.2, <1.9  接受 1.2.0 1.2.9
 ```
 
-`--features details` 打开根包 `expense-cli` 的开关。它声明 `details = ["policy-core/details"]`，因此 Cargo 也开启依赖包的同名开关。两包里的名字恰好一样。转发关系来自清单里的这一条配置。
+| 写法 | 接受 | npm 里的写法 |
+| --- | --- | --- |
+| `"1.2"`，等于 `"^1.2"` | 1.2.0 起，2.0.0 之前 | `^1.2.0` |
+| `"0.5"` | 0.5.0 起，0.6.0 之前 | `^0.5.0` |
+| `"~1.2"` | 1.2.0 起，1.3.0 之前 | `~1.2.0` |
+| `"=1.2.0"` | 只有 1.2.0 | `1.2.0` |
+| `"1.*"` | 1.0.0 起，2.0.0 之前 | `1.x` |
+| `">=1.2, <1.9"` | 逗号表示都要满足 | `>=1.2 <1.9` |
 
-编译器看到 `#[cfg(feature = "details")]` 时，只在这个包启用了 `details` 的构建中保留标注的项或语句。默认构建中，制度库不包含 `explain_limit`，根包也不编译调用它的语句。对比 JS 在运行时读环境变量再进 `if`，Cargo feature 像是给打包阶段选择要包含的实现。一次构建中多条普通依赖同时请求同一个包时，它通常会启用这些请求的特性并集，所以把特性设计成增加能力更容易组合。本课增加的是详情，基础限额查询的结果不变。
+最容易搞反的是第一行和第四行：npm 里光写版本号是锁死，Cargo 里光写版本号是 `^`，要锁死得加等号。
+
+`^` 的依据是**语义化版本**的约定：第一个不为零的数字变了，才算不兼容。所以 `1.x` 看第一位，`0.x` 看第二位，`0.0.x` 看第三位。很多 Rust 的包长期停在 `0.x`，从 `0.5` 换到 `0.6` 就要当大版本升级对待。平时写 `"1.2"` 这种就好。`=` 用在必须两边对得上的地方，例如 8.18 的 Tauri，或者课程这种要求每个人结果一样的场合。
+
+同一棵依赖树里，兼容的要求会合成一个版本：一个要 `1.2`，一个要 `1.4`，就都用 1.4 以上的同一个。不兼容的（`0.22` 和 `0.23`）会各编译一份，一起放进程序。能跑，但两份里同名的类型不是同一个类型，互相传会报类型不匹配。
+
+### Cargo.lock 和 --locked
+
+`Cargo.toml` 写范围，`Cargo.lock` 记结果。有了锁文件，隔半年、换台电脑构建出来的还是同一组版本。几条命令对它的态度不同：
+
+| 命令 | 对锁文件 |
+| --- | --- |
+| `cargo run`、`cargo build` | 照着用；清单改了、对不上时，只补必要的部分 |
+| 加上 `--locked` | 照着用；对不上就报错，绝不改它 |
+| `cargo update` | 在清单允许的范围内，全部换到最新 |
+| `cargo update semver` | 只动这一个 |
+| `cargo update semver --precise 1.0.28` | 换到指定的版本，也能往回退；这个版本要真的发布过，并且在清单的范围内 |
+
+`cargo update` 不改 `Cargo.toml`，所以永远不会跨过范围。要从 `1` 换到 `2`，得改清单。加 `--dry-run` 先看会换哪些。
+
+`--locked` 相当于 `pnpm install --frozen-lockfile`，持续集成和课程判题都用它。在示例的清单里手写一行 `itoa = "1"`，不更新锁文件，就会看到：
+
+```text title="cargo check --locked 的输出（节选）"
+error: cannot update the lock file …/requirements/Cargo.lock because --locked was passed to prevent this
+```
+
+去掉 `--locked` 运行一次，锁文件就更新了。
+
+要不要提交锁文件？命令行工具、服务这类**应用必须提交**。库也可以提交，`cargo new` 默认就会让 git 跟踪它，用来保证自己的测试可重复；但别人依赖你的库时，看的是你的 `Cargo.toml`，你的锁文件不起作用。所以库的版本范围要写得老实：用到了 1.4 才有的函数，就别写 `"1.2"`。
+
+### 特性：编译时的开关
+
+一个包可以声明一些开关，叫**特性**（feature），决定哪些代码参与编译。练习的制度库会有一个 `details`：
+
+```rust title="crates/policy-core/src/lib.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/solution/crates/policy-core/src/lib.rs" lines="6-10"
+```
+
+`#[cfg(feature = "details")]` 表示打开了这个特性才编译下面这一项。没打开时，`explain_limit` 就像从没写过。8.1 见过的 `#[cfg(test)]` 是同一种东西。JS 里通常在运行时读环境变量再 `if`，代码始终在包里；这里是编译前就去掉了，不占体积，它依赖的包也不用下载。
+
+特性写在各自的清单里，**每个包只管自己的**。根包也有一个 `details`，它们同名只是巧合，要靠这一行转发：
+
+```toml title="Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/solution/Cargo.toml" lines="13-15"
+```
+
+`"policy-core/details"` 读作「打开我的 `details` 时，把 `policy-core` 的 `details` 也打开」。运行时用 `--features details` 选。
+
+如果有一个叫 `default` 的特性，不用选就是开的，这就是**默认特性**。
+
+### 用别人的包时怎样选特性
+
+大一点的包把功能拆成很多特性，默认只开一部分，甚至一个都不开。少开一个，会看到这样的报错。示例只给 `tokio` 开了 `rt`，却用了计时：
+
+```bash
+cd ../missing-feature
+```
+
+```toml title="Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/missing-feature/Cargo.toml" lines="6-7"
+```
+
+```rust file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/missing-feature/src/main.rs" lines="1-10"
+```
+
+```bash
+cargo check -q
+```
+
+```text title="运行输出（节选）"
+error[E0433]: cannot find `time` in `tokio`
+   --> src/main.rs:8:16
+    |
+  8 |         tokio::time::sleep(Duration::from_millis(1)).await;
+    |                ^^^^ could not find `time` in `tokio`
+    |
+note: found an item that was configured out
+   --> ~/.cargo/registry/src/index.crates.io/tokio-1.54.2/src/lib.rs:626:13
+    |
+626 |     pub mod time;
+    |             ^^^^
+    |
+   ::: ~/.cargo/registry/src/index.crates.io/tokio-1.54.2/src/macros/cfg.rs:604:19
+    |
+604 |             #[cfg(feature = "time")]
+    |                   ---------------- the item is gated behind the `time` feature
+```
+
+标题说找不到 `time`，看着像写错了名字或版本不对。往下看 `note`：`found an item that was configured out`，有，但没编译进来；最后一行直接说出要打开哪个特性。**文档里明明有、编译器却说没有的函数，十有八九是特性没开。**把 `"time"` 加进 `features`，编译就过了。
+
+这个示例还要再改一处才能运行。计时器默认不启动，不改会在运行时 panic，提示 `timers are disabled. Call enable_time on the runtime builder`。在 `new_current_thread()` 后面接上 `.enable_time()`。8.11 用的 `#[tokio::main]` 会替你打开，只有自己用 `Builder` 时才要写。
+
+怎样知道有哪些特性：`cargo add` 时列出的那些行、`cargo info 包名`、文档站 docs.rs 上每一项旁边的标记。
+
+写依赖时有两个相关的键：
+
+- `features = ["time"]`：在默认特性之外，再打开这些。
+- `default-features = false`：不要默认特性，只要我列出来的。用来去掉不需要的大块依赖。
+
+### 特性会合并，别人开的也算
+
+第三个示例是一个工作区。`policy-data` 用特性决定编译进哪些制度库，`reader` 只开了 `travel`，`report` 只开了 `finance`，`report` 还依赖 `reader`：
+
+```bash
+cd ../unify
+```
+
+```toml title="policy-data/Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/unify/policy-data/Cargo.toml" lines="7-10"
+```
+
+```toml title="reader/Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/unify/reader/Cargo.toml" lines="7-8"
+```
+
+```toml title="Cargo.toml（根包 report）" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/unify/Cargo.toml" lines="17-19"
+```
+
+```bash
+cargo run -q -p reader
+```
+
+```text title="运行输出"
+reader 自己运行：["travel"]
+```
+
+```bash
+cargo run -q -p report
+```
+
+```text title="运行输出"
+report 直接看：["travel", "finance"]
+report 经过 reader 看：["travel", "finance"]
+```
+
+`reader` 的代码和清单一个字没改，在 `report` 里却多看到一个 `finance`。同一次构建里，一个包的一个版本只编译一份，所有人要的特性**取并集**。
+
+有一个例外：编译期间运行的代码单独算一份。同一个包，程序要特性 `a`，`build.rs` 要特性 `b`，会编译两份，程序看到的只有 `a`，`build.rs` 看到的只有 `b`。过程宏用到的包也归后一份，8.12 和 8.18 会碰到这两种代码。
+
+<Figure
+  name="stage-8/8-9-modules-crates-workspaces/feature-union"
+  caption="图 2　同一次构建里，特性取并集"
+  alt="上半部分是 cargo run -p reader：reader 要 travel，policy-data 只编译 travel，finance 没有编译。下半部分是 cargo run -p report：report 要 finance，report 依赖的 reader 要 travel，两者指向同一份 policy-data，travel 和 finance 都编译进来。"
+/>
+
+更隐蔽的是整个工作区一起构建。先 `cargo build --workspace`，再直接运行编译好的 `reader`，这次不经过 `report`，结果也变了：
+
+```text
+cargo build -q --workspace
+./target/debug/reader
+```
+
+```text title="运行输出"
+reader 自己运行：["travel", "finance"]
+```
+
+由此得到两条规矩：
+
+- 写库时，特性只能**增加**能力，不能改变已有行为。如果打开 `json` 会把原来的文本输出换掉，那么别人为了自己的需要打开它，你的输出就变了。练习的判题会检查这一条。
+- 用库时，「我写了 `default-features = false`，它就是关的」不一定成立。只要依赖树里有另一个包没关，它就是开的。
+
+想知道谁打开的，用 `cargo tree` 反查。`-e features` 显示特性，`-i` 表示从这个包往上找：
+
+```bash
+cargo tree -e features -i policy-data -p report
+```
+
+```text title="运行输出"
+policy-data v0.1.0 (…/unify/policy-data)
+├── policy-data feature "finance"
+│   └── report v0.1.0 (…/unify)
+│       └── report feature "default" (command-line)
+└── policy-data feature "travel"
+    └── reader v0.1.0 (…/unify/reader)
+        └── reader feature "default"
+            └── report v0.1.0 (…/unify) (*)
+```
+
+从下往上读：`finance` 是 `report` 开的，`travel` 是 `reader` 开的。
+
+### 可选依赖
+
+依赖可以标成可选，平时不下载、不编译，打开特性时才要。练习的第 4 步会加上 JSON 输出：
+
+```toml title="Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/solution/Cargo.toml" lines="9-15"
+```
+
+`optional = true` 让 `serde_json` 变成可选。`json = ["dep:serde_json"]` 说：打开 `json` 时启用这个依赖。`dep:` 前缀表示后面是依赖的名字，不是特性的名字。不写它，Cargo 会自动生成一个和依赖同名的特性，等于把「我用了哪个包」暴露成了对外的接口，以后想换包就难了。
+
+npm 的 `optionalDependencies` 是另一回事：那是「装不上也没关系」。Cargo 的可选依赖更像「装了某个插件才有的功能」，但由使用者在编译时明确选择。
+
+### 三种依赖
+
+| 清单里的表 | 什么时候用到 | 加包命令 | npm 里对应 |
+| --- | --- | --- | --- |
+| `[dependencies]` | 正式代码 | `cargo add 包名` | `dependencies` |
+| `[dev-dependencies]` | 只在测试、示例、基准里 | `cargo add --dev 包名` | `devDependencies` |
+| `[build-dependencies]` | 编译前运行的 `build.rs` 里 | `cargo add --build 包名` | 没有直接对应 |
+
+第二种不会传给使用你的人。`build.rs` 是 Cargo 在编译这个包之前先编译并运行的一段程序，用来生成代码或查找系统库，8.18 的 `tauri-build` 就放在第三张表里。
+
+npm 的 `peerDependencies`（「我要用宿主装的那个 React」）在 Cargo 里没有。版本兼容时，Cargo 本来就会合成一份；不兼容时编译器会用类型错误告诉你。
+
+### 工作区里统一版本
+
+几个包都用 `serde` 时，各写各的版本早晚会不一致。写在根清单的 `[workspace.dependencies]` 里，成员只写 `workspace = true`：
+
+```toml title="Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/unify/Cargo.toml" lines="1-9"
+```
+
+成员里的 `policy-data = { workspace = true, features = ["finance"] }` 沿用根上的版本，再加上自己要的特性。这就是本仓库在 `pnpm-workspace.yaml` 里用的 `catalog`。`[workspace.package]` 同理，可以共享 `edition` 这类字段。
+
+两个限制：`optional` 只能写在成员里；要关默认特性，得在根上就写 `default-features = false`，像上面那样。
+
+### 看清依赖树
+
+`Cargo.toml` 里两行，实际进来的可能是一百多个包。8.11 就是这样，`--depth 1` 只看直接依赖，`-d` 只看有多个版本的：
+
+```bash
+cd ../../../8-11-async-tokio/starter
+```
+
+```bash
+cargo tree --locked --depth 1
+```
+
+```text title="运行输出"
+policy-fetcher v0.1.0 (…/lessons/stage-8/8-11-async-tokio/starter)
+├── reqwest v0.12.28
+└── tokio v1.54.2
+```
+
+```bash
+cargo tree --locked -d --depth 1
+```
+
+```text title="运行输出"
+base64 v0.22.1
+└── reqwest v0.12.28
+
+base64 v0.23.1
+└── hyper-util v0.1.22
+```
+
+`base64` 有两份：`reqwest` 要 `0.22`，`hyper-util` 要 `0.23`，第二位不同，不兼容。这不是错误，只是多编译一份。要消除它，得等上游都升级，或者换一组版本。
+
+另外两个常用的问法：`cargo tree -i base64@0.22.1` 看是谁带进来的，相当于 `pnpm why`；`cargo tree -e normal` 只看正式依赖，不含测试和构建用的。
+
+### 逐字读懂 8.11 的清单
+
+回到开头那份清单：
+
+```toml title="8.11 的 Cargo.toml" file="../../../../lessons/stage-8/8-11-async-tokio/starter/Cargo.toml" lines="6-8"
+```
+
+- `=0.12.28`、`=1.54.2`：只要这一个版本。课程要保证每个人看到的输出一样，自己的项目写 `"0.12"`、`"1"` 就够。
+- `reqwest` 的 `default-features = false`：它是 HTTP 客户端，默认特性里有 HTTPS、HTTP/2、字符集转换和读取系统代理，带着一长串依赖。那节课只访问本机的 `http://` 地址，用不上，关掉后编译快很多。代价是请求 `https://` 会失败，自己的项目别照抄这一项。
+- `tokio` 的 `features`：它的默认特性是空的，用什么开什么。`rt` 是运行异步任务的运行时，`macros` 提供 `#[tokio::main]`，`net` 是网络，`time` 是计时，`sync` 是异步的锁和通道，`io-util` 是读写的辅助方法。图省事可以写 `full` 全开，编译会慢一些。
+
+### 编译配置、离线、最低版本和发布
+
+**编译配置。**`cargo build` 用 `dev` 配置，编译快、不优化、整数溢出会 panic（8.1）。加 `--release` 用 `release` 配置，优化全开、不检查溢出。要调整，写在根清单里，常用的三项：
+
+```text title="Cargo.toml 里的写法"
+[profile.release]
+lto = true          # 链接时跨 crate 优化，编译更慢，程序更小更快
+codegen-units = 1   # 不分块并行生成代码，优化更充分
+strip = true        # 去掉符号信息，体积更小
+```
+
+成员包里写的 `[profile]` 不起作用，Cargo 会给出警告。
+
+**离线。**`--offline` 只用本机已经下载过的包，缺了就报错。`cargo fetch --locked` 按锁文件一次下载全，上飞机之前执行一下。`cargo vendor` 把所有依赖的源码复制到项目里的 `vendor/`，并打印要写进 `.cargo/config.toml` 的几行配置，用在构建机器完全不能联网的公司。
+
+**最低 Rust 版本。**清单里的 `rust-version = "1.85"` 表示用更旧的工具链不行。工具链太旧时不会报一堆语法错误，而是直接说明，例如把示例的要求改成 1.99：
+
+```text title="运行输出（节选）"
+error: rustc 1.98.1 is not supported by the following package:
+  requirements@0.1.0 requires rustc 1.99
+```
+
+使用 2024 edition 时，Cargo 选依赖的版本也会参考它，优先挑你的工具链能编译的。
+
+**发布。**`cargo publish` 把包传到 crates.io，需要账号、令牌，清单里要有 `description` 和 `license`。发布的版本不能覆盖，也不能删除。`cargo yank` 只是让新项目不再选中它，已经写进别人锁文件的照常能用。所以密钥一旦发上去，只能作废。公司内部的包更常用 `path` 或 `git` 依赖。不想被误发，就在 `[package]` 里写 `publish = false`。
+
+最后放在一起对照：
+
+| | Cargo | pnpm | uv | Maven |
+| --- | --- | --- | --- | --- |
+| 清单 | `Cargo.toml` | `package.json` | `pyproject.toml` | `pom.xml` |
+| 锁文件 | `Cargo.lock` | `pnpm-lock.yaml` | `uv.lock` | 没有 |
+| 光写 `1.2.0` | `^1.2.0` | 只要 1.2.0 | 要写 `==`、`>=` | 优先 1.2.0 |
+| 严格按锁 | `--locked` | `--frozen-lockfile` | `--locked` | 没有 |
+| 多个版本并存 | 不兼容的可以 | 可以 | 不行 | 不行 |
+| 编译开关 | 特性 | 没有 | extras | profile |
+
+uv 在 3.2 学过，Maven 在 9.6 会讲。
 
 ## 动手写
 
@@ -145,7 +569,7 @@ travel/expense-policy v2：650 元/晚
 finance/expense-policy v1：420 元/晚
 ```
 
-判题通过 **3 / 7**。三个用例验证差旅版本、财务库同名文档和未找到时的返回值。
+判题通过 **3 / 8**。三个用例验证差旅版本、财务库同名文档和未找到时的返回值。
 
 ### 第 2 步　把制度查询移进独立成员包
 
@@ -179,7 +603,12 @@ cargo check --locked --workspace
 cargo run --locked --quiet
 ```
 
-三条限额与第 1 步相同。判题通过 **6 / 7**。制度库现在能单独检查，私有路径也已经关上。默认构建没有详情函数，最后一项需要实际打开特性才会通过。
+三条限额与第 1 步相同。打开 `Cargo.lock`，里面多了制度库。自己写的路径依赖没有 `source` 和 `checksum`，从 crates.io 下载的才有：
+
+```toml title="Cargo.lock" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step2/Cargo.lock" lines="5-14"
+```
+
+判题通过 **6 / 8**。制度库现在能单独检查，私有路径也已经关上。剩下两项要打开特性才检查得到。
 
 ### 第 3 步　让根包的特性开关传到制度库
 
@@ -208,33 +637,114 @@ cargo run --locked --quiet
 cargo run --locked --quiet --features details
 ```
 
-第一次还是三条限额，第二次多一条依据。判题通过 **7 / 7**。
+第一次还是三条限额，第二次多一条依据。锁文件一个字没变，它只记包和版本，不记开了哪些特性：
+
+```toml title="Cargo.lock" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step3/Cargo.lock" lines="5-10"
+```
+
+判题通过 **7 / 8**。
+
+### 第 4 步　用现成的包输出 JSON
+
+别的程序想读取这几条限额，逐行解析中文不合适。`serde_json` 是 Rust 里最常用的 JSON 包，8.15 会细讲。大多数人用不到 JSON，所以做成可选。
+
+在练习目录执行，这一步需要联网：
+
+```bash
+cargo add serde_json@1 --optional
+```
+
+它给 `[dependencies]` 加了一行，还自动写了一个特性 `serde_json = ["dep:serde_json"]`。特性的名字是给使用者看的，应该说能做什么，而不是用了哪个包。打开根 `Cargo.toml`，把这个特性的名字改成 `json`，改完是这样：
+
+```toml title="Cargo.toml" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step4/Cargo.toml" lines="9-15"
+```
+
+把 `src/main.rs` 里从 `use` 到 `main` 结束的部分换成下面两段。打开特性只是多了 `--json` 这个参数，不带参数时输出和原来一样：
+
+```rust title="src/main.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step4/src/main.rs" lines="1-17"
+```
+
+```rust title="src/main.rs" file="../../../../lessons/stage-8/8-9-modules-crates-workspaces/examples/steps/step4/src/main.rs" lines="19-32"
+```
+
+`std::env::args().nth(1)` 取第一个命令行参数，类型是 `Option<String>`，`as_deref()` 把它借成 `Option<&str>`，才能和 `Some("--json")` 比。`serde_json::json!` 按 JSON 的样子写出一个值，叹号表示它是宏，8.12 会讲。`map` 对数组里每一项做转换，和 JS 的数组方法一样。
+
+命令里的 `--` 把 Cargo 的参数和程序的参数隔开：
+
+```bash
+cargo run --locked --quiet --features json -- --json
+```
+
+```text title="运行输出"
+[{"document":"expense-policy","library":"travel","nightly_limit":500,"version":1},{"document":"expense-policy","library":"travel","nightly_limit":650,"version":2},{"document":"expense-policy","library":"finance","nightly_limit":420,"version":1}]
+```
+
+再看默认构建有没有变重：
+
+```bash
+cargo tree --locked -e normal
+```
+
+```text title="运行输出"
+expense-cli v0.1.0 (…/workspace/8.9)
+└── policy-core v0.1.0 (…/workspace/8.9/crates/policy-core)
+```
+
+加上 `--features json` 再看，会多出 `serde_json` 和它的几个依赖。判题通过 **8 / 8**。
 
 ## 常见错误
 
 以下改动可以在做完练习后逐项试跑。每试完一项，恢复该项原来的代码，再试下一项。
 
-### 财务库的 v1 显示成了 500 元
-
-在 `crates/policy-core/src/fixtures.rs` 只按 `(document, version)` 匹配，把 v1 都返回 500 元。默认运行就能看到第三行错了，判题也会指出财务库 v1 的期望值。用库、文档和版本三项查询，才能定位财务库自己的制度。
-
 ### 调用公开函数仍然报 E0603
 
-把根 `src/lib.rs` 改为从 `policy_core::policy::nightly_limit` 转出。运行 `cargo check --locked`，编译器会指出模块是私有的。应通过 `policy_core::nightly_limit` 访问库根转出的入口。把 `mod policy;` 改成 `pub mod policy;` 虽然能编译，却会让外部调用方走进内部路径，判题会捕捉到。
+把根 `src/lib.rs` 改为从 `policy_core::policy::nightly_limit` 转出。编译器标出两处：`policy` 是 `private module`，`nightly_limit` 是 `not publicly re-exported`。函数有 `pub`，但路过的模块是私有的。应通过 `policy_core::nightly_limit` 访问库根转出的入口。把 `mod policy;` 改成 `pub mod policy;` 虽然能编译，却会让外部调用方走进内部路径，以后就不能随便改了，判题会捕捉到。
 
 ### 两个包都在工作区，根包仍找不到制度库
 
-保留 `members`，从根 `Cargo.toml` 去掉 `[dependencies]` 中的 `policy-core` 声明。先去掉根 `details` 到依赖的转发，避免 Cargo 在读取清单时就停止。运行 `cargo check --offline`，会看到 `policy_core` 无法解析。成员关系让 Cargo 一起管理两个包，依赖关系才让根包拿到制度库。恢复清单后，运行 `cargo generate-lockfile --offline` 把路径依赖补回锁文件。
+保留 `members`，从根 `Cargo.toml` 去掉 `policy-core` 那行依赖，再把 `details` 改成空列表，不然 Cargo 读清单时就会停下。运行 `cargo check`，报 `E0432: unresolved import policy_core`，`help` 又建议 `cargo add policy_core`，那会去 crates.io 上找。成员关系只让 Cargo 一起管理两个包，依赖关系才让根包拿到制度库，补回 `policy-core = { path = "crates/policy-core" }`。
 
 ### 打开根包特性，编译器却找不到详情函数
 
-把根 `Cargo.toml` 的 `details` 设成空列表，运行 `cargo run --locked --quiet --features details`。调用处参与编译，制度库的详情函数仍被条件编译排除，编译器会指出找不到它。补回 `"policy-core/details"`，让两边同时打开。
+把根 `Cargo.toml` 的 `details` 设成空列表，运行 `cargo run --locked --quiet --features details`，报 `E0425: cannot find function explain_limit`。看 `note`：`the item is gated behind the details feature`，函数在，只是没编译进来。调用处看的是根包的 `details`，函数看的是制度库的 `details`，两个开关要靠 `"policy-core/details"` 连起来。
 
 ### 命令行默认看不出变化，外部却能调用详情
 
-移掉 `crates/policy-core/src/lib.rs` 里 `explain_limit` 上方的 `#[cfg]`。默认命令行仍只打印三条，因为调用点还有编译条件。判题会单独用默认配置编译一个外部调用方并发现详情函数已公开。把条件补回函数定义，才能让默认构建真的不提供它。
+移掉 `crates/policy-core/src/lib.rs` 里 `explain_limit` 上方的 `#[cfg]`。默认命令行仍只打印三条，因为调用点还有编译条件。判题会单独编译一个外部调用方，发现默认构建里也有详情函数。条件要写在定义上，不能只写在自己调用的地方。
+
+### 没开特性，第三方包也跟着编译
+
+把依赖写成 `serde_json = "1"`，`json` 写成空列表。功能完全正常，但没人要 JSON 时也要下载、编译一串包。用 `cargo tree -e normal` 一看就知道。写上 `optional = true`，再用 `dep:serde_json` 接到特性上。同样的问题也会这样出现：把 `json` 放进了 `default`。
+
+### 刚加完依赖，判题说没能跑完
+
+手工改了 `Cargo.toml`，没有运行过 Cargo 就判题。判题带着 `--locked`，输出末尾是 `cannot update the lock file … because --locked was passed`。先在练习目录运行一次 `cargo check`，让它更新 `Cargo.lock`。团队里也一样：改了清单，锁文件要一起提交，否则持续集成会在这一步失败。
 
 ## 自测题
+
+<Quiz
+  type="single"
+  question="清单里写着 tokio = &quot;1.40&quot;，锁文件里是 1.54.2。执行 cargo build，会用哪个版本？"
+  options={['1.40.0，清单里写的就是它', '1.54.2，锁文件记着上次选中的版本', 'crates.io 上最新的 1.x，每次构建都会重新选', '2.x 发布后会自动换过去']}
+  answer={2}
+  explanation="清单写的是范围，1.40 等于 ^1.40，接受 2.0 之前的任何版本。锁文件里已有合适的，就一直用它，执行 cargo update 才会换新，而且不会越过 2.0。"
+/>
+
+<Quiz
+  type="single"
+  question="你给 http 依赖写了 default-features = false，想去掉它的加密功能。cargo tree -e features 却显示默认特性是开的。为什么？"
+  options={['default-features 只在发布构建里起作用', '锁文件记住了旧的特性，要先执行 cargo update', '依赖树里另一个包也用了它，而且没有关默认特性', '默认特性关不掉，只能换一个包']}
+  answer={3}
+  explanation="同一次构建里，程序用到的一个版本只编译一份，特性取所有人的并集。用 cargo tree -e features -i http 能看到是谁打开的。锁文件只记版本，不记特性。"
+/>
+
+<Quiz
+  type="single"
+  question="编译器说 cannot find `fs` in `tokio`，文档里明明有 tokio::fs。最先看什么？"
+  options={['报错的 note 里有没有写它受哪个特性控制', 'tokio 的版本是不是太旧，需要升级', '有没有写 mod fs; 声明这个模块', '是不是要执行 cargo clean 后重新编译']}
+  answer={1}
+  explanation="note 会写 the item is gated behind the `fs` feature。文档站通常把所有特性都打开了，所以文档里看得到。mod 用来声明自己的文件，和别人的包无关。"
+/>
 
 <Quiz
   type="single"
@@ -242,14 +752,6 @@ cargo run --locked --quiet --features details
   options={['一个库 crate 和一个二进制 crate', '两个包，每个包都有自己的 Cargo.toml', '一个 crate，main.rs 和 lib.rs 都是它的根', '只有一个二进制 crate，lib.rs 和普通模块文件一样']}
   answer={1}
   explanation="根包只由一份 Cargo.toml 描述，但两个入口提供两个不同的 crate。普通模块文件由 mod 接进已有 crate 的模块树。"
-/>
-
-<Quiz
-  type="single"
-  question="`policy` 是私有模块，`nightly_limit` 是 pub，库根写了 `pub use policy::nightly_limit;`。外部能用哪条路径？"
-  options={['只能用 policy_core::policy::nightly_limit', '只能用 policy_core::nightly_limit', '两条路径都能用，函数上写 pub 就够了', '两条路径都不能用，私有模块里的函数无法转出']}
-  answer={2}
-  explanation="重导出给函数提供了一条公开的短路径。包含私有模块名的原路径仍然过不了 Rust 的可见性检查。"
 />
 
 <Quiz
@@ -270,14 +772,6 @@ cargo run --locked --quiet --features details
 
 <Quiz
   type="single"
-  question="差旅库有 expense-policy v1、expense-policy v2、meal-policy v1，财务库也有 expense-policy v1。调用方可以指定其中任意一份制度。查询键最少要带哪些字段？"
-  options={['库、文档和版本', '只带文档和版本，再挑第一个匹配的库', '只带库和文档，一律使用查到的最新版本', '只带库和版本，按文档名的排序选第一项']}
-  answer={1}
-  explanation="库区分两库的 expense-policy v1，文档区分差旅库里的 expense-policy v1 和 meal-policy v1，版本区分差旅库里的 expense-policy v1 和 v2。省去任意一项，至少有两份制度共用同一个键。"
-/>
-
-<Quiz
-  type="single"
   question="`policy.rs` 需要调用 `fixtures.rs` 里的 `lookup`，但调用方包不需要直接用它。给 lookup 写哪一种可见性合适？"
   options={['省略修饰符，兄弟模块天然能访问彼此的函数', 'pub(crate)，允许当前 crate 的模块共享该函数', 'pub(super)，把函数公开给根包的二进制 crate', 'pub，只有另一个文件里的函数才需要受限']}
   answer={2}
@@ -294,26 +788,37 @@ pnpm lesson test 8.9
 pnpm lesson demo 8.9 --mine
 ```
 
-判题检查下面七项。
+判题检查下面八项。
 
 - 同一差旅制度的 v1 每晚限额是 500 元，v2 是 650 元。
 - 财务库的同名制度 v1 每晚限额是 420 元。
 - 库、文档或版本任一项找不到时，返回 None。
 - 在工作区根目录能单独检查 policy-core 的库目标。
-- 外部调用方能从 policy_core 根路径导入限额查询，不能通过 policy 模块路径导入它。
+- 外部调用方能从 policy_core 根路径导入限额查询，不能导入 policy 和 fixtures 模块里的内容。
 - 默认运行只显示三条限额，外部调用方无法导入详情函数。
 - 开启根包的 details 特性后，库提供制度依据，命令行额外显示差旅库 v2 的依据。
+- 根包用可选的第三方包实现 json 特性：加上 --json 按 JSON 输出三条限额，默认构建不带任何第三方包。
+
+判题按 `lookup` 这个名字查样本数据有没有公开。给它换个名字再公开，判题发现不了，自己留意 `crates/policy-core/src/lib.rs` 里有哪些 `pub`。它也只看打开的包有没有用到，不看 JSON 是不是全由这个包生成的。把 JSON 输出拆成单独的成员包也可以，由成员包去依赖 `serde_json`。
+
+选做，不判题：
+
+1. 不用 `json!`，给 `policy-core` 加一个带 `serde::Serialize` 的 `LimitRow` 结构体，也做成可选。`serde` 会被两个包用到，把版本写进 `[workspace.dependencies]`。
+2. 在练习目录执行 `cargo tree -e features --features json`，找出 `serde_json` 的 `std` 特性是谁打开的。
 
 ## 小结
 
-- 用 `mod` 把实现接入 crate 的模块树，用 `pub use` 公开稳定路径。用 `pub(crate)` 在同一个 crate 内共享实现。
-- `Cargo.toml` 定义包，Cargo 从各目标的根文件出发编译各自的 crate。工作区管理一组包，调用方在依赖表里声明要用的库。
-- Cargo feature 是编译期开关。要让根包的开关添加依赖库的能力，在根包的特性列表里写出转发关系。
-- 制度查询同时依赖库、文档、版本。命令行和其他调用方可以复用同一个入口。
+- 用 `mod` 把文件接入模块树，用 `pub use` 公开稳定的入口。路径上每一级都可访问，才算公开。
+- 工作区管理一组包，要用到还得在依赖表里声明。
+- 光写 `"1.2"` 就是 `^1.2`，`0.x` 看第二位，锁死要写 `=`。清单写范围，锁文件记结果，`--locked` 保证不改它。
+- 特性是编译时的开关，同一次构建里取并集，所以只能增加能力。「文档里有、编译器说没有」，先查特性。
+- 可选依赖用 `optional = true` 加 `dep:名字`。`cargo tree -e features -i 包名` 看是谁带来的、谁打开的。
 
 ## 延伸阅读
 
-- 包、crate 和默认入口文件。[The Rust Book · Packages and Crates](https://doc.rust-lang.org/book/ch07-01-packages-and-crates.html)
 - 模块可见性、调用路径和重导出。[The Rust Reference · Visibility and Privacy](https://doc.rust-lang.org/reference/visibility-and-privacy.html)
-- 根包、成员和工作区命令。[The Cargo Book · Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html)
-- 声明特性以及怎样打开依赖的特性。[The Cargo Book · Features](https://doc.rust-lang.org/cargo/reference/features.html#dependency-features)
+- 根包、成员和共享依赖。[The Cargo Book · Workspaces](https://doc.rust-lang.org/cargo/reference/workspaces.html)
+- 版本范围的全部写法，三种依赖。[The Cargo Book · Specifying Dependencies](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html)
+- 特性的声明、可选依赖和合并规则。[The Cargo Book · Features](https://doc.rust-lang.org/cargo/reference/features.html)
+- 锁文件该不该提交。[The Cargo Book · FAQ](https://doc.rust-lang.org/cargo/faq.html#why-have-cargolock-in-version-control)
+- 哪些改动算不兼容，写库时参考。[The Cargo Book · SemVer Compatibility](https://doc.rust-lang.org/cargo/reference/semver.html)

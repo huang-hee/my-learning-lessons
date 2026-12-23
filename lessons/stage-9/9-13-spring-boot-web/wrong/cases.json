@@ -1,0 +1,274 @@
+{
+  "cases": [
+    {
+      "mistake": "回复全部生成完，页面才一次显示出来",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "        afterReturn.execute(() -> {",
+          "replace": [
+            "        java.util.concurrent.Executor here = Runnable::run;",
+            "        here.execute(() -> {"
+          ]
+        }
+      ],
+      "fails": ["回复逐片发出：模型给出一片，客户端就收到一片"]
+    },
+    {
+      "mistake": "同时对话的人一多，新来的一直没有字",
+      "edits": [
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "      enabled: true",
+          "replace": "      enabled: false"
+        }
+      ],
+      "fails": ["20 个对话同时进行，每个都能马上收到自己的第一片"]
+    },
+    {
+      "mistake": "几个客户端停住不收，整个服务都没有响应",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "        afterReturn.execute(() -> {",
+          "replace": "        executor.execute(() -> {"
+        }
+      ],
+      "fails": ["一批客户端连上以后停住不读，别的请求照常响应"]
+    },
+    {
+      "mistake": "页面关掉了，模型还在继续生成",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "                    emitter.send(SseEmitter.event().comment(\"ping\"));",
+          "replace": [
+            "                    try {",
+            "                        emitter.send(SseEmitter.event().comment(\"ping\"));",
+            "                    } catch (IOException | IllegalStateException e) {",
+            "                        log.warn(\"发送失败\");",
+            "                    }"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "                    send(emitter, event.name(), event.data());",
+          "replace": [
+            "                    try {",
+            "                        send(emitter, event.name(), event.data());",
+            "                    } catch (IOException | IllegalStateException e) {",
+            "                        log.warn(\"发送失败\");",
+            "                    }"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": [
+            "        } catch (IOException | IllegalStateException e) {",
+            "            log.info"
+          ],
+          "replace": ["        } catch (IllegalStateException e) {", "            log.info"]
+        }
+      ],
+      "fails": [
+        "客户端断开后停止生成，关闭模型的流",
+        "模型迟迟没有新内容时按 chat.heartbeat 发心跳；这时客户端断开，也会停止等待模型"
+      ]
+    },
+    {
+      "mistake": "接口返回了错误，前端拿到的响应体却是空的",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ApiExceptionHandler.java",
+          "find": [
+            "        return ResponseEntity.status(status)",
+            "                .contentType(MediaType.APPLICATION_JSON)",
+            "                .body(body);"
+          ],
+          "replace": "        return ResponseEntity.status(status).body(body);"
+        }
+      ],
+      "fails": [
+        "问题没填、超过 2000 字，或请求体不是合法的 JSON：返回 400 和统一格式的错误，不调用模型",
+        "模型一开始就连不上，返回 502；说到一半出错，不管是哪种异常，都发一条 error 事件再结束"
+      ]
+    },
+    {
+      "mistake": "模型说到一半出错，页面一直转圈",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "            } catch (RuntimeException | Error e) {",
+          "replace": "            } catch (ModelException e) {"
+        }
+      ],
+      "fails": [
+        "模型一开始就连不上，返回 502；说到一半出错，不管是哪种异常，都发一条 error 事件再结束"
+      ]
+    },
+    {
+      "mistake": "回复没说完就断了，后台也没有报错",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "new SseEmitter(0L)",
+          "replace": "new SseEmitter()"
+        }
+      ],
+      "fails": [
+        "生成超过 chat.timeout 时，发一条 error 事件再结束，并停止生成；模型卡死、关不掉时也一样"
+      ]
+    },
+    {
+      "shortcut": "不管模型说什么，都发一条写死的 delta 和 done",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": [
+            "                for (String token = tokens.next(); token != null; token = tokens.next()) {",
+            "                    queue.put(new Event(\"delta\", Map.of(\"text\", token)));",
+            "                }"
+          ],
+          "replace": "                queue.put(new Event(\"delta\", Map.of(\"text\", \"第一片\")));"
+        }
+      ],
+      "fails": ["响应是 SSE：换行和空行原样还原，最后一条是 done，并告诉代理不要缓冲"]
+    },
+    {
+      "shortcut": "心跳间隔写死成 15 秒，不读配置",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "properties.heartbeat().toNanos()",
+          "replace": "java.time.Duration.ofSeconds(15).toNanos()"
+        }
+      ],
+      "fails": ["模型迟迟没有新内容时按 chat.heartbeat 发心跳；这时客户端断开，也会停止等待模型"]
+    },
+    {
+      "shortcut": "到了总时限，还在等模型给出下一条",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": " : TIMED_OUT;",
+          "replace": " : queue.take();"
+        }
+      ],
+      "fails": [
+        "生成超过 chat.timeout 时，发一条 error 事件再结束，并停止生成；模型卡死、关不掉时也一样"
+      ]
+    },
+    {
+      "shortcut": "每个对话新建一个线程池，用完不关",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "executor.submit(() -> read(tokens, queue));",
+          "replace": [
+            "java.util.concurrent.Executors.newFixedThreadPool(1)",
+            "                    .submit(() -> read(tokens, queue));"
+          ]
+        }
+      ],
+      "fails": ["20 个对话同时进行，每个都能马上收到自己的第一片"]
+    },
+    {
+      "shortcut": "客户端给的编号原样写回去，不检查",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/RequestIdFilter.java",
+          "find": "given != null && given.matches(\"[A-Za-z0-9_-]{1,64}\")",
+          "replace": "given != null"
+        }
+      ],
+      "fails": ["每个响应都带 X-Request-Id，出错的响应也带；请求自己带了合法的编号就沿用"]
+    },
+    {
+      "shortcut": "请求处理完，不清掉 MDC 里的编号",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/RequestIdFilter.java",
+          "find": "            MDC.remove(\"requestId\");",
+          "replace": "            logger.debug(\"处理完了\");"
+        }
+      ],
+      "fails": ["每个响应都带 X-Request-Id，出错的响应也带；请求自己带了合法的编号就沿用"]
+    },
+    {
+      "shortcut": "地址不存在、方法不对，都当成 500",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ApiExceptionHandler.java",
+          "find": [
+            "        return ResponseEntity.status(status)",
+            "                .headers(headers)"
+          ],
+          "replace": [
+            "        return ResponseEntity.status(500)",
+            "                .headers(headers)"
+          ]
+        }
+      ],
+      "fails": [
+        "地址或方法不对，或者代码、过滤器里出了没想到的异常：状态码正确，格式统一，不带内部信息"
+      ]
+    },
+    {
+      "shortcut": "过滤器里出的错，不写明响应是 JSON",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/FallbackErrorController.java",
+          "find": ["                .contentType(MediaType.APPLICATION_JSON)", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "地址或方法不对，或者代码、过滤器里出了没想到的异常：状态码正确，格式统一，不带内部信息"
+      ]
+    },
+    {
+      "shortcut": "没有改写的时限，停住的客户端要等 60 秒才断开",
+      "edits": [
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "    connection-timeout: 10s",
+          "replace": ""
+        }
+      ],
+      "fails": ["客户端停住不读：内容不会都堆在内存里，写的时限到了就断开，并停止生成"]
+    },
+    {
+      "shortcut": "写的时限设成 0，停住的客户端永远不断开",
+      "edits": [
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "    connection-timeout: 10s",
+          "replace": "    connection-timeout: 0"
+        }
+      ],
+      "fails": ["客户端停住不读：内容不会都堆在内存里，写的时限到了就断开，并停止生成"]
+    },
+    {
+      "shortcut": "放内容的队列没有上限",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/chat/ReplyStreamer.java",
+          "find": "new ArrayBlockingQueue<>(64)",
+          "replace": "new java.util.concurrent.LinkedBlockingQueue<>()"
+        }
+      ],
+      "fails": ["客户端停住不读：内容不会都堆在内存里，写的时限到了就断开，并停止生成"]
+    },
+    {
+      "shortcut": "chat.timeout 写成转不了的值，应用起不来",
+      "edits": [
+        {
+          "file": "src/main/resources/application.yml",
+          "find": "  timeout: 5m",
+          "replace": "  timeout: 15秒"
+        }
+      ],
+      "fails": ["只用 application.yml 里的配置，应用能启动；chat.heartbeat 和 chat.timeout 都写了"]
+    }
+  ]
+}

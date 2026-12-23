@@ -9,7 +9,9 @@ import { describeLocateMiss, locate } from './locate.ts';
 import { startDockerPostgres, startLocalPostgres, usePostgresUrl } from './postgres.ts';
 import { startDockerRedis, startLocalRedis, useRedisUrl } from './redis.ts';
 import {
+  formatSharedMemoryUnavailable,
   ServiceUnavailableError,
+  SharedMemoryError,
   sourceLabel,
   SPECS,
   type ServiceKind,
@@ -43,6 +45,7 @@ export async function startService(
 ): Promise<RunningService> {
   const spec = SPECS[kind];
   const attempts: SourceAttempt[] = [];
+  let sharedMemory: string | undefined;
   const context = (defaultTimeout: number): StartContext => ({
     env: options.env,
     startupTimeoutMs: options.startupTimeoutMs ?? defaultTimeout,
@@ -89,6 +92,11 @@ export async function startService(
           : await startLocalRedis(install, ctx);
       } catch (error) {
         if (error instanceof StartAborted || options.signal.aborted) throw new StartAborted();
+        if (error instanceof SharedMemoryError) {
+          sharedMemory = error.message;
+          attempts.push({ source, where, outcome: sharedMemory });
+          continue;
+        }
         attempts.push({
           source,
           where,
@@ -116,5 +124,9 @@ export async function startService(
       }
     }
   }
-  throw new ServiceUnavailableError(kind, attempts);
+  throw new ServiceUnavailableError(
+    kind,
+    attempts,
+    sharedMemory === undefined ? undefined : formatSharedMemoryUnavailable(sharedMemory, attempts),
+  );
 }

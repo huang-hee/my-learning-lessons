@@ -1,4 +1,4 @@
-use expense_check::{nightly_limit, total_limit};
+use expense_check::{Claim, nightly_limit};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -10,34 +10,42 @@ fn main() -> ExitCode {
 
     let library = args[0].as_str();
     let version = args[1].as_str();
-    let nights = read_number(&args[2]);
-    let amount = read_number(&args[3]);
 
-    if library != "travel" || (version != "v1" && version != "v2") {
-        eprintln!("未知制度：{library}/expense-policy@{version}");
-        return ExitCode::from(2);
-    }
-    if nights == 0 || nights > 365 {
-        eprintln!("晚数必须是 1 到 365 的整数");
-        return ExitCode::from(2);
-    }
-    if amount > 1_000_000 {
-        eprintln!("申请金额必须是 0 到 1000000 的整数");
-        return ExitCode::from(2);
-    }
+    let per_night = match nightly_limit(library, version) {
+        Some(limit) => limit,
+        None => {
+            eprintln!("未知制度：{library}/expense-policy@{version}");
+            return ExitCode::from(2);
+        }
+    };
+    let nights = match read_in_range(&args[2], 1, 365) {
+        Some(value) => value,
+        None => {
+            eprintln!("晚数必须是 1 到 365 的整数");
+            return ExitCode::from(2);
+        }
+    };
+    let amount = match read_in_range(&args[3], 0, 1_000_000) {
+        Some(value) => value,
+        None => {
+            eprintln!("申请金额必须是 0 到 1000000 的整数");
+            return ExitCode::from(2);
+        }
+    };
 
-    let per_night = nightly_limit(version);
-    let limit = total_limit(per_night, nights);
-
-    let within_limit: bool = amount <= limit;
-    let decision = if within_limit {
+    let claim = Claim { nights, amount };
+    let limit = claim.total_limit(per_night);
+    let decision = if claim.is_within(limit) {
         "可报销"
     } else {
         "超出上限"
     };
 
     println!("制度={library}/expense-policy@{version}");
-    println!("每晚={per_night} 晚数={nights} 上限={limit} 申请={amount}");
+    println!(
+        "每晚={per_night} 晚数={} 上限={limit} 申请={}",
+        claim.nights, claim.amount
+    );
     println!("结果={decision}");
     ExitCode::SUCCESS
 }
@@ -51,6 +59,15 @@ fn read_args() -> Vec<String> {
     args
 }
 
-fn read_number(text: &str) -> u32 {
-    text.parse().unwrap_or(u32::MAX)
+fn read_number(text: &str) -> Option<u32> {
+    text.parse().ok()
+}
+
+fn read_in_range(text: &str, min: u32, max: u32) -> Option<u32> {
+    let value = read_number(text)?;
+    if (min..=max).contains(&value) {
+        Some(value)
+    } else {
+        None
+    }
 }

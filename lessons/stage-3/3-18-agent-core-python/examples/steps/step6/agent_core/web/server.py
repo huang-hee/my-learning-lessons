@@ -7,7 +7,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
 from agent_core.app import Core
-from agent_core.routes import events, health, runs, sessions
+from agent_core.routes import events, health, notes, runs, sessions
 from agent_core.web.auth import AuthMiddleware
 from agent_core.web.body_limit import BodyLimitMiddleware, BodyTooLarge, too_large
 from agent_core.web.cors import CorsMiddleware
@@ -29,14 +29,12 @@ def create_http_app(core: Core) -> ASGIApp:
         openapi_url=None,
         docs_url=None,
         redoc_url=None,
-        # 没带 Content-Type 的请求体也按 JSON 解析（规格没有要求必须带）。
-        # FastAPI 默认拒绝它，是为了防止跨站表单伪造请求；这里的接口都要 Authorization 头，
-        # 浏览器跨站发不出这个头，不靠检查 Content-Type 防范
-        strict_content_type=False,
+        # 默认会把 /v1/runs/ 重定向到 /v1/runs；规格要求路径逐字匹配，多一个斜杠就是 404
+        redirect_slashes=False,
     )
     api.state.core = core
     api.include_router(health.router)
-    for module in (runs, events, sessions):
+    for module in (runs, events, sessions, notes):
         api.include_router(module.router, prefix="/v1")
 
     api.add_exception_handler(ApiError, handle_api_error)

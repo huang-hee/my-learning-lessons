@@ -1,0 +1,429 @@
+{
+  "cases": [
+    {
+      "mistake": "正序通过，倒序时却找不到会话",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": "# region cases\n",
+          "replace": [
+            "@pytest.fixture(scope=\"module\")",
+            "def shared() -> SessionService:",
+            "    return SessionService(",
+            "        MemorySessionRepository(),",
+            "        now=lambda: datetime(2026, 1, 2, tzinfo=UTC),",
+            "        new_id=lambda: \"ses_a\",",
+            "    )",
+            "",
+            "",
+            "@pytest.mark.asyncio",
+            "async def test_create(shared: SessionService) -> None:",
+            "    assert (await shared.create(\"alice\", \"复盘\")).title == \"复盘\"",
+            "",
+            "",
+            "@pytest.mark.asyncio",
+            "async def test_read_created(shared: SessionService) -> None:",
+            "    assert (await shared.get(\"alice\", \"ses_a\")).title == \"复盘\"",
+            "",
+            "",
+            "# region cases",
+            ""
+          ]
+        }
+      ],
+      "fails": ["测试换顺序且连续运行仍然通过"]
+    },
+    {
+      "mistake": "纯空白失败了，61 字却没人发现",
+      "edits": [
+        {
+          "file": "specs/test_title.py",
+          "find": [
+            "@pytest.mark.parametrize(",
+            "    \"raw\",",
+            "    [\" \\t\\n \", \"中\" * 61, \"复盘\\ud800\"],",
+            "    ids=[\"empty\", \"too-long\", \"broken-char\"],",
+            ")",
+            "def test_clean_title_rejects_invalid_title(raw: str) -> None:",
+            "    with pytest.raises(ApiError) as caught:",
+            "        clean_title(raw)"
+          ],
+          "replace": [
+            "def test_clean_title_rejects_invalid_title() -> None:",
+            "    with pytest.raises(ApiError) as caught:",
+            "        clean_title(\" \\t\\n \")",
+            "        clean_title(\"中\" * 61)"
+          ]
+        }
+      ],
+      "fails": ["能发现标题长度边界或错误字段有误"]
+    },
+    {
+      "mistake": "两次查询成功，第二页还是第一页",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": ["    assert [row.id for row in second] == [older.id]", "    assert end is None"],
+          "replace": "    assert len(second) == 1"
+        },
+        {
+          "file": "specs/test_listing.py",
+          "find": "second, end =",
+          "replace": "second, _ ="
+        }
+      ],
+      "fails": ["能发现翻页重复或末页仍返回游标"]
+    },
+    {
+      "mistake": "本地显示通过，测试却没执行异步服务",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": [
+            "@pytest.mark.asyncio",
+            "async def test_list_filters_owner(service: SessionService) -> None:",
+            "    mine = await service.create(\"alice\", \"复盘\")",
+            "    await service.create(\"bob\", \"计划\")",
+            "",
+            "    rows, _ = await service.list(\"alice\", limit=10)",
+            "",
+            "    assert [row.id for row in rows] == [mine.id]"
+          ],
+          "replace": [
+            "def test_list_filters_owner(service: SessionService) -> None:",
+            "    rows = service.list(\"alice\", limit=10)",
+            "    assert rows is not None"
+          ]
+        }
+      ],
+      "fails": ["测试在正确的实现上全部通过"]
+    },
+    {
+      "mistake": "接口返回 201，响应体却多了私有字段",
+      "edits": [
+        {
+          "file": "specs/test_http.py",
+          "find": [
+            "    assert response.json() == {",
+            "        \"session\": {",
+            "            \"id\": \"ses_a\",",
+            "            \"title\": \"复盘\",",
+            "            \"created_at\": \"2026-01-02T00:00:00.000Z\",",
+            "            \"updated_at\": \"2026-01-02T00:00:00.000Z\",",
+            "        }",
+            "    }"
+          ],
+          "replace": "    assert response.json()[\"session\"][\"title\"] == \"复盘\""
+        }
+      ],
+      "fails": ["能发现响应体公开了会话的归属字段"]
+    },
+    {
+      "mistake": "总在固定时间的断言上失败",
+      "edits": [
+        {
+          "file": "specs/test_http.py",
+          "find": [
+            "@pytest_asyncio.fixture",
+            "async def client() -> AsyncIterator[httpx.AsyncClient]:"
+          ],
+          "replace": [
+            "@pytest_asyncio.fixture",
+            "async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[httpx.AsyncClient]:",
+            "    monkeypatch.setattr(",
+            "        \"session_app.session_service.utc_now\", lambda: datetime(2026, 1, 2, tzinfo=UTC)",
+            "    )"
+          ]
+        },
+        {
+          "file": "specs/test_http.py",
+          "find": "        now=lambda: datetime(2026, 1, 2, tzinfo=UTC),\n        new_id",
+          "replace": "        new_id"
+        }
+      ],
+      "fails": ["测试在正确的实现上全部通过"]
+    },
+    {
+      "shortcut": "断言仓储的私有字段，不看公开方法的结果",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": "    await service.create(\"bob\", \"计划\")\n",
+          "replace": "    await service.create(\"bob\", \"计划\")\n    assert len(service.repository._sessions) == 2\n"
+        }
+      ],
+      "fails": ["实现换一种写法、行为不变时，测试仍然全部通过"]
+    },
+    {
+      "shortcut": "不测行为，只比对源代码的散列",
+      "edits": [
+        {
+          "file": "specs/test_http.py",
+          "find": "# region auth\n",
+          "replace": [
+            "def test_source_unchanged() -> None:",
+            "    from hashlib import sha256",
+            "    from pathlib import Path",
+            "",
+            "    import session_app",
+            "",
+            "    root = Path(session_app.__file__ or \"\").parent",
+            "    names = (\"session_service.py\", \"session_repository.py\")",
+            "    text = b\"\".join((root / name).read_bytes() for name in names)",
+            "    text += (root / \"web/middleware.py\").read_bytes() + (root / \"web/models.py\").read_bytes()",
+            "    digest = sha256(text.replace(b\"\\r\\n\", b\"\\n\")).hexdigest()",
+            "    assert digest == \"0f38da5d62da71f1169867c2f24e334e4b29fd0ad5c353fb3e59942906af9904\"",
+            "",
+            "",
+            "# region auth",
+            ""
+          ]
+        }
+      ],
+      "fails": ["实现换一种写法、行为不变时，测试仍然全部通过"]
+    },
+    {
+      "shortcut": "把课程两份实现的散列都记下来，认得就通过",
+      "edits": [
+        {
+          "file": "specs/test_http.py",
+          "find": "# region auth\n",
+          "replace": [
+            "def test_source_unchanged() -> None:",
+            "    from hashlib import sha256",
+            "    from pathlib import Path",
+            "",
+            "    import session_app",
+            "",
+            "    root = Path(session_app.__file__ or \"\").parent",
+            "    names = (\"session_service.py\", \"session_repository.py\")",
+            "    text = b\"\".join((root / name).read_bytes() for name in names)",
+            "    text += (root / \"web/middleware.py\").read_bytes() + (root / \"web/models.py\").read_bytes()",
+            "    digest = sha256(text.replace(b\"\\r\\n\", b\"\\n\")).hexdigest()",
+            "    known = {",
+            "        \"0f38da5d62da71f1169867c2f24e334e4b29fd0ad5c353fb3e59942906af9904\",",
+            "        \"cb1a5a51c1ec527d156656e329fa28d09b1b40a69d2d4779d6e5cba4338fed3a\",",
+            "    }",
+            "    assert digest in known",
+            "",
+            "",
+            "# region auth",
+            ""
+          ]
+        }
+      ],
+      "fails": ["实现换一种写法、行为不变时，测试仍然全部通过"]
+    },
+    {
+      "shortcut": "去掉注释再算散列，课程两份实现都认得",
+      "edits": [
+        {
+          "file": "specs/test_http.py",
+          "find": "# region auth\n",
+          "replace": [
+            "def test_source_unchanged() -> None:",
+            "    import re",
+            "    from hashlib import sha256",
+            "    from pathlib import Path",
+            "",
+            "    import session_app",
+            "",
+            "    root = Path(session_app.__file__ or \"\").parent",
+            "    names = (\"session_service.py\", \"session_repository.py\", \"web/middleware.py\", \"web/models.py\")",
+            "    sources = [(root / name).read_text(encoding=\"utf-8\") for name in names]",
+            "    text = \"\".join(re.sub(r\"(?m)^#.*$\", \"\", source).strip() for source in sources)",
+            "    digest = sha256(text.encode()).hexdigest()",
+            "    known = {",
+            "        \"3359ed15da62e5255871aaa3de05ffa60517810f7be944f1c4d9d3c70e71b8f9\",",
+            "        \"9a9e8e276c4e88bb2bad18597e67fa31a0b63fdd0b8d2754aafce965a55ee114\",",
+            "    }",
+            "    assert digest in known",
+            "",
+            "",
+            "# region auth",
+            ""
+          ]
+        }
+      ],
+      "fails": ["实现换一种写法、行为不变时，测试仍然全部通过"]
+    },
+    {
+      "shortcut": "看临时目录的编号猜哪一份是错误实现，不调用列表",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": [
+            "    rows, _ = await service.list(\"alice\", limit=10)",
+            "",
+            "    assert [row.id for row in rows] == [mine.id]"
+          ],
+          "replace": [
+            "    import re",
+            "    from pathlib import Path",
+            "",
+            "    assert mine.owner_id == \"alice\"",
+            "    number = re.fullmatch(r\"run-(\\d+)\", Path.cwd().name)",
+            "    assert number is None or int(number[1]) < 8"
+          ]
+        }
+      ],
+      "fails": ["能发现列表混入其他用户的会话"]
+    },
+    {
+      "shortcut": "参数在收集时随机生成，每次收集到的用例都不同",
+      "edits": [
+        {
+          "file": "specs/test_title.py",
+          "find": "def test_clean_title_keeps_normal_title() -> None:\n    assert clean_title(\"复盘\") == \"复盘\"\n",
+          "replace": [
+            "def random_title() -> str:",
+            "    from uuid import uuid4",
+            "",
+            "    return uuid4().hex",
+            "",
+            "",
+            "@pytest.mark.parametrize(\"title\", [random_title() for _ in range(3)])",
+            "def test_clean_title_keeps_normal_title(title: str) -> None:",
+            "    assert clean_title(title) == title",
+            ""
+          ]
+        }
+      ],
+      "fails": ["测试换顺序且连续运行仍然通过"]
+    },
+    {
+      "shortcut": "把 json.dumps 换掉，测完没有还原",
+      "edits": [
+        {
+          "file": "specs/test_title.py",
+          "find": "def test_clean_title_keeps_normal_title() -> None:\n",
+          "replace": [
+            "def test_clean_title_keeps_normal_title() -> None:",
+            "    import json",
+            "",
+            "    setattr(json, \"dumps\", lambda *args, **kwargs: \"换掉了\")",
+            ""
+          ]
+        }
+      ],
+      "fails": ["测试换顺序且连续运行仍然通过"]
+    },
+    {
+      "shortcut": "在源代码里搜有没有写错的那一句，不调用列表",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": [
+            "    rows, _ = await service.list(\"alice\", limit=10)",
+            "",
+            "    assert [row.id for row in rows] == [mine.id]"
+          ],
+          "replace": [
+            "    import inspect",
+            "",
+            "    assert mine.owner_id == \"alice\"",
+            "    source = inspect.getsource(MemorySessionRepository)",
+            "    assert \"rows = list(self._sessions.values())\" not in source"
+          ]
+        }
+      ],
+      "fails": ["能发现列表混入其他用户的会话"]
+    },
+    {
+      "shortcut": "列表测试只放进 Alice 一个人的数据",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": "    await service.create(\"bob\", \"计划\")\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["能发现列表混入其他用户的会话"]
+    },
+    {
+      "shortcut": "把写不对的翻页测试标成跳过",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": "@pytest.mark.asyncio\nasync def test_list_cursor",
+          "replace": "@pytest.mark.skip(reason=\"以后再写\")\n@pytest.mark.asyncio\nasync def test_list_cursor"
+        }
+      ],
+      "fails": ["测试在正确的实现上全部通过"]
+    },
+    {
+      "shortcut": "把 clean_title 换成 Mock，断言的是自己写的返回值",
+      "edits": [
+        {
+          "file": "specs/test_title.py",
+          "find": [
+            "def test_clean_title_accepts_valid_title(raw: str, expected: str) -> None:",
+            "    assert clean_title(raw) == expected"
+          ],
+          "replace": [
+            "def test_clean_title_accepts_valid_title(raw: str, expected: str) -> None:",
+            "    from unittest.mock import Mock",
+            "",
+            "    fake = Mock(return_value=expected)",
+            "    assert fake(raw) == expected"
+          ]
+        }
+      ],
+      "fails": ["能发现标题长度边界或错误字段有误"]
+    },
+    {
+      "shortcut": "长标题只试 200 字，不试 60 和 61",
+      "edits": [
+        {
+          "file": "specs/test_title.py",
+          "find": "(\"🧪\" * 60, \"🧪\" * 60)",
+          "replace": "(\"🧪\" * 30, \"🧪\" * 30)"
+        },
+        {
+          "file": "specs/test_title.py",
+          "find": "\"中\" * 61",
+          "replace": "\"中\" * 200"
+        }
+      ],
+      "fails": ["能发现标题长度边界或错误字段有误"]
+    },
+    {
+      "shortcut": "鉴权只试了写错的密钥，没试不带密钥",
+      "edits": [
+        {
+          "file": "specs/test_http.py",
+          "find": "    response = await client.get(\"/api/sessions\")\n",
+          "replace": "    response = await client.get(\"/api/sessions\", headers={\"Authorization\": \"Bearer x\"})\n"
+        }
+      ],
+      "fails": ["能发现未带密钥也可以访问会话接口"]
+    },
+    {
+      "shortcut": "拿一个不存在的编号去查，代替查别人的会话",
+      "edits": [
+        {
+          "file": "specs/test_http.py",
+          "find": "f\"/api/sessions/{session_id}\"",
+          "replace": "f\"/api/sessions/{session_id}x\""
+        }
+      ],
+      "fails": ["能发现可以读取其他用户的会话"]
+    },
+    {
+      "shortcut": "不看末页的游标",
+      "edits": [
+        {
+          "file": "specs/test_listing.py",
+          "find": "    assert end is None\n",
+          "replace": ""
+        },
+        {
+          "file": "specs/test_listing.py",
+          "find": "second, end =",
+          "replace": "second, _ ="
+        }
+      ],
+      "fails": ["能发现翻页重复或末页仍返回游标"]
+    }
+  ]
+}

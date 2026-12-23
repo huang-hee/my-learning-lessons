@@ -55,6 +55,17 @@ export const PATTERN_RULES: readonly PatternRule[] = [
     label: 'Stripe 生产密钥',
     pattern: /\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b/,
   },
+  {
+    id: 'stripe-test-key',
+    label: 'Stripe 测试密钥',
+    pattern: /\b(?:sk|rk)_test_[0-9A-Za-z]{20,}\b/,
+  },
+  {
+    id: 'stripe-webhook-secret',
+    label: 'Stripe Webhook 密钥',
+    pattern: /\bwhsec_[0-9A-Za-z+/]{24,}/,
+  },
+  { id: 'groq-key', label: 'Groq API Key', pattern: /\bgsk_[0-9A-Za-z]{20,}\b/ },
   { id: 'npm-token', label: 'npm Token', pattern: /\bnpm_[A-Za-z0-9]{36}\b/ },
   {
     id: 'jwt',
@@ -67,6 +78,18 @@ export const PATTERN_RULES: readonly PatternRule[] = [
     pattern: /\bBearer\s+([A-Za-z0-9._~+/-]{16,}=*)/,
     group: 1,
     accept: (value) => !isPlaceholder(value) && !isWordPhrase(value),
+  },
+  {
+    id: 'basic-auth',
+    label: 'Authorization 请求头里的用户名和密码',
+    // 值是「用户名:密码」的 Base64；解码后不是这个形状的（如正文里的 Basic 一词）不算
+    pattern: /\bBasic\s+([A-Za-z0-9+/]{12,}={0,2})/,
+    group: 1,
+    accept: (value) => {
+      const credentials = Buffer.from(value, 'base64').toString('utf8');
+      const password = /^[\x20-\x7e]*?:([\x20-\x7e]+)$/.exec(credentials)?.[1];
+      return password !== undefined && password.length >= 8 && !isPlaceholder(password);
+    },
   },
   {
     id: 'api-key-header',
@@ -257,13 +280,30 @@ export function isPasswordName(name: string): boolean {
   return nameParts(name).some((part) => PASSWORD_WORDS.has(part));
 }
 
+/** 由正常单词拼成的代码名字，如 `from_utf8_lossy`、`sha256Hex`；随机值拆开后是一堆很短的碎片。 */
+export function isCodeName(name: string): boolean {
+  const words = nameParts(name);
+  const letters = words.join('').replace(/\d/g, '').length;
+  return (
+    words.length > 0 &&
+    words.every((word) => /^[a-z]{1,16}\d{0,4}$/.test(word)) &&
+    letters / words.length >= 3
+  );
+}
+
 /** 有密钥名做上下文时，值是否像密钥。 */
 export function looksLikeSecretValue(value: string, passwordName: boolean): boolean {
+  // 命令行参数 --名字=值、-D名字=值：只看等号后面的部分
+  const option = /^--?[A-Za-z][\w.-]*=(.*)$/.exec(value);
+  if (option !== null) return looksLikeSecretValue(option[1]!, passwordName);
   if (isPlaceholder(value) || isWordPhrase(value) || isPathLike(value)) return false;
   if (passwordName) {
-    // 密码常带符号、也可能较短：至少 8 位，并且混用三类以上字符（小写、大写、数字、符号）
+    // 密码常带符号、也可能较短：混用三类以上字符（小写、大写、数字、符号）的至少 8 位；
+    // 只有字母和数字两类的至少 10 位，再短的多半是示例里的单词加编号
     const classes = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((re) => re.test(value)).length;
-    return value.length >= 8 && classes >= 3 && !/\s/.test(value);
+    if (/\s/.test(value)) return false;
+    if (classes >= 3) return value.length >= 8;
+    return value.length >= 10 && /[A-Za-z]/.test(value) && /\d/.test(value);
   }
   return value.length >= 16 && /^[A-Za-z0-9+/_\-.=~:]+$/.test(value);
 }

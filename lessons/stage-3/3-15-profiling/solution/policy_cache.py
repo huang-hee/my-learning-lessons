@@ -52,6 +52,7 @@ class PolicyCache:
         task = self.inflight.get(owner_id)
         if task is None:
             task = asyncio.create_task(self.load(owner_id))
+            # 用了 eager_task_factory 时，任务可能在 create_task 里就跑完了，不用再登记
             if not task.done():
                 self.inflight[owner_id] = task
             task.add_done_callback(self.consume_error)

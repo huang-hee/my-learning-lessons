@@ -2,9 +2,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { decodeText, scanText, type Finding } from './scan.ts';
+import { decodeText, scanText, type Finding, type ScanOptions } from './scan.ts';
 
-/** 提交记录的放行清单，放在仓库根目录、随仓库提交。它自己不扫：里面就是规则名和哈希。 */
+/** 放行清单，放在仓库根目录、随仓库提交。它自己不扫：里面就是规则名和哈希。 */
 export const ALLOWLIST_FILE = '.secrets-scan-allowlist';
 
 /** 超过这个大小的文件不读进内存，但要报出来，不能悄悄跳过。 */
@@ -40,9 +40,8 @@ export function gitRepositoryProblem(repoRoot: string): string | undefined {
   }
 }
 
-/** Markdown 里的反引号是行内代码，不当作字符串的引号。 */
-function isMarkdown(file: string): boolean {
-  return /\.mdx?$/i.test(file);
+function scanOptions(file: string): ScanOptions {
+  return { markdown: /\.mdx?$/i.test(file), json: /\.jsonc?$/i.test(file) };
 }
 
 /**
@@ -82,7 +81,7 @@ export function scanFiles(repoRoot: string, files: readonly string[]): FileScan 
     const text = decodeText(readFileSync(path));
     if (text === undefined) continue; // 二进制文件
     result.scanned += 1;
-    result.findings.push(...scanText(text, file, 1, { markdown: isMarkdown(file) }));
+    result.findings.push(...scanText(text, file, 1, scanOptions(file)));
   }
   return result;
 }
@@ -134,11 +133,9 @@ export async function scanHistory(
   const flush = () => {
     if (block.length === 0) return;
     const location = `${commit}:${file}`;
-    for (const finding of scanText(block.join('\n'), location, blockStart, {
-      markdown: isMarkdown(file),
-    })) {
+    for (const finding of scanText(block.join('\n'), location, blockStart, scanOptions(file))) {
       // -m 会对每个父提交各输出一遍合并提交的差异，同一处只报一次
-      findings.set(`${finding.location}:${finding.line}:${finding.rule.id}`, finding);
+      findings.set(`${finding.line}:${allowlistEntry(finding)}`, finding);
     }
     block = [];
   };
@@ -171,9 +168,22 @@ export async function scanHistory(
   return { commits, findings: [...findings.values()] };
 }
 
-/** 放行清单里一条的写法：提交号:路径:规则:值的哈希，后面空格隔开写原因。 */
+/**
+ * 放行清单里一条的写法，后面空格隔开写原因：
+ * - 仓库文件里的：路径:规则:值的哈希。给写不了行内标记的文件用，如 cases.json
+ * - 提交记录里的：提交号:路径:规则:值的哈希
+ */
 export function allowlistEntry(finding: Finding): string {
   return `${finding.location}:${finding.rule.id}:${finding.fingerprint}`;
+}
+
+/**
+ * 不带提交号的条目说的是「这个文件里的这个值不是密钥」，对哪个提交都成立，所以也放行提交记录里的同一处；
+ * 带提交号的只放行那一个提交。
+ */
+export function isAllowed(finding: Finding, { entries }: Allowlist): boolean {
+  const entry = allowlistEntry(finding);
+  return entries.has(entry) || entries.has(entry.replace(/^[0-9a-f]{12}:/, ''));
 }
 
 export interface Allowlist {
@@ -183,7 +193,7 @@ export interface Allowlist {
 }
 
 /**
- * 读取提交记录的放行清单。每行一条：`提交号:路径:规则:值的哈希 原因`，# 开头是注释。
+ * 读取放行清单。每行一条：`路径:规则:值的哈希 原因`，或前面再加 `提交号:`；# 开头是注释。
  * 每条都必须写原因，日后才知道为什么放行。
  */
 export function readAllowlist(repoRoot: string): Allowlist {

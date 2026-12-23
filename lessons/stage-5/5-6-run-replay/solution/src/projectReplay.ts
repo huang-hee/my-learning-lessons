@@ -1,107 +1,85 @@
-import type { ReplayEntry, RunEvent } from './events.ts';
+// region imports
+import type { AgentEvent } from './events.ts';
+import { normalizeReplay } from './normalizeReplay.ts';
+import type { Frame, Replay, ReplayEntry, Snapshot } from './replay.ts';
+import { emptyLog, receive, view } from './timeline.ts';
+// endregion imports
 
-type Status = '未开始' | '运行中' | '等待确认' | '已完成' | '失败' | '已取消';
-type Tool = {
-  name: string;
-  phase: string;
-  arguments?: unknown;
-  result?: unknown;
-  error?: string;
-};
-
-type ReplayFrame = {
-  status: Status;
-  messages: Map<string, string>;
-  tools: Map<string, Tool>;
-  summary: string;
-  visible: ReplayEntry[];
-};
-
-function emptyFrame(): ReplayFrame {
-  return { status: '未开始', messages: new Map(), tools: new Map(), summary: '', visible: [] };
+// region step
+/** 在上一个状态后面再应用一条。工具和任务的规则全在 5.5 的 receive 里 */
+function step(frame: Frame, event: AgentEvent): Frame {
+  const log = receive(frame.log, [event]);
+  // 停在缺口前、任务已经结束、或者这次调用不该收到它，都算没有采用，回复也不能变
+  const adopted =
+    log.run.lastSeq === event.seq &&
+    log.run.illegalEvents.length === frame.log.run.illegalEvents.length;
+  return {
+    count: frame.count + 1,
+    log,
+    messages: adopted ? applyMessage(frame.messages, event) : frame.messages,
+  };
 }
 
-// #region project
-export function projectReplay(timeline: readonly ReplayEntry[], positionMs: number): ReplayFrame {
-  const frame = emptyFrame();
-  for (const entry of timeline) {
-    if (entry.offsetMs > positionMs) break;
-    frame.visible.push(entry);
-    applyEvent(frame, entry.event);
-  }
-  if (frame.status === '已完成' || frame.status === '失败' || frame.status === '已取消') {
-    for (const tool of frame.tools.values()) {
-      if (tool.phase !== '工具完成' && tool.phase !== '工具失败') tool.phase = '已中断';
-    }
-  }
-  return frame;
-}
-// #endregion project
-
-// #region apply
-function applyEvent(frame: ReplayFrame, event: RunEvent): void {
+function applyMessage(messages: Frame['messages'], event: AgentEvent): Frame['messages'] {
   switch (event.type) {
-    case 'run.started':
-      frame.status = '运行中';
-      break;
     case 'message.delta': {
       const { message_id: id, delta } = event.data;
-      frame.messages.set(id, (frame.messages.get(id) ?? '') + delta);
-      break;
+      return new Map(messages).set(id, (messages.get(id) ?? '') + delta);
     }
     case 'message.completed':
-      frame.messages.set(event.data.message_id, event.data.content);
-      break;
-    case 'run.completed':
-      frame.status = '已完成';
-      frame.summary = event.data.output;
-      break;
-    case 'run.failed':
-      frame.status = '失败';
-      frame.summary = event.data.error.message;
-      break;
-    case 'run.cancelled':
-      frame.status = '已取消';
-      break;
+      return new Map(messages).set(event.data.message_id, event.data.content);
     default:
-      applyToolEvent(frame, event);
+      return messages;
   }
 }
-// #endregion apply
+// endregion step
 
-// #region tools
-type ToolEvent = Extract<RunEvent, { type: `tool.${string}` }>;
+// region append
+/** 每隔多少条存一份状态 */
+const EVERY = 50;
 
-function applyToolEvent(frame: ReplayFrame, event: ToolEvent): void {
-  const id = event.data.call_id;
-  const previous = frame.tools.get(id) ?? { name: id, phase: '请求工具' };
-
-  switch (event.type) {
-    case 'tool.requested':
-    case 'tool.approval_required': {
-      const needsApproval = event.type === 'tool.approval_required';
-      if (needsApproval) frame.status = '等待确认';
-      frame.tools.set(id, {
-        name: event.data.name,
-        phase: needsApproval ? '等待确认' : '请求工具',
-        arguments: event.data.arguments,
-      });
-      break;
-    }
-    case 'tool.approval_resolved':
-      frame.status = '运行中';
-      frame.tools.set(id, {
-        ...previous,
-        phase: event.data.decision === 'approve' ? '已确认' : '已拒绝',
-        arguments: event.data.arguments,
-      });
-      break;
-    case 'tool.completed':
-      frame.tools.set(id, { ...previous, phase: '工具完成', result: event.data.result });
-      break;
-    case 'tool.failed':
-      frame.tools.set(id, { ...previous, phase: '工具失败', error: event.data.error.message });
-      break;
-  }
+export function emptyReplay(runId: string): Replay {
+  const start: Frame = { count: 0, log: emptyLog(runId), messages: new Map() };
+  return { runId, entries: [], durationMs: 0, checkpoints: [start] };
 }
-// #endregion tools
+
+/** 收下新事件。前面没变的部分，检查点接着用 */
+export function append(replay: Replay, events: readonly AgentEvent[]): Replay {
+  const known = replay.entries.map((entry) => entry.event);
+  const entries = normalizeReplay([...known, ...events], replay.runId);
+  if (entries.length === known.length) return replay;
+
+  const changed = entries.findIndex((entry, index) => entry.event !== known[index]);
+  const checkpoints = replay.checkpoints.filter((frame) => frame.count <= changed);
+  let frame = checkpoints.at(-1)!;
+  for (const entry of entries.slice(frame.count)) {
+    frame = step(frame, entry.event);
+    if (frame.count % EVERY === 0) checkpoints.push(frame);
+  }
+  return { ...replay, entries, durationMs: entries.at(-1)?.playMs ?? 0, checkpoints };
+}
+// endregion append
+
+// region frame-at
+/** 播放条停在 playMs 时的状态 */
+export function frameAt(replay: Replay, playMs: number): Snapshot {
+  const count = countUntil(replay.entries, playMs);
+  let frame = replay.checkpoints[Math.floor(count / EVERY)]!;
+  for (const entry of replay.entries.slice(frame.count, count)) {
+    frame = step(frame, entry.event);
+  }
+  return { count, run: view(frame.log), messages: frame.messages };
+}
+
+/** 到 playMs 为止有几条事件，正好落在 playMs 上的也算。位置只增不减，可以二分查找 */
+function countUntil(entries: readonly ReplayEntry[], playMs: number): number {
+  let low = 0;
+  let high = entries.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (entries[middle]!.playMs <= playMs) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+// endregion frame-at

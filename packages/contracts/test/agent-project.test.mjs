@@ -86,11 +86,55 @@ test('租户与工作区公开示例通过校验，工作区名称按 trim 后�
   assert.ok(openapi.paths[workspaces].post.responses[409]);
 });
 
+test('新建工作区的名称拒绝控制字符、零宽字符和文字方向控制符，首尾空白不影响', () => {
+  const create = requestMedia(workspaces, 'post');
+  for (const name of ['差旅', '差旅 复核', '\n差旅 复核\r\n', '\ufeff差旅\u2028', 'Café 报销 🧾']) {
+    assert.equal(validateJson(create, { name }), null, JSON.stringify(name));
+  }
+  for (const hidden of [
+    '\0',
+    '\t',
+    '\n',
+    '\u007f',
+    '\u0085',
+    '\u00ad',
+    '\u061c',
+    '\u200b',
+    '\u200f',
+    '\u2028',
+    '\u202e',
+    '\u2066',
+    '\ufeff',
+  ]) {
+    const name = `差旅${hidden}复核`;
+    assert.ok(validateJson(create, { name }), JSON.stringify(name));
+  }
+  // 这些字符不算空白，放在首尾也不会被去掉。
+  for (const name of ['\0差旅', '差旅\u200b', '\u202e差旅']) {
+    assert.ok(validateJson(create, { name }), JSON.stringify(name));
+  }
+
+  // 已有的工作区照原名返回。
+  const list = responseMedia(workspaces, 'get', 200);
+  const [workspace] = list.example.workspaces;
+  assert.equal(validateJson(list, { workspaces: [{ ...workspace, name: '差旅\n复核' }] }), null);
+});
+
 test('项目写操作仅接受各自的字段，工具不重复并限于受支持的选择', () => {
   const responses = responseMedia(projects, 'get', 200);
-  const [releasedProject] = responses.example.projects;
+  const { list, project } = responses.examples;
+  const releasedProject = project.value.project;
   const created = responseMedia(projects, 'post', 201);
-  assert.equal(validateJson(responses, responses.example), null);
+  assert.equal(validateJson(responses, list.value), null);
+  assert.equal(validateJson(responses, project.value), null);
+  // 列表只带生效版本，不能混入完整的版本历史。
+  assert.ok(validateJson(responses, { projects: [releasedProject], canWrite: true }));
+  assert.ok(
+    validateJson(responses, {
+      projects: [{ ...list.value.projects[0], versions: releasedProject.versions }],
+      canWrite: true,
+    }),
+  );
   assert.equal(validateJson(responses, { projects: [], canWrite: false }), null);
   assert.equal(validateJson(created, created.example), null);
   assert.equal(created.example.project.revision, 1);

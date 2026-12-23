@@ -16,6 +16,8 @@ import type { TaskRecord, TaskStore } from './task-store.ts';
 const reconcileIntervalMs = 200;
 const reconcileConcurrency = 8;
 const maxBackoffMs = 8000;
+/** Go 清理任务后，防重记录的保留期与此相同（quota.go 的 evictedRunTTL）。再晚的重放可能多建一张工单。 */
+const maxDispatchAgeMs = 7 * 24 * 60 * 60 * 1000;
 const cancellable = new Set<Stage12TaskStatus>([
   'planning',
   'waiting_approval',
@@ -77,6 +79,44 @@ function acceptJob(record: TaskRecord, job: RunnerJob): void {
   record.events = record.events.concat(
     newest.map((event): Stage12TaskEvent => ({ ...event, seq: offset + event.seq })),
   );
+}
+
+/** 执行服务只保留有限的历史。记录已被清理时读不到结果，也不能再派发一次。 */
+function loseJob(record: TaskRecord): void {
+  const task = taskOf(record);
+  const occurredAt = new Date().toISOString();
+  task.status = 'failed';
+  task.updatedAt = occurredAt;
+  task.message = '执行服务已清理这项任务的记录，无法读到结果';
+  record.command = null;
+  record.events.push({
+    seq: record.prefix.length + record.events.length + 1,
+    occurredAt,
+    status: 'failed',
+    message: task.message,
+    runId: task.runId,
+    traceId: task.traceId,
+    jobId: task.jobId,
+    executionId: task.executions.at(-1)?.executionId ?? null,
+    attempt: null,
+  });
+}
+
+/** 超过重放期限的派发只查询，不再创建。 */
+async function readExpiredDispatch(
+  ref: ReturnType<typeof jobRef>,
+  api: RunnerApi,
+): Promise<RunnerJob> {
+  try {
+    return await api.get(ref);
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+    throw conflict('派发超过 7 天仍未确认结果，执行服务已没有这项任务，请核对工单后再新建计划');
+  }
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof BffError && error.status === 404;
 }
 
 function syncAgentEvent(record: TaskRecord, event: Stage12EventEnvelope): void {
@@ -262,7 +302,7 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
           Date.now() + Math.min(maxBackoffMs, 250 * 2 ** Math.min(5, record.misses - 1));
         if (record.authorized && record.task?.jobId === null && record.command === null) {
           record.task.message =
-            error.status === 429 ? '工单执行队列已满，等待派发' : '工单执行服务暂不可用，等待派发';
+            error.status === 429 ? `${error.message}，等待派发` : '工单执行服务暂不可用，等待派发';
         }
         store.save(record);
       }
@@ -293,15 +333,22 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
     if (taskOf(record).jobId === null && record.command?.kind !== 'cancel') {
       const alreadyDispatched = record.dispatchStarted;
       record.dispatchStarted = true;
+      record.dispatchedAt ??= Date.now();
       store.save(record);
       // 同一 runId 重放派发。即使首次响应丢失，也会取回同一 Go Job。
       let created;
       try {
-        created = await api.create(ref, record.submission);
+        created =
+          Date.now() - record.dispatchedAt < maxDispatchAgeMs
+            ? await api.create(ref, record.submission)
+            : await readExpiredDispatch(ref, api);
       } catch (error) {
         if (error instanceof BffError && error.status < 500) {
           // 已明确拒收的首次请求允许直接取消计划。此前若有不确定结果，先确认原 Job。
-          if (!alreadyDispatched) record.dispatchStarted = false;
+          if (!alreadyDispatched) {
+            record.dispatchStarted = false;
+            delete record.dispatchedAt;
+          }
           if (!error.retryable) {
             addEvent(record, 'failed', error.message);
             record.command = null;
@@ -318,7 +365,12 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
     if (!command) {
       const { status } = taskOf(record);
       if (status === 'queued' || status === 'running' || status === 'retry_wait') {
-        acceptJob(record, await api.get(ref));
+        try {
+          acceptJob(record, await api.get(ref));
+        } catch (error) {
+          if (!isMissing(error)) throw error;
+          loseJob(record);
+        }
         store.save(record);
       }
       return;
@@ -339,6 +391,9 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
         if (!cancelDispatch || error.status === 409) {
           record.command = null;
           store.save(record);
+        }
+        if (command.kind === 'retry' && isMissing(error)) {
+          throw conflict('执行服务已清理这项任务的记录，请新建工单计划');
         }
       }
       throw error;

@@ -99,7 +99,10 @@ function terminalEventType(outcome: RunOutcome): EventType {
 function terminalEventData(outcome: RunOutcome): Record<string, unknown> {
   switch (outcome.status) {
     case 'completed':
-      return { output: outcome.output };
+      return {
+        output: outcome.output,
+        ...(outcome.truncated === true ? { truncated: true } : {}),
+      };
     case 'failed':
       return { error: outcome.error };
     case 'cancelled':

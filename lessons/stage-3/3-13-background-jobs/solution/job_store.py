@@ -34,8 +34,16 @@ class Progress:
     result: str | None
 
 
-class InsufficientQuota(Exception):
-    pass
+class TransientFailure(Exception):
+    """过一会儿再试就可能成功的失败，例如模型服务限流、返回 5xx。"""
+
+
+class PermanentFailure(Exception):
+    """重试也不会成功的失败，例如模型明确拒绝了这份资料。"""
+
+
+class InsufficientQuota(PermanentFailure):
+    """余额不够扣这一篇。"""
 
 
 class JobStore:
@@ -43,28 +51,42 @@ class JobStore:
         self.url = url
         self.lease_seconds = lease_seconds
 
+    # region enqueue
     async def enqueue(
-        self, owner_id: str, session_id: str, documents: Sequence[str], *, max_attempts: int = 3
+        self,
+        owner_id: str,
+        session_id: str,
+        documents: Sequence[str],
+        *,
+        max_attempts: int = 3,
+        conn: AsyncConnection[TupleRow] | None = None,
     ) -> int | None:
-        async with await AsyncConnection.connect(self.url) as conn:
-            async with conn.cursor(row_factory=scalar_row) as cur:
-                await cur.execute(
-                    """
-                    insert into jobs (kind, payload, max_attempts, run_at, created_at)
-                    select 'summary', %s, %s, clock_timestamp(), clock_timestamp()
-                    from sessions where id = %s and owner_id = %s
-                    returning id
-                    """,
-                    (Jsonb({"session_id": session_id}), max_attempts, session_id, owner_id),
+        """传入 conn 时，任务和调用方在这条连接上的其他写入一起提交。"""
+        if conn is None:
+            async with await AsyncConnection.connect(self.url) as own:
+                return await self.enqueue(
+                    owner_id, session_id, documents, max_attempts=max_attempts, conn=own
                 )
-                job_id: int | None = await cur.fetchone()
-            if job_id is not None:
-                async with conn.cursor() as steps:
-                    await steps.executemany(
-                        "insert into job_steps (job_id, position, document) values (%s, %s, %s)",
-                        [(job_id, position, text) for position, text in enumerate(documents)],
-                    )
-            return job_id
+        async with conn.cursor(row_factory=scalar_row) as cur:
+            await cur.execute(
+                """
+                insert into jobs (kind, payload, max_attempts, run_at, created_at)
+                select 'summary', %s, %s, clock_timestamp(), clock_timestamp()
+                from sessions where id = %s and owner_id = %s
+                returning id
+                """,
+                (Jsonb({"session_id": session_id}), max_attempts, session_id, owner_id),
+            )
+            job_id: int | None = await cur.fetchone()
+        if job_id is not None:
+            async with conn.cursor() as steps:
+                await steps.executemany(
+                    "insert into job_steps (job_id, position, document) values (%s, %s, %s)",
+                    [(job_id, position, text) for position, text in enumerate(documents)],
+                )
+        return job_id
+
+    # endregion enqueue
 
     # region settle-exhausted
     async def settle_exhausted(self, conn: AsyncConnection[TupleRow]) -> None:
@@ -131,6 +153,19 @@ class JobStore:
                     (job_id,),
                 )
                 return await cur.fetchone()
+
+    async def can_charge(self, job: Job) -> bool:
+        """调用模型之前看一眼余额。真正扣费仍以 commit_summary 里的那条 update 为准。"""
+        async with await AsyncConnection.connect(self.url) as conn:
+            cur = await conn.execute(
+                """
+                select 1 from jobs as j join sessions as s on s.id = j.payload->>'session_id'
+                join quotas as q on q.user_id = s.owner_id
+                where j.id = %s and q.remaining > 0
+                """,
+                (job.id,),
+            )
+            return cur.rowcount == 1
 
     async def lock_lease(self, conn: AsyncConnection[TupleRow], job: Job) -> bool:
         await conn.execute("select id from jobs where id = %s for update", (job.id,))
@@ -226,8 +261,9 @@ class JobStore:
 
     # endregion renew
 
-    async def fail(self, job: Job, error: str, *, retry_after: float) -> bool:
-        dead = job.attempts >= job.max_attempts
+    async def fail(self, job: Job, error: str, *, retry_after: float | None) -> bool:
+        """retry_after 是几秒后允许再领取。传 None 表示不再重试，直接标为死信。"""
+        dead = retry_after is None or job.attempts >= job.max_attempts
         async with await AsyncConnection.connect(self.url) as conn:
             if not await self.lock_lease(conn, job):
                 return False
@@ -247,10 +283,11 @@ class JobStore:
                   run_at = clock_timestamp() + %s * interval '1 second'
                 where id = %s
                 """,
-                ("dead" if dead else "queued", error, dead, retry_after, job.id),
+                ("dead" if dead else "queued", error, dead, retry_after or 0, job.id),
             )
             return True
 
+    # region release
     async def release(self, job: Job) -> bool:
         async with await AsyncConnection.connect(self.url) as conn:
             if not await self.lock_lease(conn, job):
@@ -263,6 +300,8 @@ class JobStore:
                 (job.id,),
             )
             return True
+
+    # endregion release
 
     # region cancel
     async def cancel(self, owner_id: str, job_id: int) -> bool:

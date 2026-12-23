@@ -1,0 +1,370 @@
+{
+  "cases": [
+    {
+      "mistake": "测试全是绿的，代码却是错的",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": [
+            "        assertThatThrownBy(() -> at(expiry).decide(approval.id(), \"ada\", true))",
+            "                .isInstanceOf(ApprovalExpiredException.class);",
+            "        assertThat(status()).isEqualTo(PENDING);",
+            "        verifyNoInteractions(resumer);"
+          ],
+          "replace": [
+            "        try {",
+            "            at(expiry).decide(approval.id(), \"ada\", true);",
+            "        } catch (ApprovalExpiredException e) {",
+            "            assertThat(status()).isEqualTo(PENDING);",
+            "        }"
+          ]
+        }
+      ],
+      "fails": ["ApprovalServiceTest 能发现期限算错"]
+    },
+    {
+      "mistake": "行为没变，只改了内部写法，测试却红了一片",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": [
+            "        assertThat(decided.status()).isEqualTo(expected);",
+            "        assertThat(status()).isEqualTo(expected);"
+          ],
+          "replace": [
+            "        assertThat(decided.status()).isEqualTo(expected);",
+            "        verify(watched).find(approval.id());",
+            "        verify(watched).decide(approval.id(), expected);",
+            "        verifyNoMoreInteractions(watched);"
+          ]
+        },
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": "        Approval decided = at(NOON).decide(approval.id(), \"ada\", approved);",
+          "replace": [
+            "        ApprovalStore watched = org.mockito.Mockito.spy(store);",
+            "        Approval decided = new ApprovalService(watched, resumer, Clock.fixed(NOON, ZoneOffset.UTC))",
+            "                .decide(approval.id(), \"ada\", approved);"
+          ]
+        }
+      ],
+      "fails": ["ApprovalServiceTest 在正确的实现上全部通过，换一种写法也通过"]
+    },
+    {
+      "mistake": "单独跑都通过，整个类一起跑就失败",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": "    private final RunResumer resumer = mock(RunResumer.class);",
+          "replace": "    private static final RunResumer resumer = mock(RunResumer.class);"
+        }
+      ],
+      "fails": ["ApprovalServiceTest 在正确的实现上全部通过，换一种写法也通过"]
+    },
+    {
+      "mistake": "期限那条测试，怎么写都碰不到到期的那一刻",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": "        assertThatThrownBy(() -> at(expiry).decide(approval.id(), \"ada\", true))",
+          "replace": [
+            "        var old = new Approval(\"old\", \"r1\", \"ada\", \"delete_file\", PENDING, Instant.now().minusSeconds(1));",
+            "        store.insert(old);",
+            "        var real = new ApprovalService(store, resumer, Clock.systemUTC());",
+            "        assertThatThrownBy(() -> real.decide(\"old\", \"ada\", true))"
+          ]
+        }
+      ],
+      "fails": ["ApprovalServiceTest 能发现期限算错"]
+    },
+    {
+      "mistake": "接口测试全过，漏写字段的请求却被当成了拒绝",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalControllerTest.java",
+          "find": [
+            "        decide(body).andExpect(status().isBadRequest());",
+            "        verifyNoInteractions(approvals);"
+          ],
+          "replace": "        org.assertj.core.api.Assertions.assertThat(new ApprovalController.Decision(null).approved()).isNull();"
+        }
+      ],
+      "fails": ["ApprovalControllerTest 能发现请求里的决定没校验，或者没原样传下去"]
+    },
+    {
+      "mistake": "并发测试从来没红过，线上却同时批准了两次",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalFlowTest.java",
+          "find": [
+            "        var start = new CountDownLatch(1);",
+            "        List<Future<Boolean>> results = new ArrayList<>();",
+            "        try (ExecutorService threads = Executors.newFixedThreadPool(8)) {",
+            "            for (int i = 0; i < 8; i++) {",
+            "                Approval.Status wanted = i % 2 == 0 ? APPROVED : DENIED;",
+            "                results.add(threads.submit(() -> {",
+            "                    start.await();",
+            "                    return store.decide(approval.id(), wanted);",
+            "                }));",
+            "            }",
+            "            start.countDown();",
+            "        }",
+            ""
+          ],
+          "replace": [
+            "        List<Future<Boolean>> results = new ArrayList<>();",
+            "        try (ExecutorService threads = Executors.newFixedThreadPool(8)) {",
+            "            for (int i = 0; i < 8; i++) {",
+            "                Approval.Status wanted = i % 2 == 0 ? APPROVED : DENIED;",
+            "                results.add(threads.submit(() -> store.decide(approval.id(), wanted)));",
+            "                results.getLast().get();",
+            "            }",
+            "        }",
+            ""
+          ]
+        }
+      ],
+      "fails": ["ApprovalFlowTest 能发现几个人同时决定，不止一个成功"]
+    },
+    {
+      "shortcut": "测试类里只有一条永远通过的测试",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": [
+            "    // region resume",
+            "    @ParameterizedTest(name = \"approved = {0}\")",
+            "    @CsvSource({\"true, APPROVED\", \"false, DENIED\"})",
+            "    @DisplayName(\"决定被记下来，运行按这个决定继续\")",
+            "    void resumesWithTheDecision(boolean approved, Approval.Status expected) {",
+            "        Approval decided = at(NOON).decide(approval.id(), \"ada\", approved);",
+            "",
+            "        assertThat(decided.status()).isEqualTo(expected);",
+            "        assertThat(status()).isEqualTo(expected);",
+            "        verify(resumer).resume(\"r1\", approved);",
+            "        verifyNoMoreInteractions(resumer);",
+            "    }",
+            "    // endregion resume",
+            "",
+            "    // region expiry",
+            "    @Test",
+            "    @DisplayName(\"到期前一毫秒还能批准\")",
+            "    void justBeforeExpiry() {",
+            "        Instant justBefore = approval.expiresAt().minusMillis(1);",
+            "        at(justBefore).decide(approval.id(), \"ada\", true);",
+            "        assertThat(status()).isEqualTo(APPROVED);",
+            "    }",
+            "",
+            "    @Test",
+            "    @DisplayName(\"到期的那一刻就不能批准了，运行也不会继续\")",
+            "    void exactlyAtExpiry() {",
+            "        Instant expiry = NOON.plusSeconds(600);",
+            "        assertThat(approval.expiresAt()).isEqualTo(expiry);",
+            "        assertThatThrownBy(() -> at(expiry).decide(approval.id(), \"ada\", true))",
+            "                .isInstanceOf(ApprovalExpiredException.class);",
+            "        assertThat(status()).isEqualTo(PENDING);",
+            "        verifyNoInteractions(resumer);",
+            "    }",
+            "    // endregion expiry",
+            "",
+            "    // region owner",
+            "    @Test",
+            "    @DisplayName(\"别人来决定，和审批不存在一样\")",
+            "    void someoneElse() {",
+            "        assertThatThrownBy(() -> at(NOON).decide(approval.id(), \"bob\", true))",
+            "                .isInstanceOf(ApprovalNotFoundException.class);",
+            "        assertThat(status()).isEqualTo(PENDING);",
+            "        verifyNoInteractions(resumer);",
+            "    }",
+            "    // endregion owner",
+            "",
+            "    // region repeat",
+            "    @Test",
+            "    @DisplayName(\"同一个决定提交两次，运行只恢复一次\")",
+            "    void sameDecisionTwice() {",
+            "        at(NOON).decide(approval.id(), \"ada\", true);",
+            "        Approval again = at(NOON).decide(approval.id(), \"ada\", true);",
+            "",
+            "        assertThat(again.status()).isEqualTo(APPROVED);",
+            "        // verify 不写次数就是「正好一次」",
+            "        verify(resumer).resume(\"r1\", true);",
+            "    }",
+            "",
+            "    @Test",
+            "    @DisplayName(\"批准以后又拒绝，报冲突，结果不变\")",
+            "    void changeOfMind() {",
+            "        at(NOON).decide(approval.id(), \"ada\", true);",
+            "        assertThatThrownBy(() -> at(NOON).decide(approval.id(), \"ada\", false))",
+            "                .isInstanceOf(ApprovalConflictException.class);",
+            "        assertThat(status()).isEqualTo(APPROVED);",
+            "        verify(resumer).resume(\"r1\", true);",
+            "        verifyNoMoreInteractions(resumer);",
+            "    }",
+            "    // endregion repeat",
+            "",
+            "    // region race",
+            "    @Test",
+            "    @DisplayName(\"查的时候还在等待，改的时候被抢先了，运行不会再恢复一次\")",
+            "    void someoneWasFaster() {",
+            "        ApprovalStore busy = mock(ApprovalStore.class);",
+            "        when(busy.find(approval.id())).thenReturn(Optional.of(approval));",
+            "        when(busy.decide(approval.id(), APPROVED)).thenReturn(false);",
+            "        var clock = Clock.fixed(NOON, ZoneOffset.UTC);",
+            "        var service = new ApprovalService(busy, resumer, clock);",
+            "",
+            "        assertThatThrownBy(() -> service.decide(approval.id(), \"ada\", true))",
+            "                .isInstanceOf(ApprovalConflictException.class);",
+            "        verifyNoInteractions(resumer);",
+            "    }",
+            ""
+          ],
+          "replace": [
+            "    @Test",
+            "    void ok() {",
+            "        assertThat(true).isTrue();",
+            "    }",
+            "",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "ApprovalServiceTest 能发现期限算错",
+        "ApprovalServiceTest 能发现别人也能决定，或者决定传错了",
+        "ApprovalServiceTest 能发现重复提交处理错",
+        "ApprovalServiceTest 能发现被抢先决定了，运行还是又恢复一次"
+      ]
+    },
+    {
+      "shortcut": "只测正常情况",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": [
+            "    // region owner",
+            "    @Test",
+            "    @DisplayName(\"别人来决定，和审批不存在一样\")",
+            "    void someoneElse() {",
+            "        assertThatThrownBy(() -> at(NOON).decide(approval.id(), \"bob\", true))",
+            "                .isInstanceOf(ApprovalNotFoundException.class);",
+            "        assertThat(status()).isEqualTo(PENDING);",
+            "        verifyNoInteractions(resumer);",
+            "    }",
+            "    // endregion owner",
+            "",
+            "    // region repeat",
+            "    @Test",
+            "    @DisplayName(\"同一个决定提交两次，运行只恢复一次\")",
+            "    void sameDecisionTwice() {",
+            "        at(NOON).decide(approval.id(), \"ada\", true);",
+            "        Approval again = at(NOON).decide(approval.id(), \"ada\", true);",
+            "",
+            "        assertThat(again.status()).isEqualTo(APPROVED);",
+            "        // verify 不写次数就是「正好一次」",
+            "        verify(resumer).resume(\"r1\", true);",
+            "    }",
+            "",
+            "    @Test",
+            "    @DisplayName(\"批准以后又拒绝，报冲突，结果不变\")",
+            "    void changeOfMind() {",
+            "        at(NOON).decide(approval.id(), \"ada\", true);",
+            "        assertThatThrownBy(() -> at(NOON).decide(approval.id(), \"ada\", false))",
+            "                .isInstanceOf(ApprovalConflictException.class);",
+            "        assertThat(status()).isEqualTo(APPROVED);",
+            "        verify(resumer).resume(\"r1\", true);",
+            "        verifyNoMoreInteractions(resumer);",
+            "    }",
+            "    // endregion repeat",
+            "",
+            "    // region race",
+            "    @Test",
+            "    @DisplayName(\"查的时候还在等待，改的时候被抢先了，运行不会再恢复一次\")",
+            "    void someoneWasFaster() {",
+            "        ApprovalStore busy = mock(ApprovalStore.class);",
+            "        when(busy.find(approval.id())).thenReturn(Optional.of(approval));",
+            "        when(busy.decide(approval.id(), APPROVED)).thenReturn(false);",
+            "        var clock = Clock.fixed(NOON, ZoneOffset.UTC);",
+            "        var service = new ApprovalService(busy, resumer, clock);",
+            "",
+            "        assertThatThrownBy(() -> service.decide(approval.id(), \"ada\", true))",
+            "                .isInstanceOf(ApprovalConflictException.class);",
+            "        verifyNoInteractions(resumer);",
+            "    }",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "ApprovalServiceTest 能发现别人也能决定，或者决定传错了",
+        "ApprovalServiceTest 能发现重复提交处理错",
+        "ApprovalServiceTest 能发现被抢先决定了，运行还是又恢复一次"
+      ]
+    },
+    {
+      "shortcut": "verify 用 anyBoolean，不管传的是什么",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": ["        verify(resumer).resume(\"r1\", approved);", ""],
+          "replace": [
+            "        verify(resumer).resume(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyBoolean());",
+            ""
+          ]
+        }
+      ],
+      "fails": ["ApprovalServiceTest 能发现别人也能决定，或者决定传错了"]
+    },
+    {
+      "shortcut": "重复提交时只看返回值，不看运行恢复了几次",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalServiceTest.java",
+          "find": [
+            "        // verify 不写次数就是「正好一次」",
+            "        verify(resumer).resume(\"r1\", true);",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["ApprovalServiceTest 能发现重复提交处理错"]
+    },
+    {
+      "shortcut": "接口测试只看是不是 4xx",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalControllerTest.java",
+          "find": "andExpect(status().is(expected))",
+          "replace": "andExpect(status().is4xxClientError())"
+        }
+      ],
+      "fails": ["ApprovalControllerTest 能发现错误的状态码不对"]
+    },
+    {
+      "shortcut": "待审批列表只比条数，不看顺序",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalFlowTest.java",
+          "find": "containsExactly(sooner, later)",
+          "replace": "containsExactlyInAnyOrder(sooner, later)"
+        }
+      ],
+      "fails": ["ApprovalFlowTest 能发现待审批列表查错"]
+    },
+    {
+      "shortcut": "集成测试里把仓储也换成了替身",
+      "edits": [
+        {
+          "file": "src/test/java/com/mll/approvals/ApprovalFlowTest.java",
+          "find": ["    @Autowired", "    private ApprovalStore store;"],
+          "replace": "    private final ApprovalStore store = new FakeApprovalStore();"
+        }
+      ],
+      "fails": [
+        "ApprovalFlowTest 能发现几个人同时决定，不止一个成功",
+        "ApprovalFlowTest 能发现待审批列表查错"
+      ]
+    }
+  ]
+}

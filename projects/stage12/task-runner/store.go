@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"maps"
 	"os"
@@ -12,9 +11,6 @@ import (
 )
 
 const (
-	maxJobs           = 512
-	maxOutstanding    = 64
-	maxScopeQueue     = 8
 	maxAttempts       = 3
 	maxExecutions     = 8
 	workerLimit       = 2
@@ -26,7 +22,7 @@ var (
 	errNotFound       = errors.New("任务不存在")
 	errKeyConflict    = errors.New("幂等键已用于不同参数")
 	errStateConflict  = errors.New("当前任务状态或执行编号不允许此操作")
-	errDispatchClosed = errors.New("此工单派发已取消")
+	errDispatchClosed = errors.New("此工单派发已取消或执行记录已清理")
 	errQueueFull      = errors.New("待处理任务已达上限")
 	errHistoryFull    = errors.New("任务库已达记录上限")
 	errExecutionLimit = errors.New("此任务已达执行次数上限")
@@ -75,36 +71,28 @@ func (s *store) close() error {
 	return s.lock.Close()
 }
 
-func (s *store) save(key jobKey, next *record) error {
+// commit 在副本上修改并写入快照，写入成功后才替换内存里的状态。
+func (s *store) commit(change func(*storedJobs) error) error {
 	if s.closed {
 		return os.ErrClosed
 	}
-	if err := writeSnapshot(s.path, s.storedJobs, key, next); err != nil {
+	next := s.storedJobs.clone()
+	next.dropExpiredDispatches(s.now())
+	if err := change(&next); err != nil {
 		return err
 	}
-	if next == nil {
-		s.cancelledDispatches[key] = struct{}{}
-	} else {
-		s.records[key] = next
+	if err := writeSnapshot(s.path, next); err != nil {
+		return err
 	}
+	s.storedJobs = next
 	return nil
 }
 
-func (s *store) checkQueue(owner scope) error {
-	total, owned := 0, 0
-	for key, r := range s.records {
-		switch r.Job.Status {
-		case statusQueued, statusRunning, statusRetryWait:
-			total++
-			if key.Owner == owner {
-				owned++
-			}
-		}
-	}
-	if total >= maxOutstanding || owned >= maxScopeQueue {
-		return errQueueFull
-	}
-	return nil
+func (s *store) save(key jobKey, next *record) error {
+	return s.commit(func(state *storedJobs) error {
+		state.records[key] = next
+		return nil
+	})
 }
 
 func (s *store) get(owner scope, runID string) (job, error) {
@@ -123,7 +111,7 @@ func (s *store) create(owner scope, runID string, request plan) (job, bool, erro
 	defer s.mu.Unlock()
 
 	key := jobKey{owner, runID}
-	if _, cancelled := s.cancelledDispatches[key]; cancelled {
+	if s.dispatchClosed(key) {
 		return job{}, false, errDispatchClosed
 	}
 	if existing := s.records[key]; existing != nil {
@@ -131,9 +119,6 @@ func (s *store) create(owner scope, runID string, request plan) (job, bool, erro
 			return job{}, false, errKeyConflict
 		}
 		return existing.Job, false, nil
-	}
-	if len(s.records) >= maxJobs {
-		return job{}, false, errHistoryFull
 	}
 	if err := s.checkQueue(owner); err != nil {
 		return job{}, false, err
@@ -149,11 +134,17 @@ func (s *store) create(owner scope, runID string, request plan) (job, bool, erro
 	now := s.now()
 	next := &record{
 		Scope: owner, Plan: request,
-		Job:          job{ID: id, RunID: runID, WorkspaceID: owner.WorkspaceID, TraceID: request.TraceID, CreatedAt: now},
-		TicketNumber: fmt.Sprintf("WO-%d", len(s.records)+1001),
+		Job: job{ID: id, RunID: runID, WorkspaceID: owner.WorkspaceID, TraceID: request.TraceID, CreatedAt: now},
 	}
 	next.newExecution(execID, now, "任务已排队")
-	if err := s.save(key, next); err != nil {
+	if err := s.commit(func(state *storedJobs) error {
+		if err := state.makeRoom(owner.TenantID, now); err != nil {
+			return err
+		}
+		next.TicketNumber = state.nextTicketNumber(owner.TenantID)
+		state.records[key] = next
+		return nil
+	}); err != nil {
 		return job{}, false, err
 	}
 	return next.Job, true, nil
@@ -169,11 +160,14 @@ func (s *store) cancel(owner scope, runID string, cancelDispatch bool) (job, err
 		if !cancelDispatch {
 			return job{}, errNotFound
 		}
-		if _, cancelled := s.cancelledDispatches[key]; cancelled {
+		if s.dispatchClosed(key) {
 			return job{}, nil
 		}
 		// 和创建使用同一把锁，阻止仍在传输中的原请求随后入队。
-		return job{}, s.save(key, nil)
+		return job{}, s.commit(func(state *storedJobs) error {
+			state.cancelledDispatches[key] = s.now()
+			return nil
+		})
 	}
 	switch r.Job.Status {
 	case statusCancelled:
@@ -253,17 +247,7 @@ func (s *store) claim(ctx context.Context) (*claim, error) {
 		return nil, nil
 	}
 	now := s.now()
-	var selected *record
-	var selectedKey jobKey
-	for key, r := range s.records {
-		if (r.Job.Status != statusQueued && r.Job.Status != statusRetryWait) || r.ReadyAt.After(now) {
-			continue
-		}
-		if selected == nil || r.ReadyAt.Before(selected.ReadyAt) ||
-			(r.ReadyAt.Equal(selected.ReadyAt) && r.Job.ID < selected.Job.ID) {
-			selected, selectedKey = r, key
-		}
-	}
+	selectedKey, selected := s.nextReady(now)
 	if selected == nil {
 		return nil, nil
 	}
@@ -299,10 +283,9 @@ func (s *store) finish(c *claim, result Outcome) error {
 	defer s.mu.Unlock()
 	defer s.cancelActive(c.work.LeaseID)
 
-	r := s.records[c.key]
 	now := s.now()
-	if r == nil || r.Job.Status != statusRunning || r.Lease == nil || r.Lease.ID != c.work.LeaseID ||
-		!now.Before(r.Lease.Until) {
+	r := s.leased(c, now)
+	if r == nil {
 		return nil
 	}
 
@@ -319,6 +302,35 @@ func (s *store) finish(c *claim, result Outcome) error {
 		next.finishFailure(now, result)
 	}
 	return s.save(c.key, next)
+}
+
+// release 把停机打断的尝试放回队列。尝试记录保留，但不计入失败上限。
+func (s *store) release(c *claim) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	defer s.cancelActive(c.work.LeaseID)
+
+	now := s.now()
+	r := s.leased(c, now)
+	if r == nil {
+		return nil
+	}
+	next := r.copy()
+	number := next.finishAttempt(now, Outcome{Status: attemptCancelled, Message: "执行器停机，本次尝试已归还"})
+	next.Released++
+	next.ReadyAt = now
+	next.transition(now, statusQueued, "执行器停机，任务已放回队列", number)
+	return s.save(c.key, next)
+}
+
+// leased 返回 c 仍然有效持有的任务，租约已过期或已换手时返回 nil。
+func (s *store) leased(c *claim, now time.Time) *record {
+	r := s.records[c.key]
+	if r == nil || r.Job.Status != statusRunning || r.Lease == nil || r.Lease.ID != c.work.LeaseID ||
+		!now.Before(r.Lease.Until) {
+		return nil
+	}
+	return r
 }
 
 func (s *store) cancelActive(id string) {
@@ -339,11 +351,12 @@ func (r *record) finishAttempt(now time.Time, result Outcome) *int {
 
 func (r *record) finishFailure(now time.Time, result Outcome) {
 	number := r.finishAttempt(now, result)
-	if *number >= maxAttempts {
+	failures := *number - r.Released
+	if failures >= maxAttempts {
 		r.transition(now, statusDeadLetter, result.Message+"，已进入死信", number)
 		return
 	}
-	r.ReadyAt = now.Add(RetryBackoff(*number))
+	r.ReadyAt = now.Add(RetryBackoff(failures))
 	r.transition(now, statusRetryWait, result.Message+"，等待自动重试", number)
 }
 
@@ -395,10 +408,14 @@ func runWorkers(ctx context.Context, s *store, worker Worker, limit int) {
 				defer active.Done()
 				defer func() { <-slots }()
 				result := executeAttempt(c.ctx, worker, c.work)
-				if ctx.Err() == nil {
-					if err := s.finish(c, result); err != nil {
-						log.Printf("无法保存任务结果: %v", err)
-					}
+				var err error
+				if ctx.Err() != nil && result.Status == attemptCancelled {
+					err = s.release(c)
+				} else {
+					err = s.finish(c, result)
+				}
+				if err != nil {
+					log.Printf("无法保存任务结果: %v", err)
 				}
 			}(claimed)
 		}

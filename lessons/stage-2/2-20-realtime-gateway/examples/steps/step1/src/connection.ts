@@ -12,6 +12,7 @@ export interface ConnectionDeps {
   feeds: RunFeeds;
   hubs: SessionHubs;
   maxSubscriptions: number;
+  maxMessagesPerSecond: number;
   maxBufferedBytes: number;
   slowClientTimeoutMs: number;
   closeTimeoutMs: number;
@@ -27,7 +28,7 @@ export class Connection implements SubscriptionOwner {
   readonly ws: WebSocket;
   readonly apiKey: string;
   readonly subscriptions = new Map<string, Subscription>();
-  /** 心跳：上次发 ping 之后有没有收到 pong */
+  /** 心跳：上次发 ping 之后有没有收到 pong 或别的消息 */
   alive = true;
   readonly #deps: ConnectionDeps;
 
@@ -36,9 +37,11 @@ export class Connection implements SubscriptionOwner {
     this.apiKey = apiKey;
     this.#deps = deps;
     // 文本帧在 ws 里是 Buffer（binaryType 默认是 nodebuffer）
-    ws.on('message', (data, isBinary) =>
-      this.#onMessage((data as Buffer).toString('utf8'), isBinary),
-    );
+    ws.on('message', (data, isBinary) => {
+      // 收到消息就说明对端还在：它的 pong 可能排在一大批还没读完的消息后面
+      this.alive = true;
+      this.#onMessage((data as Buffer).toString('utf8'), isBinary);
+    });
     ws.on('pong', () => {
       this.alive = true;
     });
@@ -48,6 +51,10 @@ export class Connection implements SubscriptionOwner {
   }
 
   // region 收消息
+  /**
+   * 第 6 步：处理每条消息之前先用掉一个额度（rate-limit.ts 的 createRateLimit，每秒 maxMessagesPerSecond 条），
+   * 用完以 4029 关闭；协议层的 ping 帧（ws 的 'ping' 事件）也计入。已经在关闭的连接，收到的消息不再处理
+   */
   #onMessage(text: string, isBinary: boolean): void {
     if (isBinary) {
       this.send({ type: 'error', code: 'invalid_message', message: '只接受文本帧' });
@@ -91,6 +98,7 @@ export class Connection implements SubscriptionOwner {
   // endregion 订阅
 
   // region 发消息
+  /** 第 6 步：发完之后看 bufferedAmount，超过上限就停止读取这条连接并开始计时，见下面的「慢客户端」 */
   send(message: ServerMessage): void {
     if (this.ws.readyState !== this.ws.OPEN) return;
     this.ws.send(JSON.stringify(message));
@@ -106,7 +114,9 @@ export class Connection implements SubscriptionOwner {
   // region 慢客户端
   /**
    * 第 6 步：ws.bufferedAmount 超过 maxBufferedBytes 时返回 false，记下这个订阅，
-   * 等积压都写进操作系统的缓冲区之后调用它的 pump()；从开始等算起 slowClientTimeoutMs 还没写出去，以 4008 关闭。
+   * 等积压都写进操作系统的缓冲区之后调用它的 pump()。
+   * 超过上限的那一刻起用 ws.pause() 停止读取（只发不读的客户端，每条消息都会带来一条回复），写出去之后 ws.resume()；
+   * slowClientTimeoutMs 还没写出去，以 4008 关闭。
    * 起始代码总是可写。
    */
   writable(subscription: Subscription): boolean {
@@ -124,7 +134,10 @@ export class Connection implements SubscriptionOwner {
   // endregion 慢客户端
 
   // region 关闭
-  /** 第 6 步：发关闭帧后 closeTimeoutMs 内没完成关闭握手，用 ws.terminate() 直接断开 */
+  /**
+   * 第 5 步：发关闭帧后 closeTimeoutMs 内没完成关闭握手，用 ws.terminate() 直接断开。
+   * 第 6 步：停止读取的连接还要先恢复，否则收不到对方回的关闭帧
+   */
   close(code: number, reason: string): void {
     this.ws.close(code, reason);
   }

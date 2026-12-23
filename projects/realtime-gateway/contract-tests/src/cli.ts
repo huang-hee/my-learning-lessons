@@ -52,6 +52,10 @@ const startupTimeoutMs = readStartupTimeout(target);
 const runDir = mkdtempSync(join(tmpdir(), 'realtime-gateway-contract-run-'));
 const pidDir = join(runDir, 'pids');
 mkdirSync(pidDir);
+const progressReporter = join(
+  packageDir,
+  '../../../packages/lesson-cli/src/progress/vitest-reporter.ts',
+);
 const reporterArgs =
   values.junit === undefined
     ? []
@@ -59,6 +63,8 @@ const reporterArgs =
         '--reporter=default',
         '--reporter=junit',
         `--outputFile.junit=${resolve(baseDir, values.junit)}`,
+        // 判题命令要边跑边记下结果，超时被强制结束时才有东西可以显示
+        ...(process.env.MLL_JUDGE_PROGRESS === undefined ? [] : [`--reporter=${progressReporter}`]),
       ];
 
 const vitest = spawn(

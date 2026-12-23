@@ -6,6 +6,7 @@ goals:
   - 写出保留原始原因的业务异常，用 ExceptionGroup 报出一个批次的全部失败
   - 说清一条日志经过哪些对象，定位重复、缺失和请求编号串线的原因
   - 写出按请求编号关联的一行 JSON 日志，保留异常类型和栈帧并打码工具参数
+  - 写出应用入口的日志配置：管住第三方库的输出，记下没人接住的异常，写日志不卡住事件循环
 prerequisites:
   - '3.4'
   - '3.6'
@@ -34,7 +35,7 @@ pnpm lesson demo 3.7 --mine
 
 ## 原理
 
-原理示例在课程目录运行：
+原理示例在课程目录运行。没有单独写命令的，用 `uv run --locked python examples/<文件名>.py`，文件名见代码块标题：
 
 ```bash
 cd lessons/stage-3/3-7-exceptions-logging
@@ -48,7 +49,7 @@ Python 常用 EAFP。这个缩写在这里指先做操作，等操作失败时�
 ```
 
 ```bash
-uv run python examples/patterns.py
+uv run --locked python examples/patterns.py
 ```
 
 ```text title="运行输出（节选）"
@@ -85,7 +86,7 @@ Python 3.14 起，编译器会对这种离开 `finally` 的 `return` 发出 `Syn
 ```
 
 ```bash
-uv run python examples/chains.py
+uv run --locked python examples/chains.py
 ```
 
 ```text title="运行输出（节选）"
@@ -117,6 +118,21 @@ context： ValueError
 
 内层 `except* ValueError` 得到只剩匹配项的子组。剩余的 `OSError` 向外层继续抛出。组里还有嵌套时，匹配发生在最里层的异常上，匹配项原有的分组层次仍然保留。同一个 `try` 只能选普通 `except` 或 `except*`。普通 `except ExceptionGroup` 适合在边界处理整个组。`ExceptionGroup` 和 `except*` 从 Python 3.11 开始可用。[Python 的异常组与 except*](https://docs.python.org/3/tutorial/errors.html#raising-and-handling-multiple-unrelated-exceptions)
 
+从 `Promise.allSettled` 和 `AggregateError` 过来，有三处容易想错：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/group_traps.py" region="source"
+```
+
+```text title="运行输出"
+except ValueError 接不住组，组里有 2 个
+except* 也接普通异常，拿到的是 ExceptionGroup
+匹配的： (ValueError('A'),) 剩下的： (OSError('B'),)
+```
+
+- 组里装着 `ValueError`，普通的 `except ValueError` 也接不住它。组是另一种类型，要用 `except*`，或者先接 `ExceptionGroup` 再用 `split`、`subgroup` 拆。
+- `except*` 里的变量永远是一个组，哪怕原来只抛了一个普通异常。取具体的错误要读 `exceptions`。
+- `except*` 块里不能写 `return`、`break`、`continue`，写了是语法错误。一次可能有好几个 `except*` 都要执行，不能中途离开。
+
 练习里的批次按输入顺序逐个执行，可预期的工具错误只收集，循环结束后统一抛出。请求取消或遇到未约定的异常时直接中止。例如第一个工具的参数错误已记入列表，第二个工具抛出未约定的 `RuntimeError` 时，调用方立即收到原来的 `RuntimeError`，第三个工具不会执行。
 
 ### 日志器接收调用，处理器决定输出去向
@@ -133,7 +149,7 @@ context： ValueError
 ```
 
 ```bash
-uv run python examples/log_path.py
+uv run --locked python examples/log_path.py
 ```
 
 ```text title="运行输出（节选）"
@@ -158,21 +174,343 @@ Traceback (most recent call last):
 
 在 `except` 里用 `logger.exception(...)` 会以 ERROR 级别记录并附上当前异常。用默认格式器能看到原始异常和回溯。工具异常的消息、附注和源码行都可能含有私密信息，所以练习先提取允许写入日志的字段，再调用 `logger.error`。[Python 日志指南](https://docs.python.org/3/howto/logging.html)
 
+`extra` 里的字段会变成 `LogRecord` 的属性，这是结构化日志的入口，相当于 pino 的 `log.info({ tool: 'search' }, '…')`。标准库的格式器不会自动输出它们，练习里自己写的 JSON 格式器会挑出需要的几个。字段名不能和记录已有的属性重名，`name`、`message`、`args`、`module` 都不行，会抛 `KeyError`。
+
+### 应用入口配置一次，库只管取日志器
+
+写库和写业务模块时，只做一件事：在文件顶部写 `logger = logging.getLogger(__name__)`，然后调用它。输出到哪、什么格式、什么级别，由程序的入口统一决定。先看没人配置时会怎样：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/config_traps.py" region="unconfigured"
+```
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/config_traps.py" region="basic-twice"
+```
+
+```text title="运行输出（节选）"
+没有配置时的 WARNING
+第一次：用的是哪次的格式
+```
+
+- 没有任何处理器时，Python 用一个兜底的处理器，把 WARNING 以上的消息写到标准错误。所以「为什么我的 info 不出来」通常就是没配置。根日志器的默认级别也是 WARNING。
+- `basicConfig` 只在根日志器还没有处理器时生效。第二次调用什么都不做，也不提醒。测试框架或某个库先装了处理器，你的 `basicConfig` 就会失效。要强制重来，写 `force=True`。
+
+真实项目用 `logging.config.dictConfig`，把上一小节的四种对象写成一份字典：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/app_config.py" region="config"
+```
+
+`formatters`、`handlers`、`loggers` 里的键是自己起的名字，彼此用名字引用。处理器只装在根上，其他日志器靠传播把记录送上来，就不会打印两遍。`loggers` 一段只调级别，这一步省不得：很多库在 INFO 就会写日志。下面用 httpx（Python 常用的 HTTP 客户端，[3.9](/stage-3/3-9-asyncio/) 会用到）对比两种配置，请求由假的传输层应答，不联网：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/app_config.py" region="compare"
+```
+
+```text title="运行输出"
+— 只写 basicConfig(level=INFO)
+INFO httpx | HTTP Request: GET https://api.example.com/search?q=%E5%A4%A9%E6%B0%94&key=demo-key "HTTP/1.1 200 OK"
+INFO agent.search | 搜索完成
+— 换成 LOGGING
+INFO agent.search | 搜索完成
+```
+
+第一种配置把整个网址写进了日志，密钥就在查询参数里。你自己的代码打码做得再好，也管不住别的库写什么。所以第三方库默认只留 WARNING 以上，排查时再临时调低。
+
+用 Uvicorn 跑服务时（3.10 会用到）还要多知道一点：它启动时会用自己的 `dictConfig` 配好 `uvicorn` 和 `uvicorn.access` 两个日志器，给它们各装了处理器并关掉传播，所以它们的输出不走你的格式。要统一，先给它一份不装处理器的配置，让记录传播到根：
+
+```json file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/uvicorn_log.json"
+```
+
+```bash
+uvicorn app:app --host 127.0.0.1 --port 8310 --log-config uvicorn_log.json
+```
+
+再在应用模块（这里是 `app.py`）的顶层配好根日志器。Uvicorn 先读这份配置，再导入应用，所以从「Started server process」起，每一行都是你的格式。用代码启动时，`uvicorn.run(app, log_config=None)` 是同样的效果；命令行的 `--log-config` 只收文件，传不了 `None`。
+
+配置里把 `uvicorn.access` 调到 WARNING，理由和 httpx 一样：访问日志是 INFO，写着带查询参数的完整网址，`GET /?key=…` 会原样出现。命令行另加 `--log-level info`，会把它改回 INFO。
+
+配置字典里有一项默认值会咬人：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/config_traps.py" region="disabled"
+```
+
+```text title="运行输出（节选）"
+shop.late 配置之后创建的日志器
+early.disabled = True
+shop.early 改成 False 之后
+```
+
+`disable_existing_loggers` 默认是 `True`：配置之前就存在、又没有写进字典的日志器，全部停用，连 ERROR 都不输出，也没有提示。`logger = logging.getLogger(__name__)` 写在模块顶层，入口文件先 `import` 业务模块、再配置日志，正好踩中。永远写上 `"disable_existing_loggers": False`。
+
+### 级别怎么选，量大了怎么留
+
+级别的含义和 [2.15](/stage-2/2-15-observability/) 讲的一样，Python 少一个 `trace`，`fatal` 叫 `CRITICAL`：
+
+| 级别 | 数值 | 用来记什么 |
+| --- | --- | --- |
+| `DEBUG` | 10 | 排查时才打开的细节，线上默认关 |
+| `INFO` | 20 | 正常的业务节点：请求开始、结束、任务完成 |
+| `WARNING` | 30 | 出了岔子但自己处理了：重试成功、用了备用服务 |
+| `ERROR` | 40 | 这次操作失败了，要有人看 |
+| `CRITICAL` | 50 | 整个进程没法继续 |
+
+一个常见的误用是把用户填错参数记成 ERROR。那是调用方的问题，服务按约定返回了错误，记 INFO 就够；都记成 ERROR，告警就没人看了。
+
+判断的标准是这次操作的结局，不是异常的类型。练习里的工具参数是模型生成的，不是用户填的，而且整个批次最后抛了出去，这次回答没有做成，所以记 ERROR。要是像 2.15 那样改用备用回答，请求成功了，就记 WARNING。
+
+流量大的时候，INFO 也会多到存不起。常用的办法是**采样**：只留一部分请求的 INFO，WARNING 以上全留。别对每一行单独掷骰子，那样每个请求都缺几行，哪个都查不了。按请求编号算，同一个请求要么全留，要么全丢：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/sampling.py" region="filter"
+```
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/sampling.py" region="probe"
+```
+
+```text title="运行输出"
+None INFO 服务启动
+req-2 INFO 开始
+req-2 INFO 结束
+req-7 ERROR 工具失败
+```
+
+10 个请求按 20% 留下了 1 个完整的。请求之外的日志没有编号，要直接放行。漏了这一句，`None` 也会被当成一个编号去算，这个例子里它正好落在丢掉的一边，「服务启动」这类日志就全没了。`crc32` 对同一个编号总是算出同一个数，多个进程、多台机器会做出一致的选择；内置的 `hash()` 对字符串每次启动都不同，不能用在这里。代价也看得到：`req-7` 出了错，它的「开始」和「结束」却没留下。所以错误日志自己要带够信息，不能指望靠前后几行来推断。
+
 ### 让请求编号在 await 前后保持一致
 
 [Node 的请求上下文](/stage-2/2-15-observability/) 可以通过 `AsyncLocalStorage` 隐式传递请求编号。Python 对应用 `ContextVar`，读取的是当前执行上下文的值。两个 asyncio 任务可以在同一线程交错运行，普通全局变量或线程本地变量挡不住它们互相覆盖。用 `ContextVar.set` 设置编号，它会返回一个 token。退出时用这个 token 恢复之前的值，嵌套调用和异常退出都适用。
 
 练习会让过滤器在产生日志的任务里读取编号。示例里 A 等待 B 开始，B 又等 A 收尾再恢复。运行 `pnpm lesson demo 3.7` 前要回到仓库根目录。
 
-```text title="运行输出（节选）"
-{"level": "INFO", "event": "first_waiting", "request_id": "req-A"}
-{"level": "INFO", "event": "second_started", "request_id": "req-B"}
-{"level": "INFO", "event": "first_resumed", "request_id": "req-A"}
+```text title="运行输出（节选，time 取决于运行的时刻）"
+{"time": "2026-12-22T11:14:10.001+00:00", "level": "INFO", "request_id": "req-A", "event": "first_waiting", "logger": "lesson.tool_demo"}
+{"time": "2026-12-22T11:14:10.002+00:00", "level": "INFO", "request_id": "req-B", "event": "second_started", "logger": "lesson.tool_demo"}
+{"time": "2026-12-22T11:14:10.003+00:00", "level": "INFO", "request_id": "req-A", "event": "first_resumed", "logger": "lesson.tool_demo"}
 ```
+
+### 敏感信息：写进允许名单的才输出
+
+pino 的 `redact` 是禁止名单：列出要遮的路径，漏列一条就泄漏一条。Python 的标准库没有这个功能，正好换一种更稳的思路，**允许名单**：格式器只输出认识的几个字段，其余的一概不写。练习里的 `JsonFormatter` 就是这样。
+
+允许名单管不住消息文本。最容易漏的是把整个对象放进去，dataclass 的 `repr` 会把每个字段都打印出来：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/redact.py" region="source"
+```
+
+```text title="运行输出"
+收到 ToolRequest(name='search', token='demo-token')
+收到 SafeToolRequest(name='search')
+```
+
+`field(repr=False)` 让这个字段不出现在 `repr` 里。[3.6](/stage-3/3-6-data-modeling/) 的 `SecretStr` 是同样的作用。它们防的是「顺手打印」，防不住有人主动取出值再写进日志。
+
+异常消息同样是一条泄漏路径。工具抛出的 `ValueError(f"无法解析 {arguments}")` 里就有用户输入。严格到什么程度，看异常可能带着什么：练习处理的是用户发来的工具参数，所以只记类型和位置；3.10 里服务自己的未知错误，会把完整的调用栈写进只有内部能看的日志。不管哪种，都不能把异常原文返回给前端。
+
+### 写日志也会卡住事件循环
+
+`logger.info(...)` 是同步调用：格式化、写文件都在当前线程做完才返回。磁盘变慢，或者标准输出接到一个读得很慢的管道，这一行就要等。服务用 asyncio 时，和 Node 一样只有一个线程在跑事件循环，它一等，所有请求都停下。
+
+标准库的办法是 `QueueHandler` 加 `QueueListener`：调用日志的线程只把记录放进队列，另起一个线程慢慢写。
+
+<Figure
+  name="stage-3/3-7-exceptions-logging/queue-logging"
+  alt="两列。左列是事件循环所在的线程：请求处理函数调用 logger.info，交给 QueueHandler，由它的 Filter 补上请求编号、Formatter 转成 JSON 文本，然后不等日志写完，继续处理请求。QueueHandler 把记录放入右列的队列。右列是 QueueListener 的线程：从队列里逐条取出，交给 StreamHandler 写文件或管道，慢在这里。"
+  caption="图 2　补编号和格式化当场做，可能要等的写出交给后台线程"
+/>
+
+用一个每条要等 50 毫秒的处理器代替慢磁盘，量一下写 10 条日志时事件循环停了多久。`asyncio.create_task` 让一段异步代码在后台同时跑，3.9 会细讲，这里用它每 5 毫秒报一次到：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/slow_sink.py" region="sink"
+```
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/slow_sink.py" region="pause"
+```
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/slow_sink.py" region="compare"
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+直接写：事件循环最长停了 536 毫秒
+先进队列：事件循环最长停了 8 毫秒
+停下之后队列里还剩 0 条
+```
+
+`listener.stop()` 会等队列里的记录写完，程序退出前必须调用，否则最后几条日志会丢。通常用 `atexit.register(listener.stop)` 登记。
+
+换成队列以后，过滤器和格式器装在哪一边就有区别了：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/slow_sink.py" region="which-side"
+```
+
+```text title="运行输出（节选）"
+入队时和写出时读到的编号： ['req-7', '-']
+exc_info： None ，消息的行数： 5
+```
+
+- `ContextVar` 跟着调用日志的那段代码走，后台线程里读到的是默认值。补编号的过滤器要装在 `QueueHandler` 上。
+- `QueueHandler` 放进队列之前会先格式化一次，把回溯文本并进消息，再清空 `exc_info`。后面的 JSON 格式器就拿不到异常对象了，还会把带着异常原文的回溯当成普通消息写出去。
+
+两件事指向同一个做法：过滤器和 JSON 格式器都装在 `QueueHandler` 上，后台线程的 `StreamHandler` 不设格式器，原样写出那行文本。
+
+### 没人接住的异常，最后一站在哪
+
+前面讲的都是自己接住再记。没接住的异常有三个出口，看它发生在哪：
+
+| 发生在哪 | 默认行为 | 改成写日志 |
+| --- | --- | --- |
+| 主线程 | 往标准错误打印回溯，进程退出 | `sys.excepthook` |
+| 其他线程 | 往标准错误打印回溯，进程继续 | `threading.excepthook` |
+| asyncio 任务 | 任务被回收时，由 `asyncio` 日志器记一条 ERROR | 见下 |
+
+这相当于 Node 的 `uncaughtException` 和 `unhandledRejection`，差别是 Node 遇到未处理的 Promise 拒绝默认会退出进程，Python 的线程和任务出错，进程照常往下走。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/last_resort.py" region="setup"
+```
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/last_resort.py" region="thread"
+```
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/last_resort.py" region="task"
+```
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/last_resort.py" region="main"
+```
+
+```text title="运行输出"
+ERROR app | 线程 export：OSError
+主线程照常往下走
+任务已经失败： True ，还没有任何日志
+ERROR app | 任务 refresh：ConnectionError
+CRITICAL app | 主线程：RuntimeError
+```
+
+这个例子只写了异常类型，为的是输出短。真实的日志还要有出错的位置，否则一条 `线程 export：OSError` 查不到是哪一行。练习里把异常对象交给格式器，类型和位置都由它写。
+
+任务那一段最要留意。任务失败后，只要还有变量引用着它，就什么都不会输出。把任务存进一个列表、从来不去看结果，错误可能一直不出现，直到进程退出。所以这三个出口只是最后一道，平时每个任务都要有人等它的结果，3.9 的 `TaskGroup` 就是干这个的。
+
+写 `sys.excepthook` 时要放过 `KeyboardInterrupt`：按 Ctrl+C 停服务不是故障，交还给 `sys.__excepthook__`，这是 Python 保留的原始钩子。
+
+第三个出口还藏着一处泄漏。它本来就走日志，配好 JSON 格式以后看上去什么都不用做，可是 asyncio 把整个任务的 `repr` 拼进了**消息文本**，里面有异常原文：
+
+```text title="asyncio 日志器写出的消息（路径和函数名已缩短）"
+Task exception was never retrieved
+future: <Task finished name='Task-2' coro=<refresh() done, defined at exits.py:36> exception=ConnectionError('缓存断开 demo-secret')>
+```
+
+格式器只管字段，拦不住消息里的内容。有两种改法：
+
+- 像上面的例子那样用 `loop.set_exception_handler`，自己决定写什么。它挂在事件循环上，用 `asyncio.run` 时要等循环跑起来才拿得到，写在日志的入口配置里不方便。
+- 给 `asyncio` 日志器装一个过滤器，把消息换成固定的事件名。异常对象还在 `record.exc_info` 里，格式器照样能取到类型和位置。入口配置一次就够，练习用这种。
+
+过滤器只换带着异常的记录，其余的原样放过。`asyncio` 日志器还会写别的消息，比如 [3.9](/stage-3/3-9-asyncio/) 排查阻塞时靠的 `Executing <Task …> took 0.304 seconds`。它是用 `"Executing %s took %.3f seconds"` 加两个参数写的，过滤器要是不分情况清空 `record.args`，日志里就只剩没填的 `%s`。这条耗时日志只在调试模式下出现，任务恰好在这一步结束时，里面会带上它的返回值或异常原文，所以线上不要开调试模式。
+
+### 还有哪些输出会绕过你的格式
+
+三个出口之外，还有几处也不经过你的配置，或者经过了却带着原文。`examples/exits.py` 逐个触发它们，消息里都放了一段假密钥，再各接住一次对比：
+
+```bash
+uv run --locked python examples/exits.py
+```
+
+```text title="运行输出（左边是默认行为，右边是接住之后）"
+主线程：标准错误，有原文 → 日志，无原文
+其他线程：标准错误，有原文 → 日志，无原文
+asyncio 任务：日志，有原文 → 日志，无原文
+__del__：标准错误，有原文 → 日志，无原文
+atexit：标准错误，有原文 → 日志，无原文
+warnings：标准错误，有原文 → 日志，有原文
+自带处理器的库：标准错误，有原文 → 日志，有原文
+格式化出错：标准错误，有原文 → 日志，无原文
+线程池：没有任何输出 → 没有任何输出
+```
+
+练习只接前三个。照参考答案配好以后，后面几个仍是箭头左边的样子，用得到时自己接。`__del__` 和 `atexit` 指对象回收、进程退出时的清理代码抛异常；自带处理器的库像 Uvicorn 那样自装处理器、关掉传播；格式化出错是 `"%d"` 却传了字符串，或格式器里有笔误。
+
+| 出口 | 练习 | 没接会怎样 | 怎样接 |
+| --- | --- | --- | --- |
+| 主线程 | 接了 | 标准错误，有原文 | `sys.excepthook` |
+| 其他线程 | 接了 | 标准错误，有原文 | `threading.excepthook` |
+| asyncio 任务 | 接了 | 进了日志，消息带原文 | 过滤器换掉消息 |
+| `__del__`、`atexit` | 没接 | 标准错误，有原文 | `sys.unraisablehook` |
+| `warnings` | 没接 | 标准错误，有原文 | `captureWarnings`，再换消息 |
+| 自带处理器的库 | 没接 | 按它的格式输出，有原文 | 清处理器、开传播、换消息 |
+| 格式化出错 | 没接 | 标准错误，日志少一行 | 处理器的 `handleError` |
+| 线程池，没人取结果 | 没接 | 什么都不输出 | 提交时加回调，或统一取结果 |
+
+除了线程池，接法都在这一段里：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/exits.py" region="guard"
+```
+
+- `warnings` 和自带处理器的库，接住以后仍有原文：接住只解决了格式，消息写什么由那个库决定。要么调高它的级别，要么像对 `asyncio` 那样换掉消息。`warnings` 下一小节细讲。
+- 格式化出错最容易坑到写格式器的人。写日志时抛出的异常，`logging` 会自己接住，往标准错误打印一段 `--- Logging error ---`，连日志的参数一起打出来，程序照常往下走，日志却少了一行。下面写练习时一条日志都看不到，先去标准错误里找这一段。
+
+线程池比带出原文更隐蔽。`submit` 把任务的异常存进它返回的 `Future`，没人去取，就没有任何钩子会被调用：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/pool_errors.py" region="silent"
+```
+
+不关心结果的任务，提交时加一个回调，在里面查异常。任务被取消时，`future.exception()` 会抛 `CancelledError`，要先判断：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/pool_errors.py" region="callback"
+```
+
+要结果的任务就统一取一遍，`future.result()` 会把线程里的异常重新抛给调用方：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/pool_errors.py" region="results"
+```
+
+```text title="运行输出"
+① 没取结果：程序正常往下走，没有任何输出
+② add_done_callback
+ERROR app | 线程池：OSError，export 第 15 行
+③ 统一取结果
+a a.csv
+ERROR app | 导出 b 失败：OSError
+c c.csv
+```
+
+### 警告不是日志，但可以变成日志
+
+`warnings` 是另一套机制，给**写代码的人**看：某个函数要弃用了，某个资源忘了关。默认写到标准错误，同一处代码只提醒一次，而且 `DeprecationWarning` 只在直接运行的脚本里触发时才显示，藏在别的模块里的看不到。`logging.captureWarnings(True)` 把它们转进名叫 `py.warnings` 的日志器：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/warn.py" region="source"
+```
+
+```text title="运行输出（节选，路径已缩短）"
+WARNING py.warnings | examples/warn.py:15: DeprecationWarning: old_search 已弃用，改用 search
+  print(old_search("天气"))
+```
+
+`stacklevel=2` 让警告指向**调用** `old_search` 的那一行，读警告的人要改的正是那里。
+
+线上看到弃用警告已经晚了，更有用的是在测试里就让它失败。`-W error` 把警告变成异常：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/test_warn.py" region="source"
+```
+
+```bash
+uv run --locked pytest examples/test_warn.py
+uv run --locked pytest -W error examples/test_warn.py
+```
+
+```text title="运行输出（两次的最后一行，用时已省略）"
+2 passed, 1 warning
+1 failed, 1 passed
+```
+
+项目里把它写进 `pyproject.toml`，升级依赖时一跑测试就知道哪里要改：
+
+```toml file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/warnings.toml" title="写进 pyproject.toml 的配置"
+```
+
+### 标准库之外：structlog 和 OpenTelemetry
+
+- [structlog](https://www.structlog.org/) 解决「写结构化日志太啰嗦」。用法接近 pino：`log.info("tool_failed", tool="search")`，字段直接当关键字参数传，`log.bind(request_id=...)` 会返回一个带着固定字段的[新日志器](https://www.structlog.org/en/stable/bound-loggers.html)。它可以把结果交给标准库的处理器输出，本节讲的级别、传播、队列照样适用。
+- [OpenTelemetry](https://opentelemetry.io/docs/languages/python/) 解决「跨服务对不上」。2.15 在 Node 里用它记过链路，Python 有对应的 SDK。它的 [logging 插件](https://opentelemetry-python-contrib.readthedocs.io/en/latest/instrumentation/logging/logging.html)用 `inject_trace_context=True` 开启后，会给每条 `LogRecord` 加上 `otelTraceID` 等属性。格式器把它写出来，就能从一条慢链路跳到这次请求的全部日志。12.18、12.23 会把几个服务的 Trace 串成一条完整链路。
+
+本节先用标准库写一遍，再用这些库时，你知道它们替你做了哪几步。
 
 ## 动手写
 
-从仓库根目录运行 `pnpm lesson start 3.7`。起始代码满足 **2 / 9** 条。每一步改完，在仓库根目录运行 `pnpm lesson test 3.7`，再用 `pnpm lesson demo 3.7 --mine` 观察自己的代码。
+从仓库根目录运行 `pnpm lesson start 3.7`。起始代码满足 **1 / 10** 条。每一步改完，在仓库根目录运行 `pnpm lesson test 3.7`，再用 `pnpm lesson demo 3.7 --mine` 观察自己的代码。
 
 ### 第 1 步　替换吞错误的 run_tool
 
@@ -183,7 +521,7 @@ Traceback (most recent call last):
 ```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step1/executor.py" region="single"
 ```
 
-判题应满足 **4 / 9** 条。示例第一幕会输出：
+判题应满足 **2 / 10** 条。示例第一幕会输出：
 
 ```text title="运行输出（节选）"
 ToolInputError ← ValueError
@@ -201,7 +539,7 @@ ToolInputError ← ValueError
 ```python file="../../../../lessons/stage-3/3-7-exceptions-logging/demo.py" region="group"
 ```
 
-判题应满足 **5 / 9** 条。第二幕会输出：
+判题应满足 **3 / 10** 条。第二幕会输出：
 
 ```text title="运行输出（节选）"
 ToolInputError，['第 1 个工具调用失败']
@@ -210,59 +548,168 @@ ToolUnavailableError，['第 2 个工具调用失败']
 
 ### 第 3 步　在请求边界输出一条安全 JSON 日志
 
-用下面四个代码块依次替换 `workspace/3.7/request_logs.py` 的全部内容。第一块引入标准库和已经写好的执行器，再定义模块级的请求编号变量。任务在没有请求值时读到 `None`。
+分两半做，每一半做完都能判题。
+
+#### 前半：带上请求编号，写成一行 JSON
+
+用下面三个代码块依次替换 `workspace/3.7/request_logs.py` 的全部内容。第一块引入标准库和已经写好的执行器，再定义模块级的请求编号变量。任务在没有请求值时读到 `None`。
 
 ```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step3/request_logs.py" region="imports"
 ```
 
-第二块把异常对象变成可以序列化的树。每个节点只保留类型和栈帧的函数名、行号。有显式原因就沿着它往下走，没有显式原因时才考虑未隐藏的上下文。异常组的成员放在 `children`。`ancestors` 记录当前路径上的异常对象编号，遇到异常链自己指回上游时就停止向下展开。同一个异常在不同分支上出现时，每条分支照样会包含它。环检测只能防止绕回同一个对象。这里用递归处理一般的调用链，遇到人为构造的上千层嵌套仍可能超过递归深度。生产环境还要限制展开的层数，并标记截断位置。
-
-```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step3/request_logs.py" region="error-tree"
-```
-
-第三块让过滤器在这个处理器上读取请求编号，格式器用 `json.dumps` 生成一条 JSON 文本。出错时使用固定值 `[REDACTED]` 代替参数。交给日志器的异常树里没有异常原文、源码、附注或原始参数。事件名、请求编号由应用提供，应来自可信来源。换行进入字符串值时，JSON 编码会把它转义，每一行都可独立解析。
+第二块让过滤器在这个处理器上读取请求编号，格式器用 `json.dumps` 生成一条 JSON 文本，只输出认识的字段。时间写成带时区的 ISO 8601，几台机器的日志才能排在一起。事件名、请求编号由应用提供，应来自可信来源。换行进入字符串值时，JSON 编码会把它转义，每一行都可独立解析。
 
 ```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step3/request_logs.py" region="logging"
 ```
 
-最后是唯一的错误记录点。进入边界先设置请求号，捕获异常组时带着安全的异常树写一次 `tool_batch_failed`，再用裸 `raise` 把原来的组重新抛给调用方。`finally` 恢复进入边界前的请求号。日志器由调用方传进来。库里只创建需要的处理器，示例入口决定把它装在哪里、是否传播。
+最后一块是请求边界。进入时设置请求编号，`finally` 恢复进入前的编号，正常返回和抛异常都会执行。日志器由调用方传进来。库里只创建需要的处理器，示例入口决定把它装在哪里、是否传播。
 
 ```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step3/request_logs.py" region="boundary"
 ```
 
-判题应满足 **9 / 9** 条。第三幕里，`tool_batch_failed` 只有一行，`arguments` 是 `[REDACTED]`。沿着 `error.children[0].cause` 能找到 `ValueError`。A、B 的日志各带各的编号，两个请求都结束后的编号为 `null`。
+判题应满足 **4 / 10** 条。第三幕里，A、B 的日志各带各的编号，两个请求都结束后的编号为 `null`：
+
+```text title="运行输出（节选，time 取决于运行的时刻）"
+{"time": "2026-12-22T11:14:10.003+00:00", "level": "INFO", "request_id": "req-A", "event": "first_resumed", "logger": "lesson.tool_demo"}
+{"time": "2026-12-22T11:14:10.003+00:00", "level": "INFO", "request_id": "req-B", "event": "second_resumed", "logger": "lesson.tool_demo"}
+{"time": "2026-12-22T11:14:10.003+00:00", "level": "INFO", "request_id": null, "event": "after_requests", "logger": "lesson.tool_demo"}
+```
+
+A 请求失败了，却没有任何日志提到这件事，后半补上。
+
+#### 后半：记一次失败，带上异常树
+
+同一文件里，把开头的导入换成下面这段，多了 `traceback` 和 `Path`：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step4/request_logs.py" region="imports"
+```
+
+在 `RequestFilter` 前面加上这两个函数，把异常对象变成可以序列化的树。每个节点只保留类型和栈帧的文件、函数名、行号。文件路径只留最后两段：重名的函数靠它区分，又不会把服务器的目录结构写进日志。有显式原因就沿着它往下走，没有显式原因时才考虑未隐藏的上下文。异常组的成员放在 `children`。异常树里没有异常原文、源码、附注或原始参数。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step4/request_logs.py" region="error-tree"
+```
+
+`ancestors` 记录当前路径上的异常对象编号，遇到异常链自己指回上游时就停止向下展开。同一个异常在不同分支上出现时，每条分支照样会包含它。环检测只能防止绕回同一个对象。这里用递归处理一般的调用链，遇到人为构造的上千层嵌套仍可能超过递归深度。生产环境还要限制展开的层数，并标记截断位置。
+
+接着替换 `JsonFormatter`。别处用 `logger.exception` 记的异常放在 `record.exc_info` 里，也转成同样的树；漏了这一步，堆栈会不声不响地消失。`extra` 传进来的 `error`、`arguments` 原样写出：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step4/request_logs.py" region="formatter"
+```
+
+最后替换 `handle_request`，加上唯一的错误记录点。捕获异常组时带着安全的异常树写一次 `tool_batch_failed`，参数用固定值 `[REDACTED]` 代替，再用裸 `raise` 把原来的组重新抛给调用方。请求开始、结束要不要另记 INFO 随你，判题只看失败的那一条。
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step4/request_logs.py" region="boundary"
+```
+
+`tool_batch_failed` 这一行，判题要求的字段是这些，多写几个不影响：
+
+| 字段 | 内容 |
+| --- | --- |
+| `time` | ISO 8601 字符串，带时区 |
+| `level`、`event`、`request_id` | 级别、事件名、请求编号；请求之外是 `null` |
+| `arguments` | 固定值 `[REDACTED]` |
+| `error` | 异常树的根节点，对应异常组 |
+| 节点的 `type`、`frames` | 类名；栈帧列表，每帧有 `file`、`function`、`line` |
+| 节点的 `cause` | 引起它的异常，没有就不写 |
+| 节点的 `children` | 组里的各个异常，不是组就不写 |
+
+判题应满足 **7 / 10** 条。第三幕里，`tool_batch_failed` 只有一行，`arguments` 是 `[REDACTED]`。沿着 `error.children[0].cause` 能找到 `ValueError`。这一幕的最后一行确认参数没有漏出去：
 
 ```text title="运行输出（节选）"
-{"level": "INFO", "event": "second_resumed", "request_id": "req-B"}
-{"level": "INFO", "event": "after_requests", "request_id": null}
 日志出现原始参数：否
 ```
 
+### 第 4 步　在应用入口配置日志
+
+`make_handler` 只在演示里被装上过。真实的服务要在入口调用一次 `configure_logging(stream)`，让所有模块、所有库都用它。打开 `workspace/3.7/app_logging.py`，起始代码是一行 `basicConfig`：级别开到 DEBUG，格式是默认的文本，httpx 把带密钥的网址也写了出来。同样分两半。
+
+#### 前半：装处理器，调级别
+
+要做到：
+
+- 处理器装在根日志器上，用 `make_handler` 创建，写到传进来的 `stream`；INFO 以上输出，`httpx`、`httpcore` 只留 WARNING 以上。
+- 配置之前就创建的日志器照常工作；重复调用 `configure_logging`，每条日志仍只写一行。
+
+用下面这段替换整个文件。`"()"` 告诉 `dictConfig` 用这个函数创建处理器，其余的键当作参数传给它。每次执行 `dictConfig` 都会先清掉根日志器上原有的处理器，所以重复调用不会越装越多：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/examples/steps/step5/app_logging.py" region="config"
+```
+
+判题应满足 **8 / 10** 条。第四幕里，httpx 的那条 INFO 不再出现：
+
+```text title="运行输出（节选，time 取决于运行的时刻）"
+{"time": "2026-12-22T11:14:10.004+00:00", "level": "INFO", "request_id": null, "event": "server_started", "logger": "app"}
+```
+
+紧接着的 `RuntimeError` 还是一段原始回溯，消息里的 `only-for-demo` 也照样打了出来。第五幕里，asyncio 任务那条已经是 JSON，`event` 里却同样带着它。
+
+#### 后半：接住三个出口
+
+要做到：
+
+- 主线程和其他线程没人接住的异常，各写一条 `uncaught_exception`，级别是 `CRITICAL` 或 `ERROR`，`error` 字段和 `tool_batch_failed` 那一行的结构一样，有类型，也有指到出错那一行的 `frames`；不再打印原始回溯，因为里面有异常消息。Ctrl+C 照旧交给 Python 处理。
+- asyncio 任务里没人取的异常同样有一条 ERROR 以上的日志，带着同样结构的 `error`，消息里没有异常原文。事件名自己定，参考答案也用 `uncaught_exception`。
+- `asyncio` 日志器的其他消息内容不变。
+
+用下面两段替换整个文件。第一段比前半多了过滤器和两个钩子：
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/solution/app_logging.py" region="config"
+```
+
+```python file="../../../../lessons/stage-3/3-7-exceptions-logging/solution/app_logging.py" region="exits"
+```
+
+`log_uncaught`、`log_thread` 把异常交给日志器，格式器里处理 `exc_info` 的那一段会把它转成同样的树。`AsyncioFilter` 装在 `asyncio` 日志器上，不影响别人的消息；它只改带着异常的记录，换掉消息时连同参数一起清空，否则新消息里没有占位符，格式化会出错。
+
+参考答案只接这三个出口。`__del__`、`atexit`、`warnings`、自带处理器的库、格式化出错和线程池都没有接，前五种仍会带出原文，线程池则什么都不输出，接法见前面「还有哪些输出会绕过你的格式」的表格。
+
+判题应满足 **10 / 10** 条。第四、五幕：
+
+```text title="运行输出（节选，time 取决于运行的时刻）"
+④ 应用入口配置日志，再模拟一次没人接住的异常
+{"time": "2026-12-22T11:14:10.004+00:00", "level": "INFO", "request_id": null, "event": "server_started", "logger": "app"}
+{"time": "2026-12-22T11:14:10.004+00:00", "level": "CRITICAL", "request_id": null, "event": "uncaught_exception", "logger": "app", "error": {"type": "RuntimeError", "frames": [{"file": "3-7-exceptions-logging/demo.py", "function": "show_startup", "line": 105}]}}
+⑤ 线程和任务里没人接住的异常
+{"time": "2026-12-22T11:14:10.006+00:00", "level": "ERROR", "request_id": null, "event": "uncaught_exception", "logger": "asyncio", "error": {"type": "ConnectionError", "frames": [{"file": "3-7-exceptions-logging/demo.py", "function": "refresh", "line": 122}]}}
+```
+
+线程那条的 `logger` 是 `app`，这里省略了。后两幕都没有出现异常消息。
+
+| 改完 | 新满足的要求 | 满足条数 |
+| --- | --- | --- |
+| 起始代码 | 成功的调用返回结果 | 1 / 10 |
+| 第 1 步 | 翻译异常，其他异常原样抛出 | 2 / 10 |
+| 第 2 步 | 用异常组报出全部失败 | 3 / 10 |
+| 第 3 步前半 | 编号不串线 | 4 / 10 |
+| 第 3 步后半 | 只记一次；异常树；打码 | 7 / 10 |
+| 第 4 步前半 | 入口配置 | 8 / 10 |
+| 第 4 步后半 | 主线程的异常；线程和任务的异常 | 10 / 10 |
+
 ## 常见错误
 
-### 调用方看到了空字符串
+<Callout type="warning" title="调用方看到了空字符串">
+  `except Exception: return ""` 把业务失败和程序错误一起藏了起来。起始代码的第一幕能复现。只接住本层能翻译的错误，让其余错误继续抛出。在循环里遇到第一个失败就抛，是另一个极端：后面的工具都没跑，调用方也只知道一处错误。
+</Callout>
 
-`except Exception: return ""` 把业务失败和程序错误一起藏了起来。示例的第一幕能复现。只接住本层能翻译的错误，让其余错误继续抛出。
+<Callout type="warning" title="看到了 ToolInputError，却找不到它的原因">
+  在 `except` 里只写 `raise ToolInputError(...)` 时，`__cause__` 仍为空。默认回溯可能通过 `__context__` 展示上一条异常，判题会检查调用方能否直接沿显式的 `__cause__` 取到原对象。
+</Callout>
 
-### 看到了 ToolInputError，却找不到它的原因
+<Callout type="warning" title="一次故障打出了两遍">
+  在子日志器和根日志器都安装输出处理器时，传播会让同一条记录写两次。`examples/log_path.py` 的前两行可以复现。如果工具层已经打了一次日志，边界再打也会重复。应用入口负责配置传播，工具层抛错，请求边界统一记一次。
+</Callout>
 
-在 `except` 里只写 `raise ToolInputError(...)` 时，`__cause__` 仍为空。默认回溯可能通过 `__context__` 展示上一条异常，判题会检查调用方能否直接沿显式的 `__cause__` 取到原对象。
+<Callout type="warning" title="A 恢复执行后，日志带着 B 的请求编号">
+  用普通全局变量或 `threading.local` 记录编号时，B 在 A 等待期间覆盖了这份状态，因为两个任务在同一个线程里。让请求编号成为 `ContextVar`，在边界内 `set`，退出时用 token `reset`。
+</Callout>
 
-### 批次报告了第一项失败，后面的调用都没跑
+<Callout type="warning" title="JSON 已经打码，异常消息里仍有原始参数">
+  格式器只把 `arguments` 改成占位符，却调用 `str(error)` 或输出原始异常堆栈。异常消息、附注甚至源码行可能带着输入。练习先取异常类型和栈帧位置，再记录安全的树。asyncio 替你记的那条「Task exception was never retrieved」同样带着原文，用过滤器换掉。
+</Callout>
 
-在循环里的 `except ToolError` 中直接 `raise` 会立即离开循环。先按输入顺序收集失败，再在循环结束时用一个异常组抛出。
-
-### 一次故障打出了两遍
-
-在子日志器和根日志器都安装输出处理器时，传播会让同一条记录写两次。`examples/log_path.py` 的前两行可以复现。如果工具层已经打了一次日志，边界再打也会重复。应用入口负责配置传播，工具层抛错，请求边界统一记一次。
-
-### A 恢复执行后，日志带着 B 的请求编号
-
-用普通全局变量记录编号时，B 在 A 等待期间覆盖了这份状态。让请求编号成为 `ContextVar`，在边界内 `set`，退出时用 token `reset`。
-
-### JSON 已经打码，异常消息里仍有原始参数
-
-格式器只把 `arguments` 改成占位符，却调用 `str(error)` 或输出原始异常堆栈。异常消息、附注甚至源码行可能带着输入。练习先取异常类型和栈帧位置，再记录安全的树。
+<Callout type="warning" title="配置日志以后，有的模块一条日志都不出了">
+  `dictConfig` 默认停用配置之前就存在的日志器，模块顶层的 `logger = logging.getLogger(__name__)` 都算。写上 `"disable_existing_loggers": False`。`examples/config_traps.py` 能复现。
+</Callout>
 
 ## 自测题
 
@@ -314,19 +761,36 @@ ToolUnavailableError，['第 2 个工具调用失败']
   explanation="每次 set 给出的 token 记着修改前的值。B 的 token 恢复成 A，A 的 token 才恢复到进入 A 之前的状态。"
 />
 
+<Quiz
+  type="single"
+  question="服务用了 QueueHandler 加 QueueListener。补请求编号的过滤器（从 ContextVar 读取）装在 QueueListener 后面的 StreamHandler 上。日志里的编号会怎样？"
+  options={['正确，ContextVar 会跟着日志记录一起进队列', '都是默认值，读取发生在后台线程里', '是最后一个请求的编号，后台线程最后才写', '抛 LookupError，后台线程里没有这个变量']}
+  answer={2}
+  explanation="过滤器在哪个线程执行，就读哪边的上下文。后台线程没有执行过 set，读到的是默认值。ContextVar 不会附在 LogRecord 上，要在入队之前读出来写进记录。没有默认值时才会抛 LookupError。"
+/>
+
+<Quiz
+  type="single"
+  question="入口文件先 import 了业务模块（模块顶层有 logger = logging.getLogger(__name__)），再执行 dictConfig，字典里只写了 version、handlers 和 root。业务模块调用 logger.error 会怎样？"
+  options={['照常输出，ERROR 总是会写出来', '输出两遍，自己写一次，传播到根再写一次', '写到标准错误，因为它没有自己的处理器', '什么都不输出，这个日志器被停用了']}
+  answer={4}
+  explanation="disable_existing_loggers 默认是 True，配置之前创建、字典里没提到的日志器会被停用，任何级别都不输出。容易误选第三项：兜底处理器只在一路上都没有处理器时才用，被停用的日志器走不到那一步。"
+/>
+
 ## 练习
 
-完成 `workspace/3.7/executor.py` 和 `workspace/3.7/request_logs.py` 后，判题会检查 9 条要求：
+完成 `workspace/3.7/executor.py`、`workspace/3.7/request_logs.py` 和 `workspace/3.7/app_logging.py` 后，判题会检查 10 条要求：
 
 - 成功的调用返回工具结果，批次结果保持输入顺序
-- 参数错误和服务错误有各自的工具异常，且保留原始原因
-- 键盘中断、取消和未约定的异常原样抛出
+- 参数错误和服务错误转成各自的工具异常并保留原因，其他异常原样抛出
 - 批次用 ExceptionGroup 报出所有工具失败，并注明出错位置
-- 每个失败的批次只记一次日志
+- 每个失败的批次只记一次日志，库代码不改根日志器的配置
 - 两个交错请求的编号互不串线，请求退出后恢复原上下文
-- 日志每行都是 JSON，并保留异常组及每条原因链的类型和调用栈
+- 日志每行都是带时间的 JSON，保留异常组及每条原因链的类型和栈帧
 - 工具参数在日志里打码，异常消息、附注和原始参数不会输出
-- 导入与调用库代码不改变根日志器的配置
+- 入口配置后每条日志只写一行 JSON，第三方库只留警告以上
+- 主线程没人接住的异常写成一行 JSON，不带异常消息；Ctrl+C 照旧
+- 线程和 asyncio 任务里没人接住的异常也写成一行 JSON，不带异常消息；asyncio 的其他日志照旧
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.7" />
 
@@ -334,17 +798,36 @@ ToolUnavailableError，['第 2 个工具调用失败']
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 3.7" />
 
+做完后还有两个选做题，不判题：
+
+1. 把 `configure_logging` 改成先进队列、后台线程写出，退出时写完。改完再判一次题，仍应满足 10 条。编号和异常树都要在入队前处理好。
+2. 给 `make_handler` 的处理器加上 `SampleByRequest`，按 20% 采样。用同一个请求编号连写几条，确认要么全留、要么全丢，错误始终留下，请求之外的日志也都在。
+
 ## 小结
 
 - 用窄范围的 `try` 接预期异常。清理放到 `finally`，让原本的返回或异常照常继续。
 - 用 `raise ... from ...` 保留因果关系，用 `ExceptionGroup` 汇总同批失败，用 `except*` 处理部分匹配。
 - 在请求边界记一次，配置留给应用入口。日志器的有效级别、处理器和传播决定一条记录最终出现几次。
 - 让 `ContextVar` 跟着请求，用 token 恢复此前的值。日志只保存允许写进日志系统的字段。
+- 模块里只写 `getLogger(__name__)`，入口用 `dictConfig` 配一次，写上 `disable_existing_loggers: False`，把第三方库调到 WARNING。
+- 写日志是同步的。异步服务用 `QueueHandler` 加 `QueueListener`，过滤器和格式器装在入队那一侧，退出前停掉监听器。
+- 主线程、其他线程、asyncio 任务里没人接住的异常各有一个出口，都要接到日志上。任务那个本来就走日志，但消息里带着异常原文，要换掉，其余消息别动。
+- 提交给线程池的任务出了错，没人取结果就什么都不输出。提交时加回调，或者统一取一遍结果。
+- 写日志时抛出的异常会被 `logging` 接住，只打印在标准错误。日志无故少了，先去那里找。
+- 在测试里用 `-W error` 把警告当错误。
 
 ## 延伸阅读
 
-- [Python 教程中的错误与异常](https://docs.python.org/3/tutorial/errors.html)
-- [Python 语言参考中的 raise](https://docs.python.org/3/reference/simple_stmts.html#the-raise-statement)
-- [Python logging 文档](https://docs.python.org/3/library/logging.html)
-- [Python contextvars 文档](https://docs.python.org/3/library/contextvars.html)
-- [Python traceback 文档](https://docs.python.org/3/library/traceback.html#traceback.walk_tb)
+<ReadingList
+  links={[
+    { title: 'Python 教程：错误与异常', href: 'https://docs.python.org/zh-cn/3/tutorial/errors.html' },
+    { title: 'Python 语言参考：raise', href: 'https://docs.python.org/zh-cn/3/reference/simple_stmts.html#the-raise-statement' },
+    { title: 'Python 文档：logging', href: 'https://docs.python.org/zh-cn/3/library/logging.html' },
+    { title: 'Python 文档：logging.config 的字典结构', href: 'https://docs.python.org/zh-cn/3/library/logging.config.html#logging-config-dictschema' },
+    { title: 'Python 日志操作手册（队列、上下文、结构化）', href: 'https://docs.python.org/zh-cn/3/howto/logging-cookbook.html' },
+    { title: 'Python 文档：contextvars', href: 'https://docs.python.org/zh-cn/3/library/contextvars.html' },
+    { title: 'Python 文档：traceback.walk_tb', href: 'https://docs.python.org/zh-cn/3/library/traceback.html#traceback.walk_tb' },
+    { title: 'Python 文档：warnings', href: 'https://docs.python.org/zh-cn/3/library/warnings.html' },
+    { title: 'pytest：把警告当错误', href: 'https://docs.pytest.org/en/stable/how-to/capture-warnings.html' },
+  ]}
+/>

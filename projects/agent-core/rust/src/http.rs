@@ -1,10 +1,10 @@
-use std::{convert::Infallible, time::Duration};
+use std::{collections::HashMap, convert::Infallible, time::Duration};
 
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::Body,
     extract::{
-        Extension, FromRequestParts, Path, Request, State, path::ErrorKind,
+        Extension, FromRequestParts, Path, Query, Request, State, path::ErrorKind,
         rejection::PathRejection,
     },
     http::{HeaderMap, Method, StatusCode, header, request::Parts},
@@ -12,17 +12,21 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant, sleep_until};
 
 use crate::{
+    config::parse_integer,
     db::{self, CreateRun},
     domain::{Problem, Result, sha256},
     runner::App,
 };
 
 const BODY_LIMIT: usize = 1024 * 1024;
+/// 超限后最多再读掉这么多：请求体没读完就关闭连接，客户端看到的是连接被重置，收不到 400。
+const DISCARD_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Owner(String);
@@ -61,6 +65,8 @@ pub fn router(app: App) -> Router {
         .route("/v1/runs/{run_id}/cancel", post(cancel))
         .route("/v1/runs/{run_id}/approvals/{call_id}", post(approve))
         .route("/v1/sessions/{session_id}/messages", get(messages))
+        .route("/v1/notes", get(notes))
+        .route("/v1/notes/{note_id}", get(note))
         .fallback(not_found)
         .method_not_allowed_fallback(not_found)
         .layer(middleware::from_fn_with_state(app.clone(), request_policy))
@@ -172,9 +178,21 @@ fn invalid_request(fields: &[&str]) -> Problem {
 }
 
 async fn object_body(request: Request) -> Result<Map<String, Value>> {
-    let bytes = to_bytes(request.into_body(), BODY_LIMIT)
-        .await
-        .map_err(|_| invalid_request(&["body"]))?;
+    let mut stream = request.into_body().into_data_stream();
+    let mut bytes = Vec::new();
+    let mut size = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| invalid_request(&["body"]))?;
+        size += chunk.len();
+        if size <= BODY_LIMIT {
+            bytes.extend_from_slice(&chunk);
+        } else if size > BODY_LIMIT + DISCARD_LIMIT {
+            break;
+        }
+    }
+    if size > BODY_LIMIT {
+        return Err(invalid_request(&["body"]));
+    }
     match serde_json::from_slice(&bytes) {
         Ok(Value::Object(body)) => Ok(body),
         _ => Err(invalid_request(&["body"])),
@@ -189,7 +207,7 @@ async fn create_run(
     let key = request
         .headers()
         .get("idempotency-key")
-        .map(|value| std::str::from_utf8(value.as_bytes()).map(str::to_owned));
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let body = object_body(request).await?;
     let mut fields = Vec::new();
     let input = body
@@ -208,7 +226,12 @@ async fn create_run(
         }
     };
     let key = match key {
-        Some(Ok(value)) if (1..=255).contains(&value.chars().count()) => Some(value),
+        Some(value)
+            if (1..=255).contains(&value.len())
+                && value.bytes().all(|byte| byte.is_ascii_graphic()) =>
+        {
+            Some(value)
+        }
         None => None,
         _ => {
             fields.push("Idempotency-Key");
@@ -256,6 +279,53 @@ async fn messages(
         .read(move |conn| db::messages(conn, &session_id, &owner))
         .await?;
     Ok(Json(json!({"messages": messages})))
+}
+
+async fn note(
+    State(app): State<App>,
+    Extension(Owner(owner)): Extension<Owner>,
+    IdPath(note_id): IdPath<String>,
+) -> Result<Json<Value>> {
+    let note = app
+        .db
+        .read(move |conn| db::note(conn, &note_id, &owner))
+        .await?;
+    Ok(Json(json!({"note": note})))
+}
+
+async fn notes(
+    State(app): State<App>,
+    Extension(Owner(owner)): Extension<Owner>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>> {
+    let limit = match query.get("limit") {
+        None => 50,
+        Some(raw) => parse_integer(raw)
+            .filter(|limit| (1..=100).contains(limit))
+            .ok_or_else(|| invalid_request(&["limit"]))? as usize,
+    };
+    let after = query.get("after").cloned();
+    let (notes, more) = app
+        .db
+        .read(move |conn| {
+            // 游标不存在时报错，不当成从头开始：否则客户端会把读过的笔记再读一遍，自己却不知道。
+            if let Some(after) = &after
+                && let Err(error) = db::note(conn, after, &owner)
+            {
+                return Err(match error.code.as_str() {
+                    "not_found" => Problem::new("invalid_cursor", "after 指定的笔记不存在"),
+                    _ => error,
+                });
+            }
+            // 多取一条，用来判断后面还有没有。
+            let mut notes = db::notes(conn, &owner, after.as_deref(), limit + 1)?;
+            let more = notes.len() > limit;
+            notes.truncate(limit);
+            Ok((notes, more))
+        })
+        .await?;
+    let next_after = notes.last().filter(|_| more).map(|note| note.id.clone());
+    Ok(Json(json!({"notes": notes, "next_after": next_after})))
 }
 
 async fn cancel(

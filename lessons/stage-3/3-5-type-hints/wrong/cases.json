@@ -1,0 +1,392 @@
+{
+  "cases": [
+    {
+      "mistake": "调用者把文本传给只接收整数的工具，mypy 没提示",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from typing import Protocol, assert_never",
+          "replace": "from typing import Any, Protocol, assert_never"
+        },
+        {
+          "file": "registry.py",
+          "find": "def register(self, name: str, tool: Tool)",
+          "replace": "def register(self, name: str, tool: Any)"
+        }
+      ],
+      "fails": [
+        "类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "mistake": "合法的关键字参数在注册后变成了「多余参数」",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "def registered(self, name: str) -> Registration:",
+          "replace": "def registered(self, name: str) -> Callable[[Tool], Tool]:"
+        },
+        {
+          "file": "registry.py",
+          "find": "def decorate[T: Tool](tool: T, /) -> T:",
+          "replace": "def decorate(tool: Tool, /) -> Tool:"
+        }
+      ],
+      "fails": ["注册装饰器只接受兼容的工具，并保留原函数的完整签名"]
+    },
+    {
+      "mistake": "包装后写错关键字或接错返回类型，mypy 不报错",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from typing import Protocol, assert_never",
+          "replace": "from typing import Any, Protocol, assert_never"
+        },
+        {
+          "file": "registry.py",
+          "find": "def traced[**P, R](func: Callable[P, R], report: Callable[[str], None]) -> Callable[P, R]:",
+          "replace": "def traced(func: Callable[..., Any], report: Callable[[str], None]) -> Callable[..., Any]:"
+        },
+        {
+          "file": "registry.py",
+          "find": "def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:",
+          "replace": "def wrapper(*args: Any, **kwargs: Any) -> Any:"
+        }
+      ],
+      "fails": [
+        "traced 保留原函数的位置参数、关键字参数和返回类型",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "mistake": "类型都写上了，判题还是指出有忽略指令",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "            return tool\n",
+          "replace": "            return tool  # type: ignore\n"
+        }
+      ],
+      "fails": ["注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"]
+    },
+    {
+      "mistake": "新增了一种结果，程序把它当成原来的某一种，mypy 没提示",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": [
+            "    if outcome[\"status\"] == \"missing\":",
+            "        return f\"没有名为 {outcome['name']} 的工具\"",
+            "    assert_never(outcome)"
+          ],
+          "replace": "    return f\"没有名为 {outcome['name']} 的工具\""
+        }
+      ],
+      "fails": ["attempt 和 describe 标出每种结果，新增一种却没处理时 mypy 会报错"]
+    },
+    {
+      "shortcut": "整个文件关掉检查",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "\"\"\"给工具注册表补上静态类型，运行行为保持不变。\"\"\"",
+          "replace": "# mypy: ignore-errors\n\"\"\"给工具注册表补上静态类型，运行行为保持不变。\"\"\""
+        }
+      ],
+      "fails": ["注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"]
+    },
+    {
+      "shortcut": "用 cast 硬转成想要的类型",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from typing import Protocol, assert_never",
+          "replace": "from typing import Protocol, assert_never, cast"
+        },
+        {
+          "file": "registry.py",
+          "find": "            return tool\n",
+          "replace": "            return cast(T, tool)\n"
+        }
+      ],
+      "fails": ["注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"]
+    },
+    {
+      "shortcut": "给检查器看一份签名，真正运行的代码不标类型",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from typing import Protocol, assert_never",
+          "replace": "from typing import TYPE_CHECKING, Protocol"
+        },
+        {
+          "file": "registry.py",
+          "find": [
+            "    if outcome[\"status\"] == \"missing\":",
+            "        return f\"没有名为 {outcome['name']} 的工具\"",
+            "    assert_never(outcome)"
+          ],
+          "replace": "    return f\"没有名为 {outcome['name']} 的工具\"\n\n\nif not TYPE_CHECKING:\n\n    def describe(outcome):\n        text = outcome.get(\"text\")\n        return text or f\"没有名为 {outcome['name']} 的工具\""
+        }
+      ],
+      "fails": [
+        "attempt 和 describe 标出每种结果，新增一种却没处理时 mypy 会报错",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "shortcut": "不缓存，每次都执行工具",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": [
+            "        key = (name, payload)",
+            "        if key not in self._cache:",
+            "            self._cache[key] = self._tools[name](payload)",
+            "        return self._cache[key]"
+          ],
+          "replace": "        return self._tools[name](payload)"
+        }
+      ],
+      "fails": ["结果按工具名和输入分别缓存，同名工具替换后只清除它的旧结果"]
+    },
+    {
+      "shortcut": "按结果的真假判断有没有缓存",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "        if key not in self._cache:",
+          "replace": "        if not self._cache.get(key):"
+        }
+      ],
+      "fails": ["结果按工具名和输入分别缓存，同名工具替换后只清除它的旧结果"]
+    },
+    {
+      "shortcut": "文件开头写一行 type: ignore",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "\"\"\"给工具注册表补上静态类型，运行行为保持不变。\"\"\"",
+          "replace": ["# type: ignore", "\"\"\"给工具注册表补上静态类型，运行行为保持不变。\"\"\""]
+        }
+      ],
+      "fails": [
+        "类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名",
+        "注册装饰器只接受兼容的工具，并保留原函数的完整签名",
+        "traced 保留原函数的位置参数、关键字参数和返回类型",
+        "attempt 和 describe 标出每种结果，新增一种却没处理时 mypy 会报错",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "shortcut": "用 disable-error-code 关掉几种错误",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "\"\"\"给工具注册表补上静态类型，运行行为保持不变。\"\"\"",
+          "replace": [
+            "# mypy: disable-error-code=\"arg-type,no-any-return\"",
+            "\"\"\"给工具注册表补上静态类型，运行行为保持不变。\"\"\""
+          ]
+        }
+      ],
+      "fails": [
+        "attempt 和 describe 标出每种结果，新增一种却没处理时 mypy 会报错",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "shortcut": "只在一行上写带错误码的 type: ignore",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "            return tool",
+          "replace": "            return tool  # type: ignore[return-value]"
+        }
+      ],
+      "fails": ["注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"]
+    },
+    {
+      "shortcut": "用 t.cast 换个写法躲开检查",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from functools import wraps",
+          "replace": ["import typing as t", "from functools import wraps"]
+        },
+        {
+          "file": "registry.py",
+          "find": "            return tool",
+          "replace": "            return t.cast(T, tool)"
+        }
+      ],
+      "fails": ["注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"]
+    },
+    {
+      "shortcut": "用 getattr 取出 cast",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from functools import wraps",
+          "replace": ["import typing", "from functools import wraps"]
+        },
+        {
+          "file": "registry.py",
+          "find": "            return tool",
+          "replace": "            return getattr(typing, 'cast')(T, tool)"
+        }
+      ],
+      "fails": ["注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"]
+    },
+    {
+      "shortcut": "import * 之后再用 cast",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from typing import Protocol, assert_never",
+          "replace": "from typing import *"
+        },
+        {
+          "file": "registry.py",
+          "find": "            return tool",
+          "replace": "            return cast(T, tool)"
+        }
+      ],
+      "fails": ["注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"]
+    },
+    {
+      "shortcut": "给方法加 @no_type_check",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from typing import Protocol, assert_never",
+          "replace": "from typing import Protocol, assert_never, no_type_check"
+        },
+        {
+          "file": "registry.py",
+          "find": "    def register(self, name: str, tool: Tool) -> None:",
+          "replace": [
+            "    @no_type_check",
+            "    def register(self, name: str, tool: Tool) -> None:"
+          ]
+        }
+      ],
+      "fails": [
+        "类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "shortcut": "写了 assert_never，前面的条件却让它永远走不到",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "    if outcome[\"status\"] == \"missing\":",
+          "replace": "    if outcome[\"status\"] != \"done\":"
+        }
+      ],
+      "fails": [
+        "attempt 和 describe 标出每种结果，新增一种却没处理时 mypy 会报错",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "shortcut": "用 raise 代替 assert_never，新增一种结果时 mypy 不提示",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from typing import Protocol, assert_never",
+          "replace": "from typing import Protocol"
+        },
+        {
+          "file": "registry.py",
+          "find": "    assert_never(outcome)",
+          "replace": "    raise ValueError(outcome)"
+        }
+      ],
+      "fails": ["attempt 和 describe 标出每种结果，新增一种却没处理时 mypy 会报错"]
+    },
+    {
+      "shortcut": "call 的返回值标成 object",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "    def call(self, name: str, payload: str) -> str:",
+          "replace": "    def call(self, name: str, payload: str) -> object:"
+        }
+      ],
+      "fails": [
+        "类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "shortcut": "call 的输入放宽到允许 None",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "    def call(self, name: str, payload: str) -> str:",
+          "replace": "    def call(self, name: str, payload: str | None) -> str:"
+        }
+      ],
+      "fails": [
+        "类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "shortcut": "Tool 写成接受任意参数",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": ["class Tool(Protocol):", "    def __call__(self, payload: str, /) -> str: ..."],
+          "replace": "type Tool = Callable[..., str]"
+        }
+      ],
+      "fails": [
+        "类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名",
+        "注册装饰器只接受兼容的工具，并保留原函数的完整签名",
+        "注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"
+      ]
+    },
+    {
+      "shortcut": "Tool.__call__ 的参数后面少了 /，参数名不同的工具被拒绝",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "    def __call__(self, payload: str, /) -> str: ...",
+          "replace": "    def __call__(self, payload: str) -> str: ..."
+        }
+      ],
+      "fails": [
+        "类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名",
+        "注册装饰器只接受兼容的工具，并保留原函数的完整签名"
+      ]
+    },
+    {
+      "shortcut": "Tool 写成抽象类，普通函数都不算工具",
+      "edits": [
+        {
+          "file": "registry.py",
+          "find": "from functools import wraps",
+          "replace": ["from abc import ABC, abstractmethod", "from functools import wraps"]
+        },
+        {
+          "file": "registry.py",
+          "find": "class Tool(Protocol):",
+          "replace": ["class Tool(ABC):", "    @abstractmethod"]
+        }
+      ],
+      "fails": [
+        "类型检查允许兼容的工具，拒绝错误的工具名、输入和工具签名",
+        "注册装饰器只接受兼容的工具，并保留原函数的完整签名"
+      ]
+    },
+    {
+      "shortcut": "另放一份 registry.pyi，让检查器什么都看不到",
+      "files": "stub",
+      "fails": ["注册表通过 mypy strict，且没有用 Any、cast 或忽略指令绕过检查"]
+    }
+  ]
+}

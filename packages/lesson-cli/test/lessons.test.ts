@@ -96,6 +96,24 @@ describe('lesson.json 校验', () => {
     expect(issues(['redis', 'redis'])).toEqual(['services.1 「redis」重复了']);
   });
 
+  it('smoke 写 "demo" 时沿用示例的设置，监听端口的示例不能写', () => {
+    const issues = (smoke: unknown, port: number | null = null) => {
+      const base = baseLessonJson();
+      const result = validateLessonJson({ ...base, demo: { ...base.demo, port }, smoke });
+      return result.ok ? [] : result.issues.map((issue) => `${issue.path} ${issue.message}`);
+    };
+    expect(
+      issues([{ command: 'demo', output: ['完成'] }, { command: ['node', '{lesson}/a.mjs'] }]),
+    ).toEqual([]);
+    expect(issues([{ command: 'demo' }], 4000)).toEqual([expect.stringContaining('不会自己结束')]);
+    expect(issues([{ command: 'demo', needsMockLlm: true }])).toEqual([
+      expect.stringContaining('不用再写'),
+    ]);
+    expect(issues([{ command: ['node', '{report}'] }])).toEqual([
+      expect.stringContaining('smoke.0.command.1 不认识的占位符「{report}」'),
+    ]);
+  });
+
   it('paths 不能是绝对路径或跑到仓库外', () => {
     const lesson = { ...baseLessonJson(), paths: { solution: '/etc', tests: '../outside' } };
     const result = validateLessonJson(lesson);

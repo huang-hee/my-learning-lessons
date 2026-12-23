@@ -2,15 +2,17 @@ export type Player = {
   durationMs: number;
   positionMs: number;
   speed: number;
+  /** 上一次结算位置时 performance.now() 的读数；null 表示没在播放 */
   anchorMs: number | null;
 };
 
-type PlayerAction =
+export type PlayerAction =
   | { type: 'seek'; positionMs: number }
   | { type: 'play' | 'pause' | 'tick'; nowMs: number }
-  | { type: 'speed'; speed: number; nowMs: number };
+  | { type: 'speed'; speed: number; nowMs: number }
+  | { type: 'grow'; durationMs: number };
 
-// #region advance
+// region advance
 function advance(player: Player, nowMs: number): Player {
   if (player.anchorMs === null) return player;
 
@@ -22,9 +24,9 @@ function advance(player: Player, nowMs: number): Player {
     anchorMs: positionMs === player.durationMs ? null : nowMs,
   };
 }
-// #endregion advance
+// endregion advance
 
-// #region player
+// region player
 export function updatePlayer(player: Player, action: PlayerAction): Player {
   switch (action.type) {
     case 'seek':
@@ -46,6 +48,12 @@ export function updatePlayer(player: Player, action: PlayerAction): Player {
       return { ...advance(player, action.nowMs), speed: action.speed };
     case 'tick':
       return advance(player, action.nowMs);
+    case 'grow': {
+      // 停在末尾就是在跟随，新事件到了一起往后走；停在别处的不动
+      const following = player.anchorMs === null && player.positionMs === player.durationMs;
+      const { durationMs } = action;
+      return { ...player, durationMs, positionMs: following ? durationMs : player.positionMs };
+    }
   }
 }
-// #endregion player
+// endregion player

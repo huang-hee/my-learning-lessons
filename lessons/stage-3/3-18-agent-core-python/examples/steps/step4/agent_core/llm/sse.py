@@ -4,6 +4,13 @@ from collections.abc import AsyncGenerator, AsyncIterable
 
 LINE_END = re.compile(r"\r\n|\r|\n")
 
+MAX_EVENT_BYTES = 1024 * 1024
+"""单个事件的上限：流没有总长度，不设上限的话，一条不换行的数据就能占满内存。"""
+
+
+class EventTooLargeError(Exception):
+    pass
+
 
 # region 读取 SSE
 async def read_sse_data(chunks: AsyncIterable[bytes]) -> AsyncGenerator[str, None]:
@@ -24,6 +31,8 @@ async def read_sse_data(chunks: AsyncIterable[bytes]) -> AsyncGenerator[str, Non
         lines, buffer = split_lines(buffer, stream_ended=False)
         for data in dispatch(lines, data_lines):
             yield data
+        # 还没结束的事件：已经攒下的 data 行，加上还没读到行尾的部分
+        check_size([*data_lines, buffer])
     lines, _ = split_lines(buffer + decoder.decode(b"", final=True), stream_ended=True)
     for data in dispatch(lines, data_lines):
         yield data
@@ -36,6 +45,7 @@ def dispatch(lines: list[str], data_lines: list[str]) -> list[str]:
         # 空行表示一条消息结束
         if line == "":
             if data_lines:
+                check_size(data_lines)
                 messages.append("\n".join(data_lines))
             data_lines.clear()
         elif line.startswith("data:"):
@@ -43,6 +53,11 @@ def dispatch(lines: list[str], data_lines: list[str]) -> list[str]:
             data_lines.append(value[1:] if value.startswith(" ") else value)
         # 其他字段（event、id、retry）和注释行在这里用不到，直接忽略
     return messages
+
+
+def check_size(parts: list[str]) -> None:
+    if sum(len(part.encode()) for part in parts) > MAX_EVENT_BYTES:
+        raise EventTooLargeError("模型的单个事件过大")
 
 
 def split_lines(buffer: str, *, stream_ended: bool) -> tuple[list[str], str]:

@@ -347,17 +347,14 @@ describe('模拟模型', () => {
     const address = blocker.address();
     const busy = typeof address === 'object' && address !== null ? address.port : 0;
 
-    // 一个最小的「仓库」：mock-llm 脚本只回应 /healthz
+    // 一个最小的「仓库」：模拟模型只回应 /healthz
     const repo = tempDir();
-    mkdirSync(join(repo, 'packages/mock-llm'), { recursive: true });
+    mkdirSync(join(repo, 'packages/mock-llm/src'), { recursive: true });
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ type: 'module' }));
     writeFileSync(
-      join(repo, 'mock.mjs'),
+      join(repo, 'packages/mock-llm/src/cli.ts'),
       "import { createServer } from 'node:http';\n" +
         "createServer((req, res) => res.end('ok')).listen(Number(process.env.MOCK_LLM_PORT), '127.0.0.1');\n",
-    );
-    writeFileSync(
-      join(repo, 'package.json'),
-      JSON.stringify({ name: 'fake', private: true, scripts: { 'mock-llm': 'node mock.mjs' } }),
     );
 
     const env: NodeJS.ProcessEnv = { ...process.env, MOCK_LLM_PORT: String(busy) };
@@ -379,8 +376,8 @@ describe('模拟模型', () => {
     const env: NodeJS.ProcessEnv = { ...process.env, MOCK_LLM_PORT: '0x' };
     delete env['LLM_BASE_URL'];
     const repo = tempDir();
-    mkdirSync(join(repo, 'packages/mock-llm'), { recursive: true });
-    writeFileSync(join(repo, 'package.json'), JSON.stringify({ scripts: { 'mock-llm': 'x' } }));
+    mkdirSync(join(repo, 'packages/mock-llm/src'), { recursive: true });
+    writeFileSync(join(repo, 'packages/mock-llm/src/cli.ts'), '');
     await expect(startMockLlm(repo, env)).rejects.toBeInstanceOf(CliError);
   });
 });

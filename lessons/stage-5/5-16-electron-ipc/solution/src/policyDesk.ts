@@ -1,21 +1,30 @@
+import { settle, type Failure, type Platform, type Result } from './platform.ts';
+
 export type PolicyDocument = { id: string; kbId: string; version: number; text: string };
+export type PolicyResult = { ok: true; document: PolicyDocument } | Failure;
 
-export type PolicyResult = { ok: true; document: PolicyDocument } | { ok: false; code: string };
+// #region catalog
+/** 业务知识都在这里：哪份制度、哪个版本、放在资料文件夹的什么位置 */
+const CATALOG = new Map([
+  ['expense-policy', { kbId: 'travel', version: 2, path: 'policies/expense-policy-v2.md' }],
+]);
+// #endregion catalog
 
-declare global {
-  interface Window {
-    policyDesk?: { readPolicy: (documentId: string) => Promise<PolicyResult> };
-  }
+// #region desk
+export function createPolicyDesk(platform: Platform, folderId: string) {
+  return {
+    async readPolicy(documentId: string): Promise<PolicyResult> {
+      const entry = CATALOG.get(documentId);
+      if (!entry) return { ok: false, code: 'UNKNOWN_DOCUMENT' };
+
+      const result = await settle(platform.readText(folderId, entry.path));
+      if (!result.ok) return result;
+      const { kbId, version } = entry;
+      return { ok: true, document: { id: documentId, kbId, version, text: result.text } };
+    },
+    saveNote(documentId: string, text: string): Promise<Result> {
+      return settle(platform.writeText(folderId, `notes/${documentId}.md`, text));
+    },
+  };
 }
-
-// #region client
-export async function readLocalPolicy(documentId: string): Promise<PolicyResult> {
-  try {
-    const desk = window.policyDesk;
-    if (!desk) return { ok: false, code: 'BRIDGE_MISSING' };
-    return await desk.readPolicy(documentId);
-  } catch {
-    return { ok: false, code: 'IPC_FAILED' };
-  }
-}
-// #endregion client
+// #endregion desk

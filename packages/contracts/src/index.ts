@@ -11,6 +11,7 @@ export type {
   Stage12AgentProjectPublishRequest,
   Stage12AgentProjectResponse,
   Stage12AgentProjectRollbackRequest,
+  Stage12AgentProjectSummary,
   Stage12AgentRelease,
   Stage12AgentSnapshot,
   Stage12AgentTool,
@@ -115,6 +116,8 @@ export interface Stage12RequestContext {
   traceparent?: string;
   runId?: string;
   idempotencyKey?: string;
+  /** 凭据的过期时间，Unix 秒，取自 JWT 的 exp。API Key 没有过期时间，不带这一项。 */
+  credentialExpiresAt?: number;
 }
 
 export interface Stage12Error {
@@ -141,8 +144,10 @@ export interface Stage12EventEnvelope<TData = unknown> {
   data: TData;
 }
 
+/** 租户、主体和幂等键三者确定一条记录，不同主体可以使用同一个键。 */
 export interface Stage12IdempotencyRequest {
   tenantId: string;
+  subjectId: string;
   idempotencyKey: string;
   requestHash: string;
 }

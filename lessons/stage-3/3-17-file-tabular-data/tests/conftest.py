@@ -5,6 +5,11 @@ from lesson_kit import import_target
 
 
 @pytest.fixture(scope="session")
+def models() -> ModuleType:
+    return import_target("models")
+
+
+@pytest.fixture(scope="session")
 def csv_input() -> ModuleType:
     return import_target("csv_input")
 

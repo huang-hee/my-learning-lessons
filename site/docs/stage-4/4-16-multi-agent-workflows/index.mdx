@@ -2,226 +2,831 @@
 lesson: '4.16'
 language: python
 goals:
-  - 说清哪些工作能同时进行，哪些必须等证据齐了再做
-  - 写出按请求类型选择调研来源的工作流，把请求和证据一起交给写作角色
-  - 判断写作结果是否保留了调研中的来源和原文
-  - 写出调研失败或调用方取消时会收尾的工作流
+  - 说清六种编排模式各自适合什么、什么时候停、多花了什么
+  - 判断一个任务该用一个 Agent 加工具，还是拆成几个角色
+  - 写出并行调研、单独写作的工作流，漏了来源、一路失败、中途取消都有明确的结果
+  - 写出能执行流程图的引擎，分支、汇合、等人确认和失败后重试都由数据描述
 prerequisites:
   - '3.9'
   - '4.4'
+  - '4.5'
   - '4.14'
 ---
 
 ## 为什么需要
 
-同事问「差旅报销需要哪些票据？」调研 Agent 最先读完手册，写作 Agent 随即给出稿件。等问答库的资料回来，才发现稿件漏掉了「电子行程单可上传原件」。如果问答库读取失败，写作也可能基于半份材料交付。
+同事问「差旅报销要注意什么」。你写了两个角色：调研的查员工手册和问答库，写作的挑出条目、排好顺序。第一版上线后出了三个问题。
 
-问题出在依赖。查手册和查问答库可以同时进行。写作需要等所需的资料都回来。调用方取消时，正在查资料或写稿件的任务还需要收尾。
+- 手册先查完，写作马上开始。等问答库的资料回来，稿件已经发出去了，里面没有「电子行程单可上传原件」。
+- 两份资料都查到了，写作的模型只挑了手册的条目。稿件看起来很完整，没有人发现少了一半。
+- 问答库连不上，页面报了错。后台查手册的任务还在跑，一直跑到结束。
 
-这节写一个调研与写作的工作流。4.17 会用框架实现这类依赖和分支，对比框架和手写调度的差别。
+三个问题都不在某个角色里面，在角色之间：谁等谁，交接的时候查什么，一个出事了另一个怎么办。这些由**工作流**（workflow）决定，它是调用这些角色的那段程序。
+
+从仓库根目录运行参考答案：
+
+```bash
+pnpm lesson demo 4.16
+```
+
+```text title="运行输出（demo.py，前四幕，节选）"
+第 1 幕　速览只查手册
+  - 提交报销时须附行程单。 [handbook]
+
+第 2 幕　对照稿漏掉了问答库
+  不交付：稿件漏掉了：faq
+
+第 3 幕　问答库读不出来
+  允许带缺口：False
+  问答库断线
+  问答库断线
+  手册调研结束
+  不交付：问答库读不出来
+  允许带缺口：True
+  问答库断线
+  问答库断线
+  手册调研结束
+  - 提交报销时须附行程单。 [handbook]
+  - 申请应在返程后十日内提交。 [handbook]
+  缺少的来源：faq
+
+第 4 幕　写作时，调用方取消
+  写作清理完了
+  调用方收到取消
+```
+
+第 2 幕的稿件漏了一路，没有交付，并且说出了漏的是哪一路。第 3 幕问答库读不出来，先再试一次。还是不行，就按请求里的设置，要么整体失败，要么带着缺口交付。第 4 幕取消之后，写作先清理完，调用方才收到取消。
+
+这节课先看有哪些编排的办法，再写这个工作流。最后把它写成一张图，由一个小引擎来执行。第 5 阶段的画布画出来的，就是这种图。
+
+<Note>后面的示例都在课程目录 `lessons/stage-4/4-16-multi-agent-workflows` 下运行，命令是 `uv run python examples/<文件名>.py`。它们只请求本机的模拟模型，或者完全不请求模型。</Note>
 
 ## 原理
 
-### 先决定查什么，再决定等什么
+### 先问要不要拆
 
-这次把任务分成两个角色。调研 Agent 从允许的资料源找证据，写作 Agent 从收到的证据里挑选原文、安排条目顺序。调用这两个角色的程序就是**工作流**。它决定查哪些来源、何时交接、失败时怎样结束。前面 4.4 的 Agent 循环把下一步交给模型选择。本节由 Python 控制外层顺序，每个角色内部仍可以用模型和工具完成自己的工作。
+一个 Agent 有一份系统提示、一份历史和一组工具，跑的是 4.4、4.5 写过的循环。**多 Agent** 就是有好几份这样的东西，由程序或模型决定什么时候用哪一份。
 
-**路由**就是根据输入选执行路线。这里用 `mode` 做决定，`brief`（速览）查手册，`compare`（对照）查手册和问答。这个字段可以来自 React 表单，由用户选定。若改成由模型分类，仍需先验证它返回的是允许的路线，再启动任务。
+查资料和写稿也可以不拆：给一个 Agent 三个工具，两个查资料，一个交稿。下面用同一个任务量一量两种写法。每次请求人为等 0.2 秒，代替真实模型的生成时间。
+
+```text title="运行输出（examples/single_vs_multi.py，秒数取决于机器）"
+每条原文是课文里的 1 倍长
+  单 Agent，一次要两份：请求 3 次，输入 3992 字符，0.6 秒
+    交付 3 条，来自 handbook、faq
+  单 Agent，一份一份要：请求 4 次，输入 5338 字符，0.8 秒
+    交付 3 条，来自 handbook、faq
+  分开做：请求 6 次，输入 3309 字符，0.8 秒
+    交付 3 条，来自 handbook、faq
+每条原文是课文里的 50 倍长
+  单 Agent，一次要两份：请求 3 次，输入 7422 字符，0.6 秒
+    交付 3 条，来自 handbook、faq
+  单 Agent，一份一份要：请求 4 次，输入 9944 字符，0.8 秒
+    交付 3 条，来自 handbook、faq
+  分开做：请求 6 次，输入 8454 字符，0.8 秒
+    交付 3 条，来自 handbook、faq
+问答库读不出来
+  单 Agent，一次要两份：请求 3 次，输入 4065 字符，0.6 秒
+    交付 2 条，来自 handbook
+  分开做：请求 6 次，输入 3071 字符，0.8 秒
+    报错：faq 没有查成
+```
+
+「字符」是每次请求发出去的消息和工具定义加起来有多长，算法和 4.5 的预留相同。模型按 token 收费，字符越多，token 越多。
+
+请求次数很清楚。拆开之后是 6 次，两个调研和一个写作各 2 次。一个 Agent 是 3 次或 4 次。
+
+字符要看原文有多长：
+
+- 原文很短时，拆开的最少。一个 Agent 的历史越来越长，每次请求都从头再发一遍，还一直带着三个工具的定义。一份一份地要，多一轮就多发一遍。拆开之后，每段历史都很短。
+- 原文变长 50 倍，拆开的反而比「一次要两份」多。原文是整份交接的：调研的第二次请求里有一遍，写作的两次请求里各有一遍，一共发了三遍。一个 Agent 一次要两份，只发两遍。
+
+所以拆开省不省，看交接的时候传了多少。调研先挑出有用的几条再交接，长原文就留在调研那边。整份交接的话，资料越长，拆开越贵。
+
+再看问答库读不出来的情况。故障在同一个查询函数里，两种写法发现问题的地方不同：
+
+- 一个 Agent 时，工具的错误写成一条结果交给模型，由模型决定怎么办。这里的模型拿着手册就交稿了，程序没有报错，用户不知道少了一路。
+- 拆开之后，调研角色交不出证据，程序就让整次任务失败，写作没有开始。这里的 6 次请求都是调研：手册 2 次，问答库先后试了两遍，4 次。
+
+第二种写法更稳，靠的是程序里的检查，和角色的个数无关。一个 Agent 也可以加上「两个来源都要查到」的检查。
+
+所以先用一个 Agent 加工具。遇到下面的情况再拆：
+
+| 遇到的情况 | 拆开能得到什么 |
+| --- | --- |
+| 查资料的原文很长，写作只需要其中几条 | 长历史留在调研那边，交接时只传挑出来的几条 |
+| 两件事的权限不同，比如一个能读内网，一个能发公告 | 每个角色只拿自己的工具，被提示词注入时能做的事更少 |
+| 几件事互不依赖，都很慢 | 同时做 |
+| 一份系统提示里塞了好几种工作，互相干扰 | 每个角色的提示短，能单独评测 |
+
+如果第二件事离不开第一件事的完整过程，拆开就会反复转述。这种任务不要拆。
+
+### 六种编排模式
+
+<Figure
+  name="stage-4/4-16-multi-agent-workflows/patterns"
+  alt="六个小图。顺序：调研、写作、核对依次进行。路由：按类型走速览或对照。并行：查手册和查问答同时进行，再合并。编排者与执行者：编排者派活给几个执行者，派几件由它定。评审循环：写作交稿件，评审回意见，合格或该停了就采用。交接控制权：前台把整段对话交给报销专员，专员直接答复用户。"
+  caption="图 1　前三种的步骤写在程序里，后三种由模型的输出决定下一步"
+/>
+
+| 模式 | 适合 | 什么时候停 | 多花了什么 |
+| --- | --- | --- | --- |
+| 顺序 | 后一步要用前一步的结果 | 最后一步做完，或者中间一步没通过检查 | 耗时是各步相加 |
+| 路由 | 输入能分成几类，每类做法不同 | 选中的那条路线做完 | 分错类，后面全错。让模型分类还要多请求一次 |
+| 并行 | 几件事互不依赖 | 全部做完，或者有一件失败 | 同时占用多份额度，更容易被限流 |
+| 编排者与执行者 | 事先不知道要拆成几件 | 编排者给出答复，或者派活的数量、轮数到上限 | 编排者至少请求两次，每个执行者各有一套提示 |
+| 评审循环 | 有明确的评分标准，并且改了真的会变好 | 合格、轮数用完、没有变好 | 每一轮至少两次请求 |
+| 交接控制权 | 换一个角色接着和用户说话 | 当前的角色直接答复用户 | 整段历史都要带过去，可能来回转 |
+
+用前端的话说，顺序是一串 `await`，并行是 `Promise.all`，路由是 `switch`。这三种的步骤在写程序的时候就定了，好测试，也好估费用。后三种把「做几次」「交给谁」留给模型，所以每一种都要有上限。
+
+本节的工作流用了前三种：按类型选路线，同时调研，再依次写作和核对。后三种各看一个例子。
+
+**编排者与执行者。** 派活是一个普通的工具，执行者就是前面的调研角色。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/orchestrator.py" region="lead"
+```
+
+```text title="运行输出（examples/orchestrator.py）"
+  到 handbook 查 差旅报销：['提交报销时须附行程单。', '申请应在返程后十日内提交。']
+  到 faq 查 差旅报销：['电子行程单可上传原件。']
+  到 handbook 查 酒店预订：['预订前须提交出差申请。']
+  到 handbook 查 签证：[]
+  到 faq 查 签证：最多派 4 件
+  答复：报销要行程单，电子的可以传原件；订酒店前先提交出差申请。签证没有查到规定。
+  请求模型 10 次，执行者 4 个
+```
+
+编排者一次派了 5 件，程序只收 4 件，第 5 件得到一条错误结果。4.5 的循环一次执行一个工具调用，所以 `delegate` 收的是一个列表，几件活在工具里面同时做。`AT_ONCE` 限制同时干活的人数，用的是 3.9 的 `Semaphore`。工具的说明里要写清楚：执行者看不到用户的原话，活要写得让它单独也看得懂。
+
+**评审循环。** 一个角色写，另一个角色按标准打分、提意见，再改。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/review_loop.py" region="improve"
+```
+
+```text title="运行输出（examples/review_loop.py）"
+难改
+  第 1 稿 20 分：请及时报销。
+  第 2 稿 60 分：返程后十日内报销。
+  第 3 稿 60 分：返程十日内，请大家务必尽快报销。
+  停下：没有变好，请求模型 9 次，采用：返程后十日内报销。
+好改
+  第 1 稿 60 分：返程后十日内报销。
+  第 2 稿 100 分：返程后十日内报销，附行程单。
+  停下：合格，请求模型 6 次，采用：返程后十日内报销，附行程单。
+```
+
+第一个主题到第 3 稿就停了，没有用满 4 轮，因为分数没有变高。采用的是第 2 稿：最后一稿不一定是最好的一稿，要把最好的留着。评分来自模型，同一份稿件两次打分可能不同。能用程序判断的标准就用程序判断，4.15 讲过怎样核对模型的打分。
+
+**交接控制权。** 前台判断该找谁，再把整段对话交给他，后面由他直接和用户说话。编排者派活之后还要自己汇总，交接之后前台就退出了。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/handoff.py" region="converse"
+```
+
+```text title="运行输出（examples/handoff.py）"
+开始时由 front 负责，结束时由 expense 负责
+  [0] user      报销有期限吗？
+  [1] assistant 调用 transfer_to_expense {} (call_mock_1_0)
+  [2] tool      call_mock_1_0 → {"now": "expense"}
+  [3] assistant 返程后十日内提交，附行程单。
+开始时由 expense 负责，结束时由 expense 负责
+  [4] user      要带什么？
+  [5] assistant 返程后十日内提交，附行程单。
+开始时由 expense 负责，结束时由 expense 负责
+  [6] user      签证呢？
+  [7] assistant 调用 transfer_to_front {} (call_mock_1_0)
+  [8] tool      call_mock_1_0 → {"now": "front"}
+  [9] assistant 调用 transfer_to_expense {} (call_mock_1_0)
+  [10] tool      call_mock_1_0 → {"now": "expense"}
+  [11] assistant 调用 transfer_to_front {} (call_mock_1_0)
+  [12] tool      call_mock_1_0 → {"error": {"code": "rejected", "message": "不能再转了，请直接回答，或者请用户…（共 67 字）
+  [13] assistant 签证我们都查不到，请联系行政部。
+请求模型 7 次
+```
+
+循环还是 4.5 的 `run_agent`。它的 `prepare` 参数在每次请求之前决定发哪些消息，这里用它换上当前这个人的系统提示。
+
+第二个问题没有再经过前台，因为 `converse` 返回了现在由谁负责，调用方要把它和历史一起存下来。第三个问题没人能答，两个角色来回推。`MAX_HANDOFFS` 到了之后，工具的结果变成「不能再转了」，模型只好直接答复。
+
+交接有一个容易漏的地方：历史里留着 `transfer_to_expense` 这样的调用。接手的角色如果没有这个工具，有些模型服务会拒绝请求。例子里三个角色用同一组转交工具，只换系统提示。
+
+### 两个真的 Agent，和两个替身
+
+工作流不关心角色里面怎么做，只约定两个异步函数的形状。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="contracts"
+```
+
+`Researcher` 收主题和来源，返回证据。`Writer` 收原请求和证据，返回挑好的条目。`Callable[[参数], 返回值]` 是函数类型，相当于 TypeScript 的 `(topic: string, source: Source) => Promise<EvidenceSet>`。
+
+课程目录里有两套实现。`agents.py` 是替身，直接查字典，不请求模型，判题和演示用它。`real_agents.py` 是两个真的 Agent。调研角色长这样：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/real_agents.py" region="researcher"
+```
+
+`run_role` 直接用 4.5 参考答案里的 `run_agent`，没有再写一遍循环。换掉的只有系统提示和工具：`definitions` 告诉模型有哪些工具，`RoleDesk` 负责执行。步数上限、费用上限、临时失败的重试都是现成的。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/roles.py" region="run-role"
+```
+
+看两处做法。
+
+- **证据从工具结果里取**。模型的最后一句话是「查完了。」，被丢掉了。让模型复述原文，它可能改字，后面就没法核对。
+- **写作只交编号**。写作角色看到的是 `[E1] handbook：提交报销时须附行程单。`，它调用 `submit_draft` 交回 `["E1", "E3"]`，程序再换成原文。编号不存在时，工具返回错误，模型可以改正。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/real_agents.py" region="writer"
+```
+
+```text title="运行输出（examples/two_agents.py）"
+三个角色各有各的历史，一共请求模型 6 次
+researcher
+  [1] user      差旅报销
+  [2] assistant 调用 search {"topic":"差旅报销"} (call_mock_1_0)
+  [3] tool      call_mock_1_0 → {"passages": ["提交报销时须附行程单。", "申请应在返程后十日内提交。"]}
+  [4] assistant 查完了。
+researcher
+  [1] user      差旅报销
+  [2] assistant 调用 search {"topic":"差旅报销"} (call_mock_1_0)
+  [3] tool      call_mock_1_0 → {"passages": ["电子行程单可上传原件。"]}
+  [4] assistant 查完了。
+writer
+  [1] user      主题：差旅报销 写法：对照 [E1] handbook：提交报销时须附行程单。 [E2] handbook：申请应在返程…（共 88 字）
+  [2] assistant 调用 submit_draft {"ids":["E1","E2","E3"]} (call_mock_1_0)
+  [3] tool      call_mock_1_0 → {"accepted": 3}
+  [4] assistant 交稿了。
+交付的稿件
+- 提交报销时须附行程单。 [handbook]
+- 申请应在返程后十日内提交。 [handbook]
+- 电子行程单可上传原件。 [faq]
+交给图执行器，停在 waiting_approval，等人确认
+```
+
+三段历史各是各的。写作角色的历史里没有 `search`，只有交给它的三条证据。从替身换成真的，`run_workflow` 一行都没有改。
+
+模拟模型不会自己思考，每次请求的最后附了一条剧本，告诉它该怎么回复。剧本不写进历史，也不计入字符数。换成真实模型时，去掉 `Studio.model_for` 里加剧本的那两行。
+
+### 交接的时候查两次
 
 <Figure
   name="stage-4/4-16-multi-agent-workflows/handoff"
-  alt="从上往下读。请求按 mode 分流：brief 调研手册；compare 同时调研手册和问答，两路都结束后按手册、问答合并。两条路线都把原请求与完整证据交给写作角色，返回前核对每条稿件的原文和来源。"
-  caption="图 1　速览只查手册，对照等两路调研都结束后再交接"
+  alt="从上往下。mode 是 brief 就查手册，是 compare 就同时查手册和问答，其他值得到 ValueError。对照的一路再试一次仍读不出来，就取消另一路并抛出调研的错误。接着看证据齐不齐，缺了一路得到 Rejected；齐了或允许缺口就交给写作。写完核对稿件，没通过得到 Rejected，通过就返回 Report。"
+  caption="图 2　写作的前后各有一道检查，每个出口都有明确的结果"
 />
 
-两项调研都只依赖用户的主题，可以并发。写作依赖调研的输出，得排在后面。像前端可以并发请求详情和评论，但要拿到详情里的用户 ID 才能去查用户资料。并发允许两项任务的等待重叠。同一个 Python 事件循环仍是在不同协程之间切换，参见 [3.9 的事件循环](../../stage-3/3-9-asyncio/)。
+写作之前查证据齐不齐，写作之后查稿件合不合格。稿件要过四关：
 
-<Command title="运行离线示例" command="pnpm lesson demo 4.16" />
+1. 去掉重复的条目。
+2. 至少有一条。
+3. 每条的来源和原文，都要一起出现在这次调研的结果里。只查来源名，挡不住「来源写着 handbook，内容是编的」。
+4. 每个来源至少有一条被采用。这一关解决开头的第二个问题。
 
-```text title="运行输出（第 2 幕节选）"
-调研开始：handbook
-调研开始：faq
-调研完成：faq
-调研完成：handbook
-写作收到：handbook、handbook、faq
+没通过就抛 `Rejected`，它的 `missing` 写明缺了哪几路。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="outcome"
 ```
 
-两个「开始」都出现在第一个「完成」之前。例子用 `asyncio.Event` 发信号，每项调研先发出自己的开始信号，再等对方发信号。串行写法会卡在第一次等待。这样就能用事件顺序验证并发，无需比较耗时。先完成的是哪路可以变，交接顺序固定为手册在前、问答在后。
+页面可以据此显示「问答库的内容没有写进去」，而不是一句「生成失败」。
 
-```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/demo.py" region="signals"
+这样核对得出来，是因为写作只挑选、不改写。让模型自由改写时，要换成 4.14 的引用检查。核对也只能说明稿件和这次查到的资料一致，说明不了资料本身没有过期。
+
+### 一路失败，另一路怎么办
+
+前端同时发几个请求，常用 `Promise.all`。Python 里对应的是 `asyncio.gather`，它有同样的问题：一个失败了，其他的不会停。
+
+```text title="运行输出（examples/gather_leak.py）"
+gather
+  收到错误：问答库读不出来
+    手册还在查，查完了
+    手册的连接关掉了
+TaskGroup
+    手册的连接关掉了
+  收到错误：问答库读不出来
 ```
 
-### 把带来源的证据传给写作
+用 `gather` 时，调用方已经收到错误，手册还在查。对只读的查询来说是白花钱，对写入来说就是出了错还在继续写。
 
-如果调研只传过去一句「十日内报销」，写作加上「工作日」之后就很难核对。这里把原请求和 `Evidence(source, text)` 元组一起传给写作角色。**交接**就是上一步把下一步所需的数据按明确的结构交过去。`source` 是来源，`text` 是原文。用元组和冻结的数据类保存证据，写作可以选择条目，原有条目仍能用于核对。
+`asyncio.TaskGroup` 是 3.9 讲过的任务组。组里有一个任务抛出异常，它就取消其他任务，等它们都清理完，再把异常交给调用方。交出来的是**异常组**，因为可能同时有好几个任务失败。`except* OSError` 从组里挑出 `OSError` 来处理，星号是语法的一部分。
 
-两个角色都由离线函数代演。调研按主题和来源从虚构语料取文本，写作按模式选条目。它们可以换成返回同样结构的模型适配器。本课的查询和选择在本机执行。
+每一路自己还要有超时和重试。规则和 4.5 一样：
 
-```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/agents.py" region="offline-agents"
+- 只读的调研超时或断线，再试一次。
+- 写作不重试。这里的写作没有副作用，重试也不会出错，但它最贵。让调用方决定要不要再花一次钱。
+- 会改变外部状态的步骤，没收到回应时不能重试。后面的图里会遇到。
+
+`async with asyncio.timeout(10):` 限制这一段代码最多跑 10 秒，到点抛 `TimeoutError`。JavaScript 里接近的写法是 `AbortSignal.timeout(10_000)`，区别是 Python 会真的取消块里正在等的协程，不需要把信号一层层传下去。
+
+重试也用完了，还有两种处理办法：
+
+| | 整体失败 | 带缺口交付 |
+| --- | --- | --- |
+| 做法 | 取消另一路，报告原因 | 用查到的写稿，在 `Report.missing` 里写明缺了什么 |
+| 适合 | 缺一路就会得出错误结论，比如核对合同条款 | 少一路仍然有用，比如汇总几个新闻源 |
+| 代价 | 已经查到的白查了 | 页面必须把缺口显示出来，否则就回到了开头的第二个问题 |
+
+这是业务上的选择，所以由请求里的 `allow_gaps` 决定，默认不允许。取消不受它影响：用户点了停止，就不能再当成「有一路没查到」继续往下写。
+
+### 状态传给下一步，不要放在公共的地方
+
+另一种写法是准备一个公共的字典，谁有结果谁往里写，后面的角色自己去读。React 里两个 `useEffect` 各自 `setState({ ...state, notes })` 会互相覆盖，这里是同一个问题。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/shared_state.py" region="shared"
 ```
 
-第 3 幕的写作知道来源叫 `handbook`，却写了一条该来源没有的「三十日内可补交」。工作流核对的是来源和原文这一对。两者一起出现在本次调研中，才可以交付。
-
-```text title="运行输出（第 3 幕）"
-第 3 幕｜有来源名称也可能伪造证据
-拒绝交付：写作结果必须使用本次调研中的原文和来源
+```text title="运行输出（examples/shared_state.py）"
+都写 state['notes']：['附行程单']
+各自返回再合并：    ['附行程单', '电子件可传原件']
 ```
 
-这种直接选择原文的做法叫抽取式写作。精确匹配能查出伪造来源或改动原文字句。判断原文是否过期、有没有漏掉重要规定、两条证据是否矛盾，还需要进一步核查。开放式写作还要评估改写是否忠于证据，见 4.14 的引用与拒答和 4.15 的评测。
+两路都先读到了空列表，后写的盖掉了先写的。用返回值交接，合并只在一个地方做，就不会丢。并且只看函数的参数，就知道写作用了哪些数据。
 
-### 失败和取消都要等清理完成
+公共状态也有它的用处：角色很多，每个只改一小块，逐个传参很啰嗦。这时要规定每个字段怎样合并。4.17 的框架用的就是这种办法。
 
-对照稿需要两路资料。任一路读取失败就停止写作，并取消同组仍在运行的调研。若两路正常结束但有一路没查到证据，也跳过写作并报出缺失。普通的 `asyncio.gather` 会把异常交给调用方，但其他调研会继续运行。改用 `TaskGroup` 后，组内普通异常会触发其他任务取消，等清理结束，再通过 `ExceptionGroup` 报告失败。回顾 [3.9 的结构化并发](../../stage-3/3-9-asyncio/)。
+### 把流程写成数据
 
-```text title="运行输出（第 4 幕）"
-第 4 幕｜问答调研失败，工作流取消手册调研
-问答失败
-手册调研已清理
-调用方收到调研错误：问答资料暂不可读
+`run_workflow` 把流程写死在 Python 里。产品经理要在写作之后加一步「等人确认」，就得改代码、重新部署。第 5 阶段的画布让用户自己拖出流程，服务端收到的是一份 JSON。所以服务端需要一种**用数据表示的流程**，和能执行它的程序。
+
+<Figure
+  name="stage-4/4-16-multi-agent-workflows/graph-model"
+  alt="ask 的 request 分别连到 handbook、route 和 write。route 的 case:compare 连到 faq。handbook 和 faq 的 evidence 都连到 write。write 的 draft 连到 review，review 的 approved 连到 publish。这次运行选了速览：ask、handbook、route、write 是 completed，faq 是 skipped，review 是 waiting_approval，publish 是 pending。没有数据的线是虚线。"
+  caption="图 3　实线上有数据，虚线没有。faq 所在的分支没有走到，write 只收到手册的证据"
+/>
+
+数据分四份，都在 `graph.py`：定义、登记表、运行、事件。画布保存定义，执行器读定义、写运行和事件。
+
+**定义**描述流程长什么样。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/graph.py" region="definition"
 ```
 
-调研期间取消会传到任务组，写作期间取消会传到正在等待的写作协程。角色要在 `finally` 里关闭自己打开的资源，并让 `CancelledError` 继续向外传播。本课用 Python 任务取消模拟调用方。接入 HTTP 后，还需要让请求断开事件触发工作流取消。
+`TypedDict` 只给字典标注字段的类型，运行时仍是普通字典，相当于 TypeScript 的 `interface`。有三点要说清：
 
-```text title="运行输出（第 5 幕）"
-第 5 幕｜调用方在写作时取消整个工作流
-写作开始，等待结果
-调用方请求取消
-写作已清理
-调用方收到取消
+- `position` 是节点在画布上的位置，执行器不读它。它是必填的，要原样存着，画布靠它摆放节点。
+- 文件里没有端口。一种节点有哪些端口，由 `kind` 和 `params` 决定，记在下面的登记表里。文件里再写一份，两份会对不上。
+- 连线上没有条件。条件由分支节点表达：每个分支是它的一个输出端口。没有选中的端口没有数据，那条线就断了。
+
+`Graph.version` 是文件格式的版本。`Workflow.version` 是第几次发布，改了图就加 1，旧的留着。发布时会把图复制一份，再记下摘要。之后改画布上的那份，不影响已经发布的。
+
+**登记表**说明每一种节点有哪些端口、怎么执行。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/graph.py" region="node-type"
 ```
+
+`many=True` 的端口能接多条线，收到的是一个列表，次序和定义里的连线一致。这就是**合并规则**：两路证据连到 `write` 的同一个端口，手册在前，问答在后，和谁先查完无关。
+
+「写入」和「不重试」是两回事。`effect="write"` 说的是会改变外面的东西，没收到回应时不能自己再做一次。`attempts=1` 说的是只做一次。写作节点只读不写，重做没有害处，但它最贵，所以登记成 `attempts=1`，超时就交给人决定。
+
+`params` 只列出哪些参数必须有。参数的内容对不对，由 `check` 看，返回一句话说明哪里不对。下面的 `branch` 就用它查 `field` 和 `cases`。
+
+### 画布和执行器各登记一份
+
+文件格式两边共用，就是上面的 `Graph`。节点种类要在两边各登记一份：画布要知道怎么画、参数怎么填，执行器要知道怎么做。只在一边登记的种类，另一边读到了也用不了。
+
+`branch` 是两边共用的种类，规格如下，两份登记都要照它写：
+
+| `branch` | 规定 |
+| --- | --- |
+| 输入端口 | `value`，必接，只能接一条线。收到的是一个字典 |
+| 参数 `field` | 必填，不能空着。看字典里的哪个字段 |
+| 参数 `cases` | 必填，至少一项。`[{ id, label }]`，每项两个都要有。`id` 是文字，不能空着，不能重复。`label` 只给人看 |
+| 输出端口 | 每个分支一个，编号是 `case:<id>` |
+| 选哪个出口 | `value[field]` 是字符串，并且和某个 `id` 完全相同，就走那个出口，收到的字典原样送出去 |
+| 一个都对不上 | 节点失败，错误码 `no_such_case`，不会悄悄跳过后面的节点 |
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/nodes.py" region="choose"
+```
+
+课程目录里的 `shared.json` 是按这份规格写的样例文件，只有两个 `branch`，可以拿来核对任何一边的登记。交给 `check_graph`，只会得到一条：第一个节点的 `value` 没有接线。给它接上一个起点就能运行。
+
+### 不合格的图不能运行
+
+画布和服务端查的宽严不同。画布（[5.9](/stage-5/5-9-custom-nodes-edges/)）允许把没画完的图存下来，端口没接线、参数空着都只是提醒，不然用户画到一半就没法保存。这里是运行前的检查，坏图一律拒绝。画布上查过的也要再查一遍，因为请求可以绕过画布。
+
+`check_graph` 先查字段齐不齐、类型对不对：编号不能是空白，坐标要是有限的数。Python 的 `json.loads` 会收下 `NaN` 和 `Infinity`，浏览器的 `JSON.parse` 不会，存进去画布就打不开了。再查这些：不认识的种类、空着或者写错的参数、不存在的端口、没有接线的必接端口、重复的编号和连线、环。
+
+图里不允许有环，因为有环就排不出先后。评审循环这种要重复的流程，放进一个节点里面，循环的次数由节点自己限制。允许环的框架要另外记住每个节点执行到第几次，4.17 会看到。
+
+发布时用 `release`，查不过就报错。`run_graph` 开始之前还会再查一次，并且核对摘要，没查过的、发布之后又改过的图都混不进来。
+
+有些问题在图上看不出来，要等执行了才知道。引擎见到下面的情况，都会让运行失败，不会当成做完了：
+
+- 节点送出的端口和登记的不同，或者分支没有恰好走一个出口。放过它，下游收不到数据会一路跳过，运行显示「完成」，其实什么都没做。
+- 所有节点都停了，还有节点没有轮到。
+- 引擎自己出错，或者有事件没存下来。状态不能一直停在 `running`，页面会永远等下去。
+
+### 运行记录走到了哪里
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/graph.py" region="node-run"
+```
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/graph.py" region="run"
+```
+
+运行要记下绑定的是哪一版定义。用户点了运行，中途有人发布了新版，这次运行仍按旧版做完。不然已经完成的节点可能在新版里根本不存在。
+
+状态有这样几条规则：
+
+- 节点没有轮到是 `pending`。所在的分支没有走到是 `skipped`，表示这次不需要做。
+- 有节点失败，它的下游仍是 `pending`，因为重试时还要做。运行结束以后，画布可以把它们显示成「被挡住」。这由前端从连线推出来，不写进状态。
+- 只要有节点在等确认，运行就是 `waiting_approval`。
+- 运行的 `completed`、`failed`、`cancelled` 是终态，进入之后不再改变。
+
+`run_workflow` 可以带缺口交付，这张图不行：一路失败，整次运行就失败。要允许缺口，就让 `research` 查不到时送出一份空的证据，不要抛错。
+
+### 状态变了，就发一个事件
+
+执行一次可能要几分钟，页面要能看到进度。引擎每改一次状态，就发一个事件。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/graph.py" region="event"
+```
+
+`publish` 是唯一改状态的地方。它先用 `apply` 按事件改好状态，再把事件交出去。交出去时报错，就把状态改回来。`apply` 就是一个 reducer：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/graph.py" region="apply"
+```
+
+所以有一条约定始终成立：**从第 1 个事件开始依次 `apply`，得到的 `Run` 和引擎手里的逐个字段相等。** 页面用同样的规则写一个 reducer，画出来的就和服务端一致。
+
+```text title="运行输出（examples/replay.py）"
+同意：16 个事件，最后是 run.completed，回放一致
+拒绝：15 个事件，最后是 run.completed，回放一致
+发布失败：16 个事件，最后是 run.failed，回放一致
+重试：10 个事件，最后是 run.completed，回放一致
+等确认时取消：14 个事件，最后是 run.cancelled，回放一致
+调研时取消：10 个事件，最后是 run.cancelled，回放一致
+调研时重启：10 个事件，最后是 run.failed，回放一致
+存事件时出错：4 个事件，最后是 run.failed，回放一致
+两处确认，决定了一处，运行是 waiting_approval：6 个事件，最后是 node.approval_resolved，回放一致
+两处都决定了：8 个事件，最后是 run.completed，回放一致
+```
+
+最后几行是容易漏的地方：取消、重启、存事件出错，都要给正在执行的节点一个交代，不然页面上的它会一直转。
+
+| `type` | `data` |
+| --- | --- |
+| `run.started` | `workflow_id`、`workflow_version`、`input`、`created_at`、`root_id`、`retry_of` |
+| `node.started` | `node_id`、`inputs`、`attempt` |
+| `node.retrying` | `node_id`、`error`。后面紧跟着下一次 `node.started` |
+| `node.completed` | `node_id`、`outputs`。沿用上一次结果的，另有 `inputs` 和 `reused: true` |
+| `node.failed` | `node_id`、`error` |
+| `node.skipped` | `node_id`。沿用的另有 `reused: true` |
+| `node.cancelled` | `node_id` |
+| `node.approval_required` | `node_id`、`inputs` |
+| `node.approval_resolved` | `node_id`、`decision`、`outputs`。`decision` 是 `approve` 或 `reject` |
+| `run.completed` | `output` |
+| `run.failed` | `error` |
+| `run.cancelled` | 空 |
+
+`error` 都是 `{code, message}`。终态的事件恰好有一个，并且是最后一个，页面收到它就可以关掉连接。
+
+`report.json` 是本节的流程，7 个节点、8 条线。把它交给参考答案里的引擎：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/show_graph.py" region="play"
+```
+
+```text title="运行输出（examples/show_graph.py，速览，节选）"
+定义的问题： 没有
+
+brief
+   1 run.started 
+   2 node.started ask
+   3 node.completed ask 输出端口 request
+   4 node.started handbook
+   5 node.started route
+   6 node.completed handbook 输出端口 evidence
+   7 node.completed route 输出端口 case:brief
+   8 node.skipped faq
+   9 node.started write
+  10 node.completed write 输出端口 draft
+  11 node.approval_required review
+  停在 waiting_approval，公告 0 条
+  12 node.approval_resolved review
+  13 node.skipped publish
+  14 run.completed 
+  completed，公告 0 条，输出 {}
+```
+
+`route` 只从 `case:brief` 送出数据，`faq` 就跳过了。`write` 的两条证据线里有一条断了，另一条有数据，照常执行。`review` 没有同意，`publish` 也跳过，整次运行仍是正常完成。
+
+### 页面怎么接，服务端怎么存
+
+页面打开时，先取一份 `Run` 的快照，再接 `last_seq` 之后的事件。断线重连也一样，拿着最后收到的序号来补。
+
+服务端在 `emit` 里做两件事：把事件和 `Run` 放进**同一个事务**存下来，提交之后再推给页面。只存 `Run`，推送丢了就补不回来。先推再存，页面显示完成了，刷新之后又变回执行中。
+
+`Emit` 是同步函数，引擎调用它时没法等待。这影响怎么存：
+
+- 用同步的数据库驱动，在 `emit` 里存完再返回。最简单，代价是存的那几毫秒，整个事件循环都停着。
+- 用异步的驱动，在 `emit` 里不能写 `await`，只能先放进 `asyncio.Queue`，由另一个任务按次序存。这样引擎会跑在存储前面：公告已经发出去了，`node.started` 还没有存下来，进程这时没了，重启后看不出它发过。
+- 又要异步驱动，又有写入的节点，就把 `Emit` 和 `publish` 改成异步函数，存完了再往下走。
+
+**存不下来怎么办。** 事件没存下来，内存里的 `Run` 会退回去，始终和库里最后存好的一样。接下来看是谁报的错：
+
+- `decide`、`cancel`、`recover` 报错：等数据库恢复，原样再调用一次。
+- `run_graph` 里有一个事件存不下来：它停止往下做，把已经做完的节点补上，记为 `failed`。连这些也存不下来，就抛 `NotSaved`，这时库里还停在 `running`。等数据库恢复，调用一次 `recover`，再决定要不要重试。
+
+两个请求可能同时改一次运行，比如一个点了同意，一个点了取消。给事件表的 `(run_id, seq)` 加唯一约束，后到的那个存不进去。它要丢掉手里的 `Run`，从库里重新读一份再判断。连接在提交之后才断开时，再存一次也会撞上这个约束，同样重新读一份。
+
+事件的外壳 `{seq, run_id, type, at, data}` 和 3.18 的 Agent 服务相同，里面有几处不同：
+
+| | Agent 服务的运行 | 工作流的运行 |
+| --- | --- | --- |
+| `output` | 字符串，就是最后的回复 | 字典。没有下游的节点可能有好几个，按节点、再按端口装 |
+| `input` | 字符串 | 字典，按起点的端口装 |
+| `run.started` 的 `data` | 空 | 带着定义的编号和版本，只看事件也知道跑的是什么 |
+| 确认之后的内容 | `approval_resolved` 的 `arguments` | `node.approval_resolved` 的 `outputs`，按端口装 |
+| 错误码 | `internal_error`、`server_restarted` 等 | 沿用这两个。工作流新增 `uncertain_write`、`unavailable`、`no_such_case`，节点还可以有自己的，比如 `no_evidence` |
+| 等确认时服务重启 | 记为失败 | 保留。要接着做的东西都在 `Run` 里，没有正在执行的协程，重启不影响它 |
+
+前端 5.5 写的投影只认识 `run.*` 和 Agent 的事件，遇到 `node.*` 只会推进序号，工作流要另写一个。第 12 阶段 `packages/contracts` 里的事件是另一种外形，字段叫 `eventId`、`eventType`、`occurredAt`，接大型实战时要写一层转换。
+
+### 停下之后接着做
+
+一次运行会因为四种原因停下：等人确认、节点失败、用户取消、进程没了。接着做需要的东西都在 `Run` 里，它能整个写成一段 JSON。函数、数据库连接、正在等的任务都不在里面，也存不下来。恢复靠的是「看状态，再决定做什么」。
+
+**等人确认**最简单。运行停在 `waiting_approval`，这时没有节点在执行。人做了决定，`decide` 把内容放到 `approved` 或 `rejected` 端口，再调用一次 `run_graph` 就能往下走。从停下到决定可以隔好几天，中间重启多少次都没有关系。
+
+- 同一个决定提交两次，第二次直接返回，不报错。换一个决定会报错。
+- 两处同时在等时，逐个调用 `decide`。全部决定之后运行才回到 `running`，这时再调用 `run_graph`。提前调用也没有害处，只是不往下走。
+
+**取消**分两种。节点正在执行时，取消跑 `run_graph` 的那个 `asyncio` 任务，任务组会把取消传给每个节点。在排队或者等确认时没有任务可取消，调用 `cancel(run, emit)`，等确认的节点一起改成 `cancelled`。任务刚创建、一行还没跑就被取消时，运行不会有变化，也要再调用一次 `cancel`。
+
+**失败和取消都是终态**，不能改回去。重试是新的一次运行，把已经完成的节点带过去。
+
+<Figure
+  name="stage-4/4-16-multi-agent-workflows/retry-run"
+  alt="左列是 run_1，状态 failed；右列是 run_2，retry_of 是 run_1。handbook 在两列都是 completed，带过去不重做。faq 从 failed 变成 pending，从头再做。write 和 publish 都还是 pending，还没轮到。"
+  caption="图 4　run_1 留着当记录，run_2 只补没有做完的节点"
+/>
+
+重试出来的运行还可以再重试。它们的 `root_id` 都是最早那次运行的编号，连成一条链。旧的那几次页面上还看得到，有人在旧的上面再点一次重试，公告就可能发两条。这里有两道防线：
+
+- **同一条链上，只有最后一次运行可以重试。** 链上有一次还在执行、在等确认、已经做完，都不能重试。最后一次里有结果不明的写入，要先由人核对。后一次已经带着前面做完的节点，所以从最后一次重试不会少什么。`retry` 要求把链上其他的运行全部传进来，由它检查。两个请求可能同时到，数据库里还要给 `retry_of` 加唯一约束。
+- 写入的节点会收到一个**幂等键**，由最早那次运行的编号 `root_id` 加上节点编号组成。重试多少次都是同一个键，对方认得出是同一件事。对方不支持幂等键，这道防线就没有了。
+
+**进程没了**要多想一步：重启时某个节点停在 `running`，它到底做完了没有？只读的重做就行。写入的不知道，和 4.5 的 `uncertain_write` 是同一回事。
+
+`examples/crash.py` 在公告正要发出去的时候结束进程，再用第二个进程恢复。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/crash.py" region="after"
+```
+
+```text title="运行输出（examples/crash.py）"
+第一个进程
+  停在 waiting_approval，等人点同意
+  公告正要发出去，进程没了
+第二个进程
+  存下来的 running，publish 是 running
+  恢复之后 failed，publish 的错误是 {'code': 'uncertain_write', 'message': '发出去了，不知道做成了没有'}
+  直接重试：publish 不知道做成了没有，先人工核对
+  核对之后重试：completed，输出 {'publish': {'receipt': '公告板上查到了'}}
+  重试的是同一版定义：True
+```
+
+直接重试被拒绝了。有人去公告板看过，确认已经发出去，把结果写进 `checked` 交给 `retry`，新的运行就不会再发。人也会填错，所以同时传入 `workflow` 和 `types`，`retry` 会核对端口和登记的一样不一样。端口错了却放过去，下游收不到数据，会一路跳过，最后显示完成。看过之后确认没有发出去，就给 `None`，会重做。
 
 ## 动手写
 
-在仓库根目录启动练习。起始文件 `workspace/4.16/workflow.py` 有类型和两个占位函数，初始判题满足 0 条。
+从仓库根目录复制起始代码：
 
 <Command title="复制起始代码" command="pnpm lesson start 4.16" />
 
-```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/starter/workflow.py" region="contracts"
+`workspace/4.16` 里有三个文件。`workflow.py` 写前两步，`engine.py` 写后两步，`graph.py` 是上面讲的数据模型，已经写好，不用改。
+
+### 第 1 步　选路线，交接一次
+
+在 `workflow.py` 替换 `collect_evidence` 和 `run_workflow`。`match` 是 Python 的多路分支，和 `switch` 的区别是不会接着执行下一个 `case`，不用写 `break`。`case _` 是其他所有情况。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step1/workflow.py" region="collect"
 ```
 
-`Researcher` 和 `Writer` 描述工作流接收的两个异步函数。调研接收主题和来源，写作接收完整请求和证据。给工作流传函数，判题、演示和真实调用就可以各给一套实现。
-
-### 第 1 步　跑通速览调研与写作
-
-在 `workflow.py` 替换 `collect_evidence` 和 `run_workflow`。先让 `brief` 根据主题查一次手册，再把原请求和返回的证据交给写作角色，返回写作选择的条目。对照分支暂时给空证据，下一步再接上。
-
-```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step1/workflow.py" region="brief"
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step1/workflow.py" region="run-workflow"
 ```
 
-运行 `pnpm lesson test 4.16`，8 条中应满足 2 条。速览路线和它的写作交接已经跑通。
+类型标注说 `mode` 只有两种值，运行时没有人检查。请求从 HTTP 进来，或者路线由模型来选，都可能出现第三种值。这时要报错。默认走速览的话，用户要的是对照，拿到的是速览，还以为问答库里没有内容。
 
-### 第 2 步　同时查手册和问答
+运行 `pnpm lesson test 4.16`，10 条中满足 1 条。
 
-在 `workflow.py` 文件顶部、`from collections.abc import Callable, Coroutine` 之前加上这一行。
+### 第 2 步　同时调研，核对稿件
 
-```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step2/workflow.py" lines="4"
+先写 `look_up`，它负责一路资料的超时和重试。
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="look-up"
 ```
 
-替换 `collect_evidence`。对照路线里的两个协程都交给 `asyncio.gather`，一起等待。它按参数顺序返回结果，因此 `handbook + faq` 和实际完成顺序无关。`run_workflow` 本来就要等到 `collect_evidence` 返回才开始写作。
+`TimeoutError` 和 `ConnectionError` 都是 `OSError` 的子类，一个 `except` 就够了。`KeyError`、`TypeError` 是代码写错了，再试一次也一样，让它抛出去。
 
-```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step2/workflow.py" region="parallel"
+再替换 `collect_evidence`：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="collect"
 ```
 
-运行 `pnpm lesson test 4.16`，应满足 6 条。成功路径和调用方主动取消已经可测。此时任一路读资料失败，另一项调研仍会继续，写作结果也尚未核对。
+`one` 决定一路失败时要不要当成缺口。它写在任务里面，因为一旦异常离开任务，任务组就会取消另一路。它只接住 `OSError`，`CancelledError` 不是 `OSError`，会继续往外传。
 
-### 第 3 步　收掉失败的任务，核对交付内容
+离开 `async with` 之后，两个任务都有结果了，按 `sources` 的次序合并。
 
-继续替换 `collect_evidence`，把对照路线放进 `asyncio.TaskGroup`。先启动两个任务，再在退出任务组时等它们结束。组内任务抛出普通异常时，工作流在退出任务组时抛出错误，后续的 `.result()` 和写作都不会执行。取得两路结果后，先确保每一路都有证据，再合并。
+写到这里可以先判一次，满足 4 条。
 
-```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="fail-together"
+稿件回来之后要核对，写在 `check_draft` 里：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="check-draft"
 ```
 
-替换 `run_workflow`。速览没找到证据时也抛出 `ValueError`，跳过写作。有稿件之后，要求至少一条，且每条都能在本次证据中找到相同的来源和原文。交付时使用写作返回的顺序。
+`dict.fromkeys` 用条目当键建一个字典，重复的键只留一个，次序不变。`set` 也能去重，但次序会乱。`Evidence` 能当键，是因为它声明了 `frozen=True`。
 
-```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="grounded-handoff"
+`covered` 和**这次查到的证据**比，不和两个固定的来源名比。允许缺口时，问答库本来就没有证据，稿件里没有它是正常的。
+
+最后替换 `run_workflow`，给写作加上超时，交付之前核对：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/workflow.py" region="run-workflow"
 ```
 
-运行 `pnpm lesson test 4.16`，应满足 8 条。再运行 `pnpm lesson demo 4.16 --mine`，观察开始、结束、拒绝伪造稿件和取消的输出。
+运行 `pnpm lesson test 4.16`，满足 6 条。
+
+### 第 3 步　按先后执行一张图
+
+打开 `engine.py`，要写的是 `read_inputs` 和 `advance` 两个函数，其他的已经写好：
+
+- `execute_node` 执行一个节点，超时、重试、写入不重试都在里面。
+- `finish` 看运行停在哪里：失败、等确认，还是完成。
+- `run_graph` 是入口。它检查定义，调用 `advance` 和 `finish`。中间被取消或者出了错，也由它收尾，保证有一个终态事件。
+
+先判断一个节点能不能开始：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/engine.py" region="read-inputs"
+```
+
+- 没有输入端口的是起点，收到运行的输入。
+- 还有上游没结束，返回 `"wait"`。
+- 某个端口接了线，却一份数据都没有，说明这条分支没有走到，返回 `"skip"`。
+- 否则收集数据。`many` 的端口给列表，其他的给一个值。
+
+再写一个最简单的 `advance`，一次只执行一个节点，先不管要等人确认的：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/examples/steps/step3/engine.py" region="advance"
+```
+
+状态都由 `publish` 来改，不要自己写 `state.status = …`，否则页面不知道。`moved` 表示这一遍有节点有了结论。节点在定义里的次序和执行的先后无关，下游可能排在前面，所以要从头再看，直到一整遍都没有变化。
+
+运行 `pnpm lesson test 4.16`，满足 7 条。
+
+### 第 4 步　并行、确认、取消
+
+替换 `advance`，让能开始的节点都同时开始：
+
+```python file="../../../../lessons/stage-4/4-16-multi-agent-workflows/solution/engine.py" region="advance"
+```
+
+`start_ready` 从头到尾看一遍，把能开始的都放进任务组。每个节点做完再看一遍，新的节点就这样一个个被放进去。任务组允许组里的任务再往组里加任务，所以不用自己数还剩几个。
+
+有四个地方容易写错：
+
+- `node.started` 要在创建任务之前发，它会把状态改成 `running`。`create_task` 不会马上执行，等任务自己去发，这中间再看一遍就会把它启动两次。
+- 跳过一个节点之后要从头再看，理由和上一步相同。
+- 有节点失败，就不再启动新的。已经在执行的让它做完，结果留给重试用。
+- 等人确认的节点先记在 `asking` 里，等其他节点都做完，由 `finish` 一起问。不然用户在确认的时候，后台还在动。
+
+取消不用另外写。任务组收到取消，会先停掉组里的每个节点，等它们清理完，再把 `CancelledError` 交给 `run_graph`。
+
+运行 `pnpm lesson test 4.16`，满足 10 条。再用自己的代码运行演示：
+
+```bash
+pnpm lesson demo 4.16 --mine
+```
+
+第 5 幕里问答库先是读不出来，修好之后重试，`handbook` 沿用上一次的结果，没有再执行。
+
+```text title="运行输出（demo.py，第 5 幕，节选）"
+第 5 幕　同一个流程，写成图再跑
+  run.started 
+  node.started ask
+  node.completed ask
+  node.started handbook
+  node.started route
+  node.completed route
+  node.started faq
+  问答库断线
+  node.retrying faq：问答库读不出来
+  node.started faq
+  问答库断线
+  node.failed faq：问答库读不出来
+  手册调研结束
+  node.completed handbook
+  run.failed ：问答库读不出来
+  —— 问答库修好了，重试 ——
+  run.started 
+  node.completed ask（沿用）
+  node.completed handbook（沿用）
+  node.completed route（沿用）
+  node.started faq
+  node.completed faq
+  node.started write
+  node.completed write
+  node.approval_required review
+  node.approval_resolved review
+  node.started publish
+  node.completed publish
+  run.completed 
+```
 
 ## 常见错误
 
-<Callout type="warning" title="第二个来源迟迟没有开始">
-  先等待手册完成再启动问答，会让第一个任务挡住第二个。把两个任务都安排好，再等它们结束。
+<Callout type="warning" title="对照稿里只有手册，问答库查到的内容不见了">
+  核对只查了「稿件里的每条都来自证据」，没有查「每个来源都被用到」。反过来再查一次，把漏掉的来源写进异常。
 </Callout>
 
-<Callout type="warning" title="问答先完成时，稿件只拿到问答">
-  写作过早开始，或者调研只拿了先完成的结果。对照路线需要两路证据，先等两个调研都返回，再合并交接。
+<Callout type="warning" title="稿件写着「三十日内可补交」，资料里没有这句话">
+  核对时只比较了来源名。来源和原文要作为一对来比，两样都和这次查到的一致才算数。
 </Callout>
 
-<Callout type="warning" title="写作捏造了三十日的时限，稿件仍被放行">
-  校验只查了来源名。按条目核对来源和原文是否一起出现在本次调研结果中。
+<Callout type="warning" title="调用方已经收到错误，手册还在查">
+  用了 `asyncio.gather`。它抛出第一个异常时，其他协程继续运行。需要一起成功或一起停下时，用 `TaskGroup`。
 </Callout>
 
-<Callout type="warning" title="调用方已收到调研错误，另一个来源还在查">
-  `gather` 抛出错误时不会主动取消其余任务。需要整组成功才能交付时，用 `TaskGroup` 等待取消和清理。
+<Callout type="warning" title="点了停止，页面上却出现一份空稿件">
+  代码接住了 `CancelledError`，返回了一个默认值。清理写在 `finally` 里，取消要继续往外传。
 </Callout>
 
-<Callout type="warning" title="点了停止，调用方却收到空稿件">
-  角色或工作流捕获取消后返回了默认值。把清理放进 `finally`，捕获了 `CancelledError` 就在清理后继续抛出。
+<Callout type="warning" title="同一个节点执行了两遍">
+  先创建了任务，在任务里面才发 `node.started`。任务还没轮到执行，旁边另一个节点也做完了，又看了一遍，觉得它还没有开始。
+</Callout>
+
+<Callout type="warning" title="选了速览，写作节点一直没有开始">
+  判断上游时只认 `completed`。`faq` 是 `skipped`，也是有结论的状态，不会再变了，要和 `completed` 一样看待。
 </Callout>
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="对照请求查手册和问答。两项调研都只需要请求中的主题，写作要看两份结果。怎样调度？"
-  options={['先等手册，再等问答，然后写作', '一起启动调研，两路都返回后写作', '一起启动调研，哪路先返回就先写作', '先重写主题，再交给两项调研']}
+  question="客服机器人要查订单、查物流，再答复用户。两个查询都很快，返回的内容都很短。先怎么做？"
+  options={['一个 Agent，两个查询工具', '两个查询 Agent，加一个答复 Agent', '一个编排者，按需要派查询 Agent', '一个前台，把对话交给订单专员或物流专员']}
+  answer={1}
+  explanation="内容短、权限相同，拆开只会多几次请求。一个 Agent 可以在一次回复里同时调用两个工具。以后内容变长、权限要分开时再拆。"
+/>
+
+<Quiz
+  type="single"
+  question="评审循环最多 4 轮，四稿的分数是 60、75、72、80，合格线是 85。按本节的写法，采用哪一稿？"
+  options={['第 1 稿', '第 2 稿', '第 3 稿', '第 4 稿']}
   answer={2}
-  explanation="两项调研都只依赖主题，可以同时等待。写作需要两路资料，先返回的一路不能单独触发写作。"
+  explanation="第 3 稿的分数没有超过第 2 稿，循环停下，返回目前最好的第 2 稿。第 4 稿不会写出来。改了可能变差，所以停下时返回最好的，不返回最后的。"
 />
 
 <Quiz
   type="single"
-  question="对照时问答先返回，手册后返回。按这节课的约定，写作收到的证据怎样排序？"
-  options={['按事件循环唤醒各任务的顺序', '让先完成的问答证据始终排在手册前', '按证据原文的长度从短到长排', '按手册在前、问答在后的约定排']}
-  answer={4}
-  explanation="工作流按资料源合并证据，交接顺序由程序决定。问答先完成只影响运行事件的先后。"
-/>
-
-<Quiz
-  type="single"
-  question="本次调研只有手册的「十日内提交」。稿件写的是同一来源下的「十个工作日内提交」。精确核对会怎样？"
-  options={['拒绝稿件，原文不同', '放行稿件，因为来源有效', '放行稿件，因为两句话都包含十', '暂停调研，等待写作确认日期单位']}
-  answer={1}
-  explanation="校验的是来源和原文这一对。来源名相同仍不能说明原文相同，增加「工作」会改变时限。"
-/>
-
-<Quiz
-  type="single"
-  question="对照任务组中，问答调研抛出 OSError，手册调研仍在等待。调用方会看到什么？"
-  options={['先收到手册证据，等手册自然结束后开始写作', '立刻收到问答错误，此时手册可在后台继续运行', '手册被取消且清理完成，随后收到含问答错误的异常组', '整个工作流返回空稿件，错误只保留在问答任务里']}
+  question="对照请求允许带缺口。问答库断线，手册查到两条，用户这时点了停止。工作流应该怎样？"
+  options={['用手册的两条写稿，missing 里写上 faq', '返回空稿件，missing 里写上两个来源', '清理正在做的任务，把取消传给调用方', '等写作做完，再告诉用户已经停止']}
   answer={3}
-  explanation="TaskGroup 取消同组仍在运行的任务，并在清理结束后报告异常。普通 gather 提早向外抛错，其他任务可能继续跑。"
+  explanation="允许缺口说的是有一路查不到。用户主动停止是另一回事，不再需要结果，继续写稿只会多花钱。"
+/>
+
+<Quiz
+  type="multi"
+  question="write 节点的 evidence 端口接了 handbook 和 faq 两条线。哪些情况下，write 可以开始？"
+  options={['handbook 完成，faq 还在执行', 'handbook 完成，faq 跳过', 'handbook 完成，faq 失败', '两个都完成']}
+  answer={[2, 4]}
+  explanation="上游要有结论：完成或者跳过。还在执行就要等。失败之后整次运行会停下，write 保持 pending，重试时再做。"
 />
 
 <Quiz
   type="single"
-  question="对照调研完成后，调用方在写作等待时调用 task.cancel() 并继续 await。写作在 finally 中清理并让取消传播。调用方收到什么？"
-  options={['已取消，写作清理已结束', '空稿件，可继续展示', '含两份证据的稿件，因为调研已完成', '异常组，因为同组两个调研已经返回']}
-  answer={1}
-  explanation="取消沿当前的 await 传给写作协程，finally 先清理，然后调用方收到 CancelledError。调研完成不等于稿件已生成。"
+  question="运行绑定第 3 版定义，正停在等人确认。这时有人删掉一个节点，发布了第 4 版。用户点了同意，按哪一版往下执行？"
+  options={['第 4 版，流程总要用最新的', '第 3 版，新版只影响以后新建的运行', '先把运行升级到第 4 版，再继续', '记为失败，让用户重新运行']}
+  answer={2}
+  explanation="已经完成的节点和它们的输出，都是按第 3 版得到的。中途换版，状态里可能有定义中不存在的节点。所以旧版要留着，直到没有运行在用它。"
 />
 
 <Quiz
   type="single"
-  question="一个条目的来源和原文都与本次调研匹配，原文来自一份旧手册。这道检查能确定什么？"
-  options={['旧手册里这条规定目前仍然有效', '稿件已覆盖手册与问答的全部信息', '要以问答库的条目为准，因为它可能更新', '稿件保留了本次调研给出的那条证据']}
+  question="服务重启后，发现一次运行里的 publish 节点停在 running，它会往公告板发一条公告。应该怎样处理？"
+  options={['重新执行 publish，反正它没有完成', '标成 completed，它多半已经发出去了', '标成 skipped，让后面的节点继续', '记为 uncertain_write，人工核对后再重试']}
   answer={4}
-  explanation="精确匹配只核对稿件与本次调研的对应关系。判断规定现在是否有效，还需要核对版本和适用时间。"
+  explanation="进程可能停在发送之前，也可能停在发送之后、保存之前，程序分不出来。重做可能发两遍，当成完成可能一遍都没发。"
+/>
+
+<Quiz
+  type="single"
+  question="两个调研任务都执行 state['notes'] = state['notes'] + [自己的结果]，中间没有 await。会丢数据吗？"
+  options={['不会。同一个事件循环里，没有 await 就不会切换任务', '会。两个任务同时在跑，可能读到同一份旧值', '会。列表相加不是原子操作，线程会互相打断', '不会。字典的写入自带锁，后写的会等先写的']}
+  answer={1}
+  explanation="协程只在 await 的地方切换，读和写之间没有 await 就不会被插进来。示例里会丢，是因为读和写之间等了一次。这种写法很脆弱，以后加一行 await 就会出错，所以还是用返回值交接。"
 />
 
 ## 练习
 
-在 `workspace/4.16/workflow.py` 实现双 Agent 工作流。判题检查 8 条要求。
+实现 `workspace/4.16` 里的 `workflow.py` 和 `engine.py`。判题检查 10 条要求。
 
-- 速览只查指定主题的手册。
-- 速览把原请求和调研证据交给写作角色，采用它选出的条目。
-- 对照同时推进手册和问答两项调研。
-- 对照等两路调研都完成后，按手册再问答的顺序交接。
-- 缺少证据或出现空稿、伪造来源与篡改原文时拒绝交付。
-- 调研失败时取消另一项调研，等清理完成后报告原因，跳过写作。
-- 取消调研中的工作流会清理两项调研并继续向外传播取消。
-- 取消写作中的工作流会清理写作任务并继续向外传播取消。
+- 速览只查一次手册再交给写作，没见过的路线直接报错，不去查资料。
+- 对照同时查手册和问答，都查完之后按手册在前、问答在后交接。
+- 只读的调研断线或超时就再试，不超过规定的次数；写作超时不重试。
+- 一路失败或用户取消时，先清理正在做的事再报告，后面的步骤不做。
+- 允许带缺口时，一路查不到仍然交付，并写明缺了哪一路；两路都没有就报错。
+- 稿件的每条都要来自这次的证据，每个来源都要用到，漏了就指出是哪一路，重复的只留一条。
+- 节点按连线的先后执行，没有走到的分支跳过，汇合的节点收到走到的那一路。
+- 互不依赖的节点同时执行，每个端口按连线的次序收到数据，和谁先做完无关。
+- 要人确认的节点等别的都做完才问，停下之后换一个进程也能接着跑，或者取消。
+- 失败或取消都只有一个终态，写入不重试，只有最后一次运行能重试，只补没做完的。
+
+保留 `Rejected`、`run_workflow`、`run_graph` 的名字和参数，判题会直接调用它们。`graph.py` 不用改，`engine.py` 里已经写好的函数也不用改，包括 `run_graph` 开始时的几项检查，判题会拿几张坏图来运行。判题用自己的调研、写作和节点，不请求模型。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 4.16" />
 
@@ -229,20 +834,22 @@ prerequisites:
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.16" />
 
-选做题不判题。想让问答库读取失败时仍能交付手册速览，先给调用方能识别的「降级稿件」标记，再决定哪些错误允许降级。调用方主动取消时仍要传播取消。
+选做：给 `nodes.py` 加一种 `polish` 节点，把评审循环放进去，`params` 里写最多几轮。再把它接在 `report.json` 的 `write` 和 `review` 之间，用 `check_graph` 查一遍，再运行 `examples/show_graph.py`。
 
 ## 小结
 
-- 根据请求类型选数据源。彼此独立的查询可以同时进行，写作等所需证据到齐。
-- 交接时传原请求和带来源的证据。抽取式稿件可以逐条核对来源和原文。
-- 需要整组成功时，用 `TaskGroup` 管理调研任务。失败或取消时先收尾，再通知调用方。
+- 先用一个 Agent 加工具。历史太长、权限不同、互不依赖又很慢时再拆。拆开之后请求次数会变多，长资料整份交接时，发出去的内容也会变多。
+- 顺序、路由、并行的步骤写在程序里。编排者、评审循环、交接控制权由模型决定下一步，都要有上限。
+- 交接时传原请求和带来源的证据。稿件既不能多出没查到的，也不能漏掉查到的来源。
+- 并行用 `TaskGroup`。只读的可以重试，写入的不能。缺一路时是失败还是带缺口交付，由请求决定。
+- 流程可以写成数据：定义带版本，运行记下绑定哪一版和每个节点的状态，变化以事件发出，只看事件也能重建出同一个运行。重试是新的一次运行，只能从最后一次重试，写入的节点用同一个幂等键。
 
 ## 延伸阅读
 
 <ReadingList
   links={[
-    { title: 'Python 文档：任务组怎样等待子任务与传播失败', href: 'https://docs.python.org/3/library/asyncio-task.html#task-groups' },
-    { title: 'Python 文档：任务取消与 finally 清理', href: 'https://docs.python.org/3/library/asyncio-task.html#task-cancellation' },
-    { title: 'Python 文档：Event 的 set 和 wait', href: 'https://docs.python.org/3/library/asyncio-sync.html#event' },
+    { title: 'Anthropic：构建有效的 Agent', href: 'https://www.anthropic.com/engineering/building-effective-agents' },
+    { title: 'Python 文档：任务组', href: 'https://docs.python.org/zh-cn/3/library/asyncio-task.html#task-groups' },
+    { title: 'Python 文档：超时', href: 'https://docs.python.org/zh-cn/3/library/asyncio-task.html#timeouts' },
   ]}
 />

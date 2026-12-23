@@ -12,4 +12,5 @@ const { greet } = (await import(join(target, 'src', 'index.ts'))) as typeof Modu
 // 骨架用例：按课文的要求改写，用例名就是判题输出里的「要求」
 test('greet 返回带名字的问候语', () => {
   expect(greet('小明'), 'greet 应该把名字放进问候语里').toBe('你好，小明');
+  expect(greet('小红'), '换一个名字，问候语也要跟着变').toBe('你好，小红');
 });

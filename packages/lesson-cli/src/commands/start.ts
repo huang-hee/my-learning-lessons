@@ -14,6 +14,7 @@ import type { CliContext } from '../context.ts';
 import { prepareEditorEnv } from '../editor-env.ts';
 import { CliError, ExitCode, type ExitCodeValue } from '../exit-codes.ts';
 import { locateLesson, workspaceRoot, type LessonLocation } from '../lessons.ts';
+import { renameStarterPoms } from '../maven-identity.ts';
 import {
   detectServices,
   displayPath,
@@ -100,6 +101,7 @@ function copyStarter(location: LessonLocation): boolean {
       recursive: true,
       filter: (source) => !SKIPPED_NAMES.has(basename(source)),
     });
+    renameStarterPoms(staging);
     // mkdtemp 建的目录只有自己能读写（0700），改回普通目录的权限
     chmodSync(staging, 0o777 & ~process.umask());
     renameWithRetry(staging, location.workspaceDir);

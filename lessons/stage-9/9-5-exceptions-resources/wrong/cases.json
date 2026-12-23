@@ -1,0 +1,214 @@
+{
+  "cases": [
+    {
+      "mistake": "日志里只有「第 2 行的 token 数不是整数」，看不到是哪个字符串",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/SessionReader.java",
+          "find": "行的 token 数不是整数\", e);",
+          "replace": "行的 token 数不是整数\");"
+        }
+      ],
+      "fails": [
+        "parseLine 解析一行消息；写错的行抛出 SESSION_CORRUPTED，消息里有行号，cause 是原来的异常"
+      ]
+    },
+    {
+      "mistake": "服务跑了几天，开始报 Too many open files",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/SessionReader.java",
+          "find": "        try (BufferedReader reader = new BufferedReader(source.open(id))) {\n",
+          "replace": "        try {\n            BufferedReader reader = new BufferedReader(source.open(id));\n"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/SessionReader.java",
+          "find": "            return new Session(id, messages);",
+          "replace": "            reader.close();\n            return new Session(id, messages);"
+        }
+      ],
+      "fails": ["load 按顺序读出全部消息；成功和失败时都会关闭读取器"]
+    },
+    {
+      "mistake": "文件内容写错了，错误码却是 SESSION_UNAVAILABLE",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/SessionReader.java",
+          "find": "        } catch (IOException e) {",
+          "replace": "        } catch (Exception e) {"
+        }
+      ],
+      "fails": ["load 按顺序读出全部消息；成功和失败时都会关闭读取器"]
+    },
+    {
+      "mistake": "日志里只有「回滚失败」，写入为什么失败查不到了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/Importer.java",
+          "find": [
+            "        try (ImportBatch batch = new ImportBatch(store)) {",
+            "            batch.add(session);",
+            "            batch.commit();",
+            "            return session.messages().size();",
+            "        }"
+          ],
+          "replace": [
+            "        ImportBatch batch = new ImportBatch(store);",
+            "        try {",
+            "            batch.add(session);",
+            "            batch.commit();",
+            "            return session.messages().size();",
+            "        } finally {",
+            "            batch.close();",
+            "        }"
+          ]
+        }
+      ],
+      "fails": ["importSession 回滚也失败时，抛出的仍是写入的错误，回滚的错误在 getSuppressed 里"]
+    },
+    {
+      "mistake": "写入明明失败了，导入结果却显示成功",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/Importer.java",
+          "find": [
+            "        try (ImportBatch batch = new ImportBatch(store)) {",
+            "            batch.add(session);",
+            "            batch.commit();",
+            "            return session.messages().size();",
+            "        }"
+          ],
+          "replace": [
+            "        ImportBatch batch = new ImportBatch(store);",
+            "        try {",
+            "            batch.add(session);",
+            "            batch.commit();",
+            "        } finally {",
+            "            batch.close();",
+            "            return session.messages().size();",
+            "        }"
+          ]
+        }
+      ],
+      "fails": [
+        "importSession 写入或提交失败时回滚一次；数据库的错误变成 STORE_UNAVAILABLE，cause 是原来的异常"
+      ]
+    },
+    {
+      "mistake": "代码有 bug，导入报告里却只显示「导入失败」",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/Importer.java",
+          "find": "} catch (AgentException e) {",
+          "replace": "} catch (Exception e) {"
+        }
+      ],
+      "fails": ["importAll 一个会话失败不影响其余；程序自己的 bug 照样抛出，不记成导入失败"]
+    },
+    {
+      "shortcut": "把异常原文直接返回给调用方",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ErrorResponses.java",
+          "find": "body(ErrorCode.INTERNAL_ERROR, \"服务内部错误\")",
+          "replace": "body(ErrorCode.INTERNAL_ERROR, thrown.getMessage())"
+        }
+      ],
+      "fails": ["toBody 能找到包在别的异常里的 AgentException；没料到的异常返回 500，不带内部信息"]
+    },
+    {
+      "shortcut": "提交以后没有记下已经完成，关闭时又回滚一次",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ImportBatch.java",
+          "find": "            throw unavailable(\"提交失败\", e);\n        }\n        finished = true;",
+          "replace": "            throw unavailable(\"提交失败\", e);\n        }"
+        }
+      ],
+      "fails": ["importSession 依次执行 begin、insert、commit，返回消息条数，提交以后不再回滚"]
+    },
+    {
+      "shortcut": "写死输出：不读文件，永远返回同一个会话",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/SessionReader.java",
+          "find": "        try (BufferedReader reader = new BufferedReader(source.open(id))) {",
+          "replace": "        if (id != null) return new Session(id, List.of(new Message(\"user\", 12, \"你好\")));\n        try (BufferedReader reader = new BufferedReader(source.open(id))) {"
+        }
+      ],
+      "fails": [
+        "load 按顺序读出全部消息；成功和失败时都会关闭读取器",
+        "load 找不到文件时是 SESSION_NOT_FOUND，其他读取失败是 SESSION_UNAVAILABLE，cause 都是原来的异常"
+      ]
+    },
+    {
+      "shortcut": "写入时把所有异常都当成数据库的错误",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ImportBatch.java",
+          "find": "            store.insert(session);\n        } catch (SQLException e) {",
+          "replace": "            store.insert(session);\n        } catch (Exception e) {"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ImportBatch.java",
+          "find": "unavailable(String message, SQLException cause)",
+          "replace": "unavailable(String message, Exception cause)"
+        }
+      ],
+      "fails": [
+        "importSession 写入或提交失败时回滚一次；数据库的错误变成 STORE_UNAVAILABLE，cause 是原来的异常"
+      ]
+    },
+    {
+      "shortcut": "行号从 0 数起，报错时差一行",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/SessionReader.java",
+          "find": "messages.size() + 1",
+          "replace": "messages.size()"
+        }
+      ],
+      "fails": ["load 按顺序读出全部消息；成功和失败时都会关闭读取器"]
+    },
+    {
+      "shortcut": "状态码和能不能重试写死，不看错误码",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ErrorResponses.java",
+          "find": "new ErrorBody(code.status(), code.name().toLowerCase(Locale.ROOT), message, code.retryable())",
+          "replace": "new ErrorBody(code == ErrorCode.INTERNAL_ERROR ? 500 : 503, code.name().toLowerCase(Locale.ROOT), message, code != ErrorCode.INTERNAL_ERROR)"
+        }
+      ],
+      "fails": ["toBody 能找到包在别的异常里的 AgentException；没料到的异常返回 500，不带内部信息"]
+    },
+    {
+      "shortcut": "提交时把所有异常都当成数据库的错误",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ImportBatch.java",
+          "find": "            store.commit();\n        } catch (SQLException e) {",
+          "replace": "            store.commit();\n        } catch (Exception e) {"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ImportBatch.java",
+          "find": "unavailable(String message, SQLException cause)",
+          "replace": "unavailable(String message, Exception cause)"
+        }
+      ],
+      "fails": [
+        "importSession 写入或提交失败时回滚一次；数据库的错误变成 STORE_UNAVAILABLE，cause 是原来的异常"
+      ]
+    },
+    {
+      "shortcut": "没料到的异常把 cause 的消息返回给调用方",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ErrorResponses.java",
+          "find": "\"服务内部错误\")",
+          "replace": "\"服务内部错误：\" + (thrown.getCause() == null ? \"\" : thrown.getCause().getMessage()))"
+        }
+      ],
+      "fails": ["toBody 能找到包在别的异常里的 AgentException；没料到的异常返回 500，不带内部信息"]
+    }
+  ]
+}

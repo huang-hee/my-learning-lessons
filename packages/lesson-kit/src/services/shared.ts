@@ -129,6 +129,30 @@ export function formatUnavailable(spec: ServiceSpec, attempts: readonly SourceAt
   return lines.join('\n');
 }
 
+/** 本机装了 PostgreSQL，但系统的共享内存用不了（用完了，或在沙盒里）；message 说明原因和怎么处理 */
+export class SharedMemoryError extends Error {}
+
+/** 本机的 PostgreSQL 因为共享内存起不来、又没有别的来源时的报错：先说原因和处理办法，不劝人重新安装 */
+export function formatSharedMemoryUnavailable(
+  reason: string,
+  attempts: readonly SourceAttempt[],
+): string {
+  const others = attempts.filter((attempt) => attempt.source !== 'local');
+  return [
+    '本机安装的 PostgreSQL 现在起不来。',
+    reason,
+    '',
+    ...(others.length === 0
+      ? []
+      : [
+          '别的来源也没有可用的：',
+          ...others.map((attempt) => `  - ${attempt.where}：${attempt.outcome}`),
+          '',
+        ]),
+    '处理好之后，运行 pnpm lesson doctor 确认。',
+  ].join('\n');
+}
+
 /** 取第一个形如 16、16.4、7.2.5 的版本号 */
 export function extractVersion(text: string): string | undefined {
   return /(\d+(?:\.\d+){0,2})/.exec(text)?.[1];

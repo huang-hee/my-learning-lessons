@@ -65,32 +65,26 @@ func TestCreateCoalescesConcurrentRequests(t *testing.T) {
 
 func TestQueueLimitsReleaseWhenAJobIsCancelled(t *testing.T) {
 	s := newTestStore(t)
-	for i := 0; i < maxOutstanding; i++ {
-		owner := testOwner
-		owner.WorkspaceID = fmt.Sprintf("workspace-%d", i/maxScopeQueue)
-		mustCreate(t, s, owner, fmt.Sprintf("run-%d", i), testPlan)
+	for i := 0; i < maxScopeQueue; i++ {
+		mustCreate(t, s, testOwner, fmt.Sprintf("run-%d", i), testPlan)
 	}
-	full := testOwner
-	full.WorkspaceID = "workspace-0"
 	other := testOwner
 	other.WorkspaceID = "workspace-other"
-	for _, owner := range []scope{full, other} {
-		if _, _, err := s.create(owner, "run-next", testPlan); !errors.Is(err, errQueueFull) {
-			t.Fatalf("总队列满应拒绝 %v，实际 %v", owner, err)
+	for i := maxScopeQueue; i < maxSubjectQueue; i++ {
+		mustCreate(t, s, other, fmt.Sprintf("run-%d", i), testPlan)
+	}
+	for owner, message := range map[scope]string{
+		testOwner: "当前工作区待处理任务已达上限",
+		other:     "当前用户待处理任务已达上限",
+	} {
+		if _, _, err := s.create(owner, "run-next", testPlan); !errors.Is(err, errQueueFull) || err.Error() != message {
+			t.Fatalf("预期 %q，实际 %v", message, err)
 		}
 	}
-	if _, err := s.cancel(full, "run-0", false); err != nil {
+	if _, err := s.cancel(testOwner, "run-0", false); err != nil {
 		t.Fatal(err)
 	}
 	mustCreate(t, s, other, "run-next", testPlan)
-	secondFull := testOwner
-	secondFull.WorkspaceID = "workspace-1"
-	if _, err := s.cancel(other, "run-next", false); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := s.create(secondFull, "run-scope-full", testPlan); !errors.Is(err, errQueueFull) {
-		t.Fatalf("单作用域队列满应拒绝，实际 %v", err)
-	}
 }
 
 func TestLeaseExpiryRejectsStaleResultBeforeAndAfterReclaim(t *testing.T) {

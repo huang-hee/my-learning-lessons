@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width" />
+  <title>工作台：申请与审批</title>
+  <style>
+    body {
+      font: 16px/1.6 system-ui;
+      max-width: 860px;
+      margin: 2rem auto;
+      padding: 0 1rem;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+    }
+    th,
+    td {
+      border-bottom: 1px solid #ddd;
+      padding: 0.4rem;
+      text-align: left;
+    }
+    #notice {
+      background: #fff3cd;
+      padding: 0.6rem 0.8rem;
+    }
+    pre {
+      background: #f5f5f7;
+      padding: 0.8rem;
+      white-space: pre-wrap;
+    }
+    [hidden] {
+      display: none;
+    }
+  </style>
+  <h1>工作台：申请与审批</h1>
+  <p id="guest" hidden><a href="/oauth2/authorization/company">用公司账号登录</a></p>
+  <section id="desk" hidden>
+    <p>你好，<b id="name"></b> <button id="logout">退出</button></p>
+    <p id="notice" hidden>
+      企业系统不认我们的 API
+      密钥，要请管理员处理。审批照常。换好密钥、重启服务以后，登记会自动补上。
+    </p>
+    <form id="create">
+      <input name="ticketId" value="WO-1001" size="10" aria-label="工单编号" />
+      <input name="title" value="上海住宿超标复核" size="30" aria-label="事由" />
+      <button id="submit">提交申请</button>
+    </form>
+    <table>
+      <thead>
+        <tr>
+          <th>工单</th>
+          <th>事由</th>
+          <th>申请人</th>
+          <th>状态</th>
+          <th>企业系统</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <pre id="message">点「审计」查看一张申请单的经过。</pre>
+  </section>
+  <script type="module">
+    const $ = (id) => document.getElementById(id);
+    const me = await fetch('/api/me').then((r) => (r.ok ? r.json() : null));
+    (me ? $('desk') : $('guest')).hidden = false;
+
+    async function send(url, body, headers = {}) {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          [me.csrf.headerName]: me.csrf.token,
+          ...headers,
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      $('message').textContent = `${response.status} ${text}`;
+      return response;
+    }
+
+    function button(text, onClick) {
+      const node = document.createElement('button');
+      node.textContent = text;
+      node.onclick = onClick;
+      return node;
+    }
+
+    async function refresh() {
+      const health = await fetch('/healthz').then((r) => r.json());
+      $('notice').hidden = !me.approver || health.enterprise !== 'key_rejected';
+      const approvals = await fetch('/api/approvals').then((r) => r.json());
+      $('rows').replaceChildren(
+        ...approvals.map((one) => {
+          const row = document.createElement('tr');
+          const sync = [one.syncStatus, one.externalId].filter(Boolean).join(' ');
+          for (const text of [one.ticketId, one.title, one.applicant, one.status, sync]) {
+            row.insertCell().textContent = text;
+          }
+          const actions = row.insertCell();
+          const decide = (decision) => async () => {
+            await send(`/api/approvals/${one.id}/decision`, { decision });
+            await refresh();
+          };
+          if (one.status === 'pending' && me.approver) {
+            actions.append(button('批准', decide('APPROVED')), button('拒绝', decide('REJECTED')));
+          }
+          actions.append(
+            button('审计', async () => {
+              const entries = await fetch(`/api/approvals/${one.id}/audit`).then((r) => r.json());
+              $('message').textContent = entries
+                .map(
+                  (e) =>
+                    `${new Date(e.at).toLocaleTimeString()}  ${e.actor}  ${e.action}  ${e.detail}`,
+                )
+                .join('\n');
+            }),
+          );
+          return row;
+        }),
+      );
+    }
+
+    if (me) {
+      $('name').textContent = me.approver ? `${me.name}（批准人）` : me.name;
+      // 同样的内容用同一个键，改了内容才换：连点两下、出错重交，都只有一张
+      let key = crypto.randomUUID();
+      $('create').oninput = () => (key = crypto.randomUUID());
+      $('create').onsubmit = async (event) => {
+        event.preventDefault();
+        const draft = Object.fromEntries(new FormData(event.target));
+        $('submit').disabled = true;
+        try {
+          const response = await send('/api/approvals', draft, { 'Idempotency-Key': key });
+          if (response.status === 200) {
+            $('message').textContent = '这张已经提交过了，没有再提交一张。要交新的，先改内容。';
+          }
+        } finally {
+          $('submit').disabled = false;
+        }
+        await refresh();
+      };
+      $('logout').onclick = async () => {
+        await send('/logout', {});
+        location.reload();
+      };
+      await refresh();
+      setInterval(refresh, 2000);
+    }
+  </script>
+</html>

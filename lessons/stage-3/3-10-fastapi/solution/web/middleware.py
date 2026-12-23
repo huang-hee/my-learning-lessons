@@ -3,6 +3,7 @@ import re
 from collections.abc import Mapping
 from uuid import uuid4
 
+from app_logging import request_number
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -71,7 +72,11 @@ class RequestIdMiddleware:
                 MutableHeaders(scope=message)["x-request-id"] = request_id
             await send(message)
 
-        await self.app(scope, receive, send_with_id)
+        token = request_number.set(request_id)
+        try:
+            await self.app(scope, receive, send_with_id)
+        finally:
+            request_number.reset(token)
 
 
 # endregion request-id

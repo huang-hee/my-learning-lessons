@@ -30,6 +30,14 @@ export function notFound(): BffError {
   return new BffError(404, 'not_found', '资源不存在');
 }
 
+export function quotaExceeded(resource: string, limit: number, message: string): BffError {
+  return new BffError(409, 'invalid_request', message, false, {
+    reason: 'quota_exceeded',
+    resource,
+    limit,
+  });
+}
+
 export function sendJson(response: ServerResponse, status: number, body: unknown): void {
   const text = JSON.stringify(body);
   response

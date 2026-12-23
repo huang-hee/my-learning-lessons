@@ -2,100 +2,795 @@
 lesson: '9.15'
 language: java
 goals:
-  - 说清 REQUIRED 如何加入外层事务并共享回滚结果
-  - 说清 REQUIRES_NEW 如何挂起外层事务并独立提交或回滚
-  - 用代理调用和类内自调用对比声明式事务的失效边界
-  - 写出暂存写入、成功提交、异常回滚的实现
+  - 说清 `@Transactional` 由谁开始、由谁提交，连接在哪一段时间被占着
+  - 判断一段抛出异常的代码，事务最后是提交还是回滚
+  - 看着事务日志找出事务没有生效的原因：自己调自己、换了线程、受检异常、异常被捕获
+  - 选对传播方式，说出 `REQUIRES_NEW` 什么时候会让程序自己等自己
+  - 写出「提交之后才通知」的代码，并说出它还会丢什么
 prerequisites:
   - '9.12'
+  - '9.14'
 ---
-
-事务把一组写入绑定成一个结果。本课先用显式内存事务建立暂存、提交和回滚，再用一个可离线运行的最小代理模型演示 `REQUIRED`、`REQUIRES_NEW` 和 self-invocation。
 
 ## 为什么需要
 
-转账先扣款再入账时，第二步失败不能留下半笔状态。事务把写入放进暂存区，成功才提交。订单写入和审计写入又可能需要不同边界，审计失败不应拖回订单，或者审计成功要在订单失败时保留下来。
+一次运行结束时，Agent 服务要写三处：把模型的回复存进 `messages`，往 `events` 追加一条 `run.completed`，把 `runs` 里的状态改成 `succeeded`。写到一半失败，就会出现状态是「成功」却没有结束事件的运行，页面一直转圈，重启也修不好。
+
+2.10 已经讲过解法：放进一个事务，要么全部生效，要么全部作废。那时要自己借连接、写 `BEGIN` 和 `COMMIT`，再包成 `withTransaction`。Spring 里只要在方法上贴一个 `@Transactional`。
+
+别的语言里，事务从哪里开始、到哪里结束，都写在代码里：Python 的 3.12 用 `async with …begin()`，Rust 的 8.15 从 `pool.begin()` 写到 `commit()`。这里什么也看不见，这就是省事的代价。下面这些情况，注解都贴着，代码都能编译，数据却照样写了一半：
+
+- 同一个类里的方法互相调用。
+- 抛出的是受检异常。
+- 在方法里另开了线程。
+
+还有反过来的：异常明明已经捕获，整批数据还是没了。
+
+这一节用真实的 Spring Boot 和 PostgreSQL 把这些情况逐个跑出来，看事务日志怎么说，再修好一个有五处毛病的服务。后面 9.19 的 Agent 服务，状态和事件就是这样写在一个事务里的。
+
+<Note>示例都在课程目录的 `examples/tx` 里。先在仓库根目录执行 `cd lessons/stage-9/9-15-transactions/examples/tx`，再运行 `node run.mjs 类名`，每段示例下面写了类名。脚本每次起一个临时的 PostgreSQL，用完删掉，不会碰你自己的数据库。它找数据库的办法和 2.9 一样，缺什么会告诉你。</Note>
 
 ## 原理
 
-![事务先暂存写入，成功提交，异常则回滚。](./assets/flow.png)
+### 写了一半的数据
 
-`TransactionManager` 用栈保存当前上下文。代理入口为方法创建边界，`REQUIRED` 在有外层上下文时加入它，`REQUIRES_NEW` 创建新上下文。新上下文提交时直接写入账本，外层上下文仍可继续。异常会丢弃当前上下文，加入外层的 `REQUIRED` 调用会把外层标记为 rollback-only。
+示例用两张表，`runs` 存状态，`events` 存事件。`Store` 里每个方法执行一条 SQL，`JdbcClient` 在 9.14 用过：
 
-`ServiceImpl` 内部直接调用 `auditNewBody` 时没有经过代理，因此不会创建 `REQUIRES_NEW`。这个类内自调用会继续使用外层上下文，正是 Spring 声明式事务里常见的失效边界。示例没有引入 Spring 或数据库，代理和内存账本只用于隔离展示传播规则，不能替代 Spring 集成测试。
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/Store.java" region="store"
+```
+
+`events.type` 有一个约束，不能是空字符串，后面都用它制造失败。先不用事务，直接调用这两个方法，第二个失败：
+
+```text title="demo.HalfWritten 的输出（节选）"
+① 没有事务：抛出 DataIntegrityViolationException
+   r1：succeeded，事件 （没有）
+```
+
+`JdbcClient` 每执行一条 SQL，都从连接池借一个连接，执行完就还。连接默认是**自动提交**的，每条 SQL 自己就是一个事务。所以第一条已经生效，撤不回来。
+
+要让两条 SQL 在一个事务里，它们必须用**同一个连接**。JDBC 没有 `begin` 方法，关掉自动提交，事务就开始了：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/HalfWritten.java" region="jdbc"
+```
+
+真正的业务只有两行，其余都是固定的写法。Spring 提供了两种方式来省掉它们。第一种是 `TransactionTemplate`，和 2.10 的 `withTransaction` 几乎一样，传一个函数进去：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/HalfWritten.java" region="template"
+```
+
+第二种是注解：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/HalfWritten.java" region="annotation"
+```
+
+```text title="demo.HalfWritten 的输出（节选）"
+② 自己写 JDBC：抛出 PSQLException
+   r2：（没有这次运行）
+③ TransactionTemplate：抛出 DataIntegrityViolationException
+   r3：（没有这次运行）
+④ @Transactional：抛出 DataIntegrityViolationException
+   r4：（没有这次运行）
+⑤ 都写成功时，r5：succeeded，事件 run.completed
+```
+
+三种写法效果相同。后两种还有一个区别要留意：`store` 的代码一行没改，没有人把连接传给它，它怎么知道要用同一个连接？
+
+### 连接放在线程上
+
+答案是 `ThreadLocal`，9.9 讲过，它给每个线程单独存一个值。自己写一个最小的版本，就能看清 `@Transactional` 在做什么。先约定：SQL 都从 `CURRENT` 里取连接。
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/HandMade.java" region="holder"
+```
+
+再用 9.12 的动态代理，在方法外面加上开始和结束：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/HandMade.java" region="proxy"
+```
+
+```text title="demo.HandMade 的输出"
+写成功：正常返回，r1：succeeded，事件 run.completed
+第二条失败：抛出 PSQLException，r2：（没有这次运行）
+```
+
+`JdbcRecorder` 里没有一行事务代码，也没有接收连接参数。Spring 做的是同一件事，只是分工更细：
+
+- **代理**拦下方法调用，决定什么时候开始，看方法是正常返回还是抛出异常。
+- **事务管理器**负责开始、提交、回滚。用 JDBC 时是 `JdbcTransactionManager`，用 9.14 的 JPA 时是 `JpaTransactionManager`，Spring Boot 按依赖自动选。
+- **连接**由事务管理器借来，放在当前线程上。`JdbcClient`、MyBatis、JPA 执行 SQL 前先看线程上有没有，有就用它，没有才自己去借。
+
+<Figure
+  name="stage-9/9-15-transactions/tx-proxy"
+  alt="时序图，参与者从左到右是 RunService、代理、事务管理器、RunRecorder 和数据库连接。RunService 调用 finish，先到代理；代理让事务管理器开始事务，事务管理器借一个连接、关掉自动提交，放进当前线程；代理再执行真正的方法，SQL 用线程里的那个连接。正常返回时代理让事务管理器 commit，抛出 RuntimeException 或 Error 时 rollback，两种情况都把连接还给连接池，异常继续抛给调用方"
+  caption="图 1　事务由代理触发，连接绑在线程上"
+/>
+
+这张图能推出三件事，这一节剩下的内容大多是它们的推论：
+
+1. 没有经过代理，就没有事务。
+2. 换了线程，就不在这个事务里。
+3. 从方法开始到结束，一直占着一个连接。
+
+### 看懂事务日志
+
+事务有没有开始、有没有提交，代码里看不出来，日志里写得很清楚。在 `application.yml` 里打开两项：
+
+```yaml file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/resources/tx-logging.yml"
+```
+
+第一项记录开始、提交和回滚，第二项记录是哪个方法。用 JPA 时第一项换成 `org.springframework.orm.jpa.JpaTransactionManager`。
+
+例子里有两个服务，`Runs.finish` 调用 `Events.append`，两个方法都贴了 `@Transactional`：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/LogLines.java" region="events"
+```
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/LogLines.java" region="runs"
+```
+
+```text title="demo.LogLines 的输出（节选，连接和类的名字截短了）"
+---- ① finish 里调用 append（REQUIRED）
+Creating new transaction with name [Runs.finish]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT
+Acquired Connection [65f8f92c] for JDBC transaction
+Switching JDBC Connection [65f8f92c] to manual commit
+Getting transaction for [Runs.finish]
+Participating in existing transaction
+Getting transaction for [Events.append]
+Completing transaction for [Events.append]
+Completing transaction for [Runs.finish]
+Initiating transaction commit
+Committing JDBC transaction on Connection [65f8f92c]
+Releasing JDBC Connection [65f8f92c] after transaction
+```
+
+日志按固定的几句话来读：
+
+| 日志里的话 | 意思 |
+| --- | --- |
+| `Creating new transaction` | 开始一个新事务，后面是方法名 |
+| `Participating in existing transaction` | 外面已经有事务，加入它，不开新的 |
+| `Suspending current transaction` | 把外面的事务挂起，另开一个 |
+| `Initiating transaction commit` | 提交 |
+| `Initiating transaction rollback` | 回滚 |
+| `Resuming suspended transaction` | 内层结束，恢复外面的事务 |
+
+`Creating` 只出现一次，提交也只有一次。`append` 结束时只有一句 `Completing`，什么也没提交，因为事务不是它开始的。
+
+排查「事务没生效」，第一步就是看这里：调用了方法，却没有对应的 `Creating` 或 `Participating`，说明根本没有经过代理。
+
+### 没有经过代理
+
+9.12 讲过，同一个类里自己调自己不经过代理。把几种情况放在一起，用下面这行检查当前线程上有没有事务：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/NotProxied.java" region="probe"
+```
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/NotProxied.java" region="service"
+```
+
+```text title="demo.NotProxied 的输出"
+没有    @PostConstruct 方法
+有事务  从别的 Bean 调用 finish
+没有    同一个类里调用 finish
+有事务  包内可见的方法
+没有    final 方法
+没有    自己 new 的对象
+```
+
+每一个都贴了 `@Transactional`，没有的那几个既不报错也没有警告。
+
+- `@PostConstruct` 执行时代理还没有套上。启动时要写库，用 `ApplicationRunner`，那时全部 Bean 都准备好了。
+- `final` 方法不能被子类覆盖，CGLIB 代理是子类，拦不住它。`private` 方法同理。
+- 网上常说「方法必须是 `public`」。从 Spring 6.0 开始，用 CGLIB 代理时，包内可见和 `protected` 的方法也有效；用接口代理时，方法要在接口里，仍然必须是 `public`。
+
+自己调自己最常见，也最难看出来。改法有两种：把方法移到另一个 Bean，或者在原地用 `TransactionTemplate`。后一种没有代理，也就没有这个问题。
+
+### 哪些异常会回滚
+
+9.5 分过受检异常和非受检异常。在事务里，这个区别会直接影响数据：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/WhichExceptions.java" region="service"
+```
+
+```text title="demo.WhichExceptions 的输出"
+默认：
+  抛出 IllegalStateException  →  回滚了
+  抛出 AssertionError  →  回滚了
+  抛出 IOException  →  提交了
+rollbackFor = Exception.class：
+  抛出 IOException  →  回滚了
+```
+
+默认只对 `RuntimeException` 和 `Error` 回滚。抛出受检异常时，方法失败了，调用方也收到了异常，**数据却提交了**。
+
+这条规则沿用自更早的 EJB：受检异常被看作方法的另一种正常结果，比如「余额不足」，要不要撤销由写代码的人决定。JavaScript 和 PHP 里没有这种区分，从那边过来很容易踩。
+
+改法选一种，全项目统一：
+
+- 方法上写 `@Transactional(rollbackFor = Exception.class)`。
+- 业务异常一律继承 `RuntimeException`，从根上避免。
+- 从 Spring 6.2 开始可以改默认值，在配置类上写 `@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)`。
+
+相反的方向也有：`noRollbackFor` 指定某种非受检异常不回滚。
+
+### 异常被捕获以后
+
+回滚的条件是异常**从代理经过**。在方法里自己捕获了，代理看到的是正常返回，就会提交。这很好理解，难的是两个事务方法嵌套的时候：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/Swallowed.java" region="inner"
+```
+
+外层有三个方法，都捕获了异常，都想着「事件没写进去不要紧，状态存下就行」：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/Swallowed.java" region="outer"
+```
+
+```text title="demo.Swallowed 的输出"
+① 内层加入外层的事务，内层抛出，外层捕获
+   捕获了：事件类型不能为空
+   外层：抛出 UnexpectedRollbackException
+         Transaction rolled back because it has been marked as rollback-only
+   r1：（没有这次运行）
+② 没有内层，SQL 报错后就地捕获
+   捕获了：DataIntegrityViolationException
+   外层：正常返回
+   r2：（没有这次运行）
+③ 内层用 NESTED，内层抛出，外层捕获
+   捕获了：DataIntegrityViolationException
+   外层：正常返回
+   r3：succeeded，事件 （没有）
+```
+
+① 里，异常到达外层的 `catch` 之前，已经先经过了内层的代理。代理按规则要回滚，可事务不是它开始的，它无权结束，只能给整个事务打上「只能回滚」的标记，日志里那句是 `marking existing transaction as rollback-only`。外层捕获了异常，标记还在。等到外层提交，事务管理器发现这个标记，改成回滚，并抛出 `UnexpectedRollbackException`：你以为成功了，其实没有，所以必须告诉你。
+
+<Figure
+  name="stage-9/9-15-transactions/rollback-only"
+  alt="时序图，参与者是 importAll 的代理、importAll、save 的代理、save 和唯一的一个事务。importAll 的代理开始事务；importAll 调用 save，先到 save 的代理，save 抛出异常，save 的代理把事务标记成只能回滚，再把异常抛给 importAll；importAll 捕获异常并正常返回；importAll 的代理提交时发现标记，改成回滚，抛出 UnexpectedRollbackException"
+  caption="图 2　标记在异常经过内层代理时就打上了"
+/>
+
+② 更危险。没有内层代理，没有标记，Spring 去提交。但 PostgreSQL 在一条 SQL 出错后，会把整个事务记为失败，2.10 见过：这时的 `COMMIT` 会变成回滚，而且不报错。于是方法正常返回，**数据却没有了，没有任何提示**。所以在事务里捕获了数据库的异常，就不要再当作没事继续往下写。
+
+③ 用了 `NESTED`：开始内层前先设一个**保存点**，失败时只退回到保存点，外层不受影响。这才是「这一步失败了不要紧」的正确写法。另一种办法是把可能失败的那一步移到事务外面。
+
+### 换了线程
+
+第二个推论：连接在 `ThreadLocal` 里，别的线程看不到。
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/OtherThread.java" region="service"
+```
+
+```text title="demo.OtherThread 的输出（连接编号每次不同）"
+① 别的线程写一行无关的数据，随后外面失败
+   请求线程：连接 93662
+   别的线程：连接 93677，看到的 r1 是（没有这次运行）
+   抛出 IllegalStateException
+   r1：（没有这次运行）
+   audit-r1：写入，事件 （没有）
+② 别的线程给刚插入的 r2 写事件
+   ERROR: insert or update on table "events" violates foreign key constraint "events_run_id_fkey"
+     Detail: Key (run_id)=(r2) is not present in table "runs".
+```
+
+另一个线程用的是另一个连接，在事务之外：它看不到还没提交的 `r1`；外面回滚了，它写的那行留了下来。② 是最让人困惑的样子，明明刚插入的一行，数据库说没有。
+
+在 Node 里写惯了 `Promise.all`，很容易把几条互不依赖的 SQL 也并行起来。那边共用一个 `tx` 对象时，几条语句其实在同一个连接上排队；这边 `CompletableFuture`、`parallelStream()`、`@Async` 都会换线程，也就换了连接。虚拟线程也一样，每个虚拟线程有自己的 `ThreadLocal`。结论很简单：一个事务里的 SQL，在一个线程里顺序执行。
+
+### 传播：外面已经有事务时怎么办
+
+`@Transactional` 的 `propagation` 参数决定这件事。七种都跑一遍，看执行时在哪个事务里：
+
+```text title="demo.Propagations 的输出"
+传播方式 | 外面没有事务 | 外面有事务
+REQUIRED | 新事务 | 外面的事务
+SUPPORTS | 没有事务 | 外面的事务
+MANDATORY | IllegalTransactionStateException | 外面的事务
+REQUIRES_NEW | 新事务 | 新事务
+NOT_SUPPORTED | 没有事务 | 没有事务
+NEVER | 没有事务 | IllegalTransactionStateException
+NESTED | 新事务 | 外面的事务，加保存点
+```
+
+常用的是四种：
+
+- `REQUIRED` 是默认值：有就加入，没有就开始。绝大多数方法用它。
+- `REQUIRES_NEW` 总是新开一个，外面的先挂起。用在「外面失败了，这条也要留下」的地方，比如审计记录。
+- `NESTED` 在外面的事务里设保存点。和上一种的区别是：外面回滚时，它跟着一起回滚。JDBC 的事务管理器支持；用 JPA（Hibernate）时不支持，会抛出 `NestedTransactionNotSupportedException`。
+- `MANDATORY` 要求外面必须有事务，没有就抛异常。用在「单独调用一定是写错了」的底层方法上，能把悄悄失效变成当场报错。
+
+前三种最后留下什么，取决于哪一层失败：
+
+| 内层写法 | 内层失败，外层捕获 | 内层成功，外层失败 |
+| --- | --- | --- |
+| `REQUIRED` | 都没有，抛出 `UnexpectedRollbackException` | 都没有 |
+| `REQUIRES_NEW` | 外层的留下 | 内层的留下 |
+| `NESTED` | 外层的留下 | 都没有 |
+
+上面日志示例的第二段，就是 `REQUIRES_NEW`：
+
+```text title="demo.LogLines 的输出（节选）"
+---- ② 先调用 audit（REQUIRES_NEW），再在 append 里失败
+Creating new transaction with name [Runs.finishWithAudit]: PROPAGATION_REQUIRED,ISOLATION_DEFAULT
+Acquired Connection [65f8f92c] for JDBC transaction
+…
+Suspending current transaction, creating new transaction with name [Events.audit]
+Acquired Connection [3a944c0a] for JDBC transaction
+…
+Committing JDBC transaction on Connection [3a944c0a]
+Releasing JDBC Connection [3a944c0a] after transaction
+Resuming suspended transaction after completion of inner transaction
+Participating in existing transaction
+…
+Participating transaction failed - marking existing transaction as rollback-only
+…
+Rolling back JDBC transaction on Connection [65f8f92c]
+---- 结果
+r2：（没有这次运行）
+audit-r2：checked，事件 （没有）
+```
+
+两个连接的编号不同，`65f8f92c` 从头占到尾，中间又借了 `3a944c0a`。
+
+<Figure
+  name="stage-9/9-15-transactions/suspend-resume"
+  alt="三行时间线。请求线程依次执行：外层写 r2 的状态，内层 audit 写一行，外层继续时 append 抛出异常。连接 1 上是外层事务：开始、挂起、恢复后回滚，挂起时连接不还也不用。连接 2 上是内层事务：在外层挂起期间借出、写入、提交，audit-r2 留下了。下方说明：连接池只有 1 个连接时，外层拿着连接 1 等 audit 返回，audit 等连接 1 还回来，直到超时"
+  caption="图 3　挂起的事务不会归还连接"
+/>
+
+### 自己等自己
+
+一个请求同时拿着两个连接，连接池不够大时就会出事。把连接池设成最多 1 个连接，稳定复现：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/OneConnection.java" region="services"
+```
+
+```text title="demo.OneConnection 的输出（毫秒数会变）"
+连接池最多 1 个连接
+   外层占着的连接：1
+   Could not open JDBC Connection for transaction
+   HikariPool-1 - Connection is not available, request timed out after 1006ms (total=1, active=1, idle=0, waiting=0)
+   r1：（没有这次运行）
+连接池最多 2 个连接
+   外层占着的连接：1
+   写好了
+   r2：succeeded，事件 （没有）
+```
+
+`finish` 拿着唯一的连接等 `write` 返回，`write` 等着借连接。这是一种死锁，数据库那边却什么都看不到，只有一个闲着的事务。能走出来，全靠 HikariCP 的 `connection-timeout`，示例里设了 1 秒，默认是 30 秒。
+
+连接池有 10 个连接也一样会发生：10 个请求同时走到这里，各拿一个，再各要一个。所以用 `REQUIRES_NEW` 之前先想能不能不嵌套：审计记录在外层事务结束之后再写，就只需要一个连接。
+
+### 不要在事务里等网络
+
+第三个推论：连接从方法开始占到结束。方法里调用模型要几秒，这几秒里连接闲着，别人却借不到。同样 20 个运行，两种写法：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/SlowCall.java" region="service"
+```
+
+```text title="demo.SlowCall 的输出（数字取决于机器）"
+20 个运行同时执行，连接池最多 2 个连接，借连接最多等 2 秒
+  在事务里调用模型：成功 8，借不到连接 12，用时 2056 毫秒
+  在事务外调用模型：成功 20，借不到连接 0，用时 513 毫秒
+```
+
+模型每次 500 毫秒，2 个连接在 2 秒里最多服务 8 个。用虚拟线程也救不了，线程变多了，连接还是 2 个。而且事务里改过的行一直锁着，2.10 讲过这个后果。
+
+正确的顺序是：先调用外部接口，拿到结果，再开事务把结果写进去。前面需要先写一个「进行中」，就单独用一个短事务。
+
+### 提交之后再通知
+
+写完数据，往往还要通知别人：推给正在看的页面，或者发一条消息。9.12 讲过用事件解耦，`publishEvent` 发布，监听方法同步执行。放进事务里，时机就重要了：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/AfterCommit.java" region="listeners"
+```
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/AfterCommit.java" region="service"
+```
+
+```text title="demo.AfterCommit 的输出（节选）"
+① 正常提交
+   马上通知：r1 完成了
+   finish 的最后一行
+   提交后通知：r1 完成了
+② 发布之后，后面的写入失败，回滚
+   马上通知：r2 完成了
+   抛出 DataIntegrityViolationException
+   r2：（没有这次运行）
+③ 没有事务时发布
+   马上通知：r3 完成了
+```
+
+`@EventListener` 在 `publishEvent` 那一行就执行，这时还没提交。② 通知了一件没有发生的事；就算最后提交了，页面收到通知马上来查，也可能查不到。
+
+`@TransactionalEventListener` 等到提交之后才执行，回滚就不执行。它有四处要知道：
+
+- ③ 里没有事务，事件被**悄悄丢掉**了。所以发布事件的方法适合用 `MANDATORY`，忘了开事务当场就报错。
+- 监听方法抛出异常，只记一条日志，`finish` 的调用方收到的是正常返回。数据已经提交，退不回去了。
+- 它执行的时候，连接还没有还。所以监听方法里不要做慢的事。
+- 在监听方法里写库，要再贴 `@Transactional(propagation = Propagation.REQUIRES_NEW)`，这时又同时占两个连接。只写 `@Transactional`，应用启动就报错。什么都不写，这条 SQL 仍在那个已经提交的连接上执行，归还连接时顺带提交，看起来写进去了，出错却没有人替你回滚。
+
+不用注解，自己用 `TransactionSynchronizationManager` 登记一个 `afterCommit`，也能等到提交之后。区别是它抛出的异常会传给 `finish` 的调用方，看起来像失败了，数据却已经提交。
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/AfterCommit.java" region="broken"
+```
+
+```text title="demo.AfterCommit 的输出（节选）"
+④ 提交后的监听方法里抛异常
+   马上通知：r4 完成了
+   finish 的最后一行
+   提交后通知：r4 完成了
+   监听方法里，还占着的连接：1
+TransactionSynchronization.afterCompletion threw exception
+java.lang.IllegalStateException: 推送失败
+   正常返回
+   r4：succeeded，事件 run.completed
+```
+
+还有一个缝隙它补不上：提交之后、通知之前，进程被杀掉，这次通知就丢了。推给页面的丢了没关系，页面重连时会按序号从 `events` 表里补。必须送达的，要把「待发送」也写进同一个事务，再由另一个任务取出来发，这叫**发件箱**，9.17 讲。
+
+### 隔离级别、只读、超时
+
+2.10 讲过隔离级别各防什么，Spring 这一侧只是在注解上写出来：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/Settings.java" region="inner"
+```
+
+`Runs.levelInside` 自己有事务，里面再调用 `level()`：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/Settings.java" region="outer"
+```
+
+```text title="demo.Settings 的输出"
+直接调用 level()：repeatable read
+外面已有事务时：read committed
+只读事务里写入：ERROR: cannot execute INSERT in a read-only transaction
+查询 5 秒，限时 1 秒：ERROR: canceling statement due to user request，用了 1.0 秒
+```
+
+注意第二行。隔离级别是事务开始时定下的，加入一个已有的事务时，`level()` 上写的 `REPEATABLE_READ` 不生效，也不提醒。只读和超时也一样，以最外面那个为准。没写隔离级别时用数据库的默认值，PostgreSQL 是读已提交。
+
+用了可重复读或可串行化，两个事务改同一行时，2.10 见过的 `could not serialize access`，在 Spring 里是 `CannotAcquireLockException`。这时要把整个事务从头再来，所以重试的循环写在调用方，在代理外面；写在事务方法里，重试的还是那个已经作废的事务。
+
+`timeout` 的单位是秒，只在执行 SQL 时检查，管不到方法里的 `Thread.sleep` 或网络请求。
+
+### 多个数据库
+
+一个应用连两个库，就有两个事务管理器。注解里可以写名字，不写时用标了 `@Primary` 的那个。写错了会怎样：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/examples/tx/src/main/java/demo/TwoManagers.java" region="service"
+```
+
+```text title="demo.TwoManagers 的输出"
+有事务  用了 billingTx
+        r1：succeeded，事件 （没有）
+有事务  用了 runsTx
+        r2：（没有这次运行）
+```
+
+`billingTx` 确实开了事务，开在另一个库的连接上。`store` 用的是 `runs` 库，线程上没有它的连接，于是自己借一个，自动提交。这种情况只检查「有没有事务」看不出来，要看日志里 `Acquired Connection` 是哪个连接池的。两个库也没法放进同一个事务，跨库要靠发件箱这类办法。
+
+### 失效原因一览
+
+| 原因 | 现象 | 怎么查 |
+| --- | --- | --- |
+| 自己调自己 | 写了一半 | 日志里没有这个方法 |
+| `final`、`private` 方法 | 写了一半 | 同上 |
+| 自己 `new` 的、`@PostConstruct` 里 | 写了一半 | 打印 `getClass()`，看是不是代理 |
+| 受检异常 | 抛了异常，数据还在 | 日志里 `after exception` 后面是 `commit` |
+| 自己捕获了异常 | 写了一半，或者悄悄没了 | 找事务方法里的 `catch` |
+| 内层失败，外层捕获 | `UnexpectedRollback…` | 往前找 `marking … rollback-only` |
+| 换了线程 | 外键报错，或回滚不掉 | 打印 `pg_backend_pid()` |
+| 用错事务管理器 | 写了一半 | 看借的是哪个连接池 |
 
 ## 动手写
 
-### 第一步，建立暂存区
+回到仓库根目录，把起始代码复制到 `workspace/9.15`：
 
-`Tx.add` 只写入 pending，不直接修改账本。提交前账本应为空。运行示例可以看到提交后的 `[debit, credit]`。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.15" />
 
-```java file="../../../../lessons/stage-9/9-15-transactions/examples/steps/step-1/src/main/java/com/example/App.java"
+这是 Agent 服务里管运行和笔记的部分，每个该有事务的方法都贴了 `@Transactional`，但有五处是坏的。源代码在 `src/main/java/com/mll/runs/` 里：
+
+| 文件 | 内容 |
+| --- | --- |
+| `RunService.java` | 第 1 步改：新建运行、问模型、写结局 |
+| `RunRecorder.java` | 第 1 步新建 |
+| `NoteService.java`、`NoteImporter.java` | 第 2 步改：存一条笔记、批量导入 |
+| `RunLog.java`、`RunFeed.java` | 第 3 步改：追加事件、通知订阅者 |
+| `RunStore.java` | 全部 SQL，不用改 |
+
+其余的是数据类和示例，不用改。表在 `db/migration/V1__create_runs.sql` 里，有三条约束会让写入失败，测试就是利用它们制造错误：消息不能是空的，事件的内容最多 2000 个字，笔记的正文不能是空的。
+
+测试已经写好了，在 `RunTransactionsTest.java`，每种毛病各有一个。它们要连数据库，用课程目录里的脚本来跑：
+
+```bash
+cd workspace/9.15
+node ../../lessons/stage-9/9-15-transactions/examples/test.mjs
 ```
 
-### 第二步，用代理区分传播和自调用
+6 条里有 5 条失败（截短了）：
 
-先查看 `TransactionManager.execute`。外部代理调用 `transfer` 使用 `REQUIRED`，外部调用 `auditNew` 使用 `REQUIRES_NEW`。再比较 `throughProxy=true` 和 `throughProxy=false`。
-
-```java file="../../../../lessons/stage-9/9-15-transactions/examples/steps/step-2/src/main/java/com/example/App.java"
+```text title="运行输出（节选）"
+[ERROR]   RunTransactionsTest.failedFinishLeavesNoReply:71 expected: <1> but was: <2>
+[ERROR]   RunTransactionsTest.noteOverLimitIsRolledBack:88 expected: <3> but was: <4>
+[ERROR]   RunTransactionsTest.subscribersHearOnlyCommittedEvents:123 expected: <[第 1 条, 第 2 条, 第 3 条]> but was: <[第 1 条, 第 2 条, 第 3 条, 第 4 条]>
+[ERROR]   RunTransactionsTest.createWritesRunMessageAndEvent » Completion …violates foreign key constraint…
+[ERROR]   RunTransactionsTest.importSkipsOnlyBadNotes:98 » UnexpectedRollback Transaction rolled back because it has been marked as rollback-only
 ```
 
-- 通过代理的独立审计失败时，审计上下文回滚，外层订单仍可提交。
-- 通过代理的独立审计成功后，外层订单失败，账本仍保留 `audit`。
-- 类内自调用绕过代理，审计和订单共用外层上下文，任一回滚会丢弃全部 pending。
+改之前，先试着给每一条找出原因。
 
-参考答案位于 `solution/src/main/java/com/example/App.java`。
+### 第 1 步：新建和结束一次运行
+
+先看新建。对应的测试是：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/test/java/com/mll/runs/RunTransactionsTest.java" region="test-create"
+```
+
+`create` 插入运行之后，用两个 `CompletableFuture` 同时写消息和事件。它们在别的线程、别的连接上，看不到还没提交的运行。替换成顺序执行：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/RunService.java" region="create"
+```
+
+再看结束：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/test/java/com/mll/runs/RunTransactionsTest.java" region="test-finish"
+```
+
+问「长文」时，示例的模型会回复 3000 个字，`run.completed` 事件写不进去。运行正确地记成了失败，回复却留在了消息里。原因是 `execute` 直接调用了同一个类的 `finish`。新建 `RunRecorder.java`，把两个写入的方法移过去：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/RunRecorder.java"
+```
+
+`RunService` 注入它。字段和构造器换成：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/RunService.java" region="fields"
+```
+
+`execute` 换成下面这样，再把原来的 `finish`、`fail` 和用不到的 `CompletableFuture` 导入删掉：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/RunService.java" region="execute"
+```
+
+- 看起来给 `execute` 贴上 `@Transactional` 也能修好，还不用新建类。但 `model.reply` 就进了事务，模型想几秒，连接就占几秒。判题会检查这一点。
+- `fail` 在 `finish` 的事务回滚**之后**才被调用，是一个独立的新事务。所以失败记录留得下来，也不需要 `REQUIRES_NEW`。
+
+回到仓库根目录运行 `pnpm lesson test 9.15`，8 条要求中应满足 3 条。
+
+### 第 2 步：存笔记和批量导入
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/test/java/com/mll/runs/RunTransactionsTest.java" region="test-limit"
+```
+
+一次运行最多 3 条笔记，第 4 条抛出了 `NoteLimitException`，却还是存了进去。它继承的是 `Exception`，默认不回滚。`NoteService` 的 `save` 换成：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/NoteService.java" region="save"
+```
+
+为什么先写入、再数、超了就回滚，而不是先查有几条？因为 `countNote` 是一条 `update`，会锁住这一行直到事务结束：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/RunStore.java" region="counters"
+```
+
+两个请求同时来存第 3 条和第 4 条，后一个要等前一个提交，读到的一定是最新的数。先 `select count(*)` 再插入，两边都会读到 2。给方法加 `synchronized` 也挡不住，原因在下面「常见错误」里。
+
+接着是批量导入：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/test/java/com/mll/runs/RunTransactionsTest.java" region="test-import"
+```
+
+`importAll` 自己有事务，`save` 加入了它。第二条笔记失败，整个事务被标记，前后存进去的也都没了。这里有三种改法：
+
+| 改法 | 一条失败时 | 要几个连接 |
+| --- | --- | --- |
+| 去掉 `importAll` 的事务 | 只影响它自己 | 1 |
+| `save` 改成 `NESTED` | 只退回到保存点 | 1 |
+| `save` 改成 `REQUIRES_NEW` | 只影响它自己 | 2 |
+
+第三种最容易想到，也最容易出事：第二个测试先借走 2 个连接，只剩 1 个，它就会自己等自己。
+
+前两种的区别在中途崩溃时：去掉事务的，已经存好的留着；`NESTED` 的，整批都没有。`NESTED` 还有一个坑，下一步会遇到：退回到保存点不算事务回滚，那条失败的笔记发布过的事件，外层提交后照样会通知出去。导入笔记适合第一种，存了多少算多少。`NoteImporter` 里去掉 `@Transactional` 和它的导入，方法体不变：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/NoteImporter.java" region="import"
+```
+
+再判题，应满足 6 条。
+
+### 第 3 步：提交之后再通知
+
+最后一个测试存 4 条笔记，第 4 条回滚了，订阅者却收到了：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/test/java/com/mll/runs/RunTransactionsTest.java" region="test-feed"
+```
+
+`RunLog.append` 在事务里直接调用了 `feed.publish`。改成发布一个应用事件，由 `RunFeed` 在提交之后再推。`RunLog.java` 整个换成：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/RunLog.java"
+```
+
+`MANDATORY` 是给以后的人留的：谁在没有事务的地方调用 `append`，马上会得到 `No existing transaction found for transaction marked with propagation 'mandatory'`，而不是事件写进了表、通知却悄悄丢了。
+
+`RunFeed` 的 `publish` 加上注解：
+
+```java file="../../../../lessons/stage-9/9-15-transactions/solution/src/main/java/com/mll/runs/RunFeed.java" region="publish"
+```
+
+导入是 `org.springframework.transaction.event.TransactionalEventListener`。
+
+判题 8 条全部满足后，在仓库根目录看看效果：
+
+```bash
+pnpm lesson demo 9.15 --mine
+```
+
+```text title="运行输出"
+第一幕：新建并执行一次运行
+   订阅者收到 1 run.started，这时别的连接读到 1 条事件
+   订阅者收到 2 run.completed，这时别的连接读到 2 条事件
+   runs：succeeded
+   messages：user：今天的安排、assistant：你说的是：今天的安排
+   events：1 run.started、2 run.completed
+   notes：（空）
+第二幕：用户的消息是空的
+   抛出 DataIntegrityViolationException
+   runs：（空）
+   messages：（空）
+   events：（空）
+   notes：（空）
+第三幕：回复太长，run.completed 事件写不进去
+   订阅者收到 1 run.started，这时别的连接读到 1 条事件
+   订阅者收到 2 run.failed，这时别的连接读到 2 条事件
+   runs：failed
+   messages：user：长文
+   events：1 run.started、2 run.failed
+   notes：（空）
+第四幕：导入 5 条笔记，第 2 条没有内容
+   订阅者收到 1 run.started，这时别的连接读到 1 条事件
+   订阅者收到 2 tool.completed，这时别的连接读到 2 条事件
+   订阅者收到 3 tool.completed，这时别的连接读到 3 条事件
+   订阅者收到 4 tool.completed，这时别的连接读到 4 条事件
+   返回 ImportResult[saved=3, skipped=[待办, 地点]]
+   runs：running
+   messages：user：导入笔记
+   events：1 run.started、2 tool.completed、3 tool.completed、4 tool.completed
+   notes：预算、日程、名单
+```
+
+第三幕里，回复和 `run.completed` 都没有留下，只有失败的记录。第四幕的订阅者只收到存成功的 3 条，每次收到时，别的连接都已经读得到。
+
+想看这些事务是怎么开始和结束的，把 `application.yml` 最后两行的 `#` 去掉再运行一次。
 
 ## 常见错误
 
-### 把 REQUIRED 当成总是新建事务
+<Callout type="warning" title="贴了 @Transactional，出错以后数据还是写了一半">
+  多半是同一个类里自己调自己，没有经过代理。打开事务日志，找不到这个方法的 `Getting transaction for`，就是它。把方法移到另一个 Bean，或者用 `TransactionTemplate`。
+</Callout>
 
-有外层事务时，`REQUIRED` 会加入外层。内层失败即使被外层捕获，外层提交仍会因为 rollback-only 而丢弃 pending。
+<Callout type="warning" title="抛出了自己定义的异常，前面的写入却提交了">
+  异常继承的是 `Exception`。默认只对 `RuntimeException` 和 `Error` 回滚，加上 `rollbackFor = Exception.class`，或者让业务异常继承 `RuntimeException`。
+</Callout>
 
-### 以为 REQUIRES_NEW 只换一个列表
+<Callout type="warning" title="异常已经捕获了，最后还是抛出 UnexpectedRollbackException">
+  内层方法加入了外层的事务，异常经过内层的代理时，整个事务已经被标记为只能回滚。去掉外层的事务，或者内层改用 `NESTED`。不要去捕获这个异常当作没事，数据确实没有写进去。
+</Callout>
 
-它需要挂起外层上下文。内层成功提交后，外层再失败，内层结果仍然存在。
+<Callout type="warning" title="请求一多就借不到连接，数据库却很闲">
+  两种常见原因：事务里调用了模型或别的网络接口；外层事务里又调用了 `REQUIRES_NEW` 的方法，一个请求要占两个连接。先缩短事务、去掉嵌套，再考虑调大连接池。
+</Callout>
 
-### 以为类内调用会触发代理
+<Callout type="warning" title="给方法加了 synchronized，同时存笔记还是超过上限">
+  `synchronized` 在方法返回时就放开了，提交却在代理里，还要晚一点。这中间另一个线程进来数，看不到还没提交的那条。锁要一直拿到提交之后：用 `update` 或 `for update` 锁住数据库里的那一行。而且 `synchronized` 只管一个进程，多开一个实例就没用了，9.17 的消费者也会遇到同样的问题。
+</Callout>
 
-`this.auditNewBody()` 只是普通 Java 调用，不会经过代理入口，也不会应用 `REQUIRES_NEW`。
+<Callout type="warning" title="刚插入的一行，紧接着的语句说它不存在">
+  后一条语句在别的线程里执行，用的是另一个连接，看不到还没提交的数据。检查事务里有没有 `CompletableFuture`、`parallelStream()`、`@Async`，改成在同一个线程里顺序执行。
+</Callout>
 
-### 复用失败事务的 pending
-
-失败边界必须丢弃，重试应通过代理创建新的上下文。
+<Callout type="warning" title="页面收到了通知，去查却没有这条数据">
+  通知在提交之前就发出去了，事务后来还可能回滚。用 `@TransactionalEventListener`，等提交以后再发。
+</Callout>
 
 ## 自测题
 
-<Quiz question="REQUIRED 在已有外层事务时做什么？" options={['加入外层并共享回滚结果','永远创建独立事务','跳过所有写入','把外层立即提交']} answer={1} explanation="已有上下文时 REQUIRED 加入外层，内层失败会令外层 rollback-only。" />
-<Quiz question="REQUIRES_NEW 的独立性体现在哪里？" options={['只把异常改成 checked 异常','挂起外层并单独提交或回滚','让所有写入立即可见','关闭外层事务后不再恢复']} answer={2} explanation="内层先完成自己的边界，再恢复外层上下文。" />
-<Quiz question="为什么 throughProxy=false 会失去 REQUIRES_NEW？" options={['账本不支持字符串','REQUIRED 总是优先','类内调用绕过代理入口','异常会自动改写方法']} answer={3} explanation="只有经过代理的方法入口才会创建传播边界。" />
-<Quiz question="独立审计失败但被捕获时，外层为什么还能提交？" options={['所有异常都会提交','审计写入没有事务','捕获异常会提交全部 pending','失败发生在独立上下文，外层没有被标记 rollback-only']} answer={4} explanation="REQUIRES_NEW 丢弃自己的 pending，不污染外层上下文。" />
-<Quiz question="外层失败时，为什么代理创建的成功审计仍保留？" options={['外层回滚会复制审计事件','审计上下文已经独立提交','审计事件写在 pending 中','类内自调用自动提交']} answer={2} explanation="独立上下文提交直接写入账本，随后外层回滚不会撤销它。" />
-<Quiz question="失败后重试应怎么做？" options={['继续追加旧 pending','手动删除账本最后一条','通过代理创建新的事务上下文','把异常吞掉后复用上下文']} answer={3} explanation="失败边界已经结束，重试必须使用新上下文。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`save` 贴了 `@Transactional`，先插入一行，再抛出 `throw new IOException()`。调用方从别的 Bean 调用它，之后表里有没有这一行？"
+  options={['没有，抛出异常就会回滚', '有，受检异常默认不回滚', '没有，除非写了 `noRollbackFor`', '不确定，取决于数据库的隔离级别']}
+  answer={2}
+  explanation="IOException 是受检异常，默认只对 RuntimeException 和 Error 回滚，所以事务提交了，调用方也照样收到异常。要回滚就写 rollbackFor = Exception.class。隔离级别管的是并发时能看到什么，和这里无关。"
+/>
+
+<Quiz
+  type="single"
+  question="外层和内层方法都是默认的 `@Transactional`，在两个 Bean 里。内层插入一行后抛出 `IllegalStateException`，外层用 `catch` 接住，然后正常返回。调用外层会得到什么？"
+  options={['正常返回，外层写的留下，内层写的没有', '正常返回，两边写的都留下', '抛出 `IllegalStateException`，都没有留下', '抛出 `UnexpectedRollbackException`，都没有留下']}
+  answer={4}
+  explanation="只有一个事务，内层是加入进去的。异常经过内层的代理时，整个事务被标记为只能回滚；外层提交时发现标记，改成回滚并抛出 UnexpectedRollbackException。第一项是内层用 NESTED 时的结果。"
+/>
+
+<Quiz
+  type="single"
+  question="`OrderService.submit()` 没有注解，里面调用同类的 `pay()`，`pay()` 贴了 `@Transactional(propagation = Propagation.REQUIRES_NEW)`。从控制器调用 `submit()`，`pay()` 里有没有事务？"
+  options={['没有，调用没有经过代理', '有，REQUIRES_NEW 总会新开一个', '有，但和 `submit()` 是同一个', '没有，启动时就会报错']}
+  answer={1}
+  explanation="传播方式由代理来执行，this.pay() 没有经过代理，注解上写什么都不会被读到。这种失效不报错，要靠事务日志或 isActualTransactionActive() 看出来。"
+/>
+
+<Quiz
+  type="single"
+  question="连接池最多 10 个连接。每个请求在一个事务里调用一次 `REQUIRES_NEW` 的方法。10 个请求同时到达，最坏会怎样？"
+  options={['都能完成，新事务用的是同一个连接', '数据库检测到死锁，中止其中一个', '10 个请求各占一个连接，都在等第二个，直到超时', '第 10 个请求开始排队，前 9 个不受影响']}
+  answer={3}
+  explanation="外层事务挂起时不归还连接，内层必须另借一个。10 个都被外层拿走，谁也借不到第二个。数据库看不到这种等待，它没有锁冲突，所以不会替你解开，只能等 connection-timeout。"
+/>
+
+<Quiz
+  type="multi"
+  question="一个事务方法要写三张表，中间还要调用模型生成摘要，约 5 秒。哪些做法是对的？"
+  options={['先调用模型，拿到摘要后再调用另一个 Bean 的事务方法写三张表', '保持原样，把线程换成虚拟线程', '调用模型的部分用 `CompletableFuture` 放到别的线程，在事务里 `join()` 等它', '在事务外调用模型，再用 `TransactionTemplate` 包住三次写入']}
+  answer={[1, 4]}
+  explanation="两种正确做法都让事务只包住写入。虚拟线程让线程不再紧张，连接还是占着 5 秒。放到别的线程再 join，事务方法仍然在等，连接一样占着。"
+/>
+
+<Quiz
+  type="single"
+  question="发布事件的方法忘了开事务，监听方法贴着 `@TransactionalEventListener`。会发生什么？"
+  options={['监听方法立即执行', '监听方法不执行，也没有任何提示', '抛出 `IllegalTransactionStateException`', '事件先存着，等下一个事务提交时执行']}
+  answer={2}
+  explanation="没有事务就没有「提交之后」，事件默认被丢掉。给发布的方法加上 MANDATORY，忘了开事务时才会抛出 IllegalTransactionStateException。立即执行是普通的 @EventListener。"
+/>
+
+<Quiz
+  type="single"
+  question="`report()` 上写着 `isolation = Isolation.SERIALIZABLE`，被一个默认的 `@Transactional` 方法调用。`report()` 里的查询用的是哪个隔离级别？"
+  options={['数据库的默认级别，因为它加入了外面的事务', 'SERIALIZABLE，方法上写了就以它为准', '外层先降级，调用结束再恢复', '启动时报错，两个级别不一致']}
+  answer={1}
+  explanation="隔离级别在事务开始时定下，中途不能改。report() 加入了已有的事务，它自己写的级别被忽略，也不提醒。要让它生效，得由它来开始事务，或者把级别写在最外面的方法上。"
+/>
 
 ## 练习
 
-- 验证 REQUIRED 成功转账提交 debit 和 credit。
-- 验证 REQUIRED 失败不留下任何 pending 写入。
-- 验证代理调用的 REQUIRES_NEW 失败不会污染外层订单。
-- 验证代理调用的 REQUIRES_NEW 成功在外层失败后仍保留。
-- 验证类内自调用绕过 REQUIRES_NEW，内外写入一起回滚。
-- 验证失败后重试使用干净事务并成功提交。
+在 `workspace/9.15` 里按「动手写」修好这个服务。判题会检查 8 条要求，看的是数据库里实际留下了什么，不看你用了哪个注解。判题还会临时给表加约束，让其中某一次写入失败，靠事先检查参数是躲不开的；它还会在写到一半时从另一个连接去看，出错以后再手工删掉也不行。下面的命令都在仓库根目录执行：
 
-```text title="开始"
-pnpm lesson start 9.15
-```
-```text title="判题"
-pnpm lesson test 9.15
-```
-```text title="看效果"
-pnpm lesson demo 9.15
-```
+- 新建运行时，运行、用户消息和 run.started 事件要么全部写入，要么一条都不留
+- 运行结束时，状态、回复和 run.completed 事件要么全部写入，要么只留下失败的记录
+- 等待模型回复期间，不占用数据库连接
+- 一次运行最多保存 3 条笔记，超出时抛出 NoteLimitException，没存成的笔记和事件都不留下
+- 批量导入时，存不进去的笔记只跳过自己，其余照常保存，并如实返回结果
+- 连接池只剩一个空闲连接时，批量导入也能完成
+- 订阅者在事务提交之后才收到通知，这时别的连接已经读得到这条事件
+- 事务回滚时，订阅者收不到通知
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.15" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.15" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.15 --mine" />
+
+做完后还有两个选做题，不判题：
+
+1. 把 `NoteImporter` 改成 `NESTED` 的写法：外层保留事务，`save` 用保存点。打开事务日志，找出和保存点有关的话。再判题，会有一条不满足，它就是第 2 步说的那个坑。
+2. 给 `RunService` 加一个 `cancel(runId)`：状态改成 `cancelled`，追加 `run.cancelled` 事件。想一想，模型正在回复时取消，`finish` 随后会怎样，`RunStore.endRun` 的条件起了什么作用。你会看到 `execute` 抛出 `IllegalStateException`，这不是写错了：`finish` 回滚以后，`fail` 也因为运行已经结束而失败，数据是对的，状态是 `cancelled`，没有多出来的回复。
 
 ## 小结
 
-代理入口决定传播边界。`REQUIRED` 加入外层并共享 rollback-only，`REQUIRES_NEW` 挂起外层并独立完成。类内自调用绕过代理，所以不会触发声明式事务的传播配置。
+- `@Transactional` 靠代理生效：代理开始事务，把连接绑在当前线程上，方法正常返回就提交，抛出异常就回滚。
+- 没经过代理就没有事务：自己调自己、`final` 和 `private` 方法、自己 `new` 的对象、`@PostConstruct`。
+- 默认只对 `RuntimeException` 和 `Error` 回滚，受检异常会提交。
+- 内层加入外层的事务后失败，整个事务都只能回滚，外层捕获了也没用，提交时得到 `UnexpectedRollbackException`。
+- 事务跟着线程走，从方法开始到结束占着一个连接。事务里不换线程，不等网络。
+- `REQUIRES_NEW` 要同时占两个连接，连接池不够时自己等自己。能不嵌套就不嵌套。
+- 通知放在提交之后，用 `@TransactionalEventListener`。必须送达的用发件箱。
+- 拿不准时打开事务日志，看 `Creating`、`Participating`、`commit`、`rollback` 这几句。
 
 ## 延伸阅读
 
-- [Spring Framework Transaction Management](https://docs.spring.io/spring-framework/reference/data-access/transaction.html)
+<ReadingList
+  links={[
+    { title: 'Spring 官方文档：声明式事务', href: 'https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative.html' },
+    { title: 'Spring 官方文档：回滚规则', href: 'https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html' },
+    { title: 'Spring 官方文档：事务传播', href: 'https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html' },
+    { title: 'Spring 官方文档：事务事件', href: 'https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html' },
+    { title: 'HikariCP：连接池该设多大', href: 'https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing' },
+  ]}
+/>

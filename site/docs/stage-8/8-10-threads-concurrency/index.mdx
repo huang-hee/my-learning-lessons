@@ -2,10 +2,11 @@
 lesson: '8.10'
 language: rust
 goals:
-  - 说清工作线程何时执行，以及接收方如何知道一批消息已经收完
+  - 说清 `thread::spawn` 和 `thread::scope` 的差别，借用报 `E0373` 时会改
   - 判断一个值能否移到另一个线程，或者借给多个线程使用
-  - 写出按输入位置返回结果的双线程批量处理器
-  - 说清单条核对失败与工作线程 panic 对批次结果的影响
+  - 在锁、原子类型和通道之间做选择，说清 `Arc<Mutex<T>>` 每一层管什么
+  - 写出两条线程一起干活、排队有上限、出错能收尾的处理器
+  - 看出死锁、持锁过久和「并行反而更慢」，并知道怎么改
 prerequisites:
   - '8.5'
   - '8.7'
@@ -14,7 +15,7 @@ prerequisites:
 
 ## 为什么需要
 
-一批差旅申请共用同一套制度。每条申请可以单独核对。假设第 1 条申请查得慢，第 2 条先核对完，调用方仍需要把核对结果放回表格对应的那一行。第 1 条超额时，第 2 条也要继续核对。
+一批差旅申请共用同一套制度，每条可以单独核对。一条一条来，电脑的十几个核只用上一个。分给几条线程同时做，就会遇到新问题：第 2 条先核对完，结果怎么放回第 2 行？几条线程一起更新「已核对多少条」，会不会少数几条？申请来得比核对快，会不会把内存占满？
 
 先在仓库根目录运行参考程序。
 
@@ -29,37 +30,444 @@ pnpm lesson demo 8.10
 第 2 幕 · 批量核对
 第 1 条：Err(OverLimit { claimed: 540, limit: 500 })
 第 2 条：Ok(650)
-第 3 条：Ok(450)
+第 3 条：Ok(420)
+第 3 幕 · 边读边核对
+通过 3 条，未通过 2 条
 ```
 
-同样是 540 元，差旅库的 v1 查到每晚 500 元限额，v2 查到 650 元。第 3 条用财务库的同名制度，本课为它设定每晚 450 元的示例限额。整批输出保持输入顺序，单条失败留在原位。判题还会安排两条核对互相等对方到达，验证它们可以重叠进行。
+第 2 幕手上已有全部申请，结果保持输入顺序，单条失败留在原位。第 3 幕从一段文本里边读边核对，只要汇总。两幕都是两条线程在做。
 
-本节把批量核对分给两条线程。下一节 8.11 会处理并发网络请求，那时再看等待 I/O 的任务怎样让出执行机会。
+「会不会少数几条」这个问题，你在 JavaScript 里也见过。几个 `Promise.all` 里的任务都执行 `const n = total; await save(); total = n + 1`，`await` 期间别人改过 `total`，最后照样少数。这叫**竞态**，和有几条线程无关。不过 JS 只会在 `await` 处换人，两个 `await` 之间的代码不会被打断。
+
+Rust 的几条线程真的同时跑，用的是同一份内存。两条线程同时访问同一块内存，至少一条在写，又没有加锁，这叫**数据竞争**。Web Worker 默认把数据复制一份送过去，所以很少碰到它。编译器能挡住数据竞争，挡不住竞态。这节课看哪些错它替你挡，哪些要自己当心。
 
 ## 原理
 
-### 启动、传递、收尾
+本节示例在同一个目录下运行：
 
-线程是操作系统可以独立调度的一条执行路径。创建两条线程后，操作系统可以交替运行它们，也可以在多核上同时运行。像前端把计算搬到两个 Web Worker 一样，调用方发出工作后可以独立接收结果。把两个同步函数放进 `Promise.all` 则仍在调用它们的 JavaScript 线程上执行。Rust 的 scoped 线程还能安全地借用这批申请和核对函数，借用受 `thread::scope` 的边界约束。
+```bash
+cd lessons/stage-8/8-10-threads-concurrency/examples
+```
 
-给每条申请保留原位置，然后按位置轮流分给工作线程 A 和 B。每条线程拿到一个 `Sender`，向同一个接收端发 `(位置, 结果)`。主线程先收完消息，再用 `join` 等每条线程结束，最后按位置排序。这个练习用固定分工，单条工作量差异大时，两边可能一边先空闲。
+### 启动一条线程，等它结束
 
-<Figure
-  name="stage-8/8-10-threads-concurrency/thread-results"
-  caption="图 1　批量核对的分工、消息接收与线程回收"
-  alt="输入申请和核对函数借给两条工作线程。线程 A 核对位置零、二、四，线程 B 核对位置一、三、五。两条线程各自发送位置和结果到同一个通道。协调线程收完消息，再等待两条线程结束，按位置归位或返回批次错误。"
-/>
+线程是操作系统可以单独调度的一条执行路径。多核时几条线程真的同时跑，核不够时轮流跑。
 
-### 通道空了和通道关了有何区别
-
-先复现一个看起来已经结束的通道。工作用的发送端已经释放，原始发送端仍在。示例用 `try_recv()` 观察状态，这样程序会立即打印结果。
-
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/channel_close.rs" lines="1-13"
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/spawn_join.rs" lines="1-12"
 ```
 
 ```bash
-rustc --edition=2024 lessons/stage-8/8-10-threads-concurrency/examples/channel_close.rs -o /tmp/mll-channel-close
-/tmp/mll-channel-close
+cargo run -q --bin spawn_join
+```
+
+```text title="运行输出"
+主线程继续往下走
+3 条里 2 条超额
+```
+
+`thread::spawn` 收一个闭包，在新线程里执行，自己马上返回一个句柄。`join()` 等它结束，并拿到闭包的返回值。工作线程 panic 不会带倒主线程，`join()` 会返回 `Err`，要不要继续由你决定。
+
+不 `join` 会怎样？`main` 一结束，整个进程退出，没做完的线程直接消失。
+
+闭包前面的 `move` 把用到的 `claims` 搬进去。去掉它，又想在后面用 `claims`：
+
+```bash
+cargo check -q --bin bad_borrow
+```
+
+```text title="运行输出（节选）"
+error[E0373]: closure may outlive the current function, but it borrows `claims`, which is owned by the current function
+ --> src/bin/bad_borrow.rs:5:32
+  |
+5 |     let worker = thread::spawn(|| claims.len());
+  |                                ^^ ------ `claims` is borrowed here
+  |                                |
+  |                                may outlive borrowed value `claims`
+  |
+note: function requires argument type to outlive `'static`
+ --> src/bin/bad_borrow.rs:5:18
+  |
+5 |     let worker = thread::spawn(|| claims.len());
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: to force the closure to take ownership of `claims` (and any other referenced variables), use the `move` keyword
+  |
+5 |     let worker = thread::spawn(move || claims.len());
+  |                                ++++
+```
+
+[8.3](/stage-8/8-3-lifetimes/) 见过这条错误。`note` 说 `spawn` 要求参数满足 `'static`，也就是不能带着会过期的借用。就算下一行就 `join`，编译器也只看签名，签名没有保证会等。
+
+三种改法，看之后还要不要这份数据：
+
+| 情况 | 改法 |
+| --- | --- |
+| 之后不用了 | 加 `move`，所有权搬进去 |
+| 线程要一直运行，大家都要用 | 用 `Arc` 包起来，每条线程克隆一个句柄再 `move` |
+| 函数返回前线程就会结束 | 用 `thread::scope`，直接借用 |
+
+### `thread::scope` 保证等到结束，所以能借
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/scope_borrow.rs" lines="1-14"
+```
+
+```bash
+cargo run -q --bin scope_borrow
+```
+
+```text title="运行输出"
+[480, 540, 610, 300] 里 2 条超额
+```
+
+两条线程各借走半个切片，闭包 `over` 也是借用，没有 `move`，没有复制，之后还能打印 `claims`。
+
+`thread::scope` 给你一个 `scope`，用它启动的线程一定在 `scope(…)` 返回之前结束。你没写 `join`，它也会替你等。有了这个保证，借用外面的变量就不会过期。练习用的就是它。需要线程活得比当前函数久，例如后台任务，才用 `spawn`。
+
+### `Send` 和 `Sync`：谁能过线程
+
+把 `Rc` 送进线程，8.8 见过的那个只适合单线程的计数指针：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/bad_rc.rs" lines="1-7"
+```
+
+```bash
+cargo check -q --bin bad_rc
+```
+
+```text title="运行输出（节选）"
+error[E0277]: `Rc<String>` cannot be sent between threads safely
+   --> src/bin/bad_rc.rs:5:32
+    |
+  5 |     let worker = thread::spawn(move || println!("{}", policy.as_str()));
+    |                  ------------- -------^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |                  |             |
+    |                  |             `Rc<String>` cannot be sent between threads safely
+    |                  |             within this `{closure@src/bin/bad_rc.rs:5:32: 5:39}`
+    |                  required by a bound introduced by this call
+    |
+    = help: within `{closure@src/bin/bad_rc.rs:5:32: 5:39}`, the trait `Send` is not implemented for `Rc<String>`
+note: required because it's used within this closure
+   --> src/bin/bad_rc.rs:5:32
+    |
+  5 |     let worker = thread::spawn(move || println!("{}", policy.as_str()));
+    |                                ^^^^^^^
+note: required by a bound in `spawn`
+   --> ~/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/std/src/thread/functions.rs:128:8
+    |
+125 | pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+    |        ----- required by a bound in this function
+...
+128 |     F: Send + 'static,
+    |        ^^^^ required by this bound in `spawn`
+```
+
+`Rc` 的计数是普通的加一减一，两条线程同时改会算错，算错就会提前释放内存。编译器怎么知道？标准库里有两个没有方法的 trait，叫标记 trait：
+
+- `T: Send`：一个 `T` 的**所有权**可以交给另一条线程。
+- `T: Sync`：一个 `T` 可以**同时借给**几条线程，也就是 `&T` 满足 `Send`。
+
+`spawn` 的签名要求 `F: Send + 'static`，8.3 只读懂了一半，现在齐了。一个闭包能不能送，看它抓住的每样东西能不能送。
+
+这两个 trait 平时不用自己写，编译器按字段推导：所有字段都满足，整个类型就满足。所以你的结构体里只要藏了一个 `Rc`，报错就会顺着字段一层层指过来。常见的几种：
+
+| 类型 | `Send` | `Sync` | 原因 |
+| --- | --- | --- | --- |
+| `String`、`u32`、`Vec<String>` | 是 | 是 | 普通数据 |
+| `Rc<T>` | 否 | 否 | 计数不是原子操作 |
+| `RefCell<T>` | 是 | 否 | 整个搬走没问题，同时借用时借用计数会乱 |
+| `Arc<RefCell<T>>` | 否 | 否 | `Arc` 只管计数，里面的 `RefCell` 照样不能共用 |
+| `Arc<Mutex<T>>` | 是 | 是 | 锁保证同一时刻只有一个在用 |
+| `MutexGuard<T>` | 否 | 是 | 在哪条线程上锁，就要在哪条线程放开 |
+| `*const T`、`*mut T` | 否 | 否 | 裸指针只是个地址，编译器不知道那块内存归谁管 |
+
+第三行可以这样看到：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/bad_refcell.rs" lines="1-8"
+```
+
+```bash
+cargo check -q --bin bad_refcell
+```
+
+```text title="运行输出（节选）"
+error[E0277]: `RefCell<i32>` cannot be shared between threads safely
+   --> src/bin/bad_refcell.rs:6:21
+    |
+  6 |         scope.spawn(|| println!("{}", limit.borrow()));
+    |               ----- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `RefCell<i32>` cannot be shared between threads safely
+    |               |
+    |               required by a bound introduced by this call
+    |
+    = help: the trait `Sync` is not implemented for `RefCell<i32>`
+    = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` instead
+    = note: required for `&RefCell<i32>` to implement `Send`
+```
+
+闭包只抓住了 `&RefCell`，要送过去就得 `RefCell: Sync`。`note` 建议换成 `RwLock`，下面会讲。
+
+最后一行的裸指针要到 [8.13](/stage-8/8-13-unsafe-ffi/) 才会用到，先认得报错就行。结构体里包了一个 C 库给的地址：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/bad_raw_pointer.rs" lines="3-10"
+```
+
+```bash
+cargo check -q --bin bad_raw_pointer
+```
+
+```text title="运行输出（节选）"
+error[E0277]: `*mut u32` cannot be sent between threads safely
+   --> src/bin/bad_raw_pointer.rs:8:32
+    |
+  8 |     let worker = thread::spawn(move || drop(handle));
+    |                  ------------- -------^^^^^^^^^^^^^
+    |                  |             |
+    |                  |             `*mut u32` cannot be sent between threads safely
+    |                  |             within this `{closure@src/bin/bad_raw_pointer.rs:8:32: 8:39}`
+    |                  required by a bound introduced by this call
+    |
+    = help: within `{closure@src/bin/bad_raw_pointer.rs:8:32: 8:39}`, the trait `Send` is not implemented for `*mut u32`
+note: required because it appears within the type `Handle`
+```
+
+如果 C 库的文档写明这个句柄可以换线程使用，才能手写 `unsafe impl Send for Handle {}`。`unsafe` 的意思是「编译器没法检查，我来担保」。担保是假的会怎样？`Cell` 不满足 `Sync`，硬写上：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/unsafe_sync.rs" lines="3-22"
+```
+
+```bash
+cargo run -q --bin unsafe_sync
+```
+
+```text title="运行输出（数字每次不同）"
+16643
+```
+
+编译通过，四条线程各加 1 万次，少了一大半。这是真正的数据竞争，除了数字不对，还可能出现任何结果。看到 `cannot be sent` 时，先换成 `Arc`、`Mutex`，不要用 `unsafe impl` 让它闭嘴。
+
+借和搬的差别，在自己写泛型函数时最容易碰到：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/bad_move_check.rs" lines="1-15"
+```
+
+`where` 把类型约束挪到签名后面，意思和写在尖括号里一样，约束长时好读。
+
+```bash
+cargo check -q --bin bad_move_check
+```
+
+```text title="运行输出（节选）"
+error[E0277]: `F` cannot be sent between threads safely
+   --> src/bin/bad_move_check.rs:8:34
+    |
+  8 |         let worker = scope.spawn(move || claims.iter().filter(|c| check(**c)).count());
+    |                            ----- -------^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |                            |     |
+    |                            |     `F` cannot be sent between threads safely
+    |                            |     within this `{closure@src/bin/bad_move_check.rs:8:34: 8:41}`
+    |                            required by a bound introduced by this call
+```
+
+`move` 把 `check` 本身也搬进线程，于是要求 `F: Send`，签名却只写了 `Sync`。`help` 建议加上 `Send`，能编译，但也多要求了调用方一件事，而且第二条线程就没有 `check` 可搬了。更好的办法是在外面先写一行 `let check = &check;`：`move` 搬走的变成这个引用，`&F` 要能送，只需 `F: Sync`。练习里就有这一行。
+
+对照一下。后面会学的 Go（10.4）和 Java（9.9）编译时不管这些，漏了同步，要靠运行时的竞争检测或者线上出错才知道。Python 有 GIL（3.8），字节码不会真的同时执行，但「读出来、加一、写回去」中间照样会被打断。Rust 把「能不能共用」放进类型，漏了就编译不过，这叫没有**数据竞争**。
+
+### `Arc<Mutex<T>>`，两层各管一件事
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/shared_total.rs" lines="1-22"
+```
+
+```bash
+cargo run -q --bin shared_total
+```
+
+```text title="运行输出"
+40000
+```
+
+从外往里读：`Arc` 让四条线程**都拥有**同一个东西，最后一个用完才释放；`Mutex` 让同一时刻只有一个**能改**。只有 `Arc`，里面只读。只有 `Mutex`，`spawn` 拿不到共用的所有权。用 `thread::scope` 时可以直接借 `&Mutex`，外面那层就省了。
+
+`lock()` 会一直等到轮到自己，返回一个守卫。隔着守卫读写里面的值，守卫离开作用域时自动放开锁，没有 `unlock` 可忘。Java 的锁和数据是两样东西，靠自觉先锁再用；Rust 把数据放在锁里面，不拿锁就碰不到。
+
+但锁只保证每一次拿着的时候没人打扰。把一步拆成两次拿锁：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/two_locks.rs" lines="1-16"
+```
+
+```bash
+cargo run -q --bin two_locks
+```
+
+```text title="运行输出（数字每次不同）"
+16916
+```
+
+编译通过，没有数据竞争，结果还是错的。第一行读到 5，放开锁，别的线程改成 6，第二行又写回 6，丢了一次。这就是开头那种竞态，两次加锁之间相当于有一个 `await`，编译器看不出来。规矩是：**读、算、写要在同一次持锁里完成。**
+
+持锁的线程 panic 了怎么办？数据可能只改了一半。标准库把这把锁标成**中毒**，之后每次 `lock()` 都返回 `Err`：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/poison.rs" lines="3-18"
+```
+
+```bash
+cargo run -q --bin poison
+```
+
+```text title="运行输出（崩溃时的线程编号每次不同）"
+thread '<unnamed>' (44506997) panicked at src/bin/poison.rs:9:13:
+写到一半出错
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+工作线程 panic 了：true
+锁中毒，里面是 [480, 540]
+```
+
+所以 `lock()` 要处理 `Result`。大多数程序写 `expect`：别的线程已经在半路崩溃，跟着停下来最安全。确定数据没坏时，用 `into_inner()` 取出守卫继续用。
+
+### 守卫活多久，锁就占多久
+
+持锁时间越短越好。最隐蔽的一种占着不放，是在循环条件里拿锁：
+
+```text title="两种写法"
+// 每次取一条，循环体执行时锁还占着
+while let Ok(claim) = receiver.lock().unwrap().recv() { 核对(claim); }
+
+// 取完这一句，锁就放开了
+loop {
+    let next = receiver.lock().unwrap().recv();
+    let Ok(claim) = next else { break };
+    核对(claim);
+}
+```
+
+守卫是个没有名字的临时值。`while let`、`if let`、`match` 里的临时值，要活到整个花括号结束；普通的 `let` 语句里，活到分号。第一种写法下，两条线程都启动了，却只能一条一条地做。没有报错，只是慢。练习会让你避开它。
+
+### 死锁
+
+两把锁，两条线程各拿一把，再等对方手上那把，就都停住了：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/deadlock.rs" lines="13-30"
+```
+
+`both_hold_one` 是一个 `Barrier`，等到两条线程都走到这里才放行，用来让死锁每次都发生。`finished` 是一个通道，最多等 1 秒。
+
+```bash
+cargo run -q --bin deadlock
+```
+
+```text title="运行输出（前两行的先后不固定）"
+财务→差旅：拿到第一把，等第二把
+差旅→财务：拿到第一把，等第二把
+等了 1 秒：timed out waiting on channel
+```
+
+真实程序里没有这个超时，现象是不动、不报错、CPU 占用接近零。定位的办法是看每条线程停在哪里：macOS 上 `sample 进程号`，Linux 上用调试器附加进程，会看到两条线程的最末几层都是 `Mutex::lock`，往上几层就是你的代码。
+
+避免的办法，按优先顺序：
+
+1. 一次只拿一把锁。先取出需要的值，放开，再去拿另一把。
+2. 非要两把时，全程序按同一个顺序拿，例如按账户编号从小到大。后面马上试。
+3. **持锁时不调用别人传进来的函数**。你不知道它会不会回头再拿同一把锁。标准库的锁不能重复进入，同一条线程对同一把锁锁两次，也会永远等下去或者 panic。Java 的 `synchronized` 可以重复进入，照搬过来就会卡住。
+
+按第 2 条改好的版本，不管往哪边转，都先拿差旅再拿财务：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/lock_order.rs" lines="15-29"
+```
+
+```bash
+cargo run -q --bin lock_order
+```
+
+```text title="运行输出"
+完成 1 笔
+完成 2 笔：差旅 1200，财务 800
+```
+
+这里的 `Barrier` 默认不等。如果只在 `deadlock.rs` 里换顺序，却留着 `both_hold_one.wait()`，仍然会卡住。加上参数 `barrier` 可以看到：
+
+```bash
+cargo run -q --bin lock_order barrier
+```
+
+```text title="运行输出"
+等了 1 秒：timed out waiting on channel
+```
+
+先拿到差旅的线程，抱着锁在 `Barrier` 等另一条；另一条拿不到差旅，永远走不到 `Barrier`。等锁和等 `Barrier` 凑成了一个新的环。所以只统一顺序还不够，还要看拿着锁时在等什么。
+
+**拿着保护共享数据的锁时，别去等**：别 `join()`，别 `recv()`，别往可能满的有界通道里 `send()`，也别读写文件和网络。你等的那条线程如果也要这把锁，就是死锁。它不要这把锁，也不会死锁，但别的线程想看一眼数据，都得陪着你等。先取出需要的值，放开锁，再去等。
+
+上一小节的 `receiver.lock().unwrap().recv()` 不违反这一条。几条工作线程共用一个接收端，这把锁保护的就是接收端本身，不拿锁就没法 `recv()`，这是标准写法。它不会死锁，因为发送的一方从不碰这把锁，随时能把消息送进来。排在后面的工作线程本来就在等下一条，陪着等也没有损失。要守住的只有一点：取到就放开锁，再去核对。
+
+### 读多写少用 `RwLock`
+
+`Mutex` 不分读写。`RwLock` 允许很多个 `read()` 同时持有，`write()` 仍然独占。`four_readers` 启动四条线程，每条读一次，每次占着锁 50 毫秒：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/rwlock.rs" lines="20-30"
+```
+
+```bash
+cargo run -q --bin rwlock
+```
+
+```text title="运行输出（数字取决于机器）"
+Mutex 约 200 毫秒，RwLock 约 50 毫秒
+```
+
+别因此处处用它。它要额外记录有几个人在读，持锁只有几次加减时，换过去未必更快。读的时间长、写得少，例如一份偶尔更新的配置，才值得换，换完量一下。只写一次、之后只读的，标准库另有 `OnceLock`。
+
+### 原子类型：一个数不用上锁
+
+只是累计一个数，可以用原子类型。一次原子操作不会被打断，也不用等锁。`four_threads` 启动四条线程，每条把传进去的闭包执行 1 万次：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/atomics.rs" lines="14-24"
+```
+
+```bash
+cargo run -q --bin atomics
+```
+
+```text title="运行输出（第一个数每次不同）"
+先读再写：12125
+fetch_add：40000
+```
+
+`load` 和 `store` 各自是原子的，中间仍会被插队，和拆开的两次加锁一样丢数。`fetch_add` 把读、加、写合成一步。注意 `fetch_add` 只要 `&self`，所以不用 `mut`，也不用 `Mutex`。
+
+不是简单加减时用 `compare_exchange`：「如果现在还是我看到的那个值，就换成新的」。有别人先改了，就拿着新值重算一遍。这和数据库里带版本号的更新一样。8 条线程抢 1000 元预算，每笔 300：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/compare_exchange.rs" lines="6-21"
+```
+
+```bash
+cargo run -q --bin compare_exchange
+```
+
+```text title="运行输出"
+批了 3 笔，还剩 100 元
+```
+
+每次操作都要写一个**内存序**。编译器和 CPU 会调换互不相关的读写，单线程里看不出来，别的线程却可能看到「先写的还没到，后写的到了」。
+
+| 写法 | 保证 | 用在 |
+| --- | --- | --- |
+| `Relaxed` | 只保证这个数自己不丢 | 计数、统计 |
+| `Release` 写，`Acquire` 读 | 看到标志的人，也能看到写标志之前写好的别的数据 | 「准备好了」标志 |
+| `SeqCst` | 再加上所有线程看到同一个先后次序 | 拿不准的时候 |
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/release_acquire.rs" lines="7-21"
+```
+
+`Release` 和 `Acquire` 成对用，才能保证另一条线程读到 `ready` 为真时，`limit` 已经是 650。都写成 `Relaxed`，测试时可能一直没事，但没有保证。拿不准就用 `SeqCst`，再拿不准就用锁。几个数要一起变时，原子类型帮不上忙，也用锁。
+
+### 通道：送数据，不共用数据
+
+另一条路是不共用，把数据送过去。`mpsc::channel()` 返回发送端和接收端。发送端可以克隆很多个，接收端只有一个，名字就是「多个生产者、单个消费者」的缩写。`send` 会把所有权送走，发完自己就不能再用，也就谈不上抢。
+
+接收方怎么知道收完了？
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/channel_close.rs" lines="1-13"
+```
+
+```bash
+cargo run -q --bin channel_close
 ```
 
 ```text title="运行输出"
@@ -68,50 +476,142 @@ Ok("核对完成")
 发送端都已释放：Err(Disconnected)
 ```
 
-`Empty` 表示现在没消息，手上还有发送端的人以后仍能发送。此时 `recv()` 会阻塞等待。所有发送端都释放后，已经入队的消息仍能读。消息读完后，接收迭代器才结束。处理器创建发送端副本后立刻 `drop(sender)`，让最后一条工作线程释放自己的副本时，接收端可以走到结尾。这里用的是不设队列容量上限的 `mpsc::channel`，两条工作线程共用一个接收端。
+`Empty` 表示现在没消息，还有人握着发送端，以后可能会发。此时 `recv()` 会一直等。**所有**发送端都释放、剩下的消息也读完，才是 `Disconnected`，接收循环才结束。最常见的卡死，是主线程自己手里还留着原始的那个发送端。Go 里要有人显式 `close(ch)`，Rust 靠释放。
 
-### `Send` 与 `Sync` 检查什么
+<Figure
+  name="stage-8/8-10-threads-concurrency/thread-results"
+  caption="图 1　批量核对的分工、消息接收与线程回收"
+  alt="输入申请和核对函数借给两条工作线程。线程 A 核对位置零、二、四，线程 B 核对位置一、三、五。两条线程各自发送位置和结果到同一个通道。协调线程收完消息，再等待两条线程结束，按位置归位或返回批次错误。"
+/>
 
-用下面的命令编译两段示例。它们都会在工作线程这一侧报 `E0277`。
+练习的第 2 步就是这个结构：每条消息带着输入位置，收完再按位置排好。
 
-```bash
-rustc --edition=2024 lessons/stage-8/8-10-threads-concurrency/examples/rc_send.rs
-rustc --edition=2024 lessons/stage-8/8-10-threads-concurrency/examples/refcell_sync.rs
-```
+### 有界通道：发得太快就等一等
 
-第一段想把 `Rc` 的所有权送进另一个线程。克隆出来的 `Rc` 仍然一起维护同一个引用计数，计数本身无法安全地由多个线程更新，所以 Rust 拒绝交接。
+`channel()` 没有上限，发送从不等待。生产比消费快时，消息越堆越多，内存一直涨。`sync_channel(n)` 只排 `n` 条，满了 `send` 就停住，等有空位再继续：
 
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/rc_send.rs" lines="1-7"
-```
-
-第二段的闭包只捕获了 `&RefCell<i32>`，连整个值都没有移动，仍然无法发送。如果允许多个线程持有这种引用，它们就可能同时更改同一份借用计数。`RefCell` 的运行时借用检查是为单线程设计的。
-
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/refcell_sync.rs" lines="1-8"
-```
-
-- `T: Send` 表示可以把一个 `T` 的所有权跨线程交接。发送端和结果都要安全跨线程。
-- `T: Sync` 表示可以把 `&T` 跨线程发送，也就是 `&T: Send`。本课的每条线程只拿到核对函数的共享引用，所以对 `F` 加 `Sync` 即可。一个闭包捕获的值也会影响这个约束。
-
-单独把 `RefCell<u32>` 移到工作线程可以通过，因为移动后调用方失去所有权。多个线程都要持有并访问可变化的数据时，可以配合第 8.8 节的 `Arc` 和 `Mutex`。前者共享所有权，后者控制每次由谁访问内部数据。示例中，工作线程持锁把限额从 500 改为 650，协调线程等待它结束后再持锁读出 650。
-
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/safe_sharing.rs" lines="1-19"
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/backpressure.rs" lines="22-30"
 ```
 
 ```bash
-rustc --edition=2024 lessons/stage-8/8-10-threads-concurrency/examples/safe_sharing.rs -o /tmp/mll-safe-sharing
-/tmp/mll-safe-sharing
+cargo run -q --bin backpressure
 ```
 
 ```text title="运行输出"
-移动所有权：500
-线程间共享：650
+channel：发完 50 条，核对方还没处理完第 1 条
+第 1 条：Ok(())
+第 2 条：Ok(())
+第 3 条：Err(TrySendError::Full(..))
+取走 Ok(1)
+再发一次：Ok(())
+没人收了：Err(SendError { .. })
 ```
+
+第一行来自无界通道：50 条瞬间发完，对方一条都没处理完。后面几行是有界的：第 3 条发不进去，取走一条才行。`try_send` 不等，直接告诉你满了；`send` 会等。
+
+这就是 Node 流里的**背压**，`write()` 返回 `false` 时要停下来等 `drain`。区别是 Node 靠你自觉，这里不等也得等。Go 的 `make(chan T, n)` 是同样的东西。
+
+接收端只有一个，想让两条线程轮流取，就把它放进 `Arc<Mutex<…>>`：
+
+<Figure
+  name="stage-8/8-10-threads-concurrency/bounded-stream"
+  caption="图 2　取数、排队、核对，每一段都有上限"
+  alt="主线程拿着第 7 条等空位，队列里是第 3 到第 6 条，最多 4 条。Arc 包着的 Mutex 保护接收端，工作线程 A 正在核对第 1 条，工作线程 B 正在核对第 2 条。两条线程各自调用 record，更新由 Mutex 保护的 Progress。"
+/>
+
+### 等一个条件：`Condvar`
+
+线程要等「限额已经加载好」，反复拿锁去看会白白占着 CPU。`Condvar` 让它睡着，等别人叫：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/condvar.rs" lines="7-22"
+```
+
+```bash
+cargo run -q --bin condvar
+```
+
+```text title="运行输出"
+等到了限额 Some(650)
+```
+
+`wait_while` 睡着时会放开锁，被叫醒后重新拿到锁，再检查一次条件，不满足接着睡。为什么要再检查？可能有别的线程抢先处理了，也可能没人叫就醒了，标准库文档允许后一种。多数时候用通道就够，`Condvar` 用在等的是「某个状态」而不是「一条消息」的时候。
+
+### 每条线程各一份：`thread_local!`
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/thread_local.rs" lines="1-17"
+```
+
+```bash
+cargo run -q --bin thread_local
+```
+
+```text title="运行输出"
+主线程 2，另一条线程 1
+```
+
+各改各的，所以里面用 `Cell` 也没关系。适合放每条线程自己的缓冲区、随机数状态。8.11 的异步任务可能换线程执行，别用它存「当前请求」。
+
+### 真的变快了吗
+
+最后一定要量。同一份计算平均分给几条线程：
+
+```bash
+cargo run -q --release --bin speedup
+```
+
+```text title="运行输出（数字取决于机器）"
+可用的并行数 Ok(18)
+大任务 1 条线程  1434 毫秒，1.0 倍
+大任务 2 条线程   720 毫秒，2.0 倍
+大任务 4 条线程   357 毫秒，4.0 倍
+大任务 8 条线程   182 毫秒，7.8 倍
+小任务直接算 333ns
+小任务分给 4 条线程 73.542µs
+每加一次都拿锁，1 条线程 9 毫秒
+每加一次都拿锁，4 条线程 38 毫秒
+```
+
+三组数说的是三件事：
+
+- 每份够大、互不相干时，几乎是几条线程快几倍。`available_parallelism()` 告诉你开几条合适，算得多的任务开得比它更多也不会更快。
+- 任务太小时，启动线程的几十微秒，比计算本身贵一两百倍。
+- 每一步都抢同一把锁，四条线程反而慢了几倍。改法是各算各的，最后合并一次，`spawn_join` 和 `scope_borrow` 就是这样返回结果的。
+
+还有一种更隐蔽的：几条线程改的是不同的变量，只因挨得太近、落在 CPU 的同一块缓存里，也会互相拖慢，叫伪共享。知道有这回事，遇到「没有锁却不快」时再查。
+
+分工方式也有影响。六个任务，单数的慢，双数的快。固定按单双分，一边忙一边闲；用一个原子计数，谁做完谁领下一个：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/src/bin/claim_next.rs" lines="23-37"
+```
+
+```bash
+cargo run -q --bin claim_next
+```
+
+```text title="运行输出（数字取决于机器）"
+固定分工约 180 毫秒
+做完再领约 130 毫秒
+```
+
+实际项目里，对一个大列表做同样的计算，常用 `rayon` 这个包，把 `iter()` 换成 `par_iter()`，它会按核数开线程、动态分活。
+
+### 怎么选
+
+| 要做的事 | 用 |
+| --- | --- |
+| 一批数据分开算，函数返回前结束 | `thread::scope`，各算各的再合并 |
+| 数据一条条来，交给别人处理 | `sync_channel`，给它一个上限 |
+| 几条线程改同一份结构 | `Mutex`，读远多于写时 `RwLock` |
+| 只累计一个数 | 原子类型 |
+| 同时等很多网络请求 | 8.11 的异步任务 |
+
+最后一行是线程和异步的分界。**线程适合算，异步适合等。**一条线程要占一份栈内存，几千个网络请求大部分时间都在等，不值得一人一条。反过来，在异步任务里长时间计算，会占住执行它的线程，别的任务跟着卡，和在 Node 里写一个很长的循环一样。
 
 ### 两层错误对应两种处理
 
-`Vec<CheckResult>` 中的 `Err` 是单条核对结果。它和 `Ok` 一样携带位置，其他申请继续处理。最外层的 `Err(BatchError::WorkerPanicked)` 来自线程异常终止，这条线程尚未处理的申请可能缺失，所以批次无法给出完整结果。
+核对一批申请时有两种失败。`Vec<CheckResult>` 里的 `Err` 是单条的核对结论，例如超额，它和 `Ok` 一样是有效结果，其他申请继续。最外层的 `Err(BatchError::WorkerPanicked)` 表示有线程异常终止，它手上的申请没核对完，整批结果不完整，不能当成功返回。
 
-在 panic 采用展开栈的情况下，协调线程调用 `join()` 时，如果工作线程发生了 panic，`join()` 会返回带有 panic 载荷的 `Err`。载荷是 panic 携带的值，例如一段错误消息。默认的 panic 提示仍可能写到标准错误。若为进程配置 `panic = "abort"`，进程会在 panic 时直接结束。编译器约束能防止数据竞争等内存安全问题，收不到消息、互相等待或顺序错位仍要靠设计与判题发现。
+`join()` 在线程 panic 时返回 `Err`，里面是 panic 携带的值。默认的 panic 提示仍会写到标准错误。如果编译配置写了 `panic = "abort"`，进程会直接结束，没有机会 `join`。
 
 ## 动手写
 
@@ -122,68 +622,120 @@ pnpm lesson start 8.10
 pnpm lesson test 8.10
 ```
 
-起始代码可运行，只通过 **1/7** 条。每步在 `workspace/8.10/src/lib.rs` 修改代码，回到仓库根目录用 `pnpm lesson test 8.10` 重跑。演示自己的代码用 `pnpm lesson demo 8.10 --mine`。
+起始代码可运行，只通过 **1/9** 条。每步都改 `workspace/8.10/src/lib.rs`，回到仓库根目录用 `pnpm lesson test 8.10` 重跑。演示自己的代码用 `pnpm lesson demo 8.10 --mine`。
+
+`Claim<'a>` 的字段是借来的 `&'a str`，第 3 幕的库名直接指向那段文本，没有复制。`thread::scope` 保证线程先结束，所以能把它送进去。`Fn(&Claim<'_>)` 里的 `'_` 表示「这里有一个生命周期，让编译器自己填」。
 
 ### 第 1 步 · 实现单条核对
 
 替换 `check_claim` 函数。按库、文档、版本三项匹配限额。申请低于或等于限额可以通过，超额时返回申请金额和制度限额。未知库、文档或版本返回 `UnknownPolicy`。
 
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-1/src/lib.rs" lines="22-38"
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-1/src/lib.rs" lines="28-44"
 ```
 
-改完通过 **4/7** 条。运行演示时第 1 幕已正确，第 2 幕还只显示第 1 条。
+改完通过 **4/9** 条。运行演示时第 1 幕已正确，第 2 幕还只显示第 1 条。
 
 ### 第 2 步 · 并行处理并收集带位置的结果
 
 在 `src/lib.rs` 最上面加入两个标准库导入。
 
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="1"
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="1-1"
 ```
 
-用接下来两段连续代码替换 `process` 函数。第一段创建通道并启动线程。只有一条申请时启动一条，空批次无须启动。先 `enumerate` 记住原位置，再用 `skip(worker).step_by(2)` 轮流取申请。每个 `move` 闭包得到一份发送端、自己的起始位置和两份共享引用。若接收端已经丢弃，`send` 会失败，工作线程可以停止发送。
+用接下来两段连续代码替换 `process` 函数。第一段创建通道并启动线程：
 
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="42-60"
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="48-66"
 ```
 
-紧接着释放主线程手上的发送端，读取直到关闭。保存到 `Vec` 再按原位置排序。每个输入位置只调用一次核对函数，内容相同的两条申请也各核对一次。暂时用 `expect` 处理 `join()`，让线程异常可见。
+- `let check = &check;` 让两条线程各拿一个引用，原因在「谁能过线程」一节。`claims` 本来就是引用，可以直接搬。
+- 先 `enumerate` 记住原位置，再用 `skip(worker).step_by(2)` 轮流取：一条做 0、2、4，另一条做 1、3、5。
+- `claims.len().min(2)` 让只有一条申请时只启动一条，空批次一条都不启动。
+- 接收端丢弃后 `send` 会失败，工作线程就不用再做了。
 
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="61-71"
+紧接着释放主线程手上的发送端，读到通道关闭，再按原位置排序。暂时用 `expect` 处理 `join()`。
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-2/src/lib.rs" lines="67-77"
 ```
 
-改完通过 **6/7** 条。两幕演示都正常，判题里的模拟 panic 仍会从 `process` 向调用方传播。
+最外层的 `scope(move |scope| …)` 也有 `move`，它把 `sender` 搬进闭包，里面才能 `drop` 它。
+
+改完通过 **6/9** 条。两幕演示都正常，判题里的模拟 panic 仍会从 `process` 传到调用方。
 
 ### 第 3 步 · 等所有线程结束再返回批次错误
 
-把 `process` 中调用 `worker.join().expect(...)` 的整个循环换成下面这一段。遇到 panic 时用布尔值记下来，循环继续等待其他线程。全部 `join` 之后再判断，有异常就返回 `WorkerPanicked`，否则仍按位置整理结果。
+把 `process` 中调用 `worker.join().expect(...)` 的整个循环换成下面这一段。遇到 panic 先记下来，继续等其他线程。全部 `join` 之后再判断。
 
-```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/solution/src/lib.rs" lines="64-72"
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-3/src/lib.rs" lines="70-78"
 ```
 
-不要在第一个 `join()` 返回 `Err` 时就用 `?` 提前离开。离开时 `thread::scope` 会自动等待还没手动 `join()` 的工作线程。如果自动等待的线程也发生了 panic，`scope` 自己会 panic，调用方就收不到批次错误。
+循环后面原来的排序和 `Ok(…)` 保留。
 
-改完通过 **7/7** 条。判题分别让一条工作线程 panic 和两条工作线程都发生 panic。前一种情况下，另一条核对完成后才返回批次错误。后一种情况下，调用方也应收到批次错误。
+不要在第一个 `join()` 返回 `Err` 时就用 `?` 提前离开。`thread::scope` 会替你等没 `join` 的线程，如果它也 panic 了，`scope` 自己会 panic，调用方就收不到批次错误。
+
+改完通过 **7/9** 条。
+
+### 第 4 步 · 共用进度，边取边核对
+
+先做进度。文件最上面的导入换成：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-4/src/lib.rs" lines="1-4"
+```
+
+给 `Progress` 加上字段，再换掉 `impl Progress`：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-4/src/lib.rs" lines="89-91"
+```
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-4/src/lib.rs" lines="97-113"
+```
+
+`record` 里那对花括号限定了守卫的范围：加一、复制出这一刻的合计，然后放开锁，最后才调用 `notify`。`Summary` 是 `Copy`，`*summary` 就是复制一份。中间那行 `const _: () = …` 是起始代码带的，它在编译时检查 `Progress` 满足 `Sync`，不满足时报错会停在你的文件里。
+
+判题会通过 **8/9** 条。接着用下面两段替换 `process_stream`。它不需要保持顺序，所以谁空了谁取下一条：
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-4/src/lib.rs" lines="117-144"
+```
+
+```rust file="../../../../lessons/stage-8/8-10-threads-concurrency/examples/steps/step-4/src/lib.rs" lines="146-164"
+```
+
+对着图 2 看几处：
+
+- `sync_channel(QUEUE_LIMIT)` 让取数停下来等核对。
+- 取一条单独写成一句 `let`。等消息时拿着的是接收端自己的锁，核对时锁已经放开。
+- `drop(receiver)` 放掉主线程的那个句柄。工作线程都 panic 后，最后一个接收端也释放了，`send` 才会返回 `Err`，取数才停得下来。只借用 `&receiver` 就做不到，所以这里要 `Arc`。
+
+判题通过 **9/9** 条，三幕都正常。
 
 ## 常见错误
 
 ### 批量输出一直不回来
 
-删除 `drop(sender)` 后跑判题可以复现。主线程手里还留着一个发送端，即使工作线程退出，接收迭代器仍等后续消息。在启动完线程后把主线程的发送端释放掉。上面的通道示例用 `Empty` 复现了这时的通道状态。
+删除 `process` 里的 `drop(sender)` 后跑判题可以复现。没有报错，判题停在「正在判题」上，将近 10 秒才说「批量核对一直未返回」。主线程手里还留着一个发送端，接收迭代器就一直等。启动完线程后，把主线程的发送端释放掉。
 
-### 这一条没等到另一条开始
+### 启动了两条线程，却还是一条一条地核对
 
-把 `join` 放进启动线程的循环可以复现，此时一条线程退出后才启动下一条。判题安排两条核对在回调里会合。先被启动的线程只能等到判题的等待上限。先收集线程句柄，再统一等待结束。
-
-### 排在后面的申请用了前面那一行的结果
-
-删除 `sort_by_key` 后跑判题可以看到错位。判题安排排在前面的申请晚一些完成，检查结果是否仍按输入顺序返回。两条工作线程向同一通道发送时，携带原始位置，收到后按位置整理。
+把取申请的 `loop` 改成 `while let Ok(claim) = receiver.lock().expect("…").recv()`。结果全对，判题报「两条线程没有一起核对」：守卫活到整个循环体结束，另一条线程拿不到锁。改回单独一句 `let next = …;`。
 
 ### 单个线程 panic 后，整次调用也 panic
 
-用第 2 步的 `join().expect(...)` 跑判题可以复现。它把工作线程的异常升级成了协调线程的 panic。两条工作线程都 panic 时，在第一个 `join()` 失败后用 `?` 提前返回，也会让 panic 传到调用方。逐条检查 `join` 的结果，并在循环后用批次错误告诉调用方核对未完整结束。
+用第 2 步的 `join().expect(...)` 跑判题可以复现。它把工作线程的异常变成了调用方的 panic。逐条检查 `join` 的结果，循环后再用批次错误告诉调用方。
 
-### 借一下也被拒绝，编译器报 `E0277`
+### 用 RefCell 累计进度，报 E0277
 
-编译前面的 `rc_send.rs` 和 `refcell_sync.rs` 可以复现。跨线程移动检查该值的 `Send`，跨线程共享引用检查被借用类型的 `Sync`。可以只借用线程安全的内容，或者把需要多线程访问的可变值放入合适的同步结构。
+把 `Progress` 的字段换成 `RefCell<Summary>`，`lock()` 换成 `borrow()` 和 `borrow_mut()`。单线程时这样写没问题，这里会报：
+
+```text title="cargo check 的输出（节选）"
+error[E0277]: `RefCell<Summary>` cannot be shared between threads safely
+   |
+   = help: within `Progress`, the trait `Sync` is not implemented for `RefCell<Summary>`
+```
+
+这类错误先看 `within` 后面是你的哪个类型，再找它里面哪个字段不满足。`RefCell` 换成 `Mutex`，`Rc` 换成 `Arc`。
+
+### 在通知里读一次进度，程序就卡住
+
+持着锁就调用 `notify(*summary)`，通知里又调用 `snapshot()`，同一条线程等自己放开锁，永远等不到。先复制出要通知的值，放开锁，再调用。判题等几秒后会指出来。
 
 ## 自测题
 
@@ -205,10 +757,18 @@ pnpm lesson test 8.10
 
 <Quiz
   type="single"
-  question="位置 1 总是比位置 0 先发送结果，调用方仍要按输入逐行填回表格。该怎么收集？"
-  options={['把消息按收到的顺序追加进结果列表', '每条消息带输入位置，按位置放回', '用到达时间为结果重新分配连续位置', '让接收端每次先消费上一条线程的结果']}
-  answer={2}
-  explanation="位置由输入决定。通道只承载两条线程发来的消息，追加得到的是收到消息的顺序，会把位置 1 的结果放到第一行。"
+  question="四条线程各执行 1 万次：先 let n = *total.lock().unwrap(); 再 *total.lock().unwrap() = n + 1;。最后的 total 是多少？"
+  options={['一定是 40000，每次读写都拿了锁', '编译不过，两次加锁会被借用检查拒绝', '程序会死锁，因为同一条线程锁了两次', '多半小于 40000，两次持锁之间会被插队']}
+  answer={4}
+  explanation="第一句的守卫在分号处就释放了，所以不会死锁。锁只保护单次读或写，读到之后、写回之前，别的线程可能已经加过一次，被这次写回盖掉。读、算、写要在同一次持锁里做完。"
+/>
+
+<Quiz
+  type="single"
+  question="从文件里一行行读申请，比核对快 100 倍，文件有 10 GB。读取和核对之间用哪种通道？"
+  options={['sync_channel(64)，队列满了，读取就停下来等', 'channel()，发送不等待，读得更快', 'channel()，再每隔一秒检查一次内存', '用哪种都一样，核对的总时间不变']}
+  answer={1}
+  explanation="总时间由慢的一方决定，读得再快也没用。没有上限的通道会把来不及核对的行全堆在内存里。有界通道让快的一方等，内存占用固定。"
 />
 
 <Quiz
@@ -229,15 +789,15 @@ pnpm lesson test 8.10
 
 <Quiz
   type="single"
-  question="一条申请超出制度限额，核对函数返回 Err(OverLimit)。另一条申请仍在处理中，整批最后怎样返回？"
-  options={['工作线程会自动退出并关闭所有发送端', '直接返回 WorkerPanicked，放弃余下申请', '继续完成批次，把 Err 留在原来的申请位置', '协调线程略过错误，只返回核对成功的申请']}
+  question="要同时向 5000 个地址发请求，每个大约等 1 秒，几乎不用计算。怎样做合适？"
+  options={['每个请求开一条线程，用 thread::scope 等全部结束', '按 available_parallelism() 开线程，每条依次发请求', '用异步任务，少量线程就能同时等很多请求', '开一条线程依次发，再用原子类型记录进度']}
   answer={3}
-  explanation="OverLimit 是一次完整的业务核对结果，通过通道和其他结果一起返回。它并没有使工作线程 panic，也不会使整批核对停止。"
+  explanation="时间都花在等上，不在计算上。5000 条线程要 5000 份栈，切换也有成本。按核数开线程，同一时刻只能等十几个请求。异步任务在等待时会让出线程，8.11 会讲。"
 />
 
 ## 练习
 
-在 `workspace/8.10/src/lib.rs` 完成并行处理器。公开类型和函数签名已给出。输入带库、文档、版本和每晚申请金额，成功返回制度限额。本课示例规则使用差旅库 v1 的 500 元、v2 的 650 元和财务库 v1 的 450 元。批量核对使用至多两条工作线程，返回保持原顺序。
+在 `workspace/8.10/src/lib.rs` 完成并行处理器。公开类型和函数签名已给出。示例规则使用差旅库 v1 的 500 元、v2 的 650 元和财务库 v1 的 420 元。
 
 在仓库根目录执行。
 
@@ -247,7 +807,7 @@ pnpm lesson test 8.10
 pnpm lesson demo 8.10 --mine
 ```
 
-判题检查以下七条要求。
+判题检查以下九条要求。
 
 - 差旅库 v1 每晚限额 500 元，v2 每晚限额 650 元，金额不超过限额时通过
 - 核对制度时同时区分库名、文档名和版本
@@ -256,18 +816,25 @@ pnpm lesson demo 8.10 --mine
 - 批量核对至多使用两条工作线程，两条核对可以重叠进行
 - 工作线程 panic 时，等待所有工作线程结束后返回批次错误
 - 空批次直接返回空结果，且不调用核对函数
+- 多条线程同时记录进度时一条不丢，每次通知的合计各不相同，通知里还能再读进度
+- 边取边核对时两条线程一起干活，等待核对的申请不超过 QUEUE_LIMIT 条，线程 panic 时返回批次错误
+
+选做，不判题：把 `process` 的固定分工换成原子计数动态领取，参考「真的变快了吗」一节的写法。改完前七条判题仍应通过。
 
 ## 小结
 
-- scoped 线程可以借用输入，`join` 等待工作线程结束并报告 panic。
-- 通道需要所有发送端都关闭且消息全部读完才结束接收。
-- `Send` 管跨线程的所有权交接，`Sync` 管共享引用能否安全跨线程。
-- 并行结果带上输入位置。单条错误留在批次的结果中，工作线程异常由批次统一报告。
+- `spawn` 不等人，所以不能借；`scope` 保证等到，所以能借。`join` 的 `Err` 表示那条线程 panic 了。
+- `Send` 管把所有权交过去，`Sync` 管同时借给几条线程，都由字段自动推导。
+- `Arc` 管谁拥有，`Mutex` 管谁能改。读、算、写放在同一次持锁里，持锁时不调用外来的函数，多把锁按固定顺序拿。拿着共享数据的锁时不去等别的线程，共用接收端的那把锁除外。
+- 所有发送端都释放，接收才会结束。生产可能比消费快时，用有界通道。
+- 编译器挡住数据竞争，挡不住竞态、死锁和白等。并行是否更快，用 `--release` 量过再说。
 
 ## 延伸阅读
 
 - [Rust 程序设计语言 · 使用线程同时运行代码](https://doc.rust-lang.org/book/ch16-01-threads.html)
 - [Rust 程序设计语言 · Send 与 Sync](https://doc.rust-lang.org/book/ch16-04-extensible-concurrency-sync-and-send.html)
 - [标准库 · thread::scope](https://doc.rust-lang.org/std/thread/fn.scope.html)
-- [标准库 · ScopedJoinHandle::join](https://doc.rust-lang.org/std/thread/struct.ScopedJoinHandle.html#method.join)
-- [标准库 · Receiver::recv](https://doc.rust-lang.org/std/sync/mpsc/struct.Receiver.html#method.recv)
+- [标准库 · sync_channel](https://doc.rust-lang.org/std/sync/mpsc/fn.sync_channel.html)
+- [标准库 · Mutex 与锁中毒](https://doc.rust-lang.org/std/sync/struct.Mutex.html#poisoning)
+- [标准库 · 原子类型的内存序](https://doc.rust-lang.org/std/sync/atomic/enum.Ordering.html)
+- [Rust Atomics and Locks，原子类型和锁的专著，可免费在线阅读](https://marabos.nl/atomics/)

@@ -1,0 +1,350 @@
+{
+  "cases": [
+    {
+      "mistake": "日志里明明写着「笔记不存在」，errors.Is 却是 false",
+      "edits": [
+        {
+          "file": "storage.go",
+          "find": "return Note{}, fmt.Errorf(\"读取笔记 %q：%w\", id, ErrNotFound)",
+          "replace": "return Note{}, fmt.Errorf(\"读取笔记 %q：%v\", id, ErrNotFound)"
+        }
+      ],
+      "fails": ["Get 读得到时返回笔记，没有这条笔记时返回 ErrNotFound，消息里有 ID"]
+    },
+    {
+      "mistake": "返回的就是 FieldError，errors.As 却取不出来",
+      "edits": [
+        {
+          "file": "params.go",
+          "find": "func (e *FieldError) Error() string {",
+          "replace": "func (e FieldError) Error() string {"
+        },
+        {
+          "file": "params.go",
+          "find": "func (e *FieldError) Unwrap() error {",
+          "replace": "func (e FieldError) Unwrap() error {"
+        },
+        {
+          "file": "params.go",
+          "find": "return 0, &FieldError{",
+          "replace": "return 0, FieldError{"
+        }
+      ],
+      "fails": ["ParseLimit 的错误能取出 *FieldError，消息里有字段名和原文"]
+    },
+    {
+      "mistake": "磁盘出了故障，用户看到的却是 404",
+      "edits": [
+        {
+          "file": "storage.go",
+          "find": [
+            "\tif errors.Is(err, fs.ErrNotExist) {",
+            "\t\treturn Note{}, fmt.Errorf(\"读取笔记 %q：%w\", id, ErrNotFound)",
+            "\t}",
+            "\tif err != nil {",
+            "\t\treturn Note{}, fmt.Errorf(\"读取笔记 %q：%v\", id, err)",
+            "\t}"
+          ],
+          "replace": [
+            "\tif err != nil {",
+            "\t\treturn Note{}, fmt.Errorf(\"读取笔记 %q：%w\", id, ErrNotFound)",
+            "\t}"
+          ]
+        }
+      ],
+      "fails": ["Get 遇到其他故障时不当成 ErrNotFound，消息里有底层原因"]
+    },
+    {
+      "mistake": "提示保存成功，打开文件却是空的",
+      "edits": [
+        {
+          "file": "storage.go",
+          "find": [
+            "\tdefer func() {",
+            "\t\tif closeErr := file.Close(); closeErr != nil {",
+            "\t\t\terr = errors.Join(err, fmt.Errorf(\"关闭笔记 %q：%w\", note.ID, closeErr))",
+            "\t\t}",
+            "\t}()"
+          ],
+          "replace": "\tdefer file.Close()"
+        }
+      ],
+      "fails": ["SaveNote 返回关闭时的错误，写入和关闭都失败时两个都能认出"]
+    },
+    {
+      "mistake": "工具崩溃了，调用方拿到的 err 是 nil",
+      "edits": [
+        {
+          "file": "tool.go",
+          "find": [
+            "\tdefer func() {",
+            "\t\tif value := recover(); value != nil {",
+            "\t\t\tlog.Printf(\"工具 %s panic：%v\\n%s\", name, value, debug.Stack())",
+            "\t\t\terr = fmt.Errorf(\"工具 %s：%w：%v\", name, ErrPanic, value)",
+            "\t\t}",
+            "\t}()",
+            "\treturn tool()"
+          ],
+          "replace": ["\tdefer func() {", "\t\trecover()", "\t}()", "\treturn tool()"]
+        },
+        {
+          "file": "tool.go",
+          "find": ["import (", "\t\"fmt\"", "\t\"log\"", "\t\"runtime/debug\"", ")", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["RunTool 把工具的 panic 变成 ErrPanic，消息里有 panic 的内容"]
+    },
+    {
+      "mistake": "日志只有一句「工具崩溃了」，不知道为什么",
+      "edits": [
+        {
+          "file": "tool.go",
+          "find": "\t\t\tlog.Printf(\"工具 %s panic：%v\\n%s\", name, value, debug.Stack())\n\t\t\terr = fmt.Errorf(\"工具 %s：%w：%v\", name, ErrPanic, value)",
+          "replace": "\t\t\terr = fmt.Errorf(\"工具 %s：%w\", name, ErrPanic)"
+        },
+        {
+          "file": "tool.go",
+          "find": ["\t\"log\"", "\t\"runtime/debug\"", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["RunTool 把工具的 panic 变成 ErrPanic，消息里有 panic 的内容"]
+    },
+    {
+      "mistake": "写了 recover，进程还是退出了",
+      "edits": [
+        {
+          "file": "tool.go",
+          "find": [
+            "\tdefer func() {",
+            "\t\tif value := recover(); value != nil {",
+            "\t\t\tlog.Printf(\"工具 %s panic：%v\\n%s\", name, value, debug.Stack())",
+            "\t\t\terr = fmt.Errorf(\"工具 %s：%w：%v\", name, ErrPanic, value)",
+            "\t\t}",
+            "\t}()",
+            "\treturn tool()"
+          ],
+          "replace": [
+            "\tdefer func() {",
+            "\t\tif caught := catchPanic(name); caught != nil {",
+            "\t\t\terr = caught",
+            "\t\t}",
+            "\t}()",
+            "\treturn tool()"
+          ]
+        },
+        {
+          "file": "tool.go",
+          "find": "// endregion run-tool",
+          "replace": [
+            "func catchPanic(name string) error {",
+            "\tif value := recover(); value != nil {",
+            "\t\tlog.Printf(\"工具 %s panic：%v\\n%s\", name, value, debug.Stack())",
+            "\t\treturn fmt.Errorf(\"工具 %s：%w：%v\", name, ErrPanic, value)",
+            "\t}",
+            "\treturn nil",
+            "}",
+            "",
+            "// endregion run-tool"
+          ]
+        }
+      ],
+      "fails": ["RunTool 把工具的 panic 变成 ErrPanic，消息里有 panic 的内容"]
+    },
+    {
+      "shortcut": "StatusFor 比较错误的文字",
+      "edits": [
+        {
+          "file": "status.go",
+          "find": "case errors.Is(err, ErrNotFound):",
+          "replace": "case strings.Contains(err.Error(), ErrNotFound.Error()):"
+        },
+        {
+          "file": "status.go",
+          "find": "\t\"net/http\"",
+          "replace": ["\t\"net/http\"", "\t\"strings\""]
+        }
+      ],
+      "fails": ["StatusFor 按错误链给出 400、404、500，包了几层都一样"]
+    },
+    {
+      "shortcut": "StatusFor 只看最外面一层",
+      "edits": [
+        {
+          "file": "status.go",
+          "find": ["\tvar field *FieldError", "\tswitch {"],
+          "replace": ["\tfield, isField := err.(*FieldError)", "\t_ = field", "\tswitch {"]
+        },
+        {
+          "file": "status.go",
+          "find": "errors.As(err, &field)",
+          "replace": "isField"
+        },
+        {
+          "file": "status.go",
+          "find": "errors.Is(err, ErrNotFound)",
+          "replace": "err == ErrNotFound"
+        },
+        {
+          "file": "status.go",
+          "find": ["\t\"errors\"", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["StatusFor 按错误链给出 400、404、500，包了几层都一样"]
+    },
+    {
+      "shortcut": "StatusFor 有错误就给 500",
+      "edits": [
+        {
+          "file": "status.go",
+          "find": ["\tvar field *FieldError", ""],
+          "replace": ""
+        },
+        {
+          "file": "status.go",
+          "find": [
+            "\tcase errors.As(err, &field):",
+            "\t\treturn http.StatusBadRequest",
+            "\tcase errors.Is(err, ErrNotFound):",
+            "\t\treturn http.StatusNotFound",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "status.go",
+          "find": ["\t\"errors\"", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["StatusFor 按错误链给出 400、404、500，包了几层都一样"]
+    },
+    {
+      "shortcut": "ParseLimit 解析失败时返回 0，不报错",
+      "edits": [
+        {
+          "file": "params.go",
+          "find": [
+            "\t\treturn 0, &FieldError{",
+            "\t\t\tField: \"limit\",",
+            "\t\t\tErr:   fmt.Errorf(\"%w：%q，要写 1 到 100 的整数\", ErrInvalid, raw),",
+            "\t\t}"
+          ],
+          "replace": "\t\treturn 0, nil"
+        }
+      ],
+      "fails": ["ParseLimit 接受 1 到 100 的整数，其他输入返回 ErrInvalid"]
+    },
+    {
+      "shortcut": "ParseLimit 只报「参数不合法」，不说写了什么",
+      "edits": [
+        {
+          "file": "params.go",
+          "find": "fmt.Errorf(\"%w：%q，要写 1 到 100 的整数\", ErrInvalid, raw)",
+          "replace": "ErrInvalid"
+        }
+      ],
+      "fails": ["ParseLimit 的错误能取出 *FieldError，消息里有字段名和原文"]
+    },
+    {
+      "shortcut": "没有出错也返回一个空的 *FieldError",
+      "edits": [
+        {
+          "file": "params.go",
+          "find": [
+            "\tlimit, err := strconv.Atoi(raw)",
+            "\tif err != nil || limit < 1 || limit > 100 {",
+            "\t\treturn 0, &FieldError{"
+          ],
+          "replace": [
+            "\tvar problem *FieldError",
+            "\tlimit, err := strconv.Atoi(raw)",
+            "\tif err != nil || limit < 1 || limit > 100 {",
+            "\t\tproblem = &FieldError{"
+          ]
+        },
+        {
+          "file": "params.go",
+          "find": "\treturn limit, nil",
+          "replace": "\treturn limit, problem"
+        }
+      ],
+      "fails": ["ParseLimit 接受 1 到 100 的整数，其他输入返回 ErrInvalid"]
+    },
+    {
+      "shortcut": "Get 直接返回文件系统的错误",
+      "edits": [
+        {
+          "file": "storage.go",
+          "find": "return Note{}, fmt.Errorf(\"读取笔记 %q：%w\", id, ErrNotFound)",
+          "replace": "return Note{}, fmt.Errorf(\"读取笔记 %q：%w：%w\", id, ErrNotFound, err)"
+        }
+      ],
+      "fails": ["Get 读得到时返回笔记，没有这条笔记时返回 ErrNotFound，消息里有 ID"]
+    },
+    {
+      "shortcut": "SaveNote 写入失败时直接返回，不关闭文件",
+      "edits": [
+        {
+          "file": "storage.go",
+          "find": [
+            "\tdefer func() {",
+            "\t\tif closeErr := file.Close(); closeErr != nil {",
+            "\t\t\terr = errors.Join(err, fmt.Errorf(\"关闭笔记 %q：%w\", note.ID, closeErr))",
+            "\t\t}",
+            "\t}()",
+            "",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "storage.go",
+          "find": [
+            "\t\treturn fmt.Errorf(\"写入笔记 %q：%w\", note.ID, writeErr)",
+            "\t}",
+            "\treturn nil"
+          ],
+          "replace": [
+            "\t\treturn fmt.Errorf(\"写入笔记 %q：%w\", note.ID, writeErr)",
+            "\t}",
+            "\treturn file.Close()"
+          ]
+        }
+      ],
+      "fails": [
+        "SaveNote 写完会关闭文件，写入失败时也关闭，并返回写入的错误",
+        "SaveNote 返回关闭时的错误，写入和关闭都失败时两个都能认出"
+      ]
+    },
+    {
+      "shortcut": "关闭的错误盖掉了写入的错误",
+      "edits": [
+        {
+          "file": "storage.go",
+          "find": "err = errors.Join(err, fmt.Errorf(\"关闭笔记 %q：%w\", note.ID, closeErr))",
+          "replace": "err = fmt.Errorf(\"关闭笔记 %q：%w\", note.ID, closeErr)"
+        }
+      ],
+      "fails": ["SaveNote 返回关闭时的错误，写入和关闭都失败时两个都能认出"]
+    },
+    {
+      "shortcut": "RunTool 把工具返回的普通错误也当成 panic",
+      "edits": [
+        {
+          "file": "tool.go",
+          "find": "\treturn tool()",
+          "replace": [
+            "\tif result, err = tool(); err != nil {",
+            "\t\terr = fmt.Errorf(\"工具 %s：%w：%w\", name, ErrPanic, err)",
+            "\t}",
+            "\treturn result, err"
+          ]
+        }
+      ],
+      "fails": ["RunTool 原样返回工具的结果和错误"]
+    }
+  ]
+}

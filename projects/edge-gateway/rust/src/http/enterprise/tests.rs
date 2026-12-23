@@ -122,6 +122,7 @@ async fn enterprise_routes_reject_invalid_paths_missing_scopes_and_forged_header
                 tenant_id: "tenant-1".into(),
                 scopes: scopes.into_iter().map(str::to_owned).collect(),
                 method: "oidc",
+                expires_at: None,
             }),
             Extension(RequestContext {
                 request_id: "req-enterprise".into(),
@@ -165,6 +166,27 @@ async fn webhook_verifies_and_forwards_exact_bytes_with_a_fresh_request_id() {
         response_json(response).await,
         json!({"requestId": request_id, "body": WEBHOOK_BODY})
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_webhook_verification_does_not_take_business_slots() {
+    let (mut config, server) = serve_upstream().await;
+    config.policy_timeout = Duration::from_secs(5);
+    config.policy_max_in_flight = 1;
+    let app = router(Arc::new(AppState::new(config)));
+    let stalled = tokio::spawn(app.clone().oneshot(webhook_request("slow", WEBHOOK_BODY)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let response = app
+        .oneshot(business_request(
+            Method::GET,
+            OVERVIEW,
+            "enterprise-demo-key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    stalled.abort();
     server.abort();
 }
 

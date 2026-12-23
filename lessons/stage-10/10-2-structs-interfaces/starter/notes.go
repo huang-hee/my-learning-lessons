@@ -1,0 +1,68 @@
+// Package notes 保存笔记：一个存储接口，加上它的几种实现。
+package notes
+
+import "errors"
+
+// ErrNotFound 表示没有这个 ID 的笔记，调用方用 errors.Is 判断。
+var ErrNotFound = errors.New("笔记不存在")
+
+// Note 是一条笔记。
+type Note struct {
+	ID    string
+	Title string
+	Tags  []string
+}
+
+// Store 是业务代码对存储的全部要求。
+type Store interface {
+	Put(note Note) error
+	Get(id string) (Note, error)
+}
+
+var errTODO = errors.New("还没有实现")
+
+// MemoryStore 把笔记存在内存里。
+type MemoryStore struct{}
+
+// NewMemoryStore 创建一个空的 MemoryStore。
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{}
+}
+
+// Put 写入一条笔记，ID 相同就覆盖。
+func (s *MemoryStore) Put(note Note) error {
+	return errTODO
+}
+
+// Get 读取一条笔记，没有时返回 ErrNotFound。
+func (s *MemoryStore) Get(id string) (Note, error) {
+	return Note{}, errTODO
+}
+
+// Rename 修改标题，其他字段不变。
+func Rename(store Store, id, title string) error {
+	return errTODO
+}
+
+// AuditStore 包住任意一个 Store，记下成功写入的 ID。
+type AuditStore struct{}
+
+// NewAuditStore 给 inner 加上写入记录。
+func NewAuditStore(inner Store) *AuditStore {
+	return &AuditStore{}
+}
+
+// Put 写入成功后记下 ID；写入失败时什么都不记，原样返回错误。
+func (a *AuditStore) Put(note Note) error {
+	return errTODO
+}
+
+// Get 读取一条笔记。
+func (a *AuditStore) Get(id string) (Note, error) {
+	return Note{}, errTODO
+}
+
+// Written 按写入顺序返回成功写入过的 ID。
+func (a *AuditStore) Written() []string {
+	return nil
+}

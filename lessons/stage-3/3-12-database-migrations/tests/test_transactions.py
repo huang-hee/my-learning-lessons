@@ -8,7 +8,7 @@ from lesson_kit import assert_equal, assert_no_raise, assert_raises_async, await
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import AsyncAdaptedQueuePool
-from test_repository import make_repo, make_session
+from test_repository import TIME_LIMIT, make_repo, make_session
 
 INSERT = text(
     "INSERT INTO sessions (id, owner_id, title, created_at, updated_at) "
@@ -17,9 +17,9 @@ INSERT = text(
 
 
 async def test_rollback(
-    database: DatabaseUnderTest, seeded_url: str, repository: ModuleType
+    database: DatabaseUnderTest, seeded_url: str, repository: ModuleType, models: ModuleType
 ) -> None:
-    """请求成功才提交，出错回滚整次请求并归还连接"""
+    """请求成功才提交，出错回滚整次请求并归还连接；提交后仍能读取已加载的字段"""
     pool = cast(AsyncAdaptedQueuePool, database.engine.pool)
 
     async def write_then_fail() -> None:
@@ -33,11 +33,13 @@ async def test_rollback(
         (IntegrityError, psycopg.errors.UniqueViolation),
         write_then_fail(),
         note="第二次插入应触发主键冲突，检查仓储方法是否提前提交并关闭了请求的事务",
-        seconds=3,
+        seconds=TIME_LIMIT,
     )
     assert_equal("失败退出请求后连接归还池", expected=0, actual=pool.checkedout())
     async with database.request() as db:
-        await await_within(make_repo(repository, db).create(make_session("ses_saved")), seconds=3)
+        await await_within(
+            make_repo(repository, db).create(make_session("ses_saved")), seconds=TIME_LIMIT
+        )
     assert_equal("成功退出请求后连接归还池", expected=0, actual=pool.checkedout())
     with psycopg.connect(seeded_url) as checker:
         rows = checker.execute("SELECT id FROM sessions ORDER BY id").fetchall()
@@ -51,6 +53,7 @@ async def test_rollback(
         expected=[("ses_saved",)],
         actual=rows,
     )
+    await check_commit_fields(database, models)
 
 
 async def test_concurrency(database: DatabaseUnderTest, seeded_url: str) -> None:
@@ -77,7 +80,7 @@ async def test_concurrency(database: DatabaseUnderTest, seeded_url: str) -> None
         asyncio.gather(
             work("ses_rolled", fail=True), work("ses_saved", fail=False), return_exceptions=True
         ),
-        seconds=4,
+        seconds=TIME_LIMIT,
         note=session_hint,
     )
     assert_equal(session_hint, expected=[failure, None], actual=results)
@@ -90,12 +93,11 @@ async def test_concurrency(database: DatabaseUnderTest, seeded_url: str) -> None
     )
 
 
-async def test_commit_fields(database: DatabaseUnderTest, models: object) -> None:
-    """提交并关闭会话后仍能直接读取已加载字段"""
-    row_type = cast(ModuleType, models).SessionRow
+async def check_commit_fields(database: DatabaseUnderTest, models: ModuleType) -> None:
+    row_type = models.SessionRow
     async with database.sessions.begin() as db:
-        await db.execute(INSERT, {"id": "ses_saved"})
-        row = await db.get(row_type, "ses_saved")
+        await db.execute(INSERT, {"id": "ses_fields"})
+        row = await db.get(row_type, "ses_fields")
         if row is None:
             raise AssertionError(explain("数据库读回刚写入的会话", expected="会话", actual=None))
         assert_equal("提交前读取已加载标题", expected="主题", actual=row.title)

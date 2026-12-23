@@ -2,96 +2,640 @@
 lesson: '9.17'
 language: java
 goals:
-  - 说清至少一次投递下的确认、重试与幂等边界
-  - 写出保持 FIFO 且可并发发布的内存队列
-  - 判断失败、重复和异常处理器的结果
+  - 说清确认的时机怎样决定消息会丢还是会重复，以及「只生效一次」要满足什么条件
+  - 用 Redis Streams 的消费组领取、确认、认领消息，读懂待确认列表里的每一列
+  - 写出发件箱：业务写入和要发的事件在同一个事务里提交，再由转发器发出去
+  - 写出带重试间隔、次数上限和死信的消费者，保住同一个会话的先后顺序
+  - 判断积压时加消费者有没有用，说出 Kafka 的分区、位点、消费组、重平衡各指什么
 prerequisites:
   - '9.14'
+  - '9.15'
 ---
 
 ## 为什么需要
 
-HTTP 请求不应一直等待下游通知。队列拆开接收和处理，但重试会造成重复投递。消费者必须在成功后记录幂等键，失败时把消息保留给下一次尝试。
+Agent 跑完一次运行，要通知用户。最直接的写法是在结束运行的方法里顺手写通知。等到通知要发邮件、推手机、发给企业的聊天软件，由另一个服务负责时，两边就要隔开：运行服务只管说「r1 结束了」，通知服务自己来取。中间放的就是**消息队列**。
+
+隔开以后，下面这些事都会真的发生：
+
+- 状态改成了已完成，消息没发出去，用户一直等。
+- 通知服务处理到一半被重启，这条消息丢了，或者用户收到两次。
+- 「运行失败」先到，「等你审批」后到。
+- 一条格式不对的消息，每次处理都报错，后面几千条全堵着。
+
+[2.13](/stage-2/2-13-job-queue-idempotency/) 用一张 PostgreSQL 表做过任务队列，租约、令牌、退避、死信、幂等都讲过。这一节的结论和那里一致，换了两个条件：队列不在数据库里了，消费者也不止一个。原来靠一个事务解决的事，现在要重新想。
+
+练习写一条「可靠的异步通知」：从数据库到 Redis，再回到数据库，中间任何一步把进程杀掉，用户都正好收到一条。9.19 的 Agent 服务把事件写进表里再推送，用的是同一个思路。
+
+<Note>示例在课程目录的 `examples/queue` 里，会自己起临时的 PostgreSQL 和 Redis，用完就删，不碰你机器上已有的。先在仓库根目录执行 `cd lessons/stage-9/9-17-message-queues/examples/queue`，再运行 `node run.mjs 类名`，每段输出的标题里写了类名。这一节要想的是「死在这一行会怎样」，建议留 4 小时。</Note>
 
 ## 原理
 
-<Figure name="stage-9/9-17-message-queues/queue-semantics" caption="图 1　生产者追加消息，消费者成功后记录幂等键" alt="消息按追加顺序进入内存队列，消费者每次取一条，成功后记录 id，失败或异常时消息回到队头，重复 id 被跳过。" />
+### 流、消费组、待确认列表
 
-`publish` 追加到尾部，`poll` 从头部取出。`beginProcessing` 防止同一个 id 同时被处理，`completeProcessing` 只在业务成功后写入完成集合。`drain` 的名字容易让人误解，本实现明确为每次调用最多处理一条消息，失败消息在下一次调用重试。
+2.12 的发布订阅只转给此刻在线的人，不保存。**Redis Streams** 是另一种结构：一个只往后追加的列表，每条消息是一组字段，编号由 Redis 按时间生成。消息存着，谁读过都还在。
+
+多个消费者分着处理同一个流，要有人记着「谁领走了哪条」，这就是**消费组**。先看领取的写法：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/FirstStream.java" region="read"
+```
+
+`opsForStream()` 是 Spring 对流命令的封装，`Services.STREAMS` 就是它。这个 `read` 对应 Redis 的 `XREADGROUP`，`lastConsumed()` 对应命令里的 `>`，意思是「还没交给组里任何人的」。写 4 条，两个消费者去领：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/FirstStream.java" region="tour"
+```
+
+```text title="demo.FirstStream 的输出（编号每次不同，末行见下文）"
+甲领到 [e1]
+乙领到 [e2, e3]
+  待确认 1797918380112-0，在 甲 手里，领走过 1 次
+  待确认 1797918380114-0，在 乙 手里，领走过 1 次
+  待确认 1797918380118-0，在 乙 手里，领走过 1 次
+甲确认了 [e1]
+  待确认 1797918380114-0，在 乙 手里，领走过 1 次
+  待确认 1797918380118-0，在 乙 手里，领走过 1 次
+流里还有 4 条
+新建的消费组 late 领到 []
+```
+
+三件事要记住：
+
+- **领走不等于做完**。领走的消息进入**待确认列表**（pending entries list，简称 PEL），`XACK` 确认以后才移出去。
+- **确认不会删除消息**。流里还是 4 条，另一个消费组可以从头再读一遍。流会一直变长，要定期用 `XTRIM` 截掉旧的，截之前看好最早的没处理完的是哪条。
+- **新建的消费组从哪里读起，要自己写清楚**。`createGroup(流, 组)` 默认从「现在」开始，之前的 4 条它一条也看不到。服务第一次上线时先有了消息、后建的组，头几条就这样没了。所以上面写的是 `ReadOffset.from("0")`，从头读起。
+
+### 消费者没了，消息怎么回来
+
+甲领走一条以后进程退出。乙接着领新消息，领不到它，因为它已经交给过甲了：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/Claiming.java" region="claim"
+```
+
+```text title="demo.Claiming 的输出"
+甲领走一条以后不见了
+乙领新消息：[]
+乙马上认领：[]
+600 毫秒以后，丙和丁都来认领
+  丙：[e1]
+  丁：[]
+  待确认 1797918390282-0，在 丙 手里，领走过 2 次
+```
+
+要靠**认领**（`XCLAIM`）把它拿过来：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/Claiming.java" region="claim-idle"
+```
+
+第四个参数是最短空闲时间：这条消息被领走以后，至少这么久没有动静才给。Redis 不知道甲是死了还是慢，只能约定一个期限，这和 2.13 的租约是一回事。丙认领成功的同时，空闲时间从 0 重新算，所以紧跟着来的丁拿不到。两个进程同时来抢，只有一个抢得到。
+
+<Figure
+  name="stage-9/9-17-message-queues/group-pending"
+  alt="流 demo 里有六条消息，e1、e2 已确认，e3 被甲领走，e4 被乙领走，e5、e6 还没交出去；消费组记着读到了 e4。待确认列表有两行：e3 在甲手里，45 秒没动静，领走过 1 次；e4 在乙手里，0.2 秒没动静，领走过 1 次。丙用 XCLAIM 认领空闲超过 30 秒的 e3，用 XREADGROUP > 只能读到 e5。"
+  caption="图 1　消费组记着读到哪里，和交出去还没确认的"
+/>
+
+和 2.13 那张 `jobs` 表对一下，就都认识了：
+
+| 2.13 的 `jobs` 表 | Redis Streams |
+| --- | --- |
+| `status = 'running'` 的行 | 待确认列表里的一条 |
+| `lease_until` 到期 | 空闲时间超过 `XCLAIM` 要求的值 |
+| `attempts` | 领走过几次（delivery count） |
+| `complete` | `XACK` |
+| 续租 | 没有专门的命令，可以自己认领自己的，让空闲时间归零 |
+
+期限要比最慢的一次处理长。设短了，活人手里的消息会被抢走，同一条由两个进程同时做。这种事避免不了，进程卡 40 秒的垃圾回收、虚拟机被挂起都可能发生，所以处理函数必须经得起重复。
+
+### 确认的时机决定会丢还是会重复
+
+处理一条消息有两件事，做和确认。进程可能正好死在中间：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/AckTiming.java" region="consumers"
+```
+
+`Runtime.halt` 让进程马上消失，不执行关闭钩子，也不执行 `finally`，效果和 `kill -9` 一样。让子进程领一条、死在中间，再由另一个进程接手待确认列表里的：
+
+```text title="demo.AckTiming 的输出"
+先确认：进程在两步之间退出了，退出码 1
+  通知 0 条
+  待确认列表里有 0 条
+  另一个进程接手以后，通知 0 条
+后确认：进程在两步之间退出了，退出码 1
+  通知 1 条
+  待确认列表里有 1 条
+  另一个进程接手以后，通知 2 条
+```
+
+<Figure
+  name="stage-9/9-17-message-queues/ack-timing"
+  alt="三列流程。至多一次：领到消息、确认，进程退出，写通知没来得及做；接手的进程看到列表里已经没有它，丢了，0 条通知。至少一次：领到消息、写通知，进程退出，确认没来得及做；还在列表里，再做一遍，2 条通知。至少一次加去重：领到消息，记编号和写通知一起提交，进程退出，确认没来得及做；还在列表里，编号已经有了，跳过，1 条通知。"
+  caption="图 2　进程死在两步之间，三种写法的结果"
+/>
+
+所以投递语义不是队列的一个开关，而是你把确认写在哪一行：
+
+| 叫法 | 写法 | 死在中间 |
+| --- | --- | --- |
+| 至多一次 | 先确认，再做 | 丢 |
+| 至少一次 | 先做，再确认 | 重复 |
+| 恰好一次 | 两件事一起完成 | 做不到：一件在你的数据库，一件在 Redis |
+
+丢了的找不回来，重复的可以挡住，所以选至少一次，再加上去重。
+
+### 只生效一次的条件
+
+去重的办法是给每件事一个编号，做过就记下来，再来就跳过。常听到「加了幂等键就只会执行一次」，这句话少说了条件：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/ExactlyOnceEffect.java" region="separate"
+```
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/ExactlyOnceEffect.java" region="together"
+```
+
+这个例子没有真的结束进程，用抛出 `ProcessDied` 代替：后面的代码不再执行，没提交的事务回滚，留在数据库里的东西和进程退出时一样。
+
+```text title="demo.ExactlyOnceEffect 的输出"
+分两次提交
+  做到一半进程退出，未读 1
+  重新投递一次，未读 2
+  再投递一次，未读 2
+一个事务
+  做到一半进程退出，未读 0
+  重新投递一次，未读 1
+  再投递一次，未读 1
+```
+
+第一种也查了、也记了，未读数还是加了两次：死在「做完」和「记下」之间，重新投递时查不到记录。它把「做」和「确认」之间的缝，换成了「做」和「记录」之间的缝。
+
+**记录和业务写入放在同一个数据库事务里，缝才没有了**：要么都有，要么都没有。同时还要用主键冲突来判断做过没有，不能先 `select` 再 `insert`，这一点 2.13 用五次并发投递演示过。
+
+业务写入不在你的数据库里时，这个办法就用不上。发短信、调支付接口，做完以后、记录之前死了，没有任何办法知道做没做。能指望的只有对方：把事件编号当作它的幂等键传过去，由它去重。对方不支持，就要接受偶尔多发一条，把这个选择写进文档，不要写「保证只发一次」。
+
+### 提交以后再发，消息还是会丢
+
+看发送这一头。9.15 讲了事务提交以后再做的 `@TransactionalEventListener`，用它发消息看起来很合适：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/AfterCommit.java" region="service"
+```
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/AfterCommit.java" region="sender"
+```
+
+让 Redis 正好连不上：
+
+```text title="demo.AfterCommit 的输出"
+ERROR TransactionSynchronizationUtils TransactionSynchronization.afterCompletion threw exception
+finish 正常返回，没有异常
+运行的状态：succeeded
+Redis 里的消息：0 条
+```
+
+这时事务已经提交，撤不回来了。监听方法抛出的异常被 Spring 记进日志，调用的人什么也不知道。就算 Redis 好好的，进程死在提交之后、发送之前，消息一样没了。反过来在事务里发，发完提交失败，用户会收到一条「已完成」，点进去还在运行。
+
+数据库和 Redis 是两个系统，没有一个事务能包住两边。办法还是 2.13 的**发件箱**：把「要发的消息」也当成业务数据，写进同一个库、同一个事务。提交成功，消息就一定在；再由**转发器**慢慢搬到 Redis：
+
+<Figure
+  name="stage-9/9-17-message-queues/outbox-flow"
+  alt="事务一 RunService.finish 同时写 runs 表的状态和 outbox 表的事件。① OutboxRelay 按编号顺序从 outbox 取出，② XADD 到 Redis 的某个分区流 notify:0 到 notify:3，成功后标记 sent_at。③ NotificationConsumer 领一条，④ 交给事务二 NotificationHandler.handle，同时写 processed_events 的编号、notifications 的一条通知、inboxes 的未读数加一，⑤ XACK 确认。死在 ② 之后标记之前会再发一遍，死在 ④ 之后 ⑤ 之前会再投递一遍，两种重复都由 processed_events 挡住。"
+  caption="图 3　一条通知走过的路"
+/>
+
+转发器也有两步，发和标记，同样要先发再标记，所以同一个事件可能在流里出现两次。编号是在写发件箱时定下来的，两次带着同一个，消费者认得出来。
+
+找「还没发的」，要按 `sent_at is null` 来找，不要记「上次发到第几号」。编号在插入时就分配了，事务却不按编号的顺序提交：7 号先提交，6 号后提交，记着「发到 7 号了」，6 号就永远漏掉了。
+
+### 顺序只在一个分区里有
+
+一个流、两个消费者，各领各的，「周报」这个会话的「等审批」做得慢：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/KeyOrder.java" region="consumer"
+```
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/KeyOrder.java" region="shared"
+```
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/KeyOrder.java" region="partitioned"
+```
+
+```text title="demo.KeyOrder 的输出"
+一个流，两个消费者一起领
+  周报 [开始, 完成, 等审批]
+  旅行 [开始, 等审批, 完成]
+两个流，按会话分，各有一个消费者
+  周报 [开始, 等审批, 完成]
+  旅行 [开始, 等审批, 完成]
+```
+
+流里的顺序是对的，领的顺序也是对的，做完的顺序却反了：甲还在做「等审批」，乙已经领走「完成」做完了。消费组只管分活，不管谁先做完。
+
+全部排成一队当然有序，可一个慢，全都等。其实不同会话之间不需要先后，只要同一个会话的在一起。所以选一个**键**（这里是会话编号），按键把消息分到几个流里，叫**分区**，每个分区同一时刻只有一条在处理：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/Partitions.java" region="stream-of"
+```
+
+`String.hashCode()` 的算法写在 Java 规范里，换个进程、换台机器结果都一样。用 `floorMod` 不用 `%`，是因为哈希值可能是负数，`-3 % 4` 等于 `-3`。分区数定了就不要随便改：从 4 改成 8，同一个会话会换到别的分区，新旧两个分区里的消息一起处理，先后就乱了。
+
+一个分区一个消费线程，进程内就有序了。多开一个实例，同一个分区又有两个人来领。所以练习里定一条规矩：**分区里还有没确认的，就不交出下一条**。谁都可以来问，问的结果是「等着」。判断和领取要在一步里完成，用 2.12 讲过的 Lua 脚本：
+
+```lua file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/resources/read-next.lua"
+```
+
+这类锁要放在所有实例都看得到的地方，比如 Redis 或数据库。`synchronized` 只管得住同一个进程里的线程，换一个实例就没用了。判题里的「另一个实例」和第一个在同一个 JVM 里，用一把 `static` 锁也能通过，判题分不出来，部署成两个进程才会出错。
+
+代价是一个分区一次只走一条，吞吐靠分区数来撑。处理一条要 5 毫秒，一个分区每秒最多 200 条，四个分区 800 条。通知这种场景够用；要更快就一次领一批，在进程里按会话分给不同的线程，那又是另一套要小心的代码了。
+
+### 重试、死信和顺序，三样要一起想
+
+处理失败了，三种简单的做法都不行：
+
+- **放回队尾**，后面的先做了，顺序乱了。
+- **原地一直试**，遇到永远不会成功的消息，这个分区再也不动了。这种消息叫**毒消息**：字段不全，类型是新版本才有的，或者每次都让进程内存溢出。
+- **跳过不管**，消息丢了。
+
+合起来的做法是：失败的留在原位，后面的等着，隔一会儿再试；试够次数还不行，挪到单独的**死信**流里，记下原因，再放后面的走。
+
+重试的间隔要越来越长（退避），原因 2.13 讲过。Redis 没有「过 2 秒再给我」的命令，练习借用了空闲时间：认领要求空闲满 30 秒，那就用 `XCLAIM` 的 `IDLE` 选项把它的空闲时间直接拨到 28 秒，再过 2 秒它就够格被认领了。任何一个实例都能接着做，不用在某个进程的内存里记着。
+
+次数不能只数抛了几次异常。有的消息每次都让进程直接退出，`catch` 根本没有机会执行。「领走过几次」由 Redis 记着，进程死了也还在，认领时先看它。
+
+有三件事要提前想好：
+
+- **死信意味着顺序有缺口**。前一条进了死信，后一条照常做了，之后重放前一条，它就晚到了。通知这样没关系；如果消息是「把状态改成什么」，要让消息带上版本号，旧的来了不覆盖新的。
+- **数据库连不上不是消息的错**。它会让每一条都失败，几分钟就把整个队列倒进死信。生产环境会把这类错误分出来，不算次数，暂停消费等它恢复。这一节没有分，靠重放补救。
+- **死信要有人看**。没有告警的死信流，和丢了没有区别。
+
+修好原因以后，把死信放回原来的分区，叫**重放**。带着原来的编号，重放两次也只生效一次。
+
+### 积压：先看分区数，再加消费者
+
+消息来得比做得快，就会**积压**。`XINFO GROUPS` 的 `lag` 是还没交给任何人的条数，要 Redis 7.0 以上才有：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/Backlog.java" region="lag"
+```
+
+每个分区堆 200 条，每条要 5 毫秒，换不同的消费者数：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/queue/src/main/java/demo/Backlog.java" region="consumer"
+```
+
+```text title="demo.Backlog 的输出（毫秒数取决于机器）"
+1 个消费者：5407 毫秒，开始时积压 [200, 200, 200, 200]，0.3 秒后 [157, 200, 200, 200]
+2 个消费者：2563 毫秒，开始时积压 [200, 200, 200, 200]，0.3 秒后 [152, 151, 200, 200]
+4 个消费者：1267 毫秒，开始时积压 [200, 200, 200, 200]，0.3 秒后 [152, 151, 151, 151]
+8 个消费者：1270 毫秒，开始时积压 [200, 200, 200, 200]，0.3 秒后 [151, 151, 151, 151]
+```
+
+从 1 到 4，快了四倍；从 4 到 8，一点没变，多出来的四个没有分区可管。**要保住分区里的顺序，消费者的上限就是分区数**。这时能做的是让每条做得更快，或者一开始就多分几个区。
+
+监控看两个数：每个分区的 `lag`，和最早一条没处理完的等了多久。后一个更要紧：积压 1 万条、每秒做 5 千条不用慌；只积压 1 条，但它等了一小时，说明这个分区卡住了。发件箱也要看，`sent_at is null` 的行越来越多，是转发器或 Redis 出了问题。
+
+**反压**是让生产的一头慢下来。队列本身不会替你做，只会越堆越长，直到 Redis 内存用完。发件箱在这里又有个好处：Redis 不可用时，事件先堆在数据库里，业务照常。
+
+最后还有一处要知道：Redis 默认异步落盘、异步复制，主节点突然断电，刚写进去的消息可能没了，而发件箱里已经标成发过了（[Redis 文档](https://redis.io/docs/latest/develop/data-types/streams/#persistence-replication-and-message-safety)）。补救也靠发件箱：把那段时间的 `sent_at` 清空，重新转发一遍，消费者会去重。发过的行不要马上删，留几天。
+
+### 换成 Kafka，哪些一样
+
+Kafka 是最常见的专用消息系统。它不用装，把概念对上就能看懂别人的代码：
+
+<Figure
+  name="stage-9/9-17-message-queues/kafka-partitions"
+  alt="一个主题有四个分区，每个分区是从 0 编号的一串消息，各有一个位点：分区 0 位点 4，分区 1 位点 5，分区 2 位点 3，分区 3 位点 2。成员一负责分区 0 和 1，成员二负责分区 2，成员三负责分区 3 但退出了。成员三退出以后重平衡，分区 3 改分给成员二，从提交过的位点 2 接着读，做完了没来得及提交的会再做一遍。成员多于分区时，多出来的闲着。"
+  caption="图 4　Kafka 的分区、位点和消费组"
+/>
+
+- **主题和分区**。一个主题分成若干分区，发送时给一个键，键相同的进同一个分区。顺序只在分区内有。练习里的 `notify:0` 到 `notify:3` 就是手工做的这件事。
+- **位点**（offset）。消息在分区里的编号。每个消费组在每个分区上只记一个数：下一条从哪里读。没有待确认列表。
+- **消费组**。一个分区同一时刻只归组里的一个成员，所以成员比分区多时，多出来的闲着。
+- **重平衡**。有成员加入、退出、或者太久没有动静，分区要重新分配。新的成员从提交过的位点接着读，前一个成员做完了、没来得及提交的会重复。
+
+| | Redis Streams | Kafka |
+| --- | --- | --- |
+| 确认的粒度 | 一条一条确认 | 提交一个位点，表示它之前的都做完了 |
+| 分区归谁 | 自己安排 | 消费组自动分配、重平衡 |
+| 失败了怎么跳过 | 单独留着这一条 | 不能跳着提交：停下重试，或写到另一个主题 |
+| 历史消息 | 在内存里，要自己截 | 在磁盘上，按时间保留，能从头重放 |
+
+「先做再确认」换成了「先做再提交位点」，道理一样，死在中间照样重复。Kafka 的客户端默认定时自动提交位点，如果把消息交给别的线程去做、马上又取下一批，就可能还没做完先提交了，变成至多一次。
+
+Kafka 也有「恰好一次」的说法，范围是从 Kafka 读、处理、写回 Kafka。写到你自己的数据库，还是要靠这一节的去重表（[Kafka 文档](https://kafka.apache.org/44/design/design/#message-delivery-semantics)）。较新的版本另有**共享组**（share group），多个成员可以分同一个分区、逐条确认，换来的是不再保证顺序，更接近任务队列。
+
+选哪个？业务和消费者共用一个 PostgreSQL、量不大，2.13 的表最省事。已经有 Redis、要分给几个消费者，用 Streams。很多系统要订阅同一份事件、要能回到过去重放，才值得运维一套 Kafka。
 
 ## 动手写
 
-### 第 1 步：保持 FIFO 和线程安全
+回到仓库根目录，把起始代码复制到 `workspace/9.17`：
 
-```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/example/queue/InMemoryQueue.java" lines="1-21"
+<Command step={1} title="开始练习" command="pnpm lesson start 9.17" />
+
+这是一个没有网页接口的 Spring Boot 应用，源代码在 `src/main/java/com/mll/notify/` 里：
+
+| 文件 | 内容 |
+| --- | --- |
+| `RunService.java`、`OutboxRelay.java` | 第 1 步：写发件箱、转发 |
+| `NotificationHandler.java` | 第 2 步：去重 |
+| `NotificationConsumer.java` | 第 2 步：领取和认领 |
+| `DeadLetters.java` | 第 3 步：死信、重放，再回到消费者加上重试 |
+| `NotifyEvent.java` | 一个事件，以及它和流里一组字段的互相转换 |
+| `Partitions.java` | 分区的名字，启动时建好消费组 |
+| `Workers.java` | 后台线程：一个转发，每个分区一个消费 |
+| `NotifySettings.java` | `application.yml` 里 `notify` 开头的配置 |
+| `Tour.java` | `pnpm lesson demo` 的演示 |
+
+从 `NotifyEvent.java` 往下的五个不用改。表也建好了，在 `src/main/resources/db/migration/V1__create_tables.sql`：`runs`、`outbox`、`processed_events`、`notifications`，还有记未读数的 `inboxes`。
+
+先看一眼 `Workers.java` 怎么调用你要写的方法：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/Workers.java" region="loop"
 ```
 
-### 第 2 步：实现幂等状态
+有事做就接着做，没事做歇 100 毫秒。出错时只记日志，不让循环停下来：线程一结束，这个分区就没人管了，而且没有任何报错。
 
-### 第 3 步：处理成功、失败和异常
+### 第 1 步：状态和事件一起提交
 
-传入 handler 前先校验非空。返回 `null` 等同失败，`RuntimeException` 和 `Error` 都会先清除 in-flight 状态并把消息放回队头，再把异常继续抛给调用方。
+打开 `RunService.java`，把 `import` 换成：
 
-```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/example/queue/NotificationConsumer.java" lines="1-44"
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/RunService.java" region="imports"
 ```
+
+替换 `finish`，前面多了一个接查询结果的 record：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/RunService.java" region="finish"
+```
+
+- `where … and status = 'running'` 让「改状态」和「检查能不能改」成为一条语句。两个线程同时结束同一次运行，只有一个改到行，另一个抛出异常，不会多写一个事件。
+- `returning` 顺便把会话和用户取回来，不用再查一次。
+- 两条语句在一个事务里，发件箱写不进去，状态也跟着退回去。这个方法里没有 Redis，它在不在线都不影响。
+
+再打开 `OutboxRelay.java`，`import` 换成：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/OutboxRelay.java" region="imports"
+```
+
+替换 `relay`：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/OutboxRelay.java" region="relay"
+```
+
+- 要保证的先后，只在**同一个会话**里。会话按编号分区，所以做到「同一个分区按 `id` 的顺序发」就够了，两个分区之间谁先谁后没有关系。`order by` 不能省：没有它，数据库按存放的位置返回，改过的行会换位置，平时看着对，哪天就反了。编号在插入时就定了，提交有先有后：同一个会话的两次运行同时结束时，编号大的可能先提交、先发出去。这两件事本来就同时发生，谁先都可以；真要严格按编号，就在写发件箱之前先锁住会话那一行。
+- 发一条，标记一条。中途 Redis 出错，异常让整个事务回滚，前面几条的标记也没了，下次会重发。重复没关系，漏了才有关系。
+- 出错的那条不能跳过去接着发后面的。Redis 只出错一次时，后面几条会先进流，它下次才补上，同一个会话就反了。整批一起重来最省事，代价是别的分区也要等这一批。
+- `for update` 锁住取出来的行。另一个实例的转发器也来取，会停下来等，等到时这些行已经标记过了，它自己跳过去取后面的。2.13 领任务时用的 `skip locked` 在这里**不能加**：它会越过前一批，把后面的先发出去。
+- 9.15 说过事务里不要调用外部服务，这里是有意的例外：拿着锁发，是为了少发重复。不拿锁，两个转发器会读到同一批，各发一遍。每个事件第一次出现的先后仍然是对的，消费者也会去重，只是白发了一遍，判题不查这一点。真要提前放锁，就得先标记「我领走了」、提交，再去发；这时另一个转发器会取后面一批，可能先发出去，先后就乱了。拿着锁的代价要压小：一批最多 100 条，Redis 的超时设成 2 秒，整个应用只有一个转发线程，最多占一个连接。
+
+回到仓库根目录运行 `pnpm lesson test 9.17`，9 条要求中应满足 3 条。
+
+### 第 2 步：消费者去重、领取、认领
+
+先写处理函数。打开 `NotificationHandler.java`，在 `import` 里加一行：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationHandler.java" lines="5-5"
+```
+
+替换 `handle`：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationHandler.java" region="handle"
+```
+
+`on conflict do nothing` 遇到已有的编号不报错，更新行数是 0，由此知道做过了。两个线程同时处理同一个事件时，后来的会停在这条 `insert` 上，等前一个提交或回滚：提交了，它得到 0；回滚了，它接着往下做。
+
+再写消费者。打开 `NotificationConsumer.java`，`import` 换成：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/steps/step2/src/main/java/com/mll/notify/NotificationConsumer.java" region="imports"
+```
+
+替换 `poll`：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationConsumer.java" region="poll"
+```
+
+先看待确认列表，再决定要不要领新的。列表里有，说明这个分区正走到那一条：空闲不够久，就是有人在做，返回 `false`，过一会儿再来；够久了，才接手。别的线程、别的实例调用它，看到的都是同一份列表，所以结论一致。
+
+接着在类的末尾加三个方法。领新消息：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationConsumer.java" region="read-next"
+```
+
+脚本返回编号，再用 `XRANGE` 取内容。`READ_NEXT` 在起始代码里定义好了，指向前面看过的 `read-next.lua`。消费者名用的是 `settings.consumer()`，默认带着进程号，排查时从待确认列表就能看出消息在哪个进程手里。
+
+认领：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/steps/step2/src/main/java/com/mll/notify/NotificationConsumer.java" region="take-over"
+```
+
+处理：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/examples/steps/step2/src/main/java/com/mll/notify/NotificationConsumer.java" region="process"
+```
+
+`acknowledge` 一定在 `handle` 返回之后。`handle` 返回时事务已经提交，这时死了，下次再投递，会被编号挡住。
+
+`attempt` 是第几次处理，下一步才用到。
+
+运行判题，应满足 6 条。其中「进程被杀」那一条会单独起一个进程运行你的消费者，堆上限 256 MB，让三个分区分别停在记编号、写未读数、确认这三处，再按进程号把它杀掉，由另一个消费者接手。
+
+### 第 3 步：重试、死信、重放
+
+现在 `handle` 抛出异常会怎样？异常一路抛到 `Workers`，消息留在待确认列表里，30 秒后再认领、再失败，没完没了，后面的一条也动不了。
+
+先写死信。打开 `DeadLetters.java`，替换 `add` 和 `replay`：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/DeadLetters.java" region="add"
+```
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/DeadLetters.java" region="replay"
+```
+
+`add` 原样保留字段，另外加上三个 `dead.` 开头的，起始代码里的 `list` 会把它们分开。`replay` 先放回去再删除，死在中间，这条还在死信里，再重放一次就是了。又是先做、再标记。
+
+回到 `NotificationConsumer.java`，`import` 换成：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationConsumer.java" region="imports"
+```
+
+替换 `takeOver` 和 `process`：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationConsumer.java" region="take-over"
+```
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationConsumer.java" region="process"
+```
+
+- `fromFields` 也要放在 `try` 里面。缺字段时抛异常的正是它，放在外面，这条消息就永远走不到死信那一步。
+- `takeOver` 先看领走过几次。领走 3 次都没有结果，也没有留下异常，多半是每次都让进程退出了，不要再试第四次。
+- 原因取最里层的那个异常。Spring 的数据库异常外面包着整条 SQL，最里层才是数据库说的那句话。
+
+最后在类的末尾加上两个方法：
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationConsumer.java" region="retry-later"
+```
+
+```java file="../../../../lessons/stage-9/9-17-message-queues/solution/src/main/java/com/mll/notify/NotificationConsumer.java" region="bury"
+```
+
+`retryLater` 认领的是自己手里的消息，只为了改它的空闲时间。`retryCount` 要写明：`XCLAIM` 默认会把次数加 1，这里并没有真的处理，不该算。`1L << (attempt - 1)` 就是 2 的几次方，第一次等 1 秒，第二次等 2 秒。
+
+运行判题，9 条全部满足。
 
 ## 常见错误
 
-### 直接 ack 再处理
+<Callout type="warning" title="服务重启以后，同一条通知收到了两次">
+  处理过的编号在写完通知以后单独提交，或者只记在内存里。进程死在两次提交之间，编号没留下，重新投递时又做一遍。平时完全正常，只在发布、重启时偶尔出现。把插入 `processed_events` 和业务写入放进同一个 `@Transactional` 方法。
+</Callout>
 
-处理前崩溃会丢消息。成功完成后才写入 `seen`。
+<Callout type="warning" title="运行显示已完成，通知却一直没来">
+  状态和事件分开提交，或者提交以后直接发 Redis，中间断了没有任何记录。查 `outbox` 里有没有这次运行的事件：没有，是写入没放在同一个事务里；有而 `sent_at` 为空，是转发器没在跑或者连不上 Redis。
+</Callout>
 
-### handler 抛 Error 后消息消失
+<Callout type="warning" title="进程一重启，正在处理的几条就没了">
+  先调用了 `acknowledge`，再处理。或者用了 Spring 的 `receiveAutoAck` 这类自动确认的接收方式，交到你手里之前就已经确认了。改成处理完、事务提交以后再确认。
+</Callout>
 
-只捕获 `RuntimeException` 会遗留 in-flight 状态。失败路径要清理状态、重新入队，再继续抛出 `Error`。
+<Callout type="warning" title="一条格式不对的消息，让整个分区再也不动了">
+  解析字段写在 `try` 外面，异常抛出去，消息既没有确认，也没有进死信，每次都从它开始。凡是和这条消息内容有关的代码，都要在 `try` 里面，包括解析、按类型找处理函数、写日志时取字段。
+</Callout>
 
-### 同 id 正在处理时丢弃消息
+<Callout type="warning" title="前一条还在等重试，后面的通知先到了">
+  `poll` 一上来就领新消息，没有新的了才去看待确认列表。失败的那条在列表里等着，后面的已经做完了。先看列表，列表不空就不领。
+</Callout>
 
-并发消费者可能先取出同 id。发现它还在 in-flight 时要放回队列，已完成的重复 id 才能直接丢弃。
-
-### 把至少一次说成恰好一次
-
-故障恢复仍可能重复投递。幂等键只能保证业务副作用只成功一次，不能消除网络重试。
+<Callout type="warning" title="多开一个实例以后，同一个会话的通知先后反了">
+  转发器用了 `for update skip locked`。领任务时谁先做都行，所以跳过锁住的行；转发要保持先后，跳过就等于插队。去掉 `skip locked`，让后来的等着。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="失败处理器返回 false 后，消息在哪里？" options={['队头等待再次重试','完成集合永久保存','随机插入队尾','交给前端缓存']} answer={1} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
-<Quiz type="single" question="为什么同 id 正在处理时不能直接丢弃？" options={['FIFO 要求删除重复正文','前一个处理可能失败','seen 集合会恢复消息','Error 一定表示成功']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="single"
+  question="消费者先往 `notifications` 插入一行并提交，再执行 `XACK`。`XACK` 发出去了，回复在路上丢了，进程随后重启。结果是什么？"
+  options={['一定会再投递，因为没收到回复就等于没执行', '一定不会再投递，因为写入已经提交', '不一定，取决于 Redis 有没有收到', 'Redis 会检查数据库里有没有这一行，再决定']}
+  answer={3}
+  explanation="没收到回复，不等于没有执行。Redis 收到了，消息就移出待确认列表，不会再来；没收到，就还在列表里，过期以后会被认领。消费者分不清这两种情况，所以处理函数要两种都经得起。Redis 不知道你的数据库里有什么。"
+/>
 
-<Quiz type="single" question="handler 返回 null 应按什么处理？" options={['当作成功写入 seen','跳过 beginProcessing','当作失败重新入队','当成新的正文消息']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="single"
+  question="处理一条消息要发一封邮件，邮件服务不支持幂等键。把 `processed_events` 的插入和「调用邮件接口」写在同一个 `@Transactional` 方法里，能保证只发一封吗？"
+  options={['不能，事务可能在邮件发出去以后回滚', '能，它们在同一个事务里', '能，只要先插入编号、再发邮件，主键就会挡住第二次', '不能，但把隔离级别调到最高就可以']}
+  answer={1}
+  explanation="事务只管得住数据库。邮件发出去了，提交时断线或进程退出，编号跟着回滚，重新投递时又发一封。先插编号再发，顺序变了，缝还在。隔离级别管的是并发事务互相看到什么，管不到外部服务。"
+/>
 
-<Quiz type="single" question="处理器抛出 Error 时先做什么？" options={['标记成功并吞掉异常','删除其他待处理消息','把 Error 转成正文','清理状态后重新入队']} answer={4} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="single"
+  question="转发器在内存里记着 `lastId`，每次执行 `where id > lastId order by id`。运行了一个月，偶尔有事件没发出去，数据库里明明有。最可能的原因是什么？"
+  options={['Redis 丢了消息，转发器却以为发成功了', '`order by` 在并发时不起作用', '数据库的自增编号会重复', '编号小的事务提交得晚，被 `lastId` 越过去了']}
+  answer={4}
+  explanation="编号在插入时分配，提交的先后和它无关。6 号的事务还没提交时，转发器看到了 7 号，记下 7，之后 6 号提交了也不会再看它。按 sent_at is null 来找，晚提交的下一次就会被找到。"
+/>
 
-<Quiz type="single" question="FIFO 由哪组操作表达？" options={['按正文排序再取出','尾部追加、头部取出','按线程排序再追加','随机选择一条消息']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
+<Quiz
+  type="multi"
+  question="一个分区里有 A1、A2（同一个会话）和 B1。A1 每次处理都失败。按这一节的规则，哪些说法对？"
+  options={['A1 进死信之前，A2 不会被处理', 'A1 进死信之前，B1 也要等着', 'A1 进死信以后，A2 也要跟着进死信', 'A1 从死信重放以后，会排在 A2 后面处理']}
+  answer={[1, 2, 4]}
+  explanation="分区里一次只走一条，B1 虽然是别的会话，也被挡住，这是用分区换来的简单。A1 进了死信，后面的照常处理，所以重放时 A2 早就做完了。A2 自己没有失败，不会进死信。"
+/>
+
+<Quiz
+  type="single"
+  question="4 个分区，每个分区积压 5 万条，现在有 4 个实例，每个实例每个分区一个线程。CPU 很闲，时间都花在等一个慢接口上。怎样最快消化积压，又不打乱会话内的顺序？"
+  options={['再开 4 个实例', '合并慢接口的几次调用，让每条做得更快', '改成一次领 100 条，丢给一个 20 线程的线程池同时处理', '把 `claim-after` 调短，让别的实例来抢']}
+  answer={2}
+  explanation="每个分区同一时刻只有一条在处理，再开实例也没有分区可做。丢给线程池确实快，但同一个会话的几条会同时做，先后就乱了，除非按会话再分一次。认领是给进程退出准备的，调短只会让活人手里的被抢走。"
+/>
+
+<Quiz
+  type="single"
+  question="一条消息每次处理都让进程内存溢出、直接退出。`catch` 里写了「失败 3 次进死信」，它却一直在重启、领取、退出。缺了什么？"
+  options={['`catch` 应该写成捕获 `Throwable`', '应该把 `claim-after` 调长一些', '认领时没有看「领走过几次」', '应该在 `finally` 里写死信']}
+  answer={3}
+  explanation="进程没了，catch 和 finally 都不会执行，进程里的计数也跟着没了。Redis 记着每条消息领走过几次，进程死了也还在，认领之前先看它，超过上限就直接进死信。调长认领时间只是让它转得慢一点。"
+/>
+
+<Quiz
+  type="single"
+  question="Kafka 的一个消费者取到位点 10～19 的十条，处理到第 15 条失败了，它想跳过这一条，先把后面的做完再回头。为什么做不到像 Redis Streams 那样「只留着这一条」？"
+  options={['Kafka 处理失败时会自动删除消息', 'Kafka 每个分区只记一个位点，提交 20 就等于说 15 也做完了', 'Kafka 的消息只能读一次', 'Kafka 不允许消费者处理失败']}
+  answer={2}
+  explanation="位点是一个数，表示它之前的都做完了，没有地方单独记「15 还没做」。常见的做法是把 15 写到另一个主题，再提交 20。Kafka 的消息按时间保留，不会因为读过或失败就消失。"
+/>
 
 ## 练习
 
-- 消息按发布顺序取出
-- 空队列安全返回空
-- 同一 id 只被标记一次
-- 消费者对重复 id 不产生第二次通知
-- 失败消息回到队头并可重试
-- null 或 Error 处理器不会遗留 in-flight 状态
-- 队列操作可并发调用而不破坏顺序
+在 `workspace/9.17` 里按「动手写」完成发件箱、消费者和死信。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
 
-```text title="开始"
-mvn -q test
+- 运行的状态和要发的事件一起提交，事件写不进去时状态也不变
+- 按写入顺序转发到会话的分区，Redis 出错时留在发件箱，恢复后按原来的顺序补发
+- 两个转发器同时工作时，同一个会话的事件仍按写入的顺序发出
+- 同一个事件不管投递几次、几个消费者同时处理，都只写一条通知，未读数只加一
+- 处理到一半或还没确认时进程被杀，重启后不丢也不重复
+- 同一个会话里前一条还没做完时，后一条不会先处理，别的分区不受影响
+- 处理失败的消息隔一会儿再试，间隔加倍，成功之前后面的消息等着
+- 处理了 3 次还不行的消息进死信，写明原因，后面的消息继续处理
+- 死信重放时放回原来的分区，带着原来的事件编号，重复重放也只通知一次
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.17" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.17" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.17 --mine" />
+
+<Note>
+  判题和示例会各自起一个临时的 PostgreSQL 和 Redis，结束时连同数据一起删掉。找不到这两个程序时，会说明怎么准备。第一次判题如果还缺依赖，会先联网下载，这段时间不算进判题限时。
+</Note>
+
+参考答案的演示分四幕，第 3 幕真的起了另一个进程，再把它杀掉：
+
+```text title="运行输出（第 3、4 幕，进程号每次不同）"
+第 3 幕　写到一半，进程被杀，另一个实例接手
+  另一个进程（88092）领走了消息，写到一半
+  杀掉 88092
+  notify:0 里待确认：归 notify-88092，领走过 1 次
+  bob 收到　运行完成：条款核对完了
+  bob 未读 1
+
+第 4 幕　一直失败的消息进死信，后面的照常处理，修好以后重放
+  ada 收到　运行完成：第一版写好了
+  ada 收到　运行完成：行程排好了
+  ada 收到　运行失败：模型超时
+  ada 收到　运行完成：发票齐了
+  ada 未读 4
+  死信：单子填好了，处理了 3 次，ERROR: new row for relation "inboxes" violates check constraint "not_eve"
+  去掉约束，重放死信
+  eve 收到　运行完成：单子填好了
+  eve 未读 1
 ```
 
-```text title="判题"
-mvn -q -DskipTests=false test
+想自己写测试，加在 `src/test/java/com/mll/notify/NotificationFlowTest.java` 里。在 `workspace/9.17` 里运行，`with-services.mjs` 会起临时的数据库和 Redis：
+
+```bash
+node ../../lessons/stage-9/9-17-message-queues/examples/with-services.mjs mvn -q test
 ```
 
-```text title="看效果"
-mvn -q -DtrimStackTrace=false test
-```
+还有两个选做题，不判题：
+
+1. 数据库整个连不上时，不要把消息往死信里倒。在 `process` 里认出 `DataAccessResourceFailureException` 和 `CannotCreateTransactionException`，这类错误按最长的间隔重试，次数写成 `attempt - 1`，不算数。
+2. 处理时间可能超过 30 秒时，给它续期：处理期间每 10 秒用 `XCLAIM` 认领一次自己手里的消息，`retryCount` 保持不变，处理完停止续期。
 
 ## 小结
 
-队列表达顺序，in-flight 表达处理中，幂等表表达已完成 id。每次 `drain` 只处理一条，成功后确认，失败或异常先恢复队列状态再交给调用方。
+- 消息会丢还是会重复，看确认写在处理之前还是之后。选「先做，再确认」，会重复，不会丢。
+- 只生效一次要两个条件：每件事有固定的编号；编号和业务写入在同一个数据库事务里提交。业务写入在外部服务时，只能靠对方去重。
+- 提交以后再发消息仍然会丢。把事件写进发件箱，和业务数据一起提交，再由转发器按顺序发。
+- 顺序只在分区里有。按会话选分区，前一条没做完不交出下一条；消费者的上限是分区数。
+- 失败的消息留在原位，间隔加倍地重试，次数由队列记着；到上限进死信，写明原因，修好后带着原编号重放。
+- Kafka 用位点代替了逐条确认，用重平衡代替了自己安排分区，去重和发件箱一样都不能少。
 
 ## 延伸阅读
 
-- [Spring for Apache Kafka exactly-once semantics](https://docs.spring.io/spring-kafka/reference/kafka/exactly-once.html)
-- [Messaging patterns](https://microservices.io/patterns/communication-style/messaging.html)
+<ReadingList
+  links={[
+    { title: 'Redis 文档：Streams', href: 'https://redis.io/docs/latest/develop/data-types/streams/' },
+    { title: 'Redis 文档：XCLAIM', href: 'https://redis.io/docs/latest/commands/xclaim/' },
+    { title: 'Spring Data Redis 文档：Redis Streams', href: 'https://docs.spring.io/spring-data/redis/reference/redis/redis-streams.html' },
+    { title: 'Kafka 文档：设计', href: 'https://kafka.apache.org/44/design/design/' },
+    { title: 'microservices.io：Transactional outbox', href: 'https://microservices.io/patterns/data/transactional-outbox.html' },
+  ]}
+/>

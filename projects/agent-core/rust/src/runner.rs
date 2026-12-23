@@ -1,9 +1,10 @@
 use std::{
     collections::HashMap,
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
 };
 
-use futures_util::{StreamExt, pin_mut};
+use futures_util::{FutureExt, StreamExt, pin_mut};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +32,9 @@ impl App {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            // reqwest 默认读取 HTTP_PROXY、ALL_PROXY 等环境变量，
+            // 开着系统代理时，发往本机模拟模型的请求也会被转给代理。
+            .no_proxy()
             .build()?;
         Ok(Self {
             config: Arc::new(config),
@@ -63,30 +67,40 @@ impl App {
             .map_err(Problem::internal)?
             .insert(run_id.clone(), cancel.clone());
         let app = self.clone();
-        tokio::spawn(async move {
-            let end = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Ok(()),
-                end = app.execute(&run_id) => end
-            };
-            if let Err(error) = end
-                && error.code != "run_inactive"
-                && !cancel.is_cancelled()
-            {
-                let id = run_id.clone();
-                if let Err(error) = app
-                    .db
-                    .write(move |tx| db::finish(tx, db::get_run(tx, &id)?, Outcome::Failed(error)))
-                    .await
-                {
-                    eprintln!("无法记录任务失败：{}", error.code);
-                }
-            }
-            if let Ok(mut active) = app.active.lock() {
-                active.remove(&run_id);
-            }
-        });
+        tokio::spawn(async move { app.supervise(&run_id, cancel, app.execute(&run_id)).await });
         Ok(())
+    }
+
+    /// 执行到结束或被取消；执行出错、崩溃时写入 failed。
+    async fn supervise(
+        &self,
+        run_id: &str,
+        cancel: CancellationToken,
+        execution: impl Future<Output = Result<()>>,
+    ) {
+        // 接住 panic：没有人写终态的话，任务会一直停在 running，会话也一直被占用。
+        let execution = AssertUnwindSafe(execution).catch_unwind();
+        let end = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Ok(()),
+            end = execution => end.unwrap_or_else(|_| Err(Problem::internal("任务执行时崩溃")))
+        };
+        if let Err(error) = end
+            && error.code != "run_inactive"
+            && !cancel.is_cancelled()
+        {
+            let id = run_id.to_owned();
+            if let Err(error) = self
+                .db
+                .write(move |tx| db::finish(tx, db::get_run(tx, &id)?, Outcome::Failed(error)))
+                .await
+            {
+                eprintln!("无法记录任务失败：{}", error.code);
+            }
+        }
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(run_id);
+        }
     }
 
     pub async fn cancel(&self, run_id: String, owner: String) -> Result<Run> {
@@ -146,7 +160,7 @@ impl App {
             let run = run_id.to_owned();
             self.db.write(move |tx| db::next_step(tx, &run)).await?;
             let message_id = id("msg");
-            let (content, calls) = timeout(
+            let (content, calls, truncated) = timeout(
                 self.config.model.timeout,
                 self.read_reply(run_id, &message_id, &messages),
             )
@@ -160,7 +174,8 @@ impl App {
                     let run = db::require_status(tx, &id, Status::Running)?;
                     db::record_reply(tx, &run, &message_id, &reply)?;
                     if done {
-                        db::finish(tx, run, Outcome::Completed(reply))?;
+                        let output = reply;
+                        db::finish(tx, run, Outcome::Completed { output, truncated })?;
                     }
                     Ok(())
                 })
@@ -186,7 +201,7 @@ impl App {
         run_id: &str,
         message_id: &str,
         messages: &[Value],
-    ) -> Result<(String, Vec<ModelCall>)> {
+    ) -> Result<(String, Vec<ModelCall>, bool)> {
         let parts = model::reply(&self.client, &self.config.model, messages, &self.tools);
         pin_mut!(parts);
         let mut content = String::new();
@@ -200,7 +215,7 @@ impl App {
                         .write(move |tx| db::record_delta(tx, &id, &message, &delta))
                         .await?;
                 }
-                Part::Done(calls) => return Ok((content, calls)),
+                Part::Done { calls, truncated } => return Ok((content, calls, truncated)),
             }
         }
         Err(Problem::new(
@@ -307,5 +322,57 @@ impl App {
                 _ => changes.changed().await.map_err(Problem::internal)?,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, time::Duration};
+
+    use super::*;
+    use crate::config::ModelConfig;
+
+    #[tokio::test]
+    async fn a_crashed_execution_ends_the_run_as_failed() {
+        let path = std::env::temp_dir().join(id("agent-core-rust-test"));
+        let config = Config {
+            host: "127.0.0.1".into(),
+            port: 0,
+            db_path: path.join("a.db"),
+            api_key_hashes: HashSet::new(),
+            cors_origins: HashSet::new(),
+            heartbeat: Duration::from_secs(1),
+            tool_timeout: Duration::from_secs(1),
+            model: ModelConfig {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                name: "mock".into(),
+                timeout: Duration::from_secs(1),
+            },
+        };
+        let db = Database::open(&config.db_path).unwrap();
+        let app = App::new(config, db).unwrap();
+        let args = CreateRun {
+            owner: "owner".into(),
+            input: "崩溃".into(),
+            session_id: None,
+            key: None,
+        };
+        let (run, _) = app.db.write(|tx| db::create_run(tx, args)).await.unwrap();
+
+        app.supervise(&run.id, CancellationToken::new(), async {
+            panic!("测试用的崩溃")
+        })
+        .await;
+
+        let run = app
+            .db
+            .read(move |conn| db::get_run(conn, &run.id))
+            .await
+            .unwrap();
+        assert_eq!(run.status, Status::Failed);
+        assert_eq!(run.error.unwrap().code, "internal_error");
+        drop(app);
+        let _ = std::fs::remove_dir_all(path);
     }
 }

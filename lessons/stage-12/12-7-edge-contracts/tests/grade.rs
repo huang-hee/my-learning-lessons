@@ -55,18 +55,49 @@ fn unavailable_policy_fails_closed() {
     );
 }
 
+/// 端点允许降级而没有可用的答复：放行就要标记降级，不放行更安全，也接受。
+fn expect_degraded_or_closed(scenario: &str, actual: Result<&'static str, EdgeError>) {
+    if !matches!(
+        actual,
+        Ok("policy_degraded") | Err(EdgeError::PolicyUnavailable | EdgeError::PolicyDenied)
+    ) {
+        panic!(
+            "{scenario}\n期望：标记 policy_degraded 后放行，或者返回 PolicyUnavailable 停止请求\n实际：{actual:?}"
+        );
+    }
+}
+
 #[test]
 fn explicit_degrade_is_visible() {
-    expect(
-        "策略边车不可用，当前路径允许降级",
-        Ok("policy_degraded"),
+    expect_degraded_or_closed(
+        "策略边车不可用，当前路径允许降级，不能当成策略检查通过",
         handle_policy_result(&config(true), PolicyResponse::Unavailable),
     );
 }
 
-// #region 超时用例
+// #region 迟到的拒绝
 #[test]
-fn timeout_obeys_degrade_config() {
+fn late_deny_is_still_denied() {
+    for fail_open in [false, true] {
+        for elapsed_ms in [100, 101, 30_000] {
+            expect(
+                &format!(
+                    "时限 100 ms，作决定时手里已经有拒绝，它用了 {elapsed_ms} ms，降级配置为 {fail_open}"
+                ),
+                Err(EdgeError::PolicyDenied),
+                handle_policy_result(
+                    &config(fail_open),
+                    PolicyResponse::Denied(Duration::from_millis(elapsed_ms)),
+                ),
+            );
+        }
+    }
+}
+// #endregion 迟到的拒绝
+
+// #region 迟到的允许
+#[test]
+fn late_allow_is_a_failure() {
     let mut strict = config(false);
     strict.timeout = Duration::from_millis(75);
     let degradable = EdgeConfig {
@@ -85,24 +116,13 @@ fn timeout_obeys_degrade_config() {
             Err(EdgeError::PolicyUnavailable),
             handle_policy_result(&strict, PolicyResponse::Allowed(elapsed)),
         );
-        expect(
+        expect_degraded_or_closed(
             &format!("收到允许结果已用 {elapsed_ms} ms 且当前路径允许降级"),
-            Ok("policy_degraded"),
             handle_policy_result(&degradable, PolicyResponse::Allowed(elapsed)),
-        );
-        expect(
-            &format!("收到明确拒绝结果已用 {elapsed_ms} ms 且当前路径不允许降级"),
-            Err(EdgeError::PolicyUnavailable),
-            handle_policy_result(&strict, PolicyResponse::Denied(elapsed)),
-        );
-        expect(
-            &format!("收到明确拒绝结果已用 {elapsed_ms} ms 且当前路径允许降级"),
-            Ok("policy_degraded"),
-            handle_policy_result(&degradable, PolicyResponse::Denied(elapsed)),
         );
     }
 }
-// #endregion 超时用例
+// #endregion 迟到的允许
 
 #[test]
 fn retry_backoff_grows() {

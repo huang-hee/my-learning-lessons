@@ -2,9 +2,11 @@
 lesson: '10.8'
 language: go
 goals:
-  - 说清任务执行器如何同时控制并发数和单任务超时
-  - 写出保留任务顺序、错误和取消信号的执行器
-  - 判断日志、超时和父 context 取消之间的边界
+  - 写出限制并发的任务执行器，保证取消之后不再启动新的尝试
+  - 说清超时、重试等待、取消三种情况下名额各在什么时候释放
+  - 写出能等在途任务、到期限再取消的优雅关闭
+  - 解释怎样让很多订阅者都收到新事件，又不留下 goroutine
+  - 给取消和事件流写测试，让它们能发现有错的实现
 prerequisites:
   - '10.4'
   - '10.5'
@@ -14,92 +16,638 @@ prerequisites:
 
 ## 为什么需要
 
-工作台调用多个小任务时，直接为每个任务启动 goroutine 会让并发数失控。任务执行器把并发上限、超时、取消和日志集中在一个入口，后面的工作台总装可以直接复用它。
+用户在聊天里说「把差旅制度整理成知识库」，Agent 要花几分钟：下载文件、切分、写索引。这种活不能放在 HTTP 请求里做。连接断了怎么办，对方系统报错要不要再试，用户反悔了怎么停，发布新版本时正在做的那些任务又怎么办？
+
+常见的做法是把任务交给一个专门的执行器。它排队，限制同时做几个，失败了隔一会儿再试，还要让前端看到进度。你可能用过 Node 里的 BullMQ、Python 里的 Celery，它们做的就是这件事。这节课用 Go 写一个，只用标准库。
+
+先看成品怎样调度七个任务：
+
+```bash
+pnpm lesson demo 10.8
+```
+
+```text title="运行输出（节选）"
+第 3 幕　每格 0.1 秒：· 排队　█ 执行　~ 等待重试
+  job-1  ████ succeeded（整理差旅制度）
+  job-2  ██████~~~·████ succeeded（同步组织架构）
+  job-3  ····████~~~···████~~~~~~████ dead_letter（推送到旧系统）
+  job-4  ······████ succeeded（生成周报）
+  job-5  ········██████~~~██████~~~~~~██████ dead_letter（重建索引）
+  job-6  ····· cancelled（归档附件）
+```
+
+竖着看任何一列，`█` 都不超过两个，因为名额只有两个。job-2 第一次卡住，0.6 秒后按超时处理，等 0.3 秒再排队，第二次成功。job-3 三次都失败，停在 `dead_letter`，等人来看。job-6 还没轮到就被取消，一次都没有执行。
+
+这几件事单独写都不难，难在它们会同时发生：名额刚空出来，用户正好点了取消；重试的定时器到点了，服务正好在关闭。本节的判题主要检查这些时刻。
+
+## 规格
+
+包名是 `runner`。`model.go` 里的类型已经写好，你要实现下面这些：
+
+- **`New(config, worker)`**：检查配置，返回执行器。`Workers`、`QueueLimit`、`MaxAttempts`、`AttemptTimeout` 必须是正数，`worker` 不能是 `nil`，否则返回 `ErrConfig`。`Backoff` 不填时用 `RetryBackoff`，`Logger` 不填时不记日志。
+- **`Submit(plan)`**：登记任务，马上返回快照。ID 依次是 `job-1`、`job-2`……未完成的任务已有 `QueueLimit` 个时返回 `ErrQueueFull`，关闭后返回 `ErrClosed`。
+- **`Get(id)`**：返回快照，没有时返回 `ErrNotFound`。
+- **`Cancel(id)`**：任务马上变成 `cancelled`。已经成功或进入死信的返回 `ErrFinished`，重复取消不算错误。
+- **`NextEvents(ctx, id, after)`**：返回 `Seq` 大于 `after` 的事件，没有就等。任务结束且没有更多事件时返回 `io.EOF`。
+- **`Shutdown(ctx)`**：不再接收，放弃没开始的，等执行中的做完。`ctx` 先结束就取消它们，等它们退出后返回 `ctx` 的错误，被打断的任务都是 `cancelled`。返回之前等日志写完，最多等 1 秒。
+- **`executeAttempt(ctx, timeout, worker, work)`**：做一次尝试。到时间算 `timed_out`，被取消算 `cancelled`，panic 算 `failed`，原文和调用栈放进 `Cause`。结果里的 `Message` 最多留 `MaxMessage`（1024）字节，不能切坏汉字。
+- **`RetryBackoff(attempt)`**：第 `attempt` 次失败后等多久。0.5 秒起，每次翻倍，最多 8 秒。
+
+错误可以再包一层，能用 `errors.Is` 认出来就行。「未完成」包括排队、执行和等待重试。
+
+HTTP 接口由 `NewHandler(r)` 提供。成功时返回 `{"job": …}`，出错时返回 `{"error": {"code": …, "message": …}}`：
+
+| 请求 | 成功 | 出错 |
+| --- | --- | --- |
+| `POST /v1/jobs` | 201 | 400、408、413、429、503 |
+| `GET /v1/jobs/{id}` | 200 | 404 |
+| `POST /v1/jobs/{id}/cancel` | 200 | 404、409 |
+| `GET /v1/jobs/{id}/events` | 200、204 | 404 |
+
+| 什么时候出错 | 状态码 | `code` |
+| --- | --- | --- |
+| 标题为空、类型不在白名单、JSON 有误 | 400 | `invalid_request` |
+| 正文没有在 `ReadTimeout` 之内发完 | 408 | `request_timeout` |
+| 正文超过 16 KiB | 413 | `payload_too_large` |
+| 没有这个任务 | 404 | `not_found` |
+| 取消已经结束的任务 | 409 | `invalid_request` |
+| 未完成的任务太多 | 429 | `rate_limited` |
+| 正在关闭 | 503 | `service_unavailable` |
+| 其他 | 500 | `internal_error` |
+
+提交的正文是 `{"title": …, "scenario": …}`。标题只有空格也算空；有多余的字段，或者对象后面还有别的内容，都算 JSON 有误。
+
+`message` 用自己的话写，不带 Go 的错误原文、地址和路径，原文只写进日志。任务和事件里的 `message` 也一样：worker panic 时只有一句固定的说明，日志里另有一行，带着任务 ID、panic 的原文和调用栈。
+
+请求头带 `X-Request-ID` 时用它，没有就生成一个，每个响应的响应头里都有。提交任务的那个 ID 还要记进任务的 `requestId` 和每一行日志。
+
+事件流的类型是 `text/event-stream`，每条的 `id` 是 `Seq`，`data` 是 `Event` 的 JSON。请求头带 `Last-Event-ID` 时，从它后面接着发。任务已经结束、事件也都收过了，返回 204：浏览器的 `EventSource` 看到 204 就不再重连。
 
 ## 原理
 
-`Runner.Run` 为每个任务保留输入顺序，把任务函数收到的 `context.Context` 继续向下传递。信号量限制同时运行的任务数，派生 context 负责单任务超时，父 context 负责整批取消。错误写回与任务相同的下标，调用方不需要根据完成顺序重新排序。
+### 状态：先想清楚有哪些，再写代码
 
-![任务执行器用父 context 控制整批任务，用信号量限制并发，并把完成、超时或取消结果写回调用方。](./assets/task-runner-flow.png)
+一个任务在任何时刻都处在六种状态之一：
 
-```go file="../../../../lessons/stage-10/10-8-task-runner/solution/runner.go" lines="1-35"
+<Figure name="stage-10/10-8-task-runner/job-states" caption="图 1　任务的六种状态，右边三种是终态" alt="状态图。左侧框内是还没有结束的三种状态：queued 排队等名额，有名额时到 running；running 占着一个名额，失败或超时到 retry_wait；retry_wait 等待重试、不占名额，等待结束回到 queued。running 还能到右侧的 succeeded 和 dead_letter。框内三种状态都能到 cancelled。右侧三种是终态，不会再变。" />
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/starter/model.go" region="status"
 ```
+
+`dead_letter` 直译是「死信」，消息队列里的说法：试够了次数仍然失败，单独放一边等人处理，不再自动重试。
+
+要特别留意两条规则：
+
+- **终态不会再变。** 取消之后，迟到的结果不能把任务改回成功。
+- **每次变化都记成一条事件。** 前端的进度、日志、事件流用的是同一份记录，不会各说各话。
+
+`model.go` 里的 `transition` 一次做完这几件事。你的代码改状态时只调用它，不要直接给 `Status` 赋值：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/starter/model.go" region="record"
+```
+
+### 并发上限：检查和启动必须是同一步
+
+限制同时执行的数量，除了 [10.4](/stage-10/10-4-goroutines-channels/) 的固定几个 worker，还有一种常见写法：把带缓冲的 channel 当名额，放得进去就是拿到了，放不进去就等。加上取消，很自然会写成这样：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/examples/slots/main.go" region="by-channel"
+```
+
+看起来取消了就会走第二个分支。实际跑一千次：
+
+```bash
+cd lessons/stage-10/10-8-task-runner/examples
+go run ./slots
+```
+
+```text title="运行输出（第一行的次数每次不同，在 500 上下）"
+用 channel 当名额：取消了 1000 次，仍然启动 532 次
+在同一把锁里检查再启动：取消了 1000 次，仍然启动 0 次
+```
+
+这是 10.4 讲过的规则：几个分支都就绪时，`select` **随机**选一个。那里的办法是做事之前单独再看一次，对下载几个网页来说够用了。但是看完到真正启动之间，仍然可能插进一次取消，用户看到「已取消」，任务却开始执行了。
+
+可靠的做法是让「看状态、占名额、改成 `running`」在同一把锁里做完，取消也要拿这把锁：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/examples/slots/main.go" region="by-lock"
+```
+
+这样两件事必定分出先后。取消先拿到锁，调度时就能看到它已经取消；调度先拿到锁，取消时就能看到它在执行，转而去停它。没有第三种情况。
+
+Node 里不用想这个问题，因为两个 `await` 之间的代码不会被打断。Go 的 goroutine 真的同时在跑，要靠锁画出「不会被打断」的范围。
+
+<Figure name="stage-10/10-8-task-runner/one-lock" caption="图 2　任务表、队列、名额由同一把锁保护，执行任务在锁外面" alt="中间是 Runner 的同一把锁，里面从上到下是 records（每个任务的状态和事件）、queue（等名额的任务）、running（占用的名额，不超过 Workers）。左侧调用方通过 Submit 写入 records，订阅者通过关闭 changed 得到通知。右侧上方 goroutine 执行完用 finish 回到 records，中间定时器等待重试、不占名额，到点把任务重新排进 queue，下方由 running 启动 goroutine 执行 executeAttempt。" />
+
+锁里只改内存里的几个字段，马上就放开。**执行任务一定要在锁外面**，否则一个任务跑三秒，查询和取消也要等三秒。
+
+写日志也一样，它看起来很快，其实是一次 I/O。服务的日志通常写进管道，由别的程序收走。收日志的程序卡住了，管道写满，写日志的人就停在那里。这时它手里要是还拿着锁：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/examples/stuck/main.go" region="change"
+```
+
+```text title="go run ./stuck 的输出"
+拿着锁直接写：查询等了 1 秒也没有返回
+只交出去，不等：查询马上返回，改了 10000 次
+```
+
+一个收日志的程序出了问题，整个服务都没有反应。所以 `transition` 只把日志交给 `eventLog`，由另一个 goroutine 去写：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/starter/log.go" region="log"
+```
+
+代价是日志写不出去时，攒满 1024 行之后的会丢掉。不丢就只能等，或者一直占内存，对执行器来说都更糟。丢了多少会记下来，能写了再补一行。如果记录一行都不能少，比如审计，就不能走日志，要和状态一起存进数据库。
+
+### 超时：通知到了，不等于停下来了
+
+[10.5](/stage-10/10-5-context-cancellation/) 讲过，`context` 到期只是关闭 `Done()`。函数不看它，就会照常跑下去。Go 也没有办法从外面停掉一个 goroutine。
+
+那么到时间之后，执行器要不要先返回、把名额让给别人？试一下。`abandon` 到时间就走，不管工作有没有停：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/examples/ignore/main.go" region="abandon"
+```
+
+```text title="go run ./ignore 的输出"
+不看 ctx：5 次调用都已超时返回，还有 5 个在后台跑
+看 ctx　：5 次调用都已超时返回，还有 0 个在后台跑
+```
+
+第一行说明名额已经失真。执行器以为空了，机器上其实还有五个在占内存、占数据库连接。对方服务越慢，超时越多，堆积得越快，最后整个进程被拖垮。
+
+所以这节课的规则是：**名额跟着 goroutine 走，worker 返回了才释放。** 不看 `ctx` 的 worker 会一直占着名额，这是故意的。它会让问题以「任务都在排队」的样子暴露出来，而不是悄悄吃光内存。
+
+Python 的 `asyncio` 不同：取消会在 `await` 的地方抛出异常，协程想忽略还得专门捕获。Java 的 `Future.cancel(true)` 和 Go 更像，也只是发出中断，要线程自己配合。
+
+### 重试：等待的时候不能占名额
+
+超时、对方返回 503，多半过一会儿就好，值得再试。要定三件事：试几次，隔多久，等待时占不占名额。
+
+隔多久影响的是对方。假设对方停机 30 秒，有 200 个任务在反复重试：
+
+```text title="go run ./backoff 的输出"
+每次都等 0.5 秒：12000 个请求
+从 0.5 秒翻倍到 8 秒：1400 个请求
+```
+
+每次翻倍，叫**指数退避**。对方刚要恢复，不会被重试的请求再次压垮。翻倍要有上限，不然第十次就要等四分多钟。真实项目里还会加一点随机，免得同时失败的任务又同时重试，[1.5](/stage-1/1-5-websocket-reconnect/) 的重连就是这样写的。这节课先不加，时间确定才好核对。
+
+等待的那几秒，goroutine 不应该占着名额 `Sleep`。只要有几个任务反复失败，名额就全被「正在等」的占满，好的任务也轮不到。`time.AfterFunc(d, f)` 到点后在新的 goroutine 里调用 `f`，等待期间没有 goroutine。到点后任务**重新排队**，和别人一样等名额。
+
+重试还有一个前提：任务做两次的结果要和做一次一样，也就是 [2.13](/stage-2/2-13-job-queue-idempotency/) 讲过的**幂等**。超时的那次可能已经把工单建好了，只是没来得及告诉你。worker 拿到的 `JobID` 在几次尝试里不变，可以当作去重的键。
+
+### 优雅关闭：先不收，再等，最后才取消
+
+发布新版本时，旧进程会收到 `SIGTERM`。直接退出的话，正在做的任务就停在半路。
+
+<Figure name="stage-10/10-8-task-runner/shutdown-timeline" caption="图 3　Shutdown 开始后，执行中、排队中和做不完的任务各自的结局" alt="时间轴。调用 Shutdown 之前 Submit 正常接收，之后返回 ErrClosed。任务甲执行到期限之前，变成 succeeded。任务乙在排队，调用 Shutdown 时变成 cancelled。任务丙到期限还在执行，这时取消它的 ctx，收尾之后变成 cancelled。Shutdown 先等执行中的任务，期限到了再等丙收尾，然后返回错误。" />
+
+- 先停止接收，不然永远等不完。
+- 排队的和等待重试的还没有开始，直接标成 `cancelled`，调用方知道要重新提交。
+- 执行中的给一点时间做完。
+- 期限到了才取消它们的 `ctx`，并且等它们真的退出再返回。`Shutdown` 返回之后，进程就要结束了，后台不能还有人在写文件。
+
+期限由调用方决定，用 `ctx` 传进来。这和 [10.6](/stage-10/10-6-http-server/) 的 `http.Server.Shutdown` 是同一种接口，两个可以放在一起用。
+
+### 通知很多人：关闭 channel
+
+前端打开任务页，要一直看到新事件。同一个任务可能有好几个页面在看。每次有新事件，怎么通知到所有人？
+
+10.4 讲过，发一个值只有一个人能收到，**关闭** channel 才能叫醒所有人。但是 channel 只能关一次，所以每次变化都要换一个新的：关掉旧的，叫醒这一轮的人，再放一个新的给下一轮。前面 `transition` 的最后几行就是这样做的。
+
+订阅者这边有一个坑。它要先看有没有新事件，没有再拿 `changed` 去等。下面两种写法，差别只在加几次锁：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/examples/missed/main.go" region="wait"
+```
+
+```text title="go run ./missed 的输出"
+分两次加锁： 等了 1 秒也没有通知
+一次加锁　： 马上收到通知
+```
+
+第一种写法拿到的是换过之后的 channel，刚才那次变化已经错过了，要等到下一次变化才醒。如果错过的正好是最后一个事件，就永远等下去。所以「有没有新事件」和「当前的 `changed`」要在**同一次加锁**里取。
+
+谁都不需要登记，也不需要注销。客户端走了，`ctx` 结束，`NextEvents` 返回，什么都不会留下。
 
 ## 动手写
 
-### 第 1 步：先把任务跑完并保留错误
+回到仓库根目录，把起始代码复制到 `workspace/10.8`：
 
-完成后应通过 **3 / 6** 条判题。
+<Command step={1} title="开始练习" command="pnpm lesson start 10.8" />
 
-起始代码的 `Run` 只返回空错误切片。先按输入顺序调用任务，把每个返回值写回对应下标。这样单个任务失败不会丢失，也不会改变其他任务的结果。
+| 文件 | 内容 |
+| --- | --- |
+| `model.go` | 状态、任务、事件、配置和错误，已经写好 |
+| `log.go` | `eventLog`：在锁外面写日志，已经写好 |
+| `scenario.go` | `DemoWorker`：用等待冒充真正的工作，已经写好 |
+| `worker.go` | 一次尝试和退避时间，第 2、3 步写 |
+| `runner.go` | 执行器，第 1、3、4、5、6 步写 |
+| `http.go` | HTTP 接口，第 7、8 步写 |
+| `runner_test.go` | 一条测试和两个辅助函数，第 4 步接着写 |
+| `http_test.go` | 事件流的测试，第 8 步新建 |
+| `cmd/demo`、`cmd/runner` | 演示和真正的服务，已经写好 |
 
-```go file="../../../../lessons/stage-10/10-8-task-runner/examples/steps/step1/runner.go" lines="1-23"
+worker 的签名是固定的：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/starter/model.go" region="worker"
 ```
 
-### 第 2 步：加入并发上限
+这节课只说每个函数要做到什么、哪里容易漏，代码由你来写。每写完一步，回到仓库根目录运行 `pnpm lesson demo 10.8 --mine`，看图有什么变化。实在卡住，再看 `examples/steps/` 下对应的那一步，里面是写到那一步的完整代码。
 
-完成后累计通过 **4 / 6** 条判题。
+### 第 1 步：提交、排队、限制并发
 
-用带缓冲的 channel 作为信号量。启动任务前取得一个令牌，结束后释放。取得令牌也要监听父 context，批量取消后排队任务不能继续等待。
+写 `runner.go` 里的 `Runner`、`New`、`Submit`、`Get`，再加上几个内部的方法。
 
-```go file="../../../../lessons/stage-10/10-8-task-runner/examples/steps/step2/runner.go" lines="1-41"
+`Runner` 要存：配置、worker、一把锁，以及锁保护的任务表、等名额的队列、占用了几个名额、有几个没到终态。把锁和它保护的字段放在一起，中间空一行，读代码的人就知道哪些字段要先加锁。
+
+`New` 里把 `newEventLog(config.Logger)` 存进 `Runner`，`transition` 的第一个参数就是它。`Logger` 是 `nil` 时它什么也不写，不用另外判断。
+
+建议拆成四个内部方法。它们都**假定锁已经拿到了**，在注释里写明这一点；对外的方法负责加锁。这样能避免一个最常见的死锁：拿着锁调用另一个也要加锁的方法，自己等自己。
+
+- 排队：换到 `queued`，放到队尾，然后调度。
+- 调度：只要名额没满、队列不空，就取出队首，占一个名额，尝试号加一，换到 `running`，用 `go` 启动。
+- 处理结果：成功换到 `succeeded`，其他先一律换到 `dead_letter`，第 3 步再加重试。
+- 进入终态：换状态，未完成的数量减一。
+
+goroutine 里执行完，再加锁：还回名额，处理结果，再调度一次。
+
+容易漏的地方：
+
+- `Submit` 自己不等。提交时名额有空，返回的快照可能已经是 `running`，这是正常的。
+- 返回给外面的一定是 `snapshot()`。直接返回内部的 `Job`，`Events` 切片会和执行器共用底层数组，外面改一个事件，执行器里的也跟着变。
+- `QueueLimit` 数的是所有未完成的，不只是队列的长度。
+- 任务的编号用一个单独的计数器。用任务表的长度加一，以后删掉旧任务就会重复。
+- `Plan` 里的 `RequestID` 要抄进 `Job`，日志靠它找到是哪次请求提交的。
+
+`cd workspace/10.8` 后运行 `go test`，自带的测试应当通过。再看演示：
+
+```text title="第 1 步的 pnpm lesson demo 10.8 --mine 输出（节选）"
+  job-1  ████ succeeded（整理差旅制度）
+  job-2  ████████████████████████████████████████████████████████████ running（同步组织架构）
+  job-3  ····████ dead_letter（推送到旧系统）
+  job-4  ········████ succeeded（生成周报）
+  job-5  ············██████████████████████████████ succeeded（重建索引）
+  job-6  ··········································████ succeeded（归档附件）
 ```
 
-### 第 3 步：补上超时和结构化日志
+上限已经起作用，但是 job-2 卡住后一直占着名额，后面的任务只能排一个队。取消和关闭还会显示「还没有实现」。判题应满足 4 条。
 
-完成后累计通过 **6 / 6** 条判题。
+### 第 2 步：一次尝试最多做多久
 
-为每个任务派生带超时的 context。任务结束后记录完成或失败，日志回调由调用者决定写到终端、结构化日志或测试缓冲区。
+写 `worker.go` 里的 `executeAttempt`：
 
-```go file="../../../../lessons/stage-10/10-8-task-runner/examples/steps/step3/runner.go" lines="1-55"
+- 用 `context.WithTimeout` 从传进来的 `ctx` 派生，别忘了 `cancel`。
+- 直接调用 worker，等它返回。不要另开 goroutine 然后提前走，原因在原理里讲过。
+- worker 返回之后再看一次 `ctx.Err()`。时间已经过了，它说成功也不算数。
+- 用 `errors.Is(err, context.DeadlineExceeded)` 区分超时和取消。以后超时要重试，取消不能重试。
+
+worker 可能 panic。goroutine 里没有人接住的 panic 会让**整个进程**退出，另外十几个正在做的任务也一起没了。[10.3](/stage-10/10-3-error-handling/) 讲过，`recover` 只能接住同一个 goroutine 里的 panic，`net/http` 也只管它自己启动的那些。执行器运行的是别人写的 worker，正是该写 `recover` 的边界。
+
+在 `defer` 里接住它，换成一次失败的结果。要在 `defer` 里改返回值，就用具名返回值：把签名写成 `(outcome Outcome)`，在 `defer` 里给 `outcome` 赋值。
+
+panic 的内容不能放进 `Message`。它会出现在查询接口和事件流里，而 panic 的内容什么都可能有：内部地址、文件路径、一段用户数据。分成两份：
+
+- `Message` 是一句固定的说明，带上任务 ID，例如「任务执行时出错（查日志用 job-3）」。对方报这个 ID，你就能查到。
+- `Cause` 放 `recover` 得到的值和 `debug.Stack()`，`debug` 是标准库的 `runtime/debug`。要在 `defer` 的函数里调用，这时栈里还有出错的那一行。
+
+再改第 1 步里 goroutine 交结果的地方：`outcome.Cause` 不是 `nil`，就用 `eventLog` 的 `add` 记一行，级别是 `slog.LevelError`，带上任务 ID、请求 ID 和尝试号。写在检查任务状态之前，这样任务已经取消时也留得下记录。
+
+同一个 `defer` 里再把 `outcome.Message` 截短到 `MaxMessage` 字节。每个事件都带着一份消息，不限制的话，一个把整段响应塞进来的 worker 就能占满内存，也会把事件流撑得很大。一个汉字占 3 个字节，直接写 `text[:MaxMessage]` 可能切在中间，要用 `utf8.RuneStart` 往前退到一个字的开头。
+
+演示里 job-2 和 job-5 现在都在 0.6 秒时停下，变成 `dead_letter`，后面的任务不再干等。判题应满足 6 条。
+
+### 第 3 步：失败之后再试
+
+先写 `RetryBackoff`：0.5 秒起，每次翻倍，最多 8 秒。`attempt` 可能是 200，直接左移 199 位会溢出成 0，变成马上重试。用循环翻倍，到上限就停。
+
+再改处理结果的方法：
+
+- 成功：`succeeded`。
+- 尝试号已经等于 `MaxAttempts`：`dead_letter`，消息里写明最后一次为什么失败。
+- 其他：换到 `retry_wait`，用 `time.AfterFunc` 在 `config.Backoff(尝试号)` 之后重新排队。
+
+`AfterFunc` 的函数在另一个 goroutine 里执行，那时锁早就放开了，所以它要**自己加锁**。在它里面直接调用「假定已经拿到锁」的方法，`-race` 会报出来。
+
+```text title="第 3 步的 pnpm lesson demo 10.8 --mine 输出（节选）"
+  job-2  ██████~~~·····████ succeeded（同步组织架构）
+  job-3  ····████~~~···████~~~~~~████ dead_letter（推送到旧系统）
+  job-4  ······████ succeeded（生成周报）
 ```
+
+job-2 等待重试时（`~`），job-4 用上了它让出来的名额。判题应满足 8 条。
+
+### 第 4 步：取消
+
+`Cancel` 先处理三种不用动手的情况：没有这个任务，已经取消过，已经有了别的终态。剩下的按当前状态收拾：
+
+| 当前状态 | 要做什么 |
+| --- | --- |
+| `queued` | 从队列里拿掉，可以用 `slices.DeleteFunc` |
+| `retry_wait` | 停掉定时器 |
+| `running` | 取消这次尝试的 `ctx` |
+
+然后都进入 `cancelled`。为了能取消 `running` 的，启动时要用 `context.WithCancel` 派生一个 `ctx`，把 `cancel` 存进 `record`。执行的那个 goroutine 里再写一句 `defer cancel()`，正常做完时也要调用，下一步会讲为什么。
+
+还有两处要改，都是因为「取消」和「另一件事」会同时发生：
+
+- **迟到的结果。** `running` 的任务被取消后，worker 过一会儿才返回，处理结果之前要看一眼状态还是不是 `running`。不是就丢掉结果，但名额照样要还，也照样要调度。
+- **停不下来的定时器。** `timer.Stop()` 可能晚了一步，那个函数已经在等锁了。所以它拿到锁之后，也要看状态还是不是 `retry_wait`。
+
+「拿到锁之后，先确认状态还是我以为的那个」，这条规则在写并发代码时到处用得上。另外不要在 `Cancel` 里减名额：worker 还没返回，名额就还占着。
+
+演示里 job-6 变成 `····· cancelled`，一格 `█` 都没有。
+
+接着给它写测试。在 `runner_test.go` 里加一个 `TestCancel`，用 [10.7](/stage-10/10-7-testing-pprof/) 的表格驱动，三行分别是排队中、执行中、等待重试时取消。每一行都检查：
+
+- `Cancel` 返回的状态是 `cancelled`，过一会儿再查，状态和事件都没有变。
+- 名额空出来、等待时间过去之后，worker 没有再被启动。让 worker 自己数启动了几次，用 `atomic.Int32`。
+- 执行中的那一行，worker 等到了 `ctx.Done()`。
+
+有两处容易写错。状态变成 `running` 时，goroutine 可能还没有真的跑到 worker 里，所以要等 worker 报到之后再取消，用一个 channel。另外，等 `ctx.Done()` 的地方要加上 `time.After`，否则遇到没有取消 `ctx` 的实现，测试不会失败，只会一直卡着。
+
+```bash
+go test -race -run TestCancel -v
+```
+
+判题先在正确的实现上运行你的测试，再换上三种有错的取消，每一种都应当有测试不通过。换的是 `runner.go`、`worker.go`、`http.go` 这些实现文件，所以测试里只用规格里的名字和测试文件里的辅助函数。用了你自己加在实现文件里的函数或字段，在你的目录里能编译，换上之后就不能。判题应满足 12 条。
+
+### 第 5 步：优雅关闭
+
+需要三样新东西：一个「正在关闭」的标记，一个 `sync.WaitGroup` 数在途的 goroutine，一个所有尝试共用的父 `ctx`。
+
+`Shutdown` 的顺序照着图 3 写：
+
+1. 加锁，设好标记，把 `queued` 和 `retry_wait` 的任务都收拾掉，放开锁。
+2. 等 `WaitGroup` 归零，同时等传进来的 `ctx`。`Wait` 不能放进 `select`，所以开一个 goroutine 去等，等到了就关闭一个 channel。
+3. `ctx` 先结束：取消父 `ctx`，**再等一次** `WaitGroup`，然后返回错误，用 `%w` 包着 `ctx.Err()`。
+
+处理结果的方法也要改。到现在为止，没成功就是失败。强制关闭带来了第三种结果，`executeAttempt` 返回的是 `AttemptCancelled`：任务没有出错，是我们没让它做完。这两种要分开：
+
+| 结果 | 说明什么 | 任务的去处 |
+| --- | --- | --- |
+| `AttemptFailed`、`AttemptTimedOut` | 没做成 | 没用完次数就重试，用完进 `dead_letter` |
+| `AttemptCancelled` | 被打断 | 直接进 `cancelled`，不看次数 |
+
+所以 `AttemptCancelled` 要在比较 `MaxAttempts` **之前**判断。写在后面，正好在做最后一次尝试的任务会进 `dead_letter`，每发布一次版本，就多出几个其实没有出错的死信等人处理。这里不把它放回队列：进程马上要退出，任务又只在内存里，标成 `cancelled`，调用方知道要重新提交。
+
+用户点的取消不走这里。那时状态已经是 `cancelled`，第 4 步的检查会把迟到的结果丢掉。
+
+容易漏的地方：
+
+- 不要拿着锁等。goroutine 要拿到锁才能交结果，你拿着锁等它结束，两边就都不动了。
+- `WaitGroup` 的 `Add` 写在 `go` 语句之前，写在 goroutine 里面，`Wait` 可能先看到零。
+- 关闭期间失败的任务，不能再进 `retry_wait`，不会有人来执行它了，标成 `cancelled`。
+- 每次尝试结束都要调用它的 `cancel`。现在每个 `ctx` 都挂在父 `ctx` 下面，父 `ctx` 要活到关闭，不调用的话，做完的任务的 `ctx` 会一直留在它那里，内存只涨不降。判题和 `go vet` 都查不出这个。
+- 返回之前调用 `eventLog` 的 `flush(time.Second)`，否则进程退出时，最后几行日志还没写出去。放在 `defer` 里，两条返回的路都会经过。
+
+判题应满足 14 条。
+
+### 第 6 步：等新事件
+
+`NextEvents` 是一个循环：加锁，取出 `after` 之后的事件和当前的 `changed`，放开锁。有事件就返回；没有，并且任务已经结束，返回 `io.EOF`；否则等 `changed` 或 `ctx.Done()`，醒来再看一遍。
+
+也可以每隔 20 毫秒查一次，判题一样通过，但一百个页面开着就是每秒查五千次锁，新事件还要晚一会儿才到。等 `changed` 时没有任何开销。
+
+判题应满足 15 条。
+
+### 第 7 步：提交、查询、取消的接口
+
+HTTP 接口用 [10.6](/stage-10/10-6-http-server/) 的写法，JSON 的辅助函数和请求 ID 的中间件已经放在 `http.go` 里。先写三个接口，事件流留到下一步。
+
+- 读请求体用 `http.MaxBytesReader` 加 `DisallowUnknownFields`。超过大小时，用 `errors.As` 能认出 `*http.MaxBytesError`。
+- 解出一个对象之后再 `Decode` 一次，得到 `io.EOF` 才说明后面没有别的内容。不要用 `decoder.More()`，它是用来遍历数组和对象的，回答的是「当前这一层还有没有下一个元素」，下一个字符是 `}` 或 `]` 时就返回 `false`。正文是 `{…}}` 时，它会说后面没有了。
+- 正文发到一半不动了，`ReadTimeout` 到期后 `Decode` 返回的错误能用 `os.ErrDeadlineExceeded` 认出来，回 408。
+- 错误原文不要发给客户端，规则和 [10.6 第 1 步](/stage-10/10-6-http-server/)一样：说明自己写，例如「请求体不是合法的 JSON」「title 的类型不对」，原文只写进日志。上面这个超时的原文是 `read tcp 127.0.0.1:9914->127.0.0.1:57358: i/o timeout`，里面有本机地址。写日志用 `eventLog` 的 `add`，级别是 `slog.LevelWarn`，带上请求 ID。
+- `scenario` 用 `ValidScenario` 检查。这是一个白名单：提交任务的人只能选类型。如果接收命令或脚本，这个接口就成了远程执行任意代码的入口。
+- 把错误翻译成状态码的 `switch` 只写一份，几个接口共用。
+- `NewHandler` 最后返回 `withRequestID(mux)`，每个响应就都有请求 ID 了。提交之前把 `RequestID(req.Context())` 存进 `plan.RequestID`。
+- 429 可以带上 `Retry-After: 1`，告诉对方多久之后再来。规格没有要求，判题不查。
+
+判题应满足 16 条。
+
+### 第 8 步：事件流和它的测试
+
+事件流先确认任务存在，再写响应头，因为写了 200 就不能改成 404 了。头写完要马上 `Flush`，否则任务一直没有新事件时，客户端连头都收不到。每发完一批再 `Flush` 一次，用 `http.NewResponseController(w).Flush()`，它会返回错误。用请求的 `Context()` 等新事件，客户端离开时循环自己就结束。写每一批之前用 `SetWriteDeadline` 给 10 秒，免得一个只连不读的客户端一直占着 goroutine。
+
+再给事件流写测试，新建 `http_test.go`，放一个 `TestEvents`。用 `httptest.NewServer(NewHandler(r))`，让 worker 停着，在任务**还没做完时**检查：
+
+- 能收到已经发生的事件。这一条能发现忘了 `Flush`；等任务做完再读，就什么也发现不了。
+- 带 `Last-Event-ID: 1` 时，先收到的是第 2 个事件。
+- 任务不存在时是 404。
+
+再放行 worker，检查收到最后一个事件之后流关闭了。请求要用带超时的 `ctx`，不然遇到不发数据的实现会一直等。
+
+判题也会换上三种有错的事件流来检验它。判题应满足全部 18 条。最后把它当成真正的服务跑起来，在 `workspace/10.8` 里执行：
+
+```bash
+go run ./cmd/runner
+```
+
+另开一个终端，在仓库根目录运行一个用 `fetch` 写的客户端。它提交一个第一次会超时的任务，再跟着事件流看：
+
+```js file="../../../../lessons/stage-10/10-8-task-runner/examples/client.mjs" region="submit"
+```
+
+```js file="../../../../lessons/stage-10/10-8-task-runner/examples/client.mjs" region="follow"
+```
+
+```bash
+node lessons/stage-10/10-8-task-runner/examples/client.mjs
+```
+
+```text title="运行输出"
+1  queued     任务已排队
+2  running    开始第 1 次尝试
+3  retry_wait 本次尝试超时，500ms 后重试
+4  queued     等待结束，重新排队
+5  running    开始第 2 次尝试
+6  succeeded  已完成
+事件流结束
+```
+
+服务的终端里，每次变化也有一行日志，下面是第 3 行对应的那条：
+
+```text title="服务的日志（节选）"
+{"time":"…","level":"INFO","msg":"本次尝试超时，500ms 后重试","job_id":"job-1","request_id":"6a0d812c…","status":"retry_wait","attempt":1,"duration":5000918250}
+```
+
+`request_id` 和提交时响应头里的 `X-Request-ID` 相同，有人说「我刚才提交的任务没做完」，拿着它就能查到。`duration` 是这次尝试用了多久，JSON 格式里单位是纳秒。
+
+客户端在第 2 行之后停了 5 秒，那是服务配置的超时。再运行一次客户端，趁它停着，回到服务的终端按 Ctrl+C。服务会先等这个任务，最多等 5 秒，再退出：
+
+```go file="../../../../lessons/stage-10/10-8-task-runner/starter/cmd/runner/main.go" region="serve"
+```
+
+先关执行器，再关 HTTP 服务，顺序不能反。`server.Shutdown` 要等所有连接空闲，而事件流的连接要等任务结束才会关。反过来写，就要一直等到期限。
+
+`http.Server` 的超时和 10.6 一样：`ReadTimeout` 管住只发一半的请求，关闭 HTTP 服务的期限要比它长。
+
+## 设计取舍
+
+### 为什么不用固定的几个 worker 从 channel 里取任务
+
+10.4 的工作池是这样写的，代码更短。加上取消就麻烦了：任务已经放进 channel，没有办法从中间拿掉。被取消的条目会一直占着位置，`QueueLimit` 只有 100，提交又取消 100 次，channel 就满了，其实一个任务都没有。
+
+可以让取出来的人再检查一次状态，把取消的扔掉，队列改用切片加 `sync.Cond`。这样也对，判题也会通过。这节课选择每次启动一个新的 goroutine，因为 goroutine 很便宜，空闲时又一个都不留，关闭时要等的就只有在途的任务。
+
+### 为什么一把锁管全部
+
+也可以每个任务一把锁，队列再一把锁。这样取消要拿两把，拿的顺序不一致就会死锁。锁里只做几次内存操作，日志也只是放进队列，每秒提交几千个任务也用不满。先用一把，等 mutex 的 profile（[10.7](/stage-10/10-7-testing-pprof/)）说它是瓶颈，再考虑拆。
+
+### 第 12 阶段的真实版本多了什么
+
+工作台里的 `projects/stage12/task-runner` 就是从这个样子长出来的。`Worker`、`Work`、`Outcome`、`executeAttempt`、`RetryBackoff` 和六种状态的名字都一样，写完可以打开对照。它多了这些：
+
+| 这节课 | 真实版本 | 解决什么 |
+| --- | --- | --- |
+| 任务只在内存里 | 每次变化先写进文件再生效 | 进程重启后任务还在 |
+| 名额在自己手里 | 领取时拿到有期限的租约 | 重启后认出没做完的任务 |
+| 提交两次就是两个任务 | 同一个 `runId` 只建一个 | 网络重试不会多建工单 |
+| 只有总的上限 | 全局 64 个，每个工作区 8 个 | 一个租户占不满所有位置 |
+| 死信就停在那里 | 可以手动重试 | 对方恢复后不用重新提交 |
+| 谁都能查 | 按租户和工作区隔离 | 看不到别人的任务 |
+| 任务一直留在内存 | 最多保存 512 个 | 内存和文件不会无限增长 |
+
+反过来，真实版本没有事件流接口，worker 也没有接住 panic，这两样只有这节课有。它的 worker 是自己写的那几种，不运行别人的代码。
+
+[12.16](/stage-12/12-16-task-queue/) 讲持久化和去重，[12.17](/stage-12/12-17-worker-recovery/) 讲重启之后怎么恢复。
+
+这节课的版本还有一个没处理的问题：结束的任务从来不删，跑上几个月内存会一直涨。短期运行没有关系，长期运行就要像真实版本那样设上限。
 
 ## 常见错误
 
-### 并发上限只写在配置里
+<Callout type="warning" title="取消只改了状态，任务还是启动了">
+  任务还留在队列里，轮到它时照样启动。取消时要从队列拿掉，或者在启动之前检查状态，并且和改状态在同一把锁里。
+</Callout>
 
-配置字段不会自动限制 goroutine。必须让任务在取得信号量后才开始执行，并在所有返回路径释放令牌。
+<Callout type="warning" title="重试之前在 goroutine 里 Sleep，名额被占着">
+  几个反复失败的任务就能占满所有名额，别的任务全在排队，CPU 却是闲的。用 `time.AfterFunc` 到点再排队，等待期间不占名额。
+</Callout>
 
-### 超时后仍等待任务函数返回
+<Callout type="warning" title="一个任务 panic，整个服务都退出了">
+  `recover` 只对自己所在的 goroutine 有效，写在 `main` 里接不住。要写在执行任务的那个 goroutine 里，用 `defer` 调用。
+</Callout>
 
-超时只能取消 context。任务函数必须监听 `ctx.Done()`，网络请求、数据库查询和 channel 等待都要把 context 传进去。
+<Callout type="warning" title="取消之后马上让出名额，同时执行的超过了上限">
+  `cancel()` 只是通知，worker 可能还要收尾几秒。名额要在 worker 返回之后，由那个 goroutine 自己还。
+</Callout>
 
-### 用完成顺序覆盖结果切片
+<Callout type="warning" title="用一个 channel 通知新事件，只有一个订阅者收到">
+  开两个浏览器标签看同一个任务，只有一个会动。发送只叫醒一个接收者，要通知所有人就关闭 channel，再换一个新的。
+</Callout>
 
-并发任务完成顺序不稳定。用任务的输入下标写结果，调用方才能把结果和原任务对应起来。
-
-### 日志直接写死到标准输出
-
-库代码写死 stdout 会让服务难以接入结构化日志。通过 `Logf` 回调交给调用方决定输出方式。
+<Callout type="warning" title="按了 Ctrl+C，服务要等到期限才退出">
+  先调用了 `server.Shutdown`，它在等事件流的连接关闭，事件流在等任务结束，而没有人去关执行器。先 `runner.Shutdown`，任务都有了终态，连接自然就空了。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="为什么结果要按任务输入下标保存？" options={['并发任务完成顺序不稳定，输入下标能保持调用方看到的顺序','Go 只能用整数下标保存错误','这样可以让所有任务串行执行','下标会自动限制 goroutine 数量']} answer={1} explanation="任务可能按任意顺序结束，按下标写回才能保持输入和结果的对应关系。" />
-<Quiz type="single" question="任务执行器超时后，任务函数应该依赖什么停止？" options={['等待另一个 goroutine 强制杀死它','派生 context 的 Done 信号','读取 Runner 的私有字段','继续运行到函数自然返回']} answer={2} explanation="超时通过 context 传递，任务函数应监听 Done 并释放自己的资源。" />
-<Quiz type="single" question="信号量应该在什么时候释放？" options={['启动所有 goroutine 之前一次性释放','只有任务成功时释放','任务结束后的 defer 路径，包含成功、失败和取消','日志写完之前释放']} answer={3} explanation="所有结束路径都必须释放令牌，否则后续任务会永久排队。" />
-<Quiz type="single" question="父 context 已经取消时，排队中的任务应该怎样处理？" options={['忽略取消，等到有空闲令牌再启动','为每个任务重新创建 Background context','把任务放进无限重试队列','取得信号量时同时监听 Done，直接返回取消错误']} answer={4} explanation="排队阶段也属于执行器的一部分，不能绕过父 context 继续启动任务。" />
-<Quiz type="single" question="为什么日志使用回调？" options={['Go 的 fmt 包不能在 goroutine 中调用','让调用方选择终端、结构化日志或测试缓冲区','回调会自动限制并发数','只有回调才能返回 error']} answer={2} explanation="日志输出目标属于调用方的运行环境，执行器只提供事件信息。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`select { case slots <- struct{}{}: 启动() ; case <-ctx.Done(): return }`。执行到这里时，ctx 已经取消，slots 也有空位。会怎样？"
+  options={['一定返回，取消的优先级更高', '一定启动，写在前面的先选', '随机选一个，可能启动', '两个分支都执行']}
+  answer={3}
+  explanation="多个分支同时就绪时，select 随机选一个，和书写顺序无关。要保证取消之后不启动，得在同一把锁里检查状态并改成 running。"
+/>
+
+<Quiz
+  type="single"
+  question="Workers 是 2，两个 worker 都不看 ctx，要跑 10 分钟，AttemptTimeout 是 5 秒。按这节课的规则，第三个任务什么时候开始？"
+  options={['有一个 worker 返回之后，大约 10 分钟', '5 秒后，前两个超时让出名额', '马上，超时的任务不算名额', '永远不会，前两个被判为死锁']}
+  answer={1}
+  explanation="ctx 到期只是通知，goroutine 还在跑，名额就还占着。这样会让不守规矩的 worker 很快被发现。解决办法是改 worker，让它在每次 I/O 时传入 ctx。"
+/>
+
+<Quiz
+  type="multi"
+  question="`time.AfterFunc(wait, func() { r.requeue(rec) })`，任务在等待期间被取消，`Cancel` 里调用了 `rec.timer.Stop()`。为什么 `requeue` 里还要检查状态？"
+  options={['Stop 会等函数执行完，期间状态变了', '函数可能已经开始执行，正在等锁，Stop 拦不住', '拿到锁之前，状态可能已经被别人改过', 'AfterFunc 会重复触发，要防止第二次']}
+  answer={[2, 3]}
+  explanation="Stop 返回 false 就说明函数已经启动，它不等函数结束，也不打断。两边抢同一把锁，Cancel 先拿到，requeue 后拿到时状态已经是 cancelled。AfterFunc 只触发一次。"
+/>
+
+<Quiz
+  type="single"
+  question="`Shutdown` 里先 `r.mu.Lock()`，然后 `r.active.Wait()`，最后 `r.mu.Unlock()`。会发生什么？"
+  options={['正常工作，只是慢一点', 'go vet 报错，编译不过', '在途任务的结果会丢失，但能返回', '有在途任务时死锁，它们要拿锁才能交结果']}
+  answer={4}
+  explanation="在途的 goroutine 执行完要加锁还名额，锁在 Shutdown 手里，而 Shutdown 在等它们结束。改完状态就放开锁，再去等。"
+/>
+
+<Quiz
+  type="single"
+  question="订阅者先加锁取事件，发现没有，放开锁；再加一次锁取 `changed`，然后等它。有什么问题？"
+  options={['没有问题，两次都加了锁', '两次加锁之间发生的变化会错过', '会死锁，同一个 goroutine 不能加两次锁', 'changed 可能是 nil，等待会 panic']}
+  answer={2}
+  explanation="两次加锁之间如果有新事件，旧的 changed 已经关闭并换成了新的。订阅者拿到新的那个，要等下一次变化才醒。事件和 changed 要在同一次加锁里取。"
+/>
+
+<Quiz
+  type="single"
+  question="worker 调用对方接口建工单，对方建好了，但响应在路上超时。执行器按规则重试。怎样避免建出两张工单？"
+  options={['把 AttemptTimeout 调到很大', '超时一律不重试', '把 JobID 当作幂等键传给对方', '重试之前先 Sleep 更久']}
+  answer={3}
+  explanation="超时说明不知道结果，不说明没做。JobID 在几次尝试里不变，对方用它认出是同一个请求，返回原来那张。调大超时只是让这种情况少一点。"
+/>
+
+<Quiz
+  type="single"
+  question="`Get` 直接返回 `rec.job`，没有用 `snapshot()`。外面执行 `job.Events[0].Seq = 99`，执行器里的事件也变了。`Job` 是结构体，返回时不是会复制吗？"
+  options={['复制了，但 Events 复制的只是切片头，底层数组还是共用的', '结构体作为返回值时不会复制，返回的是引用', '因为 record 里存的是指针', 'Go 的字符串是共用的，改一处就都变了']}
+  answer={1}
+  explanation="切片头里是指针、长度和容量，复制结构体只复制这三项，指针还指着同一个数组。snapshot 用 slices.Clone 复制了内容。如果另一个 goroutine 正好在读，这还是一次数据竞争。"
+/>
 
 ## 练习
 
-- 执行器运行全部任务并返回与输入顺序对应的结果
-- 单个任务失败时保留原始错误，不影响其他任务的结果
-- 同时运行的任务数不超过配置的并发上限
-- 单任务超时后收到 `context.DeadlineExceeded`
-- 父 context 取消后，排队任务不会启动并返回取消错误
-- 日志回调能收到任务开始和完成或失败事件
+在 `workspace/10.8` 里按八步补全 `worker.go`、`runner.go` 和 `http.go`，并写好 `TestCancel` 和 `TestEvents`。判题带着 `-race` 运行，检查 18 条要求，下面的命令都在仓库根目录执行：
 
-```text title="开始、判题、看效果"
-go run ./cmd/demo
-go test ./...
-go run ./cmd/demo
-```
+- Workers、QueueLimit、MaxAttempts、AttemptTimeout 不是正数，或没有 worker 时，New 返回 ErrConfig
+- Submit 不等任务执行就返回，日志写不出去时也一样，Get 能看到从排队到成功的每一步
+- 同时执行的任务到 Workers 为止，空出名额后按提交顺序补上
+- 未完成的任务达到 QueueLimit 时 Submit 返回 ErrQueueFull，有任务结束后可以再提交
+- 一次尝试超过 AttemptTimeout，worker 的 ctx 到期，这次尝试算超时
+- worker panic 只算这一次尝试失败，进程和其他任务不受影响，原文只进日志，过长的 Message 会截短
+- 失败后自动重试，尝试号从 1 递增，做满 MaxAttempts 次仍失败就进入 dead_letter
+- 两次尝试之间按 Backoff 等待，等待时把名额让给别的任务，RetryBackoff 从 0.5 秒翻倍到 8 秒
+- Cancel 返回之后，排队中和等待重试的任务都不再启动
+- 取消执行中的任务，它的 ctx 被取消，状态变成 cancelled，worker 返回之前名额不给别人
+- 很多 goroutine 同时提交、查询、取消，没有数据竞争，每个任务恰好一个终态
+- 你为 Cancel 写的测试在正确的实现上通过，并且能发现三种有错的取消
+- Shutdown 之后不再接收和启动任务，执行中的做完才返回
+- Shutdown 到了期限还没等完，就取消执行中的任务，等它们退出后返回期限的错误，被打断的任务都是 cancelled
+- NextEvents 先给出 after 之后的事件，没有新的就等，任务结束后返回 io.EOF
+- HTTP 接口能提交、查询、取消，出错时用规格里的状态码，不带 Go 的错误原文，请求 ID 记进任务和日志
+- 事件流一有变化就推送，能按 Last-Event-ID 续传，任务结束后关闭
+- 你为事件流写的测试在正确的实现上通过，并且能发现三种有错的事件流
+
+<Command step={1} title="开始练习" command="pnpm lesson start 10.8" />
+
+<Command step={2} title="判题" command="pnpm lesson test 10.8" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 10.8 --mine" />
+
+<Note>Linux 和 Windows 上用 `-race` 要先装 C 编译器。没有时，「没有数据竞争」那一条不会打勾，标成「没有检验」，其他 17 条照常检查。这时 `Get` 忘了加锁多半还能查出来，因为那条用例会一边不停查询一边提交；`Cancel` 等别的方法忘了加锁就查不出来，要装好编译器再判一次。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `RetryBackoff` 加上随机：在算出的时间上下浮动 20%。先想好怎么测它，再动手。
+2. 结束的任务超过 100 个时，删掉最早结束的。想一想正在看它的事件流会怎样，`Get` 又该返回什么。编号不能因为删了任务而重复。删掉之后内存仍然不降，先看是不是漏了 `cancel`。
 
 ## 小结
 
-任务执行器用信号量控制并发，用派生 context 控制单任务超时，用父 context 传播整批取消，并按输入下标保存结果。日志通过回调接入具体运行环境。
+- 先列出状态和它们之间的变化，再写代码。改状态只有一个入口，事件、日志、通知在那里一起做。
+- 「检查」和「行动」放在同一把锁里。拿到锁之后，先确认状态还是自己以为的那个。
+- 拿着锁时不做 I/O，写日志也算。交给别的 goroutine，队列要有上限，满了就丢并且记下丢了多少。
+- 「做失败了」和「没让它做完」是两回事。前者计入次数，后者不进死信。
+- `ctx` 只是通知。名额等 worker 返回才释放，关闭时也要等它返回。
+- 重试要有次数、有退避、有上限，等待时不占名额，并且任务本身是幂等的。
+- 关闭的次序：不再接收，放弃没开始的，等执行中的，到期限再取消，等它们退出。
+- 通知一个人用发送，通知所有人用关闭。
 
 ## 延伸阅读
 
-- [Go Concurrency Patterns: Pipelines](https://go.dev/blog/pipelines)
-- [Go blog: Context](https://go.dev/blog/context)
+- [Go Concurrency Patterns: Pipelines and cancellation](https://go.dev/blog/pipelines)：官方博客讲解怎样让每个 goroutine 都能退出。
+- [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)：亚马逊讲为什么重试会放大故障，随机应该加多少。
+- [time.AfterFunc](https://pkg.go.dev/time#AfterFunc) 和 [Timer.Stop](https://pkg.go.dev/time#Timer.Stop)：文档里写明了 Stop 不等函数执行完。
+- [net/http 的 ResponseController](https://pkg.go.dev/net/http#ResponseController)：刷新、单独设置一次响应的读写期限。

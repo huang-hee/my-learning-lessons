@@ -1,16 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Client } from 'pg';
 import { stopContainer } from './docker.ts';
+import { PortTakenError } from '../ports/index.ts';
 import {
   delay,
-  freePort,
-  makeTempDir,
   NotOurInstance,
   PORT_TAKEN,
-  PortTakenError,
-  removeDir,
   spawnServer,
   startContainer,
   throwIfAborted,
@@ -20,8 +17,20 @@ import {
   type ServerProcess,
   type StartContext,
 } from './instance.ts';
+import {
+  BLOCKED_MESSAGE,
+  describeFull,
+  isAbandoned,
+  releaseIpc,
+  sharedMemoryFailure,
+  sharedMemoryState,
+  sharedMemoryUsage,
+  type SharedMemoryState,
+  type SharedMemoryUsage,
+} from './ipc.ts';
+import { claimTempDir, reclaimLeftovers, removeDir } from './leftovers.ts';
 import type { LocalInstall } from './locate.ts';
-import { POSTGRES, redactUrl, tooOldMessage } from './shared.ts';
+import { POSTGRES, redactUrl, SharedMemoryError, tooOldMessage } from './shared.ts';
 
 /**
  * PostgreSQL 的三种来源。共同点：url 指向一个只给本次用的库；createDatabase 再建新的库。
@@ -268,132 +277,144 @@ function sameDir(a: string, b: string): boolean {
   }
 }
 
-/**
- * 主进程被 SIGKILL 结束后，macOS 上它的 System V 共享内存和信号量还留在系统里
- * （全系统只有几十个，留多了使用者自己的 PostgreSQL 会起不来）。在同一个数据目录上再正常启动、关闭一次：
- * PostgreSQL 启动时会认出并删掉上一个主进程留下的共享内存和信号量，正常关闭时再删掉自己的。
- */
-async function releaseLeftoverIpc(
-  postgres: string,
-  dataDir: string,
-  env: NodeJS.ProcessEnv,
-): Promise<void> {
-  if (process.platform === 'win32') return;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    const port = await freePort();
-    const server = spawnServer(
-      postgres,
-      [
-        '-D',
-        dataDir,
-        '-p',
-        String(port),
-        '-c',
-        'listen_addresses=127.0.0.1',
-        '-c',
-        'unix_socket_directories=',
-      ],
-      env,
-    );
-    // 起来以后（日志里出现就绪）或者提前退出，都马上快速关闭
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline && !/ready to accept connections/.test(server.output())) {
-      if (server.child.exitCode !== null || server.child.signalCode !== null) break;
-      await delay(50);
-    }
-    const ready = /ready to accept connections/.test(server.output());
-    await server.stop([
-      ['SIGINT', 5000],
-      ['SIGQUIT', 3000],
-    ]);
-    if (ready) return;
-    // 被杀的主进程的子进程可能还没退干净（共享内存还被占着），稍等再试
-    await delay(1000);
-  }
-  process.stderr.write(
-    `PostgreSQL 被强制结束后，没能清理它留下的共享内存和信号量（数据目录 ${dataDir}）。` +
-      '运行 ipcs -m -s 查看，确认没有自己在用的 PostgreSQL 后用 ipcrm -m <ID>、ipcrm -s <ID> 删掉属于自己的项。\n',
-  );
-}
+/** initdb 或 postgres 因为段、信号量刚好用完而起不来 */
+class SharedMemoryFull extends Error {}
 
-/** 停本机实例：先智能关闭、再快速关闭、再立即关闭；不得不强制结束或它已经被杀时，清理它留下的共享内存 */
-async function stopLocal(
-  server: ServerProcess,
-  postgres: string,
-  dataDir: string,
-  env: NodeJS.ProcessEnv,
-  steps: readonly (readonly [NodeJS.Signals, number])[],
+/** 段用完时隔多久再看一次 */
+const FULL_RETRY_MS = 500;
+
+/**
+ * 等到有空闲的共享内存段。段被正在运行的程序占着时排队等它们结束，最多等到 deadline；
+ * 全是残留（等不来）、或在沙盒里不允许用时马上报错。
+ */
+export async function waitForSharedMemory(
+  ctx: Pick<StartContext, 'signal' | 'note'>,
+  deadline: number,
+  system: { state(): SharedMemoryState; usage(): SharedMemoryUsage | undefined } = {
+    state: sharedMemoryState,
+    usage: sharedMemoryUsage,
+  },
 ): Promise<void> {
-  const forced = await server.stop(steps);
-  if (forced || server.killedBySignal()) await releaseLeftoverIpc(postgres, dataDir, env);
+  for (let waiting = false; ; waiting = true) {
+    throwIfAborted(ctx.signal);
+    const state = system.state();
+    if (state === 'ok') return;
+    if (state === 'blocked') throw new SharedMemoryError(BLOCKED_MESSAGE);
+    const usage = system.usage();
+    const inUse = usage === undefined || !usage.segments.every(isAbandoned);
+    if (!inUse || Date.now() >= deadline) throw new SharedMemoryError(describeFull(usage));
+    if (!waiting) {
+      ctx.note('系统的 System V 共享内存段暂时用完了，等正在运行的 PostgreSQL 实例结束……');
+    }
+    await delay(FULL_RETRY_MS);
+  }
 }
 
 export async function startLocalPostgres(
   install: LocalInstall,
   ctx: StartContext,
 ): Promise<RunningService> {
-  const root = makeTempDir('mll-postgres-');
+  await reclaimLeftovers();
+  const deadline = Date.now() + ctx.startupTimeoutMs;
+  for (;;) {
+    await waitForSharedMemory(ctx, deadline);
+    try {
+      return await launchLocalPostgres(install, ctx);
+    } catch (error) {
+      // 刚看完还有空闲，启动时又被别的程序占满：回去接着等
+      if (!(error instanceof SharedMemoryFull)) throw error;
+      if (Date.now() >= deadline) throw new SharedMemoryError(describeFull(sharedMemoryUsage()));
+    }
+  }
+}
+
+/** 起不来的原因是共享内存时换成对应的错误，其余照原样报出输出的最后几行 */
+function startFailure(what: string, output: string, cause?: unknown): Error {
+  const state = sharedMemoryFailure(output);
+  if (state === 'full') return new SharedMemoryFull();
+  if (state === 'blocked') return new SharedMemoryError(BLOCKED_MESSAGE);
+  return new Error(`${what}：${lastLines(output)}`, { cause });
+}
+
+async function launchLocalPostgres(
+  install: LocalInstall,
+  ctx: StartContext,
+): Promise<RunningService> {
+  const { root, record } = claimTempDir('postgres');
   const dataDir = join(root, 'data');
-  const postgres = install.programs['postgres']!;
+  // initdb 接受已经存在的空目录。自己先建好，才能在它建共享内存之前登记下键：PostgreSQL 用数据目录的 inode 当键
+  mkdirSync(dataDir, { mode: 0o700 });
+  const ipcKey = Number(statSync(dataDir, { bigint: true }).ino & 0xffff_ffffn);
+  record({ ipcKey });
+
+  /** 进程都退出之后，核对共享内存确实没有了再删目录；没清干净时留着登记，由下一次启动收回 */
+  const cleanUp = async () => {
+    if (await releaseIpc(ipcKey)) removeDir(root);
+  };
   // macOS 上 PostgreSQL 18 在没有设置 LC_ALL 的环境里启动会失败（postmaster became multithreaded during startup）；
   // 统一用 C 区域：排序结果在各系统上一致，报错信息是英文原文，方便对照文档
   const env = { ...ctx.env, LC_ALL: 'C', LANG: 'C' };
+  const spawnRecorded = (program: string, args: readonly string[]): ServerProcess => {
+    const server = spawnServer(install.programs[program]!, args, env);
+    if (server.child.pid !== undefined) record({ server: server.child.pid });
+    return server;
+  };
   // 随机密码：同一台机器上的其他用户也连得到 127.0.0.1。密码经由只有自己能读的文件交给 initdb，不出现在命令行参数里
   const password = randomPassword();
   const passwordFile = join(root, 'password');
   writeFileSync(passwordFile, `${password}\n`, { mode: 0o600 });
   try {
-    const initdb = spawnServer(
-      install.programs['initdb']!,
-      [
-        '-D',
-        dataDir,
-        '-U',
-        'postgres',
-        '-A',
-        'scram-sha-256',
-        `--pwfile=${passwordFile}`,
-        '-E',
-        'UTF8',
-        '--locale=C',
-        '--no-sync',
-        '--no-instructions',
-      ],
-      env,
-    );
-    const abortInit = () => void initdb.stop([['SIGINT', 2000]]);
+    const initdb = spawnRecorded('initdb', [
+      '-D',
+      dataDir,
+      '-U',
+      'postgres',
+      '-A',
+      'scram-sha-256',
+      `--pwfile=${passwordFile}`,
+      '-E',
+      'UTF8',
+      '--locale=C',
+      '--no-sync',
+      '--no-instructions',
+      // 并行查询用的动态共享内存放在数据目录的文件里，随目录一起删；
+      // 默认的 posix 方式在进程被强制结束后会留在系统里，而且没有命令能列出来
+      ...(process.platform === 'win32' ? [] : ['-c', 'dynamic_shared_memory_type=mmap']),
+    ]);
+    // 它运行的单用户 postgres 也占着共享内存：请它自己结束，等久一点，不急着强制结束
+    const abortInit = () =>
+      void initdb.stop([
+        ['SIGINT', 5000],
+        ['SIGTERM', 5000],
+      ]);
     ctx.signal.addEventListener('abort', abortInit, { once: true });
     const initResult = await initdb.exited;
     ctx.signal.removeEventListener('abort', abortInit);
     rmSync(passwordFile, { force: true });
     throwIfAborted(ctx.signal);
     if (initdb.child.exitCode !== 0) {
-      throw new Error(`initdb 没有成功（${initResult}）：${lastLines(initdb.output())}`);
+      throw startFailure(`initdb 没有成功（${initResult}）`, initdb.output());
     }
 
     const { server, adminUrl, version } = await withPortRetry(async (port) => {
-      const server = spawnServer(
-        postgres,
-        [
-          '-D',
-          dataDir,
-          '-p',
-          String(port),
-          '-c',
-          'listen_addresses=127.0.0.1',
-          // 不开 Unix 套接字：不和本机已有的 PostgreSQL 抢 /tmp/.s.PGSQL.5432 这类文件
-          '-c',
-          'unix_socket_directories=',
-          // 临时数据，断电丢了也无所谓：关掉落盘等待，判题快很多
-          '-c',
-          'fsync=off',
-          '-c',
-          'synchronous_commit=off',
-          '-c',
-          'full_page_writes=off',
-        ],
-        env,
-      );
+      const server = spawnRecorded('postgres', [
+        '-D',
+        dataDir,
+        '-p',
+        String(port),
+        '-c',
+        'listen_addresses=127.0.0.1',
+        // 不开 Unix 套接字：不和本机已有的 PostgreSQL 抢 /tmp/.s.PGSQL.5432 这类文件
+        '-c',
+        'unix_socket_directories=',
+        // 临时数据，断电丢了也无所谓：关掉落盘等待，判题快很多
+        '-c',
+        'fsync=off',
+        '-c',
+        'synchronous_commit=off',
+        '-c',
+        'full_page_writes=off',
+      ]);
       const adminUrl = `postgres://postgres:${password}@127.0.0.1:${port}/postgres`;
       try {
         const version = await waitReady(
@@ -418,7 +439,7 @@ export async function startLocalPostgres(
         return { server, adminUrl, version };
       } catch (error) {
         // 不直接 SIGKILL：先快速关闭、再立即关闭，免得留下共享内存
-        await stopLocal(server, postgres, dataDir, env, [
+        await server.stop([
           ['SIGINT', 5000],
           ['SIGQUIT', 3000],
         ]);
@@ -426,7 +447,7 @@ export async function startLocalPostgres(
           throw new PortTakenError(server.output());
         }
         if (ctx.signal.aborted) throw error;
-        throw new Error(`${errorText(error)}：${lastLines(server.output())}`, { cause: error });
+        throw startFailure(errorText(error), server.output(), error);
       }
     });
 
@@ -450,16 +471,16 @@ export async function startLocalPostgres(
           // 先「智能关闭」（SIGTERM）：不再接受新连接，等已有连接自己断开。判题刚 end() 的连接池
           // 这时可能还没断完（pg 的 Pool.end() 不等连接真正关闭就返回），直接快速关闭会让它们收到 57P01 报错。
           // 等一会儿还有连接（忘了关连接池）就「快速关闭」（SIGINT），再不行「立即关闭」（SIGQUIT）
-          await stopLocal(server, postgres, dataDir, env, [
+          await server.stop([
             ['SIGTERM', 1500],
             ['SIGINT', 5000],
             ['SIGQUIT', 3000],
           ]);
-          removeDir(root);
+          await cleanUp();
         })()),
     };
   } catch (error) {
-    removeDir(root);
+    await cleanUp();
     throw error;
   }
 }

@@ -7,9 +7,12 @@ export interface WorkspacePackage {
   dependencies: Record<string, string>;
 }
 
-interface PackageManifest {
-  name: string;
-  dependencies?: Record<string, string>;
+type DependencyField =
+  'dependencies' | 'devDependencies' | 'peerDependencies' | 'optionalDependencies';
+type PackageManifest = { name: string } & Partial<Record<DependencyField, Record<string, string>>>;
+
+function internalDependencies(manifest: PackageManifest): Record<string, string> {
+  return manifest.dependencies ?? {};
 }
 
 export function readWorkspace(root: string): Map<string, WorkspacePackage> {
@@ -27,7 +30,7 @@ export function readWorkspace(root: string): Map<string, WorkspacePackage> {
     packages.set(manifest.name, {
       name: manifest.name,
       dir: packageDir,
-      dependencies: manifest.dependencies ?? {},
+      dependencies: internalDependencies(manifest),
     });
   }
   return packages;

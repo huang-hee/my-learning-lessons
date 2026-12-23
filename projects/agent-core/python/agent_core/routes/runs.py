@@ -21,8 +21,9 @@ router = APIRouter()
 
 @router.post("/runs")
 async def post_run(
-    body: CreateRunBody, core: CoreDep, owner: Owner, idempotency_key: IdempotencyKey = None
+    request: Request, core: CoreDep, owner: Owner, idempotency_key: IdempotencyKey = None
 ) -> JSONResponse:
+    body = await read_json_body(request, CreateRunBody)
     result = create_run(core, owner, body, idempotency_key)
     return JSONResponse({"run": run_json(result.run)}, status_code=201 if result.created else 200)
 

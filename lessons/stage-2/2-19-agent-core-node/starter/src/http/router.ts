@@ -21,12 +21,15 @@ interface Route {
 }
 
 // region 路由
-/** 最小的路由表：按方法和路径段匹配，`:name` 段匹配任意一段并作为参数取出。 */
+/**
+ * 最小的路由表：按方法和路径段匹配，`:name` 段匹配任意一个非空的段并作为参数取出。
+ * 空的段也算数：`/v1/runs/` 比 `/v1/runs` 多一段，是不存在的路径。
+ */
 export class Router {
   private readonly routes: Route[] = [];
 
   add(method: string, pattern: string, handler: Handler): this {
-    this.routes.push({ method, segments: pattern.split('/').filter(Boolean), handler });
+    this.routes.push({ method, segments: pattern.split('/'), handler });
     return this;
   }
 
@@ -34,7 +37,7 @@ export class Router {
     method: string,
     path: string,
   ): { handler: Handler; params: Record<string, string> } | undefined {
-    const segments = path.split('/').filter(Boolean);
+    const segments = path.split('/');
     for (const route of this.routes) {
       if (route.method !== method || route.segments.length !== segments.length) continue;
       const params = matchSegments(route.segments, segments);
@@ -51,7 +54,7 @@ function matchSegments(pattern: string[], actual: string[]): Record<string, stri
     const value = actual[index] ?? '';
     if (segment.startsWith(':')) {
       const decoded = safeDecode(value);
-      if (decoded === undefined) return undefined;
+      if (decoded === undefined || decoded === '') return undefined;
       params[segment.slice(1)] = decoded;
     } else if (segment !== value) {
       return undefined;

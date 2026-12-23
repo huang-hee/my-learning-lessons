@@ -21,7 +21,18 @@ function isTrimmedText(value: unknown, max: number): value is string {
   );
 }
 
+/** 校验调用方提交的快照：工具必须是现在支持的。 */
 export function parseAgentSnapshot(value: unknown): Stage12AgentSnapshot | undefined {
+  const snapshot = readStoredSnapshot(value);
+  if (snapshot === undefined || snapshot.tools.length > STAGE12_AGENT_TOOLS.length) return;
+  return snapshot.tools.every(isConfiguredTool) ? snapshot : undefined;
+}
+
+/**
+ * 读取已经保存的快照，只校验结构，不核对工具名：快照不可变，
+ * 以后下线了某个工具，带着它的历史任务仍要能读出来；执行时不认识的工具会得到 unknown_tool。
+ */
+export function readStoredSnapshot(value: unknown): Stage12AgentSnapshot | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return;
   const { projectId, projectName, version, instructions, tools } = value as Record<string, unknown>;
   if (
@@ -34,13 +45,12 @@ export function parseAgentSnapshot(value: unknown): Stage12AgentSnapshot | undef
     version < 1 ||
     !isTrimmedText(instructions, 2000) ||
     !Array.isArray(tools) ||
-    tools.length > STAGE12_AGENT_TOOLS.length ||
-    !tools.every(isConfiguredTool) ||
+    !tools.every((tool) => typeof tool === 'string') ||
     new Set(tools).size !== tools.length
   ) {
     return;
   }
-  return { projectId, projectName, version, instructions, tools };
+  return { projectId, projectName, version, instructions, tools: tools as Stage12AgentTool[] };
 }
 
 export function allowsTool(snapshot: Stage12AgentSnapshot | null, name: string): boolean {

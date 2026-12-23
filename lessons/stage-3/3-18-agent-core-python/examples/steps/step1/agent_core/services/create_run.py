@@ -28,7 +28,7 @@ class CreateRunResult:
 def create_run(
     core: Core, owner: str, body: CreateRunBody, idempotency_key: str | None
 ) -> CreateRunResult:
-    """请求格式已由 FastAPI 按 CreateRunBody 校验过。
+    """请求格式已由路由按 CreateRunBody 校验过。
 
     这里按规格的顺序检查幂等键 → 会话归属 → 会话是否空闲，全部通过才创建。
 

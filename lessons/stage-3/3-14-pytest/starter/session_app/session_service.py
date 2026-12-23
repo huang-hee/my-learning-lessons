@@ -21,6 +21,10 @@ def clean_title(title: str) -> str:
     title = title.strip()
     if not 1 <= len(title) <= 60:
         raise invalid_request(["title"], "标题去掉首尾空白后要有 1～60 个字符")
+    try:
+        title.encode()
+    except UnicodeEncodeError:
+        raise invalid_request(["title"], "标题里有不完整的字符") from None
     return title
 
 

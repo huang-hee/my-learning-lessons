@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use policy_store::{
-    FileStore, Lookup, MemoryStore, PolicyId, StoreError, read_dynamic, read_static, select_store,
+    FileStore, Layered, Lookup, MemoryStore, PolicyId, StoreError, read_dynamic, read_static,
+    select_store,
 };
 
 fn policy(library: &str, version: u32) -> PolicyId {
@@ -76,5 +77,19 @@ fn main() -> ExitCode {
             println!("{mode}：后端尚不可用");
         }
     }
+
+    // #region layered_demo
+    println!("第 3 幕：组合后端，内存里只有修订过的 v2");
+    let draft = MemoryStore::new(vec![(
+        policy("travel", 2),
+        "每晚 700 元（修订稿）".to_owned(),
+    )]);
+    if let Some(chosen) = select_store("memory", draft, files()) {
+        let store = Layered::new(chosen, files());
+        show("v2", read_static(&store, &policy("travel", 2)));
+        show("v1", read_static(&store, &policy("travel", 1)));
+        show("v9", read_static(&store, &policy("travel", 9)));
+    }
+    // #endregion layered_demo
     ExitCode::SUCCESS
 }

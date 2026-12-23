@@ -10,8 +10,8 @@ export interface View {
 export interface Saved {
   account: string;
   runId: string;
-  through: number;
-  entries: readonly string[];
+  lastSeq: number;
+  rows: readonly string[];
 }
 export interface Source {
   kbId: string;
@@ -29,21 +29,15 @@ export interface Plan {
 
 // region rule1
 export function ownerOf(fact: Fact): Owner {
-  const owners: Record<Fact, Owner> = {
-    selectedRun: 'router',
-    status: 'agent',
-    evidence: 'knowledge',
-    expanded: 'panel',
-  };
-  return owners[fact];
+  return fact === 'selectedRun' ? 'agent' : 'panel';
 }
 // endregion rule1
 
 // region rule2
 export function restore(view: View, saved?: Saved): Plan {
   return {
-    rows: [...(saved?.entries ?? [])],
-    events: `/v1/runs/${view.runId}/events?after=${(saved?.through ?? 0) + 1}`,
+    rows: [...(saved?.rows ?? [])],
+    events: `/v1/runs/${view.runId}/events?after=${(saved?.lastSeq ?? 0) + 1}`,
   };
 }
 // endregion rule2

@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { pullImage } from './docker.ts';
+import { reclaimLeftovers } from './leftovers.ts';
 import {
   DEFAULT_SOURCES,
   SPECS,
@@ -20,6 +21,7 @@ import {
  *
  * 服务由一个看护进程（cli.ts）启动和收尾，它靠标准输入关闭得知调用方不在了：
  * 调用方正常结束、断言失败、被 Ctrl+C、被强制结束时，服务、容器、临时目录和本次建的库都会被清理。
+ * 看护进程自己被 SIGKILL 时来不及收尾，留下的由下一个看护进程按登记收回（见 leftovers.ts）。
  * 看护进程自成一个进程组，终端的 Ctrl+C 和课程命令结束判题进程组时不会把它和调用方一起打断，收尾不被中途掐掉。
  */
 
@@ -115,6 +117,21 @@ const STOP_TIMEOUT_MS = 60_000;
  * 不含第一次下载镜像（课程命令在判题之前就下载好）。
  */
 export const SERVICE_HOOK_TIMEOUT_MS = 180_000;
+
+/**
+ * 等 done，最多 ms 毫秒。按一秒一次的计时累加：电脑休眠时不算，醒来时不会一下子就到时间，
+ * 让看护进程还没来得及收尾就被强制结束。返回是不是等到了。
+ */
+async function waitAwake(done: Promise<void>, ms: number): Promise<boolean> {
+  let finished = false;
+  void done.then(() => (finished = true));
+  for (let waited = 0; !finished && waited < ms; waited += 1000) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([done, new Promise((resolve) => (timer = setTimeout(resolve, 1000)))]);
+    clearTimeout(timer);
+  }
+  return finished;
+}
 
 /** 兜底时结束看护进程所在的整个进程组（它和它起的服务进程），不只是看护进程本身 */
 function killGroup(child: ChildProcessWithoutNullStreams): void {
@@ -264,9 +281,11 @@ async function launch(kind: ServiceKind, options: StartServiceOptions): Promise<
         if (exitReason !== undefined) return;
         child.ref();
         child.stdin.end();
-        const timer = setTimeout(() => killGroup(child), STOP_TIMEOUT_MS);
+        if (await waitAwake(exited, STOP_TIMEOUT_MS)) return;
+        killGroup(child);
         await exited;
-        clearTimeout(timer);
+        // 看护进程和服务一起被强制结束了，替它收尾
+        await reclaimLeftovers((options.env ?? process.env)['TMPDIR']);
       })();
       return stopped;
     },

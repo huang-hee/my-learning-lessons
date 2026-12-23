@@ -87,6 +87,7 @@ async fn task_write_requires_read_scope_as_well() {
             tenant_id: "tenant-1".into(),
             scopes: vec!["runs:write".into(), "approvals:write".into()],
             method: "oidc",
+            expires_at: None,
         }),
         Extension(RequestContext {
             request_id: "req-task".into(),

@@ -1,15 +1,13 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
 import type { CliContext } from '../context.ts';
 import { CliError, ExitCode, type ExitCodeValue } from '../exit-codes.ts';
-import { judge, judgeExitCode, printJudgeOutcome } from '../judge.ts';
+import { MissingBinError } from '../command.ts';
+import { startLessonCommand } from '../lesson-command.ts';
+import { DEFAULT_TEST_TIMEOUT_MS, judge, judgeExitCode, printJudgeOutcome } from '../judge.ts';
 import { locateLesson, type LessonLocation } from '../lessons.ts';
 import { startMockLlm, type MockLlmHandle } from '../mock-llm.ts';
-import { fillPlaceholders } from '../placeholders.ts';
 import { findFreePortAfter, isPortInUse, portInUseMessage } from '../ports.ts';
-import { isInterrupted, spawnManaged } from '../process.ts';
-import { isolatedPythonBytecode } from '../python-bytecode.ts';
+import { isInterrupted } from '../process.ts';
 import {
   displayPath,
   ensureDirectory,
@@ -69,10 +67,14 @@ export async function test(
       `判题 ${id} ${title} · ${TARGET_LABELS[options.target]}（${displayPath(ctx, targetDir)}）`,
     ),
   );
-  out.log(out.paint('muted', '正在判题，通常不到 1 分钟……'));
+  out.log(out.paint('muted', waitingText(location.meta.test.timeoutMs)));
   out.log();
 
-  const outcome = await judge(location, { targetDir, env: ctx.env });
+  const outcome = await judge(location, {
+    targetDir,
+    env: ctx.env,
+    onNotice: (text) => out.log(out.paint('muted', text)),
+  });
   if (isInterrupted()) return ExitCode.interrupted;
   const flag = options.target === 'mine' ? '' : ` --${options.target}`;
   printJudgeOutcome(outcome, out, {
@@ -82,6 +84,13 @@ export async function test(
     ...(options.target === 'mine' ? { solutionHint: displayPath(ctx, location.solutionDir) } : {}),
   });
   return judgeExitCode(outcome);
+}
+
+/** 限时放宽过的课，判题要编译或启动服务，写明最多等多久 */
+export function waitingText(timeoutMs = DEFAULT_TEST_TIMEOUT_MS): string {
+  return timeoutMs <= DEFAULT_TEST_TIMEOUT_MS
+    ? '正在判题，通常不到 1 分钟……'
+    : `正在判题，这节课要久一些，最多等 ${Math.ceil(timeoutMs / 60_000)} 分钟……`;
 }
 
 export interface DemoOptions {
@@ -137,19 +146,8 @@ export async function demo(
     for (const note of mock.notes) out.log(note);
   }
 
-  let bytecodeDir: string | undefined;
+  let running: ReturnType<typeof startLessonCommand> | undefined;
   try {
-    if (location.meta.language === 'python') {
-      bytecodeDir = mkdtempSync(join(tmpdir(), 'lesson-demo-'));
-    }
-    const values = {
-      lesson: location.lessonDir,
-      target: targetDir,
-      tests: location.testsDir,
-      port,
-    };
-    const [cwd = targetDir] = fillPlaceholders([location.meta.demo.cwd ?? '{target}'], values);
-    const command = fillPlaceholders(location.meta.demo.command, values);
     // 没有页面的服务（如 2.19 的 API）由 lesson.json 写明怎么访问，而不是让人打开一个 404 的根路径
     const hint = location.meta.demo.hint;
     if (hint !== undefined) out.log(hint.replaceAll('{port}', String(port ?? '')));
@@ -157,24 +155,18 @@ export async function demo(
     out.log(out.paint('muted', '按 Ctrl+C 结束示例。'));
     out.log();
 
-    const child = spawnManaged(command, {
-      cwd,
-      env: {
-        ...ctx.env,
-        ...mock?.env,
-        ...(bytecodeDir === undefined ? {} : isolatedPythonBytecode(bytecodeDir)),
-        LESSON_TARGET: targetDir,
-        ...(port === undefined ? {} : { PORT: String(port) }),
-      },
+    running = startLessonCommand(location, location.meta.demo, {
+      targetDir,
+      env: { ...ctx.env, ...mock?.env },
+      ...(port === undefined ? {} : { port }),
       output: 'inherit',
     });
-    const exit = await child.exited;
-    await child.kill();
+    const exit = await running.child.exited;
     if (isInterrupted()) return ExitCode.interrupted;
 
     if (exit.error !== undefined) {
       throw new CliError(
-        `无法启动示例命令「${command[0]}」：${exit.error.message}`,
+        `无法启动示例命令「${location.meta.demo.command[0]}」：${exit.error.message}`,
         ExitCode.environment,
       );
     }
@@ -182,11 +174,11 @@ export async function demo(
     out.log();
     out.log(out.paint('failure', `示例异常退出（退出码 ${exit.code ?? exit.signal}）。`));
     return ExitCode.failed;
+  } catch (error) {
+    if (error instanceof MissingBinError) throw new CliError(error.message, ExitCode.environment);
+    throw error;
   } finally {
-    try {
-      await mock?.stop();
-    } finally {
-      if (bytecodeDir !== undefined) rmSync(bytecodeDir, { recursive: true, force: true });
-    }
+    await running?.stop();
+    await mock?.stop();
   }
 }

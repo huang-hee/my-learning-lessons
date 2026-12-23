@@ -1,5 +1,6 @@
 import type { RunEvent } from '../store/events.ts';
 import type { Message } from '../store/messages.ts';
+import type { Note } from '../store/notes.ts';
 import type { Run } from '../store/runs.ts';
 
 /** 内部用驼峰命名，接口按规格用下划线命名，只在这里转换。 */
@@ -29,6 +30,16 @@ export function toMessageJson(message: Message): Record<string, unknown> {
     ...(message.toolCallId === null ? {} : { tool_call_id: message.toolCallId }),
     ...(message.toolName === null ? {} : { tool_name: message.toolName }),
     created_at: message.createdAt,
+  };
+}
+
+export function toNoteJson(note: Note): Record<string, unknown> {
+  return {
+    id: note.id,
+    run_id: note.runId,
+    title: note.title,
+    content: note.content,
+    created_at: note.createdAt,
   };
 }
 

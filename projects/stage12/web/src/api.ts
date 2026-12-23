@@ -1,6 +1,7 @@
 import type {
   Stage12AgentConfig,
   Stage12AgentProject,
+  Stage12AgentProjectSummary,
   Stage12AgentSnapshot,
   Stage12DesktopNote,
   Stage12DesktopSaveRequest,
@@ -108,7 +109,13 @@ export interface G7Api {
   listProjects(
     workspaceId: string,
     signal?: AbortSignal,
-  ): Promise<{ projects: Stage12AgentProject[]; canWrite: boolean }>;
+  ): Promise<{ projects: Stage12AgentProjectSummary[]; canWrite: boolean }>;
+  /** 列表只含生效版本，全部版本和发布记录按项目读取。 */
+  getProject(
+    workspaceId: string,
+    projectId: string,
+    signal?: AbortSignal,
+  ): Promise<Stage12AgentProject>;
   createProject(
     workspaceId: string,
     name: string,
@@ -357,6 +364,12 @@ export function createApi(
     listProjects(workspaceId, signal) {
       const query = new URLSearchParams({ workspaceId });
       return request(`/v1/agent-projects?${query}`, signal);
+    },
+    async getProject(workspaceId, projectId, signal) {
+      const query = new URLSearchParams({ workspaceId, projectId });
+      return (
+        await request<{ project: Stage12AgentProject }>(`/v1/agent-projects?${query}`, signal)
+      ).project;
     },
     async createProject(workspaceId, name, { instructions, tools }, signal) {
       return (

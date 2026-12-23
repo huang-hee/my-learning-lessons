@@ -6,7 +6,7 @@ goals:
   - 分清协程对象、任务和 Promise：调用 async 函数时函数体还没有执行
   - 用 `TaskGroup` 和 `Semaphore` 写出有上限的并发，说清一个任务失败时其他任务会怎样
   - 从外面取消任务并正确清理，不吞掉 `CancelledError`；用 `asyncio.timeout` 限制整个请求的时长
-  - 认出会卡住事件循环的同步调用，说清 `asyncio.to_thread` 能解决什么、不能解决什么
+  - 认出会卡住事件循环的同步调用，用调试模式找到它，说清 `asyncio.to_thread` 能解决什么、不能解决什么
 prerequisites:
   - '3.8'
 ---
@@ -55,7 +55,7 @@ Python 做这类事用标准库 asyncio。它的地位相当于 JavaScript 里�
 - 只有一个线程在执行代码，同一时刻只有一段代码在跑。
 - 代码遇到需要等待的 `await`（等网络、等定时器）时让出控制权，事件循环趁这个空当去执行别的任务。哪些 `await` 不会让出，下一小节专门讲。
 
-不一样的是谁来启动、什么时候结束。浏览器和 Node 的事件循环在页面或进程启动时就在了，你写的代码直接跑在里面。Python 的普通脚本里没有事件循环，在函数外面直接写 `await` 会报 `SyntaxError: 'await' outside function`。要用 `asyncio.run(main())` 启动：它新建一个事件循环，执行 `main()` 直到它返回，然后收尾并关闭循环。
+不一样的是谁来启动、什么时候结束。浏览器和 Node 的事件循环在页面或进程启动时就在了，你写的代码直接跑在里面。Python 的普通脚本里没有事件循环，在函数外面直接写 `await` 会报 `SyntaxError: 'await' outside function`。要用 `asyncio.run(main())` 启动：它新建一个事件循环，执行 `main()` 直到它返回，然后收尾并关闭循环。一个线程里同时只能跑一个事件循环：在 async 函数里再调用 `asyncio.run`，会报 `RuntimeError: asyncio.run() cannot be called from a running event loop`，那里直接 `await` 就行。FastAPI 的 async 接口函数里循环已经在跑，常见的就是这种情况。
 
 下面两个示例做同一件事：启动一个 0.2 秒后才完成的后台任务，不等它，0.05 秒后主流程就结束。
 
@@ -217,6 +217,57 @@ RuntimeWarning: Enable tracemalloc to get the object allocation traceback
 
 输出第一行的文件路径是本机的绝对路径，这里省略成了 `…`。同样的写法在 JavaScript 里（`examples/forgot_await.mjs`）会打印 `保存下来的：["第一条","第二条"]`：函数照样执行，只是没人等它结束。Python 里第一条根本没有保存，程序也不报错，只多了一条 `RuntimeWarning` 警告，很容易被忽略。
 
+### 后台任务要有人拿着
+
+还有一种「没报错、事情却没做」，`create_task` 之后也会遇到。Python 的事件循环只保留任务的弱引用（weak reference）：弱引用不算「有人在用」，别处都没有引用时，垃圾回收可以把任务收走，哪怕它还没做完。
+
+下面的任务连上一个本机服务，对方 0.2 秒后会发来数据。`create_task` 的返回值没有保存：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/lost_task.py" region="read"
+```
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/lost_task.py" region="forget"
+```
+
+```text title="Python 输出"
+① 不保存返回值
+Task was destroyed but it is pending!
+task: <Task pending name='Task-3' coro=<read_notice() done, defined at …/examples/lost_task.py:20> wait_for=<Future pending cb=[Task.task_wakeup()]>>
+  没人保存的任务：退出
+```
+
+数据马上就到，任务却在等待中途没了，「收到」那一行没有打印。原因是标准库的流对 `reader` 也只留弱引用，任务、`reader` 和它们之间的等待关系互相指着，外面没有人拿着其中任何一个，垃圾回收把它们一起收走了。
+
+同样的写法放到 Node 里（`node --expose-gc examples/lost_task.mjs`），没有保存返回值的 async 函数收到了数据：还开着的 socket 拿着监听函数，监听函数又连着等待它的 async 函数。
+
+```text title="JavaScript 输出"
+等一个没人兑现的 Promise：被回收了，没有执行完
+等网络数据：收到 配置已更新
+```
+
+第一行说明 JavaScript 也不担保「启动了就会跑到结束」：没有任何东西能兑现那个 Promise，函数一样会被回收。区别在于，Python 里明明有数据要来的任务也可能丢。
+
+示例手动触发了一次回收，让结果每次都一样。真实的服务里什么时候回收说不准，这个问题可能几天才出现一次。也不要去记哪些等待碰巧有人拿着引用、哪些没有，那取决于库的内部写法。规则只有一条：凡是 `create_task`，返回值都要有人拿着。[官方文档](https://docs.python.org/zh-cn/3/library/asyncio-task.html#asyncio.create_task)也是这样要求的。
+
+保存的办法是放进一个集合，结束时移除：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/lost_task.py" region="keep"
+```
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/lost_task.py" region="keep-run"
+```
+
+```text title="Python 输出"
+② 放进集合，结束时移除
+  后台任务失败：ConnectionError
+  保存下来的任务：收到 配置已更新
+  保存下来的任务：退出
+```
+
+`on_done` 还多做了一件事：取出任务的异常。没人 `await` 的任务抛了异常，不会有任何代码收到它，只在任务被回收时留下一行 `Task exception was never retrieved` 日志。3.7 讲过这行日志带着异常原文，可能泄漏参数，所以这里自己取出来，只打印类型。真实代码里换成 3.7 的日志写法，记类型和位置。
+
+能用 `await` 或下一小节的 `TaskGroup` 等它做完，就不必自己管这些，它们会拿着引用，也会把异常交给你。集合这种写法留给生命周期比当前函数长的任务，3.13 的后台任务、3.18 的 Agent 运行都要用到。
+
 ### 结构化并发：一个失败时其他任务怎么办
 
 要同时抓多个地址，就要同时运行多个任务。Python 3.11 起可以用 `asyncio.TaskGroup`（任务组）：
@@ -268,6 +319,8 @@ RuntimeWarning: Enable tracemalloc to get the object allocation traceback
 | 返回时还有没有任务在后台跑 | 可能有 | 可能有 | 没有 |
 
 `Promise.all` 只能「不再等」其他 Promise，没法让它们停下：JavaScript 的 Promise 本身就不支持取消。`TaskGroup` 能取消其他任务，是因为 Python 的任务支持从外面取消，下面会专门讲。
+
+想要 `Promise.allSettled` 的效果，用 `asyncio.gather(..., return_exceptions=True)`：异常作为普通的值放进结果列表，每一项要自己用 `isinstance` 判断是结果还是异常。`gather` 自己被取消时，仍会取消还没完成的任务。
 
 `TaskGroup` 抛出的是 `ExceptionGroup`（异常分组，3.7 讲过），所以示例用 `except*` 按类型接住它。
 
@@ -381,9 +434,66 @@ Python 的任务可以直接从外面取消：调用 `task.cancel()`。被取消
 
 这里 JavaScript 的对照只成立一半。Python 的取消同样是协作式的：只在挂起等待的 `await` 处生效，被取消的代码也可以拒绝。但取消的通道是现成的：每个会挂起的 `await` 都是一个可以被取消的点，不需要像 `AbortSignal` 那样一层层手动传参。
 
+### 清理里还要等待时
+
+`finally` 里也可以 `await`：把进度写进数据库、通知对方关闭连接，都要等。取消只在当时那个 `await` 抛出一次，进了 `finally` 之后的 `await` 照常工作。问题出在清理期间又来了一次取消，比如用户点了停止，服务恰好也在关停：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/cleanup.py" region="save"
+```
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/cleanup.py" region="plain"
+```
+
+`cancel` 先等 0.05 秒，再每隔 0.05 秒取消一次，一共 `times` 次：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/cleanup.py" region="cancel"
+```
+
+```text title="Python 输出"
+① 清理里直接 await，取消一次
+[0.25s] save：写完了
+[0.25s] 任务结束，cancelled() = True
+② 清理里直接 await，取消两次
+[0.10s] save：被打断，没写完
+[0.15s] 任务结束，cancelled() = True
+```
+
+第二次取消落在 `save` 的 `await` 上，保存只做了一半。`asyncio.shield` 用来挡住这种取消：它让外面的取消只打断「等待」这个动作，被等的任务继续执行。
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/cleanup.py" region="shielded"
+```
+
+```text title="Python 输出"
+③ 用 shield 等，取消两次
+[0.10s] shielded：又被取消了一次，等保存做完再走
+[0.25s] save：写完了
+[0.25s] 任务结束，cancelled() = True
+```
+
+这段代码里有三处不能省：
+
+- `save()` 先用 `create_task` 变成任务，保存在 `saving` 里。`shield` 自己不拿引用，理由同上一小节的后台任务。
+- `shield` 保护的是 `saving`，不是当前任务。第二次取消照样在 `await asyncio.shield(saving)` 处抛出，要接住它，等 `saving` 做完。
+- 等完重新 `raise`，规则和前面一样。
+
+`shield` 也不是保险箱。第三次取消会落在 `await saving` 上，把保存打断；`asyncio.run` 退出时会取消所有还没结束的任务，被保护的也在内；进程被强行结束时，什么清理都来不及做。所以不能丢的数据要边做边存，不能指望退出时补救。
+
+清理本身还要限时。对方不回应时，没有时限的清理会让取消一直完不成：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/cleanup.py" region="limited"
+```
+
+```text title="Python 输出"
+④ 清理本身限时
+[0.25s] limited：关闭连接超时，放弃
+[0.25s] 任务结束，cancelled() = True
+```
+
+`asyncio.timeout` 在下一小节讲。`shield` 还有一种用法：两个请求等同一份正在读取的数据，取消其中一个，不能连带取消那次读取，3.15 会这样用。
+
 ### 超时：两层超时管的不是一回事
 
-`asyncio.timeout`（Python 3.11 起提供）给一段代码限时：时间到了，它取消当前任务，并在离开 `async with` 时把 `CancelledError` 换成 `TimeoutError`。所以它本质上是「计时器 + 取消」。
+`asyncio.timeout`（Python 3.11 起提供）给一段代码限时：时间到了，它取消当前任务，并在离开 `async with` 时把 `CancelledError` 换成 `TimeoutError`。所以它本质上是「计时器 + 取消」。旧代码里更常见的是 `await asyncio.wait_for(client.get(url), 5)`，限时一个等待，到时间同样取消它并抛出 `TimeoutError`。
 
 HTTP 库也有自己的超时。httpx 的 `timeout` 分四种：连接超时、读取超时、写入超时、从连接池取连接的超时，默认各 5 秒。其中读取超时的含义是「等下一块数据最多等多久」，不是「整个响应最多多久」。
 
@@ -453,11 +563,80 @@ httpx 的每一次读取都没超过 0.5 秒，所以它的超时一直没有触
 
 第 ② 幕，`asyncio.to_thread`（Python 3.9 起提供）把同步函数放到另一个线程里执行，当前任务在 `await` 处等结果，事件循环照常调度，心跳没有中断。
 
-第 ③ 幕是 `to_thread` 解决不了的事：0.17 秒时任务已被取消，调用方不再等结果，但线程里的函数照样执行到 0.38 秒才结束。取消只能打断 `await`，Python 没有办法从外面强行停掉一个线程。如果这个函数会写文件或者发请求，取消之后这些副作用仍会发生。
+第 ③ 幕是 `to_thread` 解决不了的事：0.17 秒时任务已被取消，调用方不再等结果，但线程里的函数照样执行到 0.38 秒才结束。取消只能打断 `await`，Python 没有办法从外面强行停掉一个线程。如果这个函数会写文件或者发请求，取消之后这些副作用仍会发生。程序也不会马上退出：`asyncio.run` 收尾时要等线程做完，线程里还要 2 秒，它就晚 2 秒返回。这不代表取消没生效。
 
 还有一个限制和上一节讲的 GIL 有关。示例里的 `time.sleep` 在等待时会释放 GIL，所以线程不影响事件循环。如果放进线程的是纯 Python 的计算密集代码，在有 GIL 的解释器上它会和事件循环轮流执行 Python 代码，事件循环仍会被拖慢。这种情况要用进程。
 
 Node 也有同样的问题：主线程上一个很慢的 `JSON.parse` 同样会卡住所有请求，对应的办法是把这类计算挪到 Worker 线程里。
+
+### 卡住了怎么查
+
+上面的示例知道是谁阻塞了事件循环。真实的服务里只看得到「所有请求一起变慢」，要靠工具找出是哪一段。
+
+`asyncio.run(main(), debug=True)` 打开调试模式（或者设置环境变量 `PYTHONASYNCIODEBUG=1`，不用改代码）。某一步占住事件循环超过 0.1 秒，它就打印一行日志：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/debug_tools.py" region="slow"
+```
+
+```text title="Python 输出（原本是一行，这里分了行，有省略）"
+① 调试模式
+Executing <Task finished name='读报表'
+  coro=<load_report() done, defined at …/debug_tools.py:18> …>
+  took 0.304 seconds
+```
+
+日志给出任务名、协程定义在哪一行、占了多久。给 `create_task` 传 `name`，这一行才好认。调试模式会拖慢程序，适合开发和压测时开。
+
+另一种情况是没人占着事件循环，但某个任务一直不结束。Python 3.14 起可以打印它停在哪、又有谁在等它：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/debug_tools.py" region="graph"
+```
+
+```text title="Python 输出（节选，路径有省略）"
+② 调用图
+* Task(name='查知识库', id=0x105723b60)
+  + Call stack:
+  |   File '…/asyncio/tasks.py', line 732, in async sleep()
+  |   File '…/examples/debug_tools.py', line 31, in async query()
+  + Awaited by:
+    * Task(name='回答用户', id=0x105c1c050)
+      + Call stack:
+      |   File '…/examples/debug_tools.py', line 35, in async answer()
+```
+
+从下往上读：「回答用户」在等「查知识库」，后者停在 `query` 里的 `sleep`。普通的调用栈看不到这层关系，因为两个任务各有各的栈。
+
+正在运行的进程，可以从外面看：`python -m asyncio pstree <进程号>` 打印同样的关系，也要 3.14。它要读另一个进程的内存，系统不一定允许。在 macOS 上对自己启动的进程执行，得到的是：
+
+```text title="python -m asyncio pstree <进程号>"
+Error: The specified process cannot be attached to due to insufficient permissions.
+See the Python documentation for details on required privileges and troubleshooting:
+https://docs.python.org/3/howto/remote_debugging.html#permission-requirements
+```
+
+按文档的说法，macOS 要 root 身份或给解释器加签名，Windows 要管理员，Linux 通常能调试自己的进程，部分发行版和容器另有限制。
+
+更稳妥的是提前留一个入口：进程收到指定的信号，就在自己内部打印调用图。读自己不需要任何权限：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/signal_graph.py" region="handler"
+```
+
+启动示例，它会打印进程号。10 秒内在另一个终端执行 `kill -USR1 <进程号>`，这里的 `kill` 只是发信号，不会结束进程：
+
+```text title="Python 输出（节选，路径有省略）"
+进程号 48051
+* Task(name='查知识库', id=0x108579310)
+  + Call stack:
+  |   File '…/asyncio/tasks.py', line 732, in async sleep()
+  |   File '…/examples/signal_graph.py', line 31, in async query()
+  + Awaited by:
+    * Task(name='Task-1', id=0x1085794f0)
+      + Call stack:
+      |   File '…/examples/signal_graph.py', line 35, in async serve()
+      |   File '…/examples/signal_graph.py', line 24, in async main()
+```
+
+信号处理函数由事件循环执行，所以事件循环被同步代码占住时它不会有反应，那种情况用前面的调试模式。Windows 不支持 `add_signal_handler`。
 
 ## 动手写
 
@@ -480,13 +659,15 @@ Node 也有同样的问题：主线程上一个很慢的 `JSON.parse` 同样会�
 ```text title="判题输出（起始代码，节选）"
 正在判题，通常不到 1 分钟……
 
-没满足的要求（6 条）：
+没满足的要求（8 条）：
   ✗ 请求会并发进行，能用满上限，而不是一个接一个
   ✗ 单个请求超时或失败不影响其他请求
   ✗ 失败原因可区分：超时、HTTP 错误状态、连接失败
-  ✗ 超时限制的是整个请求的总时长，服务端一点点发数据也会超时
+  ✗ 超时限制单个请求的总时长：一点点发数据也会超时，排队等名额的时间不算
+  ✗ 超时的请求会被真正取消：断开连接，让出名额，不会继续在后台占着上限
   ✗ 整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务
-  ✗ 阻塞调用不能卡住事件循环
+  ✗ parse 抛出异常时取消其余请求，把异常传给调用方，不留下还在运行的任务
+  ✗ parse 执行期间不卡住事件循环，也不占着请求名额
 
 已满足的要求（2 条）：
   ✓ 同时进行的请求数不超过上限
@@ -506,25 +687,27 @@ Node 也有同样的问题：主线程上一个很慢的 `JSON.parse` 同样会�
 - `TaskGroup` 为每个地址创建一个任务，离开 `async with` 时所有任务都已结束。
 - 结果按 `tasks` 列表的顺序取，`tasks` 是按 `urls` 的顺序创建的，所以结果和输入一一对应，和谁先完成无关。
 
-再判一次题，8 条中满足 4 条。新满足的是：
+再判一次题，10 条中满足 5 条。新满足的是：
 
 - 请求会并发进行，能用满上限，而不是一个接一个
 - 整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务
+- parse 抛出异常时取消其余请求，把异常传给调用方，不留下还在运行的任务
 
-取消这一条，这一步没写任何取消相关的代码就满足了：外面取消 `fetch_all` 时，`TaskGroup` 会取消全部子任务，等它们结束再把取消传出去（图 3）。
+后两条没写任何相关的代码就满足了，都是 `TaskGroup` 的功劳：外面取消 `fetch_all` 时，它取消全部子任务，等它们结束再把取消传出去（图 3）；某个子任务抛出异常时，它同样先取消其余的、等它们结束，再把异常抛出去。换成 `gather`，第二条就不满足了。
 
 没满足的要求里，有两处原因值得看一眼：
 
 ```text title="判题输出（第 1 步，节选）"
-  ✗ 单个请求超时或失败不影响其他请求
   ✗ 失败原因可区分：超时、HTTP 错误状态、连接失败
-    说明：RemoteProtocolError('Server disconnected without sending a response.') [single exception in ExceptionGroup]
+    说明：请求失败没有变成 Failed，异常抛出了 fetch_all，其他地址的结果也没有了
+    期望：每个地址都有一个结果
+    实际：ExceptionGroup 里面是 RemoteProtocolError: Server disconnected without sending a response.（fetcher.py 第 61 行）
 ```
 
-这两条的原因相同，判题输出把它们合并成了一条。判题里有一个地址的服务端收到请求后直接断开了连接，`client.get` 抛出了 httpx 的 `RemoteProtocolError`。按结构化并发一节讲的规则，`TaskGroup` 取消了其他所有请求，抛出 `ExceptionGroup`。这正是第 2 步要改的。
+判题里有一个地址的服务端收到请求后直接断开了连接，`client.get` 抛出了 httpx 的 `RemoteProtocolError`。按结构化并发一节讲的规则，`TaskGroup` 取消了其他所有请求，抛出 `ExceptionGroup`。这正是第 2 步要改的。
 
 ```text title="判题输出（第 1 步，节选）"
-  ✗ 阻塞调用不能卡住事件循环
+  ✗ parse 执行期间不卡住事件循环，也不占着请求名额
     说明：parse 可能阻塞，试试用 await asyncio.to_thread 把它交给工作线程
     期望：解析期间事件循环能处理回调
     实际：parse 直接在事件循环线程里执行
@@ -541,21 +724,45 @@ Node 也有同样的问题：主线程上一个很慢的 `JSON.parse` 同样会�
 
 - `asyncio.timeout(timeout)` 包住 `client.get`，限制的是连接、等待、读完响应体的总时长。
 - 超时有两个来源：`asyncio.timeout` 抛出的 `TimeoutError`，以及 httpx 自己某一步超时抛出的 `httpx.TimeoutException`，两者都算超时。
+- 最后一个分支接的是 `Exception`，不是某一种 httpx 异常，理由见下面。
 - `raise_for_status()` 在状态码不是 2xx 时抛出 `HTTPStatusError`，这里把它变成 `HTTP_STATUS`。httpx 默认不跟随重定向，所以 3xx 也会走到这里。
-- 没有 `except BaseException`，`CancelledError` 会原样传出去。区域末尾的注释写了吞掉它的两种后果：吞在 `asyncio.timeout` 块里面，超时会失灵；吞在块外面，超时照常，但外面取消 `fetch_all` 时，这个请求会返回一个 `Failed`，被当成正常结束。
+- `CancelledError` 会原样传出去。区域末尾的注释写了吞掉它的两种后果：吞在 `asyncio.timeout` 块里面，超时会失灵；吞在块外面，超时照常，但外面取消 `fetch_all` 时，这个请求会返回一个 `Failed`，被当成正常结束。
+
+为什么是 `except Exception`？失败的种类比想象的多。抓取器的地址常常来自网页或模型的输出，会有写错的：
+
+```python file="../../../../lessons/stage-3/3-9-asyncio/examples/bad_response.py" region="probe"
+```
+
+```text title="Python 输出"
+服务端直接断开：RemoteProtocolError，属于 httpx.RequestError：True
+响应体说是 gzip，却解不开：DecodingError，属于 httpx.RequestError：True
+方括号没有写完：InvalidURL，属于 httpx.RequestError：False
+域名里的编码写错：IDNAError，属于 httpx.RequestError：False
+端口超出范围：ExceptionGroup，属于 httpx.RequestError：False
+```
+
+后三种都不是 `RequestError`，最后两种甚至不是 httpx 定义的异常，是它用的库抛出来的。漏接一种，一个写错的地址就会穿出去，让 `TaskGroup` 取消整批请求。逐个列举总会漏，换一个版本还可能变。
+
+这里敢接 `Exception`，是因为 `try` 里只有「请求这一个地址」这一件事，不管抛出什么，结论都是这个地址没抓到。两条边界要守住：
+
+- **范围不能放大。** 用它包住整个 `fetch_one`，`parse` 里写错一个变量名也会变成「连接失败」，真正的问题就看不见了。`detail` 里要留下异常的类型和原文，否则代码写错时无从查起。
+- **不能换成 `except:` 或 `except BaseException`。** `CancelledError`、`KeyboardInterrupt`（按 Ctrl+C）和 `SystemExit`（程序要退出）都只继承 `BaseException`，不继承 `Exception`。它们的意思不是「这个地址失败了」，而是「别做了」。接住它们，取消和退出就停不下这个请求。
 
 再用下面的代码替换 `fetch_all` 里的整个 `fetch_one`，改成调用 `_request`：
 
 ```python file="../../../../lessons/stage-3/3-9-asyncio/examples/steps/step2/fetcher.py" region="fetch-one"
 ```
 
+到时间后，`asyncio.timeout` 取消的是请求本身，连接会断开，名额才让给下一个。有的写法只是「不再等」：用 `asyncio.wait({task}, timeout=…)` 等到时间就返回，或者用 `shield` 包住请求再限时。结果看起来一样，请求却留在后台，`limit=2` 时服务端可能同时有 6 个请求。这样写，限时和上限都失去了意义。
+
 `asyncio.timeout` 放在 `async with semaphore` 里面，计时从拿到名额开始，排队的时间不算。如果放在外面，排在后面的请求可能还没发出就超时了。
 
-再判一次题，8 条中满足 7 条。新满足的是：
+再判一次题，10 条中满足 9 条。新满足的是：
 
 - 单个请求超时或失败不影响其他请求
 - 失败原因可区分：超时、HTTP 错误状态、连接失败
-- 超时限制的是整个请求的总时长，服务端一点点发数据也会超时
+- 超时限制单个请求的总时长：一点点发数据也会超时，排队等名额的时间不算
+- 超时的请求会被真正取消：断开连接，让出名额，不会继续在后台占着上限
 
 ### 第 3 步：把 parse 挪到线程里
 
@@ -566,7 +773,7 @@ Node 也有同样的问题：主线程上一个很慢的 `JSON.parse` 同样会�
 
 `parse` 放在 `async with semaphore` 外面：名额只用来限制同时进行的请求，解析不该占着名额，让下一个请求等。
 
-再判一次题，最后一条「阻塞调用不能卡住事件循环」也满足了，8 条全部通过，和参考答案（`pnpm lesson test 3.9 --solution`）的结果一致。
+再判一次题，最后一条「parse 执行期间不卡住事件循环，也不占着请求名额」也满足了，10 条全部通过，和参考答案（`pnpm lesson test 3.9 --solution`）的结果一致。
 
 `Failed` 只覆盖请求本身的失败。`parse` 是调用方传进来的函数，它抛出的异常不会被 `_request` 接住，会直接从 `fetch_one` 里抛出去。下面的示例让第一个地址的 `parse` 抛出 `ValueError`，另外两个地址各要 0.5 秒：
 
@@ -578,11 +785,11 @@ Node 也有同样的问题：主线程上一个很慢的 `JSON.parse` 同样会�
 
 ```text title="Python 输出"
 fetch_all 抛出 ExceptionGroup：(ValueError('解析失败：/delay/100?n=1'),)
-用时 0.16 秒
+用时 0.30 秒
 被中途断开的请求：['/delay/500?n=2', '/delay/500?n=3']
 ```
 
-0.1 秒时第一个地址的解析失败，`TaskGroup` 取消了另外两个请求，连接被断开，`fetch_all` 在 0.16 秒就以 `ExceptionGroup` 结束。如果这里用的是 `gather`，异常会立即抛给调用方，另外两个请求却会在后台继续跑完，没人再等它们的结果。
+第一个地址 0.1 秒时返回，解析失败，`TaskGroup` 取消了另外两个请求，连接被断开，`fetch_all` 没有等到 0.5 秒就以 `ExceptionGroup` 结束。如果这里用的是 `gather`，异常会立即抛给调用方，另外两个请求却会在后台继续跑完，没人再等它们的结果。
 
 这样设计是有意的：请求失败是外部原因，各自独立；解析失败多半是代码有错或者数据格式变了，整组停下来把问题暴露出来更合理。如果希望解析失败也变成某种结果，就要在 `fetch_one` 里自己捕获它。
 
@@ -593,10 +800,10 @@ fetch_all 抛出 ExceptionGroup：(ValueError('解析失败：/delay/100?n=1'),)
 
 | 改完 | 新满足的要求 | 满足条数 |
 | --- | --- | --- |
-| 起始代码 | 不超过上限；结果按输入顺序 | 2 / 8 |
-| 第 1 步 | 并发进行、能用满上限；整体取消并完成清理 | 4 / 8 |
-| 第 2 步 | 请求失败互不影响；失败原因可区分；超时限制总时长 | 7 / 8 |
-| 第 3 步 | 阻塞调用不卡住事件循环 | 8 / 8 |
+| 起始代码 | 不超过上限；结果按输入顺序 | 2 / 10 |
+| 第 1 步 | 并发进行、能用满上限；整体取消并完成清理；解析出错时不留任务 | 5 / 10 |
+| 第 2 步 | 请求失败互不影响；失败原因可区分；超时限制总时长；超时后真的取消 | 9 / 10 |
+| 第 3 步 | 解析不卡住事件循环，不占名额 | 10 / 10 |
 
 ### 看自己代码的运行效果
 
@@ -624,7 +831,7 @@ fetch_all 抛出 ExceptionGroup：(ValueError('解析失败：/delay/100?n=1'),)
 ## 常见错误
 
 <Callout type="warning" title="程序没报错，数据却没写进去">
-  调用协程函数时忘了 `await`，只创建了协程对象，函数体根本没执行，终端里会有一行 `RuntimeWarning: coroutine '…' was never awaited`。另一种情况是用 `create_task` 启动后没人等它，`asyncio.run` 结束时它被取消了。直接 `await`；要并发就放进 `TaskGroup`。
+  调用协程函数时忘了 `await`，只创建了协程对象，函数体根本没执行，终端里会有一行 `RuntimeWarning: coroutine '…' was never awaited`。另一种情况是用 `create_task` 启动后没人等它：`asyncio.run` 结束时它被取消，或者没人保存返回值，中途被垃圾回收。直接 `await`；要并发就放进 `TaskGroup`；必须留在后台的，放进集合拿着，不管它在等什么。
 </Callout>
 
 <Callout type="warning" title="改成 async 之后，总耗时一点没少">
@@ -643,13 +850,13 @@ fetch_all 抛出 ExceptionGroup：(ValueError('解析失败：/delay/100?n=1'),)
   某处吞掉了 `CancelledError`：`except BaseException`、不写类型的 `except:`，或者捕获 `CancelledError` 后没有重新抛出。吞掉的位置在 `asyncio.timeout` 块里面时，超时到了也不报错。清理写在 `finally` 里；确实要捕获，做完清理就 `raise`。
 </Callout>
 
-<Callout type="warning" title="一个地址太慢，整批结果全没了">
-  `asyncio.timeout` 包在了整个 `fetch_all` 外面，时间一到整个调用被取消，已经成功的结果也一起丢掉。超时要放在单个请求上，并且放在 `async with semaphore` 里面，排队的时间不计入。
+<Callout type="warning" title="一个地址出问题，整批结果全没了">
+  两种写法会这样。一种是 `asyncio.timeout` 包在了整个 `fetch_all` 外面，一个地址太慢，时间一到整个调用被取消，已经成功的结果也一起丢掉。超时要放在单个请求上，并且放在 `async with semaphore` 里面，排队的时间不计入。另一种是漏接了某类失败，比如地址写错时的 `InvalidURL`、`IDNAError`，它穿出去之后 `TaskGroup` 取消了其余请求。在只包住这一个请求的 `try` 上用 `except Exception` 接住。
 </Callout>
 
 ## 自测题
 
-<Note>六道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
 <Quiz
   type="single"
@@ -699,18 +906,36 @@ fetch_all 抛出 ExceptionGroup：(ValueError('解析失败：/delay/100?n=1'),)
   explanation="放在外面时，计时从开始排队算起。后面的请求要等前面几批完成才能拿到名额，排队时间就可能用完超时时间。并发上限、结果顺序和取消都不受影响。"
 />
 
+<Quiz
+  type="single"
+  question="请求处理函数里写了 `asyncio.create_task(send_audit(event))`，没有保存返回值就继续往下执行。大多数时候审计记录都在，偶尔少一条，没有报错。最可能的原因是？"
+  options={['协程对象创建后没有交给事件循环，函数体没执行', '处理函数返回时，它创建的任务会一起被取消', '同一时刻的任务太多，事件循环丢掉了后来的', '任务只剩弱引用，没做完就被垃圾回收了']}
+  answer={4}
+  explanation="事件循环只保留任务的弱引用，别处没有引用时，任务可能在完成之前被回收。把它放进集合，结束时移除。create_task 已经把协程交给了事件循环；普通函数返回也不会取消它创建的任务，只有 TaskGroup 才会等待或取消组里的任务。"
+/>
+
+<Quiz
+  type="single"
+  question="任务的 `finally` 里写着 `await asyncio.shield(saving)`，`saving` 是一个保存数据的任务。清理期间任务又被取消了一次，会怎样？"
+  options={['取消被挡在外面，finally 等 saving 做完才结束', 'saving 继续执行，但这一行的等待抛出 CancelledError', 'saving 被取消，保存只做了一半', '两边都不受影响，第二次取消被忽略']}
+  answer={2}
+  explanation="shield 保护的是被等的任务，不是等待的一方。等待照样被打断，所以要接住 CancelledError，等 saving 做完再重新抛出，否则任务结束时保存还没完成。直接写 await saving 而不用 shield，saving 才会被一起取消。"
+/>
+
 ## 练习
 
-在 `workspace/3.9/fetcher.py` 里按「动手写」实现 `fetch_all`。判题会检查 8 条要求：
+在 `workspace/3.9/fetcher.py` 里按「动手写」实现 `fetch_all`。判题会检查 10 条要求：
 
 - 同时进行的请求数不超过上限
 - 请求会并发进行，能用满上限，而不是一个接一个
 - 结果顺序与输入顺序一致，不受完成先后影响
 - 单个请求超时或失败不影响其他请求
 - 失败原因可区分：超时、HTTP 错误状态、连接失败
-- 超时限制的是整个请求的总时长，服务端一点点发数据也会超时
+- 超时限制单个请求的总时长：一点点发数据也会超时，排队等名额的时间不算
+- 超时的请求会被真正取消：断开连接，让出名额，不会继续在后台占着上限
 - 整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务
-- 阻塞调用不能卡住事件循环
+- parse 抛出异常时取消其余请求，把异常传给调用方，不留下还在运行的任务
+- parse 执行期间不卡住事件循环，也不占着请求名额
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.9" />
 
@@ -723,27 +948,31 @@ fetch_all 抛出 ExceptionGroup：(ValueError('解析失败：/delay/100?n=1'),)
 做完后还有两个选做题，不判题：
 
 1. 打开 `examples/three_ways.py`，把服务端的 `capacity` 改成 3、`at_most` 的上限改成 10。先预测三种做法的用时和被拒绝的个数，再运行验证。
-2. 给 `_request` 加上重试：连接失败时最多重试 2 次；超时和 HTTP 错误状态不重试，超时已经用完了这个请求的时间。想清楚一件事：`fetch_all` 被取消时，重试必须马上停止，`CancelledError` 不能被当成一次失败。改完运行 `pnpm lesson test 3.9`，确认 8 条要求仍然满足。判题会检查这一点：把 `CancelledError` 也拿去重试的写法，取消后 `fetch_all` 迟迟不结束，「整体取消时所有进行中的请求都被取消并完成清理」这一条不通过。
+2. 给 `_request` 加上重试：连接失败时最多重试 2 次；超时和 HTTP 错误状态不重试，超时已经用完了这个请求的时间。想清楚一件事：`fetch_all` 被取消时，重试必须马上停止，`CancelledError` 不能被当成一次失败。改完运行 `pnpm lesson test 3.9`，确认 10 条要求仍然满足。判题会检查这一点：把 `CancelledError` 也拿去重试的写法，取消后 `fetch_all` 迟迟不结束，「整体取消时所有进行中的请求都被取消并完成清理」这一条不通过。
 
 ## 小结
 
 - Python 的事件循环要用 `asyncio.run` 启动，`main` 返回时它会取消还没结束的任务并关闭；Node 会等定时器和 I/O，asyncio 不会。
 - 调用协程函数只得到协程对象，函数体不执行；`await` 它或用 `create_task` 包装成任务才执行。任务对应 JavaScript 的 Promise，但可以从外面取消。Python 的 `await` 只在真正等待时让出；JavaScript 的 `await` 总会暂停当前函数、把后面的代码排进微任务队列，但定时器和渲染仍要等这一轮的微任务清空。
+- 事件循环只保留任务的弱引用。凡是 `create_task`，返回值都要有人拿着，结束时取出异常；`TaskGroup` 会替你做这两件事。
 - `TaskGroup` 是结构化并发：离开 `async with` 时所有任务都已结束；一个任务失败，其余被取消。`gather` 和 `Promise.all` 不会取消其余任务。
 - `Semaphore` 限制同时进行的数量，多出来的任务在 `async with semaphore` 处排队。
 - `task.cancel()` 让任务在挂起等待的 `await` 处抛出 `CancelledError`。清理写在 `finally`，捕获后必须重新抛出，否则取消会失效；吞在 `asyncio.timeout` 块里面时，超时也会失灵。
-- `asyncio.timeout` 限制整件事的时长，HTTP 库的超时限制每一步，两层一起用。
-- 同步阻塞调用会卡住整个事件循环；`asyncio.to_thread` 把它挪到线程里，但取消停不掉线程里的函数。
+- 清理里还要 `await` 时，用 `shield` 挡住再次取消，并给清理限时。
+- `asyncio.timeout` 限制整件事的时长，到时间会取消请求；HTTP 库的超时限制每一步，两层一起用。
+- 单个请求的失败用 `except Exception` 接住，范围只包这一个请求；`CancelledError` 继承 `BaseException`，不会被接住，也不该接住。
+- 同步阻塞调用会卡住整个事件循环；`asyncio.to_thread` 把它挪到线程里，但取消停不掉线程里的函数。调试模式会报告是谁占住了事件循环。
 
 ## 延伸阅读
 
 <ReadingList
   links={[
-    { title: 'Python 文档：协程与任务（TaskGroup、取消、超时、to_thread）', href: 'https://docs.python.org/zh-cn/3/library/asyncio-task.html' },
+    { title: 'Python 文档：协程与任务（TaskGroup、取消、shield、超时、to_thread）', href: 'https://docs.python.org/zh-cn/3/library/asyncio-task.html' },
     { title: 'Python 文档：运行器（asyncio.run）', href: 'https://docs.python.org/zh-cn/3/library/asyncio-runner.html#asyncio.run' },
     { title: 'Python 文档：同步原语（Semaphore）', href: 'https://docs.python.org/zh-cn/3/library/asyncio-sync.html#asyncio.Semaphore' },
     { title: 'Python 文档：asyncio 异常（CancelledError）', href: 'https://docs.python.org/zh-cn/3/library/asyncio-exceptions.html#asyncio.CancelledError' },
-    { title: 'Python 文档：用 asyncio 开发（忘记 await、运行阻塞代码）', href: 'https://docs.python.org/zh-cn/3/library/asyncio-dev.html' },
+    { title: 'Python 文档：用 asyncio 开发（调试模式、忘记 await、运行阻塞代码）', href: 'https://docs.python.org/zh-cn/3/library/asyncio-dev.html' },
+    { title: 'Python 文档：调用图（print_call_graph）', href: 'https://docs.python.org/3/library/asyncio-graph.html' },
     { title: 'HTTPX 文档：Timeouts', href: 'https://www.python-httpx.org/advanced/timeouts/' },
     { title: 'MDN：async function', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Statements/async_function' },
     { title: 'MDN：Promise.all()', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Promise/all' },

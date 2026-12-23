@@ -2,107 +2,738 @@
 lesson: '9.11'
 language: java
 goals:
-  - 说清本节并发机制解决的具体问题
-  - 写出可重复运行的 Java 21 实现
-  - 判断虚拟线程选择、平台线程资源和失败传播是否满足约束
+  - 说清一个平台线程的代价，以及虚拟线程等待时发生了什么
+  - 判断一段代码换成虚拟线程后会不会变快，说出理由
+  - 写出每个任务一个虚拟线程、用信号量限制并发、带限时和取消的并行调用
+  - 用跟踪参数或 JFR 事件找到固定载体线程的代码并改掉
+  - 判断一处 `ThreadLocal` 在大量虚拟线程下会不会出问题
 prerequisites:
   - '9.10'
 ---
 
 ## 为什么需要
 
-虚拟线程由 JVM 调度，阻塞等待时可以让出承载它的平台线程。它适合大量短任务和 I/O 等待，CPU 密集任务仍受核心数限制。本节用同一组 `Callable` 对比两种执行器，平台线程池限制最大并行线程数，执行器在方法结束时关闭。判题只判断结果、线程类型、失败原因和资源边界，不用真实压测数字。
+Agent 的一轮里，模型要求同时查笔记、查邮件、导出报表。每个工具都是一次 HTTP 请求，要等几百毫秒到几秒，等的时候 CPU 什么也不做。
 
-```text
-pnpm lesson start 9.11
-pnpm lesson demo 9.11 --mine
+9.10 的办法是把它们交给线程池。池子只有 200 个线程，同时有 2000 个请求在等下游时，1800 个只能排队，哪怕机器的 CPU 几乎是空的。开大一点？下面会看到，这台机器上一个 Java 进程最多开一万两千多个线程，而且每个都要占几十 KB 以上的内存。
+
+另一条路是第 2、3 阶段的写法：事件循环加 `async`/`await`，等待时不占线程。Java 也有这种写法（9.10 的 `CompletableFuture`），代价是整条调用链都要改成回调或链式调用，异常堆栈也断了。
+
+JDK 21 给出第三条路：**虚拟线程**。代码还是一行一行的阻塞式写法，等待时自动把线程让出来。同一段代码，只换一个执行器：
+
+```text title="java examples/Throughput.java 的输出（节选，数字取决于机器）"
+CPU 核数 18，同时到达 2000 个请求
+等下游  线程池 200   每秒  1843 个  一半在  619 毫秒内  99% 在 1064 毫秒内
+等下游  虚拟线程     每秒 15503 个  一半在  127 毫秒内  99% 在  129 毫秒内
 ```
+
+它也有自己的坑：不限流会把下游压垮，拿着 `synchronized` 等待会让整个服务一起停住。这一节先看它为什么便宜，再逐个复现这些坑，最后写一个并行调用工具的网关。9.13 的接口、9.19 的 Agent 服务都用这种方式处理请求。
+
+<Note>示例都在课程目录里，每个文件可以单独运行。先在仓库根目录执行 `cd lessons/stage-9/9-11-virtual-threads`，再用 `java examples/文件名.java` 运行。命令里带的 `-D…` 参数要写在文件名前面；在 PowerShell 里要给它加上引号，如 `java "-Djdk.tracePinnedThreads=full" examples/Pinning.java synchronized`。</Note>
 
 ## 原理
 
+### 平台线程为什么贵
+
+到 9.10 为止用的 `Thread` 都是**平台线程**（platform thread）：每个对应一个操作系统线程。开几千个，让它们全部停着等：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/ThreadCost.java" region="start"
+```
+
+`CountDownLatch` 是一个倒数的计数器：`countDown()` 减一，`await()` 停在那里等它减到零。`waitFor(release)` 就是调用 `release.await()`，用来模拟「在等一次网络响应」。
+
+```bash
+java examples/ThreadCost.java platform 5000
+java examples/ThreadCost.java platform 10000
+```
+
+```text title="运行输出（数字取决于机器）"
+platform：5000 个线程同时等着，启动用了 394 毫秒，进程多占 273 MB，平均每个 56.1 KB
+platform：10000 个线程同时等着，启动用了 2086 毫秒，进程多占 491 MB，平均每个 50.3 KB
+```
+
+这个示例用系统自带的 `ps` 查内存，只能在 macOS 和 Linux 上运行。钱花在三个地方：
+
+- **栈**。线程启动时，操作系统按上限给它预留一段连续的地址。macOS 上 Java 线程的默认上限是 2 MB，可以用 `-Xss` 改。真正用到的部分才占物理内存，所以上面量到的是 50 KB 左右；调用层次深的业务代码会更多。
+- **创建和切换**。创建、切换都要进入操作系统内核。上万个线程里只有十几个能同时执行，其余的由操作系统轮流安排。
+- **个数上限**。操作系统会限制一个进程能开多少个。
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/HowMany.java" region="platform"
+```
+
+```text title="java examples/HowMany.java 的输出（节选，数字取决于机器）"
+平台线程开到第 12253 个：unable to create native thread: possibly out of memory or process/resource limits reached
+虚拟线程开了 1000000 个，都在等，堆用了 919 MB
+```
+
+报错写着「可能是内存不足」，其实是碰到了个数上限，这台机器还有几十 GB 空闲内存。JVM 自己还会另外打印几行英文警告，说开不出线程，不用管。macOS 用 `sysctl kern.num_taskthreads` 能查到这个数，Linux 上常见的限制是 `ulimit -u` 和容器的进程数配额。`ulimit -u` 是同一个用户的全部程序合用的，开满的那一两秒里别的程序也开不出线程，所以只在自己的电脑上运行这个示例，不要在共用的服务器上试。
+
+第二行是同一个程序接着开虚拟线程：一百万个，平均每个不到 1 KB。
+
+### 虚拟线程：等的时候让出来
+
+**虚拟线程**（virtual thread）也是 `java.lang.Thread` 的实例，区别是它由 JVM 调度，不对应固定的操作系统线程。JVM 自己维护一小组平台线程来执行它们，叫**载体线程**（carrier thread），个数默认等于 CPU 核数。
+
+一个虚拟线程要执行时，挂到某个载体线程上，这叫挂载（mount）。执行到要等的地方，比如 `Thread.sleep`、读网络、`BlockingQueue.take`、`lock.lock()`，JVM 把它的栈从载体线程上取下来，存进堆内存，这叫卸载（unmount），载体线程马上去执行别的虚拟线程。等到了，它重新排队，挂到任意一个空闲的载体上，从停下的那一行继续。
+
 <Figure
-  name="stage-9/9-11-virtual-threads/overview"
-  caption="图 1　虚拟线程的执行路径"
-  alt="调用方把任务交给虚拟线程或有上限的平台线程池，执行器完成任务后按顺序返回并关闭。"
+  name="stage-9/9-11-virtual-threads/mount-unmount"
+  alt="四个时刻、两个载体线程 worker-1 和 worker-2。时刻 1：A 在 worker-1 执行，B 在 worker-2 执行，C 在堆里排队。时刻 2：A 要等响应，被卸下，栈存进堆，C 挂到 worker-1。时刻 3：A 的响应到了，B 开始等，A 挂到 worker-2 接着执行，B 进入堆。时刻 4：C 做完，worker-1 空闲，A 仍在 worker-2，B 仍在等。"
+  caption="图 1　等的时候卸下，等到了再挂上，载体可能换了一个"
 />
 
-### 先观察可见结果
+同一个 `ThreadCost`，换成虚拟线程再开 5000 个：
 
-起始代码可以编译，但会违反「虚拟线程模式执行全部任务」这一条要求。判题使用受控的快慢任务和中断场景，验证执行器选择、输入顺序和中断标志，失败时会给出期望和实际。
+```bash
+java examples/ThreadCost.java virtual 5000
+```
+
+```text title="运行输出（数字取决于机器）"
+virtual：5000 个线程同时等着，启动用了 16 毫秒，进程多占 9 MB，平均每个 2.0 KB
+```
+
+前面同样 5000 个平台线程用了 394 毫秒、273 MB。虚拟线程的栈是堆里的普通对象，用多少占多少。
+
+还可以亲眼看到载体换了。虚拟线程的 `toString()` 末尾带着它当前所在的载体，`carrier()` 就是把这一段截出来：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Mounting.java" region="mount"
+```
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Mounting.java" region="many"
+```
+
+```text title="java examples/Mounting.java 的输出（你看到的编号会不同）"
+任务 1  睡之前在 worker-1，醒来在 worker-4
+任务 2  睡之前在 worker-2，醒来在 worker-4
+任务 3  睡之前在 worker-3，醒来在 worker-4
+任务 4  睡之前在 worker-4，醒来在 worker-4
+一万个虚拟线程各睡 1 秒，全部结束用了 1026 毫秒，载体线程 18 个
+```
+
+`pause` 就是 `Thread.sleep`。一万个任务各等一秒，只用 18 个平台线程，一秒出头全部结束。
+
+这和 `await` 做的是同一件事：把「执行到哪、局部变量是多少」保存起来，让别人先跑。差别在写法。JavaScript 要在每一层写上 `async` 和 `await`，函数被分成「异步的」和「普通的」两种，普通函数里不能等。Java 把这件事放进了 `sleep`、`Socket`、锁这些标准库方法里，调用方看不出来，已有的阻塞式代码不用改。堆栈也是完整的，出错时能看到从入口到出错位置的每一层。
+
+### 怎么创建
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Create.java" region="direct"
+```
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Create.java" region="facts"
+```
+
+实际项目里很少直接开线程，更常用的是执行器。`newVirtualThreadPerTaskExecutor` 为**每个**提交的任务新开一个虚拟线程，没有核心数、最大数、队列这些参数：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Create.java" region="executor"
+```
+
+`ExecutorService` 从 JDK 19 起实现了 `AutoCloseable`，可以放进 `try` 的括号里（9.5），`close()` 会等已经提交的任务全部结束。想给线程起名字，方便在日志里认出来，就自己传线程工厂：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Create.java" region="factory"
+```
+
+```text title="java examples/Create.java 的输出（你看到的编号会不同）"
+startVirtualThread 运行在 VirtualThread[#28]/runnable@ForkJoinPool-1-worker-1
+ofVirtual 运行在 VirtualThread[#31,search-notes]/runnable@ForkJoinPool-1-worker-1
+isVirtual=true
+isDaemon=true
+合计 8
+search 运行在 VirtualThread[#34,tool-1]/runnable@ForkJoinPool-1-worker-2
+read 运行在 VirtualThread[#35,tool-2]/runnable@ForkJoinPool-1-worker-1
+write 运行在 VirtualThread[#36,tool-3]/runnable@ForkJoinPool-1-worker-3
+```
+
+两点和平台线程不同：没起名字的虚拟线程名字是空字符串；虚拟线程都是守护线程（daemon），`main` 结束时它们不会拦着进程退出，没做完的直接丢掉。所以示例里都要 `join()`，或者靠执行器的 `close()` 等它们。
+
+### 同样的阻塞代码，换一个执行器
+
+开头那组数字来自这个程序。两种任务，一种在等，一种在算：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Throughput.java" region="work"
+```
+
+2000 个请求同时到达，提交给不同的执行器，记下每个请求从到达到做完用了多久：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Throughput.java" region="measure"
+```
+
+先看等下游的：
+
+```text title="java examples/Throughput.java 的输出（节选，数字取决于机器）"
+等下游  线程池 200   每秒  1843 个  一半在  619 毫秒内  99% 在 1064 毫秒内
+等下游  虚拟线程     每秒 15503 个  一半在  127 毫秒内  99% 在  129 毫秒内
+```
+
+每个请求都是等 100 毫秒。200 个线程，每个每秒最多做 10 次，合起来上限就是每秒 2000 个，实测 1843。后面的请求要等前面九批做完，所以最慢的等了一秒多。虚拟线程没有这个上限，2000 个一起等，都在 130 毫秒内完成。
+
+单个请求并没有变快，等下游还是 100 毫秒。变的是同时能等多少个。
+
+### 计算任务没有好处
+
+同一个程序的另一半：
+
+```text title="java examples/Throughput.java 的输出（节选，数字取决于机器）"
+纯计算  线程池 200   每秒  6116 个  一半在  202 毫秒内  99% 在  325 毫秒内
+纯计算  线程池=核数  每秒  4098 个  一半在  213 毫秒内  99% 在  483 毫秒内
+纯计算  虚拟线程     每秒  4761 个  一半在  175 毫秒内  99% 在  412 毫秒内
+```
+
+`computing` 从头算到尾，没有可以让出来的地方。18 个核同时只能算 18 个，线程再多、再便宜也变不出更多的核，所以虚拟线程和「线程数等于核数」的线程池差不多。线程池 200 的数字略高，是因为同时有别的程序在抢 CPU，线程多就能从操作系统那里多分到一些时间片；在空闲的机器上，三者会更接近。
+
+计算任务放进虚拟线程还有一个副作用。操作系统会给平台线程分时间片，时间到了强行换人；JDK 21 的虚拟线程只在等待时让出，没有时间片。把载体线程限制成两个，开两个停不下来的计算任务，再开一个轻活：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/BusyCarriers.java" region="busy"
+```
+
+```bash
+java -Djdk.virtualThreadScheduler.parallelism=2 examples/BusyCarriers.java
+```
+
+```text title="运行输出（数字取决于机器）"
+虚拟线程：轻活等了 1002 毫秒才开始
+平台线程：轻活等了 0 毫秒才开始
+```
+
+`main` 一秒后叫停计算，轻活才轮到。和 Node 里一段长计算堵住事件循环是同一个道理，只是这里要堵住全部载体线程才会停。所以把活分开放：等 I/O 的用虚拟线程，压缩、解析大文件、算向量这类用线程数接近核数的线程池。
+
+### 和其他语言对照
+
+| | 创建一个任务 | 等待时怎么写 | 一直计算会被换下吗 |
+| --- | --- | --- | --- |
+| Node | 调用异步函数 | `await` | 不会 |
+| Python asyncio（3.9） | `create_task` | `await` | 不会 |
+| Rust Tokio（8.11） | `tokio::spawn` | `.await` | 不会 |
+| Java 虚拟线程 | `startVirtualThread` | 普通的阻塞调用 | 不会 |
+| Go goroutine（后面 10.4） | `go 函数()` | 普通的阻塞调用 | 会 |
+
+- 前三种要在每一层标出哪里会等，好处是看得见。Java 和 Go 看不见，好处是不用改代码，坏处是随便一行都可能换下，所以共享的数据照样要加锁，9.9 讲的一条都不能少。
+- Node 和 asyncio 的任务都在一个线程上轮流执行，Tokio 默认、Java、Go 用多个线程同时执行。
+- Go 的运行时会打断执行太久的 goroutine，前面四种都做不到。
+- 取消的方式不同：asyncio 在任务里抛 `CancelledError`；Tokio 对没有 `spawn` 的 `Future` 直接丢掉，`spawn` 出来的任务要调用 `abort`，只丢掉句柄它会接着执行；Java 用中断；Go 没有从外面停掉一个 goroutine 的办法，要靠传 `context`。
+
+### 不要池化，要限流用信号量
+
+线程池做了两件事：复用昂贵的线程，顺便限制了同时执行的个数。虚拟线程便宜，第一件事不需要了：开一个新的，用完就扔，不要把它们放进 `newFixedThreadPool`。
+
+第二件事还需要，只是要自己写出来。下游能承受多少，不会因为你的线程变便宜而改变：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Downstream.java" region="limited"
+```
+
+`Semaphore` 是信号量，3.9 用过 asyncio 的那一个：里面有固定个数的名额，`acquire` 拿一个，没有就等，`release` 还回去。这个假下游同时最多处理 10 个，超过就拒绝，一千个虚拟线程一起去调：
+
+```text title="java examples/Downstream.java 的输出（数字取决于机器）"
+不限流：  成功 10 个，被下游拒绝 990 个，用了 22 毫秒
+限 10 个：成功 1000 个，被下游拒绝 0 个，用了 1326 毫秒
+```
+
+以前线程池只有 200 个线程，下游最多收到 200 个并发，没人意识到这是一道保护。换成虚拟线程后，保护没了，第一个出事的往往是数据库或者第三方接口。
+
+信号量比线程池好用的地方是能分开限：笔记服务 10 个、报表服务 1 个，各用各的，报表慢不会拖住查笔记。练习里就这么做。数据库连接池本身就有最大连接数，等连接时虚拟线程会让出来，不用在外面再套一个信号量，只是要注意等连接的超时时间。
+
+`acquire()` 要写在 `try` **外面**。如果写在里面，等名额时被中断，`acquire` 抛出异常，`finally` 却照样 `release()`，还回一个从没拿到的名额，上限就悄悄多了一个。
+
+### 固定：等的时候没能让出来
+
+有时候 JVM 没办法把栈从载体线程上取下来，虚拟线程只能占着载体等，这叫**固定**（pinning）。JDK 21 里最常见的原因是正在 `synchronized` 里面。`synchronized` 的锁记在平台线程名下，换了载体，锁的主人就对不上了。
+
+八个任务各有一把自己的锁，谁也不挡谁，每个拿着锁等 200 毫秒：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Pinning.java" region="monitor"
+```
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Pinning.java" region="lock"
+```
+
+为了看得清楚，把载体线程限制成两个：
+
+```bash
+java -Djdk.virtualThreadScheduler.parallelism=2 examples/Pinning.java synchronized
+java -Djdk.virtualThreadScheduler.parallelism=2 examples/Pinning.java lock
+```
+
+```text title="运行输出（数字取决于机器）"
+synchronized：8 个任务用了 832 毫秒
+lock：8 个任务用了 206 毫秒
+```
+
+`synchronized` 的两个两个来，四轮，800 毫秒。`ReentrantLock` 是用 Java 写的，等待走的是可以卸载的那条路。
+
+<Figure
+  name="stage-9/9-11-virtual-threads/pinned-carriers"
+  alt="上下两部分，都是两个载体线程。上面用 ReentrantLock：worker-1、worker-2 分别在执行任务 7、8，任务 1 到 6 在堆里等，没有任务排队，一共约 200 毫秒。下面用 synchronized：worker-1 陪着任务 1 等，worker-2 陪着任务 2 等，什么也没执行，任务 3 到 8 和新来的虚拟线程都在排队，一共约 800 毫秒。"
+  caption="图 2　固定的虚拟线程占着载体等，别人没有载体可用"
+/>
+
+JDK 21 里会固定的情况：
+
+| 情况 | 说明 |
+| --- | --- |
+| 在 `synchronized` 方法或代码块里等待 | 最常见 |
+| 停着等一把 `synchronized` 的锁 | 见下一小节 |
+| 调用栈里有本地方法（native） | 例如类的静态初始化块、JNI 库回调 Java |
+
+`Object.wait()` 和大部分文件读写也会占住载体，但 JVM 会临时多开一个平台线程来补上，影响小得多。
+
+固定本身不会让结果出错，时间短也不要紧：在 `synchronized` 里改一个计数器、往 `HashMap` 里放一条数据，几十纳秒就出来了，不用改。要改的是**拿着锁做 I/O** 的地方。JDK 24 起（JEP 491），`synchronized` 不再造成固定，本地方法仍然会。升级之前，自己的代码换成 `ReentrantLock`；第三方库里的，看它的更新说明，升级到改过的版本。
+
+这一节的示例和练习都在 JDK 21 上运行，和「固定」有关的数字、堆栈、判题要求都是 21 的表现。`java -version` 显示 24 或更高时，`Pinning` 的两次结果会差不多，用 `synchronized` 写的令牌缓存也不会再占住载体线程。会随版本变的都列在这里：
+
+| 内容 | JDK 21 | 之后 |
+| --- | --- | --- |
+| 在 `synchronized` 里等待、排队等它的锁 | 占住载体线程 | 24 起会让出（JEP 491） |
+| 栈里有本地方法时等待 | 占住载体线程 | 24 里仍然占住 |
+| 等另一个线程做完类的初始化 | 占住载体线程 | 26 起多数情况会让出 |
+| `-Djdk.tracePinnedThreads` | 打印堆栈 | 24 起删除，写了也没有效果 |
+| 作用域值 | 预览 | 25 起正式（JEP 506） |
+| 结构化并发 | 预览 | 27 仍是预览，计划 28 转正 |
+
+### 怎么找到固定的代码
+
+启动时加一个参数，虚拟线程固定着等待时，JVM 会把堆栈打印出来：
+
+```bash
+java -Djdk.tracePinnedThreads=full examples/Pinning.java synchronized
+```
+
+```text title="运行输出（节选）"
+VirtualThread[#28]/runnable@ForkJoinPool-1-worker-1 reason:MONITOR
+    java.base/java.lang.VirtualThread$VThreadContinuation.onPinned(VirtualThread.java:199)
+    java.base/jdk.internal.vm.Continuation.onPinned0(Continuation.java:393)
+    java.base/java.lang.VirtualThread.parkNanos(VirtualThread.java:635)
+    java.base/java.lang.VirtualThread.sleepNanos(VirtualThread.java:807)
+    java.base/java.lang.Thread.sleep(Thread.java:507)
+    Pinning.callUpstream(Pinning.java:41)
+    Pinning.withMonitor(Pinning.java:22) <== monitors:1
+    java.base/java.lang.VirtualThread.run(VirtualThread.java:329)
+```
+
+`reason:MONITOR` 是 `synchronized`，`reason:NATIVE` 是本地方法。`<== monitors:1` 标出的那一行拿着锁，要改的就是它。把 `full` 换成 `short`，只打印有问题的那几层。同一个位置只打印一次。
+
+这个参数适合本地和测试环境。线上用 JFR（Java Flight Recorder，JVM 自带的事件记录器），固定着等待超过 20 毫秒就会记一个 `jdk.VirtualThreadPinned` 事件。这个事件在默认配置里就启用，但要先开始记录才有：启动时加 `-XX:StartFlightRecording`（9.8），或者像下面这样在程序里直接订阅，接到自己的日志或告警：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/PinnedEvents.java" region="stream"
+```
+
+`report` 从事件的堆栈里跳过 JDK 自己的几层，打印第一行自己的代码：
+
+```text title="java examples/PinnedEvents.java 的输出（数字取决于机器）"
+固定了 299 毫秒，在 PinnedEvents 第 35 行
+```
+
+### 排队等锁，两种工具都看不到
+
+上面两种办法有一个盲区。令牌过期，一个线程拿着锁去换新的，几个虚拟线程**停在 `synchronized` 外面**等这把锁。它们同样占着载体线程，因为在 JDK 21 里，等 `synchronized` 的锁不走可以卸载的那条路：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/MonitorQueue.java" region="probe"
+```
+
+```bash
+java -Djdk.virtualThreadScheduler.parallelism=2 -Djdk.tracePinnedThreads=full examples/MonitorQueue.java synchronized
+java -Djdk.virtualThreadScheduler.parallelism=2 examples/MonitorQueue.java lock
+```
+
+```text title="运行输出（数字取决于机器）"
+synchronized：和锁无关的任务等了 941 毫秒才开始
+lock：和锁无关的任务等了 0 毫秒才开始
+```
+
+`waiter` 只是进去拿一下就出来。四个 `waiter` 占满了两个载体，和锁毫无关系的 `other` 也动不了。第一条命令加了跟踪参数，却一行堆栈都没有打印，JFR 也没有固定事件，只有一种叫 `jdk.JavaMonitorEnter` 的「等锁」事件。
+
+在 18 核的机器上，只要有 18 个请求同时等一把慢的锁，所有虚拟线程就一起停住，包括健康检查。这种故障看上去是「偶尔整个服务卡一两秒，CPU 是空的」。练习的最后一步就是修它。`ConcurrentHashMap.computeIfAbsent` 内部也用 `synchronized`，在它的函数里做 I/O 一样会固定。
+
+### 限时、取消和 close
+
+一个 `Future` 等太久，用带时间的 `get`：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/CloseWaits.java" region="wait"
+```
+
+```text title="java examples/CloseWaits.java 的输出（数字取决于机器）"
+超时后不管：用了 2006 毫秒
+超时后取消：用了 103 毫秒
+```
+
+`get` 确实在 100 毫秒时抛出了 `TimeoutException`，但那只表示**不等了**，任务还在执行。出了 `try`，`close()` 要等全部任务结束，于是又等了将近两秒。`cancel(true)` 中断执行它的虚拟线程，`sleep`、`HttpClient.send`、`acquire` 这些会等的方法收到中断后抛出 `InterruptedException`，任务才真正停下。
+
+一批任务要一起停，用 `executor.shutdownNow()`：不再接受新任务，中断全部还在执行的。放在 `finally` 里，正常返回、抛出异常、当前线程自己被中断，三种情况都会执行到。
+
+中断只是一个请求，要对方配合。规矩和 9.9 一样，二选一：能往外抛就直接抛 `InterruptedException`；不能抛（比如在 `Runnable` 里）就用 `Thread.currentThread().interrupt()` 把标志恢复。两样都做也不对，上层处理完异常再去等别的，会被同一次中断再打断一次。最糟的是捕获之后什么都不做，上层永远不知道该停了。纯计算的循环收不到中断，要自己隔一阵检查 `Thread.interrupted()`。
+
+### ThreadLocal 和作用域值
+
+`ThreadLocal` 给每个线程存一份自己的值。线程池时代它常被用来缓存用起来贵的对象，例如一个缓冲区，因为线程会反复使用：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/ThreadLocalCost.java" region="cache"
+```
+
+```text title="java examples/ThreadLocalCost.java 的输出（数字取决于机器）"
+线程池 200 个线程，堆多用了 1 MB
+虚拟线程 50000 个，堆多用了 502 MB
+```
+
+虚拟线程一个任务一个，缓存从来没有被第二次用到，每个线程却都建了一份。这种用法要去掉：线程安全的对象（如 `DateTimeFormatter`）放进静态常量共用一份，不安全的就在用的时候新建。
+
+另一种用法是传上下文，比如当前用户、请求编号，省得一层层加参数，相当于 Node 的 `AsyncLocalStorage`。这种用法在虚拟线程里照常工作，后面 9.15 的事务、9.16 的登录身份都靠它。只是值别太大，用完要 `remove()`。
+
+**作用域值**（`ScopedValue`）是给第二种用法设计的替代品：值只在一段代码执行期间有效，不能中途改，出来自动撤掉：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/ScopedRun.java" region="scoped"
+```
+
+```bash
+java --enable-preview --source 21 examples/ScopedRun.java
+```
+
+忘了写前两个参数，会得到编译错误 `ScopedValue is a preview API and is disabled by default.`，后面提示用 `--enable-preview` 打开。
+
+```text title="运行输出（节选）"
+[run-1] 开始
+[run-1/tool] 调用工具
+[run-1] 结束
+离开之后还有值吗：false
+```
+
+它在 JDK 21 里还是**预览特性**，编译和运行都要加 `--enable-preview`，这样编译出来的类只能在同一个大版本上运行。JDK 25 起转为正式特性（JEP 506）。现在知道有它就够，生产代码和练习都用不到。
+
+### 结构化并发还在预览
+
+3.9 的 `asyncio.TaskGroup` 保证一组任务同进退：一个失败，其余取消，全部结束才离开代码块。Java 对应的是 `StructuredTaskScope`：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/Structured.java" region="scope"
+```
+
+```bash
+java --enable-preview --source 21 examples/Structured.java
+```
+
+```text title="运行输出（节选，数字取决于机器）"
+查笔记被中断
+整组失败：查邮件失败了
+用了 56 毫秒
+```
+
+查笔记要 3 秒，查邮件 50 毫秒后失败，整组立刻结束。它在 JDK 21 里也是预览特性，而且接口还在变：JDK 25 起不能再直接 `new`，改成了 `StructuredTaskScope.open(…)`（JEP 505），上面这段代码在 25 上编译不过。所以练习不用它，用正式的 `ExecutorService` 加 `try` 和 `shutdownNow` 做到同样的效果：离开 `runAll` 时，它启动的任务一个都不会留在后面。
+
+### 线上排查与 Spring Boot
+
+9.9 用过的 `jcmd 进程号 Thread.print` **不包含虚拟线程**。`StuckTools` 让三个虚拟线程停在 `callCrm` 里，启动后会打印进程号：
+
+```bash
+java examples/StuckTools.java
+```
+
+另开一个终端执行，把 `进程号` 换成上面打印的数字，第二个参数是输出文件的绝对路径：
+
+```bash
+jcmd 进程号 Thread.dump_to_file /tmp/threads.txt
+```
+
+```text title="threads.txt（节选）"
+#28 "" virtual
+      java.base/java.lang.VirtualThread.parkNanos(VirtualThread.java:635)
+      java.base/java.lang.VirtualThread.sleepNanos(VirtualThread.java:807)
+      java.base/java.lang.Thread.sleep(Thread.java:507)
+      StuckTools.callCrm(StuckTools.java:13)
+      java.base/java.util.concurrent.FutureTask.run(FutureTask.java:317)
+      java.base/java.lang.VirtualThread.run(VirtualThread.java:329)
+```
+
+文件已经存在时命令会拒绝写入，隔几秒再转储一次来对比时，换个文件名或者加上 `-overwrite`。加上 `-format=json` 得到 JSON，方便用脚本统计「多少个虚拟线程停在同一行」。Windows 上把路径换成 `C:\Temp\threads.txt` 这样已存在的目录。
+
+Spring Boot 里不用自己开线程，配置一行 `spring.threads.virtual.enabled=true`，每个请求就由一个虚拟线程处理，9.13 会用到。
 
 ## 动手写
 
-### 第 1 步：读懂起始实现
+回到仓库根目录，把起始代码复制到 `workspace/9.11`：
 
-在 `src/main/java/VirtualTasks.java` 中找到公开方法。先运行下面命令，确认起始代码能编译。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.11" />
 
-```text
-mvn -q package
+源代码在 `src/main/java/com/mll/lesson/` 里：
+
+| 文件 | 内容 |
+| --- | --- |
+| `ToolGateway.java` | 要改：并行调用工具，限流、限时、取消 |
+| `TokenCache.java` | 要改：全部工具共用的访问令牌 |
+| `Tool.java`、`ToolCall.java`、`ToolResult.java`、`Token.java` | 数据类型，不用改 |
+| `App.java`、`FakeUpstreams.java` | 示例程序和本机上的假上游，不用改 |
+
+9.10 的线程池属于一个调用者。`ToolGateway` 换一种用法：整个服务只有一个，所有会话的工具调用都从这里出去，所以上限是**整个服务**对某个上游的上限。先看一个工具由什么组成：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/starter/src/main/java/com/mll/lesson/Tool.java"
 ```
 
-### 第 2 步：补上并发契约
+`Work` 就是一段普通的阻塞代码。示例程序里的工具这样调用上游，`send` 会停住当前线程，直到响应回来：
 
-按方法签名补齐实现。根据参数选择 `Executors.newVirtualThreadPerTaskExecutor()` 或有上限的固定线程池，并用 try-with-resources 关闭执行器。读取 `Future` 时保留原始异常原因，同时恢复被中断线程的中断标记。
-
-```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/main/java/VirtualTasks.java"
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/main/java/com/mll/lesson/FakeUpstreams.java" region="call"
 ```
 
-```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step2/src/main/java/VirtualTasks.java"
+起始的 `runAll` 一个一个执行，三个各要一秒的工具就要等三秒。你自己的测试在 `src/test/java/com/mll/lesson/ToolGatewayTest.java`，在练习目录里运行，起始代码会失败：
+
+```bash
+cd workspace/9.11
+mvn -q test
 ```
 
-### 第 3 步：运行判题
+### 第 1 步：每个调用一个虚拟线程
 
-```text
-pnpm lesson test 9.11
+打开 `ToolGateway.java`，导入换成：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step1/src/main/java/com/mll/lesson/ToolGateway.java" lines="3-11"
 ```
 
-判题要求如下。
+替换整个 `runAll`，并在它后面加上 `await`：
 
-- 虚拟线程模式执行全部任务
-- 结果与输入顺序一致
-- 空输入能结束
-- 失败通过结果或异常传递
-- 平台线程数有明确上限
-- 方法结束时执行器被关闭
-- `invokeAll` 被中断时恢复当前线程的中断标志
-- 运行不依赖真实压测阈值
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step1/src/main/java/com/mll/lesson/ToolGateway.java" region="run-all"
+```
 
-## 常见错误
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step1/src/main/java/com/mll/lesson/ToolGateway.java" region="await"
+```
 
-### 虚拟线程被当成更快的 CPU
+先把全部调用提交出去，再按顺序取结果，所以结果的顺序和 `calls` 一致，和谁先做完无关。提交和取放在同一个循环里，就又变成一个一个执行了。工具抛出的异常被 `get()` 包在 `ExecutionException` 里（9.10），`getCause()` 才是原来的那个。
 
-虚拟线程适合阻塞等待，不会改变 CPU 的物理上限。平台线程池的上限是资源保护边界，不代表任务一定更快。
+`mvn -q test` 通过后没有任何输出。回到仓库根目录运行 `pnpm lesson test 9.11`，9 条要求中应满足 4 条。其中「一个上游排满时……」现在就满足，是因为还没有上限，加上限流之后要让它继续满足。
 
-### 失败原因被吞掉
+### 第 2 步：按上游限流
 
-`Future.get()` 抛出 `ExecutionException` 时，应把它的 cause 传播给调用方。不要只返回空列表或固定错误字符串。
+在 `ToolGatewayTest` 的最后加一条测试，并在导入里加上 `import java.util.concurrent.atomic.AtomicInteger;`：
 
-### 执行器没有关闭
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step2/src/test/java/com/mll/lesson/ToolGatewayTest.java" region="test-limit"
+```
 
-把执行器放在 try-with-resources 中，`invokeAll` 返回或抛出异常后都能执行关闭。
+运行 `mvn -q test`，看到它失败，再写实现。`ToolGateway.java` 的导入加上 `import java.util.concurrent.Semaphore;`，在 `tools` 字段下面加一个字段：
 
-## 自测题
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step2/src/main/java/com/mll/lesson/ToolGateway.java" region="permits-field"
+```
 
-1. 哪种任务最适合虚拟线程？
-2. 为什么平台线程池要设置并行度上限？
-3. `Future.get()` 抛出的 `ExecutionException` 应如何处理？
-4. `ExecutorService` 为什么要显式关闭？
-5. 判题为什么不使用「每秒完成多少任务」作为标准？
+替换构造方法，为每个上游建一个信号量：
 
-## 练习
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step2/src/main/java/com/mll/lesson/ToolGateway.java" region="constructor"
+```
 
-```text
-pnpm lesson start 9.11
-pnpm lesson test 9.11
+再替换 `runOne`：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step2/src/main/java/com/mll/lesson/ToolGateway.java" region="run-one"
+```
+
+- 信号量是网关的字段，不是 `runAll` 里的局部变量。写成局部变量，每次运行各有一套名额，十次运行就是十倍的并发。
+- `acquire` 在虚拟线程里调用。放到 `runAll` 的循环里、提交之前去拿，报表的名额用完时，循环就停在那里，排在后面的查邮件也提交不出去。
+- `acquire` 在 `try` 外面，`release` 在 `finally` 里。
+
+再判题，应满足 5 条。
+
+### 第 3 步：限时，到点全部停下
+
+再加一条测试：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step3/src/test/java/com/mll/lesson/ToolGatewayTest.java" region="test-timeout"
+```
+
+`ToolGateway.java` 的导入再加上 `java.util.concurrent` 包里的 `ExecutorService`、`TimeUnit` 和 `TimeoutException`，然后替换 `runAll` 和 `await`。`runAll` 现在多传了一个 `executor` 给 `runOne`，这一步的最后替换完 `runOne` 才能编译：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/main/java/com/mll/lesson/ToolGateway.java" region="run-all"
+```
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/main/java/com/mll/lesson/ToolGateway.java" region="await"
+```
+
+- 截止时间在开头算一次，后面每个 `get` 只等剩下的时间。每次都写 `get(timeout)`，十个调用最多能等十倍的时间。剩余时间是负数时，`get` 对做完的任务照样返回结果，对没做完的立刻抛 `TimeoutException`。
+- 计时用 `System.nanoTime()`。`System.currentTimeMillis()` 会因为系统校时往回跳。
+- `finally` 里的 `shutdownNow()` 中断所有还没做完的：正在执行的停在 `send` 上，排队的停在 `acquire` 上，都会抛出 `InterruptedException`。排队的还没拿到名额，也就不会去 `release`。
+- `runAll` 自己被中断时，`get` 抛出 `InterruptedException`，经过 `finally` 停掉全部任务，再抛给调用方。用户点「停止」就是这样传到每个工具的。
+
+还剩一个很窄的空子。`shutdownNow()` 是一个一个去中断的：先被中断的那个停下来，在 `finally` 里归还名额，这时排在后面的可能还没轮到被中断，正好拿到这个名额，于是到点之后又向上游发了一次请求。这种事很少发生，本地试几千次也未必碰到一次，线上量大，迟早会遇到。所以拿到名额之后要再看一眼是不是已经停止了，替换 `runOne`：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/main/java/com/mll/lesson/ToolGateway.java" region="run-one"
+```
+
+`shutdownNow()` 先把执行器标成「已停止」，再去中断线程，所以停止过程中还回来的名额，谁拿到都会在 `isShutdown()` 这里停下。检查写在 `try` 里面，名额照样归还。「等到了」和「现在还该不该做」是两件事，排队结束后都要重新判断一次。
+
+`TIMED_OUT` 的意思是「没等到结果」，不等于「没有执行」。请求可能已经到了对方那里，发邮件、下单这类工具不能因为超时就直接重试。
+
+再判题，应满足 8 条。
+
+### 第 4 步：换令牌时别占住载体线程
+
+调用企业系统要带访问令牌，过期了去换一个，要一两秒。起始的 `TokenCache` 用 `synchronized` 保证只换一次，结果是对的，却正好是上面说的盲区。加上最后一条测试，并在导入里加上 `import java.time.Clock;` 和 `import java.time.Instant;`：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/test/java/com/mll/lesson/ToolGatewayTest.java" region="test-token"
+```
+
+等令牌的虚拟线程比 CPU 核数多一个，足够占满全部载体。看到它失败后，打开 `TokenCache.java`，导入加上 `import java.util.concurrent.locks.ReentrantLock;`，在 `clock` 字段下面加一个字段：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/main/java/com/mll/lesson/TokenCache.java" region="lock-field"
+```
+
+替换整个 `get`：
+
+```java file="../../../../lessons/stage-9/9-11-virtual-threads/solution/src/main/java/com/mll/lesson/TokenCache.java" region="get"
+```
+
+`lockInterruptibly` 和 `lock` 一样拿锁，多出来的是等锁时可以被中断：到了限时，还在等令牌的工具能立刻停下。换成 `lock()`，它要一直等到令牌换好。`fetch.call()` 抛出异常时 `current` 没有赋值，下一个拿到锁的人会重新换。
+
+判题 9 条全部满足后，在仓库根目录看看效果：
+
+```bash
 pnpm lesson demo 9.11 --mine
 ```
 
+```text title="运行输出（数字和先后取决于机器）"
+第一幕：一次运行里调四个工具，限时 2 秒
+  ToolResult[tool=search_notes, status=OK, text=关于“budget”的结果]
+  ToolResult[tool=search_mail, status=OK, text=关于“budget”的结果]
+  ToolResult[tool=export_report, status=TIMED_OUT, text=超过 2000 毫秒]
+  ToolResult[tool=send_fax, status=FAILED, text=没有这个工具：send_fax]
+  用了 2010 毫秒
+第二幕：六次运行同时查笔记，这个上游同时只收 2 个
+  运行 5 在第 305 毫秒拿到结果
+  运行 4 在第 305 毫秒拿到结果
+  运行 3 在第 611 毫秒拿到结果
+  运行 1 在第 611 毫秒拿到结果
+  运行 6 在第 914 毫秒拿到结果
+  运行 2 在第 914 毫秒拿到结果
+第三幕：一千个调用同时要令牌，换一次令牌要 300 毫秒
+  和令牌无关的虚拟线程在第 4 毫秒开始
+  换了 1 次令牌，用了 314 毫秒
+```
+
+把 `TokenCache` 改回 `synchronized` 再运行一次，第三幕里「和令牌无关的虚拟线程」要到 300 毫秒之后才开始。
+
+## 常见错误
+
+<Callout type="warning" title="换成了虚拟线程，同时执行的个数还是上不去">
+  把虚拟线程的工厂传给了 `newFixedThreadPool`。池子有几个线程，同时就只能执行几个，虚拟线程白换了。用 `newVirtualThreadPerTaskExecutor()`，要限制个数时加信号量。
+</Callout>
+
+<Callout type="warning" title="限时写了 2 秒，却等到最慢的工具做完才返回">
+  `get` 超时之后没有取消任务，`try` 结束时 `close()` 还在等它。调用 `cancel(true)`，或者在 `finally` 里 `shutdownNow()`。
+</Callout>
+
+<Callout type="warning" title="每次运行都没超过上限，上游还是收到了太多请求">
+  信号量建在 `runAll` 里面，每次运行各有一套名额。上限是对上游说的，信号量要放在整个服务共用的对象里。部署了多个实例时，每个实例还要再分一份。
+</Callout>
+
+<Callout type="warning" title="跑了一阵子，限流慢慢失效了">
+  `acquire()` 写在了 `try` 里面。等名额时被中断，`finally` 照样 `release()`，每发生一次，上限就多一个。`acquire` 放在 `try` 之前。
+</Callout>
+
+<Callout type="warning" title="平时好好的，偶尔所有虚拟线程一起停住一两秒">
+  拿着 `synchronized` 做了 I/O，自己固定住一个载体，排队等锁的又各占一个。换成 `ReentrantLock`。`-Djdk.tracePinnedThreads` 只能看到拿着锁等待的那个，看不到排队的。
+</Callout>
+
+<Callout type="warning" title="点了停止，运行却显示正常结束">
+  捕获了 `InterruptedException`，当成普通失败处理，返回了一份残缺的结果，调用方不知道自己该停下。让它继续往外抛；签名不允许抛时恢复中断标志。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="一个接口每次请求查两次数据库，各 20 毫秒，几乎不用 CPU。连接池最多 20 个连接。把处理请求的线程池换成虚拟线程后，每秒最多能处理多少个请求？"
+  options={['没有上限，虚拟线程可以开一百万个', '还是大约 500 个，连接池成了瓶颈', '取决于载体线程数，18 核约 450 个', '大约翻一倍，两次查询会自动并行']}
+  answer={2}
+  explanation="每个请求占用连接 40 毫秒，20 个连接每秒最多支撑 500 个。虚拟线程只去掉了「线程不够」这个瓶颈，下游的容量不变。等连接时载体线程已经让出，所以和核数无关。虚拟线程也不会改变一个请求内部的执行顺序，两次查询还是先后执行。"
+/>
+
+<Quiz
+  type="single"
+  question="JDK 21 上，下面哪一段在大量虚拟线程里执行时最需要改？"
+  options={['`synchronized (this) { count++; }`', '`lock.lock(); try { callHttp(); } finally { lock.unlock(); }`', '`synchronized (this) { if (cached == null) cached = callHttp(); }`', '`queue.put(item);`，queue 是满的 `ArrayBlockingQueue`']}
+  answer={3}
+  explanation="拿着 synchronized 的锁做 HTTP 请求，整段时间占着载体线程，排队的也各占一个。第一段也在 synchronized 里，但几十纳秒就出来了，不用改。第二段的 ReentrantLock 和第四段的阻塞队列，等待时都能卸载。"
+/>
+
+<Quiz
+  type="single"
+  question="`try (var executor = Executors.newVirtualThreadPerTaskExecutor()) { executor.submit(slow); executor.submit(slow); }`，slow 要 3 秒。这段代码执行多久？"
+  options={['约 3 秒', '几乎立刻结束，任务在后台继续', '约 6 秒', '几乎立刻结束，两个任务被取消']}
+  answer={1}
+  explanation="离开 try 时调用 close()，它等已提交的任务全部结束，两个任务同时执行，所以约 3 秒。选「在后台继续」是把它当成了没有 close 的线程池；要立刻结束并取消，得先调用 shutdownNow()。"
+/>
+
+<Quiz
+  type="multi"
+  question="关于虚拟线程，哪些说法是对的？"
+  options={['一次等待前后，可能在不同的载体线程上执行', '两个虚拟线程同时改一个 `HashMap` 是安全的，因为它们不是真正的线程', '一直计算、不等待的虚拟线程，不会主动让出载体线程', '在虚拟线程里 `Thread.sleep(1000)`，会让一个载体线程空等一秒']}
+  answer={[1, 3]}
+  explanation="载体有多个，虚拟线程会真的同时执行，共享数据照样要加锁。sleep 时虚拟线程被卸载，载体去执行别的；只有固定时（比如在 synchronized 里 sleep）才会空等。"
+/>
+
+<Quiz
+  type="single"
+  question="服务偶尔整体停住两秒，CPU 很闲，`-Djdk.tracePinnedThreads=full` 什么都没打印。最可能是哪种情况？"
+  options={['虚拟线程开得太多，内存不够', '有代码在 `synchronized` 里调用 `Thread.sleep`', '载体线程太少，应该调大 parallelism', '很多虚拟线程停在 `synchronized` 外面等同一把锁']}
+  answer={4}
+  explanation="等着进 synchronized 的虚拟线程占着载体，但不会触发跟踪输出和固定事件。第二种会打印出 reason:MONITOR。调大 parallelism 只是推迟问题，等锁的请求再多一些还是会占满。"
+/>
+
+<Quiz
+  type="single"
+  question="原来的代码用 `ThreadLocal<byte[]>` 给每个线程缓存一个 1 MB 的缓冲区，线程池有 100 个线程。换成每个请求一个虚拟线程，同时有 5000 个请求，会怎样？"
+  options={['没有变化，ThreadLocal 对虚拟线程无效', '编译不过，虚拟线程不支持 ThreadLocal', '缓冲区要占约 5 GB，而且从不被复用', '更省内存，虚拟线程的数据都存在载体线程上']}
+  answer={3}
+  explanation="虚拟线程支持 ThreadLocal，每个线程一份，5000 个就是 5000 份，请求结束后线程就没了，缓存没有第二次用到的机会。ThreadLocal 的值属于虚拟线程自己，不跟着载体线程走。"
+/>
+
+<Quiz
+  type="single"
+  question="网关里写 `permit.acquire(); try { return work(); } finally { permit.release(); }`。线程停在 `acquire` 上时被中断，名额会怎样？"
+  options={['没有变化，acquire 抛出异常，还没进入 try', '少一个，被中断的线程带走了名额', '多一个，finally 归还了没拿到的名额', '要看信号量是不是公平模式']}
+  answer={1}
+  explanation="中断时 acquire 抛出 InterruptedException，没有拿到名额，finally 也不会执行，刚好平衡。把 acquire 挪进 try 里面，才会出现第三个选项说的情况。"
+/>
+
+## 练习
+
+在 `workspace/9.11` 里按「动手写」修改 `ToolGateway.java` 和 `TokenCache.java`。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
+
+- 每个工具调用都在自己的虚拟线程里执行，线程用完不复用
+- runAll 同时执行全部调用，结果按传入的顺序返回，抛出异常的只把自己记成 FAILED
+- 同一个上游同时执行的调用不超过上限，几次 runAll 同时进行时也一样
+- 一个上游排满时，别的上游的调用照常执行
+- 到了限时，没做完的调用记成 TIMED_OUT 并被中断，runAll 随即返回
+- 排队等名额的时间也算在限时里，到点还没轮到的不再开始，名额也不多不少
+- runAll 被中断时，正在执行的工具也被中断，并抛出 InterruptedException
+- 很多线程同时来取令牌时只换一次，过期后再换，换失败时下次重新换
+- 令牌换得很慢时，等它的虚拟线程不占住载体线程，被中断就马上停下
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.11" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.11" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.11 --mine" />
+
+<Note>代码编译不过时，判题开头会写明是编译没通过、在哪个文件第几行，要求一条都不会检查，先修好它。去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 给 `runAll` 加一种策略：任意一个调用失败就取消其余的，马上返回。按顺序 `get` 做不到「谁先失败谁先知道」，查一下 `ExecutorCompletionService` 的 `take()`。
+2. 把 `Throughput.java` 里的 `REQUESTS` 改成 20000 再运行，算一算线程池的吞吐为什么没有变，最慢的请求等了多久。
+
 ## 小结
 
-虚拟线程适合大量阻塞等待，但不会改变 CPU 的物理上限。平台线程模式应限制线程资源，所有模式都要按输入顺序返回并传播失败原因，执行器由方法负责关闭。
+- 平台线程对应一个操作系统线程，占内存、个数有上限。虚拟线程由 JVM 调度，等待时把栈存进堆、让出载体线程，可以开一百万个。
+- 它提高的是「同时能等多少个」，不缩短单个请求，对纯计算没有帮助；一直计算的虚拟线程不会被换下。
+- 一个任务一个虚拟线程，不要放进固定大小的池子。要限制并发，用整个服务共用的 `Semaphore`，按上游分开；`acquire` 写在 `try` 外面。
+- JDK 21 里，在 `synchronized` 里等待、排队等 `synchronized` 的锁、栈里有本地方法时会占住载体线程。拿着锁做 I/O 的地方换成 `ReentrantLock`。
+- `-Djdk.tracePinnedThreads` 和 JFR 的 `jdk.VirtualThreadPinned` 能找到固定着等待的代码，看不到排队等锁的。
+- `get` 超时只是不等了，要取消任务才会停；`close()` 会等全部任务结束。
+- 不要用 `ThreadLocal` 给虚拟线程缓存大对象。作用域值和结构化并发在 JDK 21 里是预览特性。
+- 看虚拟线程的堆栈用 `jcmd 进程号 Thread.dump_to_file`。
 
 ## 延伸阅读
 
-- [Java 21 Executors API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Executors.html)
-- [Java 21 CompletableFuture API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html)
-- [Java Language Specification 17.4 Memory Model](https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html)
+<ReadingList
+  links={[
+    { title: 'Java 21 核心库指南：虚拟线程（何时使用、固定、调试）', href: 'https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html' },
+    { title: 'Java 21 API：Thread（虚拟线程一节与调度器参数）', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html' },
+    { title: 'Java 21 API：Executors.newVirtualThreadPerTaskExecutor', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Executors.html#newVirtualThreadPerTaskExecutor()' },
+    { title: 'Java 21 API：Semaphore', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Semaphore.html' },
+    { title: 'JEP 444：Virtual Threads', href: 'https://openjdk.org/jeps/444' },
+    { title: 'JEP 491：Synchronize Virtual Threads without Pinning', href: 'https://openjdk.org/jeps/491' },
+    { title: 'JEP 506：Scoped Values', href: 'https://openjdk.org/jeps/506' },
+    { title: 'JEP 505：Structured Concurrency (Fifth Preview)', href: 'https://openjdk.org/jeps/505' },
+  ]}
+/>

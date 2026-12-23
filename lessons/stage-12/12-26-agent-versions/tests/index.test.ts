@@ -43,6 +43,15 @@ function fixture() {
   return { service, id: project.id };
 }
 
+/** 改动交出去的对象。对象已冻结时改不动，同样保护了内部数据。 */
+function tamper(change: () => unknown): void {
+  try {
+    change();
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  }
+}
+
 function snapshotView(snapshot?: AgentSnapshot) {
   return snapshot && [snapshot.version, snapshot.instructions, snapshot.tools];
 }
@@ -80,7 +89,7 @@ test('每个项目可独立修改自己的草稿', () => {
         tools: [...SECOND.tools],
       };
       service.saveDraft(TRAVEL, id, request);
-      request.tools.push('slow_task');
+      tamper(() => request.tools.push('slow_task'));
       const saved = service.getProject(TRAVEL, id);
       return [
         saved?.draft,
@@ -112,9 +121,9 @@ test('继续编辑草稿不会修改已发布版本', () => {
     () => {
       const { service, id } = fixture();
       const published = service.publish(TRAVEL, id);
-      published?.versions[0]?.tools.push('slow_task');
+      tamper(() => published?.versions[0]?.tools.push('slow_task'));
       const read = service.getProject(TRAVEL, id);
-      read?.versions[0]?.tools.push('save_note');
+      tamper(() => read?.versions[0]?.tools.push('save_note'));
       service.saveDraft(TRAVEL, id, THIRD);
       const after = service.getProject(TRAVEL, id);
       const version = after?.versions[0];
@@ -164,7 +173,7 @@ test('新运行使用并记录受理时版本的指令和工具', () => {
       const run = service.acceptRun(TRAVEL, id, '待核对');
       if (!run) return undefined;
       const persisted = service.getRun(TRAVEL, run.id)?.agentSnapshot;
-      run.agentSnapshot.tools.push('slow_task');
+      tamper(() => run.agentSnapshot.tools.push('slow_task'));
       const executed = service.executeRun(TRAVEL, run.id, (input, snapshot) => [
         input,
         snapshot.version,

@@ -1,0 +1,299 @@
+{
+  "cases": [
+    {
+      "mistake": "财务库返回了差旅库的制度",
+      "edits": [
+        {
+          "file": "src/preview.rs",
+          "find": "policy.library_id == library_id\n                && policy",
+          "replace": "policy"
+        },
+        {
+          "file": "src/preview.rs",
+          "find": "let Path(library_id)",
+          "replace": "let Path(_)"
+        }
+      ],
+      "fails": [
+        "预览按库、文档和版本选出制度并返回身份，任一项不存在或地址解不成文字时返回 404 not_found"
+      ]
+    },
+    {
+      "mistake": "访问一个不存在的地址，收到的却是 401",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        .route_layer(from_fn_with_state(state.clone(), auth::require_bearer))\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        .method_not_allowed_fallback(not_found)\n",
+          "replace": "        .method_not_allowed_fallback(not_found)\n        .layer(from_fn_with_state(state.clone(), auth::require_bearer))\n"
+        }
+      ],
+      "fails": [
+        "/healthz 公开返回 ok，预览和事件要 Bearer 凭据，拒绝时返回 401 unauthorized 和 Bearer 提示且不启动来源",
+        "每个响应都带 X-Request-ID 并记一条日志，被拒绝的请求、未注册的路径和方法也不例外"
+      ]
+    },
+    {
+      "mistake": "被拒绝的请求没有编号，日志里也找不到",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        .layer(from_fn_with_state(state.clone(), track::track))\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        .route_layer(from_fn_with_state(state.clone(), auth::require_bearer))\n",
+          "replace": "        .layer(from_fn_with_state(state.clone(), track::track))\n        .route_layer(from_fn_with_state(state.clone(), auth::require_bearer))\n"
+        }
+      ],
+      "fails": ["每个响应都带 X-Request-ID 并记一条日志，被拒绝的请求、未注册的路径和方法也不例外"]
+    },
+    {
+      "mistake": "curl 要等最后才出现所有文字",
+      "edits": [
+        {
+          "file": "src/events.rs",
+          "find": "        while let Some(delta) = passages.recv().await {\n",
+          "replace": "        let mut deltas = Vec::new();\n        while let Some(delta) = passages.recv().await {\n            deltas.push(delta);\n        }\n        for delta in deltas {\n"
+        }
+      ],
+      "fails": ["来源仍打开时逐段发送文字，增量与合并结果保留原文"]
+    },
+    {
+      "mistake": "客户端走了，后台仍卡在等下一段",
+      "edits": [
+        {
+          "file": "src/events.rs",
+          "find": "    let mut passages = (state.source)(policy)?;\n",
+          "replace": "    let mut source = (state.source)(policy)?;\n    let (forward, mut passages) = tokio::sync::mpsc::channel(1);\n    tokio::spawn(async move {\n        while let Some(delta) = source.recv().await {\n            if forward.send(delta).await.is_err() {\n                return;\n            }\n        }\n    });\n"
+        }
+      ],
+      "fails": ["客户端中途断开后，即使来源没有下一段也会释放接收端"]
+    },
+    {
+      "mistake": "停机卡住，进程一直不退出",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let (stopping, stopped) = oneshot::channel();\n    let server = axum::serve(listener, app(state)).with_graceful_shutdown(async move {\n        stop.await;\n        let _ = stopping.send(());\n    });\n    let deadline = async {\n        // 收到停机信号才开始计时。\n        let _ = stopped.await;\n        sleep(grace).await;\n    };\n    tokio::select! {\n        result = server.into_future() => result,\n        () = deadline => Ok(()),\n    }\n",
+          "replace": "    let _ = grace;\n    axum::serve(listener, app(state))\n        .with_graceful_shutdown(stop)\n        .await\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use tokio::{net::TcpListener, sync::oneshot, time::sleep};",
+          "replace": "use tokio::net::TcpListener;"
+        }
+      ],
+      "fails": [
+        "一直服务到收到停机信号，之后拒绝新连接，等在途的事件流发完再返回，超过宽限时间就不再等"
+      ]
+    },
+    {
+      "shortcut": "停机信号一到就返回，不等在途的响应；地址解不成文字时，用 axum 默认的纯文本 400；只报第一个出错的字段；把内部错误的原因写进响应；客户端给什么编号就用什么编号；重复的授权头只看第一个",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let (stopping, stopped) = oneshot::channel();\n    let server = axum::serve(listener, app(state)).with_graceful_shutdown(async move {\n        stop.await;\n        let _ = stopping.send(());\n    });\n    let deadline = async {\n        // 收到停机信号才开始计时。\n        let _ = stopped.await;\n        sleep(grace).await;\n    };\n    tokio::select! {\n        result = server.into_future() => result,\n        () = deadline => Ok(()),\n    }\n",
+          "replace": "    let _ = grace;\n    let server = axum::serve(listener, app(state));\n    tokio::select! {\n        result = server.into_future() => result,\n        () = stop => Ok(()),\n    }\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use tokio::{net::TcpListener, sync::oneshot, time::sleep};",
+          "replace": "use tokio::net::TcpListener;"
+        },
+        {
+          "file": "src/preview.rs",
+          "find": "library_id: Result<Path<String>, PathRejection>",
+          "replace": "Path(library_id): Path<String>"
+        },
+        {
+          "file": "src/preview.rs",
+          "find": "    let Path(library_id) = library_id?;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/preview.rs",
+          "find": ", rejection::PathRejection",
+          "replace": ""
+        },
+        {
+          "file": "src/events.rs",
+          "find": "run_id: Result<Path<String>, PathRejection>",
+          "replace": "Path(run_id): Path<String>"
+        },
+        {
+          "file": "src/events.rs",
+          "find": "    let Path(run_id) = run_id?;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/events.rs",
+          "find": ", rejection::PathRejection",
+          "replace": ""
+        },
+        {
+          "file": "src/preview.rs",
+          "find": "wrong.map(|(name, _)| name).collect()",
+          "replace": "wrong.map(|(name, _)| name).take(1).collect()"
+        },
+        {
+          "file": "src/error.rs",
+          "find": "let mut error = json!({ \"code\": code, \"message\": message });",
+          "replace": "let message = match &self {\n            Self::Internal(detail) => detail.as_str(),\n            _ => message,\n        };\n        let mut error = json!({ \"code\": code, \"message\": message });"
+        },
+        {
+          "file": "src/track.rs",
+          "find": "    let valid =\n        values.next().is_none() && (1..=128).contains(&value.len()) && value.bytes().all(allowed);\n",
+          "replace": "    let valid = allowed(b'a');\n"
+        },
+        {
+          "file": "src/auth.rs",
+          "find": "    if values.next().is_some() {\n        return None;\n    }\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "预览按库、文档和版本选出制度并返回身份，任一项不存在或地址解不成文字时返回 404 not_found",
+        "预览的请求体不合法时返回 400 invalid_request，details.fields 列出全部出错的字段，读不成 JSON 对象或超过 16 KiB 时为 body",
+        "/healthz 公开返回 ok，预览和事件要 Bearer 凭据，拒绝时返回 401 unauthorized 和 Bearer 提示且不启动来源",
+        "每个响应都带 X-Request-ID 并记一条日志，被拒绝的请求、未注册的路径和方法也不例外",
+        "按约定发送 SSE 事件与信封，跳过空片段，终态后结束响应，运行不存在或地址解不成文字时返回 404 not_found",
+        "来源打不开时返回 500 internal_error，原因只写进日志，不发给客户端",
+        "一直服务到收到停机信号，之后拒绝新连接，等在途的事件流发完再返回，超过宽限时间就不再等"
+      ]
+    },
+    {
+      "shortcut": "宽限时间从服务启动就开始算；直接用 Json 提取，类型没声明成 JSON 的就拒绝；内部错误的原因丢了，日志里只有 500；方法不对时用 axum 默认的 405；空片段也发一条增量",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        // 收到停机信号才开始计时。\n        let _ = stopped.await;\n",
+          "replace": "        let _ = stopped;\n"
+        },
+        {
+          "file": "src/preview.rs",
+          "find": "        // 超过大小上限、读到一半断开，都在这里失败。\n        let body = Bytes::from_request(request, state)\n            .await\n            .map_err(|_| unreadable())?;\n        let fields: Map<String, Value> = serde_json::from_slice(&body).map_err(|_| unreadable())?;\n",
+          "replace": "        let Json(fields): Json<Map<String, Value>> = Json::from_request(request, state)\n            .await\n            .map_err(|_| unreadable())?;\n"
+        },
+        {
+          "file": "src/preview.rs",
+          "find": "    body::Bytes,\n",
+          "replace": ""
+        },
+        {
+          "file": "src/error.rs",
+          "find": "                response.extensions_mut().insert(ErrorDetail(detail));\n",
+          "replace": "                let _ = ErrorDetail(detail);\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        .method_not_allowed_fallback(not_found)\n",
+          "replace": ""
+        },
+        {
+          "file": "src/events.rs",
+          "find": "            if delta.is_empty() {\n                continue;\n            }\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "预览的请求体不合法时返回 400 invalid_request，details.fields 列出全部出错的字段，读不成 JSON 对象或超过 16 KiB 时为 body",
+        "每个响应都带 X-Request-ID 并记一条日志，被拒绝的请求、未注册的路径和方法也不例外",
+        "按约定发送 SSE 事件与信封，跳过空片段，终态后结束响应，运行不存在或地址解不成文字时返回 404 not_found",
+        "来源打不开时返回 500 internal_error，原因只写进日志，不发给客户端",
+        "一直服务到收到停机信号，之后拒绝新连接，等在途的事件流发完再返回，超过宽限时间就不再等"
+      ]
+    },
+    {
+      "shortcut": "停机时总是等满宽限时间；请求体不设上限",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        result = server.into_future() => result,\n",
+          "replace": "        result = async {\n            let result = server.await;\n            sleep(grace).await;\n            result\n        } => result,\n"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    extract::DefaultBodyLimit,\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "预览的请求体不合法时返回 400 invalid_request，details.fields 列出全部出错的字段，读不成 JSON 对象或超过 16 KiB 时为 body",
+        "一直服务到收到停机信号，之后拒绝新连接，等在途的事件流发完再返回，超过宽限时间就不再等"
+      ]
+    },
+    {
+      "shortcut": "停机后固定等 2 秒，不看宽限时间；只看 Content-Length 限制请求体大小",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        sleep(grace).await;",
+          "replace": "        let _ = grace;\n        sleep(std::time::Duration::from_secs(2)).await;"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "DefaultBodyLimit::max(MAX_BODY_BYTES)",
+          "replace": "DefaultBodyLimit::disable()"
+        },
+        {
+          "file": "src/preview.rs",
+          "find": "        // 超过大小",
+          "replace": "        let length = request.headers().get(axum::http::header::CONTENT_LENGTH);\n        let length = length.and_then(|length| length.to_str().ok()?.parse().ok());\n        if length.is_some_and(|length: usize| length > crate::MAX_BODY_BYTES) {\n            return Err(ApiError::InvalidRequest(vec![\"body\"]));\n        }\n        // 超过大小"
+        }
+      ],
+      "fails": [
+        "预览的请求体不合法时返回 400 invalid_request，details.fields 列出全部出错的字段，读不成 JSON 对象或超过 16 KiB 时为 body",
+        "一直服务到收到停机信号，之后拒绝新连接，等在途的事件流发完再返回，超过宽限时间就不再等"
+      ]
+    },
+    {
+      "shortcut": "停机时等 10 倍的宽限时间；错误响应只有状态码，没有正文",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        sleep(grace).await;",
+          "replace": "        sleep(grace * 10).await;"
+        },
+        {
+          "file": "src/error.rs",
+          "find": "(status, Json(json!({ \"error\": error }))).into_response()",
+          "replace": "{\n            let _ = error;\n            status.into_response()\n        }"
+        }
+      ],
+      "fails": [
+        "预览按库、文档和版本选出制度并返回身份，任一项不存在或地址解不成文字时返回 404 not_found",
+        "预览的请求体不合法时返回 400 invalid_request，details.fields 列出全部出错的字段，读不成 JSON 对象或超过 16 KiB 时为 body",
+        "/healthz 公开返回 ok，预览和事件要 Bearer 凭据，拒绝时返回 401 unauthorized 和 Bearer 提示且不启动来源",
+        "每个响应都带 X-Request-ID 并记一条日志，被拒绝的请求、未注册的路径和方法也不例外",
+        "按约定发送 SSE 事件与信封，跳过空片段，终态后结束响应，运行不存在或地址解不成文字时返回 404 not_found",
+        "来源打不开时返回 500 internal_error，原因只写进日志，不发给客户端",
+        "一直服务到收到停机信号，之后拒绝新连接，等在途的事件流发完再返回，超过宽限时间就不再等"
+      ]
+    },
+    {
+      "shortcut": "事件的外层 id 固定为 1",
+      "edits": [
+        {
+          "file": "src/events.rs",
+          "find": ".id(seq.to_string())",
+          "replace": ".id(\"1\")"
+        }
+      ],
+      "fails": [
+        "按约定发送 SSE 事件与信封，跳过空片段，终态后结束响应，运行不存在或地址解不成文字时返回 404 not_found",
+        "来源仍打开时逐段发送文字，增量与合并结果保留原文"
+      ]
+    }
+  ]
+}

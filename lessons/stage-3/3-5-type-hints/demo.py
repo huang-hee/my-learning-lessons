@@ -1,4 +1,4 @@
-"""3.5 示例：按名字调用、缓存结果，再检查包装后的调用规则。"""
+"""3.5 示例：按名字调用、缓存结果，检查包装后的调用规则，再看两种调用结果。"""
 
 import importlib
 import os
@@ -64,6 +64,11 @@ def main() -> None:
         print(result.stdout.strip() or result.stderr.strip())
         if result.returncode not in (0, 1):
             raise SystemExit(result.returncode)
+
+    print("\n④ attempt 把结果放进返回值，describe 变成一句话")
+    for name in ("surround", "nope"):
+        outcome = registry.attempt(name, "cat")
+        print("   ", outcome, "->", module.describe(outcome))
 
 
 if __name__ == "__main__":

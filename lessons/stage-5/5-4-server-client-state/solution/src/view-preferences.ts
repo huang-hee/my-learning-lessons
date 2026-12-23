@@ -3,7 +3,7 @@ import type { AccountId } from './session-api.ts';
 export type SessionFilter = 'all' | 'active' | 'archived';
 
 export function preferenceKey(account: AccountId) {
-  return `lesson-5.4:view:${account}`;
+  return `workbench:preference:${account}/sessions/filter`;
 }
 
 // #region preferences

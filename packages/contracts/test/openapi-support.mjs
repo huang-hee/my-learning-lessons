@@ -15,6 +15,8 @@ for (const name of [
   'knowledge',
   'error-response',
   'event-envelope',
+  'request-context',
+  'idempotency',
   'task',
   'enterprise',
   'desktop',
@@ -41,6 +43,13 @@ export function validateJson(media, data) {
     ),
   );
   const validate = ajv.compile(schema);
+  return validate(data) ? null : ajv.errorsText(validate.errors);
+}
+
+/** 校验没有被 OpenAPI 引用的 Schema。 */
+export function validateSchema(name, data) {
+  const url = new URL(`../src/schemas/${name}.schema.json`, import.meta.url);
+  const validate = ajv.getSchema(url.href);
   return validate(data) ? null : ajv.errorsText(validate.errors);
 }
 

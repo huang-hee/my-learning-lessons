@@ -1,13 +1,28 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { Stage12AgentConfig, Stage12AgentProject } from '@mll/contracts';
+import type {
+  Stage12AgentConfig,
+  Stage12AgentProject,
+  Stage12AgentProjectSummary,
+} from '@mll/contracts';
 import { ApiError, type G7Api } from './api';
 import { ProjectBadge, ProjectComparison, ProjectConfig, ProjectDetails } from './ProjectVersions';
-import { agentToolIds, agentTools, sameAgentConfig, useProjectCatalog } from './projectCatalog';
+import {
+  agentToolIds,
+  agentTools,
+  sameAgentConfig,
+  useProjectCatalog,
+  useProjectDetail,
+} from './projectCatalog';
 import './projects.css';
 
 type ProjectsApi = Pick<
   G7Api,
-  'listProjects' | 'createProject' | 'saveDraft' | 'publishProject' | 'rollbackProject'
+  | 'listProjects'
+  | 'getProject'
+  | 'createProject'
+  | 'saveDraft'
+  | 'publishProject'
+  | 'rollbackProject'
 >;
 type View =
   | { type: 'list' | 'detail' | 'new' | 'edit' | 'publish' }
@@ -19,7 +34,7 @@ type Editor = {
   revision: number | null;
 };
 type Operation = '创建项目' | '保存草稿' | '发布版本' | '回退版本';
-type Failure = { action: Operation; status?: number; reason?: unknown };
+type Failure = { action: Operation; status?: number; reason?: unknown; message?: string };
 
 const emptyConfig: Stage12AgentConfig = { instructions: '', tools: [] };
 
@@ -132,18 +147,21 @@ function ProjectEditor({
 }
 
 function FailureMessage({ failure, reload }: { failure: Failure; reload: () => void }) {
-  const duplicate = failure.status === 409 && failure.action === '创建项目';
-  const conflict = failure.status === 409 && !duplicate;
+  const quota = failure.reason === 'quota_exceeded';
+  const duplicate = failure.status === 409 && failure.action === '创建项目' && !quota;
+  const conflict = failure.status === 409 && !duplicate && !quota;
   const alreadyActive = failure.reason === 'already_active';
-  const description = alreadyActive
-    ? '目标配置已经生效。重新加载以查看当前版本和发布历史。'
-    : conflict
-      ? '重新加载后核对最新草稿和生效版本。未提交的输入会保留。'
-      : duplicate
-        ? '当前工作区已有同名项目。请更换名称，或重新加载以核对结果。'
-        : failure.status === 403
-          ? '当前权限不支持此操作。请重新加载权限。'
-          : '可以重试刚才的操作，或重新加载以核对结果。';
+  const description = quota
+    ? `${failure.message}。`
+    : alreadyActive
+      ? '目标配置已经生效。重新加载以查看当前版本和发布历史。'
+      : conflict
+        ? '重新加载后核对最新草稿和生效版本。未提交的输入会保留。'
+        : duplicate
+          ? '当前工作区已有同名项目。请更换名称，或重新加载以核对结果。'
+          : failure.status === 403
+            ? '当前权限不支持此操作。请重新加载权限。'
+            : '可以重试刚才的操作，或重新加载以核对结果。';
   return (
     <div className="project-notice" data-tone="error" role="alert">
       <strong>
@@ -188,9 +206,15 @@ export function AgentProjects({
   const listing = view.type === 'list' || view.type === 'detail';
   const selectedProject = projects.find((item) => item.id === selectedId);
   const project = selectedProject ?? (listing ? projects[0] : undefined);
-  const active = project?.versions.find((item) => item.version === project.activeVersion);
+  const {
+    detail,
+    failed,
+    setDetail,
+    reload: reloadDetail,
+  } = useProjectDetail(api, project, replace);
+  const active = project?.active ?? undefined;
   const version =
-    'version' in view ? project?.versions.find((item) => item.version === view.version) : undefined;
+    'version' in view ? detail?.versions.find((item) => item.version === view.version) : undefined;
   const dirty =
     !!editor &&
     !discard &&
@@ -215,7 +239,7 @@ export function AgentProjects({
     setFailure(null);
   }
 
-  function startEditor(item?: Stage12AgentProject) {
+  function startEditor(item?: Stage12AgentProjectSummary) {
     setEditor({
       name: item?.name ?? '',
       config: item?.draft ?? emptyConfig,
@@ -253,6 +277,7 @@ export function AgentProjects({
       const result = await handle(controller.signal);
       if (controller.signal.aborted) return;
       replace(result);
+      setDetail(result);
       setSelectedId(result.id);
       setEditor(null);
       setView({ type: 'detail' });
@@ -260,7 +285,12 @@ export function AgentProjects({
     } catch (error) {
       if (!controller.signal.aborted) {
         const apiError = error instanceof ApiError ? error : undefined;
-        setFailure({ action, status: apiError?.status, reason: apiError?.details?.reason });
+        setFailure({
+          action,
+          status: apiError?.status,
+          reason: apiError?.details?.reason,
+          message: apiError?.message,
+        });
       }
     } finally {
       writeRequest.current = null;
@@ -400,6 +430,9 @@ export function AgentProjects({
                     </button>
                     <ProjectDetails
                       project={project}
+                      detail={detail}
+                      detailFailed={failed}
+                      reloadDetail={reloadDetail}
                       canWrite={canWrite}
                       edit={() => startEditor(project)}
                       compare={() => {

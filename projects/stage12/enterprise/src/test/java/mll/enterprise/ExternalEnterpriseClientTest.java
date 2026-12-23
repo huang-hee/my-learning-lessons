@@ -9,14 +9,18 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -24,7 +28,11 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -132,6 +140,68 @@ class ExternalEnterpriseClientTest {
             clientClock.advance(Duration.ofMinutes(1));
             assertEquals(original, create(client, "key", null, "APPROVED"));
             assertEquals("INC-124", create(client, "new key", null, "REJECTED").externalId());
+        }
+    }
+
+    @Test
+    void slowTokenExchangeOfOneTenantDoesNotDelayOthersAndRunsOnce() throws Exception {
+        var exchanging = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var exchanges = new ConcurrentLinkedQueue<String>();
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.setExecutor(pool);
+            server.createContext("/", exchange -> {
+                String form = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                String reply = "{\"externalId\":\"INC-1\",\"customerId\":\"CRM-1\",\"decision\":\"APPROVED\"}";
+                if (exchange.getRequestURI().getPath().equals(TOKEN_PATH)) {
+                    String tenant = form.replaceAll(".*&tenant_id=([^&]*)&.*", "$1");
+                    exchanges.add(tenant);
+                    if (tenant.equals("tenant-slow")) {
+                        exchanging.countDown();
+                        awaitQuietly(release);
+                    }
+                    reply = "{\"access_token\":\"token\",\"expires_in\":60,\"token_type\":\"Bearer\",\"scope\":\""
+                            + WRITE_SCOPE + "\"}";
+                }
+                byte[] payload = reply.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, payload.length);
+                try (var body = exchange.getResponseBody()) {
+                    body.write(payload);
+                }
+            });
+            server.start();
+            var address = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+            try (var client = new ExternalEnterpriseClient(address, CLIENT_ID, TEST_SECRET, new AdjustableClock())) {
+                create(client, "warm-up", null, "APPROVED");
+                var slow = List.of(1, 2, 3).stream().map(ignored -> pool.submit(() -> {
+                    client.connect("tenant-slow", "operator-a", "desk-a");
+                    return null;
+                })).toList();
+                assertTrue(exchanging.await(2, TimeUnit.SECONDS));
+
+                // 换令牌的请求最多等 3 秒，1 秒内返回说明没有等它。
+                assertTimeoutPreemptively(Duration.ofSeconds(1), () -> {
+                    create(client, "cached token", null, "APPROVED");
+                    client.connect("tenant-new", "operator-a", "desk-a");
+                });
+                assertTrue(slow.stream().noneMatch(Future::isDone));
+
+                release.countDown();
+                for (var pending : slow) pending.get(3, TimeUnit.SECONDS);
+                assertEquals(List.of("tenant-a", "tenant-slow", "tenant-new"), List.copyOf(exchanges));
+            } finally {
+                release.countDown();
+                server.stop(0);
+            }
+        }
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
     }
 

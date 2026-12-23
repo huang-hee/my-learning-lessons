@@ -1,12 +1,7 @@
-// #region icon-button
-import type { ReactElement } from 'react';
+import type { ComponentProps, ReactElement } from 'react';
 import { ActionButton } from './ActionButton.tsx';
-import type { ActionButtonProps } from './ActionButton.tsx';
 
-type IconButtonProps = Omit<ActionButtonProps, 'children' | 'variant' | 'aria-label'> & {
-  label: string;
-  icon: ReactElement;
-};
+type IconButtonProps = ComponentProps<'button'> & { label: string; icon: ReactElement };
 
 export function IconButton({ label, icon, className, ...props }: IconButtonProps): ReactElement {
   void label;
@@ -17,8 +12,7 @@ export function IconButton({ label, icon, className, ...props }: IconButtonProps
       variant="secondary"
       className={['icon-button', className].filter(Boolean).join(' ')}
     >
-      <span aria-hidden="true">{icon}</span>
+      {icon}
     </ActionButton>
   );
 }
-// #endregion icon-button

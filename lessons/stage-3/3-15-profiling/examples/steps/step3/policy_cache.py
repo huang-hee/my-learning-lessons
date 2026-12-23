@@ -1,5 +1,4 @@
 # region policy
-import asyncio
 import json
 from collections import OrderedDict
 from collections.abc import Callable
@@ -38,7 +37,6 @@ class PolicyCache:
         self.capacity = capacity
         self.now = now
         self.entries: OrderedDict[str, tuple[float, int]] = OrderedDict()
-        self.inflight: dict[str, asyncio.Task[int]] = {}
 
     async def get(self, owner_id: str) -> int:
         entry = self.entries.get(owner_id)
@@ -49,32 +47,17 @@ class PolicyCache:
                 return value
             del self.entries[owner_id]
 
-        task = self.inflight.get(owner_id)
-        if task is None:
-            task = asyncio.create_task(self.load(owner_id))
-            if not task.done():
-                self.inflight[owner_id] = task
-            task.add_done_callback(self.consume_error)
-        return await asyncio.shield(task)
+        return await self.load(owner_id)
 
     # endregion cache
 
     # region load
     async def load(self, owner_id: str) -> int:
-        try:
-            value = parse_policy(await self.source.load_policy(owner_id))
-            self.entries[owner_id] = (self.now() + self.ttl, value)
-            self.entries.move_to_end(owner_id)
-            if len(self.entries) > self.capacity:
-                self.entries.popitem(last=False)
-            return value
-        finally:
-            self.inflight.pop(owner_id, None)
-
-    @staticmethod
-    def consume_error(task: asyncio.Task[int]) -> None:
-        # 请求可能全取消了，仍要取出任务异常，避免事件循环收到无人处理的告警。
-        if not task.cancelled():
-            task.exception()
+        value = parse_policy(await self.source.load_policy(owner_id))
+        self.entries[owner_id] = (self.now() + self.ttl, value)
+        self.entries.move_to_end(owner_id)
+        if len(self.entries) > self.capacity:
+            self.entries.popitem(last=False)
+        return value
 
     # endregion load

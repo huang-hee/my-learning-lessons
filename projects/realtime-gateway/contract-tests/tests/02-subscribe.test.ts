@@ -8,8 +8,14 @@ import {
   short,
   type ServerMessage,
 } from '../src/harness/client.ts';
-import { startGateway, type Gateway } from '../src/harness/gateway.ts';
-import { closedUrl, startUpstream, type FakeAgent } from '../src/harness/upstream.ts';
+import { KEY_A, KEY_B, startGateway, type Gateway } from '../src/harness/gateway.ts';
+import {
+  closedUrl,
+  startOwnedUpstream,
+  startStubUpstream,
+  startUpstream,
+  type FakeAgent,
+} from '../src/harness/upstream.ts';
 
 let agent: FakeAgent;
 let gateway: Gateway;
@@ -120,6 +126,44 @@ describe('第 2 步 订阅与退订', () => {
         );
       }
     }
+  });
+
+  test('别的密钥订阅同一个会话：收到 not_found，不计入 presence 的人数', async () => {
+    const run = agent.createRun('问题');
+    const owned = await startOwnedUpstream(agent);
+    const shared = await startGateway({ upstreamUrl: owned.url });
+    const owner = await Client.connect(shared, { key: KEY_A });
+    const stranger = await Client.connect(shared, { key: KEY_B });
+    const topic = `session:${run.sessionId}`;
+    await owner.subscribe('a', topic);
+    const presences = () => owner.of('a').filter((message) => message.type === 'presence');
+    await owner.until(() => presences()[0], '订阅会话后收到 presence');
+    const reply = await stranger.subscribeExpectingError('b', topic);
+    expectFields(
+      reply,
+      { type: 'error', id: 'b', code: 'not_found' },
+      '会话不属于这个密钥时回 not_found：不能因为别的密钥已经订阅着就跳过上游的检查',
+    );
+    await owner.roundTrip();
+    const counts = presences().map((message) => message['count']);
+    if (counts.some((count) => count !== 1))
+      fail('没有权限的连接不计入在线人数', 'count 一直是 1', counts.join('、'));
+  });
+
+  test('上游的会话消息发到一半停住：UPSTREAM_TIMEOUT_MS 后订阅收到 upstream_unavailable', async () => {
+    const stalled = await startGateway({
+      upstreamUrl: await startStubUpstream((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).write('{"messages":[');
+      }),
+      env: { UPSTREAM_TIMEOUT_MS: '300' },
+    });
+    const client = await Client.connect(stalled);
+    const reply = await client.subscribeExpectingError('s', 'session:ses_1');
+    expectFields(
+      reply,
+      { type: 'error', id: 's', code: 'upstream_unavailable' },
+      '普通请求的超时要管到读完响应体，不只是等到响应头',
+    );
   });
 
   test('同一条连接上订阅编号重复：回 duplicate_subscription，原来的订阅照常收事件', async () => {

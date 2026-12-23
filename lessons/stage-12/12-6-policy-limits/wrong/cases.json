@@ -1,0 +1,168 @@
+{
+  "cases": [
+    {
+      "mistake": "admin 用错方法也能进入动作",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "if method != \"POST\" || path != \"/v1/actions\" {",
+          "replace": "if role != \"admin\" && (method != \"POST\" || path != \"/v1/actions\") {"
+        }
+      ],
+      "fails": ["拒绝无动作权限的角色和不匹配的方法或路径"]
+    },
+    {
+      "mistake": "恰好 1024 字节也被拒绝",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "body_bytes > 1024",
+          "replace": "body_bytes >= 1024"
+        }
+      ],
+      "fails": ["允许恰好 1 KiB 的请求体并拒绝超限请求"]
+    },
+    {
+      "mistake": "新窗口的第一个请求仍超限",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "        self.used.store(0, Ordering::Relaxed);",
+          "replace": "        self.used.load(Ordering::Relaxed);"
+        }
+      ],
+      "fails": ["同一窗口用完预算时拒绝，新窗口恢复预算"]
+    },
+    {
+      "mistake": "请求一起涌来时，放行的次数超过了预算",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        let counted = self",
+            "            .used",
+            "            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {",
+            "                (used < self.limit).then(|| used + 1)",
+            "            });",
+            "        if counted.is_err() {"
+          ],
+          "replace": [
+            "        let used = self.used.load(Ordering::Relaxed);",
+            "        if used < self.limit {",
+            "            self.used.store(used + 1, Ordering::Relaxed);",
+            "        } else {"
+          ]
+        }
+      ],
+      "fails": ["多个请求同时到达时，放行总数恰好等于预算"]
+    },
+    {
+      "mistake": "前一个动作没结束，第二个动作却已经执行",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "let _permit = self",
+          "replace": "let _ = self"
+        }
+      ],
+      "fails": ["异步动作没有结束时一直占着名额，名额用完就不执行新动作"]
+    },
+    {
+      "mistake": "动作还在等上游，名额却已经还回去了",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        let _permit = self",
+            "            .permits",
+            "            .try_acquire()",
+            "            .map_err(|_| Decision::deny(\"concurrency_limited\", \"没有空闲执行名额\"))?;",
+            "        Ok(operation().await)"
+          ],
+          "replace": [
+            "        let running = {",
+            "            let _permit = self",
+            "                .permits",
+            "                .try_acquire()",
+            "                .map_err(|_| Decision::deny(\"concurrency_limited\", \"没有空闲执行名额\"))?;",
+            "            operation()",
+            "        };",
+            "        Ok(running.await)"
+          ]
+        }
+      ],
+      "fails": ["异步动作没有结束时一直占着名额，名额用完就不执行新动作"]
+    },
+    {
+      "mistake": "同一主机换了端口，来源检查仍通过",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "if allowed_origins.contains(&value)",
+          "replace": "if allowed_origins.iter().any(|origin| value.starts_with(origin))"
+        }
+      ],
+      "fails": ["允许白名单中的 Origin 和缺省 Origin，拒绝其他来源"]
+    },
+    {
+      "mistake": "验签明确失败，Webhook 却返回 Allow",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "if verify(signature, body) {",
+          "replace": "if verify(signature, body) || !signature.is_empty() {"
+        }
+      ],
+      "fails": ["把原始正文和签名交给验签器，仅在验签成功时允许"]
+    },
+    {
+      "shortcut": "先读计数判断，再用 fetch_add 加一，判断和增加之间能插进别的请求",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        let counted = self",
+            "            .used",
+            "            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {",
+            "                (used < self.limit).then(|| used + 1)",
+            "            });",
+            "        if counted.is_err() {"
+          ],
+          "replace": [
+            "        let full = self.used.load(Ordering::Relaxed) >= self.limit;",
+            "        if !full {",
+            "            self.used.fetch_add(1, Ordering::Relaxed);",
+            "        }",
+            "        if full {"
+          ]
+        }
+      ],
+      "fails": ["多个请求同时到达时，放行总数恰好等于预算"]
+    },
+    {
+      "shortcut": "动作完成后手动归还名额，中途被取消就再也不还",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        let _permit = self",
+            "            .permits",
+            "            .try_acquire()",
+            "            .map_err(|_| Decision::deny(\"concurrency_limited\", \"没有空闲执行名额\"))?;",
+            "        Ok(operation().await)"
+          ],
+          "replace": [
+            "        self.permits",
+            "            .try_acquire()",
+            "            .map_err(|_| Decision::deny(\"concurrency_limited\", \"没有空闲执行名额\"))?",
+            "            .forget();",
+            "        let result = operation().await;",
+            "        self.permits.add_permits(1);",
+            "        Ok(result)"
+          ]
+        }
+      ],
+      "fails": ["动作完成、出错或被取消后都归还名额"]
+    }
+  ]
+}

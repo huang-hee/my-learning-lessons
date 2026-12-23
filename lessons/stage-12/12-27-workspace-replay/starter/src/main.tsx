@@ -43,6 +43,14 @@ function Demo() {
         >
           交付 A 事件
         </button>
+        <button
+          onClick={() => {
+            setRefresh((value) => value + 1);
+            setMessage('已重新读取当前工作区的运行列表。');
+          }}
+        >
+          刷新列表
+        </button>
         {message && <p role="status">{message}</p>}
       </aside>
     </>

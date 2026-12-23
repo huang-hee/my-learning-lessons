@@ -1,0 +1,39 @@
+package main
+
+// Record 是一次模型调用的用量。
+type Record struct {
+	Model  string
+	Tokens int
+}
+
+// Stats 是全部调用的汇总。
+type Stats struct {
+	Count   int
+	Total   int
+	ByModel map[string]int
+}
+
+// parseRecord 把「模型=token 数」解析成一条记录。
+func parseRecord(text string) (Record, error) {
+	return Record{}, nil
+}
+
+// summarize 统计条数、总数和每个模型的 token 数。
+func summarize(records []Record) Stats {
+	return Stats{}
+}
+
+// topRecords 返回 token 最多的前 n 条，从多到少排列。
+func topRecords(records []Record, n int) []Record {
+	return nil
+}
+
+// renderReport 把汇总结果写成多行文字。
+func renderReport(stats Stats, top []Record) string {
+	return "还没有实现"
+}
+
+// run 把命令行参数变成报告。任何一个参数解析失败，都返回错误，不返回报告。
+func run(args []string, top int) (string, error) {
+	return renderReport(Stats{}, nil), nil
+}

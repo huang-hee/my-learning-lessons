@@ -20,4 +20,7 @@ fn main() {
     let finance = Policy::new("finance", "v1", 500);
     println!("两条规则相等：{}", travel == finance);
     println!("{travel:?}");
+
+    println!("第 3 幕：字段名做表头");
+    println!("{}", Policy::field_names().join(","));
 }

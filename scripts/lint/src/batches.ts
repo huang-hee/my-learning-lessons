@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { Overlay } from './overlays.ts';
 
 /**
  * 把要检查的文件分成若干批，每批交给一个独立的 ESLint 进程。
@@ -25,6 +26,8 @@ export interface Batch {
   targets: string[];
   /** 这一批应当检查到的文件，相对仓库根；用来发现漏检 */
   files: string[];
+  /** 其他正确写法要叠到参考答案上再查，targets 是叠加后的路径；见 overlays.ts */
+  overlays?: Overlay[];
 }
 
 const TSCONFIG = /(?:^|\/)tsconfig[^/]*\.json$/;

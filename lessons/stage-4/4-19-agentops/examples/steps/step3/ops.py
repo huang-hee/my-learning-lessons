@@ -1,0 +1,95 @@
+"""上线之后的几条规则：留哪些追踪、谁用新版、什么时候告警、能不能放行。"""
+
+# region imports
+import sys
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from metrics import Metrics
+from replay import Report
+from store import Task
+
+# endregion imports
+
+
+# region position
+def position(key: str) -> float:
+    """把一个字符串固定地放到 0 到 1 之间的某个位置。哪台机器、哪次启动，算出来都一样。"""
+    return 0
+
+
+# endregion position
+
+
+# region keep
+def keep(task: Task, rate: float) -> bool:
+    """这次任务的追踪留不留。出错和拒答的全留，其他的留下 rate 这么多。"""
+    return True
+
+
+# endregion keep
+
+
+# region pick-version
+def pick_version(user_id: str, experiment: str, percent: float) -> Literal["new", "old"]:
+    """灰度分流。experiment 不同，被选中的用户也不同。"""
+    return "old"
+
+
+# endregion pick-version
+
+
+# region rules
+@dataclass(frozen=True)
+class Rule:
+    signal: Literal["failure_rate", "refusal_rate", "cost_per_task"]
+    above: float  # 至少要高过这个数
+    times: float  # 还要高过平时的几倍
+    ceiling: float | None = None  # 高过这个数，不看平时也报
+    min_tasks: int = 20  # 样本不够时不下结论
+
+
+RULES = (
+    Rule("failure_rate", above=0.05, times=2, ceiling=0.5),
+    Rule("refusal_rate", above=0.05, times=2, ceiling=0.5),
+    Rule("cost_per_task", above=0, times=1.5),
+)
+# endregion rules
+
+
+# region alerts
+def check_alerts(recent: Metrics, usual: Metrics, rules: Sequence[Rule] = RULES) -> list[str]:
+    """返回触发了告警的信号。recent 是最近这个窗口，usual 是拿来对照的平时。"""
+    return []
+
+
+# endregion alerts
+
+
+# region gate
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    reasons: tuple[str, ...]  # 阻止的原因，放行时是空的
+
+
+def gate(report: Report, must_pass: Collection[str], token_limit: int) -> Decision:
+    """新版能不能上线。列出全部原因：和某道题有关的写明题号，通过的题变少时写「通过数」。"""
+    return Decision(True, ())
+
+
+# endregion gate
+
+
+# region main
+def main(argv: Sequence[str] | None = None) -> int:
+    """给 CI 用：放行时退出码 0，阻止时退出码 1。"""
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+# endregion main

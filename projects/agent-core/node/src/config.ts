@@ -35,7 +35,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     toolTimeoutMs: readMilliseconds(env, 'TOOL_TIMEOUT_MS', 10_000),
     corsOrigins: splitList(env.CORS_ORIGINS),
     llm: {
-      baseUrl: (env.LLM_BASE_URL || 'http://127.0.0.1:4010/v1').replace(/\/+$/, ''),
+      baseUrl: readBaseUrl(env, 'LLM_BASE_URL', 'http://127.0.0.1:4010/v1'),
       apiKey: env.LLM_API_KEY ?? '',
       model: env.LLM_MODEL || 'mock',
       timeoutMs: readMilliseconds(env, 'LLM_TIMEOUT_MS', 30_000),
@@ -72,9 +72,20 @@ function readInteger(
 ): number {
   const raw = env[name];
   if (raw === undefined || raw === '') return fallback;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < min || value > max) {
+  // Number() 还接受「+4020」「1e3」「 5 」这些写法，规格只允许数字
+  const value = /^[0-9]+$/.test(raw) ? Number(raw) : NaN;
+  if (Number.isNaN(value) || value < min || value > max) {
     throw new ConfigError(`${name} 必须是 ${min}～${max} 之间的整数，实际为「${raw}」`);
   }
   return value;
+}
+
+/** 地址写错时在启动时就报出来，不要等到第一个任务请求模型才失败。 */
+function readBaseUrl(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
+  const raw = env[name] || fallback;
+  const protocol = URL.parse(raw)?.protocol;
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    throw new ConfigError(`${name} 必须是 http 或 https 地址，实际为「${raw}」`);
+  }
+  return raw.replace(/\/+$/, '');
 }

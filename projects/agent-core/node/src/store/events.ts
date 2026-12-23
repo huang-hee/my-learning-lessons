@@ -58,10 +58,15 @@ export function insertEvent(
 }
 // endregion 写事件
 
-export function listEventsAfter(db: Database, runId: string, afterSeq: number): RunEvent[] {
+export function listEventsAfter(
+  db: Database,
+  runId: string,
+  afterSeq: number,
+  limit: number,
+): RunEvent[] {
   return db
-    .prepare('SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq')
-    .all(runId, afterSeq)
+    .prepare('SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?')
+    .all(runId, afterSeq, limit)
     .map(toEvent);
 }
 

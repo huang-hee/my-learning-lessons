@@ -1,0 +1,124 @@
+{
+  "cases": [
+    {
+      "title": "用互斥锁保护计数，动作参数写成 AsyncFnOnce",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": ["use std::sync::{", "    Arc,", "    atomic::{AtomicUsize, Ordering},", "};"],
+          "replace": "use std::sync::{Arc, Mutex};"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "used: Arc<AtomicUsize>",
+          "replace": "used: Arc<Mutex<usize>>"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "AtomicUsize::new(0)",
+          "replace": "Mutex::new(0)"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        let counted = self",
+            "            .used",
+            "            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {",
+            "                (used < self.limit).then(|| used + 1)",
+            "            });",
+            "        if counted.is_err() {"
+          ],
+          "replace": [
+            "        let mut used = self.used.lock().expect(\"计数锁\");",
+            "        if *used < self.limit {",
+            "            *used += 1;",
+            "        } else {"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "self.used.store(0, Ordering::Relaxed);",
+          "replace": "*self.used.lock().expect(\"计数锁\") = 0;"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "    pub async fn run<T, Fut>(&self, operation: impl FnOnce() -> Fut) -> Result<T, Decision>",
+            "    where",
+            "        Fut: Future<Output = T>,",
+            "    {"
+          ],
+          "replace": "    pub async fn run<T>(&self, operation: impl AsyncFnOnce() -> T) -> Result<T, Decision> {"
+        }
+      ]
+    },
+    {
+      "title": "计数先加一再判断，并发名额用自己写的守卫对象归还",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        let counted = self",
+            "            .used",
+            "            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {",
+            "                (used < self.limit).then(|| used + 1)",
+            "            });",
+            "        if counted.is_err() {"
+          ],
+          "replace": [
+            "        let used = self.used.fetch_add(1, Ordering::Relaxed);",
+            "        if used >= self.limit {",
+            "            self.used.fetch_sub(1, Ordering::Relaxed);"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "use tokio::sync::Semaphore;\n\n",
+          "replace": ""
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    permits: Semaphore,",
+          "replace": "    free: AtomicUsize,"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "            permits: Semaphore::new(limit),",
+          "replace": "            free: AtomicUsize::new(limit),"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "pub struct ConcurrencyLimiter {",
+          "replace": [
+            "struct Slot<'a>(&'a AtomicUsize);",
+            "",
+            "impl Drop for Slot<'_> {",
+            "    fn drop(&mut self) {",
+            "        self.0.fetch_add(1, Ordering::AcqRel);",
+            "    }",
+            "}",
+            "",
+            "pub struct ConcurrencyLimiter {"
+          ]
+        },
+        {
+          "file": "src/lib.rs",
+          "find": [
+            "        let _permit = self",
+            "            .permits",
+            "            .try_acquire()",
+            "            .map_err(|_| Decision::deny(\"concurrency_limited\", \"没有空闲执行名额\"))?;",
+            "        Ok(operation().await)"
+          ],
+          "replace": [
+            "        self.free",
+            "            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| free.checked_sub(1))",
+            "            .map_err(|_| Decision::deny(\"concurrency_limited\", \"没有空闲执行名额\"))?;",
+            "        let _slot = Slot(&self.free);",
+            "        Ok(operation().await)"
+          ]
+        }
+      ]
+    }
+  ]
+}

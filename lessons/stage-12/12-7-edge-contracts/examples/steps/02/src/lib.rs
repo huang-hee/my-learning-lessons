@@ -33,10 +33,16 @@ pub fn handle_policy_result(
     response: PolicyResponse,
 ) -> Result<&'static str, EdgeError> {
     match response {
+        // 已经拿到的拒绝，来得再晚也要执行
+        PolicyResponse::Denied(_) => Err(EdgeError::PolicyDenied),
         PolicyResponse::Allowed(elapsed) if elapsed < config.timeout => Ok("policy_checked"),
-        PolicyResponse::Denied(elapsed) if elapsed < config.timeout => Err(EdgeError::PolicyDenied),
-        _ if config.fail_open => Ok("policy_degraded"),
-        _ => Err(EdgeError::PolicyUnavailable),
+        // 到这里只剩没有答复，或允许来得太晚
+        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable if config.fail_open => {
+            Ok("policy_degraded")
+        }
+        PolicyResponse::Allowed(_) | PolicyResponse::Unavailable => {
+            Err(EdgeError::PolicyUnavailable)
+        }
     }
 }
 // #endregion 策略结果

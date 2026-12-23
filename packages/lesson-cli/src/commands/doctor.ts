@@ -33,11 +33,18 @@ function servicesUsedBy(ctx: CliContext): Map<Service, string[]> {
   return usedBy;
 }
 
+function warningLines(ctx: CliContext, detection: ServiceDetection): string[] {
+  return (detection.warning ?? '')
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => ctx.out.paint('warning', `    ${line}`));
+}
+
 /** 单节课：缺服务算失败，并给出完整的解决办法 */
-function formatLessonServices(detections: readonly ServiceDetection[]): string[] {
+function formatLessonServices(ctx: CliContext, detections: readonly ServiceDetection[]): string[] {
   return detections.flatMap((detection) =>
     detection.ok
-      ? [`  ✓ ${describeDetection(detection)}`]
+      ? [`  ✓ ${describeDetection(detection)}`, ...warningLines(ctx, detection)]
       : [
           `  ✗ ${SPECS[detection.kind].label}：还没有可用的`,
           ...(detection.message ?? '').split('\n').map((line) => `    ${line}`.trimEnd()),
@@ -79,7 +86,7 @@ export async function doctor(ctx: CliContext, input: string | undefined): Promis
     }
     for (const line of notes) out.log(line);
     const services = await detectServices(ctx, location.meta.services ?? []);
-    for (const line of formatLessonServices(services)) out.log(line);
+    for (const line of formatLessonServices(ctx, services)) out.log(line);
 
     const ok =
       checks.every((check) => check.ok) &&
@@ -131,9 +138,17 @@ export async function doctor(ctx: CliContext, input: string | undefined): Promis
     const users = lessons.length === 0 ? '还没有课程用到' : `${lessons.join('、')} 要用`;
     if (detection.ok) {
       out.log(`  ✓ ${describeDetection(detection)}（${users}）`);
+      for (const line of warningLines(ctx, detection)) out.log(line);
       continue;
     }
     const label = SPECS[detection.kind].label;
+    if (detection.sharedMemory !== undefined) {
+      out.log(out.paint('warning', `  - ${label}：装了，但现在起不来（${users}）`));
+      for (const line of detection.sharedMemory.split('\n')) {
+        out.log(out.paint('warning', `    ${line}`));
+      }
+      continue;
+    }
     const when =
       lessons.length === 0
         ? users

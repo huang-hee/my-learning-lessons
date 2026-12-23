@@ -12,7 +12,7 @@ def show_bytes() -> None:
     print("第 ① 幕　字节怎样成为文本")
     print("有 UTF-8 BOM：", (SAMPLES / "with-bom.csv").read_bytes().startswith(BOM_UTF8))
     raw = b"A\xffB"
-    for mode in ("strict", "replace", "ignore"):
+    for mode in ("strict", "replace", "backslashreplace", "ignore"):
         try:
             print(mode, repr(raw.decode("utf-8", errors=mode)))
         except UnicodeDecodeError:

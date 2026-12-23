@@ -6,10 +6,11 @@ from threading import Lock
 from typing import Protocol
 
 import pytest
-from conftest import Target
+from conftest import Target, as_state, tracing_switched_on
+from langgraph.config import get_config
 from langgraph.errors import GraphRecursionError
 from langgraph.graph.state import CompiledStateGraph
-from langsmith import tracing_context
+from langsmith import tracing_context, utils
 from lesson_kit import assert_equal, call_within, explain
 
 type Model = Callable[[str, str | None], object]
@@ -152,24 +153,58 @@ def check_failure(target: Target, run: Runner) -> None:
     )
 
 
-def test_manual_lookup(target: Target) -> None:
-    """手写循环把查到的内容送回模型，再返回模型的答案。"""
-    check_lookup(target, target.manual.run_manual)
+def check_answers(target: Target, run: Runner) -> None:
+    check_lookup(target, run)
+    check_answer(target, run)
 
 
-def test_manual_answer(target: Target) -> None:
-    """手写循环收到直接回答时，不执行查询也不再问模型。"""
-    check_answer(target, target.manual.run_manual)
+def check_stops(target: Target, run: Runner) -> None:
+    check_budget(target, run)
+    check_failure(target, run)
 
 
-def test_manual_budget(target: Target) -> None:
-    """手写循环在每次问模型之前检查轮数，耗尽时报告预算终态。"""
-    check_budget(target, target.manual.run_manual)
+def manual(target: Target) -> Runner:
+    def run(request: str, model: Model, lookup: Tool, *, max_rounds: int) -> dict[str, object]:
+        result = target.manual.run_manual(request, model, lookup, max_rounds=max_rounds)
+        return as_state(result, "run_manual")
+
+    return run
 
 
-def test_manual_failure(target: Target) -> None:
-    """手写循环遇到查询工具失败时保留错误并停止。"""
-    check_failure(target, target.manual.run_manual)
+def test_manual_answers(target: Target) -> None:
+    """手写循环把查到的内容送回模型再回答，模型直接回答时不查询。"""
+    check_answers(target, manual(target))
+
+
+def test_manual_stops(target: Target) -> None:
+    """手写循环在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。"""
+    check_stops(target, manual(target))
+
+
+class Rounds:
+    """记下每次问模型发生在图的哪一次节点执行里。"""
+
+    def __init__(self, model: Model) -> None:
+        self.model, self.places = model, list[str]()
+
+    def __call__(self, request: str, observation: str | None) -> object:
+        try:
+            place = get_config()["configurable"].get("checkpoint_ns")
+        except RuntimeError:  # 在节点另开的线程里，看不出是哪一次
+            place = None
+        if place:
+            self.places.append(place)
+        return self.model(request, observation)
+
+    def check(self) -> None:
+        if len(set(self.places)) < len(self.places):
+            pytest.fail(
+                explain(
+                    "一个节点执行一次，只问一次模型。要不要再问，由图上的边决定",
+                    expected=f"{len(self.places)} 次提问，分在 {len(self.places)} 次节点执行里",
+                    actual=f"只有 {len(set(self.places))} 次节点执行，循环写在了节点里面",
+                )
+            )
 
 
 def check_graph_entry(
@@ -228,7 +263,7 @@ def check_graph_entry(
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(CompiledStateGraph, "stream", observe_stream(stream))
         patch.setattr(CompiledStateGraph, "astream", observe_astream(astream))
-        result = run(request, graph_model, graph_tool, max_rounds=max_rounds)
+        result = as_state(run(request, graph_model, graph_tool, max_rounds=max_rounds), "run_graph")
 
     assert_equal(
         "请让 run_graph 运行编译后的图来调度模型和工具，下面的调用发生在图运行之外",
@@ -242,7 +277,8 @@ def check_graph(target: Target, check: Callable[[Target, Runner], None]) -> None
     def run_compiled(
         request: str, model: Model, lookup: Tool, *, max_rounds: int
     ) -> dict[str, object]:
-        graph = target.workflow.build_graph(model, lookup)
+        rounds = Rounds(model)
+        graph = target.workflow.build_graph(rounds, lookup)
         assert_equal(
             "交付的流程可通过 LangGraph 运行",
             expected=True,
@@ -253,14 +289,18 @@ def check_graph(target: Target, check: Callable[[Target, Runner], None]) -> None
             {"recursion_limit": 10 * max_rounds + 10},
             version="v2",
         ).value
+        rounds.check()
         return result
 
     def run_entry(
         request: str, model: Model, lookup: Tool, *, max_rounds: int
     ) -> dict[str, object]:
-        return check_graph_entry(
-            target.workflow.run_graph, request, model, lookup, max_rounds=max_rounds
+        rounds = Rounds(model)
+        result = check_graph_entry(
+            target.workflow.run_graph, request, rounds, lookup, max_rounds=max_rounds
         )
+        rounds.check()
+        return result
 
     with tracing_context(enabled=False, parent=False):
         try:
@@ -276,21 +316,26 @@ def check_graph(target: Target, check: Callable[[Target, Runner], None]) -> None
             ) from None
 
 
-def test_graph_lookup(target: Target) -> None:
-    """框架流程把查到的内容送回模型，再返回模型的答案。"""
-    check_graph(target, check_lookup)
+def check_private(target: Target) -> None:
+    """终端里开着上报时运行一次。"""
+    seen: list[bool] = []
+
+    def model(request: str, observation: str | None) -> object:
+        seen.append(bool(utils.tracing_is_enabled()))
+        return target.support.Answer("好")
+
+    with tracing_switched_on():
+        target.workflow.run_graph("问题", model, str, max_rounds=1)
+    note = "终端里设了 LANGSMITH_TRACING=true，run_graph 也不能上报"
+    assert_equal(note, expected=[False], actual=seen)
 
 
-def test_graph_answer(target: Target) -> None:
-    """框架流程收到直接回答时，不执行查询也不再问模型。"""
-    check_graph(target, check_answer)
+def test_graph_answers(target: Target) -> None:
+    """框架流程由图上的边决定要不要再问模型，查到的内容送回模型再回答，运行时不上报。"""
+    check_graph(target, check_answers)
+    check_private(target)
 
 
-def test_graph_budget(target: Target) -> None:
-    """框架流程在每次问模型之前检查轮数，耗尽时报告预算终态。"""
-    check_graph(target, check_budget)
-
-
-def test_graph_failure(target: Target) -> None:
-    """编译后的框架流程遇到查询工具失败时保留错误并停止。"""
-    check_graph(target, check_failure)
+def test_graph_stops(target: Target) -> None:
+    """框架流程在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。"""
+    check_graph(target, check_stops)

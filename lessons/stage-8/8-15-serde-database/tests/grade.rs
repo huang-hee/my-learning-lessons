@@ -1,13 +1,23 @@
-use std::{fmt::Debug, path::Path};
+use std::{error::Error, fmt::Debug, marker::PhantomData, path::Path, time::Duration};
 
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use session_store::{PolicyCheck, ReviewEntry, SessionStore, decode_check, encode_check};
+use session_store::{
+    PolicyCheck, ReviewEntry, SessionStore, StoreError, Verdict, decode_check, encode_check,
+};
 use sqlx::{Connection, SqliteConnection, migrate::Migrator, sqlite::SqliteConnectOptions};
 
-fn require<T, E: Debug>(result: Result<T, E>, action: &str) -> T {
+fn require<T, E: Error + 'static>(result: Result<T, E>, action: &str) -> T {
     match result {
         Ok(value) => value,
-        Err(error) => panic!("{action}没有成功\n期望：操作成功\n实际：返回错误 {error:?}"),
+        Err(error) => {
+            // Debug 看得到是哪一种错误，最底层的文字说明原因，两样都给出来。
+            let mut cause: &dyn Error = &error;
+            while let Some(source) = cause.source() {
+                cause = source;
+            }
+            panic!("{action}没有成功\n期望：操作成功\n实际：返回错误 {error:?}，原因是 {cause}")
+        }
     }
 }
 
@@ -31,7 +41,22 @@ fn review(
             document: document.into(),
             version: version.into(),
             nightly_limit,
+            verdict: Verdict::Pending,
         },
+    }
+}
+
+/// 错误种类不对时，说明期望哪一种。
+fn expect_error<T: Debug>(
+    result: Result<T, StoreError>,
+    accepts: impl Fn(&StoreError) -> bool,
+    expected: &str,
+    reason: &str,
+) {
+    match result {
+        Err(error) if accepts(&error) => {}
+        Err(error) => panic!("{reason}\n期望：返回 Err({expected})\n实际：返回 Err({error:?})"),
+        Ok(value) => panic!("{reason}\n期望：返回 Err({expected})\n实际：返回 Ok({value:?})"),
     }
 }
 
@@ -47,37 +72,159 @@ async fn connect_existing(path: &Path) -> SqliteConnection {
     )
 }
 
+/// 直接把学习者的类型交给 serde_json。类型实现了 Serialize 和 Deserialize 时，编译器选用这里的方法，
+/// 否则退到下面 trait 里的同名方法。这样漏写时得到的是说明，不是判题文件的编译错误。
+struct Direct<T>(PhantomData<T>);
+
+impl<T: Serialize + DeserializeOwned> Direct<T> {
+    fn write(&self, value: &T) -> Option<serde_json::Result<String>> {
+        Some(serde_json::to_string(value))
+    }
+
+    fn read(&self, json: &str) -> Option<serde_json::Result<T>> {
+        Some(serde_json::from_str(json))
+    }
+}
+
+trait Unsupported<T> {
+    fn write(&self, _value: &T) -> Option<serde_json::Result<String>> {
+        None
+    }
+
+    fn read(&self, _json: &str) -> Option<serde_json::Result<T>> {
+        None
+    }
+}
+
+impl<T> Unsupported<T> for Direct<T> {}
+
+fn supported<T>(result: Option<serde_json::Result<T>>, name: &str, action: &str) -> T {
+    let Some(result) = result else {
+        panic!(
+            "{name} 不能直接交给 serde_json\n期望：{name} 实现了 Serialize 和 Deserialize，用 derive 生成或者自己写都可以\n实际：至少有一个没有实现"
+        );
+    };
+    require(result, action)
+}
+
 #[test]
 fn round_trip_json() {
-    for entry in [
-        review(1, "travel", "expense-policy", "v2", 650),
-        review(2, "财务", "审计 \"规则\"\n附件", "v3", 720),
+    for (entry, verdict, expected) in [
+        (
+            review(1, "travel", "expense-policy", "v2", 650),
+            Verdict::OverLimit { exceeded: 100 },
+            json!({ "status": "over_limit", "exceeded": 100 }),
+        ),
+        (
+            review(2, "财务", "审计 \"规则\"\n附件", "v3", 720),
+            Verdict::WithinLimit,
+            json!({ "status": "within_limit" }),
+        ),
+        (
+            review(3, "travel", "expense-policy", "v1", 500),
+            Verdict::Pending,
+            json!({ "status": "pending" }),
+        ),
     ] {
-        let check = entry.check;
-        let payload = require(encode_check(&check), "把核对结果转换为 JSON");
-        let actual: Value = require(serde_json::from_str(&payload), "解析编码产生的 JSON");
+        let direct = Direct::<Verdict>(PhantomData);
+        let written = supported(
+            direct.write(&verdict),
+            "Verdict",
+            "用 serde_json::to_string 写出结论",
+        );
         expect(
-            actual,
-            json!({
-                "library": check.library,
-                "document": check.document,
-                "version": check.version,
-                "nightly_limit": check.nightly_limit
-            }),
-            "JSON 没有保留四个核对字段及其类型",
+            require(serde_json::from_str::<Value>(&written), "解析写出的结论"),
+            expected.clone(),
+            "直接用 serde_json::to_string 写出的结论不对",
+        );
+        expect(
+            supported(
+                direct.read(&written),
+                "Verdict",
+                "用 serde_json::from_str 读回结论",
+            ),
+            verdict.clone(),
+            "直接用 serde_json 往返后结论变了",
+        );
+
+        let check = PolicyCheck {
+            verdict,
+            ..entry.check
+        };
+        let expected = json!({
+            "library": check.library,
+            "document": check.document,
+            "version": check.version,
+            "nightly_limit": check.nightly_limit,
+            "verdict": expected
+        });
+        let payload = require(encode_check(&check), "把核对结果转换为 JSON");
+        expect(
+            require(
+                serde_json::from_str::<Value>(&payload),
+                "解析编码产生的 JSON",
+            ),
+            expected.clone(),
+            "JSON 的字段、类型或结论的写法不对",
         );
         expect(
             require(decode_check(&payload), "还原核对结果"),
-            check,
+            check.clone(),
             "JSON 往返后数据变了",
+        );
+        let direct = Direct::<PolicyCheck>(PhantomData);
+        let written = supported(
+            direct.write(&check),
+            "PolicyCheck",
+            "用 serde_json::to_string 写出核对结果",
+        );
+        expect(
+            require(serde_json::from_str::<Value>(&written), "解析写出的 JSON"),
+            expected,
+            "直接用 serde_json::to_string 写出的核对结果不对",
+        );
+        expect(
+            supported(
+                direct.read(&written),
+                "PolicyCheck",
+                "用 serde_json::from_str 读回核对结果",
+            ),
+            check,
+            "直接用 serde_json 往返后核对结果变了",
         );
     }
 
-    let external = r#"{"version":"v4","nightly_limit":801,"document":"住宿","library":"travel"}"#;
+    let external = r#"{"verdict":{"exceeded":20,"status":"over_limit"},"version":"v4","nightly_limit":801,"document":"住宿","library":"travel"}"#;
     expect(
         require(decode_check(external), "解析外部传入的 JSON"),
-        review(9, "travel", "住宿", "v4", 801).check,
+        PolicyCheck {
+            verdict: Verdict::OverLimit { exceeded: 20 },
+            ..review(9, "travel", "住宿", "v4", 801).check
+        },
         "解码依赖了 JSON 字段顺序或先前的编码结果",
+    );
+}
+
+#[test]
+fn read_other_versions() {
+    let old =
+        r#"{"library":"travel","document":"expense-policy","version":"v1","nightly_limit":500}"#;
+    expect(
+        require(decode_check(old), "读取没有 verdict 字段的旧记录"),
+        review(1, "travel", "expense-policy", "v1", 500).check,
+        "旧记录没有写结论，读回来应当是待核对",
+    );
+    let newer = r#"{"library":"travel","document":"expense-policy","version":"v3","nightly_limit":700,"verdict":{"status":"within_limit","reviewer":"li"},"currency":"CNY"}"#;
+    expect(
+        require(
+            decode_check(newer),
+            "读取新版程序写入、多了 currency 和 reviewer 的记录",
+        ),
+        PolicyCheck {
+            verdict: Verdict::WithinLimit,
+            ..review(1, "travel", "expense-policy", "v3", 700).check
+        },
+        "多出来的字段影响了认识的字段",
     );
 }
 
@@ -102,6 +249,8 @@ fn reject_bad_json() {
         "{",
         r#"{"library":"travel","document":"expense-policy","version":"v2","nightly_limit":"650"}"#,
         r#"{"library":"travel","document":"expense-policy","version":"v2","nightly_limit":-1}"#,
+        r#"{"library":"travel","document":"expense-policy","version":"v2","nightly_limit":650,"verdict":{"status":"approved"}}"#,
+        r#"{"library":"travel","document":"expense-policy","version":"v2","nightly_limit":650,"verdict":{"status":"over_limit"}}"#,
     ] {
         if let Ok(check) = decode_check(payload) {
             panic!("解码时接受了无效输入 {payload}\n期望：返回 Err\n实际：得到了 {check:?}");
@@ -203,7 +352,7 @@ fn keep_checks_on_reopen() {
             )
             .execute(&mut conn)
             .await,
-            "给持久化的数据添加降序索引",
+            "给 session_checks 表加索引（第 2 版迁移要先建好这张表）",
         );
         require(conn.close().await, "关闭添加索引的连接");
 
@@ -231,9 +380,12 @@ fn keep_checks_on_reopen() {
             "准备一条包含损坏 JSON 的核对记录",
         );
         require(conn.close().await, "关闭插入测试数据的连接");
-        if let Ok(entries) = store.checks("reopen").await {
-            panic!("读取会话时没有报告损坏的核对记录\n期望：返回 Err\n实际：返回了 {entries:?}");
-        }
+        expect_error(
+            store.checks("reopen").await,
+            |error| matches!(error, StoreError::Corrupt { seq: 10, .. }),
+            "Corrupt { seq: 10, .. }",
+            "序号 10 的内容损坏了，错误要说明是哪一条",
+        );
         store.close().await;
     });
 }
@@ -287,8 +439,12 @@ fn reject_orphan_checks() {
             store.append("valid", std::slice::from_ref(&check)).await,
             "写入合法会话",
         );
-        let result = store.append("missing", &[check]).await;
-        expect(result.is_err(), true, "无会话可挂靠的记录被接受了");
+        expect_error(
+            store.append("missing", &[check]).await,
+            |error| matches!(error, StoreError::SessionNotFound),
+            "SessionNotFound",
+            "会话 missing 不存在，调用者要能认出这个原因",
+        );
         let mut conn = connect_existing(&path).await;
         let count = require(
             sqlx::query_scalar::<_, i64>(
@@ -325,8 +481,12 @@ fn rollback_whole_batch() {
         );
         let fresh = review(8, "finance", "expense-policy", "v1", 480);
         let duplicate = review(2, "travel", "expense-policy", "v2", 650);
-        let result = store.append("batch", &[fresh.clone(), duplicate]).await;
-        expect(result.is_err(), true, "有重复序号的批次没有返回错误");
+        expect_error(
+            store.append("batch", &[fresh.clone(), duplicate]).await,
+            |error| matches!(error, StoreError::DuplicateSeq(2)),
+            "DuplicateSeq(2)",
+            "这一批的第二条用了已有的序号 2，调用者要知道是哪个序号冲突",
+        );
         expect(
             require(reader.checks("batch").await, "另一连接读取回滚后的记录"),
             vec![original.clone()],
@@ -342,7 +502,136 @@ fn rollback_whole_batch() {
             "去掉冲突项后重试仍没有写出完整记录",
         );
         reader.close().await;
+
+        // 中间一条由数据库拒绝，写入前查重发现不了。
+        // 触发器的文字里故意带上 UNIQUE 和 FOREIGN KEY：错误的种类要问数据库，不能从文字里猜。
+        // grade_saved 留下每次真正提交过的插入：先提交再删掉的做法会露出痕迹。
+        let mut conn = connect_existing(&path).await;
+        for trigger in [
+            "CREATE TABLE grade_saved (seq INTEGER NOT NULL)",
+            "CREATE TRIGGER grade_trace AFTER INSERT ON session_checks
+             BEGIN INSERT INTO grade_saved (seq) VALUES (NEW.seq); END",
+            "CREATE TRIGGER grade_reject BEFORE INSERT ON session_checks
+             WHEN NEW.seq = 77 BEGIN SELECT RAISE(ABORT, 'UNIQUE FOREIGN KEY'); END",
+        ] {
+            require(
+                sqlx::query(trigger).execute(&mut conn).await,
+                "准备拒绝序号 77 的触发器",
+            );
+        }
+        let batch = [20, 77, 21].map(|seq| review(seq, "travel", "expense-policy", "v2", 650));
+        expect_error(
+            store.append("batch", &batch).await,
+            |error| matches!(error, StoreError::Database(_)),
+            "Database(..)",
+            "写入序号 20、77、21，触发器拒绝了 77，这既不是会话不存在也不是序号冲突，不能从错误的文字里猜种类",
+        );
+        let left = require(
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM session_checks WHERE seq >= 20")
+                .fetch_all(&mut conn)
+                .await,
+            "查询失败的批次留下了什么",
+        );
+        expect(
+            left,
+            Vec::new(),
+            "写入序号 20、77、21，数据库拒绝了 77，前面写进去的没有一起撤销",
+        );
+        let saved = require(
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM grade_saved")
+                .fetch_all(&mut conn)
+                .await,
+            "查询提交过的插入",
+        );
+        expect(
+            saved,
+            Vec::new(),
+            "失败的批次里有记录提交过又被删掉，这段时间别的连接能读到它，进程此时退出它就留下了",
+        );
+        require(conn.close().await, "关闭检查批次的连接");
         store.close().await;
+    });
+}
+
+#[test]
+fn assign_next_seq() {
+    runtime().block_on(async {
+        let temp = require(tempfile::tempdir(), "创建测试目录");
+        let path = temp.path().join("next.db");
+        let store = open(&path).await;
+        for id in ["queue", "other"] {
+            require(store.create_session(id, "分配序号").await, "新建会话");
+        }
+        let entry = review(1, "travel", "expense-policy", "v1", 500);
+        for seq in [1, 2] {
+            expect(
+                require(store.append_next("queue", &entry.check).await, "追加记录"),
+                seq,
+                "序号应当从 1 开始，每次加一",
+            );
+        }
+        expect(
+            require(store.append_next("other", &entry.check).await, "追加记录"),
+            1,
+            "两个会话各自编号，互不影响",
+        );
+        expect_error(
+            store.append_next("missing", &entry.check).await,
+            |error| matches!(error, StoreError::SessionNotFound),
+            "SessionNotFound",
+            "会话 missing 不存在，调用者要能认出这个原因",
+        );
+
+        // 另一个进程已经拿着写锁，还没提交。这时开始追加，要等它提交，再从新的末尾接着编。
+        let mut other = connect_existing(&path).await;
+        let payload = require(encode_check(&entry.check), "准备另一条连接写入的内容");
+        for taken in [3, 5, 7] {
+            let mut tx = require(other.begin_with("BEGIN IMMEDIATE").await, "取得写锁");
+            let (result, held) = tokio::join!(store.append_next("queue", &entry.check), async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                sqlx::query(
+                    "INSERT INTO session_checks (session_id, seq, payload) VALUES ('queue', ?, ?)",
+                )
+                .bind(taken)
+                .bind(&payload)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await
+            });
+            require(held, "另一条连接写入并提交");
+            match result {
+                Ok(seq) => expect(
+                    seq,
+                    taken + 1,
+                    &format!("另一条连接先写入了序号 {taken}，这次应当接在它后面"),
+                ),
+                Err(error) => panic!(
+                    "另一条连接拿着写锁 250 毫秒，这期间开始的追加失败了\n期望：等它提交，再分到序号 {}\n实际：返回 Err({error:?})",
+                    taken + 1
+                ),
+            }
+        }
+        require(other.close().await, "关闭另一条连接");
+
+        // 两个连接池各追加 6 条，一条不少，序号不重复。
+        let second = open(&path).await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for store in [store, second].map(std::sync::Arc::new) {
+            for _ in 0..6 {
+                let (store, check) = (store.clone(), entry.check.clone());
+                tasks.spawn(async move { store.append_next("queue", &check).await });
+            }
+        }
+        let mut seqs = Vec::new();
+        for result in tasks.join_all().await {
+            seqs.push(require(result, "两个连接池同时追加"));
+        }
+        seqs.sort_unstable();
+        expect(
+            seqs,
+            (9..=20).collect(),
+            "两个连接池各追加 6 条，序号应当连续且不重复",
+        );
     });
 }
 

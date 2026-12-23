@@ -5,7 +5,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -14,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
 import { describe, expect, it } from 'vitest';
 import { startPostgres } from '../src/services/index.ts';
+import { reclaimLeftovers } from '../src/services/leftovers.ts';
 import { describeLocateMiss, locate, commonDirsFor } from '../src/services/locate.ts';
 import { formatUnavailable, POSTGRES, REDIS } from '../src/services/shared.ts';
 import {
@@ -173,10 +173,10 @@ describe.skipIf(localPostgres === undefined)(`命令行入口 cli.ts${NO_POSTGRE
         (caught: unknown) => caught as Error,
       );
       expect(error?.message).toContain('服务已经结束');
-      // 看护进程被单独 kill -9 时来不及收尾（README 写了这个后果）：这里替它停掉 PostgreSQL、删掉目录
-      process.kill(postmaster, 'SIGINT');
-      await until(() => !isAlive(postmaster), 'PostgreSQL 退出');
-      rmSync(join(dir, '..'), { recursive: true, force: true });
+      // 看护进程被单独 kill -9 时来不及收尾，由下一次启动收回
+      await reclaimLeftovers();
+      expect(isAlive(postmaster)).toBe(false);
+      expect(existsSync(dir)).toBe(false);
     },
     120_000,
   );

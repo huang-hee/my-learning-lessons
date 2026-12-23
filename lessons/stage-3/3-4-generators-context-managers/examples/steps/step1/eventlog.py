@@ -24,18 +24,18 @@ def read_events(
 
     行号从 1 开始，空行也算一行。
     """
-    with open(path, encoding="utf-8") as file:
-        for number, line in enumerate(file, start=1):
-            if not line.strip():
+    with open(path, "rb") as file:  # 按字节读：某一行的字节坏了，不影响别的行
+        for number, raw in enumerate(file, start=1):
+            if not raw.strip():
                 continue
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
+                event = json.loads(raw.decode("utf-8"))
+            except ValueError:  # JSON 写错、字节不是 UTF-8 都是它的子类
                 event = None
             if isinstance(event, dict):
                 yield event
             else:
-                on_bad_line(number, line.rstrip("\n"))
+                on_bad_line(number, raw.decode("utf-8", errors="replace").rstrip("\r\n"))
 
 
 # endregion read-events

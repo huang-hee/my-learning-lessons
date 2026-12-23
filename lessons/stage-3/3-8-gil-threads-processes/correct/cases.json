@@ -1,0 +1,207 @@
+{
+  "cases": [
+    {
+      "title": "收结果时先看 exception()，不用 try",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": [
+            "    results: list[BatchResult[T, R]] = []",
+            "    for index, (item, future) in enumerate(zip(items, futures, strict=True)):",
+            "        try:",
+            "            results.append(BatchResult(index, item, value=future.result()))",
+            "        except BrokenExecutor:",
+            "            raise  # 工作进程没了，整个池都不能再用，不是这一项的错",
+            "        except Exception as error:",
+            "            results.append(BatchResult(index, item, error=error))",
+            "    return results"
+          ],
+          "replace": [
+            "    results = []",
+            "    for index, (item, future) in enumerate(zip(items, futures, strict=True)):",
+            "        error = future.exception()",
+            "        if isinstance(error, BrokenExecutor):",
+            "            raise error",
+            "        if error is None:",
+            "            results.append(BatchResult(index, item, value=future.result()))",
+            "        else:",
+            "            results.append(BatchResult(index, item, error=error))",
+            "    return results"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "用 as_completed 先完成先处理，按位置放回去",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": [
+            "def _collect[T, R](",
+            "    pool: Executor, items: Sequence[T], work: Callable[[T], R]",
+            ") -> list[BatchResult[T, R]]:",
+            "    futures = [pool.submit(work, item) for item in items]",
+            "    results: list[BatchResult[T, R]] = []",
+            "    for index, (item, future) in enumerate(zip(items, futures, strict=True)):",
+            "        try:",
+            "            results.append(BatchResult(index, item, value=future.result()))",
+            "        except BrokenExecutor:",
+            "            raise  # 工作进程没了，整个池都不能再用，不是这一项的错",
+            "        except Exception as error:",
+            "            results.append(BatchResult(index, item, error=error))",
+            "    return results"
+          ],
+          "replace": [
+            "def _collect(pool, items, work):",
+            "    from concurrent.futures import as_completed",
+            "",
+            "    index_of = {pool.submit(work, item): index for index, item in enumerate(items)}",
+            "    slots = [None] * len(items)",
+            "    for future in as_completed(index_of):",
+            "        index = index_of[future]",
+            "        try:",
+            "            slots[index] = BatchResult(index, items[index], value=future.result())",
+            "        except BrokenExecutor:",
+            "            raise",
+            "        except Exception as error:",
+            "            slots[index] = BatchResult(index, items[index], error=error)",
+            "    return slots"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "在工作函数外包一层，把异常变成值，再用 map 收",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": [
+            "def _collect[T, R](",
+            "    pool: Executor, items: Sequence[T], work: Callable[[T], R]",
+            ") -> list[BatchResult[T, R]]:",
+            "    futures = [pool.submit(work, item) for item in items]",
+            "    results: list[BatchResult[T, R]] = []",
+            "    for index, (item, future) in enumerate(zip(items, futures, strict=True)):",
+            "        try:",
+            "            results.append(BatchResult(index, item, value=future.result()))",
+            "        except BrokenExecutor:",
+            "            raise  # 工作进程没了，整个池都不能再用，不是这一项的错",
+            "        except Exception as error:",
+            "            results.append(BatchResult(index, item, error=error))",
+            "    return results"
+          ],
+          "replace": [
+            "def _attempt(work, item):",
+            "    try:",
+            "        return work(item), None",
+            "    except Exception as error:",
+            "        return None, error",
+            "",
+            "",
+            "def _collect(pool, items, work):",
+            "    from functools import partial",
+            "",
+            "    outcomes = pool.map(partial(_attempt, work), items)",
+            "    return [",
+            "        BatchResult(index, item, value=value, error=error)",
+            "        for index, (item, (value, error)) in enumerate(zip(items, outcomes, strict=True))",
+            "    ]"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "进程池和锁都不用 with，先 wait 再收，崩溃时换成自己的说明再抛",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": "    results: list",
+          "replace": [
+            "    from concurrent.futures import wait",
+            "",
+            "    wait(futures)",
+            "    results: list"
+          ]
+        },
+        {
+          "file": "batch.py",
+          "find": [
+            "    with ProcessPoolExecutor(max_workers=max_workers, mp_context=get_context(\"spawn\")) as pool:",
+            "        return _collect(pool, items, work)"
+          ],
+          "replace": [
+            "    pool = ProcessPoolExecutor(max_workers, get_context(\"spawn\"))",
+            "    try:",
+            "        return _collect(pool, items, work)",
+            "    finally:",
+            "        pool.shutdown(cancel_futures=True)"
+          ]
+        },
+        {
+          "file": "batch.py",
+          "find": "            raise  # 工作进程没了，整个池都不能再用，不是这一项的错",
+          "replace": "            raise BrokenProcessPool(f'第 {index} 项起没有结果') from None"
+        },
+        {
+          "file": "batch.py",
+          "find": "from threading import Lock",
+          "replace": [
+            "from threading import Lock",
+            "",
+            "from concurrent.futures.process import BrokenProcessPool"
+          ]
+        },
+        {
+          "file": "batch.py",
+          "find": "        self._lock = lock if lock is not None else Lock()",
+          "replace": "        self._lock = Lock() if lock is None else lock"
+        },
+        {
+          "file": "batch.py",
+          "find": ["        with self._lock:", "            self._total += amount"],
+          "replace": [
+            "        self._lock.__enter__()",
+            "        try:",
+            "            previous = self._total",
+            "            self._total = previous + amount",
+            "        finally:",
+            "            self._lock.__exit__(None, None, None)"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "run_io 用 multiprocessing.pool 的旧式线程池",
+      "edits": [
+        {
+          "file": "batch.py",
+          "find": [
+            "    with ThreadPoolExecutor(max_workers=max_workers) as pool:",
+            "        return _collect(pool, items, work)"
+          ],
+          "replace": [
+            "    from multiprocessing.pool import ThreadPool",
+            "",
+            "    results = []",
+            "    with ThreadPool(max_workers) as pool:",
+            "        waiting = [pool.apply_async(work, (item,)) for item in items]",
+            "        for index, (item, future) in enumerate(zip(items, waiting, strict=True)):",
+            "            try:",
+            "                results.append(BatchResult(index, item, value=future.get()))",
+            "            except Exception as error:",
+            "                results.append(BatchResult(index, item, error=error))",
+            "    return results"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "手里只留够用的任务，完成一个再投一个；计数器记下每一笔再求和",
+      "files": "sliding-window"
+    },
+    {
+      "title": "线程从队列里领任务；进程池用完成回调把结果写进固定位置",
+      "files": "callback-queue"
+    }
+  ]
+}

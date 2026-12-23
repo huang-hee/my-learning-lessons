@@ -1,7 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Claim {
-    pub library: &'static str,
-    pub document: &'static str,
+pub struct Claim<'a> {
+    pub library: &'a str,
+    pub document: &'a str,
     pub version: u32,
     pub nightly_yuan: u32,
 }
@@ -19,13 +19,50 @@ pub enum BatchError {
     WorkerPanicked,
 }
 
-pub fn check_claim(_claim: &Claim) -> CheckResult {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub passed: usize,
+    pub failed: usize,
+}
+
+pub fn check_claim(_claim: &Claim<'_>) -> CheckResult {
     Err(CheckError::UnknownPolicy)
 }
 
-pub fn process<F>(claims: &[Claim], check: F) -> Result<Vec<CheckResult>, BatchError>
+pub fn process<F>(claims: &[Claim<'_>], check: F) -> Result<Vec<CheckResult>, BatchError>
 where
-    F: Fn(&Claim) -> CheckResult + Sync,
+    F: Fn(&Claim<'_>) -> CheckResult + Sync,
 {
     Ok(claims.iter().take(1).map(check).collect())
+}
+
+#[derive(Debug, Default)]
+pub struct Progress {}
+
+// 进度要同时借给几条线程。不满足 Sync 时，编译就停在这里。
+const fn shared_between_threads<T: Sync>() {}
+const _: () = shared_between_threads::<Progress>();
+
+impl Progress {
+    pub fn snapshot(&self) -> Summary {
+        Summary::default()
+    }
+
+    pub fn record(&self, _result: &CheckResult, _notify: impl Fn(Summary)) {}
+}
+
+pub const QUEUE_LIMIT: usize = 4;
+
+pub fn process_stream<'a, I, F, N>(
+    _claims: I,
+    progress: &Progress,
+    _check: F,
+    _notify: N,
+) -> Result<Summary, BatchError>
+where
+    I: Iterator<Item = Claim<'a>>,
+    F: Fn(&Claim<'_>) -> CheckResult + Sync,
+    N: Fn(Summary) + Sync,
+{
+    Ok(progress.snapshot())
 }

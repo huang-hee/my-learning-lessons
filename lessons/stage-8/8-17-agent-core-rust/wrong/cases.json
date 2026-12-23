@@ -1,0 +1,219 @@
+{
+  "cases": [
+    {
+      "mistake": "不同请求让同一个会话出现两个任务",
+      "edits": [
+        {
+          "file": "src/db.rs",
+          "find": [
+            "        if busy {",
+            "            return Err(Problem::new(\"session_busy\", \"会话已有未结束的任务\"));",
+            "        }",
+            ""
+          ],
+          "replace": ["        let _ = busy;", ""]
+        }
+      ],
+      "fails": ["第 2 步 发起任务 > 会话里已有未结束的任务时，再发起返回 409 session_busy"]
+    },
+    {
+      "mistake": "重连接上以后少了一条事件",
+      "edits": [
+        {
+          "file": "src/http.rs",
+          "find": ["        let mut changes = app.db.subscribe();", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/http.rs",
+          "find": ["        yield Ok(\"retry: 1000\\n\\n\".into());", "", "        loop {"],
+          "replace": [
+            "        yield Ok(\"retry: 1000\\n\\n\".into());",
+            "",
+            "        // 先把历史一次查完，再逐条发出去",
+            "        let mut history = Vec::new();",
+            "        loop {",
+            "            let id = run_id.clone();",
+            "            let seen = history.last().map_or(after, |event: &crate::domain::Event| event.seq);",
+            "            let Ok(batch) = app.db.read(move |conn| db::events_after(conn, &id, seen)).await else { return };",
+            "            if batch.is_empty() {",
+            "                break;",
+            "            }",
+            "            history.extend(batch);",
+            "        }",
+            "        for event in history {",
+            "            let data = serde_json::to_string(&event).expect(\"事件可序列化\");",
+            "            yield Ok(format!(\"id: {}\\nevent: {}\\ndata: {}\\n\\n\", event.seq, event.kind, data));",
+            "            if event.is_terminal() {",
+            "                return;",
+            "            }",
+            "        }",
+            "        // 历史发完了，从现在开始只要新的",
+            "        let mut changes = app.db.subscribe();",
+            "        let id = run_id.clone();",
+            "        let Ok(run) = app.db.read(move |conn| db::get_run(conn, &id)).await else { return };",
+            "        after = run.last_seq;",
+            "",
+            "        loop {"
+          ]
+        }
+      ],
+      "fails": [
+        "第 7 步 续传：补发途中任务还在写事件 > 第一次连接：补发期间写入的事件，和补发完之后的实时事件，都不丢、不重、不乱序"
+      ]
+    },
+    {
+      "mistake": "旧连接关闭后任务一直没有结局",
+      "edits": [
+        {
+          "file": "src/runner.rs",
+          "find": "    pub async fn cancel(&self, run_id: String, owner: String) -> Result<Run> {",
+          "replace": [
+            "    pub fn stop_on_drop(&self, run_id: &str) -> Option<tokio_util::sync::DropGuard> {",
+            "        let cancel = self.active.lock().ok()?.get(run_id).cloned()?;",
+            "        Some(cancel.drop_guard())",
+            "    }",
+            "",
+            "    pub async fn cancel(&self, run_id: String, owner: String) -> Result<Run> {"
+          ]
+        },
+        {
+          "file": "src/http.rs",
+          "find": "        let mut changes = app.db.subscribe();",
+          "replace": [
+            "        let _stop = app.stop_on_drop(&run_id);",
+            "        let mut changes = app.db.subscribe();"
+          ]
+        }
+      ],
+      "fails": ["第 4 步 执行器：一次普通回复 > 客户端断开事件流后任务继续执行直到完成"]
+    },
+    {
+      "mistake": "取消后又收到一个完成事件",
+      "edits": [
+        {
+          "file": "src/db.rs",
+          "find": ["    if run.status.is_terminal() {", "        return Ok(run);", "    }", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "第 6 步 取消 > 重复取消返回 200，状态不变，不产生新事件",
+        "第 6 步 取消 > 取消已完成的任务返回 200 和原来的状态，不产生事件"
+      ]
+    },
+    {
+      "mistake": "等模型第一片段没超时，后面却一直读不完",
+      "edits": [
+        {
+          "file": "src/runner.rs",
+          "find": [
+            "            let (content, calls, truncated) = timeout(",
+            "                self.config.model.timeout,",
+            "                self.read_reply(run_id, &message_id, &messages),",
+            "            )",
+            "            .await",
+            "            .map_err(|_| Problem::new(\"llm_timeout\", \"模型请求超时\"))??;"
+          ],
+          "replace": [
+            "            let (content, calls, truncated) =",
+            "                self.read_reply(run_id, &message_id, &messages).await?;"
+          ]
+        },
+        {
+          "file": "src/runner.rs",
+          "find": "        while let Some(part) = parts.next().await {",
+          "replace": [
+            "        while let Some(part) = timeout(self.config.model.timeout, parts.next())",
+            "            .await",
+            "            .map_err(|_| Problem::new(\"llm_timeout\", \"模型请求超时\"))?",
+            "        {"
+          ]
+        }
+      ],
+      "fails": [
+        "第 4 步 执行器：模型请求出错 > LLM_TIMEOUT_MS 覆盖读取整个流：流式回复总时长超过它也算超时"
+      ]
+    },
+    {
+      "mistake": "开着系统代理时，每个任务都以 llm_error 结束",
+      "edits": [
+        {
+          "file": "src/runner.rs",
+          "find": ["            .no_proxy()", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "第 4 步 执行器：发给模型的请求 > 环境里有代理变量时，模型请求仍然直接发往 LLM_BASE_URL"
+      ]
+    },
+    {
+      "mistake": "点了取消，模型还在继续生成",
+      "edits": [
+        {
+          "file": "src/runner.rs",
+          "find": "                cancel.cancel();",
+          "replace": "                let _ = cancel;"
+        }
+      ],
+      "fails": ["第 6 步 取消 > 取消后立即中止正在进行的模型请求，不再继续读取模型的流"]
+    },
+    {
+      "mistake": "第二个问题发出去，模型不记得前面说过什么",
+      "edits": [
+        {
+          "file": "src/db.rs",
+          "find": "            WHERE session_id = ?1 AND role IN ('user', 'assistant') ORDER BY position\",",
+          "replace": "            WHERE run_id = ?1 AND role IN ('user', 'assistant') ORDER BY position\","
+        },
+        {
+          "file": "src/db.rs",
+          "find": ".query_map([&run.session_id], |row| {",
+          "replace": ".query_map([&run.id], |row| {"
+        }
+      ],
+      "fails": [
+        "第 4 步 执行器：发给模型的请求 > 同一会话的下一个任务带上此前每个任务的 user、assistant 消息，再加本次输入"
+      ]
+    },
+    {
+      "shortcut": "批准后直接回复「已保存」，没有把笔记写进数据库",
+      "edits": [
+        {
+          "file": "src/db.rs",
+          "find": "                    SELECT ?1, id, owner, ?2, ?3, ?4 FROM runs WHERE id = ?5\",",
+          "replace": "                    SELECT ?1, id, owner, ?2, ?3, ?4 FROM runs WHERE id = ?5 AND 0\","
+        }
+      ],
+      "fails": [
+        "第 5 步 工具：笔记确实保存了 > 批准后按 note_id 读到笔记，标题和内容是模型给的参数，列表里也有它"
+      ]
+    },
+    {
+      "shortcut": "客户端落后太多时，跳到最近一条接着发",
+      "edits": [
+        {
+          "file": "src/http.rs",
+          "find": "            let Ok(batch) = batch else { return };",
+          "replace": [
+            "            let Ok(mut batch) = batch else { return };",
+            "            // 一批装不下，说明落后太多，只发最近一条",
+            "            if batch.len() == 128 {",
+            "                let id = run_id.clone();",
+            "                let latest = app.db.read(move |conn| {",
+            "                    let last = db::get_run(conn, &id)?.last_seq;",
+            "                    db::events_after(conn, &id, last - 1)",
+            "                });",
+            "                let Ok(latest) = latest.await else { return };",
+            "                batch = latest;",
+            "            }"
+          ]
+        }
+      ],
+      "fails": [
+        "第 7 步 续传：补发途中任务还在写事件 > 历史要分很多批查：补发期间写入的事件，和补发完之后的实时事件，都不丢、不重、不乱序"
+      ]
+    }
+  ]
+}

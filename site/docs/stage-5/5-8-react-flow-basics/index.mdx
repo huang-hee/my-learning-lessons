@@ -2,218 +2,589 @@
 lesson: '5.8'
 language: react
 goals:
-  - 说清节点、连线、视口分别描述画布的哪一部分
-  - 写出节点、连线和视口的受控更新
-  - 判断浏览器坐标何时需要转换成流程坐标
-  - 写出一次保存和恢复整张草稿的操作
+  - 说清画布交出的每种变更是什么，漏处理哪一种会坏在哪里
+  - 判断节点和连线该放在画布内部、组件状态还是外部 store
+  - 写出分得清存档字段和运行时字段的快照，以及一次操作只占一步的撤销
+  - 换算窗口、画布和流程三套坐标
+  - 用重新渲染次数和主线程耗时找出大图拖动卡在哪里
 prerequisites: []
 ---
 
 ## 为什么需要
 
-在差旅制度核对的工作流里，把「查阅差旅制度 v2」拖到右侧，再将它连向「确认通知草稿」。点「保存快照」后把视口放大，改一条连线，再点「恢复快照」。画面应该回到保存时的排布、连接关系和缩放位置。
+在差旅制度核对的工作流里，把「② 查阅差旅制度 v2」拖到右侧，再将它连向「③ 确认通知草稿」。点「保存快照」后把视口放大，改一条连线，再点「恢复快照」。画面应该回到保存时的排布、连接关系和缩放位置。拖错了按一次「撤销」，节点应该回到拖动之前，而不是退回一小段。
 
-只存连线关系无法复原排布。只存节点位置，画布放到很大、平移很远以后，恢复的节点也可能留在屏幕外。受控画布把这三部分的当前值交给同一个 React 组件管理。
+官方入门示例几行就能画出一张可以拖的图。拿它做编辑器时，问题都出在那几行没有解释的地方：`onNodesChange` 里到底来了什么，哪些字段能存进数据库，撤销该在什么时候记一步，图大了为什么拖不动。这一节把这些讲清楚，5.9 的自定义节点、5.10 的编排器和后面的智能体工作台都建立在它上面。
 
-本节用课内数据做一个可操作的编辑器。侧栏的引用来自 [4.20 的示例资料](/stage-4/4-20-knowledge-base-agent/)，是 `travel` 知识库中 `expense-policy` 第 2 版，住宿上限每晚 650 元。画布上的步骤只用来编排。5.9 在这个结构上加入命名端口和业务连线校验。5.10 再处理编辑历史、自动布局和持久化。
+侧栏的引用来自 [4.20 的示例资料](/stage-4/4-20-knowledge-base-agent/)，是 `travel` 知识库中 `expense-policy` 第 2 版，住宿上限每晚 650 元。画布上的步骤只用来编排，这一节不执行它们。
 
 ## 原理
 
-### 拖动更新节点，平移更新视口
+### 画布只报告变更，列表由应用更新
 
 画布有三组输入：
 
-- `nodes` 是节点列表。每个节点有稳定的 `id`、流程坐标 `position` 和业务数据 `data`。本课的内置节点用 `data.label` 显示文字。
-- `edges` 是连线列表。边的 `source` 和 `target` 放节点 ID。改显示文字或移动节点后，边仍指向原节点。
-- `viewport` 描述从画布哪个位置看、放多大，包含平移 `x`、`y` 和缩放 `zoom`。平移空白处时，所有节点看起来都动了，节点的流程坐标保持原值。
+- `nodes` 是节点列表。每个节点有稳定的 `id`、流程坐标 `position` 和业务数据 `data`。内置节点用 `data.label` 显示文字。
+- `edges` 是连线列表。`source` 和 `target` 放节点 ID，改显示文字或移动节点后，连线仍指向原来的节点。
+- `viewport` 描述从哪里看、放多大：平移 `x`、`y` 和缩放 `zoom`。平移时所有节点看起来都动了，它们的 `position` 不变。
 
-这和受控输入框的 `value` / `onChange` 相似。React Flow 把用户动作交给回调。应用把变化应用到当前状态，再把新值传回 React Flow。保存按钮也从这三组状态取值。
+用户的动作经回调交给应用，应用更新状态，新的值再传回画布。快照也从这三组值取：
 
 <Figure
   name="stage-5/5-8-react-flow-basics/controlled-flow"
   alt="受控画布回写循环：React Flow 画布触发交互回调，回调发出变更集、连接或新视口，应用更新 nodes、edges、viewport 并作为 props 传回画布。保存记录三项，恢复一次替换三项。"
-  caption="图 1　画布回调与受控状态的更新路径"
+  caption="图 1　画布回调与应用状态的往返"
 />
 
-节点与边的回调收到一批针对当前图的变更。React Flow 13 起，这批变更封装成变更集，回调通过 `changes.applyTo(current)` 得到下一份列表。一次点击可能产生选中状态变化，拖动也可能同时更新多个节点。用函数式更新接住同一轮渲染前的连续变更。[React Flow 13 迁移说明](https://reactflow.dev/learn/troubleshooting/migrate-to-v13)
+这和受控输入框的 `value` / `onChange` 是一回事，区别在于回调给的不是新的列表，而是一批**变更**：
 
-从一个端口接到另一个端口时，`onConnect` 收到的是连接的两端。用 `addEdge` 把这次连接放进已有边列表。连接的两端和端口都相同会被去重。差旅流程允许哪些步骤相连，是 5.9 的业务校验。[addEdge 文档](https://reactflow.dev/api-reference/utils/add-edge)
+<Figure
+  name="stage-5/5-8-react-flow-basics/drag-sequence"
+  alt="时序图，四列：指针、画布内部、应用的 store、节点组件。第 1 步指针按下并移动超过 1 像素；第 2 步画布交出 select 变更；第 3 步继续移动；第 4 步画布交出 position 变更，dragging 为 true；第 5 步 store 用 applyTo 只换掉被拖的节点；第 6 步新的 nodes 传回画布；第 7 步画布按 id 通知被拖的节点组件。每移动一次，第 3 到第 7 步走一遍。松手后画布再交出一个 dragging 为 false 的 position 变更。"
+  caption="图 2　拖动一个节点时的往返"
+/>
 
-`defaultViewport` 只取初始值。要让侧栏显示正在使用的视口，也能在点恢复时从外部指定视口，就传入 `viewport` 和 `onViewportChange`。回调回写的是一整组 `x`、`y`、`zoom`。[React Flow 组件的视口属性](https://reactflow.dev/api-reference/react-flow#viewport-props)
+为什么不直接给新列表？因为画布不知道你的列表里还放了什么。它只说「节点 b 被选中了」「节点 a 移到了这里」，由应用决定要不要接受、怎么落到自己的数据上。只读模式不处理 `remove`，协作编辑把 `position` 转发给别人，都在这一层做。
 
-### 为什么放大后备注会落在另一处
+用一段脚本操作一张小画布，把每个回调收到的东西打印出来：
 
-点「添加备注」后再点画布空白处，事件的 `clientX`、`clientY` 是相对于浏览器内容区的像素。节点的 `position` 是图里用于布局的坐标。本课使用默认节点原点，坐标对应节点左上角。
+```bash
+node lessons/stage-5/5-8-react-flow-basics/dev/trace.ts
+```
 
-如果画布左上角在 `(180, 120)`，视口平移 `(40, -20)`，放大到 200%，点浏览器中的 `(340, 200)` 会依次经过这三组数值：
+```text title="运行输出（节选）"
+打开页面
+  onSelectionChange: 没有选中
+  onNodesChange: dimensions a 150×39；dimensions b 150×39；dimensions c 150×39
+
+没有选中 a，直接按住它移动 3 次再松手
+  onNodesChange: select a=true；select b=false
+  onNodeDragStart
+  onSelectionChange: a
+  onNodesChange: position a (70, 60) dragging=true
+  onNodesChange: position a (80, 60) dragging=true
+  onNodesChange: position a (80, 60) dragging=false
+  onNodeDragStop
+
+选中 b，按退格键
+  onNodesChange: select b=true
+  onSelectionChange: b
+  onBeforeDelete: b、a-b、xy-edge__b-c
+  onEdgesChange: remove a-b；remove xy-edge__b-c
+  onNodesChange: remove b
+  onDelete
+  onSelectionChange: 没有选中
+```
+
+脚本用的是电脑上装好的 Chrome 或 Edge，判题也一样。三处值得记住：
+
+- 页面刚打开、你什么都没做，就来了一批 `dimensions`。
+- 拖动没选中的节点，会先选中它，再开始移动。松手时还有一批位置不变的 `dragging=false`。
+- 删一个节点，先收到相连的**连线**被移除，再收到**节点**被移除，分两个回调。要删哪些连线是画布算好的，你只要两个回调都接上。
+
+### 每种变更漏掉了会怎样
+
+节点有 8 种变更，连线有其中的 6 种（没有 `position` 和 `dimensions`）。官方文档的类型页只列了前 6 种，`update` 和 `data` 以安装的包里的类型声明为准。
+
+| 变更             | 什么时候来                                                                                                                                           | 漏处理的后果                             |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- |
+| `position`       | 拖动、方向键                                                                                                                                         | 节点拖不动                               |
+| `dimensions`     | 画布量出或重新量出节点的尺寸                                                                                                                         | 一拖节点，它和连线就看不见               |
+| `select`         | 点选、框选、取消选中                                                                                                                                 | 点了没反应，方向键和删除键也跟着失效     |
+| `remove`         | 删除键、`deleteElements`、`setNodes` 里少了的节点                                                                                                    | 节点删不掉；连线清单里留着已经删除的节点 |
+| `add`、`replace` | 用 `useReactFlow()` 改图：`addNodes` 发 `add`，`updateNode`、`updateNodeData` 发 `replace`，`setNodes` 按新旧列表的差别发 `add`、`replace`、`remove` | 代码改了图，画面不变                     |
+| `update`、`data` | 画布自己不发。类型里有，`applyTo` 也认，给你自己构造变更用                                                                                           | 没有影响                                 |
+
+`dimensions` 最容易被当成多余的过滤掉。画布把量到的尺寸写进节点的 `measured`，连线的端点靠它计算。拖动时你会给被拖的节点换一个新对象，新对象里没有 `measured`，画布就当它是没量过的新节点：先藏起来，量完再显示。拖动途中每移动一次都重来一遍，于是移动时节点是隐藏的，指针一停就出现，看起来像在闪。
+
+不想记这张表，就不要自己写 `switch`。`changes.applyTo(列表)` 处理全部类型，并且只复制有变更的那几个节点：
+
+```js file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/changes.mjs" region="apply"
+
+```
+
+```bash
+node lessons/stage-5/5-8-react-flow-basics/examples/changes.mjs
+```
+
+```text title="运行输出"
+position：a 变成 {"id":"a","position":{"x":8,"y":0},"data":{"label":"a"},"dragging":true}，b 还是原来的对象
+dimensions：a 变成 {"id":"a","position":{"x":0,"y":0},"data":{"label":"a"},"measured":{"width":150,"height":39}}，b 还是原来的对象
+select：a 变成 {"id":"a","position":{"x":0,"y":0},"data":{"label":"a"},"selected":true}，b 还是原来的对象
+data：a 变成 {"id":"a","position":{"x":0,"y":0},"data":{"label":"新标题"}}，b 还是原来的对象
+update：a 变成 {"id":"a","position":{"x":0,"y":0},"data":{"label":"a"},"hidden":true}，b 还是原来的对象
+remove：a 变成 （没有了），b 还是原来的对象
+```
+
+「没变的节点保持原来的对象」是整张图能跑快的前提，后面量性能时会用到。旧文章里的 `applyNodeChanges(changes, nodes)` 是 12 版的写法，13 版已经不导出它，回调的参数改成了自带 `applyTo` 的变更集（[迁移说明](https://reactflow.dev/learn/troubleshooting/migrate-to-v13)）。
+
+### 状态放在哪里
+
+节点和连线可以放在三个地方，都能跑，区别在谁能读写它：
+
+| 写法                                   | 图在哪里                 | 适合                                                        |
+| -------------------------------------- | ------------------------ | ----------------------------------------------------------- |
+| `defaultNodes`、`defaultEdges`         | 画布内部                 | 只展示，或图只有画布自己改。外面要读写时用 `useReactFlow()` |
+| `useNodesState`、`useEdgesState`       | 画布外面那个组件的 state | 原型、单个组件就能装下的编辑器                              |
+| `nodes` + `onNodesChange` 接外部 store | 组件之外                 | 侧栏、工具栏、属性面板都要读写同一张图，还要撤销和保存      |
+
+`useNodesState` 只是把 `useState` 和 `applyTo` 包在一起，没有别的功能。它的问题在位置：图放在页面组件里，拖动时每移动一次，页面组件和它的子组件就都渲染一遍。
+
+练习用第三种。画布自己内部用的就是 zustand，存了六份独立的状态（选项、视口、节点、连线、选中、正在拉的线），另外按节点 ID 单独通知。你的 store 和它是两份：画布把 `nodes` 收进内部时，会给每个节点算出绝对位置和端口位置。外部 store 和 `selector` 为什么能减少渲染，不熟的话看补课 R.5。5.1 的蓝图把图的编辑放在 `flow` 模块，这个 store 就是它的状态：草稿归用户，存在本机这一层；节点跑到哪一步来自事件流，属于另一层，不要写进这里。起始代码里的 `store.ts` 不到四十行，`createStore` 和 `useStore` 的用法与 zustand 5 相同，自己的项目装了 zustand 时把导入换过去，其他代码不用动。
+
+图还可能来自服务端或 URL。分工是：服务端数据作为**初始值**和**保存的目标**，编辑途中的图留在本地 store。每移动一像素都写服务端缓存，请求会和本地拖动互相覆盖。URL 适合放「打开的是哪张图」，也可以放视口，方便把当前位置发给同事；整张图放不进 URL。
+
+组件要用 `useReactFlow()` 时，必须在 `<ReactFlow>` 里面，或在同一个 `<ReactFlowProvider>` 里面。工具栏和画布是兄弟，所以练习的 `App` 在两者外面包了一层 Provider。
+
+### 哪些字段能存，哪些不能
+
+节点对象里混着两类字段：
+
+| 字段                                                   | 谁写的 | 要不要存                                                               |
+| ------------------------------------------------------ | ------ | ---------------------------------------------------------------------- |
+| `id`、`type`、`position`、`data`、`parentId`           | 你     | 存。它们决定图是什么                                                   |
+| `sourcePosition`、`targetPosition`、连线的 `markerEnd` | 你     | 看情况。整张图都一样时，用节点组件或 `defaultEdgeOptions` 决定，不用存 |
+| `selected`、`dragging`                                 | 画布   | 不存。它们是这一刻的界面状态                                           |
+| `measured`                                             | 画布   | 不存。字体、样式一改就不对，打开时会重新量                             |
+
+直接 `JSON.stringify(nodes)`，或者用画布的 `toObject()`，后两行也会一起进去。结果是同事打开图，看到你关页面时选中的节点；按一下删除键，删掉的是他没选过的东西。存档用白名单挑字段，不用黑名单删字段：库以后再加运行时字段，白名单不受影响。
+
+有一类字段容易漏：`type` 决定节点有哪些端口，少了它，恢复后输入节点会多出一个输入端口。连线也有 `selected`，同样不能存。
+
+恢复时节点没有 `measured`，画布会重新量一次，第一帧看不见节点，量完就显示。
+
+### 撤销：什么时候记一步
+
+撤销的数据结构很简单：`past` 和 `future` 两个数组，每一项是当时的 `{ nodes, edges }`。更新都是不可变的，没变的节点在各项之间共用同一个对象，记一步只多出一个数组，不用复制整张图。
+
+难的是**什么时候记**。拖一次节点会来几十批 `position`，每批都记，按一次撤销只退回几个像素。要在一次操作开始之前记，途中不记：
+
+| 操作                           | 记录的时机                                             |
+| ------------------------------ | ------------------------------------------------------ |
+| 拖动节点或选区                 | 第一批 `position`，这时列表里还没有节点是 `dragging`   |
+| 方向键                         | 来的 `position` 没有 `dragging`。连续按算一步          |
+| 删除                           | `onBeforeDelete`。它在两个 `remove` 回调之前只调用一次 |
+| 连线、添加备注、恢复快照       | 在各自的动作里                                         |
+| 选中、量尺寸、平移缩放         | 不记，它们没有改图                                     |
+| 重复的连线、没有选中时按删除键 | 不记，图没有变。多记一步还会让「重做」作废             |
+
+用 `onNodeDragStart` 记拖动也可以，但它不管方向键。在 `onNodesChange` 和 `onEdgesChange` 里分别记删除，一次删除会占两步：撤销一次，节点回来了，连线没回来。
+
+视口不进历史。撤销后画面突然跳到别处，用户会找不到刚才的节点。
+
+这样记还有一处小瑕疵：把节点拖出去又拖回原位，也占一步，按一次撤销什么都看不出来。要避免，就在松手时和记下的位置比一比，没变就把这一步去掉，5.10 会这样做。
+
+### 三套坐标
+
+点「添加备注」后再点画布空白处，事件的 `clientX`、`clientY` 是相对浏览器窗口的像素，节点的 `position` 是流程坐标，中间隔着画布的位置和视口：
+
+<Figure
+  name="stage-5/5-8-react-flow-basics/coordinates"
+  alt="浏览器窗口里有一块画布，画布离窗口左边 180。流程坐标的原点在画布左边线往右 40、上边线往上 20 的地方，缩放 2 倍。点击位置在画布里。下方三个方框从左到右：窗口坐标 (340, 200)；减去画布的左上角 (180, 120) 得到画布内像素 (160, 80)；减平移 (40, -20) 再除以 2，得到流程坐标 (60, 50)。"
+  caption="图 3　窗口坐标、画布内像素和流程坐标"
+/>
 
 ```js file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/coordinates.mjs" region="coordinate-math"
+
+```
+
+```text title="运行输出（前三行）"
+浏览器坐标 (340, 200)
+画布内像素 (160, 80)
+流程坐标 (60, 50)
+```
+
+代码里不用自己算，`screenToFlowPosition({ x: event.clientX, y: event.clientY })` 三步都做了。先自己减一次画布的位置再传进去，就减了两遍。反方向是 `flowToScreenPosition`，把右键菜单、悬浮工具条这类画布外面的元素对准节点时用它。它算的是：
+
+```js file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/coordinates.mjs" region="back-to-screen"
+
+```
+
+视口还有几处默认行为要知道：
+
+- 缩放限制在 0.5～2 之间。图一大，「适应画布」缩到 0.5 就停了，看不全。大图要把 `minZoom` 调小，下面有算出来的例子。
+- `fitView` 属性等节点都量出尺寸后才执行一次。之后加进来的节点不会触发，要再调用 `useReactFlow()` 的 `fitView()`。
+- 节点里可以滚动的区域加 `nowheel` 类名，滚轮才滚它而不是缩放画布。`nodrag`、`nopan` 同理，5.9 会用到。
+
+`getViewportForBounds` 就是 `fitView` 用来算视口的函数，可以单独调用：
+
+```js file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/coordinates.mjs" region="fit-limits"
+
 ```
 
 ```bash
 node lessons/stage-5/5-8-react-flow-basics/examples/coordinates.mjs
 ```
 
-```text title="运行输出"
-浏览器坐标 (340, 200)
-画布内像素 (160, 80)
-流程坐标 (60, 50)
+```text title="运行输出（最后三行）"
+换回浏览器坐标 (340, 200)
+minZoom 0.5：缩到 0.5，看得见 1600 / 4000
+minZoom 0.1：缩到 0.2，看得见 4000 / 4000
 ```
 
-先减容器左上角的位置，再减视口平移，最后除以缩放。页面代码直接把事件的客户区坐标交给已初始化的实例 `screenToFlowPosition`。该方法内部已扣除容器的偏移。用 `pageX` 或手动先减画布偏移，都可能让备注离开鼠标点。[React Flow 实例的坐标方法](https://reactflow.dev/api-reference/types/react-flow-instance)
+### 选中、键盘和读屏
 
-### 快照和视口一起恢复
+选中状态就是节点上的 `selected`，由 `select` 变更写进来。默认操作有：
 
-这里的快照是用户点「保存快照」时记录的三组受控值，停留在当前页面。之后拖动或增删节点，会生成新的列表。快照仍引用保存时的列表，前提是列表和其中的数据始终按不可变更新。以后写节点参数编辑器时，也要复制发生变化的 `data` 对象。
+- 点一下选中。按住 ⌘（Windows 是 Ctrl）再点，追加选中。
+- 按住 Shift 在空白处拖出选框。`selectionMode` 默认是 `full`，整个节点都进了选框才算；改成 `partial`，碰到就算。框住的节点之间的连线也会一起选中。
+- 拖动任何一个选中的节点，选中的全部一起动。
+- 选中的东西变了要通知别处，例如打开属性面板，用 `onSelectionChange`。它一次给出选中的节点和连线，不用自己从 `select` 变更里拼。传给它的函数要保持同一个引用，写成行内函数的话，画布每渲染一次就会再调用一次。
+- 删除键默认只有退格键，要支持 Delete 得写 `deleteKeyCode={['Backspace', 'Delete']}`。
 
-只保存 `nodes` 和 `edges` 时，流程结构能还原，但用户仍留在后来缩放或平移后的视野。把 `viewport` 一并恢复，就能回到保存时的视线位置。
+不用鼠标也能操作：Tab 依次聚焦节点和连线，回车或空格选中，方向键每次移动 5（按住 Shift 是 20），Escape 取消。焦点到了屏幕外的节点，画布会自动平移过去。这些要靠可见的焦点环才用得上，规则和 5.3 的按钮一样。
+
+画布给节点附了一段操作说明，移动时还有一段实时播报，都给读屏软件用，默认是英文。这两段和缩放按钮的名称用 `ariaLabelConfig` 换成中文，练习的 `Canvas.tsx` 已经写好：
+
+```tsx file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/Canvas.tsx" region="labels"
+
+```
+
+`ariaLabelConfig` 管不到节点和连线自己。节点默认**没有名称**，读屏只念「node」，几个节点听起来一样；连线的名称是英文的 `Edge from question to lookup`。这几处要自己补：`ariaLabel` 是名称，`domAttributes` 里的 `aria-roledescription` 换掉 `node`、`edge` 这两个词。
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/initialFlow.ts" region="accessible-name"
+
+```
+
+建节点、建连线时把它展开进对象。名称跟着节点走，所以存档的字段里也要有这两个。
+
+键盘这里有一个坑：画布的删除键会避开输入框，你自己加的快捷键不会。库里的 `useKeyPress` 对带修饰键的组合默认在输入框里也生效，用它监听 ⌘Z，用户在「流程名称」里撤销打错的字，画布上的节点也会退一步。起始代码的 `App.tsx` 自己监听按键，焦点在输入框里就不处理。
+
+### 大图：先数渲染次数，再看耗时
+
+用 Profiler 和性能面板找多余渲染的步骤在补课 R.7 里。画布还可以更直接：拖一个节点，数一下有几个节点组件重新渲染了。正确答案是 1。
+
+`dev/measure.ts` 做的就是这件事。加上 `--mine`，它量 `workspace` 里你自己的画布，后面写课号，不写就是 5.8：
+
+```bash
+node lessons/stage-5/5-8-react-flow-basics/dev/measure.ts --mine 5.8
+```
+
+```text title="运行输出（参考答案，毫秒数随电脑变化）"
+workspace/5.8，3 个节点，拖动其中一个。以下是平均每次移动的数字
+  节点组件重新渲染 1.0 个，重新挂载 0.0 个
+  侧栏（aside 元素里的组件）渲染 0.0 次
+  主线程 1.1 ms，其中脚本 0.4 ms
+```
+
+在别的项目里量，也只要数两个数：在节点组件的第一行写 `console.count(id)`，拖一下，看打印出来的有几个编号；再打开性能面板录一段拖动，看每一帧里脚本占多久。
+
+不写 `--mine`，它自己造一张图，用真实的鼠标把一个节点拖 30 步，读出每一步重新渲染的节点组件个数，以及主线程忙了多久：
+
+```bash
+node lessons/stage-5/5-8-react-flow-basics/dev/measure.ts 1000 5000
+```
+
+下表是在一台笔记本上量的：生产构建，窗口 1280 × 800，节点只有两行文字，连线数等于节点数减一，耗时取 5 轮的中位数。毫秒数随机器变，个数不变。
+
+| 写法                                           | 每移动一次渲染的节点组件 | 主线程，1000 个节点 | 主线程，5000 个节点 |
+| ---------------------------------------------- | ------------------------ | ------------------- | ------------------- |
+| 回调和 `nodeTypes` 引用不变，节点组件用 `memo` | 1                        | 5.0 ms              | 26.2 ms             |
+| 同上，去掉 `memo`                              | 1                        | 4.5 ms              | 23.8 ms             |
+| `onNodeClick` 写成行内函数                     | 1                        | 7.8 ms              | 32.4 ms             |
+| 节点组件里调用 `useNodes()`                    | 全部                     | 9.0 ms              | 37.2 ms             |
+| 每次渲染给所有节点换新的 `data`                | 全部                     | 13.3 ms             | 58.3 ms             |
+| `nodeTypes` 在渲染里新建                       | 全部卸载重建             | 41.3 ms             | 255.3 ms            |
+| 第一行加 `onlyRenderVisibleElements`           | 1                        | 1.7 ms              | 3.1 ms              |
+
+一帧是 16.7 毫秒。对着数字看原因：
+
+- **`nodeTypes` 在渲染里新建最贵**。组件类型变了，React 只能卸载重建，节点里输入框的内容和焦点也一起丢。放到组件外面。
+- **每次都换 `data`** 是最隐蔽的一种，常见于 `nodes.map((node) => ({ ...node, data: { ...node.data, onOpen } }))`：给节点塞回调，顺手让 `memo` 全部失效。回调不要放进 `data`，节点组件自己从 store 里取动作。
+- **行内的 `onNodeClick`** 会让每个节点的外壳重新渲染。外壳里面的节点组件没有渲染，所以个数还是 1，但脚本时间涨了几倍。
+- **去掉 `memo` 没有变慢**。官方文档仍然建议给节点组件包 `memo`，而 13 版的画布本身用 React Compiler 编译过，外壳重新渲染时，参数没变的节点组件会被自动跳过。`memo` 照样可以写，但它救不了表里任何一种慢的写法。
+- **5000 个节点时，写对了也超过一帧**。这时脚本只占 4 毫秒左右，其余是浏览器处理 5000 个节点的元素。能解决它的只有少渲染。
+
+`onlyRenderVisibleElements` 只渲染视口里的节点，这个例子里是 63 个。它有代价：节点移出视口就卸载，组件自己的 state 会丢，所以节点里的输入要存进 `data`；平移和缩放时每次都要重新算哪些可见；浏览器的页内查找搜不到屏幕外的节点。几百个节点以内不必开。
+
+画布外面同样会慢。侧栏订阅了整个 store，拖动时就跟着每一次移动渲染。写 `selector` 只取要显示的那一份，结果没变就不渲染。`selector` 不能每次返回新数组：
+
+```tsx file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/perf/main.tsx" region="unstable-selector"
+
+```
+
+这不是慢的问题，React 会报 `Maximum update depth exceeded`（错误编号 185），画布一个节点也画不出来。画布自己的 `useNodesStore` 也用 zustand，同样要守这条规则。需要返回数组时用 `useShallow` 包一层，内容没变就还给它上一次的数组：
+
+```tsx file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/perf/main.tsx" region="slice"
+
+```
 
 ## 动手写
 
-在仓库根目录开始。起始代码有三张节点卡片、一条边、工具栏和侧栏。打开示例就能看到初始布局。需要接通的操作集中在 `workspace/5.8/src/useFlowDraft.ts`。
+在仓库根目录开始。起始代码已经有三张节点卡片、一条连线、工具栏和侧栏，拖动、连线、撤销都没有反应。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.8" />
 <Command step={2} title="启动自己的画布" command="pnpm lesson demo 5.8 --mine" />
 
-每一步改完，在仓库根目录运行 `pnpm lesson test 5.8`。起始代码 0 项通过。画布外壳已经引入 React Flow 的样式并给容器设了高度，三组受控值也已传入组件。
+要改的文件在 `workspace/5.8/src/`：
 
-### 第 1 步　接上节点与连线
+- `draftStore.ts`：图的状态和所有动作，前三步主要改这里。
+- `Canvas.tsx`：把状态和动作接到 `<ReactFlow>`，第 2 步改一处。
+- `Sidebar.tsx`：第 4 步改。
 
-打开 `useFlowDraft.ts`。在 `@xyflow/react` 的导入中加上 `addEdge`。把 `const [nodes]` 改成 `const [nodes, setNodes]`，把 `const [edges]` 改成 `const [edges, setEdges]`，保持对应的初值不变。用下列代码替换 `onNodesChange`、`onEdgesChange`、`onConnect`：
+每改完一步，用 `pnpm lesson test 5.8` 判题。判题会在后台打开电脑上的 Chrome 或 Edge，真的去拖节点、按键盘，所以要先装好其中一个。装在别处时，把可执行文件的路径写进环境变量 `MLL_CHROME`。
 
-```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step1/src/useFlowDraft.ts" region="graph"
+### 第 1 步　把变更写回列表
+
+打开 `draftStore.ts`，把文件开头的 `import type {` 改成下面这样，因为 `addEdge` 是函数，不能只当类型导入：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step1/src/draftStore.ts" lines="1-11"
+
 ```
 
-拖动「② 查阅差旅制度 v2」后松手。再把它底部的圆点拖到「③ 确认通知草稿」顶部的圆点。侧栏应从 1 条边变成 2 条。点击新边并按 Delete，侧栏回到 1 条。判题应通过 3 项。
+再给 `./initialFlow.ts` 的导入加上 `spoken`，用下面这段替换 `onNodesChange`、`onEdgesChange`、`onConnect` 三个空函数：
 
-### 第 2 步　接上视口与备注放置
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step1/src/draftStore.ts" region="graph"
 
-在同一文件里，把 `const [viewport]` 改成 `const [viewport, setViewport]`。在 `instance` 的声明下新增 `const nextNote = useRef(1);`。从 `onInit` 到 `place` 换成下面的写法：
-
-```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step2/src/useFlowDraft.ts" region="placement"
 ```
 
-实例存进 `ref` 供放置动作调用，侧栏依赖的是 `viewport` 状态。用画布上的「放大」和「缩小」，或拖空白处平移。节点、连线数量保持原值，缩放百分比和平移坐标跟着变。
+`set` 里的函数每次拿到最新的状态，所以不用担心两批变更之间没有重新渲染。`addEdge` 会去掉两端和端口都相同的重复连线，这时它返回原来的数组。
 
-点「添加备注」，再点空白处。备注的左上角应落在点击位置。放置一次后退出该模式。也可以先启用放置，再按「放在画布中央」完成键盘操作。编号由 `nextNote` 递增，恢复节点列表时可以继续用新编号。判题应通过 6 项。
+试一下：拖动节点；按住 Shift 框住两张卡片，拖着其中一张走；选中「② 查阅差旅制度 v2」按 Delete，侧栏的连线清单也应该空了。判题应满足 **4 条**。
 
-### 第 3 步　保存并恢复快照
+### 第 2 步　接上视口和备注
 
-把 `const [snapshot]` 改成 `const [snapshot, setSnapshot]`，把 `const [status]` 改成 `const [status, setStatus]`。替换 `save` 和 `restore`：
+在 `draftStore.ts` 里，把 `export const draftStore` 上面加一行 `let nextNote = 1;`，再替换「第 2 步」那一段：
 
-```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/useFlowDraft.ts" region="snapshot"
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step2/src/draftStore.ts" region="placement"
+
 ```
 
-按以下顺序操作，观察应用状态和画布回到同一时刻：
+`addNote` 收的是流程坐标，换算在 `Canvas.tsx` 里做。在 `@xyflow/react` 的导入里加上 `useReactFlow`，替换 `usePlaceNote`：
 
-1. 接上第二条边，移动「② 查阅差旅制度 v2」，放大一次。点「保存快照」。
-2. 移动节点、删除一条边，再放一张备注。继续平移或缩放。
-3. 点「恢复快照」。备注消失，保存时的连线和位置恢复，侧栏缩放和平移的数值也回到保存时。
+```tsx file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step2/src/Canvas.tsx" region="place-note"
 
-判题应全部通过。命令末行如下：
+```
+
+放大两次、平移一段，点「添加备注」，再点空白处，备注的左上角应该落在点击的地方。用键盘时，Tab 到「放在画布中央」按回车。判题应满足 **6 条**。
+
+### 第 3 步　快照和撤销
+
+先加两组工具函数，放在 `let nextNote` 上面。第一组挑出要存的字段：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/draftStore.ts" region="saved-fields"
+
+```
+
+第二组负责记历史。它用到 `NodeChangeset` 这个类型，在 `@xyflow/react` 的导入里加上 `type NodeChangeset`：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/draftStore.ts" region="record"
+
+```
+
+然后替换 `onNodesChange`。先算出新列表，再判断这一批是不是一次移动的开头：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/draftStore.ts" region="nodes-change"
+
+```
+
+`record(state)` 用的是**旧的** `state`，所以记下来的是移动之前的图。接着替换 `onEdgesChange`、`onConnect` 和 `onBeforeDelete`：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/draftStore.ts" region="edges-change"
+
+```
+
+在 `addNote` 返回的对象最前面加上 `...record(state),`。最后把「第 3 步」那四个空函数换成下面两段：
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/draftStore.ts" region="snapshot"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/draftStore.ts" region="undo"
+
+```
+
+拖动途中按撤销直接忽略：指针还按着，下一批 `position` 会把节点又拉走。
+
+试一下：拖动节点，点一次「撤销」回到原处，点「重做」再过去。删掉中间的节点再撤销，节点和它的连线应该一起回来。判题应满足 **8 条**。
+
+### 第 4 步　让侧栏不跟着拖动渲染
+
+最后一条要求是：按住一个节点移动时，其余节点和侧栏都不重新渲染。判题会说现在侧栏渲染了几次。这一步只给要求，先自己写：
+
+- 侧栏、工具栏和画布现在都取整个状态，store 里任何一处变化都会让它们渲染。画布里是这样写的：
+
+```tsx file="../../../../lessons/stage-5/5-8-react-flow-basics/examples/steps/step3/src/Canvas.tsx" lines="42"
+
+```
+
+- 侧栏只显示节点数、选中数、连线、视口和状态文字。拖动途中这几份都没有变。
+- `selector` 的返回值用 `Object.is` 比较。返回数字、字符串或者 store 里原有的对象都可以，不要在里面新建数组或对象。
+
+`App.tsx` 的工具栏和 `Canvas.tsx` 也是同样的写法，可以一起改掉，判题不检查这两处。
+
+<details>
+<summary>参考写法</summary>
+
+```tsx file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/Sidebar.tsx" region="slices"
+
+```
+
+```tsx file="../../../../lessons/stage-5/5-8-react-flow-basics/solution/src/App.tsx" region="toolbar"
+
+```
+
+选中数在 `selector` 里算：每次变化都数一遍，但结果是数字，数字没变就不渲染。
+
+</details>
+
+判题应全部满足：
 
 ```text title="运行输出（节选）"
-全部 7 条要求都满足了。
+全部 9 条要求都满足了。
 ```
 
 ## 常见错误
 
-### 连续收到两个拖动更新，前一个节点又跳回去了
+### 节点跟着鼠标走，点选和删除却没有反应
 
-两次从闭包里的 `nodes` 计算，新一份会覆盖前一份。用 `setNodes((current) => changes.applyTo(current))` 把每批变更接到前一批之后。第 1 条判题在同一轮渲染前发送两批位置更新。
+`onNodesChange` 里只挑了 `position` 处理。方向键和删除键都作用于选中的节点，漏了 `select`，它们一起失效。用 `changes.applyTo(nodes)` 处理全部类型。
 
-### 连续接上两条不同的边，只留住了最后一条
+### 一拖节点，它和连线就看不见，停下来才回来
 
-同一轮渲染前，两次调用 `setEdges(addEdge(connection, edges))` 会各自从旧边列表开始计算。用 `setEdges((current) => addEdge(connection, current))` 依次接上两条边。第 3 条判题在同一轮连接两条不同的边，再重复第二条，检查原有边和两条新边各保留一条。
+过滤掉了 `dimensions`，或者自己拼新节点时漏了 `measured`。画布把没有尺寸的节点当成新节点，藏起来重新量。
 
-### 删除之后，原来的边仍然可见
+### 删掉节点以后，连线清单里还留着它的线
 
-只接 `onConnect` 可以创建边，删除和选中变化从 `onEdgesChange` 进来。接上变更集的回写，第 2 条判题先检查选中、再检查移除。
+没有接 `onEdgesChange`。画布上看不出来，因为两端的节点没了，线也画不出来，可是数据里还有，存下去就是一条指向不存在节点的连线。
 
-### 画布放大了，侧栏还是 100%
+### 备注没有落在点击的地方
 
-只接受组件内部的缩放，或回调只写了部分字段，应用里用于保存的 `viewport` 就会和画布脱节。受控视口把完整的新值写回 state。第 4 条判题连续发送不同的平移量和缩放倍率。
+把 `clientX`、`clientY` 直接当成 `position`，或者先减了画布的位置再调用 `screenToFlowPosition`。没有平移和缩放时偏差不明显，放大以后才看得出来。
 
-### 备注总落在点击点旁边
+### 撤销一次，节点只退回一小段
 
-原样存入 `clientX`、`clientY` 会漏掉容器与视口的变换。先自行扣容器位置再调用实例方法，则减了两次。第 5 条判题同时给画布偏移、非零平移和缩放，能区分这两种错法。
+每一批 `position` 都记进了历史。只在一次移动的第一批之前记。
 
-### 连线恢复了，节点还在屏幕外
+### 拖一个节点，侧栏跟着渲染
 
-恢复时只更新图的内容，用户仍看着后来平移到的位置。把快照里的视口也传回受控画布。第 7 条判题分别比较图和视口的保存前后值。
+侧栏订阅了整个 store，或者拿到了整个 `nodes` 数组。拖动时每移动一次，`nodes` 都是新数组。用 `selector` 只取要显示的那一份。
 
 ## 自测题
 
 <Quiz
   type="single"
   question="把鼠标放在空白处，拖动画布向右 100 像素。假设没有其他动作，应该更新哪项数据？"
-  options={['所有节点的 position.x 都增加 100', 'viewport.x 的平移量', '每条连线的 source 和 target', 'viewport.zoom 与每个节点的尺寸']}
+  options={[
+    '所有节点的 position.x 都增加 100',
+    'viewport.x 的平移量',
+    '每条连线的 source 和 target',
+    'viewport.zoom 与每个节点的尺寸',
+  ]}
   answer={2}
   explanation="平移是视线位置变化。节点和边属于图数据，它们的流程坐标和连接关系保持原值。缩放倍率也没有变化。"
 />
 
 <Quiz
   type="single"
-  question="同一轮渲染前连续收到 A、B 两个节点的位置变更。每次都调用 setNodes(changes.applyTo(nodes))，使用的 nodes 来自同一轮渲染。最后可能发生什么？"
-  options={['A 移动，B 仍留在原位', 'React Flow 保证两批合并，两节点都移动', 'B 移动，A 的位置变更丢失', '两个节点都不动，等待下一次点击']}
-  answer={3}
-  explanation="第二批在旧 nodes 上应用，得到的列表保留 A 的旧位置。函数式更新让第二批接到第一批已应用的结果。"
-/>
-
-<Quiz
-  type="single"
-  question="把节点的显示文字从「查阅规则」改成「查阅差旅制度」，节点 ID 没变。已有边的源端字段该怎样改？"
-  options={['保留原来的节点 ID', '改成新的显示文字', '改成节点在列表里的下标', '替换为新的节点坐标']}
-  answer={1}
-  explanation="边的源端用稳定 ID 查找节点。显示文字和坐标都可能在编辑时改变，适合放在节点数据中。"
-/>
-
-<Quiz
-  type="single"
-  question="已取得画布实例。画布左上角在浏览器内容区的 (180, 120)，单击事件给出 clientX=340、clientY=200。传给 screenToFlowPosition 什么坐标？"
-  options={['容器相对坐标 (160, 80)', '扣除缩放后的图内坐标', '加入页面滚动量后的坐标', '事件的原始坐标 (340, 200)']}
+  question="页面刚打开，用户还没有操作，onNodesChange 就被调用了一次。来的是什么变更，能不能丢掉？"
+  options={[
+    'add，画布在补全缺少的节点，可以丢掉',
+    'select，画布默认选中第一个节点，可以丢掉',
+    'position，画布在自动布局，不能丢掉',
+    'dimensions，画布量出了节点的尺寸，不能丢掉',
+  ]}
   answer={4}
-  explanation="screenToFlowPosition 接收事件客户区坐标，内部已经扣除容器原点，再处理视口平移和缩放。先减容器原点会重复减一次。"
+  explanation="画布把量到的尺寸写进 measured。丢掉以后，节点一换新对象就被当成没量过的，会先隐藏再重新量，每移动一次就藏一次。"
 />
 
 <Quiz
   type="single"
-  question="点了保存后，在同一个 nodes 数组里直接把 node.position.x 改成 400。快照对象引用了保存时的数组。点恢复会怎样？"
-  options={['恢复旧位置，React 在 setState 时深复制了数组', '恢复到横坐标 400，因为快照读到同一个节点对象', '恢复旧位置，因为数组变量声明时用的是 const', '抛出异常，因为快照对象自动冻结了节点字段']}
-  answer={2}
-  explanation="快照和活跃状态此时共享数组与节点对象。直接修改会同时改变两边看到的值。按不可变方式创建新节点和列表，才能让旧快照保留原位置。"
+  question="要把编辑中的图存到服务端。下面哪种做法最稳妥？"
+  options={[
+    '挑出 id、type、position、data 等字段再序列化',
+    '直接 JSON.stringify(nodes)，打开时原样传回',
+    '存之前删掉 selected，其余保留',
+    '每次 onNodesChange 都把整个数组发给服务端',
+  ]}
+  answer={1}
+  explanation="节点对象里还有 dragging、measured 这类运行时字段，只删 selected 会漏掉它们，库以后新增的字段也会漏。拖动时每移动一次就发请求，请求会和本地编辑互相覆盖。"
 />
 
 <Quiz
   type="single"
-  question="恢复快照后，侧栏节点与连线数量已经对了，缩放仍停在恢复前的 200%。应用最可能漏了哪一步？"
-  options={['把同一份节点列表再写一遍', '按缩放倍率批量改节点的 position', '把快照的 viewport 写回视口状态', '给保存下来的连线重新生成 ID']}
+  question="在 onNodesChange 和 onEdgesChange 里，收到 remove 就各记一步历史。删掉一个带连线的节点，再点一次撤销，会看到什么？"
+  options={[
+    '节点和连线都回来了',
+    '节点和连线都没有回来',
+    '节点回来了，连线没有回来',
+    '连线回来了，节点没有回来',
+  ]}
   answer={3}
-  explanation="节点和边决定图的内容，视口决定从哪里、放多大看图。恢复时写入保存的视口，就能一起还原缩放和平移。"
+  explanation="画布先交出连线的移除，再交出节点的移除，历史里多了两步。撤销一次只退回「连线已删、节点还在」的那一刻。在 onBeforeDelete 里记，一次删除只有一步。"
+/>
+
+<Quiz
+  type="single"
+  question="已取得画布实例。画布左上角在窗口的 (180, 120)，单击事件给出 clientX=340、clientY=200。传给 screenToFlowPosition 什么坐标？"
+  options={[
+    '容器相对坐标 (160, 80)',
+    '扣除缩放后的图内坐标',
+    '加入页面滚动量后的坐标',
+    '事件的原始坐标 (340, 200)',
+  ]}
+  answer={4}
+  explanation="screenToFlowPosition 接收窗口坐标，内部已经减去容器的位置，再处理视口平移和缩放。先自己减一次就减了两遍。"
+/>
+
+<Quiz
+  type="single"
+  question="1000 个节点的图拖起来卡。数了一下，每移动一次，1000 个节点组件都卸载重建。最可能的原因是什么？"
+  options={[
+    '节点组件没有用 memo 包起来',
+    'nodeTypes 写在组件的 JSX 里',
+    'onNodeClick 用了行内函数',
+    '没有打开 onlyRenderVisibleElements',
+  ]}
+  answer={2}
+  explanation="每次渲染都有新的组件类型，React 认为是另一种组件，只能卸载旧的、挂载新的。没有 memo 或行内回调最多让组件重新渲染，不会重建。"
+/>
+
+<Quiz
+  type="multi"
+  question="打开 onlyRenderVisibleElements 之后，哪些说法是对的？"
+  options={[
+    '节点移出视口会被卸载，组件自己的 state 会丢',
+    '屏幕外的节点不再出现在 nodes 列表里',
+    '浏览器的页内查找搜不到屏幕外的节点',
+    '平移和缩放时要多算一次哪些节点可见',
+  ]}
+  answer={[1, 3, 4]}
+  explanation="它只影响渲染，nodes 列表不变，连线和保存都照常。节点里的输入内容要存进 data，不能只放在组件的 state 里。"
 />
 
 ## 练习
 
 - 拖动节点后将新位置写回节点列表
-- 删除选中的连线后将结果写回连线列表
+- 选中的节点可以用方向键移动，框选的节点一起移动，侧栏显示选中数量
+- 删除节点时相连的连线一起删掉，也能单独删除连线
 - 连线时保留已有边并且只添加一条同向连线
 - 平移和缩放后把三个视口字段一起写回
-- 在有偏移且已缩放的画布上按点击位置放置备注
-- 只在放置模式中添加备注并给每个备注独立 ID
-- 恢复时同时还原节点、边和保存时的视口
+- 只在放置模式中放一张备注，平移、缩放以后也落在点击的位置，编号不重复
+- 恢复快照时还原节点、连线和视口，节点种类不变，不带回选中状态
+- 拖动、方向键移动、删除、连线、放备注和恢复快照各占一步撤销，选中不占，并且可以重做
+- 拖动一个节点时其余节点和侧栏都不重新渲染
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.8" />
 <Command step={2} title="判题" command="pnpm lesson test 5.8" />
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.8" />
 
+判题只看页面：节点在哪里、有没有选中、连线清单和侧栏写了什么、组件渲染了几次。状态放在 store 还是组件里、撤销怎么实现，都不限制。它要启动浏览器，判一次约 4 秒。读屏软件实际念出来的内容、触控板手势和真实的帧率测不到，要自己试。
+
+想继续练，可以把「连续移动同一批节点」合并成一步撤销，或者给历史的每一步起个名字，在工具栏上显示「撤销：移动节点」。
+
 ## 小结
 
-- 节点和连线决定图的内容。视口决定用户正在看哪里、放多大。
-- 受控回写用最新列表应用变更。新连线从 `onConnect` 进入，选中和删除等变更从对应列表的回调进入。
-- 浏览器点击坐标交给 `screenToFlowPosition`，所得流程坐标写进节点位置。
-- 快照保存并恢复节点、边和视口。按不可变方式编辑才能保留原快照。
+- 画布交出变更，应用用 `applyTo` 更新列表。`dimensions` 和 `select` 与 `position` 一样不能丢。
+- 连线和节点的删除分两个回调来。历史在 `onBeforeDelete` 里记，拖动在第一批 `position` 之前记。
+- 存档用白名单挑字段，`selected`、`dragging`、`measured` 留在运行时。
+- 窗口坐标原样交给 `screenToFlowPosition`。
+- 拖一个节点只该渲染一个节点组件。先数次数，再看耗时；节点太多时，少渲染比渲染得快有用。
 
 ## 延伸阅读
 
-- [React Flow 交互和受控画布](https://reactflow.dev/learn/concepts/adding-interactivity)
-- [React Flow 保存与恢复示例](https://reactflow.dev/examples/interaction/save-and-restore)
+- [React Flow：受控画布与交互](https://reactflow.dev/learn/concepts/adding-interactivity)
+- [React Flow：使用状态管理库](https://reactflow.dev/learn/advanced-use/state-management)
+- [React Flow：性能](https://reactflow.dev/learn/advanced-use/performance)
+- [React Flow：可访问性](https://reactflow.dev/learn/advanced-use/accessibility)
+- [React Flow：保存与恢复示例](https://reactflow.dev/examples/interaction/save-and-restore)

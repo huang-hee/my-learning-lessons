@@ -2,9 +2,11 @@
 lesson: '9.16'
 language: java
 goals:
-  - 说清过滤器链、OAuth/OIDC 与方法权限的边界
-  - 写出可运行的 fake issuer 发现与安全跳转
-  - 判断 URL 规则和方法规则的不同失败原因
+  - 说出一个请求经过哪些安全过滤器，401 和 403 分别由谁发出
+  - 判断一条过滤器链该不该关 CSRF，并说出理由
+  - 接入一次完整的授权码加 PKCE 登录，说清 `state`、`nonce`、签名、`iss`、`aud`、过期时间各防什么
+  - 让接口校验 JWT，把声明变成权限，并知道哪些检查不写配置就不会做
+  - 写出对象级的归属检查，让别人的数据读不到、改不了、删不掉
 prerequisites:
   - '9.12'
   - '9.13'
@@ -12,108 +14,741 @@ prerequisites:
 
 ## 为什么需要
 
-一个请求可能通过 URL 规则，却在服务方法里读到别人的报告。登录回调也可能把用户跳到外站。本节用本地 fake issuer、OAuth client registration 和方法权限把这三个边界串起来，后面的 9.20 会复用 fake IdP 的做法。
+2.14 用 Express 写过登录：密码、会话、JWT、授权码加 PKCE，还有「只能看自己的会话」。检查都写在明处，哪个接口漏了，打开文件就能看到。
+
+Java 这边通常用 Spring Security。加上依赖，一行配置都不写，所有接口就都要登录了。需要什么，再用几行配置打开。它替你做的事很多，也因此容易误会：
+
+- 加上依赖之后，原本好好的 `POST` 全部返回 403，日志里一句话也没有。
+- 令牌的签名验过了，别的应用的令牌却也能调用你的接口。
+- 每个接口都要登录，但 bob 把地址里的编号改一改，就看到了 ada 的数据。
+
+前两个和配置有关，第三个是框架根本不管。这一节把请求经过的每一道检查跑出来看，再给一个工单台接上公司账号：客服在浏览器里登录，Agent 带着令牌调用接口，两边用同一份数据。9.20 的企业集成会接着用这里的登录。
+
+<Note>示例都在课程目录的 `examples/security` 里。先在仓库根目录执行 `cd lessons/stage-9/9-16-spring-security/examples/security`，编译一次 `mvn -q compile`，再运行 `mvn -q exec:java -Dexec.mainClass=demo.类名`，每段示例下面写了类名。课里的账号、密码和密钥都是假的，身份提供方也是本地起的，不会连到外面。</Note>
 
 ## 原理
 
-<Figure name="stage-9/9-16-spring-security/security-boundary" caption="图 1　请求先经过过滤器链，再进入方法权限与业务对象检查" alt="请求经过 SecurityFilterChain 建立认证上下文，fake issuer 通过元数据发现后进入 ReportService.read 的方法权限，最后按角色和资源所有者允许或拒绝。" />
+### 请求先过一串过滤器
 
-`SecurityFilterChain` 处理 HTTP 请求，`@PreAuthorize` 处理方法调用。OAuth client registration 描述授权端点和回调地址，OIDC issuer 是身份声明的完整签发者地址。登录成功处理器只接受单个斜杠开头的站内路径。
+先只加 `spring-boot-starter-security`，写一个普通的控制器，什么都不配置：
+
+```text title="demo.DefaultLock 的输出"
+GET /hello：401
+浏览器打开网页时：302，跳到 /login
+这条链上的过滤器，按执行的顺序：
+  DisableEncodeUrlFilter
+  WebAsyncManagerIntegrationFilter
+  SecurityContextHolderFilter
+  HeaderWriterFilter
+  CsrfFilter
+  LogoutFilter
+  UsernamePasswordAuthenticationFilter
+  DefaultResourcesFilter
+  DefaultLoginPageGeneratingFilter
+  DefaultLogoutPageGeneratingFilter
+  BasicAuthenticationFilter
+  RequestCacheAwareFilter
+  SecurityContextHolderAwareRequestFilter
+  AnonymousAuthenticationFilter
+  ExceptionTranslationFilter
+  AuthorizationFilter
+```
+
+过滤器（`Filter`）和 Express 的中间件是一回事：拿到请求和响应，调用 `chain.doFilter` 就交给下一个，不调用就到此为止。它们排在控制器前面。
+
+这一串叫**安全过滤器链**，类型是 `SecurityFilterChain`。你自己声明一个这个类型的 Bean，默认的就让位，和 9.12 讲的自动配置一样：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/security/src/main/java/demo/WhereItStops.java" region="chain"
+```
+
+`HttpSecurity` 是一个构建器，每个方法打开或调整一个功能，也就是往链上加、换一个过滤器。`authorizeHttpRequests` 里的规则**从上往下匹配，碰到第一条就停**，所以 `anyRequest()` 只能放在最后。最后一条写 `authenticated()` 或 `denyAll()`，以后新加的地址忘了写规则，也是关着的。
+
+`ada` 和 `root` 的口令是示例用的假值，只在本机的内存里。后面的 `secrets-scan: allow` 告诉课程仓库的密钥扫描，这是故意写的。真实项目不能这样写：口令和密钥不进代码，从环境变量或密钥管理服务里取。
+
+### 401 和 403 从哪里来
+
+对这条链发几个请求：
+
+```text title="demo.WhereItStops 的输出"
+没带凭据 GET /health → 200
+没带凭据 GET /notes → 401
+ada，密码写错 GET /notes → 401
+ada GET /notes → 200
+ada GET /admin/usage → 403
+root GET /admin/usage → 200
+```
+
+- **401** 是「不知道你是谁」：没带凭据，或者带了但不对。
+- **403** 是「知道你是谁，但这件事你不能做」。
+
+它们不是同一个地方发出来的：
+
+<Figure
+  name="stage-9/9-16-spring-security/filter-chain"
+  alt="流程图，请求从上到下依次经过 SecurityContextHolderFilter、CsrfFilter、认证过滤器、AnonymousAuthenticationFilter、ExceptionTranslationFilter、AuthorizationFilter，最后到控制器和服务。CsrfFilter 发现写操作没带令牌或令牌不对，由 AccessDeniedHandler 返回 403；认证过滤器发现凭据带了但不对，由 AuthenticationEntryPoint 返回 401 或跳去登录页；AuthorizationFilter 和服务方法上的 @PreAuthorize 不通过时抛出异常，回到 ExceptionTranslationFilter，匿名的返回 401 或跳去登录页，有身份的返回 403"
+  caption="图 1　三个地方会拒绝请求：CSRF、认证、授权"
+/>
+
+最容易看漏的是 `ExceptionTranslationFilter`。`AuthorizationFilter` 只会抛出「拒绝访问」这一种异常，不分 401 和 403。排在它前面的 `ExceptionTranslationFilter` 接住异常，看当前是不是匿名的：是，就交给 `AuthenticationEntryPoint`，请对方去认证；不是，就交给 `AccessDeniedHandler`，返回 403。
+
+这些平时都不打印。遇到说不清的 401、403，在 `application.yml` 里把 `logging.level.org.springframework.security` 设成 `trace`，再看请求停在哪里：
+
+```text title="demo.TraceLog 的输出（节选）"
+---- 没带凭据，GET /notes
+Securing GET /notes
+Invoking DisableEncodeUrlFilter (1/12)
+…
+Invoking AuthorizationFilter (12/12)
+Authorizing GET /notes
+Sending AnonymousAuthenticationToken to authentication entry point since access is denied
+Securing GET /error
+…
+---- ada，GET /admin/usage
+Securing GET /admin/usage
+…
+Checking authorization on GET /admin/usage using AuthorityAuthorizationManager[authorities=[ROLE_ADMIN]]
+Sending UsernamePasswordAuthenticationToken to access denied handler since access is denied
+Responding with 403 status code
+Securing GET /error
+```
+
+请求停在哪个过滤器，最后一次 `Invoking` 就是它。练习里的工单台也能这样看，第 4 步的最后会试一次。
+
+注意 `Securing GET /error`。Spring Boot 出错时会在内部再转发一次到 `/error`，由它生成错误内容，这次转发**也要过安全检查**。`/error` 没有放行的话，不登录访问一个公开却不存在的地址，得到的不是 404，而是 401。所以下面练习里的规则把 `/error` 也放行了。
+
+### 认证的结果放在哪里
+
+认证通过以后，身份存在 `SecurityContextHolder` 里，哪里都能取：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/security/src/main/java/demo/WhoAmI.java" region="controller"
+```
+
+```text title="demo.WhoAmI 的输出"
+ada 登录后
+   类型：UsernamePasswordAuthenticationToken
+   名字：ada
+   权限：[ROLE_USER]
+   已认证：true
+   别的线程里：null
+没有登录，访问公开的地址
+   类型：AnonymousAuthenticationToken
+   名字：anonymousUser
+   权限：[ROLE_ANONYMOUS]
+   已认证：true
+   别的线程里：null
+```
+
+- `Authentication` 是「谁」：名字、一组权限。不同的登录方式类型不同，会话登录、JWT 登录各有各的，但 `getName()` 和 `getAuthorities()` 都有。
+- **权限只是字符串**。`hasRole("ADMIN")` 查的是有没有 `ROLE_ADMIN` 这个字符串，`hasAuthority("ROLE_ADMIN")` 和它一样。前缀对不上，管理员也会得到 403。
+- 没登录时放的是一个匿名身份，`isAuthenticated()` 也是 `true`。要判断有没有登录，别用它。
+- 它存在 `ThreadLocal` 里，和 9.15 的事务连接一样，**换了线程就没有**。要在别的线程里用，就在提交任务之前把用户名取出来，当参数传过去。
+
+控制器里不用每次都写这一长串，参数写 `Principal who` 或 `Authentication who`，Spring MVC 会把当前身份传进来。
+
+### 自己写一个认证过滤器
+
+夜里跑的定时任务要调用接口，约定好带一个密钥。认证过滤器做的事就是：**认得出来，就把身份放进去**。
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/security/src/main/java/demo/ApiKeys.java" region="filter"
+```
+
+- 认不出来时它什么也不做，照样往下走，由后面的授权规则拒绝。这样公开的地址不受影响，拒绝的逻辑也只有一处。
+- 新建一个 `SecurityContext` 再放进去，不要改现有的那个，它可能正被同一个会话的另一个请求使用。
+- 比较密钥用 `MessageDigest.isEqual`，花的时间不会泄露前面几位猜对了没有。2.14 用的是 `timingSafeEqual`。
+
+被拒绝时，默认的 401 没有内容。接口的调用方要 JSON，就换掉 `AuthenticationEntryPoint`：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/security/src/main/java/demo/ApiKeys.java" region="entry-point"
+```
+
+再把它们接到链上：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/security/src/main/java/demo/ApiKeys.java" region="chain"
+```
+
+```text title="demo.ApiKeys 的输出"
+密钥不对：401 {"error":{"code":"unauthorized","message":"密钥不对"}}
+GET：今天的任务
+POST：开始执行
+服务端种下的 Cookie：{}
+GET /other：这个地址没有任何一条链管
+```
+
+`securityMatcher` 说的是这条链管哪些地址。一个应用可以有好几条链，**一个请求只走第一条匹配的**，用 `@Order` 排先后。最后一行是要当心的地方：自己声明了链，默认的那条就没了，没有哪条链匹配的地址**完全不设防**。所以最后总要有一条不写 `securityMatcher` 的链兜底。
+
+<Callout type="warning" title="别给安全过滤器贴 @Component">
+  Spring Boot 会把每个 `Filter` 类型的 Bean 都注册给 Tomcat，于是它不只在这条链上执行，每个请求都会经过它（`demo.FilterTwice` 可以看到）。像上面那样直接 `new`，或者声明一个 `FilterRegistrationBean`，把 `enabled` 设成 `false`。
+</Callout>
+
+### CSRF：看凭据是谁带上的
+
+自己写表单登录之后，第一个 `POST` 多半会得到 403：
+
+```text title="demo.Sessions 的输出（节选）"
+POST /notes，只带 Cookie：403
+GET /csrf：{"token":"VG0Fp3…","headerName":"X-CSRF-TOKEN","parameterName":"_csrf"}
+POST /notes，再带上令牌：存好了
+```
+
+这是 `CsrfFilter` 拦下的。Cookie 由浏览器自动带上，你登录着工单台，打开了一个恶意网页，它里面的表单提交到工单台，浏览器也会带上你的 Cookie。服务端只看 Cookie，分不清是谁点的。这叫**跨站请求伪造**（CSRF）。
+
+办法是再要一样东西：一个随机的令牌，存在会话里，页面取到以后放进请求头。恶意网页能让浏览器发请求，却读不到这个令牌。`GET`、`HEAD`、`OPTIONS`、`TRACE` 不检查，因为它们不应该修改数据，所以**不要用 `GET` 做写操作**。
+
+什么时候可以关掉？看凭据是谁带上的：
+
+| 凭据 | 谁带上的 | CSRF 防护 |
+| --- | --- | --- |
+| 会话 Cookie | 浏览器自动带 | 必须开 |
+| HTTP Basic，在浏览器的弹窗里输入过 | 浏览器自动带 | 必须开 |
+| `Authorization: Bearer …`，由代码写进请求头 | 调用方自己带 | 可以关 |
+
+所以关掉 CSRF 有一个前提：**这条链不认任何浏览器会自动带的东西**。只写 `csrf.disable()` 不够，还要写 `SessionCreationPolicy.STATELESS`，它让这条链既不创建会话，也不读已有的会话。名字很像的 `NEVER` 只是不创建，已有的照样认，练习的判题会检查这一点。
+
+`SameSite=Lax` 的 Cookie 也能挡住大部分跨站的 `POST`，2.14 讲过，它是多一层保险，不能代替令牌。
+
+### 用公司账号登录
+
+公司里有统一的账号，工单台不该自己存密码。真要自己存，交给 `PasswordEncoder` 去算和比对，用 `PasswordEncoderFactories.createDelegatingPasswordEncoder()` 建一个，它默认用 bcrypt，道理和 2.14 讲过的一样。示例里的 `{noop}` 表示明文，只能用来演示。做法就是 2.14 讲过的 OAuth 2.0 授权码加 PKCE，多了一样东西：换令牌时，除了访问令牌，还会得到一个 **ID Token**。
+
+- 访问令牌给**接口**看，内容怎么写由对方定。
+- ID Token 给**本站**看，是一个签了名的 JWT，写着登录的是谁、谁签发的、签发给谁、什么时候过期。
+
+加上 ID Token 的这套约定叫 **OpenID Connect**（OIDC），管账号的一方叫**身份提供方**。
+
+<Figure
+  name="stage-9/9-16-spring-security/login-sequence"
+  alt="时序图，参与者从左到右是浏览器、工单台、授权端点、令牌端点和公钥端点，后三个属于公司的身份提供方。1：浏览器 GET /me；工单台生成 state、nonce、code_verifier 存进会话。2：302 跳走，带 state、nonce、challenge。3：浏览器打开公司的登录页登录。4：302 回本站，带 code、state。5：浏览器 GET 回调地址；工单台核对 state 和会话里的一样。6：工单台把 code、code_verifier、客户端密钥发给令牌端点；令牌端点核对 SHA-256(verifier) 和 challenge 一样。7：返回 ID Token 和访问令牌。8、9：工单台取公钥。工单台验签名、iss、aud、exp、nonce，换会话编号。10：302 回 /me"
+  caption="图 2　授权码加 PKCE 的十步，黄色是各自生成和核对的东西"
+/>
+
+课里的身份提供方是一个本地的小服务 `FakeIdp`，只用 JDK 写成，和真的一样有授权、令牌、公钥三个端点，签的是真的 RS256。签名用的密钥对每次启动现生成，只在内存里。跟着它走一遍，每一跳都打印出来：
+
+```text title="demo.LoginSteps 的输出"
+1. GET /me
+   302
+2. GET 本站/oauth2/authorization/company
+   302
+3. GET 公司/authorize
+        response_type=code
+        client_id=desk-web
+        scope=openid
+        state=PP2pn5K_…=
+        redirect_uri=本站/login/oauth2/code/company
+        nonce=Pa1QW4n1…
+        code_challenge=joan7ZOU…
+        code_challenge_method=S256
+        user=ada
+   302
+4. GET 本站/login/oauth2/code/company
+        code=_pTLzdkP…
+        state=PP2pn5K_…=
+   302
+5. GET 本站/me
+        continue
+   200 {"sub":"ada","aud":["desk-web"],"roles":["USER"],"iss":"http://127.0.0.1:54079","exp":"2026-12-22T11:18:02Z","iat":"2026-12-22T11:08:02Z","nonce":"Pa1QW4n1…"}
+本站的服务端去换令牌时带的参数：
+   grant_type=authorization_code
+   code=_pTLzdkP…
+   redirect_uri=本站/login/oauth2/code/company
+   code_verifier=Jv_EYglw…
+```
+
+`user=ada` 是示例加的，代替在登录页上点一下。第 2 步和第 4 步的两个地址是 Spring Security 提供的，不用写控制器。`company` 是配置里起的名字。
+
+令牌端点核对三件事：授权码只能用一次，回调地址和之前的一样，`code_verifier` 的哈希等于之前的 `code_challenge`：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/security/src/main/java/demo/FakeIdp.java" region="token"
+```
+
+真的身份提供方还要多核对两样，`FakeIdp` 为了简单没做：客户端编号和密钥对不对，这样别人拿到授权码也冒充不了工单台；回调地址是不是事先登记过的，不然授权码会被送到别人的网站。
+
+<Callout type="warning" title="有客户端密钥时，PKCE 默认不开">
+  Spring Security 只给没有密钥的公开客户端自动带上 `code_challenge`。有密钥的服务端应用要自己打开，练习第 3 步会写。RFC 9700 建议这类客户端也用 PKCE。
+</Callout>
+
+### 每一项检查各防什么
+
+让身份提供方每次在一个地方出错，看登录停在哪里：
+
+```text title="demo.Tampered 的输出（节选）"
+NONE → 登录成功
+SIGNATURE → 401 invalid_id_token Signed JWT rejected: Invalid signature
+ISSUER → 401 invalid_id_token The ID Token contains invalid claims: {iss=http://127.0.0.1:9/other-company}
+AUDIENCE → 401 invalid_id_token The ID Token contains invalid claims: {aud=[another-app]}
+NONCE → 401 invalid_nonce null
+改掉回调里的 state → 401 authorization_request_not_found null
+   请求令牌端点的次数：0
+```
+
+不查会怎样：
+
+- **`state`**：攻击者拿自己的授权码拼一个回调地址，骗你点开，你就登录进了**他的**账号，之后写的东西他都看得到。
+- **`code_verifier`**（PKCE）：授权码从日志或浏览器历史里泄露，别人抢先拿去换令牌。
+- **签名**：谁都能自己写一个 JWT，`sub` 想填谁就填谁。
+- **`iss`**（谁签发的）：接了好几家身份提供方时，一家签发的令牌被当成另一家的，而两家的 `sub` 可能重名。
+- **`aud`**（签发给谁的）：你在另一个应用登录，那个应用拿着你的令牌来登录这里。
+- **`exp`**（过期时间）：几个月前泄露的令牌今天还能用。检查时允许 60 秒误差，因为两边的时钟不会完全一样。
+- **`nonce`**：以前某次登录的 ID Token 被塞进这一次。它签名对、没过期，只是不属于这次登录。
+
+这几项都由 Spring Security 来查，不用自己写，但有一项**取决于配置怎么写**：`iss` 只在配置了 `issuer-uri` 时才查。如果把授权、令牌、公钥三个地址逐个填上，却没写 `issuer-uri`，登录照样成功，`iss` 却没人看。写 `issuer-uri` 还更省事，Spring 会从 `/.well-known/openid-configuration` 读出那几个地址。代价是**启动时就要连得上**身份提供方，连不上应用起不来。
+
+登录成功以后做两件事：
+
+- **换会话编号**。攻击者可以先弄到一个没登录的会话编号，想办法塞进你的浏览器，等你登录。编号不换的话，他手里那个也跟着登录了，这叫**会话固定**。Spring Security 默认会换。
+- **回到最初的地址**。跳走之前它把 `/me` 存进了会话，登录后从会话里取。不要从回调地址的参数里取，那是别人能改的，而且身份提供方也不会帮你带。
+
+### 接口只认令牌
+
+Agent 和别的服务没有浏览器，带的是访问令牌。校验它的一方叫**资源服务器**，配置是 `oauth2ResourceServer`。先看令牌里有什么：
+
+```text title="demo.Tokens 的输出（节选）"
+令牌的三段，前两段解开以后：
+   {"alg":"RS256","typ":"JWT","kid":"key-1"}
+   {"iss":"http://127.0.0.1:54131","sub":"root","aud":["desk-api"],"iat":1797937686,"exp":1797938286,"roles":["USER","ADMIN"]}
+```
+
+解开只需要 Base64，**谁都看得到**，所以令牌里不放秘密。能信它，是因为第三段的签名：身份提供方用私钥签，大家用公钥验。
+
+配置写到哪一步，才查到哪一步：
+
+```text title="demo.Tokens 的输出（节选）"
+只写 jwk-set-uri：SIGNATURE 401  EXPIRED 401  ISSUER 200  AUDIENCE 200
+写 issuer-uri：SIGNATURE 401  EXPIRED 401  ISSUER 401  AUDIENCE 200
+再加上 audiences：SIGNATURE 401  EXPIRED 401  ISSUER 401  AUDIENCE 401
+```
+
+`AUDIENCE 200` 是最常见的漏洞。公司里几十个应用用同一家身份提供方，签名、签发者都一样，不查 `aud`，任何一个应用拿到的令牌都能调用你的接口。连**给浏览器登录用的 ID Token** 也能当访问令牌用，它的 `aud` 是 `desk-web`，不是 `desk-api`。
+
+剩下两行配置管权限：
+
+```text title="demo.Tokens 的输出（节选）"
+默认的权限：200 root []
+换密钥以后，新令牌：200 root []
+换密钥以后，旧令牌：200 root []
+指定了 roles 和前缀：200 root [ROLE_USER, ROLE_ADMIN]
+```
+
+默认只读 `scope` 或 `scp` 声明，前缀是 `SCOPE_`。公司把角色放在 `roles` 里，就要说明从哪个声明取、加什么前缀。
+
+**换密钥**不需要重启。令牌头里的 `kid` 是签名用的那把钥匙的编号，本地缓存的公钥里没有这个编号时，会重新去取一次。身份提供方也要配合，旧公钥要留到旧令牌全部过期再撤下。如果自己写代码在启动时取一次公钥、一直用着，对方一换密钥，所有请求都是 401。
+
+### 方法上的规则
+
+地址上的规则管不到所有入口。同一份用量统计，接口和页面都能看，将来还可能多一个导出。把规则写在**服务方法**上，从哪里进来都要检查。先贴 `@EnableMethodSecurity` 打开，再用 `@PreAuthorize`：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/security/src/main/java/demo/MethodRules.java" region="reports"
+```
+
+引号里是一段小表达式（SpEL），`hasRole(...)`、`authentication` 可以直接用，`#owner` 是参数，`returnObject` 是返回值。报告 `r1` 是 ada 的，现在以 bob 的身份逐个调用：
+
+```text title="demo.MethodRules 的输出"
+现在是 bob，角色 USER
+count() → Access Denied
+summary()，里面调用了 count() → 一共 1 份
+readAs("bob", "r1") → Report[id=r1, owner=ada]
+read("r1") → Access Denied
+remove("r1") → Access Denied
+还剩：[]
+```
+
+五次调用，三次是错的：
+
+- `summary()` **自己调自己**。注解靠代理生效，`this.count()` 不经过代理，9.12 讲过，9.15 的事务也是同一个原因。
+- `readAs` 的 `owner` 是**调用方传进来的**。bob 说自己是 bob，检查当然通过，拿到的却是 ada 的报告。
+- `remove` 用了 `@PostAuthorize`，它要拿到返回值才能检查，所以**先删了，再拒绝**。它只适合读。方法在事务里，而且拒绝的异常能让事务回滚，才撤得回来。
+
+### 每个对象都要查归属
+
+`readAs` 的错误值得单独说。登录了、角色也对，却能读到别人的那一份，这叫**对象级越权**，在 OWASP 的 API 安全风险里排第一。框架帮不了你，它不知道笔记是谁的。
+
+正确的做法是固定的三步：
+
+1. 按编号把对象从库里**查出来**。
+2. 用**库里记的**所有者，和**已认证的身份**比较。两边都不能来自请求。
+3. 不是自己的，就当作不存在。
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/mll/desk/NoteService.java" region="ownership"
+```
+
+读、改、删都先经过 `owned`，新加一个操作也绕不开它。第 3 步返回 404 而不是 403，和 2.14 一样：返回 403，等于告诉对方这个编号存在。用数据库时，更直接的写法是把条件放进 SQL，`where id = ? and owner = ?`，更新和删除再看影响了几行。
+
+创建时也一样，所有者取自身份，请求体里就不收 `owner` 这个字段。
+
+### 退出和跨域
+
+**退出**默认是 `POST /logout`，会话作废，Cookie 失效，同样要带 CSRF 令牌：
+
+```text title="demo.Sessions 的输出（节选）"
+退出：302
+拿退出前的 Cookie 再访问：302
+```
+
+第二个 302 是跳去登录页，说明会话真的在服务端作废了。但有两样东西不受影响：身份提供方那边还登录着，再点登录可能不用输密码就进来了，要连那边一起退出，得让浏览器再跳到对方的退出地址，对方支持的话，把 `OidcClientInitiatedLogoutSuccessHandler` 配给 `logout` 就行；已经签发的访问令牌到过期之前一直有效，所以它的有效期要短。
+
+**跨域**的配置要告诉安全过滤器链。浏览器发跨域请求前，会先发一个不带凭据的 `OPTIONS` 预检。只在控制器上配置的话，预检还没到控制器，就被要求登录了：
+
+```text title="demo.Cors 的输出"
+没有写 cors：预检 401，允许的来源 （没有）
+写了 cors：预检 200，允许的来源 https://desk.example.com
+写了 cors，别的来源：预检 403，允许的来源 （没有）
+```
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/security/src/main/java/demo/Cors.java" region="with"
+```
+
+### 和 2.14 对照
+
+| | 2.14（Express） | 这一节（Spring Security） |
+| --- | --- | --- |
+| 检查放在哪 | 每个路由自己调用 | 过滤器链，加方法上的注解 |
+| 漏写规则时 | 接口是开着的 | `anyRequest()` 兜底，接口是关着的 |
+| 当前用户 | 函数返回，往下传 | `SecurityContextHolder`，或控制器参数 |
+| 会话 | 自己存、自己发 Cookie | Tomcat 的会话，`JSESSIONID` |
+| CSRF | `SameSite=Lax` | 默认要令牌 |
+| 验 JWT | 用库，自己指定算法 | 配置 `issuer-uri` 和 `audiences` |
+| 授权码加 PKCE | 自己写客户端 | `oauth2Login`，要手动打开 PKCE |
+| 归属检查 | 自己写 | **还是自己写** |
+
+3.10 的 FastAPI 和 8.14 的 axum 也把认证放在中间件里，在读取请求体之前就拒绝，和这里的过滤器链是同一个位置。它们只核对请求头里的密钥，没有登录和会话，所以用不着 CSRF 防护。
 
 ## 动手写
 
-### 第 1 步：锁定资源权限
+回到仓库根目录，把起始代码复制到 `workspace/9.16`：
 
-在 `SecurityPolicy` 中实现管理员和资源所有者规则。先运行测试，观察起始代码已经满足这一步，但后面的端点测试会失败。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.16" />
 
-```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/SecurityPolicy.java" lines="1-20"
-```
+这是工单台的服务端。业务都写好了，但现在所有请求都是 403。源代码在 `src/main/java/com/mll/desk/` 里：
 
-### 第 2 步：接入 fake issuer 和 OAuth client
+| 文件 | 内容 |
+| --- | --- |
+| `SecurityConfig.java` | 第 1、3、4 步改：过滤器链。现在全部拒绝 |
+| `NoteService.java`、`UsageService.java` | 第 2 步改：谁的笔记、谁能看统计 |
+| `ApiController.java` | `/api/**`，给程序调用，带访问令牌 |
+| `DeskController.java` | 首页、`/me`、`/desk/**`，给浏览器用，靠会话 |
+| `JsonDenials.java` | 401 和 403 的 JSON 内容，写好了，等着接上 |
+| `NoteStore.java` | 笔记存在内存里，不管是谁在读写 |
 
-测试启动一个本地 HTTP fake issuer，读取 `/.well-known/openid-configuration`，再由 `FakeIssuerClient` 校验返回的完整 issuer。`SecurityConfig` 同时注册 `fake` client，避免只写静态字符串。
+为了只看安全，请求体没有做校验，`{}` 也能存进去。真实的项目照 9.13 加上 `@Valid`。
 
-```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/FakeIssuerClient.java" lines="1-28"
-```
+另外要改的是 `src/main/resources/application.yml`。
 
-```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/SecurityConfig.java" lines="1-37"
-```
+`src/test/java` 里有 `FakeIdp`，和示例里的是同一个，还有写好的测试 `DeskSecurityTest`。先进练习目录跑一遍：
 
-### 第 2 步快照：接入 fake issuer
-
-```java file="../../../../lessons/stage-9/9-16-spring-security/examples/steps/step2/src/main/java/com/example/security/SecurityConfig.java" lines="1-37"
-```
-
-### 第 3 步：运行方法权限和安全跳转
-
-`ReportService.read` 的 `@PreAuthorize` 会在代理调用时检查角色和 owner。登录成功处理器读取 `continue` 参数并复用安全跳转函数。
-
-```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/ReportService.java" lines="1-12"
-```
-
-```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/example/security/SecurityConfig.java" lines="1-37"
-```
-
-## 常见错误
-
-### 未认证请求仍进入受保护端点
-
-过滤器链的 `anyRequest().authenticated()` 是默认门槛。只返回常量会让匿名请求绕过门槛，测试会在 `authenticatedEndpoint(false)` 处失败。
-
-### issuer 只比较域名
-
-同一域名下的不同路径仍可能是不同签发者。按完整 URI 比较，fake issuer 测试会实际请求本地 HTTP 服务。
-
-### 只有 URL 规则没有方法权限
-
-服务方法可能被其他入口调用。`@EnableMethodSecurity` 配合 `@PreAuthorize`，运行级测试会拒绝普通用户读取他人的报告。
-
-### 登录后直接使用 query 参数跳转
-
-`https://evil.example` 和 `//evil.example` 都会离开当前站点。成功处理器统一调用 `redirectAfterLogin`。
-
-## 自测题
-
-<Quiz type="single" question="匿名请求访问 /reports 时，哪一层首先拒绝它？" options={['SecurityFilterChain 认证规则','前端按钮显示状态','报告 owner 字段检查','OAuth scope 的默认值']} answer={1} explanation="按本节规则判断行为，不能只看表面现象。" />
-
-<Quiz type="single" question="fake issuer 返回 https://fake-idp.local/other 时结果应是什么？" options={['只比较域名后接受','拒绝这个完整 issuer','截掉路径后接受','跳过元数据请求']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
-
-<Quiz type="single" question="普通 USER 读取 owner=bob 的报告，哪项会拒绝？" options={['ReportService 方法权限','请求方法是否为 GET','报告对象的前端按钮','公开缓存的读取策略']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
-
-<Quiz type="single" question="哪个 continue 参数可安全重定向？" options={['https://evil.example','//evil.example','javascript:alert(1)','/reports']} answer={4} explanation="按本节规则判断行为，不能只看表面现象。" />
-
-<Quiz type="single" question="OAuth client registration 至少描述哪组信息？" options={['前端按钮和缓存键','授权端点和回调地址','报告 owner 和日志级别','随机端口和线程名称']} answer={2} explanation="按本节规则判断行为，不能只看表面现象。" />
-
-<Quiz type="single" question="为什么还要做方法权限运行测试？" options={['服务方法可能有多个入口','前端路由已经完成授权','过滤器规则不含资源 owner','issuer 会替代业务角色']} answer={3} explanation="按本节规则判断行为，不能只看表面现象。" />
-
-## 练习
-
-- 管理员可以读取任意报告
-- 普通用户只能读取自己的报告
-- fake issuer 元数据通过真实本地 HTTP 请求校验
-- OAuth client registration 提供 fake 授权、令牌和回调端点
-- 未认证请求不能进入受保护端点
-- 方法权限运行时拒绝普通用户读取他人报告
-- 拒绝外部登录后跳转
-
-```text title="开始"
+```bash
+cd workspace/9.16
 mvn -q test
 ```
 
-```text title="判题"
-mvn -q -DskipTests=false test
+6 条全部失败（截短了）：
+
+```text title="运行输出（节选）"
+[ERROR]   DeskSecurityTest.cannotDeleteOthers:84 Status expected:<404> but was:<403>
+[ERROR]   DeskSecurityTest.cannotReadOthers:75 Status expected:<200> but was:<403>
+[ERROR]   DeskSecurityTest.logsInWithCompanyAccount:117 expected: <{"name":"root","roles":["ROLE_ADMIN","ROLE_USER"]}> but was: <>
+[ERROR]   DeskSecurityTest.onlyAdminsSeeUsage:91 Status expected:<200> but was:<403>
+[ERROR]   DeskSecurityTest.pagesNeedCsrfToken:105 Status expected:<201> but was:<403>
+[ERROR]   DeskSecurityTest.refusesTokensThatAreNotForUs:58 Status expected:<401> but was:<403>
 ```
 
-```text title="看效果"
-mvn -q -DtrimStackTrace=false test
+测试用两种办法扮演登录的人。大部分用 `spring-security-test` 直接指定：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/test/java/com/mll/desk/DeskSecurityTest.java" region="as"
 ```
+
+`MockMvc` 不经过网络，但会走完整的过滤器链。`jwt()` 把身份直接放进去，**跳过了令牌的校验**，所以它测得了归属和角色，测不了 `aud` 漏没漏。令牌的校验要用真的令牌去测。
+
+### 第 1 步：接口认令牌
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/test/java/com/mll/desk/DeskSecurityTest.java" region="tokens"
+```
+
+先写配置。在 `application.yml` 的 `spring:` 下面加上，`security:` 和 `application:` 对齐。两边的一起写好，`resourceserver` 这一步用，`client` 第 3 步登录时用：
+
+```yaml file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/resources/application.yml" region="security"
+```
+
+`${idp.issuer}` 引用的是同一个文件最后写好的地址，测试会换成临时的那个。客户端密钥从环境变量 `IDP_CLIENT_SECRET` 来，文件里的默认值一看就是假的，真的密钥不进仓库。
+
+`jwt` 下面的四行各管一件事，示例里都见过了。
+
+再给 `SecurityConfig` 加一条只管 `/api/**` 的链：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/mll/desk/SecurityConfig.java" region="api"
+```
+
+`JsonDenials` 同时实现了 `AuthenticationEntryPoint` 和 `AccessDeniedHandler`。写在 `oauth2ResourceServer` 里，没带令牌和令牌不对两种 401 都由它回答。如果只写在 `exceptionHandling` 里，令牌不对时用的还是默认的，没有 JSON，回头看图 1，这两种 401 出自不同的地方。
+
+原来那条链排在第二，管其余的地址。先只放行首页：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/steps/step1/src/main/java/com/mll/desk/SecurityConfig.java" region="desk"
+```
+
+导入让编辑器补上，`Order` 选 `org.springframework.core.annotation` 里的，`Customizer` 选 `org.springframework.security.config` 里的。
+
+回到仓库根目录运行 `pnpm lesson test 9.16`，15 条要求中应满足 3 条。
+
+### 第 2 步：谁的笔记，谁能看统计
+
+现在带着令牌能调用接口了，但 bob 也能读、能删 ada 的笔记：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/test/java/com/mll/desk/DeskSecurityTest.java" region="others"
+```
+
+删除的测试不只看状态码，还去库里看笔记在不在。只看状态码，发现不了「先删了，再拒绝」。
+
+`NoteService` 从 `list` 到 `remove` 换成「每个对象都要查归属」那一节的代码，包括新加的 `owned`。
+
+再看用量统计：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/test/java/com/mll/desk/DeskSecurityTest.java" region="usage"
+```
+
+第 1 步的链已经给 `/api/admin/**` 写了规则，`/desk/usage` 却是另一个地址。规则写到方法上，两个入口都管。`UsageService` 里：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/mll/desk/UsageService.java" region="usage"
+```
+
+再到 `SecurityConfig` 类上打开方法安全，漏了它，`@PreAuthorize` 不会报错，也不起作用：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/steps/step2/src/main/java/com/mll/desk/SecurityConfig.java" region="class"
+```
+
+判题应满足 5 条。用量统计那一条还没满足，因为页面还登录不了。
+
+### 第 3 步：用公司账号登录
+
+配置第 1 步已经写好了：`client` 下面的 `provider` 说明身份提供方在哪里，`registration` 说明我们是它的哪个客户端。`desk` 这条链换成：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/examples/steps/step3/src/main/java/com/mll/desk/SecurityConfig.java" region="desk"
+```
+
+- `oauth2Login` 加上了跳走和回调两个过滤器，图 2 的十步里，本站要做的它都做了。
+- `withPkce` 换掉生成授权请求的那一步，补上 `code_challenge`，换令牌时也会带上 `code_verifier`。
+- 没有写 `csrf`，它默认就是开着的。
+- 没登录时，页面脚本里的 `fetch('/desk/notes')` 得到的也是 302，不是 401。`fetch` 会跟着跳到公司的登录页，那是另一个来源，最后只剩一个跨域错误。要让脚本得到 401，在这条链的 `exceptionHandling` 里用 `defaultAuthenticationEntryPointFor`，给请求头 `Sec-Fetch-Mode` 是 `cors` 的请求换成 `HttpStatusEntryPoint`。脚本收到 401，再把整个页面跳到 `/me`。
+
+登录的测试真的走一遍跳转，`Browser` 只记 Cookie，不自动跳：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/test/java/com/mll/desk/DeskSecurityTest.java" region="login"
+```
+
+判题应满足 14 条，六项检查都在里面。这一条测试却还没过：`roles` 里没有 `ROLE_ADMIN`。
+
+### 第 4 步：角色也从 ID Token 里来
+
+第 1 步配置的 `roles` 只管访问令牌。浏览器登录走的是另一条路，默认只有 `OIDC_USER` 和 `SCOPE_openid` 两个权限，管理员登录了也看不到统计。加一个 Bean：
+
+```java file="../../../../lessons/stage-9/9-16-spring-security/solution/src/main/java/com/mll/desk/SecurityConfig.java" region="roles"
+```
+
+`oauth2Login` 会自己找到这个类型的 Bean，登录时用它换一遍权限。这样两个入口的角色来自同一个声明，`hasRole('ADMIN')` 只要写一次。
+
+判题 15 条全部满足后，在仓库根目录看看效果：
+
+```bash
+pnpm lesson demo 9.16 --mine
+```
+
+```text title="运行输出（节选）"
+── 1. 接口：没带令牌，带着令牌
+   GET /api/notes
+      401 {"error":{"code":"unauthorized","message":"没有带访问令牌，或者令牌无效"}}
+   ada POST /api/notes
+      201 {"id":"n1","owner":"ada","text":"续约合同"}
+── 2. 归属：bob 想看、想删 ada 的笔记
+   bob GET /api/notes/n1
+      404 {"error":{"code":"not_found","message":"笔记不存在"}}
+   bob DELETE /api/notes/n1
+      404 {"error":{"code":"not_found","message":"笔记不存在"}}
+   ada GET /api/notes/n1
+      200 {"id":"n1","owner":"ada","text":"续约合同"}
+── 3. 角色：用量统计
+   ada GET /api/admin/usage
+      403 {"error":{"code":"forbidden","message":"没有权限"}}
+   root GET /api/admin/usage
+      200 {"ada":1}
+── 4. 浏览器：用公司账号登录，写一条笔记
+   ada 打开 /me，一路跳转以后
+      200 {"name":"ada","roles":["ROLE_USER"]}
+   POST /desk/notes，只带 Cookie
+      403 {"status":403,"error":"Forbidden","path":"/desk/notes"}
+   POST /desk/notes，再带上 CSRF 令牌
+      201 {"id":"n2","owner":"ada","text":"页面上写的"}
+   ada 打开 /desk/usage
+      403 {"status":403,"error":"Forbidden","path":"/desk/usage"}
+```
+
+第 4 幕的两个 403 格式和前面不一样，还省去了 `timestamp`：`JsonDenials` 只接在 `/api/**` 那条链上，页面这边用的是 Spring Boot 默认的错误内容。
+
+想自己在浏览器里点一遍，进入 `workspace/9.16`，运行：
+
+```bash
+node ../../lessons/stage-9/9-16-spring-security/examples/serve.mjs
+```
+
+它把工单台起在 `http://127.0.0.1:8080`，身份提供方起在 9400 端口，按 Ctrl+C 结束。打开首页点「用公司账号登录」，选 ada 或 root，再看两个人打开「每个人的用量」有什么不同。打开开发者工具的网络面板，勾上保留日志，图 2 的几次跳转都在里面。
+
+工单台的日志也打在这个终端里。把 `application.yml` 最后三行的 `#` 去掉，重新运行。登录后，在开发者工具的控制台里执行 `fetch('/desk/notes', { method: 'POST' })`，终端里会看到它停在哪里（省去了每行前面的时间和类名）：
+
+```text title="运行输出（节选）"
+Securing POST /desk/notes
+…
+Invoking CsrfFilter (5/16)
+…
+Did not find a CSRF token in the [X-CSRF-TOKEN] request header
+Did not find a CSRF token in the [_csrf] request parameter
+Invalid CSRF token found for http://127.0.0.1:8080/desk/notes
+Responding with 403 status code
+```
+
+`pnpm lesson demo` 只显示结果，看不到这些日志。
+
+## 常见错误
+
+<Callout type="warning" title="所有地址都放行了，测试还是绿的">
+  调试时写了 `anyRequest().permitAll()`，忘了改回来。测试只查了「能访问」，没查「不能访问」。每条规则都要有一个应该被拒绝的测试：没登录的、角色不够的、别人的数据。
+</Callout>
+
+<Callout type="warning" title="登录了就能看别人的数据">
+  只查了登录和角色，没查这个对象是谁的；或者拿请求里传来的 `owner` 去比较。按编号查出来，用库里的所有者和已认证的身份比。
+</Callout>
+
+<Callout type="warning" title="返回 403 时，别人的数据已经被删掉了">
+  修改和删除的方法用了 `@PostAuthorize`，它在方法执行完以后才检查。先查归属，再动数据。
+</Callout>
+
+<Callout type="warning" title="别的应用的令牌也能调用我们的接口">
+  没有配置 `audiences`。签名和签发者都对，只能说明令牌是公司签发的，不能说明是签发给你的。
+</Callout>
+
+<Callout type="warning" title="管理员也得到 403">
+  先打印 `getAuthorities()`。要是空的，是没说明从哪个声明取角色；要是 `ADMIN`，是少了 `ROLE_` 前缀。
+</Callout>
+
+<Callout type="warning" title="登录后保存总是 403，于是关掉了 CSRF">
+  页面没有带 CSRF 令牌。靠 Cookie 认人的链不能关，让页面先取令牌，再放进请求头。
+</Callout>
+
+<Callout type="warning" title="授权请求里没有 code_challenge">
+  有客户端密钥时，PKCE 默认不开。用 `OAuth2AuthorizationRequestCustomizers.withPkce()` 打开。
+</Callout>
+
+<Callout type="warning" title="该返回 403 的，变成了 500">
+  `@RestControllerAdvice` 里写了处理 `Exception` 的方法，把 `@PreAuthorize` 抛出的拒绝异常也接住了，`ExceptionTranslationFilter` 就等不到它。给 `AccessDeniedException` 单独写一个处理方法，在里面原样抛出去。
+</Callout>
+
+## 自测题
+
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="没有登录的人访问 `/admin/usage`，规则是 `hasRole('ADMIN')`，链上配置的是 HTTP Basic。返回 401 还是 403，由谁决定？"
+  options={['403，`AuthorizationFilter` 发现没有角色，直接返回', '401，`BasicAuthenticationFilter` 发现没带密码，直接返回', '401，`ExceptionTranslationFilter` 接住拒绝的异常，看到当前是匿名的', '403，`CsrfFilter` 先拦下了']}
+  answer={3}
+  explanation="AuthorizationFilter 只抛异常，不写响应。没带密码时 BasicAuthenticationFilter 什么也不做，照样往下走，带了但不对时它才返回 401。CsrfFilter 不检查 GET。"
+/>
+
+<Quiz
+  type="single"
+  question="资源服务器只配置了 `jwk-set-uri`，指向公司的公钥地址。下面哪个令牌还会被拒绝？"
+  options={['签名对、已经过期一小时的', '签名对、签发给另一个应用的', '签名对、`iss` 写着另一个地址的', '同一家公司签发的 ID Token，没过期']}
+  answer={1}
+  explanation="只有公钥地址时，查的是签名和时间。aud 要配置 audiences 才查，iss 要配置 issuer-uri 才查。ID Token 也是同一把私钥签的，没有 aud 检查就拦不住。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪几条链可以关掉 CSRF 防护？"
+  options={['会话登录的页面，Cookie 设了 `SameSite=Lax`', '只认 `Authorization: Bearer`，会话策略是 `STATELESS`', '会话登录的页面，所有写操作都收 JSON', '只认自定义请求头里的密钥，不读会话，给定时任务调用']}
+  answer={[2, 4]}
+  explanation="看凭据是不是浏览器自动带上的。第 2、4 项的凭据都由调用方自己写进请求头，别的网站没法让浏览器带上。第 1、3 项靠 Cookie 认人，SameSite 和 JSON 都能挡住一部分，但各有例外，只能当多一层保险。"
+/>
+
+<Quiz
+  type="single"
+  question="攻击者用自己的账号走到第 4 步，拿到带着他的 `code` 的回调地址，不自己打开，而是骗你点开。哪一项检查先拦下？"
+  options={['ID Token 的签名', '回调里的 `state`', 'ID Token 的 `aud`', 'ID Token 的过期时间']}
+  answer={2}
+  explanation="你的会话里没有这次登录的 state，对不上，还没去换令牌就拒绝了。这个授权码换来的 ID Token 是真的，签名、aud、过期时间都没有问题，只是登录的是他。"
+/>
+
+<Quiz
+  type="single"
+  question="`@PreAuthorize('#note.owner == authentication.name')` 贴在 `update(Note note)` 上，`note` 由请求体的 JSON 转换而来，方法里按 `note.id` 更新。这样安全吗？"
+  options={['安全，表达式比较了所有者和登录的人', '安全，只要再加上 `@EnableMethodSecurity`', '不安全，应该换成 `@PostAuthorize`', '不安全，`owner` 是请求里传来的，填自己的名字就通过了']}
+  answer={4}
+  explanation="两边只有一边可信。bob 发送 owner 为 bob、id 为 ada 的笔记，检查通过，改的却是 ada 的。要按 id 从库里查出来，用库里的 owner 比较。@PostAuthorize 执行时数据已经改完了。"
+/>
+
+<Quiz
+  type="multi"
+  question="`UsageService.count()` 贴了 `@PreAuthorize(&quot;hasRole('ADMIN')&quot;)`，普通用户却拿到了结果。可能是什么原因？"
+  options={['没有贴 `@EnableMethodSecurity`', '普通用户没有任何角色', '是同一个类里的 `summary()` 调用了它', '地址的规则里写的是 `authenticated()`']}
+  answer={[1, 3]}
+  explanation="没有打开方法安全，注解没人读；自己调自己，不经过代理，两种情况都不报错。没有角色只会被拒绝。地址的规则放行以后，方法上的规则照样会检查，两层互不影响。"
+/>
+
+<Quiz
+  type="single"
+  question="用 `MockMvc` 加 `jwt()` 写的测试全部通过，上线后却发现另一个应用的令牌也能用。为什么测试没发现？"
+  options={['`MockMvc` 不经过过滤器链', '`jwt()` 直接放入身份，没有经过令牌的校验', '测试里没有启动数据库', '`jwt()` 生成的令牌已经过期']}
+  answer={2}
+  explanation="jwt() 跳过的正是解码和校验这一步，适合测归属和角色。过滤器链是走了的，不然没登录时也不会返回 401。aud、iss、签名要用真的签出来的令牌去测，像练习里的 FakeIdp 那样。"
+/>
+
+## 练习
+
+在 `workspace/9.16` 里按「动手写」给工单台接上认证和授权。判题会启动应用和一个假的身份提供方，发真实的请求，检查 15 条要求。下面的命令都在仓库根目录执行：
+
+- 浏览器打开需要登录的地址，走完授权码加 PKCE 的流程后登录成功，回到原来的地址
+- 回调里的 state 和发起登录时的不一样，不能登录，也不去换令牌
+- ID Token 的签名和公钥对不上，不能登录
+- ID Token 的 iss 不是配置的身份提供方，不能登录
+- ID Token 的 aud 不是本站，不能登录
+- ID Token 已经过期，不能登录
+- ID Token 的 nonce 不是这次登录的，不能登录
+- 调用接口要带有效的访问令牌：没带、伪造、过期、别家签发、签发给别人的都返回 401 和 JSON
+- 用量统计只有管理员能看：普通用户从接口和页面访问都返回 403
+- 身份提供方换了签名密钥，不用重启，新旧令牌都能用
+- 退出以后，退出前的会话 Cookie 不能再用
+- 浏览器登录后，写操作要带 CSRF 令牌；带访问令牌的接口不需要，也不认会话 Cookie
+- 只能读到自己的笔记：读别人的和读不存在的，返回一样的 404
+- 只能改、删自己的笔记：动别人的返回 404，数据不变
+- 首页不登录也能看，请求写错时能看到真正的错误；后来新加、没写进规则的地址，不登录看不到
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.16" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.16" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.16 --mine" />
+
+做完后还有两个选做题，不判题：
+
+1. 给 `/desk/notes/{id}` 加上删除。先写测试：不带 CSRF 令牌的被拒绝，删别人的返回 404，数据还在。归属检查要不要再写一遍？
+2. 会话和笔记现在都在内存里，重启就没了，起两份也不共享。想一想分别该换成什么，换了以后 `SecurityConfig` 要不要改。
 
 ## 小结
 
-过滤器链建立认证门槛，OAuth client registration 描述授权流程，issuer 校验身份来源，方法权限保护资源所有者关系，成功处理器限制登录后跳转。
+- 请求先过安全过滤器链。CSRF 不对是 403，凭据不对是 401，授权不通过时匿名的 401、有身份的 403。
+- 一个请求只走第一条匹配的链。最后要有一条兜底的链，规则的最后一条是 `anyRequest()`，默认关着。
+- 身份在 `SecurityContextHolder` 里，跟着线程走。权限是字符串，角色要带 `ROLE_` 前缀。
+- 浏览器自动带上的凭据要防 CSRF。不认会话、只认请求头里的令牌，才能关掉。
+- 登录用授权码加 PKCE。`state` 在换令牌之前核对，签名、`iss`、`aud`、过期时间、`nonce` 在拿到 ID Token 以后核对。
+- 写 `issuer-uri` 才查 `iss`，写 `audiences` 才查 `aud`。
+- 方法上的规则靠代理生效，自己调自己不检查。`@PostAuthorize` 不能用在写操作上。
+- 归属检查框架不管：按编号查出来，用库里的所有者和已认证的身份比，不是自己的返回 404。
 
 ## 延伸阅读
 
-- [Spring Security OAuth2 Login](https://docs.spring.io/spring-security/reference/servlet/oauth2/login/core.html)
-- [Spring Security method security](https://docs.spring.io/spring-security/reference/servlet/authorization/method-security.html)
-- [OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0.html)
+<ReadingList
+  links={[
+    { title: 'Spring Security 官方文档：整体结构', href: 'https://docs.spring.io/spring-security/reference/servlet/architecture.html' },
+    { title: 'Spring Security 官方文档：CSRF', href: 'https://docs.spring.io/spring-security/reference/servlet/exploits/csrf.html' },
+    { title: 'Spring Security 官方文档：JWT 资源服务器', href: 'https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html' },
+    { title: 'Spring Security 官方文档：方法安全', href: 'https://docs.spring.io/spring-security/reference/servlet/authorization/method-security.html' },
+    { title: 'OpenID Connect Core 1.0', href: 'https://openid.net/specs/openid-connect-core-1_0.html' },
+    { title: 'RFC 9700：OAuth 2.0 安全最佳实践', href: 'https://www.rfc-editor.org/rfc/rfc9700' },
+    { title: 'OWASP：对象级授权失效', href: 'https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/' },
+  ]}
+/>

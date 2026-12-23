@@ -134,6 +134,59 @@ JavaScript 的生成器函数也是这样。错误离调用的地方越远越难
 - 文件按行迭代只把 `\n`、`\r\n`、`\r` 当成换行。`str.splitlines()` 认的换行符更多，包括 U+2028（行分隔符）这类字符（[文档列出了全部](https://docs.python.org/zh-cn/3/builtins/stdtypes.html#str.splitlines)）。JSON 字符串里可以原样出现 U+2028，用 `splitlines()` 会把这一行切成两半，后面的行号也都错了。
 - `open` 一定写 `encoding="utf-8"`。Python 3.15 起默认就是 UTF-8（[PEP 686](https://peps.python.org/pep-0686/)），之前的版本默认用系统的编码，Windows 上读中文会出错。
 
+### 有一行写坏了：按字节读，一行一行解码
+
+日志是一边运行一边写的，进程随时可能被杀掉或断电。UTF-8 里一个汉字占 3 个字节，写到一半停下，最后一个字可能只剩两个字节。重启后程序另起一行接着写，这条残缺的行就留在了文件中间。下面造一份这样的日志，5 行里坏了两行：
+
+```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/truncated.py" region="make"
+```
+
+先按平常的文本方式读：
+
+```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/truncated.py" region="text"
+```
+
+```text title="运行输出（节选）"
+① open(path, encoding='utf-8')
+  UnicodeDecodeError： 'utf-8' codec can't decode bytes in position 81-82: invalid continuation byte
+```
+
+第 1、2 行是好的，也没有读到。文本文件对象不是一行一行解码的：它一次读进一块字节、整块解码，再切成行。这块里有一处坏字节，整块都解不开，异常在 `for` 取下一行时抛出，循环就此结束。坏一行，同一块里排在它前面的行、后面的所有行都跟着丢了。`try` 写在循环体里也接不到它。
+
+`open` 有个参数 `errors="replace"`，把解不开的字节换成占位符 `�`，Node 的 `buffer.toString('utf8')` 就是这样做的：
+
+```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/truncated.py" region="replace"
+```
+
+```text title="运行输出（节选）"
+② 加上 errors='replace'
+  第 1 行： {"seq": 0, "text": "你好"}
+  第 2 行： {"seq": 1, "text": "你好"}
+  第 3 行： {"seq": 2, "text": "你�
+  第 4 行： {"seq": 3, "text": "你�"}
+  第 5 行： {"seq": 4, "text": "你好"}
+```
+
+不报错了，但第 4 行成了问题：括号引号都在，`json.loads` 能解析，改坏的文字就当成正常数据用了下去，没人知道。
+
+更稳妥的是用 `"rb"` 按字节读。这样每次拿到的是一行原始字节（`bytes`，相当于 `Buffer`），解码由自己逐行做，坏的那一行单独处理：
+
+```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/truncated.py" region="bytes"
+```
+
+```text title="运行输出（节选）"
+③ open(path, 'rb')，一行一行解码
+  第 1 行： {'seq': 0, 'text': '你好'}
+  第 2 行： {'seq': 1, 'text': '你好'}
+  第 3 行是坏行：UnicodeDecodeError
+  第 4 行是坏行：UnicodeDecodeError
+  第 5 行： {'seq': 4, 'text': '你好'}
+```
+
+- 按字节切行是安全的：UTF-8 里多字节字符的每个字节都不小于 0x80，不会和换行符 `\n`（0x0A）混淆。`"rb"` 方式只把 `\n` 当成换行，行尾可能留着 `\r`。
+- `UnicodeDecodeError` 和 `json.JSONDecodeError` 都是 `ValueError` 的子类，写一个 `except ValueError` 就都接住了。
+- 坏行要写进日志或报告时，再用 `raw.decode("utf-8", errors="replace")` 换成能看的文字。这时占位符只出现在错误报告里，不会混进数据。
+
 ### 提前停下的生成器什么时候关
 
 调用方可能只要前几条。下面的生成器在 `finally` 里打印一行，看它什么时候收尾：
@@ -178,7 +231,7 @@ JavaScript 的 `for...of` 中途 `break` 时会调用迭代器的 `return()`，�
 - 第 ② 幕，生成器只被 `for` 用着，循环一结束最后一个引用就没了，马上关闭。这靠的是 CPython 的引用计数，[语言参考](https://docs.python.org/zh-cn/3/reference/datamodel.html#objects-values-and-types)明确说不要依赖对象不可达时立即被回收。
 - 第 ③ 幕，`contextlib.closing` 在 `with` 块结束时调用生成器的 `close()`，什么时候收尾写在代码里，不靠运气。
 
-`close()` 会在生成器停着的那个 `yield` 处抛出 `GeneratorExit`，`finally` 和 `with` 照常执行。所以生成器里打开文件要用 `with`，调用方提前停下时调用 `close()`，文件就关了。后面 3.11 的异步生成器有对应的 `contextlib.aclosing`，在那里更要紧。
+`close()` 会在生成器停着的那个 `yield` 处抛出 `GeneratorExit`，`finally` 和 `with` 照常执行。所以生成器里打开文件要用 `with`，调用方提前停下时调用 `close()`，文件就关了。
 
 ### with：对照 JavaScript 的 using 和 try/finally
 
@@ -238,6 +291,61 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
 
 `with` 块里抛出的异常，会在生成器停着的 `yield` 那一行抛出来。所以 `yield` 一定要包在 `try` 里，收尾写在 `finally` 或 `except` 里，否则出错时收尾代码根本不执行。在 `except` 里接住异常后不再 `raise`，效果就和 `__exit__` 返回真一样，把异常吞掉了。后面 3.18 的 Agent 服务里，数据库事务（全部成功才提交、出错就回滚）就是这样写的。
 
+### 几个资源一起用：后开的先关
+
+一个 `with` 可以写几个上下文管理器，用逗号隔开，和一层套一层写效果相同。`resource` 打开和关闭时各打印一行：
+
+```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/cleanup_order.py" region="order"
+```
+
+```text title="运行输出（节选）"
+① 两个资源写在同一个 with 里
+  打开 数据库
+  打开 文件
+  关闭 文件
+  关闭 数据库
+  外面接到 ValueError('查询失败')
+```
+
+离开时顺序是反的：后打开的先关，因为后打开的可能要用到先打开的。JavaScript 的几个 `using` 声明也按相反的顺序收尾。
+
+清理代码自己也可能出错。下面让关文件这一步抛出异常：
+
+```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/cleanup_order.py" region="masked"
+```
+
+```text title="运行输出（节选）"
+② 关闭时又出错
+  打开 数据库
+  打开 文件
+  关闭 文件
+  关闭 数据库
+  外面接到 OSError('文件 关不上')，原来的异常在 __context__ 里：ValueError('查询失败')
+```
+
+两件事要记住。数据库照样关了：一个资源关不上，不影响外层的收尾。但调用方接到的换成了新异常，真正的原因 `ValueError` 被盖住了，只能从新异常的 `__context__` 里找到（3.7 会讲异常之间怎样连起来）。按类型写的 `except ValueError` 也就接不住它。所以清理代码要尽量不抛异常，尤其不要为「要清理的东西已经不在了」报错。练习的 `atomic_writer` 会遇到这种情况。
+
+### async with：进入和离开都要等
+
+数据库连接、HTTP 客户端的打开和关闭都要走网络，`__enter__`、`__exit__` 里却不能 `await`。Python 为它们另备了一套：`async with` 调用的是可以 `await` 的 `__aenter__`、`__aexit__`，`async for` 每取一个都可以 `await`，和 JavaScript 的 `await using`、`for await` 对应。写法只是到处多一个 `async`：
+
+```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/async_with.py" region="async-with"
+```
+
+```text title="运行输出"
+  await 连上数据库
+  读到 1
+  读到 2
+  await 断开数据库
+  写成普通的 with：TypeError
+```
+
+- `@asynccontextmanager` 装饰的是 `async def` 里写了 `yield` 的函数，规则和 `@contextmanager` 相同：`yield` 要包在 `try` 里，清理写在 `finally`。
+- 两套不能混用：异步的对象写成普通的 `with` 会抛出 `TypeError`。
+- `async def` 里写 `yield` 得到的是异步生成器，`rows()` 就是。`async for` 中途 `break` 之后它不会立即收尾，要等对象被回收或事件循环关闭，什么时候执行不由代码决定。要在离开时就收尾，用 `contextlib.aclosing`，它会 `await` 生成器的 `aclose()`，3.11 有完整示例。
+
+这里先认得写法。3.9 的 `TaskGroup`、信号量和超时都用 `async with`，3.10 用 `@asynccontextmanager` 管理应用的启动和关闭，3.11 用异步生成器逐段输出回复。
+
 ### itertools 里常用的几个
 
 [`itertools`](https://docs.python.org/zh-cn/3/library/itertools.html) 是处理迭代器的工具箱，都是惰性的：
@@ -270,12 +378,12 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
 
 ```text title="判题输出（起始代码，节选）"
 没满足的要求（7 条）：
-  ✗ 坏行连同行号交给 on_bad_line，后面的行照常读
+  ✗ 坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读
   ✗ 读完约 32 MB 的日志，内存峰值不超过 4 MB
-  ✗ 只取前 10 条时只读文件开头，提前停下后文件被关掉
+  ✗ 只取前 10 条时只读文件开头，提前停下调用 close() 后文件立即关掉
   ✗ batched 取一批只从输入拿一批的量，无穷的输入也能用
   ✗ tail 返回最后 n 条，内存里只留 n 条
-  ✗ atomic_writer 写的过程中原文件保持旧内容，正常结束后换成新内容，不留临时文件
+  ✗ atomic_writer 写的过程中原文件保持旧内容，正常结束后用同目录的临时文件替换，不留临时文件
   ✗ atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出
 
 已满足的要求（2 条）：
@@ -293,16 +401,17 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
 ```
 
 - `Generator[Event, None, None]` 的三个参数依次是 `yield` 产出的类型、`send()` 送入的类型和生成器 `return` 的类型。这里产出 `Event`，不接收额外值，也无返回值。标成 `Generator` 后，类型检查也认得调用方使用的 `close()`。
+- `open(path, "rb")` 按字节读，`raw` 是一行原始字节。解码写在 `try` 里，字节不全的行也只算一条坏行，原因见上面「有一行写坏了」。
 - `for` 循环和 `yield` 都写在 `with` 块里面。调用方提前停下、调用 `close()` 时，`yield` 处抛出 `GeneratorExit`，`with` 关掉文件。
-- `for line in file` 一次读一行，不用 `read()` 和 `splitlines()`。
+- 遍历 `file` 一次读一行，不用 `read()` 和 `splitlines()`。
 - 先 `enumerate(file, start=1)` 再跳过空行，空行也算一行，行号才和文件对得上。
-- 解析失败和「是 JSON 但不是对象」（比如 `[1, 2]`）都算坏行。`line.rstrip("\n")` 去掉行尾的换行再交给回调。
+- 解析失败和「是 JSON 但不是对象」（比如 `[1, 2]`）都算坏行。`except ValueError` 同时接住 JSON 写错和解码失败；交给回调时，解不开的字节换成占位符，再用 `rstrip("\r\n")` 去掉行尾的换行。
 
 再判一次题，9 条中满足 5 条。新满足的是：
 
-- 坏行连同行号交给 on_bad_line，后面的行照常读
+- 坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读
 - 读完约 32 MB 的日志，内存峰值不超过 4 MB
-- 只取前 10 条时只读文件开头，提前停下后文件被关掉
+- 只取前 10 条时只读文件开头，提前停下调用 close() 后文件立即关掉
 
 ### 第 2 步：batched 和 tail 只留需要的部分
 
@@ -336,6 +445,16 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
 - `yield file` 把临时文件交给 `with` 块去写，原文件一直没动。
 - 块正常结束时，`flush` 先把 Python 缓冲里的数据交给操作系统，[`os.fsync`](https://docs.python.org/zh-cn/3/library/os.html#os.fsync) 请求同步临时文件。关闭文件后，用 [`os.replace`](https://docs.python.org/zh-cn/3/library/os.html#os.replace) 一步替换目标路径。替换成功时，按目标路径打开的读者只会看到完整的旧版或新版。
 - 块里抛出异常：异常在 `yield` 那一行抛出，`with open` 关掉临时文件，`except` 删掉它，再 `raise` 原样抛出。接的是 `BaseException`：按 Ctrl+C 产生的 `KeyboardInterrupt` 不是 `Exception` 的子类（3.3 讲过），`except Exception` 接不住它，临时文件会留下。
+- 删除用 `Path(temp_name).unlink(missing_ok=True)`，文件不在了也不报错。Ctrl+C 可能恰好落在 `os.replace` 完成之后、离开 `try` 之前，这时临时文件已经改名成了目标文件。用 `os.unlink` 会抛出 `FileNotFoundError`，把 `KeyboardInterrupt` 盖住：
+
+```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/cleanup_order.py" region="interrupted"
+```
+
+```text title="运行输出（节选）"
+③ 清理时要删的文件已经不在了
+  os.unlink(temp)：外面接到 FileNotFoundError
+  temp.unlink(missing_ok=True)：外面接到 KeyboardInterrupt
+```
 
 <Figure
   name="stage-3/3-4-generators-context-managers/atomic-writer"
@@ -362,10 +481,10 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
 
 ```text title="pnpm lesson demo 3.4 输出（参考答案，节选）"
 ① 读完整份日志（32 MB，第 1000、20000 行是坏行）
-    事件 35998 个，坏行 [1000, 20000]，内存峰值 0.2 MB
+    事件 35998 个，坏行 [1000, 20000]，内存峰值 0.1 MB
 
 ② 只取前 3 条，然后 close()
-    取到 seq [1, 2, 3]，内存峰值 0.2 MB
+    取到 seq [1, 2, 3]，内存峰值 0.1 MB
     close() 之前，日志文件开着 1 个
     close() 之后，日志文件开着 0 个
 ```
@@ -374,33 +493,116 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
 
 ## 常见错误
 
+下面的写法都放在 `examples/mistakes.py` 里，运行 `uv run python -m examples.mistakes` 能看到同样的输出。
+
 <Callout type="warning" title="处理大文件时，内存一路涨到几百 MB">
-  `file.read()`、`readlines()`、`list(生成器)`、`sorted(...)` 都会把全部数据装进内存。一行一行读、每处理完一个就 `yield` 出去；需要「最后几个」用 `deque(maxlen=n)`，需要「一批」用 `islice`。
+  用生成器写了，里面却是一次读完：
+
+  ```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/mistakes.py" region="readlines"
+  ```
+
+  ```text title="运行输出（节选）"
+  ① 只取 1 条，内存峰值 25 MB
+  ```
+
+  `file.read()`、`readlines()`、`list(生成器)`、`sorted(...)` 都会把全部数据装进内存，这里只取 1 条也读完了整份 32 MB 的日志。直接遍历文件对象，每处理完一个就 `yield` 出去；需要「最后几个」用 `deque(maxlen=n)`，需要「一批」用 `islice`。
 </Callout>
 
 <Callout type="warning" title="坏行的行号对不上，越往后差得越多">
-  三个常见原因：`enumerate` 没写 `start=1`；先跳过空行再 `enumerate`，空行没被数进去；用了 `splitlines()`，它把 JSON 字符串里的 U+2028 也当成换行。用 `for number, line in enumerate(file, start=1)`，在循环里跳过空行。
+  先跳过空行，再给剩下的行编号：
+
+  ```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/mistakes.py" region="line-numbers"
+  ```
+
+  ```text title="运行输出（节选）"
+  ② 坏行报在第 2 行，文件里它是第 4 行
+  ```
+
+  空行没被数进去。用 `for number, line in enumerate(file, start=1)`，在循环里跳过空行。还有两个原因也会让行号错：`enumerate` 没写 `start=1`；用了 `splitlines()`，它把 JSON 字符串里的 U+2028 也当成换行。
 </Callout>
 
 <Callout type="warning" title="第二遍遍历什么都没有，也不报错">
-  生成器、文件对象、`map`、`filter` 只能走一遍：前面已经有人遍历过（哪怕只是 `len(list(...))` 数了一下），后面拿到的就是空的。要多次使用就先 `list(...)` 存下来，或者每次重新调用生成器函数（`examples/once_only.py`）。
+  先数了一遍，再处理：
+
+  ```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/mistakes.py" region="second-pass"
+  ```
+
+  ```text title="运行输出（节选）"
+  ③ 一共 3 个，处理了 []
+  ```
+
+  生成器、文件对象、`map`、`filter` 只能走一遍，`list(...)` 已经把它用完了。要多次使用就先 `list(...)` 存下来，或者每次重新调用生成器函数。
 </Callout>
 
 <Callout type="warning" title="batched(items, 0) 没有报错，过了很久才抛出 ValueError">
-  参数检查写在了生成器函数里，要等第一次取值才执行（`examples/late_check.py`）。把检查放在普通函数里，检查完再返回内层生成器。
+  参数检查写在了生成器函数里：
+
+  ```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/mistakes.py" region="late-check"
+  ```
+
+  ```text title="运行输出（节选）"
+  ④ 调用 batched(items, 0)：没有报错
+  ④ 开始遍历时：ValueError size 至少是 1
+  ```
+
+  生成器函数的函数体要等第一次取值才执行。把检查放在普通函数里，检查完再返回内层生成器。
+</Callout>
+
+<Callout type="warning" title="早就不读了，日志文件却一直开着">
+  打开文件没有用 `with`，指望最后一行的 `close()`：
+
+  ```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/mistakes.py" region="not-closed"
+  ```
+
+  ```text title="运行输出（节选）"
+  ⑤ 生成器 close() 之后，文件关了吗： False
+  ```
+
+  调用方提前停下时，生成器停在 `yield` 上，后面的 `file.close()` 永远执行不到。平时看不出来，是因为 CPython 回收文件对象时顺带关上了；只要还有别处引用着它，文件就一直开着，多了会报 `Too many open files`。用 `with open(...)` 包住循环和 `yield`。
+</Callout>
+
+<Callout type="warning" title="一行写坏了，整份日志都读不出来">
+  按文本方式读一份写到一半断过电的日志：
+
+  ```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/mistakes.py" region="half-char"
+  ```
+
+  ```text title="运行输出（节选）"
+  ⑥ 三行一行都没读到：UnicodeDecodeError invalid continuation byte
+  ```
+
+  文本文件对象整块解码，一处坏字节让整块都读不出来。用 `open(path, "rb")` 按字节读，在循环里逐行解码，解不开的当成坏行。
 </Callout>
 
 <Callout type="warning" title="按了 Ctrl+C，目录里留下一堆 .tmp 文件">
-  `yield` 没有包在 `try` 里，异常在 `yield` 那一行抛出后，删除临时文件的代码根本没执行；或者写的是 `except Exception`，接不住 `KeyboardInterrupt`。用 `try` 包住 `yield`，清理写在 `except BaseException` 或 `finally` 里。
+  `yield` 没有包在 `try` 里：
+
+  ```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/mistakes.py" region="leftover"
+  ```
+
+  ```text title="运行输出（节选）"
+  ⑦ 目录里留下了 ['summary.json.tmp']
+  ```
+
+  异常在 `yield` 那一行抛出，后面的代码根本没执行。写了 `except Exception` 也不够，它接不住 `KeyboardInterrupt`。用 `try` 包住 `yield`，清理写在 `except BaseException` 或 `finally` 里。
 </Callout>
 
 <Callout type="warning" title="写入中途出错了，调用方却以为写成功了">
-  `@contextmanager` 的生成器在 `except` 里清理完没有 `raise`，异常被吞掉了，效果和 `__exit__` 返回真一样。清理完一定要 `raise`；确实要忽略某种异常时用 `contextlib.suppress`，写明是哪一种。
+  清理完没有 `raise`：
+
+  ```python file="../../../../lessons/stage-3/3-4-generators-context-managers/examples/mistakes.py" region="swallowed"
+  ```
+
+  ```text title="运行输出（节选）"
+  ⑧ 没有异常，report.json 存在吗： False
+  ```
+
+  `@contextmanager` 的生成器接住异常后正常结束，异常就被吞掉了，效果和 `__exit__` 返回真一样。清理完一定要 `raise`；确实要忽略某种异常时用 `contextlib.suppress`，写明是哪一种。
 </Callout>
 
 ## 自测题
 
-<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
 <Quiz
   type="single"
@@ -458,18 +660,26 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
   explanation="原子替换依赖同一个文件系统里的改名操作。系统临时目录可能挂在另一块盘或内存文件系统上，跨文件系统时 os.replace 可能直接失败；改用复制来绕过，读者就可能读到复制了一半的文件。"
 />
 
+<Quiz
+  type="single"
+  question="`with open_db() as db, open_file() as file:` 的块里抛出 `ValueError`，关闭 `file` 时又抛出了 `OSError`。调用方会看到什么？"
+  options={['ValueError；关闭时的 OSError 被忽略', 'OSError；db 也关了，ValueError 在 OSError 的 __context__ 里', 'OSError；db 没有关，因为关 file 时出错了', '两个异常合成一个 ExceptionGroup']}
+  answer={2}
+  explanation="离开时先关 file。它抛出的 OSError 取代了 ValueError 继续往外走，原来的异常留在 __context__ 里。外层 db 的收尾照常执行。以为看到 ValueError，是没想到清理时的新异常会盖住旧的。with 不会自动合成异常组。"
+/>
+
 ## 练习
 
 在 `workspace/3.4/eventlog.py` 里按「动手写」改写四个函数。判题会检查 9 条要求：
 
 - read_events 逐行产出 JSON 对象，跳过空行
-- 坏行连同行号交给 on_bad_line，后面的行照常读
+- 坏行（包括字节不全的）连同行号交给 on_bad_line，后面的行照常读
 - 读完约 32 MB 的日志，内存峰值不超过 4 MB
-- 只取前 10 条时只读文件开头，提前停下后文件被关掉
+- 只取前 10 条时只读文件开头，提前停下调用 close() 后文件立即关掉
 - batched 按 size 分批，最后一批可以不满；size 小于 1 时调用就报错
 - batched 取一批只从输入拿一批的量，无穷的输入也能用
 - tail 返回最后 n 条，内存里只留 n 条
-- atomic_writer 写的过程中原文件保持旧内容，正常结束后换成新内容，不留临时文件
+- atomic_writer 写的过程中原文件保持旧内容，正常结束后用同目录的临时文件替换，不留临时文件
 - atomic_writer 块里出错（包括 Ctrl+C）时原文件不变、临时文件删掉，异常照常抛出
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.4" />
@@ -483,7 +693,7 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
 做完后还有两个选做题，不判题：
 
 1. `mkstemp` 建的临时文件权限是只有自己能读写，替换之后，原来别人能读的 `summary.json` 也变成了只有自己能读。在替换之前，目标文件存在时用 `shutil.copymode(目标, 临时文件)` 把权限复制过来。想一想：目标文件原来不存在时该用什么权限？
-2. 让 `read_events` 也能读 `.jsonl.gz` 压缩日志：文件名以 `.gz` 结尾时用 `gzip.open(path, "rt", encoding="utf-8")` 打开，其余不变。`gzip.open` 返回的同样是按行迭代的文件对象，后面的代码一行都不用改。
+2. 让 `read_events` 也能读 `.jsonl.gz` 压缩日志：文件名以 `.gz` 结尾时用 `gzip.open(path, "rb")` 打开，其余不变。`gzip.open` 返回的同样是按行迭代、给出字节的文件对象，后面的代码一行都不用改。
 
 ## 小结
 
@@ -492,8 +702,10 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
 - 方括号的推导式立即算完，圆括号的生成器表达式用到一个算一个。
 - 生成器函数调用时不执行，参数检查也被推迟；要立即检查，分成普通函数加内层生成器。
 - 用 `for line in file` 加 `yield` 串成的管道，内存取决于读缓冲、记录大小和调用方保留的数据量。`splitlines()` 认的换行符比文件按行迭代多。
+- 文本方式读文件是整块解码，一处坏字节让整块都读不出来。按字节读、逐行解码，坏行只影响它自己。
 - Python 的 `for` 中途退出不会关闭生成器；要立即收尾，调用 `close()` 或用 `contextlib.closing`。
 - `with` 离开时总会调用 `__exit__`；`__exit__` 返回真会吞掉异常。`@contextmanager` 里 `yield` 要包在 `try` 里，清理完要 `raise`。
+- 一个 `with` 里的几个资源，后开的先关。清理时抛出的新异常会盖住原来的异常。进入和离开要等待的资源用 `async with`。
 - 原子写入先写完并同步同目录的临时文件，再用 `os.replace` 替换路径。出错时删掉临时文件并重新抛出异常，清理也覆盖 `KeyboardInterrupt`。
 
 ## 延伸阅读
@@ -503,7 +715,9 @@ JavaScript 新加的 `using` 声明（Node 24 支持）是同一个思路，离�
     { title: 'Python 文档：迭代器类型与生成器类型', href: 'https://docs.python.org/zh-cn/3/builtins/stdtypes.html#iterator-types' },
     { title: 'Python 语言参考：yield 表达式与生成器的方法', href: 'https://docs.python.org/zh-cn/3/reference/expressions.html#yield-expressions' },
     { title: 'Python 语言参考：with 语句', href: 'https://docs.python.org/zh-cn/3/reference/compound_stmts.html#the-with-statement' },
-    { title: 'Python 文档：contextlib（contextmanager、closing、suppress）', href: 'https://docs.python.org/zh-cn/3/library/contextlib.html' },
+    { title: 'Python 文档：contextlib（contextmanager、closing、suppress、asynccontextmanager）', href: 'https://docs.python.org/zh-cn/3/library/contextlib.html' },
+    { title: 'Python 语言参考：async with 语句', href: 'https://docs.python.org/zh-cn/3/reference/compound_stmts.html#the-async-with-statement' },
+    { title: 'Python 文档：编解码器的错误处理方案（errors 参数）', href: 'https://docs.python.org/zh-cn/3/library/codecs.html#error-handlers' },
     { title: 'Python 文档：itertools', href: 'https://docs.python.org/zh-cn/3/library/itertools.html' },
     { title: 'Python 文档：collections.deque', href: 'https://docs.python.org/zh-cn/3/library/collections.html#collections.deque' },
     { title: 'Python 文档：str.splitlines 认的换行符', href: 'https://docs.python.org/zh-cn/3/builtins/stdtypes.html#str.splitlines' },

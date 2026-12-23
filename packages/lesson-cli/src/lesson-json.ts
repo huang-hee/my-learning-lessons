@@ -5,7 +5,7 @@ import { z } from 'zod';
 
 export const LANGUAGES = ['typescript', 'python', 'rust', 'java', 'go'] as const;
 export const TOOLS = ['node', 'pnpm', 'python', 'uv', 'java', 'maven', 'rust', 'go'] as const;
-export const REPORTERS = ['junit', 'cargo', 'go'] as const;
+export const REPORTERS = ['junit', 'cargo', 'go', 'java'] as const;
 /** 判题和示例要用的服务，由 @mll/lesson-kit/services 提供（环境变量、本机程序或 Docker） */
 export const SERVICES = ['postgres', 'redis'] as const;
 
@@ -14,6 +14,7 @@ export type Service = (typeof SERVICES)[number];
 
 /** 各命令允许的占位符；`{report}` 只有判题有，`{port}` 只有示例有。 */
 const DEMO_PLACEHOLDERS = ['lesson', 'target', 'tests', 'port'] as const;
+const SMOKE_PLACEHOLDERS = ['lesson', 'target', 'tests'] as const;
 const TEST_PLACEHOLDERS = ['lesson', 'target', 'tests', 'report'] as const;
 
 const PLACEHOLDER_PATTERN = /\{([^{}]*)\}/g;
@@ -52,6 +53,19 @@ const DemoSchema = z.strictObject({
   hint: text.optional(),
 });
 
+/** `pnpm check:lessons` 在参考答案上跑的一条命令：示例，或课里另写的自检脚本。判题不跑示例，示例坏了要靠它发现。 */
+const SmokeSchema = z.strictObject({
+  /** "demo" 就是运行上面的示例，工作目录和模拟模型都沿用它的 */
+  command: z.union([z.literal('demo'), command]),
+  cwd: text.optional(),
+  needsMockLlm: z.boolean().optional(),
+  /** 应该以什么退出码结束，默认 0 */
+  exitCode: z.int().min(0).max(255).optional(),
+  /** 输出里必须出现的文字：有的示例坏了照样以 0 退出 */
+  output: z.array(text).min(1).optional(),
+  timeoutMs: z.int().positive().optional(),
+});
+
 const TestSchema = z.strictObject({
   command,
   reporter: z.enum(REPORTERS),
@@ -70,6 +84,7 @@ export const LessonJsonSchema = z
     /** 这节课的判题或示例要用的服务；start、test、demo 会先检查有没有可用的来源 */
     services: z.array(z.enum(SERVICES)).min(1).optional(),
     demo: DemoSchema,
+    smoke: z.array(SmokeSchema).min(1).optional(),
     test: TestSchema,
     paths: z
       .strictObject({
@@ -101,6 +116,23 @@ export const LessonJsonSchema = z
     check(lesson.demo.command, DEMO_PLACEHOLDERS, ['demo', 'command']);
     if (lesson.demo.cwd !== undefined) check([lesson.demo.cwd], DEMO_PLACEHOLDERS, ['demo', 'cwd']);
     check(lesson.test.command, TEST_PLACEHOLDERS, ['test', 'command']);
+
+    lesson.smoke?.forEach((item, index) => {
+      if (item.command !== 'demo') {
+        check(item.command, SMOKE_PLACEHOLDERS, ['smoke', index, 'command']);
+        if (item.cwd !== undefined) check([item.cwd], SMOKE_PLACEHOLDERS, ['smoke', index, 'cwd']);
+        return;
+      }
+      const problem =
+        typeof lesson.demo.port === 'number'
+          ? '示例会一直监听端口，不会自己结束，不能写 "demo"'
+          : item.cwd !== undefined || item.needsMockLlm !== undefined
+            ? '写 "demo" 时沿用示例的 cwd 和 needsMockLlm，不用再写'
+            : undefined;
+      if (problem !== undefined) {
+        ctx.addIssue({ code: 'custom', path: ['smoke', index], message: problem });
+      }
+    });
 
     const usesPort = [...lesson.demo.command, lesson.demo.cwd ?? ''].some((arg) =>
       arg.includes('{port}'),
@@ -137,7 +169,7 @@ export const LessonJsonSchema = z
           ? 'JUnit XML'
           : lesson.test.reporter === 'cargo'
             ? 'Cargo 报告'
-            : 'Go 判题报告';
+            : '判题报告';
       ctx.addIssue({
         code: 'custom',
         path: ['test', 'command'],

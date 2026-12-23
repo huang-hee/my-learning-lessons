@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ofType } from '../src/harness/events.ts';
-import { runToEnd, runUntil, scenario, useTarget } from '../src/harness/fixtures.ts';
+import { firstOf } from '../src/harness/events.ts';
+import { runToEnd, runUntil, saveNote, scenario, useTarget } from '../src/harness/fixtures.ts';
 import { KEY_A, KEY_B } from '../src/harness/target.ts';
 import { expectStatus } from '../src/harness/status.ts';
 
@@ -14,6 +14,8 @@ const ENDPOINTS: [string, string][] = [
   ['POST', '/v1/runs/run_x/cancel'],
   ['POST', '/v1/runs/run_x/approvals/call_x'],
   ['GET', '/v1/sessions/ses_x/messages'],
+  ['GET', '/v1/notes'],
+  ['GET', '/v1/notes/note_x'],
   ['GET', '/v1/unknown'],
 ];
 
@@ -126,11 +128,22 @@ describe('第 8 步 归属：其他密钥的数据不可见', () => {
     });
   });
 
+  it('其他密钥的笔记：读取返回 404，不出现在自己的列表里，也不能当作 after 使用', async () => {
+    const owner = fixture().api;
+    const other = owner.as(KEY_B);
+    const mine = await saveNote(owner, { title: '我的', content: '我的内容' });
+    const theirs = await saveNote(other, { title: '别人的', content: '别人的内容' });
+    await other.expectError(404, 'not_found', 'GET', `/v1/notes/${mine.noteId}`);
+    expect((await other.allNotes()).map((note) => note.id)).toEqual([theirs.noteId]);
+    expect((await owner.allNotes()).map((note) => note.id)).not.toContain(theirs.noteId);
+    await other.expectError(400, 'invalid_cursor', 'GET', `/v1/notes?after=${mine.noteId}`);
+  });
+
   it('不存在和属于其他密钥的响应完全相同（错误码和说明文字都一样，不暴露是否存在）', async () => {
     const owner = fixture().api;
     const { run, events } = await runToEnd(owner, scenario('tool-auto'));
     const other = owner.as(KEY_B);
-    const callId = ofType(events, 'tool.requested')[0]!.data.call_id!;
+    const callId = firstOf(events, 'tool.requested').data.call_id!;
     const missingRun = 'run_doesnotexist0000';
     // 说明文字里可能带上请求的 id，比较前把 id 换成同一个占位符
     const normalize = (body: { error: { code: string; message: string } }, id: string) => ({
@@ -149,6 +162,7 @@ describe('第 8 步 归属：其他密钥的数据不可见', () => {
         { decision: 'approve' },
       ],
     ];
+    const { noteId } = await saveNote(owner, { title: '标题', content: '内容' });
     for (const [method, foreignPath, missingPath, body] of pairs) {
       const options = body === undefined ? {} : { body };
       const foreign = await other.expectError(404, 'not_found', method, foreignPath, options);
@@ -156,6 +170,18 @@ describe('第 8 步 归属：其他密钥的数据不可见', () => {
       expect(normalize(foreign, run.id), `${method} ${foreignPath}`).toEqual(
         normalize(missing, missingRun),
       );
+    }
+    for (const path of ['/v1/notes/', '/v1/notes?after=']) {
+      const [status, code] = path.includes('?') ? [400, 'invalid_cursor'] : [404, 'not_found'];
+      const foreign = await other.expectError(Number(status), String(code), 'GET', path + noteId);
+      const missingNote = 'note_doesnotexist0000';
+      const missing = await other.expectError(
+        Number(status),
+        String(code),
+        'GET',
+        path + missingNote,
+      );
+      expect(normalize(foreign, noteId), path).toEqual(normalize(missing, missingNote));
     }
   });
 });

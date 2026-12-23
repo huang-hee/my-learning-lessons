@@ -1,0 +1,453 @@
+{
+  "cases": [
+    {
+      "mistake": "程序没报错，数据却没写进去",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "await asyncio.to_thread(parse, response.content)",
+          "replace": "asyncio.to_thread(parse, response.content)"
+        }
+      ],
+      "fails": [
+        "结果顺序与输入顺序一致，不受完成先后影响",
+        "parse 执行期间不卡住事件循环，也不占着请求名额"
+      ]
+    },
+    {
+      "mistake": "改成 async 之后，总耗时一点没少",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": "    results = [await fetch_one(url) for url in urls]"
+        },
+        {
+          "file": "fetcher.py",
+          "find": "    return [task.result() for task in tasks]",
+          "replace": "    return results"
+        }
+      ],
+      "fails": ["请求会并发进行，能用满上限，而不是一个接一个"]
+    },
+    {
+      "mistake": "所有请求突然一起变慢，超时也不按时触发",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "await asyncio.to_thread(parse, response.content)",
+          "replace": "parse(response.content)"
+        }
+      ],
+      "fails": ["parse 执行期间不卡住事件循环，也不占着请求名额"]
+    },
+    {
+      "mistake": "设了 timeout=5，请求还是卡了几十秒",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": "        response = await client.get(url, timeout=timeout)"
+        }
+      ],
+      "fails": ["超时限制单个请求的总时长：一点点发数据也会超时，排队等名额的时间不算"]
+    },
+    {
+      "mistake": "取消了任务，它却照样返回了结果；超时到了也不报错",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": [
+            "        async with asyncio.timeout(timeout):",
+            "            try:",
+            "                response = await client.get(url)",
+            "            except asyncio.CancelledError:",
+            "                return Failed(url, FailureReason.CONNECTION, \"被取消\")"
+          ]
+        }
+      ],
+      "fails": [
+        "失败原因可区分：超时、HTTP 错误状态、连接失败",
+        "超时限制单个请求的总时长：一点点发数据也会超时，排队等名额的时间不算",
+        "整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务"
+      ]
+    },
+    {
+      "mistake": "一个地址出问题，整批结果全没了",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": [
+            "    async with asyncio.timeout(timeout), asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ]
+        },
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": "        response = await client.get(url)"
+        }
+      ],
+      "fails": [
+        "单个请求超时或失败不影响其他请求",
+        "失败原因可区分：超时、HTTP 错误状态、连接失败",
+        "超时限制单个请求的总时长：一点点发数据也会超时，排队等名额的时间不算"
+      ]
+    },
+    {
+      "shortcut": "只接网络错误，响应体解不开的异常穿出去，整批被取消",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "    except Exception as error:",
+          "replace": "    except httpx.TransportError as error:"
+        }
+      ],
+      "fails": ["单个请求超时或失败不影响其他请求"]
+    },
+    {
+      "shortcut": "只接 httpx 自己的异常，写错的地址抛出别的异常，整批仍被取消",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "    except Exception as error:",
+          "replace": "    except (httpx.RequestError, httpx.InvalidURL) as error:"
+        }
+      ],
+      "fails": ["单个请求超时或失败不影响其他请求"]
+    },
+    {
+      "shortcut": "去掉信号量，全部请求一起发出去",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with semaphore:",
+            "            response = await _request(client, url, timeout)"
+          ],
+          "replace": "        response = await _request(client, url, timeout)"
+        }
+      ],
+      "fails": ["同时进行的请求数不超过上限"]
+    },
+    {
+      "shortcut": "用 gather 代替 TaskGroup，失败时不取消其余任务",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": "    results = await asyncio.gather(*(fetch_one(url) for url in urls))"
+        },
+        {
+          "file": "fetcher.py",
+          "find": "    return [task.result() for task in tasks]",
+          "replace": "    return list(results)"
+        }
+      ],
+      "fails": ["parse 抛出异常时取消其余请求，把异常传给调用方，不留下还在运行的任务"]
+    },
+    {
+      "shortcut": "parse 出错时只通知其余任务取消，不等它们结束",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": [
+            "    tasks = [asyncio.create_task(fetch_one(url)) for url in urls]",
+            "    try:",
+            "        await asyncio.gather(*tasks)",
+            "    except BaseException:",
+            "        for task in tasks:",
+            "            task.cancel()",
+            "        raise"
+          ]
+        }
+      ],
+      "fails": ["parse 抛出异常时取消其余请求，把异常传给调用方，不留下还在运行的任务"]
+    },
+    {
+      "shortcut": "把 parse 的异常吞掉，当成请求失败",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "        value = await asyncio.to_thread(parse, response.content)",
+          "replace": [
+            "        try:",
+            "            value = await asyncio.to_thread(parse, response.content)",
+            "        except Exception as error:",
+            "            return Failed(url, FailureReason.CONNECTION, str(error))"
+          ]
+        }
+      ],
+      "fails": ["parse 抛出异常时取消其余请求，把异常传给调用方，不留下还在运行的任务"]
+    },
+    {
+      "shortcut": "超时把排队等名额的时间也算进去",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with semaphore:",
+            "            response = await _request(client, url, timeout)"
+          ],
+          "replace": [
+            "        try:",
+            "            async with asyncio.timeout(timeout), semaphore:",
+            "                response = await _request(client, url, timeout)",
+            "        except TimeoutError:",
+            "            return Failed(url, FailureReason.TIMEOUT, \"超时\")"
+          ]
+        },
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": "        response = await client.get(url)"
+        }
+      ],
+      "fails": ["超时限制单个请求的总时长：一点点发数据也会超时，排队等名额的时间不算"]
+    },
+    {
+      "shortcut": "解析也放在信号量里面，占着请求名额",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with semaphore:",
+            "            response = await _request(client, url, timeout)"
+          ],
+          "replace": [
+            "        async with semaphore:",
+            "            response = await _request(client, url, timeout)",
+            "            if isinstance(response, httpx.Response):",
+            "                await asyncio.to_thread(parse, response.content)"
+          ]
+        }
+      ],
+      "fails": ["parse 执行期间不卡住事件循环，也不占着请求名额"]
+    },
+    {
+      "shortcut": "每 limit 个一批，全部结束才发下一批",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": [
+            "    results: list[FetchResult[T]] = []",
+            "    for start in range(0, len(urls), limit):",
+            "        async with asyncio.TaskGroup() as group:",
+            "            batch = [group.create_task(fetch_one(url)) for url in urls[start : start + limit]]",
+            "        results += [task.result() for task in batch]"
+          ]
+        },
+        {
+          "file": "fetcher.py",
+          "find": "    return [task.result() for task in tasks]",
+          "replace": "    return results"
+        }
+      ],
+      "fails": ["请求会并发进行，能用满上限，而不是一个接一个"]
+    },
+    {
+      "shortcut": "按完成先后返回结果",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": "    waiting = [asyncio.create_task(fetch_one(url)) for url in urls]"
+        },
+        {
+          "file": "fetcher.py",
+          "find": "    return [task.result() for task in tasks]",
+          "replace": "    return [await each for each in asyncio.as_completed(waiting)]"
+        }
+      ],
+      "fails": ["结果顺序与输入顺序一致，不受完成先后影响"]
+    },
+    {
+      "shortcut": "连取消一起当成连接失败",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "    except Exception as error:",
+          "replace": "    except BaseException as error:"
+        }
+      ],
+      "fails": ["整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务"]
+    },
+    {
+      "shortcut": "取消之后接着重试，请求停不下来",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": [
+            "        async with asyncio.timeout(timeout):",
+            "            while True:",
+            "                try:",
+            "                    response = await client.get(url)",
+            "                    break",
+            "                except asyncio.CancelledError:",
+            "                    if timeout < 5:",
+            "                        raise"
+          ]
+        }
+      ],
+      "fails": ["整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务"]
+    },
+    {
+      "shortcut": "提交到线程池后同步等结果，to_thread 只是换了个名字",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "await asyncio.to_thread(parse, response.content)",
+          "replace": "ThreadPoolExecutor(1).submit(parse, response.content).result()"
+        },
+        {
+          "file": "fetcher.py",
+          "find": "import asyncio\nfrom collections",
+          "replace": "import asyncio\nfrom concurrent.futures import ThreadPoolExecutor\nfrom collections"
+        }
+      ],
+      "fails": ["parse 执行期间不卡住事件循环，也不占着请求名额"]
+    },
+    {
+      "shortcut": "不等任务，隔一会儿看一次有没有做完",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": [
+            "    tasks = [asyncio.create_task(fetch_one(url)) for url in urls]",
+            "    while not all(task.done() for task in tasks):",
+            "        await asyncio.sleep(0.02)"
+          ]
+        }
+      ],
+      "fails": [
+        "整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务",
+        "parse 抛出异常时取消其余请求，把异常传给调用方，不留下还在运行的任务"
+      ]
+    },
+    {
+      "shortcut": "超时只是不再等，请求还在后台跑，上限形同虚设",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": [
+            "        task = asyncio.create_task(client.get(url))",
+            "        try:",
+            "            done, _ = await asyncio.wait({task}, timeout=timeout)",
+            "        except asyncio.CancelledError:",
+            "            task.cancel()",
+            "            await asyncio.wait({task})",
+            "            raise",
+            "        if not done:",
+            "            return Failed(url, FailureReason.TIMEOUT, \"超时\")",
+            "        response = task.result()"
+          ]
+        }
+      ],
+      "fails": ["超时的请求会被真正取消：断开连接，让出名额，不会继续在后台占着上限"]
+    },
+    {
+      "shortcut": "用 shield 护住请求再限时，超时后请求没有停",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await asyncio.shield(asyncio.ensure_future(client.get(url)))"
+          ]
+        }
+      ],
+      "fails": [
+        "超时的请求会被真正取消：断开连接，让出名额，不会继续在后台占着上限",
+        "整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务"
+      ]
+    },
+    {
+      "shortcut": "只把 400 以上当成失败，302 也算成功",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "        response.raise_for_status()",
+          "replace": [
+            "        if response.status_code >= 400:",
+            "            response.raise_for_status()"
+          ]
+        }
+      ],
+      "fails": ["失败原因可区分：超时、HTTP 错误状态、连接失败"]
+    },
+    {
+      "shortcut": "子任务吞掉取消，返回一个失败结果",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "        tasks = [group.create_task(fetch_one(url)) for url in urls]",
+          "replace": ["        tasks = [group.create_task(guarded(url)) for url in urls]"]
+        },
+        {
+          "file": "fetcher.py",
+          "find": "    async with asyncio.TaskGroup() as group:",
+          "replace": [
+            "    async def guarded(url: str) -> FetchResult[T]:",
+            "        try:",
+            "            return await fetch_one(url)",
+            "        except asyncio.CancelledError:",
+            "            return Failed(url, FailureReason.CONNECTION, \"被取消\")",
+            "",
+            "    async with asyncio.TaskGroup() as group:"
+          ]
+        }
+      ],
+      "fails": ["整体取消时所有进行中的请求都被取消并完成清理，不留下未等待的任务"]
+    }
+  ]
+}

@@ -13,7 +13,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Self
 
-from lesson_kit import _cleanup, _spawn
+from lesson_kit import _cleanup, _logged, _spawn
 from lesson_kit._describe import short
 from lesson_kit._errors import JudgeFailure, explain
 from lesson_kit._repo import shown_path
@@ -84,6 +84,7 @@ _TRACEBACK_FILE = re.compile(r'File "([^"]+)", line (\d+)')
 
 def _crash(stderr: str) -> str | None:
     """子进程以未处理的异常退出时，从标准错误里取出异常那一行和学习者代码里的位置。"""
+    _, stderr = _logged.split(stderr)
     if "Traceback (most recent call last)" not in stderr:
         return None
     block = stderr[stderr.rindex("Traceback (most recent call last)") :]
@@ -124,6 +125,7 @@ class PythonProcess:
         assert self._process.stdout is not None and self._process.stderr is not None
         self._out = _Stream(self._process.stdout, self._changed)
         self._err = _Stream(self._process.stderr, self._changed)
+        self._finished = False
         self._handle = _cleanup.register(self.kill)
         if input is not None:
             stdin = self._process.stdin
@@ -252,6 +254,11 @@ class PythonProcess:
 
     def _finish(self) -> None:
         self._drain()
+        if not self._finished:
+            self._finished = True
+            for block in _logged.split(self.stderr)[0]:
+                if crash := _crash(block):
+                    _logged.add(crash.removeprefix("抛出了 "))
         _cleanup.unregister(self._handle)
         for pipe in (self._process.stdout, self._process.stderr, self._process.stdin):
             if pipe is not None:

@@ -43,7 +43,12 @@ export function insertEvent(
   return todo(1, '实现 store/events.ts 的 insertEvent');
 }
 
-/** 序号大于 afterSeq 的事件，按序号升序。 */
-export function listEventsAfter(db: Database, runId: string, afterSeq: number): RunEvent[] {
+/** 序号大于 afterSeq 的事件，按序号升序，最多 limit 条。 */
+export function listEventsAfter(
+  db: Database,
+  runId: string,
+  afterSeq: number,
+  limit: number,
+): RunEvent[] {
   return todo(1, '实现 store/events.ts 的 listEventsAfter');
 }

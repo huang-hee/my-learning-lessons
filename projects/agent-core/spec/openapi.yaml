@@ -11,6 +11,8 @@ info:
     每个 /v1 路径都接受 OPTIONS 预检，不需要鉴权。
 
     路径和请求体里的 id 是普通字符串，服务不校验格式：格式不对和不存在一样返回 404。
+
+    请求体按 JSON 解析，不看 Content-Type；超过 1 MiB 或含有落单的代理项转义时返回 400 invalid_request。
 servers:
   - url: http://127.0.0.1:4020
 security:
@@ -104,6 +106,7 @@ paths:
       summary: 任务事件流（SSE）
       description: |
         先补发游标之后已持久化的事件，再接实时事件；终态事件发出后服务端关闭连接。
+        补发途中任务写入的事件也要按序号发出，不丢、不重、不乱序。
         连接建立后先发 `retry: 1000`，空闲时每 HEARTBEAT_MS 毫秒发一行注释 `: ping`。
         每条事件：`id` 为序号，`event` 为事件类型，`data` 为一行 JSON（schemas/event.schema.json）。
       parameters:
@@ -234,12 +237,83 @@ paths:
         '500': { $ref: '#/components/responses/InternalError' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /v1/notes:
+    options:
+      summary: 跨域预检
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/Preflight' }
+    get:
+      summary: 列出笔记
+      description: 当前密钥的全部笔记，不分会话，按写入顺序从早到晚排列。
+      parameters:
+        - name: limit
+          in: query
+          description: 本页最多几条，1～100。不是只含 0-9 的数字或超出范围时返回 400 invalid_request
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: after
+          in: query
+          description: 只返回写入顺序在这条笔记之后的，取上一页的 next_after；不存在或属于其他密钥时返回 400 invalid_cursor
+          schema: { type: string }
+      responses:
+        '200':
+          description: 一页笔记；没有笔记时 notes 为空数组
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [notes, next_after]
+                properties:
+                  notes:
+                    type: array
+                    items: { $ref: './schemas/note.schema.json' }
+                  next_after:
+                    description: 后面还有笔记时是本页最后一条的 id，没有时为 null
+                    type: [string, 'null']
+                additionalProperties: false
+        '400':
+          description: invalid_request（limit 不合法）或 invalid_cursor（after 指定的笔记不存在）
+          content:
+            application/json:
+              schema: { $ref: './schemas/error-response.schema.json' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /v1/notes/{note_id}:
+    options:
+      summary: 跨域预检
+      security: []
+      responses:
+        '204': { $ref: '#/components/responses/Preflight' }
+    parameters:
+      - name: note_id
+        in: path
+        required: true
+        description: save_note 结果里的 note_id
+        schema: { type: string }
+    get:
+      summary: 读取笔记
+      responses:
+        '200':
+          description: 笔记
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [note]
+                properties:
+                  note: { $ref: './schemas/note.schema.json' }
+                additionalProperties: false
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
 components:
   securitySchemes:
     apiKey:
       type: http
       scheme: bearer
-      description: API_KEYS 里的任意一个密钥；任务和会话归属创建它的密钥
+      description: API_KEYS 里的任意一个密钥；任务、会话和笔记归属创建它的密钥
 
   parameters:
     RunId:
@@ -251,8 +325,8 @@ components:
     IdempotencyKey:
       name: Idempotency-Key
       in: header
-      description: 1～255 个字符（按 Unicode 码点计）；同一密钥下唯一
-      schema: { type: string, minLength: 1, maxLength: 255 }
+      description: 1～255 个可见 ASCII 字符；同一密钥下唯一
+      schema: { type: string, minLength: 1, maxLength: 255, pattern: '^[!-~]+$' }
 
   schemas:
     RunResponse:
@@ -289,7 +363,7 @@ components:
         application/json:
           schema: { $ref: './schemas/error-response.schema.json' }
     InvalidRequest:
-      description: invalid_request：请求体不是 JSON 对象、缺字段、类型或长度不对；details.fields 列出出错的字段
+      description: invalid_request：请求体不是 JSON 对象、过大、缺字段、类型或长度不对，或请求头不合法；details.fields 列出出错的字段
       content:
         application/json:
           schema: { $ref: './schemas/error-response.schema.json' }

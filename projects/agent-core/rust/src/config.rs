@@ -37,9 +37,7 @@ impl Config {
             heartbeat: duration("HEARTBEAT_MS", 15_000)?,
             tool_timeout: duration("TOOL_TIMEOUT_MS", 10_000)?,
             model: ModelConfig {
-                base_url: value("LLM_BASE_URL", "http://127.0.0.1:4010/v1")
-                    .trim_end_matches('/')
-                    .into(),
+                base_url: base_url("LLM_BASE_URL", "http://127.0.0.1:4010/v1")?,
                 api_key: value("LLM_API_KEY", ""),
                 name: value("LLM_MODEL", "mock"),
                 timeout: duration("LLM_TIMEOUT_MS", 30_000)?,
@@ -70,9 +68,38 @@ fn duration(name: &str, default: u64) -> Result<Duration, String> {
 }
 
 fn read_integer(name: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
-    value(name, &default.to_string())
-        .parse::<u64>()
-        .ok()
+    parse_integer(&value(name, &default.to_string()))
         .filter(|number| (min..=max).contains(number))
         .ok_or_else(|| format!("{name} 必须是 {min}～{max} 之间的整数"))
+}
+
+/// `parse::<u64>()` 还接受 `+4020`，这里只允许数字。
+pub fn parse_integer(raw: &str) -> Option<u64> {
+    raw.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| raw.parse().ok())?
+}
+
+/// 地址写错时在启动时就报出来，不要等到第一个任务请求模型才失败。
+fn base_url(name: &str, default: &str) -> Result<String, String> {
+    let raw = value(name, default);
+    match reqwest::Url::parse(&raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {
+            Ok(raw.trim_end_matches('/').to_owned())
+        }
+        _ => Err(format!("{name} 必须是 http 或 https 地址，实际为「{raw}」")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_integer;
+
+    #[test]
+    fn integers_contain_only_digits() {
+        assert_eq!(parse_integer("4020"), Some(4020));
+        for raw in ["", "+4020", "-1", " 1", "1.0", "1e3", "４"] {
+            assert_eq!(parse_integer(raw), None);
+        }
+    }
 }

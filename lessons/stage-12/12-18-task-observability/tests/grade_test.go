@@ -186,6 +186,35 @@ func TestResultReplay(t *testing.T) {
 	gradeCheck(t, "按运行编号找不到完成的工单", nil, err)
 	gradeCheck(t, "结果查询与派发重放不一致", replay, found)
 	gradeCheck(t, "迟到进度或重复派发追加了事件", beforeLate, gradeEvents(t, s, 0))
+	gradeStaleAttempt(t)
+}
+
+// 第 1 次尝试超时之后才交回成功结果，分别落在等待重试期间和第 2 次尝试执行期间。
+func gradeStaleAttempt(t *testing.T) {
+	t.Helper()
+	s := newGradeStore()
+	job := gradeCreate(t, s, gradeScope, gradePlan)
+	gradeProgress(t, s, job, 1, "running", "")
+	gradeProgress(t, s, job, 1, "retry_wait", "")
+	rejectLate := func(when string) {
+		t.Helper()
+		before := gradeEvents(t, s, 0)
+		err := s.Record(gradeScope, job.RunID, job.ExecutionID, 1, "succeeded", "第 1 次尝试的迟到结果", "ticket-late")
+		gradeCheck(t, when+"，第 1 次尝试迟到的成功结果没有被拒绝", true, errors.Is(err, ErrConflict))
+		found, err := s.Lookup(gradeScope, job.RunID)
+		gradeCheck(t, "拒绝迟到结果后查不到任务", nil, err)
+		gradeCheck(t, when+"，迟到结果写入了工单编号", "", found.TicketID)
+		gradeCheck(t, when+"，迟到结果追加了事件", before, gradeEvents(t, s, 0))
+	}
+	rejectLate("等待重试时")
+	gradeProgress(t, s, job, 2, "running", "")
+	rejectLate("第 2 次尝试执行时")
+	err := s.Record(gradeScope, job.RunID, job.ExecutionID, 1, "retry_wait", "第 1 次尝试的迟到进度", "")
+	gradeCheck(t, "第 2 次尝试执行时，第 1 次尝试迟到的进度没有被拒绝", true, errors.Is(err, ErrConflict))
+	gradeProgress(t, s, job, 2, "succeeded", "ticket-current")
+	found, err := s.Lookup(gradeScope, job.RunID)
+	gradeCheck(t, "当前尝试成功后查不到任务", nil, err)
+	gradeCheck(t, "当前尝试的结果没有保存", []string{"succeeded", "ticket-current"}, []string{found.Status, found.TicketID})
 }
 
 func TestResumeAfter(t *testing.T) {
@@ -220,4 +249,44 @@ func TestReplayIsolation(t *testing.T) {
 	other.WorkspaceID = "hidden"
 	_, err := s.Events(other, gradePlan.RunID, 0)
 	gradeCheck(t, "错误归属仍能找到历史", true, errors.Is(err, ErrNotFound))
+	gradeReadWhileWriting(t)
+}
+
+// 工作台随时会来读，读到的每一段都要是完整、连续的历史。
+func gradeReadWhileWriting(t *testing.T) {
+	t.Helper()
+	const readers, reads, attempts = 4, 50, 50
+	s := newGradeStore()
+	job := gradeCreate(t, s, gradeScope, gradePlan)
+	problems := make(chan string, readers)
+	for range readers {
+		go func() {
+			for range reads {
+				events, err := s.Events(gradeScope, job.RunID, 1)
+				if err != nil {
+					problems <- err.Error()
+					return
+				}
+				for index, event := range events {
+					if event.Seq != index+2 || event.Attempt == nil || *event.Attempt != index/2+1 {
+						problems <- fmt.Sprintf("第 %d 条事件是 %+v", index+1, event)
+						return
+					}
+				}
+				if _, err := s.Lookup(gradeScope, job.RunID); err != nil {
+					problems <- err.Error()
+					return
+				}
+			}
+			problems <- ""
+		}()
+	}
+	for attempt := 1; attempt <= attempts; attempt++ {
+		gradeProgress(t, s, job, attempt, "running", "")
+		gradeProgress(t, s, job, attempt, "retry_wait", "")
+	}
+	for range readers {
+		gradeCheck(t, "一边写入进度一边读取，读到了不连续的历史", "", <-problems)
+	}
+	gradeCheck(t, "并发读取期间丢失了进度", 1+2*attempts, len(gradeEvents(t, s, 0)))
 }

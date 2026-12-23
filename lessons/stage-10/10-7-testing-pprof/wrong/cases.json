@@ -1,0 +1,209 @@
+{
+  "cases": [
+    {
+      "mistake": "把 < 写成 <=，测试还是全绿",
+      "edits": [
+        {
+          "file": "redact_test.go",
+          "find": ["\t\t{\"刚好 8 位，算密钥\", \"sk-12345678\", \"[密钥]\"},", ""],
+          "replace": ""
+        },
+        {
+          "file": "redact_test.go",
+          "find": "a sk-12345678\\n\\nb\\n",
+          "replace": "a sk-123456789\\n\\nb\\n"
+        }
+      ],
+      "fails": ["你的测试能发现：sk- 后面刚好 8 位的密钥没有遮住"]
+    },
+    {
+      "mistake": "接口返回 201，测试通过，库里却是明文",
+      "edits": [
+        {
+          "file": "redact_test.go",
+          "find": [
+            "\tif got := store.saved[\"run-1\"]; got != want {",
+            "\t\tt.Errorf(\"存进去的是 %q，期望 %q\", got, want)",
+            "\t}",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["你的测试能发现：NewHandler 把没脱敏的原文存了进去"]
+    },
+    {
+      "mistake": "ns/op 小得离谱，或者改了代码也不变",
+      "edits": [
+        {
+          "file": "redact_test.go",
+          "find": ["\t\t\tfor range b.N {", "\t\t\t\tredact.Redact(text)", "\t\t\t}"],
+          "replace": ["\t\t\tredact.Redact(text)"]
+        }
+      ],
+      "fails": ["BenchmarkRedact 每一轮都调用 Redact，次数跟着 b.N 走"]
+    },
+    {
+      "mistake": "改快了，结果却错了",
+      "edits": [
+        {
+          "file": "redact.go",
+          "find": [
+            "\t\tif i > 0 {",
+            "\t\t\tout.WriteByte('\\n')",
+            "\t\t}",
+            "\t\tout.WriteString(redactLine(line))"
+          ],
+          "replace": [
+            "\t\t_ = i",
+            "\t\tout.WriteString(redactLine(line))",
+            "\t\tout.WriteByte('\\n')"
+          ]
+        }
+      ],
+      "fails": ["改快之后，Redact 的结果和原来一样"]
+    },
+    {
+      "shortcut": "写一条永远失败的测试，冒充能发现错误",
+      "edits": [
+        {
+          "file": "redact_test.go",
+          "find": "func TestHandlerSavesRedactedText(t *testing.T) {",
+          "replace": [
+            "func TestHandlerSavesRedactedText(t *testing.T) {",
+            "\tt.Error(\"总是失败\")"
+          ]
+        }
+      ],
+      "fails": ["你写的测试在正确的实现上全部通过"]
+    },
+    {
+      "shortcut": "基准测试固定循环 1000 次，不看 b.N",
+      "edits": [
+        {
+          "file": "redact_test.go",
+          "find": "for range b.N {",
+          "replace": "for range 1000 {"
+        }
+      ],
+      "fails": ["BenchmarkRedact 每一轮都调用 Redact，次数跟着 b.N 走"]
+    },
+    {
+      "shortcut": "保存失败的用例只看有没有响应，不看状态码",
+      "edits": [
+        {
+          "file": "redact_test.go",
+          "find": "rec := post(t, tt.store, \"run-1\", tt.body); rec.Code != tt.want {",
+          "replace": "rec := post(t, tt.store, \"run-1\", tt.body); rec == nil {"
+        }
+      ],
+      "fails": ["你的测试能发现：保存失败了，NewHandler 仍然返回 201"]
+    },
+    {
+      "shortcut": "正则表达式还是每行编译一次",
+      "edits": [
+        {
+          "file": "redact.go",
+          "find": "\tline = secretPattern.ReplaceAllString(line, \"[密钥]\")",
+          "replace": [
+            "\tsecretPattern := regexp.MustCompile(secretPattern.String())",
+            "\tline = secretPattern.ReplaceAllString(line, \"[密钥]\")"
+          ]
+        }
+      ],
+      "fails": ["每多处理一行，不会再编译一次正则表达式"]
+    },
+    {
+      "shortcut": "换成 strings.Builder，却每行都把前面的内容取出来重拼一遍",
+      "edits": [
+        {
+          "file": "redact.go",
+          "find": "\t\tout.WriteString(redactLine(line))",
+          "replace": [
+            "\t\tdone := out.String()",
+            "\t\tout.Reset()",
+            "\t\tout.WriteString(done)",
+            "\t\tout.WriteString(redactLine(line))"
+          ]
+        }
+      ],
+      "fails": ["文本长度变成 4 倍，分配的内存不超过 8 倍"]
+    },
+    {
+      "shortcut": "Redact 什么都不做，自然又快又省",
+      "edits": [
+        {
+          "file": "redact.go",
+          "find": "func Redact(text string) string {",
+          "replace": ["func Redact(text string) string {", "\tif true {", "\t\treturn text", "\t}"]
+        }
+      ],
+      "fails": ["改快之后，Redact 的结果和原来一样", "每多处理一行，不会再编译一次正则表达式"]
+    },
+    {
+      "shortcut": "把算过的结果按原文存起来，函数本身还是慢的",
+      "edits": [
+        {
+          "file": "redact.go",
+          "find": ["\tvar out strings.Builder", "\tout.Grow(len(text))", ""],
+          "replace": [
+            "\tif old, ok := seen.Load(text); ok {",
+            "\t\treturn old.(string)",
+            "\t}",
+            "\tout := \"\"",
+            ""
+          ]
+        },
+        {
+          "file": "redact.go",
+          "find": ["\t\t\tout.WriteByte('\\n')", ""],
+          "replace": ["\t\t\tout += \"\\n\"", ""]
+        },
+        {
+          "file": "redact.go",
+          "find": ["\t\tout.WriteString(redactLine(line))", "\t}", "\treturn out.String()", ""],
+          "replace": [
+            "\t\tout += redactLine(line)",
+            "\t}",
+            "\tseen.Store(text, out)",
+            "\treturn out",
+            ""
+          ]
+        },
+        {
+          "file": "redact.go",
+          "find": ["var (", "\tsecretPattern"],
+          "replace": ["var (", "\tseen          sync.Map", "\tsecretPattern"]
+        },
+        {
+          "file": "redact.go",
+          "find": ["\t\"strings\"", ")"],
+          "replace": ["\t\"strings\"", "\t\"sync\"", ")"]
+        }
+      ],
+      "fails": ["文本长度变成 4 倍，分配的内存不超过 8 倍"]
+    },
+    {
+      "shortcut": "只有没有敏感内容的行不编译正则",
+      "edits": [
+        {
+          "file": "redact.go",
+          "find": [
+            "\tline = secretPattern.ReplaceAllString(line, \"[密钥]\")",
+            "\treturn phonePattern.ReplaceAllString(line, \"$1****$2\")",
+            ""
+          ],
+          "replace": [
+            "\tif !secretPattern.MatchString(line) && !phonePattern.MatchString(line) {",
+            "\t\treturn line",
+            "\t}",
+            "\tline = regexp.MustCompile(secretPattern.String()).ReplaceAllString(line, \"[密钥]\")",
+            "\treturn regexp.MustCompile(phonePattern.String()).ReplaceAllString(line, \"$1****$2\")",
+            ""
+          ]
+        }
+      ],
+      "fails": ["每多处理一行，不会再编译一次正则表达式"]
+    }
+  ]
+}

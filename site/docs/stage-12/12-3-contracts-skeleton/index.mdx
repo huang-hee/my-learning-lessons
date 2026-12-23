@@ -12,7 +12,7 @@ prerequisites:
 
 ## 为什么需要
 
-用户在工作台点了「开始运行」，请求到 BFF 后创建了任务，浏览器却在收到响应前断线。用户重试时，服务要找到原任务。另一个租户恰好选了相同的幂等键，它仍然应该创建自己的任务。
+用户在工作台点了「开始运行」，请求到 BFF 后创建了任务，浏览器却在收到响应前断线。用户重试时，服务要找到原任务。另一个租户、或者同一家公司的另一位同事，恰好选了相同的幂等键，仍然应该创建自己的任务。
 
 12.4～12.7 会在 Rust Edge 实现 HTTP 边界，12.8～12.9 会从 Node BFF 触发运行。先约定它们交换哪些字段，以及响应丢失时如何安全地重复请求。
 
@@ -30,17 +30,40 @@ prerequisites:
 | 401、403、413 | 分别表示凭据无效或缺失、权限或策略拒绝、请求体过大 |
 | 429、503、504 | 分别表示频率超限、上游不可用、等待上游超时 |
 
-上下文里的 `tenantId`、`subjectId` 和 `scopes` 来自 Edge 已验证的身份。空权限用 `[]` 表示。`requestId` 用来串起同一次 HTTP 请求沿途的日志，有追踪头时还可以传递 `traceparent`。
+上下文里的 `tenantId`、`subjectId` 和 `scopes` 来自 Edge 已验证的身份。空权限用 `[]` 表示。`requestId` 用来串起同一次 HTTP 请求沿途的日志，有追踪头时还可以传递 `traceparent`。凭据是 JWT 时，`credentialExpiresAt` 带上它的过期时间，WebSocket 这类长连接要靠它知道凭据什么时候失效。组装上下文时漏掉这一项，令牌过期后长连接还会继续收消息。0 也是合法的时间（早就过期），所以用 `=== undefined` 判断有没有这一项，不用 `if (credentialExpiresAt)`。
 
 ### 先找幂等记录，再对请求指纹
 
-业务创建请求携带 `tenantId`、`idempotencyKey` 和 `requestHash`。幂等意味着同一业务请求重发时，服务复用原有结果，副作用只发生一次。`requestHash` 是服务端按约定计算的请求内容指纹，本节直接传入示例值。
+业务创建请求携带 `idempotencyKey` 和 `requestHash`，`tenantId` 和 `subjectId`（主体，也就是发起请求的用户）取自已经验证过的请求上下文，不从请求体里读。幂等意味着同一业务请求重发时，服务复用原有结果，副作用只发生一次。`requestHash` 是服务端按约定计算的请求内容指纹，本节直接传入示例值。
 
-1. 先用 `(tenantId, idempotencyKey)` 查记录。另一租户使用相同的键时，会查到自己的记录位置。
+1. 先用 `(tenantId, subjectId, idempotencyKey)` 查记录。另一个租户、同租户的另一个用户使用相同的键时，查的都是他们自己的记录位置。
 2. 找到记录后再比较指纹。相同就重放已保存结果，不同就返回 `409` 和 `idempotency_conflict`。
 3. 持久化实现用复合唯一键保住第 1 步的约定，处理两个请求同时到达的情况。12.16 会把这套规则接到任务执行器。
 
-<Figure name="stage-12/12-3-contracts-skeleton/event-envelope" caption="图 1　幂等查找、事件和错误" alt="按租户和幂等键查记录。指纹相同则重放，指纹不同则返回 409。事件和错误共用 requestId 关联触发请求，每次运行用 seq 表示事件顺序。" />
+<Figure name="stage-12/12-3-contracts-skeleton/event-envelope" caption="图 1　幂等查找、事件和错误" alt="按租户、主体和幂等键查记录。指纹相同则重放，指纹不同则返回 409。事件和错误共用 requestId 关联触发请求，每次运行用 seq 表示事件顺序。" />
+
+### 键里少了谁，谁和谁就会串
+
+幂等键由客户端生成，服务端管不到它是随机的 UUID，还是 `order-1` 这种谁都想得到的名字。隔离只能靠服务端加进任务键的身份字段。假设 acme 公司的 alice 和 bob 都用了 `order-1`，服务只按 `(tenantId, idempotencyKey)` 找记录：
+
+| 顺序 | 谁 | 提交 | 服务怎么处理 | 后果 |
+| --- | --- | --- | --- | --- |
+| 1 | alice | `order-1`，「导出工资汇总」 | 没有记录，创建运行 | 正常 |
+| 2 | bob | `order-1`，同样的内容 | 找到记录，指纹相同，重放 | bob 拿到 alice 的运行和输出 |
+| 3 | bob | `order-2`，随便什么内容 | 没有记录，创建运行 | bob 占住了这个键 |
+| 4 | alice | `order-2`，自己的内容 | 找到记录，指纹不同 | alice 得到 409，她没有做错任何事 |
+
+第 2 步泄露了数据，第 4 步让别人用不了服务，两件事都发生在同一个租户里，只加 `tenantId` 拦不住。把 `subjectId` 也放进任务键，alice 和 bob 各查各的记录，四步都会正常创建。
+
+每个身份字段对应一道隔离，漏掉哪个，就有一类人共用记录：
+
+| 任务键里有 | 会共用同一条记录的人 |
+| --- | --- |
+| `idempotencyKey` | 所有租户的所有用户 |
+| `tenantId`、`idempotencyKey` | 同一租户里的所有用户 |
+| `tenantId`、`subjectId`、`idempotencyKey` | 只有这个用户自己，也就是真正的重试 |
+
+项目里的 BFF 就是这样做的。`projects/stage12/bff/src/store.ts` 的 `run_requests` 表用 `PRIMARY KEY (tenant_id, subject_id, key)`。`projects/stage12/bff/src/agent.ts` 调用 Agent Core 时，把这三项编码成 JSON 数组再算 SHA-256，作为发给上游的键。BFF 用同一个服务账号调用 Agent Core，上游看不出请求来自哪个用户，少放一项，所有用户的键就会在上游混到一起。
 
 ### 一次请求的错误与一次运行的事件
 
@@ -69,7 +92,7 @@ docker compose -f projects/stage12/compose.yaml up --wait
 
 ### 1. 组装上下文与错误响应
 
-打开 `workspace/12.3/src/index.ts`。替换 `RequestContext` 和 `makeRequestContext` 所在的代码段，把已鉴权的字段装进上下文。保留权限数组，并在可选字段存在时才把它放进对象。
+打开 `workspace/12.3/src/index.ts`。替换 `RequestContext` 和 `makeRequestContext` 所在的代码段，把已鉴权的字段装进上下文。保留权限数组，并在可选字段存在时才把它放进对象，其中包括凭据过期时间 `credentialExpiresAt`。
 
 ```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts" region="context-types"
 ```
@@ -83,7 +106,7 @@ docker compose -f projects/stage12/compose.yaml up --wait
 
 ### 2. 分开生成任务键和比较指纹
 
-在同一个文件替换 `CreateRunRequest`、`createRunKey` 和 `checkReplay`。把租户和幂等键序列化成 JSON 数组，字段里的冒号和引号仍然属于各自的字符串。用任务键找到已有记录后，把保存的指纹和本次指纹交给 `checkReplay` 比较。
+在同一个文件替换 `CreateRunRequest`、`createRunKey` 和 `checkReplay`。把租户、主体和幂等键序列化成 JSON 数组，字段里的冒号和引号仍然属于各自的字符串。用任务键找到已有记录后，把保存的指纹和本次指纹交给 `checkReplay` 比较。
 
 ```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step2/src/index.ts" region="idempotency"
 ```
@@ -100,7 +123,8 @@ docker compose -f projects/stage12/compose.yaml up --wait
 运行 `pnpm lesson test 12.3`，应通过 8 条。运行 `pnpm lesson demo 12.3 --mine`，第二幕应出现以下结果。
 
 ```text title="运行输出（节选）"
-② 任务键是否不同 true
+② 同事用了同名的键，是否各有各的任务键 true
+   字段里带冒号，是否各有各的任务键 true
    原请求重试 replay
    改了输入又用原键 conflict
 ```
@@ -108,13 +132,19 @@ docker compose -f projects/stage12/compose.yaml up --wait
 ## 常见错误
 
 <Callout type="warning" title="两个租户查到了同一条任务记录">
-  只用 idempotencyKey 时，同名的键会共用记录位置。用 tenantId 和 idempotencyKey 组成任务键。
+  任务键里没有 tenantId 时，不同公司的同名键会共用记录位置。用 tenantId、subjectId 和 idempotencyKey 组成任务键。
+</Callout>
+<Callout type="warning" title="同一租户的两个同事查到了同一条任务记录">
+  任务键只有 tenantId 和 idempotencyKey。同事用同名的键提交，会拿到别人的运行结果，或者莫名其妙得到 409。把已验证身份里的 subjectId 也放进任务键。
 </Callout>
 <Callout type="warning" title="两个不同组合生成了同一个任务键">
-  acme 搭配 north:42 和 acme:north 搭配 42，用冒号直接连接会得到同一个字符串。对两个字符串做可逆编码。
+  主体 ops 搭配键 north:42，和主体 ops:north 搭配键 42，用冒号直接连接会得到同一个字符串。幂等键由客户端填写，别人可以故意凑出这个字符串。把三个字段做可逆编码，例如 JSON 数组。
 </Callout>
 <Callout type="warning" title="修改请求内容后，旧幂等键仍然返回成功">
   命中记录后还要比较 requestHash。把指纹放进任务键会查不到旧记录，应把它保存在记录里供比较。
+</Callout>
+<Callout type="warning" title="令牌早就过期了，长连接还在收消息">
+  逐个列出字段组装上下文时漏掉了 credentialExpiresAt，下游无从知道凭据何时失效。契约里新增可选字段时，组装函数也要跟着加。
 </Callout>
 <Callout type="warning" title="前端取不到 error.retryable">
   字段应放在 error 对象内，且每次都返回布尔值。默认不可重试时也要写出 false。
@@ -126,8 +156,8 @@ docker compose -f projects/stage12/compose.yaml up --wait
 ## 自测题
 
 <Quiz type="single" question="Rust 服务返回的 JSON 把 scopes 写成字符串，应该用什么验证这次响应？" options={['TypeScript 的接口声明', '公共的 JSON Schema', 'Compose 的健康检查', '用 HTTP 状态码判断']} answer={2} explanation="JSON Schema 检查实际收到的 JSON。TypeScript 的声明只在编译和编辑时检查类型。" />
-<Quiz type="single" question="找到同一租户下相同的幂等键，但记录里的请求指纹不同，服务该怎么做？" options={['返回以前保存的结果', '覆盖记录后执行新任务', '为新任务重新分配租户', '返回幂等冲突错误']} answer={4} explanation="相同键对应一份请求。如果指纹改变，直接重放会把以前任务的结果交给这次不同的请求。" />
-<Quiz type="single" question="acme + north:42 和 acme:north + 42 为什么适合编码成 JSON 数组？" options={['编码保留两个字符串的边界', '编码会忽略字符串里的冒号', '编码给每次调用生成新 ID', '编码自动计算请求内容指纹']} answer={1} explanation="JSON 数组保留两个值的边界。把冒号转成其他固定分隔符仍有同类碰撞，只要该分隔符能出现在字段里。" />
+<Quiz type="single" question="同一个用户用了相同的幂等键，但记录里的请求指纹不同，服务该怎么做？" options={['返回以前保存的结果', '覆盖记录后执行新任务', '为新任务重新分配租户', '返回幂等冲突错误']} answer={4} explanation="相同键对应一份请求。如果指纹改变，直接重放会把以前任务的结果交给这次不同的请求。" />
+<Quiz type="single" question="主体 ops 配键 north:42，主体 ops:north 配键 42，为什么适合编码成 JSON 数组？" options={['编码保留每个字符串的边界', '编码会忽略字符串里的冒号', '编码给每次调用生成新 ID', '编码自动计算请求内容指纹']} answer={1} explanation="JSON 数组保留每个值的边界。把冒号转成其他固定分隔符仍有同类碰撞，只要该分隔符能出现在字段里。" />
 <Quiz type="single" question="收到 retryable 为 true 的 429 响应后，要重试一次创建请求，哪种做法符合契约？" options={['收到错误立即无限重试', '等一秒后改用新的幂等键', '按 Retry-After 等待并沿用原键', '复用上一次成功的 HTTP 响应']} answer={3} explanation="按响应给出的秒数等待，再提交同样的请求。新的幂等键会指向另一个记录位置，可能再次创建任务。" />
 <Quiz type="single" question="构造函数收到 seq 为 8，它能检查什么？" options={['第 7 条事件是否已被确认', '8 是否是正安全整数', '这个运行是否实际已发布 7 条', '订阅者是否已经成功重连']} answer={2} explanation="构造函数只有当前事件的字段，能检查序号的范围和类型。连续性要由能看到运行历史的生产者负责。" />
 <Quiz type="single" question="一次请求创建了运行，运行生成多条事件。排障时怎样把事件关联到那次 HTTP 请求？" options={['用每条事件的 eventType', '用事件发生的 occurredAt', '从 seq 沿途倒数找请求', '用事件和请求共有的 requestId']} answer={4} explanation="requestId 关联同一次 HTTP 请求。runId 聚合一次运行中的事件，它和 requestId 的范围不同。" />
@@ -136,10 +166,10 @@ docker compose -f projects/stage12/compose.yaml up --wait
 
 判题要求如下。
 
-1. 上下文保留租户、主体、权限和请求 ID，并按需附上追踪字段
+1. 上下文保留租户、主体、权限和请求 ID，并按需附上追踪字段和凭据过期时间
 2. 错误字段放在 error 对象中，并保留请求 ID 和明确的重试标记
 3. 支持 not_found，默认不可重试，可附上错误详情
-4. 任务键绑定租户和幂等键，两个字段包含冒号时也不冲突
+4. 任务键绑定租户、主体和幂等键，字段包含冒号时也不冲突
 5. 同一个任务键下，请求指纹相同则重放，指纹不同则冲突
 6. 事件版本固定为 1
 7. 事件保留类型、序号、关联 ID、时间和业务数据
@@ -151,7 +181,7 @@ docker compose -f projects/stage12/compose.yaml up --wait
 
 ## 小结
 
-OpenAPI 约定 HTTP 接口，JSON Schema 约定交换的数据。租户和幂等键定位记录，请求指纹决定重放还是冲突。事件用运行内序号支持补发，事件与错误用 `requestId` 关联请求。
+OpenAPI 约定 HTTP 接口，JSON Schema 约定交换的数据。租户、主体和幂等键一起定位记录，请求指纹决定重放还是冲突。事件用运行内序号支持补发，事件与错误用 `requestId` 关联请求。
 
 ## 延伸阅读
 

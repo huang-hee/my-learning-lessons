@@ -46,8 +46,8 @@ export interface Upstream {
 }
 // endregion 类型
 
-/** 只等到响应头的超时：事件流收到 200 之后可以开很久，不能再受它限制 */
-function headerTimeout(ms: number, outer?: AbortSignal) {
+/** 能提前取消的超时：事件流收到 200 之后可以开很久，不能再受它限制 */
+function cancellableTimeout(ms: number, outer?: AbortSignal) {
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(new UpstreamError(`上游 ${ms} 毫秒没有响应`)),
@@ -93,12 +93,18 @@ async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator<Upstre
 export function createUpstream(baseUrl: string, timeoutMs: number): Upstream {
   let streams = 0;
 
-  async function request(path: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
-    const timeout = headerTimeout(timeoutMs, signal);
+  /** 发请求并用 read 读响应，两步合计不超过 timeoutMs：只管到响应头的话，响应体发到一半停住会一直等下去 */
+  async function request<T>(
+    path: string,
+    init: RequestInit,
+    read: (response: Response) => T | Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const timeout = cancellableTimeout(timeoutMs, signal);
     try {
-      return await fetch(`${baseUrl}${path}`, { ...init, signal: timeout.signal });
+      return await read(await fetch(`${baseUrl}${path}`, { ...init, signal: timeout.signal }));
     } catch (error) {
-      if (signal?.aborted === true) throw error;
+      if (signal?.aborted === true || error instanceof UpstreamError) throw error;
       const reason =
         timeout.signal.reason instanceof UpstreamError
           ? timeout.signal.reason.message
@@ -111,16 +117,19 @@ export function createUpstream(baseUrl: string, timeoutMs: number): Upstream {
 
   return {
     async openEvents(apiKey, runId, cursor, signal) {
-      const response = await request(
+      const opened = await request(
         `/v1/runs/${encodeURIComponent(runId)}/events`,
         { headers: { authorization: `Bearer ${apiKey}`, 'last-event-id': String(cursor) } },
+        async (response) => {
+          // 200 的响应体是事件流，不在这里读
+          if (response.status === 200 && response.body !== null) return response.body;
+          const code = response.status === 204 ? null : await errorCode(response);
+          return { status: response.status, code };
+        },
         signal,
       );
-      if (response.status !== 200 || response.body === null) {
-        const code = response.status === 204 ? null : await errorCode(response);
-        return { status: response.status, code };
-      }
-      const body = response.body;
+      if (!(opened instanceof ReadableStream)) return opened;
+      const body = opened;
       // 开始读才算一条打开的事件流；没读就放弃的，由调用方中止 signal 断开连接
       async function* events(): AsyncGenerator<UpstreamEvent> {
         streams += 1;
@@ -136,32 +145,30 @@ export function createUpstream(baseUrl: string, timeoutMs: number): Upstream {
     },
 
     async fetchMessages(apiKey, sessionId) {
-      const response = await request(`/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
-        headers: { authorization: `Bearer ${apiKey}` },
-      });
-      if (response.status === 404) {
-        await response.body?.cancel();
-        return null;
-      }
-      if (response.status !== 200) {
-        await response.body?.cancel();
-        throw new UpstreamError(`读取会话消息时上游返回 ${response.status}`);
-      }
+      const text = await request(
+        `/v1/sessions/${encodeURIComponent(sessionId)}/messages`,
+        { headers: { authorization: `Bearer ${apiKey}` } },
+        async (response) => {
+          if (response.status === 200) return response.text();
+          await response.body?.cancel();
+          if (response.status === 404) return null;
+          throw new UpstreamError(`读取会话消息时上游返回 ${response.status}`);
+        },
+      );
+      if (text === null) return null;
       try {
-        const body = (await response.json()) as { messages: UpstreamMessage[] };
-        return body.messages;
+        return (JSON.parse(text) as { messages: UpstreamMessage[] }).messages;
       } catch (error) {
         throw new UpstreamError('上游的会话消息不是合法的 JSON', { cause: error });
       }
     },
 
     async createRun(headers, body) {
-      const response = await request('/v1/runs', { method: 'POST', headers, body });
-      return {
+      return request('/v1/runs', { method: 'POST', headers, body }, async (response) => ({
         status: response.status,
         contentType: response.headers.get('content-type'),
         body: Buffer.from(await response.arrayBuffer()),
-      };
+      }));
     },
 
     openStreams: () => streams,

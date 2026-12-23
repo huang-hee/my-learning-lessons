@@ -2,10 +2,11 @@
 lesson: '9.6'
 language: java
 goals:
-  - 说清 POM、生命周期和插件的关系
-  - 把共享代码放进独立模块
-  - 声明模块间依赖并让 reactor 按顺序构建
-  - 用 Maven 命令复现一次完整构建
+  - 逐段读懂 pom.xml，说出 mvn test、mvn package 依次运行了哪些插件目标
+  - 给依赖选对范围，用依赖树找出版本冲突并修好它
+  - 打出复制到任何地方都能运行的 jar，说清几种打包方式的差别
+  - 把一个工程拆成父工程和两个模块，统一管理版本
+  - 看到依赖下载失败、找不到类、找不到方法的报错，知道先查哪里
 prerequisites:
   - '9.1'
   - '9.2'
@@ -13,90 +14,839 @@ prerequisites:
 
 ## 为什么需要
 
-多模块工程把共享代码和应用边界写进 POM。`core` 提供 Formatter，`app` 依赖它并提供 Main。Maven reactor 先构建依赖模块，再构建应用模块。
+有一个小工具，读取笔记文件，能导出成 HTML，也能拼成给模型的提示词。它编译通过，测试通过，`prompt` 也能用，一运行 `export` 却报错：
+
+```text title="export 的输出（节选）"
+Exception in thread "main" java.lang.NoSuchMethodError: 'org.apache.commons.lang3.Range org.apache.commons.lang3.Range.of(java.lang.Comparable, java.lang.Comparable)'
+	at org.apache.commons.text.translate.NumericEntityEscaper.<init>(NumericEntityEscaper.java:97)
+```
+
+代码里没有哪一行写错。问题在依赖：工具用到的两个库都要用 commons-lang3，一个要新版，一个要旧版，最后放进来的是旧版。
+
+npm 遇到这种情况会装两份，各用各的。Java 不行：程序运行时，同一个类名只会用到类路径上找到的第一个，所以一个库只能选一个版本。选哪个，由 Maven 按固定的规则决定，而且不会提醒你。
+
+Maven 管三件事：下载依赖并选定版本、按固定的步骤编译测试打包、把大工程拆成几个互相依赖的模块。和你用过的工具对照：
+
+| 要做的事 | Maven | pnpm | Composer | Cargo | uv |
+| --- | --- | --- | --- | --- | --- |
+| 描述文件 | `pom.xml` | `package.json` | `composer.json` | `Cargo.toml` | `pyproject.toml` |
+| 依赖在哪里 | `~/.m2` | `node_modules` | `vendor` | `~/.cargo` | `.venv` |
+| 锁文件 | **没有** | 有 | 有 | 有 | 有 |
+| 同库两个版本 | 选一个 | 共存 | 报错 | 大版本可共存 | 报错 |
+| 跑测试 | `mvn test` | `pnpm test` | 自己写脚本 | `cargo test` | `uv run pytest` |
+| 多个包 | 多模块 | workspace | 没有内置 | workspace | workspace |
+
+「报错」是指两边要求的版本范围没有交集时，直接拒绝安装。Composer 和 uv 也只留一个版本，但会选一个大家都接受的，选不出就停下；Maven 不管合不合适，总会选出一个。
+
+没有锁文件，靠的是另一套做法：`pom.xml` 里写固定的版本号，仓库里发布过的版本不允许再改，再加上固定的选择规则。同一份 `pom.xml`，每次选出来的依赖都一样。前提是版本号都写死了，插件的也要写。
 
 ## 原理
 
-根 `pom.xml` 使用 `packaging=pom`，把 `core` 和 `app` 放进同一次构建。`app/pom.xml` 声明对 `core` 的依赖，reactor 据此安排构建顺序。执行 `package` 时，Maven 按生命周期顺序运行各阶段绑定的插件任务，例如编译源码和生成 JAR。
+### 一份 pom.xml 有四段
 
-<Figure name="stage-9/9-6-maven/overview" alt="根 POM 声明 core 和 app，reactor 先构建 core 再构建 app，app 调用 Formatter 输出结果。" caption="图 1　Maven 多模块 reactor" />
+示例工程 `hello` 只有一个类、一个测试和一个资源文件。POM 是 Project Object Model（工程对象模型）的缩写，第一段是坐标：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/hello/pom.xml" region="coordinates"
+```
+
+- **`groupId`、`artifactId`、`version`** 合起来叫**坐标**，在全世界的仓库里唯一确定一个包，常简写成 `com.mll.demo:hello:1.0.0`。`groupId` 相当于 npm 的 scope，习惯上是倒过来的域名。
+- **`packaging`** 是打包成什么，不写就是 `jar`。后面拆模块时会用到 `pom`。
+
+第二段是属性，也就是变量，用 `${名字}` 引用：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/hello/pom.xml" region="properties"
+```
+
+前两个是插件约定好的名字：按 Java 21 编译，源码用 UTF-8 读。较新的 Maven 默认就是 UTF-8；旧版不写就跟着运行环境走，在 Java 17 和更早的 Windows 上，中文可能变成乱码，所以还是写上。第三个是自己起的，下一段就用到了：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/hello/pom.xml" region="dependencies"
+```
+
+`<scope>` 是依赖范围，这里表示只有测试时才用，后面专门讲。最后一段是构建时用的插件：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/hello/pom.xml" region="plugins"
+```
+
+这几个插件不写也会运行，写出来只为固定版本。没写的内容来自两个地方：
+
+- 源码目录、中央仓库的地址，来自 Maven 自带的一份 POM，叫 **Super POM**，所有工程都从它那里继承。
+- 默认运行哪几个插件、各用什么版本，由 Maven 按 `packaging` 决定，不在 Super POM 里。
+
+进入示例目录，可以看合并以后的完整结果，几十行变成了两百多行：
+
+```bash
+cd lessons/stage-9/9-6-maven/examples/hello
+mvn help:effective-pom
+```
+
+怀疑「这个配置是从哪来的」时，就看它。
+
+### 目录是约定好的
+
+`pom.xml` 里没有写源码在哪里，因为位置是约定好的：
+
+| 目录 | 内容 |
+| --- | --- |
+| `src/main/java` | 源码，下面按包名分目录 |
+| `src/main/resources` | 配置、模板等文件，原样放进 jar |
+| `src/test/java` | 测试代码，不会放进 jar |
+| `src/test/resources` | 只给测试用的文件 |
+| `target` | 所有构建产物，不要提交到 Git |
+
+文件放错位置不会报错，只会被忽略。比如把 `app.properties` 放在 `src/main/java` 里，编译照样成功，运行时却读不到它。
+
+### 阶段是固定的，干活的是插件
+
+在 `hello` 目录运行测试，留意带 `---` 的行：
+
+```bash
+mvn test
+```
+
+```text title="mvn test 的输出（节选）"
+[INFO] --- resources:3.3.1:resources (default-resources) @ hello ---
+[INFO] Copying 1 resource from src/main/resources to target/classes
+[INFO] --- compiler:3.13.0:compile (default-compile) @ hello ---
+[INFO] Compiling 1 source file with javac [debug release 21] to target/classes
+[INFO] --- resources:3.3.1:testResources (default-testResources) @ hello ---
+[INFO] --- compiler:3.13.0:testCompile (default-testCompile) @ hello ---
+[INFO] Compiling 1 source file with javac [debug release 21] to target/test-classes
+[INFO] --- surefire:3.5.2:test (default-test) @ hello ---
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+每个 `---` 是一次插件调用，格式是「插件:版本:目标（执行的编号）@ 工程」。一条 `mvn test` 运行了五个目标。
+
+这里有两个概念要分开：
+
+- **阶段**（phase）是一张固定的顺序表：`compile` 在 `test` 前面，`test` 在 `package` 前面。阶段自己什么都不做。
+- **目标**（goal）是插件提供的一个功能，真正干活的是它。每个目标绑在某个阶段上。
+
+`mvn test` 的意思是：从第一个阶段开始，一直走到 `test`，路上碰到绑好的目标就运行。所以不用先运行 `mvn compile`。
+
+<Figure
+  name="stage-9/9-6-maven/package-phases"
+  alt="六个阶段从上到下依次执行，每个阶段运行一个插件目标：process-resources 运行 resources:resources，compile 运行 compiler:compile，process-test-resources 运行 resources:testResources，test-compile 运行 compiler:testCompile，test 运行 surefire:test，package 运行 jar:jar。"
+  caption="图 1　mvn package 的阶段和插件目标"
+/>
+
+`package.json` 的 `scripts` 正好相反：名字随便起，顺序自己用 `&&` 串。Maven 的名字和顺序都是定好的，要加步骤，就把一个插件目标绑到某个阶段上。
+
+完整的阶段表可以查到，末尾几个是：
+
+```bash
+mvn help:describe -Dcmd=package
+```
+
+```text title="输出（节选）"
+* test: org.apache.maven.plugins:maven-surefire-plugin:3.6.1:test
+* prepare-package: Not defined
+* package: org.apache.maven.plugins:maven-jar-plugin:3.5.1:jar
+* pre-integration-test: Not defined
+* integration-test: Not defined
+* post-integration-test: Not defined
+* verify: Not defined
+* install: org.apache.maven.plugins:maven-install-plugin:3.2.0:install
+* deploy: org.apache.maven.plugins:maven-deploy-plugin:3.2.0:deploy
+```
+
+注意这里的插件版本和上面实际运行的不一样。它列的是这台机器上的 Maven 自带的默认值，换一个版本的 Maven，默认值就跟着变，你看到的数字也可能不同。`pom.xml` 里写了版本，就不受影响。
+
+上面这张表叫 `default` 生命周期。另外还有两套互不相干的：`clean` 删掉 `target`，`site` 生成文档站点。一条命令可以写几个，依次执行：
+
+| 命令 | 做什么 |
+| --- | --- |
+| `mvn clean package` | 先删掉 `target`，再从头构建到打包 |
+| `mvn package -DskipTests` | 编译测试代码，但不运行 |
+| `mvn install` | 打包后再复制一份到 `~/.m2`，给本机其他工程用 |
+| `mvn dependency:tree` | 名字里有冒号，直接运行一个目标，不走阶段 |
+
+常见的插件和它们的分工：
+
+| 插件 | 做什么 |
+| --- | --- |
+| compiler | 调用 `javac` 编译源码和测试 |
+| surefire | 在 `test` 阶段运行单元测试，默认只认 `*Test`、`Test*` 这类名字 |
+| failsafe | 运行集成测试（`*IT` 类），要自己绑到 `integration-test` 和 `verify` |
+| jar | 打包自己的类，不带依赖 |
+| shade | 把依赖也合进来，打成一个能单独运行的 jar |
+
+### 依赖从哪里来
+
+写一个依赖，Maven 先查本地仓库 `~/.m2/repository`，没有才去远程仓库下载，默认是 Maven 中央仓库。坐标就是路径：
+
+```text title="~/.m2/repository/org/apache/commons/commons-lang3/3.14.0（节选）"
+commons-lang3-3.14.0.jar
+commons-lang3-3.14.0.pom
+```
+
+`.pom` 是这个库自己的 `pom.xml`。Maven 读它才知道这个库又依赖了谁，再接着往下找，这叫**传递依赖**。
+
+所有工程共用这一份，不会每个工程复制一遍。编译和运行时，Maven 把这些 jar 的路径拼成类路径交给 Java。
+
+版本分两种：
+
+- **正式版**，如 `1.0.0`：发布后不会变，下载一次就不再检查。
+- **快照版**，如 `1.0.0-SNAPSHOT`：表示还在开发，同一个版本号可以反复发布，Maven 默认每天去远程检查一次有没有新的。正式发布的程序不要依赖快照版，今天和明天构建出来的可能不一样。
+
+版本号还能写成区间，如 `[3.14.0,)` 表示 3.14.0 或更新。不要这样写：每次构建都选当时能找到的最新版，连快照版都可能选中，等于没有固定版本。
+
+依赖下不下来时会怎样？`missing` 示例故意写了一个不存在的版本：
+
+```bash
+cd ../missing
+mvn compile
+```
+
+```text title="第一次的输出（节选）"
+[ERROR] dependency: org.apache.commons:commons-lang3:jar:3.99.0 (compile)
+[ERROR] 	Could not find artifact org.apache.commons:commons-lang3:jar:3.99.0 in central (https://repo.maven.apache.org/maven2)
+```
+
+再运行一次，报错变了：
+
+```text title="第二次的输出（节选）"
+[ERROR] 	org.apache.commons:commons-lang3:jar:3.99.0 was not found in https://repo.maven.apache.org/maven2 during a previous attempt. This failure was cached in the local repository and resolution is not reattempted until the update interval of central has elapsed or updates are forced
+```
+
+「没找到」这个结果也被记下来了，默认一天之内不再重试。常见的场景是同事刚把包发布上去，你这边还是报错。加上 `-U` 强制重新检查：
+
+```bash
+mvn compile -U
+```
+
+反过来，`-o` 是离线模式，只用本地已有的，一次网络请求都不发。飞机上、持续集成里都用得到。缺东西时它会直接说明：
+
+```text title="mvn -o compile 的输出（节选）"
+[ERROR] 	Cannot access central (https://repo.maven.apache.org/maven2) in offline mode and the artifact org.apache.commons:commons-lang3:jar:3.99.0 has not been downloaded from it before.
+```
+
+### 依赖范围：编译时要，运行时不一定要
+
+`package.json` 只分 `dependencies` 和 `devDependencies`。Maven 分得更细，因为编译、测试、运行各有一条类路径。`scopes` 示例里四种各写了一个：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/scopes/pom.xml" region="scopes"
+```
+
+| 范围 | 编译 | 测试 | 运行 | 用在哪里 |
+| --- | --- | --- | --- | --- |
+| `compile`（默认） | 有 | 有 | 有 | 代码里直接用到的库 |
+| `provided` | 有 | 有 | 没有 | 运行环境会提供的，如 Servlet 接口 |
+| `runtime` | 没有 | 有 | 有 | 运行时才要的，如数据库驱动 |
+| `test` | 没有 | 有 | 没有 | JUnit 这类测试工具 |
+
+这不是文档上的说法，可以把每条类路径打印出来看：
+
+```bash
+cd ../scopes
+mvn -q dependency:build-classpath "-DincludeScope=runtime" "-Dmdep.outputFile=target/cp.txt"
+```
+
+`target/cp.txt` 里是一行用冒号（Windows 是分号）分隔的路径。只看文件名：
+
+```text title="runtime 的类路径"
+jackson-core-2.17.2.jar
+slf4j-simple-2.0.13.jar
+slf4j-api-2.0.13.jar
+```
+
+换成 `compile` 是 `jackson-core` 和 `jakarta.servlet-api` 两个，换成 `test` 是全部 12 个。`pom.xml` 里只写了一个 JUnit，它自己又带进来 7 个。
+
+范围写错的后果不对称。该写 `test` 的漏写了，程序照样能跑，只是把 JUnit 一起发布了出去。该写 `compile` 的写成 `runtime`，马上就编译不过。前一种没有任何提示，要自己留意。
+
+### 两个版本只能留一个
+
+`conflict` 示例自己声明了 jackson-core 2.14.2，又用了 jackson-databind 2.17.2，后者要的是 jackson-core 2.17.2：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/conflict/pom.xml" region="conflict"
+```
+
+先编译，把类路径写进文件，再用它运行：
+
+```bash
+cd ../conflict
+mvn -q compile
+mvn -q dependency:build-classpath "-Dmdep.outputFile=target/cp.txt"
+java -cp "target/classes:$(cat target/cp.txt)" demo.ReadJson
+```
+
+```text title="输出（节选）"
+Exception in thread "main" java.lang.NoClassDefFoundError: com/fasterxml/jackson/core/exc/StreamConstraintsException
+	at com.fasterxml.jackson.databind.node.JsonNodeFactory.objectNode(JsonNodeFactory.java:353)
+Caused by: java.lang.ClassNotFoundException: com.fasterxml.jackson.core.exc.StreamConstraintsException
+```
+
+<Note>Windows 的 PowerShell 里，最后一条写成 `java -cp "target/classes;$(Get-Content target/cp.txt)" demo.ReadJson`。</Note>
+
+databind 编译时用的是新版 core，里面有 `StreamConstraintsException` 这个类；类路径上放的是旧版，没有。编译你自己的代码时看不出来，因为你没有直接用到它。
+
+遇到 `NoSuchMethodError`、`NoClassDefFoundError`，先看缺的类属于哪个库，再看依赖树：
+
+```bash
+mvn dependency:tree "-Dverbose"
+```
+
+```text title="输出（节选）"
+[INFO] com.mll.demo:conflict:jar:1.0.0
+[INFO] +- com.fasterxml.jackson.core:jackson-core:jar:2.14.2:compile
+[INFO] \- com.fasterxml.jackson.core:jackson-databind:jar:2.17.2:compile
+[INFO]    +- com.fasterxml.jackson.core:jackson-annotations:jar:2.17.2:compile
+[INFO]    \- (com.fasterxml.jackson.core:jackson-core:jar:2.17.2:compile - omitted for conflict with 2.14.2)
+```
+
+`omitted for conflict` 就是落选的版本。不加 `-Dverbose` 时，落选的不会显示。
+
+Maven 选版本只看两条，**不比较版本号的大小**：
+
+1. **最近的优先**。从自己的工程数起，直接声明的是第 1 层，它带进来的是第 2 层。层数少的赢。
+2. **层数相同，先声明的优先**，按 `pom.xml` 里的书写顺序。
+
+第二条很脆弱：调整一下依赖的顺序，选中的版本就可能变。第一条也有坑：把代码拆成模块，多了一层，结果又会变。图 2 是「为什么需要」里那个工具的情况，练习里你会亲手遇到。
+
+<Figure
+  name="stage-9/9-6-maven/conflict-paths"
+  alt="上半部分是一个模块：notes 依赖 commons-text 和 velocity，两者分别带来 lang3 3.14.0 和 3.11，都在第 2 层，commons-text 先声明，所以选中 3.14.0。下半部分拆成两个模块：notes-cli 依赖 notes-core 和 velocity，notes-core 再依赖 commons-text，lang3 3.14.0 到了第 3 层，velocity 带来的 3.11 在第 2 层，选中了 3.11，运行时出错。"
+  caption="图 2　拆模块以后，选中的版本变了"
+/>
+
+对照一下别的工具：Composer 找不到同时满足两边的版本就拒绝安装；Cargo 在同一个大版本里选最新的；Gradle 默认也选最新的。只有 Maven 可能悄悄选中旧的。
+
+### 冲突怎么修
+
+有三种办法：
+
+| 办法 | 写法 | 适合 |
+| --- | --- | --- |
+| 直接声明 | 在 `<dependencies>` 里写上要的版本 | 代码本来就直接用到这个库 |
+| 排除 | 在带来旧版的依赖里写 `<exclusions>` | 某个库根本不该进来，如另一套日志实现 |
+| 统一管理 | 在 `<dependencyManagement>` 里写版本 | 只想定版本，**默认选它** |
+
+`exclusion` 示例用的就是「为什么需要」里的两个库。排除时不写版本，意思是「不管哪个版本，都不要跟着 Velocity 进来」：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/exclusion/pom.xml" region="exclusion"
+```
+
+commons-lang3 只剩 commons-text 那一条路径，选中的自然是 3.14.0。Velocity 自己也要用 commons-lang3，所以排除以后，一定要有别人把它带进来。
+
+`dependencyManagement` 只登记版本，**不会引入依赖**。真的用到这个库时，不管它在第几层、是谁带来的，都用登记的版本。它相当于 pnpm 的 `overrides`。
+
+它有两个作用：定住传递依赖的版本；`<dependencies>` 里可以不写版本，直接用登记的。但是，如果 `<dependencies>` 里自己写了版本，以自己写的为准。
+
+一个库常常拆成十几个包，版本要一起变。维护者会发布一份只有 `dependencyManagement` 的 POM，叫 **BOM**（Bill of Materials，物料清单），用 `import` 引入，相当于把里面登记的版本全抄过来。`pom-bom.xml` 就是这样修好的：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/conflict/pom-bom.xml" region="bom"
+```
+
+用 `-f` 指定另一份 POM：
+
+```bash
+mvn -q -f pom-bom.xml compile
+mvn -q -f pom-bom.xml dependency:build-classpath "-Dmdep.outputFile=target/cp.txt"
+java -cp "target/classes:$(cat target/cp.txt)" demo.ReadJson
+```
+
+```text title="输出"
+"claude"
+```
+
+两个依赖的 `<version>` 都要删掉。只引入 BOM、不删 `jackson-core` 的 2.14.2，选中的仍是 2.14.2。
+
+9.13 会用到 Spring Boot 的父 POM `spring-boot-starter-parent`，它做的就是上面这些事：
+
+- 继承一份登记了几百个库版本的 BOM，所以写 Spring 的依赖不用写版本。
+- 固定了常用插件的版本，配好了 UTF-8、编译参数和打包方式。
+- 用属性开放了版本号，比如写 `<java.version>21</java.version>` 就改成按 Java 21 编译。
+
+它登记的版本是一起测试过的。没有明确的理由，不要在自己的 `pom.xml` 里再写一遍版本。
+
+### 打成能运行的 jar
+
+jar 就是一个 zip 文件，里面有编译好的类，还有一份清单 `META-INF/MANIFEST.MF`。`packaging` 示例依赖 commons-lang3，`pom.xml` 里写了四个 profile，对应四种打包方式。profile 是一段默认不生效的配置，用 `-P` 打开。先不打开：
+
+```bash
+cd ../packaging
+mvn -q clean package
+java -jar target/packaging-1.0.0.jar
+```
+
+```text title="输出"
+no main manifest attribute, in target/packaging-1.0.0.jar
+```
+
+清单里没写从哪个类开始运行。给 jar 插件加上主类：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/packaging/pom.xml" region="manifest"
+```
+
+```bash
+mvn -q clean package -Pmanifest
+java -jar target/packaging-1.0.0.jar
+```
+
+```text title="输出（节选）"
+Exception in thread "main" java.lang.NoClassDefFoundError: org/apache/commons/lang3/StringUtils
+	at demo.Shout.main(Shout.java:9)
+Caused by: java.lang.ClassNotFoundException: org.apache.commons.lang3.StringUtils
+```
+
+启动了，但是找不到依赖。普通的 jar 里只有自己的类，而 `java -jar` **会忽略 `-cp`**，只认清单里写的类路径。剩下三种办法都能运行，把 `-P` 后面依次换成 `lib`、`shade`、`boot` 试试：
+
+<Figure
+  name="stage-9/9-6-maven/jar-layouts"
+  alt="四种 jar 的内容。普通 jar 只有自己的类，运行不了，2.8 KB。清单加 lib 目录：jar 里有自己的类和写了主类、类路径的清单，依赖放在旁边的 lib 目录，要一起复制。shade：自己的类、清单和解压后的 lang3 的类合在一起，647 KB，一个文件就能运行。Spring Boot：启动器的类、清单、自己的类和原样的 lang3 jar，893 KB，一个文件就能运行。"
+  caption="图 3　几种 jar 里各有什么"
+/>
+
+| 做法 | 好处 | 要注意 |
+| --- | --- | --- |
+| 清单加 `lib/` | 简单，依赖没变时只换自己的 jar | 部署时要带上整个目录 |
+| shade | 只有一个普通的 jar | 几个库里的同名文件只留一份 |
+| Spring Boot 插件 | 只有一个文件，依赖保持原样 | 靠自带的启动器读取 |
+
+把依赖都装进去的 jar，常叫「胖 jar」（fat jar）或 uber jar。做成给别人用的库时不要这样打，否则对方没法再调整里面的版本。
+
+### 多个模块：聚合、继承、依赖
+
+工程大了以后，要拆成几个模块，各自打成 jar。涉及三种关系，写在三个地方：
+
+<Figure
+  name="stage-9/9-6-maven/multi-module"
+  alt="notes-parent 用 modules 指向 notes-core 和 notes-cli，表示一起构建。两个模块各用 parent 指回 notes-parent，表示沿用配置。notes-cli 用 dependency 指向 notes-core，表示用它的类。构建顺序是 notes-parent、notes-core、notes-cli，被依赖的先构建，不看 modules 里的书写顺序。"
+  caption="图 4　三种关系互相不能代替"
+/>
+
+- **聚合**：父工程写 `<modules>`，在根目录构建一次，就构建全部模块。
+- **继承**：模块写 `<parent>`，沿用父工程的坐标、属性、`dependencyManagement` 和插件配置。
+- **依赖**：模块之间也用 `<dependency>`，和用别人的库一样。
+
+父工程自己没有代码，`<packaging>` 写成 `pom`。`multi` 示例有 `app` 和 `greeting` 两个模块，`<modules>` 里故意把 `app` 写在前面：
+
+```bash
+cd ../multi
+mvn package
+```
+
+```text title="输出（节选）"
+[INFO] Reactor Build Order:
+[INFO] multi                                                              [pom]
+[INFO] greeting                                                           [jar]
+[INFO] app                                                                [jar]
+```
+
+Maven 先读完所有模块，按依赖关系排好顺序再构建，负责这件事的部分叫 **reactor**（反应堆）。`app` 依赖 `greeting`，所以 `greeting` 在前。
+
+如果两个模块互相依赖，就排不出顺序。`-Pcycle` 让 `greeting` 反过来依赖 `app`：
+
+```bash
+mvn package -Pcycle
+```
+
+```text title="输出（节选）"
+[ERROR] The projects in the reactor contain a cyclic reference: Edge between 'Vertex{label='com.mll.demo:greeting:1.0.0'}' and 'Vertex{label='com.mll.demo:app:1.0.0'}' introduces to cycle in the graph com.mll.demo:app:1.0.0 --> com.mll.demo:greeting:1.0.0 --> com.mll.demo:app:1.0.0 -> [Help 1]
+```
+
+JS 里两个文件循环导入常常还能跑，Java 的包之间也允许，但模块之间不行。解决办法是把两边都要用的代码移到更底层的模块。
+
+只改了一个模块时，不用全部构建：
+
+| 命令，在根目录运行 | 构建哪些 |
+| --- | --- |
+| `mvn package -pl app -am` | `app`，加上它依赖的模块 |
+| `mvn package -pl greeting -amd` | `greeting`，加上依赖它的模块 |
+| `mvn package -pl app` | 只有 `app`，`greeting` 要去 `~/.m2` 里找，没有就失败 |
+
+最后一条也解释了为什么 `cd app` 再运行 `mvn package` 会失败：它不知道旁边还有个 `greeting`，会去中央仓库找，那里没有 `com.mll.demo` 这个 `groupId`。
+
+```text title="在 app 目录运行 mvn package 的输出（节选）"
+[ERROR] dependency: com.mll.demo:greeting:jar:1.0.0 (compile)
+[ERROR] 	prefixes: Path com/mll/demo/greeting/1.0.0/greeting-1.0.0.jar NOT allowed from central
+```
+
+### 固定 Maven 自己的版本，以及 Gradle
+
+插件和依赖的版本都写死了，还剩 Maven 自己。Maven Wrapper 在工程里放一个启动脚本，任何人用 `./mvnw` 代替 `mvn`（Windows 是 `mvnw.cmd`），都会用同一个版本，没装 Maven 也行。`mvn wrapper:wrapper` 会生成三个文件，要提交到 Git：
+
+```text title="mvn wrapper:wrapper 生成的文件"
+mvnw
+mvnw.cmd
+.mvn/wrapper/maven-wrapper.properties
+```
+
+版本写在最后一个文件里，第一次运行 `./mvnw` 时按它下载：
+
+```text title="maven-wrapper.properties 的内容（版本是运行时的 Maven 版本）"
+wrapperVersion=3.3.4
+distributionType=only-script
+distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.3/apache-maven-3.10.3-bin.zip
+```
+
+Java 还有一个常见的构建工具 Gradle，Android 项目都用它。它们用同样的坐标和仓库，看得懂 Maven 就能看懂大半：
+
+| 对比 | Maven | Gradle |
+| --- | --- | --- |
+| 配置 | XML，只能写数据 | Kotlin 或 Groovy，是代码 |
+| 流程 | 固定的阶段 | 任务组成的图，可以随意加 |
+| 增量构建 | 每个阶段都走一遍 | 输入没变的任务直接跳过 |
+| 版本冲突 | 最近的优先 | 默认选最新的 |
+| `compile` 范围 | `compile` | `implementation` |
+| `provided` 范围 | `provided` | `compileOnly` |
+| `test` 范围 | `test` | `testImplementation` |
+
+本教程用 Maven：配置少有例外，拿到一个陌生的工程，看 `pom.xml` 就知道它怎么构建。
+
+### 出了问题先查哪里
+
+| 报错 | 意思 | 先做什么 |
+| --- | --- | --- |
+| `Could not find artifact` | 仓库里没有这个坐标 | 核对拼写、版本和仓库配置 |
+| `NOT allowed from central` | 中央仓库没有这个 `groupId` | 核对拼写，或回到根目录构建 |
+| `This failure was cached` | 上次没找到，这次没有重试 | 加 `-U` |
+| `NoClassDefFoundError` | 运行时类路径上没有这个类 | 看依赖范围和打包方式 |
+| `NoSuchMethodError` | 类在，但版本不对 | 看依赖树里谁落选了 |
+| `no main manifest attribute` | 清单里没写主类 | 配置打包插件 |
+| 同事能构建，我不能 | Maven、JDK 版本或缓存不同 | 比较两边的 `mvn -v` |
 
 ## 动手写
 
-在仓库根目录运行 `pnpm lesson start 9.6`，再打开 `workspace/9.6`。每步修改完成后，都可以回到仓库根目录运行 `pnpm lesson test 9.6` 查看通过数。
+回到仓库根目录，把起始代码复制到 `workspace/9.6`：
 
-### 第 1 步　查看模块并补全共享类
+<Command step={1} title="开始练习" command="pnpm lesson start 9.6" />
 
-查看根 `pom.xml` 中预置的 `core`、`app` 两个模块。在 `core/src/main/java/lesson/Formatter.java` 中修改 `Formatter.message`，先用 `trim()` 去掉名字两端的空白，再拼上 `hello, `。运行判题后应累计通过 **5 条**。
+你的工程在 `notes/` 目录里，后面的 `mvn` 命令都在那里运行。在外面一层运行，会报 `there is no POM in this directory`。Java 代码都写好了，这一节只写 `pom.xml`、移动文件：
 
-```xml file="../../../../lessons/stage-9/9-6-maven/examples/steps/step1/pom.xml"
-```
+| 文件，都在 `com.mll.notes` 包下 | 内容 |
+| --- | --- |
+| `Note`、`NoteFile` | 一条笔记；读取笔记文件 |
+| `HtmlExporter` | 导出成 HTML，用 commons-text 转义 |
+| `cli.PromptTemplate` | 拼提示词，用 Velocity 模板 |
+| `cli.App` | 命令行入口，有 `export` 和 `prompt` 两个命令 |
 
-```java file="../../../../lessons/stage-9/9-6-maven/examples/steps/step1/core/src/main/java/lesson/Formatter.java"
-```
-
-### 第 2 步　让 app 使用 core
-
-查看 `app/pom.xml` 中预置的 `com.mll.lesson:core` 依赖。`app` 和 `core` 都继承根 POM 的版本，`app` 用 `${project.version}` 引用这个版本。在 `app/src/main/java/lesson/Main.java` 中把 `Main.main` 的问候拼接换成对 `Formatter.message` 的调用，传入命令行第一个参数，缺少参数时传入 `maven`。运行判题后应累计通过 **6 条**。
-
-```xml file="../../../../lessons/stage-9/9-6-maven/examples/steps/step2/app/pom.xml"
-```
-
-```java file="../../../../lessons/stage-9/9-6-maven/examples/steps/step2/app/src/main/java/lesson/Main.java"
-```
-
-### 第 3 步　从干净 Maven 仓库复现构建
-
-在 macOS 或 Linux 的仓库根目录执行下面的命令。临时目录用作 Maven 本地仓库，第一次构建需要下载插件和依赖。看构建顺序是否先 `core` 后 `app`，再把两个 JAR 都放进 Java 运行时类路径，确认输出 `hello, demo`。这一步练习的是构建和运行，判题仍应累计通过 **6 条**。
+先跑一次现有的测试，应当通过：
 
 ```bash
-(
-  cd workspace/9.6 || exit
-  maven_repo=$(mktemp -d) || exit
-  mvn "-Dmaven.repo.local=$maven_repo" -pl app -am clean package &&
-    java -cp "app/target/app-1.0.jar:core/target/core-1.0.jar" lesson.Main demo
-)
+cd workspace/9.6/notes
+mvn test
 ```
 
-Windows 下可从仓库根目录运行 `pnpm lesson demo 9.6 --mine`，让演示脚本构建两个模块并启动 `Main`。
+<Note>
+  第一次会下载依赖，要联网，视网速可能要几分钟。后面头一次用到 `dependency:tree`、`clean`、shade 时，还会再下载对应的插件。判题会离线构建你的工程：如果你换用了课文没提到的库或插件，先自己运行一次 `mvn package`，把它下载好。
+</Note>
+
+### 第 1 步：找出冲突，定住版本
+
+转义还没有测试。新建 `src/test/java/com/mll/notes/HtmlExporterTest.java`：
+
+```java file="../../../../lessons/stage-9/9-6-maven/examples/steps/step1/notes/src/test/java/com/mll/notes/HtmlExporterTest.java"
+```
+
+```text title="mvn test 的输出（节选）"
+[ERROR]   HtmlExporterTest.escapesUserInput:11 » NoSuchMethod 'org.apache.commons.lang3.Range org.apache.commons.lang3.Range.of(java.lang.Comparable, java.lang.Comparable)'
+[ERROR] Tests run: 2, Failures: 0, Errors: 1, Skipped: 0
+```
+
+缺的类在 `org.apache.commons.lang3` 包里，属于 commons-lang3。看它是谁带来的，`-Dincludes` 只留下和它有关的路径：
+
+```bash
+mvn dependency:tree "-Dverbose" "-Dincludes=org.apache.commons:commons-lang3"
+```
+
+```text title="输出（节选）"
+[INFO] com.mll.notes:notes:jar:1.0.0
+[INFO] +- org.apache.velocity:velocity-engine-core:jar:2.3:compile
+[INFO] |  \- org.apache.commons:commons-lang3:jar:3.11:compile
+[INFO] \- org.apache.commons:commons-text:jar:1.12.0:compile
+[INFO]    \- (org.apache.commons:commons-lang3:jar:3.14.0:compile - omitted for conflict with 3.11)
+```
+
+两条路径都在第 2 层，Velocity 写在前面，选中了它带来的 3.11。把两个依赖调换顺序，测试就会通过。可以试一下，但不要留着：第 3 步拆了模块，它又会坏。
+
+在 `</properties>` 和 `<dependencies>` 之间登记版本：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/steps/step1/notes/pom.xml" region="management"
+```
+
+为什么选 3.14.0：commons-text 1.12.0 就是按它编译的，新版一般兼容旧版的用法，反过来不行。所以冲突的时候，通常选两个里较新的，再跑一遍测试。
+
+顺便看一眼 JUnit，它没写范围，会跟着程序一起发布。换成：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/steps/step1/notes/pom.xml" region="junit"
+```
+
+再运行 `mvn test`，2 个测试都通过。
+
+回到仓库根目录判题，现在满足 2 条：
+
+<Command step={2} title="判题" command="pnpm lesson test 9.6" />
+
+### 第 2 步：打成一个能运行的 jar
+
+回到 `workspace/9.6/notes` 目录，打包，然后运行：
+
+```bash
+mvn -q package
+java -jar target/notes-1.0.0.jar export data/notes.txt
+```
+
+```text title="输出"
+no main manifest attribute, in target/notes-1.0.0.jar
+```
+
+在 `<plugins>` 里、jar 插件后面加上 shade：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/examples/steps/step2/notes/pom.xml" region="shade"
+```
+
+- `<execution>` 把 `shade` 这个目标绑到 `package` 阶段。`package` 上原来有 `jar:jar`，它先运行，shade 再拿它的结果来合并。
+- `ManifestResourceTransformer` 负责写清单，`<mainClass>` 是主类。
+- shade 默认会另外生成一份删掉依赖的 POM，给发布到仓库时用。这里不发布，用 `createDependencyReducedPom` 关掉。
+
+用 `mvn clean package` 重新打包。会看到几行 `overlapping resources` 的警告，说几个 jar 里都有 `LICENSE.txt` 这类文件，只留了一份，这里没有影响。
+
+```text title="输出（节选）"
+[INFO] --- jar:3.4.2:jar (default-jar) @ notes ---
+[INFO] --- shade:3.6.0:shade (default) @ notes ---
+[INFO] Including org.apache.velocity:velocity-engine-core:jar:2.3 in the shaded jar.
+[INFO] Including org.apache.commons:commons-lang3:jar:3.14.0 in the shaded jar.
+```
+
+列表里没有 JUnit，因为第 1 步写了 `test`。再运行一次刚才的 `java -jar` 命令：
+
+```text title="输出"
+<ul>
+  <li><b>住宿标准</b> 一线城市 &lt;= 600 元，其他 &lt;= 400 元</li>
+  <li><b>报销 &amp; 审批</b> 先提交，再由主管审批</li>
+</ul>
+```
+
+`target` 里还有一个 `original-notes-1.0.0.jar`，是合并之前的那个，不用管。
+
+回到仓库根目录再判一次题，现在满足 4 条。
+
+### 第 3 步：拆成两个模块
+
+网页服务也想用 `HtmlExporter`，但不想带上命令行和 Velocity。拆成两个模块：`notes-core` 放笔记和导出，`notes-cli` 放命令行。目标是这样：
+
+```text title="notes/ 目录"
+pom.xml                父工程
+data/notes.txt
+notes-core/pom.xml
+notes-core/src/main/java/com/mll/notes/       Note、NoteFile、HtmlExporter
+notes-core/src/test/java/com/mll/notes/       两个测试
+notes-cli/pom.xml
+notes-cli/src/main/java/com/mll/notes/cli/    App、PromptTemplate
+```
+
+先移动文件，在 `workspace/9.6/notes` 里运行。Windows 上直接在编辑器里拖动：
+
+```bash
+mkdir -p notes-core/src/main/java/com/mll/notes notes-cli/src/main/java/com/mll/notes
+mv src/main/java/com/mll/notes/cli notes-cli/src/main/java/com/mll/notes/
+mv src/main/java/com/mll/notes/*.java notes-core/src/main/java/com/mll/notes/
+mv src/test notes-core/src/
+rm -r src target
+```
+
+然后把 `notes/pom.xml` 改成父工程。`<modelVersion>` 后面、一直到 `</properties>`，换成：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/solution/notes/pom.xml" region="parent"
+```
+
+父工程登记全部版本，包括自己的模块。`dependencyManagement` 换成：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/solution/notes/pom.xml" region="management"
+```
+
+`<dependencies>` 整段删掉。留在父工程里，每个模块都会继承到。最后，`<build>` 换成：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/solution/notes/pom.xml" region="plugins"
+```
+
+`pluginManagement` 和 `dependencyManagement` 是一个道理：只登记，不启用。前四个插件默认就会运行，用这里的版本；shade 只有 `notes-cli` 要用，由它自己启用。
+
+新建 `notes-core/pom.xml`，只写用到的，都不写版本：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/solution/notes/notes-core/pom.xml"
+```
+
+`notes-cli/pom.xml` 开头几行到 `<modelVersion>` 和它相同，中间是依赖：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/solution/notes/notes-cli/pom.xml" region="module"
+```
+
+后面接着启用 shade，再写 `</project>`。版本在父工程里，这里不写：
+
+```xml file="../../../../lessons/stage-9/9-6-maven/solution/notes/notes-cli/pom.xml" region="shade"
+```
+
+在 `notes` 目录构建，再运行：
+
+```bash
+mvn package
+java -jar notes-cli/target/notes-cli-1.0.0.jar export data/notes.txt
+```
+
+```text title="mvn package 的输出（节选）"
+[INFO] Reactor Build Order:
+[INFO] notes-parent                                                       [pom]
+[INFO] notes-core                                                         [jar]
+[INFO] notes-cli                                                          [jar]
+```
+
+HTML 和第 2 步一样。再看一次依赖树，用第 1 步那条命令，`notes-cli` 这一段是：
+
+```text title="输出（节选）"
+[INFO] com.mll.notes:notes-cli:jar:1.0.0
+[INFO] +- com.mll.notes:notes-core:jar:1.0.0:compile
+[INFO] |  \- org.apache.commons:commons-text:jar:1.12.0:compile (version managed from 1.12.0)
+[INFO] |     \- (org.apache.commons:commons-lang3:jar:3.14.0:compile - version managed from 3.14.0; omitted for duplicate)
+[INFO] \- org.apache.velocity:velocity-engine-core:jar:2.3:compile
+[INFO]    \- org.apache.commons:commons-lang3:jar:3.14.0:compile (version managed from 3.11)
+```
+
+`version managed from 3.11` 是说：本来会选 3.11，被父工程改成了 3.14.0。没有那一段登记，这里选中的就是 3.11，和图 2 一样。
+
+回到仓库根目录判题，7 条全部满足。
 
 ## 常见错误
 
-- `app` 编译时找不到 `Formatter`。根 POM 的 `dependencyManagement` 可管理版本，`app` 还要在自己的 `dependencies` 中声明依赖。
-- 忘记把模块放进 `<modules>`，reactor 不会构建它。
-- 只执行 `-pl app`，没有 `-am` 时干净仓库缺少 core 构件。
-- 依赖版本与 parent 版本不一致，reactor 会出现版本解析错误。
+<Callout type="warning" title="单个模块时调换依赖顺序修好了，拆成模块后又报 NoSuchMethodError">
+  靠书写顺序选中的版本，层数一变就失效。以后有人在中间加一个依赖，也会再坏一次。在父工程的 `dependencyManagement` 里写明版本，不依赖顺序和层数。
+</Callout>
+
+<Callout type="warning" title="java -jar 报 no main manifest attribute">
+  清单里没有主类。`packaging` 写的是 `jar`，默认只打包，不管能不能运行。给 shade 或 jar 插件配上 `<mainClass>`，写完整的类名，包括包名。
+</Callout>
+
+<Callout type="warning" title="在自己电脑上能运行，把 jar 发给同事就报 NoClassDefFoundError">
+  只写了主类，依赖没有一起发过去。在 IDE 里运行时，类路径是 IDE 拼好的，所以看不出来。打完包，把 jar 复制到一个空目录里再运行一次。
+</Callout>
+
+<Callout type="warning" title="构建报 Aggregator projects require 'pom' as packaging">
+  写了 `<modules>`，忘了 `<packaging>pom</packaging>`。不写时默认是 `jar`，而有子模块的工程只能是 `pom`。
+</Callout>
+
+<Callout type="warning" title="发布的 jar 里混进了 JUnit">
+  JUnit 没写 `<scope>test</scope>`，默认就是 `compile`，会一路跟到运行时，还会传给依赖你的模块。程序照样能跑，没有任何提示。看 `mvn package` 时 shade 打印的 `Including` 列表就能发现。
+</Callout>
+
+<Callout type="warning" title="构建报 The projects in the reactor contain a cyclic reference">
+  两个模块互相依赖了。常见的起因是底层模块想用上层的一个小工具类，IDE 提示「添加依赖」就点了。把那个类移到底层模块，只留一个方向。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="根 POM 的 modules 表达什么？" options={['reactor 要构建的模块','生产环境端口','JUnit 断言列表','JVM 堆大小']} answer={1} explanation="modules 定义多模块工程的构建边界。" />
-<Quiz type="single" question="app 为什么声明 core 依赖？" options={['让 core 自动成为 HTTP 服务','编译运行都要解析 Formatter','替代 Java 入口类','把所有模块打成一个源文件']} answer={2} explanation="使用方 POM 明确编译类路径和 reactor 关系。" />
-<Quiz type="single" question="`-pl app -am` 的含义是什么？" options={['只运行 app 的单元测试','删除本地仓库','构建 app 及其依赖','启用并行线程']} answer={3} explanation="-am 会同时构建所需的上游模块。" />
-<Quiz type="single" question="packaging=pom 的根项目主要负责什么？" options={['直接生成可执行字节码','替代 app 的 Main','保存运行时用户数据','聚合模块和共享构建配置']} answer={4} explanation="pom 打包类型用于聚合和配置，不直接产出应用 JAR。" />
-<Quiz type="single" question="为什么用独立 maven.repo.local？" options={['强制启用 Gradle','隔离依赖并验证构建','关闭 reactor','跳过编译器']} answer={2} explanation="独立仓库避免已有本地构件掩盖依赖声明问题。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="工程依赖 A 和 B，A 写在前面。A 直接依赖 X 1.0，B 依赖 C，C 依赖 X 2.0。Maven 选哪个 X？"
+  options={['2.0，版本号更大', '两个都放进类路径', '1.0，它离工程更近', '构建失败，要求手动指定']}
+  answer={3}
+  explanation="X 1.0 在第 2 层，X 2.0 在第 3 层，近的赢。这里和 A 写在前面无关，层数相同时才看顺序。Maven 不比较版本号大小，也不会因为冲突而失败。"
+/>
+
+<Quiz
+  type="single"
+  question="在 `dependencyManagement` 里登记了 commons-lang3 3.14.0，别处都没有提到这个库。编译时能用它的类吗？"
+  options={['不能，登记只定版本，不引入依赖', '能，登记以后每个模块都有', '能，但只在父工程里能用', '不能，要先运行 mvn install']}
+  answer={1}
+  explanation="dependencyManagement 只说「如果用到，就用这个版本」。要真正引入，还得在 dependencies 里写上，可以省略版本。"
+/>
+
+<Quiz
+  type="single"
+  question="代码里只用到 slf4j 的接口，日志实现 `slf4j-simple` 应该用哪个范围？"
+  options={['test', 'provided', 'compile', 'runtime']}
+  answer={4}
+  explanation="实现只在运行时需要。写成 runtime，编译时类路径上没有它，谁不小心直接用了实现类，马上编译不过。写成 provided，运行时就没有日志实现了。写成 compile 也能运行，但失去了这层保护。"
+/>
+
+<Quiz
+  type="multi"
+  question="运行 `mvn package`，下面哪些会执行？（多选）"
+  options={['compiler:compile', 'surefire:test', 'install:install', 'jar:jar']}
+  answer={[1, 2, 4]}
+  explanation="从第一个阶段走到 package，编译、测试、打包都会执行。install 在 package 后面，走不到。想跳过测试要加 -DskipTests。"
+/>
+
+<Quiz
+  type="single"
+  question="线上报 `NoSuchMethodError`，方法属于某个第三方库，本地编译没有问题。最可能的原因是什么？"
+  options={['方法是 private 的，要用反射调用', '类路径上是这个库的另一个版本，里面没有这个方法', '这个库没有下载下来', '代码忘了重新编译']}
+  answer={2}
+  explanation="编译时对着一个版本，运行时用了另一个版本，类还在，方法不在。库根本没有的话，报的是 NoClassDefFoundError。用 dependency:tree -Dverbose 看哪个版本落选了。"
+/>
+
+<Quiz
+  type="single"
+  question="父工程的 `<modules>` 里有 `core` 和 `web`，但 `web/pom.xml` 没写 `<parent>`。在根目录运行 `mvn package` 会怎样？"
+  options={['web 会构建，但沿用不到父工程的版本和属性', 'web 会被跳过', '构建失败，modules 里的模块必须写 parent', '自动把根工程当成 web 的 parent']}
+  answer={1}
+  explanation="聚合和继承是两件事。modules 决定一起构建哪些，parent 决定沿用谁的配置。只写前者，web 是一个独立的工程，只是顺便一起构建。"
+/>
+
+<Quiz
+  type="single"
+  question="同事刚把 `common:1.2.0` 发布到公司仓库，你 10 分钟前构建失败过，现在还是报找不到。最先该做什么？"
+  options={['删掉整个 ~/.m2 再构建', '加上 -o 再构建', '加上 -U 再构建', '把版本改成 1.2.0-SNAPSHOT']}
+  answer={3}
+  explanation="上次「没找到」的结果被记在本地，默认一天内不会再查。-U 强制重新检查。删掉 ~/.m2 也有用，但所有工程的依赖都要重新下载。-o 是离线，正好相反。"
+/>
 
 ## 练习
 
-在 `workspace/9.6` 完成以下真实判题要求：
+在 `workspace/9.6/notes` 里按「动手写」改好 `pom.xml`、拆成两个模块。判题会离线构建你的工程，再检查构建出来的类路径和 jar，共 7 条要求，不要求 `pom.xml` 和课文写得一样。判题不运行你自己的测试，先用 `mvn test` 确认它们通过。下面的命令都在仓库根目录执行：
 
-- 第 1 步：根 POM 声明 core 和 app 两个模块
-- 第 1 步：Formatter 去掉名字两端的空白
-- 第 2 步：app 声明 com.mll.lesson:core 依赖
-- 第 2 步：Main 调用 Formatter，用默认名或参数输出问候
-- 第 3 步：reactor 构建生成 core JAR
-- 第 3 步：app 有已编译的 Main 入口
+- export 和 prompt 都能运行：运行时的 commons-lang3 满足 commons-text 的要求
+- JUnit 只在测试时可用，不在运行时的类路径里
+- 打包得到的 jar 复制到别的目录，用 java -jar 就能运行
+- 打包用到的插件都写明了版本，换一台机器构建结果也一样
+- 在 notes 目录构建一次，得到 notes-core 和 notes-cli 两个模块的 jar，各装各的类
+- notes-core 只带自己用到的依赖，没有 Velocity；notes-cli 依赖 notes-core
+- commons-lang3 的版本由父工程统一管理：改父工程一处，两个模块一起变
 
-```bash
-pnpm lesson start 9.6
-pnpm lesson test 9.6
-pnpm lesson demo 9.6 --mine
-```
+<Command step={1} title="开始练习" command="pnpm lesson start 9.6" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.6" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.6 --mine" />
+
+<Note>
+  这一节要真的运行几次 Maven，判一次题通常要十几秒，机器忙时更久。第一次判题如果还缺依赖，会先联网下载，这段时间不算进判题限时；中途断开了，再判一次会接着下。去掉 `--mine` 看到的是参考答案的效果。
+</Note>
+
+做完后还有三个选做题，不判题，都在 `workspace/9.6/notes` 里做，第一次要联网：
+
+1. 让冲突自己报错。先把父工程里登记 commons-lang3 的那一段注释掉，运行下面的命令，看它怎样列出两条路径，再恢复。然后把 enforcer 插件写进父工程的 `<build>`，和 shade 一样用 `<execution>` 绑定，阶段是 `validate`，目标是 `enforce`，规则的写法见[官方文档](https://maven.apache.org/enforcer/enforcer-rules/dependencyConvergence.html)。以后谁再带进来冲突的版本，构建就会失败。
+
+   ```bash
+   mvn org.apache.maven.plugins:maven-enforcer-plugin:3.5.0:enforce "-Denforcer.rules=dependencyConvergence"
+   ```
+
+2. 运行 `mvn wrapper:wrapper`，看看生成的三个文件，再用 `./mvnw package` 构建一次。它会把 Maven 下载到 `~/.m2/wrapper`，不影响已经装好的 Maven。
+3. 把 shade 换成「清单加 `lib/`」的做法。参考 `packaging` 示例的 `lib` 这一段。第 3、4 条要求会变成不满足，想想为什么，部署时怎么处理。
 
 ## 小结
 
-根 POM 定义 reactor 边界，模块 POM 定义自身依赖，生命周期由插件执行。`-pl app -am` 明确选择应用并补齐它的上游模块。
+- `pom.xml` 写坐标、属性、依赖和插件，没写的来自父工程、Super POM 和 Maven 的默认插件，用 `help:effective-pom` 看合并后的结果。
+- 阶段是固定的顺序，干活的是绑在上面的插件目标。运行某个阶段，会先走完它前面的全部阶段。
+- Maven 没有锁文件，构建结果一致靠写死版本，插件的版本也要写。
+- 一个库只留一个版本：最近的优先，层数相同先声明的优先，不看版本大小。冲突用 `dependency:tree -Dverbose` 找，用 `dependencyManagement` 定。
+- `NoSuchMethodError` 是版本不对，`NoClassDefFoundError` 是运行时没有这个类。
+- 普通 jar 不带依赖。要单独运行，用 shade 或 Spring Boot 插件，打完复制到别处试一次。
+- `<modules>` 是一起构建，`<parent>` 是沿用配置，`<dependency>` 是用它的类，三者各写各的，模块之间不能循环依赖。
 
 ## 延伸阅读
 
-- [Maven POM reference](https://maven.apache.org/pom.html)
-- [Maven reactor guide](https://maven.apache.org/guides/mini/guide-multiple-modules.html)
+<ReadingList
+  links={[
+    { title: 'Maven 官方文档：生命周期简介', href: 'https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html' },
+    { title: 'Maven 官方文档：依赖机制（范围、冲突规则、BOM）', href: 'https://maven.apache.org/guides/introduction/introduction-to-dependency-mechanism.html' },
+    { title: 'Maven 官方文档：多模块工程', href: 'https://maven.apache.org/guides/mini/guide-multiple-modules.html' },
+    { title: 'Maven Shade 插件', href: 'https://maven.apache.org/plugins/maven-shade-plugin/' },
+    { title: 'Maven Wrapper', href: 'https://maven.apache.org/tools/wrapper/' },
+    { title: 'Spring Boot Maven 插件：打包可执行的 jar', href: 'https://docs.spring.io/spring-boot/maven-plugin/packaging.html' },
+    { title: 'Gradle 官方文档：从 Maven 迁移', href: 'https://docs.gradle.org/current/userguide/migrating_from_maven.html' },
+  ]}
+/>

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { CliError, ExitCode } from './exit-codes.ts';
 import { findFreePort, isPortInUse } from './ports.ts';
@@ -18,7 +18,7 @@ export interface MockLlmHandle {
 /**
  * 为示例准备模型服务。
  * - 学习者自己设置了 LLM_BASE_URL：说明要用真实模型，不启动模拟模型，原样沿用。
- * - 否则通过仓库根的 `pnpm mock-llm` 启动模拟模型，等 /healthz 就绪后返回；命令结束时由调用方 stop。
+ * - 否则运行仓库里的 packages/mock-llm 启动模拟模型（不经过 pnpm，免得它先自动安装依赖），等 /healthz 就绪后返回；命令结束时由调用方 stop。
  *   注入 LLM_BASE_URL 的同时注入 LESSON_MOCK_LLM=1，示例据此知道连的是模拟模型（端口被占用时会换）。
  */
 export async function startMockLlm(
@@ -36,7 +36,12 @@ export async function startMockLlm(
     };
   }
 
-  assertMockLlmAvailable(repoRoot);
+  if (!existsSync(mockLlmCli(repoRoot))) {
+    throw new CliError(
+      '这个示例需要模拟模型服务，但仓库里还没有（packages/mock-llm/src/cli.ts 不存在）。',
+      ExitCode.environment,
+    );
+  }
 
   const notes: string[] = [];
   const portText = env['MOCK_LLM_PORT'] ?? String(DEFAULT_MOCK_LLM_PORT);
@@ -55,7 +60,7 @@ export async function startMockLlm(
   }
 
   const tail = new OutputTail(64 * 1024);
-  const server = spawnManaged(['pnpm', '--silent', 'run', 'mock-llm'], {
+  const server = spawnManaged([process.execPath, mockLlmCli(repoRoot)], {
     cwd: repoRoot,
     env: { ...env, MOCK_LLM_PORT: String(port) },
     output: 'pipe',
@@ -93,28 +98,7 @@ export async function startMockLlm(
   };
 }
 
-function assertMockLlmAvailable(repoRoot: string): void {
-  if (
-    !hasMockLlmScript(join(repoRoot, 'package.json')) ||
-    !existsSync(join(repoRoot, 'packages', 'mock-llm'))
-  ) {
-    throw new CliError(
-      '这个示例需要模拟模型服务，但仓库里还没有（packages/mock-llm 或根目录的 mock-llm 脚本不存在）。',
-      ExitCode.environment,
-    );
-  }
-}
-
-function hasMockLlmScript(manifest: string): boolean {
-  try {
-    const { scripts } = JSON.parse(readFileSync(manifest, 'utf8')) as {
-      scripts?: Record<string, string>;
-    };
-    return typeof scripts?.['mock-llm'] === 'string';
-  } catch {
-    return false;
-  }
-}
+const mockLlmCli = (repoRoot: string) => join(repoRoot, 'packages/mock-llm/src/cli.ts');
 
 async function waitUntilReady(url: string, server: ManagedProcess): Promise<boolean> {
   let exited = false;

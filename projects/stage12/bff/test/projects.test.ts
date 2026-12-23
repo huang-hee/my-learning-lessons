@@ -10,7 +10,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { AgentClient } from '../src/agent.ts';
-import { ProjectStore } from '../src/agent-project-store.ts';
+import {
+  MAX_PROJECT_VERSIONS,
+  MAX_WORKSPACE_PROJECTS,
+  ProjectStore,
+} from '../src/agent-project-store.ts';
 import { createBffApp } from '../src/app.ts';
 
 const identity: Stage12RequestContext = {
@@ -158,10 +162,14 @@ it('工作区名称独立，租户与主体不能读写他人的项目，只读�
   const list = `${collection}?workspaceId=${workspaceId}`;
   const loaded = await bff.request(list, undefined, readOnly);
   expect(loaded.status).toBe(200);
+  const { versions, releases, ...summary } = created;
+  expect({ versions, releases }).toEqual({ versions: [], releases: [] });
   expect((await loaded.json()) as Stage12AgentProjectListResponse).toEqual({
-    projects: [created],
+    projects: [{ ...summary, active: null }],
     canWrite: false,
   });
+  const detail = `${list}&projectId=${created.id}`;
+  expect(await project(await bff.request(detail, undefined, readOnly), 200)).toEqual(created);
   expect((await bff.request(collection, payload, readOnly)).status).toBe(403);
   expect(
     (await bff.request(`${collection}/${created.id}/publish`, { revision: 1 }, readOnly)).status,
@@ -174,12 +182,16 @@ it('工作区名称独立，租户与主体不能读写他人的项目，只读�
     201,
   );
   expect(sameName.id).not.toBe(created.id);
+  expect((await bff.request(`${list}&projectId=${sameName.id}`)).status).toBe(404);
+  expect((await bff.request(`${detail}&projectId=${created.id}`)).status).toBe(400);
+  expect((await bff.request(`${detail}&extra=1`)).status).toBe(400);
 
   for (const outsider of [
     { ...identity, tenantId: 'tenant-b' },
     { ...identity, subjectId: 'user-b' },
   ]) {
     expect((await bff.request(list, undefined, outsider)).status).toBe(404);
+    expect((await bff.request(detail, undefined, outsider)).status).toBe(404);
     expect((await bff.request(collection, payload, outsider)).status).toBe(404);
     expect(
       (await bff.request(`${collection}/${created.id}/publish`, { revision: 1 }, outsider)).status,
@@ -261,11 +273,13 @@ it('并发发布同一修订仅一次成功，旧修订和等价工具配置不�
     200,
   );
   await reason(await write('publish', { revision: 3 }), 'already_active');
-  const response = await bff.request(`${collection}?workspaceId=${workspaceId}`);
-  const result = (await response.json()) as Stage12AgentProjectListResponse;
-  expect(result.projects[0]?.versions).toHaveLength(1);
-  expect(result.projects[0]?.releases).toHaveLength(1);
-  expect(result.projects[0]?.revision).toBe(3);
+  const result = await project(
+    await bff.request(`${collection}?workspaceId=${workspaceId}&projectId=${created.id}`),
+    200,
+  );
+  expect(result.versions).toHaveLength(1);
+  expect(result.releases).toHaveLength(1);
+  expect(result.revision).toBe(3);
 });
 
 it('发布事务失败时回滚版本与历史，快照可在运行事务内固定并按工作区查找', () => {
@@ -281,7 +295,7 @@ it('发布事务失败时回滚版本与历史，快照可在运行事务内固�
     db.exec(`CREATE TRIGGER block_activation BEFORE UPDATE ON agent_projects
              BEGIN SELECT RAISE(ABORT, '测试激活失败'); END;`);
     expect(() => store.publish('ops', id, 1)).toThrow('测试激活失败');
-    expect(store.list('ops')[0]).toMatchObject({
+    expect(store.read('ops', id)).toMatchObject({
       activeVersion: null,
       versions: [],
       releases: [],
@@ -300,4 +314,43 @@ it('发布事务失败时回滚版本与历史，快照可在运行事务内固�
   } finally {
     db.close();
   }
+});
+
+it('版本再多，列表也只带生效版本，项目和版本数量有上限', async () => {
+  const bff = await start();
+  const workspaceId = await bff.workspace();
+  const list = `${collection}?workspaceId=${workspaceId}`;
+  const create = (name: string) => bff.request(collection, { workspaceId, name, ...baseConfig });
+  let current = await project(await create('项目 1'), 201);
+  const pathFor = (action: string) => `${collection}/${current.id}/${action}`;
+  for (let version = 1; version <= MAX_PROJECT_VERSIONS; version++) {
+    const instructions = String(version % 10).repeat(2000);
+    const draft = { revision: current.revision, instructions, tools: [] };
+    current = await project(await bff.request(pathFor('draft'), draft), 200);
+    const publish = { revision: current.revision };
+    current = await project(await bff.request(pathFor('publish'), publish), 200);
+  }
+  expect(current.versions).toHaveLength(MAX_PROJECT_VERSIONS);
+  const text = await (await bff.request(list)).text();
+  expect(text.length).toBeLessThan(6000);
+  expect(JSON.parse(text)).toMatchObject({
+    projects: [{ active: { version: MAX_PROJECT_VERSIONS, instructions: '0'.repeat(2000) } }],
+  });
+
+  const draft = { revision: current.revision, ...baseConfig };
+  current = await project(await bff.request(pathFor('draft'), draft), 200);
+  await reason(
+    await bff.request(pathFor('publish'), { revision: current.revision }),
+    'quota_exceeded',
+  );
+  const rollback = { revision: current.revision, version: 1 };
+  current = await project(await bff.request(pathFor('rollback'), rollback), 200);
+  expect(current.releases).toHaveLength(100);
+  expect(current.releases.at(-1)).toMatchObject({ action: 'rollback', version: 1 });
+
+  for (let index = 2; index <= MAX_WORKSPACE_PROJECTS; index++) {
+    expect((await create(`项目 ${index}`)).status).toBe(201);
+  }
+  await reason(await create('项目 2'), 'project_name_conflict');
+  await reason(await create('再来一个'), 'quota_exceeded');
 });

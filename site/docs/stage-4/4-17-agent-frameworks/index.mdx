@@ -3,9 +3,9 @@ lesson: '4.17'
 language: python
 goals:
   - 说清手写循环和 LangGraph 分别在哪里保存状态、决定下一步和停止
-  - 写出使用同一模型替身和工具的两种调度实现
-  - 说清业务轮数和框架执行步数各自限制什么
-  - 判断自己的任务是否需要框架提供的调度能力
+  - 写出同一个任务的两种实现，都能停下等人批准，重启后接着做
+  - 说清检查点、thread_id 和合并规则各管什么，恢复时哪些代码会重跑
+  - 判断一个项目要不要用框架，列出能力清单，再按类型挑选
 prerequisites:
   - '4.4'
   - '4.5'
@@ -14,233 +14,565 @@ prerequisites:
 
 ## 为什么需要
 
-差旅助手先查制度，再把查到的住宿限额写进答案。用户只是打招呼时，可以直接答。工具读不到制度，要返回查询失败。模型反复要求查询，要在预算耗尽时结束。这四条路径用 Python 的 `while` 和 `if` 就能表达。考虑引入框架时，可以先把同样四条路径跑一遍，再看框架接走了哪些工作。
+4.4 用一个循环写出了 Agent，4.5 加了预算和恢复，4.16 又写了一个图执行器。这些事框架都能做。那么什么时候该用框架，用哪一个？
 
-在仓库根目录运行参考演示。
+光看介绍得不出答案，介绍里只有长处。这节课拿两个任务，各写两遍：一遍手写，一遍用 LangGraph。
+
+- **任务一**：查制度再回答。有四条路径：查到再答、直接答、轮数用完、工具失败。
+- **任务二**：查制度，等主管批准，再发送通知。等的时候服务重启一次，发送到一半再断一次。
+
+从仓库根目录运行参考答案：
 
 ```bash
 pnpm lesson demo 4.17
 ```
 
-```text title="运行输出（第一、第四幕节选）"
-第一幕：查询住宿限额
-手写 done（2 轮）：model:lookup → tool:ok → model:answer
-  制度说明：住宿限额为每晚 450 元。
-框架 done（2 轮）：model:lookup → tool:ok → model:answer
-  制度说明：住宿限额为每晚 450 元。
-
+```text title="运行输出（demo.py，第四到第七幕，节选）"
 第四幕：工具读取失败
 手写 tool_error（1 轮）：model:lookup → tool:error
   无法读取制度 TR-07
 框架 tool_error（1 轮）：model:lookup → tool:error
   无法读取制度 TR-07
-```
 
-本节只换调度方式。模型是本地 Python 函数，按照输入和查到的内容返回预设决定。工具也只读虚构数据。两者由调用方传入，所以可以固定输入、改动某次工具的结果，再看两个调度器走出的分支。后面的 4.19 会按固定记录对照评分。
-
-## 原理
-
-### 共用状态和动作
-
-`State` 保留原始问题、已经问过模型几次、待查的制度编号、查到的内容和终态。Python 的 `TypedDict` 可以像 TypeScript 的对象类型一样描述字典字段。标注供类型检查使用，收到外部输入时仍需运行时校验。
-
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/starter/support.py" region="state" title="support.py"
-```
-
-本节每次运行从空状态出发。`observation` 保存工具最后一次成功返回的原文，回答或预算耗尽时也保留。`None` 表示还没有查到内容，空字符串也是工具可能返回的原文。模型返回 `Lookup` 表示要查某个编号，返回 `Answer` 表示能直接回答。这里一次模型决定最多发出一个查询。
-
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/starter/support.py" region="interfaces" title="support.py"
-```
-
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/starter/fixtures_local.py" region="fake" title="fixtures_local.py"
-```
-
-第一次问「差旅住宿限额？」时，`observation` 是 `None`，模型替身要求查询 `TR-07`。两种调度器都调用 `sample_tool`，把查到的原文写到 `observation`。第二次把原问题和这段原文一起交给模型，模型才返回答案。
-
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/starter/support.py" region="call_model" title="support.py"
-```
-
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/starter/support.py" region="call_tool" title="support.py"
-```
-
-### 把循环的每个跳转写成一条边
-
-手写版用 `if` 判断有没有下一步，用 `while` 从查询结果回到轮数检查。LangGraph 把每个动作封装成节点，把「接下来去哪」写成边。你可以把 `build_graph` 看成一张路由表。它比前端路由多一个动作，当前节点先更新运行状态，接下来才用更新后的状态选目的地。
-
-<Figure
-  name="stage-4/4-17-agent-frameworks/dispatch"
-  alt="手写循环与 LangGraph 都先检查模型轮数，再问模型。模型直接回答时结束，要求查询时调用工具。查询失败时结束，查到内容后回到轮数检查。两者分别用 Python 控制流和图的条件边决定下一步。"
-  caption="图 1　手写版用循环判断，框架版用条件边走同一套路径"
-/>
-
-模型和工具动作返回新字典。`guard` 在还有预算时原样返回状态，耗尽时用新字典写回 `budget`。LangGraph 读取节点返回的字段更新，接着通过条件边读取新状态。当前图串行执行，每个节点可以直接返回完整状态。若要并行运行两个节点并写同一个字段，得为字段定义合并规则，或让两个节点写不同的字段。参见 [Graph API 的状态与更新规则](https://docs.langchain.com/oss/python/langgraph/graph-api#reducers)。
-
-### 两种停止条件各算什么
-
-这里每问一次模型算一轮。4.5 的预算统计模型和工具的每次实际尝试，重试也计入。这里的预算只统计模型轮数，最后一轮收到的查询仍然执行，回到 `guard` 后额度耗尽才停止。同样设置两轮，查到制度后直接回答会返回 `done`。让模型在第二轮仍然要求查询，会完成查询再返回 `budget`。
-
-```text title="运行输出（第三幕节选）"
-第三幕：模型反复要求查询
-手写 budget（2 轮）：model:lookup → tool:ok → model:lookup → tool:ok → budget:stop
-框架 budget（2 轮）：model:lookup → tool:ok → model:lookup → tool:ok → budget:stop
-```
-
-图运行器用 `recursion_limit` 限制图的执行步数。本课的串行图每步最多执行一个节点，经过 `guard`、`model`、`tool` 就走了三步。达到上限而未结束会抛出 `GraphRecursionError`。界面要报告「已经问过模型几次」时，仍然读取业务状态里的 `rounds`。参见 [Graph API 的执行步数上限](https://docs.langchain.com/oss/python/langgraph/graph-api#recursion-limit)。
-
-### 用失败路径判断框架的价值
-
-第四幕的业务事件 `model:lookup → tool:error` 记录模型要求查询，工具返回业务失败。LangGraph 还可以用 `stream_mode="updates"` 在节点更新状态时报告节点名。第五幕重新跑一次同样的失败剧本，打印框架报告的节点顺序。
-
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/demo.py" region="stream" title="demo.py"
-```
-
-```text title="运行输出（第五幕节选）"
 第五幕：工具失败时，框架报告执行过的节点
 完成节点：guard
 完成节点：model
 完成节点：tool
+
+第六幕：等人批准时重启，然后同意
+手写 停下：制度 每晚 450 元，回执 None，发出 0 封
+手写 重启：制度 每晚 450 元，回执 第 1 封，发出 1 封
+框架 停下：制度 每晚 450 元，回执 None，发出 0 封
+框架 重启：制度 每晚 450 元，回执 第 1 封，发出 1 封
+
+第七幕：等人批准时重启，然后拒绝
+手写 停下：制度 每晚 450 元，回执 None，发出 0 封
+手写 重启：制度 每晚 450 元，回执 None，发出 0 封
+框架 停下：制度 每晚 450 元，回执 None，发出 0 封
+框架 重启：制度 每晚 450 元，回执 None，发出 0 封
 ```
 
-`tool` 出现在「完成节点」里，表示它返回了一个包含 `tool_error` 的更新。业务代码负责解释读不出制度。意外异常则会由执行入口抛给调用方。
+两种写法的结果一样，要比的是得到这个结果各要写什么、出错时各要查哪里。模型是本地函数，制度也是虚构的，两边用的完全相同，所以差别只来自调度。
 
-对本课的小流程，手写版只需读一个短循环就能找到分支。框架版多了依赖和图配置，可以直接订阅节点更新。项目若只有少量串行步骤，现有循环已经能帮同事定位故障，就先用循环。项目若需要暂停等待人工、跨进程恢复，或让多个工作流共用节点观测方式，再用同一组输入做框架试验。跨进程恢复需要配置状态保存器并用独立运行标识验证，本课只跑单次内存执行。参见 [LangGraph 的持久化](https://docs.langchain.com/oss/python/langgraph/persistence)。
+<Note>后面的示例都在课程目录 `lessons/stage-4/4-17-agent-frameworks` 下运行，命令是 `uv run python examples/<文件名>.py`。它们只请求本机的模拟模型，或者完全不请求模型。</Note>
+
+## 原理
+
+### 任务一：两边共用状态和动作
+
+先把和调度无关的部分放在一起。`State` 记录一次运行走到了哪里。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/support.py" region="state" title="support.py"
+```
+
+模型和工具都是普通函数。模型返回 `Lookup` 表示要查某个编号，返回 `Answer` 表示可以回答了。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/support.py" region="interfaces" title="support.py"
+```
+
+问一次模型、执行一次工具，也各是一个函数：收下旧状态，返回新状态。这和 React 的 reducer 是一个写法，不改旧对象，返回一个新的。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/support.py" region="call_model" title="support.py"
+```
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/support.py" region="call_tool" title="support.py"
+```
+
+这些函数里没有出现框架。两种实现只决定「下一步调用谁」。
+
+### 把每个跳转写成一条边
+
+手写版用 `while` 和 `if` 决定下一步。LangGraph 把动作登记成**节点**，把「接下来去哪」登记成**边**。边可以带条件：节点更新完状态，再看新状态决定去向。
+
+<Figure
+  name="stage-4/4-17-agent-frameworks/dispatch"
+  alt="左右两栏。左边是手写循环，右边是 LangGraph，步骤相同：检查轮数，已耗尽就停止，状态是 budget；还有额度就问模型，直接回答就结束，状态是 done；要求查询就查制度，查询失败就停止，状态是 tool_error；查询成功后回到检查轮数。"
+  caption="图 1　手写版用循环判断，框架版用条件边，走的是同一套路径"
+/>
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/manual.py" region="manual" title="manual.py"
+```
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/workflow.py" region="build_graph" title="workflow.py"
+```
+
+任务一里手写版约 10 行，框架版约 30 行。四条路径手写都能一眼看完，图的写法反而要在脑子里把边连起来。只看这个任务，用框架没有好处。
+
+4.16 的图不允许有环，这里却有一条从 `tool` 回到 `guard` 的边。LangGraph 允许环，它按**步**执行：每一步运行所有轮到的节点，把更新合并进状态，再决定下一步运行谁。
+
+有环就可能停不下来，所以它有自己的步数上限 `recursion_limit`。它和业务的轮数是两回事：
+
+| | `max_rounds` | `recursion_limit` |
+| --- | --- | --- |
+| 数的是什么 | 问了几次模型 | 图走了几步，这里一轮是 3 步 |
+| 到了会怎样 | 状态变成 `budget`，正常返回 | 抛出 `GraphRecursionError` |
+| 用来做什么 | 控制费用，告诉用户 | 防止图的边接错，停不下来 |
+
+所以 `recursion_limit` 要设得比业务需要的步数大，这里是 `3 * max_rounds + 3`。
+
+### 任务二：停下来，重启，再接着做
+
+等人批准可能要一两天，不能让进程一直等着。做法是把状态存下来，进程爱退出就退出，批准之后再读出来接着做。
+
+手写版要自己决定存什么。文件里有三样东西：
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/manual_notice.py" region="saved" title="manual_notice.py"
+```
+
+- `step` 是恢复的位置，相当于 4.5 里 `Run` 和 `Pending` 记的内容。
+- `notice` 是数据，有查到的制度和批准的结果。
+- `key` 是幂等键。发送可能要重试，同一条通知每次都用同一个键，对方就不会收两封。
+
+存文件时先写临时文件，再整个替换。直接写的话，写到一半断电，文件就坏了。
+
+框架版把这件事交给**检查点**（checkpoint）。编译图的时候给它一个检查点存储，每走一步它就把状态和「接下来运行谁」存下来。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/graph_notice.py" region="build" title="graph_notice.py"
+```
+
+`interrupt(...)` 停下来等人，括号里的内容交给界面显示。`thread_id` 说明这是哪一次任务，存和读都用它找。拿到决定之后，用 `Command(resume=决定)` 再运行一次，`interrupt` 就返回这个决定。
+
+<Figure
+  name="stage-4/4-17-agent-frameworks/restart"
+  alt="中间一列从上往下是四件事，左边是手写版文件里的 step，右边是框架检查点里的 next。查到制度停下等人：waiting，对应 ask。重启收到同意：sending，对应 deliver。发送没有回应，进程没了：两边都没有变。重启用原来的键补发：done，对应空的 next。"
+  caption="图 2　两边存的东西几乎一样，区别是谁来存"
+/>
+
+下面的示例真的启动了好几个进程。「批准」那一步，对方收到信之后，进程马上退出。
+
+```text title="运行输出（examples/restart.py）"
+手写
+  开始
+    查制度
+    回执：None
+  批准
+    发送
+    对方收到了，回执还没拿到，进程没了
+  重启后接着做
+    发送，这个键收过了
+    回执：收到 1 封
+  再点一次
+    回执：收到 1 封
+框架
+  开始
+    查制度
+    回执：None
+  批准
+    发送
+    对方收到了，回执还没拿到，进程没了
+  重启后接着做
+    发送，这个键收过了
+    回执：收到 1 封
+  再点一次
+    回执：收到 1 封
+```
+
+两边都没有重查制度，也没有让对方收到两封。第三步都重发了一次，靠幂等键认了出来。**框架没有替你避免重复发送**：它只知道 `deliver` 没有做完，恢复时会再运行一遍。
+
+把两种实现放在一起比：
+
+| | 手写 | LangGraph |
+| --- | --- | --- |
+| 代码 | 约 35 行 | 约 40 行，检查点存储另算 |
+| 要自己想清楚的 | 存什么、什么时候存、从哪里接着做 | 节点怎么切分、`thread_id` 用什么、恢复时传什么 |
+| 重启之后 | 读文件，看 `step` | 读检查点，看 `next` |
+| 加一处等人批准 | 多一个 `step` 的取值，恢复的函数多一个分支 | 多一个节点 |
+| 发送的幂等 | 自己做 | 自己做 |
+| 看过去每一步的状态 | 没有，要另外记 | 自带，后面会看到 |
+
+只有一处停顿时，两边差不多。停顿变多、有的在并行分支里、还要看历史时，手写版的分支会越来越多，框架版只多几个节点。这时框架才开始划算。
+
+### 恢复时，节点从第一行重跑
+
+`interrupt` 看上去像 JavaScript 的 `await`，停在这一行，拿到结果再往下。其实不是。检查点存不下函数执行到一半的样子，恢复时**整个节点从第一行重新运行**，走到 `interrupt` 时直接返回决定。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/rerun.py" region="ask"
+```
+
+```text title="运行输出（examples/rerun.py）"
+第一次运行
+  给主管发了一条提醒
+带着决定恢复
+  给主管发了一条提醒
+  收到决定：approve
+```
+
+主管收到了两条提醒。所以问人的节点只负责问。查制度放在它前面的节点，发送放在后面的节点。这条规则和 React 的渲染函数很像：可能被调用多次，里面不能有副作用。
+
+`interrupt` 是靠抛出一个特殊的异常停下来的。把它放进 `except Exception` 里，异常被接住，就停不下来了。
+
+### 检查点里有什么
+
+`thread_id` 相同，状态就接着上一次的。这对聊天很方便，对一次性的任务是个坑。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/checkpoints.py" region="play"
+```
+
+```text title="运行输出（examples/checkpoints.py）"
+chat-1：['查 住宿', '答 住宿']
+chat-1 再来一次：['查 住宿', '答 住宿', '查 交通', '答 交通']
+chat-2：['查 交通', '答 交通']
+chat-1 的检查点，新的在前
+  第 6 步，接下来 结束，seen ['查 住宿', '答 住宿', '查 交通', '答 交通']
+  第 5 步，接下来 ('reply',)，seen ['查 住宿', '答 住宿', '查 交通']
+  第 4 步，接下来 ('look_up',)，seen ['查 住宿', '答 住宿']
+  第 3 步，接下来 ('__start__',)，seen ['查 住宿', '答 住宿']
+  第 2 步，接下来 结束，seen ['查 住宿', '答 住宿']
+  第 1 步，接下来 ('reply',)，seen ['查 住宿']
+  第 0 步，接下来 ('look_up',)，seen []
+  第 -1 步，接下来 ('__start__',)，seen []
+从第 2 个问题的 reply 之前再跑：['查 住宿', '答 住宿', '查 交通', '答 交通']
+```
+
+看三个地方。
+
+- `chat-1` 第二次运行，`seen` 里还有第一次的内容。换成 `chat-2` 就是新的。一次性的任务每次都要用新的 `thread_id`。
+- `get_state_history` 按从新到旧返回每一步的状态和 `next`。查「它为什么走到这一步」时很有用，手写版要自己记日志才有。
+- 可以从历史上的某一步再跑，最后一行就是。它会真的再执行后面的节点，有副作用的节点要小心。
+
+检查点存在哪里，由传给 `compile` 的存储决定：
+
+| 存储 | 在哪个包 | 用在哪里 |
+| --- | --- | --- |
+| `InMemorySaver` | 随 LangGraph 安装 | 测试和试验，进程退出就没了 |
+| `SqliteSaver` | `langgraph-checkpoint-sqlite`，要另外安装 | 本地单机 |
+| `PostgresSaver` | `langgraph-checkpoint-postgres`，要另外安装 | 正式环境 |
+
+课程没有安装后两个。`file_saver.py` 在 `InMemorySaver` 外面包了一层，每次写入之后把内存里的内容整份存进文件，创建时再读回来。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/file_saver.py" region="file-saver" title="file_saver.py"
+```
+
+框架写检查点时调用 `put` 和 `put_writes`，`FileSaver` 在这两个方法的后面各加了一次 `save`。
+
+它说明了重启恢复的原理：只要检查点还在，图可以重新构建。但不要拿去正式使用，它每走一步都重写整个文件，也不支持几个进程同时写。
+
+写入的时机也能选。`durability="sync"` 存完再走下一步，默认的 `"async"` 一边存一边走，更快，但进程突然退出时可能少存一步。参考答案用 `"sync"`，因为发送之前必须先存下「已经批准」。
+
+### 两个节点写同一个字段
+
+从一个节点连出两条边，后面两个节点就在同一步里同时运行。它们写同一个字段时，框架不知道该留哪个。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/merge.py" region="states"
+```
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/merge.py" region="build"
+```
+
+```text title="运行输出（examples/merge.py）"
+没有合并规则：InvalidUpdateError
+  At key 'notes': Can receive only one value per step. Use an Annotated key to handle multiple values.
+加上 operator.add：['电子件可传原件', '附行程单']
+```
+
+`Annotated[list[str], operator.add]` 给字段附上一个**合并函数**：收到旧值和新值，返回合并后的值。列表相加，两份都留下。
+
+4.16 用公共字典时，后写的悄悄盖掉先写的。这里直接报错，好过丢数据。4.16 的执行器在端口上合并，按连线的次序排。这里合并的次序由框架决定，示例里 `faq` 排在了 `handbook` 前面。次序有意义时，把来源一起存进去，用的时候再排。
+
+### 框架的代价
+
+**报错多了几层。** 工具里写错了一个键，两种写法各抛出什么：
+
+```text title="运行输出（examples/costs.py，节选，层数取决于机器）"
+手写循环
+  调用栈 4 层，其中框架和标准库 0 层
+框架
+  调用栈 11 层，其中框架和标准库 6 层
+  附注：During task with name 'tool'
+```
+
+从最底下往上找自己的文件。框架在异常上附了一句出错的节点名，这一点比手写方便。
+
+**数据可能发到外面。** LangGraph 能把每一步的输入输出发给 LangSmith，方便排查。里面有提示词、用户的问题和工具结果。LangSmith 默认是关的，环境变量里有 `LANGSMITH_TRACING=true` 就会打开。旧的名字 `LANGSMITH_TRACING_V2`、`LANGCHAIN_TRACING_V2`、`LANGCHAIN_TRACING` 也有效，检查时四个都要看：
+
+```text title="运行输出（examples/costs.py，上报开关，节选）"
+会不会上报
+  没有设置环境变量：False
+  LANGSMITH_TRACING=true：True
+  LANGCHAIN_TRACING_V2=true：True
+  同上，但在 tracing_context(enabled=False) 里：False
+```
+
+这些变量可能是另一个项目设置的，写在终端的启动文件里，你并不知道。所以参考答案每次运行都包在 `tracing_context(enabled=False)` 里，不看环境变量。正式项目要不要开，由团队决定，还要先确认哪些内容能发出去。换一个框架，默认值就可能相反，下一节的表里有。
+
+**看不到实际的请求。** 有的框架会自己拼提示词、加工具说明。答案不对时，先看真正发出去的是什么。把模型地址指向一个会记录请求的服务，就能看到。模拟模型就有这个功能：
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/sent_request.py" region="inspect"
+```
+
+```text title="运行输出（examples/sent_request.py）"
+model：mock
+system：你是差旅助手。
+user：住宿限额？
+tools：['get_weather', 'calculate_bill']
+```
+
+代码里只写了两条消息，请求里却多出两个工具。它们是 4.4 的 `chat_model` 默认带上的，不想要就传 `definitions`。这次加东西的不是框架，但只读调用它的那段代码同样看不出来。
+
+**版本会变。** 升级时，接口、默认值、存下来的检查点格式都可能变。LangGraph 的[版本约定](https://docs.langchain.com/oss/python/release-policy)是破坏性的改动只放进大版本。不管用哪个框架，都要锁定版本，升级之后把判题这样的测试再跑一遍。
+
+### 按类型挑，再看细节
+
+常见的框架分成三类，解决的问题不同。
+
+- **图编排**：流程由你定，框架管状态、暂停和恢复。
+- **轻量 Agent 循环**：4.4 的循环已经写好，你给提示词和工具。
+- **前端流式**：把模型的输出接到界面上，消息、加载状态、工具卡片都有现成的。
+
+一个框架可以占两类。Vercel AI SDK 有界面用的 `useChat`，也有在服务端跑循环的 [`ToolLoopAgent`](https://ai-sdk.dev/docs/agents/overview)，它[默认最多走 20 步](https://ai-sdk.dev/docs/agents/loop-control)。
+
+每一类挑一两个，都看同样的五项。每格的链接是依据。
+
+| | LangGraph（图编排） | Mastra 工作流（图编排） |
+| --- | --- | --- |
+| 语言 | Python，[TypeScript](https://docs.langchain.com/oss/javascript/langgraph/overview) | [TypeScript](https://mastra.ai/docs/workflows/suspend-and-resume) |
+| 状态保存 | [检查点](https://docs.langchain.com/oss/python/langgraph/checkpointers)，SQLite、Postgres、MongoDB 等 | [快照](https://mastra.ai/docs/memory/storage)，存进配置的数据库 |
+| 人工确认 | [`interrupt`](https://docs.langchain.com/oss/python/langgraph/interrupts)，恢复时节点重跑 | [`suspend` 和 `resume`](https://mastra.ai/docs/workflows/suspend-and-resume)，恢复时[停下的那一步也重跑](https://mastra.ai/blog/what-are-durable-ai-agents) |
+| 追踪 | [LangSmith](https://docs.langchain.com/oss/python/langgraph/observability)，默认关 | [自己配置导出到哪里](https://mastra.ai/docs/observability/tracing/overview)，默认开不开未确认 |
+| 换模型 | 容易，[不要求用 LangChain](https://docs.langchain.com/oss/python/langgraph/overview)，节点里自己请求 | 容易，[改 `provider/模型名`](https://mastra.ai/models) |
+
+| | OpenAI Agents SDK（轻量循环） | Vercel AI SDK（前端流式和轻量循环） |
+| --- | --- | --- |
+| 语言 | [Python](https://openai.github.io/openai-agents-python/)，[TypeScript](https://openai.github.io/openai-agents-js/) | [TypeScript](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot)，有 React、Vue 的包 |
+| 状态保存 | [Session](https://openai.github.io/openai-agents-python/sessions/) 存对话，SQLite、Redis 等 | [自己存](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-message-persistence)，SDK 在结束时把消息交给你 |
+| 人工确认 | [工具标上要批准](https://openai.github.io/openai-agents-js/guides/human-in-the-loop/)，运行状态能存成文字 | [`toolApproval`](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-tool-usage)，界面上有对应的状态 |
+| 追踪 | [默认开，发到 OpenAI](https://openai.github.io/openai-agents-python/tracing/)，含输入输出 | [OpenTelemetry](https://ai-sdk.dev/docs/ai-sdk-core/telemetry)，登记之后才有，默认含输入输出 |
+| 换模型 | 中等，[有几种接法](https://openai.github.io/openai-agents-python/models/)，部分功能只有 OpenAI 的接口支持 | 容易，[二十多家有官方适配](https://ai-sdk.dev/docs/foundations/providers-and-models) |
+
+「换模型」一行的「容易」「中等」是按文档里要改多少东西判断的，不是文档的原话。框架更新很快，动手之前再打开链接看一遍。
+
+前端熟手容易只看 AI SDK。它的循环和界面都有现成的，但对话存在哪里、任务跑到一半重启了怎么恢复，仍然要自己写，或者再接一个图编排的框架。几类可以一起用。
+
+### 换成 TypeScript，停下和恢复怎么写
+
+任务二在 TypeScript 里的写法如下。两段都按官方文档写成，**没有运行过**，省略了 `import`、状态的定义，还有 `lookUp`、`deliver` 和 `send`。课程没有安装这两个包，所以源文件的后缀是 `.ts.txt`，不参与编译和检查。
+
+LangGraph 的 TypeScript 版和 Python 版一一对应：
+
+```ts file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/typescript/langgraph.ts.txt"
+```
+
+Mastra 把停顿写在步骤里面，用 `resumeData` 分辨是第一次运行还是恢复：
+
+```ts file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/typescript/mastra.ts.txt"
+```
+
+`thread_id` 和 `runId` 的作用相同，重启之后靠它找回这一次。两边恢复时都会重跑停下的那一步，所以有副作用的代码都要放在停顿之后。`send` 也都要自己带幂等键。
+
+### 先列清单，再算账
+
+选型按这四步做。
+
+1. **写能力清单**。只写这个项目真的要的，每条要有具体的场景。「支持多 Agent」不算，「主管三天后批准，要能接着做」才算。
+2. **估手写每项要多少代码**。做过前几节的练习，心里有数：循环几十行，加上预算、重试和恢复就有几百行，暂停和恢复看有几处停顿。
+3. **用框架写最难的那一项**。不要写入门例子，写「等人批准时重启」这样的场景，再看报错和实际的请求。
+4. **比较总的代价**。除了代码行数，还有学习、升级、排查、数据外发。
+
+| 项目的样子 | 建议 |
+| --- | --- |
+| 步骤少，串行，几秒做完 | 手写 |
+| 模型自己决定调什么工具，对话短 | 手写，或者轻量循环 |
+| 主要工作是聊天界面 | 前端流式的框架，后端照常写 |
+| 要停很久、停好几处、有并行分支、要看历史 | 图编排 |
+| 用户自己拖流程 | 像 4.16 那样把流程存成数据，执行可以手写，也可以翻译成框架的图 |
+
+不管选哪个，都**不要让框架进到业务代码里**。这节课的代码就是这样放的：`support.py` 和 `notice.py` 里是提示词、工具和状态的变化，不导入框架。框架只出现在 `workflow.py` 和 `graph_notice.py`。以后换框架，只重写这两个文件，提示词、工具和它们的测试都不用动。
 
 ## 动手写
 
-在仓库根目录运行 `pnpm lesson start 4.17`。起始目录给出了共用的 `support.py`、`fixtures_local.py` 和 `demo.py`。只改 `workspace/4.17/manual.py` 和 `workspace/4.17/workflow.py`。起始版能启动，两个入口都只返回初始状态，判题满足 0 条。
+从仓库根目录复制起始代码：
 
-### 第一步：把手写循环跑通
+<Command title="复制起始代码" command="pnpm lesson start 4.17" />
 
-在 `manual.py` 里，把模块说明下的导入和 `run_manual` 一起换成下面的代码。
+`workspace/4.17` 里要写四个文件：`manual.py`、`workflow.py`、`manual_notice.py`、`graph_notice.py`。其他文件已经写好。
 
-- 用 `initial_state` 为本次运行新建状态。
-- 每次问模型前用 `guard` 检查预算，耗尽就结束循环。
-- 模型答完时，`call_model` 已经把状态改成 `done`。只有状态仍为 `running` 才有工具要执行。
-- `call_tool` 成功时写回原文，失败时写入 `tool_error`，让循环退出。
+### 第 1 步　手写循环
 
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/steps/step1/manual.py" region="manual" title="manual.py"
+替换 `manual.py` 里的 `run_manual`。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/manual.py" region="manual" title="manual.py"
 ```
 
-运行 `pnpm lesson test 4.17`，应满足 4 条。运行 `pnpm lesson demo 4.17 --mine`，第一幕的手写版会给出每晚 450 元，框架版仍显示 `running`。
+每次问模型之前用 `guard` 检查轮数，所以上限是 0 时一次都不会问。`call_model` 和 `call_tool` 返回的是新状态，要用变量接住，旧的不会变。
 
-### 第二步：用条件边接上相同的动作
+运行 `pnpm lesson test 4.17`，8 条中满足 2 条。
 
-在 `workflow.py` 里，把模块说明下的导入换成下面这段。
+### 第 2 步　换成图
 
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/steps/step2/workflow.py" region="imports" title="workflow.py 的导入"
+替换 `workflow.py` 里的 `build_graph`，代码在「把每个跳转写成一条边」里。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/workflow.py" region="build_graph" title="workflow.py"
 ```
 
-替换 `build_graph`。构造器的类型参数区分状态、运行时上下文、输入和输出。本课的输入输出都用 `State`，没有另传运行时上下文。两个 `lambda` 接收框架传入的状态，再把预先选好的模型和工具传给共用动作。条件边用节点写回的 `status` 查目的地，`END` 表示图执行结束。
+`StateGraph[State, None, State, State]` 的四个类型依次是状态、运行时上下文、输入和输出，这里不用上下文。`add_conditional_edges` 收三样东西：从哪个节点出发，怎么算出一个值，每个值对应去哪里。
 
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/steps/step2/workflow.py" region="build_graph" title="workflow.py"
+再替换 `run_graph`：
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/workflow.py" region="run_graph" title="workflow.py"
 ```
 
-最后替换 `run_graph`。每轮至多经过三个节点，再加退出检查的余量，所以图的步数上限设为 `3 * max_rounds + 3`。`invoke` 执行编译后的图，从 `version="v2"` 的输出对象取出最终状态 `value`。本练习关闭 LangSmith 追踪上报，仍可在本地读取节点更新。参见 [追踪的上下文管理器](https://docs.langchain.com/langsmith/trace-without-env-vars)。
+`version="v2"` 让 `invoke` 返回一个对象，最终状态在 `.value` 里。节点里不要自己写循环：一个节点执行一次只问一次模型，要不要再问由边决定，这样每一轮才会存进检查点，也才看得到。
 
-```python file="../../../../lessons/stage-4/4-17-agent-frameworks/examples/steps/step2/workflow.py" region="run_graph" title="workflow.py"
+运行 `pnpm lesson test 4.17`，满足 4 条。
+
+### 第 3 步　手写暂停和恢复
+
+替换 `manual_notice.py` 里的两个函数。`save` 和 `load` 已经写好。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/manual_notice.py" region="start" title="manual_notice.py"
 ```
 
-运行 `pnpm lesson test 4.17`，应满足 8 条。再运行 `pnpm lesson demo 4.17 --mine`，核对两种实现的四个终态分别为 `done`、`done`、`budget` 和 `tool_error`，并查看第五幕里的节点名。
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/manual_notice.py" region="resume" title="manual_notice.py"
+```
+
+两个 `if` 是分开的，没有写成 `else`。刚收到同意时，第一个 `if` 把 `step` 改成 `sending`，接着进第二个。重启后读到 `sending`，直接进第二个，补发一次。读到 `done`，两个都不进，返回原来的回执。
+
+`send` 之前先存一次。顺序反过来，发完还没存就断电，重启后读到的是 `waiting`，看不出已经发过。这时有人点了拒绝，记录里就成了「没有发」，对方却已经收到了。
+
+运行 `pnpm lesson test 4.17`，满足 6 条。
+
+### 第 4 步　用检查点和 interrupt
+
+替换 `graph_notice.py` 里的三个函数。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/graph_notice.py" region="build" title="graph_notice.py"
+```
+
+节点只返回自己改了的字段，框架负责合并进状态。节点的第一个参数是当前状态。要用到 `thread_id` 时，再加一个名叫 `config` 的参数，框架会传进来。
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/graph_notice.py" region="start" title="graph_notice.py"
+```
+
+```python file="../../../../lessons/stage-4/4-17-agent-frameworks/solution/graph_notice.py" region="resume" title="graph_notice.py"
+```
+
+恢复分三种情况，和手写版的 `step` 一一对应：
+
+- 有 `interrupts`，说明在等人，把决定交给它。
+- 没有 `interrupts`，但 `next` 不是空的，说明有节点没做完。传 `None` 接着跑，不需要再给一次决定。这时再传别的决定也不算数，通知可能已经发出去了。
+- `next` 是空的，已经做完，直接返回状态。
+
+运行 `pnpm lesson test 4.17`，满足 8 条。再用自己的代码运行演示：
+
+```bash
+pnpm lesson demo 4.17 --mine
+```
 
 ## 常见错误
 
-### 查到原文后还在反复查询
+<Callout type="warning" title="查到原文后还在反复查询">
+  调用了 `call_tool`，没有接住返回值。它返回的是新状态，旧状态里的 `observation` 仍是 `None`，模型以为还没有查过。
+</Callout>
 
-调度器拿到了工具返回值，却用旧状态继续问模型，`observation` 一直是 `None`。手写版要接住 `call_tool` 的返回值。图要收到工具节点返回的更新。
+<Callout type="warning" title="上限为零时还是先问了一次">
+  轮数检查放在问模型之后。放到循环的开头，图里则让起点先到 `guard`。
+</Callout>
 
-### 用户打招呼时也启动查询
+<Callout type="warning" title="额度用完后出现框架异常">
+  把 `recursion_limit` 设成了模型的轮数。一轮要走 3 步，图会先到步数上限，抛出 `GraphRecursionError`。按每轮的步数来算，再留一点余量。
+</Callout>
 
-把 `model` 固定连到 `tool` 后，模型直接作答也会进入没有待查编号的工具节点。用条件边把 `done` 接到 `END`，只让 `running` 进入工具节点。
+<Callout type="warning" title="工具失败后还有一轮模型调用">
+  从 `tool` 直接连回 `guard`，没有看状态。用条件边把 `tool_error` 接到 `END`。
+</Callout>
 
-### 上限为零时还是先问了一次
+<Callout type="warning" title="恢复之后，制度又查了一遍">
+  查制度和 `interrupt` 写在同一个节点里。恢复时节点从第一行重跑，前面的查询会再做一次。拆成两个节点。
+</Callout>
 
-预算检查放在模型调用之后，第一轮已经发出了。把 `guard` 放在入口和回环经过的位置。将 `max_rounds` 设为 0 时，模型和工具的调用次数都应为 0。
-
-### 额度用完后出现框架异常
-
-框架每轮可能走三个节点。把 `recursion_limit` 设成模型轮数或写成固定值，框架可能在业务额度耗尽前就停止。先检查图的步数上限能否覆盖本次的轮数和最后的退出检查，再检查回环是否正确通向结束。在 `guard` 里用 `rounds` 控制业务轮数，返回可识别的 `budget`。
-
-### 工具失败后还有一轮模型调用
-
-工具失败也走了回环，有可能覆盖首次失败的终态。手写循环在进入下一轮循环前检查 `status`，图在工具节点的条件边上把 `tool_error` 接到 `END`。
+<Callout type="warning" title="断线后补发，对方收到两封">
+  每次发送都新生成一个幂等键，对方认不出是同一封。键要在第一次发送之前定下来，和状态一起保存，或者用不会变的 `thread_id`。
+</Callout>
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="两套实现都要查住宿限额。为了定位调度差异，哪种对照方式最合适？"
-  options={['保留相同问题，给两边各换一个真实模型', '给两边同一个问题、模型替身、工具和轮数上限', '固定轮数和工具，给框架版额外的制度原文', '固定模型，比较各自第一次能返回什么答案']}
+  question="图里一轮要经过 guard、model、tool 三个节点，业务允许问 5 次模型。recursion_limit 设成 5，模型一直要求查询，会怎样？"
+  options={['问满 5 次，返回 budget', '第 2 轮里就到了步数上限，抛出异常', '框架自动换算成 15 步，正常结束', '返回第 1 轮的结果，不报错']}
   answer={2}
-  explanation="模型决定和工具结果会改变分支，所以两边都要固定这些条件。只保留相同问题仍可能因为模型行为不同而走到不同的路径。"
+  explanation="recursion_limit 数的是图的步数。一轮 3 步，第 2 轮没走完就到了 5 步，抛出 GraphRecursionError，用户看不到 budget 这个正常的终态。"
 />
 
 <Quiz
   type="single"
-  question="模型第一轮返回 Answer，图却试图调用工具。先检查哪里？"
-  options={['工具是否认识本次请求的制度编号', '预算检查节点是否把轮数加了一次', '查询工具是否已把原文写入状态', '模型节点的 done 分支是否通向 END']}
+  question="一个节点先往数据库插入一条「待审批」记录，再调用 interrupt。主管批准后恢复运行，数据库里有几条记录？"
+  options={['1 条，恢复时从 interrupt 的下一行继续', '1 条，框架会撤销第一次插入', '0 条，暂停时节点的副作用会被丢弃', '2 条，节点会从第一行重新运行']}
   answer={4}
-  explanation="Answer 把状态设为 done，这个分支应直接结束。增加工具可识别的编号也无法修复路由，因为这次答复没有发出查询请求。"
+  explanation="检查点只存状态，存不下函数执行到哪一行。把插入放进前一个节点，或者用固定的主键，让重复插入不产生新记录。"
 />
 
 <Quiz
   type="single"
-  question="轮数上限是 2。模型第二轮仍要求查制度，工具成功。当前练习应该怎样结束？"
-  options={['执行第二次查询，下一次预算检查时返回 budget', '收到查询请求就立刻返回 done 并跳过工具', '执行第二次查询，再问一次模型补上最终答案', '收到查询请求即停，把上一次观察当成最终答案']}
+  question="每天早上跑一次日报的图，thread_id 固定写成 daily，notes 字段的合并函数是 operator.add。第二天的 notes 里有什么？"
+  options={['两天的内容，状态接着昨天的继续', '只有今天的内容，每次运行都从空状态开始', '报错，同一个 thread_id 只能运行一次', '只有昨天的内容，今天的更新会被忽略']}
   answer={1}
-  explanation="这一轮已经收到的查询照常执行。回到 guard 时额度耗尽，就返回 budget。再问一次模型会实际发出第三次调用。"
+  explanation="同一个 thread_id 会读出上次的状态，新内容加在后面。一次性的任务每次用新的 thread_id，比如带上日期。"
 />
 
 <Quiz
   type="single"
-  question="更新流打印了「完成节点：tool」，同时结果是 tool_error。两条信息如何同时成立？"
-  options={['框架重试了一次工具才返回这条信息', '工具找到了原文，但原文没有写进 observation', '工具节点提交了更新，更新记录了查询失败', '框架完成了整个运行，并把 tool_error 当作 done']}
+  question="deliver 节点把邮件发出去了，还没返回，进程就退出了。重启后用同一个 thread_id 恢复，框架会怎样？"
+  options={['知道邮件发出去了，跳过 deliver', '从头开始，重新查制度、重新等批准', '再运行一次 deliver，靠幂等键避免发两封', '停在原地，等人确认邮件发出去没有']}
   answer={3}
-  explanation="节点完成指它返回了一段状态更新，业务是否成功从更新里的 status 读取。这里的失败是应用捕获后写回的，节点没有抛出未处理异常。"
+  explanation="检查点里 deliver 没有完成，next 还是它，恢复时会再运行。框架不知道节点里做了什么，是否会重复要靠节点自己的幂等。"
+/>
+
+<Quiz
+  type="multi"
+  question="哪些需求是选用图编排框架的有力理由？"
+  options={['流程里有三处要等人，间隔可能好几天', '老板说竞品用了多 Agent', '出问题时要能看到每一步的状态，并从中间重跑', '需要调用两个工具，再把结果拼成一段话']}
+  answer={[1, 3]}
+  explanation="多处停顿和查看历史，手写要多出不少代码，框架自带。调用两个工具用 4.4 的循环就够了。「竞品用了」没有对应的场景，放不进能力清单。"
 />
 
 <Quiz
   type="single"
-  question="图以后要在人工审核处停下来，等服务重启后再接着跑。只使用本课的 compile 和 stream 能做到吗？"
-  options={['可以，stream 已经替应用保存了所有节点更新', '还要配置可跨重启保存的检查点和运行标识', '可以，把 recursion_limit 设得更大就会接着跑', '可以重跑整张图，框架会识别并跳过旧的工具调用']}
+  question="公司规定用户的问题不能发到外部服务。准备用 OpenAI Agents SDK 接公司内部的模型，上线前先查什么？"
+  options={['步数上限够不够，太小会提前报错', '追踪有没有关掉，它默认会把输入输出发出去', 'Session 用的是不是 SQLite，它不适合多个进程', '每个工具有没有写说明，模型要靠它来选']}
   answer={2}
-  explanation="本课的状态只在当前运行中保留。跨重启恢复需要能持久保存状态的检查点和对应的运行标识。流式输出只是让调用方看见更新。"
-/>
-
-<Quiz
-  type="single"
-  question="产品只有三步串行查询。当前循环能报告耗尽和失败，团队暂时只需要工具的成功与失败事件。选型时先做什么？"
-  options={['沿用循环，跟踪观测和恢复需求是否增长', '立即改图，状态更新由框架代替业务方决定', '立即改图，因为框架的节点数能直接代表模型费用', '先删除已有的业务轨迹，统一依赖运行器异常']}
-  answer={1}
-  explanation="短循环已经满足调度和观测需求。以后如果出现跨进程恢复等需求，可以用同样的路径做试验。框架知道节点走向，业务方仍要为状态和错误定义含义。"
+  explanation="模型换成内部的，追踪仍可能默认发到 OpenAI，里面有模型和工具的输入输出。其他几项也要查，但和这条规定无关。"
 />
 
 ## 练习
 
-按「动手写」完成 `manual.py` 和 `workflow.py`。判题会检查框架入口和编译后的图。两种调度都要保留查到的原文，并按调用时给定的模型轮数停止。判题共 8 条要求。
+实现 `workspace/4.17` 里的 `manual.py`、`workflow.py`、`manual_notice.py` 和 `graph_notice.py`。判题检查 8 条要求。
 
-- 手写循环把查到的内容送回模型，再返回模型的答案。
-- 手写循环收到直接回答时，不执行查询也不再问模型。
-- 手写循环在每次问模型之前检查轮数，耗尽时报告预算终态。
-- 手写循环遇到查询工具失败时保留错误并停止。
-- 框架流程把查到的内容送回模型，再返回模型的答案。
-- 框架流程收到直接回答时，不执行查询也不再问模型。
-- 框架流程在每次问模型之前检查轮数，耗尽时报告预算终态。
-- 编译后的框架流程遇到查询工具失败时保留错误并停止。
+- 手写循环把查到的内容送回模型再回答，模型直接回答时不查询。
+- 手写循环在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。
+- 框架流程由图上的边决定要不要再问模型，查到的内容送回模型再回答，运行时不上报。
+- 框架流程在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。
+- 手写版查完制度就停下，状态写进文件，重启后接着发送。
+- 手写版拒绝后不发送，同意之后发送中断，重启后用原来的键补发，发完不再发。
+- 框架版停在 interrupt，换一张图、用同一份检查点能接着发送，运行时不上报。
+- 框架版拒绝后不发送，同意之后发送中断，重启后用原来的键补发，发完不再发。
+
+保留这四个文件里函数的名字和参数，判题会直接调用它们。判题用自己的模型、制度和收信方。每次恢复都像刚重启过，只能靠文件或检查点里的内容。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 4.17" />
 
 <Command step={2} title="判题" command="pnpm lesson test 4.17" />
 
-<Command step={3} title="看效果" command="pnpm lesson demo 4.17 --mine" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.17" />
+
+选做：给两种实现各加一处停顿，发送之后等收件人确认收到。记下各改了几行、改的是哪些地方，再回头看「加一处等人批准」那一行。
 
 ## 小结
 
-- 比较调度器时固定模型、工具、输入和预算，逐条对照实际的调用与终态。
-- 手写循环直接表达跳转。LangGraph 把跳转放进边，并提供节点更新。
-- 模型调用次数是业务预算，图执行步数是运行器上限。两者都要从各自的入口约束。
+- 比较框架时，用同一个任务、同样的模型和工具各写一遍。任务太小，看不出框架的好处。
+- 暂停和恢复要存三样东西：做到哪一步、数据、幂等键。框架替你存前两样，重复执行仍要自己防。
+- 恢复时节点从第一行重跑。同一个 `thread_id` 接着上次的状态，并行写同一个字段要有合并规则。
+- 框架的代价是多几层报错、可能外发数据、看不到实际请求、版本会变。
+- 先写能力清单，估手写的代码量，再挑框架。业务代码里不导入框架，以后才换得动。
 
 ## 延伸阅读
 
-- [LangGraph 条件边](https://docs.langchain.com/oss/python/langgraph/graph-api#conditional-edges)说明路由函数可以返回什么。
-- [LangGraph 状态流](https://docs.langchain.com/oss/python/langgraph/streaming#graph-state)对比节点更新与每步的完整状态。
-- [LangGraph 持久化](https://docs.langchain.com/oss/python/langgraph/persistence#checkpointer-vs-store)说明运行检查点与跨运行存储分别保存什么。
+<ReadingList
+  links={[
+    { title: 'LangGraph：暂停等人', href: 'https://docs.langchain.com/oss/python/langgraph/interrupts' },
+    { title: 'LangGraph：检查点存储', href: 'https://docs.langchain.com/oss/python/langgraph/checkpointers' },
+    { title: 'OpenAI Agents SDK：人工确认', href: 'https://openai.github.io/openai-agents-js/guides/human-in-the-loop/' },
+    { title: 'Mastra：暂停和恢复', href: 'https://mastra.ai/docs/workflows/suspend-and-resume' },
+    { title: 'AI SDK：聊天界面', href: 'https://ai-sdk.dev/docs/ai-sdk-ui/chatbot' },
+  ]}
+/>

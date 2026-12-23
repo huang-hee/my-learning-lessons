@@ -1,4 +1,5 @@
 use reqwest::Client;
+use std::num::NonZeroUsize;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
@@ -37,6 +38,7 @@ pub async fn fetch_policy(client: &Client, url: &str) -> Result<String, FetchErr
 pub async fn fetch_all(
     client: Client,
     urls: Vec<String>,
+    _limit: NonZeroUsize,
     _stop: oneshot::Receiver<()>,
 ) -> Result<Vec<PolicyResult>, BatchError> {
     let mut tasks = JoinSet::new();

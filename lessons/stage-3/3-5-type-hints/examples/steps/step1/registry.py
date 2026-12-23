@@ -26,6 +26,16 @@ def traced(func: Callable[..., Any], report: Callable[[str], None]) -> Callable[
 # endregion traced
 
 
+# region describe
+def describe(outcome: Any) -> Any:
+    if outcome["status"] == "done":
+        return outcome["text"]
+    return f"没有名为 {outcome['name']} 的工具"
+
+
+# endregion describe
+
+
 class ToolRegistry:
     # region register-and-call
     def __init__(self) -> None:
@@ -46,6 +56,14 @@ class ToolRegistry:
         return self._cache[key]
 
     # endregion register-and-call
+
+    # region attempt
+    def attempt(self, name: Any, payload: Any) -> Any:
+        if name not in self._tools:
+            return {"status": "missing", "name": name}
+        return {"status": "done", "text": self.call(name, payload)}
+
+    # endregion attempt
 
     # region registered
     def registered(self, name: Any) -> Callable[[Any], Any]:

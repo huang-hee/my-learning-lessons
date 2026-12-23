@@ -5,7 +5,7 @@ goals:
   - 说清 Uvicorn、ASGI、Starlette 和 FastAPI 在一次 HTTP 请求里各管什么
   - 写出带请求校验和公开响应模型的会话路由，并统一错误格式
   - 写出能替换仓储的应用工厂，判断资源该由 lifespan 还是请求依赖收尾
-  - 判断鉴权要在哪一层执行，以及同步阻塞调用该放在哪里
+  - 判断鉴权要在哪一层执行，以及同步阻塞调用该放在哪里、线程池占满时会怎样
 prerequisites:
   - '2.8'
   - '3.4'
@@ -28,6 +28,9 @@ prerequisites:
 第 3 幕：统一错误和请求编号
 参数错误 400，请求编号 demo-request
 方法未注册 404
+第 4 幕：仓储出错，原文只在日志里
+客户端收到 500 {"error":{"code":"internal_error","message":"服务内部错误"}}
+日志 request_failed，编号 demo-broken，异常 OSError('连接 db-1.internal:5432 失败')
 ```
 
 3.12 会换掉这里的内存仓储，路由的请求和响应契约可以照用。3.14 会用这个服务形状练习测试。
@@ -60,14 +63,54 @@ prerequisites:
 
 普通 Python 函数的类型标注只提供信息。是框架读取这里的标注，才会执行校验并生成 OpenAPI 描述。对输出也一样。给路由声明 `response_model=SessionBody` 后，FastAPI 用模型校验并筛选处理函数返回的普通数据，即使内部字典包含 `owner_id`，它也不会出现在 JSON 里。直接返回 `JSONResponse` 会绕过这一步，所以后面只给错误处理器直接构造响应。 [FastAPI 的响应模型](https://fastapi.tiangolo.com/tutorial/response-model/)
 
+### 框架自带的错误响应，和你的接口约定不一样
+
+不写任何错误处理时，FastAPI 也会返回错误，只是格式由它定。`examples/default_errors.py` 声明了三个路由，其中 `MessageBody` 开了严格模式：
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/default_errors.py" region="routes"
+
+```
+
+```bash
+cd lessons/stage-3/3-10-fastapi
+uv run python -m examples.default_errors
+```
+
+```text title="运行输出（节选）"
+422 ['body', 'session_id'] Input should be an instance of UUID input = 0b8f6f0e-6c0f-4a53-9d5e-1a2b3c4d5e6f
+422 ['body', 'content'] Input should be a valid string input = 7
+路径不存在 404 {"detail":"Not Found"}
+方法未注册 405 {"detail":"Method Not Allowed"}
+主动抛出 429 {"detail":"请求太多，稍后再试"}
+  Retry-After 3
+把异常原文当 detail 503 {"detail":"连接 db-1.internal:5432 失败"}
+```
+
+前两行是同一个 422 响应里的两条错误。`detail` 就是 [3.6](../3-6-data-modeling/) 讲过的 `errors()` 列表，`loc` 多了第一段，说明值来自 `body`、`query` 还是 `path`。字段配了别名时，`loc` 里写的是别名。这份默认响应还把用户填的值放在 `input` 里原样发回去。
+
+第一条错误更值得留意：`session_id` 明明是合法的 UUID 文本，却被拒绝了。FastAPI 先把请求体解析成字典，再交给模型，相当于 3.6 里的 `model_validate`，不是 `model_validate_json`。严格模式遇到字典时，要求值已经是 `UUID` 对象。请求体里有 UUID、时间这类字段，又想对其余字段保持严格，就单独放宽这一个：
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/default_errors.py" region="loose-id"
+
+```
+
+```text title="运行输出（节选）"
+单独放宽 session_id 200 "UUID"
+```
+
+本课的请求体只有一个字符串，不受影响。
+
+后几行的错误体只有一个 `detail`，和 [2.8](../../stage-2/2-8-validation-errors/) 定下的 `{"error": {"code", "message"}}` 对不上。它们都来自同一种异常 `HTTPException`：路径不存在、方法未注册时由框架抛出，自己的代码也能抛，还能带响应头。要统一格式，就给 `RequestValidationError` 和 `HTTPException` 各注册一个处理器，动手写的第三步会做。
+
+最后一行是一处泄漏。`detail` 会原样发给客户端，把 `str(error)` 放进去，内部的机器名就出去了。规则和 2.8 一样：响应里写自己的说明，原文只写进日志。
+
 ### Depends 把请求需要的对象传进来
 
 可以把 `Depends` 理解为框架帮你调用的参数工厂。处理函数需要 `Sessions`，FastAPI 就先解析它的 `get_service`，再沿参数查到 `get_repository`。依赖可以像 Fastify 的装饰器一样提供公共对象，但解析和缓存发生在每次请求里。两次请求都要找仓储时，依赖分别被调用。这节课两次拿到同一个仓储，是因为它们都从同一个应用实例的 `app.state` 里取。
 
-运行下面的示例。同一次请求里，两个参数使用相同的依赖和默认配置，`borrowed` 只执行一次。第二次请求重新执行它。
+还在课程目录里，运行下面的示例。同一次请求里，两个参数使用相同的依赖和默认配置，`borrowed` 只执行一次。第二次请求重新执行它。
 
 ```bash
-cd lessons/stage-3/3-10-fastapi
 uv run python -m examples.dependency_lifetime
 ```
 
@@ -86,9 +129,42 @@ uv run python -m examples.dependency_lifetime
 {'same': True}
 ```
 
-带 `yield` 的请求依赖可以在前面获取资源，在 `finally` 里还回去，默认在响应发完后收尾。若声明 `Depends(..., scope="function")`，收尾提前到处理函数返回后、响应发送前。上面的客户端只在一次调用结束后打印结果，单看打印顺序区分不了这两个 scope。要让请求中的内容流继续使用资源，必须保持依赖活到流结束。 [FastAPI 的 yield 依赖与 scope](https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/)
+带 `yield` 的请求依赖可以在前面获取资源，在 `finally` 里还回去。上面的客户端只在一次调用结束后打印结果，看不出归还发生在响应发出之前还是之后，这一点下一小节单独看。
 
 而应用级仓储由 `lifespan` 管理。它在实例启动时获取一次，在停机时释放。将来如果换成数据库，可以让应用级资源持有连接池，把某一次操作用的连接或事务放到更窄的范围里。记法是看谁复用资源，复用整个应用就让应用负责，用完一个请求就释放就让请求负责。 [FastAPI 的 lifespan](https://fastapi.tiangolo.com/advanced/events/)
+
+### 不要在 yield 后面提交事务
+
+`yield` 前面拿到资源、后面收尾，看上去正适合写「处理函数没出错就提交事务」。`examples/commit_timing.py` 让提交失败，两个路由只差一个 `scope`：
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/commit_timing.py" region="transaction"
+
+```
+
+```bash
+uv run python -m examples.commit_timing
+```
+
+```text title="运行输出"
+/after-response
+  处理函数返回
+  发出响应头 201
+  提交事务：失败
+  客户端收到 201
+/before-response
+  处理函数返回
+  提交事务：失败
+  发出响应头 500
+  客户端收到 500
+```
+
+- 默认的 `scope="request"` 在响应发完之后才执行 `yield` 后面的代码。客户端已经收到 201，提交才失败，这条数据其实没存进去。响应头只能发一次，这时改不成 500。
+- `scope="function"` 在处理函数返回后、响应发出前收尾，提交失败能变成 500。代价是流式响应用不了它：流还没开始发，资源已经收回了。
+- 响应发送期间，默认 scope 的资源一直被占着。客户端读得慢，或者响应后面还挂着后台任务，数据库连接就迟迟不还。
+
+所以 `yield` 后面只放「失败了客户端也不用知道」的清理，例如归还连接、回滚没提交的事务。提交写在处理函数或服务层里，成功之后再返回。[3.12](../3-12-database-migrations/) 会用 `async with` 包住一次请求的事务，构造响应之前就退出它。
+
+<Note>查资料时注意版本。FastAPI 0.106 到 0.117 默认在响应发出前收尾，从 0.118 起改成响应发完后收尾，`scope` 参数从 0.121 起提供。旧文章里「在 yield 后面提交」的写法，换了版本结果会不同。见 [FastAPI 对各版本行为的说明](https://fastapi.tiangolo.com/advanced/advanced-dependencies/)。</Note>
 
 ### 鉴权要早于读取请求体
 
@@ -100,7 +176,56 @@ uv run python -m examples.dependency_lifetime
 
 如果请求 A 在 `async def` 里执行同步设备读取，此时即使 B 只问健康状态，事件循环也可能等 A 的同步函数回来才执行 B。复用 [3.9 对阻塞调用的判断](../3-9-asyncio/)：先看函数返回前是否会阻住当前线程。
 
-普通 `def` 路由会由 FastAPI 放到线程池执行。本节 `/api/probe` 调用的设备函数只有同步接口，用普通 `def` 处理函数即可。会话接口要 `await` 仓储操作，用 `async def`。框架只替它自己调用的同步处理函数和同步依赖安排线程。若你在 `async def` 中直接调用同步辅助函数，Python 会在当前线程执行；需要保留异步处理函数时，可以按 3.9 的写法把那一段交给 `asyncio.to_thread`。 [FastAPI 的异步执行细节](https://fastapi.tiangolo.com/async/#technical-details)
+普通 `def` 路由会由 FastAPI 放到线程池执行。`examples/thread_pool.py` 用三个写法不同的路由比较，每次请求都阻塞 0.3 秒：
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/thread_pool.py" region="routes"
+
+```
+
+```bash
+uv run python -m examples.thread_pool
+```
+
+```text title="运行输出（节选，进程内发请求，数字取决于机器）"
+① 每个请求阻塞 0.3 秒，同时发 N 个
+async def，5 个：1.5 秒
+def，5 个：0.3 秒
+def，40 个：0.3 秒
+def，41 个：0.6 秒
+def，81 个：0.9 秒
+```
+
+`async def` 里的 5 个请求一个接一个，`def` 的 5 个同时完成。可是第 41 个要等下一轮：线程池只有 **40 个名额**，整个应用的 `def` 路由、`def` 依赖、同步的后台任务一起用。Node 的 `fs`、`dns.lookup` 也有这样一个线程池，默认 4 个线程，道理相同。
+
+名额用完时，被拖住的不只是慢路由。下面先发 80 个慢请求，再请求健康检查：
+
+```text title="运行输出（节选，进程内发请求，数字取决于机器）"
+② 80 个慢请求在途时，健康检查等了多久
+def 占满线程池，健康检查写成 def：0.6 秒
+def 占满线程池，健康检查写成 async def：0.0 秒
+慢请求用自己的名额，健康检查写成 def：0.0 秒
+```
+
+健康检查只返回一个常量，写成 `def` 却要跟着排队。部署平台等不到回应，会以为服务挂了，把它重启。因此不阻塞的路由一律写成 `async def`。第三行是另一种防法，给慢设备单独一组名额，占满了也只影响它自己：
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/thread_pool.py" region="own-limiter"
+
+```
+
+`anyio` 是 Starlette 用来管理任务和线程的库，跟着 FastAPI 一起装好。名额也能调大，在 `lifespan` 里执行下面这两行，它们要在事件循环里运行：
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/examples/thread_pool.py" region="resize"
+
+```
+
+```text title="运行输出（节选，进程内发请求，数字取决于机器）"
+③ 默认名额 40，改成 100
+def，81 个：0.3 秒
+```
+
+线程多了占内存，下游也未必接得住这么多并发，先确认瓶颈真是名额再调。[Starlette 对线程池的说明](https://starlette.dev/threadpool/)
+
+本节 `/api/probe` 调用的设备函数只有同步接口，用普通 `def` 处理函数即可。会话接口要 `await` 仓储操作，用 `async def`。框架只替它自己调用的同步处理函数和同步依赖安排线程。若你在 `async def` 中直接调用同步辅助函数，Python 会在当前线程执行；需要保留异步处理函数时，可以按 3.9 的写法把那一段交给 `asyncio.to_thread`。它用的是 asyncio 自己的线程池，不占这 40 个名额，但也有上限：`min(32, CPU 核数 + 4)`，2 核的容器里只有 6 个，用完一样排队。取消同样停不掉线程里的函数。 [FastAPI 的异步执行细节](https://fastapi.tiangolo.com/async/#technical-details)
 
 ### 无端口也能测 HTTP，启动和关闭要显式触发
 
@@ -117,11 +242,11 @@ pnpm lesson start 3.10
 pnpm lesson test 3.10
 ```
 
-起始代码的 `/healthz` 已可用，创建会话还是 501，判题满足 0 条。`domain.py`、`cursor.py`、`session_repository.py` 和 `session_service.py` 已实现领域行为，按 [2.7 的分层](../../stage-2/2-7-layering-di/) 保留。你要写的是把这几层接进 FastAPI 的代码。
+起始代码的 `/healthz` 已可用，创建会话还是 501，判题满足 0 条。`domain.py`、`cursor.py`、`session_repository.py` 和 `session_service.py` 已实现领域行为，按 [2.7 的分层](../../stage-2/2-7-layering-di/) 保留。`app_logging.py` 是现成的日志配置，写法同 [3.7](../3-7-exceptions-logging/)：处理器只装在根日志器上，一条日志一行 JSON，`time`、`level`、`request_id`、`event`、`logger` 这几个字段也相同。只有异常的写法不一样：3.7 的 `error` 只记类型和位置，因为那里的异常消息可能带着用户输入；这里记的是服务自己的未知错误，`traceback` 里是带原文的完整调用栈，日志只能给内部看。`app.py` 底部已经调用了它。你要写的是把这几层接进 FastAPI 的代码。
 
 ### 第一步：把仓储接到应用和会话路由
 
-先改 `app.py`。替换顶部的导入和整个 `create_app`，保留文件底部供本机演示的 `app = create_app(...)`。原先的仓储在构造应用时直接创建，这里改成由调用方提供一个能获取和释放资源的异步上下文管理器。默认获取内存仓储，测试可以传其他实现。
+先改 `app.py`。替换顶部的导入和整个 `create_app`，保留文件底部的 `configure_logging(...)` 和供本机演示的 `app = create_app(...)`。原先的仓储在构造应用时直接创建，这里改成由调用方提供一个能获取和释放资源的异步上下文管理器。默认获取内存仓储，测试可以传其他实现。
 
 ```python file="../../../../lessons/stage-3/3-10-fastapi/examples/steps/step1/app.py" region="factory-imports"
 
@@ -167,7 +292,15 @@ pnpm lesson test 3.10
 
 ```
 
-用 `pnpm lesson demo 3.10 --mine` 看创建和查询的结果。这一步所有请求使用同一个临时身份，所以即便用不同密钥也能读到会话。判题应满足 **2/9** 条。
+标题的规则也在服务里，创建和改名都先经过它。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/session_service.py" region="title"
+
+```
+
+最后的 `title.encode()` 是 Python 才需要的一步。请求体 `{"title":"\ud800"}` 是合法的 JSON，解析出来却是半个字符（孤立的代理码点），编码不成 UTF-8。Node 的 `JSON.stringify` 会把它转义成文本，不报错；Python 写响应时会抛异常。不在入口拒绝，会话已经存下来，这个用户以后每次读列表都是 500。[4.3](../../stage-4/4-3-tool-calling/) 对模型给的工具参数也做同样的检查。
+
+用 `pnpm lesson demo 3.10 --mine` 看创建和查询的结果。这一步所有请求使用同一个临时身份，所以即便用不同密钥也能读到会话。判题应满足 **2/10** 条。
 
 ```text title="运行输出（节选）"
 创建 201
@@ -195,6 +328,8 @@ pnpm lesson test 3.10
 
 ```
 
+编号还放进了 `app_logging.py` 里的 `request_number`。它是 3.7 用过的 `ContextVar`，这次请求里任何一处写日志都会自动带上编号，`finally` 里再恢复。
+
 在 `web/deps.py` 中，用下一段替换 `get_owner` 和紧接着的 `Owner` 声明。路由接收的用户编号来自中间件验证过的密钥。
 
 ```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/deps.py" region="owner"
@@ -211,18 +346,22 @@ pnpm lesson test 3.10
 
 ```
 
-再运行 `pnpm lesson demo 3.10 --mine`。判题应满足 **5/9** 条。框架原生的 422 和 405 还保留着，下一步一起处理。
+再运行 `pnpm lesson demo 3.10 --mine`。判题应满足 **5/10** 条。框架原生的 422 和 405 还保留着，下一步一起处理。
 
 ```text title="运行输出（节选）"
 健康检查 200，缺密钥的坏 JSON 401
 自己查询 200，别人查询 404
 参数错误 422，请求编号 demo-request
 方法未注册 405
+客户端收到 500 Internal Server Error
+没有错误日志
 ```
+
+最后两行是第 4 幕：仓储抛出异常，客户端得到一句纯文本，日志里也没有带编号的记录。
 
 ### 第三步：统一错误响应，让阻塞读取去线程池
 
-在 `web/errors.py` 替换顶部的导入，保留 `ApiErrorCode` 到 `handle_api_error` 的已有定义。在文件末尾按顺序追加下面两个处理器代码块。
+在 `web/errors.py` 替换顶部的导入，保留 `ApiErrorCode` 到 `handle_api_error` 的已有定义。在文件末尾按顺序追加下面三个代码块。
 
 ```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/errors.py" region="errors-imports"
 
@@ -232,13 +371,26 @@ pnpm lesson test 3.10
 
 ```
 
-FastAPI 的请求校验错误带定位路径，例如 `("query", "limit")`。取出字段名，坏 JSON 和整个请求体的类型错误统一写 `body`。服务层主动抛出的 `ApiError` 仍按它携带的信息输出。请求方法未注册时，Starlette 会产生 405。本服务沿用 2.8 的对外契约，把它和不存在的路径统一映射为 404。
+FastAPI 的请求校验错误带定位路径，例如 `("query", "limit")`。取出字段名，坏 JSON 和整个请求体的类型错误统一写 `body`。所有出错的字段一次报完。本课的请求体只有一层，取第二段就够；请求体有嵌套时，照 3.6 的写法把来源之后的各段用点接起来。`input` 和 `msg` 不发给客户端：`input` 是用户填的原值，可能是误填的密码。服务层主动抛出的 `ApiError` 仍按它携带的信息输出。
+
+```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/errors.py" region="failures"
+
+```
+
+`HTTPException` 分四种情况：
+
+- 请求方法未注册时，Starlette 会产生 405。本服务沿用 2.8 的对外契约，把它和不存在的路径统一映射为 404。
+- 读取请求体失败时，FastAPI 会产生 400，按请求体不合法处理。
+- 其余 4xx 沿用原来的状态码和响应头，错误码查 `CODES`，和 2.8 登记的一致：429 是 `rate_limited`，前端看到它才知道可以稍后重试。2.8 没有登记的状态码（例如 403）用 `request_rejected`。`detail` 是写给调用方看的说明，放进 `message`。响应头不能丢，429 的 `Retry-After` 就在里面。
+- 5xx 的 `detail` 常常来自内部错误，只写进日志，对外换成固定的说明。503 的错误码是 `service_unavailable`，其余是 `internal_error`。
+
+处理器要注册在 Starlette 的 `HTTPException` 上。FastAPI 的同名类是它的子类，框架自己抛的 404、405 则是父类，注册在子类上接不到。自己的业务错误仍然抛 `ApiError`：`HTTPException(404)` 会被当成路径不存在，`HTTPException(400)` 会被当成 JSON 不合法。
 
 ```python file="../../../../lessons/stage-3/3-10-fastapi/solution/web/errors.py" region="internal"
 
 ```
 
-通用的 500 处理器由 Starlette 最外层的错误中间件调用。它生成的响应不会经过我们用 `add_middleware` 注册的发送包装器，所以要从请求状态取出编号并写回响应头。服务端把请求编号和原始异常的调用栈写入同一条错误日志，客户端得到固定的错误文案。 [FastAPI 的异常处理](https://fastapi.tiangolo.com/tutorial/handling-errors/)
+通用的 500 处理器由 Starlette 最外层的错误中间件调用。它生成的响应不会经过我们用 `add_middleware` 注册的发送包装器，所以要从请求状态取出编号并写回响应头。日志同理：这时 `request_number` 已经在中间件的 `finally` 里恢复，`log_failure` 要用 `extra` 显式传编号。原始异常和调用栈写入这条日志，客户端得到固定的错误文案。 [FastAPI 的异常处理](https://fastapi.tiangolo.com/tutorial/handling-errors/)
 
 更新 `app.py` 的导入和 `create_app`，改用 `register_errors` 一次注册所有处理器。保留文件底部的演示应用。
 
@@ -262,11 +414,13 @@ FastAPI 的请求校验错误带定位路径，例如 `("query", "limit")`。取
 
 ```
 
-判题应满足 **9/9** 条。再运行 `pnpm lesson demo 3.10 --mine`，下面这两行应与参考答案一致。
+判题应满足 **10/10** 条。再运行 `pnpm lesson demo 3.10 --mine`，下面这几行应与参考答案一致。
 
 ```text title="运行输出（节选）"
 参数错误 400，请求编号 demo-request
 方法未注册 404
+客户端收到 500 {"error":{"code":"internal_error","message":"服务内部错误"}}
+日志 request_failed，编号 demo-broken，异常 OSError('连接 db-1.internal:5432 失败')
 ```
 
 ## 常见错误
@@ -289,7 +443,11 @@ FastAPI 的请求校验错误带定位路径，例如 `("query", "limit")`。取
 
 ### 设备还没读完，健康检查也没响应
 
-用 `async def` 包住同步设备调用，阻塞仍发生在事件循环线程。设备路由改用 `def` 后，FastAPI 会交给线程池处理，健康检查可以并发返回。
+用 `async def` 包住同步设备调用，阻塞仍发生在事件循环线程。设备路由改用 `def` 后，FastAPI 会交给线程池处理，健康检查可以并发返回。设备一多又开始排队，是因为健康检查也写成了 `def`，和设备读取抢同一组 40 个名额。它不阻塞，用 `async def` 就不进线程池。
+
+### 抛了 HTTPException(429)，客户端却收到 500
+
+`HTTPException` 的处理器只认识 404、405 和 400，对其余状态码执行 `raise error`，异常落到兜底的 500 处理器里，状态码和 `Retry-After` 都丢了。其余 4xx 和 5xx 要沿用 `error.status_code` 和 `error.headers`。
 
 ## 自测题
 
@@ -347,6 +505,32 @@ FastAPI 的请求校验错误带定位路径，例如 `("query", "limit")`。取
 
 <Quiz
   type="single"
+  question="50 个 def 路由的请求都在等同一台慢设备，这时又来了一个只返回常量的 def 路由请求。会怎样？"
+  options={[
+    '立即返回，它不访问设备，不受影响',
+    '返回 503，线程池满了会拒绝新请求',
+    '排在后面，等前面的请求让出线程池名额',
+    '立即返回，线程池会按需要增加线程',
+  ]}
+  answer={3}
+  explanation="def 路由都要先拿到线程池名额才能执行，默认 40 个，用完就排队。它自己不阻塞，写成 async def 可以直接在事件循环里返回。"
+/>
+
+<Quiz
+  type="single"
+  question="依赖函数在 yield 后面执行 commit()，用的是默认的 scope。提交时数据库断开了，客户端看到什么？"
+  options={[
+    '处理函数返回的成功响应，它在提交之前就发出去了',
+    '500，框架发现收尾出错，把响应换掉了',
+    '连接一直不结束，直到数据库恢复',
+    '422，依赖出错按请求不合法处理',
+  ]}
+  answer={1}
+  explanation="默认 scope 在响应发完后才收尾，出错只能留在日志里。提交要写在处理函数或服务层里，成功之后再返回。"
+/>
+
+<Quiz
+  type="single"
   question="测试用 HTTPX 的 ASGITransport 直接调应用，访问需要仓储的路由时发现 app.state 没有仓储。第一步查哪里？"
   options={[
     '请求是否设置了 Connection: keep-alive',
@@ -373,17 +557,20 @@ FastAPI 的请求校验错误带定位路径，例如 `("query", "limit")`。取
 
 ## 练习
 
-在 `workspace/3.10` 按三步完成带鉴权的会话服务。判题检查以下 9 条要求。
+在 `workspace/3.10` 按三步完成带鉴权的会话服务。判题检查以下 10 条要求。
 
 - 应用在启动时打开注入的仓储，关闭时释放，各实例互不影响
 - 会话可创建、查询、改名和按游标翻页，响应只含公开字段
 - 受保护接口先校验 Bearer 密钥，失败返回 401 和认证响应头
 - 列表只含自己的会话，查询或修改他人会话返回相同的 404
 - 每个响应回传合法的请求编号或生成新编号
-- 请求体或查询参数不合法时返回 400 及错误字段
+- 请求体或查询参数不合法时返回 400 及错误字段，不回显提交的值
 - 路径不存在或请求方法未注册时返回统一的 404
 - 未预期的错误返回无内部细节的 500，并把请求编号和异常栈写入日志
+- 其他 HTTPException 沿用状态码和响应头，错误码同 2.8，5xx 的 detail 只进日志
 - 阻塞的同步读取不会挡住同时到达的健康检查
+
+判题用 429 和 503 检查错误码，它们分别是 `rate_limited` 和 `service_unavailable`。最后一条会先把线程池的名额占满，再请求 `/healthz`。日志怎么配置、多打几条、多加中间件都不影响结果。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 3.10" />
 
@@ -395,7 +582,13 @@ FastAPI 的请求校验错误带定位路径，例如 `("query", "limit")`。取
 
 ```bash
 cd workspace/3.10
-uv run --project ../../lessons/stage-3/3-10-fastapi uvicorn app:app --host 127.0.0.1 --port 8310
+uv run --project ../../lessons/stage-3/3-10-fastapi uvicorn app:app --host 127.0.0.1 --port 8310 --log-config uvicorn_log.json
+```
+
+`--log-config` 和 `uvicorn_log.json` 是 3.7 讲过的写法：Uvicorn 不装自己的处理器，日志交给 `app.py` 里配好的根日志器，访问日志不输出带查询参数的网址。终端里每一行都是 JSON：
+
+```text title="运行输出（节选，time 取决于运行的时刻）"
+{"time": "2026-12-22T12:50:08.827+00:00", "level": "INFO", "request_id": null, "event": "Application startup complete.", "logger": "uvicorn.error"}
 ```
 
 服务运行时，在另一个终端发请求。刚启动的内存仓储没有会话，这条请求返回 `{"sessions":[],"next_cursor":null}`。
@@ -404,15 +597,22 @@ uv run --project ../../lessons/stage-3/3-10-fastapi uvicorn app:app --host 127.0
 curl -H 'Authorization: Bearer demo' http://127.0.0.1:8310/api/sessions
 ```
 
+真实服务器上出现未预期的错误时，日志会有两条：一条是带编号的 `request_failed`，另一条是 Uvicorn 写的 `Exception in ASGI application`，没有编号。Starlette 发完 500 会把原异常继续抛给服务器，第二条由此而来。它是错误处理器自己出错时的最后一道记录，留着；查问题、做统计都用第一条。
+
+练习里的密钥直接写在 `app.py` 底部。正式的服务用 3.6 的 `BaseSettings` 在启动时读环境变量，密钥字段用 `SecretStr`，再传给 `create_app`。
+
 ## 小结
 
 - Uvicorn 把网络请求转成 ASGI 事件。Starlette 提供 HTTP 基础，FastAPI 根据声明完成参数校验、依赖注入和响应处理。
 - 中间件在路由前校验密钥，服务层再检查会话归属。响应模型负责筛选公开字段。
 - `lifespan` 管应用级资源。请求依赖缓存单次请求内的结果，带 `yield` 时也能管理请求级资源。
-- 带同步阻塞调用的处理函数用 `def` 交给线程池。能异步等待的仓储路由继续使用 `async def`。
+- `yield` 后面的代码默认在响应发完后执行，只放清理，不放提交。
+- 带同步阻塞调用的处理函数用 `def` 交给线程池，名额默认 40 个，用完就排队。能异步等待的仓储路由和健康检查使用 `async def`。
+- 框架自带的 422、`HTTPException` 要换成统一的错误体，状态码和响应头保留。异常原文只进日志。
 
 ## 延伸阅读
 
 - [FastAPI：依赖图与一次请求内的缓存](https://fastapi.tiangolo.com/tutorial/dependencies/sub-dependencies/)
 - [FastAPI：校验和过滤响应](https://fastapi.tiangolo.com/tutorial/response-model/)
+- [FastAPI：yield 依赖与 scope](https://fastapi.tiangolo.com/tutorial/dependencies/dependencies-with-yield/)
 - [Starlette：纯 ASGI 中间件与响应事件](https://starlette.dev/middleware/#pure-asgi-middleware)

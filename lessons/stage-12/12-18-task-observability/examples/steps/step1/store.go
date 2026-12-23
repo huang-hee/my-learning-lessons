@@ -54,9 +54,10 @@ type jobKey struct {
 }
 
 type entry struct {
-	plan   Plan
-	job    Job
-	events []Event
+	plan    Plan
+	job     Job
+	attempt int // 最近一次开始的尝试
+	events  []Event
 }
 
 type Store struct {

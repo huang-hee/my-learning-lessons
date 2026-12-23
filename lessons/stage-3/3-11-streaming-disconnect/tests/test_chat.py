@@ -1,15 +1,18 @@
 import asyncio
+import inspect
 import json
+import linecache
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
+from pathlib import Path
+from time import monotonic
 from types import ModuleType
 from urllib.request import parse_http_list
 
 import anyio
 import httpx
-import pytest
-from lesson_kit import MockLlm, assert_equal, await_within, explain
-from starlette.types import Message, Scope
+from lesson_kit import MockLlm, assert_equal, await_within, explain, target_dir
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from local_http import Frame, count_active, first_event, frames, serve, wait_inactive
 
@@ -23,11 +26,18 @@ LONG_TEXT = (
     "本段文字用于演示普通的流式回复，每次发送四个字符。"
 )
 ERROR = {"code": "upstream_error", "message": "模型响应失败"}
+# 正常只要几十毫秒。留足余量，机器很忙时也不误判；[[scenario:slow]] 全部生成完要十几秒，仍分得开
+LIMIT = 6
+# 比 LIMIT 长：用例自己写明了在等什么时，先由用例说明
+HTTP_TIMEOUT = 7
+FIRST_NOTE = "模型已经给出第一片，网关却一直没有发出去。拿到一片就要发一片"
+# 起始代码 upstream.py 里定义的异常
+MODEL_ERROR = "ModelStreamError"
 
 
 def bounded[Result](run: Callable[[], Awaitable[Result]]) -> Result:
     async def check() -> Result:
-        return await await_within(run(), seconds=8, note="本地流式接口需要在限定时间内完成")
+        return await await_within(run(), seconds=40, note="本地流式接口需要在限定时间内完成")
 
     return asyncio.run(check())
 
@@ -43,6 +53,8 @@ async def live(
     app = gateway.create_app(
         base_url, stopping=stopping, heartbeat_seconds=0.06, model_transport=transport
     )
+    watched = Watched()
+    app.add_middleware(Watcher, watched=watched)
     server = gateway.ChatServer(app, stopping)
 
     def stop() -> None:
@@ -50,9 +62,81 @@ async def live(
 
     async with (
         serve(server) as url,
-        httpx.AsyncClient(base_url=url, trust_env=False, timeout=2) as client,
+        httpx.AsyncClient(base_url=url, trust_env=False, timeout=HTTP_TIMEOUT) as client,
     ):
-        yield client, stop
+        try:
+            yield client, stop
+        except Exception as error:
+            # 被测代码自己抛了异常时，说明里指到它的文件和行号。
+            # 上游失败没被接住也会走到这里，那种情况用例自己的说明更清楚
+            for crash in watched.crashes:
+                if not isinstance(crash, httpx.HTTPError) and type(crash).__name__ != MODEL_ERROR:
+                    raise crash from None
+            if isinstance(error, httpx.TimeoutException):
+                raise AssertionError(timeout_text(watched)) from None
+            raise
+
+
+class Watched:
+    """被测应用在服务器里的情况，客户端看不到这些。"""
+
+    def __init__(self) -> None:
+        # 没有处理的异常。真实服务器只会给客户端一个 500 或者断开连接
+        self.crashes: list[Exception] = []
+        # 还没有发出响应头的请求
+        self.silent: list[Awaitable[None]] = []
+
+
+class Watcher:
+    def __init__(self, app: ASGIApp, watched: Watched) -> None:
+        self.app = app
+        self.watched = watched
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def tracked(message: Message) -> None:
+            if message["type"] == "http.response.start" and handling in self.watched.silent:
+                self.watched.silent.remove(handling)
+            await send(message)
+
+        handling = self.app(scope, receive, tracked)
+        if scope["type"] == "http":
+            self.watched.silent.append(handling)
+        try:
+            await handling
+        except Exception as error:
+            self.watched.crashes.append(error)
+            raise
+
+
+def timeout_text(watched: Watched) -> str:
+    if not watched.silent:
+        return explain(
+            f"响应头已经发出，之后 {HTTP_TIMEOUT} 秒没有收到新的正文",
+            expected="有新的分片就发出去，空闲时发心跳",
+            actual="一直没有数据",
+        )
+    where = learner_line(watched.silent[-1])
+    return explain(
+        f"{HTTP_TIMEOUT} 秒内没有收到响应头。流式响应要先把响应头发出去，再边读模型边往下发；"
+        "先把模型读完再返回响应，客户端就一直等着" + (f"\n位置：{where}" if where else ""),
+        expected="模型握手成功后，马上返回流式响应",
+        actual="处理函数还没有返回响应",
+    )
+
+
+def learner_line(waiting: object) -> str:
+    """沿着 await 一层层往里找，返回最里面一处落在学习者代码里的位置。"""
+    found = ""
+    target = target_dir().resolve()
+    while inspect.iscoroutine(waiting):
+        frame = waiting.cr_frame
+        if frame is not None:
+            path = Path(frame.f_code.co_filename).resolve()
+            if path.is_relative_to(target):
+                code = linecache.getline(str(path), frame.f_lineno).strip()
+                found = f"{path.relative_to(target)} 第 {frame.f_lineno} 行：{code}"
+        waiting = waiting.cr_await
+    return found
 
 
 def test_headers(gateway: ModuleType, model: MockLlm) -> None:
@@ -74,7 +158,7 @@ def test_headers(gateway: ModuleType, model: MockLlm) -> None:
             )
             cache_control = headers.get("cache-control", "")
             if "no-cache" not in {token.lower() for token in parse_http_list(cache_control)}:
-                pytest.fail(
+                raise AssertionError(
                     explain(
                         "缓存指令应要求复用前先验证",
                         expected="Cache-Control 包含 no-cache",
@@ -98,10 +182,11 @@ def test_first_delta(gateway: ModuleType, model: MockLlm) -> None:
         async with (
             live(gateway, base_url=model.base_url) as (client, _),
             client.stream("POST", CHAT, json={"question": marker}) as response,
+            aclosing(frames(response)) as messages,
         ):
             first = await await_within(
-                first_event(response, "delta"),
-                seconds=1.8,
+                first_event(messages, "delta"),
+                seconds=LIMIT,
                 note="等待第一片 delta，勿等待模型全部生成",
             )
             assert_equal(
@@ -124,8 +209,11 @@ def test_disconnect(gateway: ModuleType, model: MockLlm) -> None:
     async def check() -> None:
         marker = "实际断开 [[scenario:slow]]"
         async with live(gateway, base_url=model.base_url) as (client, _):
-            async with client.stream("POST", CHAT, json={"question": marker}) as response:
-                first = await first_event(response, "delta")
+            async with (
+                client.stream("POST", CHAT, json={"question": marker}) as response,
+                aclosing(frames(response)) as messages,
+            ):
+                first = await first_event(messages, "delta")
                 assert_equal(
                     "先读到一片，确保断开时流还在运行",
                     expected=Frame("delta", {"text": FIRST_SLOW}),
@@ -138,16 +226,24 @@ def test_disconnect(gateway: ModuleType, model: MockLlm) -> None:
                 )
             await await_within(
                 wait_inactive(client, model.url, marker),
-                seconds=1.6,
+                seconds=LIMIT,
                 note="客户端已断开，等待对应模型请求关闭",
             )
 
-        async with fake_disconnect(gateway) as (body, sent):
-            error_sent = any(b"event: error" in message.get("body", b"") for message in sent)
+        body = WaitingBody()
+        async with direct_call(gateway, body) as call:
+            await await_within(body.waiting.wait(), seconds=LIMIT, note="等待网关向模型要第二片")
+            call.disconnect.set()
+            await await_within(call.task, seconds=LIMIT, note="模拟断开后 HTTP 处理应立即结束")
             assert_equal(
-                "模型读操作收到取消，断开连接上不应再发 error 事件",
-                expected=(True, False),
-                actual=(body.cancelled, error_sent),
+                "客户端断开时，正在等待的模型读取应收到取消",
+                expected="读取已取消",
+                actual="读取已取消" if body.cancelled else "读取没有取消",
+            )
+            assert_equal(
+                "断开不是模型出错，不应再发 error 事件",
+                expected=["delta"],
+                actual=[event for event in await call.events() if event != "comment"],
             )
 
     bounded(check)
@@ -209,13 +305,13 @@ async def check_stream_error(response: httpx.Response, *, after_delta: bool) -> 
     try:
         events = [frame async for frame in frames(response) if frame.event != "comment"]
     except httpx.RemoteProtocolError:
-        pytest.fail(
+        raise AssertionError(
             explain(
                 f"下游已发送 200 且{stage}。捕获模型读取错误，再结束 SSE 响应",
                 expected="发一条 error 后读到 HTTP 正文结尾",
                 actual="下游连接也被异常中断",
             )
-        )
+        ) from None
     assert_equal(
         f"发生错误前{stage}，应保留此前已发送的所有 delta",
         expected=after_delta,
@@ -274,7 +370,7 @@ async def next_content(messages: AsyncIterator[Frame]) -> Frame | None:
 
 async def expect_ping(messages: AsyncIterator[Frame], stage: str) -> None:
     note = f"{stage}，模型暂时没有正文时应发心跳"
-    frame = await await_within(anext(messages, None), seconds=1.2, note=note)
+    frame = await await_within(anext(messages, None), seconds=LIMIT, note=note)
     assert_equal(note, expected=Frame("comment", "ping"), actual=frame)
 
 
@@ -317,13 +413,13 @@ def test_heartbeat(gateway: ModuleType) -> None:
                 release_second.set()
                 tail = [frame async for frame in messages if frame.event != "comment"]
             except httpx.RemoteProtocolError:
-                pytest.fail(
+                raise AssertionError(
                     explain(
                         "下游已发送响应头，心跳超时后应继续等待同一个模型读任务",
                         expected="空闲时发心跳，之后继续发剩下的分片",
                         actual="HTTP 正文在读完之前中断",
                     )
-                )
+                ) from None
             assert_equal(
                 "两片之间的心跳后应保留第二片，流结束时发送 done",
                 expected=[Frame("delta", {"text": second}), Frame("done", {})],
@@ -331,6 +427,81 @@ def test_heartbeat(gateway: ModuleType) -> None:
             )
 
     bounded(check)
+
+
+class FastModel(httpx.AsyncByteStream):
+    """不停地给出分片，一共 PIECES 片。taken 是已经被取走的片数。"""
+
+    PIECES = 2048
+    TEXT = "x" * 4000
+
+    def __init__(self) -> None:
+        self.taken = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        packet = model_packet(self.TEXT) + b"\n\n"
+        for _ in range(self.PIECES):
+            self.taken += 1
+            yield packet
+            await asyncio.sleep(0)
+        yield b"data: [DONE]\n\n"
+
+
+# 正确的写法取走 1 片到十几片，带队列时再加上队列的长度
+MAX_TAKEN = 512
+
+
+async def settled(model: FastModel) -> None:
+    """等上游不再被取走新的分片。
+
+    网关和这个用例在同一个事件循环里：循环空转几千圈、又过了一小段时间都没有新增，才算停住。
+    机器忙只会让这里多等一会儿，不会让正确的写法被取走更多。
+    """
+    before, turns, since = -1, 0, monotonic()
+    while turns < 3000 or monotonic() - since < 0.3:
+        await asyncio.sleep(0)
+        turns += 1
+        if model.taken != before:
+            before, turns, since = model.taken, 0, monotonic()
+
+
+def test_backpressure(gateway: ModuleType) -> None:
+    """客户端不读时上游也停止读取，恢复读取后一片不少"""
+
+    async def check() -> None:
+        model = FastModel()
+        # 发送停在第一片上，等于客户端不读、缓冲区又满了。不经过套接字，结果与系统缓冲区的大小无关
+        async with direct_call(gateway, model, hold_at=b"xxxx") as call:
+            await call.wait_held()
+            await await_within(settled(model), seconds=30, note="发送停住以后，等上游也停住")
+            if model.taken > MAX_TAKEN:
+                raise AssertionError(
+                    explain(
+                        "第一片还没有发完，网关却一直在从上游读，读到的都堆在内存里",
+                        expected=f"停住时最多取走 {MAX_TAKEN} 片（上游一共 {model.PIECES} 片）",
+                        actual=f"取走了 {model.taken} 片",
+                    )
+                )
+            call.resume.set()
+            await await_within(call.task, seconds=30, note="恢复发送后，等响应结束")
+            received = [
+                frame async for frame in frames(call.response()) if frame.event != "comment"
+            ]
+            assert_equal(
+                "恢复发送后，应收到全部文字和一条 done",
+                expected=(model.PIECES * len(model.TEXT), [Frame("done", {})]),
+                actual=(text_length(*received), received[-1:]),
+            )
+
+    bounded(check)
+
+
+def text_length(*received: Frame | None) -> int:
+    return sum(
+        len(str(frame.data["text"]))
+        for frame in received
+        if frame and frame.event == "delta" and isinstance(frame.data, dict)
+    )
 
 
 def test_concurrent(gateway: ModuleType, model: MockLlm) -> None:
@@ -341,11 +512,12 @@ def test_concurrent(gateway: ModuleType, model: MockLlm) -> None:
             async with (
                 client.stream("POST", CHAT, json={"question": "慢连接 [[scenario:slow]]"}) as slow,
                 client.stream("POST", CHAT, json={"question": "快连接 [[scenario:text]]"}) as fast,
+                aclosing(frames(slow)) as slow_messages,
             ):
                 assert_equal(
                     "慢流先开始发文本",
                     expected=Frame("delta", {"text": FIRST_SLOW}),
-                    actual=await first_event(slow, "delta"),
+                    actual=await first_event(slow_messages, "delta"),
                 )
                 assert_equal(
                     "断开慢连接前，快连接也有正在生成的模型请求",
@@ -388,7 +560,10 @@ def test_shutdown(gateway: ModuleType, model: MockLlm) -> None:
                 return received
 
             received = await await_within(
-                remaining(), seconds=1.6, note="模型不吐字时，停机也必须结束在途流"
+                remaining(),
+                # 比 ChatServer 的 timeout_graceful_shutdown（5 秒）短，否则分不清是谁结束了流
+                seconds=4,
+                note="模型不吐字时，停机也必须结束在途流",
             )
             assert_equal(
                 "启动停机流程后，在途连接应收到终止事件并读到 EOF",
@@ -397,7 +572,7 @@ def test_shutdown(gateway: ModuleType, model: MockLlm) -> None:
             )
             await await_within(
                 wait_inactive(client, model.url, marker),
-                seconds=1.6,
+                seconds=LIMIT,
                 note="收到停机事件后，等待对应模型请求关闭",
             )
 
@@ -424,62 +599,142 @@ class WaitingBody(httpx.AsyncByteStream):
         self.closed = True
 
 
+class DirectCall:
+    """不经过服务器和套接字，直接用 ASGI 消息调用应用。发送停在哪、什么时候断开，由用例决定。"""
+
+    def __init__(self, hold_at: bytes | None) -> None:
+        self.hold_at = hold_at
+        self.sent: list[Message] = []
+        self.held = asyncio.Event()
+        self.resume = asyncio.Event()
+        self.disconnect = asyncio.Event()
+        self.asked = False
+        self.scope: Scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": CHAT,
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"",
+            "root_path": "",
+        }
+        self.task: asyncio.Task[None]
+        # 取消它，等于响应外面的中间件到了总时限
+        self.outer = anyio.CancelScope()
+
+    async def receive(self) -> Message:
+        if not self.asked:
+            self.asked = True
+            return {"type": "http.request", "body": b'{"question":"direct"}', "more_body": False}
+        await self.disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(self, message: Message) -> None:
+        self.sent.append(message)
+        if self.hold_at is not None and self.hold_at in message.get("body", b""):
+            self.held.set()
+            await self.resume.wait()
+
+    async def run(self, app: ASGIApp) -> None:
+        with self.outer:
+            await app(self.scope, self.receive, self.send)
+
+    async def wait_held(self) -> None:
+        held = asyncio.create_task(self.held.wait())
+        await await_within(
+            asyncio.wait({held, self.task}, return_when=asyncio.FIRST_COMPLETED),
+            seconds=LIMIT,
+            note=FIRST_NOTE,
+        )
+        held.cancel()
+        if self.task.done():
+            self.task.result()
+        if not self.held.is_set():
+            raise AssertionError(
+                explain(FIRST_NOTE, expected="发出文本", actual="没有文本就结束了")
+            )
+
+    def response(self) -> httpx.Response:
+        start = next(m for m in self.sent if m["type"] == "http.response.start")
+        body = b"".join(m.get("body", b"") for m in self.sent)
+        return httpx.Response(start["status"], headers=start["headers"], content=body)
+
+    async def events(self) -> list[str]:
+        return [frame.event async for frame in frames(self.response())]
+
+    def ended(self) -> bool:
+        return any(
+            m["type"] == "http.response.body" and not m.get("more_body", False) for m in self.sent
+        )
+
+
 @asynccontextmanager
-async def fake_disconnect(
-    gateway: ModuleType,
-    *,
-    while_sending: bool = False,
-) -> AsyncIterator[tuple[WaitingBody, list[Message]]]:
-    body = WaitingBody()
-    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=body))
+async def direct_call(
+    gateway: ModuleType, model: httpx.AsyncByteStream, *, hold_at: bytes | None = None
+) -> AsyncIterator[DirectCall]:
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=model))
     app = gateway.create_app(
         "http://model.invalid/v1", stopping=asyncio.Event(), model_transport=transport
     )
-    protocol: Scope = {
-        "type": "http",
-        "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1",
-        "method": "POST",
-        "scheme": "http",
-        "path": CHAT,
-        "headers": [(b"content-type", b"application/json")],
-        "query_string": b"",
-        "root_path": "",
-    }
-    sent: list[Message] = []
-    sending = asyncio.Event()
-    requested = False
-
-    async def receive() -> Message:
-        nonlocal requested
-        if not requested:
-            requested = True
-            return {"type": "http.request", "body": b'{"question":"cancel"}', "more_body": False}
-        await (sending if while_sending else body.waiting).wait()
-        return {"type": "http.disconnect"}
-
-    async def send(message: Message) -> None:
-        sent.append(message)
-        if while_sending and b"one" in message.get("body", b""):
-            sending.set()
-            await anyio.sleep_forever()
-
+    call = DirectCall(hold_at)
     async with app.router.lifespan_context(app):
-        await await_within(
-            app(protocol, receive, send), seconds=1, note="模拟断开后 HTTP 处理应立即结束"
-        )
-        yield body, sent
+        call.task = asyncio.create_task(call.run(app))
+        try:
+            yield call
+        finally:
+            call.resume.set()
+            call.task.cancel()
+            await asyncio.wait({call.task}, timeout=LIMIT)
+
+
+async def expect_closed(body: WaitingBody, when: str) -> None:
+    deadline = monotonic() + 1
+    while not body.closed and monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert_equal(
+        f"{when}，响应退出时仍要把上游关掉",
+        expected="上游已关闭",
+        actual="上游已关闭" if body.closed else "上游没有关闭",
+    )
 
 
 def test_cleanup_waits(gateway: ModuleType) -> None:
-    """客户端在发送期间断开时异步清理仍能完成"""
+    """响应中途被取消时异步清理仍能完成，正文也不当成正常结束"""
 
     async def check() -> None:
-        async with fake_disconnect(gateway, while_sending=True) as (body, _):
-            assert_equal(
-                "发送分片时生成器停在 yield，响应退出后仍要等上游关闭",
-                expected=True,
-                actual=body.closed,
+        for when in ("发送途中客户端断开", "发送途中外层的总时限到了"):
+            body = WaitingBody()
+            async with direct_call(gateway, body, hold_at=b"one") as call:
+                await call.wait_held()
+                if when == "发送途中客户端断开":
+                    call.disconnect.set()
+                else:
+                    call.outer.cancel()
+                await await_within(
+                    asyncio.wait({call.task}), seconds=LIMIT, note=f"{when}，响应应立即结束"
+                )
+                await expect_closed(body, when)
+
+        body = WaitingBody()
+        when = "等模型时，外面用 task.cancel() 取消了响应"
+        async with direct_call(gateway, body) as call:
+            await await_within(body.waiting.wait(), seconds=LIMIT, note="等待网关向模型要第二片")
+            call.task.cancel()
+            await await_within(
+                asyncio.wait({call.task}), seconds=LIMIT, note=f"{when}，响应应立即结束"
             )
+            await expect_closed(body, when)
+            events = [event for event in await call.events() if event not in ("comment", "delta")]
+            if call.ended() or events:
+                raise AssertionError(
+                    explain(
+                        f"{when}，回答只发了一半，不能让客户端以为已经发完。"
+                        "接住 CancelledError 以后没有再抛出，就会这样",
+                        expected="不再发事件，也不发正文的结束标记",
+                        actual=f"发了 {events[0]} 事件" if events else "正文被当成正常结束",
+                    )
+                )
 
     bounded(check)

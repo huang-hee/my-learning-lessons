@@ -32,7 +32,9 @@ impl Problem {
         Self::new("not_found", "找不到该资源")
     }
 
+    /// 后台任务和事件流里没有响应可以带上这句话，所以同时写到标准错误。
     pub fn unfinished(message: &str) -> Self {
+        eprintln!("还没实现：{message}");
         Self::new("not_implemented", message)
     }
 
@@ -143,6 +145,15 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Note {
+    pub id: String,
+    pub run_id: String,
+    pub title: String,
+    pub content: String,
+    pub created_at: String,
 }
 
 pub fn id(prefix: &str) -> String {

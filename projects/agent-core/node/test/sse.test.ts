@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readSseData } from '../src/llm/sse.ts';
+import { EventTooLargeError, readSseData } from '../src/llm/sse.ts';
 
 function streamOf(parts: (string | Uint8Array)[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
@@ -19,6 +19,13 @@ async function collect(stream: ReadableStream<Uint8Array>): Promise<string[]> {
 }
 
 describe('读取 SSE 的 data', () => {
+  it.each([
+    ['一直没有换行', [`data: ${'x'.repeat(700_000)}`, 'x'.repeat(700_000)]],
+    ['很多行 data，没有空行', Array.from({ length: 12 }, () => `data: ${'x'.repeat(100_000)}\n`)],
+  ])('单个事件超过 1 MiB 时报错，不会无限占用内存（%s）', async (_name, parts) => {
+    await expect(collect(streamOf(parts))).rejects.toThrow(EventTooLargeError);
+  });
+
   it('分片切在任意位置也能拼出完整的消息', async () => {
     expect(await collect(streamOf(['da', 'ta: {"a"', ':1}\n', '\ndata: [DONE]\n\n']))).toEqual([
       '{"a":1}',

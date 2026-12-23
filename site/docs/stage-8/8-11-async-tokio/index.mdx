@@ -3,16 +3,17 @@ lesson: '8.11'
 language: rust
 goals:
   - 说清调用 async 函数、轮询 Future 和启动任务各发生在什么时候
-  - 写出能同时等待多份 HTTP 响应的抓取批次
-  - 写出用 select! 等待任务结果或停止信号的循环
-  - 判断停止等待和取消任务分别会释放哪些资源
+  - 看懂 `tokio::spawn` 报的 `E0597`、`E0521` 和「cannot be sent between threads safely」，知道怎么改
+  - 写出同时进行数量有上限、随时能停下来的抓取批次
+  - 判断一段代码会不会卡住运行时，知道什么时候交给 `spawn_blocking`
+  - 说清一次等待被取消时，哪些东西会释放，哪些数据可能丢
 prerequisites:
   - '8.10'
 ---
 
 ## 为什么需要
 
-核对一条差旅答复时，需要一起查差旅库和财务库。两个库都可以有名为 `expense-policy` 的文档，差旅库第 1 版每晚 500 元，第 2 版每晚 650 元。调用方传入包含库、文档、版本的完整地址。抓取器应把每份结果跟地址配好。用户点停止时，还在等响应的请求也要停下来。
+核对一条差旅答复时，需要一起查差旅库和财务库。两个库都可以有名为 `expense-policy` 的文档，差旅库第 1 版每晚 500 元，第 2 版每晚 650 元。调用方传入包含库、文档、版本的完整地址，抓取器把每份结果跟地址配好。用户点停止时，还在等响应的请求也要停下来。地址一多，还不能把对方的服务压垮。
 
 在仓库根目录运行以下命令。
 
@@ -29,26 +30,85 @@ pnpm lesson demo 8.11
 服务端已收到请求，暂不回复
 批次结果 Err(Cancelled)
 服务端观察到客户端断开
+第 4 幕 · 6 个地址，最多同时抓 2 个
+服务端回复 6 份，同时在途最多 2 份
+收到 6 份结果
 ```
 
-第 2 幕的服务端会扣住第一份响应，直到收到两份请求。如果每次都等上一次抓完才开始下一次，客户端和服务端会互相等。第 3 幕由「服务端收到请求」触发停止，服务端随后读到连接结束。这两个实验看的是事件的先后，超时只负责在写错时结束等待。
+第 2 幕的服务端扣住第一份响应，直到收到两份请求。如果每次都等上一次抓完才开始下一次，两边会互相等。第 3 幕由「服务端收到请求」触发停止，服务端随后读到连接结束。第 4 幕里服务端数着同时在途的请求，始终不超过 2 份。
 
-<Note>
-  实验用合成制度和本机 HTTP 端口。首次安装锁定依赖可能需要访问 Cargo 的软件包仓库。抓取的是一小组已知地址，本课给每个输入启动一件任务。第 8.14 节会把类似的异步等待用在 Rust HTTP 服务上。
-</Note>
+8.10 的结论是线程适合算，异步适合等。这节课讲「等」的一半：几条线程怎样同时等几千个请求。后面的 [8.14](/stage-8/8-14-axum/) 用同样的写法做 HTTP 服务，[8.15](/stage-8/8-15-serde-database/) 会用到这里的 `spawn_blocking`。
 
 ## 原理
 
-### 调用 async 函数只创建 Future
-
-先在仓库根目录运行一段独立示例。它用一次性通道让主任务确定后台函数体已执行。
+本节示例在同一个目录下运行：
 
 ```bash
-cd lessons/stage-8/8-11-async-tokio/solution
-cargo run --locked --quiet --example future
+cd lessons/stage-8/8-11-async-tokio/examples
 ```
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/solution/examples/future.rs" lines="1-23"
+### 先读一遍 Cargo.toml
+
+JS 的事件循环在引擎里，Python 的在标准库里。Rust 的标准库只规定了 Future 长什么样，负责运行它的**运行时**要自己选一个包，最常用的是 Tokio。所以这节课一上来就有依赖：
+
+```toml title="Cargo.toml" file="../../../../lessons/stage-8/8-11-async-tokio/starter/Cargo.toml" lines="6-8"
+```
+
+等号、`default-features` 和特性是什么意思，[8.9](/stage-8/8-9-modules-crates-workspaces/) 讲过。文件末尾的 `[dev-dependencies]` 只在测试时生效：判题要停住 Tokio 的时钟，多开了一个 `test-util`，写代码用不到。Tokio 默认什么都不开，这里开了六个：
+
+| 特性 | 这节课用它的 |
+| --- | --- |
+| `rt` | 运行时、`tokio::spawn`、`JoinSet`、`spawn_blocking` |
+| `macros` | `#[tokio::main]`、`select!`、`join!` |
+| `net` | `TcpListener`，示例的本机服务 |
+| `io-util` | 读写 socket 的 `read_line`、`write_all` |
+| `sync` | `oneshot`、`mpsc`、`Semaphore` |
+| `time` | `sleep`、`timeout` |
+
+少一个会怎样？下面这个包只开了 `rt`：
+
+```bash
+cd missing-macros
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/missing-macros/src/main.rs" lines="1-4"
+```
+
+```bash
+cargo check -q
+```
+
+```text title="运行输出（节选）"
+error[E0433]: cannot find `main` in `tokio`
+ --> src/main.rs:1:10
+  |
+1 | #[tokio::main(flavor = "current_thread")]
+  |          ^^^^ could not find `main` in `tokio`
+
+error[E0752]: `main` function is not allowed to be `async`
+ --> src/main.rs:2:1
+  |
+2 | async fn main() {
+  | ^^^^^^^^^^^^^^^ `main` function is not allowed to be `async`
+```
+
+第二条错误是第一条带出来的。`#[tokio::main]` 会把 `async fn main` 改写成普通的 `main`，在里面建好运行时。宏没找到，就没人改写，编译器看到的还是一个 `async` 的 `main`。**同时有几条错误时，先看第一条。**
+
+另一个常见的缺口：不写 `flavor` 的 `#[tokio::main]` 要用多线程运行时，得再开 `rt-multi-thread`。示例目录开了它，练习没开，所以练习都写着 `flavor = "current_thread"`。
+
+### 调用 async 函数只创建 Future
+
+回到示例目录：
+
+```bash
+cd ..
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/lazy.rs" lines="1-23"
+```
+
+```bash
+cargo run -q --bin lazy
 ```
 
 ```text title="运行输出"
@@ -60,43 +120,575 @@ cargo run --locked --quiet --example future
 拿到 后台任务
 ```
 
-JS 的 `async function` 在调用时就执行函数体，直到遇到需要暂停的 `await` 或直接返回。Rust 的 `async fn` 在调用时返回一个 Future。Future 保存计算需要的状态，函数体要等到有人驱动这个 Future 才开始执行。只写 `let future = label("直接等待")`，函数体里的打印还没发生。
+调用 `label("直接等待")` 时，函数体里的打印没有发生。它只返回一个 **Future**：一个装着「这件事怎么做、做到哪了」的值。有人去推动它，函数体才开始执行。
 
-驱动 Future 的核心是 `poll`（轮询）。它尝试把计算往前推进。能取到结果时返回 `Ready(值)`。需要等网络时返回 `Pending`，并安排在可以继续时用唤醒器（Waker）通知任务。Tokio 收到通知后，有机会再轮询任务。日常使用 `.await` 让这一过程发生，普通调用不用自己写 `poll`。立即有结果的 `.await` 可以直接继续。[Rust 的 Future 文档](https://doc.rust-lang.org/std/future/trait.Future.html#runtime-characteristics)
+例子里还有两样后面一直会用。`async move { … }` 是一段没有名字的 `async fn`，写出来得到的同样是 Future，`move` 把用到的变量搬进去，和闭包的一样。`oneshot::channel()` 是只能发一次消息的通道，这里用来通知「函数体执行到这儿了」。
+
+**这是从 JS 过来最容易错的一点。** JS 的 `async function` 一调用就执行，一直跑到第一个要等的 `await`，Promise 创建出来时事情已经在做了。Rust 里不 `await`，也不交给运行时，就什么都不会发生：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/forgot_await.rs" lines="1-9"
+```
+
+```bash
+cargo run -q --bin forgot_await
+```
+
+```text title="运行输出"
+warning: unused implementer of `Future` that must be used
+ --> src/bin/forgot_await.rs:7:5
+  |
+7 |     save("expense-policy v2");
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: futures do nothing unless you `.await` or poll them
+  = note: `#[warn(unused_must_use)]` (part of `#[warn(unused)]`) on by default
+
+程序结束
+```
+
+「已保存」没有出现。编译器给的是警告，不是错误，程序照样跑完，所以别忽略这一条。
+
+| | 调用后 | 谁来运行 | 不等它会怎样 |
+| --- | --- | --- | --- |
+| JS 的 Promise | 立即执行 | 引擎自带 | 继续执行到完 |
+| Python 的协程（3.9） | 不执行 | `asyncio.run` | 不执行，有警告 |
+| Rust 的 Future | 不执行 | 自己选的运行时 | 不执行，有警告 |
+
+由此还有一个写法上的陷阱。`let a = fetch(1); let b = fetch(2); a.await; b.await;` 在 JS 里是两份同时进行，在 Rust 里是做完第一份才开始第二份。要同时进行，用后面讲的 `join!` 或 `spawn`。
+
+### 运行时用 poll 推动 Future
+
+「推动」就是调用一个方法，叫 `poll`。它尽量往前做，然后二选一：做完了返回 `Ready(结果)`，还要等就返回 `Pending`。写一个第一次说没好、第二次才给结果的 Future：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/poll_by_hand.rs" lines="4-21"
+```
+
+`async fn` 里照常 `await` 它。`main` 不用任何运行时，自己来 `poll`：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/poll_by_hand.rs" lines="23-28"
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/poll_by_hand.rs" lines="30-44"
+```
+
+```bash
+cargo run -q --bin poll_by_hand
+```
+
+```text title="运行输出"
+Future 已创建，函数体还没执行
+第 1 轮
+  开始执行 answer
+  第 1 次 poll
+  得到 Pending
+第 2 轮
+  第 2 次 poll
+  answer 从 await 处继续
+  得到 Ready：差旅 v2：每晚 650 元
+```
+
+第 2 轮没有再打印「开始执行 answer」，而是接着 `await` 往下走。编译器把 `async fn` 变成了一个状态机：每个 `await` 是一个停靠点，跨过它还要用的局部变量，存成这个值的字段。没有另外的调用栈，所以一个在等的任务只占这几个字段的内存，而一条线程要占一整份栈。
+
+上面的 `main` 不停地 `poll`，没好也接着问，白白占着 CPU。真正的运行时靠 `context` 里的 **Waker**：Future 返回 `Pending` 之前把它存好，等有了进展就调用 `wake`，运行时这才再来 `poll`。
+
+<Figure
+  name="stage-8/8-11-async-tokio/poll-roundtrip"
+  caption="图 1　等一份响应时，poll、Pending 和唤醒的往返"
+  alt="时序图，三个参与者是 Tokio 运行时、抓取任务和 socket。运行时 poll 抓取任务，任务读 socket 并登记 Waker，还没有数据，任务返回 Pending。这时线程空出来去做别的任务。数据到了，socket 一侧调用 wake，运行时再次 poll，任务从 await 处继续，读到响应内容，返回 Ready。"
+/>
+
+忘了安排唤醒，会怎样？`Countdown` 用一个开关控制要不要 `wake_by_ref`：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/never_wakes.rs" lines="11-25"
+```
+
+```bash
+cargo run -q --bin never_wakes
+```
+
+```text title="运行输出"
+返回 Pending 前安排唤醒：true
+  poll，还差 1 次
+  poll，还差 0 次
+  完成
+返回 Pending 前安排唤醒：false
+  poll，还差 1 次
+  等了 200 毫秒，没有人再来 poll
+```
+
+第二次没有报错，没有占用 CPU，也永远不会完成。你平时只写 `.await`，`socket`、`sleep`、通道都替你登记好了，不会碰到。自己实现 `Future`，或者把回调式的库包成 `Future` 时，先检查这一点。
+
+`poll` 的签名里还有个 `Pin<&mut Self>`。状态机可能把一个局部变量和指向它的引用存在一起，[8.3](/stage-8/8-3-lifetimes/) 说过这种值一搬动，引用就指向旧地址。`Pin` 表示「从现在起不再搬动它」。日常用法只有两条：
+
+- 直接 `.await`，或者交给 `spawn`，不用管 `Pin`。
+- 要反复借用同一个还没做完的 Future，先用 `pin!(future)` 固定在当前函数里，再传 `&mut future`；要放进结构体或返回出去，用 `Box::pin(future)`。
 
 ### 任务让多份请求都进入等待
 
-上面的 `tokio::spawn` 把 Future 交给 Tokio 调度，返回一个任务句柄。句柄的 `.await` 负责等待任务结果。示例靠 `seen.await` 先确认后台确实已经运行，所以即使还没等待句柄，后台也能打出日志。
+`tokio::spawn` 把 Future 交给运行时，成为一个**任务**，返回句柄。从此运行时会主动 `poll` 它，不用等你 `await` 句柄。前面 `lazy` 的输出里，「进入函数体：后台任务」就出现在 `task.await` 之前。Python 的 `create_task` 和它相当。JS 里创建一个 Promise 也接近，区别是 Promise 的函数体当场就开始，新任务要等有线程空出来：单线程运行时里，就是等当前任务停在某个 `await` 上。
 
-本课的演示使用 `#[tokio::main(flavor = "current_thread")]`，在当前线程上运行 Tokio。第一份请求等 socket 时让出控制权，Tokio 就能去推进另一份请求。这个现象和 Node 在同一 JS 线程上等待多份 HTTP 请求相似。线程数和能同时等待的 I/O 数是两件事。若在这个 Tokio 线程上直接调用 `std::thread::sleep`，线程睡着时其他任务也推进不了。此处等待网络用异步 I/O。[Tokio 的任务调度教程](https://tokio.rs/tokio/tutorial/spawning)
+第一份请求等 socket 时返回 `Pending`，线程就去推动另一份。所以一条线程也能同时等很多份响应，和 Node 一样。
 
-### select! 等到一个分支就绪
+丢掉句柄，任务不会停，它脱离出去继续运行，但最多运行到 `main` 结束：
 
-批次同时等两件事。某份请求完成就收下结果，有停止信号就取消剩余任务。每轮 `tokio::select!` 在当前任务里轮询两个分支，其中一个就绪后就执行它的分支体，并丢掉本轮另一条分支的等待。两个分支都就绪时，本课沿用默认规则，先检查哪个分支由 Tokio 决定。若最后一份结果已被收下，空任务集合会直接结束循环。
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/main_exits.rs" lines="3-13"
+```
+
+```bash
+cargo run -q --bin main_exits
+```
+
+```text title="运行输出"
+main：已经 spawn
+后台任务：开始保存
+main：结束
+```
+
+「保存完毕」没有出现，也没有报错。Node 会等还没完成的操作做完才退出，Tokio 不会：`main` 返回时运行时随之关闭，剩下的任务全部取消。只有已经开始的 `spawn_blocking`（后面会讲）停不下来，程序要等它做完才退出。必须做完的事，留着句柄 `await` 它。
+
+`JoinSet` 管着一批任务，自己被释放时会取消剩下的。练习用的是它。
+
+### spawn 要求 Send + 'static
+
+任务可能活得比启动它的函数久，也可能换一条线程继续。`spawn` 的签名把这两件事写成了约束，和 8.10 的 `thread::spawn` 一样：`F: Future + Send + 'static`。下面四段都编译不过。
+
+**借用了局部变量。**
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/bad_borrow_local.rs" lines="1-7"
+```
+
+```bash
+cargo check -q --bin bad_borrow_local
+```
+
+```text title="运行输出（节选）"
+error[E0597]: `url` does not live long enough
+   --> src/bin/bad_borrow_local.rs:4:20
+    |
+  3 |     let url = String::from("/travel/expense-policy/v2");
+    |         --- binding `url` declared here
+  4 |     let borrowed = &url;
+    |                    ^^^^ borrowed value does not live long enough
+  5 |     let task = tokio::spawn(async move { println!("抓取 {borrowed}") });
+    |                -------------------------------------------------------- argument requires that `url` is borrowed for `'static`
+  6 |     task.await.expect("任务没有 panic");
+  7 | }
+    | - `url` dropped here while still borrowed
+    |
+note: requirement that the value outlives `'static` introduced here
+   --> ~/.cargo/registry/src/index.crates.io/tokio-1.54.2/src/task/spawn.rs:176:28
+    |
+176 |         F: Future + Send + 'static,
+    |                            ^^^^^^^
+```
+
+先看 `argument requires that … borrowed for 'static`，这是要求；再看最后的 `dropped here`，这是满足不了的原因。`async move` 确实搬了，但搬进去的是 `borrowed` 这个引用。下一行就 `await` 了也没用，编译器只看签名。
+
+**借用了参数。**
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/bad_borrow_param.rs" lines="1-5"
+```
+
+```bash
+cargo check -q --bin bad_borrow_param
+```
+
+```text title="运行输出（节选）"
+error[E0521]: borrowed data escapes outside of function
+ --> src/bin/bad_borrow_param.rs:4:5
+  |
+3 | fn start(url: &str) -> JoinHandle<()> {
+  |          ---  - let's call the lifetime of this reference `'1`
+  |          |
+  |          `url` is a reference that is only valid in the function body
+4 |     tokio::spawn(async move { println!("抓取 {url}") })
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |     |
+  |     `url` escapes the function body here
+  |     argument requires that `'1` must outlive `'static`
+```
+
+`escapes the function body` 说的是：引用只在函数里有效，却被交给了一个可能活得更久的任务。改法是先 `to_owned()`，把自己的一份搬进去。
+
+`'static` 的要求是「里面没有会过期的借用」，不是「要活到程序结束」（8.3）。`String` 满足，任务结束时照常释放。
+
+**`Rc` 跨过了 `await`。**
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/bad_rc_await.rs" lines="1-11"
+```
+
+```bash
+cargo check -q --bin bad_rc_await
+```
+
+```text title="运行输出（节选）"
+error: future cannot be sent between threads safely
+   --> src/bin/bad_rc_await.rs:5:16
+    |
+  5 |       let task = tokio::spawn(async {
+    |  ________________^
+  6 | |         let library = Rc::new(String::from("travel"));
+  7 | |         tokio::task::yield_now().await;
+  8 | |         println!("{library}");
+  9 | |     });
+    | |______^ future created by async block is not `Send`
+    |
+    = help: within `{async block@src/bin/bad_rc_await.rs:5:29: 5:34}`, the trait `Send` is not implemented for `Rc<String>`
+note: future is not `Send` as this value is used across an await
+   --> src/bin/bad_rc_await.rs:7:34
+    |
+  6 |         let library = Rc::new(String::from("travel"));
+    |             ------- has type `Rc<String>` which is not `Send`
+  7 |         tokio::task::yield_now().await;
+    |                                  ^^^^^ await occurs here, with `library` maybe used later
+note: required by a bound in `tokio::spawn`
+   --> ~/.cargo/registry/src/index.crates.io/tokio-1.54.2/src/task/spawn.rs:176:21
+    |
+174 |     pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
+    |            ----- required by a bound in this function
+175 |     where
+176 |         F: Future + Send + 'static,
+    |                     ^^^^ required by this bound in `spawn`
+```
+
+这段没有错误码，信息在 `note` 里。按这个顺序读：`within … not implemented for` 是哪个类型不行；`has type … which is not Send` 指着那个变量；`await occurs here` 指着它跨过了哪个 `await`。跨 `await` 的变量会存进状态机，任务换线程时跟着走，所以必须 `Send`。只在两个 `await` 之间用完的，不受限制。
+
+**锁的守卫跨过了 `await`。**
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/bad_guard_await.rs" lines="8-17"
+```
+
+```bash
+cargo check -q --bin bad_guard_await
+```
+
+```text title="运行输出（节选）"
+error: future cannot be sent between threads safely
+   --> src/bin/bad_guard_await.rs:11:16
+    |
+ 11 |       let task = tokio::spawn(async move {
+    |  ________________^
+ 12 | |         let mut guard = total.lock().unwrap();
+ 13 | |         *guard += 650;
+ 14 | |         report(*guard).await;
+ 15 | |     });
+    | |______^ future created by async block is not `Send`
+    |
+    = help: within `{async block@src/bin/bad_guard_await.rs:11:29: 11:39}`, the trait `Send` is not implemented for `std::sync::MutexGuard<'_, u32>`
+note: future is not `Send` as this value is used across an await
+   --> src/bin/bad_guard_await.rs:14:24
+    |
+ 12 |         let mut guard = total.lock().unwrap();
+    |             --------- has type `std::sync::MutexGuard<'_, u32>` which is not `Send`
+ 13 |         *guard += 650;
+ 14 |         report(*guard).await;
+    |                        ^^^^^ await occurs here, with `mut guard` maybe used later
+```
+
+8.10 的表里写着，`MutexGuard` 不能送到别的线程。这次编译器还顺带拦住了一个死锁：拿着锁去等，别的任务也想拿这把锁，就会把线程堵住。
+
+在 `await` 之前加一句 `drop(guard)` 行不行？要看守卫在这之前有没有被用过。只拿它占住位置，没有碰过里面的数据，可以：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/guard_drop_unused.rs" lines="12-15"
+```
+
+```bash
+cargo run -q --bin guard_drop_unused
+```
+
+```text title="运行输出"
+占住 saving
+差旅库 保存完毕
+```
+
+读写过 `*guard` 就不行，哪怕后面已经 `drop` 了：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/bad_guard_drop.rs" lines="12-16"
+```
+
+```bash
+cargo check -q --bin bad_guard_drop
+```
+
+```text title="运行输出（节选）"
+error: future cannot be sent between threads safely
+   --> src/bin/bad_guard_drop.rs:11:16
+    |
+ 11 |       let task = tokio::spawn(async move {
+    |  ________________^
+ 12 | |         let mut guard = total.lock().unwrap();
+ 13 | |         *guard += 650;
+ 14 | |         let now = *guard;
+ 15 | |         drop(guard);
+ 16 | |         report(now).await;
+ 17 | |     });
+    | |______^ future created by async block is not `Send`
+    |
+    = help: within `{async block@src/bin/bad_guard_drop.rs:11:29: 11:39}`, the trait `Send` is not implemented for `std::sync::MutexGuard<'_, u32>`
+note: future is not `Send` as this value is used across an await
+   --> src/bin/bad_guard_drop.rs:16:21
+    |
+ 12 |         let mut guard = total.lock().unwrap();
+    |             --------- has type `std::sync::MutexGuard<'_, u32>` which is not `Send`
+...
+ 16 |         report(now).await;
+    |                     ^^^^^ await occurs here, with `mut guard` maybe used later
+```
+
+`maybe used later` 在这里不成立，守卫确实已经放掉了。`*guard` 要先借用 `guard` 这个变量，而编译器在决定状态机要存哪些变量时，借用过的一律当它活到作用域结束。`Rc` 也一样，`println!("{limits}")` 就算借用过。所以别靠 `drop`，用作用域圈住它。
+
+四种改法放在一起：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/spawn_fixed.rs" lines="10-13"
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/spawn_fixed.rs" lines="16-43"
+```
+
+```bash
+cargo run -q --bin spawn_fixed
+```
+
+```text title="运行输出"
+借用参数，先复制一份：合计 500
+几处都要用，克隆 Arc：合计 500
+Rc 在 await 之前就释放：合计 1150
+守卫在 await 之前就释放：合计 650
+```
+
+用花括号圈住，让 `Rc` 和守卫在 `await` 之前离开作用域，或者把这几行挪进一个普通函数。确实要拿着锁等待，例如几个任务轮流用同一个数据库连接，才用 `tokio::sync::Mutex`，它的守卫可以跨 `await`，但更慢。只是保护一份数据时，Tokio 的文档也推荐用标准库的锁。
+
+单线程运行时不会换线程，这些错误照样报，因为约束写在 `spawn` 的签名上。
+
+### `join!` 还是 `spawn`
+
+`tokio::join!` 把几个 Future 放在**当前任务**里轮流推动，全部完成才往下走，相当于 JS 的 `Promise.all`，但不会因为一个出错就提前结束。因为没有离开当前函数，它可以借用局部变量：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/join_or_spawn.rs" lines="16-20"
+```
+
+再用它做两份计算。`compute` 占住线程 100 毫秒，中间没有 `await`：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/join_or_spawn.rs" lines="23-31"
+```
+
+```bash
+cargo run -q --bin join_or_spawn
+```
+
+```text title="运行输出（数字取决于机器）"
+join! 同时等两份：100 毫秒，6 6
+join! 做两份计算：200 毫秒
+spawn 两份计算：100 毫秒
+```
+
+等待可以重叠，计算不行：同一个任务同一时刻只在一条线程上。拆成两个任务，才可能分给两条线程。
+
+| | `join!` | `spawn` |
+| --- | --- | --- |
+| 能否借用局部变量 | 能 | 不能，要自有值 |
+| 能否并行计算 | 不能 | 多线程运行时可以 |
+| 数量 | 写代码时就固定 | 运行时决定，配合 `JoinSet` |
+| 适合 | 一个请求里同时查两个库 | 一批地址、后台任务 |
+
+### 阻塞调用会卡住整个运行时
+
+任务只在返回 `Pending` 时让出线程。两个 `await` 之间的代码，别人插不进来。一个任务每 50 毫秒记一次心跳，另一个任务直接睡 300 毫秒，代表同步读文件、同步数据库驱动、一大段计算：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/heartbeat.rs" lines="30-32"
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/heartbeat.rs" lines="34-54"
+```
+
+```bash
+cargo run -q --bin heartbeat
+```
+
+```text title="运行输出（毫秒，数字取决于机器）"
+单线程，没有阻塞：[50, 110, 160]
+单线程，任务里阻塞：[300, 360, 410]
+单线程，spawn_blocking：[50, 110, 160]
+两线程，1 件阻塞：[50, 100, 160]
+两线程，2 件阻塞：[300, 360, 410]
+```
+
+- **第 2 行**：心跳全推迟到 300 毫秒之后。服务里的样子是：一个慢接口，让所有接口一起变慢，CPU 却很闲。和在 Node 里调用 `fs.readFileSync` 读大文件一样。
+- **第 3 行**：`spawn_blocking` 把闭包交给另一组线程，运行时线程照常工作。
+- **第 4、5 行**：两条线程时，一件阻塞看不出来，两件就又卡住了。`#[tokio::main]` 默认按核数开线程，本机测试一切正常，上线请求一多才出问题。多线程只是把问题推迟。
+
+<Figure
+  name="stage-8/8-11-async-tokio/blocking-threads"
+  caption="图 2　直接阻塞和 spawn_blocking 占用的线程"
+  alt="两组时间轴，横轴是 0 到 400 毫秒。第一组任务里直接 thread::sleep，运行时线程被占住 300 毫秒，三次心跳落在 300、350、400。第二组交给 spawn_blocking，运行时线程在 50、100、150 正常心跳，其余时间空着，另一条阻塞线程睡 300 毫秒。"
+/>
+
+怎样判断：**两个 `await` 之间，如果有同步的文件或网络操作、`thread::sleep`，或者要算很久，就挪出去。**等待用 `tokio::time::sleep`；同步 I/O 用 `spawn_blocking`；大量计算交给 8.10 那样的线程，再用通道送回结果。`spawn_blocking` 的线程默认最多 512 条，适合等 I/O，不适合拿来跑满 CPU。
+
+它有一个代价，开始之后停不下来：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/abort_blocking.rs" lines="16-24"
+```
+
+```bash
+cargo run -q --bin abort_blocking
+```
+
+```text title="运行输出"
+异步任务：被取消
+阻塞的闭包做完了
+阻塞任务：正常结束，abort 没有起作用
+```
+
+异步任务能取消，是因为它会停在 `await` 处。普通闭包没有这样的停靠点，只能等它跑完。要能停，就让闭包自己隔一会儿看一次标志。
+
+### 给并发设上限
+
+任务很便宜，对方的服务和本机的连接数不便宜。一万个地址各开一个任务，就是一万个连接同时打过去。`Semaphore` 是一盒数量固定的名额，拿到才能做，做完放回去：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/semaphore.rs" lines="14-29"
+```
+
+```bash
+cargo run -q --bin semaphore
+```
+
+```text title="运行输出"
+100 个名额，同时进行最多 100 件
+4 个名额，同时进行最多 4 件
+```
+
+`acquire_owned` 收走一个 `Arc<Semaphore>`，返回的名额不借用任何东西，正好满足上一节的 `'static`。名额是一个会自动归还的守卫，`_slot` 离开作用域就放回去，出错、取消、panic 时也一样。
+
+注意名字：`let _slot` 会一直持有到作用域结束，**`let _` 不持有，当场就还了**，等于没限制。
+
+前端写过的请求并发池是同一回事。区别是这里任务已经都创建好了，在排队等名额。如果输入本身就是一条流，例如边读文件边抓，连任务都不该一次建完，用有界通道让读取停下来等：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/backpressure.rs" lines="7-15"
+```
+
+```bash
+cargo run -q --bin backpressure
+```
+
+```text title="运行输出"
+第 1 页放进队列：Ok(())
+第 2 页放进队列：Ok(())
+第 3 页等了 50 毫秒，队列一直是满的
+取走 Some(1)
+再发第 3 页：Ok(())
+无界通道一次也没等，堆了 10000 页
+```
+
+这就是 8.10 的 `sync_channel`，不同的是满了以后 `send(…).await` 让出线程，不会把线程堵住。`unbounded_channel` 从不等待，生产比消费快时，内存一直涨。默认用有界的。
+
+### `select!` 等到一个分支就绪
+
+批次要同时等两件事：某份请求完成，或者停止信号。`tokio::select!` 在当前任务里推动几个分支，一个就绪就执行它的分支体，**其余分支的 Future 当场丢弃**。几个分支同时就绪时，随机选一个；写上 `biased;` 则从上往下选。
 
 <Figure
   name="stage-8/8-11-async-tokio/batch-stop"
-  caption="图 1　批次如何在完成和停止之间选择并回收任务"
+  caption="图 3　批次如何在完成和停止之间选择并回收任务"
   alt="批次在 select! 同时等待任务完成和停止信号。得到结果就记录后再等，收到停止信号或发送端关闭就取消剩余任务，等待清理后返回取消。"
 />
-`join_next()` 等的是任务集合的一份完成结果。停止分支先就绪时，本轮等待会被丢弃，集合中的任务仍要清理。`shutdown().await` 向集合中的任务发出取消并等待它们退出。这个等待结束后，批次以 `Err(Cancelled)` 返回，本批尚未交付的结果一起丢弃。本地演示的 HTTP 请求仍在等响应，客户端取消后，服务端能读到 EOF（连接这一端已结束）。已经发出的请求仍可能让远端执行过操作。关闭连接无法撤销这些操作。
 
-循环要让未获选的分支可以安全地重建等待。`JoinSet::join_next()` 的保证是，被取消的这次等待不会取走一条结果。`&mut stop` 借用同一个接收端，下轮还能继续等。JavaScript 的 `Promise.race` 由最先敲定的 Promise 决定结果，其余操作还会继续。要停止它们，可以用 `AbortController` 发出中止信号，由支持该 `signal` 的操作响应。[Tokio 的分支与取消教程](https://tokio.rs/tokio/tutorial/select#cancellation)
+JS 的 `Promise.race` 只决定用谁的结果，输掉的操作还在继续，要停就得另外接 `AbortController`。`select!` 输掉的分支直接没有了。
+
+但分支里如果只是「等一个任务」，丢掉的是这次等待，不是那个任务。`tasks.join_next()` 输了，集合里的任务还在跑，所以停止分支要 `tasks.shutdown().await`：给全部任务发取消，并等它们真的退出。
+
+### 取消就是丢弃 Future
+
+单个请求限时用 `timeout`。让它包住一个拿着连接的 Future：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/timeout_drop.rs" lines="4-10"
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/timeout_drop.rs" lines="12-18"
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/timeout_drop.rs" lines="20-27"
+```
+
+```bash
+cargo run -q --bin timeout_drop
+```
+
+```text title="运行输出"
+  差旅库：开始等响应
+  差旅库：收到响应
+  差旅库 的连接已关闭
+Ok("每晚 650 元")
+  财务库：开始等响应
+  财务库 的连接已关闭
+Err(Elapsed(()))
+```
+
+财务库那次，「收到响应」没有打印，连接照样关了。取消没有额外的机制：不再 `poll`，把这个值释放掉，里面的局部变量依次 `Drop`。由此得到两条：
+
+- 代码只会停在某个 `await` 处，`await` 之间的几行要么都执行，要么都不执行。
+- 清理写在 `Drop` 里，不要写在函数末尾。Python 会在 `await` 处抛出 `CancelledError`，`finally` 有机会执行；Rust 没有异常，函数末尾那几行直接不会执行。
+
+`Drop` 里不能 `await`。需要「通知服务端再断开」这类异步收尾时，改成发停止信号，让任务自己走到结尾。
+
+取消会丢数据吗？要看丢掉的 Future 里存着什么。`read_record` 读满 8 个字节才返回，读到一半的内容放在它自己的 `buffer` 里：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/cancel_loses.rs" lines="5-10"
+```
+
+对方先发来 4 个字节，中间来一次心跳，再发剩下的。第一种写法每轮循环重新调用 `read_record`，第二种先 `pin!` 住，跨轮保留：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/cancel_loses.rs" lines="21-31"
+```
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/cancel_loses.rs" lines="33-44"
+```
+
+```bash
+cargo run -q --bin cancel_loses
+```
+
+```text title="运行输出"
+  心跳，读到一半的 Future 被丢掉
+每轮重建：el-1fina
+  心跳，读取还留着
+跨轮保留：travel-1
+```
+
+第一种把 `trav` 弄丢了，后面的记录全部错位，还没有任何报错。「丢掉再重新开始，和没丢一样」叫**取消安全**。写进 `select!` 循环之前，查一下文档里的 Cancel safety：
+
+| 操作 | 丢弃后 |
+| --- | --- |
+| `recv()`、`accept()`、`read()`、`join_next()` | 安全，什么都没取走 |
+| `read_exact()`、`write_all()`、读到结尾的几个 | 已经读写的那部分丢了 |
+| 有界通道的 `send(值)` | 没发出去，值也没了，改用 `reserve()` |
+| `Semaphore`、`Mutex` 的等待 | 不丢数据，但要重新排队 |
+
+最后，一次批量抓取通常有三层停止，各管各的：
+
+| 哪一层 | 写在哪里 | 管什么 |
+| --- | --- | --- |
+| 单个请求限时 | `timeout`，或 reqwest 的 `timeout` | 一个地址太慢，只影响它自己 |
+| 整批限时 | 外面再包一层 `timeout` | 用户最多等多久 |
+| 整批停止 | `oneshot` 加 `select!` | 用户点了停止、页面关了 |
+
+整批用 `timeout` 时，`fetch_all` 被丢弃，里面的 `JoinSet` 跟着释放，任务都会被取消，但没有人等它们退完。需要确定退完再继续，走停止信号。另外，取消只管本机：对方已经收到的请求，可能已经执行了。
 
 ## 动手写
 
-在仓库根目录执行 `pnpm lesson start 8.11`。得到 `workspace/8.11` 后，在里面改代码。每步从仓库根目录执行 `pnpm lesson test 8.11`，用 `pnpm lesson demo 8.11 --mine` 看效果。起始代码能运行。它只返回空正文和空批次，通过 **1 / 8** 条。
+在仓库根目录执行 `pnpm lesson start 8.11`。得到 `workspace/8.11` 后，在里面改代码。每步从仓库根目录执行 `pnpm lesson test 8.11`，用 `pnpm lesson demo 8.11 --mine` 看效果。起始代码能运行，只返回空正文和空批次，通过 **1 / 9** 条。
+
+`fetch_all` 的 `_limit` 类型是 `NonZeroUsize`，一个不可能为 0 的整数。上限写成 0，谁也拿不到名额，批次会永远等下去。[8.4](/stage-8/8-4-enums-pattern-matching/) 说过，把不合法的状态挡在类型外面，函数里就不用再检查。前面的下划线表示暂时没用到，第四步再去掉。
 
 ### 第一步：读到真实正文
 
-用下面这段替换 `src/lib.rs` 的 `fetch_policy`。起始代码已导入 `reqwest::Client`，错误类型也已给出。
+用下面这段替换 `src/lib.rs` 的 `fetch_policy`。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step1/src/lib.rs" lines="22-34"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step1/src/lib.rs" lines="23-35"
 ```
 
-`send().await` 成功时，拿到的是传入的客户端最终交回的 HTTP 响应。reqwest 默认会跟随可跳转的重定向。比如服务端返回没有 `Location` 的 302，客户端会把这个 302 交回，和 404、503 一样要报告原状态码。只有 2xx 才继续用 `text().await` 读完整正文。服务端中途断开时会走传输错误分支。函数借用客户端和 URL，读完交回自有的 `String`。
+`send().await` 成功，只说明拿到了 HTTP 响应。reqwest 默认会跟随可跳转的重定向。服务端返回没有 `Location` 的 302 时，客户端把这个 302 交回来，和 404、503 一样要报告原状态码。只有 2xx 才继续用 `text().await` 读完整正文，服务端中途断开时走传输错误分支。函数借用客户端和 URL，读完交回自有的 `String`。
 
-现在演示第 1 幕能读到差旅 v1。样例的 `tokio::join!` 同时驱动客户端的请求和本机服务端，并等两边都结束。此时应通过 **4 / 8** 条。
+现在演示第 1 幕能读到差旅 v1。样例用 `tokio::join!` 同时推动客户端的请求和本机服务端。此时应通过 **4 / 9** 条。
 
 ```text title="运行输出（节选）"
 服务端收到 /travel/expense-policy/v1
@@ -107,85 +699,120 @@ JS 的 `async function` 在调用时就执行函数体，直到遇到需要暂�
 
 在 `src/lib.rs` 顶部的 `use tokio::sync::oneshot;` 后加入下列导入。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/lib.rs" lines="3"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/lib.rs" lines="4-4"
 ```
 
 用下面的代码完整替换 `fetch_all`。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/lib.rs" lines="37-63"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/lib.rs" lines="38-65"
 ```
 
-`JoinSet` 管理这一批任务。每次迭代把本项的 URL 和客户端句柄用 `async move` 移进任务。任务可能晚于循环这一轮结束，持有自有值后就能独立运行。`Client::clone()` 得到共享底层连接池的句柄。`for` 循环结束后才开始 `join_next().await`，这样所有地址都有机会在任何结果返回前开始。
+每次循环把本项的 URL 和客户端用 `async move` 搬进任务，满足 `'static`。`Client::clone()` 得到共享底层连接池的句柄，很便宜。`for` 循环结束后才开始 `join_next().await`，所有地址都有机会在任何结果返回前开始。
 
-这里有两层结果。外层是调度层返回的任务结果，例如任务 panic 会使这层返回错误。内层是抓取产生的 `Result<String, FetchError>`，它跟地址装在 `PolicyResult` 里。一份抓取收到 404 时，任务已经正常返回，批次仍应继续。按任务完成顺序收集即可。调用者如果需要固定展示顺序，可以在拿到结果后排序。
+这里有两层结果。外层是任务有没有正常结束，任务 panic 时是 `Err`。内层是抓取产生的 `Result<String, FetchError>`，它跟地址装在 `PolicyResult` 里。一份抓取收到 404 时，任务是正常返回的，批次继续。结果按完成的先后收集，需要固定顺序就在拿到以后排序。
 
-要在示例中看见两份请求同时在途，先把 `src/main.rs` 顶部的导入替换成下列内容，保留上一行 `mod fixture;`。
+要在示例中看见两份请求同时在途，把 `src/main.rs` 顶部的导入替换成下列内容，保留上一行 `mod fixture;`。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="3-6"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="3-7"
 ```
 
 把下面一行放进 `main` 的 `timeout` 里，紧接在 `single(...).await;` 后。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="16"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="17-17"
 ```
 
-在同一文件末尾，`single` 函数之后，添加 `batch`。
+在 `single` 函数前面加上 `at_most`，它把普通整数变成 `NonZeroUsize`。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="36-56"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="23-25"
 ```
 
-服务端收齐两份后才回复。此时应通过 **6 / 8** 条。
+在文件末尾添加 `batch`。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step2/src/main.rs" lines="41-61"
+```
+
+服务端收齐两份后才回复。此时应通过 **6 / 9** 条。
 
 ### 第三步：让停止信号参与等待
 
-`oneshot::channel()` 返回发送端和接收端。发送端只能发一次消息。本课约定 `send(())` 代表停止，发送端关闭也代表控制方离开，批次需要停止。只借用接收端来等待，这样收走一份正常结果后还能在下一轮继续监听。
+`oneshot::channel()` 返回发送端和接收端，只能发一次消息。本课约定 `send(())` 代表停止，发送端被释放也代表控制方离开，同样要停止。
 
 用下面这段完整替换 `src/lib.rs` 中的 `fetch_all`，保留第二步的导入。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/lib.rs" lines="37-70"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/lib.rs" lines="38-72"
 ```
+
+`&mut stop` 只借用接收端，收走一份正常结果后，下一轮还能继续听。`join_next()` 和它都是取消安全的，输掉的一轮不会带走东西。
+
+不要改成「`try_recv()` 看一眼，没有就 `sleep` 几毫秒再看」。平时白白醒来，停止也总要晚一拍。`select!` 由事件唤醒，信号一到就处理。取消之后同样不要 `sleep` 一会儿就当任务退出了，`shutdown().await` 等的是真的退完。判题停住 Tokio 的时钟来检查这两点：计时器不再到期，由事件唤醒的写法照常返回，靠 `sleep` 的就停在原地。`spawn_blocking` 的工作不受影响，取消后用它写日志没有问题。另起一条线程用 `thread::sleep` 轮询的，判题看不出来。
 
 接下来加演示。用下面这行替换 `src/main.rs` 里的 `use tokio::{...};`。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="6"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="7-7"
 ```
 
 把下面一行放进 `main` 的 `timeout` 里，紧接在 `batch(...).await;` 后。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="17"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="18-18"
 ```
 
 然后在 `src/main.rs` 末尾添加 `stop_batch`。
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="59-74"
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step3/src/main.rs" lines="64-79"
 ```
 
-此时应通过 **8 / 8** 条。最后一幕中，服务端收到请求后发信号并保持响应未返回。服务端读到 0 字节表示连接结束，批次报告 `Err(Cancelled)`。取消和正常完成的区别能从返回值观察到，后台是否清理可以另外从连接观察到。
+此时应通过 **8 / 9** 条。最后一幕中，服务端收到请求后发信号，并保持响应未返回。读到 0 字节表示连接结束，说明后台真的清理了。
+
+### 第四步：限制同时进行的数量
+
+把 `src/lib.rs` 的 `use tokio::sync::oneshot;` 换成下面两行。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step4/src/lib.rs" lines="3-4"
+```
+
+再用下面这段替换 `fetch_all` 开头，到 `for` 循环结束为止。参数名去掉了下划线，后面的 `select!` 循环不动。
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/steps/step4/src/lib.rs" lines="39-55"
+```
+
+- 名额在任务**里面**申请，`for` 循环不用等。写在循环里，主流程就停在那儿，听不到停止信号。
+- `_slot` 活到任务结束，正文读完才归还。
+- `Semaphore::new` 收到太大的数会 panic，调用方可能传一个极大值表示「不限」，所以取两者中小的那个。
+- 停止时，排队的任务停在 `acquire_owned().await`，和在途的一起被 `shutdown` 取消，不会再发请求。
+
+最后给演示加第 4 幕。在 `main` 的 `timeout` 里，紧接在 `stop_batch(...).await;` 后面加一行：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/solution/src/main.rs" lines="19-19"
+```
+
+在 `src/main.rs` 末尾添加：
+
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/solution/src/main.rs" lines="82-107"
+```
+
+`timeout` 只包住 `accept()`，读请求头放在外面。`accept()` 是取消安全的，读请求头不是：读到一半被丢弃，这份请求就没了。
+
+此时应通过 **9 / 9** 条。
 
 ## 常见错误
 
-### 创建了 Future，函数体一直没有输出
-
-重新运行 `cargo run --locked --quiet --example future`。看「已创建 Future」和「进入函数体」的顺序。只创建后丢掉 Future 时，不会出现第二行。需要结果就 `.await`，需要先给运行时调度就交给 `spawn`。
-
 ### 返回了 404 页面正文，调用方看成了一份有效制度
 
-判题服务会返回 404、503，以及没有跳转地址的最终 302。只等待 `send()` 就去读正文，会把这些响应当成有效制度。`error_for_status()` 只把 4xx 和 5xx 当成错误。本课用 `status().is_success()` 判断最终状态是否为 2xx，并为其他状态保留原状态码。
+只等 `send()` 就去读正文，404、503 和没有跳转地址的 302 都会当成制度。`error_for_status()` 也不够，它只把 4xx 和 5xx 当成错误。用 `status().is_success()` 判断最终状态是否为 2xx，其他的保留原状态码。
 
 ### 第二份请求迟迟不到，第一份也拿不到响应
 
-试着在循环里直接 `fetch_policy(&client, &url).await`，等本项结束再处理下一个地址。用两份请求的门槛实验或判题运行，会卡在第一份响应。先提交整批任务，再开始等完成结果。
+在循环里直接 `fetch_policy(&client, &url).await`，等本项结束再处理下一个地址。判题的服务端要收齐两份才回复，会等满 5 秒。先启动整批任务，再开始等结果。
 
 ### 停止分支返回了，后台还能执行到结尾
 
-下面的反例把任务句柄直接交给 `select!`。停止分支胜出后，未获选的句柄被丢弃，后台仍能被放行。
+把任务句柄直接交给 `select!`，停止分支胜出时，丢掉的只是句柄：
 
-```bash
-cd lessons/stage-8/8-11-async-tokio/solution
-cargo run --locked --quiet --example detach
+```rust file="../../../../lessons/stage-8/8-11-async-tokio/examples/src/bin/detach.rs" lines="1-20"
 ```
 
-```rust file="../../../../lessons/stage-8/8-11-async-tokio/solution/examples/detach.rs" lines="1-20"
+```bash
+cargo run -q --bin detach
 ```
 
 ```text title="运行输出"
@@ -193,11 +820,19 @@ cargo run --locked --quiet --example detach
 后台任务仍然执行到了结尾
 ```
 
-单个 `JoinHandle` 被丢弃时，任务脱离句柄继续运行。批量抓取持有 `JoinSet`，走停止分支时调用 `shutdown().await` 后再返回。[Tokio 的任务句柄文档](https://docs.rs/tokio/latest/tokio/task/struct.JoinHandle.html)
+用 `JoinSet` 管住这批任务，走停止分支时 `shutdown().await` 再返回。只调用 `abort_all()` 也不够，它发出取消就返回，任务可能还没退出。
 
 ### 控制方离开了，抓取批次还在等
 
-把停止分支写成 `Ok(()) = &mut stop`，接收端关闭时得到的 `Err` 就匹配不上。在判题中，服务端不会继续发响应，因此批次会一直等。按本课契约，发送消息和发送端关闭都走清理分支。
+把停止分支写成 `Ok(()) = &mut stop`，发送端被释放时得到的是 `Err`，匹配不上，这个分支就被关掉了。本课约定两种情况都要停，写 `_ = &mut stop`。
+
+### 加了信号量，同时在途的请求一份没少
+
+检查是不是写成了 `let _ = slots.acquire_owned().await`。`_` 不是变量，右边的值当场释放，名额马上还了回去。改成 `_slot`。锁的守卫也是这样。
+
+### 排队等名额时，停止信号没有反应
+
+把 `acquire_owned().await` 写在 `for` 循环里、`tasks.spawn` 前面。数量是限住了，但名额用完后主流程停在循环里，还没走到 `select!`。判题用上限 1 和 3 个地址能抓到。把申请挪进任务里。
 
 ## 自测题
 
@@ -206,47 +841,63 @@ cargo run --locked --quiet --example detach
   question="写了 `let future = fetch_policy(&client, &url);`，下一行直接 `drop(future)`。本机服务端能看到什么？"
   options={['收到 HTTP 请求和随后到来的断开', '暂时看不到请求，释放客户端前会补发', '没有来自这次调用的请求', '收到请求头，正文等下一次轮询才发送']}
   answer={3}
-  explanation="调用 async fn 只创建 Future，没有驱动就没有执行函数体。它也没有交给运行时另起一个任务，因此释放时无需再补发。"
+  explanation="调用 `async fn` 只创建 Future，没有驱动就没有执行函数体。它也没有交给运行时另起一个任务，因此释放时无需再补发。"
 />
 
 <Quiz
   type="single"
-  question="在单线程 Tokio 中，两个已启动的任务分别在等两个 HTTP 响应。先来的响应会遇到什么情况？"
-  options={['仍需等较早启动的任务完成', '它可以唤醒对应任务并继续执行', '调度器需要再开一个工作线程才能处理', '当前线程要阻塞到两个响应全部返回']}
+  question="`fn start(url: &str)` 里直接 `tokio::spawn(async move { get(url).await })`，报 `E0521`。已经写了 `move`，为什么还不行？"
+  options={['`async move` 不起作用，要写成 `move async` 才会搬走 `url`', '`move` 搬进去的是引用，它仍指向调用方的字符串', '`spawn` 不接受任何 `&str`，字面量也不行', '`&str` 没有实现 `Send`，换成单线程运行时就能通过']}
   answer={2}
-  explanation="异步 I/O 未就绪时用 Pending 让任务暂停。对应的响应有进展时可以唤醒自己的任务。启动顺序没有决定两个任务恢复的顺序。"
+  explanation="搬走一个引用，得到的还是引用，任务却可能活得比调用方的字符串久。先 `to_owned()` 再搬。`&str` 满足 `Send`，类型是 `&'static str` 的字面量也能交给 `spawn`，所以后两项都不对。"
 />
 
 <Quiz
   type="single"
   question="服务端要求先收到两个 GET 才回任何响应。哪条记录足以验证客户端确实同时发起了两次抓取？"
-  options={['服务端已收齐两个 GET，接着才写出第一份响应', '总耗时低于上一次抓取两个地址时的耗时', '两份响应都显示了 HTTP 200，且实现用了两个 await', '第一个请求与第二个请求完成时打印了同一秒的时间']}
+  options={['服务端已收齐两个 GET，接着才写出第一份响应', '总耗时低于上一次抓取两个地址时的耗时', '两份响应都显示了 HTTP 200，且实现用了两个 `await`', '第一个请求与第二个请求完成时打印了同一秒的时间']}
   answer={1}
   explanation="第二次请求已到达时，第一次仍没有拿到响应，两份请求都在进行。耗时或日志时间相近也可能发生在串行实现里。"
 />
 
 <Quiz
   type="single"
-  question="一份响应返回 404，另一份还在读取。批次应该怎么做？"
-  options={['中止其余任务，把 404 变成整个批次的取消状态', '先等待所有任务结束，最后舍弃所有出错的地址', '把错误正文当成成功结果，确保批次有两份正文', '记录该地址的 HTTP 错误，继续收另一份结果']}
+  question="服务用默认的多线程运行时，某个接口里直接用同步驱动查数据库，每次 200 毫秒。本机测试正常，上线后请求一多，连健康检查都超时。为什么？"
+  options={['同步驱动会锁住整个进程，其他线程也停下来', 'Tokio 为每个请求开一条线程，线程数用完了', '健康检查排在同一个任务里，要等前面的查询', '每条工作线程都被一次查询占住，没有线程去 `poll` 别的任务']}
   answer={4}
-  explanation="404 在单次抓取结果里表达。负责抓取的 Tokio 任务正常返回了，仍可以从集合里取走它的结果，也继续等待其他任务。"
+  explanation="阻塞时线程没有让出来。工作线程默认按核数开，同时到达的查询数超过它，所有任务都轮不到。本机一次一个请求看不出来。换异步驱动，或者用 `spawn_blocking`。"
+/>
+
+<Quiz
+  type="single"
+  question="任务开头写 `let _ = slots.acquire_owned().await;`，信号量有 4 个名额，一共 100 个任务。同时进行的抓取最多几件？"
+  options={['100 件，名额拿到后当场就还了', '4 件，名额到任务结束才归还', '1 件，下划线让名额按顺序发放', '0 件，没有保存名额，抓取不会开始']}
+  answer={1}
+  explanation="下划线不是变量，右边的值在这条语句结束时就释放，名额随之归还。写成 `let _slot`，才会持有到作用域结束。"
 />
 
 <Quiz
   type="single"
   question="调用方收到 `Err(Cancelled)` 后，希望本地没有剩余抓取任务。停止分支该等待什么？"
-  options={['等待 JoinSet 发出取消并收完剩余任务', '等待被取消的 HTTP 请求拿到正常的响应正文', '直接丢弃单个任务句柄，后台就会退出', '先处理所有响应，再把正常结果改成 Cancelled']}
+  options={['等待 `JoinSet` 发出取消并收完剩余任务', '等待被取消的 HTTP 请求拿到正常的响应正文', '直接丢弃单个任务句柄，后台就会退出', '先处理所有响应，再把正常结果改成 `Cancelled`']}
   answer={1}
-  explanation="shutdown().await 发出取消并等待任务退出。单个任务句柄被丢弃只会脱离任务，后台还能继续跑。"
+  explanation="`shutdown().await` 发出取消并等待任务退出。单个任务句柄被丢弃只会脱离任务，后台还能继续跑。"
 />
 
 <Quiz
   type="single"
-  question="先有一份结果被 join_next 取走，另外一份仍在等响应。这时能继续监听原来的停止通道吗？"
-  options={['不能，select! 每轮都会消耗接收端的所有权', '不能，收到任意任务结果就会关闭整个通道', '能，每轮等待都借用同一个接收端', '能，但下一轮必须换一个发送端来恢复接收']}
+  question="`timeout(200ms, fetch())` 超时了。`fetch` 当时停在读正文的 `await` 处，前面打开了一个临时文件，函数最后一行负责写日志。会发生什么？"
+  options={['`fetch` 收到一个超时错误，处理完再写日志', '`fetch` 在后台继续，读完正文后写日志', '`fetch` 被丢弃，临时文件的句柄关闭，日志不会写', '`fetch` 被丢弃，临时文件一直开着，直到进程退出']}
   answer={3}
-  explanation="停止分支用 &mut stop 等待。另一分支胜出时，只释放本轮借用，接收端还在原来的变量里。若把接收端移动进分支，它会随未获选的等待被释放。"
+  explanation="取消就是不再 `poll` 并释放这个 Future，局部变量照常 `Drop`，后面的代码不再执行。Python 会在 `await` 处抛异常，Rust 不会。要保证写日志，放进 `Drop`，或者改用停止信号让它自己收尾。"
+/>
+
+<Quiz
+  type="single"
+  question="先有一份结果被 `join_next` 取走，另外一份仍在等响应。这时能继续监听原来的停止通道吗？"
+  options={['不能，`select!` 每轮都会消耗接收端的所有权', '不能，收到任意任务结果就会关闭整个通道', '能，每轮等待都借用同一个接收端', '能，但下一轮必须换一个发送端来恢复接收']}
+  answer={3}
+  explanation="停止分支用 `&mut stop` 等待。另一分支胜出时，只释放本轮借用，接收端还在原来的变量里。若把接收端移动进分支，它会随未获选的等待被释放。"
 />
 
 ## 练习
@@ -259,26 +910,35 @@ pnpm lesson test 8.11
 pnpm lesson demo 8.11 --mine
 ```
 
-判题检查以下八项行为。
+判题检查以下九项行为。
 
 - 从传入的制度地址发起 GET 并返回服务端正文，保留资料库、文档与版本的区别
 - 客户端最终收到非 2xx 的 HTTP 响应时返回对应的状态码
 - 服务端提前断开且正文未读完时返回传输错误
-- 在任意响应返回前启动两份抓取，并把结果与各自的地址配对
+- 在任意响应返回前启动两份抓取，把结果与各自的地址配对，最后一份结束就返回
 - 在同一批次收集成功和失败结果，保留重复地址对应的每一项
 - 输入为空时直接返回空结果
-- 只要还有抓取在进行，收到停止信号就取消并等它们退出，再返回取消结果
+- 只要还有抓取在进行，一收到停止信号就取消并等它们退出，再返回取消结果
 - 停止信号的发送端关闭时返回取消结果，并关闭全部正在等响应的本地连接
+- 同时进行的请求不超过给定上限，一份结束就补上下一份，排队时也能停止
+
+最后一条由本机服务数同时在途的请求。它扣住已到的请求不回复，看有没有多出来的，再放行一份，看下一份是否补上。放行时先发响应头，正文晚一点发，正文没读完就归还名额也不通过。分批抓取、一批全部结束才开始下一批的写法，会因为没有及时补上而不通过。
+
+选做，不判题：给每个请求加 2 秒限时，超时记成 `FetchError` 的一个新成员，其他地址照常。想一想限时应该从排队开始算，还是从拿到名额开始算。
 
 ## 小结
 
-- Rust 的 `async fn` 调用创建 Future。Tokio 运行任务时才驱动它执行，并在能继续时唤醒任务。
-- 一批抓取先提交任务，再按完成情况收集。每份 HTTP 结果带上对应地址。
-- `select!` 选择某次就绪事件。批次用 `shutdown().await` 清理取消后的剩余任务。
+- 调用 `async fn` 只得到 Future，`await` 或 `spawn` 才会执行。运行时靠 `poll` 推动，靠 Waker 知道什么时候再来。
+- `spawn` 的任务不能借用局部变量，跨 `await` 存活的值要能送到别的线程。`join!` 可以借用，但不能并行计算。
+- 两个 `await` 之间不要阻塞。同步 I/O 交给 `spawn_blocking`，它开始后不能取消。
+- 并发要有上限：任务用 `Semaphore`，流用有界通道。
+- 取消就是丢弃 Future：局部变量照常释放，后面的代码不再执行，读到一半的数据可能丢失。
 
 ## 延伸阅读
 
-- [Rust Future 的运行时行为](https://doc.rust-lang.org/std/future/trait.Future.html#runtime-characteristics)，对照 Pending 和唤醒流程。
-- [Tokio 的任务所有权](https://tokio.rs/tokio/tutorial/spawning#static-bound)，对照 `async move` 和任务持有的地址。
-- [Tokio 的 JoinSet 关闭方法](https://docs.rs/tokio/latest/tokio/task/struct.JoinSet.html#method.shutdown)，对照等待任务退出的语义。
-- [Tokio 的 select! 和取消](https://tokio.rs/tokio/tutorial/select#cancellation)，对照分支等待里谁拥有正在进行的工作。
+- [Rust 标准库 · Future 的运行时行为](https://doc.rust-lang.org/std/future/trait.Future.html#runtime-characteristics)
+- [Tokio 教程 · 自己写一个 Future 和小运行时](https://tokio.rs/tokio/tutorial/async)
+- [Tokio 教程 · 任务的 'static 和 Send 约束](https://tokio.rs/tokio/tutorial/spawning)
+- [Tokio 教程 · select! 和取消](https://tokio.rs/tokio/tutorial/select)
+- [Tokio 文档 · spawn_blocking](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html)
+- [Tokio 文档 · select! 的取消安全列表](https://docs.rs/tokio/latest/tokio/macro.select.html#cancellation-safety)

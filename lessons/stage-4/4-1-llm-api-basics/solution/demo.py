@@ -7,7 +7,7 @@ MESSAGES: list[Message] = [
     {"role": "system", "content": "用一句话回答。"},
     {"role": "user", "content": "你好🙂"},
 ]
-RESERVED_OUTPUT = 8
+RESERVED_OUTPUT = 10
 
 
 def show_budget() -> bool:

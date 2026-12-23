@@ -1,4 +1,4 @@
-use expense_check::{nightly_limit, total_limit};
+use expense_check::{Claim, nightly_limit};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -10,13 +10,19 @@ fn main() -> ExitCode {
 
     let library = args[0].as_str();
     let version = args[1].as_str();
-    let nights = read_number(&args[2]);
-    let amount = read_number(&args[3]);
+    let claim = Claim {
+        nights: read_number(&args[2]).unwrap_or(0),
+        amount: read_number(&args[3]).unwrap_or(0),
+    };
 
     let per_night = nightly_limit(version);
-    let limit = total_limit(per_night, nights);
+    let limit = claim.total_limit(per_night);
+
     println!("制度={library}/expense-policy@{version}");
-    println!("每晚={per_night} 晚数={nights} 上限={limit} 申请={amount}");
+    println!(
+        "每晚={per_night} 晚数={} 上限={limit} 申请={}",
+        claim.nights, claim.amount
+    );
     ExitCode::SUCCESS
 }
 
@@ -29,6 +35,6 @@ fn read_args() -> Vec<String> {
     args
 }
 
-fn read_number(text: &str) -> u32 {
-    text.parse().unwrap_or(u32::MAX)
+fn read_number(text: &str) -> Option<u32> {
+    text.parse().ok()
 }

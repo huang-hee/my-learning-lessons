@@ -10,12 +10,13 @@ SOURCES = ("body", "header", "query", "path")
 
 
 async def read_json_body[M: BaseModel](request: Request, model: type[M]) -> M:
-    """在处理函数里按需读取、校验请求体。
+    """在处理函数里读取、校验请求体，不把它声明成处理函数的参数。原因有两个：
 
-    大多数接口把请求体声明成处理函数的参数，由 FastAPI 在进入处理函数之前解析好；
-    确认接口不能这样写：规格要求先判断任务和工具调用是否存在
-    （不存在时不管请求体是否合法都返回 404），
-    而 FastAPI 解析请求体发生在处理函数执行之前。
+    - 规格要求按 JSON 解析、不看 Content-Type；FastAPI 遇到 text/plain 会直接判为不合法。
+    - 确认接口要先判断任务和工具调用是否存在（不存在时不管请求体是否合法都返回 404），
+      而 FastAPI 解析请求体发生在处理函数执行之前。
+
+    model_validate_json 自己解析 JSON，字符串里有落单的代理码点时报错，位置为空，记为 body。
     """
     try:
         return model.model_validate_json(await request.body())

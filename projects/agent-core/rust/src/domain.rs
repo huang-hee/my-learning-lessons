@@ -141,6 +141,15 @@ pub struct Message {
     pub tool_name: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct Note {
+    pub id: String,
+    pub run_id: String,
+    pub title: String,
+    pub content: String,
+    pub created_at: String,
+}
+
 pub fn id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4().simple())
 }

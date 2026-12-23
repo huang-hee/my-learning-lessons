@@ -2,143 +2,655 @@
 lesson: '10.5'
 language: go
 goals:
-  - 说清 context 为什么要沿调用链传递
-  - 写出能响应截止时间和取消信号的 Go 函数
-  - 判断取消后 goroutine 和结果通道是否能正常收尾
+  - 说清取消和截止时间在 context 树上怎样传递，判断取消某一层会影响谁
+  - 写出收到取消就停下、并且能说明原因的函数，用 `context.Cause` 区分是谁叫停的
+  - 判断一段代码为什么取消不掉，并选对补救办法
+  - 说清为什么 `cancel` 一定要调用，取消之后的收尾该用哪个 context
+  - 判断一个值该放进 context 还是当参数传
 prerequisites:
   - '10.4'
 ---
 
 ## 为什么需要
 
-上一节用 goroutine 并发抓取多个资源。如果 HTTP 客户端已经断开，下游任务还在等网络或尝试发送结果，连接和 goroutine 就会继续占用资源。Go 用 `context.Context` 把截止时间和取消信号传到每一层。下一节 [10.6 HTTP 服务](../10-6-http-server/) 会把这个思路用到请求生命周期里。
+Agent 回答问题之前要去几个资料源检索。用户看了一眼觉得问错了，点了停止。10.4 的 `FetchAll` 收一个 `stop` channel，关闭它就不再抓新的地址。那已经发出去的请求呢？
 
-如果你用过 `AbortSignal`，可以把 `ctx.Done()` 理解成类似的停止通知。Go 用关闭通道来发出通知，工作函数在等待时把这个通道放进 `select`，收到通知后自行返回。
+在仓库根目录执行：
+
+```bash
+cd lessons/stage-10/10-5-context-cancellation/examples
+go run ./why
+```
+
+```text title="运行输出"
+① 用 stop channel，0.15 秒时叫停
+  [0.51s] 服务端：五步都做完了
+  [0.51s] 调用方：返回了，错误 <nil>
+② 用 ctx，0.15 秒时叫停
+  [0.15s] 服务端：调用方走了，停在第 2 步
+  [0.15s] 调用方：返回了，被取消：true
+```
+
+① 里 0.15 秒就叫停了，调用方却等到 0.51 秒，服务端也把五步都做完了。如果那五步是在调用大模型，钱已经花掉了。② 里两边同时停下。
+
+差别在于取消传到了哪一层。`stop` 只有 `FetchAll` 自己认识，HTTP 客户端不认识它。`context.Context` 是标准库统一的「停止通知」：HTTP 客户端、数据库、子进程都收它，于是一次停止能从最外层一直传到对方的服务。[1.2](../../stage-1/1-2-async-concurrency-cancel/) 里把 `AbortSignal` 交给 `fetch`，做的是同一件事。
+
+这一节把 10.4 的抓取器改成能一路取消的版本。10.6 的 HTTP 服务里，每个请求自带一个 context，用户关掉页面它就取消；10.8 的任务执行器也靠它限时和叫停。
 
 ## 原理
 
-### 传下去的是同一个取消信号
+这一节的例子都在刚才的 `examples` 目录里运行。
 
-截止时间（deadline）是任务该停止的时刻。`context.WithTimeout` 从父 context 派生出一个有超时限制的 context。父 context 取消时，派生的 context 也会收到通知。把 `ctx` 作为函数的第一个参数，就能从入口一路传给实际等待的函数。
+### context 是一个装着停止通知的接口
 
-```text
-main 创建带超时的 ctx
-  └─ runTasks(ctx, tasks) 等待所有结果或取消
-       └─ doWork(ctx, task) 等待计时器或取消
+它只有四个方法：
+
+```text title="go doc context.Context（去掉注释）"
+type Context interface {
+	Deadline() (deadline time.Time, ok bool)
+	Done() <-chan struct{}
+	Err() error
+	Value(key any) any
+}
 ```
 
-<Figure
-  name="stage-10/10-5-context-cancellation/context-cancellation"
-  caption="图 1　取消信号沿任务编排传到每个工作函数"
-  alt="父 context 把截止时间和取消信号传给 runTasks，runTasks 把同一个 context 交给各个 doWork。每个工作函数等待计时器或 Done，结束时释放自己的资源。"
-/>
+- `Done()` 返回一个 channel，取消时它被**关闭**。10.4 讲过，关闭的 channel 每次接收都立刻返回，所以有多少个 goroutine 在等都能同时收到通知。10.4 里的 `stop` 和 `quit` 就是手工做的 `Done()`。
+- `Err()` 没取消时是 `nil`，取消后说明是哪一种。
+- `Deadline()` 是截止时间，`Value()` 取随请求携带的数据，后面分别讲。
 
-### 每一层都要响应自己的等待
+这个接口里没有 `cancel` 方法。能叫停的人和听通知的人是分开的，和 `AbortController`、`AbortSignal` 分成两个对象一样：
 
-当 `ctx.Done()` 关闭时，用 `ctx.Err()` 取原因。由截止时间触发时返回 `context.DeadlineExceeded`，提前调用 `cancel()` 时返回 `context.Canceled`。本课的 `main` 用 `defer cancel()`，让提前完成的任务也及时释放 context 的资源。
+| 要做的事 | JavaScript | Go |
+| --- | --- | --- |
+| 建一个能取消的 | `new AbortController()` | `ctx, cancel := context.WithCancel(父)` |
+| 叫停 | `controller.abort(原因)` | `cancel()`，`WithCancelCause` 的可以带原因 |
+| 看有没有取消 | `signal.aborted` | `ctx.Err() != nil` |
+| 等通知 | 监听 `abort` 事件 | `<-ctx.Done()`，通常放进 `select` |
+| 限时 | `AbortSignal.timeout(ms)` | `context.WithTimeout(父, 时长)` |
+| 取原因 | `signal.reason` | `context.Cause(ctx)` |
 
-```go file="../../../../lessons/stage-10/10-5-context-cancellation/solution/main.go" lines="57-66"
+对不上的地方有两处。JavaScript 的几个信号各自独立，要用 `AbortSignal.any` 拼起来；Go 的 context 必须从一个**父 context** 派生，天生连成一棵树。另外 context 还能带数据，`AbortSignal` 不能。
+
+用起来有一条全社区遵守的约定：**ctx 是函数的第一个参数，名字就叫 `ctx`**。在签名里看到它，就知道这个函数可以中途叫停。
+
+### 取消只往下传
+
+程序的入口用 `context.Background()` 当根，它永远不会取消。每往下一层，就从收到的 ctx 派生一个自己的：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/tree/main.go" region="tree"
 ```
 
-`runTasks` 收到取消信号就可以结束收集，每个 `doWork` 也要自己停止等待。收集结束后，晚到的工作仍可能尝试发送一条消息。确定每个工作最多发一条时，可以给通道留足容量。也可以在发送时加上 `ctx.Done()` 分支，允许取消后退出发送。
+```text title="go run ./tree 的输出（节选）"
+② 取消 search
+  request： <nil>
+  ├─ search： context canceled
+  │  └─ notes： context canceled
+  └─ model： <nil>
+③ 取消 request
+  request： context canceled
+  ├─ search： context canceled
+  │  └─ notes： context canceled
+  └─ model： context canceled
+```
+
+<Figure name="stage-10/10-5-context-cancellation/context-tree" caption="图 1　取消 search 之后，它的下级一起取消，上级和旁边的不受影响" alt="一棵 context 树。根是 context.Background，下面是 request，request 下面有 search 和 model 两个分支，search 下面是 notes。调用 cancelSearch 之后，search 和 notes 的 Err 是 context canceled，request 和 model 的 Err 仍是 nil。取消只从上往下传，要让上一层知道靠函数返回 error，ctx.Value 则是从自己往根的方向找。" />
+
+检索失败了可以只停检索，不影响旁边已经在跑的模型调用；用户关掉页面，取消最上面的 `request`，全部一起停。
+
+所以中途某一层写了 `context.Background()`，它就成了一棵新树的根，上面再怎么取消都传不到它。业务函数里几乎不应该出现 `Background()`；还没想好该接哪个 ctx 时，标准库提供了 `context.TODO()`，行为一样，名字提醒你回来改。
+
+### 截止时间逐层收紧
+
+`WithTimeout` 说「给多久」，`WithDeadline` 说「到几点」，前者内部就是用现在的时间加上时长去调后者。派生时写得比父级宽松没有用：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/budget/main.go" region="layers"
+```
+
+`left` 是示例里的小函数，用 `ctx.Deadline()` 算出还剩多久：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/budget/main.go" region="left"
+```
+
+```text title="go run ./budget 的输出（节选）"
+Background： 没有截止时间
+请求总共给 300ms： 还剩 300ms
+过了 100ms： 还剩 200ms
+抓取这一步写了 1s： 还剩 200ms
+```
+
+抓取这一步写了 1 秒，实际只剩 200 毫秒。这正是想要的：每一层只写自己最多用多久，总时限由最外层把住，不会因为某一层写得太大而超支。
+
+反过来，也可以主动留出一段。检索把时间全用光的话，后面拼答案就没有时间了：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/budget/main.go" region="reserve"
+```
+
+```text title="go run ./budget 的输出（节选）"
+检索最多用： 还剩 150ms
+```
+
+<Figure name="stage-10/10-5-context-cancellation/deadline-budget" caption="图 2　request 的截止时间是所有下级的上限，search 主动提前 50 毫秒结束" alt="横轴是毫秒。request 从 0 到 300。source 从 100 开始，写的是 1 秒，实际到 300 为止，超出的部分用不上。search 用 WithDeadline 设成 250 截止。剩下的 250 到 300 留给拼答案这一步。红线标在 300，是 request 的截止时间。" />
+
+### Err 说是哪一种，Cause 说为什么
+
+`Err()` 只有两种结果：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/cause/main.go" region="err"
+```
+
+```text title="go run ./cause 的输出（①）"
+① 只看 Err
+  手动取消： context canceled
+  时间到了： context deadline exceeded
+```
+
+对应的变量是 `context.Canceled` 和 `context.DeadlineExceeded`，用 10.3 讲的 `errors.Is` 判断。
+
+两种常常不够用。同样是「时间到了」，是这一个地址太慢，还是整批都没时间了？带 `Cause` 的几个函数能把原因一起存进去，再用 `context.Cause` 取出来：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/cause/main.go" region="cause"
+```
+
+```text title="go run ./cause 的输出（②）"
+② Err 只有两种，Cause 说得出原因
+  WithCancelCause： context canceled | 用户点了停止
+  WithTimeoutCause： context deadline exceeded | 这个地址太慢
+  它的下级： context canceled | 用户点了停止
+  没给原因时： true
+```
+
+三条规则：只有第一次取消的原因算数；下级被上级取消时，继承上级的原因；没给原因时，`Cause` 和 `Err` 是同一个值。练习的 `FetchAll` 就靠第一条留下最初的那个失败。
+
+这里有个容易漏的地方。标准库的 HTTP 客户端被取消时，返回的是 `Cause`，不是 `Err`：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/cause/main.go" region="http"
+```
+
+```text title="go run ./cause 的输出（③）"
+③ HTTP 客户端返回的是 Cause
+  是 errUserStopped： true
+  是 context.Canceled： false
+```
+
+上层用 `WithCancelCause` 给了原因以后，底层代码再写 `errors.Is(err, context.Canceled)` 就认不出来了。要问「我收到的 ctx 是不是已经取消」，直接看 `ctx.Err() != nil`，不要去猜返回的错误。1.2 里先看 `signal.aborted`、不看错误名，是同样的道理。
+
+> 这是 Go 1.23 起的行为。更早的版本里，HTTP 客户端返回的是 `context.Canceled`。`ctx.Err() != nil` 在哪个版本都对。
+
+### 每个 cancel 都要调用
+
+派生的 context 会挂在父级下面，带时限的还有一个计时器。`cancel` 除了发出取消，还负责把它从父级摘掉、停掉计时器。不调用的话，要等到时间到或父级取消才会释放：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/leak/main.go" region="measure"
+```
+
+```text title="go run ./leak 的输出（数字取决于机器）"
+每次都调用 cancel：多占 0 MB
+从不调用 cancel：  多占 29 MB
+```
+
+十万次调用留下约 30 MB，一小时后才慢慢还回来。一个父级活得和进程一样久的服务，每来一个请求漏一个，内存就会一直涨。1.2 里在长期存在的 signal 上挂监听器不摘，是一样的漏法。
+
+所以写法是固定的：**派生之后，下一行就是 `defer cancel()`**。任务提前做完也要调用；重复调用没有副作用。`go vet` 能查出漏掉的分支：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/broken/lostcancel.go" region="code"
+```
+
+```text title="go vet broken/lostcancel.go 的输出（节选）"
+broken/lostcancel.go:13:2: the cancel function is not used on all paths (possible context leak)
+broken/lostcancel.go:15:3: this return statement may be reached without using the cancel var defined on line 13
+```
+
+把 `defer cancel()` 挪到 `if` 前面就好了。
+
+### 取消是协作式的
+
+`cancel()` 只是关闭一个 channel，不会打断任何代码。下面的函数收了 ctx，却没有看它：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/cooperate/main.go" region="stubborn"
+```
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/cooperate/main.go" region="polite"
+```
+
+```text title="go run ./cooperate 的输出（限时 50 毫秒，数字取决于机器）"
+不看 ctx  ：用了 930ms，错误 <nil>
+每一万次看：用了 50ms，错误 context deadline exceeded
+```
+
+限时早就过了，`score` 照样算到最后，还返回了成功。纯计算的循环要自己隔一段看一眼 `ctx.Err()`；每次循环都看会拖慢计算，隔上万次看一次就够。
+
+会等待的代码，把 `ctx.Done()` 和要等的东西放进同一个 `select`，不要只在开头检查一次：检查之后还可能等很久。
+
+几门语言叫停的办法放在一起：
+
+| | 怎样通知 | 在哪里生效 | 停不下来的情况 |
+| --- | --- | --- | --- |
+| JavaScript | 逐层传 `signal` | 理会它的代码 | 没传或没理会 |
+| Go | 逐层传 `ctx` | 理会它的代码 | 没传或没理会 |
+| asyncio | `task.cancel()` | `await` 处抛异常 | 不挂起；吞掉异常 |
+| Tokio | 丢弃 Future 或 `abort()` | 下一个 `.await` | 不挂起 |
+| Java | `interrupt()` 立标志 | `sleep`、`wait` 等抛异常 | 不查标志；吞掉异常 |
+
+Go 和 JavaScript 是一类：函数的签名里要有它，每一层都要接着往下传。Python、Rust 和 Java 不用传参数，取消能直接找到正在等的那个地方。代价是 Python 和 Rust 的任务在每个 `await` 处都可能中断，Go 的函数只在你写了检查的地方提前返回。
+
+### 对方不收 ctx 怎么办
+
+标准库里会等待的操作大多有收 ctx 的版本：`http.NewRequestWithContext`、`db.QueryContext`、`exec.CommandContext`。优先用它们。遇到不收 ctx 的老函数，有两种补救。
+
+第一种，对方有别的办法叫停，比如关闭连接、设置截止时间。用 `context.AfterFunc` 登记一个动作，ctx 取消时在单独的 goroutine 里执行：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/afterfunc/main.go" region="read"
+```
+
+```text title="go run ./afterfunc 的输出"
+等了 100ms，是超时：true
+```
+
+它返回的 `stop` 用来撤销登记，读完了就不再需要这个动作。这条连接的截止时间已经被改过，还想接着用的话要先改回来。
+
+第二种，对方完全没有办法叫停，只能让调用方先走：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/nocontext/main.go" region="wait"
+```
+
+```text title="go run ./nocontext 的输出"
+[0.0s] 开始，还有 1 个 goroutine
+[0.1s] 调用方先走了：context deadline exceeded，还有 2 个 goroutine
+[0.4s] convert 跑完了，还有 1 个 goroutine
+```
+
+调用方 0.1 秒就走了，`convert` 还在后台占着一个 goroutine，直到自己跑完。这和 1.2 里的 `Promise.race` 一样，只是不等了，没有停下。channel 要留一个空位，否则没人接收，那个 goroutine 就永远退不出去。如果 `convert` 会一直卡住，这种写法每次都漏一个，只能把它放到单独的进程里，用 `exec.CommandContext` 结束进程。
+
+### 取消之后还要做的事
+
+用户点了停止，这次检索仍然要记进数据库：谁发起的、抓到哪一步。这时手里的 ctx 已经取消，拿它去写数据库会直接失败。三种写法对比：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/cleanup/main.go" region="compare"
+```
+
+```text title="go run ./cleanup 的输出"
+① 直接用原来的 ctx
+  请求 ID "r5"，有时限 false，结果 context canceled
+② 换成 Background
+  请求 ID ""，有时限 false，结果 <nil>
+③ WithoutCancel 再加自己的时限
+  请求 ID "r5"，有时限 true，结果 <nil>
+```
+
+`context.WithoutCancel` 返回的 context 不跟着父级取消，也没有截止时间，但父级带的数据还在。它没有时限，所以一定要再套一层 `WithTimeout`，不然数据库卡住时收尾也跟着卡住。
+
+### ctx 里该放什么数据
+
+`WithValue` 也是派生一层，多带一对 key 和 value。取的时候从自己开始往根的方向找。规范的写法是把 key 的类型藏在包里，对外给两个函数：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/values/main.go" region="key"
+```
+
+`struct{}` 不占空间，`requestIDKey{}` 只用来当标记。类型小写开头，别的包写不出一样的 key，也就不会撞上。用字符串当 key 会撞：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/values/main.go" region="clash"
+```
+
+```text title="go run ./values 的输出"
+① 下级取到 "r1"，没放过时取到 ""
+② 用字符串当 key： 用户 u7
+```
+
+该放的是**跟着一次请求走、每一层都可能用到、少了它功能也照常**的数据：请求 ID、追踪信息、登录用户。中间件放进去，写日志的地方取出来，中间的函数不用管。
+
+不该放的是函数的参数、数据库连接、配置。`Value` 返回 `any`，编译器查不出漏放和放错，从签名也看不出这个函数还依赖别的东西。React 里拿 Context 代替 props 会遇到同样的麻烦。
+
+ctx 本身也有不该放的地方。它属于一次调用，不要存进结构体的字段。下面的 `storedClient` 创建时记下了 ctx，留给后面的请求接着用：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/stored/main.go" region="stored"
+```
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/stored/main.go" region="use"
+```
+
+```text title="go run ./stored 的输出"
+存在结构体里，第一个请求： <nil>
+存在结构体里，第二个请求： context canceled
+当参数传，第二个请求： <nil>
+```
+
+第二个请求好好的，却因为第一个请求结束而失败。对象活得比请求久，ctx 就要由每次调用传进来。从签名上看也更清楚：`Search(ctx, query)` 一眼就知道能叫停，存在字段里的看不出来。[官方博客](https://go.dev/blog/context-and-structs)专门讲过这件事。
+
+最后一条：不要传 `nil`，还不知道用哪个就传 `context.TODO()`。
+
+### 函数那么多，用哪个
+
+| 要做的事 | 用 |
+| --- | --- |
+| 自己决定什么时候停 | `WithCancel`，要说明原因就用 `WithCancelCause` |
+| 最多等多久 | `WithTimeout`，要和别的超时分得开就用 `WithTimeoutCause` |
+| 到某个时刻为止 | `WithDeadline`、`WithDeadlineCause` |
+| 取消时顺便做一件事 | `AfterFunc` |
+| 取消之后还要收尾 | `WithoutCancel` 加 `WithTimeout` |
+| 带上请求 ID | `WithValue` |
+
+带 `Cause` 的几个里，`WithCancelCause` 从 Go 1.20 开始有，`WithTimeoutCause`、`WithDeadlineCause`、`AfterFunc`、`WithoutCancel` 从 1.21 开始有。
 
 ## 动手写
 
-在仓库根目录运行以下命令。接下来的修改都在 `workspace/10.5/main.go`，每一步改完都回仓库根目录运行判题。
+回到仓库根目录，把起始代码复制到 `workspace/10.5`：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 10.5" />
+
+| 文件 | 内容 |
+| --- | --- |
+| `fetcher.go` | 类型和请求 ID 已经写好，四个函数由你来写 |
+| `fetcher_test.go` | 你自己的测试，随便改 |
+| `cmd/demo/main.go` | 起一个本机资料服务，用五种情况运行你的抓取器，不用改 |
+| `go.mod` | 模块路径和 Go 版本，不用改 |
+
+和 10.4 相比，`Fetch` 的第一个参数变成了 ctx，`FetchAll` 的 `stop` 也会换成它：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/solution/fetcher.go" region="types"
+```
+
+四步合起来是一条完整的取消链：`FetchAndRecord` 调 `FetchAll`，`FetchAll` 通过 `LimitEach` 调 `Get`，`Get` 把 ctx 交给 HTTP 请求。每一步都先写测试，看它失败，再写实现。
+
+### 第 1 步：Get 把 ctx 交给请求
+
+测试起一个不肯回答的本机服务，50 毫秒后取消，再看服务端有没有发现调用方走了。加到 `fetcher_test.go` 末尾：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step1/fetcher_test.go" region="test-get"
+```
+
+`httptest.NewServer` 在本机的随机端口上起一个真的 HTTP 服务，参数是处理函数，10.6 会细讲。`r.Context()` 是这次请求自带的 ctx，客户端断开它就取消。
+
+测试文件的导入换成：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step1/fetcher_test.go" lines="3-10"
+```
 
 ```bash
-pnpm lesson start 10.5
-pnpm lesson test 10.5
+cd workspace/10.5
+go test
 ```
 
-起始代码通过 **4 / 6** 条。`doWork` 只等计时器，即使 `runTasks` 已经收到取消并返回，它仍会等计时器到期。
-
-### 第 1 步　让单个工作响应取消
-
-修改 `doWork`，用一个 `select` 等待计时器和 `ctx.Done()`。计时器分支返回处理结果，取消分支返回 `ctx.Err()`。`defer timer.Stop()` 在这两条路径上都会执行。
-
-```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step1/main.go" lines="15-24"
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestGetStops (1.00s)
+    fetcher_test.go:42: 取消后返回 还没有实现
+    fetcher_test.go:47: 过了 1 秒，服务端还在处理
 ```
 
-改完通过 **6 / 6** 条。起始代码的 `runTasks` 已经传递 `ctx` 并监听取消，也为结果和错误留足了通道容量。接下来两步用同样的判题对照两种收集写法。
+把 `fetcher.go` 的导入换成：
 
-### 第 2 步　用一个通道收集带位置的结果
-
-替换 `runTasks`。每个 goroutine 仍调用 `doWork(ctx, task)`，再把输入下标、结果和错误一起发到 `completed`。通道容量等于任务数，每个任务只发一次，所以收集方提前返回也能容纳剩余消息。收集方按下标写入结果，收到工作错误或取消通知就返回。
-
-```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step2/main.go" lines="26-56"
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step1/fetcher.go" lines="4-11"
 ```
 
-仍通过 **6 / 6** 条。按输入顺序返回是这个快照额外演示的行为。
+再替换 `Get`：
 
-### 第 3 步　给发送操作加上取消分支
-
-用下面两段连起来替换 `runTasks`。这个快照改回结果和错误各用一个通道，收集到结果就追加到切片。在两个发送位置都监听 `ctx.Done()`，让工作在发送遇到阻塞时也能响应取消。
-
-```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step3/main.go" lines="26-44"
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step1/fetcher.go" region="get"
 ```
 
-```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step3/main.go" lines="45-61"
+- `http.Get(url)` 更短，但它不收 ctx，只能等对方答完。要能取消，就先用 `http.NewRequestWithContext` 建请求，再交给客户端的 `Do`。
+- ctx 管到正文读完为止。响应头已经到了，正文传到一半时取消，`io.ReadAll` 也会返回错误。
+- `err` 不是 `nil` 只说明没拿到响应。404、500 都算拿到了响应，要自己看 `StatusCode`，和 `fetch` 要看 `response.ok` 一样。
+- `resp.Body` 用完必须 `Close`。404 时没有读正文就返回，不关的话这条连接会一直占着。拿到响应就写 `defer`，从哪里返回都会执行。
+- `http.DefaultClient` 没有超时，对方不回答就一直等。它的时限全靠 ctx，下一步来加。
+
+`go test` 通过后，回到仓库根目录运行 `pnpm lesson test 10.5`，9 条要求中应满足 2 条。
+
+### 第 2 步：LimitEach 给每次抓取限时
+
+单个地址限时和整批限时要分得开。测试两种情况：自己的限时先到，报 `ErrTooSlow`；外层先到期，报外层的原因。
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step2/fetcher_test.go" region="test-limit"
 ```
 
-仍通过 **6 / 6** 条。第 1 步和参考答案的收集写法相同，依靠足够大的通道容量完成收尾。第 3 步额外演示了发送时如何响应取消。
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestLimitEachTellsWhoStopped (0.00s)
+    fetcher_test.go:63: 自己的限时先到，返回 还没有实现
+    fetcher_test.go:70: 外层先到期，返回 还没有实现
+```
+
+替换 `LimitEach`：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step2/fetcher.go" region="limit-each"
+```
+
+- 它收一个 `Fetch`，返回一个多了限时的 `Fetch`，和 JavaScript 里包一层函数的高阶函数一样。`FetchAll` 不用知道有没有限时。
+- 派生出来的变量还叫 `ctx`，盖住外层那个，后面就不会误用没有限时的版本。这是 Go 里常见的写法。
+- 外层先到期时，派生出来的 ctx 继承外层的原因，`Cause` 就不会是 `ErrTooSlow`。只看 `Err()`，两种都是 `DeadlineExceeded`，分不出来。
+- `fetch` 没有出错就照常返回。正好在最后一刻抓完的，结果仍然有用。
+
+判题应满足 4 条。
+
+### 第 3 步：FetchAll 用一个 ctx 换掉三样东西
+
+10.4 的 `FetchAll` 里有 `quit`、`sync.Once` 和 `firstErr` 三样：一个用来通知，一个保证只通知一次，一个记住最初的错误。`WithCancelCause` 把它们合成了一样。
+
+测试让 `/bad` 失败，另外两个一直等到有人叫停：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step3/fetcher_test.go" region="test-all"
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestFetchAllStopsTheOthers (0.00s)
+    fetcher_test.go:90: 得到 还没有实现，期望 连接被重置
+```
+
+`fetcher.go` 的导入加上 `sync`，替换 `FetchAll`：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/steps/step3/fetcher.go" region="fetch-all"
+```
+
+一个地址失败之后，事情按这个顺序发生：
+
+<Figure name="stage-10/10-5-context-cancellation/cancel-chain" caption="图 3　取消沿着 ctx 往下传到服务端，错误沿着返回值往上回到 FetchAll" alt="时序图，参与者是 FetchAll、抓 /bad、抓 /a、服务端。FetchAll 用同一个 ctx 启动两个抓取，抓 /a 向服务端发出 GET /a。抓 /bad 返回连接被重置，FetchAll 调用 cancel 把这个原因记进 ctx，ctx.Done 关闭，抓 /a 断开连接，服务端的 r.Context 取消，停止计算。抓 /a 返回被取消，FetchAll 的 Wait 结束，返回 Cause，也就是抓取 /bad：连接被重置。" />
+
+- 传给 `fetch` 的必须是派生出来的 ctx。传外层的，`cancel` 通知不到它。
+- `/a` 被连累之后也会返回错误，也会调用 `cancel`，但原因只记第一次，不会盖掉 `/bad` 的失败。
+- 最后看 `context.Cause(ctx)`：没有人取消过就是 `nil`；有任务失败，是那个失败；外层取消，是外层的原因。这一句要写在 `defer cancel(nil)` 执行之前，也就是 `return` 之前。
+- `cancel(nil)` 的意思是「没有特别的原因」，全部成功时用它释放资源。
+- `wg.Wait()` 没有省。取消只是通知，要等每个 goroutine 真的退出，`FetchAll` 才能返回，不然调用方以为结束了，后台还有请求在收尾。
+- 循环里先看一眼 `ctx.Err()`，已经取消就不再启动下一个。
+
+`go test -race` 通过，判题应满足 8 条。
+
+写到这里，再看 10.4 用过的 `errgroup`。它也有带取消的版本。`errgroup.WithContext` 多返回一个 ctx，有一个任务失败就取消它：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/examples/errgroup/main.go" region="code"
+```
+
+想看结果的话，另开一个终端，进入 `lessons/stage-10/10-5-context-cancellation/examples`，用 `go run -C errgroup .` 运行。它依赖标准库之外的包，第一次运行会先下载：
+
+```text title="运行输出（前两行的先后会变）"
+第 2 个停下，原因：第 1 个失败了
+第 0 个停下，原因：第 1 个失败了
+0.0 秒后返回：第 1 个失败了
+```
+
+和 10.4 那次相比，换成 `WithContext` 只是多了一个通知，停不停仍然要看任务自己有没有等这个 ctx。它就是 `FetchAll` 里 `cancel`、`WaitGroup` 和第一个原因的组合，工作里可以直接用。`Wait` 返回后这个 ctx 也会取消，之后的事不要再用它。
+
+### 第 4 步：被取消了也要留下记录
+
+测试传一个已经取消的 ctx 进去，检查保存时收到的 ctx 是不是还能用：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/solution/fetcher_test.go" region="test-record"
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestFetchAndRecordAfterCancel (0.00s)
+    fetcher_test.go:110: 得到 还没有实现，期望 context canceled
+    fetcher_test.go:113: 没有保存记录
+```
+
+替换 `FetchAndRecord`，再删掉已经用不到的 `errTODO`：
+
+```go file="../../../../lessons/stage-10/10-5-context-cancellation/solution/fetcher.go" region="record"
+```
+
+- `saveCtx` 单独起名，不盖住 `ctx`：这里两个都有用，名字要分清。
+- 抓取和保存都失败时，用 10.3 讲的 `errors.Join` 把两个错误一起交出去。
+
+判题应满足全部 9 条。最后运行自己的完整版本，看取消有没有传到服务端：
+
+<Command step={2} title="看自己代码的效果" command="pnpm lesson demo 10.5 --mine" />
+
+```text title="运行输出（节选，同一时刻的几行先后会变）"
+② 有一个太慢
+  [0.8s] 服务端：/policy/5s 的调用方走了，不算了
+  [0.8s] 记录：请求 r2，抓到 0 个，错误：抓取 /policy/5s：这个地址太慢，超过了 800ms
+  [0.8s] 有一个资料源太慢：抓取 /policy/5s：这个地址太慢，超过了 800ms
+④ 整批只给 0.5 秒
+  [0.5s] 服务端：/notes/600ms 的调用方走了，不算了
+  [0.5s] 服务端：/policy/700ms 的调用方走了，不算了
+  [0.5s] 记录：请求 r4，抓到 0 个，错误：context deadline exceeded
+  [0.5s] 整批到时间了：context deadline exceeded
+⑤ 0.2 秒时用户点了停止
+  [0.2s] 服务端：/policy/700ms 的调用方走了，不算了
+  [0.2s] 服务端：/notes/600ms 的调用方走了，不算了
+  [0.2s] 记录：请求 r5，抓到 0 个，错误：context canceled
+  [0.2s] 用户停止了：context canceled
+```
+
+②、④、⑤ 都是提前结束，原因各不相同，服务端每次都知道不用再算。
 
 ## 常见错误
 
-### 把 context 存进结构体
+<Callout type="warning" title="点了停止，界面不转了，对方的服务还在算">
+  中间有一层没有把 ctx 传下去：用了 `http.Get`、`http.NewRequest`，或者写了 `context.Background()`。取消就断在那一层。从最外层往里逐个检查，会等待的调用都换成收 ctx 的版本。
+</Callout>
 
-请求级 context 应该作为参数传递。存进长生命周期结构体会把一次请求的 deadline 带到下一次请求。
+<Callout type="warning" title="整批到时间了，日志却说是某个地址太慢">
+  用 `errors.Is(err, context.DeadlineExceeded)` 判断单个超时。外层到期时底层返回的也是它，分不出是谁的时限。派生时用 `WithTimeoutCause` 写明原因，再看 `context.Cause(ctx)`。
+</Callout>
 
-### 只检查 `ctx.Err()` 一次
+<Callout type="warning" title="服务跑几天内存越涨越高，go vet 提示 possible context leak">
+  派生了 context，没有调用 `cancel`，或者有的分支提前返回漏掉了。它会一直挂在父级下面，直到时间到。派生之后的下一行就写 `defer cancel()`。
+</Callout>
 
-工作函数在检查之后仍可能等待很久。等待计时器或通道时，把 `ctx.Done()` 放进同一个 `select`。等待网络响应时，把 context 传给支持它的请求 API。
+<Callout type="warning" title="明明是一个地址连不上，返回的错误却是 context canceled">
+  一个失败之后取消了其余的，最后返回了被连累的那个的错误，或者返回了 `ctx.Err()`。用 `WithCancelCause` 记下第一个原因，返回 `context.Cause(ctx)`。
+</Callout>
 
-### 取消后继续向无接收者的通道发送
+<Callout type="warning" title="FetchAll 已经返回，日志里还在冒这一批的输出">
+  收到 `ctx.Done()` 就直接返回，没有等 goroutine 退出。取消只是通知，它们还在收尾，可能还会写共享的切片。取消之后仍然要 `wg.Wait()`。
+</Callout>
 
-接收方可能已经返回。发送结果时使用带容量的通道，或同时监听 `ctx.Done()`。
-
-### 把 `context.Background()` 传进每一层
-
-这样会切断上游的取消信号。只有程序入口或测试根节点才创建 Background，业务函数接收并传递已有 context。
+<Callout type="warning" title="用户停止之后，数据库里找不到这次的记录">
+  保存记录时用的是已经取消的 ctx，数据库驱动一看就直接返回错误。用 `context.WithoutCancel(ctx)` 切断取消、保留请求 ID，再加一个自己的时限。
+</Callout>
 
 ## 自测题
 
-<Quiz type="single" question="函数正在等待计时器，想在 deadline 到达后返回，应该怎么写？" options={['把 ctx 存进全局变量并让所有请求共享它', '只在函数开头调用一次 ctx.Err()', '在 select 中同时等待计时器和 ctx.Done()', '收到取消后继续等待并忽略错误']} answer={3} explanation="等待期间要同时监听 ctx.Done()。只检查一次 Err 不能打断已经开始的等待。" />
-<Quiz type="single" question="调用 context.WithTimeout 后通常应该做什么？" options={['把 ctx 保存到全局变量', '在当前函数返回前调用 cancel', '把 deadline 转成字符串再传给下游', '永远不调用 cancel']} answer={2} explanation="cancel 负责释放计时器等资源。即使 deadline 会到达，也应在函数结束时调用它。" />
-<Quiz type="single" question="取消后的 goroutine 为什么可能泄漏？" options={['goroutine 不能使用 channel，也不支持任何取消信号', '结果发送没有接收者，也没有监听 ctx.Done()', 'context 只能用于 HTTP', '取消会自动关闭所有 channel']} answer={2} explanation="接收方返回后，发送方如果一直等待无缓冲 channel，就无法退出。取消路径必须能结束发送。" />
-<Quiz type="single" question="下游函数应该如何获得请求取消信号？" options={['重新创建 context.Background()', '从全局变量读取一个布尔值', '接收上游传入的 context 并继续传递', '只接收一个 deadline 字符串']} answer={3} explanation="传递同一个 context 才能保留取消、deadline 和 values。重新创建 Background 会切断信号。" />
-<Quiz type="single" question="收到 context.Canceled 时，业务函数通常应该怎么处理？" options={['把它当成成功结果', '继续重试直到进程退出', '结束当前工作并把取消错误交给调用者', 'panic 并让整个服务退出']} answer={3} explanation="取消表示调用者不再等待结果。结束当前工作并返回错误可以让上层决定记录、重试或忽略。" />
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`a` 从 `Background` 派生，`b` 从 `a` 派生，`c` 从 `b` 派生，`d` 从 `a` 派生，都用 `WithCancel`。调用 `b` 的 cancel 之后，哪些的 `Err()` 不是 `nil`？"
+  options={['只有 b', 'b 和 c', 'a、b、c', '四个都是']}
+  answer={2}
+  explanation="取消只往下传：b 和它的下级 c。a 是上级，d 是旁边的分支，都不受影响。要让 a 知道出了事，得靠函数返回 error，再由上层决定要不要取消 a。"
+/>
+
+<Quiz
+  type="single"
+  question="收到的 ctx 还剩 200 毫秒。函数里写 `ctx, cancel := context.WithTimeout(ctx, 5*time.Second)`，`defer cancel()`，然后用它发请求，对方一直不回答。多久后返回？"
+  options={['5 秒', '5.2 秒', '一直等，因为对方没有断开', '约 200 毫秒']}
+  answer={4}
+  explanation="下级的截止时间不会晚于上级，写 5 秒不会放宽。最容易误选 5 秒：WithTimeout 看着像重新计时，实际取的是两者里更早的那个。"
+/>
+
+<Quiz
+  type="single"
+  question="下面哪个函数在 ctx 取消后会马上返回？"
+  options={[
+    '开头 `if ctx.Err() != nil { return ctx.Err() }`，然后 `time.Sleep(10 * time.Second)`',
+    '`select` 里等 `time.After(10 * time.Second)` 和 `ctx.Done()`',
+    '收 ctx 参数，里面调用 `http.Get(url)`',
+    '用 `go func() { <-ctx.Done() }()` 监听，自己继续算',
+  ]}
+  answer={2}
+  explanation="取消是协作式的，要在等待的那一刻同时听 ctx。第一个只在开头看了一次，睡下去之后没人看。第三个收了 ctx 却没有交给请求。第四个的 goroutine 收到了通知，但影响不到正在计算的函数。"
+/>
+
+<Quiz
+  type="multi"
+  question="`ctx, cancel := context.WithTimeout(parent, time.Minute)`，任务 10 毫秒就做完并返回了，但忘了调用 `cancel`。哪些说法正确？"
+  options={['计时器和 ctx 会留到一分钟后才释放', '函数返回后会被自动取消', '`go vet` 能查出一部分这类遗漏', '`parent` 会被一起取消']}
+  answer={[1, 3]}
+  explanation="context 不知道函数什么时候返回，没有人调用 cancel，它就挂在 parent 下面直到到期。取消也不会往上传。vet 看得出变量没有在所有分支上用到，看不出存进结构体再也没调用这类情况。"
+/>
+
+<Quiz
+  type="single"
+  question="`stop(errUserStopped)` 取消了一个由 `WithCancelCause` 建的 ctx，正在进行的 HTTP 请求返回了 err。想判断是不是被取消，最稳妥的是？"
+  options={['`errors.Is(err, context.Canceled)`', '`err == context.Canceled`', '`ctx.Err() != nil`', '`err.Error()` 里包含 canceled']}
+  answer={3}
+  explanation="从 Go 1.23 起，HTTP 客户端返回的错误里装的是 Cause，这里是 errUserStopped，前两种和按文字找都会落空。ctx.Err() 在取消后一定不是 nil，和错误被谁包了几层无关。"
+/>
+
+<Quiz
+  type="single"
+  question="用户取消了请求，函数在返回之前要写一条审计日志到数据库，日志里要有请求 ID。用哪个 ctx？"
+  options={[
+    '原来的 ctx，写入很快，来得及',
+    '`context.Background()`，它不会取消',
+    '`context.WithTimeout(ctx, time.Second)`，给它新的一秒',
+    '`WithoutCancel(ctx)` 外面再套 `WithTimeout`',
+  ]}
+  answer={4}
+  explanation="ctx 已经取消，写得再快也会被驱动直接拒绝；从它派生的 WithTimeout 一出生就是取消状态。Background 能写成功，但丢了请求 ID，也没有时限。"
+/>
+
+<Quiz
+  type="single"
+  question="哪一样适合放进 `ctx.Value`？"
+  options={['要抓取的地址列表', '这次请求的追踪 ID', '数据库连接池', '每页显示多少条的配置']}
+  answer={2}
+  explanation="追踪 ID 跟着一次请求走，每层写日志都可能用到，少了它功能也照常。地址列表是函数的参数，连接池和配置属于整个程序；放进 ctx 后编译器查不出漏传，签名里也看不见这份依赖。"
+/>
 
 ## 练习
 
-让 `doWork` 和 `runTasks` 在取消后及时结束。从仓库根目录运行以下命令，依次开始练习、判题和查看自己的运行效果。
+在 `workspace/10.5/fetcher.go` 里按「动手写」实现四个函数。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
 
-```bash
-pnpm lesson start 10.5
-pnpm lesson test 10.5
-pnpm lesson demo 10.5 --mine
-```
+- Get 返回正文；状态码不是 200 时返回错误，并释放连接
+- 取消 ctx 后 Get 马上返回，服务端也看到调用方断开，正文传到一半时也一样
+- LimitEach 到点就停下这一次抓取，返回的错误能认出 ErrTooSlow
+- 外层的 ctx 先取消或先到期时，LimitEach 返回外层的原因，不报 ErrTooSlow
+- FetchAll 的结果和 urls 顺序一致，同时进行的最多 limit 个，也用得满 limit 个
+- 一个地址失败，FetchAll 马上取消其余正在进行的抓取，返回的是那个失败
+- ctx 取消或到期后，FetchAll 不再抓新的，等已经开始的都结束再返回原因
+- LimitEach 和 FetchAll 返回后，它们派生的 ctx 都已经取消，没有留下 goroutine
+- 被取消后 FetchAndRecord 仍能保存记录：保存用的 ctx 没有取消，有自己的时限，带着请求 ID
 
-判题要求如下。
+<Command step={1} title="开始练习" command="pnpm lesson start 10.5" />
 
-- 截止时间会停止正在执行的工作
-- 取消会沿调用链传播
-- 未取消时返回处理结果
-- 并发任务全部完成时返回所有结果
-- 取消后任务编排及时停止
-- 取消后不会遗留工作 goroutine
+<Command step={2} title="判题" command="pnpm lesson test 10.5" />
 
-在示例的 `main` 中，把两个任务的 `Delay` 都改成 `200 * time.Millisecond`，再运行 `pnpm lesson demo 10.5 --mine`。任务的等待时间超过了 context 的 100 毫秒限时。
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 10.5 --mine" />
 
-```text title="运行输出"
-cancelled: context deadline exceeded
-```
+<Note>判题带着 `-race` 运行。电脑上没有 C 编译器时，判题会提醒这次没有检查数据竞争，其余要求照常检查。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 把 `Get` 里的 `NewRequestWithContext(ctx, …)` 改成 `NewRequest(…)`，先猜 demo 的第 ⑤ 幕会在第几秒结束、服务端会不会打印「调用方走了」，再运行看看。
+2. 写一个 `Retry(fetch Fetch, limit time.Duration) Fetch`：第一次返回 `ErrTooSlow` 时再试一次，但用 `ctx.Deadline()` 算出剩下的时间不够 `limit` 时就不试了，直接返回第一次的错误。
 
 ## 小结
 
-把 context 作为函数参数传递，在每个可能等待的地方监听 `Done`。取消路径和成功路径一样需要释放资源。
+- ctx 是第一个参数，从入口一路往下传。取消和截止时间只影响下级，中间断了一层，下面的就收不到。
+- 取消是通知，不是打断。会等待的地方要同时等 `ctx.Done()`，长时间计算要隔一段看一眼 `ctx.Err()`。
+- `Err` 只说「取消了」还是「到期了」，要知道为什么就用 `Cause`。原因只记第一次。
+- 派生之后马上 `defer cancel()`，不调用就会漏。
+- 取消之后仍要等 goroutine 退出再返回。
+- 取消后的收尾用 `WithoutCancel` 加新的时限。
+- ctx 里只放随请求走的数据，函数需要的参数写在签名里。
 
 ## 延伸阅读
 
-- [Go `context` 包](https://pkg.go.dev/context)
-- [Go blog：用 context 管理请求范围的数据、取消和 deadline](https://go.dev/blog/context)
+<ReadingList
+  links={[
+    { title: 'Go 官方文档：context 包', href: 'https://pkg.go.dev/context' },
+    { title: 'Go 博客：Go Concurrency Patterns: Context', href: 'https://go.dev/blog/context' },
+    { title: 'Go 博客：Contexts and structs（为什么不存进结构体）', href: 'https://go.dev/blog/context-and-structs' },
+    { title: 'Go 官方文档：Canceling in-progress operations（取消数据库操作）', href: 'https://go.dev/doc/database/cancel-operations' },
+    { title: 'Go 博客：Pipelines and cancellation', href: 'https://go.dev/blog/pipelines' },
+  ]}
+/>

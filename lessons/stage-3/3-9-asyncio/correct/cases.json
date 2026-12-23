@@ -1,0 +1,172 @@
+{
+  "cases": [
+    {
+      "title": "用 gather 并发，出错时自己取消其余任务并等它们结束",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "    return [task.result() for task in tasks]",
+          "replace": ""
+        },
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": [
+            "    tasks = [asyncio.create_task(fetch_one(url)) for url in urls]",
+            "    try:",
+            "        return list(await asyncio.gather(*tasks))",
+            "    finally:",
+            "        for task in tasks:",
+            "            task.cancel()",
+            "        await asyncio.gather(*tasks, return_exceptions=True)"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "用 wait 等到第一个异常，再取消其余任务",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "    return [task.result() for task in tasks]",
+          "replace": ""
+        },
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": [
+            "    tasks = [asyncio.create_task(fetch_one(url)) for url in urls]",
+            "    try:",
+            "        if tasks:",
+            "            await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)",
+            "            for task in tasks:",
+            "                if task.done():",
+            "                    task.result()",
+            "        return [task.result() for task in tasks]",
+            "    finally:",
+            "        for task in tasks:",
+            "            task.cancel()",
+            "        if tasks:",
+            "            await asyncio.wait(tasks)"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "生产者任务把地址放进队列就结束，分发任务领一个开一个抓取任务",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": "    return [task.result() for task in tasks]",
+          "replace": ""
+        },
+        {
+          "file": "fetcher.py",
+          "find": [
+            "    async with asyncio.TaskGroup() as group:",
+            "        tasks = [group.create_task(fetch_one(url)) for url in urls]"
+          ],
+          "replace": [
+            "    queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()",
+            "    results: dict[int, FetchResult[T]] = {}",
+            "",
+            "    async def produce() -> None:",
+            "        for item in enumerate(urls):",
+            "            await queue.put(item)",
+            "",
+            "    async def store(index: int, url: str) -> None:",
+            "        results[index] = await fetch_one(url)",
+            "",
+            "    async def dispatch() -> None:",
+            "        for _ in urls:",
+            "            index, url = await queue.get()",
+            "            group.create_task(store(index, url))",
+            "",
+            "    async with asyncio.TaskGroup() as group:",
+            "        group.create_task(produce())",
+            "        group.create_task(dispatch())",
+            "    return [results[index] for index in range(len(urls))]"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "手动获取和归还名额，接住取消后重新抛出，解析用 run_in_executor",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with semaphore:",
+            "            response = await _request(client, url, timeout)"
+          ],
+          "replace": [
+            "        await semaphore.acquire()",
+            "        try:",
+            "            response = await _request(client, url, timeout)",
+            "        finally:",
+            "            semaphore.release()"
+          ]
+        },
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": [
+            "        async with asyncio.timeout(timeout):",
+            "            try:",
+            "                response = await client.get(url)",
+            "            except asyncio.CancelledError:",
+            "                raise"
+          ]
+        },
+        {
+          "file": "fetcher.py",
+          "find": "await asyncio.to_thread(parse, response.content)",
+          "replace": "await asyncio.get_running_loop().run_in_executor(None, parse, response.content)"
+        }
+      ]
+    },
+    {
+      "title": "连接失败时重试两次，超时和错误状态不重试",
+      "edits": [
+        {
+          "file": "fetcher.py",
+          "find": [
+            "        async with asyncio.timeout(timeout):",
+            "            response = await client.get(url)"
+          ],
+          "replace": [
+            "        for attempt in range(3):",
+            "            try:",
+            "                async with asyncio.timeout(timeout):",
+            "                    response = await client.get(url)",
+            "                break",
+            "            except httpx.TransportError as error:",
+            "                if attempt == 2 or isinstance(error, httpx.TimeoutException):",
+            "                    raise"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "固定几个协程从队列领地址，解析另开任务；用 wait_for 限时，失败原因在一个 except 里分",
+      "files": "worker-queue"
+    },
+    {
+      "title": "写成类，按位置登记结果；流式读响应体，用 timeout_at 限时",
+      "files": "batch-class"
+    },
+    {
+      "title": "主循环按名额派发，完成一个补一个，不用信号量",
+      "files": "dispatch-loop"
+    }
+  ]
+}

@@ -2,19 +2,20 @@
 lesson: '8.3'
 language: rust
 goals:
-  - 说清函数和结构体里的生命周期标注约束了哪些引用
-  - 写出从原始制度标识借用三个字段的零拷贝解析器
-  - 判断多个引用参数中，哪些输入需要活到结果最后一次使用
-  - 写出能处理中文、字段空白和非法分隔符的切片代码
+  - 说清生命周期标注声明了什么、没有改变什么，以及编译器为什么需要它
+  - 判断一个签名套用了哪条省略规则，返回的引用借自哪个参数
+  - 写出从原始制度标识借用三个字段的零拷贝解析器，处理中文、空白和非法分隔符
+  - "说清 `&'static str` 和 `T: 'static` 的区别，看懂启动线程时的 `E0373` 和 `E0521`"
+  - 判断什么时候该放弃引用，改用拥有的值
 prerequisites:
   - '8.2'
 ---
 
 ## 为什么需要
 
-差旅库的 `travel/expense-policy@v1` 规定住宿每晚最多 500 元，`v2` 提高到 650 元。财务库也有名为 `expense-policy` 的文档。回答「这晚住宿能报多少」之前，要先确认拿到了哪个库、哪篇文档、哪个版本。
+差旅库的 `travel/expense-policy@v1` 规定住宿每晚最多 500 元，`v2` 提高到 650 元。财务库也有名为 `expense-policy` 的文档。回答「这晚住宿能报多少」之前，要先从标识里拆出哪个库、哪篇文档、哪个版本。
 
-运行参考答案。留意最后一幕，筛选用的短字符串已经释放，选中的版本仍然能读。
+写 TypeScript 时用 `split` 拆出三个新字符串就行。Rust 可以做到一个字都不复制：三个字段都是 `&str`，直接指着原文里的三段。运行参考答案，留意最后一幕，筛选用的短字符串已经释放，选中的版本仍然能读。
 
 <Command title="查看参考答案" command="pnpm lesson demo 8.3" />
 
@@ -31,84 +32,595 @@ finance/expense-policy/v2
 同名财务制度被筛掉：true
 ```
 
-三个字段可以直接借用原字符串中的三个片段。这里的「零拷贝」是指解析字段时复用这些字节，组装返回值只需要保存切片。借用的代价是原数据必须活到这些片段用完。到 8.14 写 HTTP 服务时，读请求里的数据也要想清楚这件事。跨出原数据的有效范围还要继续用的内容，需要有所有者。
+这样的解析叫**零拷贝**。代价是三个字段都不拥有文本，原文一被清理，它们就作废。8.2 的规则在一个函数里检查这件事绰绰有余，但数据一旦穿过函数和结构体，编译器就要问：返回的这个引用，到底是从哪个参数借来的？
+
+回答这个问题的写法就是**生命周期标注**，那些 `'a`。它看着吓人，说的只是「这个输出借自那个输入」。8.10 启动线程、8.11 启动异步任务、8.14 写 HTTP 服务时，报错里都会出现它。
 
 ## 原理
 
-### 一个输入，结果借用同一份数据
-
-8.2 里把字符串的一段借出来得到 `&str`。可以把它理解成「从哪个字节开始、总共看多少字节」。把这样的借用存到结构体里，要告诉编译器字段能有效多久。这个有效范围就叫生命周期。
-
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/starter/src/lib.rs" lines="1-6"
-```
-
-`<'a>` 声明一个生命周期参数，`&'a str` 表示每个字段都得在 `'a` 这段时间内有效。三个字段用了同一个名字，所以任何一次使用这个结果时，三份借用都能覆盖那次使用。标注是编译期约束，原字符串什么时候释放仍由所有权和代码的作用域决定。
-
-再看一个只返回文档名的函数：
-
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/signatures.rs" lines="1-5"
-```
-
-这个函数只有 `record` 一个引用参数。Rust 的省略规则会把输出的 `&str` 关联到它。返回结构体时，`PolicyRef<'_>` 的 `'_` 也可以用同一规则推导。如果 `split_once` 找到分隔符，就返回原字符串两侧的切片。这里的 `?` 表示拿到 `Some` 就取出里面的值，拿到 `None` 就从当前函数返回 `None`。8.5 会用它传递带有原因的错误。
-
-在 JS 里，函数回传一个对象引用后，调用者只要还持有它，垃圾回收器就可以沿着引用找到那个对象。Rust 的这三个 `&str` 依赖原 `String` 的所有者留在有效范围内，编译器会检查后续使用是否越过这个范围。
-
-### 两个输入，先问结果可能借自谁
-
-`record_if_library` 同时接收制度标识和筛选库名。它比较库名，命中时把完整标识借回去。
-
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/signatures.rs" lines="7-14"
-```
-
-把 `record` 和输出都标成 `'a`，调用方即可在筛选值离开内部代码块后继续读标识。`filter: &str` 有自己的生命周期，只要在调用中足够长。课里的 `select_policy` 用同样的签名关系返回三个片段。
-
-<Figure name="stage-8/8-3-lifetimes/borrowing-from-record" alt="制度标识 record 供 PolicyRef 的三个字段直接借用。筛选值 filter 只参与库名比较，返回后可以先释放；结果最后一次读取之前，制度标识必须有效。" />
-
-如果函数可能返回两个输入中的任何一个，签名就要把两者都纳入约束。下面的 `choose_record` 先尝试主标识，主标识为空时返回备用标识：
-
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/signatures.rs" lines="16-22"
-```
-
-这里的 `'a` 要同时落在两份借用都有效的范围里。两个字符串可以在不同的花括号里创建。编译器根据签名检查调用方，在同一次调用中选择两份输入都能覆盖的范围。
-
-从仓库根目录编译并运行示例，临时目录也供后面的错误示例使用：
+下面的命令都在示例目录执行。从仓库根目录进入：
 
 ```bash
-lifetimes_demo="$(mktemp -d)"
-rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/signatures.rs -o "$lifetimes_demo/signatures"
-"$lifetimes_demo/signatures"
+cd lessons/stage-8/8-3-lifetimes/examples
+```
+
+### 编译器在检查什么
+
+先看一个没有任何标注的错误：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_dropped.rs" lines="1-12"
+```
+
+```bash
+cargo check -q --bin bad_dropped
+```
+
+```text title="运行输出（节选）"
+error[E0597]: `record` does not live long enough
+  --> src/bin/bad_dropped.rs:9:27
+   |
+ 8 |         let record = String::from(" travel/expense-policy@v2 ");
+   |             ------ binding `record` declared here
+ 9 |         view = normalized(&record);
+   |                           ^^^^^^^ borrowed value does not live long enough
+10 |     }
+   |     - `record` dropped here while still borrowed
+11 |     println!("{view}");
+   |                ---- borrow later used here
+```
+
+`let view;` 先声明名字，后面再赋值，编译器保证赋值之前不会读到它。
+
+四处标注按时间排下来：第 8 行 `record` 出现，第 9 行借给 `view`，第 10 行 `record` 被清理，第 11 行 `view` 还要用。一个引用从借出到最后一次使用的这段范围，就叫它的**生命周期**。编译器检查的只有一件事：每个引用的范围，都要落在被借的值还活着的范围里。
+
+改法有两种：把 `let record` 移到外层，让它活得够久；或者在花括号里面就把 `view` 用完。
+
+JS 里没有这个问题，只要还有人引用，垃圾回收就不会收走对象。Rust 没有垃圾回收，值什么时候清理由所有者的作用域决定，不会因为有人引用就推迟。
+
+### 为什么函数签名里要写
+
+上面的 `normalized` 只有一个参数，返回的引用肯定借自它。参数多了就说不准了：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_ambiguous.rs" lines="1-8"
+```
+
+```bash
+cargo check -q --bin bad_ambiguous
+```
+
+```text title="运行输出（节选）"
+error[E0106]: missing lifetime specifier
+ --> src/bin/bad_ambiguous.rs:1:60
+  |
+1 | fn record_if_library(record: &str, filter: &str) -> Option<&str> {
+  |                              ----          ----            ^ expected named lifetime parameter
+  |
+  = help: this function's return type contains a borrowed value, but the signature does not say whether it is borrowed from `record` or `filter`
+help: consider introducing a named lifetime parameter
+  |
+1 | fn record_if_library<'a>(record: &'a str, filter: &'a str) -> Option<&'a str> {
+  |                     ++++          ++               ++                 ++
+```
+
+看函数体很清楚，返回的只会是 `record`。编译器为什么不自己看？和 8.2 里 `self.record(rule)` 的道理一样：**检查调用处时，只看签名，不看函数体**。函数可能在别人的库里，函数体以后也会改。如果靠函数体推断，作者改一行内部实现，调用方的代码就可能突然编译不过。签名是双方的约定，借自谁必须写在约定里。
+
+`help` 说得很明白：签名没说借自 `record` 还是 `filter`。把答案写上去：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/signatures.rs" lines="7-14"
+```
+
+`<'a>` 声明一个生命周期参数，名字随意，习惯从 `'a` 开始。`record: &'a str` 和返回的 `&'a str` 用同一个名字，读作：**返回的引用借自 `record`，它在用的时候，`record` 必须还活着**。`filter` 没标，说明返回值和它无关，用完就可以清理。
+
+调用方就靠这个签名来检查：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/signatures.rs" lines="24-36"
+```
+
+```bash
+cargo run -q --bin signatures
 ```
 
 ```text title="运行输出"
-筛选字符串释放之后：travel/expense-policy@v2
+筛选字符串释放之后：Some("travel/expense-policy@v2")
 取回备用标识：finance/expense-policy@v2
 标识中的文档名：expense-policy
 ```
 
-### UTF-8 的切片位置以字节为单位
+<Figure
+  name="stage-8/8-3-lifetimes/borrow-timeline"
+  caption="图 1　每个值和每次借用的有效范围"
+  alt="左边是七行代码，右边是四根竖条。record 从第 1 行活到第 7 行。filter 从第 3 行活到第 5 行，花括号结束时被清理。借用 &record 的范围是 'a，从第 4 行调用开始，随返回值 selected 用到第 6 行，落在 record 的范围里。借用 &filter 只在第 4 行，比较完就还了。如果签名把 filter 也标成 'a，&filter 也要撑到第 6 行，超出 filter 的范围，报 E0597。"
+/>
 
-`&str` 引用一段 UTF-8 字节。`差` 占前三个字节，`record[1..]` 从中间切开这个字，会触发 panic。后面的错误示例没有处理这个 panic，所以程序会退出。`get(1..)` 检查边界和范围，遇到这种情况返回 `None`。按 `/` 查找分隔符能直接得到有效的切片边界。
+### 照着 help 全标成 'a，麻烦就转给了调用方
 
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/utf8_boundary.rs" lines="1-8"
+前面那条 `help` 给的改法是两个参数都标 `'a`。这也能编译，意思却变了：返回值可能借自任何一个，两个都要活到返回值用完。有的函数确实如此，比如二选一：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_caller.rs" lines="1-16"
 ```
 
 ```bash
-rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/utf8_boundary.rs -o "$lifetimes_demo/utf8"
-"$lifetimes_demo/utf8"
+cargo check -q --bin bad_caller
+```
+
+```text title="运行输出（节选）"
+error[E0597]: `fallback` does not live long enough
+  --> src/bin/bad_caller.rs:13:33
+   |
+11 |     let chosen = {
+   |         ------ borrow later stored here
+12 |         let fallback = String::from("finance/expense-policy@v2");
+   |             -------- binding `fallback` declared here
+13 |         choose_record(&primary, &fallback)
+   |                                 ^^^^^^^^^ borrowed value does not live long enough
+14 |     };
+   |     - `fallback` dropped here while still borrowed
+```
+
+`primary` 不是空的，实际返回的一定是它，但编译器只看签名，`fallback` 也得活着。`choose_record` 这样标是对的，错在调用方。`record_if_library` 照着标就是给调用方加了不必要的限制。所以标注前先想：**返回值实际可能借自谁？只标它们。**
+
+### 标注不会让任何东西活得更久
+
+初学时最常见的误解是：给引用标上更长的生命周期，它就能活得更久。试一下：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_label.rs" lines="1-8"
+```
+
+```bash
+cargo check -q --bin bad_label
+```
+
+```text title="运行输出（节选）"
+error[E0515]: cannot return reference to local variable `owned`
+ --> src/bin/bad_label.rs:3:5
+  |
+3 |     &owned
+  |     ^^^^^^ returns a reference to data owned by the current function
+
+error: lifetime may not live long enough
+ --> src/bin/bad_label.rs:7:5
+  |
+6 | fn normalized_forever(record: &str) -> &'static str {
+  |                               - let's call the lifetime of this reference `'1`
+7 |     record.trim()
+  |     ^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'static`
+```
+
+两个函数的标注都写得很漂亮，错误照样在。第一个的 `owned` 在函数结束时清理，标什么都改变不了。第二个声称返回的引用永远有效，编译器去核对，发现 `record` 没有这么长。
+
+标注像 TypeScript 的类型注解：它声明一个事实，交给编译器核对，不改变运行时的任何行为。编译完成后标注就消失了，不占内存，也不花时间。遇到「活得不够久」，要改的是值放在哪里、谁拥有它，不是标注。
+
+### 三条省略规则
+
+写了这么多 `&str` 参数都没有标注，是因为编译器会按固定的规则补上。补不出来才要你写。规则有三条：
+
+1. 每个没标注的引用参数，各得到一个自己的生命周期。
+2. 只有一个输入生命周期时，返回的引用都用它。
+3. 参数里有 `&self` 或 `&mut self` 时，返回的引用都用 `self` 的。
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/elision.rs" lines="5-24"
+```
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/elision.rs" lines="26-32"
+```
+
+```bash
+cargo run -q --bin elision
 ```
 
 ```text title="运行输出"
-第一个字节后的片段：None
-按分隔符切：差旅 | 住宿标准@修订二
+travel finance
+expense-policy@v2 v2
+已填写
 ```
+
+逐个对照：
+
+| 你写的 | 编译器补成 | 用到的规则 |
+| --- | --- | --- |
+| `fn library(record: &str) -> &str` | `<'a>(record: &'a str) -> &'a str` | 1、2 |
+| `fn after(&self, separator: &str) -> &str` | `<'s, 'b>(&'s self, separator: &'b str) -> &'s str` | 1、3 |
+| `fn f(a: &str, b: &str) -> &str` | 补不出来，报 `E0106` | 1 之后有两个，2 和 3 都用不上 |
+
+`after` 有两个引用参数，第 2 条用不上，靠第 3 条才补得出来。
+
+规则是按最常见的情况定的，不是分析函数体得出来的，补得对不对要你判断。`or_default` 返回的是 `default`，去掉标注，第 3 条会补成借自 `self`：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_elision.rs" lines="5-13"
+```
+
+```bash
+cargo check -q --bin bad_elision
+```
+
+```text title="运行输出（节选）"
+error: lifetime may not live long enough
+ --> src/bin/bad_elision.rs:8:13
+  |
+6 |     fn or_default(&self, default: &str) -> &str {
+  |                   -               - let's call the lifetime of this reference `'1`
+  |                   |
+  |                   let's call the lifetime of this reference `'2`
+7 |         if self.text.is_empty() {
+8 |             default
+  |             ^^^^^^^ method was supposed to return data with lifetime `'2` but it is returning data with lifetime `'1`
+  |
+help: consider introducing a named lifetime parameter and update trait if needed
+  |
+6 |     fn or_default<'a>(&self, default: &'a str) -> &'a str {
+  |                  ++++                  ++          ++
+```
+
+`'1` 和 `'2` 是编译器给没写名字的生命周期起的代号。最后一处标注说的就是补错了：签名承诺返回借自 `self` 的 `'2`，实际交出去的是 `default` 的 `'1`。所以要自己标。
+
+返回类型里的 `'_` 表示「这里有个生命周期，按省略规则补」。练习里的 `Option<PolicyRef<'_>>` 就是提醒读代码的人：这个结构体里有借来的东西。
+
+### 结构体里放引用
+
+结构体的字段是引用时，必须标注：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_field.rs" lines="1-3"
+```
+
+```bash
+cargo check -q --bin bad_field
+```
+
+```text title="运行输出（节选）"
+error[E0106]: missing lifetime specifier
+ --> src/bin/bad_field.rs:2:14
+  |
+2 |     library: &str,
+  |              ^ expected named lifetime parameter
+  |
+help: consider introducing a named lifetime parameter
+  |
+1 ~ struct PolicyRef<'a> {
+2 ~     library: &'a str,
+  |
+```
+
+函数的参数和返回值能按规则补，结构体没有「输入输出」可以推断，所以不能省。练习的起始代码已经写好了：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/starter/src/lib.rs" lines="1-6"
+```
+
+`PolicyRef<'a>` 读作「里面有借来的东西，借来的东西至少在 `'a` 里有效」。三个字段同名，因为它们借自同一份原文。`derive` 里的 `PartialEq, Eq` 让两个值能用 `==` 比较，测试时方便。
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/sizes.rs" lines="1-25"
+```
+
+```bash
+cargo run -q --bin sizes
+```
+
+```text title="运行输出"
+travel expense-policy v2
+PolicyRef 占 48 字节
+从第 0 个字节开始，长 6
+从第 7 个字节开始，长 14
+从第 22 个字节开始，长 2
+```
+
+<Figure
+  name="stage-8/8-3-lifetimes/policy-ref-memory"
+  caption="图 2　三个字段各指着原文里的一段"
+  alt="栈上的 record 是 24 字节的 String，指向堆上的 travel/expense-policy@v2。栈上的 policy 是 48 字节的 PolicyRef，三个字段各有指针和长度：library 从第 0 个字节起长 6，document 从第 7 个字节起长 14，version 从第 22 个字节起长 2，指向同一份文本，没有复制。"
+/>
+
+含有引用的结构体自己也受限制，不能比被借的值活得久：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_holder.rs" lines="1-13"
+```
+
+```bash
+cargo check -q --bin bad_holder
+```
+
+```text title="运行输出（节选）"
+error[E0597]: `record` does not live long enough
+  --> src/bin/bad_holder.rs:9:23
+   |
+ 6 |     let policy = {
+   |         ------ borrow later stored here
+ 7 |         let record = String::from("travel/expense-policy@v2");
+   |             ------ binding `record` declared here
+ 8 |         PolicyRef {
+ 9 |             library: &record[..6],
+   |                       ^^^^^^ borrowed value does not live long enough
+10 |         }
+11 |     };
+   |     - `record` dropped here while still borrowed
+```
+
+所以 `'a` 会传染：谁的字段里放了 `PolicyRef<'a>`，谁也要带上生命周期参数。觉得到处都是 `'a` 时，往往说明该换成拥有的 `String` 了，后面会讲怎么判断。
+
+### 方法返回的引用，借自谁差别很大
+
+给带引用的结构体写方法，`impl` 后面也要声明 `'a`。下面的读取器一行一行地往下读，不复制原文：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_reader.rs" lines="1-19"
+```
+
+```bash
+cargo check -q --bin bad_reader
+```
+
+```text title="运行输出（节选）"
+error[E0499]: cannot borrow `reader` as mutable more than once at a time
+  --> src/bin/bad_reader.rs:17:18
+   |
+16 |     let first = reader.next_line();
+   |                 ------ first mutable borrow occurs here
+17 |     let second = reader.next_line();
+   |                  ^^^^^^ second mutable borrow occurs here
+18 |     println!("{first} 和 {second}");
+   |                ----- first borrow later used here
+```
+
+`next_line` 返回的明明是原文里的一段，为什么说 `reader` 还被借着？按第 3 条省略规则，返回值借自 `&mut self`。所以只要 `first` 还在用，`reader` 就一直被可变借用着，不能再读下一行。
+
+把返回类型写成 `&'a str`，说明它借自原文，不是借自读取器：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/reader.rs" lines="5-16"
+```
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/reader.rs" lines="18-25"
+```
+
+```bash
+cargo run -q --bin reader
+```
+
+```text title="运行输出"
+travel/v1 和 travel/v2
+读取器已经释放：travel/v1
+```
+
+函数体一个字没改。`first_line` 里的 `reader` 是局部变量，函数结束就清理，返回的那一行仍然有效，因为它借自 `text`。
+
+<Figure
+  name="stage-8/8-3-lifetimes/reader-borrows"
+  caption="图 3　返回类型决定编译器认为结果借自谁"
+  alt="上半部分返回 &str，省略规则让 first 关联到 self，编译器认为 first 借自 reader，first 还在用时 reader 一直被可变借用，第二次调用 next_line 报 E0499。下半部分返回 &'a str，first 直接关联到原文，和 reader 无关，可以接着读下一行。两种情况下 first 实际指向的都是原文。"
+/>
+
+写这类方法时先问：返回的东西是自己拥有的，还是别人借给我的？前者省略就对，后者写 `&'a`。
+
+### 'static 的两种意思
+
+`'static` 是唯一有固定含义的生命周期，它出现在两种位置，意思不一样：
+
+| 写法 | 意思 | 例子 |
+| --- | --- | --- |
+| `&'static str` | 这个引用在整个程序运行期间都有效 | 写在源码里的 `"travel"`，它存在可执行文件里 |
+| `T: 'static` | 这个类型里没有会过期的借用 | `String`、`u32`、`&'static str` 都满足 |
+
+第二种常被误读成「要一直活着」。`String` 随时可以清理，但它满足 `T: 'static`：它自己拥有内容，你想留多久就能留多久，不会因为别人被清理而作废。
+
+启动线程时会遇到第二种。`thread::spawn` 启动一个新线程执行传进去的代码，新线程可能比启动它的函数活得更久，所以要求送进去的东西不含会过期的借用：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_spawn_local.rs" lines="1-7"
+```
+
+```bash
+cargo check -q --bin bad_spawn_local
+```
+
+```text title="运行输出（节选）"
+error[E0373]: closure may outlive the current function, but it borrows `library`, which is owned by the current function
+ --> src/bin/bad_spawn_local.rs:5:32
+  |
+5 |     let worker = thread::spawn(|| println!("核对 {library}"));
+  |                                ^^                 ------- `library` is borrowed here
+  |                                |
+  |                                may outlive borrowed value `library`
+  |
+note: function requires argument type to outlive `'static`
+ --> src/bin/bad_spawn_local.rs:5:18
+  |
+5 |     let worker = thread::spawn(|| println!("核对 {library}"));
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: to force the closure to take ownership of `library` (and any other referenced variables), use the `move` keyword
+  |
+5 |     let worker = thread::spawn(move || println!("核对 {library}"));
+  |                                ++++
+```
+
+`||` 后面是要在新线程执行的代码。它用到了 `library`，默认只是借用。下一行的 `join` 会等线程结束，为什么还不行？又是「只看签名」：`spawn` 的签名没有说调用方一定会等，编译器就按最坏的情况检查，当作 `main` 可能先结束。`help` 建议的 `move` 让它把 `library` 整个拿走，`String` 满足 `'static`，这里照着改就对。
+
+第二种情况加了 `move` 也没用：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_spawn_ref.rs" lines="1-10"
+```
+
+```bash
+cargo check -q --bin bad_spawn_ref
+```
+
+```text title="运行输出（节选）"
+error[E0521]: borrowed data escapes outside of function
+ --> src/bin/bad_spawn_ref.rs:4:18
+  |
+3 | fn check(library: &str) {
+  |          -------  - let's call the lifetime of this reference `'1`
+  |          |
+  |          `library` is a reference that is only valid in the function body
+4 |     let worker = thread::spawn(move || println!("核对 {library}"));
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |                  |
+  |                  `library` escapes the function body here
+  |                  argument requires that `'1` must outlive `'static`
+```
+
+`move` 拿走的是一个引用，它指向的文本仍然是调用方的。改法是先复制一份拥有的，再送进去。写在源码里的文本不用复制，下面的 `const` 定义一个编译时就确定的常量，类型必须写出来：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/spawn.rs" lines="1-16"
+```
+
+```bash
+cargo run -q --bin spawn
+```
+
+```text title="运行输出"
+核对 finance
+核对 travel
+```
+
+8.10 会讲另一种办法 `thread::scope`，它保证线程在函数返回前结束，所以能借用。8.11 的 `tokio::spawn` 有同样的 `'static` 要求。
+
+### 和泛型写在一起时怎么读
+
+标准库的签名经常把生命周期、泛型和约束写在一处。泛型和 trait 约束到 8.6 才讲怎么写，这里先会读：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bounds.rs" lines="3-15"
+```
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bounds.rs" lines="17-34"
+```
+
+```bash
+cargo run -q --bin bounds
+```
+
+```text title="运行输出"
+核对：travel/expense-policy@v2
+备注已经释放：travel/expense-policy@v2
+可以一直留着：自己拥有的文本
+可以一直留着：写在源码里的文本
+可以一直留着：650
+travel/expense-policy@v2 标记 2
+```
+
+按三步拆开 `fn announce<'a, T: Display>(record: &'a str, note: T) -> &'a str`：
+
+1. 尖括号里声明了两个参数：生命周期 `'a` 和类型 `T`。生命周期写在前面。和 TypeScript 的 `<T extends …>` 一样，调用时一般由编译器推断。
+2. 冒号后面是约束：`T` 要能用 `{}` 打印，`Display` 就是这个能力的名字。
+3. 看哪里重复用了 `'a`：`record` 和返回值。所以返回值借自 `record`，和 `note` 无关，`note` 先释放也没关系。
+
+`T: Display + 'static` 的加号表示两个条件都要满足：能打印，并且不含会过期的借用。传一个借来的局部变量就不行：
+
+```bash
+cargo check -q --bin bad_bound
+```
+
+```text title="运行输出（节选）"
+error[E0597]: `record` does not live long enough
+  --> src/bin/bad_bound.rs:9:10
+   |
+ 8 |     let record = String::from("travel");
+   |         ------ binding `record` declared here
+ 9 |     keep(&record);
+   |     -----^^^^^^^-
+   |     |    |
+   |     |    borrowed value does not live long enough
+   |     argument requires that `record` is borrowed for `'static`
+10 | }
+   | - `record` dropped here while still borrowed
+   |
+note: requirement that the value outlives `'static` introduced here
+  --> src/bin/bad_bound.rs:3:22
+   |
+ 3 | fn keep<T: Display + 'static>(value: T) {
+   |                      ^^^^^^^
+```
+
+标注把因果写全了：`keep` 的签名要求 `'static`，所以 `&record` 要一直有效，而 `record` 在第 10 行就清理。末尾的 `note` 指着提出这个要求的地方。
+
+标准库里启动线程的函数，签名的核心部分是 `F: FnOnce() -> T + Send + 'static`。现在能读懂一半：`F` 是一段可以执行的代码，里面不能有会过期的借用。`Send` 留给 8.10。
+
+### 什么时候不该用引用
+
+引用省掉复制，代价是所有者必须在旁边一直活着。下面几种情况，直接存 `String`：
+
+| 情况 | 为什么 |
+| --- | --- |
+| 结果要从函数里带走，而数据是函数里新建的 | 函数结束时数据就清理了 |
+| 结构体要存很久，比如放进缓存、会话 | 原文未必一直在 |
+| 要送进另一个线程或异步任务 | 要满足 `'static` |
+| 为了标注，好几层结构体都要加 `'a` | 省下的复制抵不上这份麻烦 |
+
+常见的做法是解析时借用，要留下时再转成拥有的版本：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/owned.rs" lines="1-29"
+```
+
+```bash
+cargo run -q --bin owned
+```
+
+```text title="运行输出"
+借用：travel v2
+原文已释放：travel v2
+```
+
+`impl PolicyRef<'_>` 里的 `'_` 表示有一个生命周期，但方法里用不到它的名字。
+
+还有一种中间情况：大多数输入原样返回就行，少数要改动。标准库的 `Cow` 两种都能装，`Borrowed` 借用，`Owned` 拥有：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/cow.rs" lines="1-20"
+```
+
+```bash
+cargo run -q --bin cow
+```
+
+```text title="运行输出"
+借用：travel/expense-policy@v2
+新建：差旅/住宿标准@v2
+```
+
+`Cow` 是一个有两种可能的枚举，和 `Option` 一样用 `match` 分辨，8.4 讲怎么定义。如果同一份数据真的要被好几处同时拥有，用 8.8 的 `Rc` 和 `Arc`。
+
+### 结构体不能借用自己的另一个字段
+
+把原文和指着它的标题放进同一个结构体，想法很自然，却写不出来：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_self_ref.rs" lines="1-11"
+```
+
+```bash
+cargo check -q --bin bad_self_ref
+```
+
+```text title="运行输出（节选）"
+error[E0505]: cannot move out of `text` because it is borrowed
+ --> src/bin/bad_self_ref.rs:9:23
+  |
+7 |     let text = String::from("住宿标准\n每晚 650 元");
+  |         ---- binding `text` declared here
+8 |     let title = &text[..12];
+  |                  ---- borrow of `text` occurs here
+9 |     let page = Page { text, title };
+  |                       ^^^^  ----- borrow later used here
+  |                       |
+  |                       move out of `text` occurs here
+```
+
+就算这一步能过也不安全：`Page` 每次被移动，字段都会搬到新的位置，指着自己内部的引用却不会跟着更新。解决办法和 8.2 一样，记位置，不记引用：
+
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/self_range.rs" lines="1-29"
+```
+
+```bash
+cargo run -q --bin self_range
+```
+
+```text title="运行输出"
+标题 住宿标准，全文 27 个字节
+```
+
+`Range<usize>` 就是 `0..12` 这种值的类型。需要标题时现切一段，返回的引用借自 `&self`，省略规则刚好是对的。这个 `Page` 拥有全部内容，可以随意返回、存进缓存、送进线程。
 
 ## 动手写
 
 从仓库根目录运行 `pnpm lesson start 8.3`。这节课只改 `workspace/8.3/src/lib.rs`。起始代码把整行当成每个字段，共通过 0 条。保留现成的 `PolicyRef` 和 `src/main.rs`，每一步都从仓库根目录运行 `pnpm lesson test 8.3`。
 
+用到的几个标准库方法都返回借来的切片，不复制：`split_once(分隔符)` 在第一个分隔符处切成两段，找不到就返回 `None`；`trim()` 去掉两端空白。分隔符找到的位置一定是字符边界，中文也能放心切。
+
 ### 第 1 步：沿两个分隔符借出字段
 
-完整替换 `parse_policy`。先按第一个斜杠拆成库和剩余部分，再在剩余部分里按第一个 `@` 拆成文档和版本。任意一次找不到分隔符就返回 `None`。把三个切片放进 `PolicyRef`，它们还指向原来的字节。
+完整替换 `parse_policy`。先按第一个斜杠拆成库和剩余部分，再在剩余部分里按第一个 `@` 拆成文档和版本。`?` 在找不到分隔符时让函数立即返回 `None`。把三个切片放进 `PolicyRef`，它们还指向原来的字节。
 
 ```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/steps/step1/src/lib.rs" lines="8-17"
 ```
@@ -131,87 +643,109 @@ rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/utf8_boundary.rs -o 
 ```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/steps/step3/src/lib.rs" lines="29-37"
 ```
 
-判题应通过 **8 / 8**。第 3 幕的内部代码块释放筛选值后，仍会打印 `v2`。生命周期标注只约束引用能用多久，返回一个一直有效的固定字符串也可能通过编译。判题会比较每个返回切片与原输入对应片段的起始地址和长度，即使两个字段恰好拼写一样，也能检查各自借自哪里。
+判题应通过 **8 / 8**。第 3 幕的内部代码块释放筛选值后，仍会打印 `v2`。生命周期标注只约束引用能用多久，返回一个一直有效的固定字符串也可能通过编译。判题会比较每个返回切片与原输入对应片段的起始地址和长度，即使两个字段恰好拼写一样，也能检查各自借自哪里。用 `unsafe` 把引用改成 `'static` 同样能编译，但编译器从此不再核对它借自谁，判题不接受。
 
 ## 常见错误
 
-以下命令在仓库根目录运行。若换了终端，先执行 `lifetimes_demo="$(mktemp -d)"`。
+第 2～5 条在示例目录 `lessons/stage-8/8-3-lifetimes/examples` 里运行，第 1、6 条在自己的练习里改出来看。
 
 ### 1. 函数多一个引用参数，突然报 E0106
 
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/ambiguous.rs" lines="1-8"
-```
-
-```bash
-rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/ambiguous.rs -o "$lifetimes_demo/ambiguous"
-```
-
-```text title="运行输出（节选）"
-error[E0106]: missing lifetime specifier
-```
-
-签名里有两个各自独立的输入生命周期，省略规则无法确定输出关联哪一个。即使函数体只返回来自 `record` 的借用，省略规则也只看签名。按上面的 `record_if_library` 给 `record` 和返回切片标同一个 `'a`，调用者也能从接口读出这个关系。
+把 `select_policy` 的签名写成 `(record: &str, expected_library: &str) -> Option<PolicyRef<'_>>`，编译器说缺少生命周期。两个输入各有自己的生命周期，省略规则选不出一个。返回值借自 `record`，就给 `record` 和返回值标同一个 `'a`。
 
 ### 2. 两个库名的文字一样，返回筛选值时却报 E0621
 
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/borrowed_filter.rs" lines="1-8"
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_filter.rs" lines="1-8"
 ```
 
 ```bash
-rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/borrowed_filter.rs -o "$lifetimes_demo/filter"
+cargo check -q --bin bad_filter
 ```
 
 ```text title="运行输出（节选）"
 error[E0621]: explicit lifetime required in the type of `filter`
+ --> src/bin/bad_filter.rs:4:9
+  |
+4 |         Some(filter)
+  |         ^^^^^^^^^^^^ lifetime `'a` required
+  |
+help: add explicit lifetime `'a` to the type of `filter`
+  |
+1 | fn library_if_matches<'a>(record: &'a str, filter: &'a str) -> Option<&'a str> {
+  |                                                     ++
 ```
 
-`library == filter` 只说明两段文字的内容相等。返回 `Some(filter)` 会借用筛选值，签名却只保证标识有效。把命中分支改成返回 `Some(library)`，调用方就能先释放筛选值。
+`library == filter` 只说明两段文字内容相等，它们仍在两个地方。返回 `Some(filter)` 借的是筛选值，签名却说借自 `record`。改成返回 `Some(library)`。照 `help` 给 `filter` 也标上 `'a` 能编译，但调用方就不能先释放筛选值了。
 
 ### 3. 先复制字符串再借用，返回时却报 E0515
 
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/temporary_copy.rs" lines="1-6"
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_local.rs" lines="1-6"
 ```
 
 ```bash
-rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/temporary_copy.rs -o "$lifetimes_demo/copy"
+cargo check -q --bin bad_local
 ```
 
 ```text title="运行输出（节选）"
 error[E0515]: cannot return value referencing local variable `owned`
+ --> src/bin/bad_local.rs:3:5
+  |
+3 |     owned.as_str()
+  |     -----^^^^^^^^^
+  |     |
+  |     returns a value referencing data owned by the current function
+  |     `owned` is borrowed here
 ```
 
-`to_owned()` 创建了自己的字符串，`as_str()` 借到的是它的字节。函数结束就会释放局部字符串 `owned`。直接返回 `record.trim()`，借到的是调用方传进来的字符串。确实需要保留新分配的数据时，可以返回拥有它的 `String`。
+`to_owned()` 新建了一份文本，归局部变量 `owned` 所有，函数结束就清理。直接返回 `record.trim()`，借的是调用方的文本。确实要改动内容时返回 `String`，把所有权交出去。
 
-### 4. 内层解析成功，出块打印结果却报 E0597
+### 4. 只写了一行，却报 E0716 临时值被释放
 
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/owner_dropped.rs" lines="1-12"
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/bad_temporary.rs" lines="1-4"
 ```
 
 ```bash
-rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/owner_dropped.rs -o "$lifetimes_demo/dropped"
+cargo check -q --bin bad_temporary
 ```
 
 ```text title="运行输出（节选）"
-error[E0597]: `record` does not live long enough
+error[E0716]: temporary value dropped while borrowed
+ --> src/bin/bad_temporary.rs:2:16
+  |
+2 |     let view = String::from(" travel ").trim();
+  |                ^^^^^^^^^^^^^^^^^^^^^^^^       - temporary value is freed at the end of this statement
+  |                |
+  |                creates a temporary value which is freed while still in use
+3 |     println!("{view}");
+  |                ---- borrow later used here
+  |
+help: consider using a `let` binding to create a longer lived value
+  |
+2 ~     let binding = String::from(" travel ");
+3 ~     let view = binding.trim();
+  |
 ```
 
-内部代码块结束会释放 `record`，打印 `view` 还需要它的数据。把 `let record` 移到外层，像完整演示里的 `current` 一样活到输出结束。也可以在块内使用完借来的数据。
+`String::from(…)` 建出来的值没有名字，这条语句结束就清理，`trim()` 借到的文本跟着没了。照 `help` 说的，先用 `let` 给它一个名字，再借用。在一行里连着写 `读取(…).trim()` 时很容易碰到。
 
 ### 5. 英文切片能跑，中文标识一输入就崩溃
 
-```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/errors/utf8_boundary.rs" lines="1-4"
+```rust file="../../../../lessons/stage-8/8-3-lifetimes/examples/src/bin/panic_utf8.rs" lines="1-4"
 ```
 
 ```bash
-rustc --edition 2024 lessons/stage-8/8-3-lifetimes/examples/errors/utf8_boundary.rs -o "$lifetimes_demo/bad-utf8"
-"$lifetimes_demo/bad-utf8"
+cargo run -q --bin panic_utf8
 ```
 
 ```text title="运行输出（节选）"
 start byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of string)
 ```
 
-固定索引 `1` 落进了第一个字符的 UTF-8 编码。解析制度标识时用 `split_once` 找分隔符。如果索引来自调用方，可以用 `get` 把无效范围当作解析失败处理。
+生命周期检查管不到切在哪里。范围按字节算，固定的数字会落进汉字中间，8.2 讲过原因。用 `split_once`、`find` 找位置，位置来自别处时用 `get`。
+
+### 6. 给两个参数都标上 'a，演示程序突然编译不过
+
+照着 `E0106` 的 `help` 把 `expected_library` 也写成 `&'a str`，`lib.rs` 能编译，`main.rs` 第 3 幕却报 `E0597`：`expected_library` 在花括号里创建，出来就清理了。调用方没有改，是签名多要求了一件事。去掉它的 `'a`。
 
 ## 自测题
 
@@ -233,10 +767,18 @@ start byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of str
 
 <Quiz
   type="single"
-  question="对字符串 `差旅/住宿标准@修订二` 调用 `get(1..)`，结果是什么？"
-  options={['返回 Some，内容从「旅」开始', '程序退出并打印一个切片边界错误', '返回 Some，内容从第一个字符中间开始', '返回 None']}
+  question="结构体 Reader<'a> 有字段 rest: &'a str。方法 fn next_line(&mut self) -> &str 返回 rest 里的一段。连续调用两次并保留两个结果，会怎样？"
+  options={['编译通过，两个结果都借自原文，互不影响', "编译失败，要写成 -> &'a str 说明借自原文", '编译失败，要先 clone 出一个新的 Reader', '编译通过，但第二次调用后第一个结果变成空文本']}
+  answer={2}
+  explanation="参数里有 &mut self 时，省略规则把返回的引用关联到 self。第一个结果还在用，reader 就一直被可变借用，第二次调用报 E0499。写成 &'a str 说明借自原文，函数体不用改。编译器只看签名，不会因为实际指向原文就放行。"
+/>
+
+<Quiz
+  type="single"
+  question="函数要求 T: 'static。下面哪个值传进去会编译失败？"
+  options={['一个马上就要被清理的 String', '写在源码里的 "travel"', '一个 u32 类型的局部变量', '借自局部 String 的 &str']}
   answer={4}
-  explanation="索引按字节算，「旅」从字节 3 开始，索引 1 处于「差」内部。get 会拒绝无效的起点并返回 None。用方括号按同一个位置切片会触发 panic。"
+  explanation="T: 'static 要求类型里没有会过期的借用。String 和 u32 自己拥有全部内容，按值传进去就归对方，和原来的变量何时清理无关。源码里的文本是 &'static str。借自局部变量的 &str 会随那个 String 一起失效。"
 />
 
 <Quiz
@@ -282,13 +824,19 @@ start byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of str
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 8.3" />
 
-选做：在 `workspace/8.3/src/main.rs` 的 `let selected = {` 下一行加入 `let current = String::from("travel/expense-policy@v2");`。保留外层的 `current` 给第 1 幕使用，第 3 幕在块内借用刚创建的同名字符串。保留块外打印，先预测哪个值活得不够久，再用 `pnpm lesson demo 8.3 --mine` 验证是否报 `E0597`。验证完删掉新增的那一行。
+选做：
+
+1. 在 `workspace/8.3/src/main.rs` 的 `let selected = {` 下一行加入 `let current = String::from("travel/expense-policy@v2");`。保留外层的 `current` 给第 1 幕使用，第 3 幕在块内借用刚创建的同名字符串。保留块外打印，先预测哪个值活得不够久，再用 `pnpm lesson demo 8.3 --mine` 验证是否报 `E0597`。验证完删掉新增的那一行。
+2. 参照 `reader.rs`，在 `src/lib.rs` 里写一个 `PolicyReader<'a>`，方法 `next_policy(&mut self) -> Option<PolicyRef<'a>>` 从多行文本里依次取出下一条格式有效的制度，跳过无效的行。在 `main` 里连取两条，同时打印，确认没有报 `E0499`。
 
 ## 小结
 
-- 生命周期标注给编译器描述借用关系。一个引用输入可按规则省略，多个输入要明确结果可能借自谁。
-- 零拷贝解析用 `&str` 引用原字节。要继续使用结果，必须保证实际提供这些字节的输入有效。
-- 用分隔符确定 UTF-8 切片边界。格式检查约束标识的内容，生命周期检查约束引用能在哪里使用。
+- 生命周期是一个引用从借出到最后一次使用的范围，它要落在被借的值还活着的范围里。
+- 标注说明「返回值借自谁」，让编译器只看签名就能检查调用方。它不延长任何东西的寿命，运行时也不存在。
+- 省略规则：一个输入就跟它，有 `&self` 就跟 `self`，其余要自己写。只标返回值真正可能借自的参数。
+- 结构体里有引用就要带 `<'a>`，方法返回原文的一段时写 `&'a str`，不要让省略规则关联到 `self`。
+- `&'static T` 是一直有效的引用；`T: 'static` 是不含会过期的借用，`String` 也满足。启动线程和异步任务要的是后者。
+- 要存很久、要带出函数、要跨线程时，存拥有的值；指向自己内部时，存下标范围。
 
 ## 延伸阅读
 
@@ -296,8 +844,9 @@ start byte index 1 is not a char boundary; it is inside '差' (bytes 0..3 of str
   links={[
     { title: 'The Rust Programming Language · 生命周期语法、结构体和省略规则', href: 'https://doc.rust-lang.org/book/ch10-03-lifetime-syntax.html' },
     { title: 'Rust Reference · 函数签名的生命周期省略', href: 'https://doc.rust-lang.org/reference/lifetime-elision.html#lifetime-elision-in-functions' },
+    { title: 'Rust By Example · static 的两种用法', href: 'https://doc.rust-lang.org/rust-by-example/scope/lifetime/static_lifetime.html' },
+    { title: 'Rust 标准库 · thread::spawn 的签名和约束', href: 'https://doc.rust-lang.org/std/thread/fn.spawn.html' },
+    { title: 'Rust 标准库 · Cow', href: 'https://doc.rust-lang.org/std/borrow/enum.Cow.html' },
     { title: 'Rust 标准库 · str::split_once', href: 'https://doc.rust-lang.org/std/primitive.str.html#method.split_once' },
-    { title: 'Rust 标准库 · str::get 和字符串切片边界', href: 'https://doc.rust-lang.org/std/primitive.str.html#method.get' },
-    { title: 'Rust 标准库 · ptr::eq 比较切片位置和长度', href: 'https://doc.rust-lang.org/std/ptr/fn.eq.html' },
   ]}
 />

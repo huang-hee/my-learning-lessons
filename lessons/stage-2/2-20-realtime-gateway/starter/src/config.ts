@@ -15,7 +15,9 @@ export interface Config {
   upstreamMaxRetries: number;
   upstreamTimeoutMs: number;
   runBufferSize: number;
+  maxConnections: number;
   maxSubscriptions: number;
+  maxMessagesPerSecond: number;
   maxBufferedBytes: number;
   slowClientTimeoutMs: number;
   closeTimeoutMs: number;
@@ -26,6 +28,7 @@ export class ConfigError extends Error {}
 
 /** Node 定时器能接受的最大值；超过它的值会被当成 1 毫秒 */
 const MAX_INT = 2_147_483_647;
+const MAX_PORT = 65_535;
 
 function list(value: string | undefined): string[] {
   return (value ?? '')
@@ -38,17 +41,21 @@ function integer(
   env: NodeJS.ProcessEnv,
   name: string,
   fallback: number,
-  { allowZero = false } = {},
+  { allowZero = false, max = MAX_INT } = {},
 ): number {
   const raw = env[name];
   if (raw === undefined || raw.trim() === '') return fallback;
   const min = allowZero ? 0 : 1;
-  if (!/^\d+$/.test(raw.trim()) || Number(raw) < min || Number(raw) > MAX_INT) {
-    throw new ConfigError(
-      `环境变量 ${name}=${raw} 不合法：应为 ${min}～${MAX_INT} 之间的十进制整数`,
-    );
+  if (!/^\d+$/.test(raw.trim()) || Number(raw) < min || Number(raw) > max) {
+    throw new ConfigError(`环境变量 ${name}=${raw} 不合法：应为 ${min}～${max} 之间的十进制整数`);
   }
   return Number(raw);
+}
+
+/** 空字符串按没设处理：HOST 是空字符串时 Node 会监听所有网卡 */
+function text(env: NodeJS.ProcessEnv, name: string, fallback: string): string {
+  const value = env[name]?.trim();
+  return value === undefined || value === '' ? fallback : value;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -56,16 +63,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (apiKeys.length === 0) {
     throw new ConfigError('环境变量 API_KEYS 不能为空：写上与 Agent 服务相同的密钥，逗号分隔');
   }
-  const upstreamUrl = (env['UPSTREAM_URL'] ?? 'http://127.0.0.1:4020').replace(/\/+$/, '');
-  try {
-    new URL(upstreamUrl);
-  } catch {
-    throw new ConfigError(`环境变量 UPSTREAM_URL=${upstreamUrl} 不是合法的地址`);
+  const upstreamUrl = text(env, 'UPSTREAM_URL', 'http://127.0.0.1:4020').replace(/\/+$/, '');
+  if (!['http:', 'https:'].includes(URL.parse(upstreamUrl)?.protocol ?? '')) {
+    throw new ConfigError(`环境变量 UPSTREAM_URL=${upstreamUrl} 不是合法的 HTTP(S) 地址`);
   }
   const redisUrl = env['REDIS_URL']?.trim();
   return {
-    host: env['HOST'] ?? '127.0.0.1',
-    port: integer(env, 'PORT', 4030),
+    host: text(env, 'HOST', '127.0.0.1'),
+    port: integer(env, 'PORT', 4030, { max: MAX_PORT }),
     apiKeys,
     upstreamUrl,
     allowedOrigins: list(env['ALLOWED_ORIGINS']),
@@ -78,7 +83,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     upstreamMaxRetries: integer(env, 'UPSTREAM_MAX_RETRIES', 5),
     upstreamTimeoutMs: integer(env, 'UPSTREAM_TIMEOUT_MS', 10_000),
     runBufferSize: integer(env, 'RUN_BUFFER_SIZE', 1_000),
+    maxConnections: integer(env, 'MAX_CONNECTIONS', 1_000),
     maxSubscriptions: integer(env, 'MAX_SUBSCRIPTIONS', 100),
+    maxMessagesPerSecond: integer(env, 'MAX_MESSAGES_PER_SECOND', 200),
     maxBufferedBytes: integer(env, 'MAX_BUFFERED_BYTES', 1_048_576),
     slowClientTimeoutMs: integer(env, 'SLOW_CLIENT_TIMEOUT_MS', 10_000),
     closeTimeoutMs: integer(env, 'CLOSE_TIMEOUT_MS', 5_000),

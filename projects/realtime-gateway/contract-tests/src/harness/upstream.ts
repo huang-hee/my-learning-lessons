@@ -71,6 +71,23 @@ export async function startOwnedUpstream(agent: FakeAgent) {
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
 }
 
+/** 用测试自己给的处理函数当上游：制造假 Agent 服务不会做的事，比如响应发到一半停住。当前用例结束时关闭 */
+export async function startStubUpstream(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<string> {
+  const server = createServer(handler);
+  server.listen(0, '127.0.0.1');
+  await new Promise((resolveListening) => server.once('listening', resolveListening));
+  onTestFinished(
+    () =>
+      new Promise<void>((resolveClosed) => {
+        server.closeAllConnections();
+        server.close(() => resolveClosed());
+      }),
+  );
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
 /** 一个没有程序监听的地址：连上游时立即被拒绝 */
 export async function closedUrl(): Promise<string> {
   const server = createServer();

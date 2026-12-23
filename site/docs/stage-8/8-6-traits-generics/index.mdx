@@ -2,10 +2,11 @@
 lesson: '8.6'
 language: rust
 goals:
-  - 写出供内存和文件后端共同实现的存储 trait
-  - 说清泛型约束和 trait 对象分别在什么时候选中实现
-  - 写出根据运行时选项切换后端的读取入口
-  - 判断制度缺失、空正文和文件读取失败各自应返回什么
+  - 写出带默认方法的 trait，并让几种后端分别实现它
+  - 看懂「trait bound is not satisfied」一类报错，判断是缺实现、缺约束还是缺导入
+  - 说清泛型和 `dyn` 各自怎样找到实现、各付出什么代价，并选出合适的一种
+  - 判断一个 trait 能不能写成 `dyn`，一个 `impl` 有没有违反孤儿规则
+  - 写出能组合任意两个后端的泛型结构体，包括运行时才选出的后端
 prerequisites:
   - '8.2'
   - '8.4'
@@ -16,13 +17,11 @@ prerequisites:
 
 差旅制度工具先从文件读取制度正文。写核对规则的测试时，只想给它几条自备制度。如果业务函数自己打开文件，每个测试都得先创建一套目录。直接改用内存又会丢掉从文件读制度的能力。
 
-把「按身份取正文」约定成一个接口，业务可以用同一套调用方式。测试传内存实现，命令行可以选文件实现。8.15 会把数据落进 SQLite，继续练习把怎么保存数据留给存储层。
+把「按身份取正文」约定成一个接口，业务就只有一套调用方式：测试传内存实现，命令行传文件实现，8.15 再加一个 SQLite 实现。在 TypeScript 里这是一个 `interface`，在 Rust 里是一个 **trait**。
 
-在仓库根目录运行示例。第 1 幕从两种后端读取同一份旧制度。第 2 幕按运行时选项分别选中两种后端。两次都查询 `travel/expense-policy@v2`，文件里的正文多了一条审批要求。还会查询另一个库的同名同版本制度和一个缺失的版本。
+在仓库根目录运行示例。第 3 幕是这节课最后要写出来的：把两个后端叠在一起，内存里的修订稿优先，没有修订的从文件读。
 
-```bash
-pnpm lesson demo 8.6
-```
+<Command title="查看参考答案" command="pnpm lesson demo 8.6" />
 
 ```text title="运行输出"
 第 1 幕：静态分发，调用时已知两种后端的类型
@@ -35,74 +34,938 @@ memory 读取 travel/expense-policy@v9：制度不存在
 file 读取 travel/expense-policy@v2：每晚 650 元，需事前审批
 file 读取 finance/expense-policy@v2：财务库：由财务复核
 file 读取 travel/expense-policy@v9：制度不存在
+第 3 幕：组合后端，内存里只有修订过的 v2
+v2：每晚 700 元（修订稿）
+v1：每晚 500 元
+v9：制度不存在
 ```
+
+前面几节一直在用 trait，只是没细讲：`Debug`、`Clone` 是 trait，`Drop` 是 trait，`?` 转换错误靠的是 `From`，8.3 签名里的 `Display` 也是。后面更多：8.7 的迭代器和闭包、8.10 的 `Send` 和 `Sync`、8.14 的 HTTP 处理函数、8.15 的序列化，报错里说的都是「某个类型没有满足某个 trait」。这节课把写法和报错一起讲透。
 
 ## 原理
 
-### 两个后端共用一份约定
+下面的命令都在示例目录执行。从仓库根目录进入：
 
-Trait 是一组类型承诺提供的行为。可以先把它类比成 TypeScript 的接口。Rust 中哪怕一个类型碰巧也有同签名的 `get`，也需要显式的 `impl PolicyStore for 类型` 才能满足这个 trait。类型检查通过后，两种后端各自的 `get` 会执行自己实现的逻辑。参见 [Rust 官方教程的 trait 定义](https://doc.rust-lang.org/book/ch10-02-traits.html#defining-a-trait)。
+```bash
+cd lessons/stage-8/8-6-traits-generics/examples
+```
+
+### 定义和实现 trait
+
+`trait` 里写方法签名，表示「满足这个约定的类型都有这些方法」。每个类型用 `impl 约定 for 类型` 写自己的实现：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/contract.rs" lines="1-7"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/contract.rs" lines="13-22"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/contract.rs" lines="28-36"
+```
+
+```bash
+cargo run -q --bin contract
+```
+
+```text title="运行输出"
+Some("每晚 650 元")
+true false
+false
+```
+
+`get` 后面是分号，没有函数体，每个实现都得写。`exists` 带着函数体，叫**默认方法**：`Memory` 没写它，就用默认的那份；`Folder` 觉得为了判断有没有就读整个文件太浪费，自己写了一份换掉它。以后要给 trait 加能力，加成默认方法，已有的实现一处都不用改。
+
+默认方法里能调用同一个 trait 的其他方法，但拿不到字段。trait 不知道实现者有哪些字段，也没有「继承来的数据」。这和 Java 的抽象类不同，Rust 只共享行为，不共享数据。
+
+漏写必须实现的方法，编译器会点名：
+
+```bash
+cargo check -q --bin bad_missing_method
+```
+
+```text title="运行输出（节选）"
+error[E0046]: not all trait items implemented, missing: `get`
+  --> src/bin/bad_missing_method.rs:10:1
+   |
+ 2 |     fn get(&self, id: &str) -> Option<String>;
+   |     ------------------------------------------ `get` from trait
+...
+10 | impl PolicyStore for Remote {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `get` in implementation
+```
+
+### 长得一样还不够，要写明
+
+TypeScript 看结构：一个对象有同样签名的 `get`，就能当 `PolicyStore` 用。Rust 不行。下面的 `Remote` 有一模一样的方法，只是写在了自己的 `impl` 里：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_no_impl.rs" lines="5-20"
+```
+
+```bash
+cargo check -q --bin bad_no_impl
+```
+
+```text title="运行输出（节选）"
+error[E0277]: the trait bound `Remote: PolicyStore` is not satisfied
+  --> src/bin/bad_no_impl.rs:20:27
+   |
+20 |     println!("{:?}", read(&remote, "travel@v2"));
+   |                      ---- ^^^^^^^ unsatisfied trait bound
+   |                      |
+   |                      required by a bound introduced by this call
+   |
+help: the trait `PolicyStore` is not implemented for `Remote`
+  --> src/bin/bad_no_impl.rs:5:1
+   |
+ 5 | struct Remote;
+   | ^^^^^^^^^^^^^
+help: this trait has no implementations, consider adding one
+  --> src/bin/bad_no_impl.rs:1:1
+   |
+ 1 | trait PolicyStore {
+   | ^^^^^^^^^^^^^^^^^
+note: required by a bound in `read`
+  --> src/bin/bad_no_impl.rs:13:12
+   |
+13 | fn read<S: PolicyStore>(store: &S, id: &str) -> Option<String> {
+   |            ^^^^^^^^^^^ required by this bound in `read`
+```
+
+这是以后见得最多的一类报错，按三步读：
+
+1. 标题 `the trait bound Remote: PolicyStore is not satisfied`：「`Remote` 满足 `PolicyStore`」这个条件不成立。
+2. 主标注指着实参，`required by a bound introduced by this call` 说条件是这次调用带来的。
+3. 末尾的 `note` 指回 `read` 签名里的 `S: PolicyStore`，条件写在这里。
+
+第一处 `remote.get(…)` 没有报错，因为它调用的是 `Remote` 自己的方法，和 trait 无关。改法是把 `impl Remote` 写成 `impl PolicyStore for Remote`。
+
+为什么不按结构匹配？同名同签名的方法，含义可能完全不同。`get` 可以是「读制度」，也可以是「发一次 HTTP GET」。写出 `impl … for …`，是作者明确承诺了含义。
+
+各语言的做法放在一起看：
+
+| 语言 | 类型怎样满足接口 | 能给别人的类型补接口吗 |
+| --- | --- | --- |
+| TypeScript `interface` | 结构对得上就行 | 不用补，对得上自动满足 |
+| Python `Protocol`（3.5） | 结构对得上就行，由 mypy 检查 | 同上 |
+| Go `interface`（10.2 会讲） | 方法对得上就行 | 不能给别的包的类型加方法 |
+| Java `interface`（9.2 会讲） | 类声明时写 `implements` | 不能，要改那个类 |
+| Rust `trait` | 单独写 `impl … for …` | 能，只要 trait 是自己的 |
+
+最后一行是 Rust 特别的地方：实现写在类型定义之外，可以给标准库的 `str` 补上自己的 trait。后面讲孤儿规则时会用到。
+
+### 方法来自 trait，就要先导入 trait
+
+另一个常见的困惑：实现明明写了，编译器却说没有这个方法。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_not_in_scope.rs" lines="1-19"
+```
+
+```bash
+cargo check -q --bin bad_not_in_scope
+```
+
+```text title="运行输出（节选）"
+error[E0599]: no method named `get` found for struct `Memory` in the current scope
+  --> src/bin/bad_not_in_scope.rs:18:29
+   |
+ 3 |         fn get(&self, id: &str) -> Option<String>;
+   |            --- the method is available for `Memory` here
+...
+ 6 |     pub struct Memory;
+   |     ----------------- method `get` not found for this struct
+...
+18 |     println!("{:?}", Memory.get("travel@v2"));
+   |                             ^^^ method not found in `Memory`
+   |
+   = help: items from traits can only be used if the trait is in scope
+help: trait `PolicyStore` which provides `get` is implemented but not in scope; perhaps you want to import it
+   |
+ 1 + use crate::store::PolicyStore;
+```
+
+`mod store { … }` 是一个模块，像一个单独的文件，8.9 会讲。这里只导入了 `Memory`，没导入 `PolicyStore`。因为谁都能给一个类型补方法，编译器只看当前文件里导入过的 trait，这样才知道 `get` 指哪一个。照 `help` 加一行 `use` 就行。
+
+读别人的代码时也会遇到反过来的情况：文件开头 `use std::io::Read;`，后面却找不到 `Read` 这个词。它是为了用 `file.read_to_string(…)`，删掉就编译不过。
+
+两个 trait 有同名方法、又都导入了，`Memory.get()` 会报 `E0034`，说有好几个候选。写全 `PolicyStore::get(&Memory)` 就能指明，等号右边的 `&Memory` 就是方法的 `&self`。`bad_two_gets.rs` 是这个例子。
+
+### 泛型函数能做什么，由约束决定
+
+TypeScript 的泛型函数 `function higher<T>(a: T, b: T)` 里写 `a > b` 没有问题。Rust 不让：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_no_bound.rs" lines="1-7"
+```
+
+```bash
+cargo check -q --bin bad_no_bound
+```
+
+```text title="运行输出（节选）"
+error[E0369]: binary operation `>` cannot be applied to type `T`
+ --> src/bin/bad_no_bound.rs:2:10
+  |
+2 |     if a > b { a } else { b }
+  |        - ^ - T
+  |        |
+  |        T
+  |
+help: consider restricting type parameter `T` with trait `PartialOrd`
+  |
+1 | fn higher<T: std::cmp::PartialOrd>(a: T, b: T) -> T {
+  |            ++++++++++++++++++++++
+```
+
+`T` 可以是任何类型，不是每个类型都能比大小。函数体只能用签名里声明过的能力，这种声明叫**约束**（bound）。`help` 给的 `PartialOrd` 就是「能比大小」这个 trait。又是 8.3 说过的「只看签名」：调用方看签名就知道要传什么，函数体检查一次就够，不会等到某个调用方传了奇怪的类型才在函数里面报错。
+
+约束有几种写法，效果基本相同，按好读来选：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bounds.rs" lines="3-5"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bounds.rs" lines="7-9"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bounds.rs" lines="15-25"
+```
+
+```bash
+cargo run -q --bin bounds
+```
+
+```text title="运行输出"
+650 v2
+核对：650 核对：travel
+travel 和 2
+都是 v2
+2.5
+```
+
+| 写法 | 什么时候用 |
+| --- | --- |
+| `value: impl Display` | 只用一次，不关心类型的名字 |
+| `<T: PartialOrd>(a: T, b: T)` | 几个位置必须是同一个类型，或者返回值也是它 |
+| `where A: Display + PartialEq<B>` | 约束多，写在尖括号里会把签名挤断 |
+
+加号表示都要满足。`PartialEq<B>` 是「能和 `B` 比较」，所以 `String` 和 `&str` 可以比。
+
+`value: impl Display` 其实是泛型的简写，编译器会补一个没有名字的类型参数。没有名字，调用方就不能写 `announce::<u32>(650)` 来指明类型，两个 `impl Display` 参数也可以是两种类型。要求「两个参数是同一种类型」时必须写出 `T`：
+
+```bash
+cargo check -q --bin bad_same_type
+```
+
+```text title="运行输出（节选）"
+error[E0308]: mismatched types
+ --> src/bin/bad_same_type.rs:6:32
+  |
+6 |     println!("{}", higher(500, "650"));
+  |                    ------ ---  ^^^^^ expected integer, found `&str`
+  |                    |      |
+  |                    |      expected all arguments to be this integer type because they need to match the type of this parameter
+  |                    arguments to this function are incorrect
+```
+
+标注把推断过程画了出来：第一个参数定下了 `T` 是整数，第二个就得是整数。
+
+### 泛型结构体和有条件的方法
+
+结构体也能带类型参数，`Vec<T>`、`Option<T>` 就是。约束写在 `impl` 上，可以分成几块，每块要求不同：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/generic_struct.rs" lines="3-6"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/generic_struct.rs" lines="8-19"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/generic_struct.rs" lines="21-25"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/generic_struct.rs" lines="27-31"
+```
+
+```bash
+cargo run -q --bin generic_struct
+```
+
+```text title="运行输出"
+每晚上限：650，两晚 1300
+Draft 不能打印，也能放进 Labeled
+```
+
+`impl<T>` 里的 `<T>` 是声明参数，`Labeled<T>` 里的是使用它，和 `function f<T>(x: Labeled<T>)` 是一个道理。三块依次是：所有类型都有的方法、能打印的类型才有的方法、只有 `Labeled<u32>` 才有的方法。
+
+结构体定义上没有写约束。习惯上只在用到的地方要求：如果写成 `struct Labeled<T: Display>`，以后每个提到 `Labeled<T>` 的签名都得重复一遍 `T: Display`。
+
+条件不满足时，报错会说「方法有，但条件不够」：
+
+```bash
+cargo check -q --bin bad_conditional
+```
+
+```text title="运行输出（节选）"
+error[E0599]: the method `line` exists for struct `Labeled<Draft>`, but its trait bounds were not satisfied
+    --> src/bin/bad_conditional.rs:17:26
+     |
+   3 | struct Labeled<T> {
+     | ----------------- method `line` not found for this struct
+...
+  13 | struct Draft;
+     | ------------ doesn't satisfy `Draft: std::fmt::Display`
+...
+  17 |     println!("{}", draft.line());
+     |                          ^^^^ method cannot be called on `Labeled<Draft>` due to unsatisfied trait bounds
+     |
+note: trait bound `Draft: std::fmt::Display` was not satisfied
+    --> src/bin/bad_conditional.rs:7:9
+     |
+   7 | impl<T: Display> Labeled<T> {
+     |         ^^^^^^^  ----------
+     |         |
+     |         unsatisfied trait bound introduced here
+```
+
+看到 `exists for struct … but its trait bounds were not satisfied`，就去找 `doesn't satisfy` 那一行，它说缺什么。标准库到处是这种写法：`Vec<T>` 只有 `T: Clone` 时才有 `clone()`，只有 `T: Ord` 时才有 `sort()`。
+
+### 关联类型：一个实现只有一个答案
+
+数据源要逐个交出数据，每种数据源交出的类型不同。这个类型写成 trait 里的 `type Item`，叫**关联类型**，由实现者填：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/associated.rs" lines="1-5"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/associated.rs" lines="12-22"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/associated.rs" lines="24-30"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/associated.rs" lines="32-38"
+```
+
+```bash
+cargo run -q --bin associated
+```
+
+```text title="运行输出"
+[1, 2, 3]
+6
+```
+
+`S::Item` 读作「`S` 的那个 `Item`」。`Source<Item = u32>` 进一步要求它是 `u32`，所以能相加。
+
+为什么不写成 `trait Source<T>`？两种写法的区别在于能实现几次：
+
+- 关联类型：一个类型只能实现一次，`Item` 由实现者定。同一个 `Versions` 再写一份 `Item = String` 的实现会报 `E0119`（`bad_two_items.rs`）。
+- 泛型参数：`Read<u32>` 和 `Read<String>` 算两个不同的 trait，同一个类型可以都实现，用哪个由调用方决定。
+
+调用方决定，就意味着有时说不清要哪个：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_which_item.rs" lines="19-23"
+```
+
+```bash
+cargo check -q --bin bad_which_item
+```
+
+```text title="运行输出（节选）"
+error[E0283]: type annotations needed
+  --> src/bin/bad_which_item.rs:22:9
+   |
+22 |     let value = Version(2).read();
+   |         ^^^^^              ---- type must be known at this point
+   |
+note: multiple `impl`s satisfying `Version: Read<_>` found
+  --> src/bin/bad_which_item.rs:7:1
+   |
+ 7 | impl Read<u32> for Version {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+13 | impl Read<String> for Version {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: consider giving `value` an explicit type
+   |
+22 |     let value: /* Type */ = Version(2).read();
+   |              ++++++++++++
+```
+
+第一行标了 `u32`，编译器就知道用 `Read<u32>`。第三行没有线索，两个都合适。选法就一句话：**由实现者决定、只有一个答案的，用关联类型；同一个类型要支持多种的，用泛型参数。**标准库的例子各有一个：
+
+- `Iterator` 用关联类型。一个迭代器产出什么是固定的，所以 `for` 循环不用你标类型。
+- `From<T>` 用泛型参数。8.5 的外层错误可以同时从「格式错误」和「读取错误」转换，就是实现了两次。
+
+`Iterator` 和上面的 `Source` 几乎一样，把名字换过去，`for` 循环和一整套现成方法就都能用了：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/iterator_preview.rs" lines="1-30"
+```
+
+```bash
+cargo run -q --bin iterator_preview
+```
+
+```text title="运行输出"
+v1
+v2
+15
+```
+
+`sum` 是 `Iterator` 的默认方法，只要实现了 `next`，这样的方法有几十个。8.7 整节讲它们。
+
+### 返回 impl Trait：藏起类型，但只能是一种
+
+返回位置也能写 `impl Trait`，意思和参数位置不同：参数的类型由调用方选，返回的类型由函数自己定，只是不说是什么。
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/returning.rs" lines="3-5"
+```
+
+`1..=last` 的真实类型是 `RangeInclusive<u32>`。写成 `impl Iterator<Item = u32>`，以后换实现，调用方不用改。8.7 的闭包和迭代器管道没有写得出来的类型名，只能这样返回。
+
+它有两个限制。第一，调用方只能用声明出来的能力。实际返回 `500` 也不能拿去乘，`bad_hidden_type.rs` 会报 `cannot multiply impl std::fmt::Display by {integer}`。第二，函数里所有分支必须是同一个类型：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_return_two.rs" lines="3-8"
+```
+
+```bash
+cargo check -q --bin bad_return_two
+```
+
+```text title="运行输出（节选）"
+error[E0308]: `match` arms have incompatible types
+ --> src/bin/bad_return_two.rs:6:14
+  |
+4 | /     match version {
+5 | |         1 => 500,
+  | |              --- this is found to be of type `{integer}`
+6 | |         _ => "unknown",
+  | |              ^^^^^^^^^ expected integer, found `&str`
+7 | |     }
+  | |_____- `match` arms have incompatible types
+  |
+help: you could change the return type to be a boxed trait object
+  |
+3 - fn limit_text(version: u32) -> impl Display {
+3 + fn limit_text(version: u32) -> Box<dyn Display> {
+```
+
+「藏起来」不等于「可以是任何一种」。编译器仍要知道返回值占多少字节，整数 4 字节，`&str` 16 字节，没法共用一个位置。`help` 给了出路：装进 `Box`，返回**trait 对象** `Box<dyn Display>`：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/returning.rs" lines="7-13"
+```
+
+```bash
+cargo run -q --bin returning
+```
+
+```text title="运行输出"
+v1：500
+v2：650（需审批）
+v3：未知
+```
+
+不管里面是什么，盒子本身都是固定大小。这正是练习里 `select_store` 要做的事：`"memory"` 和 `"file"` 两个分支是两种结构体，只能装进 `Box<dyn PolicyStore>`。
+
+### 静态分发和动态分发
+
+现在有两种方式接收「任意后端」：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/dyn_layout.rs" lines="23-25"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/dyn_layout.rs" lines="27-29"
+```
+
+函数体一样，找到 `get` 的办法不同。
+
+**泛型是静态分发。**编译器看到你用 `Memory` 和 `Folder` 各调用一次，就生成两份 `read_static`，每份里直接写着调用哪个 `get`，这叫**单态化**。TypeScript 的泛型编译后就擦掉了，运行时只有一份函数；Rust 刚好相反，每种类型真的有一份机器码：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/monomorph.rs" lines="1-13"
+```
+
+```bash
+cargo run -q --bin monomorph
+```
+
+```text title="运行输出"
+i32 &str alloc::string::String
+两份代码：true
+```
+
+**`dyn` 是动态分发。**`read_dynamic` 只有一份，运行时才知道传进来的是谁，所以引用里要多带一份信息：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/dyn_layout.rs" lines="32-34"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/dyn_layout.rs" lines="36-64"
+```
+
+```bash
+cargo run -q --bin dyn_layout
+```
+
+```text title="运行输出"
+Some("500") Some("travel@v2.txt")
+Some("500") Some("travel@v2.txt")
+&Memory 8 字节
+&dyn PolicyStore 16 字节
+Box<dyn PolicyStore> 16 字节
+第一个指针就是 a 的地址：true
+a、b 用同一张表：true
+a、Folder 用同一张表：false
+Some("500") 占 24 字节
+Some("650") 占 24 字节
+Some("travel@v2.txt") 占 0 字节
+```
+
+`parts` 里的 `unsafe` 只为了把引用拆开看，8.13 才讲，平时用不到。
+
+`&dyn PolicyStore` 是两个指针：一个指向数据，一个指向**方法表**（vtable）。每种类型对每个 trait 有一张方法表，编译时就写进程序文件，里面是每个方法的地址，加上大小、对齐和清理函数。JS 对象自己记着原型，Rust 的数据里什么都不记，类型信息跟着引用走。
+
+<Figure
+  name="stage-8/8-6-traits-generics/dispatch-layout"
+  caption="图 1　静态分发直接调用，动态分发多查一张方法表"
+  alt="上半部分是静态分发：编译器生成 read_static::<Memory> 和 read_static::<Folder> 两份代码，各自直接调用 Memory 的 get 和 Folder 的 get，可以内联。下半部分是动态分发：read_dynamic 只有一份，参数 store 是 16 字节的 &dyn PolicyStore，由数据指针和方法表指针组成。数据指针指向 Memory 的值，值里只有 text 字段，不带类型标记。方法表指针指向 Memory 的方法表，里面有清理函数、大小 24、对齐 8 和 get 的地址，运行时经这个地址跳到 Memory 的 get。"
+/>
+
+### 动态分发慢多少
+
+量一下。同一个 `Memory`，一种方法只做一次异或，另一种要拼一段文本：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/dispatch_cost.rs" lines="13-21"
+```
+
+```bash
+cargo run -q --release --bin dispatch_cost
+```
+
+```text title="运行输出（数字取决于机器）"
+方法只算一次异或
+  泛型 0.09 纳秒
+  dyn  0.56 纳秒
+方法拼一段文本
+  泛型 38.86 纳秒
+  dyn  38.64 纳秒
+```
+
+`--release` 打开优化，默认的调试构建不做优化，量出来没有意义。
+
+- 方法很小时，差了好几倍。大头不是多跳一次，而是**不能内联**：泛型版本里编译器看得见 `limit` 的内容，把它展开进循环，再一次算好几个数；`dyn` 版本只能一次一次真的去调用。
+- 方法里有内存申请、有一点实际工作时，差别就淹没在误差里了。读文件、查数据库要用微秒、毫秒计，更看不出来。
+
+静态分发也有代价：每种类型一份代码，编译更慢，程序更大。所以按需要来选，不必先考虑性能：
+
+| 情况 | 用 |
+| --- | --- |
+| 编译时就知道用哪种，或者调用极频繁、方法很小 | 泛型 |
+| 运行时才选，或者一个 `Vec` 里要放几种类型 | `Box<dyn Trait>`、`&dyn Trait` |
+| 只在一处用、不想让签名变复杂 | `impl Trait` |
+| 种类固定、都是自己写的 | 8.4 的枚举加 `match` |
+
+最后一行容易忘。只有「内存」「文件」两种、不打算让别人扩展时，枚举更直接，漏掉一种编译器会提醒。
+
+### 哪些 trait 不能写成 dyn
+
+方法表里要给每个方法放一个确定的地址。做不到的 trait 就不能写成 `dyn`，编译器的说法是 not dyn compatible（老资料叫「对象安全」）：
+
+```bash
+cargo check -q --bin bad_dyn_self
+```
+
+```text title="运行输出（节选）"
+error[E0038]: the trait `PolicyStore` is not dyn compatible
+ --> src/bin/bad_dyn_self.rs:7:17
+  |
+7 | fn read(store: &dyn PolicyStore) -> Option<String> {
+  |                 ^^^^^^^^^^^^^^^ `PolicyStore` is not dyn compatible
+  |
+note: for a trait to be dyn compatible it needs to allow building a vtable
+      for more information, visit <https://doc.rust-lang.org/reference/items/traits.html#dyn-compatibility>
+ --> src/bin/bad_dyn_self.rs:3:23
+  |
+1 | trait PolicyStore {
+  |       ----------- this trait is not dyn compatible...
+2 |     fn get(&self, id: &str) -> Option<String>;
+3 |     fn copy(&self) -> Self;
+  |                       ^^^^ ...because method `copy` references the `Self` type in its return type
+4 |     fn open(path: &str) -> Option<String>;
+  |        ^^^^ ...because associated function `open` has no `self` parameter
+```
+
+`...because` 开头的标注逐个说明原因。常见的有四种：
+
+| 方法 | 为什么放不进方法表 |
+| --- | --- |
+| `fn load<T>(&self) -> T` | 每个 `T` 一份代码，不知道该放多少个地址 |
+| `fn copy(&self) -> Self` | 不知道返回的是哪种类型，占多少字节 |
+| `fn open(path: &str)` | 没有 `self`，手上没有值，也就没有方法表可查 |
+| `async fn get(&self)` | 每个实现返回的类型都不同，8.11 会讲 |
+
+所以 `Clone` 不能写成 `Box<dyn Clone>`，它的方法返回 `Self`。
+
+有两种改法。一是把这些方法挪到另一个 trait。二是给方法加 `where Self: Sized`，意思是「`dyn` 上没有这个方法，具体类型才有」，其余方法照常能用：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/dyn_sized.rs" lines="1-10"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/dyn_sized.rs" lines="20-22"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/dyn_sized.rs" lines="24-28"
+```
+
+```bash
+cargo run -q --bin dyn_sized
+```
+
+```text title="运行输出"
+Some("travel@v2 的正文")
+Some("travel@v1 的正文")
+```
+
+### Sized：默认要知道大小
+
+`Sized` 表示「编译时就知道占多少字节」。每个类型参数都默认带着这个约束，平时看不见，直到把 `dyn` 传给泛型函数：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_unsized.rs" lines="5-7"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_unsized.rs" lines="9-11"
+```
+
+```bash
+cargo check -q --bin bad_unsized
+```
+
+```text title="运行输出（节选）"
+error[E0277]: the size for values of type `dyn PolicyStore` cannot be known at compilation time
+  --> src/bin/bad_unsized.rs:10:10
+   |
+10 |     read(store)
+   |     ---- ^^^^^ doesn't have a size known at compile-time
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = help: the trait `Sized` is not implemented for `dyn PolicyStore`
+note: required by an implicit `Sized` bound in `read`
+  --> src/bin/bad_unsized.rs:5:9
+   |
+ 5 | fn read<S: PolicyStore>(store: &S) -> Option<String> {
+   |         ^ required by the implicit `Sized` requirement on this type parameter in `read`
+help: consider relaxing the implicit `Sized` restriction
+   |
+ 5 | fn read<S: PolicyStore + ?Sized>(store: &S) -> Option<String> {
+   |                        ++++++++
+```
+
+这里 `S` 被推断成 `dyn PolicyStore`，它可能是任何一种后端，大小不确定。可是 `read` 只拿引用，引用的大小是固定的，并不需要知道 `S` 多大。照 `help` 写 `?Sized` 去掉默认约束就行，问号读作「不一定」。`str` 和 `[T]` 也是大小不定的类型，所以标准库里接收引用的泛型常带 `?Sized`。
+
+### 谁能给谁写实现
+
+给 `Vec<String>` 加上打印能力：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_orphan.rs" lines="1-9"
+```
+
+```bash
+cargo check -q --bin bad_orphan
+```
+
+```text title="运行输出（节选）"
+error[E0117]: only traits defined in the current crate can be implemented for types defined outside of the crate
+ --> src/bin/bad_orphan.rs:3:1
+  |
+3 | impl Display for Vec<String> {
+  | ^^^^^^^^^^^^^^^^^-----------
+  |                  |
+  |                  `Vec` is not defined in the current crate
+  |
+  = note: impl doesn't have any local type before any uncovered type parameters
+  = note: for more information see https://doc.rust-lang.org/reference/items/implementations.html#orphan-rules
+  = note: define and implement a trait or new type instead
+```
+
+`Display` 和 `Vec` 都是标准库的，这叫**孤儿规则**：trait 和类型至少有一个是自己定义的。设想没有这条规则，两个第三方库都给 `Vec<String>` 写了 `Display`，你同时用了它们，`println!` 该听谁的？
+
+想做的事都有办法。
+
+给别人的类型加标准库的 trait：包一层自己的结构体，叫 **newtype**。`self.0` 取出里面的值，运行时没有额外开销：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/newtype.rs" lines="3-9"
+```
+
+转成别人的类型：实现写在标准库的 `String` 上，但尖括号里有自己的 `Versions`，也算有一个是自己的：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/newtype.rs" lines="11-15"
+```
+
+给别人的类型加方法：trait 是自己的就行，之后所有 `&str` 都能调用 `shout()`：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/newtype.rs" lines="17-26"
+```
+
+三种都用上：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/newtype.rs" lines="28-34"
+```
+
+```bash
+cargo run -q --bin newtype
+```
+
+```text title="运行输出"
+v1、v2
+v1、v2！
+v1v2
+```
+
+### 给一整类类型写实现
+
+`impl` 的对象可以是类型参数，一次覆盖所有满足条件的类型，叫 **blanket impl**。标准库有 `impl<T: Display> ToString for T`，所以上面只写了 `Display`，`versions.to_string()` 就有了。`into()` 也是这样来的：你实现 `From`，标准库统一补上反方向的 `Into`，所以只写 `From`。
+
+覆盖面大，也就容易撞上：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_overlap.rs" lines="1-17"
+```
+
+```bash
+cargo check -q --bin bad_overlap
+```
+
+```text title="运行输出（节选）"
+error[E0119]: conflicting implementations of trait `Describe` for type `u32`
+  --> src/bin/bad_overlap.rs:11:1
+   |
+ 5 | impl<T: std::fmt::Display> Describe for T {
+   | ----------------------------------------- first implementation here
+...
+11 | impl Describe for u32 {
+   | ^^^^^^^^^^^^^^^^^^^^^ conflicting implementation for `u32`
+```
+
+`u32` 也能打印，第一条已经包括它，同一个类型就有了两份实现。Rust 要求每个类型对一个 trait 最多一份，没有「更具体的优先」这种规则。要么去掉一条，要么换成 newtype。
+
+练习要用到的是这一种。`Box<dyn PolicyStore>` 里装着后端，它自己算不算后端？
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_boxed.rs" lines="13-15"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_boxed.rs" lines="17-20"
+```
+
+```bash
+cargo check -q --bin bad_boxed
+```
+
+```text title="运行输出（节选）"
+error[E0277]: the trait bound `Box<dyn PolicyStore>: PolicyStore` is not satisfied
+  --> src/bin/bad_boxed.rs:19:27
+   |
+19 |     println!("{:?}", read(chosen));
+   |                      ---- ^^^^^^ the trait `PolicyStore` is not implemented for `Box<dyn PolicyStore>`
+   |                      |
+   |                      required by a bound introduced by this call
+```
+
+不算。`chosen.get(…)` 能用，是因为点号会自动穿过盒子（8.2），泛型的约束不会穿。补一条实现，说「盒子里装的是后端，盒子也是」：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/blanket.rs" lines="13-17"
+```
+
+```bash
+cargo run -q --bin blanket
+```
+
+```text title="运行输出"
+Some("travel@v2 的正文")
+Some("travel@v2 的正文")
+```
+
+这里三样东西都用上了：`impl<S: …>` 覆盖所有后端；`?Sized` 让 `S` 可以是 `dyn PolicyStore`；`(**self).get(id)` 先由 `&Box<S>` 解一层得到 `Box<S>`，再解一层得到 `S`，明确调用盒子里那个的 `get`。写成 `self.get(id)` 会怎样，放在「常见错误」里。
+
+标准库给 `Iterator` 和闭包的 `Fn` 做过同样的事，所以 `Box<dyn Iterator<Item = u32>>` 能直接放进 `for`。自己的 trait 要自己写。
+
+### 要求先有另一个 trait
+
+想让带日志的后端必须能打印名字，也必须是后端：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/supertrait.rs" lines="7-12"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/supertrait.rs" lines="30-32"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/supertrait.rs" lines="34-38"
+```
+
+```bash
+cargo run -q --bin supertrait
+```
+
+```text title="运行输出"
+[内存] 读取 travel@v2
+Some("每晚 650 元")
+true
+```
+
+`trait Audited: PolicyStore + Display` 的意思是「要实现 `Audited`，先得实现这两个」，它们叫**超 trait**。所以默认方法里能用 `self.get` 和 `{self}`。看着像继承，其实只是一个条件：`impl Audited for Memory {}` 不会顺带把另外两个也实现了，漏了会报 `E0277`（`bad_supertrait.rs`）。
+
+最后一行把 `&dyn Audited` 传给了要 `&dyn PolicyStore` 的函数。转成超 trait 的对象可以直接写，Rust 1.86 起支持。
+
+### 标准库里天天见的 trait
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/std_traits.rs" lines="3-7"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/std_traits.rs" lines="9-16"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/std_traits.rs" lines="18-20"
+```
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/std_traits.rs" lines="22-51"
+```
+
+```bash
+cargo run -q --bin std_traits
+```
+
+```text title="运行输出"
+Debug PolicyId { library: "travel", version: 2 }
+Default PolicyId { library: "", version: 0 }
+PartialEq true
+Ord finance9 < travel1 < travel2
+Hash 去重后 1 个，查到 Some(650)
+AsRef 6 2
+```
+
+| trait | 有了它能做什么 | `derive` |
+| --- | --- | --- |
+| `Debug` | `{:?}` 打印，给开发者看 | 能 |
+| `Display` | `{}` 打印，给用户看；顺带有 `to_string()` | 不能，格式要自己定 |
+| `Clone`、`Copy` | 复制（8.2） | 能 |
+| `Default` | `T::default()`，每个字段取默认值 | 能 |
+| `PartialEq`、`Eq` | `==`；`Eq` 再保证自己一定等于自己 | 能 |
+| `Hash` | 当 `HashMap` 的键，要和 `Eq` 一起 | 能 |
+| `PartialOrd`、`Ord` | `<`、`sort()`；按字段从上到下比 | 能 |
+| `From`、`Into` | 类型转换，`?` 靠它转换错误 | 不能 |
+| `AsRef<str>` | 参数同时收 `&str` 和 `String` | 不能 |
+| `Iterator` | `for` 循环和几十个方法（8.7） | 不能 |
+| `Drop` | 离开作用域时清理（8.2） | 不能 |
+| `Deref` | `Box`、`Rc` 用起来像里面的值（8.8） | 不能 |
+
+`derive` 适合「每个字段都算数，从上到下比」。有两种情况要手写：
+
+- 顺序不按字段来。例如制度要按版本从新到旧排，就手写 `Ord`。只用一次的顺序不必改类型，`sort_by_key` 更合适。
+- 有字段不参与比较。例如缓存时间不同也算同一份制度，就手写 `PartialEq` 跳过它。这时 `Hash` 也要手写，跳过同一个字段：相等的两个值必须得到相同的哈希值，否则放进 `HashMap` 后会查不到。
+
+手写 `Ord` 有一条编译器查不到的规矩：**`cmp` 说相等的两个值，`==` 也要相等**。只比版本就违反了它。差旅 v2 和财务 v2 是两份制度，`cmp` 却说一样：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/ord_eq.rs" lines="4-18"
+```
+
+补上 `then_with`，版本相同时再比库名：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/ord_eq.rs" lines="24-28"
+```
+
+`BTreeSet` 是按顺序存的集合，判断重复只看 `cmp`，不看 `==`。把三份制度分别放进去：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/ord_eq.rs" lines="37-52"
+```
+
+```bash
+cargo run -q --bin ord_eq
+```
+
+```text title="运行输出"
+只比版本：丢了 finance v2
+只比版本：剩 2 份
+版本加库名：finance v2
+版本加库名：travel v2
+版本加库名：travel v1
+```
+
+第一种写法没有报错，数据就少了一份。`BTreeMap` 的键也一样，后放进去的会盖掉前一份的值。如果只是 `sort()`，两份都还在，先后照原来的顺序。练习里的 `PolicyId` 不需要排序，判题不会检查这一条。
+
+`derive` 是让编译器照字段生成一份 `impl`，所以要求每个字段也有这个 trait。小数没有 `Eq`，因为 `NaN` 不等于自己：
+
+```bash
+cargo check -q --bin bad_derive
+```
+
+```text title="运行输出（节选）"
+error[E0277]: the trait bound `f64: Eq` is not satisfied
+   --> src/bin/bad_derive.rs:3:5
+    |
+  1 | #[derive(Debug, PartialEq, Eq)]
+    |                            -- in this derive macro expansion
+  2 | struct Claim {
+  3 |     amount: f64,
+    |     ^^^^^^^^^^^ the trait `Eq` is not implemented for `f64`
+```
+
+没有 `Eq` 和 `Hash` 的类型不能当键，`bad_hash_key.rs` 会报 `the trait bound PolicyId: Hash is not satisfied`，照 `help` 补上 `derive` 就行。
+
+最后把 8.3 的 `'static` 接上。把泛型的值装进 `Box<dyn …>` 时，会遇到它：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/src/bin/bad_box_static.rs" lines="5-7"
+```
+
+```bash
+cargo check -q --bin bad_box_static
+```
+
+```text title="运行输出（节选）"
+error[E0310]: the parameter type `S` may not live long enough
+ --> src/bin/bad_box_static.rs:6:5
+  |
+5 | fn keep<S: PolicyStore>(store: S) -> Box<dyn PolicyStore> {
+  |                                          --------------- this `dyn Trait` has an implicit `'static` lifetime bound
+6 |     Box::new(store)
+  |     ^^^^^^^^^^^^^^^
+  |     |
+  |     the parameter type `S` must be valid for the static lifetime...
+  |     ...so that the type `S` will meet its required lifetime bounds
+  |
+help: consider adding an explicit lifetime bound
+  |
+5 | fn keep<S: PolicyStore + 'static>(store: S) -> Box<dyn PolicyStore> {
+  |                        +++++++++
+```
+
+`Box<dyn PolicyStore>` 没写生命周期，默认是 `'static`：里面不能有会过期的借用。而 `S` 可以是一个带引用的后端，所以要在约束里保证。照 `help` 加上 `+ 'static`，或者写 `Box<dyn PolicyStore + 'a>`，允许装有借用的后端，盒子也跟着有期限。
+
+## 动手写
+
+在仓库根目录运行 `pnpm lesson start 8.6`。练习放在 `workspace/8.6`，修改集中在 `src/lib.rs`。起始代码能运行，但后端和读取入口都是占位实现，满足 **0/9** 条。
+
+模板已提供 trait 和 `PolicyId`：
 
 ```rust file="../../../../lessons/stage-8/8-6-traits-generics/starter/src/lib.rs" region="contract"
 ```
 
-`get` 借用后端和制度身份。成功时交出拥有自己内容的 `String`，所以调用方可以在放下后端之后继续用这份正文。内存实现需要复制命中的字符串，文件实现则交出读文件得到的字符串。
+外层 `Result` 表示读取顺不顺利，内层 `Option` 表示有没有这份制度，四种情况分得开：
 
-8.5 用过 `Result` 传递错误。这里外层 `Result` 表示能否完成读取，内层 `Option` 表示有没有这份制度。读到空正文时返回 `Ok(Some(String::new()))`。找不到指定身份的制度时返回 `Ok(None)`。文件后端只把 `NotFound` 转成这个结果。路径指向目录、文件内容无法解码为 UTF-8 等读取失败会返回保留路径和原始错误的 `Err(StoreError::Read { … })`。调用方可以据此决定提示补齐制度，还是报告文件读取失败。参见 [Rust 标准库的 read_to_string](https://doc.rust-lang.org/std/fs/fn.read_to_string.html#errors)。
+| 情况 | 返回 |
+| --- | --- |
+| 有正文 | `Ok(Some(正文))` |
+| 有制度，正文是空的 | `Ok(Some(String::new()))` |
+| 没有这份制度 | `Ok(None)` |
+| 文件在，但读不出来 | `Err(StoreError::Read { … })` |
 
-### 泛型入口在编译时选实现
-
-`read_static<S: PolicyStore>` 的 `S` 是类型参数，`S: PolicyStore` 是对它的要求。调用时传 `&MemoryStore`，编译器把 `S` 定为 `MemoryStore`。传 `&FileStore`，`S` 就是 `FileStore`。这两次调用分别能在编译时确定 `get` 的实现。
-
-```rust file="../../../../lessons/stage-8/8-6-traits-generics/solution/src/main.rs" region="static_demo"
-```
-
-这个过程叫**单态化**，也就是把用到的泛型代码按具体类型实例化。像 TypeScript 泛型一样，它能复用源码。Rust 在编译时能利用具体类型选择调用目标，因而和 JavaScript 运行时取对象方法的过程不同。示例中的函数体只写一次，分别用于两种具体类型。参见 [Rust 官方教程的泛型性能](https://doc.rust-lang.org/book/ch10-01-syntax.html#performance-of-code-using-generics)。
-
-### Trait 对象在运行时选实现
-
-假设程序刚拿到用户输入的 `memory` 或 `file`。一个普通 `match` 的各个分支要能统一成同一结果类型，直接返回两个不同的结构体时类型对不上。将两种值都装进 `Box<dyn PolicyStore>`，各分支就有了共同的类型。`Box` 持有堆上的值，8.8 会继续解释它和其他智能指针的区别。
-
-`&dyn PolicyStore` 借用一个提供 `PolicyStore` 行为的值。这个借用带着两份信息，一份找到具体数据，另一份找到该类型的方法表。执行 `store.get(id)` 时，调用方法表中对应的实现，这叫**动态分发**。`Box` 用在这里是为了持有运行时选出的值。已有后端时，也可以直接用 `&后端值` 转成 `&dyn PolicyStore`，借用本身无需在堆上新建一个后端。参见 [Rust 官方教程的 trait 对象与动态分发](https://doc.rust-lang.org/book/ch18-02-trait-objects.html#trait-objects-perform-dynamic-dispatch)。
-
-<Figure
-  name="stage-8/8-6-traits-generics/store-dispatch"
-  alt="静态入口针对编译时已知的 MemoryStore 或 FileStore 实例化代码，调用对应 get。动态入口从借用携带的方法表找到并调用 get。两条路径都按库、文档和版本读取制度。"
-  caption="图 1　两种入口使用不同的方式找到后端的 get"
-/>
-
-从仓库根目录运行下面的命令。两次都调用同一个 `show_selected`，只有选用文件后端时，`travel/expense-policy@v2` 的正文才会显示审批要求。`as_ref()` 借用盒里的后端，下一次循环仍然可以再借。
-
-```bash
-cd lessons/stage-8/8-6-traits-generics/solution
-cargo run --locked --quiet -- memory
-cargo run --locked --quiet -- file
-```
-
-```rust file="../../../../lessons/stage-8/8-6-traits-generics/solution/src/main.rs" region="dynamic_demo"
-```
-
-这里两份后端都实现同一个签名，业务读取入口无需知道它们怎么存数据。编译期固定的后端可以用泛型。需要在运行中把多种后端交给同一个入口时，可以借用 trait 对象。
-
-## 动手写
-
-在仓库根目录运行 `pnpm lesson start 8.6`。练习放在 `workspace/8.6`，修改集中在 `src/lib.rs`。起始代码能运行，但后端和读取入口都是占位实现，满足 **0/8** 条。
-
-模板已提供 `PolicyId`。它的三个字段一起确定制度身份。`new` 要求库名和文档名是非空的小写 ASCII 字母、数字或连字符序列，版本是正整数。文件实现能用这样的名字作为路径中的单独一层。本课文件来自可信的练习目录。
+`PolicyId` 的三个字段一起确定制度身份。`new` 要求库名和文档名是非空的小写字母、数字或连字符，版本是正整数，所以能直接当路径里的一层：
 
 ```rust file="../../../../lessons/stage-8/8-6-traits-generics/starter/src/lib.rs" region="identity"
 ```
 
 ### 第 1 步：实现内存中的制度查询
 
-在 `src/lib.rs` 替换 `MemoryStore` 结构体、构造函数和整个 `impl PolicyStore for MemoryStore`。构造函数接收多份制度，`get` 依次对比完整身份。
+在 `src/lib.rs` 替换 `MemoryStore` 结构体、构造函数和整个 `impl PolicyStore for MemoryStore`。起始代码里字段名带下划线，是为了不报「没用到」的警告，换掉时一起去掉。
 
 ```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step1/src/lib.rs" region="memory"
 ```
 
-`PolicyId` 上的 `derive(PartialEq, Eq)` 让 `==` 可以比较这三个字段。循环借用 `rows`，匹配后用 `clone()` 交出正文副本。同名同版本的 `finance` 记录不会被 `travel` 查询读到。若库和文档相同但缺指定版本，也返回 `Ok(None)`。
+`PolicyId` 上的 `derive(PartialEq, Eq)` 让 `==` 可以比较全部三个字段。循环借用 `rows`，匹配后用 `clone()` 交出一份正文，后端自己那份留着。
 
-根目录运行 `pnpm lesson test 8.6`，应满足 **2/8** 条。内存后端已经能被判题直接调用。示例通过后面的读取入口来调用后端，要到第 3 步才会显示正文。
+根目录运行 `pnpm lesson test 8.6`，应满足 **2/9** 条。
 
 ### 第 2 步：按身份读取文件并处理错误
 
@@ -111,80 +974,127 @@ cargo run --locked --quiet -- file
 ```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step2/src/lib.rs" region="file"
 ```
 
-例如 `travel/expense-policy@v2` 对应根目录下的 `travel/expense-policy/v2.txt`。先用三层路径找到文件，再读出完整正文。只在系统报告 `NotFound` 时返回 `Ok(None)`。文件存在但读不了时，把已经计算的路径和错误交还给调用方。
+`travel/expense-policy@v2` 对应根目录下的 `travel/expense-policy/v2.txt`。`Err(source) if …` 是 [8.4](/stage-8/8-4-enums-pattern-matching/) 讲过的匹配守卫，带条件的分支：条件成立才走这里，不成立就接着看下一个分支。只有系统报告 `NotFound` 才算「没有这份制度」。文件不是 UTF-8、路径指向目录这类失败，把路径和原始错误一起交出去，调用方才知道该补制度还是该修文件。
 
-根目录运行 `pnpm lesson test 8.6`，应满足 **5/8** 条。新增判题会用临时文件检查不同库和版本。遇到无效 UTF-8 时，判题会检查错误是否保留了解码失败的原因。路径指向目录时，判题会检查是否保留了系统报告的读取错误。
+根目录运行 `pnpm lesson test 8.6`，应满足 **5/9** 条。
 
 ### 第 3 步：补上两条读取路径和运行时选择
 
-在 `src/lib.rs` 替换 `read_static` 和 `read_dynamic`。两者都把传入的制度身份交给后端，再直接返回后端的结果。
+在 `src/lib.rs` 替换 `read_static` 和 `read_dynamic`，两者都把结果原样返回：
 
 ```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step3/src/lib.rs" region="dispatch"
 ```
 
-把同文件的 `select_store` 整体换成下面的实现。`memory` 和 `file` 两个名字各自对应一种后端。函数返回拥有这个后端的盒子。未知名字交给调用方按失败处理。
+再把 `select_store` 整个换掉：
 
 ```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step3/src/lib.rs" region="select"
 ```
 
-根目录运行 `pnpm lesson test 8.6`，应满足 **8/8** 条。运行 `pnpm lesson demo 8.6 --mine`，输出应与开头的两幕一致。
+两个分支里 `Box::new(memory)` 和 `Box::new(files)` 本来是两种类型，返回类型写着 `Box<dyn PolicyStore>`，编译器就把它们都转成 trait 对象。
+
+根目录运行 `pnpm lesson test 8.6`，应满足 **8/9** 条。运行 `pnpm lesson demo 8.6 --mine`，前两幕已经和开头一致，第 3 幕还都是「制度不存在」。
+
+`src/main.rs` 里这一段就是运行时选择的用法。`let … else` 在 8.4 讲过，表示匹配不上就执行 `else` 里的代码，它必须离开当前函数，所以后面能直接用 `store`。`as_ref()` 从盒子里借出 `&dyn PolicyStore`：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/solution/src/main.rs" region="dynamic_demo"
+```
+
+### 第 4 步：把两个后端叠成一个
+
+`Layered<A, B>` 装着两个后端，自己也是后端：先查 `first`，查不到再查 `second`。从 `/// 盒子里的后端也算后端` 这行注释起，把文件末尾的内容全部换掉：
+
+```rust file="../../../../lessons/stage-8/8-6-traits-generics/examples/steps/step4/src/lib.rs" region="layered"
+```
+
+- `self.first.get(id)?`：读取失败直接返回错误，不去查第二个。文件坏了却悄悄换成另一份正文，比报错更糟。
+- `Ok(Some(空文本))` 也算查到了，所以判断的是 `Some` 和 `None`，不看文字长短。
+- `impl … for Box<S>` 让运行时选出来的 `Box<dyn PolicyStore>` 也能当 `A` 或 `B`。
+
+因为 `Layered` 也实现了 `PolicyStore`，它能再放进另一个 `Layered`，叠多少层都行。React 里用高阶组件一层层包，是同样的思路，这里每一层的类型都由编译器检查。
+
+根目录运行 `pnpm lesson test 8.6`，应满足 **9/9** 条。运行 `pnpm lesson demo 8.6 --mine`，三幕都和开头一致。
 
 ## 常见错误
 
-1. **查财务库得到差旅库正文。** 内存比较或文件路径只用了文档名和版本。判题会让同名同版本的制度出现在两个库，完整身份需要三个字段。
-2. **查 v1 也得到 v2 正文。** 文件路径把版本写成固定值。用传入的版本构造文件名，判题对两个版本分别读取。
-3. **空文件显示为制度不存在。** 读取成功后按字符串长度判断是否有制度。判题会写一个零字节文件，这次读取应返回包含空字符串的 `Some`。
-4. **文件乱码时只看到制度不存在。** 对 `read_to_string` 直接调用 `.ok()` 会把所有错误变成 `None`。判题会写入无效 UTF-8，只对 `NotFound` 返回缺失。
-5. **选 file 还是得到内存里的正文。** 运行时选择函数固定装入内存后端。判题提供两份不同正文，按选项分别读出来。
+前四条编译不过，判题会显示同样的诊断。最后一条能编译，运行时才出事。
+
+### 方法名和签名都对，传进去还是报 E0277
+
+把 `get` 写在了 `impl FileStore { … }` 里。自己调用 `files.get(…)` 一切正常，装进 `Box<dyn PolicyStore>` 时报 `the trait bound FileStore: PolicyStore is not satisfied`。Rust 不按长相匹配，改成 `impl PolicyStore for FileStore`。标题里冒号左边是类型，右边是它缺的 trait，看懂这一句，这类错误就解决了一大半。
+
+### 两个分支各返回一种后端，报 E0308
+
+嫌 `Box` 麻烦，把 `select_store` 的返回类型写成 `Option<impl PolicyStore>`，两个分支直接返回 `Some(memory)` 和 `Some(files)`。报错是 `expected MemoryStore, found FileStore`。返回位置的 `impl Trait` 只能是一种具体类型，运行时才知道是哪种，就要 `Box<dyn PolicyStore>`。
+
+### 给 trait 加了一个泛型方法，dyn PolicyStore 全部报 E0038
+
+想让后端顺便转换类型，给 trait 加了 `fn load<T: From<String>>(…)`，结果出错的不是新方法，而是所有写着 `dyn PolicyStore` 的地方。顺着 `...because method load has generic type parameters` 找回 trait 定义，给这个方法加 `where Self: Sized`，或者挪到单独的函数里。
+
+### 选出来的后端装在 Box 里，放进泛型就报 E0277
+
+`Layered::new(chosen, files())` 里的 `chosen` 是 `Box<dyn PolicyStore>`，少了 `impl PolicyStore for Box<S>`，报 `the trait bound Box<dyn PolicyStore>: PolicyStore is not satisfied`。`chosen.get(…)` 能用是点号的功劳，约束不会自动穿过盒子。如果补了实现却忘了 `?Sized`，会换成 `the size for values of type dyn PolicyStore cannot be known`。
+
+### 编译通过，一查盒子里的后端程序就崩溃
+
+`impl … for Box<S>` 里写成了 `self.get(id)`。点号从外往里找方法，第一个找到的就是正在写的这个 `Box` 的 `get`，于是自己调用自己，直到把栈用完：
+
+```text title="程序崩溃时的输出（节选，括号里的编号每次不同）"
+thread 'main' (44028013) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+```
+
+在 `Layered` 的 `get` 里写成 `self.get(id)`，也是这个结果。判题分不清是哪一处，说明里两处都会提。
+
+其实编译时有一条警告 `function cannot return without recursing`。写成 `(**self).get(id)`，先走到盒子里面再调用。给智能指针或自己的包装类型转发方法时，都要注意这一点。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="一个类型已经有同签名的 get。要把它传给 read_static，下一步需要做什么？"
-  options={['在类型声明里加入名为 PolicyStore 的字段', '为该类型写 impl PolicyStore', '先读取一次，让编译器推断 trait', '把 get 的返回值改成单个 String']}
+  question="报错是 the trait bound Remote: PolicyStore is not satisfied，而 Remote 上确实有签名相同的 get 方法。原因是什么？"
+  options={['get 没有写成 pub，所以外面的函数看不到它', '没有写 impl PolicyStore for Remote，同名方法不算实现', 'Remote 没有字段，占 0 字节，不能传给泛型函数', '调用时没有用 ::<Remote> 指明类型参数']}
   answer={2}
-  explanation="泛型约束检查的是这个类型是否实现了 PolicyStore。即使已有同名方法，也不能凭名称自动满足 trait。"
+  explanation="Rust 不按结构匹配，要显式写实现。把方法写在 impl Remote 里，只是 Remote 自己的方法。类型参数能从实参推断，没有字段也不影响。"
 />
 
 <Quiz
   type="single"
-  question="静态入口先收到 &MemoryStore，又收到 &FileStore。两次 get 怎样找到各自的实现？"
-  options={['编译器按各次调用中的具体类型确定实现', '每次先读命令参数，再根据字符串匹配实现', '两次统一走内存实现，文件值只传作路径', '读取前先把两个对象都装进相同的盒子']}
-  answer={1}
-  explanation="S 的具体类型在每个调用点已经确定。运行时输入用于选择动态示例的后端，静态入口这两次调用无需查看它。"
-/>
-
-<Quiz
-  type="single"
-  question="已有 FileStore 实例，现在函数只想临时读取一份制度，参数类型是 &dyn PolicyStore。怎么传参？"
-  options={['先把实例变成文本，函数内重新解析', '再创建一份 FileStore，然后移动它', '先取出正文，再把正文的引用传进去', '直接传入文件后端的借用']}
-  answer={4}
-  explanation="借用可以转换为 &dyn PolicyStore，由引用携带找到实现所需的信息。只有需要拥有选出的值时，本课的 select_store 才把值装进 Box。"
-/>
-
-<Quiz
-  type="single"
-  question="文件后端找到了 v2.txt，但文件不是有效的 UTF-8。调用方会拿到什么？"
-  options={['Ok(None)，调用方可以补一份新的制度', 'Ok(Some)，正文是读到的部分字节', '带路径和原始错误的 Err', 'Ok(Some)，正文是一个空字符串']}
+  question="配置里写着用哪种后端，程序启动后才读到。select 函数的返回类型应该写什么？"
+  options={['impl PolicyStore，由编译器推断是哪一种', '泛型 S: PolicyStore，让调用方来决定', 'Box<dyn PolicyStore>，两种都能装进去', '&dyn PolicyStore，借用函数里新建的后端']}
   answer={3}
-  explanation="文件在，但读取文字失败。Err 保留故障信息，Ok(None) 用于系统报告找不到目标文件的场景。"
+  explanation="impl PolicyStore 只能代表一种具体类型，两个分支不同就报 E0308。泛型的类型在编译时由调用方定，和配置无关。最后一项返回了局部变量的引用，8.3 讲过不行。"
 />
 
 <Quiz
   type="single"
-  question="已有 travel/expense-policy@v2，另加入 finance/expense-policy@v2。如何保证各自可以读出来？"
-  options={['查询、比较与建路径时都保留库名', '只按版本查询，结果里附上库名', '把第二条记录保存成 v3 再查询', '把库名加进正文，查询后再判断']}
+  question="给 PolicyStore 加了 fn copy(&self) -> Self 之后，原来的 &dyn PolicyStore 编译不过。想保留这个方法，又想继续用 dyn，怎么改？"
+  options={['给 copy 加上 where Self: Sized', '把返回类型 Self 改成 impl Sized', '给 copy 写一份默认实现', '给 trait 加上 : Clone 作为超 trait']}
   answer={1}
-  explanation="库名参与制度身份，同名同版本依然是两份制度。读取之后再补库名，已经无法修复取错正文的问题。"
+  explanation="where Self: Sized 表示 dyn 上没有这个方法，其余方法照常能用。默认实现不改变返回 Self 这件事。加 Clone 作超 trait 会更糟，Clone 自己就返回 Self，还要求 Sized。"
 />
 
 <Quiz
   type="single"
-  question="程序只有启动后才能知道用户选了 memory 还是 file。哪个做法能把选出的后端传给同一个动态读取入口？"
-  options={['让调用者给泛型 S 传入字符串值', '各分支直接返回结构体，接收方再猜类型', '先把文件数据拷进内存，再固定选内存', '使用装有 trait 对象的 Box 统一分支类型']}
+  question="下面哪个实现能通过编译？Policy 是自己定义的结构体，其余都来自标准库。"
+  options={['impl Display for Vec<Policy>', 'impl Display for Option<String>', 'impl Hash for f64', 'impl From<Policy> for String']}
   answer={4}
-  explanation="两个实现都能装进同一种 trait 对象容器，读取时借用盒中的后端。泛型的类型参数需要在编译时确定，启动后才出现的字符串无法给它指定类型。"
+  explanation="From<Policy> 的参数里有自己的类型，满足孤儿规则。第一项最容易选错：Vec 是别人的，里面装着自己的类型也不算，要用自己的结构体包一层。"
+/>
+
+<Quiz
+  type="single"
+  question="把读文件的后端从泛型参数改成 &dyn PolicyStore，读取会明显变慢吗？"
+  options={['会，每次都要在运行时重新生成一份代码', '不会，多出的几条指令和读文件比可以忽略', '会，数据要先复制到堆上才能查方法表', '不会，编译器会把 dyn 自动换回静态分发']}
+  answer={2}
+  explanation="动态分发多一次查表跳转，并且不能内联，差距在纳秒级。读文件要微秒以上。&dyn 只是借用，不用搬动数据，方法表在编译时就写好了。"
+/>
+
+<Quiz
+  type="single"
+  question="一种传感器既能读出整数，也能读出文本，由调用方决定要哪种。trait 怎么设计？"
+  options={['trait Read { type Output; }，实现两次', 'trait Read { fn read(&self) -> impl Sized; }', 'trait Read<T>，分别实现 Read<u32> 和 Read<String>', 'trait Read { fn read(&self) -> Self; }']}
+  answer={3}
+  explanation="泛型参数不同就是不同的 trait，同一个类型可以都实现，由调用方选。关联类型每个类型只有一个答案，实现第二次会报 E0119。"
 />
 
 ## 练习
@@ -205,17 +1115,28 @@ pnpm lesson demo 8.6 --mine
 - 静态读取入口通过传入的存储实现读取，并保留后端的返回结果
 - 动态读取入口通过传入的存储实现读取，并保留后端的返回结果
 - 运行时能按选项使用内存或文件后端，未知选项不选后端
+- 组合后端用泛型装下任意两个后端，先查前一个，查不到再查后一个，读取错误原样返回，装在 Box 里的后端也能放进去
+
+有一种绕过去的写法判题不保证能发现：`Layered<A, B>` 的类型参数只挂个名，字段仍是 `Box<dyn PolicyStore>`。结果一样对，但每多一层就多一次分配和查表，也就练不到静态分发。
+
+选做，不判题：
+
+1. 给 `PolicyStore` 加一个默认方法 `exists`，用 `get` 实现。然后给 `FileStore` 换一份只看文件在不在的实现，想想 `Box<S>` 的那份要不要也转发一次。
+2. 去掉 `select_store` 里的 `Box`，改用枚举 `enum AnyStore { Memory(MemoryStore), File(FileStore) }`，给它实现 `PolicyStore`。比较两种写法：加第三种后端时，各要改几处？这一条会改掉 `select_store` 的返回类型，判题会编译不过。先把练习目录复制一份再动手，`src/main.rs` 里的 `store.as_ref()` 也改成 `&store`，用 `cargo run` 看结果。
 
 ## 小结
 
-- Trait 约定共享行为，每种后端用自己的 `impl` 提供具体实现。
-- 泛型入口在编译时确定调用目标，trait 对象在运行时通过方法表找到具体实现。
-- 以库、文档和版本区分制度。用 `Result<Option<String>, StoreError>` 分开空正文、制度缺失和读取失败。
+- trait 约定行为，`impl … for …` 明确承诺。默认方法让 trait 能加能力而不影响已有实现。
+- 泛型函数只能用约束里写的能力。`E0277` 的标题就是「谁缺了哪个 trait」，末尾的 `note` 指回要求它的签名。
+- 泛型在编译时为每种类型生成一份代码，能内联；`dyn` 只有一份代码，引用带着方法表，运行时查。运行时才选类型时用 `dyn`。
+- 返回 `Self`、带泛型、没有 `self` 的方法放不进方法表，用 `where Self: Sized` 排除。
+- trait 和类型至少有一个是自己的才能写实现，每个类型对一个 trait 最多一份。绕不开时包一层 newtype。
+- 由实现者决定的类型用关联类型，由调用方决定的用泛型参数。
 
 ## 延伸阅读
 
-- [Rust 官方教程 · 定义共享行为](https://doc.rust-lang.org/book/ch10-02-traits.html)，看 trait 的声明、实现和泛型约束。
-- [Rust 官方教程 · 泛型数据类型](https://doc.rust-lang.org/book/ch10-01-syntax.html#performance-of-code-using-generics)，看泛型如何按具体类型生成代码。
-- [Rust 官方教程 · Trait 对象](https://doc.rust-lang.org/book/ch18-02-trait-objects.html)，看不同具体类型如何共享一个调用接口。
-- [Rust 语言参考 · dyn 兼容性](https://doc.rust-lang.org/reference/items/traits.html#dyn-compatibility)，看 trait 用作对象时方法需满足的条件。
-- [Rust 标准库 · read_to_string](https://doc.rust-lang.org/std/fs/fn.read_to_string.html)，看文件读取和无效 UTF-8 的错误行为。
+- [Rust 官方教程 · 定义共享行为](https://doc.rust-lang.org/book/ch10-02-traits.html)，trait 的声明、实现和泛型约束。
+- [Rust 官方教程 · Trait 对象](https://doc.rust-lang.org/book/ch18-02-trait-objects.html)，不同具体类型如何共享一个调用接口。
+- [Rust 官方教程 · 高级 trait](https://doc.rust-lang.org/book/ch20-02-advanced-traits.html)，关联类型、同名方法、超 trait 和 newtype。
+- [Rust 语言参考 · dyn 兼容性](https://doc.rust-lang.org/reference/items/traits.html#dyn-compatibility)，能不能写成 `dyn` 的完整规则。
+- [Rust 语言参考 · 孤儿规则](https://doc.rust-lang.org/reference/items/implementations.html#orphan-rules)，带泛型参数时怎样判断。

@@ -12,7 +12,7 @@ fn main() -> ExitCode {
     let nights = read_number(&args[2]);
     let amount = read_number(&args[3]);
 
-    println!("收到：{library} {version} {nights} {amount}");
+    println!("收到：{library} {version} {nights:?} {amount:?}");
     ExitCode::SUCCESS
 }
 
@@ -25,6 +25,6 @@ fn read_args() -> Vec<String> {
     args
 }
 
-fn read_number(text: &str) -> u32 {
-    text.parse().unwrap_or(u32::MAX)
+fn read_number(text: &str) -> Option<u32> {
+    text.parse().ok()
 }

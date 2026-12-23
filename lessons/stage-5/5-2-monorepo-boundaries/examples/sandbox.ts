@@ -9,7 +9,7 @@ export function withWorkspace<T>(run: (root: string) => T): T {
     cpSync(join(import.meta.dirname, 'workbench'), root, { recursive: true });
     execFileSync('pnpm', ['install', '--offline', '--frozen-lockfile', '--ignore-scripts'], {
       cwd: root,
-      env: { ...process.env, npm_config_store_dir: join(root, 'node_modules', '.store') },
+      env: { ...process.env, pnpm_config_store_dir: join(root, 'node_modules', '.store') },
       timeout: 8000,
     });
     return run(root);

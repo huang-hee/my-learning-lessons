@@ -2,164 +2,767 @@
 lesson: '10.4'
 language: go
 goals:
-  - 说清 goroutine、channel 和 WaitGroup 各自负责什么
-  - 写出能保持输入顺序的并发任务收集器
-  - 判断 channel 关闭和 context 取消的边界
-  - 修复 goroutine 泄漏和未等待工作的问题
+  - 说清 goroutine 和线程、事件循环任务的差别，解释为什么能同时开十万个
+  - 判断一次发送或接收会不会停住，以及 channel 该由谁关闭
+  - 用固定数量的 worker 限制并发，出错或被叫停后不再开始新任务
+  - 用 `select` 同时等几件事，找出并修好 goroutine 泄漏
+  - 在 channel、锁、`WaitGroup`、`Once` 和 `errgroup` 之间做选择
 prerequisites:
   - '10.1'
+  - '10.2'
+  - '10.3'
 ---
 
 ## 为什么需要
 
-一个命令行工具要同时查询多个独立资源。顺序执行会让总等待时间接近每个任务耗时之和。Go 用 goroutine 启动轻量执行单元，用 channel 传递结果，用 `WaitGroup` 等待所有工作结束。
-
-本节把一组任务交给并发抓取器。每个任务仍要回到自己的输入位置，某一个任务出错时，调用方要收到明确的批次错误。下一节 10.5 会在这套抓取器上补全链路取消。
-
-从仓库根目录运行参考答案的测试演示。
+Agent 要读 12 个网页才能回答一个问题。一个一个读太慢，12 个一起读又可能把对方的服务压垮。这节课写一个能设上限的抓取器，先看效果：
 
 ```bash
-pnpm lesson demo 10.4
+cd lessons/stage-10/10-4-goroutines-channels/solution
+go run ./cmd/demo
 ```
+
+```text title="运行输出（第 ①～③ 段）"
+① 抓 12 个地址
+limit=1：用时 0.62 秒，服务端收到 12 个，同时最多 1 个，拿到 12 页
+limit=4：用时 0.15 秒，服务端收到 12 个，同时最多 4 个，拿到 12 页
+limit=12：用时 0.05 秒，服务端收到 12 个，同时最多 12 个，拿到 12 页
+② 第 3 个地址出错
+limit=2：用时 0.15 秒，服务端收到 5 个，同时最多 2 个，拿到 0 页
+  错误： 抓取 http://127.0.0.1:51638/3?fail：状态码 500
+③ 120 毫秒后叫停
+limit=2：用时 0.15 秒，服务端收到 6 个，同时最多 2 个，拿到 0 页
+  是被叫停的
+  错误： 抓取被叫停
+```
+
+示例在本机开了一个临时网站，每个请求要处理 50 毫秒。「收到几个」「同时最多几个」是服务端自己数的，抓取器骗不了它。
+
+同样的事你已经写过两遍：[1.2](../../stage-1/1-2-async-concurrency-cancel/) 用 Promise，[3.9](../../stage-3/3-9-asyncio/) 用 asyncio。换成 Go，有三个问题要重新回答：
+
+- 几段代码真的会在同一时刻执行，谁来保护共用的数据？
+- 启动了一个 goroutine，怎么知道它结束了没有？忘了管它会怎样？
+- 有一个地址失败了，怎么让其他 goroutine 知道别再继续？
 
 ## 原理
 
-### goroutine 只是并发执行单元
+例子都在 `examples/` 目录，从上面的 `solution` 进去：
 
-`go function()` 会把函数放入新的 goroutine。调用方继续向下执行，函数的返回值不会自动回到调用方。需要等待时，使用 `sync.WaitGroup` 记录工作数量，在每个 goroutine 结束时调用 `Done`。
+```bash
+cd ../examples
+```
 
-### channel 传递结果
+### goroutine：在函数调用前写一个 go
 
-channel 是 goroutine 之间传递值的队列。发送端负责写入，接收端负责读取。所有发送端都关闭后，接收端的 `range` 才会结束。只关闭 channel 的一方应该拥有发送权，接收方不应关闭它。
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/start/main.go" region="waited"
+```
 
-### 收集结果时保留位置
+`go func() { … }()` 启动一个 goroutine，自己不等它，马上执行下一句。这个函数的返回值没有人接，结果要通过别的办法交出来。`sync.WaitGroup` 是一个计数器：启动前 `Add(1)`，结束时 `Done()` 减一，`Wait()` 停在那里，直到减到 0。
 
-并发任务完成顺序无法预测。把输入下标和结果一起发送，接收端按下标写回结果切片，调用方就不会把后完成的任务放到错误的行。
+```text title="go run ./start 的输出，第 ① 段的顺序每次可能不同"
+① 等它们都结束
+丙 执行了
+乙 执行了
+甲 执行了
+都结束了
+② 不等
+main 返回
+```
 
-<Figure name="stage-10/10-4-goroutines-channels/overview" caption="图 1　并发抓取器的任务、结果和取消路径" alt="调度器按输入下标启动多个 goroutine，worker 把结果写入 channel，收集器按下标写回，context.Done 同时通知调度器和 worker 退出。" />
+第 ② 段没有等：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/start/main.go" region="forgotten"
+```
+
+「后台任务完成」没有打印。**`main` 一返回，整个进程就结束，其他 goroutine 执行到哪里算哪里。** Node 不是这样，用 `node start.mjs` 运行同样的逻辑，它会等定时器：
+
+```text title="node start.mjs 的输出"
+顶层代码执行完了
+后台任务完成
+```
+
+3.9 的 `asyncio.run` 更接近 Go，主协程返回后不再等其他任务，但它会给没完成的任务发取消。Go 连通知都没有，也没有办法从外面停掉一个 goroutine，只能让它自己退出。这节课的后一半都在处理这件事。
+
+两个细节：
+
+- `Add(1)` 写在 `go` 的前面，不能写进 goroutine 里。写在里面，`Wait` 可能在任何一个 `Add` 之前就执行了，计数还是 0，直接放行。`go run broken/addinside.go` 打印「完成了 0 个」。Go 1.25 多了两样东西：`go vet` 能查出这个写法；可以写 `wg.Go(func() { … })`，把 `Add`、`go` 和 `Done` 合成一句。课程的 `go.mod` 写的是 1.23，仍然分开写。
+- 每个 goroutine 用到的 `name` 是各自的一份。这取决于 `go.mod` 里的版本，写 1.22 以上时，循环每一轮都是新变量。在更旧的项目里，几个 goroutine 会共用同一个变量，常常全都打印「丙」。旧代码里的 `name := name` 就是为了绕开它。
+
+### 为什么能开十万个
+
+3.8 和 9.9 里的线程，每个都要操作系统分配一大块栈，开几千个就很吃力了。试试十万个 goroutine：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/many/main.go" region="code"
+```
+
+```text title="go run ./many 的输出，数字和电脑有关"
+goroutine： 100001
+操作系统线程： 19
+CPU 核心： 18  GOMAXPROCS： 18
+启动用时 68 毫秒，平均每个 2.8 KB
+```
+
+十万个 goroutine 只用了 19 个线程。省在两个地方：
+
+**栈从 2 KB 开始。** 不够用时，运行时换一块更大的，把内容搬过去。线程的栈大小在创建时就定下了，常见的是几百 KB 到 8 MB。
+
+**等待时不占线程。** Go 程序里带着一个调度器，负责把 goroutine 放到线程上执行。资料里常用三个字母：
+
+- **G** 是一个 goroutine，包括它的栈和执行到哪一行。
+- **M** 是一个操作系统线程，真正执行代码的是它。
+- **P** 是执行的名额，M 拿到一个 P 才能执行 Go 代码。名额有 `GOMAXPROCS` 个，默认和 CPU 核心一样多。
+
+<Figure
+  name="stage-10/10-4-goroutines-channels/scheduler"
+  alt="两个执行名额 P0 和 P1，各有一个线程 M0、M1，正在执行 G1、G2，下面各有一条队列，排着 G4 到 G8。第三个线程 M2 陪着 G3 等文件读取，不占用 P。底部是停着等的其余九万九千多个 G，等 channel、锁、网络、定时器，不占线程，只占几 KB 内存。G 要等的时候让出线程进入底部，等到了再回到队列。"
+  caption="图 1　同时执行的数量由 P 决定，停着等的 goroutine 只占内存"
+/>
+
+G1 要等 channel 或网络时，它被移到一边，M0 马上从队列里取下一个。等到了，它再回来排队。自己队列空了的 P，会去别的 P 那里拿一些过来。读文件这类要卡住线程的系统调用是例外，线程只能陪着等，运行时把 P 交给另一个线程，不耽误其他 goroutine。
+
+所以十万个能开起来，条件是它们大多在**等**。十万个都要算东西，同一时刻也只有 `GOMAXPROCS` 个在算，多开没有用。
+
+在容器里还要留意一点。限额 2 核的容器跑在 64 核的机器上，只看机器核心数就会开出 64 个名额，抢来抢去反而变慢。Linux 上的默认值能不能看到容器的 CPU 限额，要同时满足两个条件：用 Go 1.25 以上编译，并且 `go.mod` 里的版本也写 1.25 以上。升级了工具链、没有改 `go.mod`，这个行为仍然是关着的，和上一小节的循环变量一样。课程的 `go.mod` 写的是 1.23，就属于这种情况，可以在 `solution` 目录里看到：
+
+```bash
+go list -f "{{.DefaultGODEBUG}}" ./cmd/demo
+```
+
+输出里的 `containermaxprocs=0` 就是「不看容器限额」。这样的项目要自己设环境变量，比如 `GOMAXPROCS=2`。以上依据 `go doc runtime.GOMAXPROCS`，本课没有容器里的实测输出。
+
+### 不写 await，也会被打断
+
+`await` 要等的时候，事件循环去执行别的任务，听起来和调度器一样。差别在**一直不等**的代码。先看 JavaScript：
+
+```js file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/preempt.mjs" region="code"
+```
+
+```text title="node preempt.mjs 的输出"
+[0.22s] 算完了
+[0.22s] 心跳
+[0.27s] 心跳
+```
+
+计算的 0.22 秒里，定时器一次都没有执行。Go 版把 `GOMAXPROCS` 设成 1，也只许同时执行一个：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/preempt/main.go" region="code"
+```
+
+```text title="go run ./preempt 的输出，时间会有出入"
+[0.09s] 心跳
+[0.16s] 心跳
+[0.21s] 心跳
+[0.22s] 算完了
+```
+
+循环里没有任何等待，心跳还是插了进来。一个 goroutine 连续执行超过约 10 毫秒，运行时就会打断它，让给别人。心跳没有准时在 0.05 秒出现，是因为名额只有一个，要等到打断的时候。
+
+和学过的几种任务放在一起：
+
+| | 由几个线程执行 | 什么时候换下一个 | 共用数据 |
+| --- | --- | --- | --- |
+| Promise、asyncio 任务 | 一个 | 只在 `await` 真的要等时 | 两次 `await` 之间不会被插进来 |
+| Tokio 任务 | 默认多个 | 只在 `.await` 真的要等时 | 要保护，漏了多半编译不过 |
+| Java 平台线程 | 它自己就是一个 | 操作系统随时可以换 | 要保护，漏了照样编译 |
+| Java 虚拟线程 | 多个 | 阻塞时，不会按时间打断 | 同上 |
+| goroutine | 多个 | 阻塞时，或者连续执行太久 | 同上，用 `-race` 查 |
+
+还有一处写起来最明显：Go 没有 `async` 函数。普通函数里直接写 `client.Get(url)`，看起来是同步的，等待时让出线程由运行时完成，调用它的函数也不用跟着改。Java 虚拟线程的思路和它相同。
+
+### 真的同时执行，就要保护共用数据
+
+1.2 的并发池里，几个工人共用一个下标 `next`，不用加锁，因为 JavaScript 只有一个线程。照搬到 Go 就错了，[10.2](../10-2-structs-interfaces/) 里 1000 个 goroutine 各加一次，不加锁只数到 922。那里讲过用 `sync.Mutex` 加锁，用 `go run -race` 找出漏加的地方，这里补两种不用锁的办法：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/counter/main.go" region="atomic"
+```
+
+`go run ./counter` 打印 `1000 998001`。
+
+- 只是一个数字或开关，用 `sync/atomic`，一次加减不会被拆开。要同时改两个变量，还是得用锁。
+- 先建好切片，每个 goroutine 只写自己的那一格，不同的格子是不同的内存。`append` 不行，它要改大家共用的长度。
+- `wg.Wait()` 之后再读。各自写完才 `Done`，`Wait` 返回时一定看得到写好的内容。
+
+第三种办法是不共用：把数据交给别人，自己不再碰它。这就是 channel。
+
+### channel：交出去，对方来取
+
+channel 是一根有类型的管子。`ch <- item` 发送，`<-ch` 接收，`make(chan string)` 创建。关键是它们**什么时候会停住**：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/buffers/main.go" region="transfer"
+```
+
+`for item := range ch` 一直接收，直到 channel 被关闭，并且里面剩下的都取完。同一段代码，分别用无缓冲和缓冲一格的 channel 执行：
+
+```text title="go run ./buffers 的输出"
+① 无缓冲 make(chan string)
+[0.0s] 甲 发出去了
+[0.1s]        甲 处理完了
+[0.1s] 乙 发出去了
+[0.2s]        乙 处理完了
+[0.2s] 丙 发出去了
+[0.3s]        丙 处理完了
+② 缓冲一格 make(chan string, 1)
+[0.0s] 甲 发出去了
+[0.0s] 乙 发出去了
+[0.1s]        甲 处理完了
+[0.1s] 丙 发出去了
+[0.2s]        乙 处理完了
+[0.3s]        丙 处理完了
+```
+
+<Figure
+  name="stage-10/10-4-goroutines-channels/handoff"
+  alt="两幅时间轴，横轴 0 到 0.3 秒，接收方处理每个要 0.1 秒。无缓冲时，发送方在 0 秒交出甲，发乙时停住到 0.1 秒，发丙时停住到 0.2 秒。缓冲一格时，0 秒交出甲、把乙放进缓冲，发丙时停住到 0.1 秒，随后结束；接收方仍然处理到 0.3 秒。"
+  caption="图 2　红色是发送方停住的时间，缓冲只是让它晚一点停住"
+/>
+
+- 无缓冲：一方发送，一方接收，两边都到了才交得出去，先到的停下来等。发送返回，说明对方已经拿到手了，不代表处理完了。
+- 有缓冲：有空位就放进去继续走，满了才停住。发送返回只说明放进去了，还没有人看过。
+- 两种情况下，接收方慢，发送方最终都会慢下来。这叫**背压**（back pressure），[2.4](../../stage-2/2-4-buffer-stream/) 讲 Node 的流时见过。缓冲越大，慢得越晚，积压在内存里的也越多。
+
+容量怎么定？先用无缓冲的。要加缓冲时，说得出这个数字是怎么来的，比如「正好装得下全部任务」「每个 goroutine 最多发一个」。随手写个 100，多半是在掩盖接收方太慢。
+
+函数参数里写 `<-chan T` 表示只能接收，`chan<- T` 表示只能发送，写反了编译不过。
+
+### 关闭：告诉对方不会再有了
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/closed/main.go" region="receive"
+```
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/closed/main.go" region="panics"
+```
+
+```text title="go run ./closed 的输出"
+第一次接收： 7 true
+第二次接收： 0 false
+往已关闭的 channel 发送： send on closed channel
+再关闭一次： close of closed channel
+关闭 nil channel： close of nil channel
+```
+
+关闭不会丢掉缓冲里的东西，取完之后再接收，马上得到零值和 `false`。各种情况列在一起：
+
+| | 打开着 | 已关闭 | nil（声明了没有 `make`） |
+| --- | --- | --- | --- |
+| 发送 | 有人收或有空位就成功，否则停住 | panic | 永远停住 |
+| 接收 | 有东西就拿到，否则停住 | 先取完剩下的，然后马上得到零值和 `false` | 永远停住 |
+| 关闭 | 成功 | panic | panic |
+
+由此得出两条规则：
+
+1. **由发送方关闭。** 接收方关了，发送方不知道，下一次发送就 panic。
+2. **有几个发送方时，谁都不能单独关。** 要等它们全部结束，由另一个 goroutine 来关，工作池那一节会看到固定写法。
+
+不关闭也可以，没有人用的 channel 会被回收，它不是文件。只有接收方需要知道「没有了」时才关闭，比如它在用 `range`。
+
+### select：同时等几件事
+
+`select` 里的每个 `case` 是一次收或发，哪个先能进行就执行哪个：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/selects/main.go" region="first"
+```
+
+`after` 是示例里的小函数，返回一个 channel，过一会儿能从里面收到一段文字。这里打印「先到的是 缓存」。和 `Promise.race` 很像，差别是没选中的那次收发没有发生，那个 channel 里的东西还在，下次还能收。
+
+没有发生的只是**收发**。`case` 里要发送的值、要用的 channel，在进入 `select` 时就全部算好了，每个 `case` 都算，不管最后选中哪个。写在里面的函数调用也一样：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/evaluate/main.go" region="code"
+```
+
+```text title="go run ./evaluate 的输出"
+[0.0s] ask 开始
+[0.2s] ask 结束
+[0.2s] 被叫停了
+```
+
+`stop` 一开始就关了，`select` 还是先把 `ask()` 执行完，过了 0.2 秒才轮到选择。所以 `case` 里只放马上能返回的东西，`after(…)` 立刻交出一个 channel，没有问题；耗时的调用先在外面做完，或者放进另一个 goroutine。
+
+加一个 `time.After`，就有了超时：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/selects/main.go" region="timeout"
+```
+
+超时只是**自己不等了**，对方还在继续。1.2 的 `Promise.race` 有同样的问题，怎么让对方也停下，10.5 讲。
+
+写了 `default`，就一刻也不等，都不能进行时马上执行它：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/selects/main.go" region="default"
+```
+
+```text title="第 ③ 段的输出"
+③ 放进队列 0
+③ 队列满了，丢掉 1
+③ 队列满了，丢掉 2
+```
+
+这是背压之外的另一种选择。请求多得处理不完时，不让它排队，当场告诉对方「现在忙」。
+
+有两处容易想错。**几个 `case` 同时能进行时，随机选一个，不看先后顺序：**
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/selects/main.go" region="random"
+```
+
+```text title="第 ④ 段的输出，数字每次不同"
+④ 已经叫停了，还是领了 480 个任务
+```
+
+所以「叫停」和「领任务」不能只写在一个 `select` 里。要让叫停优先，就在做事之前单独看一次，参考答案就是这样写的。
+
+另一处是关闭了的 channel **永远能接收**，在循环里会被反复选中，拿到一堆零值。把变量设成 `nil`，这个 `case` 就再也不会选中了：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/selects/main.go" region="nil"
+```
+
+第 ⑤ 段打印「两路加起来 31」，就是 1 + 10 + 20。
+
+### 都在等，谁也动不了
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/deadlock/main.go" region="code"
+```
+
+```text title="go run ./deadlock 的输出（节选）"
+fatal error: all goroutines are asleep - deadlock!
+
+goroutine 1 [chan send]:
+main.main()
+	…/examples/deadlock/main.go:8 +0x38
+exit status 2
+```
+
+发送要等接收，接收写在下一行，永远轮不到。运行时发现没有一个 goroutine 能动，就结束进程。方括号里的 `chan send` 是它在等什么，下面是卡住的行号，先看这两处。
+
+**别指望线上也能看到这句话。** 只要还有一个 goroutine 能动，或者有定时器、网络连接在等，运行时就认为程序还活着。HTTP 服务里卡住几个 goroutine，不会有任何提示，它们只是一直留在那里。
+
+### 泄漏：没人要的 goroutine 还在等
+
+同时问三个镜像，用最快的答案：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/leak/main.go" region="leaky"
+```
+
+函数正常返回，答案也对。另外两个 goroutine 却卡在发送上，再也不会有人来收。它们用到的内存也不会回收。调用 100 次之后数一数：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/leak/main.go" region="measure"
+```
+
+```text title="go run ./leak 的输出"
+fastest：调用 100 次，多了 200 个 goroutine
+fastestBuffered：调用 100 次，多了 0 个 goroutine
+fastestStopped：调用 100 次，多了 0 个 goroutine
+```
+
+三种修法：
+
+1. **缓冲装得下全部结果。** 能事先知道最多发几个时，这样最简单：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/leak/main.go" region="buffered"
+```
+
+2. **发送时也听着叫停。** 不知道会发多少时用它：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/leak/main.go" region="stopped"
+```
+
+`stop` 打断的是发送，不是 `ask(i)`。按前面的规则，每个 goroutine 都会先把自己的 `ask` 执行完，再发现已经叫停，然后退出。它不会泄漏，但那两次询问没有省下来，要连它一起停，得把信号交给 `ask`。
+
+3. **收完再走。** 发送方会自己结束时，用 `range` 把剩下的取完。
+
+写下 `go` 的时候就该答得出来：**它什么时候结束？** 答不出来就先别写。线上看 goroutine 的数量是不是一直涨，10.7 会用 pprof 看它们卡在哪一行。测试里可以比较前后的数量，本课的判题也这样查。
+
+### 用关闭来通知所有人
+
+上面的 `stop` 没有发送任何东西，只是关闭。为什么不发一个值？
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/broadcast/main.go" region="code"
+```
+
+```text title="go run ./broadcast 的输出"
+发一个值，停了 1 个
+关闭之后，停了 3 个
+```
+
+一个值只能被一个人收走。关闭之后，所有人的接收都会马上返回，后来的也一样，正好当广播用。`struct{}` 是不占空间的类型，表示这个 channel 只管通知，不传内容。
+
+它只能关一次，也带不了原因和截止时间。标准库的 `context` 把这些都补上了，里面仍然是一个会被关闭的 channel，这是 10.5 的内容。
+
+### 工作池：几个 worker 领任务
+
+1.2 的做法是开 N 个工人，做完手上的就去领下一个。Go 里工人是 goroutine，任务放在 channel 里，几个 goroutine 同时接收也不会领到同一个，不用加锁。
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/pool/main.go" region="produce"
+```
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/pool/main.go" region="workers"
+```
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/pool/main.go" region="collect"
+```
+
+<Figure
+  name="stage-10/10-4-goroutines-channels/worker-pool"
+  alt="从上到下：生产者把任务放进 jobs channel，两个 worker 用 range jobs 抢着取，把结果发进 results channel，收集者用 range results 取出。生产者放完就关闭 jobs，只有它发送。results 有两个发送方，由另一个 goroutine 等 wg.Wait 返回之后关闭。"
+  caption="图 3　worker 的数量就是并发上限，谁都不会多做"
+/>
+
+```text title="go run ./pool 的输出"
+[0.0s] 放进任务 0
+[0.0s] 放进任务 1
+[0.1s] 放进任务 2
+[0.1s] 放进任务 3
+[0.2s] 放进任务 4
+合计 30
+```
+
+- 一个 channel 分给几个 worker，叫**扇出**；几个 worker 的结果汇进一个 channel，叫**扇入**。
+- `jobs` 没有缓冲，两个 worker 都忙时，任务 2 要到 0.1 秒才放得进去。生产者被拖慢，这就是背压，任务再多也不会堆在内存里。
+- `wg.Wait()` 必须放进单独的 goroutine。写在 `main` 里，`main` 等 worker 结束，worker 卡在 `results <-` 等 `main` 来收，就死锁了。
+- 上限取多少，看瓶颈在哪里。纯计算取 `GOMAXPROCS` 就够了；请求别人的服务，看对方允许几个。
+
+### Once 和 errgroup
+
+几个 worker 可能同时出错，都想关闭 `quit`，第二个就会 panic。`sync.Once` 保证里面的函数只执行一次，其他人会等它执行完：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/once/main.go" region="code"
+```
+
+5 个 goroutine 一起来，`go run ./once` 只打印一行，由谁关闭每次可能不同。
+
+「一组 goroutine，等它们结束，留下第一个错误」太常见了，官方在标准库之外提供了 `golang.org/x/sync/errgroup`：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/errgroup/main.go" region="code"
+```
+
+它要下载依赖，所以有自己的 `go.mod`，用 `go run -C errgroup .` 运行。第一次要联网；看到 `dial tcp … connection refused` 或 `i/o timeout`，是连不上下载地址，按 [10.1](../10-1-go-syntax-toolchain/) 设置 `GOPROXY`。暂时没有网络就只看下面的输出，练习用不到它：
+
+```text title="运行输出"
+错误： 第 1 个失败了
+启动了 6 个
+```
+
+`WaitGroup`、`Once` 和上限都包在里面了。但第 1 个失败之后，剩下的照样启动。要停下来，得用 `errgroup.WithContext`，它在出错时取消一个 context，任务自己去看。工作里可以直接用它，这节课自己写一遍，才知道它替你做了什么、没做什么。
+
+### 用锁还是 channel
+
+| 要做的事 | 用什么 |
+| --- | --- |
+| 保护一个 map、一份缓存 | `sync.Mutex`，几行就写完 |
+| 一个计数或开关 | `sync/atomic` |
+| 把数据或任务交给别人 | channel |
+| 通知很多 goroutine 停下 | 关闭 channel，或 `context` |
+| 等一组 goroutine 结束 | `sync.WaitGroup`，要收错误用 `errgroup` |
+
+Go 有句常被引用的话，大意是用通信来共享数据。这不是说不要用锁，把一个计数器改成 channel 加一个专门的 goroutine，只会更慢、更难读。
+
+最后对照三门语言的抓取器：
+
+| | 1.2 JavaScript | 3.9 asyncio | 本课 Go |
+| --- | --- | --- | --- |
+| 上限 | N 个工人抢下标 | `Semaphore` | N 个 goroutine 从 channel 领 |
+| 一个失败 | 记在自己的结果里，其他继续 | 同左 | 不再开始新的，返回第一个错误 |
+| 叫停的信号 | `AbortSignal` | `task.cancel()` | 关闭 channel |
+| 正在进行的请求 | 收到 signal，断开 | 在 `await` 处取消，断开 | 等它结束，10.5 再让它断开 |
+
+失败时怎么办是业务决定的，不是语言决定的：少一页也能回答就继续，缺一页就没用时尽早停下。
 
 ## 动手写
 
-从仓库根目录生成练习目录。
+回到仓库根目录，把起始代码复制到 `workspace/10.4`：
+
+<Command step={1} title="开始练习" command="pnpm lesson start 10.4" />
+
+四步都写在 `fetcher.go` 里，类型已经给好了：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/solution/fetcher.go" region="types"
+```
+
+`fetcher_test.go` 是你自己的测试，`cmd/demo/main.go` 不用改。
+
+### 第 1 步：每个地址一个 goroutine
+
+先写测试。起始代码带了一条「结果的顺序和地址一致」，在 `fetcher_test.go` 末尾再加一条，确认它们真的是同时抓的：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step1/fetcher_test.go" region="test-together"
+```
+
+测试不比较用时，电脑忙的时候时间不可靠。这里让三个互相等，凑不齐谁也走不了。导入换成：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step1/fetcher_test.go" lines="3-7"
+```
 
 ```bash
-pnpm lesson start 10.4
-pnpm lesson test 10.4
+cd workspace/10.4
+go test -race -timeout 10s
 ```
 
-起始代码只通过 **1/7** 条要求。每一步在 `workspace/10.4/fetcher.go` 修改，回到仓库根目录重跑判题。
+Linux 和 Windows 上用 `-race` 要先装 C 编译器，没有就去掉它。
 
-### 第 1 步 · 先写出可运行的顺序版本
-
-遍历输入任务，调用 worker，把每个结果按输入顺序放入切片。这个版本先保证空输入和返回前完成全部任务，下一步再把工作移进 goroutine。
-
-```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step1/fetcher.go" lines="1-28"
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestFetchAllKeepsOrder (0.00s)
+    fetcher_test.go:17: 得到 [], <nil>，期望 [{URL:/a Body:内容 /a} {URL:/b Body:内容 /b}]
+--- FAIL: TestFetchAllRunsTogether (0.00s)
+    fetcher_test.go:31: 抓到 0 页，错误 <nil>，期望 3 页
 ```
 
-改完通过 **3 / 7** 条。
+`-timeout 10s` 不能省，默认要等 10 分钟。如果你的 `FetchAll` 是一个接一个地抓，第二条测试会一直停住，10 秒后以 `panic: test timed out after 10s` 结束，并打印每个 goroutine 停在哪里。找到自己文件的那几行，就知道卡在了哪一句。
 
-### 第 2 步 · 用 goroutine 和 channel 并发执行
+再写实现。把 `fetcher.go` 的 `import "errors"` 换成：
 
-为每个任务启动 goroutine，把结果发送到带缓冲的 channel。另一个 goroutine 等待 `WaitGroup`，再关闭结果 channel。接收端用 `range` 读完所有结果。
-
-```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step2/fetcher.go" lines="1-52"
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/solution/fetcher.go" lines="4-8"
 ```
 
-这一步按输入下标写回结果，保留输入顺序。错误还没有升级为批次错误。改完通过 **4 / 7** 条。该阶段对应 lesson.json 中的第二个分步快照。
+替换 `FetchAll`：
 
-### 第 3 步 · 按位置收集并处理取消
-
-参考答案使用任务下标和结果一起发送。worker 出错后取消内部上下文，调度方停止继续投递，所有 goroutine 退出后再返回第一个错误。外部上下文取消时，返回 `context.Canceled` 或 `context.DeadlineExceeded`。
-
-```go file="../../../../lessons/stage-10/10-4-goroutines-channels/solution/fetcher.go" lines="1-95"
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step1/fetcher.go" region="fetch-all"
 ```
 
-参考实现通过 **7 / 7** 条。该段展示最终完整行为，lesson.json 的分步快照仍只记录前两个练习目录。
+- `pages` 和 `errs` 先建好，每个 goroutine 只写自己的那一格，不用加锁，顺序也天然和 `urls` 一致。
+- 先 `wg.Wait()` 再读。失败时也等所有人结束，不留下没人管的 goroutine。
+- `errors.Join` 跳过 `nil`，全部成功时返回 `nil`。`%w` 留住原因，10.3 讲过。
+- `limit` 小于 1 时返回错误。悄悄改成 1 或者不限，写错配置的人永远不会知道。
+
+测试通过后，回到仓库根目录运行 `pnpm lesson test 10.4`，9 条要求中应满足 4 条。
+
+### 第 2 步：固定数量的 worker
+
+现在 12 个地址就有 12 个请求，1000 个地址就有 1000 个。加一条测试，数一数有多少次超过：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step2/fetcher_test.go" region="test-limit"
+```
+
+导入里加上 `sync/atomic` 和 `time`：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step2/fetcher_test.go" lines="3-9"
+```
+
+```text title="运行输出（节选，次数可能不同，行号以你的文件为准）"
+--- FAIL: TestFetchAllStaysUnderLimit (0.00s)
+    fetcher_test.go:52: 有 48 次超过了上限 2
+```
+
+把 `FetchAll` 换成工作池：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step2/fetcher.go" region="fetch-all"
+```
+
+- `jobs` 里放的是下标，不是地址，worker 才知道结果写到哪一格。
+- 缓冲正好装得下全部下标，所以可以先全部放进去再关闭，不用另开一个 goroutine 来放。第 3 步的 worker 会提前离开，这样写，剩下的下标没人取也不会卡住谁。
+- `min(limit, len(urls))`：3 个地址不用开 100 个 worker。
+- 某一个失败时是 `continue`，写成 `return` 就少了一个 worker。
+
+测试通过后，判题应满足 5 条。
+
+### 第 3 步：出错或被叫停，就不再开始
+
+先加测试，100 个地址，第一个就失败；再来一次，事先就叫停：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step3/fetcher_test.go" region="test-stop"
+```
+
+导入里加上 `errors`：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step3/fetcher_test.go" lines="3-10"
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestFetchAllStopsEarly (0.00s)
+    fetcher_test.go:67: 第一个就失败了：抓了 100 次，认得出原因：true
+    fetcher_test.go:75: 事先就叫停了：抓了 100 次，是 ErrStopped：false
+```
+
+`quit` 是内部的广播，有人出错就关闭它。整个 `FetchAll` 再换一次，前半段：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step3/fetcher.go" region="fetch-setup"
+```
+
+- `once.Do` 保证只有第一个错误被记下，`quit` 也只关一次。
+- `firstErr` 不用加锁：只写一次，并且在 `wg.Wait()` 之后才读。
+
+紧接着是后半段：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/examples/steps/step3/fetcher.go" region="fetch-workers"
+```
+
+- 领到下标后、开始抓之前先看一眼。`default` 让它不停留，没有人叫停就往下走。
+- 不能把 `jobs` 和 `stop` 写进同一个 `select`，前面看到了，两边都能进行时会随机选，叫停之后还会领到新任务。
+- `stop` 是 `nil` 时，接收它永远不会成功，这个 `case` 等于不存在，不用另外判断。
+- 已经开始的请求不会中断，要等它结束。想让它马上断开，`fetch` 自己得能收到信号，10.5 会改。
+
+返回的是最先发生的错误，不一定是排在最前面的那个地址。
+
+测试通过后，判题应满足 7 条。
+
+### 第 4 步：把几路事件合成一路
+
+Agent 同时执行几个工具，每个工具一边做一边报告进度，界面只想从一个地方读。这是扇入，来源的数量和事件的数量都不知道。
+
+最后一条测试，第二段里的来源永远没有事件：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/solution/fetcher_test.go" region="test-merge"
+```
+
+```text title="运行输出（节选，行号以你的文件为准）"
+--- FAIL: TestMerge (0.00s)
+    fetcher_test.go:92: 收到 0 条，期望 3 条
+```
+
+替换 `Merge`，下面加上 `forward`：
+
+```go file="../../../../lessons/stage-10/10-4-goroutines-channels/solution/fetcher.go" region="merge"
+```
+
+- 每个来源一个 goroutine，一路没有动静，不会挡住别的。
+- `out` 有好几个发送方，所以等它们都结束，再由另一个 goroutine 关闭，和图 3 的 `results` 一样。
+- `forward` 有**两处**会停住：等来源的事件，等别人来收。两处都要听着 `stop`，漏掉哪一处都会泄漏。
+- `Merge` 本身马上返回，不等任何人。
+
+测试通过后，判题应满足全部 9 条。在练习目录运行 `go run -race ./cmd/demo`，第 ④ 段的六条进度按发生的先后交错着出现：
+
+```text title="运行输出（第 ④ 段）"
+④ 三个工具的进度合成一路
+  搜索：第 1 条
+  搜索：第 2 条
+  查数据库：第 1 条
+  搜索：第 3 条
+  算汇总：第 1 条
+  查数据库：第 2 条
+  全部结束
+```
 
 ## 常见错误
 
-### 函数返回了但 goroutine 还在发送
+<Callout type="warning" title="fatal error: all goroutines are asleep - deadlock!">
+  在 `Merge` 里直接 `wg.Wait()`，还没返回 `out`，没有人能来收，转发的 goroutine 全卡在发送上。把 `Wait` 和 `close(out)` 放进单独的 goroutine。判题时还有别的 goroutine 能动，不会出现这句报错，表现为 `Merge` 一直不返回。
+</Callout>
 
-没有接收方时，向无缓冲 channel 发送会一直阻塞。用等待 goroutine 关闭 channel，并确保接收端持续消费，避免发送方永远停在 channel 操作上。
+<Callout type="warning" title="panic: send on closed channel，或者 close of closed channel">
+  每个转发的 goroutine 结束时都 `close(out)`。第一个关掉之后，其他的再发送或再关闭就 panic。开着 `-race` 时，同一个错误可能先报成数据竞争，两边正是发送和 `close` 那两行，加锁治不了它。有几个发送方时，等它们全部结束，只关一次。
+</Callout>
 
-### 结果顺序随完成顺序变化
+<Callout type="warning" title="函数马上就返回了，结果全是空的">
+  忘了 `wg.Wait()`，或者把 `wg.Add(1)` 写进了 goroutine，`Wait` 时计数还是 0。开着 `-race` 时，还会报出 goroutine 在写、外面已经在读结果。`Add` 写在 `go` 的前一行。
+</Callout>
 
-直接 `append` 接收结果会把快任务放在前面。发送结果时带上输入下标，接收端按下标写入固定位置。
+<Callout type="warning" title="limit 写的是 4，服务端却看到一百个请求同时到">
+  循环写成了 `for range urls`，每个地址一个 goroutine。并发上限由 worker 的数量决定，应当是 `min(limit, len(urls))`。
+</Callout>
 
-### 接收方提前返回导致发送方泄漏
+<Callout type="warning" title="快的先回来，结果的顺序就乱了">
+  加了锁再 `append`，没有数据竞争，但顺序是完成的先后。先建好切片，按下标写 `pages[i]`。
+</Callout>
 
-调用方取消后，发送方若只等待 channel，就可能永久阻塞。发送和接收都要监听 context，取消后停止调度并让 worker 返回。
+<Callout type="warning" title="已经出错了，后面的地址还在抓">
+  记下了错误，其他 worker 却不知道。出错时关闭 `quit`，每个 worker 在开始下一个之前看一眼。
+</Callout>
 
-### 关闭 channel 的职责混乱
-
-多个 worker 同时 `close` 会 panic。由一个等待所有 worker 的协调 goroutine 负责关闭结果 channel，worker 只发送结果。
+<Callout type="warning" title="请求早就结束了，goroutine 的数量却一直在涨">
+  转发时直接写 `out <- event`，接收方走了，它就永远卡在这里。发送也写进 `select`，同时听着 `stop`。
+</Callout>
 
 ## 自测题
 
-<Quiz
-  type="single"
-  question="多个 goroutine 都向同一个结果 channel 发送，谁应该负责关闭它？"
-  options={['每个发送者都关闭一次并在结束时再次确认', '接收者读到最后一条后关闭', '等待所有发送者结束的协调方关闭', '由 Go 运行时自动关闭']}
-  answer={3}
-  explanation="关闭 channel 需要唯一职责方。协调方等待所有发送者结束后关闭，接收者才能安全地 range 到结尾。"
-/>
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
 <Quiz
   type="single"
-  question="任务 B 比任务 A 先完成，调用方仍要按输入顺序显示结果，应该怎么做？"
-  options={['收到一个结果就 append 到切片末尾并按完成时间展示', '让任务 B 等任务 A 完成', '把输入下标和结果一起发送并按下标写回', '按完成时间给结果重新编号']}
-  answer={3}
-  explanation="完成顺序不可预测。输入下标是稳定的位置信息，按下标写回才能保持调用方看到的顺序。"
-/>
-
-<Quiz
-  type="single"
-  question="外部 context 已经取消，worker 仍在等待 channel，正确的做法是什么？"
-  options={['继续等待，直到 channel 自然关闭', '监听 ctx.Done 并尽快返回', '关闭所有不属于自己的 channel', '启动新的 goroutine 重试']}
+  question="一个服务里有五万个 goroutine 在等上游响应，机器是 8 核。大约有多少个线程在忙着执行 Go 代码？"
+  options={['五万个，一个 goroutine 占一个', '最多 8 个，其余的停着，不占线程', '1 个，和 Node 的事件循环一样', '无法运行，goroutine 的数量超过了上限']}
   answer={2}
-  explanation="取消是调用方发出的停止信号。发送、接收和调度循环都应监听 ctx.Done，避免 goroutine 留在阻塞操作里。"
+  explanation="同时执行的数量由 GOMAXPROCS 决定，默认和核心数一样多。等网络的 goroutine 被移到一边，只占几 KB 内存。"
 />
 
 <Quiz
   type="single"
-  question="WaitGroup 的计数应该在哪里减一？"
-  options={['调用 Add 的函数返回时', '每个 goroutine 用 defer 调用 Done', '接收方读到结果时', '关闭 channel 时']}
-  answer={2}
-  explanation="每个 goroutine 都要保证结束时执行 Done，defer 能覆盖正常返回和提前返回两条路径。"
+  question="`ch := make(chan int, 2)`，没有别的 goroutine。依次执行 `ch <- 1`、`ch <- 2`、`close(ch)`，再接收三次。第三次得到什么？"
+  options={['一直停住', 'panic', '2 和 true', '0 和 false']}
+  answer={4}
+  explanation="关闭之后，缓冲里剩下的 1 和 2 仍然取得到。取完再接收，马上得到零值和 false，不会停住，也不会 panic。往已关闭的 channel 发送才会 panic。"
 />
 
 <Quiz
   type="single"
-  question="为什么结果 channel 通常由等待所有 worker 的协调方关闭？"
-  options={['避免多个发送者重复 close 导致 panic', '让接收者可以写入新结果', '让 Go 自动重启 worker', '把结果按完成时间排序']}
+  question="三个 goroutine 都往 `results` 发送，每个发多少条不一定，`main` 用 `range results` 接收。应当由谁关闭 `results`？"
+  options={['main 收到第一条结果之后，由 main 关闭', '每个发送方结束时，各自关闭一次', '另一个 goroutine，等三个都结束后关闭', '不用关闭，没有新的内容时 range 会自己结束']}
+  answer={3}
+  explanation="接收方不知道还有没有人要发，关早了发送方会 panic。各自关闭，第二次就 panic。不关闭，range 会一直等下去。wg.Wait() 之后关闭，才能保证没有人再发送。"
+/>
+
+<Quiz
+  type="single"
+  question="循环里写 `select { case <-stop: return; case job := <-jobs: do(job) }`。`stop` 关闭时 `jobs` 里还有 100 个任务，会怎样？"
+  options={['可能又做了几个才停下', '马上停下，因为 stop 写在前面', '把 100 个全部做完再停下', '死锁，两个 case 互相等']}
   answer={1}
-  explanation="只有唯一职责方在确认所有发送者结束后关闭 channel，接收端才能安全地读到结尾。"
+  explanation="两个 case 都能进行时随机选，和书写顺序无关。每轮有一半的机会选中 stop，通常再做一两个就停了。必须一个都不多做时，在 do(job) 之前单独检查一次 stop。"
+/>
+
+<Quiz
+  type="multi"
+  question="`func first() string { ch := make(chan string); go func() { ch <- a() }(); go func() { ch <- b() }(); return <-ch }` 会泄漏一个 goroutine。哪些改法能解决？"
+  options={['把 ch 改成 make(chan string, 1)', '收到第一个之后就 close(ch)', '发送改成 select，同时监听一个返回时关闭的 stop', '返回之前调用 runtime.GC()']}
+  answer={[1, 3]}
+  explanation="缓冲一格就够：一个被收走，另一个放进缓冲后正常结束。监听 stop 也可以，不过 a() 和 b() 都会执行完，停下的只是发送。关闭 ch 会让慢的那个发送时 panic。卡住的 goroutine 不会被垃圾回收清掉。"
+/>
+
+<Quiz
+  type="single"
+  question="线上的 HTTP 服务有几个请求一直没有响应，日志里没有 `deadlock` 的报错。能排除死锁吗？"
+  options={['能，死锁一定会让进程退出', '不能，还有别的 goroutine 能动就不会报', '能，HTTP 服务会接住死锁，并且返回 500', '不能，但加上 recover 就会有日志']}
+  answer={2}
+  explanation="只有所有 goroutine 都动不了时才报错。HTTP 服务一直在等新连接，卡住的几个不会有任何提示。这个报错也不是 panic，recover 接不住。要用 pprof 看它们停在哪一行。"
+/>
+
+<Quiz
+  type="single"
+  question="要统计每个工具被调用了多少次，存在一个 `map[string]int` 里，很多 goroutine 会同时加。用什么最合适？"
+  options={['每次调用往 channel 发一条，由专门的 goroutine 累加', '普通的 map 就行，每次只加 1', '用 sync.Once 包住每次累加', '一把 sync.Mutex，加的时候锁住']}
+  answer={4}
+  explanation="保护一份共用的数据，锁最直接。channel 的写法也对，但多出一个要管理退出的 goroutine。普通 map 同时写会让进程崩溃。Once 只会执行一次，后面的调用都数不到。"
 />
 
 ## 练习
 
-判题要求如下。
+在 `workspace/10.4` 里按「动手写」完成 `FetchAll` 和 `Merge`。判题带着竞态检测，检查 9 条要求：
 
-- 空输入立即返回空结果
-- 结果按输入顺序返回
-- 多个任务并发执行
-- 工作错误作为批次错误返回
-- 取消上下文后停止调度
-- 返回前等待全部任务结束
-- 工作失败会取消批次
+- 没有地址时返回空结果，limit 小于 1 时返回错误，一个都不抓
+- 每个地址抓一次，结果的顺序和传入的地址一致
+- 地址够多时，能同时抓满 limit 个
+- 任何时候，同时在抓的都不超过 limit 个
+- 有地址失败时返回错误，带着地址和原因，并等已经开始的都结束
+- 有一个失败之后，不再抓新的地址
+- stop 关闭之后，不再抓新的地址，返回 ErrStopped
+- Merge 收齐每一路的事件，全部来源关闭后输出也关闭
+- stop 关闭之后，Merge 启动的 goroutine 全部退出，不管卡在接收还是发送
 
-```bash
-pnpm lesson start 10.4
-pnpm lesson test 10.4
-pnpm lesson demo 10.4 --mine
-```
+<Command step={1} title="开始练习" command="pnpm lesson start 10.4" />
+
+<Command step={2} title="判题" command="pnpm lesson test 10.4" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 10.4 --mine" />
+
+做完后还有两个选做题，不判题：
+
+1. 写一个 `FetchEach`，像 1.2 那样单个失败互不影响：返回 `[]Result`，每个结果带着自己的 `Err`。想一想，这时 `quit` 和 `Once` 还需要吗？
+2. 不改 `FetchAll`，给整批加一个 100 毫秒的总时限：用 `time.AfterFunc` 到时间关闭 `stop`。如果用户也能点「停止」来关闭同一个 `stop`，要注意什么？
 
 ## 小结
 
-goroutine 负责并发执行，channel 负责传递结果，WaitGroup 负责等待工作结束。结果携带输入位置，取消信号沿 context 传递，协调方统一关闭 channel 并返回批次错误。
+- goroutine 的栈从 2 KB 开始，等待时不占线程，所以能开很多。同时执行的数量由 `GOMAXPROCS` 决定。
+- `main` 返回，进程就结束。启动 goroutine 之前，先想好它什么时候结束、谁来等它。
+- 多个 goroutine 会真的同时执行：各写各的格子、用锁、用原子操作，或者用 channel 交出去。
+- 无缓冲的 channel 两边都到了才交得出去；有缓冲的满了才停住。
+- 由发送方关闭；有几个发送方时，等全部结束再关一次。关闭也是给所有人的广播。
+- `select` 同时等几件事，都能进行时随机选。要优先检查叫停，就单独写在前面。
+- worker 的数量就是并发上限。发送和接收两处都可能卡住，都要能被叫停，否则就会泄漏。
 
 ## 延伸阅读
 
-- [Go Concurrency Patterns: Pipelines and cancellation](https://go.dev/blog/pipelines)
-- [Package sync](https://pkg.go.dev/sync)
-- [Package context](https://pkg.go.dev/context)
+<ReadingList
+  links={[
+    { title: 'Effective Go：Concurrency', href: 'https://go.dev/doc/effective_go#concurrency' },
+    { title: 'Go 博客：Go Concurrency Patterns: Pipelines and cancellation', href: 'https://go.dev/blog/pipelines' },
+    { title: 'Go 博客：Fixing For Loops in Go 1.22（循环变量）', href: 'https://go.dev/blog/loopvar-preview' },
+    { title: 'Go 文档：Data Race Detector', href: 'https://go.dev/doc/articles/race_detector' },
+    { title: 'Go 内存模型（什么时候保证看得到别人写的内容）', href: 'https://go.dev/ref/mem' },
+    { title: 'Go Wiki：Use a sync.Mutex or a channel?', href: 'https://go.dev/wiki/MutexOrChannel' },
+    { title: 'errgroup 文档', href: 'https://pkg.go.dev/golang.org/x/sync/errgroup' },
+  ]}
+/>

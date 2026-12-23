@@ -1,9 +1,22 @@
-use std::{error::Error, path::Path};
+mod error;
+
+pub use error::{StoreError, StoreResult};
+
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
-pub type StoreResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Verdict {
+    #[default]
+    Pending,
+    WithinLimit,
+    OverLimit {
+        exceeded: u32,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyCheck {
@@ -11,6 +24,8 @@ pub struct PolicyCheck {
     pub document: String,
     pub version: String,
     pub nightly_limit: u32,
+    #[serde(default)]
+    pub verdict: Verdict,
 }
 
 pub fn encode_check(check: &PolicyCheck) -> serde_json::Result<String> {
@@ -63,8 +78,14 @@ impl SessionStore {
         Ok(Vec::new())
     }
 
+    /// 追加一批记录，要么全部写入，要么一条也不留。
     pub async fn append(&self, _id: &str, _entries: &[ReviewEntry]) -> StoreResult<()> {
         Ok(())
+    }
+
+    /// 把记录接在会话末尾，返回分到的序号。序号从 1 开始。
+    pub async fn append_next(&self, _id: &str, _check: &PolicyCheck) -> StoreResult<i64> {
+        Ok(0)
     }
 
     pub async fn close(self) {

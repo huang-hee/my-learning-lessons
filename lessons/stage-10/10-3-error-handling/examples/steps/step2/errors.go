@@ -1,43 +1,20 @@
-package lesson
+// Package notes 是笔记工具的几层代码：校验参数、读写文件、决定状态码、运行工具。
+package notes
 
-import (
-	"errors"
-	"fmt"
-	"strconv"
+import "errors"
+
+// 这三个错误是对外的约定，调用方用 errors.Is 判断。这个文件不用改。
+var (
+	// ErrInvalid 表示调用方给的参数不合法。
+	ErrInvalid = errors.New("参数不合法")
+	// ErrNotFound 表示没有这个 ID 的笔记。
+	ErrNotFound = errors.New("笔记不存在")
+	// ErrPanic 表示工具运行时 panic 了。
+	ErrPanic = errors.New("工具崩溃了")
 )
 
-var ErrNotFound = errors.New("user not found")
-var ErrInvalid = errors.New("invalid input")
-var ErrPanic = errors.New("panic recovered")
-
-type ValidationError struct {
-	Field string
-	Cause error
-}
-
-func (e *ValidationError) Error() string { return fmt.Sprintf("%s: %v", e.Field, e.Cause) }
-func (e *ValidationError) Unwrap() error { return e.Cause }
-
-func FindUser(users map[string]string, id string) (string, error) {
-	if id == "" {
-		return "", fmt.Errorf("id: %w", ErrInvalid)
-	}
-	name, ok := users[id]
-	if !ok {
-		return "", fmt.Errorf("find user %q: %w", id, ErrNotFound)
-	}
-	return name, nil
-}
-
-func ParseLimit(raw string) (int, error) {
-	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
-		return 0, &ValidationError{Field: "limit", Cause: ErrInvalid}
-	}
-	return value, nil
-}
-
-func SafeCall(fn func() error) (err error) {
-	defer func() { _ = recover() }()
-	return fn()
+// Note 是一条笔记。
+type Note struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
 }

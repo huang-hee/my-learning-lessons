@@ -27,6 +27,7 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     let db = Database::open(&config.db_path)?;
     db.write(db::recover).await.map_err(|error| error.message)?;
     let app = App::new(config, db)?;
+    // 判题每次给一个空闲端口，写在环境变量 HOST、PORT 里，这里不能写死
     let listener = TcpListener::bind((app.config.host.as_str(), app.config.port)).await?;
     eprintln!("Agent 服务监听 http://{}", listener.local_addr()?);
 

@@ -3,6 +3,8 @@ use std::process::{Command, Output};
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_expense-check"))
         .args(args)
+        // 调用栈里大多是标准库的函数，出错的位置在第一行就有
+        .env_remove("RUST_BACKTRACE")
         .output()
         .unwrap_or_else(|error| {
             panic!("启动报销核对工具失败\n期望：可以运行编译后的命令\n实际：{error}")
@@ -16,19 +18,55 @@ fn field<'a>(stdout: &'a str, name: &str) -> Option<&'a str> {
         .find_map(|(key, value)| (key == name).then_some(value))
 }
 
+/// 从崩溃信息里取出「src/main.rs:行:列」和原因。
+fn crash(stderr: &str) -> Option<(&str, &str)> {
+    let (_, rest) = stderr.split_once("panicked at ")?;
+    let (place, reason) = rest.split_once(":\n")?;
+    let reason = reason.split("\nnote: ").next().unwrap_or(reason);
+    Some((place, reason.trim()))
+}
+
+fn describe(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some((place, reason)) = crash(&stderr) {
+        return format!("程序崩溃了，位置是 {place}\n原因：{reason}");
+    }
+    let code = match output.status.code() {
+        Some(code) => code.to_string(),
+        None => String::from("无，程序被系统终止"),
+    };
+    let shown = |text: &str| match text.trim_end() {
+        "" => String::from("空"),
+        text => format!("\n{text}"),
+    };
+    format!(
+        "退出码为 {code}\n标准输出：{}\n标准错误：{}",
+        shown(&stdout),
+        shown(&stderr)
+    )
+}
+
+fn command_line(args: &[&str]) -> String {
+    format!("expense-check {}", args.join(" "))
+}
+
 fn expect_stdout(args: &[&str], expected: &[(&str, &str)], hint: &str) {
     let output = run(args);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let command = command_line(args);
     if !output.status.success() || !output.stderr.is_empty() {
         panic!(
-            "{hint}\n期望：退出码为 0，标准错误为空\n实际：退出码为 {:?}，标准错误为 {:?}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
+            "{hint}\n命令：{command}\n期望：退出码为 0，标准错误为空\n实际：{}",
+            describe(&output)
         );
     }
     for (name, value) in expected {
         if field(&stdout, name) != Some(value) {
-            panic!("{hint}\n期望：标准输出含 {name}={value}\n实际：{stdout:?}");
+            panic!(
+                "{hint}\n命令：{command}\n期望：标准输出含 {name}={value}\n实际：{}",
+                describe(&output)
+            );
         }
     }
 }
@@ -38,9 +76,9 @@ fn expect_invalid(args: &[&str], hint: &str, keyword: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.code() != Some(2) || !output.stdout.is_empty() || !stderr.contains(keyword) {
         panic!(
-            "{hint}\n期望：退出码为 2，标准输出为空，标准错误提及「{keyword}」\n实际：退出码为 {:?}，标准输出为 {:?}，标准错误为 {stderr:?}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout)
+            "{hint}\n命令：{}\n期望：退出码为 2，标准输出为空，标准错误提及「{keyword}」\n实际：{}",
+            command_line(args),
+            describe(&output)
         );
     }
 }

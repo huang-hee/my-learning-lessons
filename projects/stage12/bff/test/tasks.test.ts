@@ -10,12 +10,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AgentError, type AgentClient, type AgentRun } from '../src/agent.ts';
 import { createBffApp } from '../src/app.ts';
 import { BffError } from '../src/errors.ts';
 import type { RunnerApi, RunnerJob } from '../src/task-runner.ts';
 import { createRunnerApi } from '../src/task-runner.ts';
+import { MAX_UNFINISHED_TASKS, TaskStore } from '../src/task-store.ts';
 
 const identity: Stage12RequestContext = {
   requestId: 'request-first',
@@ -392,6 +394,39 @@ it('跨 BFF 重启重放丢失的创建、审批与派发响应，复用同一 A
   expect(fakes.agent.decideApproval).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  { found: true, status: 'queued', jobId: 'job-1' },
+  { found: false, status: 'failed', jobId: null },
+] as const)(
+  '派发响应丢失超过 7 天后只查询不再创建，Go 有记录 = $found',
+  async ({ found, status, jobId }) => {
+    const databaseDir = await mkdtemp(join(tmpdir(), 'stage12-task-test-'));
+    cleanups.push(() => rm(databaseDir, { recursive: true, force: true }));
+    const databasePath = join(databaseDir, 'stage12-bff.db');
+    const fakes = fixture();
+    const app = await start(fakes, databasePath);
+    expect((await app.create()).status).toBe(201);
+    await waitStatus(app, 'waiting_approval');
+    fakes.approvals.failNextDispatch = true;
+    await app.request(`${app.taskUrl}/decision`, { decision: 'approve' });
+    await app.close();
+    expect(fakes.runner.create).toHaveBeenCalledTimes(1);
+
+    const db = new DatabaseSync(databasePath);
+    db.prepare(
+      `UPDATE task_requests SET state = json_set(state, '$.dispatchedAt', ?, '$.nextCheckAt', 0)`,
+    ).run(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    db.close();
+    if (!found) {
+      fakes.runner.get.mockRejectedValue(new BffError(404, 'not_found', '任务不存在'));
+    }
+    const resumed = await start(fakes, databasePath);
+    await waitStatus(resumed, status);
+    expect((await resumed.current()).jobId).toBe(jobId);
+    expect(fakes.runner.create).toHaveBeenCalledTimes(1);
+  },
+);
+
 it('已拒绝、参数不匹配和审批前取消均不会派发', async () => {
   for (const outcome of ['rejected', 'failed', 'cancelled'] as const) {
     const fakes = fixture();
@@ -499,14 +534,19 @@ it('Go HTTP 客户端转发可信上下文，保留重试拒绝和取消结果',
 
 it('临时队列满时退避，审批已经确认，可在 Go 接单之前取消', async () => {
   const fakes = fixture();
-  fakes.approvals.rejectDispatch = new BffError(429, 'rate_limited', '工单队列已满', true);
+  fakes.approvals.rejectDispatch = new BffError(
+    429,
+    'rate_limited',
+    '当前租户待处理任务已达上限',
+    true,
+  );
   const app = await start(fakes);
   expect((await app.create()).status).toBe(201);
   await waitStatus(app, 'waiting_approval');
   const approved = await app.request(`${app.taskUrl}/decision`, { decision: 'approve' });
   expect(approved.status).toBe(200);
   expect(await approved.json()).toMatchObject({
-    task: { status: 'planning', message: '工单执行队列已满，等待派发', jobId: null },
+    task: { status: 'planning', message: '当前租户待处理任务已达上限，等待派发', jobId: null },
   });
   const attempts = fakes.runner.create.mock.calls.length;
   expect((await app.request(`${app.taskUrl}/decision`, { decision: 'approve' })).status).toBe(200);
@@ -597,4 +637,65 @@ it('Go 确认历史容量已满后结束派发，永久重试错误允许换键�
   fakes.approvals.rejectRetry = null;
   expect((await retry('valid-2')).status).toBe(200);
   expect((await app.current()).executions).toHaveLength(2);
+});
+
+it('执行记录已被清理时结束等待，重新执行给出明确原因', async () => {
+  const fakes = fixture();
+  const app = await start(fakes);
+  expect((await app.create()).status).toBe(201);
+  await waitStatus(app, 'waiting_approval');
+  expect((await app.request(`${app.taskUrl}/decision`, { decision: 'approve' })).status).toBe(200);
+  await waitStatus(app, 'queued');
+  fakes.runner.get.mockRejectedValue(new BffError(404, 'not_found', '任务不存在'));
+  await waitStatus(app, 'failed');
+  expect((await app.current()).message).toBe('执行服务已清理这项任务的记录，无法读到结果');
+  const events = (await (await app.request(`${app.taskUrl}/events`)).json()) as {
+    events: Stage12TaskEvent[];
+  };
+  expect(events.events.map(({ seq }) => seq)).toEqual(events.events.map((_, index) => index + 1));
+  expect(events.events.at(-1)).toMatchObject({ status: 'failed' });
+
+  const dead = fixture();
+  const second = await start(dead);
+  expect((await second.create()).status).toBe(201);
+  await waitStatus(second, 'waiting_approval');
+  await second.request(`${second.taskUrl}/decision`, { decision: 'approve' });
+  dead.setJobStatus('dead_letter');
+  await waitStatus(second, 'dead_letter');
+  dead.approvals.rejectRetry = new BffError(404, 'not_found', '任务不存在');
+  const retry = await second.request(
+    `${second.taskUrl}/retry`,
+    { executionId: 'execution-1' },
+    identity,
+    'retry-gone',
+  );
+  expect(retry.status).toBe(409);
+  expect(await retry.json()).toMatchObject({
+    error: { message: '执行服务已清理这项任务的记录，请新建工单计划' },
+  });
+  expect((await second.current()).status).toBe('dead_letter');
+});
+
+it('一个用户未结束的工单计划有上限，换工作区也不能绕过，其他用户不受影响', () => {
+  const database = new DatabaseSync(':memory:');
+  cleanups.push(() => Promise.resolve(database.close()));
+  database.exec(`
+    CREATE TABLE workspaces (id TEXT PRIMARY KEY, tenant_id TEXT, subject_id TEXT);
+    INSERT INTO workspaces VALUES ('own-1', 'tenant-1', 'subject-1'),
+      ('own-2', 'tenant-1', 'subject-1'), ('colleague', 'tenant-1', 'subject-2');
+  `);
+  const tasks = new TaskStore(database);
+  const reserve = (workspaceId: string, key: string, subjectId = identity.subjectId) =>
+    tasks.reserve({ ...submitted, workspaceId }, { ...identity, subjectId }, key);
+  for (let index = 0; index < MAX_UNFINISHED_TASKS; index++) {
+    reserve(`own-${(index % 2) + 1}`, `key-${index}`);
+  }
+  expect(() => reserve('own-1', 'one-more')).toThrow(
+    expect.objectContaining({
+      status: 409,
+      details: { reason: 'quota_exceeded', resource: 'tasks', limit: MAX_UNFINISHED_TASKS },
+    }),
+  );
+  expect(reserve('own-1', 'key-0').created).toBe(false);
+  expect(reserve('colleague', 'key-0', 'subject-2').created).toBe(true);
 });

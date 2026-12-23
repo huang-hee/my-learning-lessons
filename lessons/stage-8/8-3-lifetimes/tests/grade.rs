@@ -1,16 +1,39 @@
 use policy_lifetimes::{PolicyRef, parse_policy, select_policy};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::env;
+use std::fs;
+use std::panic::{self, AssertUnwindSafe, catch_unwind};
+use std::process::Command;
 use std::ptr;
+use std::sync::Mutex;
 
+static CRASH: Mutex<String> = Mutex::new(String::new());
+
+/// 运行练习函数。崩溃时把位置和原因写进说明。
 fn checked<'a>(
     record: &str,
     expectation: &str,
     call: impl FnOnce() -> Option<PolicyRef<'a>>,
 ) -> Option<PolicyRef<'a>> {
-    catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|_| {
-        panic!(
-            "处理 {record:?} 时程序中止。检查切片边界及格式分支。\n期望：{expectation}\n实际：发生 panic"
-        )
+    let previous = panic::take_hook();
+    panic::set_hook(Box::new(|info| {
+        let place = info
+            .location()
+            .map_or(String::from("未知位置"), |at| at.to_string());
+        let payload = info.payload();
+        let reason = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("没有说明");
+        if let Ok(mut crash) = CRASH.lock() {
+            *crash = format!("程序崩溃了，位置是 {place}\n原因：{reason}");
+        }
+    }));
+    let result = catch_unwind(AssertUnwindSafe(call));
+    panic::set_hook(previous);
+    result.unwrap_or_else(|_| {
+        let crash = CRASH.lock().map_or(String::new(), |crash| crash.clone());
+        panic!("处理 {record:?} 时程序崩溃。\n期望：{expectation}\n实际：{crash}")
     })
 }
 
@@ -170,8 +193,37 @@ fn selects_only_requested_library() {
     }
 }
 
+/// 用 rustc 单独检查一遍练习代码。编译器标出 unsafe 时，返回它的位置。
+fn unsafe_places() -> Vec<String> {
+    let out = env::temp_dir().join(format!("mll-8-3-{}.rmeta", std::process::id()));
+    let checked = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--edition=2024", "--crate-type=lib", "--crate-name=probe"])
+        .args(["--emit=metadata", "--color=never", "--error-format=short"])
+        .args(["-F", "unsafe_code", "-o"])
+        .arg(&out)
+        .arg("src/lib.rs")
+        .output();
+    let _ = fs::remove_file(&out);
+    let checked = checked.unwrap_or_else(|error| {
+        panic!("判题准备失败：启动 rustc\n期望：Rust 工具链可用\n实际：{error}")
+    });
+    String::from_utf8_lossy(&checked.stderr)
+        .lines()
+        .filter(|line| line.contains(": error") && line.contains("unsafe"))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn selection_borrows_only_record() {
+    let places = unsafe_places();
+    assert!(
+        places.is_empty(),
+        "练习代码用了 unsafe，编译器不再核对返回值借自哪里。\n期望：在签名里标出返回值和 record 共用一个生命周期，不写 unsafe\n实际：\n{}",
+        places.join("\n")
+    );
+
     for (input, library_name) in [
         ("finance/expense-policy@v2", "finance"),
         ("\t差旅\u{3000}/ 住宿标准 @ 修订二\n", "差旅"),

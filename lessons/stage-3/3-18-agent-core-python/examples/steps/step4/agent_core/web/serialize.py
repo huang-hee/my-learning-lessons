@@ -1,5 +1,6 @@
 from agent_core.store.events import RunEvent
 from agent_core.store.messages import Message
+from agent_core.store.notes import Note
 from agent_core.store.outcomes import run_error_json
 from agent_core.store.runs import Run
 
@@ -37,6 +38,16 @@ def message_json(message: Message) -> dict[str, object]:
     if message.tool_name is not None:
         body["tool_name"] = message.tool_name
     return body
+
+
+def note_json(note: Note) -> dict[str, object]:
+    return {
+        "id": note.id,
+        "run_id": note.run_id,
+        "title": note.title,
+        "content": note.content,
+        "created_at": note.created_at,
+    }
 
 
 def event_json(event: RunEvent) -> dict[str, object]:

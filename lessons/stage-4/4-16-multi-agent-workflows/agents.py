@@ -1,4 +1,4 @@
-"""两个 Agent 的离线替身，语料为虚构公司的差旅规则。"""
+"""两个角色的离线替身，不请求模型，判题和演示都能用。语料为虚构公司的差旅规则。"""
 
 # region offline-agents
 from workflow import Evidence, EvidenceSet, Request, Source
@@ -9,6 +9,7 @@ CORPUS: dict[tuple[str, Source], tuple[str, ...]] = {
     ("酒店预订", "handbook"): ("预订前须提交出差申请。",),
     ("酒店预订", "faq"): ("改签后可更新出差申请。",),
 }
+OFFLINE: set[Source] = set()  # 读不出来的资料，示例用它制造故障
 
 
 async def research_agent(topic: str, source: Source) -> EvidenceSet:

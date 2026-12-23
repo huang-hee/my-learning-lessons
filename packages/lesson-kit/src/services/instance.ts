@@ -1,10 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { freePort, PortTakenError } from '../ports/index.ts';
 import {
   pullImage,
+  removeAbandonedContainers,
   imagePresent,
   removeOwnedContainers,
   runContainer,
@@ -53,44 +51,16 @@ export function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw new StartAborted();
 }
 
-export async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
-export function makeTempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
-
-/** 删临时目录。Windows 上文件句柄可能稍晚才释放，带重试 */
-export function removeDir(dir: string): void {
-  try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  } catch (error) {
-    process.stderr.write(
-      `没能删除临时目录 ${dir}：${error instanceof Error ? error.message : String(error)}\n`,
-    );
-  }
-}
-
 /** 由看护进程启动的服务进程，输出只保留最后一段，用于报错 */
 export interface ServerProcess {
   child: ChildProcess;
   output(): string;
   exited: Promise<string>;
-  /** 进程是被信号结束的（含被别人 kill -9），而不是自己正常退出 */
-  killedBySignal(): boolean;
   /**
    * 依次发出各个信号，每个等到给定的毫秒数，还没退出就发下一个；都没用时先结束它的子进程再强制结束它。
-   * 返回是否用到了强制结束（SIGKILL）。如 [['SIGTERM', 1500], ['SIGINT', 5000]]
+   * 如 [['SIGTERM', 1500], ['SIGINT', 5000]]
    */
-  stop(steps: readonly (readonly [NodeJS.Signals, number])[]): Promise<boolean>;
+  stop(steps: readonly (readonly [NodeJS.Signals, number])[]): Promise<void>;
 }
 
 /** 列出某个进程的直接子进程（macOS、Linux 用 ps；拿不到时返回空） */
@@ -133,14 +103,13 @@ export function spawnServer(
     child,
     output: () => output,
     exited,
-    killedBySignal: () => child.signalCode !== null,
     async stop(steps) {
       for (const [signal, waitMs] of steps) {
         if (!isRunning()) break;
         child.kill(signal);
         await Promise.race([exited, delay(waitMs)]);
       }
-      if (!isRunning()) return false;
+      if (!isRunning()) return;
       // 子进程（如 PostgreSQL 的各个后端进程）先结束，免得主进程没了它们还占着共享内存
       for (const pid of childPids(child.pid!)) {
         try {
@@ -151,7 +120,6 @@ export function spawnServer(
       }
       child.kill('SIGKILL');
       await Promise.race([exited, delay(5000)]);
-      return true;
     },
   };
 }
@@ -197,8 +165,6 @@ export class NotOurInstance extends Error {}
 export const PORT_TAKEN =
   /Address already in use|could not bind|could not create any TCP\/IP sockets|EADDRINUSE/i;
 
-export class PortTakenError extends Error {}
-
 /** 本地实例：端口被抢时换个端口重试，最多 3 次 */
 export async function withPortRetry<T>(start: (port: number) => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
@@ -222,6 +188,7 @@ export async function startContainer(
     await pullImage(spec, ctx.env, { note: (text) => ctx.note(text), signal: ctx.signal });
   }
   throwIfAborted(ctx.signal);
+  await removeAbandonedContainers(ctx.env);
   const container = await runContainer({
     image: spec.dockerImage,
     containerPort: spec.containerPort,

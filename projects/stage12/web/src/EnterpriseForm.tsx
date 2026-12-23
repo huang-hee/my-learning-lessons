@@ -10,6 +10,7 @@ import type { TaskApi } from './api';
 import { enterpriseFailure } from './useEnterprise';
 import type { EnterpriseFailure } from './useEnterprise';
 import { taskErrorMessage, usePolling } from './useTaskData';
+import { useDirtyReport } from './useDirtyReport';
 
 export function EnterpriseError({
   failure,
@@ -112,6 +113,7 @@ export function EnterpriseForm({
   retry,
   back,
   changeToken,
+  onDirtyChange,
 }: {
   api: Pick<TaskApi, 'listTasks'>;
   workspaceId: string;
@@ -124,6 +126,7 @@ export function EnterpriseForm({
   retry: () => void;
   back: () => void;
   changeToken: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [source, setSource] = useState<'example' | 'task'>(pending?.runId ? 'task' : 'example');
@@ -155,6 +158,12 @@ export function EnterpriseForm({
       return undefined;
     },
     [api, workspaceId],
+  );
+  // 待确认的提交已存进 sessionStorage，切换空间后还能继续。
+  useDirtyReport(
+    !pending &&
+      (source !== 'example' || runId !== '' || decision !== 'APPROVED' || scenario !== 'normal'),
+    onDirtyChange,
   );
   const refreshTasks = usePolling(load, active && source === 'task');
 

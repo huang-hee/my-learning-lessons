@@ -1,15 +1,24 @@
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    collections::HashSet,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use axum::http::{HeaderMap, header};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
 
-use crate::config::{Config, sha256};
+use crate::{
+    config::{Config, OidcConfig, sha256},
+    jwks::{JwksCache, KeyError},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthError {
+    /// 凭据缺失或无效，换一份凭据才可能通过。
+    Unauthorized,
+    /// 身份服务不可用，无法判断凭据是否有效，稍后用同一份凭据重试。
+    IdentityUnavailable,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AuthContext {
@@ -17,6 +26,9 @@ pub struct AuthContext {
     pub tenant_id: String,
     pub scopes: Vec<String>,
     pub method: &'static str,
+    /// 凭据的过期时间，Unix 秒。API Key 没有过期时间。
+    #[serde(skip)]
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,31 +91,10 @@ impl<'a> Tenant<'a> {
     }
 }
 
-#[derive(Clone)]
 pub struct Authenticator {
-    config: Arc<Config>,
-    client: reqwest::Client,
-    cache: Arc<RwLock<Option<CachedJwks>>>,
-}
-
-#[derive(Clone)]
-struct CachedJwks {
-    keys: HashMap<String, Jwk>,
-    expires_at: SystemTime,
-}
-
-#[derive(Clone, Deserialize)]
-struct Jwks {
-    keys: Vec<Jwk>,
-}
-
-#[derive(Clone, Deserialize)]
-struct Jwk {
-    kid: String,
-    kty: String,
-    n: String,
-    e: String,
-    alg: Option<String>,
+    api_key_hashes: HashSet<String>,
+    demo_key_hash: Option<String>,
+    oidc: Option<(OidcConfig, JwksCache)>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -150,31 +141,32 @@ impl Audience {
 impl Authenticator {
     pub fn new(config: Config) -> Self {
         Self {
-            config: Arc::new(config),
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .expect("固定的 JWKS 客户端配置必须有效"),
-            cache: Arc::new(RwLock::new(None)),
+            api_key_hashes: config.api_key_hashes,
+            demo_key_hash: config.demo_key_hash,
+            oidc: config.oidc.map(|oidc| {
+                let jwks = JwksCache::new(&oidc.jwks);
+                (oidc, jwks)
+            }),
         }
     }
 
-    pub async fn authenticate(&self, headers: &HeaderMap) -> Result<Identity, &'static str> {
-        let token = bearer(headers).ok_or("unauthorized")?;
+    pub async fn authenticate(&self, headers: &HeaderMap) -> Result<Identity, AuthError> {
+        let token = bearer(headers).ok_or(AuthError::Unauthorized)?;
         let token_hash = sha256(token);
-        if self.config.api_key_hashes.contains(&token_hash) {
+        if self.api_key_hashes.contains(&token_hash) {
             return Ok(Identity {
                 default: AuthContext {
                     subject: format!("api-key:{}", &token_hash[..12]),
                     tenant_id: "api-key".into(),
                     scopes: vec!["runs:read".into()],
                     method: "api_key",
+                    expires_at: None,
                 },
                 default_name: "api-key".into(),
                 additional: vec![],
             });
         }
-        if self.config.demo_key_hash.as_ref() == Some(&token_hash) {
+        if self.demo_key_hash.as_ref() == Some(&token_hash) {
             let scopes = ["runs:read", "runs:write", "approvals:write"]
                 .map(str::to_owned)
                 .to_vec();
@@ -184,6 +176,7 @@ impl Authenticator {
                     tenant_id: "g2-demo".into(),
                     scopes: scopes.clone(),
                     method: "api_key",
+                    expires_at: None,
                 },
                 default_name: "晴川商旅".into(),
                 additional: vec![TenantMembership {
@@ -193,113 +186,81 @@ impl Authenticator {
                 }],
             });
         }
-        if self.config.jwks_url.is_some() {
-            return self.authenticate_jwt(token).await;
+        match &self.oidc {
+            Some((oidc, jwks)) => authenticate_jwt(oidc, jwks, token).await,
+            None => Err(AuthError::Unauthorized),
         }
-        Err("unauthorized")
     }
+}
 
-    async fn authenticate_jwt(&self, token: &str) -> Result<Identity, &'static str> {
-        let header = decode_header(token).map_err(|_| "unauthorized")?;
-        if header.alg != Algorithm::RS256 {
-            return Err("unauthorized");
-        }
-        let kid = header.kid.ok_or("unauthorized")?;
-        let jwk = self.get_jwk(&kid).await.ok_or("unauthorized")?;
-        if jwk.kty != "RSA"
-            || jwk
-                .alg
-                .as_deref()
-                .is_some_and(|algorithm| algorithm != "RS256")
-        {
-            return Err("unauthorized");
-        }
-        let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e).map_err(|_| "unauthorized")?;
-        let issuer = self.config.issuer.as_deref().ok_or("unauthorized")?;
-        let audience = self.config.audience.as_deref().ok_or("unauthorized")?;
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&[issuer]);
-        validation.set_audience(&[audience]);
-        let token_data = decode::<Claims>(token, &key, &validation).map_err(|_| "unauthorized")?;
-        let claims = token_data.claims;
-        let now = now();
-        if claims.iss != issuer
-            || !claims.aud.contains(audience)
-            || claims.exp <= now
-            || claims.nbf.is_some_and(|not_before| not_before > now)
-            || !valid_identity(&claims.sub)
-        {
-            return Err("unauthorized");
-        }
-        let tenant_id = claims
-            .tenant_id
-            .filter(|tenant_id| valid_identity(tenant_id))
-            .ok_or("unauthorized")?;
-        let mut scopes = claims.scopes;
-        if let Some(scope) = claims.scope {
-            scopes.extend(scope.split_whitespace().map(str::to_owned));
-        }
-        scopes.sort();
-        scopes.dedup();
-        let mut additional = claims.tenant_memberships;
-        let mut seen = HashSet::from([tenant_id.as_str()]);
-        for entry in &mut additional {
-            if !valid_tenant_selector(&entry.tenant_id)
-                || !valid_identity(&entry.name)
-                || entry.name.trim() != entry.name
-                || !seen.insert(&entry.tenant_id)
-            {
-                return Err("unauthorized");
-            }
-            entry.scopes.sort();
-            entry.scopes.dedup();
-        }
-        Ok(Identity {
-            default_name: tenant_id.clone(),
-            default: AuthContext {
-                subject: claims.sub,
-                tenant_id,
-                scopes,
-                method: "oidc",
-            },
-            additional,
-        })
+async fn authenticate_jwt(
+    oidc: &OidcConfig,
+    jwks: &JwksCache,
+    token: &str,
+) -> Result<Identity, AuthError> {
+    let unauthorized = AuthError::Unauthorized;
+    let header = decode_header(token).map_err(|_| unauthorized)?;
+    if header.alg != Algorithm::RS256 {
+        return Err(unauthorized);
     }
-
-    async fn get_jwk(&self, kid: &str) -> Option<Jwk> {
-        if let Some(key) = self
-            .cache
-            .read()
-            .await
-            .as_ref()
-            .filter(|cache| cache.expires_at > SystemTime::now())
-            .and_then(|cache| cache.keys.get(kid))
-        {
-            return Some(key.clone());
-        }
-        let url = self.config.jwks_url.as_deref()?;
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?;
-        let jwks = response.json::<Jwks>().await.ok()?;
-        let keys = jwks
-            .keys
-            .into_iter()
-            .map(|key| (key.kid.clone(), key))
-            .collect();
-        let cache = CachedJwks {
-            keys,
-            expires_at: SystemTime::now() + Duration::from_secs(300),
-        };
-        let result = cache.keys.get(kid).cloned();
-        *self.cache.write().await = Some(cache);
-        result
+    let kid = header.kid.ok_or(unauthorized)?;
+    let jwk = jwks.key(&kid).await.map_err(|error| match error {
+        KeyError::Unknown => AuthError::Unauthorized,
+        KeyError::Unavailable => AuthError::IdentityUnavailable,
+    })?;
+    let key = DecodingKey::from_rsa_components(&jwk.n, &jwk.e).map_err(|_| unauthorized)?;
+    let (issuer, audience) = (oidc.issuer.as_str(), oidc.audience.as_str());
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_issuer(&[issuer]);
+    validation.set_audience(&[audience]);
+    let token_data = decode::<Claims>(token, &key, &validation).map_err(|_| unauthorized)?;
+    let claims = token_data.claims;
+    let now = now();
+    if claims.iss != issuer
+        || !claims.aud.contains(audience)
+        || claims.exp <= now
+        || claims.nbf.is_some_and(|not_before| not_before > now)
+        || !valid_subject(&claims.sub)
+    {
+        return Err(unauthorized);
     }
+    let tenant_id = claims
+        .tenant_id
+        .filter(|tenant_id| valid_tenant(tenant_id))
+        .ok_or(unauthorized)?;
+    let mut scopes = claims.scopes;
+    if let Some(scope) = claims.scope {
+        scopes.extend(scope.split_whitespace().map(str::to_owned));
+    }
+    if !scopes.iter().all(|scope| valid_scope(scope)) {
+        return Err(unauthorized);
+    }
+    scopes.sort();
+    scopes.dedup();
+    let mut additional = claims.tenant_memberships;
+    let mut seen = HashSet::from([tenant_id.as_str()]);
+    for entry in &mut additional {
+        if !valid_tenant(&entry.tenant_id)
+            || !valid_subject(&entry.name)
+            || !entry.scopes.iter().all(|scope| valid_scope(scope))
+            || !seen.insert(&entry.tenant_id)
+        {
+            return Err(unauthorized);
+        }
+        entry.scopes.sort();
+        entry.scopes.dedup();
+    }
+    Ok(Identity {
+        default_name: tenant_id.clone(),
+        default: AuthContext {
+            subject: claims.sub,
+            tenant_id,
+            scopes,
+            method: "oidc",
+            expires_at: Some(claims.exp as u64),
+        },
+        additional,
+    })
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -312,11 +273,29 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     .then_some(token)
 }
 
-fn valid_identity(value: &str) -> bool {
-    !value.trim().is_empty() && value.chars().count() <= 128
+// 下面三条规则和策略边车的 `validate_identity` 一致。空的或看上去相同的身份会让两个租户、
+// 两个用户的数据混在一起，所以不合规的凭据整份作废，不做修剪和纠正。
+
+/// 主体和显示名：1～128 个字符，首尾没有空白，不含控制字符和不可见字符。
+/// BFF 的 `isSubjectId` 和契约包的 `subjectId` 用同一条规则，要改就一起改。
+fn valid_subject(value: &str) -> bool {
+    !value.is_empty()
+        && value.trim() == value
+        && value.chars().count() <= 128
+        && !value.chars().any(|char| {
+            char.is_control()
+                || matches!(char, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
 }
 
-pub fn valid_tenant_selector(value: &str) -> bool {
+/// 权限：RFC 6749 的 scope 由可见 ASCII 字符组成，不含空格。
+fn valid_scope(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// 租户编号：1～128 个可见 ASCII 字符，不含逗号。它要能原样写进 `X-Stage12-Tenant`。
+pub fn valid_tenant(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -343,9 +322,8 @@ mod tests {
             port: 4070,
             api_key_hashes: [sha256("demo-key")].into_iter().collect(),
             demo_key_hash: None,
-            jwks_url: None,
-            issuer: None,
-            audience: None,
+            serve_limits: crate::config::DEFAULT_SERVE_LIMITS,
+            oidc: None,
             policy_url: None,
             policy_timeout: crate::config::DEFAULT_POLICY_TIMEOUT,
             policy_max_in_flight: crate::config::DEFAULT_POLICY_MAX_IN_FLIGHT,
@@ -417,7 +395,7 @@ mod tests {
             headers.insert(header::AUTHORIZATION, HeaderValue::from_static(value));
             assert_eq!(
                 authenticator.authenticate(&headers).await,
-                Err("unauthorized")
+                Err(AuthError::Unauthorized)
             );
         }
     }
@@ -432,6 +410,26 @@ mod tests {
         );
 
         assert!(authenticator.authenticate(&headers).await.is_ok());
+    }
+
+    #[test]
+    fn subject_rejects_blank_edges_hidden_characters_and_overlong_values() {
+        let longest = "a".repeat(128);
+        for subject in ["a", longest.as_str(), "张三 (运营)"] {
+            assert!(valid_subject(subject), "{subject:?}");
+        }
+        let too_long = "a".repeat(129);
+        for subject in [
+            "",
+            " ",
+            "user ",
+            "us\ner",
+            "us\u{61c}er",
+            "us\u{200b}er",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_subject(subject), "{subject:?}");
+        }
     }
 
     #[test]

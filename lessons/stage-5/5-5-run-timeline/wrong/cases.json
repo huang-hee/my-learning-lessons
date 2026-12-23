@@ -1,0 +1,432 @@
+{
+  "cases": [
+    {
+      "mistake": "不同任务、不同调用的记录混在一起",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "event.run_id !== runId || event.seq <= lastSeq",
+          "replace": "event.seq <= lastSeq"
+        }
+      ],
+      "fails": ["不同任务的同编号事件和同标识工具互不污染"]
+    },
+    {
+      "mistake": "缺了一条记录，时间线说错结果，或者一直写着「正在补取」",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  let next = pending.get(run.lastSeq + 1);\n",
+          "replace": "  const following = () => [...pending.values()].sort((left, right) => left.seq - right.seq)[0];\n  let next = following();\n"
+        },
+        {
+          "file": "src/timeline.ts",
+          "find": "    next = pending.get(run.lastSeq + 1);\n  }",
+          "replace": "    next = following();\n  }"
+        },
+        {
+          "file": "src/timeline.ts",
+          "find": "const unknown = hasGap || run.status === 'completed';",
+          "replace": "const unknown = hasGap;"
+        }
+      ],
+      "fails": [
+        "缺少事件时不推断结果，补齐之前显示状态未知",
+        "页面显示的状态、缺口提示和播报与事件一致"
+      ]
+    },
+    {
+      "shortcut": "调用两次计算器，界面只有一行",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "item.callId === event.data.call_id)) return ignore(next, event);",
+          "replace": "item.name === event.data.name)) return ignore(next, event);"
+        }
+      ],
+      "fails": [
+        "乱序、重复和时钟回拨的事件都按序号解释，每次调用只有一行",
+        "确认阶段嵌在对应工具内且决定只结束确认阶段",
+        "上千次调用只渲染最近一段，离开底部后不再跟随新记录"
+      ]
+    },
+    {
+      "mistake": "任务已经取消，过一会儿又变成「已完成」",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  while (next && !isTerminal(run.status)) {",
+          "replace": "  while (next) {"
+        }
+      ],
+      "fails": [
+        "分批到达和一次到齐结果相同，没变的工具行沿用原来的对象",
+        "任务结束后到达的事件不改结论，只留下记录",
+        "页面显示的状态、缺口提示和播报与事件一致"
+      ]
+    },
+    {
+      "shortcut": "折叠笔记后切任务，另一条同名笔记也被折叠",
+      "edits": [
+        {
+          "file": "src/App.tsx",
+          "find": "            key={`${recording.id}:${visit}`}\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["键盘可独立折叠各层且接收事件和切换任务不串状态"]
+    },
+    {
+      "mistake": "往上翻看旧记录，一来新记录就被拉回底部",
+      "edits": [
+        {
+          "file": "src/useTail.ts",
+          "find": "    else if (top < lastTop.current && !held) setHeld({ start, seen: total });\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["上千次调用只渲染最近一段，离开底部后不再跟随新记录"]
+    },
+    {
+      "shortcut": "接得上的事件不按序号，改按时间先后应用",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  let next = pending.get(run.lastSeq + 1);\n  while (next && !isTerminal(run.status)) {\n    pending.delete(next.seq);\n    run = applyEvent(run, next);\n    next = pending.get(run.lastSeq + 1);\n  }",
+          "replace": "  const ready: AgentEvent[] = [];\n  for (let seq = run.lastSeq + 1; pending.has(seq); seq += 1) ready.push(pending.get(seq)!);\n  const last = run.lastSeq + ready.length;\n  ready.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));\n  for (const event of ready) {\n    if (isTerminal(run.status)) break;\n    pending.delete(event.seq);\n    run = applyEvent(run, event);\n  }\n  if (ready.length > 0 && !isTerminal(run.status)) run = { ...run, lastSeq: last };"
+        }
+      ],
+      "fails": ["乱序、重复和时钟回拨的事件都按序号解释，每次调用只有一行"]
+    },
+    {
+      "shortcut": "缺了结果的工具一律当作已完成",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "    status: unknown ? 'unknown' : 'interrupted',",
+          "replace": "    status: unknown ? 'completed' : 'interrupted',"
+        }
+      ],
+      "fails": [
+        "缺少事件时不推断结果，补齐之前显示状态未知",
+        "页面显示的状态、缺口提示和播报与事件一致"
+      ]
+    },
+    {
+      "shortcut": "任务完成却没有结果的工具，推断成已中断",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "const unknown = hasGap || run.status === 'completed';",
+          "replace": "const unknown = hasGap;"
+        }
+      ],
+      "fails": ["缺少事件时不推断结果，补齐之前显示状态未知"]
+    },
+    {
+      "shortcut": "已经应用过的事件补发时又应用一遍",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "event.run_id !== runId || event.seq <= lastSeq",
+          "replace": "event.run_id !== runId"
+        },
+        {
+          "file": "src/timeline.ts",
+          "find": "  let run = log.run;\n",
+          "replace": "  let run = log.run;\n  for (const event of [...pending.values()]) {\n    if (event.seq > run.lastSeq) continue;\n    pending.delete(event.seq);\n    run = { ...applyEvent(run, event), lastSeq: run.lastSeq };\n  }\n"
+        }
+      ],
+      "fails": ["分批到达和一次到齐结果相同，没变的工具行沿用原来的对象"]
+    },
+    {
+      "shortcut": "任务结束后到达的事件悄悄丢掉，不留记录",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  for (const event of pending.values()) run = ignore(run, event);\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "任务结束后到达的事件不改结论，只留下记录",
+        "页面显示的状态、缺口提示和播报与事件一致"
+      ]
+    },
+    {
+      "mistake": "用户点了同意，工具马上变成「已完成」",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  return { ...tool, status, arguments: event.data.arguments, approvals };",
+          "replace": "  return {\n    ...tool,\n    status: status === 'approved' ? 'completed' : status,\n    arguments: event.data.arguments,\n    approvals,\n    endedAtMs: at,\n  };"
+        }
+      ],
+      "fails": ["确认阶段嵌在对应工具内且决定只结束确认阶段"]
+    },
+    {
+      "shortcut": "拒绝也记成同意",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "event.data.decision === 'approve' ? 'approved' : 'rejected'",
+          "replace": "'approved'"
+        }
+      ],
+      "fails": [
+        "确认阶段嵌在对应工具内且决定只结束确认阶段",
+        "页面显示的状态、缺口提示和播报与事件一致"
+      ]
+    },
+    {
+      "shortcut": "把「拒绝」显示成「同意」",
+      "edits": [
+        {
+          "file": "src/labels.ts",
+          "find": "  approved: '已同意',\n  rejected: '已拒绝',",
+          "replace": "  approved: '已同意',\n  rejected: '已同意',"
+        }
+      ],
+      "fails": ["页面显示的状态、缺口提示和播报与事件一致"]
+    },
+    {
+      "shortcut": "任务已取消，确认行上的数字还在往上跳",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": ": { ...item, status: unknown ? 'unknown' : 'invalidated', endedAtMs },",
+          "replace": ": item,"
+        }
+      ],
+      "fails": [
+        "缺少事件时不推断结果，补齐之前显示状态未知",
+        "任务失败或取消时，没有结果的工具标记已中断，没有决定的确认标记已失效"
+      ]
+    },
+    {
+      "shortcut": "每来一条事件就把全部工具行复制一遍",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  const tools = run.tools.map((item) => (item === tool ? updated : item));",
+          "replace": "  const tools = run.tools.map((item) => (item === tool ? updated : { ...item }));"
+        }
+      ],
+      "fails": ["分批到达和一次到齐结果相同，没变的工具行沿用原来的对象"]
+    },
+    {
+      "shortcut": "把计时停住，进行中的行也不再走",
+      "edits": [
+        {
+          "file": "src/Metrics.tsx",
+          "find": "span.endedAtMs === null ? clock.subscribe : neverChanges",
+          "replace": "neverChanges"
+        }
+      ],
+      "fails": ["没有起点时不显示耗时，进行中的耗时随时钟走，结束后固定"]
+    },
+    {
+      "shortcut": "来了什么事件都播报一遍",
+      "edits": [
+        {
+          "file": "src/TimelinePanel.tsx",
+          "find": "  const state = isTerminal(run.status) ? `任务${runLabels[run.status]}` : '';",
+          "replace": "  const state = `${run.tools.at(-1)?.name ?? ''} ${runLabels[run.status]}`;"
+        }
+      ],
+      "fails": ["页面显示的状态、缺口提示和播报与事件一致"]
+    },
+    {
+      "shortcut": "缺了记录，页面上不提示",
+      "edits": [
+        {
+          "file": "src/TimelinePanel.tsx",
+          "find": "      <GapNotice missing={missing} lost={lost} onReload={onReload} />",
+          "replace": "      <GapNotice missing=\"\" lost={lost} onReload={onReload} />"
+        }
+      ],
+      "fails": ["页面显示的状态、缺口提示和播报与事件一致"]
+    },
+    {
+      "shortcut": "一次渲染全部行",
+      "edits": [
+        {
+          "file": "src/useTail.ts",
+          "find": "held ? held.start : Math.max(0, total - PAGE);",
+          "replace": "0;"
+        }
+      ],
+      "fails": ["上千次调用只渲染最近一段，离开底部后不再跟随新记录"]
+    },
+    {
+      "shortcut": "用户在看旧记录时，顶上的行照样被裁掉",
+      "edits": [
+        {
+          "file": "src/useTail.ts",
+          "find": "held ? held.start : Math.max(0, total - PAGE);",
+          "replace": "Math.max(0, total - PAGE);"
+        }
+      ],
+      "fails": ["上千次调用只渲染最近一段，离开底部后不再跟随新记录"]
+    },
+    {
+      "shortcut": "在上方补出更早的行，不补偿滚动位置",
+      "edits": [
+        {
+          "file": "src/useTail.ts",
+          "find": "      box.scrollTop += box.scrollHeight - heightBefore.current;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["上千次调用只渲染最近一段，离开底部后不再跟随新记录"]
+    },
+    {
+      "shortcut": "回到最新之后，焦点跟着消失的按钮一起丢了",
+      "edits": [
+        {
+          "file": "src/useTail.ts",
+          "find": "    setHeld(null);\n    boxRef.current?.focus();",
+          "replace": "    setHeld(null);"
+        }
+      ],
+      "fails": ["上千次调用只渲染最近一段，离开底部后不再跟随新记录"]
+    },
+    {
+      "shortcut": "任务结束后先到了第 4 条，晚到的第 3 条没有记录",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  return { ...run, illegalEvents };",
+          "replace": "  return { ...run, lastSeq: Math.max(run.lastSeq, event.seq), illegalEvents };"
+        }
+      ],
+      "fails": ["分批到达和一次到齐结果相同，没变的工具行沿用原来的对象"]
+    },
+    {
+      "shortcut": "两个确认同意了一个，任务就变成「执行中」",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "  const waiting = tools.some((item) => item.status === 'waiting_approval');",
+          "replace": "  const waiting = updated.status === 'waiting_approval';"
+        }
+      ],
+      "fails": ["确认阶段嵌在对应工具内且决定只结束确认阶段"]
+    },
+    {
+      "shortcut": "已完成的调用又来一次完成，直接覆盖",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "      if (tool.status !== 'requested' && tool.status !== 'approved') return null;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["任务结束后到达的事件不改结论，只留下记录"]
+    },
+    {
+      "shortcut": "同一个 call_id 请求两次，出现两行",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "      if (run.tools.some((item) => item.callId === event.data.call_id)) return ignore(next, event);\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["乱序、重复和时钟回拨的事件都按序号解释，每次调用只有一行"]
+    },
+    {
+      "mistake": "每来一条记录，所有行都重新渲染",
+      "edits": [
+        {
+          "file": "src/TimelinePanel.tsx",
+          "find": "const ToolRow = memo(function ToolRow({",
+          "replace": "const ToolRow = (function ToolRow({"
+        },
+        {
+          "file": "src/TimelinePanel.tsx",
+          "find": "import { memo, useId",
+          "replace": "import { useId"
+        }
+      ],
+      "fails": ["上千次调用只渲染最近一段，离开底部后不再跟随新记录"]
+    },
+    {
+      "shortcut": "用下标作工具行的键，分段一移动就错位",
+      "edits": [
+        {
+          "file": "src/TimelinePanel.tsx",
+          "find": "<li key={tool.callId} aria-setsize",
+          "replace": "<li key={index} aria-setsize"
+        }
+      ],
+      "fails": ["上千次调用只渲染最近一段，离开底部后不再跟随新记录"]
+    },
+    {
+      "shortcut": "整条时间线都放进实时播报区",
+      "edits": [
+        {
+          "file": "src/TimelinePanel.tsx",
+          "find": "        className=\"timeline\"\n",
+          "replace": "        className=\"timeline\"\n        aria-live=\"polite\"\n"
+        }
+      ],
+      "fails": ["页面显示的状态、缺口提示和播报与事件一致"]
+    },
+    {
+      "shortcut": "服务端补不出那一条，页面一直写着「正在补取」",
+      "edits": [
+        {
+          "file": "src/TimelinePanel.tsx",
+          "find": "childRuns = NO_CHILDREN, lost = false, onReload } = props;",
+          "replace": "childRuns = NO_CHILDREN, onReload } = props;\n  const lost = false;"
+        }
+      ],
+      "fails": ["页面显示的状态、缺口提示和播报与事件一致"]
+    },
+    {
+      "shortcut": "跟随时展开内容，没有回到最新",
+      "edits": [
+        {
+          "file": "src/useTail.ts",
+          "find": "    const observer = new ResizeObserver(() => onResize());",
+          "replace": "    const observer = new ResizeObserver(() => {});"
+        }
+      ],
+      "fails": ["上千次调用只渲染最近一段，离开底部后不再跟随新记录"]
+    },
+    {
+      "shortcut": "子任务缺了记录，页面上不提示",
+      "edits": [
+        {
+          "file": "src/TimelinePanel.tsx",
+          "find": "  const missing = missingRecords(run, childRuns);",
+          "replace": "  const missing = missingRecords(run, NO_CHILDREN);"
+        }
+      ],
+      "fails": ["页面显示的状态、缺口提示和播报与事件一致"]
+    },
+    {
+      "shortcut": "补取直接抛出异常，之后不再计次",
+      "edits": [
+        {
+          "file": "src/useRefill.ts",
+          "find": "        refillNow().catch(() => {});\n        wait(round + 1);",
+          "replace": "        refill();\n        wait(round + 1);"
+        }
+      ],
+      "fails": ["页面显示的状态、缺口提示和播报与事件一致"]
+    },
+    {
+      "shortcut": "停在缺口前，后面的事件全都留在内存里",
+      "edits": [
+        {
+          "file": "src/timeline.ts",
+          "find": "if (!isTerminal(run.status)) return { run, pending: trim(pending) };",
+          "replace": "void trim;\n  if (!isTerminal(run.status)) return { run, pending };"
+        }
+      ],
+      "fails": ["缺少事件时不推断结果，补齐之前显示状态未知"]
+    }
+  ]
+}

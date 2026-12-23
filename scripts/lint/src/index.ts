@@ -5,6 +5,14 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { filterByPaths, listRepoFiles, planBatches, type Batch } from './batches.ts';
+import {
+  createOverlayTree,
+  findOverlays,
+  planOverlayBatches,
+  type Overlay,
+  type OverlayTree,
+} from './overlays.ts';
+import { checkOverlayTypes, type TypeProblem } from './type-check.ts';
 
 /**
  * pnpm lint [路径…] [--fix] [--jobs <数>]
@@ -18,6 +26,7 @@ const USAGE = `用法：pnpm lint [路径…] [--fix] [--jobs <数>]
 const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const require = createRequire(join(repoRoot, 'package.json'));
 const ESLINT_BIN = join(dirname(require.resolve('eslint/package.json')), 'bin', 'eslint.js');
+const TSC_BIN = join(dirname(require.resolve('typescript/package.json')), 'bin', 'tsc');
 
 let parsed;
 try {
@@ -59,6 +68,7 @@ interface LintMessage {
   ruleId: string | null;
 }
 interface LintResult {
+  /** ESLint 给的是绝对路径，runBatch 换成相对仓库根的 */
   filePath: string;
   messages: LintMessage[];
   errorCount: number;
@@ -75,48 +85,110 @@ interface BatchOutcome {
   seconds: number;
 }
 
-function runBatch(batch: Batch): Promise<BatchOutcome> {
-  const started = Date.now();
+interface ProcessResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stderr: string;
+}
+
+function runNode(args: string[], cwd: string): Promise<ProcessResult> {
   return new Promise((resolve) => {
-    const child = spawn(
-      process.execPath,
-      [
-        ESLINT_BIN,
-        '--format',
-        'json',
-        // 一批里的文件全被 ESLint 的配置忽略时不报错退出，交给下面的漏检核对报出来
-        '--no-error-on-unmatched-pattern',
-        ...(fix ? ['--fix'] : []),
-        '--',
-        ...batch.targets,
-      ],
-      { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
+    const child = spawn(process.execPath, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
-    child.on('close', (code, signal) => {
-      const seconds = (Date.now() - started) / 1000;
-      let results: LintResult[] = [];
-      let crash: string | undefined;
-      // ESLint 的退出码：0 没有错误，1 有错误，2 及以上是它自己出了问题（配置错误、崩溃）
-      if (signal !== null || (code !== 0 && code !== 1)) {
-        crash = `ESLint 没有正常结束（${signal === null ? `退出码 ${code}` : `信号 ${signal}`}）：\n${tail(stderr || stdout)}`;
-      } else {
-        try {
-          results = JSON.parse(stdout) as LintResult[];
-        } catch {
-          crash = `ESLint 的输出无法解析：\n${tail(stderr || stdout)}`;
-        }
-      }
-      // 直接点名的文件被配置忽略时，ESLint 只给一条「File ignored」的警告、并没有检查它：算漏检
-      results = results.filter((result) => !ignoredNotice(result));
-      const linted = new Set(results.map((result) => toRelative(result.filePath)));
-      const missed = crash === undefined ? batch.files.filter((file) => !linted.has(file)) : [];
-      resolve({ batch, results, ...(crash === undefined ? {} : { crash }), missed, seconds });
-    });
+    child.on('close', (code, signal) => resolve({ code, signal, stdout, stderr }));
   });
+}
+
+async function runBatch(batch: Batch): Promise<BatchOutcome> {
+  const started = Date.now();
+  let results: LintResult[] = [];
+  let crash: string | undefined;
+  let tree: OverlayTree | undefined;
+  try {
+    if (batch.overlays !== undefined) tree = createOverlayTree(repoRoot, batch.overlays);
+    results = await runEslint(batch, tree);
+    if (fix) tree?.writeBack();
+    if (tree !== undefined) {
+      for (const overlay of batch.overlays ?? []) {
+        addTypeProblems(results, await typeCheck(tree, overlay));
+      }
+    }
+  } catch (error) {
+    crash = error instanceof Error ? error.message : String(error);
+  } finally {
+    tree?.dispose();
+  }
+  const linted = new Set(results.map((result) => result.filePath));
+  const missed = crash === undefined ? batch.files.filter((file) => !linted.has(file)) : [];
+  const seconds = (Date.now() - started) / 1000;
+  return { batch, results, ...(crash === undefined ? {} : { crash }), missed, seconds };
+}
+
+/** 跑一批 ESLint，结果里的路径换成相对仓库根的；ESLint 没正常跑完时抛错 */
+async function runEslint(batch: Batch, tree: OverlayTree | undefined): Promise<LintResult[]> {
+  const cwd = tree?.root ?? repoRoot;
+  const { code, signal, stdout, stderr } = await runNode(
+    [
+      ESLINT_BIN,
+      '--format',
+      'json',
+      // 一批里的文件全被 ESLint 的配置忽略时不报错退出，交给下面的漏检核对报出来
+      '--no-error-on-unmatched-pattern',
+      ...(fix ? ['--fix'] : []),
+      '--',
+      ...batch.targets,
+    ],
+    cwd,
+  );
+  // ESLint 的退出码：0 没有错误，1 有错误，2 及以上是它自己出了问题（配置错误、崩溃）
+  if (signal !== null || (code !== 0 && code !== 1)) {
+    throw new Error(
+      `ESLint 没有正常结束（${signal === null ? `退出码 ${code}` : `信号 ${signal}`}）：\n${tail(stderr || stdout)}`,
+    );
+  }
+  let results: LintResult[];
+  try {
+    results = JSON.parse(stdout) as LintResult[];
+  } catch {
+    throw new Error(`ESLint 的输出无法解析：\n${tail(stderr || stdout)}`);
+  }
+  // 直接点名的文件被配置忽略时，ESLint 只给一条「File ignored」的警告、并没有检查它：算漏检
+  return results
+    .filter((result) => !ignoredNotice(result))
+    .map((result) => {
+      const path = toRelative(cwd, result.filePath);
+      const filePath = tree?.toSource(path) ?? path;
+      // 有的规则把文件的绝对路径写进说明，叠加检查时那是临时目录
+      const messages = result.messages.map((item) => ({
+        ...item,
+        message: item.message.replaceAll(result.filePath, join(repoRoot, filePath)),
+      }));
+      return { ...result, filePath, messages };
+    });
+}
+
+function typeCheck(tree: OverlayTree, overlay: Overlay): Promise<TypeProblem[]> {
+  return checkOverlayTypes(tree, overlay, async (args) => {
+    const { code, stdout, stderr } = await runNode([TSC_BIN, ...args], tree.root);
+    return { code, output: stdout + stderr };
+  });
+}
+
+/** 类型错误和 ESLint 的错误一起按文件列出 */
+function addTypeProblems(results: LintResult[], problems: TypeProblem[]): void {
+  for (const { file, line, column, code, message } of problems) {
+    let result = results.find((item) => item.filePath === file);
+    if (result === undefined) {
+      result = { filePath: file, messages: [], errorCount: 0, warningCount: 0 };
+      results.push(result);
+    }
+    result.messages.push({ line, column, severity: 2, message, ruleId: code });
+    result.errorCount += 1;
+  }
 }
 
 function ignoredNotice(result: LintResult): boolean {
@@ -127,8 +199,8 @@ function ignoredNotice(result: LintResult): boolean {
   );
 }
 
-function toRelative(path: string): string {
-  return relative(repoRoot, path).split('\\').join('/');
+function toRelative(root: string, path: string): string {
+  return relative(root, path).split('\\').join('/');
 }
 
 function tail(text: string, lines = 30): string {
@@ -167,9 +239,13 @@ if (files.length === 0) {
   process.exit(parsed.positionals.length > 0 ? 2 : 0);
 }
 // 指定了路径时只把这些文件交给 ESLint，不把它们所在的整个目录拉进来
-const batches = planBatches(files, repoFiles.tsconfigs).map((batch) =>
-  parsed.positionals.length > 0 ? { ...batch, targets: batch.files } : batch,
-);
+const { overlays, rest } = findOverlays(repoRoot, files);
+const batches = [
+  ...planBatches(rest, repoFiles.tsconfigs).map((batch) =>
+    parsed.positionals.length > 0 ? { ...batch, targets: batch.files } : batch,
+  ),
+  ...planOverlayBatches(overlays),
+];
 console.error(
   `分 ${batches.length} 批检查 ${files.length} 个文件，同时运行 ${Math.min(jobs, batches.length)} 批${fix ? '，自动修复' : ''}`,
 );
@@ -183,7 +259,7 @@ for (const outcome of outcomes) {
     errors += result.errorCount;
     warnings += result.warningCount;
     if (result.messages.length === 0) continue;
-    console.log(`\n${toRelative(result.filePath)}`);
+    console.log(`\n${result.filePath}`);
     for (const message of result.messages) {
       const where = `${message.line ?? 0}:${message.column ?? 0}`;
       const level = message.severity === 2 ? 'error' : 'warning';

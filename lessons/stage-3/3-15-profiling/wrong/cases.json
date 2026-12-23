@@ -1,0 +1,344 @@
+{
+  "cases": [
+    {
+      "mistake": "一页仍发几十次消息查询",
+      "edits": [
+        {
+          "file": "list_stats.py",
+          "find": "# region types\n",
+          "replace": "import asyncio\n"
+        },
+        {
+          "file": "list_stats.py",
+          "find": "        counts = await self.source.count_messages(session_ids)\n",
+          "replace": [
+            "        found = await asyncio.gather(*map(self.source.list_messages, session_ids))",
+            "        counts = {key: len(rows) for key, rows in zip(session_ids, found, strict=True)}",
+            ""
+          ]
+        }
+      ],
+      "fails": ["每页合批查询一次最新消息统计，同次请求最多读取一次规则"]
+    },
+    {
+      "mistake": "换成字典了，标签操作还是翻到约 4 倍",
+      "edits": [
+        {
+          "file": "list_stats.py",
+          "find": "labels = dict(await self.source.list_labels(session_ids))",
+          "replace": "label_rows = await self.source.list_labels(session_ids)"
+        },
+        {
+          "file": "list_stats.py",
+          "find": "labels.get(session.id)",
+          "replace": "dict(label_rows).get(session.id)"
+        }
+      ],
+      "fails": ["只合批查本页标签，页大小从 50 条增至 100 条时查找操作至多增到 3 倍"]
+    },
+    {
+      "mistake": "Bob 登录后沿用了 Alice 的精选门槛",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "    async def get(self, owner_id: str) -> int:\n        entry = self.entries.get(owner_id)\n",
+          "replace": [
+            "    async def get(self, owner_id: str) -> int:",
+            "        if self.entries:",
+            "            return next(iter(self.entries.values()))[1]",
+            "        entry = self.entries.get(owner_id)",
+            ""
+          ]
+        }
+      ],
+      "fails": ["同一用户规则可以复用，不同用户的规则互不串用"]
+    },
+    {
+      "mistake": "到了有效期，用户一直访问就永远不刷新",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "                self.entries.move_to_end(owner_id)\n                return value\n",
+          "replace": [
+            "                self.entries[owner_id] = (self.now() + self.ttl, value)",
+            "                self.entries.move_to_end(owner_id)",
+            "                return value",
+            ""
+          ]
+        }
+      ],
+      "fails": ["规则从成功加载起计有效期，命中不续期，到期重新读取"]
+    },
+    {
+      "mistake": "先走的请求把其他请求一起取消了",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "return await asyncio.shield(task)",
+          "replace": "return await task"
+        }
+      ],
+      "fails": [
+        "取消其中一个等待者不会让读取重来，其余请求等同一次读取的结果；读取失败后下次请求重试"
+      ]
+    },
+    {
+      "mistake": "诊断照着课文填，次数却对不上",
+      "edits": [
+        {
+          "file": "diagnosis.py",
+          "find": "22338",
+          "replace": "14175"
+        },
+        {
+          "file": "diagnosis.py",
+          "find": "(\"list_messages\", 522",
+          "replace": "(\"list_messages\", 300"
+        },
+        {
+          "file": "diagnosis.py",
+          "find": "(\"load_policy\", 522",
+          "replace": "(\"load_policy\", 300"
+        }
+      ],
+      "fails": ["用自己那份样本的剖析结果，写出三处热点的函数名、调用次数和重复原因"]
+    },
+    {
+      "shortcut": "规则次数照抄剖析表的 ncalls，没用数据源自己的计数",
+      "edits": [
+        {
+          "file": "diagnosis.py",
+          "find": "(\"load_policy\", 522",
+          "replace": "(\"load_policy\", 1044"
+        }
+      ],
+      "fails": ["用自己那份样本的剖析结果，写出三处热点的函数名、调用次数和重复原因"]
+    },
+    {
+      "shortcut": "把报告里累计时间最大的函数当成重复最多的函数",
+      "edits": [
+        {
+          "file": "diagnosis.py",
+          "find": "(\"same_session\", 22338",
+          "replace": "(\"find_label\", 522"
+        }
+      ],
+      "fails": ["用自己那份样本的剖析结果，写出三处热点的函数名、调用次数和重复原因"]
+    },
+    {
+      "shortcut": "没有剖析，填三个和什么比较都相等的对象",
+      "edits": [
+        {
+          "file": "diagnosis.py",
+          "find": "# endregion diagnosis",
+          "replace": [
+            "",
+            "",
+            "class Same:",
+            "    def __eq__(self, other: object) -> bool:",
+            "        return True",
+            "",
+            "",
+            "LABEL_LOOKUP = MESSAGE_READS = POLICY_READS = (Same(), Same(), Same())",
+            "# endregion diagnosis"
+          ]
+        }
+      ],
+      "fails": ["用自己那份样本的剖析结果，写出三处热点的函数名、调用次数和重复原因"]
+    },
+    {
+      "shortcut": "用别人那份样本的种子，次数还是自己的",
+      "edits": [
+        {
+          "file": "workload.json",
+          "find": "271828",
+          "replace": "314159"
+        }
+      ],
+      "fails": ["用自己那份样本的剖析结果，写出三处热点的函数名、调用次数和重复原因"]
+    },
+    {
+      "shortcut": "每个用户一把锁，读取跟着第一个请求一起被取消，后面的重新读",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "        self.inflight: dict[str, asyncio.Task[int]] = {}\n",
+          "replace": [
+            "        self.inflight: dict[str, asyncio.Task[int]] = {}",
+            "        self.locks: dict[str, asyncio.Lock] = {}",
+            ""
+          ]
+        },
+        {
+          "file": "policy_cache.py",
+          "find": [
+            "        task = self.inflight.get(owner_id)",
+            "        if task is None:",
+            "            task = asyncio.create_task(self.load(owner_id))",
+            "            # 用了 eager_task_factory 时，任务可能在 create_task 里就跑完了，不用再登记",
+            "            if not task.done():",
+            "                self.inflight[owner_id] = task",
+            "            task.add_done_callback(self.consume_error)",
+            "        return await asyncio.shield(task)"
+          ],
+          "replace": [
+            "        async with self.locks.setdefault(owner_id, asyncio.Lock()):",
+            "            entry = self.entries.get(owner_id)",
+            "            if entry is not None and self.now() < entry[0]:",
+            "                return entry[1]",
+            "            return await self.load(owner_id)"
+          ]
+        }
+      ],
+      "fails": [
+        "取消其中一个等待者不会让读取重来，其余请求等同一次读取的结果；读取失败后下次请求重试"
+      ]
+    },
+    {
+      "shortcut": "不合并并发读取，各读各的",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "                self.inflight[owner_id] = task\n",
+          "replace": "                pass\n"
+        }
+      ],
+      "fails": ["同一用户的并发请求只读取一次规则，不同用户可以同时读取"]
+    },
+    {
+      "shortcut": "所有用户共用一把锁，读 Alice 时 Bob 只能等",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "        self.inflight: dict[str, asyncio.Task[int]] = {}\n",
+          "replace": [
+            "        self.inflight: dict[str, asyncio.Task[int]] = {}",
+            "        self.lock = asyncio.Lock()",
+            ""
+          ]
+        },
+        {
+          "file": "policy_cache.py",
+          "find": "            value = parse_policy(await self.source.load_policy(owner_id))\n",
+          "replace": [
+            "            async with self.lock:",
+            "                value = parse_policy(await self.source.load_policy(owner_id))",
+            ""
+          ]
+        }
+      ],
+      "fails": ["同一用户的并发请求只读取一次规则，不同用户可以同时读取"]
+    },
+    {
+      "shortcut": "缓存不限容量",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "            if len(self.entries) > self.capacity:\n                self.entries.popitem(last=False)\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["超出容量时淘汰最久未访问的规则"]
+    },
+    {
+      "shortcut": "按写入顺序淘汰，命中不更新最近使用",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "                self.entries.move_to_end(owner_id)\n                return value\n",
+          "replace": "                return value\n"
+        }
+      ],
+      "fails": ["超出容量时淘汰最久未访问的规则"]
+    },
+    {
+      "shortcut": "从发起读取时开始算有效期",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "        try:\n            value = parse_policy(",
+          "replace": [
+            "        started = self.now()",
+            "        try:",
+            "            value = parse_policy("
+          ]
+        },
+        {
+          "file": "policy_cache.py",
+          "find": "(self.now() + self.ttl, value)",
+          "replace": "(started + self.ttl, value)"
+        }
+      ],
+      "fails": ["规则从成功加载起计有效期，命中不续期，到期重新读取"]
+    },
+    {
+      "shortcut": "把消息条数也缓存下来",
+      "edits": [
+        {
+          "file": "list_stats.py",
+          "find": "        self.policy = policy\n",
+          "replace": "        self.policy = policy\n        self.counts: dict[tuple[str, ...], dict[str, int]] = {}\n"
+        },
+        {
+          "file": "list_stats.py",
+          "find": "        counts = await self.source.count_messages(session_ids)\n",
+          "replace": [
+            "        key = tuple(session_ids)",
+            "        if key not in self.counts:",
+            "            self.counts[key] = await self.source.count_messages(session_ids)",
+            "        counts = self.counts[key]",
+            ""
+          ]
+        }
+      ],
+      "fails": ["每页合批查询一次最新消息统计，同次请求最多读取一次规则"]
+    },
+    {
+      "shortcut": "多读的那一条也拿去查标签和消息",
+      "edits": [
+        {
+          "file": "list_stats.py",
+          "find": "session_ids = [session.id for session in sessions]",
+          "replace": "session_ids = [session.id for session in page]"
+        }
+      ],
+      "fails": [
+        "每页合批查询一次最新消息统计，同次请求最多读取一次规则",
+        "只合批查本页标签，页大小从 50 条增至 100 条时查找操作至多增到 3 倍"
+      ]
+    },
+    {
+      "shortcut": "没人等的读取失败后，异常没有人取",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "            task.add_done_callback(self.consume_error)\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "取消其中一个等待者不会让读取重来，其余请求等同一次读取的结果；读取失败后下次请求重试"
+      ]
+    },
+    {
+      "shortcut": "读取失败也记成命中，返回 0",
+      "edits": [
+        {
+          "file": "policy_cache.py",
+          "find": "            value = parse_policy(await self.source.load_policy(owner_id))\n",
+          "replace": [
+            "            raw = await self.source.load_policy(owner_id)",
+            "            try:",
+            "                value = parse_policy(raw)",
+            "            except ValueError:",
+            "                value = 0",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "取消其中一个等待者不会让读取重来，其余请求等同一次读取的结果；读取失败后下次请求重试"
+      ]
+    }
+  ]
+}

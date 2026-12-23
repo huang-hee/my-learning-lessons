@@ -6,12 +6,13 @@ use std::fmt::Debug;
 use std::fs;
 use std::io;
 use std::num::ParseIntError;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::str::Utf8Error;
 use std::string::FromUtf8Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 const V1: &str = "travel/expense-policy@v1";
 const V2: &str = "travel/expense-policy@v2";
@@ -47,11 +48,38 @@ impl Drop for Policies {
     }
 }
 
+/// 学习者的代码 panic 时，记下位置和原文。判题自己的 panic 不记。
+static CRASHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn crashes() -> MutexGuard<'static, Vec<String>> {
+    CRASHES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn watch_crashes() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let previous = take_hook();
+        set_hook(Box::new(move |info| {
+            let file = info.location().map(|place| Path::new(place.file()));
+            if file.is_some_and(|file| file.is_relative() && !file.starts_with("tests")) {
+                let text = info.to_string();
+                crashes().push(text.trim_start_matches("panicked at ").to_owned());
+            }
+            previous(info);
+        }));
+    });
+    crashes().clear();
+}
+
 fn observe<T>(context: &str, run: impl FnOnce() -> T) -> T {
-    match catch_unwind(AssertUnwindSafe(run)) {
-        Ok(value) => value,
-        Err(_) => panic!("{context}\n期望：通过返回值提供结果\n实际：被测代码发生了 panic"),
-    }
+    watch_crashes();
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        let crash = crashes().first().map_or_else(
+            || "程序 panic 了，没有停在练习代码的某一行，可能停在标准库里".to_owned(),
+            |crash| format!("程序 panic 了，停在\n{crash}"),
+        );
+        panic!("{context}\n期望：通过返回值交出结果，失败时返回 Err\n实际：{crash}")
+    })
 }
 
 fn require(context: &str, expected: impl std::fmt::Display, actual: &impl Debug, matches: bool) {
@@ -60,10 +88,84 @@ fn require(context: &str, expected: impl std::fmt::Display, actual: &impl Debug,
     }
 }
 
-fn parses_number(error: &InputError) -> bool {
+/// 这段文本按 u32 解析时，标准库给出的错误。
+fn number_error(text: &str) -> ParseIntError {
+    text.parse::<u32>().expect_err("判题准备的文本应当解析失败")
+}
+
+/// 错误链上的一环：类型名加上它的提示文字。
+fn link(error: &(dyn Error + 'static)) -> String {
+    let name = if error.is::<CheckError>() {
+        "CheckError"
+    } else if error.is::<InputError>() {
+        "InputError"
+    } else if error.is::<PolicyError>() {
+        "PolicyError"
+    } else if error.is::<ParseIntError>() {
+        "ParseIntError"
+    } else if error.is::<io::Error>() {
+        "io::Error"
+    } else {
+        "别的错误"
+    };
+    format!("{name}「{error}」")
+}
+
+/// 变体对、里面也装着原因，只是 source() 交出来的不对。把来源链逐层列出来对比，
+/// 只打印错误值的话，期望和实际看上去一样。expected 只写必须有的前几层。
+fn require_chain(context: &str, error: &(dyn Error + 'static), expected: &[String]) {
+    let actual: Vec<String> = std::iter::successors(Some(error), |error| Error::source(*error))
+        .take(expected.len() + 1)
+        .map(link)
+        .collect();
+    let same = actual.iter().zip(expected).take_while(|(a, b)| a == b);
+    let same = same.count();
+    if same == expected.len() {
+        return;
+    }
+    let name = |link: &str| link.split('「').next().unwrap_or_default().to_owned();
+    let (owner, missing) = (name(&expected[same - 1]), name(&expected[same]));
+    let reason = match actual.get(same) {
+        None => format!("{owner} 的 source() 返回了 None"),
+        Some(found) if expected[same..].contains(found) => {
+            format!("{owner} 的 source() 跳过了 {missing}")
+        }
+        Some(_) => format!("{owner} 的 source() 交出的不是里面那个 {missing}"),
+    };
+    panic!(
+        "{context}，变体选对了，错误来源链却不对：{reason}\n期望：从外往里依次是 {}\n实际：从外往里依次是 {}",
+        expected.join(" → "),
+        actual.join(" → ")
+    );
+}
+
+/// CheckError 到内层，内层到 number 指的解析错误，两段都要接上。
+fn require_links(context: &str, result: &Result<CheckOutcome, CheckError>, number: Option<&str>) {
+    let Err(error) = result else {
+        return;
+    };
+    let inner: &(dyn Error + 'static) = match error {
+        CheckError::Input(inner) => inner,
+        CheckError::Policy(inner) => inner,
+    };
+    let mut expected = vec![link(error), link(inner)];
+    if let Some(text) = number.filter(|text| holds_number(inner, text)) {
+        expected.push(link(&number_error(text)));
+    }
+    require_chain(context, error, &expected);
+}
+
+/// 变体里装着标准库给出的那个解析错误，不管 source() 有没有交出来。
+fn holds_number(error: &dyn Error, text: &str) -> bool {
+    format!("{error:?}").contains(&format!("{:?}", number_error(text)))
+}
+
+/// 直接原因就是标准库给出的那个解析错误，不是另外造的一个。
+fn caused_by_number(error: &(dyn Error + 'static), text: &str) -> bool {
     error
         .source()
-        .is_some_and(|source| source.is::<ParseIntError>())
+        .and_then(|source| source.downcast_ref::<ParseIntError>())
+        == Some(&number_error(text))
 }
 
 #[test]
@@ -79,11 +181,24 @@ fn validate_nights() {
     }
     for text in ["两晚", "", "1.5", "-1", "4294967296"] {
         let result = observe("解析无效晚数时程序中断", || parse_nights(text));
+        match &result {
+            Err(error @ InputError::NightsNumber(_)) if holds_number(error, text) => {
+                require_chain(
+                    &format!("晚数 {text:?} 解析失败"),
+                    error,
+                    &[link(error), link(&number_error(text))],
+                );
+            }
+            _ => {}
+        }
         require(
-            &format!("没有识别晚数 {text:?} 的格式错误"),
-            "NightsNumber 并保留解析错误来源",
+            &format!("晚数 {text:?} 没有报告成保留原因的格式错误"),
+            format!(
+                "NightsNumber，并保留 parse 给出的原始错误 {:?}",
+                number_error(text)
+            ),
             &result,
-            matches!(&result, Err(error @ InputError::NightsNumber(_)) if parses_number(error)),
+            matches!(&result, Err(error @ InputError::NightsNumber(_)) if caused_by_number(error, text)),
         );
     }
     for text in ["0", "366"] {
@@ -110,11 +225,24 @@ fn validate_amount() {
     }
     for text in ["1100元", "", "-1", "5.1", "4294967296"] {
         let result = observe("解析无效金额时程序中断", || parse_amount(text));
+        match &result {
+            Err(error @ InputError::AmountNumber(_)) if holds_number(error, text) => {
+                require_chain(
+                    &format!("金额 {text:?} 解析失败"),
+                    error,
+                    &[link(error), link(&number_error(text))],
+                );
+            }
+            _ => {}
+        }
         require(
-            &format!("没有识别金额 {text:?} 的格式错误"),
-            "AmountNumber 并保留解析错误来源",
+            &format!("金额 {text:?} 没有报告成保留原因的格式错误"),
+            format!(
+                "AmountNumber，并保留 parse 给出的原始错误 {:?}",
+                number_error(text)
+            ),
             &result,
-            matches!(&result, Err(error @ InputError::AmountNumber(_)) if parses_number(error)),
+            matches!(&result, Err(error @ InputError::AmountNumber(_)) if caused_by_number(error, text)),
         );
     }
     let result = observe("检查金额范围时程序中断", || {
@@ -178,7 +306,9 @@ fn check_selected_policy() {
 fn expect_invalid_request(root: &Path) {
     for policy in [
         "finance/expense-policy@v2",
+        "travel/meal-policy@v2",
         "travel/expense-policy@v8",
+        "travel/expense-policy@v10",
         "v2",
     ] {
         let result = observe("验证制度身份时程序中断", || {
@@ -192,23 +322,55 @@ fn expect_invalid_request(root: &Path) {
         );
     }
 
-    let bad_nights = observe("校验晚数时程序中断", || check(root, V2, "0", "0"));
-    let bad_amount = observe("校验金额时程序中断", || {
+    for (nights, amount, wrong) in [("两晚", "1100", "两晚"), ("2", "1100元", "1100元")] {
+        let result = observe("校验申请的数字格式时程序中断", || {
+            check(root, V2, nights, amount)
+        });
+        let context = format!("晚数填 {nights:?}、金额填 {amount:?} 时");
+        if matches!(
+            &result,
+            Err(CheckError::Input(
+                InputError::NightsNumber(_) | InputError::AmountNumber(_)
+            ))
+        ) {
+            require_links(&context, &result, Some(wrong));
+        }
+        let kept = match &result {
+            Err(CheckError::Input(error @ InputError::NightsNumber(_))) => {
+                wrong == nights && caused_by_number(error, wrong)
+            }
+            Err(CheckError::Input(error @ InputError::AmountNumber(_))) => {
+                wrong == amount && caused_by_number(error, wrong)
+            }
+            _ => false,
+        };
+        require(
+            &format!("{context}，核对没有交出 {wrong:?} 的格式错误"),
+            "CheckError::Input 里是对应字段的 Number 变体，带着 parse 给出的原始错误",
+            &result,
+            kept,
+        );
+    }
+
+    let result = observe("校验晚数时程序中断", || check(root, V2, "0", "0"));
+    require(
+        "晚数填 0 时，没有直接交出晚数的范围错误",
+        "CheckError::Input(NightsRange)，这时还没有读制度文件",
+        &result,
+        matches!(result, Err(CheckError::Input(InputError::NightsRange))),
+    );
+    require_links("晚数填 0 时", &result, None);
+
+    let result = observe("校验金额时程序中断", || {
         check(root, V2, "1", "1000001")
     });
     require(
-        "晚数无效时先读取了制度文件，或丢失了晚数错误",
-        "CheckError::Input(NightsRange)，错误链含 InputError",
-        &bad_nights,
-        matches!(&bad_nights, Err(error @ CheckError::Input(InputError::NightsRange)) if
-            error.source().is_some_and(|cause| cause.is::<InputError>())),
+        "金额填 1000001 时，没有直接交出金额的范围错误",
+        "CheckError::Input(AmountRange)，这时还没有读制度文件",
+        &result,
+        matches!(result, Err(CheckError::Input(InputError::AmountRange))),
     );
-    require(
-        "金额无效时先读取了制度文件，或丢失了金额错误",
-        "CheckError::Input(AmountRange)",
-        &bad_amount,
-        matches!(bad_amount, Err(CheckError::Input(InputError::AmountRange))),
-    );
+    require_links("金额填 1000001 时", &result, None);
 }
 
 #[cfg(unix)]
@@ -278,7 +440,7 @@ fn preserve_io_error() {
         let expected = fs::read_to_string(&path).expect_err("判题制度应读不到有效文本");
         let expected_diagnostic = expected.to_string();
         let expected_utf8_error = content.and_then(|bytes| std::str::from_utf8(bytes).err());
-        let result = observe(&format!("{scenario}时程序中断"), || {
+        let result = observe(&format!("{scenario}，核对时程序中断"), || {
             check(policies.path(), V2, "2", "1100")
         });
         let matches_io = |error: &io::Error| {
@@ -298,23 +460,33 @@ fn preserve_io_error() {
                 })
             })
         };
-        let preserved = matches!(
+        let kept = matches!(
             &result,
-            Err(error @ CheckError::Policy(PolicyError::Read { path: actual, source }))
-                if actual == &path
-                    && matches_io(source)
-                    && error.source().and_then(Error::source)
-                        .and_then(|cause| cause.downcast_ref::<io::Error>())
-                        .is_some_and(matches_io)
+            Err(CheckError::Policy(PolicyError::Read { path: actual, source }))
+                if actual == &path && matches_io(source)
         );
+        let context = format!("{scenario}时");
+        match &result {
+            Err(error @ CheckError::Policy(inner @ PolicyError::Read { source, .. })) if kept => {
+                require_chain(&context, error, &[link(error), link(inner), link(source)]);
+            }
+            _ => {}
+        }
+        let traced = result.as_ref().is_err_and(|error| {
+            error
+                .source()
+                .and_then(Error::source)
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+                .is_some_and(matches_io)
+        });
         require(
-            &format!("{scenario}时应通过读取错误报告路径和底层原因"),
+            &format!("{context}，应通过读取错误报告路径和底层原因"),
             format!(
                 "CheckError::Policy(Read)，路径为 {}，错误链保留读取诊断「{expected_diagnostic}」",
                 path.display(),
             ),
             &result,
-            preserved,
+            kept && traced,
         );
     }
 }
@@ -327,12 +499,18 @@ fn reject_invalid_rate() {
         let result = observe("读取错误额度时程序中断", || {
             check(policies.path(), V2, "2", "0")
         });
+        if matches!(&result, Err(CheckError::Policy(PolicyError::RateNumber(_)))) {
+            require_links(&format!("额度内容是 {raw:?} 时"), &result, Some(raw));
+        }
         require(
-            &format!("把额度内容 {raw:?} 当成有效制度"),
-            "CheckError::Policy(RateNumber)，错误链包含整数解析错误",
+            &format!("额度内容 {raw:?} 没有报告成保留原因的格式错误"),
+            format!(
+                "CheckError::Policy(RateNumber)，错误链包含 parse 给出的原始错误 {:?}",
+                number_error(raw)
+            ),
             &result,
             matches!(&result, Err(error @ CheckError::Policy(PolicyError::RateNumber(_))) if
-                error.source().and_then(Error::source).is_some_and(|cause| cause.is::<ParseIntError>())),
+                error.source().is_some_and(|cause| caused_by_number(cause, raw))),
         );
     }
     for raw in ["0", "100001"] {
@@ -349,46 +527,69 @@ fn reject_invalid_rate() {
     }
 }
 
-fn cli(policies: &Policies, args: &[&str]) -> (Option<i32>, String, String) {
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = Command::new(env!("CARGO_BIN_EXE_lesson-8-5-error-handling"))
+struct Printed {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Debug for Printed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 多行时逐行缩进，和判题自己的 panic 说明区分开。
+        let shown = |text: &str| match text.trim() {
+            "" => "（空）".to_owned(),
+            text if text.contains('\n') => format!("\n  {}", text.replace('\n', "\n  ")),
+            text => text.to_owned(),
+        };
+        match self.code {
+            Some(code) => writeln!(f, "退出码 {code}")?,
+            None => writeln!(f, "没有退出码，程序被系统终止")?,
+        }
+        writeln!(f, "标准输出：{}", shown(&self.stdout))?;
+        write!(f, "标准错误：{}", shown(&self.stderr))
+    }
+}
+
+fn cli(policies: &Policies, args: &[&str]) -> Printed {
+    let output = Command::new(env!("CARGO_BIN_EXE_lesson-8-5-error-handling"))
         .args(args)
         .arg(policies.path())
         .env("RUST_BACKTRACE", "0")
         .output()
         .expect("无法运行被测命令行工具");
-    (
-        status.code(),
-        String::from_utf8_lossy(&stdout).into_owned(),
-        String::from_utf8_lossy(&stderr).into_owned(),
-    )
+    Printed {
+        code: output.status.code(),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
 }
 
 #[test]
 fn cli_verdict() {
     let policies = Policies::new();
-    policies.set("v1.txt", "500\n");
-    policies.set("v2.txt", "650\n");
-    for (policy, limit, verdict) in [(V1, "1000", "超出上限"), (V2, "1300", "可报销")] {
-        let result = cli(&policies, &[policy, "2", "1100"]);
+    policies.set("v1.txt", "731\n");
+    policies.set("v2.txt", "739\n");
+    for (policy, nights, amount, limit, verdict) in [
+        (V1, "3", "2200", "2193", "超出上限"),
+        (V2, "3", "2200", "2217", "可报销"),
+        (V2, "1", "740", "739", "超出上限"),
+    ] {
+        let result = cli(&policies, &[policy, nights, amount]);
         require(
-            "有效核对没有在标准输出报告结果",
+            &format!("{policy} 的 {nights} 晚 {amount} 元，没有在标准输出报告正确结果"),
             format!(
                 "退出 0，标准输出包含制度={policy}、上限={limit}、结果={verdict}，标准错误为空"
             ),
             &result,
-            result.0 == Some(0)
+            result.code == Some(0)
                 && [
                     format!("制度={policy}"),
                     format!("上限={limit}"),
                     format!("结果={verdict}"),
                 ]
                 .iter()
-                .all(|field| result.1.split_whitespace().any(|item| item == field))
-                && result.2.trim().is_empty(),
+                .all(|field| result.stdout.split_whitespace().any(|item| item == field))
+                && result.stderr.trim().is_empty(),
         );
     }
 }
@@ -396,21 +597,32 @@ fn cli_verdict() {
 #[test]
 fn cli_input_error() {
     let policies = Policies::new();
+    let mut hints: Vec<(String, String)> = Vec::new();
     for (policy, nights, amount, field) in [
         (V2, "两晚", "1100", "晚数"),
+        (V2, "366", "1100", "晚数"),
         (V2, "2", "1100元", "金额"),
+        (V2, "2", "1000001", "金额"),
         ("finance/expense-policy@v2", "2", "1100", "制度"),
     ] {
         let result = cli(&policies, &[policy, nights, amount]);
+        let input = format!("{policy} {nights} {amount}");
         require(
-            &format!("命令行没有提示修改{field}"),
+            &format!("输入 {input} 时，命令行没有提示修改{field}"),
             format!("退出 2，标准输出为空，标准错误含「输入错误」和「{field}」"),
             &result,
-            result.0 == Some(2)
-                && result.1.trim().is_empty()
-                && result.2.contains("输入错误")
-                && result.2.contains(field),
+            result.code == Some(2)
+                && result.stdout.trim().is_empty()
+                && result.stderr.contains("输入错误")
+                && result.stderr.contains(field),
         );
+        if let Some((other, _)) = hints.iter().find(|(_, hint)| *hint == result.stderr) {
+            panic!(
+                "两种不同的输入错误给出了一样的提示，申请人看不出该改哪里\n期望：{other} 和 {input} 的提示不同\n实际：两次都是 {:?}",
+                result.stderr
+            );
+        }
+        hints.push((input, result.stderr));
     }
 }
 
@@ -432,25 +644,43 @@ fn cli_policy_error() {
             path.display()
         ),
         &result,
-        result.0 == Some(1)
-            && result.1.trim().is_empty()
-            && result.2.contains("系统错误")
-            && result.2.contains(path.to_string_lossy().as_ref())
-            && result.2.split_once("原因：").is_some_and(|(_, reason)| {
-                diagnostics
-                    .iter()
-                    .any(|diagnostic| reason.contains(diagnostic))
+        result.code == Some(1)
+            && result.stdout.trim().is_empty()
+            && result.stderr.contains("系统错误")
+            && result.stderr.contains(path.to_string_lossy().as_ref())
+            && result
+                .stderr
+                .split_once("原因：")
+                .is_some_and(|(_, reason)| {
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| reason.contains(diagnostic))
+                }),
+    );
+    for (raw, reason) in [("每晚 650", Some(number_error("每晚 650"))), ("0", None)] {
+        policies.set("v2.txt", raw);
+        let result = cli(&policies, &[V2, "2", "1100"]);
+        let wanted = match &reason {
+            Some(cause) => format!("以及「原因：{cause}」"),
+            None => "这种错误没有更底层的原因，不显示空的「原因：」".to_owned(),
+        };
+        let reason_shown = match &reason {
+            Some(cause) => result.stderr.split_once("原因：").is_some_and(|(_, text)| {
+                text.contains(&cause.to_string()) || text.contains(&format!("{:?}", cause.kind()))
             }),
-    );
-    policies.set("v2.txt", "每晚 650");
-    let result = cli(&policies, &[V2, "2", "1100"]);
-    require(
-        "制度内容损坏时没有报告系统错误",
-        "退出 1，标准输出为空，标准错误含「系统错误」和「额度」",
-        &result,
-        result.0 == Some(1)
-            && result.1.trim().is_empty()
-            && result.2.contains("系统错误")
-            && result.2.contains("额度"),
-    );
+            None => result.stderr.split_once("原因").is_none_or(|(_, text)| {
+                !["", "None", "无"].contains(&text.trim_matches([':', '：', ' ', '\r', '\n']))
+            }),
+        };
+        require(
+            &format!("制度文件内容是 {raw:?} 时，没有报告可供定位的系统错误"),
+            format!("退出 1，标准输出为空，标准错误含「系统错误」和「额度」，{wanted}"),
+            &result,
+            result.code == Some(1)
+                && result.stdout.trim().is_empty()
+                && result.stderr.contains("系统错误")
+                && result.stderr.contains("额度")
+                && reason_shown,
+        );
+    }
 }

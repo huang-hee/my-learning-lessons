@@ -7,6 +7,7 @@ import {
   ALLOWLIST_FILE,
   allowlistEntry,
   GitError,
+  isAllowed,
   listRepositoryFiles,
   MAX_FILE_BYTES,
   readAllowlist,
@@ -108,6 +109,28 @@ describe('提交记录', () => {
     const allowlist = readAllowlist(root);
     expect(allowlist.entries.has(entry)).toBe(true);
     expect(allowlist.problems).toEqual([`${ALLOWLIST_FILE}:3 没有写放行原因`]);
+  });
+
+  it('不带提交号的条目放行这个文件里的这个值，提交记录里的同一处一起放行；换个值、换个文件都不算', async () => {
+    const { root, git } = gitRepo();
+    const other = fakeKey.replace('Q3', 'Z7');
+    writeFileSync(join(root, 'cases.json'), `{ "find": "${fakeKey}" }\n`);
+    git('add', '.');
+    git('commit', '-q', '-m', 'add');
+    const [finding] = scanFiles(root, ['cases.json']).findings;
+    writeFileSync(join(root, ALLOWLIST_FILE), `${allowlistEntry(finding!)} 嵌在 JSON 里的假值\n`);
+    writeFileSync(join(root, 'cases.json'), `{ "find": "${fakeKey}\\n${other}" }\n`);
+    writeFileSync(join(root, 'b.json'), `{ "find": "${fakeKey}" }\n`);
+
+    const allowlist = readAllowlist(root);
+    const left = scanFiles(root, ['b.json', 'cases.json']).findings.filter(
+      (item) => !isAllowed(item, allowlist),
+    );
+    expect(left.map(({ location }) => location)).toEqual(['b.json', 'cases.json']);
+    expect(left[1]?.fingerprint).not.toBe(finding?.fingerprint);
+    const history = await scanHistory(root);
+    expect(history?.findings).toHaveLength(1);
+    expect(isAllowed(history!.findings[0]!, allowlist)).toBe(true);
   });
 
   it('合并提交里解决冲突时写进去的内容也能找到，同一处只报一次', async () => {

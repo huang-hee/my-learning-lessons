@@ -1,59 +1,10 @@
-use crate::{MAX_KEY_BYTES, PolicyError, lookup_raw};
-use std::ffi::{CStr, c_char, c_uint, c_void};
-use std::panic::catch_unwind;
+use crate::napi::*;
+use crate::{MAX_KEY_BYTES, PolicyError, catch, lookup_raw};
+use std::ffi::CStr;
+use std::panic::UnwindSafe;
 use std::ptr::null_mut;
 
-type Env = *mut c_void;
-type Value = *mut c_void;
-type CallbackInfo = *mut c_void;
-type Callback = unsafe extern "C" fn(Env, CallbackInfo) -> Value;
-type Status = c_uint;
-
-const OK: Status = 0;
-const INVALID_ARG: Status = 1;
-const PENDING_EXCEPTION: Status = 10;
-const UINT8_ARRAY: c_uint = 1;
-
-// 对应 Node 安装目录 include/node/js_native_api{,_types}.h 的声明。
-unsafe extern "C" {
-    fn napi_get_cb_info(
-        env: Env,
-        info: CallbackInfo,
-        argc: *mut usize,
-        argv: *mut Value,
-        this_arg: *mut Value,
-        data: *mut *mut c_void,
-    ) -> Status;
-    fn napi_get_typedarray_info(
-        env: Env,
-        view: Value,
-        kind: *mut c_uint,
-        length: *mut usize,
-        data: *mut *mut c_void,
-        arraybuffer: *mut Value,
-        offset: *mut usize,
-    ) -> Status;
-    fn napi_is_arraybuffer(env: Env, value: Value, result: *mut bool) -> Status;
-    fn napi_get_element(env: Env, value: Value, index: u32, out: *mut Value) -> Status;
-    fn napi_get_value_uint32(env: Env, value: Value, out: *mut u32) -> Status;
-    fn napi_create_uint32(env: Env, value: u32, out: *mut Value) -> Status;
-    fn napi_throw_error(env: Env, code: *const c_char, message: *const c_char) -> Status;
-    fn napi_create_function(
-        env: Env,
-        name: *const c_char,
-        length: usize,
-        callback: Callback,
-        data: *mut c_void,
-        out: *mut Value,
-    ) -> Status;
-    fn napi_set_named_property(
-        env: Env,
-        object: Value,
-        name: *const c_char,
-        value: Value,
-    ) -> Status;
-}
-
+// #region errors
 enum AddonError {
     Status(Status),
     BadArgument,
@@ -68,7 +19,9 @@ fn check(status: Status) -> Result<(), AddonError> {
         Err(AddonError::Status(status))
     }
 }
+// #endregion errors
 
+// #region read-argument
 unsafe fn read_argument(env: Env, info: CallbackInfo) -> Result<Value, AddonError> {
     let mut argv = [null_mut(); 2];
     let mut argc = argv.len();
@@ -88,6 +41,7 @@ unsafe fn read_argument(env: Env, info: CallbackInfo) -> Result<Value, AddonErro
     }
     Ok(argv[0])
 }
+// #endregion read-argument
 
 // #region node-view
 unsafe fn view_length(env: Env, view: Value) -> Result<usize, AddonError> {
@@ -143,9 +97,10 @@ unsafe fn query_view(env: Env, view: Value) -> Result<u32, AddonError> {
 }
 // #endregion node-copy
 
-fn error_details(error: AddonError) -> (&'static CStr, &'static CStr) {
+// #region error-details
+fn error_details(error: &AddonError) -> (&'static CStr, &'static CStr) {
     match error {
-        AddonError::BadArgument => (c"ERR_POLICY_ARGUMENT", c"需要一个非共享 Uint8Array"),
+        AddonError::BadArgument => (c"ERR_POLICY_ARGUMENT", c"参数的个数或类型不对"),
         AddonError::Policy(PolicyError::TooLong) => (c"ERR_POLICY_TOO_LONG", c"制度键超过长度上限"),
         AddonError::Policy(PolicyError::InvalidUtf8) => {
             (c"ERR_POLICY_UTF8", c"制度键不是合法 UTF-8")
@@ -157,66 +112,85 @@ fn error_details(error: AddonError) -> (&'static CStr, &'static CStr) {
         AddonError::Status(_) | AddonError::Panic => (c"ERR_POLICY_NATIVE", c"原生模块调用失败"),
     }
 }
+// #endregion error-details
 
-unsafe fn throw(env: Env, error: AddonError) -> Value {
+// #region respond
+/// 每个回调都从这里回到 Node：成功返回 JS 值，失败和 panic 变成 JS 异常。
+unsafe fn respond(
+    env: Env,
+    body: impl FnOnce() -> Result<Value, AddonError> + UnwindSafe,
+) -> Value {
+    let error = match catch(body) {
+        Some(Ok(value)) => return value,
+        Some(Err(error)) => error,
+        None => AddonError::Panic,
+    };
+    // Node-API 自己已经抛出过异常时，不再盖上一个新的。
     if !matches!(error, AddonError::Status(PENDING_EXCEPTION)) {
-        let (code, message) = error_details(error);
-        // SAFETY: env 来自 Node，两个 C 字符串有静态存储期且以零结尾。
+        let (code, message) = error_details(&error);
+        // SAFETY: env 来自 Node，两个 C 字符串是静态的，以 0 结尾。
         unsafe { napi_throw_error(env, code.as_ptr(), message.as_ptr()) };
     }
     null_mut()
 }
+// #endregion respond
 
-// #region node-callback
+// #region lookup-callback
 unsafe extern "C" fn lookup(env: Env, info: CallbackInfo) -> Value {
-    // SAFETY: 两个句柄由 Node 提供，只在当前同步回调内使用。
-    let result = catch_unwind(|| unsafe { query_view(env, read_argument(env, info)?) });
-    let limit = match result {
-        Ok(Ok(limit)) => limit,
-        Ok(Err(error)) => return unsafe { throw(env, error) },
-        Err(payload) => {
-            // panic 负载的析构也可能 panic。这里放弃它，避免再次展开。
-            std::mem::forget(payload);
-            return unsafe { throw(env, AddonError::Panic) };
-        }
+    let body = || {
+        // SAFETY: 两个句柄由 Node 提供，只在当前同步回调内使用。
+        let limit = unsafe { query_view(env, read_argument(env, info)?) }?;
+        let mut number = null_mut();
+        // SAFETY: env 仍有效，number 是可写的局部变量。
+        check(unsafe { napi_create_uint32(env, limit, &mut number) })?;
+        Ok(number)
     };
-    let mut number = null_mut();
-    // SAFETY: env 仍有效，out 指向可写的局部变量。
-    match check(unsafe { napi_create_uint32(env, limit, &mut number) }) {
-        Ok(()) => number,
-        Err(error) => unsafe { throw(env, error) },
-    }
+    // SAFETY: env 来自本次回调。
+    unsafe { respond(env, body) }
 }
-// #endregion node-callback
+// #endregion lookup-callback
 
 // #region node-register
-// SAFETY: 加载器按这个约定名称查找当前动态库内唯一的 C ABI 入口。
-#[unsafe(no_mangle)]
-unsafe extern "C" fn napi_register_module_v1(env: Env, exports: Value) -> Value {
-    let name = c"lookupLimit";
+unsafe fn export(
+    env: Env,
+    exports: Value,
+    name: &CStr,
+    callback: Callback,
+) -> Result<(), AddonError> {
+    let length = name.to_bytes().len();
     let mut function = null_mut();
-    // SAFETY: Node 提供有效的 env 和 exports。name、回调和输出位置符合声明。
-    let result = unsafe {
+    // SAFETY: env 和 exports 来自 Node，name 以 0 结尾，function 可写。
+    unsafe {
         check(napi_create_function(
             env,
             name.as_ptr(),
-            name.to_bytes().len(),
-            lookup,
+            length,
+            callback,
             null_mut(),
             &mut function,
+        ))?;
+        check(napi_set_named_property(
+            env,
+            exports,
+            name.as_ptr(),
+            function,
         ))
-        .and_then(|()| {
-            check(napi_set_named_property(
-                env,
-                exports,
-                name.as_ptr(),
-                function,
-            ))
-        })
-    };
-    match result {
-        Ok(()) => exports,
-        Err(error) => unsafe { throw(env, error) },
     }
 }
 // #endregion node-register
+
+// #region node-module
+// SAFETY: 这个名字由 Node 约定，本动态库里只定义这一次。
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_register_module_v1(env: Env, exports: Value) -> Value {
+    let body = || {
+        // SAFETY: env 和 exports 由 Node 提供，回调的签名符合 Callback。
+        unsafe {
+            export(env, exports, c"lookupLimit", lookup)?;
+        }
+        Ok(exports)
+    };
+    // SAFETY: env 由 Node 提供。
+    unsafe { respond(env, body) }
+}
+// #endregion node-module

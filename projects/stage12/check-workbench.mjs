@@ -194,7 +194,15 @@ async function connect(value, requestOrigin = origin) {
   const frames = [];
   sockets.add(socket);
   socket.addEventListener('message', (event) => frames.push(JSON.parse(event.data)));
-  socket.addEventListener('close', () => sockets.delete(socket), { once: true });
+  let closeCode;
+  socket.addEventListener(
+    'close',
+    (event) => {
+      closeCode = event.code;
+      sockets.delete(socket);
+    },
+    { once: true },
+  );
   await waitFor('WS 连接', () => {
     if (socket.readyState === WebSocket.CLOSED) throw new Error('WS 握手被拒绝');
     return socket.readyState === WebSocket.OPEN;
@@ -217,6 +225,7 @@ async function connect(value, requestOrigin = origin) {
     events(id) {
       return frames.filter((frame) => frame.id === id && frame.type === 'event');
     },
+    closed: () => waitFor('WS 被服务端关闭', () => closeCode),
     async close() {
       socket.close();
       await waitFor('WS 退出', () => socket.readyState === WebSocket.CLOSED);
@@ -413,6 +422,71 @@ async function matrix() {
     }
     other.subscribe('own-run', `run:${otherRun.id}`);
     await other.frame('own-run', (frame) => frame.type === 'subscribed');
+  });
+
+  await check('同租户其他成员不能审批，审批仍由运行的主人完成', async () => {
+    const run = await startRun(await createSession(), '等待本人决定 [[scenario:tool-approval]]');
+    const approval = await waitEvent(run, 'tool.approval_required');
+    await waitStatus(run, 'waiting_approval');
+    const path = `/runs/${run.id}/approvals/${approval.data.call_id}`;
+    const sameTenantUser = stack.token({
+      sub: '另一个主体',
+      tenant_id: 'g2-demo',
+      scope: 'runs:read runs:write approvals:write',
+    });
+    expectStatus(await post(path, { decision: 'approve' }, sameTenantUser), 404);
+    assert.equal((await get(`/runs/${run.id}`)).run.status, 'waiting_approval');
+    assert.deepEqual(notesForRun(run), []);
+    expectStatus(await post(path, { decision: 'reject' }), 200);
+    await waitStatus(run, 'completed');
+  });
+
+  await check('令牌中途过期后实时连接被关闭，之后不能再换票和订阅', async () => {
+    const claims = { sub: '短期凭据账号', tenant_id: 'g2-demo', scope: 'runs:read runs:write' };
+    const exp = Math.floor(Date.now() / 1000) + 5;
+    const short = stack.token({ ...claims, exp });
+    const session = await createSession(short);
+    const live = await connect(await ticket(short));
+    live.subscribe('session', `session:${session.id}`);
+    await live.frame('session', (frame) => frame.type === 'subscribed');
+
+    assert.equal(await live.closed(), 4401);
+    assert.ok(Date.now() >= exp * 1000);
+    expectStatus(await post('/tickets', {}, short), 401);
+
+    // 过期前没有订阅过的运行，用续签的令牌重新连接后能补齐。
+    const renewed = stack.token(claims);
+    const { run } = expectStatus(await create(session, '续签后的运行', randomUUID(), renewed), 201);
+    const resumed = await connect(await ticket(renewed));
+    resumed.subscribe('run', `run:${run.id}`);
+    await resumed.frame('run', (frame) => frame.event === 'run.completed');
+  });
+
+  await check('一个成员占满工作区数量后，同租户其他成员仍能创建', async () => {
+    const member = () =>
+      stack.token({
+        sub: randomUUID(),
+        tenant_id: 'g2-demo',
+        scope: 'runs:read runs:write',
+      });
+    const heavy = member();
+    await workspaceIdFor(heavy);
+    let created = 1;
+    let refused;
+    while (!refused && created < 50) {
+      const response = await post('/workspaces', { name: `工作区 ${created}` }, heavy);
+      if (response.status === 201) created += 1;
+      else refused = response;
+    }
+    const { error } = expectStatus(refused, 409);
+    assert.deepEqual(error.details, {
+      reason: 'quota_exceeded',
+      resource: error.details.resource,
+      limit: created,
+    });
+    assert.equal(error.retryable, false);
+    assert.equal((await get('/workspaces', heavy)).workspaces.length, created);
+    expectStatus(await post('/workspaces', { name: '新的工作区' }, member()), 201);
   });
 
   await check('模型流中断后历史保留失败，重新发起可完成', async () => {
@@ -628,6 +702,10 @@ async function knowledgeMatrix() {
       expectStatus(await request(docs, { token }), 404);
       expectStatus(await request(document, { token }), 404);
       expectStatus(await post(rollback, { workspaceId, version: 1 }, token), 404);
+      expectStatus(
+        await post(knowledgeDocuments, { workspaceId, title, text: '其他内容' }, token),
+        404,
+      );
       expectStatus(await post('/knowledge/plans', plan, token), 404);
       expectStatus(
         await post('/knowledge/plans', { ...plan, workspaceId: foreignWorkspace }, token),
@@ -638,6 +716,11 @@ async function knowledgeMatrix() {
         'refused',
       );
     }
+    const { documents } = await get(docs, account.token);
+    assert.deepEqual(
+      documents.map(({ sourceId: id, activeVersion }) => [id, activeVersion]),
+      [[sourceId, 1]],
+    );
   });
 
   await check('知识库更新和回滚切换生效版本，历史计划继续使用原版引用', async () => {

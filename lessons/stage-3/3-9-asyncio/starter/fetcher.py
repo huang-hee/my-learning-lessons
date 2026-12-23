@@ -18,7 +18,7 @@ class FailureReason(StrEnum):
 
     TIMEOUT = "timeout"  # 整个请求超过了 timeout 秒，或 httpx 客户端自己的超时先到
     HTTP_STATUS = "http_status"  # 服务端返回的不是 2xx，如 404、500
-    CONNECTION = "connection"  # 连不上、连接被重置等网络错误
+    CONNECTION = "connection"  # 没拿到完整可用的响应：地址写错、连不上、中途断开、响应体解不开
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,9 +56,11 @@ async def fetch_all[T](
     # 按课文「动手写」改成：
     # 1. 用 asyncio.TaskGroup 同时发起请求，用 asyncio.Semaphore 把同时进行的请求限制在 limit 个；
     # 2. 结果按输入顺序返回；
-    # 3. 用 asyncio.timeout 限制单个请求的总时长，超时、错误状态码、连接失败分别返回 Failed；
-    # 4. 用 asyncio.to_thread 执行 parse；
-    # 5. 整体被取消时，进行中的请求都要被取消，不能吞掉 CancelledError。
+    # 3. 用 asyncio.timeout 限制单个请求的总时长（排队等名额的时间不算），
+    #    超时、错误状态码、连接失败分别返回 Failed；
+    # 4. 用 asyncio.to_thread 执行 parse，这时已经让出请求名额；
+    # 5. 整体被取消时，进行中的请求都要被取消，不能吞掉 CancelledError；
+    # 6. parse 抛出异常时，取消其余请求，把异常传给调用方（TaskGroup 就是这样做的）。
     results: list[FetchResult[T]] = []
     for url in urls:
         response = await client.get(url)

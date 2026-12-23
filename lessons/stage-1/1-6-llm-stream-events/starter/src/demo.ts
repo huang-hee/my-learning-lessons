@@ -9,6 +9,22 @@ if (baseUrl === undefined) {
   process.exit(1);
 }
 
+// 工具定义：请求里不带它，模型就不会返回工具调用。具体写法在 4.3 讲
+const tools = [
+  { name: 'calculator', fields: ['expression'] },
+  { name: 'save_note', fields: ['title', 'content'] },
+].map(({ name, fields }) => ({
+  type: 'function',
+  function: {
+    name,
+    parameters: {
+      type: 'object',
+      properties: Object.fromEntries(fields.map((field) => [field, { type: 'string' }])),
+      required: fields,
+    },
+  },
+}));
+
 // region ask
 async function ask(title: string, input: string): Promise<void> {
   console.log(`\n${title}`);
@@ -25,6 +41,7 @@ async function ask(title: string, input: string): Promise<void> {
       stream: true,
       stream_options: { include_usage: true },
       messages: [{ role: 'user', content: input }],
+      tools,
     }),
   });
   try {

@@ -2,107 +2,825 @@
 lesson: '9.10'
 language: java
 goals:
-  - 说清本节并发机制解决的具体问题
-  - 写出可重复运行的 Java 21 实现
-  - 判断执行器使用、结果顺序和异常传播是否满足约束
+  - 说清一个任务提交给线程池之后会发生什么，算出第几个任务会排队、第几个会被拒绝
+  - 判断 `Executors` 的工厂方法在什么情况下会拖垮服务，写出线程数和队列都有上限的线程池
+  - 用 `CompletableFuture` 写出并行、串联、降级和超时，说清每一步在哪个线程上执行
+  - 判断一次取消或超时到底有没有让任务停下来，写出真的会停的版本
+  - 写出不丢在途任务、也不会一直等下去的关闭流程
 prerequisites:
   - '9.9'
 ---
 
 ## 为什么需要
 
-每个请求都新建平台线程会让服务在高并发时耗尽线程。线程池复用有限的工作线程，`CompletableFuture` 把任务提交、等待全部完成和异常传播串成一条可组合的管道。调用方拥有并负责关闭传入的执行器。本节练习目录使用 Maven 编译，判题只检查确定的返回值、执行器使用和异常传播。
+模型一次要求调用三个工具：搜索笔记、查天气、生成报告。一个一个执行，用时是三个加起来。9.9 学会了开线程，那就每个工具开一个线程，`join` 等它们做完？上线后会接连遇到这些问题：
 
-```text
-pnpm lesson start 9.10
-pnpm lesson demo 9.10 --mine
+- 100 个用户各调用 3 个工具，就是 300 个线程，对方的搜索服务先被压垮。
+- 报告工具卡住 30 秒，另外两个早就好了的结果也只能陪着等。
+- 天气服务返回 500，整次回答都失败了。
+- 用户点了停止，页面停了，工具还在后台执行。
+- 发一次新版本，正在写笔记的工具被拦腰切断。
+
+这节课写一个 `ToolRunner`，把这五件事都管住：
+
+```text title="运行输出（节选）"
+② 一个出错，一个太慢，另外一个照常返回
+   c1 OK：找到 3 条和「买菜」有关的笔记
+   c2 FAILED：搜索服务返回 500
+   c3 TIMED_OUT：超过了 800 毫秒
+   用了约 800 毫秒
 ```
+
+同样的需求你写过几遍：[1.2](../../stage-1/1-2-async-concurrency-cancel/) 的 Promise，[3.9](../../stage-3/3-9-asyncio/) 的 asyncio，[10.4](../../stage-10/10-4-goroutines-channels/) 的 goroutine。Java 的办法是两层：**线程池**决定同时跑几个、放不下怎么办；**`CompletableFuture`** 决定谁等谁、失败了怎么办。
+
+<Note>示例都在课程目录里，每个文件可以单独运行。先在仓库根目录执行 `cd lessons/stage-9/9-10-thread-pools-async`，再用 `java examples/文件名.java` 运行。耗时和线程数的数字取决于机器，看量级就好。只有 `QueueOom.java` 例外，它会把内存占满，要带参数：`java -Xmx32m examples/QueueOom.java`。</Note>
 
 ## 原理
 
+### 为什么要把线程存起来用
+
+一万个很小的任务，每个新建一个线程，和让 8 个线程轮流做：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/WhyPool.java" region="both"
+```
+
+```text title="java examples/WhyPool.java 的输出（数字取决于机器）"
+每个任务一个线程：892 毫秒
+8 个线程的线程池：4 毫秒
+```
+
+活本身几乎不花时间，差出来的都是创建和销毁线程。线程池先造好几个线程，每个线程循环做一件事：从队列里取一个任务，执行，再取下一个。
+
+省时间还不是最重要的，**上限**才是。来一个请求开一个线程的服务，流量涨十倍，线程也涨十倍，内存和下游一起撑不住。线程池把「同时做几件」固定下来，多出来的排队或者拒绝，压力大时变慢，但不会垮。
+
+提交任务有两个入口：`execute(Runnable)` 交出去就不管了；`submit(…)` 返回一个 `Future`，之后可以取结果、取消。
+
+### 七个参数，和一条反直觉的顺序
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/PoolFlow.java" region="pool"
+```
+
+七个参数依次是核心线程数、最大线程数、空闲多久（数值和单位）、队列、线程工厂、拒绝策略。只看名字，很容易以为任务多了会先加线程，加到最大再排队。实际不是。让 7 个任务都卡住不结束，一个个提交：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/PoolFlow.java" region="submit"
+```
+
+```text title="java examples/PoolFlow.java 的输出（节选）"
+任务 1：线程 1 个，排队 0 个
+任务 2：线程 2 个，排队 0 个
+任务 3：线程 2 个，排队 1 个
+任务 4：线程 2 个，排队 2 个
+任务 5：线程 3 个，排队 2 个
+任务 6：线程 4 个，排队 2 个
+任务 7：被拒绝
+```
+
 <Figure
-  name="stage-9/9-10-thread-pools-async/overview"
-  caption="图 1　线程池与异步编排的执行路径"
-  alt="调用方把任务交给传入的执行器，CompletableFuture 等待全部任务并按原顺序汇总结果。"
+  name="stage-9/9-10-thread-pools-async/pool-flow"
+  alt="流程图。execute 一个任务后先问线程数是否小于核心数，是就新建线程马上执行，对应任务 1、2；否则问队列还有没有空位，有就放进队列，对应任务 3、4；没有就问线程数是否小于最大数，是就再新建线程马上执行，对应任务 5、6；否则执行拒绝策略，对应任务 7。"
+  caption="图 1　先到核心数，再排队，队列满了才加到最大数"
 />
 
-### 先观察可见结果
+- 任务 1、2：线程不到核心数，新建线程直接执行，哪怕已有的线程正闲着。
+- 任务 3、4：到了核心数，**先排队**，不加线程。
+- 任务 5、6：队列满了，才新建线程，而且新线程直接执行新来的 5 和 6，排在前面的 3、4 还在队列里。所以线程池不保证先来先做。
+- 任务 7：线程也到了最大数，交给拒绝策略。
 
-起始代码可以编译，但会违反「并行收集所有结果并保留输入顺序」这一条要求。判题使用受控执行器和可协调的任务，验证确实把工作交给传入执行器并保持结果顺序，失败时会给出期望和实际。
+多出来的线程空闲超过设定的时间就退出，回到核心数：
+
+```text title="java examples/PoolFlow.java 的输出（节选）"
+空闲 600 毫秒后，线程 2 个
+```
+
+记住这个顺序，就能推出一件事：**队列没有上限时，最大线程数永远不起作用**。因为队列永远不会满。
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Factories.java" region="never-max"
+```
+
+```text title="java examples/Factories.java 的输出（节选）"
+核心 1、最大 8、无界队列：线程 1
+```
+
+写的人以为忙起来会有 8 个线程，实际 99 个任务排着队等那 1 个。
+
+「到了核心数就先排队」还有一个更隐蔽的结果。3 个线程、队列 4 格，一次来 7 个，应该正好放得下？试两种情况，一种线程池刚建好，一种 3 个线程都已经建好、正闲着：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/IdlePool.java" region="compare"
+```
+
+```text title="java examples/IdlePool.java 的输出"
+新建的线程池，一批 7 个：100 批里 0 批有拒绝
+3 个线程都闲着，一批 7 个：100 批里 100 批有拒绝
+3 个线程都闲着，一批 4 个：100 批里 0 批有拒绝
+```
+
+线程明明闲着，却拒绝了。因为线程数已经到了核心数，任务不会直接交到闲着的线程手里，而是一律先进队列，等它们醒来取走。提交比醒来快得多，还没取走几个，4 格就满了。所以**一定接得下的，只有队列空着的那几格，不是线程数加队列长度**。队列长度要按一批最多来几个定，至少不小于它。
+
+### Executors 的两个工厂方法，各少一个上限
+
+`Executors` 有几个现成的工厂方法，一行就能建好，教程里到处在用：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Factories.java" region="fixed"
+```
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Factories.java" region="cached"
+```
+
+```text title="java examples/Factories.java 的输出（节选）"
+newFixedThreadPool(2)：线程 2，排队 99998，还能再排 2147383649
+newCachedThreadPool()：线程 500，上限 2147483647
+```
+
+| 方法 | 里面是什么 | 会出什么事 |
+| --- | --- | --- |
+| `newFixedThreadPool(n)` | n 个线程，**无界**队列 | 任务堆在内存里，越等越久，直到内存溢出 |
+| `newSingleThreadExecutor()` | 1 个线程，**无界**队列 | 同上 |
+| `newCachedThreadPool()` | 核心 0，最大**约 21 亿**，不排队 | 来多少开多少线程 |
+
+第一种最隐蔽：平时完全正常，下游变慢的那天才出事。每个排队的任务都带着自己的数据，用 32 MB 的堆试一下。这个文件一定要带 `-Xmx32m`，堆太大时它会直接退出，免得占满你的电脑：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/QueueOom.java" region="pile"
+```
+
+```text title="java -Xmx32m examples/QueueOom.java 的输出（数字每次略有不同）"
+提交到第 2821 个时：Java heap space
+```
+
+它们不是不能用。写测试、写一次性的脚本、任务数量由你自己定死时，`newFixedThreadPool` 很合适，后面的示例也在用。任务由外面的请求产生时，自己写 `new ThreadPoolExecutor(…)`，线程数和队列都给一个数。
+
+### 拒绝策略：放不下时谁来承担
+
+一个线程、只能排一个的线程池，连续来四个任务，四种自带的策略：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Rejects.java" region="trial"
+```
+
+```text title="java examples/Rejects.java 的输出"
+AbortPolicy
+  任务 3 抛出 RejectedExecutionException
+  任务 4 抛出 RejectedExecutionException
+  任务 1 在 pool-1-thread-1 上做完
+  任务 2 在 pool-1-thread-1 上做完
+CallerRunsPolicy
+  任务 1 在 pool-2-thread-1 上做完
+  任务 3 在 main 上做完
+  任务 2 在 pool-2-thread-1 上做完
+  任务 4 在 pool-2-thread-1 上做完
+DiscardPolicy
+  任务 1 在 pool-3-thread-1 上做完
+  任务 2 在 pool-3-thread-1 上做完
+DiscardOldestPolicy
+  任务 1 在 pool-4-thread-1 上做完
+  任务 4 在 pool-4-thread-1 上做完
+```
+
+- `AbortPolicy`（默认）：抛异常，提交的人知道没接下，可以返回 429 或者降级。接口里通常选它。
+- `CallerRunsPolicy`：提交的线程自己执行。`main` 忙着做任务 3，就没法继续提交，等它回来时队列已经空了一格，任务 4 就放得下。生产的速度被自动压到和消费一样，这叫**背压**（backpressure），2.17 的流、10.4 的 channel 都见过。适合批处理。Web 服务里要小心：处理请求的线程被拿去执行慢任务，新请求就没人接了。
+- `DiscardPolicy`：悄悄丢掉。`DiscardOldestPolicy`：丢掉排在最前面的。丢了没有任何提示，只适合「最新的一条就够了」的数据。
+
+有界队列加上拒绝，意思是把「太忙了」尽早告诉对方。无界队列只是把失败推迟，用户在队列里等了一分钟，早就关掉页面了。
+
+### 线程数定多少
+
+同样 200 个任务，一种纯计算，一种每个等 50 毫秒，换不同的线程数：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/PoolSize.java" region="measure"
+```
+
+```text title="java examples/PoolSize.java 的输出（数字取决于机器）"
+CPU 核数：18
+线程数   200 个计算任务   200 个等 50 毫秒的任务
+    1        773 毫秒          10742 毫秒
+    4        212 毫秒           2673 毫秒
+   16         95 毫秒            687 毫秒
+   64         78 毫秒            210 毫秒
+  200        112 毫秒             65 毫秒
+```
+
+- **计算**：到核数附近就不再变快，再多只是互相抢，200 个反而比 64 个慢。线程数取核数左右。
+- **等待**：线程大部分时间停着，翻一倍就快一倍，一直到 200 个。
+
+常用的估算是：线程数 ≈ 核数 ×（1 + 等待时间 ÷ 计算时间）。一次调用等 90 毫秒、算 10 毫秒，8 核可以开 80 个左右。它给的是起点，真正的上限常常不在你这边：对方服务允许几个并发、数据库连接池有几个连接，线程再多也只是换个地方排队。最后要压测，看吞吐还涨不涨、延迟有没有变坏。
+
+还有两条：
+
+- **慢的和快的分开用不同的线程池**。共用一个时，报告工具把线程占满，搜索也跟着停。
+- 等待为主、数量很大时，为了等而养几百个线程仍然浪费。Go 用 goroutine 解决，Java 21 用虚拟线程，9.11 讲。
+
+### 线程工厂：给线程起名字
+
+`jcmd` 里满屏的 `pool-3-thread-7`，看不出是干什么的。线程工厂决定线程怎么造，至少用它起个名字：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Named.java" region="factory"
+```
+
+```text title="java examples/Named.java 的输出"
+[pool-1-thread-1] 干活
+[tool-1] 干活
+[tool-1] 没有接住的异常：工具坏了
+```
+
+### 异常去哪了
+
+同一个会抛异常的任务，先 `submit`，再 `execute`：
+
+```text title="java examples/Swallowed.java 的输出（节选）"
+① submit，不看结果
+② 对它调用 get
+java.util.concurrent.ExecutionException: java.lang.IllegalStateException: 工具坏了
+真正的原因：java.lang.IllegalStateException: 工具坏了
+③ execute
+Exception in thread "pool-1-thread-1" java.lang.IllegalStateException: 工具坏了
+```
+
+`submit` 把异常存进了 `Future`，① 之后什么都没有打印。没有人调用 `get()`，就永远没有人知道它失败过。Node 遇到没人处理的 Promise 拒绝会直接退出进程，Python 的 asyncio 至少在日志里抱怨一句，Java 一声不吭。
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Swallowed.java" region="get"
+```
+
+`get()` 抛的是 `ExecutionException`，外面包了一层，真正的原因在 `getCause()` 里。所以规矩是：要结果就用 `submit` 并且一定 `get`；不要结果就用 `execute`，异常会走到线程工厂里设置的处理器；最稳妥的是任务自己 `try` / `catch` 记下日志，动手写时就这样做。
+
+`execute` 的任务抛出异常后，那个线程会退出，线程池再补一个新的，后面的任务不受影响。
+
+### 关闭：先不接新的，再等，最后中断
+
+线程池的线程不是守护线程，忘了关，`main` 执行完了进程也不退出。关闭是三件事：
+
+| 方法 | 做什么 |
+| --- | --- |
+| `shutdown()` | 不再接新任务。执行中的、排队的都继续。**马上返回**，不等 |
+| `awaitTermination(时长)` | 停下来等全部做完，最多等这么久，返回是否做完了 |
+| `shutdownNow()` | 中断执行中的，把还没开始的从队列里拿出来还给你 |
+
+合起来就是优雅关闭的标准写法：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Shutdown.java" region="stop"
+```
+
+```text title="java examples/Shutdown.java 的输出"
+① 短任务，给 500 毫秒
+  短任务 1 做完了
+  短任务 2 做完了
+  都做完了，正常关闭
+② 长任务，给 100 毫秒
+  等不及了，还有 2 个没开始
+  长任务 1 被中断
+③ 关闭之后再提交
+  RejectedExecutionException
+```
+
+`shutdownNow` 用的就是 9.9 的中断，任务不理会中断，它照样停不下来。还没开始的那些只是交还给你，它们的 `Future` 不会自己变成失败，等它们的人会一直等下去，动手写的第 4 步要处理这件事。
+
+从 Java 19 起线程池有 `close()`，可以放进 `try (…)`（9.5）。它等于 `shutdown()` 加上**一直等到全部做完**，没有时限。脚本和测试里很方便，服务里要自己写上面那种有期限的。
+
+### Future 的局限
+
+`Future` 只有几个动作：等结果（`get`）、最多等这么久（`get(时长, 单位)`）、取消、问做完没有。它表达不了「做完之后接着做这个」，只能让一个线程停在 `get()` 上等。要等三个里最快的一个，或者「查完用户再查额度，同时查天气，最后合起来」，就得自己写一堆等待。它像是只有 `await`、没有 `then` 的 Promise，而且每个 `await` 都占着一个线程。
+
+### CompletableFuture：Java 的 Promise
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Compose.java" region="services"
+```
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Compose.java" region="chain"
+```
+
+```text title="java examples/Compose.java 的输出（节选）"
+ADA 还剩 300
+```
+
+`supplyAsync(做什么, 线程池)` 把任务交给线程池，马上返回一个 `CompletableFuture`。它既能像 `Future` 那样等，又能往后面接：
+
+| CompletableFuture | Promise | 说明 |
+| --- | --- | --- |
+| `thenApply(f)` | `then`，`f` 返回普通值 | 变换结果 |
+| `thenCompose(f)` | `then`，`f` 返回 Promise | 接着做另一个异步操作 |
+| `thenAccept(f)` | `then`，不返回 | 用掉结果 |
+| `thenCombine(b, f)` | `Promise.all([a, b]).then` | 两个都好了再合起来 |
+| `exceptionally(f)` | `catch` | 失败时给一个替代的值 |
+| `handle(f)` | `then(ok, fail)` | 成功失败都进来，返回新的值 |
+| `whenComplete(f)` | 有点像 `finally` | 看一眼结果，原样传下去；`f` 自己抛异常时，成功也会变成失败 |
+| `join()` | `await` | **停住当前线程**等结果 |
+| `complete(值)` | `resolve` | 从外面把它变成完成 |
+
+JavaScript 的 `then` 会看回调返回的是不是 Promise，自动展开。Java 要你自己选：返回普通值用 `thenApply`，返回 `CompletableFuture` 用 `thenCompose`。用错了，得到的是套了两层的 `CompletableFuture<CompletableFuture<Integer>>`。9.4 的 `map` 和 `flatMap` 是同一对关系。
+
+一批任务一起等，用 `allOf`：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Compose.java" region="all"
+```
+
+`allOf` 的结果类型是 `Void`，不像 `Promise.all` 直接给你数组。要在它完成之后，再逐个 `join` 取值，这时每个都已经好了，不会再等，顺序就是原来的顺序。`anyOf` 相当于 `Promise.race`：谁先结束用谁的，先结束的是失败，结果就是失败。
+
+### 每一步在哪个线程上执行
+
+JavaScript 只有一个线程，不用想这个问题。Java 里，一段慢代码放错了线程，会把别人堵住。用两个名字不同的线程池，把每一步的线程名打印出来：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/WhichThread.java" region="pending"
+```
+
+```text title="java examples/WhichThread.java 的输出"
+① 挂后续时，前一步还没完成
+  supplyAsync(…, tools)       tool-1
+  thenApply                   tool-1
+  thenApplyAsync              ForkJoinPool.commonPool-worker-1
+  thenApplyAsync(…, render)   render-1
+  thenApply                   render-1
+② 挂后续时，前一步早就完成了
+  thenApply                   main
+```
+
+<Figure
+  name="stage-9/9-10-thread-pools-async/chain-threads"
+  alt="四条泳道：main、tool-1、公共线程池的 worker-1、render-1。main 搭好整条链马上返回，最后在 join 等结果。supplyAsync 指定 tools 线程池，在 tool-1 执行，接着的 thenApply 也在 tool-1。没写线程池的 thenApplyAsync 换到公共线程池。写了 render 的 thenApplyAsync 换到 render-1，最后的 thenApply 留在 render-1。"
+  caption="图 2　同一条链，走过三个线程池"
+/>
+
+- **不带 `Async`**：谁让前一步完成，谁接着执行。如果挂上去时前一步已经完成了，就由**正在挂的这个线程**当场执行，就是 ② 里的 `main`。到底是哪一个，取决于谁快，所以里面只放很快的变换，不放等待。
+- **带 `Async`，没写线程池**：去公共线程池 `ForkJoinPool.commonPool()`。`supplyAsync(任务)` 只写一个参数也是这样。
+- **带 `Async`，写了线程池**：去指定的那个。
+
+公共线程池就是 9.4 的并行流用的那个，整个进程共用，线程数是核数减一。往里面放会等待的任务，几个慢请求就能让全应用的并行流和异步代码一起停住。更意外的是核数很少的容器：公共线程池不到 2 个线程时，`CompletableFuture` 不用它，改成每个任务新建一个线程，上限就没有了。**所以会等待的任务，永远把线程池当参数写上。**
+
+### 异常：包一层，跳过后续
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Failures.java" region="join"
+```
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Failures.java" region="handle"
+```
+
+```text title="java examples/Failures.java 的输出（节选）"
+CompletionException，原因是 java.lang.IllegalStateException: 搜索服务坏了
+降级：java.util.concurrent.CompletionException: java.lang.IllegalStateException: 搜索服务坏了
+出错了
+```
+
+和 Promise 一样，失败会跳过后面的 `thenApply`，直到遇见 `exceptionally` 或 `handle`。不同的是多了一层包装：`join()` 抛 `CompletionException`（非受检），`get()` 抛 `ExecutionException`（受检），原来的异常都在 `getCause()` 里。传给 `exceptionally` 的不一定包了：`supplyAsync` 的任务抛出来的，已经包好；`orTimeout` 到时间、自己调用 `completeExceptionally` 放进去的，直接接上时没有包，中间隔一步才会包。要按类型判断时先拆开。
+
+再看一批里有一个失败：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Failures.java" region="all"
+```
+
+```text title="java examples/Failures.java 的输出（节选）"
+  另一个工具做完了
+allOf 失败，等了另一个工具
+```
+
+`Promise.all` 遇到第一个失败就立刻返回；`allOf` 会等**全部结束**，再告诉你失败了。共同点是都不会去停掉其他任务。如果用循环逐个 `join`，遇到前面的失败就抛出去了，后面几个的结果也没人看。
+
+和 3.9、8.11 学过的对一下：`asyncio.gather` 像 `Promise.all`，第一个失败就抛出，其余照跑；`TaskGroup` 会取消其余的，再等它们收尾；Rust 的 `join!` 等全部结束，和 `allOf` 一样。Java 21 的标准库里没有 `TaskGroup` 的正式对应，要取消其余的，得自己写。
+
+「一个失败，其余照常」是工具调用最需要的，办法是让每个任务自己把异常变成一个普通的结果，相当于 `Promise.allSettled`。这样 `allOf` 就不会失败，动手写的第 2 步这样做。
+
+### 取消和超时，有没有真的停下来
+
+取消 `Future` 和取消 `CompletableFuture`，名字一样，做的事不同。三个工具各要 300 毫秒，50 毫秒时取消：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Cancel.java" region="future"
+```
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Cancel.java" region="completable"
+```
+
+```text title="java examples/Cancel.java 的输出"
+  cancel(true)：被中断，停下
+Future 都显示已取消：true true
+等它的人立刻拿到 CancellationException
+  cancel(false)：还是做完了
+  CompletableFuture：还是做完了
+```
+
+- `Future.cancel(true)`：还没开始的不再执行；已经在执行的，给那个线程发中断。任务理会中断才会停。
+- `Future.cancel(false)`：只拦住还没开始的，执行中的随它做完。
+- `CompletableFuture.cancel(…)`：参数写什么都一样，只是把它标成「以取消结束」。它不知道是哪个线程在替它干活，所以不会中断任何人。
+
+从等结果的人看来，三种都是「已取消」，差别在干活的线程上。超时也有同样的问题：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Timeouts.java" region="or-timeout"
+```
+
+```text title="java examples/Timeouts.java 的输出（只有一个线程）"
+ 200 毫秒  不等了：TimeoutException
+ 300 毫秒  completeOnTimeout：默认值
+1000 毫秒  工具做完了，占用线程一秒
+1000 毫秒  下一个任务才开始
+```
+
+`orTimeout` 到时间让它以 `TimeoutException` 结束，`completeOnTimeout` 到时间用一个默认值结束，两个都只是**不等了**。工具照样占着线程，做满一秒，下一个任务只能排队。线程数是有限的，几个卡死的工具就能把线程池占光，之后的每个调用都超时。
+
+3.9 里取消一个 asyncio 任务，会在它停着的 `await` 那里抛出 `CancelledError`；JavaScript 要自己传 `AbortSignal`。Java 的办法是手里同时留着两样东西：给别人等的 `CompletableFuture`，和线程池返回的 `Future`。前者超时，就去对后者 `cancel(true)`。
+
+### ForkJoinPool：闲着的去拿别人的活
+
+普通线程池的线程都从一条队列里取任务。`ForkJoinPool` 的每个线程有自己的队列，适合「大任务拆成小任务」：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Stealing.java" region="task"
+```
+
+```text title="java examples/Stealing.java 的输出（第二行每次都不同）"
+和：45000000
+从别人队列里拿走的任务：6 个
+```
+
+`fork()` 把左半边放进自己的队列，自己继续算右半边，再 `join()` 左半边。自己的队列空了的线程，就去别人队列的另一头拿，这叫**工作窃取**（work stealing）。
+
+<Figure
+  name="stage-9/9-10-thread-pools-async/work-stealing"
+  alt="worker-1 正在算 7 万到 8 万，它的队列从上到下是 6 万到 7 万、4 万到 6 万、0 到 4 万，自己从上面取。worker-2 的队列是空的，从 worker-1 队列的下面拿走最大的 0 到 4 万来执行。"
+  caption="图 3　自己从一头取，别人从另一头拿"
+/>
+
+Go 的调度器和 Tokio 也用这个办法。9.4 的并行流就是把数据切成这样的任务，交给公共的 `ForkJoinPool`。平时很少自己写 `RecursiveTask`，知道并行流底下是它，就能明白两件事：为什么源要切得开，为什么不能在里面等待。
+
+它的 `join()` 也特别：等左半边时，线程会顺手去做队列里别的任务，不干等。普通线程池没有这个本事，于是有了下面这种卡死：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Starved.java" region="nested"
+```
+
+```text title="java examples/Starved.java 的输出（节选，@ 后面的编号每次可能不同）"
+一秒了还没有结果：java.util.concurrent.ThreadPoolExecutor@5276e6b0[Running, pool size = 2, active threads = 2, queued tasks = 2, completed tasks = 0]
+```
+
+两个线程各执行一个外层任务，都停在 `tool.get()` 上，等的内层任务在队列里排着，没有线程来执行它们。`jcmd` 也不会报死锁，只看得到线程都在 `WAITING`。**不要在线程池的任务里，等同一个线程池的另一个任务**，两层就用两个线程池。
+
+### 定时任务
+
+`ScheduledExecutorService` 相当于 `setTimeout`、`setInterval`，有自己的线程：
+
+| 方法 | 间隔怎么算 |
+| --- | --- |
+| `schedule(任务, 延迟)` | 只执行一次 |
+| `scheduleAtFixedRate` | 按**计划时间**算：开始的时刻加上间隔的整数倍。某一次做得太久，落下的几次会一次接一次补上，不会同时跑两个 |
+| `scheduleWithFixedDelay` | 从上次**结束**算，两次之间一定隔这么久 |
+
+「补上」要看清楚。每 100 毫秒一次，第一次卡了 350 毫秒：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/FixedRate.java" region="rate"
+```
+
+```text title="java examples/FixedRate.java 的输出（数字每次略有不同）"
+第 1 次，第 0 毫秒开始
+第 2 次，第 359 毫秒开始
+第 3 次，第 359 毫秒开始
+第 4 次，第 359 毫秒开始
+第 5 次，第 405 毫秒开始
+第 6 次，第 505 毫秒开始
+```
+
+本该在 100、200、300 毫秒执行的三次，挤在一起连着做完，再回到原来的节奏。定时去请求别人的接口时，对方卡一下，恢复后就会收到一串。不想这样，用 `scheduleWithFixedDelay`。
+
+周期任务还有一个和 `setInterval` 不同的坑：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/Scheduled.java" region="silent"
+```
+
+```text title="java examples/Scheduled.java 的输出（节选）"
+第 1 次清理
+第 2 次清理
+半秒过去，一共执行了 2 次
+```
+
+任务抛一次异常，**后面就再也不执行**，而且没有任何输出，异常存在返回的 `Future` 里，没人去看。清理任务某天遇到一次数据库抖动就永远停了，几个月后磁盘满了才发现。周期任务的最外层一定要自己 `try` / `catch`。
+
+### 和其他语言对照
+
+| | 等待时占着什么 | 同时能等多少 | 计算能用几个核 | 怎么叫停 |
+| --- | --- | --- | --- | --- |
+| Node | 一个回调 | 几万 | 1 个，另开 Worker | `AbortSignal` |
+| asyncio | 一个任务对象 | 几万 | 1 个，另开进程 | `task.cancel()` |
+| Tokio | 一个任务 | 几万 | 全部 | `abort()`，或丢掉 `JoinSet` |
+| Go | 一个 goroutine，几 KB | 几万 | 全部 | `context` |
+| Java 线程池 | **一个系统线程** | 线程数那么多 | 全部 | 中断 |
+
+前面几种，等待都不占系统线程。Java 的传统写法是一个线程停在那里等，代码一行行往下写，好读、好调试，堆栈是完整的；代价是线程很贵，要用线程池省着用。`CompletableFuture` 本身不占线程，但只要任务里是阻塞的调用，线程还是占着。9.11 的虚拟线程让「一个线程停着等」变得和 goroutine 一样便宜，到那时线程池要解决的就只剩「限制同时几个」这一件事。
 
 ## 动手写
 
-### 第 1 步：读懂起始实现
+回到仓库根目录，把起始代码复制到 `workspace/9.10`：
 
-在 `src/main/java/AsyncTasks.java` 中找到公开方法。先运行下面命令，确认起始代码能编译。
+<Command step={1} title="开始练习" command="pnpm lesson start 9.10" />
 
-```text
-mvn -q package
+源代码在 `src/main/java/com/mll/lesson/` 里：
+
+| 文件 | 内容 |
+| --- | --- |
+| `ToolRunner.java` | 要写的类，都在这里 |
+| `Tool.java`、`ToolCall.java` | 一个工具、一次调用，不用改 |
+| `ToolResult.java`、`Status.java` | 一次调用的结果和五种结局，不用改 |
+| `Limits.java` | 四个上限，不用改 |
+| `App.java` | 示例程序，不用改 |
+
+`Limits` 是这个类的全部配置：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/starter/src/main/java/com/mll/lesson/Limits.java"
 ```
 
-### 第 2 步：补上并发契约
+起始的 `runAll` 一个接一个地执行，结果的顺序自然是对的，所以现在判题就满足 1 条：
 
-按方法签名补齐实现。提交任务时使用传入的执行器，等待所有 future 后按输入顺序汇总，并把异常留在异步结果中。
-
-```java file="../../../../lessons/stage-9/9-10-thread-pools-async/solution/src/main/java/AsyncTasks.java"
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/starter/src/main/java/com/mll/lesson/ToolRunner.java" lines="17-33"
 ```
 
-### 第 3 步：运行判题
+你自己的测试在 `src/test/java/com/mll/lesson/ToolRunnerTest.java`，在练习目录里运行，起始代码会失败：
 
-```text
-pnpm lesson test 9.10
+```bash
+cd workspace/9.10
+mvn -q test
 ```
 
-判题要求如下。
+### 第 1 步：并行，但有上限
 
-- 并行收集所有结果并保留输入顺序
-- 结果与输入顺序一致
-- 空输入能结束
-- 失败通过结果或异常传递
-- 必须使用调用方传入的执行器
-- 失败通过异步结果传播
-- 调用方可以在使用后关闭执行器
-- 运行不依赖真实压测阈值
+打开 `ToolRunner.java`，导入换成：
 
-## 常见错误
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step1/src/main/java/com/mll/lesson/ToolRunner.java" lines="3-9"
+```
 
-### 异步方法在调用线程执行
+加一个字段，构造方法里建好线程池：
 
-直接调用 `task.get()` 会绕过执行器。使用 `CompletableFuture.supplyAsync(task, executor)` 提交工作。
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step1/src/main/java/com/mll/lesson/ToolRunner.java" region="fields"
+```
 
-### 只等待最后一个任务
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step1/src/main/java/com/mll/lesson/ToolRunner.java" region="pool"
+```
 
-逐个 `join` 不能表达全部任务已经完成。先用 `CompletableFuture.allOf`，再按原列表收集结果。
+- 核心数和最大数写成一样，就没有「先排队还是先加线程」的困惑：线程固定这么多，多的排队，队列满了拒绝。
+- 队列用 `ArrayBlockingQueue`，必须给一个容量。前面说过，一定接得下的是 `queueCapacity` 个，配置时让它不小于一批最多的个数。
+- `AtomicInteger` 给线程编号，工厂方法可能被几个线程同时调用。
 
-### 在方法内部关闭传入的执行器
+替换 `runAll`，并在它后面加上 `start`：
 
-执行器由调用方拥有。收集方法只提交和汇总任务，不应替调用方关闭线程池。
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step1/src/main/java/com/mll/lesson/ToolRunner.java" region="run-all"
+```
 
-### 把异常转成普通字符串
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step1/src/main/java/com/mll/lesson/ToolRunner.java" region="start"
+```
 
-失败应留在 `CompletableFuture` 中，让调用方通过 `join` 或 `get` 看到原始原因。
+先全部交出去，再一起等。`toList()` 那一行执行完，所有调用都已经提交了。如果把提交和 `join` 写在同一条流水线里，9.4 讲过流是一个元素走完再取下一个，就又变成一个一个执行。
 
-## 自测题
+最后替换 `close`，先让程序能退出：
 
-1. 为什么收集方法要接收 `ExecutorService` 参数？
-2. `CompletableFuture.allOf` 完成后，怎样保留原任务顺序？
-3. 任务抛出异常时，调用方从哪里读取原因？
-4. 为什么收集方法不应该关闭调用方传入的执行器？
-5. 为什么不使用「每秒完成多少任务」作为标准？
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step1/src/main/java/com/mll/lesson/ToolRunner.java" region="close"
+```
 
-## 练习
+`mvn -q test` 通过后没有任何输出。回到仓库根目录运行 `pnpm lesson test 9.10`，10 条要求中应满足 4 条。
 
-```text
-pnpm lesson start 9.10
-pnpm lesson test 9.10
+### 第 2 步：一个失败不影响其他
+
+在 `ToolRunnerTest` 最后加两条测试：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step2/src/test/java/com/mll/lesson/ToolRunnerTest.java" region="test-partial"
+```
+
+运行 `mvn -q test`，看到它们失败。在 `ToolRunner` 里替换 `execute`：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step2/src/main/java/com/mll/lesson/ToolRunner.java" region="execute"
+```
+
+它不再抛异常，每种结局都变成一个 `ToolResult`，模型看到失败的原因，可以换个办法接着做。
+
+- `InterruptedException` 单独接住：它不是工具坏了，是有人叫停。
+- 最后一个接的是 `Throwable`，不是 `Exception`。工具里无限递归抛出的是 `StackOverflowError`，少了一个依赖抛出的是 `NoClassDefFoundError`，都不是 `Exception`。漏过去的话，`result` 永远不会完成，等的人只能等到超时；第 3 步换成 `submit` 之后，连日志都没有，就是前面「异常去哪了」那个坑。平时不要接 `Throwable`，这里是线程的最外层，再往外没有别人了。
+- 有的异常没有说明文字，`getMessage()` 是 `null`，这时改用异常的类名。
+
+再替换 `start`，并加上 `import java.util.concurrent.RejectedExecutionException;`：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step2/src/main/java/com/mll/lesson/ToolRunner.java" region="start"
+```
+
+`supplyAsync` 换成了手动的写法：先造一个空的 `CompletableFuture`，任务做完时调用 `complete`，和 `new Promise(resolve => …)` 一样。队列满时 `execute` 会抛 `RejectedExecutionException`，也变成一个普通的结果。
+
+再判题，应满足 6 条。
+
+### 第 3 步：超时和叫停，要真的停下来
+
+再加两条测试，并在测试文件的导入里加上这两行：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step3/src/test/java/com/mll/lesson/ToolRunnerTest.java" lines="4-5"
+```
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step3/src/test/java/com/mll/lesson/ToolRunnerTest.java" region="test-stop"
+```
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step3/src/test/java/com/mll/lesson/ToolRunnerTest.java" region="test-interrupt"
+```
+
+`ToolRunner.java` 加上 `import java.util.concurrent.ExecutionException;` 和 `import java.util.concurrent.Future;`，替换 `start`：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step3/src/main/java/com/mll/lesson/ToolRunner.java" region="start"
+```
+
+- `execute` 换成了 `submit`，为的是拿到 `task`。`result` 给等的人，`task` 用来叫停。
+- `completeOnTimeout` 到时间就用 `late` 这个结果完成它。工具先做完的话，后来的 `late` 不起作用，因为 `CompletableFuture` 只认第一次完成。
+- `whenComplete` 在 `result` 完成时执行，不管是怎么完成的。`finished == late` 说明是超时；`error != null` 说明是被取消了。这两种情况工具还占着线程，去中断它。工具自己做完的不用管。
+- 时间从提交算起，包括排队。等太久的调用轮到时，用户多半已经不需要了。
+
+再替换 `runAll`：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/examples/steps/step3/src/main/java/com/mll/lesson/ToolRunner.java" region="run-all"
+```
+
+- `join()` 换成了 `get()`。两个都是等，区别是 `join()` 等的时候**不理会中断**，`get()` 会抛 `InterruptedException`。
+- 先取消再往外抛。`result.cancel(true)` 本身不会中断工具，它让 `result` 以取消结束，触发上面的 `whenComplete`，由那里去中断。
+- 从后往前取消。从前往后的话，第一个工具刚被打断，空出来的线程马上从队列里取下一个来执行，而它正要被取消。
+
+再判题，应满足 8 条。
+
+### 第 4 步：关闭时给在途的一个交代
+
+加上最后两条测试，导入里再加一行 `import java.util.concurrent.atomic.AtomicBoolean;`：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/solution/src/test/java/com/mll/lesson/ToolRunnerTest.java" region="test-close"
+```
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/solution/src/test/java/com/mll/lesson/ToolRunnerTest.java" region="test-grace"
+```
+
+`ToolRunner.java` 加上 `import java.util.concurrent.ConcurrentHashMap;`，字段多一个 `pending`，记住还没有结果的调用：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/solution/src/main/java/com/mll/lesson/ToolRunner.java" region="fields"
+```
+
+`start` 里造好 `result` 之后，登记它，完成时去掉：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/solution/src/main/java/com/mll/lesson/ToolRunner.java" region="start"
+```
+
+替换 `close`：
+
+```java file="../../../../lessons/stage-9/9-10-thread-pools-async/solution/src/main/java/com/mll/lesson/ToolRunner.java" region="close"
+```
+
+- 前半段就是「原理」里的三步：不接新的，等一段时间，等不到就中断。
+- `close` 自己等的时候被中断，说明外面催得更急，不再等，直接往下走，并把中断标志补回去。
+- 最后一段容易漏。`shutdownNow` 之后，排队的任务再也不会执行，它们的 `result` 没有人去 `complete`，等在 `runAll` 里的线程就会一直等到超时。把还登记着的都用 `CANCELLED` 结束掉。
+- 不理会中断的工具，Java 没有办法停掉，它的线程会留到自己做完。写工具时，等待要用会响应中断的方法，网络请求要设超时。
+
+判题 10 条全部满足后，在仓库根目录看看效果：
+
+```bash
 pnpm lesson demo 9.10 --mine
 ```
 
+```text title="运行输出（节选）"
+③ 一次来 9 个，3 个执行、4 个排队，剩下的放不下
+   …
+   c7 OK：找到 3 条和「第 7 天」有关的笔记
+   c8 REJECTED：工具太忙，稍后再试
+   c9 REJECTED：工具太忙，稍后再试
+   用了约 600 毫秒
+④ 用户点了停止
+   runAll 抛出 InterruptedException
+⑤ 服务关闭时还有一个工具在执行，宽限 300 毫秒
+   c1 OK：找到 3 条和「买菜」有关的笔记
+   关闭之后，还有 0 个工具线程
+```
+
+第 ③ 段特意新建了一个 `ToolRunner`。前 3 个调用各新建一个线程，直接执行，后 4 个排队，所以被拒绝的总是 c8 和 c9。用已经跑过几批的那个，3 个线程都闲着，9 个一律先进 4 格的队列，被拒绝的就可能是别的几个，而且更多。
+
+## 常见错误
+
+<Callout type="warning" title="最大线程数设得很大，同时执行的还是只有一个">
+  核心数写了 1，以为忙起来会加到最大数。到了核心数之后先排队，队列满了才加线程；队列很长或者没有上限时，永远加不上去。把核心数和最大数写成一样，或者缩短队列。
+</Callout>
+
+<Callout type="warning" title="一个工具出错，整批结果都没了">
+  异常一路传到 `allOf(…).join()`，已经做好的结果也拿不到。让每个任务自己接住异常，变成一个普通的结果，或者给每个 future 加上 `handle`。
+</Callout>
+
+<Callout type="warning" title="调用已经超时，后面的调用却一直在排队">
+  `orTimeout`、`completeOnTimeout` 和 `CompletableFuture.cancel` 都只是不等了，工具还占着线程。留着 `submit` 返回的 `Future`，超时后调用它的 `cancel(true)`，工具自己也要响应中断。
+</Callout>
+
+<Callout type="warning" title="点了停止，runAll 没有反应">
+  用 `join()` 等结果，它不理会中断。换成 `get()`，接住 `InterruptedException`，取消没做完的，再往外抛。
+</Callout>
+
+<Callout type="warning" title="发一次版，正在执行的工具全被打断">
+  关闭时直接调用了 `shutdownNow()`。先 `shutdown()`，再 `awaitTermination` 等一段时间，等不到才中断。反过来只写 `shutdown()` 也不行，它不等人，进程马上接着往下关数据库连接。
+</Callout>
+
+<Callout type="warning" title="线程都在 WAITING，队列里有任务却没人执行">
+  任务里等着同一个线程池的另一个任务，线程全在等，没有线程来做被等的那个。`java examples/Starved.java` 可以复现。里外两层用两个线程池。
+</Callout>
+
+## 自测题
+
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
+
+<Quiz
+  type="single"
+  question="`new ThreadPoolExecutor(3, 10, 60, SECONDS, new ArrayBlockingQueue<>(100))`，同时来了 50 个要执行很久的任务，这时有几个线程？"
+  options={['10 个，任务多于核心数就会加到最大数', '50 个', '3 个', '13 个']}
+  answer={3}
+  explanation="前 3 个任务各开一个线程，剩下 47 个进队列，队列能放 100 个，没有满，就不会再加线程。第 104 个任务来时才会开第 4 个线程。选 10 个是把顺序记成了先加线程再排队。"
+/>
+
+<Quiz
+  type="single"
+  question="线上服务用 `Executors.newFixedThreadPool(20)` 调用一个下游接口。某天下游从 100 毫秒变慢到 10 秒，最可能先出现什么？"
+  options={['线程数暴涨，创建线程失败', '请求越排越久，内存一直涨', '开始抛 RejectedExecutionException', '没有影响，固定大小的线程池能扛住']}
+  answer={2}
+  explanation="线程固定 20 个，不会涨；队列没有上限，所以也不会拒绝，任务和它们带着的数据全堆在内存里。它是「固定线程数」，不是「固定容量」。"
+/>
+
+<Quiz
+  type="single"
+  question="`pool.submit(() -> { saveNote(note); });` 里的 `saveNote` 抛了异常，日志里会看到什么？"
+  options={['什么都看不到', '线程名和完整的堆栈', '`ExecutionException`', '进程直接退出']}
+  answer={1}
+  explanation="submit 把异常存进返回的 Future，这里没有接住 Future，也没有人 get，异常就没了。ExecutionException 要调用 get() 才会抛。换成 execute，或者在任务里自己 catch 并记日志。"
+/>
+
+<Quiz
+  type="single"
+  question="`CompletableFuture.supplyAsync(this::callModel).orTimeout(2, SECONDS)`，模型要 30 秒才返回。2 秒后，执行 `callModel` 的那个线程在做什么？"
+  options={['已经被中断，回到线程池', '已经销毁，线程池补了一个新的', '换去执行别的任务，结果回来再继续', '还在等模型返回']}
+  answer={4}
+  explanation="orTimeout 只让等结果的人拿到 TimeoutException，不知道、也不会去中断干活的线程。而且没写线程池，占着的是公共线程池的线程，会影响全应用的并行流。"
+/>
+
+<Quiz
+  type="multi"
+  question="`a`、`b`、`c` 是三个已经提交的 CompletableFuture，`a` 很快失败。关于 `CompletableFuture.allOf(a, b, c).join()`，哪些说法是对的？"
+  options={['等 b、c 也结束了才抛异常', '抛出的是 CompletionException，原因是 a 的异常', 'a 失败后，b 和 c 会自动取消', '成功时返回三个结果组成的列表']}
+  answer={[1, 2]}
+  explanation="allOf 等全部结束，不像 Promise.all 遇到失败立刻返回。它不会取消别的任务，成功时的结果是 Void，要自己逐个 join 取值。"
+/>
+
+<Quiz
+  type="single"
+  question="`user.thenApply(u -> loadQuota(u))`，`loadQuota` 返回 `CompletableFuture<Integer>`。得到的类型是什么，应该怎么改？"
+  options={['`CompletableFuture<Integer>`，不用改', '`CompletableFuture<CompletableFuture<Integer>>`，改用 thenCompose', '`CompletableFuture<CompletableFuture<Integer>>`，改用 thenCombine', '编译不过，thenApply 不能返回 future']}
+  answer={2}
+  explanation="thenApply 把返回值原样装进去，不会像 JavaScript 的 then 那样自动展开。thenCompose 才会接上里面的那个 future。thenCombine 是把两个互不依赖的 future 合起来。"
+/>
+
+<Quiz
+  type="single"
+  question="每晚一次的清理用 `scheduleAtFixedRate` 安排。运行两周后发现已经十天没清理了，日志里没有错误。最可能的原因是什么？"
+  options={['任务执行得太久，后面的都被跳过', 'scheduleAtFixedRate 只执行固定次数', '某一次抛出了异常，之后就不再安排', '线程空闲太久，被线程池回收了']}
+  answer={3}
+  explanation="周期任务抛出异常后不再执行，异常存在返回的 ScheduledFuture 里，没有人看就没有任何输出。任务最外层自己 try / catch。执行得太久只会让下一次推迟，不会永远停掉。"
+/>
+
+<Quiz
+  type="single"
+  question="关闭服务时执行 `pool.shutdown(); dataSource.close();`，偶尔有任务报「连接池已关闭」。为什么？"
+  options={['shutdown 会中断任务，任务的连接被打断', '应该先关数据库，再关线程池', 'shutdown 之后线程池还在接新任务', 'shutdown 不等任务做完就返回了']}
+  answer={4}
+  explanation="shutdown 只是不再接新任务，马上返回，在途的任务还要用数据库。中间要加 awaitTermination。选第一个是把它和 shutdownNow 混了。"
+/>
+
+## 练习
+
+在 `workspace/9.10` 的 `ToolRunner.java` 里按「动手写」完成并行执行。判题会检查 10 条要求，只看行为，不要求用哪个类。下面的命令都在仓库根目录执行：
+
+- runAll 按传入的顺序返回结果，和谁先做完无关
+- 同时执行的工具不超过 maxConcurrent 个，有这么多调用时会用满它
+- 两批调用同时来，合计也不超过 maxConcurrent 个，后一批不用等前一批做完
+- 工具在名字以 tool- 开头的线程上执行，不占用公共线程池
+- 工具抛出异常时得到 FAILED 和原因，没有这个工具也是 FAILED，其余照常完成
+- 线程和队列都满了时，放不下的得到 REJECTED，已经接下的照常完成
+- 超过 timeout 的调用得到 TIMED_OUT，排队的时间也算，正在执行的工具被中断，线程空出来给后面的调用
+- runAll 等待时被中断，抛出 InterruptedException，没做完的调用一起取消
+- close 等已经接下的调用做完，它们照常得到结果
+- 超过 grace 还没做完，close 中断它们，runAll 跟着返回 CANCELLED，之后一个线程都不剩
+
+<Command step={1} title="开始练习" command="pnpm lesson start 9.10" />
+
+<Command step={2} title="判题" command="pnpm lesson test 9.10" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 9.10 --mine" />
+
+<Note>代码编译不过时，判题开头会写明是编译没通过、在哪个文件第几行，要求一条都不会检查，先修好它。去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有三个选做题，不判题：
+
+1. 不用 `CompletableFuture`，只用 `submit` 返回的 `Future` 重写 `runAll`：先全部提交，再按截止时间逐个 `get(剩余时间, 单位)`。哪一版更短，哪一版更容易加上「结果一出来就通知页面」？
+2. 把拒绝策略换成 `CallerRunsPolicy`，再运行 `pnpm lesson demo 9.10 --mine` 看第 ③ 段。没有 `REJECTED` 了，那么同时在执行的最多是几个？在 `App.java` 的 `search_notes` 里打印 `Thread.currentThread().getName()` 就看得到。如果 `main` 正亲自执行一个很慢的工具，前面几个的超时还能按时返回吗？
+3. 让 `ToolRunner` 正好接下 `maxConcurrent + queueCapacity` 个，不管线程是不是闲着。提示：接不接由一个计数器决定，提交前加一，`result` 完成时减一，超过就拒绝；线程池的队列放大到不会先满。9.11 的 `Semaphore` 就是现成的计数器。
+
 ## 小结
 
-线程池负责复用执行资源，异步编排负责表达依赖关系。收集方法使用调用方提供的执行器，保留输入顺序并把失败传播给调用方。
+- 提交一个任务：先开线程到核心数，再排队，队列满了才加到最大数，还放不下就拒绝。无界队列让最大数失效。一定接得下的只有队列空着的几格。
+- 任务由外面的请求产生时，线程数和队列都要有上限，拒绝比无限排队好。
+- 计算用核数左右的线程，等待可以更多，上限由下游决定，最后靠压测。
+- `submit` 会把异常藏进 `Future`；周期任务抛一次异常就不再执行。
+- 关闭：`shutdown`，`awaitTermination`，等不到再 `shutdownNow`，并给还在等结果的人一个交代。
+- `thenApply` 变换，`thenCompose` 接着做异步的事，`allOf` 等全部结束，不会因为失败提前返回。
+- 会等待的任务一定写上自己的线程池，不带 `Async` 的后续里不放慢操作。
+- 超时和取消先问一句：干活的线程停了没有。`CompletableFuture` 只管不等，中断要靠 `Future.cancel(true)`。
 
 ## 延伸阅读
 
-- [Java 21 Executors API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/Executors.html)
-- [Java 21 CompletableFuture API](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html)
+<ReadingList
+  links={[
+    { title: 'Java 21 API：ThreadPoolExecutor（核心数、队列、拒绝策略的正式说明）', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html' },
+    { title: 'Java 21 API：ExecutorService（关闭的写法）', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ExecutorService.html' },
+    { title: 'Java 21 API：CompletableFuture', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html' },
+    { title: 'Java 21 API：ScheduledExecutorService', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ScheduledExecutorService.html' },
+    { title: 'Java 21 API：ForkJoinPool', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/ForkJoinPool.html' },
+    { title: 'Java 教程：Thread Pools（为什么用线程池）', href: 'https://docs.oracle.com/javase/tutorial/essential/concurrency/pools.html' },
+  ]}
+/>

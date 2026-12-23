@@ -56,6 +56,13 @@ export async function projectWorkbenchMatrix({
   const readRun = async (api, run) => (await api.get(`/runs/${run.id}`)).run;
   const readEvents = async (api, run) => (await api.get(`/runs/${run.id}/events`)).events;
   const listProjects = (api, workspaceId) => api.get(`${projectPath}?workspaceId=${workspaceId}`);
+  const readProject = async (api, { workspaceId, id }) =>
+    (await api.get(`${projectPath}?workspaceId=${workspaceId}&projectId=${id}`)).project;
+  function summary(project) {
+    const { id, workspaceId, name, draft, activeVersion, revision, createdAt, updatedAt } = project;
+    const active = project.versions.find(({ version }) => version === activeVersion) ?? null;
+    return { id, workspaceId, name, draft, activeVersion, revision, createdAt, updatedAt, active };
+  }
   const operation = async (api, project, action, body, status = 200) =>
     (await api.post(`${projectPath}/${project.id}/${action}`, body, status)).project;
 
@@ -284,7 +291,13 @@ export async function projectWorkbenchMatrix({
         await secondary.post(projectPath, { ...seed, workspaceId: secondaryWorkspace.id }, 201)
       ).project;
       assert.notEqual(another.id, project.id);
-      assert.deepEqual((await listProjects(secondary, secondaryWorkspace.id)).projects, [another]);
+      assert.deepEqual((await listProjects(secondary, secondaryWorkspace.id)).projects, [
+        summary(another),
+      ]);
+      await secondary.get(
+        `${projectPath}?workspaceId=${secondaryWorkspace.id}&projectId=${project.id}`,
+        404,
+      );
       await primary.post('/runs', payload('项目尚未发布'), 409, randomUUID());
       assert.deepEqual((await listProjects(primary, defaultWorkspace.id)).projects, []);
       await secondary.get(`${projectPath}?workspaceId=${teamWorkspace.id}`, 404);
@@ -314,6 +327,31 @@ export async function projectWorkbenchMatrix({
     }))
   )
     return;
+
+  await check('同租户其他成员不能读取或修改项目，也不能用它发起运行', async () => {
+    const member = client(
+      primaryId,
+      stack.token({ sub: '另一名联调账号', tenant_id: primaryId, scope: fullScope }),
+    );
+    const { workspaceId, id: projectId, revision } = project;
+    const own = (await member.get('/workspaces')).workspaces[0];
+    await member.get(`${projectPath}?workspaceId=${workspaceId}`, 404);
+    await member.get(`${projectPath}?workspaceId=${workspaceId}&projectId=${projectId}`, 404);
+    await member.get(`${projectPath}?workspaceId=${own.id}&projectId=${projectId}`, 404);
+    await member.post(projectPath, { workspaceId, name: '冒用工作区', ...config1 }, 404);
+    await operation(member, project, 'draft', { revision, ...config2 }, 404);
+    await operation(member, project, 'publish', { revision }, 404);
+    await operation(member, project, 'rollback', { revision, version: 1 }, 404);
+    await member.post('/runs', payload('冒用会话'), 404, randomUUID());
+    const session = await createSession(member, own.id);
+    await member.post(
+      '/runs',
+      { ...payload('冒用项目'), sessionId: session.id },
+      404,
+      randomUUID(),
+    );
+    assert.deepEqual(await readProject(primary, project), project);
+  });
 
   await check('v1 运行经实时网关传入指令与计算器，创建、列表和详情均回显快照', async () => {
     const input = '项目 v1 核对金额 [[scenario:tool-auto]]';
@@ -378,7 +416,20 @@ export async function projectWorkbenchMatrix({
       const dropped = stack.dropNextRunCreationResponse();
       await primary.post('/runs', unconfirmed.body, 502, unconfirmed.key);
       assert.equal(dropped.status, 201, '实时网关应已创建运行，然后丢弃返回 BFF 的响应');
-      assert.deepEqual((await primary.get(`/runs?sessionId=${session.id}`)).runs, []);
+      // 不带原键，刷新页面只能读列表时，也要等得到这次运行。
+      const [found] = await waitFor('BFF 找回响应丢失的运行', async () => {
+        const { runs } = await primary.get(`/runs?sessionId=${session.id}`);
+        return runs.length > 0 && runs;
+      });
+      assert.equal(found.input, unconfirmed.body.input);
+      assert.deepEqual(found.agentSnapshot, snapshot(2, config2));
+      await waitRun(primary, found, 'completed');
+      const next = await createRun(primary, {
+        sessionId: session.id,
+        input: '找回之后的新提交',
+      });
+      assert.notEqual(next.id, found.id);
+      unconfirmed.runId = found.id;
     }))
   )
     return;
@@ -410,6 +461,7 @@ export async function projectWorkbenchMatrix({
 
     await stack.restartBff();
     const recovered = await createRun(primary, unconfirmed.body, 200, unconfirmed.key);
+    assert.equal(recovered.id, unconfirmed.runId);
     assert.deepEqual(recovered.agentSnapshot, snapshot(2, config2));
     assert.deepEqual(
       (await waitRun(primary, recovered, 'completed')).agentSnapshot,
@@ -492,9 +544,10 @@ export async function projectWorkbenchMatrix({
     await stack.restartBff();
     await stack.restartAgent();
     assert.deepEqual(await listProjects(primary, teamWorkspace.id), {
-      projects: [project],
+      projects: [summary(project)],
       canWrite: true,
     });
+    assert.deepEqual(await readProject(primary, project), project);
     assert.deepEqual((await readRun(primary, first)).agentSnapshot, snapshot(1, config1));
     assert.deepEqual((await readRun(primary, second)).agentSnapshot, snapshot(2, config2));
     await secondary.get(`/runs/${second.id}`, 404);

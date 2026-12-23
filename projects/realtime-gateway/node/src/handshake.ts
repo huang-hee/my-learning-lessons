@@ -1,6 +1,7 @@
-// WebSocket 握手的检查：路径、来源、票据。顺序见规格 3.3，命中即拒绝，不升级为 WebSocket。
+// WebSocket 握手的检查：路径、来源、连接数、票据。顺序见规格 3.3，命中即拒绝，不升级为 WebSocket。
 import type { IncomingMessage } from 'node:http';
 import type { ApiKeys } from './auth.ts';
+import { splitTarget } from './request-target.ts';
 import { TicketStoreUnavailable, type TicketStore } from './tickets.ts';
 
 // region 类型
@@ -13,6 +14,8 @@ export interface HandshakeDeps {
   apiKeys: ApiKeys;
   /** 网关正在退出 */
   closing: () => boolean;
+  /** 连接数到了 MAX_CONNECTIONS */
+  full: () => boolean;
 }
 // endregion 类型
 
@@ -21,8 +24,8 @@ export async function checkHandshake(
   req: IncomingMessage,
   deps: HandshakeDeps,
 ): Promise<HandshakeResult> {
-  const url = new URL(req.url ?? '/', 'http://gateway');
-  if (url.pathname !== '/v1/ws') {
+  const { path, query } = splitTarget(req);
+  if (path !== '/v1/ws') {
     return { ok: false, status: 404, code: 'not_found', message: '接口不存在' };
   }
   // 浏览器发起的握手一定带 Origin；不带的是桌面端、命令行这类非浏览器客户端，由票据把关。
@@ -39,7 +42,10 @@ export async function checkHandshake(
   if (deps.closing()) {
     return { ok: false, status: 503, code: 'service_unavailable', message: '网关正在退出' };
   }
-  const ticket = url.searchParams.get('ticket');
+  if (deps.full()) {
+    return { ok: false, status: 503, code: 'service_unavailable', message: '网关的连接数已满' };
+  }
+  const ticket = query.get('ticket');
   let keyHash: string | null = null;
   if (ticket !== null && ticket !== '') {
     try {

@@ -2,7 +2,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::domain::{Event, Message, Problem, Result, Run, Status, id, now, sha256};
+use crate::domain::{Event, Message, Note, Problem, Result, Run, Status, id, now, sha256};
 
 #[derive(Clone)]
 pub struct Database {
@@ -65,9 +65,13 @@ impl Database {
             (0, 0) => {
                 tx.execute_batch(include_str!("schema.sql"))?;
                 tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-                tx.pragma_update(None, "user_version", 1)?;
+                tx.pragma_update(None, "user_version", 2)?;
             }
-            (APPLICATION_ID, 1) => {}
+            (APPLICATION_ID, 1) => {
+                tx.execute_batch("CREATE INDEX notes_owner ON notes(owner);")?;
+                tx.pragma_update(None, "user_version", 2)?;
+            }
+            (APPLICATION_ID, 2) => {}
             (APPLICATION_ID, other) => return Err(format!("不支持的数据库版本：{other}").into()),
             _ => return Err("DB_PATH 指向其他服务的数据文件".into()),
         }
@@ -92,7 +96,9 @@ impl Database {
     {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let locked = conn.lock().map_err(Problem::internal)?;
+            // 某次操作 panic 会让锁中毒，但它的事务在回退时已经回滚，连接仍然可用。
+            // 不忽略中毒的话，之后所有请求都会失败，直到重启。
+            let locked = conn.lock().unwrap_or_else(PoisonError::into_inner);
             op(&locked.conn)
         })
         .await
@@ -107,7 +113,7 @@ impl Database {
         let conn = self.conn.clone();
         let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
-            let mut locked = conn.lock().map_err(Problem::internal)?;
+            let mut locked = conn.lock().unwrap_or_else(PoisonError::into_inner);
             let tx = locked
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -278,6 +284,46 @@ pub fn messages(conn: &Connection, session_id: &str, owner: &str) -> Result<Vec<
         .collect::<rusqlite::Result<_>>()?)
 }
 
+const NOTE_FIELDS: &str = "id, run_id, title, content, created_at";
+
+pub fn note(conn: &Connection, note_id: &str, owner: &str) -> Result<Note> {
+    conn.query_row(
+        &format!("SELECT {NOTE_FIELDS} FROM notes WHERE id = ?1 AND owner = ?2"),
+        params![note_id, owner],
+        note_row,
+    )
+    .optional()?
+    .ok_or_else(Problem::not_found)
+}
+
+/// 某个调用方的笔记，按写入顺序。rowid 随写入递增（笔记只增不删），
+/// 不按 created_at 排序：同一毫秒写入的几条分不出先后。
+pub fn notes(
+    conn: &Connection,
+    owner: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Note>> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {NOTE_FIELDS} FROM notes
+            WHERE owner = ?1 AND rowid > COALESCE((SELECT rowid FROM notes WHERE id = ?2), 0)
+            ORDER BY rowid LIMIT ?3"
+    ))?;
+    Ok(statement
+        .query_map(params![owner, after, limit as i64], note_row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn note_row(row: &Row<'_>) -> rusqlite::Result<Note> {
+    Ok(Note {
+        id: row.get(0)?,
+        run_id: row.get(1)?,
+        title: row.get(2)?,
+        content: row.get(3)?,
+        created_at: row.get(4)?,
+    })
+}
+
 pub fn history(conn: &Connection, run: &Run) -> Result<Vec<Value>> {
     let mut statement = conn.prepare(
         "SELECT role, content FROM messages
@@ -409,7 +455,7 @@ pub fn record_reply(
 }
 
 pub enum Outcome {
-    Completed(String),
+    Completed { output: String, truncated: bool },
     Failed(Problem),
     Cancelled,
 }
@@ -419,13 +465,13 @@ pub fn finish(tx: &Transaction<'_>, run: Run, outcome: Outcome) -> Result<Run> {
         return Ok(run);
     }
     let (status, output, error, kind, event_data) = match outcome {
-        Outcome::Completed(output) => (
-            Status::Completed,
-            Some(output.clone()),
-            None,
-            "run.completed",
-            json!({"output": output}),
-        ),
+        Outcome::Completed { output, truncated } => {
+            let mut data = json!({"output": output});
+            if truncated {
+                data["truncated"] = json!(true);
+            }
+            (Status::Completed, Some(output), None, "run.completed", data)
+        }
         Outcome::Failed(error) => (
             Status::Failed,
             None,
@@ -644,4 +690,178 @@ pub fn settle_tool(
         finish(tx, run, Outcome::Failed(error))?;
     }
     Ok(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::tools::ToolOutput;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(id("agent-core-rust-test"));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 发起一个任务，走到 save_note 等待确认的那一步。
+    fn waiting_run(tx: &Transaction<'_>) -> Result<Run> {
+        let args = CreateRun {
+            owner: "owner".into(),
+            input: "保存".into(),
+            session_id: None,
+            key: None,
+        };
+        let (run, _) = create_run(tx, args)?;
+        start_run(tx, &run.id)?;
+        let arguments = json!({"title": "标题", "content": "正文"});
+        let raw = arguments.to_string();
+        request_tool(tx, &run.id, "call_1", "save_note", &raw, Some(&arguments))?;
+        await_approval(tx, &run.id, "call_1", "save_note", &arguments)?;
+        get_run(tx, &run.id)
+    }
+
+    fn note_output() -> Result<ToolOutput> {
+        Ok(ToolOutput::Note {
+            title: "标题".into(),
+            content: "正文".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn approved_note_is_saved_with_its_event_and_message() {
+        let dir = TempDir::new();
+        let db = Database::open(&dir.0.join("a.db")).unwrap();
+        db.write(|tx| {
+            let run = waiting_run(tx)?;
+            apply_decision(tx, &run.id, "call_1", "owner", "approve", None)?;
+            let content = settle_tool(tx, &run.id, "call_1", "save_note", note_output())?;
+
+            let saved = notes(tx, "owner", None, 10)?;
+            assert_eq!(saved.len(), 1);
+            assert_eq!((&*saved[0].title, &*saved[0].content), ("标题", "正文"));
+            assert_eq!(content, json!({"note_id": saved[0].id}).to_string());
+            assert_eq!(
+                events_after(tx, &run.id, 0)?.last().unwrap().kind,
+                "tool.completed"
+            );
+            assert_eq!(messages(tx, &run.session_id, "owner")?[1].content, content);
+            assert!(note(tx, &saved[0].id, "other").is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_saves_neither_note_nor_event() {
+        let dir = TempDir::new();
+        let db = Database::open(&dir.0.join("a.db")).unwrap();
+        let run = db
+            .write(|tx| {
+                let run = waiting_run(tx)?;
+                let run = apply_decision(tx, &run.id, "call_1", "owner", "approve", None)?;
+                finish(tx, run, Outcome::Cancelled)
+            })
+            .await
+            .unwrap();
+        let id = run.id.clone();
+        let settled = db
+            .write(move |tx| settle_tool(tx, &id, "call_1", "save_note", note_output()))
+            .await;
+        assert_eq!(settled.unwrap_err().code, "run_inactive");
+        db.read(move |conn| {
+            assert!(notes(conn, "owner", None, 10)?.is_empty());
+            assert_eq!(get_run(conn, &run.id)?.last_seq, run.last_seq);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_only_touches_unfinished_runs() {
+        let dir = TempDir::new();
+        let path = dir.0.join("a.db");
+        let db = Database::open(&path).unwrap();
+        let (done, unfinished) = db
+            .write(|tx| {
+                let done = waiting_run(tx)?;
+                let done = finish(tx, done, Outcome::Cancelled)?;
+                let args = CreateRun {
+                    owner: "owner".into(),
+                    input: "没做完".into(),
+                    session_id: None,
+                    key: None,
+                };
+                Ok((done, create_run(tx, args)?.0))
+            })
+            .await
+            .unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        db.write(recover).await.unwrap();
+        db.read(move |conn| {
+            let same = get_run(conn, &done.id)?;
+            assert_eq!(
+                (same.status, same.last_seq),
+                (Status::Cancelled, done.last_seq)
+            );
+            let failed = get_run(conn, &unfinished.id)?;
+            assert_eq!(failed.status, Status::Failed);
+            assert_eq!(failed.error.unwrap().code, "server_restarted");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_shares_the_lock_with_its_target() {
+        let dir = TempDir::new();
+        let path = dir.0.join("real.db");
+        let link = dir.0.join("link.db");
+        let db = Database::open(&path).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(Database::open(&link).is_err());
+        drop(db);
+        assert!(Database::open(&link).is_ok());
+
+        let dangling = dir.0.join("dangling.db");
+        std::os::unix::fs::symlink(dir.0.join("missing.db"), &dangling).unwrap();
+        assert!(Database::open(&dangling).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_panicking_operation_rolls_back_and_later_ones_still_work() {
+        let dir = TempDir::new();
+        let db = Database::open(&dir.0.join("a.db")).unwrap();
+        let outcome: Result<()> = db
+            .write(|tx| {
+                waiting_run(tx)?;
+                panic!("测试用的崩溃")
+            })
+            .await;
+        assert_eq!(outcome.unwrap_err().code, "internal_error");
+        let count = db
+            .read(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM runs", [], |row| row.get::<_, i64>(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 }

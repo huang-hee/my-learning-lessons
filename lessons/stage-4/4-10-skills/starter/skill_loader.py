@@ -1,79 +1,211 @@
+"""从磁盘读 Skill：列出一个目录里有哪些，加载一份的正文，读取一份资料。"""
+
+# region imports
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
-import yaml
+# endregion imports
 
-NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+SPEC_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")  # 规范允许的名称
+# 三个上限都按字数算，超过就不加载。只给一半的操作说明，比不给更糟
+MAX_HEADER = 20_000
+MAX_BODY = 100_000
+MAX_REFERENCE = 100_000
+MAX_LISTED = 50  # 资料清单最多列几个
+MAX_FIXES = 10  # 头部最多修几行
 
 
-# region skill-card
+# region types
 @dataclass(frozen=True)
 class SkillCard:
+    """第一层：给模型挑选用的。"""
+
     name: str
     description: str
+    folder: Path  # 放在哪里，后面读文件只认它
+    warnings: tuple[str, ...] = ()  # 有小毛病，但还能用
+    extra: Mapping[str, str] = field(default_factory=dict)  # 头部的其他字段，给界面看
 
 
-# endregion skill-card
+@dataclass(frozen=True)
+class Skill:
+    """第二层：选中之后才加载。"""
+
+    name: str
+    instructions: str  # 头部之后的全部正文
+    references: tuple[str, ...]  # references 目录里有哪些文件，只有文件名
+    omitted: int = 0  # 资料太多时，还有几份没有列出来
 
 
-# region read-frontmatter
-def read_frontmatter(stream: TextIO) -> object:
-    """读取 YAML 头部，让 stream 停在正文开始处。"""
-    if stream.readline().rstrip("\n") != "---":
-        raise ValueError("SKILL.md 缺少 YAML 开始分隔线")
-    lines: list[str] = []
-    for line in stream:
-        if line.rstrip("\n") == "---":
-            return yaml.safe_load("".join(lines))
-        lines.append(line)
-    raise ValueError("SKILL.md 缺少 YAML 结束分隔线")
+@dataclass
+class Scan:
+    """扫描一个目录的结果。"""
+
+    cards: list[SkillCard] = field(default_factory=list)
+    problems: dict[str, str] = field(default_factory=dict)  # 目录名 → 为什么不能用
 
 
-# endregion read-frontmatter
+# endregion types
 
 
-def skill_dir(root: Path, name: str) -> Path:
-    """定位 skills 的直属目录。技能目录的别名和外部路径都不接受。"""
-    if len(name) > 64 or not NAME.fullmatch(name):
-        raise ValueError("Skill 名称必须是一个合法的目录名")
-    folder = root.resolve() / name
-    if not folder.is_dir() or folder.resolve() != folder:
-        raise ValueError("找不到这个 Skill 目录")
-    return folder
+# region read-header
+def read_header(stream: TextIO) -> str:
+    """取出两行 --- 之间的头部，让 stream 停在正文开始处。"""
+    if stream.readline(MAX_HEADER).rstrip() != "---":
+        raise ValueError("第一行不是 ---")
+    header = ""
+    while (line := stream.readline(MAX_HEADER)).rstrip() != "---":
+        header += line
+        if not line or len(header) > MAX_HEADER:
+            raise ValueError("头部没有用 --- 结束，或者太长")
+    return header
+
+
+# endregion read-header
+
+
+# region fix-header
+def quote_line(header: str, error: Exception) -> str | None:
+    """只给出错的那一行补引号。那一行不是「字段: 带冒号的文字」时返回 None，表示修不了。"""
+    mark = getattr(error, "problem_mark", None)
+    lines = header.splitlines()
+    if mark is None or mark.line >= len(lines):
+        return None
+    found = re.fullmatch(
+        r"([\w-]+):[ \t]+(?![\"'\[{>|&*!])(.*:(?:[ \t].*)?)", lines[mark.line].rstrip()
+    )
+    if found is None:
+        return None
+    value = found[2].replace("'", "''")
+    lines[mark.line] = f"{found[1]}: '{value}'"
+    return "\n".join(lines)
+
+
+def check_keys(header: str, fields: object) -> None:
+    """修过的头部要对一遍：原来一行一行能看到的字段，解析之后一个不能少，也不能多。"""
+    rows = (re.match(r"([\"']?)([^\s#\"':][^\"':]*?)\1\s*:(?!\S)", x) for x in header.splitlines())
+    seen = {row[2] for row in rows if row}
+    parsed = {str(key) for key in fields} if isinstance(fields, dict) else set()
+    if seen != parsed:
+        raise ValueError(f"补上引号之后，这些字段对不上：{'、'.join(sorted(seen ^ parsed))[:200]}")
+
+
+# endregion fix-header
+
+
+# region name-problem
+def name_problem(name: object) -> str | None:
+    """默认模式下名称的底线。它要当编号用，会出现在工具定义、标签和 /名称 里。"""
+    if name is None:
+        return "没有 name"
+    if not isinstance(name, str) or not name.strip():
+        return "name 要是一段文字，全是数字时加上引号"
+    if not name.isprintable() or any(part in name for part in ("/", "\\", "..")):
+        return "name 里不能有换行等看不见的字符，也不能有斜杠和两个连着的点"
+    return None
+
+
+# endregion name-problem
 
 
 # region safe-file
-def local_file(base: Path, relative: Path) -> Path:
-    """解析符号链接后检查文件仍在指定目录内。"""
+def local_file(base: Path, relative: str) -> Path:
+    """先解析符号链接，再检查真实位置还在不在 base 里。"""
     try:
         path = (base / relative).resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        raise ValueError("无法定位要读取的文件") from error
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ValueError(f"找不到文件 {relative[:80]!r}") from error
     if not path.is_relative_to(base) or not path.is_file():
-        raise ValueError("文件不在允许的目录内或不存在")
+        raise ValueError(f"{relative[:80]!r} 不在允许的目录里")
     return path
+
+
+def read_limited(stream: TextIO, limit: int) -> str:
+    """最多读 limit 个字。超过就拒绝，不截断。"""
+    try:
+        text = stream.read(limit + 1)
+    except UnicodeDecodeError:
+        raise ValueError("文件不是 UTF-8 编码") from None
+    if len(text) > limit:
+        raise ValueError(f"超过 {limit} 个字，请拆小")
+    return text
 
 
 # endregion safe-file
 
 
-def read_card(stream: TextIO, folder_name: str) -> SkillCard:
-    """从 YAML 头部取得候选项。"""
-    raise ValueError("还未读取候选描述")
+# region open-skill
+def open_skill(folder: Path) -> TextIO:
+    """打开一份 SKILL.md。utf-8-sig 会去掉 Windows 记事本加在开头的标记。"""
+    if folder.resolve() != folder:
+        raise ValueError("这个目录是指向别处的链接")
+    return local_file(folder, "SKILL.md").open(encoding="utf-8-sig")
 
 
-def discover(root: Path) -> list[SkillCard]:
-    """列出这次运行能选的 Skill。"""
-    return []
+def reference_dir(folder: Path) -> Path | None:
+    """references 目录。没有，或者它其实是指向别处的链接，都当作没有。"""
+    path = folder / "references"
+    return path if path.is_dir() and path.resolve() == path else None
 
 
-def activate(root: Path, name: str) -> str | None:
-    """只取选中项的操作说明。"""
-    return None
+def other_fields(fields: Mapping[object, object]) -> dict[str, str]:
+    """name、description 以外的字段，给界面看。列表这类复杂的值只留一句提示。"""
+    metadata = fields.get("metadata")
+    nested = metadata.items() if isinstance(metadata, dict) else ()
+    pairs = [*fields.items(), *((f"metadata.{key}", value) for key, value in nested)]
+    return {
+        str(key)[:100]: str(value)[:500] if isinstance(value, str | int | float) else "（不是文字）"
+        for key, value in pairs
+        if key not in ("name", "description", "metadata")
+    }
 
 
-def read_reference(root: Path, name: str, filename: str) -> str:
-    """读取选中项 references 目录中的一份 Markdown 文件。"""
-    raise ValueError("还未开放参考资料")
+# endregion open-skill
+
+
+# region parse-header
+def parse_header(header: str, strict: bool) -> tuple[object, list[str]]:
+    """返回字段和警告。默认模式下，哪一行出错就给哪一行补引号，再试一次。"""
+    raise ValueError("还没有写 parse_header")
+
+
+# endregion parse-header
+
+
+# region read-card
+def read_card(stream: TextIO, folder: Path, *, strict: bool = False) -> SkillCard:
+    """从头部取出名称和描述。不能用时抛 ValueError，小毛病记成警告。"""
+    raise ValueError("还没有写 read_card")
+
+
+# endregion read-card
+
+
+# region discover
+def discover(root: Path, *, strict: bool = False) -> Scan:
+    """列出一个目录里的 Skill，只读头部。不能用的记下原因，不影响别的。"""
+    return Scan()
+
+
+# endregion discover
+
+
+# region load-skill
+def load_skill(card: SkillCard) -> Skill:
+    """加载选中的一份：完整正文，加上资料的文件名。用不了时抛 ValueError。"""
+    raise ValueError("还没有写 load_skill")
+
+
+# endregion load-skill
+
+
+# region read-reference
+def read_reference(card: SkillCard, filename: str) -> str:
+    """读取 references 目录里的一份 Markdown。不在里面的抛 ValueError。"""
+    raise ValueError("还没有写 read_reference")
+
+
+# endregion read-reference

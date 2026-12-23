@@ -3,12 +3,24 @@ import {
   KNOWLEDGE_NOTE_SCENARIO,
   parseKnowledgeNoteArguments,
 } from './knowledge-note.ts';
+import { parseScenarioParameters } from './parameterized.ts';
 import { scenarios, type Scenario, type ScenarioContext, type ToolResult } from './scenarios.ts';
+import { checkStructuredOutput } from './structured-output.ts';
 import {
   TASK_TICKET_MARKER,
   TASK_TICKET_SCENARIO,
   parseTaskTicketArguments,
 } from './task-ticket.ts';
+import {
+  checkToolNames,
+  checkToolResults,
+  isRecord,
+  outputLimitOf,
+  RequestError,
+  toMessage,
+  toolNamesOf,
+  type Message,
+} from './validate.ts';
 
 const SCENARIO_MARKER = /\[\[scenario:([a-z0-9-]+)\]\]/;
 
@@ -18,25 +30,14 @@ export interface ParsedRequest {
   model: string;
   stream: boolean;
   includeUsage: boolean;
+  /** 这次能不能返回工具调用：请求里定义了工具，并且没有用 tool_choice: "none" 关掉。 */
+  canCallTools: boolean;
+  /** 输出长度上限；没传时为 undefined。 */
+  outputLimit: number | undefined;
   /** 所有消息文字的字符数，用来生成可重复的用量数字。 */
   promptCharacters: number;
   /** 最后一条 user 消息的文字，测试用它找到自己发起的请求。 */
   lastUserText: string;
-}
-
-export class RequestError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-  }
-}
-
-interface Message {
-  role: string;
-  content: unknown;
-  toolCallId: string | undefined;
 }
 
 /**
@@ -50,6 +51,51 @@ export function parseChatRequest(body: unknown): ParsedRequest {
   }
 
   const messages = body.messages.map(toMessage);
+  const defined = toolNamesOf(body.tools);
+  const outputLimit = outputLimitOf(body);
+  checkToolResults(messages);
+  checkToolNames(messages, defined, (index) => issuedTools(messages.slice(0, index)));
+
+  const { scenario, context, lastUserText } = planStep(messages);
+  const structuredOutput = context.parameters?.structuredOutput;
+  if (structuredOutput !== undefined) checkStructuredOutput(structuredOutput, body.response_format);
+
+  const streamOptions = isRecord(body.stream_options) ? body.stream_options : {};
+  return {
+    scenario,
+    context,
+    model: typeof body.model === 'string' && body.model !== '' ? body.model : 'mock',
+    stream: body.stream === true,
+    includeUsage: streamOptions.include_usage === true,
+    canCallTools: defined.size > 0 && body.tool_choice !== 'none',
+    outputLimit,
+    promptCharacters: messages.reduce((sum, message) => sum + textOf(message.content).length, 0),
+    lastUserText,
+  };
+}
+
+/** 模型在这些消息之后发出的工具调用；历史里的场景认不出来时当作没有。 */
+function issuedTools(messages: readonly Message[]): { names: string[]; nameless: boolean } {
+  try {
+    const { scenario, context } = planStep(messages);
+    const reply = scenario.reply(context);
+    const calls = reply.type === 'tool_calls' ? reply.calls : [];
+    return {
+      names: calls.flatMap(({ name }) => name ?? []),
+      nameless: scenario.acceptsMissingToolName === true,
+    };
+  } catch (error) {
+    if (error instanceof RequestError) return { names: [], nameless: false };
+    throw error;
+  }
+}
+
+/** 由已有的消息定出接下来这一步用哪个场景、走到第几步。 */
+function planStep(messages: readonly Message[]): {
+  scenario: Scenario;
+  context: ScenarioContext;
+  lastUserText: string;
+} {
   const lastUserIndex = messages.findLastIndex((message) => message.role === 'user');
   if (lastUserIndex === -1) throw new RequestError('invalid_request', 'messages 里没有 user 消息');
 
@@ -78,6 +124,11 @@ export function parseChatRequest(body: unknown): ParsedRequest {
     throw new RequestError('unknown_scenario', `未知的场景：${scenarioName}`);
   }
 
+  const parameters = parseScenarioParameters(scenarioName, lastUserText);
+  if (parameters === undefined) {
+    throw new RequestError('invalid_request', `场景 ${scenarioName} 的参数不合法`);
+  }
+
   // 一次返回多个工具调用时只有一条 assistant 消息，所以按 assistant 消息数计步
   const afterUser = messages.slice(lastUserIndex + 1);
   const step = afterUser.filter((message) => message.role === 'assistant').length + 1;
@@ -87,26 +138,10 @@ export function parseChatRequest(body: unknown): ParsedRequest {
     .filter((message) => message.role === 'tool')
     .map(toToolResult);
 
-  const streamOptions = isRecord(body.stream_options) ? body.stream_options : {};
   return {
     scenario,
-    context: { step, toolResults, knowledgeNoteArguments, taskTicketArguments },
-    model: typeof body.model === 'string' && body.model !== '' ? body.model : 'mock',
-    stream: body.stream === true,
-    includeUsage: streamOptions.include_usage === true,
-    promptCharacters: messages.reduce((sum, message) => sum + textOf(message.content).length, 0),
+    context: { step, toolResults, knowledgeNoteArguments, taskTicketArguments, parameters },
     lastUserText,
-  };
-}
-
-function toMessage(value: unknown): Message {
-  if (!isRecord(value) || typeof value.role !== 'string') {
-    throw new RequestError('invalid_request', 'messages 的每一项都要有 role');
-  }
-  return {
-    role: value.role,
-    content: value.content,
-    toolCallId: typeof value.tool_call_id === 'string' ? value.tool_call_id : undefined,
   };
 }
 
@@ -134,8 +169,4 @@ function textOf(content: unknown): string {
   return content
     .map((part) => (isRecord(part) && typeof part.text === 'string' ? part.text : ''))
     .join('');
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

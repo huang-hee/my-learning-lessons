@@ -3,11 +3,14 @@ import { ApiError, createApi } from './api';
 import type { ApprovalDecision, KnowledgePlanRequest, Run, Session, Workspace } from './api';
 import { WorkbenchConnection } from './connection';
 import type { ConnectionStatus } from './connection';
-import { projectRun, withTravelScenario } from './timeline';
+import { isTerminalEvent, projectRun, withTravelScenario } from './timeline';
 import type { RunEvent } from './timeline';
 
 export const travelTitle = '上海差旅费用核对';
 export const travelInput = '请核对上海差旅住宿费，并保存核对笔记。';
+
+// 会话里的运行通知会成批到达，合并成一次列表请求。
+const RUNS_REFRESH_DELAY_MS = 100;
 
 type Failure = { error: unknown; retry: () => void; retryAt: number };
 type RunsStatus = { status: 'loading' | 'loaded' } | { status: 'failed'; failure: Failure };
@@ -40,6 +43,13 @@ function recoverableFailure(error: unknown, retry: () => void): Failure {
   return { error, retry, retryAt: Date.now() + seconds * 1000 };
 }
 
+/** 上一次提交的响应丢失后，服务端会在下一次提交时找回那次运行。 */
+export function recoveredRunId(error: unknown): string | undefined {
+  if (!(error instanceof ApiError) || error.details?.reason !== 'run_recovered') return;
+  const { runId } = error.details;
+  return typeof runId === 'string' ? runId : undefined;
+}
+
 export type WorkbenchScope = {
   tenantId: string;
   tenantName: string;
@@ -64,6 +74,9 @@ export function useWorkbench(
   );
   const [runs, setRuns] = useState<Run[]>([]);
   const [eventsByRun, setEventsByRun] = useState<Record<string, RunEvent[]>>({});
+  const [historyErrors, setHistoryErrors] = useState<
+    Partial<Record<string, { message: string; retrying: boolean }>>
+  >({});
   const [sessionId, setSessionId] = useState('');
   const [runId, setRunId] = useState('');
   const [page, setPage] = useState<Page>('list');
@@ -79,10 +92,18 @@ export function useWorkbench(
   const mutation = useRef<AbortController | null>(null);
   const sessionKeys = useRef(new Map<string, { title: string; idempotencyKey: string }>());
   const keys = useRef(new Map<string, string>());
+  const knownRuns = useRef(new Set<string>());
+  const receivedSeq = useRef(new Map<string, number>());
+  const announceRun = useRef<((sessionId: string, runId: string) => void) | null>(null);
   useEffect(() => () => mutation.current?.abort(), []);
 
   const report = useCallback((error: unknown, retry: () => void) => {
     setFailure(recoverableFailure(error, retry));
+  }, []);
+
+  const addRuns = useCallback((incoming: Run[]) => {
+    for (const { id } of incoming) knownRuns.current.add(id);
+    setRuns((current) => mergeRuns(current, incoming));
   }, []);
 
   useEffect(() => {
@@ -133,27 +154,63 @@ export function useWorkbench(
   useEffect(() => {
     if (!sessionId) return;
     const controller = new AbortController();
+    const announced = new Set<string>();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let loading = false;
+    let loaded = false;
     async function load() {
-      setRunsStatus({ status: 'loading' });
+      clearTimeout(timer);
+      timer = undefined;
+      loading = true;
+      // 这次响应包含此前通知过的运行。
+      announced.clear();
+      // 刷新列表时不回到加载状态，正在填写的内容会保留。
+      if (!loaded) setRunsStatus({ status: 'loading' });
       try {
         const list = await api.listRuns(sessionId, controller.signal);
         if (controller.signal.aborted) return;
-        setRuns((previous) => mergeRuns(previous, list));
+        addRuns(list);
+        loaded = true;
         setRunsStatus({ status: 'loaded' });
       } catch (error) {
         if (controller.signal.aborted) return;
-        setRunsStatus({ status: 'failed', failure: recoverableFailure(error, () => void load()) });
+        if (loaded) report(error, () => void load());
+        else {
+          setRunsStatus({
+            status: 'failed',
+            failure: recoverableFailure(error, () => void load()),
+          });
+        }
+      } finally {
+        loading = false;
       }
+      refreshLater();
     }
+    // 订阅会从头重放会话里的全部运行，列表里已有的不再请求。
+    function refreshLater() {
+      if (!loaded || loading || timer !== undefined || controller.signal.aborted) return;
+      if ([...announced].every((id) => knownRuns.current.has(id))) return;
+      timer = setTimeout(() => void load(), RUNS_REFRESH_DELAY_MS);
+    }
+    announceRun.current = (session, id) => {
+      if (session !== sessionId || knownRuns.current.has(id)) return;
+      announced.add(id);
+      refreshLater();
+    };
     void load();
-    return () => controller.abort();
-  }, [api, sessionId]);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+      announceRun.current = null;
+    };
+  }, [addRuns, api, report, sessionId]);
 
   useEffect(() => {
     const controller = new AbortController();
     const client = new WorkbenchConnection(api, {
       onRunEvents(id, batch) {
         if (controller.signal.aborted) return;
+        receivedSeq.current.set(id, batch.at(-1)!.seq);
         setEventsByRun((current) => {
           const events = new Map((current[id] ?? []).map((event) => [event.seq, event]));
           for (const event of batch) events.set(event.seq, event);
@@ -161,20 +218,23 @@ export function useWorkbench(
         });
       },
       onRunCreated(session, id) {
-        async function load() {
-          try {
-            const run = await api.getRun(id, controller.signal);
-            if (!controller.signal.aborted && run.sessionId === session) {
-              setRuns((current) => mergeRuns(current, [run]));
-            }
-          } catch (error) {
-            if (!controller.signal.aborted) report(error, () => void load());
-          }
-        }
-        void load();
+        if (!controller.signal.aborted) announceRun.current?.(session, id);
+      },
+      onTopicError(topic, message, retrying) {
+        if (controller.signal.aborted || !topic.startsWith('run:')) return;
+        const id = topic.slice('run:'.length);
+        setHistoryErrors((current) => ({ ...current, [id]: { message, retrying } }));
+      },
+      onTopicReady(topic) {
+        if (controller.signal.aborted) return;
+        const id = topic.slice('run:'.length);
+        setHistoryErrors((current) => (current[id] ? { ...current, [id]: undefined } : current));
       },
       onStatus(status, detail) {
         if (!controller.signal.aborted) setConnection({ status, detail });
+      },
+      onUnauthorized(error) {
+        if (!controller.signal.aborted) report(error, () => client.reconnect());
       },
     });
     clientRef.current = client;
@@ -206,10 +266,15 @@ export function useWorkbench(
     .filter((item) => ['queued', 'running', 'waiting_approval'].includes(item.status))
     .slice(-30)
     .map(({ id }) => id);
-  const watchedIds = [...new Set(run ? [...activeRunIds, run.id] : activeRunIds)].join(',');
+  // 已经收到终态的运行不会再有新事件，切回来时不重新读取。
+  const lastEvent = run && eventsByRun[run.id]?.at(-1);
+  const selectedIds = run && !(lastEvent && isTerminalEvent(lastEvent)) ? [run.id] : [];
+  const watchedIds = [...new Set([...activeRunIds, ...selectedIds])].join(',');
 
   useEffect(() => {
-    const topics = watchedIds ? watchedIds.split(',').map((id) => ({ id })) : [];
+    const topics = watchedIds
+      ? watchedIds.split(',').map((id) => ({ id, lastSeq: receivedSeq.current.get(id) }))
+      : [];
     clientRef.current?.watch(sessionId || null, topics);
   }, [api, sessionId, watchedIds]);
 
@@ -270,7 +335,7 @@ export function useWorkbench(
       const created = await api.createRun(id, input, idempotencyKey, signal, projectId);
       signal.throwIfAborted();
       keys.current.delete(key);
-      setRuns((current) => mergeRuns(current, [created]));
+      addRuns([created]);
       setRunId(created.id);
       setPage('run');
     } catch (error) {
@@ -336,6 +401,7 @@ export function useWorkbench(
     sessionsLoading,
     runsStatus: runsStatus.status,
     events: run ? (eventsByRun[run.id] ?? []) : [],
+    historyError: run && historyErrors[run.id],
     clearFailure: () => setFailure(null),
     reconnect: () => clientRef.current?.reconnect(),
     retry,
@@ -349,6 +415,17 @@ export function useWorkbench(
       setRunId(id);
       setFailure(null);
       setPage('run');
+    },
+    openRecoveredRun() {
+      const id = recoveredRunId(failure?.error);
+      if (!id) return;
+      void perform(async (signal) => {
+        const recovered = await api.getRun(id, signal);
+        signal.throwIfAborted();
+        addRuns([recovered]);
+        selectSession(recovered.sessionId);
+        setRunId(recovered.id);
+      });
     },
     createSession: (title: string) =>
       void perform(async (signal) => {
@@ -378,7 +455,7 @@ export function useWorkbench(
         void perform(async (signal) => {
           const updated = await api.decideApproval(run.id, callId, decision, signal);
           signal.throwIfAborted();
-          setRuns((current) => mergeRuns(current, [updated]));
+          addRuns([updated]);
         });
     },
     cancel() {
@@ -386,7 +463,7 @@ export function useWorkbench(
         void perform(async (signal) => {
           const updated = await api.cancelRun(run.id, signal);
           signal.throwIfAborted();
-          setRuns((current) => mergeRuns(current, [updated]));
+          addRuns([updated]);
         });
     },
   };

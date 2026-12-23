@@ -1,0 +1,267 @@
+{
+  "cases": [
+    {
+      "mistake": "坏字节只报找不到制度",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let key = std::str::from_utf8(bytes).map_err(|_| PolicyError::InvalidUtf8)?;\n",
+          "replace": "    let key = String::from_utf8_lossy(bytes);\n"
+        }
+      ],
+      "fails": [
+        "超过 64 字节先返回长度错误，没超过的坏 UTF-8 返回编码错误，合法中文照常参与匹配",
+        "Node 能区分无效参数、编码错误、超长和未知制度，出错后还能继续调用"
+      ]
+    },
+    {
+      "mistake": "返回的文字是一串乱码，有时又是对的",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "Some(Some(label)) => label.into_raw(),",
+          "replace": "Some(Some(label)) => label.as_ptr().cast_mut(),"
+        }
+      ],
+      "fails": [
+        "policy_label_new 每次交出一份独立的文字，policy_label_free 收回后不剩内存，查不到时返回空指针"
+      ]
+    },
+    {
+      "mistake": "文字都交还了，内存还是越涨越高",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "drop(unsafe { CString::from_raw(label) });",
+          "replace": "drop(unsafe { std::ffi::CStr::from_ptr(label) }.to_owned());"
+        }
+      ],
+      "fails": [
+        "policy_label_new 每次交出一份独立的文字，policy_label_free 收回后不剩内存，查不到时返回空指针"
+      ]
+    },
+    {
+      "mistake": "关闭过的句柄，过一会儿让整个进程崩溃",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "        // SAFETY: Box 活着的理由同上，本次回调里只有这一个引用。\n        let policy = unsafe { &mut *policy_data(env, info)? };\n        // 只放掉里面的文字。外面的 Box 仍留给终结器，避免释放两次。\n        policy.label = None;\n",
+          "replace": "        // SAFETY: 句柄来自 open_policy。\n        drop(unsafe { Box::from_raw(policy_data(env, info)?) });\n"
+        }
+      ],
+      "fails": [
+        "openPolicy 的句柄能反复读文字，关闭后报 ERR_POLICY_CLOSED，遇到坏记录或别的模块的句柄只抛异常，关闭和垃圾回收合起来恰好释放一次"
+      ]
+    },
+    {
+      "mistake": "查到一条坏记录，整个 Node 服务就退出了",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "    let error = match catch(body) {\n        Some(Ok(value)) => return value,\n        Some(Err(error)) => error,\n        None => AddonError::Panic,\n    };\n",
+          "replace": "    let error = match body() {\n        Ok(value) => return value,\n        Err(error) => error,\n    };\n"
+        },
+        {
+          "file": "src/node.rs",
+          "find": "use crate::{MAX_KEY_BYTES, PolicyError, catch, lookup_raw};",
+          "replace": "use crate::{MAX_KEY_BYTES, PolicyError, lookup_raw};"
+        }
+      ],
+      "fails": ["查询时发生 panic，C 接口返回空指针，Node 收到 ERR_POLICY_NATIVE，进程都不退出"]
+    },
+    {
+      "mistake": "共享内存的视图也被放进了查询",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "    if kind != UINT8_ARRAY || !ordinary_buffer {",
+          "replace": "    if kind != UINT8_ARRAY {"
+        }
+      ],
+      "fails": ["Node 能区分无效参数、编码错误、超长和未知制度，出错后还能继续调用"]
+    },
+    {
+      "shortcut": "不比对库名，只看文档名和版本",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": ".find(|policy| policy.key == key)",
+          "replace": ".find(|policy| policy.key.split('/').nth(1) == key.split('/').nth(1))"
+        }
+      ],
+      "fails": [
+        "用库名、文档名和版本查到上限，同名文档在财务库里返回财务库的，未知或不完整的键返回找不到制度"
+      ]
+    },
+    {
+      "shortcut": "不检查空指针和长度，拿到就借用",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    if length > MAX_KEY_BYTES {\n        return Err(PolicyError::TooLong);\n    }\n    if length == 0 {\n        return lookup_limit(&[]);\n    }\n    if data.is_null() {\n        return Err(PolicyError::MissingBytes);\n    }\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["原始字节入口处理空输入、空指针和超长输入，并且只借用给定长度的字节"]
+    },
+    {
+      "shortcut": "C 接口返回静态文字，每次都是同一个地址",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "Some(Some(label)) => label.into_raw(),",
+          "replace": "Some(Some(label)) if label.as_bytes().contains(&b'6') => c\"每晚 650 元\".as_ptr().cast_mut(),\n        Some(Some(_)) => c\"每晚 900 元\".as_ptr().cast_mut(),"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "    if !label.is_null() {\n        // SAFETY: 调用方保证它来自 into_raw，还没有交回过。\n        drop(unsafe { CString::from_raw(label) });\n    }\n",
+          "replace": "    let _ = label;\n"
+        }
+      ],
+      "fails": [
+        "policy_label_new 每次交出一份独立的文字，policy_label_free 收回后不剩内存，查不到时返回空指针"
+      ]
+    },
+    {
+      "shortcut": "用 Box 收回 CString 交出的内存",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "drop(unsafe { CString::from_raw(label) });",
+          "replace": "drop(unsafe { Box::from_raw(label) });"
+        }
+      ],
+      "fails": [
+        "policy_label_new 每次交出一份独立的文字，policy_label_free 收回后不剩内存，查不到时返回空指针"
+      ]
+    },
+    {
+      "shortcut": "C 接口不接 panic",
+      "edits": [
+        {
+          "file": "src/lib.rs",
+          "find": "    let label = catch(|| {",
+          "replace": "    let label = Some((|| {"
+        },
+        {
+          "file": "src/lib.rs",
+          "find": "        CString::new(format!(\"每晚 {limit} 元\")).ok()\n    });",
+          "replace": "        CString::new(format!(\"每晚 {limit} 元\")).ok()\n    })());"
+        }
+      ],
+      "fails": ["查询时发生 panic，C 接口返回空指针，Node 收到 ERR_POLICY_NATIVE，进程都不退出"]
+    },
+    {
+      "shortcut": "终结器什么都不做",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "    // SAFETY: data 是 open_policy 交出的那个 Box，只在这里收回。\n    drop(unsafe { Box::from_raw(data.cast::<OpenPolicy>()) });\n",
+          "replace": "    let _ = data;\n"
+        }
+      ],
+      "fails": [
+        "openPolicy 的句柄能反复读文字，关闭后报 ERR_POLICY_CLOSED，遇到坏记录或别的模块的句柄只抛异常，关闭和垃圾回收合起来恰好释放一次"
+      ]
+    },
+    {
+      "shortcut": "关闭只做标记，内存等垃圾回收",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "    label: Option<String>,\n",
+          "replace": "    label: Option<String>,\n    closed: bool,\n"
+        },
+        {
+          "file": "src/node.rs",
+          "find": "Box::new(OpenPolicy { label, limit })",
+          "replace": "Box::new(OpenPolicy {\n            label,\n            limit,\n            closed: false,\n        })"
+        },
+        {
+          "file": "src/node.rs",
+          "find": "policy.label.as_deref().ok_or",
+          "replace": "policy.label.as_deref().filter(|_| !policy.closed).ok_or"
+        },
+        {
+          "file": "src/node.rs",
+          "find": "        policy.label = None;\n",
+          "replace": "        policy.closed = true;\n"
+        }
+      ],
+      "fails": [
+        "openPolicy 的句柄能反复读文字，关闭后报 ERR_POLICY_CLOSED，遇到坏记录或别的模块的句柄只抛异常，关闭和垃圾回收合起来恰好释放一次",
+        "自己写的 policyLimit 以数字返回句柄那条制度的上限，句柄已关闭或不是本模块的，抛出对应的错误码"
+      ]
+    },
+    {
+      "shortcut": "失败时不抛异常，只返回 undefined",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "        unsafe { napi_throw_error(env, code.as_ptr(), message.as_ptr()) };",
+          "replace": "        let _ = (code, message);"
+        }
+      ],
+      "fails": ["Node 能区分无效参数、编码错误、超长和未知制度，出错后还能继续调用"]
+    },
+    {
+      "shortcut": "openPolicy 不接 panic",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "        check(unsafe { napi_type_tag_object(env, handle, &POLICY_TAG) })?;\n        Ok(handle)\n    };\n    // SAFETY: env 来自本次回调。\n    unsafe { respond(env, body) }\n",
+          "replace": "        check(unsafe { napi_type_tag_object(env, handle, &POLICY_TAG) })?;\n        Ok(handle)\n    };\n    let result = body();\n    // SAFETY: env 来自本次回调。\n    unsafe { respond(env, move || result) }\n"
+        }
+      ],
+      "fails": [
+        "openPolicy 的句柄能反复读文字，关闭后报 ERR_POLICY_CLOSED，遇到坏记录或别的模块的句柄只抛异常，关闭和垃圾回收合起来恰好释放一次"
+      ]
+    },
+    {
+      "shortcut": "不核对句柄是不是本模块创建的",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "    if !ours {\n        return Err(AddonError::BadArgument);\n    }\n",
+          "replace": "    let _ = ours;\n"
+        }
+      ],
+      "fails": [
+        "openPolicy 的句柄能反复读文字，关闭后报 ERR_POLICY_CLOSED，遇到坏记录或别的模块的句柄只抛异常，关闭和垃圾回收合起来恰好释放一次",
+        "自己写的 policyLimit 以数字返回句柄那条制度的上限，句柄已关闭或不是本模块的，抛出对应的错误码"
+      ]
+    },
+    {
+      "shortcut": "policyLimit 不看句柄有没有关闭",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "        if policy.label.is_none() {\n            return Err(AddonError::Closed);\n        }\n",
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "自己写的 policyLimit 以数字返回句柄那条制度的上限，句柄已关闭或不是本模块的，抛出对应的错误码"
+      ]
+    },
+    {
+      "shortcut": "上限以字符串返回",
+      "edits": [
+        {
+          "file": "src/node.rs",
+          "find": "napi_create_uint32(env, limit, &mut number)",
+          "replace": "napi_create_string_utf8(\n                env,\n                limit.to_string().as_ptr().cast(),\n                limit.to_string().len(),\n                &mut number,\n            )"
+        },
+        {
+          "file": "src/node.rs",
+          "find": "napi_create_uint32(env, policy.limit, &mut number)",
+          "replace": "napi_create_string_utf8(\n                env,\n                policy.limit.to_string().as_ptr().cast(),\n                policy.limit.to_string().len(),\n                &mut number,\n            )"
+        }
+      ],
+      "fails": [
+        "Node 能加载原生模块并查询两个版本、同名文档及偏移字节视图",
+        "自己写的 policyLimit 以数字返回句柄那条制度的上限，句柄已关闭或不是本模块的，抛出对应的错误码"
+      ]
+    }
+  ]
+}

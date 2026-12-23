@@ -1,14 +1,26 @@
+import { settle, type Failure, type Platform, type Result } from './platform.ts';
+
 export type PolicyDocument = { id: string; kbId: string; version: number; text: string };
+export type PolicyResult = { ok: true; document: PolicyDocument } | Failure;
 
-export type PolicyResult = { ok: true; document: PolicyDocument } | { ok: false; code: string };
+/** 业务知识都在这里：哪份制度、哪个版本、放在资料文件夹的什么位置 */
+const CATALOG = new Map([
+  ['expense-policy', { kbId: 'travel', version: 2, path: 'policies/expense-policy-v2.md' }],
+]);
 
-declare global {
-  interface Window {
-    policyDesk?: { readPolicy: (documentId: string) => Promise<PolicyResult> };
-  }
-}
+export function createPolicyDesk(platform: Platform, folderId: string) {
+  return {
+    async readPolicy(documentId: string): Promise<PolicyResult> {
+      const entry = CATALOG.get(documentId);
+      if (!entry) return { ok: false, code: 'UNKNOWN_DOCUMENT' };
 
-export function readLocalPolicy(_documentId: string): Promise<PolicyResult> {
-  void _documentId;
-  return Promise.resolve({ ok: false, code: 'BRIDGE_MISSING' });
+      const result = await settle(platform.readText(folderId, entry.path));
+      if (!result.ok) return result;
+      const { kbId, version } = entry;
+      return { ok: true, document: { id: documentId, kbId, version, text: result.text } };
+    },
+    saveNote(documentId: string, text: string): Promise<Result> {
+      return settle(platform.writeText(folderId, `notes/${documentId}.md`, text));
+    },
+  };
 }

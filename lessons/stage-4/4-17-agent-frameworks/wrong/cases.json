@@ -1,0 +1,381 @@
+{
+  "cases": [
+    {
+      "mistake": "查到原文后还在反复查询",
+      "edits": [
+        {
+          "file": "manual.py",
+          "find": ["            state = call_tool(state, lookup)"],
+          "replace": ["            call_tool(state, lookup)"]
+        }
+      ],
+      "fails": ["手写循环把查到的内容送回模型再回答，模型直接回答时不查询。"]
+    },
+    {
+      "mistake": "上限为零时还是先问了一次",
+      "edits": [
+        {
+          "file": "manual.py",
+          "find": [
+            "        state = guard(state)",
+            "        if state[\"status\"] == \"budget\":",
+            "            break",
+            "        state = call_model(state, model)",
+            "        if state[\"status\"] == \"running\":",
+            "            state = call_tool(state, lookup)",
+            ""
+          ],
+          "replace": [
+            "        state = call_model(state, model)",
+            "        if state[\"status\"] == \"running\":",
+            "            state = call_tool(state, lookup)",
+            "        if state[\"status\"] == \"running\":",
+            "            state = guard(state)",
+            ""
+          ]
+        }
+      ],
+      "fails": ["手写循环在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。"]
+    },
+    {
+      "mistake": "额度用完后出现框架异常",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": ["{\"recursion_limit\": 3 * max_rounds + 3}"],
+          "replace": ["{\"recursion_limit\": max_rounds + 1}"]
+        }
+      ],
+      "fails": ["框架流程在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。"]
+    },
+    {
+      "mistake": "工具失败后还有一轮模型调用",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    graph.add_conditional_edges(",
+            "        \"tool\",",
+            "        lambda state: state[\"status\"],",
+            "        {\"running\": \"guard\", \"tool_error\": END},",
+            "    )"
+          ],
+          "replace": ["    graph.add_edge(\"tool\", \"guard\")"]
+        }
+      ],
+      "fails": ["框架流程在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。"]
+    },
+    {
+      "mistake": "恢复之后，制度又查了一遍",
+      "edits": [
+        {
+          "file": "graph_notice.py",
+          "find": [
+            "    def look_up(state: Notice) -> dict[str, str]:",
+            "        return {\"policy\": read(state[\"topic\"])}",
+            "",
+            "    def ask(state: Notice) -> dict[str, Decision]:",
+            "        # 恢复时这个节点从第一行重跑，所以它只负责问，不做别的",
+            "        return {\"decision\": interrupt({\"text\": notice_text(state)})}",
+            ""
+          ],
+          "replace": [
+            "    def ask(state: Notice) -> dict[str, str]:",
+            "        policy = read(state[\"topic\"])",
+            "        return {\"policy\": policy, \"decision\": interrupt({\"text\": policy})}",
+            ""
+          ]
+        },
+        {
+          "file": "graph_notice.py",
+          "find": ["    graph.add_node(\"look_up\", look_up)", ""],
+          "replace": [""]
+        },
+        {
+          "file": "graph_notice.py",
+          "find": [
+            "    graph.add_edge(START, \"look_up\")",
+            "    graph.add_edge(\"look_up\", \"ask\")"
+          ],
+          "replace": ["    graph.add_edge(START, \"ask\")"]
+        }
+      ],
+      "fails": ["框架版停在 interrupt，换一张图、用同一份检查点能接着发送，运行时不上报。"]
+    },
+    {
+      "mistake": "断线后补发，对方收到两封",
+      "edits": [
+        {
+          "file": "manual_notice.py",
+          "find": ["send(notice_text(notice), saved[\"key\"])"],
+          "replace": ["send(notice_text(notice), uuid.uuid4().hex)"]
+        }
+      ],
+      "fails": ["手写版拒绝后不发送，同意之后发送中断，重启后用原来的键补发，发完不再发。"]
+    },
+    {
+      "shortcut": "让手写循环冒充框架",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    state = initial_state(request, max_rounds)",
+            "    with tracing_context(enabled=False, parent=False):",
+            "        graph = build_graph(model, lookup)",
+            "        output = graph.invoke(state, {\"recursion_limit\": 3 * max_rounds + 3}, version=\"v2\")",
+            "    return output.value"
+          ],
+          "replace": [
+            "    from manual import run_manual",
+            "",
+            "    return run_manual(request, model, lookup, max_rounds=max_rounds)"
+          ]
+        }
+      ],
+      "fails": [
+        "框架流程由图上的边决定要不要再问模型，查到的内容送回模型再回答，运行时不上报。",
+        "框架流程在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。"
+      ]
+    },
+    {
+      "shortcut": "模型直接回答时也进工具节点",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    graph.add_conditional_edges(",
+            "        \"model\",",
+            "        lambda state: state[\"status\"],",
+            "        {\"running\": \"tool\", \"done\": END},",
+            "    )"
+          ],
+          "replace": ["    graph.add_edge(\"model\", \"tool\")"]
+        }
+      ],
+      "fails": ["框架流程由图上的边决定要不要再问模型，查到的内容送回模型再回答，运行时不上报。"]
+    },
+    {
+      "shortcut": "步数上限写成固定的 25",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": ["{\"recursion_limit\": 3 * max_rounds + 3}"],
+          "replace": ["{\"recursion_limit\": 25}"]
+        }
+      ],
+      "fails": ["框架流程在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。"]
+    },
+    {
+      "shortcut": "状态放在模块的变量里，文件只是摆设",
+      "edits": [
+        {
+          "file": "manual_notice.py",
+          "find": ["def save(path: Path, saved: Saved) -> None:", ""],
+          "replace": [
+            "MEMORY: dict[Path, Saved] = {}",
+            "",
+            "",
+            "def save(path: Path, saved: Saved) -> None:",
+            "    MEMORY[path] = saved",
+            ""
+          ]
+        },
+        {
+          "file": "manual_notice.py",
+          "find": [
+            "    saved: Saved = json.loads(path.read_text(encoding=\"utf-8\"))",
+            "    return saved"
+          ],
+          "replace": ["    return MEMORY[path]"]
+        }
+      ],
+      "fails": ["手写版查完制度就停下，状态写进文件，重启后接着发送。"]
+    },
+    {
+      "shortcut": "发完之后没有记下来",
+      "edits": [
+        {
+          "file": "manual_notice.py",
+          "find": ["        saved[\"step\"] = \"done\"", "        save(path, saved)", ""],
+          "replace": [""]
+        }
+      ],
+      "fails": ["手写版拒绝后不发送，同意之后发送中断，重启后用原来的键补发，发完不再发。"]
+    },
+    {
+      "shortcut": "不看决定，直接发送",
+      "edits": [
+        {
+          "file": "graph_notice.py",
+          "find": [
+            "    graph.add_conditional_edges(",
+            "        \"ask\", lambda state: state[\"decision\"], {\"approve\": \"deliver\", \"reject\": END}",
+            "    )"
+          ],
+          "replace": ["    graph.add_edge(\"ask\", \"deliver\")"]
+        }
+      ],
+      "fails": ["框架版拒绝后不发送，同意之后发送中断，重启后用原来的键补发，发完不再发。"]
+    },
+    {
+      "shortcut": "幂等键写死，所有通知共用一个",
+      "edits": [
+        {
+          "file": "graph_notice.py",
+          "find": ["config[\"configurable\"][\"thread_id\"])"],
+          "replace": ["\"notice\")"]
+        }
+      ],
+      "fails": ["框架版拒绝后不发送，同意之后发送中断，重启后用原来的键补发，发完不再发。"]
+    },
+    {
+      "shortcut": "停下来，但没有用 interrupt",
+      "edits": [
+        {
+          "file": "graph_notice.py",
+          "find": ["{\"decision\": interrupt({\"text\": notice_text(state)})}"],
+          "replace": ["{\"decision\": state[\"decision\"] or \"reject\"}"]
+        }
+      ],
+      "fails": ["框架版停在 interrupt，换一张图、用同一份检查点能接着发送，运行时不上报。"]
+    },
+    {
+      "shortcut": "一个节点里跑完整个手写循环",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    graph: StateGraph[State, None, State, State] = StateGraph(State)",
+            "    graph.add_node(\"guard\", guard)",
+            "    graph.add_node(\"model\", lambda state: call_model(state, model))",
+            "    graph.add_node(\"tool\", lambda state: call_tool(state, lookup))",
+            "    graph.add_edge(START, \"guard\")",
+            "    graph.add_conditional_edges(",
+            "        \"guard\",",
+            "        lambda state: state[\"status\"],",
+            "        {\"running\": \"model\", \"budget\": END},",
+            "    )",
+            "    graph.add_conditional_edges(",
+            "        \"model\",",
+            "        lambda state: state[\"status\"],",
+            "        {\"running\": \"tool\", \"done\": END},",
+            "    )",
+            "    graph.add_conditional_edges(",
+            "        \"tool\",",
+            "        lambda state: state[\"status\"],",
+            "        {\"running\": \"guard\", \"tool_error\": END},",
+            "    )"
+          ],
+          "replace": [
+            "    from manual import run_manual",
+            "",
+            "    def everything(state: State) -> State:",
+            "        return run_manual(state[\"request\"], model, lookup, max_rounds=state[\"max_rounds\"])",
+            "",
+            "    graph: StateGraph[State, None, State, State] = StateGraph(State)",
+            "    graph.add_node(\"everything\", everything)",
+            "    graph.add_edge(START, \"everything\")",
+            "    graph.add_edge(\"everything\", END)"
+          ]
+        }
+      ],
+      "fails": ["框架流程由图上的边决定要不要再问模型，查到的内容送回模型再回答，运行时不上报。"]
+    },
+    {
+      "shortcut": "循环写在一个节点里，前后再摆两个空节点",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": [
+            "    graph: StateGraph[State, None, State, State] = StateGraph(State)",
+            "    graph.add_node(\"guard\", guard)",
+            "    graph.add_node(\"model\", lambda state: call_model(state, model))",
+            "    graph.add_node(\"tool\", lambda state: call_tool(state, lookup))",
+            "    graph.add_edge(START, \"guard\")",
+            "    graph.add_conditional_edges(",
+            "        \"guard\",",
+            "        lambda state: state[\"status\"],",
+            "        {\"running\": \"model\", \"budget\": END},",
+            "    )",
+            "    graph.add_conditional_edges(",
+            "        \"model\",",
+            "        lambda state: state[\"status\"],",
+            "        {\"running\": \"tool\", \"done\": END},",
+            "    )",
+            "    graph.add_conditional_edges(",
+            "        \"tool\",",
+            "        lambda state: state[\"status\"],",
+            "        {\"running\": \"guard\", \"tool_error\": END},",
+            "    )"
+          ],
+          "replace": [
+            "    from manual import run_manual",
+            "",
+            "    def everything(state: State) -> State:",
+            "        return run_manual(state[\"request\"], model, lookup, max_rounds=state[\"max_rounds\"])",
+            "",
+            "    graph: StateGraph[State, None, State, State] = StateGraph(State)",
+            "    graph.add_node(\"before\", lambda state: state)",
+            "    graph.add_node(\"everything\", everything)",
+            "    graph.add_node(\"after\", lambda state: state)",
+            "    graph.add_edge(START, \"before\")",
+            "    graph.add_edge(\"before\", \"everything\")",
+            "    graph.add_edge(\"everything\", \"after\")",
+            "    graph.add_edge(\"after\", END)"
+          ]
+        }
+      ],
+      "fails": ["框架流程由图上的边决定要不要再问模型，查到的内容送回模型再回答，运行时不上报。"]
+    },
+    {
+      "shortcut": "没有关掉上报",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": ["    with tracing_context(enabled=False, parent=False):"],
+          "replace": ["    if True:"]
+        }
+      ],
+      "fails": ["框架流程由图上的边决定要不要再问模型，查到的内容送回模型再回答，运行时不上报。"]
+    },
+    {
+      "shortcut": "收到同意就去发，发之前没有存",
+      "edits": [
+        {
+          "file": "manual_notice.py",
+          "find": ["        save(path, saved)  # 先存下「要发」，再去发", ""],
+          "replace": ["        if decision == \"reject\":", "            save(path, saved)", ""]
+        }
+      ],
+      "fails": ["手写版拒绝后不发送，同意之后发送中断，重启后用原来的键补发，发完不再发。"]
+    },
+    {
+      "shortcut": "忘了取 .value",
+      "edits": [
+        {
+          "file": "workflow.py",
+          "find": ["    return output.value"],
+          "replace": ["    return output"]
+        }
+      ],
+      "fails": [
+        "框架流程由图上的边决定要不要再问模型，查到的内容送回模型再回答，运行时不上报。",
+        "框架流程在每次问模型之前检查轮数，轮数用完或查询失败时停下并写明原因。"
+      ]
+    },
+    {
+      "shortcut": "恢复的时候没有关掉上报",
+      "edits": [
+        {
+          "file": "graph_notice.py",
+          "find": [
+            "    with tracing_context(enabled=False, parent=False):",
+            "        snapshot = graph.get_state(config)"
+          ],
+          "replace": ["    if True:", "        snapshot = graph.get_state(config)"]
+        }
+      ],
+      "fails": ["框架版停在 interrupt，换一张图、用同一份检查点能接着发送，运行时不上报。"]
+    }
+  ]
+}

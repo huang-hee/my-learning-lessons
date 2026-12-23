@@ -1,0 +1,238 @@
+{
+  "cases": [
+    {
+      "mistake": "工具失败了一个，下一次请求就返回 400",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "    return [",
+            "        {",
+            "            \"role\": \"tool\",",
+            "            \"tool_call_id\": call_id,",
+            "            \"content\": json.dumps(execute(name, arguments), ensure_ascii=False),",
+            "        }",
+            "        for call_id, name, arguments in read_tool_calls(assistant)",
+            "    ]"
+          ],
+          "replace": [
+            "    results: list[ChatMessage] = []",
+            "    for call_id, name, arguments in read_tool_calls(assistant):",
+            "        result = execute(name, arguments)",
+            "        if \"error\" in result:",
+            "            continue",
+            "        content = json.dumps(result, ensure_ascii=False)",
+            "        results.append({\"role\": \"tool\", \"tool_call_id\": call_id, \"content\": content})",
+            "    return results"
+          ]
+        }
+      ],
+      "fails": ["工具失败也回传一条结果，同一批的其他调用照常执行，循环继续"]
+    },
+    {
+      "mistake": "模型说「我来查一下」，程序就返回了",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "    if calls:",
+            "        return \"tools\"",
+            "    if reason == \"stop\" and (message.get(\"content\") or \"\").strip():",
+            "        return \"completed\""
+          ],
+          "replace": [
+            "    if (message.get(\"content\") or \"\").strip():",
+            "        return \"completed\"",
+            "    if calls:",
+            "        return \"tools\""
+          ]
+        }
+      ],
+      "fails": ["同一条回复里的每个调用都有结果，按 ID 对应，紧跟在回复后面"]
+    },
+    {
+      "mistake": "回复写到一半被截断，里面的工具却执行了",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "    if reason not in (\"stop\", \"tool_calls\"):",
+            "        return \"incomplete\"",
+            ""
+          ],
+          "replace": [""]
+        }
+      ],
+      "fails": ["回复被拒绝、被截断或结束原因不认识时停下，不执行工具，也不写进历史"]
+    },
+    {
+      "mistake": "接上推理模型之后，第二次请求就报错",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["        assistant = choice[\"message\"]", ""],
+          "replace": [
+            "        reply = choice[\"message\"]",
+            "        assistant: ChatMessage = {\"role\": \"assistant\", \"content\": reply[\"content\"]}",
+            "        if reply.get(\"tool_calls\"):",
+            "            assistant[\"tool_calls\"] = reply[\"tool_calls\"]",
+            ""
+          ]
+        }
+      ],
+      "fails": ["模型继续提出调用时循环下去，每次请求都在上一次的消息后面追加"]
+    },
+    {
+      "mistake": "模型服务断了一次，前面查到的全没了",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "        try:",
+            "            choice = model(messages)",
+            "        except ModelError as error:",
+            "            return RunResult(\"failed\", None, step, messages, error=error)"
+          ],
+          "replace": ["        choice = model(messages)"]
+        }
+      ],
+      "fails": ["模型请求失败时返回 failed 和错误码，已有的历史不丢；没预料到的异常照常抛出"]
+    },
+    {
+      "mistake": "程序自己写错了，日志里却说模型服务故障",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "        except ModelError as error:",
+            "            return RunResult(\"failed\", None, step, messages, error=error)"
+          ],
+          "replace": [
+            "        except Exception as error:",
+            "            failure = ModelError(\"llm_error\", str(error))",
+            "            return RunResult(\"failed\", None, step, messages, error=failure)"
+          ]
+        }
+      ],
+      "fails": ["模型请求失败时返回 failed 和错误码，已有的历史不丢；没预料到的异常照常抛出"]
+    },
+    {
+      "shortcut": "历史放在模块级变量里，省得传来传去",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["# region run", "def run_agent("],
+          "replace": ["# region run", "shared: list[ChatMessage] = []", "", "", "def run_agent("]
+        },
+        {
+          "file": "agent.py",
+          "find": "    messages: list[ChatMessage] = [*history] or [{\"role\": \"system\", \"content\": INSTRUCTIONS}]",
+          "replace": [
+            "    messages = shared",
+            "    if not messages:",
+            "        messages.append({\"role\": \"system\", \"content\": INSTRUCTIONS})"
+          ]
+        }
+      ],
+      "fails": ["每次任务都从系统提示和自己的问题开始，互不混入"]
+    },
+    {
+      "shortcut": "只把最近一批结果发给模型，前面的扔掉",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "        messages.extend(run_tools(assistant, execute))",
+          "replace": ["        messages[2:] = [assistant, *run_tools(assistant, execute)]"]
+        }
+      ],
+      "fails": ["模型继续提出调用时循环下去，每次请求都在上一次的消息后面追加"]
+    },
+    {
+      "shortcut": "到了最后一步，不看回复就按步数用完处理",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["        if verdict == \"completed\":"],
+          "replace": [
+            "        if step == max_steps:",
+            "            messages.extend(run_tools(assistant, execute))",
+            "            break",
+            "        if verdict == \"completed\":"
+          ]
+        }
+      ],
+      "fails": ["用完步数就停下，已执行的结果留在历史里；最后一步收到答复仍算完成"]
+    },
+    {
+      "shortcut": "接着问时直接往传进来的列表里追加",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": "    messages: list[ChatMessage] = [*history] or [{\"role\": \"system\", \"content\": INSTRUCTIONS}]",
+          "replace": [
+            "    messages: list[ChatMessage] = history or [{\"role\": \"system\", \"content\": INSTRUCTIONS}]  # type: ignore"
+          ]
+        }
+      ],
+      "fails": ["带着上一次的历史接着问，模型接口照常接受"]
+    },
+    {
+      "shortcut": "工具结果的 ID 自己编号，不用模型给的",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": ["            \"tool_call_id\": call_id,"],
+          "replace": ["            \"tool_call_id\": f\"call_{index}\","]
+        },
+        {
+          "file": "agent.py",
+          "find": "        for call_id, name, arguments in read_tool_calls(assistant)",
+          "replace": "        for index, (_, name, arguments) in enumerate(read_tool_calls(assistant))"
+        }
+      ],
+      "fails": ["同一条回复里的每个调用都有结果，按 ID 对应，紧跟在回复后面"]
+    },
+    {
+      "shortcut": "只检查调用有没有 ID，不检查重复",
+      "edits": [
+        {
+          "file": "agent.py",
+          "find": [
+            "    try:",
+            "        calls = read_tool_calls(message)",
+            "    except ValueError:",
+            "        return \"incomplete\""
+          ],
+          "replace": [
+            "    calls = message.get(\"tool_calls\") or []",
+            "    if not all(call[\"id\"] for call in calls):",
+            "        return \"incomplete\""
+          ]
+        },
+        {
+          "file": "agent.py",
+          "find": [
+            "    return [",
+            "        {",
+            "            \"role\": \"tool\",",
+            "            \"tool_call_id\": call_id,",
+            "            \"content\": json.dumps(execute(name, arguments), ensure_ascii=False),",
+            "        }",
+            "        for call_id, name, arguments in read_tool_calls(assistant)",
+            "    ]"
+          ],
+          "replace": [
+            "    results: list[ChatMessage] = []",
+            "    for call in assistant[\"tool_calls\"]:",
+            "        function = call[\"function\"]",
+            "        result = execute(function[\"name\"], function[\"arguments\"])",
+            "        content = json.dumps(result, ensure_ascii=False)",
+            "        results.append({\"role\": \"tool\", \"tool_call_id\": call[\"id\"], \"content\": content})",
+            "    return results"
+          ]
+        }
+      ],
+      "fails": ["回复被拒绝、被截断或结束原因不认识时停下，不执行工具，也不写进历史"]
+    }
+  ]
+}

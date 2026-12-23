@@ -19,7 +19,7 @@
       "{tests}",
       "{report}"
     ],
-    "reporter": "junit",
+    "reporter": "java",
     "timeoutMs": 120000
   }
 }

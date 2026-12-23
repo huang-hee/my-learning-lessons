@@ -1,80 +1,59 @@
-import {
-  Background,
-  Controls,
-  MarkerType,
-  ReactFlow,
-  useNodesState,
-  type Connection,
-  type Edge,
-  type OnConnectEnd,
-} from '@xyflow/react';
-import { useReducer } from 'react';
+import { Canvas } from './Canvas.tsx';
 import { ConnectionPanel } from './ConnectionPanel.tsx';
-import { nodeTypes } from './WorkflowCard.tsx';
-import { importEdges } from './importEdges.ts';
-import { rejectionText, validateConnection } from './rules.ts';
-import { initialEdges, initialNodes, kindLabels, toEdge, type Endpoints } from './workflow.ts';
+import { flowStore } from './flowStore.ts';
+import { findUnfinished } from './rules.ts';
+import { useStore } from './store.ts';
+import { describeEnds, typeLabels } from './workflow.ts';
 
-type GraphState = { edges: Edge[]; message: string };
-type Action =
-  | { type: 'connect'; candidate: Connection }
-  | { type: 'import'; text: string }
-  | { type: 'drop'; message: string };
+const { removeEdge } = flowStore.getState();
 
-// #region graph-update
-function updateGraph(state: GraphState, action: Action): GraphState {
-  if (action.type === 'drop') return { ...state, message: action.message };
-  if (action.type === 'import') {
-    const result = importEdges(action.text, initialNodes);
-    return result.ok
-      ? { edges: result.edges, message: `已导入 ${result.edges.length} 条连线。` }
-      : { ...state, message: `导入失败。\n${result.message}` };
-  }
-  const error = validateConnection(action.candidate, initialNodes, state.edges);
-  return error
-    ? { ...state, message: rejectionText[error] }
-    : { edges: [...state.edges, toEdge(action.candidate)], message: '已添加连线。' };
+/** 一条连线一行。清单里显示的是文字，文字没变就不渲染 */
+function EdgeList() {
+  const text = useStore(flowStore, ({ nodes, edges }) =>
+    JSON.stringify(edges.map((edge) => [edge.id, describeEnds(edge, nodes)])),
+  );
+  const rows = JSON.parse(text) as [string, string][];
+  return (
+    <ul className="edge-list" aria-label="当前连线">
+      {rows.map(([id, ends]) => (
+        <li key={id}>
+          <span>{ends}</span>
+          <button
+            type="button"
+            className="secondary"
+            aria-label={`删除 ${ends}`}
+            onClick={() => removeEdge(id)}
+          >
+            删除
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
-// #endregion graph-update
+/** 还缺哪些接线和参数。边改边看，不用等到导出 */
+function UnfinishedList() {
+  const text = useStore(flowStore, ({ nodes, edges }) =>
+    JSON.stringify(findUnfinished(nodes, edges)),
+  );
+  const rows = JSON.parse(text) as string[];
+  if (rows.length === 0) return null;
+  return (
+    <ul className="unfinished" aria-label="还没完成">
+      {rows.map((row) => (
+        <li key={row}>{row}</li>
+      ))}
+    </ul>
+  );
+}
 
-const edgeDefaults = {
-  type: 'smoothstep',
-  markerEnd: { type: MarkerType.ArrowClosed, color: '#147b75' },
-  style: { stroke: '#147b75', strokeWidth: 2 },
-};
-const fitOptions = { padding: 0.12 };
-
-function portName(edge: Endpoints, end: 'source' | 'target') {
-  const node = initialNodes.find(({ id }) => id === edge[end]);
-  const handle = end === 'source' ? edge.sourceHandle : edge.targetHandle;
-  const port = node?.data.ports.find(({ id }) => id === handle);
-  return node && port ? `${node.data.title} · ${port.label}` : `${edge[end]} · ${handle ?? '?'}`;
+function Status() {
+  const message = useStore(flowStore, (state) => state.message);
+  return <p role="status">{message}</p>;
 }
 
 export function App() {
-  const [nodes, , onNodesChange] = useNodesState(initialNodes);
-  const [graph, dispatch] = useReducer(updateGraph, {
-    edges: initialEdges,
-    message: '已载入差旅核对流程。',
-  });
-
-  function connect(candidate: Connection) {
-    dispatch({ type: 'connect', candidate });
-  }
-
-  function drop(...[, state]: Parameters<OnConnectEnd>) {
-    if (state.isValid || !state.fromNode || !state.toNode) return;
-    const candidate = {
-      source: state.fromNode.id,
-      sourceHandle: state.fromHandle?.id,
-      target: state.toNode.id,
-      targetHandle: state.toHandle?.id,
-    };
-    const error = validateConnection(candidate, initialNodes, graph.edges);
-    if (error) dispatch({ type: 'drop', message: rejectionText[error] });
-  }
-
   return (
     <main className="workbench">
       <header className="page-header">
@@ -86,55 +65,22 @@ export function App() {
           <header className="sheet-heading">
             <div>
               <h2 id="canvas-title">流程画布</h2>
-              <p>从右侧输出端口拖到左侧输入端口。</p>
+              <p>从右侧输出端口拖到左侧输入端口。拖连线的两端可以改接。</p>
             </div>
-            <span>{graph.edges.length} 条连线</span>
-          </header>
-          <div className="workflow-canvas">
-            <ReactFlow
-              nodes={nodes}
-              edges={graph.edges}
-              nodeTypes={nodeTypes}
-              onNodesChange={onNodesChange}
-              defaultEdgeOptions={edgeDefaults}
-              isValidConnection={(candidate) =>
-                validateConnection(candidate, initialNodes, graph.edges) === null
-              }
-              onConnect={connect}
-              onConnectEnd={drop}
-              edgesReconnectable={false}
-              connectOnClick={false}
-              deleteKeyCode={null}
-              fitView
-              fitViewOptions={fitOptions}
-              minZoom={0.15}
-            >
-              <Background gap={22} color="#c9d8df" />
-              <Controls showInteractive={false} />
-            </ReactFlow>
-          </div>
-          <div className="canvas-footer">
             <div className="legend">
-              <span data-kind="citation">{kindLabels.citation}</span>
-              <span data-kind="decision">{kindLabels.decision}</span>
-            </div>
-            <p role="status">{graph.message}</p>
-          </div>
-          <details className="edge-list">
-            <summary>查看当前端口连线</summary>
-            <ul aria-label="当前连线">
-              {graph.edges.map((edge) => (
-                <li key={edge.id}>
-                  {portName(edge, 'source')} → {portName(edge, 'target')}
-                </li>
+              {(['citation', 'decision', 'text'] as const).map((type) => (
+                <span key={type} data-kind={type}>
+                  {typeLabels[type]}
+                </span>
               ))}
-            </ul>
-          </details>
+            </div>
+          </header>
+          <Canvas />
+          <Status />
+          <UnfinishedList />
+          <EdgeList />
         </section>
-        <ConnectionPanel
-          onConnect={connect}
-          onImport={(text) => dispatch({ type: 'import', text })}
-        />
+        <ConnectionPanel />
       </div>
     </main>
   );

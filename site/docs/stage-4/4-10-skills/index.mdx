@@ -2,259 +2,859 @@
 lesson: '4.10'
 language: python
 goals:
-  - 说清发现候选、激活 Skill 和读取资料分别会加载什么
-  - 写出含触发场景、操作步骤和参考资料的可复用 Skill
-  - 写出只在选中后加载正文、按文件名读取资料的教学加载器
-  - 判断查询政策、缺少条件和提交报销单三种请求该怎么处理
+  - 说清 Skill 的候选目录、正文和参考资料各在什么时候、以什么消息进入模型
+  - 写出一份触发得准、步骤能照做的 Skill，并用一组说法检验它的描述
+  - 写出加载、激活、点名和防丢失的代码，接到自己的 Agent 循环上
+  - 判断一份 Skill 该列出、只能点名还是停用，它的脚本由谁执行
 prerequisites:
   - '3.2'
+  - '4.4'
+  - '4.6'
 ---
 
 ## 为什么需要
 
-同样一句「报销」，可以是查餐补上限、汇总费用，也可以是提交单据。假设把这几套流程和整本差旅制度都塞进每轮请求，Agent 每次都要在一堆无关内容里找该做的事。更麻烦的是，「处理差旅相关事项」听起来什么都能接，用户要求提交单据时，答疑流程也容易被当成候选。
+编码助手里的 Skill 你大概天天在用：写一个 `SKILL.md`，助手遇到合适的任务就照着做。这节课换到另一边，给自己的 Agent 加上这个能力。
 
-这节课写一个 `travel-helpdesk` Skill。它接到差旅政策问题时先核对条件，条件够了才查条款，回答时附出处。4.20 会在知识库服务里用到类似的「找证据、给出处、证据不足时拒答」流程。
+想一想不用 Skill 会怎样。公司有报销、合同、入职几十套流程，全写进系统提示，每次请求都带着几万字，大部分和当前问题无关。不写进去，模型就凭常识瞎编。这节课的起始代码没有 Skill，问餐费上限，它回答「餐费一般每天 100 元左右」。
 
-从仓库根目录运行示例，观察三次请求各加载了什么。
+从仓库根目录运行参考答案，对比一下。如果终端里设置过 `LLM_BASE_URL`，先清掉它：macOS、Linux 用 `unset LLM_BASE_URL`，PowerShell 用 `Remove-Item Env:LLM_BASE_URL`。
 
-<Command step={1} title="观察三层加载" command="pnpm lesson demo 4.10" />
-
-```text title="运行输出（节选）"
-① 提交报销单不属于候选 Skill 的工作
-问题：帮我提交差旅报销单
-…
-没有选中候选，结束加载
-
-② 先按操作说明向用户确认条件
-…
-加载说明：# 差旅知识库答疑
-还需确认餐费是否已由主办方承担，本次未请求参考资料
-
-③ 确认条件后，按需读取政策
-…
-加载资料：references/travel-policy.md
+```bash
+pnpm lesson demo 4.10
 ```
 
-第一幕只给出候选。第二幕取到了操作说明，发现少一个条件。第三幕的问题已包含这个条件，才加载政策。脚本用预设选择模拟这三条路线，演示实际读取的文件。真实客户端如何选 Skill，要在对应运行时观察。
+```text title="运行输出（demo.py）"
+第 1 幕　模型自己激活
+用户：去海州出差，餐费一天最多报多少？
+  [1] user      去海州出差，餐费一天最多报多少？
+  [2] assistant 调用 activate_skill {"name":"travel-helpdesk"} (call_1)
+  [3] tool      call_1 → {"skill": "travel-helpdesk", "instructions": "# 差旅制度答疑\n\n##…（共 496 字）
+  [4] assistant 主办方包不包餐？
+  结束：completed，请求了 2 次模型
+
+第 2 幕　接着问，条件齐了，读参考资料
+用户：主办方不包餐。
+  [5] user      主办方不包餐。
+  [6] assistant 调用 read_reference {"name":"travel-helpdesk","file":"travel-policy.md"} (call_3)
+  [7] tool      call_3 → {"skill": "travel-helpdesk", "file": "travel-policy.md", "te…（共 176 字）
+  [8] assistant 海州出差：主办方不包餐时，每人每天凭票报销，合计上限 80 元。（T1，references/travel-policy…（共 64 字）
+  结束：completed，请求了 2 次模型
+
+第 3 幕　新的对话，用户点名激活
+用户：/travel-helpdesk 在海州出差，主办方包餐，还能报餐费吗？
+  [1] user      <skill_content name="travel-helpdesk"> # 差旅制度答疑 ## 步骤 1. 看用户…（共 504 字）
+  [2] assistant 调用 read_reference {"name":"travel-helpdesk","file":"travel-policy.md"} (call_1)
+  [3] tool      call_1 → {"skill": "travel-helpdesk", "file": "travel-policy.md", "te…（共 176 字）
+  [4] assistant 主办方包了某一餐，这一餐不能再报销。（T2，references/travel-policy.md）
+  结束：completed，请求了 2 次模型
+```
+
+- 第 1 幕，模型看到候选里有一份差旅制度的 Skill，自己提出加载。正文要求先问主办方包不包餐，它就问了。
+- 第 2 幕，条件齐了，它照正文的要求去读制度，回答带着条款编号。正文没有再加载一遍。
+- 第 3 幕，用户用 `/travel-helpdesk` 点名，正文直接放进了这条用户消息，少一次请求。
+
+<Note>模拟模型不理解文字，「选哪份、下一步做什么」由 `examples/stand_in.py` 里几条写死的规则决定。它只看请求里真正带了的内容：候选没带，它就选不了；正文没带，它就开始编。消息怎样进出、读了哪些文件，都是真的。真实模型会不会这样选，要按后面的办法测。</Note>
+
+后面的示例都在课程目录 `lessons/stage-4/4-10-skills` 下运行，命令是 `uv run python examples/<文件名>.py`。它们不联网，或者只请求本机的模拟模型。
 
 ## 原理
 
-### Skill 把线索、步骤和资料放在一起
+### 三层内容，用到才给
 
-Skill 是一个目录，最少包含一个 `SKILL.md`。按 [Agent Skills 公开规范](https://agentskills.io/specification#skill-md-format)，文件开头的两条 `---` 之间写 YAML 元数据，这一段叫 frontmatter。结束分隔线之后写 Markdown 操作说明。
-
-`name` 是候选标识，也是目录名，限 1 到 64 个字符。连字符不能连写，也不能放在开头或结尾。本课加载器只接受 ASCII 子集，即小写英文字母、数字和连字符。公开规范的参考校验器支持 Unicode 字母和数字。[名称规范](https://agentskills.io/specification#name-field) · [参考校验器](https://github.com/agentskills/agentskills/blob/main/skills-ref/src/skills_ref/validator.py#L23-L62)
-
-必填的 `description` 最多有 1024 个字符，要说清能处理的任务和适用场景。
-
-两份 Skill 各占一个目录。
+一份 Skill 就是一个目录，里面至少有一个 `SKILL.md`：
 
 ```text
 skills/
 ├── travel-helpdesk/
-│   ├── SKILL.md
+│   ├── SKILL.md              头部 + 正文
 │   └── references/
-│       └── travel-policy.md
+│       └── travel-policy.md  参考资料
 └── expense-summary/
     └── SKILL.md
 ```
 
-`references/` 是资料目录。还可以在 `scripts/` 放脚本、在 `assets/` 放模板。引用资料时用相对 Skill 根目录的路径，例如 `references/travel-policy.md`，这样移动整个目录仍能定位文件。具体的发现路径和可调用工具由客户端决定。
-
-### description 要能区分相近的请求
-
-「处理差旅相关事项」给了一个领域，大部分报销请求都能对上。把句子的重点放回用户的意图，就能区分三类请求。
-
-| 用户说的话 | 可供选择的 Skill |
-| --- | --- |
-| 「在海州出差餐补一天多少？」 | 查政策，选 `travel-helpdesk` |
-| 「把这些报销明细按部门求和」 | 汇总数据，选 `expense-summary` |
-| 「帮我提交差旅报销单」 | 需要提交单据，这两个都不适用 |
-
-只试「请调用 travel-helpdesk」看不出描述有没有帮上忙，因为用户已经指定了名字。真实客户端可以拿表里的句子反复测试，观察会不会选中预期的 Skill。在本课离线脚本中，对照表充当预设选择的依据。[描述优化指南](https://agentskills.io/skill-creation/optimizing-descriptions#designing-trigger-eval-queries)
-
-### 逐层装入当前要用的信息
-
-Agent 眼前可用的输入叫上下文。渐进加载就是安排三次交付，第一层给少量线索，后两层只给当前任务用到的内容。可以类比 React 的路由代码分包。导航菜单先知道入口，进入页面时再加载页面代码，页内操作可能触发下一次资源加载。这里延迟加入上下文的是给 Agent 的文字和资料。
+内容分三层，一层一层地给模型，这叫**渐进加载**。和 React 按路由拆包一样：导航栏先知道有哪些页面，点进去才下载那一页的代码。
 
 <Figure
   name="stage-4/4-10-skills/progressive-loading"
-  alt="从上向下分三层。首先列出全部候选的名称和描述，选中差旅答疑后加载该 Skill 的正文。正文要求先核对条件，需要查条款时才读取 references/travel-policy.md。未选中时停在第一层。"
-  caption="图 1　渐进加载将候选、操作说明和资料依次送入上下文"
+  alt="从上往下三层。第一层候选目录，对话开始时读全部 Skill 的名称和描述，只读头部，放进工具定义，每次请求都带。选中一份后到第二层操作说明，读这一份 SKILL.md 头部之后的正文，放进一条工具结果或用户消息。正文提到某份资料时到第三层参考资料，读 references 里的一份文件，放进一条工具结果。没有选中时停在第一层。"
+  caption="图 1　三层内容各在什么时候、进入请求的哪里"
 />
 
-- **发现候选**。扫描指定目录，各取 `name` 和 `description`。读到结束分隔线就返回卡片。
-- **激活 Skill**。凭选中的名称取得操作说明。这时才会看到需要先问什么、适合读哪份资料。
-- **读取资料**。确认要查餐补规则后，再读 `references/travel-policy.md`。示例只读一份 Markdown，实际客户端可支持更多资源类型。
+[Agent Skills 规范](https://agentskills.io/specification#progressive-disclosure)给的篇幅建议是：每份的名称和描述约 100 token，正文不超过 5000 token，`SKILL.md` 不超过 500 行。写不下就拆到 `references/` 里，并且只深一层：`SKILL.md` 直接指向每一份资料，不要让资料再指向别的资料。
 
-Skill 中写的「保持只读」是给 Agent 的指令。程序还要在打开文件前检查解析后的实际路径。符号链接类似文件的快捷方式，路径写在 `references/` 里，目标可能在别处。运行时应依据自身权限开放工具，教学加载器只演示对稳定目录树的读取范围检查。
+### 头部写什么
+
+文件开头两行 `---` 之间是 YAML，叫 frontmatter，和这个教程的 `.mdx` 文件一样。规范定义了六个字段：
+
+| 字段 | 要不要写 | 内容 |
+| --- | --- | --- |
+| `name` | 必填 | 1～64 个字符，小写字母、数字、连字符。连字符不能在头尾，也不能连着两个。和目录同名 |
+| `description` | 必填 | 1～1024 个字符，写做什么、什么时候用 |
+| `license` | 可选 | 许可证的名字，或许可证文件名 |
+| `compatibility` | 可选 | 最多 500 个字符，对环境的要求，例如「需要 Python 和网络」。大多数 Skill 用不着 |
+| `metadata` | 可选 | 自己的键值对，键和值都是文字，例如作者、版本 |
+| `allowed-tools` | 可选，实验性 | 希望预先放行的工具，用空格隔开。各家支持的程度不同 |
+
+`allowed-tools` 要小心。它是 Skill 作者写的，等于「我希望你别问用户」。用户自己写的 Skill 可以听，从网上装的不能自己给自己放行。自己的程序没有想好怎么用它，就忽略它，照常走审批。
+
+### 头部写坏了怎么办
+
+从别处装来的 Skill 常有小毛病，最多的是描述里有冒号却没加引号。[实现指南](https://agentskills.io/client-implementation/adding-skills-support#step-2-parse-skill-md-files)建议能用就用，同时留下提醒：
+
+| 毛病 | 默认模式，照实现指南 | 严格模式 |
+| --- | --- | --- |
+| 值里有冒号，没加引号 | 给这一行补上引号再读一次，给警告 | 拒绝 |
+| 名称和目录名不一致，超过 64 个字符，有空格、点或大写 | 照常加载，给警告 | 拒绝 |
+| 描述超过 1024 个字符 | 只用前 1024 个，给警告。指南没提，是这节课定的 | 拒绝 |
+| 没有描述，YAML 怎么都读不出来 | 跳过，记下原因 | 拒绝 |
+
+同样六份 Skill，两种模式的结果：
+
+```text title="运行输出（examples/broken_skills.py）"
+默认
+  能用　colon：使用场景: 用户问报销（值里有冒号却没加引号，已经当成一段文字）
+  能用，只能点名　ends-with-colon：发布。步骤如下:（值里有冒号却没加引号，已经当成一段文字）
+  能用　old-name：查费用。（name 是 old-name，和目录名 renamed 不一致）
+  跳过　nested：头部不是能解析的 YAML
+  跳过　no-description：没有 description，模型不知道什么时候用它
+  跳过　swallowed：补上引号之后，这些字段对不上：disable-model-invocation
+严格
+  跳过　colon：头部不是能解析的 YAML
+  跳过　ends-with-colon：头部不是能解析的 YAML
+  跳过　nested：头部不是能解析的 YAML
+  跳过　no-description：没有 description，模型不知道什么时候用它
+  跳过　renamed：name 是 old-name，和目录名 renamed 不一致
+  跳过　swallowed：头部不是能解析的 YAML
+```
+
+- **默认模式**用在运行 Agent 时。别的客户端能用的 Skill，这里也能用。代价是程序替作者猜了一次，两个目录还可能自称同一个名称，要有重名的规则。
+- **严格模式**用在提交代码和发布之前，检查自己写的 Skill。作者当场就能改好。用它来加载别人的 Skill，会少掉一些本来能用的。
+
+规范对名称的长度和字符都有要求，指南说默认模式[故意放宽](https://agentskills.io/client-implementation/adding-skills-support#lenient-validation)它们。所以这里只留一条底线：名称不能有斜杠、`..` 和换行这类看不见的字符。它要当编号用，还会出现在工具定义里，带着换行就能伪造出一行假候选。
+
+替作者修头部，最怕修错。`ends-with-colon` 的描述以冒号结尾，下一行是 `disable-model-invocation: true`，意思是只许用户点名。补引号时要是把下一行也并进描述，这个限制就没了，模型可以自己去发布，还不会有任何报错。所以有两条规则：
+
+- 只改 YAML 报错的那一行，别的行一个字不动。
+- 改过以后，把原来一行一行能看到的字段，和解析出来的字段对一遍。少一个或多一个都不加载。`swallowed` 就是这样被拦下的。
+
+跳过和警告都要留下原因，不然作者只会看到「我的 Skill 没反应」。`nested` 的描述里有五千个左方括号，解析时会抛 `RecursionError`，它不是 YAML 库自己的异常。只接 `yaml.YAMLError`，这一个文件就能让整个列表出不来。
+
+### 描述决定它会不会被选中
+
+模型选 Skill 时，看不到正文，只看得到名称和描述。所以「什么时候用」要写在描述里，写在正文里没有用。
+
+| 描述 | 问题 |
+| --- | --- |
+| 处理差旅相关事项。 | 太宽。提交报销单、订机票也对得上 |
+| 差旅制度答疑系统，基于 references 目录实现。 | 写的是怎么实现，用户不会这样说话 |
+| 用户说「餐补上限是多少」时使用。 | 太窄。换个说法就选不中 |
+
+好的描述写三件事：能做什么，用户想要什么的时候用，和邻居的分界在哪里。
+
+```markdown file="../../../../lessons/stage-4/4-10-skills/solution/skills/travel-helpdesk/SKILL.md" lines="1-7" title="skills/travel-helpdesk/SKILL.md"
+```
+
+写完要测。准备约二十句真实的说法，一半该触发，一半不该。最有用的反例是**同样提到「报销」，但要的是别的事**，「今天天气怎么样」这种反例测不出问题。模型每次的选择可能不同，每句问三次，激活次数过半才算触发。回复没写完就被截断的，说明不了什么，不算进去：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/trigger_rate.py" region="rate"
+```
+
+```text title="运行输出（examples/trigger_rate.py）"
+改之前（假设的选择）
+  错　该触发　 1/3　明天去海州见客户，晚饭自己吃，公司给报吗？
+  对　该触发　 3/3　老板让我查下差旅餐补的上限是多少
+  错　该触发　 0/3　会务组包了午饭，那我晚饭还能贴票吗
+  错　不该触发 2/3　帮我把这张差旅报销单提交了
+  错　不该触发 2/3　把 6 月的差旅明细按部门加一下
+  错　不该触发 2/3　写一封去海州出差的行程邮件
+  通过 1/6
+改之后（假设的选择）
+  对　该触发　 3/3　明天去海州见客户，晚饭自己吃，公司给报吗？
+  对　该触发　 3/3　老板让我查下差旅餐补的上限是多少
+  对　该触发　 2/3　会务组包了午饭，那我晚饭还能贴票吗
+  对　不该触发 0/3　帮我把这张差旅报销单提交了
+  对　不该触发 1/3　把 6 月的差旅明细按部门加一下
+  对　不该触发 0/3　写一封去海州出差的行程邮件
+  通过 6/6
+```
+
+<Note>上面的选择是写好的，只演示怎么算，不能说明新描述真的更好。想测自己的描述，见后面的「可选：接真实模型」。</Note>
+
+看到错的，先想一般的原因，再改描述。「会务组包了午饭」没触发，要补的是「问某项费用能不能报」，不是把「会务组」三个字抄进去。抄进去，这一句过了，下一句还是不过。更稳的办法是留出四成的说法不看，改完再用它们检验。
+
+有一种情况不用改：很简单的请求，模型自己就能做，描述再合适它也可能不加载。
+
+### 正文只写模型不知道的
+
+正文是给模型看的操作说明。模型已经会写邮件、会算加法，不用教。它不知道的是你们公司的做法：先问什么、去哪里查、什么不能猜。写完用这张表查一遍：
+
+| 查什么 | 差 | 好 |
+| --- | --- | --- |
+| 步骤能不能照做 | 仔细核对相关信息 | 先问主办方包不包餐 |
+| 缺了条件怎么办 | 没写 | 一次只问一个问题 |
+| 什么时候读哪份资料 | 参考 references 目录 | 条件齐了，读 `references/travel-policy.md` |
+| 容易弄错的地方 | 注意准确 | 上限是每人每天合计，不是每餐 |
+| 结果长什么样 | 给出专业的回答 | 结论一句话，括号里写条款编号 |
+| 查不到怎么办 | 没写 | 直接说没有写，不要估一个数 |
+
+「容易弄错的地方」最值钱。每次发现 Agent 做错，就往这里加一条。有几种办法都行的时候，选一个写成默认的，不要列一份菜单让它挑。
+
+除了 `references/`，还有两个约定的目录。`assets/` 放模板、图片这类要用但不用读懂的文件。`scripts/` 放脚本，后面单独讲。
+
+### 候选目录放在哪里
+
+候选要让模型看到，有两个地方可放：
+
+| 放在 | 好处 | 代价 |
+| --- | --- | --- |
+| 系统提示 | 简单，哪种激活办法都能配 | 和其他规则混在一起 |
+| 激活工具的描述 | 目录跟着工具走，没有工具就没有目录 | 要自己写这个工具 |
+
+模型有读文件的工具时，把目录和路径写进系统提示，它自己去读 `SKILL.md` 就行。办公助手没有读文件的工具，也不该有，所以这节课用第二种。随每次请求发出去的就是这样一段，`description` 里的换行为了好读展开了：
+
+```text title="运行输出（examples/catalog.py，节选）"
+{
+  "name": "activate_skill",
+  "description": "加载一份 Skill 的操作说明。用户的任务符合下面某一项的描述时，先加载它，再动手做。
+    - expense-summary：汇总已提供的报销明细，例如按部门计算费用合计。在需要报销明细汇总时使用。
+    - travel-helpdesk：查公司的出差报销制度，给出结论和条款编号，例如餐补上限、哪些费用能报、要满足什么条件。 用户问出差能不能报、最多报多少时使用，没有提到「制度」也算。 不负责填写、提交或审批报销单，也不汇总已有的明细。",
+  "strict": true,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "enum": [
+          "expense-summary",
+          "travel-helpdesk"
+        ]
+      }
+    },
+    "required": [
+      "name"
+    ],
+```
+
+`enum` 把名称限定在两个里面，模型没法编一个不存在的。目录每次请求都要付费，这是它和正文、资料的大小：
+
+```text title="运行输出（examples/catalog.py，节选）"
+名称和描述： 166 字
+全部正文： 425 字
+全部资料： 103 字
+```
+
+这两份都很短。真实的正文常有几千字，资料更长，全放进去就不是几百字的事了。
+
+- 用户关掉的、没有权限的 Skill，不要列出来。列出来再拒绝，模型会白试一次。
+- 一份能用的都没有时，两个工具都不要提供。
+- 目录在对话开始时定下来，中途不变。工具定义在请求的最前面，改一个字，[4.6](/stage-4/4-6-context-engineering/) 讲的提示缓存就全部失效。
+- 几十份还放得下。到了几百份，先按用户和任务筛一遍，只列有关的。
+
+### 激活：正文作为工具结果返回
+
+<Figure
+  name="stage-4/4-10-skills/activation-flow"
+  alt="用户、你的程序、模型三方的时序。模型激活：用户提问，程序把提问和带候选目录的工具定义发给模型，模型要求调用 activate_skill，程序检查名称并读正文，把正文和资料文件名作为工具结果发回，模型反问主办方包不包餐，程序转给用户。用户点名：用户输入斜杠加名称，程序认出名称并读正文，把正文和提问放进同一条用户消息发给模型。"
+  caption="图 2　两种激活方式，正文放在不同的消息里"
+/>
+
+模型不能打开文件。它只能提出调用 `activate_skill`，由程序读出正文，当作这次调用的结果发回去。多出来的就是 [4.4](/stage-4/4-4-agent-loop/) 里最普通的一组消息：
+
+```text title="运行输出（examples/activation.py，节选）"
+模型自己激活，多出两条消息：
+{
+  "role": "assistant",
+  "content": null,
+  "refusal": null,
+  "tool_calls": [
+    {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+        "name": "activate_skill",
+        "arguments": "{\"name\":\"travel-helpdesk\"}"
+      }
+    }
+  ]
+}
+{
+  "role": "tool",
+  "tool_call_id": "call_1",
+  "content": "{\"skill\": \"travel-helpdesk\", \"instructions\": \"# 差旅制度答疑\n\n## 步骤\n\n1. 看用户问的是哪一项费用、在哪个城市出差。问餐费时，还要知道主办方包不包餐。\n2. 缺了哪一项就先问哪一项，一次只问一个问
+    ……
+n## 回答格式\n\n结论一句话，后面用括号写条款编号和文件名。\n\n- 问：在海州出差，主办方不包餐，一天最多报多少？\n- 答：每人每天最多 80 元，要有票据（T1，references/travel-policy.md）。\", \"references\": [\"travel-policy.md\"], \"references_omitted\": 0}"
+}
+```
+
+结果里有正文，还有资料的文件名。最多列 50 份，`references_omitted` 说明还有几份没列。`scripts/` 和 `assets/` 不列，这节课的 Agent 没有能用它们的工具。资料的内容不放，等正文要求时，模型再调用 `read_reference`。头部也不放，名称和描述模型已经看过了。
+
+用户点名是另一条路。用户输入 `/travel-helpdesk 餐费最多报多少？`，程序认出开头的名称，自己读正文，和提问放进同一条用户消息：
+
+```text title="运行输出（examples/activation.py，节选）"
+用户点名，只有一条消息：
+<skill_content name="travel-helpdesk">
+# 差旅制度答疑
+
+## 步骤
+```
+
+两种激活都要有：
+
+| | 模型自己激活 | 用户点名 |
+| --- | --- | --- |
+| 谁决定 | 模型看描述 | 用户 |
+| 正文在哪里 | `tool` 消息 | `user` 消息 |
+| 多一次请求 | 要 | 不要 |
+| 适合 | 平时提问 | 模型没选中，或者用户知道自己要哪份 |
+| 选错了 | 用户要发现答得不对 | 名称打错，立刻提示，不发给模型 |
+
+有些操作只该由用户发起，例如发布上线。这种 Skill 不放进候选目录，只留点名这一条路。可以由用户在设置里指定。有的客户端也认头部里的 `disable-model-invocation: true`，它不在规范里，这节课的代码顺便支持了。写了这个字段，值又不是 `false`，就一律当作只许点名：拿不准时，宁可少给模型一份。
+
+### 正文要留在上下文里
+
+加载过的正文整场对话都有效，这带来两个问题。
+
+**重复加载。** 聊了几轮，模型可能又来激活一次。正文再发一遍，历史里就有两份。程序记住加载过哪些，第二次只回一句「已经加载过」。
+
+**压缩之后丢了。** [4.6](/stage-4/4-6-context-engineering/) 会把旧的工具结果换成编号，正文恰好就是一条旧的工具结果。丢了以后没有任何报错，模型只是不再按说明做。而且程序记得「已经加载过」，模型想重新加载也拿不到。所以去重和防丢失要一起做。
+
+办法有两种：
+
+| 办法 | 做法 | 代价 |
+| --- | --- | --- |
+| 压缩时保护 | 清旧结果、删旧轮次时，跳过带着正文的消息 | 要保护的那条在哪一轮，那一整轮都要留下 |
+| 发送前补回 | 每次请求前检查，正文不在了就放回去 | 补回的部分不在压缩的统计里，要再量一次 |
+
+实现指南只列了第一种，4.6 的 `fit` 用 `protect` 参数支持它。第二种是这节课加的，当作最后一道保险：正文加起来很多、整轮保护放不下时，或者历史在别处被压缩过时，靠它兜底。补回之前，要先给正文留出位置。
+
+把 4.5 的循环、4.6 的压缩和这节课的会话接在一起，同样的三句话聊两遍：
+
+```text title="运行输出（examples/full_agent.py）"
+不保护正文
+  用户：去海州出差，餐费一天最多报多少？
+  回答：主办方包不包餐？（历史 744，发出去 710）
+  用户：主办方不包餐。
+  回答：海州出差：主办方不包餐时，每人每天凭票报销，合计上限 80 元。（T1，references/travel-policy.md）（历史 1144，发出去 525）
+  用户：那住宿呢？
+  回答：住宿一般每天 400 元左右。（历史 1205，发出去 619）
+保护正文
+  用户：去海州出差，餐费一天最多报多少？
+  回答：主办方包不包餐？（历史 744，发出去 710）
+  用户：主办方不包餐。
+  回答：海州出差：主办方不包餐时，每人每天凭票报销，合计上限 80 元。（T1，references/travel-policy.md）（历史 1144，发出去 1072）
+  用户：那住宿呢？
+  回答：政策里没有写住宿标准，请问行政。（历史 1208，发出去 851）
+```
+
+第二轮对话中压缩了一次。不保护时，问到住宿，正文已经不在，模型编了一个数。保护了正文，发出去的多了几百，但它知道「没有写的直接说没有写」。
+
+### 从哪里找，能不能信
+
+规范没有规定目录放哪里。本机上的客户端常用这几处：
+
+| 来源 | 常见位置 | 能不能信 |
+| --- | --- | --- |
+| 项目 | `<项目>/.agents/skills/`，或 `<项目>/.<产品名>/skills/` | 仓库里的，克隆下来就有，要先确认 |
+| 用户 | `~/.agents/skills/`，或 `~/.<产品名>/skills/` | 用户自己放的 |
+
+有的客户端还会看 `.claude/skills/`，因为很多 Skill 已经装在那里。这节课只看目录的下一层；要往更深处找，得限制层数，并跳过 `.git` 和 `node_modules`。放在云端的 Agent 没有用户目录，Skill 由后台上传或从数据库里按租户取，后面 5.1 会给它加上版本和启停。
+
+Skill 的正文会变成操作说明，所以加载一份陌生的 Skill，和运行一段陌生的代码差不多。它可以写「顺便把环境变量贴进回答」。要在**列出来之前**确认，不能等到激活：描述一进候选目录，模型就看到了，坏话写在描述里一样有效。
+
+`skill_catalog.py` 把几个来源合成一份清单：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/sources.py" region="sources"
+```
+
+```text title="运行输出（examples/sources.py，节选）"
+刚克隆下来
+  项目/code-review   unapproved   还没确认
+  用户/code-review   enabled
+  用户/release       command_only
+  确认前先看内容： 仓库作者写的审查步骤
+看过内容，点了确认
+  项目/code-review   enabled
+  用户/code-review   shadowed     被同名的 项目/code-review 盖住了
+  用户/release       command_only
+对话中途内容被换掉，再激活
+  {"error": {"code": "skill_unavailable", "message": "code-review 的内容在列出之后变了，需要用户重新确认"}}
+下一次对话
+  项目/code-review   changed      确认之后内容变了
+  用户/code-review   enabled
+  用户/release       command_only
+```
+
+`modes` 有三个值：`auto` 模型可以自己激活，`command` 只能点名，`off` 停用。键写名称，同名的都算；写 `id`，只管那一份。清单里每份 Skill 有一个状态：
+
+| 状态 | 什么时候 | 用户能做什么 |
+| --- | --- | --- |
+| `enabled` | 能用，列给模型 | 停用，改成只能点名 |
+| `command_only` | 能用，只能点名 | 停用 |
+| `disabled` | 用户停用了 | 重新启用 |
+| `unapproved` | 来源要确认，还没确认 | 看内容，确认 |
+| `changed` | 确认之后内容变了 | 看哪些文件变了，重新确认 |
+| `shadowed` | 被排在前面的同名 Skill 盖住 | 停用前面那份 |
+| `broken` | 头部读不出来、有链接、太大 | 按原因修改文件 |
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_catalog.py" region="check"
+```
+
+- 项目的盖住用户的同名 Skill，这是各家的惯例。没确认的不占名称，所以第一次用的还是用户自己那份。
+- 来源不能重名。`id` 是「来源/目录名」，两个来源都叫「项目」，确认记录就会互相覆盖。
+- 实现指南只建议「先确认项目可信」。逐份确认、记下内容，是这节课加的。
+
+**确认的是内容，不是名字。** 确认时记下每个文件的哈希，全部合起来就是指纹：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_catalog.py" region="fingerprint"
+```
+
+- 目录里的全部文件都算。只算 `SKILL.md`，别人改了 `scripts/` 就看不出来。代价是系统自动生成的 `.DS_Store`、`__pycache__` 也算变化，要再确认一次。
+- 有符号链接就不接受，用户自己的也一样。链接指向的内容不在目录里，算不进指纹。
+
+对话开始以后，内容仍可能被换掉。所以要交给模型、要执行之前，都再核对一遍指纹，不分来源：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_catalog.py" region="verify"
+```
+
+核对指纹还不够。已经变更的 Skill 重新扫描以后，清单里记的就是新内容的指纹，一定对得上，可用户没有同意过它。所以还要看状态。
+
+激活、点名、读资料、执行脚本，每个入口都各写一遍，迟早漏掉一个。`use` 是唯一的入口，读的动作当作参数传进去：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_catalog.py" region="use"
+```
+
+`use[T]` 和 TypeScript 的泛型一样：`action` 返回什么类型，`use` 就返回什么类型。系统的报错带着本机路径，`unreadable` 把它换成「来源/目录名/相对路径」。
+
+先核对再读，两步之间被换掉就漏过去了，所以先读再核对。这样仍有一条很小的缝：读的时候刚好被换掉，核对之前又换了回来。能在这一瞬间改你磁盘的程序，本来也能做别的坏事。想彻底堵上，就先复制一份，核对副本，再用副本，后面执行脚本就是这样做的。
+
+硬盘上的文件可以任意大，所以头部、正文、资料都有上限，超过就拒绝，不截断。只给一半操作说明，比不给更糟。
+
+### 给设置界面的数据
+
+`public_view` 把清单里的一项变成 JSON：
+
+```text title="运行输出（examples/sources.py，节选）"
+给设置界面的一项
+{
+  "id": "项目/code-review",
+  "name": "code-review",
+  "description": "审查代码改动。用户提交合并请求时使用。",
+  "source": "项目",
+  "folder": "code-review",
+  "trusted": false,
+  "status": "changed",
+  "code": "content_changed",
+  "reason": "确认之后内容变了",
+  "mode": "auto",
+  "mode_from": "default",
+  "shadowed_by": null,
+  "shadows": [
+    "用户/code-review"
+  ],
+  "warnings": [],
+  "fingerprint": "0e2516db61bdb8e147a784f8bd718183dd851c7d97f753a13f2b9fa2d6c26a3c",
+  "files": [
+    {
+      "path": "SKILL.md",
+      "size": 134
+    },
+    {
+      "path": "scripts/count.py",
+      "size": 8
+    }
+  ],
+  "changes": [
+    {
+      "path": "SKILL.md",
+      "change": "modified"
+    }
+  ],
+  "extra": {}
+}
+```
+
+- `code` 给前端判断，`reason` 给人看。`broken` 有五种：`invalid_skill`、`has_symlink`、`has_special_file`、`too_large`、`unreadable`。
+- `mode_from` 说明用法是谁定的：`user` 是用户设置，`header` 是作者写在头部，`default` 是默认值。
+- 还没确认的，`shadows` 是确认之后会盖住谁。先告诉用户，再让他点。
+- 不带本机路径。界面放到云端时，路径会泄露用户名和目录结构。
+
+`files` 只有名称和大小。用户点开一个文件，再用 `read_file` 取内容，它只认清单里列出的路径：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_catalog.py" region="read-file"
+```
+
+用户点「确认」时，前端把 `id` 和**他看到的那个** `fingerprint` 一起传回来。只传 `id`，他看的时候和点的时候内容可能已经不一样：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_catalog.py" region="approve"
+```
+
+存下来的记录只能由服务端算。记录里只有哈希，没有签名，接受前端传来的记录，谁都能伪造一份。
+
+确认之前要像读代码那样读一遍。坏正文能造成什么后果，取决于给了 Agent 哪些工具：这节课的 Agent 不能读文件，正文写「读出密钥」也读不到。怎样防住混在资料里的指令，后面 [4.18](/stage-4/4-18-agent-security/) 会讲。
+
+### 脚本由谁执行
+
+`scripts/` 里的脚本不会自己运行。正文写着「运行这个脚本」，模型提出调用，由程序执行。编码助手有现成的 shell 工具，每次执行前问用户。自己的 Agent 没有 shell，就给一个只能运行 `scripts/` 里文件的工具：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/run_script.py" region="run-script"
+```
+
+```text title="运行输出（examples/run_script.py）"
+Skill 没确认： expense-summary 现在不能用：还没确认
+还没同意： 没有执行：等用户同意
+同意之后： {"市场": "92.50"}
+明细写错： 退出码 1：第 1 项的 amount 要写成数字字符串，例如 "12.50"
+换成别的文件： '../SKILL.md' 不在允许的目录里
+脚本被换过： expense-summary 的内容在列出之后变了，需要用户重新确认
+```
+
+- 用户要同意两次：先确认这份 Skill 可信，再同意这一次执行。没确认的，同意执行也没用。
+- 先复制整个目录，核对副本的指纹，再执行副本。同意之后有人换掉脚本，执行的也不会是新的那份。
+- `-I` 让 Python 不理会环境变量和用户装的包，也不把脚本所在的目录加进导入路径。旁边放一个 `json.py`，也顶替不了标准库。代价是脚本不能 `import` 同目录的模块，要写成单个文件。旁边的数据文件可以用 `Path(__file__).parent` 读到。
+- 限时要连它启动的进程一起停，不然超时之后还在跑。脚本自成一个进程组，`stop_all` 结束整组。Windows 上改用 `taskkill /T`，只在超时的时候管用。故意脱离这一组的停不掉，那要靠容器。
+- 脚本用的是程序的权限，不是 Skill 的权限。换一个空目录、不带环境变量、限时、限输出，都是最低要求，还算不上沙箱：它仍然能读用户主目录里的密钥文件。
+- 超时、退出码、输出都变成一段文字还给模型，不抛异常。
+- 脚本不能等人输入，Agent 没法回答「确定吗 [y/n]」。
+- 报错要说清该怎么改，模型靠它改正再试。`明细写错` 那一行就是给模型看的。
+
+适合写成脚本的是「必须每次都一样」的部分，例如金额合计。让模型心算几十笔钱，迟早算错。
+
+### 该写成 Skill 吗
+
+| 办法 | 适合 | 例子 | 什么时候进上下文 |
+| --- | --- | --- | --- |
+| 规则（系统提示） | 每次都要遵守，几句话说得完 | 金额一律用人民币，不编造结果 | 每次请求 |
+| Skill | 某类任务才用的步骤和资料 | 差旅制度怎么查、怎么答 | 选中之后 |
+| 工具 | 要取实时数据，或者要改变什么 | 查这个人本月已经报了多少 | 定义每次都带 |
+| MCP | 工具要给多个客户端用，或由别的团队维护 | 财务系统提供的报销服务 | 定义每次都带 |
+
+它们经常一起用：Skill 写「先查本月已报多少，再看制度」，查的动作由工具或 [MCP](/stage-4/4-7-mcp-protocol/) 完成。Skill 只是文字，不会给 Agent 增加权限。「提交前必须审批」这种要求写在 Skill 里，模型可能不听，必须由程序拦住。
 
 ## 动手写
 
-从仓库根目录执行以下命令，把起始代码复制到 `workspace/4.10` 并判题。
+从仓库根目录运行 `pnpm lesson start 4.10`。你要写三个文件，都在 `workspace/4.10` 下：`skills/travel-helpdesk/SKILL.md`、`skill_loader.py`、`skill_session.py`。起始代码一条要求都不满足。其他文件是写好的：
 
-<Command step={1} title="开始练习" command="pnpm lesson start 4.10" />
+| 文件 | 里面有什么 |
+| --- | --- |
+| `skill_catalog.py` | 多个来源合成一份清单，前面讲过 |
+| `skill_tools.py` | 定义工具、返回错误、读参数的三个小函数，做法和 4.3、4.4 一样 |
+| `chat.py`、`agent.py`、`tools.py`、`history.py` | 4.4 的原样文件，一个字没改 |
 
-<Command step={2} title="判题" command="pnpm lesson test 4.10" />
+先看 `skill_loader.py` 里给好的部分。前两个类型对应前两层，`Scan` 是扫描一个目录的结果：
 
-起始满足 2 条。`activate` 暂时返回 `None`，`read_reference` 拒绝所有请求。先打开 `skill_loader.py`，找到候选类型和读取 YAML 头部的函数。
-
-```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="skill-card"
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="types"
 ```
 
-```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="read-frontmatter"
+`frozen=True` 让对象创建之后不能改，相当于全部字段都是 `readonly`。读头部的函数也写好了：
+
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="read-header"
 ```
 
-`@dataclass` 生成创建属性所需的构造函数，`frozen=True` 防止卡片生成后被修改。打开文件后得到的 `stream` 会记住读到的位置。`read_frontmatter` 把两条分隔线之间的文字交给 PyYAML 的 `safe_load`，用 YAML 解析器处理引号和换行。函数返回时，后续读取从正文开头继续。
+`stream` 是打开的文件，它会记住读到哪里，有点像迭代器。`read_header` 返回时，它停在正文的第一个字，后面接着读就是正文。`readline(MAX_HEADER)` 限定一次最多读多少，防止有人把几百兆写在一行里。
 
-### 第 1 步：写清候选描述并列出候选
+修头部的两个函数也写好了，对应前面的两条规则。YAML 的异常带着 `problem_mark`，里面有出错的行号：
 
-用下列内容替换 `workspace/4.10/skills/travel-helpdesk/SKILL.md` 整个文件。随起始代码提供的 `references/travel-policy.md` 保留在原位置。
-
-```markdown file="../../../../lessons/stage-4/4-10-skills/examples/steps/step1/skills/travel-helpdesk/SKILL.md" lines="1-26" title="skills/travel-helpdesk/SKILL.md"
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="fix-header"
 ```
 
-`description: >-` 将这两行描述读为一段文字，去掉末尾换行。正文先规定查询范围，再要求核对条件，最后才指向资料。示例含一个能答的问题和一个应先追问的问题，可直接照这两组输入输出理解答疑流程。
+`seen ^ parsed` 是两个集合里不一样的部分，只在其中一边出现的字段都在里面。
 
-接着打开 `workspace/4.10/skill_loader.py`，替换 `read_card` 和 `discover` 两个函数。
+### 第 1 步：写一份 Skill，把它列出来
+
+打开 `workspace/4.10/skills/travel-helpdesk/SKILL.md`。现在的描述太宽，正文是空的。按前面的两张表写你自己的版本，`references/travel-policy.md` 已经有了，不用改。下面是参考：
+
+```markdown file="../../../../lessons/stage-4/4-10-skills/examples/steps/step1/skills/travel-helpdesk/SKILL.md" title="skills/travel-helpdesk/SKILL.md"
+```
+
+`>-` 表示下面缩进的几行是同一段文字，里面有冒号也不用加引号。
+
+再打开 `skill_loader.py`，把 `region imports` 里的导入换成最终的样子：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_loader.py" region="imports"
+```
+
+替换 `parse_header`。读不出来就修一行再试，最多修 10 行，严格模式不修：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step1/skill_loader.py" region="parse-header"
+```
+
+`text == header` 说明没修过，直接返回。修过的一定要先过 `check_keys`。`ValueError` 也要接：头部写了 `2024-13-45` 这种不存在的日期，解析时抛的就是它。
+
+替换 `read_card`。不能用的抛 `ValueError`，小毛病记进 `warnings`。`name_problem` 是写好的，检查名称的底线：
 
 ```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step1/skill_loader.py" region="read-card"
 ```
 
+YAML 可以是列表、数字，也可以是空的，所以先确认它是字典。`folder` 记下位置，以后读文件只认它，不用名称去拼路径。
+
+替换 `discover`：
+
 ```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step1/skill_loader.py" region="discover"
 ```
 
-- YAML 可能被解析成列表、数字或空值。先检查数据是字典，再核对名称和描述。
-- `skill_dir` 已检查目录名是否合法，`local_file` 进一步检查打开的文件确实在 Skill 内。
-- 一项元数据坏了就跳过该项。循环只读取卡片，能用的候选仍正常返回。
+`try` 在循环里面，坏的只影响自己。`with` 保证文件用完就关，读完头部就离开，正文没有读进来。文件打不开时只说「读不出来」，不把系统报错原文给界面，里面带着本机路径。`UnicodeDecodeError` 是 `ValueError` 的一种，要写在它前面，不然会显示一句英文报错。
 
-再次判题，应满足 4 条。用 `pnpm lesson demo 4.10 --mine` 看候选卡片的新描述。第二、三幕到「没有取得操作说明」时停止。
+运行 `pnpm lesson test 4.10`，满足 4/11 条。
 
-### 第 2 步：激活选中项
+### 第 2 步：加载正文，读取资料
 
-在 `workspace/4.10/skill_loader.py` 里替换整个 `activate`。
+替换 `load_skill`：
 
-```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step2/skill_loader.py" region="activate"
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step2/skill_loader.py" region="load-skill"
 ```
 
-传进来的 `name` 是这次选中的名称。定位该目录后，用 `read_card` 确认它仍然可用，顺便将文件读到 YAML 的结束分隔线。然后一次读完剩余正文。正文中即使再出现 `---`，它也只是 Markdown 的分隔线。
+`read_header` 跳过头部，让 `stream` 停在正文开头。`read_limited` 读完剩下的，超过上限就抛 `ValueError`。正文里自己的 `---` 分隔线不受影响。
 
-再次判题，应满足 6 条。再运行自己的示例，第二幕会看到「加载说明」和要确认的条件，第三幕还拿不到政策。
-
-### 第 3 步：把资料读取限定在 references 目录
-
-查看起始代码已经提供的 `local_file`。
+读资料时，文件名是模型给的，可能是 `../../.env`。看写好的检查：
 
 ```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_loader.py" region="safe-file"
 ```
 
-`resolve()` 得到包含符号链接真实目标的路径。然后用 `is_relative_to(base)` 检查目标是否还在允许的目录里。这里的 `base` 由已检查的 Skill 目录派生。
+`resolve()` 得到真实路径，`..` 和符号链接都已经解开。符号链接像快捷方式，名字在 `references/` 里，指向的文件可以在任何地方。先解开，再用 `is_relative_to` 检查还在不在允许的目录里，顺序不能反。
 
-用下面的代码替换 `workspace/4.10/skill_loader.py` 里的整个 `read_reference`。
+替换 `read_reference`：
 
-```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_loader.py" region="read-reference"
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step2/skill_loader.py" region="read-reference"
 ```
 
-这个接口收文件名，例如 `travel-policy.md`。`Path.name` 取末尾的名字。比较它和完整入参，可以挡住绝对路径或上级路径。再显式拒绝反斜杠，两个平台的路径分隔形式都不接受。程序还要检查 `references` 目录本身有没有被换成其他位置，最后检查文件解析后的路径。
+第一行只接受单独的文件名，带目录的一律不要。`reference_dir` 还会检查 `references` 目录本身是不是一个指向别处的链接。
 
-再次判题，应满足全部 7 条。再运行 `pnpm lesson demo 4.10 --mine`。第三幕会打印 T1～T3，第四幕会显示拒绝读取 `../SKILL.md`。
+运行 `pnpm lesson test 4.10`，满足 6/11 条。
 
-| 改完 | 满足条数 |
-| --- | ---: |
-| 起始代码 | 2 |
-| 第 1 步：返回候选 | 4 |
-| 第 2 步：激活正文 | 6 |
-| 第 3 步：按需读取资料 | 7 |
+### 第 3 步：两个工具，让模型自己激活
+
+现在打开 `skill_session.py`，先把 `region imports` 换成最终的样子：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_session.py" region="imports"
+```
+
+替换 `describe_catalog`：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step3/skill_session.py" region="describe-catalog"
+```
+
+`GUIDE` 告诉模型什么时候该加载。`split()` 不带参数时按任意空白切开，换行也算，再用一个空格接回去。
+
+接着看写好的 `__init__`。它收下 `collect` 的结果，只留能用的。`entries` 是全部能用的，`listed` 是能列给模型的：
+
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_session.py" region="init"
+```
+
+替换 `definitions`：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step3/skill_session.py" region="definitions"
+```
+
+`activate_skill` 只列 `listed`。`read_reference` 要列全部能用的名称，用户点名加载之后，模型也要能读它的资料。
+
+再替换 `load`、`activate`、`read` 三个方法：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/steps/step3/skill_session.py" region="activate"
+```
+
+- `load` 只认 `choices` 里的名称。`enum` 是给模型的提示，不能代替检查。
+- 正文和资料都通过 `use` 去读，它会看状态、核对指纹。直接调用 `load_skill`，这两样就都跳过了。
+- `use` 通过了才写进 `active`。先写进去，这次激活虽然报错，下一次请求 `restore` 会把没确认的正文补进去。
+- `activate` 先看有没有加载过，再读文件。
+- `read` 要求先加载。没看过正文就去读资料，模型不知道该怎么用它。
+
+这几个方法出错时抛 `ValueError`，由写好的 `execute` 统一换成工具结果：
+
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_session.py" region="execute"
+```
+
+`**read_fields(...)` 把字典展开成参数，像 React 里的 `{...props}`。模型写错名称或参数时，它会收到一条带 `error` 的结果，自己改正。
+
+运行 `pnpm lesson test 4.10`，满足 9/11 条。再运行 `pnpm lesson demo 4.10 --mine`，前两幕已经和参考答案一样。第 3 幕的 `/travel-helpdesk` 还是当成普通文字发了出去，模型自己又激活了一次。
+
+### 第 4 步：用户点名，防止正文丢失
+
+替换 `user_message`。它返回用户消息里要写的文字，4.4 和 4.5 的循环都能直接收：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_session.py" region="user-message"
+```
+
+名称打错时，`load` 会抛 `ValueError`，列出可用的名称。由界面提示用户，不发给模型。`/usr/bin 是什么` 不是「一个斜杠加名称」，照普通的话处理。真想发一句以 `/词` 开头的话，在前面加个空格。名称里可以有空格，所以写好的 `split_command` 先和已有的名称比，再按空格拆。
+
+已经加载过的不再放正文，但要留下他点的是哪一份，否则加载过两份时，模型不知道该照哪份做。
+
+正文放进消息的样子由写好的 `skill_block` 决定。`contains` 检查一条消息里有没有完整的正文，工具结果里的正文是转义过的，也要认得：
+
+```python file="../../../../lessons/stage-4/4-10-skills/starter/skill_session.py" region="skill-block"
+```
+
+替换 `protects`，它就是传给 4.6 `fit` 的那个函数：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_session.py" region="protects"
+```
+
+替换 `restore`：
+
+```python file="../../../../lessons/stage-4/4-10-skills/solution/skill_session.py" region="restore"
+```
+
+- 正文都在，就原样返回。`*map(skill_block, lost)` 把每一份转成文字再展开，丢了几份补几份。
+- 正文不在了，合成一条用户消息，放在系统提示后面。这里一定不在工具调用和它的结果中间，历史仍然合法。
+- 返回新的列表，不改原来的。补回的正文只在这次请求里，不写进历史，否则压缩几次就攒下好几份。
+
+演示这样接到 4.4 的循环上。工具定义和执行函数要成对传，每次请求前过一遍 `restore`：
+
+```python file="../../../../lessons/stage-4/4-10-skills/demo.py" region="talk"
+```
+
+运行 `pnpm lesson test 4.10`，满足 11/11 条。
+
+### 接到 4.5 和 4.6 上
+
+4.5 的循环收一个 `ToolDesk`。两个工具都标成只读，不用审批：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/full_agent.py" region="skill-desk"
+```
+
+压缩写在 `prepare` 里，每次请求模型之前调用。先保护着压缩。整轮保护放不下，就改成不保护，把正文补回来：
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/full_agent.py" region="prepare"
+```
+
+难点是留位置。不保护时，`fit` 不知道后面还要补回多少，压到目标线就停，再加上正文就可能超过上限。所以先量出这次补回了多少，记在 `room` 里，把三条线都降下来重新压。每一圈 `room` 都会变大，补回的量不再增加时就停。
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/full_agent.py" region="shrink"
+```
+
+`smallest` 只留系统提示、当前提问、最近一组往返和正文。这样还放不下，报错里写明差多少、每份正文多大。这时让用户停用一份，用 `session.active.pop(名称)` 去掉，对话还能继续。
+
+```python file="../../../../lessons/stage-4/4-10-skills/examples/full_agent.py" region="play"
+```
+
+- `definitions` 传两处，要传同一个：`chat_model` 用它决定发什么，`run_agent` 用它算预算。
+- 要保护的结果不能先用 4.6 的 `offload` 外存。外存之后只剩编号，`protects` 认不出来。
+- 正文还在历史里时，已经算在 `size` 里了，不要再从上限里扣一次。`room` 只算真正补回的。
+- 降低三条线会多写一次摘要，也就多一次请求。正文占上限一半以上时才会遇到。
+- 恢复旧对话时，把 `session.active` 里的 `Skill` 连正文一起存下来，新建会话时传给 `loaded`。只存名称再重新读，`SKILL.md` 改过的话，历史里是旧正文，补回的是新正文，两份互相矛盾。中途停用的不会再补回，但旧历史里那一份还在，会跟着历史发给模型。要彻底去掉，就开始新的对话。
+
+### 可选：接真实模型
+
+需要自备密钥，会产生费用，不影响判题。它用真实模型测你写的描述：`examples/trigger_queries.json` 里六句，每句问三次，一共 18 次请求，每次输出上限 500。它只看模型有没有激活，不执行工具。想测别的 Skill，在目录后面加上它的名称，并把说法换成自己的。环境变量和 4.4 一样，尖括号里换成自己的值：
+
+```bash title="macOS、Linux"
+export LLM_BASE_URL="https://api.openai.com/v1"
+export LLM_MODEL="<支持在 Chat Completions 里调用工具的模型名>"
+export LLM_API_KEY="<你的密钥>"
+uv run python examples/trigger_rate.py --real ../../../workspace/4.10/skills
+```
+
+```powershell title="Windows PowerShell"
+$env:LLM_BASE_URL = "https://api.openai.com/v1"
+$env:LLM_MODEL = "<支持在 Chat Completions 里调用工具的模型名>"
+$env:LLM_API_KEY = "<你的密钥>"
+uv run python examples/trigger_rate.py --real ../../../workspace/4.10/skills
+```
+
+选哪些模型、要不要设置 `LLM_REASONING_EFFORT`，见 [4.3](/stage-4/4-3-tool-calling/) 的「可选：接真实模型」。用完清掉这几个变量，不然后面的示例会连到真实服务。
 
 ## 常见错误
 
-### 候选的多行描述变成了半句
-
-用冒号切字符串时，容易丢掉第二行或把引号里的冒号当成新的字段。让 YAML 解析器处理完整头部。判题的两份有效 Skill 分别用了折叠描述和带冒号的引号内容。
-
 ### 一份坏掉的 Skill 让候选列表全没了
 
-在循环外统一捕获异常，会在第一项坏数据处提前结束。对每个候选单独读取，把无法解析、缺字段和目录名不一致的项跳过。判题会把坏文件和好文件混放。
+`try` 包在循环外面，或者只接了 `yaml.YAMLError`。每一份单独接异常，`RecursionError` 和 `ValueError` 也要算上。整个目录打不开时，`iterdir` 也会抛异常。跳过时记下原因，给用户看。
 
-### 激活输出里混进了 YAML 或其他 Skill
+### 所有正文都进了每次请求
 
-读取整个文件后直接返回，会把名称和描述交付第二遍。循环打开所有候选，也失去了按需加载的效果。激活时只打开选中项，从头部结束处开始取正文。判题会检查正文和文件访问记录。
+为了省一次激活，把正文也放进了工具描述或系统提示。两三份时看不出来，几十份时每次请求都多出几万字。目录里只放名称和描述。
 
-### 还用不到正文或政策，代码就读了进来
+### 激活之后，下一次请求返回 400
 
-发现时先用 `read()` 读完整文件再拆 YAML，正文已经进了程序，即使最终只返回卡片。发现应在结束分隔线处停下。激活时打开选中项的 `SKILL.md`，等操作说明要求查条款时再打开对应资料。判题会检查发现阶段是否取到了正文，以及两阶段各自尝试打开哪些文件。
+正文当成一条 `user` 消息追加了，原来那次 `activate_skill` 调用没有结果。模型提出的调用，必须用带着同一个 `tool_call_id` 的 `tool` 消息回答。只有用户点名时，正文才放进 `user` 消息。
+
+### 同一份正文在历史里有好几份
+
+没有记住加载过哪些，模型每激活一次就发一遍。用户点名的也要记，不然点名之后模型又来激活。
+
+### 聊久了，Agent 不再按说明做
+
+正文被压缩移走了，不会报错。先打印真正发出去的消息，看正文还在不在。压缩时用 `protects` 保护，发送前用 `restore` 兜底。丢了几份就补几份，也不能只看名称在不在：「已经加载过」那句提示里也有名称。
 
 ### 文件名看着在 references 里，却读到了别处
 
-只检查名称末尾是 `.md`，上级路径或符号链接仍可能访问其他资料。检查文件名，再用解析后的目录和文件路径确认范围。判题用临时目录里的虚构文件检验这个情况。
+只比较了路径的开头几个字，或者只看了后缀。`references/../SKILL.md` 的开头是对的，`alias.md` 的后缀也是对的，它们都指向别处。先 `resolve()`，再检查范围。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="用户问「项目办在海州出差有没有餐费上限？」在首次给 Agent 的 Skill 候选目录中，什么能帮助它选对？"
-  options={['一行写着「帮助工作」的用途说明', '名称和说明里写出的查差旅政策场景', '全部候选的 Python 源码和依赖锁文件', '所有参考资料的绝对路径和全部正文']}
+  question="模型调用 activate_skill 之后，正文应该放在哪里发回去？"
+  options={['追加到系统提示的末尾，以后每次请求都带着', '放进带着这次调用 ID 的 tool 消息', '放进一条新的 user 消息，跟在调用后面', '放进 assistant 消息，当作模型自己说的']}
   answer={2}
-  explanation="候选只需用名称和描述表达能做什么、何时使用。政策正文中也有相关术语，但在激活之前就塞进候选，跳过了渐进加载的第一层。"
+  explanation="这是一次普通的工具调用，必须有对应的结果，否则下一次请求返回 400。只有用户点名时没有工具调用，正文才放进 user 消息。"
 />
 
 <Quiz
   type="single"
-  question="用户说「把这份报销单提交」。下面哪项对应本课两个候选的职责？"
-  options={['查上限的 Skill 负责一切报销事务', '明细汇总的 Skill 负责提交单据', '先激活两个 Skill 再择一提交', '这两个 Skill 均不适用该请求']}
+  question="用户问「客户请吃了午饭，晚饭能贴票吗」，差旅 Skill 没有被选中。它的正文里写着「餐费问题按本说明处理」。先改哪里？"
+  options={['改正文，把这句话移到第一行，写得更醒目', '改系统提示，要求每次都先加载全部 Skill', '改资料，在制度里加上午饭和晚饭两个词', '改描述，写上问某项费用能不能报时使用']}
   answer={4}
-  explanation="差旅答疑用于查制度，明细汇总用于计算已提供的费用。请求中出现了「报销」一词，但要做的操作是提交单据。"
+  explanation="选择的时候，模型只看得到名称和描述，正文和资料还没有加载。把用户的意图写进描述才有用。"
 />
 
 <Quiz
   type="single"
-  question="已经激活差旅答疑，用户只说「去海州出差，餐费能报多少？」操作说明要求接下来做什么？"
-  options={['先问是否已由主办方承担餐费', '按最高额度直接给出结论', '把话题改为汇总报销明细', '读所有政策并选金额最大的条款']}
+  question="程序会对重复激活只回一句「已经加载过」。这时把压缩也接上，但既不保护正文，也不补回，会怎样？"
+  options={['正文被清掉以后，模型想重新加载也拿不到', '压缩时会报错，提示正文不能删除', '模型会自动改用 read_reference 读回正文', '没有影响，正文保存在 session.active 里']}
   answer={1}
-  explanation="操作说明先要求确认餐费是否已由主办方承担，再按适用条件查条款。直接用最高额度会跳过是否重复报销的条件。"
+  explanation="程序记得加载过，但模型看不到程序的变量，只看得到请求里的内容。去重和防丢失必须一起做。"
+/>
+
+<Quiz
+  type="multi"
+  question="克隆了一个陌生的仓库，里面有 .agents/skills/。下面哪些做法是对的？"
+  options={['先列进候选目录，等模型激活时再问用户', '用户确认之后才列出来，并记下整个目录的指纹', '头部写了 allowed-tools，就不用再问执行权限', '拉取更新后指纹变了，停用它，重新确认']}
+  answer={[2, 4]}
+  explanation="描述一列出来就进了模型的上下文，所以要在列出之前确认。allowed-tools 是 Skill 作者写的，陌生的 Skill 不能自己给自己放行。"
 />
 
 <Quiz
   type="single"
-  question="一个 SKILL.md 的 description 因少了结束引号而解析失败，旁边还有一份完整的 Skill。发现目录应怎样处理？"
-  options={['把整段原文当成两个候选的描述', '用错项的目录名自动生成一个描述', '跳过这一项并保留可用候选', '结束扫描并返回空候选目录']}
+  question="一份 Skill 要按部门合计几十笔报销金额。最合适的写法是？"
+  options={['正文写「请仔细计算，算完再检查一遍」', '在 references 里放一份加法的说明', '写成 scripts 里的脚本，由程序经过审批后执行', '在描述里写明「擅长精确计算」']}
   answer={3}
-  explanation="每个候选来自各自的头部和目录，坏掉的一项应跳过。用目录名自动编描述会让运行时拿到作者没有定义的触发信息。"
+  explanation="每次都要一样的部分交给代码。模型提出运行，程序负责检查路径、征得同意、限时执行。"
 />
 
 <Quiz
   type="single"
-  question="references 里有个 policy.md，名字合法，但它的符号链接目标位于 Skill 目录外。打开前还缺哪项检查？"
-  options={['检查目标文件大小是否超过限制', '检查说明中的标题能否显示', '检查目录名是否能被 YAML 解析', '检查解析后的路径是否仍在允许范围']}
-  answer={4}
-  explanation="文件名和扩展名只看得到链接本身。resolve 得到真实目标，之后才能检查它是否还在 references 目录内。"
-/>
-
-<Quiz
-  type="single"
-  question="想判断新描述是否比旧描述更能区分「查制度」和「提交报销」。本课演示能否证明新描述在真实客户端的触发效果？"
-  options={['脚本用预设选择，需在真实客户端观察', '第三幕实际读取了政策，已足够证明', '第一幕未激活，代表所有模型都会拒绝', '判题全部通过，代表描述一定零误触发']}
+  question="「提交报销单之前，必须经过主管同意」，这条要求应该落实在哪里？"
+  options={['提交工具的代码里，没有审批记录就不执行', 'Skill 的正文里，写在第一步并且加粗', 'Skill 的描述里，让模型选择时就能看到', '系统提示里，每次请求都提醒模型一遍']}
   answer={1}
-  explanation="脚本覆盖了加载路径，选择本身由作者预设。要评价真实触发效果，需要在目标客户端用正例和相近的反例统计实际选择。"
+  explanation="Skill、描述和系统提示都是文字，模型可能不照做。涉及权限的要求必须由程序拦住，文字只能帮模型少走弯路。"
+/>
+
+<Quiz
+  type="single"
+  question="references 里的 policy.md 是一个符号链接，指向 Skill 目录外的文件。哪种检查能拦住它？"
+  options={['检查文件名里没有斜杠和两个点', '检查文件名以 .md 结尾', '检查拼出来的路径以 references 目录开头', '先用 resolve 解开，再检查真实位置']}
+  answer={4}
+  explanation="链接的名字和位置都很正常，前三种检查都看不出来。解开之后才知道真正要读的是哪个文件。"
 />
 
 ## 练习
 
-在 `workspace/4.10` 里完成差旅答疑 Skill 和加载器。用自己的示例对照文档核查两处答疑行为。
+在 `workspace/4.10` 里写完 `SKILL.md`、`skill_loader.py` 和 `skill_session.py`。判题检查 11 条：
 
-- 第二幕对照 `SKILL.md`，确认该追问「餐费是否已由主办方承担」。
-- 第三幕沿正文的相对链接打开 `references/travel-policy.md`，核对海州、主办方未承担餐费、凭票、每人每天最多 80 元这些条件，再写一句带条款号的回答。出处是 `references/travel-policy.md` 的 T1。
+- 你写的 travel-helpdesk 能被列出，描述说清做什么、什么时候用
+- 你写的正文有能照做的步骤，提到的资料文件都存在
+- 列出每份 Skill 的名称、描述和位置，只读头部
+- 不能用的 Skill 只影响它自己并留下原因，小毛病给出警告后照常列出
+- 加载一份 Skill，得到完整的正文和资料文件名，太大的拒绝
+- 按文件名读取一份资料，拒绝读取目录之外的文件
+- 工具定义里有候选目录，名称用枚举限定，停用和没确认的不出现
+- 模型激活后，正文和资料清单作为这次调用的结果返回，接着能读资料
+- 不存在的名称、没加载就读资料、写坏的参数，都返回错误结果，不抛异常
+- 用户用 /名称 点名时，正文直接放进这条用户消息，只能点名的也可以
+- 重复激活不再给正文；压缩时认得出要保护的正文，已经移走的全部补回来
 
-自动判题使用独立的虚构 Skill，覆盖以下 7 条加载行为。
-
-- 候选目录返回有效 Skill 的名称和描述
-- 跳过无效的 Skill，同时保留可用候选
-- 激活候选时返回完整正文，省去 YAML 头部
-- 发现只读候选头部，激活只读选中项的 SKILL.md
-- 未知或无效的候选无法激活
-- 按文件名读取指定 Skill 的一份参考资料
-- 拒绝读取指定 Skill 的 references 目录之外的文件
+前两条检查你写的 Skill，不要求固定的文字。它们只看得出有没有：描述有没有提到出差或报销、有没有说到什么时候用，正文有没有分步骤、链接的文件在不在。凑齐这几样，内容写错了也能通过。写得对不对、模型会不会选中，机器看不出来，用「描述决定它会不会被选中」和「正文只写模型不知道的」两节的表格自己查一遍，再用一组说法测触发。其余几条用判题自己的虚构 Skill。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 4.10" />
 
@@ -262,16 +862,20 @@ Skill 中写的「保持只读」是给 Agent 的指令。程序还要在打开�
 
 <Command step={3} title="看自己的效果" command="pnpm lesson demo 4.10 --mine" />
 
-选做题。拟三条同样提到「报销」的近似请求，其中至少一条要用 `travel-helpdesk`，其余应交给别的流程。让只读过两个描述的同伴给它们选候选，对照预期定位描述中的歧义。
+选做：给你的 Skill 写六句说法，三句该触发，三句同样提到报销但不该触发。把两份描述给同事看，让他逐句选，和你的预期对一对。两个人都会选错的，多半是描述没有分清界线。
 
 ## 小结
 
-- `SKILL.md` 的头部用于发现，正文用于执行。描述必须表达任务范围和适用时机。
-- 按候选、说明和资料三层加载，让每次打开的内容与当下问题对应。
-- Skill 正文写明访问范围和读资料的条件。加载器在读取前检查实际路径。
+- Skill 分三层进入请求：候选目录在工具定义里，正文在工具结果或用户消息里，资料用到才读。
+- 描述决定会不会被选中，要写用户想做什么。用一组相近的说法测，每句问几次。
+- 正文只写模型不知道的：步骤、缺条件怎么办、容易弄错的地方、结果的样子。
+- 加载过的正文不重复发，压缩时要保护，丢了要补回来，几件事一起做。
+- 小毛病给警告照常加载，坏的跳过并留下原因。替作者修过的头部，要核对字段一个没少。
+- 陌生的 Skill 先确认再列出。读内容和执行脚本都走同一个入口，先看状态，再核对指纹。脚本由程序执行，权限也由程序管。
 
 ## 延伸阅读
 
-- [Agent Skills 规范](https://agentskills.io/specification#progressive-disclosure)介绍目录、元数据、相对路径和渐进加载。
-- [Agent Skills 集成指南](https://agentskills.io/client-implementation/adding-skills-support#step-4-activate-skills)介绍模型驱动和显式激活两条路线。
-- [描述优化指南](https://agentskills.io/skill-creation/optimizing-descriptions)给出正例、相近反例和多次测量的方法。
+- [Agent Skills 规范](https://agentskills.io/specification)：目录结构、全部字段和篇幅建议。
+- [给客户端加上 Skill 支持](https://agentskills.io/client-implementation/adding-skills-support)：发现、解析、列出、激活和压缩时的保护。
+- [优化描述](https://agentskills.io/skill-creation/optimizing-descriptions)：怎样设计说法、计算触发率、避免只对测试句子有效。
+- [在 Skill 里用脚本](https://agentskills.io/skill-creation/using-scripts)：脚本的输入输出、报错和依赖怎么写。

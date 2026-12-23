@@ -56,6 +56,22 @@ class TestInstanceLock:
         with hold_instance_lock(str(tmp_path / "b.db")), hold_instance_lock(str(tmp_path / "c.db")):
             pass
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows 建符号链接需要额外权限")
+    def test_symlink_uses_the_same_lock(self, tmp_path: Path) -> None:
+        (tmp_path / "real.db").touch()
+        (tmp_path / "link.db").symlink_to(tmp_path / "real.db")
+        with hold_instance_lock(str(tmp_path / "real.db")):
+            with pytest.raises(InstanceLockError, match="正被另一个实例使用"):
+                with hold_instance_lock(str(tmp_path / "link.db")):
+                    pass
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows 建符号链接需要额外权限")
+    def test_dangling_symlink_is_refused(self, tmp_path: Path) -> None:
+        (tmp_path / "dangling.db").symlink_to(tmp_path / "missing.db")
+        with pytest.raises(InstanceLockError, match="符号链接"):
+            with hold_instance_lock(str(tmp_path / "dangling.db")):
+                pass
+
     @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="只读权限对 root 不生效")
     def test_readonly_lock_file(self, tmp_path: Path) -> None:
         lock = tmp_path / "r.db.lock"

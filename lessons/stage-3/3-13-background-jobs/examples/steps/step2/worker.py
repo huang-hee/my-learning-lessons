@@ -1,11 +1,20 @@
 """独立消费者，一次只处理一个摘要任务。"""
 
+# region imports
 import asyncio
+import logging
+import random
 from collections.abc import Awaitable, Callable
 
-from job_store import Job, JobStore
+from job_store import InsufficientQuota, Job, JobStore, PermanentFailure, TransientFailure
+from psycopg import OperationalError
 
+logger = logging.getLogger(__name__)
 Summarize = Callable[[str], Awaitable[str]]
+# 已知过一会儿多半会恢复的错误：限流和 5xx、超时、连接断开、数据库连不上或等锁超时。
+# 没列在这里的都不重试
+RETRYABLE = (TransientFailure, TimeoutError, ConnectionError, OperationalError)
+# endregion imports
 
 
 class Worker:
@@ -29,8 +38,12 @@ class Worker:
                 if done:
                     task.result()
                     return
-                if not await self.store.renew(job):
-                    return
+                try:
+                    if not await self.store.renew(job):
+                        return
+                except OperationalError as error:
+                    # 少续一次不要紧，租约还没到期就等下一次心跳
+                    logger.warning("这次续租没有成功：%s", error)
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -41,9 +54,16 @@ class Worker:
     async def process(self, job: Job, stop: asyncio.Event) -> None:
         try:
             await self.process_with_heartbeat(job, stop)
+        except RETRYABLE as error:
+            longest = 2 ** min(job.attempts - 1, 6)
+            delay = longest * random.uniform(0.5, 1)
+            await self.store.fail(job, repr(error), retry_after=delay)
+        except PermanentFailure as error:
+            await self.store.fail(job, repr(error), retry_after=None)
         except Exception as error:
-            delay = 2 ** min(job.attempts - 1, 6)
-            await self.store.fail(job, type(error).__name__, retry_after=delay)
+            # 没有预料到的多半是程序错误，重试只会重复付费。留下堆栈，进死信等人处理
+            logger.exception("任务 %s 遇到没有预料到的错误", job.id)
+            await self.store.fail(job, repr(error), retry_after=None)
 
     # endregion process-job
 
@@ -54,6 +74,8 @@ class Worker:
             if item is None:
                 await self.store.finish(job)
                 return
+            if not await self.store.can_charge(job):
+                raise InsufficientQuota("额度不足")
             summary = await self._model(item.document)
             if not await self.store.commit_summary(job, item.position, summary):
                 return

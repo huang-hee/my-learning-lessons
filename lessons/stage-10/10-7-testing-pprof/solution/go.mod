@@ -1,3 +1,3 @@
-module example.com/go-testing-pprof
+module lesson/10-7-testing-pprof
 
 go 1.23

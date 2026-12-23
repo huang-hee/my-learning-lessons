@@ -23,6 +23,7 @@ import {
   isWindows,
   localPostgres,
   NO_POSTGRES,
+  semaphoresFrom,
   tempDir,
   until,
 } from './services-helpers.ts';
@@ -35,16 +36,6 @@ async function withClient<T>(url: string, run: (client: Client) => Promise<T>): 
   } finally {
     await client.end();
   }
-}
-
-/**
- * 系统里现有 System V 信号量的键。只有 macOS 的 PostgreSQL 用它，
- * Linux 上用的是不会留在系统里的 POSIX 信号量，返回空集合
- */
-function semaphoreKeys(): Set<number> {
-  if (process.platform !== 'darwin') return new Set();
-  const { stdout } = spawnSync('ipcs', ['-s'], { encoding: 'utf8' });
-  return new Set([...stdout.matchAll(/\b0x[0-9a-f]{8}\b/gi)].map(([key]) => Number(key)));
 }
 
 async function databaseNames(url: string): Promise<string[]> {
@@ -229,7 +220,6 @@ describe.skipIf(localPostgres === undefined)(`本机安装的 PostgreSQL${NO_POS
   it.skipIf(isWindows)(
     '主进程被 kill -9 后，收尾时清掉它留下的共享内存和信号量',
     async () => {
-      const semaphoresBefore = semaphoreKeys();
       const pg = await startPostgres({ env: cleanEnv(), sources: ['local'] });
       const dataDir = await withClient(pg.url, async (client) =>
         String(
@@ -241,12 +231,8 @@ describe.skipIf(localPostgres === undefined)(`本机安装的 PostgreSQL${NO_POS
       const postmaster = Number(lines[0]);
       const [key = 0, id = 0] = (lines[6] ?? '').trim().split(/\s+/).map(Number);
       expect(id).toBeGreaterThan(0);
-      // 信号量的键从共享内存的键往后排。键取自数据目录的 inode，别的实例的键可能正好相邻，
-      // 所以只认这个实例启动以后才出现的
-      const ownSemaphores = [...semaphoreKeys()].filter(
-        (value) => value > key && value <= key + 32 && !semaphoresBefore.has(value),
-      );
-      if (process.platform === 'darwin') expect(ownSemaphores).not.toHaveLength(0);
+      const ownSemaphores = () => semaphoresFrom(key).filter((item) => item.creator === postmaster);
+      if (process.platform === 'darwin') expect(ownSemaphores()).not.toHaveLength(0);
       // 先结束主进程：先结束子进程的话，主进程会立刻重启其余子进程，名单就过期了。
       // 主进程没了以后子进程会自己退出，可能赶在这里之前
       const children = childPids(postmaster);
@@ -263,8 +249,7 @@ describe.skipIf(localPostgres === undefined)(`本机安装的 PostgreSQL${NO_POS
       expect(existsSync(dataDir)).toBe(false);
       const memory = spawnSync('ipcs', ['-m'], { encoding: 'utf8' }).stdout;
       expect(memory.split(/\s+/)).not.toContain(String(id));
-      const left = semaphoreKeys();
-      expect(ownSemaphores.filter((value) => left.has(value))).toEqual([]);
+      expect(ownSemaphores()).toEqual([]);
       await pg.stop();
     },
     120_000,

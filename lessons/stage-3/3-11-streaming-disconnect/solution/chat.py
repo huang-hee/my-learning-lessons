@@ -43,6 +43,7 @@ async def chat(
 # region response
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 HEARTBEAT = format_sse_event(comment="ping")
+CLEANUP_SECONDS = 3
 
 
 def sse(event: str, data: dict[str, str]) -> bytes:
@@ -59,7 +60,7 @@ class ManagedSSE(EventSourceResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            with anyio.CancelScope(shield=True):
+            with anyio.move_on_after(CLEANUP_SECONDS, shield=True):
                 async with aclosing(self.upstream), aclosing(self.events):
                     pass
 
@@ -96,7 +97,7 @@ async def events(
     finally:
         next_chunk.cancel()
         shutdown.cancel()
-        with anyio.CancelScope(shield=True):
+        with anyio.move_on_after(CLEANUP_SECONDS, shield=True):
             await asyncio.gather(next_chunk, shutdown, return_exceptions=True)
             await chunks.aclose()
 
