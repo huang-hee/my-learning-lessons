@@ -51,6 +51,18 @@ final class Threads {
                 .toList();
     }
 
+    /**
+     * 判题工具、JDK 自己的线程，里面没有练习代码。Grade.within 的线程运行的是练习代码，不算。
+     * 堆满时也要能判断，所以不看调用栈，那要申请内存。
+     */
+    static boolean isTool(Thread thread) {
+        String name = thread.getName();
+        return name.startsWith("surefire-")
+                || name.equals("lessonkit-watch")
+                || name.equals("lessonkit-exit")
+                || !thread.isVirtual() && isInternal(thread);
+    }
+
     private static boolean isInternal(Thread thread) {
         ThreadGroup group = thread.getThreadGroup();
         return group == null || group.getName().equals("system") || group.getName().equals("InnocuousThreadGroup");

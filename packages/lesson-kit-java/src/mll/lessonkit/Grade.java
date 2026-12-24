@@ -17,10 +17,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -163,13 +162,11 @@ public final class Grade {
      * 事务、登录身份等保存在 ThreadLocal 里的状态不会带到新线程。
      */
     public static <T> T within(Duration limit, String note, Callable<T> call) throws Exception {
-        FutureTask<T> task = new FutureTask<>(call);
+        Worker<T> task = new Worker<>(call);
         Thread worker = new Thread(task, "lessonkit-within");
         worker.setDaemon(true);
         worker.start();
-        try {
-            return task.get(limit.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (TimeoutException timeout) {
+        if (!task.done.await(limit.toMillis(), TimeUnit.MILLISECONDS)) {
             String where = Threads.describeStuck(worker);
             GradeFailure failure = new GradeFailure(note, seconds(limit) + "内结束", "一直没有结束。" + where);
             if (Memory.full()) {
@@ -178,11 +175,36 @@ public final class Grade {
             }
             worker.interrupt();
             throw failure;
-        } catch (ExecutionException failed) {
-            // 原样抛出 call 里的异常，说明由 JudgeExtension 统一写
-            if (failed.getCause() instanceof Error error) throw error;
-            if (failed.getCause() instanceof Exception exception) throw exception;
-            throw failed;
+        }
+        // 原样抛出 call 里的异常，说明由 JudgeExtension 统一写
+        if (task.failure instanceof Error error) throw error;
+        if (task.failure instanceof Exception exception) throw exception;
+        if (task.failure != null) throw new ExecutionException(task.failure);
+        return task.result;
+    }
+
+    /**
+     * 运行 call，记下它的结果或抛出的错误。不用 FutureTask：它记下错误、交出来时都要申请内存，
+     * 堆满时申请不到，练习代码抛出的那个 OutOfMemoryError 连同行号就丢了，等的人只能等到超时。
+     */
+    private static final class Worker<T> implements Runnable {
+        final CountDownLatch done = new CountDownLatch(1);
+        final Callable<T> call;
+        T result;
+        Throwable failure;
+
+        Worker(Callable<T> call) {
+            this.call = call;
+        }
+
+        @Override
+        public void run() {
+            try {
+                result = call.call();
+            } catch (Throwable thrown) {
+                failure = thrown;
+            }
+            done.countDown();
         }
     }
 

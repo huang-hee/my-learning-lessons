@@ -1,7 +1,16 @@
 package mll.lessonkit;
 
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Executable;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -37,6 +46,9 @@ public final class JudgeExtension
 
     private static final long INTERRUPT_GRACE_MS = 500;
 
+    /** 看限时的线程一直出错，过了这么久就结束进程。留出时间，让碰到内存不足的线程先写它自己的说明，那里有行号 */
+    private static final long WATCH_FAILING_MS = 1000;
+
     private static final Path EVENTS = path("MLL_JUDGE_EVENTS");
     private static final boolean PREPARE = System.getenv("MLL_JUDGE_PREPARE") != null;
     private static final Duration CASE_LIMIT =
@@ -50,6 +62,11 @@ public final class JudgeExtension
     private static Watch watch;
     /** 当前用例里因为内存不足结束的别的线程 */
     private static volatile Explain.Result lost;
+
+    /** 堆满到写不了说明时用：事件文件先打开，要写的内容先准备好，用的时候不再申请内存 */
+    private static OutputStream emergency;
+    private static byte[] classExhausted;
+    private static byte[] caseExhausted;
 
     /** 正在看着的一段代码。 */
     private static final class Watch {
@@ -72,6 +89,7 @@ public final class JudgeExtension
         if (EVENTS != null) {
             loadFinished();
             Memory.prepare();
+            prepareEmergency();
             reportLostThreads();
             Runtime.getRuntime().addShutdownHook(new Thread(JudgeExtension::explainExit, "lessonkit-exit"));
             Thread watcher = new Thread(JudgeExtension::keepWatch, "lessonkit-watch");
@@ -89,11 +107,13 @@ public final class JudgeExtension
         if (method.isEmpty()) return ConditionEvaluationResult.enabled("");
         String key = key(context);
         if (DONE.contains(key)) return ConditionEvaluationResult.disabled(SKIPPED_BY_JUDGE);
+        byte[] exhausted = exhaustedLine("fail", key);
         synchronized (LOCK) {
             currentKey = key;
+            caseExhausted = exhausted;
             watch = new Watch(Thread.currentThread(), SETUP_LIMIT, true);
             lost = null;
-            Memory.forget();
+            Memory.restart();
         }
         write("start", key, null, null);
         return ConditionEvaluationResult.enabled("");
@@ -112,45 +132,45 @@ public final class JudgeExtension
     @Override
     public <T> T interceptTestClassConstructor(
             Invocation<T> invocation,
-            ReflectiveInvocationContext<java.lang.reflect.Constructor<T>> invocationContext,
+            ReflectiveInvocationContext<Constructor<T>> invocationContext,
             ExtensionContext context)
             throws Throwable {
-        return limited(invocation, CASE_LIMIT);
+        return limited(direct(invocation, invocationContext), CASE_LIMIT);
     }
 
     @Override
     public void interceptBeforeAllMethod(
             Invocation<Void> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
             throws Throwable {
-        limited(invocation, SETUP_LIMIT);
+        limited(direct(invocation, method), SETUP_LIMIT);
     }
 
     @Override
     public void interceptBeforeEachMethod(
             Invocation<Void> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
             throws Throwable {
-        limited(invocation, CASE_LIMIT);
+        limited(direct(invocation, method), CASE_LIMIT);
     }
 
     @Override
     public void interceptTestMethod(
             Invocation<Void> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
             throws Throwable {
-        limited(invocation, CASE_LIMIT);
+        limited(direct(invocation, method), CASE_LIMIT);
     }
 
     @Override
     public void interceptTestTemplateMethod(
             Invocation<Void> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
             throws Throwable {
-        limited(invocation, CASE_LIMIT);
+        limited(direct(invocation, method), CASE_LIMIT);
     }
 
     @Override
     public <T> T interceptTestFactoryMethod(
             Invocation<T> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
             throws Throwable {
-        return limited(invocation, CASE_LIMIT);
+        return limited(direct(invocation, method), CASE_LIMIT);
     }
 
     @Override
@@ -171,7 +191,7 @@ public final class JudgeExtension
     public void interceptAfterEachMethod(
             Invocation<Void> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
             throws Throwable {
-        limited(invocation, CASE_LIMIT);
+        limited(direct(invocation, method), CASE_LIMIT);
     }
 
     private static <T> T limited(Invocation<T> invocation, Duration limit) throws Throwable {
@@ -188,7 +208,86 @@ public final class JudgeExtension
             result = invocation.proceed();
         } catch (Throwable thrown) {
             failure = thrown;
+            Memory.makeRoom();
         }
+        try {
+            failure = settle(mine, outer, failure);
+        } catch (OutOfMemoryError e) {
+            // 腾出来的内存又被别的线程用完了。抛出去的话测试工具会调用 System.exit，看着像是练习代码调用的
+            haltExhausted(e);
+            throw e;
+        }
+        if (failure != null) throw failure;
+        return result;
+    }
+
+    /**
+     * 换成不经反射的调用，练习代码抛出的错误原样传出来。JUnit 用反射调用，练习代码抛出错误时要新建一个对象把它包起来；
+     * 堆满时这个对象也申请不到，抛出来的是另一个 OutOfMemoryError，练习代码的那个连同行号就丢了。
+     *
+     * <p>要用的对象都在调用之前准备好。准备不了，或者里层还有别的拦截器，仍由 JUnit 调用。
+     */
+    @SuppressWarnings("unchecked")
+    private static <T> Invocation<T> direct(
+            Invocation<T> invocation, ReflectiveInvocationContext<? extends Executable> context) {
+        if (EVENTS == null) return invocation;
+        try {
+            if (!innermost(invocation)) return invocation;
+            MethodHandle handle = handle(context);
+            return () -> {
+                // JUnit 要求每个拦截器要么继续调用，要么说明跳过
+                invocation.skip();
+                try {
+                    return (T) handle.invokeExact();
+                } catch (InvocationTargetException wrapped) {
+                    throw underlying(wrapped);
+                }
+            };
+        } catch (Throwable e) {
+            // 练习代码还没有运行，这里不会接住它抛出的异常。前面的用例占满了堆时，准备句柄可能抛出各种错误
+            return invocation;
+        }
+    }
+
+    /**
+     * 测试方法自己用反射调用代码，包装原样抛出来时，和 JUnit 一样换成里层的异常：
+     * 里层是「假设不成立」时才会记成跳过，判题代码自带的异常处理器也只认里层的。
+     */
+    private static Throwable underlying(Throwable thrown) {
+        Throwable cause = thrown;
+        while (cause instanceof InvocationTargetException wrapped) cause = wrapped.getTargetException();
+        return cause;
+    }
+
+    /**
+     * 判题扩展是不是最里层的拦截器。自己调用测试方法会跳过里层的，它们就不执行了，也没有任何提示。
+     * JUnit 只把 ValidatingInvocation 直接交给最里层的那个，不管拦截器是用注解还是配置文件登记的。
+     * 这是它内部的类名：认不出来时当作里层还有，不会跳过别人的。
+     */
+    private static boolean innermost(Invocation<?> invocation) {
+        return invocation.getClass().getName().endsWith("InvocationInterceptorChain$ValidatingInvocation");
+    }
+
+    /** 绑定好对象和参数的方法或构造方法，不用再传参数。 */
+    private static MethodHandle handle(ReflectiveInvocationContext<? extends Executable> context)
+            throws IllegalAccessException {
+        Executable executable = context.getExecutable();
+        executable.setAccessible(true);
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodHandle handle = executable instanceof Constructor<?> constructor
+                ? lookup.unreflectConstructor(constructor)
+                : lookup.unreflect((Method) executable);
+        // 可变参数在 JUnit 给的参数里已经是数组
+        handle = handle.asFixedArity();
+        if (executable instanceof Method && !Modifier.isStatic(executable.getModifiers())) {
+            handle = handle.bindTo(context.getTarget().orElseThrow());
+        }
+        return MethodHandles.insertArguments(handle, 0, context.getArguments().toArray())
+                .asType(MethodType.methodType(Object.class));
+    }
+
+    /** 一段代码运行完了：换回外面那一层的限时，失败的原因是内存不足时写成说明。 */
+    private static Throwable settle(Watch mine, Watch outer, Throwable failure) {
         synchronized (LOCK) {
             watch = outer == null ? null : new Watch(outer.thread, outer.limit, outer.setup);
             // 被中断过的用例不管怎样结束都算超时，并清掉中断标记，免得影响下一条
@@ -211,8 +310,7 @@ public final class JudgeExtension
         if (failure instanceof GradeFailure reason && Memory.stillExhausted()) {
             stop(new Explain.Result(reason.note(), reason.expected(), reason.actual()));
         }
-        if (failure != null) throw failure;
-        return result;
+        return failure;
     }
 
     /** 记下正在运行的用例为什么不通过，结束进程。判题适配器会另起一个进程跑剩下的。 */
@@ -228,8 +326,8 @@ public final class JudgeExtension
     private static void reportLostThreads() {
         if (Thread.getDefaultUncaughtExceptionHandler() != null) return;
         Thread.setDefaultUncaughtExceptionHandler((thread, thrown) -> {
-            OutOfMemoryError exhausted = Memory.in(thrown);
-            // 堆满时测试工具自己的线程也会失败，那不是原因
+            // 堆满时测试工具自己的线程也会失败，那不是原因。写说明的内存要留给练习代码的线程，这时不能放掉
+            OutOfMemoryError exhausted = Threads.isTool(thread) ? null : Memory.in(thrown);
             Explain.Result reason = exhausted == null ? null : Memory.explain(exhausted);
             if (reason != null && Explain.locate(exhausted.getStackTrace()) != null) {
                 lost = reason;
@@ -242,23 +340,63 @@ public final class JudgeExtension
     }
 
     private static void keepWatch() {
-        int failures = 0;
+        boolean failing = false;
+        long failingSince = 0;
         while (true) {
             try {
                 Thread.sleep(10);
                 checkWatch();
+                failing = false;
             } catch (InterruptedException e) {
                 return;
-            } catch (OutOfMemoryError e) {
-                Memory.release();
-                failures++;
-                // 连说明都写不出来：结束进程，由适配器说明
-                if (failures > 5) {
-                    System.err.println("java.lang.OutOfMemoryError");
-                    Runtime.getRuntime().halt(98);
-                }
+            } catch (Throwable e) {
+                // 这个线程没了，卡住的用例就再也没有人结束。堆满时抛出来的不一定是 OutOfMemoryError，都要接住；
+                // 这里也不能申请内存，否则会从这里再抛出去
+                Memory.releaseWatcher();
+                if (!failing) failingSince = System.nanoTime();
+                failing = true;
+                if (System.nanoTime() - failingSince > WATCH_FAILING_MS * 1_000_000) haltExhausted(e);
             }
         }
+    }
+
+    private static void prepareEmergency() {
+        try {
+            emergency = new FileOutputStream(EVENTS.toFile(), true);
+            // 先写一次空的，把写文件要用的类都加载好
+            emergency.write(new byte[0]);
+        } catch (IOException e) {
+            System.err.println("lessonkit 不能写判题结果：" + e);
+        }
+        classExhausted = exhaustedLine("class", "");
+    }
+
+    /** 前面加换行：别的线程可能刚好写到一半 */
+    private static byte[] exhaustedLine(String type, String key) {
+        return ("\n" + line(type, key, Memory.prepared(), null)).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** 连说明都写不出来：写下先准备好的那一条，结束进程。堆满时从头到尾不申请内存。 */
+    private static void haltExhausted(Throwable cause) {
+        synchronized (LOCK) {
+            // 用例刚好在这时结束了
+            if (watch == null) return;
+            try {
+                if (Memory.nearlyFull()) {
+                    writePrepared();
+                } else {
+                    cause.printStackTrace();
+                }
+            } catch (Throwable e) {
+                // 写不了也要结束进程，由适配器说明
+            } finally {
+                Runtime.getRuntime().halt(98);
+            }
+        }
+    }
+
+    private static void writePrepared() throws IOException {
+        if (emergency != null) emergency.write(currentKey == null ? classExhausted : caseExhausted);
     }
 
     private static void checkWatch() {
@@ -269,7 +407,7 @@ public final class JudgeExtension
             if (now.expired == null) {
                 if (System.nanoTime() < now.deadline) return;
                 if (Memory.full()) {
-                    Memory.release();
+                    Memory.releaseWatcher();
                     stop(lost != null ? lost : Memory.explainFull(Threads.describeStuck(now.thread)));
                 }
                 String limit = Grade.seconds(now.limit);
@@ -354,6 +492,28 @@ public final class JudgeExtension
         synchronized (LOCK) {
             key = currentKey;
         }
+        Memory.makeRoom();
+        try {
+            describeExit(key);
+        } catch (OutOfMemoryError e) {
+            exitExhausted(key);
+        }
+    }
+
+    /** 用例还在运行，调用 System.exit 的却不是练习代码，堆又满了：是测试工具碰到内存不足，自己退出的。 */
+    private static void exitExhausted(String key) {
+        synchronized (LOCK) {
+            // 用例可能刚好在这时结束：它有自己的结果，准备好的那条不能记到别的用例或整个类上
+            if (key == null || !key.equals(currentKey)) return;
+            try {
+                writePrepared();
+            } catch (IOException e) {
+                System.err.println("lessonkit 不能写判题结果：" + e);
+            }
+        }
+    }
+
+    private static void describeExit(String key) {
         for (StackTraceElement[] stack : Thread.getAllStackTraces().values()) {
             boolean exiting = false;
             for (StackTraceElement frame : stack) {
@@ -361,6 +521,10 @@ public final class JudgeExtension
             }
             String at = Explain.locate(stack);
             if (!exiting || key == null && at == null) continue;
+            if (at == null && Memory.full()) {
+                exitExhausted(key);
+                return;
+            }
             write(
                     key == null ? "class" : "fail",
                     key == null ? "" : key,
@@ -385,6 +549,19 @@ public final class JudgeExtension
     private static synchronized void write(
             String type, String key, Explain.Result result, Throwable thrown) {
         if (EVENTS == null) return;
+        try {
+            Files.writeString(
+                    EVENTS,
+                    line(type, key, result, thrown),
+                    StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.APPEND);
+        } catch (IOException e) {
+            System.err.println("lessonkit 不能写判题结果：" + e);
+        }
+    }
+
+    private static CharSequence line(String type, String key, Explain.Result result, Throwable thrown) {
         StringBuilder line = new StringBuilder("{\"type\":").append(quote(type)).append(",\"key\":").append(quote(key));
         if (result != null) {
             line.append(",\"message\":").append(quote(result.message()));
@@ -398,13 +575,7 @@ public final class JudgeExtension
             line.append(",\"shown\":").append(quote(run.shown()));
             line.append(",\"output\":").append(quote(run.output())).append("}");
         }
-        line.append("}\n");
-        try {
-            Files.writeString(
-                    EVENTS, line, StandardCharsets.UTF_8, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        } catch (IOException e) {
-            System.err.println("lessonkit 不能写判题结果：" + e);
-        }
+        return line.append("}\n");
     }
 
     /** 适配器再起一个进程之前，把已经有结果的用例记成 done */

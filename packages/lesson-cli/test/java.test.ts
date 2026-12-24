@@ -1474,6 +1474,170 @@ const ready =
   checkTool('maven').ok && Number(/Java version: (\d+)/.exec(mavenJava.stdout ?? '')?.[1]) >= 21;
 
 describe.runIf(ready)('Java 判题', { timeout: 300_000 }, () => {
+  describe('由谁调用测试方法', () => {
+    const APP = {
+      'src/main/java/lesson/App.java': `package lesson;
+
+import java.util.*;
+
+class App {
+    static final List<byte[]> KEPT = new ArrayList<>();
+
+    static void paced() throws InterruptedException {
+        while (KEPT.add(new byte[1000])) if (KEPT.size() % 10_000 == 0) Thread.sleep(20);
+    }
+}
+`,
+    };
+
+    it('判题代码自带拦截器：不管怎样登记都照常执行，内存用完时说明里仍有行号', () => {
+      const trace = `package lesson;
+import java.lang.reflect.Method;
+import java.util.*;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.extension.*;
+
+class Trace implements InvocationInterceptor {
+    static final List<String> SEEN = new ArrayList<>();
+
+    @Override
+    public void interceptBeforeEachMethod(
+            Invocation<Void> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
+            throws Throwable {
+        SEEN.add("准备 " + context.getRequiredTestMethod().getName());
+        invocation.proceed();
+    }
+
+    @Override
+    public void interceptTestMethod(
+            Invocation<Void> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
+            throws Throwable {
+        SEEN.add(context.getRequiredTestMethod().getName());
+        invocation.proceed();
+    }
+
+    static void check(String... expected) {
+        for (String name : expected) Assertions.assertTrue(SEEN.contains(name), "拦截器没有执行：" + name);
+    }
+}
+`;
+      const grade = (name: string, body: string) => ({
+        [`src/test/java/lesson/${name}.java`]: `package lesson;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.extension.*;
+
+${body}
+`,
+      });
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, ...APP },
+        {
+          'src/test/java/lesson/Trace.java': trace,
+          ...grade(
+            'ClassTest',
+            `@ExtendWith(Trace.class)
+class ClassTest {
+    @BeforeEach void prepare() {}
+    @Test @DisplayName("写在类上") void type() { Trace.check("准备 type", "type"); }
+    @Test @DisplayName("内存用完") void memory() throws Exception { App.paced(); }
+}`,
+          ),
+          ...grade(
+            'FieldTest',
+            `class FieldTest {
+    @RegisterExtension final Trace trace = new Trace();
+    @Test @DisplayName("写在字段上") void field() { Trace.check("field"); }
+}`,
+          ),
+          ...grade(
+            'MethodTest',
+            `class MethodTest {
+    @Test @ExtendWith(Trace.class) @DisplayName("写在方法上") void method() { Trace.check("method"); }
+}`,
+          ),
+        },
+        ['--heap', '128'],
+      );
+      const results = new Map(report?.results.map((result) => [result.name, result]));
+      for (const name of ['写在类上', '写在字段上', '写在方法上']) {
+        expect(results.get(name)).toEqual({ name, passed: true });
+      }
+      expect(results.get('内存用完')?.message).toMatch(/^内存用完了/);
+      expect(results.get('内存用完')?.actual).toContain('App.java 第 9 行');
+    });
+
+    it('测试方法自己用反射调用代码：和 JUnit 一样按里层的异常处理', () => {
+      const tests = `package lesson;
+import java.lang.reflect.*;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.extension.*;
+
+class GradeTest {
+    static class Handler implements TestExecutionExceptionHandler {
+        @Override
+        public void handleTestExecutionException(ExtensionContext context, Throwable thrown) throws Throwable {
+            if (!(thrown instanceof IllegalStateException)) throw thrown;
+        }
+    }
+
+    static void unmet() { Assumptions.assumeTrue(false, "这个系统上不检查：没有这个信号"); }
+    static void broken() { throw new IllegalStateException("坏了"); }
+    static void call(String name) throws Exception { GradeTest.class.getDeclaredMethod(name).invoke(null); }
+
+    @Test @DisplayName("假设不成立") void a() throws Exception { call("unmet"); }
+    @Test @DisplayName("包了两层") void b() throws Exception {
+        try { call("unmet"); } catch (InvocationTargetException e) { throw new InvocationTargetException(e); }
+    }
+    @Test @ExtendWith(Handler.class) @DisplayName("交给异常处理器") void c() throws Exception { call("broken"); }
+}
+`;
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, ...APP },
+        { 'src/test/java/lesson/GradeTest.java': tests },
+      );
+      const [unmet, nested, handled] = report?.results ?? [];
+      expect(unmet?.unsupported).toContain('没有这个信号');
+      expect(nested?.unsupported).toContain('没有这个信号');
+      expect(handled).toEqual({ name: '交给异常处理器', passed: true });
+    });
+
+    it('只在判题时自己调用；没有事件文件时照旧由 JUnit 调用', () => {
+      const tests = {
+        'src/test/java/lesson/GradeTest.java': `package lesson;
+import org.junit.jupiter.api.*;
+
+class GradeTest {
+    @Test @DisplayName("调用者") void caller() {
+        System.out.println("caller=" + new Throwable().getStackTrace()[1].getClassName());
+    }
+}
+`,
+      };
+      const callerWith = (configuration: string) =>
+        /caller=(\S+)/.exec(
+          runJudgeScript(
+            'java.ts',
+            {
+              'pom.xml': POM.replace(
+                '<version>3.5.2</version>',
+                `<version>3.5.2</version>${configuration}`,
+              ),
+              ...APP,
+            },
+            tests,
+          ).output,
+        )?.[1];
+      expect(callerWith('')).toBe('mll.lessonkit.JudgeExtension');
+      expect(
+        callerWith(
+          '<configuration><excludedEnvironmentVariables><variable>MLL_JUDGE_EVENTS</variable></excludedEnvironmentVariables></configuration>',
+        ),
+      ).toMatch(/^jdk\.internal\.reflect\./);
+    });
+  });
+
   describe('内存上限', () => {
     const heapTest = {
       'src/test/java/lesson/GradeTest.java': `package lesson;
@@ -1589,6 +1753,291 @@ class GradeTest {
       expect(direct?.actual).toContain('App.java 第 9 行');
       expect(background?.actual).toContain('App.java 第 13 行');
       expect(nodes?.actual).toContain('App.java 第');
+      expect(normal?.passed).toBe(true);
+    });
+
+    it('内存不足被代码自己接住、又接着追加：堆一直是满的，仍然结束进程并说明是内存', () => {
+      const app = `package lesson;
+
+import java.util.*;
+
+class App {
+    static final List<byte[]> KEPT = new ArrayList<>();
+
+    static void swallow() throws InterruptedException {
+        new Thread(() -> {
+            while (true) {
+                try {
+                    KEPT.add(new byte[1000]);
+                } catch (OutOfMemoryError e) {
+                }
+            }
+        }).start();
+        new java.util.concurrent.CountDownLatch(1).await();
+    }
+}
+`;
+      // 第一条让进程退出：再起的进程有截止时间，说明写不出来时这条单测会失败，不会一直等
+      const tests = `package lesson;
+import org.junit.jupiter.api.*;
+
+class GradeTest {
+    @Test @DisplayName("退出") void a() { Runtime.getRuntime().halt(1); }
+    @Test @DisplayName("接住以后继续追加") void b() throws Exception { App.swallow(); }
+    @Test @DisplayName("正常的用例") void c() {}
+}
+`;
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, 'src/main/java/lesson/App.java': app },
+        { 'src/test/java/lesson/GradeTest.java': tests },
+        ['--heap', '128'],
+      );
+      const [, swallowed, normal] = report?.results ?? [];
+      expect(swallowed?.message).toMatch(/^内存用完了/);
+      expect(swallowed?.message).toContain('128 MB');
+      expect(swallowed?.actual).toContain('OutOfMemoryError');
+      expect(normal?.passed).toBe(true);
+    });
+
+    it('追加一段停一下：说明里有行号', () => {
+      // 行号主要来自错误自带的调用栈。抛到用例外面的错误里没有练习代码时，才用看限时的线程隔一会儿看到的位置；
+      // 停一下，保证它看得到
+      const app = `package lesson;
+
+import java.util.*;
+
+class App {
+    static final List<byte[]> KEPT = new ArrayList<>();
+
+    static void paced() throws InterruptedException {
+        while (KEPT.add(new byte[1000])) if (KEPT.size() % 10_000 == 0) Thread.sleep(20);
+    }
+}
+`;
+      const tests = `package lesson;
+import org.junit.jupiter.api.*;
+
+class GradeTest {
+    @Test @DisplayName("追加一段停一下") void a() throws Exception { App.paced(); }
+}
+`;
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, 'src/main/java/lesson/App.java': app },
+        { 'src/test/java/lesson/GradeTest.java': tests },
+        ['--heap', '128'],
+      );
+      const [paced] = report?.results ?? [];
+      expect(paced?.message).toMatch(/^内存用完了/);
+      expect(paced?.message).toContain('128 MB');
+      expect(paced?.actual).toContain('App.java 第 9 行');
+    });
+
+    it('构造方法、@BeforeEach 里内存用完：说明里有行号', () => {
+      const app = `package lesson;
+
+import java.util.*;
+
+class App {
+    static final List<byte[]> KEPT = new ArrayList<>();
+
+    static void append() {
+        while (true) KEPT.add(new byte[1000]);
+    }
+}
+`;
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, 'src/main/java/lesson/App.java': app },
+        {
+          'src/test/java/lesson/BuildTest.java': `package lesson;
+import org.junit.jupiter.api.*;
+
+class BuildTest {
+    BuildTest() { App.append(); }
+    @Test @DisplayName("构造方法里用完") void build() {}
+}
+`,
+          'src/test/java/lesson/SetupTest.java': `package lesson;
+import org.junit.jupiter.api.*;
+
+class SetupTest {
+    @BeforeEach void append() { App.append(); }
+    @Test @DisplayName("准备数据时用完") void setup() {}
+}
+`,
+        },
+        ['--heap', '128'],
+      );
+      expect(report?.results).toHaveLength(2);
+      for (const result of report?.results ?? []) {
+        expect(result.message).toMatch(/^内存用完了/);
+        expect(result.actual).toContain('App.java 第 9 行');
+      }
+    });
+
+    it('Grade.within 里内存用完：说明里有行号，不等到限时才说', () => {
+      const app = `package lesson;
+
+import java.util.*;
+
+class App {
+    static final List<byte[]> KEPT = new ArrayList<>();
+
+    static void append() {
+        while (true) KEPT.add(new byte[1000]);
+    }
+}
+`;
+      const tests = `package lesson;
+import java.time.Duration;
+import mll.lessonkit.Grade;
+import org.junit.jupiter.api.*;
+
+class GradeTest {
+    @Test @DisplayName("限时运行") void a() throws Exception {
+        Grade.within(Duration.ofSeconds(60), "没有在限时内结束", () -> App.append());
+    }
+}
+`;
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, 'src/main/java/lesson/App.java': app },
+        { 'src/test/java/lesson/GradeTest.java': tests },
+        ['--heap', '128'],
+      );
+      const [limited] = report?.results ?? [];
+      expect(limited?.message).toMatch(/^内存用完了/);
+      expect(limited?.actual).toContain('App.java 第 9 行');
+    });
+
+    it('几个线程一起用内存：说明仍然写得出来，不说成别的原因；用完又清空的照常通过', () => {
+      const app = `package lesson;
+
+import java.util.*;
+
+class App {
+    static final List<byte[]> KEPT = new ArrayList<>();
+    static final List<byte[]> MORE = new ArrayList<>();
+    static Object[] chain;
+
+    static void append() {
+        while (true) KEPT.add(new byte[1000]);
+    }
+
+    static void both() {
+        new Thread(App::append).start();
+        while (true) MORE.add(new byte[1000]);
+    }
+
+    static void blank() throws InterruptedException {
+        RuntimeException blank = new RuntimeException("", null, false, false) {};
+        try {
+            while (KEPT.add(new byte[1000])) if (KEPT.size() % 10_000 == 0) Thread.sleep(20);
+        } catch (OutOfMemoryError e) {
+        }
+        for (int i = 0; i < 5; i++) {
+            try {
+                while (true) chain = new Object[] {chain};
+            } catch (OutOfMemoryError e) {
+            }
+        }
+        throw blank;
+    }
+
+    static int recover() {
+        try {
+            append();
+        } catch (OutOfMemoryError e) {
+            KEPT.clear();
+        }
+        return KEPT.size();
+    }
+}
+`;
+      // tool 模拟测试工具的后台线程：名字和它的一样，堆快满时比练习代码先碰到内存不足
+      const tests = `package lesson;
+import org.junit.jupiter.api.*;
+
+class GradeTest {
+    @Test @DisplayName("退出") void a() { Runtime.getRuntime().halt(1); }
+
+    @Test @DisplayName("测试工具的线程先内存不足") void b() throws Exception {
+        OutOfMemoryError early = new OutOfMemoryError("Java heap space");
+        early.setStackTrace(new StackTraceElement[0]);
+        Runtime runtime = Runtime.getRuntime();
+        Thread tool = new Thread(() -> {
+            while (runtime.totalMemory() - runtime.freeMemory() < runtime.maxMemory() * 0.93) Thread.onSpinWait();
+            throw early;
+        }, "surefire-forkedjvm-stream-flusher");
+        tool.setDaemon(true);
+        tool.start();
+        new Thread(App::append).start();
+        new java.util.concurrent.CountDownLatch(1).await();
+    }
+
+    @Test @DisplayName("两个线程同时追加") void c() { App.both(); }
+    @Test @DisplayName("堆满时抛出没有调用栈的异常") void d() throws Exception { App.blank(); }
+    @Test @DisplayName("用完又清空") void e() { Assertions.assertEquals(0, App.recover(), "应当清空"); }
+}
+`;
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, 'src/main/java/lesson/App.java': app },
+        { 'src/test/java/lesson/GradeTest.java': tests },
+        ['--heap', '128'],
+      );
+      const [, tool, both, blank, recovered] = report?.results ?? [];
+      for (const result of [tool, both, blank]) {
+        expect(result?.message).toMatch(/^内存用完了/);
+        expect(result?.message).toContain('128 MB');
+        expect(result?.actual).toContain('OutOfMemoryError');
+      }
+      expect(recovered).toEqual({ name: '用完又清空', passed: true });
+      expect(tool?.actual).toContain('App.java 第 11 行');
+      expect(blank?.actual).toContain('App.java 第');
+    });
+
+    it('堆快满时进程退出：练习代码调用的说成调用了 System.exit，不是它调用的说成内存', () => {
+      const app = `package lesson;
+
+import java.util.*;
+
+class App {
+    static final List<byte[]> KEPT = new ArrayList<>();
+
+    static void fill() {
+        while (KEPT.size() < 105_000) KEPT.add(new byte[1000]);
+    }
+
+    static void quit() {
+        fill();
+        System.exit(2);
+    }
+}
+`;
+      // tool 模拟测试工具碰到内存不足后自己退出：调用 System.exit 的地方没有练习代码
+      const tests = `package lesson;
+import org.junit.jupiter.api.*;
+
+class GradeTest {
+    @Test @DisplayName("测试工具退出") void a() { App.fill(); System.exit(1); }
+    @Test @DisplayName("练习代码退出") void b() { App.quit(); }
+    @Test @DisplayName("正常的用例") void c() {}
+}
+`;
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, 'src/main/java/lesson/App.java': app },
+        { 'src/test/java/lesson/GradeTest.java': tests },
+        ['--heap', '128'],
+      );
+      const [tool, quit, normal] = report?.results ?? [];
+      expect(tool?.message).toMatch(/^内存用完了/);
+      expect(tool?.message).toContain('128 MB');
+      expect(quit?.message).toMatch(/^代码调用了 System\.exit/);
+      expect(quit?.actual).toContain('App.java 第 14 行');
       expect(normal?.passed).toBe(true);
     });
   });
