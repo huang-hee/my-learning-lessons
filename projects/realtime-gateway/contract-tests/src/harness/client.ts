@@ -514,6 +514,21 @@ export class Client {
   /** 等到这个订阅收到序号为 seq 的事件 */
   waitSeq(id: string, seq: number, timeoutMs = WAIT_MS): Promise<EventMessage[]> {
     const what = `订阅 ${id} 收到序号 ${seq} 的事件`;
+    return this.waitEvents(
+      id,
+      (events) => events.some((event) => event.seq >= seq),
+      what,
+      timeoutMs,
+    );
+  }
+
+  /** 等到这个订阅收到的事件满足 done；订阅先结束了就立即失败，不等满 */
+  waitEvents(
+    id: string,
+    done: (events: EventMessage[]) => boolean,
+    what: string,
+    timeoutMs = WAIT_MS,
+  ): Promise<EventMessage[]> {
     return this.until(
       () => {
         this.#failOnError(id, what);
@@ -521,7 +536,7 @@ export class Client {
           (message) => message.type === 'unsubscribed' || message.type === 'resync_required',
         );
         const events = this.eventsOf(id);
-        if (events.some((event) => event.seq >= seq)) return events;
+        if (done(events)) return events;
         if (end !== undefined)
           fail(`订阅 ${id} 提前结束了`, what, `${short(end)}，之前收到的序号：${seqList(events)}`);
         return undefined;

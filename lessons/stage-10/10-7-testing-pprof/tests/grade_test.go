@@ -113,8 +113,7 @@ func gradeBenchCalls(t *testing.T, dir string, n int) int {
 	cmd := exec.CommandContext(ctx, "go", "test", "-run", "^$", "-bench", "^BenchmarkRedact$", "-benchtime", fmt.Sprintf("%dx", n), ".")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off", "REDACT_PROBE="+probe)
-	cmd.WaitDelay = time.Second
-	out, err := cmd.CombinedOutput()
+	out, err := lessonkit.RunCommand(cmd)
 	output := strings.TrimSpace(string(out))
 	switch {
 	case ctx.Err() != nil:

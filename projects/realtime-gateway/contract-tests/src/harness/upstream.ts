@@ -6,13 +6,19 @@ import { startFakeAgent, type FakeAgent, type FakeRun } from '@mll/lesson-kit/fa
 import { isPortListening } from '@mll/lesson-kit/ports';
 import { onTestFinished } from 'vitest';
 import { KEY_A, KEY_B } from './gateway.ts';
+import { claimPort } from './port-clash.ts';
 
 export type { FakeAgent, FakeRun };
 
 /** 启动假 Agent 服务（认 KEY_A），当前用例结束时关闭 */
 export async function startUpstream(options: { autoClose?: boolean } = {}): Promise<FakeAgent> {
   const agent = await startFakeAgent({ apiKey: KEY_A, autoStart: false });
-  if (options.autoClose !== false) onTestFinished(() => agent.close());
+  const releasePort = claimPort('假 Agent 服务', Number(new URL(agent.url).port));
+  if (options.autoClose !== false)
+    onTestFinished(async () => {
+      await agent.close();
+      releasePort();
+    });
   return agent;
 }
 
@@ -63,14 +69,14 @@ export async function startOwnedUpstream(agent: FakeAgent) {
   });
   server.listen(0, '127.0.0.1');
   await new Promise((resolveListening) => server.once('listening', resolveListening));
-  onTestFinished(
-    () =>
-      new Promise<void>((resolveClosed) => {
-        server.closeAllConnections();
-        server.close(() => resolveClosed());
-      }),
-  );
-  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
+  const { port } = server.address() as AddressInfo;
+  const releasePort = claimPort('假 Agent 服务', port);
+  onTestFinished(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolveClosed) => server.close(() => resolveClosed()));
+    releasePort();
+  });
+  return { url: `http://127.0.0.1:${port}`, seen };
 }
 
 /** 用测试自己给的处理函数当上游：制造假 Agent 服务不会做的事，比如响应发到一半停住。当前用例结束时关闭 */
@@ -80,14 +86,14 @@ export async function startStubUpstream(
   const server = createServer(handler);
   server.listen(0, '127.0.0.1');
   await new Promise((resolveListening) => server.once('listening', resolveListening));
-  onTestFinished(
-    () =>
-      new Promise<void>((resolveClosed) => {
-        server.closeAllConnections();
-        server.close(() => resolveClosed());
-      }),
-  );
-  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const { port } = server.address() as AddressInfo;
+  const releasePort = claimPort('假 Agent 服务', port);
+  onTestFinished(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolveClosed) => server.close(() => resolveClosed()));
+    releasePort();
+  });
+  return `http://127.0.0.1:${port}`;
 }
 
 /**

@@ -73,8 +73,7 @@ func runLearnerTests(t testing.TB, limit time.Duration, files map[string]string)
 	cmd := exec.CommandContext(ctx, "go", "test", "-count=1", "-json", "./...")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
-	cmd.WaitDelay = time.Second
-	out, err := cmd.CombinedOutput()
+	out, err := RunCommand(cmd)
 	report := readTestReport(out)
 	switch vet := vetFailed.FindStringIndex(report.text); {
 	case ctx.Err() != nil:

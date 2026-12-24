@@ -137,16 +137,22 @@ class GradeTest {
     @Test
     @DisplayName("一个上游排满时，别的上游的调用照常执行")
     void upstreamsAreIndependent() throws Exception {
-        CountDownLatch mailDone = new CountDownLatch(1);
-        AtomicBoolean waitedInVain = new AtomicBoolean();
+        // 两边都等对方开始。谁先拿到名额不一定，只让 export 等 mail 的话，mail 碰巧最先时，
+        // 几个上游共用一份名额也看不出来
+        CountDownLatch exportStarted = new CountDownLatch(1);
+        CountDownLatch mailStarted = new CountDownLatch(1);
+        AtomicBoolean mailMissing = new AtomicBoolean();
+        AtomicBoolean exportMissing = new AtomicBoolean();
         Tool slow =
                 new Tool("export", "report", in -> {
-                    if (!waitedInVain.get() && !mailDone.await(1500, TimeUnit.MILLISECONDS)) waitedInVain.set(true);
+                    exportStarted.countDown();
+                    if (!mailMissing.get() && !mailStarted.await(1500, TimeUnit.MILLISECONDS)) mailMissing.set(true);
                     return "ok";
                 });
         Tool quick =
                 new Tool("mail", "mail", in -> {
-                    mailDone.countDown();
+                    mailStarted.countDown();
+                    if (!exportStarted.await(1500, TimeUnit.MILLISECONDS)) exportMissing.set(true);
                     return "ok";
                 });
         ToolGateway gateway =
@@ -155,9 +161,14 @@ class GradeTest {
         calls.add(new ToolCall("mail", "x"));
         List<ToolResult> results = gateway.runAll(calls);
         Grade.check(
-                !waitedInVain.get(),
+                !mailMissing.get(),
                 "上游 report 的唯一名额被占着，另有 3 个调用在排队，这时上游 mail 是空的，它的调用却一直没有开始",
                 "mail 的调用立刻执行",
+                "等了 1.5 秒还没有开始");
+        Grade.check(
+                !exportMissing.get(),
+                "上游 mail 的唯一名额被占着，这时上游 report 是空的，它的 4 个调用却一个都没有开始",
+                "report 的第一个调用立刻执行",
                 "等了 1.5 秒还没有开始");
         Grader.allOk("report 4 个调用、mail 1 个调用", results, calls);
     }

@@ -6,7 +6,6 @@ import {
   fail,
   http,
   notYet,
-  seqList,
   short,
   WAIT_MS,
 } from '../src/harness/client.ts';
@@ -294,11 +293,39 @@ describe('第 3 步 对接 Agent 服务', () => {
       );
     }
     await finish();
-    await postRun(gateway, { input: '第二个', session_id: sessionId }, { 'idempotency-key': 'k2' });
-    await postRun(gateway, { input: '第三个', session_id: sessionId });
-    const after = await client.waitSeq('s', 3);
+    const replay = await postRun(
+      gateway,
+      { input: '第二个', session_id: sessionId },
+      { 'idempotency-key': 'k2' },
+    );
+    if (replay.status !== 200)
+      fail(
+        '用同一个 Idempotency-Key 重放第二个任务',
+        '200',
+        `${replay.status}：${short(replay.body)}`,
+      );
+    const third = await postRun(gateway, { input: '第三个', session_id: sessionId });
+    if (third.status !== 201)
+      fail('在同一会话里发起第三个任务', '201', `${third.status}：${short(third.body)}`);
+    // 等第三个任务的通知，不能只等序号 3：重复的那条可能正好占了序号 3。
+    // 重复的通知通常比第三条先到；网关先回响应、再读会话消息发通知，所以也可能晚一点，
+    // 紧跟在第三条后面，再往返一次就收到了
+    const thirdId = (third.body as { run: { id: string } }).run.id;
+    const notified = (runId: string) =>
+      client.eventsOf('s').filter((event) => event.data['run_id'] === runId).length;
+    await client.waitEvents(
+      's',
+      () => notified(secondId) > 1 || notified(thirdId) > 0,
+      `订阅 s 收到会话里第三个任务 ${thirdId} 的 run.created`,
+    );
+    await client.roundTrip();
+    const after = client.eventsOf('s');
+    if (notified(secondId) > 1)
+      fail(
+        '幂等重放（200）不应当再通知一次',
+        '第一个、第二个、第三个任务各通知一次',
+        after.map(({ seq, data }) => `序号 ${seq}「${String(data['input'])}」`).join('，'),
+      );
     expectContiguous(after, 1, 3, '会话订阅 ');
-    if (after.length !== 3)
-      fail('幂等重放（200）不应当再通知一次', '序号 1、2、3 各一次', seqList(after));
   });
 });

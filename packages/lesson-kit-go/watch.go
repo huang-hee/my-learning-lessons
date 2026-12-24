@@ -14,6 +14,13 @@ const memoryLimit = 2 << 30
 // watchExitCode 只用来和被测代码自己的退出码区分开，适配器先看说明再看退出码。
 const watchExitCode = 97
 
+// stop 结束这条用例所在的进程，连同它启动的外部命令。
+// 不会返回，说明要在调用之前写好。
+func stop() {
+	killCommands()
+	os.Exit(watchExitCode)
+}
+
 // Watch 由判题适配器生成的测试文件调用，写课的人不用管：一条用例超过限时，或内存用得太多时，
 // 说明停在练习代码的哪一行，并结束进程。每条用例在自己的进程里运行，不影响其他用例。
 func Watch() {
@@ -35,7 +42,7 @@ func Watch() {
 					Expected: "内存用量不超过 2 GB",
 					Actual:   describeStuck(),
 				})
-				os.Exit(watchExitCode)
+				stop()
 			}
 		}
 		emit(report{
@@ -43,6 +50,6 @@ func Watch() {
 			Expected: seconds(limit) + "内结束",
 			Actual:   describeStuck(),
 		})
-		os.Exit(watchExitCode)
+		stop()
 	}()
 }

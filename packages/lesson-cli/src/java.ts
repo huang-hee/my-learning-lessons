@@ -36,6 +36,7 @@ import {
 import { takeProgressPath, writeProgress } from './progress/write.ts';
 import type { JudgeReport } from './reporters/report.ts';
 import { killedBySystem } from './environment.ts';
+import { killProcesses, processTree } from './process-tree.ts';
 import { JudgeEnvironmentError, type CaseResult } from './reporters/types.ts';
 
 /**
@@ -230,7 +231,8 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
       env: NodeJS.ProcessEnv = {},
       timeoutMs?: number,
     ): Promise<CommandResult> =>
-      runCommand(
+      runUntil(
+        timeoutMs,
         [
           'mvn',
           '-B',
@@ -268,7 +270,6 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
             SERVER_ADDRESS: '127.0.0.1',
             ...env,
           },
-          ...(timeoutMs === undefined ? {} : { timeoutMs }),
         },
       );
 
@@ -359,6 +360,32 @@ async function judge(args: JudgeArgs): Promise<JudgeReport> {
       ...(unnamed.length === 0 ? {} : { unnamed }),
     };
   });
+}
+
+/**
+ * 运行命令，到时间就连它启动的进程一起结束。只结束 Maven 的话，测试进程会留下来继续占着 CPU：
+ * 学习者判题时有外层命令清理整个进程组，直接运行适配器时没有。
+ * process-tree.ts 在 Windows 上不列进程，这里没有另外处理，只结束 Maven 自己，测试进程可能留下。
+ * 没有传 timeoutMs 时不限时：第一次运行由外层判题命令的总限时管，直接运行适配器时没有人管。
+ */
+async function runUntil(
+  timeoutMs: number | undefined,
+  command: readonly string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv },
+): Promise<CommandResult> {
+  if (timeoutMs === undefined) return runCommand(command, options);
+  let killed = false;
+  // 要在 Maven 结束之前查：它一结束，测试进程就不在这棵树上了
+  const timer = setTimeout(() => {
+    killed = true;
+    killProcesses(processTree(process.pid).filter(({ pid }) => pid !== process.pid));
+  }, timeoutMs);
+  try {
+    const result = await runCommand(command, { ...options, timeoutMs });
+    return { ...result, killed: killed || result.killed };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const RECORD_MS = 500;

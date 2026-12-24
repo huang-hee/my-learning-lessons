@@ -17,9 +17,12 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.extension.AfterAllCallback;
 import org.junit.jupiter.api.extension.BeforeAllCallback;
 import org.junit.jupiter.api.extension.ConditionEvaluationResult;
@@ -29,6 +32,10 @@ import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.extension.InvocationInterceptor;
 import org.junit.jupiter.api.extension.ReflectiveInvocationContext;
 import org.junit.jupiter.api.extension.TestWatcher;
+import org.junit.platform.commons.annotation.Testable;
+import org.junit.platform.commons.support.AnnotationSupport;
+import org.junit.platform.commons.support.HierarchyTraversalMode;
+import org.junit.platform.commons.support.ReflectionSupport;
 
 /**
  * 判题时自动生效的 JUnit 扩展，写课的人不用管。每条用例开始、结束时往事件文件追加一行：
@@ -57,6 +64,9 @@ public final class JudgeExtension
     /** 上一个测试进程已经跑完的用例 */
     private static final Set<String> DONE = new HashSet<>();
 
+    /** 这个测试进程已经跑完的用例。参数化用例每一次都运行完才算 */
+    private static final Set<String> FINISHED = ConcurrentHashMap.newKeySet();
+
     private static final Object LOCK = new Object();
     private static String currentKey;
     private static Watch watch;
@@ -71,17 +81,24 @@ public final class JudgeExtension
     /** 正在看着的一段代码。 */
     private static final class Watch {
         final Thread thread;
-        final Duration limit;
-        final long deadline;
+        final long started = System.nanoTime();
+        Duration limit;
+        /** 还没轮到用例本身：启动应用、准备数据、创建测试类的对象 */
         final boolean setup;
+        /** 在准备哪个测试类，这时没有正在运行的用例；运行用例时是 null */
+        final Class<?> type;
         Explain.Result expired;
         long interruptedAt;
 
-        Watch(Thread thread, Duration limit, boolean setup) {
+        Watch(Thread thread, Duration limit, boolean setup, Class<?> type) {
             this.thread = thread;
             this.limit = limit;
             this.setup = setup;
-            this.deadline = System.nanoTime() + limit.toNanos();
+            this.type = type;
+        }
+
+        boolean overdue() {
+            return System.nanoTime() - started > limit.toNanos();
         }
     }
 
@@ -104,14 +121,25 @@ public final class JudgeExtension
         if (EVENTS == null) return ConditionEvaluationResult.enabled("");
         // 只下载依赖：连测试类都不准备，不启动应用
         if (PREPARE) return ConditionEvaluationResult.disabled(SKIPPED_BY_JUDGE);
-        if (method.isEmpty()) return ConditionEvaluationResult.enabled("");
+        if (method.isEmpty()) {
+            // 每条用例都有结果的测试类整个跳过：只跳过用例的话，JUnit 仍会创建它的对象，卡在构造方法里的又会卡住
+            boolean done = !DONE.isEmpty() && DONE.containsAll(cases(context.getRequiredTestClass()));
+            return done
+                    ? ConditionEvaluationResult.disabled(SKIPPED_BY_JUDGE)
+                    : ConditionEvaluationResult.enabled("");
+        }
         String key = key(context);
         if (DONE.contains(key)) return ConditionEvaluationResult.disabled(SKIPPED_BY_JUDGE);
+        // 参数化用例每运行一次都会到这里。只在最外面登记，它关闭时才是全部运行完
+        if (context.getParent().flatMap(ExtensionContext::getTestMethod).isEmpty()) {
+            context.getStore(ExtensionContext.Namespace.create(JudgeExtension.class))
+                    .put(key, (ExtensionContext.Store.CloseableResource) () -> FINISHED.add(key));
+        }
         byte[] exhausted = exhaustedLine("fail", key);
         synchronized (LOCK) {
             currentKey = key;
             caseExhausted = exhausted;
-            watch = new Watch(Thread.currentThread(), SETUP_LIMIT, true);
+            watch = new Watch(Thread.currentThread(), SETUP_LIMIT, true, null);
             lost = null;
             Memory.restart();
         }
@@ -123,7 +151,7 @@ public final class JudgeExtension
     @Override
     public void beforeAll(ExtensionContext context) {
         synchronized (LOCK) {
-            watch = new Watch(Thread.currentThread(), SETUP_LIMIT, true);
+            watch = new Watch(Thread.currentThread(), SETUP_LIMIT, true, context.getRequiredTestClass());
         }
     }
 
@@ -135,14 +163,16 @@ public final class JudgeExtension
             ReflectiveInvocationContext<Constructor<T>> invocationContext,
             ExtensionContext context)
             throws Throwable {
-        return limited(direct(invocation, invocationContext), CASE_LIMIT);
+        // JUnit 先创建对象，再问要不要运行这条用例，也不说是为哪条创建的。
+        // 创建时用到的别的类，静态初始化也算在这段时间里，见 initializing
+        return limited(direct(invocation, invocationContext), CASE_LIMIT, invocationContext.getTargetClass());
     }
 
     @Override
     public void interceptBeforeAllMethod(
             Invocation<Void> invocation, ReflectiveInvocationContext<Method> method, ExtensionContext context)
             throws Throwable {
-        limited(direct(invocation, method), SETUP_LIMIT);
+        limited(direct(invocation, method), SETUP_LIMIT, context.getRequiredTestClass());
     }
 
     @Override
@@ -195,8 +225,13 @@ public final class JudgeExtension
     }
 
     private static <T> T limited(Invocation<T> invocation, Duration limit) throws Throwable {
+        return limited(invocation, limit, null);
+    }
+
+    /** type 是正在准备的测试类，运行用例时是 null */
+    private static <T> T limited(Invocation<T> invocation, Duration limit, Class<?> type) throws Throwable {
         if (EVENTS == null) return invocation.proceed();
-        Watch mine = new Watch(Thread.currentThread(), limit, limit == SETUP_LIMIT);
+        Watch mine = new Watch(Thread.currentThread(), limit, type != null, type);
         Watch outer;
         synchronized (LOCK) {
             outer = watch;
@@ -289,7 +324,7 @@ public final class JudgeExtension
     /** 一段代码运行完了：换回外面那一层的限时，失败的原因是内存不足时写成说明。 */
     private static Throwable settle(Watch mine, Watch outer, Throwable failure) {
         synchronized (LOCK) {
-            watch = outer == null ? null : new Watch(outer.thread, outer.limit, outer.setup);
+            watch = outer == null ? null : new Watch(outer.thread, outer.limit, outer.setup, outer.type);
             // 被中断过的用例不管怎样结束都算超时，并清掉中断标记，免得影响下一条
             if (mine.expired != null) {
                 Thread.interrupted();
@@ -313,11 +348,23 @@ public final class JudgeExtension
         return failure;
     }
 
-    /** 记下正在运行的用例为什么不通过，结束进程。判题适配器会另起一个进程跑剩下的。 */
+    /**
+     * 记下正在运行的用例为什么不通过，结束进程。判题适配器会另起一个进程跑剩下的。
+     * 卡在准备测试类时，这个类里还没有结果的用例都是这个原因；别的测试类不受影响，留给下一个进程。
+     * 例外是第二个及以后的对象在构造方法里把内存用完：settle 已经换回外面那一层，外面没有在看的代码，
+     * 不知道是哪个类，记成整次判题的问题，别的测试类里没有结果的用例也算不通过。
+     */
     private static void stop(Explain.Result reason) {
         synchronized (LOCK) {
-            if (currentKey != null) write("fail", currentKey, reason, null);
-            else write("class", "", reason, null);
+            if (currentKey != null) {
+                write("fail", currentKey, reason, null);
+            } else if (watch != null && watch.type != null) {
+                for (String key : cases(watch.type)) {
+                    if (!DONE.contains(key) && !FINISHED.contains(key)) write("fail", key, reason, null);
+                }
+            } else {
+                write("class", "", reason, null);
+            }
             Runtime.getRuntime().halt(98);
         }
     }
@@ -405,7 +452,11 @@ public final class JudgeExtension
             if (now == null || currentKey == null && !now.setup) return;
             Memory.watch(now.thread);
             if (now.expired == null) {
-                if (System.nanoTime() < now.deadline) return;
+                if (!now.overdue()) return;
+                if (now.limit != SETUP_LIMIT && initializing(now)) {
+                    now.limit = SETUP_LIMIT;
+                    return;
+                }
                 if (Memory.full()) {
                     Memory.releaseWatcher();
                     stop(lost != null ? lost : Memory.explainFull(Threads.describeStuck(now.thread)));
@@ -413,9 +464,7 @@ public final class JudgeExtension
                 String limit = Grade.seconds(now.limit);
                 now.expired =
                         new Explain.Result(
-                                now.setup
-                                        ? "启动应用或准备数据用了 " + limit + "还没完成，已强制结束"
-                                        : "这条用例运行了 " + limit + "还没结束，已强制结束",
+                                overdueNote(now, limit),
                                 limit + "内结束",
                                 Threads.describeStuck(now.thread));
                 if (lost != null) now.expired = lost;
@@ -425,6 +474,29 @@ public final class JudgeExtension
                 stop(now.expired);
             }
         }
+    }
+
+    private static String overdueNote(Watch watch, String limit) {
+        if (!watch.setup) return "这条用例运行了 " + limit + "还没结束，已强制结束";
+        // 准备阶段只有创建对象按单条用例的限时算。比较的是不是同一个对象，不能改成 equals：
+        // 课程可以把单条限时也设成 60 秒，那时创建对象超时仍要说创建对象
+        String what = watch.limit == SETUP_LIMIT ? "启动应用或准备数据" : "创建测试对象（构造方法或字段初始化）";
+        return what + "用了 " + limit + "还没完成，已强制结束";
+    }
+
+    /**
+     * 创建对象时停在测试类自己的静态初始化里。静态字段常用来启动数据库、应用，和 @BeforeAll 一样算准备数据，
+     * 却要到第一次创建对象时才执行。只认测试类和它的父类：练习代码里别的类的静态初始化卡住，和构造方法卡住一样，
+     * 不放宽。
+     */
+    private static boolean initializing(Watch now) {
+        if (now.type == null) return false;
+        Set<String> types = new HashSet<>();
+        for (Class<?> type = now.type; type != null; type = type.getSuperclass()) types.add(type.getName());
+        for (StackTraceElement frame : now.thread.getStackTrace()) {
+            if (frame.getMethodName().equals("<clinit>") && types.contains(frame.getClassName())) return true;
+        }
+        return false;
     }
 
     // ---- 结果 ----
@@ -540,10 +612,28 @@ public final class JudgeExtension
     // ---- 事件文件：每行一个 JSON ----
 
     private static String key(ExtensionContext context) {
+        return key(context.getRequiredTestClass(), context.getRequiredTestMethod());
+    }
+
+    private static String key(Class<?> testClass, Method method) {
         // @Nested 里的用例也算在最外层的测试类上，和适配器从源码里列出的一致
-        Class<?> type = context.getRequiredTestClass();
+        Class<?> type = testClass;
         while (type.getEnclosingClass() != null) type = type.getEnclosingClass();
-        return type.getSimpleName() + "#" + context.getRequiredTestMethod().getName();
+        return type.getSimpleName() + "#" + method.getName();
+    }
+
+    /** 测试类里的全部用例，包括继承来的和 @Nested 里的。 */
+    private static Set<String> cases(Class<?> type) {
+        Set<String> keys = new LinkedHashSet<>();
+        for (Method method :
+                AnnotationSupport.findAnnotatedMethods(type, Testable.class, HierarchyTraversalMode.TOP_DOWN)) {
+            keys.add(key(type, method));
+        }
+        for (Class<?> nested :
+                ReflectionSupport.findNestedClasses(type, inner -> AnnotationSupport.isAnnotated(inner, Nested.class))) {
+            keys.addAll(cases(nested));
+        }
+        return keys;
     }
 
     private static synchronized void write(

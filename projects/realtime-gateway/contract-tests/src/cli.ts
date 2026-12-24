@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { groupAlive } from './harness/process-group.ts';
 
 const USAGE =
   '用法：node projects/realtime-gateway/contract-tests/src/cli.ts --target <实现目录> [--junit <报告文件>] [-- 其他 vitest 参数]';
@@ -48,7 +49,7 @@ if (!existsSync(join(target, 'realtime-gateway.json'))) {
 // 钩子和用例的超时要盖得住被测服务的启动时间，否则学习者只看到「钩子超时」，看不到服务没就绪的原因
 const startupTimeoutMs = readStartupTimeout(target);
 
-// 本次运行的临时目录：被测服务的数据文件和进程号记录都放在这里，结束时整个删除
+// 本次运行的临时目录：被测网关的进程号记录、网关和假 Agent 服务的端口登记都放在这里，结束时整个删除
 const runDir = mkdtempSync(join(tmpdir(), 'realtime-gateway-contract-run-'));
 const pidDir = join(runDir, 'pids');
 mkdirSync(pidDir);
@@ -99,7 +100,7 @@ async function killLeftovers(): Promise<void> {
       // 已经退出
     }
   }
-  // 等这些进程组真正结束（最多 2 秒），再删数据目录：进程还在时文件可能仍被占用
+  // 等这些进程组真正结束（最多 2 秒），再删临时目录：看它们结束没有，要读里面的进程号记录
   const deadline = Date.now() + 2000;
   while (
     !isWindows &&
@@ -112,16 +113,6 @@ async function killLeftovers(): Promise<void> {
     rmSync(runDir, { recursive: true, force: true });
   } catch {
     // Windows 上文件可能短暂被占用，留在系统临时目录里由系统清理
-  }
-}
-
-function groupAlive(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return !(code === 'ESRCH' || code === 'EPERM');
   }
 }
 

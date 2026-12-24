@@ -95,9 +95,9 @@ it('要求四', () => {});`,
       kill();
       rmSync(root, { recursive: true, force: true });
     });
-    for (let tries = 0; tries < 200 && readProgress(record).stuck.length === 0; tries += 1) {
-      await sleep(100);
-    }
+    // 前两条也会有一小会儿正在跑，要等到卡住的那一条，不能看到有正在跑的就结束进程
+    const reached = () => readProgress(record).stuck.some(({ name }) => name === '要求三');
+    for (let tries = 0; tries < 200 && !reached(); tries += 1) await sleep(100);
     kill();
     const { results, stuck } = readProgress(record);
     expect(stuck).toMatchObject([{ name: '要求三', index: 3 }]);

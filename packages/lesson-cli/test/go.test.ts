@@ -1,7 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { describeCompileFailure, describeCopiedLocks, type GoSource } from '../src/go-compile.ts';
 import { describeCase, parseGoCases } from '../src/go-output.ts';
 import { checkTool } from '../src/toolchain.ts';
@@ -973,15 +974,64 @@ describe.runIf(checkTool('go').ok)('Go 判题', { timeout: 120_000 }, () => {
   });
 
   describe('学习者写的测试没有通过', () => {
-    const judgeOwn = (own: string, limit = 'time.Minute') =>
+    /** 把自己的进程号记成一个文件，然后一直不结束；没说记在哪里时直接通过 */
+    const STUCK = `package jobs
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+)
+
+func TestLoop(t *testing.T) {
+	if dir := os.Getenv("OWN_TEST_PIDS"); dir != "" {
+		os.WriteFile(filepath.Join(dir, strconv.Itoa(os.Getpid())), nil, 0o644)
+		select {}
+	}
+}
+`;
+    // 编译缓存是空的时，标准库也要现编译，学习者的测试可能到时了还没启动。先编译好，不占用例里的限时
+    beforeAll(() => {
+      const dir = mkdtempSync(join(tmpdir(), '先编译-'));
+      try {
+        writeFileSync(join(dir, 'go.mod'), MODULE);
+        writeFileSync(join(dir, 'own_test.go'), STUCK);
+        const { status, stdout, stderr } = spawnSync('go', ['test', '-count=1', './...'], {
+          cwd: dir,
+          env: { ...process.env, GOWORK: 'off' },
+          encoding: 'utf8',
+        });
+        expect(status, stdout + stderr).toBe(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }, 120_000);
+    const pass = (limit: string) => `lessonkit.LearnerTestsPass(t, ${limit}, nil)`;
+    /** 同时运行两次，有一次返回用例就结束：先结束的不管是哪一次，另一次都不会有人等它 */
+    const PASS_TWICE = `done := make(chan struct{}, 2)
+	for range 2 {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			${pass('time.Minute')}
+		}()
+	}
+	<-done`;
+    const judgeOwn = (
+      own: string,
+      body = pass('time.Minute'),
+      caseTimeout = '60',
+      env: NodeJS.ProcessEnv = {},
+    ) =>
       runJudgeScript(
         'go.ts',
         { 'go.mod': MODULE, 'jobs.go': 'package jobs\n', 'own_test.go': own },
         {
           'cases.json': '{ "TestOwn": "自己写的测试能通过" }',
-          'grade_test.go': `package jobs\n\nimport (\n\t"testing"\n\t"time"\n\n\t"mll.local/lessonkit"\n)\n\nfunc TestOwn(t *testing.T) { lessonkit.LearnerTestsPass(t, ${limit}, nil) }\n`,
+          'grade_test.go': `package jobs\n\nimport (\n\t"testing"\n\t"time"\n\n\t"mll.local/lessonkit"\n)\n\nfunc TestOwn(t *testing.T) {\n\t${body}\n}\n`,
         },
-        ['--case-timeout', '60'],
+        ['--case-timeout', caseTimeout],
+        env,
       ).report.results[0];
     const passing = Array.from(
       { length: 20 },
@@ -1023,11 +1073,38 @@ describe.runIf(checkTool('go').ok)('Go 判题', { timeout: 120_000 }, () => {
     it('没跑完时写出停在哪条测试', () => {
       const result = judgeOwn(
         `package jobs\n\nimport "testing"\n${passing.join('\n')}\nfunc TestLoop(t *testing.T) { select {} }\n`,
-        '8 * time.Second',
+        pass('8 * time.Second'),
       );
       expect(result?.message).toContain('没有在限时内跑完');
       expect(result?.actual).toContain('没有跑完的测试：TestLoop');
       expect(result?.actual).not.toContain('TestOk');
+    });
+
+    // 测试程序是 go 命令另外启动的，只结束 go 命令时它会一直留着
+    it.each([
+      ['学习者的测试到时', pass('8 * time.Second'), 1, '60', '没有在限时内跑完'],
+      ['整条用例到时', pass('time.Minute'), 1, '8', '这条用例运行了 8 秒还没结束'],
+      ['整条用例到时、同时运行两次', PASS_TWICE, 2, '8', '这条用例运行了 8 秒还没结束'],
+    ])('%s后，卡住的测试程序也结束', async (_, body, count, caseTimeout, message) => {
+      const dir = mkdtempSync(join(tmpdir(), '卡住的测试-'));
+      const pids = () => readdirSync(dir).map(Number);
+      const isRunning = (pid: number) => {
+        try {
+          return process.kill(pid, 0);
+        } catch {
+          return false;
+        }
+      };
+      onTestFinished(() => {
+        for (const pid of pids().filter(isRunning)) process.kill(pid, 'SIGKILL');
+        rmSync(dir, { recursive: true, force: true });
+      });
+      const result = judgeOwn(STUCK, body, caseTimeout, { OWN_TEST_PIDS: dir });
+      expect(result?.message).toContain(message);
+      expect(pids(), '每个测试程序启动后写一个文件，少了说明它没有在限时内启动').toHaveLength(
+        count,
+      );
+      await expect.poll(() => pids().filter(isRunning), { timeout: 5000 }).toEqual([]);
     });
   });
 

@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { JavaSource } from '../src/java-compile.ts';
 import { mavenErrors, MISSING_ARTIFACT } from '../src/java-maven.ts';
 import { hasArgLineProperty, limitArgLine, testLimits } from '../src/jvm-limits.ts';
@@ -1473,7 +1473,40 @@ const mavenJava = spawnSync('mvn', ['-v'], {
 const ready =
   checkTool('maven').ok && Number(/Java version: (\d+)/.exec(mavenJava.stdout ?? '')?.[1]) >= 21;
 
+/** 中央仓库限流、网络慢时，第一次下载依赖可能要几分钟 */
+const DOWNLOAD_LIMIT_MS = 300_000;
+
 describe.runIf(ready)('Java 判题', { timeout: 300_000 }, () => {
+  // 下面每次判题最多等 120 秒，依赖不在本地时下载也算在内。先单独判一次最小的工程，把依赖下载好。
+  // --package 多用一个打包插件，根目录没有 pom.xml 的用例会用到
+  beforeAll(() => {
+    let problem: string;
+    try {
+      const { report, code, output } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, 'src/main/java/lesson/App.java': 'package lesson;\n\nclass App {}\n' },
+        {
+          'src/test/java/lesson/GradeTest.java': `package lesson;
+import org.junit.jupiter.api.*;
+
+class GradeTest {
+    @Test @DisplayName("依赖齐全") void ready() {}
+}
+`,
+        },
+        ['--package'],
+        {},
+        undefined,
+        DOWNLOAD_LIMIT_MS,
+      );
+      if (code === 0 && report.results[0]?.passed) return;
+      problem = report.environment ?? `${JSON.stringify(report.results)}\n${output.slice(-2000)}`;
+    } catch (error) {
+      problem = String(error);
+    }
+    throw new Error(`准备 Java 判题的依赖没有成功，这一组用例都没有运行：\n${problem}`);
+  }, DOWNLOAD_LIMIT_MS);
+
   describe('由谁调用测试方法', () => {
     const APP = {
       'src/main/java/lesson/App.java': `package lesson;
@@ -2394,6 +2427,134 @@ class OwnTest {
     expect(first?.actual).toContain(actual);
     expect(second?.passed).toBe(true);
   });
+
+  describe('还没轮到用例本身就卡住', () => {
+    const APP = {
+      'src/main/java/lesson/App.java': `package lesson;
+
+class App {
+    static int made;
+
+    static int spin() {
+        while (true) made++;
+    }
+}
+`,
+    };
+    const judge = (classes: Record<string, string>) => {
+      const files = Object.entries(classes).map(([name, body]) => [
+        `src/test/java/lesson/${name}.java`,
+        `package lesson;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+class ${name} {
+${body}
+}
+`,
+      ]);
+      const { report } = runJudgeScript(
+        'java.ts',
+        { 'pom.xml': POM, ...APP },
+        Object.fromEntries(files) as Record<string, string>,
+        ['--case-timeout', '2'],
+      );
+      return new Map(report.results.map((result) => [result.name, result]));
+    };
+    const OTHER = '    @Test @DisplayName("别的测试类") void other() {}';
+
+    it('构造方法里死循环：到限时就结束，说明指到那一行，别的测试类照常判', () => {
+      const results = judge({
+        StuckTest: `    StuckTest() { App.spin(); }
+    @Test @DisplayName("第一条") void a() {}
+    @Test @DisplayName("第二条") void b() {}
+    @Nested class Inner { @Test @DisplayName("里层的") void c() {} }`,
+        OtherTest: OTHER,
+      });
+      for (const name of ['第一条', '第二条', '里层的']) {
+        expect(results.get(name)).toMatchObject({
+          passed: false,
+          message: '创建测试对象（构造方法或字段初始化）用了 2 秒还没完成，已强制结束',
+        });
+        expect(results.get(name)?.actual).toContain('App.java 第 7 行');
+      }
+      expect(results.get('别的测试类')).toEqual({ name: '别的测试类', passed: true });
+    });
+
+    it('参数化用例跑到一半卡在构造方法里：不算通过，之前跑完的用例结果不变', () => {
+      const results = judge({
+        StuckTest: `    static int objects;
+    StuckTest() { if (++objects > 3) App.spin(); }
+    @Test @DisplayName("外层的") void done() {}
+    @Nested class Inner {
+        @ParameterizedTest @ValueSource(ints = {1, 2, 3}) @DisplayName("参数化") void a(int n) {}
+    }`,
+        OtherTest: OTHER,
+      });
+      expect(results.get('外层的')?.passed).toBe(true);
+      expect(results.get('参数化')?.message).toContain('还没完成，已强制结束');
+      expect(results.get('别的测试类')?.passed).toBe(true);
+    });
+
+    it('测试类的静态初始化按准备数据的限时算，比一条用例的限时久也能完成', () => {
+      const results = judge({
+        SlowTest: `    static final long STARTED = start();
+    static long start() {
+        try { Thread.sleep(3000); } catch (InterruptedException e) { throw new IllegalStateException(e); }
+        return 1;
+    }
+    @Test @DisplayName("准备得慢") void a() {}`,
+      });
+      expect(results.get('准备得慢')?.passed).toBe(true);
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    '再起的进程到总限时还没结束：测试进程也一起结束，不留在后台',
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), '判题进程-'));
+      const pidFile = join(dir, 'pid');
+      // 第一条让进程退出，再起的进程才有截止时间；第二条让整个进程停住，里面看限时的线程、
+      // 测试工具的线程都不再运行，只能靠适配器来结束
+      const tests = `package lesson;
+import java.nio.file.*;
+import org.junit.jupiter.api.*;
+
+@TestMethodOrder(MethodOrderer.MethodName.class)
+class GradeTest {
+    @Test @DisplayName("退出") void a() { Runtime.getRuntime().halt(1); }
+    @Test @DisplayName("没有人结束它") void b() throws Exception {
+        Files.writeString(Path.of(System.getenv("PID_FILE")), "" + ProcessHandle.current().pid());
+        new ProcessBuilder("kill", "-STOP", "" + ProcessHandle.current().pid()).start().waitFor();
+        App.add(1, 2);
+    }
+}
+`;
+      const { report } = judgeJava('while (true) { a++; }', ['--case-timeout', '1'], {}, tests, {
+        LESSON_TIMEOUT_MS: '40000',
+        PID_FILE: pidFile,
+      });
+      let pid = 0;
+      const alive = () => {
+        if (pid === 0) return false;
+        try {
+          return process.kill(pid, 0);
+        } catch {
+          return false;
+        }
+      };
+      try {
+        expect(existsSync(pidFile), '再起的进程跑到了第二条').toBe(true);
+        pid = Number(readFileSync(pidFile, 'utf8'));
+        expect(report.results[1]?.message).toContain('判题的时间用完了');
+        await vi.waitFor(() => expect(alive()).toBe(false), 5000);
+      } finally {
+        if (alive()) process.kill(pid, 'SIGKILL');
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('总限时快用完时不再换进程，剩下的写明还没有验证', () => {
     const [first, second] = judgeJava('while (true) { a++; }', ['--case-timeout', '1'], {}, GRADE, {

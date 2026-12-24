@@ -18,6 +18,8 @@ import {
   PortTakenError,
   wrongPortNote,
 } from '../../../../../packages/lesson-kit/src/ports/index.ts';
+import { claimPort, forgetPort } from './port-clash.ts';
+import { groupAlive } from './process-group.ts';
 import { schemas, violation } from './spec.ts';
 
 /** 判题用的两个密钥：KEY_A 是假 Agent 服务认的那个，KEY_B 用来检查不同密钥互不共用 */
@@ -26,6 +28,14 @@ export const KEY_B = 'contract-key-b';
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const STOP_GRACE_MS = 5000;
+/**
+ * 启动命令已经退出、组里只剩它启动的进程时，再等多久就强制结束。
+ * 客户端都已断开或会回应关闭时，响应 SIGTERM 的几十毫秒就退出了，很忙的低速核上也不到半秒。
+ * 客户端不回应关闭时，网关要等到 CLOSE_TIMEOUT_MS 才断开它，可能先被强制结束，但不影响判定：
+ * stop() 在用例判完以后才调用；启动失败时也会调用，那时还没有客户端连上。
+ * 不响应 SIGTERM 的，每个网关都要等满，整份判题有几十个网关，等得长了会超过判题限时
+ */
+const DESCENDANT_GRACE_MS = 800;
 /** 进程退出后最多再等多久，把输出读完 */
 const OUTPUT_GRACE_MS = 1000;
 
@@ -126,12 +136,12 @@ export async function startGateway(options: StartOptions): Promise<Gateway> {
       return gateway;
     } catch (error) {
       await gateway.stop();
+      forgetPort(port);
       const verdict =
         error instanceof PortTakenError ? 'taken' : await diagnosePort(port, gateway.logs());
       // 停下来以后再看，占着端口的程序可能刚好退出了：网关说的就是这个端口时也换一个再试
       const retry =
-        verdict === 'taken' ||
-        (verdict === 'unused' && new RegExp(`\\b${port}\\b`).test(gateway.logs()));
+        verdict === 'taken' || (verdict === 'unused' && mentionsPort(gateway.logs(), port));
       if (retry && attempt < 3) continue;
       if (verdict === 'taken') {
         environmentProblem(`要用的端口被别的程序占着，换了 ${attempt} 次都是这样：${port}`);
@@ -144,6 +154,10 @@ export async function startGateway(options: StartOptions): Promise<Gateway> {
       );
     }
   }
+}
+
+function mentionsPort(logs: string, port: number): boolean {
+  return new RegExp(`\\b${port}\\b`).test(logs);
 }
 
 /** 只启动、不等就绪：检查「配置不对时启动失败」 */
@@ -194,13 +208,32 @@ function launch(config: GatewayJson, port: number, env: Record<string, string>):
     output: () => output,
     current: () => expect.getState().currentTestName,
   });
-  const gateway = createHandle(child, port, exited, crash, () => output);
+  let ours = false;
+  const releasePort = claimPort('网关', port, async () => {
+    if (running.has(gateway)) {
+      // 几条用例共用的网关还在运行，确认过一次就不用再查
+      ours ||= !(await othersAnswer(`${gateway.url}${config.readyPath}`, child.pid!));
+      return !ours;
+    }
+    const verdict = await diagnosePort(port, output);
+    // 就绪之后才报端口被占的也算：先答应就绪检查的可能是占着端口的别人，它随后又退出了
+    return verdict === 'taken' || (verdict === 'unused' && mentionsPort(output, port));
+  });
+  // 启动命令可能把网关放到后台，自己先退出。登记保留到整个进程组结束，中途中断时才找得到留下的网关
+  const gateway = createHandle(
+    child,
+    port,
+    exited,
+    crash,
+    () => output,
+    () => {
+      running.delete(gateway);
+      unregisterPid(child.pid);
+      releasePort();
+    },
+  );
   running.add(gateway);
   registerPid(child.pid);
-  void exited.then(() => {
-    running.delete(gateway);
-    unregisterPid(child.pid);
-  });
   return gateway;
 }
 
@@ -217,18 +250,41 @@ function createHandle(
   exited: Promise<ExitInfo>,
   crash: CrashWatch,
   logs: () => string,
+  onFullyStopped: () => void,
 ): Gateway {
-  let done = false;
-  void exited.then(() => (done = true));
+  // 整组结束以后不再发信号：这个进程号可能已经给了别的程序
+  let fullyStopped = false;
+  const checkStopped = (): boolean => {
+    if (!fullyStopped && !hasProcess(child)) {
+      fullyStopped = true;
+      onFullyStopped();
+    }
+    return fullyStopped;
+  };
+  void exited.then(checkStopped);
   const signal = (name: NodeJS.Signals) => {
     crash.expectExit();
-    if (child.pid === undefined) return;
+    if (fullyStopped || child.pid === undefined) return;
     try {
       if (process.platform === 'win32') child.kill(name);
       else process.kill(-child.pid, name);
     } catch {
       // 已经退出
     }
+  };
+  // 不用 exited：后代占着输出时，它要多等 OUTPUT_GRACE_MS 才兑现
+  const leaderExited = new Promise<true>((resolveExit) => {
+    child.once('exit', () => resolveExit(true));
+    child.once('error', () => resolveExit(true));
+  });
+  /** 启动命令退出了，网关可能还在它的进程组里占着端口，所以要等到整组结束 */
+  const groupEndsWithin = async (ms: number): Promise<boolean> => {
+    const deadline = Date.now() + ms;
+    while (!checkStopped()) {
+      if (Date.now() >= deadline) return false;
+      await sleep(20);
+    }
+    return true;
   };
   return {
     url: `http://127.0.0.1:${port}`,
@@ -239,18 +295,46 @@ function createHandle(
     logs,
     crash,
     async stop() {
-      if (done) return;
+      if (fullyStopped) return;
       signal('SIGTERM');
-      const stopped = await Promise.race([
-        exited.then(() => true),
-        sleep(STOP_GRACE_MS).then(() => false),
-      ]);
-      if (!stopped) {
-        signal('SIGKILL');
-        await Promise.race([exited, sleep(STOP_GRACE_MS)]);
-      }
+      const leaderGone = await Promise.race([leaderExited, sleep(STOP_GRACE_MS).then(() => false)]);
+      if (!leaderGone || !(await groupEndsWithin(DESCENDANT_GRACE_MS))) signal('SIGKILL');
+      // 等输出读完；强制结束以后也要确认整组都没有了
+      await Promise.race([exited, sleep(STOP_GRACE_MS)]);
+      await groupEndsWithin(STOP_GRACE_MS);
     },
   };
+}
+
+/** 这次启动的进程还有没有在运行的。Windows 没有进程组，只看启动的那个 */
+function hasProcess(child: ChildProcess): boolean {
+  if (child.pid === undefined) return false;
+  if (process.platform === 'win32') return child.exitCode === null && child.signalCode === null;
+  return groupAlive(child.pid);
+}
+
+/**
+ * 把自己的网关暂停，再请求一次：还有回答，就是别的程序在这个端口上。
+ * 不能等自己的网关报端口被占再判断：它启动得慢时，用它的几条用例早就判完了
+ */
+async function othersAnswer(url: string, pgid: number): Promise<boolean> {
+  const signalGroup = (name: NodeJS.Signals) => {
+    try {
+      process.kill(-pgid, name);
+    } catch {
+      // 已经退出
+    }
+  };
+  signalGroup('SIGSTOP');
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(1000) });
+    await response.body?.cancel();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    signalGroup('SIGCONT');
+  }
 }
 
 async function waitUntilReady(gateway: Gateway, config: GatewayJson): Promise<void> {
