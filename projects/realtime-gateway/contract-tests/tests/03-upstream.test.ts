@@ -1,4 +1,5 @@
 // 第 3 步：对接 Agent 服务。同一任务的订阅共用一条上游连接，没人订阅时断开；经网关发起任务并通知会话
+import { setTimeout as sleep } from 'node:timers/promises';
 import { describe, test } from 'vitest';
 import {
   Client,
@@ -16,6 +17,14 @@ import {
   startUpstream,
   type FakeAgent,
 } from '../src/harness/upstream.ts';
+
+/**
+ * 幂等重放以后，还没看到重复的通知时，再等这么久、确认连接还通，才下结论。
+ * 「以后不会再来」没有信号可以等，只能等一段时间：重复的那条可能排在定时器或队列里，比第三个任务的通知还晚。
+ * 通知平时只比响应晚几毫秒，1.5 秒给拖了一会儿才发的写法和慢的机器留足余量，又不会让这条用例太慢。
+ * 比这更晚才到的重复通知仍然判不出
+ */
+const LATE_DUPLICATE_MS = 1500;
 
 /** 等上游的事件流连接数变成 count（断开要经过网络，不是立刻的） */
 async function waitConnections(
@@ -308,8 +317,8 @@ describe('第 3 步 对接 Agent 服务', () => {
     if (third.status !== 201)
       fail('在同一会话里发起第三个任务', '201', `${third.status}：${short(third.body)}`);
     // 等第三个任务的通知，不能只等序号 3：重复的那条可能正好占了序号 3。
-    // 重复的通知通常比第三条先到；网关先回响应、再读会话消息发通知，所以也可能晚一点，
-    // 紧跟在第三条后面，再往返一次就收到了
+    // 重复的通知通常比第三条先到；网关先回响应、再读会话消息发通知，所以也可能晚一点：
+    // 紧跟在第三条后面的，再往返一次就收到了；更晚的要多等一会儿，见 LATE_DUPLICATE_MS
     const thirdId = (third.body as { run: { id: string } }).run.id;
     const notified = (runId: string) =>
       client.eventsOf('s').filter((event) => event.data['run_id'] === runId).length;
@@ -319,6 +328,11 @@ describe('第 3 步 对接 Agent 服务', () => {
       `订阅 s 收到会话里第三个任务 ${thirdId} 的 run.created`,
     );
     await client.roundTrip();
+    if (notified(secondId) <= 1) {
+      await sleep(LATE_DUPLICATE_MS);
+      // 连接还通，才说明是真的没有重复的通知：等的时候网关退出、连接断开，也会收不到
+      await client.roundTrip();
+    }
     const after = client.eventsOf('s');
     if (notified(secondId) > 1)
       fail(
