@@ -119,10 +119,14 @@ class GradeTest {
                         gauge.leave();
                     }
                 };
-        // 两个工具背后是同一个上游
+        // search 和 read 背后是同一个上游。mail 的工具不调用：把几个上游的上限加起来共用一份时，
+        // notes 就能用到 mail 的那 3 个
         List<Tool> tools =
-                List.of(new Tool("search", "notes", in -> work.call()), new Tool("read", "notes", in -> work.call()));
-        ToolGateway gateway = new ToolGateway(tools, Map.of("notes", 3), LONG);
+                List.of(
+                        new Tool("search", "notes", in -> work.call()),
+                        new Tool("read", "notes", in -> work.call()),
+                        new Tool("send", "mail", in -> "ok"));
+        ToolGateway gateway = new ToolGateway(tools, Map.of("notes", 3, "mail", 3), LONG);
         List<ToolCall> calls = new ArrayList<>();
         for (int i = 0; i < 6; i++) calls.add(new ToolCall(i % 2 == 0 ? "search" : "read", "" + i));
 
@@ -131,7 +135,11 @@ class GradeTest {
         for (Grader.Background<List<ToolResult>> run : runs) {
             Grader.allOk("四次 runAll 同时进行，每次 6 个调用", run.join(LONG), calls);
         }
-        Grade.equal("四次 runAll 同时进行，上游 notes 的上限是 3，最多同时执行的个数不对", 3, gauge.max());
+        Grade.equal(
+                "四次 runAll 同时进行，只调用了上游 notes 的工具，mail 一个也没调用，两个上游的上限都是 3。"
+                        + "notes 最多同时执行的个数不对",
+                3,
+                gauge.max());
     }
 
     @Test

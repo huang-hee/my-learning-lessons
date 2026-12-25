@@ -973,21 +973,33 @@ func gradeCompiles(t *testing.T) {
 			t.Fatalf("判题环境不能替换 %s：%v", name, err)
 		}
 	}
-	// 只做类型检查，不链接，比 go test 快
-	check := func(dir string) (string, error) {
+	// 只做类型检查，不链接，比 go test 快。late 是到时还没有跑完，这时说不出能不能编译
+	check := func(dir string) (report string, late bool, err error) {
 		ctx, cancel := context.WithTimeout(context.Background(), gradeTestLimit)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, "go", "vet", "-framepointer", ".")
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), "GOWORK=off")
-		out, err := cmd.CombinedOutput()
-		return strings.TrimSpace(string(out)), err
+		out, err := lessonkit.RunCommand(cmd)
+		return strings.TrimSpace(string(out)), err != nil && ctx.Err() != nil, err
 	}
-	swapped, err := check(dir)
+	swapped, swappedLate, err := check(dir)
 	if err == nil {
 		return
 	}
-	if _, err := check(own); err == nil {
+	_, ownLate, err := check(own)
+	switch {
+	case swappedLate && ownLate:
+		// 两次都没跑完，什么也没查出来，由 LearnerTestsPass 判断
+	case swappedLate && err == nil, ownLate:
+		// 只有一次跑完，比不出是不是换上参考实现才编译不过，不能说成测试写得不对
+		actual := "到时还没有结果，已强制结束。可能是电脑正忙，等一会儿再判一次"
+		if swapped != "" {
+			actual += "\n换上判题的实现之后，go vet 已经报告的问题：\n" + swapped
+		}
+		lessonkit.Fail(t, "判题先用 go vet 检查你的测试能不能编译，它没有在限时内跑完",
+			fmt.Sprintf("%g 秒内跑完", gradeTestLimit.Seconds()), actual)
+	case err == nil:
 		lessonkit.Fail(t, "判题会把 runner.go、worker.go、http.go 换成自己的实现再运行你的测试，换上之后编译没通过，多半是测试用了你自己加的函数或字段",
 			"测试里只用规格里的名字，和测试文件里自己写的函数", swapped)
 	}

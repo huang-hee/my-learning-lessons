@@ -25,6 +25,9 @@ let port: number;
 beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), 'agent-events-test-'));
   app = createApp(loadConfig({ DB_PATH: join(directory, 'agent.sqlite'), API_KEYS: 'test' }));
+  // 这几条用例不检查断电后数据还在不在，不用等落盘。默认每个事件提交时都等一次，
+  // 有的用例要写一千多个事件，在磁盘慢的机器上会超过限时
+  app.db.exec('PRAGMA synchronous = OFF');
   const createdAt = now();
   insertSession(app.db, { id: SESSION_ID, owner: OWNER, createdAt });
   insertRun(app.db, {
