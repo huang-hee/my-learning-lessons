@@ -178,18 +178,28 @@ class GradeTest {
             Path target = project.resolve(name).resolve("target");
             Grade.check(!jars(target).isEmpty(), "没有构建出 " + name + "，父工程的 modules 里写了它吗", relative(target) + " 里有 jar", "没有");
         }
-        Path core = jars(project.resolve("notes-core/target")).get(0);
-        try (JarFile jar = new JarFile(core.toFile())) {
-            Grade.check(jar.getEntry(EXPORTER) != null, "notes-core 的 jar 里没有 HtmlExporter", EXPORTER, "没有");
-            Grade.check(jar.getEntry(APP) == null, "命令行的 App 应当在 notes-cli 里", "notes-core 里没有 App", APP);
-        }
         Path classes = project.resolve("notes-cli/target/classes");
-        Grade.check(Files.exists(classes.resolve(APP)), "notes-cli 里没有 App", relative(classes.resolve(APP)), "没有");
+        // 看 notes-cli 自己编译出的类，不看它的 jar：shade 会把 notes-core 的类合进去，那是对的
+        List<String> compiled = classFiles(classes);
+        List<String> copied;
+        // 可以另外打出测试 jar、源码 jar，要看的是装着 HtmlExporter 的那个
+        Path core = null;
+        for (Path path : jars(project.resolve("notes-core/target"))) {
+            try (JarFile jar = new JarFile(path.toFile())) {
+                if (jar.getEntry(EXPORTER) != null) core = path;
+            }
+        }
+        Grade.check(core != null, "notes-core 的 jar 里没有 HtmlExporter", EXPORTER, "没有");
+        try (JarFile jar = new JarFile(core.toFile())) {
+            Grade.check(jar.getEntry(APP) == null, "命令行的 App 应当在 notes-cli 里", "notes-core 里没有 App", APP);
+            copied = compiled.stream().filter(name -> jar.getEntry(name) != null).toList();
+        }
+        Grade.check(compiled.contains(APP), "notes-cli 里没有 App", relative(classes.resolve(APP)), "没有");
         Grade.check(
-                !Files.exists(classes.resolve(EXPORTER)),
-                "HtmlExporter 在 notes-cli 里又放了一份，应当通过依赖使用 notes-core 的那份",
+                copied.isEmpty(),
+                "notes-core 里的类在 notes-cli 里又放了一份，应当通过依赖使用 notes-core 的那份",
                 "notes-cli 的源码里只有命令行的类",
-                relative(classes.resolve(EXPORTER)));
+                String.join("\n", copied.stream().map(name -> relative(classes.resolve(name))).toList()));
     }
 
     @Test
@@ -212,7 +222,7 @@ class GradeTest {
     }
 
     @Test
-    @DisplayName("commons-lang3 的版本由父工程统一管理：改父工程一处，两个模块一起变")
+    @DisplayName("commons-lang3 的版本由父工程的 dependencyManagement 统一管理：改这一处，两个模块一起变")
     void versionIsManagedOnce() throws Exception {
         module("notes-core");
         module("notes-cli");
@@ -338,6 +348,17 @@ class GradeTest {
         try (Stream<Path> files = Files.list(target)) {
             return files.filter(path -> path.toString().endsWith(".jar"))
                     .filter(path -> !path.getFileName().toString().startsWith("original-"))
+                    .sorted()
+                    .toList();
+        }
+    }
+
+    /** 目录里编译出来的类，写成 jar 里的路径。内部类跟着外面的类走，不单独列。 */
+    private static List<String> classFiles(Path classes) throws IOException {
+        if (!Files.isDirectory(classes)) return List.of();
+        try (Stream<Path> files = Files.walk(classes)) {
+            return files.map(file -> classes.relativize(file).toString().replace('\\', '/'))
+                    .filter(name -> name.endsWith(".class") && !name.contains("$") && !name.endsWith("-info.class"))
                     .sorted()
                     .toList();
         }

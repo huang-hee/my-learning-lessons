@@ -34,6 +34,8 @@ public class ToolGateway {
                 results.add(new ToolResult(call.tool(), Status.OK, output));
             } catch (Exception e) {
                 String text = e.getMessage();
+                // 有的异常没有消息，例如连不上上游时的 ConnectException，就写类名
+                if (text == null || text.isBlank()) text = e.toString();
                 results.add(new ToolResult(call.tool(), Status.FAILED, text));
             }
         }

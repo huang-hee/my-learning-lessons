@@ -77,9 +77,16 @@ class GradeSpringTest {
         }
     }
 
-    /** 两次运行都调用到这里才一起往下走。只有一次运行进来时，等 1 秒就放行。 */
+    /**
+     * 两次运行都调用到这里才一起往下走：甲一等乙一，甲二等乙二。一次运行里的几个工具可以同时调用，
+     * 不分开的话，甲一、甲二会互相等到，两次运行在排队也看不出来。
+     * 一直只有一次运行进来时，等 3 秒就放行，并记下没有等到，后面的不再等。
+     * 单条用例限时 20 秒（见 lesson.json），3 秒的窗口是给慢机器留的余量。想再放宽，
+     * runLogIsPerRun 里的 join(5000) 和「一次等 3 秒」要一起改，join 要比窗口长。
+     */
     static class GateTool implements Tool {
-        private final CyclicBarrier both = new CyclicBarrier(2);
+        private final Map<String, CyclicBarrier> pairs = Map.of("一", new CyclicBarrier(2), "二", new CyclicBarrier(2));
+        volatile boolean missed;
 
         @Override
         public String name() {
@@ -89,21 +96,22 @@ class GradeSpringTest {
         @Override
         public String run(String input) {
             try {
-                both.await(1, TimeUnit.SECONDS);
+                if (!missed) pairs.get(input.substring(input.length() - 1)).await(3, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             } catch (BrokenBarrierException | TimeoutException e) {
-                // 两次运行没有同时进来，照常返回
+                missed = true;
             }
             return "回声 " + input;
         }
     }
 
     static class GradeService {
+        /** 参数写着要等多少毫秒。 */
         @Audited
         public String slow(ToolCall call) {
             try {
-                Thread.sleep(60);
+                Thread.sleep(Long.parseLong(call.input()));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
@@ -141,7 +149,7 @@ class GradeSpringTest {
     }
 
     @Test
-    @DisplayName("每次运行用一个新的 RunLog，几次运行同时进行时记录也不会混在一起")
+    @DisplayName("每次运行用一个新的 RunLog，记录不会混在一起；几次运行要能同时往下执行，不能靠加锁让它们排队")
     void runLogIsPerRun() throws InterruptedException {
         AgentRunner runner = bean(context, AgentRunner.class);
         List<String> first = runner.run(List.of(echo("第一次甲"), echo("第一次乙")));
@@ -167,6 +175,12 @@ class GradeSpringTest {
                     "两行，依次有“" + who + "一”“" + who + "二”",
                     own);
         }
+        Grade.check(
+                !context.getBean(GateTool.class).missed,
+                "同一个 AgentRunner 同时执行甲、乙两次运行，一次还没有结束时，另一次一直没有开始调用工具。"
+                        + "每次运行用自己的 RunLog 就不会混，不用加锁让它们排队",
+                "两次运行一起往下执行",
+                "一次等 3 秒，也没有等到另一次");
     }
 
     private static List<String> runQuietly(AgentRunner runner, List<ToolCall> calls) {
@@ -216,17 +230,26 @@ class GradeSpringTest {
         AuditLog audit = bean(context, AuditLog.class);
         GradeService service = context.getBean(GradeService.class);
 
-        int before = audit.entries().size();
-        String result = service.slow(new ToolCall("grade_slow", "x"));
-        List<AuditLog.Entry> added = added(audit, before);
-        Grade.check(
-                added.size() == 1 && added.get(0).tool().equals("grade_slow") && added.get(0).ok(),
-                "判题往容器里放了一个 Bean，它有标了 @Audited 的方法。用 ToolCall[tool=grade_slow] 成功调用一次，审计记录不对",
-                "一条，工具名 grade_slow，成功",
-                added);
-        long millis = added.get(0).millis();
-        Grade.check(millis >= 50 && millis < 5000, "方法里等了 60 毫秒，记下的耗时不对", "60 毫秒左右", millis + " 毫秒");
-        Grade.equal("加了审计之后，方法的返回值应当照样交给调用方", "做完了", result);
+        for (int wait : List.of(60, 240)) {
+            int before = audit.entries().size();
+            long begin = System.nanoTime();
+            String result = service.slow(new ToolCall("grade_slow", "" + wait));
+            long whole = (System.nanoTime() - begin) / 1_000_000;
+            List<AuditLog.Entry> added = added(audit, before);
+            Grade.check(
+                    added.size() == 1 && added.get(0).tool().equals("grade_slow") && added.get(0).ok(),
+                    "判题往容器里放了一个 Bean，它有标了 @Audited 的方法。用 ToolCall[tool=grade_slow] 成功调用一次，审计记录不对",
+                    "一条，工具名 grade_slow，成功",
+                    added);
+            // 上限是调用方量到的时间：机器再慢，方法自己用的也不会比它长
+            long millis = added.get(0).millis();
+            Grade.check(
+                    millis >= wait - 10 && millis <= whole + 20,
+                    "方法里等了 " + wait + " 毫秒，记下的耗时不对",
+                    wait + " 毫秒左右",
+                    millis + " 毫秒");
+            Grade.equal("加了审计之后，方法的返回值应当照样交给调用方", "做完了", result);
+        }
 
         int beforeFailure = audit.entries().size();
         IllegalStateException thrown =
@@ -254,10 +277,11 @@ class GradeSpringTest {
         AuditLog audit = bean(context, AuditLog.class);
         int before = audit.entries().size();
         runner.run(List.of(echo("一"), new ToolCall("search_notes", "二"), echo("三")));
+        // 几个工具可以同时调用，记录的先后不一定，只看每个工具有几条
         Grade.equal(
-                "一次运行依次调用了三个工具，留下的审计记录不对",
-                List.of("grade_echo", "search_notes", "grade_echo"),
-                added(audit, before).stream().map(AuditLog.Entry::tool).toList());
+                "一次运行调用了 grade_echo 两次、search_notes 一次，留下的审计记录不对（按工具名排序）",
+                List.of("grade_echo", "grade_echo", "search_notes"),
+                added(audit, before).stream().map(AuditLog.Entry::tool).sorted().toList());
     }
 
     private static List<AuditLog.Entry> added(AuditLog audit, int before) {

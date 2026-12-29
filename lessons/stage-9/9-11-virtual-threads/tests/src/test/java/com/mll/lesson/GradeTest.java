@@ -1,5 +1,6 @@
 package com.mll.lesson;
 
+import java.net.ConnectException;
 import java.nio.channels.AsynchronousCloseException;
 import java.nio.channels.spi.AbstractInterruptibleChannel;
 import java.time.Clock;
@@ -15,6 +16,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -55,7 +57,7 @@ class GradeTest {
     }
 
     @Test
-    @DisplayName("runAll 同时执行全部调用，结果按传入的顺序返回，抛出异常的只把自己记成 FAILED")
+    @DisplayName("runAll 同时执行全部调用，结果按传入的顺序返回，抛出异常的只把自己记成 FAILED，写明原因")
     void concurrentAndOrdered() throws Exception {
         Grader.Gauge gauge = new Grader.Gauge();
         CountDownLatch together = new CountDownLatch(12);
@@ -94,12 +96,44 @@ class GradeTest {
         List<String> expected = new ArrayList<>();
         for (int i = 0; i < 12; i++) expected.add(i == 5 ? "FAILED CRM 返回 500" : "OK 结果 " + i);
         List<String> actual = new ArrayList<>();
-        for (ToolResult result : results) actual.add(result.status() + " " + result.text());
+        for (ToolResult result : results) {
+            // 原因前面带上异常的类名，也算写明了
+            boolean failed = result.status() == ToolResult.Status.FAILED;
+            boolean told = failed && result.text() != null && result.text().contains("CRM 返回 500");
+            actual.add(result.status() + " " + (told ? "CRM 返回 500" : result.text()));
+        }
         Grade.equal("第 6 个调用抛出了异常，其余成功，后面的比前面的先做完。结果或顺序不对", expected, actual);
 
         List<ToolResult> unknown =
                 gateway.runAll(List.of(new ToolCall("no_such_tool", "x")));
         Grade.equal("调用一个不存在的工具，状态不对", ToolResult.Status.FAILED, unknown.get(0).status());
+
+        // 连不上上游时 HttpClient 抛出的就是没有消息的 ConnectException。两次的工具名和参数都一样，
+        // text 里能不同的只有原因
+        List<String> reasons = new ArrayList<>();
+        for (Exception silent : List.of(new ConnectException(), new IllegalStateException())) {
+            String type = silent.getClass().getSimpleName();
+            Tool down =
+                    new Tool("down", "crm", in -> {
+                        throw silent;
+                    });
+            ToolResult refused =
+                    new ToolGateway(List.of(down), Map.of("crm", 5), LONG).runAll(Grader.calls("down", 1)).get(0);
+            Grade.equal("工具抛出了 " + type + "，状态不对", ToolResult.Status.FAILED, refused.status());
+            String reason = refused.text();
+            Grade.check(
+                    reason != null && !reason.isBlank() && !reason.equals("null"),
+                    "工具抛出的 " + type + " 没有消息，getMessage() 是 null。结果的 text 里没有写明原因",
+                    "text 不为空，读得出是什么错，例如异常的类名",
+                    "text 是 " + Grade.format(reason));
+            reasons.add(reason);
+        }
+        Grade.check(
+                !reasons.get(0).equals(reasons.get(1)),
+                "同一个工具，一次抛出 ConnectException，一次抛出 IllegalStateException，都没有消息。"
+                        + "两次的 text 一样，看不出是什么错",
+                "两次的 text 不一样，各自读得出是什么错，例如异常的类名",
+                "两次都是 " + Grade.format(reasons.get(0)));
     }
 
     @Test
@@ -182,7 +216,7 @@ class GradeTest {
     }
 
     @Test
-    @DisplayName("到了限时，没做完的调用记成 TIMED_OUT 并被中断，runAll 随即返回")
+    @DisplayName("到了限时，没做完的调用记成 TIMED_OUT 并被中断，工具响应中断后 runAll 随即返回")
     void timeoutInterrupts() throws Exception {
         CountDownLatch interrupted = new CountDownLatch(2);
         Tool stuck = new Tool("stuck", "crm", in -> Grader.sleepUntilInterrupted(3500, interrupted));
@@ -235,14 +269,10 @@ class GradeTest {
     @Test
     @DisplayName("排队等名额的时间也算在限时里，到点还没轮到的不再开始，名额也不多不少")
     void queueingCountsTowardsTimeout() throws Exception {
-        AtomicInteger started = new AtomicInteger();
-        CountDownLatch interrupted = new CountDownLatch(1);
         Grader.Gauge gauge = new Grader.Gauge();
-        Tool stuck =
-                new Tool("stuck", "crm", in -> {
-                    started.incrementAndGet();
-                    return Grader.sleepUntilInterrupted(3000, interrupted);
-                });
+        // 被中断也先不放手，什么时候归还名额由判题决定：一被中断就归还的话，排队的有时来得及一个个拿到再还，
+        // 没拿到也归还的写法就露不出来
+        Grader.KeptTool kept = new Grader.KeptTool(gauge);
         Tool quick =
                 new Tool("quick", "crm", in -> {
                     gauge.enter();
@@ -254,18 +284,36 @@ class GradeTest {
                     }
                 });
         ToolGateway gateway =
-                new ToolGateway(List.of(stuck, quick), Map.of("crm", 1), Duration.ofMillis(400));
-        List<ToolResult> results = gateway.runAll(Grader.calls("stuck", 4));
+                new ToolGateway(List.of(kept.tool, quick), Map.of("crm", 1), Duration.ofMillis(400));
+        Grader.Background<List<ToolResult>> first =
+                new Grader.Background<>(() -> gateway.runAll(Grader.calls("kept", 4)));
+        try {
+            kept.interrupted.await(1500, TimeUnit.MILLISECONDS);
+            Grade.equal("上限是 1，第一个调用一直占着名额，另外 3 个应当排队，真正执行过的个数不对", 1, kept.started.get());
+            // 名额还占着，后来的一直排到限时。第一次返回时，它自己排队的那个也已经停掉
+            for (int i = 0; i < 2; i++) gateway.runAll(Grader.calls("quick", 1));
+            Grade.equal(
+                    "上限是 1，第一个调用占着名额还没有做完，另外 3 个排队的到了限时已经停掉。"
+                            + "这时再调用工具，应当接着排队，最多同时执行的个数不对",
+                    1,
+                    gauge.max());
+        } finally {
+            kept.release.countDown();
+        }
         Grade.equal(
                 "上限是 1，第一个调用一直占着名额，另外 3 个在排队。到了限时，4 个调用的状态不对",
                 Collections.nCopies(4, ToolResult.Status.TIMED_OUT),
-                results.stream().map(ToolResult::status).toList());
-        interrupted.await(1, TimeUnit.SECONDS);
+                first.join(LONG).stream().map(ToolResult::status).toList());
         Thread.sleep(100);
-        Grade.equal("到了限时，排队的 3 个调用不应当再开始，真正执行过的个数不对", 1, started.get());
+        Grade.equal("到了限时，排队的 3 个调用不应当再开始，真正执行过的个数不对", 1, kept.started.get());
 
-        List<ToolCall> calls = Grader.calls("quick", 3);
-        Grader.allOk("上一批超时之后，再调用 3 个 20 毫秒的工具", gateway.runAll(calls), calls);
+        // 做完一个就说明名额还回来了。机器慢时 3 个不一定都赶得上限时
+        List<ToolResult> after = gateway.runAll(Grader.calls("quick", 3));
+        Grade.check(
+                after.stream().anyMatch(result -> result.status() == ToolResult.Status.OK),
+                "上一批超时、占着名额的工具也已经停下，再调用 3 个 20 毫秒的工具，到了 400 毫秒的限时一个也没有做完",
+                "名额已经还回来，工具能执行",
+                after);
         Grade.equal("上一批超时之后，上限仍然应当是 1，最多同时执行的个数不对", 1, gauge.max());
 
         // 停止是一个一个来的。停到第一个正在执行的调用时先卡住，让其余正在执行的做完、归还名额，
@@ -273,7 +321,9 @@ class GradeTest {
         // 换一批编号再来一次就不会
         for (int i = 0; i < 2; i++) {
             Grader.HeldTool held = new Grader.HeldTool();
-            ToolGateway busy = new ToolGateway(List.of(held.tool), Map.of("crm", 5), Duration.ofMillis(200));
+            Grader.KeptTool again = new Grader.KeptTool(new Grader.Gauge());
+            ToolGateway busy =
+                    new ToolGateway(List.of(held.tool, again.tool), Map.of("crm", 5), Duration.ofMillis(200));
             busy.runAll(Grader.calls("held", 60));
             Thread.sleep(50);
             Grade.equal(
@@ -281,6 +331,31 @@ class GradeTest {
                             + "真正执行过的个数不对",
                     5,
                     held.started.get());
+
+            // 停止之后才等到的名额，也要正好还一次。占到名额的一直不放手，所以不用赶在同一时刻：
+            // 一批到了限时还没占满，就再来一批接着占
+            try {
+                long deadline = System.nanoTime() + 1_500_000_000;
+                boolean full = false;
+                while (!full && System.nanoTime() < deadline) {
+                    new Grader.Background<>(() -> busy.runAll(Grader.calls("kept", 10)));
+                    full = again.arrived.tryAcquire(5, 250, TimeUnit.MILLISECONDS);
+                }
+                Grade.check(
+                        full,
+                        "上限是 5，上一批到了限时，已经全部停下。再调用同一个上游，等了 1.5 秒也占不满 5 个名额："
+                                + "停止的过程中有的调用等到了名额，没有归还",
+                        "5 个同时执行",
+                        again.started.get() + " 个同时执行，其余的一直等不到名额");
+                Grade.check(
+                        !again.arrived.tryAcquire(100, TimeUnit.MILLISECONDS),
+                        "上限是 5，上一批到了限时，已经全部停下。再调用同一个上游，5 个还在执行，又有别的开始了："
+                                + "停止的过程中有的名额还了不止一次",
+                        "最多 5 个同时执行",
+                        "至少 6 个同时执行");
+            } finally {
+                again.release.countDown();
+            }
         }
     }
 
@@ -467,28 +542,77 @@ class GradeTest {
             }
         }
 
+        /** 等到放行为止，等的时候被中断也接着等。 */
+        static void awaitQuietly(CountDownLatch latch) {
+            while (true) {
+                try {
+                    latch.await();
+                    return;
+                } catch (InterruptedException e) {
+                    // 判题要自己决定什么时候放行
+                }
+            }
+        }
+
+        /** 占住名额，被中断也先不停下，等到 release 才抛出 InterruptedException。 */
+        static final class KeptTool {
+            final AtomicInteger started = new AtomicInteger();
+            /** 每开始一个就多一个，用来等到有几个在执行。 */
+            final Semaphore arrived = new Semaphore(0);
+            final CountDownLatch interrupted = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final Tool tool = new Tool("kept", "crm", in -> keep());
+            private final Gauge gauge;
+
+            KeptTool(Gauge gauge) {
+                this.gauge = gauge;
+            }
+
+            private String keep() throws InterruptedException {
+                started.incrementAndGet();
+                gauge.enter();
+                arrived.release();
+                try {
+                    try {
+                        release.await();
+                        return "做完了";
+                    } catch (InterruptedException e) {
+                        interrupted.countDown();
+                        Grader.awaitQuietly(release);
+                        throw e;
+                    }
+                } finally {
+                    gauge.leave();
+                }
+            }
+        }
+
         /** 每次执行都停在 hold 里。第一次有人来中断时，中断的一方被拖住 300 毫秒，其余正在执行的趁这时做完。 */
         static final class HeldTool {
             final AtomicInteger started = new AtomicInteger();
             final Tool tool = new Tool("held", "crm", in -> hold());
             private final AtomicBoolean finish = new AtomicBoolean();
             private final AtomicBoolean first = new AtomicBoolean(true);
+            private final Set<Hold> holds = ConcurrentHashMap.newKeySet();
 
             private String hold() {
                 started.incrementAndGet();
-                new Hold().await();
+                Hold hold = new Hold();
+                holds.add(hold);
+                hold.await();
                 return "做完了";
             }
 
             /** 借用 NIO 通道的规则：中断停在 begin 和 end 之间的线程，要由中断的一方先把通道关好。 */
             private final class Hold extends AbstractInterruptibleChannel {
+                // 一个一把：共用一把时闩锁一个接一个地叫醒，队头正被中断，后面的都醒不过来
+                private final CountDownLatch done = new CountDownLatch(1);
+
                 void await() {
                     begin();
                     try {
-                        // 各自轮询，不用闩锁：闩锁一个接一个地叫醒，队头正被中断时，后面的都醒不过来。
                         // 一直没有人来中断时，2 秒后全部放行
-                        for (int i = 0; i < 200 && !finish.get(); i++) Thread.sleep(10);
-                        finish.set(true);
+                        if (!finish.get() && !done.await(2, TimeUnit.SECONDS)) finishOthers();
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -503,8 +627,14 @@ class GradeTest {
                 protected void implCloseChannel() {
                     if (!first.compareAndSet(true, false)) return;
                     pause(100);
-                    finish.set(true);
+                    finishOthers();
                     pause(200);
+                }
+
+                // 自己正在被中断，这时醒来会停在中断锁上，还占着载体线程。只有一个处理器时，别的调用就都走不动了
+                private void finishOthers() {
+                    finish.set(true);
+                    for (Hold hold : holds) if (hold != this) hold.done.countDown();
                 }
 
                 private void pause(long millis) {

@@ -658,6 +658,12 @@ mvn -q test
 ```java file="../../../../lessons/stage-9/9-12-spring-container/examples/steps/step3/src/main/java/com/mll/lesson/AgentRunner.java"
 ```
 
+`run` 会被几个请求同时调用，每次用自己的 `RunLog`，记录就不会混，几次运行也能同时往下执行。
+
+不要给 `run` 加锁来防止记录混在一起。`AgentRunner` 是单例，所有请求抢的是同一把锁，整个服务一次只能执行一个请求；一次运行的时间大多花在等工具返回上，后面的请求只能跟着等。只留一个 `RunLog` 再加锁，还会多一个问题：锁只保证不同时写，不会清空，第二次运行的记录里仍然带着第一次的内容，得每次开头自己清一遍。
+
+所以练习不接受靠加锁让运行排队的写法，不管 `RunLog` 是不是新的，也不管锁加在 `run` 上还是加在切面里。`NoteStore` 的方法上也有 `synchronized`，那是另一回事：几次运行确实要改同一份笔记，锁只包住一次读写，很快就放开。
+
 最后加一个启动真正容器的测试，新建 `src/test/java/com/mll/lesson/AgentAppTest.java`：
 
 ```java file="../../../../lessons/stage-9/9-12-spring-container/solution/src/test/java/com/mll/lesson/AgentAppTest.java"
@@ -817,7 +823,7 @@ pnpm lesson demo 9.12 --mine
 - MiniContainer 遇到循环依赖时报出完整的路径，而不是栈溢出
 - MiniContainer 的后处理器可以把组件换成代理，注入到别处的也是代理
 - 容器收齐全部工具并按名字查找，不认识的名字抛出 IllegalArgumentException
-- 每次运行用一个新的 RunLog，几次运行同时进行时记录也不会混在一起
+- 每次运行用一个新的 RunLog，记录不会混在一起；几次运行要能同时往下执行，不能靠加锁让它们排队
 - 启动时读出笔记文件，关闭时先记下调用次数再写回文件
 - 标了 @Audited 的方法每次被调用都留下审计记录：工具名、是否成功、耗时，异常原样抛出
 - 一次运行里连续调用几个工具，每一次都有审计记录

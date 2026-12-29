@@ -286,7 +286,7 @@ JDK 21 里会固定的情况：
 | 等另一个线程做完类的初始化 | 占住载体线程 | 26 起多数情况会让出 |
 | `-Djdk.tracePinnedThreads` | 打印堆栈 | 24 起删除，写了也没有效果 |
 | 作用域值 | 预览 | 25 起正式（JEP 506） |
-| 结构化并发 | 预览 | 27 仍是预览，计划 28 转正 |
+| 结构化并发 | 预览 | 27 仍是预览，接口改过 |
 
 ### 怎么找到固定的代码
 
@@ -490,7 +490,7 @@ mvn -q test
 ```java file="../../../../lessons/stage-9/9-11-virtual-threads/examples/steps/step1/src/main/java/com/mll/lesson/ToolGateway.java" region="await"
 ```
 
-先把全部调用提交出去，再按顺序取结果，所以结果的顺序和 `calls` 一致，和谁先做完无关。提交和取放在同一个循环里，就又变成一个一个执行了。工具抛出的异常被 `get()` 包在 `ExecutionException` 里（9.10），`getCause()` 才是原来的那个。
+先把全部调用提交出去，再按顺序取结果，所以结果的顺序和 `calls` 一致，和谁先做完无关。提交和取放在同一个循环里，就又变成一个一个执行了。工具抛出的异常被 `get()` 包在 `ExecutionException` 里（9.10），`getCause()` 才是原来的那个。有的异常没有消息，比如上游没有启动时 `HttpClient` 抛出的 `ConnectException`，`getMessage()` 是 `null`。`ToolResult` 约定失败时 `text` 写原因，所以和 9.10 一样，没有消息时改用异常的类名。
 
 `mvn -q test` 通过后没有任何输出。回到仓库根目录运行 `pnpm lesson test 9.11`，9 条要求中应满足 4 条。其中「一个上游排满时……」现在就满足，是因为还没有上限，加上限流之后要让它继续满足。
 
@@ -540,6 +540,8 @@ mvn -q test
 - 截止时间在开头算一次，后面每个 `get` 只等剩下的时间。每次都写 `get(timeout)`，十个调用最多能等十倍的时间。剩余时间是负数时，`get` 对做完的任务照样返回结果，对没做完的立刻抛 `TimeoutException`。
 - 计时用 `System.nanoTime()`。`System.currentTimeMillis()` 会因为系统校时往回跳。
 - `finally` 里的 `shutdownNow()` 中断所有还没做完的：正在执行的停在 `send` 上，排队的停在 `acquire` 上，都会抛出 `InterruptedException`。排队的还没拿到名额，也就不会去 `release`。
+- `shutdownNow()` 发出中断就返回，不等任务停下。工具收到中断后可能还要收尾，比如关连接、删临时文件，等它们收完的是 `try` 结束时的 `close()`。去掉 `try`，`runAll` 返回时工具可能还在后台收尾，调用方却以为都结束了。逐个 `cancel(true)` 也能让任务停下，只是在 JDK 21 上，`close()` 不等已经取消的任务收尾。判题不检查这一点。
+- 到了限时 `runAll` 能马上返回，前提是工具响应中断。Java 没有办法强行停掉一个线程：工具捕获了 `InterruptedException` 又接着等，或者一直在计算、从不检查中断标志，结果照样记成 `TIMED_OUT`，但上面代码里的 `close()` 要等它自己做完，`runAll` 才返回。限时 400 毫秒，工具不理会中断、要跑 2 秒，`runAll` 就要 2 秒后才返回。工具要自己守规矩：等待的时候把中断往外抛，长时间的计算隔一阵检查一次。
 - `runAll` 自己被中断时，`get` 抛出 `InterruptedException`，经过 `finally` 停掉全部任务，再抛给调用方。用户点「停止」就是这样传到每个工具的。
 
 还剩一个很窄的空子。`shutdownNow()` 是一个一个去中断的：先被中断的那个停下来，在 `finally` 里归还名额，这时排在后面的可能还没轮到被中断，正好拿到这个名额，于是到点之后又向上游发了一次请求。这种事很少发生，本地试几千次也未必碰到一次，线上量大，迟早会遇到。所以拿到名额之后要再看一眼是不是已经停止了，替换 `runOne`：
@@ -606,7 +608,7 @@ pnpm lesson demo 9.11 --mine
 </Callout>
 
 <Callout type="warning" title="限时写了 2 秒，却等到最慢的工具做完才返回">
-  `get` 超时之后没有取消任务，`try` 结束时 `close()` 还在等它。调用 `cancel(true)`，或者在 `finally` 里 `shutdownNow()`。
+  `get` 超时之后没有取消任务，`try` 结束时 `close()` 还在等它。调用 `cancel(true)`，或者在 `finally` 里 `shutdownNow()`。已经这样写了还是要等，就去看那个工具：它收到中断后没有停下。
 </Callout>
 
 <Callout type="warning" title="每次运行都没超过上限，上游还是收到了太多请求">
@@ -690,10 +692,10 @@ pnpm lesson demo 9.11 --mine
 在 `workspace/9.11` 里按「动手写」修改 `ToolGateway.java` 和 `TokenCache.java`。判题会检查 9 条要求，下面的命令都在仓库根目录执行：
 
 - 每个工具调用都在自己的虚拟线程里执行，线程用完不复用
-- runAll 同时执行全部调用，结果按传入的顺序返回，抛出异常的只把自己记成 FAILED
+- runAll 同时执行全部调用，结果按传入的顺序返回，抛出异常的只把自己记成 FAILED，写明原因
 - 同一个上游同时执行的调用不超过上限，几次 runAll 同时进行时也一样
 - 一个上游排满时，别的上游的调用照常执行
-- 到了限时，没做完的调用记成 TIMED_OUT 并被中断，runAll 随即返回
+- 到了限时，没做完的调用记成 TIMED_OUT 并被中断，工具响应中断后 runAll 随即返回
 - 排队等名额的时间也算在限时里，到点还没轮到的不再开始，名额也不多不少
 - runAll 被中断时，正在执行的工具也被中断，并抛出 InterruptedException
 - 很多线程同时来取令牌时只换一次，过期后再换，换失败时下次重新换

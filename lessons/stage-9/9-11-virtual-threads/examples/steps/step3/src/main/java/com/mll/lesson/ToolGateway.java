@@ -76,7 +76,10 @@ public class ToolGateway {
             String text = "超过 " + timeout.toMillis() + " 毫秒";
             return new ToolResult(tool, Status.TIMED_OUT, text);
         } catch (ExecutionException e) {
-            String text = e.getCause().getMessage();
+            Throwable cause = e.getCause();
+            String text = cause.getMessage();
+            // 有的异常没有消息，例如连不上上游时的 ConnectException，就写类名
+            if (text == null || text.isBlank()) text = cause.toString();
             return new ToolResult(tool, Status.FAILED, text);
         }
     }
