@@ -1,0 +1,555 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "工作台 API（给内部服务的）",
+    "version": "1",
+    "description": "只列内部服务要用的接口：智能体运行时发起子流程、桌面端的执行器协议、实时网关读事件流。给画布和页面用的不在这里。错误都是 ErrorResponse。"
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "paths": {
+    "/internal/v1/runs": {
+      "post": {
+        "operationId": "createChildRun",
+        "summary": "发起子流程",
+        "description": "智能体把已发布的流程当工具调用时用。工作台 API 找到版本、编译、填哈希，再交给引擎。工作区取自父运行。",
+        "security": [{ "serviceToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateChildRunRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "子运行已经开始",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["run_id"],
+                  "properties": {
+                    "run_id": { "$ref": "../schemas/common.schema.json#/$defs/RunId" }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request：请求不合规，或 inputs 不符合流程的输入声明",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": {
+            "description": "not_found：没有这个流程或这个版本；run_not_found：没有这个父运行",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "depth_exceeded：depth 超过 5；recursive_call：这个流程已经在 ancestry 里",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "422": {
+            "description": "compile_failed：流程编译不过，details.diagnostics 是诊断",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" },
+                    {
+                      "properties": {
+                        "error": {
+                          "properties": {
+                            "code": { "const": "compile_failed" },
+                            "details": {
+                              "type": "object",
+                              "required": ["diagnostics"],
+                              "properties": {
+                                "diagnostics": {
+                                  "type": "array",
+                                  "items": { "$ref": "../schemas/diagnostic.schema.json" }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "upstream_unavailable：连不上引擎或能力宿主",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/events": {
+      "get": {
+        "operationId": "streamRunEvents",
+        "summary": "读运行的事件流",
+        "description": "实时网关带着客户端的密钥来读。引擎的事件流原样转出，Last-Event-ID 原样带给引擎。",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/RunId" }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "description": "最后收到的事件序号，从它的下一条发起。不写或写 0 从头发。",
+            "schema": { "type": "integer", "minimum": 0 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "一个事件一帧：id 是 seq，event 是 type，data 是一行 JSON 写的整个信封。没有事件时定时发注释行当心跳。发完终态事件就关闭连接。",
+            "headers": { "Cache-Control": { "schema": { "const": "no-cache" } } },
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/json",
+                  "contentSchema": { "$ref": "../schemas/run-event.schema.json" }
+                },
+                "example": "id: 3\nevent: node.completed\ndata: {\"seq\":3,\"run_id\":\"run_a1\",\"type\":\"node.completed\",\"at\":\"2026-01-05T08:00:00.210Z\",\"data\":{\"node\":\"read\",\"attempt\":1,\"port\":\"ok\",\"output\":{\"claimId\":\"C-1001\"}}}\n\n"
+              }
+            }
+          },
+          "204": { "description": "运行已经到终态，Last-Event-ID 之后没有事件了。不要再重连。" },
+          "400": {
+            "description": "invalid_cursor：Last-Event-ID 不是整数，或比最后一个序号还大",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/RunNotFound" },
+          "502": {
+            "description": "upstream_unavailable：连不上引擎",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        },
+        "security": [{ "clientKey": [] }]
+      }
+    },
+    "/v1/executor/claim": {
+      "post": {
+        "operationId": "claimTasks",
+        "summary": "领取任务",
+        "tags": ["executor"],
+        "description": "核对令牌后原样转给引擎，状态码和响应体原样返回。",
+        "security": [{ "executorToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ClaimRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "领到的任务。等满 wait_ms 也没有时是空数组",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ClaimResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "502": {
+            "description": "upstream_unavailable：连不上引擎。执行器原样重发",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/executor/tasks/{task_id}/heartbeat": {
+      "post": {
+        "operationId": "heartbeatTask",
+        "summary": "续租约",
+        "tags": ["executor"],
+        "description": "核对令牌后原样转给引擎，状态码和响应体原样返回。",
+        "security": [{ "executorToken": [] }],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/TaskId" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/executor.schema.json#/$defs/HeartbeatRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "新的租约期限；要取消时带 cancel",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/HeartbeatResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found：没有这个任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "stale_generation",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "410": {
+            "description": "task_finished",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "502": {
+            "description": "upstream_unavailable：连不上引擎。执行器原样重发",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/executor/tasks/{task_id}/complete": {
+      "post": {
+        "operationId": "completeTask",
+        "summary": "交回结果",
+        "tags": ["executor"],
+        "description": "核对令牌后原样转给引擎，状态码和响应体原样返回。",
+        "security": [{ "executorToken": [] }],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/TaskId" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/executor.schema.json#/$defs/CompleteRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "收下了，或同样的内容已经收过",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/AcceptedResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found：没有这个任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "stale_generation、task_cancelled、result_conflict",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "413": {
+            "description": "output_too_large：产出超过 1 MiB，这次尝试已经记成失败",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "502": {
+            "description": "upstream_unavailable：连不上引擎。执行器原样重发",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/executor/tasks/{task_id}/fail": {
+      "post": {
+        "operationId": "failTask",
+        "summary": "报告失败",
+        "tags": ["executor"],
+        "description": "核对令牌后原样转给引擎，状态码和响应体原样返回。",
+        "security": [{ "executorToken": [] }],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/TaskId" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/executor.schema.json#/$defs/FailRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "收下了，或同样的内容已经收过",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/AcceptedResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found：没有这个任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "stale_generation、task_cancelled、result_conflict",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "502": {
+            "description": "upstream_unavailable：连不上引擎。执行器原样重发",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "health",
+        "summary": "就绪检查",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "可以接请求了",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status"],
+                  "properties": { "status": { "const": "ok" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "serviceToken": { "type": "http", "scheme": "bearer", "description": "内部服务之间的令牌" },
+      "executorToken": { "type": "http", "scheme": "bearer", "description": "执行器的令牌" },
+      "clientKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "前端和桌面端的密钥，实时网关用同一个"
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "unauthorized：没有令牌或令牌不对",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+          }
+        }
+      },
+      "RunNotFound": {
+        "description": "run_not_found：没有这个运行",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "CreateChildRunRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["workflow", "inputs", "parent", "depth", "ancestry"],
+        "properties": {
+          "workflow": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": { "$ref": "../schemas/common.schema.json#/$defs/AssetName" },
+              "version": {
+                "$ref": "../schemas/common.schema.json#/$defs/Version",
+                "description": "不写用最新发布的"
+              }
+            }
+          },
+          "inputs": { "$ref": "../schemas/common.schema.json#/$defs/FreeObject" },
+          "parent": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["run_id", "node"],
+            "properties": {
+              "run_id": { "$ref": "../schemas/common.schema.json#/$defs/RunId" },
+              "node": { "$ref": "../schemas/common.schema.json#/$defs/NodePath" }
+            },
+            "description": "由哪次运行的哪个节点发起"
+          },
+          "depth": { "type": "integer", "minimum": 1, "description": "父运行的 depth 加一" },
+          "ancestry": {
+            "type": "array",
+            "description": "从最外层到父运行，依次是哪些流程和智能体。查有没有绕回自己",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "name"],
+              "properties": {
+                "kind": { "enum": ["workflow", "agent"] },
+                "name": { "$ref": "../schemas/common.schema.json#/$defs/AssetName" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

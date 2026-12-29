@@ -1,0 +1,199 @@
+/**
+ * 把契约包里的类型文件和样例同步进用到它们的模块。
+ *
+ *   node scripts/sync.ts            写入
+ *   node scripts/sync.ts --check    只核对，有一处不一致退出码就是 1
+ *   --root <目录>                    到别的仓库根目录里找，默认是这个仓库
+ *
+ * 同步什么由用到的一方声明：在模块或课程的目录里放一个 studio-sync.json。
+ *
+ *   {
+ *     "copy": {
+ *       "kernel/contract/contract.go": "bindings/go/contract.go",
+ *       "tests/fixtures/kernel/L1": "fixtures/kernel/L1"
+ *     },
+ *     "same": [{ "dir": "starter", "as": "../13-8-pure-scheduler/solution", "except": ["branch.go"] }]
+ *   }
+ *
+ * copy 的键是放到哪里（相对这个文件，不能出去），值是契约包里 bindings/、fixtures/ 下的文件或目录。
+ * same 只核对不写：两个目录逐文件相同，except 里的除外（可以不同，也可以只有一边有）。
+ */
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+
+const MANIFEST = 'studio-sync.json';
+const PACKAGE_DIR = resolve(fileURLToPath(new URL('..', import.meta.url)));
+/** 到哪些目录里找声明 */
+const SEARCH_IN = ['projects/studio', 'lessons/stage-13'];
+/** 装的依赖和构建产物，找声明、比目录时都跳过 */
+const IGNORED = new Set(['.git', '.venv', '__pycache__', 'dist', 'node_modules', 'target']);
+/** 这几种代码文件在第一行写明来源；JSON 写不了注释，原样复制 */
+const COMMENTABLE = /\.(go|java|rs)$/;
+
+interface SameRule {
+  dir: string;
+  as: string;
+  except: string[];
+}
+
+interface Manifest {
+  copy: Record<string, string>;
+  same: SameRule[];
+}
+
+const { values: options } = parseArgs({
+  options: {
+    check: { type: 'boolean', default: false },
+    root: { type: 'string', default: resolve(PACKAGE_DIR, '../..') },
+  },
+});
+const root = resolve(options.root);
+const problems: string[] = [];
+let written = 0;
+let copies = 0;
+
+const manifests = SEARCH_IN.flatMap((dir) => findManifests(join(root, dir)));
+for (const path of manifests) {
+  const manifest = readManifest(path);
+  if (manifest === undefined) continue;
+  for (const [target, source] of Object.entries(manifest.copy)) copy(path, target, source);
+  for (const rule of manifest.same) compare(path, rule);
+}
+
+for (const problem of problems) console.error(problem);
+console.log(
+  `${manifests.length} 份 ${MANIFEST}，${copies} 个文件，` +
+    (options.check ? `${problems.length} 处不一致` : `写入 ${written} 个`),
+);
+if (problems.length > 0) {
+  if (options.check)
+    console.error(
+      '同步的文件不要直接改；运行 pnpm --filter @mll/studio-contracts run sync 重新写入',
+    );
+  process.exitCode = 1;
+}
+
+function findManifests(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter(({ name }) => !IGNORED.has(name))
+    .flatMap((entry) => {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) return findManifests(path);
+      return entry.name === MANIFEST ? [path] : [];
+    })
+    .sort();
+}
+
+function readManifest(path: string): Manifest | undefined {
+  try {
+    const declared = JSON.parse(readFileSync(path, 'utf8')) as Partial<Manifest>;
+    const { copy = {}, same = [] } = declared;
+    const unknown = Object.keys(declared).find((key) => key !== 'copy' && key !== 'same');
+    if (unknown !== undefined) throw new Error(`不认识的字段 ${unknown}`);
+    for (const [target, source] of Object.entries(copy)) {
+      if (!isInside(target)) throw new Error(`copy 的 ${target} 要在这个文件所在的目录里`);
+      if (!isInside(source) || !/^(bindings|fixtures)\//.test(source)) {
+        throw new Error(`copy 的 ${source} 要是契约包里 bindings/ 或 fixtures/ 下的路径`);
+      }
+      if (!existsSync(join(PACKAGE_DIR, source))) throw new Error(`契约包里没有 ${source}`);
+    }
+    for (const rule of same) {
+      if (typeof rule.dir !== 'string' || typeof rule.as !== 'string') {
+        throw new Error('same 的每一项要写 dir 和 as');
+      }
+    }
+    return { copy, same: same.map((rule) => ({ ...rule, except: rule.except ?? [] })) };
+  } catch (error) {
+    problems.push(`${show(path)}：${error instanceof Error ? error.message : String(error)}`);
+    return undefined;
+  }
+}
+
+function isInside(path: string): boolean {
+  if (path === '' || isAbsolute(path)) return false;
+  const normal = posix.normalize(path);
+  return normal !== '.' && normal !== '..' && !normal.startsWith('../');
+}
+
+function copy(manifest: string, target: string, source: string): void {
+  const from = join(PACKAGE_DIR, source);
+  const to = join(dirname(manifest), target);
+  if (!statSync(from).isDirectory()) {
+    copyFile(from, to);
+    return;
+  }
+  const names = listFiles(from);
+  for (const name of names) copyFile(join(from, name), join(to, name));
+  // 契约包里已经没有的文件留着会让人以为还在用；只报出来，删不删由人决定
+  for (const name of listFiles(to)) {
+    if (!names.includes(name))
+      problems.push(`${show(join(to, name))}：契约包的 ${source} 里没有这个文件`);
+  }
+}
+
+function copyFile(from: string, to: string): void {
+  copies++;
+  let text = readFileSync(from, 'utf8');
+  if (COMMENTABLE.test(from)) {
+    const source = relative(PACKAGE_DIR, from).split(sep).join('/');
+    text = `// Code generated by packages/studio-contracts/scripts/sync.ts from ${source}. DO NOT EDIT.\n\n${text}`;
+  }
+  const current = existsSync(to) ? readFileSync(to, 'utf8') : undefined;
+  if (current === text) return;
+  if (options.check) {
+    problems.push(`${show(to)}：${current === undefined ? '还没有同步' : '和契约包里的不一样'}`);
+    return;
+  }
+  mkdirSync(dirname(to), { recursive: true });
+  writeFileSync(to, text);
+  written++;
+}
+
+function compare(manifest: string, { dir, as, except }: SameRule): void {
+  const [left, right] = [dir, as].map((path) => resolve(dirname(manifest), path)) as [
+    string,
+    string,
+  ];
+  for (const path of [left, right]) {
+    if (!existsSync(path)) {
+      problems.push(`${show(manifest)}：same 里的 ${show(path)} 不存在`);
+      return;
+    }
+  }
+  const [mine, theirs] = [listFiles(left), listFiles(right)];
+  for (const name of except) {
+    // 写错了名字的例外等于没有核对
+    if (!mine.includes(name) && !theirs.includes(name)) {
+      problems.push(`${show(manifest)}：except 里的 ${name} 两边都没有`);
+    }
+  }
+  for (const name of [...new Set([...mine, ...theirs])].sort()) {
+    if (except.includes(name)) continue;
+    if (!mine.includes(name)) problems.push(`${show(join(left, name))}：缺少，${show(right)} 里有`);
+    else if (!theirs.includes(name)) {
+      problems.push(`${show(join(left, name))}：多出来的，${show(right)} 里没有`);
+    } else if (!readFileSync(join(left, name)).equals(readFileSync(join(right, name)))) {
+      problems.push(`${show(join(left, name))}：和 ${show(right)} 里的不一样`);
+    }
+  }
+}
+
+/** 目录下的全部文件，相对这个目录 */
+function listFiles(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter(({ name }) => !IGNORED.has(name) && name !== '.DS_Store')
+    .flatMap((entry) =>
+      entry.isDirectory()
+        ? listFiles(join(dir, entry.name)).map((name) => `${entry.name}/${name}`)
+        : [entry.name],
+    )
+    .sort();
+}
+
+function show(path: string): string {
+  return relative(root, path).split(sep).join('/');
+}

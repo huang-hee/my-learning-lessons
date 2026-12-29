@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://my-learning-lessons.local/studio-contracts/schemas/plugin-abi.schema.json",
+  "title": "插件调用 ABI v1",
+  "description": "一次调用的标准输入、标准输出，插件经宿主函数 mll_host.call 交给宿主的请求，和用 read 读到的响应。",
+  "$defs": {
+    "Invocation": {
+      "description": "标准输入。",
+      "type": "object",
+      "required": ["tool", "input", "context"],
+      "properties": {
+        "tool": { "$ref": "common.schema.json#/$defs/NodeId" },
+        "input": { "$ref": "common.schema.json#/$defs/FreeObject" },
+        "context": {
+          "type": "object",
+          "required": ["call_id", "idempotency_key"],
+          "properties": {
+            "call_id": { "type": "string", "minLength": 1 },
+            "idempotency_key": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "Result": {
+      "description": "标准输出，只能有这一个 JSON，不超过 1 MiB。",
+      "type": "object",
+      "required": ["ok"],
+      "properties": { "ok": { "type": "boolean" } },
+      "if": { "properties": { "ok": { "const": true } } },
+      "then": {
+        "required": ["output"],
+        "properties": {
+          "ok": true,
+          "output": { "$ref": "common.schema.json#/$defs/FreeObject" }
+        },
+        "additionalProperties": false
+      },
+      "else": {
+        "required": ["error"],
+        "properties": {
+          "ok": true,
+          "error": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "$ref": "common.schema.json#/$defs/ErrorCode" },
+              "message": { "type": "string" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "HostRequest": {
+      "type": "object",
+      "required": ["op"],
+      "properties": { "op": { "enum": ["fetch", "kv_get", "kv_put"] } },
+      "allOf": [
+        {
+          "if": { "properties": { "op": { "const": "fetch" } } },
+          "then": { "$ref": "#/$defs/FetchRequest" }
+        },
+        {
+          "if": { "properties": { "op": { "const": "kv_get" } } },
+          "then": { "$ref": "#/$defs/KvGetRequest" }
+        },
+        {
+          "if": { "properties": { "op": { "const": "kv_put" } } },
+          "then": { "$ref": "#/$defs/KvPutRequest" }
+        }
+      ]
+    },
+    "FetchRequest": {
+      "type": "object",
+      "required": ["op", "url"],
+      "properties": {
+        "op": { "const": "fetch" },
+        "url": { "type": "string", "minLength": 1 },
+        "method": { "type": "string", "minLength": 1 },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "body": { "type": "string" },
+        "secret": {
+          "description": "宿主把这个名字的密钥填进指定的请求头，插件看不到它的值。",
+          "type": "object",
+          "required": ["name", "header"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "header": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "KvGetRequest": {
+      "type": "object",
+      "required": ["op", "key"],
+      "properties": {
+        "op": { "const": "kv_get" },
+        "key": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "KvPutRequest": {
+      "type": "object",
+      "required": ["op", "key", "value"],
+      "properties": {
+        "op": { "const": "kv_put" },
+        "key": { "type": "string", "minLength": 1 },
+        "value": {
+          "description": "对宿主是不透明的文字，存进去什么，读出来就是什么。结构化的内容由插件自己先序列化。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FetchResponse": {
+      "description": "状态码是 0 时 read 读到的响应，下面两种同样。状态码不是 0 时没有响应。这里是宿主写出的标准，插件要忽略不认识的字段。",
+      "type": "object",
+      "required": ["status", "body"],
+      "properties": {
+        "status": {
+          "description": "HTTP 状态码。4xx、5xx 也算请求做成了。",
+          "$ref": "common.schema.json#/$defs/Integer"
+        },
+        "body": {
+          "description": "按 UTF-8 解出的正文，不合规的字节换成 U+FFFD。",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "KvGetResponse": {
+      "type": "object",
+      "required": ["found"],
+      "properties": { "found": { "type": "boolean" } },
+      "if": { "properties": { "found": { "const": true } } },
+      "then": {
+        "required": ["value"],
+        "properties": { "found": true, "value": { "type": "string" } },
+        "additionalProperties": false
+      },
+      "else": { "properties": { "found": true }, "additionalProperties": false }
+    },
+    "KvPutResponse": { "type": "object", "additionalProperties": false },
+    "HostStatus": {
+      "description": "call 的返回值：0 成功、13 没有这项权限、22 请求不合规、28 超出配额、110 超时。",
+      "enum": [0, 13, 22, 28, 110]
+    },
+    "PluginErrorCode": {
+      "description": "宿主判定的结局。几种撞在一起时按这个先后取第一个对得上的；只有 plugin_timeout 可重试。",
+      "enum": [
+        "plugin_timeout",
+        "plugin_out_of_fuel",
+        "plugin_output_too_large",
+        "plugin_memory_exceeded",
+        "plugin_crashed",
+        "plugin_bad_output"
+      ]
+    }
+  }
+}

@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "name": "expense-precheck",
+  "title": "报销预审",
+  "inputs": {
+    "type": "object",
+    "properties": { "claimId": { "type": "string" } },
+    "required": ["claimId"]
+  },
+  "outputs": {
+    "notice": { "ref": "nodes.draft.output.text", "default": "已退回，未起草通知" },
+    "decision": { "ref": "nodes.confirm.output.decision", "default": "not_needed" }
+  },
+  "nodes": [
+    {
+      "id": "read",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "params": { "tool": "builtin/read_claim" },
+      "inputs": { "claimId": { "ref": "inputs.claimId" } }
+    },
+    {
+      "id": "lodging",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "params": { "tool": "builtin/policy_limit" },
+      "inputs": { "city": { "ref": "nodes.read.output.city" }, "kind": { "value": "lodging" } },
+      "policy": { "timeoutMs": 30000, "retry": { "max": 3, "backoffMs": 500 } }
+    },
+    {
+      "id": "transport",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "params": { "tool": "builtin/policy_limit" },
+      "inputs": { "city": { "ref": "nodes.read.output.city" }, "kind": { "value": "transport" } }
+    },
+    {
+      "id": "over",
+      "type": "core/branch",
+      "typeVersion": 1,
+      "params": {
+        "cases": [
+          {
+            "id": "exceeded",
+            "when": {
+              "left": { "ref": "nodes.read.output.lodgingCents" },
+              "op": "gt",
+              "right": { "ref": "nodes.lodging.output.limitCents" }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "confirm",
+      "type": "core/human",
+      "typeVersion": 1,
+      "params": {
+        "decisions": [
+          { "id": "approve", "label": "同意超标" },
+          { "id": "reject", "label": "退回" }
+        ]
+      },
+      "inputs": { "note": { "template": "{{ nodes.read.output.city }} 住宿超出上限" } },
+      "policy": { "timeoutMs": 86400000 }
+    },
+    {
+      "id": "draft",
+      "type": "core/compose",
+      "typeVersion": 1,
+      "inputs": { "text": { "template": "报销单 {{ inputs.claimId }} 预审完成" } }
+    }
+  ],
+  "edges": [
+    { "from": "read", "to": "lodging" },
+    { "from": "read", "to": "transport" },
+    { "from": "lodging", "to": "over" },
+    { "from": "transport", "to": "over" },
+    { "from": "over", "port": "exceeded", "to": "confirm" },
+    { "from": "over", "port": "else", "to": "draft" },
+    { "from": "confirm", "port": "approve", "to": "draft" },
+    { "from": "confirm", "port": "timeout", "to": "draft" }
+  ],
+  "layout": { "nodes": { "read": { "x": 0, "y": 120 }, "lodging": { "x": 260, "y": 40 } } }
+}

@@ -1,0 +1,681 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "工作流引擎",
+    "version": "1",
+    "description": "只给内部服务用。发起运行、读事件、取消、处理等人的节点归工作台 API；执行器协议由各执行器直接调用，桌面端的经工作台 API 转发。错误都是 ErrorResponse。"
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "security": [{ "serviceToken": [] }],
+  "paths": {
+    "/v1/runs": {
+      "post": {
+        "operationId": "createRun",
+        "summary": "发起运行",
+        "description": "先把 plan 和 subplans 存盘，再写 run.started，然后才返回。计划由工作台 API 编译好并填上 hash；plan_hash 和 plan.hash 相同，引擎不重算。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/CreateRunRequest" } }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "运行已经开始",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/CreateRunResponse" } }
+            }
+          },
+          "400": {
+            "description": "invalid_request：请求或计划不合规，plan、subplans 里有不认识的字段也算；inputs 不符合计划里的类型描述；plan.planVersion 不认识；plan_hash 和 plan.hash 不同。什么都不写",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}": {
+      "get": {
+        "operationId": "getRun",
+        "summary": "看运行现在的状态",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/RunId" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "由日志折叠出来的状态",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Run" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/RunNotFound" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/events": {
+      "get": {
+        "operationId": "streamRunEvents",
+        "summary": "读运行的事件流",
+        "description": "先补发 Last-Event-ID 之后的，再接着推新的。还没到终态时连接一直开着。",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/RunId" }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "description": "最后收到的事件序号，从它的下一条发起。不写或写 0 从头发。",
+            "schema": { "type": "integer", "minimum": 0 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "一个事件一帧：id 是 seq，event 是 type，data 是一行 JSON 写的整个信封。没有事件时定时发注释行当心跳。发完终态事件就关闭连接。",
+            "headers": { "Cache-Control": { "schema": { "const": "no-cache" } } },
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/json",
+                  "contentSchema": { "$ref": "../schemas/run-event.schema.json" }
+                },
+                "example": "id: 3\nevent: node.completed\ndata: {\"seq\":3,\"run_id\":\"run_a1\",\"type\":\"node.completed\",\"at\":\"2026-01-05T08:00:00.210Z\",\"data\":{\"node\":\"read\",\"attempt\":1,\"port\":\"ok\",\"output\":{\"claimId\":\"C-1001\"}}}\n\n"
+              }
+            }
+          },
+          "204": { "description": "运行已经到终态，Last-Event-ID 之后没有事件了。不要再重连。" },
+          "400": {
+            "description": "invalid_cursor：Last-Event-ID 不是整数，或比最后一个序号还大",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/RunNotFound" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/blobs/{hash}": {
+      "get": {
+        "operationId": "getRunBlob",
+        "summary": "取放在日志外面的内容",
+        "description": "事件里的 *_ref 是 blob:sha256:<十六进制>，去掉前面的 blob: 就是这里的 hash。只给这次运行的事件引用过的。",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/RunId" }
+          },
+          {
+            "name": "hash",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/Hash" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "原来的内容",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/FreeObject" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": {
+            "description": "run_not_found，或 not_found：这次运行没有引用过它",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/cancel": {
+      "post": {
+        "operationId": "cancelRun",
+        "summary": "取消运行",
+        "description": "写下 run.cancel_requested 就返回，在途的节点随后收尾。已经在取消或已经到终态时什么都不写，照样返回 200。",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/RunId" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["by"],
+                "properties": {
+                  "by": { "type": "string", "minLength": 1 },
+                  "reason": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "现在的状态",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Run" } } }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/RunNotFound" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/human/{node}": {
+      "post": {
+        "operationId": "resolveHuman",
+        "summary": "交回人的决定",
+        "description": "写下 human.resolved 就返回。",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/RunId" }
+          },
+          {
+            "name": "node",
+            "in": "path",
+            "required": true,
+            "description": "节点路径，按一段编码：/ 写成 %2F，[ 和 ] 写成 %5B 和 %5D",
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/NodePath" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["decision", "by"],
+                "properties": {
+                  "decision": { "$ref": "../schemas/common.schema.json#/$defs/NodeId" },
+                  "by": { "type": "string", "minLength": 1 },
+                  "payload": {
+                    "$ref": "../schemas/common.schema.json#/$defs/FreeObject",
+                    "description": "按节点的 form 填的内容"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "收下了，或同样的决定已经收过",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["accepted"],
+                  "properties": { "accepted": { "const": true } }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request：decision 不在可选的里面，或 payload 不符合 form",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": {
+            "description": "run_not_found，或 not_found：没有这个节点",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "not_waiting：节点没有在等人，或已经有了别的决定",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "501": {
+            "description": "not_enabled：引擎还没有这个功能",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/executor/claim": {
+      "post": {
+        "operationId": "claimTasks",
+        "summary": "领取任务",
+        "tags": ["executor"],
+        "security": [{ "executorToken": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ClaimRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "领到的任务。等满 wait_ms 也没有时是空数组",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ClaimResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/executor/tasks/{task_id}/heartbeat": {
+      "post": {
+        "operationId": "heartbeatTask",
+        "summary": "续租约",
+        "tags": ["executor"],
+        "security": [{ "executorToken": [] }],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/TaskId" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/executor.schema.json#/$defs/HeartbeatRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "新的租约期限；要取消时带 cancel",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/HeartbeatResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found：没有这个任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "stale_generation",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "410": {
+            "description": "task_finished",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/executor/tasks/{task_id}/complete": {
+      "post": {
+        "operationId": "completeTask",
+        "summary": "交回结果",
+        "tags": ["executor"],
+        "security": [{ "executorToken": [] }],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/TaskId" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/executor.schema.json#/$defs/CompleteRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "收下了，或同样的内容已经收过",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/AcceptedResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found：没有这个任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "stale_generation、task_cancelled、result_conflict",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "413": {
+            "description": "output_too_large：产出超过 1 MiB，这次尝试已经记成失败",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/executor/tasks/{task_id}/fail": {
+      "post": {
+        "operationId": "failTask",
+        "summary": "报告失败",
+        "tags": ["executor"],
+        "security": [{ "executorToken": [] }],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/TaskId" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/executor.schema.json#/$defs/FailRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "收下了，或同样的内容已经收过",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/AcceptedResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found：没有这个任务",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "409": {
+            "description": "stale_generation、task_cancelled、result_conflict",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/executor.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "health",
+        "summary": "就绪检查",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "可以接请求了",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status"],
+                  "properties": { "status": { "const": "ok" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "serviceToken": { "type": "http", "scheme": "bearer", "description": "内部服务之间的令牌" },
+      "executorToken": { "type": "http", "scheme": "bearer", "description": "执行器的令牌" }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "unauthorized：没有令牌或令牌不对",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+          }
+        }
+      },
+      "RunNotFound": {
+        "description": "run_not_found：没有这个运行",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "CreateRunRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["plan", "plan_hash", "inputs", "locked", "depth", "workspace_id"],
+        "properties": {
+          "plan": { "$ref": "../schemas/plan.schema.json", "description": "带 hash" },
+          "plan_hash": { "$ref": "../schemas/common.schema.json#/$defs/Hash" },
+          "subplans": {
+            "type": "array",
+            "description": "这次会用到的全部子流程的计划，不管隔了几层",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["plan", "plan_hash"],
+              "properties": {
+                "plan": { "$ref": "../schemas/plan.schema.json" },
+                "plan_hash": { "$ref": "../schemas/common.schema.json#/$defs/Hash" }
+              }
+            }
+          },
+          "definition_version": {
+            "$ref": "../schemas/common.schema.json#/$defs/Version",
+            "description": "运行草稿时没有"
+          },
+          "inputs": { "$ref": "../schemas/common.schema.json#/$defs/FreeObject" },
+          "locked": { "$ref": "../schemas/run-event.schema.json#/$defs/Locked" },
+          "parent": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["run_id", "node"],
+            "properties": {
+              "run_id": { "$ref": "../schemas/common.schema.json#/$defs/RunId" },
+              "node": { "$ref": "../schemas/common.schema.json#/$defs/NodePath" }
+            },
+            "description": "由哪次运行的哪个节点发起"
+          },
+          "depth": { "type": "integer", "minimum": 0, "maximum": 5, "description": "最外层是 0" },
+          "ancestry": {
+            "type": "array",
+            "description": "从最外层到父运行，依次是哪些流程和智能体。查有没有绕回自己",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "name"],
+              "properties": {
+                "kind": { "enum": ["workflow", "agent"] },
+                "name": { "$ref": "../schemas/common.schema.json#/$defs/AssetName" }
+              }
+            }
+          },
+          "derived_from": { "$ref": "../schemas/run-event.schema.json#/$defs/DerivedFrom" },
+          "workspace_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "交给执行器的任务里 context.workspace_id 的来源。引擎原样写进 run.started，子运行取父运行的"
+          },
+          "traceparent": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$",
+            "description": "任务里 context.traceparent 的来源，取自发起运行的 HTTP 请求头，没有就不写。引擎原样写进 run.started"
+          }
+        }
+      },
+      "CreateRunResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run_id"],
+        "properties": { "run_id": { "$ref": "../schemas/common.schema.json#/$defs/RunId" } }
+      },
+      "Run": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run_id", "status", "last_seq", "created_at", "updated_at"],
+        "properties": {
+          "run_id": { "$ref": "../schemas/common.schema.json#/$defs/RunId" },
+          "status": {
+            "enum": ["running", "completed", "failed", "cancelled"],
+            "description": "请求了取消、还没有收尾时仍是 running"
+          },
+          "last_seq": { "type": "integer", "minimum": 1 },
+          "created_at": { "$ref": "../schemas/common.schema.json#/$defs/Timestamp" },
+          "updated_at": {
+            "$ref": "../schemas/common.schema.json#/$defs/Timestamp",
+            "description": "最后一个事件的时间"
+          }
+        }
+      }
+    }
+  }
+}

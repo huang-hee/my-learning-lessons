@@ -1,0 +1,123 @@
+{
+  "planVersion": 1,
+  "definition": {
+    "name": "expense-precheck",
+    "hash": "sha256:ab9ad1ed5ee88e74290e626727a547f28c6a1902c09a79c11cf72137d2dfd432"
+  },
+  "inputs": {
+    "type": "object",
+    "properties": { "claimId": { "type": "string" } },
+    "required": ["claimId"]
+  },
+  "nodes": [
+    {
+      "id": "read",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "params": { "tool": "builtin/read_claim" },
+      "inputs": { "claimId": { "ref": "inputs.claimId" } },
+      "policy": {
+        "timeoutMs": 30000,
+        "retry": { "max": 0, "backoffMs": 500, "factor": 2, "maxBackoffMs": 60000 },
+        "onError": "fail"
+      },
+      "kind": "builtin/read_claim",
+      "in": [],
+      "out": { "ok": ["lodging", "transport"] },
+      "refs": []
+    },
+    {
+      "id": "lodging",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "params": { "tool": "builtin/policy_limit" },
+      "inputs": { "city": { "ref": "nodes.read.output.city" }, "kind": { "value": "lodging" } },
+      "policy": {
+        "timeoutMs": 30000,
+        "retry": { "max": 3, "backoffMs": 500, "factor": 2, "maxBackoffMs": 60000 },
+        "onError": "fail"
+      },
+      "kind": "builtin/policy_limit",
+      "in": [{ "from": "read", "port": "ok" }],
+      "out": { "ok": ["over"] },
+      "refs": ["read"]
+    },
+    {
+      "id": "transport",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "params": { "tool": "builtin/policy_limit" },
+      "inputs": { "city": { "ref": "nodes.read.output.city" }, "kind": { "value": "transport" } },
+      "policy": {
+        "timeoutMs": 30000,
+        "retry": { "max": 0, "backoffMs": 500, "factor": 2, "maxBackoffMs": 60000 },
+        "onError": "fail"
+      },
+      "kind": "builtin/policy_limit",
+      "in": [{ "from": "read", "port": "ok" }],
+      "out": { "ok": ["over"] },
+      "refs": ["read"]
+    },
+    {
+      "id": "over",
+      "type": "core/branch",
+      "typeVersion": 1,
+      "params": {
+        "cases": [
+          {
+            "id": "exceeded",
+            "when": {
+              "left": { "ref": "nodes.read.output.lodgingCents" },
+              "op": "gt",
+              "right": { "ref": "nodes.lodging.output.limitCents" }
+            }
+          }
+        ]
+      },
+      "inputs": {},
+      "policy": { "onError": "fail" },
+      "in": [
+        { "from": "lodging", "port": "ok" },
+        { "from": "transport", "port": "ok" }
+      ],
+      "out": { "exceeded": ["confirm"], "else": ["draft"] },
+      "refs": ["lodging", "read"]
+    },
+    {
+      "id": "confirm",
+      "type": "core/human",
+      "typeVersion": 1,
+      "params": {
+        "decisions": [
+          { "id": "approve", "label": "同意超标" },
+          { "id": "reject", "label": "退回" }
+        ]
+      },
+      "inputs": { "note": { "template": "{{ nodes.read.output.city }} 住宿超出上限" } },
+      "policy": { "timeoutMs": 86400000, "onError": "fail" },
+      "in": [{ "from": "over", "port": "exceeded" }],
+      "out": { "approve": ["draft"], "reject": [], "timeout": ["draft"] },
+      "refs": ["read"]
+    },
+    {
+      "id": "draft",
+      "type": "core/compose",
+      "typeVersion": 1,
+      "params": {},
+      "inputs": { "text": { "template": "报销单 {{ inputs.claimId }} 预审完成" } },
+      "policy": { "onError": "fail" },
+      "in": [
+        { "from": "confirm", "port": "approve" },
+        { "from": "confirm", "port": "timeout" },
+        { "from": "over", "port": "else" }
+      ],
+      "out": { "ok": [] },
+      "refs": []
+    }
+  ],
+  "entry": ["read"],
+  "outputs": {
+    "notice": { "ref": "nodes.draft.output.text", "default": "已退回，未起草通知" },
+    "decision": { "ref": "nodes.confirm.output.decision", "default": "not_needed" }
+  }
+}

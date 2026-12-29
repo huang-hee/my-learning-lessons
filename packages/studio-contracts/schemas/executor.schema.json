@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://my-learning-lessons.local/studio-contracts/schemas/executor.schema.json",
+  "title": "执行器协议 v1",
+  "description": "执行器主动连引擎的四个接口：领取、心跳、完成、失败。写出方的标准，读入方遇到不认识的字段要忽略。",
+  "$defs": {
+    "ClaimRequest": {
+      "type": "object",
+      "required": ["executor_id", "kinds", "max_tasks", "wait_ms"],
+      "properties": {
+        "executor_id": { "$ref": "common.schema.json#/$defs/ExecutorId" },
+        "kinds": {
+          "description": "能做的任务类型，或以 /* 结尾的前缀。前缀不限层数：wasm/* 匹配 wasm/fx-rate/convert。",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": { "$ref": "common.schema.json#/$defs/ToolSelector" }
+        },
+        "max_tasks": { "type": "integer", "minimum": 1, "maximum": 16 },
+        "wait_ms": { "type": "integer", "minimum": 0, "maximum": 30000 }
+      },
+      "additionalProperties": false
+    },
+    "ClaimResponse": {
+      "type": "object",
+      "required": ["tasks"],
+      "properties": {
+        "tasks": {
+          "description": "等到 wait_ms 也没有任务时是空数组。",
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/Task" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Task": {
+      "type": "object",
+      "required": [
+        "task_id",
+        "run_id",
+        "node",
+        "node_type",
+        "type_version",
+        "kind",
+        "attempt",
+        "generation",
+        "idempotency_key",
+        "lease_ms",
+        "lease_expires_at",
+        "deadline_at",
+        "params",
+        "input",
+        "context"
+      ],
+      "properties": {
+        "task_id": {
+          "description": "一次尝试一个。租约过期后被重领，编号不变。",
+          "$ref": "common.schema.json#/$defs/TaskId"
+        },
+        "run_id": { "$ref": "common.schema.json#/$defs/RunId" },
+        "node": { "$ref": "common.schema.json#/$defs/NodePath" },
+        "node_type": { "$ref": "common.schema.json#/$defs/NodeType" },
+        "type_version": { "$ref": "common.schema.json#/$defs/Version" },
+        "kind": { "$ref": "common.schema.json#/$defs/TaskKind" },
+        "attempt": { "$ref": "run-event.schema.json#/$defs/Attempt" },
+        "generation": {
+          "description": "在一个节点之内只增不减，跨尝试接着往上数。",
+          "$ref": "run-event.schema.json#/$defs/Generation"
+        },
+        "idempotency_key": { "$ref": "common.schema.json#/$defs/IdempotencyKey" },
+        "lease_ms": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "lease_expires_at": { "$ref": "common.schema.json#/$defs/Timestamp" },
+        "deadline_at": { "$ref": "common.schema.json#/$defs/Timestamp" },
+        "params": { "$ref": "workflow.schema.json#/$defs/Params" },
+        "input": {
+          "description": "节点的绑定求出的值，总是直接给出，不用引用。",
+          "$ref": "common.schema.json#/$defs/FreeObject"
+        },
+        "context": {
+          "type": "object",
+          "required": ["workspace_id", "depth", "locked"],
+          "properties": {
+            "workspace_id": { "type": "string", "minLength": 1 },
+            "depth": { "$ref": "common.schema.json#/$defs/Count" },
+            "locked": { "$ref": "run-event.schema.json#/$defs/Locked" },
+            "traceparent": {
+              "description": "W3C Trace Context。",
+              "type": "string",
+              "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "HeartbeatRequest": {
+      "type": "object",
+      "required": ["executor_id", "generation"],
+      "properties": {
+        "executor_id": { "$ref": "common.schema.json#/$defs/ExecutorId" },
+        "generation": { "$ref": "run-event.schema.json#/$defs/Generation" },
+        "progress": {
+          "type": "object",
+          "required": ["message"],
+          "properties": { "message": { "type": "string" } },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "HeartbeatResponse": {
+      "type": "object",
+      "required": ["lease_expires_at", "cancel"],
+      "properties": {
+        "lease_expires_at": { "$ref": "common.schema.json#/$defs/Timestamp" },
+        "cancel": { "type": "boolean" },
+        "cancel_reason": { "$ref": "run-event.schema.json#/$defs/CancelReason" }
+      },
+      "additionalProperties": false,
+      "if": { "properties": { "cancel": { "const": true } } },
+      "then": { "required": ["cancel_reason"] },
+      "else": { "properties": { "cancel_reason": false } }
+    },
+    "CompleteRequest": {
+      "description": "output 序列化后不超过 1 MiB，超过时引擎回 413 output_too_large。",
+      "type": "object",
+      "required": ["executor_id", "generation", "port", "output"],
+      "properties": {
+        "executor_id": { "$ref": "common.schema.json#/$defs/ExecutorId" },
+        "generation": { "$ref": "run-event.schema.json#/$defs/Generation" },
+        "port": { "$ref": "common.schema.json#/$defs/PortName" },
+        "output": { "$ref": "common.schema.json#/$defs/FreeObject" },
+        "child_run_id": {
+          "description": "智能体节点起的那次运行。",
+          "$ref": "common.schema.json#/$defs/RunId"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FailRequest": {
+      "type": "object",
+      "required": ["executor_id", "generation", "error"],
+      "properties": {
+        "executor_id": { "$ref": "common.schema.json#/$defs/ExecutorId" },
+        "generation": { "$ref": "run-event.schema.json#/$defs/Generation" },
+        "error": {
+          "type": "object",
+          "required": ["code", "message", "retryable"],
+          "properties": {
+            "code": { "$ref": "common.schema.json#/$defs/ErrorCode" },
+            "message": { "type": "string" },
+            "retryable": { "type": "boolean" },
+            "details": { "type": "object" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "AcceptedResponse": {
+      "description": "complete 和 fail 的成功响应。",
+      "type": "object",
+      "required": ["accepted"],
+      "properties": { "accepted": { "const": true } },
+      "additionalProperties": false
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": ["code", "message"],
+          "properties": {
+            "code": { "$ref": "#/$defs/ProtocolErrorCode" },
+            "message": { "type": "string" },
+            "details": { "type": "object" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProtocolErrorCode": {
+      "description": "状态码依次是 400、401、404、409、409、409、410、413。执行器把不认识的 409 当作「放弃这个任务」。",
+      "enum": [
+        "invalid_request",
+        "unauthorized",
+        "not_found",
+        "stale_generation",
+        "task_cancelled",
+        "result_conflict",
+        "task_finished",
+        "output_too_large"
+      ]
+    }
+  }
+}

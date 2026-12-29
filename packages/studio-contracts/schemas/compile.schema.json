@@ -1,0 +1,261 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://my-learning-lessons.local/studio-contracts/schemas/compile.schema.json",
+  "title": "编译接口 v1",
+  "description": "能力宿主的 POST /compile：请求、响应、目录。",
+  "$defs": {
+    "CompileRequest": {
+      "type": "object",
+      "required": ["definition", "definitionHash", "catalog"],
+      "properties": {
+        "definition": { "$ref": "workflow.schema.json" },
+        "definitionHash": { "$ref": "common.schema.json#/$defs/Hash" },
+        "catalog": { "$ref": "#/$defs/Catalog" }
+      },
+      "additionalProperties": false
+    },
+    "CompileResponse": {
+      "type": "object",
+      "required": ["ok"],
+      "properties": { "ok": { "type": "boolean" } },
+      "if": { "properties": { "ok": { "const": true } } },
+      "then": { "$ref": "#/$defs/CompileSuccess" },
+      "else": { "$ref": "#/$defs/CompileFailure" }
+    },
+    "CompileSuccess": {
+      "type": "object",
+      "required": ["ok", "plan", "outputsType", "diagnostics"],
+      "properties": {
+        "ok": { "const": true },
+        "plan": {
+          "description": "没有 hash，由工作台 API 填。",
+          "$ref": "plan.schema.json",
+          "properties": { "hash": false }
+        },
+        "outputsType": { "$ref": "common.schema.json#/$defs/TypeDescriptor" },
+        "diagnostics": {
+          "description": "只有警告。",
+          "type": "array",
+          "items": {
+            "$ref": "diagnostic.schema.json",
+            "properties": { "severity": { "const": "warning" } }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "CompileFailure": {
+      "type": "object",
+      "required": ["ok", "diagnostics"],
+      "properties": {
+        "ok": { "const": false },
+        "diagnostics": {
+          "description": "至少一条 error，可以带警告。",
+          "type": "array",
+          "items": { "$ref": "diagnostic.schema.json" },
+          "contains": { "type": "object", "properties": { "severity": { "const": "error" } } }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Catalog": {
+      "type": "object",
+      "required": ["nodeTypes", "tools", "workflows", "agents"],
+      "properties": {
+        "nodeTypes": { "type": "array", "items": { "$ref": "#/$defs/NodeTypeEntry" } },
+        "tools": { "type": "array", "items": { "$ref": "#/$defs/ToolEntry" } },
+        "workflows": { "type": "array", "items": { "$ref": "#/$defs/WorkflowEntry" } },
+        "agents": { "type": "array", "items": { "$ref": "#/$defs/AgentEntry" } }
+      },
+      "additionalProperties": false
+    },
+    "NodeTypeEntry": {
+      "description": "节点类型目录里的一条。",
+      "type": "object",
+      "required": [
+        "type",
+        "typeVersion",
+        "title",
+        "paramsSchema",
+        "inputs",
+        "output",
+        "ports",
+        "body",
+        "run"
+      ],
+      "properties": {
+        "type": { "$ref": "common.schema.json#/$defs/NodeType" },
+        "typeVersion": { "$ref": "common.schema.json#/$defs/Version" },
+        "title": { "$ref": "common.schema.json#/$defs/Title" },
+        "description": { "$ref": "common.schema.json#/$defs/Description" },
+        "paramsSchema": { "$ref": "common.schema.json#/$defs/ObjectDescriptor" },
+        "structured": {
+          "description": "参数里这些位置的结构类型描述表达不了，用公共定义里的条件、绑定、类型描述校验。",
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/ParamPath" },
+          "additionalProperties": { "enum": ["condition", "bindings", "typedesc"] }
+        },
+        "inputs": {
+          "description": "输入的名字从哪来。",
+          "type": "object",
+          "required": ["from"],
+          "oneOf": [
+            {
+              "properties": { "from": { "const": "none" } },
+              "additionalProperties": false
+            },
+            {
+              "required": ["schema"],
+              "properties": {
+                "from": { "const": "schema" },
+                "schema": { "$ref": "common.schema.json#/$defs/ObjectDescriptor" }
+              },
+              "additionalProperties": false
+            },
+            {
+              "required": ["min"],
+              "properties": {
+                "from": { "const": "any" },
+                "min": { "$ref": "common.schema.json#/$defs/Count" }
+              },
+              "additionalProperties": false
+            },
+            {
+              "properties": {
+                "from": { "const": "tool" },
+                "tool": { "$ref": "common.schema.json#/$defs/ToolName" }
+              },
+              "additionalProperties": false
+            },
+            {
+              "properties": { "from": { "const": "workflow" } },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "output": {
+          "description": "产出的类型从哪来。",
+          "type": "object",
+          "required": ["from"],
+          "oneOf": [
+            {
+              "required": ["schema"],
+              "properties": {
+                "from": { "const": "schema" },
+                "schema": { "$ref": "common.schema.json#/$defs/ObjectDescriptor" }
+              },
+              "additionalProperties": false
+            },
+            {
+              "properties": { "from": { "const": "inputs" } },
+              "additionalProperties": false
+            },
+            {
+              "properties": {
+                "from": { "const": "tool" },
+                "tool": { "$ref": "common.schema.json#/$defs/ToolName" }
+              },
+              "additionalProperties": false
+            },
+            {
+              "properties": { "from": { "const": "workflow" } },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "ports": {
+          "description": "成功出口：each 指的那个数组参数里各项的 id 在前，fixed 在后。",
+          "type": "object",
+          "required": ["fixed"],
+          "properties": {
+            "fixed": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "common.schema.json#/$defs/PortName" }
+            },
+            "each": { "$ref": "#/$defs/ParamPath" }
+          },
+          "additionalProperties": false
+        },
+        "body": {
+          "description": "是不是容器；是的话 body 里能用哪些来源。",
+          "enum": ["none", "foreach", "loop"]
+        },
+        "run": {
+          "type": "object",
+          "required": ["by", "retryable"],
+          "properties": {
+            "by": { "enum": ["engine", "executor"] },
+            "kind": {
+              "description": "没写时 core/tool 取 params.tool，其余取 type。",
+              "$ref": "common.schema.json#/$defs/TaskKind"
+            },
+            "timeoutMs": {
+              "description": "默认超时。没有这个字段表示超时不适用。",
+              "$ref": "workflow.schema.json#/$defs/TimeoutMs"
+            },
+            "retryable": { "type": "boolean" }
+          },
+          "additionalProperties": false,
+          "if": { "properties": { "by": { "const": "engine" } } },
+          "then": { "properties": { "kind": false } }
+        }
+      },
+      "additionalProperties": false
+    },
+    "ParamPath": {
+      "description": "参数的路径，[] 表示数组的每一项，如 until、cases[].when。",
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\[\\])?(\\.[A-Za-z_][A-Za-z0-9_]*(\\[\\])?)*$"
+    },
+    "ToolEntry": {
+      "description": "工具目录里的一条。",
+      "type": "object",
+      "required": ["name", "title", "description", "input", "effects"],
+      "properties": {
+        "name": { "$ref": "common.schema.json#/$defs/ToolName" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "input": { "$ref": "common.schema.json#/$defs/TypeDescriptor" },
+        "output": {
+          "description": "没声明就是 any。",
+          "$ref": "common.schema.json#/$defs/TypeDescriptor"
+        },
+        "effects": { "enum": ["read", "write"] }
+      },
+      "additionalProperties": false
+    },
+    "WorkflowEntry": {
+      "type": "object",
+      "required": ["name", "version", "hash", "planHash", "inputs", "outputs", "calls"],
+      "properties": {
+        "name": { "$ref": "common.schema.json#/$defs/AssetName" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "hash": { "$ref": "common.schema.json#/$defs/Hash" },
+        "planHash": { "$ref": "common.schema.json#/$defs/Hash" },
+        "inputs": { "$ref": "common.schema.json#/$defs/ObjectDescriptor" },
+        "outputs": {
+          "description": "取自这份流程编译响应里的 outputsType。",
+          "$ref": "common.schema.json#/$defs/TypeDescriptor"
+        },
+        "calls": {
+          "description": "它直接调用的流程名。",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "common.schema.json#/$defs/AssetName" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentEntry": {
+      "type": "object",
+      "required": ["name", "version", "hash"],
+      "properties": {
+        "name": { "$ref": "common.schema.json#/$defs/AssetName" },
+        "version": { "$ref": "common.schema.json#/$defs/Version" },
+        "hash": { "$ref": "common.schema.json#/$defs/Hash" }
+      },
+      "additionalProperties": false
+    }
+  }
+}
