@@ -382,11 +382,12 @@ test('客户端不读时导出停止取数，恢复后内容完整', { timeout: 
 });
 
 test('导出中途断开，数据源被关闭', { timeout: 30_000 }, async () => {
+  const total = 1_000_000;
   let taken = 0;
   let cursorClosed = false;
   async function* rows() {
     try {
-      for (; taken < 1_000_000; taken += 1) {
+      for (; taken < total; taken += 1) {
         await turn();
         yield row(taken);
       }
@@ -412,12 +413,21 @@ test('导出中途断开，数据源被关闭', { timeout: 30_000 }, async () =>
       const response = await open(`${base}/export`);
       response.on('error', () => {});
       await within(Promise.resolve(reach(response)), `${when}：没有等到数据`, '导出开始发送');
+      const before = taken;
       response.destroy();
       if (!(await eventually(() => cursorClosed))) {
         fail(
           `${when}，数据库游标还开着`,
           'rows() 被结束，finally 执行',
           `已经取了 ${taken} 行，finally 没有执行`,
+        );
+      }
+      // 全部取完，finally 也会执行。取得快的机器上等不到时限就取完了，所以还要看是不是提前结束的
+      if (taken === total) {
+        fail(
+          `${when}，剩下的行还是全取了一遍`,
+          '马上结束 rows()，不再取数',
+          `断开以后又取了 ${taken - before} 行，取完才停`,
         );
       }
     }
