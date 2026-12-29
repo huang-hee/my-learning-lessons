@@ -1,42 +1,142 @@
 {
   "cases": [
     {
+      "mistake": "重发派发请求后出现第二张工单",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "\tnumber := len(s.jobs) + 1",
+          "replace": ["\ts.mu.Unlock()", "\ts.mu.Lock()", "\tnumber := len(s.jobs) + 1"]
+        }
+      ],
+      "fails": ["同归属重复派发返回已有任务，参数变化时报告冲突"]
+    },
+    {
+      "mistake": "换个工作区还读到原任务",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "key := jobKey{scope: scope, runID: plan.RunID}",
+          "replace": "key := jobKey{scope: Scope{TenantID: scope.TenantID, SubjectID: scope.SubjectID}, runID: plan.RunID}"
+        },
+        {
+          "file": "store.go",
+          "find": "func (s *Store) Lookup(scope Scope, runID string) (Job, error) {",
+          "replace": [
+            "func (s *Store) Lookup(scope Scope, runID string) (Job, error) {",
+            "\tscope.WorkspaceID = \"\""
+          ]
+        },
+        {
+          "file": "store.go",
+          "find": "func (s *Store) Record(scope Scope, runID, executionID string, attempt int, status, message, ticketID string) error {",
+          "replace": [
+            "func (s *Store) Record(scope Scope, runID, executionID string, attempt int, status, message, ticketID string) error {",
+            "\tscope.WorkspaceID = \"\""
+          ]
+        },
+        {
+          "file": "store.go",
+          "find": "func (s *Store) Events(scope Scope, runID string, after int) ([]Event, error) {",
+          "replace": [
+            "func (s *Store) Events(scope Scope, runID string, after int) ([]Event, error) {",
+            "\tscope.WorkspaceID = \"\""
+          ]
+        }
+      ],
+      "fails": ["按租户、主体和工作区隔离相同运行编号的任务"]
+    },
+    {
+      "mistake": "自动重试的第二次进度串到别的任务",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "\t\tTraceID:     job.TraceID,",
+          "replace": "\t\tTraceID:     fmt.Sprintf(\"%032x\", len(current.events)),"
+        }
+      ],
+      "fails": ["进度事件带有稳定的关联编号和正确的尝试号"]
+    },
+    {
+      "mistake": "成功的工单编号后来变了",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": ["\tif finished(e.job.Status) {", "\t\treturn false", "\t}"],
+          "replace": ""
+        },
+        {
+          "file": "store.go",
+          "find": "\tinProgress := e.job.Status == \"running\" && attempt == e.attempt",
+          "replace": "\tinProgress := attempt >= e.attempt"
+        }
+      ],
+      "fails": ["成功后重复派发返回原工单，迟到的进度不能改写结果"]
+    },
+    {
       "mistake": "已经在重试，却出现了第一次尝试的工单",
       "edits": [
         {
           "file": "store.go",
-          "find": [
-            "\t\t// 新尝试的编号只能比上一次大。",
-            "\t\tif attempt <= current.attempt {",
-            "\t\t\treturn ErrConflict",
-            "\t\t}",
-            "\t\tcurrent.attempt = attempt"
-          ],
-          "replace": ["\t\tif attempt < 1 {", "\t\t\treturn ErrConflict", "\t\t}"]
+          "find": "\tinProgress := e.job.Status == \"running\" && attempt == e.attempt",
+          "replace": "\tinProgress := attempt > 0"
         },
         {
           "file": "store.go",
-          "find": [
-            "\t\t// 只收当前尝试在执行中交回的结果，旧尝试迟到的结果丢弃。",
-            "\t\tif current.job.Status != \"running\" || attempt != current.attempt {",
-            "\t\t\treturn ErrConflict",
-            "\t\t}"
-          ],
-          "replace": ["\t\tif attempt < 1 {", "\t\t\treturn ErrConflict", "\t\t}"]
+          "find": "return attempt > e.attempt //",
+          "replace": "return attempt > 0 //"
         }
       ],
-      "fails": ["成功后重复派发返回原工单，迟到的进度不能改写结果"]
+      "fails": ["只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突"]
+    },
+    {
+      "mistake": "任务进了死信，页面又跳回执行中",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "return status == \"succeeded\" || status == \"dead_letter\" || status == \"cancelled\"",
+          "replace": "return status == \"succeeded\""
+        }
+      ],
+      "fails": ["死信和取消也是终态，记录之后不再接受进度"]
+    },
+    {
+      "mistake": "从序号 3 刷新时又出现第 3 条",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "if event.Seq <= after {",
+          "replace": "if event.Seq < after {"
+        }
+      ],
+      "fails": ["回放只返回游标之后的事件，顺序和序号保持不变"]
+    },
+    {
+      "mistake": "改了前端拿到的尝试号，原记录也跟着改了",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": [
+            "\t\tif event.Attempt != nil {",
+            "\t\t\tattempt := *event.Attempt",
+            "\t\t\tevent.Attempt = &attempt",
+            "\t\t}"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["修改回放返回值不会改写服务端保存的事件"]
     },
     {
       "shortcut": "只拒绝比当前小的尝试号，等待重试时仍收下刚超时那次的结果",
       "edits": [
         {
           "file": "store.go",
-          "find": "\t\tif current.job.Status != \"running\" || attempt != current.attempt {",
-          "replace": "\t\tif attempt < current.attempt {"
+          "find": "\tinProgress := e.job.Status == \"running\" && attempt == e.attempt",
+          "replace": "\tinProgress := attempt >= e.attempt"
         }
       ],
-      "fails": ["成功后重复派发返回原工单，迟到的进度不能改写结果"]
+      "fails": ["只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突"]
     },
     {
       "shortcut": "写进度和读事件都不加锁",
@@ -61,6 +161,120 @@
         }
       ],
       "fails": ["修改回放返回值不会改写服务端保存的事件"]
+    },
+    {
+      "shortcut": "建单时不加锁",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": [
+            "func (s *Store) Create(scope Scope, plan Plan) (Job, bool, error) {",
+            "\ts.mu.Lock()",
+            "\tdefer s.mu.Unlock()"
+          ],
+          "replace": "func (s *Store) Create(scope Scope, plan Plan) (Job, bool, error) {"
+        }
+      ],
+      "fails": ["同归属重复派发返回已有任务，参数变化时报告冲突"]
+    },
+    {
+      "shortcut": "判断参数有没有变化时只比较说明",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "current.plan != plan",
+          "replace": "current.plan.Description != plan.Description"
+        }
+      ],
+      "fails": ["同归属重复派发返回已有任务，参数变化时报告冲突"]
+    },
+    {
+      "shortcut": "同参重发也新建任务",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "if current, ok := s.jobs[key]; ok {",
+          "replace": "if current, ok := s.jobs[key]; ok && current.plan != plan {"
+        }
+      ],
+      "fails": ["同归属重复派发返回已有任务，参数变化时报告冲突"]
+    },
+    {
+      "shortcut": "核对进度和写入状态分两次加锁",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "\tif status == \"running\" {",
+          "replace": ["\ts.mu.Unlock()", "\ts.mu.Lock()", "\tif status == \"running\" {"]
+        }
+      ],
+      "fails": ["成功后重复派发返回原工单，迟到的进度不能改写结果"]
+    },
+    {
+      "shortcut": "旧尝试迟到的 running 也接受",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "return attempt > e.attempt //",
+          "replace": "return attempt > 0 //"
+        }
+      ],
+      "fails": ["只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突"]
+    },
+    {
+      "shortcut": "同一次尝试可以重复开始",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "return attempt > e.attempt //",
+          "replace": "return attempt >= e.attempt //"
+        }
+      ],
+      "fails": ["只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突"]
+    },
+    {
+      "shortcut": "成功不要求工单编号",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "return inProgress && ticketID != \"\"",
+          "replace": "return inProgress"
+        }
+      ],
+      "fails": ["只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突"]
+    },
+    {
+      "shortcut": "旧尝试也能取消任务",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": "return attempt == e.attempt //",
+          "replace": "return true //"
+        }
+      ],
+      "fails": ["只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突"]
+    },
+    {
+      "shortcut": "不认识的状态也接受",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": ["\tdefault:", "\t\treturn false"],
+          "replace": ["\tdefault:", "\t\treturn true"]
+        }
+      ],
+      "fails": ["只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突"]
+    },
+    {
+      "shortcut": "没成功的进度也写入工单编号",
+      "edits": [
+        {
+          "file": "store.go",
+          "find": ["\tif status == \"succeeded\" {", "\t\tcurrent.job.TicketID = ticketID", "\t}"],
+          "replace": "\tcurrent.job.TicketID = ticketID"
+        }
+      ],
+      "fails": ["只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突"]
     }
   ]
 }

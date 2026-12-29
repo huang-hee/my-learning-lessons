@@ -123,36 +123,53 @@ func (s *Store) Record(scope Scope, runID, executionID string, attempt int, stat
 	if !ok {
 		return ErrNotFound
 	}
-	if current.job.ExecutionID != executionID || current.job.Status == "succeeded" {
+	if current.job.ExecutionID != executionID || !current.accepts(attempt, status, ticketID) {
 		return ErrConflict
 	}
-	switch status {
-	case "running":
-		// 新尝试的编号只能比上一次大。
-		if attempt <= current.attempt {
-			return ErrConflict
-		}
+	if status == "running" {
 		current.attempt = attempt
-	case "retry_wait", "succeeded":
-		// 只收当前尝试在执行中交回的结果，旧尝试迟到的结果丢弃。
-		if current.job.Status != "running" || attempt != current.attempt {
-			return ErrConflict
-		}
-		if status == "succeeded" {
-			if ticketID == "" {
-				return ErrConflict
-			}
-			current.job.TicketID = ticketID
-		}
-	default:
-		return ErrConflict
+	}
+	if status == "succeeded" {
+		current.job.TicketID = ticketID
 	}
 	current.job.Status = status
-	s.appendEvent(current, &attempt, message)
+	number := &attempt
+	if attempt == 0 { // 还没开始尝试就取消了
+		number = nil
+	}
+	s.appendEvent(current, number, message)
 	return nil
 }
 
 // #endregion 记录进度
+
+// #region 核对进度
+// accepts 判断任务现在的状态能不能接受这条进度。
+func (e *entry) accepts(attempt int, status, ticketID string) bool {
+	if finished(e.job.Status) {
+		return false
+	}
+	// 尝试只能在执行中交回结果，旧尝试迟到的结果丢弃。
+	inProgress := e.job.Status == "running" && attempt == e.attempt
+	switch status {
+	case "running":
+		return attempt > e.attempt // 新尝试的编号只能比上一次大
+	case "retry_wait", "dead_letter":
+		return inProgress
+	case "succeeded":
+		return inProgress && ticketID != ""
+	case "cancelled":
+		return attempt == e.attempt // 排队、执行和等待重试时都可能取消
+	default:
+		return false
+	}
+}
+
+func finished(status string) bool {
+	return status == "succeeded" || status == "dead_letter" || status == "cancelled"
+}
+
+// #endregion 核对进度
 
 // #region 追加事件
 // appendEvent 由持有 s.mu 的写入方调用。

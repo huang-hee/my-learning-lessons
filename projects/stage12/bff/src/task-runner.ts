@@ -257,13 +257,14 @@ export function createRunnerApi({
   const jobPath = (ref: JobRef) => `/v1/jobs/${encodeURIComponent(ref.runId)}`;
   return {
     create(ref, { title, description, scenario }) {
-      return request(
-        ref,
-        '/v1/jobs',
-        decodeJob,
-        { runId: ref.runId, traceId: ref.traceId, title, description, scenario },
-        ref.runId,
-      );
+      // Go 按归属和 runId 去重，创建时不用另带幂等键。
+      return request(ref, '/v1/jobs', decodeJob, {
+        runId: ref.runId,
+        traceId: ref.traceId,
+        title,
+        description,
+        scenario,
+      });
     },
     get(ref) {
       return request(ref, jobPath(ref), decodeJob);

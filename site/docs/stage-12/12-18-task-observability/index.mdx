@@ -5,7 +5,8 @@ goals:
   - 说清 Agent 运行、Go 任务、执行、尝试和 Trace ID 各自用来找什么
   - 写出从 Node BFF 到 Go 的 HTTP 派发和读取调用
   - 写出按归属防重、按序号回放的 Go 任务记录
-  - 判断工作台里的任务停在审批、派发还是执行阶段
+  - 判断工作台里的任务停在审批、派发还是执行阶段，用追踪 ID 查到两个服务的日志
+  - 说清队列长度、等待时长和重试率怎样从日志算出来
 prerequisites:
   - '12.8'
   - '12.11'
@@ -18,6 +19,8 @@ prerequisites:
 运营人员批准了「上海住宿超标复核」。Go 已开始创建工单，Node 却没收到第一次派发的响应。这个时候，BFF 再发一次，可能会建出两张工单。另一个同事刷新页面，只看到「已批准」，也说不清执行到底有没有开始。
 
 这节把 [12.8 的 Node BFF](/stage-12/12-8-node-bff/) 接到 Go，从同一个运行找回任务、进度和工单。课堂示例分三幕。重复派发拿回同一个任务。首次尝试超时后，同一个执行再试一次。工作台拿着已经看过的序号，就能读回剩下两条事件。
+
+「看得见」这件事，[2.15](/stage-2/2-15-observability/) 在一个 Node 进程里做过一遍：日志、指标、链路，靠编号连起来。这一课的任务跨两个进程、两种语言，中间还隔着人工审批，可能过一天才有人点批准。所以要先定好每个编号由谁生成、传到哪里，再谈怎样查。
 
 <Command title="运行 Go 参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.18" />
 
@@ -40,55 +43,189 @@ prerequisites:
 审批前，真实 Agent Core 已经创建运行。BFF 保存运行号和待批准的 `request_ticket` 参数。审批决定提交后，BFF 要看到同一次工具调用的 `tool.completed`，并确认结果是 `approved: true`，才把原参数交给 Go。BFF 的后台协调会继续处理已获授权的运行，即使操作员关闭了页面。工单写入成功后，才会有 `ticketId` 和 `succeeded`。中间还有排队、执行和等待重试。
 
 <Figure
-  name="stage-12/12-18-task-observability/overview"
-  caption="图 1　派发任务与读取同一次运行的历史"
-  alt="Node BFF 保存计划和审批，确认授权后带着同一 runId 和 traceId 派发给 Go。Go 按租户、主体、工作区和运行号防重并保存进度。BFF 用固定偏移合并事件序号，工作台用 after 游标读取新事件，回放时不触发执行。"
+  name="stage-12/12-18-task-observability/journey"
+  caption="图 1　每一跳带着哪些编号"
+  alt="时序图，四个角色从左到右是工作台、Node BFF、Agent Core、Go 执行器。工作台点击批准，带 runId 到 BFF。BFF 把审批决定发给 Agent Core，带 runId 和 callId，Agent Core 用 tool.completed 事件回应同样的编号，之后不再参与。BFF 向 Go 派发 POST /v1/jobs，带归属、runId、traceId，Go 接单后返回时再加上 jobId 和 executionId。Go 执行并重试，attempt 从 1 开始增加。BFF 每 0.2 秒用归属和 runId 查一次进度，Go 返回状态、事件和 ticketId，每条事件带全部编号和 seq。BFF 把详情和新事件交给工作台，序号接在审批记录后面。结论是 runId 走完全程用来找任务，traceId 在新建任务时定下，用来串起 BFF 和 Go 的日志。"
 />
 
-| 标识 | 用途 |
-| --- | --- |
-| `runId` | Agent 生成。工作台和 BFF 用它找回整条任务流程。 |
-| `jobId` | Go 生成。标识已经派发的那份后台任务。 |
-| `executionId` | Go 生成。死信后手动重新执行会得到新执行号。 |
-| `attempt` | 当前执行的尝试次数，从 1 开始。自动重试增加次数。 |
-| `traceId` | 串起跨服务记录。创建时确定，后续事件和重试沿用。 |
+| 标识 | 谁生成 | 用途 |
+| --- | --- | --- |
+| `runId` | Agent Core | 工作台和 BFF 用它找回整条任务流程 |
+| `jobId` | Go | 标识已经派发的那份后台任务 |
+| `executionId` | Go | 标识一轮执行，死信后人工重试会得到新的 |
+| `attempt` | Go | 当前这轮的第几次尝试，从 1 开始，自动重试时增加 |
+| `traceId` | 请求头带来，没有时由 BFF 生成 | 串起两个服务的日志，新建任务时定下，后续重试沿用 |
 
-Trace 是一条请求链经过不同服务的记录。BFF 从有效的 `traceparent` 请求头取 32 位小写十六进制的 `trace-id`，缺失或无效时生成一个。本项目把这个编号存入任务记录，随派发交给 Go，排查时可以按同一个值关联 BFF 与 Go 记录。即使两次请求碰巧有同一个 Trace ID，Go 的防重键仍由租户、主体、工作区和 `runId` 组成。每次真正写入时还要校验当前执行归属。租约和迟到结果的处理见 [12.16](/stage-12/12-16-task-queue/) 和 [12.17](/stage-12/12-17-worker-recovery/)。
+为什么不只用一个编号？因为它们变化的时机不同。用户问「我的任务怎么样了」，要的是从头到尾不变的 `runId`。工程师问「这次重试为什么失败」，要精确到第几轮的第几次。一个编号答不了两个问题。
+
+### traceId 能串起什么，串不起什么
+
+Trace 是一条请求链经过不同服务的记录。[2.15](/stage-2/2-15-observability/) 用 OpenTelemetry 做过完整的一套：每一步是一个 span，记着开始时间、时长和上一级，合起来是一棵树，跨服务时用 `traceparent` 请求头接上。
+
+这个项目只用了其中一部分。BFF 从有效的 `traceparent` 里取出 32 位小写十六进制的 `trace-id`，缺失或无效时自己生成一个，存进任务记录，派发时放在 JSON 里交给 Go。Go 把它写进每条事件和每行日志。没有 span，BFF 也不会把 `traceparent` 请求头继续往下传。
+
+这样能做到的是：拿一个编号，找出两个服务里和这个任务有关的所有日志。做不到的是：看见一棵带时长的树，或者直接知道哪一步最慢。
+
+不传 `traceparent` 有它的道理。人工审批可能隔了一天，那次点击早就结束了，后台重试也不属于任何一次请求。存进记录里的编号跟着任务走，不跟着请求走。要补上 span 树，可以在每次尝试时新开一条链路，用 OpenTelemetry 的 link 指回最初那条。
+
+字段名也要留意。第 2、4 阶段的日志用 `trace_id`、`run_id`，那是 OpenTelemetry 和 Python 一侧的习惯。第 12 阶段的 BFF 和 Go 都用 `traceId`、`runId`，与接口里的 JSON 字段相同。把几个阶段的日志收到一处时，要先统一名字，否则按一个字段搜会漏掉另一半。
+
+最后，`traceId` 只用来查，不能用来防重。两次请求碰巧有同一个 Trace ID 时，Go 仍按租户、主体、工作区和 `runId` 分别建任务。每次真正写入时还要校验当前执行归属，见 [12.16](/stage-12/12-16-task-queue/) 和 [12.17](/stage-12/12-17-worker-recovery/)。
 
 ### 用两个本地进程观察真实的 HTTP 调用
 
-下面的 Node 脚本模拟 BFF 已获授权后的第一步。它在 JSON 中携带工作区、运行号、Trace ID 和批准的任务参数。项目 BFF 也会在内部请求附上可信身份上下文和服务间凭据。重发时复用运行号；Go 根据内部归属和运行号返回已存在的任务。工作台调用的是对外接口 `/v1/tasks`，只有 BFF 调用本机 Go 的 `/v1/jobs`。
+下面的 Node 脚本模拟 BFF 已获授权后的第一步。它在 JSON 中携带工作区、运行号、Trace ID 和批准的任务参数。项目 BFF 也会在内部请求附上可信身份上下文和服务间凭据。
+
+重发时复用运行号，Go 根据内部归属和运行号返回已存在的任务。这里没有另外发 `Idempotency-Key` 请求头：`runId` 已经能唯一确定这次派发，再加一个 Go 不看的请求头，只会让人误以为是它在防重。工作台调用的是对外接口 `/v1/tasks`，只有 BFF 调用本机 Go 的 `/v1/jobs`。
 
 ```js file="../../../../lessons/stage-12/12-18-task-observability/examples/bridge/bff.mjs" region="内部派发" title="Node 使用 fetch 派发 Go 任务"
 ```
 
 从仓库根目录打开两个终端。先启动课堂 Go 服务，再运行 Node 脚本。两个进程使用同一个本地示例值。Go 服务只监听回环地址，用固定进度模拟一个完成的工单，每次运行 Node 脚本都会创建一个新的示例运行。用 Ctrl+C 停止 Go 服务。
 
-```text
+```text title="终端 1：启动课堂 Go 服务（macOS、Linux）"
 TASK_INTERNAL_TOKEN=local-demo go -C lessons/stage-12/12-18-task-observability/examples/bridge run .
 ```
 
-```text
+```text title="终端 2：运行 Node 脚本（macOS、Linux）"
 TASK_INTERNAL_TOKEN=local-demo node lessons/stage-12/12-18-task-observability/examples/bridge/bff.mjs
 ```
 
-```text title="运行输出（工单编号随课堂服务中已建任务数变化）"
+```text title="运行输出（再运行一次，工单编号会加 1）"
 第 1 幕　Node 两次派发都关联到同一个 Go 任务
 HTTP 201 → 200；任务相同=true
 第 2 幕　工作台从已确认的序号 4 继续读
 #5 running attempt=1
 #6 succeeded attempt=1
-结果=succeeded；工单=ticket-job-2；Trace 一致=true
+结果=succeeded；工单=ticket-job-1；Trace 一致=true
 ```
 
 ### 读回事件和工单，页面刷新也能恢复
 
 游标是已经连续应用到页面的最后一个事件序号。Go 的事件先从 1 开始编号。BFF 把 Go 的事件接到自己保存的计划和审批之后。假设派发前已有 3 条事件，Go 的第 1 条就成了整条运行的第 4 条。派发后锁定这个偏移，后续只追加新的 Go 事件。把时间当游标会出错。例如两件事在同一毫秒发生，按时间戳过滤可能漏掉其中一条。
 
+<Figure
+  name="stage-12/12-18-task-observability/event-offset"
+  caption="图 2　固定的偏移和游标"
+  alt="三行方块。第一行是 BFF 自己的记录：1 生成计划，2 等待审批，3 审批通过。第二行是 Go 的事件：1 排队，2 执行，3 等待重试，4 执行。箭头标着每条都加 3，指向第三行工作台看到的顺序：1 到 3 是 BFF 的记录，4 排队，5 执行，6 等待重试，7 执行。5 和 6 之间有一条虚线，左边是已经显示过的，游标 after=5，右边是这次只取的 6 和 7。结论是偏移在派发那一刻锁定，前面的序号不会变，页面只要记住一个数字就能接着读。"
+/>
+
 ```js file="../../../../lessons/stage-12/12-18-task-observability/examples/bridge/bff.mjs" region="读回历史" title="读取 Go 结果，合并进度并按游标筛选"
 ```
 
-页面可以用 `GET /v1/tasks/:runId/events?after=0` 取完整历史，用 `after=4` 只取第 5 条以后的事件。沿用 [12.11](/stage-12/12-11-workbench-timeline/) 的连续游标思路，任务中心以 HTTP 拉取任务详情和事件增量。详情里的 `ticketId` 是 Go 写入后保存的业务结果。历史和详情都用 GET 读取，重试执行通过专门的 POST 操作发起。课堂 Go 库只演示一个执行里的多次尝试，并把任务放在进程内存中。实际 BFF 与 Go 各自保存自己的记录，手动重试会保留旧执行并开新执行。Go 的历史有容量，满了会清理最早结束的任务，BFF 已经读到的历史不受影响。
+页面可以用 `GET /v1/tasks/:runId/events?after=0` 取完整历史，用 `after=4` 只取第 5 条以后的事件。沿用 [12.11](/stage-12/12-11-workbench-timeline/) 的连续游标思路，任务中心以 HTTP 拉取任务详情和事件增量。详情里的 `ticketId` 是 Go 写入后保存的业务结果。历史和详情都用 GET 读取，重试执行通过专门的 POST 操作发起。
+
+课堂 Go 库只演示一个执行里的多次尝试，并把任务放在进程内存中。实际 BFF 与 Go 各自保存自己的记录，手动重试会保留旧执行并开新执行。Go 的历史有容量，满了会清理最早结束的任务，BFF 已经读到的历史不受影响。
+
+### 日志、指标和链路，各回答什么
+
+| 数据 | 回答的问题 | 这个项目里有什么 |
+| --- | --- | --- |
+| 日志 | 这个任务发生了什么 | Go 每次状态变化一行，BFF 派发成功、续办失败和恢复各一行 |
+| 指标 | 整体怎么样，要不要告警 | 没有单独的指标接口，可以从日志算 |
+| 链路 | 时间花在哪一步 | 只有贯穿两端的 `traceId`，没有 span |
+
+日志要一行一个 JSON，字段名固定，机器才能筛。Go 用 `log/slog`，每行都带上全部编号：
+
+```go file="../../../../projects/stage12/task-runner/log.go" lines="29-58" title="projects/stage12/task-runner/log.go：每次状态变化一行"
+```
+
+这里有两个容易忽略的顺序。一是先写盘，成功后才记日志。反过来的话，写盘失败时日志说「已完成」，记录里却没有，排查的人会被带偏。二是先放开锁再写日志。日志输出到管道或者终端，对方读得慢时写入会卡住，持着锁写，查询和取消就都要等这把锁。放开以后，查询不受影响，取消不用等锁，但它自己也要写一行日志，写出去之前仍然不会返回。
+
+BFF 会一直重试派发，间隔逐渐加长到 8 秒。Go 停一小时，每个任务要失败四百多次。每次都写一行，有用的信息会被淹没，所以同一个任务因为同样的原因失败，30 秒最多记一行。原因要连同文字一起比：Agent Core 和 Go 连不上时错误码都是 `upstream_unavailable`，只比错误码，后一个会被前一个盖住：
+
+```ts file="../../../../projects/stage12/bff/src/task-log.ts" lines="40-65" title="projects/stage12/bff/src/task-log.ts：给重复的失败限流"
+```
+
+指标是把很多任务加在一起看。对队列来说，最先要看三个：
+
+- **队列长度**：现在有多少项在等。持续变长说明进来的比做完的快。
+- **等待时长**：从入队到第一次开始执行。用户感受到的慢，多半在这里。看 P95 而不是平均值，95% 的任务都不超过它，少数等很久的任务不会被平均掉。
+- **重试率**：所有尝试里有多少是重试。它突然变高，通常说明下游出了问题，这时任务可能还都成功，看成功率发现不了。
+
+三个都能从同一份日志算出来：
+
+```js file="../../../../lessons/stage-12/12-18-task-observability/examples/metrics/stats.mjs" region="指标" title="examples/metrics/stats.mjs：从状态变化算指标"
+```
+
+旁边的 `sample.jsonl` 是真实 Go 执行器跑完 8 项任务留下的日志，有正常的、首次超时的、慢任务，还有一项持续失败。
+
+```text title="在仓库根目录运行"
+node lessons/stage-12/12-18-task-observability/examples/metrics/stats.mjs
+```
+
+```text title="运行输出"
+队列：最多同时排 6 项，现在还有 0 项
+首次等待：中位 1.6 秒，P95 7.0 秒
+尝试：共 12 次，其中重试 4 次，占 33%
+结束：succeeded 7，dead_letter 1
+```
+
+执行器同时只做两项，所以 8 项一起到达时，最多有 6 项在排队。中位数和 P95 差了好几倍，原因是那个慢任务占住了一个名额，排在后面的都要等。平均值是 2.9 秒，既不像多数人的感受，也看不出有人等了 7 秒。
+
+任务量大了以后，不会每次都读完整日志来算，而是让服务自己累加数字，由监控系统定时来取。算法不变，区别是边发生边累加。
+
+### 一次完整的排查：执行器停了
+
+前面说的都能在本机走一遍。下面的脚本启动真实的 Agent Core、实时网关、BFF 和 Go 执行器，模型用本机模拟模型。它故意先停掉 Go，再批准工单：
+
+```js file="../../../../lessons/stage-12/12-18-task-observability/examples/incident/run.mjs" region="演练" title="examples/incident/run.mjs：停掉 Go，批准，恢复"
+```
+
+脚本代替了网页和 Rust Edge，直接调用 BFF 的接口。服务只监听 `127.0.0.1`，数据放在临时目录，结束后删除，日志留在 `examples/incident/logs/`。
+
+```text title="在仓库根目录运行（macOS、Linux）"
+node lessons/stage-12/12-18-task-observability/examples/incident/run.mjs
+```
+
+```text title="运行输出（追踪 ID 每次不同）"
+第 1 步　页面上只看到这一句
+  工单执行服务暂不可用，等待派发；jobId=null
+第 2 步　复制追踪 ID，到日志里查
+  bff WARN  工单任务续办失败，稍后重试（工单执行服务返回无效响应或连接中断）
+第 3 步　启动 Go 执行器，不重新提交
+  bff WARN  工单任务续办失败，稍后重试（工单执行服务返回无效响应或连接中断）
+  go  INFO  任务已排队（queued）
+  bff INFO  工单已派发
+  bff INFO  工单任务续办恢复
+  go  INFO  执行器已领取任务（running，第 1 次尝试）
+  go  WARN  本次尝试超时，等待自动重试（retry_wait，第 1 次尝试）
+  go  INFO  执行器已领取任务（running，第 2 次尝试）
+  go  INFO  复核工单已创建（succeeded，第 2 次尝试）
+第 4 步　核对结果
+  工单已创建=true；追踪 ID 没变=true
+  页面时间线：1 planning，2 waiting_approval，3 planning，4 queued，5 running，6 retry_wait，7 running，8 succeeded
+
+追踪 ID：8100fcb8262058016145ebde99a42af4
+```
+
+「续办恢复」和「执行器已领取任务」来自两个进程，谁先谁后不固定。Go 先领取的话，恢复那一行末尾会多出「（第 1 次尝试）」。
+
+按这个顺序看：
+
+1. 页面说「等待派发」，`jobId` 是空的。这只说明 BFF 没拿到任务编号，Go 收没收到还不知道。
+2. 用追踪 ID 查日志，只有 BFF 的失败，Go 那边一行都没有。结合「连接中断」，问题在 BFF 到 Go 这一段，不在审批，也不在工单逻辑。
+3. 重新启动 Go，什么都不用重新提交。BFF 的后台协调用原来的 `runId` 再派发，任务接着走，后面的首次超时和重试也都在同一个追踪 ID 下。
+4. 页面时间线从 1 到 8 连续，前 3 条是 BFF 的，后 5 条是 Go 的。
+
+如果第 2 步看到 Go 有「任务已排队」，结论就不同：Go 已经收下，只是响应丢了。这时更不能新建一个任务，等 BFF 用原编号重发，拿回的是同一份。
+
+不用脚本，一条命令也能把两边串起来。把输出末尾的追踪 ID 换进去：
+
+```text title="在仓库根目录运行（macOS、Linux）"
+cd lessons/stage-12/12-18-task-observability/examples/incident/logs
+grep -h '"traceId":"<追踪 ID>"' bff.log go.log | sort
+```
+
+```text title="运行输出（节选，编号每次不同）"
+{"time":"2026-12-29T01:53:54.138Z","level":"WARN","msg":"工单任务续办失败，稍后重试","runId":"run_uPbkhM_81KT_ULDh","traceId":"8100fcb8262058016145ebde99a42af4","code":"upstream_unavailable","reason":"工单执行服务返回无效响应或连接中断","misses":1}
+{"time":"2026-12-29T01:53:54.495Z","level":"INFO","msg":"任务已排队","runId":"run_uPbkhM_81KT_ULDh","jobId":"job_9e884ff591b5032d4d8dd6be5ba4c706","executionId":"exec_3dcb9a4f81f79d05fd52047a679aefb9","traceId":"8100fcb8262058016145ebde99a42af4","seq":1,"status":"queued"}
+{"time":"2026-12-29T01:53:54.529Z","level":"INFO","msg":"执行器已领取任务","runId":"run_uPbkhM_81KT_ULDh","jobId":"job_9e884ff591b5032d4d8dd6be5ba4c706","executionId":"exec_3dcb9a4f81f79d05fd52047a679aefb9","traceId":"8100fcb8262058016145ebde99a42af4","seq":2,"status":"running","attempt":1}
+```
+
+能直接 `sort`，是因为每行都以 `time` 开头，两边都写成毫秒精度的 UTC 时间，格式完全相同，按文本排就是按时间排。两个服务分别在不同机器上时，时钟会有误差，同一毫秒前后的几行顺序不一定可靠，要以事件里的 `seq` 为准。
+
+`agent.log` 是空的，Agent Core 正常运行时不写日志。查 Agent 那一段要用 `runId` 读它的事件，它不认识 `traceId`。
 
 ### 在真实工作台观察审批、重试和回放
 
@@ -98,8 +235,10 @@ HTTP 201 → 200；任务相同=true
 
 1. 进入「任务中心」，在可写工作区输入标题「上海住宿超标复核」，说明「每晚 680 元，超过上限 30 元，请补充说明。」选择「正常」，点击「生成工单计划」。
 2. 打开任务详情，等 Agent 提交待审批计划。查看审批参数、运行号和时间线。此时任务还没有 Go 任务编号或工单。
-3. 批准后看任务进入 Go 执行阶段。成功后核对详情里的工单、执行尝试和 Trace ID。刷新浏览器，再打开同一任务，核对原工单和时间线。
+3. 批准后看任务进入 Go 执行阶段。成功后核对详情里的工单、执行尝试和 Trace ID。刷新浏览器，会回到「进入运营工作区」，用终端打印的演示凭据重新连接，再打开同一任务，核对原工单和时间线。
 4. 另发一条任务，选择「首次超时」并批准。在执行记录里观察首次尝试超时和第二次尝试成功。在「持续失败」场景，等任务进入死信后再手动重新执行，核对旧执行仍保留，新的执行号有自己的尝试记录。
+
+`dev.mjs` 把各服务的输出收在内存里，出错退出时才打印，所以按追踪 ID 查日志请用上一节的 `incident/run.mjs`。
 
 如需从接口核对，浏览器开发者工具的网络面板里查看 `/v1/tasks/:runId` 和 `/v1/tasks/:runId/events` 的响应。任务详情给当前状态与存下的工单，事件响应给继续回放的进度。
 
@@ -107,12 +246,12 @@ HTTP 201 → 200；任务相同=true
 
 - 详情显示「工单计划等待人工审批」，先在计划里核对标题和说明。
 - 详情显示「当前工作区待处理任务已达上限，等待派发」，先等前面的任务完成或取消几个，BFF 会自动重新派发。消息里也可能是当前用户、当前租户或全部租户，说明满的是哪一层，见 [12.16](/stage-12/12-16-task-queue/)。
-- 详情显示「工单执行服务暂不可用，等待派发」，用运行号和追踪 ID 去查 BFF 的派发记录。此时 `jobId` 为空只说明 BFF 还没拿到任务编号。Go 有可能已接收请求，所以再次派发要沿用原键。
+- 详情显示「工单执行服务暂不可用，等待派发」，按上一节的办法用追踪 ID 查 BFF 和 Go 的日志，先分清是没连上，还是 Go 收下了但响应丢了。
 - 已看到 Go 的 `running` 或 `retry_wait` 事件，从执行和尝试记录找超时或失败原因。成功时，详情会给出已保存的工单编号。
 
 ## 动手写
 
-从仓库根目录开始，起始代码通过 **0/8 条**。只改 `workspace/12.18/store.go`。示例用内存记录，判题直接调用 Go 函数，无需启动两个 HTTP 进程。
+从仓库根目录开始，起始代码通过 **0/10 条**。练习代码在 `workspace/12.18/store.go`。示例用内存记录，判题直接调用 Go 函数，无需启动两个 HTTP 进程。
 
 <Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.18" />
 
@@ -130,17 +269,24 @@ HTTP 201 → 200；任务相同=true
 
 <Command title="检查任务关联、防重与归属" command="node packages/lesson-cli/bin/lesson.mjs test 12.18" />
 
-应通过 **3/8 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.18 --mine`，第一幕的两次派发都显示 `job-1`，第二次显示 `创建=false`。
+应通过 **3/10 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.18 --mine`，第一幕的两次派发都显示 `job-1`，第二次显示 `创建=false`。
 
 ### 第 2 步：把进度和终态放进同一份记录
 
 在 `Create` 里找到 `s.jobs[key] = current`，在它之前调用 `s.appendEvent(current, nil, "任务已入队")`。入队还没启动尝试，所以尝试号为空。替换 `Record`，再在它下面补上 `appendEvent`。
 
-`Record` 收到的每条进度都带着尝试号，和 `entry` 里记着的当前尝试 `attempt` 核对。`running` 表示开始一次新尝试，编号要比当前的大，接受后它就成为当前尝试。`retry_wait` 和 `succeeded` 是尝试交回的结果，只有任务正在执行、编号也等于当前尝试时才接受。首次尝试超时以后才交回的成功结果对不上，返回 `ErrConflict`，状态和事件都不变。
+`Record` 收到的每条进度都带着尝试号，和 `entry` 里记着的当前尝试 `attempt` 核对。`running` 表示开始一次新尝试，编号要比当前的大，接受后它就成为当前尝试。`retry_wait`、`dead_letter` 和 `succeeded` 是尝试交回的结果，只有任务正在执行、编号也等于当前尝试时才接受，成功还要带上工单编号。首次尝试超时以后才交回的成功结果对不上，返回 `ErrConflict`，状态和事件都不变。不认识的状态也一样处理。
+
+任务有三种终态：成功、死信、取消。到了终态就不再接受任何进度，`finished` 集中判断这件事，以后多一种终态只改一处。取消有些特别，排队、执行和等待重试时都可能发生，尝试号同样要等于当前尝试。排队时还没有尝试，尝试号是 0，写进事件时要留空。
 
 只在锁内给事件编号并写入最终结果，这样读取不会看见写完状态却漏了这条事件的中间状态。事件的关联编号和 Trace ID 从已有任务补齐。追加时从注入的时钟取 UTC 时间，并保存这次进度的说明。
 
 ```go file="../../../../lessons/stage-12/12-18-task-observability/examples/steps/step2/store.go" region="记录进度" title="替换 Record"
+```
+
+核对规则放在 `accepts` 里，每种进度一行，读起来就是一张「现在能不能接受」的表：
+
+```go file="../../../../lessons/stage-12/12-18-task-observability/examples/steps/step2/store.go" region="核对进度" title="在 Record 后加入 accepts 和 finished"
 ```
 
 ```go file="../../../../lessons/stage-12/12-18-task-observability/examples/steps/step2/store.go" region="追加事件" title="加入 appendEvent"
@@ -153,7 +299,19 @@ HTTP 201 → 200；任务相同=true
 
 <Command title="检查进度与原工单" command="node packages/lesson-cli/bin/lesson.mjs test 12.18" />
 
-应通过 **6/8 条**。`--mine` 的第二幕已有工单 `ticket-42`。第三幕用了游标 3，仍打印 5 条事件。
+应通过 **8/10 条**。`--mine` 的第二幕已有工单 `ticket-42`。第三幕用了游标 3，仍打印 5 条事件。
+
+迟到的结果很少出现，手动很难碰到，写成测试最合适。在 `store_test.go` 的 `import` 里加上 `"errors"`，文件末尾加入：
+
+```go file="../../../../lessons/stage-12/12-18-task-observability/examples/steps/step2/store_test.go" region="test-late" title="在 store_test.go 末尾加入"
+```
+
+```text title="在仓库根目录运行"
+cd workspace/12.18
+go test ./...
+```
+
+根目录的包应显示 `ok`。`store_test.go` 是你自己的测试，判题不看它。
 
 ### 第 3 步：只返回比游标新的事件副本
 
@@ -164,13 +322,13 @@ HTTP 201 → 200；任务相同=true
 
 <Command title="检查回放的范围与副本" command="node packages/lesson-cli/bin/lesson.mjs test 12.18" />
 
-应通过 **8/8 条**。`--mine` 的第三幕只剩序号 4 和 5，仍然保留原来的尝试号和 Trace ID。
+应通过 **10/10 条**。`--mine` 的第三幕只剩序号 4 和 5，仍然保留原来的尝试号和 Trace ID。
 
 ## 常见错误
 
 ### 重发派发请求后出现第二张工单
 
-只在第一次返回后才缓存结果，两个并发调用可能同时判定任务不存在。检查和创建要放在同一把锁或同一个数据库原子操作里。判题会并发重发同一个计划，并检查创建次数。
+先加锁查重，解锁后再加锁建单，两个并发调用可能同时判定任务不存在。检查和创建要放在同一把锁或同一个数据库原子操作里。判题会并发重发同一个计划，并检查创建次数。
 
 ### 换个工作区还读到原任务
 
@@ -186,7 +344,11 @@ HTTP 201 → 200；任务相同=true
 
 ### 已经在重试，却出现了第一次尝试的工单
 
-首次尝试超时后，工单服务可能还在处理，过一会儿才交回成功。只核对执行号和终态，会把它当成第二次尝试的结果，任务提前结束，保存的也是旧尝试的工单。结果要带上尝试号，和当前尝试对不上就丢弃。判题会在等待重试时和第二次尝试执行时，各交一次第一次尝试的结果。
+首次尝试超时后，工单服务可能还在处理，过一会儿才交回成功。只核对执行号和终态，会把它当成第二次尝试的结果，任务提前结束，保存的也是旧尝试的工单。结果要带上尝试号，和当前尝试对不上就丢弃。判题会在等待重试时和第二次尝试执行时，分别交第一次尝试的成功结果；第二次尝试执行时，还会交它迟到的开始、失败和取消。
+
+### 任务进了死信，页面又跳回执行中
+
+只把成功当成终态。取消之后 worker 才开始的下一次尝试，或者进入死信后迟到的进度，会让已经结束的任务「复活」。三种终态要一起拦。判题在死信和三个阶段的取消之后，各交五种迟到的进度。
 
 ### 从序号 3 刷新时又出现第 3 条
 
@@ -246,16 +408,46 @@ HTTP 201 → 200；任务相同=true
   explanation="Trace ID 用来关联链路。即使格式和内容都相同，两个工作区也不能共享同一个防重记录。"
 />
 
+<Quiz
+  type="single"
+  question="页面显示「等待派发」，jobId 为空。按追踪 ID 查日志，Go 那边有一行「任务已排队」。最合理的判断是什么？"
+  options={['Go 没收到派发，要让用户重新提交', '日志串错了任务，换 runId 再查', 'Go 已经收下，返回给 BFF 的响应丢了', '审批没有完成，Go 提前执行了']}
+  answer={3}
+  explanation="有「任务已排队」说明 Go 已经保存了任务。BFF 用原来的 runId 再派发一次，会拿回同一份任务，新建反而会多出一张工单。"
+/>
+
+<Quiz
+  type="single"
+  question="今天所有任务最后都成功了，但用户普遍说慢。先看哪个指标最可能发现原因？"
+  options={['成功率', '死信数量', '重试率和等待时长', '日志总行数']}
+  answer={3}
+  explanation="下游不稳定时，任务靠重试仍会成功，成功率和死信都没有变化。重试多了占住名额，后面的任务等得更久，这两个指标会先变。"
+/>
+
 ## 练习
 
-修改 `workspace/12.18/store.go`。保留骨架提供的类型和方法签名。判题用自己的归属、运行和进度调用这些方法，并带着 `-race` 运行，读写没有用同一把锁保护会被查出来。Linux 和 Windows 上要先装 C 编译器才能做这项检测，没有时其他检查照常进行。
+修改 `workspace/12.18/store.go`。保留骨架提供的类型和方法签名。判题用自己的归属、运行和进度调用这些方法，并带着 `-race` 运行，读写没有用同一把锁保护会被查出来。Linux 和 Windows 上要先装 C 编译器才能做这项检测，没有时其他检查照常进行。核对和写入分两次加锁时，`-race` 看不出问题，判题会让 16 个 goroutine 同时调用，重复几百轮以上，核对任务数和结果。
+
+第 1 步完成后应满足：
 
 - 创建任务时保留运行编号和 Trace ID，生成任务与执行编号
 - 同归属重复派发返回已有任务，参数变化时报告冲突
 - 按租户、主体和工作区隔离相同运行编号的任务
+
+这里的参数是 `Plan` 里运行编号以外的四个字段，换了任何一个都要报告冲突。Trace ID 也算：它在新建任务时定下，重发时不会变。
+
+第 2 步增加：
+
 - 入队和进度事件按记录顺序分配连续序号
 - 进度事件带有稳定的关联编号和正确的尝试号
 - 成功后重复派发返回原工单，迟到的进度不能改写结果
+- 只接受当前尝试的进度，新尝试的编号必须更大，成功要带工单编号，其余返回冲突
+- 死信和取消也是终态，记录之后不再接受进度
+
+工单编号只在成功时保存。其他进度带了编号，忽略它或者返回冲突都可以。
+
+第 3 步增加：
+
 - 回放只返回游标之后的事件，顺序和序号保持不变
 - 修改回放返回值不会改写服务端保存的事件
 
@@ -265,11 +457,18 @@ HTTP 201 → 200；任务相同=true
 
 ## 小结
 
-BFF 确认 Agent 的授权后，带着原运行号和 Trace ID 把任务交给 Go。Go 用归属和运行号防重，记录任务、执行与尝试，写入成功后保留原工单。BFF 把两端事件接成稳定的序列，工作台用读接口和游标恢复详情与进度。
+- `runId` 贯穿全程，用来找任务；`executionId` 和 `attempt` 精确到哪一轮的哪一次；`traceId` 用来串日志，不参与防重。
+- BFF 确认 Agent 的授权后才派发，带着原运行号重发，Go 按归属和运行号返回同一份任务。
+- 成功、死信、取消都是终态，旧尝试和迟到的进度不能改写它们。
+- BFF 把两端事件接成连续的序号，工作台记住最后一个，用读接口恢复详情和进度。
+- 日志先写盘再记录，每行带全部编号。排查时从页面的一句话出发，用追踪 ID 看哪一边有记录、哪一边没有。
+- 队列长度、等待时长和重试率，比成功率更早反映出问题。
 
 ## 延伸阅读
 
 <ReadingList links={[
+  { title: '2.15 可观测性：日志、指标与链路', href: '/stage-2/2-15-observability/' },
+  { title: 'Go 标准库：log/slog', href: 'https://pkg.go.dev/log/slog' },
   { title: 'W3C Trace Context：traceparent 的格式', href: 'https://www.w3.org/TR/trace-context/#traceparent-header-field-values' },
   { title: 'Node.js 文档：fetch', href: 'https://nodejs.org/api/globals.html#fetch' },
   { title: 'Go 标准库：Mutex', href: 'https://pkg.go.dev/sync#Mutex' },

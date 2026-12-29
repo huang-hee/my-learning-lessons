@@ -2,10 +2,11 @@
 lesson: '12.17'
 language: go
 goals:
-  - 写出限制同时执行数量的 Go worker
+  - 写出限制同时执行数量的 Go worker，并说清名额什么时候归还
   - 判断排队取消、运行取消和单次超时的区别
-  - 写出支持取消的退避和有次数上限的重试
+  - 写出支持取消的退避，判断一个失败该重试、直接进死信还是交给人
   - 说清人工重试怎样保留旧执行的历史
+  - 说清停机、崩溃和 panic 之后，任务各自怎样恢复
 prerequisites:
   - '10.8'
   - '12.16'
@@ -16,6 +17,13 @@ prerequisites:
 同事批准了「上海住宿超标复核」的计划。Go 拿到任务，要创建一张复核工单。工单服务第一回迟迟不回，第二回恢复了。另一张工单连续三次失败，运营需要看到失败经过，等下游恢复后再点一次「重试」。审批通过只授权创建工单，工单最终有没有创建，要等执行结果。
 
 [12.16](/stage-12/12-16-task-queue/) 把待做的事放进队列，并用租约约定哪个 worker 有资格提交结果。这一课从领到任务开始，写出处理任务的 worker。后面的 [12.18](/stage-12/12-18-task-observability/) 会把执行结果和进度事件接回 Node BFF 和工作台。
+
+并发上限、超时和退避，你在 [10.8](/stage-10/10-8-task-runner/) 都写过。那时任务只有「成功」和「再试一次」两种去向，执行器一退出就什么都没了。这节课用更少的代码重写一遍核心，把重点放在 10.8 没有展开的问题上：
+
+- 超时之后，那个没有返回的回调还在做什么，名额能不能先给别人；
+- 哪些失败再试也没用；
+- 人工重试怎样不弄乱旧记录；
+- 服务停机、崩溃或者回调 panic 时，正在做的任务算什么。
 
 <Command title="运行超时、取消和死信示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.17" />
 
@@ -34,30 +42,40 @@ ex-hotel-retry → succeeded ["succeeded"]
 
 ## 原理
 
-### 一次尝试只占一个名额
+### 一次尝试占一个名额
 
-worker 是执行任务的代码。一个任务（job）可以有多轮执行（execution），每轮里又可以尝试多次（attempt）。第一幕的首次超时和自动恢复都在 `ex-timeout` 里。第三幕是另一张工单，`ex-hotel` 进入死信后，人工重试才打开新的一轮 `ex-hotel-retry`。
+一个任务（job）可以有多轮执行（execution），每轮里又可以尝试多次（attempt）。第一幕的首次超时和自动恢复都在 `ex-timeout` 里。第三幕是另一张工单，`ex-hotel` 进入死信后，人工重试才打开新的一轮 `ex-hotel-retry`。
 
-[10.8](/stage-10/10-8-task-runner/) 用 goroutine 跑任务。goroutine 可以理解为交给 Go 运行时调度的一段函数。它和浏览器用 Promise 并发发请求有一个共同问题：即使结果最后才一起收集，先发出 100 个请求仍会立刻给下游增加 100 份工作。Go 里可以用带容量的通道作为计数器。三个名额对应容量为 3 的通道。发送成功表示占到一个名额，接收一次表示归还。通道满了，下一个尝试会停在发送处。每个 goroutine 向输入对应的下标写结果，`WaitGroup` 等整批完成后再读。完成顺序可以变化，返回数组顺序仍与输入相同。
-
-这里的名额限制一次 `Run` 内同时执行的尝试数。调用方提供已经控制大小的任务批次。退避中的 goroutine 仍存在。工作台把等待退避的执行放回可调度状态，到期才再次领取，这样也能在 Go 服务重启后恢复。
+名额跟着哪一层走？跟着一次尝试。整轮执行里有大段时间在等退避，那时没有占用下游，不该占着名额。
 
 <Figure
-  name="stage-12/12-17-worker-recovery/overview"
-  caption="图 1　一次尝试结束后才能决定是否再跑"
-  alt="取得并发名额后开始单次尝试。成功即完成，收到取消则结束。失败或超时有剩余次数时先释放名额并退避，再重新取得名额。次数耗尽时进入死信，人工重试新建执行并保留旧历史。"
+  name="stage-12/12-17-worker-recovery/states"
+  caption="图 1　名额只在 running 期间占着"
+  alt="一轮执行的状态图。排队不占名额，拿到名额后进入 running，占 1 个名额。running 成功后变成 succeeded。失败但还能再试时进入 retry_wait，退避期间不占名额，等待结束后回到排队，重新拿名额。次数用完或错误不可重试时进入 dead_letter，等人处理，人工重试会创建新的 execution，attempt 从 1 开始。排队、running、retry_wait 三种状态下父 context 取消都会变成 cancelled。结论是回调返回之前一直是 running，超时也不例外。"
 />
 
-### 父级取消和单次超时由两个 context 表达
+Go 里可以用带容量的通道计数：三个名额对应容量为 3 的通道，发送成功表示占到一个，接收一次表示归还，满了就停在发送处等。前端常用的 `p-limit` 是同一个想法，它把超出的 Promise 工厂函数留在数组里，有空位再调用。
 
-`context.Context` 把取消信号和期限传下去。它像 `AbortSignal`，下游代码必须主动接收信号。Go 的 `Done()` 是通道，能在同一个 `select` 里和「名额可用」「计时结束」一起等。取消并不会杀掉 goroutine。如果下游忽略 context，worker 仍需等待它返回，提前释放名额会让实际并发越过上限。
+每个 goroutine 向输入对应的下标写结果，`WaitGroup` 等整批完成后再读。不同的 goroutine 写同一个切片的不同下标是安全的，写同一个 `map` 不行，map 内部会重新排布，要加锁。完成顺序可以变化，返回数组的顺序仍与输入相同。
 
-开始尝试前用父 context 等名额。若取得名额的同时发生取消，`select` 也可能选中可用名额，所以取得后再查一次 `ctx.Err()`。只有开始执行才创建子 context 和编号。子 context 的预算是一次尝试的时间，父任务仍有机会再试。创建子 context 后用 `defer cancel()` 释放计时等资源，读取结果要在调用 `cancel` 前完成。
-
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/timeout/main.go" region="timeout" title="单次超时只终止子 context"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/solution/worker.go" region="run" title="Run：每项执行一个 goroutine，共用一组名额"
 ```
 
-从课程的 `examples/timeout` 目录运行 `go run .`。
+这里的名额只管一次 `Run` 调用。退避中的执行不占名额，但它的 goroutine 还在。工作台的服务不这样等：它把退避写进记录里的「最早可执行时间」，到期后由调度循环重新领取，所以服务重启后也能接着等。
+
+### 父级取消和单次超时，用两个 context 表达
+
+`context.Context` 把取消信号和期限传下去。它像 `AbortSignal`：信号只是通知，下游代码必须自己去看。Go 的 `Done()` 是通道，能在同一个 `select` 里和「名额可用」「计时结束」一起等。
+
+这里有两层。父 context 属于整轮执行，用户点取消或者服务要停机时结束。子 context 属于一次尝试，每次开始时从父 context 派生，带着这一次的期限。子 context 到期不影响父级，所以还能再试；父级取消会传给所有子级。
+
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/timeout/main.go" region="timeout" title="examples/timeout：单次超时只终止子 context"
+```
+
+```text title="在仓库根目录运行"
+cd lessons/stage-12/12-17-worker-recovery/examples
+go run ./timeout
+```
 
 ```text title="运行输出"
 第 1 幕　超时如何传给下游
@@ -66,23 +84,194 @@ worker 是执行任务的代码。一个任务（job）可以有多轮执行（e
 父任务仍可执行： true
 ```
 
-从回调返回时先查父 context。父级取消或到期意味着整轮停止。父级还有效、子 context 到期则记为 `timed_out`。即使下游这时返回了 `nil`（在 Go 里表示没有错误），仍按这一层的超时处理。
+回调返回后，按这个顺序判断结果：
 
-### 退避让出名额，死信保留最后一跳
+| 先看什么 | 记成 | 为什么排在这里 |
+| --- | --- | --- |
+| 父 context 已经结束 | `cancelled` | 整轮都不做了，这时回调返回什么都不重要 |
+| 子 context 到期 | `timed_out` | 即使回调返回了 `nil`，也已经超过这次尝试的期限 |
+| 回调返回了错误 | `failed` | 期限内明确失败 |
+| 其余 | `succeeded` | |
 
-退避是两次尝试之间等待一段时间，目的是给下游恢复的机会。同一轮的第一次尝试编号为 1。若基础间隔是 7 毫秒、上限是 18 毫秒，连续失败时等待依次是 7、14、18、18 毫秒。成功、取消、用完次数时立即结束。每次尝试都先归还名额，再进入 `retry_wait`。等待期间选中父 context 的取消信号时，直接结束整轮。
+开始尝试前还有一处细节。用 `select` 同时等名额和取消，两个都就绪时 Go 会随机选一个，所以拿到名额后要再查一次 `ctx.Err()`。漏掉这一步，名额空着时取消，大约有一半的机会还会多调一次下游，测试时好时坏。
 
-死信（dead letter）指尝试次数耗尽、需要人工处置的任务。本练习把 `dead_letter` 作为执行终态，保留每次尝试的状态和错误。人工重试保留 `runId`、`jobId`、`traceId`，新建 `executionId`，尝试号从 1 开始。输出这些字段的 JSON 日志可以在多个 worker 的输出混在一起时找回单次尝试。后面的章节会用独立的持久事件来回放，见 [12.18](/stage-12/12-18-task-observability/)。
+### 超时之后，名额要等回调返回
+
+超时的那一刻，worker 知道结果了：`timed_out`。能不能马上把名额让给下一个？
+
+看起来合理，也很容易写出来：把回调放进另一个 goroutine，用 `select` 等它或者等超时，超时就返回。
+
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/slots/main.go" region="early" title="examples/slots：超时后马上返回（有问题的写法）"
+```
+
+问题是那个 goroutine 还在。Go 没有从外面杀掉 goroutine 的办法，就像你没法终止一个正在执行的 Promise。如果回调不看 `ctx`，它会接着用数据库连接、接着等下游。名额已经给了别人，下游实际收到的并发就超过了上限。
+
+直接调用回调，等它返回再归还，就不会有这个问题：
+
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/slots/main.go" region="wait" title="examples/slots：等回调返回才归还"
+```
+
+```text title="在 examples 目录运行"
+go run ./slots
+```
+
+```text title="运行输出"
+名额 1 个，3 次尝试都超时，回调不理会取消
+超时就归还名额：下游最多同时有 3 个请求
+等回调返回才归还：下游最多同时有 1 个请求
+```
+
+<Figure
+  name="stage-12/12-17-worker-recovery/slot-timeline"
+  caption="图 2　名额归还得太早，上限就不起作用"
+  alt="时间从左往右，名额只有 1 个，每次尝试的时限是一格，回调不理会取消，要忙三格。上半部分是超时就归还名额：第 1 次尝试调用三格，第 2 次在一格后开始，第 3 次在两格后开始，中间有一段时间下游同时有 3 个请求。下半部分是等回调返回才归还：第 2 次要等第 1 次真的返回才开始，第 3 次再等第 2 次，下游任何时候都只有 1 个请求。结论是后者虽然慢，但上限真正有效，要快就得让回调理会取消。"
+/>
+
+出事的时间点往往最糟。下游变慢，超时变多，提前归还的名额又放进来新的请求，下游于是更慢。限流在最需要它的时候失效了。
+
+代价是一个完全不理会取消的回调会一直占着名额。解决办法在回调里：HTTP 请求用 `http.NewRequestWithContext`，数据库用 `QueryContext`，自己写的循环每一轮看一次 `ctx.Err()`。有的库实在不支持取消，就给它单独设一个更小的上限，别和其他任务共用名额。
+
+工作台的 `executeAttempt` 也是直接调用，注释里写着同一件事：上下文先结束，名额也要留到 worker 返回。
+
+### 退避：让出名额，错开时间
+
+退避是两次尝试之间等待一段时间，给下游恢复的机会。每次加倍，直到上限。若基础间隔是 7 毫秒、上限是 18 毫秒，连续失败时等待依次是 7、14、18、18 毫秒。成功、取消、用完次数时立即结束，最后一次失败后不用再等。
+
+等待期间要同时听取消信号。写成 `time.Sleep(delay)`，用户点了取消，任务要等到睡醒才知道；上限若是 30 秒，停机也要多等 30 秒。
+
+只加倍还不够。下游重启的瞬间，手上 50 个任务会同时失败，按同样的公式算出同样的等待，然后在同一刻一起回来，下游刚起来就又倒下。[2.13](/stage-2/2-13-job-queue-idempotency/) 讲过的随机抖动就是为了错开它们：
+
+```text title="在 examples 目录运行"
+go run ./jitter
+```
+
+```text title="运行输出"
+固定等 100 毫秒
+  100 毫秒起  █████
+随机等 0 到 100 毫秒
+   10 毫秒起  █
+   50 毫秒起  █
+   70 毫秒起  ██
+   80 毫秒起  █
+最多等 1 分钟，取消后马上返回：true
+```
+
+练习把「等多久」和「怎么等」分开：`Runner` 算出时长，交给可以替换的 `Wait`。所以不用改核心代码就能加上随机：
+
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/jitter/main.go" region="jitter" title="examples/jitter：可以直接填进 Runner.Wait"
+```
+
+`rand.N(delay)` 返回 0 到 `delay` 之间的随机时长。这也是练习默认不加随机的原因：核心部分每次结果相同，测试才能断言「第二次等 14 毫秒」，随机留给外面。工作台的服务也没加，它只有两个执行名额，一次最多两个任务一起重试。
+
+### 有些失败再试也没用
+
+重试是在赌「下次会不同」。下游超时、连接断开、收到 `503`，赌一把有道理。金额写成了负数、没有权限、工单类型不存在，再试一百次也一样，只会让用户多等一会儿才看到错误，还白占下游的配额。
+
+| 失败 | 例子 | 处理 |
+| --- | --- | --- |
+| 暂时的 | 超时、连接被重置、`429`、`502`、`503` | 退避后重试 |
+| 永久的 | 参数错误 `400`、没有权限 `403`、工单类型不存在 `404` | 直接进死信，写明原因 |
+| 说不清的 | 发出请求后连接断了，不知道对方做没做 | 按暂时的重试，前提是下游能去重（见 [12.16](/stage-12/12-16-task-queue/)） |
+
+判断只能由回调来做，它最清楚下游返回了什么。练习给了一个约定的错误值 `ErrPermanent`，回调用 `%w` 把它包进自己的错误里：
+
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/classify/main.go" region="classify" title="examples/classify：按状态码区分"
+```
+
+```text title="在 examples 目录运行"
+go run ./classify
+```
+
+```text title="运行输出"
+201 Created              成功
+400 Bad Request          直接进死信
+403 Forbidden            直接进死信
+408 Request Timeout      重试
+429 Too Many Requests    重试
+503 Service Unavailable  重试
+```
+
+worker 用 `errors.Is(err, ErrPermanent)` 认出来（[10.3](/stage-10/10-3-error-handling/) 讲过这套写法），不管外面包了几层。拿不准的错误按可重试处理：多试两次的代价通常比漏掉一次恢复小，反正有次数上限兜底。
+
+死信（dead letter）就是自动处理到此为止、等人来看的任务。它必须保留每次尝试的状态和原因，值班的人才知道该修下游还是该改参数。人工重试时保留 `runId`、`jobId`、`traceId`，换一个新的 `executionId`，尝试号从 1 开始：这是人作出的新决定，应该有完整的次数，旧的那一轮原样留着。
+
+工作台的 `finishFailure` 没有区分这两类，所有失败都会试满三次。它的示例 worker 只会超时和「模拟工单服务暂时不可用」，都是暂时的，参数又在审批和接单时检查过。接上真实的工单接口后，这里就要加上判断。
+
+### 停机、崩溃和 panic，各由谁收尾
+
+前面说的失败，worker 都还在，能自己记录结果。还有三种情况是它做到一半被打断：
+
+<Figure
+  name="stage-12/12-17-worker-recovery/interruptions"
+  caption="图 3　三种中断的收尾方式"
+  alt="一张对照表，三列是正在执行时的三种中断。回调 panic：进程还在，当场 recover，这次尝试记成 failed，算进失败次数，退避后再试。正常停机：收到 SIGTERM，退出前归还任务，这次尝试记成 cancelled，不算失败次数，任务回到队列，重启后马上做。进程崩溃：断电或 kill -9，下次启动时扫描记录，这次尝试记成 failed，算进失败次数，退避后再试。结论是崩溃和 panic 都算失败，反复让进程崩溃的任务最多三次就进死信；停机与任务无关，不扣它的次数。"
+/>
+
+**panic。** 一个 goroutine 里的 panic 没人接住，整个进程都会退出，同时在做的其他工单、HTTP 接口全部跟着消失。Node 里未处理的 Promise 拒绝也会让进程退出，但 `await` 外面包一层 `try/catch` 就能接住；Go 的 `recover` 只对自己所在的 goroutine 有效，必须写在执行回调的那个 goroutine 里，并且由 `defer` 调用。工作台的写法：
+
+```go file="../../../../projects/stage12/task-runner/worker.go" lines="31-40" title="projects/stage12/task-runner/worker.go：接住 panic"
+```
+
+`outcome` 是命名返回值，`defer` 里给它赋值，函数就会带着这个结果返回。日志里留下调用栈，给用户看的消息里不放，避免带出内部细节。
+
+**正常停机。** 发布新版本时，系统先发 `SIGTERM`，等一会儿还不退出才强制结束。收到信号后先停止领取，剩下的有两种做法：
+
+- 等在跑的做完，到了期限再取消。10.8 的 `Shutdown` 就是这样，适合任务只在内存里、丢了就没了的情况。
+- 马上取消，把任务放回队列。适合任务已经存盘、随时能重做的情况，发布更快。
+
+工作台用第二种。被打断的尝试保留在历史里，任务回到队列，并记下「这次不算失败」：
+
+```go file="../../../../projects/stage12/task-runner/store.go" lines="317-334" title="projects/stage12/task-runner/store.go：停机时归还任务"
+```
+
+不这样区分会怎样？一天发布三次，每次都打断同一个慢任务，它一次真正的失败都没有，却因为用完三次机会进了死信。
+
+**崩溃。** 断电、内存不足被系统杀掉、`kill -9`，都没有机会执行任何代码。能依靠的只有磁盘上的记录：下次启动时，凡是还写着「正在执行、持有租约」的任务，都是上次没做完的。这个服务只有一个进程，自己刚启动，别人不可能还拿着租约，所以不用等到期，直接收回：
+
+```go file="../../../../projects/stage12/task-runner/store.go" lines="373-393" title="projects/stage12/task-runner/store.go：启动时收回中断的尝试"
+```
+
+多个进程共用一个队列时不能这样做，别的进程可能正在执行，只能等租约到期。
+
+崩溃要算一次失败，因为分不清是机器的问题还是任务的问题。有一种任务叫**毒消息**：它的内容会让进程崩溃，比如触发了内存暴涨。如果崩溃不计数，重启后又领到它，又崩溃，服务就再也起不来了。计了数，三次之后它进死信，别的任务才能继续。
+
+用工作台真实的 Go 服务验证一遍。脚本把服务编译到临时目录，提交一个 12 秒的慢任务，然后先正常停机一次，再强制杀掉三次：
+
+```js file="../../../../lessons/stage-12/12-17-worker-recovery/examples/restart/run.mjs" region="drill" title="examples/restart/run.mjs：停机一次，崩溃三次"
+```
+
+```text title="在 examples 目录运行（macOS 或 Linux）"
+node restart/run.mjs
+```
+
+```text title="运行输出"
+领到任务，正在执行
+  任务 running；尝试 1 running
+正常停机后重启
+  任务 running；尝试 1 cancelled，2 running
+第 1 次崩溃后重启
+  任务 running；尝试 1 cancelled，2 failed，3 running
+第 2 次崩溃后重启
+  任务 running；尝试 1 cancelled，2 failed，3 failed，4 running
+第 3 次崩溃后重启
+  任务 dead_letter；尝试 1 cancelled，2 failed，3 failed，4 failed
+```
+
+停机的那次记成 `cancelled`，没有占用机会，所以一共有四次尝试、三次失败。
 
 ### 在工作台看到同一策略
 
-本课 Go 包独立运行，任务和尝试记录只放在内存里。实战工作台由 Rust Edge 转发请求，Node BFF 等待计划获批后才给 Go 创建任务。Go 的任务服务在 `projects/stage12/task-runner/`。它按租约确认尝试仍有效，再将成功状态和本机示例工单一并保存。单次超时只说明 worker 没能及时拿到结果。如果将来调用外部工单系统，还要用稳定的业务键防止一次调用已写入、回复丢失后又补写一张工单，回顾 [12.16](/stage-12/12-16-task-queue/) 的幂等处理。
+本课的 Go 包独立运行，记录只放在内存里，不处理停机和崩溃。工作台的服务在 `projects/stage12/task-runner/`，按租约确认尝试仍有效，再将成功状态和本机示例工单一并保存。
 
-`worker.go` 的 `executeAttempt` 为每次尝试派生 context，等待 worker 返回才交还名额。工作台的「首次超时」会在首轮第一次尝试触发真正的 context 超时，然后经退避继续。选「持续失败」会在三次失败后进入死信，人工重试模拟下游已经恢复。选「慢任务」则可以在执行中点「取消」。这些场景通过 Go 服务执行，工单目标是本机演示数据。
+从仓库根目录运行 `node projects/stage12/dev.mjs`，在「任务中心」除了正常完成，还能选三种场景：「首次超时」会在首轮第一次尝试触发真正的 context 超时，然后经退避继续；「持续失败」会在三次失败后进入死信，人工重试模拟下游已经恢复；「慢任务」可以在执行中点「取消」。这些场景通过 Go 服务执行，工单目标是本机演示数据。
+
+单次超时只说明 worker 没能及时拿到结果，不说明下游没有做。如果将来调用外部工单系统，还要用稳定的业务键防止重复创建，回顾 [12.16](/stage-12/12-16-task-queue/) 比较过的几种办法。
 
 ## 动手写
 
-从仓库根目录开始练习。起始代码可以运行，预期 **0/8 条**。只改 `workspace/12.17/worker.go`。骨架给了执行标识、尝试结果和回调类型。练习用的 `Limit`、`AttemptTimeout`、`MaxAttempts`、`BaseDelay` 和 `MaxDelay` 都是正值。并发的 `Work` 回调需要能在多个 goroutine 安全运行。`Wait` 是可选的退避函数，判题可用它观察等待时长。等待结束返回 `nil`，收到父 context 的取消信号就返回它的错误。默认实现使用真实计时器。
+从仓库根目录开始练习。起始代码可以运行，预期 **0/11 条**。练习代码在 `workspace/12.17/worker.go`。骨架给了执行标识、尝试结果、回调类型和错误值 `ErrPermanent`。练习用的 `Limit`、`AttemptTimeout`、`MaxAttempts`、`BaseDelay` 和 `MaxDelay` 都是正值。并发的 `Work` 回调需要能在多个 goroutine 安全运行。`Wait` 是可选的退避函数，判题可用它观察等待时长。等待结束返回 `nil`，收到父 context 的取消信号就返回它的错误。默认实现使用真实计时器。
+
+目录里的 `worker_test.go` 是你自己的测试，可以随便改。判题用的是另一份，不看它。
 
 <Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.17" />
 
@@ -90,62 +279,81 @@ worker 是执行任务的代码。一个任务（job）可以有多轮执行（e
 
 在 `import` 里加入 `"sync"`，将 `Run` 改为并行处理。每个 goroutine 负责结果数组的一项，最后统一等待。
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step1/worker.go" region="run"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step1/worker.go" region="run" title="替换 Run"
 ```
 
-替换 `runAttempt`。取得名额后回查父 context，已取消就用空的 `Attempt` 让骨架知道尝试从未开始。`defer` 交还名额贯穿所有返回路径。用子 context 调回调，按父取消、子超时、下游错误、成功的顺序确定结果。
+替换 `runAttempt`。取得名额后回查父 context，已取消就用空的 `Attempt` 让骨架知道尝试从未开始。`defer` 交还名额贯穿所有返回路径。用子 context 直接调回调，等它返回，再按父取消、子超时、下游错误、成功的顺序确定结果。
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step1/worker.go" region="attempt"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step1/worker.go" region="attempt" title="替换 runAttempt"
 ```
 
 <Command title="检查并发、取消和超时" command="node packages/lesson-cli/bin/lesson.mjs test 12.17" />
 
-应通过 **3/8 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.17 --mine`，第一幕显示一次 `timed_out`，第二幕显示一次 `cancelled`。下一步给首次超时的执行第二次机会。
+应通过 **4/11 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.17 --mine`，第一幕显示一次 `timed_out`，第二幕显示一次 `cancelled`。
+
+「等回调返回才归还名额」现在就写成测试，以后改代码时能守住它。在 `worker_test.go` 的 `import` 里加上 `"sync/atomic"`，文件末尾加入：
+
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step1/worker_test.go" region="test-slot" title="在 worker_test.go 末尾加入"
+```
+
+```text title="在仓库根目录运行"
+cd workspace/12.17
+go test -race ./...
+```
+
+两个测试都应通过。下一步给首次超时的执行第二次机会。
 
 ### 第 2 步：让失败按计划重试
 
-替换 `runExecution`。将尝试逐条加入 `Attempts`。成功或取消立即结束。前一次失败或超时还有机会时，先用父 context 等待，再开始下一次尝试。用尽次数则直接进入 `dead_letter`，最后一次失败后无需再等。
+替换 `runExecution`。将尝试逐条加入 `Attempts`。成功或取消立即结束。前一次失败或超时还有机会时，先用父 context 等待，再开始下一次尝试。用尽次数，或者错误里带着 `ErrPermanent`，就直接进入 `dead_letter`，不用再等。
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step2/worker.go" region="execution"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step2/worker.go" region="execution" title="替换 runExecution"
 ```
 
-在 `runAttempt` 后、`RetryDeadLetter` 前加入两个帮助函数。翻倍之前比较上限的一半，避免先相乘再截断时可能产生的整数溢出。计时器可以与取消信号同时等待。
+回调可能 panic。在 `import` 里加入 `"fmt"` 和 `"runtime/debug"`，在 `runAttempt` 后加入 `callWork`。`err` 是命名返回值，`defer` 里给它赋值才能带出去。
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step2/worker.go" region="delay"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step2/worker.go" region="call" title="加入 callWork"
+```
+
+再把 `runAttempt` 里调用回调的那一行改成 `err := callWork(attemptCtx, execution, number, work)`。`callWork` 就在当前 goroutine 里运行，panic 之后 `defer` 照样会归还名额。
+
+接着加入两个帮助函数，放在 `RetryDeadLetter` 前面。翻倍之前比较上限的一半，避免先相乘再截断时可能产生的整数溢出。计时器可以与取消信号同时等待。
+
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step2/worker.go" region="delay" title="加入 nextDelay 和 waitForRetry"
 ```
 
 <Command title="检查退避和死信" command="node packages/lesson-cli/bin/lesson.mjs test 12.17" />
 
-应通过 **6/8 条**。`--mine` 的第一幕出现 `["timed_out","succeeded"]`，持续失败的第三幕停在 `dead_letter`。
+应通过 **9/11 条**。`--mine` 的第一幕出现 `["timed_out","succeeded"]`，持续失败的第三幕停在 `dead_letter`。
 
 ### 第 3 步：打开新执行并记录可定位的日志
 
 替换 `RetryDeadLetter`。调用方提供新的执行 ID。只接受有新 ID 的死信记录，按值复制旧的执行标识，再换执行 ID。
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="manual"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="manual" title="替换 RetryDeadLetter"
 ```
 
 在文件末尾加入 `log`。使用骨架的 `slog.Logger` 按字段输出。运行中的尝试还没有失败原因，其他有错误的记录添加 `reason`。
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="logs"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="logs" title="在文件末尾加入 log"
 ```
 
-替换 `runAttempt`，并在后面加入 `attemptResult`。回调前记 `running`，回调后记录已算出的状态和原因。
+替换 `runAttempt`，并在后面加入 `attemptResult`，判断结果的那段搬到这里。回调前记 `running`，回调后记录已算出的状态和原因。
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="attempt"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="attempt" title="替换 runAttempt"
 ```
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="attempt-result"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="attempt-result" title="加入 attemptResult"
 ```
 
 最后替换 `runExecution`，记录 `retry_wait` 和 `dead_letter` 两次状态变化的位置。运行时日志和返回的尝试历史可以用相同的执行 ID 和尝试号交叉查看。
 
-```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="execution"
+```go file="../../../../lessons/stage-12/12-17-worker-recovery/examples/steps/step3/worker.go" region="execution" title="替换 runExecution"
 ```
 
 <Command title="检查人工重试和日志" command="node packages/lesson-cli/bin/lesson.mjs test 12.17" />
 
-应通过 **8/8 条**。`--mine` 的第三幕中 `ex-hotel-retry` 从第一次尝试获得成功，`ex-hotel` 仍是死信。第四幕显示可按字段筛选的 JSON 日志。
+应通过 **11/11 条**。`--mine` 的第三幕中 `ex-hotel-retry` 从第一次尝试获得成功，`ex-hotel` 仍是死信。第四幕显示可按字段筛选的 JSON 日志。
 
 ## 常见错误
 
@@ -164,6 +372,18 @@ worker 是执行任务的代码。一个任务（job）可以有多轮执行（e
 ### 退避中的工单挡住了另一张工单
 
 把归还名额的 `defer` 放在整轮执行函数里，退避期间就仍占着名额。把归还动作放在单次尝试函数。判题只给一个名额，再故意让首次失败的执行停在退避里，另一项应能运行。
+
+### 超时后马上归还名额，下游同时收到更多请求
+
+把回调放进另一个 goroutine，超时就先返回，回调还在后台占着连接。名额要等回调真的返回再归还。判题只给一个名额，让回调在超时后再忙 100 毫秒，同时运行的回调不能超过一个。
+
+### 一张工单让回调 panic，整个 worker 进程都退出了
+
+`recover` 写在 `Run` 或 `main` 里接不住别的 goroutine。写在执行回调的那个函数里，用 `defer` 调用。判题让一项每次都 panic，另一项要照常成功。
+
+### 参数填错的工单重试了三次才告诉人
+
+不管什么错误都重试，用户要等完全部退避才看到「缺少说明」。用 `errors.Is` 认出 `ErrPermanent`，直接进死信。判题分别在第一次和第二次尝试返回它，之后不能再有等待和调用。
 
 ### 次数耗尽后，旧执行被人工重试覆盖
 
@@ -219,16 +439,45 @@ worker 是执行任务的代码。一个任务（job）可以有多轮执行（e
   explanation="executionId 区分同一任务的不同执行轮次。jobId、traceId 和 runId 在人工重试时依然沿用。"
 />
 
+<Quiz
+  type="single"
+  question="名额为 1，单次时限 2 秒。回调调用的库不支持取消，实际要 10 秒才返回。第 2 秒超时后，下一次尝试什么时候能开始？"
+  options={['第 2 秒，超时已经确定，名额立刻让出', '第 2 秒后再加一次退避的时间', '第 10 秒之后，回调返回才归还名额', '马上开始，超时的尝试不占名额']}
+  answer={3}
+  explanation="第 2 秒只是知道了结果，请求还在下游那里。这时让别人进来，下游实际收到两个并发请求。想早点腾出名额，要换支持取消的调用方式。"
+/>
+
+<Quiz
+  type="single"
+  question="服务一天内正常发布了四次，每次都打断同一个慢任务。之后任务第一次真正失败。每轮最多失败三次，它现在处于什么状态？"
+  options={['已经是死信，前面四次打断用完了次数', '等待重试，停机打断的不算失败', '已取消，停机时任务就结束了', '等人工处理，系统无法判断该不该重试']}
+  answer={2}
+  explanation="停机是运维造成的，尝试记成 cancelled 并保留在历史里，但不扣次数。崩溃则要算失败，因为分不清是不是任务自己让进程崩溃的。"
+/>
+
 ## 练习
 
 保留 `worker.go` 里的公开类型、字段和函数签名。判题用自己的回调模拟工单服务，并带着 `-race` 运行，几个 goroutine 不加保护地写同一份数据会被查出来。Linux 和 Windows 上要先装 C 编译器才能做这项检测，没有时其他检查照常进行。所有命令在仓库根目录执行。
 
+第 1 步完成后应满足：
+
 - 并行处理多项执行，尝试中的数量不超过并发名额
 - 取消会通知正在执行的尝试，并阻止排队任务开始
 - 每次尝试有独立期限，超时记录为 timed_out
+- 回调不理会取消时，名额等它返回后才归还
+
+第 2 步增加：
+
 - 失败或超时后在同一轮内重试，退避逐次加倍且不超过上限
 - 退避期间让出并发名额，取消后不再尝试
 - 用完尝试次数后进入死信，并保留每次失败
+- 标明不可重试的错误直接进入死信，不再等待
+- 回调 panic 只算这一次尝试失败，其他执行不受影响
+
+panic 的原文可以留在 `Attempt.Err` 里，也可以像工作台那样写进日志，`Err` 只放一句固定说明。
+
+第 3 步增加：
+
 - 人工重试只接受死信，创建新执行并保留旧历史
 - 结构化日志记录尝试、退避和死信，并带上关联标识与失败原因
 
@@ -236,16 +485,24 @@ worker 是执行任务的代码。一个任务（job）可以有多轮执行（e
 <Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.17" />
 <Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.17 --mine" />
 
-选做。给 `Wait` 传入一个能通知调用方进入退避的函数。收到通知时取消父 context，再观察结果里只有一次失败的尝试，整轮最终是 `cancelled`。
+两个选做，不判题：
+
+1. 把 `examples/jitter` 里的 `waitWithJitter` 填进 `Runner.Wait`，让 20 项执行同时失败，打印每次重试的时刻，对比有没有随机时的分布。
+2. 给 `Wait` 传入一个能通知调用方进入退避的函数。收到通知时取消父 context，再观察结果里只有一次失败的尝试，整轮最终是 `cancelled`。
 
 ## 小结
 
-并发名额从单次尝试开始占用，到尝试返回就归还。父 context 控制整轮取消，子 context 控制一次尝试的期限。失败在有预算时退避重试，用尽次数进入死信。人工重试用新执行标识保留旧历史，日志用结构化字段关联每次尝试。
+- 名额跟着一次尝试走，回调返回才归还。超时只是知道了结果，请求可能还在下游。
+- 父 context 管整轮，子 context 管一次尝试。先看父级，再看期限，最后看回调的返回值。
+- 暂时的失败退避后重试，永久的失败直接进死信。退避时让出名额，能被取消，多个任务一起失败时加随机错开。
+- 人工重试换新的 `executionId`，旧的一轮原样保留。
+- panic 当场接住，停机主动归还且不扣次数，崩溃靠重启时扫描记录并计一次失败，毒消息因此会停下来。
 
 ## 延伸阅读
 
 <ReadingList links={[
   { title: '10.8 实战：任务执行器', href: '/stage-10/10-8-task-runner/' },
+  { title: '2.13 任务队列与幂等', href: '/stage-2/2-13-job-queue-idempotency/' },
   { title: 'Go 文档：Context 与 WithTimeout', href: 'https://pkg.go.dev/context#WithTimeout' },
   { title: 'Go 文档：可等待的计时器', href: 'https://pkg.go.dev/time#NewTimer' },
   { title: 'Go 文档：JSON 结构化日志', href: 'https://pkg.go.dev/log/slog#NewJSONHandler' },

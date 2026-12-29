@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -176,7 +176,7 @@ func writeSnapshot(path string, state storedJobs) error {
 	}
 	// 重命名已提交。同步目录失败时保留同一份内存与磁盘状态。
 	if err := dir.Sync(); err != nil {
-		log.Printf("任务库已写入，目录同步失败: %v", err)
+		slog.Warn("任务库已写入，目录同步失败", "reason", err.Error())
 	}
 	return nil
 }

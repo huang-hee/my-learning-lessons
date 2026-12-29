@@ -30,7 +30,7 @@ async function readJob(response) {
 async function dispatch() {
   const response = await fetch(new URL('/v1/jobs', origin), {
     method: 'POST',
-    headers: { ...headers, 'Idempotency-Key': plan.runId },
+    headers,
     body: JSON.stringify(plan),
   });
   return readJob(response);
@@ -52,7 +52,7 @@ const { job } = await readJob(await fetch(detailUrl, { headers }));
 const approvedPrefix = [
   { seq: 1, status: 'planning', message: '正在生成工单计划' },
   { seq: 2, status: 'waiting_approval', message: '等待人工审批' },
-  { seq: 3, status: 'waiting_approval', message: '审批已通过，等待授权确认' },
+  { seq: 3, status: 'planning', message: '工单计划已批准，等待授权确认' },
 ];
 const history = [
   ...approvedPrefix,

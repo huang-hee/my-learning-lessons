@@ -12,7 +12,10 @@ const createBody = `{"workspaceId":"workspace-1","runId":"run-1","traceId":"0123
 
 func TestJobHTTPGuardsAndStatusCodes(t *testing.T) {
 	handler := newHandler(newTestStore(t), "internal-test")
-	write := edgeContext{"request-1", testOwner.TenantID, testOwner.SubjectID, []string{"runs:read", "runs:write"}}
+	write := edgeContext{
+		RequestID: "request-1", TenantID: testOwner.TenantID, SubjectID: testOwner.SubjectID,
+		Scopes: []string{"runs:read", "runs:write"},
+	}
 	read := write
 	read.Scopes = []string{"runs:read"}
 	otherTenant := read
@@ -104,7 +107,10 @@ func TestJobHTTPGuardsAndStatusCodes(t *testing.T) {
 
 func TestJobHTTPPreservesApprovedUnicode(t *testing.T) {
 	owner := scope{strings.Repeat("租", 128), strings.Repeat("人", 128), testOwner.WorkspaceID}
-	identity := edgeContext{"request-1", owner.TenantID, owner.SubjectID, []string{"runs:read", "runs:write"}}
+	identity := edgeContext{
+		RequestID: "request-1", TenantID: owner.TenantID, SubjectID: owner.SubjectID,
+		Scopes: []string{"runs:read", "runs:write"},
+	}
 	encoded, err := json.Marshal(identity)
 	if err != nil {
 		t.Fatal(err)

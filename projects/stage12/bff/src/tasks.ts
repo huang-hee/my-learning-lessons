@@ -10,6 +10,7 @@ import { AgentError, type AgentClient } from './agent.ts';
 import { BffError, notFound } from './errors.ts';
 import { hasFields, isId } from './request.ts';
 import { conflict, matchesPlan, serializePlan, taskUnavailable } from './task-protocol.ts';
+import { createTaskLog } from './task-log.ts';
 import type { RunnerApi, RunnerJob } from './task-runner.ts';
 import type { TaskRecord, TaskStore } from './task-store.ts';
 
@@ -195,6 +196,7 @@ function agentPending(record: TaskRecord): boolean {
 
 export function createTasks(store: TaskStore, agent: AgentClient, runner: RunnerApi | undefined) {
   const locks = new Map<string, Promise<void>>();
+  const log = createTaskLog();
   let timer: ReturnType<typeof setInterval> | undefined;
   let closing = false;
   let cursor = 0;
@@ -306,9 +308,11 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
         }
         store.save(record);
       }
+      if (error instanceof AgentError || error instanceof BffError) log.failed(record, error);
       throw error;
     }
     if (record.misses > 0) {
+      log.recovered(record);
       record.misses = 0;
       record.nextCheckAt = 0;
       store.save(record);
@@ -359,6 +363,7 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
       }
       acceptJob(record, created);
       store.save(record);
+      log.dispatched(record);
     }
 
     const { command } = record;
@@ -417,12 +422,14 @@ export function createTasks(store: TaskStore, agent: AgentClient, runner: Runner
       const id = pending[cursor];
       cursor = (cursor + 1) % pending.length;
       if (!id || locks.has(id)) continue;
+      let current: TaskRecord | undefined;
       void locked(id, async (record) => {
+        current = record;
         if (record.nextCheckAt <= Date.now()) await reconcile(record, runner);
       }).catch((error: unknown) => {
-        // 网络失败与幂等冲突留待下一轮回读。意外错误保留本地诊断。
+        // 网络失败与幂等冲突留待下一轮回读，日志在 reconcile 里记过。
         if (!(error instanceof AgentError) && !(error instanceof BffError)) {
-          console.error('工单任务续办失败', { id, error });
+          log.crashed(id, current, error);
         }
       });
     }

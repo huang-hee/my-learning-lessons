@@ -12,9 +12,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"mll.local/lessonkit"
 )
 
-const gradeGuard = 1200 * time.Millisecond
+// gradeGuard 是正常情况下几毫秒就会发生的事，最多等多久。
+const gradeGuard = 3 * time.Second
 
 var gradeUnavailable = errors.New("工单服务不可用")
 
@@ -31,7 +34,7 @@ func gradeRunner() Runner {
 
 func gradeFail(t *testing.T, reason string, expected any, actual any) {
 	t.Helper()
-	t.Fatalf("%s\n期望：%v\n实际：%v", reason, expected, actual)
+	lessonkit.Fail(t, reason, fmt.Sprint(expected), fmt.Sprint(actual))
 }
 
 func gradeReceive[T any](t *testing.T, ch <-chan T, reason string) T {
@@ -149,12 +152,17 @@ func TestCancellation(t *testing.T) {
 		gradeFail(t, "从未开始的任务被记成一次尝试", "仅一条尝试", recorded)
 	}
 
-	preCancelled := gradeReceive(t, gradeStart(r, ctx, jobs, func(_ context.Context, _ Execution, _ int) error {
+	// 名额空着时，select 会在「拿到名额」和「已取消」里随机选一个，项数多才能稳定看出有没有再查一次取消
+	more := make([]Execution, 20)
+	for i := range more {
+		more[i] = gradeExecution(fmt.Sprintf("pre-cancelled-%d", i))
+	}
+	preCancelled := gradeReceive(t, gradeStart(r, ctx, more, func(_ context.Context, _ Execution, _ int) error {
 		calls.Add(1)
 		return nil
 	}), "已取消的任务仍在等待")
-	if calls.Load() != 1 || len(preCancelled) != len(jobs) {
-		gradeFail(t, "收到已取消的 context 时仍开始执行，或漏掉结果", "仍为 1 次调用，另返回 3 项取消结果", fmt.Sprintf("调用 %d 次，返回 %d 项", calls.Load(), len(preCancelled)))
+	if calls.Load() != 1 || len(preCancelled) != len(more) {
+		gradeFail(t, "收到已取消的 context 时仍开始执行，或漏掉结果", fmt.Sprintf("仍为 1 次调用，另返回 %d 项取消结果", len(more)), fmt.Sprintf("调用 %d 次，返回 %d 项", calls.Load(), len(preCancelled)))
 	}
 }
 
@@ -295,6 +303,104 @@ func TestCancelableBackoff(t *testing.T) {
 	gradeReceive(t, otherStarted, "退避中的执行仍占用唯一并发名额")
 	cancelWait()
 	gradeReceive(t, done, "取消退避后没有返回")
+
+	// 没有传 Wait 时用练习自己的计时器，同样要能被取消叫醒。
+	ctx, cancelDefault := context.WithCancel(context.Background())
+	defer cancelDefault()
+	r.Wait = nil
+	r.BaseDelay, r.MaxDelay = time.Minute, time.Minute
+	failed := make(chan struct{}, r.MaxAttempts)
+	done = gradeStart(r, ctx, []Execution{failing}, func(_ context.Context, _ Execution, _ int) error {
+		failed <- struct{}{}
+		return gradeUnavailable
+	})
+	gradeReceive(t, failed, "首个尝试没有开始")
+	cancelDefault()
+	gradeReceive(t, done, "没有传 Wait 时，取消没有叫醒默认的等待")
+}
+
+// 回调不理会取消，超时之后还要忙一阵子。它返回之前，名额不能给别的执行。
+func TestSlotHeldUntilReturn(t *testing.T) {
+	r := gradeRunner()
+	r.Limit = 1
+	r.AttemptTimeout = 10 * time.Millisecond
+	jobs := []Execution{gradeExecution("a"), gradeExecution("b"), gradeExecution("c")}
+	var active, peak atomic.Int32
+	done := gradeStart(r, context.Background(), jobs, func(_ context.Context, _ Execution, _ int) error {
+		current := active.Add(1)
+		for previous := peak.Load(); current > previous && !peak.CompareAndSwap(previous, current); previous = peak.Load() {
+		}
+		time.Sleep(100 * time.Millisecond)
+		active.Add(-1)
+		return nil
+	})
+	results := gradeReceive(t, done, "回调返回后执行没有结束")
+	if left := active.Load(); left != 0 {
+		gradeFail(t, "Run 已经返回，还有回调留在后台运行", "0 个", fmt.Sprintf("%d 个", left))
+	}
+	if peak.Load() != 1 {
+		gradeFail(t, "名额只有 1 个，超时后回调还没返回，另一项就开始了", "同时运行 1 个回调", fmt.Sprintf("同时运行 %d 个", peak.Load()))
+	}
+	for i, result := range results {
+		if len(result.Attempts) != 1 || result.Attempts[0].Status != TimedOut {
+			gradeFail(t, "回调超时后才返回 nil，这次尝试没有算超时", TimedOut, fmt.Sprintf("第 %d 项 %+v", i+1, result))
+		}
+	}
+}
+
+func TestPanic(t *testing.T) {
+	r := gradeRunner()
+	r.Limit = 1
+	r.MaxAttempts = 2
+	r.Wait = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	broken, healthy := gradeExecution("broken"), gradeExecution("healthy")
+	done := gradeStart(r, context.Background(), []Execution{broken, healthy}, func(_ context.Context, job Execution, _ int) error {
+		if job == broken {
+			panic("金额字段是空的")
+		}
+		return nil
+	})
+	results := gradeReceive(t, done, "回调 panic 之后执行没有结束，名额可能没有归还")
+	if len(results) != 2 || results[1].Status != Succeeded {
+		gradeFail(t, "一项执行 panic，另一项受到了影响", Succeeded, results)
+	}
+	if results[0].Status != DeadLetter || !reflect.DeepEqual(gradeStatuses(results[0]), []string{Failed, Failed}) {
+		gradeFail(t, "回调 panic 没有算作这一次尝试失败", "两次 failed，之后 dead_letter", fmt.Sprintf("%s %v", results[0].Status, gradeStatuses(results[0])))
+	}
+	for _, attempt := range results[0].Attempts {
+		// 原文可以留在 Err 里，也可以只写日志，Err 换成一句固定说明
+		if attempt.Err == nil {
+			gradeFail(t, "尝试记为 failed，却没有写明原因", "Err 不为空：带 panic 的原文，或者一句固定说明", attempt.Err)
+		}
+	}
+}
+
+func TestPermanent(t *testing.T) {
+	r := gradeRunner()
+	r.MaxAttempts = 5
+	var waits atomic.Int32
+	r.Wait = func(ctx context.Context, _ time.Duration) error {
+		waits.Add(1)
+		return ctx.Err()
+	}
+	rejected := fmt.Errorf("缺少说明：%w", ErrPermanent)
+	for _, failAt := range []int{1, 2} {
+		waits.Store(0)
+		done := gradeStart(r, context.Background(), []Execution{gradeExecution("rejected")}, func(_ context.Context, _ Execution, n int) error {
+			if n < failAt {
+				return gradeUnavailable
+			}
+			return rejected
+		})
+		results := gradeReceive(t, done, "遇到不可重试的错误后执行没有结束")
+		if len(results) != 1 || results[0].Status != DeadLetter || len(results[0].Attempts) != failAt || int(waits.Load()) != failAt-1 {
+			gradeFail(t, fmt.Sprintf("第 %d 次尝试返回了 ErrPermanent，仍在继续重试或状态有误", failAt),
+				fmt.Sprintf("%d 次尝试、%d 次等待，状态 %s", failAt, failAt-1, DeadLetter), fmt.Sprintf("等待 %d 次，%+v", waits.Load(), results))
+		}
+		if last := results[0].Attempts[failAt-1]; last.Status != Failed || !errors.Is(last.Err, ErrPermanent) {
+			gradeFail(t, "不可重试的那次尝试没有保留原因", "failed，errors.Is 能认出 ErrPermanent", last)
+		}
+	}
 }
 
 func TestDeadLetter(t *testing.T) {
@@ -392,8 +498,9 @@ func TestLog(t *testing.T) {
 		if event["runId"] != job.RunID || event["jobId"] != job.JobID || event["executionId"] != job.ExecutionID || event["traceId"] != job.TraceID {
 			gradeFail(t, "日志无法按运行、工单任务、执行轮次和追踪标识关联", job, event)
 		}
-		if want[i] != "running" && event["reason"] != gradeUnavailable.Error() {
-			gradeFail(t, "失败有关的日志缺少原因", gradeUnavailable.Error(), event)
+		reason, _ := event["reason"].(string)
+		if want[i] != "running" && !strings.Contains(reason, gradeUnavailable.Error()) {
+			gradeFail(t, "失败有关的日志没有写明原因", "reason 里有「"+gradeUnavailable.Error()+"」", event)
 		}
 	}
 }

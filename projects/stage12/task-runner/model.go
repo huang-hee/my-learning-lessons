@@ -38,10 +38,10 @@ const (
 )
 
 type Work struct {
-	JobID, ExecutionID, LeaseID, RunID, Title, Description string
-	Scenario                                               Scenario
-	Attempt, Execution                                     int
-	LeaseUntil                                             time.Time
+	JobID, ExecutionID, LeaseID, RunID, TraceID, Title, Description string
+	Scenario                                                        Scenario
+	Attempt, Execution                                              int
+	LeaseUntil                                                      time.Time
 }
 
 type Outcome struct {

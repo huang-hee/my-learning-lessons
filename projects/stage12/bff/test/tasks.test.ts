@@ -16,8 +16,9 @@ import { AgentError, type AgentClient, type AgentRun } from '../src/agent.ts';
 import { createBffApp } from '../src/app.ts';
 import { BffError } from '../src/errors.ts';
 import type { RunnerApi, RunnerJob } from '../src/task-runner.ts';
+import { createTaskLog } from '../src/task-log.ts';
 import { createRunnerApi } from '../src/task-runner.ts';
-import { MAX_UNFINISHED_TASKS, TaskStore } from '../src/task-store.ts';
+import { MAX_UNFINISHED_TASKS, TaskStore, type TaskRecord } from '../src/task-store.ts';
 
 const identity: Stage12RequestContext = {
   requestId: 'request-first',
@@ -493,6 +494,16 @@ it('Go HTTP 客户端转发可信上下文，保留重试拒绝和取消结果',
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk as Buffer);
       const body: unknown = JSON.parse(Buffer.concat(chunks).toString());
+      if (request.url === '/v1/jobs') {
+        expect(request.headers['idempotency-key']).toBeUndefined();
+        expect(body).toMatchObject({
+          workspaceId: 'ws',
+          runId: 'run-ticket',
+          title: submitted.title,
+        });
+        response.writeHead(503).end();
+        return;
+      }
       if (request.url === '/v1/jobs/run-ticket/cancel-dispatch') {
         expect(body).toEqual({ workspaceId: 'ws' });
         response.writeHead(204).end();
@@ -530,6 +541,7 @@ it('Go HTTP 客户端转发可信上下文，保留重试拒绝和取消结果',
     retryable: false,
   });
   await expect(runner.cancelDispatch(ref)).resolves.toBeNull();
+  await expect(runner.create(ref, submitted)).rejects.toMatchObject({ status: 503 });
 });
 
 it('临时队列满时退避，审批已经确认，可在 Go 接单之前取消', async () => {
@@ -590,6 +602,122 @@ it.each([false, true])('派发结果未知时恢复取消，Go 已接单=%s', as
   expect(fakes.runner.create).toHaveBeenCalledTimes(1);
   expect(fakes.runner.cancel).not.toHaveBeenCalled();
   expect(fakes.runner.cancelDispatch).toHaveBeenCalledTimes(2);
+});
+
+it('派发一直失败时按间隔记日志，恢复后各记一行，都带着追踪 ID', async () => {
+  const written = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  cleanups.push(() => Promise.resolve(written.mockRestore()));
+  const fakes = fixture();
+  fakes.approvals.rejectDispatch = new BffError(503, 'upstream_unavailable', 'Go 暂时不可用', true);
+  const app = await start(fakes);
+  await app.create();
+  await waitStatus(app, 'waiting_approval');
+  await app.request(`${app.taskUrl}/decision`, { decision: 'approve' });
+  await vi.waitFor(() => expect(fakes.runner.create.mock.calls.length).toBeGreaterThan(2), 5000);
+  const lines = () => written.mock.calls.map(([line]) => JSON.parse(String(line)) as object);
+  expect(lines()).toHaveLength(1);
+  expect(lines()[0]).toMatchObject({
+    level: 'WARN',
+    runId: 'run-ticket',
+    traceId: '1'.repeat(32),
+    code: 'upstream_unavailable',
+    reason: 'Go 暂时不可用',
+  });
+
+  fakes.approvals.rejectDispatch = null;
+  await vi.waitFor(async () => expect((await app.current()).status).toBe('queued'), 5000);
+  await vi.waitFor(() => expect(lines()).toHaveLength(3));
+  for (const line of lines().slice(1)) {
+    expect(line).toMatchObject({ level: 'INFO', jobId: 'job-1', traceId: '1'.repeat(32) });
+  }
+  expect(JSON.stringify(lines())).not.toContain(submitted.title);
+});
+
+it('后台续办遇到意外错误时也按间隔写一行 JSON，带着追踪 ID 和调用栈', async () => {
+  const written = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  cleanups.push(() => Promise.resolve(written.mockRestore()));
+  const fakes = fixture();
+  const app = await start(fakes);
+  await app.create();
+  await waitStatus(app, 'waiting_approval');
+  fakes.runner.create.mockImplementation(() => {
+    throw new TypeError('读不到 jobId');
+  });
+  // 审批接口先碰到这个错误，返回 500。后台随后按原编号续办，每 0.2 秒碰到一次。
+  expect((await app.request(`${app.taskUrl}/decision`, { decision: 'approve' })).status).toBe(500);
+  const attempted = fakes.runner.create.mock.calls.length;
+  await vi.waitFor(
+    () => expect(fakes.runner.create.mock.calls.length).toBeGreaterThan(attempted + 2),
+    5000,
+  );
+  const [first, ...others] = written.mock.calls.filter(([text]) => text !== 'BFF 请求处理失败');
+  expect(others).toEqual([]);
+  expect(first).toHaveLength(1);
+  const line = JSON.parse(String(first?.[0])) as { stack: string };
+  expect(line).toMatchObject({
+    level: 'ERROR',
+    runId: 'run-ticket',
+    traceId: '1'.repeat(32),
+    reason: 'TypeError: 读不到 jobId',
+  });
+  expect(line.stack).toContain('tasks.test.ts');
+});
+
+it('不同的失败交替出现时，错误码或原因不同就各自按间隔记日志', () => {
+  vi.useFakeTimers();
+  const written = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  cleanups.push(() => {
+    written.mockRestore();
+    vi.useRealTimers();
+    return Promise.resolve();
+  });
+  const record: TaskRecord = {
+    id: 'run-ticket',
+    submission: { ...submitted, workspaceId: 'workspace-1' },
+    context: identity,
+    traceId: '1'.repeat(32),
+    task: null,
+    prefix: [],
+    events: [],
+    agentAfter: 0,
+    callId: null,
+    decision: null,
+    decisionRecorded: false,
+    authorized: false,
+    dispatchStarted: false,
+    command: null,
+    retries: [],
+    nextCheckAt: 0,
+    misses: 0,
+  };
+  const log = createTaskLog();
+  const failOnceEach = (target = record) => {
+    log.failed(target, new AgentError(502, 'upstream_unavailable', 'Agent 连接中断', true));
+    log.failed(target, new BffError(503, 'upstream_unavailable', 'Go 暂时不可用', true));
+    log.failed(target, new BffError(429, 'rate_limited', '待处理任务已达上限', true));
+  };
+  const failures = ['Agent 连接中断', 'Go 暂时不可用', '待处理任务已达上限'];
+  const reasons = () =>
+    written.mock.calls.splice(0).map(([line]) => {
+      const { reason } = JSON.parse(String(line)) as { reason?: string };
+      return reason;
+    });
+
+  for (let round = 0; round < 10; round += 1) failOnceEach();
+  expect(reasons()).toEqual(failures);
+  failOnceEach({ ...record, id: 'run-other' });
+  expect(reasons()).toEqual(failures);
+
+  vi.advanceTimersByTime(29_999);
+  failOnceEach();
+  expect(reasons()).toEqual([]);
+  vi.advanceTimersByTime(1);
+  failOnceEach();
+  expect(reasons()).toEqual(failures);
+
+  log.recovered(record);
+  failOnceEach();
+  expect(reasons()).toEqual([undefined, ...failures]);
 });
 
 it('派发响应丢失而 Go 已完成时，取消返回冲突并读回原工单', async () => {

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -17,10 +17,12 @@ import (
 )
 
 func main() {
+	slog.SetDefault(newLogger(os.Stderr))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := serve(ctx); err != nil {
-		log.Fatal(err)
+		slog.Error("任务服务退出", "reason", err.Error())
+		os.Exit(1)
 	}
 }
 

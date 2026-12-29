@@ -23,6 +23,44 @@
       "fails": ["同一身份范围内，同键换参数会返回冲突并保留原任务"]
     },
     {
+      "mistake": "队列满时，客户端重试也被拒绝",
+      "edits": [
+        {
+          "file": "queue.go",
+          "find": ["\tindex := submissionKey{Scope: scope, Key: key}", ""],
+          "replace": [
+            "\tif len(q.active) >= q.maxActive {",
+            "\t\treturn Job{}, ErrFull",
+            "\t}",
+            "\tindex := submissionKey{Scope: scope, Key: key}",
+            ""
+          ]
+        }
+      ],
+      "fails": ["未完成任务达到上限时拒绝新任务，已有提交仍可重放"]
+    },
+    {
+      "mistake": "任务刚领走，提交端马上又能塞进一条",
+      "edits": [
+        {
+          "file": "queue.go",
+          "find": ["\tif len(q.active) >= q.maxActive {", "\t\treturn Job{}, ErrFull", "\t}"],
+          "replace": [
+            "\tqueued := 0",
+            "\tfor _, job := range q.active {",
+            "\t\tif job.Status == Queued {",
+            "\t\t\tqueued++",
+            "\t\t}",
+            "\t}",
+            "\tif queued >= q.maxActive {",
+            "\t\treturn Job{}, ErrFull",
+            "\t}"
+          ]
+        }
+      ],
+      "fails": ["未完成任务达到上限时拒绝新任务，已有提交仍可重放"]
+    },
+    {
       "mistake": "到期后旧 worker 还能把任务改成成功",
       "edits": [
         {
@@ -77,6 +115,85 @@
         }
       ],
       "fails": ["只接受当前有效租约的成功结果，完成后释放容量"]
+    },
+    {
+      "shortcut": "到期的租约当作有效，任务一直等着旧 worker",
+      "edits": [
+        {
+          "file": "queue.go",
+          "find": [
+            "\t\t\tjob.Status = Queued",
+            "\t\t\tjob.LeaseUntil = time.Time{}",
+            "\t\t\tcontinue"
+          ],
+          "replace": ["\t\t\trunning++", "\t\t\tcontinue"]
+        }
+      ],
+      "fails": ["租约到期后按原来的次序重新领取同一任务，尝试号递增"]
+    },
+    {
+      "shortcut": "提交时查重和写入分两次加锁",
+      "edits": [
+        {
+          "file": "queue.go",
+          "find": "\tq.nextID++",
+          "replace": ["\tq.mu.Unlock()", "\tq.mu.Lock()", "\tq.nextID++"]
+        }
+      ],
+      "fails": [
+        "同一身份范围和参数的重复提交只创建一个任务",
+        "未完成任务达到上限时拒绝新任务，已有提交仍可重放"
+      ]
+    },
+    {
+      "shortcut": "先算出正在执行的数量，再加锁领取",
+      "edits": [
+        {
+          "file": "queue.go",
+          "find": ["\tif q.runningCount(now) >= q.maxRunning {", "\t\treturn Job{}, false", "\t}"],
+          "replace": [
+            "\tif q.runningCount(now) >= q.maxRunning {",
+            "\t\treturn Job{}, false",
+            "\t}",
+            "\tq.mu.Unlock()",
+            "\tq.mu.Lock()"
+          ]
+        }
+      ],
+      "fails": ["并发领取不会重复分配任务或超过正在执行的上限"]
+    },
+    {
+      "shortcut": "核对租约和移走任务分两次加锁",
+      "edits": [
+        {
+          "file": "queue.go",
+          "find": "\t\tjob.Status = Succeeded",
+          "replace": ["\t\tq.mu.Unlock()", "\t\tq.mu.Lock()", "\t\tjob.Status = Succeeded"]
+        }
+      ],
+      "fails": ["只接受当前有效租约的成功结果，完成后释放容量"]
+    },
+    {
+      "shortcut": "到期的任务排到队尾",
+      "edits": [
+        {
+          "file": "queue.go",
+          "find": "\trunning := 0",
+          "replace": [
+            "\tvar kept, late []*Job",
+            "\tfor _, job := range q.active {",
+            "\t\tif job.Status == Running && !now.Before(job.LeaseUntil) {",
+            "\t\t\tlate = append(late, job)",
+            "\t\t\tcontinue",
+            "\t\t}",
+            "\t\tkept = append(kept, job)",
+            "\t}",
+            "\tq.active = append(kept, late...)",
+            "\trunning := 0"
+          ]
+        }
+      ],
+      "fails": ["租约到期后按原来的次序重新领取同一任务，尝试号递增"]
     }
   ]
 }

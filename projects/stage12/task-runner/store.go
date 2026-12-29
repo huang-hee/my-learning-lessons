@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"maps"
 	"os"
 	"sync"
@@ -38,9 +38,10 @@ type store struct {
 	path string
 	lock *os.File
 	storedJobs
-	active map[string]context.CancelFunc
-	now    func() time.Time
-	closed bool
+	active  map[string]context.CancelFunc
+	now     func() time.Time
+	closed  bool
+	pending []logLine
 }
 
 func openStore(path string) (*store, error) {
@@ -89,10 +90,18 @@ func (s *store) commit(change func(*storedJobs) error) error {
 }
 
 func (s *store) save(key jobKey, next *record) error {
-	return s.commit(func(state *storedJobs) error {
+	written := 0
+	if previous := s.records[key]; previous != nil {
+		written = len(previous.Job.Events)
+	}
+	if err := s.commit(func(state *storedJobs) error {
 		state.records[key] = next
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	s.logEvents(next.Job.Events[written:])
+	return nil
 }
 
 func (s *store) get(owner scope, runID string) (job, error) {
@@ -108,7 +117,7 @@ func (s *store) get(owner scope, runID string) (job, error) {
 
 func (s *store) create(owner scope, runID string, request plan) (job, bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 
 	key := jobKey{owner, runID}
 	if s.dispatchClosed(key) {
@@ -147,12 +156,13 @@ func (s *store) create(owner scope, runID string, request plan) (job, bool, erro
 	}); err != nil {
 		return job{}, false, err
 	}
+	s.logEvents(next.Job.Events)
 	return next.Job, true, nil
 }
 
 func (s *store) cancel(owner scope, runID string, cancelDispatch bool) (job, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 
 	key := jobKey{owner, runID}
 	r := s.records[key]
@@ -194,7 +204,7 @@ func (s *store) cancel(owner scope, runID string, cancelDispatch bool) (job, err
 
 func (s *store) retry(owner scope, runID, executionID, idempotencyKey string) (job, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 
 	key := jobKey{owner, runID}
 	r := s.records[key]
@@ -241,7 +251,7 @@ type claim struct {
 
 func (s *store) claim(ctx context.Context) (*claim, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 
 	if ctx.Err() != nil {
 		return nil, nil
@@ -259,7 +269,7 @@ func (s *store) claim(ctx context.Context) (*claim, error) {
 	exec := next.currentExecution()
 	number := len(exec.Attempts) + 1
 	work := Work{
-		JobID: next.Job.ID, ExecutionID: exec.ID, LeaseID: id, RunID: next.Job.RunID,
+		JobID: next.Job.ID, ExecutionID: exec.ID, LeaseID: id, RunID: next.Job.RunID, TraceID: next.Job.TraceID,
 		Title: next.Plan.Title, Description: next.Plan.Description, Scenario: next.Plan.Scenario,
 		Attempt: number, Execution: len(next.Job.Executions),
 	}
@@ -280,7 +290,7 @@ func (s *store) claim(ctx context.Context) (*claim, error) {
 
 func (s *store) finish(c *claim, result Outcome) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	defer s.cancelActive(c.work.LeaseID)
 
 	now := s.now()
@@ -307,7 +317,7 @@ func (s *store) finish(c *claim, result Outcome) error {
 // release 把停机打断的尝试放回队列。尝试记录保留，但不计入失败上限。
 func (s *store) release(c *claim) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 	defer s.cancelActive(c.work.LeaseID)
 
 	now := s.now()
@@ -362,7 +372,7 @@ func (r *record) finishFailure(now time.Time, result Outcome) {
 
 func (s *store) recoverLeases(now time.Time, restarted bool) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.unlock()
 
 	result := Outcome{Status: attemptTimedOut, Message: "执行租约已过期"}
 	if restarted {
@@ -415,12 +425,12 @@ func runWorkers(ctx context.Context, s *store, worker Worker, limit int) {
 					err = s.finish(c, result)
 				}
 				if err != nil {
-					log.Printf("无法保存任务结果: %v", err)
+					slog.Error("无法保存任务结果", append(c.work.logAttrs(), "reason", err.Error())...)
 				}
 			}(claimed)
 		}
 		if err != nil && !reported {
-			log.Printf("任务调度暂不可用: %v", err)
+			slog.Error("任务调度暂不可用", "reason", err.Error())
 		}
 		reported = err != nil
 

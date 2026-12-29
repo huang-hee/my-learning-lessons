@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -28,6 +28,7 @@ var (
 
 type edgeContext struct {
 	RequestID string   `json:"requestId"`
+	RunID     string   `json:"runId"`
 	TenantID  string   `json:"tenantId"`
 	SubjectID string   `json:"subjectId"`
 	Scopes    []string `json:"scopes"`
@@ -35,6 +36,8 @@ type edgeContext struct {
 
 type apiError struct {
 	status    int
+	cause     error
+	traceID   string
 	Code      string            `json:"code"`
 	Message   string            `json:"message"`
 	RequestID string            `json:"requestId"`
@@ -70,9 +73,14 @@ func storeError(err error) *apiError {
 	case errors.Is(err, errHistoryFull):
 		return &apiError{status: 429, Code: "rate_limited", Message: err.Error()}
 	default:
-		log.Printf("任务库操作失败: %v", err)
-		return &apiError{status: 503, Code: "upstream_unavailable", Message: "任务服务暂不可用", Retryable: true}
+		return &apiError{cause: err, status: 503, Code: "upstream_unavailable", Message: "任务服务暂不可用", Retryable: true}
 	}
+}
+
+// withTrace 记下任务的追踪 ID，只用于日志。
+func (e *apiError) withTrace(id string) *apiError {
+	e.traceID = id
+	return e
 }
 
 func readContext(r *http.Request, token string) (edgeContext, bool) {
@@ -241,7 +249,7 @@ func dispatch(s *store, identity edgeContext, w http.ResponseWriter, r *http.Req
 		}
 		result, created, storeErr := s.create(owner, fields["runId"], request)
 		if storeErr != nil {
-			return 0, job{}, storeError(storeErr)
+			return 0, job{}, storeError(storeErr).withTrace(request.TraceID)
 		}
 		if created {
 			return 201, result, nil
@@ -298,7 +306,9 @@ func dispatch(s *store, identity edgeContext, w http.ResponseWriter, r *http.Req
 		result, storeErr = s.retry(owner, runID, fields["executionId"], keys[0])
 	}
 	if storeErr != nil {
-		return 0, job{}, storeError(storeErr)
+		// 没有保存成功时原任务不变，追踪 ID 从它读。Go 还没收到的派发没有任务，也就没有追踪 ID。
+		current, _ := s.get(owner, runID)
+		return 0, job{}, storeError(storeErr).withTrace(current.TraceID)
 	}
 	if result.ID == "" {
 		return http.StatusNoContent, job{}, nil
@@ -329,6 +339,13 @@ func newHandler(s *store, token string) http.Handler {
 		status, result, err := dispatch(s, identity, w, r)
 		if err != nil {
 			err.RequestID = identity.RequestID
+			if err.cause != nil {
+				attrs := []any{"requestId", identity.RequestID, "runId", identity.RunID, "reason", err.cause.Error()}
+				if err.traceID != "" {
+					attrs = append(attrs, "traceId", err.traceID)
+				}
+				slog.Error("任务库操作失败", attrs...)
+			}
 			writeJSON(w, err.status, map[string]*apiError{"error": err})
 			return
 		}

@@ -2,7 +2,8 @@ package main
 
 import (
 	"context"
-	"log"
+	"fmt"
+	"log/slog"
 	"runtime/debug"
 	"time"
 )
@@ -30,8 +31,8 @@ func executeAttempt(parent context.Context, worker Worker, work Work) Outcome {
 func runWorker(ctx context.Context, worker Worker, work Work) (outcome Outcome) {
 	defer func() {
 		if caught := recover(); caught != nil {
-			log.Printf("执行函数异常 runId=%s jobId=%s executionId=%s attempt=%d: %v\n%s",
-				work.RunID, work.JobID, work.ExecutionID, work.Attempt, caught, debug.Stack())
+			slog.Error("执行函数异常", append(work.logAttrs(),
+				"reason", fmt.Sprint(caught), "stack", string(debug.Stack()))...)
 			outcome = Outcome{Status: attemptFailed, Message: "执行函数异常，本次尝试失败"}
 		}
 	}()

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -14,6 +15,10 @@ const (
 	Cancelled  = "cancelled"
 	DeadLetter = "dead_letter"
 )
+
+// ErrPermanent 表示再试多少次都一样，比如参数错误、没有权限。
+// 回调用 fmt.Errorf("缺少说明：%w", ErrPermanent) 标出这类失败。
+var ErrPermanent = errors.New("重试也不会成功")
 
 type Execution struct {
 	RunID       string

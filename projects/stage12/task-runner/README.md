@@ -21,9 +21,10 @@ HOST=127.0.0.1 PORT=9914 DB_PATH=/tmp/stage12-tasks.json \
 | `POST /v1/jobs` | `workspaceId`、`runId`、`traceId`、`title`、`description`、`scenario` | 首次创建返回 201，同一工作区归属、运行 ID 和计划重放返回 200 |
 | `GET /v1/jobs/:runId?workspaceId=...` | 工作区 ID | 返回任务、所有执行和连续事件 |
 | `POST /v1/jobs/:runId/cancel` | `workspaceId` | 可取消排队、运行和等待重试的任务 |
+| `POST /v1/jobs/:runId/cancel-dispatch` | `workspaceId` | 取消一次派发。任务已经收到时与 `cancel` 相同，还没收到时返回 204，并在一小时内拒绝同一运行 ID 的创建 |
 | `POST /v1/jobs/:runId/retry` | `workspaceId`、当前 `executionId` 和请求头 `Idempotency-Key` | 只对死信任务开启新的执行。同键重放不会增加执行 |
 
-写入和查询成功时均返回 `{job}`。事件序号从 1 开始，并通过 `runId`、`jobId`、`executionId`、`attempt` 和 `traceId` 关联。事件时间使用 UTC。标题和说明由 BFF 规范化并审批，Go 校验后原样保存。
+创建任务不看 `Idempotency-Key`，按归属和运行 ID 去重。除 204 外，写入和查询成功时均返回 `{job}`。事件序号从 1 开始，并通过 `runId`、`jobId`、`executionId`、`attempt` 和 `traceId` 关联。事件时间使用 UTC。标题和说明由 BFF 规范化并审批，Go 校验后原样保存。
 
 ## 执行与恢复
 
@@ -53,6 +54,19 @@ worker 空出来时先在租户之间轮换，再在租户内的用户之间轮�
 
 最多保存 512 个任务，每个租户最多 128 个。达到上限后，新任务会顶替最早结束的记录，先清理成功和取消的，死信留到最后，未完成的不清理。全局先达到上限时，从记录最多的租户清理。被清理的任务查询返回 404。清理时留下归属和运行 ID，保存 7 天，期间同一运行 ID 的派发重放返回 409，不会再建一张工单。BFF 从首次派发起最多重放 7 天，之后只查询不创建，因此最晚到达的重放也在保留期内。其他调用方重放派发时要遵守同样的期限。每个租户最多留 4096 条这样的记录，满了以后不再清理该租户的任务，新任务返回 429，直到最早的记录到期。用 `cancel-dispatch` 取消、Go 尚未收到的派发另存一小时，用来拦住仍在传输中的那次请求。工作台另存有自己读到的历史，不受清理影响。
 
+## 日志
+
+日志写到标准错误，每行一个 JSON。任务每次状态变化在快照写盘成功后记一行：`msg` 是事件的说明，`status` 是变化后的状态，`seq` 是事件序号，另带 `runId`、`jobId`、`executionId`、`traceId`，领取之后还有 `attempt`。等待重试记为 `WARN`，死信记为 `ERROR`。执行函数 panic、结果保存失败带同样的编号，原因在 `reason`。请求没能存进任务库时记「任务库操作失败」，带 `requestId`、`runId` 和 `traceId`。日志不含标题和说明。
+
+BFF 派发和续办失败时用同名字段记日志，后台续办碰到程序错误时另带 `stack`。把两边的日志各存一个文件，用追踪 ID 查一次任务：
+
+```sh
+grep -h '"traceId":"<追踪 ID>"' bff.log go.log | sort
+```
+
+两边每行都以 `time` 开头，都是精确到毫秒的 UTC 时间，按文本排序就是按时间排序。
+
+## 测试
 
 ```sh
 go test -race ./...

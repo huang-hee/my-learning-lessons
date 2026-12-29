@@ -2,7 +2,10 @@ package worker
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 )
@@ -14,6 +17,10 @@ const (
 	Cancelled  = "cancelled"
 	DeadLetter = "dead_letter"
 )
+
+// ErrPermanent 表示再试多少次都一样，比如参数错误、没有权限。
+// 回调用 fmt.Errorf("缺少说明：%w", ErrPermanent) 标出这类失败。
+var ErrPermanent = errors.New("重试也不会成功")
 
 type Execution struct {
 	RunID       string
@@ -85,7 +92,7 @@ func (r Runner) runExecution(ctx context.Context, slots chan struct{}, execution
 			result.Status = attempt.Status
 			return result
 		}
-		if number == r.MaxAttempts {
+		if number == r.MaxAttempts || errors.Is(attempt.Err, ErrPermanent) {
 			result.Status = DeadLetter
 			return result
 		}
@@ -113,7 +120,7 @@ func (r Runner) runAttempt(ctx context.Context, slots chan struct{}, execution E
 
 	attemptCtx, cancel := context.WithTimeout(ctx, r.AttemptTimeout)
 	defer cancel()
-	err := work(attemptCtx, execution, number)
+	err := callWork(attemptCtx, execution, number, work)
 	switch {
 	case ctx.Err() != nil:
 		return Attempt{Number: number, Status: Cancelled, Err: ctx.Err()}
@@ -127,6 +134,19 @@ func (r Runner) runAttempt(ctx context.Context, slots chan struct{}, execution E
 }
 
 // #endregion attempt
+
+// #region call
+// callWork 接住回调的 panic，当作这一次尝试失败。调用栈留在错误里，写进日志后能找到出错的那一行。
+func callWork(ctx context.Context, execution Execution, number int, work Work) (err error) {
+	defer func() {
+		if caught := recover(); caught != nil {
+			err = fmt.Errorf("回调 panic：%v\n%s", caught, debug.Stack())
+		}
+	}()
+	return work(ctx, execution, number)
+}
+
+// #endregion call
 
 // #region delay
 func nextDelay(delay, maxDelay time.Duration) time.Duration {

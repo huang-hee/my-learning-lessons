@@ -1,6 +1,17 @@
 {
   "cases": [
     {
+      "mistake": "下游一次收到太多请求，或永远只收到一个",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": "slots := make(chan struct{}, r.Limit)",
+          "replace": "slots := make(chan struct{}, len(executions))"
+        }
+      ],
+      "fails": ["并行处理多项执行，尝试中的数量不超过并发名额"]
+    },
+    {
       "mistake": "点击取消后，排队项还在创建工单",
       "edits": [
         {
@@ -20,6 +31,132 @@
         }
       ],
       "fails": ["取消会通知正在执行的尝试，并阻止排队任务开始"]
+    },
+    {
+      "mistake": "第一次超时后，后面的尝试也立即过期",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": "\tdelay := min(r.BaseDelay, r.MaxDelay)",
+          "replace": [
+            "\tdelay := min(r.BaseDelay, r.MaxDelay)",
+            "\tshared, cancel := context.WithTimeout(ctx, r.AttemptTimeout)",
+            "\tdefer cancel()"
+          ]
+        },
+        {
+          "file": "worker.go",
+          "find": "attempt := r.runAttempt(ctx, slots, execution, number, work)",
+          "replace": "attempt := r.runAttempt(ctx, shared, slots, execution, number, work)"
+        },
+        {
+          "file": "worker.go",
+          "find": "runAttempt(ctx context.Context, slots",
+          "replace": "runAttempt(ctx, attemptCtx context.Context, slots"
+        },
+        {
+          "file": "worker.go",
+          "find": [
+            "\tattemptCtx, cancel := context.WithTimeout(ctx, r.AttemptTimeout)",
+            "\tdefer cancel()",
+            "",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["失败或超时后在同一轮内重试，退避逐次加倍且不超过上限"]
+    },
+    {
+      "mistake": "退避中的工单挡住了另一张工单",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": "\t\t\tresults[i] = r.runExecution(ctx, slots, execution, work)",
+          "replace": [
+            "\t\t\tresults[i] = Result{Execution: execution, Status: Cancelled}",
+            "\t\t\tselect {",
+            "\t\t\tcase slots <- struct{}{}:",
+            "\t\t\t\tdefer func() { <-slots }()",
+            "\t\t\t\tresults[i] = r.runExecution(ctx, slots, execution, work)",
+            "\t\t\tcase <-ctx.Done():",
+            "\t\t\t}"
+          ]
+        },
+        {
+          "file": "worker.go",
+          "find": [
+            "\tselect {",
+            "\tcase slots <- struct{}{}:",
+            "\tcase <-ctx.Done():",
+            "\t\treturn Attempt{}",
+            "\t}",
+            "\tdefer func() { <-slots }()"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["退避期间让出并发名额，取消后不再尝试"]
+    },
+    {
+      "mistake": "超时后马上归还名额，下游同时收到更多请求",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": "\terr := callWork(attemptCtx, execution, number, work)",
+          "replace": [
+            "\tdone := make(chan error, 1)",
+            "\tgo func() { done <- callWork(attemptCtx, execution, number, work) }()",
+            "\tvar err error",
+            "\tselect {",
+            "\tcase err = <-done:",
+            "\tcase <-attemptCtx.Done():",
+            "\t}"
+          ]
+        }
+      ],
+      "fails": ["回调不理会取消时，名额等它返回后才归还"]
+    },
+    {
+      "mistake": "一张工单让回调 panic，整个 worker 进程都退出了",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": [
+            "\t\tif caught := recover(); caught != nil {",
+            "\t\t\terr = fmt.Errorf(\"回调 panic：%v\\n%s\", caught, debug.Stack())",
+            "\t\t}"
+          ],
+          "replace": [
+            "\t\tif err != nil {",
+            "\t\t\terr = fmt.Errorf(\"%w\\n%s\", err, debug.Stack())",
+            "\t\t}"
+          ]
+        }
+      ],
+      "fails": ["回调 panic 只算这一次尝试失败，其他执行不受影响"]
+    },
+    {
+      "mistake": "参数填错的工单重试了三次才告诉人",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": "number == r.MaxAttempts || errors.Is(attempt.Err, ErrPermanent)",
+          "replace": "number == r.MaxAttempts"
+        }
+      ],
+      "fails": ["标明不可重试的错误直接进入死信，不再等待"]
+    },
+    {
+      "mistake": "次数耗尽后，旧执行被人工重试覆盖",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": " || executionID == \"\" || executionID == previous.Execution.ExecutionID",
+          "replace": ""
+        }
+      ],
+      "fails": ["人工重试只接受死信，创建新执行并保留旧历史"]
     },
     {
       "shortcut": "结果收进共用的 map，写入时不加锁",
@@ -50,6 +187,37 @@
         }
       ],
       "fails": ["并行处理多项执行，尝试中的数量不超过并发名额"]
+    },
+    {
+      "shortcut": "退避直接 Sleep，不理会取消",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": [
+            "\ttimer := time.NewTimer(delay)",
+            "\tdefer timer.Stop()",
+            "\tselect {",
+            "\tcase <-ctx.Done():",
+            "\t\treturn ctx.Err()",
+            "\tcase <-timer.C:",
+            "\t\treturn ctx.Err()",
+            "\t}"
+          ],
+          "replace": ["\ttime.Sleep(delay)", "\treturn ctx.Err()"]
+        }
+      ],
+      "fails": ["退避期间让出并发名额，取消后不再尝试"]
+    },
+    {
+      "shortcut": "拿到名额后不再查一次取消",
+      "edits": [
+        {
+          "file": "worker.go",
+          "find": ["\tif ctx.Err() != nil {", "\t\treturn Attempt{}", "\t}"],
+          "replace": ""
+        }
+      ],
+      "fails": ["取消会通知正在执行的尝试，并阻止排队任务开始"]
     }
   ]
 }
