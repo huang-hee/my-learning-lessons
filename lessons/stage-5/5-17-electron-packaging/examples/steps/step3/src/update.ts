@@ -1,47 +1,52 @@
+import { createHash } from 'node:crypto';
+import type { Arch, Channel, Platform, ReleaseFile, ReleaseManifest } from './manifest.ts';
+import { compareVersions } from './version.ts';
+
+// #region types
 export interface InstalledApp {
   version: string;
-  platform: string;
-  arch: string;
-  channel: 'stable' | 'beta';
+  platform: Platform;
+  arch: Arch;
+  channel: Channel;
+  /** 第一次启动时随机生成，存在应用数据目录里 */
+  installId: string;
+}
+
+export interface Release {
+  version: string;
+  notes: string;
+  /** 现在的版本太旧，必须更新 */
+  required: boolean;
+  file: ReleaseFile;
 }
 
 export type UpdateDecision =
-  { status: 'invalid' | 'incompatible' | 'up-to-date' } | { status: 'available'; version: string };
+  | { status: 'incompatible' | 'up-to-date' | 'not-in-rollout' }
+  | { status: 'available'; release: Release };
+// #endregion types
 
-function versionParts(value: unknown): number[] | null {
-  if (typeof value !== 'string' || !/^(0|[1-9]\d{0,8})(\.(0|[1-9]\d{0,8})){2}$/.test(value)) {
-    return null;
-  }
-  return value.split('.').map(Number);
+// #region bucket
+/** 同一台设备、同一个版本，永远落在同一个格子里。一共 100 格，从 0 数起 */
+export function bucketOf(installId: string, version: string): number {
+  const digest = createHash('sha256').update(`${installId}:${version}`).digest();
+  return digest.readUInt32BE(0) % 100;
 }
+// #endregion bucket
 
-function isNewer(candidate: number[], installed: number[]): boolean {
-  for (const [index, part] of candidate.entries()) {
-    const current = installed[index];
-    if (current !== undefined && part !== current) return part > current;
-  }
-  return false;
+// #region decide
+export function decideUpdate(installed: InstalledApp, manifest: ReleaseManifest): UpdateDecision {
+  const file = manifest.files.find(
+    ({ platform, arch }) => platform === installed.platform && arch === installed.arch,
+  );
+  if (!file || manifest.channel !== installed.channel) return { status: 'incompatible' };
+
+  const { version, notes, rollout, minimumVersion } = manifest;
+  if (compareVersions(version, installed.version) <= 0) return { status: 'up-to-date' };
+
+  const required = compareVersions(installed.version, minimumVersion) < 0;
+  const selected = required || bucketOf(installed.installId, version) < rollout;
+  // 停止放量时谁都不给，太旧的版本也一样：这次发布可能是坏的
+  if (rollout === 0 || !selected) return { status: 'not-in-rollout' };
+  return { status: 'available', release: { version, notes, required, file } };
 }
-
-export function decideUpdate(installed: InstalledApp, value: unknown): UpdateDecision {
-  if (value === null || typeof value !== 'object') return { status: 'invalid' };
-
-  const { version, platform, arch, channel } = value as Record<string, unknown>;
-  const candidate = versionParts(version);
-  const local = versionParts(installed.version);
-  if (
-    typeof version !== 'string' ||
-    !candidate ||
-    !local ||
-    (platform !== 'darwin' && platform !== 'win32' && platform !== 'linux') ||
-    (arch !== 'arm64' && arch !== 'x64') ||
-    (channel !== 'stable' && channel !== 'beta')
-  ) {
-    return { status: 'invalid' };
-  }
-  if (platform !== installed.platform || arch !== installed.arch || channel !== installed.channel) {
-    return { status: 'incompatible' };
-  }
-  if (!isNewer(candidate, local)) return { status: 'up-to-date' };
-  return { status: 'available', version };
-}
+// #endregion decide

@@ -1,7 +1,13 @@
-import { useEffect, useState } from 'react';
-import type { FormEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { FormEvent, RefObject } from 'react';
+import { flushSync } from 'react-dom';
 import { eventLabel } from './contracts';
 import type { Citation, NodeState, ReportArgs, RunView, SourceState, Status } from './contracts';
+import { useDraft } from './drafts';
+import { useFocusAfter } from './focus';
+import { draftKey } from './platform/draft-key';
+import { approvalKey } from './run-store';
+import { ErrorBoundary } from './ui/ErrorBoundary';
 import { useWorkbench } from './workbench';
 import './styles.css';
 
@@ -31,6 +37,12 @@ const clock = new Intl.DateTimeFormat('zh-CN', {
   hourCycle: 'h23',
 });
 
+/** 有的按钮点完自己就消失了。等页面换好，把焦点交给接替它的控件，不然焦点会回到页面开头 */
+function moveFocus(change: () => void, next: RefObject<HTMLElement | null>) {
+  flushSync(change);
+  next.current?.focus();
+}
+
 function Workflow({ nodes }: { nodes: RunView['nodes'] }) {
   return (
     <section className="workflow" aria-labelledby="workflow-title">
@@ -52,14 +64,22 @@ function Workflow({ nodes }: { nodes: RunView['nodes'] }) {
   );
 }
 
+const isReport = (value: unknown): value is ReportArgs => {
+  const report = value as Partial<ReportArgs> | null;
+  return typeof report?.title === 'string' && typeof report.body === 'string';
+};
+
 function Approval({
+  draftId,
   approval,
   decide,
 }: {
+  /** 草稿存在这个键下面，切走、回放、刷新之后还在 */
+  draftId: string;
   approval: NonNullable<RunView['approval']>;
   decide: Workbench['decide'];
 }) {
-  const [draft, setDraft] = useState(approval.args);
+  const [draft, setDraft] = useDraft(draftId, approval.args, isReport);
   const [error, setError] = useState('');
 
   function approve(event: FormEvent<HTMLFormElement>) {
@@ -123,14 +143,23 @@ function Timeline({
   events,
   eventCount,
   replay,
-  setReplay,
-}: Pick<Workbench, 'events' | 'eventCount' | 'replay' | 'setReplay'>) {
+  enterReplay,
+  enterButton,
+}: Pick<Workbench, 'events' | 'eventCount' | 'replay'> & {
+  enterReplay: () => void;
+  enterButton: RefObject<HTMLButtonElement | null>;
+}) {
   return (
     <section className="timeline" aria-labelledby="timeline-title">
       <div className="section-heading">
         <h2 id="timeline-title">执行时间线</h2>
         {replay === null && eventCount > 0 && (
-          <button type="button" className="secondary-button" onClick={() => setReplay(eventCount)}>
+          <button
+            type="button"
+            className="secondary-button"
+            ref={enterButton}
+            onClick={enterReplay}
+          >
             查看回放
           </button>
         )}
@@ -158,10 +187,14 @@ function ReplayControls({
   position,
   count,
   setReplay,
+  leaveReplay,
+  slider,
 }: {
   position: number;
   count: number;
   setReplay: Workbench['setReplay'];
+  leaveReplay: () => void;
+  slider: RefObject<HTMLInputElement | null>;
 }) {
   const [playing, setPlaying] = useState(false);
   const advancing = playing && position < count;
@@ -193,7 +226,7 @@ function ReplayControls({
           <h2 id="replay-title">历史回放</h2>
           <p className="replay-caption">只读 · 当前显示第 {position} 步的状态</p>
         </div>
-        <button type="button" className="secondary-button" onClick={() => setReplay(null)}>
+        <button type="button" className="secondary-button" onClick={leaveReplay}>
           返回实时
         </button>
       </div>
@@ -208,6 +241,7 @@ function ReplayControls({
         </button>
         <input
           type="range"
+          ref={slider}
           aria-label="回放位置"
           aria-valuetext={`第 ${position} 步，共 ${count} 步`}
           min={0}
@@ -243,28 +277,75 @@ function RunPanel({
   decide,
   question,
   onQuestionChange,
+  account,
+  runId,
+  runs,
+  isLatest,
+  missingRun,
+  saved,
+  selectRun,
 }: Omit<Workbench, 'sessions' | 'selectSession' | 'source' | 'readSource' | 'gateway'> & {
   question: string;
   onQuestionChange: (question: string) => void;
 }) {
   const canStop = view.status === 'running' || view.status === 'waiting_approval';
-  const runId = events[0]?.run_id;
   const questionLength = Array.from(question.trim()).length;
   const validQuestion = questionLength > 0 && questionLength <= 240;
+  const outcome = useRef<HTMLHeadingElement | HTMLParagraphElement>(null);
+  const status = useRef<HTMLSpanElement>(null);
+  const slider = useRef<HTMLInputElement>(null);
+  const enterButton = useRef<HTMLButtonElement>(null);
+  useFocusAfter(view.approval?.callId ?? null, replay !== null, [outcome, status]);
 
   return (
     <main className="run-panel" id="workspace" tabIndex={-1}>
       <div className="run-heading">
         <h1>{selected.title}</h1>
-        <span className="run-status" role="status" data-state={view.status}>
+        <span
+          className="run-status"
+          role="status"
+          data-state={view.status}
+          ref={status}
+          tabIndex={-1}
+        >
           {runLabels[view.status]}
         </span>
       </div>
-      {replay !== null && (
-        <ReplayControls position={replay} count={eventCount} setReplay={setReplay} />
+      {missingRun && (
+        <p className="run-notice" role="status">
+          链接里的核对记录不在这个浏览器里，下面是最近一次。
+        </p>
       )}
-      <Workflow nodes={view.nodes} />
-      {replay === null && (
+      {saved === false && (
+        <p className="run-notice" role="status">
+          浏览器没有存下核对记录，刷新后会丢失。
+        </p>
+      )}
+      {!isLatest && replay === null && (
+        <div className="run-notice past-run" role="status">
+          <span>正在看以前的一次核对。</span>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => moveFocus(() => selectRun(runs.at(-1)!.id), status)}
+          >
+            回到最近一次
+          </button>
+        </div>
+      )}
+      {replay !== null && (
+        <ReplayControls
+          position={replay}
+          count={eventCount}
+          setReplay={setReplay}
+          leaveReplay={() => moveFocus(() => setReplay(null), enterButton)}
+          slider={slider}
+        />
+      )}
+      <ErrorBoundary label="核对流程">
+        <Workflow nodes={view.nodes} />
+      </ErrorBoundary>
+      {replay === null && (isLatest || canStop) && (
         <form
           className="question-form"
           onSubmit={(event) => {
@@ -309,7 +390,12 @@ function RunPanel({
         </form>
       )}
       {view.issue && (
-        <p className="run-notice" role={view.status === 'failed' ? 'alert' : 'status'}>
+        <p
+          className="run-notice"
+          role={view.status === 'failed' ? 'alert' : 'status'}
+          ref={outcome}
+          tabIndex={-1}
+        >
           {view.issue}
         </p>
       )}
@@ -328,7 +414,8 @@ function RunPanel({
       )}
       {view.status === 'waiting_approval' && view.approval && replay === null && (
         <Approval
-          key={`${runId ?? selected.id}:${view.approval.callId}`}
+          key={view.approval.callId}
+          draftId={approvalKey(account, runId ?? '', view.approval.callId)}
           approval={view.approval}
           decide={decide}
         />
@@ -340,16 +427,57 @@ function RunPanel({
           <p className="long-text">{view.approval.args.body}</p>
         </article>
       )}
-      {view.report && <Report report={view.report} />}
-      <Timeline events={events} eventCount={eventCount} replay={replay} setReplay={setReplay} />
+      {view.report && <Report report={view.report} heading={outcome} />}
+      <ErrorBoundary label="执行时间线">
+        <Timeline
+          events={events}
+          eventCount={eventCount}
+          replay={replay}
+          enterReplay={() => moveFocus(() => setReplay(eventCount), slider)}
+          enterButton={enterButton}
+        />
+      </ErrorBoundary>
+      {runs.length > 1 && <RunHistory runs={runs} runId={runId} selectRun={selectRun} />}
     </main>
   );
 }
 
-function Report({ report }: { report: ReportArgs }) {
+function RunHistory({ runs, runId, selectRun }: Pick<Workbench, 'runs' | 'runId' | 'selectRun'>) {
+  return (
+    <section className="history" aria-labelledby="history-title">
+      <h2 id="history-title">核对记录</h2>
+      <ol className="history-list">
+        {runs.toReversed().map((run) => (
+          <li key={run.id}>
+            <button
+              type="button"
+              className="history-button"
+              aria-current={run.id === runId ? 'true' : undefined}
+              onClick={() => selectRun(run.id)}
+            >
+              <time dateTime={run.at}>{clock.format(new Date(run.at))}</time>
+              <span className="history-question">{run.question}</span>
+              <span className="history-status">{runLabels[run.status]}</span>
+            </button>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function Report({
+  report,
+  heading,
+}: {
+  report: ReportArgs;
+  heading: RefObject<HTMLHeadingElement | HTMLParagraphElement | null>;
+}) {
   return (
     <article className="report" aria-labelledby="report-title-heading">
-      <h2 id="report-title-heading">已生成报告</h2>
+      <h2 id="report-title-heading" ref={heading} tabIndex={-1}>
+        已生成报告
+      </h2>
       <h3>{report.title}</h3>
       <p className="long-text">{report.body}</p>
     </article>
@@ -448,7 +576,11 @@ function EvidencePanel({
 export function App() {
   const workbench = useWorkbench();
   const { sessions, selected, gateway } = workbench;
-  const [questions, setQuestions] = useState<Partial<Record<string, string>>>({});
+  const [question, setQuestion] = useDraft(
+    draftKey(workbench.account, 'chat', selected.id),
+    selected.question,
+    (value): value is string => typeof value === 'string',
+  );
 
   return (
     <>
@@ -494,12 +626,12 @@ export function App() {
         <RunPanel
           key={selected.id}
           {...workbench}
-          question={questions[selected.id] ?? selected.question}
-          onQuestionChange={(question) => {
-            setQuestions((previous) => ({ ...previous, [selected.id]: question }));
-          }}
+          question={question}
+          onQuestionChange={setQuestion}
         />
-        <EvidencePanel {...workbench} />
+        <ErrorBoundary key={`evidence:${selected.id}`} label="证据与原文">
+          <EvidencePanel {...workbench} />
+        </ErrorBoundary>
       </div>
     </>
   );

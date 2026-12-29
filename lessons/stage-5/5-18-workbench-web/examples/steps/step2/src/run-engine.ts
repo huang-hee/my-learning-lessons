@@ -6,12 +6,13 @@ import type {
   LogEntry,
   Payloads,
   ReportArgs,
+  RunRecord,
   Session,
   SourceState,
 } from './contracts.ts';
 import { KnowledgeError } from './knowledge.ts';
 
-type Run = { id: string; entries: LogEntry[]; cancel: AbortController };
+type Run = RunRecord & { cancel: AbortController };
 type SourceRequest = { cancel: AbortController; state: SourceState };
 
 export const emptySource: SourceState = {
@@ -31,11 +32,11 @@ export function validLength(value: string, limit: number) {
 }
 
 export class RunEngine {
-  private runs = new Map<string, Run>();
+  /** 每个会话的全部任务，最后一个是当前任务 */
+  protected runs = new Map<string, Run[]>();
   private sources = new Map<string, SourceRequest>();
   private listeners = new Set<() => void>();
   private revision = 0;
-  protected count = 0;
 
   protected readonly knowledge: Knowledge;
 
@@ -50,8 +51,25 @@ export class RunEngine {
 
   getRevision = () => this.revision;
 
-  getRun(sessionId: string): Run | undefined {
-    return this.runs.get(sessionId);
+  /** 不写编号时取当前任务 */
+  getRun(sessionId: string, runId?: string): Run | undefined {
+    const runs = this.getRuns(sessionId);
+    return runId === undefined ? runs.at(-1) : runs.find(({ id }) => id === runId);
+  }
+
+  getRuns(sessionId: string): readonly Run[] {
+    return this.runs.get(sessionId) ?? [];
+  }
+
+  restore(sessionId: string, records: readonly RunRecord[]) {
+    void sessionId;
+    void records;
+    // 把存下来的记录合并进来，同一个任务以事件多的为准。
+  }
+
+  interrupt(sessionId: string) {
+    void sessionId;
+    // 上次没等到答复的任务，补一条失败。
   }
 
   getSource(sessionId: string): SourceState {
@@ -67,13 +85,13 @@ export class RunEngine {
   }
 
   dispose() {
-    for (const { cancel } of this.runs.values()) cancel.abort();
+    for (const { cancel } of [...this.runs.values()].flat()) cancel.abort();
     for (const { cancel } of this.sources.values()) cancel.abort();
     this.runs.clear();
     this.sources.clear();
   }
 
-  private changed() {
+  protected changed() {
     this.revision++;
     for (const listener of this.listeners) listener();
   }

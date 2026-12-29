@@ -17,5 +17,7 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['**/*.test.ts'],
+    // 有一条用例要依次等几种下载超时，写错时每种最多等 3 秒
+    testTimeout: 25_000,
   },
 });

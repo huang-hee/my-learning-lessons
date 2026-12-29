@@ -2,10 +2,11 @@
 lesson: '5.17'
 language: typescript
 goals:
-  - 说清应用包、安装归档和更新源各自给谁使用
-  - 写出只打包暂存文件的 macOS 构建配置
-  - 判断更新源返回的版本能否提供给本机
-  - 写出只接收指定知识库、文档和版本的协议入口
+  - 说清应用包里有哪几层，签名、公证和更新清单的签名各自防什么
+  - 写出只打包暂存文件、登记了链接协议、签名失败就停下的打包配置
+  - 判断一份更新清单该不该相信，以及该不该给这台设备
+  - 写出能限时、能核对、每一步失败都能重来的更新流程
+  - 写出只能导航、不会丢、也不会重复打开的链接入口
 prerequisites:
   - '4.20'
   - '5.16'
@@ -13,220 +14,662 @@ prerequisites:
 
 ## 为什么需要
 
-同事在工单里发来一条链接，希望你打开「差旅制度」第 2 版，核对当时每晚 650 元的住宿上限。你电脑上的工作台还在 1.9.0，发布端已经准备了 1.10.0。开发目录能运行，只解决了你自己的启动问题。交给同事之后，工作台还得认得自己的版本，选对新包，打开工单指定的历史条款。
+[5.16](/stage-5/5-16-electron-ipc/) 的窗口只能在你的电脑上开。现在要把差旅制度工作台交给同事，麻烦一件接一件：
 
-这节课会做出一个能从 ZIP 解压运行的 macOS 工作台，并实现版本判断和制度链接预览。制度标识沿用 [4.20 的知识库](../../stage-4/4-20-knowledge-base-agent/)，第 2、3 版分别回放 650 元和 710 元。发布流水线和系统关联会在后面的桌面阶段继续用到。
+- 同事下载以后双击，系统说「无法验证开发者」，打不开。
+- 打开的人装的是 1.9.0。你发布了 1.10.0，他那边一直显示「已经是最新版本」。
+- 有人在更新服务器上换掉了安装包，工作台照样下载、照样安装。
+- 工单里贴了一条链接，要看制度第 2 版的原文。同事点了，工作台打开，停在首页。
 
-<Command step={1} title="回放版本检查与打开条款" command="pnpm lesson demo 5.17" />
+网页没有这些问题。网页每次打开都从你的服务器取最新代码，桌面应用的代码在别人的硬盘上，发出去就收不回来。**更新程序是唯一能修好它的东西，它自己出错就没有下一次了。**
+
+这节课写 [5.1](/stage-5/5-1-workbench-architecture/) 蓝图里 `platform` 模块剩下的三件事：打包、更新、用链接唤起。制度沿用 [4.20](/stage-4/4-20-knowledge-base-agent/) 的 `travel/expense-policy`，第 1 版每晚 500 元，第 2 版 650 元。先看做完的效果：
+
+<Command step={1} title="看更新、下载和链接三幕" command="pnpm lesson demo 5.17" />
 
 ```text title="运行输出"
-第一幕 · 1.9.0 查看更新源
-1.10.0 同渠道 → available
-1.8.0 旧版本 → up-to-date
-另一架构 → incompatible
-另一渠道 → incompatible
-无效版本 → invalid
+第一幕 · 从 1.9.0 更新到 1.10.0
+  checking
+  available
+  downloading
+  ready
+  installing
+点了两次下载，服务器收到 1 次请求
 
-第二幕 · 窗口还没打开，已经收到链接
-合法入口 → true
-错误入口 → false
-窗口显示 → { kbId: 'travel', docId: 'expense-policy', version: 2 }
+第二幕 · 服务器不老实
+第一个字节被改过 → 放弃：corrupt，目录里有 0 个文件
+一直发，不停 → 放弃：too_large，目录里有 0 个文件
+发了一半，不再说话 → 放弃：stalled，目录里有 0 个文件
+发了一半，断开连接 → 放弃：network，目录里有 0 个文件
+恢复正常 → 留下了这个包，目录里有 1 个文件
+
+第三幕 · 链接来得比窗口早
+收到第 2 版的链接 → true
+收到带多余参数的链接 → false
+窗口好了，还没登录
+打开 { kbId: 'travel', docId: 'expense-policy', version: 2 }
 ```
+
+判题和这段演示只用 Node，在哪个系统上都能跑。练习一节末尾还有两条命令，在 macOS 上打出真正的应用，再让它把自己从 1.9.0 更新到 1.10.0。
 
 ## 原理
 
-### 可运行的应用包和可分发的文件
+### 应用包里有什么
 
-浏览器从 URL 拿 JS 和 CSS。桌面应用从本机拿渲染页、preload 和主进程入口，还要有相应平台和 CPU 架构的 Electron 可执行文件。Packager 把这些内容放进 macOS 的 `.app`。它在 Finder 里表现为应用图标，实际是包含程序、框架、资源和平台元数据的目录。
+macOS 上的 `.app` 看着是一个图标，其实是一个目录。Electron Packager 做的事情就是把现成的 Electron 复制一份，改名，写好 `Info.plist`，再把你的代码放进去。
 
 <Figure
-  name="stage-5/5-17-electron-packaging/release-path"
-  alt="暂存目录由 Packager 带上 Electron 并生成应用包。本机路径将这个应用包压为 ZIP，再解压运行。正式路径先完成 macOS 签名与公证，再按平台和渠道发布更新源。"
-  caption="图 1　同一个应用包如何进入本机验包与正式分发"
+  name="stage-5/5-17-electron-packaging/app-bundle"
+  alt="应用包的四层，以及每一层由谁核对。Info.plist 写着 Bundle ID、版本和协议，系统按它认应用，改了 Bundle ID 就是另一个应用。MacOS 目录里是启动用的小程序，由系统代码签名核对，改一个字节 codesign 就报错。Frameworks 目录是 Chromium 和 Node，占了百分之九十九，打包之前用 Electron 公布的摘要核对压缩包。Resources 里的 app.asar 是主进程、预加载和页面，也由系统代码签名核对，但谁都能读出来，没有加密。"
+  caption="图 1　你写的代码只占一小格"
 />
 
-`app.asar` 是应用代码与页面的归档。Chromium 运行时随应用包一起带走。ASAR 方便搬运和读取，用户仍可检查其中的内容。像服务端令牌这样的秘密要留在服务器。此处包里只有本地 UI、业务代码与样本。练习目录的 `node_modules` 是项目依赖的链接，打包脚本先明确复制需要的文件，再让 Packager 处理独立暂存目录。
+打包脚本会把每层的大小打印出来：
 
-macOS 的 Bundle ID 是系统识别同一个应用的标识，新旧版本沿用同一值。版本号记录在应用的 `package.json`，Packager 据此填入包内元数据，主进程用 `app.getVersion()` 读取应用的版本。Electron 的版本由根目录依赖管理，两者独立变化。[Electron 打包指南](https://www.electronjs.org/docs/latest/tutorial/tutorial-packaging) · [Electron 应用 API](https://www.electronjs.org/docs/latest/api/app#appgetversion)
+```text title="运行输出（数字取决于 Electron 版本）"
+整个应用：263.5 MB
+Electron Framework：261.4 MB
+其余框架和辅助程序：1.7 MB
+app.asar：33.8 KB
+ZIP：119.3 MB
+```
 
-### 签名之后，发布端还要提供更新入口
+想让安装包变小，删自己的代码没有用，大头是 Chromium。能做的是别把开发时才用的东西带进去。练习目录的 `node_modules` 里有 TypeScript、Vitest 和 Electron 本身，`.env` 里可能有密钥。靠排除名单迟早会漏，所以脚本反过来做：新建一个空的**暂存目录**，只复制点了名的文件。
 
-签名把产物内容与发布者身份绑定起来。公证是 macOS 上的一次另外的审核，Apple 对提交的正式产物进行自动检查。站外正式发行通常由发布者用 Developer ID Application 证书给应用签名，再提交 Apple 公证。把证书和公证凭据交给授权的发布任务，应用包内不保存它们。课堂使用本机打包产生的 ZIP。它足够核对归档完整性、页面加载和本地行为，正式分发还需要发布者身份和公证。[Electron 代码签名](https://www.electronjs.org/docs/latest/tutorial/code-signing) · [Forge 的 macOS 签名说明](https://forge.electronjs.org/guides/code-signing/code-signing-macos/)
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/solution/scripts/build-app.mjs" region="stage" title="scripts/build-app.mjs"
+```
 
-更新源是安装后的客户端查询新版本的地址。平台和安装器决定它返回什么。比如 Squirrel.Mac 典型接口返回含 ZIP 地址的 JSON，无更新时可返回 HTTP 204。Squirrel.Windows 使用 `RELEASES` 和相应的 `.nupkg` 文件。Linux 的 Electron 内置 `autoUpdater` 没有对应实现，发行版包可交给包管理器。Windows 发布时应按选用的安装器和更新器配套验证签名、安装和升级。[Electron 更新指南](https://www.electronjs.org/docs/latest/tutorial/updates) · [autoUpdater 平台说明](https://www.electronjs.org/docs/latest/api/auto-updater#platform-notices)
+`app.asar` 是把许多小文件拼成一个文件的归档，读起来快，也不会碰到 Windows 的路径长度限制。它**没有加密**：
 
-如果用 Electron 的内置更新器，把它接在主进程。先订阅 `error`、`update-not-available` 和 `update-downloaded` 等事件，再用 `setFeedURL({ url })` 指向产品的更新源，最后调用 `checkForUpdates()`。限制同一时刻的检查次数。收到 `update-downloaded` 后可以请用户确认重启，先保存打开的工作，再调用 `quitAndInstall()`。macOS 更新要求应用已签名。课堂的「有可用版本」来自 `decideUpdate`，还没有进入下载和安装步骤。本地样本带的 `platform`、`arch`、`channel` 字段是教学契约。[autoUpdater 事件与方法](https://www.electronjs.org/docs/latest/api/auto-updater)
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/examples/asar-peek.mjs" region="peek" title="examples/asar-peek.mjs"
+```
 
-例如本机是 `darwin / arm64 / stable`。软件版本 1.10.0 打成 `darwin / x64 / stable` 时，版本更高也不适用。等三个目标都匹配，再按主版本、次版本、修订号从左到右比较。每段用数字比较，1.10.0 才能正确排在 1.9.0 后面。课堂渠道 `stable` 与 `beta` 是独立字段，两边都用三段数字。含前导零、预发行后缀和多余空格的版本在本课会被判为无效。
+```text title="运行输出"
+归档里有： /desktop  /desktop/main.mjs  /package.json
+直接读出来： const TOKEN = 'demo-not-a-real-token';
+```
 
-### 外部链接只表达导航意图
+所以密钥、模型的 API Key 一律留在服务端。写进桌面应用，等于发给了每一个下载它的人。
 
-协议唤起把 `mll-workbench:` 这样的链接交给桌面应用。Web 页、邮件以及本地程序都能拼出链接，所以收到它只代表有人请求导航。课堂只接受 `mll-workbench://policy/travel/expense-policy?version=2` 或同一路由的第 3 版。主进程把合法输入转换成 `{ kbId, docId, version }`，页面按版本读取本地样本。把这条路由接到真实服务时，读取接口仍需按当前用户做权限检查。
+### 平台、架构和安装形式
 
-macOS 要在主进程早期订阅 `open-url`，链接可能比 `ready` 先到。Windows 和 Linux 的典型路径是冷启动参数，应用开着时再通过单实例锁的 `second-instance` 收到参数。先暂存最后一条合法路由，等页面可以收消息了再同步。换成正式应用时，macOS 构建需要在 `Info.plist` 声明协议，安装侧还要配置系统关联。课堂的可运行包通过命令行参数模拟冷启动，通过「预览链接」模拟外部输入，使用同一个解析器。[Electron 协议唤起指南](https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app) · [app 的 open-url 事件](https://www.electronjs.org/docs/latest/api/app#event-open-url-macos)
+一个包只能在一种系统、一种 CPU 上运行。三个系统的安装形式也不一样：
+
+| 系统 | 常见的安装形式 | 要注意 |
+| --- | --- | --- |
+| macOS | `.dmg`、`.zip` | 分 arm64 和 x64，也可以合成 universal |
+| Windows | 安装程序（NSIS、Squirrel）、`.msix` | 安装程序负责开始菜单、卸载和登记协议 |
+| Linux | `.deb`、`.rpm`、AppImage | 更新多半交给包管理器 |
+
+macOS 的 **universal** 把两种架构合进一个包，用户不用选，代价是体积接近翻倍。Packager 里写 `arch: 'universal'` 就行。内部工具可以分开发，下载页按机器推荐。
+
+依赖里有 C++ 写的**原生模块**时（比如 `better-sqlite3`），还有两件事。它是照着某个 Node 版本编译的，Electron 里的 Node 二进制接口不同，要用 `@electron/rebuild` 重新编译，每种架构各编一次。系统加载原生模块时要一个真实的文件路径，签名也只能签归档外面的文件，所以把它留在外面：`asar: { unpack: '**/*.node' }`。
+
+打包、做安装程序、发布、更新是四件事，常用的工具各管一段：
+
+| 工具 | 管到哪里 | 什么时候选 |
+| --- | --- | --- |
+| Electron Packager | 只做出应用目录，可以顺带签名公证 | 想看清每一步，或者自己拼流程 |
+| Electron Forge | 用 Packager 打包，再做安装程序、上传 | 官方推荐的新项目起点 |
+| electron-builder | 自己的一套，配 `electron-updater` | 要 NSIS 安装程序、差量更新 |
+
+本课用 Packager，是因为它最薄，每个选项都对应应用包里的一处。换成 Forge 时，`packageOptions` 返回的对象可以原样放进 `packagerConfig`。
+
+### 签名和公证：系统凭什么让它运行
+
+别人的电脑第一次打开从网上下载的应用，系统要问两个问题：谁做的，有没有被改过。
+
+- **代码签名**回答这两个问题。用 Apple 签发的 Developer ID 证书，给包里每个程序和资源记下摘要，再签名。改一个字节就对不上。
+- **公证**是另一回事。把签好的应用上传给 Apple，自动查一遍恶意软件，通过后 Apple 发一张票据，「装订」在应用上。它不看你的功能，也不保证没有漏洞。
+- 两样缺一样，从网上下载的应用双击就打不开。用户要去「系统设置 → 隐私与安全」（macOS 26 及更早的版本叫「隐私与安全性」）里单独放行，多数人到这一步就放弃了。
+
+没有证书也能做**临时签名**，身份写 `-`。它能查出包有没有被改过，说不出是谁签的。这是对打好的包运行两条系统命令的结果：
+
+```text title="运行输出（节选，路径有省略）"
+$ codesign -dv TravelPolicyDesk.app
+Identifier=dev.mll.travel-policy-desk
+Signature=adhoc
+TeamIdentifier=not set
+
+$ spctl -a -vv TravelPolicyDesk.app
+TravelPolicyDesk.app: rejected
+```
+
+`codesign` 认得这个签名，`spctl` 模拟的是「别人下载后双击」，它拒绝了。所以自己电脑上能打开，说明不了同事也能打开：你刚打出来的包没有「从网上下载」的标记，系统不查它。
+
+临时签名有一个坑。正式签名默认开着**强化运行时**，它要求主程序和加载的框架来自同一个团队。临时签名没有团队，开着就打不开，报 `different Team IDs`。所以练习用的签名要把它关掉，正式签名不能关，关了过不了公证。
+
+改掉 `app.asar` 里的一个数字，再看两边的反应：
+
+```text title="运行输出（路径有省略）"
+$ codesign --verify --deep --strict TravelPolicyDesk.app
+TravelPolicyDesk.app: a sealed resource is missing or invalid
+$ ./TravelPolicyDesk.app/Contents/MacOS/TravelPolicyDesk
+（窗口照常打开）
+```
+
+签名对不上，窗口还是开了：系统在第一次打开下载来的应用时才认真查。装好以后再被改，要靠 Electron 自己。它的程序里留了一排编译开关，叫 **fuses**，打包时翻，翻完再签名。读一下默认值：
+
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/examples/read-fuses.mjs" region="fuses" title="examples/read-fuses.mjs"
+```
+
+```text title="运行输出"
+开 RunAsNode
+开 EnableNodeOptionsEnvironmentVariable
+开 EnableNodeCliInspectArguments
+关 EnableEmbeddedAsarIntegrityValidation
+关 OnlyLoadAppFromAsar
+```
+
+`RunAsNode` 开着，意思是设一个环境变量，你的应用就变成了 Node，能执行任何脚本，用的还是你的签名和用户给你的权限。正式发布时关掉前三个，打开后两个，让程序启动时核对 `app.asar`，也不加载归档以外的代码。翻开关用 `@electron/fuses`，Forge 有现成的插件。本课没有装它，只看不改。
+
+### 更新清单：先核对签名，再看内容
+
+客户端定期从**更新源**取一份清单，上面写着最新版本、安装包地址和摘要。它就是一个静态文件，放在对象存储上就行。
+
+摘要能查出「包和清单对不对得上」，查不出「清单是谁写的」。能改安装包的人，多半也能改旁边的清单，把摘要一起换掉。HTTPS 只保证你连的是那台服务器，服务器自己被攻破时帮不上忙。
+
+办法是给清单签名。私钥只在发布任务里，公钥打进应用。服务器上只有签好的结果，攻破它也签不出新的：
+
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/examples/signed-manifest.mjs" region="sign" title="examples/signed-manifest.mjs"
+```
+
+```text title="运行输出"
+原文： true
+换掉摘要： false
+换掉摘要，用自己的密钥重签： false
+内容没变，重新排版： false
+去年签的 1.8.0： true
+```
+
+最后两行各有一个教训。
+
+**签名算在字节上，不算在内容上。** 解析成对象再 `JSON.stringify`，空格和换行变了，签名就对不上。所以更新源返回的是一个信封，`payload` 是清单的原文，当字符串存着，核对完再解析：
+
+```text title="更新源返回的信封"
+{"payload":"{\"version\":\"1.10.0\",…}","signature":"base64…"}
+```
+
+顺序也不能反。先解析、后验签，等于让没核对过的内容先进了程序。
+
+**旧清单的签名永远有效。** 攻击者造不出新清单，但能把去年那份原样放回去，让用户「更新」回有漏洞的 1.8.0。这叫**降级攻击**，签名拦不住，要靠下一节的规则：从不提供比现在旧的版本。
+
+后面 [8.19](/stage-8/8-19-tauri-permissions-updates/) 用 Tauri 的更新插件再做一遍，签的是安装包和版本号，不签清单。两种做法防的是同一件事。清单签名多一个好处：最低版本和放量比例也一起受保护。
+
+### 该不该给这台设备
+
+清单可信，还要判断给不给。先是版本号，它看着像小数，其实是三个整数：
+
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/examples/compare-versions.mjs" region="compare" title="examples/compare-versions.mjs"
+```
+
+```text title="运行输出"
+1.8.0 → 1.9.0  按文字 true，按小数 true，逐段 true
+1.9.0 → 1.10.0  按文字 false，按小数 false，逐段 true
+1.9.0 → 1.9.1  按文字 true，按小数 false，逐段 true
+```
+
+麻烦在于 1.10 之前按文字比一直是对的。等你发现，1.9.0 的用户已经收不到任何更新了，包括修这个错误的更新。
+
+再是**分批放量**。新版先给 10% 的设备，看一天错误率，再放到 30%、100%。做法是给每台设备一个固定的格子，0 到 99，格子号小于比例就给：
+
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/examples/rollout.mjs" region="rollout" title="examples/rollout.mjs"
+```
+
+```text title="运行输出"
+放 10%： 119 台
+放 30%： 332 台，包含先前那批 true
+放  0%： 0 台
+下一版也放 10%： 104 台，两次都轮到 6 台
+每次重新抽 10%，一天后超过八成的设备都拿到了： true
+```
+
+格子号由设备编号和版本号算哈希得来。带上版本号，每次先试的就是不同的一批人。设备编号是第一次启动时随机生成的，只用来分组，不要拿硬件序列号或账号来算。
+
+最后是两个相反的开关：
+
+- **最低版本**：接口不兼容、有严重漏洞时，低于它的必须更新，不等放量。
+- **停止**：发现新版有问题，把放量调到 0，谁都不再给，低于最低版本的也不给。已经装上的收不回来，只能发一个更高的版本修好它。
+
+### 下载、核对、换掉自己
+
+<Figure
+  name="stage-5/5-17-electron-packaging/update-states"
+  alt="一次更新的状态，从上到下是 checking、available、downloading、ready、installing，最后新版启动。checking 取清单并先核对签名，不用更新时到 none，untrusted 或 network 时重新检查。available 和 ready 在等用户，可以停很久。downloading 边收边算摘要，设三个上限，stalled 或 corrupt 时丢掉收到的内容，重新下载。installing 再核对一遍并换掉应用包，失败时把旧版放回原处，install_failed 可以重新安装。新版的页面加载好了，才删掉旧版。"
+  caption="图 2　每一步失败都知道从哪里重来"
+/>
+
+下载要设三个上限，少一个就有办法让它永远不结束：
+
+| 上限 | 挡住什么 |
+| --- | --- |
+| 空闲时间 | 连着，但不再发数据 |
+| 总时间 | 每隔几秒发一个字节 |
+| 大小 | 一直发，直到写满硬盘 |
+
+收到的内容先写进临时文件名，核对过才改成正式名字。这样目录里只要有正式名字的文件，它就完整下载过。安装之前还要再核对一遍，因为用户可能过了三天才点「重启并安装」。
+
+换程序时，macOS 允许给正在运行的应用包改名，已经打开的文件不受影响。旧的改名挪开，新的改名放进来，第二步失败就把旧的挪回去：
+
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/solution/desktop/install.mjs" region="replace" title="desktop/install.mjs"
+```
+
+`assertSameApp` 用 `codesign` 和 `Info.plist` 确认包里还是同一个应用、版本就是清单写的那个。正式签名之后，还应该核对团队编号。
+
+有两种情况会装不上：没有权限写应用所在的目录，或者用户直接在「下载」里双击运行，系统把它放在只读的临时位置。所以要请用户先把应用拖进「应用程序」，`app.isInApplicationsFolder()` 可以查。
+
+旧版留着不删，等新版的页面真的加载好了，再和下载的包一起清理：
+
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/solution/desktop/main.mjs" region="page-ready" title="desktop/main.mjs"
+```
+
+这两段里的 `rm` 来自 `original-fs`，不是 `node:fs/promises`。Electron 改过 Node 的 `fs`，把 `.asar` 文件当成目录，这样才能直接读归档里的文件。但用它删应用包时，`app.asar` 会剩下，还会抛 `ENOTEMPTY`。`original-fs` 是没改过的那一份。
+
+新版一打开就崩溃时，它没有机会把自己换回去，得有旁边的程序替它数启动次数。这个启动守护在 8.19 里写。本课只做到「旧版还在旁边，改个名就能用」。
+
+Electron 自带一个 `autoUpdater`，把检查、下载、安装全包了。没有特殊要求时应该先用它：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/examples/built-in-updater.ts" region="built-in" title="examples/built-in-updater.ts"
+```
+
+它在 macOS 上要求应用已经正式签名，在 Windows 上要配合对应的安装程序，Linux 上没有实现。放量、最低版本和停止由服务端决定给不给，客户端看不到。本课自己写一遍，是为了在没有证书的电脑上把每一步看清楚。
+
+### 更新之后，用户的数据怎么办
+
+程序能换回旧版，数据不一定能。1.10.0 把笔记换成新格式存了，退回 1.9.0 就读不懂了，更糟的是读不懂还照样保存，把新数据盖掉。
+
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/examples/data-migration.mjs" region="migrate" title="examples/data-migration.mjs"
+```
+
+```text title="运行输出"
+1.9.0 打开： { format: 1, notes: [ '住宿 650 元' ] }
+1.10.0 打开： {"format":2,"notes":[{"text":"住宿 650 元","tags":[]}]}
+退回 1.9.0： 格式 2 太新，请更新应用
+1.11.0 打开： TypeError
+文件还是格式 2
+目录里： notes.json  notes.json.v1  notes.json.v2
+```
+
+三条规则：数据里写格式号；转换之前留备份，全部转换成功才替换；旧程序遇到新格式只提示，不写入。「旧程序遇到新格式」这条要从**第一个版本**就写上，等到出了新格式再补，发出去的旧版已经改不了了。
+
+### 用链接唤起应用
+
+`mll-workbench://` 这样的链接，要先告诉系统归谁打开。macOS 看 `Info.plist`，打包时写进去，运行时加不了。Windows 由安装程序写注册表，也可以在启动时调用 `app.setAsDefaultProtocolClient`。Linux 写在 `.desktop` 文件的 `MimeType` 里。
+
+链接到主进程的路有三种，要看用户点的时候应用是什么样子：
+
+<Figure
+  name="stage-5/5-17-electron-packaging/link-arrival"
+  alt="链接到达的三种情况，都先进收件箱。应用没开时，macOS 触发 open-url，早于 ready，Windows 和 Linux 放在 process.argv 里。应用开着时，macOS 触发 open-url，Windows 和 Linux 触发 second-instance。开着但没有登录时，事件一样，但页面还不能显示制度。收件箱解析链接，不认识的丢掉，只留最新的一条，等窗口和登录都就绪，再交给页面。交出去就清掉，只打开一次，能不能看由服务端决定。"
+  caption="图 3　先存下来，再等时机"
+/>
+
+```js file="../../../../lessons/stage-5/5-17-electron-packaging/solution/desktop/main.mjs" region="links" title="desktop/main.mjs"
+```
+
+`open-url` 在顶层登记，放进 `whenReady` 里就晚了，冷启动的那一条会丢。`requestSingleInstanceLock` 保证只有一个应用在跑，后开的那个把参数交出来就退出。
+
+链接是谁都能写的。网页、邮件、聊天消息里都能放一条，用户点一下就到了你的主进程。所以它**只能表达「去看哪一页」**，不能表达「做一件事」。`mll-workbench://approve?id=42` 这样的链接，等于让任何网页都能替用户点批准。版本号写在链接里，工单里引用的就一直是当时那一版。能不能看，仍由服务端按当前账号判断。
 
 ## 动手写
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.17" />
 
-<Command step={2} title="查看当前通过的要求" command="pnpm lesson test 5.17" />
+窗口、页面、换程序和打包脚本都写好了，要改的是 `workspace/5.17/src/` 下的七个文件。起始代码能运行，每一处都是常见的省事写法，判题满足 0 条。每个文件开头的类型保留不动，标着 `TODO` 的函数整个换掉。
 
-起始项目已经给了桌面窗口、桥接、打包脚本和冒烟自检。要补全的是 `workspace/5.17/src` 下的三个模块。每步结束后从仓库根目录重新判题。打包先要下载本平台的 Electron，判题本身可离线运行。
+### 第 1 步 · 打包配置
 
-### 第 1 步 · 让打包脚本只读取暂存目录
+改 `packaging.ts`，把 `packageOptions` 换成下面两段。每个选项都对应图 1 里的一处：
 
-在 `src/packaging.ts` 保留导入和 `PackageInput`，替换 `packageOptions`。单独指定输入、输出和下载缓存。传入下载的 Electron 版本与本机架构，固定应用名和 Bundle ID，开启 ASAR。
-
-```ts file="../../../../lessons/stage-5/5-17-electron-packaging/examples/steps/step1/src/packaging.ts" lines="11-23" title="src/packaging.ts · packageOptions"
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/packaging.ts" region="options"
 ```
 
-`scripts/package-mac.mjs` 先复制文件，把三个供 Electron 加载的 TypeScript 文件转成 JavaScript，再把选项交给 Packager。生成的 .app 用 `ditto` 压成 ZIP。此步通过 **2 条**要求。此时已经可以打包并打开窗口，版本和链接行为接下来再补。
+`electronZipDir` 指向本机已有的 Electron 压缩包。不写它，Packager 会自己联网下载，在发布任务里就成了一个说不清来源的输入。
 
-### 第 2 步 · 在版本比较前校验更新记录
+签名单独写。两个环境变量都没有，是练习，用临时签名。只有一个，多半是忘了配，停下来：
 
-打开 `src/update.ts`，保留两个导出类型。删去占位的 `decideUpdate`，把分段解析和比较函数接在类型下面。按课堂约定每段最多 9 位，并在转成数字前检查前导零和格式。相等时继续比较下一段，三段相等时无需更新。
-
-```ts file="../../../../lessons/stage-5/5-17-electron-packaging/examples/steps/step2/src/update.ts" lines="11-24" title="src/update.ts · 版本解析与比较"
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/packaging.ts" region="signing"
 ```
 
-接着在这两个辅助函数下定义 `decideUpdate`。对整个更新记录做校验后再检查平台、架构和渠道。三个目标都匹配时，旧版本和当前版本都返回 `up-to-date`。页面据这些状态渲染不同的提示。
+`continueOnError` 默认是 `true`，签名失败只打印一行警告，照样交出没签名的包，发布任务还是绿的。所以要写成 `false`。
 
-```ts file="../../../../lessons/stage-5/5-17-electron-packaging/examples/steps/step2/src/update.ts" lines="26-47" title="src/update.ts · decideUpdate"
+运行 `pnpm lesson test 5.17`，应满足 **3 条**。
+
+### 第 2 步 · 清单和决策
+
+先改 `version.ts`，整个换掉。比较之前先确认两边都是三段数字，认不出来就报错，不要让 `NaN` 参加比较：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/version.ts" region="version"
 ```
 
-此时通过 **5 条**要求。从仓库根目录运行 `pnpm lesson demo 5.17 --mine`，第一幕会区分新版本、旧版本、架构、渠道和格式错误。
+再改 `manifest.ts`。文件开头加上导入：
 
-### 第 3 步 · 校验权限边界上的路由，保留合法输入
-
-打开 `src/policy-link.ts`，保留 `PolicyRoute`。替换它下面的两个函数。先匹配完整的链接，再把版本号放进结构化路由。课堂指定了两版文档，拒绝重复参数、任意跳转目标以及经路径归一化才成立的链接。收件箱每次只在解析成功后更新，坏链接不会清掉之前存下的结果。
-
-```ts file="../../../../lessons/stage-5/5-17-electron-packaging/examples/steps/step3/src/policy-link.ts" lines="7-28" title="src/policy-link.ts · 解析链接并记住最新路由"
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/manifest.ts" region="imports"
 ```
 
-`desktop/main.mjs` 已接收打开事件。在窗口完成 `loadFile` 之前，真实事件或模拟冷启动参数只往收件箱写。加载完成后，主进程向 preload 订阅的通道发送当前路由。界面上的预览按钮直接调用同一个解析函数，展示通过解析的那一份文档。此时通过 **7 条**要求。
+替换 `readManifest`。Ed25519 自带摘要算法，`verify` 的第一个参数写 `null`：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/manifest.ts" region="read"
+```
+
+文件末尾加上字段检查。签名对了也要查，因为发布脚本也会写错：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/manifest.ts" region="shape"
+```
+
+最后改 `update.ts`。第一行加上 `import { createHash } from 'node:crypto';`，替换 `bucketOf`：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/update.ts" region="bucket"
+```
+
+替换 `decideUpdate`。`rollout === 0` 放在 `required` 之后单独判断，是因为停止比强制更新更优先：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/update.ts" region="decide"
+```
+
+再判一次，应满足 **7 条**。
+
+### 第 3 步 · 下载和更新流程
+
+改 `download.ts`。换掉开头的导入：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/download.ts" region="imports"
+```
+
+替换 `verifyPackage`。用流来算摘要，一百多兆的包不会整个进内存：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/download.ts" region="verify"
+```
+
+替换 `downloadPackage`。`idle.refresh()` 在每次收到数据时重新计时，`total` 从头到尾只计一次：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/download.ts" region="download"
+```
+
+文件末尾加上 `writeStream`。大小一超就停，不等收完：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/download.ts" region="write"
+```
+
+再改 `updater.ts`。第一行后面加上 `import { UpdateError } from './update-error.ts';`，替换 `createUpdater`。它像一个手写的 reducer，`state` 只由 `move` 改，每个动作先用 `allows` 看现在轮不轮得到自己：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/updater.ts" region="moves"
+```
+
+接着是返回的对象，先写 `check`。改状态在第一个 `await` 之前，所以连点两次时，第二次看到的已经是新状态：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/updater.ts" region="check"
+```
+
+后面接着写 `download` 和 `install`：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/updater.ts" region="steps"
+```
+
+应满足 **11 条**。运行 `pnpm lesson demo 5.17 --mine`，前两幕应和课文开头的输出一致。
+
+### 第 4 步 · 链接
+
+改 `policy-link.ts`。先替换 `parsePolicyLink`：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/policy-link.ts" region="parse"
+```
+
+这里不用 `new URL`。它会替你整理：`travel/../finance` 变成 `finance`，重复的参数取第一个。整理之后看着正常，和用户看到的那条已经不一样了。整条匹配，多一个字符都不认。
+
+再替换 `createLinkInbox`：
+
+```ts file="../../../../lessons/stage-5/5-17-electron-packaging/solution/src/policy-link.ts" region="inbox"
+```
+
+`deliver` 先清掉 `pending` 再调用 `open`，同一条就不会打开两次。应满足 **13 条**。
 
 ## 常见错误
 
-### 产物落在练习目录
+### 装着 1.9.0 的电脑一直收不到 1.10.0
 
-打包选项没有把 `out` 指到分配好的临时输出目录。把 `dir` 指到明确复制过的暂存目录，把 `out` 指到独立的输出目录。第 1 条要求会核对这些路径，也会检查应用是否启用了 ASAR。
+版本号按文字或小数比，`1.10.0` 排在 `1.9.0` 前面，应用以为自己已经是最新的。拆成三段，逐段按数字比。不要把三段拼成一个大整数，某一段超过 999 就会进位出错。
 
-### 1.10.0 被判断成旧版本
+### 有人换掉清单里的摘要，改过的包照样能装
 
-直接比较两个字符串时，程序会先看到 `1.1` 小于 `1.9`。拆开成数值之后比较各段，次版本 10 大于 9。第 3 条要求覆盖这组输入。
+只核对了包的摘要，没有核对清单的签名。包和摘要一起换掉，两边对得上。用打进应用的公钥先核对 `payload` 的原文，通过了再解析。公钥不能从更新源取，那样攻击者会连公钥一起换。
 
-### 不同架构也显示「有可用版本」
+### 下载停在一半，进度条再也不动
 
-先判断版本号，然后在版本变新时直接返回。客户端还需要检查发布目标，更新器才知道这个包能否在本机运行。第 4 条分别更换平台、架构和渠道，都会复现这类提前返回。
+连接没断、对方不发数据，`for await` 就一直等。Node 的 `fetch` 要连续五分钟没有数据才会自己放弃，每隔几分钟来一个字节就永远不会。用 `AbortController` 设空闲上限和总时长，到时放弃，状态变成 `failed`，按钮还能再点。
 
-### 点了两版文档的混合链接，页面仍然打开条款
+### 放量从 10% 调到 30%，有的设备刚看到的更新又没了
 
-只取 `searchParams.get('version')` 会只看到第一个值，即使链接带了两个版本。课堂协议要求整个链接与约定相符，第 6 条会传入重复版本或额外参数。
+每次检查都重新抽签，或者把比例也算进了哈希。格子号只能由设备编号和版本号决定，比例只用来比大小，放大时原来的设备才都还在。
 
-### 启动后本来要打开的条款不见了
+### 点了制度链接，应用打开了，却停在首页
 
-收到坏链接时直接覆盖收件箱，会把等待显示的合法结果替换成空值。第 7 条先给第 3 版，再给错误链接，等窗口来读时仍须得到第 3 版。
+链接比窗口先到。这时直接发给页面，没有人在听，消息就丢了，也不会报错。先存进收件箱，页面装好监听之后告诉主进程，再送过去。没有登录时也一样，登录完成再打开。
+
+### 签名失败了，打包命令照样报成功
+
+`osxSign.continueOnError` 默认是 `true`。证书过期、钥匙串锁着，都只多一行警告，用户下载以后才发现打不开。写成 `false`，再在发布任务最后跑一遍 `codesign --verify` 和 `spctl -a`。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="ZIP 解压后一打开就报找不到页面，哪一步最适合先验证打包输入？"
-  options={['检查暂存目录是否复制了桌面页面', '给 ZIP 增加一个更长的平台名称', '去更新源删除旧版本的发布记录', '把应用版本改成 Electron 的版本']}
-  answer={1}
-  explanation="暂存目录决定打包内容。先确认入口页有没有进入暂存目录，重命名 ZIP 不会改变应用归档中的资源。"
-/>
-
-<Quiz
-  type="single"
-  question="本机是 1.9.0 darwin / arm64 / stable，发布端给出 1.10.0 darwin / arm64 / beta。课堂程序该显示什么？"
-  options={['版本号有效且大于当前版本，可以更新', '版本记录无效，beta 不是可用字段', '与当前安装的发布渠道不匹配', '无需更新，1.10.0 的次版本小于 9']}
-  answer={3}
-  explanation="两条记录的三段版本号都有效，但 beta 和 stable 是不同渠道，版本更高也不能自动跨过去。"
-/>
-
-<Quiz
-  type="single"
-  question="macOS 应用带有 ASAR，团队想给外部用户发包。下一步与发布者身份相关的是哪项？"
-  options={['增大 ZIP 压缩率，让归档内容更难读', '用发布者证书签名并按正式流程公证', '给新版本换一个新的应用 Bundle ID', '把本地开发密钥复制进桌面应用目录']}
+  question="更新服务器被攻破，对方换掉了安装包和清单里的摘要。应用里已经打进了公钥，会怎么样？"
+  options={[
+    '下载之后摘要对不上，包被丢掉，状态是 corrupt',
+    '清单的签名对不上，还没有开始下载就停下',
+    '安装时系统的代码签名对不上，应用打不开',
+    'HTTPS 证书对不上，连接在一开始就断开',
+  ]}
   answer={2}
-  explanation="签名负责身份和内容完整性，公证是额外的审核。ASAR 和 ZIP 都解决文件归档问题，压缩率与发布者身份无关。"
+  explanation="摘要写在清单里，清单变了，签名就对不上，readManifest 抛出 untrusted。摘要和包是一起换的，所以第一项不会发生。服务器还是那台服务器，证书没有问题。"
 />
 
 <Quiz
   type="single"
-  question="程序还在加载窗口，先收到第 2 版链接，又收到带两个 version 参数的链接。加载结束后应该看到什么？"
-  options={['未知版本，因为两个打开事件互相抵消', '重复参数中的最后一个版本号', '两条打开请求都被推迟到下次启动', '先前通过校验的第 2 版条款']}
+  question="读信封时，为什么要对 payload 的原文验签，而不是解析成对象再 JSON.stringify 一次？"
+  options={[
+    '解析之后字段的顺序会按字母重新排列',
+    'verify 只接受字符串，不接受 Buffer',
+    '为了少解析一次，让检查更新快一些',
+    '签名算在字节上，重新拼出来的字节可能不同',
+  ]}
   answer={4}
-  explanation="先校验再写收件箱，重复参数的链接会被拒绝。不能按 URL 的参数顺序决定用户最后看的合法条款。"
+  explanation="空格、换行、数字的写法变一点，字节就不同，签名就对不上。JSON.parse 不会按字母排序，verify 接受的正是 Buffer。"
 />
 
 <Quiz
   type="single"
-  question="正式应用已经收到 update-downloaded，工作台还有一份未保存的报告。准备重启时哪种顺序合适？"
-  options={['确认重启并保存报告，再调用 quitAndInstall', '先调用 quitAndInstall，再打开保存对话框', '收到事件就清空待保存状态，直接退出程序', '再启动一次 checkForUpdates 处理未保存状态']}
+  question="1.10.0 放量到 30% 时发现会丢数据，你把放量调成 0。这时会怎样？"
+  options={[
+    '没装的不再收到，装了的要等更高的版本来修',
+    '已经装上 1.10.0 的设备会自动退回 1.9.0',
+    '低于最低版本的设备照样会收到 1.10.0',
+    '已经下载好、还没安装的包会被自动删掉',
+  ]}
   answer={1}
-  explanation="更新下载完只是包已就绪。先确认并持久化报告，再触发关闭窗口和重启；重查更新不会保存工作。"
+  explanation="停止放量只影响之后的检查，应用也从不安装更旧的版本，所以要发 1.10.1 来修。本课里停止比强制更新优先。下载好的包还在，要连它一起拦住，得在安装前再检查一次清单。"
 />
 
 <Quiz
   type="single"
-  question="正式协议链接要求读取 travel 的 expense-policy 第 2 版。解析成功后，服务端用什么决定当前用户可否读取？"
-  options={['看链接是不是由系统传给主进程', '看链接参数是不是由 preload 转发', '按当前用户检查对目标知识库的权限', '看文档版本是否等于当前最新版本']}
+  question="打好的应用在你的电脑上双击就能打开，同事从网盘下载后却打不开。最可能的原因是什么？"
+  options={[
+    'app.asar 在上传的时候被网盘压缩过了',
+    '同事的电脑上没有安装 Node 和 Electron',
+    '下载来的应用要查签名和公证，本机打的不查',
+    '应用标识和同事电脑上的另一个应用重复了',
+  ]}
   answer={3}
-  explanation="协议只携带导航目标。即使主进程收到了格式合法的链接，外部程序同样能构造它。身份和授权仍要由读文档的服务检查。"
+  explanation="从网上下载的文件带着来源标记，第一次打开时系统会查签名和公证。Electron 和 Node 都在包里，不用另外安装。用 spctl -a 可以在自己电脑上提前看到结果。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些情况，要靠「总时长」上限而不是「空闲」上限来结束下载？"
+  options={[
+    '服务器每隔 5 秒发来一个字节',
+    '连接建立之后，一个字节也没有发',
+    '网速只有 2 KB/s，但一直在动',
+    '发了一半以后，对方不再说话',
+  ]}
+  answer={[1, 3]}
+  explanation="只要不断有数据，空闲计时就会一直重来，这时只有总时长管得住。一个字节都没有、或者中途不再说话，空闲上限先到。"
+/>
+
+<Quiz
+  type="single"
+  question="macOS 上，应用没有打开，用户点了制度链接。把 open-url 的监听写在 whenReady 里面会怎样？"
+  options={[
+    '应用会打开两个窗口，第二个显示制度',
+    '事件可能早于 ready，这条链接就丢了',
+    '链接会改从 process.argv 里传进来',
+    '系统会等应用准备好以后再发一次事件',
+  ]}
+  answer={2}
+  explanation="冷启动时 open-url 可能在 ready 之前触发，监听还没有装上，也不会重发。放在顶层登记，先存起来。从 process.argv 传进来是 Windows 和 Linux 的做法。"
+/>
+
+<Quiz
+  type="single"
+  question="产品想加一条 mll-workbench://approve/RUN-42，用户从邮件里点一下就批准审批。该怎么做？"
+  options={[
+    '照做，单实例锁能保证只处理一次',
+    '照做，在链接里加上当前账号的编号',
+    '改成打开那条审批，由用户在界面上决定',
+    '照做，只要链接是从公司邮箱里点开的',
+  ]}
+  answer={3}
+  explanation="谁都能写出这样的链接，网页也能自己触发它，主进程分不清是谁点的。链接只负责导航，要做的事由用户在界面上看清内容再确认。"
 />
 
 ## 练习
 
-自动判题读取下面 7 条行为，可在没有桌面窗口的环境中运行。
+判题用本机的假服务器和临时目录，不启动 Electron，也不真的打包。签名和公证只检查选项写得对不对，真正的签名要有证书才能试。要求如下：
 
-- 打包使用暂存目录并把资源归档输出到临时目录
-- 桌面包固定应用身份并沿用给定的运行时与 CPU 架构
-- 按数值逐段比较版本，只提供比已安装版本新的更新
-- 平台、架构、渠道任意一项不匹配就不提供更新
-- 更新记录缺字段、字段无效或版本格式不兼容时报告无效记录
-- 只把规范的制度链接转换成包含知识库、文档与版本的路由
-- 保留窗口就绪前收到的最新合法路由且坏链接不会覆盖它
+1. 打包只读暂存目录，代码归档成 app.asar，运行时来自核对过的目录
+2. 应用名和标识固定，版本和架构来自输入，并登记 mll-workbench 协议
+3. 没有证书时用临时签名，正式发布时签名和公证必须配齐，签名失败就停下
+4. 更新清单先核对签名，签名不对或内容不合约定都不采用
+5. 按数字逐段比较版本，平台、架构和渠道都对得上才提供更新
+6. 按设备分批放量，放大比例时先前的设备都还在，调到 0 就停止
+7. 低于最低版本时必须更新，不受放量比例影响，并且从不提供更旧的版本
+8. 下载的包核对过大小和摘要才留下，留下的包不重复下载，安装前能再核对一遍
+9. 服务器一直发、不再发、发得太慢或中途断开时放弃下载，不留下半个文件
+10. 更新按检查、下载、安装依次进行，重复点击不会做第二遍
+11. 每一步失败都给出原因，并且能从失败的那一步重来
+12. 链接只能打开制度的某一版，多带参数、换动作或不规范的写法都不认
+13. 窗口没好或者没登录时先记住最新的链接，准备好之后只打开一次
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.17" />
 
 <Command step={2} title="判题" command="pnpm lesson test 5.17" />
 
-<Command step={3} title="回放自己的实现" command="pnpm lesson demo 5.17 --mine" />
+<Command step={3} title="看自己的三幕" command="pnpm lesson demo 5.17 --mine" />
 
-### 在 macOS 验证 ZIP
+### 在 macOS 上打出真正的应用
 
-从仓库根目录执行。命令会在系统临时目录生成应用包和安装归档，无需账号或签名凭据。
+这一段只能在 macOS 上做，不影响判题。它要用 Electron 的运行时压缩包，约 120 MB。命令先在本机找，核对摘要，找不到就停下并告诉你怎么下载，不会自己联网。照提示下载的压缩包留在 `~/Library/Caches/electron`，别的 Electron 项目也会用它，确定不用了再删：`rm -r ~/Library/Caches/electron`。
 
-<Command step={1} title="打包本机架构" command="npm run package:mac --prefix workspace/5.17" />
+<Command step={1} title="打包" command="npm run package:mac --prefix workspace/5.17" />
 
-把命令输出的「安装归档」路径填进第一行。用 `ditto` 解压到另一个临时目录，再运行里面的程序，可验证归档里有没有漏文件。正式分发的 ZIP 内含已签名并通过公证的 `.app`，解压后可以将应用移入「应用程序」目录。本课直接运行刚解压的那份。参见 [Apple 公证工作流](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow#Staple-the-ticket-to-your-distribution)。
+应用在 `workspace/5.17/build/` 下面。用链接打开它，`-a` 指明用哪个应用：
 
 ```bash
-archive="/替换成输出的安装归档路径"
-verify_dir="$(mktemp -d)"
-ditto -x -k "$archive" "$verify_dir"
-"$verify_dir/TravelPolicyDesk.app/Contents/MacOS/TravelPolicyDesk" 'mll-workbench://policy/travel/expense-policy?version=2'
+cd workspace/5.17/build/TravelPolicyDesk-darwin-*
+open -a "$PWD/TravelPolicyDesk.app" 'mll-workbench://policy/travel/expense-policy?version=2'
 ```
 
-窗口初次打开应显示第 2 版、每晚 650 元。点「检查」查看 1.10.0，再切到「另一架构」检查。把链接的 `version=2` 改为 `version=3` 并预览，会读出 710 元。多加一个查询参数，界面会报链接格式有误，原来的第 3 版仍在。
+窗口出来后制度那一栏还是空的，因为没有登录。点「登录」，第 2 版的 650 元才出现。窗口开着时，把 `version` 改成 1 再打开一次，不会多出一个窗口，内容换成 500 元。也可以去掉 `-a` 和应用路径，看系统能不能按协议找到它。
 
-也可在同一条启动命令末尾加 `--smoke`，在隐藏窗口中运行这组打包自检。关闭窗口或等自检退出后，再运行同一应用的另一种启动方式。
+打开过的应用会登记在系统里。看完先退出应用，在同一个目录注销它，再回到仓库根目录，删掉 `build/`：
 
-```text title="运行输出"
-打包自检通过 · 冷启动回读第 2 版，切换到第 3 版，拒绝无效链接，区分新版本与另一架构
+```bash
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$PWD/TravelPolicyDesk.app"
+cd -
+rm -r workspace/5.17/build
 ```
+
+再看它更新自己。下面的命令打出 1.9.0 和 1.10.0 两个应用，生成一对实验密钥，起一个本机更新源，然后打开 1.9.0，替你点登录、检查、下载和安装。窗口不会显示，结束后临时文件都会删掉：
+
+<Command step={2} title="从 1.9.0 更新到 1.10.0" command="npm run release:lab --prefix workspace/5.17 -- --auto" />
+
+```text title="运行输出（节选）"
+1.9.0 的页面已经可用
+打开 expense-policy 第 2 版
+更新 checking
+更新 available
+更新 downloading
+更新 ready
+更新 installing
+1.10.0 的页面已经可用
+更新 checking
+更新 none
+```
+
+最后两行是新版自己又查了一次，已经没有更新了。去掉 `--auto` 会显示窗口，由你自己点。末尾再加 `--tamper`，服务器发出的包就有一个字节被改过：
+
+```text title="运行输出（节选）"
+更新 downloading
+更新 failed corrupt
+```
+
+两段都看完，退出应用，再删掉它留在主目录里的两处东西：
+
+```bash
+rm -r "$HOME/Library/Application Support/travel-policy-desk"
+defaults delete dev.mll.travel-policy-desk
+```
+
+第一处是 Electron 的 `userData`，放着设备编号、下载的安装包和 Chromium 的缓存。目录名取自 `package.json` 的 `name`，写了 `productName` 就用 `productName`。第二处是 macOS 替应用存的偏好设置，名字是 Bundle ID。删掉 `.app` 不会带走它们，做自己的应用时，卸载说明里也要写上。
+
+### 正式发布还差什么
+
+有 Apple Developer 账号时，先把公证用的凭据存进钥匙串，密码会在终端里另外问，不写在命令里：
+
+```bash
+security find-identity -v -p codesigning
+xcrun notarytool store-credentials mll-notary --apple-id 你的账号 --team-id 你的团队编号
+```
+
+然后设好两个环境变量再打包，最后从别人的角度查一遍：
+
+```bash
+export MAC_SIGN_IDENTITY='Developer ID Application: 你的名字 (团队编号)'
+export MAC_NOTARY_PROFILE=mll-notary
+npm run package:mac --prefix workspace/5.17
+spctl -a -vv workspace/5.17/build/*/TravelPolicyDesk.app
+xcrun stapler validate workspace/5.17/build/*/TravelPolicyDesk.app
+```
+
+Windows 上对应的是代码签名证书和 SmartScreen，用 Packager 的 `windowsSign` 选项，签完应用还要签安装程序。
+
+选做，不判题：
+
+- 安装前再取一次清单，这个版本已经停止放量就不装。
+- 用 `Range` 请求接着上次的位置下载。想清楚：断点之前的内容怎么核对。
 
 ## 小结
 
-- 桌面包带应用资源和特定平台的 Electron，发布流程再处理安装产物和更新源。
-- 课堂更新决策依次校验格式、安装目标和数字版本。正式安装在对应更新器的下载完成之后。
-- 协议输入先在主进程变成允许的路由。窗口可以稍后加载，文档仍按引用里的精确版本读取。
+- 应用包里 99% 是 Electron。自己的代码在 `app.asar` 里，谁都能读，不放密钥。
+- 代码签名说明是谁做的、有没有被改过，公证说明 Apple 查过，清单签名说明更新是你发布的。三样不能互相代替。
+- 清单先验签再解析，签名算在原文的字节上。旧清单的签名仍然有效，所以从不提供更旧的版本。
+- 放量按设备和版本算出固定的格子，放大时只增不减，调到 0 就停。
+- 下载限制空闲时间、总时间和大小，核对过才改成正式名字，安装前再核对一遍。旧版等新版能用了再删。
+- 数据里写格式号，转换之前留备份，旧程序遇到新格式不写入。
+- 链接只表达导航。先存下最新的一条，等窗口和登录都就绪，只打开一次。
 
 ## 延伸阅读
 
-- [Electron 打包指南](https://www.electronjs.org/docs/latest/tutorial/tutorial-packaging)
-- [Electron 代码签名](https://www.electronjs.org/docs/latest/tutorial/code-signing)
-- [Electron 更新指南](https://www.electronjs.org/docs/latest/tutorial/updates)
-- [Electron 协议唤起](https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app)
+<ReadingList
+  links={[
+    { title: 'Electron：打包应用', href: 'https://www.electronjs.org/docs/latest/tutorial/application-distribution' },
+    { title: 'Electron：代码签名', href: 'https://www.electronjs.org/docs/latest/tutorial/code-signing' },
+    { title: 'Electron：更新应用', href: 'https://www.electronjs.org/docs/latest/tutorial/updates' },
+    { title: 'Electron：autoUpdater API', href: 'https://www.electronjs.org/docs/latest/api/auto-updater' },
+    { title: 'Electron：Fuses', href: 'https://www.electronjs.org/docs/latest/tutorial/fuses' },
+    { title: 'Electron：用链接唤起应用', href: 'https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app' },
+    { title: 'Electron：原生模块', href: 'https://www.electronjs.org/docs/latest/tutorial/using-native-node-modules' },
+    { title: 'Apple：分发前公证 macOS 软件', href: 'https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution' },
+  ]}
+/>

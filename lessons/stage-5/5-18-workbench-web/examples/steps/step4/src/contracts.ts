@@ -43,6 +43,8 @@ export type AgentEvent = {
 }[EventType];
 
 export type LogEntry = { event: AgentEvent; evidence?: Citation[]; refusal?: string };
+/** 一次核对的全部记录。存进浏览器、恢复、回放都用它 */
+export type RunRecord = { id: string; question: string; entries: LogEntry[] };
 export type Status = 'idle' | 'running' | 'waiting_approval' | 'completed' | 'failed' | 'cancelled';
 export type NodeId = 'ask' | 'review' | 'save';
 export type NodeState = 'ready' | 'active' | 'done' | 'failed' | 'skipped';
@@ -53,7 +55,6 @@ export type RunView = {
   approval: { callId: string; args: ReportArgs } | null;
   report: ReportArgs | null;
   issue: string;
-  phase: NodeId | null;
   nodes: { id: NodeId; title: string; state: NodeState }[];
 };
 export type SourceState = {

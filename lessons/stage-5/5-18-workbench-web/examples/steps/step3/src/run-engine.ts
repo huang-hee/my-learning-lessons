@@ -6,13 +6,14 @@ import type {
   LogEntry,
   Payloads,
   ReportArgs,
+  RunRecord,
   Session,
   SourceState,
 } from './contracts.ts';
 import { KnowledgeError, verifiedExcerpt } from './knowledge.ts';
 import { project } from './projection.ts';
 
-type Run = { id: string; entries: LogEntry[]; cancel: AbortController };
+type Run = RunRecord & { cancel: AbortController };
 type SourceRequest = { cancel: AbortController; state: SourceState };
 
 export const emptySource: SourceState = {
@@ -32,11 +33,11 @@ function validLength(value: string, limit: number) {
 }
 
 export class RunEngine {
-  private runs = new Map<string, Run>();
+  /** 每个会话的全部任务，最后一个是当前任务 */
+  private runs = new Map<string, Run[]>();
   private sources = new Map<string, SourceRequest>();
   private listeners = new Set<() => void>();
   private revision = 0;
-  private count = 0;
 
   private readonly knowledge: Knowledge;
 
@@ -51,8 +52,25 @@ export class RunEngine {
 
   getRevision = () => this.revision;
 
-  getRun(sessionId: string): Run | undefined {
-    return this.runs.get(sessionId);
+  /** 不写编号时取当前任务 */
+  getRun(sessionId: string, runId?: string): Run | undefined {
+    const runs = this.getRuns(sessionId);
+    return runId === undefined ? runs.at(-1) : runs.find(({ id }) => id === runId);
+  }
+
+  getRuns(sessionId: string): readonly Run[] {
+    return this.runs.get(sessionId) ?? [];
+  }
+
+  restore(sessionId: string, records: readonly RunRecord[]) {
+    void sessionId;
+    void records;
+    // 把存下来的记录合并进来，同一个任务以事件多的为准。
+  }
+
+  interrupt(sessionId: string) {
+    void sessionId;
+    // 上次没等到答复的任务，补一条失败。
   }
 
   getSource(sessionId: string): SourceState {
@@ -68,7 +86,7 @@ export class RunEngine {
   }
 
   dispose() {
-    for (const { cancel } of this.runs.values()) cancel.abort();
+    for (const { cancel } of [...this.runs.values()].flat()) cancel.abort();
     for (const { cancel } of this.sources.values()) cancel.abort();
     this.runs.clear();
     this.sources.clear();
@@ -97,7 +115,7 @@ export class RunEngine {
   }
 
   async start(session: Session, input: string): Promise<void> {
-    const previous = this.runs.get(session.id);
+    const previous = this.getRun(session.id);
     if (previous) {
       const status = project(previous.id, previous.entries).status;
       if (status === 'running' || status === 'waiting_approval') return;
@@ -106,10 +124,16 @@ export class RunEngine {
     const question = input.trim();
     if (!validLength(question, 240)) return;
     this.clearSource(session.id);
-    const run = { id: `run_${++this.count}`, entries: [], cancel: new AbortController() };
-    this.runs.set(session.id, run);
+    const run: Run = {
+      // 刷新之后、别的标签页里都不会重复
+      id: `run_${crypto.randomUUID().replaceAll('-', '')}`,
+      question,
+      entries: [],
+      cancel: new AbortController(),
+    };
+    this.runs.set(session.id, [...this.getRuns(session.id), run]);
     this.append(run, 'run.started', {});
-    const isCurrent = () => this.runs.get(session.id) === run && !run.cancel.signal.aborted;
+    const isCurrent = () => this.getRun(session.id, run.id) === run && !run.cancel.signal.aborted;
 
     try {
       const response = await this.knowledge.ask(session.kbId, question, run.cancel.signal);
@@ -146,8 +170,8 @@ export class RunEngine {
   }
 
   stop(sessionId: string, runId: string) {
-    const run = this.runs.get(sessionId);
-    if (!run || run.id !== runId) return;
+    const run = this.getRun(sessionId, runId);
+    if (!run) return;
     const status = project(run.id, run.entries).status;
     if (status !== 'running' && status !== 'waiting_approval') return;
     run.cancel.abort();
@@ -161,19 +185,46 @@ export class RunEngine {
     decision: 'approve' | 'reject',
     input: ReportArgs,
   ) {
-    void sessionId;
-    void runId;
-    void callId;
-    void decision;
-    void input;
-    // 保存当前审批决定，再依据决定记录执行结果。
+    const run = this.getRun(sessionId, runId);
+    if (!run) return;
+    const approval = project(run.id, run.entries).approval;
+    if (!approval || approval.callId !== callId) return;
+    const args =
+      decision === 'approve'
+        ? { title: input.title.trim(), body: input.body.trim() }
+        : approval.args;
+    if (
+      decision === 'approve' &&
+      (!validLength(args.title, 100) || !validLength(args.body, 2000))
+    ) {
+      return;
+    }
+
+    this.append(run, 'tool.approval_resolved', {
+      call_id: callId,
+      decision,
+      arguments: { title: args.title, content: args.body },
+    });
+    if (decision === 'approve') {
+      this.append(run, 'tool.completed', {
+        call_id: callId,
+        result: { note_id: `note_${run.id}` },
+      });
+    } else {
+      this.append(run, 'tool.failed', {
+        call_id: callId,
+        error: { code: 'tool_rejected', message: '已拒绝生成报告。' },
+      });
+    }
+    this.append(run, 'run.completed', {
+      output: decision === 'approve' ? args.body : '审批已拒绝。',
+    });
   }
 
   async readSource(sessionId: string, runId: string, citation: Citation): Promise<void> {
-    const run = this.runs.get(sessionId);
-    if (!run || run.id !== runId || !project(run.id, run.entries).citations.includes(citation)) {
-      return;
-    }
+    // 历史任务的引用也能打开，所以按编号找，不只看当前任务
+    const run = this.getRun(sessionId, runId);
+    if (!run || !project(run.id, run.entries).citations.includes(citation)) return;
 
     this.clearSource(sessionId);
     const request: SourceRequest = {
@@ -189,6 +240,6 @@ export class RunEngine {
     } catch (error) {
       request.state = { ...request.state, status: 'error', issue: errorText(error) };
     }
-    if (this.sources.get(sessionId) === request && this.runs.get(sessionId) === run) this.changed();
+    if (this.sources.get(sessionId) === request) this.changed();
   }
 }

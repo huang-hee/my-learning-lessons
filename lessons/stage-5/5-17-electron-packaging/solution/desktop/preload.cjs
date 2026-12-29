@@ -1,14 +1,20 @@
-// 沙箱内的 preload 由 Electron 提供受限的 CommonJS require。
+// 沙箱里的预加载只能 require('electron')，不能加载 Node 的内置模块
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { contextBridge, ipcRenderer } = require('electron');
 
-contextBridge.exposeInMainWorld('travelDesk', {
-  installed: () => ipcRenderer.invoke('release:installed'),
-  check: (name) => ipcRenderer.invoke('release:check', name),
-  preview: (raw) => ipcRenderer.invoke('policy:preview', raw),
-  onPolicy: (listener) => {
-    const receive = (_event, route) => listener(route);
-    ipcRenderer.on('policy:opened', receive);
-    return () => ipcRenderer.removeListener('policy:opened', receive);
-  },
+/** 订阅主进程的推送，返回取消订阅。event 不交给页面 */
+function subscribe(channel, listener) {
+  const handler = (_event, value) => listener(value);
+  ipcRenderer.on(channel, handler);
+  return () => ipcRenderer.off(channel, handler);
+}
+
+contextBridge.exposeInMainWorld('platform', {
+  checkUpdate: () => ipcRenderer.invoke('platform:check-update'),
+  downloadUpdate: () => ipcRenderer.invoke('platform:download-update'),
+  installUpdate: () => ipcRenderer.invoke('platform:install-update'),
+  setSignedIn: (signedIn) => ipcRenderer.invoke('platform:set-signed-in', signedIn),
+  pageReady: () => ipcRenderer.invoke('platform:page-ready'),
+  onUpdateState: (listener) => subscribe('platform:update-state', listener),
+  onOpenPolicy: (listener) => subscribe('platform:open-policy', listener),
 });

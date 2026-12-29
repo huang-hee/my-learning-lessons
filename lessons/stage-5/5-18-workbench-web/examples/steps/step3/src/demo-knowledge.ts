@@ -59,7 +59,7 @@ const rules: {
 
 export const demoKnowledge: Knowledge = {
   async ask(kbId, question, signal) {
-    await delay(420, signal);
+    await delay(900, signal);
     if (kbId !== 'travel') throw new KnowledgeError('http_404', '找不到指定的知识库。');
     const results = rules.filter((rule) => rule.terms.test(question));
     const [match] = results;
