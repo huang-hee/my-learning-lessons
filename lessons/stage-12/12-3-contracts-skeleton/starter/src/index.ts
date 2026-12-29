@@ -1,82 +1,134 @@
-// #region context-types
+import { createHash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+
+/** 用 Schema 检查一份数据：合格返回 null，不合格返回哪里不对。判题和示例传入 dev/validate.ts */
+export type Validate = (schema: object, data: unknown) => string | null;
+
+const id = { type: 'string', minLength: 1, maxLength: 128 };
+
+// region context-type
+/** Edge 验过身份后，随请求交给 BFF 的上下文 */
 export interface RequestContext {
   requestId: string;
   tenantId: string;
   subjectId: string;
   scopes: string[];
-  traceparent?: string;
-  runId?: string;
-  idempotencyKey?: string;
-  /** 凭据的过期时间，Unix 秒。没有过期时间的凭据不带这一项。 */
+  /** 凭据的过期时间，Unix 秒。没有过期时间的凭据不带这一项 */
   credentialExpiresAt?: number;
 }
+// endregion context-type
 
-export function makeRequestContext(input: RequestContext): RequestContext {
-  return {
-    requestId: input.requestId,
-    tenantId: input.tenantId,
-    subjectId: input.subjectId,
-    scopes: [],
+// region context-schema
+export const contextSchema = {
+  type: 'object',
+  // 改这里：现在只要是个对象就算合格
+};
+// endregion context-schema
+
+// region error-type
+export interface ErrorResponse {
+  error: {
+    code: 'invalid_request' | 'unauthorized' | 'not_found' | 'idempotency_conflict';
+    message: string;
+    requestId: string;
+    retryable: boolean;
+    details?: Record<string, unknown>;
   };
 }
-// #endregion context-types
 
-// #region error-envelope
-export type ErrorCode =
-  | 'invalid_request'
-  | 'unauthorized'
-  | 'forbidden'
-  | 'not_found'
-  | 'rate_limited'
-  | 'policy_denied'
-  | 'idempotency_conflict'
-  | 'upstream_unavailable'
-  | 'timeout'
-  | 'internal_error';
+export type ContextResult =
+  { ok: true; context: RequestContext } | { ok: false; body: ErrorResponse };
+// endregion error-type
 
-export interface ErrorEnvelope {
-  error: ErrorCode;
-  message: string;
-  requestId: string;
-  retryable: boolean;
+// region read-context
+export function readContext(text: string, requestId: string, validate: Validate): ContextResult {
+  // 改这里：as 不检查任何东西，JSON 写坏了还会直接抛异常
+  void requestId;
+  void validate;
+  return { ok: true, context: JSON.parse(text) as RequestContext };
+}
+// endregion read-context
+
+// region request-hash
+export interface RunRequest {
+  sessionId: string;
+  input: string;
+  projectId?: string | null;
 }
 
-export function makeError(
-  code: ErrorCode,
-  message: string,
-  requestId: string,
-  retryable = false,
-  details?: Record<string, unknown>,
-): ErrorEnvelope {
-  void details;
-  return { error: code, message, requestId, retryable };
+export function requestHash(request: RunRequest): string {
+  // 改这里：字段换个顺序、多个空格，指纹就变了
+  return createHash('sha256').update(JSON.stringify(request)).digest('hex');
 }
-// #endregion error-envelope
+// endregion request-hash
 
-// #region idempotency
-export interface CreateRunRequest {
+// region submission
+export interface Submission {
+  /** 这两项来自验过的请求上下文，不从请求体里读 */
   tenantId: string;
   subjectId: string;
-  idempotencyKey: string;
+  /** 做什么，比如 runs.create、tasks.create */
+  operation: string;
+  /** 客户端生成的幂等键 */
+  key: string;
   requestHash: string;
 }
 
-export function createRunKey(input: CreateRunRequest): string {
-  return input.idempotencyKey;
+export type Outcome =
+  | { status: 201; runId: string }
+  | { status: 200; runId: string }
+  | { status: 409; code: 'idempotency_conflict' };
+// endregion submission
+
+// region table
+export const createTable = `
+  CREATE TABLE idempotency (
+    tenant_id TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    key TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (key)
+  )
+`;
+// endregion table
+
+// region submit-once
+export function submitOnce(db: DatabaseSync, submission: Submission, newRunId: string): Outcome {
+  const { tenantId, subjectId, operation, key, requestHash } = submission;
+  // 改这里：只按 key 找，查和写之间还能插进别的请求
+  const saved = db.prepare('SELECT run_id FROM idempotency WHERE key = ?').get(key);
+  if (saved !== undefined) return { status: 200, runId: String(saved.run_id) };
+  db.prepare(
+    `INSERT INTO idempotency (tenant_id, subject_id, operation, key, request_hash, run_id)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(tenantId, subjectId, operation, key, requestHash, newRunId);
+  return { status: 201, runId: newRunId };
+}
+// endregion submit-once
+
+// region event-types
+/** Agent Core 发出的事件，第 2～4 阶段一直在用的外形 */
+export interface CoreEvent {
+  seq: number;
+  run_id: string;
+  type: string;
+  at: string;
+  data: Record<string, unknown>;
 }
 
-export function checkReplay(
-  savedRequestHash: string,
-  input: CreateRunRequest,
-): 'replay' | 'conflict' {
-  void savedRequestHash;
-  void input;
-  return 'replay';
+/** BFF 自己记着的：这次运行是谁、由哪个请求创建的 */
+export interface RunOwner {
+  runId: string;
+  requestId: string;
+  tenantId: string;
 }
-// #endregion idempotency
 
-// #region event-envelope
-export interface EventInput<T> {
+/** 工作台对外的事件信封 */
+export interface EventEnvelope {
+  version: 1;
   eventId: string;
   eventType: string;
   seq: number;
@@ -84,14 +136,65 @@ export interface EventInput<T> {
   requestId: string;
   runId: string;
   tenantId: string;
-  data: T;
+  data: Record<string, unknown>;
 }
+// endregion event-types
 
-export interface EventEnvelope<T> extends EventInput<T> {
-  version: number;
+// region to-envelope
+export function toEnvelope(event: CoreEvent, run: RunOwner): EventEnvelope {
+  // 改这里：编号每次都是新的，序号、时间和所属运行都没有检查
+  return {
+    version: 1,
+    eventId: crypto.randomUUID(),
+    eventType: event.type,
+    seq: event.seq,
+    occurredAt: event.at,
+    ...run,
+    data: event.data,
+  };
 }
+// endregion to-envelope
 
-export function makeEvent<T>(input: EventInput<T>): EventEnvelope<T> {
-  return { ...input, version: 0, eventType: '' };
+// region event-schema
+export const eventSchema = {
+  type: 'object',
+  required: [
+    'version',
+    'eventId',
+    'eventType',
+    'seq',
+    'occurredAt',
+    'requestId',
+    'runId',
+    'tenantId',
+    'data',
+  ],
+  properties: {
+    version: { const: 1 },
+    eventId: id,
+    eventType: id,
+    seq: { type: 'integer', minimum: 1 },
+    occurredAt: { type: 'string', format: 'date-time' },
+    requestId: id,
+    runId: id,
+    tenantId: id,
+    data: { type: 'object' },
+  },
+  // 改这里：生产方加一个可选字段，旧客户端就整条不认了
+  additionalProperties: false,
+};
+// endregion event-schema
+
+// region read-event
+export type EventResult =
+  | { kind: 'event'; event: EventEnvelope }
+  | { kind: 'unsupported'; version: number }
+  | { kind: 'invalid'; problem: string };
+
+export function readEvent(data: unknown, validate: Validate): EventResult {
+  // 改这里：版本 2 的事件也被说成是坏数据
+  const problem = validate(eventSchema, data);
+  if (problem !== null) return { kind: 'invalid', problem };
+  return { kind: 'event', event: data as EventEnvelope };
 }
-// #endregion event-envelope
+// endregion read-event

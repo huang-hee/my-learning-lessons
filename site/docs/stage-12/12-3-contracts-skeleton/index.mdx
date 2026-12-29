@@ -2,189 +2,519 @@
 lesson: '12.3'
 language: typescript
 goals:
-  - 说清 OpenAPI、JSON Schema 和 TypeScript 类型各自约定什么
-  - 写出携带已鉴权身份与权限的请求上下文和公共错误响应
-  - 判断一个重复请求该复用原结果还是返回冲突
-  - 写出带版本、序号和关联 ID 的事件信封
+  - 说清 TypeScript 类型、JSON Schema、OpenAPI 各管什么，用 Schema 检查网络上收到的数据
+  - 写出一份唯一键和指纹，让重发的请求只执行一次，也不会串到别人的结果
+  - 把 Agent Core 的事件换成公共信封，说出每个字段从哪来
+  - 判断一次改动要不要升版本，写出遇到新版本不出错的消费方
+  - 启动整套工作台，说清健康检查怎样决定启动顺序
 prerequisites:
   - '12.2'
 ---
 
 ## 为什么需要
 
-用户在工作台点了「开始运行」，请求到 BFF 后创建了任务，浏览器却在收到响应前断线。用户重试时，服务要找到原任务。另一个租户、或者同一家公司的另一位同事，恰好选了相同的幂等键，仍然应该创建自己的任务。
+bob 的权限只有 `runs:readonly`，能看概览，不能看运行内容。可他打开了别人的运行。查下来，Edge 那边有次改动把 `scopes` 从数组写成了字符串，BFF 里判断权限的代码 `scopes.includes('runs:read')` 一个字没动。数组的 `includes` 比较整个元素，字符串的 `includes` 找的是子串，`'runs:readonly'` 里正好有 `'runs:read'`。
 
-12.4～12.7 会在 Rust Edge 实现 HTTP 边界，12.8～12.9 会从 Node BFF 触发运行。先约定它们交换哪些字段，以及响应丢失时如何安全地重复请求。
+两边都是 TypeScript，编译都通过，测试也都通过。类型写的是 `string[]`，网络上来的却不是。
+
+12.2 定下了每份数据归谁写，别的服务只能通过接口读和请求。这节课把接口上传的东西定下来：请求带什么、失败时返回什么、重发的请求怎么认、事件长什么样、以后怎么改。Rust、Go、Python、Java 都照着同一份约定写，后面的课会一直用它。最后把整套工作台启动起来。
 
 ## 原理
 
-### 一份 HTTP 规格，多种语言共用
+### 类型声明管不住网络上收到的数据
 
-`packages/contracts/openapi.yaml` 列出公开路径、鉴权、状态码和响应体格式。响应体通过 `$ref` 引用 `packages/contracts/src/schemas/` 的 JSON Schema。JSON Schema 可以检查实际收到的 JSON，例如 `scopes` 是否是字符串数组。`packages/contracts/src/index.ts` 让 TypeScript 在写代码时检查同样的字段，接收外部数据时仍要做运行时校验。
+开头的故障几行代码就能重现：
 
-| 路径与结果 | 响应 |
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/cast.ts" region="cast"
+```
+
+```text title="运行输出（node examples/cast.ts）"
+类型检查通过，scopes 实际是 string
+有 runs:read 权限吗？ true
+用 Schema 检查： /scopes must be array
+```
+
+`as RequestContext` 不检查任何东西，它是你对编译器的保证。编译之后类型全部擦掉，运行时没有人再看一眼。写前端时后端多半是同事维护的，出错最多是页面显示不对。这里收到的是身份和权限，出错就是越权。
+
+所以每个从进程外面来的数据，都要在入口真的检查一次。检查用的规则写成 JSON Schema，[2.18](../../stage-2/2-18-server-testing/index.mdx) 用它做过契约测试。Schema 本身就是一份 JSON，哪种语言都能读，这是它和 TypeScript 类型、zod 最大的不同。约定都放在 `packages/contracts/`：
+
+| 写在哪里 | 管什么 | 谁在用 |
+| --- | --- | --- |
+| `openapi.yaml` | 有哪些路径，要什么权限，每个状态码返回什么 | 写客户端的人、契约测试 |
+| `src/schemas/` | 一份 JSON 合不合格：必填、类型、长度、格式 | OpenAPI、契约测试 |
+| `src/index.ts` | 写代码时的提示和检查 | TypeScript 的服务和页面 |
+
+OpenAPI 自己不重复写字段，用 `$ref` 指向 Schema 文件，改一处两边都跟着变。
+
+工作台里真正的入口在 BFF。Edge 验过身份，把上下文编码后放进请求头 `x-edge-context`，BFF 收到后先查再用：
+
+```ts file="../../../../projects/stage12/bff/src/identity.ts" lines="29-46"
+```
+
+`isRequestContext` 逐项检查类型，不合格一律 401，不会带着残缺的身份继续往下走。
+
+### 失败也要约定格式
+
+拿契约检查两份 409 的响应体。`validateJson` 是契约包里现成的工具，按 OpenAPI 找到「这个接口、这个状态码」该用的 Schema：
+
+```js file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/contract-check.mjs" region="check"
+```
+
+```text title="运行输出（node examples/contract-check.mjs）"
+放在 error 里： 符合契约
+平铺在外面： data must have required property 'error', data must NOT have additional properties, data must NOT have additional properties
+```
+
+错误体五个字段，分工不同：
+
+| 字段 | 给谁用 |
 | --- | --- |
-| `GET /healthz` → 200 | 无需凭据，返回 `{"status":"ok"}` |
-| `GET /v1/runs/preview` → 200 | Bearer 鉴权及权限、策略检查通过后，返回请求上下文 |
-| 400 | `Origin` 或 `Content-Length` 请求头无效 |
-| 401、403、413 | 分别表示凭据无效或缺失、权限或策略拒绝、请求体过大 |
-| 429、503、504 | 分别表示频率超限、上游不可用、等待上游超时 |
+| `code` | 给代码判断分支，取值固定 |
+| `message` | 给人看，可以改文案，代码不要拿它做判断 |
+| `requestId` | 排查问题时用来找日志，同一次请求经过的服务都记它 |
+| `retryable` | 告诉调用方原样再试有没有用 |
+| `details` | 可选，这种错误特有的信息 |
 
-上下文里的 `tenantId`、`subjectId` 和 `scopes` 来自 Edge 已验证的身份。空权限用 `[]` 表示。`requestId` 用来串起同一次 HTTP 请求沿途的日志，有追踪头时还可以传递 `traceparent`。凭据是 JWT 时，`credentialExpiresAt` 带上它的过期时间，WebSocket 这类长连接要靠它知道凭据什么时候失效。组装上下文时漏掉这一项，令牌过期后长连接还会继续收消息。0 也是合法的时间（早就过期），所以用 `=== undefined` 判断有没有这一项，不用 `if (credentialExpiresAt)`。
+状态码说的是大类，常用的几个：
 
-### 先找幂等记录，再对请求指纹
+| 状态码 | 什么时候 | `code` |
+| --- | --- | --- |
+| 400 | 请求本身写错了 | `invalid_request` |
+| 401 | 不知道你是谁 | `unauthorized` |
+| 403 | 知道你是谁，但不许做 | `forbidden`、`policy_denied` |
+| 404 | 没有这个东西，或者它是别人的 | `not_found` |
+| 409 | 和已有的数据冲突 | `idempotency_conflict` |
+| 429 | 太频繁，等 `Retry-After` 秒再来 | `rate_limited` |
+| 502、503、504 | 后面的服务返回了坏数据、用不了、超时 | `upstream_unavailable`、`timeout` |
 
-业务创建请求携带 `idempotencyKey` 和 `requestHash`，`tenantId` 和 `subjectId`（主体，也就是发起请求的用户）取自已经验证过的请求上下文，不从请求体里读。幂等意味着同一业务请求重发时，服务复用原有结果，副作用只发生一次。`requestHash` 是服务端按约定计算的请求内容指纹，本节直接传入示例值。
+重名、修订号冲突也是 409，`code` 用 `invalid_request`，原因写在 `details.reason` 里。
 
-1. 先用 `(tenantId, subjectId, idempotencyKey)` 查记录。另一个租户、同租户的另一个用户使用相同的键时，查的都是他们自己的记录位置。
-2. 找到记录后再比较指纹。相同就重放已保存结果，不同就返回 `409` 和 `idempotency_conflict`。
-3. 持久化实现用复合唯一键保住第 1 步的约定，处理两个请求同时到达的情况。12.16 会把这套规则接到任务执行器。
+看别人的运行返回 404，不返回 403。返回 403 等于告诉对方「这个编号存在」，换着编号试，就能数出别的公司有多少次运行。
 
-<Figure name="stage-12/12-3-contracts-skeleton/event-envelope" caption="图 1　幂等查找、事件和错误" alt="按租户、主体和幂等键查记录。指纹相同则重放，指纹不同则返回 409。事件和错误共用 requestId 关联触发请求，每次运行用 seq 表示事件顺序。" />
+### 重发的请求只执行一次
 
-### 键里少了谁，谁和谁就会串
+[2.19](../../stage-2/2-19-agent-core-node/index.mdx) 讲过 `Idempotency-Key`：客户端每次提交生成一个键，应答丢了就用原来的键重发，服务端认出来，返回原来的结果。那里的唯一键是（调用方，幂等键），一把密钥就是一个调用方。工作台有很多公司，每家公司有很多用户，每个人又能做好几种操作，「调用方」要拆开来说清楚。先看一个问题：两个人用了同名的键怎么办？
 
-幂等键由客户端生成，服务端管不到它是随机的 UUID，还是 `order-1` 这种谁都想得到的名字。隔离只能靠服务端加进任务键的身份字段。假设 acme 公司的 alice 和 bob 都用了 `order-1`，服务只按 `(tenantId, idempotencyKey)` 找记录：
+键由客户端生成，可能是 UUID，也可能是 `order-1`。假设服务端只按（租户，键）找记录：
 
-| 顺序 | 谁 | 提交 | 服务怎么处理 | 后果 |
+| 顺序 | 谁 | 提交 | 服务端怎么处理 | 后果 |
 | --- | --- | --- | --- | --- |
-| 1 | alice | `order-1`，「导出工资汇总」 | 没有记录，创建运行 | 正常 |
-| 2 | bob | `order-1`，同样的内容 | 找到记录，指纹相同，重放 | bob 拿到 alice 的运行和输出 |
-| 3 | bob | `order-2`，随便什么内容 | 没有记录，创建运行 | bob 占住了这个键 |
-| 4 | alice | `order-2`，自己的内容 | 找到记录，指纹不同 | alice 得到 409，她没有做错任何事 |
+| 1 | alice | `order-1`，「导出工资汇总」 | 没有记录，新建 | 正常 |
+| 2 | bob | `order-1`，同样的内容 | 找到记录，当成重发 | bob 拿到 alice 的运行和输出 |
+| 3 | bob | `order-2`，随便什么内容 | 没有记录，新建 | bob 占住了这个键 |
+| 4 | alice | `order-2`，自己的内容 | 找到记录，内容不同 | alice 得到 409，她什么都没做错 |
 
-第 2 步泄露了数据，第 4 步让别人用不了服务，两件事都发生在同一个租户里，只加 `tenantId` 拦不住。把 `subjectId` 也放进任务键，alice 和 bob 各查各的记录，四步都会正常创建。
+第 2 行泄露了数据，第 4 行让别人用不了服务，而且两人在同一家公司，只加租户拦不住。所以唯一键要由四项组成：**租户、用户、操作、幂等键**。前两项来自验过的上下文，不从请求体里读，否则填别人的名字就行了。操作说的是「创建运行」还是「创建工单」，两种操作用了同名的键也不该互相影响。工作台给每种操作单独建一张表，表名就代表了操作：
 
-每个身份字段对应一道隔离，漏掉哪个，就有一类人共用记录：
+```ts file="../../../../projects/stage12/bff/src/store.ts" lines="112-124"
+```
 
-| 任务键里有 | 会共用同一条记录的人 |
-| --- | --- |
-| `idempotencyKey` | 所有租户的所有用户 |
-| `tenantId`、`idempotencyKey` | 同一租户里的所有用户 |
-| `tenantId`、`subjectId`、`idempotencyKey` | 只有这个用户自己，也就是真正的重试 |
+四项要存成四列，或者编码成 JSON 数组。用冒号拼起来会出错。同在 `acme` 公司，都是创建运行，用户 `ops` 配键 `runs.create:42`，和用户 `ops:runs.create` 配键 `42`，拼出来都是 `acme:ops:runs.create:runs.create:42`。键是客户端填的，能故意凑。
 
-项目里的 BFF 就是这样做的。`projects/stage12/bff/src/store.ts` 的 `run_requests` 表用 `PRIMARY KEY (tenant_id, subject_id, key)`。`projects/stage12/bff/src/agent.ts` 调用 Agent Core 时，把这三项编码成 JSON 数组再算 SHA-256，作为发给上游的键。BFF 用同一个服务账号调用 Agent Core，上游看不出请求来自哪个用户，少放一项，所有用户的键就会在上游混到一起。
+<Figure
+  name="stage-12/12-3-contracts-skeleton/idempotent-create"
+  alt="流程图。POST /v1/runs 带着 Idempotency-Key order-1，租户和用户来自验过的上下文。先执行 INSERT ON CONFLICT DO NOTHING，唯一键是租户、用户、操作和幂等键。changes 等于 1，说明写进去 1 行，返回 201 和新的运行编号。changes 等于 0，说明键已经用过，读出已有记录，比较 request_hash。指纹相同，是重发，返回 200 和原来的运行编号。指纹不同，返回 409，code 是 idempotency_conflict。"
+  caption="图 1　先由唯一键决定谁能写进去，再比较内容"
+/>
 
-### 一次请求的错误与一次运行的事件
+### 两个请求同时到达
 
-接口失败时，统一返回 `{ error: { code, message, requestId, retryable, details? } }`。调用方用 `code` 决定分支，把 `requestId` 交给排障的人。收到 `429` 时，按 `Retry-After` 的秒数等待。允许重试的创建请求沿用原幂等键和请求内容。
+很自然的写法是先查有没有，没有再写。两个请求挨得够近时，会这样：
 
-事件信封是业务数据 `data` 外的一层固定字段。`eventType` 告诉前端发生了什么，`version` 告诉前端按哪个版本解析。`eventId` 标识单条事件，`runId` 标识这次运行，`requestId` 关联事件的触发请求。事件还携带所属租户和发生时间。
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/unique-key.ts" region="race"
+```
 
-同一运行内，生产者从 1 起分配连续的 `seq`。断线前收到了第 7 条，恢复时可用该运行的序号 7 作为补发游标。这里的构造函数只拿到一条事件，负责检查当前序号是否为正安全整数。负责分配序号的生产者保证连续。
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/unique-key.ts" region="on-conflict"
+```
 
-### 在仓库里找到工程骨架
+```text title="运行输出（node examples/unique-key.ts）"
+请求 1 查记录： undefined
+请求 2 查记录： undefined
+请求 1 写入 run-1： 1 行
+请求 2 写入 run-2： UNIQUE constraint failed: idempotency.tenant_id, idempotency.subject_id, idempotency.operation, idempotency.key
+请求 2 改用 ON CONFLICT DO NOTHING： 0 行
+那就去读已有的： run-1
+```
 
-- `projects/stage12/compose.yaml` 定义开发用 PostgreSQL 和 Redis，默认绑定本机的 55432、56379 端口。Compose 用 `pg_isready`、`redis-cli ping` 检查依赖是否就绪。后续服务可以用 `depends_on` 的 `service_healthy` 等待依赖。
-- `projects/edge-gateway/rust/` 是 Edge 服务骨架。公开的 `/healthz` 检查 Edge 进程是否能响应 HTTP。Compose 的两项健康检查分别检查数据库和缓存。
-- 本节在 `workspace/12.3/src/index.ts` 练习组装公共对象。TypeScript 单元判题直接调用函数，只需要 Node 环境。
+两边都查到「没有」。最后拦住第二个的，是数据库的唯一键。没有它，就会建出两个运行。有了它，代码也要接得住：先查后写的代码会抛异常，用户看到 500。倒过来先写，用 `ON CONFLICT DO NOTHING` 让冲突变成「写进去 0 行」，再去读已有的那条，就没有空隙了。
 
-在仓库根目录可以先检查 Compose 文件，再按需启动本地依赖。
+用一个内存里的 `Map` 或者锁行不行？只有一个进程时可以。工作台要多开几个实例，每个实例各有一份内存，互相看不见，唯一键在库里，所有实例看到的是同一个。
+
+记录也不能永远留着。保存期限要长过客户端最久的重试时间，常见做法是记下 `created_at`，每天删掉几天前的。删掉以后再用同一个键，会被当成新请求。工作台的运行记录本来就要长期保存，数量又有上限，所以没有删。
+
+### 怎样算「内容相同」
+
+命中记录后，要判断这次和上次是不是同一份内容。存一份**指纹**（内容的哈希）就够比较了，不用存整个请求。难点在于什么算相同：
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/hash.ts" region="compare"
+```
+
+```text title="运行输出（node examples/hash.ts）"
+直接对 JSON 算： 9a36ec18 a4826f04
+整理后再算： b0d94055 b0d94055
+```
+
+字段顺序、末尾的换行、「省略」和「写成 `null`」，用户都没改过，直接对 JSON 算却得到两个值，重发就变成了 409。先挑出决定结果的字段，按固定顺序放进数组，首尾空白去掉，默认值补上，再算哈希。Agent Core 也是这样写的：
+
+```ts file="../../../../projects/agent-core/node/src/services/idempotency.ts" lines="17-27"
+```
+
+它不去首尾空白，因为它把 `input` 原样交给模型，空白也算内容。规则没有标准答案，要和「服务端实际会用哪些内容」一致。指纹由服务端算，客户端传来的指纹不能信。
+
+### 同一条事件，三种外形
+
+第 2～4 阶段你一直在用 Agent Core 的事件：`{ seq, run_id, type, at, data }`。它只说清了运行里发生了什么，不知道租户，也不知道是哪次 HTTP 请求触发的，因为这些是 BFF 的数据。要给工作台用，得补上。实时推送又是另一种需要：一条 WebSocket 连接同时订阅好几个运行，要标明这条属于哪个订阅。
+
+<Figure
+  name="stage-12/12-3-contracts-skeleton/event-shapes"
+  alt="Agent Core 的 SSE 事件流只有五个字段：seq、run_id、type、at、data。它分两路转换。左边 BFF 的 decodeEvent 得到公共信封：version 固定写 1，eventId 是 run_id 加冒号加 seq，requestId 和 tenantId 是 BFF 自己记着的，eventType 来自 type，occurredAt 来自 at 并统一成 UTC，runId 来自 run_id，seq 和 data 原样。右边实时网关的 toTopicEvent 得到实时帧：type 固定写 event，id 是订阅的编号，event 来自 type，seq、at、data 原样。信封用于 GET /v1/runs/{id}/events 查历史，实时帧由 WebSocket 推给正在看的人。"
+  caption="图 2　Agent Core 只发一种事件，BFF 和实时网关各自转换"
+/>
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/three-shapes.ts" region="shapes"
+```
+
+```text title="运行输出（node examples/three-shapes.ts，节选）"
+公共信封
+{
+  version: 1,
+  eventId: 'run-1:7',
+  eventType: 'tool.completed',
+  seq: 7,
+  occurredAt: '2030-01-01T00:00:00.000Z',
+  requestId: 'req-1',
+  runId: 'run-1',
+  tenantId: 'acme',
+  data: { call_id: 'call-1', result: { value: 42 } }
+}
+实时帧
+{
+  type: 'event',
+  id: 'sub-1',
+  seq: 7,
+  event: 'tool.completed',
+  at: '2030-01-01T08:00:00+08:00',
+  data: { call_id: 'call-1', result: { value: 42 } }
+}
+```
+
+两个容易看错的字段：帧里的 `type` 说的是「这是一条事件帧」，事件的种类在 `event`；帧里的 `id` 是订阅的编号，不是事件的编号。
+
+`eventId` 由运行编号和序号拼成，没有用随机数。断线重连后同一条事件会再读一次，拼出来的编号还是同一个，页面拿它当 React 的 `key`、拿它去重都可以。实时网关那边的转换短到只有一行：
+
+```ts file="../../../../projects/realtime-gateway/node/src/run-feed.ts" lines="21-23"
+```
+
+### 契约以后怎么改
+
+你能同时发布八个服务，却没法让用户同时刷新页面。发布后的几个小时里，总有旧页面收到新事件。看三种改动，旧客户端会怎样：
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/old-client.ts" region="compare"
+```
+
+```text title="运行输出（node examples/old-client.ts）"
+加了可选字段 region，版本仍是 1
+  严格的客户端： / must NOT have additional properties（region）
+  宽松的客户端： 照常显示
+把 seq 改成字符串，版本仍是 1
+  严格的客户端： /seq must be integer
+  宽松的客户端： { kind: 'invalid', problem: '/seq must be integer' }
+把 seq 改成字符串，版本升到 2
+  严格的客户端： /version must be equal to constant（1）；/seq must be integer
+  宽松的客户端： { kind: 'unsupported', version: 2 }
+```
+
+规则就从这里来：
+
+- **只加可选字段，不升版本。** 前提是消费方允许多出来的字段。
+- **改名、改类型、删字段、改含义，升版本。** 改含义最隐蔽：`at` 从「发生时间」变成「写库时间」，字段名和类型都没变，Schema 检查不出来，只有版本号能说明。
+- **消费方遇到不认识的版本，先停下来。** 不猜字段的意思，也不当成坏数据丢掉。页面可以提示「有新版本，请刷新」，后台服务应当停在这一条上报警。跳过去，时间线就少了一条，而且没人知道。
+
+升版本时，生产方要有一段时间两个版本都能给，等旧的消费方都换完了再停掉旧的。
+
+契约包里的事件 Schema 写了 `additionalProperties: false`，和上面第一条不矛盾，两份 Schema 用在不同的地方。契约测试检查的是**自己发出去的**，多一个字段就说明有人改了代码没改契约，要严。消费方检查的是**别人发来的**，对方可能比自己新，要宽。请求上下文是个例外，收的一方也从严：它决定这个人能做什么，出现没约定过的字段，说明两边对身份的理解已经不一样了，这时放行比报错危险。
+
+### 把骨架跑起来
+
+契约定好以后，工作台的骨架在仓库里已经有了，在仓库根目录可以整套启动：
 
 ```bash
-docker compose -f projects/stage12/compose.yaml config --quiet
-docker compose -f projects/stage12/compose.yaml up --wait
+node projects/stage12/dev.mjs
 ```
+
+第一次要编译 Rust、Go 和 Java，需要几分钟，机器上要有这几门语言的工具链。启动后终端会打印工作台的地址，按 `Ctrl+C` 全部停掉。没装齐也不影响这节的练习。它按这个顺序启动：
+
+| 顺序 | 进程 | 语言 | 依赖谁先就绪 |
+| --- | --- | --- | --- |
+| 1 | Agent Core | Node | 模拟模型，在启动脚本自己的进程里 |
+| 2 | 实时网关 | Node | Agent Core |
+| 3 | 知识服务 | Python | |
+| 4 | 任务执行器 | Go | |
+| 5 | BFF | Node | 前面四个 |
+| 6 | 策略边车 | Rust | |
+| 7 | Edge | Rust | BFF、策略边车、模拟身份服务 |
+| 8 | 企业连接器 | Java | Edge，它要把回执推到公开入口 |
+| 9 | 工作台页面 | Vite | Edge |
+
+只有页面的端口是固定的，默认 5178，可以用环境变量 `WORKBENCH_WEB_PORT` 改。其余端口每次随机挑空闲的，都只绑定 `127.0.0.1`。
+
+进程起来了，不等于能接请求。下面的服务 300 毫秒后才开始监听，600 毫秒时数据才加载完：
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/ready.ts" region="wait"
+```
+
+```text title="运行输出（node examples/ready.ts）"
+连不上
+503 {"ok":false}
+200 {"ok":true}
+就绪，可以启动依赖它的服务了
+```
+
+固定等 1 秒不可靠，慢的机器上不够，快的机器上白等。启动脚本的做法是反复请求 `GET /healthz`，直到返回 200，最多等 15 秒；进程中途退出就立刻报错，不会傻等到超时：
+
+```js file="../../../../projects/stage12/stack.mjs" lines="100-130"
+```
+
+`/healthz` 只回答「我自己能不能干活」，不去查下游。Edge 的健康检查要是把 BFF 也算进去，BFF 重启几秒，所有 Edge 都会被判成不健康，跟着一起重启。
+
+单实例的工作台不需要任何数据库服务，12.2 的表里写过，各服务都存本地文件。只有让两个实时网关互相转发通知时才要 Redis，[12.23](../12-23-cross-service-observability/index.mdx) 会用到，由 Docker Compose 提供：
+
+```yaml file="../../../../projects/stage12/compose.yaml"
+```
+
+`healthcheck` 是同一个道理：[6.4](../../stage-6/6-4-docker-compose/index.mdx) 讲过，`docker compose up --wait` 等它通过才返回，`depends_on` 配上 `condition: service_healthy` 也靠它。
 
 ## 动手写
 
-<Command step={1} title="创建契约练习" command="pnpm lesson start 12.3" />
+<Command step={1} title="开始练习" command="pnpm lesson start 12.3" />
 
-### 1. 组装上下文与错误响应
+只改 `workspace/12.3/src/index.ts`。检查 Schema 要用的 ajv 已经装在契约包里，课程把它包成一个函数，判题和示例会当参数传给你，合格返回 `null`，不合格返回哪里不对：
 
-打开 `workspace/12.3/src/index.ts`。替换 `RequestContext` 和 `makeRequestContext` 所在的代码段，把已鉴权的字段装进上下文。保留权限数组，并在可选字段存在时才把它放进对象，其中包括凭据过期时间 `credentialExpiresAt`。
-
-```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts" region="context-types"
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/dev/validate.ts" region="validate"
 ```
 
-再替换 `ErrorCode`、`ErrorEnvelope` 和 `makeError`。调用端统一从 `error` 读取业务错误。调用者省略重试标记时，响应仍然明确写出 `false`。
+先看起始代码的表现：
 
-```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts" region="error-envelope"
+<Command step={2} title="运行示例" command="pnpm lesson demo 12.3 --mine" />
+
+```text title="运行输出（起始代码，节选）"
+  scopes 是字符串：{"ok":true,"context":{"requestId":"req-1","tenantId":"acme","subjectId":"alice","scopes":"runs:read"}}
+  bob 提交「导出工资汇总」：{"status":200,"runId":"run-1"}
+  版本 1，多了 region 字段：invalid，/ must NOT have additional properties（region）
 ```
 
-在仓库根目录运行 `pnpm lesson test 12.3`，应通过 3 条。
+坏的上下文放进来了，bob 拿到了 alice 的 `run-1`，旧客户端收到多一个字段的事件就不认了。下面逐个修好。
 
-### 2. 分开生成任务键和比较指纹
+### 第 1 步：检查请求上下文
 
-在同一个文件替换 `CreateRunRequest`、`createRunKey` 和 `checkReplay`。把租户、主体和幂等键序列化成 JSON 数组，字段里的冒号和引号仍然属于各自的字符串。用任务键找到已有记录后，把保存的指纹和本次指纹交给 `checkReplay` 比较。
+先把规则写成 Schema。`required` 列必填的，`properties` 写每个字段的类型，`additionalProperties: false` 拒绝没约定过的字段。几个编号的规则一样，文件开头已经写好了一份，叫 `id`，这里和后面的事件 Schema 都直接用它：
 
-```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step2/src/index.ts" region="idempotency"
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts" lines="7"
 ```
 
-运行 `pnpm lesson test 12.3`，应通过 5 条。
-
-### 3. 构造版本为 1 的事件信封
-
-替换 `EventInput`、`EventEnvelope` 和 `makeEvent`。把 `version` 固定为数值 `1`，先校验序号，再把输入字段写入版本 1 的信封。
-
-```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step3/src/index.ts" region="event-envelope"
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts" region="context-schema"
 ```
 
-运行 `pnpm lesson test 12.3`，应通过 8 条。运行 `pnpm lesson demo 12.3 --mine`，第二幕应出现以下结果。
+`credentialExpiresAt` 可选，但一定要写进 `properties`，漏了它，带着过期时间的正常请求也会被拒绝。WebSocket 这种长连接靠它知道凭据什么时候失效。它是整数，最小值是 0。0 表示早就过期，也是合法的值，判断有没有这一项要用 `=== undefined`。
 
-```text title="运行输出（节选）"
-② 同事用了同名的键，是否各有各的任务键 true
-   字段里带冒号，是否各有各的任务键 true
-   原请求重试 replay
-   改了输入又用原键 conflict
+练习只取了真实上下文里的五个字段。完整的还有 `traceparent`、`runId`、`idempotencyKey` 三个可选项，写在 `packages/contracts/src/schemas/request-context.schema.json`。放到真实项目里要用完整的那份，不然 Edge 带上 `traceparent` 的正常请求也会被拒绝。
+
+再替换 `readContext`，检查通过才把数据当成 `RequestContext`：
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step1/src/index.ts" region="read-context"
+```
+
+这里的 `as RequestContext` 和起始代码里的写法一样，差别是前面已经检查过了。错误体里的 `requestId` 用服务端自己给的，收到的那份已经不可信。具体哪里不合格记进日志，不必告诉外面。
+
+现在应满足 **3 条**，其中「同一个人重发」起始代码就满足。
+
+### 第 2 步：重发的请求只执行一次
+
+先改指纹，再改表的主键：
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step2/src/index.ts" region="request-hash"
+```
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step2/src/index.ts" region="table"
+```
+
+最后照图 1 替换 `submitOnce`：先写，写不进去再读。
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step2/src/index.ts" region="submit-once"
+```
+
+读的时候四列都要写进 `WHERE`，漏掉一列，前面的主键就白改了。判题会在你的 `INSERT` 执行之前，用另一条连接抢先写进同一个键，每次都能重现「同时到达」，不用靠运气。
+
+现在应满足 **7 条**。
+
+### 第 3 步：把事件换成公共信封
+
+照图 2 左边那一列写 `toEnvelope`：
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/examples/steps/step3/src/index.ts" region="to-envelope"
+```
+
+序号不对、时间解析不了、事件属于别的运行，都抛出异常，不要替对方修。序号是 1.5 时四舍五入，时间线看着没问题，断线续传却会从错的位置开始。真实的 BFF 在同样的地方返回 502：上游给了坏数据。
+
+现在应满足 **9 条**。
+
+### 第 4 步：让旧客户端收得下新事件
+
+去掉事件 Schema 里的 `additionalProperties: false`，再替换 `readEvent`，先看版本，再检查字段：
+
+```ts file="../../../../lessons/stage-12/12-3-contracts-skeleton/solution/src/index.ts" region="read-event"
+```
+
+顺序不能反。版本 2 的字段本来就和版本 1 不同，先拿版本 1 的 Schema 检查，新事件会被说成坏数据，排查的人就会跑去找生产方的毛病，真正该做的是升级自己。
+
+<Command step={3} title="判题" command="pnpm lesson test 12.3" />
+
+现在应满足 **11 条**，全部通过。再跑一次示例，第 2、4 幕应当是：
+
+```text title="运行输出（改完以后，节选）"
+第 2 幕：alice 和 bob 都用了键 order-1
+  alice 提交「导出工资汇总」：{"status":201,"runId":"run-1"}
+  alice 重发，多了一个空格：{"status":200,"runId":"run-1"}
+  bob 提交「导出工资汇总」：{"status":201,"runId":"run-3"}
+  alice 用原键提交「删除草稿」：{"status":409,"code":"idempotency_conflict"}
+
+第 4 幕：旧客户端收到三种事件
+  版本 1，多了 region 字段：event，第 7 条
+  版本 2，seq 改成了字符串：unsupported，版本 2
+  版本 1，seq 是字符串：invalid，/seq must be integer
 ```
 
 ## 常见错误
 
-<Callout type="warning" title="两个租户查到了同一条任务记录">
-  任务键里没有 tenantId 时，不同公司的同名键会共用记录位置。用 tenantId、subjectId 和 idempotencyKey 组成任务键。
-</Callout>
-<Callout type="warning" title="同一租户的两个同事查到了同一条任务记录">
-  任务键只有 tenantId 和 idempotencyKey。同事用同名的键提交，会拿到别人的运行结果，或者莫名其妙得到 409。把已验证身份里的 subjectId 也放进任务键。
-</Callout>
-<Callout type="warning" title="两个不同组合生成了同一个任务键">
-  主体 ops 搭配键 north:42，和主体 ops:north 搭配键 42，用冒号直接连接会得到同一个字符串。幂等键由客户端填写，别人可以故意凑出这个字符串。把三个字段做可逆编码，例如 JSON 数组。
-</Callout>
-<Callout type="warning" title="修改请求内容后，旧幂等键仍然返回成功">
-  命中记录后还要比较 requestHash。把指纹放进任务键会查不到旧记录，应把它保存在记录里供比较。
-</Callout>
-<Callout type="warning" title="令牌早就过期了，长连接还在收消息">
-  逐个列出字段组装上下文时漏掉了 credentialExpiresAt，下游无从知道凭据何时失效。契约里新增可选字段时，组装函数也要跟着加。
-</Callout>
-<Callout type="warning" title="前端取不到 error.retryable">
-  字段应放在 error 对象内，且每次都返回布尔值。默认不可重试时也要写出 false。
-</Callout>
-<Callout type="warning" title="事件流里出现了第 1.5 条">
-  只判断 seq 小于 1 会放行 1.5。再检查它是否是 JavaScript 可以精确表示的整数。
-</Callout>
+### 只有查看权限的人，点「开始运行」却成功了
+
+`scopes` 收到的是字符串，`includes` 变成了找子串。入口用 Schema 检查类型，不合格就拒绝。别用「是字符串就包成数组」来兼容，那是在替对方猜意思。
+
+### 同事用了同名的键，拿到了别人的运行结果
+
+唯一键或者查询条件里少了用户。租户、用户、操作、幂等键四项都要有，前两项取自验过的上下文。
+
+### 没改内容，重发却返回 409
+
+直接对请求的 JSON 算指纹，字段顺序或者多一个换行就变了。挑出决定结果的字段，按固定顺序排好、补上默认值，再算。
+
+### 偶尔报 UNIQUE constraint failed，重试又好了
+
+先查后写，两个请求都查到「没有」。先写，用 `ON CONFLICT DO NOTHING`，写进去 0 行再读已有的。
+
+### 服务端只加了一个字段，旧页面的时间线就空了
+
+消费方的 Schema 写了 `additionalProperties: false`。检查别人发来的事件时，多出来的字段收下就好。
+
+### 断线重连后，同一条事件在时间线里出现两次
+
+`eventId` 每次转换都随机生成，页面没法认出是同一条。用运行编号加序号拼，同一条事件转换多少次都一样。
 
 ## 自测题
 
-<Quiz type="single" question="Rust 服务返回的 JSON 把 scopes 写成字符串，应该用什么验证这次响应？" options={['TypeScript 的接口声明', '公共的 JSON Schema', 'Compose 的健康检查', '用 HTTP 状态码判断']} answer={2} explanation="JSON Schema 检查实际收到的 JSON。TypeScript 的声明只在编译和编辑时检查类型。" />
-<Quiz type="single" question="同一个用户用了相同的幂等键，但记录里的请求指纹不同，服务该怎么做？" options={['返回以前保存的结果', '覆盖记录后执行新任务', '为新任务重新分配租户', '返回幂等冲突错误']} answer={4} explanation="相同键对应一份请求。如果指纹改变，直接重放会把以前任务的结果交给这次不同的请求。" />
-<Quiz type="single" question="主体 ops 配键 north:42，主体 ops:north 配键 42，为什么适合编码成 JSON 数组？" options={['编码保留每个字符串的边界', '编码会忽略字符串里的冒号', '编码给每次调用生成新 ID', '编码自动计算请求内容指纹']} answer={1} explanation="JSON 数组保留每个值的边界。把冒号转成其他固定分隔符仍有同类碰撞，只要该分隔符能出现在字段里。" />
-<Quiz type="single" question="收到 retryable 为 true 的 429 响应后，要重试一次创建请求，哪种做法符合契约？" options={['收到错误立即无限重试', '等一秒后改用新的幂等键', '按 Retry-After 等待并沿用原键', '复用上一次成功的 HTTP 响应']} answer={3} explanation="按响应给出的秒数等待，再提交同样的请求。新的幂等键会指向另一个记录位置，可能再次创建任务。" />
-<Quiz type="single" question="构造函数收到 seq 为 8，它能检查什么？" options={['第 7 条事件是否已被确认', '8 是否是正安全整数', '这个运行是否实际已发布 7 条', '订阅者是否已经成功重连']} answer={2} explanation="构造函数只有当前事件的字段，能检查序号的范围和类型。连续性要由能看到运行历史的生产者负责。" />
-<Quiz type="single" question="一次请求创建了运行，运行生成多条事件。排障时怎样把事件关联到那次 HTTP 请求？" options={['用每条事件的 eventType', '用事件发生的 occurredAt', '从 seq 沿途倒数找请求', '用事件和请求共有的 requestId']} answer={4} explanation="requestId 关联同一次 HTTP 请求。runId 聚合一次运行中的事件，它和 requestId 的范围不同。" />
+<Quiz
+  type="single"
+  question="两个服务都用 TypeScript，引用同一个类型文件。收到对方的 JSON 后还要不要用 Schema 检查？"
+  options={['不用，类型文件一样，编译通过就说明格式对', '不用，只有对方是 Rust、Go 这些语言时才需要', '要，类型编译后就没了，两边部署的版本也可能不同', '要，因为 JSON.parse 会丢掉嵌套的字段']}
+  answer={3}
+  explanation="类型只在写代码时起作用。两个服务分开部署，一边升级了另一边还没有，收到的就可能是另一个样子。这和对方用什么语言没有关系。"
+/>
+
+<Quiz
+  type="single"
+  question="alice 用键 k1 提交，应答丢了，她用 k1 重发，内容完全一样。同时 bob 也用 k1 提交了一样的内容。应当有几个运行？"
+  options={['1 个，内容一样就是同一个请求', '2 个，alice 一个，bob 一个', '3 个，每次提交各建一个', '1 个，bob 应当得到 409']}
+  answer={2}
+  explanation="alice 的重发认得出来，还是原来那个。bob 是另一个人，唯一键里的用户不同，建他自己的。给 bob 返回 alice 的运行是泄露数据，给他 409 是让他替别人的键名买单。"
+/>
+
+<Quiz
+  type="single"
+  question="代码先 SELECT 查键，没有再 INSERT，表上有唯一键。两个相同的请求同时到达，用户会看到什么？"
+  options={['其中一个可能因为违反唯一键报 500', '建出两个编号不同的运行', '两个都拿到同一个运行编号', '数据库自动让第二个 SELECT 等着']}
+  answer={1}
+  explanation="两个 SELECT 都查到没有，后写的那个撞上唯一键抛异常。数据没有错，用户却看到了失败。普通的 SELECT 不会互相等待。先写再读就没有这个空隙。"
+/>
+
+<Quiz
+  type="single"
+  question="事件里的 duration 原来是秒，现在想改成毫秒，字段名和类型都不变。怎么发布？"
+  options={['类型没变，直接改，版本仍是 1', '在文档里写清楚，版本仍是 1', '让消费方看到大于 1000 的值就除以 1000', '升到版本 2，过渡期两个版本都提供']}
+  answer={4}
+  explanation="含义变了，Schema 却检查不出来，旧页面会把 1500 毫秒显示成 1500 秒。升版本，旧消费方才知道自己不懂。靠数值大小猜单位，遇到真的跑了 1200 秒的任务就错了。另一个办法是新加一个 durationMs 字段，旧字段保留，这样不用升版本。"
+/>
+
+<Quiz
+  type="single"
+  question="后台服务按顺序消费事件，读到第 8 条时发现版本是 2，自己只认识版本 1。该怎么做？"
+  options={['跳过第 8 条，接着处理第 9 条', '停在第 8 条并报警，升级后从这条继续', '当成坏数据写进死信，继续往下', '按版本 1 读，读得出来的字段先用']}
+  answer={2}
+  explanation="第 8 条是正常的，是自己太旧。跳过或扔进死信，后面的状态就少算了一步，而且没人知道。按旧规则读，含义可能已经变了。停下来最显眼，也最好补救。"
+/>
+
+<Quiz
+  type="single"
+  question="Edge 的 /healthz 要不要顺便检查 BFF 能不能连上？"
+  options={['要，BFF 不可用时 Edge 也没有意义', '要，这样启动顺序就不用管了', '不要，检查下游会让健康检查变慢几毫秒', '不要，BFF 短暂重启会让所有 Edge 一起被判为不健康']}
+  answer={4}
+  explanation="健康检查的结果常常拿来决定要不要重启。Edge 自己没问题，重启它也救不了 BFF，反而连 503 都没人返回了。下游能不能用，放在处理请求时判断，返回 upstream_unavailable。"
+/>
+
+<Quiz
+  type="multi"
+  question="公共信封里，哪些字段是 BFF 补上的，Agent Core 的事件里没有对应的内容？（多选）"
+  options={['requestId', 'occurredAt', 'tenantId', 'eventType']}
+  answer={[1, 3]}
+  explanation="Agent Core 不认识工作台的租户，也不知道是哪次 HTTP 请求创建了运行，这两项由 BFF 从自己的库里取。occurredAt 来自 at，eventType 来自 type，只是换了名字。"
+/>
 
 ## 练习
 
-判题要求如下。
+判题检查下面 11 条要求：
 
-1. 上下文保留租户、主体、权限和请求 ID，并按需附上追踪字段和凭据过期时间
-2. 错误字段放在 error 对象中，并保留请求 ID 和明确的重试标记
-3. 支持 not_found，默认不可重试，可附上错误详情
-4. 任务键绑定租户、主体和幂等键，字段包含冒号时也不冲突
-5. 同一个任务键下，请求指纹相同则重放，指纹不同则冲突
-6. 事件版本固定为 1
-7. 事件保留类型、序号、关联 ID、时间和业务数据
-8. 事件序号只接受正安全整数
+| 步骤 | 要求 |
+| --- | --- |
+| 第 1 步 | 请求上下文的 Schema 收下合格的，拒绝缺字段、多字段和类型不对的 |
+| 第 1 步 | 上下文不合格时返回公共错误体，JSON 写坏了也不抛异常 |
+| 第 2 步 | 内容一样的请求指纹相同，内容不同的指纹不同 |
+| 第 2 步 | 同一个人用同一个键重发，拿回原来的运行 |
+| 第 2 步 | 租户、用户、操作有一项不同，用了同名的键也各建各的运行 |
+| 第 2 步 | 同一个键换了内容，返回冲突，原来的运行不受影响 |
+| 第 2 步 | 两个请求同时到达，只建一个运行 |
+| 第 3 步 | Agent Core 的事件换成公共信封，重复转换得到同一个 eventId |
+| 第 3 步 | 序号、时间或所属运行不对的事件不转换 |
+| 第 4 步 | 版本 1 的事件多了字段照常处理，缺了字段或类型不对的不处理 |
+| 第 4 步 | 版本不认识的事件单独报告，不当成坏数据 |
+
+指纹的约定：字段顺序、`input` 首尾的空白、`projectId` 省略还是写成 `null`，都不影响指纹。不合格的上下文用 `unauthorized`，`retryable` 是 `false`。
 
 <Command step={1} title="开始练习" command="pnpm lesson start 12.3" />
-<Command step={2} title="运行判题" command="pnpm lesson test 12.3" />
-<Command step={3} title="看自己的运行结果" command="pnpm lesson demo 12.3 --mine" />
+
+<Command step={2} title="判题" command="pnpm lesson test 12.3" />
+
+<Command step={3} title="用自己的代码跑示例" command="pnpm lesson demo 12.3 --mine" />
+
+想多练一点，可以做这两道，判题不检查：
+
+- 给 `readEvent` 加上版本 2：`seq` 改名叫 `sequence`，其余不变。把版本 2 换成版本 1 的样子再返回，后面的代码就不用改。
+- 写一个清理函数，删掉 `created_at` 早于 7 天的记录。再想想：客户端第 8 天用原来的键重发，会发生什么？
 
 ## 小结
 
-OpenAPI 约定 HTTP 接口，JSON Schema 约定交换的数据。租户、主体和幂等键一起定位记录，请求指纹决定重放还是冲突。事件用运行内序号支持补发，事件与错误用 `requestId` 关联请求。
+- 类型只管写代码的时候，网络上收到的数据要在入口用 Schema 真的检查一次。
+- 幂等的唯一键是租户、用户、操作加幂等键；先写再读，冲突交给数据库判断；内容相不相同看指纹。
+- Agent Core 的事件由 BFF 换成信封、由实时网关换成帧，`eventId` 用运行编号加序号，重复转换不变。
+- 只加可选字段不升版本，其他改动都升。自己发出的从严检查，别人发来的事件从宽，不认识的版本停下来。
+- 服务就绪看 `/healthz`，不看进程起没起来，也不靠固定的等待。
+
+下一节用 Rust 写工作台的入口，返回的错误就用这里的格式。
 
 ## 延伸阅读
 
-- [OpenAPI 3.1 规范](https://spec.openapis.org/oas/v3.1.0)
-- [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12)
-- [RFC 9110 HTTP Semantics](https://www.rfc-editor.org/rfc/rfc9110)
+<ReadingList
+  links={[
+    { title: 'JSON Schema：对象的 required 与 additionalProperties', href: 'https://json-schema.org/understanding-json-schema/reference/object' },
+    { title: 'OpenAPI 3.1 规范', href: 'https://spec.openapis.org/oas/v3.1.0' },
+    { title: 'SQLite：UPSERT（ON CONFLICT）', href: 'https://www.sqlite.org/lang_upsert.html' },
+  ]}
+/>

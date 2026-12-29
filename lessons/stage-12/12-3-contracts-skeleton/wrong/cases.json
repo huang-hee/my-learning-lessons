@@ -1,81 +1,351 @@
 {
   "cases": [
     {
-      "mistake": "两个租户查到了同一条任务记录",
+      "mistake": "只有查看权限的人，点「开始运行」却成功了",
       "edits": [
         {
           "file": "src/index.ts",
-          "find": "JSON.stringify([input.tenantId, input.subjectId, input.idempotencyKey])",
-          "replace": "JSON.stringify([input.subjectId, input.idempotencyKey])"
+          "find": "scopes: { type: 'array', items: { type: 'string', minLength: 1 } }",
+          "replace": "scopes: { type: ['array', 'string'] }"
         }
       ],
-      "fails": ["任务键绑定租户、主体和幂等键，字段包含冒号时也不冲突"]
+      "fails": [
+        "请求上下文的 Schema 收下合格的，拒绝缺字段、多字段和类型不对的",
+        "上下文不合格时返回公共错误体，JSON 写坏了也不抛异常"
+      ]
     },
     {
-      "mistake": "同一租户的两个同事查到了同一条任务记录",
+      "mistake": "同事用了同名的键，拿到了别人的运行结果",
       "edits": [
         {
           "file": "src/index.ts",
-          "find": "JSON.stringify([input.tenantId, input.subjectId, input.idempotencyKey])",
-          "replace": "JSON.stringify([input.tenantId, input.idempotencyKey])"
+          "find": "PRIMARY KEY (tenant_id, subject_id, operation, key)",
+          "replace": "PRIMARY KEY (tenant_id, operation, key)"
+        },
+        {
+          "file": "src/index.ts",
+          "find": "WHERE tenant_id = ? AND subject_id = ? AND operation = ? AND key = ?",
+          "replace": "WHERE tenant_id = ? AND operation = ? AND key = ?"
+        },
+        {
+          "file": "src/index.ts",
+          "find": ".get(tenantId, subjectId, operation, key)!",
+          "replace": ".get(tenantId, operation, key)!"
         }
       ],
-      "fails": ["任务键绑定租户、主体和幂等键，字段包含冒号时也不冲突"]
+      "fails": ["租户、用户、操作有一项不同，用了同名的键也各建各的运行"]
     },
     {
-      "mistake": "两个不同组合生成了同一个任务键",
+      "mistake": "没改内容，重发却返回 409",
       "edits": [
         {
           "file": "src/index.ts",
-          "find": "JSON.stringify([input.tenantId, input.subjectId, input.idempotencyKey])",
-          "replace": "[input.tenantId, input.subjectId, input.idempotencyKey].join(':')"
+          "find": "[sessionId, input.trim(), projectId ?? null]",
+          "replace": "{ sessionId, input, projectId }"
         }
       ],
-      "fails": ["任务键绑定租户、主体和幂等键，字段包含冒号时也不冲突"]
+      "fails": ["内容一样的请求指纹相同，内容不同的指纹不同"]
     },
     {
-      "mistake": "令牌早就过期了，长连接还在收消息",
+      "mistake": "偶尔报 UNIQUE constraint failed，重试又好了",
       "edits": [
         {
           "file": "src/index.ts",
-          "find": "    ...(credentialExpiresAt === undefined ? {} : { credentialExpiresAt }),\n",
+          "find": " ON CONFLICT DO NOTHING",
+          "replace": ""
+        },
+        {
+          "file": "src/index.ts",
+          "find": "  const { changes } = db\n",
+          "replace": "  const found = db.prepare(\n    'SELECT 1 FROM idempotency WHERE tenant_id = ? AND subject_id = ? AND operation = ? AND key = ?',\n  );\n  const missing = found.get(tenantId, subjectId, operation, key) === undefined;\n  const { changes } = !missing ? { changes: 0 } : db\n"
+        }
+      ],
+      "fails": ["两个请求同时到达，只建一个运行"]
+    },
+    {
+      "mistake": "服务端只加了一个字段，旧页面的时间线就空了",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    data: { type: 'object' },\n  },\n  // 没写 additionalProperties：多出来的字段不影响这一版的含义，收下就好\n",
+          "replace": "    data: { type: 'object' },\n  },\n  additionalProperties: false,\n"
+        }
+      ],
+      "fails": ["版本 1 的事件多了字段照常处理，缺了字段或类型不对的不处理"]
+    },
+    {
+      "mistake": "断线重连后，同一条事件在时间线里出现两次",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "`${runId}:${event.seq}`",
+          "replace": "crypto.randomUUID()"
+        }
+      ],
+      "fails": ["Agent Core 的事件换成公共信封，重复转换得到同一个 eventId"]
+    },
+    {
+      "shortcut": "换了内容也当成重发，返回以前的结果",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "saved.request_hash === requestHash",
+          "replace": "saved.request_hash !== ''"
+        }
+      ],
+      "fails": ["同一个键换了内容，返回冲突，原来的运行不受影响"]
+    },
+    {
+      "shortcut": "把指纹也放进唯一键，换了内容就新建一个",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "PRIMARY KEY (tenant_id, subject_id, operation, key)",
+          "replace": "PRIMARY KEY (tenant_id, subject_id, operation, key, request_hash)"
+        }
+      ],
+      "fails": ["同一个键换了内容，返回冲突，原来的运行不受影响"]
+    },
+    {
+      "shortcut": "同名的键靠 REPLACE 覆盖，永远返回新建",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "INSERT INTO idempotency",
+          "replace": "INSERT OR REPLACE INTO idempotency"
+        },
+        {
+          "file": "src/index.ts",
+          "find": " ON CONFLICT DO NOTHING",
           "replace": ""
         }
       ],
-      "fails": ["上下文保留租户、主体、权限和请求 ID，并按需附上追踪字段和凭据过期时间"]
+      "fails": [
+        "同一个人用同一个键重发，拿回原来的运行",
+        "租户、用户、操作有一项不同，用了同名的键也各建各的运行",
+        "同一个键换了内容，返回冲突，原来的运行不受影响",
+        "两个请求同时到达，只建一个运行"
+      ]
     },
     {
-      "mistake": "修改请求内容后，旧幂等键仍然返回成功",
+      "shortcut": "JSON 写坏了直接抛异常",
       "edits": [
         {
           "file": "src/index.ts",
-          "find": "savedRequestHash === input.requestHash ? 'replay' : 'conflict'",
-          "replace": "savedRequestHash === '' ? 'conflict' : 'replay'"
+          "find": "  try {\n    return JSON.parse(text) as unknown;\n  } catch {\n    return undefined;\n  }",
+          "replace": "  return JSON.parse(text) as unknown;"
         }
       ],
-      "fails": ["同一个任务键下，请求指纹相同则重放，指纹不同则冲突"]
+      "fails": ["上下文不合格时返回公共错误体，JSON 写坏了也不抛异常"]
     },
     {
-      "shortcut": "用真假值判断可选字段，过期时间为 0 时被当成没有过期时间",
+      "shortcut": "上下文不登记过期时间，合格的也被拒绝",
       "edits": [
         {
           "file": "src/index.ts",
-          "find": "credentialExpiresAt === undefined ? {} :",
-          "replace": "!credentialExpiresAt ? {} :"
+          "find": "    credentialExpiresAt: { type: 'integer', minimum: 0 },\n",
+          "replace": ""
         }
       ],
-      "fails": ["上下文保留租户、主体、权限和请求 ID，并按需附上追踪字段和凭据过期时间"]
+      "fails": [
+        "请求上下文的 Schema 收下合格的，拒绝缺字段、多字段和类型不对的",
+        "上下文不合格时返回公共错误体，JSON 写坏了也不抛异常"
+      ]
     },
     {
-      "shortcut": "把请求指纹也放进任务键，改了内容就查不到旧记录",
+      "shortcut": "版本 2 也按版本 1 处理",
       "edits": [
         {
           "file": "src/index.ts",
-          "find": "JSON.stringify([input.tenantId, input.subjectId, input.idempotencyKey])",
-          "replace": "JSON.stringify([input.tenantId, input.subjectId, input.idempotencyKey, input.requestHash])"
+          "find": "return { kind: 'unsupported', version };",
+          "replace": "return { kind: 'event', event: data as EventEnvelope };"
         }
       ],
-      "fails": ["任务键绑定租户、主体和幂等键，字段包含冒号时也不冲突"]
+      "fails": ["版本不认识的事件单独报告，不当成坏数据"]
+    },
+    {
+      "shortcut": "序号只检查是不是大于 0",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "!Number.isSafeInteger(event.seq) || event.seq < 1",
+          "replace": "event.seq <= 0"
+        }
+      ],
+      "fails": ["序号、时间或所属运行不对的事件不转换"]
+    },
+    {
+      "shortcut": "指纹用冒号拼接",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "JSON.stringify(content)",
+          "replace": "content.join(':')"
+        }
+      ],
+      "fails": ["内容一样的请求指纹相同，内容不同的指纹不同"]
+    },
+    {
+      "shortcut": "主键四项都在，读的时候漏了用户",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "WHERE tenant_id = ? AND subject_id = ? AND operation = ? AND key = ?",
+          "replace": "WHERE tenant_id = ? AND operation = ? AND key = ?"
+        },
+        {
+          "file": "src/index.ts",
+          "find": ".get(tenantId, subjectId, operation, key)!",
+          "replace": ".get(tenantId, operation, key)!"
+        }
+      ],
+      "fails": ["租户、用户、操作有一项不同，用了同名的键也各建各的运行"]
+    },
+    {
+      "shortcut": "主键四项都在，读的时候漏了租户",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "WHERE tenant_id = ? AND subject_id = ? AND operation = ? AND key = ?",
+          "replace": "WHERE subject_id = ? AND operation = ? AND key = ?"
+        },
+        {
+          "file": "src/index.ts",
+          "find": ".get(tenantId, subjectId, operation, key)!",
+          "replace": ".get(subjectId, operation, key)!"
+        }
+      ],
+      "fails": ["租户、用户、操作有一项不同，用了同名的键也各建各的运行"]
+    },
+    {
+      "shortcut": "主键四项都在，读的时候漏了操作",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "WHERE tenant_id = ? AND subject_id = ? AND operation = ? AND key = ?",
+          "replace": "WHERE tenant_id = ? AND subject_id = ? AND key = ?"
+        },
+        {
+          "file": "src/index.ts",
+          "find": ".get(tenantId, subjectId, operation, key)!",
+          "replace": ".get(tenantId, subjectId, key)!"
+        }
+      ],
+      "fails": ["租户、用户、操作有一项不同，用了同名的键也各建各的运行"]
+    },
+    {
+      "shortcut": "四项用冒号拼成一列当主键",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "const { tenantId, subjectId, operation, key, requestHash } = submission;",
+          "replace": "const { tenantId, subjectId, operation, requestHash } = submission;\n  const key = [tenantId, subjectId, operation, submission.key].join(':');"
+        },
+        {
+          "file": "src/index.ts",
+          "find": "PRIMARY KEY (tenant_id, subject_id, operation, key)",
+          "replace": "PRIMARY KEY (key)"
+        },
+        {
+          "file": "src/index.ts",
+          "find": "WHERE tenant_id = ? AND subject_id = ? AND operation = ? AND key = ?",
+          "replace": "WHERE key = ?"
+        },
+        {
+          "file": "src/index.ts",
+          "find": ".get(tenantId, subjectId, operation, key)!",
+          "replace": ".get(key)!"
+        }
+      ],
+      "fails": ["租户、用户、操作有一项不同，用了同名的键也各建各的运行"]
+    },
+    {
+      "shortcut": "写入改用 db.exec，仍然先查后写",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  const { changes } = db\n    .prepare(\n      `INSERT INTO idempotency (tenant_id, subject_id, operation, key, request_hash, run_id)\n       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,\n    )\n    .run(tenantId, subjectId, operation, key, requestHash, newRunId);\n",
+          "replace": "  const missing =\n    db.prepare('SELECT 1 FROM idempotency WHERE tenant_id = ? AND subject_id = ? AND operation = ? AND key = ?').get(tenantId, subjectId, operation, key) === undefined;\n  if (missing) {\n    const row = [tenantId, subjectId, operation, key, requestHash, newRunId].join(\"', '\");\n    db.exec(\n      `INSERT INTO idempotency (tenant_id, subject_id, operation, key, request_hash, run_id) VALUES ('${row}')`,\n    );\n  }\n  const changes = missing ? 1 : 0;\n"
+        }
+      ],
+      "fails": ["两个请求同时到达，只建一个运行"]
+    },
+    {
+      "shortcut": "指纹把几项直接相接",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "JSON.stringify(content)",
+          "replace": "content.join('')"
+        }
+      ],
+      "fails": ["内容一样的请求指纹相同，内容不同的指纹不同"]
+    },
+    {
+      "shortcut": "指纹去掉所有空白，再转成小写",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "input.trim()",
+          "replace": "input.replace(/\\s+/g, '').toLowerCase()"
+        }
+      ],
+      "fails": ["内容一样的请求指纹相同，内容不同的指纹不同"]
+    },
+    {
+      "shortcut": "过期时间是 0 时当成没有这一项",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    return { ok: true, context: data as RequestContext };",
+          "replace": "    const { credentialExpiresAt, ...rest } = data as RequestContext;\n    return { ok: true, context: credentialExpiresAt ? { ...rest, credentialExpiresAt } : rest };"
+        }
+      ],
+      "fails": ["上下文不合格时返回公共错误体，JSON 写坏了也不抛异常"]
+    },
+    {
+      "shortcut": "事件只检查版本和序号",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "required: [\n    'version',\n    'eventId',\n    'eventType',\n    'seq',\n    'occurredAt',\n    'requestId',\n    'runId',\n    'tenantId',\n    'data',\n  ]",
+          "replace": "required: ['version', 'seq']"
+        }
+      ],
+      "fails": ["版本 1 的事件多了字段照常处理，缺了字段或类型不对的不处理"]
+    },
+    {
+      "shortcut": "坏事件都挡住，好事件一律返回写死的信封",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  return {\n    version: 1,\n    eventId: `${runId}:${event.seq}`,\n    eventType: event.type,\n    seq: event.seq,\n    // 时间解析不了时，toISOString 会抛 RangeError\n    occurredAt: new Date(event.at).toISOString(),\n    requestId,\n    runId,\n    tenantId,\n    data: event.data,\n  };\n",
+          "replace": "  new Date(event.at).toISOString();\n  return {\n    version: 1,\n    eventId: 'run-4:7',\n    eventType: 'tool.completed',\n    seq: 7,\n    occurredAt: '2030-01-01T00:00:00.000Z',\n    requestId: 'req-test',\n    runId: 'run-4',\n    tenantId: 'acme',\n    data: { call_id: 'call-1', result: { value: 42 } },\n  };\n"
+        }
+      ],
+      "fails": ["Agent Core 的事件换成公共信封，重复转换得到同一个 eventId"]
+    },
+    {
+      "shortcut": "收下的事件只留序号和类型，其余字段丢掉",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  return { kind: 'event', event: data as EventEnvelope };",
+          "replace": "  const { seq, eventType } = data as EventEnvelope;\n  return { kind: 'event', event: { seq, eventType } as EventEnvelope };"
+        }
+      ],
+      "fails": ["版本 1 的事件多了字段照常处理，缺了字段或类型不对的不处理"]
+    },
+    {
+      "shortcut": "过期时间只要是数字就收下，负数和小数也行",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "credentialExpiresAt: { type: 'integer', minimum: 0 }",
+          "replace": "credentialExpiresAt: { type: 'number' }"
+        }
+      ],
+      "fails": ["请求上下文的 Schema 收下合格的，拒绝缺字段、多字段和类型不对的"]
     }
   ]
 }

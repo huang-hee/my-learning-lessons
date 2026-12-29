@@ -1,56 +1,26 @@
 {
   "cases": [
     {
-      "title": "和项目 BFF 一样，把三个字段的 JSON 数组再算成 SHA-256",
-      "edits": [
-        {
-          "file": "src/index.ts",
-          "find": "// #region context-types\n",
-          "replace": "import { createHash } from 'node:crypto';\n\n// #region context-types\n"
-        },
-        {
-          "file": "src/index.ts",
-          "find": "return JSON.stringify([input.tenantId, input.subjectId, input.idempotencyKey]);",
-          "replace": "return createHash('sha256')\n    .update(JSON.stringify([input.tenantId, input.subjectId, input.idempotencyKey]))\n    .digest('hex');"
-        }
-      ]
+      "title": "像 BFF 那样把四项算成一个哈希当主键，用 BEGIN IMMEDIATE 先锁库再查",
+      "files": "hashed-key"
     },
     {
-      "title": "上下文整份复制再去掉没有值的字段，任务键逐段转义后用冒号连接",
+      "title": "直接写入，撞上唯一键再查；错误体带上校验细节；版本判断写在校验之后",
       "edits": [
         {
           "file": "src/index.ts",
-          "find": [
-            "  const {",
-            "    requestId,",
-            "    tenantId,",
-            "    subjectId,",
-            "    scopes,",
-            "    traceparent,",
-            "    runId,",
-            "    idempotencyKey,",
-            "    credentialExpiresAt,",
-            "  } = input;",
-            "  return {",
-            "    requestId,",
-            "    tenantId,",
-            "    subjectId,",
-            "    scopes,",
-            "    ...(traceparent === undefined ? {} : { traceparent }),",
-            "    ...(runId === undefined ? {} : { runId }),",
-            "    ...(idempotencyKey === undefined ? {} : { idempotencyKey }),",
-            "    ...(credentialExpiresAt === undefined ? {} : { credentialExpiresAt }),",
-            "  };"
-          ],
-          "replace": [
-            "  const present = Object.entries(input).filter(([, value]) => value !== undefined);",
-            "  return Object.fromEntries(present) as unknown as RequestContext;"
-          ]
+          "find": "      error: { code: 'unauthorized', message: '缺少有效的请求上下文', requestId, retryable: false },",
+          "replace": "      error: {\n        code: 'unauthorized',\n        message: '请求上下文不合格',\n        requestId,\n        retryable: false,\n        details: { problem: data === undefined ? 'JSON 不完整' : validate(contextSchema, data) },\n      },"
         },
         {
           "file": "src/index.ts",
-          "find": "JSON.stringify([input.tenantId, input.subjectId, input.idempotencyKey])",
-          "replace": "[input.tenantId, input.subjectId, input.idempotencyKey].map(encodeURIComponent).join(':')"
+          "find": "  const { changes } = db\n    .prepare(\n      `INSERT INTO idempotency (tenant_id, subject_id, operation, key, request_hash, run_id)\n       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,\n    )\n    .run(tenantId, subjectId, operation, key, requestHash, newRunId);\n  if (changes === 1) return { status: 201, runId: newRunId };\n",
+          "replace": "  try {\n    db.prepare(\n      `INSERT INTO idempotency (tenant_id, subject_id, operation, key, request_hash, run_id)\n       VALUES (?, ?, ?, ?, ?, ?)`,\n    ).run(tenantId, subjectId, operation, key, requestHash, newRunId);\n    return { status: 201, runId: newRunId };\n  } catch (error) {\n    if (!(error as Error).message.includes('UNIQUE')) throw error;\n  }\n"
+        },
+        {
+          "file": "src/index.ts",
+          "find": "  // 先看版本：另一个版本的字段含义不同，不能拿这一版的 Schema 去判它的对错\n  const version = versionOf(data);\n  if (typeof version === 'number' && Number.isSafeInteger(version) && version > 1) {\n    return { kind: 'unsupported', version };\n  }\n  const problem = validate(eventSchema, data);\n  if (problem !== null) return { kind: 'invalid', problem };\n  return { kind: 'event', event: data as EventEnvelope };",
+          "replace": "  const problem = validate(eventSchema, data);\n  if (problem === null) return { kind: 'event', event: data as EventEnvelope };\n  const version = Number(versionOf(data) ?? 0);\n  return version > 1 ? { kind: 'unsupported', version } : { kind: 'invalid', problem };"
         }
       ]
     }

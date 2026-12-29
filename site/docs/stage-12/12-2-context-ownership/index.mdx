@@ -2,139 +2,422 @@
 lesson: '12.2'
 language: typescript
 goals:
-  - 说清工作台、Edge、BFF 和各领域上下文的边界
-  - 写出六个上下文的数据归属表和接入依赖矩阵
-  - 判断一条跨服务更新应该由谁落库
+  - 说清工作台里谁调用谁，每份数据由谁写、存在哪里、重启后还在不在
+  - 写出检查函数，查出两个归属方、没有归属方、越界写入和直接改副本
+  - 判断两份重复的数据算不算违规，两边不一致时信谁
+  - 写出按序号采用进度的函数，挡住迟到的更新
 prerequisites:
   - '12.1'
 ---
 
 ## 为什么需要
 
-Go 任务执行器第 1 次创建工单超时，第 2 次成功。如果 Go 和 Node 都能更新同一条运行记录，晚到的一次超时就可能把工作台上的「已完成」改回「失败」。把同一次运行中的「执行尝试」和「工作台运行状态」交给各自的上下文保存，才能判断哪条记录应该由谁更新。
+「给客户创建工单」这个任务，第 1 次执行超时，第 2 次成功，工作台显示「已完成」。过了几秒，页面自己变成了「失败」。工单明明建好了。
 
-上下文是一块有明确职责和数据范围的业务边界。本节给六个上下文分配写入责任。12.3 会定义它们跨边界交换的 API 和事件，12.18 会用 `runId` 关联运行与任务。
+查下来，超时的那条通知在路上多走了几秒，比成功的通知晚到。收到通知的代码只有一行：把状态写进库里。更麻烦的是，同一个状态有两个地方在写：任务执行器写一次，工作台后端也写一次，谁都不知道对方什么时候写。
+
+单体应用里很少遇到这种事。写 PHP 时，所有代码连同一个 MySQL，一个事务就能把几张表一起改好。工作台后端有八个进程、五种语言，没有一个事务能把它们都包进去。能做的是事先约好：**每份数据只有一个服务能改，其他服务想要，就存一份副本，照着它同步**。
+
+这节课把约定写成一张归属表，再写三个函数：检查表本身有没有毛病，拿它对照实际的写入，以及处理迟到的进度。12.3 会接着定义服务之间传什么、长什么样。
 
 ## 原理
 
-### 一条数据有一个负责写入的上下文
+### 先看谁调用谁
 
-<Figure name="stage-12/12-2-context-ownership/context-map" caption="图 1　工作台的协作方向和六个上下文的写入范围" alt="外部客户端经 Rust Edge 进入 Node BFF，BFF 协调 Python 知识、Go 任务、Java 企业和 Rust 桌面上下文。知识服务交回检索结果，BFF 写入自己的运行记录。" />
+把一块有明确职责、有自己数据的业务划成一个单元，叫**上下文**（bounded context）。5.1 给前端模块分过边界，这里是同样的事，只是边界两边是不同的进程，越过去要走网络。
 
-React 主应用负责页面、导航和交互，公开 API 统一经过 Edge。它没有服务端业务表的写入权，也不算进练习的六条记录。BFF（为前端提供业务接口的后端）把多个领域服务的结果组织成工作台的会话、运行和审计数据。
+<Figure
+  name="stage-12/12-2-context-ownership/call-direction"
+  alt="箭头从发起请求的一方指向收到请求的一方。最上面是浏览器和桌面端，都指向 Edge。Edge 是 Rust 写的唯一公开入口，它向右请求策略边车，向下请求 BFF。BFF 用 Node 写，把各服务的结果组成工作台的业务，向下请求五个服务：Node 的实时网关和 Agent Core、Python 知识服务、Go 任务执行器、Java 企业连接器。实时网关向 Agent Core 读事件流。企业连接器用虚线把签名的 Webhook 回执推回 Edge。桌面端和浏览器一样，只认识 Edge；内部服务之间不绕过 BFF 去改工作台的数据。"
+  caption="图 1　调用方向：谁发起请求，谁收到请求"
+/>
 
-| 上下文 | 主要技术 | 写入范围 |
+三个容易看反的地方：
+
+- **桌面端在最上面。** 它是 Rust 写的，但角色和浏览器一样，是客户端。离线改的备注，联网后也要经 Edge 提交，由 BFF 决定收不收。
+- **企业连接器有两个方向。** 平时 BFF 请求它；外部审批有了结果，它主动把回执推回来。推的时候走公开入口、带签名，和真正的外部系统一样，不给自己开后门。
+- **知识服务不认识 BFF。** 它只等着被问，问它的是谁、答案显示在哪里，它都不知道。
+
+BFF 是 5.1 讲过的「给前端用的后端」：浏览器只问它一家，它去问后面的五个服务，再拼成页面要的样子。
+
+### 数据到底存在哪里
+
+「归谁写」不能只写在文档里，要落到具体的文件。下面这张表是照着源码列的。「重启后」说的是这一个服务的进程停掉再起来，它的数据目录没有动：
+
+| 上下文 | 存在哪里 | 重启后 | 别人怎么读 |
+| --- | --- | --- | --- |
+| Edge | 没有业务数据，内存里缓存着验令牌的公钥 | 重新去取 | |
+| 策略边车 | 内存：限流计数、Webhook 防重放记录 | 从 0 数起 | 不能读 |
+| BFF | `bff.sqlite`：工作区、会话、运行、事件、审计 | 还在 | 公开 API |
+| BFF | 内存：一次性实时票据 | 重新申请 | 不能读 |
+| Agent Core | `agent.sqlite`：运行、事件、消息、工具调用 | 还在 | 内部 API |
+| 知识服务 | `knowledge.sqlite`：文档、版本、分块、回答 | 还在 | 内部 API |
+| 任务执行器 | `tasks.json`：任务、执行、尝试、租约 | 还在 | 内部 API |
+| 企业连接器 | `enterprise.sqlite`：连接、回执、投递 | 还在 | 内部 API |
+| 桌面端 | `desktop.sqlite3`：备注副本、没交上的修改 | 还在 | 不能读 |
+
+图 1 里的实时网关不在表里。它只负责转发，没有自己的业务数据：内存里只有连接票据、订阅和最近的一段事件，重启后重新申请、重新订阅、重新向 Agent Core 读就有。所以后面的归属表也不列它。
+
+公开 API 经过 Edge，页面和桌面端都能用。内部 API 要带服务之间的凭据，浏览器到不了。
+
+看几段建表就知道「各存各的」是什么意思。BFF 的运行表，记的是它属于哪个会话、谁提交的：
+
+```ts file="../../../../projects/stage12/bff/src/store.ts" lines="100-110"
+```
+
+企业连接器记的是投递：第几轮、第几次、下一次什么时候再试。
+
+```java file="../../../../projects/stage12/enterprise/src/main/java/mll/enterprise/EnterpriseStore.java" lines="76-85"
+```
+
+任务执行器没有用数据库。它把全部状态放在一个结构体里，每次改动整个写成一份 JSON：先写临时文件，落盘后再改名替换，断电也不会剩下半份。
+
+```go file="../../../../projects/stage12/task-runner/persistence.go" lines="19-25"
+```
+
+三个服务选了三种存法，互不影响，因为没有别的服务会去打开它们的文件。知识服务明天想把 SQLite 换成 PostgreSQL，只要 HTTP 接口不变，别人就不用改一行代码。
+
+「重启后」这一列也要想清楚。限流计数丢了，最多是有人多发了几个请求；实时票据丢了，页面重新申请一张。租约和投递记录丢了，任务就会没人管，所以它们一定要落盘。
+
+在本机用 `node projects/stage12/dev.mjs` 试的时候，别把两种重启弄混。这个脚本每次启动都新建一个临时目录，五个服务的文件都放在里面；按 `Ctrl+C` 停掉整套工作台时，它把目录一起删掉，下次启动什么都没有，方便每次从头试。桌面端的库在系统的应用数据目录里，不受影响。真正部署时，这五个服务的 `DB_PATH` 要指向不会跟着删掉的磁盘。
+
+### 为什么不共用一张表
+
+最省事的做法是大家连同一个库，要什么自己查。看看代价。工作台后端直接读任务服务的表，后来任务服务把列名改准确了一点：
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/shared-table.ts" region="shared"
+```
+
+```text title="运行输出（node examples/shared-table.ts）"
+升级前，工作台读到： done
+升级后，工作台报错： no such column: status
+```
+
+任务服务的测试全部通过，它压根不知道有人在读这一列。表结构成了没写下来的接口，谁都不敢再动。HTTP 接口也会变，但它有契约、有版本，改之前知道要通知谁，这是 12.3 的内容。
+
+要是两边不光读、还都写，就更糟：任务服务改状态前会检查租约，工作台后端直接 `UPDATE`，绕过了这层检查。规则只写在一处，写入也就只能有一处。
+
+用同一个数据库**实例**没有问题，各用各的库或 schema，账号只给自己那份的权限，一样能守住边界。问题出在共用同一张**表**。
+
+### 重复的数据，什么时候不算违规
+
+打开 BFF 和 Agent Core 的库，两边都有 `runs` 表，都有 `status`、`lastSeq`。这不是违反了「一份数据只有一个归属方」吗？
+
+要拆开看每一列：
+
+| 数据 | 谁决定它的值 | BFF 手里的是什么 |
 | --- | --- | --- |
-| `edge` 入口 | Rust | 短期票据、策略缓存。练习用 `policy_cache` 表示这类入口状态。 |
-| `bff` 工作台后端 | Node / TypeScript | 工作区、会话、消息、运行、事件、审批、审计 |
-| `knowledge` 知识服务 | Python | 文档、集合、分块、检索索引、引用 |
-| `task` 任务执行器 | Go | 执行、执行尝试、worker 租约、执行日志 |
-| `enterprise` 企业连接器 | Java | 连接器、外部资源映射、同步游标、投递重试 |
-| `desktop` 桌面端 | Rust / Tauri | 设备、本地缓存、离线队列 |
+| 状态、事件、`lastSeq` | Agent Core，只有它知道进度 | 副本，原样抄来 |
+| 属于哪个会话、谁提交的 | BFF，Core 不认识工作区 | 原件 |
 
-持有数据副本只说明可读取或展示。桌面端可缓存 `run_42` 供离线查看。再次联网时，桌面客户端通过 Edge 提交队列操作，BFF 校验并更新工作台的运行记录。即便本地用一个 PostgreSQL 实例承载多个 schema（数据库里组织表的命名空间），业务表也由所属服务写入。Redis 在本项目保存队列、计数和短期状态。
+表名一样，里面装的是两份不同的数据。所以归属表按**数据**列，不按表名列：`run_status` 归 Agent Core，`run_request` 归 BFF。
 
-实际工作台还由 BFF 保存 Agent 项目、草稿和已发布版本。发起运行时，BFF 固定本次使用的版本，并把指令与工具清单交给 Agent Core 执行。两边分别保存各自需要的运行记录。[12.26](/stage-12/12-26-agent-versions/) 会用工作台演示这条边界。
+存副本图的是快和稳：列一个会话的 100 次运行，不用问 Agent Core 100 次；它正在重启时，页面也还能看到历史。React 里也有对应的事。把 props 抄进 `useState` 是常见的毛病，因为抄完以后两边各改各的。要抄，就得说好这份只跟着上面变，自己不改。
 
-### 用三个具体记录判断谁写
+<Figure
+  name="stage-12/12-2-context-ownership/data-ownership"
+  alt="左边三个归属方：Agent Core 拥有 run_status、run_event、tool_call，任务执行器拥有 task_snapshot、execution、attempt、lease，企业连接器拥有 receipt、connector、delivery。中间是 BFF，上面三个虚线框是副本，分别从左边三个归属方同步 run_status 和 run_event、task_snapshot、receipt；下面实线框是 BFF 自己的数据：workspace、session、note、run_request、audit、realtime_ticket。右边是知识服务，拥有 document、chunk、answer；策略边车，拥有 rate_window；桌面端，拥有离线时没交上的 pending_note，另有一份 note 的副本从 BFF 同步。"
+  caption="图 2　写入归属：实线框能改，虚线框只能照着同步"
+/>
 
-- **证据引用。** Python 生成报销制度的引用 `sourceId=doc_7` 和引用范围，BFF 收到引用后更新 `run_41` 的运行结果。Python 管引用，BFF 管工作台上的该次运行。
-- **任务重试。** Go 给 `exec_9` 记录第 1 次超时和第 2 次成功，携带 `run_42` 回报结果。BFF 按业务规则更新 `run_42` 和运行事件。两次执行尝试可以保留在 Go 的日志里，工作台仍然只有一条对应的运行。
-- **外部工单映射。** Java 记录本地资源和外部工单 `INC-123` 的映射，以及第几次投递需要重试。BFF 保存工作台上的审批状态和审计记录。两个服务通过事件或 API 传递结果，写入各自负责的数据。
+桌面端的备注也是这样分的。`note` 归 BFF，桌面端存着副本，离线时能看。离线时改的内容不能直接写进副本，要另外记成 `pending_note`，这份是桌面端自己的。联网后提交给 BFF，收下了，副本才更新；别人先改过了，就显示冲突让人选，12.22 会写这一段。
 
-### 单独记录接入前置
+### 两边不一致时信谁
 
-本节 `dependsOn` 回答「接入这个上下文前，要先稳定哪一段工作台契约」。图里的协作箭头表达组件怎么协作。一次 HTTP 请求由谁发起要看具体旅程。例如查询知识时，是 BFF 向 Python 发请求，而知识上下文在练习中仍填 `dependsOn: ['bff']`，表示接入工作台前先有 BFF 的知识接口契约。桌面客户端发公网请求仍然经过 Edge。
+信归属方。看一次真实的不一致：用户点了提交，BFF 向 Agent Core 请求创建运行，Core 建好了，应答却在半路丢了。BFF 这时不能说「没建成」，也不能说「建成了」。
 
-| 上下文 | 接入前置 |
-| --- | --- |
-| Edge | 六个上下文之内没有前置 |
-| BFF | Edge |
-| 知识、任务、企业、桌面 | BFF |
+工作台 BFF 的做法是**先记下意向，再请求，最后记结果**。意向就是 `run_requests` 里一行 `runId` 为空的记录。源码里的注释说得很清楚：
 
-从仓库根目录运行 `pnpm lesson demo 12.2`。第 1 幕列出写入范围，第 2 幕单独列接入前置。
-
-```text title="运行输出（节选）"
-第 1 幕　数据写入范围
-edge (Rust) 写入 policy_cache
-bff (Node) 写入 workspace、session、message、run、event、approval、audit
-knowledge (Python) 写入 document、collection、chunk、retrieval_index、citation
-task (Go) 写入 execution、attempt、worker_lease、execution_log
+```ts file="../../../../projects/stage12/bff/src/run-creations.ts" lines="31-34"
 ```
 
-```text title="运行输出（节选）"
-第 2 幕　接入前置
-edge 的接入前置：无
-bff 的接入前置：edge
-knowledge 的接入前置：bff
-task 的接入前置：bff
-enterprise 的接入前置：bff
-desktop 的接入前置：bff
+下面的例子直接用 BFF 的这份代码，只把 Agent Core 换成一个会丢一次应答的假服务：
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/lost-response.ts" region="recover"
 ```
+
+之后 Core 把任务做完了，BFF 的副本还停在排队，这时按 Core 的说法更新：
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/lost-response.ts" region="trust-core"
+```
+
+```text title="运行输出（node examples/lost-response.ts）"
+页面收到：任务服务响应超时
+① 应答丢了
+  BFF：待确认的意向 1 条，运行 []
+  Core：运行 [run-1 queued]
+② 后台用原来的键再问一次
+  BFF：待确认的意向 0 条，运行 [run-1 queued]
+  Core：运行 [run-1 queued]
+③ 两边的状态不一致
+  BFF：待确认的意向 0 条，运行 [run-1 queued]
+  Core：运行 [run-1 completed]
+④ 以 Core 为准
+  BFF：待确认的意向 0 条，运行 [run-1 completed]
+  Core：运行 [run-1 completed]
+```
+
+① 那一刻两边对不上，但意向还在，BFF 知道自己有一件没弄清的事。② 用的是**原来的**幂等键，Core 查到已经建过，返回同一个 `run-1`，没有多建一个。这段时间里页面刷新、键丢了都没关系，因为键存在库里。
+
+### 迟到的更新：按归属方的序号判断
+
+回到开头的故障。两次执行的通知倒着到：
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/late-update.ts" region="arrivals"
+```
+
+三种写法，差别都在 `WHERE` 里。第一种谁后到听谁的；第二种想到了比时间；第三种比归属方编的序号：
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/late-update.ts" region="by-clock"
+```
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/late-update.ts" region="by-seq"
+```
+
+```text title="运行输出（node examples/late-update.ts）"
+① 谁后到听谁的
+  第 2 次执行报告 completed：写入，库里是 completed
+  第 1 次执行报告 failed：写入，库里是 failed
+② 比发送时间
+  第 2 次执行报告 completed：写入，库里是 completed
+  第 1 次执行报告 failed：写入，库里是 failed
+③ 比归属方编的序号
+  第 2 次执行报告 completed：写入，库里是 completed
+  第 1 次执行报告 failed：没有命中任何行，库里是 completed
+```
+
+比时间为什么不行：两次执行在两台机器上，其中一台的时钟快了 1 秒，早发出的那条看着反而更晚。机器之间的时钟总会差一点，不能拿来排先后。序号由归属方一个一个发，它发 5 的时候 8 还不存在，先后没有歧义。能发序号的前提，正是「只有一个归属方」。
+
+条件写在 SQL 里，没有先 `SELECT` 出来在代码里比，是因为查和改之间可能插进另一个请求，2.10 讲过这种竞态。工作台 BFF 的真实写法和 ③ 几乎一样：
+
+```ts file="../../../../projects/stage12/bff/src/store.ts" lines="568-575"
+```
+
+`lastSeq <= ?` 带等号，因为同一个序号的快照重复送来时，写一遍也没关系。后半句 `status NOT IN (…)` 是第二道保险：运行一旦结束就不再变。取消和完成几乎同时发生时，哪个先记下就是哪个，另一个就算序号更大也不能翻案。用户已经看到「已取消」，过一会儿变成「已完成」，比哪一个结果都更糟。
 
 ## 动手写
 
-先从仓库根目录运行 `pnpm lesson start 12.2`。接下来只改 `workspace/12.2/src/index.ts` 的 `buildContextMap()`。每步都从仓库根目录运行 `pnpm lesson test 12.2`。
+<Command step={1} title="开始练习" command="pnpm lesson start 12.2" />
 
-### 第一步：填好 Edge 和 BFF
+要改两个文件：`workspace/12.2/src/index.ts` 里的三个函数，和 `src/context-map.ts` 里的归属表草稿。先看函数的输入和输出：
 
-保留 `edge` 这一行。把 `bff` 的 `owner` 设为 `Node`，补齐其 `writes`。这样入口负责策略缓存，BFF 负责工作台的运行和审计。本步通过 **3/5**，覆盖已有上下文的所有者、BFF 写入范围和写入防重叠。
-
-```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/steps/step1/src/index.ts" lines="2-12"
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/starter/src/index.ts" region="types"
 ```
 
-### 第二步：补齐四个领域上下文
+`sync` 是关键的一位。BFF 收到 Agent Core 的事件，原样存进自己的库，这是同步；BFF 自己决定把状态改成失败，这就是越界。落库的表可能是同一张，差别在「值是谁定的」。
 
-在 `bff` 对象后按知识、任务、企业、桌面的顺序追加四条记录。先填 `id`、`owner`、`writes`，并把新行的 `dependsOn` 暂留为空数组。各行的 `writes` 来自各自职责，例如只有任务执行器会记录 `attempt`。本步通过 **4/5**，只差接入前置。
+草稿是评审会上收到的，藏着几处毛病：
 
-```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/steps/step2/src/index.ts" lines="11-34"
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/starter/src/context-map.ts" region="map"
 ```
 
-### 第三步：填完接入前置
+<Command step={2} title="判题" command="pnpm lesson test 12.2" />
 
-保留 `edge.dependsOn` 为空和 BFF 对 `edge` 的前置关系，将后四行的 `dependsOn` 都改成只包含 `bff`。本步通过 **5/5**。
+起始代码 9 条都不满足。`checkMap` 只拿 BFF 和别人比，知识服务和企业连接器撞在一起时它发现不了；`checkWrites` 除了归属方谁写都报，正常的同步也被当成了违规。
 
-```ts file="../../../../lessons/stage-12/12-2-context-ownership/solution/src/index.ts" lines="11-34"
+### 第 1 步：检查归属表本身
+
+归属表按服务列，要查的问题却是按数据问的：「`document` 有几个归属方？」先把表翻过来，以数据为键，再逐个看：
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/steps/step1/src/index.ts" region="check-map"
 ```
+
+- 归属方多于 1 个，报 `many_owners`，把争着要的服务都列出来，不管其中有没有 BFF。
+- 有人存着副本，却找不到归属方，报 `no_owner`。没有原件的副本没地方可同步，多半是漏写了一行。
+
+服务名和问题的先后判题不检查，谁排在前面都行。现在应满足 **2 条**。
+
+### 第 2 步：拿归属表对照实际写入
+
+替换 `checkWrites`。每一次写入按顺序问三句：这份数据有归属方吗？写的人是不是归属方？不是的话，它登记过副本吗、是不是在同步？
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/steps/step2/src/index.ts" region="check-writes"
+```
+
+`rowById.get(service)?.…?? false` 处理的是「归属表里没有这个服务」。检查工具遇到意料之外的输入，应该把它报成问题，自己崩掉就什么也查不出来了。没登记副本却存了一份，即使内容是照抄的也报 `not_owner`：没登记，归属方改了以后就没人记得要通知它。
+
+现在应满足 **6 条**。
+
+### 第 3 步：挡住迟到的进度
+
+替换 `applyProgress`。它就是「比归属方编的序号」那条 SQL 的 TypeScript 版本，不用数据库也能看清规则：
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/examples/steps/step3/src/index.ts" region="apply-progress"
+```
+
+不采用时返回原来的 `current`。写过 `useReducer` 的话你会觉得眼熟：状态没变就返回同一个对象。现在应满足 **8 条**。
+
+### 第 4 步：用自己的检查函数改好草稿
+
+现在工具有了，拿来查草稿：
+
+<Command step={3} title="检查归属表草稿" command="pnpm lesson demo 12.2 --mine" />
+
+```text title="运行输出（第 2、3 幕，草稿还没改）"
+第 2 幕：只看归属表
+  run_status 有 2 个归属方：bff、agent
+  task_snapshot 没有归属方，bff 存着副本
+  note 没有归属方，desktop 存着副本
+
+第 3 幕：对照 26 次实际写入
+  policy 写了 rate_window，归属方是 edge
+  agent 写了 run_status（run-41），归属方是 bff
+  bff 写了 realtime_ticket（run-41），归属方是 edge
+  task 写了 task_snapshot（run-42），表里没有归属方
+  bff 写了 task_snapshot（run-42），表里没有归属方
+  bff 写了 note（run-42），表里没有归属方
+  desktop 写了 note（run-42），表里没有归属方
+```
+
+第 3 幕用的写入记录在 `lessons/stage-12/12-2-context-ownership/dev/write-log.ts`，照着各服务的源码记的。表和代码对不上时，先弄清哪一边是对的。这里代码是对的，错的是草稿：
+
+- `run_status` 归 Agent Core，任务跑到哪一步只有它知道。BFF 那份改到 `replicas` 里。
+- `rate_window` 由策略边车在内存里计数，`realtime_ticket` 由 BFF 签发。画架构图时很容易觉得「入口的事都归 Edge」，看代码就知道它一样也没存。
+- `task_snapshot` 归任务执行器，`note` 归 BFF，草稿里漏写了。
+
+先自己改，改到两幕都显示「没有发现问题」。`replicas` 里只写真的同步过的数据，多登记的副本这两幕查不出来，判题会查。改完再和参考答案对照：
+
+<details>
+<summary>改完再看：参考答案</summary>
+
+```ts file="../../../../lessons/stage-12/12-2-context-ownership/solution/src/context-map.ts" region="map"
+```
+
+</details>
+
+现在应满足 **9 条**，全部通过。第 4 幕把开头的故障演了一遍，不管迟到的是旧消息还是「更新的失败」，结果都停在已完成：
+
+```text title="运行输出（第 4 幕）"
+第 4 幕：run-42 的进度乱序到达
+  收到 completed（序号 9），现在是 completed（序号 9）
+  收到 running（序号 6），现在是 completed（序号 9）
+  收到 failed（序号 10），现在是 completed（序号 9）
+```
+
+真实项目里，这份检查可以放进 CI：表结构从迁移文件里读，写入从数据库审计日志里取，有人越界就挡住合并。
 
 ## 常见错误
 
-- **输出出现第七行 `web`。** React 是调用公开 API 的主应用。把练习表保留为六个服务及本地上下文。
-- **BFF 行或任务行显示「未指定」。** 把对应技术写入 `owner`，例如 BFF 用 `Node`，任务用 `Go`。
-- **工作台审计只列在企业连接器名下。** 把 `audit` 放回 BFF 的写入范围。Java 保存自己的投递重试和外部资源映射。
-- **知识服务和 BFF 都列出了 `run`。** 从知识服务的 `writes` 中移除 `run`。知识服务把检索结果交给 BFF，再由 BFF 更新运行记录。
-- **知识服务的前置为空，或 BFF 额外依赖知识服务。** 检查 `dependsOn` 按接入前置填写。BFF 一行只填 `edge`，四个领域上下文各自只填 `bff`。
+### 已经完成的运行，过一会儿又变回失败
+
+收到进度就直接写库，谁后到听谁的。比序号，旧的不采用；运行已经结束的，什么都不采用。`node examples/late-update.ts` 能复现。
+
+### 取消早就生效了，页面上又冒出一次「执行中」
+
+只比了序号，没管运行有没有结束。取消和正在进行的步骤同时发生时，步骤的事件序号可能更大。结束状态是终点，之后的进度一律不改状态。
+
+### 两个服务各自的测试都通过，合到一起数据忽对忽错
+
+两个服务都以为自己是归属方。各自的测试里没有对方，当然都通过。检查时要把所有服务两两放在一起看，只拿 BFF 和别人比会漏掉另外几对。
+
+### 页面上改好了，刷新一下又变回去
+
+改的是副本。归属方不知道这次修改，下次同步又把旧值写了回来。请求归属方去改，等它确认后再更新副本；页面要立刻有反应，就用 5.4 的乐观更新，失败了能退回去。
+
+### 归属表漏了一行，检查直接抛 Cannot read properties of undefined
+
+写成了 `rows.find(…)!.id`。`!` 只是让类型检查闭嘴，找不到时照样是 `undefined`。找不到归属方正是要查的问题，报成 `no_owner`。
 
 ## 自测题
 
-<Quiz type="single" question="创建工单的第 1 次执行超时，第 2 次成功。哪种分工能保留两次尝试和工作台最终状态？" options={['Go 写两次尝试，BFF 写运行状态', 'BFF 写两次尝试，Go 写运行状态', 'Go 和 BFF 轮流更新同一条 run', '桌面队列同时保存全部执行结果']} answer={1} explanation="执行尝试归 Go，工作台运行归 BFF。让两端同时改 run 会让晚到的超时覆盖成功结果。" />
-<Quiz type="single" question="BFF 调用 Python 检索知识时，knowledge.dependsOn 应该怎么填？" options={['填 edge，因为浏览器先经过入口', '留空，因为 Python 是被调用方', '填 bff，因为接入前要有 BFF 契约', '填 desktop，因为桌面也能发起检索']} answer={3} explanation="dependsOn 是接入前置。本次请求由 BFF 发出，仍然是知识上下文依赖先约定好的 BFF 接入契约。" />
-<Quiz type="single" question="React 页面要加载运行时间线，公开请求应该先发给谁？" options={['Python 知识服务，顺便加载引用', 'Rust Edge，再由入口交给 BFF', 'Go 执行器，直接读取执行日志', '共享数据库，从多个表拼结果']} answer={2} explanation="Edge 是公开入口，BFF 提供运行和时间线的数据。执行日志只是其中一部分。" />
-<Quiz type="single" question="桌面端断网时有一份 run_42 缓存。恢复连接后它如何提交新的操作？" options={['用 SQLite 缓存覆盖服务端运行数据', '让桌面和 BFF 同时更新业务表', '直接写入云端 Redis 覆盖运行状态', '把队列操作经 Edge 送到 BFF']} answer={4} explanation="桌面负责本地队列，BFF 负责运行状态。重新联网后提交操作，由 BFF 验证和写入。" />
-<Quiz type="single" question="外部工单 INC-123 映射到本地资源，投递失败需要重试。哪个上下文写这两类记录？" options={['Edge，统一把请求和状态存进缓存', 'Go，把映射和重试记成执行尝试', 'Java 企业连接器，维护其外部数据', 'BFF，把连接器的映射都写进审计']} answer={3} explanation="外部映射与投递重试归 Java。BFF 可以保存审计线索，但无需接管连接器的数据。" />
-<Quiz type="single" question="本地只开了一个 PostgreSQL 实例，BFF 和企业连接器怎样写各自的数据？" options={['各自写自己拥有的 schema', '都写同一套表，靠不同 ID 避免冲突', '谁先收到事件就更新两边的业务表', '改用 Redis 存所有业务状态以统一写入']} answer={1} explanation="一个实例可以承载多个 schema。混写同一套表会混淆谁负责变更和迁移，ID 不同解决不了权限问题。" />
+<Quiz
+  type="single"
+  question="Go 执行器超时后又重试成功。工作台要显示最终状态，还要能查到两次尝试。怎么分？"
+  options={['Go 和 BFF 都写同一张尝试表，用时间排序', 'BFF 写两次尝试，Go 只回报最后一次', 'Go 写两次尝试，BFF 照着它同步任务的状态', '桌面端把两次尝试都存下来，再交给 BFF']}
+  answer={3}
+  explanation="尝试发生在 Go 里，什么时候开始、超时了没有，只有它知道，由它写。BFF 需要的是展示，存一份副本就够。两边都写会回到开头的故障：没人能判断哪一条更新。"
+/>
+
+<Quiz
+  type="single"
+  question="BFF 和 Agent Core 的库里都有一列 status。下面哪种做法违反了归属约定？"
+  options={['BFF 收到 Core 的事件，把状态抄进自己的库', 'BFF 发现运行 10 分钟没动静，自己把它改成 failed', 'BFF 打开页面前先问一次 Core，再更新副本', 'BFF 存着运行属于哪个会话，Core 不知道']}
+  answer={2}
+  explanation="没动静可能是在等人审批，也可能是网络断了，只有 Core 知道。BFF 应当问 Core 或请求 Core 取消，由 Core 改。照着归属方抄是同步，不算越界；会话归属本来就是 BFF 的数据。"
+/>
+
+<Quiz
+  type="single"
+  question="页面点提交后，BFF 请求 Agent Core 创建运行，等了 5 秒没有应答。BFF 该怎么处理？"
+  options={['保留意向，用原来的幂等键再问一次', '告诉用户创建失败，请重新填写再提交', '换一个新的幂等键重试，避免和上次冲突', '在自己的库里先建一条运行，状态写成排队']}
+  answer={1}
+  explanation="没有应答不等于没有创建。用原来的键再问，Core 已经建过就返回同一个运行，没建过就现在建，两种情况都只有一个。换新键会得到第二个运行；自己先建一条，编号和 Core 的对不上。"
+/>
+
+<Quiz
+  type="single"
+  question="两条进度都带着发送时间：completed 10:00:05，failed 10:00:06。failed 后到。为什么不能凭时间说 failed 更新？"
+  options={['时间只精确到秒，换成毫秒就能分清先后', '数据库的时区可能和服务器不一样', '发送时间可以被用户改动', '两台机器的时钟可能差着几秒，时间大不代表发生得晚']}
+  answer={4}
+  explanation="两条消息出自两台机器，各用各的时钟，差 1 秒就足以颠倒先后，精确到毫秒也没用。归属方按发生的先后给序号，5 就是在 8 之前。"
+/>
+
+<Quiz
+  type="single"
+  question="团队决定让 BFF、企业连接器和知识服务用同一个 PostgreSQL 实例。怎样做还守得住归属？"
+  options={['每个服务一套 schema 和账号，只能写自己的', '共用一套表，用 service 列区分是谁写的', '共用一套表，约定好不改别人的行', '建一个数据库服务，替所有人执行 SQL']}
+  answer={1}
+  explanation="实例可以共用，表不能共用。账号只有自己那套 schema 的权限，越界时数据库直接拒绝，不靠自觉。加一列或口头约定都挡不住，而且改表结构还是会影响所有人。"
+/>
+
+<Quiz
+  type="single"
+  question="桌面端离线时改了一条备注，本地库里该怎么存？"
+  options={['直接覆盖副本，联网后把整条推给服务端', '副本不动，另存一条待提交的修改', '拒绝修改，提示联网后再试', '覆盖副本，并把版本号加 1']}
+  answer={2}
+  explanation="副本要保持「服务端最后告诉我的样子」，提交时才说得清是在哪个版本上改的，别人先改过就能发现冲突。直接覆盖后，两边谁改过什么就分不出来了。版本号由归属方发，桌面端自己加 1 会和别人的撞上。"
+/>
+
+<Quiz
+  type="multi"
+  question="限流计数存在策略边车的内存里，重启就清零。下面哪些数据用同样的存法也可以接受？（多选）"
+  options={['一次性的实时连接票据', '任务的租约：现在由哪个进程执行', '验令牌用的公钥缓存', '回执投递失败后，下一次重试的时间']}
+  answer={[1, 3]}
+  explanation="票据丢了页面重新申请，公钥丢了重新下载，代价都很小。租约和重试时间丢了，任务没人接、回执没人补，用户那边会一直等下去，所以任务执行器和企业连接器都把它们写进了磁盘。"
+/>
 
 ## 练习
 
-判题逐项检查下面五条要求。
+判题检查下面 9 条要求：
 
-1. 列出六个有边界的上下文
-2. 每个上下文只有一个主要语言所有者
-3. BFF 拥有运行和审计事实
-4. 知识、任务、企业和桌面服务不写 BFF 的业务表
-5. 内部服务沿 Edge 到 BFF 的方向依赖
+| 步骤 | 要求 |
+| --- | --- |
+| 第 1 步 | 两个服务都说拥有同一份数据时，报出这份数据和争着拥有它的服务 |
+| 第 1 步 | 有副本、找不到归属方的数据，报成没有归属方 |
+| 第 2 步 | 不是归属方的服务写了数据，报出写入方、归属方和运行编号 |
+| 第 2 步 | 副本被直接改动时报出来，照着归属方同步时不报 |
+| 第 2 步 | 写了归属表里没有的数据，报成没有归属方 |
+| 第 2 步 | 合规的归属表和写入不报任何问题，和各行的先后无关 |
+| 第 3 步 | 采用序号更大的进度，重复和更旧的进度不生效 |
+| 第 3 步 | 已经结束的运行不再改变状态 |
+| 第 4 步 | 改好的归属表里每份数据只有一个归属方，和实际写入对得上 |
 
-<Command step={1} title="创建上下文图练习" command="pnpm lesson start 12.2" />
+<Command step={1} title="开始练习" command="pnpm lesson start 12.2" />
 
-<Command step={2} title="运行判题" command="pnpm lesson test 12.2" />
+<Command step={2} title="判题" command="pnpm lesson test 12.2" />
 
-<Command step={3} title="查看自己写出的上下文图" command="pnpm lesson demo 12.2 --mine" />
+<Command step={3} title="用自己的代码跑示例" command="pnpm lesson demo 12.2 --mine" />
+
+想多练一点，可以做这两道，判题不检查：
+
+- 给 `ContextRow` 加一列 `calls`，写出图 1 的调用方向，再写一个函数查出有没有循环调用。企业连接器推 Webhook 算不算循环？想清楚它和「等着对方应答」有什么不同。
+- 把 `applyProgress` 换成一条带条件的 `UPDATE`，用 `node:sqlite` 存，返回这次有没有采用。`changes` 是几，就说明有没有命中。
 
 ## 小结
 
-写入范围决定谁负责落库，接入矩阵决定先约定哪一段契约。跨边界时通过 API 或事件交换数据，各上下文维护自己拥有的业务事实。
+- 每份数据只有一个服务能改，归属表按数据列，不按表名列。
+- 副本图的是读得快、离线能看，只照着归属方同步，自己不决定内容。
+- 归属要落到具体的文件或内存，写清重启后还在不在、别人怎么读。
+- 跨服务的操作先记意向，再请求，最后记结果；没有应答时用原来的键再问，不一致时信归属方。
+- 先后由归属方的序号决定，到达的先后和各自的时钟都靠不住。运行结束后不再改状态。
+
+下一节定义服务之间交换的请求、错误和事件，把这里的 `runId`、序号写进公共契约。
 
 ## 延伸阅读
 
-- [Martin Fowler · Bounded Context](https://martinfowler.com/bliki/BoundedContext.html)
-- [Microservices.io · Database per Service](https://microservices.io/patterns/data/database-per-service.html)
+<ReadingList
+  links={[
+    { title: 'Martin Fowler：Bounded Context', href: 'https://martinfowler.com/bliki/BoundedContext.html' },
+    { title: 'Microservices.io：Database per Service', href: 'https://microservices.io/patterns/data/database-per-service.html' },
+  ]}
+/>

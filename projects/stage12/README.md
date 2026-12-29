@@ -131,7 +131,9 @@ node projects/stage12/check-edge.mjs
 
 ## 本地数据服务
 
-G1 的 HTTP 测试不依赖数据库。如需单独验证 G0 的数据服务，可在仓库根目录运行以下命令。
+单实例运行工作台不需要数据库服务。各服务把数据写进自己的本地文件，启动脚本为它们建临时目录，停止后删除。
+
+只有让两个实时网关实例互相转发会话通知时才需要 Redis。`compose.yaml` 提供这一个依赖，在仓库根目录运行以下命令。
 
 ```bash
 docker compose -f projects/stage12/compose.yaml up --wait
@@ -139,6 +141,4 @@ docker compose -f projects/stage12/compose.yaml ps
 docker compose -f projects/stage12/compose.yaml down
 ```
 
-`compose.yaml` 只提供 Stage 12 本地开发所需的 PostgreSQL 和 Redis。业务服务在对应课程中逐步加入，服务健康检查必须作为 Compose 的 `depends_on` 条件。
-
-默认端口使用 55432 和 56379，避免占用常见的本机 PostgreSQL 和 Redis 端口。密码只用于本地课程环境，生产部署必须改为外部 secret。
+默认只绑定 `127.0.0.1:56379`，避免占用本机 Redis 常用的 6379，可用 `STAGE12_REDIS_PORT` 修改。`--wait` 等到健康检查 `redis-cli ping` 通过才返回。这个 Redis 没有设密码，只用于本机开发。
