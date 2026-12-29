@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 
-
 # region rank
 scores = defaultdict(float)
 for ranked in [["A", "C", "B"], ["B", "D", "E", "A"]]:
@@ -25,5 +24,6 @@ for name, before_context, cited in [
     ("旧版", [True, False, True], [True, False, True]),
     ("新版", [True, True, True], [True, False, True]),
 ]:
-    print(f"{name} 前 2 命中 {sum(before_context)}/{len(before_context)}，引用正确 {sum(cited)}/{len(cited)}")
+    found, total = sum(before_context), len(before_context)
+    print(f"{name} 前 2 命中 {found}/{total}，引用正确 {sum(cited)}/{total}")
 # endregion evidence

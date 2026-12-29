@@ -1,0 +1,115 @@
+{
+  "cases": [
+    {
+      "title": "每次运行各留一份进度，离开以后晚一点再断开；同步写成生成器，逐张落库",
+      "files": "reducer-and-pages"
+    },
+    {
+      "title": "连接的归属用编号比较，攒到微任务再通知；登录页靠解析失败认出来",
+      "edits": [
+        {
+          "file": "src/run-feed.ts",
+          "find": "    let current = true; // 只认这一条连接，关掉以后迟到的不算\n",
+          "replace": "    const mine = (this.generation += 1);\n"
+        },
+        {
+          "file": "src/run-feed.ts",
+          "find": "      if (current) this.receive(event);",
+          "replace": "      if (mine === this.generation) this.receive(event);"
+        },
+        {
+          "file": "src/run-feed.ts",
+          "find": "        current = false;",
+          "replace": "        this.generation += 1;"
+        },
+        {
+          "file": "src/run-feed.ts",
+          "find": "  private connection: Connection | undefined;\n",
+          "replace": "  private connection: Connection | undefined;\n  private generation = 0;\n"
+        },
+        {
+          "file": "src/run-feed.ts",
+          "find": "    for (const listener of this.listeners) listener();",
+          "replace": "    queueMicrotask(() => {\n      for (const listener of [...this.listeners]) listener();\n    });"
+        },
+        {
+          "file": "src/sync.ts",
+          "find": "  const type = response.headers.get('content-type') ?? '';\n  return type.includes('application/json') ? ((await response.json()) as Page) : undefined;",
+          "replace": "  try {\n    return (await response.json()) as Page;\n  } catch {\n    return undefined; // 登录页不是 JSON\n  }"
+        }
+      ]
+    },
+    {
+      "title": "加上 B 套的额外要求：100 毫秒合成一次通知；老系统限流时照 Retry-After 等",
+      "files": "extra-b"
+    },
+    {
+      "title": "加上 C 套的额外要求：切到后台 5 分钟断开；每晚回头重读最近的编号",
+      "files": "extra-c"
+    },
+    {
+      "title": "收到跳号就从断点重新连接；读每一页都重新登录",
+      "edits": [
+        {
+          "file": "src/run-feed.ts",
+          "find": "    // 只收紧接着的一条。小的是补发过的；大的说明中间缺了，停在原处等补发\n    if (event.seq !== seq + 1) return;\n",
+          "replace": "    if (event.seq <= seq) return;\n    if (event.seq > seq + 1) {\n      this.close();\n      this.open();\n      return;\n    }\n"
+        },
+        {
+          "file": "src/sync.ts",
+          "find": "    const page = await fetchPage(source.url, token, after);\n    if (page) return page;\n    token = await source.login();",
+          "replace": "    token = await source.login();"
+        }
+      ]
+    },
+    {
+      "title": "写库失败隔 1、2 秒各再试一次，还不行就抛出",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "    await savePage(page.rows, store);",
+          "replace": "    await saveWithRetry(page.rows, store);"
+        },
+        {
+          "file": "src/sync.ts",
+          "find": ["async function savePage(rows: Row[], store: Store): Promise<void> {"],
+          "replace": [
+            "async function saveWithRetry(rows: Row[], store: Store): Promise<void> {",
+            "  for (const seconds of [1, 2]) {",
+            "    try {",
+            "      await savePage(rows, store);",
+            "      return;",
+            "    } catch {",
+            "      await new Promise((done) => setTimeout(done, seconds * 1000));",
+            "    }",
+            "  }",
+            "  await savePage(rows, store);",
+            "}",
+            "",
+            "async function savePage(rows: Row[], store: Store): Promise<void> {"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "最后一个面板卸载以后，过 5 秒还没有人看才断开",
+      "edits": [
+        {
+          "file": "src/run-feed.ts",
+          "find": "  private connection: Connection | undefined;\n",
+          "replace": "  private connection: Connection | undefined;\n  private leaving: ReturnType<typeof setTimeout> | undefined;\n"
+        },
+        {
+          "file": "src/run-feed.ts",
+          "find": ["      if (this.listeners.size === 0) this.close();"],
+          "replace": [
+            "      clearTimeout(this.leaving);",
+            "      this.leaving = setTimeout(() => {",
+            "        if (this.listeners.size === 0) this.close();",
+            "      }, 5000);"
+          ]
+        }
+      ]
+    }
+  ]
+}

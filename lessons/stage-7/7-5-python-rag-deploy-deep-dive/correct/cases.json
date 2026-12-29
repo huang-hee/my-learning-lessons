@@ -1,0 +1,96 @@
+{
+  "cases": [
+    {
+      "title": "名额就是线程池里的两个线程，不用信号量",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": "from collections.abc import Sequence\n",
+          "replace": "from collections.abc import Sequence\nfrom concurrent.futures import ThreadPoolExecutor\n"
+        },
+        {
+          "file": "desk.py",
+          "find": "        self.slots = asyncio.Semaphore(slots)",
+          "replace": "        self.pool = ThreadPoolExecutor(max_workers=slots, thread_name_prefix=\"model\")"
+        },
+        {
+          "file": "desk.py",
+          "find": [
+            "        await self.slots.acquire()",
+            "        log.info(\"slot taken\")",
+            "        call = asyncio.create_task(asyncio.to_thread(self.model.complete, prompt))",
+            "        call.add_done_callback(self.return_slot)",
+            "        return await asyncio.shield(call)"
+          ],
+          "replace": [
+            "        loop = asyncio.get_running_loop()",
+            "        return await loop.run_in_executor(self.pool, self.model.complete, prompt)"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "线程里干完活，自己通知事件循环还名额；先全部排好序，再边走边挑",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        await self.slots.acquire()",
+            "        log.info(\"slot taken\")",
+            "        call = asyncio.create_task(asyncio.to_thread(self.model.complete, prompt))",
+            "        call.add_done_callback(self.return_slot)",
+            "        return await asyncio.shield(call)"
+          ],
+          "replace": [
+            "        await self.slots.acquire()",
+            "        loop = asyncio.get_running_loop()",
+            "",
+            "        def complete() -> str:",
+            "            try:",
+            "                return self.model.complete(prompt)",
+            "            finally:",
+            "                loop.call_soon_threadsafe(self.slots.release)",
+            "",
+            "        return await asyncio.to_thread(complete)"
+          ]
+        },
+        {
+          "file": "desk.py",
+          "find": [
+            "        found = ranked[: self.limit]",
+            "        log.info(\"find allowed=%d matched=%d kept=%d\", len(allowed), len(ranked), len(found))",
+            "        return found"
+          ],
+          "replace": [
+            "        found: list[Clause] = []",
+            "        for clause in ranked:",
+            "            if len(found) == self.limit:",
+            "                break",
+            "            if clause.library in libraries:",
+            "                found.append(clause)",
+            "        return found"
+          ]
+        }
+      ]
+    },
+    {
+      "title": "复查脚本记下先后顺序来比，直接调用 find",
+      "files": "order-recheck"
+    },
+    {
+      "title": "先收集读不到的条款，再到列表里逐条排除，慢一些但结果一样",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        allowed = [clause for clause in self.clauses if clause.library in libraries]"
+          ],
+          "replace": [
+            "        hidden = [clause for clause in self.clauses if clause.library not in libraries]",
+            "        allowed = [clause for clause in self.clauses if clause not in hidden]"
+          ]
+        }
+      ]
+    }
+  ]
+}

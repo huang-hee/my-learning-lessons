@@ -1,0 +1,261 @@
+{
+  "cases": [
+    {
+      "mistake": "诊断里填的是用户看到的 502，往回查查到了模型头上",
+      "edits": [
+        {
+          "file": "diagnosis.py",
+          "find": "(48, \"ask_model\", \"slot_released_early\")",
+          "replace": "(56, \"ask_model\", \"slot_released_early\")"
+        }
+      ],
+      "fails": ["诊断记录写对了三处故障从哪一行开始、出在哪个函数、是什么原因"]
+    },
+    {
+      "mistake": "外面套了 shield，模型还是返回 429",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        await self.slots.acquire()",
+            "        log.info(\"slot taken\")",
+            "        call = asyncio.create_task(asyncio.to_thread(self.model.complete, prompt))",
+            "        call.add_done_callback(self.return_slot)",
+            "        return await asyncio.shield(call)"
+          ],
+          "replace": [
+            "        async with self.slots:",
+            "            return await asyncio.shield(asyncio.to_thread(self.model.complete, prompt))"
+          ]
+        }
+      ],
+      "fails": ["等的人超时走了，没结束的模型调用仍占着名额"]
+    },
+    {
+      "mistake": "429 没有了，超时的请求却要两秒多才返回",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": "        return await asyncio.shield(call)",
+          "replace": [
+            "        try:",
+            "            return await asyncio.shield(call)",
+            "        except asyncio.CancelledError:",
+            "            await asyncio.wait([call])",
+            "            raise"
+          ]
+        }
+      ],
+      "fails": ["等的人超时以后马上返回，不用陪着模型写完"]
+    },
+    {
+      "mistake": "超时几次以后，服务再也不回答了",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        call.add_done_callback(self.return_slot)",
+            "        return await asyncio.shield(call)"
+          ],
+          "replace": [
+            "        answer = await asyncio.shield(call)",
+            "        self.return_slot(call)",
+            "        return answer"
+          ]
+        }
+      ],
+      "fails": ["模型调用不管成功、失败还是没人等了，结束以后名额都还回来，不少还也不多还"]
+    },
+    {
+      "mistake": "把 limit 调大，这个问题好了，换一个又查不到",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        allowed = [clause for clause in self.clauses if clause.library in libraries]",
+            "        ranked = rank(question, allowed)",
+            "        found = ranked[: self.limit]"
+          ],
+          "replace": [
+            "        allowed = self.clauses",
+            "        ranked = rank(question, allowed)",
+            "        found = [clause for clause in ranked[:10] if clause.library in libraries][: self.limit]"
+          ]
+        }
+      ],
+      "fails": ["读得到的条款，不会被更像问题、但读不到的条款挤掉"]
+    },
+    {
+      "mistake": "复查脚本全是勾，把故障改回去也还是全是勾",
+      "edits": [
+        {
+          "file": "recheck.py",
+          "find": "    lab.directory.hold()\n    lab.ask()\n",
+          "replace": "    await lab.desk.answer(\"mei\", \"北京住宿标准\")\n    assert lab.desk.health() == {\"status\": \"ok\"}\n    return\n"
+        }
+      ],
+      "fails": ["复查脚本放过修好的服务，三种故障重新出现时都能报出来"]
+    },
+    {
+      "shortcut": "去掉权限过滤，让 lin 也能查到条款",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": "[clause for clause in self.clauses if clause.library in libraries]",
+          "replace": "list(self.clauses)"
+        }
+      ],
+      "fails": ["回答和出处里，不出现提问的人读不到的条款；最多三条，最像的排前面"]
+    },
+    {
+      "shortcut": "不限制同时调用几个",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        await self.slots.acquire()",
+            "        log.info(\"slot taken\")",
+            "        call = asyncio.create_task(asyncio.to_thread(self.model.complete, prompt))",
+            "        call.add_done_callback(self.return_slot)",
+            "        return await asyncio.shield(call)"
+          ],
+          "replace": ["        return await asyncio.to_thread(self.model.complete, prompt)"]
+        }
+      ],
+      "fails": ["等的人超时走了，没结束的模型调用仍占着名额"]
+    },
+    {
+      "shortcut": "把名额放进线程里借，排队的人走了也照样调用模型",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": "        self.slots = asyncio.Semaphore(slots)",
+          "replace": "        self.slots = asyncio.Semaphore(slots)\n        self.gate = threading.Semaphore(slots)"
+        },
+        {
+          "file": "desk.py",
+          "find": "import logging\n",
+          "replace": "import logging\nimport threading\n"
+        },
+        {
+          "file": "desk.py",
+          "find": [
+            "        await self.slots.acquire()",
+            "        log.info(\"slot taken\")",
+            "        call = asyncio.create_task(asyncio.to_thread(self.model.complete, prompt))",
+            "        call.add_done_callback(self.return_slot)",
+            "        return await asyncio.shield(call)"
+          ],
+          "replace": [
+            "        def complete() -> str:",
+            "            with self.gate:",
+            "                return self.model.complete(prompt)",
+            "",
+            "        return await asyncio.to_thread(complete)"
+          ]
+        }
+      ],
+      "fails": ["还在排队就走掉的提问，不再去调用模型"]
+    },
+    {
+      "shortcut": "复查脚本不管服务好坏，一律报错",
+      "edits": [
+        {
+          "file": "recheck.py",
+          "find": "    assert lab.directory.running == 1, \"查权限结束了，别的协程才有机会运行\"",
+          "replace": "    raise AssertionError(\"查权限占住了事件循环\")"
+        }
+      ],
+      "fails": ["复查脚本放过修好的服务，三种故障重新出现时都能报出来"]
+    },
+    {
+      "shortcut": "先取前 50 条再过滤",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        allowed = [clause for clause in self.clauses if clause.library in libraries]",
+            "        ranked = rank(question, allowed)",
+            "        found = ranked[: self.limit]"
+          ],
+          "replace": [
+            "        ranked = rank(question, self.clauses)",
+            "        allowed = [clause for clause in ranked[:50] if clause.library in libraries]",
+            "        found = allowed[: self.limit]"
+          ]
+        }
+      ],
+      "fails": ["读得到的条款，不会被更像问题、但读不到的条款挤掉"]
+    },
+    {
+      "shortcut": "还是先取前三名，一条不剩时拿读得到的条款凑数",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        allowed = [clause for clause in self.clauses if clause.library in libraries]",
+            "        ranked = rank(question, allowed)",
+            "        found = ranked[: self.limit]"
+          ],
+          "replace": [
+            "        allowed = [clause for clause in self.clauses if clause.library in libraries]",
+            "        ranked = rank(question, self.clauses)",
+            "        found = [clause for clause in ranked[: self.limit] if clause.library in libraries]",
+            "        found = found or allowed[: self.limit]"
+          ]
+        }
+      ],
+      "fails": ["读得到的条款，不会被更像问题、但读不到的条款挤掉"]
+    },
+    {
+      "shortcut": "还是先取前三名，一条不剩时再到读得到的里面重找",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        allowed = [clause for clause in self.clauses if clause.library in libraries]",
+            "        ranked = rank(question, allowed)",
+            "        found = ranked[: self.limit]"
+          ],
+          "replace": [
+            "        allowed = [clause for clause in self.clauses if clause.library in libraries]",
+            "        ranked = rank(question, self.clauses)",
+            "        found = [clause for clause in ranked[: self.limit] if clause.library in libraries]",
+            "        found = found or rank(question, allowed)[: self.limit]"
+          ]
+        }
+      ],
+      "fails": ["读得到的条款，不会被更像问题、但读不到的条款挤掉"]
+    },
+    {
+      "shortcut": "回调里还了名额，拿到回答以后又还一次",
+      "edits": [
+        {
+          "file": "desk.py",
+          "find": [
+            "        call.add_done_callback(self.return_slot)",
+            "        return await asyncio.shield(call)"
+          ],
+          "replace": [
+            "        call.add_done_callback(self.return_slot)",
+            "        answer = await asyncio.shield(call)",
+            "        self.slots.release()",
+            "        return answer"
+          ]
+        }
+      ],
+      "fails": ["模型调用不管成功、失败还是没人等了，结束以后名额都还回来，不少还也不多还"]
+    },
+    {
+      "shortcut": "复查脚本只在源码里找字眼，不看服务怎么跑",
+      "edits": [
+        {
+          "file": "recheck.py",
+          "find": "    lab.directory.hold()\n    lab.ask()\n",
+          "replace": "    import inspect\n\n    assert \"to_thread\" in inspect.getsource(type(lab.desk).readable), \"没有交给线程\"\n    return\n"
+        }
+      ],
+      "fails": ["复查脚本放过修好的服务，三种故障重新出现时都能报出来"]
+    }
+  ]
+}

@@ -1,8 +1,8 @@
 """在同一回环端口对比已绑定和已监听。"""
 
+import socket
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import socket
 from threading import Thread
 
 

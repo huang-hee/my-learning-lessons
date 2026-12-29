@@ -15,7 +15,7 @@ async def loop_trace(blocking):
     async def query():
         trace.append("开始")
         if blocking:
-            time.sleep(0.02)  # 模拟同步 SDK 等待
+            time.sleep(0.02)  # noqa: ASYNC251 模拟同步 SDK 等待
         else:
             await allow_return.wait()
         trace.append("返回")
@@ -88,30 +88,34 @@ async def group_trace():
 
 # region close
 async def close_trace():
-    async def consume(managed):
+    closed = False
+
+    async def stream():
+        nonlocal closed
         closed = False
+        try:
+            yield "第一段"
+            yield "第二段"
+        finally:
+            closed = True
 
-        async def stream():
-            nonlocal closed
-            try:
-                yield "第一段"
-                yield "第二段"
-            finally:
-                closed = True
+    async for _ in stream():  # 没有变量拿着它
+        break
+    print("直接 break，紧接着看：", closed)
+    await asyncio.sleep(0.01)
+    print("直接 break，事件循环转过几圈：", closed)
 
-        pending = stream()
-        if managed:
-            async with aclosing(pending) as source:
-                async for _ in source:
-                    break
-        else:
-            async for _ in pending:
-                break
-        print("提前退出时，清理完成：", closed)
-        await pending.aclose()  # 收尾未受作用域保护的对照
+    kept = stream()
+    async for _ in kept:
+        break
+    await asyncio.sleep(0.01)
+    print("break 了，但变量还拿着它：", closed)
+    await kept.aclose()
 
-    await consume(False)
-    await consume(True)
+    async with aclosing(stream()) as source:
+        async for _ in source:
+            break
+    print("用 aclosing 包住，退出时：", closed)
 
 
 # endregion close
