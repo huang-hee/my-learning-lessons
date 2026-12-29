@@ -130,12 +130,17 @@ final class WebhookDispatcher implements AutoCloseable {
         }
 
         Instant occurredAt = Instant.now();
-        if (envelope.attempt() >= MAX_ATTEMPTS) {
+        if (envelope.attempt() >= MAX_ATTEMPTS || permanentFailure(status)) {
             return new AttemptResult(occurredAt, status, message, "dead_letter", null);
         }
         long delaySeconds = envelope.attempt() == 1 ? 1 : 2;
         return new AttemptResult(
                 occurredAt, status, message, "retry_wait", occurredAt.plusSeconds(delaySeconds));
+    }
+
+    /** 签名、参数或路由不对时重发也不会成功，修好后由人工重放。status 为 0 表示没有收到响应。 */
+    private static boolean permanentFailure(int status) {
+        return status >= 300 && status < 500 && status != 408 && status != 429;
     }
 
     private byte[] encode(Envelope envelope) throws JsonProcessingException {

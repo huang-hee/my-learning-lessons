@@ -106,6 +106,37 @@ final class WebhookDispatcherTest {
     }
 
     @Test
+    void movesPermanentFailureToDeadLetterWithoutRetry() throws Exception {
+        for (int status : new int[] {302, 400, 401, 404, 409}) {
+            var store = new FixtureStore("normal");
+            try (var receiver = new Receiver(body -> status); var worker = dispatcher(store, receiver)) {
+                worker.start();
+                receiver.take();
+                var failure = store.take();
+                assertEquals("dead_letter", failure.status(), "HTTP " + status);
+                assertEquals(status, failure.httpStatus());
+                assertEquals("工作台返回 HTTP " + status, failure.message());
+                assertNull(failure.dueAt());
+                assertNull(receiver.requests.poll(250, TimeUnit.MILLISECONDS));
+            }
+        }
+    }
+
+    @Test
+    void retriesTimeoutAndThrottlingResponses() throws Exception {
+        for (int status : new int[] {408, 429, 500}) {
+            var store = new FixtureStore("normal");
+            try (var receiver = new Receiver(body -> status); var worker = dispatcher(store, receiver)) {
+                worker.start();
+                receiver.take();
+                var failure = store.take();
+                assertEquals("retry_wait", failure.status(), "HTTP " + status);
+                assertEquals(failure.occurredAt().plusSeconds(1), failure.dueAt());
+            }
+        }
+    }
+
+    @Test
     void retriesWhenReceiverGetsRequestButResponseIsLost() throws Exception {
         var store = new FixtureStore("normal");
         Set<String> consumedEvents = ConcurrentHashMap.newKeySet();

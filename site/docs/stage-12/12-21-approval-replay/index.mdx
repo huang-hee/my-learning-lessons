@@ -2,10 +2,11 @@
 lesson: '12.21'
 language: java
 goals:
-  - 说清企业审批结果、工作台同步状态和投递状态各自表示什么
-  - 写出保留原事件和旧回执的死信重放
-  - 写出按归属限制重放并按事件防重的接收逻辑
-  - 判断该从哪个编号查找审批、失败原因和人工恢复记录
+  - 说清企业的决定、工作台的结果、投递的进度为什么要分开存
+  - 写出保留失败记录、检查权限、两个人同时点也只生效一次的人工重放
+  - 写出进程在任何一步退出都不会重复应用的接收逻辑
+  - 判断外部系统恢复以后，积压的死信该怎样放出去
+  - 判断从审计里的哪个编号查起，能找到失败和恢复的经过
 prerequisites:
   - '12.11'
   - '12.18'
@@ -15,249 +16,517 @@ prerequisites:
 
 ## 为什么需要
 
-「上海住宿超标复核」已经生成工单 `WO-1001`。企业审批中心批准了对应的 `INC-123`，但回执发了三次，工作台都收不了。运营同事刷新页面，只能看到「待同步」。再发起一次企业审批会把恢复动作变成一笔新的业务。把这条回执直接标为已处理，又会让工作台显示一个没有收到的结果。
+企业审批中心批准了「上海住宿超标复核」对应的 `INC-123`。工作台那天晚上停机，通知发了三次都没送到，进了死信。第二天早上，运营同事打开 `WO-1001`，看到的还是「待同步」。他有三个办法，前两个都会出事：
 
-这节把 [12.19 的企业工单映射](/stage-12/12-19-enterprise-identity/)和 [12.20 的可靠投递](/stage-12/12-20-outbox-webhook/)接在一起。保留企业已批准的决定，重发原事件，等接收方成功应用后再更新工作台。先从仓库根目录运行本节 Java 示例。
+- 再提交一次审批。企业那边多出一张 `INC-124`，同一笔住宿批了两次。
+- 让开发直接改数据库，把工单标成「已批准」。这次改对了，可是没有人知道是谁改的、依据是什么。
+- 把**原来那条通知**再送一次。
 
-<Command title="运行审批回执的恢复示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.21" />
+这节做的是第三个。[12.20](/stage-12/12-20-outbox-webhook/) 写了怎样可靠地投递，写到死信为止。这节从死信接着写：谁可以重放，重放时哪些东西不能变，工作台怎样保证多收到几次也只改一次工单，过后怎样查清楚发生过什么。
 
-```text title="运行输出"
-第 1 幕　企业审批决定与本地同步分别记录
-WO-1001 → INC-123，企业=APPROVED，工作台=approved，同步=pending
-第 2 幕　下游连续三次失败
-delivery-1 #1 投递失败
-delivery-1 #2 投递失败
-delivery-1 #3 投递失败
-投递=dead_letter，工作台=approved，同步=pending
-第 3 幕　模拟下游恢复，重放原事件
-delivery-1 → delivery-2 #1：事件=evt-1，投递成功
-重复消费写入=false，写入次数=1，旧失败回执=3，同步=synced
-审计：操作人=operator-1，请求=req-replay，Trace=22222222222222222222222222222222
+先看写完以后的样子。连接器是企业系统和工作台之间的那段程序，它和工作台各用一个 SQLite 文件，时间是拨动的。
+
+<Command title="看参考答案的效果" command="pnpm lesson demo 12.21" />
+
+```text title="运行输出（节选）"
+第 2 幕　工作台停机，三次都没送到
+  WO-1001 ↔ INC-123：企业决定=已批准，工作台=待同步（写过 0 次）
+    第 1 轮：dead_letter，试过 3 次
+第 3 幕　工作台恢复，两边都重启过，人工重放
+  viewer-3：403，没有重放审批回执的权限
+  operator-1：开启第 2 轮
+  operator-2：409，第 1 轮不是当前的死信，刷新后再看
 ```
+
+<Note>
+「原理」里的示例都在课程目录里。先在仓库根目录执行 `cd lessons/stage-12/12-21-approval-replay`，再用 `java examples/文件名.java` 运行。`CheckThenWrite` 和 `CrashPoints` 要用 SQLite，到 `examples/lab` 里用 Maven 运行，命令写在输出的标题里。
+
+</Note>
 
 ## 原理
 
-### 一笔审批有三种状态
+### 三个状态，三个主人
 
-企业审批中心记录自己的决定。连接器拿到 `APPROVED`，映射成工作台领域值 `approved`。企业驳回对应 `REJECTED` → `rejected`。工作台要等收到并应用这份事件，才把本地状态从 `pending` 更新成对应的决定。通信失败只影响工作台何时能应用结果。此时企业侧可能早已处理完毕。
+工单页上只显示一行「待同步」，背后有三件事，变化的时间不同，能改它的人也不同：
+
+| 状态 | 回答什么 | 谁能改 |
+| --- | --- | --- |
+| 企业的决定 | 审批中心同意还是驳回 | 只有企业系统 |
+| 工作台的结果 | 这个决定写进本地工单了没有 | 工作台收到通知后自己改 |
+| 投递的进度 | 这一轮在等、送达了还是进了死信 | 投递器 |
+
+写前端时你可能见过把 `loading`、`error`、`data` 塞进一个 `status` 字符串的组件，刷新失败时旧数据也跟着没了。这里是同一个问题。用一个字段和三个字段各走一遍：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/OneField.java" region="one"
+```
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/OneField.java" region="three"
+```
+
+```text title="java examples/OneField.java 的输出（节选）"
+企业批准
+  一个字段：APPROVED
+  三个字段：企业=approved，工作台=pending，投递=pending
+三次没送到
+  一个字段：FAILED
+  三个字段：企业=approved，工作台=pending，投递=dead_letter
+重新投递
+  一个字段：PENDING
+  三个字段：企业=approved，工作台=pending，投递=pending
+```
+
+一个字段走到 `FAILED`，已经看不出企业当初是同意还是驳回，重放时要送什么都不知道了。三个字段里，投递失败只动投递那一个。所以界面上要写「企业已批准，工作台待同步」，不能只写一个「失败」，看的人会以为审批没通过。
+
+企业用的词和工作台用的词也不一样，中间要换一次：`APPROVED` 换成 `approved`，`REJECTED` 换成 `rejected`。真正要小心的是**没见过的词**。企业系统升级后多了一种 `WITHDRAWN`（申请人撤回），代码里写的如果是「不是 APPROVED 就当驳回」，撤回的单子就全变成了驳回，没有任何报错。遇到不认识的，拒绝登记，让人来补这条对应关系。TypeScript 里你会用 `never` 检查 `switch` 有没有写全，外部系统送来的值不受类型约束，只能在运行时拦。
+
+### 重放：事件还是那个事件，投递是新的一轮
+
+重放要送的是同一件事，所以这些不能变：事件号、工单号、企业工单号、决定。工作台靠事件号认出「这件事我办过」。换一个新的事件号，等于告诉它发生了另一次审批。
+
+变的是投递。第 1 轮试了三次，都失败了，这是事实，不能抹掉。重放时新开第 2 轮，从第 1 次重新数起。三天后有人问「当时为什么没同步」，第 1 轮的三条失败原因还在那里。
 
 <Figure
   name="stage-12/12-21-approval-replay/approval-replay"
-  caption="图 1　投递失败后，保留原事件并开启新一轮投递"
-  alt="企业批准 INC-123 后会生成固定的事件编号。投递一连败三次进入死信，工作台仍待同步。人工重放沿用原事件号，创建投递二，保留三条失败回执并记录新旧投递编号。送达后工作台仅应用一次。"
+  caption="图 1　投递失败后，保留原事件并开启新的一轮"
+  alt="企业侧已批准，APPROVED 换成 approved，工作台待同步。第 1 轮三次都失败，进入死信，三条失败记录都留着。操作员发起人工重放：开启第 2 轮，沿用 eventId，从第 1 次开始；在同一个事务里写审计，记下操作者、requestId、第 1 轮到第 2 轮。下游恢复后工作台已同步，变成已批准，重复收到同一 eventId 只应用一次。"
 />
 
-| 看哪一处 | 回答的问题 |
-| --- | --- |
-| 企业审批 `decision` | 审批中心同意还是驳回？ |
-| 工作台 `localStatus` | 本地仍在等待，还是已应用批准或驳回？ |
-| 每轮投递 `status` | 这轮在排队、等重试、已送达还是进了死信？ |
+[12.11](/stage-12/12-11-workbench-timeline/) 的「回放」和这里的「重放」只差一个字，做的事相反。回放是把存下来的历史读出来再显示一遍，看多少次都不会改变什么。重放是一次写操作，会真的把通知再发出去。所以重放按钮要有确认框，要查权限。
 
-课堂的 `Approval.status` 表示已经换成工作台词汇的**企业决定**。另一个字段 `syncStatus` 才表示本地是否完成同步。示例里的 `status=approved` 和 `syncStatus=pending` 同时出现。真实工作台把待同步和已应用的决定都放在 `localStatus`，所以这时企业审批显示「已批准」，工作台显示「待同步」。两种表示都保留决定和同步进度。
+权限在哪里查？按钮不显示只影响界面，拿到接口地址的人照样能用 `curl` 发请求。[12.5](/stage-12/12-5-auth-tenant/) 讲过，判断要在服务端做。重放会让一个业务结果落地，只有「能写任务」的权限不够，要有专门的 `approvals:write`。检查放在最前面，没权限的人连「有没有这份回执」都不该问出来。有权限的人去碰别人的回执，回 404，和真的不存在一样。
 
-### 重放同一个事件，开新一轮投递
+### 两个人同时点，两份通知同时到
 
-事件是业务事实，例如 `evt-1` 记录「企业批准了 INC-123」。事件里的 `ticketId` 是工作台工单编号，`externalId` 是企业工单编号，沿用 12.20 的命名。`deliveryId` 标识发送这份事实的一轮投递。`attempt` 是这一轮的第几次尝试。在本节 Java 示例里，第一轮在第 0、5、15 秒分别尝试，三次失败后进入 `dead_letter`。推进示例时钟就能观察这些状态，不必真的等待。
+早上九点，两位值班同事同时看到这条死信，都点了重放。先看两边的代码各做了什么：查到第 1 轮是死信，可以重放；然后写入新的一轮。两个人都查完了，才开始写，于是开出两轮。
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/solution/src/main/java/com/mll/replay/ApprovalReplay.java" region="故障演示" title="推动示例时钟，让同一轮投递失败三次"
+工作台那边也一样，两个进程同时收到 `evt-1`，都查到「没见过」，都去改工单：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/lab/src/main/java/demo/CheckThenWrite.java" region="check"
 ```
 
-自动重试增加 `attempt`，继续使用原 `deliveryId`。人工重放要指定已经死信的当前投递。它生成新投递编号，尝试次数从 0 起，第一次发送记为 1。事件编号和业务字段原样保留。旧回执按原来的时间和编号留在历史里，即使新一轮发送成功，也可以查出为什么首次投递进了死信。
+`CHECKED.await()` 让两边在「查完、还没写」的地方会合，线上靠运气才会撞到的情形，这里每次都出现。换成直接写，由主键来判断：
 
-下一段用 `reachable=true` 模拟下游恢复。假设这次接收已经成功，发送方却因为通信中断没读到响应。再收到同一事件时，接收方应该确认已处理，应用次数仍为 1。发送轮次或请求号变了，也要认出同一个业务事件。课堂在一个对象里检查和应用，真实工作台在 BFF 的同一条 SQLite 事务里检查重复、更新本地结果和追加有效消费审计。
-
-```java file="../../../../lessons/stage-12/12-21-approval-replay/solution/src/main/java/com/mll/replay/ApprovalReplay.java" region="恢复演示" title="新一轮发送成功后模拟再次到达"
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/lab/src/main/java/demo/CheckThenWrite.java" region="write"
 ```
 
-[12.11 的运行回放](/stage-12/12-11-workbench-timeline/)用已存的历史恢复界面。这里的「重放回执」是一次写操作，会再次把业务事件发送到下游。排查失败时先浏览历史和审计，确认当前投递已经死信，再发起重放。
+```text title="mvn -q compile exec:java 的输出（在 examples/lab 里）"
+先查再写　　　　　：工单改了 2 次
+直接写，看写没写成：工单改了 1 次
+```
 
-### 审计让恢复可以追查
+「查」得到的答案，等你去写的时候可能已经过时了。数据库的主键没有这个空档：同一个事件号，两边都写，只有一边写得进去，另一边得到「改了 0 行」，它就知道自己来晚了。
 
-先用 `eventId` 找整份回执。三次失败都属于旧 `deliveryId`，同一份事件在重放后还有一个新的 `deliveryId`。`requestId` 找一次请求，人工重放请求和 Webhook 到达 BFF 的请求各有自己的编号。`traceId` 用于把这份回执涉及的跨服务记录串起来。两者都用于定位，去重仍依据可信归属和事件编号。
+给方法加 `synchronized` 行不行？它只管得住**同一个进程里的同一个对象**。线上工作台开着两个实例，各有各的锁，互相看不见。两个进程都够得着的是数据库，所以由数据库来裁决。把查和写放进同一个事务也不一定够：SQLite 同一时刻只让一个连接写，能挡住；PostgreSQL 默认的隔离级别挡不住，两边在各自的事务里仍然都能查到「没有」。主键在哪种数据库里都管用。
 
-课堂的 `Audit` 保存归属、事件、动作、新旧投递编号、请求上下文和发生时间。实际工作台把事件的 Trace ID、触发某轮投递的请求号、每次 Webhook 到达的审计号保存在各自的记录里。查看它们可以回答「哪轮失败」「哪次请求发起了恢复」「恢复后哪次请求应用了结果」。生产读取和操作还要用服务端确认的租户、用户、工作区检查归属，重放另查权限。浏览器即使已经隐藏按钮，直接调用操作接口仍要经过同样的校验。
+重放也用这个办法。轮次是主键的一部分，`第 1 轮 + 1` 只能是第 2 轮，两个人写的是同一行，只有一个写得进去。另一个人得到 409，刷新后看到已经有人在处理了。
 
-沿着同一份回执看两道检查。先到 `projects/edge-gateway/rust/src/http/enterprise.rs` 看入口如何把原始字节交给策略边车。再到 `projects/stage12/bff/src/enterprise-store.ts` 看 `consume` 如何在同一笔事务里应用审批结果并写审计。把原始签名包再发一遍，第一道检查就会拒绝。用新签名补发同一事件，第一道可以通过，第二道检查决定是否已经应用过这份结果。
+所以请求里要写明「我要重放的是**第 1 轮**」，不能只说「重放这个事件」。浏览器没收到回答时会再发一次，这时第 1 轮已经有了后继，得到的是 409，不会又开一轮。
 
-### 在企业连接器复现三次失败和人工恢复
+### 进程可能在任何一步退出
 
-从仓库根目录启动工作台，打开终端打印的地址。Java、Rust Edge 和 Node BFF 在本机运行，Java 通过本机模拟的企业审批服务拿到批准或驳回结果。
+工作台收到通知，要写三张表：收件箱里的事件号、工单的状态、审计。12.20 把前两样放进了一个事务，这节加上审计。为什么审计也要放进去？写在提交之后，万一提交完就退出，工单变了，却查不到是因为什么变的。写在提交之前、用另一个连接，又可能留下一条没有发生过的记录。
+
+一次投递里，进程可以在三个不同的地方突然消失：
+
+<Figure
+  name="stage-12/12-21-approval-replay/crash-points"
+  caption="图 2　一次投递里，进程可能退出的三个位置"
+  alt="时序图，参与者是连接器数据库、连接器、工作台、工作台数据库。连接器发送 evt-1，工作台写三张表。位置一在提交之前，三张表都撤销。工作台提交。位置二在提交之后、回答之前，结果已经在库里。工作台回答收到了。位置三在连接器记下之前，这一轮还是 pending。最后连接器记为 delivered。三个位置对连接器来说都是不知道办没办成，办法都是再投，由事件号认出重复。"
+/>
+
+这个示例真的起了一个子进程去投递，到了指定的位置调用 `halt`，效果和 `kill -9` 一样，`finally` 都来不及执行。然后重新起一个进程再投一次：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/lab/src/main/java/demo/CrashPoints.java" region="deliver"
+```
+
+```text title='mvn -q compile exec:java "-Dexec.mainClass=demo.CrashPoints" 的输出'
+在「提交之前」退出
+  退出时：工单改了 0 次，审计 0 条，投递 pending
+  再投后：工单改了 1 次，审计 1 条，投递 delivered
+在「提交之后，回答之前」退出
+  退出时：工单改了 1 次，审计 1 条，投递 pending
+  再投后：工单改了 1 次，审计 1 条，投递 delivered
+在「收到回答，记下之前」退出
+  退出时：工单改了 1 次，审计 1 条，投递 pending
+  再投后：工单改了 1 次，审计 1 条，投递 delivered
+```
+
+看「退出时」那三行：工单和审计的次数总是相同的，不会一个有一个没有。再看「再投后」：三行完全一样。连接器重启时不需要弄清楚上次停在哪里，反正再投一次，结果都对。要做到这一点，条件只有两个：工作台的写入在一个事务里，去重靠事件号。
+
+### 停机一夜以后，死信怎样放出去
+
+一条死信点一下就行。工作台停了一夜，积了 60 条呢？写个循环全部重放，听起来很自然。假设它刚恢复，每秒只办得了 10 条，多出来的回 503：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/Backlog.java" region="all"
+```
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/Backlog.java" region="batched"
+```
+
+```text title="java examples/Backlog.java 的输出"
+一次全部重放
+  送达 30 条，又进死信 30 条，被拒绝 120 次，最后一条在第 15 秒
+先试一条，再每秒 8 条
+  送达 60 条，又进死信 0 条，被拒绝 0 次，最后一条在第 8 秒
+```
+
+一次全放，一半又回到了死信，还让刚恢复的服务白白拒绝了 120 次。慢慢放，8 秒就全部送完。恢复时按这个顺序来：
+
+1. **先确认真的恢复了**。看对方的健康检查，或者先重放一条，送到了再继续。
+2. **分批放，留点余量**。对方每秒办得了 10 条，就放 8 条，正常的新通知也要走这条路。
+3. **一批里开始失败就停下**。继续放只会把剩下的也变成新的死信。
+
+在此之前还要看一眼失败的原因。`HTTP 503` 等对方恢复就好；`HTTP 400` 是内容不对，重放一百次也是 400，要先修好发送的程序或者映射关系。
+
+还有一种情况**不能直接再发**。前面敢放心重投，是因为工作台按事件号去重。反过来，工作台请企业系统建审批单，等到超时也没有回答，而对方是个不会去重的旧接口：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/AskFirst.java" region="ask"
+```
+
+```text title="java examples/AskFirst.java 的输出"
+超时就再发一次
+  没有收到：拿到 INC-123，企业那边有 [INC-123]
+  回答丢了：拿到 INC-124，企业那边有 [INC-123, INC-124]
+先查一下办了没有，没有再发
+  没有收到：拿到 INC-123，企业那边有 [INC-123]
+  回答丢了：拿到 INC-123，企业那边有 [INC-123]
+```
+
+超时的意思是**不知道办没办成**，不是「没办成」。对方会去重就直接再发，这是 [12.19](/stage-12/12-19-enterprise-identity/) 操作号的作用。不会去重，就先用自己的工单号去查。查也查不了，只能标成「状态不明」，交给人去核对。
+
+### 审计：从一个编号查出整个经过
+
+第 5 幕按事件号把两边的记录排在一起：
+
+```text title="pnpm lesson demo 12.21 的输出（节选）"
+第 5 幕　按事件号查审计
+  evt-1，trace-7f3a
+     0 秒　连接器　第 1 轮第 1 次：HTTP 503　req-create
+     5 秒　连接器　第 1 轮第 2 次：HTTP 503　req-create
+    15 秒　连接器　第 1 轮第 3 次：HTTP 503　req-create
+   600 秒　连接器　operator-1 重放，第 1 轮 → 第 2 轮　req-replay
+   600 秒　工作台　应用 approved　req-replay
+   600 秒　连接器　第 2 轮第 1 次：没有得到回答　req-replay
+   605 秒　连接器　第 2 轮第 2 次：送达　req-replay
+```
+
+里面有三种编号，各管一段：
+
+- **事件号**：哪一件事。用户拿着工单来问，从工单找到事件号，就能列出上面这一整段。
+- **requestId**：哪一次操作。`req-create` 和 `req-replay` 把三次失败和恢复分开了，每条都能找到当时那次请求。
+- **traceId**：哪一条链路。从登记到恢复一直不变，拿它去各个服务的日志里搜，能把散在几处的记录串起来。12.18 的[任务日志](/stage-12/12-18-task-observability/)用的是同一个编号。
+
+去重只认归属和事件号，requestId 和 traceId 都不参与，它们是给人查的。
+
+审计和日志的区别在于它要经得起追问。日志丢一行没有关系；「谁在什么时候重放的」丢了，就说不清那次变更是谁负责的。所以审计和业务写入在同一个事务里，审计写不进去，业务也不算数。
+
+审计里写的是编号、动作和时间，不写访问令牌、身份证号这些内容。它往往保存得比业务数据久，看得到它的人也更多。
+
+### 在工作台里对照
 
 <Command title="启动实际工作台" command="node projects/stage12/dev.mjs" />
 
-1. 进入有写入和重放权限的工作区，打开「企业连接器」，点击「连接演示企业」。
-2. 点击「新建投递」，选「示例工单」。核对「上海住宿超标复核」和工作台工单 `WO-1001`。在刚启动的环境里，第一张企业工单是 `INC-123`，继续演示时以页面上的编号为准。也可以在 [12.18 的任务中心](/stage-12/12-18-task-observability/)先完成一张 G4 工单，再选那张已完成的工单。
-3. 选「已批准」和「持续失败」，点「模拟企业回调」。查看企业「已批准」和工作台「待同步」。实际演示第一次失败后约 1 秒再试，第二次失败后约 2 秒再试。第三次失败后，查看「工作台暂时无法接收回执」及三条失败历史。
-4. 记下事件编号和原投递编号。点「重放回执」，再点「确认重放」。演示会模拟工作台的接收端恢复。核对事件编号没变，新投递有一条成功记录，原三条失败仍可读，工作台显示已同步的批准结果。
-5. 从「审计与追踪」查看关联记录。也可在浏览器网络面板查看工作台读取的 `GET /v1/enterprise?workspaceId=…`。在对应回执的 `deliveries` 中核对新旧轮次，在 `audit` 中核对各次请求，在 `localStatus` 中确认本地已应用。刷新页面，确认恢复结果和失败回执仍可读。
-6. 再用示例工单选「已驳回」和「首次失败」。第二次投递成功后，工作台显示「已驳回」。投递结果是送达，审批结果仍是驳回。
+1. 打开终端打印的地址，进入「企业连接器」，点「连接演示企业」。
+2. 点「新建投递」，选「示例工单」「已批准」「持续失败」，再点「模拟企业回调」。
+3. 等三次失败，看到企业「已批准」、工作台「待同步」，三条失败记录都在。
+4. 点「重放回执」并确认。事件编号没有变，多了一轮投递，工作台变成「已批准」。
+5. 刷新页面。这时会回到输入演示凭据的页面，重新输入终端打印的凭据，再进「企业连接器」，失败和恢复的记录都还在。
 
-真实工作台由 Java 保存并发送回执，Rust Edge 和策略边车校验签名，BFF 应用审批结果。边车拦截完全相同的入站签名包。合法重试使用新的投递请求，BFF 仍然要对同一业务事件去重。课堂从已经取得审批事件开始，用一个进程内的 Java 类和模拟时间演练状态转换。重启会清空课堂记录。下一组会从工作台的持久记录出发，继续做桌面离线恢复。
+代码在 `projects/stage12/` 里，分在两边：BFF 的在 `bff/src/`，Java 连接器的在 `enterprise/src/main/java/mll/enterprise/`。
+
+| 文件 | 看哪里 | 对应这节课 |
+| --- | --- | --- |
+| `enterprise-routes.ts` | `requireScope` | `replay` 开头查权限 |
+| `EnterpriseStore.java` | `replay` | `replay` |
+| `enterprise-store.ts` | `consume` | `receive` |
+
+不一样的地方：
+
+- **权限在 BFF 查**。重放的路由里写着 `requireScope(context, 'approvals:write')`，Java 连接器只接受来自 BFF 的请求。
+- **浏览器重发得到原来的结果，不是 409**。连接器用请求头 `Idempotency-Key` 认出重发。每轮投递还有一个随机的 `deliveryId`。
+- **工作台先拿写锁再查**，用的是 `BEGIN IMMEDIATE`。失败的尝试也写进审计。
+
+连接器的数据库里，新的一轮只记了 `requestId`，没有单独的一张表写明是谁重放的。要接真实的企业系统，把操作人也存下来，像这节课的 `replay_audit` 一样。
 
 ## 动手写
 
-起始代码通过 **0/8 条**。只改 `workspace/12.21/src/main/java/com/mll/replay/ApprovalReplay.java`。现有类型、字段和导入已准备好。判题直接调用你写的方法。
+回到仓库根目录，把起始代码复制到 `workspace/12.21`：
 
-<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.21" />
+<Command step={1} title="开始练习" command="pnpm lesson start 12.21" />
 
-### 第 1 步：保存审批决定和同步进度
+源代码在 `src/main/java/com/mll/replay/` 里：
 
-在 `ApprovalReplay.java` 里替换 `register` 和 `find`。Java 的 `record` 会生成按字段比较的 `equals`，所以用事件全字段判断重来的登记是否与原事件一致。相同的返回原快照，冲突则抛出 `IllegalArgumentException`。当审批首次登记时，只映射企业决定，沿用 `Entry` 里默认的 `syncStatus=pending`。这一小步先用骨架的事件键，第三步补齐归属。
+| 文件 | 内容 |
+| --- | --- |
+| `Connector.java` | 第 1～3 步写：登记、投递、重放。查询方法已经写好 |
+| `Workbench.java` | 第 4 步写：应用结果 |
+| `Model.java` | 两侧共用的数据和 `Problem` 异常，不用改 |
+| `Sqlite.java`、`Demo.java` | 数据库小工具、示例程序，不用改 |
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step1/src/main/java/com/mll/replay/ApprovalReplay.java" region="记录审批" title="替换 register 和 find"
+`Owner` 是归属：租户、用户、工作区。真实系统里它来自验证过的登录态，这里由调用方传进来。`Problem` 带一个 HTTP 状态码，表示「不能照做」，和数据库出错的 `SQLException` 分开。
+
+现在没有一条要求满足。13 条要求按步骤分成四组：
+
+| 步骤 | 写什么 | 新满足 | 累计 |
+| --- | --- | --- | --- |
+| 第 1 步 | 状态映射、登记 | 3 条 | 3 条 |
+| 第 2 步 | 投递、留下每次失败 | 2 条 | 5 条 |
+| 第 3 步 | 人工重放 | 4 条 | 9 条 |
+| 第 4 步 | 工作台应用结果 | 4 条 | 13 条 |
+
+`src/test/java/com/mll/replay/ReplayTest.java` 是你自己的测试，在练习目录里用 `mvn -q test` 运行，全部写完时没有任何输出。
+
+### 第 1 步：把决定原样记下来
+
+打开 `Connector.java`，先看四张表。`receipts` 存企业的决定，`rounds` 存每一轮投递，`attempts` 存每一次尝试。每张表都带着 `owner`，主键里也有它，不同的人可以有相同的事件号。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/solution/src/main/java/com/mll/replay/Connector.java" region="四张表"
 ```
 
-<Command title="检查两种审批结果和重复登记" command="node packages/lesson-cli/bin/lesson.mjs test 12.21" />
+替换 `toLocal`：
 
-应通过 **3/8 条**。在仓库根目录运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.21 --mine`，首幕出现 `工作台=approved，同步=pending`。还没有投递回执。
-
-### 第 2 步：为自动重试和人工重放留记录
-
-替换 `currentDelivery` 和 `receipts`。此时读接口可以返回当前投递，以及完整的回执历史。用 `List.copyOf` 返回不可修改的列表副本。后续追加回执，调用者之前拿到的列表仍是原来那份。
-
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/ApprovalReplay.java" region="读取投递" title="替换 currentDelivery 和 receipts"
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step1/src/main/java/com/mll/replay/Connector.java" region="状态映射"
 ```
 
-替换 `deliver`。先确认要发送的是当前这轮，轮次尚未终止，且已经到了允许尝试的时间。在 Java 中，`Instant` 表示时间轴上的一个时刻，`isBefore` 比较先后，`plusSeconds` 返回新的时刻。每次真正尝试时，先追加一条回执，再按投递结果更新状态。第三次失败停在死信，成功后调用 `receive` 并把同步标记改为 `synced`。
+Java 的 `switch` 可以当表达式用，每个分支给出一个值。`case null` 管的是对方漏传了状态：不写它，`switch` 遇到 `null` 会直接抛 `NullPointerException`，对方得不到 422 和说明。用 `Map.of(…).get(…)` 或枚举的 `valueOf` 来换也一样，要先判断是不是 `null`，判题会查。
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/ApprovalReplay.java" region="尝试投递" title="替换 deliver"
+再替换 `register`：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step1/src/main/java/com/mll/replay/Connector.java" region="登记"
 ```
 
-接着替换 `replay`。只有指定的死信仍是当前一轮，才把当前投递换成一条新记录。保留 `Entry.event` 和之前所有回执。
+- 开头单独调用一次 `toLocal`，不要它的返回值，只为了在写库之前拦住不认识的状态。
+- 存进去的是企业的原文 `APPROVED`，读的时候再换。以后对应关系改了，历史数据不用跟着改。
+- `Approval` 是 `record`，`equals` 逐个字段比较。内容一样就返回已有的回执，不一样就报 409。
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/ApprovalReplay.java" region="重放死信" title="替换 replay"
+判题：
+
+<Command step={2} title="判题" command="pnpm lesson test 12.21" />
+
+13 条要求中应满足 3 条。运行 `pnpm lesson demo 12.21 --mine`，第 1 幕已经是「企业决定=已批准，工作台=待同步」，后面几幕会写明哪一步还没有写。
+
+### 第 2 步：每次失败都留下记录
+
+替换 `deliverNext`：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/Connector.java" region="投递"
 ```
 
-最后替换 `receive` 和 `applied`。`applied` 保存已在下游应用的决定，用于演示一次写入。这里用 `synchronized` 让同一个对象上的检查和写入在一把锁里执行。如果两个调用同时收到事件，后进锁的调用会看到前一个已写入，直接返回 `false`。这个返回值表示没有第二次写入。
+在它后面加上 `record`：
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/ApprovalReplay.java" region="消费事件" title="替换 receive 和 applied"
+```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step2/src/main/java/com/mll/replay/Connector.java" region="记下结果"
 ```
 
-<Command title="检查失败回执、死信重放和重复消费" command="node packages/lesson-cli/bin/lesson.mjs test 12.21" />
+这里只动 `rounds` 和 `attempts`，没有碰 `receipts`，企业的决定不会因为送不到而改变。发送的时候不占着数据库，原因和 [12.20](/stage-12/12-20-outbox-webhook/) 一样：对方卡住几秒，别的登记和投递不用跟着等。判题不查这一点。
 
-应通过 **6/8 条**。`--mine` 能看到原投递三次失败，重放后同一事件仅应用一次。此时还没有审计行。
+等待的时间固定是 5 秒、10 秒，抖动、`Retry-After` 和错误分类 12.20 已经写过，这节不重复。
 
-### 第 3 步：把归属和操作上下文写入审计
+如果发送完、写记录之前进程退出，这次尝试不会留下记录，重启后再发一遍。这就是图 2 的位置三。
 
-替换 `key`，用 `Scope` 和事件编号组成键。骨架里的 `Scope` 是一个包含租户、用户和工作区的 `record`。不同工作区可以有相同事件编号，一个工作区的操作不能打开另一个的记录。这里传入的 `Scope` 模拟服务端已经验证过的身份和工作区。
+再判题，应满足 5 条。`--mine` 的第 2 幕会显示 `dead_letter，试过 3 次`。
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step3/src/main/java/com/mll/replay/ApprovalReplay.java" region="归属键" title="替换 key"
+### 第 3 步：人工重放
+
+替换 `replay`：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/solution/src/main/java/com/mll/replay/Connector.java" region="人工重放"
 ```
 
-在 `deliver` 里，完成投递状态更新后、返回回执前，追加这次尝试的审计。在 `replay` 里，设置新 `entry.delivery` 后、返回它之前，追加人工重放的审计。把 `previousDeliveryId` 设为请求指定的旧死信编号。没有真正开始的操作不会追加这些记录。
+重点是那条 `INSERT … SELECT`。它从旧的一轮里挑出一行，改几个字段，插成新的一行：
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step3/src/main/java/com/mll/replay/ApprovalReplay.java" region="审计投递" title="在 deliver 里记录发送结果"
+- `WHERE` 里写着全部条件：归我、是这个事件、是我看到的那一轮、确实是死信。有一条不满足，就挑不出行，插入 0 行。
+- `round + 1` 已经有了，`ON CONFLICT DO NOTHING` 也是 0 行。第二个人就停在这里。
+- 插入 0 行时再去查一次，只为了告诉对方是 404 还是 409，不影响结果对不对。
+
+审计用的是同一个 `db`，在同一次 `commit` 里。抛出 `Problem` 时也要撤销，所以 `catch` 里写了两种异常。
+
+再判题，应满足 9 条。`--mine` 的第 3 幕里，三个人会得到三种结果。
+
+### 第 4 步：工作台只应用一次
+
+打开 `Workbench.java`，看三张表。`tickets` 的 `changes` 记着审批结果写过几次，用来看有没有写重。
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/solution/src/main/java/com/mll/replay/Workbench.java" region="三张表"
 ```
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step3/src/main/java/com/mll/replay/ApprovalReplay.java" region="审计重放" title="在 replay 里关联新旧投递"
+替换 `receive`：
+
+```java file="../../../../lessons/stage-12/12-21-approval-replay/solution/src/main/java/com/mll/replay/Workbench.java" region="应用结果"
 ```
 
-再替换 `audit`。和读取回执一样，通过归属键找到记录，返回当前审计列表的副本。
+- 先写事件号。写进去了，才有资格改工单、写审计。
+- `ON CONFLICT DO UPDATE` 是「没有就插入，有就更新」，`excluded` 指这次想插入的那一行。
+- 重复到达返回 `false`，不抛异常。对连接器来说这也是成功，它就不会再发了。报错的话，它会以为没送到，一直重试到死信。
 
-```java file="../../../../lessons/stage-12/12-21-approval-replay/examples/steps/step3/src/main/java/com/mll/replay/ApprovalReplay.java" region="读取审计" title="替换 audit"
+再判题，13 条全部满足。看看效果：
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 12.21 --mine" />
+
+```text title="运行输出（节选）"
+第 4 幕　送到了，回答丢在路上，再送一次
+  工作台：写入结果
+  WO-1001 ↔ INC-123：企业决定=已批准，工作台=已批准（写过 1 次）
+    第 1 轮：dead_letter，试过 3 次
+    第 2 轮：pending，试过 1 次
+  工作台：以前写过，不再写
+  WO-1001 ↔ INC-123：企业决定=已批准，工作台=已批准（写过 1 次）
+    第 1 轮：dead_letter，试过 3 次
+    第 2 轮：delivered，试过 2 次
 ```
 
-<Command title="检查审计和归属隔离" command="node packages/lesson-cli/bin/lesson.mjs test 12.21" />
-
-应通过 **8/8 条**。`--mine` 的第三幕会补上人工重放的操作人、请求号和 Trace ID。
+注意中间那一刻：工作台已经是「已批准」，投递还是 `pending`。两边的状态有一小段时间对不上，再投一次就一致了。
 
 ## 常见错误
 
-### 三次失败后，企业决定也变成了驳回
+### 企业撤回了申请，工作台显示成已驳回
 
-把通信结果存进审批决定字段，导致投递失败改写了企业结果。判题检查死信后的原决定仍为批准，本地仍待同步。
+映射写成了「是 `APPROVED` 就批准，否则驳回」。企业系统多出一种状态时，它悄悄落进了 `else`。把认识的都列出来，其余的报错。
 
-### 重放成功后，原来三条失败消失了
+### 重放成功以后，前三次失败的原因查不到了
 
-创建新投递时把旧回执一起清空了。保留事件和旧回执，只替换当前投递。判题会在重放前后分别读取历史，还会让旧投递的结果迟到一次。
+重放时把旧的一轮改回 `pending`，次数清零，失败记录也删了。看起来更省事，出过什么问题却再也说不清。旧的一轮不动，插入新的一轮。
 
-### 响应没到达，补发之后应用了两份结果
+### 界面上没有重放按钮，直接调接口却成功了
 
-把投递编号当成业务去重键。一次重放会改变投递编号，事件编号和归属继续沿用。判题会在成功后再次消费同一个事件，检查下游只应用了一次。
+权限只在前端判断过。前端隐藏按钮是为了不让人白点，拦住请求要靠服务端。在 `replay` 的第一行检查 `approvals:write`。
 
-### 手动重放记录找不到原死信
+### 两个人同时点重放，开出了两轮
 
-审计只存了新编号，无法跟旧回执连在一起。人工重放时保存事件、旧投递、新投递和操作上下文。判题会分别读取旧失败、人工操作和新成功的审计。
+先查「是不是死信」，再写入 `最大的轮次 + 1`。两个人都查完才开始写，第二个人算出来的是第 3 轮，主键也拦不住。条件写进 `INSERT … SELECT`，新的轮次由请求里的轮次加一得到。
 
-### 切换到另一个工作区还能重放原回执
+### 开了新的一轮，却查不到是谁重放的
 
-只在按钮上判权限，或者后端只按 `eventId` 找记录。判题会逐个替换归属里的租户、用户和工作区，检查查询、发送、重放和消费入口。
+先提交了新的一轮，再去写审计，中间出了错。审计和业务写入放进同一次 `commit`，要么都有，要么都没有。
+
+### 同一份审批结果，工作台写了两次
+
+先查事件号在不在，不在再写，两个进程同时查到了「不在」。直接插入事件号，看改了几行。平时测不出来，因为要正好撞在一起，判题会让两边在写入之前会合。
 
 ## 自测题
 
-<Quiz
-  type="single"
-  question="企业显示已批准，三次 Webhook 都返回 503。工作台应显示什么？"
-  options={['企业已批准，工作台待同步，本轮死信', '企业已驳回，工作台待同步，本轮死信', '企业已批准，工作台已批准，本轮死信', '企业待审批，工作台待同步，继续自动投递']}
-  answer={1}
-  explanation="企业已经决定批准，本地还没收到可应用的结果。三次失败只让投递进入死信。如果本地也直接显示已批准，就会把未同步的结果当成已落地。"
-/>
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
 <Quiz
   type="single"
-  question="delivery-1 进入死信。人工重放后，下游恢复并收到第一条请求，哪些编号应怎样变化？"
-  options={['保留旧事件号和旧投递号，从第 4 次开始', '换事件号，复用旧投递号，从第 1 次开始', '保留旧事件号，新建投递号，从第 1 次开始', '事件号和投递号都更换，续用第 3 次记录']}
-  answer={3}
-  explanation="重放发送同一份业务事实，事件编号沿用。新一轮投递有自己的编号和尝试次数，沿用旧投递号会让人工重放混进原来的自动重试历史。"
-/>
-
-<Quiz
-  type="single"
-  question="接收方已成功写入审批，HTTP 响应在途中断开。下次合法请求送达同一事件，应怎么处理？"
-  options={['再次写入批准，保留两次独立的审批变更', '确认已经处理，保持原结果和一次应用', '一直返回错误，等发送方停止自动重试', '改用这次请求号，覆盖原业务事件编号']}
+  question="企业已经批准，三次通知都得到 503。工单页应当怎样显示？"
+  options={['审批失败', '企业已批准，工作台待同步，投递已停止', '企业已批准，工作台已批准', '等待企业审批']}
   answer={2}
-  explanation="接收方按事件和归属认出已经应用的决定，可以确认重复到达，原业务结果保持不变。响应丢失只让发送方不知道结果，无法证明接收方没写入。"
+  explanation="三个状态分开写。只写「审批失败」会让人以为没有通过；写成工作台已批准，又把还没落地的结果当成落地了。"
 />
 
 <Quiz
   type="single"
-  question="已有重放成功记录，想知道它接续了哪轮失败。应核对哪组字段？"
-  options={['工单标题和当前回执列表的页码', '旧工单说明和重放后的工作台状态', '自动退避间隔和创建工单时的 Trace ID', '事件号和重放审计里的新旧投递号']}
+  question="人工重放时，下面哪一项应当是新的？"
+  options={['事件号', 'traceId', '企业工单号', '投递的轮次']}
   answer={4}
-  explanation="事件号找整份回执，新旧投递号把人工恢复与原死信关联起来。Trace ID 有助于跨服务定位，单靠它不能判断某次操作接续了哪轮失败。"
+  explanation="送的是同一件事，事件号和业务内容都不变，traceId 也沿用，才能把前后串起来。新的是这一轮投递，以及发起它的 requestId。"
 />
 
 <Quiz
   type="single"
-  question="用户能猜到另一个工作区的 eventId，当前页面没有重放按钮。后端收到重放请求应怎么做？"
-  options={['按已验证的归属和权限校验后再操作', '按事件号直接查找，信任按钮状态', '比对请求 Trace ID 后就执行重放', '只查租户是否一致，工作区沿用请求体']}
+  question="给 `receive` 加上 `synchronized`，里面先查事件号、没有再写。工作台部署了两个实例。会怎样？"
+  options={['两个实例同时收到时，仍然可能写两次', '不会写重，锁对所有实例都有效', '第二个实例会一直等第一个实例的锁', '编译不过，方法上不能加 synchronized']}
   answer={1}
-  explanation="按钮状态只影响浏览器界面。后端仍需核对租户、用户、工作区和操作权限，只查同一租户会把其他用户或工作区的记录暴露出来。"
+  explanation="synchronized 只在一个进程的一个对象上有效，两个实例各锁各的。它们共用的是数据库，要靠主键来裁决。"
 />
 
 <Quiz
   type="single"
-  question="本节课堂已把 REJECTED 映射为 rejected，尚无成功回执。真实工作台的 localStatus 应是多少？"
-  options={['rejected，因为已能翻译企业决定', 'dead_letter，因为拒绝属于失败结果', 'pending，等本地真正应用企业决定', 'synced，因为企业已有最终审批结果']}
+  question="工作台提交了事务，还没来得及回答就被杀掉。连接器过一会儿又投了一次。结果是什么？"
+  options={['工单改两次，审计两条', '工单改一次，审计两条', '工单改一次，审计一条', '工单没改，要人工处理']}
   answer={3}
-  explanation="真实工作台的 localStatus 表示已应用的本地结果，收到并落库前保持 pending。课堂把映射后的决定和同步状态分成两个字段，所以能先看到 rejected。"
+  explanation="第一次已经整个提交了。第二次插入事件号时改了 0 行，工单和审计都不再写，回答「收到了」。"
+/>
+
+<Quiz
+  type="multi"
+  question="停机一夜后积了 500 条死信，失败原因都是 503。下面哪些做法合适？"
+  options={['先重放一条，确认送得到', '写个循环，一次把 500 条全部重放', '分批放，一批里开始失败就停下', '给每条换一个新的事件号再发']}
+  answer={[1, 3]}
+  explanation="一次全放会把刚恢复的服务再打垮，很多又回到死信。换事件号会让已经写成的那些再写一遍，停机前可能有回答丢了、其实办成的。"
+/>
+
+<Quiz
+  type="single"
+  question="工作台请企业系统建审批单，超时了。对方的接口不会去重，但可以按备注查询。应当怎么做？"
+  options={['马上再发一次，超时就是没有办成', '按自己的工单号查，查不到再发', '直接当成失败，提示用户重新提交', '等对方通知，在那之前什么都不做']}
+  answer={2}
+  explanation="超时表示不知道结果。直接再发可能建出两张单，让用户重新提交也一样。先查，确认没有再发。"
+/>
+
+<Quiz
+  type="single"
+  question="有权限的运营同事，用别的工作区的事件号调用重放接口。应当返回什么？"
+  options={['200，他有 approvals:write 权限', '403，并说明这份回执属于哪个工作区', '409，这份回执不是当前的死信', '404，和这份回执不存在时一样']}
+  answer={4}
+  explanation="权限说的是他能做哪类操作，不是能动谁的数据。查询条件里带着归属，查不到就是 404。说明属于谁，等于把别人的信息告诉了他。"
+/>
+
+<Quiz
+  type="single"
+  question="为了让重放更快，有人把写审计改成提交之后异步写。最主要的问题是什么？"
+  options={['审计里的时间会比实际晚一点点', '异步写入需要多开一个数据库连接', '中间退出时，有一次变更查不到是谁做的', '两次写入的先后顺序会反过来']}
+  answer={3}
+  explanation="业务已经生效，审计却没有，而且没有任何地方会提醒你少了一条。时间差和多一个连接都可以接受，缺记录不行。"
 />
 
 ## 练习
 
-修改 `workspace/12.21/src/main/java/com/mll/replay/ApprovalReplay.java`。保留骨架里的方法签名。判题会用自己的事件、归属、投递时刻和请求上下文调用这些方法。
+在 `workspace/12.21` 里按「动手写」完成 `Connector.java` 和 `Workbench.java`。判题会检查 13 条要求，用的是临时数据库和拨动的时间，不会联网。
 
-- 企业批准映射为已批准且本地待同步
-- 企业驳回映射为已驳回且本地待同步
-- 同一事件可以重复登记但内容冲突时保留原决定
-- 三次投递失败后进入死信并保留各次失败回执
-- 人工重放沿用事件编号开启新投递并保留旧回执
-- 同一事件重复到达只应用一次审批结果
-- 审计保留操作人请求追踪与新旧投递编号
-- 按租户用户和工作区隔离审批回执审计与重放
+第 1 步，登记：
 
-<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.21" />
-<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.21" />
-<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.21 --mine" />
+- 企业的审批状态换成工作台的词，不认识的状态拒绝登记
+- 批准和驳回都如实保存，工作台收到之前是待同步
+- 同一个事件重复登记返回原来的回执，内容不同时报告冲突
+
+第 2 步，投递：
+
+- 连续三次失败进入死信，每次失败各留一条记录
+- 没到时间、已经送达或进了死信的投递不再发送
+
+第 3 步，人工重放：
+
+- 人工重放沿用事件号开启新的一轮，旧的失败记录都在
+- 没有 approvals:write 权限不能重放，也不留下任何改动
+- 两个人同时重放同一条死信，只开出一轮
+- 重放和它的审计一起保存，审计写不进去就不开新的一轮
+
+第 4 步，应用结果：
+
+- 同一个事件重复到达只应用一次，两个进程同时收到也一样
+- 应用结果和审计一起提交，应答前退出再重启也不会应用第二次
+- 按事件号能查出每次失败、谁重放的、哪次请求让工作台恢复
+- 换了租户、用户或工作区，读不到也改不了
+
+<Command step={1} title="开始练习" command="pnpm lesson start 12.21" />
+
+<Command step={2} title="判题" command="pnpm lesson test 12.21" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 12.21 --mine" />
+
+<Note>代码编译不过时，判题开头会写明是编译没通过、在哪个文件第几行，要求一条都不会检查，先修好它。去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 加一个 `replayAll(operator, limit, now)`，一次最多重放 `limit` 条死信，跳过失败原因是 `HTTP 400` 的。审计应该写一条还是写 `limit` 条？
+2. 浏览器没收到重放的回答，用户又点了一次，现在得到 409。改成像工程里那样，同一个 `requestId` 再来一次时返回上次的轮次。要多存什么？
 
 ## 小结
 
-企业审批决定在回执送达前就可能确定，工作台等本地应用成功才更新自己的结果。死信重放沿用事件号、开启新投递、保留历史。接收端按归属和事件去重，审计串起失败、人工重放和恢复。
+- 企业的决定、工作台的结果、投递的进度分开存。送不到只改投递那一个，不认识的审批状态报错，不猜。
+- 重放沿用事件号，新开一轮，旧的失败记录留着。权限在服务端查，别人的回执当作不存在。
+- 先查再写会撞车。条件写进 `INSERT`，由主键决定谁写成了，另一个得到 409 或者 `false`。
+- 事件号、业务结果、审计在一个事务里提交。进程在哪一步退出，再投一次都对。
+- 恢复时先试一条，再分批放。对方不去重时，超时以后先查再发。
+- 事件号找到整件事，requestId 找到某次操作，traceId 找到各处的日志。
 
 ## 延伸阅读
 
 <ReadingList links={[
-  { title: 'Java 标准库：Instant 的时间比较与计算', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/time/Instant.html' },
-  { title: 'Java 标准库：List.copyOf', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/List.html#copyOf(java.util.Collection)' },
+  { title: 'SQLite：UPSERT', href: 'https://sqlite.org/lang_upsert.html' },
+  { title: 'SQLite：事务与 BEGIN IMMEDIATE', href: 'https://sqlite.org/lang_transaction.html' },
+  { title: 'PostgreSQL：事务隔离级别', href: 'https://www.postgresql.org/docs/current/transaction-iso.html' },
+  { title: 'OWASP：日志该记什么、不该记什么', href: 'https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html' },
   { title: 'W3C Trace Context：traceparent 字段', href: 'https://www.w3.org/TR/trace-context/#traceparent-header-field-values' },
 ]} />

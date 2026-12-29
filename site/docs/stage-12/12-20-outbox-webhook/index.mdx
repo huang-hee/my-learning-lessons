@@ -2,10 +2,11 @@
 lesson: '12.20'
 language: java
 goals:
-  - 说清为什么审批结果和 outbox 要在同一个数据库事务里提交
-  - 写出独立投递与保留事件编号的重试
-  - 写出对原始请求体的 Webhook 签名和验签
-  - 判断何时应去重、退避或转入死信
+  - 说清审批结果和待投递事件为什么要在同一个事务里提交，写出不会重复领取的投递器
+  - 写出对原始请求体的签名和验签，在不停机的情况下换掉密钥
+  - 写出能承受重复投递的接收端，业务写入失败后还能重来
+  - 判断一次投递失败该退避重试还是直接进死信
+  - 判断用户填写的投递地址会不会打到内网
 prerequisites:
   - '9.20'
   - '12.17'
@@ -13,237 +14,575 @@ prerequisites:
 
 ## 为什么需要
 
-上海住宿超标复核已获批准。企业系统把工单 `INC-123` 标记为 `APPROVED`，准备通知工作台更新对应的本地工单 `WO-1001`。数据库刚提交，发送通知的进程就退出了。重新启动后，企业端看起来一切正常，本地工单却永远等不到批准结果。
+「上海住宿超标复核」批准了。企业系统把 `INC-123` 改成 `APPROVED`，接着要通知工作台更新 `WO-1001`。数据库刚提交，发通知的进程就被杀掉了。重启以后企业这边一切正常，工作台那边永远停在「待审批」，两边都没有报错。
 
-这节把「要发送什么」和审批一起落库，再由独立的投递器通过 Webhook 送到本地。Webhook 是发件方主动向接收方的 HTTP 地址提交事件。这里用两个本机 SQLite 文件和真实 HTTP 请求观察提交、重投与死信。示例对第一次成功处理返回模拟的 503，表示投递器没有拿到成功确认。
+上一节 [12.19](/stage-12/12-19-enterprise-identity/) 是工作台主动去找企业系统，这一节反过来，企业系统主动把结果推给工作台。对方提供一个 HTTP 地址，有事就往那里 `POST`，这种做法叫 **Webhook**。前端接过支付回调的话，你当时写的就是接收端。两头都写一遍，会遇到这些问题：
 
-<Command title="运行 Java 参考示例" command="node packages/lesson-cli/bin/lesson.mjs demo 12.20" />
+- 审批存下来了，通知没发出去。
+- 工作台其实办完了，回答丢在路上，于是又收到一遍。
+- 有人伪造一条「已批准」发过来。
+- 工作台停机十分钟，恢复的那一秒被积压的重试再次压垮。
+- 投递地址是客户自己填的，他填了一个只有你的服务器够得着的内网地址。
 
-```text title="运行输出"
-第 1 幕　企业审批与待投递事件一并提交
-WO-1001 → INC-123，企业决定=APPROVED，outbox=pending
-第 2 幕　观察同一事件的两次投递
-首次投递后本地写入=1，outbox=pending
-再次投递后本地写入=1，outbox=sent
-第 3 幕　本地持续不可用
-outbox=dead_letter，尝试=3，最后错误=HTTP 503
+示例用两个 SQLite 文件当两边的数据库，中间走真实的本机 HTTP。时间是拨动的，不用真的等。
+
+<Command title="看参考答案的效果" command="pnpm lesson demo 12.20" />
+
+```text title="运行输出（节选）"
+第 2 幕　工作台办完了，回答丢在路上
+  evt-1001：pending，投递过 1 次，没有得到回答，7 秒后再试
+  evt-1001：sent，投递过 2 次
+  工作台写了 1 次
+第 3 幕　工作台停机，三次都没成功
+  evt-1002：pending，投递过 1 次，HTTP 503，7 秒后再试
+  evt-1002：pending，投递过 2 次，HTTP 503，15 秒后再试
+  evt-1002：dead_letter，投递过 3 次，HTTP 503
 ```
+
+发件箱、签名和去重在 [9.17](/stage-9/9-17-message-queues/) 和 [9.20](/stage-9/9-20-enterprise-integration/) 写过一遍，那时用的是 Spring 和 PostgreSQL。这节去掉框架，直接写 SQL，看清每个保证是哪一句给的，再补上那两节没做的三件事：换密钥、给重试加抖动、检查投递地址。
+
+<Note>
+「原理」里的示例都在课程目录里。先在仓库根目录执行 `cd lessons/stage-12/12-20-outbox-webhook`，再用 `java examples/文件名.java` 运行。`TwoWrites` 和 `TwoDispatchers` 要用 SQLite，到 `examples/lab` 里用 Maven 运行，命令写在输出的标题里。
+
+</Note>
 
 ## 原理
 
-### 事务把两次写入变成一个决定
+### 两次写入，一起成功或者一起没有
 
-事务是一组一起提交或一起撤销的数据库操作。React 的状态更新可以批量渲染，但这里要解决的是进程崩溃后磁盘上剩下什么。用 `Promise.all` 同时发起两个写请求，其中一个失败，另一个已经写入的操作不会随之撤销。
+审批结果要写一张表，「有件事要通知」要写另一张表，这张表叫**发件箱**（outbox）。如果写完第一张就出事了，会剩下什么？
 
-outbox 是企业数据库里待发事件的表。审批成功时，一份事件和业务决定通过同一个 JDBC 连接提交。JDBC 是 Java 连接关系数据库的一套接口。连接默认逐条自动提交。调用 `setAutoCommit(false)` 后，代码用 `commit()` 提交两条 SQL，遇到写入异常就用 `rollback()` 撤销。测试会复用已有事件号，让第二条 INSERT 真的触发主键冲突，再检查第一条审批有没有一起撤销。真实项目的 Java Agent Core 也用同一种边界，在设置运行结果的事务里追加运行事件。
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/lab/src/main/java/demo/TwoWrites.java" region="separate"
+```
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/lab/src/main/java/demo/TwoWrites.java" region="together"
+```
+
+```text title="mvn -q compile exec:java 的输出（在 examples/lab 里）"
+各写各的　　：审批 1 条，待投递事件 0 条
+放进一个事务：审批 0 条，待投递事件 0 条
+```
+
+第一种就是开头那个故障：审批在，通知不在，而且没有任何记录说「这里少了一条」。JDBC 的连接默认**自动提交**，每执行一条 SQL 就存一次。调用 `setAutoCommit(false)` 之后，写入先记着，到 `commit()` 才一起生效，出了事用 `rollback()` 全部撤掉。PHP 里的 `$pdo->beginTransaction()` 是同一件事，[9.15](/stage-9/9-15-transactions/) 的 `@Transactional` 是把这几行藏到了注解后面。
+
+有两点容易想错：
+
+- **调换顺序没有用**。先写发件箱、再写审批，出事时剩下的是一条通知，说的是没有发生过的审批，更糟。
+- **用 `Promise.all` 那种「一起发」也没有用**。它只是同时开始，一个失败，另一个已经写进去的不会退回来。
+
+那为什么不在事务里直接发 HTTP？因为 HTTP 退不回来。工作台已经收到「批准」，你这边再 `rollback()`，对方不会知道。所以事务里只写自己的数据库，发送留到提交之后，由另一段程序照着发件箱去做。发送之前进程死了，记录还在库里，重启后接着发。
 
 <Figure
   name="stage-12/12-20-outbox-webhook/outbox-webhook"
   caption="图 1　企业审批的事务、投递与本地消费"
-  alt="企业审批和 outbox 在事务 A 中一起提交。独立投递器只读取到期事件，签名后向本地发送 Webhook。接收端验签，在事务 B 中一起写入事件号和本地审批结果。投递器收到 2xx 标记 sent；第一次失败等 5 秒，第二次等 10 秒，第三次进入死信。"
+  alt="企业审批和 outbox 在事务 A 中一起提交。独立投递器读取到期事件，签名后向本地发送 Webhook。接收端验签，在事务 B 中一起写入事件号和本地审批结果，返回 2xx，投递器记为 sent。没有成功时分两条路：超时、408、429 和 5xx 稍后重试，先等 5 到 10 秒，再等 10 到 20 秒，第三次失败进死信；3xx 和其余 4xx 不重试，直接进死信。进了死信就不再自动发。应答丢了也能重投，同一个 eventId 只应用一次。"
 />
 
-数据库提交之后才开始 HTTP 投递。若在提交之后、发送之前退出，下一次轮询还可以从原数据库文件找回待发记录。若把 HTTP 请求放进事务里，接收方可能已经写入，本地回滚无法撤销那次远端写入。
+### 领取：两个投递器不抢同一条
 
-### 先按原始字节验签，再解析事件
+负责发送的那段程序叫投递器，它每隔一会儿看一眼发件箱，有到期的就发。线上通常不止一台机器，也就不止一个投递器。最直接的写法是查一条、发出去、再改状态：
 
-课堂请求沿用 [9.20](/stage-9/9-20-enterprise-integration/) 的时间戳和签名头。发送方把 `X-Webhook-Timestamp` 的原值和一个点拼成前缀，再接上原始请求体字节。双方用同一个密钥通过 Java 的 `Mac` 计算 HMAC-SHA256，发送方用 `X-Webhook-Signature` 传递 `sha256=` 加十六进制摘要。看到 Node 的 `createHmac('sha256', key)` 时，可以把 Java 的 `Mac.getInstance("HmacSHA256")` 当成对应入口。
-
-课堂载荷包含 `eventId`、本地工单号 `ticketId`、企业工单号 `externalId` 和 `decision`。示例中 `ticketId=WO-1001`，`externalId=INC-123`。用于去重的事件编号放在签名覆盖的正文里。这个载荷服务于局部实验，工作台的公共事件另有信封字段。接收方先对原始字节算签名，验证时间戳和摘要后才解析 JSON。缩进、换行和中文的 UTF-8 字节都参与计算。时间窗允许请求时间与接收时间相差最多 300 秒。HMAC 用来核对消息来源和完整性，传输保密还要用 HTTPS。
-
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Demo.java" region="发送原始字节" title="先签名，再发送同一份字节"
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/lab/src/main/java/demo/TwoDispatchers.java" region="look"
 ```
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Demo.java" region="读取原始字节" title="读取请求体后交给接收端验签"
+发送要花时间，这段时间里状态还是 `pending`，另一个投递器查到的是同一条。改成查的同时就占住：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/lab/src/main/java/demo/TwoDispatchers.java" region="claim"
 ```
 
-### 重投沿用原编号，局部失败交给退避
+```text title='mvn -q compile exec:java "-Dexec.mainClass=demo.TwoDispatchers" 的输出'
+只看不领：两个投递器发了 2 次，一共 1 个事件
+先领再发：两个投递器发了 2 次，一共 2 个事件
+第 0 秒，投递器 1 领到 evt-1，然后进程被杀掉
+第 10 秒，投递器 2 领到 null
+第 30 秒，投递器 2 领到 evt-1
+```
 
-如果本地审批已写入，返回的响应却没送到发送方，发送方只能继续重投。把事件号放入接收端的 `inbox` 表，并给它主键约束。接收端在一个事务里同时登记事件号和写入本地结果。如果业务写入失败，登记也随事务回滚，之后还能重新处理。原样重投返回 200 并保留原记录，同一个编号配不同正文返回 409。由于发送端每次重投重算时间戳与签名，时间窗口检查和事件去重各管一件事。
+一条 `UPDATE` 里又查又改，数据库保证同一时刻只有一个在改，第二个要等第一个改完再查，那时这条已经不符合条件了。`RETURNING` 把改到的那一行直接交出来，不用再查一次。
 
-| 投递结果 | outbox 记录 |
-| --- | --- |
-| 收到任一 2xx | 记 `sent`，停止自动发送 |
-| 第 1 次失败 | 保持 `pending`，5 秒后可再次发送 |
-| 第 2 次失败 | 保持 `pending`，10 秒后可再次发送 |
-| 第 3 次失败 | 转成 `dead_letter`，保留原正文和最后错误 |
+占住的办法是把「下次可以发的时间」推到 30 秒以后，这就是 [12.16](/stage-12/12-16-task-queue/) 的**租约**。它自己会到期，所以投递器死在半路上也不用谁来收拾，30 秒后这条又能被领走。租约要比一次请求的超时长，课里的超时是 3 秒。
 
-退避就是失败后等一段时间再试，避免调用方每次轮询都立即重发。课程一共最多尝试三次，后两次是自动重试。这里用一台串行投递器，把非 2xx 和网络异常统一作为失败。用假时钟推进秒数，运行示例无需真的等 15 秒。部署多台投递器时，需要先在数据库里原子领走待投递记录，或用租约协调各实例。死信后的人工重放与审计留到 [12.21](/stage-12/12-21-approval-replay/)。
+租约带来一个新问题。投递器 1 没有死，只是卡住了，30 秒后投递器 2 领走同一条并发送成功，这时投递器 1 才回过神来，把「失败，等会儿再试」写回去，成功的记录就被盖掉了。所以领取时把次数加一，写结果时带上「次数还是我领的那次」这个条件，对不上就一行都不改。12.16 用尝试号防迟到的结果，是同一个办法。
 
-### 哪一步能一起回滚
+### 签名：签的是字节，不是数据
 
-在仓库的 `projects/stage12/enterprise/src/main/java/mll/enterprise/` 里，对照下面三处实现。假设企业端已经创建了工单 `INC-123`，连接器却在写入待投递记录时退出。
+工作台的 Webhook 地址是公开的，谁都能往里发。怎样知道这条真的来自企业系统？双方事先约定一把密钥，发送方用它给内容算一个签名，接收方用同一把密钥再算一次，对得上才信。9.20 用过这个办法，叫 HMAC-SHA256。
 
-| 位置 | 已经保存了什么 | 恢复时做什么 |
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/RawBody.java" region="sign"
+```
+
+签的内容是 `时间戳.正文`。正文指**发出去的那一串字节**，不是它表示的数据。同一份数据换几种写法：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/RawBody.java" region="compare"
+```
+
+```text title="java examples/RawBody.java 的输出"
+收到的原文　　　ae4377a31a8b2107…
+解析后再生成　　f0c3aaca413b0795…
+字段换了顺序　　cbb9def4fac8fef9…
+只改了时间戳　　025fcd48cb970bdd…
+```
+
+第二行最容易踩。框架已经把请求体解析成对象了，顺手 `JSON.stringify` 回去再验签，空格没了，签名就对不上。坑在于自己发给自己时测不出来：两边用同一个库，生成的正好一样。等接第二家发送方，对方的 JSON 里多一个空格，全部被拒。所以接收端先读原始字节，验完签，再解析。
+
+签名里带时间戳，是为了防**重放**：有人录下一条合法的请求，过几天原样再发一遍。接收方只接受前后 300 秒以内的。重试时时间变了，签名也要重新算，正文不变。
+
+比较签名用 `MessageDigest.isEqual`，不用 `Arrays.equals`，也不用字符串的 `equals`。后两个遇到不同的地方就提前返回，耗时会泄露前面有多少对上了。攻击者反复发请求、量时间，可以一点一点地试出正确的签名。`isEqual` 总是比完，时间不透露对上了多少。这个差别判题测不出来，两种写法结果一样，要靠记住。Node 里对应的是 `crypto.timingSafeEqual`。
+
+### 换密钥：先让两把都能用
+
+密钥会泄露，也有人会离职，总有一天要换。两边各改各的配置，不可能在同一瞬间生效。先换发送方，接收方还不认识新密钥；先换接收方，发送方还在用旧的。中间那几分钟的通知全部 401。
+
+办法是在请求头里写明用的是**哪一把**，接收方同时认两把：
+
+| 阶段 | 发送方用 | 接收方认 | 旧密钥签的 | 新密钥签的 |
+| --- | --- | --- | --- | --- |
+| 切换前 | k1 | k1 | 通过 | |
+| ① 接收方加上 k2 | k1 | k1、k2 | 通过 | 通过 |
+| ② 发送方改用 k2 | k2 | k1、k2 | 通过 | 通过 |
+| ③ 接收方撤下 k1 | k2 | k2 | 拒绝 | 通过 |
+
+```text title="pnpm lesson demo 12.20 的输出（节选）"
+第 4 幕　换签名密钥：k1 换成 k2
+  工作台两把都认
+  evt-1003：sent，投递过 1 次
+  企业改用 k2 签名
+  evt-1004：sent，投递过 1 次
+  工作台撤下 k1，还有人拿 k1 来签
+  evt-1005：dead_letter，投递过 1 次，HTTP 401
+```
+
+顺序固定：接收方先加，发送方再换，接收方最后撤。② 和 ③ 之间要等一会儿，让路上的旧请求走完。密钥已经泄露时不等，直接撤，宁可丢几条再重放。
+
+`X-Webhook-Key-Id` 这个请求头是课里自己定的名字，密钥编号不是秘密。有的平台不带编号，在签名头里一次放两个签名，或者让接收方把手里的密钥挨个试一遍，道理相同。
+
+### 回答丢了，只能再投一次
+
+工作台写完数据库，回了 202，这个回答在路上丢了。投递器看到的和「根本没送到」一模一样，它只能再投一次。
+
+<Figure
+  name="stage-12/12-20-outbox-webhook/lost-answer"
+  caption="图 2　投递两次，事件号认出是同一件事"
+  alt="时序图，参与者是企业数据库、投递器、接收端、工作台数据库。事务 A 已提交。投递器领取事件，30 秒内归它，带签名发给接收端。接收端在事务 B 里写入事件号和结果，回 202，但回答丢在路上。投递器记下等 7 秒后再试。时间到后再领一次，用同一正文和新签名再发。接收端发现事件号已经有了，回 200。投递器记为 sent。"
+/>
+
+所以发送方能保证的是**至少一次**，「只生效一次」要靠接收端。接收端也有一张表，叫**收件箱**（inbox），事件号是主键：
+
+- 事件号没见过：记下来，写业务结果，回 202。
+- 见过，正文也一样：什么都不写，回 200，让对方别再发了。
+- 见过，正文不一样：回 409。同一个编号说了两件事，哪件都不能信。
+
+「记下事件号」和「写业务结果」又是两次写入，又要放进一个事务。分开的话，事件号存了、业务没写成，对方再投时你说「见过了」，这个审批就永远丢了。和发送方那一侧是同一个道理，方向相反。
+
+### 哪些失败值得再试
+
+投递失败有好几种，处理不一样：
+
+| 得到什么 | 说明 | 怎么办 |
 | --- | --- | --- |
-| `EnterpriseStore.reserve` | 在调用企业前保存原请求键、请求内容的指纹和事件编号 | 使用原键和原参数续办。企业端也用稳定的操作编号找回之前的审批 |
-| `EnterpriseStore.finish` | 企业编号和第一轮待投递记录在同一笔本地事务里提交 | 插入投递记录失败时，这笔事务里的编号更新也回滚。先前预留的事件编号仍在 |
-| `WebhookDispatcher.poll` | 已提交的待投递记录可以由投递器读取 | 按到期时间发送，收到回应后记下尝试结果。若回应丢失，接收端还要按事件编号去重 |
+| 超时、连接断开 | 不知道办没办成 | 再试 |
+| 500、502、503、504 | 对方出错或停机 | 再试 |
+| 429 | 发得太快 | 再试，按 `Retry-After` 等 |
+| 408 | 对方嫌请求来得太慢 | 再试 |
+| 400、401、403、404、409、422 | 正文、签名、地址不对 | 直接进死信 |
+| 301、302 等 3xx | 地址搬家了 | 直接进死信，不跟着走 |
 
-本地事务只能撤销本地写入。即使两套系统都使用 SQLite，也不能靠连接器的 `rollback()` 撤销企业端的审批。
+判断的标准是：**过一会儿原样再发，结果可能不一样吗？** 正文格式不对，发一百次还是不对。这时重试只是在拖延，三次之后才有人知道，还白白占着对方。**死信**（dead letter）是一种状态：不再自动发，正文和最后的错误都留着，等人来看。人怎样重新投递，[12.21](/stage-12/12-21-approval-replay/) 接着写。
+
+401、403 的做法和 [9.20](/stage-9/9-20-enterprise-integration/) 不一样。那里遇到 401、403 会停下整个发送，间隔越来越长，事件留在发件箱里，不直接进死信。因为密钥不对时换哪一条去发都一样，密钥能用了就全部自动补发。这节的 `RetryPolicy` 只看手上这一条投递，不管别的，所以先归进死信，代价是修好密钥以后要一条一条重放。只对接一家、事件又多的时候，照 9.20 停下整个投递更省事。
+
+`Retry-After` 是对方告诉你要等多久（[RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)）。它比自己算的退避长，就听它的；比自己的短，还按自己的来。再给它设一个上限，对方写错成 999999999 秒，这条就再也不会发了。
+
+[12.17](/stage-12/12-17-worker-recovery/) 讲过退避：等的时间一次比一次长。只有退避还不够。工作台停机的那一秒，100 个事件同时失败，都等 10 秒，10 秒后又一起回来：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/Jitter.java" region="two"
+```
+
+```text title="java examples/Jitter.java 的输出"
+固定等 10 秒
+  第 10 秒 100 个 ██████████████████████████████████████████████████
+等 10 秒，再随机加 0～10 秒
+  第 10 秒   4 个 ██
+  第 11 秒  11 个 ██████
+  第 12 秒   8 个 ████
+  第 13 秒  12 个 ██████
+  第 14 秒  14 个 ███████
+  第 15 秒   8 个 ████
+  第 16 秒   8 个 ████
+  第 17 秒  19 个 ██████████
+  第 18 秒   8 个 ████
+  第 19 秒   8 个 ████
+```
+
+每秒最多的从 100 个降到 19 个。加的这段随机叫**抖动**（jitter）。没有它，刚恢复的服务会被整齐的重试一次次打倒。
+
+### 投递地址是用户填的，会打到哪里
+
+很多平台让客户自己填 Webhook 地址。发请求的是**你的服务器**，它在机房里，够得着很多外面够不着的东西：内网的管理页、数据库、云主机的元数据接口。客户填一个内网地址，你的服务器就替他去读了。这种攻击叫**服务端请求伪造**（SSRF）。
+
+看起来检查一下就行，把 `127.0.0.1` 和 `localhost` 挡住：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/InnerTarget.java" region="naive"
+```
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/InnerTarget.java" region="attacks"
+```
+
+```text title="java examples/InnerTarget.java 的输出"
+直接写回环地址　　　　拒绝
+换一种写法　　　　　　读到了：内网管理页：数据库地址 10.0.0.8
+自己的网站，再重定向　读到了：内网管理页：数据库地址 10.0.0.8
+```
+
+- 同一个 IP 有许多种写法，比较文字永远列不全。
+- 攻击者也可以用自己的域名，让它解析到 `10.0.0.8`，文字上完全看不出来。
+- 或者地址本身没问题，收到请求后回一个 302，把你带到内网。HTTP 客户端自动跟着跳，检查就白做了。
+
+所以要检查的是**解析出来的 IP**，不是地址的文字：
+
+1. 只接受 `https`。
+2. 解析域名，得到全部 IP，每一个都要在公网。有一个在内网就整个拒绝，因为不知道连的时候会挑哪个。
+3. 不跟随重定向。前面把 3xx 归进死信，也是这个原因。Java 的 `HttpClient` 默认就不跟，前面的例子是特意打开的。
+4. 连接时用**刚检查过的那个 IP**，不再解析一次。
+
+第 4 步是最容易漏的。域名的主人可以让第一次解析得到公网地址，通过检查，几毫秒后第二次解析就换成内网地址，这叫 DNS 重绑定。直接连 IP 又有一个麻烦：HTTPS 的证书是发给域名的，不是给 IP 的。要连 IP，同时按域名核对证书：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/PinnedAddress.java" region="pinned"
+```
+
+```text title="java examples/PinnedAddress.java 的输出"
+检查时解析到 93.184.215.14，通过
+连接时又解析一次，连到了 10.0.0.8
+连检查过的 IP，域名是 hooks.example.com：HTTP/1.1 202 Accepted
+连检查过的 IP，域名是 other.example.com：证书对不上，不发送
+```
+
+前两行是打印出来的情景，后两行真的在本机起了一个 HTTPS 服务。这段代码说明了原理，自己维护它不划算。Java 自带的 `HttpClient` 不能指定连哪个 IP，真实项目里更常见的做法是让所有对外的 Webhook 走一个单独的出口代理，由代理解析、检查、连接，那台机器本来就连不到内网。
+
+### 在工作台里对照
+
+打开 `projects/stage12/enterprise/src/main/java/mll/enterprise/`，12 阶段工作台的企业连接器在这里：
+
+| 工程里的方法 | 对应这节课 |
+| --- | --- |
+| `EnterpriseStore.finish` | `approve`，企业编号和第一次投递一起提交 |
+| `WebhookDispatcher.poll` | `deliverNext` |
+| `WebhookDispatcher.deliver` | `RetryPolicy.after`，3xx 和 4xx 也直接进死信，408、429 除外 |
+| `WebhookDispatcher.sign` | `Webhook.sign` |
+
+单机演示省掉了几样，要接真实的企业系统，下面就是要补的清单：
+
+- **没有租约**。只有一个投递器，不会抢。写结果前退出的话，重启后原样再发。
+- **没有抖动**。固定等 1 秒、2 秒，也不看 `Retry-After`。
+- **只有一把密钥**，请求头里没有编号，换密钥时会中断。
+- **不检查投递地址**。地址是配置里写死的本机地址，不是用户填的。
 
 ## 动手写
 
-从仓库根目录开始。起始代码通过 **0/8 条**。Java 文件都在 `workspace/12.20/src/main/java/com/mll/outbox/`。Maven 负责加载 SQLite 驱动和 JSON 库，工具链用 Java 21。
+回到仓库根目录，把起始代码复制到 `workspace/12.20`：
 
-<Command title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.20" />
+<Command step={1} title="开始练习" command="pnpm lesson start 12.20" />
 
-### 第 1 步：一起提交，在下一次轮询发送
+源代码在 `src/main/java/com/mll/outbox/` 里：
 
-在 `Enterprise.java` 替换 `approve`。`Sqlite.write` 用 `?` 绑定参数并执行 SQL；两次调用都传同一个 `db`。在退出连接前提交，数据库异常时回滚并抛给调用者。
+| 文件 | 内容 |
+| --- | --- |
+| `Enterprise.java` | 第 1 步写：保存审批、领取、投递 |
+| `Webhook.java` | 第 2 步写：签名、验签 |
+| `Receiver.java` | 第 3 步写：接收、去重 |
+| `RetryPolicy.java`、`TargetPolicy.java` | 第 4 步写：失败怎么办、地址能不能用 |
+| `Event.java`、`Sqlite.java`、`Demo.java` | 事件、数据库小工具、示例程序，不用改 |
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step1/src/main/java/com/mll/outbox/Enterprise.java" region="同一事务入箱" title="替换 approve"
+`import` 和建表都已经写好，每一步只替换方法。时间一律用秒数传进来，代码里不取当前时间，测试才能随意拨动。现在没有一条要求满足。13 条要求按步骤分成四组：
+
+| 步骤 | 写什么 | 新满足 | 累计 |
+| --- | --- | --- | --- |
+| 第 1 步 | 同一个事务、领取、投递 | 4 条 | 4 条 |
+| 第 2 步 | 签名、验签、两把密钥 | 3 条 | 7 条 |
+| 第 3 步 | 接收、去重 | 2 条 | 9 条 |
+| 第 4 步 | 错误分类、退避、地址检查 | 4 条 | 13 条 |
+
+`src/test/java/com/mll/outbox/OutboxTest.java` 是你自己的测试，在练习目录里用 `mvn -q test` 运行，全部写完时没有任何输出。
+
+### 第 1 步：一起保存，领到了才发
+
+打开 `Enterprise.java`，先看两张表。`next_at` 身兼两职：等重试时是下次发送的时间，被领走时是租约到期的时间。
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Enterprise.java" region="两张表"
 ```
 
-替换 `deliverNext`，在 `Pending` 记录定义前补上 `nextReady`。读到待投递行后先关闭数据库查询，再去发 HTTP。骨架里的 `recordAttempt` 已会把收到 2xx 的记录标为 `sent`，失败暂时保留 `pending`。
+替换 `approve`：
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step1/src/main/java/com/mll/outbox/Enterprise.java" region="独立投递" title="替换 deliverNext"
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Enterprise.java" region="保存审批"
 ```
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step1/src/main/java/com/mll/outbox/Enterprise.java" region="查找待投递" title="加入 nextReady"
+两次写入用的是同一个 `db`。各开一个连接的话，`setAutoCommit(false)` 管不到另一个。正文在开事务之前就生成好，事务里只留数据库操作。
+
+在它后面加上 `claim`：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Enterprise.java" region="领取"
 ```
 
-<Command title="检查事务与独立投递" command="node packages/lesson-cli/bin/lesson.mjs test 12.20" />
+再替换 `deliverNext`，连同写结果的 `record`：
 
-应通过 **3/8 条**。运行 `node packages/lesson-cli/bin/lesson.mjs demo 12.20 --mine`，第一幕会显示企业决定与 `pending`，第二幕的本地写入仍是 0。判题使用返回 204 的假接收端，确认到期记录可成功投递。
-
-### 第 2 步：验签后写入，重投只确认一次
-
-在 `Webhook.java` 替换 `sign`，紧接着加入 `mac`。然后替换 `verify`。不要把 Java 读出来的 JSON 对象重新序列化后传给 `mac`。十六进制文本先解码成摘要字节，再通过 `MessageDigest.isEqual` 比较。
-
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Webhook.java" region="签名" title="替换 sign 并加入 mac"
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Enterprise.java" region="投递一条"
 ```
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Webhook.java" region="验签" title="替换 verify"
+- 领取、发送、写结果是三段，发送那一段不占着数据库。写在一个事务里的话，对方卡 3 秒，别的投递器和新的审批都要等 3 秒。
+- `sender.post` 抛 `IOException` 表示没有得到回答，用 `null` 表示，交给 `RetryPolicy` 判断。
+- 被中断时 `InterruptedException` 直接抛出去，不写任何结果。租约到期后会有人接着发。
+
+判题：
+
+<Command step={2} title="判题" command="pnpm lesson test 12.20" />
+
+13 条要求中应满足 4 条。运行 `pnpm lesson demo 12.20 --mine`，第 1 幕已经有 `pending` 的事件，后面几幕会写明哪一步还没有写。
+
+### 第 2 步：给字节签名，认得两把密钥
+
+打开 `Webhook.java`，替换 `sign`：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Webhook.java" region="签名"
 ```
 
-在 `Receiver.java` 替换 `receive`，在 `appliedCount` 上方补上 `applyOnce` 和 `sameBody`。用 `ON CONFLICT(event_id) DO NOTHING` 只忽略事件号唯一键冲突。插入行数是 1 才写业务表。是 0 就核对存下的原始正文，并用 200 或 409 回应。
+`mac.update` 可以分几次喂，最后 `doFinal` 出结果，效果和先拼成一整段再算一样。前半段转成字节时写明 `UTF_8`，后半段的 `body` 原样喂进去，不转成字符串。
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Receiver.java" region="接收入口" title="替换 receive"
+再替换 `verify`：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Webhook.java" region="验签"
 ```
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Receiver.java" region="幂等消费" title="加入 applyOnce"
+这三个字符串是外面来的，什么都可能有。时间戳先用正则确认是 12 位以内的数字，`Long.parseLong` 才不会抛异常。先查便宜的（编号、时间），最后才算签名。时间窗用绝对值比较，对方的钟比你快也要拒绝得一样远。
+
+再判题，应满足 7 条。这时 `--mine` 的第 2 幕会显示 `HTTP 501`，是示例程序在告诉你接收端还没有写。
+
+### 第 3 步：接收端只写一次
+
+打开 `Receiver.java`，替换 `receive`：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Receiver.java" region="接收入口"
 ```
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Receiver.java" region="核对重投内容" title="加入 sameBody"
+`body` 从头到尾是同一个数组：先验签，再解析，最后存进收件箱。在它后面加上 `applyOnce` 和 `sameBody`：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/Receiver.java" region="只写一次"
 ```
 
-<Command title="检查签名、拒绝无效请求和去重" command="node packages/lesson-cli/bin/lesson.mjs test 12.20" />
+- `ON CONFLICT(event_id) DO NOTHING` 的意思是主键重复就什么都不做。返回改了几行：1 是第一次见，0 是见过。
+- 先写再看结果，不要先查有没有、没有再写。两个相同的请求同时进来，先查的话两边都会说没有。
+- 写业务结果时抛异常，事件号跟着一起撤销，对方下次再投还有机会。
 
-应通过 **6/8 条**。再次用 `--mine` 运行，第二幕会显示两次投递后的本地写入次数都是 1，第二次投递收到确认后记为 `sent`。第三幕仍停在 `pending`。本步沿用下面的尝试记录逻辑，收到成功确认才更新 outbox。
+再判题，应满足 9 条。`--mine` 的第 2 幕已经是「工作台写了 1 次」。第 3 幕还停在 `pending`，起始的 `RetryPolicy` 不管什么错误都是 5 秒后再来，没完没了。
 
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step2/src/main/java/com/mll/outbox/Enterprise.java" region="记录尝试" title="本步沿用的成功记录逻辑"
+### 第 4 步：分清失败，看住地址
+
+打开 `RetryPolicy.java`，替换 `after`：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/RetryPolicy.java" region="决定下一步"
 ```
 
-### 第 3 步：把尝试结果、下次时间与死信持久化
+在它后面加上分类：
 
-在 `Enterprise.java` 替换 `recordAttempt`。传入的 `pending.attempts()` 是之前记录的次数，所以先加 1。退避从本次轮询的 `now` 起算。网络异常记为「网络请求失败」，保留 HTTP 失败码，例如 `HTTP 503`。成功或死信的记录不再安排下次投递。
-
-```java file="../../../../lessons/stage-12/12-20-outbox-webhook/examples/steps/step3/src/main/java/com/mll/outbox/Enterprise.java" region="记录尝试" title="替换 recordAttempt"
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/RetryPolicy.java" region="错误分类"
 ```
 
-<Command title="检查退避和死信" command="node packages/lesson-cli/bin/lesson.mjs test 12.20" />
+`FIRST_WAIT << (attempts - 1)` 是左移，每移一位乘 2：第 1 次 5 秒，第 2 次 10 秒。再加上 0 到同样长的一段随机，得到 5～10 秒和 10～20 秒。随机数从外面传进来，正式运行给 `Math::random`，测试给一个固定的数。
 
-应通过 **8/8 条**。再次用 `--mine` 运行，第三幕显示 `dead_letter`、3 次尝试与最后的 HTTP 错误。
+打开 `TargetPolicy.java`。文件开头已经列好了 IPv4 里不属于公网的网段：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/TargetPolicy.java" region="不许连的网段"
+```
+
+为什么不用 `InetAddress` 自带的 `isSiteLocalAddress()`？它认得 `10.`、`172.16.`、`192.168.`，不认得运营商内网 `100.64.0.0/10`，也不认得 IPv6 的私有网段 `fc00::/7`。替换 `check`：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/TargetPolicy.java" region="检查地址"
+```
+
+`getRawUserInfo()` 读的是 `@` 前面的用户名和密码，有就拒绝。`https://hooks.example.com@10.0.0.8/in` 看着像发给 `hooks.example.com`，真正的主机是 `@` 后面的 `10.0.0.8`。这个例子后面查 IP 也会拦住，可是人在页面和日志里看到这种地址容易认错，Webhook 又用不着它，不如一开始就不收。判题不查这一点。
+
+在它后面加上 `isPublic`：
+
+```java file="../../../../lessons/stage-12/12-20-outbox-webhook/solution/src/main/java/com/mll/outbox/TargetPolicy.java" region="是不是公网"
+```
+
+- 前缀长度是 8，意思是前 8 位相同就在这个网段里。`^` 是异或，相同的位得到 0；右移 `32 - 8` 位只留下前 8 位，全是 0 就说明落在里面。
+- Java 的 `byte` 有正负，`0xA9` 存进去是负数，拼成整数前要用 `& 0xFF` 变回 0～255。
+- `::ffff:10.0.0.8` 是包着 IPv4 的 IPv6 写法，Java 会自动转成 `Inet4Address`，走的是下面那段。
+- IPv6 反过来列：公网单播地址现在都在 `2000::/3` 里，不在里面的一律拒绝，漏一个也只是多拒绝，不会放进来。
+- `2000::/3` 里还要去掉三段。`2002::/16` 和 `2001:0::/32` 属于两种隧道，叫 6to4 和 Teredo，让 IPv6 的数据借 IPv4 网络送过去，所以地址里写着一个 IPv4。`2002:a00:8::1` 里写的是 `10.0.0.8`，机器上开着 6to4 的话，请求可能就送到了那台内网机器。`2001:db8::/32` 是写文档用的示例地址，真实的网站不会用它。
+
+判题不查这三段，机器没开隧道时，它们打不进内网。正式上线时照上面这样去掉更稳妥。
+
+不列网段、用 `InetAddress` 自带的方法判断也算对：`isLoopbackAddress()`、`isAnyLocalAddress()`、`isLinkLocalAddress()`、`isSiteLocalAddress()`、`isMulticastAddress()` 有一个成立就拒绝。判题还会查它们不认得的三段，要自己补上：IPv4 的 `100.64.0.0/10` 和保留地址 `240.0.0.0/4`，IPv6 的 `fc00::/7`。开头那张表里还有几段它们也不认得，例如 `0.0.0.0/8` 里除 `0.0.0.0` 以外的地址和 `198.18.0.0/15`；IPv6 也只该放行 `2000::/3`。这些判题不查。参考答案列的也只是常见的几段，正式上线时要对照 IANA 的特殊用途地址登记表，把 IPv4 和 IPv6 的都列全，两张的链接都在文末。
+
+再判题，13 条全部满足。看看效果：
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 12.20 --mine" />
+
+```text title="运行输出（节选）"
+第 5 幕　检查用户填写的投递地址
+  可以　https://hooks.example.com/events
+  拒绝　http://hooks.example.com/events　只接受 https 地址
+  拒绝　https://169.254.169.254/latest/meta-data　不能投递到内网地址
+  拒绝　https://inner.example.com/admin　不能投递到内网地址
+  拒绝　https://[::1]/　不能投递到内网地址
+```
+
+示例的域名解析是写死的，不会真的联网。前几幕投递到 `http://127.0.0.1`，没有经过这项检查：那是示例自己写死的地址，不是用户填的。
 
 ## 常见错误
 
-### 审批已经批准，却再也找不到对应事件
+### 审批已经批准，却再也找不到对应的事件
 
-业务行先自动提交了，随后 outbox 插入触发冲突。关闭自动提交，把两次插入放在同一连接和事务里。判题会故意让第二次写入失败，再查审批表。
+两次写入没有放进同一个事务，中间出了事。忘了 `setAutoCommit(false)`，或者两次写入各开了一个连接，`commit()` 都不会报错，平时也看不出来。用重复的事件号让第二次写入失败，再查审批在不在，一试就知道。
 
-### 原样请求能通过，正文改一处也能通过
+### 同一条通知，工作台一次收到两份
 
-验签只比较了请求头，或者签名只包含时间戳。签名必须覆盖时间戳、点和收到的全部字节。判题会改变带签请求中的本地工单号，验证它没有写入本地结果。
+投递器查到就发，发完才改状态。另一个投递器在这段时间里查到了同一条。领取时就把下次时间推到租约之后，查和改写在一条 `UPDATE` 里。
 
-### 接收端重启后，同一个事件又写了一条审批
+### 自己发的都能通过，换一家发送方就全被拒绝
 
-用进程内的集合去重，重启时集合丢失。把事件号与本地结果一并持久化。判题会重开数据库，并用原编号、原正文和新签名继续发送。
+先把正文解析成对象，再重新生成 JSON 去验签。两边用同一个库时字节正好一样，换一家就多了空格或换了顺序。读到的原始字节先存在一个变量里，验签、解析、入库都用它。
 
-### 本地写入失败之后，下一次投递也写不进去了
+### 本地数据库出过一次错，那个事件就再也写不进来了
 
-去重记录已提前提交，下一次投递误以为事件处理过。接收端要把去重记录和本地结果放进同一事务。判题先触发一次本地写入失败，再去掉故障重投。
+事件号先提交了，业务结果没写成。对方再投时，接收端说「见过了」，回 200，对方就不再发。两次写入放进同一个事务，业务失败时事件号也一起撤销。
 
-### 刚失败就重发，或三次尝试后还在打接收端
+### 换了签名密钥，后面的通知全进了死信
 
-轮询只检查了 `pending`，忽略了到期时间；或第三次失败后没改变状态。筛选时同时检查状态和时间。判题会在两次到期前及进入死信后再次轮询。
+接收方只认一把密钥，两边切换的时间错开了。请求头带上密钥编号，接收方先加新的，发送方再换，最后撤下旧的。
+
+### 对方已经说参数不对，还在一遍遍重发
+
+把所有非 2xx 都当成临时失败。400、404、422 再发多少次都一样，直接进死信，早点让人看见。401、403 也不要接着重发，两种处理办法见上面的「哪些失败值得再试」。只有超时、408、429 和 5xx 值得等一等。
 
 ## 自测题
 
-<Quiz
-  type="single"
-  question="审批和 outbox 使用同一事务。写完审批后，outbox 插入触发冲突。此时应该怎么处理？"
-  options={['回滚事务，保留提交前的数据库状态', '提交审批行，再异步排查事件冲突', '先发 HTTP，成功后补记 outbox', '把审批提交，然后等待本地上报状态']}
-  answer={1}
-  explanation="业务决定和待发事件要一起生效。先提交审批会留下没有投递记录的批准结果。"
-/>
+<Note>八道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
 <Quiz
   type="single"
-  question="企业库已提交，发送进程却在发 HTTP 之前退出了。重启后从哪找待发送的消息？"
-  options={['从接收端的本地审批表补读', '从企业库的 outbox 按到期时间找', '用最近一次 HTTP 返回码查日志', '从发件进程启动前的临时变量恢复']}
-  answer={2}
-  explanation="审批和 outbox 已经一起提交，所以记录在企业库里。接收端此时还没有收到事件。"
-/>
-
-<Quiz
-  type="single"
-  question="相同 JSON 里的缩进被修改了。想按发送时的协议计算签名，接收端应使用哪份数据？"
-  options={['解析后排序重新生成的正文', '解析后只保留工单编号的正文', 'HTTP 实际传来的原始字节', '按课程示例拼出的固定正文']}
+  question="有人建议：在同一个事务里写审批、发 HTTP，发送失败就 `rollback()`，这样就不需要 outbox 了。最大的问题是什么？"
+  options={['HTTP 请求会占用数据库的线程', '事务里不允许发起网络请求', '对方收到以后，本地的回滚撤不回来', '回滚以后不能再次发起同一个请求']}
   answer={3}
-  explanation="本节的签名覆盖原始字节，缩进也参与计算。解析后再序列化可能把不同的字节变成同一个对象。"
+  explanation="对方可能已经收到并写入了，只是回答超时。本地一回滚，变成工作台说批准了、企业系统说没有这回事。数据库不会拦着你在事务里发请求，但发出去的收不回来。"
 />
 
 <Quiz
   type="single"
-  question="本地审批已写入，但投递器没收到成功确认。过几秒之后再发应怎么处理？"
-  options={['换一个事件号，并沿用原时间戳', '保留事件号，跳过接收端验签', '换一个时间戳，并改成新的事件正文', '保留编号和正文，重算这次签名']}
-  answer={4}
-  explanation="重投仍代表同一个事件。新时间戳与新签名用于当前请求，接收端用已有编号和正文确认已经处理。"
-/>
-
-<Quiz
-  type="single"
-  question="第一次失败发生在第 20 秒，第二次在第 25 秒失败。第三次最早何时发送？"
-  options={['第 35 秒，从第二次失败等 10 秒', '第 30 秒，从第二次失败等 5 秒', '第 25 秒，到了第一次的重试时间', '第 40 秒，从首次失败等两轮各 10 秒']}
+  question="投递器领取时把 `next_at` 推后了 30 秒，发送途中进程被杀掉。这个事件之后会怎样？"
+  options={['30 秒后可以被任何一个投递器重新领走', '永远停在 pending，要人工把它改回来', '马上被另一个投递器领走', '状态变成 dead_letter，等人重放']}
   answer={1}
-  explanation="每次失败都从本次尝试重新起算。第一次等 5 秒，第二次等 10 秒，所以第三次最早在第 35 秒。"
+  explanation="租约自己会到期，不需要死掉的进程来归还。30 秒内别人领不到，是因为不知道它是死了还是只是慢。"
 />
 
 <Quiz
   type="single"
-  question="第三次投递仍返回 503。企业审批已提交，接下来 outbox 应怎么更新？"
-  options={['保留 pending 并等待下一轮自动发送', '记录 dead_letter，保存最后失败原因', '标记 sent，等待本地自行同步审批', '撤销审批，再删除相关投递记录']}
+  question="接收端用的框架已经把请求体解析成了对象，拿不到原始字节，于是用 `JSON.stringify(对象)` 去验签。什么时候会出问题？"
+  options={['从第一次收到请求就全部失败', '永远没有问题，数据是一样的', '只在正文里有中文的时候失败', '发送方的 JSON 写法和自己的库不同时']}
+  answer={4}
+  explanation="签名签的是字节。两边恰好用同样的写法时能通过，所以自测发现不了。换一家发送方，多一个空格或字段换了顺序就全部失败。要让框架保留原始字节。"
+/>
+
+<Quiz
+  type="single"
+  question="要把签名密钥从 k1 换成 k2，又不能丢通知。正确的顺序是什么？"
+  options={['发送方改用 k2，接收方再加上 k2，最后撤下 k1', '接收方加上 k2，发送方改用 k2，接收方撤下 k1', '接收方把 k1 换成 k2，发送方再改用 k2', '两边约好时间，同时从 k1 换成 k2']}
   answer={2}
-  explanation="三次失败后停止自动投递并保留现场，审批本身仍有效。撤销审批是另一项业务操作，与投递失败的处理分开。"
+  explanation="任何时候发送方用的那把，接收方都要认得。先换发送方或直接替换，中间都有一段对不上。两台机器不可能真的同时生效，请求还可能正在路上。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些失败应当过一会儿再试？"
+  options={['503，带着 Retry-After: 60', '401，签名不对', '连接超时', '422，缺少必填字段']}
+  answer={[1, 3]}
+  explanation="停机和超时，过一会儿可能就好了，503 那条至少等 60 秒。签名不对、缺字段，原样再发还是同样的结果，应当直接进死信让人处理。"
+/>
+
+<Quiz
+  type="single"
+  question="工作台停机一小时，积压了 5000 个事件。退避算得很好，但每次重试都没有随机的部分。恢复之后最可能看到什么？"
+  options={['每隔一段时间出现一个尖峰，工作台又被打垮', '事件按顺序平稳地送达，没有影响', '重复的事件变多，写出了重复的审批', '所有事件都已经进了死信，不会再发']}
+  answer={1}
+  explanation="同时失败的事件等一样久，就会同时回来。加上抖动把它们摊开。重复投递由接收端的事件号挡住，不会写出重复的审批。"
+/>
+
+<Quiz
+  type="single"
+  question="检查投递地址时，已经确认域名解析到公网 IP，接着用 `HttpClient` 请求原来的 URL。还有什么漏洞？"
+  options={['没有漏洞，IP 已经确认过了', '证书会对不上，请求发不出去', '请求时会再解析一次，可能得到内网 IP', '公网 IP 之后可能被别人买走']}
+  answer={3}
+  explanation="域名的主人控制着解析结果，可以第一次给公网 IP，第二次给内网 IP。要连检查过的那个 IP，或者让专门的出口代理去解析和连接。"
+/>
+
+<Quiz
+  type="single"
+  question="接收端收到一个见过的事件号，但正文和存着的不一样。应当怎么回？"
+  options={['200，事件号一样就是同一个事件', '202，用新的正文覆盖旧的结果', '500，让对方过一会儿再投一次', '409，两份内容都不改动']}
+  answer={4}
+  explanation="同一个编号对应两份内容，说明发送方出了问题，或者有人在捣乱。回 200 会把问题藏起来，回 500 会让对方反复重投。409 会直接进死信，有人去看。"
 />
 
 ## 练习
 
-修改 `Enterprise.java`、`Webhook.java` 和 `Receiver.java`。保留骨架给出的类型与公开方法签名。判题使用自己的工单号、事件号和临时数据库。
+在 `workspace/12.20` 里按「动手写」完成五个文件。判题会检查 13 条要求，用的是临时数据库和拨动的时间，不会联网。
 
-- 提交审批时同时保存业务结果和待投递事件
-- outbox 写入失败时回滚同一次审批
-- 独立投递器只发送到期事件并在收到 2xx 后记为已发送
-- 用共享密钥为时间戳和原始请求体生成 HMAC 签名
-- 验签拒绝篡改、错误密钥和过期请求
-- 有效事件原样重投只写一次，同号异文返回冲突
-- 前两次失败按 5 秒和 10 秒退避，重试沿用原事件
-- 第三次失败进入死信并停止自动投递
+第 1 步，保存和投递：
 
-<Command step={1} title="开始练习" command="node packages/lesson-cli/bin/lesson.mjs start 12.20" />
-<Command step={2} title="判题" command="node packages/lesson-cli/bin/lesson.mjs test 12.20" />
-<Command step={3} title="看自己的效果" command="node packages/lesson-cli/bin/lesson.mjs demo 12.20 --mine" />
+- 审批结果和待投递事件一起保存，重新打开数据库还在
+- 审批和事件有一个写不进去，另一个也不留下
+- 事件到了时间才发送，得到 2xx 就记为已发送
+- 两个投递器不会同时发一个事件，一个中途退出后另一个能接着发
+
+第 2 步，签名：
+
+- 用指定的密钥给时间戳和原始正文签名
+- 按收到的原始字节验签，拒绝篡改、错误密钥和过期的请求
+- 换密钥期间新旧两把都能用，撤下后旧的被拒绝
+
+第 3 步，接收：
+
+- 本地写入失败时不留去重记录，再投一次能成功
+- 原样重投只写一次，同一个事件号换了正文报告冲突
+
+第 4 步，失败和地址：
+
+- 临时失败先等 5～10 秒，再等 10～20 秒，重试沿用原来的事件
+- 对方用 Retry-After 要求等更久时，至少等那么久
+- 再发也不会成功的错误直接进死信，临时失败第三次也进死信
+- 投递地址只接受 https，而且每个 IP 都在公网
+
+<Command step={1} title="开始练习" command="pnpm lesson start 12.20" />
+
+<Command step={2} title="判题" command="pnpm lesson test 12.20" />
+
+<Command step={3} title="看自己代码的效果" command="pnpm lesson demo 12.20 --mine" />
+
+<Note>代码编译不过时，判题开头会写明是编译没通过、在哪个文件第几行，要求一条都不会检查，先修好它。去掉 `--mine` 看到的是参考答案的效果。</Note>
+
+做完后还有两个选做题，不判题：
+
+1. 一个事件的正文会让发送程序直接崩溃，每次领走都死在半路上。现在的写法里它会被领多少次？改 `claim`，让它也有机会进死信。
+2. 把 `Retry-After` 的另一种写法也支持上：它可以是一个日期，像 `Wed, 21 Oct 2026 07:28:00 GMT`。解析应该放在 `RetryPolicy` 还是 `Demo` 的 `post` 里？
 
 ## 小结
 
-企业审批和待发事件一起提交，本地业务结果和接收记录一起提交。两笔事务之间由签名的 Webhook 连接。同一个事件可以投递多次，接收端只写入一次。多次投递失败时，outbox 保存重试进度和最后错误，第三次失败后进入死信。
+- 审批和待投递事件用同一个连接、同一个事务写入。HTTP 退不回来，留到提交之后再发。
+- 领取用一条 `UPDATE` 又挑又占，占住的是一段会到期的租约。写结果时核对次数，迟到的不算数。
+- 签名签的是时间戳和原始字节。换密钥时接收方先加、发送方再换、接收方最后撤。
+- 投递是至少一次，接收端用事件号去重，事件号和业务结果在同一个事务里。
+- 过一会儿可能好的才重试，等的时间加上抖动。再发也不会好的直接进死信。
+- 用户填的地址要检查解析出来的每个 IP，不跟重定向，连的就是检查过的那个。
 
 ## 延伸阅读
 
 <ReadingList links={[
   { title: 'Java JDBC：Connection 的提交和回滚', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.sql/java/sql/Connection.html' },
-  { title: 'Java：Mac 与 HmacSHA256', href: 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/javax/crypto/Mac.html' },
-  { title: 'SQLite：UPSERT 与 ON CONFLICT', href: 'https://sqlite.org/lang_upsert.html' },
+  { title: 'SQLite：RETURNING 子句', href: 'https://sqlite.org/lang_returning.html' },
   { title: 'Transactional outbox 模式', href: 'https://microservices.io/patterns/data/transactional-outbox.html' },
+  { title: 'RFC 9110：Retry-After 响应头', href: 'https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3' },
+  { title: 'OWASP：防御服务端请求伪造', href: 'https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html' },
+  { title: 'IANA：IPv4 特殊用途网段登记表', href: 'https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml' },
+  { title: 'IANA：IPv6 特殊用途网段登记表', href: 'https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml' },
 ]} />

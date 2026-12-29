@@ -1,59 +1,288 @@
 {
   "cases": [
     {
-      "mistake": "给另一个租户选中了同名连接器的应用配置",
+      "mistake": "密钥明明没错，授权服务器却说 invalid_client",
       "edits": [
         {
-          "file": "src/main/java/com/mll/lesson/App.java",
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "        String pair = encode(registration.clientId()) + \":\" + encode(registration.clientSecret());",
+          "replace": "        String pair = registration.clientId() + \":\" + registration.clientSecret();"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "pair.getBytes(StandardCharsets.US_ASCII)",
+          "replace": "pair.getBytes(StandardCharsets.UTF_8)"
+        }
+      ],
+      "fails": ["用应用凭据和 client_credentials 向授权服务器换到令牌"]
+    },
+    {
+      "mistake": "每隔几分钟，企业系统就记下一次 401",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "                && clock.instant().isBefore(token.expiresAt().minus(EARLY));",
+          "replace": "                && clock.instant().isBefore(token.expiresAt());"
+        }
+      ],
+      "fails": ["剩余时间不到 30 秒就提前换一张"]
+    },
+    {
+      "mistake": "一家公司的授权服务慢了，所有公司都推不动",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "    private AccessToken current(",
+          "replace": "    private synchronized AccessToken current("
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "    SyncResult link(",
+          "replace": "    synchronized SyncResult link("
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "    Optional<Mapping> find(",
+          "replace": "    synchronized Optional<Mapping> find("
+        }
+      ],
+      "fails": [
+        "一个租户换令牌很慢时，别的租户照常拿到令牌",
+        "一个租户的推送卡住时，别的租户照常推送和查询"
+      ]
+    },
+    {
+      "mistake": "重试成功了，企业系统里却有两张工单",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "key.operationId()",
+          "replace": "java.util.UUID.randomUUID().toString()"
+        }
+      ],
+      "fails": ["企业系统出错时不留映射，再推一次沿用操作编号"]
+    },
+    {
+      "mistake": "同事没有权限，工单照样推送出去了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
           "find": [
-            "    Registration registration = registrations.get(",
-            "        new ConnectorKey(scope.tenantId(), command.connectorId()));"
-          ],
-          "replace": [
-            "    Registration registration = registrations.entrySet().stream()",
-            "        .filter(entry -> entry.getKey().connectorId().equals(command.connectorId()))",
-            "        .map(Map.Entry::getValue).findFirst().orElse(null);"
-          ]
-        }
-      ],
-      "fails": ["已获授权但当前租户没配置连接器时停止推送"]
-    },
-    {
-      "mistake": "重发同一张工单又取一次令牌",
-      "edits": [
-        {
-          "file": "src/main/java/com/mll/lesson/App.java",
-          "find": "    Mapping existing = mappings.get(command.key(scope));",
-          "replace": "    tokenProvider.issue(registration, command.kind().writeScope());\n    Mapping existing = mappings.get(command.key(scope));"
-        }
-      ],
-      "fails": ["同键同内容重复推送只调用一次企业系统"]
-    },
-    {
-      "mistake": "改了说明，接口却返回原工单和成功",
-      "edits": [
-        {
-          "file": "src/main/java/com/mll/lesson/App.java",
-          "find": "if (existing.content().equals(command.content())) {",
-          "replace": "if (existing.content().title().equals(command.content().title())) {"
-        }
-      ],
-      "fails": ["同键改动内容时返回冲突并保留原映射"]
-    },
-    {
-      "shortcut": "去掉授权检查，谁来推送都放行",
-      "edits": [
-        {
-          "file": "src/main/java/com/mll/lesson/App.java",
-          "find": [
-            "    if (!grants.contains(new Grant(scope, command.connectorId(), command.kind()))) {",
-            "      return new SyncResult(Status.DENIED, null);",
-            "    }"
+            "        if (!allowed(scope, command.connectorId(), command.kind())) {",
+            "            return new SyncResult(Status.DENIED, null);",
+            "        }",
+            ""
           ],
           "replace": ""
         }
       ],
-      "fails": ["用户没有该连接器的操作权限时不取令牌也不调企业系统"]
+      "fails": ["没有操作权限或租户没装连接器时，企业系统收不到请求"]
+    },
+    {
+      "mistake": "查联系人的编号，得到的是工单的编号",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "        MappingKey key = command.key(scope);",
+          "replace": "        MappingKey key = new MappingKey(scope, command.connectorId(), ResourceKind.ISSUE, command.localId());"
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "mappings.get(key));",
+          "replace": "mappings.get(new MappingKey(key.scope(), key.connectorId(), ResourceKind.ISSUE, key.localId())));"
+        }
+      ],
+      "fails": ["映射按完整的键保存，别的归属查不到"]
+    },
+    {
+      "shortcut": "不缓存，每次都换一张新令牌",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": ["            cache.put(key, fresh);", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "没到期的令牌重复使用，不同凭据和权限各用各的",
+        "几个线程同时要同一张令牌，只请求授权服务器一次"
+      ]
+    },
+    {
+      "shortcut": "缓存了令牌，但换令牌时不加锁",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "        lock.lockInterruptibly();",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "            lock.unlock();",
+          "replace": ""
+        }
+      ],
+      "fails": ["几个线程同时要同一张令牌，只请求授权服务器一次"]
+    },
+    {
+      "shortcut": "推送时不加锁，先查映射再建单",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "        lock.lockInterruptibly();",
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "            lock.unlock();",
+          "replace": ""
+        }
+      ],
+      "fails": ["同一份内容不管推几次都只建一条，改了内容报告冲突"]
+    },
+    {
+      "shortcut": "不管什么失败都换一张令牌再发一次",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/EnterpriseClient.java",
+          "find": [
+            "        return response.statusCode() == 401",
+            "                && response.headers().firstValue(\"WWW-Authenticate\")",
+            "                        .filter(value -> value.contains(\"error=\\\"invalid_token\\\"\")).isPresent();"
+          ],
+          "replace": "        return response.statusCode() >= 400;"
+        }
+      ],
+      "fails": ["权限不足或服务出错时报告失败，不换令牌也不重发"]
+    },
+    {
+      "shortcut": "只要还是 401 就一直换令牌重发",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/EnterpriseClient.java",
+          "find": "        if (tokenRejected(response)) {",
+          "replace": "        for (int i = 0; i < 5 && tokenRejected(response); i++) {"
+        }
+      ],
+      "fails": ["令牌失效时换一张，沿用操作编号只重发一次"]
+    },
+    {
+      "shortcut": "把授权服务器的回答原样写进异常",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "\"授权服务器的回答不能用：缺字段，或者没给需要的权限\"",
+          "replace": "\"授权服务器的回答不能用：\" + answer"
+        }
+      ],
+      "fails": ["授权服务器拒绝或回答不完整时报告失败，说明里没有密钥和令牌"]
+    },
+    {
+      "shortcut": "找不到自己的配置时，借用别的租户同名连接器的配置",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": ["        if (registration == null) {", ""],
+          "replace": [
+            "        if (registration == null) {",
+            "            registration = registrations.entrySet().stream()",
+            "                    .filter(entry -> entry.getKey().connectorId().equals(command.connectorId()))",
+            "                    .map(Map.Entry::getValue).findFirst().orElse(null);",
+            "        }",
+            "        if (registration == null) {",
+            ""
+          ]
+        }
+      ],
+      "fails": ["没有操作权限或租户没装连接器时，企业系统收不到请求"]
+    },
+    {
+      "shortcut": "重复推送时只比较标题，说明改了也当成重放",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "existing.content().equals(command.content())",
+          "replace": "existing.content().title().equals(command.content().title())"
+        }
+      ],
+      "fails": ["同一份内容不管推几次都只建一条，改了内容报告冲突"]
+    },
+    {
+      "shortcut": "查询时只看键，不核对归属",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/ConnectorService.java",
+          "find": "!scope.equals(key.scope()) || ",
+          "replace": ""
+        }
+      ],
+      "fails": ["映射按完整的键保存，别的归属查不到"]
+    },
+    {
+      "shortcut": "replace 把缓存清空，再换一张",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "        return current(registration, scope, rejected);",
+          "replace": [
+            "        cache.remove(new CacheKey(registration, scope));",
+            "        return current(registration, scope, null);"
+          ]
+        }
+      ],
+      "fails": ["几个线程同时要同一张令牌，只请求授权服务器一次"]
+    },
+    {
+      "shortcut": "看到 401 就换令牌，不看响应头里的原因",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/EnterpriseClient.java",
+          "find": [
+            "        return response.statusCode() == 401",
+            "                && response.headers().firstValue(\"WWW-Authenticate\")",
+            "                        .filter(value -> value.contains(\"error=\\\"invalid_token\\\"\")).isPresent();"
+          ],
+          "replace": "        return response.statusCode() == 401;"
+        }
+      ],
+      "fails": ["权限不足或服务出错时报告失败，不换令牌也不重发"]
+    },
+    {
+      "shortcut": "scope 当成一整段文字，用 contains 找",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "!Arrays.asList(granted.split(\" \")).contains(scope)",
+          "replace": "!granted.contains(scope)"
+        }
+      ],
+      "fails": ["授权服务器拒绝或回答不完整时报告失败，说明里没有密钥和令牌"]
+    },
+    {
+      "shortcut": "从收到回答的时刻起算有效期",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "        return read(response.body(), scope, requestedAt);",
+          "replace": "        return read(response.body(), scope, clock.instant());"
+        }
+      ],
+      "fails": ["用应用凭据和 client_credentials 向授权服务器换到令牌"]
+    },
+    {
+      "shortcut": "读 JSON 失败时把原来的异常挂在 cause 上",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/lesson/TokenClient.java",
+          "find": "            throw new EnterpriseException(502, \"授权服务器的回答不是 JSON\");",
+          "replace": [
+            "            var failure = new EnterpriseException(502, \"授权服务器的回答不是 JSON\");",
+            "            failure.initCause(malformed);",
+            "            throw failure;"
+          ]
+        }
+      ],
+      "fails": ["授权服务器拒绝或回答不完整时报告失败，说明里没有密钥和令牌"]
     }
   ]
 }

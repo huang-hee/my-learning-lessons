@@ -1,0 +1,295 @@
+{
+  "cases": [
+    {
+      "mistake": "审批已经批准，却再也找不到对应的事件",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": ["            db.setAutoCommit(false);", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": ["                db.commit();", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": ["                Sqlite.rollback(db, error);", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["审批和事件有一个写不进去，另一个也不留下"]
+    },
+    {
+      "mistake": "同一条通知，工作台一次收到两份",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": "UPDATE outbox SET attempts = attempts + 1, next_at = ?",
+          "replace": "UPDATE outbox SET attempts = attempts + 1, next_at = min(next_at, ?)"
+        }
+      ],
+      "fails": ["两个投递器不会同时发一个事件，一个中途退出后另一个能接着发"]
+    },
+    {
+      "mistake": "自己发的都能通过，换一家发送方就全被拒绝",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Receiver.java",
+          "find": [
+            "        if (!webhook.verify(keyId, timestamp, signature, body, now)) return 401;",
+            ""
+          ],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/outbox/Receiver.java",
+          "find": "return event == null ? 400 : applyOnce(event, body);",
+          "replace": "return !webhook.verify(keyId, timestamp, signature, event.toBody(), now) ? 401 : applyOnce(event, body);"
+        }
+      ],
+      "fails": ["原样重投只写一次，同一个事件号换了正文报告冲突"]
+    },
+    {
+      "mistake": "本地数据库出过一次错，那个事件就再也写不进来了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Receiver.java",
+          "find": ["                int status;", ""],
+          "replace": ["                db.commit();", "                int status;", ""]
+        }
+      ],
+      "fails": ["本地写入失败时不留去重记录，再投一次能成功"]
+    },
+    {
+      "mistake": "换了签名密钥，后面的通知全进了死信",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Webhook.java",
+          "find": [
+            "        SecretKeySpec key = keys.get(keyId);",
+            "        if (key == null || !timestamp"
+          ],
+          "replace": [
+            "        SecretKeySpec key = keys.values().stream()",
+            "                .min(java.util.Comparator.comparing(each -> HexFormat.of().formatHex(each.getEncoded()))).orElse(null);",
+            "        if (key == null || !timestamp"
+          ]
+        }
+      ],
+      "fails": ["换密钥期间新旧两把都能用，撤下后旧的被拒绝"]
+    },
+    {
+      "mistake": "对方已经说参数不对，还在一遍遍重发",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/RetryPolicy.java",
+          "find": "status == 408 || status == 429 || status >= 500",
+          "replace": "true"
+        }
+      ],
+      "fails": ["再发也不会成功的错误直接进死信，临时失败第三次也进死信"]
+    },
+    {
+      "shortcut": "不开事务，先写 outbox 再写审批",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": ["            db.setAutoCommit(false);", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": ["                db.commit();", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": ["                Sqlite.rollback(db, error);", ""],
+          "replace": ""
+        },
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": [
+            "                Sqlite.write(db, \"INSERT INTO approvals (external_id, ticket_id, decision) VALUES (?, ?, ?)\",",
+            "                        event.externalId(), event.ticketId(), event.decision());",
+            "                Sqlite.write(db, \"INSERT INTO outbox (event_id, body, next_at) VALUES (?, ?, ?)\",",
+            "                        event.eventId(), body, now);",
+            ""
+          ],
+          "replace": [
+            "                Sqlite.write(db, \"INSERT INTO outbox (event_id, body, next_at) VALUES (?, ?, ?)\",",
+            "                        event.eventId(), body, now);",
+            "                Sqlite.write(db, \"INSERT INTO approvals (external_id, ticket_id, decision) VALUES (?, ?, ?)\",",
+            "                        event.externalId(), event.ticketId(), event.decision());",
+            ""
+          ]
+        }
+      ],
+      "fails": ["审批和事件有一个写不进去，另一个也不留下"]
+    },
+    {
+      "shortcut": "租约过期以后，迟到的结果照样写回去",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": "WHERE event_id = ? AND status = 'pending' AND attempts = ?",
+          "replace": "WHERE event_id = ? AND ? > 0"
+        }
+      ],
+      "fails": ["两个投递器不会同时发一个事件，一个中途退出后另一个能接着发"]
+    },
+    {
+      "shortcut": "挑一条和标记分成两步，中间不加保护",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Enterprise.java",
+          "find": [
+            "        try (var db = store.open(); var update = db.prepareStatement(\"\"\"",
+            "                UPDATE outbox SET attempts = attempts + 1, next_at = ?",
+            "                WHERE event_id = (",
+            "                    SELECT event_id FROM outbox",
+            "                    WHERE status = 'pending' AND next_at <= ?",
+            "                    ORDER BY next_at, event_id LIMIT 1",
+            "                )",
+            "                RETURNING event_id, body, attempts",
+            "                \"\"\")) {",
+            "            update.setLong(1, now + LEASE_SECONDS);",
+            "            update.setLong(2, now);",
+            ""
+          ],
+          "replace": [
+            "        String id = null;",
+            "        try (var db = store.open(); var query = db.prepareStatement(\"SELECT event_id FROM outbox\"",
+            "                + \" WHERE status = 'pending' AND next_at <= ? ORDER BY next_at, event_id LIMIT 1\")) {",
+            "            query.setLong(1, now);",
+            "            try (var row = query.executeQuery()) {",
+            "                if (row.next()) id = row.getString(1);",
+            "            }",
+            "        }",
+            "        try (var db = store.open(); var update = db.prepareStatement(\"\"\"",
+            "                UPDATE outbox SET attempts = attempts + 1, next_at = ? WHERE event_id = ?",
+            "                RETURNING event_id, body, attempts",
+            "                \"\"\")) {",
+            "            update.setLong(1, now + LEASE_SECONDS);",
+            "            update.setString(2, id);",
+            ""
+          ]
+        }
+      ],
+      "fails": ["两个投递器不会同时发一个事件，一个中途退出后另一个能接着发"]
+    },
+    {
+      "shortcut": "签名只算正文，不算时间戳",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Webhook.java",
+          "find": [
+            "            mac.update((timestamp + \".\").getBytes(StandardCharsets.UTF_8));",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "用指定的密钥给时间戳和原始正文签名",
+        "按收到的原始字节验签，拒绝篡改、错误密钥和过期的请求"
+      ]
+    },
+    {
+      "shortcut": "验签时不看时间",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Webhook.java",
+          "find": [
+            "        if (Math.abs(now - Long.parseLong(timestamp)) > WINDOW_SECONDS) return false;",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["按收到的原始字节验签，拒绝篡改、错误密钥和过期的请求"]
+    },
+    {
+      "shortcut": "事件号见过就回 200，不比较正文",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Receiver.java",
+          "find": "sameBody(db, event.eventId(), body) ? 200 : 409",
+          "replace": "200"
+        }
+      ],
+      "fails": ["原样重投只写一次，同一个事件号换了正文报告冲突"]
+    },
+    {
+      "shortcut": "每次都等固定的秒数，没有随机的部分",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/RetryPolicy.java",
+          "find": "base + (long) (random.getAsDouble() * base)",
+          "replace": "base"
+        }
+      ],
+      "fails": ["临时失败先等 5～10 秒，再等 10～20 秒，重试沿用原来的事件"]
+    },
+    {
+      "shortcut": "不看对方给的 Retry-After",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/RetryPolicy.java",
+          "find": "reply.retryAfter() != null",
+          "replace": "false"
+        }
+      ],
+      "fails": ["对方用 Retry-After 要求等更久时，至少等那么久"]
+    },
+    {
+      "shortcut": "只拦 127.0.0.1 这类回环地址",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/TargetPolicy.java",
+          "find": "if (!isPublic(address))",
+          "replace": "if (address.isLoopbackAddress())"
+        }
+      ],
+      "fails": ["投递地址只接受 https，而且每个 IP 都在公网"]
+    },
+    {
+      "shortcut": "域名有几个 IP 时只检查第一个",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/TargetPolicy.java",
+          "find": "for (InetAddress address : addresses) {",
+          "replace": "for (InetAddress address : addresses.subList(0, 1)) {"
+        }
+      ],
+      "fails": ["投递地址只接受 https，而且每个 IP 都在公网"]
+    },
+    {
+      "shortcut": "签名之前把正文转成字符串",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/Webhook.java",
+          "find": "mac.doFinal(body)",
+          "replace": "mac.doFinal(new String(body, StandardCharsets.UTF_8).getBytes(StandardCharsets.UTF_8))"
+        }
+      ],
+      "fails": [
+        "用指定的密钥给时间戳和原始正文签名",
+        "按收到的原始字节验签，拒绝篡改、错误密钥和过期的请求"
+      ]
+    },
+    {
+      "shortcut": "把 302 当成临时失败，过一会儿再发",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/outbox/RetryPolicy.java",
+          "find": "status == 408 ||",
+          "replace": "status == 408 || status == 302 ||"
+        }
+      ],
+      "fails": ["再发也不会成功的错误直接进死信，临时失败第三次也进死信"]
+    }
+  ]
+}

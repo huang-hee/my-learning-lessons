@@ -1,8 +1,11 @@
-"""审批结果与人工重放。将 diagram-kit 的 scripts 目录加入 PYTHONPATH 后运行。"""
+"""配图：审批结果与人工重放。运行前把环境变量 DIAGRAM_KIT_SCRIPTS 设为 drawio_kit.py 所在目录。"""
 
+import os
+import sys
 from pathlib import Path
 
-from drawio_kit import TOKENS, Diagram
+sys.path.insert(0, os.environ["DIAGRAM_KIT_SCRIPTS"])
+from drawio_kit import TOKENS, Diagram  # noqa: E402
 
 TOKENS.update(title_size=32, subtitle_size=22, node_size=27, sub_size=23, edge_label_size=22)
 name = Path(__file__).with_suffix("")
@@ -13,23 +16,23 @@ diagram = Diagram(
 )
 
 decision = diagram.box(
-    40, 120, 440, 108, "企业侧已批准", "APPROVED → approved\n同步状态 pending", role="lav",
+    40, 120, 440, 108, "企业侧已批准", "APPROVED → approved\n工作台：待同步", role="lav",
 )
 dead_letter = diagram.box(
-    40, 260, 440, 106, "delivery-1 进入死信", "尝试 1、2、3 均失败\n保留三条失败回执", role="bad",
+    40, 260, 440, 106, "第 1 轮进入死信", "第 1、2、3 次都失败\n三条失败记录都留着", role="bad",
 )
 
 diagram.group(40, 410, 440, 318, "操作员发起人工重放", label_size=24)
 replay = diagram.box(
-    60, 464, 400, 86, "开启 delivery-2", "沿用 eventId · 从第 1 次尝试开始", role="apricot",
+    60, 464, 400, 86, "开启第 2 轮", "沿用 eventId · 从第 1 次开始", role="apricot",
 )
 audit = diagram.box(
-    60, 592, 400, 114, "追加审计记录", "操作者、requestId、traceId\n旧投递编号 → 新投递编号", role="soft",
+    60, 592, 400, 114, "同一个事务里写审计", "操作者、requestId\n第 1 轮 → 第 2 轮", role="soft",
 )
 
 synced = diagram.box(
     40, 770, 440, 130, "工作台已同步",
-    "同步状态 synced\n重复收到同一 eventId 只应用一次", role="ok",
+    "工作台：已批准\n重复收到同一 eventId 只应用一次", role="ok",
 )
 
 diagram.edge(decision, dead_letter, src="B", dst="T")

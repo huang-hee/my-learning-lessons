@@ -1,166 +1,116 @@
 package com.mll.lesson;
 
-import java.util.HashMap;
+import java.io.IOException;
+import java.net.http.HttpClient;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 
+/** 示例程序：和本机的模拟企业走一遍。已经写好。 */
 public final class App {
-  public static void main(String[] args) {
-    Scope owner = new Scope("travel", "lin", "shanghai");
-    Scope guest = new Scope("travel", "wang", "shanghai");
-    int[] calls = {0};
-    ConnectorService service = new ConnectorService(
-        Set.of(new Grant(owner, "incidents", ResourceKind.ISSUE),
-            new Grant(owner, "incidents", ResourceKind.CRM_CONTACT)),
-        Map.of(new ConnectorKey("travel", "incidents"),
-            new Registration("travel-issues", "ref/travel/incidents")),
-        (registration, scope) -> new AccessToken("classroom-token"),
-        (token, kind, content) ->
-            (kind == ResourceKind.ISSUE ? "INC-" : "CRM-") + (123 + calls[0]++));
-    Command command = new Command("incidents", ResourceKind.ISSUE, "WO-1001",
-        new Content("上海住宿超标复核", "每晚 680 元，超过上限 30 元，请补充说明。"));
+    private static final Scope OWNER = new Scope("travel", "lin", "shanghai");
+    private static final Scope COLLEAGUE = new Scope("travel", "wang", "shanghai");
+    private static final Registration TRAVEL = new Registration("travel-app", "travel-demo-secret");
+    private static final Command ISSUE = new Command("incidents", ResourceKind.ISSUE, "WO-1001",
+            new Content("上海住宿超标复核", "每晚 680 元，超过上限 30 元，请补充说明。"));
+    private static final Command CONTACT = new Command("incidents", ResourceKind.CRM_CONTACT, "CONTACT-7",
+            new Content("运营部差旅联系人", "待复核"));
 
-    System.out.println("第 1 幕　同事尝试推送工单");
-    System.out.printf("结果=%s，企业调用=%d%n", service.link(guest, command).status(), calls[0]);
+    /** 可以拨动的时钟，用来看令牌到期，不必真的等。 */
+    private static final class DemoClock extends Clock {
+        private Instant now = Instant.parse("2026-01-01T00:00:00Z");
 
-    System.out.println("第 2 幕　推送后从映射查企业编号");
-    SyncResult first = service.link(owner, command);
-    String externalId = service.find(owner, command.key(owner))
-        .map(Mapping::externalId).orElse("暂无映射");
-    System.out.printf("%s → %s，结果=%s%n", command.localId(), externalId, first.status());
-    System.out.printf("同事可见=%s%n", service.find(guest, command.key(guest)).isPresent());
+        void advance(Duration by) {
+            now = now.plus(by);
+        }
 
-    System.out.println("第 3 幕　同键重发与改动内容");
-    SyncResult replay = service.link(owner, command);
-    Command changed = new Command(command.connectorId(), command.kind(), command.localId(),
-        new Content(command.content().title(), "改成了另一份说明。"));
-    SyncResult conflict = service.link(owner, changed);
-    System.out.printf("原请求=%s，改内容=%s，企业调用总数=%d%n",
-        replay.status(), conflict.status(), calls[0]);
+        @Override
+        public Instant instant() {
+            return now;
+        }
 
-    System.out.println("第 4 幕　同一连接器推送 CRM 联系人");
-    Command contact = new Command("incidents", ResourceKind.CRM_CONTACT, "CONTACT-7",
-        new Content("运营部差旅联系人", "待复核"));
-    service.link(owner, contact);
-    String remoteContact = service.find(owner, contact.key(owner))
-        .map(Mapping::externalId).orElse("暂无映射");
-    System.out.printf("%s → %s%n", contact.localId(), remoteContact);
-  }
-}
+        @Override
+        public ZoneOffset getZone() {
+            return ZoneOffset.UTC;
+        }
 
-// #region 归属与资源键
-record Scope(String tenantId, String subjectId, String workspaceId) {}
-
-record ConnectorKey(String tenantId, String connectorId) {}
-
-record Grant(Scope scope, String connectorId, ResourceKind kind) {}
-
-record MappingKey(Scope scope, String connectorId, ResourceKind kind, String localId) {}
-
-record Content(String title, String description) {}
-
-record Command(String connectorId, ResourceKind kind, String localId, Content content) {
-  MappingKey key(Scope scope) {
-    return new MappingKey(scope, connectorId, kind, localId);
-  }
-}
-// #endregion 归属与资源键
-
-enum ResourceKind {
-  ISSUE("issues:write"),
-  CRM_CONTACT("contacts:write");
-
-  private final String writeScope;
-
-  ResourceKind(String writeScope) {
-    this.writeScope = writeScope;
-  }
-
-  String writeScope() {
-    return writeScope;
-  }
-}
-
-// #region 应用凭据接口
-record Registration(String clientId, String credentialRef) {}
-
-record AccessToken(String value) {
-  @Override
-  public String toString() {
-    return "AccessToken[已隐藏]";
-  }
-}
-
-interface TokenProvider {
-  AccessToken issue(Registration registration, String scope);
-}
-
-interface EnterpriseGateway {
-  String create(AccessToken token, ResourceKind kind, Content content);
-}
-// #endregion 应用凭据接口
-
-record Mapping(MappingKey key, String externalId, Content content) {}
-
-enum Status {
-  NOT_IMPLEMENTED, DENIED, NOT_CONFIGURED, CREATED, REPLAYED, CONFLICT
-}
-
-record SyncResult(Status status, Mapping mapping) {}
-
-final class ConnectorService {
-  private final Set<Grant> grants;
-  private final Map<ConnectorKey, Registration> registrations;
-  private final TokenProvider tokenProvider;
-  private final EnterpriseGateway gateway;
-  private final Map<MappingKey, Mapping> mappings = new HashMap<>();
-
-  ConnectorService(Set<Grant> grants, Map<ConnectorKey, Registration> registrations,
-      TokenProvider tokenProvider, EnterpriseGateway gateway) {
-    this.grants = Set.copyOf(grants);
-    this.registrations = Map.copyOf(registrations);
-    this.tokenProvider = tokenProvider;
-    this.gateway = gateway;
-  }
-
-  // #region 推送资源
-  synchronized SyncResult link(Scope scope, Command command) {
-    if (!grants.contains(new Grant(scope, command.connectorId(), command.kind()))) {
-      return new SyncResult(Status.DENIED, null);
+        @Override
+        public Clock withZone(java.time.ZoneId zone) {
+            return this;
+        }
     }
 
-    Registration registration = registrations.get(
-        new ConnectorKey(scope.tenantId(), command.connectorId()));
-    if (registration == null) {
-      return new SyncResult(Status.NOT_CONFIGURED, null);
+    private interface Act {
+        void play() throws IOException, InterruptedException;
     }
 
-    Mapping existing = mappings.get(command.key(scope));
-    if (existing != null) {
-      if (existing.content().equals(command.content())) {
-        return new SyncResult(Status.REPLAYED, existing);
-      }
-      return new SyncResult(Status.CONFLICT, null);
+    public static void main(String[] args) throws Exception {
+        try (var enterprise = new SimulatedEnterprise(Map.of(TRAVEL.clientId(), TRAVEL.clientSecret()));
+                var http = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY).build()) {
+            var clock = new DemoClock();
+            var tokens = new TokenClient(enterprise.baseUrl().resolve("/oauth/token"), http, clock);
+            var client = new EnterpriseClient(enterprise.baseUrl(), http, tokens);
+            var service = new ConnectorService(
+                    Set.of(new Grant(OWNER, "incidents", ResourceKind.ISSUE),
+                            new Grant(OWNER, "incidents", ResourceKind.CRM_CONTACT)),
+                    Map.of(new ConnectorKey("travel", "incidents"), TRAVEL), client);
+
+            act("第 1 幕　用应用凭据换一张令牌", enterprise, () -> {
+                AccessToken token = tokens.exchange(TRAVEL, "issues:write");
+                System.out.println("  换到了 " + token);
+            });
+            act("第 2 幕　取三次令牌，再把时钟拨到到期前 20 秒取一次", enterprise, () -> {
+                for (int i = 0; i < 3; i++) tokens.tokenFor(TRAVEL, "issues:write");
+                clock.advance(Duration.ofSeconds(280));
+                tokens.tokenFor(TRAVEL, "issues:write");
+            });
+            act("第 3 幕　企业撤销了令牌，再推送一个 CRM 联系人", enterprise, () -> {
+                tokens.tokenFor(TRAVEL, "contacts:write");
+                enterprise.revokeLatestToken();
+                String id = client.create(TRAVEL, CONTACT.kind(), CONTACT.key(OWNER).operationId(), CONTACT.content());
+                System.out.println("  " + CONTACT.localId() + " → " + id);
+            });
+            act("第 4 幕　同事推送，再由小林推送两次、改了说明再推一次", enterprise, () -> {
+                System.out.println("  同事：" + service.link(COLLEAGUE, ISSUE).status());
+                SyncResult first = service.link(OWNER, ISSUE);
+                System.out.println("  小林：" + first.status() + "，" + ISSUE.localId() + " → " + first.mapping().externalId());
+                System.out.println("  再推一次：" + service.link(OWNER, ISSUE).status());
+                var changed = new Command(ISSUE.connectorId(), ISSUE.kind(), ISSUE.localId(),
+                        new Content(ISSUE.content().title(), "改成了另一份说明。"));
+                System.out.println("  改了说明：" + service.link(OWNER, changed).status());
+                System.out.println("  同事查得到吗：" + service.find(COLLEAGUE, ISSUE.key(OWNER)).isPresent());
+            });
+            act("第 5 幕　企业系统停机时推送，恢复后再推一次", enterprise, () -> {
+                enterprise.failNext(1);
+                try {
+                    service.link(OWNER, CONTACT);
+                } catch (EnterpriseException failure) {
+                    System.out.println("  " + failure.getMessage() + "，留下映射了吗："
+                            + service.find(OWNER, CONTACT.key(OWNER)).isPresent());
+                }
+                SyncResult retried = service.link(OWNER, CONTACT);
+                System.out.println("  再推一次：" + retried.status() + "，" + CONTACT.localId() + " → "
+                        + retried.mapping().externalId());
+            });
+            System.out.println("企业系统里一共 " + enterprise.createdCount() + " 条");
+        }
     }
 
-    AccessToken token = tokenProvider.issue(registration, command.kind().writeScope());
-    String externalId = gateway.create(token, command.kind(), command.content());
-    Mapping mapping = new Mapping(command.key(scope), externalId, command.content());
-    // #region 保存映射
-    mappings.put(mapping.key(), mapping);
-    // #endregion 保存映射
-    return new SyncResult(Status.CREATED, mapping);
-  }
-  // #endregion 推送资源
-
-  // #region 查询映射
-  synchronized Optional<Mapping> find(Scope scope, MappingKey key) {
-    if (!scope.equals(key.scope())
-        || !grants.contains(new Grant(scope, key.connectorId(), key.kind()))) {
-      return Optional.empty();
+    /** 演一幕，最后列出企业系统这期间收到了什么。 */
+    private static void act(String title, SimulatedEnterprise enterprise, Act act)
+            throws IOException, InterruptedException {
+        System.out.println(title);
+        int before = enterprise.requests().size();
+        try {
+            act.play();
+        } catch (UnsupportedOperationException missing) {
+            System.out.println("  （" + missing.getMessage() + "）");
+        }
+        List<String> all = enterprise.requests();
+        all.subList(before, all.size()).forEach(request -> System.out.println("  企业收到：" + request));
     }
-    return Optional.ofNullable(mappings.get(key));
-  }
-  // #endregion 查询映射
 }

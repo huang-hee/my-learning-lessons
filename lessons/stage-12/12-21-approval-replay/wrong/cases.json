@@ -1,0 +1,313 @@
+{
+  "cases": [
+    {
+      "mistake": "企业撤回了申请，工作台显示成已驳回",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": "default -> throw new Problem(422, \"不认识的审批状态：\" + enterpriseDecision);",
+          "replace": "default -> \"rejected\";"
+        }
+      ],
+      "fails": ["企业的审批状态换成工作台的词，不认识的状态拒绝登记"]
+    },
+    {
+      "mistake": "重放成功以后，前三次失败的原因查不到了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": [
+            "INSERT INTO rounds (owner, event_id, round, next_at, request_id)",
+            "                        SELECT owner, event_id, round + 1, ?, ? FROM rounds",
+            "                        WHERE owner = ? AND event_id = ? AND round = ? AND status = 'dead_letter'",
+            "                        ON CONFLICT DO NOTHING",
+            ""
+          ],
+          "replace": [
+            "UPDATE rounds SET status = 'pending', attempts = 0, next_at = ?, request_id = ?",
+            "                        WHERE owner = ? AND event_id = ? AND round = ? AND status = 'dead_letter'",
+            ""
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": "                Sqlite.write(db, \"INSERT INTO replay_audit",
+          "replace": [
+            "                Sqlite.write(db, \"DELETE FROM attempts WHERE owner = ? AND event_id = ? AND round = ?\",",
+            "                        owner, eventId, round);",
+            "                Sqlite.write(db, \"INSERT INTO replay_audit"
+          ]
+        }
+      ],
+      "fails": ["人工重放沿用事件号开启新的一轮，旧的失败记录都在"]
+    },
+    {
+      "mistake": "界面上没有重放按钮，直接调接口却成功了",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": [
+            "        if (!operator.scopes().contains(\"approvals:write\")) throw new Problem(403, \"没有重放审批回执的权限\");",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["没有 approvals:write 权限不能重放，也不留下任何改动"]
+    },
+    {
+      "mistake": "两个人同时点重放，开出了两轮",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": [
+            "        String owner = operator.owner().key();",
+            "        try (var db = store.open()) {",
+            ""
+          ],
+          "replace": [
+            "        String owner = operator.owner().key();",
+            "        Receipt seen = find(operator.owner(), eventId);",
+            "        if (seen == null) throw new Problem(404, \"没有这份回执\");",
+            "        if (seen.rounds().size() != round || !seen.rounds().getLast().status().equals(\"dead_letter\")) {",
+            "            throw new Problem(409, \"第 \" + round + \" 轮不是当前的死信\");",
+            "        }",
+            "        try (var db = store.open()) {",
+            ""
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": [
+            "SELECT owner, event_id, round + 1, ?, ? FROM rounds",
+            "                        WHERE owner = ? AND event_id = ? AND round = ? AND status = 'dead_letter'",
+            "                        ON CONFLICT DO NOTHING",
+            "                        \"\"\", now, operator.requestId(), owner, eventId, round);"
+          ],
+          "replace": [
+            "SELECT owner, event_id, max(round) + 1, ?, ? FROM rounds WHERE owner = ? AND event_id = ?",
+            "                        \"\"\", now, operator.requestId(), owner, eventId);"
+          ]
+        }
+      ],
+      "fails": ["两个人同时重放同一条死信，只开出一轮"]
+    },
+    {
+      "mistake": "开了新的一轮，却查不到是谁重放的",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": "                Sqlite.write(db, \"INSERT INTO replay_audit",
+          "replace": [
+            "                db.commit();",
+            "                Sqlite.write(db, \"INSERT INTO replay_audit"
+          ]
+        }
+      ],
+      "fails": ["重放和它的审计一起保存，审计写不进去就不开新的一轮"]
+    },
+    {
+      "mistake": "同一份审批结果，工作台写了两次",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": [
+            "        String owner = message.owner().key();",
+            "        try (var db = store.open()) {",
+            "            db.setAutoCommit(false);",
+            ""
+          ],
+          "replace": [
+            "        String owner = message.owner().key();",
+            "        String before;",
+            "        try (var db = store.open()) {",
+            "            before = saved(db, owner, message.eventId());",
+            "        }",
+            "        try (var db = store.open()) {",
+            "            db.setAutoCommit(false);",
+            ""
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": "                boolean first = Sqlite.write(db, \"INSERT INTO inbox",
+          "replace": [
+            "                boolean first = before == null;",
+            "                Sqlite.write(db, \"INSERT INTO inbox"
+          ]
+        },
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": "message.eventId(), content(message)) == 1;",
+          "replace": "message.eventId(), content(message));"
+        }
+      ],
+      "fails": ["同一个事件重复到达只应用一次，两个进程同时收到也一样"]
+    },
+    {
+      "shortcut": "登记时回执和第 1 轮投递不在一个事务里",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": ["                if (inserted == 1) {", ""],
+          "replace": ["                db.commit();", "                if (inserted == 1) {", ""]
+        }
+      ],
+      "fails": ["批准和驳回都如实保存，工作台收到之前是待同步"]
+    },
+    {
+      "shortcut": "同一个事件再登记一次，直接盖掉原来的决定",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+          "replace": [
+            "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET",
+            "                        ticket_id = excluded.ticket_id, external_id = excluded.external_id,",
+            "                        decision = excluded.decision"
+          ]
+        }
+      ],
+      "fails": ["同一个事件重复登记返回原来的回执，内容不同时报告冲突"]
+    },
+    {
+      "shortcut": "只留最后一次失败的原因",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": "                Sqlite.write(db, \"INSERT INTO attempts",
+          "replace": [
+            "                Sqlite.write(db, \"DELETE FROM attempts WHERE owner = ? AND event_id = ? AND round = ?\",",
+            "                        owner, eventId, due.round());",
+            "                Sqlite.write(db, \"INSERT INTO attempts"
+          ]
+        }
+      ],
+      "fails": ["连续三次失败进入死信，每次失败各留一条记录"]
+    },
+    {
+      "shortcut": "不管这一轮是什么状态都能重放",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": " AND round = ? AND status = 'dead_letter'",
+          "replace": " AND round = ?"
+        }
+      ],
+      "fails": ["人工重放沿用事件号开启新的一轮，旧的失败记录都在"]
+    },
+    {
+      "shortcut": "工作台把审计放在提交之后写",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": "                    Sqlite.write(db, \"INSERT INTO apply_audit",
+          "replace": [
+            "                    db.commit();",
+            "                    Sqlite.write(db, \"INSERT INTO apply_audit"
+          ]
+        }
+      ],
+      "fails": ["应用结果和审计一起提交，应答前退出再重启也不会应用第二次"]
+    },
+    {
+      "shortcut": "去重时把请求号也算进去",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": "ON CONFLICT DO NOTHING\", owner, message.eventId(),",
+          "replace": "ON CONFLICT DO NOTHING\", owner, message.eventId() + message.requestId(),"
+        }
+      ],
+      "fails": ["同一个事件重复到达只应用一次，两个进程同时收到也一样"]
+    },
+    {
+      "shortcut": "见过的事件号直接返回 false，不比较内容",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": [
+            "                } else if (!content(message).equals(saved(db, owner, message.eventId()))) {",
+            "                    throw new Problem(409, \"事件 \" + message.eventId() + \" 已经收到过，内容不一样\");",
+            "                }"
+          ],
+          "replace": "                }"
+        }
+      ],
+      "fails": ["同一个事件重复到达只应用一次，两个进程同时收到也一样"]
+    },
+    {
+      "shortcut": "重放只按事件号找，不看归属",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": [
+            "SELECT owner, event_id, round + 1, ?, ? FROM rounds",
+            "                        WHERE owner = ? AND event_id = ?"
+          ],
+          "replace": [
+            "SELECT owner, event_id, round + 1, ?, ? FROM rounds",
+            "                        WHERE ? IS NOT NULL AND event_id = ?"
+          ]
+        }
+      ],
+      "fails": ["换了租户、用户或工作区，读不到也改不了"]
+    },
+    {
+      "shortcut": "工作台去重时不分归属",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": "ON CONFLICT DO NOTHING\", owner, message.eventId(), content(message)) == 1;",
+          "replace": "ON CONFLICT DO NOTHING\", \"all\", message.eventId(), content(message)) == 1;"
+        },
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": "saved(db, owner, message.eventId())",
+          "replace": "saved(db, \"all\", message.eventId())"
+        }
+      ],
+      "fails": ["换了租户、用户或工作区，读不到也改不了"]
+    },
+    {
+      "shortcut": "重复到达时报告冲突，发送方以为没送到",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Workbench.java",
+          "find": "                } else if (!content(message).equals(saved(db, owner, message.eventId()))) {",
+          "replace": "                } else {"
+        }
+      ],
+      "fails": ["同一个事件重复到达只应用一次，两个进程同时收到也一样"]
+    },
+    {
+      "shortcut": "先查有没有这份回执，再查权限",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": [
+            "        if (!operator.scopes().contains(\"approvals:write\")) throw new Problem(403, \"没有重放审批回执的权限\");",
+            ""
+          ],
+          "replace": [
+            "        if (find(operator.owner(), eventId) == null) throw new Problem(404, \"没有这份回执\");",
+            "        if (!operator.scopes().contains(\"approvals:write\")) throw new Problem(403, \"没有重放审批回执的权限\");",
+            ""
+          ]
+        }
+      ],
+      "fails": ["没有 approvals:write 权限不能重放，也不留下任何改动"]
+    },
+    {
+      "shortcut": "企业漏传审批状态时不处理，直接抛空指针",
+      "edits": [
+        {
+          "file": "src/main/java/com/mll/replay/Connector.java",
+          "find": "case null, default ->",
+          "replace": "default ->"
+        }
+      ],
+      "fails": ["企业的审批状态换成工作台的词，不认识的状态拒绝登记"]
+    }
+  ]
+}
