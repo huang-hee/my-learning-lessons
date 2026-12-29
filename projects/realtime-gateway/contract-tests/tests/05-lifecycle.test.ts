@@ -19,25 +19,27 @@ async function waitUpstream(agent: FakeAgent, count: number, explain: string): P
 
 describe('第 5 步 心跳与连接清理', () => {
   test('网关按 HEARTBEAT_MS 发 ping 帧：正常回应的客户端经过几个间隔仍然连着，不回应的在两个间隔左右被断开', async () => {
+    // 客户端和用例在同一个进程里，这个进程停顿超过一个间隔就回不了 pong，会被网关正常断开：间隔不能太短
     const gateway = await startGateway({
       upstreamUrl: 'http://127.0.0.1:1',
-      env: { HEARTBEAT_MS: '100' },
+      env: { HEARTBEAT_MS: '500' },
     });
-    const healthy = await Client.connect(gateway);
     const silent = await Client.connect(gateway, { autoPong: false });
-    // 4 个间隔是 400 毫秒，等 2 秒留了 5 倍
+    // 最后才连：连上就开始等，前面收不到 ping，写死 1 秒的实现凑不够 4 个
+    const healthy = await Client.connect(gateway);
+    // 4 个间隔是 2 秒，等 3 秒。上限再放宽，不读 HEARTBEAT_MS、写死 1 秒的实现就也能通过
     await healthy.until(
       () => (healthy.pings >= 4 ? true : undefined),
-      '收到至少 4 个 ping 帧（HEARTBEAT_MS=100）',
-      2000,
+      '收到至少 4 个 ping 帧（HEARTBEAT_MS=500）',
+      3000,
     );
     await healthy.roundTrip();
-    const closed = await Promise.race([silent.closed, sleep(2000).then(() => null)]);
+    const closed = await Promise.race([silent.closed, sleep(3000).then(() => null)]);
     if (closed === null) {
       fail(
         '不回 pong 的连接应当被网关断开',
-        '几百毫秒内断开',
-        `2 秒后还连着，收到了 ${silent.pings} 个 ping`,
+        '1 秒左右断开',
+        `又等了 3 秒还连着，收到了 ${silent.pings} 个 ping`,
       );
     }
     if (healthy.closeInfo !== null)

@@ -8,6 +8,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { confirmOwner } from '../../../../packages/lesson-kit/src/ports/index.ts';
 import { startMockLlm } from '../../../../packages/mock-llm/src/index.ts';
 import { readSse } from './sse.ts';
 
@@ -62,19 +63,31 @@ const service = spawn(process.execPath, ['src/main.ts'], {
     DB_PATH: join(dataDir, 'agent-core.db'),
     LLM_BASE_URL: mock.baseUrl,
   },
-  stdio: 'ignore',
+  // 平时的日志不显示，报错直接显示出来
+  stdio: ['ignore', 'ignore', 'inherit'],
 });
+// 现在就开始等：进程退出之后再等 exit 事件，等不到
+const exited = new Promise((resolve) => service.once('exit', resolve));
 
 try {
-  for (let i = 0; ; i += 1) {
-    const ok = await fetch(`http://127.0.0.1:${port}/healthz`).then(
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const ok = await fetch(`http://127.0.0.1:${port}/healthz`, {
+      signal: AbortSignal.timeout(1000),
+    }).then(
       (response) => response.ok,
       () => false,
     );
+    const code = service.exitCode ?? service.signalCode;
+    if (code !== null) {
+      throw new Error(`Agent 服务没有启动起来，已经退出（${code}），原因见上面的输出`);
+    }
     if (ok) break;
-    if (i > 100) throw new Error('Agent 服务 10 秒内没有就绪');
+    if (Date.now() > deadline) throw new Error('Agent 服务 10 秒内没有就绪');
     await sleep(100);
   }
+  // 端口可能刚好被别的程序占走，那样回答的不是 Agent 服务
+  confirmOwner(port, service.pid!);
 
   // region create
   console.log('第一幕：界面把用户的输入交给 Agent 服务，服务立刻返回一个任务');
@@ -163,7 +176,10 @@ try {
   // endregion record
 } finally {
   service.kill('SIGTERM');
-  await new Promise((resolve) => service.once('exit', resolve));
+  // 服务卡死时不会理会 SIGTERM，3 秒后强制结束
+  const timer = setTimeout(() => service.kill('SIGKILL'), 3000);
+  await exited;
+  clearTimeout(timer);
   await mock.close();
   rmSync(dataDir, { recursive: true, force: true });
 }

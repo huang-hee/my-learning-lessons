@@ -1,9 +1,12 @@
 name: 准备判题环境
-description: 装好全部课程判题要用的语言工具链、系统依赖，并确认 PostgreSQL 和 Redis 起得来；要在 Ubuntu 26.04 运行器上用
+description: 装好课程判题要用的语言工具链、系统依赖，并确认 PostgreSQL 和 Redis 起得来；要在 Ubuntu 26.04 运行器上用
 
 inputs:
   maven-cache-scope:
     description: Maven 本地仓库的缓存按它分开存，见 setup-java-maven 的 cache-scope
+    required: true
+  shard:
+    description: 这个任务判的是哪一片，写成「第几片/总片数」，和传给 check:lessons 的 --shard 一样；用来决定要不要装 Tauri 的系统依赖
     required: true
 
 outputs:
@@ -31,10 +34,19 @@ runs:
       with:
         cache-scope: ${{ inputs.maven-cache-scope }}
     # 8.18～8.20 的判题不开窗口，但 tauri 在 Linux 上总要链接 GTK 和 WebKitGTK。
-    # 包名见 https://v2.tauri.app/start/prerequisites/ ，它会带上 libgtk-3-dev、libsoup-3.0-dev；清单里其余的包判题用不到
+    # 包名见 https://v2.tauri.app/start/prerequisites/ ，它会带上 libgtk-3-dev、libsoup-3.0-dev；清单里其余的包判题用不到。
+    # 只在这一片分到了这样的课时才装：包有 64 MB，软件源慢的时候要下几十分钟。脚本出错时这一步失败，不当成不用装
     - name: 安装 Tauri 的系统依赖
       shell: bash
+      env:
+        SHARD: ${{ inputs.shard }}
       run: |
+        lessons=$(node scripts/check-lessons/src/webkit-lessons.ts --shard "$SHARD")
+        if [ -z "$lessons" ]; then
+          echo "第 $SHARD 片没有用到 WebKitGTK 的课，不装"
+          exit 0
+        fi
+        echo "第 $SHARD 片的 $lessons 要链接 WebKitGTK"
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev
     # 判题用的 PostgreSQL 和 Redis 不用 services 容器加 TEST_DATABASE_URL / TEST_REDIS_URL，

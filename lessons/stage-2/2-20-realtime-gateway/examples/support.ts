@@ -1,10 +1,11 @@
 // 示例共用：启动假的 Agent 服务和一个网关（默认是参考实现），换票据、连 WebSocket、打印收到的消息。
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startFakeAgent, type FakeAgent } from '@mll/lesson-kit/fake-agent';
+import { confirmOwner } from '@mll/lesson-kit/ports';
 import WebSocket from 'ws';
 
 export const API_KEY = 'demo-key';
@@ -20,6 +21,22 @@ async function freePort(): Promise<number> {
   const { port } = server.address() as { port: number };
   server.close();
   return port;
+}
+
+/** 等网关能回答请求。它自己退出了、到时间还不行，都抛错，不一直等 */
+async function waitReady(gateway: ChildProcess, url: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const ready = await fetch(`${url}/healthz`, { signal: AbortSignal.timeout(1000) }).then(
+      (response) => response.ok,
+      () => false,
+    );
+    const code = gateway.exitCode ?? gateway.signalCode;
+    if (code !== null) throw new Error(`网关没有启动起来，已经退出（${code}），原因见上面的输出`);
+    if (ready) return;
+    if (Date.now() > deadline) throw new Error('网关 10 秒内没有就绪');
+    await sleep(50);
+  }
 }
 
 export interface Setup {
@@ -46,12 +63,18 @@ export async function setup(env: Record<string, string> = {}): Promise<Setup> {
       ...env,
     },
   });
+  // 现在就开始等：进程退出之后再等 exit 事件，等不到
+  const exited = once(gateway, 'exit');
   const url = `http://127.0.0.1:${port}`;
-  for (let ready = false; !ready; await sleep(50)) {
-    ready = await fetch(`${url}/healthz`).then(
-      (response) => response.ok,
-      () => false,
-    );
+  try {
+    await waitReady(gateway, url);
+    // 端口可能刚好被别的程序占走，那样回答的不是网关
+    confirmOwner(port, gateway.pid!);
+  } catch (error) {
+    gateway.kill('SIGKILL');
+    await exited;
+    await agent.close();
+    throw error;
   }
   return {
     agent,
@@ -59,7 +82,11 @@ export async function setup(env: Record<string, string> = {}): Promise<Setup> {
     wsUrl: `ws://127.0.0.1:${port}/v1/ws`,
     async close() {
       gateway.kill('SIGTERM');
-      await once(gateway, 'exit');
+      // 网关最慢也会在 CLOSE_TIMEOUT_MS（默认 5 秒）加 2 秒后退出，
+      // 10 秒还没退出就是卡死了，不会理会 SIGTERM，强制结束
+      const timer = setTimeout(() => gateway.kill('SIGKILL'), 10_000);
+      await exited;
+      clearTimeout(timer);
       await agent.close();
     },
   };

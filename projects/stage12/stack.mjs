@@ -8,6 +8,7 @@ import { createServer as createSocketServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { confirmOwner } from '../../packages/lesson-kit/src/ports/index.ts';
 import { startMockLlm } from '../../packages/mock-llm/src/index.ts';
 import {
   createProcessFixture,
@@ -71,12 +72,14 @@ function startChild(label, command, args, env, cwd) {
       if (process.platform === 'win32') child.kill(signal);
       else process.kill(-child.pid, signal);
     } catch (error) {
-      if (error.code !== 'ESRCH') throw error;
+      // EPERM：macOS 上组里只剩已经退出、等着回收的进程时会这样报，和 ESRCH 一样当作已结束
+      if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error;
     }
   }
 
   return {
     label,
+    pid: child.pid,
     finished,
     error: (summary) => {
       const message = secrets.reduce(
@@ -127,6 +130,12 @@ async function readyHttp(child, base, signal, path = '/healthz', matches = () =>
     const response = await fetch(base + path, { signal: deadline, redirect: 'error' });
     return response.ok && matches(await response.text());
   });
+  // 端口放掉到服务监听之间可能被别的程序占走，那时回答的是它：不查的话后面的核对会一条条失败，看不出原因
+  try {
+    confirmOwner(Number(new URL(base).port), child.pid);
+  } catch (error) {
+    throw child.error(`：${error.message}`);
+  }
 }
 
 async function buildService(label, command, args, env, cwd, signal, timeout = 120_000) {
