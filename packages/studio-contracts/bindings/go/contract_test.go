@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -55,10 +56,114 @@ func normalize(t *testing.T, data []byte) string {
 	return string(text)
 }
 
-func TestWorkflowsAndPlans(t *testing.T) {
-	for _, name := range []string{"hello-claim", "expense-precheck", "batch-check"} {
-		roundTrip(t, readFile(t, "fixtures/workflow/valid/"+name+".json"), new(Workflow), DecodeAsset)
-		roundTrip(t, readFile(t, "fixtures/plan/valid/"+name+".json"), new(Plan), DecodeAsset)
+// samples 列出一个目录里的样例：路径 → 期望文件的内容，没有期望文件时是 nil。
+func samples(t *testing.T, directory, suffix string) map[string][]byte {
+	t.Helper()
+	paths, err := filepath.Glob(root + "fixtures/" + directory + "/*" + suffix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string][]byte{}
+	for _, path := range paths {
+		name, _, _ := strings.Cut(filepath.Base(path), ".")
+		if filepath.Base(path) != name+suffix {
+			continue // 和样例放在一起的 *.expect.json、*.catalog.json
+		}
+		expect, _ := os.ReadFile(filepath.Join(filepath.Dir(path), name+".expect.json"))
+		found[strings.TrimPrefix(path, root)] = expect
+	}
+	if len(found) == 0 {
+		t.Fatalf("%s 里没有找到样例", directory)
+	}
+	return found
+}
+
+func rejects(t *testing.T, data []byte, target any, read func([]byte, any) error) {
+	t.Helper()
+	if err := read(data, target); err == nil {
+		t.Fatalf("应该读不进来\n%s", data)
+	}
+}
+
+var assets = map[string]func() any{
+	"workflow": func() any { return new(Workflow) },
+	"plan":     func() any { return new(Plan) },
+	"manifest": func() any { return new(PluginManifest) },
+	"rule":     func() any { return new(Rule) },
+	"agent":    func() any { return new(Agent) },
+}
+
+func TestAssetFixtures(t *testing.T) {
+	for kind, target := range assets {
+		for path := range samples(t, kind+"/valid", ".json") {
+			t.Run(path, func(t *testing.T) { roundTrip(t, readFile(t, path), target(), DecodeAsset) })
+		}
+		if kind == "plan" {
+			continue
+		}
+		for path, expect := range samples(t, kind+"/invalid", ".json") {
+			t.Run(path, func(t *testing.T) {
+				// 只有编译器判得出的问题，这里照常读进来
+				if kind == "workflow" && !strings.Contains(string(expect), `"schema_violation"`) && !strings.Contains(string(expect), `"invalid_json"`) {
+					roundTrip(t, readFile(t, path), target(), DecodeAsset)
+					return
+				}
+				rejects(t, readFile(t, path), target(), DecodeAsset)
+			})
+		}
+	}
+}
+
+func TestEventFixtures(t *testing.T) {
+	lines := func(path string) [][]byte {
+		return bytes.Split(bytes.TrimSpace(readFile(t, path)), []byte("\n"))
+	}
+	for path := range samples(t, "events/valid", ".jsonl") {
+		t.Run(path, func(t *testing.T) {
+			for _, line := range lines(path) {
+				roundTripEvent(t, line)
+			}
+		})
+	}
+	for path := range samples(t, "events/invalid", ".json") {
+		t.Run(path, func(t *testing.T) { rejects(t, readFile(t, path), new(Event), DecodeMessage) })
+	}
+	// 整条日志才看得出的问题，每一条单独都读得进来
+	for _, directory := range []string{"events/invalid", "events/tolerate"} {
+		for path := range samples(t, directory, ".jsonl") {
+			t.Run(path, func(t *testing.T) {
+				for _, line := range lines(path) {
+					if err := DecodeMessage(line, new(Event)); err != nil {
+						t.Fatalf("%v\n%s", err, line)
+					}
+				}
+			})
+		}
+	}
+}
+
+// 重复的键和落单的代理项，标准库照收，这里不查，由工作台 API 收资产时拦下。
+func TestStrictFixtures(t *testing.T) {
+	for path := range samples(t, "strict", ".json") {
+		t.Run(path, func(t *testing.T) {
+			var sample struct {
+				Text   string
+				Expect struct{ Accept bool }
+			}
+			if err := json.Unmarshal(readFile(t, path), &sample); err != nil {
+				t.Fatal(err)
+			}
+			switch name := strings.TrimSuffix(filepath.Base(path), ".json"); {
+			case name == "duplicate-key" || name == "lone-surrogate":
+				if err := DecodeAsset([]byte(sample.Text), new(PluginManifest)); err != nil {
+					t.Fatal("标准库的行为变了，说明要跟着改：", err)
+				}
+			case sample.Expect.Accept:
+				roundTrip(t, []byte(sample.Text), new(PluginManifest), DecodeAsset)
+			default:
+				rejects(t, []byte(sample.Text), new(PluginManifest), DecodeAsset)
+			}
+		})
 	}
 }
 
@@ -121,7 +226,7 @@ func roundTripEvent(t *testing.T, data []byte) {
 	roundTrip(t, data, &event, DecodeMessage)
 	payload, known := eventData[event.Type]
 	if !known {
-		// 智能体运行的事件，绑定里没有载荷的类型，信封和 data 原样留着
+		// 不认识的事件类型，信封和 data 原样留着
 		return
 	}
 	roundTrip(t, event.Data, reflect.New(payload).Interface(), DecodeAsset)
@@ -148,26 +253,50 @@ func TestEveryEventType(t *testing.T) {
 	}
 }
 
+var executorMessages = map[string]func() any{
+	"ClaimRequest":      func() any { return new(ClaimRequest) },
+	"ClaimResponse":     func() any { return new(ClaimResponse) },
+	"HeartbeatRequest":  func() any { return new(HeartbeatRequest) },
+	"HeartbeatResponse": func() any { return new(HeartbeatResponse) },
+	"CompleteRequest":   func() any { return new(CompleteRequest) },
+	"FailRequest":       func() any { return new(FailRequest) },
+	"AcceptedResponse":  func() any { return new(AcceptedResponse) },
+	"ErrorResponse":     func() any { return new(ErrorResponse) },
+}
+
+type executorMessage struct {
+	Type  string
+	Value json.RawMessage
+}
+
+func TestExecutorFixtures(t *testing.T) {
+	read := func(t *testing.T, path string) (message executorMessage) {
+		if err := json.Unmarshal(readFile(t, path), &message); err != nil {
+			t.Fatal(err)
+		}
+		return message
+	}
+	for path := range samples(t, "executor/valid", ".json") {
+		t.Run(path, func(t *testing.T) {
+			message := read(t, path)
+			roundTrip(t, message.Value, executorMessages[message.Type](), DecodeMessage)
+		})
+	}
+	for path := range samples(t, "executor/invalid", ".json") {
+		t.Run(path, func(t *testing.T) {
+			message := read(t, path)
+			rejects(t, message.Value, executorMessages[message.Type](), DecodeAsset)
+		})
+	}
+}
+
 func TestExecutorMessages(t *testing.T) {
-	types := map[string]func() any{
-		"ClaimRequest":      func() any { return new(ClaimRequest) },
-		"ClaimResponse":     func() any { return new(ClaimResponse) },
-		"HeartbeatRequest":  func() any { return new(HeartbeatRequest) },
-		"HeartbeatResponse": func() any { return new(HeartbeatResponse) },
-		"CompleteRequest":   func() any { return new(CompleteRequest) },
-		"FailRequest":       func() any { return new(FailRequest) },
-		"AcceptedResponse":  func() any { return new(AcceptedResponse) },
-		"ErrorResponse":     func() any { return new(ErrorResponse) },
-	}
-	var messages []struct {
-		Type  string
-		Value json.RawMessage
-	}
+	var messages []executorMessage
 	if err := json.Unmarshal(readFile(t, "bindings/testdata/executor-messages.json"), &messages); err != nil {
 		t.Fatal(err)
 	}
 	for _, message := range messages {
-		roundTrip(t, message.Value, types[message.Type](), DecodeAsset)
+		roundTrip(t, message.Value, executorMessages[message.Type](), DecodeAsset)
 	}
 }
 
@@ -204,13 +333,16 @@ func TestPatternsMatchSchema(t *testing.T) {
 		"node_path": "NodePath", "idempotency_key": "IdempotencyKey", "task_kind": "TaskKind",
 		"tool_selector": "ToolSelector", "run_id": "RunId", "task_id": "TaskId", "executor_id": "ExecutorId",
 		"timer_id": "TimerId", "hash": "Hash", "blob": "BlobRef", "semver": "SemVer", "time": "Timestamp",
-		"ref": "RefPath", "args": "ArgsPath",
+		"ref": "RefPath", "args": "ArgsPath", "plugin_name": "PluginName",
 	}
 	var schema struct {
 		Defs map[string]struct{ Pattern string } `json:"$defs"`
 	}
 	if err := json.Unmarshal(readFile(t, "schemas/common.schema.json"), &schema); err != nil {
 		t.Fatal(err)
+	}
+	if want, got := schema.Defs["ToolName"].Pattern, "^("+toolName+")$"; want != got {
+		t.Errorf("toolName 和 ToolName 不一样\nSchema：%s\nGo：%s", want, got)
 	}
 	for _, rule := range slices.Sorted(maps.Keys(names)) {
 		if want, got := schema.Defs[names[rule]].Pattern, patterns[rule].String(); want != got {
@@ -242,7 +374,7 @@ func TestTagsAreKnown(t *testing.T) {
 				}
 			}
 			name, _ := field(f)
-			if raw := f.Tag.Get("raw"); name == "" || containsRaw(f.Type) != (raw == "object" || raw == "literal") {
+			if raw := f.Tag.Get("raw"); name == "" || containsRaw(f.Type) != slices.Contains([]string{"object", "nullable", "any", "literal"}, raw) {
 				t.Errorf("%s.%s 的标签不对：%s", kind.Name(), f.Name, f.Tag)
 			}
 			walk(f.Type)
@@ -251,7 +383,7 @@ func TestTagsAreKnown(t *testing.T) {
 	for _, kind := range eventData {
 		walk(kind)
 	}
-	for _, value := range []any{Workflow{}, Plan{}, Event{}, Condition{}, ClaimRequest{}, ClaimResponse{}, HeartbeatRequest{}, HeartbeatResponse{}, CompleteRequest{}, FailRequest{}, AcceptedResponse{}, ErrorResponse{}} {
+	for _, value := range []any{Workflow{}, Plan{}, Event{}, Condition{}, ClaimRequest{}, ClaimResponse{}, HeartbeatRequest{}, HeartbeatResponse{}, CompleteRequest{}, FailRequest{}, AcceptedResponse{}, ErrorResponse{}, PluginManifest{}, Rule{}, Agent{}} {
 		walk(reflect.TypeOf(value))
 	}
 }
@@ -287,6 +419,12 @@ func TestRejects(t *testing.T) {
 		{"绑定写了两种", `{"value":1,"ref":"inputs.a"}`, new(Binding), "恰好写一个"},
 		{"绑定一种都没写", `{}`, new(Binding), "恰好写一个"},
 		{"引用路径不合规", `{"ref":"nodes.a.input"}`, new(Binding), "引用路径"},
+		{"模板占位没有收尾", `{"template":"{{ inputs.a "}`, new(Binding), "后面没有 }}"},
+		{"模板占位不是引用", `{"template":"{{ inputs.a | upper }}"}`, new(Binding), "不是引用路径"},
+		{"守卫引用了 inputs", `{"tools":["builtin/read_claim"],"when":{"left":{"ref":"inputs.a"},"op":"exists"}}`, new(RuleMatch), "when：引用路径"},
+		{"包内路径有 ..", `{"skills":["skills/../../a"]}`, new(PluginContributes), "包内的相对路径"},
+		{"包内路径有反斜杠", `{"skills":["a\\b"]}`, new(PluginContributes), "包内的相对路径"},
+		{"插件用了内置的名字", `{"manifestVersion":1,"name":"wasm","version":"1.0.0","title":"a","engine":{"abi":1},"permissions":{"network":[],"secrets":[],"storage":"none"}}`, new(PluginManifest), "不能叫 wasm"},
 		{"条件缺 right", `{"left":{"value":1},"op":"eq"}`, new(Condition), "right"},
 		{"条件写了两种", `{"all":[{"not":{"left":{"value":1},"op":"eq","right":{"value":1}}}],"not":{"left":{"value":1},"op":"eq","right":{"value":1}}}`, new(Condition), "恰好"},
 		{"exists 带 default", `{"left":{"ref":"inputs.a","default":1},"op":"exists"}`, new(Condition), "exists"},
@@ -295,11 +433,15 @@ func TestRejects(t *testing.T) {
 		{"上限小于首次间隔", `{"max":1,"backoffMs":500,"factor":2,"maxBackoffMs":499}`, new(Retry), "不能小于"},
 		{"默认上限小于写的间隔", `{"backoffMs":60001}`, new(RetryChoice), "不能小于"},
 		{"超出范围", `{"max":11,"backoffMs":500,"factor":2,"maxBackoffMs":500}`, new(Retry), "max：11"},
+		{"沿用的节点重复", `{"run_id":"run_1","pinned":["a","a"]}`, new(DerivedFrom), "和前面的重复"},
+		{"没有出口", `{"id":"a","type":"core/wait","typeVersion":1,"params":{},"inputs":{},"policy":{"onError":"fail"},"in":[],"out":{},"refs":[]}`, new(PlanNode), "至少要有一个出口"},
 		{"出口名不合规", `{"from":"a","port":"OK"}`, new(InEdge), "port"},
 		{"时间不是三位毫秒", `{"timer_id":"tmr_1","node":"a","purpose":"wait","fire_at":"2026-01-05T08:00:00Z"}`, new(TimerSet), "fire_at"},
 		{"不存在的日期", `{"timer_id":"tmr_1","node":"a","purpose":"wait","fire_at":"2026-02-30T08:00:00.000Z"}`, new(TimerSet), "fire_at"},
 		{"事件的载荷不合规", event("node.completed", `{"node":"a","attempt":1,"port":"ok"}`), new(Event), "data：output 和 output_ref"},
 		{"重试没有时间", event("node.failed", `{"node":"a","attempt":1,"error":{"code":"x","message":"","retryable":true},"will_retry":true}`), new(Event), "retry_at"},
+		{"自由值超出双精度的范围", `{"executor_id":"exe_a1","generation":1,"port":"ok","output":{"list":[1.5,-1e400]}}`, new(CompleteRequest), "-1e400 超出"},
+		{"自由值是太大的整数", `{"call_id":"call_1","result":1` + strings.Repeat("0", 400) + `}`, new(ToolCompleted), "双精度"},
 		{"载荷不是对象", event("agent.note", `[]`), new(Event), "data：应该是对象"},
 		{"工作区是空的", event("run.started", `{"kind":"workflow","event_schema":1,"definition":{"name":"a","hash":"`+hash+`"},"locked":[],"workspace_id":"","inputs":{},"depth":0}`), new(Event), "workspace_id"},
 		{"traceparent 不合规", event("run.started", `{"kind":"workflow","event_schema":1,"definition":{"name":"a","hash":"`+hash+`"},"locked":[],"traceparent":"00-1","inputs":{},"depth":0}`), new(Event), "traceparent"},
@@ -347,6 +489,20 @@ func TestEncode(t *testing.T) {
 	}
 	if _, err := Encode((*Plan)(nil)); err == nil {
 		t.Fatal("空指针应该报错")
+	}
+	for _, number := range []string{"1e400", "NaN", "Infinity"} {
+		if _, err := Encode(ToolCompleted{CallID: "call_1", Result: json.RawMessage(number)}); err == nil {
+			t.Fatalf("%s 应该写不出来", number)
+		}
+	}
+	written, err = Encode(ParentRun{RunID: "run_1"})
+	if want := `{"run_id":"run_1"}`; err != nil || string(written) != want {
+		t.Fatalf("%s %v", written, err)
+	}
+	hash := "sha256:" + strings.Repeat("0", 64)
+	written, err = Encode(RunAgent{Name: "a", Hash: hash})
+	if want := `{"name":"a","hash":"` + hash + `"}`; err != nil || string(written) != want {
+		t.Fatalf("%s %v", written, err)
 	}
 }
 

@@ -86,8 +86,22 @@ test('JSON.parse 拒绝的文本都拒绝，恰好一个语法错误', () => {
   }
 });
 
+test('对象和数组最多套 64 层，不管最里面是什么', () => {
+  const arrays = (depth, inner = '') => '['.repeat(depth) + inner + ']'.repeat(depth);
+  const objects = (depth, inner) => '{"a": '.repeat(depth) + inner + '}'.repeat(depth);
+  for (const text of [arrays(64), arrays(64, '1, "a", null'), objects(64, 'true')]) {
+    assert.equal(strictParse(text).ok, true, text);
+  }
+  // 前面 63 层是数组，第 64 层是对象
+  assert.equal(strictParse(arrays(63, '{"a": 1}, {}')).ok, true);
+  assert.deepEqual(summary(arrays(65)), [['syntax', 'invalid_json', '/0'.repeat(64), '1:65']]);
+  assert.deepEqual(summary(objects(64, '{}')), [
+    ['syntax', 'invalid_json', '/a'.repeat(64), `1:${64 * 6 + 1}`],
+  ]);
+  assert.equal(strictParse(arrays(65)).value, undefined);
+});
+
 test('套得太深时报错，不让栈溢出', () => {
-  assert.equal(strictParse('['.repeat(200) + ']'.repeat(200)).ok, true);
   assert.deepEqual(
     strictParse('['.repeat(100_000)).issues.map(({ reason }) => reason),
     ['syntax'],

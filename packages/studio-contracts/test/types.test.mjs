@@ -72,7 +72,6 @@ test('各语言绑定读写的那组事件和消息合规，每个字段都出�
   const [document] = locate('run-event');
   for (const branch of document.$defs.EventBody.allOf) {
     const type = branch.if.properties.type.const;
-    if (!WORKFLOW_EVENTS.test(type)) continue;
     const { properties } = shapeOf([document, branch.then.properties.data]);
     const samples = events.filter((event) => event.type === type).map(({ data }) => data);
     assert.deepEqual(fields(samples), [...properties.keys()].sort(), type);
@@ -85,9 +84,6 @@ test('各语言绑定读写的那组事件和消息合规，每个字段都出�
     assert.deepEqual(fields(samples.map((sample) => sample.value)), [...properties.keys()].sort());
   }
 });
-
-/** 工作流运行会写的事件；其余的只有智能体运行会写 */
-const WORKFLOW_EVENTS = /^(run|node|iteration|human|timer)\./;
 
 /** 'executor#Task' → [整份文件, 那个定义] */
 function locate(place) {

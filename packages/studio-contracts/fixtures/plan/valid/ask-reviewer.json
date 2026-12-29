@@ -1,0 +1,125 @@
+{
+  "planVersion": 1,
+  "definition": {
+    "name": "ask-reviewer",
+    "hash": "sha256:153578f1ca1667ec121472dd2b633d1693453fa59dddfe055b78e6b36a566d46"
+  },
+  "inputs": {
+    "type": "object",
+    "properties": {
+      "claimId": {
+        "type": "string"
+      }
+    },
+    "required": ["claimId"]
+  },
+  "nodes": [
+    {
+      "id": "read",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "title": "读报销单",
+      "params": {
+        "tool": "builtin/read_claim"
+      },
+      "inputs": {
+        "claimId": {
+          "ref": "inputs.claimId"
+        }
+      },
+      "policy": {
+        "timeoutMs": 5000,
+        "retry": {
+          "max": 2,
+          "backoffMs": 500,
+          "factor": 3,
+          "maxBackoffMs": 60000
+        },
+        "onError": "route"
+      },
+      "kind": "builtin/read_claim",
+      "in": [],
+      "out": {
+        "ok": ["review"],
+        "error": ["fallback"]
+      },
+      "refs": []
+    },
+    {
+      "id": "fallback",
+      "type": "core/compose",
+      "typeVersion": 1,
+      "params": {},
+      "inputs": {
+        "text": {
+          "template": "读不到报销单：{{ nodes.read.error.message }}"
+        }
+      },
+      "policy": {
+        "onError": "fail"
+      },
+      "in": [
+        {
+          "from": "read",
+          "port": "error"
+        }
+      ],
+      "out": {
+        "ok": []
+      },
+      "refs": ["read"]
+    },
+    {
+      "id": "review",
+      "type": "core/agent",
+      "typeVersion": 1,
+      "params": {
+        "agent": {
+          "name": "claim-reviewer",
+          "version": 2,
+          "hash": "sha256:0aa2a7dc723cc504a292f839a855bfb71551082def38d7443578a264112c122b"
+        }
+      },
+      "inputs": {
+        "prompt": {
+          "template": "核对报销单 {{ inputs.claimId }}，出差城市是 {{nodes.read.output.city}}。"
+        },
+        "context": {
+          "ref": "nodes.read.output"
+        }
+      },
+      "policy": {
+        "timeoutMs": 300000,
+        "retry": {
+          "max": 0,
+          "backoffMs": 500,
+          "factor": 2,
+          "maxBackoffMs": 60000
+        },
+        "onError": "fail"
+      },
+      "kind": "core/agent",
+      "in": [
+        {
+          "from": "read",
+          "port": "ok"
+        }
+      ],
+      "out": {
+        "ok": []
+      },
+      "refs": ["read"]
+    }
+  ],
+  "entry": ["read"],
+  "outputs": {
+    "opinion": {
+      "ref": "nodes.review.output.text",
+      "default": "没有请智能体核对"
+    },
+    "problem": {
+      "ref": "nodes.fallback.output.text",
+      "default": "没有问题"
+    }
+  }
+}

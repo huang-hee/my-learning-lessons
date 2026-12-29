@@ -353,7 +353,8 @@ export type LockedAsset =
 
 /** 最外层的运行 depth 是 0，不写 parent 和 ancestry */
 export interface RunLineage {
-  parent?: { run_id: string; node: string };
+  /** 上级是智能体运行时没有 node */
+  parent?: { run_id: string; node?: string };
   depth: number;
   ancestry?: { kind: 'workflow' | 'agent'; name: string }[];
 }
@@ -375,7 +376,8 @@ export interface WorkflowRunStarted extends RunLineage {
 export interface AgentRunStarted extends RunLineage {
   kind: 'agent';
   event_schema: 1;
-  agent: { name: string; version: number; hash: string };
+  /** version 只有发布时评测跑的候选不写，它还不是版本 */
+  agent: { name: string; version?: number; hash: string };
   locked: LockedAsset[];
 }
 

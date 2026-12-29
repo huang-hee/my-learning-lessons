@@ -29,8 +29,11 @@ export interface StrictParseIssue {
 export type StrictParseResult =
   { ok: true; value: unknown } | { ok: false; issues: StrictParseIssue[]; value?: unknown };
 
-/** 套得再深就拒绝：解析和后面的校验都是递归的，过深的输入会让栈溢出 */
-const MAX_DEPTH = 256;
+/**
+ * 最外层的对象或数组是第 1 层。各语言的 JSON 库各有上限，最小的一个到 128 层就拒；
+ * 这里要更小，给外面再包的几层留出余地：定义放在编译请求里，计划放在发起运行的请求里。
+ */
+const MAX_DEPTH = 64;
 
 const ESCAPES: Record<string, string> = {
   '"': '"',
@@ -79,9 +82,12 @@ export function strictParse(text: string): StrictParseResult {
     return fail(`这里应该是${expected}，读到的是 ${JSON.stringify(found)}`, pointer);
   }
 
+  /** depth：这个值如果是对象或数组，它是第几层 */
   function readValue(pointer: string, depth: number): unknown {
-    if (depth > MAX_DEPTH) return fail(`嵌套超过 ${MAX_DEPTH} 层`, pointer);
     const char = text.charAt(position);
+    if (depth > MAX_DEPTH && (char === '{' || char === '[')) {
+      return fail(`嵌套超过 ${MAX_DEPTH} 层`, pointer);
+    }
     if (char === '{') return readObject(pointer, depth);
     if (char === '[') return readArray(pointer, depth);
     if (char === '"') return readString(pointer);

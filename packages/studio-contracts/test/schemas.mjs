@@ -10,6 +10,13 @@ for (const name of readdirSync(new URL('../schemas/', import.meta.url))) {
   if (name.endsWith('.schema.json')) ajv.addSchema(readJson(`schemas/${name}`));
 }
 
+// 智能体运行时的接口引用 Agent Core 规格的数据结构。它们的 $id 是文件名，换成在仓库里的位置才引用得到
+const AGENT_CORE = '../../projects/agent-core/spec/schemas/';
+for (const name of readdirSync(new URL(`../${AGENT_CORE}`, import.meta.url))) {
+  const $id = new URL(`../${AGENT_CORE}${name}`, OPENAPI_BASE).href;
+  ajv.addSchema({ ...readJson(`${AGENT_CORE}${name}`), $id });
+}
+
 for (const name of listJson('openapi/')) {
   const { schemas } = readJson(`openapi/${name}.json`).components;
   ajv.addSchema({ $id: `${OPENAPI_BASE}${name}.json`, $defs: schemas });

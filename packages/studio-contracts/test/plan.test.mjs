@@ -21,20 +21,25 @@ test('三份内置流程的定义、目录和计划齐全', () => {
     assert.deepEqual(validateWorkflow(readAsset(`fixtures/workflow/valid/${name}.json`)), []);
   }
   const plans = listJson('fixtures/plan/valid/');
-  for (const name of plans) assert.ok(definitions.includes(name), `计划 ${name} 没有对应的定义`);
+  assert.deepEqual(plans, definitions, '每份定义各有一份计划');
 });
 
-for (const name of builtinFlows) {
+for (const name of listJson('fixtures/plan/valid/')) {
   const definition = readAsset(`fixtures/workflow/valid/${name}.json`);
   const catalog = readJson(`fixtures/workflow/valid/${name}.catalog.json`);
   const plan = readAsset(`fixtures/plan/valid/${name}.json`);
 
-  test(`${name}：目录带着全部内置节点类型和工具，能组成合规的编译请求`, () => {
-    assert.deepEqual(catalog.nodeTypes, CORE_NODE_TYPES);
-    assert.deepEqual(catalog.tools, BUILTIN_TOOLS);
+  test(`${name}：定义和目录能组成合规的编译请求`, () => {
     const request = { definition, definitionHash: hashOf(logicOf(definition)), catalog };
     assert.deepEqual(validateCompileRequest(request), []);
   });
+
+  if (builtinFlows.includes(name)) {
+    test(`${name}：目录带着全部内置节点类型和工具`, () => {
+      assert.deepEqual(catalog.nodeTypes, CORE_NODE_TYPES);
+      assert.deepEqual(catalog.tools, BUILTIN_TOOLS);
+    });
+  }
 
   test(`${name}：计划合规，没有 hash，能当编译响应`, () => {
     assert.deepEqual(validatePlan(plan), []);
@@ -50,6 +55,6 @@ for (const name of builtinFlows) {
   });
 
   test(`${name}：节点的先后、策略默认值、kind、in、out、refs 和由定义推出的相同`, () => {
-    assert.deepEqual(plan, derivePlan(definition, catalog.nodeTypes));
+    assert.deepEqual(plan, derivePlan(definition, catalog));
   });
 }

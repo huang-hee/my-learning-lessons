@@ -146,7 +146,7 @@ export function toIssues(errors: readonly ErrorObject[] | null | undefined): Val
       WRAPPERS.has(error.keyword) &&
       specific.some((other) => {
         const at = pointerOf(other);
-        return !WRAPPERS.has(other.keyword) && (at === pointer || at.startsWith(`${pointer}/`));
+        return at.startsWith(`${pointer}/`) || (at === pointer && !WRAPPERS.has(other.keyword));
       });
     if (covered) continue;
     const message = describe(error);
@@ -180,6 +180,25 @@ function bySchemaAnd<T>(
     const issues = checkShape(value);
     return issues.length > 0 ? issues : checkRest(value as T);
   };
+}
+
+/**
+ * 自由值里超出双精度范围的数，JSON.parse 读成无穷大，写出去又会变成 null。
+ * 自由值套多深没有上限，所以不用递归。
+ */
+export function checkFinite(root: unknown): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  const pending: [value: unknown, pointer: string][] = [[root, '']];
+  for (const [value, pointer] of pending) {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      issues.push({ pointer, message: '数字超出了双精度浮点数的范围' });
+    } else if (typeof value === 'object' && value !== null) {
+      for (const [key, item] of Object.entries(value)) {
+        pending.push([item, `${pointer}/${escapePointer(key)}`]);
+      }
+    }
+  }
+  return issues;
 }
 
 // region 模板里的占位
@@ -236,7 +255,6 @@ function checkConditionTemplates(
 // 下面的函数都返回问题列表，空数组就是合规。对资产正文要先过 strictParse()
 
 export const validateDiagnostic = bySchema('diagnostic.schema.json');
-export const validateCompileResponse = bySchema('compile.schema.json#/$defs/CompileResponse');
 export const validateNodeTypeEntry = bySchema('compile.schema.json#/$defs/NodeTypeEntry');
 export const validateToolEntry = bySchema('compile.schema.json#/$defs/ToolEntry');
 export const validateTypeDescriptor = bySchema('common.schema.json#/$defs/TypeDescriptor');
@@ -258,8 +276,14 @@ export const validateGuardCondition = bySchemaAnd(
   (value: Condition) => checkConditionTemplates(value, '', ARGS_PATH),
 );
 export const validatePluginManifest = bySchema('plugin-manifest.schema.json');
-export const validatePluginInvocation = bySchema('plugin-abi.schema.json#/$defs/Invocation');
-export const validatePluginResult = bySchema('plugin-abi.schema.json#/$defs/Result');
+export const validatePluginInvocation = bySchemaAnd(
+  'plugin-abi.schema.json#/$defs/Invocation',
+  checkFinite,
+);
+export const validatePluginResult = bySchemaAnd(
+  'plugin-abi.schema.json#/$defs/Result',
+  checkFinite,
+);
 export const validatePluginHostRequest = bySchema('plugin-abi.schema.json#/$defs/HostRequest');
 export const validateRule = bySchemaAnd('rule.schema.json', (rule: Rule) =>
   rule.kind === 'guard' && rule.match.when !== undefined
@@ -276,7 +300,7 @@ export function validateExecutorMessage(
 ): ValidationIssue[] {
   let validate = executorMessages.get(name);
   if (validate === undefined) {
-    validate = bySchema(`executor.schema.json#/$defs/${name}`);
+    validate = bySchemaAnd(`executor.schema.json#/$defs/${name}`, checkFinite);
     executorMessages.set(name, validate);
   }
   return validate(value);
@@ -285,7 +309,8 @@ export function validateExecutorMessage(
 const checkWorkflowShape = bySchema('workflow.schema.json');
 const checkPlanShape = bySchema('plan.schema.json');
 const checkCompileRequestShape = bySchema('compile.schema.json#/$defs/CompileRequest');
-const checkEventShape = bySchema('run-event.schema.json');
+const checkCompileResponseShape = bySchema('compile.schema.json#/$defs/CompileResponse');
+const checkEvent = bySchemaAnd('run-event.schema.json', checkFinite);
 
 /**
  * 工作流定义的 Schema，加上它写不下的三条：连同容器内部的节点总数、maxBackoffMs 不小于 backoffMs、
@@ -307,6 +332,14 @@ export function validateCompileRequest(value: unknown): ValidationIssue[] {
   const issues = checkCompileRequestShape(value);
   if (issues.length > 0) return issues;
   return checkDefinition((value as { definition: WorkflowDefinition }).definition, '/definition');
+}
+
+/** 编译成功的响应里带着计划，和 validatePlan() 查的一样 */
+export function validateCompileResponse(value: unknown): ValidationIssue[] {
+  const issues = checkCompileResponseShape(value);
+  if (issues.length > 0) return issues;
+  const response = value as { ok: true; plan: Plan } | { ok: false };
+  return response.ok ? checkDefinition(response.plan, '/plan') : [];
 }
 
 function checkDefinition(
@@ -355,13 +388,22 @@ function checkNodes(top: (WorkflowNode | PlanNode)[], topPointer: string): Valid
 }
 
 /**
- * 写出方的标准：信封和 data 都不能有多余的字段，data 不超过 32 KiB。
+ * 写出方的标准：信封和 data 都不能有多余的字段，自由值里没有超出双精度范围的数，data 不超过 32 KiB，
+ * 能写成 JSON（套几千层就写不成）。
  * 读入方不能拿它去拒绝：不认识的字段和事件类型要忽略。
  */
 export function validateRunEvent(value: unknown): ValidationIssue[] {
-  const issues = checkEventShape(value);
+  const issues = checkEvent(value);
   if (issues.length > 0) return issues;
-  const bytes = new TextEncoder().encode(JSON.stringify((value as RunEvent).data)).length;
+  let text: string;
+  try {
+    text = JSON.stringify((value as RunEvent).data);
+  } catch (error) {
+    // 套了几千层的 data 序列化时会用完调用栈，它同样写不出去
+    if (!(error instanceof RangeError)) throw error;
+    return [{ pointer: '/data', message: 'data 嵌套太深，写不成 JSON' }];
+  }
+  const bytes = new TextEncoder().encode(text).length;
   if (bytes <= MAX_EVENT_DATA_BYTES) return [];
   return [
     { pointer: '/data', message: `data 有 ${bytes} 字节，最多 ${MAX_EVENT_DATA_BYTES} 字节` },

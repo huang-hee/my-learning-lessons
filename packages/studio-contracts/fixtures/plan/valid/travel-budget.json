@@ -1,0 +1,257 @@
+{
+  "planVersion": 1,
+  "definition": {
+    "name": "travel-budget",
+    "hash": "sha256:e2470b7499cb647d30352175f4af635cc16f26b4398d2decddebca0e2e7334b9"
+  },
+  "inputs": {
+    "type": "object",
+    "properties": {
+      "cents": {
+        "type": "integer",
+        "minimum": 1,
+        "title": "金额（分）"
+      },
+      "currency": {
+        "type": "string",
+        "enum": ["USD", "JPY"],
+        "default": "USD"
+      },
+      "city": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 20,
+        "description": "目的地"
+      }
+    },
+    "required": ["cents", "currency", "city"]
+  },
+  "nodes": [
+    {
+      "id": "convert",
+      "type": "fx-rate/convert",
+      "typeVersion": 1,
+      "params": {},
+      "inputs": {
+        "cents": {
+          "ref": "inputs.cents"
+        },
+        "currency": {
+          "ref": "inputs.currency"
+        }
+      },
+      "policy": {
+        "timeoutMs": 10000,
+        "retry": {
+          "max": 0,
+          "backoffMs": 500,
+          "factor": 2,
+          "maxBackoffMs": 60000
+        },
+        "onError": "fail"
+      },
+      "kind": "wasm/fx-rate/convert",
+      "in": [],
+      "out": {
+        "ok": ["check"]
+      },
+      "refs": []
+    },
+    {
+      "id": "lookup",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "params": {
+        "tool": "mcp/knowledge/search.v2"
+      },
+      "inputs": {
+        "query": {
+          "template": "{{ inputs.city }} 差旅标准"
+        },
+        "limit": {
+          "value": 3
+        }
+      },
+      "policy": {
+        "timeoutMs": 30000,
+        "retry": {
+          "max": 0,
+          "backoffMs": 500,
+          "factor": 2,
+          "maxBackoffMs": 60000
+        },
+        "onError": "fail"
+      },
+      "kind": "mcp/knowledge/search.v2",
+      "in": [],
+      "out": {
+        "ok": ["check"]
+      },
+      "refs": []
+    },
+    {
+      "id": "check",
+      "type": "core/branch",
+      "typeVersion": 1,
+      "params": {
+        "cases": [
+          {
+            "id": "large",
+            "when": {
+              "any": [
+                {
+                  "left": {
+                    "ref": "nodes.convert.output.cents"
+                  },
+                  "op": "gt",
+                  "right": {
+                    "value": 100000
+                  }
+                },
+                {
+                  "left": {
+                    "ref": "inputs.currency"
+                  },
+                  "op": "in",
+                  "right": {
+                    "value": ["JPY"]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "known",
+            "when": {
+              "left": {
+                "ref": "inputs.city"
+              },
+              "op": "startsWith",
+              "right": {
+                "value": "上"
+              }
+            }
+          }
+        ]
+      },
+      "inputs": {},
+      "policy": {
+        "onError": "fail"
+      },
+      "in": [
+        {
+          "from": "convert",
+          "port": "ok"
+        },
+        {
+          "from": "lookup",
+          "port": "ok"
+        }
+      ],
+      "out": {
+        "large": ["confirm"],
+        "known": ["note"],
+        "else": ["note"]
+      },
+      "refs": ["convert"]
+    },
+    {
+      "id": "confirm",
+      "type": "core/human",
+      "typeVersion": 1,
+      "params": {
+        "decisions": [
+          {
+            "id": "approve",
+            "label": "同意"
+          }
+        ],
+        "form": {
+          "type": "object",
+          "properties": {
+            "note": {
+              "type": "string",
+              "title": "说明",
+              "maxLength": 200,
+              "default": ""
+            },
+            "urgent": {
+              "type": "boolean",
+              "title": "加急"
+            }
+          },
+          "required": []
+        }
+      },
+      "inputs": {},
+      "policy": {
+        "timeoutMs": 3600000,
+        "onError": "fail"
+      },
+      "in": [
+        {
+          "from": "check",
+          "port": "large"
+        }
+      ],
+      "out": {
+        "approve": ["note"],
+        "timeout": ["note"]
+      },
+      "refs": []
+    },
+    {
+      "id": "note",
+      "type": "core/compose",
+      "typeVersion": 1,
+      "params": {},
+      "inputs": {
+        "text": {
+          "template": "换算后 {{ nodes.convert.output.cents }} 分，按 {{ nodes.convert.output.rate }} 算"
+        },
+        "source": {
+          "ref": "nodes.lookup.output.hits.0.title",
+          "default": null
+        },
+        "tags": {
+          "value": {
+            "来源": ["mcp", null, true, -3],
+            "": {}
+          }
+        }
+      },
+      "policy": {
+        "onError": "fail"
+      },
+      "in": [
+        {
+          "from": "check",
+          "port": "else"
+        },
+        {
+          "from": "check",
+          "port": "known"
+        },
+        {
+          "from": "confirm",
+          "port": "approve"
+        },
+        {
+          "from": "confirm",
+          "port": "timeout"
+        }
+      ],
+      "out": {
+        "ok": []
+      },
+      "refs": ["convert", "lookup"]
+    }
+  ],
+  "entry": ["convert", "lookup"],
+  "outputs": {
+    "text": {
+      "ref": "nodes.note.output.text",
+      "default": "没有结果"
+    }
+  }
+}

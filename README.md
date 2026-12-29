@@ -167,6 +167,7 @@ projects/edge-gateway/rust/  面向工作台的 Rust 网关
 projects/edge-policy-rust/   策略边车与 Webhook 校验
 projects/stage12/            企业智能运营工作台的 React 主应用、Node BFF、Python 知识服务、Go 执行器、Java 企业连接器、Tauri 桌面端与发布演练
 packages/contracts/          第 12 阶段共享的 API、事件与错误契约
+packages/studio-contracts/   第 13 阶段「智能体工作台」的契约：JSON Schema、五种语言的类型、共用样例、内部接口
 scripts/                     仓库级检查：内容、体积、判题、密钥、Python 规范；分批运行 ESLint（scripts/lint）；新课骨架（scripts/new-lesson）
 docs/                        需求文档、课程大纲、技术方案、测试方案、课程编写规范
 ```

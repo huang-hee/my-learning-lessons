@@ -1,0 +1,152 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "能力宿主",
+    "version": "1",
+    "description": "编译工作流定义、运行插件的 WASM 模块。只给内部服务用。错误都是 ErrorResponse。这是草稿：没写死的字段和错误码由第一个实现它的流程定稿，同时改两端和这里。"
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "security": [{ "serviceToken": [] }],
+  "paths": {
+    "/compile": {
+      "post": {
+        "operationId": "compile",
+        "summary": "把定义编译成计划",
+        "description": "编译接口是冻结的，请求和响应就是 compile.schema.json。定义有问题也回 200，ok 是 false，问题在 diagnostics 里。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "../schemas/compile.schema.json#/$defs/CompileRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "编译的结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/compile.schema.json#/$defs/CompileResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request：请求本身不合规，比如少了 catalog",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/wasm/run": {
+      "post": {
+        "operationId": "runWasm",
+        "summary": "运行一次插件",
+        "description": "每次调用新起一个实例。限制和几种失败见契约包 README 的「插件调用 ABI」。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["invocation"],
+                "properties": {
+                  "invocation": {
+                    "$ref": "../schemas/plugin-abi.schema.json#/$defs/Invocation",
+                    "description": "原样写进插件的标准输入"
+                  },
+                  "limits": {
+                    "$ref": "../schemas/plugin-manifest.schema.json#/$defs/Limits",
+                    "description": "清单里这个工具的 limits，没写的用上限"
+                  }
+                },
+                "description": "还要说明运行哪个插件的哪个模块、授权了哪些权限，这几个字段由做 13.29、13.30 的流程定"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "插件正常结束：它写到标准输出的那份 JSON",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/plugin-abi.schema.json#/$defs/Result" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "default": {
+            "description": "没有跑成。宿主判出来的失败，code 是 PluginErrorCode 里的一种",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" },
+                    {
+                      "properties": {
+                        "error": {
+                          "properties": {
+                            "code": {
+                              "anyOf": [
+                                {
+                                  "$ref": "../schemas/plugin-abi.schema.json#/$defs/PluginErrorCode"
+                                },
+                                { "enum": ["invalid_request"] }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "health",
+        "summary": "就绪检查",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "可以接请求了",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["status"],
+                  "properties": { "status": { "const": "ok" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "serviceToken": { "type": "http", "scheme": "bearer", "description": "内部服务之间的令牌" }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "unauthorized：没有令牌或令牌不对",
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+          }
+        }
+      }
+    },
+    "schemas": {}
+  }
+}

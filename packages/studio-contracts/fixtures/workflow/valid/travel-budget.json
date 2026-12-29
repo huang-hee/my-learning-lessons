@@ -1,0 +1,197 @@
+{
+  "schemaVersion": 1,
+  "name": "travel-budget",
+  "title": "差旅预算",
+  "inputs": {
+    "type": "object",
+    "properties": {
+      "cents": {
+        "type": "integer",
+        "minimum": 1,
+        "title": "金额（分）"
+      },
+      "currency": {
+        "type": "string",
+        "enum": ["USD", "JPY"],
+        "default": "USD"
+      },
+      "city": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 20,
+        "description": "目的地"
+      }
+    },
+    "required": ["cents", "currency", "city"]
+  },
+  "outputs": {
+    "text": {
+      "ref": "nodes.note.output.text",
+      "default": "没有结果"
+    }
+  },
+  "nodes": [
+    {
+      "id": "lookup",
+      "type": "core/tool",
+      "typeVersion": 1,
+      "params": {
+        "tool": "mcp/knowledge/search.v2"
+      },
+      "inputs": {
+        "query": {
+          "template": "{{ inputs.city }} 差旅标准"
+        },
+        "limit": {
+          "value": 3
+        }
+      }
+    },
+    {
+      "id": "convert",
+      "type": "fx-rate/convert",
+      "typeVersion": 1,
+      "inputs": {
+        "cents": {
+          "ref": "inputs.cents"
+        },
+        "currency": {
+          "ref": "inputs.currency"
+        }
+      }
+    },
+    {
+      "id": "check",
+      "type": "core/branch",
+      "typeVersion": 1,
+      "params": {
+        "cases": [
+          {
+            "id": "large",
+            "when": {
+              "any": [
+                {
+                  "left": {
+                    "ref": "nodes.convert.output.cents"
+                  },
+                  "op": "gt",
+                  "right": {
+                    "value": 100000
+                  }
+                },
+                {
+                  "left": {
+                    "ref": "inputs.currency"
+                  },
+                  "op": "in",
+                  "right": {
+                    "value": ["JPY"]
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "id": "known",
+            "when": {
+              "left": {
+                "ref": "inputs.city"
+              },
+              "op": "startsWith",
+              "right": {
+                "value": "上"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "confirm",
+      "type": "core/human",
+      "typeVersion": 1,
+      "params": {
+        "decisions": [
+          {
+            "id": "approve",
+            "label": "同意"
+          }
+        ],
+        "form": {
+          "type": "object",
+          "properties": {
+            "note": {
+              "type": "string",
+              "title": "说明",
+              "maxLength": 200,
+              "default": ""
+            },
+            "urgent": {
+              "type": "boolean",
+              "title": "加急"
+            }
+          },
+          "required": []
+        }
+      },
+      "policy": {
+        "timeoutMs": 3600000
+      }
+    },
+    {
+      "id": "note",
+      "type": "core/compose",
+      "typeVersion": 1,
+      "inputs": {
+        "text": {
+          "template": "换算后 {{ nodes.convert.output.cents }} 分，按 {{ nodes.convert.output.rate }} 算"
+        },
+        "source": {
+          "ref": "nodes.lookup.output.hits.0.title",
+          "default": null
+        },
+        "tags": {
+          "value": {
+            "来源": ["mcp", null, true, -3],
+            "": {}
+          }
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "lookup",
+      "to": "check"
+    },
+    {
+      "from": "convert",
+      "to": "check"
+    },
+    {
+      "from": "check",
+      "port": "large",
+      "to": "confirm"
+    },
+    {
+      "from": "check",
+      "port": "known",
+      "to": "note"
+    },
+    {
+      "from": "check",
+      "port": "else",
+      "to": "note"
+    },
+    {
+      "from": "confirm",
+      "port": "approve",
+      "to": "note"
+    },
+    {
+      "from": "confirm",
+      "port": "timeout",
+      "to": "note"
+    }
+  ]
+}

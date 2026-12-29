@@ -6,6 +6,7 @@ import {
   validateAgent,
   validateBinding,
   validateBindings,
+  validateCompileResponse,
   validateCondition,
   validateDiagnostic,
   validateExecutorMessage,
@@ -194,7 +195,7 @@ test('模板：占位去掉两端空格后是引用路径，不合规时指到�
   assert.deepEqual(pointers(validateGuardCondition(compare('{{ inputs.a }}'))), ['/right']);
 });
 
-test('模板：定义和计划里 inputs、outputs、body.output 都查，字面值里的不查', () => {
+test('模板：定义、计划、编译响应里 inputs、outputs、body.output 都查，字面值里的不查', () => {
   const bad = { template: '{{ nodes.read }}' };
   const definition = workflow();
   definition.outputs = { summary: bad };
@@ -219,6 +220,14 @@ test('模板：定义和计划里 inputs、outputs、body.output 都查，字面
   plan.nodes[1].inputs.text = bad;
   plan.outputs.summary = bad;
   assert.deepEqual(pointers(validatePlan(plan)), ['/nodes/1/inputs/text', '/outputs/summary']);
+  plan.nodes[0].policy.retry = { max: 2, backoffMs: 500, factor: 2, maxBackoffMs: 499 };
+  const response = { ok: true, plan, outputsType: { type: 'object' }, diagnostics: [] };
+  const found = ['/nodes/0/policy/retry/maxBackoffMs', '/nodes/1/inputs/text', '/outputs/summary'];
+  assert.deepEqual(pointers(validatePlan(plan)), found);
+  assert.deepEqual(
+    pointers(validateCompileResponse(response)),
+    found.map((pointer) => `/plan${pointer}`),
+  );
 });
 
 test('诊断：警告只有两种，级别不能写反', () => {
@@ -295,7 +304,7 @@ test('事件：智能体运行的几种也认', () => {
   );
 });
 
-test('事件：工作流的 run.started 可以带工作区和 traceparent，智能体的不带', () => {
+test('事件：工作流的 run.started 可以带工作区和 traceparent，智能体的不带；候选没有版本号', () => {
   const hash = `sha256:${'0'.repeat(64)}`;
   const base = { event_schema: 1, locked: [], depth: 0 };
   const flow = { ...base, kind: 'workflow', definition: { name: 'demo', hash }, inputs: {} };
@@ -309,6 +318,12 @@ test('事件：工作流的 run.started 可以带工作区和 traceparent，智�
     '/data/workspace_id',
   ]);
   assert.deepEqual(started(agent), []);
+  const candidate = { ...agent, agent: { name: 'reviewer', hash } };
+  assert.deepEqual(started(candidate), []);
+  for (const version of [0, null, '1']) {
+    const wrong = { ...agent, agent: { ...agent.agent, version } };
+    assert.deepEqual(pointers(started(wrong)), ['/data/agent/version']);
+  }
   assert.deepEqual(pointers(started({ ...agent, workspace_id: 'ws_demo', traceparent })), [
     '/data/traceparent',
     '/data/workspace_id',
@@ -356,6 +371,45 @@ test('事件：data 按 UTF-8 字节数限制在 32 KiB', () => {
   rejects(
     validateRunEvent,
     event('message.delta', { message_id: 'msg_1', delta: '上'.repeat(11000) }),
+  );
+});
+
+test('事件：data 套得太深时报到 /data，不抛异常', () => {
+  const nested = (depth) => {
+    const output = JSON.parse(`{"items":${'['.repeat(depth)}${']'.repeat(depth)}}`);
+    return event('node.completed', { node: 'a', attempt: 1, port: 'ok', output });
+  };
+  accepts(validateRunEvent, nested(1000));
+  // 文本约 16 KB，没到大小的上限
+  assert.deepEqual(validateRunEvent(nested(8000)), [
+    { pointer: '/data', message: 'data 嵌套太深，写不成 JSON' },
+  ]);
+});
+
+test('自由值里超出双精度范围的数都指到位置，套得多深都行', () => {
+  const value = JSON.parse('{ "a/b": [1.5, 1e400], "c": { "d": -1e400 }, "e": 1e308, "f": null }');
+  const found = ['/a~1b/1', '/c/d'];
+  const under = (prefix) => found.map((pointer) => `${prefix}${pointer}`);
+  assert.deepEqual(
+    pointers(
+      validateRunEvent(
+        event('node.completed', { node: 'a', attempt: 1, port: 'ok', output: value }),
+      ),
+    ),
+    under('/data/output'),
+  );
+  const complete = { executor_id: 'exe_a1', generation: 1, port: 'ok', output: value };
+  assert.deepEqual(
+    pointers(validateExecutorMessage('CompleteRequest', complete)),
+    under('/output'),
+  );
+  assert.deepEqual(pointers(validatePluginResult({ ok: true, output: value })), under('/output'));
+
+  const depth = 100_000;
+  const deep = JSON.parse(`${'['.repeat(depth)}1${']'.repeat(depth)}`);
+  assert.deepEqual(
+    validateExecutorMessage('CompleteRequest', { ...complete, output: { deep } }),
+    [],
   );
 });
 
@@ -412,8 +466,35 @@ test('插件清单：名字、包内路径、权限、依赖的写法', () => {
     ...extra,
   });
   accepts(validatePluginManifest, manifest({ dependencies: { base: '^1.2.0', other: '1.0.0' } }));
-  accepts(validatePluginManifest, manifest({}, { wasm: 'a..b/..c', limits: { memoryMb: 8 } }));
-  for (const wasm of ['/a.wasm', '../a.wasm', 'a/../b.wasm', 'a/..', '..', '']) {
+  for (const wasm of ['a..b/..c', '...', '.a/b.', '~/a b', '%2e%2e/汇率', 'a\u0085']) {
+    accepts(validatePluginManifest, manifest({}, { wasm, limits: { memoryMb: 8 } }));
+  }
+  for (const wasm of [
+    '/a.wasm',
+    '../a.wasm',
+    'a/../b.wasm',
+    'a/..',
+    '..',
+    '',
+    'a\n/../b',
+    'a\u2028/..',
+    '.',
+    './a',
+    'a/./b',
+    'a/.',
+    'a//b',
+    'a/',
+    '/',
+    'a\\b',
+    '..\\a',
+    'C:/a',
+    'a:b',
+    ...['\0', '\t', '\n', '\r', '\u001f', '\u007f', '\u2028', '\u2029'].flatMap((char) => [
+      `a${char}b`,
+      `${char}/a`,
+      `a/b${char}`,
+    ]),
+  ]) {
     rejects(validatePluginManifest, manifest({}, { wasm }));
   }
   rejects(validatePluginManifest, manifest({}, { limits: { timeoutMs: 5001 } }));

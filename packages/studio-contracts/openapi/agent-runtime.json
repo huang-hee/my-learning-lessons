@@ -1,0 +1,595 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "智能体运行时",
+    "version": "1",
+    "description": "Agent Core 规格（projects/agent-core/spec/openapi.yaml）的全部接口，加上工作台多出来的几样：发起运行时的 agent、parent、depth、ancestry，读某一步的上下文，核对 Skill 包。跨域预检、鉴权、id 的规则都照 Agent Core 规格，这里不重写。这是草稿：没写死的字段和错误码由第一个实现它的流程定稿，同时改两端和这里。"
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "security": [{ "apiKey": [] }],
+  "paths": {
+    "/v1/runs": {
+      "post": {
+        "operationId": "createAgentRun",
+        "summary": "发起智能体运行",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "同一密钥下唯一",
+            "schema": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[!-~]+$" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateAgentRunRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "幂等重放：同一个 Idempotency-Key、同样的内容，返回原来那次的当前状态",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RunResponse" } }
+            }
+          },
+          "201": {
+            "description": "新建的运行，status 是 queued",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RunResponse" } }
+            }
+          },
+          "400": {
+            "description": "invalid_request。智能体的引用解析不到时也不开始运行，说明里写明是哪一个",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "idempotency_conflict（同键不同内容）或 session_busy（会话有没结束的运行）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+                }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}": {
+      "get": {
+        "operationId": "getAgentRun",
+        "summary": "看运行现在的状态",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "description": "普通字符串，格式不对和不存在一样回 404",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "当前状态",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RunResponse" } }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/events": {
+      "get": {
+        "operationId": "streamAgentRunEvents",
+        "summary": "读运行的事件流",
+        "description": "先补发游标之后的，再接着推新的，发完终态事件关闭连接。",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "description": "普通字符串，格式不对和不存在一样回 404",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "只要序号大于它的，默认 0。带了 Last-Event-ID 时忽略",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "description": "最后收到的事件序号，优先于 after",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "一个事件一帧：id 是 seq，event 是 type，data 是一行 JSON 写的整个信封",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string",
+                  "contentMediaType": "application/json",
+                  "contentSchema": { "$ref": "../schemas/run-event.schema.json" }
+                }
+              }
+            }
+          },
+          "204": { "description": "运行已经到终态，游标之后没有事件了。不要再重连。" },
+          "400": {
+            "description": "invalid_cursor：游标不是非负整数，或比最后一个序号还大",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/context/{step}": {
+      "get": {
+        "operationId": "getRunContext",
+        "summary": "看某一步发给模型的上下文，连同每一段的正文",
+        "description": "那一步 context.assembled 的 data，segments 的每一项多一个 text。工作台 API 原样转给前端。正文只在这里有，不走事件流。",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "description": "普通字符串，格式不对和不存在一样回 404",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "step",
+            "in": "path",
+            "required": true,
+            "description": "context.assembled 的 step",
+            "schema": { "type": "integer", "minimum": 0 }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "这一步的上下文",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RunContext" } }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": {
+            "description": "not_found：没有这次运行，或没有这一步",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+                }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/cancel": {
+      "post": {
+        "operationId": "cancelAgentRun",
+        "summary": "取消运行",
+        "description": "已经结束的不变，照样回 200。",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "description": "普通字符串，格式不对和不存在一样回 404",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "现在的状态",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RunResponse" } }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/runs/{run_id}/approvals/{call_id}": {
+      "post": {
+        "operationId": "resolveApproval",
+        "summary": "确认或拒绝一次工具调用",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "description": "普通字符串，格式不对和不存在一样回 404",
+            "schema": { "type": "string" }
+          },
+          { "name": "call_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["decision"],
+                "properties": {
+                  "decision": { "enum": ["approve", "reject"] },
+                  "arguments": {
+                    "type": "object",
+                    "description": "只在 approve 时能写，换掉模型给的参数"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "记下决定之后的状态；同样的决定重复提交也是 200",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RunResponse" } }
+            }
+          },
+          "400": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": {
+            "description": "approval_conflict（已经有了别的决定）或 run_not_waiting_approval（没有在等这次调用的确认）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_tool_arguments：换上的参数不符合工具的声明",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+                }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/sessions/{session_id}/messages": {
+      "get": {
+        "operationId": "listMessages",
+        "summary": "看会话的消息",
+        "parameters": [
+          { "name": "session_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "按写入的先后",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["messages"],
+                  "properties": {
+                    "messages": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "../../../projects/agent-core/spec/schemas/message.schema.json"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/notes": {
+      "get": {
+        "operationId": "listNotes",
+        "summary": "列出笔记",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "这一页最多几条",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "description": "只要这条笔记之后的，取上一页的 next_after",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "一页笔记，从早到晚",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["notes", "next_after"],
+                  "properties": {
+                    "notes": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "../../../projects/agent-core/spec/schemas/note.schema.json"
+                      }
+                    },
+                    "next_after": {
+                      "type": ["string", "null"],
+                      "description": "后面还有时是这一页最后一条的 id"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_request（limit 不合规）或 invalid_cursor（没有 after 指的那条）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/notes/{note_id}": {
+      "get": {
+        "operationId": "getNote",
+        "summary": "看一条笔记",
+        "parameters": [
+          { "name": "note_id", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "笔记",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["note"],
+                  "properties": {
+                    "note": { "$ref": "../../../projects/agent-core/spec/schemas/note.schema.json" }
+                  }
+                }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/v1/skills/inspect": {
+      "post": {
+        "operationId": "inspectSkill",
+        "summary": "核对一个 Skill 包",
+        "description": "只看不存。请求体是归档（zip）的字节，根上是 SKILL.md。导入 Skill、比较两个版本时用。解开后的总大小、文件个数、单个文件大小的上限由做 13.20 的流程定，写在这里。",
+        "requestBody": { "required": true, "content": { "application/zip": {} } },
+        "responses": {
+          "200": {
+            "description": "合规",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SkillInspection" } }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "422": {
+            "description": "不合规，message 写明原因：不是 zip、根上没有 SKILL.md、头部不合规、路径出了包、有符号链接、超过上限",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "../schemas/common.schema.json#/$defs/ErrorResponse" }
+              }
+            }
+          },
+          "500": { "$ref": "#/components/responses/InternalError" }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "health",
+        "summary": "就绪检查",
+        "security": [],
+        "responses": { "200": { "description": "可以接请求了。响应体不做约定" } }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apiKey": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "运行、会话和笔记归属创建它的那个密钥"
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "unauthorized：没有密钥或密钥不对",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "not_found：不存在，或属于别的密钥",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "internal_error",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "../../../projects/agent-core/spec/schemas/error-response.schema.json"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "CreateAgentRunRequest": {
+        "type": "object",
+        "description": "这次运行有没有人能确认工具调用，用哪个字段写由做 13.19 的流程定。不写时照 Agent Core 规格等人确认",
+        "required": ["input"],
+        "properties": {
+          "input": { "type": "string", "minLength": 1, "maxLength": 8000 },
+          "session_id": {
+            "type": ["string", "null"],
+            "description": "不写或写 null 时新建会话，不存在时回 404"
+          },
+          "agent": {
+            "description": "智能体的名字，或已经冻结的快照。快照里有哪些字段由做 13.17 的流程定",
+            "oneOf": [
+              { "$ref": "../schemas/common.schema.json#/$defs/AssetName" },
+              { "type": "object" }
+            ]
+          },
+          "parent": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["run_id"],
+            "properties": {
+              "run_id": { "$ref": "../schemas/common.schema.json#/$defs/RunId" },
+              "node": { "$ref": "../schemas/common.schema.json#/$defs/NodePath" }
+            },
+            "description": "由哪次运行的哪个节点发起。上级是智能体运行时没有 node"
+          },
+          "depth": { "type": "integer", "minimum": 0, "maximum": 5, "description": "最外层是 0" },
+          "ancestry": {
+            "type": "array",
+            "description": "从最外层到父运行，依次是哪些流程和智能体。查有没有绕回自己",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "name"],
+              "properties": {
+                "kind": { "enum": ["workflow", "agent"] },
+                "name": { "$ref": "../schemas/common.schema.json#/$defs/AssetName" }
+              }
+            }
+          }
+        }
+      },
+      "RunResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run"],
+        "properties": {
+          "run": { "$ref": "../../../projects/agent-core/spec/schemas/run.schema.json" }
+        }
+      },
+      "RunContext": {
+        "type": "object",
+        "required": ["step", "budget_chars", "segments"],
+        "properties": {
+          "step": { "$ref": "../schemas/common.schema.json#/$defs/Count" },
+          "budget_chars": { "$ref": "../schemas/common.schema.json#/$defs/Count" },
+          "segments": {
+            "type": "array",
+            "description": "按发给模型的先后，没进请求的段也在里面",
+            "items": {
+              "type": "object",
+              "required": ["kind", "source", "chars", "text"],
+              "properties": { "text": { "type": "string", "description": "这一段的正文" } },
+              "description": "其余字段同 context.assembled 的 segments"
+            }
+          }
+        }
+      },
+      "SkillInspection": {
+        "type": "object",
+        "required": ["name", "description", "files"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "SKILL.md 头部的 name，要和资产的名字相同"
+          },
+          "description": { "type": "string" },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "size", "hash"],
+              "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "size": { "type": "integer", "minimum": 0, "description": "字节数" },
+                "hash": { "$ref": "../schemas/common.schema.json#/$defs/Hash" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

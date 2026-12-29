@@ -1,4 +1,5 @@
-// Package contract 是智能体工作台契约的 Go 类型：工作流定义、执行计划、运行事件、执行器协议。
+// Package contract 是智能体工作台契约的 Go 类型：工作流定义、执行计划、运行事件、执行器协议、
+// 插件清单、规则、智能体定义。
 //
 // 读用 DecodeAsset（资产正文，不认识的字段报错）或 DecodeMessage（事件和协议消息，不认识的字段忽略），
 // 写用 Encode。不直接用 encoding/json：它不分大小写地对字段名，把 null 当成没写，
@@ -11,7 +12,9 @@
 //	keys:"规则名"           map 的键的格式
 //	enum:"a,b"             只能取这几个值
 //	size:"下限,上限"        整数的范围，字符串的码点数，数组的项数；空着表示不限
-//	raw:"object|literal"   原样留着的 JSON：任意对象，或资产正文里的任意值（数字只能是整数）
+//	unique:"true"          数组里不能有重复的项
+//	raw:"…"               原样留着的 JSON：object 任意对象，nullable 对象或 null，any 任意值，
+//	                       literal 资产正文里的任意值（数字只能是整数）
 package contract
 
 import (
@@ -85,8 +88,28 @@ func (b Binding) validateRef(refs *regexp.Regexp) error {
 		return errors.New("default 只能和 ref 一起写")
 	case b.Ref != "" && !refs.MatchString(b.Ref):
 		return fmt.Errorf("引用路径 %q 不合规", b.Ref)
+	case b.Template != nil:
+		return validateTemplate(*b.Template, refs)
 	}
 	return nil
+}
+
+// validateTemplate 从 {{ 到它后面最近的 }} 是一处占位，去掉两端的空格后要是一条引用路径。
+func validateTemplate(template string, refs *regexp.Regexp) error {
+	for {
+		_, rest, found := strings.Cut(template, "{{")
+		if !found {
+			return nil
+		}
+		path, after, closed := strings.Cut(rest, "}}")
+		if !closed {
+			return errors.New("模板里的 {{ 后面没有 }}")
+		}
+		if !refs.MatchString(strings.Trim(path, " ")) {
+			return fmt.Errorf("模板里的 {{%s}} 不是引用路径", path)
+		}
+		template = after
+	}
 }
 
 // Condition 是比较（Left、Op、Right）、All、Any、Not 四种之一。
@@ -270,7 +293,7 @@ type Plan struct {
 	Definition  PlanDefinition     `json:"definition"`
 	Inputs      TypeDescriptor     `json:"inputs"`
 	Nodes       []PlanNode         `json:"nodes" size:"1,500"`
-	Entry       []string           `json:"entry" check:"node_id" size:"1,"`
+	Entry       []string           `json:"entry" check:"node_id" size:"1," unique:"true"`
 	Outputs     map[string]Binding `json:"outputs,omitempty" keys:"field_name"`
 	// Hash 由工作台 API 填，别处当作不透明的键，不重算
 	Hash string `json:"hash,omitempty" check:"hash"`
@@ -308,11 +331,18 @@ type PlanNode struct {
 	Policy      PlanPolicy                 `json:"policy"`
 	// Kind 是任务的路由字段，要交给执行器的节点才有
 	Kind string   `json:"kind,omitempty" check:"task_kind"`
-	In   []InEdge `json:"in"`
+	In   []InEdge `json:"in" unique:"true"`
 	// Out 是出口 → 后继节点 id，没有连线的出口是空数组
-	Out  map[string][]string `json:"out" keys:"node_id" check:"node_id"`
-	Refs []string            `json:"refs" check:"node_id"`
+	Out  map[string][]string `json:"out" keys:"node_id" check:"node_id" unique:"true"`
+	Refs []string            `json:"refs" check:"node_id" unique:"true"`
 	Body *PlanBody           `json:"body,omitempty"`
+}
+
+func (n PlanNode) validateSelf() error {
+	if len(n.Out) == 0 {
+		return errors.New("out 里至少要有一个出口")
+	}
+	return nil
 }
 
 type PlanPolicy struct {
@@ -345,7 +375,7 @@ type InEdge struct {
 
 type PlanBody struct {
 	Nodes  []PlanNode         `json:"nodes" size:"1,500"`
-	Entry  []string           `json:"entry" check:"node_id" size:"1,"`
+	Entry  []string           `json:"entry" check:"node_id" size:"1," unique:"true"`
 	Output map[string]Binding `json:"output" keys:"field_name"`
 }
 
@@ -389,6 +419,17 @@ var eventData = map[string]reflect.Type{
 	"run.completed":        reflect.TypeFor[RunCompleted](),
 	"run.failed":           reflect.TypeFor[RunFailed](),
 	"run.cancelled":        reflect.TypeFor[RunCancelled](),
+
+	"message.delta":          reflect.TypeFor[MessageDelta](),
+	"message.completed":      reflect.TypeFor[MessageCompleted](),
+	"tool.requested":         reflect.TypeFor[ToolRequested](),
+	"tool.approval_required": reflect.TypeFor[ToolApprovalRequired](),
+	"tool.approval_resolved": reflect.TypeFor[ToolApprovalResolved](),
+	"tool.completed":         reflect.TypeFor[ToolCompleted](),
+	"tool.failed":            reflect.TypeFor[ToolFailed](),
+	"context.assembled":      reflect.TypeFor[ContextAssembled](),
+	"guard.decided":          reflect.TypeFor[GuardDecided](),
+	"skill.loaded":           reflect.TypeFor[SkillLoaded](),
 }
 
 func (e Event) validateSelf() error {
@@ -452,9 +493,10 @@ type RunDefinition struct {
 	Hash    string `json:"hash" check:"hash"`
 }
 
+// RunAgent 的 Version 只有发布时评测跑的候选不写，它还不是版本。
 type RunAgent struct {
 	Name    string `json:"name" check:"asset_name"`
-	Version int    `json:"version" size:"1,"`
+	Version int    `json:"version,omitempty" size:"1,"`
 	Hash    string `json:"hash" check:"hash"`
 }
 
@@ -482,9 +524,10 @@ func (l LockedAsset) validateSelf() error {
 	return nil
 }
 
+// ParentRun 的 Node 在上级是智能体运行时没有。
 type ParentRun struct {
 	RunID string `json:"run_id" check:"run_id"`
-	Node  string `json:"node" check:"node_path"`
+	Node  string `json:"node,omitempty" check:"node_path"`
 }
 
 type Ancestor struct {
@@ -495,7 +538,7 @@ type Ancestor struct {
 // DerivedFrom 是局部运行沿用哪次运行的哪些节点。
 type DerivedFrom struct {
 	RunID  string   `json:"run_id" check:"run_id"`
-	Pinned []string `json:"pinned" check:"node_path"`
+	Pinned []string `json:"pinned" check:"node_path" unique:"true"`
 }
 
 type NodeScheduled struct {
@@ -692,6 +735,118 @@ func exactlyOne(name string, inline json.RawMessage, ref string) error {
 	return nil
 }
 
+// ---- 智能体运行的事件 ----
+
+type MessageDelta struct {
+	MessageID string `json:"message_id" check:"message_id"`
+	Delta     string `json:"delta" size:"1,"`
+}
+
+type MessageCompleted struct {
+	MessageID string `json:"message_id" check:"message_id"`
+	Content   string `json:"content" size:"1,"`
+}
+
+// ToolRequested 的 Arguments 是对象；模型给的不是合法 JSON 时是 null，原文在 RawArguments。
+type ToolRequested struct {
+	CallID       string          `json:"call_id" check:"call_id"`
+	Name         string          `json:"name"`
+	Arguments    json.RawMessage `json:"arguments" raw:"nullable"`
+	RawArguments *string         `json:"raw_arguments,omitempty"`
+}
+
+func (t ToolRequested) validateSelf() error {
+	if string(t.Arguments) == "null" && t.RawArguments == nil {
+		return errors.New("arguments 是 null 时要有 raw_arguments")
+	}
+	return nil
+}
+
+type ToolApprovalRequired struct {
+	CallID    string          `json:"call_id" check:"call_id"`
+	Name      string          `json:"name" size:"1,"`
+	Arguments json.RawMessage `json:"arguments" raw:"object"`
+}
+
+type ToolApprovalResolved struct {
+	CallID    string          `json:"call_id" check:"call_id"`
+	Decision  string          `json:"decision" enum:"approve,reject"`
+	Arguments json.RawMessage `json:"arguments" raw:"object"`
+}
+
+type ToolCompleted struct {
+	CallID string          `json:"call_id" check:"call_id"`
+	Result json.RawMessage `json:"result" raw:"any"`
+}
+
+type ToolFailed struct {
+	CallID string    `json:"call_id" check:"call_id"`
+	Error  ToolError `json:"error"`
+}
+
+type ToolError struct {
+	Code    string `json:"code" size:"1,"`
+	Message string `json:"message"`
+}
+
+// ContextAssembled 是一步请求的上下文，Segments 按发给模型的先后排。
+type ContextAssembled struct {
+	Step        int              `json:"step" size:"0,"`
+	BudgetChars int              `json:"budget_chars" size:"0,"`
+	Segments    []ContextSegment `json:"segments"`
+}
+
+// ContextSegment 的 Trimmed、OverriddenBy、Inactive 至多带一个，带了就是没进这次请求。
+type ContextSegment struct {
+	// Kind 不是枚举，不认识的照常列出来
+	Kind         string `json:"kind" check:"word"`
+	Source       string `json:"source" size:"1,"`
+	Scope        string `json:"scope,omitempty" enum:"global,workspace,agent"`
+	Version      int    `json:"version,omitempty" size:"1,"`
+	Hash         string `json:"hash,omitempty" check:"hash"`
+	Chars        int    `json:"chars" size:"0,"`
+	Pinned       bool   `json:"pinned,omitempty"`
+	Trimmed      bool   `json:"trimmed,omitempty"`
+	OverriddenBy string `json:"overridden_by,omitempty" enum:"workspace,agent"`
+	Inactive     string `json:"inactive,omitempty" check:"word"`
+}
+
+func (c ContextSegment) validateSelf() error {
+	marks := 0
+	for _, present := range []bool{c.Trimmed, c.OverriddenBy != "", c.Inactive != ""} {
+		if present {
+			marks++
+		}
+	}
+	if marks > 1 {
+		return errors.New("trimmed、overridden_by、inactive 至多带一个")
+	}
+	return nil
+}
+
+type GuardDecided struct {
+	CallID string `json:"call_id" check:"call_id"`
+	Tool   string `json:"tool" size:"1,"`
+	Effect string `json:"effect" enum:"allow,confirm,deny"`
+	// Rule 是起作用的那条规则，没有规则命中时没有
+	Rule *DecidingRule `json:"rule,omitempty"`
+}
+
+type DecidingRule struct {
+	Name    string `json:"name" check:"asset_name"`
+	Version int    `json:"version" size:"1,"`
+	Scope   string `json:"scope" enum:"global,workspace,agent"`
+}
+
+type SkillLoaded struct {
+	Name    string `json:"name" size:"1,"`
+	Version int    `json:"version" size:"1,"`
+	// Layer 2 是正文，3 是附带的文件
+	Layer int    `json:"layer" size:"2,3"`
+	Chars int    `json:"chars" size:"0,"`
+	By    string `json:"by" enum:"model,user"`
+}
+
 // ---- 执行器协议 ----
 
 type ClaimRequest struct {
@@ -808,6 +963,221 @@ const (
 	CodeOutputTooLarge  = "output_too_large" // 413
 )
 
+// ---- 插件清单 ----
+
+// PluginManifest 是包里的 plugin.json。
+type PluginManifest struct {
+	ManifestVersion int                `json:"manifestVersion" size:"1,1"`
+	Name            string             `json:"name" check:"plugin_name"`
+	Version         string             `json:"version" check:"semver"`
+	Title           string             `json:"title" size:"1,80"`
+	Description     *string            `json:"description,omitempty" size:",2000"`
+	Engine          PluginEngine       `json:"engine"`
+	Contributes     *PluginContributes `json:"contributes,omitempty"`
+	Permissions     PluginPermissions  `json:"permissions"`
+	// Dependencies 是插件名 → 版本范围：确切的 1.2.0，或 ^1.2.0
+	Dependencies map[string]string `json:"dependencies,omitempty" keys:"plugin_name" check:"version_range"`
+}
+
+func (p PluginManifest) validateSelf() error {
+	if slices.Contains([]string{"core", "builtin", "local", "wasm", "mcp"}, p.Name) {
+		return fmt.Errorf("插件不能叫 %s", p.Name)
+	}
+	return nil
+}
+
+type PluginEngine struct {
+	ABI int `json:"abi" size:"1,1"`
+}
+
+type PluginContributes struct {
+	Tools     []PluginTool     `json:"tools,omitempty"`
+	NodeTypes []PluginNodeType `json:"nodeTypes,omitempty"`
+	// Skills 每一项是一个目录，Rules 每一项是一个文件，都是包内路径
+	Skills     []string          `json:"skills,omitempty"`
+	Rules      []string          `json:"rules,omitempty"`
+	McpServers []PluginMcpServer `json:"mcpServers,omitempty"`
+}
+
+func (p PluginContributes) validateSelf() error {
+	for _, path := range slices.Concat(p.Skills, p.Rules) {
+		if err := checkPackagePath(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type PluginTool struct {
+	Name        string `json:"name" check:"node_id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	// Wasm 是包内路径
+	Wasm    string          `json:"wasm"`
+	Input   TypeDescriptor  `json:"input"`
+	Output  *TypeDescriptor `json:"output,omitempty"`
+	Effects string          `json:"effects" enum:"read,write"`
+	Limits  *PluginLimits   `json:"limits,omitempty"`
+}
+
+func (p PluginTool) validateSelf() error { return checkPackagePath(p.Wasm) }
+
+// PluginLimits 只能把限制往小里收，没写的用上限。
+type PluginLimits struct {
+	Fuel      int `json:"fuel,omitempty" size:"20000000,1000000000"`
+	TimeoutMs int `json:"timeoutMs,omitempty" size:"100,5000"`
+	MemoryMb  int `json:"memoryMb,omitempty" size:"8,64"`
+}
+
+type PluginNodeType struct {
+	Name  string `json:"name" check:"node_id"`
+	Title string `json:"title" size:"1,80"`
+	// Tool 是 contributes.tools 里某个工具的名字
+	Tool string `json:"tool" check:"node_id"`
+}
+
+// PluginMcpServer 的 Transport 是 stdio 时有 Command，是 http 时有 URL。
+type PluginMcpServer struct {
+	Name      string   `json:"name" check:"plugin_name"`
+	Transport string   `json:"transport" enum:"stdio,http"`
+	Command   []string `json:"command,omitempty" size:"1,"`
+	URL       string   `json:"url,omitempty" size:"1,"`
+}
+
+func (p PluginMcpServer) validateSelf() error {
+	stdio := p.Transport == "stdio"
+	if stdio != (p.Command != nil) || stdio == (p.URL != "") {
+		return errors.New("stdio 要写 command、不写 url，http 要写 url、不写 command")
+	}
+	return nil
+}
+
+type PluginPermissions struct {
+	// Network 是主机名
+	Network []string `json:"network"`
+	Secrets []string `json:"secrets"`
+	Storage string   `json:"storage" enum:"none,kv"`
+}
+
+func (p PluginPermissions) validateSelf() error {
+	if slices.Contains(p.Network, "") || slices.Contains(p.Secrets, "") {
+		return errors.New("network 和 secrets 里不能有空的项")
+	}
+	return nil
+}
+
+// checkPackagePath：用单个 / 隔开的几段，每段不是空的、. 和 ..，里面没有反斜杠、冒号、控制字符和行分隔符。
+func checkPackagePath(path string) error {
+	ok := !strings.ContainsFunc(path, func(char rune) bool {
+		return char < ' ' || strings.ContainsRune("\\:\u007f\u2028\u2029", char)
+	})
+	for _, part := range strings.Split(path, "/") {
+		ok = ok && part != "" && part != "." && part != ".."
+	}
+	if !ok {
+		return fmt.Errorf("%q 不是包内的相对路径", path)
+	}
+	return nil
+}
+
+// ---- 规则、智能体定义 ----
+
+// Rule 的 Kind 是 instruction 时有 Activation、Text、Priority，是 guard 时有 Match、Effect、Reason。
+type Rule struct {
+	RuleVersion int             `json:"ruleVersion" size:"1,1"`
+	Name        string          `json:"name" check:"asset_name"`
+	Kind        string          `json:"kind" enum:"instruction,guard"`
+	Title       string          `json:"title" size:"1,80"`
+	Scope       string          `json:"scope" enum:"global,workspace,agent"`
+	Locked      *bool           `json:"locked,omitempty"`
+	Activation  *RuleActivation `json:"activation,omitempty"`
+	Text        string          `json:"text,omitempty" size:"1,8000"`
+	// Priority 不写是 50
+	Priority *int       `json:"priority,omitempty" size:"0,100"`
+	Match    *RuleMatch `json:"match,omitempty"`
+	Effect   string     `json:"effect,omitempty" enum:"allow,confirm,deny"`
+	Reason   *string    `json:"reason,omitempty"`
+}
+
+func (r Rule) validateSelf() error {
+	if r.Locked != nil && *r.Locked && r.Scope != "global" {
+		return errors.New("只有 global 的规则可以上锁")
+	}
+	if r.Kind == "guard" {
+		if r.Match == nil || r.Effect == "" {
+			return errors.New("守卫规则要写 match 和 effect")
+		}
+		if r.Activation != nil || r.Text != "" || r.Priority != nil {
+			return errors.New("守卫规则不能写 activation、text、priority")
+		}
+		return nil
+	}
+	if r.Activation == nil || r.Text == "" {
+		return errors.New("说明规则要写 activation 和 text")
+	}
+	if r.Match != nil || r.Effect != "" || r.Reason != nil {
+		return errors.New("说明规则不能写 match、effect、reason")
+	}
+	return nil
+}
+
+type RuleActivation struct {
+	Mode string `json:"mode" enum:"always,tool,manual"`
+	// Tools 只有 Mode 是 tool 时有
+	Tools []string `json:"tools,omitempty" check:"tool_selector" size:"1,"`
+}
+
+func (r RuleActivation) validateSelf() error {
+	if (r.Mode == "tool") != (r.Tools != nil) {
+		return errors.New("mode 是 tool 时要写 tools，别的时候不能写")
+	}
+	return nil
+}
+
+type RuleMatch struct {
+	Tools []string `json:"tools" check:"tool_selector" size:"1,"`
+	// When 里引用的来源只有 args
+	When *Condition `json:"when,omitempty"`
+}
+
+func (r RuleMatch) validateSelf() error {
+	if r.When == nil {
+		return nil
+	}
+	return at("when", r.When.validateDepth(1, patterns["args"]))
+}
+
+type Agent struct {
+	AgentVersion int    `json:"agentVersion" size:"1,1"`
+	Name         string `json:"name" check:"asset_name"`
+	Title        string `json:"title" size:"1,80"`
+	Instructions string `json:"instructions" size:"1,20000"`
+	// Model 是模型档位的名字，不写用默认的
+	Model  string           `json:"model,omitempty" size:"1,"`
+	Tools  []string         `json:"tools" check:"agent_tool"`
+	Rules  []RuleReference  `json:"rules,omitempty"`
+	Skills []SkillReference `json:"skills,omitempty"`
+	Limits *AgentLimits     `json:"limits,omitempty"`
+}
+
+// RuleReference、SkillReference 的 Version 不写时，运行开始时定为当时最新的发布版。
+type RuleReference struct {
+	Name    string `json:"name" check:"asset_name"`
+	Version int    `json:"version,omitempty" size:"1,"`
+}
+
+type SkillReference struct {
+	Name    string `json:"name" size:"1,"`
+	Version int    `json:"version,omitempty" size:"1,"`
+}
+
+type AgentLimits struct {
+	// MaxSteps 不写是 8
+	MaxSteps int `json:"maxSteps,omitempty" size:"1,8"`
+	// ContextChars 不写是 24000
+	ContextChars int `json:"contextChars,omitempty" size:"2000,200000"`
+}
+
 // ---- 时间 ----
 
 const timeLayout = "2006-01-02T15:04:05.000Z"
@@ -828,6 +1198,7 @@ func ParseTime(text string) (time.Time, error) {
 // patterns 和 schemas/ 里的格式相同。
 var patterns = map[string]*regexp.Regexp{
 	"asset_name":      regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`),
+	"plugin_name":     regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`),
 	"node_id":         regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`),
 	"field_name":      regexp.MustCompile(`^[a-z][A-Za-z0-9_]{0,31}$`),
 	"node_type":       regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}/[a-z][a-z0-9_]{0,31}$`),
@@ -835,14 +1206,19 @@ var patterns = map[string]*regexp.Regexp{
 	"idempotency_key": regexp.MustCompile(`^run_[A-Za-z0-9_-]{1,124}:` + segment + `(/` + segment + `)*$`),
 	"task_kind":       regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}(/[A-Za-z0-9_.-]{1,64})+$`),
 	"tool_selector":   regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}(/[A-Za-z0-9_.-]{1,64})*/([A-Za-z0-9_.-]{1,64}|\*)$`),
+	"agent_tool":      regexp.MustCompile(`^(` + toolName + `|(workflow|agent)/[a-z][a-z0-9-]{0,62})$`),
 	"event_type":      regexp.MustCompile(`^[a-z]+(\.[a-z_]+)+$`),
 	"run_id":          regexp.MustCompile(`^run_[A-Za-z0-9_-]{1,124}$`),
 	"task_id":         regexp.MustCompile(`^task_[A-Za-z0-9_-]{1,123}$`),
 	"executor_id":     regexp.MustCompile(`^exe_[A-Za-z0-9_-]{1,60}$`),
 	"timer_id":        regexp.MustCompile(`^tmr_[A-Za-z0-9_-]{1,124}$`),
+	"message_id":      regexp.MustCompile(`^msg_[A-Za-z0-9_-]+$`),
+	"call_id":         regexp.MustCompile(`^call_[A-Za-z0-9_-]+$`),
+	"word":            regexp.MustCompile(`^[a-z][a-z_]*$`),
 	"hash":            regexp.MustCompile(`^sha256:[0-9a-f]{64}$`),
 	"blob":            regexp.MustCompile(`^blob:sha256:[0-9a-f]{64}$`),
 	"semver":          regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`),
+	"version_range":   regexp.MustCompile(`^\^?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`),
 	"traceparent":     regexp.MustCompile(`^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$`),
 	"time":            regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}Z$`),
 	"ref":             regexp.MustCompile(`^(inputs|nodes\.[a-z][a-z0-9_]{0,31}\.(output|error)|item|index|vars\.[A-Za-z_][A-Za-z0-9_]*)` + fields + `$`),
@@ -852,9 +1228,11 @@ var patterns = map[string]*regexp.Regexp{
 const (
 	segment = `[a-z][a-z0-9_]{0,31}(\[(0|[1-9][0-9]*)\])?`
 	fields  = `(\.([A-Za-z_][A-Za-z0-9_]*|0|[1-9][0-9]*))*`
+	// toolName：builtin/名、local/名、wasm/插件名/工具名、mcp/服务名/工具名
+	toolName = `(builtin|local)/[a-z][a-z0-9_]{0,31}|wasm/[a-z][a-z0-9-]{0,31}/[a-z][a-z0-9_]{0,31}|mcp/[a-z][a-z0-9-]{0,31}/[A-Za-z0-9_.-]{1,64}`
 )
 
-// DecodeAsset 读资产正文（定义、计划）：不认识的字段报错。target 是指针。
+// DecodeAsset 读资产正文（定义、计划、清单、规则、智能体定义）：不认识的字段报错。target 是指针。
 func DecodeAsset(data []byte, target any) error { return decode(data, target, true) }
 
 // DecodeMessage 读事件和执行器协议的消息：不认识的字段忽略。target 是指针。
@@ -1079,10 +1457,19 @@ func validateValue(value reflect.Value, tag reflect.StructTag) error {
 		if err := validateSize(value.Len(), tag, "项"); err != nil {
 			return err
 		}
+		seen := map[any]bool{}
 		for i := range value.Len() {
 			if err := validateValue(value.Index(i), elementTag(tag)); err != nil {
 				return at(strconv.Itoa(i), err)
 			}
+			if tag.Get("unique") == "" {
+				continue
+			}
+			item := value.Index(i).Interface()
+			if seen[item] {
+				return at(strconv.Itoa(i), errors.New("和前面的重复"))
+			}
+			seen[item] = true
 		}
 	case reflect.Int:
 		if n := value.Int(); n > MaxInteger || n < -MaxInteger {
@@ -1172,13 +1559,16 @@ func validateRaw(data []byte, kind string) error {
 	if !json.Valid(data) {
 		return errors.New("不是合法的 JSON")
 	}
-	if kind == "object" {
-		if bytes.TrimSpace(data)[0] != '{' {
+	if kind == "nullable" || kind == "object" {
+		if data = bytes.TrimSpace(data); data[0] != '{' && (kind == "object" || string(data) != "null") {
 			return errors.New("应该是对象")
 		}
-		return nil
 	}
-	// 资产正文里的数字只能是整数，逐个看原文，不经过浮点数
+	// 资产正文里的数字只能是整数，逐个看原文，不经过浮点数；别处的可以是小数，但不能超出双精度的范围
+	check := checkFinite
+	if kind == "literal" {
+		check = checkInteger
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	for {
@@ -1190,11 +1580,18 @@ func validateRaw(data []byte, kind string) error {
 			return err
 		}
 		if number, ok := token.(json.Number); ok {
-			if err := checkInteger(number.String()); err != nil {
+			if err := check(number.String()); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+func checkFinite(text string) error {
+	if _, err := strconv.ParseFloat(text, 64); err != nil {
+		return fmt.Errorf("%s 超出了双精度浮点数的范围", text)
+	}
+	return nil
 }
 
 func checkInteger(text string) error {

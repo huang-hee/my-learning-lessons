@@ -1,6 +1,6 @@
 // 照执行计划的写法由定义和目录推出计划，用来核对手写的 fixtures/plan/valid/。
 // 只处理合规的定义：不查环、引用和类型，那是编译器的事。
-import { CORE_NODE_TYPES, hashOf } from '../src/index.ts';
+import { hashOf } from '../src/index.ts';
 
 const DEFAULT_RETRY = { max: 0, backoffMs: 500, factor: 2, maxBackoffMs: 60000 };
 
@@ -16,17 +16,18 @@ export function logicOf(definition) {
   return { ...definition, layout: undefined };
 }
 
-export function derivePlan(definition, nodeTypes = CORE_NODE_TYPES) {
+/** catalog 是编译请求里的目录：节点类型，以及被调用的流程、智能体的版本和哈希 */
+export function derivePlan(definition, catalog) {
   return {
     planVersion: 1,
     definition: { name: definition.name, hash: hashOf(logicOf(definition)) },
     inputs: definition.inputs,
-    ...deriveLayer(definition, nodeTypes),
+    ...deriveLayer(definition, catalog),
     ...(definition.outputs === undefined ? {} : { outputs: definition.outputs }),
   };
 }
 
-function deriveLayer({ nodes, edges }, nodeTypes) {
+function deriveLayer({ nodes, edges }, catalog) {
   const inbound = (id) =>
     edges
       .filter(({ to }) => to === id)
@@ -42,7 +43,7 @@ function deriveLayer({ nodes, edges }, nodeTypes) {
   return {
     nodes: nodes
       .toSorted((a, b) => levelOf(a.id) - levelOf(b.id) || compare(a.id, b.id))
-      .map((node) => deriveNode(node, inbound(node.id), nodes, edges, nodeTypes)),
+      .map((node) => deriveNode(node, inbound(node.id), nodes, edges, catalog)),
     entry: nodes
       .map(({ id }) => id)
       .filter((id) => inbound(id).length === 0)
@@ -50,8 +51,8 @@ function deriveLayer({ nodes, edges }, nodeTypes) {
   };
 }
 
-function deriveNode(node, inbound, siblings, edges, nodeTypes) {
-  const entry = nodeTypes.find(
+function deriveNode(node, inbound, siblings, edges, catalog) {
+  const entry = catalog.nodeTypes.find(
     ({ type, typeVersion }) => type === node.type && typeVersion === node.typeVersion,
   );
   const params = node.params ?? {};
@@ -68,7 +69,7 @@ function deriveNode(node, inbound, siblings, edges, nodeTypes) {
     type: node.type,
     typeVersion: node.typeVersion,
     ...(node.title === undefined ? {} : { title: node.title }),
-    params,
+    params: { ...params, ...pinnedAssets(params, node.type, catalog) },
     inputs,
     policy: {
       ...(timeoutMs === undefined ? {} : { timeoutMs: node.policy?.timeoutMs ?? timeoutMs }),
@@ -87,8 +88,23 @@ function deriveNode(node, inbound, siblings, edges, nodeTypes) {
       .sort(),
     ...(node.body === undefined
       ? {}
-      : { body: { ...deriveLayer(node.body, nodeTypes), output: node.body.output } }),
+      : { body: { ...deriveLayer(node.body, catalog), output: node.body.output } }),
   };
+}
+
+/** 智能体、子流程节点的参数补上目录里的版本和哈希 */
+function pinnedAssets(params, type, { workflows, agents }) {
+  if (type === 'core/agent') {
+    const { name, version, hash } = agents.find((agent) => agent.name === params.agent.name);
+    return { agent: { name, version, hash } };
+  }
+  if (type === 'core/subflow') {
+    const { name, version, hash, planHash } = workflows.find(
+      (workflow) => workflow.name === params.workflow.name,
+    );
+    return { workflow: { name, version, hash, planHash } };
+  }
+  return {};
 }
 
 function referencedNodes(value, found = new Set()) {

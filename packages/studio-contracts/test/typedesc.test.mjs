@@ -40,6 +40,45 @@ test('按类型描述校验值，各处不合规各报一条', () => {
   assert.equal(validateValue({ type: 'integer' }, null).length, 1);
 });
 
+test('整数的绝对值不超过 2^53−1，套在哪一层都查；描述里写得更窄的照描述', () => {
+  const integer = { type: 'integer' };
+  const nested = { type: 'object', properties: { list: { type: 'array', items: integer } } };
+  const { MAX_SAFE_INTEGER: most } = Number;
+  assert.deepEqual(validateValue(nested, { list: [most, -most, 0] }), []);
+  assert.deepEqual(
+    validateValue(nested, { list: [most + 1, 1, -most - 1, 1e300] }).map(({ pointer }) => pointer),
+    ['/list/0', '/list/2', '/list/3'],
+  );
+  assert.equal(validateValue({ ...integer, minimum: 0 }, most + 1).length, 1);
+  assert.equal(validateValue({ ...integer, minimum: 0 }, -1).length, 1);
+  assert.deepEqual(validateValue({ type: 'any' }, { big: most + 1 }), []);
+  assert.deepEqual(toJsonSchema(nested), nested);
+});
+
+test('any 和没列出的属性里不能有超出双精度范围的数', () => {
+  const pointers = (text) =>
+    validateValue(descriptor, JSON.parse(text)).map(({ pointer }) => pointer);
+  assert.deepEqual(pointers('{ "id": "a", "tags": [], "extra": [1.5, 1e400] }'), ['/extra/1']);
+  assert.deepEqual(pointers('{ "id": "a", "tags": [], "other": { "n": -1e400 } }'), ['/other/n']);
+});
+
+test('和对象原型上的成员同名的属性，只看值自己有没有写', () => {
+  for (const name of ['constructor', 'toString', 'valueOf', 'hasOwnProperty', '__proto__']) {
+    // 写成 { __proto__: … } 改的是原型，要从 JSON 读
+    const object = (value) => JSON.parse(`{ "${name}": ${JSON.stringify(value)} }`);
+    const optional = { type: 'object', properties: object({ type: 'string' }) };
+    const required = { ...optional, required: [name] };
+    assert.deepEqual(validateTypeDescriptor(required), []);
+    assert.deepEqual(validateValue(optional, {}), [], name);
+    assert.deepEqual(validateValue(required, {}), [{ pointer: '', message: `缺少 ${name}` }]);
+    assert.deepEqual(validateValue(required, object('a')), [], name);
+    assert.deepEqual(
+      validateValue(optional, object(1)).map(({ pointer }) => pointer),
+      [`/${name}`],
+    );
+  }
+});
+
 test('类型描述里只认列出的关键字和类型', () => {
   assert.deepEqual(validateTypeDescriptor(descriptor), []);
   const invalid = [

@@ -31,9 +31,15 @@ test('只在两种语言实现得不一样时才露得出来的三例保留着�
   assert.match(text, /"left": "\\uFF5E", "right": "😀"/);
 });
 
+test('0 和 -0 的样例保留着 -0 的写法', () => {
+  const text = readText('fixtures/conditions/easy-mistakes.json');
+  assert.match(text, /"left": 0, "right": -0 /);
+  assert.match(text, /"left": 0\.0, "right": -0\.0 /);
+});
+
 const TYPES = ['number', 'string', 'boolean', 'null', 'array', 'object'];
 
-/** 一例落在求值表的哪几格：运算符、两边的类型、结果 */
+/** 一例落在求值表的哪一格：运算符、两边的类型、结果 */
 function cellsOf({ condition, scope, expect }) {
   const [combinator] = ['all', 'any', 'not'].filter((key) => key in condition);
   if (combinator !== undefined) return [`${combinator} ${expect}`];
@@ -46,30 +52,18 @@ function cellsOf({ condition, scope, expect }) {
     if (side.missing) cells.push(`取不到${side.defaulted ? '用 default' : ''}`);
   }
   if (a.missing || b.missing) return cells;
-  return [`${op} ${typeOf(a.value)}/${typeOf(b.value)}`, `${op} ${expect}`];
+  return [`${op} ${typeOf(a.value)}/${typeOf(b.value)} ${expect}`];
 }
 
 function expectedCells() {
   const cells = ['取不到', '取不到用 default'];
-  for (const op of ['eq', 'ne']) {
-    cells.push(`${op} true`, `${op} false`);
-    for (const type of TYPES) cells.push(`${op} ${type}/${type}`);
-  }
-  // 类型不同就是不相等，两两各一例
-  TYPES.forEach((a, i) => TYPES.slice(i + 1).forEach((b) => cells.push(`eq ${a}/${b}`)));
-  cells.push('ne number/string');
-  for (const op of ['gt', 'ge', 'lt', 'le']) {
-    cells.push(`${op} true`, `${op} false`, `${op} error`);
-    for (const type of TYPES) cells.push(`${op} ${type}/${type}`);
-    cells.push(`${op} number/string`, `${op} string/number`);
-  }
-  for (const op of ['contains', 'startsWith', 'in']) {
-    cells.push(`${op} true`, `${op} false`, `${op} error`);
-  }
-  for (const type of TYPES) {
-    cells.push(`contains string/${type}`, `contains ${type}/string`);
-    cells.push(`startsWith string/${type}`, `startsWith ${type}/string`);
-    cells.push(`in string/${type}`);
+  for (const op of ['eq', 'ne', 'gt', 'ge', 'lt', 'le', 'contains', 'startsWith', 'in']) {
+    for (const left of TYPES) {
+      for (const right of TYPES) {
+        for (const result of resultsOf(op, left, right))
+          cells.push(`${op} ${left}/${right} ${result}`);
+      }
+    }
   }
   for (const value of ['number', 'string', 'boolean', 'array', 'object']) {
     cells.push(`exists ${value} true`, `empty ${value} false`);
@@ -82,6 +76,22 @@ function expectedCells() {
     cells.push(`${op} true`, `${op} false`, `${op} error`);
   }
   return cells;
+}
+
+/** 两边是这两种类型时，求值表里可能有的结果 */
+function resultsOf(op, left, right) {
+  const same = left === right;
+  if (op === 'eq' && !same) return [false];
+  if (op === 'ne' && !same) return [true];
+  const computable =
+    op === 'eq' ||
+    op === 'ne' ||
+    (op === 'in' && right === 'array') ||
+    (op === 'contains' && left === 'array') ||
+    (op !== 'in' && same && left === 'string') ||
+    (['gt', 'ge', 'lt', 'le'].includes(op) && same && left === 'number');
+  if (!computable) return ['error'];
+  return same && left === 'null' ? [op === 'eq'] : [true, false];
 }
 
 /** 只够判断类型用：模板当作字符串 */
