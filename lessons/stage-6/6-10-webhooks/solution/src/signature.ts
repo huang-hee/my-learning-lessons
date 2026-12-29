@@ -1,27 +1,20 @@
 // #region signature
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
+/** secrets 里任意一把密钥算出的签名对得上就通过，轮换期间会有新旧两把 */
 export function verifySignature(
   rawBody: Buffer,
   timestamp: unknown,
   signature: unknown,
-  secret: Buffer,
+  secrets: Buffer[],
 ): boolean {
-  if (
-    typeof timestamp !== 'string' ||
-    timestamp.length < 1 ||
-    timestamp.length > 12 ||
-    /[^0-9]/.test(timestamp)
-  )
-    return false;
-  if (typeof signature !== 'string' || signature.length !== 64 || /[^0-9a-f]/i.test(signature))
-    return false;
+  if (typeof timestamp !== 'string' || !/^[0-9]{1,12}$/.test(timestamp)) return false;
+  if (typeof signature !== 'string' || !/^[0-9a-f]{64}$/i.test(signature)) return false;
 
-  const expected = createHmac('sha256', secret)
-    .update(timestamp + '.', 'ascii')
-    .update(rawBody)
-    .digest();
-
-  return timingSafeEqual(expected, Buffer.from(signature, 'hex'));
+  const received = Buffer.from(signature, 'hex');
+  return secrets.some((secret) => {
+    const expected = createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest();
+    return timingSafeEqual(expected, received);
+  });
 }
 // #endregion signature

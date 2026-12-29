@@ -1,39 +1,40 @@
-"""生成 Webhook 接收时的校验顺序和处理结果。"""
+"""配图：接收端两段：收下事件并应答，后台处理。
+
+依赖 diagram-kit 的 drawio_kit 和 draw.io 桌面版命令行。运行前把环境变量 DIAGRAM_KIT_SCRIPTS
+设为 drawio_kit.py 所在目录，运行后在本目录生成同名 .drawio 和 .png。
+"""
 
 import os
-import sys
-from pathlib import Path
 
-if scripts := os.environ.get('DIAGRAM_KIT_SCRIPTS'):
-    sys.path.insert(0, scripts)
+from lesson_style import LessonDiagram, export
 
-from drawio_kit import TOKENS, Diagram  # noqa: E402
+NAME = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webhook-receiver")
 
-TOKENS.update(node_size=18, sub_size=15, edge_label_size=15)
-base = Path(__file__).resolve().with_suffix('')
-d = Diagram('Webhook 接收流程', '一条差旅制度发布事件，从原始字节到核对任务', scheme='macaron')
+d = LessonDiagram("接收端分成两段", "左边几毫秒就应答；右边在后台慢慢做，两段只通过收件表交接", scheme="macaron")
+W, H = 240, 88
+recv = d.box(40, 130, W, H, "POST /webhooks/来源", sub="原始字节，最多 16 KiB", role="peach")
+auth = d.box(40, 270, W, H, "验签，查时间", sub="±300 秒，新旧密钥都认", role="key")
+parse = d.box(40, 410, W, H, "解析，查字段", sub="parseEvent", role="lav")
+store = d.box(40, 550, W, H, "写收件表", sub="accept：来源 + 事件编号", role="key")
+bad1 = d.box(400, 270, 200, H, "401", sub="不可信", role="bad")
+bad2 = d.box(400, 410, 200, H, "400", sub="可信，但内容不对", role="bad")
+retry = d.box(400, 550, 200, H, "503", sub="没写进去，请重试", role="apricot")
+ok = d.box(40, 690, W, H, "202 或 200", sub="新事件 / 收过了", role="mint")
+d.edge(recv, auth, src="B", dst="T")
+d.edge(auth, parse, "通过", src="B", dst="T")
+d.edge(parse, store, "通过", src="B", dst="T")
+d.edge(store, ok, "提交了", src="B", dst="T")
+d.edge(auth, bad1, src="R", dst="L")
+d.edge(parse, bad2, src="R", dst="L")
+d.edge(store, retry, src="R", dst="L")
 
-x, rx, w = 40, 389, 250
-receive = d.box(x, 111, w, 66, '接收 POST /webhook', '保留原始字节，最多 16 KiB', role='peach')
-auth = d.box(x, 220, w, 68, '验签和检查时间', '签名覆盖时间戳和原始字节', role='key')
-parse = d.box(x, 331, w, 68, '解析并检查事件字段', '取签过名的事件 ID', role='lav')
-apply = d.box(x, 442, w, 78, '按事件 ID 处理', '已成功就返回；进行中就等待', role='key')
-ack = d.box(x, 568, w, 68, '200 确认收到', 'applied 或 duplicate', role='mint')
-
-reject = d.box(rx, 220, w, 68, '401 拒收', '签名无效或超出 300 秒窗口', role='bad')
-invalid = d.box(rx, 331, w, 68, '400 拒收', '已认证，事件内容无效', role='bad')
-retry = d.box(rx, 442, w, 78, '503 可重试', '处理失败，释放进行中记录', role='apricot')
-
-d.edge(receive, auth, src='B', dst='T')
-d.edge(auth, parse, '通过', src='B', dst='T')
-d.edge(parse, apply, '通过', src='B', dst='T')
-d.edge(apply, ack, '成功', src='B', dst='T')
-d.edge(auth, reject, src='R', dst='L')
-d.edge(parse, invalid, src='R', dst='L')
-d.edge(apply, retry, src='R', dst='L')
-
-d.sticky(rx, 566, w, 72, '重试沿用事件 ID，每次投递可用新的签名时间戳。', role='note', size=15)
-d.legend(40, 667, [('key', '验签或去重'), ('bad', '无效投递'), ('mint', '业务已确认')])
-d.footer(40, 697, '读图：从上到下确认事件，向右是拒收或可重试的结果。', w=605)
-d.save(str(base.with_suffix('.drawio')))
-d.export(str(base.with_suffix('.drawio')), str(base.with_suffix('.png')), scale=d.scale_for(4000))
+inbox = d.box(720, 550, 220, H, "inbox 表", sub="文件里，重启还在", role="soft")
+work = d.box(720, 410, 220, H, "领一件", sub="claim：租约 60 秒", role="lav")
+look = d.box(720, 270, 220, H, "查受影响的答复", sub="可能很慢，可能失败", role="lav")
+done = d.box(720, 130, 220, H, "新增核对任务", sub="complete：同一事务", role="mint")
+d.edge(inbox, work, src="T", dst="B")
+d.edge(work, look, src="T", dst="B")
+d.edge(look, done, "成功", src="T", dst="B")
+d.edge(store, inbox, "insert", src=(1, 0.9), dst=(0.5, 1), points=[(340, 629), (340, 670), (830, 670)])
+d.footer(40, 810, "读图：左边从上到下是一个请求，右边从下到上是后台的一次处理；发送方只等左边。", w=900)
+export(d, NAME)

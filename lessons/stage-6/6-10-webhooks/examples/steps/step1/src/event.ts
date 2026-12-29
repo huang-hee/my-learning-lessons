@@ -7,9 +7,5 @@ export type PolicyEvent = {
 };
 
 export function parseEvent(rawBody: Buffer): PolicyEvent | null {
-  try {
-    return JSON.parse(rawBody.toString('utf8')) as PolicyEvent;
-  } catch {
-    return null;
-  }
+  return JSON.parse(rawBody.toString('utf8')) as PolicyEvent;
 }

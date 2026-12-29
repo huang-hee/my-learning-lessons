@@ -2,218 +2,813 @@
 lesson: '6.9'
 language: typescript
 goals:
-  - 说清授权码、访问令牌、ID Token 和应用会话各自到哪里使用
-  - 写出带 PKCE 的登录入口和绑定发起会话的回调
-  - 判断第二个应用何时会复用身份确认，以及几种登出分别影响谁
-  - 写出过期后刷新访问令牌并保存轮换凭据的服务端逻辑
+  - 说清授权码、访问令牌、刷新令牌、ID Token 和应用会话各给谁用、放在哪里
+  - 写出一个 OIDC 客户端：读发现文档、带 PKCE 发起登录、用客户端密钥换令牌、核验 ID Token
+  - 判断身份方的一次失败是「凭据被拒」还是「暂时没问到」，并写出两种处理
+  - 说清应用登出、身份方退出、停用员工各结束哪些会话，写出后端通道登出的核验
+  - 判断客户只支持 SAML 时该用库还是用身份代理，说清为什么不能自己解析 XML 签名
 prerequisites:
   - '2.14'
   - '6.5'
 ---
 
+<Note>这一节的代码不长，难在每一行背后都有一次「在客户那里不一样」：客户的身份平台换了地址、换了密钥、少给一个字段、重启了一分钟。建议留 4～5 小时，每看完一个小节就跑一遍它的示例。[2.14](/stage-2/2-14-auth/) 的「OAuth 2.0 授权码加 PKCE」是这一节的起点，忘了就先回去看图。</Note>
+
 ## 为什么需要
 
-差旅核对工作台收到一个问题：「出差住 600 元一晚，能走普通标准吗？」工作台需要读取差旅库 `travel/expense-policy`。第 1 版每晚限额 500 元，第 2 版是 650 元。这次要读取第 2 版，并把版本和限额留给人工确认。员工还会去财务应用补充报销材料。两个应用都要求登录，员工希望只做一次身份确认，管理员仍要能单独收回各应用的会话。
+差旅核对工作台要给一家客户上线。员工会问「出差住 600 元一晚，能走普通标准吗」，工作台去读差旅制度 `expense-policy`，把版本和每晚限额交给人确认。员工报销时还要用财务应用。客户提了三个要求：
 
-[2.14](/stage-2/2-14-auth/) 已经处理应用怎样识别调用者。这里把员工身份交给一个共用的身份服务确认。**单点登录（SSO）** 让财务和差旅应用复用这次确认，两边仍各自决定何时建立和结束应用会话。到了 6.16 的试点验收，可以分别记录「员工确认了一次身份」和「两个应用分别授予访问」。
+- 员工用公司账号登录，不再注册一套新的用户名和密码。
+- 登录过差旅，再打开财务不用重新输密码。
+- 员工离职，两个应用当天就不能用。
+
+公司账号在客户自己的**身份平台**里，也叫身份方（identity provider，简称 IdP）。让多个应用共用一次身份确认，叫**单点登录**（single sign-on，SSO）。
+
+2.14 写过一个第三方登录的客户端，对着课程自带的授权服务器能跑通。直接拿到客户那里，多半第一天就卡住：地址写死了、没有带客户端密钥、不认识对方换过的签名密钥。更麻烦的是上线之后才出现的问题。下面是一种很常见的写法在身份方故障时的表现，它把令牌端点返回的任何错误都当成「登录失效了」：
+
+```text title="运行输出（把所有错误都当成被拒，节选）"
+⑤ 身份方故障｜读制度=401，差旅会话=401；恢复后读制度=401
+```
+
+身份方只出错了一次，正在用的员工就被踢了出去，恢复之后也回不来。这一节把这些问题逐个讲清，写出一个能带去现场的客户端，再配一份对接清单和一个自检脚本。这两样东西可以直接放进交付材料。
 
 ## 原理
 
-### 一次身份确认与两次令牌交换
+下面的示例都在课程目录里运行，先进入这个目录：
+
+```bash
+cd lessons/stage-6/6-9-oauth-sso
+```
+
+### 一次身份确认，两份应用会话
 
 <Figure
   name="stage-6/6-9-oauth-sso/login-boundaries"
-  alt="差旅和财务分别向同一身份服务请求授权，各收到自己的授权码。身份服务保存 org_login 会话，两应用分别保存限定在自己路径的 app_session。应用收到授权码后各自用 verifier 换取令牌。"
-  caption="图 1　财务复用身份方会话，独立建立自己的应用会话"
+  alt="差旅和财务分别经浏览器向同一个身份方请求授权，各收到自己的授权码。身份方保存 org_login 会话，两个应用分别保存限定在自己路径的 app_session。应用收到授权码后，由各自的服务端带上 verifier 和客户端密钥换取令牌。财务请求授权时，身份方会话还在，可以跳过身份确认。应用退出时，删除自己的会话，并撤销自己的刷新令牌。"
+  caption="图 1　财务复用身份方会话，但自己走一遍授权，建立自己的会话"
 />
 
-OAuth 2.0 是授权框架。应用得到访问令牌后，可以在令牌允许的范围内调用资源服务。本课用 `policy.read` 申请读取差旅制度的能力。OpenID Connect（OIDC）在 OAuth 之上加了身份层。请求含有 `openid` 时，应用可以在换取令牌时得到 **ID Token**，也就是由身份方签名、发给该客户端的登录证明。它里面的 `sub` 是该签发者给出的主体标识。应用用 `(iss, sub)` 关联本地人事记录，再从本地业务规则取得角色和数据权限。
+先分清两个名字。**OAuth 2.0** 管授权：应用拿到访问令牌，可以在约定的范围内调用某个接口，它不负责告诉应用「这是谁」。**OpenID Connect**（OIDC）在它上面加了一层身份：请求的 `scope` 里带上 `openid`，换令牌时就会多拿到一个 **ID Token**，它是一个签过名的 JWT，写着「身份方在什么时间、为哪个应用、确认了哪个人」。登录用 OIDC，调接口用 OAuth，一次流程同时办完两件事。
 
-| 数据 | 谁使用，做什么 |
+一次登录下来，手上有六样东西：
+
+| 东西 | 给谁用，做什么 |
 | --- | --- |
-| 授权码 `code` | 用户代理送回应用，应用服务端拿它换令牌。短时、一次性 |
-| ID Token | 应用服务端核验身份，创建本地应用会话 |
-| 访问令牌 `access_token` | 应用服务端通过 `Authorization: Bearer …` 访问制度资源 |
-| 刷新令牌 `refresh_token` | 应用服务端向身份方换取新访问令牌 |
-| 应用 Cookie `app_session` | 用户代理发给对应应用，指向应用服务端保存的会话 |
-| 身份方 Cookie `org_login` | 用户代理发给身份方，标记身份确认还能复用 |
+| 授权码 `code` | 应用服务端拿它换令牌；很快过期，只能用一次 |
+| ID Token | 应用服务端核验，知道是谁，然后建立自己的会话 |
+| 访问令牌 `access_token` | 应用服务端调用接口时带上 |
+| 刷新令牌 `refresh_token` | 应用服务端拿它向身份方换新的访问令牌 |
+| Cookie `app_session` | 浏览器发给应用，对应应用存的会话 |
+| Cookie `org_login` | 浏览器发给身份方，对应身份方存的会话 |
 
-本课启动两个随机端口上的回环 HTTP 服务。一个模拟身份方和制度资源，另一个托管差旅、财务两个客户端。应用使用不同的 Cookie 路径来演示会话归属。真实系统若需隔离页面与脚本，应使用独立的应用来源。示例里的命令行用户代理接收 `Set-Cookie`、按路径发送 Cookie、按 `Location` 逐跳请求。第一次授权返回 HTTP 401 和模拟确认入口。用户代理向这个课内入口提交一次确认，身份方才签发授权码。整个流程只有合成的员工 `employee-demo-42`，读到的制度是教学固定数据。用户代理只实现示例需要的路径匹配和 Cookie 清除。HTTP、临时公钥和进程内存使这段演示可以离线运行。
+单点登录靠的是最后一样。员工第二次被带到身份方时，浏览器带着 `org_login`，身份方认出他，不再要求输密码，直接发一个新的授权码。注意财务**没有**用到差旅的 Cookie 或令牌，它完整地走了一遍自己的登录。
 
-在仓库根目录运行：
+课程准备了一个模拟的身份方和差旅、财务两个应用，都只监听 `127.0.0.1`。脚本扮演浏览器，按 `Set-Cookie` 存 Cookie、按 `Location` 逐个跳转。身份方要求确认身份时返回 401 和一个确认入口，代替真实平台的登录页。跑一遍：
 
 ```bash
-pnpm lesson demo 6.9
+node solution/src/demo.ts
+```
+
+```text title="运行输出（节选）"
+① 差旅登录｜身份方交互=true，应用回调=302
+② employee-demo-42 登录财务｜身份方交互=false，财务回调=302，另一个浏览器=401
+③ 登录后回到 /travel/policy｜HTTP 200，第 2 版，每晚 650 元
+④ 时钟前进 31 秒｜读制度=200，刷新次数=1
+```
+
+第 ② 幕的 `false` 就是单点登录的效果：没有再确认身份，财务照样拿到了自己的授权码。换一个浏览器访问差旅是 401，它没有这个应用的 Cookie。
+
+### 接入从发现文档开始
+
+客户给你的通常只有一个地址，叫**签发者**（issuer）。登录页在哪、换令牌往哪发、公钥去哪取，都在它下面一个固定位置的 JSON 里，叫**发现文档**：在签发者后面接上 `/.well-known/openid-configuration`。
+
+```bash
+node examples/discovery.ts
+```
+
+```text title="运行输出（公钥每次不同）"
+发现文档
+  issuer: http://idp/idp
+  authorization_endpoint: http://idp/idp/oauth2/authorize
+  token_endpoint: http://idp/idp/oauth2/token
+  revocation_endpoint: http://idp/idp/oauth2/revoke
+  jwks_uri: http://idp/idp/oauth2/keys
+  scopes_supported: openid, policy.read
+  response_types_supported: code
+  code_challenge_methods_supported: S256
+  token_endpoint_auth_methods_supported: client_secret_basic, client_secret_post
+  id_token_signing_alg_values_supported: ES256
+  backchannel_logout_supported: true
+公钥集合
+  {"kty":"EC","x":"jUpLpk…","y":"FBCm5Q…","crv":"P-256","kid":"key-1","alg":"ES256","use":"sig"}
+```
+
+每一项都对应代码里的一处：
+
+| 字段 | 用在哪里 |
+| --- | --- |
+| `issuer` | 和配置逐字比较；以后每个令牌的 `iss` 也要等于它 |
+| `authorization_endpoint` | `begin`：把浏览器带过去 |
+| `token_endpoint` | `complete`、`renew`：换令牌 |
+| `revocation_endpoint` | `revoke`：登出时撤销刷新令牌；可能没有 |
+| `jwks_uri` | `verifyIdentity`、`verifyLogout`：取验签用的公钥 |
+| `…_supported` | 对接前核对：对方支不支持本应用要用的做法 |
+
+两个地方容易错，都在 [OpenID Connect Discovery 1.0 第 4 节](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig)里写明了：
+
+- **签发者可以带路径**，比如 `https://sso.example.com/realms/staff`，一个平台给每个部门或租户一个路径。前端习惯写的 `new URL('/.well-known/openid-configuration', issuer)` 会把路径丢掉，因为以 `/` 开头的地址是从网站的根算起的。要用字符串拼接，拼之前去掉签发者结尾的斜杠。
+- **文档里的 `issuer` 必须和配置的一字不差**，包括结尾有没有斜杠。对不上就不能用：要么是地址抄错了，要么是文档被人换了，里面的登录页可能是假的。
+
+课程为了离线运行用的是 HTTP。真实环境里签发者和回调地址都必须是 HTTPS（见 [6.5](/stage-6/6-5-reverse-proxy-https/)），否则发现文档在路上就能被改掉，后面的核对都没有意义。
+
+### 三个随机值，核对三件事
+
+`state` 和 PKCE 在 2.14 讲过。OIDC 多了一个 `nonce`，三个都是 `begin` 里产生的随机串，看着很像，管的事不同：
+
+<Figure
+  name="stage-6/6-9-oauth-sso/code-flow"
+  alt="时序图，参与者从左到右是浏览器、应用服务端、身份方。1：浏览器 GET /login。应用产生 state、verifier、nonce，三个原值存在服务端。2：应用 302，地址里带 state、nonce 和 verifier 的 SHA-256。3：浏览器打开身份方的授权端点，员工在这里确认身份。4：身份方 302 回到登记过的回调地址，带 code 和 state。5：浏览器 GET /callback。应用核对 state：这个回调是不是这个浏览器发起的。6：应用 POST 令牌端点，带 code、verifier 原文和客户端密钥。身份方核对密钥和 verifier：来换的是不是当初那个应用。7：身份方返回访问令牌、刷新令牌和 ID Token，ID Token 里签着 nonce。应用核对签名、签发者、受众、时间和 nonce：证明是不是为这次登录签的。8：应用 302 并设置 app_session Cookie。读图：浏览器经手的只有 code、state、nonce 和摘要，密钥、verifier 和令牌只在两个服务端之间传。"
+  caption="图 2　state 在回调时核对，verifier 在换令牌时核对，nonce 在拿到 ID Token 之后核对"
+/>
+
+| 随机值 | 谁来核对 | 挡住什么 |
+| --- | --- | --- |
+| `state` | 应用，收到回调时 | 别人做好的回调链接，让你登录成他的账号 |
+| `verifier` | 身份方，换令牌时 | 偷来的授权码，塞进另一次登录里用 |
+| `nonce` | 应用，拿到 ID Token 后 | 以前某次登录的 ID Token 被重新送进来 |
+
+核对的前提是记得住「刚才等的是什么」。应用把这份记录存在服务端，Cookie `login_attempt` 里只放一个随机编号，回调来了凭它取出记录。现成的 `app.ts` 先删记录再去换令牌，所以同一个回调打开两次，第二次一定失败：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/app.ts" region="login"
+```
+
+`/login` 不登录就能访问，有人循环请求，记录就一直增加。`remember` 每次先清掉过期的，超过 1000 条再丢最早的，和 2.14 的 `MAX_FLOWS` 是同一个办法。另一种做法是把记录加密后放进 Cookie，服务端就什么都不用存。
+
+### 应用怎么证明自己是登记过的那个
+
+客户在身份平台登记应用时会给你两样东西：**客户端 ID** 和**客户端密钥**。客户端 ID 会出现在浏览器地址里，谁都能看见；客户端密钥只在服务端，换令牌时用它证明「来换的是登记过的那个应用」。
+
+能不能保住这个密钥，把应用分成两类：
+
+- **机密客户端**：有自己的服务端，密钥不出服务器。本课的差旅、财务都是。
+- **公开客户端**：代码在用户手里，比如纯前端的单页应用、手机应用。密钥打包进去就等于公开了，所以它没有密钥，只靠 PKCE。
+
+有了 PKCE 是不是就不用密钥了？不是，两者证明的不是一回事。PKCE 证明「来换令牌的和当初发起登录的是同一方」，但任何人都可以用你的客户端 ID 发起一次登录。密钥证明「这一方是登记过的应用」，刷新和撤销时也要用，那时早就没有 verifier 了。[RFC 9700 第 2.5 节](https://datatracker.ietf.org/doc/html/rfc9700#section-2.5)要求身份方：只要能给应用登记密钥、也能保证密钥不外泄，就应该强制它做客户端认证。
+
+提交密钥常见的有三种方式：
+
+| 方式 | 怎么做 | 什么时候选 |
+| --- | --- | --- |
+| `client_secret_basic` | 放进 `Authorization` 头 | 默认选它 |
+| `client_secret_post` | 和别的参数一起放进表单 | 对方只支持这种 |
+| `private_key_jwt` | 签一个短期 JWT，对方只存公钥 | 安全要求高，不想共享密钥 |
+
+发现文档没写支持哪种时，按第一种算。第三种更安全：对方那里只有公钥，泄漏了也冒充不了你。代价是自己要保管和轮换一把私钥。
+
+`client_secret_basic` 有一个细节。[RFC 6749 第 2.3.1 节](https://datatracker.ietf.org/doc/html/rfc6749#section-2.3.1)规定，编号和密钥要**先各自按表单编码**，再用冒号拼起来做 Base64。密钥全是字母数字时编不编码都一样，所以测试环境能过；生产环境换了一个带 `+`、`%` 的密钥，对方解码后就是另一个值，返回 `invalid_client`。
+
+密钥从环境变量或密钥管理系统读，不写进代码、不进版本库、不打日志，也不贴进工单。它会到期，到期前要换，把到期日记进后面的对接清单。
+
+### 核验 ID Token：公钥从哪来，声明看哪些
+
+2.14 用一把写死的公钥验 JWT。真实平台的签名密钥会定期更换，所以它公布的是一组公钥，也就是 `jwks_uri` 指向的 **JWKS**（JSON Web Key Set）。每把公钥有一个编号 `kid`，令牌头里也写着 `kid`，应用按编号找对应的那把。
+
+公钥不用每次都取，取一次缓存起来。遇到没见过的 `kid`，多半是对方换了密钥，重新取一次。`jose` 的 `createRemoteJWKSet` 做的就是这些，它有两个时间：
+
+- `cacheMaxAge`，默认 10 分钟：缓存超过这么久，下次用之前重新取。
+- `cooldownDuration`，默认 30 秒：刚取过就又遇到陌生的 `kid`，不再去取，直接失败。没有它的话，有人不停地发一些 `kid` 乱写的令牌，你的服务就会不停地去请求身份方。
+
+`createRemoteJWKSet` 返回的是一个函数，直接传给 `jwtVerify` 当公钥用。下面的示例让身份方换几次密钥，看登录会不会断：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/key-rotation.ts" region="rotate"
+```
+
+```bash
+node examples/key-rotation.ts
 ```
 
 ```text title="运行输出"
-① 差旅登录｜身份方交互=true，应用回调=302
-② employee-demo-42 登录财务｜身份方交互=false，财务回调=302，另一实例=401
-③ 读制度｜HTTP 200，第 2 版，每晚 650 元
-④ 时钟前进 31 秒｜HTTP 200，成功刷新次数=1
-⑤ 差旅登出｜HTTP 200，已撤销刷新凭据=1，差旅=401，财务=200
-⑥ 再登差旅｜身份方退出前交互=false，退出后交互=true
+平时：key-1 签的，通过（取过 1 次公钥）
+新公钥刚公布就启用：失败，ERR_JWKS_NO_MATCHING_KEY（取过 1 次公钥）
+31 秒之后再试：key-2 签的，通过（取过 2 次公钥）
+公布了第三把，还用第二把签：key-2 签的，通过（取过 3 次公钥）
+10 分钟后才启用第三把：key-3 签的，通过（取过 3 次公钥）
+
+取一次就再也不更新的公钥：key-3 签的，通过（取过 4 次公钥）
+身份方换了第四把，过了一天：失败，ERR_JWKS_NO_MATCHING_KEY（取过 4 次公钥）
 ```
 
-第二幕的 `false` 指无需重复身份交互。财务仍走了一次授权和回调，得到自己的会话。另一个用户代理实例访问差旅的 `/me` 时缺少应用 Cookie，所以收到 401。第三幕只提供限额依据。600 元低于第 2 版的 650 元，最终答复仍要核对适用员工、城市和例外条款。
+- 第 2 行：对方一公布新公钥就启用，正好赶上冷却时间，登录会失败几十秒。
+- 第 4、5 行：对方先公布、过一阵再启用，应用在这期间已经取到新公钥，谁都没有感觉。所以对接时要问清楚「换密钥之前提前多久公布」，至少要比缓存时间长。
+- 最后两行：启动时取一次就不再更新，平时一点问题都没有，对方换密钥那天所有人都登录不了。
 
-### 三个随机值保护三个位置
+签名对了，只说明内容是身份方写的。还要看写的是什么，规则在 [OpenID Connect Core 第 3.1.3.7 节](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation)：
 
-从请求授权到收到回调，中间已经结束上一条 HTTP 请求。应用必须有一份短时记录，知道「刚才是谁发起的、等的是什么」。应用把这份记录保存在服务端，把随机的查询钥匙放进 `login_attempt` Cookie。回调收到该 Cookie 才能取到对应的记录。
+| 声明 | 要核对什么 | 不核对会怎样 |
+| --- | --- | --- |
+| `iss` | 等于配置的签发者 | 收下别的平台签的证明 |
+| `aud` | 包含本应用的客户端 ID | 别的应用拿到的证明能登录你的应用 |
+| `exp`、`iat` | 没过期，不是很久以前签的 | 一份证明永远能用 |
+| `nonce` | 等于这次登录存的值 | 旧的证明被重新使用 |
+| `sub` | 非空字符串 | 所有「空用户」共用一个账号 |
 
-- **`state` 绑定授权回调。** 应用生成它，身份方沿授权码一起带回。应用对同一个登录事务做相等比较，再决定是否换令牌。
-- **PKCE 绑定授权码交换。** 应用把 `verifier`（随机验证串）留在服务端，请求授权时发 `BASE64URL(SHA256(verifier))` 作为 `code_challenge`。换令牌时再提交原串，身份方重新计算，比对当初登记的挑战值。方法名是 `S256`。
-- **`nonce` 绑定登录证明。** 应用把 `nonce` 发给身份方，身份方把它写进签名过的 ID Token。应用核验签名和声明之后，再比较这个值是否属于当前登录事务。
+`aud` 最容易漏。同一个身份方给几十个应用签发证明，签名用的是同一把密钥，只有 `aud` 能区分是发给谁的。
 
-身份方在授权端点逐字核对预先登记的 `redirect_uri`。在换令牌时，还会核对授权码当初对应的客户端和回调地址。课内 `app.ts` 同步取出并删除登录事务，然后才调用异步的令牌交换。因此同一事务最多进入一次交换，失败后从登录入口重来即可。同一个用户代理在同一个应用重新发起登录时，新事务会取代该代理的旧事务。不同用户代理可以在同一个应用各自保留待完成的登录。
+标准还留了一些余地，按课内身份方的样子写死，换一家就会失败：
 
-### 刷新和登出有各自的目标
+- `aud` 可以是字符串，也可以是数组。数组里不止自己时，本课再要求 `azp`（这份证明是应谁的请求签的）等于自己。
+- 两边的时钟总会差一点。对方快 1 秒，`iat` 就在「未来」。给 60 秒的余量，不要更多：余量越大，过期的证明能用得越久。
+- `token_type` 不区分大小写，`Bearer` 和 `bearer` 是一回事（[RFC 6749 第 5.1 节](https://datatracker.ietf.org/doc/html/rfc6749#section-5.1)）。
+- `expires_in` 可以不写。没写时按一个保守的时长算，本课用 60 秒。
+- 首次登录也可能不给刷新令牌。有的平台要在 `scope` 里另外申请 `offline_access` 才给，对接时要问。
 
-访问令牌可以比应用会话短得多。示例中，访问令牌 30 秒到期，差旅应用的会话保持 10 分钟。访问令牌到期后，应用用服务端存的刷新令牌申请新的一对令牌。身份方使这次用过的刷新令牌失效，并签发新的刷新令牌。这叫**轮换**。服务端更新同一份会话，让下一次刷新使用最新凭据。并发请求共享正在进行的一次刷新。
+### 令牌放在哪里
 
-差旅登出由同源 POST 发起，立即删除差旅会话，同时清理 Cookie。应用服务端再向身份方请求撤销刷新令牌。即使撤销请求临时失败，差旅会话仍已结束，接口以 HTTP 502 报告上游失败。已签发的访问令牌会按示例的 30 秒时限过期，撤销刷新令牌使它无法再换出新令牌。之后如果身份方会话还有效，再次进入差旅会跳过身份确认。清除身份方会话只改变下一次身份确认，财务此前已经建立的会话还活着。
+拿到的令牌有三个地方可以放：
 
-这套本地服务只覆盖授权码、PKCE 和需要的 OIDC 身份声明。身份确认、身份方退出和制度路由是教学端点。真实企业身份服务的接入需要 HTTPS（见 [6.5](/stage-6/6-5-reverse-proxy-https/)）、预配置可信签发者和精确回调地址，并由成熟客户端处理发现文档、签名公钥轮换及服务商支持的退出协议。OIDC 的 RP-Initiated Logout 定义了应用发起身份方退出的方式。是否通知其他应用关闭已有会话，要再核对身份方和应用是否支持相应的登出机制。
+| 放在哪 | 页面被注入脚本时 | 代价 |
+| --- | --- | --- |
+| `localStorage` | 令牌被读走，在别处也能用 | 实现最简单 |
+| 页面里的变量 | 能借页面发请求，也可能取到令牌 | 刷新页面要重新取 |
+| 服务端会话加 `HttpOnly` Cookie | 读不到令牌，只能趁页面开着冒用 | 要有服务端，要存会话 |
+
+本课选第三种，也叫 BFF（backend for frontend，给前端配的后端）。差旅、财务本来就有服务端，令牌没有理由经过浏览器。它还带来一个好处：员工停用时，删掉服务端的会话就立即生效，发到浏览器里的令牌是收不回来的。
+
+Cookie 的 `HttpOnly`、`SameSite`、`Secure`、`__Host-` 前缀，以及登录后要换新的会话编号，2.14 的「登录会话」讲过。本课的两个 Cookie **没有加 `Secure`**，只因为示例跑在本机的 HTTP 上；上线时必须加上。
+
+### 刷新：「被拒了」和「没问到」是两回事
+
+访问令牌故意设得很短，课内是 30 秒。过期后，应用拿刷新令牌去换新的，员工没有感觉。换的时候有三种结果，处理完全不同：
+
+| 令牌端点的回应 | 意思 | 应用该做什么 |
+| --- | --- | --- |
+| 200 | 换到了 | 更新会话 |
+| 400 加 `invalid_grant` | 令牌不能用了：过期、撤销、停用 | 结束会话，请员工重新登录 |
+| 其余所有情况 | 没问到结果：重启、限流、断网 | 报错，留着会话，下次再试 |
+
+开头那个「一出错就登出」的例子，就是把第三行当成了第二行。第三行里最容易误判的是 `invalid_client`，也就是客户端密钥错了或过期了：它说的是**应用**的密钥不对，不是员工的凭据不对。客户端密钥过期的那一刻，如果把它当成被拒，所有在线的员工会在几十秒内全部掉线。
+
+现成的 `app.ts` 这样约定：返回 `null` 表示明确被拒，抛出异常表示没问到。`renew` 是这样，登录时的 `complete` 和收登出通知的 `verifyLogout` 也是这样。
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/app.ts" region="policy"
+```
+
+`active.renewing` 让同一个会话的并发请求共用一次刷新，原因马上讲到。它只在一个进程里有效，应用部署了几个实例时，要在会话那一行上加锁，做法见 [2.10](/stage-2/2-10-transactions-indexes/)。
+
+身份方每次刷新都换一枚新的刷新令牌、让旧的作废，这叫**轮换**。它不只是为了「常换常新」，还能发现失窃：正常情况下一枚令牌只会被用一次，用过的又出现，说明有两个人拿着它。身份方分不清哪个是小偷，就把当前有效的那枚刷新令牌也作废（[RFC 9700 第 4.14.2 节](https://datatracker.ietf.org/doc/html/rfc9700#section-4.14.2)），这次登录换出来的整个**令牌家族**都不能再用。模拟的身份方也这样做，还把访问令牌一起作废：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/provider.ts" region="reuse"
+```
+
+```bash
+node examples/refresh-reuse.ts
+```
+
+```text title="运行输出"
+① 应用正常刷新：换到了新令牌，旧的那枚已经用过
+② 小偷拿旧令牌来换，没有客户端密钥：令牌端点返回 HTTP 401 invalid_client
+③ 小偷连密钥也拿到了，再换一次：invalid_grant，被拒
+   身份方记下的重复使用次数：1
+④ 应用拿最新的令牌刷新：invalid_grant，被拒
+⑤ 同一枚令牌并发提交两次：换到了新令牌；invalid_grant，被拒
+   成功的那一份 31 秒后再刷新：invalid_grant，被拒
+```
+
+- 第 ② 行是客户端认证的作用：光有刷新令牌，没有密钥，什么都换不到。
+- 第 ④ 行是代价：真正的员工也被登出，要重新登录一次。小偷同样什么都没有了。
+- 第 ⑤ 行是你自己可能踩的坑：两个请求同时发现令牌过期，各拿同一枚去换，在身份方看来就是失窃。所以刷新必须合并成一次。
+
+也有身份方不轮换：刷新成功的响应里没有 `refresh_token`，意思是旧的继续用（[RFC 6749 第 6 节](https://datatracker.ietf.org/doc/html/rfc6749#section-6)）。所以规则是「给了新的就存新的，没给就沿用旧的」，两半都不能少。
+
+### 登出：先说清要结束哪一个会话
+
+现在有三份会话：差旅的、财务的、身份方的。「登出」这个词没说是哪一份，和客户谈的时候要先问清楚。看示例的后几幕：
+
+```text title="运行输出（节选）"
+⑤ 身份方故障｜读制度=502，差旅会话=200；恢复后读制度=200
+⑥ 差旅登出｜HTTP 200，撤销的刷新令牌=1，差旅=401，财务=200
+⑦ 身份方退出，没登记通知｜退出前再登差旅交互=false，退出后差旅=200，财务=200
+⑧ 身份方退出，登记了通知｜应用应答=200、200，差旅=401，财务=401
+```
+
+- 第 ⑥ 幕，在差旅点登出：只结束差旅自己的会话，并请身份方撤销差旅的刷新令牌。已经发出去的访问令牌撤不掉，要等它过期，这也是访问令牌设得很短的原因。员工再点登录，不用输密码就又进来了（第 ⑦ 幕的 `交互=false`），因为身份方会话还在。
+- 第 ⑦ 幕，员工在身份方退出：两个应用都不知道，会话照样能用。
+- 第 ⑧ 幕，应用在身份方登记了通知地址：身份方退出时逐个通知，两个会话随即失效。
+
+身份方把「他退出了」告诉各个应用，有两条路：
+
+| 方式 | 怎么通知 | 问题 |
+| --- | --- | --- |
+| 前端通道 | 退出页嵌入各应用的登出地址，由浏览器访问 | 第三方 Cookie 被拦就认不出是谁 |
+| 后端通道 | 身份方的服务器直接 POST 给应用 | 应用要能被身份方访问到 |
+
+前端通道还怕页面关得太早，后面几个应用收不到。后端通道在内网部署时，要请客户开通从身份方到应用的网络。
+
+还有一种**由应用发起的退出**（RP-Initiated Logout）：员工在差旅点「退出所有应用」，应用把浏览器带到身份方的 `end_session_endpoint`，由它结束身份方会话，再通知别的应用。课内的身份方没有实现它。
+
+本课实现后端通道，它不依赖浏览器：
+
+<Figure
+  name="stage-6/6-9-oauth-sso/logout-scope"
+  alt="同一个员工在电脑和手机各登录过一次，现在在电脑上退出身份方。左侧是身份方会话 A（电脑，sid = A）和身份方会话 B（手机，sid = B）。会话 A 向右发出两个 logout_token：受众 travel、sid = A 的发给电脑上的差旅会话，受众 finance、sid = A 的发给电脑上的财务会话，这两个会话结束。会话 B 这次没有通知，手机上的差旅会话还在。说明：员工自己退出时通知里有 sid，只结束这一次登录带出来的会话；管理员停用员工时通知里只有 sub，这个人在所有设备上的会话都结束；没有登记通知地址的应用收不到通知，会话要等自己到期。"
+  caption="图 3　通知里有 sid 就只结束那一次登录，只有 sub 就结束这个人的全部会话"
+/>
+
+通知里带的 `logout_token` 也是一个 JWT，和 ID Token 用同一套密钥签名。应用的通知地址对外开放，没有 Cookie 也没有登录状态，能不能信只看这个令牌。除了签名、签发者、受众和时间，还有三条是它特有的（[OpenID Connect Back-Channel Logout 1.0 第 2.6 节](https://openid.net/specs/openid-connect-backchannel-1_0.html#Validation)，必须写哪些声明在第 2.4 节）：
+
+- `events` 里必须有 `http://schemas.openid.net/event/backchannel-logout` 这一项。
+- 必须有 `jti`，也就是这份通知的编号，缺了就不合格。规范还允许应用记下收到过的 `jti`，用来挡住重复的通知。这一步是可选的，本课没有做，一份通知能用多久由 `exp` 和 `maxTokenAge` 限制。
+- **不能有 `nonce`**。ID Token 有 `nonce`，登出通知没有，这样两种令牌不会互相冒充。如果只查签名、签发者、受众和时间，谁拿到一枚别人的 ID Token，发到通知地址就能让他登出。把两种令牌分开的是 `events` 和 `nonce` 这两条，不能指望 `jti`：ID Token 里也可以带 `jti`。
+
+收到通知后，应用按里面的 `sid` 或 `sub` 找到会话删掉：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/app.ts" region="backchannel"
+```
+
+规范第 2.4 节说，`sid` 标识的是用户在一个浏览器或一台设备上、在这个应用里的那次会话；通知里没有 `sid`，意思是把这个用户在应用上的会话全部登出。有 `sid` 时只结束那一个会话，是从这两句推出来的做法，规范没有这样的原话。
+
+各家身份方给的字段不一样，有的还不给刷新令牌，或者没有撤销端点。把这些情况各造一次：
+
+```bash
+node examples/logout-cases.ts
+```
+
+```text title="运行输出（会话=401 是已经结束，下一行是登出接口的应答）"
+员工在差旅点登出
+有刷新令牌，也有撤销端点｜会话=401
+   200 {"signedIn":false,"revoked":true}
+身份方没给刷新令牌｜会话=401
+   200 {"signedIn":false,"revoked":false,"reason":"no_refresh_token"}
+身份方没有撤销端点｜会话=401
+   200 {"signedIn":false,"revoked":false,"reason":"no_revocation_endpoint"}
+撤销端点出错｜会话=401
+   502 {"signedIn":false,"revoked":false}
+   应用记下：没有撤销成功，revoke 返回了 false
+已经登出了，又点一次｜会话=401
+   200 {"signedIn":false,"revoked":false,"reason":"no_session"}
+身份方发来登出通知
+通知只带 sub｜会话=401
+   200 {}
+ID Token 没有 sid，通知带 sub 和 sid｜会话=401
+   200 {}
+ID Token 没有 sid，通知只带 sid｜会话=200
+   400 {"error":"session_not_identified"}
+   应用记下：只拿到 sid，没有 sub，有会话没记 sid，认不出要结束哪个
+通知只带 sid，是另一次登录的，会话早就不在了｜会话=200
+   200 {}
+两台设备：电脑已经登出，手机还在用，通知带 sub 和电脑的 sid｜会话=200
+   200 {}
+10 个应答，10 个带 Cache-Control: no-store
+```
+
+- 员工点登出，差旅的会话总会结束。没有刷新令牌、对方没有撤销端点、会话本来就不在了，这三种情况没有东西可撤，不算失败：回 200，`reason` 写明为什么没撤销。撤销端点出错才是失败，回 502，应用还会记下这个错误。记录交给 `createApp` 的第三个参数 `report`，正式用时接到你自己的日志。
+- 通知只有 `sub`，结束这个人的全部会话。通知有 `sid`，找到了就只结束那一次登录。
+- 有 `sid` 却没找到，要看手上的会话。记着别的 `sid` 的，肯定不是要结束的那一个，不能动：最后一种情况里，员工只在电脑上登出过，手机上还在用。手上的会话都记着别的 `sid`，说明要结束的那一个早就不在了，回 200：规范第 2.7 节说，收到通知时用户在应用上已经登出的，视为登出成功，本课把它用到单个会话上。
+- 会话没记 `sid`，是因为身份方没在 ID Token 里给，说不准它是不是要结束的那一个。对接前看发现文档里的 `backchannel_logout_session_supported`（规范第 2.1 节）：是 `true`，表示身份方能在登出通知里带 `sid`，它签发的 ID Token 里也会带，就不会遇到这种情况。
+- 说不准的时候怎么办，本课这样取舍：通知里有 `sub`，就结束这个人没记 `sid` 的会话。多登出一次只是麻烦，回了成功却没登出，就是离职的人还能用。没有 `sub`，连是谁都不知道，就回 400 `session_not_identified`，让身份方知道没登出成功，应用自己也记一条。找不到对应的会话该回什么，规范没有写。
+- 规范写明的是第 2.8 节这几条：登出成功必须回 200；请求不合格或登出失败必须回 400，可以带一段 JSON；应答应当带 `Cache-Control: no-store`，`http.ts` 的 `json()` 已经统一加上。有一处本课没有照做：取不到公钥时，通知是真是假还说不清，`app.ts` 和其他接口一样回 502。
+
+现在可以回答客户的第三个要求「员工离职当天就不能用」了。最长还能用多久，取决于有没有通知：
+
+| 情况 | 停用之后还能用多久 |
+| --- | --- |
+| 有后端通道登出 | 几秒，通知送到为止 |
+| 没有，但每次访问都要刷新令牌 | 到下一次刷新被拒，课内是 30 秒 |
+| 没有，页面也不碰令牌 | 到应用会话到期，课内是 10 分钟，很多系统设的是 8 小时 |
+
+通知也可能丢，应用正好在重启就收不到。所以会话有效期仍然要设，不能因为有通知就设成一个月。
+
+### 登录后回到原来的页面
+
+员工点开一个制度页面，没登录，被带去登录，登录完应该回到那个页面。做法是把地址带在登录入口上：`/login?return_to=/policy`。这个参数任何人都能构造，不检查就成了**开放重定向**。2.14 写过 `safeReturnTo`，本课直接用，这里看几种输入各跳到哪里：
+
+```bash
+node examples/return-to.ts
+```
+
+```text title="运行输出（节选）"
+https://evil.example/login
+   只看第一个字符：打开 travel.example.com
+   safeReturnTo：/me，打开 travel.example.com
+//evil.example/login
+   只看第一个字符：打开 evil.example
+   safeReturnTo：/me，打开 travel.example.com
+/\evil.example/login
+   只看第一个字符：打开 evil.example
+   safeReturnTo：/me，打开 travel.example.com
+```
+
+「以 `/` 开头就是本站的」不成立：`//` 开头是协议相对地址，浏览器又把 `\` 当成 `/`。单点登录里这个问题更要紧，因为员工刚输完公司密码，看到一个长得一样的「登录已过期，请重新输入」页面，很少会怀疑。
+
+另外，回到原页面用自己的参数和服务端记录来做，不要把 `return_to` 拼到 `redirect_uri` 后面：身份方会逐字比较回调地址，多一个参数就对不上。
+
+### 账号、角色和停用
+
+登录成功只知道 `iss` 和 `sub`。应用里还没有这个人时，第一次登录就建一个账号，叫**即时开通**。这里有一个后果严重的选择：拿什么当主键。
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/provisioning.ts" region="provision"
+```
+
+```bash
+node examples/provisioning.ts
+```
+
+```text title="运行输出"
+李雷第一次登录，在财务经理组 → usr_1 li@example.com approver
+李雷改了邮箱、调离财务 → usr_1 lilei@example.com reader
+李梅用李雷用过的邮箱登录 → usr_2 li@example.com reader
+李雷被停用后再登录 → 拒绝
+如果拿邮箱当主键，李梅登录后得到：usr_1（李雷的账号）
+```
+
+- 主键用 `iss` 加 `sub`。`sub` 只在同一个签发者里不重复，也不会分配给第二个人；邮箱会改，还会在员工离职后给别人用。
+- 身份方的组和应用里的角色是两套名字，中间要有一张对应表。没对上的组给最低权限，不要报错，也不要默认给高权限。
+- 每次登录都重新计算角色。只在第一次建号时算，员工调岗之后还留着原来的权限。
+
+即时开通只在有人登录时才发生，所以应用里看不到还没登录过的人，停用也要等下次登录才知道。客户要求「人事系统一改，应用里马上变」时，用 **SCIM**（[RFC 7644](https://datatracker.ietf.org/doc/html/rfc7644)）：身份平台主动调用你的接口来新建、修改和停用账号。它是另一项工作量，估工期时单独列。
+
+### 客户只有 SAML 时
+
+不少老客户的身份平台只支持 **SAML 2.0**。它比 OIDC 早，用 XML，但角色和步骤能一一对上：
+
+| SAML | OIDC 里的对应 |
+| --- | --- |
+| SP（service provider） | 应用，也就是客户端 |
+| IdP（identity provider） | 身份方 |
+| 断言 `Assertion` | ID Token |
+| ACS 地址 | 回调地址 |
+| `EntityID` | 客户端 ID；身份方也有一个，相当于签发者 |
+| 元数据 XML | 发现文档加公钥集合，常常是双方互发文件 |
+| `NameID`、`Attribute` | `sub` 和其他声明 |
+| `InResponseTo` | 起 `state`、`nonce` 的作用：对应哪一次请求 |
+| X.509 证书 | JWKS 里的公钥，到期要人工换 |
+
+最大的不同在传递方式：最常用的 HTTP POST 绑定没有「换令牌」这一步，断言由浏览器用表单直接 POST 到 ACS 地址，所以断言本身的核验就是全部的防线。另有 HTTP Artifact 绑定，浏览器只带一个引用，应用再到身份方那里取断言，对接前问清用哪种。下面是一份脱敏的响应，走的是 HTTP POST 绑定：
+
+```xml file="../../../../lessons/stage-6/6-9-oauth-sso/examples/saml-response.xml" lines="2-37"
+```
+
+要核对的位置：
+
+- `Destination`、`Recipient`：是不是发到我的 ACS 地址。
+- 两处 `InResponseTo`：是不是我发起的那次请求，而且只用过一次。
+- `Status`：是不是 `Success`。
+- `Issuer`：是不是客户的身份平台。
+- `Signature` 里的 `Reference`：签的是哪一段，`URI` 要指向当前这段断言的 `ID`。
+- `Conditions` 的时间和 `Audience`：没过期，是发给我的。
+- `NameID` 的 `Format`：`persistent` 是稳定编号，`emailAddress` 就是邮箱，当主键有前面说的问题。
+
+看上去可以自己写，**但不要自己解析 XML 签名**。JWT 的签名盖住整个内容，验过了就能放心读。XML 签名只盖住其中一段，由 `Reference` 指明是哪一段，文档里还可以有别的段落。攻击者拿着自己的合法响应，在里面多塞一段自己写的断言，原来那段和签名都不动，这叫**签名包装攻击**。示例用简化的 XML 演示：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/saml-wrapping.ts" region="build"
+```
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/saml-wrapping.ts" region="wrong"
+```
+
+```bash
+node examples/saml-wrapping.ts
+```
+
+```text title="运行输出"
+原来的响应：分两次找 → zhang-intern；只读验过的 → zhang-intern
+塞了一段之后：分两次找 → cfo；只读验过的 → zhang-intern
+```
+
+签名一直是对的，读到的人却变成了 `cfo`，因为「验签名」和「找用户」两次找到的不是同一段。真实的 XML 还有命名空间、注释、DOCTYPE、规范化，每一样都出过漏洞（[CERT：VU#475445](https://www.kb.cert.org/vuls/id/475445)、[GitLab 公告库：ruby-saml](https://advisories.gitlab.com/pkg/gem/ruby-saml/)）。所以现场只有两种接法：
+
+<Figure
+  name="stage-6/6-9-oauth-sso/saml-broker"
+  alt="客户只有 SAML 时的两种接法，差别在谁来处理 XML 和证书。接法一，应用里装一个 SAML 库：客户的身份平台把断言 XML 发到差旅应用的 ACS 地址，差旅应用里是业务代码加 SAML 库。接法二，中间放一个身份代理：客户的身份平台把断言 XML 发给身份代理，身份代理转成 OIDC，差旅应用和财务应用用 OIDC 连身份代理，本课的代码不变。怎么选：只有一个应用、客户不让多部署东西，用接法一，库要选有人维护的；应用不止一个，或者还要接别的客户，用接法二，证书和 XML 只在一处处理。"
+  caption="图 4　用库处理，或者让身份代理转成 OIDC"
+/>
+
+### 联调时的排错表
+
+把最常见的几种失败各造一次，看应用这边收到的是什么：
+
+```bash
+node examples/idp-errors.ts
+```
+
+```text title="运行输出"
+回调地址多了一个斜杠
+   抛出：授权端点 400 {"error":"redirect_uri_mismatch"}
+客户端密钥抄错了
+   抛出：令牌端点返回 HTTP 401 invalid_client
+换令牌时的回调地址和授权时不一样
+   返回 null：登录被拒，原因 invalid_grant
+本机时钟慢了 5 分钟
+   返回 null：登录被拒，原因 ERR_JWT_CLAIM_VALIDATION_FAILED iat
+签发者漏了路径
+   抛出：发现文档返回 HTTP 404
+```
+
+| 现象 | 原因 | 先查哪里 |
+| --- | --- | --- |
+| `redirect_uri_mismatch` | 和登记的回调地址不是逐字相同 | 协议、端口、结尾斜杠 |
+| `invalid_client` | 密钥错了、过期了，或没有编码 | 是不是别的环境的，到期日 |
+| `invalid_grant` | 授权码或刷新令牌失效 | 回调是不是处理了两次 |
+| 声明是 `exp`、`iat` | 证明过期，或两边时钟差太多 | 校时，不要加大容差 |
+| 声明是 `iss`、`aud` | 证明不是给这个应用的 | 签发者和客户端 ID |
+| `ERR_JWKS_NO_MATCHING_KEY` | 对方换了密钥，或连错环境 | 公钥集合里有没有这个 `kid` |
+| 登出回 200，没有撤销 | 没有东西可撤，不是故障 | 应答里的 `reason` |
+| 登出回 502 | 撤销端点出错，会话已经结束 | 应用记下的错误，对方撤销端点日志 |
+| `session_not_identified` | 登出通知只有 `sid`，会话里没记 | 应用记下的错误，ID Token 的 `sid` |
+
+`invalid_grant` 还有两种来路：verifier 对不上，或者换令牌时的 `redirect_uri` 和授权时不一样。
+
+被拒时浏览器只看到 `callback_rejected`，原因要到应用的日志里找。`ClientConfig` 有一个可选的 `onRefused`，代码返回 `null` 之前把原因交给它。上面的示例把它存进一个变量再打印，正式用时接到你自己的日志：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/idp-errors.ts" region="on-refused"
+```
+
+原因有三种来源。`invalid_grant` 是身份方给的。`ERR_` 开头的是 `jose` 的错误码，和某个声明有关时后面跟着声明名，比如上面的 `iat`。其余的是代码自己写的一个短词：
+
+| 短词 | 什么时候 |
+| --- | --- |
+| `login_expired` | 登录记录不在了，或超过两分钟 |
+| `state` | 回调里的 `state` 对不上 |
+| `code` | 回调里没有唯一的授权码，员工点了拒绝也算 |
+| `id_token` | 换到了令牌，但没有 ID Token |
+| `nonce` | 登录时对不上；登出通知里不该有却有 |
+| `sub` | 登录时是空的；登出通知里 `sub`、`sid` 都没有 |
+| `azp` | 受众有几个，`azp` 却不是本应用 |
+| `events` | 登出通知里写的不是登出事件 |
+| `refresh_token` | 访问令牌过期了，手里又没有刷新令牌 |
+
+登录和登出通知里必须有的声明整个没写时，是 `jose` 先发现的，原因就是错误码加声明名，不是短词。
+
+错误的名字各家平台不完全一样，第一行尤其如此，要看停在哪里：停在身份方的页面上，就是授权请求有问题；回到了应用才报错，就是后面几步的问题。日志里记下错误码、时间和请求编号，不要记令牌、授权码和密钥。`jose` 的错误对象里带着令牌的内容，所以也不要把它整个打印出来。
 
 ## 动手写
 
-课程提供身份方、同一个用户代理、两边的应用路由和 HTTP 适配层。只修改 `workspace/6.9/src/index.ts`。协议模块 `src/protocol.ts` 已提供随机值、S256 哈希、表单 POST、令牌响应解析和会话字段提取。签名、签名核验用 `jose`。从仓库根目录开始：
+身份方、两个应用的路由、HTTP 适配和扮演浏览器的脚本都是现成的。只改 `workspace/6.9/src/index.ts` 里的六个函数。`src/protocol.ts` 已经准备好类型、随机值、SHA-256 和提交表单的 `postForm`。先看两个贯穿全课的类型：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/protocol.ts" region="config"
+```
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/protocol.ts" region="provider"
+```
+
+`ClientConfig` 的前四项是客户给的，后三项由应用自己定；`ProviderMetadata` 是从发现文档读出来的，合起来就是各个函数收到的 `client`。
+
+回到仓库根目录，开始练习：
 
 <Command step={1} title="开始练习" command="pnpm lesson start 6.9" />
 
 <Command step={2} title="判题" command="pnpm lesson test 6.9" />
 
-起始代码生成随机值但没有填授权查询参数，身份方返回 HTTP 400。起始判题满足 0 条。
+起始代码的端点地址是猜的，所以一条都不满足。每一步做完应该满足的条数：
 
-### 第 1 步：发起带 PKCE 的授权请求
+| 步骤 | 满足的条数 | 新满足的要求 |
+| --- | --- | --- |
+| 第 1 步 | 2 | 登录请求；端点地址从发现文档读 |
+| 第 2 步 | 9 | 回调、客户端密钥、ID Token、合规的变体、换签名密钥、两个应用 |
+| 第 3 步 | 12 | 刷新、身份方暂时不可用、应用登出 |
+| 第 4 步 | 13 | 身份方通知登出 |
 
-在 `src/index.ts` 中替换现有两条导入，再替换 `begin`。`client` 由应用注册信息提供。它的回调是固定地址。`opaque()` 从随机字节生成 Base64URL 字符串。`attempt` 留给服务端保存，只有查询参数跟随用户代理到身份方。
+### 第 1 步：读发现文档，发起授权请求
+
+替换文件开头的两条导入：
 
 ```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/steps/step1/src/index.ts" region="step1-imports"
 ```
 
+替换整个 `discover`：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="discover"
+```
+
+- 用字符串拼地址，先去掉结尾的斜杠；和配置比较时用原样的 `config.issuer`。
+- 签发者对不上就抛出，`app.ts` 会回 502，不会把员工带到文档里写的登录页。
+- `cooldownDuration` 从配置来。真实部署用默认的 30 秒，实验里是 0，换密钥时不用等。
+
+替换整个 `begin`：
+
 ```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="begin"
 ```
 
-用 `pnpm lesson test 6.9` 检查，应满足 2 条。运行 `pnpm lesson demo 6.9 --mine`，会看到首次身份交互为 `true`，此时回调仍返回 400。入口已经走到身份确认，回调校验留给下一步。
+- `attempt` 留在服务端，`url` 给浏览器。地址里只有 verifier 的摘要，没有原文。
+- 参数用 `searchParams.set` 往里加。有的平台的授权端点自己就带着查询参数，整个替换 `url.search` 会把它弄丢。
 
-### 第 2 步：核验回调并建立应用会话
+运行 `pnpm lesson test 6.9`，应满足 2 条。再运行 `pnpm lesson demo 6.9 --mine`，第 ① 幕的身份方交互变成 `true`，说明身份方接受了授权请求；应用回调还是 400，下一步处理。
 
-先替换文件头的导入。在 `begin` 后、`complete` 前添加 `verifyIdentity`。给 `jwtVerify` 预先信任的公钥和算法列表，并要求 `iss`（签发者）、`aud`（接收者）、`exp`（到期时间）、`iat`（签发时间）、`sub` 和 `nonce` 符合本次登录。本课身份方固定签发一个字符串受众。本课的签发时间校验只接受两分钟内签发的证明，计时使用实验时钟。
+### 第 2 步：换令牌，核验登录证明
+
+替换文件开头的全部导入：
 
 ```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="imports"
 ```
 
+在 `begin` 后面依次加上三段。第一段生成客户端认证的请求头：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="client-auth"
+```
+
+第二段请求令牌端点，登录和刷新都用它。返回 `null` 和抛出异常的分界就在这里：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="request-tokens"
+```
+
+`response.json()` 后面的 `catch` 处理「出错时返回的不是 JSON」：网关挂掉时常见的是一页 HTML。
+
+第三段核验 ID Token：
+
 ```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/steps/step2/src/index.ts" region="verify"
 ```
 
-再替换 `complete`。先挡住缺少事务、超时、重复参数、身份方报错和 `state` 不一致，再用 `code_verifier` 换取令牌。表单还带原来的 `redirect_uri`。若上游拒绝或 ID Token 核验失败，返回 `null`，路由会报 400。只有拿到可信身份，路由才写会话并跳转到 `/me`。
+- `algorithms` 由应用决定，不看令牌头里写的，原因 2.14 讲过。真实平台最常见的是 `RS256`，课内的身份方用 `ES256`，两个都列上。
+- `audience` 交给 `jose` 检查，字符串和数组它都认。`requiredClaims` 要写上 `exp`：`jose` 只在令牌里有 `exp` 时才检查过期，没写就当它永远有效。
+- `maxTokenAge` 要求证明是两分钟内签的。刚换到的证明不会是很久以前的。
+- `catch` 里分两种情况：令牌不合格返回 `null`；公钥取不到不是令牌的错，继续抛出，应用回 502。判断用的是 `protocol.ts` 里现成的 `isInvalidToken`：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/protocol.ts" region="invalid-token"
+```
+
+- 判为不合格时都写 `return refuse(…)`。它也是现成的：先把原因交给 `onRefused`，再返回 `null`。没有传 `onRefused` 时，和直接写 `return null` 一样，判题不检查它。
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/protocol.ts" region="refuse"
+```
+
+最后替换整个 `complete`：
 
 ```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="complete"
 ```
 
-用 `pnpm lesson test 6.9` 检查，应满足 6 条。再运行自己的示例，前两幕会看到差旅回调和财务回调均为 302，财务没有再次要求身份确认。第四幕暂时是 HTTP 401，因为起始的刷新函数仍返回原凭据。
+- 前三行都在换令牌之前。`params.getAll` 能看出参数有没有重复，`params.get` 只返回第一个。
+- 员工在身份方点了「拒绝」，回调里是 `error=access_denied`，没有授权码，同样在这里结束。
+- 换令牌时要再带一次 `redirect_uri`，和授权时的一模一样。
+- 令牌端点出故障时 `requestTokens` 会抛出，这里不接：应用回 502，意思是稍后再试。接住再返回 `null`，员工看到的就成了「登录被拒」。
 
-### 第 3 步：刷新轮换与应用登出
+运行 `pnpm lesson test 6.9`，应满足 9 条。示例的前三幕都正常了；第 ④ 幕是 401，因为 `renew` 还在返回过期的令牌。
 
-替换同一文件里的 `renew`。访问令牌有效时直接复用当前会话。过期后向身份方的令牌端点提交 `grant_type=refresh_token`。收到新的一对令牌之后保留原身份，按新的 `expires_in` 重算到期时间。收到拒绝时返回 `null`，路由删除应用会话并返回 HTTP 401。客户端要继续访问，需重新发起登录。
+### 第 3 步：刷新和撤销
 
-```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="renew"
+替换整个 `renew`：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/steps/step3/src/index.ts" region="renew"
 ```
 
-再替换 `revoke`。它只向可信的撤销端点提交当前刷新凭据。`app.ts` 已负责判断登出的来源、删除应用会话和清理 Cookie。应用和身份方的 HTTP 响应禁止缓存，不打印凭据的内容。
+- 没过期就原样返回，不去打扰身份方。刷新之后到期时间也要换成新的，不然每个请求都会再刷新一次。
+- 过期了又没有刷新令牌，返回 `null`，请员工重新登录。
+- `tokens.refresh_token ?? session.refreshToken`：给了新的存新的，没给沿用旧的。
+- 身份保持原样。刷新得到的是新令牌，不是一次新的登录。
 
-```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="revoke"
+替换整个 `revoke`：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/examples/steps/step3/src/index.ts" region="revoke"
 ```
+
+撤销端点同样要验证是哪个应用，所以也带 `clientAuth`。`app.ts` 先删会话再调用它：撤销失败时接口回 502，但员工已经登出了。所以只有身份方回了成功，`revoke` 才能返回 `true`。没有刷新令牌或撤销端点时，`app.ts` 不调用它，直接回 200 并写明原因。
+
+运行 `pnpm lesson test 6.9`，应满足 12 条。示例的第 ④～⑥ 幕现在和前面的输出一样。
+
+### 第 4 步：核验登出通知
+
+替换整个 `verifyLogout`：
+
+```ts file="../../../../lessons/stage-6/6-9-oauth-sso/solution/src/index.ts" region="verify-logout"
+```
+
+和 `verifyIdentity` 对照着看：签名、签发者、受众、时间一样；多了 `events` 和通知编号 `jti`，`jti` 写在 `requiredClaims` 里，通知里没有它就不合格；`nonce` 从「必须相等」变成「不能出现」；`sub` 和 `sid` 至少要有一个，两个都有就都返回，不能只留一个。`app.ts` 先按 `sid` 找，找到了只结束那一次登录；会话没记 `sid` 时按它找不到，要靠 `sub` 才知道是谁的。只返回 `sid`，这个人就登不出去。
+
+判题怎么检查：让同一个人在电脑和手机各登录一次，另有一个同事也登录着。先在电脑上退出，再发一份同时带 `sub` 和 `sid` 的通知和 12 种不合格的通知，然后停用这个员工，每一步都看谁的会话还在。再换一个 ID Token 里没有 `sid` 的身份方，用随机的员工编号登录，发一份同时带 `sub` 和 `sid` 的通知，会话也要结束。最后让公钥地址出故障再发一次通知：这时说不清真假，要抛出，不能返回 `null`。
+
+运行 `pnpm lesson test 6.9`，13 条全部满足。
+
+### 看效果，再带上现场要用的两样东西
 
 <Command step={3} title="运行自己的代码" command="pnpm lesson demo 6.9 --mine" />
 
-重新判题，应满足全部 8 条。第四幕过期后仍得到 200，第五幕只有差旅会话失效，第六幕能看到身份方退出前后的交互差异。从练习目录运行 `npm run demo` 也能得到同样的六幕。服务用完会关闭，身份、会话、令牌和签名密钥都在进程内存里。
+八幕的输出应该和「原理」里的一样。练习目录里还有两样给现场用的东西。
+
+**自检脚本** `src/check-idp.ts`。它用你写的 `discover`，不登录、不发送密钥，只看对方公布的信息和本应用配不配得上。在 `workspace/6.9` 里运行：
+
+```bash
+npm run check-idp
+```
+
+```text title="运行输出（没有配置时检查课内的身份方；端口每次不同，省略 npm 和「没有 .env」的提示）"
+通过  客户端 ID 和密钥：都有
+通过  回调地址：http://127.0.0.1:62202/travel/callback
+通过  签发者地址：http://127.0.0.1:62201/idp
+通过  发现文档和签发者：取得到，两边写的签发者一致
+通过  授权码流程：code
+通过  PKCE：S256
+通过  客户端认证：client_secret_basic
+通过  签名算法：ES256
+通过  撤销端点：有
+通过  后端通道登出：有
+通过  公钥集合：1 把，都带 kid
+通过  两边时钟：相差不到 30 秒
+```
+
+到了现场，把 `.env.example` 复制成 `.env`，填上客户给的四个值再运行。有「不行」时退出码是 1，「注意」的每一条都要写下打算怎么办。
+
+**对接清单** `delivery/对接清单.md`。要向客户要什么、给客户登记什么、声明怎么对应、谁能换密钥、怎么算验收，一个环境填一份。它没有标准答案，判题不检查，由你和客户的管理员逐项核对。
 
 ## 常见错误
 
-### 身份方一打开就返回 400
+<Callout type="warning" title="点登录就是 502，发现文档返回 404">
+  用 `new URL('/.well-known/openid-configuration', issuer)` 拼地址，签发者里的路径被丢掉了。签发者没有路径的平台上一切正常，换一家就 404。去掉结尾的斜杠，用字符串拼接。
+</Callout>
 
-检查 `client_id`、`redirect_uri` 和 `code_challenge_method`。第 1 步判题用注册的差旅回调发一次有效请求，再把差旅回调替换成财务回调。后者必须收到 400，且响应没有跳转地址。
+<Callout type="warning" title="发给别的应用的登录证明也能登录">
+  只验了签名和签发者，没有核对 `aud`。同一个身份方签给财务的证明，签名当然也是对的。把客户端 ID 传给 `jwtVerify` 的 `audience`。
+</Callout>
 
-### 缺少 state 的回调也发出了换令牌请求
+<Callout type="warning" title="身份方换了签名密钥，之后谁都登录不了">
+  启动时把公钥取下来就一直用。平时没有问题，出事那天你没有改过任何代码。用 `createRemoteJWKSet`，遇到没见过的 `kid` 会重新取；运行 `node examples/key-rotation.ts` 看最后两行。
+</Callout>
 
-判题删除、替换或重复 `state`。这几种回调都应返回 400，身份方的交换计数依然为 0。把 `state` 校验放在令牌 POST 前，同时保留对 `login_attempt` Cookie 对应事务的检查。
+<Callout type="warning" title="刷新成功过一次，再过期就变成 401">
+  只更新了访问令牌，没存新的刷新令牌。第二次拿着用过的那枚去换，轮换的身份方会当成失窃，把这次登录的令牌全部作废。反过来，对方没给新的时又不能把旧的覆盖成 `undefined`，要写成 `tokens.refresh_token ?? session.refreshToken`。
+</Callout>
 
-### 收到其他客户端的登录证明后仍跳到了 /me
+<Callout type="warning" title="身份方重启了一分钟，在线的人全被登出">
+  把令牌端点的任何错误都当成「凭据被拒」。只有 400 加 `invalid_grant` 才是，503、429、`invalid_client` 和网络错误都要抛出，会话留着。
+</Callout>
 
-判题中的身份方会签出另一受众的证明。签名正确只能说明凭据来自持有对应私钥的一方。拿 `aud` 和配置里的客户端 ID 比对，证明才能用于当前应用。判题还会换一把密钥签名。即使其他声明都正确，签名不匹配时回调也应返回 400，且没有建立应用会话。应用还要核验签发者、时效和 `nonce`，并得到非空的主体标识。
-
-### 第一次刷新成功，第二次过期后变成 401
-
-刷新成功后的响应带两份新的凭据。如果只更新 `access_token`，下一次会带上已经失效的刷新令牌。让 `renew` 返回新的两份凭据，并让路由持久地更新当前会话记录。过期后的并发请求共用一次刷新，避免同时消耗旧凭据。
-
-### 差旅退出后，再进去仍跳过了身份确认
-
-看演示的第五和第六幕。差旅的 `/me` 已是 401，身份方仍能从 `org_login` 识别用户。点应用退出只结束本应用的会话。课堂用两次独立的 POST 表达两个动作，真实整合由企业身份方支持的退出接口决定。
+<Callout type="warning" title="拿一枚 ID Token 就能让别人登出">
+  登出通知只验了签名、签发者和受众。ID Token 这几样也都是对的。还要求 `events` 里有登出事件、没有 `nonce`。
+</Callout>
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="差旅应用拿到一枚签发给自己的 ID Token。要读取差旅制度资源，它应该提交什么？"
-  options={['该授权事务签发给资源访问的 access_token', '签名正确的 ID Token，因为员工编号在里面', '发起确认时保存的 nonce，因为它能找到身份方会话', '回调里的授权码，等读取制度完成后再交换']}
+  question="差旅应用刚登录成功，手上有 ID Token 和访问令牌。现在要调用制度接口，请求头里带哪一个？"
+  options={['带访问令牌，ID Token 只给应用自己核验身份用', '带 ID Token，里面写着员工编号，接口能直接认人', '两个都带，接口先验身份，再看有没有权限', '带回调里的授权码，由接口自己去身份方换令牌']}
   answer={1}
-  explanation="资源接口校验访问令牌。ID Token 的受众是应用，它供应用核验员工身份。授权码在资源访问前已兑换过一次。"
+  explanation="ID Token 的受众是应用自己，接口不该接受它。最容易选错的是第二项：员工编号确实在里面，但它证明的是「这个人登录过差旅」，不是「差旅被允许调用这个接口」。"
 />
 
 <Quiz
   type="single"
-  question="差旅已有应用会话，员工第一次进入财务，身份方会话仍可用。财务应用接下来做什么？"
-  options={['读取差旅 Cookie 后直接打开财务页面', '只要员工姓名相同就创建财务本地会话', '完成自己的授权和回调，核验自己的 ID Token', '向身份方提交差旅的刷新令牌以继承授权']}
+  question="客户给的签发者是 https://sso.example.com/realms/staff。用 new URL('/.well-known/openid-configuration', issuer) 会请求到哪里？"
+  options={['/realms/staff/.well-known/openid-configuration，和标准要求的一样', '抛出异常，因为第二个参数里带了路径', 'https://sso.example.com/.well-known/openid-configuration，路径丢了', '/realms/.well-known/openid-configuration，只丢了最后一段']}
   answer={3}
-  explanation="身份方会话可以省掉再次确认，财务仍要验证发给财务的证明并建立自己的会话。差旅 Cookie 只用来查差旅会话。"
+  explanation="以 / 开头的地址从网站的根算起，签发者里的路径不起作用。第四项是去掉开头斜杠之后的结果：相对地址会替换掉最后一段，同样不对。"
 />
 
 <Quiz
   type="single"
-  question="应用把 state 和 code challenge 发给身份方。哪个值要留在应用服务端，直到换令牌时再发送？"
-  options={['预先登记过的 redirect_uri', '由授权响应原样送回的 state', '身份方公钥和需要调用的资源地址', '用于生成 challenge 的 verifier']}
-  answer={4}
-  explanation="verifier 是生成摘要的原串，由应用在令牌交换时提交。state 会随授权请求发出并随回调送回，供应用检查事务关联。"
-/>
-
-<Quiz
-  type="single"
-  question="一段回调包含授权码，但没有 state。应用的下一步是什么？"
-  options={['先换令牌，等签名核验通过后再补齐事务', '结束这次回调，请员工从登录入口重试', '把授权码当作 state，再按普通回调处理', '先建立只读应用会话，请求资源时再补校验']}
+  question="刷新访问令牌时，令牌端点返回 401，正文是 invalid_client。应用应该怎么处理当前员工的会话？"
+  options={['删掉会话，让他重新登录，拿新的刷新令牌', '留着会话，这次请求报错，去查客户端密钥', '留着会话，接着用已经过期的访问令牌访问接口', '删掉会话，再换用 PKCE 刷新，不带客户端密钥']}
   answer={2}
-  explanation="应用在交换前先确认回调属于本次事务。后面的签名核验处理身份声明，补不了回调关联检查。"
+  explanation="invalid_client 说的是应用的密钥不对，重新登录也换不到令牌。选第一项的后果是：密钥到期那一刻，所有在线的人都被踢出去，而且谁也登录不回来。"
 />
 
 <Quiz
   type="single"
-  question="应用在 31 秒后刷新成功，身份方返回一对新令牌。再过 31 秒，应用该使用哪一个凭据申请刷新？"
-  options={['第一次授权时返回的授权码，因为主体相同', '第一次授权返回的刷新令牌，因为它关联原始事务', '第二次拿到的访问令牌，因为它的签发时间较新', '刚轮换后返回的新刷新令牌']}
+  question="两个请求同时发现访问令牌过期，各自拿同一枚刷新令牌去换。身份方开启了轮换。最可能的结果是什么？"
+  options={['都成功，身份方认出是同一个应用，返回同一对令牌', '后到的失败，但先到的那对令牌不受影响，可以接着用', '都失败，同一枚令牌的并发请求会互相等待直到超时', '后到的被当成重复使用，整个家族作废，员工要重新登录']}
   answer={4}
-  explanation="轮换使旧刷新凭据失效。新的访问令牌供资源服务使用，下一次令牌交换从会话中取新的刷新凭据。"
+  explanation="身份方只看到一枚用过的令牌又出现了，分不清是并发还是失窃，只能全部作废。第二项漏掉的正是「先到的那对也跟着作废」，所以应用要把并发的刷新合并成一次。有的平台会留几秒宽限，那是它自己的规则，不能依赖。"
+/>
+
+<Quiz
+  type="single"
+  question="身份方每三个月换一次签名密钥。哪种换法对应用影响最小？"
+  options={['先把新公钥放进公钥集合，过一段时间再用它签名', '新公钥一放进去就开始用它签名，应用会自己重新取', '先用新密钥签名，等有应用报错了再公布新公钥', '换之前通知所有应用停机，换完再一起启动']}
+  answer={1}
+  explanation="先公布再启用，应用在缓存到期时就取到了新公钥。第二项看起来也行，但应用刚取过公钥时处于冷却时间，会有几十秒登录失败，示例的第 2 行就是它。"
 />
 
 <Quiz
   type="multi"
-  question="差旅和财务均已登录。只执行一次差旅应用退出，且身份方成功撤销凭据。哪些现象应该出现？"
-  options={['差旅的 /me 返回 401', '财务的 /me 仍返回 200', '身份方立即丢弃组织登录会话', '差旅的刷新凭据被撤销', '财务的刷新凭据同时被撤销']}
+  question="员工在电脑上登录了差旅和财务，手机上也登录了差旅。两个应用都登记了后端通道登出。他在电脑上退出身份方，通知里带着 sid。哪些会话会结束？"
+  options={['电脑上的差旅会话', '电脑上的财务会话', '手机上的差旅会话', '电脑上的身份方会话']}
   answer={[1, 2, 4]}
-  explanation="差旅删除自己的会话，并撤销自己的刷新令牌。财务和身份方保存独立的会话，财务凭据也独立。"
+  explanation="sid 对应电脑上的那一次身份确认，只结束它带出来的会话。手机是另一次确认，编号不同。要连手机一起结束，通知里应该只写 sub，也就是停用员工时的做法。"
+/>
+
+<Quiz
+  type="single"
+  question="你在代码里先用 XML 签名库确认「签名有效」，再用 querySelector('NameID') 取出用户。为什么仍然不安全？"
+  options={['签名算法可能太弱，要换成更长的密钥', '取到的 NameID 不一定在签过名的那一段里', 'NameID 可能是邮箱，而邮箱会重新分配给别人', '断言经过浏览器传递，内容可能在路上被看到']}
+  answer={2}
+  explanation="XML 签名只盖住其中一段，文档里可以有别的段落，这就是签名包装攻击。第三项本身是对的，但那是选主键的问题，和这段代码的漏洞无关。"
 />
 
 ## 练习
 
-按三步完成 `workspace/6.9/src/index.ts`，判题会逐条验证：
+按四步改完 `workspace/6.9/src/index.ts`，判题检查 13 条：
 
-- 登录请求带独立的 state、nonce 和 S256 挑战值
-- 授权请求只使用登记的客户端和回调地址
-- 回调先检查 state 再请求换取令牌
-- 回调绑定发起登录的会话且只处理一次
+- 登录请求带独立的 state、nonce 和 S256 挑战值，只用登记的客户端和回调地址
+- 端点地址都从发现文档读，签发者对不上就不用
+- 回调先检查 state、错误参数和授权码，再去换令牌
+- 回调绑定发起登录的浏览器且只处理一次
+- 换令牌时用客户端密钥证明自己是登记的应用，密钥里有特殊字符也行
 - 应用核验 ID Token 后才建立登录会话
+- 合规的身份方换一种写法返回，照样能登录
+- 身份方换了签名密钥，登录不中断
 - 两个应用复用身份方会话并各自建立应用会话
-- 访问令牌过期后刷新并保存轮换的新凭据
-- 应用登出撤销本应用的刷新凭据并独立保留身份方会话
+- 访问令牌过期后刷新：给了新的刷新令牌就存新的，没给就沿用旧的
+- 身份方暂时不可用时会话还在，明确拒绝刷新时才结束会话
+- 应用登出撤销本应用的刷新令牌，不影响别的应用
+- 身份方通知登出后对应的会话失效，伪造的通知不起作用
 
 <Command step={1} title="开始练习" command="pnpm lesson start 6.9" />
 
@@ -221,17 +816,28 @@ pnpm lesson demo 6.9
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 6.9" />
 
+选做，不判题：
+
+1. 设想一家客户：身份平台只支持 SAML，差旅应用部署在客户内网，访问不了外网，员工停用后 10 分钟内必须失效。照 `delivery/对接清单.md` 填一份，写出哪些项要问客户、你会选图 4 的哪种接法、10 分钟的要求靠什么满足。
+2. 把 `clientAuth` 改成 `client_secret_post`，判题应该仍然全部满足。再想一想：`src/check-idp.ts` 里哪一项要跟着改？
+
 ## 小结
 
-- OAuth 访问令牌给应用调用资源的能力，OIDC ID Token 给应用可核验的用户身份。
-- `state` 对应登录事务，PKCE 对应授权码交换，`nonce` 对应签名后的登录证明。
-- 单点登录复用身份方会话，各应用仍单独建立自己的会话并管理刷新、撤销和登出。
+- 单点登录复用的是身份方的会话，每个应用仍然自己走一遍授权、建立自己的会话。
+- 接入从签发者开始：端点、公钥和支持的做法都从发现文档读，签发者一字不差才能用。
+- `state` 核对回调，verifier 核对换令牌的一方，`nonce` 核对登录证明；客户端密钥证明应用是登记过的那个，PKCE 代替不了它。
+- 验签名之后还要看签发者、受众、时间和 `nonce`；公钥会换，标准允许的变体要认。
+- 只有 400 加 `invalid_grant` 是「被拒」，其余都是「没问到」，会话要留着。
+- 登出先说清结束哪一份会话；要让停用立即生效，靠后端通道登出加上合理的会话有效期。
+- SAML 能对接就行，XML 签名交给成熟的库或身份代理。
 
 ## 延伸阅读
 
-- [OAuth 2.0 授权码流程与刷新（RFC 6749 §4.1、§6）](https://datatracker.ietf.org/doc/html/rfc6749#section-4.1)
-- [从 verifier 到 S256 挑战值（RFC 7636 §4）](https://datatracker.ietf.org/doc/html/rfc7636#section-4)
-- [OAuth 2.0 安全最佳实践中关于重定向的校验（RFC 9700 §2.1）](https://datatracker.ietf.org/doc/html/rfc9700#section-2.1)
-- [OpenID Connect Core 的 ID Token 核验规则](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation)
-- [OAuth 2.0 撤销令牌端点（RFC 7009 §2）](https://datatracker.ietf.org/doc/html/rfc7009#section-2)
-- [OIDC RP-Initiated Logout 的退出请求](https://openid.net/specs/openid-connect-rpinitiated-1_0.html#RPLogout)
+- [OpenID Connect Core 1.0：ID Token 的核验规则](https://openid.net/specs/openid-connect-core-1_0.html#IDTokenValidation)
+- [OpenID Connect Discovery 1.0：发现文档](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfig)
+- [OpenID Connect Back-Channel Logout 1.0：登出通知](https://openid.net/specs/openid-connect-backchannel-1_0.html)
+- [OpenID Connect RP-Initiated Logout 1.0：由应用发起的退出](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)
+- [RFC 9700：OAuth 2.0 安全最佳实践](https://datatracker.ietf.org/doc/html/rfc9700)
+- [RFC 6749：令牌端点的响应和错误（第 5、6 节）](https://datatracker.ietf.org/doc/html/rfc6749#section-5)
+- [RFC 7009：撤销令牌](https://datatracker.ietf.org/doc/html/rfc7009#section-2)
+- [OWASP：SAML 安全速查表](https://cheatsheetseries.owasp.org/cheatsheets/SAML_Security_Cheat_Sheet.html)

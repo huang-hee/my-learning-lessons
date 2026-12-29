@@ -39,11 +39,22 @@ export function next(response: Response) {
   return new URL(location, response.url);
 }
 
-export async function signIn(agent: ReturnType<typeof createAgent>, start: string, issuer: string) {
-  const auth = await agent.request(next(await agent.request(start)));
+/** 从应用的登录入口走到回调结束。idp 是身份方的地址，employee 是在身份方确认时用的员工编号 */
+export async function signIn(
+  agent: ReturnType<typeof createAgent>,
+  start: string,
+  idp: string,
+  employee?: string,
+) {
+  const entry = await agent.request(start);
+  if (entry.status !== 302) return { prompted: false, result: entry };
+  const auth = await agent.request(next(entry));
   const prompted = auth.status === 401;
   const redirect = prompted
-    ? await agent.request(`${issuer}/idp/confirm`, { method: 'POST' })
+    ? await agent.request(`${idp}/idp/confirm`, {
+        method: 'POST',
+        body: new URLSearchParams(employee ? { employee } : {}),
+      })
     : auth;
   if (redirect.status !== 302) return { prompted, result: redirect };
   const result = await agent.request(next(redirect));

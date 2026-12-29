@@ -29,6 +29,8 @@ export async function listen(handler: Handler) {
         ...(body.length > 0 && { body: Buffer.concat(body) }),
       });
       const response = await handler(request);
+      // Response.error() 表示断开连接，用来演示网络故障
+      if (response.type === 'error') return void req.socket.destroy();
       res.statusCode = response.status;
       for (const [name, value] of response.headers) {
         if (name !== 'set-cookie') res.setHeader(name, value);

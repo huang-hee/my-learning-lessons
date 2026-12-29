@@ -1,0 +1,485 @@
+{
+  "cases": [
+    {
+      "mistake": "点登录就是 502，发现文档返回 404",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  const response = await fetch(`${base}/.well-known/openid-configuration`, {",
+          "replace": "  const response = await fetch(new URL('/.well-known/openid-configuration', base), {"
+        }
+      ],
+      "fails": ["端点地址都从发现文档读，签发者对不上就不用"]
+    },
+    {
+      "shortcut": "客户端编号和密钥不编码就拼进请求头",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "[client.id, client.secret].map(encodeURIComponent).join(':')",
+          "replace": "[client.id, client.secret].join(':')"
+        }
+      ],
+      "fails": ["换令牌时用客户端密钥证明自己是登记的应用，密钥里有特殊字符也行"]
+    },
+    {
+      "mistake": "发给别的应用的登录证明也能登录",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": [
+            "      audience: client.id,",
+            "      requiredClaims: ['exp', 'iat', 'sub', 'nonce'],"
+          ],
+          "replace": "      requiredClaims: ['exp', 'iat', 'sub', 'nonce'],"
+        }
+      ],
+      "fails": ["应用核验 ID Token 后才建立登录会话"]
+    },
+    {
+      "mistake": "身份方换了签名密钥，之后谁都登录不了",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "import { createRemoteJWKSet, jwtVerify } from 'jose';",
+          "replace": "import { createLocalJWKSet, jwtVerify } from 'jose';"
+        },
+        {
+          "file": "src/index.ts",
+          "find": [
+            "    keys: createRemoteJWKSet(new URL(document.jwks_uri), {",
+            "      cooldownDuration: config.jwksCooldown,",
+            "    }),"
+          ],
+          "replace": [
+            "    keys: createLocalJWKSet(",
+            "      (await (await fetch(document.jwks_uri)).json()) as Parameters<typeof createLocalJWKSet>[0],",
+            "    ),"
+          ]
+        }
+      ],
+      "fails": ["身份方换了签名密钥，登录不中断"]
+    },
+    {
+      "mistake": "刷新成功过一次，再过期就变成 401",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "tokens.refresh_token ?? session.refreshToken",
+          "replace": "session.refreshToken"
+        }
+      ],
+      "fails": ["访问令牌过期后刷新：给了新的刷新令牌就存新的，没给就沿用旧的"]
+    },
+    {
+      "shortcut": "刷新时没给新的刷新令牌，就把旧的丢掉",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "tokens.refresh_token ?? session.refreshToken",
+          "replace": "tokens.refresh_token"
+        }
+      ],
+      "fails": ["访问令牌过期后刷新：给了新的刷新令牌就存新的，没给就沿用旧的"]
+    },
+    {
+      "mistake": "身份方重启了一分钟，在线的人全被登出",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  if (response.status === 400 && body.error === 'invalid_grant') return refuse(client, body.error);",
+          "replace": "  if (response.status >= 400) return null;"
+        }
+      ],
+      "fails": ["身份方暂时不可用时会话还在，明确拒绝刷新时才结束会话"]
+    },
+    {
+      "mistake": "拿一枚 ID Token 就能让别人登出",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "      requiredClaims: ['exp', 'iat', 'jti', 'events'],\n",
+          "replace": ""
+        },
+        {
+          "file": "src/index.ts",
+          "find": "    if (typeof events !== 'object' || events === null || !(LOGOUT_EVENT in events))\n      return refuse(client, 'events');\n    if ('nonce' in payload) return refuse(client, 'nonce');\n",
+          "replace": "    void [events, LOGOUT_EVENT];\n"
+        }
+      ],
+      "fails": ["身份方通知登出后对应的会话失效，伪造的通知不起作用"]
+    },
+    {
+      "shortcut": "verifier 写死，每次登录都一样",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    verifier: opaque(),",
+          "replace": "    verifier: 'fixed-verifier-fixed-verifier-fixed-verifier-00',"
+        }
+      ],
+      "fails": ["登录请求带独立的 state、nonce 和 S256 挑战值，只用登记的客户端和回调地址"]
+    },
+    {
+      "shortcut": "不核对发现文档里的签发者",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  if (document.issuer !== config.issuer) {",
+          "replace": "  if (!document.issuer) {"
+        }
+      ],
+      "fails": ["端点地址都从发现文档读，签发者对不上就不用"]
+    },
+    {
+      "shortcut": "不比较 state",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  if (states.length !== 1 || states[0] !== attempt.state) return refuse(client, 'state');\n",
+          "replace": "  void states;\n"
+        }
+      ],
+      "fails": ["回调先检查 state、错误参数和授权码，再去换令牌"]
+    },
+    {
+      "shortcut": "不看 error，也不管授权码出现几次",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  if (params.has('error') || codes.length !== 1 || !codes[0]) return refuse(client, 'code');",
+          "replace": "  if (!codes[0]) return refuse(client, 'code');"
+        }
+      ],
+      "fails": ["回调先检查 state、错误参数和授权码，再去换令牌"]
+    },
+    {
+      "shortcut": "只解码 ID Token，不验签名",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "import { createRemoteJWKSet, jwtVerify } from 'jose';",
+          "replace": "import { createRemoteJWKSet, decodeJwt, jwtVerify } from 'jose';"
+        },
+        {
+          "file": "src/index.ts",
+          "find": [
+            "    const { payload } = await jwtVerify(idToken, client.provider.keys, {",
+            "      algorithms: ['RS256', 'ES256'],",
+            "      issuer: client.issuer,",
+            "      audience: client.id,",
+            "      requiredClaims: ['exp', 'iat', 'sub', 'nonce'],",
+            "      currentDate: new Date(client.now()),",
+            "      clockTolerance: 60,",
+            "      maxTokenAge: '2 min',",
+            "    });"
+          ],
+          "replace": "    const payload = decodeJwt(idToken);"
+        }
+      ],
+      "fails": ["应用核验 ID Token 后才建立登录会话"]
+    },
+    {
+      "shortcut": "不要求 ID Token 写过期时间",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "requiredClaims: ['exp', 'iat', 'sub', 'nonce'],",
+          "replace": "requiredClaims: ['iat', 'sub', 'nonce'],"
+        }
+      ],
+      "fails": ["应用核验 ID Token 后才建立登录会话"]
+    },
+    {
+      "shortcut": "不比较 nonce",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    if (payload['nonce'] !== nonce) return refuse(client, 'nonce');\n",
+          "replace": "    void nonce;\n"
+        }
+      ],
+      "fails": ["应用核验 ID Token 后才建立登录会话"]
+    },
+    {
+      "shortcut": "受众有几个都不看 azp",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    if (Array.isArray(aud) && aud.length > 1 && azp !== client.id) return refuse(client, 'azp');",
+          "replace": "    void [aud, azp];"
+        }
+      ],
+      "fails": ["应用核验 ID Token 后才建立登录会话"]
+    },
+    {
+      "shortcut": "不留时钟偏差，token_type 只认大写开头",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "body.token_type?.toLowerCase() !== 'bearer'",
+          "replace": "body.token_type !== 'Bearer'"
+        }
+      ],
+      "fails": ["合规的身份方换一种写法返回，照样能登录"]
+    },
+    {
+      "shortcut": "从不刷新，一直用第一次的访问令牌",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  if (client.now() < session.accessExpiresAt) return session;",
+          "replace": "  if (client.now() < Infinity) return session;"
+        }
+      ],
+      "fails": ["访问令牌过期后刷新：给了新的刷新令牌就存新的，没给就沿用旧的"]
+    },
+    {
+      "shortcut": "每次读制度都刷新",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  if (client.now() < session.accessExpiresAt) return session;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["访问令牌过期后刷新：给了新的刷新令牌就存新的，没给就沿用旧的"]
+    },
+    {
+      "shortcut": "身份方拒绝刷新时，把旧会话原样还回去",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": ["  if (!tokens) return null;", "  return {", "    identity: session.identity,"],
+          "replace": [
+            "  if (!tokens) return session;",
+            "  return {",
+            "    identity: session.identity,"
+          ]
+        }
+      ],
+      "fails": ["身份方暂时不可用时会话还在，明确拒绝刷新时才结束会话"]
+    },
+    {
+      "shortcut": "登出时不通知身份方，直接说撤销成功",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  if (!revocationEndpoint || !session.refreshToken) return false;",
+          "replace": "  if (revocationEndpoint) return true;\n  if (!revocationEndpoint || !session.refreshToken) return false;"
+        }
+      ],
+      "fails": ["应用登出撤销本应用的刷新令牌，不影响别的应用"]
+    },
+    {
+      "shortcut": "提交表单时连不上，当成凭据被拒",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  const response = await postForm(client.provider.tokenEndpoint, fields, clientAuth(client));",
+          "replace": "  let response: Response;\n  try {\n    response = await postForm(client.provider.tokenEndpoint, fields, clientAuth(client));\n  } catch {\n    return null;\n  }"
+        }
+      ],
+      "fails": [
+        "应用核验 ID Token 后才建立登录会话",
+        "身份方暂时不可用时会话还在，明确拒绝刷新时才结束会话"
+      ]
+    },
+    {
+      "shortcut": "取公钥时连不上，当成令牌不合格",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "export async function verifyIdentity(",
+          "replace": "const offline = (error: unknown) => error instanceof TypeError;\n\nexport async function verifyIdentity("
+        },
+        {
+          "file": "src/index.ts",
+          "find": "      sid: typeof sid === 'string' ? sid : undefined,\n    };\n  } catch (error) {\n    if (isInvalidToken(error)) return refuse(client, error);",
+          "replace": "      sid: typeof sid === 'string' ? sid : undefined,\n    };\n  } catch (error) {\n    if (offline(error)) return null;\n    if (isInvalidToken(error)) return refuse(client, error);"
+        },
+        {
+          "file": "src/index.ts",
+          "find": "    return { ...(subject && { subject }), ...(sid && { sid }) };\n  } catch (error) {\n    if (isInvalidToken(error)) return refuse(client, error);",
+          "replace": "    return { ...(subject && { subject }), ...(sid && { sid }) };\n  } catch (error) {\n    if (offline(error)) return null;\n    if (isInvalidToken(error)) return refuse(client, error);"
+        }
+      ],
+      "fails": [
+        "应用核验 ID Token 后才建立登录会话",
+        "身份方通知登出后对应的会话失效，伪造的通知不起作用"
+      ]
+    },
+    {
+      "shortcut": "登出通知不核对签发者",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": [
+            "      issuer: client.issuer,",
+            "      audience: client.id,",
+            "      requiredClaims: ['exp', 'iat', 'jti', 'events'],"
+          ],
+          "replace": [
+            "      audience: client.id,",
+            "      requiredClaims: ['exp', 'iat', 'jti', 'events'],"
+          ]
+        }
+      ],
+      "fails": ["身份方通知登出后对应的会话失效，伪造的通知不起作用"]
+    },
+    {
+      "shortcut": "登出通知不查编号，也不管是什么时候签的",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "requiredClaims: ['exp', 'iat', 'jti', 'events'],\n      currentDate: new Date(client.now()),\n      clockTolerance: 60,\n      maxTokenAge: '2 min',",
+          "replace": "requiredClaims: ['exp', 'events'],\n      currentDate: new Date(client.now()),\n      clockTolerance: 60,"
+        }
+      ],
+      "fails": ["身份方通知登出后对应的会话失效，伪造的通知不起作用"]
+    },
+    {
+      "shortcut": "通知里同时有 sub 和 sid 时，把 sid 丢掉",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    return { ...(subject && { subject }), ...(sid && { sid }) };",
+          "replace": "    return subject ? { subject } : { sid };"
+        }
+      ],
+      "fails": ["身份方通知登出后对应的会话失效，伪造的通知不起作用"]
+    },
+    {
+      "shortcut": "通知里同时有 sub 和 sid 时，把 sub 丢掉",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    return { ...(subject && { subject }), ...(sid && { sid }) };",
+          "replace": "    return sid ? { sid } : { subject };"
+        }
+      ],
+      "fails": ["身份方通知登出后对应的会话失效，伪造的通知不起作用"]
+    },
+    {
+      "shortcut": "通知里有 sid 时，把 sub 写成固定的员工编号",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    return { ...(subject && { subject }), ...(sid && { sid }) };",
+          "replace": "    return sid ? { subject: 'employee-demo-42', sid } : { subject };"
+        }
+      ],
+      "fails": ["身份方通知登出后对应的会话失效，伪造的通知不起作用"]
+    },
+    {
+      "shortcut": "响应里没写 expires_in，就当令牌一直有效",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "tokens.expires_in ?? 60",
+          "replace": "tokens.expires_in ?? 31_536_000"
+        }
+      ],
+      "fails": ["访问令牌过期后刷新：给了新的刷新令牌就存新的，没给就沿用旧的"]
+    },
+    {
+      "shortcut": "登录后记下的签发者不是身份方的",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "      issuer: client.issuer,\n      subject: sub,",
+          "replace": "      issuer: client.id,\n      subject: sub,"
+        }
+      ],
+      "fails": ["应用核验 ID Token 后才建立登录会话"]
+    },
+    {
+      "shortcut": "刷新后不更新到期时间，之后每个请求都去刷新",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    refreshToken: tokens.refresh_token ?? session.refreshToken,\n    accessExpiresAt: accessExpiresAt(client, tokens),",
+          "replace": "    refreshToken: tokens.refresh_token ?? session.refreshToken,\n    accessExpiresAt: session.accessExpiresAt,"
+        }
+      ],
+      "fails": ["访问令牌过期后刷新：给了新的刷新令牌就存新的，没给就沿用旧的"]
+    },
+    {
+      "shortcut": "没有刷新令牌时，把过期的会话还回去接着用",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  if (!session.refreshToken) return refuse(client, 'refresh_token');",
+          "replace": "  if (!session.refreshToken) return session;"
+        }
+      ],
+      "fails": ["访问令牌过期后刷新：给了新的刷新令牌就存新的，没给就沿用旧的"]
+    },
+    {
+      "shortcut": "登录时令牌端点出故障，当成登录被拒",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    code_verifier: attempt.verifier,\n  });",
+          "replace": "    code_verifier: attempt.verifier,\n  }).catch(() => null);"
+        }
+      ],
+      "fails": ["应用核验 ID Token 后才建立登录会话"]
+    },
+    {
+      "shortcut": "登录时取不到公钥，当成令牌不合格",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "      sid: typeof sid === 'string' ? sid : undefined,\n    };\n  } catch (error) {\n    if (isInvalidToken(error)) return refuse(client, error);\n    throw error;",
+          "replace": "      sid: typeof sid === 'string' ? sid : undefined,\n    };\n  } catch {\n    return null;"
+        }
+      ],
+      "fails": ["应用核验 ID Token 后才建立登录会话"]
+    },
+    {
+      "shortcut": "收到登出通知时取不到公钥，当成通知是假的",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    return { ...(subject && { subject }), ...(sid && { sid }) };\n  } catch (error) {\n    if (isInvalidToken(error)) return refuse(client, error);\n    throw error;",
+          "replace": "    return { ...(subject && { subject }), ...(sid && { sid }) };\n  } catch {\n    return null;"
+        }
+      ],
+      "fails": ["身份方通知登出后对应的会话失效，伪造的通知不起作用"]
+    },
+    {
+      "shortcut": "撤销失败也说撤销成功",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  return response.ok;",
+          "replace": "  return response.status > 0;"
+        }
+      ],
+      "fails": ["应用登出撤销本应用的刷新令牌，不影响别的应用"]
+    },
+    {
+      "shortcut": "撤销时连不上，也说撤销成功",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    { token: session.refreshToken, token_type_hint: 'refresh_token' },\n    clientAuth(client),\n  );",
+          "replace": "    { token: session.refreshToken, token_type_hint: 'refresh_token' },\n    clientAuth(client),\n  ).catch(() => new Response());"
+        }
+      ],
+      "fails": ["应用登出撤销本应用的刷新令牌，不影响别的应用"]
+    },
+    {
+      "shortcut": "登出通知里只有 sid 时不处理",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    if (!subject && !sid) return refuse(client, 'sub');",
+          "replace": "    if (!subject) return refuse(client, 'sub');"
+        }
+      ],
+      "fails": ["身份方通知登出后对应的会话失效，伪造的通知不起作用"]
+    }
+  ]
+}

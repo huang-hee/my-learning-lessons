@@ -1,0 +1,332 @@
+{
+  "cases": [
+    {
+      "mistake": "签名明明有效，服务端却返回 401",
+      "edits": [
+        {
+          "file": "src/signature.ts",
+          "find": "    const expected = createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest();",
+          "replace": "    const expected = createHmac('sha256', secret).update(`${timestamp}.`).update(JSON.stringify(JSON.parse(String(rawBody)))).digest();"
+        }
+      ],
+      "fails": ["原始请求体签名正确时收下事件并回 202"]
+    },
+    {
+      "mistake": "几天前的投递重放一遍，照样收下",
+      "edits": [
+        {
+          "file": "src/freshness.ts",
+          "find": "  return Math.abs(nowMs / 1000 - Number(timestamp)) <= WINDOW_SECONDS;",
+          "replace": "  return nowMs + WINDOW_SECONDS > 0;"
+        }
+      ],
+      "fails": ["只接受与接收时间相差至多 300 秒的签名投递"]
+    },
+    {
+      "mistake": "换密钥的那天，有一批事件全是 401",
+      "edits": [
+        {
+          "file": "src/signature.ts",
+          "find": "return secrets.some((secret)",
+          "replace": "return secrets.slice(0, 1).some((secret)"
+        }
+      ],
+      "fails": ["轮换密钥期间新旧两把都能通过，撤掉旧的之后只认新的"]
+    },
+    {
+      "mistake": "对方说超时，同一个事件又发来好几次",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "  return (rawBody, {",
+          "replace": "  return async (rawBody, {"
+        },
+        {
+          "file": "src/index.ts",
+          "find": "    void wake();",
+          "replace": "    await wake();"
+        }
+      ],
+      "fails": ["先落库再应答：处理多久都不等，写不进去就回 503"]
+    },
+    {
+      "mistake": "已经回了 2xx 的事件，重启之后找不到了",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "  const { changes } = db\n    .prepare(\n      `insert into inbox (source, event_id, body, run_at, received_at) values (?, ?, ?, ?, ?)\n       on conflict (source, event_id) do nothing`,\n    )\n    .run(source, eventId, body, now, now);\n  return changes === 1 ? 'accepted' : 'duplicate';",
+          "replace": "  const key = JSON.stringify([source, eventId]);\n  if (seen.has(key)) return 'duplicate';\n  seen.set(key, [db, body, now]);\n  return 'accepted';"
+        },
+        {
+          "file": "src/inbox.ts",
+          "find": "// #region accept\n",
+          "replace": "// #region accept\nconst seen = new Map<string, unknown>();\n"
+        }
+      ],
+      "fails": ["收下之后进程重启，事件仍会处理，而且只处理一次"]
+    },
+    {
+      "mistake": "一个事件多出一条核对任务，两次处理都说自己成功了",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "    if (changes === 0) return 'lost';\n\n",
+          "replace": "    void changes;\n\n"
+        },
+        {
+          "file": "src/inbox.ts",
+          "find": " and version >= ?`)",
+          "replace": " and version > ?`)"
+        }
+      ],
+      "fails": ["处理到一半进程没了，租约到期后重做，晚到的旧结果不算数"]
+    },
+    {
+      "shortcut": "只挡过去的时间戳，不挡未来的",
+      "edits": [
+        {
+          "file": "src/freshness.ts",
+          "find": "Math.abs(nowMs / 1000 - Number(timestamp))",
+          "replace": "(nowMs / 1000 - Number(timestamp))"
+        }
+      ],
+      "fails": ["只接受与接收时间相差至多 300 秒的签名投递"]
+    },
+    {
+      "shortcut": "毫秒直接减秒",
+      "edits": [
+        {
+          "file": "src/freshness.ts",
+          "find": "nowMs / 1000",
+          "replace": "nowMs"
+        }
+      ],
+      "fails": ["只接受与接收时间相差至多 300 秒的签名投递"]
+    },
+    {
+      "shortcut": "时间戳不参与签名",
+      "edits": [
+        {
+          "file": "src/signature.ts",
+          "find": ".update(`${timestamp}.`)",
+          "replace": ""
+        }
+      ],
+      "fails": ["原始请求体签名正确时收下事件并回 202"]
+    },
+    {
+      "shortcut": "解析成功就当字段都对",
+      "edits": [
+        {
+          "file": "src/event.ts",
+          "find": "return isPolicyEvent(value) ? value : null;",
+          "replace": "return (value as PolicyEvent | null) ?? (isPolicyEvent(value) ? value : null);"
+        }
+      ],
+      "fails": ["验签后拒绝 JSON 无效或字段不符合契约的事件"]
+    },
+    {
+      "shortcut": "去重只看事件编号，不看来源",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "  const { changes } = db\n    .prepare(\n      `insert into inbox (source, event_id, body, run_at, received_at) values (?, ?, ?, ?, ?)\n       on conflict (source, event_id) do nothing`,\n    )\n    .run(source, eventId, body, now, now);\n  return changes === 1 ? 'accepted' : 'duplicate';",
+          "replace": "  const known = db.prepare('select 1 from inbox where event_id = ?').get(eventId);\n  if (known) return 'duplicate';\n  const { changes } = db\n    .prepare(\n      `insert into inbox (source, event_id, body, run_at, received_at) values (?, ?, ?, ?, ?)\n       on conflict (source, event_id) do nothing`,\n    )\n    .run(source, eventId, body, now, now);\n  return changes === 1 ? 'accepted' : 'duplicate';"
+        }
+      ],
+      "fails": ["同一来源的同一事件只收一次，不同来源的编号互不影响"]
+    },
+    {
+      "shortcut": "重复投递也回 202 accepted",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "return changes === 1 ? 'accepted' : 'duplicate';",
+          "replace": "return changes >= 0 ? 'accepted' : 'duplicate';"
+        }
+      ],
+      "fails": ["同一来源的同一事件只收一次，不同来源的编号互不影响"]
+    },
+    {
+      "shortcut": "收件表写不进去，仍然回 202",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "      return { status: 503, outcome: 'retry' };",
+          "replace": "      return { status: 202, outcome: 'accepted' };"
+        }
+      ],
+      "fails": ["先落库再应答：处理多久都不等，写不进去就回 503"]
+    },
+    {
+      "shortcut": "先叫醒后台，再写收件表",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "    try {\n",
+          "replace": "    void wake();\n    try {\n"
+        },
+        {
+          "file": "src/index.ts",
+          "find": "    void wake();\n    return { status: 202",
+          "replace": "    return { status: 202"
+        }
+      ],
+      "fails": ["先落库再应答：处理多久都不等，写不进去就回 503"]
+    },
+    {
+      "shortcut": "租约到期也不重新领取",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": " or (status = 'processing' and lease_until <= ?)\n",
+          "replace": " or (status = 'processing' and lease_until <= ? and 0)\n"
+        }
+      ],
+      "fails": ["处理到一半进程没了，租约到期后重做，晚到的旧结果不算数"]
+    },
+    {
+      "shortcut": "晚到的失败不核对领取编号",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "       where source = ? and event_id = ? and token = ?`,\n    )\n    .run(status, runAt, reason, job.source, job.eventId, job.token);",
+          "replace": "       where source = ? and event_id = ?`,\n    )\n    .run(status, runAt, reason, job.source, job.eventId);"
+        }
+      ],
+      "fails": ["处理到一半进程没了，租约到期后重做，晚到的旧结果不算数"]
+    },
+    {
+      "shortcut": "领取编号写死，谁领到都一样",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "randomUUID(), now + LEASE_MS",
+          "replace": "'worker-1', now + LEASE_MS"
+        }
+      ],
+      "fails": ["处理到一半进程没了，租约到期后重做，晚到的旧结果不算数"]
+    },
+    {
+      "shortcut": "晚到的结果只看状态是不是处理中，不核对领取编号",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "       where source = ? and event_id = ? and token = ?`,\n    )\n    .run(status, runAt, reason, job.source, job.eventId, job.token);",
+          "replace": "       where source = ? and event_id = ? and status = 'processing'`,\n    )\n    .run(status, runAt, reason, job.source, job.eventId);"
+        }
+      ],
+      "fails": ["处理到一半进程没了，租约到期后重做，晚到的旧结果不算数"]
+    },
+    {
+      "shortcut": "收件表存解析后再序列化的正文",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "body: rawBody.toString('utf8')",
+          "replace": "body: JSON.stringify(event)"
+        }
+      ],
+      "fails": ["同一来源的同一事件只收一次，不同来源的编号互不影响"]
+    },
+    {
+      "shortcut": "核对任务里不写受影响的答复",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "JSON.stringify(task.affected)",
+          "replace": "'[]'"
+        }
+      ],
+      "fails": ["收下之后进程重启，事件仍会处理，而且只处理一次"]
+    },
+    {
+      "shortcut": "不检查事件编号是不是字符串",
+      "edits": [
+        {
+          "file": "src/event.ts",
+          "find": "    typeof event['id'] === 'string' &&\n    event['id'].trim().length > 0 &&",
+          "replace": "    (event['id'] as string).trim().length > 0 &&"
+        }
+      ],
+      "fails": ["验签后拒绝 JSON 无效或字段不符合契约的事件"]
+    },
+    {
+      "shortcut": "失败后马上重试",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "const runAt = now + BASE_DELAY_MS * 2 ** (job.attempts - 1);",
+          "replace": "const runAt = now;"
+        }
+      ],
+      "fails": ["处理失败后隔一段时间重试，用完次数进死信，人工重放后能完成"]
+    },
+    {
+      "shortcut": "每次都等 10 秒，不逐次加长",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "BASE_DELAY_MS * 2 ** (job.attempts - 1)",
+          "replace": "BASE_DELAY_MS"
+        }
+      ],
+      "fails": ["处理失败后隔一段时间重试，用完次数进死信，人工重放后能完成"]
+    },
+    {
+      "shortcut": "一直重试，从不进死信",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "const status = job.attempts >= MAX_ATTEMPTS ? 'dead' : 'pending';",
+          "replace": "const status = job.attempts >= Infinity ? 'dead' : 'pending';"
+        }
+      ],
+      "fails": ["处理失败后隔一段时间重试，用完次数进死信，人工重放后能完成"]
+    },
+    {
+      "shortcut": "反复把进程弄崩的事件，一直交给下一个",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "lease_until <= ? and attempts >= ?`",
+          "replace": "lease_until <= ? and attempts >= 1000 * ?`"
+        }
+      ],
+      "fails": ["处理失败后隔一段时间重试，用完次数进死信，人工重放后能完成"]
+    },
+    {
+      "shortcut": "完成标记和核对任务分开提交",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "): 'done' | 'stale' | 'lost' {\n  return transaction(db, () => {",
+          "replace": "): 'done' | 'stale' | 'lost' {\n  const each = (work: () => 'done' | 'stale' | 'lost') => work();\n  return each(() => {"
+        }
+      ],
+      "fails": ["核对任务和完成标记一起成功、一起失败"]
+    },
+    {
+      "shortcut": "同一版换个事件编号再来，又建一个任务",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "and version >= ?`",
+          "replace": "and version > ?`"
+        }
+      ],
+      "fails": ["旧版本晚到时标记完成，但不新建核对任务"]
+    },
+    {
+      "shortcut": "不看版本号，来一个建一个",
+      "edits": [
+        {
+          "file": "src/inbox.ts",
+          "find": "    if (newer) return 'stale';",
+          "replace": "    void newer;"
+        }
+      ],
+      "fails": ["旧版本晚到时标记完成，但不新建核对任务"]
+    }
+  ]
+}
