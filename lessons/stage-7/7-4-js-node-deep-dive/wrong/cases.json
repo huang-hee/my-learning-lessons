@@ -1,0 +1,152 @@
+{
+  "cases": [
+    {
+      "mistake": "加了 await，搜索的时候别的请求还是卡住",
+      "edits": [
+        {
+          "file": "src/search.ts",
+          "find": "await nextTurn();",
+          "replace": "await Promise.resolve();"
+        },
+        {
+          "file": "src/search.ts",
+          "find": "import { setImmediate as nextTurn } from 'node:timers/promises';\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["扫描大量文档时，别的请求仍能及时得到回应，结果不变"]
+    },
+    {
+      "mistake": "一条审计没写进去，整个服务都退出了",
+      "edits": [
+        {
+          "file": "src/ask.ts",
+          "find": "  deps.audit(request).catch((error: unknown) => {\n    deps.log({ ...request, event: '审计没写进去', error: (error as Error).message });\n  });\n",
+          "replace": "  void deps.audit(request);\n"
+        }
+      ],
+      "fails": ["审计写入失败时服务不退出，回答照常返回，日志里留下原因"]
+    },
+    {
+      "mistake": "用户早就走了，上游还在替他查",
+      "edits": [
+        {
+          "file": "src/ask.ts",
+          "find": "const signal = AbortSignal.any([disconnected.signal, deps.shutdown]);",
+          "replace": "const signal = AbortSignal.any([new AbortController().signal, deps.shutdown]);"
+        }
+      ],
+      "fails": ["客户端断开或服务关闭时，上游查询收到取消，监听器不留下"]
+    },
+    {
+      "mistake": "日志只说连接没关上，看不到为什么查询失败",
+      "edits": [
+        {
+          "file": "src/ask.ts",
+          "find": "await closeQuietly(deps, request, connection);",
+          "replace": "await connection.close();"
+        }
+      ],
+      "fails": ["查询和关闭连接都失败时，先看到查询失败的原因"]
+    },
+    {
+      "mistake": "下载的人读得慢，内存跟着涨",
+      "edits": [
+        {
+          "file": "src/export.ts",
+          "find": "  try {\n    await pipeline(\n      deps.rows(),\n      async function* toBytes(rows: AsyncIterable<string>) {\n        // 转成 Buffer：直接写中文字符串，可能等不到 drain\n        for await (const row of rows) yield Buffer.from(`${row}\\n`);\n      },\n      response,\n    );\n  } catch (error) {\n    if ((error as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') throw error;\n  }\n}\n",
+          "replace": "  for await (const row of deps.rows()) {\n    if (response.destroyed) return;\n    response.write(Buffer.from(`${row}\\n`));\n  }\n  response.end();\n}\n"
+        }
+      ],
+      "fails": ["客户端不读时导出停止取数，恢复后内容完整"]
+    },
+    {
+      "mistake": "缓存二十个字，留住了两兆的原文",
+      "edits": [
+        {
+          "file": "src/snippets.ts",
+          "find": "    const piece = Buffer.alloc(view.length);\n    view.copy(piece);\n    return piece;",
+          "replace": "    return view;"
+        }
+      ],
+      "fails": ["摘录缓存不拽着整篇原文，同时来的只读一次，失败的不留，最多 200 条"]
+    },
+    {
+      "shortcut": "只搜前面一半文档，少占一点主线程",
+      "edits": [
+        {
+          "file": "src/search.ts",
+          "find": "of documents) {",
+          "replace": "of documents.slice(0, documents.length / 2)) {"
+        }
+      ],
+      "fails": ["扫描大量文档时，别的请求仍能及时得到回应，结果不变"]
+    },
+    {
+      "shortcut": "让请求排队，一个答完再答下一个，日志就不会串",
+      "edits": [
+        {
+          "file": "src/ask.ts",
+          "find": "export async function ask(",
+          "replace": "let last: Promise<unknown> = Promise.resolve();\nexport function ask(...args: Parameters<typeof answerOne>): Promise<void> {\n  const mine = last.then(() => answerOne(...args));\n  last = mine;\n  return mine;\n}\n\nasync function answerOne("
+        }
+      ],
+      "fails": ["并发的请求各自记自己的编号，日志不串"]
+    },
+    {
+      "shortcut": "给 shutdown 加监听来取消，用完不拆",
+      "edits": [
+        {
+          "file": "src/ask.ts",
+          "find": "const signal = AbortSignal.any([disconnected.signal, deps.shutdown]);",
+          "replace": "deps.shutdown.addEventListener('abort', () => disconnected.abort());\n  const { signal } = disconnected;"
+        }
+      ],
+      "fails": ["客户端断开或服务关闭时，上游查询收到取消，监听器不留下"]
+    },
+    {
+      "shortcut": "write 返回 false 就等 drain，没想到对方会断开",
+      "edits": [
+        {
+          "file": "src/export.ts",
+          "find": "  try {\n    await pipeline(\n      deps.rows(),\n      async function* toBytes(rows: AsyncIterable<string>) {\n        // 转成 Buffer：直接写中文字符串，可能等不到 drain\n        for await (const row of rows) yield Buffer.from(`${row}\\n`);\n      },\n      response,\n    );\n  } catch (error) {\n    if ((error as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') throw error;\n  }\n}\n",
+          "replace": "  for await (const row of deps.rows()) {\n    if (response.destroyed) return;\n    if (!response.write(Buffer.from(`${row}\\n`))) {\n      await new Promise((next) => response.once('drain', next));\n    }\n  }\n  response.end();\n}\n"
+        }
+      ],
+      "fails": ["导出中途断开，数据源被关闭"]
+    },
+    {
+      "shortcut": "审计先不写了，日志里照样记一条",
+      "edits": [
+        {
+          "file": "src/ask.ts",
+          "find": "  deps.audit(request).catch((error: unknown) => {\n    deps.log({ ...request, event: '审计没写进去', error: (error as Error).message });\n  });\n",
+          "replace": "  deps.log({ ...request, event: '审计没写进去', error: '审计库连不上' });\n"
+        }
+      ],
+      "fails": ["审计写入失败时服务不退出，回答照常返回，日志里留下原因"]
+    },
+    {
+      "shortcut": "断开以后把剩下的行取完再结束",
+      "edits": [
+        {
+          "file": "src/export.ts",
+          "find": "  try {\n    await pipeline(\n      deps.rows(),\n      async function* toBytes(rows: AsyncIterable<string>) {\n        // 转成 Buffer：直接写中文字符串，可能等不到 drain\n        for await (const row of rows) yield Buffer.from(`${row}\\n`);\n      },\n      response,\n    );\n  } catch (error) {\n    if ((error as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') throw error;\n  }\n}\n",
+          "replace": "  for await (const row of deps.rows()) {\n    if (!response.destroyed) response.write(Buffer.from(`${row}\\n`));\n  }\n  response.end();\n}\n"
+        }
+      ],
+      "fails": ["导出中途断开，数据源被关闭"]
+    },
+    {
+      "shortcut": "不缓存，每次都重新读原文",
+      "edits": [
+        {
+          "file": "src/snippets.ts",
+          "find": "if (cached !== undefined) {",
+          "replace": "if (cached !== undefined && start < 0) {"
+        }
+      ],
+      "fails": ["摘录缓存不拽着整篇原文，同时来的只读一次，失败的不留，最多 200 条"]
+    }
+  ]
+}

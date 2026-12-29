@@ -1,0 +1,30 @@
+import type { Document } from './types.ts';
+
+/** 问题里相邻两个字在原文出现多少次。纯计算，一篇要零点几毫秒 */
+export function score(text: string, question: string): number {
+  let total = 0;
+  for (let index = 0; index + 1 < question.length; index += 1) {
+    const pair = question.slice(index, index + 2);
+    for (let at = text.indexOf(pair); at !== -1; at = text.indexOf(pair, at + 1)) total += 1;
+  }
+  return total;
+}
+
+const BATCH = 50;
+
+/** 给所有文档打分，返回最高的三篇的编号，同分的按原来的顺序 */
+export async function search(documents: readonly Document[], question: string): Promise<string[]> {
+  const scored: { id: string; score: number }[] = [];
+  for (let start = 0; start < documents.length; start += BATCH) {
+    for (const { id, text } of documents.slice(start, start + BATCH)) {
+      scored.push({ id, score: score(text, question) });
+    }
+    // 每 50 篇让出一次，别的请求才有机会执行
+    await Promise.resolve();
+  }
+  return scored
+    .filter((item) => item.score > 0)
+    .sort((left, right) => right.score - left.score)
+    .slice(0, 3)
+    .map(({ id }) => id);
+}
