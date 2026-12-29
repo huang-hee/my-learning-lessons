@@ -1,20 +1,29 @@
-import { readFileSync } from 'node:fs';
+import { scenarios } from './assessment.ts';
+import { conflicts, evidence } from './evidence.ts';
+import { measure, type Ratio } from './measure.ts';
+import { renderAssessment, renderEvidence, renderScope } from './render.ts';
+import { scope } from './scope.ts';
+import { exportWindow, loadTickets } from './tickets.ts';
 
-const assessment = new URL('../assessment.tsv', import.meta.url);
-const [header = '', ...rows] = readFileSync(assessment, 'utf8').trimEnd().split(/\r?\n/);
-const columns = header.replace(/^\uFEFF/u, '').split('\t');
-
-console.log('差旅调研｜课堂模拟样本');
-if (rows.length === 0) console.log('从访谈开始，再填写场景评估表。');
-
-for (const row of rows) {
-  const cells = row.split('\t');
-  const { 场景, 任务, 拟交付, 价值, 难度, 样本, 安排, 人工责任, 边界和交接, 跟进责任, 复查时间 } =
-    Object.fromEntries(columns.map((column, index) => [column, cells[index]]));
-  console.log(`${场景} ${任务}｜价值 ${价值}，难度 ${难度}｜${样本} → ${安排}`);
-  if (安排 === '首轮验证') {
-    console.log(`  交付 ${拟交付}｜人工 ${人工责任}`);
-    console.log(`  边界 ${边界和交接}`);
-  }
-  console.log(`  跟进 ${跟进责任}｜复查 ${复查时间}`);
+function percent({ count, of }: Ratio): string {
+  return of === 0 ? `${count}/${of}` : `${count}/${of}（${((100 * count) / of).toFixed(1)}%）`;
 }
+
+const tickets = loadTickets();
+const { excluded, duplicates, followUp, followUpMinutes } = measure(tickets, exportWindow);
+
+console.log('# 工单导出');
+console.log(
+  `导出 ${tickets.length} 行，窗口 ${exportWindow.from}（含）到 ${exportWindow.to}（不含）`,
+);
+console.log(
+  `排除：窗口外 ${excluded.outOfWindow.join('、') || '无'}；测试 ${excluded.tests.join('、') || '无'}`,
+);
+console.log(`重复报修 ${percent(duplicates)}`);
+console.log(`需要补问 ${percent(followUp)}`);
+console.log(
+  `补问用时中位数 ${followUpMinutes.median === null ? '算不出来' : `${followUpMinutes.median} 分钟`}，按 ${followUpMinutes.counted} 张算，${followUpMinutes.missing} 张没登记\n`,
+);
+console.log(renderEvidence(evidence, conflicts));
+console.log(renderAssessment(scenarios));
+console.log(renderScope(scope));

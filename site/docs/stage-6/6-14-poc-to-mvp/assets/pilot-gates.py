@@ -1,31 +1,32 @@
-"""配图：差旅核对从 POC 走向限定试点的决策路径。"""
+"""配图：一轮验证结束，按什么顺序得到四种决定。"""
 
 from pathlib import Path
 
 from drawio_kit import TOKENS, Diagram
 
-TOKENS.update(node_size=18, sub_size=15, edge_label_size=15)
+TOKENS.update(node_size=19, sub_size=16, edge_label_size=17)
+d = Diagram("四种决定，按顺序往下问", "前一问没有过，就不看后面的数字", scheme="macaron")
+
+rows = d.box(40, 112, 340, 62, "复盘时的全部记录", "口径在收样之前就签了字", role="peach", shape="pill")
+critical = d.box(40, 218, 340, 112, "有严重事件？", "开始之后、复盘之前", role="apricot", shape="diamond")
+enough = d.box(40, 374, 340, 112, "证据收齐了？", "窗口、件数、每类例外", role="apricot", shape="diamond")
+quality = d.box(40, 530, 340, 112, "质量过线？", "可用比例、交接成功", role="apricot", shape="diamond")
+pilot = d.box(40, 686, 340, 66, "pilot 申请限定试点", "签字以后才开入口", role="key")
+
+stop = d.box(500, 241, 270, 66, "stop 立刻停", "关入口，恢复人工办法", role="bad")
+hold = d.box(500, 397, 270, 66, "hold 继续补", "不改门槛，写明缺什么", role="lav")
+iterate = d.box(500, 553, 270, 66, "iterate 修正后重测", "重跑全部，再开新窗口", role="lav")
+
+d.edge(rows, critical, src="B", dst="T")
+d.edge(critical, enough, "没有", src="B", dst="T")
+d.edge(enough, quality, "齐了", src="B", dst="T")
+d.edge(quality, pilot, "过线", src="B", dst="T")
+d.edge(critical, stop, "有", src="R", dst="L")
+d.edge(enough, hold, "没齐", src="R", dst="L")
+d.edge(quality, iterate, "没过", src="R", dst="L")
+
+d.footer(40, 780, "读图：严重事件不用等到复盘。发生的那一刻就走最上面那条向右的箭头。", w=740)
+
 name = Path(__file__).with_suffix("")
-diagram = Diagram("从 POC 到限定 MVP 试点", "观察一轮样本，按顺序判断下一步", scheme="macaron")
-
-source = diagram.box(35, 111, 265, 58, "收集并复核样本", "提前冻结范围与验收口径", role="peach", shape="pill")
-critical = diagram.box(35, 210, 265, 86, "严重事件？", role="apricot", shape="diamond")
-coverage = diagram.box(35, 342, 265, 98, "证据齐备？", "已收窗且覆盖足够", role="apricot", shape="diamond")
-quality = diagram.box(35, 485, 265, 98, "质量达标？", "草稿比例和人工交接", role="apricot", shape="diamond")
-pilot = diagram.box(35, 626, 265, 68, "申请限定试点", "负责人签字后开入口", role="key")
-stop = diagram.box(428, 220, 256, 66, "暂停", "关入口，恢复人工流程", role="bad")
-hold = diagram.box(428, 358, 256, 66, "保留 POC", "按计划继续收集或补证", role="lav")
-iterate = diagram.box(428, 501, 256, 66, "修正后重测", "锁定新版本和观察窗口", role="lav")
-diagram.edge(source, critical, src="B", dst="T")
-diagram.edge(critical, stop, "有", src="R", dst="L")
-diagram.edge(critical, coverage, "无", src="B", dst="T")
-diagram.edge(coverage, hold, "不足", src="R", dst="L")
-diagram.edge(coverage, quality, "齐备", src="B", dst="T")
-diagram.edge(quality, iterate, "未达标", src="R", dst="L")
-diagram.edge(quality, pilot, "达标", src="B", dst="T")
-
-bottom = diagram.panel(35, 722, 649, "严重事件立即处置", ["即使事件来自分母之外的请求，也要交给值班人。"])
-diagram.legend(35, bottom + 14, [("apricot", "判断"), ("bad", "暂停"), ("key", "可升阶")])
-diagram.footer(35, bottom + 44, "读图：从左上向下，条件落入右侧分支时执行对应动作。")
-drawio = diagram.save(str(name.with_suffix(".drawio")))
-diagram.export(drawio, str(name.with_suffix(".png")), scale=diagram.scale_for(4000))
+d.save(str(name.with_suffix(".drawio")))
+d.export(str(name.with_suffix(".drawio")), str(name.with_suffix(".png")), scale=d.scale_for(4100))

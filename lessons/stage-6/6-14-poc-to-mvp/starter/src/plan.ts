@@ -1,25 +1,31 @@
-export type ExceptionKind = 'unknown' | 'conflict' | 'no-access';
+import type { CriticalRule, ExceptionRule, Plan } from './forms.ts';
+import type { CriticalKind, ExceptionKind } from './case.ts';
 
-export interface Plan {
-  startAt: string;
-  endAt: string;
-  team: string;
-  topic: string;
-  minStandard: number;
-  minPerException: number;
-  targetPercent: number;
-}
+const exceptions: (ExceptionRule & { kind: ExceptionKind })[] = [];
 
-export const exceptionKinds: readonly ExceptionKind[] = ['unknown', 'conflict', 'no-access'];
+const events: (CriticalRule['events'][number] & { kind: CriticalKind })[] = [];
 
-// #region pilot-plan
+/** 案例 B 报修缺项核对的验证计划，依据是 materials/范围说明.md */
 export const plan: Plan = {
-  startAt: '2026-04-06T09:00:00+08:00',
-  endAt: '2026-04-10T18:00:00+08:00',
-  team: '华东差旅支持',
-  topic: '境内住宿标准',
-  minStandard: 20,
-  minPerException: 1,
-  targetPercent: 90,
+  question: '',
+  usableWhen: '',
+  startAt: '2026-07-06T00:00:00+08:00',
+  endAt: '2026-07-06T00:00:00+08:00',
+  reviewAt: '2026-07-24T10:00:00+08:00',
+  team: '',
+  topic: '',
+  minStandard: 0,
+  targetPercent: 0,
+  exceptions,
+  critical: { events, owner: '', withinMinutes: 0, first: 'log-only', next: '' },
+  baseline: { metric: '', before: 0, unit: '', source: '', again: '' },
+  reviewers: { first: '', second: '', decider: '' },
+  rerun: [],
+  exits: {
+    stop: { owner: '', action: '' },
+    hold: { owner: '', action: '', keepsTarget: false },
+    iterate: { owner: '', action: '', limit: { maxRounds: 0 } },
+    pilot: { owner: '', action: '' },
+  },
+  pilot: { users: [], perDay: 0, days: 0 },
 };
-// #endregion pilot-plan

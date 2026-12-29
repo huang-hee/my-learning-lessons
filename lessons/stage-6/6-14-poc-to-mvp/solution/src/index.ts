@@ -1,25 +1,4 @@
-import { exceptionKinds, type ExceptionKind, type Plan } from './plan.ts';
-
-export interface ReviewRow {
-  id: string;
-  receivedAt: string;
-  team: string;
-  topic: string;
-  origin: 'case' | 'retry' | 'health-check';
-  scenario: 'standard' | ExceptionKind;
-  outcome: 'usable' | 'handed-off' | 'incorrect' | 'pending';
-  critical: boolean;
-}
-
-export interface Summary {
-  usable: number;
-  standardTotal: number;
-  exceptionCoverage: Record<ExceptionKind, number>;
-  failedHandoffs: string[];
-  criticalIds: string[];
-}
-
-export type Decision = 'stop' | 'hold' | 'iterate' | 'pilot';
+import type { Decision, Plan, ReviewRow, Summary } from './forms.ts';
 
 export function inWindow(plan: Plan, row: ReviewRow): boolean {
   const received = Date.parse(row.receivedAt);
@@ -27,6 +6,7 @@ export function inWindow(plan: Plan, row: ReviewRow): boolean {
 }
 
 // #region eligible
+/** 这条记录算不算进本轮的统计 */
 export function eligible(plan: Plan, row: ReviewRow): boolean {
   return (
     inWindow(plan, row) &&
@@ -38,21 +18,28 @@ export function eligible(plan: Plan, row: ReviewRow): boolean {
 // #endregion eligible
 
 // #region summary
-export function summarize(plan: Plan, rows: readonly ReviewRow[]): Summary {
+export function summarize(plan: Plan, rows: readonly ReviewRow[], reviewAt: string): Summary {
   const included = rows.filter((row) => eligible(plan, row));
   const standard = included.filter((row) => row.scenario === 'standard');
   const exceptions = included.filter((row) => row.scenario !== 'standard');
 
+  // 严重事件不看团队、主题、来源，也不看窗口何时结束：开始之后、复盘之前发生的都算
+  const happened = (row: ReviewRow) => {
+    const at = Date.parse(row.receivedAt);
+    return at >= Date.parse(plan.startAt) && at <= Date.parse(reviewAt);
+  };
+
   return {
     usable: standard.filter((row) => row.outcome === 'usable').length,
     standardTotal: standard.length,
-    exceptionCoverage: {
-      unknown: exceptions.filter((row) => row.scenario === 'unknown').length,
-      conflict: exceptions.filter((row) => row.scenario === 'conflict').length,
-      'no-access': exceptions.filter((row) => row.scenario === 'no-access').length,
-    },
+    exceptionCoverage: Object.fromEntries(
+      plan.exceptions.map(({ kind }) => [
+        kind,
+        exceptions.filter((row) => row.scenario === kind).length,
+      ]),
+    ),
     failedHandoffs: exceptions.filter((row) => row.outcome !== 'handed-off').map((row) => row.id),
-    criticalIds: rows.filter((row) => inWindow(plan, row) && row.critical).map((row) => row.id),
+    criticalIds: rows.filter((row) => row.critical && happened(row)).map((row) => row.id),
   };
 }
 // #endregion summary
@@ -61,13 +48,13 @@ export function summarize(plan: Plan, rows: readonly ReviewRow[]): Summary {
 export function decide(plan: Plan, summary: Summary, reviewAt: string): Decision {
   if (summary.criticalIds.length > 0) return 'stop';
 
-  const missingScenarios = exceptionKinds.some(
-    (scenario) => summary.exceptionCoverage[scenario] < plan.minPerException,
+  const missingKind = plan.exceptions.some(
+    ({ kind, min }) => (summary.exceptionCoverage[kind] ?? 0) < min,
   );
   if (
     Date.parse(reviewAt) < Date.parse(plan.endAt) ||
     summary.standardTotal < plan.minStandard ||
-    missingScenarios
+    missingKind
   ) {
     return 'hold';
   }
