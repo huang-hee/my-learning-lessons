@@ -1,0 +1,531 @@
+{
+  "cases": [
+    {
+      "mistake": "状态码全是 200，用户的回复却说到一半就停了",
+      "edits": [
+        {
+          "file": "src/window.ts",
+          "find": "return sample.status >= 500 || !sample.completed;",
+          "replace": "return sample.status >= 500;"
+        }
+      ],
+      "fails": ["5xx、连不上和说到一半断掉都算失败，4xx 不算；没有请求时失败率是 null"]
+    },
+    {
+      "mistake": "半夜只来了三个请求，新版本被撤了下来",
+      "edits": [
+        {
+          "file": "src/decide.ts",
+          "find": ["  if (stats.requests < policy.minRequests) return 'thin';", ""],
+          "replace": ""
+        }
+      ],
+      "fails": [
+        "窗口的请求数不到下限判为 thin；够数时失败率和首字时间有一项超过上限就是 breach，刚好等于上限仍是 ok"
+      ]
+    },
+    {
+      "mistake": "只抖了一下，新版本就被撤了下来",
+      "edits": [
+        {
+          "file": "src/decide.ts",
+          "find": "  if (lastAre(policy.breachWindows, 'breach')) return 'rollback';",
+          "replace": "  if (verdicts.includes('breach')) return 'rollback';"
+        }
+      ],
+      "fails": ["连续几个窗口都超标才回滚，连续几个都达标才放量，中间断开就重新数"]
+    },
+    {
+      "mistake": "刚切回去，记录上就写着已经恢复",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": [
+            "      event.stats.version === record.stable &&",
+            "      event.stats.from >= rolledBackAt",
+            ""
+          ],
+          "replace": ["      event.stats.version === record.stable", ""]
+        },
+        {
+          "file": "src/record.ts",
+          "find": ["  const rolledBackAt = record.events[at]?.at ?? Infinity;", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["回滚之后没有连续达标的窗口，不能记成恢复"]
+    },
+    {
+      "mistake": "新版本进程起来了，第一批用户全部收到 503",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": [
+            "    if (!(await lab.waitReady(candidate, plan.readyTimeoutMs))) {",
+            "      throw new Error(`${candidate} 在 ${plan.readyTimeoutMs} 毫秒内没有就绪`);",
+            "    }",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["新版本就绪以后才切流量，一档连续达标了才放到下一档"]
+    },
+    {
+      "mistake": "演练脚本报错退出了，一半用户还留在坏版本上",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": [
+            "  } catch (error) {",
+            "    failure = error instanceof Error ? error.message : String(error);",
+            "    if (record.phase === 'released' || record.phase === 'degraded') {",
+            "      switchBack(`演练中断：${failure}`);",
+            "    }",
+            "  } finally {",
+            "    lab.setPercent(0);",
+            "    await lab.stop(candidate);",
+            "  }",
+            ""
+          ],
+          "replace": [
+            "    await lab.stop(candidate);",
+            "  } catch (error) {",
+            "    failure = error instanceof Error ? error.message : String(error);",
+            "  }",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "看满 maxWindows 个窗口没有结论、没有就绪、中途出错或没有恢复时，都切回旧版本、停掉新版本，记录带回来；没有结论的原因写在 rollback 的 reason 里，其余写在 failure 里"
+      ]
+    },
+    {
+      "shortcut": "注入故障后不看监控，直接切回旧版本",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "    const decision = await observe(candidate, ['rollback']);",
+          "replace": "    const decision: Decision = 'rollback';"
+        }
+      ],
+      "fails": ["注入故障后等监控判定才切回，切回之后的请求连续达标才算恢复"]
+    },
+    {
+      "shortcut": "注入故障后看到两个达标的窗口就不等了",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "await observe(candidate, ['rollback'])",
+          "replace": "await observe(candidate, ['promote', 'rollback'])"
+        }
+      ],
+      "fails": ["注入故障后等监控判定才切回，切回之后的请求连续达标才算恢复"]
+    },
+    {
+      "shortcut": "跳过逐档放量，直接切到最后一档",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "for (const percent of plan.steps) {",
+          "replace": "for (const percent of plan.steps.slice(-1)) {"
+        }
+      ],
+      "fails": ["新版本就绪以后才切流量，一档连续达标了才放到下一档"]
+    },
+    {
+      "shortcut": "记事件时不检查当前阶段",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": [
+            "  if (!ALLOWED[record.phase].includes(event.kind)) {",
+            "    throw new Error(`${record.phase} 阶段不能记 ${event.kind}`);",
+            "  }",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["演练记录只接受当前阶段允许的事件，拒绝时原来的记录不变"]
+    },
+    {
+      "shortcut": "直接往原来的 events 里 push",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": "    events: [...record.events, event],",
+          "replace": "    events: (record.events.push(event), record.events),"
+        }
+      ],
+      "fails": ["演练记录只接受当前阶段允许的事件，拒绝时原来的记录不变"]
+    },
+    {
+      "shortcut": "不检查事件的时间先后",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": "if (last !== undefined && event.at < last.at) {",
+          "replace": "if (last !== undefined && event.at < 0 && last.at < 0) {"
+        }
+      ],
+      "fails": ["时间倒退的事件会被拒绝，回滚的目标只能是演练开始前的版本"]
+    },
+    {
+      "shortcut": "审计只看 phase 是不是 closed",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": ["  const problems: string[] = [];", ""],
+          "replace": [
+            "  const problems: string[] = [];",
+            "  if (record.phase === 'closed') return problems;",
+            ""
+          ]
+        }
+      ],
+      "fails": ["审计从头重放每个事件，指出缺少的证据和不合规则的地方"]
+    },
+    {
+      "shortcut": "失败的请求也拿来算首字时间",
+      "edits": [
+        {
+          "file": "src/window.ts",
+          "find": ["    .filter((sample) => sample.status < 400 && sample.completed)", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["首字时间的 P95 只用成功的请求算，没有成功的请求时是 null"]
+    },
+    {
+      "shortcut": "用平均值代替 P95",
+      "edits": [
+        {
+          "file": "src/window.ts",
+          "find": "ttftP95Ms: ttfts[Math.ceil(ttfts.length * 0.95) - 1] ?? null,",
+          "replace": "ttftP95Ms: ttfts.length === 0 ? null : ttfts.reduce((sum, ms) => sum + ms, 0) / ttfts.length,"
+        }
+      ],
+      "fails": ["首字时间的 P95 只用成功的请求算，没有成功的请求时是 null"]
+    },
+    {
+      "shortcut": "结尾那一刻的请求算进两个窗口",
+      "edits": [
+        {
+          "file": "src/window.ts",
+          "find": "at < range.to",
+          "replace": "at <= range.to"
+        }
+      ],
+      "fails": ["只统计指定版本在这段时间里结束的请求，开头那一刻算，结尾那一刻不算"]
+    },
+    {
+      "shortcut": "只看失败率，不看首字时间",
+      "edits": [
+        {
+          "file": "src/decide.ts",
+          "find": "return tooManyErrors || tooSlow ? 'breach' : 'ok';",
+          "replace": "return tooManyErrors || (tooSlow && false) ? 'breach' : 'ok';"
+        }
+      ],
+      "fails": [
+        "窗口的请求数不到下限判为 thin；够数时失败率和首字时间有一项超过上限就是 breach，刚好等于上限仍是 ok"
+      ]
+    },
+    {
+      "shortcut": "把规则的数字写死在 judge 里",
+      "edits": [
+        {
+          "file": "src/decide.ts",
+          "find": "policy.minRequests",
+          "replace": "5"
+        },
+        {
+          "file": "src/decide.ts",
+          "find": "policy.maxErrorRate",
+          "replace": "0.05"
+        },
+        {
+          "file": "src/decide.ts",
+          "find": "policy.maxTtftP95Ms",
+          "replace": "500"
+        },
+        {
+          "file": "src/decide.ts",
+          "find": "judge(stats: WindowStats, policy: Policy)",
+          "replace": "judge(stats: WindowStats, _policy: Policy)"
+        }
+      ],
+      "fails": [
+        "窗口的请求数不到下限判为 thin；够数时失败率和首字时间有一项超过上限就是 breach，刚好等于上限仍是 ok"
+      ]
+    },
+    {
+      "shortcut": "放量的比例写死成 10 和 50",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "of plan.steps) {",
+          "replace": "of [10, 50]) {"
+        }
+      ],
+      "fails": ["新版本就绪以后才切流量，一档连续达标了才放到下一档"]
+    },
+    {
+      "shortcut": "窗口长度写死成 1 秒",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "lab.sleep(policy.windowMs)",
+          "replace": "lab.sleep(1000)"
+        }
+      ],
+      "fails": [
+        "记录里的发布、故障和回滚与实际做的一致，窗口的数字能用那段时间里的实际请求重新算出来"
+      ]
+    },
+    {
+      "shortcut": "只要最后两个窗口达标就算恢复，不看 okWindows",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": "decide(verdictsAfterRollback(record), record.policy) !== 'promote'",
+          "replace": "verdictsAfterRollback(record).slice(-2).join() !== 'ok,ok'"
+        },
+        {
+          "file": "src/record.ts",
+          "find": "import { decide, judge } from './decide.ts';",
+          "replace": "import { judge } from './decide.ts';"
+        }
+      ],
+      "fails": ["回滚之后没有连续达标的窗口，不能记成恢复"]
+    },
+    {
+      "shortcut": "没有结论就一直等，不管 maxWindows",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "while (verdicts.length < plan.maxWindows) {",
+          "replace": "for (;;) {"
+        },
+        {
+          "file": "src/drill.ts",
+          "find": [
+            "      from = to; // 下一个窗口接着这一刻开始，每个请求只算一次",
+            "    }",
+            "    return 'wait';",
+            ""
+          ],
+          "replace": ["      from = to; // 下一个窗口接着这一刻开始，每个请求只算一次", "    }", ""]
+        }
+      ],
+      "fails": [
+        "看满 maxWindows 个窗口没有结论、没有就绪、中途出错或没有恢复时，都切回旧版本、停掉新版本，记录带回来；没有结论的原因写在 rollback 的 reason 里，其余写在 failure 里"
+      ]
+    },
+    {
+      "shortcut": "记录里的窗口按结论填一组好看的数字",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "      log({ kind: 'window', at: to, stats, verdict });",
+          "replace": [
+            "      const bad = verdict === 'breach';",
+            "      const made = { requests: 100, failures: bad ? 100 : 0, errorRate: bad ? 1 : 0 };",
+            "      const neat = { version, from, to, ...made, ttftP95Ms: bad ? null : 20 };",
+            "      log({ kind: 'window', at: to, stats: verdict === 'thin' ? stats : neat, verdict });"
+          ]
+        }
+      ],
+      "fails": [
+        "记录里的发布、故障和回滚与实际做的一致，窗口的数字能用那段时间里的实际请求重新算出来"
+      ]
+    },
+    {
+      "shortcut": "被拒绝的 4xx 也拿来算首字时间",
+      "edits": [
+        {
+          "file": "src/window.ts",
+          "find": "sample.status < 400 && sample.completed",
+          "replace": "!isFailure(sample)"
+        }
+      ],
+      "fails": ["首字时间的 P95 只用成功的请求算，没有成功的请求时是 null"]
+    },
+    {
+      "shortcut": "审计时，放量阶段碰巧超标的窗口也算发现了故障",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": ".slice(Math.max(fault, 0), Math.max(rollback, 0))",
+          "replace": ".slice(0, Math.max(rollback, 0))"
+        },
+        {
+          "file": "src/record.ts",
+          "find": [
+            "  const fault = record.events.findIndex((event) => event.kind === 'fault');",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["审计从头重放每个事件，指出缺少的证据和不合规则的地方"]
+    },
+    {
+      "shortcut": "审计时不管超标的是哪个版本",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": ["        event.stats.version === record.candidate &&", ""],
+          "replace": ""
+        }
+      ],
+      "fails": ["审计从头重放每个事件，指出缺少的证据和不合规则的地方"]
+    },
+    {
+      "shortcut": "审计不核对写着的 phase",
+      "edits": [
+        {
+          "file": "src/record.ts",
+          "find": [
+            "  if (record.phase !== replayed.phase) {",
+            "    problems.push(`写着 ${record.phase}，按事件重放是 ${replayed.phase}`);",
+            "  }",
+            ""
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["审计从头重放每个事件，指出缺少的证据和不合规则的地方"]
+    },
+    {
+      "shortcut": "发布和故障记成了旧版本，比例也写错",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "log({ kind: 'publish', at: lab.now(), version: candidate, percent });",
+          "replace": "log({ kind: 'publish', at: lab.now(), version: stable, percent: 100 });"
+        },
+        {
+          "file": "src/drill.ts",
+          "find": "log({ kind: 'fault', at: lab.now(), version: candidate, fault: plan.fault });",
+          "replace": "log({ kind: 'fault', at: lab.now(), version: stable, fault: plan.fault });"
+        },
+        {
+          "file": "src/record.ts",
+          "find": "  if ((event.kind === 'publish' || event.kind === 'fault') && event.version !== candidate) {",
+          "replace": "  if (event.kind === 'publish' && event.version === '') {"
+        }
+      ],
+      "fails": [
+        "记录里的发布、故障和回滚与实际做的一致，窗口的数字能用那段时间里的实际请求重新算出来"
+      ]
+    },
+    {
+      "shortcut": "窗口的时刻记成开头，不是结束",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "log({ kind: 'window', at: to, stats, verdict });",
+          "replace": "log({ kind: 'window', at: from, stats, verdict });"
+        }
+      ],
+      "fails": [
+        "记录里的发布、故障和回滚与实际做的一致，窗口的数字能用那段时间里的实际请求重新算出来"
+      ]
+    },
+    {
+      "shortcut": "启动和等就绪写在 try 外面，出错就抛出去",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": [
+            "  try {",
+            "    await lab.start(candidate);",
+            "    if (!(await lab.waitReady(candidate, plan.readyTimeoutMs))) {",
+            ""
+          ],
+          "replace": [
+            "  await lab.start(candidate);",
+            "  const ready = await lab.waitReady(candidate, plan.readyTimeoutMs);",
+            "  try {",
+            "    if (!ready) {",
+            ""
+          ]
+        }
+      ],
+      "fails": [
+        "看满 maxWindows 个窗口没有结论、没有就绪、中途出错或没有恢复时，都切回旧版本、停掉新版本，记录带回来；没有结论的原因写在 rollback 的 reason 里，其余写在 failure 里"
+      ]
+    },
+    {
+      "shortcut": "中途出错时切回了流量，却没有记下回滚",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "      switchBack(`演练中断：${failure}`);",
+          "replace": "      lab.setPercent(0);"
+        }
+      ],
+      "fails": [
+        "看满 maxWindows 个窗口没有结论、没有就绪、中途出错或没有恢复时，都切回旧版本、停掉新版本，记录带回来；没有结论的原因写在 rollback 的 reason 里，其余写在 failure 里"
+      ]
+    },
+    {
+      "shortcut": "最多只看五个窗口，不管 maxWindows 写了多少",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "while (verdicts.length < plan.maxWindows) {",
+          "replace": "while (verdicts.length < Math.min(5, plan.maxWindows)) {"
+        }
+      ],
+      "fails": [
+        "看满 maxWindows 个窗口没有结论、没有就绪、中途出错或没有恢复时，都切回旧版本、停掉新版本，记录带回来；没有结论的原因写在 rollback 的 reason 里，其余写在 failure 里"
+      ]
+    },
+    {
+      "shortcut": "等一个窗口用了真的 setTimeout",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "await lab.sleep(policy.windowMs);",
+          "replace": "await new Promise((resolve) => setTimeout(resolve, policy.windowMs));"
+        }
+      ],
+      "fails": [
+        "新版本就绪以后才切流量，一档连续达标了才放到下一档",
+        "注入故障后等监控判定才切回，切回之后的请求连续达标才算恢复",
+        "记录里的发布、故障和回滚与实际做的一致，窗口的数字能用那段时间里的实际请求重新算出来",
+        "看满 maxWindows 个窗口没有结论、没有就绪、中途出错或没有恢复时，都切回旧版本、停掉新版本，记录带回来；没有结论的原因写在 rollback 的 reason 里，其余写在 failure 里"
+      ]
+    },
+    {
+      "shortcut": "只在出错时停掉新版本，没有结论时让它接着运行",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "    await lab.stop(candidate);",
+          "replace": "    if (failure !== null) await lab.stop(candidate);"
+        }
+      ],
+      "fails": [
+        "看满 maxWindows 个窗口没有结论、没有就绪、中途出错或没有恢复时，都切回旧版本、停掉新版本，记录带回来；没有结论的原因写在 rollback 的 reason 里，其余写在 failure 里"
+      ]
+    },
+    {
+      "shortcut": "记了回滚，没有写为什么切回",
+      "edits": [
+        {
+          "file": "src/drill.ts",
+          "find": "to: stable, reason });",
+          "replace": "to: stable, reason: '' });"
+        }
+      ],
+      "fails": [
+        "看满 maxWindows 个窗口没有结论、没有就绪、中途出错或没有恢复时，都切回旧版本、停掉新版本，记录带回来；没有结论的原因写在 rollback 的 reason 里，其余写在 failure 里"
+      ]
+    }
+  ]
+}
