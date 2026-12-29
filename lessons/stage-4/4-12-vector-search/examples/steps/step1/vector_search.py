@@ -1,9 +1,20 @@
 from collections.abc import Sequence
+from dataclasses import dataclass
 from math import hypot, isfinite
 
 type Vector = Sequence[float]
-type Passage = tuple[str, Vector]
 type Hit = tuple[str, float]
+
+
+# region types
+@dataclass(frozen=True)
+class Passage:
+    chunk_id: str
+    kb_id: str
+    vector: Vector
+
+
+# endregion types
 
 
 # region similarity
@@ -29,7 +40,7 @@ def cosine_similarity(left: Vector, right: Vector) -> float:
 
 
 # region search
-def top_k(query: Vector, passages: Sequence[Passage], k: int) -> list[Hit]:
+def top_k(query: Vector, passages: Sequence[Passage], k: int, kb_id: str) -> list[Hit]:
     return []
 
 

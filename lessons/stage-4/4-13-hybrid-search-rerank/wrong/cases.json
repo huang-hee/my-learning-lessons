@@ -1,0 +1,243 @@
+{
+  "cases": [
+    {
+      "mistake": "查一个条款号，整份制度都冒了出来",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "[a-z0-9]+(?:-[a-z0-9]+)*|",
+          "replace": "[a-z]+|[0-9]+|"
+        }
+      ],
+      "fails": ["英文、数字和带连字符的编号整个保留，不分大小写"]
+    },
+    {
+      "mistake": "没命中的片段也占了关键词榜的名额",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "    scores: dict[str, float] = {}\n    for term in",
+          "replace": "    scores: dict[str, float] = dict.fromkeys(counts, 0.0)\n    for term in"
+        }
+      ],
+      "fails": ["一个词都没命中的片段不进榜，全都没命中就返回空列表"]
+    },
+    {
+      "mistake": "两路都找到的片段，融合后反而靠后",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "scores[chunk_id] = scores.get(chunk_id, 0.0) + 1 / (constant + rank)",
+          "replace": "scores[chunk_id] = 1 / (constant + rank)"
+        }
+      ],
+      "fails": ["同一片段在几张榜里的分数相加，合并后只出现一次"]
+    },
+    {
+      "mistake": "重排以后，后面的片段不见了",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "[pool[index] for index in order] + list(ranking[depth:])",
+          "replace": "[pool[index] for index in order]"
+        }
+      ],
+      "fails": ["只重排前 depth 条，后面的保持原来的顺序接在后面"]
+    },
+    {
+      "shortcut": "降级时只交回前 depth 条",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "return Reranked(list(ranking), degraded=True)",
+          "replace": "return Reranked(pool, degraded=True)"
+        }
+      ],
+      "fails": ["任何一批出错、少给分数或给出 NaN 时，整张榜退回原来的顺序并标明降级"]
+    },
+    {
+      "mistake": "重排服务一超时，整次检索跟着失败",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "    except Exception:\n",
+          "replace": "    except ZeroDivisionError:\n"
+        }
+      ],
+      "fails": ["任何一批出错、少给分数或给出 NaN 时，整张榜退回原来的顺序并标明降级"]
+    },
+    {
+      "mistake": "一批没算出来，用已有的分数接着排",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "        return Reranked(list(ranking), degraded=True)\n",
+          "replace": "        scores += [0.0] * (len(pool) - len(scores))\n"
+        }
+      ],
+      "fails": ["任何一批出错、少给分数或给出 NaN 时，整张榜退回原来的顺序并标明降级"]
+    },
+    {
+      "shortcut": "连着的一段汉字当成一个词",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "tokens.extend(run[i : i + 2] for i in range(len(run) - 1))",
+          "replace": "tokens.append(run)"
+        }
+      ],
+      "fails": ["连着的汉字切成相邻的两个字，单独一个字自己成词"]
+    },
+    {
+      "shortcut": "一个汉字一个词",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "tokens.extend(run[i : i + 2] for i in range(len(run) - 1))",
+          "replace": "tokens.extend(run)"
+        }
+      ],
+      "fails": ["连着的汉字切成相邻的两个字，单独一个字自己成词"]
+    },
+    {
+      "shortcut": "切词时顺手去重，丢掉了出现次数",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "    return tokens\n",
+          "replace": "    return list(dict.fromkeys(tokens))\n"
+        }
+      ],
+      "fails": [
+        "中英文混在一起时逐段切分，重复出现的词都保留",
+        "词出现得越多得分越高但越来越慢，文档比平均长就打折，按 k1 和 b 计算"
+      ]
+    },
+    {
+      "shortcut": "只数命中的次数，不管词有多常见",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "idf = log(1 + (len(counts) - len(holders) + 0.5) / (len(holders) + 0.5))",
+          "replace": "idf = 1.0"
+        }
+      ],
+      "fails": ["少见的词得分高，按 ln(1 + (N - n + 0.5) / (n + 0.5)) 计算"]
+    },
+    {
+      "shortcut": "词频不封顶，也不看文档长短",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "gain = times * (k1 + 1) / (times + k1 * (1 - b + b * length))",
+          "replace": "gain = times"
+        }
+      ],
+      "fails": ["词出现得越多得分越高但越来越慢，文档比平均长就打折，按 k1 和 b 计算"]
+    },
+    {
+      "shortcut": "平均长度只算命中了词的片段",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "length = counts[chunk_id].total() / average",
+          "replace": "average = sum(counts[key].total() for key in holders) / len(holders)\n            length = counts[chunk_id].total() / average"
+        }
+      ],
+      "fails": ["词出现得越多得分越高但越来越慢，文档比平均长就打折，按 k1 和 b 计算"]
+    },
+    {
+      "shortcut": "k1 和 b 写死，调参数没有反应",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "times * (k1 + 1) / (times + k1 * (1 - b + b * length))",
+          "replace": "times * 2.2 / (times + 1.2 * (0.25 + 0.75 * length))"
+        }
+      ],
+      "fails": ["词出现得越多得分越高但越来越慢，文档比平均长就打折，按 k1 和 b 计算"]
+    },
+    {
+      "shortcut": "先截取前 limit 条，再排序",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:limit]",
+          "replace": "return sorted(list(scores.items())[:limit], key=lambda item: (-item[1], item[0]))"
+        }
+      ],
+      "fails": ["按分数从高到低排，同分按片段 ID 升序，再取前 limit 条"]
+    },
+    {
+      "shortcut": "名次从 0 开始",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "start=1):",
+          "replace": "start=0):"
+        }
+      ],
+      "fails": ["名次从 1 开始，每张榜给出 1 / (常数 + 名次) 分，同分按片段 ID 升序"]
+    },
+    {
+      "shortcut": "融合只留两张榜都有的片段",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "return sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))",
+          "replace": "return sorted(\n        (key for key in scores if all(key in ranking for ranking in rankings)),\n        key=lambda chunk_id: (-scores[chunk_id], chunk_id),\n    )"
+        }
+      ],
+      "fails": ["同一片段在几张榜里的分数相加，合并后只出现一次"]
+    },
+    {
+      "shortcut": "把整张榜都交给重排模型",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "pool = list(ranking[:depth])",
+          "replace": "pool = list(ranking)"
+        }
+      ],
+      "fails": ["只重排前 depth 条，后面的保持原来的顺序接在后面"]
+    },
+    {
+      "shortcut": "不分批，一次全部交给模型",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "range(0, len(pool), batch_size)",
+          "replace": "range(0, len(pool), max(len(pool), 1))"
+        },
+        {
+          "file": "retrieval.py",
+          "find": "pool[start : start + batch_size]",
+          "replace": "pool[start:]"
+        }
+      ],
+      "fails": ["每次最多给模型 batch_size 条，分数和片段对得上，同分保持原来的顺序"]
+    },
+    {
+      "shortcut": "重排同分时，后来的排到了前面",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": "sorted(range(len(pool)), key=lambda index: -scores[index])",
+          "replace": "sorted(range(len(pool)), key=lambda index: scores[index])[::-1]"
+        }
+      ],
+      "fails": ["每次最多给模型 batch_size 条，分数和片段对得上，同分保持原来的顺序"]
+    },
+    {
+      "shortcut": "分数是 NaN 也照样拿来排序",
+      "edits": [
+        {
+          "file": "retrieval.py",
+          "find": " or not all(map(isfinite, values))",
+          "replace": ""
+        }
+      ],
+      "fails": ["任何一批出错、少给分数或给出 NaN 时，整张榜退回原来的顺序并标明降级"]
+    }
+  ]
+}

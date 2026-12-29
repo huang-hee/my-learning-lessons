@@ -1,61 +1,47 @@
-from collections.abc import Sequence
-from math import sqrt
+import logging
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
-from policies import Chunk, Query, Vector
+# 一次给一批（问题，正文），返回同样多的分数，越大越相关
+type Scorer = Callable[[Sequence[tuple[str, str]]], Sequence[float]]
 
-
-# region shared
-def _rank(scores: dict[str, float], limit: int) -> list[str]:
-    return sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))[:limit]
-
-
-def _cosine(left: Vector, right: Vector) -> float:
-    dot = sum(a * b for a, b in zip(left, right, strict=True))
-    norm_left = sqrt(sum(a * a for a in left))
-    norm_right = sqrt(sum(b * b for b in right))
-    if norm_left == 0 or norm_right == 0:
-        return 0.0
-    return dot / (norm_left * norm_right)
+logger = logging.getLogger(__name__)
 
 
-# endregion shared
-
-
-# region keyword
-def keyword_search(query: Query, chunks: Sequence[Chunk], limit: int) -> list[str]:
+def tokenize(text: str) -> list[str]:
+    """英文和编号整个保留，汉字切成相邻的两个字；同一个词出现几次就返回几次。"""
+    # TODO 第 1 步：切词
     return []
 
 
-# endregion keyword
-
-
-# region vector
-def vector_search(query: Query, chunks: Sequence[Chunk], limit: int) -> list[str]:
+def bm25(
+    query: str, documents: Mapping[str, str], limit: int, k1: float = 1.2, b: float = 0.75
+) -> list[tuple[str, float]]:
+    """documents 是 {片段 ID: 正文}。返回 (片段 ID, 分数)，只包含命中了词的片段。"""
+    # TODO 第 2 步：按公式打分，排序，取前 limit 条
     return []
 
 
-# endregion vector
-
-
-# region fuse
-def fuse(rankings: Sequence[Sequence[str]], rank_constant: int = 60) -> list[str]:
+def fuse(rankings: Sequence[Sequence[str]], constant: int = 60) -> list[str]:
+    """每张榜是一串片段 ID，第 1 名在最前。返回合并后的整张榜，不重复。"""
+    # TODO 第 3 步：按名次计分，累加，排序
     return []
 
 
-# endregion fuse
+@dataclass(frozen=True)
+class Reranked:
+    ids: list[str]
+    degraded: bool  # True 表示重排没做成，ids 就是融合的顺序
 
 
-# region rerank
-def rerank(query: Query, candidates: Sequence[Chunk]) -> list[str]:
-    return []
-
-
-# endregion rerank
-
-
-# region recall
-def recall_at(ranking: Sequence[str], relevant: set[str], k: int) -> float:
-    return 0.0
-
-
-# endregion recall
+def rerank(
+    query: str,
+    ranking: Sequence[str],
+    documents: Mapping[str, str],
+    score: Scorer,
+    depth: int = 20,
+    batch_size: int = 8,
+) -> Reranked:
+    """只重排前 depth 条，后面的保持原来的顺序。"""
+    # TODO 第 4 步：分批打分，排序；任何一批失败就退回融合的顺序
+    return Reranked(list(ranking), degraded=True)

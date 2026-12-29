@@ -1,0 +1,200 @@
+{
+  "cases": [
+    {
+      "mistake": "交换两个坐标，分数却完全相同",
+      "edits": [
+        {
+          "file": "vector_search.py",
+          "find": "for a, b in zip(_unit(left), _unit(right), strict=True))",
+          "replace": "for a, b in zip(sorted(_unit(left)), sorted(_unit(right)), strict=True))"
+        }
+      ],
+      "fails": ["按坐标位置计算余弦相似度，区分同向、垂直和反向"]
+    },
+    {
+      "mistake": "维度不同的向量也算出了分数",
+      "edits": [
+        {
+          "file": "vector_search.py",
+          "find": "    if len(left) != len(right):\n        raise ValueError(\"两个向量的维度必须一致\")\n",
+          "replace": ""
+        },
+        {
+          "file": "vector_search.py",
+          "find": "zip(_unit(left), _unit(right), strict=True)",
+          "replace": "zip(_unit(left), _unit(right), strict=False)"
+        }
+      ],
+      "fails": ["两边向量的维度不同时抛出 ValueError"]
+    },
+    {
+      "mistake": "零向量的结果被当成普通低分",
+      "edits": [
+        {
+          "file": "vector_search.py",
+          "find": "        raise ValueError(\"零向量没有方向\")",
+          "replace": "        return tuple(0.0 for _ in vector)"
+        }
+      ],
+      "fails": ["空向量、零向量，或者坐标里有 NaN、无穷大时抛出 ValueError"]
+    },
+    {
+      "mistake": "只差一点的两个分数，排序时变成了并列",
+      "edits": [
+        {
+          "file": "vector_search.py",
+          "find": "hits.sort(key=lambda hit: (-hit[1], hit[0]))",
+          "replace": "hits.sort(key=lambda hit: (-round(hit[1], 3), hit[0]))"
+        }
+      ],
+      "fails": ["先按原始相似度从高到低排序，再取前 k 条并保留分数"]
+    },
+    {
+      "mistake": "加上知识库条件，结果变少甚至一条不剩",
+      "edits": [
+        {
+          "file": "vector_search.py",
+          "find": [
+            "    hits = [",
+            "        (passage.chunk_id, cosine_similarity(query, passage.vector))",
+            "        for passage in passages",
+            "        if passage.kb_id == kb_id",
+            "    ]"
+          ],
+          "replace": [
+            "    owners = {passage.chunk_id: passage.kb_id for passage in passages}",
+            "    hits = [",
+            "        (passage.chunk_id, cosine_similarity(query, passage.vector))",
+            "        for passage in passages",
+            "    ]"
+          ]
+        },
+        {
+          "file": "vector_search.py",
+          "find": "    return hits[:k]",
+          "replace": "    return [hit for hit in hits[:k] if owners[hit[0]] == kb_id]"
+        }
+      ],
+      "fails": ["先按知识库筛选再取前 k 条，别的库的片段不占名额"]
+    },
+    {
+      "mistake": "发布之后，整份制度都查不到了",
+      "edits": [
+        {
+          "file": "pgvector_sql.py",
+          "find": [
+            "",
+            "  AND EXISTS (",
+            "      SELECT 1",
+            "      FROM chunks AS incoming",
+            "      WHERE incoming.kb_id = %(kb_id)s",
+            "        AND incoming.doc_id = %(doc_id)s",
+            "        AND incoming.version = %(version)s",
+            "  )"
+          ],
+          "replace": ""
+        }
+      ],
+      "fails": ["要换的版本还没写入时，正在使用的版本保持不变"]
+    },
+    {
+      "shortcut": "先截取前 k 条，再给它们打分",
+      "edits": [
+        {
+          "file": "vector_search.py",
+          "find": "        for passage in passages\n",
+          "replace": "        for passage in passages[:k]\n"
+        }
+      ],
+      "fails": ["先按原始相似度从高到低排序，再取前 k 条并保留分数"]
+    },
+    {
+      "shortcut": "只按分数排，同分时跟着输入的先后走",
+      "edits": [
+        {
+          "file": "vector_search.py",
+          "find": "hits.sort(key=lambda hit: (-hit[1], hit[0]))",
+          "replace": "hits.sort(key=lambda hit: -hit[1])"
+        }
+      ],
+      "fails": ["相似度相同时按片段 ID 升序排列"]
+    },
+    {
+      "shortcut": "SQL 先取最近的 k 行，再套知识库和版本条件",
+      "edits": [
+        {
+          "file": "pgvector_sql.py",
+          "find": [
+            "FROM chunks",
+            "WHERE kb_id = %(kb_id)s AND live",
+            "ORDER BY embedding <=> %(query)s::vector, chunk_id",
+            "LIMIT %(k)s"
+          ],
+          "replace": [
+            "FROM (",
+            "    SELECT * FROM chunks",
+            "    ORDER BY embedding <=> %(query)s::vector, chunk_id",
+            "    LIMIT %(k)s",
+            ") AS nearest",
+            "WHERE kb_id = %(kb_id)s AND live",
+            "ORDER BY embedding <=> %(query)s::vector, chunk_id"
+          ]
+        }
+      ],
+      "fails": ["SEARCH_SQL 只查指定知识库里正在使用的版本"]
+    },
+    {
+      "shortcut": "把余弦距离直接当成相似度返回",
+      "edits": [
+        {
+          "file": "pgvector_sql.py",
+          "find": "SELECT chunk_id, 1 - (embedding <=> %(query)s::vector) AS similarity",
+          "replace": "SELECT chunk_id, embedding <=> %(query)s::vector AS similarity"
+        }
+      ],
+      "fails": ["SEARCH_SQL 按余弦距离取最近的 k 条，返回片段 ID 和余弦相似度"]
+    },
+    {
+      "shortcut": "算相似度时漏了括号，查询向量写在左边",
+      "edits": [
+        {
+          "file": "pgvector_sql.py",
+          "find": "1 - (embedding <=> %(query)s::vector) AS similarity",
+          "replace": "1 - %(query)s::vector <=> embedding AS similarity"
+        }
+      ],
+      "fails": ["SEARCH_SQL 按余弦距离取最近的 k 条，返回片段 ID 和余弦相似度"]
+    },
+    {
+      "shortcut": "把 live 当成数字，和 1 比较",
+      "edits": [
+        {
+          "file": "pgvector_sql.py",
+          "find": "WHERE kb_id = %(kb_id)s AND live",
+          "replace": "WHERE kb_id = %(kb_id)s AND live = 1"
+        }
+      ],
+      "fails": ["SEARCH_SQL 只查指定知识库里正在使用的版本"]
+    },
+    {
+      "shortcut": "发布时直接删掉旧版的行",
+      "edits": [
+        {
+          "file": "pgvector_sql.py",
+          "find": [
+            "UPDATE chunks",
+            "SET live = (version = %(version)s)",
+            "WHERE kb_id = %(kb_id)s"
+          ],
+          "replace": ["DELETE FROM chunks", "WHERE version <> %(version)s AND kb_id = %(kb_id)s"]
+        },
+        {
+          "file": "pgvector_sql.py",
+          "find": "WHERE kb_id = %(kb_id)s AND live",
+          "replace": "WHERE kb_id = %(kb_id)s"
+        }
+      ],
+      "fails": ["PUBLISH_SQL 让指定版本生效，旧版退出检索但不删除，别的文档不受影响"]
+    }
+  ]
+}

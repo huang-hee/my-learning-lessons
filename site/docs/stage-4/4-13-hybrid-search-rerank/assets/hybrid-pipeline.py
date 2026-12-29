@@ -1,42 +1,46 @@
-"""配图：两路检索如何合并候选，以及重排能看到哪些片段。"""
+"""配图：一道题经过两路检索、融合、重排，正确片段从第 4 名到第 1 名。数据来自 demo.py 第 1 幕。
+
+运行前将 diagram-kit 的 scripts 目录加到 PYTHONPATH，需有 draw.io 桌面版。
+在本文件旁生成同名 .drawio 和 .png。
+"""
 
 from pathlib import Path
 
 from drawio_kit import TOKENS, Diagram
 
-TOKENS.update(title_size=26, subtitle_size=16, node_size=20, sub_size=16)
+TOKENS.update(node_size=21, sub_size=18, title_size=28, subtitle_size=19)
+name = Path(__file__).resolve().with_suffix("")
+d = Diagram("正确的那条是怎样排到第 1 的", "绿色是能回答问题的「差旅预支」", scheme="macaron")
 
-base = Path(__file__).resolve().with_suffix("")
-diagram = Diagram(
-    "混合检索与重排", "同一个查询，先聚合候选，再比较候选正文", scheme="macaron"
-)
 
-query = diagram.box(174, 112, 272, 70, "查询", "哪种交通要交发票和行程单？", role="ext")
-keyword = diagram.box(
-    40, 226, 249, 80, "关键词候选", "rail → taxi → deadline", role="lav"
-)
-vector = diagram.box(
-    331, 226, 249, 80, "向量候选", "rail → car-rental → taxi", role="lav"
-)
-fused = diagram.box(
-    150, 351, 320, 80, "RRF 融合后取前 3 条", "rail → taxi → car-rental", role="key"
-)
-output = diagram.box(
-    150, 476, 320, 80, "按查询和正文重排", "taxi → rail → car-rental", role="mint"
-)
+def ranking(left: int, top: int, width: int, title: str, rows: tuple[str, ...]) -> str:
+    """一张榜：标题下面一行一条，返回外框的 ID。"""
+    height = 50 + len(rows) * 44
+    frame = d.group(left, top, width, height, title, label_size=19)
+    for index, row in enumerate(rows):
+        role = "mint" if "差旅预支" in row else "white"
+        d.box(left + 14, top + 42 + index * 44, width - 28, 36, row, role=role, size=18, bold=False)
+    return frame
 
-diagram.edge(query, keyword, src=(0.3, 1), dst="T", width=2)
-diagram.edge(query, vector, src=(0.7, 1), dst="T", width=2)
-diagram.edge(keyword, fused, src="B", dst=(0.26, 0), width=2)
-diagram.edge(vector, fused, src="B", dst=(0.74, 0), width=2)
-diagram.edge(fused, output, src="B", dst="T", width=2)
-diagram.text(
-    40, 576, 540, 30, "重排只接收融合留下的三个片段。", size=16, color=diagram.t.muted
-)
 
-diagram.save(str(base.with_suffix(".drawio")))
-diagram.export(
-    str(base.with_suffix(".drawio")),
-    str(base.with_suffix(".png")),
-    scale=diagram.scale_for(4000),
+question = d.box(40, 110, 640, 62, "出门前能不能先领一笔钱？", role="peach")
+keyword = ranking(40, 222, 300, "关键词：共同的词", ("1　预支核销", "2　发票抬头"))
+vector = ranking(380, 222, 300, "向量：意思相近", ("1　出差申请", "2　差旅预支", "3　市内交通补助"))
+fused = ranking(
+    40,
+    456,
+    640,
+    "融合：按名次相加",
+    ("1　预支核销", "2　出差申请", "3　发票抬头", "4　差旅预支", "…　一共 21 条"),
 )
+ranked = ranking(
+    40, 778, 640, "重排：前 20 条连同问题一起读", ("1　差旅预支", "2　预支核销", "3　突发疾病")
+)
+d.edge(question, keyword, src=(150 / 640, 1), dst="T")
+d.edge(question, vector, src=(490 / 640, 1), dst="T")
+d.edge(keyword, fused, src="B", dst=(150 / 640, 0))
+d.edge(vector, fused, src="B", dst=(490 / 640, 0))
+d.edge(fused, ranked, src="B", dst="T")
+
+d.save(str(name.with_suffix(".drawio")))
+d.export(str(name.with_suffix(".drawio")), str(name.with_suffix(".png")), scale=d.scale_for(4000))
