@@ -1,102 +1,83 @@
 // #region imports
 import { SdkError, type KnowledgeClient, type SdkOptions } from './contracts.ts';
-import { documentId, isRecord, readAsk, readDocument } from './decode.ts';
+import { readAsk, readDocument, readPage } from './decode.ts';
+import { createTransport } from './transport.ts';
 
+// 只有这里列出的才是公开的，别的文件可以随时改
 export { SdkError } from './contracts.ts';
 export type {
   AskResult,
+  CallOptions,
   Citation,
   DocumentKey,
+  DocumentSummary,
   DocumentVersion,
   KnowledgeClient,
+  RefusalReason,
+  RequestEvent,
   SdkErrorCode,
+  SdkErrorDetails,
   SdkOptions,
 } from './contracts.ts';
 // #endregion imports
 
-// #region cancelled
-function checkCancelled(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new SdkError('cancelled', '调用者已取消知识库请求。');
-}
-// #endregion cancelled
+// #region checks
+/** 和 4.20 的规则一致。`..` 和斜杠过不来，拼进路径不会跑到别的接口 */
+const ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
-// #region request
-async function request(
-  options: SdkOptions,
-  path: string,
-  init: RequestInit,
-  signal?: AbortSignal,
-): Promise<unknown> {
-  checkCancelled(signal);
-  const headers = new Headers(init.headers);
-  headers.set('Authorization', `Bearer ${options.token}`);
-  headers.set('Accept', 'application/json');
-  const url = new URL(path, options.origin);
-  let response: Response;
-  try {
-    response = await fetch(url, { ...init, headers, redirect: 'manual', signal });
-  } catch {
-    checkCancelled(signal);
-    throw new SdkError('network', '无法连接知识库。');
-  }
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    checkCancelled(signal);
-    if (response.ok) throw new SdkError('invalid_response', '知识库没有返回完整的 JSON。');
-  }
-  checkCancelled(signal);
-  if (!response.ok) {
-    const serverCode =
-      isRecord(payload) && typeof payload.error === 'string' ? payload.error : undefined;
-    throw new SdkError('http', `知识库请求失败（HTTP ${response.status}）。`, {
-      status: response.status,
-      serverCode,
-    });
-  }
-  return payload;
+function checkedId(value: string, name: string): string {
+  if (!ID.test(value)) throw new SdkError('invalid_input', `${name} 不合法：${value}`);
+  return value;
 }
-// #endregion request
 
-// #region id
-function checkedId(value: string): string {
-  if (!documentId.test(value)) {
-    throw new SdkError('invalid_input', '知识库或文档 ID 格式不合法。');
+function checkedVersion(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new SdkError('invalid_input', `version 要是正整数：${value}`);
   }
   return value;
 }
-// #endregion id
+// #endregion checks
 
-// #region client
 export function createKnowledgeClient(options: SdkOptions): KnowledgeClient {
-  const base = '/v1/knowledge-bases';
+  const send = createTransport(options);
+  const base = (kbId: string) => `/v1/knowledge-bases/${checkedId(kbId, 'kbId')}`;
+
   return {
-    async ask({ kbId, question }, signal) {
-      const value = await request(
-        options,
-        `${base}/${checkedId(kbId)}/ask`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ question }),
-        },
-        signal,
-      );
-      return readAsk(value, kbId);
+    // #region ask
+    async ask({ kbId, question }, callOptions) {
+      const path = `${base(kbId)}/ask`;
+      const decode = (payload: unknown) => readAsk(payload, kbId);
+      return send({ method: 'POST', path, body: { question }, decode }, callOptions);
     },
-    async document(key, signal) {
-      const { kbId, docId, version } = key;
-      if (!Number.isSafeInteger(version) || version < 1) {
-        throw new SdkError('invalid_input', '文档版本必须是正的安全整数。');
-      }
-      const path = `${base}/${checkedId(kbId)}/documents/${checkedId(docId)}/${version}`;
-      return readDocument(await request(options, path, { method: 'GET' }, signal), {
-        kbId,
-        docId,
-        version,
-      });
+    // #endregion ask
+
+    // #region document
+    async document({ kbId, docId, version }, callOptions) {
+      const key = { kbId, docId, version };
+      const file = `${checkedId(docId, 'docId')}/${checkedVersion(version)}`;
+      const path = `${base(kbId)}/documents/${file}`;
+      const decode = (payload: unknown) => readDocument(payload, key);
+      return send({ method: 'GET', path, decode }, callOptions);
     },
+    // #endregion document
+
+    // #region documents
+    async *documents(kbId, callOptions) {
+      let cursor: string | undefined;
+      do {
+        const query = cursor === undefined ? '' : `?${new URLSearchParams({ cursor }).toString()}`;
+        const page = await send(
+          {
+            method: 'GET',
+            path: `${base(kbId)}/documents${query}`,
+            decode: (payload) => readPage(payload, kbId),
+          },
+          callOptions,
+        );
+        yield* page.items;
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
+    },
+    // #endregion documents
   };
 }
-// #endregion client

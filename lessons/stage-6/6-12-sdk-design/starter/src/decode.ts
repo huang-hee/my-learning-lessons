@@ -1,86 +1,71 @@
-import {
-  SdkError,
-  type AskResult,
-  type Citation,
-  type DocumentKey,
-  type DocumentVersion,
-} from './contracts.ts';
+import type { AskResult, DocumentKey, DocumentSummary, DocumentVersion } from './contracts.ts';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
-function isOffset(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+/** 说清是哪个字段不对，方便服务方定位 */
+function wrong(field: string, expected: string): never {
+  throw new Error(`${field} 应该是${expected}`);
 }
 
-export const documentId = /^[a-z0-9][a-z0-9-]{0,63}$/;
-
-function invalidResponse(): never {
-  throw new SdkError('invalid_response', '知识库响应不符合约定。');
+function readObject(value: unknown, field: string): Record<string, unknown> {
+  return isRecord(value) ? value : wrong(field, '对象');
 }
 
-// #region decode-citation
-function readCitation(value: unknown, kbId: string): Citation {
-  if (!isRecord(value)) return invalidResponse();
-  const { doc_id, version, title, section, start, end, quote } = value;
-  if (
-    typeof doc_id !== 'string' ||
-    !documentId.test(doc_id) ||
-    !isOffset(version) ||
-    version === 0 ||
-    typeof title !== 'string' ||
-    typeof section !== 'string' ||
-    !isOffset(start) ||
-    !isOffset(end) ||
-    end <= start ||
-    typeof quote !== 'string' ||
-    !quote
-  )
-    return invalidResponse();
-  return { kbId, docId: doc_id, version, title, section, start, end, quote };
+function readText(value: unknown, field: string): string {
+  return typeof value === 'string' && value !== '' ? value : wrong(field, '非空文字');
 }
-// #endregion decode-citation
 
-// #region decode-ask
+function readInteger(value: unknown, field: string, min: number): number {
+  return Number.isSafeInteger(value) && Number(value) >= min
+    ? Number(value)
+    : wrong(field, `不小于 ${min} 的整数`);
+}
+
+function readList(value: unknown, field: string): unknown[] {
+  return Array.isArray(value) ? value : wrong(field, '数组');
+}
+
+/** 把提问的响应变成 AskResult。不符合约定时抛出普通的 Error，由请求层包成 SdkError */
 export function readAsk(value: unknown, kbId: string): AskResult {
-  if (!isRecord(value)) return invalidResponse();
-  const { status, answer, reason, citations } = value;
-  if (
-    status === 'refused' &&
-    (reason === 'no_evidence' || reason === 'ambiguous') &&
-    answer === null &&
-    Array.isArray(citations) &&
-    citations.length === 0
-  ) {
-    return { status, reason };
-  }
-  if (
-    status === 'answered' &&
-    typeof answer === 'string' &&
-    answer.trim() &&
-    reason === null &&
-    Array.isArray(citations) &&
-    citations.length > 0
-  ) {
-    return {
-      status,
-      answer,
-      citations: citations.map((item: unknown) => readCitation(item, kbId)),
-    };
-  }
-  return invalidResponse();
+  void kbId;
+  return value as AskResult;
 }
-// #endregion decode-ask
 
 export function readDocument(value: unknown, key: DocumentKey): DocumentVersion {
-  if (!isRecord(value)) return invalidResponse();
-  const { doc_id, version, title, markdown } = value;
-  if (
-    doc_id !== key.docId ||
-    version !== key.version ||
-    typeof title !== 'string' ||
-    typeof markdown !== 'string'
-  )
-    return invalidResponse();
-  return { kbId: key.kbId, docId: key.docId, version: key.version, title, markdown };
+  const data = readObject(value, '响应');
+  // 服务端给错版本时不能照收：调用方会拿新制度去核对旧工单
+  if (data.doc_id !== key.docId) wrong('doc_id', `请求的 ${key.docId}`);
+  if (data.version !== key.version) wrong('version', `请求的 ${key.version}`);
+  return {
+    ...key,
+    title: readText(data.title, 'title'),
+    markdown: readText(data.markdown, 'markdown'),
+  };
+}
+
+export interface DocumentPage {
+  items: DocumentSummary[];
+  /** 没有下一页时是 undefined */
+  nextCursor: string | undefined;
+}
+
+export function readPage(value: unknown, kbId: string): DocumentPage {
+  const data = readObject(value, '响应');
+  return {
+    items: readList(data.items, 'items').map((value, index) => {
+      const item = readObject(value, `items[${index}]`);
+      return {
+        kbId,
+        docId: readText(item.doc_id, `items[${index}].doc_id`),
+        version: readInteger(item.version, `items[${index}].version`, 1),
+        title: readText(item.title, `items[${index}].title`),
+      };
+    }),
+    nextCursor:
+      data.next_cursor === null || data.next_cursor === undefined
+        ? undefined
+        : readText(data.next_cursor, 'next_cursor'),
+  };
 }

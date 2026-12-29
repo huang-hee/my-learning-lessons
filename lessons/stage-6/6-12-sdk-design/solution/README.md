@@ -1,35 +1,61 @@
-# Workbench Knowledge SDK
+# @mll/workbench-sdk
 
-这个教学包提供 [4.20 知识库 HTTP 接口](https://huang-hee.github.io/my-learning-lessons/stage-4/4-20-knowledge-base-agent/) 的两个读取操作。使用 Node.js 24.15 或更高版本和 ESM。
+Agent 工作台知识库的 TypeScript SDK。需要 Node.js 24.15 或更高的版本，只支持 ESM。
+
+## 快速开始
 
 ```ts
 import { createKnowledgeClient, SdkError } from '@mll/workbench-sdk';
 
 const client = createKnowledgeClient({
-  origin: 'http://127.0.0.1:4120',
-  token: 'demo-travel-reader',
+  origin: process.env.KB_ORIGIN ?? 'http://127.0.0.1:4120',
+  token: () => process.env.KB_TOKEN ?? '',
 });
-const controller = new AbortController();
 
 try {
-  const result = await client.ask({ kbId: 'travel', question: '过夜能报多少？' }, controller.signal);
-  if (result.status === 'answered') {
-    const citation = result.citations[0];
-    if (!citation) throw new Error('缺少出处。');
-    const source = await client.document(citation, controller.signal);
-    console.log(source.version, source.markdown);
+  const result = await client.ask({ kbId: 'travel', question: '过夜能报多少？' });
+  if (result.status === 'refused') {
+    console.log('没有答案，转人工：', result.reason);
   } else {
-    console.log(result.reason);
+    console.log(result.answer);
+    for (const citation of result.citations) {
+      const source = await client.document(citation);
+      console.log(`出处：${source.title} 第 ${source.version} 版`);
+    }
   }
 } catch (error) {
   if (!(error instanceof SdkError)) throw error;
-  console.log(error.code, error.status, error.serverCode);
+  console.error(error.code, error.status, error.requestId);
 }
 ```
 
-- `origin` 指服务地址的协议、主机和端口。调用方在 Node 进程中提供身份，示例使用 4.20 的只读教学身份。
-- `ask` 只接收知识库和问题。4.20 检索当前制度。命中时每条引用携带知识库、文档 ID、版本和原文位置，拒答时返回原因。
-- `document` 接收 `{ kbId, docId, version }`。版本范围为 1 到 `Number.MAX_SAFE_INTEGER`，可直接传入 `ask` 返回的引用。SDK 核对返回的文档 ID 和版本。偏移按 Unicode 码点计算。
-- 两个方法都接受可选的 `AbortSignal`，覆盖请求和正文读取。取消只终止客户端等待与读取，服务端仍可能完成已开始的工作。
-- `SdkError.code` 可为 `invalid_input`、`http`、`network`、`invalid_response` 或 `cancelled`。HTTP 错误另带 `status`，响应含字符串 `error` 时另带 `serverCode`。有效的业务拒答走正常返回值。
-- npm 包版本遵循语义化版本，当前包调用 HTTP `/v1`。制度版本独立变化。仓库课程 6.12 的 `examples/external.mjs` 会编译、打包并在临时项目实际安装。
+令牌不要写进代码，也不要在浏览器里使用这个 SDK：令牌会被看到。
+
+## 方法
+
+| 方法                                           | 作用                               | 会自动重试吗             |
+| ---------------------------------------------- | ---------------------------------- | ------------------------ |
+| `ask({ kbId, question }, options?)`            | 提问，返回 `answered` 或 `refused` | 不会，重复提问会重复计费 |
+| `document({ kbId, docId, version }, options?)` | 读指定版本的原文                   | 会                       |
+| `documents(kbId, options?)`                    | 逐条列出文档，用 `for await`       | 会，每页分别计算         |
+
+`options` 里可以传 `signal`（取消）和 `timeoutMs`（这一次的时限）。`refused` 的 `reason` 以后会增加，请准备一个默认的处理方式。
+
+对服务端的要求：`ask()` 和 `document()` 用的是 `/v1` 一开始就有的接口。`documents()` 用的目录接口 `GET /v1/knowledge-bases/{kbId}/documents` 是后来加的，服务端没有时抛出 `http`，`status` 是 404。
+
+## 错误
+
+失败时抛出 `SdkError`，按 `code` 判断，不要按 `message` 判断：
+
+| `code`             | 意思                   | 怎么办                                    |
+| ------------------ | ---------------------- | ----------------------------------------- |
+| `invalid_input`    | 参数不合法，没有发请求 | 改代码                                    |
+| `network`          | 连不上，或者中途断开   | 看 `cause`；提问可能已经被处理            |
+| `timeout`          | 超过了时限             | 调大 `timeoutMs`，或者稍后再试            |
+| `cancelled`        | 你取消了               | 不用处理                                  |
+| `http`             | 服务端回了错误状态     | 看 `status`、`serverCode`、`retryAfterMs` |
+| `invalid_response` | 内容不符合约定         | 带着 `requestId` 联系服务方               |
+
+有一个例外：`token` 传函数时，函数抛出的错误原样交给你，不包成 `SdkError`，也不通知 `onRequest`。函数运行时，`timeoutMs` 和 `signal` 停不下它，请在函数里自己设时限。
+
+报障时请提供 `requestId`。

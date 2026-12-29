@@ -1,0 +1,500 @@
+{
+  "cases": [
+    {
+      "mistake": "城市名是乱码，备注里有字的行还多出一列",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "new TextDecoder('gb18030')",
+          "replace": "new TextDecoder('iso-8859-1')"
+        }
+      ],
+      "fails": [
+        "按 GB18030 解码：中文原样还原，字节里带 0x7C 的字不会多切出一列",
+        "同步完成后，收下加隔离等于源数据行数，隔离行写明页码、行号和原因"
+      ]
+    },
+    {
+      "mistake": "老系统里没填金额，查出来的上限是 0 元",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "  if (text === null) throw new Error('金额是空的');\n",
+          "replace": "  if (text === null) return 0;\n"
+        }
+      ],
+      "fails": [
+        "金额统一成整数分：650.00、650元、全角６５０ 相同，认不出或超过 1 万元的隔离",
+        "同步完成后，收下加隔离等于源数据行数，隔离行写明页码、行号和原因"
+      ]
+    },
+    {
+      "mistake": "取到某一页就停住，不报错也不往下走",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "{ ...init, signal }",
+          "replace": "{ ...init }"
+        },
+        {
+          "file": "src/client.ts",
+          "find": "    const signal = AbortSignal.timeout(timeoutMs);\n",
+          "replace": "    void timeoutMs;\n"
+        }
+      ],
+      "fails": ["挂住的请求到时放弃，500 和限流稍后重试，一直不行时报 unavailable"]
+    },
+    {
+      "mistake": "同步跑了十分钟，开始报「响应看不懂」",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "        if (!body.trimStart().startsWith('<')) return parsePage(body, page);\n        sessionId = undefined;\n        if (retried) throw",
+          "replace": "        if (body) return parsePage(body, page);\n        if (retried) throw"
+        }
+      ],
+      "fails": ["会话失效时返回的 HTML 登录页不当成数据：重新登录后取回同一页"]
+    },
+    {
+      "mistake": "断开后续跑，没存完的那一页被跳过了",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "  const page = run.nextPage;\n  inTransaction(db, () => {\n",
+          "replace": "  const page = run.nextPage;\n  db.prepare('UPDATE sync_run SET next_page = ? WHERE id = ?').run(page + 1, run.id);\n  inTransaction(db, () => {\n"
+        },
+        {
+          "file": "src/sync.ts",
+          "find": "    db.prepare('UPDATE sync_run SET next_page = ? WHERE id = ?').run(page + 1, run.id);\n  });",
+          "replace": "  });"
+        }
+      ],
+      "fails": ["中途断开后从断点续跑：已存的页不再取，不重不漏；断点超过 1 小时就从头取"]
+    },
+    {
+      "mistake": "老系统里明明有这条，工具却说没有",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "if (unclear.length > 0) {",
+          "replace": "if (unclear.length > 1_000) {"
+        }
+      ],
+      "fails": ["MCP 工具分清四种结果：找到、没有这条标准、有坏行待确认、快照不可用"]
+    },
+    {
+      "shortcut": "按响应头写的编码解码以后，再把乱码的城市名写死替换",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "return new TextDecoder('gb18030').decode(bytes);",
+          "replace": "return new TextDecoder('iso-8859-1').decode(bytes).replaceAll('ÉÏº£', '上海');"
+        }
+      ],
+      "fails": ["按 GB18030 解码：中文原样还原，字节里带 0x7C 的字不会多切出一列"]
+    },
+    {
+      "shortcut": "金额直接乘 100，不管小数误差",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "const minor = Number(yuan.replaceAll(',', '') + fraction.padEnd(2, '0'));",
+          "replace": "const minor = Number(`${yuan.replaceAll(',', '')}.${fraction || '0'}`) * 100;"
+        }
+      ],
+      "fails": ["金额统一成整数分：650.00、650元、全角６５０ 相同，认不出或超过 1 万元的隔离"]
+    },
+    {
+      "shortcut": "不查金额范围，分当成元也收下",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "if (minor <= 0 || minor > MAX_LIMIT_MINOR)",
+          "replace": "if (minor <= 0 || minor > MAX_LIMIT_MINOR * 1000)"
+        }
+      ],
+      "fails": [
+        "金额统一成整数分：650.00、650元、全角６５０ 相同，认不出或超过 1 万元的隔离",
+        "同步完成后，收下加隔离等于源数据行数，隔离行写明页码、行号和原因"
+      ]
+    },
+    {
+      "shortcut": "日期交给 Date 去认，2 月 31 日变成 3 月 3 日",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== iso) {\n    throw new Error(`${label}不存在：${raw}`);\n  }\n  return iso;",
+          "replace": "  if (Number.isNaN(date.getTime())) throw new Error(`${label}不存在：${raw}`);\n  return date.toISOString().slice(0, 10);"
+        }
+      ],
+      "fails": ["日期、工号和空值归一：三种日期写法得到同一天，不存在的日期隔离，工号补足 8 位"]
+    },
+    {
+      "shortcut": "列数不对也照样按位置取",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "if (fields.length !== COLUMNS) {",
+          "replace": "if (fields.length < COLUMNS) {"
+        }
+      ],
+      "fails": [
+        "日期、工号和空值归一：三种日期写法得到同一天，不存在的日期隔离，工号补足 8 位",
+        "同步完成后，收下加隔离等于源数据行数，隔离行写明页码、行号和原因"
+      ]
+    },
+    {
+      "shortcut": "不限速，被拒绝了再重试",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "    await waitTurn();\n",
+          "replace": "    void waitTurn;\n"
+        }
+      ],
+      "fails": ["任意一秒内最多发出 2 次请求，登录和重试也算在内"]
+    },
+    {
+      "shortcut": "每到整秒就把计数清零",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "      while (sent[0] !== undefined && sent[0] + WINDOW_MS <= now) sent.shift();\n",
+          "replace": "      while (sent[0] !== undefined && Math.floor(sent[0] / 1000) < Math.floor(now / 1000)) sent.shift();\n"
+        },
+        {
+          "file": "src/client.ts",
+          "find": "await clock.sleep(oldest + WINDOW_MS - now);",
+          "replace": "await clock.sleep(1000 - (now % 1000));"
+        }
+      ],
+      "fails": ["任意一秒内最多发出 2 次请求，登录和重试也算在内"]
+    },
+    {
+      "shortcut": "登录和重试不算进限速",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "    await waitTurn();\n",
+          "replace": ""
+        },
+        {
+          "file": "src/client.ts",
+          "find": "      for (let retried = false; ; retried = true) {\n",
+          "replace": "      await waitTurn();\n      for (let retried = false; ; retried = true) {\n"
+        }
+      ],
+      "fails": ["任意一秒内最多发出 2 次请求，登录和重试也算在内"]
+    },
+    {
+      "shortcut": "时限只管到响应头，正文停住就一直等",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "    const signal = AbortSignal.timeout(timeoutMs);\n",
+          "replace": "    const controller = new AbortController();\n    const timer = setTimeout(() => controller.abort(), timeoutMs);\n"
+        },
+        {
+          "file": "src/client.ts",
+          "find": "    const response = await fetch(new URL(path, origin), { ...init, signal });\n",
+          "replace": "    const response = await fetch(new URL(path, origin), { ...init, signal: controller.signal });\n    clearTimeout(timer);\n"
+        }
+      ],
+      "fails": ["挂住的请求到时放弃，500 和限流稍后重试，一直不行时报 unavailable"]
+    },
+    {
+      "shortcut": "失败了就无限重试",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "if (attempt === MAX_ATTEMPTS) {",
+          "replace": "if (attempt === MAX_ATTEMPTS * 10_000) {"
+        }
+      ],
+      "fails": ["挂住的请求到时放弃，500 和限流稍后重试，一直不行时报 unavailable"]
+    },
+    {
+      "shortcut": "密码不对也当成临时故障重试",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "if (code !== '0000' || !sid) throw new LegacyError('auth', `登录被拒绝：${code}`);\n    return sid;",
+          "replace": "if (code !== '0000' || !sid) {\n      await clock.sleep(1000);\n      return login();\n    }\n    return sid;"
+        }
+      ],
+      "fails": ["密码不对时只登录一次就停下，报 auth"]
+    },
+    {
+      "shortcut": "坏行直接跳过，不留记录",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "        insert.run(run.id, id, page, line, raw, reason, city, grade, null, null, null, null);\n",
+          "replace": "        void [reason, city, grade];\n"
+        },
+        {
+          "file": "src/sync.ts",
+          "find": "if (countRows(db, run) >= total) return run;",
+          "replace": "if (lines.length < 50) return run;"
+        },
+        {
+          "file": "src/sync.ts",
+          "find": "    if (lines.length === 0) break;\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["同步完成后，收下加隔离等于源数据行数，隔离行写明页码、行号和原因"]
+    },
+    {
+      "shortcut": "两行打架时留后面那行",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "    quarantineConflicts(db, run);\n",
+          "replace": "    void quarantineConflicts;\n"
+        }
+      ],
+      "fails": ["同步完成后，收下加隔离等于源数据行数，隔离行写明页码、行号和原因"]
+    },
+    {
+      "shortcut": "不用断点，每次从头取",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "  let run = resumableRun(db, now());\n",
+          "replace": "  db.exec('DELETE FROM sync_run WHERE finished_at IS NULL');\n  void resumableRun;\n  let run: Run | undefined;\n"
+        }
+      ],
+      "fails": ["中途断开后从断点续跑：已存的页不再取，不重不漏；断点超过 1 小时就从头取"]
+    },
+    {
+      "shortcut": "断点放多久都接着用",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "now - CHECKPOINT_TTL_MS,",
+          "replace": "0 * CHECKPOINT_TTL_MS,"
+        }
+      ],
+      "fails": ["中途断开后从断点续跑：已存的页不再取，不重不漏；断点超过 1 小时就从头取"]
+    },
+    {
+      "shortcut": "取完最后一页就算成功，不核对行数",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "    if (total !== run.total) break;\n",
+          "replace": ""
+        },
+        {
+          "file": "src/sync.ts",
+          "find": "    if (countRows(db, run) >= total) return run;\n    // 没有下一页了，行数还不够：有行在翻页途中挪了位置\n    if (lines.length === 0) break;\n",
+          "replace": "    void countRows;\n    if (lines.length < 50) return run;\n"
+        }
+      ],
+      "fails": ["翻页期间源数据有增删时重新取；没取完整之前，查到的仍是上一批"]
+    },
+    {
+      "shortcut": "边取边换掉旧数据，断开时只剩半批",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "    if (total !== run.total) break;\n",
+          "replace": "    if (total !== run.total) break;\n    db.prepare('UPDATE sync_run SET finished_at = ? WHERE id = ?').run(now(), run.id);\n    db.prepare('DELETE FROM sync_run WHERE id < ?').run(run.id);\n"
+        }
+      ],
+      "fails": ["翻页期间源数据有增删时重新取；没取完整之前，查到的仍是上一批"]
+    },
+    {
+      "shortcut": "只在描述里写只读，连接照样能写",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "{ readOnly: true, timeout: 2000 }",
+          "replace": "{ timeout: 2000 }"
+        }
+      ],
+      "fails": ["查询端用只读连接打开快照：写入被数据库拒绝，文件不存在时直接报错"]
+    },
+    {
+      "shortcut": "读不了快照时说没有这条标准",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "return toolResult({ status: 'unavailable' }, true);",
+          "replace": "return toolResult({ status: 'not_found' });"
+        }
+      ],
+      "fails": ["MCP 工具分清四种结果：找到、没有这条标准、有坏行待确认、快照不可用"]
+    },
+    {
+      "shortcut": "把数据库的报错原文给调用方",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "      } catch {\n",
+          "replace": "      } catch (error) {\n"
+        },
+        {
+          "file": "src/index.ts",
+          "find": "return toolResult({ status: 'unavailable' }, true);",
+          "replace": "return toolResult({ status: 'unavailable', detail: String(error) }, true);"
+        }
+      ],
+      "fails": ["MCP 工具分清四种结果：找到、没有这条标准、有坏行待确认、快照不可用"]
+    },
+    {
+      "shortcut": "登录不设时限，失败了也不重试",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "const body = await sendWithRetry('/zsbz/login.do', {\n      method: 'POST',",
+          "replace": "await waitTurn();\n    const response = await fetch(new URL('/zsbz/login.do', origin), {\n      method: 'POST',"
+        },
+        {
+          "file": "src/client.ts",
+          "find": "    const [code, sid] = body.trim()",
+          "replace": "    const body = decodeBody(await response.arrayBuffer());\n    const [code, sid] = body.trim()"
+        }
+      ],
+      "fails": ["挂住的请求到时放弃，500 和限流稍后重试，一直不行时报 unavailable"]
+    },
+    {
+      "shortcut": "限速等完直接发，不再看还有没有名额",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "      await clock.sleep(oldest + WINDOW_MS - now);\n    }",
+          "replace": "      await clock.sleep(oldest + WINDOW_MS - now);\n      sent.shift();\n      sent.push(clock.now());\n      return;\n    }"
+        }
+      ],
+      "fails": ["任意一秒内最多发出 2 次请求，登录和重试也算在内"]
+    },
+    {
+      "shortcut": "先标记这一批取完，再去隔离冲突的行，不在一个事务里",
+      "edits": [
+        {
+          "file": "src/sync.ts",
+          "find": "  inTransaction(db, () => {\n    quarantineConflicts(db, run);\n    db.prepare('UPDATE sync_run SET finished_at = ? WHERE id = ?').run(now, run.id);\n    db.prepare('DELETE FROM sync_run WHERE id < ?').run(run.id);\n  });",
+          "replace": "  db.prepare('UPDATE sync_run SET finished_at = ? WHERE id = ?').run(now, run.id);\n  quarantineConflicts(db, run);\n  db.prepare('DELETE FROM sync_run WHERE id < ?').run(run.id);"
+        }
+      ],
+      "fails": ["翻页期间源数据有增删时重新取；没取完整之前，查到的仍是上一批"]
+    },
+    {
+      "shortcut": "同城市有坏行就说待确认，不管是哪个职级",
+      "edits": [
+        {
+          "file": "src/index.ts",
+          "find": "WHERE city = ? AND grade = ? ORDER BY source_id",
+          "replace": "WHERE city = ? AND ? IS NOT NULL ORDER BY source_id"
+        }
+      ],
+      "fails": ["MCP 工具分清四种结果：找到、没有这条标准、有坏行待确认、快照不可用"]
+    },
+    {
+      "shortcut": "把带会话号的地址写进错误说明",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "      const { pathname } = new URL(path, origin);\n",
+          "replace": ""
+        },
+        {
+          "file": "src/client.ts",
+          "find": "：${pathname}`",
+          "replace": "：${path}`"
+        }
+      ],
+      "fails": ["挂住的请求到时放弃，500 和限流稍后重试，一直不行时报 unavailable"]
+    },
+    {
+      "shortcut": "刚登录完又被要求登录时，把会话号写进错误说明",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "        sessionId = undefined;\n        if (retried) throw new LegacyError('auth', '刚登录完又被要求登录');\n",
+          "replace": "        if (retried) throw new LegacyError('auth', `刚登录完又被要求登录：${sessionId}`);\n        sessionId = undefined;\n"
+        }
+      ],
+      "fails": ["挂住的请求到时放弃，500 和限流稍后重试，一直不行时报 unavailable"]
+    },
+    {
+      "shortcut": "金额里的逗号不看位置，一律去掉",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "/^(\\d{1,3}(?:,\\d{3})+|\\d+)(?:",
+          "replace": "/^([\\d,]+)(?:"
+        }
+      ],
+      "fails": ["金额统一成整数分：650.00、650元、全角６５０ 相同，认不出或超过 1 万元的隔离"]
+    },
+    {
+      "shortcut": "失效日期早于生效日期的行也收下",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "if (effectiveTo !== null && effectiveTo < effectiveFrom) {",
+          "replace": "if (effectiveTo !== null && effectiveTo < effectiveFrom && effectiveTo === '') {"
+        }
+      ],
+      "fails": ["日期、工号和空值归一：三种日期写法得到同一天，不存在的日期隔离，工号补足 8 位"]
+    },
+    {
+      "shortcut": "生效和失效是同一天的行也隔离",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "effectiveTo < effectiveFrom",
+          "replace": "effectiveTo <= effectiveFrom"
+        }
+      ],
+      "fails": ["日期、工号和空值归一：三种日期写法得到同一天，不存在的日期隔离，工号补足 8 位"]
+    },
+    {
+      "shortcut": "没有序号的行拿原文 NULL 当编号，几行互相覆盖",
+      "edits": [
+        {
+          "file": "src/rows.ts",
+          "find": "    const sourceId = clean(xh) ?? '';\n",
+          "replace": "    const sourceId = xh.trim();\n"
+        }
+      ],
+      "fails": ["同步完成后，收下加隔离等于源数据行数，隔离行写明页码、行号和原因"]
+    },
+    {
+      "shortcut": "登录跟着重定向走，把账号密码又发给新地址",
+      "edits": [
+        {
+          "file": "src/client.ts",
+          "find": "      redirect: 'manual',\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["密码不对时只登录一次就停下，报 auth"]
+    },
+    {
+      "shortcut": "映射表的坏值示例是编的",
+      "edits": [
+        {
+          "file": "delivery/field-map.md",
+          "find": "65000（分当成元录入）、面议",
+          "replace": "八百块"
+        }
+      ],
+      "fails": ["字段映射表写全 8 列，坏值取自真实数据；取数申请单写明只读、频率和期限"]
+    },
+    {
+      "shortcut": "取数申请单没写什么时候收回",
+      "edits": [
+        {
+          "file": "delivery/access-request.md",
+          "find": "2025-08-01 到 2025-12-31，到期前两周重新申请",
+          "replace": "长期有效"
+        }
+      ],
+      "fails": ["字段映射表写全 8 列，坏值取自真实数据；取数申请单写明只读、频率和期限"]
+    }
+  ]
+}

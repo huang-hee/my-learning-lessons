@@ -1,42 +1,32 @@
-// #region imports
-import { SdkError, type KnowledgeClient, type SdkOptions } from './contracts.ts';
-import { documentId, isRecord, readAsk, readDocument } from './decode.ts';
+import type { KnowledgeClient, SdkOptions } from './contracts.ts';
+import { createTransport } from './transport.ts';
 
+// 只有这里列出的才是公开的，别的文件可以随时改
 export { SdkError } from './contracts.ts';
 export type {
   AskResult,
+  CallOptions,
   Citation,
   DocumentKey,
+  DocumentSummary,
   DocumentVersion,
   KnowledgeClient,
+  RefusalReason,
+  RequestEvent,
   SdkErrorCode,
+  SdkErrorDetails,
   SdkOptions,
 } from './contracts.ts';
-// #endregion imports
 
-// #region request
-function request(
-  options: SdkOptions,
-  path: string,
-  init: RequestInit,
-  signal?: AbortSignal,
-): Promise<unknown> {
-  void [options, path, init, signal, isRecord];
-  return Promise.resolve(null);
-}
-// #endregion request
-
-// #region id
-function checkedId(value: string): string {
-  void [value, documentId];
-  return '';
-}
-// #endregion id
-
-// #region client
 export function createKnowledgeClient(options: SdkOptions): KnowledgeClient {
-  void [options, request, checkedId, readAsk, readDocument, SdkError];
-  const incomplete = () => Promise.reject(new Error('请完成 SDK 请求方法。'));
-  return { ask: incomplete, document: incomplete };
+  const send = createTransport(options);
+  void send;
+
+  return {
+    ask: () => Promise.reject(new Error('还没有写 ask')),
+    document: () => Promise.reject(new Error('还没有写 document')),
+    documents: () => {
+      throw new Error('还没有写 documents');
+    },
+  };
 }
-// #endregion client

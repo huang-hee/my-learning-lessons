@@ -1,22 +1,34 @@
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { decodeBody } from './rows.ts';
+import { LegacyError, realClock, type Clock, type LegacyClient, type LegacyPage } from './types.ts';
 
-// #region roundtrip
-export async function withPolicyClient<T>(
-  server: McpServer,
-  run: (client: Client) => Promise<T>,
-): Promise<T> {
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const client = new Client({ name: 'travel-review-demo', version: '1.0.0' });
-
-  try {
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
-    return await run(client);
-  } finally {
-    await client.close();
-    await server.close();
-  }
+export interface LegacyClientOptions {
+  origin: string;
+  user: string;
+  password: string;
+  /** 一次请求（含读完正文）最多等多久，默认 5 秒 */
+  timeoutMs?: number;
+  clock?: Clock;
 }
-// #endregion roundtrip
+
+const MAX_ATTEMPTS = 4;
+
+/** 第一行是「业务码|总行数|页码」，后面每行一条数据 */
+function parsePage(body: string, page: number): LegacyPage {
+  const [head = '', ...lines] = body.split(/\r?\n/);
+  const match = /^0000\|(\d+)\|(\d+)$/.exec(head);
+  if (!match || Number(match[2]) !== page) {
+    throw new LegacyError('protocol', `第 ${page} 页的响应看不懂：${head.slice(0, 40)}`);
+  }
+  return { total: Number(match[1]), lines: lines.filter((line) => line !== '') };
+}
+
+export function createLegacyClient(options: LegacyClientOptions): LegacyClient {
+  const { origin, user, password, timeoutMs = 5000, clock = realClock } = options;
+  void [origin, user, password, timeoutMs, clock, MAX_ATTEMPTS, decodeBody, parsePage];
+
+  return {
+    fetchPage(page) {
+      return Promise.reject(new Error(`还没有写取第 ${page} 页的代码`));
+    },
+  };
+}

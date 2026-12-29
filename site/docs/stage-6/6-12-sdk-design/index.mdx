@@ -2,10 +2,11 @@
 lesson: '6.12'
 language: typescript
 goals:
-  - 说清 npm 包版本、HTTP 接口版本和制度版本各由谁选择
-  - 写出外部 TypeScript 项目可安装的知识库 SDK，并用实际服务核对请求和返回
-  - 判断业务拒答、HTTP 失败、网络故障、坏响应和取消各该怎样交给调用方
-  - 写出支持取消和精确回读文档版本的公开方法
+  - 说清一次调用可能停在哪几步，每一步的失败该怎样告诉调用方、能不能自动重试
+  - 写出类型开放、多余字段能忽略、关键字段不放过的响应解码
+  - 写出带时限、取消、重试和翻页的 TypeScript SDK，令牌不进错误和日志
+  - 写出别人能安装的包：入口、类型声明、说明和变更记录
+  - 判断一处改动该升补丁、次版本还是主版本
 prerequisites:
   - '4.20'
   - '5.18'
@@ -13,274 +14,677 @@ prerequisites:
 
 ## 为什么需要
 
-差旅机器人准备把工作台的住宿标准接到工单里。调用方第一次提问得到每晚 650 元，第二次打开引用时却读到了旧版的 500 元。排查发现工单只保存了 `expense-policy`。差旅库有这份文档的第 1、2 版，财务库也有同名文档。调用方得同时带上库、文档 ID 和版号。
+客户的工单系统要接 [4.20](/stage-4/4-20-knowledge-base-agent/) 的知识库：员工提问，工单里显示答案和制度原文。对方的开发照着接口文档，用 `fetch` 写了十几行。能跑，但上线后问题一个接一个。先看看不封装时，各种失败是什么样子：
 
-[5.18 工作台](/stage-5/5-18-workbench-web/) 已经使用 [4.20 知识库服务](/stage-4/4-20-knowledge-base-agent/)。这一节把提问和原文回读封装成 SDK，也就是一份外部程序能安装、导入、按类型调用的软件包。工单只需要调用两个方法，路线、JSON 转换和失败语义由 SDK 管。可以把这次联调的记录用作 6.16 的交付证据，说明哪个制度版本和哪条原文参与了答复。
+<Note>本节示例都在课程目录 `lessons/stage-6/6-12-sdk-design` 下运行。知识库由课程里的 `service/server.ts` 模拟，只监听本机，可以指定每次请求出什么故障。</Note>
 
-先在仓库根目录跑参考答案。示例启动一个只监听在本机的教学服务，能安全触发四种现象。
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/raw-failures.ts" region="naive"
+```
 
 ```bash
-pnpm lesson demo 6.12
-```
-
-```text title="运行输出（节选）"
-第 1 幕　读取引用指向的版本
-{"kbId":"travel","docId":"expense-policy","version":2,"title":"差旅与报销","markdown":"住宿每晚最高报销 650 元。"}
-第 2 幕　有业务结果，也可能是拒答
-{"status":"refused","reason":"no_evidence"}
-第 3 幕　区分 HTTP 错误和坏 JSON
-http / 404 / not_found
-invalid_response
-第 4 幕　正文没传完时取消
-cancelled
-```
-
-## 原理
-
-### 先确定公开的两个方法
-
-<Figure
-  name="stage-6/6-12-sdk-design/sdk-path"
-  alt="外部 Node 项目通过包入口及类型声明调用 KnowledgeClient。ask 或 document 接收调用者的 AbortSignal，再给 4.20 的 HTTP v1 发带身份的请求。SDK 检查状态和响应结构，绑定库并核对文档版号。外部项目最终收到回答或指定版原文、带原因的拒答，或带错误码的 SdkError。"
-  caption="图 1　外部项目从 SDK 收到三类结果"
-/>
-
-- **提问**。调用 `ask({ kbId, question })`，向 `/v1/knowledge-bases/{kbId}/ask` 发 `POST`。JSON 只带 `question`，结果是当前制度的回答和引用，或业务拒答。
-- **回读原文**。调用 `document({ kbId, docId, version })`，向 `/v1/knowledge-bases/{kbId}/documents/{docId}/{version}` 发 `GET`。结果是指定版本的原文。
-
-两条请求都带 `Authorization: Bearer <token>`。示例用 4.20 的只读教学标签。应用在 Node 里提供服务地址和身份。浏览器端调用可以继续沿用 5.18 的同源代理，由服务器持有真实凭据。
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/starter/src/contracts.ts" region="contract"
-```
-
-`AskResult` 按 `status` 收窄。命中时 `citations` 里每条都有完整的 `DocumentKey`，直接传给 `document` 就能找回出处。没有依据或证据互相冲突时，服务可能以 HTTP 200 返回 `refused`。工单可以把拒答原因交给人工处理。有答案时还可以按引用里的 `start`、`end` 核对文字，偏移以 Unicode 码点计，应用 `Array.from(markdown).slice(start, end).join('')` 对齐 4.20。
-
-### 三种版本各自独立
-
-- **SDK `1.0.0`**。包维护者按语义化版本发布，调用方选择依赖版本。删除公开方法或改变它的参数会影响调用代码。
-- **HTTP `/v1`**。服务定义支持的契约，SDK 选定与之配套的版本。路由与请求、响应格式决定能否互通。
-- **制度 `version: 2`**。服务把实际用到的版号放入引用，工单按版号回读对应的历史原文。
-
-语义化版本把不兼容、兼容地增加功能、兼容的修复分别归到主、次、补丁版本。假如 SDK 下一次重命名 `document`，可以先加新方法并保留旧方法，再在下一主版本删旧方法。已装的 `1.x` 仍按它的文档工作。服务增加了新版 HTTP 路由时，也可先保留 `/v1` 让旧包继续发原来的请求。差旅制度更新到第 3 版则可以与这些改动完全独立，之前的引用仍带自己的 version。 [语义化版本规范](https://semver.org/lang/zh-CN/)
-
-### 类型需要运行时的数据作证
-
-`fetch()` 的响应先带回 HTTP 状态与头，接着用 `json()` 读正文并解析。上游的 JSON 和类型声明各走一条路。给 `await response.json()` 加 `as AskResult`，代理回传 HTML 照样会抛错，服务漏了 `citations` 也照样能通过编译。本课先把数据当作 `unknown`，用起始代码里的 `readAsk`、`readDocument` 检查，再返回公开类型。 [MDN Fetch 的响应处理](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch#checking_response_status)
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/starter/src/decode.ts" region="decode-ask"
-```
-
-判断失败时先看请求到了哪一步。收到非 2xx 时保留 HTTP 状态，正文没有服务码也能告诉工单是 502。收到 2xx 响应头后，正文截断或内容不符合约定，报告 `invalid_response`。连接断在收到响应头之前，报告 `network`。当调用方停止等待时，检查实际传给 Fetch 的 `signal`，统一报告 `cancelled`。这个取消覆盖等待响应头和读取正文，服务端可能已经开始处理问题。 [AbortController.abort](https://developer.mozilla.org/en-US/docs/Web/API/AbortController/abort)
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/starter/src/contracts.ts" region="error"
-```
-
-## 动手写
-
-在仓库根目录运行 `pnpm lesson start 6.12`，然后编辑 `workspace/6.12/src/index.ts`。起始代码已经准备好类型、解码器和文件顶部的导入。三步都只改这一个文件。每一步写完在仓库根目录运行 `pnpm lesson test 6.12`，检查当前满足的条数。
-
-### 第 1 步　发送真实请求，回读精确版本
-
-把 `request` 整段换成下面的实现。把身份放到头部，并明确请求 JSON。教学服务两个读取路由都直接回应，所以本课保留服务器给出的跳转状态，由调用方决定怎样处理。
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step1/src/index.ts" region="request"
-```
-
-接着替换 `checkedId`。4.20 接受由小写 ASCII 字母、数字或连字符组成的标识，1～64 个字符，首位限字母或数字。提前检查使 `..` 无法经过 URL 解析变成上一层路径。再替换 `createKnowledgeClient`，`ask` 把问题原样放进 JSON，`document` 用正的安全整数表示版号。解码响应时把发出请求的库和版本带进去。
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step1/src/index.ts" region="id"
-```
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step1/src/index.ts" region="client"
-```
-
-判题应满足 **4 条**。可以读指定版原文，能区分回答与拒答。此时遇到 404 会走正常解码，这正是下一步要修的地方。
-
-### 第 2 步　让调用方看懂失败
-
-把 `request` 换成下方整段。收到响应头以后才可检查 `ok`。正文解析失败时，2xx 要报 `invalid_response`，非 2xx 仍要保留状态。利用 `isRecord` 读取响应中的服务码，调用方依赖稳定的 `code` 和状态做判断，错误文案可以随用户语言调整。
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step2/src/index.ts" region="request"
-```
-
-判题应满足 **7 条**。访问不存在的版本得到 `http / 404 / not_found`，收到 502 的 HTML 也能保留 502，连接在响应前断开时得到 `network`。
-
-### 第 3 步　把取消连接到正文读取
-
-在 `request` 前加 `checkCancelled`，再更换 `request`。同一个调用者信号传进 Fetch，开始前先检查一次。等待响应头和读取正文都可能因取消而失败，所以这两个 `catch` 都先检查它。传入自定义原因，例如 `controller.abort('离开页面')` 时，用 `signal.aborted` 识别比猜异常名字更直接。
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step3/src/index.ts" region="cancelled"
-```
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step3/src/index.ts" region="request"
-```
-
-判题应满足 **9 条**。运行 `pnpm lesson demo 6.12 --mine`，看第 4 幕从服务器写了一部分正文到调用端得到 `cancelled`。
-
-### 在仓库外安装并调用
-
-有了 TypeScript 源文件，还需要让包的运行时入口和声明入口对得上。本课参考答案的 `solution/tsconfig.build.json` 生成 `dist/*.js` 和 `dist/*.d.ts`，编译时改写相对导入中的 `.ts` 扩展名。`package.json` 导出的根入口指向这两个产物，`files` 让 `npm pack` 收进需要的构建文件。安装者写包名即可调用。 [Node.js 的包入口](https://nodejs.org/api/packages.html#package-entry-points) · [TypeScript 的扩展名改写](https://www.typescriptlang.org/tsconfig/rewriteRelativeImportExtensions.html)
-
-```json file="../../../../lessons/stage-6/6-12-sdk-design/solution/package.json" lines="1-19"
-```
-
-在仓库根目录运行下面的命令。需要项目已有的 Node、npm 和依赖，以及本机 `python3`（3.12 或更新）。第一条命令打包参考答案。加 `--mine` 后，脚本用同样的包配置编译 `workspace/6.12/src/index.ts`，可以用来检验刚写好的 SDK。两种模式都在临时目录建独立项目、离线安装并检查类型，再用系统分配的回环端口启动 4.20 的参考服务和临时 SQLite。结束时关闭服务并清理临时目录。
-
-```bash
-node lessons/stage-6/6-12-sdk-design/examples/external.mjs
-node lessons/stage-6/6-12-sdk-design/examples/external.mjs --mine
-```
-
-外部项目通过包名导入。下面先提问并核对出处，再按精确版本读取历史资料，用差旅身份尝试打开财务库。
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/consumer.ts" region="ask"
-```
-
-```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/consumer.ts" region="old-version"
+cd lessons/stage-6/6-12-sdk-design
+node examples/raw-failures.ts
 ```
 
 ```text title="运行输出"
-外部项目：已安装本地压缩包，类型检查通过
-提问：住宿每晚最高报销 650 元。
-引用：travel/expense-policy v2，原文吻合
-历史原文：v1 含 500 元
-跨库回读：http / 404 / not_found
+连接被断开
+   TypeError：fetch failed（cause：UND_ERR_SOCKET）
+超过时限
+   TimeoutError：The operation was aborted due to timeout
+用户取消
+   AbortError：This operation was aborted
+网关返回 502 页面
+   SyntaxError：Unexpected token '<', "<h1>502 Ba"... is not valid JSON
+正文传到一半断开
+   TypeError：terminated（cause：UND_ERR_SOCKET）
+令牌不对（401）
+   返回 undefined
+令牌中间有换行
+   TypeError：Headers.append: "Bearer line1
+line2" is an invalid header value.
 ```
+
+七种情况，四种错误类型，都不能直接拿来用：
+
+- 网关挂了，报的却是 JSON 语法错误，看不到 502。
+- 令牌不对时**没有报错**，拿到一个 `undefined`，要到页面渲染时才崩。
+- 令牌格式不对时，错误信息里带着**令牌原文**，接着就会写进日志。
+
+每个接入方都要把这些坑重新踩一遍，而且踩得各不一样。SDK（软件开发工具包）就是把它们一次处理好，做成一个可以安装的包。对方只写两行：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/paging.ts" region="use"
+```
+
+写 SDK 和写业务代码最大的不同是：**用它的人你管不到**。内部函数改个参数，全仓库一起改就行；SDK 发出去以后，改一个字段名，别人的程序就编译不过。所以这节课的重点是设计：公开什么、失败时给什么、以后怎么改。
+
+## 原理
+
+### 先写调用方的代码
+
+设计接口时，不要从 HTTP 接口往外推，先写出你希望别人怎么用。工单系统要做三件事：提问、按引用打开原文、列出有哪些文档。对应三个方法：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/contracts.ts" region="client"
+```
+
+有几处取舍：
+
+**参数用对象，不用一个接一个地传。** `document('travel', 'expense-policy', 2)` 看着短，可是三个参数有两个是字符串，写反了编译器不会提醒。对象写着字段名，不会错，以后加字段也不影响已有的调用。规则是：超过两个参数，或者有两个同类型的，就用对象。`signal` 这类和业务无关的选项放在单独的第二个参数里。
+
+**引用可以直接拿去读原文。** 财务库也有一份 `expense-policy`，同一份制度还有好几个版本，只有编号找不到唯一的一份。4.20 返回的引用里没有知识库编号，SDK 知道问的是哪个库，就补上。这样 `Citation` 包含 `DocumentKey` 的全部字段，写 `client.document(citation)` 就能打开当时引用的那一版：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/contracts.ts" region="document-key"
+```
+
+**没有答案不是错误。** 知识库里没有依据，服务端返回 `refused`。这是业务上的正常结果，调用方几乎每次都要处理，所以放在返回值里，类型会提醒他。判断的标准：**调用方在正常情况下也要写代码处理的，放返回值；只有出了故障才会发生的，抛错误**。
+
+### 失败也是接口的一部分
+
+一次调用要走好几步，可能停在任何一步。停在不同的地方，调用方该做的事也不同：
+
+<Figure
+  name="stage-6/6-12-sdk-design/error-map"
+  alt="决策图，从上到下六步。检查参数不通过报 invalid_input，不重试；发出请求连不上报 network，读取可以重试；等待期间到时报 timeout、被取消报 cancelled，都不再重试；读到错误状态报 http，429、502、503、504 时读取可以重试；内容不符合约定报 invalid_response，不重试；全部通过后返回回答、拒答或原文。"
+  caption="图 1　停在哪一步，就给哪一种错误码"
+/>
+
+SDK 把它们统一成一个错误类 `SdkError`，用 `code` 区分六种：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/contracts.ts" region="error"
+```
+
+- 调用方按 `code` 判断，不按 `message` 判断。`message` 给人看，以后可以改写、可以翻译；`code` 是约定，改了就算不兼容。README 里要写明这一条，否则一定有人去匹配文字。
+- `cause` 保留最初的错误。「连不上知识库」有很多可能：端口没人监听、域名解析不了、证书过期。原因都在 `cause` 里，丢掉它，现场排查就只能靠猜。
+- `requestId` 是这次请求的编号。SDK 每次调用生成一个，放在请求头 `X-Request-Id` 里；服务端在响应头里给了自己的编号，就用它的。客户报障时给一个编号，对方就能从日志里找到那一次。
+- 拿到 `status` 时要先看状态码，再看正文。502 的正文是 HTML，解析不了很正常，状态码仍然是有用的信息。
+
+### 收的时候宽松，但不是什么都收
+
+服务端和 SDK 分开发布。客户装着一年前的 SDK，服务端已经更新了十几次。哪些变化旧 SDK 应该扛得住？
+
+比如服务端新增了一种拒答原因 `out_of_scope`（不归这个知识库管）。如果 SDK 只认识两种原因，遇到第三种就报 `invalid_response`，所有用旧版本的工单系统会同时把正常的拒答显示成故障，而服务端觉得自己只是「加了一个值」。
+
+所以 `reason` 设计成**开放的**，没见过的原样交出去：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/contracts.ts" region="ask-result"
+```
+
+`(string & {})` 是一个小技巧。直接写 `'no_evidence' | 'ambiguous' | string`，TypeScript 会把它合并成 `string`，编辑器就不再提示那两个已知的值。换成 `string & {}`，意思仍然是任意字符串，但不会合并，提示还在。
+
+宽松有界限。看缺了它，调用方会不会得到错误的结论：
+
+| 服务端的变化 | SDK 的处理 | 为什么 |
+| --- | --- | --- |
+| 多了一个字段 | 忽略 | 旧代码不知道它，也不受影响 |
+| 多了一种拒答原因 | 原样给出 | 仍然是拒答，调用方走默认的处理 |
+| 多了一种 `status` | `invalid_response` | 不知道有没有答案，不能猜 |
+| 回答没有引用 | `invalid_response` | 约定了有依据才回答，没有就不可信 |
+| 请求第 1 版，返回第 2 版 | `invalid_response` | 照收会拿新制度去核对旧工单 |
+
+TypeScript 的类型只在编译时有用，`await response.json() as AskResult` 不会检查任何东西。响应到了要先当成 `unknown`，逐个字段看过，再变成公开的类型。检查不通过时写清是哪个字段：`citations[0].version 应该是不小于 1 的整数`，服务方看到这一句就能改。
+
+发出去的则要严格：编号和版本在本地检查好再发，不合法的一律不发。编号里如果有 `..`，拼进路径以后会跑到别的接口。
+
+### 时限和取消，合成一个信号
+
+Node 的 `fetch` 默认要等 5 分钟没有响应头才放弃，正文也是 5 分钟没有新数据才放弃，对调用方来说太久了。SDK 必须自己有时限，而且这个时限管的是**整次调用**：包括重试，也包括两次重试之间的等待。调用方写 `timeoutMs: 5000`，要的就是 5 秒之内有结果，不关心里面试了几次。
+
+<Figure
+  name="stage-6/6-12-sdk-design/time-budget"
+  alt="时间轴图，时限 5 秒。上面一行：第 1 次请求得到 503，等待约 0.2 秒，第 2 次得到 429 并要求等 2 秒，等完第 3 次成功，全程不到 3 秒。下面一行：第 1 次请求得到 429，要求等 60 秒，超过了剩下的时间，立刻报错。"
+  caption="图 2　重试和等待都从同一个时限里扣，等不起就马上报错"
+/>
+
+调用方还可能传来自己的 `signal`，用户离开页面时取消。两个来源用 `AbortSignal.any` 合成一个，交给 `fetch` 和重试前的等待。停下以后要分清是谁停的：`AbortSignal.timeout` 到时间时，`signal.reason` 是名为 `TimeoutError` 的错误；其他情况都是调用方取消的。
+
+分清楚很重要。用户自己点了停止，界面什么都不用显示；超时则要提示稍后再试，监控也要记一笔。
+
+取消只是不等了。服务端可能已经开始处理，会不会停下来，由它自己决定。
+
+### 哪些可以自动重试
+
+[2.13](/stage-2/2-13-job-queue-idempotency/) 讲过退避重试。SDK 里要先想清楚的是：重复做一次，有没有后果？
+
+读原文没有后果，读十次也一样。提问就不同了：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/lost-reply.ts" region="ask"
+```
+
+```bash
+node examples/lost-reply.ts
+```
+
+```text title="运行输出"
+调用方看到的：连接断开，不知道对方处理了没有
+重试后得到： {"answer":"650 元"}
+服务端一共算了几次： 2
+```
+
+第一次服务端已经算完了，只是响应丢在路上。客户端分不清「没收到」和「没处理」，重试就多花一次模型的钱，日志里也多一条提问。所以：
+
+- `GET` 遇到连不上、429、502、503、504 自动重试。404、401 这类再试也一样，不重试。
+- `ask` 是 `POST`，一律不自动重试，把 `code`、`status` 和 `retryAfterMs` 交给调用方，由他决定要不要再问一次。想放心地自动重试，得服务端支持幂等键，2.13 和 [2.19](/stage-2/2-19-agent-core-node/) 讲过。4.20 没有。
+
+等多久也有讲究：
+
+- 服务端给了 `Retry-After` 就照它的来。可能是整数秒，也可能是 `Wed, 21 Oct 2015 07:28:00 GMT` 这样的时刻。写成别的样子（负数、小数、两个值连在一起）就当成没给。直接交给 `Date.parse` 去认，`-5` 会变成 2001 年的一天，算下来是等 0 秒，马上又压过去一次。
+- 没给就按 0.25 秒、0.5 秒、1 秒增加，再加上随机的成分。服务恢复的那一刻，几百个客户端如果同时回来，会再把它压垮一次，随机能把它们错开。
+- 需要等的时间超过剩下的时限，就马上报错，见图 2 的下半部分。让用户白等 5 秒再告诉他失败，不如现在就说。
+
+### 翻页交给 for await
+
+目录接口一次只给一页，附带一个 `next_cursor`，拿它去取下一页。把游标直接交给调用方，每个人都要写一遍循环，漏掉最后一页是最常见的错误。
+
+更好的做法是返回异步迭代器：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/paging.ts" region="paging"
+```
+
+```bash
+node examples/paging.ts
+```
+
+```text title="运行输出"
+提问的结果： answered
+   1. 差旅与报销
+   2. 机票标准
+   3. 火车标准
+   4. 市内交通
+一共请求了几页： 2
+```
+
+目录里有 7 份文档，每页 3 份，这里只请求了 2 页。它是**用到才取**的：第一页看完，循环还要下一条，才会请求第二页；`break` 之后不再请求。如果返回 `Promise<Document[]>`，就得先取完几百页，才能给出第一条。用 `async function*` 写，里面就是一个普通的循环。
+
+### 流式回答怎样公开
+
+模型一个字一个字地回答，SDK 该给调用方什么？[1.4](/stage-1/1-4-sse-parser/) 讲过怎样解析，[1.11](/stage-1/1-11-stream-resume/) 讲过断线续传，这里只看接口的样子。练习里没有这个方法，4.20 也还没有流式接口，示例自己起了一个服务：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/stream.ts" region="interface"
+```
+
+- 不用回调（`onText`、`onDone`、`onError`）。`AsyncIterable` 用 `for await` 读，错误用 `try` 接，和普通代码一样。
+- 每一项是可辨别联合。`done` 带着完整结果，只想要最后结果的调用方不用自己拼文字。
+- 流正常结束，最后一项**一定**是 `done`。没有 `done` 就结束了，说明中途断开，要抛错。不能让调用方把半截回答当成完整的。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/stream.ts" region="generator"
+```
+
+```bash
+node examples/stream.ts
+```
+
+```text title="运行输出"
+① 正常读完
+   住宿
+   每晚
+   最高
+   650 元
+   done：answered
+② 拿到第一段就 break
+   text
+   （服务端：对方断开了，停止生成）
+③ 传到一半断开
+   text
+   network：回答没有传完就断开了
+```
+
+第 ② 段里，调用方只写了 `break`，没有调用任何取消的方法，连接就断开了。`for await` 提前离开时会通知生成器收尾，生成器里的 `for await` 再通知响应正文，一层层传下去。为了突出接口，示例省略了状态码的检查和内容的校验，正式的代码都要有。
+
+### 令牌：能换，不能漏
+
+客户的令牌多半一小时就过期。如果只在创建时传一个字符串，过期之后只能重新创建客户端。所以 `token` 也接受函数，每次发请求前调用，缓存、换新和它自己的时限都由函数负责，不受 `timeoutMs` 和 `signal` 限制。它抛出的错误原样交给调用方，不包成 `SdkError`，也不通知 `onRequest`，因为那是调用方自己的代码，不是知识库出了问题：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/contracts.ts" region="options"
+```
+
+令牌会从意想不到的地方漏出去。前面那个「令牌中间有换行」就是：从文件或环境变量里读令牌时多带了一个换行，`Headers` 拒绝它，同时把整个值写进错误信息。SDK 在交给 `Headers` 之前先检查，不合格就用自己的说明报错，不带原文。
+
+`onRequest` 是留给调用方记日志的。里面有方法、路径、次数、用时和错误，没有请求头，也没有问题和回答的正文。给日志用的东西，默认就要假设会被很多人看到。
+
+这个 SDK 只给服务端用。浏览器里的代码谁都能看到，令牌放进去就等于公开。页面要用知识库，走 [5.18](/stage-5/5-18-workbench-web/) 那样的同源代理。
+
+### 版本：先加新的，再标旧的，最后才删
+
+[5.2](/stage-5/5-2-monorepo-boundaries/) 讲过语义化版本：不兼容升主版本，加功能升次版本，修问题升补丁版本。难的是判断**算不算不兼容**。最可靠的办法是留一份老用户的代码，每次发版前都拿新的类型检查它一遍。
+
+示例里有一个小 SDK 的四个版本，和一份按 1.0 写的使用方代码：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/evolution/app-1.0.ts" region="app"
+```
+
+```bash
+node examples/evolution/check.ts
+```
+
+```text title="运行输出"
+1.0：通过
+1.1：通过
+1.2-breaking：不通过
+   第 5 行 TS2345: Argument of type '{ origin: string; }' is not assignable to parameter of type '{ origin: string; tenant: string; }'.
+   第 14 行 TS2322: Type '{ status: "partial"; answer: string; }' is not assignable to type 'never'.
+2.0：不通过
+   第 20 行 TS2339: Property 'read' does not exist on type 'Client'.
+```
+
+**1.1 是兼容的。** 1.0 的 `read(kbId, docId, version)` 参数容易写反，1.1 加了新的 `document()`，旧方法留着，只加上 `@deprecated`。编辑器会给旧方法画上删除线，并显示该换成什么，代码照样能编译、能运行：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/evolution/sdk-1.1.d.ts" lines="1-11"
+```
+
+**1.2-breaking 看上去也只是加东西，却不兼容。** 有两处：
+
+- `createClient` 多了一个**必填**的 `tenant`，已有的调用都少一个参数。要加只能加可选的。
+- 返回值多了一种 `status: 'partial'`。使用方用 `never` 检查有没有漏掉的情况，这时就编译不过；没做检查的更糟，运行时走进没人写过的分支。
+
+规律是：**参数可以放宽，不能收紧；返回值可以多给字段，不能多出一种情况**，除非一开始就声明过它是开放的，像 `RefusalReason` 那样。
+
+**2.0 才删除 `read()`。** 发 2.0 之前，1.x 至少留一段时间。变更记录里要写迁移说明，把旧写法和新写法放在一起，对方照着替换就行：
+
+```md file="../../../../lessons/stage-6/6-12-sdk-design/examples/evolution/CHANGELOG-2.0.md"
+```
+
+还要分清三个互不相干的版本号：
+
+| 版本 | 谁来定 | 什么时候变 |
+| --- | --- | --- |
+| SDK `1.0.0` | SDK 的维护者 | 公开的方法、类型变了 |
+| HTTP `/v1` | 知识库服务 | 路径、请求和响应的格式变了 |
+| 制度第 2 版 | 写制度的人 | 制度内容改了 |
+
+制度出了第 3 版，SDK 不用发版；SDK 升到 2.0，旧工单里引用的仍然是制度第 2 版。
+
+### 类型声明和 README 都会过期
+
+包里的 `.d.ts` 是使用频率最高的文档：对方敲下 `client.`，看到的就是它。所以公开的类型都要写注释，尤其是类型说不清的：单位是毫秒、默认值是多少、会不会重试、什么时候返回 `refused`。
+
+README 回答三个问题：怎么装、最小的完整例子、出错了怎么办。例子最容易过期，改了参数忘了改文档，对方照着抄就编译不过。办法是**把 README 里的代码当成测试**，发版前拿出来做一次类型检查。这节课的判题就会这样做。
+
+### 怎样交给客户
+
+发布到 npm 的流程、`exports` 和 `files`，[2.3](/stage-2/2-3-modules-publishing/) 都讲过。给企业客户交付时，通常不会发到公开的 npm：
+
+- **私有源**：公司内部的 npm 仓库，在 `.npmrc` 里把 `@mll` 这个范围指过去。客户能用平常的方式安装和升级。
+- **离线包**：客户的内网连不到你的源，就用 `npm pack` 打出 `.tgz` 文件交给他，`npm install ./mll-workbench-sdk-1.0.0.tgz` 就能装。变更记录跟着包一起走，对方没有别的地方可以查。
+
+`package.json` 里写着 `"private": true`，有了它 `npm publish` 会直接拒绝，防止手滑发到公开的源上。`npm pack` 不受影响。
+
+### 手写，还是从 OpenAPI 生成
+
+服务端如果有 OpenAPI 描述（FastAPI 会自动给出），有工具能直接生成客户端。两种方式各有合适的地方：
+
+| | 生成 | 手写 |
+| --- | --- | --- |
+| 接口多、经常变 | 重新生成就跟上了 | 每次都要改 |
+| 方法的样子 | 和 HTTP 接口一一对应 | 可以按用法来设计 |
+| 翻页、重试、拒答 | 看工具支持多少 | 想怎么做就怎么做 |
+| 开放的枚举 | 多半按描述写死 | 自己定 |
+
+常见的做法是合起来用：底层的请求和类型由工具生成，外面手写薄薄一层，给出好用的方法和统一的错误。这节课只有三个接口，直接手写。
+
+## 动手写
+
+一共四步：
+
+| 步骤 | 写什么 | 做完后满足 |
+| --- | --- | ---: |
+| 1 契约和解码 | `src/contracts.ts`、`src/decode.ts` | 2 条 |
+| 2 发一次请求 | `src/transport.ts`、`src/index.ts` | 9 条 |
+| 3 重试和翻页 | 同上 | 11 条 |
+| 4 做成别人能装的包 | `package.json`、`README.md`、`CHANGELOG.md` | 13 条 |
+
+<Command step={1} title="开始练习" command="pnpm lesson start 6.12" />
+
+<Command step={2} title="看参考答案的效果" command="pnpm lesson demo 6.12" />
+
+```text title="运行输出（节选）"
+② 服务端新增了一种拒答原因
+   · POST /v1/knowledge-bases/travel/ask 第 1 次：成功
+   得到 {"status":"refused","reason":"out_of_scope"}
+④ 读原文，连着两次失败
+   · GET /v1/knowledge-bases/travel/documents/expense-policy/1 第 1 次：http 503
+   · GET /v1/knowledge-bases/travel/documents/expense-policy/1 第 2 次：network
+   · GET /v1/knowledge-bases/travel/documents/expense-policy/1 第 3 次：成功
+   得到 {"kbId":"travel","docId":"expense-policy","version":1,"title":"差旅与报销","markdown":"## 住宿标准\n\n住宿每晚最高报销 500 元。"}
+⑤ 提问失败，不自动重试
+   · POST /v1/knowledge-bases/travel/ask 第 1 次：http 503
+   抛出 {"code":"http","status":503,"serverCode":"unavailable","message":"知识库返回 HTTP 503"}
+```
+
+带「·」的行是 `onRequest` 打印的，每次 HTTP 请求一行。
+
+### 第 1 步：契约和解码
+
+打开 `src/contracts.ts`。公开的类型大多写好了，要改两处。一处是 `RefusalReason`，现在只有两种，改成前面讲过的开放写法，注释也一起写上，它会出现在对方的编辑器里。
+
+另一处是文件末尾的 `SdkError`。现在它收下参数就丢掉了，换成前面「失败也是接口的一部分」里的完整写法。`super` 的第二个参数传 `{ cause }`，这是 `Error` 自带的用法，打印错误时会一起显示。
+
+再打开 `src/decode.ts`。这些小工具已经写好，检查不通过时抛出普通的 `Error`，说明里带着字段名：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/decode.ts" region="helpers"
+```
+
+这一层只管「内容对不对」，不知道请求编号，所以不抛 `SdkError`，由下一步的请求层统一包装。用它们写出引用的检查，文件开头从 `./contracts.ts` 导入的类型里要加上 `Citation`：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/decode.ts" region="citation"
+```
+
+`kbId` 是调用方提问时给的，服务端不返回，在这里补上。`end` 的下限写成 `start + 1`，顺便保证了引文不是空的。
+
+再把 `readAsk` 换成：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/decode.ts" region="ask"
+```
+
+<Command step={3} title="判题" command="pnpm lesson test 6.12" />
+
+这时满足 2 条。判题的最后两条要真的构建、打包和安装，所以整个过程要几秒到十几秒。
+
+### 第 2 步：发一次请求
+
+打开 `src/transport.ts`。它对上面提供一个函数 `Send`：告诉它方法、路径、正文和怎样解码，剩下的都由它处理。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="call"
+```
+
+`parseJson` 和 `readRetryAfter` 已经写好。先补上文件开头的导入：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step2/src/transport.ts" lines="1-4"
+```
+
+然后在 `createTransport` 上面加四个函数。一个分清超时和取消，一个取令牌，还有两个检查传进来的地址和时限：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="stopped"
+```
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="token"
+```
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="input-checks"
+```
+
+- 地址只用 `URL.canParse` 检查是不够的，它只管能不能解析。漏写 `http://` 很常见，`localhost:4120` 却能解析成功：冒号前面被当成了协议，得到 `localhost:`。`ftp://` 开头的也能解析。所以解析之后还要看 `protocol`，只收 `http:` 和 `https:`。不拦下来，调用方看到的就是 `network`，会去查网络。
+- 带账号密码的地址（`http://用户:密码@主机`）也不收，身份只走 `token`。
+- 地址不合法时，说明里不写它的原文，也不要把 `new URL` 抛出的错误放进 `cause`：原文里可能有密码，那个错误也带着原文。
+- 时限传了 `-1`、`NaN` 或 `Infinity`，`AbortSignal.timeout` 会抛出原生的 `RangeError`，调用方按 `SdkError` 接就漏掉了。2³² 和更大的数也一样。从 2³¹ 到 2³² - 1 更隐蔽：不抛错，时限变成 1 毫秒，只在标准错误里打印一行 `TimeoutOverflowWarning`。
+
+接下来都写在 `createTransport` 里面。开头换成下面这样，地址不合法时在创建客户端的那一刻就报错，不用等到第一次请求：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step2/src/transport.ts" lines="85-87"
+```
+
+发送：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="send-once"
+```
+
+- 用 `response.text()`，不用 `response.json()`。读正文时出错一定是网络的问题，解析出错一定是内容的问题，两件事分开就不会混淆。
+- 出错先看 `signal.aborted`。取消和超时也会让 `fetch` 抛错，要排在网络错误前面判断。
+- `redirect: 'manual'` 不跟着跳转走。接口不该跳转，跟过去得到的就是别处的内容。换了源，`fetch` 会去掉 `Authorization`，但是 307 会把提问的正文原样再发给新地址，等于把员工的问题交了出去；302 则把 `POST` 改成没有正文的 `GET`。不跟着走，3xx 就当成 `http` 错误交给调用方。
+- `User-Agent` 带着 SDK 的版本。服务方看日志就知道还有多少人在用旧版本，什么时候能停掉旧接口。
+
+读响应。先看状态码，再解码；`decode` 抛出的普通错误在这里包成 `SdkError`：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="read-response"
+```
+
+`onRequest` 在每次请求结束时通知，不管成功还是失败。调用它的地方包了一层 `try`：那是调用方写日志的代码，它自己出错，不该让已经拿到的回答变成失败。
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="attempt"
+```
+
+最后换掉原来的 `return`。这一步先不重试，每次调用只发一次：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step2/src/transport.ts" region="send"
+```
+
+再打开 `src/index.ts`，写公开的方法。开头的导入换成：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/examples/steps/step2/src/index.ts" lines="2-4"
+```
+
+下面的 `export` 不用动，它就是公开接口的清单，没列出来的都算内部实现，可以随时改。在 `createKnowledgeClient` 上面加上参数检查：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/index.ts" region="checks"
+```
+
+`createKnowledgeClient` 里去掉 `void send`，加上拼路径的函数，再把 `ask` 和 `document` 换掉：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/index.ts" lines="42-43"
+```
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/index.ts" region="ask"
+```
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/index.ts" region="document"
+```
+
+两个方法都是 `async`，参数检查抛出的错误也会变成被拒绝的 Promise。调用方只用一种方式接错误，不会有的同步抛、有的异步抛。
+
+再判一次题，满足 9 条。「提问不自动重试」这时已经满足，因为还没有任何重试，下一步要小心别弄丢它。
+
+### 第 3 步：重试和翻页
+
+回到 `src/transport.ts`。导入等待用的函数。`node:timers/promises` 里的 `setTimeout` 返回 Promise，还能接 `signal`，取消时立刻停下：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" lines="2-2"
+```
+
+在 `createTransport` 上面加上「值不值得再试、等多久」的判断：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="retry-delay"
+```
+
+`createTransport` 开头解构时，把 `maxRetries = DEFAULT_MAX_RETRIES` 加回来。再把第 2 步末尾的 `return` 换成循环：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/transport.ts" region="send"
+```
+
+`requestId` 和 `signal` 都在循环外面建：几次尝试共用一个编号，日志里能看出是同一次调用；也共用一个时限。
+
+翻页写在 `src/index.ts`，`readPage` 已经写好，导入时加上它：
+
+```ts file="../../../../lessons/stage-6/6-12-sdk-design/solution/src/index.ts" region="documents"
+```
+
+`yield*` 把一页里的条目逐条交出去。调用方要下一条时，代码才从这里接着往下走，所以 `break` 之后不会有新的请求。时限按每一页计算：调用方处理一条可能花很久，不该算在里面。
+
+<Command step={4} title="看自己代码的效果" command="pnpm lesson demo 6.12 --mine" />
+
+再判一次题，满足 11 条。
+
+### 第 4 步：做成别人能装的包
+
+源码写好了，别人还用不了。`package.json` 里加上三项：
+
+```json file="../../../../lessons/stage-6/6-12-sdk-design/solution/package.json" lines="7-19"
+```
+
+- `exports` 只列出一个入口，`types` 放在前面。对方写 `@mll/workbench-sdk/dist/decode.js` 会报错，内部文件就真的是内部的。
+- `files` 是白名单，只有列出的才进包，变更记录要写上。不写它，目录里的源码、测试，甚至装着令牌的 `.env` 都会打进去。`package.json`、`README.md` 和 `LICENSE` 不用列，npm 总会带上。
+- `engines` 写明需要的 Node 版本。
+
+构建配置 `tsconfig.build.json` 已经写好，运行 `npm run build` 会把 `src` 编译到 `dist`，生成 `.js` 和 `.d.ts`。不要打开 `sourceMap`，包里不能有 `.map` 文件：源码映射指向 `src` 里的文件，包里没有它们，对方用不上；再设了 `inlineSources`，整份源码连同注释都会写进 `.map`，跟着包一起交出去。在练习目录 `workspace/6.12` 里看看包里会有什么：
+
+```bash
+npm run build
+npm pack --dry-run
+```
+
+然后写 `README.md`。开头要有一段能直接复制运行的例子：
+
+```md file="../../../../lessons/stage-6/6-12-sdk-design/solution/README.md" lines="1-33"
+```
+
+再加上方法表和错误表，三个方法各做什么、会不会重试、对服务端有什么要求，六种 `code` 各是什么意思、该怎么办，还有哪些错误不会包成 `SdkError`。`CHANGELOG.md` 写上 1.0.0 有什么：
+
+```md file="../../../../lessons/stage-6/6-12-sdk-design/solution/CHANGELOG.md"
+```
+
+再判一次题，13 条全部满足。判题把你的包复制到临时目录，放进一个假的 `.env` 和测试文件，再构建、打包、装进一个空项目，用包名导入，检查类型并运行。README 里的第一段 `ts` 代码也会检查一遍。
+
+最后连一次真的。下面的示例用同样的办法安装，再去连 4.20 的 Python 服务，需要 `python3`（3.12 或更新）。加 `--mine` 用你自己写的：
+
+```bash
+node lessons/stage-6/6-12-sdk-design/examples/external.ts
+```
+
+```text title="运行输出"
+包里有 13 个文件：CHANGELOG.md、README.md、dist/contracts.d.ts、dist/contracts.js、dist/decode.d.ts、dist/decode.js、dist/index.d.ts、dist/index.js、dist/transport.d.ts、dist/transport.js、dist/version.d.ts、dist/version.js、package.json
+使用方的类型检查：通过
+提问：住宿每晚最高报销 650 元。
+引用：travel/expense-policy 第 2 版，原文吻合
+读财务库的同名文档：http / 404 / not_found
+列出文档：http / 404 / not_found
+```
+
+最后一行是 404：`documents()` 用的目录接口是教学服务加的，4.20 还没有。SDK 比服务端先有某个功能时，对方看到的就是这样，所以 README 要写明每个方法对服务端的要求：服务端有版本号就写从哪一版起，没有就像这份 README 一样，写明需要哪个接口、缺了会得到什么错误。
 
 ## 常见错误
 
-### 能提问，旧工单却打开了新制度
+<Callout type="warning" title="服务端加了一种拒答原因，调用方全都报故障">
+  解码时只认识已知的几种原因，遇到别的就当成格式不对。以后会增加的取值要设计成开放的：类型写成 `'已知的' | (string & {})`，没见过的原样给出，README 里提醒调用方准备默认的处理。
+</Callout>
 
-回读时从全局选了当前版，或在路径里写死了版号。把引用里的库、文档 ID、版号一起传给 `document`。判题会分别请求第 1、2 版并核对正文，还会检查 SDK 能否拒绝服务返回的错误版本。
+<Callout type="warning" title="网关回了 502，应用里只看到「Unexpected token」">
+  先调用了 `response.json()`，HTML 解析不了，状态码跟着丢了。先用 `text()` 读完正文，再看状态码，最后才解析。非 2xx 时正文不是 JSON 也没关系，`status` 照样要给出去。
+</Callout>
 
-### 业务拒答被显示成故障
+<Callout type="warning" title="日志里出现了令牌">
+  令牌里有换行，`Headers` 抛出的错误带着原文，又被当成 `cause` 或 `message` 记了下来。交给 `Headers` 之前先检查令牌的格式，用自己的说明报错。给日志用的事件里也不要放请求头。
+</Callout>
 
-把所有非 `answered` 的状态都抛成异常。HTTP 200 的 `refused` 也符合契约，保留 `no_evidence` 或 `ambiguous` 让调用方选择人工处理方式。
+<Callout type="warning" title="用户点了停止，界面却提示「服务超时」">
+  信号停下以后没有看原因。`AbortSignal.timeout` 到时间时，`signal.reason.name` 是 `TimeoutError`，其他都是调用方取消的。反过来也常见：调用方传的就是 `AbortSignal.timeout(5000)`，却收到 `cancelled`。
+</Callout>
 
-### 代理明明回 502，应用里却只看到 JSON 解析失败
+<Callout type="warning" title="一次提问扣了两次钱">
+  所有请求共用了同一套重试。响应丢失时，服务端可能已经处理完，再发一次 `POST` 就又执行一遍。只有重复执行没有后果的读取才能自动重试；提问失败时把错误交给调用方。
+</Callout>
 
-先调用 `json()` 并直接抛它的异常，导致状态码丢失。服务正文无法解码时仍检查 `response.ok`，把 502 作为 HTTP 失败交给调用方。
-
-### JSON 能解析，页面访问引用时还是崩了
-
-把响应直接断言成 `AskResult`。判题会发送一个缺少有效引用的 `answered`，再用错版原文测试另一条路。先检查运行时结构，必要字段都到齐才解码成功。
-
-### 点了停止，服务器连接还在等待正文
-
-只在 SDK 开始时查看了 `signal.aborted`，或只在界面清除了加载状态。把 `signal` 传给 Fetch，正文读取被打断后仍将结果归到 `cancelled`。
+<Callout type="warning" title="仓库里好好的，别人装上就找不到模块">
+  `exports` 指向了没有打进包里的文件，比如 `src/index.ts`。仓库里用相对路径导入，走不到 `exports`，所以发现不了。发版前要打出真正的压缩包，在仓库外面装一次，用包名导入，类型检查和运行都试一遍。
+</Callout>
 
 ## 自测题
 
-<Quiz
-  type="single"
-  question="同事六个月前的工单引用 travel/expense-policy 第 1 版。当前差旅制度已到第 2 版，财务库也有同名文档。应怎样回读？"
-  options={[
-    '传原工单的库、文档 ID 和第 1 版',
-    '传文档 ID，由服务选当前能访问的最新版本',
-    '重新提问，再把新答案的引用替换到原工单',
-    '先读财务库同名文档，读不到再试差旅库',
-  ]}
-  answer={1}
-  explanation="原文由库、文档和版本共同定位。重新提问按当前制度作答，会改变历史工单所引用的证据。"
-/>
+<Note>七道题，单选题点选后立即显示对错，多选题选好后提交。做错可以看解释后重做。</Note>
 
 <Quiz
   type="single"
-  question="代理回 HTTP 502，正文是一段 HTML。JSON 解码抛错后，SDK 该交出什么？"
-  options={[
-    'invalid_response，让调用方检查字段映射',
-    'http，status 为 502',
-    'network，按尚未收到响应处理',
-    'refused，reason 为 no_evidence',
-  ]}
-  answer={2}
-  explanation="响应头已经带回明确的失败状态。HTML 只意味着没有 JSON 服务码，调用方仍可根据 502 排查上游。"
-/>
-
-<Quiz
-  type="single"
-  question="外部项目通过类型检查，服务实际回传 200 和 {status: 'answered', answer: '650 元'}。SDK 应怎样处理？"
-  options={[
-    '用空数组补齐 citations，然后交给页面正常渲染',
-    '根据 answer 文案推断制度版本后补一条引用',
-    '报告 invalid_response',
-    '改成业务拒答并写成 reason: ambiguous',
-  ]}
+  question="知识库里没有依据，服务端返回 HTTP 200 和 `refused`。SDK 应该怎样交给调用方？"
+  options={['抛出 SdkError，code 是 invalid_response', '返回 undefined', '作为正常的返回值，用 status 区分', '抛出单独的 RefusedError']}
   answer={3}
-  explanation="回答必须附有有效引用。TypeScript 检查的是程序声明，远端数据仍需运行时检查。空数组会让调用方误以为这条有依据的回答已经验证成功。"
+  explanation="没有答案是正常的业务结果，调用方每次都要考虑，放在返回值里类型会提醒他处理。错误留给连不上、超时这类故障。"
 />
 
 <Quiz
   type="single"
-  question="服务先发了 HTTP 200 和一部分正文，用户此时关闭工单面板。SDK 已在 fetch 上绑定该面板的 signal。此时调用 abort() 后应该怎样处理？"
-  options={[
-    '把已收到的半份 JSON 直接返回',
-    '忽略信号，等正文读完再结束等待',
-    '把 abort 的自定义文本当作 HTTP 服务码',
-    '中止读取并返回 cancelled 错误',
-  ]}
-  answer={4}
-  explanation="取消作用于请求和正文读取，调用方可用 cancelled 收尾。已开始的服务器工作是否停止，要由服务端自己的生命周期协议决定。"
-/>
-
-<Quiz
-  type="single"
-  question="旧 SDK 的包版本为 1.0.0，走 HTTP /v1。业务上传了第 3 版住宿制度。工单引用仍带 version: 2。要做什么？"
-  options={[
-    '继续用原 SDK 回读第 2 版',
-    '把 npm 包升为 3.0.0 再读第 2 版',
-    '把回读 HTTP 路由改成 /v3 才能访问旧版',
-    '省略 version 让服务自动查当时使用的内容',
-  ]}
+  question="`ask()` 发出后连接断开，没有收到响应。SDK 应该怎么做？"
+  options={['抛出 network 错误，由调用方决定要不要再问', '等 1 秒自动重试一次', '换一个新的请求编号再试', '返回 refused，原因写 no_evidence']}
   answer={1}
-  explanation="包版本标记调用面的兼容性，HTTP 版本决定线路契约。制度版号是引用数据，原来使用第 2 版的工单仍按第 2 版回读。"
+  explanation="服务端可能已经处理完，只是响应丢了。自动重试可能多花一次钱。换请求编号没有用，服务端不会拿它去重；把故障说成没有依据，调用方就被误导了。"
 />
 
 <Quiz
   type="multi"
-  question="团队准备公开一个新的 SDK 包主版本。哪些检查能提前发现外部调用者装包后才会遇到的问题？"
-  options={[
-    '在仓库外安装实际压缩包，用包名导入',
-    '只在仓库里用相对路径从 src 目录导入',
-    '对外部项目运行类型检查，再运行一次真实请求',
-    '在工作台 UI 看见成功，就标记 SDK 的声明入口已通过',
-  ]}
-  answer={[1, 3]}
-  explanation="隔离安装加包名导入会实际走 exports。外部类型检查覆盖声明入口，真实请求覆盖 JavaScript 入口和服务互通。源码相对导入可以绕开两条包入口。"
+  question="SDK 当前是 1.3.0。下面哪些改动必须升到 2.0.0？"
+  options={['给 `ask` 的选项加一个可选的 `language`', '`createKnowledgeClient` 多了一个必填的 `tenant`', '`AskResult` 多了一种 `status: "partial"`', '给 `document()` 标上 @deprecated，仍然能用']}
+  answer={[2, 3]}
+  explanation="必填参数让已有的调用编译不过。返回值多出一种情况，调用方没有写过对应的处理。加可选项、标记弃用都不影响已有的代码，升次版本就行。"
+/>
+
+<Quiz
+  type="single"
+  question="调用时传了 `timeoutMs: 3000`。第 1 次请求用了 0.5 秒，得到 429，`Retry-After: 10`。接下来应该怎样？"
+  options={['等 10 秒再试，服务端的要求优先', '马上抛出 http 错误，带上 status 和 retryAfterMs', '等到 3 秒时抛出 timeout', '不管 Retry-After，等 0.25 秒再试']}
+  answer={2}
+  explanation="剩下 2.5 秒，不够等 10 秒，继续等没有意义。现在就报错，并且告诉调用方要隔多久。提前重试只会再得到一次 429。"
+/>
+
+<Quiz
+  type="single"
+  question="`for await (const doc of client.documents('travel'))` 一共有 7 份文档，每页 3 份。拿到第 3 份时 `break`，一共请求了几页？"
+  options={['1 页', '2 页', '3 页', '4 页']}
+  answer={1}
+  explanation="前 3 份都在第 1 页。循环要第 4 份时才会请求第 2 页，而这时已经 break 了。"
+/>
+
+<Quiz
+  type="single"
+  question="服务端返回 200，内容是 `{ status: 'answered', answer: '650 元' }`，没有 citations。SDK 应该怎样处理？"
+  options={['补一个空数组，照常返回', '照原样返回，类型检查已经通过了', '返回 refused', '抛出 invalid_response，说明里写出 citations']}
+  answer={4}
+  explanation="约定了回答必须有引用，没有就不可信。补空数组会让调用方以为核对过了。类型只在编译时起作用，管不到服务端实际返回什么。"
+/>
+
+<Quiz
+  type="single"
+  question="想确认打出来的包别人能用，下面哪种检查最有说服力？"
+  options={['单元测试全部通过', '在仓库里用相对路径导入 src/index.ts 并运行', '用 npm pack 打包，装进仓库外的空项目，按包名导入，检查类型并运行', '看一遍 package.json 的 exports 写得对不对']}
+  answer={3}
+  explanation="只有按包名导入才会经过 exports、files 和类型声明。仓库里的相对路径把这几处全部绕过去了。"
 />
 
 ## 练习
 
-在 `workspace/6.12/src/index.ts` 实现两个方法和共用的 HTTP 请求逻辑。判题用本机临时 HTTP 服务，检查以下 9 条：
+在 `workspace/6.12` 里完成 SDK。判题检查 13 条：
 
-- 提问发送带身份的 POST 和 question，并给引用补上知识库
-- 回读以库、文档和指定版本发 GET，并返回同版原文
-- 非法路径标识或文档版本在发请求前报 invalid_input
-- HTTP 200 的业务拒答保留 refused 和原因
-- 非 2xx 保留 HTTP 状态，有服务错误码时一并返回
-- 成功响应的截断正文、破损 JSON、错误问答结构或错版原文报 invalid_response
-- 未收到响应头时连接中断报 network
-- 调用前已取消时不发 HTTP 请求，并报 cancelled
-- 等待响应头或读取正文时取消会中断请求，并报 cancelled
+| 步骤 | 做完后满足 | 这一步新增的要求 |
+| --- | ---: | --- |
+| 1 契约和解码 | 2 条 | 完整的出处、开放的拒答原因 |
+| 2 发一次请求 | 9 条 | 请求格式、参数检查、各种失败、令牌 |
+| 3 重试和翻页 | 11 条 | 读取的重试、文档目录 |
+| 4 做成别人能装的包 | 13 条 | 包的内容、装上以后能用 |
 
-<Command step={1} title="开始练习" command="pnpm lesson start 6.12" />
+逐条是：
 
-<Command step={2} title="判题" command="pnpm lesson test 6.12" />
+- 回答带着完整的出处：补上知识库编号，缺引用或位置不对时抛错并指出是哪个字段
+- 服务端加了新的拒答原因或多余的字段时，仍然返回 refused，原因原样给出
+- 提问和回读各发一次带身份的请求，方法、路径和正文符合约定
+- 编号、版本或地址不合法时报 invalid_input，不发请求
+- 服务端回错误状态时报 http，带上状态码、服务端错误码和请求编号
+- 连不上或中途断开报 network 并带上原因，内容不符合约定报 invalid_response
+- 超时报 timeout，取消报 cancelled，等响应头和读正文两个阶段都算
+- 每次请求前重新取令牌，令牌不出现在错误和 onRequest 里
+- 读取遇到 429、503 和断线会重试，按 Retry-After 等；等不起就直接报错
+- 提问不自动重试：503、429、断线都只发一次
+- documents() 逐条列完所有页，中途 break 后不再请求下一页
+- 打出的包带着构建产物、说明和变更记录，没有源码、测试和密钥文件
+- 装进别的项目后按包名能用，类型检查通过，README 里的示例也通过，内部文件导入不了
 
-<Command step={3} title="看自己的实现" command="pnpm lesson demo 6.12 --mine" />
+<Command step={5} title="判题" command="pnpm lesson test 6.12" />
 
-选做。写一段新的调用方代码，把 `refused` 送人工确认，将 `http` 里的 404 显示为「原文不可访问」。用教学服务分别触发两条路径，观察人工队列收到的内容。
+<Note>判题只核对 README 的示例能通过类型检查、三个方法和六种 `code` 都写到了，写得清不清楚它看不出来。写完请一个没做过这节课的人只看 README 接一次，他停下来问你的地方，就是要补的地方。</Note>
+
+做完后还有三个选做题，不判题：
+
+1. 发一次 1.1.0：给 `ask` 的选项加上可选的 `language`，改 `version.ts`、`package.json` 和变更记录。再写一份只用 1.0 的使用方代码，确认它不用改就能通过类型检查。
+2. 令牌函数每次请求都会被调用。写一个 `cachedToken(fetchToken)`：没过期就用缓存，过期了只换一次；同时来了 10 个请求，也只换一次。
+3. 给 SDK 加上流式的 `askStream()`，照着 `examples/stream.ts` 的接口，把状态码检查、内容校验和 `SdkError` 都补齐。
 
 ## 小结
 
-- 引用把知识库、文档 ID 和制度版号绑在一起。回读用引用携带的版本。
-- 包的声明帮助调用方写代码，SDK 的运行时检查保证收到的数据可以交给调用方。
-- 把业务拒答作为结果，把链路失败、坏响应和取消作为稳定的错误码。
-- 从包名安装并调用真实服务，验证包入口、类型和 HTTP 契约三处接缝。
+- 先写调用方的代码，再定接口。参数用对象，正常结果放返回值，故障才抛错。
+- 一个错误类，用 `code` 区分停在哪一步；带上 `requestId` 和 `cause`，不带令牌。
+- 收响应时忽略多余的字段，会增加的取值保持开放；影响结论的字段一个都不能放过。
+- 时限管整次调用，和调用方的取消合成一个信号。停下以后看 `signal.reason` 分清是谁停的。
+- 读取可以自动重试，提问不可以。等不起就马上报错。
+- 翻页和流式都给异步迭代器，`break` 就停。
+- 参数只能放宽，返回值不能多出情况。拿旧的使用方代码检查新版本的类型。
+- 打出真正的包，在仓库外装一次再发。README 里的例子也要检查。
+
+这个包可以直接用在交付项目里：`npm pack` 打出的 `.tgz`、README 和变更记录一起交给对方。
 
 ## 延伸阅读
 
-- [Node.js 的 exports 和包入口](https://nodejs.org/api/packages.html#package-entry-points)
-- [MDN Fetch 的状态检查与取消](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch)
-- [npm pack 及本地压缩包选项](https://docs.npmjs.com/cli/v11/commands/npm-pack/)
-- [语义化版本规范](https://semver.org/lang/zh-CN/)
+<ReadingList
+  links={[
+    { title: 'MDN：AbortSignal.any()', href: 'https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/any_static' },
+    { title: 'MDN：Error.cause', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Error/cause' },
+    { title: 'MDN：Retry-After', href: 'https://developer.mozilla.org/zh-CN/docs/Web/HTTP/Reference/Headers/Retry-After' },
+    { title: 'MDN：for await...of', href: 'https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Statements/for-await...of' },
+    { title: 'Node.js 文档：包的入口（exports）', href: 'https://nodejs.org/api/packages.html#package-entry-points' },
+    { title: 'TypeScript 文档：发布声明文件', href: 'https://www.typescriptlang.org/docs/handbook/declaration-files/publishing.html' },
+    { title: 'npm 文档：npm pack', href: 'https://docs.npmjs.com/cli/v11/commands/npm-pack/' },
+    { title: '语义化版本规范', href: 'https://semver.org/lang/zh-CN/' },
+  ]}
+/>
