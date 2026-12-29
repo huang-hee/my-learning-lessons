@@ -1,41 +1,47 @@
-import { move, type Point, type Workflow } from './workflow.ts';
+import type { Graph } from './workflow.ts';
 
-export type History = Readonly<{
-  past: readonly Workflow[];
-  present: Workflow;
-  future: readonly Workflow[];
-  dragStart?: Workflow;
-}>;
+export type History = {
+  /** 每一步编辑之前的图，最近的在最后 */
+  past: readonly Graph[];
+  /** 撤销掉的图，下一次重做的在最前 */
+  future: readonly Graph[];
+  /** 正在拖动时，拖动开始之前的图 */
+  dragStart?: Graph | undefined;
+  /** 最近一步能不能继续合并：什么操作，什么时候 */
+  last?: { key: string; at: number } | undefined;
+};
 
-export type Edit =
-  | { type: 'commit'; update: (graph: Workflow) => Workflow }
-  | { type: 'undo' | 'redo' | 'beginDrag' | 'endDrag' }
-  | { type: 'positions'; positions: ReadonlyMap<string, Point> };
+export const emptyHistory: History = { past: [], future: [] };
+export const canUndo = ({ past }: History) => past.length > 0;
+export const canRedo = ({ future }: History) => future.length > 0;
 
-export function start(present: Workflow): History {
-  return { past: [], present, future: [] };
+/** 第 1 步：两张图要存进文件的内容是不是一样。选中、拖动、尺寸不算 */
+export function sameContent(a: Graph, b: Graph): boolean {
+  void [a, b];
+  return true;
 }
 
-// #region branches
-export function commit(state: History, next: Workflow): History {
-  return { ...state, present: next };
+/**
+ * 图从 before 变成了 after，历史该怎么变。
+ * key 说明这是什么操作、改的是谁，相同的 key 挨得近就并进上一步。不给 key 就总是单独一步
+ */
+export function record(history: History, before: Graph, after: Graph, key?: string): History {
+  // 第 1 步
+  void [before, after, key];
+  return history;
 }
 
-export function undo(state: History): History {
-  return state;
+export type Step = { graph: Graph; history: History };
+
+/** 没有可以撤销的，或者正在拖动，返回 undefined */
+export function undo({ past, future, dragStart }: History, now: Graph): Step | undefined {
+  // 第 1 步
+  void [past, future, dragStart, now];
+  return undefined;
 }
 
-export function redo(state: History): History {
-  return state;
+export function redo({ past, future, dragStart }: History, now: Graph): Step | undefined {
+  // 第 1 步
+  void [past, future, dragStart, now];
+  return undefined;
 }
-// #endregion branches
-
-// #region edit
-export function edit(state: History, action: Edit): History {
-  if (action.type === 'positions') return commit(state, move(state.present, action.positions));
-  if (action.type === 'undo') return undo(state);
-  if (action.type === 'redo') return redo(state);
-  if (action.type === 'commit') return commit(state, action.update(state.present));
-  return state;
-}
-// #endregion edit

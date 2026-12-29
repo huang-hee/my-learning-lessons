@@ -2,11 +2,13 @@
 lesson: '5.11'
 language: react
 goals:
-  - 写出按依赖派发节点并传递实际产物的执行器
-  - 判断节点失败后哪些分支还能继续，哪些节点需要等待重试
-  - 写出把运行快照映射到 React Flow 画布的方法
-  - 说清取消信号与过期结果检查分别解决什么问题
+  - 说清定义、运行、步骤运行、事件各由谁产生、谁能改
+  - 写出把事件算成状态的 reducer，断线、重复、缺失时都不会算错
+  - 让画布跟着执行高亮，一个步骤变了只重新渲染一张卡片
+  - 写出能并行、有上限、会汇合和跳过的执行器
+  - 写出重试和取消，做完的不重做，旧的记录不改
 prerequisites:
+  - '4.16'
   - '5.5'
   - '5.9'
   - '5.10'
@@ -14,226 +16,705 @@ prerequisites:
 
 ## 为什么需要
 
-同事在工作台问「国内出差住一晚最多报多少」，你把任务拆成四个节点：读取差旅制度、核对住宿、核对适用范围、拟写通知。现在「核对住宿」超时了，「核对适用范围」仍能给出结论。此时画布应该显示哪条分支还在跑？点「重试核对住宿」时，前两份成功产物能不能直接用？
+[5.10](/stage-5/5-10-workflow-editor/) 画好了一张差旅核对流程，可以保存，也能判断还缺什么。现在给它加一个「运行」按钮。最直接的写法是在页面里写一个循环，挨个执行步骤，再 `setState` 改颜色。很快会遇到这些事：
 
-[5.9](/stage-5/5-9-custom-nodes-edges/) 建好命名端口和连线规则，[5.10](/stage-5/5-10-workflow-editor/) 维护可保存的工作流定义。本节加载一份内置定义，在只读 React Flow 画布里展示执行状态。[5.18](/stage-5/5-18-workbench-web/) 会把工作流与会话、时间线和知识库放进同一个工作台。
+- 跑到一半刷新页面，进度没了。同事打开同一个地址，什么都看不到。
+- 「核对地区」和「核对金额」互不相干，却要一个等一个。
+- 金额没有超标，「超标说明」也照样起草了一份。
+- 最后一步失败，点「重试」，前面几步又花钱跑了一遍。
+- 昨天的运行打开来看，用的却是今天改过的图，状态对不上步骤。
+
+根源是同一个：**执行是服务端的事，页面只是在看。** 页面随时会刷新、断线、关掉，所以运行的状态要存在服务端，变一次就告诉页面一次。
+
+这一节把两头都写出来：服务端按图执行，画布边运行边高亮。
+
+<Command step={1} title="打开参考页面" command="pnpm lesson demo 5.11" />
+
+点「运行」，看两个核对步骤同时亮起来，再看「报销通知」变成已跳过。执行途中刷新页面，它会接着走。把城市改成「外星」再运行一次，「核对地区」会失败，点「重试」就能做完。
 
 ## 原理
 
-### 由依赖决定下一步
+### 四份数据，各归各管
 
-**工作流定义**记录节点、位置和边。在这张没有环的有向图里，每条边都从某个产物的提供方，指向消费它的下游。**运行快照**记录某一轮的编号、整体状态和每个节点的状态、尝试次数、产物或错误。它引用定义里的节点 ID，换一轮运行时可以清空快照，工作流定义照常保留。
+[4.16](/stage-4/4-16-multi-agent-workflows/) 用 Python 写过一个执行器，定下了四份数据。这一节用 TypeScript 再写一遍，字段名一个不改，4.16 产生的事件，这里的页面照样能用。
+
+| | 是什么 | 谁产生 | 谁能改 |
+| --- | --- | --- | --- |
+| 定义 | 5.10 的文件：步骤和连线 | 用户点「发布」 | 不能改，只能再发布一版 |
+| 运行 | 用哪一版定义、走到哪了 | 用户点「运行」「重试」 | 执行器，结束后不再改 |
+| 步骤运行 | 一个步骤的状态、数据和错误 | 随运行一起建好 | 同上 |
+| 事件 | 发生了一件事 | 执行器 | 不能改，只往后加 |
+
+四份都存在服务端：定义每版一份，步骤运行放在运行的 `nodes` 里，事件按序号排好。
+
+页面不在「谁能改」里。它想取消或重试，要发请求，由服务端决定。
+
+步骤运行记着状态、数据和错误：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/shared/contract.ts" lines="4-29"
+
+```
+
+运行记着绑定的定义、整体的状态，和每个步骤的情况：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/shared/contract.ts" lines="31-46"
+
+```
+
+**定义里没有状态，运行里没有位置和连线。** 合在一份里，运行一次就等于改了一次图，撤销历史和「有没有保存」都会乱。
+
+这一节有三样没有写：等人确认的步骤、会改变外面的步骤（发邮件、付款），以及把记录存进数据库。4.16 讲过前两样该怎么做。练习的运行记录放在内存里，开发服务器重启就没有了。
+
+### 每次运行绑定一版定义
+
+发布时把图复制一份，编号加一。运行记下的是「第几版」，不是「这张图」。
 
 <Figure
-  name="stage-5/5-11-workflow-execution/workflow-dependencies"
-  alt="读取制度分别指向核对住宿和核对适用范围，两条分支都指向拟写通知。住宿核对失败，拟写通知因缺少住宿结论被阻断，适用范围仍完成。重试住宿核对只补齐缺少的结论，另外两份成功产物保留。"
-  caption="图 1　住宿核对失败时，适用范围分支仍可执行"
+  name="stage-5/5-11-workflow-execution/versions-runs"
+  caption="图 1　同一个流程，两版定义，三次运行"
+  alt="左列是两版定义：第 1 版金额上限 650，第 2 版金额上限 800。右列是三次运行：run_1 失败，原因是地区表里没有这个城市；run_2 已完成，沿用做完的步骤；run_3 已完成，全部重新执行。run_1 和 run_2 都绑定第 1 版，run_3 绑定第 2 版，run_2 的 retry_of 指向 run_1。"
 />
 
-执行器扫描待执行节点，先找到它的直接上游，再逐个判断：
+用具体的例子看它挡住了什么：
 
-| 上游情况 | 当前节点的处理 |
-| --- | --- |
-| 没有上游，或所有上游均已完成 | 可以执行，传入各直接上游的产物 |
-| 任一上游已失败或被阻断 | 标为被阻断，继续扫描其余节点 |
-| 其余情况 | 暂时跳过，等下次扫描 |
+- `run_1` 失败以后，有人把上限从 650 改成 800，发布了第 2 版。重试得到的 `run_2` 仍用第 1 版。前面沿用的「核对金额」是按 650 算的，换成第 2 版，同一次运行里就有两个标准。
+- 假如第 2 版还删掉了「报销通知」，打开 `run_1` 时画的仍是第 1 版的图，当时那一步的状态还在。
 
-被阻断的节点连执行函数都没调用，尝试次数仍是 0。这个结论也会沿边传播。如果「拟写通知」后面还有「生成预览」，预览同样缺少输入，也会被阻断。读取制度的后续分支彼此独立，本课仍然**串行**派发，在每个异步步骤结束后重新扫描。节点数组可以改顺序，图上的横纵位置也可以改，只有上游全部准备好才能派发汇合节点。
+想用新版的图，就重新运行，那是 `run_3`。「运行」总是用最新发布的那一版，哪怕画布上正开着一次旧的运行。
 
-这个执行器接受已经校验的有向无环图，节点 ID 唯一，边的端点存在。编辑器里的两条边可以带不同端口，本课每个上游只产出一份值，按源节点 ID 装进 `inputs`。如果同一个节点要提供多份产物，执行契约还需带上源端口和目标端口。
+发布也是最后一道检查。5.10 允许没画完的图存成草稿，这里不允许：必接的端口空着、参数没填，都逐条说明并拒绝。画布上查过，服务端还要再查，因为请求可以绕过画布。
 
-### 让一次执行产生可观察的变化
+### 状态只由事件改变
 
-读取制度返回包含知识库 ID、文档 ID、版本、上限和范围的 JSON。两个核对步骤读取这份实际产物，住宿核对把出处带进结论，拟写通知再合并两份核对结论。默认用 4.20 差旅制度库（`travel`）中 `expense-policy` 的第 2 版作为课程样本，住宿上限为 650 元每晚。定时器控制步骤何时返回，方便在页面里观察。本地演示无需发起 HTTP 请求。
+执行器每做一件事，就产生一个事件。跑一遍样例流程，看看有哪些：
 
-```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/workflow.ts" region="execute-local"
+```bash
+node lessons/stage-5/5-11-workflow-execution/examples/run-once.ts
 ```
-
-调用节点前发布 `running`，异步函数返回后才发布 `completed` 并带上产物，抛错后发布 `failed`。每次更新都发布新快照。React 把新的 `execution.steps[node.id]` 映射到 `node.data`，自定义节点据此显示状态文字和样式。
-
-```tsx file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/WorkflowCanvas.tsx" region="project-nodes"
-```
-
-边按同一个快照呈现。上游已经完成、下游正在消费产物时才播放流动样式；下游被阻断时显示棕色虚线。运行记录也来自这些状态变化，见 [5.5 执行过程时间线](/stage-5/5-5-run-timeline/)。
-
-```tsx file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/WorkflowCanvas.tsx" region="project-edges"
-```
-
-### 重试复用成功产物
-
-整轮结束于 `failed` 后，可以重试其中一个失败节点。同一个 `runId` 内，这个节点的 `attempt` 从 1 增到 2。把它和被阻断的节点改回待执行，再用依赖规则重新扫描。如果另一个上游依然失败，下游会再次被阻断。已完成的节点及其产物保留。
-
-下面的脚本串起实际执行、首次失败和重试。从仓库根目录运行。
-
-<Command title="运行失败与重试示例" command="node lessons/stage-5/5-11-workflow-execution/examples/replay.ts" />
 
 ```text title="运行输出"
-#1 读取制度 running（尝试 1）
-#1 读取制度 completed（尝试 1）
-#1 核对住宿 running（尝试 1）
-#1 核对住宿 failed（尝试 1）
-#1 拟写通知 blocked（尝试 0）
-#1 核对适用范围 running（尝试 1）
-#1 核对适用范围 completed（尝试 1）
-整轮失败，可以重试住宿核对
-#1 核对住宿 running（尝试 2）
-#1 核对住宿 completed（尝试 2）
-#1 拟写通知 running（尝试 1）
-#1 拟写通知 completed（尝试 1）
-各位同事：适用范围为国内出差。 住宿上限为每晚 650 元（travel/expense-policy v2）。
+1 run.started
+2 node.started policy
+3 node.completed policy 送出 citation
+4 node.started region
+5 node.started amount
+6 node.completed region 送出 citation、decision
+7 node.completed amount 送出 decision
+8 node.started branch
+9 node.completed branch 送出 case:c1
+10 node.started over
+11 node.skipped normal
+12 node.completed over 送出 review
+13 run.completed
+completed {"over":{"review":{"result":"c1","text":"【超标说明】\n每晚超出 170 元\n上海适用全国标准"}}}
 ```
 
-这里的 `runId`、节点 `attempt` 和步骤记录是前端教学模型。Agent 服务的任务一旦收到 `run.completed`、`run.failed` 或 `run.cancelled` 就进入终态。真实服务接入时，工作流界面可以把一次补跑保留在同一份工作流记录里，同时为新提交的服务端任务保存新的服务端 run ID。
+第 4、5 行是两个步骤同时开始。第 11 行是没走到的分支。
 
-### 取消分两步
+「一个事件让状态怎么变」写成一个函数，和你写 `useReducer` 时的 reducer 一样：旧状态加事件，返回新状态。
 
-`AbortController` 的信号告诉当前步骤停止，比如提前清掉本地定时器。步骤必须响应这个信号，取消之后还可能有旧结果到达。本节的「旧步骤忽略取消」特意让读取制度绕过信号，稍后才返回 710 元的演示值。新的一轮如果选择「正常执行」，应该继续用自己的 650 元结果。
+```text title="applyEvent 的用法"
+run（last_seq 5，region 是 running）
+  + 事件 6：node.completed region
+  → 新的 run（last_seq 6，region 是 completed，其他步骤还是原来的对象）
+```
 
-每次开始或重试都创建新的控制器对象。进入执行器时拿到它的引用，异步等待之后与当前 `active` 比较。取消时先撤下旧引用、发出取消状态，再调用 `abort()`。哪怕旧步骤稍后成功或报错，它的引用已经失效。检查对象身份还能区分同一个 `runId` 下的不同执行批次。
+执行器和页面**用同一个函数**。执行器先用它算出新状态，把事件和状态一起存好，再推给页面。页面收到事件，用它算出自己的状态。两边从同一个起点、按同样的次序算，结果必然相同，不用各写一套规则。
+
+执行器里只有一个地方会改状态：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/server/engine.ts" region="publish"
+
+```
+
+`emit` 负责存，存不下来就抛错，`run` 停在原来的样子。反过来先改状态再存，内存里已经是「做完了」，存着的还是「正在执行」，刷新一下页面就倒退了。
+
+### 先取快照，再接着收
+
+页面打开时，运行可能已经走了一半。从第 1 个事件重放一遍也能算出来，但长的运行有几千个事件。更省的做法是先取一份**快照**，也就是服务端手里那份 `run`，再收后面的事件。
+
+难点在接缝上。快照在路上的那几十毫秒里，又发生了新的事件：
+
+<Figure
+  name="stage-5/5-11-workflow-execution/run-events"
+  caption="图 2　页面拿着最后的序号去接，断线重连也一样"
+  alt="三条竖线：页面、服务端、执行器。执行器把事件 1 到 5 交给服务端存下来。页面取快照，得到 last_seq 等于 5。这时执行器交来事件 6。页面带着 after=5 去接，服务端补发事件 6。页面断线，执行器交来事件 7 到 11。页面重连，说明最后收到 6，服务端补发 7 到 11。最后服务端发来 12、13，13 是 run.completed，页面关掉连接。"
+/>
+
+`last_seq` 就是为接缝准备的：这份快照算到了第几个事件。示例在第 5 个事件时取快照，再故意等到第 7 个：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/resume.ts" region="resume"
+
+```
+
+```bash
+node lessons/stage-5/5-11-workflow-execution/examples/resume.ts
+```
+
+```text title="运行输出"
+快照算到第 5 个事件
+从 last_seq 接：收到 6、7、8、9、10、11、12、13
+不带编号，只收从现在起的：收到 8、9、10、11、12、13
+页面算出 completed，和服务端相同：true
+```
+
+不带编号就丢了第 6、7 个，页面上「核对地区」会一直停在正在执行。
+
+收到事件时先看序号，只有三种情况：
+
+| 收到的 `seq` | 说明 | 怎么做 |
+| --- | --- | --- |
+| 不大于 `last_seq` | 已经算过了，重连时可能再来一遍 | 忽略 |
+| 正好是 `last_seq + 1` | 下一个 | `applyEvent` |
+| 更大 | 中间丢了几个 | 不能接着算，重新取快照 |
+
+### 用 EventSource 接事件
+
+传送用 [1.4](/stage-1/1-4-sse-parser/) 讲过的 SSE，页面这头是浏览器自带的 `EventSource`。服务端每条消息带上 `id`，写的就是 `seq`。它有四个行为要知道：
+
+- **断网时自己重连**，并在请求头 `Last-Event-ID` 里带上最后收到的 `id`。服务端从那里往后补，图 2 的重连不用写代码。
+- **服务端正常关掉连接，它也当成断线**，会再连一次。所以收到 `run.completed` 这类终态事件，页面要主动 `close()`。
+- **回应是 204 就不再重连。** 服务端对「已经结束，也没有新的」回答 204，页面忘了关也不会没完没了。
+- **回应是 503 这类错误，它直接放弃。** 服务重启时常见，`readyState` 变成 `CLOSED`。这时要自己隔一会儿重新取快照。
+
+用 HTTP/1.1 时，浏览器对一个域名最多同时开 6 条连接，所有标签页共用。每个步骤都开一条连接收日志，六个步骤就能把整个网站卡住。一次运行的事件走一条，日志只给选中的那个步骤开一条。
+
+### 状态不要写进节点数组
+
+画布要的是 `nodes` 数组，第一反应是把状态写进每个节点的 `data`：
+
+```text title="每来一个事件，都重建一遍数组"
+setNodes(nodes.map((node) => ({
+  ...node,
+  data: { ...node.data, status: run.nodes[node.id].status },
+})))
+```
+
+一个步骤变了，所有节点都换成了新对象，每张卡片都要重新渲染。数一下 200 个步骤的流程：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/new-objects.ts" region="count"
+
+```
+
+```bash
+node lessons/stage-5/5-11-workflow-execution/examples/new-objects.ts
+```
+
+```text title="运行输出"
+400 个事件，状态写进节点数组：换掉 80000 个节点对象
+400 个事件，卡片自己取：取到的对象变了 400 次
+再把 4000 行日志也写进节点数组：又换掉 800000 个
+```
+
+练习的做法是**节点数组里只放定义，状态由卡片自己到 store 里取**。`applyEvent` 只新建变了的那个步骤，其余的还是原来的对象，`useStore` 比较前后两次取到的值，一样就不渲染。节点数组从头到尾没有变过。
+
+也可以坚持写进 `data`，条件是没有变的节点原样返回，不能 `{ ...node }`。两种写法判题都认。要从节点数组导出图片，或者用小地图按状态上色时，写进 `data` 更方便。
+
+连线同理。一条线只关心起点那个步骤的端口上有没有数据：没有结论是灰色实线，有数据是绿色，确定没有数据是虚线。
+
+### 轮到谁了
+
+执行器反复问每个还没开始的步骤：你的上游都有结论了吗？对每个接了线的输入端口，看它的线：
+
+| 上游的情况 | 这个步骤 |
+| --- | --- |
+| 有一个还没有结论 | 接着等 |
+| 都有结论，每个端口上至少有一份数据 | 可以开始 |
+| 都有结论，有个端口上一份数据也没有 | 跳过 |
+
+「有结论」指已完成或已跳过。跳过也会往下传：它没有送出数据，只接在它后面的步骤也跳过。所以跳过一个以后，要从头再看一遍。
+
+样例里两张「起草通知」都接在条件分支后面。超出上限时，`case:c1` 有数据，`case:c2` 没有，「报销通知」就跳过了。不写这条规则，两份通知都会起草。
+
+几条线汇合到一起时，不同的产品有三种规则：
+
+| 规则 | 什么时候开始 | 例子 |
+| --- | --- | --- |
+| 等全部 | 每个上游都送来数据，缺一份就跳过 | 核对结论和附加材料都要有 |
+| 等任一个 | 第一个做完就开始 | 同时问两个搜索引擎，用先回来的 |
+| 允许缺失 | 都有了结论，一份都没有才跳过 | 两条分支接到一起，走到哪条用哪条 |
+
+这里用第一种和第三种：不同的端口之间是等全部，登记了 `many` 的端口能接几条线，允许缺失，收到的是一个列表。列表按**定义里连线的次序**排，不按谁先做完，不然同样的输入每次运行的结果都可能不同。第二种要另外决定：没用上的那个是取消还是等它做完。
+
+### 同时开始，但有上限
+
+轮到的步骤互不依赖，一起开始最快。但一张图可能有 50 个步骤同时轮到，每个都在调模型，一下就超过了接口的限流。所以要有上限：
+
+```bash
+node lessons/stage-5/5-11-workflow-execution/examples/limits.ts
+```
+
+```text title="运行输出"
+上限 1：6 轮，每轮 1、1、1、1、1、1 个，completed
+上限 2：3 轮，每轮 2、2、2 个，completed
+上限 6：1 轮，每轮 6 个，completed
+```
+
+没有位置的步骤留在 `pending`，不用另外排队。每做完一个，再问一遍「轮到谁了」，自然就补上。
+
+别用 `Promise.all` 一批一批地做。一批里有一个慢步骤，别的位置就都空着，和它不相干的步骤也要陪着等。
+
+### 失败、超时和重试
+
+有两种重试，别混在一起：
+
+| | 自动再试 | 人点「重试」 |
+| --- | --- | --- |
+| 什么时候 | 暂时的问题：连不上、限流、超时 | 运行已经失败或取消 |
+| 谁决定 | 执行器，次数事先登记好 | 用户，通常先处理了原因 |
+| 在哪里 | 同一次运行，`attempts` 加一 | 新的一次运行，`retry_of` 指向旧的 |
+
+「城市不存在」这种错误，自动再试一百次也没用，要直接算失败。步骤的代码自己知道，抛错时说明值不值得再试。超时由执行器管：每种步骤登记最多等几秒，到时间按「暂时的问题」处理。练习里自动再试不隔时间。真的遇到限流，要像 [2.13](/stage-2/2-13-job-queue-idempotency/) 那样隔开，还要越隔越久。
+
+一个步骤失败以后：正在执行的让它做完，结果留着，重试时用得上；还没开始的不再开始，保持 `pending`。结束以后页面把它们显示成「没有轮到」，这是从状态推出来的，不存。
+
+人点重试时，做完的和跳过的都带过去，只补剩下的。这个例子让「核对地区」连着失败两次：
+
+```bash
+node lessons/stage-5/5-11-workflow-execution/examples/retry.ts
+```
+
+```text title="运行输出"
+第一次运行：failed
+  执行了 policy、region、amount
+  沿用了 没有
+第一次重试：failed，重试的是第一次运行
+  执行了 region、branch
+  沿用了 policy、amount
+第二次重试：completed，重试的是第一次重试
+  执行了 region、over
+  沿用了 policy、amount、branch
+地区步骤拿到的 key 一共有 1 种
+第一次运行现在是 failed
+再重试第一次运行：它已经重试过了，请从最后一次运行重试
+```
+
+为什么不在原来的运行上改？改了以后就说不清第一次为什么失败，页面收到过的「运行失败」也成了假话。
+
+最后三行是防止做重的办法。**幂等键**由最早那次运行的编号加步骤编号组成，重试多少次都一样。步骤要发邮件时把它交给邮件服务，对方看到同一个键就知道是同一封。一条链上只有最后一次能重试，避免两个人在两个标签页里各重试一次。
+
+产品上还会看到另外两种按钮，都能用同样的办法做：
+
+- **只重试一个失败的步骤**：几个步骤都失败时，其余的失败仍会让运行失败，用处不大。练习一次补完所有没做完的。
+- **从某一步重跑**：结果不满意，想改了提示词再来。把这一步**和它的所有下游**都改回 `pending`，其余的沿用。只改这一步，下游用的还是旧结果。提示词写在参数里，改了就是新的一版定义，还要确认沿用的步骤在两版里完全一样。
+
+### 取消要两头都做
+
+取消时，正在执行的步骤已经发出了请求。要做两件事：
+
+1. **通知它停手。** 每个步骤都拿到一个 `AbortSignal`，把它交给 `fetch`，请求会立刻断开。
+2. **不管它停没停，都不再收它的结果。** 有的步骤不理会通知，过一会儿还是送来了结果。运行已经结束，这份结果要丢掉，否则「已取消」会变回「已完成」。
+
+只把正在执行的步骤改成「已取消」。做完的和已经失败的保持原样，失败原因也要留着。
+
+### 日志和流式输出
+
+模型一段一段地写，每秒能来几十段。它们和事件不是一回事：
+
+- 事件改变状态，丢一个就会算错，要全部存下来，有严格的序号。
+- 日志只给人看，丢几行没有关系，量却大得多。混进事件里，重连一次要补几千条。
+
+所以日志单独走一条连接，服务端和页面都只留最近 200 行。只有选中的步骤才接收，换一个步骤就断开上一条。步骤最后的完整输出在 `node.completed` 的 `outputs` 里，不靠日志拼。
+
+组件的位置也要紧。日志存在 `LogPanel` 自己的 `useState` 里，来一行只渲染这个面板，画布不知道有这回事。
+
+### 不看颜色也要看得懂
+
+绿色和红色对一部分人来说没有区别，读屏软件也读不出颜色。三件事：
+
+- 状态写成「图标加文字」，颜色只是辅助。
+- 做完和失败时，把一句话写进 `role="status"` 的元素，读屏软件会读出来。**开始执行不读**，几个步骤同时开始时会读个没完。
+- 5.9 给每个节点写死了 `ariaLabel`，读屏软件只会读「核对地区」。这里换成 `aria-labelledby`，指向卡片上的标题和状态，状态变了，读到的名字也跟着变。
+
+哪些事件要读，由这个函数决定：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/steps/step2/src/runStore.ts" region="say"
+
+```
 
 ## 动手写
 
-起始代码已经接好画布、步骤记录和本地步骤函数。正常样本刚好能沿倒序节点数组跑通。换一张节点排列不同的图，执行顺序就可能错。先在仓库根目录开始练习和判题，起始代码满足 8 条中的 3 条。
-
 <Command step={1} title="开始练习" command="pnpm lesson start 5.11" />
-<Command step={2} title="判题" command="pnpm lesson test 5.11" />
+<Command step={2} title="启动自己的页面" command="pnpm lesson demo 5.11 --mine" />
 
-三步都只改练习目录里的 `workspace/5.11/src/execution.ts`。已有类型、画布组件和本地步骤函数可以直接用。
+代码在 `workspace/5.11/src/`，分三块：
 
-### 第 1 步：由边决定是否能派发
+- `shared/`：两头共用。`contract.ts` 是数据的约定，`apply.ts` 由事件算状态，其余三个来自 5.10。
+- `server/`：`engine.ts` 是执行器，`runs.ts` 管发布、运行和重试，`nodes.ts` 是五种步骤怎么执行，`app.ts` 把它们接成 HTTP 接口。
+- 其余是页面。`runStore.ts` 放状态和动作，`RunCard.tsx`、`RunEdge.tsx`、`LogPanel.tsx` 是画布上和侧栏里会变的部分。
 
-将整个 `nextStep` 函数替换成下面这段。先处理失败或阻断的上游，再判断输入是否全部就绪。函数找到一个候选就返回，原有的 `drain` 负责把阻断或实际执行结果写进快照，然后继续找下一个。构造 `inputs` 时只读取直接上游已有的产物。本课使用已知无环、端点有效的内置图，初始快照也为每个节点建好了条目。传入其他定义时，先校验再执行。
+开发服务器收到 `/api` 开头的请求，会交给 `server/main.ts`。改了服务端的代码会重新加载，运行记录也跟着清空。
 
-```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/steps/step1/src/execution.ts" region="dependencies"
+起始代码已经有一个最简单的执行器：排好先后，一个一个做。现在点「运行」，画布没有反应，终端里还会报错，因为由事件算状态的函数还是空的。
+
+### 第 1 步　让画布动起来
+
+编辑 `shared/apply.ts`，替换两个函数。`event` 是可辨识联合，`switch` 里每个分支的 `data` 类型都不同，写漏了哪种事件编辑器会报错：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/shared/apply.ts" region="apply-node"
+
 ```
 
-判题满足 5 条。新增通过依赖就绪、失败阻断两条。从仓库根目录启动自己的执行画布，打开命令打印的网址，选择「住宿核对首次失败」运行。整轮结束后，画布应同时出现失败的住宿节点、已完成的适用范围节点和被阻断的通知节点。
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/shared/apply.ts" region="apply-event"
 
-<Command step={3} title="打开自己的执行画布" command="pnpm lesson demo 5.11 --mine" />
-
-### 第 2 步：重用成功节点的产物
-
-把 `createExecution` 内部的 `retry` 声明替换成下面这段。整轮状态必须为失败、没有活动的执行批次，且选中的节点确实失败，才能重试。保留目标的尝试次数，让 `execute` 派发时继续累加。点击重试仍调用已有的 `launch`，由它发布新的运行快照。
-
-```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/steps/step2/src/execution.ts" region="retry"
 ```
 
-判题满足 6 条。重试后通知草稿应出现，步骤记录里「读取制度」只运行过一次，「核对住宿」有两次尝试，「拟写通知」只有第一次执行。
+`applyToNode` 里有两处容易写错。自动再试会再来一次 `node.started`，开始时间要保留第一次的；沿用上一次结果的步骤没有在这次运行里执行，不写结束时间。
 
-### 第 3 步：撤销当前批次，挡住晚到的产物
+到 `runStore.ts`，替换 `receive`，按序号决定用不用这个事件：
 
-将 `createExecution` 中的 `execute`、`drain`、`cancel` 三个函数分别整段替换。第一个函数在产物和异常两个出口验证控制器身份，第二个每次开始扫描前再验证一次，第三个同步发布取消快照。已完成或已经失败的结果保留，执行中与待执行节点改成已取消。
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/steps/step1/src/runStore.ts" region="receive"
 
-```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/execution.ts" region="execute-step"
 ```
 
-```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/execution.ts" region="drain"
+然后写界面。`RunCard.tsx` 里，`./flow.ts` 下面的导入换成这四行：
+
+```tsx file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/RunCard.tsx" lines="4-7"
+
 ```
 
-```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/execution.ts" region="cancel"
+替换 `StepStatus`：
+
+```tsx file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/RunCard.tsx" region="step-status"
+
 ```
 
-判题全部 8 条满足。在画布上选择「旧步骤忽略取消」，点「开始运行」，趁读取制度仍在运行时点「取消运行」。步骤记录应显示读取制度和未开始节点的取消事件。随即切换到「正常执行」并开始，新轮次应显示 650 元。画布演示迟到成功，判题还会检查迟到异常，两者都不能改写新状态。
+两个 `useStore` 取的都是很小的东西：一个步骤的对象、一个字符串。如果取整个 `run`，每个事件都会让所有卡片渲染一遍。
 
-选择「住宿核对首次失败」再开始一轮，在住宿已失败、适用范围仍运行时取消。住宿错误保留，重试按钮禁用。
+`RunEdge.tsx` 也一样，把第一行下面的导入换成这四行，替换 `linkState` 和 `RunEdge`：
+
+```tsx file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/RunEdge.tsx" lines="2-5"
+
+```
+
+```tsx file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/RunEdge.tsx" region="link-state"
+
+```
+
+点「运行」，步骤应该一个接一个地亮。注意两张「起草通知」都做了，下一步来修。判题应满足 **4 条**。
+
+### 第 2 步　同时开始、汇合和跳过
+
+编辑 `server/engine.ts`，替换 `readInputs`：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/server/engine.ts" region="read-inputs"
+
+```
+
+第一行的特例是起点：没有输入端口的步骤，收到的是整次运行的输入。
+
+在 `startEngine` 的参数里加上 `limit`，在 `let { run } = options;` 下面加一行 `let active = 0;`，记住正在执行几个。然后用 `startReady` 和 `step` 换掉 `runInOrder`：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/steps/step2/src/server/engine.ts" region="start-ready"
+
+```
+
+两个细节：
+
+- `publish` 之后状态就是 `running` 了，再启动。下一轮再看时，不会把它又启动一次。
+- `void step(...)` 没有 `await`，循环接着看下一个步骤，这就是并行。
+
+最后把文件末尾的启动部分换掉，去掉已经用不到的 `sortByFlow` 导入：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/server/engine.ts" region="start"
+
+```
+
+`guard` 是给好的。执行器自己出错时，它让运行失败，而不是永远停在「正在执行」。
+
+再点「运行」，两个核对步骤应该同时亮，「报销通知」变成已跳过。把金额改成 400，走的就是另一边。判题应满足 **7 条**。
+
+### 第 3 步　失败、重试和取消
+
+仍在 `engine.ts`。先让失败以后不再开始新的步骤，替换 `step`：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/server/engine.ts" lines="141-150"
+
+```
+
+替换 `execute`，加上自动再试，并丢掉迟到的结果：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/server/engine.ts" region="execute"
+
+```
+
+替换 `tryOnce`：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/server/engine.ts" region="try-once"
+
+```
+
+`AbortSignal.any` 把两个信号合成一个：用户取消，或者到了时间。`Promise.race` 保证执行器自己不会一直等一个不理会信号的步骤。
+
+替换 `stop`：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/server/engine.ts" region="stop"
+
+```
+
+`stop` 从头到尾没有 `await`，中间插不进别的代码。步骤收到通知后抛的错，要等 `stop` 做完才轮到处理，那时运行已经结束，这份迟到的结果会被 `execute` 丢掉。所以先改状态还是先通知，结果一样；但中间不能加 `await`。
+
+到 `server/runs.ts`，替换 `retry`：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/steps/step3/src/server/runs.ts" region="retry"
+
+```
+
+只有失败或取消的运行能重试。正在执行的、已经完成的、已经重试过的，都抛出 409 的 `RequestError`。
+
+`launch` 会从头发事件。沿用的步骤由 `begin` 各补一个带 `reused` 的事件，页面只看事件，也知道它们已经做完。
+
+试一下：城市填「外星」运行，失败后点「重试」，做完的步骤上应该写着「沿用上一次的结果」。再运行一次，中途点「取消」。判题应满足 **10 条**。
+
+### 第 4 步　刷新、历史和日志
+
+这一步只给要求。用得到的请求都在 `api.ts` 里。
+
+刷新以后要知道刚才在看哪一次，所以运行编号写在地址里。这部分已经写好，打开页面和点浏览器的后退，都会调用要写的 `openRun`：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/examples/steps/step3/src/runStore.ts" region="address"
+
+```
+
+`runStore.ts`：
+
+- `connect`：连上时把 `live` 改成 `true`，断开时改成 `false`，运行状态后面会显示「正在重连」。重新取到快照、改看最新的定义时，也把 `live` 改回 `true`。`onLost` 的参数是 `false` 时浏览器已经放弃了，隔 1 秒重新打开这次运行。
+- 运行结束、换成看别的运行、回到最新的定义时，都要断开现在的连接。
+- `openRun`：画布上的定义用 `run.workflow_version` 那一版。服务端没有这次运行（404）就改看最新的定义，运行记录也重新取一次；其他错误隔 1 秒再试。
+- 连不上时的提示，等又取到快照就要清掉。断开的时候运行可能已经做完，也可能多了新的，所以运行记录也用 `refreshRuns` 重新取一次。
+- 连着点了两次运行，先点的那次晚到，不能盖掉后点的。`openLatest` 也一样。
+- 看最新的定义时连不上，只显示原因，不自动再试。服务恢复以后，点「看最新的定义」或刷新页面。
+
+`LogPanel.tsx`：
+
+- 用 `openLog` 接收选中步骤的日志，每行一个 `<li>`，最多显示最近的 200 行。换了步骤要断开上一条。
+- 日志变了，卡片不能跟着渲染。
+
+`server/runs.ts` 的 `publish`：
+
+- 用 `findProblems` 检查，有问题就抛出 422 的 `RequestError`，`problems` 里每处一句，写成「步骤编号：问题」。
+
+<details>
+<summary>参考写法</summary>
+
+`runStore.ts` 里，在 `runStore` 下面加三个变量：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/runStore.ts" region="session"
+
+```
+
+`receive` 里，`isEnded(next)` 之后调用 `disconnect()`。然后是 `connect`、`openRun` 和 `openLatest`，`fetchVersion` 要加进 `./api.ts` 的导入：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/runStore.ts" region="connect"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/runStore.ts" region="open-run"
+
+```
+
+`ticket` 每次打开都加一。等请求回来时再比一次，不相等就说明用户已经去看别的了。
+
+`LogPanel.tsx`：
+
+```tsx file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/LogPanel.tsx" lines="1-36"
+
+```
+
+`useEffect` 直接返回 `openLog` 给的断开函数。`StepPanel` 给它写了 `key`，换步骤时整个组件重来，不会先闪一下上一个步骤的日志。
+
+`runs.ts`，`findProblems` 从 `../shared/rules.ts` 导入：
+
+```ts file="../../../../lessons/stage-5/5-11-workflow-execution/solution/src/server/runs.ts" region="publish-version"
+
+```
+
+</details>
+
+判题应全部满足：
+
+```text title="运行输出（节选）"
+全部 13 条要求都满足了。
+```
 
 ## 常见错误
 
-<Callout type="warning" title="节点调换了顺序，通知里缺了一项结论">
-  调度按数组顺序执行了汇合节点。派发前检查每条入边，上游全部完成后再取产物。
-</Callout>
+### 已经做完的步骤，又变回了「正在执行」
 
-<Callout type="warning" title="住宿出错后，适用范围也没执行">
-  把单个步骤的异常直接当成整轮结束。先将该节点标为失败，让依赖扫描继续派发与它无关的节点。
-</Callout>
+收到事件没有看序号。重连以后服务端可能把前面的再发一遍，旧的 `node.started` 又用了一次。`seq` 不大于 `last_seq` 的直接忽略。
 
-<Callout type="warning" title="点重试，读取制度和核对范围又跑了一遍">
-  重试走了 `start`，把已完成状态和产物清空了。沿用当前快照，只把选中的失败节点和被阻断节点恢复成待执行。
-</Callout>
+### 一个步骤变了，所有卡片都重新渲染
 
-<Callout type="warning" title="取消后，迟到的错误出现在下一轮">
-  只发取消信号，`await` 后的写入仍会运行。两个出口都要验证这次执行的控制器仍是 `active`。
-</Callout>
+卡片里写了 `useStore(runStore, ({ run }) => run)`，或者每次都用 `nodes.map` 新建了所有节点。每个事件都会换一个新的 `run` 对象。只取自己这一步：`run?.nodes[id]`。
 
-<Callout type="warning" title="回看旧快照，待执行的节点已经变成完成">
-  更新时复用了可变的步骤对象或列表。写新的状态时一起换掉节点记录、步骤字典和事件数组，旧快照继续指向原来的内容。
-</Callout>
+### 没有超标，也起草了一份「超标说明」
+
+只判断了「上游都有结论」，没有判断「有没有数据」。没走到的分支也算有结论，端口上却什么都没有。这时应该跳过，不能拿空列表去执行。
+
+### 点了取消，失败的步骤变成了「已取消」
+
+取消时把没做完的全部改掉了，失败的也在里面，错误原因跟着丢失。只改状态是 `running` 的。
+
+### 取消以后，步骤又变成了「已完成」
+
+步骤没有理会通知，结果晚一点还是到了。`await` 之后要先看运行结束了没有，结束了就把结果丢掉。`abort()` 只是通知，不保证对方会停。
+
+### 运行早就结束了，页面还在一遍一遍地连
+
+服务端发完最后一个事件就关掉连接，`EventSource` 当成断线，又连了一次。收到终态事件后主动调用 `close()`。打开浏览器的网络面板，看看结束以后还有没有新的 `events` 请求。
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="核对住宿失败后，适用范围还在等待，拟写通知依赖两者。接下来的调度应该怎么处理？"
-  options={['保持通知节点执行，只给它适用范围的输入', '标记通知被阻断，继续执行适用范围', '立即结束整轮运行，把两个节点都记为失败', '立即重跑住宿核对，同时让通知等待结果']}
+  question="页面取到的快照里 last_seq 是 8，接下来收到第 11 个事件。应该怎么做？"
+  options={[
+    '忽略它，等第 9 个事件',
+    '重新取一次快照，再接着收',
+    '先用上，之后补第 9、10 个',
+    '从第 1 个事件开始重放',
+  ]}
   answer={2}
-  explanation="通知需要住宿产物，因此被阻断。适用范围只依赖已完成的读取制度，可以继续。立即结束整轮会丢掉独立分支能完成的工作。"
+  explanation="中间缺了两个，接着算会得到错误的状态，而且后面每一个都建立在它上面。取一份新的快照，last_seq 就回到了正确的位置。"
 />
 
 <Quiz
   type="single"
-  question="第一次住宿核对失败，适用范围成功，通知被阻断。重试住宿核对成功后，三者的尝试次数分别是多少？"
-  options={['2、1、1', '2、2、2', '1、1、2', '1、2、1']}
-  answer={1}
-  explanation="住宿是第二次执行，成功的适用范围仍沿用第一次结果，通知原来没有真正执行过。被阻断只改变状态，不增加尝试次数。"
-/>
-
-<Quiz
-  type="single"
-  question="用户拖动编辑器中的节点，把通知节点摆在最左边。保存后用相同边集合运行，通知什么时候能开始？"
-  options={['数组中的第一个节点完成后', '新位置的左边没有其他节点时', '两项核对都已完成后', '住宿或适用范围任意一项完成后']}
-  answer={3}
-  explanation="执行器看入边两端的节点 ID，不读取坐标。任意一项完成只能提供一个输入，通知还缺另一项核对结果。"
-/>
-
-<Quiz
-  type="single"
-  question="一次旧执行忽略取消信号，用户重新开始后它才返回结果。判断这次回调能否写入快照要检查什么？"
-  options={['当前节点 ID 是否等于回调的节点 ID', '产物是否与上一轮的格式一致', '当前运行是否仍显示运行中', '回调捕获的控制器是否仍是当前控制器']}
+  question="流程发布了第 2 版。这时重试一次用第 1 版失败的运行，用哪一版？"
+  options={[
+    '第 2 版，因为它是最新的',
+    '没做完的步骤用第 2 版，做完的保留',
+    '弹窗让用户选',
+    '第 1 版，和原来的运行相同',
+  ]}
   answer={4}
-  explanation="同一个节点 ID 会跨运行复用，新的运行也可能处于运行中。控制器是每个执行批次新建的对象，旧回调可以凭引用识别自己已经过期。"
+  explanation="沿用的结果是按第 1 版算出来的。混用两版，同一次运行里会有两套标准，步骤也可能对不上。想用新版就重新运行。"
 />
 
 <Quiz
   type="multi"
-  question="住宿复跑期间，核对适用范围早已成功。哪些说法与本课的快照和重试规则一致？"
-  options={['此前保存的失败快照仍显示失败', '需要重新请求适用范围才能拿到它的产物', '复跑继续使用同一个工作流运行编号', '拟写通知在住宿结果回来前就可以显示完成']}
+  question="「起草通知」的「核对结论」端口接了两条线，一条来自走到的分支，一条来自没走到的分支。哪些说法是对的？"
+  options={[
+    '它会执行，收到的列表里有一份数据',
+    '它会跳过，因为有一个上游跳过了',
+    '两条线都没有数据时，它才跳过',
+    '列表的次序由谁先做完决定',
+  ]}
   answer={[1, 3]}
-  explanation="更新会发布新快照，同一轮里的重试保留运行编号及已完成的产物。通知仍需要等住宿的新结果，旧失败快照仍可按当时状态显示。"
+  explanation="上游都有结论，端口上至少有一份数据就可以执行。列表按定义里连线的次序排，这样同样的输入每次都得到同样的结果。"
 />
 
 <Quiz
   type="single"
-  question="上游函数已经开始运行，但它返回的 Promise 还没结束。下游的其他上游都已完成，当前应当做什么？"
-  options={['用占位符派发下游，稍后替换掉输出', '保留待执行，等真实产物返回再扫描', '把下游标为被阻断，等待人工重试', '把上游标为完成，校验产物留到下一轮']}
+  question="200 个步骤的画布，每个事件都执行 nodes.map((node) => ({ ...node, data: { ...node.data, status } }))。会怎样？"
+  options={[
+    '每个事件都让 200 张卡片重新渲染',
+    '只有状态变了的那张会重新渲染',
+    '画布不会更新，因为 id 没有变',
+    '只有写了 memo 的卡片会重新渲染',
+  ]}
+  answer={1}
+  explanation="每个节点的 data 都是新对象，memo 比较时全都不相等。没有变的节点原样返回，或者让卡片自己到 store 里取状态。"
+/>
+
+<Quiz
+  type="single"
+  question="「核对地区」失败时，「核对金额」正在执行。执行器应该怎么做？"
+  options={[
+    '立刻取消「核对金额」，马上结束',
+    '让它做完，再开始它的下游',
+    '让它做完并留下结果，不再开始新的',
+    '把「核对金额」也记为失败',
+  ]}
+  answer={3}
+  explanation="它的结果在重试时用得上，不用再花一次钱。但运行已经注定失败，再开始新的步骤没有意义。"
+/>
+
+<Quiz
+  type="multi"
+  question="为什么日志不和事件走同一条连接？"
+  options={[
+    'EventSource 只能传送状态',
+    '日志量大，重连时要补的内容会很多',
+    '日志丢几行没关系，事件一个都不能丢',
+    '日志不能写成 JSON',
+  ]}
+  answer={[2, 3]}
+  explanation="两者要求不同。事件要全部保存、按序号补齐；日志只留最近的一段，也只在有人看的时候才发。"
+/>
+
+<Quiz
+  type="single"
+  question="步骤要调用付款接口。交给对方的幂等键应该用什么？"
+  options={[
+    '每次执行都生成一个随机值',
+    '最早那次运行的编号加步骤编号',
+    '这一次运行的编号加步骤编号',
+    '步骤编号加第几次尝试',
+  ]}
   answer={2}
-  explanation="仍在执行的上游可能成功，当前只是条件未就绪。被阻断表示已经发现失败或受阻的上游，和正常等待不同。"
+  explanation="重试出来的是新的运行，编号变了。只有用最早那次运行的编号，对方才认得出前后几次是同一笔。"
 />
 
 ## 练习
 
-在 `workspace/5.11/src/execution.ts` 完成执行器。判题检查以下 8 条要求。
+第 1 步，画布跟着事件变（4 条）：
 
-- 步骤真正返回后才标为已完成，旧快照保留原状态
-- 节点按依赖就绪执行，并且只收到直接上游的产物
-- 上游失败后阻断后代，另一条分支仍可完成
-- 重试失败节点时保留已完成的产物，只补跑失败节点与解阻节点
-- 取消通知正在运行的步骤，保留已有产物并停止派发
-- 取消后旧步骤迟到的成功或异常都无法覆盖新运行
-- 重复开始不会派发第二轮，完成后可以开始新一轮
-- 页面按运行状态更新画布与草稿
+- 只凭事件算出的运行，和执行器手里的逐个字段相同
+- 事件按序号只用一次，中间缺了就重新取快照
+- 卡片和连线跟着状态变，状态写成文字，做完一步会读出来
+- 一个步骤变了，只重新渲染它那张卡片
+
+第 2 步，按图执行（3 条）：
+
+- 轮到的步骤同时开始，不超过上限
+- 汇合的步骤等所有上游有了结论，按连线的次序收数据
+- 没走到的分支标成已跳过，运行照样完成
+
+第 3 步，失败、重试和取消（3 条）：
+
+- 暂时的问题自动再试，失败后在途的做完，不再开始新的
+- 重试是新的一次运行，沿用做完的，旧的不变
+- 取消会通知在途的步骤，做完的和失败的都留着，迟到的结果不算
+
+第 4 步，刷新、历史和日志（3 条）：
+
+- 刷新和断线以后接着收，结束了、换了运行就断开
+- 只接收选中步骤的日志，最多留 200 行，不拖着卡片一起渲染
+- 看旧的运行用当时那一版定义，没画完的图发布不了
+
+| 做完 | 满足 |
+| --- | --- |
+| 第 1 步 | 4 条 |
+| 第 2 步 | 7 条 |
+| 第 3 步 | 10 条 |
+| 第 4 步 | 13 条 |
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.11" />
 <Command step={2} title="判题" command="pnpm lesson test 5.11" />
-<Command step={3} title="看自己的运行效果" command="pnpm lesson demo 5.11 --mine" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.11" />
+
+判题分两部分。执行器在 Node 里直接测，步骤什么时候做完由判题决定。页面在真实的浏览器里打开，服务端换成判题自己的，按录好的事件一个一个发，也会断线、重发、漏发。第 1 条用的事件是 4.16 的 Python 执行器录下来的。`labels.ts` 里的文字、`aria-label="日志"` 和接口的地址不要改，判题靠它们找到内容。判一次约 6 秒。
+
+做完以后，到 5.10 的画布上全选、复制，粘贴到这里的「发布新的一版」，运行你自己画的流程。
+
+想继续练，做「从某一步重跑」：给 `retry` 加一个参数，把这一步和它的所有下游都改回 `pending`。
 
 ## 小结
 
-- 从节点的直接上游判断它是就绪、等待还是被阻断。产物到达后再完成节点。
-- 快照保存节点结果，React Flow 按节点和边的 ID 投影这份快照。
-- 重试保留成功产物，取消先撤销执行资格，再通知正在进行的操作。异步步骤返回后按当前控制器确认写入资格。
+- 定义、运行、事件分开存。定义发布以后不改，运行绑定一版定义，事件只往后加。
+- 状态只由事件改变，两头用同一个 reducer。页面先取快照，再从 `last_seq` 接着收；重复的忽略，缺了就重取。
+- 状态不放进节点数组，卡片只取自己那一步。日志单独走，只在有人看时接收。
+- 上游都有结论才轮到；有数据就执行，没有就跳过。同时开始要有上限。
+- 重试是新的运行，沿用做完的，幂等键不变。取消要通知在途的步骤，也要丢掉迟到的结果。
+
+[5.18](/stage-5/5-18-workbench-web/) 会把会话、执行过程、人工确认和知识库接成一条任务。它用的是固定的流程，不含这一节的画布。
 
 ## 延伸阅读
 
-- [React Flow 的自定义节点](https://reactflow.dev/learn/customization/custom-nodes)
-- [React Flow 的节点类型及 data 字段](https://reactflow.dev/api-reference/types/node)
-- [AbortSignal 与自定义异步操作](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal)
+- [React Flow：性能](https://reactflow.dev/learn/advanced-use/performance)
+- [React Flow：无障碍](https://reactflow.dev/learn/advanced-use/accessibility)
+- [MDN：使用服务器发送事件](https://developer.mozilla.org/zh-CN/docs/Web/API/Server-sent_events/Using_server-sent_events)
+- [HTML 标准：Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+- [MDN：AbortSignal.any()](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/any_static)
+- [Temporal：Workflows](https://docs.temporal.io/workflows)

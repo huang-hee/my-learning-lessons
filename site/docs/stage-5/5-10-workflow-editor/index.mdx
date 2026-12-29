@@ -2,10 +2,11 @@
 lesson: '5.10'
 language: react
 goals:
-  - 说清拖动预览与一次可撤销编辑的提交边界
-  - 写出保持原图、重映射端口连线的子图复制
-  - 写出根据前置依赖分列的自动布局
-  - 判断一份快照何时能安全替换当前工作流
+  - 说清哪些改动算一步撤销、哪些要合并、哪些不进历史
+  - 写出跨标签页可用的复制粘贴，换编号、带连线、先检查再放进画布
+  - 写出按依赖分列、按实际大小排开的自动布局
+  - 区分「能存的草稿」和「能运行的流程」，把缺的地方标在步骤上
+  - 写出不丢内容的保存：本机草稿、版本号、冲突时让人选择
 prerequisites:
   - '5.8'
   - '5.9'
@@ -13,220 +14,737 @@ prerequisites:
 
 ## 为什么需要
 
-把「核对金额」拖到「核对地区」同一行，手滑了就点一下撤销。如果每次鼠标移动都进历史，撤销十几次还在半路。再选中「核对地区」和「核对金额」复制一份，用来对比两条分支。如果新连线含着原节点的 ID，画布上看似多了两个步骤，依赖关系却还接在原图上。
+5.9 的画布已经能拖、能接线、能填参数，规则也把得住。拿它真的画一张差旅核对流程，半小时内会遇到这些事：
 
-这一节沿用 5.8 的受控画布和 5.9 的命名端口，用「读取制度 → 核对地区 → 核对金额 → 起草通知」做编辑样例。样例取自 [4.20 的差旅制度库](/stage-4/4-20-knowledge-base-agent/)（`travel`）的 `expense-policy` 第 2 版，每晚住宿报销上限 650 元。本页只编辑本地教学文档。5.11 会另做本地执行，让图上的前置依赖决定哪些步骤可以开始。
+- 选中一个步骤，按十次右方向键微调位置，后悔了，没有「撤销」，只能再按十次左方向键挪回来。
+- 想在旁边再搭一条相似的支路，只能从头添加步骤、逐个填参数、逐条接线。
+- 画到一半刷新了页面，什么都没了，刷新之前也没有任何提醒。
+- 和同事同时打开了这张图。你保存以后，他半小时前的改动悄悄消失了。
 
-<Command step={1} title="打开工作流编辑器" command="pnpm lesson demo 5.10" />
+这四件事都不是画布库的功能，React Flow 不会替你做。它们都是同一个问题的不同侧面：**图是用户花时间做出来的内容，编辑器要保证每一步能退回，没保存的改动不会悄悄丢掉。** 这一节把 5.9 的画布补成一个可以日常使用的编辑器，存下来的文件 5.11 直接拿去运行。
 
-把一个节点拖远一点，再点一次「撤销」和「重做」。在右侧勾选「核对地区」和「核对金额」，点「复制子图」，底栏从 4 节点、3 连线变成 6 节点、4 连线。点「自动布局」整理两条支路。保存后移除一个已选节点，再载入本地，看到被移除的部分恢复。展开「JSON 快照」，点「生成 JSON」，把 `version` 改成 2，再点「应用 JSON」。底栏提示格式或版本不受支持，画布保留原图。
+<Command step={1} title="打开参考编辑器" command="pnpm lesson demo 5.10" />
+
+先玩一下：选中「核对地区」连按几次方向键，再按一次 ⌘Z（Windows 是 Ctrl+Z）；全选以后复制、粘贴，点「自动布局」；改一个参数，直接刷新页面。再开一个标签页打开同一个地址，两边各改一处：后改的那边会说草稿没有存下来，后保存的那边会提示冲突。
 
 ## 原理
 
-### 画布与文档各存什么
+### 一次拖动算一步
 
-文档里只有节点 ID、种类、位置和带端口名的边。React Flow 根据这些字段渲染节点。选中状态在另一份集合里，缩放和平移由画布管理。拿起节点只是准备编辑，画布测量节点尺寸和用户勾选节点都无需修改文档。撤销和重做时清空选区，避免后来复用同一 ID 的节点继承之前的勾选状态。
+[5.8](/stage-5/5-8-react-flow-basics/) 已经有了撤销：改动之前先存一份快照。那里只有拖动和删除，这一节的改动多出好几种，先把规则说完整：**撤销退回的是用户心里的一步，不是程序收到的一次变更。**
 
-React Flow 把一批通知按类型分开。用 `getByType('position')` 取本批坐标，用 `getByType('select')` 更新选中状态。还有一类 `dimensions` 通知，包含卡片的实测宽高。把宽高记在画布状态里，重新生成受控节点时填回 `measured`。这样坐标或选区变化时仍能保留尺寸和端口测量，也不会把这些值写进撤销历史或保存文件。
-
-键盘移动也会发出位置变更。指针拖动中有开始、位置更新和结束，键盘移动在本例按收到的一批坐标提交。这里保留 ID，避开用标题把两个同名节点认成同一个。
-
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/App.tsx" region="canvas-events"
-```
-
-### 一次拖动记一笔
+拖动最明显。鼠标每移动一点，画布就报一次 `position` 变更。历史要等松手才加一步，存的是拖动开始之前的图：
 
 <Figure
-  name="stage-5/5-10-workflow-editor/editor-history"
-  alt="从左向右是拖动起点 A、多次位置预览和最终文档 B。历史只记 A 到 B 一条。撤销后 A 回到当前，B 进入未来分支；从 A 改成 C 时，原未来分支清空。"
-  caption="图 1　拖动预览和历史提交的边界"
+  name="stage-5/5-10-workflow-editor/drag-history"
+  caption="图 1　拖动途中只记 dragStart，松手时才进 past"
+  alt="三列四行。左列是画布报来的变更：按下移动、继续移动、继续移动时 dragging 为 true，松手时为 false。中列是 nodes 里的位置：10、20、30、30。右列是 history：前三行 past 为空，dragStart 一直是 x=0 的图；松手后 past 里有 x=0 的图，去掉 dragStart，清空 future。"
 />
 
-`present` 是可显示的文档，`past` 末尾是下次撤销的目标，`future` 开头是下次重做的目标。拖动开始时，把原来的 `present` 记在 `dragStart`。每批新坐标替换节点对象和位置对象，于是预览可以变，`dragStart` 仍指向原来的快照。抬手时将起点交给 `commit`，拖回原处就保留原历史。
+用参考答案的 `record` 走一遍同样的过程。`move` 把一次变更交给它：
 
-下面的脚本在开始拖动后把节点先移到 20、再移到 80。撤销回到 0 后，又移到 120。
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/history-steps.ts" region="move"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/history-steps.ts" region="drag"
+
+```
 
 ```bash
-node lessons/stage-5/5-10-workflow-editor/examples/history.ts
+node lessons/stage-5/5-10-workflow-editor/examples/history-steps.ts
+```
+
+```text title="运行输出（节选）"
+拖动途中	x=10	past=[]	dragStart=0
+拖动途中	x=20	past=[]	dragStart=0
+拖动途中	x=30	past=[]	dragStart=0
+松手	x=30	past=[0]	dragStart=无
+```
+
+两个细节：
+
+- **拖出去又拖回原处，不算一步。** 松手时和 `dragStart` 比一下内容，一样就当作没发生过，重做列表也留着。5.8 只看有没有拖过，会多出一步什么都不变的撤销。
+- **要让「拖回原处」真的可能发生。** 鼠标很难回到同一个像素。画布上写着 `snapToGrid` 和 `snapGrid={[10, 10]}`，节点只停在 10 的倍数上，拖回去坐标就和原来完全相等，卡片也更容易对齐。
+
+框选几个步骤一起拖，画布会在同一批变更里报出每个步骤的位置，所以一次就能撤销，不用另外处理。
+
+### 该合并的合并，不该记的不记
+
+键盘没有「松手」。选中步骤后按方向键，每按一下就是一次独立的变更，`dragging` 一直是 `false`。在输入框里打字也一样，每个字都会改一次 `params`。按住一秒能产生几十步。
+
+文字编辑器早就有办法：挨得近的同类操作并成一步。判断「同类」要三样东西都对得上：**做什么操作、对谁做、离上一次多久。** 练习把前两样拼成一个 `key` 交给 `record`：
+
+| 操作 | `key` | 结果 |
+| --- | --- | --- |
+| 方向键移动 | `move` 加选中步骤的编号 | 连按合成一步 |
+| 在一个输入框里打字 | `type` 加步骤编号、参数名 | 连着打的合成一步 |
+| 拖动 | 不用，松手就是界限 | 每次一步 |
+| 接线、删除、添加分支、粘贴、布局 | 不给 | 每次一步 |
+| 选中、缩放、测量尺寸 | 内容没有变 | 不进历史 |
+
+接着上面的例子按三次方向键，再撤销一次：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/history-steps.ts" region="keys"
+
+```
+
+```text title="运行输出（节选）"
+按方向键	x=40	past=[0, 30]	dragStart=无
+按方向键	x=50	past=[0, 30]	dragStart=无
+按方向键	x=60	past=[0, 30]	dragStart=无
+撤销一次	x=30	past=[0]	dragStart=无
+```
+
+三次只多了一步，撤销一次就回到按键之前。间隔用 1 秒：按住一个键时，系统要等一小会儿才开始连发，间隔比这段等待还短，一次长按会断成两步。
+
+少写 `key` 里的任何一部分都会出错。没有编号，先挪 A 再挪 B 会并成一步；没有参数名，改完地区马上改标题也会并成一步；不看时间，上午和下午的微调会并成一步。
+
+最后一行说的是「内容没有变」。选中、测量也会调用 `onNodesChange`，不需要逐个判断变更的种类，只要比较改动前后**要存进文件的那几个字段**：编号、参数、位置和连线的端点。都一样就不记。
+
+### 存整份快照，还是存操作
+
+撤销有两种存法。一种每一步存一份完整的图，撤销就换回去。另一种存操作记录，例如「把 `region` 从 (290, 0) 挪到 (360, 30)」，撤销时反过来做一遍。
+
+第一反应是快照太占内存。1000 个步骤的图编辑 1000 次，就是一百万个节点。实际数一数：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/history-cost.ts" region="compare"
+
+```
+
+```bash
+node lessons/stage-5/5-10-workflow-editor/examples/history-cost.ts
 ```
 
 ```text title="运行输出"
-拖动预览：x=80，历史=0，可重做=0
-松手：x=80，历史=1，可重做=0
-撤销：x=0，历史=0，可重做=1
-撤销后另做编辑：x=120，历史=1，可重做=0
+1000 个步骤，编辑 1000 次
+直接存数组：历史里一共 1999 个不同的节点对象
+每次深拷贝：历史里一共 1000000 个不同的节点对象
 ```
 
-### 先分配 ID，再复制边
+React 的写法本来就不改原对象，每次编辑只新建被改的那一个节点，其余的和上一份共用。所以快照直接把 `nodes` 和 `edges` 两个数组放进历史，不要 `structuredClone`，更不要 `JSON.stringify`。数组本身还要存引用，1000 份、每份 1000 个，大约几 MB，再加上最多留 100 步，可以不管。
 
-把「核对地区」和「核对金额」视为一个子图，也就是两张被选中的节点卡片，以及两端都被选中的连线。给新节点分配好 ID，得到一张旧 ID 到新 ID 的映射。之后再扫描原图的边，映射中同时能找到源和目标才复制边，端口名原样保留。这样「读取制度」通往旧分支的边会保留，新分支可以由用户自行接上同一个入口。
+| | 整份快照 | 操作记录 |
+| --- | --- | --- |
+| 新增一种编辑 | 不用改撤销 | 每种都要写反向操作 |
+| 写错的后果 | 几乎写不错 | 退回来的图和原来不一样 |
+| 占内存 | 共用对象后很小 | 更小 |
+| 多人同时编辑 | 会把别人的改动一起退掉 | 可以只退自己的操作 |
 
-布局优化的是节点坐标。先用入度，也就是指向每个节点的边数，找出没有前置步骤的节点。它们放第 0 列。处理完一条前置边，给目标的剩余入度减一，将目标列号更新为已经走过的前置列号加一的最大值。目标必须等所有前置都处理完才入队，否则汇合节点可能跟最晚到达它的前置排在同一列。同列的节点从上向下错开，复制出来的独立分支也能排进去。
+一个人编辑，用快照。最后一行是要换做法的信号，后面讲多人时再说。
 
-### 保存是文档边界
+撤销一次删除还有个陷阱。按删除键时，画布先报连线的变更，再报节点的变更，是**两次**。照单全收，撤销一次只回来步骤，线还要再撤销一次。练习在 `onBeforeDelete` 里拿到将要删除的全部内容，自己一次删完，再返回 `false` 告诉画布不用它动手。
 
-示例使用 `localStorage` 存一份带版本号的 JSON。按「载入本地」或「应用 JSON」都先解码并验证。JSON 能被解析，只能说明文本语法正确。还需要验证节点种类、有限坐标、ID 唯一、边的端点和端口，以及是否形成环。画布接线也调用同一个 `checkLink`，避免界面拒绝的线绕过导入进入文档。
+### 快捷键：先问焦点在哪
 
-验证过程中把已经验证的边放进临时数组。每加入一条 `A → B`，就沿暂存的边检查 `B` 能否回到 `A`。全部通过后，才把整份图交给历史，用户能撤销一次载入。
+快捷键监听在 `document` 上，因为用户刚点过工具栏按钮时，焦点不在画布里。代价是页面上所有按键都会经过它。**焦点在输入框里时，⌘Z、⌘A 和复制都归浏览器管**：用户要撤销的是刚打的字，不是画布。
+
+```text title="同一个 ⌘A，看焦点在哪"
+焦点在画布上         → 选中所有步骤，preventDefault 拦下「全选网页」
+焦点在「适用地区」里 → 什么都不做，浏览器选中输入框里的字
+```
+
+复制还要多看一眼。用户用鼠标选中了页面上的一段文字再按复制，要的是那段文字，不是步骤，也交给浏览器。
+
+⌘S 是例外。在哪里按都是要保存，浏览器的「另存网页」没有用处，所以先处理它，再判断焦点。
+
+按键要同时认 `metaKey` 和 `ctrlKey`，Mac 用前者，其他系统用后者。重做也有两种习惯：⌘⇧Z 和 Ctrl+Y。按住 Shift 时 `event.key` 是大写的 `Z`，先转成小写再比较。
+
+删除键不用自己写，画布的 `deleteKeyCode` 已经处理，它也会避开输入框。
+
+### 剪贴板里放的是一份文件
+
+复制粘贴不要监听 ⌘C 和 ⌘V。浏览器有现成的 `copy`、`cut`、`paste` 事件，右键菜单、菜单栏触发的也会来，而且在事件里读写剪贴板不需要向用户要权限。`navigator.clipboard.readText()` 要授权，浏览器会弹出询问。
+
+写进剪贴板的内容用什么格式？直接用 5.9 的文件格式。选中的步骤和**两端都选中**的连线，本身就是一张小图。好处是跨标签页、跨窗口、甚至从聊天软件里复制一段 JSON 都能粘贴。
+
+正因为内容可能来自任何地方，粘贴时不能信它。打开文件、恢复草稿、粘贴走同一个 `readDocument`：
+
+<Figure
+  name="stage-5/5-10-workflow-editor/load-flow"
+  caption="图 2　三个来源走同一套检查，收下以后的做法不同"
+  alt="上方三个来源：服务端的版本、本机的草稿、剪贴板。它们依次经过解析 JSON、升级到第 2 版、检查节点和连线三步，任何一步不合格都整份不收并说明是哪一处。全部合格以后分两种：打开时换掉整张图，历史从空的开始；粘贴时换编号再放进来，经过 change，历史多一步。"
+/>
+
+升级和不认识的步骤怎么处理，5.9 已经讲过。检查通过以后，粘贴比打开多做两件事：
+
+1. **所有编号都换新的。** 粘贴自己刚复制的内容，编号一定和画布上的重复。先给每个步骤分配新编号，记下「旧编号 → 新编号」，再用这张表改连线的两端。只换步骤忘了换连线，新画出来的线会接到原来的步骤上。
+2. **放到空处。** 副本盖在原件正上方，用户会以为没粘贴上。固定往右下偏 40 也不够，粘贴第二次又叠住了。练习把整组往下挪，直到不碰任何一张卡片，并且只选中新放进来的，接着就能拖走。
+
+「复制一份」按钮也走这条路，只是不经过剪贴板。
+
+### 检查一条线和检查一份文件，成本不一样
+
+拖线时检查一条线：查两端，再沿连线走一遍看会不会成环。画布上只有几百条线，感觉不到。打开文件时如果逐条调用同一个函数，每条线都要重走一遍已有的图：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/load-cost.ts" region="compare"
+
+```
+
+```bash
+node lessons/stage-5/5-10-workflow-editor/examples/load-cost.ts
+```
+
+```text title="运行输出（耗时每次不同）"
+2000 个步骤，1999 条连线
+逐条检查：全部合格，789 ms
+整批检查：全部合格，3 ms
+```
+
+这份文件里的连线是从后往前存的，每接一条都要走到链的尽头。步骤多一倍，时间约多到四倍，页面在这段时间里完全没有反应。
+
+整批检查先建好端口的索引，逐条查两端，最后**只判断一次有没有环**，用的是拓扑排序：反复取出「上游都已经取出」的步骤。全部取得出来就没有环，剩下几个，环就在它们中间。
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/rules.ts" region="sort-by-flow"
+
+```
+
+[4.16](/stage-4/4-16-multi-agent-workflows/) 的引擎也按上下游的先后运行步骤。这个函数在编辑器里用了两次：查环和自动布局。`findRejection` 用它，写法在起始代码里，出现环时再二分找出是哪一条线造成的。
+
+### 自动布局：最长的那条路决定列
+
+布局分两步：先定每个步骤在第几列，再定同一列里的上下。
+
+列要满足「下游一定在上游右边」。起草通知可以同时接两条路，一条短一条长：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/columns.ts" region="edges"
+
+```
+
+```bash
+node lessons/stage-5/5-10-workflow-editor/examples/columns.ts
+```
+
+```text title="运行输出"
+按最长的路
+  第 1 列：policy
+  第 2 列：region、amount
+  第 3 列：branch
+  第 4 列：over
+按最短的路
+  第 1 列：policy
+  第 2 列：region、amount
+  第 3 列：branch、over
+```
+
+按最短的路，`over` 和它的上游 `branch` 挤在同一列，中间的连线没地方画。所以列号要取**所有上游里最靠右的那一列再加一**。按拓扑排序的先后来算，轮到一个步骤时，它的上游都已经有了列号，走一遍就够。
+
+上下的间距不能写死。5.9 的条件分支每多一个出口就高一截，五个出口的卡片比普通卡片高出一倍多。画布量过每张卡片，结果在节点的 `measured` 里，按它往下排。刚添加、还没画出来的步骤没有 `measured`，用估算的高度。
+
+还有三条是给人用的规则：
+
+- **选中了两个以上，就只排选中的。** 大图里别的部分已经摆好了，不该被一起打乱。排完压住了别的卡片，就整组往下让。
+- **排完以后左上角留在原处，视口不动。** 用户的眼睛还停在那里。
+- **整个布局算一步撤销。**
+
+这种算法够用到几十个步骤、层次分明的图。它不管跨好几列的长线：线会从中间的卡片背后穿过去。它也只按上游的平均高度排一次上下，不会反复调整来减少交叉。需要这些，或者要支持分组、连线走折线避开卡片，就换专门的库，常见的是 dagre（小、参数少）和 ELK（功能全、体积大）。两者都是「给出步骤的大小和连线，还给你位置」，接法和这里的 `arrange` 一样。课程没有装它们，选之前先看延伸阅读里的官方对比。
+
+### 能存，不等于能跑
+
+一张图有两种「不对」：
+
+| | 例子 | 怎么办 |
+| --- | --- | --- |
+| 结构不合法 | 线接到不存在的端口、成环 | 当场拒绝，进不了画布 |
+| 还没画完 | 必接的端口空着、必填的参数没填 | 能存，不能运行 |
+
+第二种是画图途中的正常状态。刚放上去的步骤一条线都没有，这时候拒绝或者不让保存，编辑器就没法用了。但运行之前必须全部补上，不然要等跑到那一步才失败。
+
+所以检查分两层。第一层是 5.9 的 `findRejection`，把着改图的唯一入口。第二层算出每个步骤还缺什么，标在那张卡片上，工具栏写着还差几处。只在工具栏写「流程不完整」，用户得自己一张张找。5.11 发布流程时用同样的规则再查一遍，因为请求可以不经过这个页面。
+
+卡片上的标记要小心渲染。`problems` 是一份 `Map`，每次编辑都会新建。让卡片直接订阅它，改一个字所有卡片都要重画。练习让每张卡片只取自己的几句，并且拼成一段文字再返回：文字没变，选择器的结果就相等，不会重新渲染。
+
+### 没保存的改动去哪了
+
+「有没有没保存的改动」不要用一个 `dirty` 开关记。用户改了一处又撤销，内容和保存时一样，开关却还亮着。存下上次保存的那份图，随时和现在的比，用的就是判断「要不要进历史」的那个 `sameContent`。
+
+参数比较的是 `data` 对象本身，不逐个字段比。把「全国」删掉再重新打上，算有改动。撤销会把原来的对象换回来，所以撤销到保存那一刻，标记会消失。
+
+页面随时可能关掉：误触、浏览器崩溃、笔记本没电。拦住离开只能防第一种。练习把没保存的改动写进本机：停手半秒写一次，切走标签页或关闭页面时马上写。键按 [5.1](/stage-5/5-1-workbench-architecture/) 的约定，是 `workbench:draft:<账号>/flow/<流程编号>`。再次打开时有草稿就接着改，保存成功就删掉。
+
+那还要不要弹「离开此网站？」？草稿写成功了就不弹，刷新以后内容都在，每次都问只会让人习惯性地点掉。**只在草稿写不下来时才拦**，比如本机存储满了，或者键被另一个标签页占着。拦的办法是在 `beforeunload` 里调用 `preventDefault()`，弹窗上的文字由浏览器决定，改不了；用户没在页面上操作过时，浏览器也不会弹。
+
+为什么不自动保存到服务端？可以，很多编辑器这样做。但这张图会被拿去运行，每半秒把画到一半的流程发给所有人不合适。练习的分工是：本机草稿自动写，给别人看的版本由人点「保存」。
+
+草稿也可能打不开。同事让你试用新版页面，新版写了更高版本的草稿，你又退回旧版。当作没有草稿，半秒以后自动写入就把它盖掉了。读不懂的内容不是没用的内容，换一个键另外存着，再告诉用户。
+
+### 两个标签页，一个键
+
+同一个浏览器开两个标签页，打开的是同一个流程，用的就是同一个键。一个键只放得下一份草稿。两边都有没保存的改动时，后写的会盖掉先写的；一边保存成功后删草稿，删掉的可能是另一边的。
+
+所以写和删之前都先看一眼：键里放的，是不是这个页面打开时看到的，或者自己上次写的那一份？
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/draft.ts" region="write-draft"
+
+```
+
+不是自己的就不写，当作「草稿写不下来」处理：页面提示现在就保存，离开时浏览器会先问。先写的那边保存以后，键空出来了，这边切走或离开时再写进去。
+
+这样做能保证和不能保证的，要分清楚：
+
+- **保证不会悄悄丢。** 每一边的改动，要么在草稿里，要么最晚在离开时会问。页面上不一定马上有提示：新开的标签页会接着这边的草稿改，它一写，这边的改动就不在草稿里了，要等这边再编辑或离开时才发现。
+- **不保证两份都能找回来。** 浏览器崩溃或断电时，没写进草稿的那一份就没了。要都留下，得给每个标签页一个键，再让用户挑用哪一份，练习不做。
+- 看一眼和写进去是两步，中间没有锁。两个标签页在同一瞬间写，仍可能盖掉一份。编辑器里很难碰上，真要堵住，可以用浏览器的 `navigator.locks`。但拿锁要等，离开页面时来不及，那一次仍要直接写。
+
+### 两个人同时改
+
+你和同事都打开了第 1 版。他先保存，你后保存。服务端如果只管写入，他的改动就没了，而且谁都没看到错误。
+
+这就是 [2.10](/stage-2/2-10-transactions-indexes/) 的丢失更新，解法也是那里的乐观锁。每次保存服务端都给内容编一个号，保存时带上「我是从第几版改来的」：
+
+<Figure
+  name="stage-5/5-10-workflow-editor/save-conflict"
+  caption="图 3　后保存的人带着旧版本号，服务端不写"
+  alt="你的页面、服务端、同事的页面三条时间线。两边都打开第 1 版。同事保存时基于第 1 版，服务端核对相等，写成第 2 版。你保存时也基于第 1 版，服务端核对不相等，不写，告诉你现在是第 2 版。你的页面问人用哪一份：换成对方的，或用我的覆盖。"
+/>
+
+练习里的 `server.ts` 用本机存储冒充服务端，核对版本号的就是下面这一句 `if`：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/server.ts" region="save-flow"
+
+```
+
+真实的服务端要让「核对」和「写入」不可分开，例如 `UPDATE … SET revision = revision + 1 WHERE id = $1 AND revision = $2`，改到 0 行就返回 409。先查再写两条语句，中间仍然可能插进另一次保存。
+
+注意这里有两个「版本」。文件里的 `version` 说的是**格式**，第 2 版格式有 `params`；服务端的 `revision` 说的是**内容**存过几次。它们各变各的。
+
+冲突以后不要替用户决定，页面给两条路：
+
+- **换成对方的。** 自己的内容作为一步放进历史，点一次撤销就能拿回来，照着重做一遍。
+- **用我的覆盖。** 说明用户看过提示，愿意盖掉。请求里带上对方的版本号；这时又有第三个人保存过，照样会冲突。
+
+草稿里也要存下它基于第几版。关掉页面过了一个周末，同事已经存了新版，打开时就该提示，不要等到点保存。
+
+想要两个人实时看到对方在改，版本号就不够了。那需要把每次编辑变成能合并的操作发给所有人，处理先后到达的顺序，撤销时只退自己的操作，还要显示对方选中了什么。常见做法是用 Yjs 这类现成的数据结构，历史也要跟着换成操作记录。这一节不做。
 
 ## 动手写
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.10" />
+<Command step={2} title="启动自己的编辑器" command="pnpm lesson demo 5.10 --mine" />
 
-起始应用能拖动、接线、添加节点和选择节点。三个步骤都编辑 `workspace/5.10/src/` 内的文件。画布已接好按钮和回调，由下面三个模块补完业务行为。
+代码在 `workspace/5.10/src/`。5.9 的参考答案已经放好，新增的按用途分开：
 
-### 第 1 步：给编辑建立历史边界
+- `history.ts`：什么时候记一步，怎么撤销。第 1 步。
+- `editing.ts`：图的状态和所有编辑动作。前三步都要改。
+- `clip.ts`、`useShortcuts.ts`：复制粘贴和快捷键。第 2 步。
+- `layout.ts`、`rules.ts`、`StepCard.tsx`：布局和「还缺什么」。第 3 步。
+- `saving.ts`、`draft.ts`、`autosave.ts`：保存和草稿。第 4 步。
 
-在 `history.ts` 的首行导入中加入 `samePositions`，其余导入保留。这个函数和 `move` 已经在 `workflow.ts` 中。替换 `commit`、`undo` 和 `redo`。原文档直接入栈，后续通过不可变更新保持它的内容。普通新编辑清除整个 `future`，撤销和重做则只在三个位置间转移快照。
+`editing.ts` 和 `saving.ts` 各返回一部分状态和动作，`flowStore.ts` 把它们拼成一个 store。它们都能读到对方的状态，只是写在两个文件里。界面 `App.tsx`、`Canvas.tsx` 和冒充的服务端 `server.ts` 不用改。
 
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" region="branches"
+每次保存代码，页面都会整页刷新，这个练习不用热更新。快捷键和自动存草稿是打开页面时接到 store 上的，热更新换了新的 store，它们还连着旧的，按键和存草稿都会失灵。刷新以后流程会重新打开：第 4 步写好草稿之前，画布上没保存的改动会丢，重新改一次就好。
+
+### 第 1 步　历史
+
+编辑 `history.ts`，把第一行换成：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" lines="1-1"
+
 ```
 
-接着替换 `edit`。拖动期间的位置通知只更新 `present`。抬手后用 `dragStart` 重建提交前的状态再提交，没位移时保留它。
+在 `canRedo` 下面加上两个限制，再替换 `sameContent`：
 
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" region="edit"
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" region="limits"
+
 ```
 
-运行 `pnpm lesson test 5.10` 应满足 4 条。用自己的示例页拖动后只按一次撤销，节点应直接回到起点。
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" region="same-content"
 
-### 第 2 步：补上复制和布局
-
-在 `operations.ts` 中，把开头的导入改为从 `./workflow.ts` 导入 `move`、`nextId`、`type Point`、`type Workflow`。替换 `duplicate`。节点和连线各自分配 ID，位移新增的节点让副本与原节点都能点到。
-
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/operations.ts" region="duplicate"
 ```
 
-在 `duplicate` 与 `layout` 之间插入 `getLayers`。队列先包含入度为零的节点，循环会继续处理后续入队的节点。进入编辑器的工作流都已排除成环连线，所以每个节点都有列号。
+`a === b` 放在最前面：没改过的节点是同一个对象，不用往下比。然后替换 `record`：
 
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/operations.ts" region="layers"
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" region="record"
+
 ```
 
-再替换 `layout`。每列按节点在文档中的顺序分配行，同一份图重排得到相同坐标。已有的 `move` 在没有坐标变化时返回原文档，所以再点一次布局不会增加历史。
+再把 `undo` 和 `redo` 换掉。拖动途中不让撤销，否则图退回去了，鼠标还拿着那张卡片：
 
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/operations.ts" region="layout"
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/history.ts" region="undo"
+
 ```
 
-运行 `pnpm lesson test 5.10` 应满足 6 条。复制中间两个节点后，检查新增边只接到副本，再用一次撤销移除这三项变化。
+到 `editing.ts`，把 `./history.ts` 的导入换成：
 
-### 第 3 步：校验 JSON 再载入
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/steps/step1/src/editing.ts" lines="4-4"
 
-打开 `storage.ts`，把首行导入改为从 `./workflow.ts` 导入 `checkLink`、`steps`、`type Link`、`type Step`、`type StepKind`、`type Workflow`。替换 `ReadResult` 声明，在其后加入 `record` 和 `id`。继续在 `serialize` 前插入 `readNode`、`readEdge`，逐个挑出文档需要的字段。
-
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/storage.ts" region="shape"
 ```
 
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/storage.ts" region="read-node"
+所有改动都经过 `change`，历史就在这里记。替换整个 `change`：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/steps/step1/src/editing.ts" region="change"
+
 ```
 
-替换 `serialize`、`parse`，再在其后插入 `readGraph`。前两个函数处理文档外壳，后一个函数把所有通过校验的节点和边组装为文档。
+再替换画布的三个回调，以及 `setParams`：
 
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/storage.ts" region="envelope"
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/steps/step1/src/editing.ts" region="canvas-changes"
+
 ```
 
-```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/storage.ts" region="read-graph"
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/steps/step1/src/editing.ts" region="set-params"
+
 ```
 
-运行 `pnpm lesson test 5.10` 应满足 8 条。展开「JSON 快照」并点「生成 JSON」，将 `edges` 里某条边的 `target` 改成不存在的 ID，再应用。画布应继续显示原图，底栏应指出悬空的连线。恢复正确的 ID，再把「读取制度」（`policy`）的 `position.y` 加 100。应用后应看见节点移到新位置，点一次「撤销」应回到原处。
+`setParams` 的第三个参数由 `ParamsForm.tsx` 传进来，打字时是参数名，点「添加分支」这类按钮时不传。拖动报的也是 `position` 变更，同样会带上 `key`，`record` 看到 `dragStart` 就不用它。
+
+最后是撤销和重做。在 `createEditing` 的 `return` 上面加一个函数，再替换那两个动作：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/steps/step1/src/editing.ts" region="go-body"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/steps/step1/src/editing.ts" region="undo-actions"
+
+```
+
+试一下：选中一个步骤，按住右方向键不放，再点一次「撤销」，它应该回到原处。判题应满足 **4 条**。
+
+### 第 2 步　快捷键和剪贴板
+
+编辑 `clip.ts`，把第一行的导入换成：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/clip.ts" lines="1-2"
+
+```
+
+替换 `pickSelected` 和 `insertCopy`：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/clip.ts" region="pick-selected"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/clip.ts" region="insert-copy"
+
+```
+
+`copyNode` 在 `workflow.ts` 里。不认识的步骤把文件原文存在 `data.raw`，编号也在里面，要一起换，否则保存时又写回旧编号。`freeShift` 在 `layout.ts` 里，它算出整组要往下挪多少。
+
+`useShortcuts.ts` 的全部内容换成下面两段：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/useShortcuts.ts" region="action-for"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/useShortcuts.ts" region="use-shortcuts"
+
+```
+
+`preventDefault()` 只在真的接手时调用。什么都没选中时按复制，浏览器照常处理。
+
+到 `editing.ts`，把 `./clip.ts` 的导入换成下面两行，再替换第 2 步的五个动作：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/steps/step2/src/editing.ts" lines="2-3"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/examples/steps/step2/src/editing.ts" region="clip-actions"
+
+```
+
+粘贴也走 `change`，自然就是一步，也经过同一套规则。试一下：复制两个步骤，到另一个标签页里粘贴。再把剪贴板里的内容粘贴到文本编辑器里，看看它是什么。判题应满足 **7 条**。
+
+### 第 3 步　布局和还缺什么
+
+编辑 `layout.ts`，在最上面加一行导入：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/layout.ts" lines="1-1"
+
+```
+
+替换 `columnsOf` 和 `arrange`，再在文件末尾加上 `sortBySource`：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/layout.ts" region="columns"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/layout.ts" region="arrange"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/layout.ts" region="sort-by-source"
+
+```
+
+每一列都以同一条横线为中线，分支和汇合就会上下对称。
+
+到 `editing.ts`，给 `./layout.ts` 的导入加上 `arrange`，替换 `layout`：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/editing.ts" region="layout-action"
+
+```
+
+然后是「还缺什么」。在 `rules.ts` 里把第一行的导入换成下面这行，替换 `problemsOf`：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/rules.ts" lines="1-1"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/rules.ts" region="problems-of"
+
+```
+
+最后在 `StepCard.tsx` 里，把 `./ParamsForm.tsx` 那一行导入换成下面三行，替换 `CardProblems`：
+
+```tsx file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/StepCard.tsx" lines="9-11"
+
+```
+
+```tsx file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/StepCard.tsx" region="card-problems"
+
+```
+
+试一下：删掉「读取制度」，两张卡片上应该各出现一句话，撤销以后消失。判题应满足 **10 条**。
+
+### 第 4 步　草稿和保存
+
+这一步只给要求。`draft.ts` 里已经有写草稿和删草稿的函数，别的标签页占着时该怎么做也写好了，`server.ts` 里有 `loadFlow` 和 `saveFlow`，界面上的按钮和提示也接好了。
+
+`draft.ts`：
+
+- `readDraft` 读出 `KEY` 下的内容，用 `readDocument` 检查。没有草稿返回 `undefined`；打不开的换一个键另存，删掉原来的，返回 `'unreadable'`。
+
+`saving.ts`：
+
+- `open`：有草稿就显示草稿，`saved` 仍是服务端的内容，`revision` 用草稿的 `base`。它和服务端现在的版本号不一样时，把后者写进 `conflict`。草稿打不开时，在 `message` 里说明。
+- `save`：没有改动就只说一声。有改动就带着 `revision` 调用 `saveFlow`，等待时 `saving` 为 `true`，这时再点不会发第二个请求。成功以后更新 `saved` 和 `revision`；版本号对不上时把对方的写进 `conflict`，画布上的内容不动；请求失败时说明没有保存成功。
+- `takeTheirs`：用 `load` 取回对方的内容，经过 `change` 换上，这样能撤销。
+- `keepMine`：把 `conflict` 当作版本号再存一次。
+- `syncDraft`：有改动就写草稿，把结果记进 `draftSaved`；没有改动就删掉草稿。保存和换成对方的以后都要调用它。
+
+`autosave.ts`：
+
+- 内容变了以后停 500 毫秒，调用 `syncDraft`。选中步骤不算变。
+- `visibilitychange` 变成 `hidden`、`beforeunload` 时，有还没写的马上写。草稿写不下来时拦住离开，写下来了就不拦。
+- 返回一个函数，取消所有监听。图还没打开时不能调用 `syncDraft`，它会以为没有改动，把上次的草稿删掉。
+
+写 `save` 时想清楚一件事：等服务端回应的 300 毫秒里，用户还在编辑，`saved` 应该是哪一份图？
+
+<details>
+<summary>参考写法</summary>
+
+`readDraft`，`readDocument` 加进 `./document.ts` 的导入：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/draft.ts" region="read-draft"
+
+```
+
+`saving.ts` 的导入补成这样：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/saving.ts" lines="1-8"
+
+```
+
+`save` 和 `keepMine` 只差一个版本号，相同的部分提出来，放在 `createSaving` 的 `return` 上面：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/saving.ts" region="send"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/saving.ts" region="open"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/saving.ts" region="save"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/saving.ts" region="conflict"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/saving.ts" region="sync-draft"
+
+```
+
+`send` 开头取出的 `nodes` 和 `edges` 就是发出去的那一份，回应到了以后用它们当 `saved`。这时再调用 `get()`，拿到的已经是后来改过的图。
+
+`autosave.ts`：
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/autosave.ts" lines="1-6"
+
+```
+
+```ts file="../../../../lessons/stage-5/5-10-workflow-editor/solution/src/autosave.ts" region="autosave"
+
+```
+
+`flush` 不只看计时器：上次没写成的，只要还有没保存的改动就再试一次。占着键的标签页可能已经保存过了。
+
+</details>
+
+判题应全部满足：
+
+```text title="运行输出（节选）"
+全部 13 条要求都满足了。
+```
 
 ## 常见错误
 
-### 一次撤销只退回几个像素
+### 拖动一次，要按几十下撤销才能退回去
 
-每批坐标都进了历史。把拖动开始时的文档留到松手，在这之间仅刷新 `present`。拖回原位也无需提交。
+每次 `onNodesChange` 都记了一步。拖动途中的节点带着 `dragging: true`，这时只记住开始之前的图，等它变回 `false` 再放进历史。
 
-### 撤销到起点，节点却已经在终点
+### 撤销一次删除，只回来步骤，连线没有回来
 
-旧快照和当前文档共享了被原地修改的位置对象。替换有变化的节点对象和坐标对象，让历史仍能读到原先坐标。
+画布把一次删除分成两次变更报给你，先连线、后节点，于是占了两步。在 `onBeforeDelete` 里一次删完并返回 `false`。把两次变更放进一个 `setTimeout` 里合并也能凑合，但那段时间里的其他编辑会被一起并进去。
 
-### 撤销后另做编辑，重做又跳回旧路线
+### 在输入框里按快捷键，动的是画布
 
-新编辑把旧的未来分支留了下来。在提交新文档时清空 `future`，把新的当前位置当作分叉点。
+监听在 `document` 上，没有看 `event.target`。用户想撤销刚打的字，画布却退回了上一步，刚打的字还在。复制和粘贴事件也要判断，很容易只改了 `keydown`。
 
-### 复制出两张卡片，却没有相连
+### 粘贴出来的连线接在原来的步骤上
 
-复制的是旧端点，或者只按一端是否被选中来决定复制。使用旧 ID 到新 ID 的映射查两次，两个端点都能映射才新增边。
+步骤换了新编号，连线的 `source` 或 `target` 还是旧的。画布不会报错，因为旧编号确实存在。看起来只是多了几条乱线，删掉副本时才发现原图也被改了。
 
-### 汇合节点与一条分支排到同一列
+### 自动布局以后，条件分支压住了下面的卡片
 
-第一次遇到节点就确定了它的列。每条边都要参与更新列号，直到节点入度归零才将它入队。
+行距写死了，样例里的卡片又碰巧差不多高。按 `measured` 里的实际高度往下排。测试时要放一张特别高的卡片，下面再放一张普通的。
 
-### 载入后有线从不存在的步骤出发
+### 保存成功以后，等的时候改的内容再也没存进去
 
-把能解析的 JSON 当成有效文档。逐条查端口、端点和成环情况，全部有效再替换画布。
+保存成功时用 `get()` 取现在的图当作 `saved`。等待途中的改动于是算成「已保存」，标记消失，草稿也删了，服务端却没有它。`await` 之前取出的才是发出去的那一份。所有「先发请求、回来再改状态」的代码都要问一遍：这段时间里状态可能变了吗？
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="节点起初在 x=0，拖动中的位置依次是 20、45、80，最后松手。按一次撤销后，x 是多少？"
-  options={['45，撤销最后一条位置通知', '0，回到这次拖动的起点', '20，回到第一条位置通知', '80，撤销时只处理选中状态']}
+  question="选中一个步骤，按 5 次右方向键，马上又拖了它一次。按本节的规则，撤销几次能回到最初的位置？"
+  options={['1 次', '2 次', '5 次', '6 次']}
   answer={2}
-  explanation="整次拖动只提交一次，位置通知只是预览。45 是把最后一条通知误当一笔操作时才会得到的结果。"
+  explanation="5 次方向键的操作、对象相同，又挨得近，合成一步。拖动以松手为界，自己算一步。"
 />
 
 <Quiz
   type="single"
-  question="文档原先是 A，编辑到 B，撤销回 A，随后编辑到 C。此时按重做会发生什么？"
-  options={['回到 B，保留所有分支', '回到 A，再从当前文档重新出发', '往返 B 和 C，按上一次访问时间选择', '保持 C，新的编辑清空了重做分支']}
-  answer={4}
-  explanation="B 原来位于 future。提交 C 时清空 future，重做已经没有目标。撤销仍可以回到 A。"
-/>
-
-<Quiz
-  type="single"
-  question="有 P → A → B → Q，只选 A 和 B。复制后要新增哪条连线？"
-  options={['A 的副本 → B 的副本', 'P → A 的副本和 B 的副本 → Q', '原 A → B 的副本', 'A 的副本 → 原 B']}
+  question="历史里直接存 nodes 数组，不做深拷贝，为什么撤销时不会拿到被改过的内容？"
+  options={[
+    '编辑时新建被改的节点，不动原来的对象',
+    '存进历史的数组会被自动冻结',
+    'React Flow 每次渲染都会复制一份节点',
+    '撤销时会用操作记录把它改回去',
+  ]}
   answer={1}
-  explanation="子图的边要求两端都在选区，再将两端指到副本。P、Q 只与选区有一端接触，复制时不会新建它们相连的边。"
+  explanation="这个做法成立的前提是所有编辑都不修改原对象。只要有一处写了 node.position.x = 10，历史里的那一份也跟着变了。"
+/>
+
+<Quiz
+  type="multi"
+  question="从聊天软件里复制了一段流程 JSON，粘贴到画布上。哪些处理是必要的？"
+  options={[
+    '用打开文件的那套规则检查整份内容',
+    '弹窗请用户授权读取剪贴板',
+    '给所有步骤和连线换新编号',
+    '只换和画布上重复的步骤编号，连线不用管',
+  ]}
+  answer={[1, 3]}
+  explanation="来源不可信，要完整检查。paste 事件里能直接读到内容，不用授权。步骤换了编号，连线的两端必须跟着换。"
 />
 
 <Quiz
   type="single"
-  question="有 A → B → D，另有 A → D。A 在第 0 列，按本课布局规则，D 放哪一列？"
-  options={['第 0 列，D 有两条入边', '第 1 列，可以直接从 A 到 D', '第 2 列，等 B 的依赖路径处理完', '第 3 列，因为全图中有三条边']}
-  answer={3}
-  explanation="B 在第 1 列，D 必须在 B 后一列。A → D 这条短路径不足以提前 D 的列号。"
-/>
-
-<Quiz
-  type="single"
-  question="载入的数据是合法 JSON、版本正确、每条边的端口也匹配。加入第三条边后，三条边连成了环。编辑器应该怎样处理？"
-  options={['应用前三条边，打开画布后让用户删掉其中一条', '拒绝整个载入，当前文档继续可用', '自动丢掉第三条边，提交另外两条', '先替换当前文档，按撤销时再报告错误']}
-  answer={2}
-  explanation="画布接受的是通过整体校验的文档。自动丢边会悄悄更改用户的工作流，拒绝后应该保留载入前的图。"
-/>
-
-<Quiz
-  type="single"
-  question="已经撤销一次，画布上有可重做的编辑。现在拖动节点又放回完全相同的坐标。此时重做按钮应怎样？"
-  options={['禁用，开始拖动等同新编辑', '禁用，松手一定产生历史', '启用，但先恢复拖动过程中经过的位置', '启用，文档没有变化所以保留原来的未来']}
+  question="A → B → C → D，另外还有一条 A → D。自动布局把 D 放在第几列（A 是第 1 列）？"
+  options={['第 1 列', '第 2 列', '第 3 列', '第 4 列']}
   answer={4}
-  explanation="比较最终坐标与拖动起点即可判断有没有新提交。经过的任何中间位置都属于预览。"
+  explanation="取所有上游里最靠右的一列再加一。D 的上游是 A（第 1 列）和 C（第 3 列），所以在第 4 列。"
+/>
+
+<Quiz
+  type="single"
+  question="刚拖上来一个「起草通知」，它的必接端口还空着。编辑器应该怎么做？"
+  options={[
+    '不让它留在画布上，直到接好线',
+    '可以保存，不能运行，在卡片上标出来',
+    '不让保存，请用户先接好线',
+    '等运行到这一步失败了再提示',
+  ]}
+  answer={2}
+  explanation="没画完是编辑途中的正常状态，要能存下来。但运行之前就能查出来的问题，不该等到运行时才失败。"
+/>
+
+<Quiz
+  type="single"
+  question="你从第 3 版开始改，保存时服务端已经是第 5 版。带着「基于第 3 版」保存，会怎样？"
+  options={[
+    '写成第 6 版，盖掉第 4、5 版',
+    '写成第 4 版，和对方的并存',
+    '服务端自动合并两边的改动',
+    '不写，返回现在是第 5 版',
+  ]}
+  answer={4}
+  explanation="版本号不一致，服务端不写。选「用我的覆盖」以后，才带着「基于第 5 版」再存一次，写成第 6 版。"
+/>
+
+<Quiz
+  type="multi"
+  question="关于离开页面，哪些说法是对的？"
+  options={[
+    '草稿写成功了，就不用再弹窗拦住用户',
+    'beforeunload 里可以自定义弹窗上的文字',
+    '只靠停手后的计时器写草稿，会丢掉最后一次改动',
+    '保存成功以后，本机草稿应该继续留着',
+  ]}
+  answer={[1, 3]}
+  explanation="弹窗文字由浏览器决定。改完马上关页面时计时器还没到，所以离开时要立刻写一次。保存成功后，自己写的草稿要删，否则下次打开又回到旧内容。"
 />
 
 ## 练习
 
-- 画布显示节点，添加按钮更新节点列表
-- 拖动期间持续预览，松手后只撤销一次
-- 撤销后编辑会清空旧分支，且历史文档保持原样
-- 拖回原位后松手不增加历史也不丢失重做
-- 复制子图换新节点和边的 ID，只复制内部连线
-- 自动布局让依赖从左到右，同层节点不重叠
-- 保存的工作流能恢复坐标和端口，并剥离额外字段
-- 拒绝坏 JSON、未知版本、重复 ID、悬空边和成环关系
+第 1 步，历史（4 条）：
+
+- 拖动一次只占一步撤销，拖动途中按撤销不管用
+- 拖出去又拖回原处不占一步，也不作废重做
+- 连续按方向键、连续打字各合成一步，停一会儿再来是新的一步
+- 删除步骤连同连线只占一步，撤销后再编辑会作废重做
+
+第 2 步，快捷键和剪贴板（3 条）：
+
+- 快捷键能撤销、重做、全选，焦点在输入框里时不管
+- 复制粘贴换新编号，只带选中步骤之间的连线，不压住别的卡片
+- 粘贴的内容先检查，不合规则的整份不收，剪切和粘贴各占一步
+
+第 3 步，布局和还缺什么（3 条）：
+
+- 自动布局让连线从左到右，卡片都不重叠，只占一步
+- 选中几个步骤时只排它们，其余步骤和视口不动
+- 缺接线、缺参数的步骤在卡片上标出来，补齐后标记消失
+
+第 4 步，草稿和保存（3 条）：
+
+- 没保存的改动写进草稿，重新打开能接着改，打不开的草稿不会被盖掉
+- 保存带上版本号，别人先保存过就提示冲突，由人选择用谁的
+- 等保存结果时的新改动仍算没保存，草稿写不下来时离开会提醒
+
+| 做完 | 满足 |
+| --- | --- |
+| 第 1 步 | 4 条 |
+| 第 2 步 | 7 条 |
+| 第 3 步 | 10 条 |
+| 第 4 步 | 13 条 |
 
 <Command step={1} title="开始练习" command="pnpm lesson start 5.10" />
-
 <Command step={2} title="判题" command="pnpm lesson test 5.10" />
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 5.10" />
 
-<Command step={3} title="查看自己的编辑器" command="pnpm lesson demo 5.10 --mine" />
+判题在真实的浏览器里拖动、按键、收发剪贴板事件，再看画布和本机存储。它不碰系统剪贴板。历史和布局怎么写都不限制，页面上已有的按钮名称、「保存状态」和「运行前要补上」这两个标签要保留，判题靠它们找到内容。`server.ts` 的存储格式和草稿的键也不要改。判一次约 10 秒。历史最多留 100 步，判题不检查。两台电脑同时编辑、真的断电，判题测不到。
+
+想继续练，给历史加一个面板，列出每一步做了什么，点一下就回到那一步。你会发现只有快照不够，还要在 `record` 时存下一句说明。
 
 ## 小结
 
-拖动期间刷新预览，结束时提交一次。不可变更新保存旧快照，撤销以后做新编辑会截断原来的重做分支。复制先重映射节点再处理内部边，布局按所有前置步骤确定列号。用同一套连接规则验证交互和载入，整份文档有效后才进入历史。
+- 一步撤销对应用户的一次操作。拖动以松手为界；方向键和打字按「操作、对象、间隔」合并；内容没变就不记，也不作废重做。
+- 快照直接存不可变的数组，和编辑中的图共用对象。每种改动都走 `change`，规则、历史和「还缺什么」都在那里处理。
+- 快捷键先看焦点。剪贴板里放的是同一种文件，粘贴前先检查，再换编号、改连线、找空处。
+- 结构不合法当场拒绝；没画完可以存，不能运行，标在对应的步骤上。
+- 「有没有改动」靠比较内容，不靠开关。草稿写在本机，一个键只放一份，不盖掉别的标签页的。保存带版本号，冲突交给人决定。
+
+[5.11](/stage-5/5-11-workflow-execution/) 把这里存下的文件发布成可以运行的版本，让步骤随着执行亮起来。
 
 ## 延伸阅读
 
-- [React Flow 的节点变更与拖动回调](https://reactflow.dev/api-reference/react-flow)
-- [React Flow 的防止成环示例](https://reactflow.dev/examples/interaction/prevent-cycles)
-- [React Flow 的保存和恢复示例](https://reactflow.dev/examples/interaction/save-and-restore)
+- [React Flow：布局库的对比](https://reactflow.dev/learn/layouting/layouting)
+- [React Flow：ReactFlow 组件的全部参数](https://reactflow.dev/api-reference/react-flow)
+- [MDN：ClipboardEvent](https://developer.mozilla.org/en-US/docs/Web/API/ClipboardEvent)
+- [MDN：beforeunload 事件](https://developer.mozilla.org/en-US/docs/Web/API/Window/beforeunload_event)
+- [MDN：visibilitychange 事件](https://developer.mozilla.org/en-US/docs/Web/API/Document/visibilitychange_event)
+- [Yjs 文档](https://docs.yjs.dev/)
