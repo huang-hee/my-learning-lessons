@@ -1,10 +1,15 @@
 import argparse
 import sqlite3
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, TypedDict
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
+from mcp.server.auth.provider import TokenVerifier
+from mcp.server.auth.settings import AuthSettings
 from pydantic import Field
+from starlette.applications import Starlette
 
 
 # region report
@@ -18,26 +23,54 @@ ReportId = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
 # endregion report
 
 
+# region rules
+@dataclass(frozen=True)
+class TokenRules:
+    """服务只认这样的令牌：谁签发的、签发给谁用、用哪把公钥验签。"""
+
+    issuer: str
+    resource: str
+    public_key: str
+
+
+# endregion rules
+
+
 # region database
 def open_reports_db(db_path: Path) -> sqlite3.Connection:
-    raise NotImplementedError("请补上只读连接")
+    raise NotImplementedError("第 2 步再写：打开只读连接")
 
 
 def lookup_report(db_path: Path, owner: str, report_id: str) -> Report | None:
-    raise NotImplementedError("请补上按归属查报销单")
+    raise NotImplementedError("第 2 步再写：按用户和编号查询")
 
 
 # endregion database
 
 
 # region tool
-def create_server(db_path: Path, owner: str) -> FastMCP:
-    server = FastMCP("报销单查询", log_level="WARNING")
-    # 在这里注册工具。
+def create_server(
+    db_path: Path,
+    owner_of: Callable[[], str],
+    *,
+    auth: AuthSettings | None = None,
+    token_verifier: TokenVerifier | None = None,
+) -> MCPServer:
+    server = MCPServer("报销单查询", log_level="WARNING", auth=auth, token_verifier=token_verifier)
+
+    # 第 1 步在这里注册 get_report
     return server
 
 
 # endregion tool
+
+
+# region http
+def create_http_app(db_path: Path, rules: TokenRules) -> Starlette:
+    raise NotImplementedError("第 4 步再写：把服务放到 HTTP 上")
+
+
+# endregion http
 
 
 # region main
@@ -46,7 +79,7 @@ def main() -> None:
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--owner", required=True)
     args = parser.parse_args()
-    create_server(args.db, args.owner).run(transport="stdio")
+    create_server(args.db, lambda: str(args.owner)).run(transport="stdio")
 
 
 if __name__ == "__main__":

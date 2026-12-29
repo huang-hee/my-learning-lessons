@@ -1,4 +1,4 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 
 export const directories = {
@@ -22,7 +22,8 @@ export function createDirectoryServer(directory: Directory): McpServer {
     'lookup',
     {
       description: directory === 'travel' ? '按编号查询差旅制度' : '按编号查询福利制度',
-      inputSchema: { code: z.string().regex(/^[A-Z][0-9]{2}$/) },
+      inputSchema: z.object({ code: z.string().regex(/^[A-Z][0-9]{2}$/) }),
+      annotations: { readOnlyHint: true },
     },
     ({ code }) => {
       const title = directories[directory].get(code);

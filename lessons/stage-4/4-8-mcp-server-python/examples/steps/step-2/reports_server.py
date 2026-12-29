@@ -1,13 +1,18 @@
 import argparse
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, TypedDict
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server import MCPServer
+from mcp.server.auth.provider import TokenVerifier
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
+from starlette.applications import Starlette
 
 
 # region report
@@ -19,6 +24,19 @@ class Report(TypedDict):
 
 ReportId = Annotated[str, Field(strict=True, min_length=1, max_length=64)]
 # endregion report
+
+
+# region rules
+@dataclass(frozen=True)
+class TokenRules:
+    """服务只认这样的令牌：谁签发的、签发给谁用、用哪把公钥验签。"""
+
+    issuer: str
+    resource: str
+    public_key: str
+
+
+# endregion rules
 
 
 # region database
@@ -44,13 +62,19 @@ def lookup_report(db_path: Path, owner: str, report_id: str) -> Report | None:
 
 
 # region tool
-def create_server(db_path: Path, owner: str) -> FastMCP:
-    server = FastMCP("报销单查询", log_level="WARNING")
+def create_server(
+    db_path: Path,
+    owner_of: Callable[[], str],
+    *,
+    auth: AuthSettings | None = None,
+    token_verifier: TokenVerifier | None = None,
+) -> MCPServer:
+    server = MCPServer("报销单查询", log_level="WARNING", auth=auth, token_verifier=token_verifier)
 
-    @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
+    @server.tool(annotations=ToolAnnotations(read_only_hint=True))
     def get_report(report_id: ReportId) -> Report:
-        """按编号查询当前报销单归属下的状态和金额。"""
-        report = lookup_report(db_path, owner, report_id)
+        """按编号查询当前用户自己的一张报销单，返回审批状态和金额（单位：分）。"""
+        report = lookup_report(db_path, owner_of(), report_id)
         if report is None:
             raise ToolError("未找到报销单")
         return report
@@ -61,13 +85,21 @@ def create_server(db_path: Path, owner: str) -> FastMCP:
 # endregion tool
 
 
+# region http
+def create_http_app(db_path: Path, rules: TokenRules) -> Starlette:
+    raise NotImplementedError("第 4 步再写：把服务放到 HTTP 上")
+
+
+# endregion http
+
+
 # region main
 def main() -> None:
     parser = argparse.ArgumentParser(description="只读报销单 MCP 服务")
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--owner", required=True)
     args = parser.parse_args()
-    create_server(args.db, args.owner).run(transport="stdio")
+    create_server(args.db, lambda: str(args.owner)).run(transport="stdio")
 
 
 if __name__ == "__main__":

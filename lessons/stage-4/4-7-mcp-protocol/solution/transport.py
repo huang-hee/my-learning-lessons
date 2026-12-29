@@ -1,19 +1,26 @@
-"""本节的 JSON-RPC 外壳和 stdio 收发循环。"""
+"""JSON-RPC 的外壳和 stdio 收发循环。课程写好的，不用改。"""
 
 import json
 import sys
+import traceback
 from collections.abc import Callable
-from io import TextIOWrapper
-from typing import Never, TextIO
+from typing import BinaryIO, Never, TextIO
 
 type JsonObject = dict[str, object]
-type Handler = Callable[[str, JsonObject, bool], JsonObject | None]
+type Handler = Callable[[str, JsonObject], JsonObject]
 
 
 class ProtocolError(Exception):
-    def __init__(self, code: int, message: str) -> None:
+    """请求本身有问题，用顶层 error 回答。"""
+
+    def __init__(self, code: int, message: str, data: object = None) -> None:
         super().__init__(message)
         self.code = code
+        self.data = data
+
+    def payload(self) -> JsonObject:
+        error: JsonObject = {"code": self.code, "message": str(self)}
+        return error if self.data is None else {**error, "data": self.data}
 
 
 def object_params(raw: object) -> JsonObject:
@@ -22,58 +29,52 @@ def object_params(raw: object) -> JsonObject:
     return dict(raw)
 
 
-def error_reply(request_id: str | int, error: ProtocolError) -> JsonObject:
-    return {
-        "jsonrpc": "2.0",
-        "id": request_id,
-        "error": {"code": error.code, "message": str(error)},
-    }
-
-
 def reject_non_json(token: str) -> Never:
     raise ValueError(f"JSON 不支持 {token}")
 
 
-# region wire
+# region answer
+def answer(handle: Handler, line: bytes, diagnostics: TextIO) -> JsonObject | None:
+    """一行输入对应的应答。通知不用回；认不出是谁发的请求，也没法回。"""
+    try:
+        message = json.loads(line.decode("utf-8"), parse_constant=reject_non_json)
+        request_id = message.get("id")
+    except (ValueError, RecursionError, AttributeError) as error:
+        print(f"丢弃一行，不是 JSON 对象：{error}", file=diagnostics)
+        return None
+    if type(request_id) is not int and not isinstance(request_id, str):
+        return None
+
+    reply: JsonObject = {"jsonrpc": "2.0", "id": request_id}
+    try:
+        method = message.get("method")
+        if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+            raise ProtocolError(-32600, "不是 JSON-RPC 2.0 的请求")
+        result = handle(method, object_params(message.get("params", {})))
+        json.dumps(result)
+        return {**reply, "result": result}
+    except ProtocolError as error:
+        return {**reply, "error": error.payload()}
+    except Exception:
+        traceback.print_exc(file=diagnostics)
+        return {**reply, "error": {"code": -32603, "message": "服务内部错误"}}
 
 
-def serve(handle: Handler, source: TextIO, output: TextIO, diagnostics: TextIO) -> None:
+# endregion answer
+
+
+# region serve
+def serve(handle: Handler, source: BinaryIO, output: BinaryIO, diagnostics: TextIO) -> None:
     for line in source:
-        try:
-            message = object_params(json.loads(line, parse_constant=reject_non_json))
-            method = message.get("method")
-            request_id = message.get("id")
-            is_notification = "id" not in message
-            if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
-                raise ValueError("缺少版本或方法名")
-            if not is_notification and (
-                type(request_id) is not int and not isinstance(request_id, str)
-            ):
-                raise ValueError("请求 id 必须是整数或字符串")
-        except (ValueError, ProtocolError) as error:
-            print(f"丢弃无法识别的消息：{error}", file=diagnostics)
-            continue
-
-        try:
-            result = handle(method, object_params(message.get("params", {})), is_notification)
-        except ProtocolError as error:
-            if isinstance(request_id, (int, str)):
-                print(
-                    json.dumps(error_reply(request_id, error), ensure_ascii=False),
-                    file=output,
-                    flush=True,
-                )
-            continue
-        if isinstance(request_id, (int, str)):
-            reply = {"jsonrpc": "2.0", "id": request_id, "result": result}
-            print(json.dumps(reply, ensure_ascii=False), file=output, flush=True)
+        reply = answer(handle, line, diagnostics)
+        if reply is not None:
+            text = json.dumps(reply, ensure_ascii=False)
+            output.write(text.encode("utf-8", errors="backslashreplace") + b"\n")
+            output.flush()
 
 
-# endregion wire
+# endregion serve
 
 
 def run(handle: Handler) -> None:
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
-        if isinstance(stream, TextIOWrapper):
-            stream.reconfigure(encoding="utf-8")
-    serve(handle, sys.stdin, sys.stdout, sys.stderr)
+    serve(handle, sys.stdin.buffer, sys.stdout.buffer, sys.stderr)

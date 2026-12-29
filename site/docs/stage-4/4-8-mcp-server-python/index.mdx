@@ -2,10 +2,11 @@
 lesson: '4.8'
 language: python
 goals:
-  - 写出能通过 stdio 公布并调用工具的 Python MCP Server
-  - 写出同时限定编号和归属的 SQLite 只读查询
-  - 判断工具输入、宿主配置和 HTTP 身份凭证分别在哪一层生效
-  - 说清参数不合法、查无可见记录和数据库故障怎样返回给客户端
+  - 用官方 Python SDK 写一个 MCP 服务，说清工具的描述和参数限制从哪里来
+  - 写出按用户隔离的只读查询，说清用户身份为什么不能放进工具参数
+  - 区分参数不对、查不到和数据库故障，让客户端和日志各看到该看的
+  - 把同一个服务放到 HTTP 上，用令牌确认是谁在查、有没有权限
+  - 判断一个令牌该收下、回 401 还是回 403
 prerequisites:
   - '3.12'
   - '4.7'
@@ -13,224 +14,416 @@ prerequisites:
 
 ## 为什么需要
 
-小林在报销助手里问「帮我查 BX-07 审到哪了」。小余也有一张 BX-07，两张单的状态和金额不同。如果工具只按编号查，就有可能把小余的单子交给小林。即使界面藏起多余字段，工具返回给模型的数据已经出去了。
+公司的报销单存在数据库里。小林想在助手里问「帮我查 BX-07 审到哪了」，于是你给助手写了一个查询工具。小余也有一张 BX-07，编号由各人自己从 01 开始排。如果工具只按编号查，小林就可能看到小余的金额。
 
-这节课给助手接一个真正的本地 MCP Server。它只允许按编号读取报销单状态和金额。先在仓库根目录跑一遍参考答案：
+[4.7](../4-7-mcp-protocol/) 手写过一个 MCP 服务，协议部分占了大半代码。这节课把协议交给官方 SDK，你只写业务：查什么、谁能查、查不到怎么说。然后把同一个服务放到 HTTP 上，让两个人用各自的令牌来查。
+
+先从仓库根目录运行参考答案：
 
 ```bash
 pnpm lesson demo 4.8
 ```
 
-```text title="运行输出（节选）"
-① 连接本地 MCP Server
-协议版本：2025-11-25
+```text title="运行输出（examples/demo.py，节选）"
+第 1 幕　启动本机服务，看有哪些工具
+协议版本：2026-07-28
 工具：get_report
-② 普通编号和带引号的编号
+第 2 幕　普通编号和带引号的编号
 BX-07 → {"report_id": "BX-07", "status": "待审核", "total_cents": 23500}
 BX'08 → {"report_id": "BX'08", "status": "已通过", "total_cents": 8500}
-③ 只查启动时绑定的归属
+第 3 幕　别人的报销单，和不存在的报销单
 BX-09 → 工具错误：Error executing tool get_report: 未找到报销单
 BX-00 → 工具错误：Error executing tool get_report: 未找到报销单
-④ 数据库故障
+第 4 幕　数据库文件不见了
 BX-07 → 工具错误：Error executing tool get_report: 报销单暂时无法查询
+第 5 幕　放到 HTTP 上，两个人各用自己的令牌
+xiaolin 的令牌：BX-07 → {"report_id": "BX-07", "status": "待审核", "total_cents": 23500}
+xiaoyu 的令牌：BX-07 → {"report_id": "BX-07", "status": "已通过", "total_cents": 6100}
 ```
 
-示例客户端起了真实子进程，并通过 MCP 调用了工具。报销单是临时 SQLite 文件里的虚构数据，示例结束时会清理。第一次需要安装锁定的依赖，此后运行不需要模型、网络服务或密钥。第 4.9 节会把同一套发现和调用流程用在多个 MCP Server 上。
+第 4 幕运行时，屏幕上还会出现一段 Python 的错误堆栈。那是服务写到标准错误的日志，是故意的，后面会讲。演示用的数据都是临时造的，用完就删。
+
+<Note>后面的示例都在课程目录 `lessons/stage-4/4-8-mcp-server-python` 下运行，命令是 `uv run python examples/<文件名>.py`。它们只访问本机。</Note>
 
 ## 原理
 
-### Python 函数怎样变成 MCP 工具
+### 一个函数怎样变成工具
 
-[4.7 MCP 协议](../4-7-mcp-protocol/)里客户端先初始化，再通过 `tools/list` 发现工具。这次用 Python SDK 的 `FastMCP` 在服务端注册函数。SDK 负责 stdio 消息、初始化和参数校验。普通 Python 类型标注主要供类型检查器使用，这里 SDK 还会读取标注，生成工具的输入 Schema，即对参数形状的描述。
+SDK 里代表服务的类叫 `MCPServer`。给一个普通函数加上 `@server.tool()`，它就成了工具：
 
-输入只有 `report_id`。工具文档字符串给客户端描述用途，`ReportId` 用 `Annotated` 把 Pydantic 的校验条件附在字符串类型上。严格模式要求传字符串，长度在 1 到 64。用 TypeScript 类比，`TypedDict` 像描述对象字段的类型，但 SDK 会读取这个 Python 返回类型，生成结构化输出。客户端可从 `structuredContent` 取结构化结果，省去从说明文字里提取金额。这里的 `total_cents` 以整数分为单位，示例里的 23500 代表 235 元。
-
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/starter/reports_server.py" region="report"
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/schema.py" region="schema"
 ```
 
-### 编号可以来自模型，归属由启动配置绑定
+```text title="运行输出（examples/schema.py）"
+描述： 按编号查询当前用户自己的一张报销单，返回审批状态和金额（单位：分）。
+输入： {"report_id": {"maxLength": 64, "minLength": 1, "type": "string"}}
+必填： ['report_id']
+输出： ['report_id', 'status', 'total_cents']
+调用 {'report_id': 'BX-07'}
+  函数执行了
+调用 {'report_id': 7}
+  Input should be a valid string [type=string_type]
+调用 {'report_id': ''}
+  String should have at least 1 character [type=string_too_short]
+调用 {}
+  Field required [type=missing]
+```
 
-发起查询的编号和确定可访问的报销单归属，是两件事。这里运行 MCP 客户端的宿主负责启动服务，并用 `--owner xiaolin` 绑定本次服务进程的归属。模型只能提出「查询这个编号」，宿主将它装进工具请求。收到请求后，工具从 `create_server` 的外层作用域读到已经绑定的归属。
+4.7 里手写的 `inputSchema`，现在由 SDK 从函数签名生成：
+
+- 函数名成为工具名，文档字符串成为描述。
+- 参数的类型标注成为 `inputSchema`。`ReportId` 用 `Annotated` 在 `str` 上附加了长度限制。这是 Python 的一种写法：类型还是 `str`，后面的 `Field(...)` 是给 Pydantic 看的备注。
+- 返回值的类型标注成为 `outputSchema`。结果会同时放进给模型看的文本和 `structuredContent`，程序直接取后者，不用从文字里抠数字。
+
+TypeScript 的类型在运行时就没了，所以要再写一份 Zod。Python 的标注在运行时还在，SDK 能读到，写一份就够。
+
+后三次调用里，「函数执行了」都没有出现。参数不合格，SDK 直接返回工具错误，你的函数不会被调用。
+
+`strict=True` 的意思是不要替调用方转换类型。对编号这样的字符串字段，写不写都一样，数字 7 本来就不会变成 `"7"`。会被转换的是反过来的情况：参数标成 `int`，模型却填了 `"7"`，Pydantic 默认会当成 7 收下。以后给工具加金额、数量这类参数时，写上它，宁可让模型重新填，也不要替它猜。
+
+### 描述是写给模型看的
+
+模型决定要不要调用一个工具，只看名字、描述和参数。三条写法上的建议：
+
+- 说清查的是谁的、返回什么、单位是什么。「查询报销单」会让模型以为能查所有人的；不写「单位：分」，它就可能把 23500 说成两万多元。
+- 写清楚什么时候不该用。有两个相近的工具时，这一条最管用。
+- 不要把内部信息写进去，比如表名、服务器地址。描述会原样进入每一次模型请求。
+
+描述写得好不好，判题查不出来，它只看有没有写。真正的检验是接上真实的模型，拿不同的问法试，看它该调用时调不调、不该调用时会不会乱调。[4.9](../4-9-mcp-typescript/) 的 Agent 可以接真实模型，到时候再回来改描述。
+
+注解 `read_only_hint=True` 告诉客户端「这个工具不改数据」，客户端可以据此决定要不要弹窗问用户。它只是一个声明，没有约束力。写错了，或者恶意服务故意写错，协议不会拦。真正保证只读的，是后面的数据库连接。
+
+### 模型给编号，连接给身份
+
+查询需要两个值：查哪张单，和谁在查。它们的来源必须分开。
 
 <Figure
   name="stage-4/4-8-mcp-server-python/report-access"
-  alt="两条输入汇入 get_report。工具请求带报销单编号，可信宿主在启动时指定归属。SQLite 使用只读连接，同时按归属和编号查询。"
-  caption="图 1　归属从宿主启动配置进入查询"
+  alt="工具参数提供报销单编号，由模型填写。当前用户来自连接方式：stdio 上是启动参数 owner，HTTP 上是令牌里的 sub。两个值在 get_report 里合到一起，作为绑定参数交给 SQLite 只读连接。"
+  caption="图 1　编号和用户从两条路进入查询"
 />
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/client.py" region="connect"
+编号由模型填写。模型的输入里有用户的话、网页的内容、别的工具的结果，任何一处都可能诱导它换一个编号，所以它填的值一律当成不可信的输入。
+
+用户身份如果也做成工具参数，模型写 `owner: xiaoyu` 就能看小余的单。所以它不能出现在参数里，要从连接本身得到。`create_server` 收下一个函数 `owner_of`，用到时才去问当前用户是谁，两种传输各给各的答案：
+
+| | stdio | HTTP |
+| --- | --- | --- |
+| 谁启动服务 | 用户自己的客户端，一人一个进程 | 运维，所有人共用一个进程 |
+| 用户从哪来 | 启动参数 `--owner` | 每个请求带的令牌 |
+| 怎么防冒充 | 不用防，进程本来就是用这个人的权限在跑 | 验证令牌的签名 |
+
+stdio 上如果服务要访问别的系统，凭证通过环境变量传给它。官方客户端默认只把 `PATH`、`HOME` 这样的少数几个环境变量交给子进程，其他的要在配置里写明，免得把你终端里的密钥都带过去。
+
+### 查询的三道限制
+
+就算身份对了，查询本身也可能漏数据。这节课加了三道限制，每一道管一件事。
+
+**编号当数据，不当代码。** 把编号拼进 SQL 字符串，编号里的引号就成了 SQL 的一部分：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/unsafe_sql.py" region="sql"
 ```
 
-这里的 `connect` 先启动子进程，再进入 MCP 会话并调用 `initialize()`。离开 `async with` 时客户端会关闭会话并清理子进程。示例中的 `owner` 由客户端脚本指定，工具参数里加一个 `owner` 不会改写它。
-
-这套安排依赖可信的本地启动者。`--owner` 是练习中的身份绑定，知道文件路径、能以同一系统账户运行程序的人仍可以直接读练习库或重启进程。远程、多用户的 Streamable HTTP 服务需要先验证请求凭证，从可信身份与应用权限数据中确定账户归属，再把归属用于同一条数据库查询。受保护的 HTTP MCP 服务还需验证访问令牌，确认令牌由受信任的授权服务器签发，且明确面向本 MCP 服务。MCP 规范为 HTTP 定义了授权流程，stdio 则由宿主配置运行时凭证。可回看 [3.10 的 HTTP 鉴权](../../stage-3/3-10-fastapi/) 和 [MCP 令牌处理规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#token-handling)。
-
-### 三个限制各管一层
-
-SQLite 把数据库保存在文件里，标准库的 `sqlite3` 能直接打开。示例数据里，`(owner, report_id)` 一起确定一行，两位使用者可以有同一个编号。打开数据库时限定连接只读，执行这次固定查询时限定行和列。
-
-| 限制 | 解决的问题 |
-| --- | --- |
-| 只读连接 | SQLite 拒绝通过这条连接修改打开的数据库文件，缺少文件时也不会创建 |
-| 固定 SQL 与参数绑定 | `BX'08` 是编号里的普通文本，引号不会被当作 SQL 的一部分 |
-| 明确行和列 | 只返回当前归属的这张单，以及允许展示的三个字段 |
-
-`readOnlyHint` 是 MCP 工具声明里的提示，客户端可用它描述操作。实际只读由 SQLite 连接和应用的固定查询落实。只读连接仍能读取文件里的其他记录，所以 `WHERE` 必须明确限定归属，`SELECT` 也必须列出可见字段。
-
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/sample_data.py" region="seed"
+```text title="运行输出（examples/unsafe_sql.py）"
+编号是 BX'08
+  拼接：near "08": syntax error
+  绑定：[('xiaolin', "BX'08")]
+编号是 x' OR '1'='1
+  拼接：[('xiaolin', "BX'08"), ('xiaolin', 'BX-07'), ('xiaoyu', 'BX-07'), ('xiaoyu', 'BX-09')]
+  绑定：[]
 ```
 
-### 错误信息应该告诉客户端下一步能做什么
+第一个编号是正常数据，拼接已经报错。第二个编号是构造出来的，拼接的查询条件变成了「……或者 1 等于 1」，所有人的单都出来了。用 `?` 占位，编号永远只是一个值。
 
-看示例的第三幕。BX-09 属于小余，BX-00 在练习库里没有记录。小林对两次查询都看到「未找到报销单」，这样响应内容不会透露其他归属是否有这张单。
+**行和列都写明。** `WHERE owner = ? AND report_id = ?` 限定行，`SELECT` 只列出三个能给人看的字段。表里还有 `internal_note`，写成 `SELECT *` 就会一起带出去。先查出来再在 Python 里过滤也不行，漏一处就泄露一处。
 
-| 场景 | 客户端看到什么 |
+**连接只读。** 用 `file:…?mode=ro` 打开，SQLite 会拒绝一切写入。它还有个顺带的好处：文件路径写错时直接报错。默认的打开方式会悄悄建一个空文件，接着报「没有这张表」，让人往错误的方向查。
+
+换成 PostgreSQL 也是同样的思路：给服务单独建一个数据库账号，只授予这几张表的 `SELECT` 权限。
+
+### 出错时，两边各看什么
+
+工具失败时有两个读者。模型要知道下一步能做什么，维护的人要知道为什么坏了。`failures.py` 用四种方式让工具失败：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/failures.py" region="failures"
+```
+
+```text title="运行输出（examples/failures.py）"
+not_found：is_error=True，Error executing tool not_found: 未找到报销单
+crashed：is_error=True，Error executing tool crashed
+leaked：is_error=True，Error executing tool leaked: unable to open /data/finance/reports.sqlite
+no_such_tool：is_error=True，Unknown tool: no_such_tool
+```
+
+抛 `ToolError` 表示「这种失败我料到了」，文字会原样交给客户端。抛别的异常，SDK 只说工具执行失败，把堆栈写进日志。这个默认做法很稳妥，能防住第二种情况里的服务器路径。
+
+但是第三种写法又把它放了出来：捕获异常，再把 `str(error)` 交给 `ToolError`。正确的做法是给客户端一句固定的话，把真正的原因写进日志：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" lines="85-87"
+```
+
+`exc_info=error` 会把堆栈一起写进日志。少了它，日志里只有一句「查询失败」，看不出是文件没了、表没建，还是被锁住了。
+
+还有一处容易忽略：查别人的单，和查一张不存在的单，回答必须一模一样。如果前者说「没有权限」，换着编号问一遍，就知道哪些编号有人用了。
+
+### 慢查询会不会卡住别人
+
+服务用一个事件循环处理所有请求。[3.9](../../stage-3/3-9-asyncio/) 讲过，在事件循环里做阻塞的事，别人都得等。那同步的 `sqlite3` 查询要不要紧？
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/blocking.py" region="blocking"
+```
+
+```text title="运行输出（examples/blocking.py，数字取决于机器）"
+plain：三个一起调用，共 0.4 秒
+blocks_everyone：三个一起调用，共 0.9 秒
+in_thread：三个一起调用，共 0.3 秒
+```
+
+普通的 `def` 函数，SDK 会放到线程里执行，三个查询同时进行。写成 `async def` 却在里面直接做阻塞的查询，三个就排成了一队，期间服务什么都回答不了。
+
+所以记住一条：函数里没有 `await`，就写 `def`。用了异步的数据库驱动再写 `async def`。判题最后一条要求会查数据库是在哪个线程里打开的，在事件循环的线程里打开就不通过。别的阻塞写法它看不出来，比如 `async def` 里的 `time.sleep`，或者用一个早就打开的连接直接查，要靠你自己留意。
+
+### 放到 HTTP 上：谁在查
+
+HTTP 服务谁都连得上，每个请求都要自己证明身份，办法是在请求头里带一个令牌：`Authorization: Bearer <令牌>`。
+
+令牌由单独的登录系统签发，MCP 服务只负责验。[2.14](../../stage-2/2-14-auth/) 讲过 JWT 和 OAuth，这里是同一套东西，只是这次你站在被访问的那一边。
+
+<Figure
+  name="stage-4/4-8-mcp-server-python/token-check"
+  alt="客户端先不带令牌调用，报销单服务回 401 并告诉它去哪里登录。客户端到登录系统登录，说明要用哪个服务，得到带有 sub、aud、scope、exp 的令牌。再次调用时，服务验签名、签发方、受众和过期时间，再看 scope，然后返回按 sub 查到的报销单。"
+  caption="图 2　令牌从登录系统来，由报销单服务验"
+/>
+
+这节课的令牌是 JWT：一段 JSON，加上登录系统用私钥做的签名。服务手里只有公钥，能验不能造。里面的每一项都有人检查：
+
+| 字段 | 意思 | 不检查会怎样 |
+| --- | --- | --- |
+| 签名 | 内容没有被改过，确实是登录系统发的 | 谁都能自己写一个 |
+| `iss` | 谁签发的 | 测试环境的令牌能用到正式环境 |
+| `aud` | 给哪个服务用的 | 别的服务的令牌也能用来查报销单 |
+| `exp` | 什么时候过期 | 泄露一次，永远有效 |
+| `sub` | 哪个用户 | 不知道该查谁的 |
+| `scope` | 允许做什么 | 只授权了看资料的应用，也能查报销单 |
+
+`aud` 最容易漏，因为不查它，一切看上去都正常。可是这样一来，用户在一个不起眼的小服务上登录过，那个服务的主人就能拿着收到的令牌，到你这里来查他的报销单。
+
+反过来，你也不能把收到的令牌转发给下游的接口。它是签发给你的，下游如果认它，说明下游没有检查 `aud`。服务要调用别的系统，就用自己的身份，或者找登录系统换一个新的令牌。
+
+验证的结果分两种：
+
+- **401**：不知道你是谁。没带令牌，或者令牌验不过。
+- **403**：知道你是谁，但是令牌里没有这个权限。原样再登录一次没有用，要重新授权，把缺的那一项权限也要来。
+
+```text title="运行输出（examples/status_codes.py）"
+没带令牌：401
+  WWW-Authenticate: Bearer
+    resource_metadata="http://127.0.0.1:端口/.well-known/oauth-protected-resource/mcp"
+签发给邮件服务的令牌：401
+  WWW-Authenticate: Bearer
+    error="invalid_token"
+    error_description="Authentication required"
+    resource_metadata="http://127.0.0.1:端口/.well-known/oauth-protected-resource/mcp"
+没有查询权限：403
+  WWW-Authenticate: Bearer
+    error="insufficient_scope"
+    error_description="Required scope: reports:read"
+    resource_metadata="http://127.0.0.1:端口/.well-known/oauth-protected-resource/mcp"
+    scope="reports:read"
+合格的令牌：200
+去哪里登录：["https://login.example.com/"]
+```
+
+状态码下面是 `WWW-Authenticate` 响应头，示例把它拆成一项一行。`resource_metadata` 指向一个公开的地址，里面写着该去哪个登录系统，客户端据此就能自己弹出登录页。403 里还多了一项 `scope`，写的是缺哪个权限，配好了登录的官方客户端会带上它去重新授权。如果登录系统不肯给，才需要用户去找管理员申请。这些响应头 SDK 都替你写好了，你要写的是验令牌的那一段。
+
+这些检查发生在协议处理之前。令牌不合格，请求根本到不了 `get_report`。
+
+### 旧版 SDK 的写法
+
+网上很多教程用的是第 1 版 SDK，类名叫 `FastMCP`。这节课用的是第 2 版，主要的差别是：
+
+| 第 1 版 | 第 2 版 |
 | --- | --- |
-| 报销单编号长达 65 个字符 | 参数校验的工具错误，可以改编号 |
-| 查不到当前归属的记录 | 工具错误「未找到报销单」 |
-| 缺库或缺表 | 工具错误「报销单暂时无法查询」 |
+| `from mcp.server.fastmcp import FastMCP` | `from mcp.server import MCPServer` |
+| `ClientSession` 加上手动 `initialize()` | `Client(...)`，进入 `async with` 就能用 |
+| `result.isError`、`structuredContent` | `result.is_error`、`structured_content` |
+| 只说 2025-11-25 及更早的协议 | 新旧协议都能回答 |
 
-这些响应是工具结果，SDK 把异常转换成 `isError: true`。4.7 里看到的 JSON-RPC `error` 是协议层的消息，比如方法不存在。服务端遇到数据库故障时，只给工具调用者一个稳定提示，并在标准错误记录故障。stdio 的标准输出要留给 MCP 消息。[MCP 工具错误](https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling) · [stdio 消息规则](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio)
+最后一行很实用：用 SDK 写的服务，旧版客户端也连得上，不用自己写两套。
 
 ## 动手写
 
-在仓库根目录运行 `pnpm lesson start 4.8`，三步都修改 `workspace/4.8/reports_server.py`。每步改完仍在根目录执行 `pnpm lesson test 4.8`。起始代码能接收初始化请求，工具列表为空，判题满足 0/7 条。
+<Command step={1} title="开始练习" command="pnpm lesson start 4.8" />
 
-### 第一步，注册工具和参数契约
+只改 `workspace/4.8/reports_server.py`。`Report`、`ReportId`、`TokenRules` 和 `main` 已经写好，不用动。
 
-在文件顶部的 `FastMCP` 导入后面加上 `ToolError` 和 `ToolAnnotations` 两条导入。
+### 第 1 步　注册工具
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step1/reports_server.py" lines="7-8"
+在导入区加上两行：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step-1/reports_server.py" lines="11-12"
 ```
 
-替换 `create_server`。用 `@server.tool` 注册内部函数 `get_report`。装饰器在创建函数时把它登记到实例上，函数仍可照常执行。先让一个有效的查询返回「尚未接通」，看看参数错误是不是会在函数执行之前就被拦住。
+然后在 `create_server` 里注册 `get_report`。先不查数据库，看看参数检查是不是已经生效：
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step1/reports_server.py" region="tool"
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step-1/reports_server.py" region="tool"
 ```
 
-现在 `pnpm lesson demo 4.8 --mine` 能发现 `get_report`，能通过工具错误看见「报销单查询尚未接通」。判题应满足 2/7 条。
+运行 `pnpm lesson test 4.8`，应满足 **2/10** 条。
 
-### 第二步，打开只读连接并查询归属下的报销单
+### 第 2 步　只读地查自己的单
 
-在文件开头的标准库导入区加上下面这一行：
+导入区加上 `from contextlib import closing`，再写两个数据库函数：
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step2/reports_server.py" lines="3"
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step-2/reports_server.py" region="database"
 ```
 
-替换 `open_reports_db` 和 `lookup_report`。打开连接时先把文件路径转换成 URI，空格和井号会被编码，再用 `mode=ro` 限制为只读。查询时 SQL 写成固定模板，两个 `?` 的位置按顺序绑定 `(owner, report_id)`。编号按原样匹配，首尾空格也是编号的一部分，归属区分大小写。`fetchone()` 取第一条结果，找不到时返回 `None`。这里的联合主键保证两者组合最多一行。
+`as_uri()` 会把路径里的空格和 `#` 转义好，自己拼 `file:` 就容易错。`closing` 保证离开时关闭连接。要注意 SQLite 连接自己的 `with conn` 管的是提交和回滚，并不关闭连接。
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step2/reports_server.py" region="database"
+`get_report` 改成真的去查：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step-2/reports_server.py" region="tool"
 ```
 
-`closing` 帮忙在离开 `with` 时调用 `close()`，即使查询抛了异常也会关闭连接。SQLite 连接自带的 `with conn` 管理的是事务的提交和回滚，连接的关闭仍要显式安排。
+运行 `pnpm lesson test 4.8`，应满足 **6/10** 条。
 
-接着替换 `create_server`，把请求编号和外层绑定的归属一起交给 `lookup_report`，查不到就通过 `ToolError` 返回同一条提示。
+### 第 3 步　数据库坏了怎么说
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step2/reports_server.py" region="tool"
+导入 `logging`，在导入区后面加一行 `logger = logging.getLogger(__name__)`，再把查询包进 `try`：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/examples/steps/step-3/reports_server.py" region="tool"
 ```
 
-再跑 `pnpm lesson demo 4.8 --mine`，前 3 幕已经与参考答案一致。第 4 幕还能看到 SDK 包装后的 SQLite 原始错误。判题应满足 6/7 条。
+`logging` 默认写到标准错误，正好不影响 stdout 上的协议消息。
 
-### 第三步，把数据库异常转成稳定的工具错误
+运行 `pnpm lesson test 4.8`，应满足 **7/10** 条。
 
-把 `logging` 增加到文件开头的标准库导入区，再在导入段后、`Report` 定义前创建日志对象。
+### 第 4 步　放到 HTTP 上，验令牌
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" lines="2"
+导入区再加几样：`import jwt`，`get_access_token`、`AccessToken`、`AnyHttpUrl`。完整的导入是这样：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" lines="1-22"
 ```
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" lines="13"
+先写验令牌的类，放在 `create_http_app` 前面：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" region="verifier"
 ```
 
-替换 `create_server`，只在调用数据库查询的地方捕获 `sqlite3.Error`。先记故障，再抛 `ToolError` 给 SDK 转成工具结果。`from None` 抑制这条异常链的自动显示，给客户端的消息由 `ToolError` 的文字决定。`lookup_report` 返回 `None` 的情况继续给出「未找到报销单」。
+`jwt.decode` 一次查完签名、签发方、受众和过期时间。`algorithms` 必须写死，不能照着令牌自己写的 `alg` 来：令牌是对方给的，用什么办法验就不该由他挑。历史上有些库照着做，别人写一个 `none` 就不用签名了，或者把公开的公钥当成对称密钥来签。这节课用的 PyJWT 在给了公钥时会拒绝这两种，但是不要靠库来兜底。`require` 要求这几项必须出现，因为没有 `exp` 的令牌不会过期，默认也不算错。验不过就返回 `None`，SDK 会回 401。
 
-```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" region="tool"
+再写 `token_owner` 和 `create_http_app`：
+
+```python file="../../../../lessons/stage-4/4-8-mcp-server-python/solution/reports_server.py" region="http"
 ```
 
-现在再跑 `pnpm lesson test 4.8`，应满足 7/7 条。运行 `pnpm lesson demo 4.8 --mine`，第 4 幕会显示「报销单暂时无法查询」。
+`get_access_token()` 拿到的是当前请求的令牌。它背后是 `ContextVar`，作用类似 Node 的 `AsyncLocalStorage`：很多请求同时处理，各自读到各自的值。不要自己用全局变量存「当前用户」，两个请求一交错就串了。
+
+`create_server` 一行都没有改。工具不关心用户从哪里来，只管调用 `owner_of()`。
+
+运行 `pnpm lesson test 4.8`，应满足 **10/10** 条。再运行 `pnpm lesson demo 4.8 --mine`，第 5 幕两个人看到的金额应当不同。
 
 ## 常见错误
 
-<Callout type="warning" title="工具列表里没有 get_report">
-  定义函数后漏了注册。给函数加上 `@server.tool`，再看客户端拿到的工具列表。
+<Callout type="warning" title="换了新版 SDK，一启动就说没有 mcp.server.fastmcp">
+  照着旧教程写了 `from mcp.server.fastmcp import FastMCP`。第 2 版里它改名为 `MCPServer`，从 `mcp.server` 导入。看教程时先看它用的是哪一版。
 </Callout>
 
-<Callout type="warning" title="编号多了一个引号，查询立刻报错">
-  代码把编号拼进了 SQL 模板。让 SQL 保持原样，把编号放在 `execute` 的第二个参数里。用示例里的 `BX'08` 复查。
+<Callout type="warning" title="编号里有一个引号，查询就报错">
+  编号被拼进了 SQL 字符串。报错还算幸运，换一个精心构造的编号，就会查出所有人的单。SQL 里只写 `?`，值放到 `execute` 的第二个参数里。
 </Callout>
 
-<Callout type="warning" title="同一个编号查出了另一位使用者的金额">
-  查询只按编号筛选，或把调用参数里的归属当成已可信的身份。使用启动时绑定的归属，连同编号一起放到 `WHERE` 里。
+<Callout type="warning" title="同一个编号，查出了别人的金额">
+  `WHERE` 里只有编号，没有用户。只有一个人的测试数据时发现不了，所以造数据时一定要有两个人用同一个编号。
 </Callout>
 
-<Callout type="warning" title="缺库后磁盘上多出一个空文件">
-  用默认连接打开文件时，SQLite 可以创建数据库。把路径转换成 URI，再带上 `mode=ro` 和 `uri=True`。判题也会尝试在打开的数据库文件里建表，确认 SQLite 拒绝修改文件。
+<Callout type="warning" title="数据库文件写错了路径，磁盘上多出一个空文件">
+  `sqlite3.connect(路径)` 找不到文件时会新建一个。查询服务用 `mode=ro` 打开，既不会新建，也写不进去。
 </Callout>
 
-<Callout type="warning" title="数据库缺表时界面显示 no such table">
-  SQLite 异常直接传给了 SDK，SDK 把底层信息放入了工具错误。捕获数据库异常，把故障记到标准错误，再对客户端返回简短固定的工具错误。
+<Callout type="warning" title="用户说查不了，日志里却只有一句「查询失败」">
+  捕获异常之后，只记了自己写的那句话。加上 `exc_info=error`，把原因和堆栈一起记下来。给客户端的那句话保持不变。
+</Callout>
+
+<Callout type="warning" title="别的服务的令牌，也能拿来查报销单">
+  验了签名，没有查 `aud`。同一个登录系统签发的令牌签名都是对的，区别只在 `aud`。测试时要专门准备一个签发给别的服务的令牌。
 </Callout>
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="小林的服务由宿主用 --owner xiaolin 启动。工具调用里多传 owner=xiaoyu，还指定了一张只属于小余的单。在本节实现里会怎样？"
-  options={['归属随这次调用切换到小余', '仍在小林的归属下查，结果未找到', 'SQLite 自动验证 owner 是否等于系统账户', '客户端刷新工具 Schema 后便会切换归属']}
+  question="有人建议给 get_report 加一个 owner 参数，这样一个 stdio 进程就能服务所有人。问题在哪里？"
+  options={['参数太多，模型容易填错格式', '模型填什么就查谁的，等于没有隔离', 'SQLite 不支持两个绑定参数', 'owner 会被 SDK 当成保留字']}
   answer={2}
-  explanation="get_report 只使用外层启动时绑定的归属。参数里的 owner 并没有参与查询。SQLite 不知道正在处理哪个人的应用请求，归属条件由程序填写。"
+  explanation="工具参数由模型填写，而模型会受到输入内容的影响。身份要从启动参数或验过的令牌里来。"
 />
 
 <Quiz
   type="single"
-  question="客户端送来的 JSON-RPC 消息格式正确，但 report_id 是空字符串。客户端应先检查哪里？"
-  options={['工具结果的 isError 和参数提示', '服务进程退出码与标准错误日志', 'JSON-RPC 请求 id 是否重复使用', '数据库里是否存在空字符串编号的记录']}
-  answer={1}
-  explanation="消息能被 MCP 解析，问题出在工具字段的约束。SDK 把参数校验失败放在工具结果里，数据库查询尚未执行。"
-/>
-
-<Quiz
-  type="single"
-  question="一位同事给工具加了 readOnlyHint，但连接仍按 SQLite 默认方式打开。用这条连接执行 CREATE TABLE 时，什么决定这次操作能否写入？"
-  options={['MCP 客户端对工具描述的显示方式', '模型怎样解读工具的只读提示', '客户端先发送了哪一个工具请求', 'SQLite 的连接模式和文件权限']}
-  answer={4}
-  explanation="readOnlyHint 是给客户端的提示。实际写入由 SQLite 检查连接、文件和数据库状态，数据库不会读取 MCP 的工具声明。"
-/>
-
-<Quiz
-  type="single"
-  question="因报销部门合并，两个归属都保留了编号 BX-07。程序查库时只做 WHERE report_id = ?，再 fetchone()。哪个环节应补上归属？"
-  options={['显示金额的组件给记录加当前账户名', '工具文档字符串里写明当前归属的名字', 'SQL 查询同时按归属和编号筛选', '从结果里删去 owner 字段和内部备注']}
+  question="工具里抛出了没有捕获的 KeyError，客户端会看到什么？"
+  options={['完整的 Python 堆栈，方便模型分析原因', 'KeyError 和那个键的名字', '一句「工具执行失败」，细节只在服务的日志里', '连接断开，需要重新启动服务']}
   answer={3}
-  explanation="过滤应该发生在选出记录之前。查错行之后再删除字段，留下的状态和金额仍可能来自另一张单。"
+  explanation="没料到的异常可能带着内部信息，SDK 不会交给客户端。料到的失败用 ToolError，文字才会原样送到。"
 />
 
 <Quiz
   type="single"
-  question="工具收到编号 BX'08。固定 SQL 中写 report_id = ?，把编号作为执行参数传入。这个引号会怎样？"
-  options={['它和其他字符一起参与编号匹配', '它会让占位符后面的 SQL 变成字符串', 'SDK 会先删除引号再送给 SQLite', 'SQLite 会按 SQL 字符串的结束标记处理它']}
+  question="小林用自己的令牌查 BX-09，它是小余的单。应该怎么回答？"
+  options={['未找到报销单，和查一张不存在的单完全一样', '没有权限查看这张报销单', 'HTTP 403，提示换一个账号登录', '返回这张单，但是把金额改成 0']}
   answer={1}
-  explanation="参数绑定把编号当成完整的值。直接把文本拼到 SQL 里才需要处理引号造成的语法和安全问题。"
+  explanation="说「没有权限」就等于承认这个编号存在。403 说的是令牌缺少查询权限，而小林有权限，只是这张单不是他的。"
 />
 
 <Quiz
   type="single"
-  question="现在要把同样的工具放到远程 HTTP 服务，为多个已登录账号提供查询。查询使用的 owner 应从哪里来？"
-  options={['调用方填写的工具参数和它的 JSON Schema', '验证访问凭证后，服务端查出的账户归属', '请求里报销单编号对应的第一条记录', '连接建立时由模型发送的一条身份提示']}
+  question="令牌签名正确、没有过期，aud 是 https://mail.example.com/mcp。报销单服务应该回什么？"
+  options={['200，签名对就说明是登录系统发的', '403，因为权限不够', '200，但是只返回公开的字段', '401，这个令牌不是给它用的']}
+  answer={4}
+  explanation="aud 不对的令牌等于没有令牌。如果收下它，邮件服务就能拿用户的令牌来查报销单。"
+/>
+
+<Quiz
+  type="single"
+  question="给工具标上 read_only_hint=True 之后，get_report 还能不能改数据库？"
+  options={['不能，SDK 会拦住写入', '能，这只是给客户端看的说明', '不能，客户端会拒绝调用', '只有 HTTP 上能改']}
   answer={2}
-  explanation="认证先确定来访身份，再根据服务端的授权数据确定归属。Schema 说明一个字段是什么形状，无法证明谁有资格看某一条记录。"
+  explanation="注解没有约束力。让数据库连接只读，才能真正保证改不了。"
+/>
+
+<Quiz
+  type="multi"
+  question="下面哪些写法会让一个慢查询卡住整个服务？"
+  options={['def 工具里用 sqlite3 查询', 'async def 工具里直接用 sqlite3 查询', 'async def 工具里 await asyncio.to_thread(查询函数)', 'async def 工具里调用 time.sleep(3)']}
+  answer={[2, 4]}
+  explanation="async def 在事件循环里执行，中间任何阻塞的调用都会让别人等。普通 def 由 SDK 放进线程。"
 />
 
 ## 练习
 
-判题会实际起本地 MCP Server、初始化并调用工具，也会单独检查只读连接。
+判题会启动你的服务，用官方客户端连上去调用。HTTP 部分直接调用你返回的应用，不占用端口。一共 10 条要求，按步骤分成四组。
+
+第 1 步之后满足前 2 条：
 
 - 通过 MCP 只公布按编号查询的只读工具
 - 用工具错误拒绝缺失、类型错误和长度不合规的编号
+
+第 2 步之后再满足 4 条：
+
 - 查到报销单时只返回编号、状态和金额
 - 带引号或首尾空格的编号也能按原样查到
-- 按启动时的归属查询，其他归属与不存在给同样答复
-- 可读数据库文件、不可修改该文件，缺库时不建新文件
-- 数据库故障只给客户端稳定提示，并在标准错误记录故障
+- 只查当前用户的报销单，别人的和不存在的给同样答复
+- 数据库只能读，缺库时不建新文件
+
+第 3 步之后再满足 1 条：
+
+- 数据库故障只给客户端稳定提示，原因写进标准错误
+
+第 4 步之后全部满足：
+
+- HTTP 请求没带令牌，或者令牌验不过，返回 401
+- 令牌没有查询权限，返回 403
+- HTTP 上按令牌里的用户查询，两个用户各看各的
 
 <Command step={1} title="开始练习" command="pnpm lesson start 4.8" />
 
@@ -238,23 +431,21 @@ SQLite 把数据库保存在文件里，标准库的 `sqlite3` 能直接打开�
 
 <Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.8" />
 
-写完后用 `pnpm lesson demo 4.8 --mine` 观察自己的工具结果。想再验证一次归属，可以阅读 `examples/demo.py` 里的启动代码，给同一份虚构库分别用 `xiaolin` 和 `xiaoyu` 启动会话，对比两次查 `BX-07` 的结果。
+写完之后可以再加一个工具 `list_reports`，列出当前用户的所有报销单。想一想：要不要分页？描述里怎么写，模型才知道先列出再查询？加完再判题会剩 8/10，不过的是「通过 MCP 只公布按编号查询的只读工具」和「数据库故障只给客户端稳定提示，原因写进标准错误」，因为判题要求清单里只有 `get_report`。这不是你写错了，去掉第二个工具就恢复。
 
 ## 小结
 
-- 在 stdio 上，宿主启动服务并绑定归属，MCP 工具参数只负责选择编号。
-- 固定 SQL 和参数绑定保护查询结构。归属过滤保护可见行，字段选择保护可见列，只读连接保护打开的数据库文件。
-- 参数校验、查不到可见记录和数据库故障各有自己的工具错误。客户端拿到稳定提示，日志写到标准错误。
+- 函数签名和文档字符串就是工具的清单。描述写清查谁的、返回什么、什么单位。
+- 模型给编号，连接给身份。stdio 上身份来自启动参数，HTTP 上来自验过的令牌。
+- 查询用绑定参数，写明行和列，用只读连接打开。
+- 料到的失败用 `ToolError` 给一句固定的话，原因带着堆栈写进日志。
+- 令牌要查签名、`iss`、`aud`、`exp`，再看 `scope`。验不过回 401，权限不够回 403。收到的令牌不转发给别人。
+
+下一节换到 TypeScript，站在客户端这一边：同时连上几个 MCP 服务，把它们的工具交给 Agent 用。
 
 ## 延伸阅读
 
-<ReadingList
-  links={[
-    { title: 'MCP 规范：工具结果与错误', href: 'https://modelcontextprotocol.io/specification/2025-11-25/server/tools#error-handling' },
-    { title: 'MCP 规范：stdio 消息和日志', href: 'https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#stdio' },
-    { title: 'MCP 规范：HTTP 和 stdio 的授权要求', href: 'https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#protocol-requirements' },
-    { title: 'MCP Python SDK：FastMCP 工具', href: 'https://github.com/modelcontextprotocol/python-sdk/tree/v1.26.0#tools' },
-    { title: 'Python 文档：SQLite 查询参数绑定', href: 'https://docs.python.org/3/library/sqlite3.html#how-to-use-placeholders-to-bind-values-in-sql-queries' },
-    { title: 'Python 文档：SQLite 文件 URI', href: 'https://docs.python.org/3/library/sqlite3.html#how-to-work-with-sqlite-uris' },
-  ]}
-/>
+- [Python SDK：工具](https://py.sdk.modelcontextprotocol.io/servers/tools/)
+- [Python SDK：HTTP 上的授权](https://py.sdk.modelcontextprotocol.io/run/authorization/)
+- [Python SDK：从第 1 版迁移](https://py.sdk.modelcontextprotocol.io/migration/)
+- [Python 文档：SQL 参数绑定](https://docs.python.org/3/library/sqlite3.html#how-to-use-placeholders-to-bind-values-in-sql-queries)

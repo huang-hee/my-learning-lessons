@@ -1,178 +1,69 @@
 import asyncio
 import os
 import sqlite3
-from collections.abc import Coroutine, Iterator
-from contextlib import closing, contextmanager
+import time
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryFile
-from traceback import walk_tb
-from typing import Any
-from unittest.mock import patch
 
 import pytest
-from anyio import BrokenResourceError
-from lesson_kit import (
-    assert_equal,
-    assert_raises,
-    await_within,
-    call_within,
-    explain,
-    import_target,
+from lesson_kit import assert_equal, assert_raises, call_within, explain, import_target
+from logic import (
+    URL,
+    assert_report,
+    create_reports,
+    forged,
+    http_app,
+    open_server,
+    post,
+    queries_off_loop,
+    query,
+    result_text,
+    run_check,
+    visible,
 )
-from lesson_kit import target_dir as get_target_dir
-from mcp import ClientSession, McpError
-from mcp.types import CallToolResult, TextContent
 
-from examples.client import connect
+from examples.client import connect_http
+from examples.issuer import ISSUER, Issuer
 
 
 @pytest.fixture
 def db_path(tmp_path: Path) -> Path:
     path = tmp_path / "报销 # & 练习.sqlite"
-    with closing(sqlite3.connect(path)) as conn, conn:
-        conn.execute(
-            """CREATE TABLE reports (
-                owner TEXT NOT NULL, report_id TEXT NOT NULL, status TEXT NOT NULL,
-                total_cents INTEGER NOT NULL, internal_note TEXT NOT NULL,
-                PRIMARY KEY (owner, report_id)
-            )"""
-        )
-        conn.executemany(
-            "INSERT INTO reports VALUES (?, ?, ?, ?, ?)",
-            [
-                ("ops", "TEST-42", "已通过", 7205, "内部备注"),
-                ("ops", " TEST-42 ", "待支付", 321, "编号含首尾空格"),
-                ("ops", "TEST'43", "待审核", 1900, "含普通引号"),
-                ("finance", "TEST-42", "待支付", 600, "同号但不同归属"),
-                ("finance", "TEST-44", "待审核", 2300, "其他归属的编号"),
-                ("Ops", "TEST-45", "已通过", 444, "归属以大小写区分"),
-            ],
-        )
+    create_reports(path)
     return path
-
-
-@contextmanager
-def record_timeouts() -> Iterator[list[str]]:
-    """记下等回应超过 examples/client.py 设的 3 秒的请求。
-
-    要在超时错误刚抛出时记：会话随后关闭，服务迟到的回应会让 SDK 再抛出 BrokenResourceError，
-    顶掉原来的错误，在会话外面只看得到后一个。
-    """
-    timed_out: list[str] = []
-
-    class RecordingSession(ClientSession):
-        async def send_request(self, request: Any, *args: Any, **kwargs: Any) -> Any:
-            try:
-                return await super().send_request(request, *args, **kwargs)
-            except McpError as error:
-                # 等回应超时的错误由 TimeoutError 转来。服务自己答复的错误不是，错误码是 408 也不算
-                if isinstance(error.__context__, TimeoutError):
-                    timed_out.append(request.root.method)
-                raise
-
-    with patch("examples.client.ClientSession", RecordingSession):
-        yield timed_out
-
-
-def output_after_close(error: BaseException) -> str | None:
-    """会话关闭后服务写到标准输出的那一行，太长时截断；错误不是这样来的、取不到这一行，返回 None。
-
-    服务关掉标准输入、请求写不进去时，SDK 抛出的也是 BrokenResourceError，所以要看是不是读标准输出的
-    stdout_reader 抛出的：它只在会话关闭、没有人接收时才会抛出。
-    """
-    if not isinstance(error, BrokenResourceError):
-        return None
-    for frame, _ in walk_tb(error.__traceback__):
-        if frame.f_code.co_name == "stdout_reader":
-            line = frame.f_locals.get("line")
-            if line is None:
-                return None
-            shown = repr(line)
-            # pytest 会折叠太长的说明，学习者就看不到「期望」「实际」
-            return shown if len(shown) <= 200 else f"{shown[:200]}…（后面省略）"
-    return None
-
-
-def run_check(check: Coroutine[Any, Any, None]) -> None:
-    with record_timeouts() as timed_out:
-        try:
-            asyncio.run(await_within(check, seconds=7, note="等待本地 MCP 会话完成"))
-        except ExceptionGroup as group:
-            # 客户端和会话各有一个任务组，取出其中唯一的原始判题失败。
-            error: BaseException = group
-            while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
-                error = error.exceptions[0]
-            if timed_out:
-                raise AssertionError(
-                    explain(
-                        f"判题等了 3 秒没有收到 {timed_out[0]} 请求的回应，"
-                        "检查服务启动和处理请求时有没有卡住的地方，"
-                        "或者有没有往标准输出写 MCP 消息以外的内容",
-                        expected="3 秒内收到回应",
-                        actual="超过 3 秒没有收到回应",
-                    )
-                ) from None
-            line = output_after_close(error)
-            if line is not None:
-                raise AssertionError(
-                    explain(
-                        "会话关闭后，服务还在往标准输出写内容。去掉多余的 print"
-                        "（调试信息写到标准错误），后台任务要在返回结果前结束",
-                        expected="会话关闭后标准输出没有新内容",
-                        actual=f"又收到一行 {line}",
-                    )
-                ) from None
-            raise error from None
-
-
-def result_text(result: CallToolResult) -> str:
-    message = " ".join(block.text for block in result.content if isinstance(block, TextContent))
-    return message.removeprefix("Error executing tool get_report: ")
-
-
-def assert_report(result: CallToolResult, report_id: str, status: str, total_cents: int) -> None:
-    assert not result.isError, explain(
-        f"查询编号 {report_id!r} 失败，检查是否把原样的编号和启动归属作为 SQL 参数传入",
-        expected="工具返回当前归属下这张报销单的数据",
-        actual=f"收到工具错误：{result_text(result) or '没有错误说明'}",
-    )
-    assert_equal(
-        f"编号 {report_id!r} 的结构化结果只包含这张单的编号、状态和金额",
-        expected={"report_id": report_id, "status": status, "total_cents": total_cents},
-        actual=result.structuredContent,
-    )
 
 
 def test_discover(db_path: Path) -> None:
     """通过 MCP 只公布按编号查询的只读工具"""
 
     async def check() -> None:
-        async with connect(get_target_dir(), db_path, "ops") as (session, initialized):
-            assert_equal(
-                "客户端和服务端协商出练习的协议版本",
-                expected="2025-11-25",
-                actual=initialized.protocolVersion,
-            )
-            tools = (await session.list_tools()).tools
+        async with open_server(db_path, "ops") as client:
+            tools = (await client.list_tools()).tools
             assert_equal(
                 "只需要注册 get_report",
                 expected=["get_report"],
                 actual=[tool.name for tool in tools],
             )
             tool = tools[0]
-            assert_equal(
-                "让客户端知道工具的只读意图",
-                expected=True,
-                actual=tool.annotations and tool.annotations.readOnlyHint,
+            assert (tool.description or "").strip(), explain(
+                "工具描述是模型决定要不要调用它的依据",
+                expected="一段说明用途的文字",
+                actual=tool.description,
             )
-            properties = tool.inputSchema.get("properties", {})
-            assert_equal("工具输入只有报销单编号", expected=["report_id"], actual=list(properties))
             assert_equal(
-                "编号字段必填", expected=["report_id"], actual=tool.inputSchema.get("required")
+                "标明工具只读，客户端据此决定要不要先问用户",
+                expected=True,
+                actual=tool.annotations and tool.annotations.read_only_hint,
+            )
+            properties = tool.input_schema.get("properties", {})
+            assert_equal("工具参数只有报销单编号", expected=["report_id"], actual=list(properties))
+            assert_equal(
+                "编号必填", expected=["report_id"], actual=tool.input_schema.get("required")
             )
             bounds = properties["report_id"]
             assert_equal(
-                "工具声明编号是长度 1 到 64 的字符串",
+                "声明编号是长度 1 到 64 的字符串",
                 expected=("string", 1, 64),
                 actual=(bounds.get("type"), bounds.get("minLength"), bounds.get("maxLength")),
             )
@@ -184,20 +75,20 @@ def test_invalid_arguments(db_path: Path) -> None:
     """用工具错误拒绝缺失、类型错误和长度不合规的编号"""
 
     async def check() -> None:
-        async with connect(get_target_dir(), db_path, "ops") as (session, _):
-            tools = (await session.list_tools()).tools
+        async with open_server(db_path, "ops") as client:
+            tools = (await client.list_tools()).tools
             assert "get_report" in [tool.name for tool in tools], explain(
                 "还不能调用查询工具",
                 expected="get_report 已注册",
                 actual=[tool.name for tool in tools],
             )
             for arguments in ({}, {"report_id": 42}, {"report_id": ""}, {"report_id": "a" * 65}):
-                result = await session.call_tool("get_report", arguments)
-                assert_equal("编号不合规时返回 isError", expected=True, actual=result.isError)
+                result = await client.call_tool("get_report", arguments)
+                assert_equal(f"参数 {arguments}", expected=True, actual=result.is_error)
                 message = result_text(result)
                 assert "report_id" in message, explain(
-                    "参数错误需要有不同于合法调用的说明",
-                    expected="说明 report_id 为长度 1 到 64 的字符串",
+                    "参数错误要说明是哪个字段，模型才改得对",
+                    expected="说明里提到 report_id",
                     actual=message,
                 )
 
@@ -208,11 +99,11 @@ def test_projection(db_path: Path) -> None:
     """查到报销单时只返回编号、状态和金额"""
 
     async def check() -> None:
-        async with connect(get_target_dir(), db_path, "ops") as (session, _):
-            result = await session.call_tool("get_report", {"report_id": "TEST-42"})
+        async with open_server(db_path, "ops") as client:
+            result = await query(client, "TEST-42")
             assert_report(result, "TEST-42", "已通过", 7205)
             assert "内部备注" not in result_text(result), explain(
-                "文本结果也只给使用者可见字段",
+                "给模型看的文本里也不能有内部字段",
                 expected="没有内部备注",
                 actual=result_text(result),
             )
@@ -224,68 +115,48 @@ def test_literal(db_path: Path) -> None:
     """带引号或首尾空格的编号也能按原样查到"""
 
     async def check() -> None:
-        async with connect(get_target_dir(), db_path, "ops") as (session, _):
-            result = await session.call_tool("get_report", {"report_id": "TEST'43"})
-            assert_report(result, "TEST'43", "待审核", 1900)
-            padded = await session.call_tool("get_report", {"report_id": " TEST-42 "})
-            assert_report(padded, " TEST-42 ", "待支付", 321)
+        async with open_server(db_path, "ops") as client:
+            assert_report(await query(client, "TEST'43"), "TEST'43", "待审核", 1900)
+            assert_report(await query(client, " TEST-42 "), " TEST-42 ", "待支付", 321)
 
     run_check(check())
 
 
 def test_owner_scope(db_path: Path) -> None:
-    """按启动时的归属查询，其他归属与不存在给同样答复"""
+    """只查当前用户的报销单，别人的和不存在的给同样答复"""
 
     async def check() -> None:
-        async with connect(get_target_dir(), db_path, "ops") as (session, _):
-            missing = await session.call_tool("get_report", {"report_id": "TEST-00"})
-            other = await session.call_tool("get_report", {"report_id": "TEST-44"})
-            assert_equal("当前归属找不到编号时返回工具错误", expected=True, actual=missing.isError)
+        async with open_server(db_path, "ops") as client:
+            missing = await query(client, "TEST-00")
             assert_equal(
-                "当前归属找不到编号时给统一说明",
-                expected="未找到报销单",
-                actual=result_text(missing),
+                "查不到时返回工具错误和固定的说明",
+                expected=(True, "未找到报销单"),
+                actual=(missing.is_error, result_text(missing)),
             )
-            assert_equal(
-                "其他归属和不存在的报销单对客户端可见的结果应一致",
-                expected=missing.model_dump(exclude_none=True),
-                actual=other.model_dump(exclude_none=True),
-            )
-            override = await session.call_tool(
-                "get_report", {"report_id": "TEST-44", "owner": "finance"}
-            )
-            assert_equal("多传 owner 也不能扩大查询权限", expected=True, actual=override.isError)
-            assert_equal(
-                "跨归属的错误结果没有报销单数据", expected=None, actual=override.structuredContent
-            )
-            case_variant = await session.call_tool("get_report", {"report_id": "TEST-45"})
-            assert_equal(
-                "绑定 ops 时不能查询仅存在于 Ops 归属的 TEST-45",
-                expected=missing.model_dump(exclude_none=True),
-                actual=case_variant.model_dump(exclude_none=True),
-            )
-        async with connect(get_target_dir(), db_path, "finance") as (session, _):
-            result = await session.call_tool("get_report", {"report_id": "TEST-42"})
-            assert_report(result, "TEST-42", "待支付", 600)
-        async with connect(get_target_dir(), db_path, "Ops") as (session, _):
-            result = await session.call_tool("get_report", {"report_id": "TEST-45"})
-            assert_report(result, "TEST-45", "已通过", 444)
+            for note, result in (
+                ("查 finance 的 TEST-44", await query(client, "TEST-44")),
+                ("多传一个 owner=finance", await query(client, "TEST-44", owner="finance")),
+                ("查 Ops 的 TEST-45，用户名区分大小写", await query(client, "TEST-45")),
+            ):
+                assert_equal(
+                    f"{note}：回答要和查一张不存在的单一样",
+                    expected=visible(missing),
+                    actual=visible(result),
+                )
+        async with open_server(db_path, "finance") as client:
+            assert_report(await query(client, "TEST-42"), "TEST-42", "待支付", 600)
 
     run_check(check())
 
 
 def test_read_only(db_path: Path) -> None:
-    """可读数据库文件、不可修改该文件，缺库时不建新文件"""
+    """数据库只能读，缺库时不建新文件"""
     server = import_target("reports_server")
 
     def check_connection() -> None:
         with closing(server.open_reports_db(db_path)) as connection:
             row = connection.execute("SELECT COUNT(*) FROM reports").fetchone()
-            assert_equal(
-                "用只读连接读取同一个练习库",
-                expected=6,
-                actual=None if row is None else row[0],
-            )
+            assert_equal("能读到练习库里的 6 张单", expected=6, actual=row and row[0])
             assert_raises(
                 sqlite3.OperationalError,
                 lambda: connection.execute("CREATE TABLE extra (id INTEGER)"),
@@ -295,47 +166,141 @@ def test_read_only(db_path: Path) -> None:
         assert_raises(
             sqlite3.OperationalError,
             lambda: server.open_reports_db(missing_file),
-            note="打开不存在的数据库要失败，因为只读模式应禁止创建",
+            note="打开不存在的数据库文件",
         )
-        assert_equal(
-            "只读连接失败不能留下空数据库文件", expected=False, actual=missing_file.exists()
-        )
+        assert_equal("打开失败之后不能留下空文件", expected=False, actual=missing_file.exists())
 
     call_within(check_connection, seconds=3)
 
 
 def test_database_error(db_path: Path) -> None:
-    """数据库故障只给客户端稳定提示，并在标准错误记录故障"""
+    """数据库故障只给客户端稳定提示，原因写进标准错误"""
     incomplete = db_path.with_name("空表结构.sqlite")
     with closing(sqlite3.connect(incomplete)) as conn:
         conn.execute("CREATE TABLE unrelated (id INTEGER)")
 
     async def check() -> None:
-        for path in (incomplete, db_path.with_name("missing.sqlite")):
+        cases = (
+            (incomplete, "no such table"),
+            (db_path.with_name("missing.sqlite"), "unable to open"),
+        )
+        for path, reason in cases:
             with TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr:
-                async with connect(get_target_dir(), path, "ops", errlog=stderr) as (session, _):
+                async with open_server(path, "ops", errlog=stderr) as client:
                     log_start = os.fstat(stderr.fileno()).st_size
-                    result = await session.call_tool("get_report", {"report_id": "TEST-42"})
-                    log_size = os.fstat(stderr.fileno()).st_size - log_start
-                    assert_equal("数据库故障是工具错误", expected=True, actual=result.isError)
+                    result = await query(client, "TEST-42")
                     assert_equal(
-                        "数据库故障只给客户端提示重试的消息",
-                        expected="报销单暂时无法查询",
-                        actual=result_text(result),
+                        f"数据库文件是 {path.name}，客户端只看到固定的提示",
+                        expected=(True, "报销单暂时无法查询", None),
+                        actual=visible(result),
                     )
-                    assert_equal(
-                        "故障结果不含业务数据", expected=None, actual=result.structuredContent
-                    )
-                    assert_equal(
-                        "数据库故障后服务仍能回答工具列表",
-                        expected=["get_report"],
-                        actual=[tool.name for tool in (await session.list_tools()).tools],
-                    )
+                    again = [tool.name for tool in (await client.list_tools()).tools]
+                    assert_equal("故障之后服务照常回答", expected=["get_report"], actual=again)
                 stderr.seek(log_start)
-                assert stderr.read(log_size).strip(), explain(
-                    f"查询使用 {path.name!r} 时，服务端要把数据库故障写到 stderr",
-                    expected="一条可以排查故障的日志",
-                    actual="查询期间标准错误没有新增日志",
+                logged = stderr.read()
+                assert reason in logged, explain(
+                    f"数据库文件是 {path.name}，日志里要有真正的原因，否则没法排查",
+                    expected=f"标准错误里有 {reason}",
+                    actual=logged.strip()[-200:] or "没有新增日志",
                 )
+
+    run_check(check())
+
+
+def test_unauthorized(db_path: Path) -> None:
+    """HTTP 请求没带令牌，或者令牌验不过，返回 401"""
+    issuer = Issuer()
+    now = int(time.time())
+    claims: dict[str, object] = {"iss": ISSUER, "aud": URL, "sub": "ops", "exp": now + 300}
+    claims["scope"] = "reports:read"
+    tokens: dict[str, str | None] = {
+        "没带令牌": None,
+        "令牌是一串乱写的字": "not-a-token",
+        "令牌由另一把私钥签名": Issuer().issue("ops", URL),
+        "令牌没有签名（alg 是 none）": forged(claims, "none", ""),
+        "拿公钥当密钥签的令牌（alg 是 HS256）": forged(claims, "HS256", issuer.public_key),
+        "签发方不是约定的登录系统": issuer.issue("ops", URL, iss="https://other.example.com"),
+        "令牌是签发给另一个服务用的": issuer.issue("ops", "https://mail.example.com/mcp"),
+        "令牌一小时前就过期了": issuer.issue("ops", URL, exp=now - 3600),
+        "令牌没有写过期时间（没有 exp）": issuer.issue("ops", URL, exp=None),
+    }
+
+    async def check() -> None:
+        async with http_app(db_path, issuer) as transport:
+            allowed = await post(transport, issuer.issue("ops", URL))
+            assert_equal("合格的令牌能调用工具", expected=200, actual=allowed.status_code)
+            for case, token in tokens.items():
+                refused = await post(transport, token)
+                assert_equal(case, expected=401, actual=refused.status_code)
+                challenge = refused.headers.get("www-authenticate", "")
+                assert challenge.startswith("Bearer"), explain(
+                    f"{case}：401 要告诉客户端该怎么登录",
+                    expected="WWW-Authenticate 响应头以 Bearer 开头",
+                    actual=challenge or "没有这个响应头",
+                )
+
+    run_check(check())
+
+
+def test_forbidden(db_path: Path) -> None:
+    """令牌没有查询权限，返回 403"""
+    issuer = Issuer()
+
+    async def check() -> None:
+        async with http_app(db_path, issuer) as transport:
+            for scope, expected in (
+                ("reports:read", 200),
+                ("profile reports:read", 200),
+                ("profile", 403),
+                ("reports:readonly", 403),
+                ("", 403),
+            ):
+                response = await post(transport, issuer.issue("ops", URL, scope=scope))
+                assert_equal(
+                    f"令牌的 scope 是 {scope!r}", expected=expected, actual=response.status_code
+                )
+
+    run_check(check())
+
+
+def test_http_owner(db_path: Path) -> None:
+    """HTTP 上按令牌里的用户查询，两个用户各看各的"""
+    issuer = Issuer()
+
+    async def check() -> None:
+        async with (
+            http_app(db_path, issuer) as transport,
+            connect_http(URL, issuer.issue("ops", URL), transport=transport) as ops,
+            connect_http(URL, issuer.issue("finance", URL), transport=transport) as finance,
+            connect_http(URL, issuer.issue("Ops", URL), transport=transport) as capital,
+        ):
+            assert_report(await query(ops, "TEST-42"), "TEST-42", "已通过", 7205)
+            assert_report(await query(finance, "TEST-42"), "TEST-42", "待支付", 600)
+            both = [query(ops, "TEST-42"), query(finance, "TEST-42")]
+            for _ in range(5):
+                both += [query(ops, "TEST-42"), query(finance, "TEST-42")]
+            with queries_off_loop():
+                answers = await asyncio.gather(*both)
+            for mine, other in zip(answers[::2], answers[1::2], strict=True):
+                assert_report(mine, "TEST-42", "已通过", 7205)
+                assert_report(other, "TEST-42", "待支付", 600)
+            missing = await query(ops, "TEST-00")
+            stolen = await query(ops, "TEST-44", owner="finance")
+            assert_equal(
+                "用自己的令牌查别人的单，回答要和不存在的单一样",
+                expected=(visible(missing), "未找到报销单"),
+                actual=(visible(stolen), result_text(stolen)),
+            )
+            own = await query(capital, "TEST-45")
+            assert not own.is_error, explain(
+                "令牌里的用户是 Ops，查他自己的 TEST-45。Ops 和 ops 是两个人，用户名要原样使用",
+                expected="查到 Ops 的这张报销单",
+                actual=f"工具错误：{result_text(own) or '没有说明'}",
+            )
+            assert_equal(
+                "用 Ops 的令牌查 ops 的 TEST-42，回答要和不存在的单一样",
+                expected=visible(missing),
+                actual=visible(await query(capital, "TEST-42")),
+            )
 
     run_check(check())

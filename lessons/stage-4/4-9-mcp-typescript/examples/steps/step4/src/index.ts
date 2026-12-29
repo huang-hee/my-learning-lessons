@@ -1,5 +1,4 @@
-import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { listAllTools } from './client.ts';
+import type { Client } from '@modelcontextprotocol/client';
 import { ToolRegistry } from './registry.ts';
 
 type ToolClient = Pick<Client, 'listTools' | 'callTool' | 'close'>;
@@ -9,8 +8,8 @@ export type ServerSource = { id: string; connect: () => Promise<ToolClient> };
 function validateSources(sources: readonly ServerSource[]): void {
   const seen = new Set<string>();
   for (const { id } of sources) {
-    if (!/^[a-z][a-z0-9-]*$/.test(id) || seen.has(id)) {
-      throw new Error(`无效或重复的服务编号：${id}`);
+    if (!/^[a-z][a-z0-9-]{0,19}$/.test(id) || seen.has(id)) {
+      throw new Error(`服务编号不合规或重复：${id}`);
     }
     seen.add(id);
   }
@@ -25,25 +24,20 @@ export async function withToolRegistry<T>(
   validateSources(sources);
   const opened: ToolClient[] = [];
   const registry = new ToolRegistry();
-  let value: T;
-  let cleanup: PromiseSettledResult<void>[];
 
   try {
-    for (const source of sources) {
-      const client = await source.connect();
+    for (const { id, connect } of sources) {
+      const client = await connect();
       opened.push(client);
-      registry.add(source.id, client, await listAllTools(client));
+      const { tools } = await client.listTools(undefined, { timeout: 5000 });
+      registry.add(id, client, tools);
     }
-    value = await run(registry);
+    return await run(registry);
   } finally {
-    cleanup = await Promise.allSettled(opened.map(async (client) => client.close()));
+    const closed = await Promise.allSettled(opened.map(async (client) => client.close()));
+    for (const item of closed) {
+      if (item.status === 'rejected') console.error('关闭 MCP 连接时出错：', item.reason);
+    }
   }
-
-  const errors: unknown[] = [];
-  for (const item of cleanup) {
-    if (item.status === 'rejected') errors.push(item.reason);
-  }
-  if (errors.length > 0) throw new AggregateError(errors, '关闭 MCP 客户端失败');
-  return value;
 }
 // #endregion scope

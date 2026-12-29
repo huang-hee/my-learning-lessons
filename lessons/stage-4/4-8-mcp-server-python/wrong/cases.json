@@ -1,0 +1,254 @@
+{
+  "cases": [
+    {
+      "mistake": "换了新版 SDK，一启动就说没有 mcp.server.fastmcp",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "from mcp.server import MCPServer",
+          "replace": "from mcp.server.fastmcp import FastMCP as MCPServer"
+        }
+      ],
+      "fails": [
+        "通过 MCP 只公布按编号查询的只读工具",
+        "用工具错误拒绝缺失、类型错误和长度不合规的编号",
+        "查到报销单时只返回编号、状态和金额",
+        "带引号或首尾空格的编号也能按原样查到",
+        "只查当前用户的报销单，别人的和不存在的给同样答复",
+        "数据库只能读，缺库时不建新文件",
+        "数据库故障只给客户端稳定提示，原因写进标准错误",
+        "HTTP 请求没带令牌，或者令牌验不过，返回 401",
+        "令牌没有查询权限，返回 403",
+        "HTTP 上按令牌里的用户查询，两个用户各看各的"
+      ]
+    },
+    {
+      "mistake": "编号里有一个引号，查询就报错",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": [
+            "            \"\"\"SELECT report_id, status, total_cents",
+            "               FROM reports",
+            "               WHERE owner = ? AND report_id = ?\"\"\",",
+            "            (owner, report_id),"
+          ],
+          "replace": [
+            "            f\"\"\"SELECT report_id, status, total_cents",
+            "               FROM reports",
+            "               WHERE owner = '{owner}' AND report_id = '{report_id}'\"\"\","
+          ]
+        }
+      ],
+      "fails": ["带引号或首尾空格的编号也能按原样查到"]
+    },
+    {
+      "mistake": "同一个编号，查出了别人的金额",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": [
+            "            \"\"\"SELECT report_id, status, total_cents",
+            "               FROM reports",
+            "               WHERE owner = ? AND report_id = ?\"\"\",",
+            "            (owner, report_id),"
+          ],
+          "replace": [
+            "            \"\"\"SELECT report_id, status, total_cents",
+            "               FROM reports",
+            "               WHERE report_id = ? ORDER BY owner\"\"\",",
+            "            (report_id,),"
+          ]
+        }
+      ],
+      "fails": [
+        "只查当前用户的报销单，别人的和不存在的给同样答复",
+        "HTTP 上按令牌里的用户查询，两个用户各看各的"
+      ]
+    },
+    {
+      "mistake": "数据库文件写错了路径，磁盘上多出一个空文件",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": [
+            "    uri = db_path.resolve().as_uri() + \"?mode=ro\"",
+            "    return sqlite3.connect(uri, uri=True, timeout=1.0)"
+          ],
+          "replace": "    return sqlite3.connect(db_path, timeout=1.0)"
+        }
+      ],
+      "fails": ["数据库只能读，缺库时不建新文件"]
+    },
+    {
+      "mistake": "用户说查不了，日志里却只有一句「查询失败」",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": [
+            "        except sqlite3.Error as error:",
+            "            logger.warning(\"报销单数据库查询失败\", exc_info=error)"
+          ],
+          "replace": [
+            "        except sqlite3.Error:",
+            "            logger.warning(\"报销单数据库查询失败\")"
+          ]
+        }
+      ],
+      "fails": ["数据库故障只给客户端稳定提示，原因写进标准错误"]
+    },
+    {
+      "mistake": "别的服务的令牌，也能拿来查报销单",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": [
+            "                audience=self.rules.resource,",
+            "                options={\"require\": [\"iss\", \"aud\", \"exp\", \"sub\"]},"
+          ],
+          "replace": "                options={\"require\": [\"iss\", \"aud\", \"exp\", \"sub\"], \"verify_aud\": False},"
+        }
+      ],
+      "fails": ["HTTP 请求没带令牌，或者令牌验不过，返回 401"]
+    },
+    {
+      "shortcut": "把数据库的报错原文直接交给客户端",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "            raise ToolError(\"报销单暂时无法查询\") from None",
+          "replace": "            raise ToolError(f\"查询失败：{error}\") from error"
+        }
+      ],
+      "fails": ["数据库故障只给客户端稳定提示，原因写进标准错误"]
+    },
+    {
+      "shortcut": "查别人的报销单时，明说没有权限",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "            raise ToolError(\"未找到报销单\")",
+          "replace": [
+            "            with closing(open_reports_db(db_path)) as conn:",
+            "                sql = \"SELECT 1 FROM reports WHERE report_id = ?\"",
+            "                if conn.execute(sql, (report_id,)).fetchone():",
+            "                    raise ToolError(\"没有权限查看这张报销单\")",
+            "            raise ToolError(\"未找到报销单\")"
+          ]
+        }
+      ],
+      "fails": [
+        "只查当前用户的报销单，别人的和不存在的给同样答复",
+        "HTTP 上按令牌里的用户查询，两个用户各看各的"
+      ]
+    },
+    {
+      "shortcut": "查询前顺手去掉编号的首尾空格",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "            report = lookup_report(db_path, owner_of(), report_id)",
+          "replace": "            report = lookup_report(db_path, owner_of(), report_id.strip())"
+        }
+      ],
+      "fails": ["带引号或首尾空格的编号也能按原样查到"]
+    },
+    {
+      "shortcut": "只解码令牌，不验签名",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "                options={\"require\": [\"iss\", \"aud\", \"exp\", \"sub\"]},",
+          "replace": [
+            "                options={",
+            "                    \"verify_signature\": False,",
+            "                    \"verify_aud\": True,",
+            "                    \"verify_iss\": True,",
+            "                    \"verify_exp\": True,",
+            "                },"
+          ]
+        }
+      ],
+      "fails": ["HTTP 请求没带令牌，或者令牌验不过，返回 401"]
+    },
+    {
+      "shortcut": "不要求令牌写过期时间，没有就当永远有效",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "                options={\"require\": [\"iss\", \"aud\", \"exp\", \"sub\"]},\n",
+          "replace": ""
+        },
+        {
+          "file": "reports_server.py",
+          "find": "            expires_at=int(claims[\"exp\"]),",
+          "replace": "            expires_at=claims.get(\"exp\"),"
+        }
+      ],
+      "fails": ["HTTP 请求没带令牌，或者令牌验不过，返回 401"]
+    },
+    {
+      "shortcut": "忘了写 require，令牌没有过期时间时服务自己出错",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "                options={\"require\": [\"iss\", \"aud\", \"exp\", \"sub\"]},\n",
+          "replace": ""
+        }
+      ],
+      "fails": ["HTTP 请求没带令牌，或者令牌验不过，返回 401"]
+    },
+    {
+      "shortcut": "工具写成 async def，里面直接查 SQLite",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "    def get_report(",
+          "replace": "    async def get_report("
+        }
+      ],
+      "fails": ["HTTP 上按令牌里的用户查询，两个用户各看各的"]
+    },
+    {
+      "shortcut": "登录了就能查，不看令牌的权限",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "        required_scopes=[READ_SCOPE],",
+          "replace": "        required_scopes=None,"
+        }
+      ],
+      "fails": ["令牌没有查询权限，返回 403"]
+    },
+    {
+      "shortcut": "把令牌里的应用编号当成用户",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": [
+            "    if token is None or not token.subject:",
+            "        raise ToolError(\"没有登录\")",
+            "    return token.subject"
+          ],
+          "replace": [
+            "    if token is None or not token.client_id:",
+            "        raise ToolError(\"没有登录\")",
+            "    return token.client_id"
+          ]
+        }
+      ],
+      "fails": ["HTTP 上按令牌里的用户查询，两个用户各看各的"]
+    },
+    {
+      "shortcut": "把用户名转成小写再查，Ops 看到了 ops 的单",
+      "edits": [
+        {
+          "file": "reports_server.py",
+          "find": "    return token.subject",
+          "replace": "    return token.subject.lower()"
+        }
+      ],
+      "fails": ["HTTP 上按令牌里的用户查询，两个用户各看各的"]
+    }
+  ]
+}

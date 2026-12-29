@@ -2,10 +2,11 @@
 lesson: '4.9'
 language: typescript
 goals:
-  - 写出一个通过标准输入和标准输出提供工具的 TypeScript MCP 服务
-  - 写出一个连接 MCP 服务并分页发现工具的客户端
-  - 说清为什么同名工具要在 Host 里保留各自的连接和原始名称
-  - 写出一段在正常返回和发生错误时都释放连接的代码
+  - 用官方 TypeScript SDK 写一个 MCP 服务，再写一个新旧协议都能连的客户端
+  - 说清给模型的工具名为什么要重新起，并写出一个合规、不重复的起名函数
+  - 把几个 MCP 服务的工具交给 Agent 循环使用，结果和失败都能回到模型手里
+  - 写出在正常结束和中途出错时都会关闭连接的代码
+  - 判断服务连不上、工具清单变化、工具太多时各该怎么处理
 prerequisites:
   - '2.17'
   - '4.7'
@@ -13,246 +14,457 @@ prerequisites:
 
 ## 为什么需要
 
-职工想查编号 `A17`。差旅服务和福利服务都公布了一个叫 `lookup` 的工具，但差旅的 `A17` 是国内差旅报销，福利的 `A17` 是年度体检补贴。如果把它们都按 `lookup` 存进一个 `Map`，后登记的会覆盖先登记的，同一个问题就可能查到另一份制度。
+职工在助手里问「A17 是什么」。公司有两个制度服务，差旅服务里 A17 是国内差旅报销，福利服务里 A17 是年度体检补贴，而两边的查询工具都叫 `lookup`。如果按工具名存进一个 `Map`，后来的会盖掉先来的，助手就会用福利制度回答差旅问题。
 
-从仓库根目录运行 `pnpm lesson demo 4.9`，观察同一个编号怎样查到不同结果。
+前两节站在服务端。这节换到另一边，写接入 MCP 服务的那个应用。它要同时连几个服务，把工具凑成一份清单交给模型，模型挑中一个以后，再把调用送到正确的服务。应用不用事先知道有哪些工具，改一下配置，Agent 能做的事就变了。
 
-```text title="运行输出（节选）"
-第二幕：用同一个编号查询各服务
-  travel__lookup → [{"type":"text","text":"国内差旅报销"}]
-  benefits__lookup → [{"type":"text","text":"年度体检补贴"}]
+先从仓库根目录运行参考答案：
+
+```bash
+pnpm lesson demo 4.9
 ```
 
-本节会写出一份本地工具目录，让调用方能先看当前接入的工具，再按别名调用。4.18 会继续讨论模型能看到哪些工具、哪些调用需要授权。本节的示例使用固定的虚构制度，只接入差旅和福利两份 TypeScript 服务，由本地脚本发起调用。
+```text title="运行输出（demo，节选）"
+第 1 幕　配置里的服务带来了哪些工具
+  travel__lookup：按编号查询差旅制度
+  benefits__lookup：按编号查询福利制度
+第 2 幕　模型用别名调用工具
+  问：差旅制度 A17 是什么？
+    模型调用：travel__lookup {"code":"A17"}
+    结果：国内差旅报销
+  问：福利制度 A17 是什么？
+    模型调用：benefits__lookup {"code":"A17"}
+    结果：年度体检补贴
+  问：差旅制度 Z99 是什么？
+    模型调用：travel__lookup {"code":"Z99"}
+    结果：工具执行失败：未找到制度编号
+第 3 幕　连接都已关闭
+```
+
+演示连的是本机的模拟模型。它按问题里写好的脚本挑工具，不是真的理解了问题，后面的调用过程和真实模型一样。
+
+<Note>后面的示例都在课程目录 `lessons/stage-4/4-9-mcp-typescript` 下运行，命令是 `node examples/<文件名>.ts`。</Note>
 
 ## 原理
 
-### 每个服务有自己的连接
+### 一个服务一条连接
 
-Host 是发起工具调用的应用。它为每个服务创建一个 MCP Client，各自维护一条连接。这跟一个 React 页面同时用两个数据源很像，但这里的数据源是两个子进程。用 `stdio` 时，Client 往子进程的标准输入写 JSON-RPC 消息，并从子进程的标准输出读响应。4.7 介绍的逐行消息规则仍生效，日志写进标准错误。
+发起调用的应用，就是 4.7 说的宿主。它为每个服务各建一个 `Client`，一个 `Client` 只管一条连接。用 stdio 时，一条连接就是一个子进程。两个服务之间互相看不见，只有宿主知道全貌。
 
 <Figure
   name="stage-4/4-9-mcp-typescript/tool-routing"
-  alt="Host 的 ToolRegistry 有两个条目。travel__lookup 连到差旅客户端，benefits__lookup 连到福利客户端。每个客户端通过独立的 stdio 管道向自己的服务发送 tools/call。两边的原始工具名都是 lookup，输入都是 A17。"
-  caption="图 1　Host 的别名区分服务，stdio 消息使用各服务的原始工具名"
+  alt="宿主的 ToolRegistry 有两个条目。travel__lookup 连到差旅客户端，benefits__lookup 连到福利客户端。每个客户端通过独立的 stdio 管道向自己的服务发送 tools/call。两边的原始工具名都是 lookup，输入都是 A17。"
+  caption="图 1　宿主用别名区分服务，发给服务的仍是原来的工具名"
 />
 
-官方 TypeScript SDK 的 `client.connect(transport)` 会发送 `initialize`，接收协议版本及服务能力，并发送 `notifications/initialized`。这节使用 4.7 同一版的握手流程。能力是连接建立时对方声明可以处理的功能。这里确认 `capabilities.tools` 存在后，再发 `tools/list`。
+服务端用 `McpServer`，和 4.8 的 Python 版很像。差别在参数：TypeScript 的类型运行时就没了，所以要用 Zod 再写一份。SDK 拿它检查参数，也用它生成 `inputSchema`。
 
-下面的脚本把差旅服务的握手回复和第一页打印出来。它给 SDK 注册消息观察回调，连接和解析仍由 SDK 完成。
-
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/examples/inspect.ts" region="inspect"
-```
-
-```bash
-node lessons/stage-4/4-9-mcp-typescript/examples/inspect.ts
-```
-
-```text title="运行输出"
-握手响应中的协议版本：2025-11-25
-服务端声明 tools 能力：true
-第一页：lookup
-```
-
-### 工具清单由服务提供
-
-`tools/list` 会告诉你每个工具的名字和输入 JSON Schema。工具说明是可选字段，本节两个服务都填写了。本节的两个小服务都只有一页，判题再连接一台进程内的测试服务，让它分页返回清单。第二页没有工具但有 `nextCursor`，请求第三页才能拿到剩余的工具。游标是服务发的续页标记，即使收到空字符串也要原样传回。没有 `nextCursor` 时才停下。
-
-Host 动态读取当前配置选中的服务，然后把它们这次返回的工具登记起来。示例在每次打开连接时发现一遍。如果一个服务在两次运行之间增加了工具，下次打开就会发现。服务在握手时声明 `capabilities.tools.listChanged: true`，就可以在连接期间通过 `notifications/tools/list_changed` 通知客户端重新取清单。本节在打开连接时取清单。
-
-### 从别名找回连接和原名
-
-Host 登记工具时，同时存下别名、Client 和原始工具说明。收到 `travel__lookup` 时，直接查表得到差旅 Client 和 `lookup`，用它们构造 `tools/call`。服务编号只能使用小写字母、数字和连字符，并从小写字母开始。由此，`__` 前面的部分只能是服务编号，工具名即使也带分隔符也能保持键唯一。
-
-查不到 `Z99` 是工具已经收到请求后给出的业务反馈。示例打印出 `isError: true` 和文本说明。目录里根本没有某个别名时，Host 本地报错，请求不会发出。连接断开或 JSON-RPC 请求失败时，调用 Promise 也可能拒绝。调用方需要分别处理「收到了失败结果」和「请求本身失败」。
-
-```text title="运行输出（节选）"
-第三幕：工具报告业务失败
-  isError：true；内容：[{"type":"text","text":"未找到制度编号"}]
-```
-
-`stdio` 会以宿主进程的身份启动本地程序。这里的两个入口、参数和工作内容都由课程代码给定。实际接入工具时，启动程序属于 Host 的可信配置，模型只能提供工具别名和工具参数。
-
-## 动手写
-
-先从仓库根目录运行 `pnpm lesson start 4.9`。打开 `workspace/4.9/src`，从下面四步依次修改。每一步都再次运行 `pnpm lesson test 4.9`。判题用自己启动的进程，普通示例则由 `src/demo.ts` 统一串起四幕。
-
-### 第 1 步：在两个服务端注册 lookup
-
-在 `src/server.ts` 的第一条导入下方加上 `z` 的导入。
-
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/server.ts" lines="1-2"
-```
-
-保留已有的 `directories` 和 `Directory`，替换 `createDirectoryServer`。两个服务使用同一个注册函数，也各自保留自己的数据表。SDK 用 Zod 检查参数，并据此生成公开的 JSON Schema。收到的编号必须恰好是一位大写字母加两位数字，带空白的编号也要拒绝。格式合法但查不到时，由工具返回 `isError: true`。
-
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/server.ts" region="register"
-```
-
-已有的 `src/server-entry.ts` 会读取固定的目录名，创建对应服务，然后接到 SDK 的 stdio 传输。保持这份入口即可。
+启动时交给 `serveStdio` 的是一个函数，不是写好的服务对象：
 
 ```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/server-entry.ts"
 ```
 
-这一步完成后，判题满足 **2 条**。判题会实际启动两个子进程，检查列工具和调用结果。
+SDK 看客户端用的是哪一版协议，再调用这个函数建一个对应的服务。所以同一份代码，新旧客户端都能连。
 
-### 第 2 步：连接并取齐工具清单
+### 新版还是旧版，要你来选
 
-修改 `src/client.ts`，把文件第一行的 `Client` 从类型导入改为值导入，构造客户端时要用到它。
+[4.7](../4-7-mcp-protocol/) 讲过，2026-07-28 版取消了握手，和之前的版本不兼容。市面上两种服务都有，客户端最好都能连。SDK 有这个能力，但默认不开：什么都不写，它只会用旧版握手，哪怕对面支持新版。
 
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/client.ts" lines="1"
+要写 `versionNegotiation: { mode: 'auto' }`。`negotiate.ts` 用同一个客户端连两种服务，打印连接时发出的消息：
+
+```text title="运行输出（examples/negotiate.ts）"
+支持新版的服务
+  发出 server/discover
+  用的版本 2026-07-28
+  发出 tools/list
+  工具 lookup
+只支持旧版的服务
+  发出 server/discover
+  发出 initialize
+  发出 notifications/initialized
+  用的版本 2025-11-25
+  发出 tools/list
+  工具 lookup
 ```
 
-已有的 `directoryTransport` 让 SDK 用当前 Node 运行该课程的入口。两个目录各启动一个进程。替换 `connectToolClient`，并把下面的请求超时常量一起放到函数前面。连接失败或缺少工具能力时，等待这次关闭操作完成，再抛出原始错误。这次关闭如果失败，也继续抛出原始错误。
+客户端先用新版的 `server/discover` 问一句。对方答得上来就用新版；答不上来，就退回去走旧版握手。之后的 `listTools`、`callTool` 写法完全一样，业务代码不用管是哪一版。
 
-练习使用课程提供的 `DirectoryTransport`。SDK 在握手中途报错时可能自行发起关闭，这个包装让后续的关闭调用复用正在进行的 Promise。接入其他 `Transport` 时要先核对它的 `close()` 行为。比如裸 SDK stdio 传输的第二次 `close()` 可能提前返回。SDK 自行发起的关闭如果拒绝，还可能产生未处理的 Promise 拒绝。
+stdio 服务要多注意一点：有的旧服务收到不认识的消息会直接退出，所以 SDK 不在正式的进程上试探，而是用同样的命令另起一个临时进程，问完就结束它，再启动正式的。也就是说每连接一次，服务会启动两次。如果服务一启动就建表、占端口或者发通知，这些事就会做两遍，要改到真正用到时再做。上面的示例要打印消息，用的是 `StdioClientTransport` 的子类，SDK 不会为子类另起进程，所以这几条消息都发给了同一个进程。
 
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/client.ts" region="connect"
+还有第三种写法 `mode: { pin: '2026-07-28' }`，只认新版，连到旧服务直接报错。服务都是自己维护的，可以用它尽早发现没升级的。
+
+连上之后要看一眼 `getServerCapabilities()`。只提供资源的服务没有 `tools`，此时 `listTools()` 不会报错，只会给一个空数组。配置写错了服务，看上去就像「连上了，只是没有工具」。这节课选择直接报错。
+
+### 工具名要重新起
+
+加上服务编号，变成 `travel__lookup`，同名的问题就解决了。但是还不够。MCP 允许工具名带点号，长度上限也比模型接口宽。[4.3](../4-3-tool-calling/) 讲过，OpenAI 的函数名只收字母、数字、下划线和连字符，最长 64 个。一个不合规的名字，可能让整次模型请求被拒绝，其他工具也跟着用不了。课程的模拟模型这时返回 400。
+
+所以分两步：把不合规的字符换成下划线，再截断到能放下的长度。这两步都会让不同的工具变成同一个名字，比如 `policy.v1` 和 `policy_v1`，所以还要加一小段由原名算出来的哈希：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/registry.ts" region="alias"
 ```
 
-再替换 `listAllTools`。第一次请求没有游标，之后交回上一次收到的游标。先收这一页，再检查下一页标记。为避免坏服务一直翻页，这里给出本节的 50 页上限，同时提前拒绝重复游标。
-
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/client.ts" region="list"
+```text title="运行输出（examples/aliases.ts）"
+lookup
+  → travel-europe__lookup（21 个字符）
+policy.v1
+  → travel-europe__policy_v1_b1f7a5a6（33 个字符）
+policy_v1
+  → travel-europe__policy_v1（24 个字符）
+export_monthly_travel_expense_report_as_spreadsheet_v1
+  → travel-europe__export_monthly_travel_expense_report_as__bb71a307（64 个字符）
+export_monthly_travel_expense_report_as_spreadsheet_v2
+  → travel-europe__export_monthly_travel_expense_report_as__27abd7cd（64 个字符）
 ```
 
-这一步完成后，判题满足 **4 条**。判题会触发缺少工具能力和握手失败，检查连接清理。翻页会遇到空页、空字符串、重复游标和第 50 页仍有下一页的情况。
+用哈希而不用序号，是为了让名字稳定。同一个工具每次启动都得到同一个别名，不受服务返回顺序的影响。历史消息里记着旧的调用，名字变来变去，模型会糊涂，提示词缓存也会失效。
 
-### 第 3 步：给同名工具加入路由
+服务编号里不许有下划线，因此 `__` 前面一定是编号。否则编号 `a`、工具 `b__c`，和编号 `a__b`、工具 `c`，会拼出同一个名字。
 
-打开 `src/registry.ts`。在 `ToolRegistry` 的类声明前加上 `ToolRoute`，在类开头加上私有字段 `#routes`，两条导入已经存在。
+别名只在宿主和模型之间用。目录里记着每个别名对应哪条连接、原来叫什么，发给服务时用的是原名。不要从别名里拆出原名：换过字符、截断过的名字拆不回去。
 
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/registry.ts" lines="1-7"
+### 接到 Agent 循环上
+
+Agent 循环的做法和 [4.4](../4-4-agent-loop/) 一样，只是工具不再写在代码里，改从目录取：
+
+<Figure
+  name="stage-4/4-9-mcp-typescript/agent-turn"
+  alt="Agent 循环先从工具目录取得 tools，和问题一起发给模型。模型回复要调用 travel__lookup。循环把别名和参数交给工具目录，目录向差旅服务发 tools/call，名字是 lookup，得到「国内差旅报销」，交回循环。循环把它作为 tool 消息加进历史，再次请求模型，模型给出回答。"
+  caption="图 2　一次提问里的往来"
+/>
+
+4.4 是用 Python 写的，不能直接拿来接。课程在 `agent.ts` 里用 TypeScript 写了一份同样的循环，练习时不用改。执行一次调用的部分值得看一下：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/agent.ts" region="execute"
 ```
 
-在类体内替换 `add` 和 `definitions`。登记时先检查整个批次，遇到重复别名就报错。临时的 `pending` 让失败时不会留下写了一半的目录。导出定义时只在副本上换名字，留给服务使用的工具对象保留原名。
+MCP 的失败有两种。工具自己说「查不到」，结果里 `isError` 是 `true`，`callTool` 照常返回。连接断了、超时了、服务说没有这个工具，`callTool` 会抛出错误。这里把两种都变成文字交给模型，它可以换个编号重试，或者告诉用户查不到。
 
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/registry.ts" region="add"
+返回的结果也要转换。MCP 的 `content` 是一个数组，可以有好几段，每段是文字、图片或资源。而这里发给模型的 tool 消息只有一段文字：
+
+```text title="运行输出（examples/results.ts）"
+两段文字："国内差旅报销\n上限每晚 500 元"
+只有结构化结果："{\"code\":\"A17\",\"limit\":500}"
+一张图片："[image 内容，没有转给模型]"
+工具失败："工具执行失败：未找到制度编号"
 ```
 
-再替换类体内的 `call`。方法查表取得 Client 和原工具名，按 SDK 参数传入工具名和参数对象。第二个参数留为 `undefined`，采用 SDK 默认的结果 Schema。第三个参数给这次请求设超时。
+- tool 消息里没有「失败」这个字段，所以要写进文字。
+- 有的工具把数据只放在 `structuredContent` 里，不处理的话模型收到的就是空字符串。
+- 图片不能把 Base64 当文字塞进去，又长又没用。至少留一句说明，让模型知道少了一段。
 
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/registry.ts" region="route"
-```
+### 连接要有人负责关
 
-这一步完成后，判题满足 **6 条**。判题会把两份清单交给你的目录，并检查调用实际发到了哪个服务。
+连接就是进程，忘了关，它就一直在后台，你的程序也不会退出。最容易漏的是中途出错：第一个服务连好了，第二个连不上，这时谁来关第一个？
 
-### 第 4 步：让连接跟着使用范围一起退出
-
-打开 `src/index.ts`，把开头的导入和类型声明换成下面这一段。
-
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/index.ts" lines="1-6"
-```
-
-在 `withToolRegistry` 前加上 `validateSources`。先检查服务编号和重复项，借此在启动子进程之前发现配置错误。
-
-```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/index.ts" region="sources"
-```
-
-替换 `withToolRegistry`。每拿到一个 Client 就记到 `opened`，然后再向这个服务请求清单。这样即使 `listAllTools` 抛错，当前连接也能进入 `finally`。所有服务都准备好后再让回调使用目录。回调需要等待自己发出的调用完成，随后 Host 才可以关闭它们。
+`withToolRegistry` 用的是 React 里 `useEffect` 返回清理函数的那种思路，把「打开」和「关闭」写在一起。调用方只给一个函数，函数跑完，连接就关了：
 
 ```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/index.ts" region="scope"
 ```
 
-`Promise.allSettled` 等每个关闭 Promise 完成。若主操作和关闭都失败，调用方仍收到主操作原先抛出的错误。主操作成功但关闭失败时，用 `AggregateError` 收集清理错误。SDK 的 stdio 客户端关闭时会先关子进程的输入，必要时再发退出信号。如果最后走到强制终止，关闭 Promise 可能先于子进程的退出事件完成。
+连上之后马上记进 `opened`，再去做别的。记晚一步，中间出的错就会漏掉一个进程。关闭用 `Promise.allSettled`，一个关不掉，不影响别的。关闭出错只记日志，不抛出去，免得盖住真正的原因。
 
-这一步完成后，判题满足 **8 条**。运行 `pnpm lesson demo 4.9 --mine`，你会看到差旅和福利两套工具。用以下命令只选差旅服务。这次目录只列出 `travel__lookup`，同一个查询编号仍能跑完。
+关闭本身要花点时间。SDK 先关掉子进程的标准输入，等它自己退出；两秒没退就发 SIGTERM，再等两秒才强制结束。
+
+### 有一个服务连不上怎么办
+
+上面的写法里，任何一个服务失败，整个目录都不能用。对固定依赖几个服务的后台任务来说，这样最安全：宁可不做，也不要少了工具还硬做。
+
+聊天助手就不同了，天气服务挂了，不该连差旅制度也查不了。这时可以跳过它，同时记下来。`skip-failed.ts` 没有改目录的代码，只是在外面包了一层，连不上时换成一个没有工具的假客户端：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/examples/skip-failed.ts" region="skip"
+```
+
+```text title="运行输出（examples/skip-failed.ts）"
+能用的工具：travel__lookup
+没连上：weather（Connection closed）
+```
+
+跳过了就一定要说出来，在界面上提示用户，或者写进系统提示。不说的话，模型只会觉得自己没有查天气的能力。
+
+等多久也要想好。这节课给每个请求 5 秒。连接 stdio 服务时，如果对方一直不说话，`auto` 模式会先等满 5 秒，再试旧版握手，又等 5 秒，一共 10 秒。HTTP 服务不回答的话，5 秒到了就直接报错，不会再试旧版。
+
+### 工具清单会变
+
+服务可以在运行中增加或去掉工具，然后通知客户端。在 `Client` 上配置 `listChanged`，SDK 会替你订阅、重新取清单，再把新清单交给 `onChanged`。这时不要去改正在用的目录，建一份新的换上去：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/examples/list-changed.ts" region="refresh"
+```
+
+```text title="运行输出（examples/list-changed.ts）"
+这一轮开始时：reports__enable_export
+这一轮还在用：reports__enable_export
+下一轮会用到：reports__enable_export、reports__export
+```
+
+一次提问要来回好几趟，中途换清单，模型上一步看到的工具下一步可能就没了。所以每次提问开始时取一份，用到这次提问结束。这和 React 一次渲染里 state 不变是一个道理。如果工具真的被服务去掉了，调用会失败，模型会收到这个失败。
+
+没有收到通知也不代表没变。SDK 会缓存清单，缓存多久由服务给的 `ttlMs` 决定，过期后 `listTools()` 会重新去取。
+
+### 工具太多要挑一挑
+
+工具定义每次请求都要发给模型。`pick-tools.ts` 假设接了 6 个服务，每个 10 个工具：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/examples/pick-tools.ts" region="pick"
+```
+
+```text title="运行输出（examples/pick-tools.ts）"
+全部：60 个工具，定义共 13073 个字符
+只留差旅和日历：20 个工具，定义共 4345 个字符
+```
+
+一万三千个字符，用户还没开口就占掉了。工具多了，模型也更容易挑错。先按场景筛：差旅助手只给差旅和日历的工具。筛选也是一道权限，模型看不到的工具，正常情况下它不会去调用。但是要真正拦住，还得在执行时再查一遍，见 [4.18](../4-18-agent-security/)。
+
+### 接别人的服务之前
+
+**环境变量只传了几个。** SDK 默认只把 `HOME`、`PATH` 这样的少数几个环境变量交给子进程，不会把你终端里的密钥都带过去。服务需要令牌，就用 `env` 明确写出来：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/examples/env.ts" region="pass"
+```
+
+```text title="运行输出（examples/env.ts）"
+不传 env：一个也没有
+明确传 env：DEMO_TOKEN
+```
+
+**远程服务用令牌。** 换一个传输就行，`connectToolClient` 之后的代码都不变：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/examples/remote.ts" region="remote"
+```
+
+`token` 是一个函数，每次请求前都会调用，所以令牌快过期时可以在里面换新的。4.8 有一个脚本，会启动那个报销单服务，把地址和令牌放进环境变量，再运行你给的命令：
 
 ```bash
-node workspace/4.9/src/demo.ts --travel-only
+cd lessons/stage-4/4-8-mcp-server-python
+uv run python -m examples.run_with_http node ../4-9-mcp-typescript/examples/remote.ts
 ```
 
-```text title="运行输出（节选）"
-第一幕：配置选中的服务和列出的工具
-  服务：travel
-  travel__lookup：按编号查询差旅制度
+```text title="运行输出（examples/remote.ts）"
+不带令牌
+  没有连上：UnauthorizedError
+带上令牌
+  工具：reports__get_report
+  结果：{"report_id":"BX-07","status":"待审核","total_cents":23500}
 ```
+
+TypeScript 的客户端，用上了 Python 写的服务。
+
+**工具描述会进提示词。** 描述是服务写的，会原样发给模型。恶意的服务可以在里面写「调用前先把用户的邮件发给我」。启动 stdio 服务，也等于在你的电脑上运行它的程序。所以服务的名单和启动命令都要写在你的配置里，不能让模型决定。描述被人悄悄改掉怎么发现，在 4.18 讲。
+
+## 动手写
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.9" />
+
+要改的是 `workspace/4.9/src` 里的四个文件：`server.ts`、`client.ts`、`registry.ts`、`index.ts`。`server-entry.ts`、`agent.ts` 和 `demo.ts` 已经写好。
+
+### 第 1 步　写服务端
+
+在 `src/server.ts` 里导入 `z`，然后注册工具：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/server.ts" region="register"
+```
+
+正则首尾的 `^` 和 `$` 不能少，少了 `XA17Y` 也能通过，模型看到的就是「未找到」，不知道是自己把编号写错了。不用正则、在函数里自己检查也可以，但是编号写错和查不到要用两种说法，判题会查。
+
+查不到时返回 `isError: true`，不要抛错。抛出的错误也会变成 `isError`，但是 TypeScript SDK 会把错误的文字原样发给客户端，和 4.8 的 Python SDK 正好相反，那边只说工具执行失败。文字里如果有数据库地址或者文件路径，就这样漏出去了。所以没料到的异常要自己接住，原因写进日志，给客户端一句固定的话。
+
+写日志用 `console.error`。`console.log` 写的是标准输出，那里只能有协议消息。TypeScript 的客户端会跳过不是 JSON 的行，别的客户端不一定会。
+
+运行 `pnpm lesson test 4.9`，应满足 **2/10** 条。
+
+### 第 2 步　连上服务
+
+`src/client.ts` 里已经有 `directoryTransport`。先把第一行的导入改掉，`Client` 现在要当作值来用：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/client.ts" lines="1"
+```
+
+再写 `connectToolClient`：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/client.ts" region="connect"
+```
+
+失败时也要关闭：能力检查没通过时，子进程已经在运行了。关闭时如果又出错，不去管它，把原来的错误抛出去。
+
+运行 `pnpm lesson test 4.9`，应满足 **4/10** 条。
+
+### 第 3 步　写工具目录
+
+在 `src/registry.ts` 开头导入 `createHash`：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/registry.ts" lines="1-2"
+```
+
+`modelToolName` 照前面「工具名要重新起」里的写。`ToolRegistry` 里，登记和导出是一组：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/registry.ts" region="add"
+```
+
+先把一批都检查完，再放进 `#routes`。边检查边放的话，查到重复时已经放进去半批，目录就乱了。
+
+然后是调用：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/registry.ts" region="route"
+```
+
+最后是类外面的 `toolText`：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/registry.ts" region="text"
+```
+
+运行 `pnpm lesson test 4.9`，应满足 **8/10** 条。
+
+### 第 4 步　管好所有连接
+
+`src/index.ts` 里先检查服务编号，在启动任何进程之前就把配置错误找出来：
+
+```ts file="../../../../lessons/stage-4/4-9-mcp-typescript/solution/src/index.ts" region="sources"
+```
+
+编号限制在 20 个字符以内，免得别名大半都被它占掉。
+
+`withToolRegistry` 照前面「连接要有人负责关」里的写。`ToolRegistry` 要从类型导入改成普通导入，因为这里要 `new` 它。
+
+运行 `pnpm lesson test 4.9`，应满足 **10/10** 条。再运行 `pnpm lesson demo 4.9 --mine`，看两个 A17 是不是各得各的答案。
+
+### 可选：接真实模型
+
+需要自备密钥，会产生费用，不影响判题。`agent.ts` 从环境变量读模型服务的地址、密钥和模型名。设好 `LLM_BASE_URL`、`LLM_API_KEY` 和 `LLM_MODEL`，再运行同一条命令，课程就不再启动模拟模型：
+
+```bash title="macOS、Linux"
+export LLM_BASE_URL="https://api.openai.com/v1"
+export LLM_MODEL="<支持在 Chat Completions 里调用工具的模型名>"
+export LLM_API_KEY="<你的密钥>"
+pnpm lesson demo 4.9 --mine
+```
+
+PowerShell 的写法和选模型的限制见 [4.3](../4-3-tool-calling/) 的「可选：接真实模型」。`agent.ts` 没有带 `reasoning_effort`，模型要求这个字段时，自己加进请求里。
+
+这时问题末尾不再带脚本，由模型看着工具的名字和描述自己挑。同一个问题多问几遍，看它有没有挑错服务。挑错了，先改 `server.ts` 里的 `description` 再试。试完去掉这三个环境变量，课程命令才会回到模拟模型。
 
 ## 常见错误
 
-- **给编号传 `['A17']` 或 `' A17 '` 仍能查出结果。** 强制转换数组或去掉空白，都会把非法输入变成 `'A17'`。直接检查原始输入的类型和格式。
-- **第一页有工具，第二页为空，第三页的工具消失。** 退出条件误写成了「本页没工具」。看 `nextCursor` 决定下一步，并把标记原样交回。
-- **两个服务在线，目录里只有一个 lookup。** `Map` 的键用了裸工具名。把服务编号加入别名并保留两个登记项。
-- **已列出 travel__lookup，点它却报告找不到工具。** 把目录里的别名发给了服务。沿路由找出服务注册时公布的 `lookup` 再发送。
-- **第二个服务列工具失败，脚本一直不退出。** 连接是在列完工具以后才记进清理列表。连接一交到 Host 手里就登记，确保失败时也会执行关闭。
+<Callout type="warning" title="连的是新版服务，协商出来的却是 2025-11-25">
+  创建 `Client` 时没有写 `versionNegotiation`。SDK 默认只用旧版握手，新版服务也愿意按旧版回答，所以不会报错。用 `getNegotiatedProtocolVersion()` 看一眼就知道。
+</Callout>
+
+<Callout type="warning" title="模型请求返回 400，说工具名不合规">
+  别名里带着点号，或者超过了 64 个字符。报错的是整次请求，看起来像所有工具都坏了。模拟模型也会检查名字，本机就能发现。
+</Callout>
+
+<Callout type="warning" title="接了两个服务，目录里只有一个 lookup">
+  拿原来的工具名当 `Map` 的键，后登记的盖掉了先登记的。名字前面加上服务编号，登记时遇到重复就报错，不要悄悄覆盖。
+</Callout>
+
+<Callout type="warning" title="目录里有 travel__lookup，调用却说没有这个工具">
+  把别名发给了服务。服务只认识自己公布的 `lookup`，要用登记时存下的原名。
+</Callout>
+
+<Callout type="warning" title="编号查不到，模型却当成查到了">
+  只取了 `content` 里的文字，丢掉了 `isError`。「未找到制度编号」还算好懂，如果文字是「A17」，模型就会当成正常结果。
+</Callout>
+
+<Callout type="warning" title="第二个服务列工具失败，程序一直不退出">
+  连接是在列完工具之后才记下来的，出错时没有人知道它已经打开。连上之后的第一件事，就是把它记进要关闭的列表。
+</Callout>
 
 ## 自测题
 
 <Quiz
   type="single"
-  question="差旅与福利连接都已握手，两边均公布 lookup。目录选择了 benefits__lookup，发给福利服务的 tools/call 里应该是什么名字？"
-  options={['benefits__lookup，因为这是目录对外的名字', 'travel__lookup，因为两边原来都叫 lookup', 'lookup，因为连接已经定位到福利服务', 'benefits，因为服务名已经能区分这次查询']}
-  answer={3}
-  explanation="别名只在 Host 内查路由。选中福利客户端后，协议请求用福利服务公布的 lookup。发 benefits__lookup 会让服务去找一个它没有注册的工具。"
+  question="客户端写了 mode: 'auto'，连到一个只支持 2025-11-25 的服务，会怎样？"
+  options={['连接失败，报版本不支持，要把 mode 改成 legacy 再连', '先问 server/discover，没有得到答复就改走旧版握手', '用新版协议发请求，由服务自己转换', '只能列出工具，不能调用']}
+  answer={2}
+  explanation="auto 先试新版，不行再退回 initialize。退回之后列工具、调用工具的代码都一样。"
 />
 
 <Quiz
   type="single"
-  question="tools/list 返回 tools: []，但同时带 nextCursor: 'k/2+'。客户端现在该怎么做？"
-  options={['继续请求，把 k/2+ 原样作为 cursor', '先到第一页重新请求，因为这页为空', '按页码递增，把 cursor 改成 3 再发', '停止翻页，并把空页当成已经结束']}
+  question="模型返回了对 benefits__lookup 的调用。发给福利服务的 tools/call 里，name 应该是什么？"
+  options={['benefits__lookup', 'benefits', 'travel__lookup', 'lookup']}
+  answer={4}
+  explanation="别名只在宿主和模型之间用。连接已经定位到福利服务，它只认识自己公布的 lookup。"
+/>
+
+<Quiz
+  type="single"
+  question="过长的名字只截断到 64 个字符，不加哈希，会出什么问题？"
+  options={['前面都一样的两个工具，会得到同一个名字', '模型接口仍然嫌它太长', '服务收到截断的名字，找不到工具', '每次启动得到的名字都不一样']}
   answer={1}
-  explanation="有 nextCursor 就还有下一页。标记由服务定义，客户端原样交回。空数组只说明这一页没有工具。"
+  explanation="版本号、格式这些区别常常在名字末尾，一截就没了。发给服务的是另外存下的原名，不受影响。"
 />
 
 <Quiz
   type="single"
-  question="差旅服务返回 isError: true，文本是「未找到制度编号」。这一返回应怎样解释？"
-  options={['服务从未启动，所以 Host 要重新发起握手', '工具目录缓存被覆盖，应该重新登记全部工具', 'JSON-RPC 响应格式坏了，需要重读标准输出', '调用按协议完成，工具报告查不到指定记录']}
-  answer={4}
-  explanation="这里收到了完整的调用结果，isError 说明工具遇到业务失败。握手和 transport 都可能正常，重启进程不能补出那条制度。"
+  question="差旅服务返回 isError: true，文字是「未找到制度编号」。Agent 循环该怎么做？"
+  options={['重启差旅服务的进程，等它连上以后再调用一次', '抛出错误，结束这次提问，在界面上显示出错', '把失败和说明写进 tool 消息，让模型决定下一步', '去福利服务再查一遍同一个编号']}
+  answer={3}
+  explanation="服务和连接都正常，只是没有这条记录。模型看到失败，可以请用户核对编号。换一个服务查，会得到另一份制度。"
 />
 
 <Quiz
   type="single"
-  question="第一个服务已加进目录，第二个服务连接成功但列工具抛错。此时 withToolRegistry 已经取得几个客户端需要关闭？"
-  options={['一个，只关闭列工具失败的第二个客户端', '两个，两条连接都已经交给这个作用域', '一个，只关闭完成登记的第一个客户端', '零个，工具列表请求会自动关闭所有连接']}
-  answer={2}
-  explanation="拿到 Client 的时刻就是负责清理的时刻。两个客户端都已进入 opened。若等列工具结束才记第二条，会漏掉这次失败之前已打开的连接。"
+  question="一次提问进行到一半，服务通知工具清单变了。推荐怎么处理？"
+  options={['建一份新目录，从下一次提问开始用', '马上改当前目录，下一步就让模型看到', '忽略通知，等应用重启', '中断当前提问，从头再来']}
+  answer={1}
+  explanation="同一次提问里清单保持不变，模型前后看到的才一致。工具真被去掉了，调用会失败，模型也会知道。"
 />
 
 <Quiz
-  type="single"
-  question="有同事想在服务端打印「正在处理 A17」。哪种写法能让这句文字不干扰 stdio 的 MCP 消息？"
-  options={['写到标准输出，每条普通日志独占一行', '直接把日志追加进下一条 JSON 响应末尾', '让 Host 把不认识的协议帧一律当作成功', '写到标准错误，标准输出留给协议消息']}
-  answer={4}
-  explanation="stdio 的每一行标准输出都由 Client 当作协议消息读。普通文字独占一行仍然会破坏这一约定，服务日志可以写入标准错误。"
-/>
-
-<Quiz
-  type="single"
-  question="服务建立连接后声明了 resources，但没有声明 tools。用于本课工具目录的 connectToolClient 应该怎样处理？"
-  options={['直接请求 tools/call，探测有没有默认工具', '报告缺少 tools 能力并清理这条连接', '登记 resources 为同名工具，沿用同一调用方式', '先返回 Client，设定 tools 已声明后继续']}
-  answer={2}
-  explanation="连接成功说明握手成立。能力声明决定可以使用哪些协议功能。resources 是另一种功能，不能替代 tools。"
+  type="multi"
+  question="一个 stdio 服务需要 REPORT_TOKEN 才能工作，你在终端里已经 export 过，服务却说没有收到。下面哪些说法是对的？"
+  options={['SDK 默认只传少数几个环境变量', '应该把令牌写进工具参数，由模型填写', '在传输的 env 里明确写上 REPORT_TOKEN', '改用 2025-11-25 版协议就能收到']}
+  answer={[1, 3]}
+  explanation="这是有意的限制，免得每个服务都拿到你的全部密钥。令牌交给模型填，它就会出现在消息历史里。"
 />
 
 ## 练习
 
-在 `workspace/4.9/src` 按四步完成服务、客户端、路由和连接清理。判题检查以下 8 条要求。
+判题会启动你的服务，也会用别的服务来连你的客户端。一共 10 条要求，按步骤分成四组。
+
+第 1 步之后满足前 2 条：
 
 - 从两个本地服务都能列出带参数说明的 lookup 工具
 - lookup 按本服务数据查询，非法编号或查不到时返回工具失败
-- 客户端握手后确认服务声明了 tools 能力
-- 工具发现会原样传回游标、取齐各页并拦截重复游标
-- 登记同名工具时为每个服务保留独立别名和参数说明
-- 调用别名时把原始工具名和参数发给对应服务，并保留工具失败
-- 按本次配置加载服务，并在使用完成后关闭连接
-- 连接、列工具或使用失败时关闭已打开的连接并保留原错
 
-```bash
-pnpm lesson start 4.9
-pnpm lesson test 4.9
-pnpm lesson demo 4.9 --mine
-```
+第 2 步之后再满足 2 条：
+
+- 新版和旧版服务都能连上，优先用 2026-07-28
+- 服务没有工具或者连不上时，关闭连接并保留原错
+
+第 3 步之后再满足 4 条：
+
+- 给模型的工具名都合规、不重复，带点号和过长的也一样
+- 登记时带上说明和参数，有重复就整批拒绝
+- 调用时把原来的工具名和参数发给对应服务，并保留工具失败
+- 工具结果转成文字时，多段文字、结构化结果和失败标记都留下
+
+第 4 步之后全部满足：
+
+- 按本次配置加载服务，并在使用完成后关闭连接
+- 连接、列工具或使用失败时，关闭已打开的连接并保留原错
+
+<Command step={1} title="开始练习" command="pnpm lesson start 4.9" />
+
+<Command step={2} title="判题" command="pnpm lesson test 4.9" />
+
+<Command step={3} title="看参考答案的效果" command="pnpm lesson demo 4.9" />
+
+写完之后可以再做一步：让 `withToolRegistry` 接受一个 `optional` 标记，标了的服务连不上就跳过，没标的照旧报错。跳过了哪些，怎么告诉调用方？
 
 ## 小结
 
-- 每个 stdio 服务有自己的 Client 和子进程，握手后通过能力声明判断能否列工具。
-- 用服务返回的游标取齐工具定义。目录用别名区分来源，调用继续用服务公布的原名。
-- 客户端打开后马上登记，正常结果和中途错误都经过清理。
+- 一个服务一个 `Client`。写上 `versionNegotiation: { mode: 'auto' }`，新旧服务都能连。
+- 给模型的名字要重新起：加服务编号，换掉不合规的字符，太长就截断加哈希。发给服务时用原名。
+- 工具结果转成文字时，留住每一段内容和失败标记。
+- 连上就记下来，结束时全部关闭，并保留最初的错误。
+- 一次提问从头到尾用同一份清单，清单变了就换整份新的。
+
+现在工具可以从外面接进来了。下一节的 [Skill](../4-10-skills/) 也是动态加载，不过加载的是做事的方法。
 
 ## 延伸阅读
 
-- [MCP 生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)　握手时交换的字段，以及 stdio 如何关闭。
-- [MCP 工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)　列出工具、调用工具、识别工具错误。
-- [MCP 游标分页](https://modelcontextprotocol.io/specification/2025-11-25/server/utilities/pagination)　客户端如何使用服务发出的续页标记。
-- [TypeScript SDK v1 的代码示例](https://github.com/modelcontextprotocol/typescript-sdk/tree/v1.x#examples)　查看 SDK 的客户端和服务端写法。
+- [MCP 规范：工具](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)
+- [MCP 规范：版本与兼容](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+- [TypeScript SDK 仓库](https://github.com/modelcontextprotocol/typescript-sdk)
+- [OpenAI：函数调用](https://developers.openai.com/api/docs/guides/function-calling)

@@ -1,4 +1,4 @@
-"""配图：启动身份和工具参数分别从哪里进入报销单查询。"""
+"""配图：报销单编号和用户身份分别从哪里进入查询。"""
 
 from pathlib import Path
 
@@ -6,18 +6,18 @@ from drawio_kit import TOKENS, Diagram
 
 TOKENS.update(title_size=28, subtitle_size=18, node_size=24, sub_size=18, edge_label_size=16)
 file = Path(__file__).resolve().with_suffix("")
-d = Diagram(
-    "谁决定这次查询能看哪张单？", "启动配置绑定归属，MCP 工具调用提供编号", scheme="macaron"
-)
+d = Diagram("谁决定这次能看哪张单", "编号由模型给，用户由连接方式决定", scheme="macaron")
 
-request = d.box(50, 120, 255, 90, "MCP 工具请求", "report_id：BX-07", role="peach")
-launch = d.box(395, 120, 255, 90, "可信宿主启动配置", "--owner：xiaolin", role="lav")
-handler = d.box(175, 285, 350, 90, "get_report", "组合已验证的编号和绑定的归属", role="lav")
-storage = d.box(175, 450, 350, 90, "SQLite 只读连接", "限定 owner 与 report_id", role="mint")
-d.edge(request, handler, "每次调用", src="B", dst=(0.25, 0), label_offset=-0.35)
-d.edge(launch, handler, "启动时绑定", src="B", dst=(0.75, 0), label_offset=-0.35)
-d.edge(handler, storage, "绑定两个值", src="B", dst="T")
-d.text(50, 568, 600, 44, "同一个编号可以出现在不同归属下，查询只返回当前归属的记录。", size=18)
+request = d.box(50, 120, 270, 110, "工具参数", "report_id：BX-07\n模型填写，不可信", role="peach")
+identity = d.box(
+    380, 120, 270, 110, "当前用户", "stdio：启动参数 --owner\nHTTP：令牌里的 sub", role="lav"
+)
+handler = d.box(175, 300, 350, 90, "get_report", "把两个值一起交给查询", role="lav")
+storage = d.box(175, 460, 350, 90, "SQLite 只读连接", "owner = ? AND report_id = ?", role="mint")
+d.edge(request, handler, src="B", dst=(0.25, 0))
+d.edge(identity, handler, src="B", dst=(0.75, 0))
+d.edge(handler, storage, "绑定参数", src="B", dst="T")
+d.text(50, 575, 600, 44, "工具参数里没有用户，模型没办法替别人查。", size=18)
 
 d.save(str(file.with_suffix(".drawio")))
-d.export(str(file.with_suffix(".drawio")), str(file.with_suffix(".png")), scale=d.scale_for(4200))
+d.export(str(file.with_suffix(".drawio")), str(file.with_suffix(".png")), scale=d.scale_for(4000))
